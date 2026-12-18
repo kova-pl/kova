@@ -2,7 +2,10 @@
 //! in the staged frame. Argument and result registers use independent banks.
 package stage1.direct_aarch64.arm64_abi
 
-import stage1.direct_aarch64.arm64_ir.{CbpirCursor, DirectError, a64_i64_u32, a64_u32_i64, align_up, enum_tag_size}
+import stage1.direct_common.direct_cbpir.{
+    CbpirCursor, direct_fn_uses_large_agg_abi, direct_is_large_kova_agg, enum_tag_size,
+}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError, align_up, i64_to_u32, u32_to_i64}
 import stage1.direct_aarch64.arm64_isa.{CodeBuf, FP, FReg, Reg, SP, X14}
 import stage1.pir.cbpir_format.{
     CBPIR_FN_COMPACT_RESULT, CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY,
@@ -39,8 +42,8 @@ fn flatten(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, off: i64, limit:
         out.push(gp_leaf(off + 16, 4))
         byte_leaves(out, off + 20, 4, limit)
     } else if t.kind == CBPIR_TY_STRUCT {
-        let first = a64_u32_i64(t.extra_start)
-        let count = a64_u32_i64(t.extra_len)
+        let first = u32_to_i64(t.extra_start)
+        let count = u32_to_i64(t.extra_len)
         let packed = (t.flags & CBPIR_TYF_PACKED) != 0
         let mut custom = packed && t.align > 1
         for i in 0..count {
@@ -53,7 +56,7 @@ fn flatten(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, off: i64, limit:
             let fl = try cur.payload_layout(f.type_id, 0)
             let trap = try cur.trap_message(t, f)
             let mut alignment: i64 = if packed { 1 } else { fl.align }
-            if a64_u32_i64(f.align) > alignment { alignment = a64_u32_i64(f.align) }
+            if u32_to_i64(f.align) > alignment { alignment = u32_to_i64(f.align) }
             let start = align_up(end, alignment)
             if custom { byte_leaves(out, off + end, start - end, limit) }
             if trap { out.push(gp_leaf(off + start, 8)) }
@@ -100,22 +103,12 @@ fn homogeneous(fields: DomainVec[AbiLeaf], off: i64, size: i64) -> bool {
 }
 
 pub fn is_large_kova_agg(cur: CbpirCursor, tid: u32) -> Result[bool, DirectError] {
-    if tid == CBPIR_NONE { return Ok(false) }
-    let l = try cur.type_layout(tid)
-    if l.is_void || l.is_scalar { return Ok(false) }
-    return Ok(l.size > 64)
+    return direct_is_large_kova_agg(cur, tid, DirectAbi.Aapcs64Darwin)
 }
 
 // Matches PirLowerer::predeclare_functions large_abi_candidates_ predicate.
-// Note: pir_coro_split clears CBPIR_FN_MAY_SUSPEND on defined pods while leaving it
-// set on imported decls, so eligibility must not gate on CBPIR_FN_MAY_SUSPEND.
 pub fn fn_uses_large_agg_abi(cur: CbpirCursor, fd: CbpirFuncDecl) -> Result[bool, DirectError] {
-    if (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_SL_ENTRY | CBPIR_FN_COMPACT_RESULT)) != 0 {
-        return Ok(false)
-    }
-    let lname = try cur.sym_str(fd.name_sym)
-    if lname == "main" || lname == "keel_vthread_entry" { return Ok(false) }
-    return Ok(true)
+    return direct_fn_uses_large_agg_abi(cur, fd)
 }
 
 pub fn indirect_c_struct(cur: CbpirCursor, tid: u32) -> Result[bool, DirectError] {
@@ -188,8 +181,8 @@ pub fn abi_stack(leaves: DomainVec[AbiLeaf], mac: bool, is_ret: bool) -> i64 {
 }
 
 pub fn adjust_sp(code: CodeBuf, size: i64, reserve: bool) {
-    let hi = a64_i64_u32(size / 4096)
-    let lo = a64_i64_u32(size % 4096)
+    let hi = i64_to_u32(size / 4096)
+    let lo = i64_to_u32(size % 4096)
     if reserve {
         if hi > 0 { code.sub_imm(SP, SP, hi, true, true) }
         if lo > 0 { code.sub_imm(SP, SP, lo, false, true) }

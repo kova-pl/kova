@@ -1,0 +1,372 @@
+//! x86_64 Relocatable Object Bridge (`Linux ELF64 .o` + `Windows PE/COFF .obj`).
+//! Bridges `stage1.direct_common.direct_obj.ObjUnit` to:
+//! - `stage1.opt.elf64_direct_writer` (`R_X86_64_PC32`, `R_X86_64_PLT32`, `R_X86_64_64`,
+//!   `R_X86_64_32`, local/global/weak symbols);
+//! - `stage1.opt.coff_x86_64_writer` (`IMAGE_REL_AMD64_*`, `.rdata`, `/Brepro` determinism,
+//!   per-function `.pdata`/`.xdata` Win64 SEH unwind tables generated from `ObjUnwindInfo`,
+//!   and `__imp_*` DLL import symbols).
+
+package stage1.direct_x86_64.x64_obj
+
+import stage1.direct_common.direct_obj.{
+    ObjRelocEntry, ObjRelocKind, ObjSection, ObjSymKind, ObjUnit, ObjUnwindInfo,
+    UNWIND_OP_ALLOC_LARGE, UNWIND_OP_ALLOC_SMALL, UNWIND_OP_PUSH_NONVOL,
+    UNWIND_OP_SAVE_XMM128, UNWIND_OP_SET_FPREG, obj_sym_is_local, obj_sym_is_weak,
+}
+import stage1.direct_common.direct_types.{DirectError, DirectTarget, u32_to_i64}
+import stage1.opt.coff_x86_64_writer.{
+    CoffSymbolDef, CoffUnwindRecord, build_coff_x86_64_relocatable_ex,
+}
+import stage1.opt.elf64_direct_writer.{
+    ELF_ALLOC, ELF_BIND_GLOBAL, ELF_BIND_LOCAL, ELF_BIND_WEAK, ELF_FUNC, ELF_OBJECT, ELF_WRITE,
+    ElfError, ElfExtraSection, ElfMachine, ElfRelocation, ElfSymbolEx, R_X86_64_32, R_X86_64_64,
+    R_X86_64_PC32, R_X86_64_PLT32, build_elf64_relocatable_ex,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+
+fn elf_error_to_direct(err: ElfError, ctx: String) -> DirectError {
+    let detail = match err {
+        ElfError.OutOfMemory => "out of memory",
+        ElfError.TooLarge => "object too large",
+        ElfError.InvalidName => "invalid symbol or section name",
+        ElfError.DuplicateSection => "duplicate section",
+        ElfError.DuplicateSymbol => "duplicate symbol",
+        ElfError.InvalidSection => "invalid section",
+        ElfError.InvalidSymbol => "invalid symbol",
+        ElfError.UnknownTarget => "unknown relocation target symbol",
+        ElfError.InvalidRelocation => "invalid relocation",
+    }
+    return DirectError.Encode(ctx + ": " + detail)
+}
+
+fn section_name(sec: ObjSection) -> String {
+    return match sec {
+        ObjSection.Text => ".text",
+        ObjSection.Rodata => ".rodata",
+        ObjSection.Data => ".data",
+    }
+}
+
+fn translate_x64_reloc_kind(kind: ObjRelocKind) -> Result[u32, DirectError] {
+    return match kind {
+        ObjRelocKind.X64Pc32 => Ok(R_X86_64_PC32),
+        ObjRelocKind.X64Plt32 => Ok(R_X86_64_PLT32),
+        ObjRelocKind.X64Rel32 => Ok(R_X86_64_PC32),
+        ObjRelocKind.X64Addr32Nb => Ok(R_X86_64_32),
+        ObjRelocKind.Abs64 => Ok(R_X86_64_64),
+        _ => Err(DirectError.Encode("non-x86_64 relocation kind in x64_obj")),
+    }
+}
+
+fn convert_relocs(unit: ObjUnit, src: DomainVec[ObjRelocEntry],
+                  out: DomainVec[ElfRelocation]) -> Result[void, DirectError] {
+    for i in 0..src.len() {
+        let rel = src.index_get(i)
+        let sidx = u32_to_i64(rel.sym_id)
+        if sidx < 0 || sidx >= unit.syms.len() {
+            return Err(DirectError.Encode("x64 reloc sym_id out of range"))
+        }
+        let target_name = unit.syms.index_get(sidx).name
+        let rkind = try translate_x64_reloc_kind(rel.kind)
+        out.push(ElfRelocation {
+            offset: rel.offset,
+            target: target_name,
+            kind: rkind,
+            addend: rel.addend,
+        })
+    }
+    return Ok(void)
+}
+
+// ---------------------------------------------------------------------------
+// Win64 `.xdata` UNWIND_INFO Serializer (from `ObjUnit.unwind_infos` + `unwind_ops`)
+// ---------------------------------------------------------------------------
+fn push_u8(buf: DomainBytes, v: u8) -> Result[void, DirectError] {
+    buf.push_byte(v) catch { return Err(DirectError.Encode("oom win64 xdata")) }
+    return Ok(void)
+}
+
+fn push_u16_le(buf: DomainBytes, v: u16) -> Result[void, DirectError] {
+    let u = builtin.to[u64](v)
+    try push_u8(buf, builtin.truncate[u8](u))
+    try push_u8(buf, builtin.truncate[u8](u >> 8))
+    return Ok(void)
+}
+
+fn push_u32_le(buf: DomainBytes, v: u32) -> Result[void, DirectError] {
+    let u = builtin.to[u64](v)
+    try push_u8(buf, builtin.truncate[u8](u))
+    try push_u8(buf, builtin.truncate[u8](u >> 8))
+    try push_u8(buf, builtin.truncate[u8](u >> 16))
+    try push_u8(buf, builtin.truncate[u8](u >> 24))
+    return Ok(void)
+}
+
+pub fn encode_win64_xdata(unit: ObjUnit, out_xdata: DomainBytes,
+                          out_records: DomainVec[CoffUnwindRecord]) -> Result[void, DirectError] {
+    let codes = DomainBytes.try_with_capacity(64) catch {
+        return Err(DirectError.Encode("oom xdata codes"))
+    }
+    defer codes.drop()
+
+    for ui in 0..unit.unwind_infos.len() {
+        let info = unit.unwind_infos.index_get(ui)
+        // Ensure 4-byte alignment for every UNWIND_INFO block in `.xdata`.
+        while (out_xdata.len() & 3) != 0 {
+            try push_u8(out_xdata, 0)
+        }
+        let xdata_off = out_xdata.len()
+        codes.clear()
+
+        // Emit UNWIND_CODE array in strictly descending CodeOffset order.
+        let op_start = u32_to_i64(info.ops_start)
+        let op_len = u32_to_i64(info.ops_len)
+        let mut oi = op_len - 1
+        while oi >= 0 {
+            let uop = unit.unwind_ops.index_get(op_start + oi)
+            if uop.op == UNWIND_OP_PUSH_NONVOL {
+                try push_u8(codes, uop.code_offset)
+                try push_u8(codes, ((uop.reg_or_info & 15) << 4) | UNWIND_OP_PUSH_NONVOL)
+            } else if uop.op == UNWIND_OP_ALLOC_SMALL {
+                try push_u8(codes, uop.code_offset)
+                try push_u8(codes, ((uop.reg_or_info & 15) << 4) | UNWIND_OP_ALLOC_SMALL)
+            } else if uop.op == UNWIND_OP_ALLOC_LARGE {
+                let sz = u32_to_i64(uop.imm)
+                if sz <= 524280 && (sz & 7) == 0 {
+                    try push_u8(codes, uop.code_offset)
+                    try push_u8(codes, UNWIND_OP_ALLOC_LARGE) // OpInfo = 0 (u16 scaled by 8)
+                    try push_u16_le(codes, builtin.truncate[u16](builtin.bitcast[u64](sz / 8)))
+                } else {
+                    try push_u8(codes, uop.code_offset)
+                    try push_u8(codes, 0x10 | UNWIND_OP_ALLOC_LARGE) // OpInfo = 1 (unscaled u32)
+                    try push_u32_le(codes, uop.imm)
+                }
+            } else if uop.op == UNWIND_OP_SET_FPREG {
+                try push_u8(codes, uop.code_offset)
+                try push_u8(codes, UNWIND_OP_SET_FPREG)
+            } else if uop.op == UNWIND_OP_SAVE_XMM128 {
+                try push_u8(codes, uop.code_offset)
+                try push_u8(codes, ((uop.reg_or_info & 15) << 4) | UNWIND_OP_SAVE_XMM128)
+                let scaled = u32_to_i64(uop.imm) / 16
+                try push_u16_le(codes, builtin.truncate[u16](builtin.bitcast[u64](scaled)))
+            }
+            oi -= 1
+        }
+
+        let code_slots = codes.len() / 2
+        if code_slots > 255 {
+            return Err(DirectError.Encode("win64 UNWIND_INFO exceeds 255 code slots"))
+        }
+        let frame_byte: u8 = if info.uses_frame_ptr {
+            ((info.frame_offset & 15) << 4) | (info.frame_reg & 15)
+        } else { 0 }
+
+        // UNWIND_INFO header (4 bytes): Version=1/Flags=0, SizeOfProlog, CountOfCodes, FrameReg/Off
+        try push_u8(out_xdata, 0x01)
+        try push_u8(out_xdata, info.prolog_size)
+        try push_u8(out_xdata, builtin.truncate[u8](builtin.bitcast[u64](code_slots)))
+        try push_u8(out_xdata, frame_byte)
+        out_xdata.append_bytes(codes) catch {
+            return Err(DirectError.Encode("oom copying win64 unwind codes"))
+        }
+        // Pad odd slot count with 2 zero bytes so UNWIND_INFO ends on a 4-byte boundary.
+        if (code_slots & 1) != 0 {
+            try push_u8(out_xdata, 0)
+            try push_u8(out_xdata, 0)
+        }
+        out_records.push(CoffUnwindRecord {
+            begin_offset: info.begin_offset,
+            end_offset: info.end_offset,
+            xdata_offset: xdata_off,
+        })
+    }
+    return Ok(void)
+}
+
+// ---------------------------------------------------------------------------
+// Trait-Unified x86_64 Object Emitter
+// ---------------------------------------------------------------------------
+pub trait X64ObjEmitter {
+    fn emit_object(self, unit: ObjUnit, source: String) -> Result[DomainBytes, DirectError]
+}
+
+pub fn serialize_x64_object_with[E: X64ObjEmitter](emitter: E, unit: ObjUnit,
+                                                   source: String) -> Result[DomainBytes, DirectError] {
+    return emitter.emit_object(unit, source)
+}
+
+pub fn serialize_x64_object(target: DirectTarget, unit: ObjUnit,
+                            source: String) -> Result[DomainBytes, DirectError] {
+    return match target {
+        DirectTarget.LinuxX86_64 => serialize_x64_object_with(Elf64X64Emitter {}, unit, source),
+        DirectTarget.WindowsX86_64 => serialize_x64_object_with(CoffX64Emitter {}, unit, source),
+        _ => Err(DirectError.Fallback("non-x86_64 target in x64_obj")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux x86_64 ELF64 `.o` Emitter
+// ---------------------------------------------------------------------------
+pub struct Elf64X64Emitter {}
+
+impl X64ObjEmitter for Elf64X64Emitter {
+    fn emit_object(self, unit: ObjUnit, source: String) -> Result[DomainBytes, DirectError] {
+        let defs = DomainVec[ElfSymbolEx].new()
+        defer defs.drop()
+        let externs = DomainVec[String].new()
+        defer externs.drop()
+        let text_relocs = DomainVec[ElfRelocation].new()
+        defer text_relocs.drop()
+        let rodata_relocs = DomainVec[ElfRelocation].new()
+        defer rodata_relocs.drop()
+        let data_relocs = DomainVec[ElfRelocation].new()
+        defer data_relocs.drop()
+        let extras = DomainVec[ElfExtraSection].new()
+        defer extras.drop()
+
+        for i in 0..unit.syms.len() {
+            let sym = unit.syms.index_get(i)
+            match sym.kind {
+                ObjSymKind.ExternUndef => { externs.push(sym.name) },
+                _ => {
+                    let kind: u8 = match sym.kind {
+                        ObjSymKind.LocalFunc => ELF_FUNC,
+                        ObjSymKind.GlobalFunc => ELF_FUNC,
+                        ObjSymKind.WeakFunc => ELF_FUNC,
+                        _ => ELF_OBJECT,
+                    }
+                    let binding: u8 = if obj_sym_is_local(sym.kind) {
+                        ELF_BIND_LOCAL
+                    } else if obj_sym_is_weak(sym.kind) {
+                        ELF_BIND_WEAK
+                    } else {
+                        ELF_BIND_GLOBAL
+                    }
+                    defs.push(ElfSymbolEx {
+                        name: sym.name,
+                        section: section_name(sym.section),
+                        offset: sym.offset,
+                        size: sym.size,
+                        kind: kind,
+                        binding: binding,
+                    })
+                },
+            }
+        }
+
+        try convert_relocs(unit, unit.text_relocs, text_relocs)
+        if unit.rodata.len() > 0 {
+            try convert_relocs(unit, unit.rodata_relocs, rodata_relocs)
+            extras.push(ElfExtraSection {
+                name: ".rodata",
+                flags: ELF_ALLOC,
+                alignment: 8,
+                data: unit.rodata,
+                relocations: rodata_relocs,
+            })
+        }
+        if unit.data.len() > 0 {
+            try convert_relocs(unit, unit.data_relocs, data_relocs)
+            extras.push(ElfExtraSection {
+                name: ".data",
+                flags: ELF_ALLOC | ELF_WRITE,
+                alignment: 8,
+                data: unit.data,
+                relocations: data_relocs,
+            })
+        }
+
+        let src_name = if source == "" { "module.kova" } else { source }
+        let out = build_elf64_relocatable_ex(
+            ElfMachine.X86_64, src_name, unit.text, defs, externs, text_relocs, extras,
+        ) catch err {
+            return Err(elf_error_to_direct(err, "x64 elf64 writer"))
+        }
+        return Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows x86_64 PE/COFF `.obj` Emitter (`.rdata`, `/Brepro`, `.pdata`/`.xdata`, `__imp_*`)
+// ---------------------------------------------------------------------------
+pub struct CoffX64Emitter {}
+
+impl X64ObjEmitter for CoffX64Emitter {
+    fn emit_object(self, unit: ObjUnit, _source: String) -> Result[DomainBytes, DirectError] {
+        let defs = DomainVec[CoffSymbolDef].new()
+        defer defs.drop()
+        let externs = DomainVec[String].new()
+        defer externs.drop()
+        let text_relocs = DomainVec[ElfRelocation].new()
+        defer text_relocs.drop()
+        let rodata_relocs = DomainVec[ElfRelocation].new()
+        defer rodata_relocs.drop()
+        let data_relocs = DomainVec[ElfRelocation].new()
+        defer data_relocs.drop()
+        let extras = DomainVec[ElfExtraSection].new()
+        defer extras.drop()
+        let xdata_bytes = DomainBytes.try_with_capacity(128) catch {
+            return Err(DirectError.Encode("oom coff xdata"))
+        }
+        defer xdata_bytes.drop()
+        let unwind_records = DomainVec[CoffUnwindRecord].new()
+        defer unwind_records.drop()
+
+        for i in 0..unit.syms.len() {
+            let sym = unit.syms.index_get(i)
+            match sym.kind {
+                ObjSymKind.ExternUndef => { externs.push(sym.name) },
+                _ => {
+                    let kind: u8 = match sym.kind {
+                        ObjSymKind.LocalFunc => ELF_FUNC,
+                        ObjSymKind.GlobalFunc => ELF_FUNC,
+                        ObjSymKind.WeakFunc => ELF_FUNC,
+                        _ => ELF_OBJECT,
+                    }
+                    defs.push(CoffSymbolDef {
+                        name: sym.name,
+                        section: section_name(sym.section),
+                        offset: sym.offset,
+                        size: sym.size,
+                        kind: kind,
+                        is_local: obj_sym_is_local(sym.kind),
+                    })
+                },
+            }
+        }
+
+        try convert_relocs(unit, unit.text_relocs, text_relocs)
+        if unit.rodata.len() > 0 {
+            try convert_relocs(unit, unit.rodata_relocs, rodata_relocs)
+            extras.push(ElfExtraSection {
+                name: ".rodata",
+                flags: ELF_ALLOC,
+                alignment: 8,
+                data: unit.rodata,
+                relocations: rodata_relocs,
+            })
+        }
+        if unit.data.len() > 0 {
+            try convert_relocs(unit, unit.data_relocs, data_relocs)
+            extras.push(ElfExtraSection {
+                name: ".data",
+                flags: ELF_ALLOC | ELF_WRITE,
+                alignment: 8,
+                data: unit.data,
+                relocations: data_relocs,
+            })
+        }
+
+        if unit.unwind_infos.len() > 0 {
+            try encode_win64_xdata(unit, xdata_bytes, unwind_records)
+        }
+
+        let out = build_coff_x86_64_relocatable_ex(
+            unit.text, defs, externs, text_relocs, extras, xdata_bytes, unwind_records,
+        ) catch err {
+            return Err(elf_error_to_direct(err, "x64 coff writer"))
+        }
+        return Ok(out)
+    }
+}

@@ -12,7 +12,7 @@ package stage1.opt.coff_x86_64_writer
 
 import stage1.opt.elf64_direct_writer.{
     ELF_ALLOC, ELF_FUNC, ELF_OBJECT, ELF_WRITE, ElfError, ElfExtraSection,
-    ElfRelocation, ElfSymbol, R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32,
+    ElfRelocation, ElfSymbol, R_X86_64_32, R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32,
     binary_buffer, binary_cstring, binary_le, binary_name_valid,
     binary_patch_le, binary_zeroes,
 }
@@ -49,6 +49,21 @@ const COFF_SYMBOL_SIZE: i64 = 18
 pub struct CoffUnwindFn {
     pub begin_offset: i64,
     pub end_offset: i64,
+}
+
+pub struct CoffUnwindRecord {
+    pub begin_offset: i64,
+    pub end_offset: i64,
+    pub xdata_offset: i64,
+}
+
+pub struct CoffSymbolDef {
+    pub name: String,
+    pub section: String,
+    pub offset: i64,
+    pub size: i64,
+    pub kind: u8,
+    pub is_local: bool,
 }
 
 struct CoffRelocEntry {
@@ -209,6 +224,15 @@ fn coff_translate_relocs(
                 inline_width: 8,
                 inline_addend: rel.addend,
             })
+        } else if rel.kind == R_X86_64_32 {
+            if rel.offset < 0 || rel.offset > sec_size - 4 { return Err(ElfError.InvalidRelocation) }
+            out_relocs.push(CoffRelocEntry {
+                offset: rel.offset,
+                target: target,
+                coff_type: IMAGE_REL_AMD64_ADDR32NB,
+                inline_width: 4,
+                inline_addend: rel.addend,
+            })
         } else {
             return Err(ElfError.InvalidRelocation)
         }
@@ -262,22 +286,64 @@ pub fn build_coff_x86_64_relocatable(
     extras: DomainVec[ElfExtraSection],
     unwind_fns: DomainVec[CoffUnwindFn],
 ) -> Result[DomainBytes, ElfError] {
+    let defs_ex = DomainVec[CoffSymbolDef].new()
+    defer defs_ex.drop()
+    let mut i = 0
+    while i < definitions.len() {
+        let def = definitions.index_get(i)
+        defs_ex.push(CoffSymbolDef {
+            name: def.name,
+            section: def.section,
+            offset: def.offset,
+            size: def.size,
+            kind: def.kind,
+            is_local: false,
+        })
+        i += 1
+    }
+    let xdata = if unwind_fns.len() > 0 { try coff_build_default_xdata() } else { try binary_buffer(0) }
+    defer xdata.drop()
+    let records = DomainVec[CoffUnwindRecord].new()
+    defer records.drop()
+    let mut ui = 0
+    while ui < unwind_fns.len() {
+        let ufn = unwind_fns.index_get(ui)
+        records.push(CoffUnwindRecord {
+            begin_offset: ufn.begin_offset,
+            end_offset: ufn.end_offset,
+            xdata_offset: 0,
+        })
+        ui += 1
+    }
+    return build_coff_x86_64_relocatable_ex(text, defs_ex, externals, text_relocations, extras, xdata, records)
+}
+
+pub fn build_coff_x86_64_relocatable_ex(
+    text: DomainBytes,
+    definitions: DomainVec[CoffSymbolDef],
+    externals: DomainVec[String],
+    text_relocations: DomainVec[ElfRelocation],
+    extras: DomainVec[ElfExtraSection],
+    xdata_bytes: DomainBytes,
+    unwind_records: DomainVec[CoffUnwindRecord],
+) -> Result[DomainBytes, ElfError] {
     let out = try binary_buffer(COFF_HEADER_SIZE)
-    encode_coff(out, text, definitions, externals, text_relocations, extras, unwind_fns) catch error {
+    encode_coff_ex(out, text, definitions, externals, text_relocations, extras, xdata_bytes, unwind_records) catch error {
         out.drop()
         return Err(error)
     }
     return Ok(out)
 }
 
-fn encode_coff(
+fn encode_coff_ex(
     out: DomainBytes,
     text: DomainBytes,
-    definitions: DomainVec[ElfSymbol],
+    definitions: DomainVec[CoffSymbolDef],
     externals: DomainVec[String],
     text_relocations: DomainVec[ElfRelocation],
     extras: DomainVec[ElfExtraSection],
-    unwind_fns: DomainVec[CoffUnwindFn],
+    xdata_bytes: DomainBytes,
+    unwind_records: DomainVec[CoffUnwindRecord],
 ) -> Result[void, ElfError] {
     let sections = DomainVec[CoffSection].new()
     defer {
@@ -346,8 +412,9 @@ fn encode_coff(
     }
 
     // Optional Windows x64 SEH unwind sections (.xdata + .pdata)
-    if unwind_fns.len() > 0 {
-        let xdata_buf = try coff_build_default_xdata()
+    if unwind_records.len() > 0 {
+        if xdata_bytes.len() == 0 { return Err(ElfError.InvalidSection) }
+        let xdata_buf = try coff_copy_buffer(xdata_bytes)
         let xdata_relocs = DomainVec[CoffRelocEntry].new()
         let xdata_num = sections.len() + 1
         let _ix = sec_by_name.insert(".xdata", xdata_num)
@@ -360,12 +427,13 @@ fn encode_coff(
             reloc_offset: 0,
         })
 
-        let pdata_buf = try binary_buffer(unwind_fns.len() * 12)
+        let pdata_buf = try binary_buffer(unwind_records.len() * 12)
         let pdata_relocs = DomainVec[CoffRelocEntry].new()
         let mut ui = 0
-        while ui < unwind_fns.len() {
-            let ufn = unwind_fns.index_get(ui)
-            if ufn.begin_offset < 0 || ufn.end_offset <= ufn.begin_offset || ufn.end_offset > text.len() {
+        while ui < unwind_records.len() {
+            let ufn = unwind_records.index_get(ui)
+            if ufn.begin_offset < 0 || ufn.end_offset <= ufn.begin_offset || ufn.end_offset > text.len() ||
+                ufn.xdata_offset < 0 || ufn.xdata_offset >= xdata_bytes.len() || (ufn.xdata_offset & 3) != 0 {
                 pdata_buf.drop()
                 pdata_relocs.drop()
                 return Err(ElfError.InvalidSymbol)
@@ -395,7 +463,7 @@ fn encode_coff(
                 target: ".xdata",
                 coff_type: IMAGE_REL_AMD64_ADDR32NB,
                 inline_width: 4,
-                inline_addend: 0,
+                inline_addend: ufn.xdata_offset,
             })
             ui += 1
         }
@@ -463,6 +531,7 @@ fn encode_coff(
             return Err(ElfError.InvalidSymbol)
         }
         let stype = if def.kind == ELF_FUNC { IMAGE_SYM_DTYPE_FUNCTION } else { 0 }
+        let sclass = if def.is_local { IMAGE_SYM_CLASS_STATIC } else { IMAGE_SYM_CLASS_EXTERNAL }
         let sym_idx = try coff_append_symbol(
             symtab,
             strtab,
@@ -470,7 +539,7 @@ fn encode_coff(
             builtin.lossy_to[u64](def.offset),
             builtin.lossy_to[u64](sec_num),
             stype,
-            IMAGE_SYM_CLASS_EXTERNAL,
+            sclass,
             0,
         )
         let _ins = sym_indices.insert(def.name, sym_idx)

@@ -1,0 +1,197 @@
+//! `direct_x86_64` CBPIR v1 Lowering Entrypoint Stub & System-Layer Smoke Object Emitter.
+//! Body lowering (`x64_regalloc.kova`, `x64_lower_body.kova`, `x64_lower_ops.kova`) is
+//! deferred to native Linux x86_64 / Windows x86_64 hosts; this module provides:
+//! 1. `direct_x86_64_lower_raw(...)`: validates CBPIR v1 header and cleanly signals
+//!    `DirectError.Fallback("direct_x86_64: CBPIR body lowering pending on target host")`.
+//! 2. `direct_x86_64_emit_smoke_object(...)`: emits real, deterministic x86_64 ELF64 `.o`
+//!    and Windows PE/COFF `.obj` binaries (complete with SysV/Win64 prologues, SSE2, i128,
+//!    atomics, RIP-relative relocations, `__chkstk`, `__imp_` imports, and `.pdata`/`.xdata`
+//!    SEH unwind tables) for cross-host binary verification.
+
+package stage1.direct_x86_64.x64_lower
+
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_common.direct_obj.{ObjUnit}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError, DirectLowerOptions, DirectTarget}
+import stage1.direct_x86_64.x64_abi.{
+    x64_emit_epilogue, x64_emit_prologue, x64_finalize_unwind,
+}
+import stage1.direct_x86_64.x64_isa.{
+    ALU_CMP, X64CodeBuf, X64Cond, reg_r12, reg_r8, reg_r9, reg_rax, reg_rbx, reg_rcx, reg_rdi,
+    reg_rdx, reg_rsi, xmm_0, xmm_1, xmm_6, xmm_7,
+}
+import stage1.direct_x86_64.x64_obj.{serialize_x64_object}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+
+pub fn direct_x86_64_lower_raw(blob_addr: i64, blob_len: i64,
+                               opts: DirectLowerOptions) -> Result[DomainBytes, DirectError] {
+    let _cur = try CbpirCursor.open_raw(blob_addr, blob_len)
+    let _target = opts.target
+    return Err(DirectError.Fallback("direct_x86_64: CBPIR body lowering pending on target host"))
+}
+
+struct AppendedFunc {
+    sym_id: u32,
+    end_offset: i64,
+}
+
+fn append_code_func(unit: ObjUnit, code: X64CodeBuf, name: String,
+                    is_global: bool, is_weak: bool) -> Result[AppendedFunc, DirectError] {
+    try code.patch_branches()
+    let start_off = unit.text.len()
+    unit.text.append_bytes(code.buf) catch { return Err(DirectError.Encode("oom x64 smoke text")) }
+    for i in 0..code.relocs.len() {
+        unit.text_relocs.push(code.relocs.index_get(i))
+    }
+    let sym_id = unit.define_func(name, is_global || is_weak, start_off, code.buf.len())
+    if is_weak {
+        unit.mark_weak(sym_id, true)
+    }
+    return Ok(AppendedFunc { sym_id: sym_id, end_offset: unit.text.len() })
+}
+
+// Emits a real multi-function x86_64 object file (Linux ELF64 `.o` or Windows PE/COFF `.obj`)
+// exercising ISA encoding, dual-ABI prologues/epilogues, SSE2, i128, atomics, RIP-relative
+// relocs, Win64 `__chkstk` + `__imp_` imports + `.pdata`/`.xdata` SEH unwind tables, and
+// `.data` pointer tables (`Abs64` relocations).
+pub fn direct_x86_64_emit_smoke_object(target: DirectTarget,
+                                       source_name: String) -> Result[DomainBytes, DirectError] {
+    let abi = target.abi()
+    let is_win = abi == DirectAbi.Win64
+    let mut unit = try ObjUnit.create()
+    defer unit.destroy()
+
+    let msg_sym = try unit.intern_cstr("kova direct_x86_64 smoke")
+    let puts_sym = unit.intern_sym("puts")
+    let chkstk_sym = unit.intern_sym("__chkstk")
+    let imp_exit_sym = if is_win { unit.intern_dll_import("ExitProcess") } else { unit.intern_sym("exit") }
+
+    // -----------------------------------------------------------------------
+    // Function 1: `kova_x64_add_i128` — i128 add/adc/sub/sbb/mul/imul + cmovcc/setcc + branch
+    // -----------------------------------------------------------------------
+    let mut code1 = try X64CodeBuf.with_capacity(256)
+    defer code1.destroy()
+    code1.base_offset = unit.text.len()
+    let f1_sym = unit.intern_sym("kova_x64_add_i128")
+    // RBX(3)|RBP(5)|RSI(6)|RDI(7) = 0x00E8 ; RBX(3)|RBP(5) = 0x0028
+    let f1_gpr_mask: u16 = if is_win { 0x00E8 } else { 0x0028 }
+    let p1 = try x64_emit_prologue(code1, abi, f1_sym, 32, f1_gpr_mask, 0, chkstk_sym)
+    defer p1.destroy()
+
+    // Add 128-bit pair (RDI:RSI + RDX:RCX -> RAX:RDX)
+    let skip_lbl = code1.new_label()
+    code1.mov_rr64(reg_rax(), reg_rdi())
+    code1.mov_rr64(reg_rbx(), reg_rsi())
+    code1.add_rr64(reg_rax(), reg_rdx())
+    code1.adc_rr64(reg_rbx(), reg_rcx())
+    code1.sub_rr64(reg_rax(), reg_r8())
+    code1.sbb_rr64(reg_rbx(), reg_r9())
+    code1.alu_rr(ALU_CMP, reg_rax(), reg_rbx(), 64)
+    code1.cmovcc64(X64Cond.G, reg_rax(), reg_rbx())
+    code1.setcc_zx64(X64Cond.E, reg_rdx())
+    code1.jcc_label(X64Cond.E, skip_lbl)
+    code1.mul_r64(reg_rbx())
+    code1.imul_rr64(reg_rax(), reg_rbx())
+    code1.jmp_label(skip_lbl)
+    code1.bind_label(skip_lbl)
+    code1.mov_rr64(reg_rdx(), reg_rbx())
+    x64_emit_epilogue(code1, p1)
+
+    let r1 = try append_code_func(unit, code1, "kova_x64_add_i128", true, false)
+    unit.add_unwind_info(x64_finalize_unwind(p1, r1.end_offset), p1.unwind_ops)
+
+    // -----------------------------------------------------------------------
+    // Function 2: `kova_x64_fp_atomic` — SSE2 scalar ops, Win64 XMM6..XMM7 save,
+    //             RIP-relative LEA, external call / Win64 `__imp_` call, lock cmpxchg/xadd
+    // -----------------------------------------------------------------------
+    let mut code2 = try X64CodeBuf.with_capacity(256)
+    defer code2.destroy()
+    code2.base_offset = unit.text.len()
+    let f2_sym = unit.intern_sym("kova_x64_fp_atomic")
+    // RBX(3)|RBP(5)|R12(12) = 0x1028 ; RBP(5)|R12(12) = 0x1020 ; XMM6|XMM7 = 0x00C0
+    let f2_gpr_mask: u16 = if is_win { 0x1028 } else { 0x1020 }
+    let f2_xmm_mask: u16 = if is_win { 0x00C0 } else { 0 }
+    let p2 = try x64_emit_prologue(code2, abi, f2_sym, 48, f2_gpr_mask, f2_xmm_mask, chkstk_sym)
+    defer p2.destroy()
+
+    code2.movsd_rr(xmm_6(), xmm_0())
+    code2.movsd_rr(xmm_7(), xmm_1())
+    code2.addsd(xmm_0(), xmm_1())
+    code2.subsd(xmm_0(), xmm_7())
+    code2.mulsd(xmm_0(), xmm_6())
+    code2.divsd(xmm_0(), xmm_1())
+    code2.ucomisd(xmm_0(), xmm_1())
+    code2.cvttsd2si(reg_rax(), xmm_0())
+    code2.cvtsi2sd(xmm_0(), reg_rax())
+    // Atomics on [R12 + 0]
+    code2.lock_cmpxchg(reg_r12(), 0, reg_rdx(), 8)
+    code2.lock_xadd(reg_r12(), 8, reg_rcx(), 4)
+    code2.mfence()
+    // RIP-relative rodata string + external call
+    if is_win {
+        code2.lea_rip_sym(reg_rcx(), msg_sym, 0)
+        code2.call_sym(puts_sym)
+        code2.mov_ri64(reg_rcx(), 0)
+        code2.call_rip_indirect_sym(imp_exit_sym)
+    } else {
+        code2.lea_rip_sym(reg_rdi(), msg_sym, 0)
+        code2.call_sym(puts_sym)
+    }
+    x64_emit_epilogue(code2, p2)
+
+    let r2 = try append_code_func(unit, code2, "kova_x64_fp_atomic", true, false)
+    unit.add_unwind_info(x64_finalize_unwind(p2, r2.end_offset), p2.unwind_ops)
+
+    // -----------------------------------------------------------------------
+    // Function 3: `kova_x64_big_frame` — >= 4096B stack frame (triggers Win64 `__chkstk`)
+    // -----------------------------------------------------------------------
+    let mut code3 = try X64CodeBuf.with_capacity(128)
+    defer code3.destroy()
+    code3.base_offset = unit.text.len()
+    let f3_sym = unit.intern_sym("kova_x64_big_frame")
+    // RBP(5)|RSI(6)|RDI(7) = 0x00E0
+    let p3 = try x64_emit_prologue(code3, abi, f3_sym, 4096, 0x00E0, 0, chkstk_sym)
+    defer p3.destroy()
+    code3.mov_ri64(reg_rax(), 42)
+    x64_emit_epilogue(code3, p3)
+
+    let r3 = try append_code_func(unit, code3, "kova_x64_big_frame", true, false)
+    unit.add_unwind_info(x64_finalize_unwind(p3, r3.end_offset), p3.unwind_ops)
+
+    // -----------------------------------------------------------------------
+    // Function 4 & 5: Weak function + Local function + `.data` pointer table (`Abs64`)
+    // -----------------------------------------------------------------------
+    let mut code4 = try X64CodeBuf.with_capacity(64)
+    defer code4.destroy()
+    code4.base_offset = unit.text.len()
+    let f4_sym = unit.intern_sym("kova_x64_weak_fn")
+    let p4 = try x64_emit_prologue(code4, abi, f4_sym, 0, 0x0020, 0, chkstk_sym)
+    defer p4.destroy()
+    code4.mov_ri64(reg_rax(), 7)
+    x64_emit_epilogue(code4, p4)
+    let r4 = try append_code_func(unit, code4, "kova_x64_weak_fn", false, true)
+    unit.add_unwind_info(x64_finalize_unwind(p4, r4.end_offset), p4.unwind_ops)
+
+    let mut code5 = try X64CodeBuf.with_capacity(64)
+    defer code5.destroy()
+    code5.base_offset = unit.text.len()
+    let f5_sym = unit.intern_sym("l_kova_x64_local_fn")
+    let p5 = try x64_emit_prologue(code5, abi, f5_sym, 0, 0x0020, 0, chkstk_sym)
+    defer p5.destroy()
+    code5.mov_ri64(reg_rax(), 99)
+    x64_emit_epilogue(code5, p5)
+    let r5 = try append_code_func(unit, code5, "l_kova_x64_local_fn", false, false)
+    unit.add_unwind_info(x64_finalize_unwind(p5, r5.end_offset), p5.unwind_ops)
+
+    let vtable_targets = DomainVec[u32].new()
+    defer vtable_targets.drop()
+    vtable_targets.push(r1.sym_id)
+    vtable_targets.push(r2.sym_id)
+    vtable_targets.push(r3.sym_id)
+    vtable_targets.push(r4.sym_id)
+    vtable_targets.push(r5.sym_id)
+    let _vt = try unit.define_ptr_table("kova_x64_smoke_vtable", true, vtable_targets)
+
+    return serialize_x64_object(target, unit, source_name)
+}

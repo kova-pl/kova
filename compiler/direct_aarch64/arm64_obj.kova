@@ -5,236 +5,13 @@
 
 package stage1.direct_aarch64.arm64_obj
 
-import stage1.direct_aarch64.arm64_ir.{DirectError, DirectTarget, align_up, a64_i64_u32, a64_u32_i64}
-import stage1.direct_aarch64.arm64_isa.{RelocEntry, RelocKind}
-import stage1.pir.cbpir_format.{CBPIR_NONE}
+import stage1.direct_common.direct_obj.{
+    ObjRelocEntry, ObjRelocKind, ObjSection, ObjSymDef, ObjSymKind, ObjUnit,
+    obj_sym_is_extdef, obj_sym_is_local, obj_sym_is_weak,
+}
+import stage1.direct_common.direct_types.{DirectError, DirectTarget, align_up, i64_to_u32, u32_to_i64}
 import stage1.storage.bytes.{DomainBytes}
-import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
-import std.fmt.{fmt_i64}
-
-pub enum ObjSection {
-    Text,
-    Rodata,
-    Data,
-}
-
-pub enum ObjSymKind {
-    LocalData,
-    LocalFunc,
-    GlobalFunc,
-    GlobalData,
-    WeakFunc,
-    WeakData,
-    ExternUndef,
-}
-
-pub struct ObjSymDef {
-    pub name: String,
-    pub kind: ObjSymKind,
-    pub section: ObjSection,
-    pub offset: i64,
-    pub size: i64,
-}
-
-pub struct ObjUnit {
-    pub text: DomainBytes,
-    pub rodata: DomainBytes,
-    pub data: DomainBytes,
-    pub syms: DomainVec[ObjSymDef],
-    pub sym_by_name: DomainMap[String, u32],
-    pub text_relocs: DomainVec[RelocEntry],
-    pub rodata_relocs: DomainVec[RelocEntry],
-    pub data_relocs: DomainVec[RelocEntry],
-    pub cstr_by_text: DomainMap[String, u32],
-    pub counters: DomainVec[i64],
-}
-
-impl ObjUnit {
-    pub fn create() -> Result[ObjUnit, DirectError] {
-        let text = DomainBytes.try_with_capacity(1024) catch {
-            return Err(DirectError.Encode("oom obj text"))
-        }
-        let rodata = DomainBytes.try_with_capacity(256) catch {
-            text.drop(); return Err(DirectError.Encode("oom obj rodata"))
-        }
-        let data = DomainBytes.try_with_capacity(64) catch {
-            rodata.drop(); text.drop(); return Err(DirectError.Encode("oom obj data"))
-        }
-        let syms = DomainVec[ObjSymDef].try_with_capacity(32) catch {
-            data.drop(); rodata.drop(); text.drop(); return Err(DirectError.Encode("oom obj syms"))
-        }
-        let text_relocs = DomainVec[RelocEntry].try_with_capacity(32) catch {
-            syms.drop(); data.drop(); rodata.drop(); text.drop(); return Err(DirectError.Encode("oom obj trelocs"))
-        }
-        let rodata_relocs = DomainVec[RelocEntry].try_with_capacity(8) catch {
-            text_relocs.drop(); syms.drop(); data.drop(); rodata.drop(); text.drop()
-            return Err(DirectError.Encode("oom obj rrelocs"))
-        }
-        let data_relocs = DomainVec[RelocEntry].try_with_capacity(8) catch {
-            rodata_relocs.drop(); text_relocs.drop(); syms.drop(); data.drop(); rodata.drop(); text.drop()
-            return Err(DirectError.Encode("oom obj drelocs"))
-        }
-        let counters = DomainVec[i64].new()
-        counters.push(0)
-        return Ok(ObjUnit {
-            text: text,
-            rodata: rodata,
-            data: data,
-            syms: syms,
-            sym_by_name: DomainMap[String, u32].with_capacity(64),
-            text_relocs: text_relocs,
-            rodata_relocs: rodata_relocs,
-            data_relocs: data_relocs,
-            cstr_by_text: DomainMap[String, u32].with_capacity(32),
-            counters: counters,
-        })
-    }
-
-    pub fn destroy(self) {
-        self.text.drop()
-        self.rodata.drop()
-        self.data.drop()
-        self.syms.drop()
-        self.sym_by_name.drop()
-        self.text_relocs.drop()
-        self.rodata_relocs.drop()
-        self.data_relocs.drop()
-        self.cstr_by_text.drop()
-        self.counters.drop()
-    }
-
-    // Intern an external/forward-referenced symbol by integer ID.
-    pub fn intern_sym(self, name: String) -> u32 {
-        if let Some(existing) = self.sym_by_name.get(name) {
-            return existing
-        }
-        let id = a64_i64_u32(self.syms.len())
-        self.syms.push(ObjSymDef {
-            name: name,
-            kind: ObjSymKind.ExternUndef,
-            section: ObjSection.Text,
-            offset: 0,
-            size: 0,
-        })
-        let _ = self.sym_by_name.insert(name, id)
-        return id
-    }
-
-    pub fn mark_weak(self, id: u32, is_func: bool) {
-        let mut syms = self.syms
-        let mut sym = syms.index_get(a64_u32_i64(id))
-        sym.kind = if is_func { ObjSymKind.WeakFunc } else { ObjSymKind.WeakData }
-        syms.index_set(a64_u32_i64(id), sym)
-    }
-
-    // Define (or upgrade from forward ExternUndef) a function symbol in `.text`.
-    pub fn define_func(self, name: String, is_global: bool, offset: i64, size: i64) -> u32 {
-        let kind = if is_global { ObjSymKind.GlobalFunc } else { ObjSymKind.LocalFunc }
-        if let Some(existing) = self.sym_by_name.get(name) {
-            let mut s = self.syms
-            s.index_set(a64_u32_i64(existing), ObjSymDef {
-                name: name, kind: kind, section: ObjSection.Text, offset: offset, size: size,
-            })
-            return existing
-        }
-        let id = a64_i64_u32(self.syms.len())
-        self.syms.push(ObjSymDef {
-            name: name, kind: kind, section: ObjSection.Text, offset: offset, size: size,
-        })
-        let _ = self.sym_by_name.insert(name, id)
-        return id
-    }
-
-    // Intern a NUL-terminated UTF-8 string into rodata and return its local symbol ID.
-    pub fn intern_cstr(self, text: String) -> Result[u32, DirectError] {
-        if let Some(existing) = self.cstr_by_text.get(text) {
-            return Ok(existing)
-        }
-        let off = self.rodata.len()
-        self.rodata.append_str(text) catch { return Err(DirectError.Encode("oom rodata cstr")) }
-        self.rodata.push_byte(0) catch { return Err(DirectError.Encode("oom rodata nul")) }
-        let size = self.rodata.len() - off
-        let id = a64_i64_u32(self.syms.len())
-        let cnt = self.counters.index_get(0)
-        let mut m = self.counters
-        m.index_set(0, cnt + 1)
-        let lname = "l_kstr_" + fmt_i64(cnt)
-        self.syms.push(ObjSymDef {
-            name: lname, kind: ObjSymKind.LocalData, section: ObjSection.Rodata, offset: off, size: size,
-        })
-        let _ = self.sym_by_name.insert(lname, id)
-        let _ = self.cstr_by_text.insert(text, id)
-        return Ok(id)
-    }
-
-    // Define an aligned global data blob in `.data` (or `.rodata`) and return its symbol ID.
-    pub fn define_data(self, name: String, is_global: bool, readonly: bool,
-                       align: i64, bytes: DomainBytes) -> Result[u32, DirectError] {
-        let target = if readonly { self.rodata } else { self.data }
-        let sec = if readonly { ObjSection.Rodata } else { ObjSection.Data }
-        let aligned = align_up(target.len(), if align < 1 { 1 } else { align })
-        while target.len() < aligned {
-            target.push_byte(0) catch { return Err(DirectError.Encode("oom data align")) }
-        }
-        let off = target.len()
-        target.append_bytes(bytes) catch { return Err(DirectError.Encode("oom data append")) }
-        let kind = if is_global { ObjSymKind.GlobalData } else { ObjSymKind.LocalData }
-        if let Some(existing) = self.sym_by_name.get(name) {
-            let mut s = self.syms
-            s.index_set(a64_u32_i64(existing), ObjSymDef {
-                name: name, kind: kind, section: sec, offset: off, size: bytes.len(),
-            })
-            return Ok(existing)
-        }
-        let id = a64_i64_u32(self.syms.len())
-        self.syms.push(ObjSymDef {
-            name: name, kind: kind, section: sec, offset: off, size: bytes.len(),
-        })
-        let _ = self.sym_by_name.insert(name, id)
-        return Ok(id)
-    }
-
-    // Define an 8-byte-aligned pointer array (e.g. CBPIR_GLOBAL_VTABLE) in `.data`
-    // (`__DATA,__data` on Mach-O arm64, `.data` on Linux ELF64) with `Abs64`
-    // (`ARM64_RELOC_UNSIGNED` / `R_AARCH64_ABS64`) relocations per non-null entry.
-    pub fn define_ptr_table(self, name: String, is_global: bool,
-                            target_syms: DomainVec[u32]) -> Result[u32, DirectError] {
-        let aligned = align_up(self.data.len(), 8)
-        while self.data.len() < aligned {
-            self.data.push_byte(0) catch { return Err(DirectError.Encode("oom ptr table align")) }
-        }
-        let base_off = self.data.len()
-        let n = target_syms.len()
-        for i in 0..n {
-            let sid = target_syms.index_get(i)
-            let slot_off = self.data.len()
-            for _ in 0..8 {
-                self.data.push_byte(0) catch { return Err(DirectError.Encode("oom ptr table entry")) }
-            }
-            if sid != CBPIR_NONE {
-                self.data_relocs.push(RelocEntry {
-                    offset: slot_off, sym_id: sid, kind: RelocKind.Abs64, addend: 0,
-                })
-            }
-        }
-        let kind = if is_global { ObjSymKind.GlobalData } else { ObjSymKind.LocalData }
-        let size = self.data.len() - base_off
-        if let Some(existing) = self.sym_by_name.get(name) {
-            let mut s = self.syms
-            s.index_set(a64_u32_i64(existing), ObjSymDef {
-                name: name, kind: kind, section: ObjSection.Data, offset: base_off, size: size,
-            })
-            return Ok(existing)
-        }
-        let id = a64_i64_u32(self.syms.len())
-        self.syms.push(ObjSymDef {
-            name: name, kind: kind, section: ObjSection.Data, offset: base_off, size: size,
-        })
-        let _ = self.sym_by_name.insert(name, id)
-        return Ok(id)
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Binary Helper Primitives
@@ -291,6 +68,7 @@ pub fn serialize_arm64_object(target: DirectTarget, unit: ObjUnit, source: Strin
     return match target {
         DirectTarget.MacOsArm64 => serialize_object_with(MachOArm64Emitter {}, unit, source),
         DirectTarget.LinuxAarch64 => serialize_object_with(Elf64Arm64Emitter {}, unit, source),
+        _ => Err(DirectError.Fallback("non-aarch64 target in arm64_obj")),
     }
 }
 
@@ -299,29 +77,11 @@ pub fn serialize_arm64_object(target: DirectTarget, unit: ObjUnit, source: Strin
 // ---------------------------------------------------------------------------
 pub struct MachOArm64Emitter {}
 
-fn macho_is_local(kind: ObjSymKind) -> bool {
-    return match kind {
-        ObjSymKind.LocalData => true,
-        ObjSymKind.LocalFunc => true,
-        _ => false,
-    }
-}
-
-fn macho_is_extdef(kind: ObjSymKind) -> bool {
-    return match kind {
-        ObjSymKind.GlobalFunc => true,
-        ObjSymKind.GlobalData => true,
-        ObjSymKind.WeakData => true,
-        ObjSymKind.WeakFunc => true,
-        _ => false,
-    }
-}
-
-fn macho_reloc_pair(rel: RelocEntry, macho_sym_idx: u32, out: DomainBytes) -> Result[i64, DirectError] {
+fn macho_reloc_pair(rel: ObjRelocEntry, macho_sym_idx: u32, out: DomainBytes) -> Result[i64, DirectError] {
     let mut written: i64 = 0
-    if rel.addend != 0 && match rel.kind { RelocKind.Page21 => true, RelocKind.PageOff12 => true, _ => false } {
+    if rel.addend != 0 && match rel.kind { ObjRelocKind.Arm64Page21 => true, ObjRelocKind.Arm64PageOff12 => true, _ => false } {
         // ARM64_RELOC_ADDEND (type=10, r_extern=0, r_length=2, r_pcrel=0, r_symbolnum=signed24 addend)
-        let add24 = builtin.to[u64](a64_i64_u32(rel.addend) & 0x00ffffff)
+        let add24 = builtin.to[u64](i64_to_u32(rel.addend) & 0x00ffffff)
         let info = add24 | (2 << 25) | (10 << 28)
         try put_le(out, builtin.bitcast[u64](rel.offset), 4)
         try put_le(out, info, 4)
@@ -329,10 +89,11 @@ fn macho_reloc_pair(rel: RelocEntry, macho_sym_idx: u32, out: DomainBytes) -> Re
     }
     let sym24 = builtin.to[u64](macho_sym_idx & 0x00ffffff)
     let info: u64 = match rel.kind {
-        RelocKind.Branch26 => sym24 | (1 << 24) | (2 << 25) | (1 << 27) | (2 << 28),
-        RelocKind.Page21 => sym24 | (1 << 24) | (2 << 25) | (1 << 27) | (3 << 28),
-        RelocKind.PageOff12 => sym24 | (0 << 24) | (2 << 25) | (1 << 27) | (4 << 28),
-        RelocKind.Abs64 => sym24 | (0 << 24) | (3 << 25) | (1 << 27) | (0 << 28),
+        ObjRelocKind.Arm64Branch26 => sym24 | (1 << 24) | (2 << 25) | (1 << 27) | (2 << 28),
+        ObjRelocKind.Arm64Page21 => sym24 | (1 << 24) | (2 << 25) | (1 << 27) | (3 << 28),
+        ObjRelocKind.Arm64PageOff12 => sym24 | (0 << 24) | (2 << 25) | (1 << 27) | (4 << 28),
+        ObjRelocKind.Abs64 => sym24 | (0 << 24) | (3 << 25) | (1 << 27) | (0 << 28),
+        _ => { return Err(DirectError.Encode("non-aarch64 reloc kind in MachOArm64Emitter")) },
     }
     try put_le(out, builtin.bitcast[u64](rel.offset), 4)
     try put_le(out, info, 4)
@@ -362,9 +123,9 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
 
         let mut nlocals: i64 = 0
         for i in 0..nsyms {
-            if macho_is_local(unit.syms.index_get(i).kind) {
+            if obj_sym_is_local(unit.syms.index_get(i).kind) {
                 let mut m = old_to_new
-                m.index_set(i, a64_i64_u32(ordered.len()))
+                m.index_set(i, i64_to_u32(ordered.len()))
                 ordered.push(i)
                 nlocals += 1
             }
@@ -372,9 +133,9 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
         let iextdef = ordered.len()
         let mut nextdef: i64 = 0
         for i in 0..nsyms {
-            if macho_is_extdef(unit.syms.index_get(i).kind) {
+            if obj_sym_is_extdef(unit.syms.index_get(i).kind) {
                 let mut m = old_to_new
-                m.index_set(i, a64_i64_u32(ordered.len()))
+                m.index_set(i, i64_to_u32(ordered.len()))
                 ordered.push(i)
                 nextdef += 1
             }
@@ -383,9 +144,9 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
         let mut nundef: i64 = 0
         for i in 0..nsyms {
             let k = unit.syms.index_get(i).kind
-            if !macho_is_local(k) && !macho_is_extdef(k) {
+            if !obj_sym_is_local(k) && !obj_sym_is_extdef(k) {
                 let mut m = old_to_new
-                m.index_set(i, a64_i64_u32(ordered.len()))
+                m.index_set(i, i64_to_u32(ordered.len()))
                 ordered.push(i)
                 nundef += 1
             }
@@ -452,7 +213,7 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
         let mut text_nreloc: i64 = 0
         for i in 0..unit.text_relocs.len() {
             let rel = unit.text_relocs.index_get(i)
-            let sym_idx = old_to_new.index_get(a64_u32_i64(rel.sym_id))
+            let sym_idx = old_to_new.index_get(u32_to_i64(rel.sym_id))
             let n = macho_reloc_pair(rel, sym_idx, out) catch err { out.drop(); return Err(err) }
             text_nreloc += n
         }
@@ -462,7 +223,7 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
         if has_rodata {
             for i in 0..unit.rodata_relocs.len() {
                 let rel = unit.rodata_relocs.index_get(i)
-                let sym_idx = old_to_new.index_get(a64_u32_i64(rel.sym_id))
+                let sym_idx = old_to_new.index_get(u32_to_i64(rel.sym_id))
                 let n = macho_reloc_pair(rel, sym_idx, out) catch err { out.drop(); return Err(err) }
                 rodata_nreloc += n
             }
@@ -473,7 +234,7 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
         if has_data {
             for i in 0..unit.data_relocs.len() {
                 let rel = unit.data_relocs.index_get(i)
-                let sym_idx = old_to_new.index_get(a64_u32_i64(rel.sym_id))
+                let sym_idx = old_to_new.index_get(u32_to_i64(rel.sym_id))
                 let n = macho_reloc_pair(rel, sym_idx, out) catch err { out.drop(); return Err(err) }
                 data_nreloc += n
             }
@@ -490,12 +251,12 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
 
         for i in 0..ordered.len() {
             let sym = unit.syms.index_get(ordered.index_get(i))
-            let is_loc = macho_is_local(sym.kind)
-            let is_ext = macho_is_extdef(sym.kind)
+            let is_loc = obj_sym_is_local(sym.kind)
+            let is_ext = obj_sym_is_extdef(sym.kind)
             // Materialize `_` prefix ONCE here for external/undefined symbols!
             let full_name = if is_loc { sym.name } else { "_" + sym.name }
             let strx = append_cstr(strtab, full_name) catch err { out.drop(); return Err(err) }
-            let weak = match sym.kind { ObjSymKind.WeakFunc => true, ObjSymKind.WeakData => true, _ => false }
+            let weak = obj_sym_is_weak(sym.kind)
             let n_type: u64 = if weak { 0x1f } else if is_loc { 0x0e } else if is_ext { 0x0f } else { 0x01 }
             let mut n_sect: u64 = 0
             let mut n_value: u64 = 0
@@ -627,12 +388,13 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
 // ---------------------------------------------------------------------------
 pub struct Elf64Arm64Emitter {}
 
-fn elf_reloc_type(kind: RelocKind) -> u64 {
+fn elf_reloc_type(kind: ObjRelocKind) -> Result[u64, DirectError] {
     return match kind {
-        RelocKind.Abs64 => 257,       // R_AARCH64_ABS64
-        RelocKind.Page21 => 275,      // R_AARCH64_ADR_PREL_PG_HI21
-        RelocKind.PageOff12 => 277,   // R_AARCH64_ADD_ABS_LO12_NC
-        RelocKind.Branch26 => 283,    // R_AARCH64_CALL26
+        ObjRelocKind.Abs64 => Ok(257),            // R_AARCH64_ABS64
+        ObjRelocKind.Arm64Page21 => Ok(275),      // R_AARCH64_ADR_PREL_PG_HI21
+        ObjRelocKind.Arm64PageOff12 => Ok(277),   // R_AARCH64_ADD_ABS_LO12_NC
+        ObjRelocKind.Arm64Branch26 => Ok(283),    // R_AARCH64_CALL26
+        _ => Err(DirectError.Encode("non-aarch64 reloc kind in Elf64Arm64Emitter")),
     }
 }
 
@@ -666,14 +428,14 @@ fn elf_append_sym(symtab: DomainBytes, name: u64, info: u64, shndx: u64,
     return Ok(void)
 }
 
-fn elf_build_rela(relocs: DomainVec[RelocEntry], sym_map: DomainVec[u32]) -> Result[DomainBytes, DirectError] {
+fn elf_build_rela(relocs: DomainVec[ObjRelocEntry], sym_map: DomainVec[u32]) -> Result[DomainBytes, DirectError] {
     let buf = DomainBytes.try_with_capacity(relocs.len() * 24) catch {
         return Err(DirectError.Encode("oom elf rela"))
     }
     for i in 0..relocs.len() {
         let rel = relocs.index_get(i)
-        let sym_idx = builtin.to[u64](sym_map.index_get(a64_u32_i64(rel.sym_id)))
-        let rtype = elf_reloc_type(rel.kind)
+        let sym_idx = builtin.to[u64](sym_map.index_get(u32_to_i64(rel.sym_id)))
+        let rtype = elf_reloc_type(rel.kind) catch err { buf.drop(); return Err(err) }
         put_le(buf, builtin.bitcast[u64](rel.offset), 8) catch err { buf.drop(); return Err(err) }
         put_le(buf, (sym_idx << 32) | rtype, 8) catch err { buf.drop(); return Err(err) }
         put_le(buf, builtin.bitcast[u64](rel.addend), 8) catch err { buf.drop(); return Err(err) }
@@ -769,8 +531,8 @@ impl Arm64ObjEmitter for Elf64Arm64Emitter {
         // Pass 1: Local symbols (STB_LOCAL = 0)
         for i in 0..nsyms {
             let s = unit.syms.index_get(i)
-            if macho_is_local(s.kind) {
-                let elf_idx = a64_i64_u32(symtab.len() / 24)
+            if obj_sym_is_local(s.kind) {
+                let elf_idx = i64_to_u32(symtab.len() / 24)
                 let mut m = sym_map
                 m.index_set(i, elf_idx)
                 let nm = append_cstr(strtab, s.name) catch err { out.drop(); return Err(err) }
@@ -789,8 +551,8 @@ impl Arm64ObjEmitter for Elf64Arm64Emitter {
         // Pass 2: Global defined + undefined extern symbols (STB_GLOBAL = 1)
         for i in 0..nsyms {
             let s = unit.syms.index_get(i)
-            if !macho_is_local(s.kind) {
-                let elf_idx = a64_i64_u32(symtab.len() / 24)
+            if !obj_sym_is_local(s.kind) {
+                let elf_idx = i64_to_u32(symtab.len() / 24)
                 let mut m = sym_map
                 m.index_set(i, elf_idx)
                 let nm = append_cstr(strtab, s.name) catch err { out.drop(); return Err(err) }

@@ -25,6 +25,9 @@ pub const ELF_ALLOC: u64 = 2
 pub const ELF_EXEC: u64 = 4
 pub const ELF_OBJECT: u8 = 1
 pub const ELF_FUNC: u8 = 2
+pub const ELF_BIND_LOCAL: u8 = 0
+pub const ELF_BIND_GLOBAL: u8 = 1
+pub const ELF_BIND_WEAK: u8 = 2
 
 pub enum ElfError {
     OutOfMemory,
@@ -44,6 +47,15 @@ pub struct ElfSymbol {
     pub offset: i64,
     pub size: i64,
     pub kind: u8,
+}
+
+pub struct ElfSymbolEx {
+    pub name: String,
+    pub section: String,
+    pub offset: i64,
+    pub size: i64,
+    pub kind: u8,
+    pub binding: u8,
 }
 
 pub struct ElfRelocation {
@@ -214,16 +226,37 @@ fn append_relocations(sections: Sections, machine: ElfMachine, name: String, rel
 pub fn build_elf64_relocatable(machine: ElfMachine, source: String, text: DomainBytes,
     definitions: DomainVec[ElfSymbol], externals: DomainVec[String], text_relocations: DomainVec[ElfRelocation],
     extras: DomainVec[ElfExtraSection]) -> Result[DomainBytes, ElfError] {
+    let defs_ex = DomainVec[ElfSymbolEx].new()
+    defer defs_ex.drop()
+    let mut i = 0
+    while i < definitions.len() {
+        let def = definitions.index_get(i)
+        defs_ex.push(ElfSymbolEx {
+            name: def.name,
+            section: def.section,
+            offset: def.offset,
+            size: def.size,
+            kind: def.kind,
+            binding: ELF_BIND_GLOBAL,
+        })
+        i += 1
+    }
+    return build_elf64_relocatable_ex(machine, source, text, defs_ex, externals, text_relocations, extras)
+}
+
+pub fn build_elf64_relocatable_ex(machine: ElfMachine, source: String, text: DomainBytes,
+    definitions: DomainVec[ElfSymbolEx], externals: DomainVec[String], text_relocations: DomainVec[ElfRelocation],
+    extras: DomainVec[ElfExtraSection]) -> Result[DomainBytes, ElfError] {
     let out = try binary_buffer(ELF_HEADER_SIZE)
-    encode_elf(out, machine, source, text, definitions, externals, text_relocations, extras) catch error {
+    encode_elf_ex(out, machine, source, text, definitions, externals, text_relocations, extras) catch error {
         out.drop()
         return Err(error)
     }
     return Ok(out)
 }
 
-fn encode_elf(out: DomainBytes, machine: ElfMachine, source: String, text: DomainBytes,
-    definitions: DomainVec[ElfSymbol], externals: DomainVec[String], text_relocations: DomainVec[ElfRelocation],
+fn encode_elf_ex(out: DomainBytes, machine: ElfMachine, source: String, text: DomainBytes,
+    definitions: DomainVec[ElfSymbolEx], externals: DomainVec[String], text_relocations: DomainVec[ElfRelocation],
     extras: DomainVec[ElfExtraSection]) -> Result[void, ElfError] {
     if !binary_name_valid(source) { return Err(ElfError.InvalidName) }
     if extras.len() >= 0xff00 - 6 { return Err(ElfError.TooLarge) }
@@ -273,19 +306,40 @@ fn encode_elf(out: DomainBytes, machine: ElfMachine, source: String, text: Domai
         try append_symbol(symtab, mapping, 0, 1, 0, 0) // AArch64 code mapping symbol.
     }
 
+    // Emit STB_LOCAL defined symbols before `first_global` (ELF64 symtab ordering invariant).
+    i = 0
+    while i < definitions.len() {
+        let def = definitions.index_get(i)
+        if def.binding == ELF_BIND_LOCAL {
+            if !binary_name_valid(def.name) { return Err(ElfError.InvalidName) }
+            if symbols.contains(def.name) { return Err(ElfError.DuplicateSymbol) }
+            let Some(section) = by_name.get(def.section) else { return Err(ElfError.InvalidSection) }
+            if def.kind > ELF_FUNC || def.offset < 0 || def.size < 0 ||
+                def.offset > section.size || def.size > section.size - def.offset { return Err(ElfError.InvalidSymbol) }
+            let name = try append_string(strings, def.name)
+            let _ = symbols.insert(def.name, builtin.lossy_to[u64](symtab.len() / SYMBOL_SIZE))
+            try append_symbol(symtab, name, builtin.to[u64](def.kind), section.index,
+                builtin.lossy_to[u64](def.offset), builtin.lossy_to[u64](def.size))
+        }
+        i += 1
+    }
+
     let first_global = builtin.lossy_to[u64](symtab.len() / SYMBOL_SIZE)
     i = 0
     while i < definitions.len() {
         let def = definitions.index_get(i)
-        if !binary_name_valid(def.name) { return Err(ElfError.InvalidName) }
-        if symbols.contains(def.name) { return Err(ElfError.DuplicateSymbol) }
-        let Some(section) = by_name.get(def.section) else { return Err(ElfError.InvalidSection) }
-        if def.kind > ELF_FUNC || def.offset < 0 || def.size < 0 ||
-            def.offset > section.size || def.size > section.size - def.offset { return Err(ElfError.InvalidSymbol) }
-        let name = try append_string(strings, def.name)
-        let _ = symbols.insert(def.name, builtin.lossy_to[u64](symtab.len() / SYMBOL_SIZE))
-        try append_symbol(symtab, name, 0x10 | builtin.to[u64](def.kind), section.index,
-            builtin.lossy_to[u64](def.offset), builtin.lossy_to[u64](def.size))
+        if def.binding != ELF_BIND_LOCAL {
+            if !binary_name_valid(def.name) { return Err(ElfError.InvalidName) }
+            if symbols.contains(def.name) { return Err(ElfError.DuplicateSymbol) }
+            let Some(section) = by_name.get(def.section) else { return Err(ElfError.InvalidSection) }
+            if def.kind > ELF_FUNC || def.binding > ELF_BIND_WEAK || def.offset < 0 || def.size < 0 ||
+                def.offset > section.size || def.size > section.size - def.offset { return Err(ElfError.InvalidSymbol) }
+            let name = try append_string(strings, def.name)
+            let _ = symbols.insert(def.name, builtin.lossy_to[u64](symtab.len() / SYMBOL_SIZE))
+            let bind_bits = builtin.to[u64](def.binding) << 4
+            try append_symbol(symtab, name, bind_bits | builtin.to[u64](def.kind), section.index,
+                builtin.lossy_to[u64](def.offset), builtin.lossy_to[u64](def.size))
+        }
         i += 1
     }
 

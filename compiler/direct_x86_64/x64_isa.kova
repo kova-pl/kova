@@ -1,0 +1,1117 @@
+//! Strongly-typed x86_64 ISA encoder & fast `X64CodeBuf` on `direct_common` types.
+//! Supports GPR/ALU/shifts/div/cmovcc/setcc, RIP-relative LEA/MOV/CALL (incl. Win64 `__imp_`
+//! indirect calls), SSE2 scalar floating-point (`XMM0..XMM15`), `i128` multi-precision
+//! (`add/adc/sub/sbb/mul/imul/shld/shrd`), atomics (`lock cmpxchg`/`lock xadd`/`mfence`),
+//! and Win64 `__chkstk` stack-probe emission.
+
+package stage1.direct_x86_64.x64_isa
+
+import stage1.direct_common.direct_obj.{ObjRelocEntry, ObjRelocKind}
+import stage1.direct_common.direct_types.{DirectError, i64_to_u32, u32_to_i64}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+
+// Strongly-typed x86_64 General Purpose Register (0..15)
+pub struct X64Reg {
+    pub raw: u8,
+}
+
+impl X64Reg {
+    pub fn code(self) -> u8 { return self.raw & 15 }
+    pub fn low3(self) -> u8 { return self.raw & 7 }
+    pub fn is_ext(self) -> bool { return (self.raw & 8) != 0 }
+    pub fn eq(self, other: X64Reg) -> bool { return self.raw == other.raw }
+}
+
+pub const REG_RAX: u8 = 0
+pub const REG_RCX: u8 = 1
+pub const REG_RDX: u8 = 2
+pub const REG_RBX: u8 = 3
+pub const REG_RSP: u8 = 4
+pub const REG_RBP: u8 = 5
+pub const REG_RSI: u8 = 6
+pub const REG_RDI: u8 = 7
+pub const REG_R8: u8 = 8
+pub const REG_R9: u8 = 9
+pub const REG_R10: u8 = 10
+pub const REG_R11: u8 = 11
+pub const REG_R12: u8 = 12
+pub const REG_R13: u8 = 13
+pub const REG_R14: u8 = 14
+pub const REG_R15: u8 = 15
+
+pub fn x64_reg(raw: u8) -> X64Reg { return X64Reg { raw: raw & 15 } }
+pub fn reg_rax() -> X64Reg { return X64Reg { raw: REG_RAX } }
+pub fn reg_rcx() -> X64Reg { return X64Reg { raw: REG_RCX } }
+pub fn reg_rdx() -> X64Reg { return X64Reg { raw: REG_RDX } }
+pub fn reg_rbx() -> X64Reg { return X64Reg { raw: REG_RBX } }
+pub fn reg_rsp() -> X64Reg { return X64Reg { raw: REG_RSP } }
+pub fn reg_rbp() -> X64Reg { return X64Reg { raw: REG_RBP } }
+pub fn reg_rsi() -> X64Reg { return X64Reg { raw: REG_RSI } }
+pub fn reg_rdi() -> X64Reg { return X64Reg { raw: REG_RDI } }
+pub fn reg_r8() -> X64Reg { return X64Reg { raw: REG_R8 } }
+pub fn reg_r9() -> X64Reg { return X64Reg { raw: REG_R9 } }
+pub fn reg_r10() -> X64Reg { return X64Reg { raw: REG_R10 } }
+pub fn reg_r11() -> X64Reg { return X64Reg { raw: REG_R11 } }
+pub fn reg_r12() -> X64Reg { return X64Reg { raw: REG_R12 } }
+pub fn reg_r13() -> X64Reg { return X64Reg { raw: REG_R13 } }
+pub fn reg_r14() -> X64Reg { return X64Reg { raw: REG_R14 } }
+pub fn reg_r15() -> X64Reg { return X64Reg { raw: REG_R15 } }
+
+// Strongly-typed SSE2 XMM Register (0..15)
+pub struct X64Xmm {
+    pub raw: u8,
+}
+
+impl X64Xmm {
+    pub fn code(self) -> u8 { return self.raw & 15 }
+    pub fn low3(self) -> u8 { return self.raw & 7 }
+    pub fn is_ext(self) -> bool { return (self.raw & 8) != 0 }
+    pub fn eq(self, other: X64Xmm) -> bool { return self.raw == other.raw }
+}
+
+pub fn x64_xmm(raw: u8) -> X64Xmm { return X64Xmm { raw: raw & 15 } }
+pub fn xmm_0() -> X64Xmm { return X64Xmm { raw: 0 } }
+pub fn xmm_1() -> X64Xmm { return X64Xmm { raw: 1 } }
+pub fn xmm_2() -> X64Xmm { return X64Xmm { raw: 2 } }
+pub fn xmm_3() -> X64Xmm { return X64Xmm { raw: 3 } }
+pub fn xmm_4() -> X64Xmm { return X64Xmm { raw: 4 } }
+pub fn xmm_5() -> X64Xmm { return X64Xmm { raw: 5 } }
+pub fn xmm_6() -> X64Xmm { return X64Xmm { raw: 6 } }
+pub fn xmm_7() -> X64Xmm { return X64Xmm { raw: 7 } }
+pub fn xmm_8() -> X64Xmm { return X64Xmm { raw: 8 } }
+pub fn xmm_9() -> X64Xmm { return X64Xmm { raw: 9 } }
+pub fn xmm_10() -> X64Xmm { return X64Xmm { raw: 10 } }
+pub fn xmm_11() -> X64Xmm { return X64Xmm { raw: 11 } }
+pub fn xmm_12() -> X64Xmm { return X64Xmm { raw: 12 } }
+pub fn xmm_13() -> X64Xmm { return X64Xmm { raw: 13 } }
+pub fn xmm_14() -> X64Xmm { return X64Xmm { raw: 14 } }
+pub fn xmm_15() -> X64Xmm { return X64Xmm { raw: 15 } }
+
+// Condition codes (x86_64 4-bit cc)
+pub enum X64Cond {
+    O, No, B, Ae, E, Ne, Be, A, S, Ns, P, Np, L, Ge, Le, G,
+}
+
+impl X64Cond {
+    pub fn code(self) -> u8 {
+        return match self {
+            X64Cond.O => 0,
+            X64Cond.No => 1,
+            X64Cond.B => 2,
+            X64Cond.Ae => 3,
+            X64Cond.E => 4,
+            X64Cond.Ne => 5,
+            X64Cond.Be => 6,
+            X64Cond.A => 7,
+            X64Cond.S => 8,
+            X64Cond.Ns => 9,
+            X64Cond.P => 10,
+            X64Cond.Np => 11,
+            X64Cond.L => 12,
+            X64Cond.Ge => 13,
+            X64Cond.Le => 14,
+            X64Cond.G => 15,
+        }
+    }
+
+    pub fn invert(self) -> X64Cond {
+        return match self {
+            X64Cond.O => X64Cond.No,
+            X64Cond.No => X64Cond.O,
+            X64Cond.B => X64Cond.Ae,
+            X64Cond.Ae => X64Cond.B,
+            X64Cond.E => X64Cond.Ne,
+            X64Cond.Ne => X64Cond.E,
+            X64Cond.Be => X64Cond.A,
+            X64Cond.A => X64Cond.Be,
+            X64Cond.S => X64Cond.Ns,
+            X64Cond.Ns => X64Cond.S,
+            X64Cond.P => X64Cond.Np,
+            X64Cond.Np => X64Cond.P,
+            X64Cond.L => X64Cond.Ge,
+            X64Cond.Ge => X64Cond.L,
+            X64Cond.Le => X64Cond.G,
+            X64Cond.G => X64Cond.Le,
+        }
+    }
+}
+
+pub const ALU_ADD: u8 = 0
+pub const ALU_OR: u8 = 1
+pub const ALU_AND: u8 = 4
+pub const ALU_SUB: u8 = 5
+pub const ALU_XOR: u8 = 6
+pub const ALU_CMP: u8 = 7
+pub const ALU_IMUL: u8 = 8
+pub const ALU_TEST: u8 = 9
+
+pub const SHIFT_SHL: u8 = 4
+pub const SHIFT_SHR: u8 = 5
+pub const SHIFT_SAR: u8 = 7
+
+pub struct X64Fixup {
+    pub patch_offset: i64,
+    pub next_ip: i64,
+    pub label_id: u32,
+}
+
+pub struct X64CodeBuf {
+    pub buf: DomainBytes,
+    pub labels: DomainVec[Option[i32]],
+    pub fixups: DomainVec[X64Fixup],
+    pub relocs: DomainVec[ObjRelocEntry],
+    pub base_offset: i64,
+}
+
+pub fn x64_fits_i8(v: i64) -> bool {
+    return v >= -128 && v <= 127
+}
+
+pub fn x64_fits_i32(v: i64) -> bool {
+    return v >= -2147483648 && v <= 2147483647
+}
+
+impl X64CodeBuf {
+    pub fn with_capacity(bytes_cap: i64) -> Result[X64CodeBuf, DirectError] {
+        let cap = if bytes_cap < 64 { 64 } else { bytes_cap }
+        let buf = DomainBytes.try_with_capacity(cap) catch {
+            return Err(DirectError.Encode("oom x64 code buffer"))
+        }
+        let labels = DomainVec[Option[i32]].try_with_capacity(16) catch {
+            buf.drop()
+            return Err(DirectError.Encode("oom x64 label table"))
+        }
+        let fixups = DomainVec[X64Fixup].try_with_capacity(16) catch {
+            labels.drop(); buf.drop()
+            return Err(DirectError.Encode("oom x64 fixup table"))
+        }
+        let relocs = DomainVec[ObjRelocEntry].try_with_capacity(16) catch {
+            fixups.drop(); labels.drop(); buf.drop()
+            return Err(DirectError.Encode("oom x64 reloc table"))
+        }
+        return Ok(X64CodeBuf {
+            buf: buf,
+            labels: labels,
+            fixups: fixups,
+            relocs: relocs,
+            base_offset: 0,
+        })
+    }
+
+    pub fn destroy(self) {
+        self.buf.drop()
+        self.labels.drop()
+        self.fixups.drop()
+        self.relocs.drop()
+    }
+
+    pub fn pos(self) -> i64 { return self.buf.len() }
+
+    pub fn emit_u8(self, b: u8) {
+        self.buf.push_byte(b) catch {}
+    }
+
+    pub fn emit_b(self, b: i64) {
+        self.buf.push_byte(builtin.truncate[u8](builtin.bitcast[u64](b))) catch {}
+    }
+
+    pub fn emit_u16(self, v: u16) {
+        let u = builtin.to[u64](v)
+        self.emit_u8(builtin.truncate[u8](u))
+        self.emit_u8(builtin.truncate[u8](u >> 8))
+    }
+
+    pub fn emit_i32(self, v: i64) {
+        let u = builtin.bitcast[u64](v)
+        self.emit_u8(builtin.truncate[u8](u))
+        self.emit_u8(builtin.truncate[u8](u >> 8))
+        self.emit_u8(builtin.truncate[u8](u >> 16))
+        self.emit_u8(builtin.truncate[u8](u >> 24))
+    }
+
+    pub fn emit_u64(self, u: u64) {
+        for i in 0..8 {
+            self.emit_u8(builtin.truncate[u8](u >> builtin.bitcast[u64](i * 8)))
+        }
+    }
+
+    pub fn patch_i32(self, offset: i64, v: i64) {
+        let u = builtin.bitcast[u64](v)
+        self.buf.set(offset, builtin.truncate[u8](u)) catch {}
+        self.buf.set(offset + 1, builtin.truncate[u8](u >> 8)) catch {}
+        self.buf.set(offset + 2, builtin.truncate[u8](u >> 16)) catch {}
+        self.buf.set(offset + 3, builtin.truncate[u8](u >> 24)) catch {}
+    }
+
+    pub fn new_label(self) -> u32 {
+        let id = i64_to_u32(self.labels.len())
+        self.labels.push(None)
+        return id
+    }
+
+    pub fn bind_label(self, label_id: u32) {
+        let idx = u32_to_i64(label_id)
+        let mut lbls = self.labels
+        lbls.index_set(idx, Some(builtin.truncate[i32](self.buf.len())))
+    }
+
+    pub fn patch_branches(self) -> Result[void, DirectError] {
+        for i in 0..self.fixups.len() {
+            let fx = self.fixups.index_get(i)
+            let lidx = u32_to_i64(fx.label_id)
+            if lidx < 0 || lidx >= self.labels.len() {
+                return Err(DirectError.Encode("x64 branch fixup label out of range"))
+            }
+            let Some(target_i32) = self.labels.index_get(lidx) else {
+                return Err(DirectError.Encode("unbound x64 branch label " + fmt_i64(lidx)))
+            }
+            let rel = builtin.to[i64](target_i32) - fx.next_ip
+            if !x64_fits_i32(rel) {
+                return Err(DirectError.Fallback("x64 branch displacement exceeds 32-bit range"))
+            }
+            self.patch_i32(fx.patch_offset, rel)
+        }
+        self.fixups.clear()
+        return Ok(void)
+    }
+
+    // --- REX / ModRM / SIB Primitives ---
+    pub fn rex(self, w: bool, r: u8, x: u8, b: u8, force_byte: bool) {
+        let mut bits: u8 = 0
+        if w { bits = bits | 8 }
+        if (r & 8) != 0 { bits = bits | 4 }
+        if (x & 8) != 0 { bits = bits | 2 }
+        if (b & 8) != 0 { bits = bits | 1 }
+        if bits != 0 || force_byte {
+            self.emit_u8(0x40 | bits)
+        }
+    }
+
+    pub fn modrm(self, md: u8, reg: u8, rm: u8) {
+        self.emit_u8(((md & 3) << 6) | ((reg & 7) << 3) | (rm & 7))
+    }
+
+    pub fn sib(self, scale_bits: u8, index: u8, base: u8) {
+        self.emit_u8(((scale_bits & 3) << 6) | ((index & 7) << 3) | (base & 7))
+    }
+
+    pub fn mem_modrm(self, reg_field: u8, base: X64Reg, disp: i64) {
+        let low = base.low3()
+        let need_sib = low == 4
+        if disp == 0 && low != 5 {
+            self.modrm(0, reg_field, low)
+            if need_sib { self.emit_u8(0x24) }
+        } else if x64_fits_i8(disp) {
+            self.modrm(1, reg_field, low)
+            if need_sib { self.emit_u8(0x24) }
+            self.emit_b(disp & 255)
+        } else {
+            self.modrm(2, reg_field, low)
+            if need_sib { self.emit_u8(0x24) }
+            self.emit_i32(disp)
+        }
+    }
+
+    pub fn mem_sib_modrm(self, reg_field: u8, base: X64Reg, index: X64Reg, scale_bits: u8, disp: i64) {
+        let blow = base.low3()
+        if disp == 0 && blow != 5 {
+            self.modrm(0, reg_field, 4)
+            self.sib(scale_bits, index.low3(), blow)
+        } else if x64_fits_i8(disp) {
+            self.modrm(1, reg_field, 4)
+            self.sib(scale_bits, index.low3(), blow)
+            self.emit_b(disp & 255)
+        } else {
+            self.modrm(2, reg_field, 4)
+            self.sib(scale_bits, index.low3(), blow)
+            self.emit_i32(disp)
+        }
+    }
+
+    // --- Stack & Control Flow ---
+    pub fn push(self, reg: X64Reg) {
+        if reg.is_ext() { self.emit_u8(0x41) }
+        self.emit_u8(0x50 + reg.low3())
+    }
+
+    pub fn pop(self, reg: X64Reg) {
+        if reg.is_ext() { self.emit_u8(0x41) }
+        self.emit_u8(0x58 + reg.low3())
+    }
+
+    pub fn ret(self) { self.emit_u8(0xC3) }
+    pub fn nop(self) { self.emit_u8(0x90) }
+    pub fn int3(self) { self.emit_u8(0xCC) }
+    pub fn leave(self) { self.emit_u8(0xC9) }
+    pub fn ud2(self) { self.emit_u8(0x0F); self.emit_u8(0x0B) }
+
+    pub fn jmp_label(self, label_id: u32) {
+        self.emit_u8(0xE9)
+        let patch = self.buf.len()
+        self.emit_i32(0)
+        self.fixups.push(X64Fixup { patch_offset: patch, next_ip: self.buf.len(), label_id: label_id })
+    }
+
+    pub fn jcc_label(self, cc: X64Cond, label_id: u32) {
+        self.emit_u8(0x0F)
+        self.emit_u8(0x80 + cc.code())
+        let patch = self.buf.len()
+        self.emit_i32(0)
+        self.fixups.push(X64Fixup { patch_offset: patch, next_ip: self.buf.len(), label_id: label_id })
+    }
+
+    pub fn call_sym(self, sym_id: u32) {
+        self.emit_u8(0xE8)
+        let rel_off = self.base_offset + self.buf.len()
+        self.emit_i32(0)
+        self.relocs.push(ObjRelocEntry {
+            offset: rel_off, sym_id: sym_id, kind: ObjRelocKind.X64Plt32, addend: -4,
+        })
+    }
+
+    // `call qword ptr [rip + sym]` (used for Win64 `__imp_<dll_fn>` indirect IAT calls).
+    pub fn call_rip_indirect_sym(self, sym_id: u32) {
+        self.emit_u8(0xFF)
+        self.emit_u8(0x15)
+        let rel_off = self.base_offset + self.buf.len()
+        self.emit_i32(0)
+        self.relocs.push(ObjRelocEntry {
+            offset: rel_off, sym_id: sym_id, kind: ObjRelocKind.X64Pc32, addend: -4,
+        })
+    }
+
+    pub fn jmp_sym(self, sym_id: u32) {
+        self.emit_u8(0xE9)
+        let rel_off = self.base_offset + self.buf.len()
+        self.emit_i32(0)
+        self.relocs.push(ObjRelocEntry {
+            offset: rel_off, sym_id: sym_id, kind: ObjRelocKind.X64Plt32, addend: -4,
+        })
+    }
+
+    pub fn call_reg(self, reg: X64Reg) {
+        if reg.is_ext() { self.emit_u8(0x41) }
+        self.emit_u8(0xFF)
+        self.modrm(3, 2, reg.low3())
+    }
+
+    pub fn jmp_reg(self, reg: X64Reg) {
+        if reg.is_ext() { self.emit_u8(0x41) }
+        self.emit_u8(0xFF)
+        self.modrm(3, 4, reg.low3())
+    }
+
+    // Win64 stack probe call sequence for frames >= 4096 bytes:
+    //   mov eax, <frame_bytes>   (5B: B8 <u32>)
+    //   call __chkstk            (5B: E8 <rel32>)
+    //   sub rsp, rax             (3B: 48 29 C4)
+    pub fn emit_win64_chkstk_probe(self, frame_bytes: i64, chkstk_sym: u32) {
+        self.emit_u8(0xB8)
+        self.emit_i32(frame_bytes)
+        self.call_sym(chkstk_sym)
+        self.sub_rr64(reg_rsp(), reg_rax())
+    }
+
+    // --- Moves & RIP-Relative Addressing ---
+    pub fn mov_rr64(self, dst: X64Reg, src: X64Reg) {
+        if dst.eq(src) { return }
+        self.rex(true, src.code(), 0, dst.code(), false)
+        self.emit_u8(0x89)
+        self.modrm(3, src.low3(), dst.low3())
+    }
+
+    pub fn mov_rr32(self, dst: X64Reg, src: X64Reg) {
+        self.rex(false, src.code(), 0, dst.code(), false)
+        self.emit_u8(0x89)
+        self.modrm(3, src.low3(), dst.low3())
+    }
+
+    pub fn mov_ri64(self, dst: X64Reg, bits: u64) {
+        if bits == 0 {
+            self.rex(false, dst.code(), 0, dst.code(), false)
+            self.emit_u8(0x31)
+            self.modrm(3, dst.low3(), dst.low3())
+            return
+        }
+        if bits <= 0x7FFFFFFF {
+            if dst.is_ext() { self.emit_u8(0x41) }
+            self.emit_u8(0xB8 + dst.low3())
+            self.emit_i32(builtin.bitcast[i64](bits))
+            return
+        }
+        let signed = builtin.bitcast[i64](bits)
+        if signed >= -2147483648 && signed < 0 {
+            self.rex(true, 0, 0, dst.code(), false)
+            self.emit_u8(0xC7)
+            self.modrm(3, 0, dst.low3())
+            self.emit_i32(signed)
+            return
+        }
+        self.rex(true, 0, 0, dst.code(), false)
+        self.emit_u8(0xB8 + dst.low3())
+        self.emit_u64(bits)
+    }
+
+    pub fn lea_mem(self, dst: X64Reg, base: X64Reg, disp: i64) {
+        self.rex(true, dst.code(), 0, base.code(), false)
+        self.emit_u8(0x8D)
+        self.mem_modrm(dst.code(), base, disp)
+    }
+
+    pub fn lea_indexed(self, dst: X64Reg, base: X64Reg, index: X64Reg, scale_bits: u8, disp: i64) {
+        self.rex(true, dst.code(), index.code(), base.code(), false)
+        self.emit_u8(0x8D)
+        self.mem_sib_modrm(dst.code(), base, index, scale_bits, disp)
+    }
+
+    // `lea dst, [rip + sym + addend]`
+    pub fn lea_rip_sym(self, dst: X64Reg, sym_id: u32, addend: i64) {
+        self.rex(true, dst.code(), 0, 0, false)
+        self.emit_u8(0x8D)
+        self.modrm(0, dst.low3(), 5)
+        let rel_off = self.base_offset + self.buf.len()
+        self.emit_i32(0)
+        self.relocs.push(ObjRelocEntry {
+            offset: rel_off, sym_id: sym_id, kind: ObjRelocKind.X64Pc32, addend: addend - 4,
+        })
+    }
+
+    // `mov dst, qword ptr [rip + sym + addend]`
+    pub fn mov_load_rip_sym(self, dst: X64Reg, sym_id: u32, addend: i64) {
+        self.rex(true, dst.code(), 0, 0, false)
+        self.emit_u8(0x8B)
+        self.modrm(0, dst.low3(), 5)
+        let rel_off = self.base_offset + self.buf.len()
+        self.emit_i32(0)
+        self.relocs.push(ObjRelocEntry {
+            offset: rel_off, sym_id: sym_id, kind: ObjRelocKind.X64Pc32, addend: addend - 4,
+        })
+    }
+
+    // `mov qword ptr [rip + sym + addend], src`
+    pub fn mov_store_rip_sym(self, src: X64Reg, sym_id: u32, addend: i64) {
+        self.rex(true, src.code(), 0, 0, false)
+        self.emit_u8(0x89)
+        self.modrm(0, src.low3(), 5)
+        let rel_off = self.base_offset + self.buf.len()
+        self.emit_i32(0)
+        self.relocs.push(ObjRelocEntry {
+            offset: rel_off, sym_id: sym_id, kind: ObjRelocKind.X64Pc32, addend: addend - 4,
+        })
+    }
+
+    // --- Memory Loads & Stores ---
+    pub fn load_mem(self, dst: X64Reg, base: X64Reg, disp: i64, size_bytes: i64, signed: bool) {
+        if size_bytes == 1 {
+            self.rex(signed, dst.code(), 0, base.code(), false)
+            self.emit_u8(0x0F)
+            self.emit_u8(if signed { 0xBE } else { 0xB6 })
+            self.mem_modrm(dst.code(), base, disp)
+        } else if size_bytes == 2 {
+            self.rex(signed, dst.code(), 0, base.code(), false)
+            self.emit_u8(0x0F)
+            self.emit_u8(if signed { 0xBF } else { 0xB7 })
+            self.mem_modrm(dst.code(), base, disp)
+        } else if size_bytes == 4 {
+            if signed {
+                self.rex(true, dst.code(), 0, base.code(), false)
+                self.emit_u8(0x63)
+                self.mem_modrm(dst.code(), base, disp)
+            } else {
+                self.rex(false, dst.code(), 0, base.code(), false)
+                self.emit_u8(0x8B)
+                self.mem_modrm(dst.code(), base, disp)
+            }
+        } else {
+            self.rex(true, dst.code(), 0, base.code(), false)
+            self.emit_u8(0x8B)
+            self.mem_modrm(dst.code(), base, disp)
+        }
+    }
+
+    pub fn store_mem(self, src: X64Reg, base: X64Reg, disp: i64, size_bytes: i64) {
+        if size_bytes == 1 {
+            self.rex(false, src.code(), 0, base.code(), src.code() >= 4)
+            self.emit_u8(0x88)
+            self.mem_modrm(src.code(), base, disp)
+        } else if size_bytes == 2 {
+            self.emit_u8(0x66)
+            self.rex(false, src.code(), 0, base.code(), false)
+            self.emit_u8(0x89)
+            self.mem_modrm(src.code(), base, disp)
+        } else if size_bytes == 4 {
+            self.rex(false, src.code(), 0, base.code(), false)
+            self.emit_u8(0x89)
+            self.mem_modrm(src.code(), base, disp)
+        } else {
+            self.rex(true, src.code(), 0, base.code(), false)
+            self.emit_u8(0x89)
+            self.mem_modrm(src.code(), base, disp)
+        }
+    }
+
+    // --- Stack Pointer & Immediate Arithmetic ---
+    pub fn sub_rsp(self, bytes: i64) {
+        if bytes == 0 { return }
+        self.sub_ri64(reg_rsp(), bytes)
+    }
+
+    pub fn add_rsp(self, bytes: i64) {
+        if bytes == 0 { return }
+        self.add_ri64(reg_rsp(), bytes)
+    }
+
+    pub fn add_ri64(self, reg: X64Reg, imm: i64) {
+        if imm == 0 { return }
+        self.rex(true, 0, 0, reg.code(), false)
+        if x64_fits_i8(imm) {
+            self.emit_u8(0x83)
+            self.modrm(3, 0, reg.low3())
+            self.emit_b(imm & 255)
+        } else {
+            self.emit_u8(0x81)
+            self.modrm(3, 0, reg.low3())
+            self.emit_i32(imm)
+        }
+    }
+
+    pub fn sub_ri64(self, reg: X64Reg, imm: i64) {
+        if imm == 0 { return }
+        self.rex(true, 0, 0, reg.code(), false)
+        if x64_fits_i8(imm) {
+            self.emit_u8(0x83)
+            self.modrm(3, 5, reg.low3())
+            self.emit_b(imm & 255)
+        } else {
+            self.emit_u8(0x81)
+            self.modrm(3, 5, reg.low3())
+            self.emit_i32(imm)
+        }
+    }
+
+    pub fn cmp_ri(self, reg: X64Reg, imm: i64, bits: i64) {
+        let w = bits == 64
+        if bits == 16 { self.emit_u8(0x66) }
+        self.rex(w, 0, 0, reg.code(), bits == 8 && reg.code() >= 4)
+        if bits == 8 {
+            self.emit_u8(0x80)
+            self.modrm(3, 7, reg.low3())
+            self.emit_b(imm & 255)
+        } else if x64_fits_i8(imm) {
+            self.emit_u8(0x83)
+            self.modrm(3, 7, reg.low3())
+            self.emit_b(imm & 255)
+        } else {
+            self.emit_u8(0x81)
+            self.modrm(3, 7, reg.low3())
+            self.emit_i32(imm)
+        }
+    }
+
+    // --- Core ALU, Shifts, Div/Rem, Extend ---
+    pub fn alu_rr(self, op: u8, dst: X64Reg, src: X64Reg, bits: i64) {
+        let w = bits == 64
+        if op == ALU_IMUL {
+            if bits == 16 { self.emit_u8(0x66) }
+            self.rex(w, dst.code(), 0, src.code(), false)
+            self.emit_u8(0x0F)
+            self.emit_u8(0xAF)
+            self.modrm(3, dst.low3(), src.low3())
+            return
+        }
+        if op == ALU_TEST {
+            if bits == 8 {
+                self.rex(false, src.code(), 0, dst.code(), src.code() >= 4 || dst.code() >= 4)
+                self.emit_u8(0x84)
+                self.modrm(3, src.low3(), dst.low3())
+            } else {
+                if bits == 16 { self.emit_u8(0x66) }
+                self.rex(w, src.code(), 0, dst.code(), false)
+                self.emit_u8(0x85)
+                self.modrm(3, src.low3(), dst.low3())
+            }
+            return
+        }
+        let base_opc: u8 = if op == ALU_ADD { 0x00 }
+            else if op == ALU_OR { 0x08 }
+            else if op == ALU_AND { 0x20 }
+            else if op == ALU_SUB { 0x28 }
+            else if op == ALU_XOR { 0x30 }
+            else { 0x38 }
+        if bits == 8 {
+            self.rex(false, src.code(), 0, dst.code(), src.code() >= 4 || dst.code() >= 4)
+            self.emit_u8(base_opc)
+            self.modrm(3, src.low3(), dst.low3())
+        } else {
+            if bits == 16 { self.emit_u8(0x66) }
+            self.rex(w, src.code(), 0, dst.code(), false)
+            self.emit_u8(base_opc + 1)
+            self.modrm(3, src.low3(), dst.low3())
+        }
+    }
+
+    pub fn neg(self, reg: X64Reg, bits: i64) {
+        if bits == 16 { self.emit_u8(0x66) }
+        self.rex(bits == 64, 0, 0, reg.code(), bits == 8 && reg.code() >= 4)
+        self.emit_u8(if bits == 8 { 0xF6 } else { 0xF7 })
+        self.modrm(3, 3, reg.low3())
+    }
+
+    pub fn not_reg(self, reg: X64Reg, bits: i64) {
+        if bits == 16 { self.emit_u8(0x66) }
+        self.rex(bits == 64, 0, 0, reg.code(), bits == 8 && reg.code() >= 4)
+        self.emit_u8(if bits == 8 { 0xF6 } else { 0xF7 })
+        self.modrm(3, 2, reg.low3())
+    }
+
+    pub fn shift_cl(self, subop: u8, dst: X64Reg, bits: i64) {
+        if bits == 16 { self.emit_u8(0x66) }
+        self.rex(bits == 64, 0, 0, dst.code(), bits == 8 && dst.code() >= 4)
+        self.emit_u8(if bits == 8 { 0xD2 } else { 0xD3 })
+        self.modrm(3, subop, dst.low3())
+    }
+
+    pub fn shift_imm(self, subop: u8, dst: X64Reg, imm8: u8, bits: i64) {
+        if bits == 16 { self.emit_u8(0x66) }
+        self.rex(bits == 64, 0, 0, dst.code(), bits == 8 && dst.code() >= 4)
+        self.emit_u8(if bits == 8 { 0xC0 } else { 0xC1 })
+        self.modrm(3, subop, dst.low3())
+        self.emit_u8(imm8)
+    }
+
+    pub fn rot_cl(self, left: bool, dst: X64Reg, bits: i64) {
+        self.rex(bits == 64, 0, 0, dst.code(), false)
+        self.emit_u8(0xD3)
+        self.modrm(3, if left { 0 } else { 1 }, dst.low3())
+    }
+
+    pub fn div_rem(self, divisor: X64Reg, bits: i64, signed: bool) {
+        if signed {
+            if bits == 64 {
+                self.emit_u8(0x48)
+                self.emit_u8(0x99) // cqo
+            } else {
+                self.emit_u8(0x99) // cdq
+            }
+        } else {
+            self.mov_ri64(reg_rdx(), 0)
+        }
+        let eff64 = bits == 64
+        self.rex(eff64, 0, 0, divisor.code(), false)
+        self.emit_u8(0xF7)
+        self.modrm(3, if signed { 7 } else { 6 }, divisor.low3())
+    }
+
+    pub fn sign_or_zero_extend(self, reg: X64Reg, bits: i64, signed: bool) {
+        if bits == 64 { return }
+        if bits == 1 {
+            self.rex(false, 0, 0, reg.code(), false)
+            self.emit_u8(0x83)
+            self.modrm(3, 4, reg.low3())
+            self.emit_u8(1)
+            return
+        }
+        if bits == 8 {
+            self.rex(signed, reg.code(), 0, reg.code(), reg.code() >= 4)
+            self.emit_u8(0x0F)
+            self.emit_u8(if signed { 0xBE } else { 0xB6 })
+            self.modrm(3, reg.low3(), reg.low3())
+            return
+        }
+        if bits == 16 {
+            self.rex(signed, reg.code(), 0, reg.code(), false)
+            self.emit_u8(0x0F)
+            self.emit_u8(if signed { 0xBF } else { 0xB7 })
+            self.modrm(3, reg.low3(), reg.low3())
+            return
+        }
+        if bits == 32 {
+            if signed {
+                self.rex(true, reg.code(), 0, reg.code(), false)
+                self.emit_u8(0x63)
+                self.modrm(3, reg.low3(), reg.low3())
+            } else {
+                self.mov_rr32(reg, reg)
+            }
+        }
+    }
+
+    // --- Conditional Moves & Flag Materialization (`cmovcc` / `setcc`) ---
+    pub fn setcc(self, cc: X64Cond, dst: X64Reg) {
+        self.rex(false, 0, 0, dst.code(), dst.code() >= 4)
+        self.emit_u8(0x0F)
+        self.emit_u8(0x90 + cc.code())
+        self.modrm(3, 0, dst.low3())
+    }
+
+    pub fn setcc_zx64(self, cc: X64Cond, dst: X64Reg) {
+        self.setcc(cc, dst)
+        self.rex(false, dst.code(), 0, dst.code(), dst.code() >= 4)
+        self.emit_u8(0x0F)
+        self.emit_u8(0xB6)
+        self.modrm(3, dst.low3(), dst.low3())
+    }
+
+    pub fn cmovcc64(self, cc: X64Cond, dst: X64Reg, src: X64Reg) {
+        self.rex(true, dst.code(), 0, src.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(0x40 + cc.code())
+        self.modrm(3, dst.low3(), src.low3())
+    }
+
+    pub fn cmovcc32(self, cc: X64Cond, dst: X64Reg, src: X64Reg) {
+        self.rex(false, dst.code(), 0, src.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(0x40 + cc.code())
+        self.modrm(3, dst.low3(), src.low3())
+    }
+
+    // --- Multi-Precision `i128` / `u128` Operations (`add/adc/sub/sbb/mul/imul/shld/shrd`) ---
+    pub fn add_rr64(self, dst: X64Reg, src: X64Reg) {
+        self.rex(true, src.code(), 0, dst.code(), false)
+        self.emit_u8(0x01)
+        self.modrm(3, src.low3(), dst.low3())
+    }
+
+    pub fn adc_rr64(self, dst: X64Reg, src: X64Reg) {
+        self.rex(true, src.code(), 0, dst.code(), false)
+        self.emit_u8(0x11)
+        self.modrm(3, src.low3(), dst.low3())
+    }
+
+    pub fn adc_ri64(self, dst: X64Reg, imm: i64) {
+        self.rex(true, 0, 0, dst.code(), false)
+        if x64_fits_i8(imm) {
+            self.emit_u8(0x83)
+            self.modrm(3, 2, dst.low3())
+            self.emit_b(imm & 255)
+        } else {
+            self.emit_u8(0x81)
+            self.modrm(3, 2, dst.low3())
+            self.emit_i32(imm)
+        }
+    }
+
+    pub fn sub_rr64(self, dst: X64Reg, src: X64Reg) {
+        self.rex(true, src.code(), 0, dst.code(), false)
+        self.emit_u8(0x29)
+        self.modrm(3, src.low3(), dst.low3())
+    }
+
+    pub fn sbb_rr64(self, dst: X64Reg, src: X64Reg) {
+        self.rex(true, src.code(), 0, dst.code(), false)
+        self.emit_u8(0x19)
+        self.modrm(3, src.low3(), dst.low3())
+    }
+
+    pub fn sbb_ri64(self, dst: X64Reg, imm: i64) {
+        self.rex(true, 0, 0, dst.code(), false)
+        if x64_fits_i8(imm) {
+            self.emit_u8(0x83)
+            self.modrm(3, 3, dst.low3())
+            self.emit_b(imm & 255)
+        } else {
+            self.emit_u8(0x81)
+            self.modrm(3, 3, dst.low3())
+            self.emit_i32(imm)
+        }
+    }
+
+    // Unsigned widening multiply: `RDX:RAX = RAX * src`
+    pub fn mul_r64(self, src: X64Reg) {
+        self.rex(true, 0, 0, src.code(), false)
+        self.emit_u8(0xF7)
+        self.modrm(3, 4, src.low3())
+    }
+
+    // Signed widening multiply: `RDX:RAX = RAX * src`
+    pub fn imul_r64(self, src: X64Reg) {
+        self.rex(true, 0, 0, src.code(), false)
+        self.emit_u8(0xF7)
+        self.modrm(3, 5, src.low3())
+    }
+
+    // Two-operand 64-bit signed/truncating multiply: `dst *= src`
+    pub fn imul_rr64(self, dst: X64Reg, src: X64Reg) {
+        self.rex(true, dst.code(), 0, src.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(0xAF)
+        self.modrm(3, dst.low3(), src.low3())
+    }
+
+    pub fn shld_cl64(self, dst: X64Reg, src: X64Reg) {
+        self.rex(true, src.code(), 0, dst.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(0xA5)
+        self.modrm(3, src.low3(), dst.low3())
+    }
+
+    pub fn shrd_cl64(self, dst: X64Reg, src: X64Reg) {
+        self.rex(true, src.code(), 0, dst.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(0xAD)
+        self.modrm(3, src.low3(), dst.low3())
+    }
+
+    pub fn shld_imm64(self, dst: X64Reg, src: X64Reg, imm8: u8) {
+        self.rex(true, src.code(), 0, dst.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(0xA4)
+        self.modrm(3, src.low3(), dst.low3())
+        self.emit_u8(imm8)
+    }
+
+    pub fn shrd_imm64(self, dst: X64Reg, src: X64Reg, imm8: u8) {
+        self.rex(true, src.code(), 0, dst.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(0xAC)
+        self.modrm(3, src.low3(), dst.low3())
+        self.emit_u8(imm8)
+    }
+
+    // --- Atomic Instructions (`lock cmpxchg`, `lock xadd`, `xchg`, `mfence`, `pause`) ---
+    // Compares `RAX`/`EAX`/`AX`/`AL` with `[base + disp]`; if equal stores `src`, else loads into `RAX`.
+    pub fn lock_cmpxchg(self, base: X64Reg, disp: i64, src: X64Reg, size_bytes: i64) {
+        self.emit_u8(0xF0) // LOCK
+        if size_bytes == 1 {
+            self.rex(false, src.code(), 0, base.code(), src.code() >= 4)
+            self.emit_u8(0x0F)
+            self.emit_u8(0xB0)
+            self.mem_modrm(src.code(), base, disp)
+        } else if size_bytes == 2 {
+            self.emit_u8(0x66)
+            self.rex(false, src.code(), 0, base.code(), false)
+            self.emit_u8(0x0F)
+            self.emit_u8(0xB1)
+            self.mem_modrm(src.code(), base, disp)
+        } else if size_bytes == 4 {
+            self.rex(false, src.code(), 0, base.code(), false)
+            self.emit_u8(0x0F)
+            self.emit_u8(0xB1)
+            self.mem_modrm(src.code(), base, disp)
+        } else {
+            self.rex(true, src.code(), 0, base.code(), false)
+            self.emit_u8(0x0F)
+            self.emit_u8(0xB1)
+            self.mem_modrm(src.code(), base, disp)
+        }
+    }
+
+    // Atomically exchanges and adds `src` to `[base + disp]`, returning old value in `src`.
+    pub fn lock_xadd(self, base: X64Reg, disp: i64, src: X64Reg, size_bytes: i64) {
+        self.emit_u8(0xF0) // LOCK
+        if size_bytes == 1 {
+            self.rex(false, src.code(), 0, base.code(), src.code() >= 4)
+            self.emit_u8(0x0F)
+            self.emit_u8(0xC0)
+            self.mem_modrm(src.code(), base, disp)
+        } else if size_bytes == 2 {
+            self.emit_u8(0x66)
+            self.rex(false, src.code(), 0, base.code(), false)
+            self.emit_u8(0x0F)
+            self.emit_u8(0xC1)
+            self.mem_modrm(src.code(), base, disp)
+        } else if size_bytes == 4 {
+            self.rex(false, src.code(), 0, base.code(), false)
+            self.emit_u8(0x0F)
+            self.emit_u8(0xC1)
+            self.mem_modrm(src.code(), base, disp)
+        } else {
+            self.rex(true, src.code(), 0, base.code(), false)
+            self.emit_u8(0x0F)
+            self.emit_u8(0xC1)
+            self.mem_modrm(src.code(), base, disp)
+        }
+    }
+
+    // Memory `xchg [base + disp], reg` (implicit LOCK semantics on x86_64).
+    pub fn xchg_mem(self, base: X64Reg, disp: i64, reg: X64Reg, size_bytes: i64) {
+        if size_bytes == 1 {
+            self.rex(false, reg.code(), 0, base.code(), reg.code() >= 4)
+            self.emit_u8(0x86)
+            self.mem_modrm(reg.code(), base, disp)
+        } else if size_bytes == 2 {
+            self.emit_u8(0x66)
+            self.rex(false, reg.code(), 0, base.code(), false)
+            self.emit_u8(0x87)
+            self.mem_modrm(reg.code(), base, disp)
+        } else if size_bytes == 4 {
+            self.rex(false, reg.code(), 0, base.code(), false)
+            self.emit_u8(0x87)
+            self.mem_modrm(reg.code(), base, disp)
+        } else {
+            self.rex(true, reg.code(), 0, base.code(), false)
+            self.emit_u8(0x87)
+            self.mem_modrm(reg.code(), base, disp)
+        }
+    }
+
+    pub fn mfence(self) {
+        self.emit_u8(0x0F)
+        self.emit_u8(0xAE)
+        self.emit_u8(0xF0)
+    }
+
+    pub fn pause(self) {
+        self.emit_u8(0xF3)
+        self.emit_u8(0x90)
+    }
+
+    // --- Bulk Copy / Zero ---
+    pub fn rep_movsb(self) {
+        self.emit_u8(0xFC)
+        self.emit_u8(0xF3)
+        self.emit_u8(0xA4)
+    }
+
+    pub fn rep_stosb(self) {
+        self.emit_u8(0xFC)
+        self.emit_u8(0xF3)
+        self.emit_u8(0xAA)
+    }
+
+    // --- SSE2 Scalar & XMM Save/Restore Encodings (`XMM0..XMM15`) ---
+    fn sse_rr(self, prefix: u8, opc: u8, dst: X64Xmm, src: X64Xmm) {
+        if prefix != 0 { self.emit_u8(prefix) }
+        self.rex(false, dst.code(), 0, src.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(opc)
+        self.modrm(3, dst.low3(), src.low3())
+    }
+
+    fn sse_mem(self, prefix: u8, opc: u8, xmm: X64Xmm, base: X64Reg, disp: i64) {
+        if prefix != 0 { self.emit_u8(prefix) }
+        self.rex(false, xmm.code(), 0, base.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(opc)
+        self.mem_modrm(xmm.code(), base, disp)
+    }
+
+    pub fn movss_rr(self, dst: X64Xmm, src: X64Xmm) {
+        if dst.eq(src) { return }
+        self.sse_rr(0xF3, 0x10, dst, src)
+    }
+
+    pub fn movsd_rr(self, dst: X64Xmm, src: X64Xmm) {
+        if dst.eq(src) { return }
+        self.sse_rr(0xF2, 0x10, dst, src)
+    }
+
+    pub fn movss_load(self, xmm: X64Xmm, base: X64Reg, disp: i64) {
+        self.sse_mem(0xF3, 0x10, xmm, base, disp)
+    }
+
+    pub fn movss_store(self, xmm: X64Xmm, base: X64Reg, disp: i64) {
+        self.sse_mem(0xF3, 0x11, xmm, base, disp)
+    }
+
+    pub fn movsd_load(self, xmm: X64Xmm, base: X64Reg, disp: i64) {
+        self.sse_mem(0xF2, 0x10, xmm, base, disp)
+    }
+
+    pub fn movsd_store(self, xmm: X64Xmm, base: X64Reg, disp: i64) {
+        self.sse_mem(0xF2, 0x11, xmm, base, disp)
+    }
+
+    // 16-byte aligned XMM load/store (used for Win64 callee-saved XMM6..XMM15 in prologue/epilogue)
+    pub fn movaps_load(self, xmm: X64Xmm, base: X64Reg, disp: i64) {
+        self.sse_mem(0, 0x28, xmm, base, disp)
+    }
+
+    pub fn movaps_store(self, xmm: X64Xmm, base: X64Reg, disp: i64) {
+        self.sse_mem(0, 0x29, xmm, base, disp)
+    }
+
+    pub fn movdqu_load(self, xmm: X64Xmm, base: X64Reg, disp: i64) {
+        self.sse_mem(0xF3, 0x6F, xmm, base, disp)
+    }
+
+    pub fn movdqu_store(self, xmm: X64Xmm, base: X64Reg, disp: i64) {
+        self.sse_mem(0xF3, 0x7F, xmm, base, disp)
+    }
+
+    pub fn addss(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF3, 0x58, dst, src) }
+    pub fn subss(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF3, 0x5C, dst, src) }
+    pub fn mulss(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF3, 0x59, dst, src) }
+    pub fn divss(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF3, 0x5E, dst, src) }
+
+    pub fn addsd(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF2, 0x58, dst, src) }
+    pub fn subsd(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF2, 0x5C, dst, src) }
+    pub fn mulsd(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF2, 0x59, dst, src) }
+    pub fn divsd(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF2, 0x5E, dst, src) }
+
+    pub fn ucomiss(self, lhs: X64Xmm, rhs: X64Xmm) { self.sse_rr(0, 0x2E, lhs, rhs) }
+    pub fn ucomisd(self, lhs: X64Xmm, rhs: X64Xmm) { self.sse_rr(0x66, 0x2E, lhs, rhs) }
+
+    pub fn xorps(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0, 0x57, dst, src) }
+    pub fn xorpd(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0x66, 0x57, dst, src) }
+
+    pub fn cvtsi2ss(self, xmm: X64Xmm, gpr64: X64Reg) {
+        self.emit_u8(0xF3)
+        self.rex(true, xmm.code(), 0, gpr64.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(0x2A)
+        self.modrm(3, xmm.low3(), gpr64.low3())
+    }
+
+    pub fn cvtsi2sd(self, xmm: X64Xmm, gpr64: X64Reg) {
+        self.emit_u8(0xF2)
+        self.rex(true, xmm.code(), 0, gpr64.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(0x2A)
+        self.modrm(3, xmm.low3(), gpr64.low3())
+    }
+
+    pub fn cvttss2si(self, gpr64: X64Reg, xmm: X64Xmm) {
+        self.emit_u8(0xF3)
+        self.rex(true, gpr64.code(), 0, xmm.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(0x2C)
+        self.modrm(3, gpr64.low3(), xmm.low3())
+    }
+
+    pub fn cvttsd2si(self, gpr64: X64Reg, xmm: X64Xmm) {
+        self.emit_u8(0xF2)
+        self.rex(true, gpr64.code(), 0, xmm.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(0x2C)
+        self.modrm(3, gpr64.low3(), xmm.low3())
+    }
+
+    pub fn cvtss2sd(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF3, 0x5A, dst, src) }
+    pub fn cvtsd2ss(self, dst: X64Xmm, src: X64Xmm) { self.sse_rr(0xF2, 0x5A, dst, src) }
+
+    pub fn movq_xmm_r64(self, xmm: X64Xmm, gpr: X64Reg) {
+        self.emit_u8(0x66)
+        self.rex(true, xmm.code(), 0, gpr.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(0x6E)
+        self.modrm(3, xmm.low3(), gpr.low3())
+    }
+
+    pub fn movq_r64_xmm(self, gpr: X64Reg, xmm: X64Xmm) {
+        self.emit_u8(0x66)
+        self.rex(true, xmm.code(), 0, gpr.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(0x7E)
+        self.modrm(3, xmm.low3(), gpr.low3())
+    }
+
+    pub fn movd_xmm_r32(self, xmm: X64Xmm, gpr: X64Reg) {
+        self.emit_u8(0x66)
+        self.rex(false, xmm.code(), 0, gpr.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(0x6E)
+        self.modrm(3, xmm.low3(), gpr.low3())
+    }
+
+    pub fn movd_r32_xmm(self, gpr: X64Reg, xmm: X64Xmm) {
+        self.emit_u8(0x66)
+        self.rex(false, xmm.code(), 0, gpr.code(), false)
+        self.emit_u8(0x0F)
+        self.emit_u8(0x7E)
+        self.modrm(3, xmm.low3(), gpr.low3())
+    }
+}
