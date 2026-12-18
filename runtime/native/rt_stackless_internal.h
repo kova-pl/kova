@@ -20,6 +20,8 @@ typedef struct keel_sl_sync_wait {
     bool notified;
     int64_t status;
     int64_t result;
+    keel_cancel_shield_state_t saved_shield;
+    struct keel_cancel_state* saved_cancel;
 } keel_sl_sync_wait_t;
 
 /* Unified TaskLocalCtx: embedded inside sl_task_platform_t for scheduled tasks,
