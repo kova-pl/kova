@@ -4401,6 +4401,12 @@ if(KOVA_STATIC_TOOLCHAIN AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     keel_apply_host_link_options(kova_rt_sync_tests)
 endif()
 keel_add_runtime_test(io_fs)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(kova_rt_io_fs_tests PRIVATE
+        LINKER:--wrap=keel_pal_fs_open_beneath
+        LINKER:--wrap=keel_pal_fs_info_at
+        LINKER:--wrap=keel_pal_fs_scan_borrowed)
+endif()
 keel_add_runtime_test(net_tls ${_keel_static_tls_target})
 if(_keel_static_tls_target)
     # The DNS assertions need a resolver hook in a fully static executable.
