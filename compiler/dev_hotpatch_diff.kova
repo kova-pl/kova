@@ -1,7 +1,7 @@
 //! Post-split CBPIR v1 snapshots and restart decisions.
 package stage1.dev_hotpatch_diff
 
-import stage1.direct_common.direct_cbpir.{CbpirCursor, TaggedArg, direct_expand_coro_shard}
+import stage1.direct_common.direct_cbpir.{CbpirCursor, TaggedArg, direct_expand_coro_shard, direct_strip_sl_suffix}
 import stage1.pir.cbpir_cgu.{CbpirCguOptions, cbpir_destroy_cgu_shards, cbpir_partition_cgus}
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import stage1.direct_common.direct_types.{DirectError, i64_to_u32, u32_to_i64}
@@ -202,6 +202,7 @@ fn hp_body(c: CbpirCursor, b: DomainBytes, p: CbpirPod, refs: DomainMap[String, 
             hp_digest_word(b, n)?
             for j in 0..u32_to_i64(n) {
                 let arg = c.extra_at(u32_to_i64(a) + j)?
+                if op == CBPIR_OP_SWITCH && j % 2 == 1 { hp_constant(c, b, arg)?; continue }
                 hp_digest_word(b, if op == CBPIR_OP_SWITCH || (op == CBPIR_OP_PHI && j % 2 == 0) { arg } else { hp_value_id(ids, arg) })?
             }
             if call {
@@ -230,7 +231,7 @@ fn hp_body(c: CbpirCursor, b: DomainBytes, p: CbpirPod, refs: DomainMap[String, 
             (op >= CBPIR_OP_TRY && op <= CBPIR_OP_CATCH) || (op >= CBPIR_OP_WITH_MEM && op <= CBPIR_OP_WITH_EXPR) ||
             op == CBPIR_OP_ENUM_CTOR || (op >= CBPIR_OP_STRUCT_SPREAD && op <= CBPIR_OP_SELECT_WAIT) ||
             op == CBPIR_OP_SPAWN_CLOSURE || op == CBPIR_OP_DYN_CALL || op == CBPIR_OP_ASSERT ||
-            op == CBPIR_OP_FMT_SPEC || op == CBPIR_OP_MEM_OP {
+            op == CBPIR_OP_FMT_SPEC || op == CBPIR_OP_MEM_OP || (op == CBPIR_OP_EXPR_STMT && n > 0) {
             hp_tagged(c, b, ids, a, n, refs, op == CBPIR_OP_SPAWN_CLOSURE)?
             hp_digest_word(b, d)?
         } else {
@@ -271,6 +272,16 @@ fn hp_snapshot(c: CbpirCursor, linked: DomainVec[bool], functions: DomainVec[Hot
         }
     }
     let globals = hp_finish(b)
+    // Split wrappers lose MAY_SUSPEND. Recover their original classification
+    // from the resume entries, without marking synchronous callees.
+    let split = DomainMap[String, bool].new()
+    defer split.drop()
+    for i in 0..c.func_count {
+        let decl = c.func_row(i)?
+        if (decl.flags & CBPIR_FN_SL_ENTRY) == 0 { continue }
+        let local = c.sym_str(decl.name_sym)?
+        if contains(local, "$sl_resume") { let _ = split.insert(direct_strip_sl_suffix(local), true) }
+    }
     for i in 0..c.func_count {
         let f = c.func_row(i)?
         let name = hp_link_name(c, i64_to_u32(i))?
@@ -288,7 +299,8 @@ fn hp_snapshot(c: CbpirCursor, linked: DomainVec[bool], functions: DomainVec[Hot
         for j in 0..callees.len() { let _ = refs.insert(callees.index_get(j), true) }
         functions.push(HotFunction {
             callees: callees, name: name, abi_sig_hash: abi, body_hash: hp_finish(b), linked: live,
-            suspend: (f.flags & (CBPIR_FN_MAY_SUSPEND | CBPIR_FN_SL_ENTRY)) != 0 || contains(name, "$sl_"),
+            suspend: (f.flags & (CBPIR_FN_MAY_SUSPEND | CBPIR_FN_SL_ENTRY)) != 0 || contains(name, "$sl_") ||
+                split.contains(c.sym_str(f.name_sym)?),
             private_fn: (f.flags & CBPIR_FN_IS_PUB) == 0 && f.export_sym == CBPIR_NONE,
         })
     }
