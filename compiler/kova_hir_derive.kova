@@ -1387,6 +1387,8 @@ fn hdrv_index_attrs(arena: AstArena, hir: TypedHir, prefix: String, list: u32) -
 pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                            mut hir: TypedHir, ctx: HirResolveContext) -> (TypedHir, Option[AstArena], Option[SyntaxTokenStream]) {
     let synth = buf_new()
+    let test_names = DomainVec[String].new()
+    defer test_names.destroy()
     let mut fi: i64 = 0
     while fi < asts.len() {
         let arena = asts.index_get(fi)
@@ -1397,8 +1399,6 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
         let mut i: i64 = 0
         let test_pkg = unsafe { keel_env_get("KOVA_TEST_PACKAGE") }
         let test_mode = test_pkg != "" && (hir.module.pkg_name == "" || test_pkg == hir.module.pkg_name)
-        let test_names = DomainVec[String].new()
-        defer test_names.destroy()
         while i < d_len {
             let decl_id = arena.extra_at(hir_u32(d_start + i))
             let decl = arena.node(decl_id)
@@ -1465,28 +1465,38 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
             }
             i += 1
         }
-        if test_mode && test_names.len() > 0 && !ctx.func_by_name.contains("main") {
-            buf_push_str(synth, "fn main() -> void {\n")
-            let mut ti: i64 = 0
-            while ti < test_names.len() {
-                let tn = test_names.index_get(ti)
-                let mut is_res = false
-                if let Some(tfid) = ctx.func_by_name.get(tn) {
-                    let tf = hir.funcs.index_get(hir_i64(tfid))
-                    if hir.pool.type_row(tf.ret_type).kind == HIR_TY_RES { is_res = true }
-                }
-                if is_res {
-                    buf_push_str(synth, "    let _ = " + tn + "() catch { assert_msg(false, " + hdrv_quote("test failed: " + tn) + ") }\n")
-                } else {
-                    buf_push_str(synth, "    " + tn + "()\n")
-                }
-                buf_push_str(synth, "    println(" + hdrv_quote("[PASS] " + tn) + ")\n")
-                ti += 1
-            }
-            buf_push_str(synth, "}\n")
-        }
         fi += 1
     }
+    // A package has a single test entry, even when tests span multiple files.
+    // Keep the application main available for type checking and normal builds.
+    if test_names.len() > 0 {
+        if let Some(id) = ctx.func_by_name.remove("main") {
+            let mut funcs = hir.funcs
+            let mut app = funcs.index_get(hir_i64(id))
+            app.name_sym = hir.pool.intern_sym("$application_main")
+            app.link_sym = hir.pool.intern_sym(hir_mangle_fn_link(hir.module.pkg_name, "$application_main", false, false, false))
+            funcs.index_set(hir_i64(id), app)
+        }
+        buf_push_str(synth, "fn main() -> void {\n")
+        let mut ti: i64 = 0
+        while ti < test_names.len() {
+            let tn = test_names.index_get(ti)
+            let mut is_res = false
+            if let Some(tfid) = ctx.func_by_name.get(tn) {
+                let tf = hir.funcs.index_get(hir_i64(tfid))
+                if hir.pool.type_row(tf.ret_type).kind == HIR_TY_RES { is_res = true }
+            }
+            if is_res {
+                buf_push_str(synth, "    let _ = " + tn + "() catch { assert_msg(false, " + hdrv_quote("test failed: " + tn) + ") }\n")
+            } else {
+                buf_push_str(synth, "    " + tn + "()\n")
+            }
+            buf_push_str(synth, "    println(" + hdrv_quote("[PASS] " + tn) + ")\n")
+            ti += 1
+        }
+        buf_push_str(synth, "}\n")
+    }
+
 
     let source = buf_as_str(synth)
     if str_len(source) == 0 {
