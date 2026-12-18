@@ -56,9 +56,14 @@ uintptr_t keel_hp_slot_entry(const keel_dev_ctx_t *ctx, uint32_t slot_idx) {
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
-#if defined(__linux__)
+#include <dlfcn.h>
+#include <stdbool.h>
 #include <pthread.h>
 #include <sys/time.h>
+#ifdef __APPLE__
+#include <libkern/OSCacheControl.h>
+#endif
+#if defined(__linux__)
 #include "keel/runtime/rt_core.h"
 #endif
 
@@ -66,6 +71,49 @@ uintptr_t keel_hp_slot_entry(const keel_dev_ctx_t *ctx, uint32_t slot_idx) {
 __attribute__((weak)) extern void __register_frame(const void *begin);
 __attribute__((weak)) extern void __deregister_frame(const void *begin);
 #endif
+
+struct hp_export {
+    struct hp_export *next;
+    uintptr_t addr;
+    char name[];
+};
+struct hp_slot {
+    _Atomic(uintptr_t) entry;
+    _Atomic(uintptr_t) *cell;
+    const keel_hp_symbol_t *symbol;
+    uint32_t legacy_slab, staged_slab;
+};
+struct hp_block {
+    struct hp_block *next;
+    uint32_t index;
+    struct hp_slot slots[KEEL_HP_BLOCK_SIZE];
+};
+
+/* Single writer. Blocks and manifest cells are stable until shutdown. */
+static struct hp_slot *hp_slot(keel_dev_ctx_t *ctx, uint32_t id, bool create) {
+    if (!ctx) return NULL;
+    uint32_t index = id / KEEL_HP_BLOCK_SIZE;
+    struct hp_block *b = ctx->blocks;
+    while (b && b->index != index)
+        b = b->next;
+    if (!b && create) {
+        b = calloc(1, sizeof(*b));
+        if (!b) return NULL;
+        b->index = index;
+        for (size_t i = 0; i < KEEL_HP_BLOCK_SIZE; i++)
+            b->slots[i].cell = &b->slots[i].entry;
+        b->next = ctx->blocks;
+        ctx->blocks = b;
+    }
+    return b ? &b->slots[id % KEEL_HP_BLOCK_SIZE] : NULL;
+}
+static void hp_flush(void *p, size_t n) {
+#ifdef __APPLE__
+    sys_icache_invalidate(p, n);
+#else
+    __builtin___clear_cache(p, (char *)p + n);
+#endif
+}
 
 static void hp_toggle_eh_frame(uintptr_t addr, size_t size, int reg) {
     if (addr == 0 || size == 0) return;
@@ -117,11 +165,12 @@ static void hp_rollback(keel_dev_ctx_t *ctx) {
 static int hp_drop_client_and_rollback(keel_dev_ctx_t *ctx) {
     hp_rollback(ctx);
     if (ctx->client_fd >= 0) close(ctx->client_fd);
+    ctx->authenticated = 0;
     ctx->client_fd = -1;
     return -1;
 }
 static int hp_listen(keel_dev_ctx_t *ctx, const char *uds_path) {
-    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
     if (!ctx || !uds_path || !uds_path[0]) return EINVAL;
     if (strlen(uds_path) >= sizeof(addr.sun_path)) return ENAMETOOLONG;
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -134,6 +183,7 @@ static int hp_listen(keel_dev_ctx_t *ctx, const char *uds_path) {
         if (bound == 0) unlink(uds_path);
         return error;
     }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
     ctx->listen_fd = fd;
     return 0;
 }
@@ -146,20 +196,32 @@ static int hp_owned_listen(keel_dev_ctx_t *ctx, const char *path) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->listen_fd = ctx->client_fd = ctx->lock_fd = -1;
     ctx->next_slab_id = 1;
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || page > KEEL_HP_BYTE_LIMIT) return EINVAL;
+    ctx->page_size = (uint32_t)page;
     if (!path || !*path) return EINVAL;
     if (strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) return ENAMETOOLONG;
     snprintf(lock_path, sizeof(lock_path), "%s.lock", path);
     int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) return errno;
-    if (flock(fd, LOCK_EX | LOCK_NB) < 0) { int error = errno; close(fd); return error; }
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        int error = errno;
+        close(fd);
+        return error;
+    }
     int error = 0;
     if (lstat(path, &st) == 0) {
-        if (!S_ISSOCK(st.st_mode)) error = EADDRINUSE;
-        else if (unlink(path) < 0) error = errno;
-    } else if (errno != ENOENT) error = errno;
+        if (!S_ISSOCK(st.st_mode))
+            error = EADDRINUSE;
+        else if (unlink(path) < 0)
+            error = errno;
+    } else if (errno != ENOENT)
+        error = errno;
     if (!error) error = hp_listen(ctx, path);
-    if (error) close(fd);
-    else ctx->lock_fd = fd;
+    if (error)
+        close(fd);
+    else
+        ctx->lock_fd = fd;
     return error;
 }
 int keel_hp_init(keel_dev_ctx_t *ctx, const char *uds_path) {
@@ -176,31 +238,45 @@ void keel_hp_shutdown(keel_dev_ctx_t *ctx, const char *uds_path) {
     ctx->listen_fd = -1;
     if (ctx->lock_fd >= 0) {
         if (uds_path && uds_path[0]) unlink(uds_path);
-        close(ctx->lock_fd); ctx->lock_fd = -1;
+        close(ctx->lock_fd);
+        ctx->lock_fd = -1;
+    }
+    while (ctx->blocks) {
+        struct hp_block *b = ctx->blocks;
+        ctx->blocks = b->next;
+        free(b);
+    }
+    while (ctx->exports) {
+        struct hp_export *e = ctx->exports;
+        ctx->exports = e->next;
+        free(e);
     }
     if (ctx->direct_slot) {
         atomic_store(&ctx->direct_slot->entry, 0);
         // main is exiting. Leave active frames mapped until process exit.
         if (hp_direct_busy(ctx)) return;
     }
-    for (size_t i = 0; i < KEEL_HP_MAX_SLABS; ++i) hp_destroy_slab(ctx, &ctx->slabs[i]);
+    for (size_t i = 0; i < KEEL_HP_MAX_SLABS; ++i)
+        hp_destroy_slab(ctx, &ctx->slabs[i]);
 }
 
 int keel_hp_register_export(keel_dev_ctx_t *ctx, const char *name, uintptr_t addr) {
-    if (!ctx || !name || !name[0] || addr == 0 || ctx->export_count >= KEEL_HP_MAX_EXPORTS) return -1;
-    keel_hp_export_sym_t *s = &ctx->exports[ctx->export_count];
-    size_t len = strlen(name);
-    if (len >= sizeof(s->name)) return -1;
-    memset(s, 0, sizeof(*s));
-    memcpy(s->name, name, len);
-    s->addr = (uint64_t)addr;
-    ++ctx->export_count;
+    if (!ctx || !name || !*name || !addr) return -1;
+    if (!ctx->v2 && strlen(name) >= sizeof(((keel_hp_export_sym_t *)0)->name)) return -1;
+    struct hp_export *e = malloc(sizeof(*e) + strlen(name) + 1);
+    if (!e) return -1;
+    strcpy(e->name, name);
+    e->addr = addr;
+    e->next = ctx->exports;
+    ctx->exports = e;
+    ctx->export_count++;
     return 0;
 }
 
 uint32_t keel_hp_pin_slot_scc(keel_dev_ctx_t *ctx, uint32_t slot_idx) {
-    if (!ctx || slot_idx >= KEEL_HP_MAX_FN_SLOTS) return 0;
-    keel_hp_slab_t *slab = hp_find_slab(ctx, ctx->slot_slab_id[slot_idx]);
+    struct hp_slot *slot = hp_slot(ctx, slot_idx, false);
+    if (!slot) return 0;
+    keel_hp_slab_t *slab = hp_find_slab(ctx, slot->legacy_slab);
     if (!slab || !slab->committed) return 0;
     atomic_fetch_add_explicit(&slab->scc_refcount, 1, memory_order_acq_rel);
     return slab->slab_id;
@@ -208,7 +284,7 @@ uint32_t keel_hp_pin_slot_scc(keel_dev_ctx_t *ctx, uint32_t slot_idx) {
 
 int keel_hp_release_slab_scc(keel_dev_ctx_t *ctx, uint32_t slab_id) {
     keel_hp_slab_t *slab = hp_find_slab(ctx, slab_id);
-    if (!slab) return -1;
+    if (!slab || ctx->v2) return -1;
     int32_t prev = atomic_fetch_sub_explicit(&slab->scc_refcount, 1, memory_order_acq_rel);
     if (prev == 1 && slab->retired_pending && !hp_direct_busy(ctx)) {
         hp_destroy_slab(ctx, slab);
@@ -218,30 +294,254 @@ int keel_hp_release_slab_scc(keel_dev_ctx_t *ctx, uint32_t slab_id) {
 }
 
 uintptr_t keel_hp_slot_entry(const keel_dev_ctx_t *ctx, uint32_t slot_idx) {
-    if (!ctx || slot_idx >= KEEL_HP_MAX_FN_SLOTS) return 0;
-    return atomic_load_explicit(&ctx->fn_slots[slot_idx], memory_order_acquire);
+    struct hp_slot *slot = hp_slot((keel_dev_ctx_t *)ctx, slot_idx, false);
+    return slot ? atomic_load_explicit(slot->cell, memory_order_acquire) : 0;
 }
+
+static bool hp_probe(size_t n, int flags) {
+    void *p = mmap(NULL, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | flags, -1, 0);
+    if (p == MAP_FAILED) return false;
+    bool ok = !mprotect(p, n, PROT_READ | PROT_WRITE);
+    if (ok) {
+        memset(p, 0, n);
+        hp_flush(p, n);
+        ok = !mprotect(p, n, PROT_READ | PROT_EXEC);
+    }
+    munmap(p, n);
+    return ok;
+}
+static bool hp_string(const keel_hp_manifest_t *m, uint32_t off) {
+    return off < m->pool_bytes && memchr(m->pool + off, 0, m->pool_bytes - off);
+}
+int keel_hp_init_v2(keel_dev_ctx_t *ctx, const char *path, const uint8_t cookie[16],
+                    const keel_hp_manifest_t *m) {
+    if (!cookie || hp_owned_listen(ctx, path)) return -1;
+    ctx->v2 = 1;
+    memcpy(ctx->cookie, cookie, 16);
+    if (hp_probe(ctx->page_size, 0)) ctx->wx_mode = KEEL_HP_ANON_WX;
+#ifdef MAP_JIT
+    else if (hp_probe(ctx->page_size, MAP_JIT))
+        ctx->wx_mode = KEEL_HP_MAP_JIT;
+#endif
+    ctx->manifest = m;
+    if (!m) return 0;
+    if (m->count && (!m->symbols || !m->pool)) goto invalid;
+    for (uint32_t i = 0; i < m->count; i++) {
+        const keel_hp_symbol_t *s = m->symbols + i;
+        if (!hp_string(m, s->name) || !hp_string(m, s->module)) goto invalid;
+        if (s->slot_id == UINT32_MAX) continue;
+        struct hp_slot *slot = hp_slot(ctx, s->slot_id, true);
+        if (!slot || slot->symbol || !s->cell) goto invalid;
+        slot->symbol = s;
+        slot->cell = s->cell;
+    }
+    return 0;
+invalid:
+    keel_hp_shutdown(ctx, path);
+    return -1;
+}
+static uintptr_t hp_resolve(keel_dev_ctx_t *ctx, const char *name) {
+    const keel_hp_manifest_t *m = ctx->manifest;
+    if (m)
+        for (uint32_t i = 0; i < m->count; i++) {
+            const keel_hp_symbol_t *s = m->symbols + i;
+            if (!strcmp(name, m->pool + s->name)) return s->address;
+        }
+    for (struct hp_export *e = ctx->exports; e; e = e->next)
+        if (!strcmp(name, e->name)) return e->addr;
+    return (uintptr_t)dlsym(RTLD_DEFAULT, name);
+}
+static int hp_reserve(keel_dev_ctx_t *ctx, const keel_hp_reserve_t *r, keel_hp_reservation_t *out) {
+    if (!ctx->wx_mode) return KEEL_HP_UNSUPPORTED;
+    if (!r->total_bytes || r->total_bytes % ctx->page_size || r->addr_hint % ctx->page_size)
+        return KEEL_HP_INVALID;
+    hp_rollback(ctx);
+    if (r->total_bytes > KEEL_HP_BYTE_LIMIT - ctx->mapped_bytes || ctx->epoch >= KEEL_HP_MAX_SLABS)
+        return KEEL_HP_BUDGET_EXCEEDED;
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_JIT
+    if (ctx->wx_mode == KEEL_HP_MAP_JIT) flags |= MAP_JIT;
+#endif
+    void *p = mmap((void *)(uintptr_t)r->addr_hint, r->total_bytes, PROT_NONE, flags, -1, 0);
+    if (p == MAP_FAILED) return KEEL_HP_UNSUPPORTED;
+    keel_hp_slab_t *s = &ctx->slabs[ctx->epoch];
+    s->base = p;
+    s->total_bytes = r->total_bytes;
+    s->active = 1;
+    out->base = (uintptr_t)p;
+    out->slab_id = ctx->in_flight_slab_id = s->slab_id = ctx->next_slab_id++;
+    return KEEL_HP_OK;
+}
+
+static int hp_commit(keel_dev_ctx_t *ctx, const keel_hp_batch_t *b, size_t len, uint64_t *epoch) {
+    if (len < sizeof(*b) || !b->transaction || !b->count || b->reserved || !b->segments ||
+        b->segments > KEEL_HP_MAX_SEGS)
+        return KEEL_HP_INVALID;
+    for (size_t i = 0; i < ctx->epoch; i++) {
+        const keel_hp_slab_t *old = ctx->slabs + i;
+        if (old->transaction == b->transaction) {
+            if (old->slab_id != b->slab_id) return KEEL_HP_INVALID;
+            *epoch = old->epoch;
+            return KEEL_HP_OK;
+        }
+    }
+    keel_hp_slab_t *s = hp_find_slab(ctx, b->slab_id);
+    if (!s || s->committed || s->slab_id != ctx->in_flight_slab_id) return KEEL_HP_INVALID;
+    const keel_hp_seg_desc_t *seg = (const void *)(b + 1);
+    size_t meta = sizeof(*b) + sizeof(*seg) * b->segments;
+    if (len < meta || b->count > (len - meta) / sizeof(keel_hp_pair_t) ||
+        len - meta - b->count * sizeof(keel_hp_pair_t) != s->total_bytes)
+        return KEEL_HP_INVALID;
+    const keel_hp_pair_t *pairs = (const void *)(seg + b->segments);
+    size_t offset = 0;
+    for (uint32_t i = 0; i < b->segments; i++) {
+        if (seg[i].page_offset != offset || !seg[i].page_bytes || seg[i].page_bytes % ctx->page_size ||
+            seg[i].page_bytes > s->total_bytes - offset || seg[i].pad ||
+            (seg[i].prot_kind != KEEL_HP_PROT_RX && seg[i].prot_kind != KEEL_HP_PROT_RO))
+            return KEEL_HP_INVALID;
+        offset += seg[i].page_bytes;
+    }
+    if (offset != s->total_bytes) return KEEL_HP_INVALID;
+    for (uint32_t i = 0; i < b->count; i++) {
+        uint64_t off = pairs[i].entry - (uintptr_t)s->base;
+        bool rx = false;
+        for (uint32_t j = 0; j < b->segments; j++)
+            if (seg[j].prot_kind == KEEL_HP_PROT_RX && off - seg[j].page_offset < seg[j].page_bytes)
+                rx = true;
+#ifdef __aarch64__
+        if (off % 4) return KEEL_HP_INVALID;
+#endif
+        if (!rx || pairs[i].reserved || pairs[i].slot_id == UINT32_MAX) return KEEL_HP_INVALID;
+
+        struct hp_slot *slot = hp_slot(ctx, pairs[i].slot_id, !ctx->manifest);
+        if (!slot || slot->staged_slab == b->slab_id || (ctx->manifest && !slot->symbol))
+            return KEEL_HP_INVALID;
+        slot->staged_slab = b->slab_id;
+    }
+    if (mprotect(s->base, s->total_bytes, PROT_READ | PROT_WRITE)) return KEEL_HP_UNSUPPORTED;
+    memcpy(s->base, pairs + b->count, s->total_bytes);
+    for (uint32_t i = 0; i < b->segments; i++) {
+        char *p = (char *)s->base + seg[i].page_offset;
+        bool rx = seg[i].prot_kind == KEEL_HP_PROT_RX;
+        if (rx) hp_flush(p, seg[i].page_bytes);
+        if (mprotect(p, seg[i].page_bytes, PROT_READ | (rx ? PROT_EXEC : 0))) return KEEL_HP_UNSUPPORTED;
+    }
+    /* No fallible operations after this point. A reader acquiring the new
+     * epoch sees every replacement. Individual trampolines load one cell. */
+    for (uint32_t i = 0; i < b->count; i++) {
+        struct hp_slot *slot = hp_slot(ctx, pairs[i].slot_id, false);
+        atomic_store_explicit(slot->cell, pairs[i].entry, memory_order_release);
+    }
+    s->transaction = b->transaction;
+    s->committed = 1;
+    ctx->mapped_bytes += s->total_bytes;
+    ctx->in_flight_slab_id = 0;
+    *epoch = s->epoch = atomic_fetch_add_explicit(&ctx->epoch, 1, memory_order_release) + 1;
+    return KEEL_HP_OK;
+}
+
+static int hp_v2(keel_dev_ctx_t *ctx, keel_hp_msg_hdr_t hdr) {
+    size_t n = hdr.payload_len;
+    int fd = ctx->client_fd;
+    if (hdr.magic != KEEL_HP_MAGIC_V2 || hdr.reserved ||
+        (!ctx->authenticated && (hdr.opcode != KEEL_HP_OP_HELLO || n != 16)) ||
+        n > (hdr.opcode == KEEL_HP_OP_COMMIT_BATCH ? KEEL_HP_BYTE_LIMIT + (1u << 20) : 1u << 20))
+        return hp_drop_client_and_rollback(ctx);
+    void *buf = malloc(n + 1);
+    if (!buf || keel_hp_recv_all(fd, buf, n) < 0) {
+        free(buf);
+        return hp_drop_client_and_rollback(ctx);
+    }
+    keel_hp_reply_t r = {KEEL_HP_INVALID, 0, ctx->epoch};
+    keel_hp_hello_t hello = {ctx->page_size, ctx->wx_mode, (uintptr_t)&keel_hp_init_v2};
+    keel_hp_reservation_t reservation = {0};
+    void *out = NULL, *owned = NULL;
+    switch (hdr.opcode) {
+    case KEEL_HP_OP_HELLO: {
+        unsigned diff = 0;
+        if (n != 16) break;
+        for (unsigned i = 0; i < 16; i++)
+            diff |= ctx->cookie[i] ^ ((uint8_t *)buf)[i];
+        ctx->authenticated = !diff;
+        if (diff) {
+            r.status = KEEL_HP_UNAUTHORIZED;
+            break;
+        }
+        out = &hello;
+        r.payload_len = sizeof hello;
+        r.status = 0;
+        break;
+    }
+    case KEEL_HP_OP_RESOLVE_SYMBOLS: {
+        if (!n || ((char *)buf)[n - 1]) break;
+        uint64_t *values = owned = malloc(n * sizeof(uint64_t));
+        if (!values) break;
+        for (char *p = buf; p < (char *)buf + n; p += strlen(p) + 1) {
+            if (!*p) break;
+            *values++ = hp_resolve(ctx, p);
+            if (p + strlen(p) + 1 == (char *)buf + n) {
+                out = owned;
+                r.payload_len = (char *)values - (char *)owned;
+                r.status = 0;
+            }
+        }
+        break;
+    }
+    case KEEL_HP_OP_RESERVE_SLAB:
+        if (n == sizeof(keel_hp_reserve_t)) {
+            r.status = hp_reserve(ctx, buf, &reservation);
+            if (!r.status) {
+                out = &reservation;
+                r.payload_len = sizeof reservation;
+            }
+        }
+        break;
+    case KEEL_HP_OP_COMMIT_BATCH:
+        r.status = hp_commit(ctx, buf, n, &r.epoch);
+        if (r.status) hp_rollback(ctx);
+        break;
+    default:
+        break;
+    }
+    free(buf);
+    int failed = keel_hp_send_all(fd, &r, sizeof r) < 0 ||
+                 (r.payload_len && keel_hp_send_all(fd, out, r.payload_len) < 0);
+    free(owned);
+    if (failed || !ctx->authenticated) return hp_drop_client_and_rollback(ctx);
+    return 1;
+}
+
 static int hp_handle_client_msg(keel_dev_ctx_t *ctx) {
     keel_hp_msg_hdr_t hdr;
-    if (keel_hp_recv_all(ctx->client_fd, &hdr, sizeof(hdr)) < 0 || hdr.magic != KEEL_HP_MAGIC)
-        return hp_drop_client_and_rollback(ctx);
+    if (keel_hp_recv_all(ctx->client_fd, &hdr, sizeof(hdr)) < 0) return hp_drop_client_and_rollback(ctx);
+    if (ctx->v2) return hp_v2(ctx, hdr);
+    if (hdr.magic != KEEL_HP_MAGIC) return hp_drop_client_and_rollback(ctx);
     if (hdr.opcode == KEEL_HP_OP_QUERY_SYMBOLS) {
-        uint32_t count = ctx->export_count;
-        if (hdr.payload_len != 0 ||
-            keel_hp_send_all(ctx->client_fd, &count, sizeof(count)) < 0 ||
-            (count > 0 && keel_hp_send_all(ctx->client_fd, ctx->exports,
-                                         count * sizeof(keel_hp_export_sym_t)) < 0))
+        if (hdr.payload_len || keel_hp_send_all(ctx->client_fd, &ctx->export_count, 4) < 0)
             return hp_drop_client_and_rollback(ctx);
+        for (struct hp_export *e = ctx->exports; e; e = e->next) {
+            keel_hp_export_sym_t wire = {.addr = e->addr};
+            strcpy(wire.name, e->name);
+            if (keel_hp_send_all(ctx->client_fd, &wire, sizeof(wire)) < 0)
+                return hp_drop_client_and_rollback(ctx);
+        }
         return 1;
     }
     if (hdr.opcode == KEEL_HP_OP_RESERVE_SLAB) {
-        struct { uint64_t total_bytes; uint64_t page_size; uint64_t addr_hint; } req;
-        struct { uint32_t status; uint32_t slab_id; uint64_t remote_base; } resp = {1, 0, 0};
-        if (hdr.payload_len != sizeof(req) ||
-            keel_hp_recv_all(ctx->client_fd, &req, sizeof(req)) < 0)
+        struct {
+            uint64_t total_bytes;
+            uint64_t page_size;
+            uint64_t addr_hint;
+        } req;
+        struct {
+            uint32_t status;
+            uint32_t slab_id;
+            uint64_t remote_base;
+        } resp = {1, 0, 0};
+        if (hdr.payload_len != sizeof(req) || keel_hp_recv_all(ctx->client_fd, &req, sizeof(req)) < 0)
             return hp_drop_client_and_rollback(ctx);
-        size_t pg = (size_t)(req.page_size ? req.page_size : 4096u);
-        if ((pg & (pg - 1u)) != 0 || req.total_bytes == 0 || req.total_bytes > 67108864u) {
+        size_t pg = ctx->page_size;
+        if (req.page_size != pg || req.total_bytes == 0 || req.total_bytes > 67108864u) {
             (void)keel_hp_send_all(ctx->client_fd, &resp, sizeof(resp));
             return 1;
         }
@@ -249,10 +549,14 @@ static int hp_handle_client_msg(keel_dev_ctx_t *ctx) {
         hp_rollback(ctx);
         keel_hp_slab_t *slot = NULL;
         for (size_t i = 0; i < KEEL_HP_MAX_SLABS; ++i) {
-            if (!ctx->slabs[i].active) { slot = &ctx->slabs[i]; break; }
+            if (!ctx->slabs[i].active) {
+                slot = &ctx->slabs[i];
+                break;
+            }
         }
         void *mem = slot ? mmap((void *)(uintptr_t)req.addr_hint, total, PROT_NONE,
-                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : MAP_FAILED;
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+                         : MAP_FAILED;
         if (mem != MAP_FAILED && slot) {
             memset(slot, 0, sizeof(*slot));
             slot->slab_id = ctx->next_slab_id++;
@@ -280,15 +584,19 @@ static int hp_handle_client_msg(keel_dev_ctx_t *ctx) {
         } meta;
         keel_hp_seg_desc_t segs[KEEL_HP_MAX_SEGS];
         int entry_exec_ok = 0;
-        struct { uint32_t status; uint32_t pad; uint64_t active_epoch; } ack;
+        struct {
+            uint32_t status;
+            uint32_t pad;
+            uint64_t active_epoch;
+        } ack;
 
-        if (keel_hp_recv_all(ctx->client_fd, &meta, sizeof(meta)) < 0 ||
-            meta.num_segs == 0 || meta.num_segs > KEEL_HP_MAX_SEGS ||
+        if (keel_hp_recv_all(ctx->client_fd, &meta, sizeof(meta)) < 0 || meta.num_segs == 0 ||
+            meta.num_segs > KEEL_HP_MAX_SEGS ||
             keel_hp_recv_all(ctx->client_fd, segs, meta.num_segs * sizeof(keel_hp_seg_desc_t)) < 0)
             return hp_drop_client_and_rollback(ctx);
         keel_hp_slab_t *slab = hp_find_slab(ctx, meta.slab_id);
-        if (!slab || slab->committed || meta.slab_id != ctx->in_flight_slab_id ||
-            meta.slot_index >= KEEL_HP_MAX_FN_SLOTS ||
+        struct hp_slot *target = hp_slot(ctx, meta.slot_index, true);
+        if (!slab || slab->committed || meta.slab_id != ctx->in_flight_slab_id || !target ||
             (ctx->direct_slot && meta.slot_index != ctx->direct_index) ||
             mprotect(slab->base, slab->total_bytes, PROT_READ | PROT_WRITE) != 0 ||
             keel_hp_recv_all(ctx->client_fd, slab->base, slab->total_bytes) < 0)
@@ -297,22 +605,21 @@ static int hp_handle_client_msg(keel_dev_ctx_t *ctx) {
             int prot;
             char *seg_ptr;
             uint64_t seg_base;
-            if (segs[i].page_offset > slab->total_bytes ||
-                segs[i].page_bytes == 0 ||
+            if (segs[i].page_offset % ctx->page_size || segs[i].page_bytes % ctx->page_size ||
+                segs[i].page_offset > slab->total_bytes || segs[i].page_bytes == 0 ||
                 segs[i].page_bytes > slab->total_bytes - segs[i].page_offset)
                 return hp_drop_client_and_rollback(ctx);
             /* Strict W^X: never combine PROT_WRITE and PROT_EXEC. */
-            prot = (segs[i].prot_kind == KEEL_HP_PROT_RW) ? (PROT_READ | PROT_WRITE)
-                 : (segs[i].prot_kind == KEEL_HP_PROT_RX) ? (PROT_READ | PROT_EXEC)
-                 : PROT_READ;
+            prot = (segs[i].prot_kind == KEEL_HP_PROT_RW)   ? (PROT_READ | PROT_WRITE)
+                   : (segs[i].prot_kind == KEEL_HP_PROT_RX) ? (PROT_READ | PROT_EXEC)
+                                                            : PROT_READ;
             seg_ptr = (char *)slab->base + segs[i].page_offset;
             if (mprotect(seg_ptr, (size_t)segs[i].page_bytes, prot) != 0)
                 return hp_drop_client_and_rollback(ctx);
             seg_base = (uint64_t)(uintptr_t)seg_ptr;
             if (segs[i].prot_kind == KEEL_HP_PROT_RX) {
                 __builtin___clear_cache(seg_ptr, seg_ptr + segs[i].page_bytes);
-                if (meta.entry_addr >= seg_base &&
-                    meta.entry_addr < seg_base + segs[i].page_bytes)
+                if (meta.entry_addr >= seg_base && meta.entry_addr < seg_base + segs[i].page_bytes)
                     entry_exec_ok = 1;
             }
         }
@@ -324,10 +631,9 @@ static int hp_handle_client_msg(keel_dev_ctx_t *ctx) {
         slab->committed = 1;
         ctx->in_flight_slab_id = 0;
 
-        uint32_t old_sid = ctx->slot_slab_id[meta.slot_index];
-        ctx->slot_slab_id[meta.slot_index] = slab->slab_id;
-        atomic_store_explicit(&ctx->fn_slots[meta.slot_index],
-                              (uintptr_t)meta.entry_addr, memory_order_release);
+        uint32_t old_sid = target->legacy_slab;
+        target->legacy_slab = slab->slab_id;
+        atomic_store_explicit(target->cell, (uintptr_t)meta.entry_addr, memory_order_release);
         // Publish before testing for quiescence. A locked reader increment
         // followed by its slot load either covers the old slab or sees the new one.
         if (ctx->direct_slot) atomic_store(&ctx->direct_slot->entry, (uintptr_t)meta.entry_addr);
@@ -341,16 +647,14 @@ static int hp_handle_client_msg(keel_dev_ctx_t *ctx) {
         }
         ack.status = 0;
         ack.pad = 0;
-        if (keel_hp_send_all(ctx->client_fd, &ack, sizeof(ack)) < 0)
-            return hp_drop_client_and_rollback(ctx);
+        if (keel_hp_send_all(ctx->client_fd, &ack, sizeof(ack)) < 0) return hp_drop_client_and_rollback(ctx);
         return 1;
     }
     if (hdr.opcode == KEEL_HP_OP_RETIRE_SLAB) {
         uint32_t sid = 0;
         uint32_t rc = 1;
         keel_hp_slab_t *slab;
-        if (hdr.payload_len != sizeof(sid) ||
-            keel_hp_recv_all(ctx->client_fd, &sid, sizeof(sid)) < 0)
+        if (hdr.payload_len != sizeof(sid) || keel_hp_recv_all(ctx->client_fd, &sid, sizeof(sid)) < 0)
             return hp_drop_client_and_rollback(ctx);
         slab = hp_find_slab(ctx, sid);
         if (slab && !hp_direct_busy(ctx) &&
@@ -366,26 +670,43 @@ static int hp_handle_client_msg(keel_dev_ctx_t *ctx) {
 
 int keel_hp_poll_once(keel_dev_ctx_t *ctx, int timeout_ms) {
     if (!ctx || ctx->listen_fd < 0) return -1;
-    struct pollfd pfds[2] = {{ .fd = ctx->listen_fd, .events = POLLIN },
-                             { .fd = ctx->client_fd, .events = POLLIN }};
+    struct pollfd pfds[2] = {{.fd = ctx->listen_fd, .events = POLLIN},
+                             {.fd = ctx->client_fd, .events = POLLIN}};
     if (poll(pfds, 2, timeout_ms) <= 0) return 0;
     if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) return hp_handle_client_msg(ctx);
     if (!(pfds[0].revents & POLLIN)) return 0;
     int cfd = accept(ctx->listen_fd, NULL, NULL);
     if (cfd < 0) return 0;
+    struct timeval timeout = {.tv_sec = 2};
+    uid_t uid;
 #if defined(__linux__)
-    if (ctx->direct_slot) {
-        struct ucred peer;
-        socklen_t size = sizeof(peer);
-        struct timeval timeout = { .tv_sec = 2 };
-        if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &peer, &size) != 0 || peer.uid != geteuid() ||
-            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
-            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
-            close(cfd);
-            return 0;
-        }
+    struct ucred peer;
+    socklen_t size = sizeof(peer);
+    if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &peer, &size) != 0) {
+        close(cfd);
+        return 0;
+    }
+    uid = peer.uid;
+#else
+    gid_t gid;
+    if (getpeereid(cfd, &uid, &gid) != 0) {
+        close(cfd);
+        return 0;
     }
 #endif
+#ifdef SO_NOSIGPIPE
+    int yes = 1;
+    if (setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes)) {
+        close(cfd);
+        return 0;
+    }
+#endif
+    if (uid != geteuid() || fcntl(cfd, F_SETFD, FD_CLOEXEC) < 0 ||
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) ||
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout)) {
+        close(cfd);
+        return 0;
+    }
     hp_drop_client_and_rollback(ctx);
     ctx->client_fd = cfd;
     return 0;
@@ -393,7 +714,8 @@ int keel_hp_poll_once(keel_dev_ctx_t *ctx, int timeout_ms) {
 
 #if defined(__linux__) && defined(__x86_64__)
 _Static_assert(offsetof(keel_hp_direct_slot_t, readers) == 8, "Direct slot ABI");
-_Static_assert(sizeof(keel_cleanup_node_t) == 32 && _Alignof(keel_cleanup_node_t) <= 16, "Direct cleanup ABI");
+_Static_assert(sizeof(keel_cleanup_node_t) == 32 && _Alignof(keel_cleanup_node_t) <= 16,
+               "Direct cleanup ABI");
 
 static void hp_release_reader(void *arg, keel_cleanup_reason_t reason) {
     (void)reason;
@@ -437,8 +759,11 @@ int keel_hp_direct_start(keel_hp_direct_slot_t *slot, const char *path, uint32_t
         strcpy(hp_direct_path, path);
         ctx->direct_slot = slot;
         ctx->direct_index = index;
-        for (uint32_t i = 0; i < KEEL_HP_MAX_EXPORTS && exports[i].name[0]; ++i)
-            ctx->exports[ctx->export_count++] = exports[i];
+        for (uint32_t i = 0; i < 64 && exports[i].name[0]; ++i)
+            if (keel_hp_register_export(ctx, exports[i].name, exports[i].addr)) {
+                keel_hp_shutdown(ctx, path);
+                return EXIT_FAILURE;
+            }
         atomic_store(&hp_direct_running, 1);
         error = pthread_create(&hp_direct_thread, NULL, hp_direct_poll, ctx);
         if (error == 0) return 0;
@@ -460,8 +785,8 @@ void keel_hp_direct_stop(void) {
 
 int32_t keel_rt_hotpatch_object_uds(const char *object_path, const char *uds_socket_path,
                                     const char *entry_symbol, uint32_t slot_index, uint64_t addr_hint,
-                                    uint64_t *out_entry_addr, uint64_t *out_epoch, char *err_buf, size_t err_cap) {
-    return keel_hp_relocate_object_uds(
-        object_path, uds_socket_path, entry_symbol, slot_index, addr_hint,
-        out_entry_addr, out_epoch, err_buf, err_cap);
+                                    uint64_t *out_entry_addr, uint64_t *out_epoch, char *err_buf,
+                                    size_t err_cap) {
+    return keel_hp_relocate_object_uds(object_path, uds_socket_path, entry_symbol, slot_index, addr_hint,
+                                       out_entry_addr, out_epoch, err_buf, err_cap);
 }
