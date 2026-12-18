@@ -14,17 +14,23 @@ import stage1.kova_query_graph.{
 }
 import stage1.kova_query_dag.{
     PkgFileSpec, PkgSourceSpec, PkgDagPlan, DagError,
-    PkgReadyEvent, DagExecOptions, DagExecReport,
+    PkgReadyEvent, DagBackendLowerInput, DagBackendLowerOutput,
+    DagExecOptions, DagPkgReport, DagExecReport,
     scan_package_imports, build_package_dag, execute_dag_incremental,
 }
 import stage1.kova_query_cache.{
     flush_db_to_cache, hydrate_db_from_cache,
     encode_pkg_exports_sidecar, decode_pkg_exports_sidecar,
 }
+import stage1.kova_hir_model.{hir_attr_prefix}
+import stage1.kova_hir_pool.{
+    PkgExports, ExportedType, ExportedField, HIR_TY_STRUCT,
+}
 import stage1.pir.cbpir_format.{cbpir_validate_blob}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.bytes.{DomainBytes}
 import std.alloc.{Layout, SystemAllocator}
+import std.mem.{ArenaMgr}
 import rt.atomic.{MemoryOrder, atomic_load_u64, atomic_fetch_add_u64}
 import std.testing.{TestDomain}
 import std.text.{contains}
@@ -113,6 +119,98 @@ fn destroy_specs(specs: DomainVec[PkgSourceSpec]) -> void {
     specs.destroy()
 }
 
+struct TestWorkerArenas {
+    addr: i64,
+    count: i64,
+}
+
+impl TestWorkerArenas {
+    fn create(count: i64) -> TestWorkerArenas {
+        if count <= 0 {
+            return TestWorkerArenas { addr: 0, count: 0 }
+        }
+        let mut alloc = SystemAllocator.create()
+        let lay = Layout { size: sizeof[ArenaMgr]() * count, align: alignof[ArenaMgr]() }
+        let addr = alloc.alloc(lay) catch { return TestWorkerArenas { addr: 0, count: 0 } }
+        let mut i: i64 = 0
+        while i < count {
+            unsafe { ptr_store[ArenaMgr](addr, i, ArenaMgr.unbounded()) }
+            i += 1
+        }
+        return TestWorkerArenas { addr: addr, count: count }
+    }
+
+    fn destroy(self) -> void {
+        if self.addr == 0 || self.count <= 0 { return }
+        let mut i: i64 = 0
+        while i < self.count {
+            let wa = unsafe { ptr_load[ArenaMgr](self.addr, i) }
+            wa.destroy()
+            i += 1
+        }
+        let mut alloc = SystemAllocator.create()
+        let lay = Layout { size: sizeof[ArenaMgr]() * self.count, align: alignof[ArenaMgr]() }
+        alloc.free(self.addr, lay)
+    }
+}
+
+fn make_parallel_opts(workers: i64, arenas: TestWorkerArenas) -> DagExecOptions {
+    let mut opts = DagExecOptions.parallel(workers)
+    opts.worker_arenas_addr = arenas.addr
+    return opts
+}
+
+fn count_distinct_workers(rep: DagExecReport) -> i64 {
+    let one: u64 = 1
+    let mut seen_mask: u64 = 0
+    let mut count: i64 = 0
+    let mut i: i64 = 0
+    while i < rep.pkgs.len() {
+        let p = rep.pkgs.index_get(i)
+        if p.frontend_worker >= 0 && p.frontend_worker < 64 {
+            let bit = one << builtin.bitcast[u64](p.frontend_worker)
+            if (seen_mask & bit) == 0 {
+                seen_mask = seen_mask | bit
+                count += 1
+            }
+        }
+        if p.backend_worker >= 0 && p.backend_worker < 64 {
+            let bit = one << builtin.bitcast[u64](p.backend_worker)
+            if (seen_mask & bit) == 0 {
+                seen_mask = seen_mask | bit
+                count += 1
+            }
+        }
+        i += 1
+    }
+    return count
+}
+
+fn assert_reports_match(a: DagExecReport, b: DagExecReport) -> void {
+    assert_eq(a.total_pkgs, b.total_pkgs)
+    assert_eq(a.recomputed_pkgs, b.recomputed_pkgs)
+    assert_eq(a.green_skipped_pkgs, b.green_skipped_pkgs)
+    assert_eq(a.total_errors, b.total_errors)
+    assert_eq(a.diagnostics.len(), b.diagnostics.len())
+    let mut di: i64 = 0
+    while di < a.diagnostics.len() {
+        assert_eq(a.diagnostics.index_get(di), b.diagnostics.index_get(di))
+        di += 1
+    }
+    assert_eq(a.pkgs.len(), b.pkgs.len())
+    let mut i: i64 = 0
+    while i < a.pkgs.len() {
+        let pa = a.pkgs.index_get(i)
+        let pb = b.pkgs.index_get(i)
+        assert_eq(pa.pkg_name, pb.pkg_name)
+        assert_eq(pa.exports_digest, pb.exports_digest)
+        assert_eq(pa.hir_digest, pb.hir_digest)
+        assert_eq(pa.cbpir_digest, pb.cbpir_digest)
+        assert_eq(pa.error_count, pb.error_count)
+        i += 1
+    }
+}
+
 // ── Test 1: 12-Library DAG Parallel Cold Build & Determinism (w=1 vs w=8) ────
 
 @test("1. 12-library project DAG: parallel cold build determinism across workers=1 vs workers=8")
@@ -139,12 +237,16 @@ fn test_12_lib_dag_parallel_determinism() {
         return
     }
     defer rep1.destroy()
+    assert_eq(rep1.workers_used, 1)
     assert_eq(rep1.total_pkgs, 13)
     assert_eq(rep1.recomputed_pkgs, 13)
     assert_eq(rep1.green_skipped_pkgs, 0)
     assert_eq(rep1.total_errors, 0)
 
-    // Now run identical cold build with workers=8
+    // Now run identical cold build with workers=8 and per-worker ArenaMgr isolation
+    let arenas8 = TestWorkerArenas.create(8)
+    defer arenas8.destroy()
+    assert_msg(arenas8.addr != 0, "worker arenas allocation failed")
     let specs8 = build_12_lib_specs()
     defer destroy_specs(specs8)
     let db8 = QueryDb.new()
@@ -156,11 +258,13 @@ fn test_12_lib_dag_parallel_determinism() {
     }
     defer plan8.destroy()
 
-    let rep8 = execute_dag_incremental(db8, DagExecOptions.parallel(8)) catch {
+    let rep8 = execute_dag_incremental(db8, make_parallel_opts(8, arenas8)) catch {
         assert_msg(false, "execute_dag_incremental workers=8 failed")
         return
     }
     defer rep8.destroy()
+    assert_msg(rep8.workers_used > 1, "expected multi-worker execution (workers_used > 1)")
+    assert_msg(count_distinct_workers(rep8) > 1, "expected > 1 distinct worker IDs on 12-lib parallel build")
     assert_eq(rep8.total_pkgs, 13)
     assert_eq(rep8.recomputed_pkgs, 13)
     assert_eq(rep8.green_skipped_pkgs, 0)
@@ -194,6 +298,9 @@ fn test_12_lib_dag_parallel_determinism() {
 
 @test("2. Red-Green Early Cutoff (private edit in lib_11) and 3. Red Propagation (pub fn sig edit)")
 fn test_red_green_early_cutoff_and_red_propagation() {
+    let arenas = TestWorkerArenas.create(8)
+    defer arenas.destroy()
+    assert_msg(arenas.addr != 0, "worker arenas allocation failed")
     let specs = build_12_lib_specs()
     defer destroy_specs(specs)
     let db = QueryDb.new()
@@ -205,11 +312,12 @@ fn test_red_green_early_cutoff_and_red_propagation() {
     }
     defer plan.destroy()
 
-    let cold = execute_dag_incremental(db, DagExecOptions.parallel(8)) catch {
+    let cold = execute_dag_incremental(db, make_parallel_opts(8, arenas)) catch {
         assert_msg(false, "cold build failed")
         return
     }
     defer cold.destroy()
+    assert_msg(cold.workers_used > 1, "expected multi-worker cold build")
     assert_eq(cold.recomputed_pkgs, 13)
     assert_eq(cold.total_errors, 0)
 
@@ -232,13 +340,14 @@ fn test_red_green_early_cutoff_and_red_propagation() {
     assert_eq(db.revision(), 2)
 
     let t_inc0 = unsafe { keel_monotonic_now_ns() }
-    let inc_green = execute_dag_incremental(db, DagExecOptions.parallel(8)) catch {
+    let inc_green = execute_dag_incremental(db, make_parallel_opts(8, arenas)) catch {
         assert_msg(false, "incremental GREEN build failed")
         return
     }
     let t_inc_ns = unsafe { keel_monotonic_now_ns() } - t_inc0
     defer inc_green.destroy()
 
+    assert_msg(inc_green.workers_used > 1, "expected multi-worker incremental GREEN build")
     assert_eq(inc_green.total_errors, 0)
     assert_eq(inc_green.recomputed_pkgs, 1)       // ONLY lib_11 re-ran!
     assert_eq(inc_green.green_skipped_pkgs, 12)   // 11 sibling libs + root ALL GREEN!
@@ -258,6 +367,9 @@ fn test_red_green_early_cutoff_and_red_propagation() {
     let root_rep = inc_green.pkgs.index_get(qdb_i64(root_pid))
     assert(root_rep.was_green)
     assert_eq(root_rep.parsed_files, 0)
+    assert_eq(root_rep.backend_worker, -1)
+    assert_eq(root_rep.backend_start_ns, 0)
+    assert_eq(root_rep.backend_done_ns, 0)
     assert_eq(db.pkg_artifacts.index_get(qdb_i64(root_pid)).cbpir_digest, old_root_cbpir)
 
     // Measure pure O(deps) downstream verification latency of `root` on unchanged rev!
@@ -284,11 +396,12 @@ fn test_red_green_early_cutoff_and_red_propagation() {
     assert_eq(rdeps.len(), 1)
     assert_eq(rdeps.index_get(0), root_pid)
 
-    let inc_red = execute_dag_incremental(db, DagExecOptions.parallel(8)) catch {
+    let inc_red = execute_dag_incremental(db, make_parallel_opts(8, arenas)) catch {
         assert_msg(false, "incremental RED build failed")
         return
     }
     defer inc_red.destroy()
+    assert_msg(inc_red.workers_used > 1, "expected multi-worker incremental RED build")
 
     // lib_11 + root re-run (`recomputed_pkgs == 2`), unrelated lib_00..lib_10 stay GREEN (`green_skipped_pkgs == 11`)!
     assert_eq(inc_red.recomputed_pkgs, 2)
@@ -337,6 +450,9 @@ fn on_pkg_ready_probe(ctx: i64, ev_ptr: *const PkgReadyEvent) -> void {
 
 @test("4. Pipelined Front+Back Overlap: leaf backend callback fires BEFORE slow sibling finishes frontend HIR")
 fn test_pipelined_front_back_overlap() {
+    let arenas = TestWorkerArenas.create(6)
+    defer arenas.destroy()
+    assert_msg(arenas.addr != 0, "worker arenas allocation failed")
     let specs = DomainVec[PkgSourceSpec].with_capacity(7)
     defer destroy_specs(specs)
     let mut i: i64 = 0
@@ -385,7 +501,7 @@ fn test_pipelined_front_back_overlap() {
         })
     }
 
-    let mut opts = DagExecOptions.parallel(6)
+    let mut opts = make_parallel_opts(6, arenas)
     opts.has_ready_cb = true
     opts.ready_cb = on_pkg_ready_probe
     opts.ready_ctx = tel_addr
@@ -397,6 +513,8 @@ fn test_pipelined_front_back_overlap() {
         return
     }
     defer rep.destroy()
+    assert_msg(rep.workers_used > 1, "expected multi-worker execution in overlap test")
+    assert_msg(count_distinct_workers(rep) > 1, "expected > 1 distinct worker IDs in overlap test")
     assert_eq(rep.total_errors, 0)
     assert_eq(rep.recomputed_pkgs, 7)
 
@@ -428,6 +546,9 @@ fn test_cold_start_cache_persistence_roundtrip() {
     assert_msg(cache_dir != "", "temp cache dir creation failed")
 
     // 1. Warm build & flush per-package .bpir + .exports to temp dir
+    let warm_arenas = TestWorkerArenas.create(8)
+    defer warm_arenas.destroy()
+    assert_msg(warm_arenas.addr != 0, "warm worker arenas allocation failed")
     let specs1 = build_12_lib_specs()
     defer destroy_specs(specs1)
     let warm_db = QueryDb.new()
@@ -438,11 +559,12 @@ fn test_cold_start_cache_persistence_roundtrip() {
         return
     }
     defer plan1.destroy()
-    let warm_rep = execute_dag_incremental(warm_db, DagExecOptions.parallel(8)) catch {
+    let warm_rep = execute_dag_incremental(warm_db, make_parallel_opts(8, warm_arenas)) catch {
         assert_msg(false, "warm execute failed")
         return
     }
     defer warm_rep.destroy()
+    assert_msg(warm_rep.workers_used > 1, "expected multi-worker warm build")
     assert_eq(warm_rep.total_errors, 0)
 
     let flushed = flush_db_to_cache(cache_dir, warm_db) catch {
@@ -452,6 +574,9 @@ fn test_cold_start_cache_persistence_roundtrip() {
     assert_eq(flushed, 13)
 
     // 2. Cold QueryDb startup: register same 13 packages -> hydrate from disk with 0 re-parses!
+    let cold_arenas = TestWorkerArenas.create(8)
+    defer cold_arenas.destroy()
+    assert_msg(cold_arenas.addr != 0, "cold worker arenas allocation failed")
     let specs2 = build_12_lib_specs()
     defer destroy_specs(specs2)
     let cold_db = QueryDb.new()
@@ -472,11 +597,12 @@ fn test_cold_start_cache_persistence_roundtrip() {
     assert_eq(cold_db.stats().cache_hydrations, 13)
 
     // Incremental execute after cold hydration must skip ALL 13 packages with ZERO re-parses!
-    let cold_rep = execute_dag_incremental(cold_db, DagExecOptions.parallel(8)) catch {
+    let cold_rep = execute_dag_incremental(cold_db, make_parallel_opts(8, cold_arenas)) catch {
         assert_msg(false, "cold incremental execute failed")
         return
     }
     defer cold_rep.destroy()
+    assert_msg(cold_rep.workers_used > 1, "expected multi-worker cold incremental build")
     assert_eq(cold_rep.recomputed_pkgs, 0)
     assert_eq(cold_rep.green_skipped_pkgs, 13)
     assert_eq(cold_db.stats().ast_recomputes, 0)
@@ -502,11 +628,12 @@ fn test_cold_start_cache_persistence_roundtrip() {
     }
     let lib11_fid = cold_db.pkgs.index_get(qdb_i64(lib11_pid)).file_ids.index_get(0)
     assert(cold_db.update_file_text(lib11_fid, make_lib_source(11, 77777, false), 400, -1))
-    let post_edit = execute_dag_incremental(cold_db, DagExecOptions.parallel(8)) catch {
+    let post_edit = execute_dag_incremental(cold_db, make_parallel_opts(8, cold_arenas)) catch {
         assert_msg(false, "post-hydration edit failed")
         return
     }
     defer post_edit.destroy()
+    assert_msg(post_edit.workers_used > 1, "expected multi-worker post-hydration edit")
     assert_eq(post_edit.recomputed_pkgs, 1)
     assert_eq(post_edit.green_skipped_pkgs, 12)
     assert_eq(cold_db.stats().ast_recomputes, 1) // ONLY lib_11 parsed; root never parsed!
@@ -699,4 +826,848 @@ fn test_on_demand_queries_and_disk_fast_check() {
     // Transitive invalidation count
     let inv_n = db.invalidate_transitive_dependents(leaf_pid)
     assert_eq(inv_n, 1)
+}
+
+// ── Test 9: Fan-Out Slow Upstream Backend vs Concurrent Downstream Frontends ─
+
+struct FanoutLowerCtx {
+    calls_addr: i64,
+    slow_pkg_id: u32,
+    fail_pkg_id: u32,
+    delay_iters: i64,
+}
+
+fn fanout_lower_cb(ctx: i64, in_ptr: *const DagBackendLowerInput, out_ptr: *mut DagBackendLowerOutput) -> void {
+    let inp = unsafe { *in_ptr }
+    let mut out = unsafe { *out_ptr }
+    let cfg = unsafe { ptr_load[FanoutLowerCtx](ctx, 0) }
+    let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](cfg.calls_addr), 1)
+
+    if inp.pkg_id == cfg.slow_pkg_id && cfg.delay_iters > 0 {
+        let mut spin: i64 = 0
+        let mut sink: u64 = 0xcbf29ce484222325
+        while spin < cfg.delay_iters {
+            sink = (sink ^ builtin.bitcast[u64](spin)).wrapping_mul(0x00000100000001b3)
+            spin += 1
+        }
+        if sink == 0 { out.cas_hits += 0 }
+    }
+
+    if cfg.fail_pkg_id != 4294967295 && inp.pkg_id == cfg.fail_pkg_id {
+        out.ok = false
+        out.error = "simulated backend failure"
+        unsafe { ptr_store[DagBackendLowerOutput](builtin.lossy_to[i64](builtin.addr(out_ptr)), 0, out) }
+        return
+    }
+
+    out.cgu_handles.push(CguObjectHandle {
+        cgu_index: 0,
+        cgu_digest: inp.cbpir_digest,
+        fn_count: 1,
+        object_path: inp.pkg_name + ".o",
+    })
+    out.ok = true
+    out.error = ""
+    out.cas_hits = 1
+    out.cas_misses = 0
+    unsafe { ptr_store[DagBackendLowerOutput](builtin.lossy_to[i64](builtin.addr(out_ptr)), 0, out) }
+}
+
+fn build_fanout_specs(prefix: String, downstream_count: i64) -> DomainVec[PkgSourceSpec] {
+    let specs = DomainVec[PkgSourceSpec].with_capacity(downstream_count + 1)
+    let base_src = "package " + prefix + ".base\n" +
+        "pub const BASE_SEED: i64 = 17\n" +
+        "pub struct BaseBox { pub v: i64 }\n" +
+        "pub fn base_calc(x: i64) -> i64 { return x * 3 + BASE_SEED }\n"
+    specs.push(PkgSourceSpec.single_file(prefix + ".base", prefix + "/base.kova", base_src))
+    let mut i: i64 = 0
+    while i < downstream_count {
+        let tag = fmt_two_digit(i)
+        let dsrc = "package " + prefix + ".down_" + tag + "\n" +
+            "import " + prefix + ".base\n" +
+            "pub fn down_calc_" + tag + "(x: i64) -> i64 {\n" +
+            "    let b = BaseBox { v: base_calc(x) }\n" +
+            "    return b.v + " + fmt_i64(i + 1) + "\n" +
+            "}\n"
+        specs.push(PkgSourceSpec.single_file(
+            prefix + ".down_" + tag,
+            prefix + "/down_" + tag + ".kova",
+            dsrc,
+        ))
+        i += 1
+    }
+    return specs
+}
+
+@test("9. Fan-out DAG: slow upstream backend overlaps concurrent downstream frontends without racing published outputs")
+fn test_fanout_slow_upstream_backend_overlaps_downstream_frontends() {
+    // Control run with workers=1
+    let specs1 = build_fanout_specs("fan", 8)
+    defer destroy_specs(specs1)
+    let db1 = QueryDb.new()
+    defer db1.destroy()
+    let plan1 = build_package_dag(db1, specs1) catch err {
+        err.destroy()
+        assert_msg(false, "fanout DAG build (w=1) failed")
+        return
+    }
+    defer plan1.destroy()
+    let rep1 = execute_dag_incremental(db1, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "fanout execute (w=1) failed")
+        return
+    }
+    defer rep1.destroy()
+    assert_eq(rep1.workers_used, 1)
+    assert_eq(rep1.total_errors, 0)
+    assert_eq(rep1.recomputed_pkgs, 9)
+
+    // Parallel run with workers=8 and slow backend on fan.base
+    let arenas = TestWorkerArenas.create(8)
+    defer arenas.destroy()
+    assert_msg(arenas.addr != 0, "worker arenas allocation failed")
+    let specs8 = build_fanout_specs("fan", 8)
+    defer destroy_specs(specs8)
+    let db8 = QueryDb.new()
+    defer db8.destroy()
+    let plan8 = build_package_dag(db8, specs8) catch err {
+        err.destroy()
+        assert_msg(false, "fanout DAG build (w=8) failed")
+        return
+    }
+    defer plan8.destroy()
+
+    let Some(base_pid) = db8.pkg_by_name.get("fan.base") else {
+        assert_msg(false, "fan.base missing")
+        return
+    }
+
+    let mut alloc = SystemAllocator.create()
+    let calls_lay = Layout { size: 8, align: 8 }
+    let calls_addr = alloc.alloc(calls_lay) catch { assert_msg(false, "oom fanout calls"); return }
+    defer alloc.free(calls_addr, calls_lay)
+    unsafe { ptr_store[u64](calls_addr, 0, 0) }
+    let ctx_lay = Layout { size: sizeof[FanoutLowerCtx](), align: alignof[FanoutLowerCtx]() }
+    let ctx_addr = alloc.alloc(ctx_lay) catch { assert_msg(false, "oom fanout ctx"); return }
+    defer alloc.free(ctx_addr, ctx_lay)
+    unsafe {
+        ptr_store[FanoutLowerCtx](ctx_addr, 0, FanoutLowerCtx {
+            calls_addr: calls_addr,
+            slow_pkg_id: base_pid,
+            fail_pkg_id: 4294967295,
+            delay_iters: 5000000,
+        })
+    }
+
+    let mut opts8 = make_parallel_opts(8, arenas)
+    opts8.has_lower_cb = true
+    opts8.lower_cb = fanout_lower_cb
+    opts8.lower_ctx = ctx_addr
+
+    let rep8 = execute_dag_incremental(db8, opts8) catch {
+        assert_msg(false, "fanout execute (w=8) failed")
+        return
+    }
+    defer rep8.destroy()
+
+    assert_msg(rep8.workers_used > 1, "expected multi-worker fanout execution")
+    assert_msg(count_distinct_workers(rep8) > 1, "expected > 1 distinct worker IDs in fanout test")
+    assert_reports_match(rep1, rep8)
+    assert_eq(rep8.cas_hits, 9)
+    assert_eq(rep8.cas_misses, 0)
+
+    let lower_calls = builtin.bitcast[i64](atomic_load_u64(builtin.lossy_to[usize](calls_addr), MemoryOrder.Acquire))
+    assert_eq(lower_calls, 9)
+
+    // Verify actual wall-clock interval overlap between fan.base backend and >= 1 downstream frontend
+    let base_rep = rep8.pkgs.index_get(qdb_i64(base_pid))
+    assert_msg(base_rep.backend_start_ns > 0 && base_rep.backend_done_ns >= base_rep.backend_start_ns,
+        "fan.base backend timestamps must be valid")
+    let mut overlapped_downstreams: i64 = 0
+    let mut i: i64 = 0
+    while i < rep8.pkgs.len() {
+        let pr = rep8.pkgs.index_get(i)
+        let art = db8.pkg_artifacts.index_get(i)
+        assert(art.has_artifact)
+        let _hdr = cbpir_validate_blob(art.cbpir_bytes) catch {
+            assert_msg(false, "fanout CBPIR blob invalid")
+            return
+        }
+        assert_eq(art.cgu_handles.len(), 1)
+        if pr.pkg_id != base_pid {
+            if base_rep.backend_start_ns < pr.frontend_done_ns && pr.frontend_start_ns < base_rep.backend_done_ns {
+                overlapped_downstreams += 1
+            }
+        }
+        i += 1
+    }
+    assert_msg(overlapped_downstreams >= 1,
+        "expected >= 1 downstream frontend to overlap with slow upstream backend interval")
+}
+
+// ── Test 10: Parallel JIT Disk Hydration & GREEN Reuse (No Duplicate Backend) ─
+
+@test("10. Parallel JIT disk hydration preserves artifacts/CGUs and GREEN reuse skips backend jobs")
+fn test_parallel_jit_disk_hydration_and_green_no_duplicate_backend() {
+    let cache_dir = unsafe { keel_make_temp_dir("kova-m32-jit-hyd-") }
+    assert_msg(cache_dir != "", "temp cache dir creation failed")
+
+    // 1. Warm parallel build and flush to disk cache
+    let warm_arenas = TestWorkerArenas.create(8)
+    defer warm_arenas.destroy()
+    assert_msg(warm_arenas.addr != 0, "warm arenas allocation failed")
+    let warm_specs = build_12_lib_specs()
+    defer destroy_specs(warm_specs)
+    let warm_db = QueryDb.new()
+    defer warm_db.destroy()
+    let warm_plan = build_package_dag(warm_db, warm_specs) catch err {
+        err.destroy()
+        assert_msg(false, "warm DAG build failed")
+        return
+    }
+    defer warm_plan.destroy()
+    let warm_rep = execute_dag_incremental(warm_db, make_parallel_opts(8, warm_arenas)) catch {
+        assert_msg(false, "warm execute failed")
+        return
+    }
+    defer warm_rep.destroy()
+    assert_msg(warm_rep.workers_used > 1, "expected multi-worker warm build")
+    assert_eq(warm_rep.total_errors, 0)
+    let flushed = flush_db_to_cache(cache_dir, warm_db) catch {
+        assert_msg(false, "flush_db_to_cache failed")
+        return
+    }
+    assert_eq(flushed, 13)
+
+    // 2. Fresh QueryDb: parallel worker JIT disk hydration via opts.cache_dir
+    let mut alloc = SystemAllocator.create()
+    let calls_lay = Layout { size: 8, align: 8 }
+    let calls_addr = alloc.alloc(calls_lay) catch { assert_msg(false, "oom lower calls"); return }
+    defer alloc.free(calls_addr, calls_lay)
+    unsafe { ptr_store[u64](calls_addr, 0, 0) }
+    let ctx_lay = Layout { size: sizeof[FanoutLowerCtx](), align: alignof[FanoutLowerCtx]() }
+    let ctx_addr = alloc.alloc(ctx_lay) catch { assert_msg(false, "oom lower ctx"); return }
+    defer alloc.free(ctx_addr, ctx_lay)
+    unsafe {
+        ptr_store[FanoutLowerCtx](ctx_addr, 0, FanoutLowerCtx {
+            calls_addr: calls_addr,
+            slow_pkg_id: 4294967295,
+            fail_pkg_id: 4294967295,
+            delay_iters: 0,
+        })
+    }
+
+    let jit_arenas = TestWorkerArenas.create(8)
+    defer jit_arenas.destroy()
+    assert_msg(jit_arenas.addr != 0, "jit arenas allocation failed")
+    let jit_specs = build_12_lib_specs()
+    defer destroy_specs(jit_specs)
+    let jit_db = QueryDb.new()
+    defer jit_db.destroy()
+    let jit_plan = build_package_dag(jit_db, jit_specs) catch err {
+        err.destroy()
+        assert_msg(false, "jit DAG build failed")
+        return
+    }
+    defer jit_plan.destroy()
+
+    let mut jit_opts = make_parallel_opts(8, jit_arenas)
+    jit_opts.cache_dir = cache_dir
+    jit_opts.has_lower_cb = true
+    jit_opts.lower_cb = fanout_lower_cb
+    jit_opts.lower_ctx = ctx_addr
+
+    let jit_rep = execute_dag_incremental(jit_db, jit_opts) catch {
+        assert_msg(false, "parallel JIT hydration execute failed")
+        return
+    }
+    defer jit_rep.destroy()
+    assert_msg(jit_rep.workers_used > 1, "expected multi-worker JIT hydration")
+    assert_eq(jit_rep.total_errors, 0)
+    assert_eq(jit_rep.recomputed_pkgs, 0)
+    assert_eq(jit_rep.green_skipped_pkgs, 13)
+    assert_eq(builtin.bitcast[i64](atomic_load_u64(builtin.lossy_to[usize](calls_addr), MemoryOrder.Acquire)), 0)
+
+    let mut i: i64 = 0
+    while i < 13 {
+        let pr = jit_rep.pkgs.index_get(i)
+        assert(pr.was_green)
+        assert(pr.hydrated_from_disk)
+        assert_eq(pr.backend_worker, -1)
+        assert_eq(pr.cbpir_digest, warm_rep.pkgs.index_get(i).cbpir_digest)
+        let art = jit_db.pkg_artifacts.index_get(i)
+        assert(art.has_artifact)
+        let _hdr = cbpir_validate_blob(art.cbpir_bytes) catch {
+            assert_msg(false, "hydrated CBPIR blob failed validation")
+            return
+        }
+        assert_msg(art.cgu_handles.len() >= 1, "hydrated CGU handles must not be lost")
+        i += 1
+    }
+
+    // 3. Repeat parallel run on the same DB -> in-memory GREEN reuse must NOT invoke backend jobs
+    let green_rep = execute_dag_incremental(jit_db, jit_opts) catch {
+        assert_msg(false, "GREEN reuse execute failed")
+        return
+    }
+    defer green_rep.destroy()
+    assert_msg(green_rep.workers_used > 1, "expected multi-worker GREEN reuse")
+    assert_eq(green_rep.total_errors, 0)
+    assert_eq(green_rep.recomputed_pkgs, 0)
+    assert_eq(green_rep.green_skipped_pkgs, 13)
+    assert_eq(builtin.bitcast[i64](atomic_load_u64(builtin.lossy_to[usize](calls_addr), MemoryOrder.Acquire)), 0)
+    i = 0
+    while i < 13 {
+        let pr = green_rep.pkgs.index_get(i)
+        assert(pr.was_green)
+        assert(!pr.hydrated_from_disk)
+        assert_eq(pr.backend_worker, -1)
+        assert_eq(pr.backend_start_ns, 0)
+        assert_eq(pr.backend_done_ns, 0)
+        assert_eq(pr.cbpir_digest, warm_rep.pkgs.index_get(i).cbpir_digest)
+        i += 1
+    }
+}
+
+// ── Test 11: Backend Callback Failure Commits Error Exactly Once ──────────────
+
+@test("11. Backend lower_cb failure commits error once without corrupting downstream frontend reads")
+fn test_backend_callback_failure_commits_error_once() {
+    let arenas = TestWorkerArenas.create(6)
+    defer arenas.destroy()
+    assert_msg(arenas.addr != 0, "worker arenas allocation failed")
+    let specs = build_fanout_specs("failbe", 6)
+    defer destroy_specs(specs)
+    let db = QueryDb.new()
+    defer db.destroy()
+    let plan = build_package_dag(db, specs) catch err {
+        err.destroy()
+        assert_msg(false, "failbe DAG build failed")
+        return
+    }
+    defer plan.destroy()
+
+    let Some(base_pid) = db.pkg_by_name.get("failbe.base") else {
+        assert_msg(false, "failbe.base missing")
+        return
+    }
+
+    let mut alloc = SystemAllocator.create()
+    let calls_lay = Layout { size: 8, align: 8 }
+    let calls_addr = alloc.alloc(calls_lay) catch { assert_msg(false, "oom failbe calls"); return }
+    defer alloc.free(calls_addr, calls_lay)
+    unsafe { ptr_store[u64](calls_addr, 0, 0) }
+    let ctx_lay = Layout { size: sizeof[FanoutLowerCtx](), align: alignof[FanoutLowerCtx]() }
+    let ctx_addr = alloc.alloc(ctx_lay) catch { assert_msg(false, "oom failbe ctx"); return }
+    defer alloc.free(ctx_addr, ctx_lay)
+    unsafe {
+        ptr_store[FanoutLowerCtx](ctx_addr, 0, FanoutLowerCtx {
+            calls_addr: calls_addr,
+            slow_pkg_id: base_pid,
+            fail_pkg_id: base_pid,
+            delay_iters: 1000000,
+        })
+    }
+
+    let mut opts = make_parallel_opts(6, arenas)
+    opts.has_lower_cb = true
+    opts.lower_cb = fanout_lower_cb
+    opts.lower_ctx = ctx_addr
+
+    let rep = execute_dag_incremental(db, opts) catch {
+        assert_msg(false, "failbe execute failed")
+        return
+    }
+    defer rep.destroy()
+
+    assert_msg(rep.workers_used > 1, "expected multi-worker execution on backend failure test")
+    assert_eq(rep.recomputed_pkgs, 7)
+    assert_eq(rep.total_errors, 1)
+    assert_eq(rep.diagnostics.len(), 1)
+    let diag = rep.diagnostics.index_get(0)
+    assert_msg(contains(diag, "[BACKEND]"), "expected [BACKEND] diagnostic tag")
+    assert_msg(contains(diag, "simulated backend failure"), "expected backend failure message")
+
+    // Upstream artifact must be absent while downstream packages still read frontend exports and succeed
+    let mut i: i64 = 0
+    while i < 7 {
+        let pr = rep.pkgs.index_get(i)
+        let art = db.pkg_artifacts.index_get(i)
+        if pr.pkg_id == base_pid {
+            assert(!art.has_artifact)
+            assert_eq(pr.error_count, 0) // frontend succeeded; only backend failed
+        } else {
+            assert(art.has_artifact)
+            assert_eq(art.cgu_handles.len(), 1)
+        }
+        i += 1
+    }
+}
+
+// ── Test 12: No-Arena Serial Fallback & Repeated Parallel Determinism ─────────
+
+fn run_one_parallel_cold_round(baseline: DagExecReport) -> i64 {
+    let arenas = TestWorkerArenas.create(8)
+    defer arenas.destroy()
+    assert_msg(arenas.addr != 0, "repeat round worker arenas allocation failed")
+    let specs = build_12_lib_specs()
+    defer destroy_specs(specs)
+    let db = QueryDb.new()
+    defer db.destroy()
+    let plan = build_package_dag(db, specs) catch err {
+        err.destroy()
+        assert_msg(false, "repeat round DAG build failed")
+        return 0
+    }
+    defer plan.destroy()
+    let rep = execute_dag_incremental(db, make_parallel_opts(8, arenas)) catch {
+        assert_msg(false, "repeat round execute failed")
+        return 0
+    }
+    defer rep.destroy()
+    assert_msg(rep.workers_used > 1, "expected multi-worker execution in repeated parallel round")
+    assert_reports_match(baseline, rep)
+    return count_distinct_workers(rep)
+}
+
+@test("12. Missing worker arenas fall back to serial execution and repeated parallel runs stay deterministic")
+fn test_no_worker_arenas_serial_fallback_and_repeated_parallel_runs() {
+    // 1. Baseline workers=1 run
+    let specs1 = build_12_lib_specs()
+    defer destroy_specs(specs1)
+    let db1 = QueryDb.new()
+    defer db1.destroy()
+    let plan1 = build_package_dag(db1, specs1) catch err {
+        err.destroy()
+        assert_msg(false, "baseline DAG build failed")
+        return
+    }
+    defer plan1.destroy()
+    let baseline = execute_dag_incremental(db1, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "baseline execute failed")
+        return
+    }
+    defer baseline.destroy()
+    assert_eq(baseline.workers_used, 1)
+    assert_eq(baseline.total_errors, 0)
+
+    // 2. Parallel request WITHOUT worker_arenas_addr must cleanly fall back to workers_used == 1
+    let fb_specs = build_12_lib_specs()
+    defer destroy_specs(fb_specs)
+    let fb_db = QueryDb.new()
+    defer fb_db.destroy()
+    let fb_plan = build_package_dag(fb_db, fb_specs) catch err {
+        err.destroy()
+        assert_msg(false, "fallback DAG build failed")
+        return
+    }
+    defer fb_plan.destroy()
+    let fb_rep = execute_dag_incremental(fb_db, DagExecOptions.parallel(8)) catch {
+        assert_msg(false, "fallback execute failed")
+        return
+    }
+    defer fb_rep.destroy()
+    assert_eq(fb_rep.workers_used, 1)
+    assert_eq(count_distinct_workers(fb_rep), 1)
+    assert_reports_match(baseline, fb_rep)
+    let mut i: i64 = 0
+    while i < fb_rep.pkgs.len() {
+        let pr = fb_rep.pkgs.index_get(i)
+        assert_eq(pr.frontend_worker, 0)
+        assert_eq(pr.backend_worker, 0)
+        i += 1
+    }
+
+    // 3. Repeated multi-round parallel executions must remain bit-identical and leak-free
+    let mut max_distinct: i64 = 0
+    let mut round: i64 = 0
+    while round < 5 {
+        let distinct = run_one_parallel_cold_round(baseline)
+        if distinct > max_distinct { max_distinct = distinct }
+        round += 1
+    }
+    assert_msg(max_distinct > 1, "expected > 1 distinct worker IDs across repeated parallel rounds")
+}
+
+// ── Test 13: Exported Field Literal Default Digest & Stale Sidecar Rejection ───
+
+fn make_single_field_exports(lit_default: Option[String]) -> PkgExports {
+    let mut exp = PkgExports.new("def.unit")
+    exp.fields.push(ExportedField {
+        literal_default: lit_default,
+        name: "label",
+        type_key: "String",
+        is_pub: true,
+        align: 8,
+    })
+    exp.types.push(ExportedType {
+        pkg_name: "def.unit",
+        name: "Cfg",
+        kind: HIR_TY_STRUCT,
+        cbpir_flags: 0,
+        align: 8,
+        sema_flags: 0,
+        type_param_count: 0,
+        field_start: 0,
+        field_len: 1,
+        variant_start: 0,
+        variant_len: 0,
+    })
+    exp.exports_digest = exp.compute_digest()
+    return exp
+}
+
+@test("13. Exported field literal_default digest sensitivity, None vs empty string, and stale sidecar rejection")
+fn test_exported_field_literal_default_digest_and_stale_sidecar() {
+    let exp_none = make_single_field_exports(None)
+    defer exp_none.destroy()
+    let exp_empty = make_single_field_exports(Some(""))
+    defer exp_empty.destroy()
+    let exp_v1 = make_single_field_exports(Some("8080"))
+    defer exp_v1.destroy()
+    let exp_v2 = make_single_field_exports(Some("9090"))
+    defer exp_v2.destroy()
+    let exp_v1_repeat = make_single_field_exports(Some("8080"))
+    defer exp_v1_repeat.destroy()
+
+    // None vs Some("") must be distinguishable; adding or changing defaults must alter exports_digest
+    assert_msg(exp_none.exports_digest != exp_empty.exports_digest, "None vs empty-string literal_default MUST produce distinct exports_digest")
+    assert_msg(exp_none.exports_digest != exp_v1.exports_digest, "adding literal_default MUST change exports_digest")
+    assert_msg(exp_empty.exports_digest != exp_v1.exports_digest, "empty vs non-empty literal_default MUST differ")
+    assert_msg(exp_v1.exports_digest != exp_v2.exports_digest, "changing literal_default content MUST change exports_digest")
+
+    // Deterministic repeat computation on identical content
+    assert_eq(exp_v1.compute_digest(), exp_v1.exports_digest)
+    assert_eq(exp_v1.exports_digest, exp_v1_repeat.exports_digest)
+
+    // Removing a default must change exports_digest back to the None digest
+    let exp_removed = make_single_field_exports(Some("8080"))
+    defer exp_removed.destroy()
+    let d_before = exp_removed.compute_digest()
+    let mut removed_fields = exp_removed.fields
+    removed_fields.index_set(0, ExportedField {
+        literal_default: None,
+        name: "label",
+        type_key: "String",
+        is_pub: true,
+        align: 8,
+    })
+    let d_after = exp_removed.compute_digest()
+    assert_msg(d_after != d_before, "removing literal_default MUST change exports_digest")
+    assert_eq(d_after, exp_none.exports_digest)
+
+    // Stale cache sidecar carrying an old digest (omitting literal_default) must be rejected on decode
+    let mut stale_exp = make_single_field_exports(Some("8080"))
+    defer stale_exp.destroy()
+    stale_exp.exports_digest = exp_none.exports_digest
+    let empty_cgus = DomainVec[CguObjectHandle].new()
+    defer empty_cgus.destroy()
+    let stale_blob = encode_pkg_exports_sidecar(stale_exp, 11111, 22222, 33333, empty_cgus) catch {
+        assert_msg(false, "encode_pkg_exports_sidecar for stale digest test failed")
+        return
+    }
+    defer stale_blob.drop()
+    match decode_pkg_exports_sidecar(stale_blob) {
+        Ok(ok_sc) => {
+            ok_sc.destroy()
+            assert_msg(false, "stale sidecar with mismatched exports_digest MUST be rejected")
+        },
+        Err(msg) => {
+            assert_msg(contains(msg, "exports_digest mismatch"), "expected exports_digest mismatch error, got: " + msg)
+        },
+    }
+}
+
+// ── Test 14: Upstream Field Default Invalidation & Cache Persistence Reload ───
+
+fn make_default_upstream_source(port_field: String, priv_val: i64) -> String {
+    return "package defdag.upstream\n" +
+        "pub struct ServiceCfg { pub host: i64, " + port_field + " }\n" +
+        "fn priv_offset() -> i64 {\n" +
+        "    return " + fmt_i64(priv_val) + "\n" +
+        "}\n" +
+        "pub fn base_host(x: i64) -> i64 {\n" +
+        "    return x + priv_offset()\n" +
+        "}\n"
+}
+
+fn make_default_downstream_source(omit_port: bool) -> String {
+    let lit = if omit_port {
+        "ServiceCfg { host: base_host(x) }"
+    } else {
+        "ServiceCfg { host: base_host(x), port: 1 }"
+    }
+    return "package defdag.downstream\n" +
+        "import defdag.upstream\n" +
+        "pub fn connect_port(x: i64) -> i64 {\n" +
+        "    let cfg = " + lit + "\n" +
+        "    return cfg.host + cfg.port\n" +
+        "}\n"
+}
+
+fn build_default_dag_specs(port_field: String, priv_val: i64, omit_port: bool) -> DomainVec[PkgSourceSpec] {
+    let specs = DomainVec[PkgSourceSpec].with_capacity(2)
+    specs.push(PkgSourceSpec.single_file(
+        "defdag.downstream",
+        "defdag/downstream.kova",
+        make_default_downstream_source(omit_port),
+    ))
+    specs.push(PkgSourceSpec.single_file(
+        "defdag.upstream",
+        "defdag/upstream.kova",
+        make_default_upstream_source(port_field, priv_val),
+    ))
+    return specs
+}
+
+// The HIR digest covers local ASTs, exports and node counts. Inspect the
+// imported attribute itself when only the upstream default changes.
+fn downstream_port_default(db: QueryDb, pid: u32) -> String {
+    let hir = db.pkg_hirs.index_get(qdb_i64(pid)).hir
+    for td in hir.types {
+        if td.is_imported && hir.pool.sym_text(td.name_sym) == "ServiceCfg" {
+            return hir.attributes.get(hir_attr_prefix(hir, td, "port") + "=default") ?? { "" }
+        }
+    }
+    return ""
+}
+
+@test("14. Query DAG: upstream field literal default edits invalidate downstream and survive cache reload")
+fn test_field_literal_default_dag_invalidation_and_cache_reload() {
+    // 1. Cold build determinism across workers=1 vs workers=4 with omitted defaulted field
+    let specs_w1 = build_default_dag_specs("pub port: i64 = 8080", 10, true)
+    defer destroy_specs(specs_w1)
+    let db_w1 = QueryDb.new()
+    defer db_w1.destroy()
+    let plan_w1 = build_package_dag(db_w1, specs_w1) catch err {
+        err.destroy()
+        assert_msg(false, "default DAG build (w=1) failed")
+        return
+    }
+    defer plan_w1.destroy()
+    let rep_w1 = execute_dag_incremental(db_w1, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "default DAG execute (w=1) failed")
+        return
+    }
+    defer rep_w1.destroy()
+    assert_eq(rep_w1.total_errors, 0)
+    assert_eq(rep_w1.recomputed_pkgs, 2)
+
+    let specs = build_default_dag_specs("pub port: i64 = 8080", 10, true)
+    defer destroy_specs(specs)
+    let db = QueryDb.new()
+    defer db.destroy()
+    let plan = build_package_dag(db, specs) catch err {
+        err.destroy()
+        assert_msg(false, "default DAG build (w=4) failed")
+        return
+    }
+    defer plan.destroy()
+    let cold = execute_dag_incremental(db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "default DAG execute (w=4) failed")
+        return
+    }
+    defer cold.destroy()
+    assert_eq(cold.total_errors, 0)
+    assert_eq(cold.recomputed_pkgs, 2)
+
+    let Some(w1_up_pid) = db_w1.pkg_by_name.get("defdag.upstream") else {
+        assert_msg(false, "w1 defdag.upstream missing")
+        return
+    }
+    let Some(w1_down_pid) = db_w1.pkg_by_name.get("defdag.downstream") else {
+        assert_msg(false, "w1 defdag.downstream missing")
+        return
+    }
+    let Some(up_pid) = db.pkg_by_name.get("defdag.upstream") else {
+        assert_msg(false, "defdag.upstream missing")
+        return
+    }
+    let Some(down_pid) = db.pkg_by_name.get("defdag.downstream") else {
+        assert_msg(false, "defdag.downstream missing")
+        return
+    }
+    assert_eq(cold.pkgs.index_get(qdb_i64(up_pid)).exports_digest, rep_w1.pkgs.index_get(qdb_i64(w1_up_pid)).exports_digest)
+    assert_eq(cold.pkgs.index_get(qdb_i64(down_pid)).cbpir_digest, rep_w1.pkgs.index_get(qdb_i64(w1_down_pid)).cbpir_digest)
+
+    let up_fid = db.pkgs.index_get(qdb_i64(up_pid)).file_ids.index_get(0)
+    let exp_8080 = db.pkg_exports.index_get(qdb_i64(up_pid)).meta.value_digest
+    assert_eq(downstream_port_default(db, down_pid), "8080")
+    let down_cbpir_8080 = db.pkg_artifacts.index_get(qdb_i64(down_pid)).cbpir_digest
+
+    // 2. Private implementation edit only -> GREEN early cutoff (downstream untouched)
+    db.reset_stats()
+    assert(db.update_file_text(up_fid, make_default_upstream_source("pub port: i64 = 8080", 99), 200, -1))
+    let priv_rep = execute_dag_incremental(db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "private edit execute failed")
+        return
+    }
+    defer priv_rep.destroy()
+    assert_eq(priv_rep.total_errors, 0)
+    assert_eq(priv_rep.recomputed_pkgs, 1)
+    assert_eq(priv_rep.green_skipped_pkgs, 1)
+    assert_eq(priv_rep.exports_green_cutoffs, 1)
+    assert_eq(priv_rep.exports_red_changes, 0)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(up_pid)).meta.value_digest, exp_8080)
+    assert(priv_rep.pkgs.index_get(qdb_i64(down_pid)).was_green)
+    assert_eq(db.pkg_artifacts.index_get(qdb_i64(down_pid)).cbpir_digest, down_cbpir_8080)
+
+    // 3. Upstream default literal content change (8080 -> 9090) -> RED propagation + downstream semantic update
+    db.reset_stats()
+    assert(db.update_file_text(up_fid, make_default_upstream_source("pub port: i64 = 9090", 99), 300, -1))
+    let def_change_rep = execute_dag_incremental(db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "default change execute failed")
+        return
+    }
+    defer def_change_rep.destroy()
+    assert_eq(def_change_rep.total_errors, 0)
+    assert_eq(def_change_rep.recomputed_pkgs, 2)
+    assert_eq(def_change_rep.green_skipped_pkgs, 0)
+    assert_msg(def_change_rep.exports_red_changes >= 1, "changing field default MUST turn upstream exports RED")
+
+    let exp_9090 = db.pkg_exports.index_get(qdb_i64(up_pid)).meta.value_digest
+    let down_cbpir_9090 = db.pkg_artifacts.index_get(qdb_i64(down_pid)).cbpir_digest
+    assert_msg(exp_9090 != exp_8080, "upstream exports_digest MUST change when literal_default changes")
+    assert(!def_change_rep.pkgs.index_get(qdb_i64(down_pid)).was_green)
+    assert_eq(def_change_rep.pkgs.index_get(qdb_i64(down_pid)).parsed_files, 0)
+    assert_eq(def_change_rep.pkgs.index_get(qdb_i64(down_pid)).reused_ast_files, 1)
+    assert_eq(downstream_port_default(db, down_pid), "9090")
+    assert_msg(down_cbpir_9090 != down_cbpir_8080, "downstream CBPIR MUST reflect updated omitted-field default")
+
+    // 4. Flush to disk cache, cold-hydrate, then verify post-reload incremental default edit
+    let cache_dir = unsafe { keel_make_temp_dir("kova-defdag-cache-") }
+    assert_msg(cache_dir != "", "temp cache dir creation failed")
+    let flushed = flush_db_to_cache(cache_dir, db) catch {
+        assert_msg(false, "flush_db_to_cache failed for default DAG")
+        return
+    }
+    assert_eq(flushed, 2)
+
+    let cold_specs = build_default_dag_specs("pub port: i64 = 9090", 99, true)
+    defer destroy_specs(cold_specs)
+    let cold_db = QueryDb.new()
+    defer cold_db.destroy()
+    let cold_plan = build_package_dag(cold_db, cold_specs) catch err {
+        err.destroy()
+        assert_msg(false, "cold default DAG build failed")
+        return
+    }
+    defer cold_plan.destroy()
+    let hydrated = hydrate_db_from_cache(cache_dir, cold_db, cold_plan.topo_order) catch {
+        assert_msg(false, "hydrate_db_from_cache failed for default DAG")
+        return
+    }
+    assert_eq(hydrated, 2)
+    assert_eq(cold_db.stats().ast_recomputes, 0)
+
+    let hydrated_rep = execute_dag_incremental(cold_db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "cold hydrated execute failed")
+        return
+    }
+    defer hydrated_rep.destroy()
+    assert_eq(hydrated_rep.recomputed_pkgs, 0)
+    assert_eq(hydrated_rep.green_skipped_pkgs, 2)
+
+    let Some(cold_up_pid) = cold_db.pkg_by_name.get("defdag.upstream") else {
+        assert_msg(false, "cold defdag.upstream missing")
+        return
+    }
+    let Some(cold_down_pid) = cold_db.pkg_by_name.get("defdag.downstream") else {
+        assert_msg(false, "cold defdag.downstream missing")
+        return
+    }
+    assert_eq(cold_db.pkg_exports.index_get(qdb_i64(cold_up_pid)).meta.value_digest, exp_9090)
+    assert_eq(cold_db.pkg_artifacts.index_get(qdb_i64(cold_down_pid)).cbpir_digest, down_cbpir_9090)
+
+    // Edit upstream default after cold hydration (9090 -> 7070) -> downstream must recompute with new semantics
+    let cold_up_fid = cold_db.pkgs.index_get(qdb_i64(cold_up_pid)).file_ids.index_get(0)
+    assert(cold_db.update_file_text(cold_up_fid, make_default_upstream_source("pub port: i64 = 7070", 99), 400, -1))
+    let post_reload_rep = execute_dag_incremental(cold_db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "post-reload default edit execute failed")
+        return
+    }
+    defer post_reload_rep.destroy()
+    assert_eq(post_reload_rep.total_errors, 0)
+    assert_eq(post_reload_rep.recomputed_pkgs, 2)
+    assert_eq(post_reload_rep.green_skipped_pkgs, 0)
+    assert_msg(post_reload_rep.exports_red_changes >= 1, "post-reload default edit MUST turn upstream exports RED")
+    assert_msg(cold_db.pkg_exports.index_get(qdb_i64(cold_up_pid)).meta.value_digest != exp_9090, "post-reload exports_digest MUST change")
+    assert_msg(cold_db.pkg_artifacts.index_get(qdb_i64(cold_down_pid)).cbpir_digest != down_cbpir_9090, "post-reload downstream CBPIR MUST change")
+
+    // 5. Cold DB with modified default (6060) against old 9090 cache dir -> cache hydration rejected, clean rebuild
+    let stale_specs = build_default_dag_specs("pub port: i64 = 6060", 99, true)
+    defer destroy_specs(stale_specs)
+    let stale_db = QueryDb.new()
+    defer stale_db.destroy()
+    let stale_plan = build_package_dag(stale_db, stale_specs) catch err {
+        err.destroy()
+        assert_msg(false, "stale cache DAG build failed")
+        return
+    }
+    defer stale_plan.destroy()
+    let stale_hydrated = hydrate_db_from_cache(cache_dir, stale_db, stale_plan.topo_order) catch {
+        assert_msg(false, "stale hydrate_db_from_cache errored")
+        return
+    }
+    assert_eq(stale_hydrated, 0)
+    let stale_rep = execute_dag_incremental(stale_db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "stale cache fallback execute failed")
+        return
+    }
+    defer stale_rep.destroy()
+    assert_eq(stale_rep.total_errors, 0)
+    assert_eq(stale_rep.recomputed_pkgs, 2)
+    let Some(stale_down_pid) = stale_db.pkg_by_name.get("defdag.downstream") else {
+        assert_msg(false, "stale defdag.downstream missing")
+        return
+    }
+    assert_msg(stale_db.pkg_artifacts.index_get(qdb_i64(stale_down_pid)).cbpir_digest != down_cbpir_9090, "rebuilt downstream CBPIR MUST differ from stale 9090 cache")
+
+    // 6. Add and remove field default in DAG (downstream supplies port explicitly so both states typecheck)
+    let toggle_specs = build_default_dag_specs("pub port: i64", 10, false)
+    defer destroy_specs(toggle_specs)
+    let toggle_db = QueryDb.new()
+    defer toggle_db.destroy()
+    let toggle_plan = build_package_dag(toggle_db, toggle_specs) catch err {
+        err.destroy()
+        assert_msg(false, "toggle DAG build failed")
+        return
+    }
+    defer toggle_plan.destroy()
+    let t_cold = execute_dag_incremental(toggle_db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "toggle cold execute failed")
+        return
+    }
+    defer t_cold.destroy()
+    assert_eq(t_cold.total_errors, 0)
+    let Some(t_up_pid) = toggle_db.pkg_by_name.get("defdag.upstream") else {
+        assert_msg(false, "toggle defdag.upstream missing")
+        return
+    }
+    let t_up_fid = toggle_db.pkgs.index_get(qdb_i64(t_up_pid)).file_ids.index_get(0)
+    let exp_no_def = toggle_db.pkg_exports.index_get(qdb_i64(t_up_pid)).meta.value_digest
+
+    // No default -> has default
+    assert(toggle_db.update_file_text(t_up_fid, make_default_upstream_source("pub port: i64 = 8080", 10), 200, -1))
+    let t_add = execute_dag_incremental(toggle_db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "toggle add-default execute failed")
+        return
+    }
+    defer t_add.destroy()
+    assert_eq(t_add.total_errors, 0)
+    assert_eq(t_add.recomputed_pkgs, 2)
+    assert_msg(t_add.exports_red_changes >= 1, "adding field default MUST turn upstream exports RED")
+    let exp_with_def = toggle_db.pkg_exports.index_get(qdb_i64(t_up_pid)).meta.value_digest
+    assert_msg(exp_with_def != exp_no_def, "adding field default MUST change exports_digest")
+
+    // Has default -> remove default
+    assert(toggle_db.update_file_text(t_up_fid, make_default_upstream_source("pub port: i64", 10), 300, -1))
+    let t_rem = execute_dag_incremental(toggle_db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "toggle remove-default execute failed")
+        return
+    }
+    defer t_rem.destroy()
+    assert_eq(t_rem.total_errors, 0)
+    assert_eq(t_rem.recomputed_pkgs, 2)
+    assert_msg(t_rem.exports_red_changes >= 1, "removing field default MUST turn upstream exports RED")
+    assert_eq(toggle_db.pkg_exports.index_get(qdb_i64(t_up_pid)).meta.value_digest, exp_no_def)
 }
