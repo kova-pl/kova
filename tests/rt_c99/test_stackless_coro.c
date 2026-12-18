@@ -56,6 +56,8 @@
 #endif
 
 uint64_t keel_monotonic_now_ns(void);
+uint64_t kova_core_os_thread_id(void);
+int32_t kova_sl_local_step(keel_sl_sched_t* sched);
 
 static void require(bool condition, const char* message, ...) {
     if (condition) return;
@@ -674,6 +676,282 @@ static void test_stackless_cancel_snapshot(void) {
     keel_vscope_destroy(driver);
     keel_sl_sched_destroy(probe.target);
     keel_local_sched_destroy(scheduler);
+}
+
+typedef struct {
+    keel_mpmc_chan_t* channel;
+    int64_t deadline;
+    int64_t sleep_ns;
+    bool pin;
+    bool timer_only;
+    int64_t received;
+    int32_t status;
+    keel_atomic_i64_t started;
+    keel_atomic_i64_t completed;
+    keel_atomic_i64_t destroyed;
+    keel_atomic_i64_t pin_tid;
+    keel_atomic_i64_t destroy_tid;
+    keel_atomic_i64_t* started_total;
+} m23_retire_arg_t;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    m23_retire_arg_t* arg;
+} m23_retire_frame_t;
+
+static int32_t m23_retire_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    m23_retire_frame_t* f = (m23_retire_frame_t*)h;
+    m23_retire_arg_t* arg = f->arg;
+    if (h->state == 0) {
+        h->state = 1;
+        if (arg->pin) {
+            keel_sl_pin_current();
+            keel_atomic_i64_store(&arg->pin_tid, (int64_t)kova_core_os_thread_id(), KEEL_MEM_RELEASE);
+        }
+        keel_atomic_i64_fetch_add(&arg->started, 1, KEEL_MEM_RELEASE);
+        if (arg->started_total != NULL) {
+            keel_atomic_i64_fetch_add(arg->started_total, 1, KEEL_MEM_RELEASE);
+        }
+        if (arg->timer_only) {
+            if (keel_sl_sleep_init(ctx, arg->sleep_ns, &arg->status)) {
+                return KEEL_POLL_TAILCALL;
+            }
+        } else {
+            if (keel_sl_mpmc_chan_recv_wait_init(ctx, arg->channel, &arg->received, NULL,
+                                                 arg->deadline, &arg->status)) {
+                return KEEL_POLL_TAILCALL;
+            }
+        }
+    }
+    if (arg->pin) {
+        require((uint64_t)keel_atomic_i64_load(&arg->pin_tid, KEEL_MEM_ACQUIRE) ==
+                    kova_core_os_thread_id(),
+                "pinned M23 task resumed on a foreign worker");
+    }
+    keel_atomic_i64_fetch_add(&arg->completed, 1, KEEL_MEM_RELEASE);
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t m23_retire_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    m23_retire_frame_t* f = (m23_retire_frame_t*)h;
+    m23_retire_arg_t* arg = f->arg;
+    keel_atomic_i64_store(&arg->destroy_tid, (int64_t)kova_core_os_thread_id(), KEEL_MEM_RELEASE);
+    keel_atomic_i64_fetch_add(&arg->destroyed, 1, KEEL_MEM_RELEASE);
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* m23_retire_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    m23_retire_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    require(f != NULL, "m23 retire frame allocation failed");
+    memset(f, 0, sizeof(*f));
+    f->arg = (m23_retire_arg_t*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, m23_retire_resume, m23_retire_destroy,
+                         "m23_retire", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void spin_until_ns(uint64_t target_ns) {
+    while (keel_monotonic_now_ns() < target_ns) {
+#if !defined(_WIN32)
+        const struct timespec delay = {.tv_nsec = 500000};
+        nanosleep(&delay, NULL);
+#endif
+    }
+}
+
+static void test_m23_wait_deadline_shutdown_local(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    keel_mpmc_chan_t* channel = keel_mpmc_chan_create(0);
+    keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
+    require(channel != NULL && sched != NULL, "local M23 shutdown setup failed");
+
+    const int64_t far_deadline = (int64_t)keel_monotonic_now_ns() + INT64_C(60000000000);
+    m23_retire_arg_t args[4] = {
+        {.channel = channel, .deadline = far_deadline, .pin = false, .timer_only = false},
+        {.channel = channel, .deadline = far_deadline, .pin = true, .timer_only = false},
+        {.channel = channel, .deadline = 0, .pin = false, .timer_only = false},
+        {.channel = NULL, .sleep_ns = INT64_C(60000000000), .pin = false, .timer_only = true},
+    };
+    for (size_t i = 0; i < 4; ++i) {
+        require(keel_sl_sched_spawn_frame(sched, m23_retire_init, &args[i], NULL) == KEEL_SPAWN_OK,
+                "local M23 shutdown spawn %zu failed", i);
+    }
+
+    const int64_t arm_until = (int64_t)keel_monotonic_now_ns() + INT64_C(5000000);
+    require(keel_sl_sched_wait_idle(sched, arm_until) == 0,
+            "local M23 far-deadline waiters must stay parked");
+    for (size_t i = 0; i < 4; ++i) {
+        require(keel_atomic_i64_load(&args[i].started, KEEL_MEM_ACQUIRE) == 1,
+                "local M23 task %zu did not start", i);
+        require(keel_atomic_i64_load(&args[i].destroyed, KEEL_MEM_ACQUIRE) == 0,
+                "local M23 task %zu destroyed prematurely", i);
+    }
+
+    keel_sl_sched_destroy(sched);
+    for (size_t i = 0; i < 4; ++i) {
+        require(keel_atomic_i64_load(&args[i].destroyed, KEEL_MEM_ACQUIRE) == 1,
+                "local M23 task %zu must be destroyed exactly once", i);
+        require(keel_atomic_i64_load(&args[i].completed, KEEL_MEM_ACQUIRE) == 0,
+                "local M23 task %zu must not complete during shutdown", i);
+        if (args[i].pin) {
+            require(keel_atomic_i64_load(&args[i].destroy_tid, KEEL_MEM_ACQUIRE) ==
+                        keel_atomic_i64_load(&args[i].pin_tid, KEEL_MEM_ACQUIRE),
+                    "pinned local M23 task %zu destroyed on wrong thread", i);
+        }
+    }
+
+    keel_mpmc_chan_close(channel);
+    keel_mpmc_chan_destroy(channel);
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active,
+            "local M23 shutdown must restore global active counter");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "local M23 shutdown must release all frame slabs");
+}
+
+static void test_m23_wait_deadline_shutdown_multiworker(void) {
+    enum { iterations = 16, task_count = 16 };
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    for (int iter = 0; iter < iterations; ++iter) {
+        keel_mpmc_chan_t* channel = keel_mpmc_chan_create(0);
+        keel_sl_sched_t* sched = keel_sl_sched_create(4, 0);
+        require(channel != NULL && sched != NULL, "multi-worker M23 shutdown setup failed");
+
+        const int64_t far_deadline = (int64_t)keel_monotonic_now_ns() + INT64_C(60000000000);
+        keel_atomic_i64_t started_total = {0};
+        m23_retire_arg_t args[task_count];
+        memset(args, 0, sizeof(args));
+        for (int i = 0; i < task_count; ++i) {
+            args[i].started_total = &started_total;
+            args[i].pin = (i & 1) != 0;
+            if ((i % 4) == 0 || (i % 4) == 1) {
+                args[i].channel = channel;
+                args[i].deadline = far_deadline;
+            } else if ((i % 4) == 2) {
+                args[i].channel = channel;
+                args[i].deadline = 0;
+            } else {
+                args[i].timer_only = true;
+                args[i].sleep_ns = INT64_C(60000000000);
+            }
+            require(keel_sl_sched_spawn_frame(sched, m23_retire_init, &args[i], NULL) == KEEL_SPAWN_OK,
+                    "multi-worker M23 spawn failed (iter=%d, i=%d)", iter, i);
+        }
+
+        const uint64_t wait_limit = keel_monotonic_now_ns() + UINT64_C(5000000000);
+        while (keel_atomic_i64_load(&started_total, KEEL_MEM_ACQUIRE) < task_count &&
+               keel_monotonic_now_ns() < wait_limit) {
+            spin_until_ns(keel_monotonic_now_ns() + UINT64_C(500000));
+        }
+        require(keel_atomic_i64_load(&started_total, KEEL_MEM_ACQUIRE) == task_count,
+                "multi-worker M23 tasks did not all start");
+        /* Allow workers to commit PARKED links before concurrent shutdown. */
+        require(keel_sl_sched_wait_idle(sched, (int64_t)keel_monotonic_now_ns() + INT64_C(2000000)) == 0,
+                "multi-worker M23 far-deadline tasks must remain parked");
+
+        keel_sl_sched_destroy(sched);
+        for (int i = 0; i < task_count; ++i) {
+            require(keel_atomic_i64_load(&args[i].destroyed, KEEL_MEM_ACQUIRE) == 1,
+                    "multi-worker M23 task %d must be destroyed once (iter=%d)", i, iter);
+            require(keel_atomic_i64_load(&args[i].completed, KEEL_MEM_ACQUIRE) == 0,
+                    "multi-worker M23 task %d must not complete during shutdown", i);
+            if (args[i].pin) {
+                require(keel_atomic_i64_load(&args[i].destroy_tid, KEEL_MEM_ACQUIRE) ==
+                            keel_atomic_i64_load(&args[i].pin_tid, KEEL_MEM_ACQUIRE),
+                        "pinned multi-worker M23 task %d destroyed on foreign worker", i);
+            }
+        }
+        keel_mpmc_chan_close(channel);
+        keel_mpmc_chan_destroy(channel);
+    }
+
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active,
+            "multi-worker M23 shutdown must restore global active counter");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "multi-worker M23 shutdown must release all frame slabs");
+}
+
+static void test_m23_wait_deadline_local_step(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+
+    /* Sub-case A: local step promotes due deadline waiter, then a second step drives it to timeout. */
+    {
+        keel_mpmc_chan_t* channel = keel_mpmc_chan_create(0);
+        keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
+        require(channel != NULL && sched != NULL, "local-step resume setup failed");
+
+        const uint64_t deadline = keel_monotonic_now_ns() + UINT64_C(2000000);
+        m23_retire_arg_t arg = {.channel = channel, .deadline = (int64_t)deadline, .pin = true};
+        require(keel_sl_sched_spawn_frame(sched, m23_retire_init, &arg, NULL) == KEEL_SPAWN_OK,
+                "local-step resume spawn failed");
+        require(kova_sl_local_step(sched) == 1, "initial local step must run and park task");
+        require(keel_atomic_i64_load(&arg.started, KEEL_MEM_ACQUIRE) == 1 &&
+                    keel_atomic_i64_load(&arg.completed, KEEL_MEM_ACQUIRE) == 0,
+                "task must park on wait-op with deadline");
+
+        spin_until_ns(deadline + UINT64_C(1000000));
+        require(kova_sl_local_step(sched) == 1, "due timer step must promote task to ready");
+        require(keel_atomic_i64_load(&arg.completed, KEEL_MEM_ACQUIRE) == 0 &&
+                    keel_atomic_i64_load(&arg.destroyed, KEEL_MEM_ACQUIRE) == 0,
+                "due timer step must respect single-step budget without resuming");
+
+        require(kova_sl_local_step(sched) == 1, "follow-up local step must resume timed-out task");
+        require(keel_atomic_i64_load(&arg.completed, KEEL_MEM_ACQUIRE) == 1 &&
+                    keel_atomic_i64_load(&arg.destroyed, KEEL_MEM_ACQUIRE) == 1 &&
+                    arg.status == KEEL_SYNC_WAIT_TIMED_OUT,
+                "timed-out M23 wait-op must complete once with TIMED_OUT (status=%d)", arg.status);
+        require(kova_sl_local_step(sched) == 0, "local scheduler must be idle after completion");
+
+        keel_sl_sched_destroy(sched);
+        keel_mpmc_chan_close(channel);
+        keel_mpmc_chan_destroy(channel);
+    }
+
+    /* Sub-case B: local step promotes due deadline waiter, then direct destroy without re-driving. */
+    {
+        keel_mpmc_chan_t* channel = keel_mpmc_chan_create(0);
+        keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
+        require(channel != NULL && sched != NULL, "local-step destroy setup failed");
+
+        const uint64_t deadline = keel_monotonic_now_ns() + UINT64_C(2000000);
+        m23_retire_arg_t due_arg = {.channel = channel, .deadline = (int64_t)deadline, .pin = false};
+        m23_retire_arg_t plain_arg = {.channel = channel, .deadline = 0, .pin = false};
+        require(keel_sl_sched_spawn_frame(sched, m23_retire_init, &due_arg, NULL) == KEEL_SPAWN_OK &&
+                    keel_sl_sched_spawn_frame(sched, m23_retire_init, &plain_arg, NULL) == KEEL_SPAWN_OK,
+                "local-step destroy spawn failed");
+        require(kova_sl_local_step(sched) == 1 && kova_sl_local_step(sched) == 1,
+                "initial local steps must park both waiters");
+
+        spin_until_ns(deadline + UINT64_C(1000000));
+        require(kova_sl_local_step(sched) == 1, "due timer step must promote deadline waiter");
+        require(keel_atomic_i64_load(&due_arg.completed, KEEL_MEM_ACQUIRE) == 0 &&
+                    keel_atomic_i64_load(&due_arg.destroyed, KEEL_MEM_ACQUIRE) == 0,
+                "promoted waiter must not run before direct destroy");
+
+        keel_sl_sched_destroy(sched);
+        require(keel_atomic_i64_load(&due_arg.destroyed, KEEL_MEM_ACQUIRE) == 1 &&
+                    keel_atomic_i64_load(&due_arg.completed, KEEL_MEM_ACQUIRE) == 0,
+                "promoted waiter must be destroyed exactly once on direct destroy");
+        require(keel_atomic_i64_load(&plain_arg.destroyed, KEEL_MEM_ACQUIRE) == 1 &&
+                    keel_atomic_i64_load(&plain_arg.completed, KEEL_MEM_ACQUIRE) == 0,
+                "sibling no-deadline waiter must remain intact and be destroyed once");
+
+        keel_mpmc_chan_close(channel);
+        keel_mpmc_chan_destroy(channel);
+    }
+
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active,
+            "local-step M23 tests must restore global active counter");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "local-step M23 tests must release all frame slabs");
 }
 
 static void test_negative_sleep_status(void) {
@@ -1512,6 +1790,9 @@ int main(int argc, char** argv) {
     test_scheduler_destroy_releases_parked_task();
     test_scheduler_destroy_drains_ready_and_timer_tasks();
     test_scheduler_destroy_cancels_channel_wait();
+    test_m23_wait_deadline_shutdown_local();
+    test_m23_wait_deadline_shutdown_multiworker();
+    test_m23_wait_deadline_local_step();
     test_stackless_task_local_snapshot();
     test_stackless_cancel_snapshot();
     test_negative_sleep_status();
