@@ -415,3 +415,105 @@ fn test_wide_epsilon_closure_with_a_nullable_loop_terminates() {
     assert_span(rx.find(input), 0, 512, input)
     assert_absent(rx.find(input + "!"))
 }
+
+@test("nested zero-minimum quantifiers compile linearly and match greedily")
+fn test_nested_zero_minimum_quantifiers_compile_linearly_and_match_greedily() {
+    let nested_star = "^" + repeat("(?:", 24) + "a" + repeat("*)", 24) + "$"
+    let Some(move star_rx) = compile_expected(nested_star) else { return }
+    defer star_rx.drop()
+    assert(star_rx.is_match(""))
+    assert(star_rx.is_match("a"))
+    assert(star_rx.is_match("aaaa"))
+    assert(!star_rx.is_match("b"))
+    assert(!star_rx.is_match("aab"))
+
+    let nested_opt = "^" + repeat("(?:", 24) + "a" + repeat("?)", 24) + "$"
+    let Some(move opt_rx) = compile_expected(nested_opt) else { return }
+    defer opt_rx.drop()
+    assert(opt_rx.is_match(""))
+    assert(opt_rx.is_match("a"))
+    assert(!opt_rx.is_match("aa"))
+
+    let nested_mixed = "^" + repeat("(?:(?:", 12) + "a" + repeat("?)*)", 12) + "$"
+    let Some(move mixed_rx) = compile_expected(nested_mixed) else { return }
+    defer mixed_rx.drop()
+    assert(mixed_rx.is_match(""))
+    assert(mixed_rx.is_match("a"))
+    assert(mixed_rx.is_match("aaaaa"))
+    assert(!mixed_rx.is_match("ab"))
+
+    let nullable_loop = repeat("(?:", 16) + "a" + repeat("*)", 16)
+    let Some(move loop_rx) = compile_expected(nullable_loop) else { return }
+    defer loop_rx.drop()
+    let hits = loop_rx.find_all("baab")
+    defer hits.drop()
+    assert_eq(hits.len(), 4)
+    assert_span(Some(hits[0]), 0, 0, "")
+    assert_span(Some(hits[1]), 1, 3, "aa")
+    assert_span(Some(hits[2]), 3, 3, "")
+    assert_span(Some(hits[3]), 4, 4, "")
+}
+
+@test("zero-minimum counted quantifiers reuse the first atom and keep zero bounds")
+fn test_zero_minimum_counted_quantifiers_reuse_the_first_atom_and_keep_zero_bounds() {
+    let Some(move ranged) = compile_expected("^(?:ab){0,3}$") else { return }
+    defer ranged.drop()
+    assert(ranged.is_match(""))
+    assert(ranged.is_match("ab"))
+    assert(ranged.is_match("abab"))
+    assert(ranged.is_match("ababab"))
+    assert(!ranged.is_match("a"))
+    assert(!ranged.is_match("abababab"))
+
+    let Some(move open_zero) = compile_expected("^(?:ab){0,}$") else { return }
+    defer open_zero.drop()
+    assert(open_zero.is_match(""))
+    assert(open_zero.is_match("ab"))
+    assert(open_zero.is_match("ababab"))
+    assert(!open_zero.is_match("aba"))
+
+    let Some(move zero_only) = compile_expected("^a{0}b(?:c|d){0}e$") else { return }
+    defer zero_only.drop()
+    assert(zero_only.is_match("be"))
+    assert(!zero_only.is_match("abe"))
+    assert(!zero_only.is_match("bce"))
+    assert(!zero_only.is_match("bde"))
+
+    let Some(move zero_pair) = compile_expected("^a{0,0}$") else { return }
+    defer zero_pair.drop()
+    assert(zero_pair.is_match(""))
+    assert(!zero_pair.is_match("a"))
+
+    assert_rejected("^{0}", RegexErr.InvalidQuantifier)
+    assert_rejected("[z-a]{0}", RegexErr.InvalidRange)
+    assert_rejected("(a{0}", RegexErr.UnclosedGroup)
+}
+
+@test("zero-minimum quantifiers over alternatives preserve left-branch priority and greediness")
+fn test_zero_minimum_quantifiers_over_alternatives_preserve_left_branch_priority_and_greediness() {
+    let Some(move opt_alt) = compile_expected("(?:a|ab)?") else { return }
+    defer opt_alt.drop()
+    assert_span(opt_alt.find("ab"), 0, 1, "a")
+    assert_span(opt_alt.find("z"), 0, 0, "")
+
+    let Some(move star_alt) = compile_expected("(?:a|ab)*") else { return }
+    defer star_alt.drop()
+    assert_span(star_alt.find("ab"), 0, 1, "a")
+
+    let Some(move star_suffix) = compile_expected("(?:a|ab)*c") else { return }
+    defer star_suffix.drop()
+    assert_span(star_suffix.find("abc"), 0, 3, "abc")
+    assert_span(star_suffix.find("c"), 0, 1, "c")
+
+    let Some(move ranged_alt) = compile_expected("(?:a|ab){0,2}") else { return }
+    defer ranged_alt.drop()
+    assert_span(ranged_alt.find("ab"), 0, 1, "a")
+
+    let Some(move anchored_alt) = compile_expected("^(?:a|ab){0,2}$") else { return }
+    defer anchored_alt.drop()
+    assert(anchored_alt.is_match(""))
+    assert(anchored_alt.is_match("ab"))
+    assert(anchored_alt.is_match("aab"))
+    assert(anchored_alt.is_match("abab"))
+    assert(!anchored_alt.is_match("ababa"))
+}
