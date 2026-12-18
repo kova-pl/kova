@@ -3,7 +3,7 @@
 //! always requires an unsafe block, including through a forwarding function.
 package std.task.native
 
-import std.alloc.{Layout, SystemAllocator}
+import std.alloc.{AllocErr, Layout, SystemAllocator}
 import core.atomic.{MemoryOrder, atomic_store_u64, atomic_fetch_add_u64}
 
 extern "C" fn keel_os_bounded_worker_start(thread: *mut usize, entry: extern "C" fn(*mut void) -> void, arg: *mut void) -> bool
@@ -22,10 +22,15 @@ pub struct WorkerScope {
 // negative sentinel. Even a racing fetch cannot cross the cancellation
 // boundary and claim a new ticket. Claimed work must still be completed.
 pub fn work_queue(count: i64) -> i64 {
-    if count < 0 { return 0 }
+    // A null handle is the documented failure sentinel for raw callers.
+    return match try_work_queue(count) { Ok(queue) => queue, Err(_) => 0 }
+}
+
+pub fn try_work_queue(count: i64) -> Result[i64, AllocErr] {
+    if count < 0 { return Err(AllocErr.InvalidLayout) }
     let mut allocator = SystemAllocator.new()
     let layout = Layout { size: 16 + sizeof[SystemAllocator](), align: 8 }
-    let queue = allocator.alloc(layout) catch { return 0 }
+    let queue = allocator.alloc(layout)?
     if queue != 0 {
         atomic_store_u64(builtin.lossy_to[usize](queue), 0, MemoryOrder.Release)
         unsafe {
@@ -33,7 +38,8 @@ pub fn work_queue(count: i64) -> i64 {
             ptr_store[SystemAllocator](queue + 16, 0, allocator)
         }
     }
-    return queue
+    if queue == 0 { return Err(AllocErr.OutOfMemory) }
+    return Ok(queue)
 }
 
 // Pass a live queue only. A negative ticket means exhausted or cancelled.
