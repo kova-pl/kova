@@ -428,16 +428,49 @@ pub fn select_arm_stackless(arms: usize, count: usize, cancel: usize, deadline: 
         return initial
     }
 
-    if !unsafe { keel_wait_op_arm_stackless(op, ctx) } { return WAIT_CLOSED }
-    let header_bytes = ((sizeof[SlSelectState]() as usize) + 15) & ~15
+    let header_align = alignof[SelectRegistration]() as usize
+    let header_mask = if header_align > 16 { header_align - 1 } else { 15 }
+    let header_size = sizeof[SlSelectState]() as usize
+    if header_size > MAX_REGISTRATION_BYTES - header_mask { return WAIT_CLOSED }
+    let header_bytes = (header_size + header_mask) & ~header_mask
     let reg_bytes = length * size
     if reg_bytes > MAX_REGISTRATION_BYTES - header_bytes { return WAIT_CLOSED }
-    let total_bytes = header_bytes + reg_bytes
+    let regs_end = header_bytes + reg_bytes
+    let copy_arms = limits.count != 0
+    let mut arms_offset: usize = 0
+    let mut total_bytes: usize = regs_end
+    if copy_arms {
+        let arm_size = sizeof[SelectArm]() as usize
+        if length > MAX_REGISTRATION_BYTES / arm_size { return WAIT_CLOSED }
+        let arms_bytes = length * arm_size
+        let arm_align = alignof[SelectArm]() as usize
+        let arm_mask = arm_align - 1
+        if regs_end > MAX_REGISTRATION_BYTES - arm_mask { return WAIT_CLOSED }
+        arms_offset = (regs_end + arm_mask) & ~arm_mask
+        if arms_bytes > MAX_REGISTRATION_BYTES - arms_offset { return WAIT_CLOSED }
+        total_bytes = arms_offset + arms_bytes
+    }
+
     let mut flags: u32 = 0
     let mem = unsafe { keel_task_frame_alloc(ctx, total_bytes, builtin.addr(builtin.stack_addr(flags))) }
     if mem == 0 { return WAIT_CLOSED }
+    if !unsafe { keel_wait_op_arm_stackless(op, ctx) } {
+        unsafe { keel_task_frame_free(ctx, mem, total_bytes, flags) }
+        return WAIT_CLOSED
+    }
     let _cleared = unsafe { memset(mem, 0, total_bytes) }
     let registrations = mem + header_bytes
+    let mut active_arms = resources
+    if copy_arms {
+        let copied_arms = mem + arms_offset
+        let mut i: usize = 0
+        while i < length {
+            write[SelectArm](arm_at(copied_arms, i), read_arm(resources, i))
+            i += 1
+        }
+        limits.arms = copied_arms
+        active_arms = copied_arms
+    }
     let request = mem
     let overall = mem + (sizeof[WaitRequest]() as usize)
     write[SlSelectState](mem, SlSelectState {
@@ -457,7 +490,7 @@ pub fn select_arm_stackless(arms: usize, count: usize, cancel: usize, deadline: 
     if limits.count != 0 {
         let mut i: usize = 0
         while i < length {
-            let arm = read_arm(resources, i)
+            let arm = read_arm(active_arms, i)
             if arm.kind == CANCEL_ARM && arm.resource != 0 {
                 subscribe_wait(registrations + i * size + cancellation_offset, request, i, arm.resource)
             }
@@ -472,7 +505,7 @@ pub fn select_arm_stackless(arms: usize, count: usize, cancel: usize, deadline: 
         let mut i: usize = 0
         while i < length {
             let waiter = registrations + i * size
-            let arm = read_arm(resources, i)
+            let arm = read_arm(active_arms, i)
             register_arm(waiter, arm, i, waiter + transfer_offset, op)
             i += 1
         }
