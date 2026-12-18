@@ -867,7 +867,7 @@ static keel_chunk_mgr_t* virtual_root_arena(void) {
 /* ScopeArena's malloc blocks are independent of the aligned runtime arena
  * pool. Idle storage holds its own links, retained ledger root and finalizer.
  * No callback runs under the cache registry lock or a shard mutex. */
-enum { POOL_SHARDS = 16, POOL_CLASSES = 3, POOL_SLOTS = 3 };
+enum { POOL_SHARDS = 16, POOL_CLASSES = 3, POOL_SLOTS = 3, POOL_LIMIT = 64 << 20 };
 static const int64_t pool_sizes[] = {65536 + 16, 262144 + 16, 1048576 + 16};
 static const int64_t pool_global_limits[] = {16 << 20, 24 << 20, 24 << 20};
 
@@ -1039,13 +1039,41 @@ int64_t keel_scope_pool_acquire(int64_t cls) {
     return (int64_t)(uintptr_t)block;
 }
 
+/* Prefer evicting shared blocks. Serialize eviction with cache destruction
+ * so a TLS block cannot migrate to a shard we have already scanned. */
+static void pool_trim_to(int64_t target) {
+    if (atomic_load(&g_pool_idle_bytes) <= target) return;
+    pool_ready();
+    scope_idle_t* retired = NULL;
+    keel_os_mutex_lock(&pool_registry_lock);
+    for (unsigned i = 0; i < POOL_SHARDS && atomic_load(&g_pool_idle_bytes) > target; ++i) {
+        keel_os_mutex_lock(&pool_shards[i].lock);
+        for (unsigned cls = 0; cls < POOL_CLASSES; ++cls) {
+            scope_idle_t** head = &pool_shards[i].head[cls];
+            while (*head && atomic_load(&g_pool_idle_bytes) > target) {
+                scope_idle_t* block = *head;
+                *head = block->next;
+                atomic_fetch_sub(&pool_global[cls], block->bytes);
+                atomic_fetch_sub(&g_pool_idle_bytes, block->bytes);
+                block->next = retired;
+                retired = block;
+            }
+        }
+        keel_os_mutex_unlock(&pool_shards[i].lock);
+    }
+    for (scope_cache_t* cache = pool_caches; cache && atomic_load(&g_pool_idle_bytes) > target; cache = cache->next)
+        pool_detach(cache, false, &retired);
+    keel_os_mutex_unlock(&pool_registry_lock);
+    pool_dispose_list(retired);
+}
+
 void keel_scope_pool_release(int64_t cls, int64_t addr, int64_t root, keel_pool_dispose_fn dispose) {
     if ((uint64_t)cls >= POOL_CLASSES || !addr || !dispose) abort();
     pool_ready();
     int64_t bytes = pool_sizes[cls];
     scope_idle_t* block = (scope_idle_t*)(uintptr_t)addr;
     *block = (scope_idle_t){NULL, root, dispose, bytes};
-    if (pool_reserve(&g_pool_idle_bytes, bytes, 64 << 20)) {
+    if (pool_reserve(&g_pool_idle_bytes, bytes, POOL_LIMIT)) {
         scope_cache_t* cache = cls < 2 ? pool_local() : NULL;
         if (cache) {
             for (unsigned slot = cls == 0 ? 0 : 2; slot < (cls == 0 ? 2 : 3); ++slot) {
@@ -1057,36 +1085,14 @@ void keel_scope_pool_release(int64_t cls, int64_t addr, int64_t root, keel_pool_
         }
         if (pool_publish_global(block, (unsigned)cls)) return;
         atomic_fetch_sub(&g_pool_idle_bytes, bytes);
+    } else {
+        // Admission at the process ceiling starts a 75% low-water eviction.
+        pool_trim_to(POOL_LIMIT * 3 / 4);
     }
     pool_dispose_list(block);
 }
 
-void keel_chunk_pool_drain_all(void) {
-    if (!atomic_load(&g_pool_idle_bytes)) return;
-    pool_ready();
-    scope_idle_t* retired = NULL;
-    keel_os_mutex_lock(&pool_registry_lock);
-    for (scope_cache_t* cache = pool_caches; cache; cache = cache->next)
-        pool_detach(cache, false, &retired);
-    keel_os_mutex_unlock(&pool_registry_lock);
-    for (unsigned i = 0; i < POOL_SHARDS; ++i) {
-        keel_os_mutex_lock(&pool_shards[i].lock);
-        for (unsigned cls = 0; cls < POOL_CLASSES; ++cls) {
-            scope_idle_t* list = pool_shards[i].head[cls];
-            pool_shards[i].head[cls] = NULL;
-            while (list) {
-                scope_idle_t* next = list->next;
-                atomic_fetch_sub(&pool_global[cls], list->bytes);
-                atomic_fetch_sub(&g_pool_idle_bytes, list->bytes);
-                list->next = retired;
-                retired = list;
-                list = next;
-            }
-        }
-        keel_os_mutex_unlock(&pool_shards[i].lock);
-    }
-    pool_dispose_list(retired);
-}
+void keel_chunk_pool_drain_all(void) { pool_trim_to(0); }
 
 int64_t keel_scope_pool_stat(int64_t field) {
     switch (field) {
