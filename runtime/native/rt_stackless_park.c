@@ -164,7 +164,8 @@ void keel_sl_park_notify(keel_task_ctx_t* ctx, int64_t status, int64_t result) {
         sw->notified = true;
         sw->status = status;
         sw->result = result;
-        keel_os_cond_signal(&sw->cond);
+        if (sw->carrier.target) keel_waker_wake(sw->carrier);
+        else keel_os_cond_signal(&sw->cond);
         keel_os_mutex_unlock(&sw->gate);
     }
 }
