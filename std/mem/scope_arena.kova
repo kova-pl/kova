@@ -3,6 +3,7 @@
 package std.mem
 
 import std.mem.{BitwiseCopy, RetainPolicy, __alloc_state, __arena_from_handle, __free_state}
+import std.mem.chunk_pool.{ChunkPool, __pool_acquire, __pool_release}
 import std.mem.ledger.{LedgerRef, MemLedger, PressureLevel, __current_ledger_retain, __free_ledger_sized, __ledger_raw_release, __try_alloc_ledger_sized}
 import std.mem.audit.{
     audit_arena_tracking_active,
@@ -106,9 +107,32 @@ fn scope_run_drops(drops: i64) -> void {
     }
 }
 
+struct ScopeBacking {
+    address: i64,
+    upstream: u64,
+}
+
+fn scope_backing(ledger: i64, bytes: i64) -> Result[ScopeBacking, ArenaErr] {
+    let cached = __pool_acquire(ledger, bytes) catch { return Err(ArenaErr.BudgetExceeded) }
+    if cached != 0 { return Ok(ScopeBacking { address: cached, upstream: 0 }) }
+    return match __try_alloc_ledger_sized(ledger, bytes) {
+        Ok(addr) => Ok(ScopeBacking { address: addr, upstream: 1 }),
+        Err(is_budget) => Err(if is_budget { ArenaErr.BudgetExceeded } else { ArenaErr.OutOfMemory }),
+    }
+}
+
+// Snapshot pressure before freeing the first block. The whole trim must
+// bypass the pool even if the first free already relieved the hard limit.
+fn scope_pressure(ledger: i64) -> PressureLevel {
+    if ledger == 0 { return PressureLevel.Normal }
+    let level = LedgerRef { ctrl: ledger }.pressure()
+    if level == PressureLevel.HardLimitExceeded { ChunkPool.drain_all() }
+    return level
+}
+
 // Forward links keep the active prefix in allocation order. Only payload
 // counts toward the arena budget. The ledger also pays for both header words.
-fn scope_trim(last: i64, retained: i64, target: i64, ledger: i64) -> i64 {
+fn scope_trim(last: i64, retained: i64, target: i64, ledger: i64, hard: bool) -> i64 {
     let mut tail = last
     let mut total = retained
     let mut chunk = unsafe { ptr_load[i64](tail, 0) }
@@ -123,29 +147,26 @@ fn scope_trim(last: i64, retained: i64, target: i64, ledger: i64) -> i64 {
     while chunk != 0 {
         let next = unsafe { ptr_load[i64](chunk, 0) }
         let size = unsafe { ptr_load[i64](chunk, 1) }
-        __free_ledger_sized(ledger, chunk, size)
+        __pool_release(ledger, chunk, size, hard)
         chunk = next
     }
     return total
 }
 
-fn scope_target(st: *mut ScopeArenaState) -> i64 {
+fn scope_target(st: *mut ScopeArenaState, pressure: PressureLevel) -> i64 {
     unsafe {
         let idx = (*st).hist_idx
         (*st).history[idx] = (*st).activated
         (*st).hist_idx = (idx + 1) & 7
         let floor = (*st).initial
         let mut window: i64 = 8
-        if (*st).ledger != 0 {
-            let ledger = LedgerRef { ctrl: (*st).ledger }
-            match ledger.pressure() {
-                .HardLimitExceeded => {
-                    for i in 0..8 { (*st).history[i] = floor }
-                    return floor
-                },
-                .SoftLimitReached => { window = 2 },
-                .Normal => {},
-            }
+        match pressure {
+            .HardLimitExceeded => {
+                for i in 0..8 { (*st).history[i] = floor }
+                return floor
+            },
+            .SoftLimitReached => { window = 2 },
+            .Normal => {},
         }
         match (*st).policy {
             .FirstChunkOnly => { return floor },
@@ -211,21 +232,27 @@ fn scope_state_bump_slow(st: *mut ScopeArenaState, bytes: i64, alignment: i64) -
         }
         if next == 0 || bytes > size - pad {
             size = remaining
-            if (*st).capacity <= remaining / 2 { size = (*st).capacity * 2 }
+            // Follow the pool ladder when it fits. Keep the original growth
+            // rule for custom sizes and tight terminal budgets.
+            if (*st).capacity == 65536 && remaining >= 262144 {
+                size = 262144
+            } else if (*st).capacity == 262144 && remaining >= 1048576 {
+                size = 1048576
+            } else if (*st).capacity <= remaining / 2 { size = (*st).capacity * 2 }
             if size < bytes || size - bytes < alignment - 1 {
                 size = if remaining - bytes < alignment - 1 { remaining } else { bytes + alignment - 1 }
             }
             // A differently shaped request must still have the full unused budget.
             if next != 0 && (size > (*st).limit - (*st).reserved || (*st).ledger != 0) {
                 next = 0
-                (*st).reserved = scope_trim((*st).head, (*st).activated, (*st).activated, (*st).ledger)
+                // Only the inactive suffix from an earlier generation is detached.
+                let hard = scope_pressure((*st).ledger) == PressureLevel.HardLimitExceeded
+                (*st).reserved = scope_trim((*st).head, (*st).activated, (*st).activated, (*st).ledger, hard)
             }
             let idle = next
             let alloc_bytes = size + SCOPE_CHUNK_HDR
-            next = match __try_alloc_ledger_sized((*st).ledger, alloc_bytes) {
-                Ok(addr) => addr,
-                Err(is_budget) => { return Err(if is_budget { ArenaErr.BudgetExceeded } else { ArenaErr.OutOfMemory }) },
-            }
+            let backing = scope_backing((*st).ledger, alloc_bytes)?
+            next = backing.address
             pad = scope_align(next + SCOPE_CHUNK_HDR, alignment) - (next + SCOPE_CHUNK_HDR)
             if bytes > size - pad {
                 __free_ledger_sized((*st).ledger, next, alloc_bytes)
@@ -234,7 +261,7 @@ fn scope_state_bump_slow(st: *mut ScopeArenaState, bytes: i64, alignment: i64) -
             ptr_store[i64](next, 0, idle)
             ptr_store[i64](next, 1, alloc_bytes)
             ptr_store[i64]((*st).head, 0, next)
-            (*st).upstream += 1
+            (*st).upstream += backing.upstream
             (*st).reserved += size
         }
         let address = next + SCOPE_CHUNK_HDR + pad
@@ -257,9 +284,10 @@ fn scope_state_reset(st: *mut ScopeArenaState) -> void {
         (*st).generation = keel_resource_next_incarnation()
         scope_run_drops((*st).drops)
         (*st).peak = scope_peak(st)
-        let target = scope_target(st)
+        let pressure = scope_pressure((*st).ledger)
+        let target = scope_target(st, pressure)
         if target < (*st).reserved {
-            (*st).reserved = scope_trim((*st).first, (*st).initial, target, (*st).ledger)
+            (*st).reserved = scope_trim((*st).first, (*st).initial, target, (*st).ledger, pressure == PressureLevel.HardLimitExceeded)
         }
         (*st).head = (*st).first
         (*st).capacity = (*st).initial
@@ -308,13 +336,14 @@ fn scope_arena_init(name: String, initial: ByteSize, budget: ByteSize, ledger: i
         return Err(ArenaErr.InvalidLayout)
     }
     let alloc_bytes = size + SCOPE_CHUNK_HDR
-    let head = match __try_alloc_ledger_sized(ledger, alloc_bytes) {
-        Ok(addr) => addr,
-        Err(is_budget) => {
+    let backing = match scope_backing(ledger, alloc_bytes) {
+        Ok(block) => block,
+        Err(err) => {
             __ledger_raw_release(ledger)
-            return Err(if is_budget { ArenaErr.BudgetExceeded } else { ArenaErr.OutOfMemory })
+            return Err(err)
         },
     }
+    let head = backing.address
     unsafe {
         ptr_store[i64](head, 0, 0)
         ptr_store[i64](head, 1, alloc_bytes)
@@ -328,7 +357,7 @@ fn scope_arena_init(name: String, initial: ByteSize, budget: ByteSize, ledger: i
     let start = head + SCOPE_CHUNK_HDR
     unsafe { ptr_store[ScopeArenaState](state, 0, ScopeArenaState {
         generation: unsafe { keel_resource_next_incarnation() },
-        first: head, activated: size, policy: policy, history: [0; 8], hist_idx: 0, upstream: 1,
+        first: head, activated: size, policy: policy, history: [0; 8], hist_idx: 0, upstream: backing.upstream,
         head: head, capacity: size, initial: size, reserved: size,
         cur_ptr: start, end_ptr: start + size, chunk_start: start, completed_used: 0,
         limit: limit, peak: 0, chunks: 1, ambient_handle: 0, drops: 0, ledger: ledger,
@@ -489,6 +518,7 @@ impl ScopeArena {
 
 impl Drop for ScopeArena {
     fn drop(move self) -> void {
+        unsafe { (*self.state).generation = 0 }
         let st = unsafe { *self.state }
         if audit_arena_tracking_active() {
             if st.alloc_count > st.reported_allocs {
@@ -500,8 +530,9 @@ impl Drop for ScopeArena {
             unsafe { keel_scope_arena_mem_handle_destroy(st.ambient_handle) }
         }
         scope_run_drops(st.drops)
-        let _ = scope_trim(st.first, st.initial, st.initial, st.ledger)
-        __free_ledger_sized(st.ledger, st.first, st.initial + SCOPE_CHUNK_HDR)
+        let hard = scope_pressure(st.ledger) == PressureLevel.HardLimitExceeded
+        let _ = scope_trim(st.first, st.initial, st.initial, st.ledger, hard)
+        __pool_release(st.ledger, st.first, st.initial + SCOPE_CHUNK_HDR, hard)
         __ledger_raw_release(st.ledger)
         __free_state(builtin.lossy_to[i64](builtin.addr(self.state)))
     }

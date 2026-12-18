@@ -2,6 +2,8 @@ package m32_chunk_pool_test
 
 import std.bytes.bytesize.{ByteSize}
 import std.mem.ledger.{MemLedger, LedgerErr}
+import std.mem.{RetainPolicy}
+import std.mem.scope_arena.{ScopeArena, ArenaErr, ScopeRef}
 import std.mem.chunk_pool.{ChunkPool}
 
 fn transfers() -> Result[void, LedgerErr] {
@@ -28,8 +30,104 @@ fn transfers() -> Result[void, LedgerErr] {
     return Ok(void)
 }
 
+// Inspect the address word only. Never dereference the stale payload.
+fn address_word(item: ScopeRef[i64]) -> i64 {
+    let refs: [1]ScopeRef[i64] = [item]
+    return unsafe { ptr_load[i64](builtin.lossy_to[i64](builtin.addr(refs[..].as_ptr())), 0) }
+}
+
+// Force one exact class as the terminal chunk. Both allocations in the
+// second arena must be hits, including the first chunk.
+fn burst(payload: u64) -> Result[void, ArenaErr] {
+    ChunkPool.drain_all()
+    let initial: u64 = payload / 4
+    let first = ByteSize.b(initial)
+    let limit = ByteSize.b(initial + payload)
+    let mut a = ScopeArena.with_policy("a", first, limit, RetainPolicy.FirstChunkOnly)?
+    let block: [16384]u8 = [9; 16384]
+    for _ in 0..builtin.lossy_to[i64](initial / 16384) { let _ = a.alloc_slice_copy[u8](block[..])? }
+    let stale = a.alloc_pod[i64](7)?
+    a.reset()
+    assert(a.get[i64](stale).is_err())
+    drop(move a)
+    let idle = ChunkPool.stats()
+    assert_eq(idle.idle_bytes, builtin.lossy_to[i64](payload + initial) + 32)
+    assert_eq(idle.global_bytes, if payload == 1048576 { 1048592 } else { 0 })
+    let mut b = ScopeArena.with_bounds("b", first, limit)?
+    for _ in 0..builtin.lossy_to[i64](initial / 16384) { let _ = b.alloc_slice_copy[u8](block[..])? }
+    let current = b.alloc_pod[i64](42)?
+    assert_eq(address_word(stale), address_word(current))
+    assert(b.get[i64](stale).is_err())
+    assert(b.set[i64](stale, 0).is_err())
+    assert_eq(b.get[i64](current)?, 42)
+    assert_eq(b.upstream_alloc_count(), 0)
+    assert_eq(ChunkPool.stats().hits, idle.hits + 2)
+    assert_eq(ChunkPool.stats().idle_bytes, 0)
+    return Ok(void)
+}
+
+fn accounting() -> Result[void, LedgerErr] {
+    ChunkPool.drain_all()
+    let root = MemLedger.root("root", ByteSize.b(131104))?
+    let left = root.child("left", ByteSize.b(131104))?
+    let right = root.child("right", ByteSize.b(131104))?
+    let tiny = root.child("tiny", ByteSize.b(65551))?
+    let size = ByteSize.b(65536)
+    let a = ScopeArena.with_ledger("a", size, left.retain()) catch { assert(false); return Ok(void) }
+    assert_eq(left.used_bytes(), 65552)
+    drop(move a)
+    assert_eq(left.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 65552)
+    assert(ScopeArena.with_ledger("reject", size, tiny.retain()).is_err())
+    assert_eq(tiny.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 65552)
+    assert_eq(ChunkPool.stats().idle_bytes, 65552)
+
+    // No spare capacity at the shared root during this handoff.
+    let _ = root.try_charge(65552)?
+    let b = ScopeArena.with_ledger("b", size, right.retain()) catch { assert(false); return Ok(void) }
+    assert_eq(b.upstream_alloc_count(), 0)
+    assert_eq(right.used_bytes(), 65552)
+    assert_eq(root.used_bytes(), 131104)
+    root.uncharge(65552)
+    drop(move b)
+    assert_eq(root.used_bytes(), 65552)
+    // An otherwise rejected charge must reclaim the idle block and retry.
+    let _ = root.try_charge(131104)?
+    assert_eq(ChunkPool.stats().idle_bytes, 0)
+    root.uncharge(131104)
+    assert_eq(root.used_bytes(), 0)
+    return Ok(void)
+}
+
+fn hard_reset() -> Result[void, LedgerErr] {
+    ChunkPool.drain_all()
+    let root = MemLedger.root("hard", ByteSize.b(524288))?
+    let mut a = ScopeArena.with_ledger("a", ByteSize.b(327680), root.retain()) catch { assert(false); return Ok(void) }
+    let block: [16384]u8 = [0; 16384]
+    for _ in 0..5 { let _ = a.alloc_slice_copy[u8](block[..]) catch { assert(false); return Ok(void) } }
+    let idle = ScopeArena.named(65536, "idle") catch { assert(false); return Ok(void) }
+    drop(move idle)
+    assert_eq(ChunkPool.stats().tls_bytes, 65552)
+    let extra = root.hard_limit_bytes() - root.used_bytes()
+    let _ = root.try_charge(extra)?
+    a.reset()
+    assert_eq(a.retained_bytes(), 65536)
+    assert_eq(root.used_bytes(), 65552 + extra)
+    assert_eq(ChunkPool.stats().idle_bytes, 0)
+    root.uncharge(extra)
+    drop(move a)
+    ChunkPool.drain_all()
+    assert_eq(root.used_bytes(), 0)
+    return Ok(void)
+}
+
 fn main() -> i64 {
     assert(transfers().is_ok())
+    assert(accounting().is_ok())
+    assert(hard_reset().is_ok())
+    assert(burst(262144).is_ok())
+    assert(burst(1048576).is_ok())
     ChunkPool.drain_all()
     assert_eq(ChunkPool.stats().idle_bytes, 0)
     return 0
