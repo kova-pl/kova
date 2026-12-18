@@ -264,13 +264,36 @@ pub fn wait_arm_stackless(state: usize, limits: WaitLimits, op: usize, ctx: usiz
     return WAIT_PENDING
 }
 
-@export("kova_sl_wait_finish_stackless")
-pub fn wait_finish_stackless(state: usize, op: usize, timed_out: bool, canceled: bool) -> i32 {
-    let outcome = unsafe { keel_wait_op_finish_stackless(op, timed_out, canceled) }
+fn finish_stackless_with_policy(state: usize, op: usize, timed_out: bool, canceled: bool, force_cancel: bool) -> i32 {
+    let mut effective_timed_out = timed_out
+    let mut effective_canceled = canceled
+    if force_cancel {
+        effective_timed_out = false
+        effective_canceled = true
+    } else {
+        let req = read[WaitRequest](state + SL_STATE_REQUEST)
+        if req.limits.uninterruptible {
+            effective_canceled = false
+            if req.limits.deadline == 0 {
+                effective_timed_out = false
+            }
+        }
+    }
+    let outcome = unsafe { keel_wait_op_finish_stackless(op, effective_timed_out, effective_canceled) }
     if outcome == WAIT_PENDING {
         return WAIT_PENDING
     }
     unregister(state)
     unsubscribe_wait(state + SL_STATE_CANCEL)
     return outcome
+}
+
+@export("kova_sl_wait_finish_stackless")
+pub fn wait_finish_stackless(state: usize, op: usize, timed_out: bool, canceled: bool) -> i32 {
+    return finish_stackless_with_policy(state, op, timed_out, canceled, false)
+}
+
+@export("kova_sl_wait_abort_stackless")
+pub fn wait_abort_stackless(state: usize, op: usize) -> i32 {
+    return finish_stackless_with_policy(state, op, false, true, true)
 }
