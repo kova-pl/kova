@@ -995,15 +995,17 @@ if(UNIX AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm" AND NOT KOVA_STATIC_DIST)
             libngtcp2_crypto_gnutls>=1.16 gnutls>=3.7.2)
     endif()
     find_library(KEEL_NGHTTP2_LIBRARY NAMES nghttp2 HINTS ${KEEL_PC_NGHTTP2_LIBRARY_DIRS})
-    if(KEEL_NGHTTP2_LIBRARY)
+    if(KEEL_NGHTTP2_LIBRARY AND NOT KEEL_NGHTTP2_LIBRARY MATCHES "\\.a$")
         set_property(SOURCE runtime/native/rt_http2_sansio.c APPEND PROPERTY COMPILE_DEFINITIONS
             KEEL_HAS_NGHTTP2 KEEL_H2_DYNAMIC="${KEEL_NGHTTP2_LIBRARY}")
     endif()
     if(KEEL_PC_QUIC_FOUND)
-        foreach(lib IN ITEMS ngtcp2 nghttp3 ngtcp2_crypto_gnutls)
+        foreach(lib IN ITEMS ngtcp2 nghttp3 ngtcp2_crypto_gnutls gnutls)
             find_library(KEEL_${lib}_LIBRARY NAMES ${lib} HINTS ${KEEL_PC_QUIC_LIBRARY_DIRS})
         endforeach()
-        if(KEEL_ngtcp2_LIBRARY AND KEEL_nghttp3_LIBRARY AND KEEL_ngtcp2_crypto_gnutls_LIBRARY)
+        if(KEEL_ngtcp2_LIBRARY AND NOT KEEL_ngtcp2_LIBRARY MATCHES "\\.a$"
+           AND KEEL_nghttp3_LIBRARY AND NOT KEEL_nghttp3_LIBRARY MATCHES "\\.a$"
+           AND KEEL_ngtcp2_crypto_gnutls_LIBRARY AND NOT KEEL_ngtcp2_crypto_gnutls_LIBRARY MATCHES "\\.a$")
             set_source_files_properties(runtime/native/rt_quic_sansio.c PROPERTIES
                 INCLUDE_DIRECTORIES "${KEEL_PC_QUIC_INCLUDE_DIRS}"
                 COMPILE_DEFINITIONS "KEEL_HAS_NGTCP2;KEEL_HAS_NGHTTP3;KEEL_HAS_NGTCP2_CRYPTO_GNUTLS;KEEL_QUIC_DYNAMIC")
@@ -1011,6 +1013,10 @@ if(UNIX AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm" AND NOT KOVA_STATIC_DIST)
                 set_property(SOURCE runtime/native/rt_quic_sansio.c APPEND PROPERTY
                     COMPILE_DEFINITIONS KEEL_PATH_${lib}="${KEEL_${lib}_LIBRARY}")
             endforeach()
+            if(KEEL_gnutls_LIBRARY AND NOT KEEL_gnutls_LIBRARY MATCHES "\\.a$")
+                set_property(SOURCE runtime/native/rt_quic_sansio.c APPEND PROPERTY
+                    COMPILE_DEFINITIONS KEEL_PATH_gnutls="${KEEL_gnutls_LIBRARY}")
+            endif()
         endif()
     endif()
 endif()

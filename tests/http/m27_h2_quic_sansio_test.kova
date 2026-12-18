@@ -76,8 +76,19 @@ fn exchange() -> Result[void, H2Err] {
         Err(H2Err.Invalid) => {},
         _ => assert(false),
     }
+    let mut half = Bytes.new()
+    half.append_str(":method") catch { return Err(H2Err.System) }
+    half.push_byte(0) catch { return Err(H2Err.System) }
+    match client.submit_request(half.as_slice(), true) {
+        Err(H2Err.Invalid) => {},
+        _ => assert(false),
+    }
     let initial = client.poll_event(64)?
     assert(initial.kind == H2EventKind.WantWrite)
+    // Exercise partial drain interleaved with submission/feed (owned tx_buf spillover).
+    let partial = client.drain_bytes(3)?
+    assert(partial.len() == 3)
+    assert(server.feed_bytes(partial.as_slice())? == 3)
     transfer(mut client, mut server)?
     transfer(mut server, mut client)?
     transfer(mut client, mut server)?
@@ -86,7 +97,9 @@ fn exchange() -> Result[void, H2Err] {
     assert(id == 1)
     transfer(mut client, mut server)?
     let body = "abc"
-    client.submit_data(id, body.as_bytes(), true)?
+    client.submit_data(id, body.as_bytes(), false)?
+    transfer(mut client, mut server)?
+    client.submit_data(id, empty.as_bytes(), true)?
     transfer(mut client, mut server)?
     match server.poll_event(1) {
         Err(H2Err.Limit) => {},
@@ -218,11 +231,21 @@ fn http3_exchange() -> Result[void, QuicErr] {
         if !sent {
             match client.open_stream() {
                 Ok(id) => {
+                    let mut half = Bytes.new()
+                    half.append_str(":method") catch { return Err(QuicErr.System) }
+                    half.push_byte(0) catch { return Err(QuicErr.System) }
+                    match client.submit_headers(id, half.as_slice(), true) {
+                        Err(QuicErr.Invalid) => {},
+                        _ => assert(false),
+                    }
                     let req = request_headers()
                     client.submit_headers(id, req.as_slice(), false)?
                     let body = "abc"
-                    let n = client.write_stream(id, body.as_bytes(), true)?
+                    let n = client.write_stream(id, body.as_bytes(), false)?
                     assert(n == 3)
+                    let empty = ""
+                    let fin_n = client.write_stream(id, empty.as_bytes(), true)?
+                    assert(fin_n == 0)
                     sent = true
                 },
                 Err(QuicErr.Again) => {},

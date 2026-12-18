@@ -1,3 +1,9 @@
+#if !defined(_WIN32) && !defined(__wasm__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #include "rt_quic_sansio.h"
 typedef keel_quic_conn_t Q;
 #if defined(KEEL_HAS_NGTCP2) && defined(KEEL_HAS_NGHTTP3) &&                   \
@@ -85,6 +91,16 @@ static struct {
 } lib;
 static int loaded;
 static void load(void) {
+  void *tls = NULL;
+#ifdef KEEL_PATH_gnutls
+  tls = dlopen(KEEL_PATH_gnutls, RTLD_NOW | RTLD_LOCAL);
+#elif defined(__APPLE__)
+  tls = dlopen("libgnutls.30.dylib", RTLD_NOW | RTLD_LOCAL);
+  if (!tls)
+    tls = dlopen("libgnutls.dylib", RTLD_NOW | RTLD_LOCAL);
+#else
+  tls = dlopen("libgnutls.so.30", RTLD_NOW | RTLD_LOCAL);
+#endif
 #ifdef KEEL_PATH_ngtcp2
   void *tcp = dlopen(KEEL_PATH_ngtcp2, RTLD_NOW | RTLD_LOCAL);
   void *crypto = dlopen(KEEL_PATH_ngtcp2_crypto_gnutls, RTLD_NOW | RTLD_LOCAL);
@@ -105,6 +121,8 @@ static void load(void) {
 #define LOAD(module, name)                                                     \
   do {                                                                         \
     void *p = dlsym(module, #name);                                            \
+    if (!p && tls)                                                             \
+      p = dlsym(tls, #name);                                                   \
     if (!p)                                                                    \
       goto missing;                                                            \
     memcpy(&lib.name, &p, sizeof p);                                           \
@@ -113,6 +131,7 @@ static void load(void) {
   loaded = 1;
   return;
 missing:
+  memset(&lib, 0, sizeof lib);
   if (http) {
     dlclose(http);
   }
@@ -121,6 +140,9 @@ missing:
   }
   if (tcp) {
     dlclose(tcp);
+  }
+  if (tls) {
+    dlclose(tls);
   }
 }
 static int available(void) {
@@ -175,11 +197,23 @@ static Request *request(Q *q, int64_t id, int create) {
 static void pop(Q *q, chunk **head) {
   chunk *c = *head;
   *head = c->next;
+  if (head == &q->rx && !q->rx) {
+    q->rx_tail = NULL;
+  }
   q->used -= sizeof *c + c->size;
   free(c);
 }
+static void unlink_tx(Q *q, chunk *target) {
+  for (chunk **p = &q->tx; *p; p = &(*p)->next) {
+    if (*p == target) {
+      pop(q, p);
+      return;
+    }
+  }
+}
 static chunk *append(Q *q, chunk **head, int64_t id, int kind, size_t size) {
-  if (size > 1048576 || q->used + size + sizeof(chunk) > 8388608) {
+  if (size > 1048576u || sizeof(chunk) + size > 8388608u ||
+      q->used > 8388608u - sizeof(chunk) - size) {
     return NULL;
   }
   chunk *c = calloc(1, sizeof *c + size);
@@ -215,11 +249,16 @@ static int header(nghttp3_conn *h, int64_t id, int32_t token, nghttp3_rcbuf *k,
     return NGHTTP3_ERR_CALLBACK_FAILURE;
   nghttp3_vec key = L nghttp3_rcbuf_get_buf(k),
               value = L nghttp3_rcbuf_get_buf(v);
+  if (key.len > 65536u || value.len > 65536u) {
+    return NGHTTP3_ERR_CALLBACK_FAILURE;
+  }
   chunk *c = append(q, &q->rx, id, KEEL_QUIC_HEADER, key.len + value.len + 2);
   if (!c) {
     return NGHTTP3_ERR_CALLBACK_FAILURE;
   }
-  memcpy(c->data, key.base, key.len);
+  if (key.len) {
+    memcpy(c->data, key.base, key.len);
+  }
   if (value.len) {
     memcpy(c->data + key.len + 1, value.base, value.len);
   }
@@ -247,8 +286,18 @@ static int end(nghttp3_conn *h, int64_t id, void *u, void *stream) {
                                                  : NGHTTP3_ERR_CALLBACK_FAILURE;
 }
 static void consume(Q *q, int64_t id, size_t n) {
+  if (!q->transport || !n) {
+    return;
+  }
   L ngtcp2_conn_extend_max_stream_offset(q->transport, id, n);
   L ngtcp2_conn_extend_max_offset(q->transport, n);
+}
+static int deferred_consume(nghttp3_conn *h, int64_t id, size_t n, void *u,
+                            void *stream) {
+  (void)h;
+  (void)stream;
+  consume(u, id, n);
+  return 0;
 }
 static int receive(ngtcp2_conn *t, uint32_t flags, int64_t id, uint64_t off,
                    const uint8_t *p, size_t n, void *u, void *stream) {
@@ -256,6 +305,9 @@ static int receive(ngtcp2_conn *t, uint32_t flags, int64_t id, uint64_t off,
   (void)off;
   (void)stream;
   Q *q = u;
+  if (!q->http) {
+    return NGTCP2_ERR_CALLBACK_FAILURE;
+  }
   nghttp3_ssize len = L nghttp3_conn_read_stream(
       q->http, id, p, n, !!(flags & NGTCP2_STREAM_DATA_FLAG_FIN));
   if (len < 0) {
@@ -315,8 +367,16 @@ static nghttp3_ssize provide(nghttp3_conn *h, int64_t id, nghttp3_vec *v,
   (void)h;
   (void)stream;
   Q *q = u;
-  for (chunk *c = q->tx; c && cap; c = c->next) {
+  for (chunk **p = &q->tx; *p && cap;) {
+    chunk *c = *p;
     if (c->id == id && !c->submitted) {
+      if (c->size == 0) {
+        if (c->kind) {
+          *flags |= NGHTTP3_DATA_FLAG_EOF;
+        }
+        pop(q, p);
+        return 0;
+      }
       c->submitted = 1;
       v[0] = (nghttp3_vec){c->data, c->size};
       if (c->kind) {
@@ -324,6 +384,7 @@ static nghttp3_ssize provide(nghttp3_conn *h, int64_t id, nghttp3_vec *v,
       }
       return 1;
     }
+    p = &c->next;
   }
   return NGHTTP3_ERR_WOULDBLOCK;
 }
@@ -470,6 +531,7 @@ static int setup(Q *q, const uint8_t *a, size_t n, const uint8_t *b, size_t m) {
       return -1;
     }
     memcpy(q->host, a, n);
+    q->host[n] = '\0';
     if (L gnutls_server_name_set(q->tls, GNUTLS_NAME_DNS, a, n)) {
       return -1;
     }
@@ -485,11 +547,12 @@ static int setup(Q *q, const uint8_t *a, size_t n, const uint8_t *b, size_t m) {
       L gnutls_alpn_set_protocols(q->tls, &alpn, 1, GNUTLS_ALPN_MANDATORY)) {
     return -1;
   }
-  nghttp3_callbacks cb = {.recv_header = header,
-                          .recv_trailer = header,
+  nghttp3_callbacks cb = {.acked_stream_data = acknowledged,
                           .recv_data = data,
+                          .deferred_consume = deferred_consume,
+                          .recv_header = header,
                           .end_stream = end,
-                          .acked_stream_data = acknowledged};
+                          .recv_trailer = header};
   nghttp3_settings settings;
   L nghttp3_settings_default(&settings);
   settings.max_field_section_size = 65536;
@@ -671,7 +734,9 @@ int64_t keel_rt_quic_drain_datagram(Q *q, uint8_t *out, size_t cap,
                 L nghttp3_conn_add_write_offset(q->http, id, (size_t)sent))) {
     return fail(q);
   }
-  L ngtcp2_conn_update_pkt_tx_time(q->transport, now);
+  if (n > 0) {
+    L ngtcp2_conn_update_pkt_tx_time(q->transport, now);
+  }
   return n;
 #else
   return KEEL_QUIC_UNAVAILABLE;
@@ -743,16 +808,16 @@ int32_t keel_rt_quic_submit_headers(Q *q, int64_t id, const uint8_t *p,
   size_t count = 0;
   const uint8_t *stop = p + n;
   while (p < stop) {
-    const uint8_t *k = memchr(p, 0, stop - p);
-    if (!k || k == p || count == 128) {
+    const uint8_t *k = memchr(p, 0, (size_t)(stop - p));
+    if (!k || k == p || k + 1 >= stop || count == 128) {
       return KEEL_QUIC_INVALID;
     }
-    const uint8_t *v = memchr(k + 1, 0, stop - k - 1);
+    const uint8_t *v = memchr(k + 1, 0, (size_t)(stop - (k + 1)));
     if (!v) {
       return KEEL_QUIC_INVALID;
     }
-    fields[count++] = (nghttp3_nv){(uint8_t *)p, (uint8_t *)k + 1,
-                                   (size_t)(k - p), (size_t)(v - k - 1), 0};
+    fields[count++] = (nghttp3_nv){(uint8_t *)p, (uint8_t *)(k + 1),
+                                   (size_t)(k - p), (size_t)(v - (k + 1)), 0};
     p = v + 1;
   }
   nghttp3_data_reader reader = {provide};
@@ -776,15 +841,19 @@ int64_t keel_rt_quic_write_stream(Q *q, int64_t id, const uint8_t *p, size_t n,
   }
 #ifdef NATIVE_QUIC
   Request *r = request(q, id, 0);
-  if (!r || r->state != BODY || q->failed || q->closing ||
-      L nghttp3_conn_resume_stream(q->http, id))
+  if (!r || r->state != BODY || q->failed || q->closing) {
     return KEEL_QUIC_INVALID;
+  }
   chunk *c = append(q, &q->tx, id, fin, n);
   if (!c) {
     return KEEL_QUIC_LIMIT;
   }
   if (n) {
     memcpy(c->data, p, n);
+  }
+  if (L nghttp3_conn_resume_stream(q->http, id)) {
+    unlink_tx(q, c);
+    return KEEL_QUIC_INVALID;
   }
   if (fin)
     r->state = FINISHED;
@@ -798,6 +867,8 @@ int64_t keel_rt_quic_read_stream(Q *q, int64_t *id, int32_t *kind, uint8_t *out,
   if (!q || !id || !kind || !out || !cap) {
     return KEEL_QUIC_INVALID;
   }
+  *id = 0;
+  *kind = 0;
 #ifdef NATIVE_QUIC
   if (q->failed) {
     return KEEL_QUIC_INVALID;
