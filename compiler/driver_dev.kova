@@ -31,15 +31,10 @@ extern "C" fn keel_rt_host_environ() -> i64
 extern "C" fn keel_rt_host_unlink(path: String) -> i32
 extern "C" fn keel_os_cwd() -> String
 extern "C" fn kova_pal_host_spawn(path: String, cwd: String, argv: i64, envp: i64, mode: i32) -> i64
-@cfg(target_family: "unix")
-extern "C" fn kill(pid: i32, sig: i32) -> i32
-@cfg(target_family: "unix")
-extern "C" fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32
+extern "C" fn kova_pal_host_reaped(child: i64) -> bool
+extern "C" fn kova_pal_host_stop(child: i64, force: bool)
 
 const DEV_MAX_HASH_FILE_BYTES: i64 = 16777216
-const DEV_SIGTERM: i32 = 15
-const DEV_SIGKILL: i32 = 9
-const DEV_WNOHANG: i32 = 1
 
 pub fn driver_dev_usage() -> String {
     return "Usage: kova dev <entry.kova|project> [options] [-- <args...>]\n\n" +
@@ -489,38 +484,8 @@ fn dev_run_hotpatch(output_bin: String, obj_path: String, socket: String, cycle:
     }
 }
 
-// kova_pal_host_spawn returns an owned process HANDLE on Windows.
-@cfg(target_os: "windows")
-extern "C" fn WaitForSingleObject(handle: i64, timeout_ms: u32) -> u32
-@cfg(target_os: "windows")
-extern "C" fn TerminateProcess(handle: i64, status: u32) -> i32
-
-@cfg(target_os: "windows")
 fn dev_child_reaped(child: i64) -> bool {
-    if child <= 0 { return true }
-    if unsafe { WaitForSingleObject(child, 0) } == 258 { return false }
-    let _ = unsafe { CloseHandle(child) }
-    return true
-}
-
-@cfg(target_os: "windows")
-fn dev_stop_child(child: i64) {
-    if dev_child_reaped(child) { return }
-    if unsafe { TerminateProcess(child, 1) } != 0 {
-        let _ = unsafe { WaitForSingleObject(child, 5000) }
-    }
-    let _ = unsafe { CloseHandle(child) }
-}
-
-@cfg(target_family: "unix")
-fn dev_child_reaped(pid: i64) -> bool {
-    if pid <= 0 { return true }
-    let mut st_buf = DomainBytes.try_with_capacity(8) catch { return false }
-    defer st_buf.drop()
-    st_buf.set_len(8)
-    let st_ptr = unsafe { builtin.ptr_cast[*mut i32](st_buf.as_mut_ptr()) }
-    let rc = unsafe { waitpid(builtin.lossy_to[i32](pid), st_ptr, DEV_WNOHANG) }
-    return rc != 0
+    return child <= 0 || unsafe { kova_pal_host_reaped(child) }
 }
 
 fn dev_wait_child_grace(pid: i64, grace_ms: i64) -> bool {
@@ -534,19 +499,11 @@ fn dev_wait_child_grace(pid: i64, grace_ms: i64) -> bool {
     return false
 }
 
-@cfg(target_family: "unix")
-fn dev_stop_child(pid: i64) {
-    if pid <= 0 { return }
-    if dev_child_reaped(pid) { return }
-    let pid32 = builtin.lossy_to[i32](pid)
-    let _ = unsafe { kill(pid32, DEV_SIGTERM) }
-    if dev_wait_child_grace(pid, 500) { return }
-    let _ = unsafe { kill(pid32, DEV_SIGKILL) }
-    let mut st_buf = DomainBytes.try_with_capacity(8) catch { return }
-    defer st_buf.drop()
-    st_buf.set_len(8)
-    let st_ptr = unsafe { builtin.ptr_cast[*mut i32](st_buf.as_mut_ptr()) }
-    let _ = unsafe { waitpid(pid32, st_ptr, 0) }
+fn dev_stop_child(child: i64) {
+    if dev_child_reaped(child) { return }
+    unsafe { kova_pal_host_stop(child, false) }
+    if dev_wait_child_grace(child, 500) { return }
+    unsafe { kova_pal_host_stop(child, true) }
 }
 
 fn dev_spawn_child(bin_path: String, cwd: String, program_args: DomainVec[String]) -> i64 {
