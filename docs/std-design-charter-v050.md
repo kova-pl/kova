@@ -9,23 +9,26 @@ Target APIs below are migration requirements, not claims of B0 availability.
 
 [The manifest](../contracts/std_core_manifest.json) tracks the live tree.
 Its schema-1 tier and target_repo describe older extraction plans. Project
-the 55 package keys (the inventory count is historical) through the moves
+the 56 package keys through the moves
 below before comparing the freeze. Internal visibility always takes precedence.
 
 | Tier | Count | Cutover imports |
 | --- | ---: | --- |
 | TIER1_FREEZE | 24 | std.bytes, std.collections, std.encoding, std.err, std.ffi, std.fmt, std.fs, std.hash, std.io, std.iter, std.json, std.math, std.mem, std.net, std.os, std.path, std.process, std.rand, std.regex, std.sync, std.task, std.text, std.time, std.url |
 | STD_EXPERIMENTAL | 13 | std.alloc, std.cli, std.compress, std.crypto, std.http, std.meta, std.obs, std.signal, std.testing, std.tls, std.unicode, std.uuid, std.validate |
-| MOVE_TO_X | 14 | x.archive, x.cache, x.config, x.csv, x.decimal, x.diag, x.dotenv, x.resilience, x.schema, x.semver, x.toml, x.ui, x.validate, x.yaml |
+| MOVE_TO_X | 15 | x.archive, x.cache, x.config, x.config_core, x.csv, x.decimal, x.diag, x.dotenv, x.resilience, x.schema, x.semver, x.toml, x.ui, x.validate, x.yaml |
 | INTERNAL_ONLY | 4 | std.sys, std.contracts, std.internal, std.recipes |
 
 - Core public contracts stay compatible through 0.5.x. Isolate unstable
   items such as advanced memory managers and reactors with item-level
   `@experimental`. Package-level `@experimental` marks the second tier.
   Surface W0113 on import and show the opt-in and reason in discovery.
-- Ship all 13 extensions in this repository for offline use. Keep x.config,
-  x.toml and x.yaml. Move the other ten from the matching std names, moving
-  cache and resilience together and routing progress incidents to std.obs.
+- Ship all 15 extensions in this repository for offline use. The dotenv,
+  TOML and YAML codecs share values and binding through `x.config_core`.
+  `x.config.layers` composes these codecs. They must not import `x.config`
+  or its submodules. This removes ADR-R08 SCC B. Only SCC A
+  (`std.sync` and `std.task`) remains exempt.
+- Move cache and resilience together and route progress incidents to std.obs.
 - DELETE_OR_MERGE removes four old names from discovery and distribution.
   Drop std.wasm and std.web, merge std.config into x.config and move
   std.extract's BitpackReader into experimental std.bytes.bitpack.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,19 @@ class StdCoreBoundaryTests(unittest.TestCase):
         kinds = {violation["kind"] for violation in report["violations"]}
         self.assertIn(kind, kinds, report["violations"])
 
+    def test_config_codecs_depend_on_core_only_for_config(self):
+        audit = runpy.run_path(str(SCRIPT))
+        packages = set(json.loads(MANIFEST.read_text())["packages"])
+        graph = audit["package_graph"](ROOT, packages)
+        codecs = {"x.dotenv", "x.toml", "x.yaml"}
+        config = {"x.config", "x.config_core"}
+        for codec in codecs:
+            self.assertEqual(graph[codec] & config, {"x.config_core"}, codec)
+        for component in audit["strongly_connected_components"](graph):
+            if (config | codecs).intersection(component):
+                self.assertEqual(len(component), 1, component)
+                self.assertNotIn(component[0], graph[component[0]])
+
     def test_live_repository_passes_with_json_schema(self):
         live = subprocess.run(
             [sys.executable, str(SCRIPT), "--json"],
@@ -75,7 +89,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertEqual(report["schema_version"], 1)
         self.assertIn(report["roots"]["runtime"], {"rt", "runtime"})
         self.assertIn(report["roots"]["compiler"], {"compiler", "stage1"})
-        self.assertEqual(report["inventory"]["top_level_packages"], 52)
+        self.assertEqual(report["inventory"]["top_level_packages"], 56)
         for scope in ("std", "x"):
             self.assertEqual(report["inventory"]["keel_files"][scope],
                              len(list((ROOT / scope).rglob("*.kova"))))
@@ -84,12 +98,11 @@ class StdCoreBoundaryTests(unittest.TestCase):
             report["checks"]["package_cycles"]["actual"],
             [
                 ["std.sync", "std.task"],
-                ["x.config", "x.dotenv", "x.toml", "x.yaml"],
             ],
         )
         self.assertEqual(report["checks"]["compiler_boundary"]["x_imports"], [])
         self.assertEqual(report["checks"]["runtime_boundary"]["imports"], [])
-        self.assertEqual(len(report["checks"]["internal_opaque"]["imports"]), 16)
+        self.assertEqual(len(report["checks"]["internal_opaque"]["imports"]), 17)
 
     def test_resource_failure_and_policy_contracts(self):
         self.write_manifest()

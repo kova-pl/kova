@@ -18,7 +18,10 @@ def table(heading):
 
 class CharterTests(unittest.TestCase):
     def test_manifest_cutover(self):
-        packages = json.loads((ROOT / "contracts/std_core_manifest.json").read_text())["packages"]
+        manifest = json.loads((ROOT / "contracts/std_core_manifest.json").read_text())
+        packages = manifest["packages"]
+        self.assertEqual(packages["x.config_core"]["tier"], "MOVE_TO_X")
+        self.assertEqual(manifest["known_scc_cycles"], [["std.sync", "std.task"]])
         internal = {name for name, row in packages.items() if row.get("visibility") == "internal"}
         self.assertEqual(internal, {"std.sys", "std.internal", "std.contracts", "std.recipes"})
         experimental = set()
@@ -33,7 +36,7 @@ class CharterTests(unittest.TestCase):
         rows = table("Tier")
         self.assertCountEqual([row[0] for row in rows], expected.keys())
         counts = {"TIER1_FREEZE": 24, "STD_EXPERIMENTAL": 13,
-                  "MOVE_TO_X": 14, "INTERNAL_ONLY": 4}
+                  "MOVE_TO_X": 15, "INTERNAL_ONLY": 4}
         for tier, count, names in rows:
             with self.subTest(tier=tier):
                 self.assertEqual(int(count), counts[tier])
