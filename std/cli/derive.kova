@@ -1,0 +1,344 @@
+//! Declarative CLI argument binding using Kova's typed compile-time annotation
+//! processor (`@annotation(targets: [.field]) pub struct arg`),
+//! `meta.fields(comptime T)`, `f.attr[arg]()`, and `meta.builder[T]()`,
+//! layered directly on top of `std.cli`'s `Command`, `Opt`, `Arg`, `Matches`,
+//! and `help` engine.
+
+package std.cli
+
+import std.meta
+import std.text.{to_lower}
+import types
+import spec
+import matches
+import env
+import parser
+import help
+
+@annotation(targets: [.field])
+pub struct arg {
+    pub short: Option[String] = None,
+    pub long: Option[String] = None,
+    pub env: Option[String] = None,
+    pub default: Option[String] = None,
+    pub help: String = "",
+    pub positional: bool = false,
+}
+
+const EMPTY_ARG: arg = arg {
+    short: None,
+    long: None,
+    env: None,
+    default: None,
+    help: "",
+    positional: false,
+}
+
+pub enum CliErr {
+    Help(String),
+    Parse(CommandError),
+}
+
+impl CliErr {
+    pub fn is_help(self) -> bool {
+        return match self {
+            CliErr.Help(_) => true,
+            CliErr.Parse(_) => false,
+        }
+    }
+
+    pub fn message(self) -> String {
+        return match self {
+            CliErr.Help(text) => text,
+            CliErr.Parse(err) => err.message,
+        }
+    }
+
+    pub fn render_pretty(self) -> String {
+        return match self {
+            CliErr.Help(text) => text,
+            CliErr.Parse(err) => err.render_pretty(),
+        }
+    }
+
+    pub fn exit_code(self) -> i64 {
+        return match self {
+            CliErr.Help(_) => 0,
+            CliErr.Parse(err) => err.exit_code(),
+        }
+    }
+}
+
+fn cli_kebab_name(name: String) -> String {
+    let n = name.len()
+    let mut needs_rewrite = false
+    let mut scan: i64 = 0
+    while scan < n {
+        let ch = builtin.to[i64](name[scan])
+        if ch == 95 || (ch >= 65 && ch <= 90) {
+            needs_rewrite = true
+            break
+        }
+        scan += 1
+    }
+    if !needs_rewrite { return name }
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < n {
+        let ch = builtin.to[i64](name[i])
+        if ch == 95 {
+            out = out + "-"
+        } else if ch >= 65 && ch <= 90 {
+            if i > 0 {
+                let prev = builtin.to[i64](name[i - 1])
+                if (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57) {
+                    out = out + "-"
+                }
+            }
+            out = out + to_lower(name[i..i + 1])
+        } else {
+            out = out + name[i..i + 1]
+        }
+        i += 1
+    }
+    return out
+}
+
+fn cli_int_range_check(value: i64, type_label: String, field_name: String) -> Result[void, CliErr] {
+    if type_label == "u16" && (value < 0 || value > 65535) {
+        return Err(CliErr.Parse(command_error(CommandErrKind.OutOfRange,
+            "value for '" + field_name + "' must be in 0..=65535", field_name)))
+    }
+    if type_label == "u32" && (value < 0 || value > 4294967295) {
+        return Err(CliErr.Parse(command_error(CommandErrKind.OutOfRange,
+            "value for '" + field_name + "' must be in 0..=4294967295", field_name)))
+    }
+    if type_label == "i32" && (value < -2147483648 || value > 2147483647) {
+        return Err(CliErr.Parse(command_error(CommandErrKind.OutOfRange,
+            "value for '" + field_name + "' must be in -2147483648..=2147483647", field_name)))
+    }
+    if type_label == "u8" && (value < 0 || value > 255) {
+        return Err(CliErr.Parse(command_error(CommandErrKind.OutOfRange,
+            "value for '" + field_name + "' must be in 0..=255", field_name)))
+    }
+    if type_label == "i16" && (value < -32768 || value > 32767) {
+        return Err(CliErr.Parse(command_error(CommandErrKind.OutOfRange,
+            "value for '" + field_name + "' must be in -32768..=32767", field_name)))
+    }
+    if type_label == "i8" && (value < -128 || value > 127) {
+        return Err(CliErr.Parse(command_error(CommandErrKind.OutOfRange,
+            "value for '" + field_name + "' must be in -128..=127", field_name)))
+    }
+    return Ok(void)
+}
+
+fn cli_parse_slice_with_env(cmd: Command, argv: []String, env_lookup: CliEnvLookup) -> Result[ParseResult, CommandError] {
+    cmd.spec.validate()?
+    return parse_level(CliScope { command: cmd.spec, inherited: [] }, argv, 0, env_lookup, cmd.spec)
+}
+
+pub fn cli_command_for[T]() -> Command {
+    let field_count = meta.field_count[T]()
+    let field_buf = if field_count == 0 { 0 } else { keel_typed_alloc_raw[CliFieldSpec](field_count) }
+    comptime for (idx, f) in meta.fields(comptime T) {
+        let __spec = f.attr[arg]() ?? EMPTY_ARG
+        let __long = match __spec.long {
+            Some(__l) => __l,
+            None => cli_kebab_name(f.name),
+        }
+        let __has_default = __spec.default != None || f.has_default
+        let __required = !f.is_optional && !f.is_bool && !__has_default
+        if __spec.positional {
+            let mut __a = if __required { Arg.required(__long) } else { Arg.optional(__long) }
+            if __spec.help != "" { __a = __a.help(__spec.help) }
+            match __spec.default {
+                Some(__d) => { __a = __a.default_val(__d) },
+                None => {},
+            }
+            unsafe { ptr_store[CliFieldSpec](field_buf, idx, __a.spec) }
+        } else {
+            let mut __opt = Opt.str(__long)
+            comptime if f.is_bool {
+                if __spec.default != None || __spec.env != None {
+                    __opt = Opt.bool_negatable(__long)
+                } else {
+                    __opt = Opt.flag(__long)
+                }
+            } else comptime if f.is_int || (f.is_optional && f.inner_is_int) {
+                __opt = Opt.int(__long)
+            } else comptime if f.is_float || (f.is_optional && f.inner_is_float) {
+                __opt = Opt.float(__long)
+            } else comptime if f.is_optional && f.inner_is_bool {
+                __opt = Opt.bool_negatable(__long)
+            }
+            match __spec.short {
+                Some(__s) => { __opt = __opt.short(__s) },
+                None => {},
+            }
+            if __spec.help != "" { __opt = __opt.help(__spec.help) }
+            match __spec.env {
+                Some(__e) => { __opt = __opt.env(__e) },
+                None => {},
+            }
+            match __spec.default {
+                Some(__d) => { __opt = __opt.default_val(__d) },
+                None => {},
+            }
+            if __required { __opt = __opt.required() }
+            unsafe { ptr_store[CliFieldSpec](field_buf, idx, __opt.spec) }
+        }
+    }
+    let fields: []CliFieldSpec = if field_count == 0 {
+        []
+    } else {
+        unsafe { ptr_load[[]CliFieldSpec](cli_slice_header(field_buf, field_count), 0) }
+    }
+    return Command.from_spec(CliCommandSpec.new(cli_kebab_name(meta.type_name[T]())).with_fields(fields))
+}
+
+pub fn help_for[T]() -> String {
+    return cli_command_for[T]().render_help()
+}
+
+fn decode_cli_matches[T](m: Matches) -> Result[T, CliErr] {
+    let mut __b = meta.builder[T]()
+    comptime for (idx, f) in meta.fields(comptime T) {
+        let __slot = m.slot(idx) ?? MatchSlot.empty(f.name, MatchKind.NamedOption)
+        comptime if f.is_bool {
+            comptime if f.has_default {
+                __b.set(f, __slot.bool_value() ?? f.default_value)
+            } else {
+                __b.set(f, __slot.bool_value() ?? false)
+            }
+        } else comptime if f.is_string {
+            comptime if f.has_default {
+                __b.set(f, __slot.raw() ?? f.default_value)
+            } else {
+                __b.set(f, __slot.raw() ?? "")
+            }
+        } else comptime if f.is_int {
+            let __val: f.Type = match __slot.i64_value() {
+                Some(__n) => {
+                    cli_int_range_check(__n, f.type_name, f.name)?
+                    builtin.lossy_to[f.Type](__n)
+                },
+                None => {
+                    match __slot.raw() {
+                        Some(__bad) => {
+                            return Err(CliErr.Parse(command_error(CommandErrKind.InvalidInt,
+                                "invalid integer '" + __bad + "' for '" + f.name + "'", f.name)))
+                        },
+                        None => {},
+                    }
+                    comptime if f.has_default {
+                        f.default_value
+                    } else {
+                        return Err(CliErr.Parse(command_error(CommandErrKind.MissingRequiredOpt,
+                            "missing required option '" + f.name + "'", f.name)))
+                    }
+                },
+            }
+            __b.set(f, __val)
+        } else comptime if f.is_float {
+            let __val: f.Type = match __slot.raw() {
+                Some(__s) => {
+                    let Some(__fv) = cli_parse_f64(__s) else {
+                        return Err(CliErr.Parse(command_error(CommandErrKind.InvalidFloat,
+                            "invalid float for '" + f.name + "'", f.name)))
+                    }
+                    builtin.lossy_to[f.Type](__fv)
+                },
+                None => {
+                    comptime if f.has_default {
+                        f.default_value
+                    } else {
+                        return Err(CliErr.Parse(command_error(CommandErrKind.MissingRequiredOpt,
+                            "missing required option '" + f.name + "'", f.name)))
+                    }
+                },
+            }
+            __b.set(f, __val)
+        } else comptime if f.is_optional {
+            comptime if f.inner_is_string {
+                __b.set(f, __slot.raw())
+            } else comptime if f.inner_is_bool {
+                __b.set(f, __slot.bool_value())
+            } else comptime if f.inner_is_int {
+                let __opt_int: f.Type = match __slot.i64_value() {
+                    Some(__n) => {
+                        cli_int_range_check(__n, f.inner_type_name, f.name)?
+                        Some(builtin.lossy_to[f.Element](__n))
+                    },
+                    None => None,
+                }
+                __b.set(f, __opt_int)
+            } else comptime if f.inner_is_float {
+                let __opt_flt: f.Type = match __slot.raw() {
+                    Some(__s) => {
+                        let Some(__fv) = cli_parse_f64(__s) else {
+                            return Err(CliErr.Parse(command_error(CommandErrKind.InvalidFloat,
+                                "invalid float for '" + f.name + "'", f.name)))
+                        }
+                        Some(builtin.lossy_to[f.Element](__fv))
+                    },
+                    None => None,
+                }
+                __b.set(f, __opt_flt)
+            } else {
+                meta.compile_error("`@derive(Args)` unsupported Option element type `" + f.inner_type_name + "` on field `" + f.name + "`")
+            }
+        } else {
+            meta.compile_error("`@derive(Args)` unsupported field type `" + f.type_name + "` on field `" + f.name + "`")
+        }
+    }
+    return Ok(__b.finish())
+}
+
+pub fn parse_args[T](argv: []String) -> Result[T, CliErr] {
+    let parsed = match cli_command_for[T]().parse_slice(argv) {
+        Ok(res) => res,
+        Err(err) => { return Err(CliErr.Parse(err)) },
+    }
+    return match parsed {
+        ParseResult.ExitText(text) => Err(CliErr.Help(text)),
+        ParseResult.Matched(m) => decode_cli_matches[T](m),
+    }
+}
+
+pub fn parse_args_with_env[T](argv: []String, env_lookup: CliEnvLookup) -> Result[T, CliErr] {
+    let parsed = match cli_parse_slice_with_env(cli_command_for[T](), argv, env_lookup) {
+        Ok(res) => res,
+        Err(err) => { return Err(CliErr.Parse(err)) },
+    }
+    return match parsed {
+        ParseResult.ExitText(text) => Err(CliErr.Help(text)),
+        ParseResult.Matched(m) => decode_cli_matches[T](m),
+    }
+}
+
+pub fn parse_argv_args[T]() -> Result[T, CliErr] {
+    let parsed = match cli_command_for[T]().parse_argv() {
+        Ok(res) => res,
+        Err(err) => { return Err(CliErr.Parse(err)) },
+    }
+    return match parsed {
+        ParseResult.ExitText(text) => Err(CliErr.Help(text)),
+        ParseResult.Matched(m) => decode_cli_matches[T](m),
+    }
+}
+
+/// Opt-in traits usable directly with `@derive(Args)` or `@derive(CliArgs)` via
+/// Kova's generic extensible trait derive (zero compiler hardcoding!).
+pub trait CliArgs {
+    fn help_text() -> String { return help_for[Self]() }
+    fn parse_from(argv: []String) -> Result[Self, CliErr] { return parse_args[Self](argv) }
+    fn parse_from_with_env(argv: []String, env_lookup: CliEnvLookup) -> Result[Self, CliErr] { return parse_args_with_env[Self](argv, env_lookup) }
+    fn parse() -> Result[Self, CliErr] { return parse_argv_args[Self]() }
+}
+
+pub trait Args {
+    fn help_text() -> String { return help_for[Self]() }
+    fn parse_from(argv: []String) -> Result[Self, CliErr] { return parse_args[Self](argv) }
+    fn parse_from_with_env(argv: []String, env_lookup: CliEnvLookup) -> Result[Self, CliErr] { return parse_args_with_env[Self](argv, env_lookup) }
+    fn parse() -> Result[Self, CliErr] { return parse_argv_args[Self]() }
+}
