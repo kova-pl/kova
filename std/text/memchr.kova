@@ -1,0 +1,193 @@
+//! Word-at-a-time byte search primitives with no C ABI dependency.
+//!
+//! Each 64-bit load inspects eight bytes. A zero-byte marker identifies a
+//! candidate word; the eight bytes are then confirmed one at a time, so the
+//! marker never changes the result, only when the confirmation runs.
+
+package std.text
+
+const BYTE_ONES: u64 = 72340172838076673
+const BYTE_HIGHS: u64 = 9259542123273814144
+const BYTE_LOWS: u64 = 72340172838076671
+
+fn repeated_byte(byte: u8) -> u64 {
+    let value = builtin.to[u64](byte)
+    return value.wrapping_mul(72340172838076673)
+}
+
+fn marker_for(needle: u8, word: u64) -> u64 {
+    let diff = word ^ repeated_byte(needle)
+    let lows = diff & BYTE_LOWS
+    return ~((lows + BYTE_LOWS) | diff) & BYTE_HIGHS
+}
+
+fn mchr_byte(address: i64, index: i64) -> u8 {
+    return unsafe { ptr_load[u8](address, index) }
+}
+
+fn mchr_word(address: i64, index: i64) -> u64 {
+    return unsafe { ptr_load[u64](address, index / 8) }
+}
+
+fn find_byte_from(needle: u8, address: i64, size: i64, start: i64) -> Option[i64] {
+    let mut i = if start < 0 { 0 } else { start }
+    while i + 8 <= size {
+        if marker_for(needle, mchr_word(address, i)) != 0 {
+            let mut j = 0
+            while j < 8 {
+                if mchr_byte(address, i + j) == needle { return Some(i + j) }
+                j += 1
+            }
+        }
+        i += 8
+    }
+    while i < size {
+        if mchr_byte(address, i) == needle { return Some(i) }
+        i += 1
+    }
+    return None
+}
+
+fn find_two_from(first: u8, second: u8, address: i64, size: i64, start: i64) -> Option[i64] {
+    let mut i = if start < 0 { 0 } else { start }
+    while i + 8 <= size {
+        let word = mchr_word(address, i)
+        if marker_for(first, word) | marker_for(second, word) != 0 {
+            let mut j = 0
+            while j < 8 {
+                let byte = mchr_byte(address, i + j)
+                if byte == first || byte == second { return Some(i + j) }
+                j += 1
+            }
+        }
+        i += 8
+    }
+    while i < size {
+        let byte = mchr_byte(address, i)
+        if byte == first || byte == second { return Some(i) }
+        i += 1
+    }
+    return None
+}
+
+fn find_three_from(first: u8, second: u8, third: u8, address: i64, size: i64, start: i64) -> Option[i64] {
+    let mut i = if start < 0 { 0 } else { start }
+    while i + 8 <= size {
+        let word = mchr_word(address, i)
+        if marker_for(first, word) | marker_for(second, word) | marker_for(third, word) != 0 {
+            let mut j = 0
+            while j < 8 {
+                let byte = mchr_byte(address, i + j)
+                if byte == first || byte == second || byte == third { return Some(i + j) }
+                j += 1
+            }
+        }
+        i += 8
+    }
+    while i < size {
+        let byte = mchr_byte(address, i)
+        if byte == first || byte == second || byte == third { return Some(i) }
+        i += 1
+    }
+    return None
+}
+
+fn slice_address(haystack: []u8) -> i64 {
+    return builtin.lossy_to[i64](builtin.addr(haystack.as_ptr()))
+}
+
+@no_alloc
+@no_suspend
+pub fn memchr(needle: u8, haystack: []u8) -> Option[i64] {
+    return find_byte_from(needle, slice_address(haystack), haystack.len(), 0)
+}
+
+@no_alloc
+@no_suspend
+pub fn memchr2(first: u8, second: u8, haystack: []u8) -> Option[i64] {
+    return find_two_from(first, second, slice_address(haystack), haystack.len(), 0)
+}
+
+@no_alloc
+@no_suspend
+pub fn memchr3(first: u8, second: u8, third: u8, haystack: []u8) -> Option[i64] {
+    return find_three_from(first, second, third, slice_address(haystack), haystack.len(), 0)
+}
+
+@no_alloc
+@no_suspend
+pub fn memrchr(needle: u8, haystack: []u8) -> Option[i64] {
+    let size = haystack.len()
+    let address = slice_address(haystack)
+    let tail_start = size - size % 8
+    let tail_end = size - 1
+    let mut i = tail_end
+    while i >= tail_start && i >= 0 {
+        if mchr_byte(address, i) == needle { return Some(i) }
+        i -= 1
+    }
+    i = tail_start
+    while i > 0 {
+        i -= 8
+        if marker_for(needle, mchr_word(address, i)) != 0 {
+            let mut j = 7
+            while j >= 0 {
+                if mchr_byte(address, i + j) == needle { return Some(i + j) }
+                j -= 1
+            }
+        }
+    }
+    return None
+}
+
+@no_suspend
+pub fn memmem(needle: []u8, haystack: []u8) -> Option[i64] {
+    let needle_size = needle.len()
+    let haystack_size = haystack.len()
+    if needle_size == 0 { return Some(0) }
+    if needle_size > haystack_size { return None }
+    let needle_address = slice_address(needle)
+    let haystack_address = slice_address(haystack)
+    if needle_size == 1 { return find_byte_from(mchr_byte(needle_address, 0), haystack_address, haystack_size, 0) }
+    let last_start = haystack_size - needle_size
+    let first = mchr_byte(needle_address, 0)
+    let last = mchr_byte(needle_address, needle_size - 1)
+    let mut start = 0
+    while start <= last_start {
+        let Some(candidate) = find_byte_from(first, haystack_address, haystack_size, start) else { return None }
+        if candidate > last_start { return None }
+        if mchr_byte(haystack_address, candidate + needle_size - 1) == last {
+            let mut offset = 1
+            while offset < needle_size - 1 && mchr_byte(haystack_address, candidate + offset) == mchr_byte(needle_address, offset) {
+                offset += 1
+            }
+            if offset == needle_size - 1 { return Some(candidate) }
+        }
+        start = candidate + 1
+    }
+    return None
+}
+
+@no_suspend
+pub fn memchr_count(needle: u8, haystack: []u8) -> i64 {
+    let size = haystack.len()
+    let address = slice_address(haystack)
+    let mut count = 0
+    let mut i = 0
+    while i + 8 <= size {
+        let word = mchr_word(address, i)
+        if marker_for(needle, word) != 0 {
+            let mut j = 0
+            while j < 8 {
+                if mchr_byte(address, i + j) == needle { count += 1 }
+                j += 1
+            }
+        }
+        i += 8
+    }
+    while i < size {
+        if mchr_byte(address, i) == needle { count += 1 }
+        i += 1
+    }
+    return count
+}
