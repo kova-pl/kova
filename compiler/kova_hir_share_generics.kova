@@ -376,7 +376,11 @@ fn sg_encode_expr(hir: TypedHir, ectx: SgEncCtx, expr_id: ExprId, buf: DomainByt
     if e.kind == HIR_EXPR_CLOSURE || e.kind == HIR_EXPR_FIELD_PROJ || e.kind == HIR_EXPR_FIELD_COMPOSE ||
        e.kind == HIR_EXPR_FIELD_OP || e.kind == HIR_EXPR_GLOBAL || e.kind == HIR_EXPR_SELECT ||
        e.kind == HIR_EXPR_MATCH || e.kind == HIR_EXPR_TEMPLATE ||
-       (e.kind == HIR_EXPR_TRY && e.data1 != HIR_NONE) {
+       (e.kind == HIR_EXPR_TRY && e.data1 != HIR_NONE) ||
+       (e.kind == HIR_EXPR_IF && e.data3 != HIR_NONE) ||
+       (e.kind == HIR_EXPR_WITH && e.data1 != 0) ||
+       (e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0) ||
+       (e.kind == HIR_EXPR_ENUM_CTOR && hir.pool.type_row(e.type_id).kind == HIR_TY_ENUM) {
         return Err("sg: unsupported expr kind")
     }
     sg_put_u8(buf, 1)?
@@ -404,6 +408,11 @@ fn sg_encode_expr(hir: TypedHir, ectx: SgEncCtx, expr_id: ExprId, buf: DomainByt
     } else if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH || e.kind == HIR_EXPR_INDEX {
         sg_encode_expr(hir, ectx, e.data0, buf)?
         sg_encode_expr(hir, ectx, e.data1, buf)?
+        if e.kind == HIR_EXPR_CATCH {
+            sg_put_u32(buf, sg_rel_local(ectx, e.data2)?)?
+        } else if e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            sg_encode_expr(hir, ectx, e.data2, buf)?
+        }
     } else if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_NEW {
         sg_encode_expr(hir, ectx, e.data0, buf)?
     } else if e.kind == HIR_EXPR_CAST {
@@ -486,6 +495,10 @@ fn sg_encode_expr(hir: TypedHir, ectx: SgEncCtx, expr_id: ExprId, buf: DomainByt
 
 fn sg_encode_stmt(hir: TypedHir, ectx: SgEncCtx, stmt_id: StmtId, buf: DomainBytes) -> Result[void, String] {
     let s = hir.stmts.index_get(hir_i64(stmt_id))
+    if (s.kind == HIR_STMT_LET && s.data3 != HIR_NONE) ||
+       (s.kind == HIR_STMT_WHILE && s.data2 != HIR_NONE) {
+        return Err("sg: pattern control flow requires the upstream HIR")
+    }
     sg_put_u16(buf, s.kind)?
     sg_put_u16(buf, s.flags)?
     sg_put_str(buf, hir.pool.canonical_type_key(s.type_id))?
@@ -812,10 +825,17 @@ fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
         let (e0, rl) = sg_decode_expr(hir, ctx, dctx, r)?
         let (e1, rr) = sg_decode_expr(hir, ctx, dctx, rl)?; r = rr
         d0 = e0; d1 = e1
+        if ekind == HIR_EXPR_CATCH {
+            let (rel, rn) = sg_read_u32(r)?; r = rn
+            d2 = sg_abs_local(dctx, rel)
+        } else if ekind == HIR_EXPR_INDEX && (eflags & HIR_EFLAG_SUBSLICE) != 0 {
+            let (end_expr, rn) = sg_decode_expr(hir, ctx, dctx, r)?; r = rn
+            d2 = end_expr
+        }
     } else if ekind == HIR_EXPR_TRY || ekind == HIR_EXPR_NEW {
         let (e0, rl) = sg_decode_expr(hir, ctx, dctx, r)?; r = rl
         d0 = e0
-        if ekind == HIR_EXPR_TRY { d1 = HIR_NONE }
+        if ekind == HIR_EXPR_TRY { d1 = HIR_NONE; d2 = HIR_NONE; d3 = HIR_NONE }
     } else if ekind == HIR_EXPR_CAST {
         let (e0, rl) = sg_decode_expr(hir, ctx, dctx, r)?
         let (ckey, rr) = sg_read_str(rl)?; r = rr
@@ -849,7 +869,7 @@ fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
         let (ce, rc) = sg_decode_expr(hir, ctx, dctx, r)?
         let (tb, rt) = sg_decode_block(hir, ctx, dctx, rc)?
         let (has_el, rel) = sg_read_u8(rt)?; r = rel
-        d0 = ce; d1 = tb; d2 = HIR_NONE
+        d0 = ce; d1 = tb; d2 = HIR_NONE; d3 = HIR_NONE
         if has_el != 0 {
             let (ee, ree) = sg_decode_expr(hir, ctx, dctx, r)?; r = ree
             d2 = ee
@@ -959,7 +979,7 @@ fn sg_decode_stmt(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
         let (pid, rp) = sg_decode_pat(hir, ctx, dctx, r)?
         let (ie, ri) = sg_decode_expr(hir, ctx, dctx, rp)?
         let (rel, rl) = sg_read_u32(ri)?; r = rl
-        d0 = pid; d1 = ie; d2 = sg_abs_local(dctx, rel)
+        d0 = pid; d1 = ie; d2 = sg_abs_local(dctx, rel); d3 = HIR_NONE
     } else if skind == HIR_STMT_ASSIGN {
         let (op, ro) = sg_read_u32(r)?
         let (lhs, rl) = sg_decode_expr(hir, ctx, dctx, ro)?
@@ -978,7 +998,7 @@ fn sg_decode_stmt(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: 
     } else if skind == HIR_STMT_WHILE {
         let (ce, rc) = sg_decode_expr(hir, ctx, dctx, r)?
         let (bd, rb) = sg_decode_block(hir, ctx, dctx, rc)?; r = rb
-        d0 = ce; d1 = bd
+        d0 = ce; d1 = bd; d2 = HIR_NONE
     } else if skind == HIR_STMT_FOR {
         let (se, rs) = sg_decode_expr(hir, ctx, dctx, r)?
         let (bd, rb) = sg_decode_block(hir, ctx, dctx, rs)?
