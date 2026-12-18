@@ -63,6 +63,11 @@ class DirectArm64Dwarf(unittest.TestCase):
 
     def test_debug_map(self):
         self.build()
+        # The driver can capture successful linker diagnostics. Link the
+        # retained object independently so even a single ld warning fails.
+        runtime = self.env.get("KEEL_RT_DYLIB") or Path(self.env["KEEL_RT_LIB"]).with_suffix(".dylib")
+        self.command("clang", "-arch", "arm64", self.obj, runtime, "-Wl,-fatal_warnings",
+                     "-o", self.root / "relinked")
         dump = llvm_tool("llvm-dwarfdump")
         dsym = self.root / "frame.dSYM"
         self.assertNotRegex(self.command("dsymutil", self.exe, "-o", dsym), r"(?i)warning:")
