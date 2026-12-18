@@ -131,7 +131,7 @@ impl[T] Vec[T] {
 
     // Only move the initialized prefix after the new allocation succeeds.
     @no_suspend
-    fn grow_to(mut self, next: i64) -> bool {
+    fn reallocate_to(mut self, next: i64) -> bool {
         let stride = contiguous_stride[T]()
         let alignment = contiguous_align[T]()
         let manager = buffer_manager(self.data, self.tagged)
@@ -148,7 +148,7 @@ impl[T] Vec[T] {
     @no_suspend
     fn reserve_total_plain(mut self, capacity: i64) -> Result[void, CollectionErrorKind] {
         let next = self.next_growth_capacity(capacity) catch kind { return Err(kind) }
-        if next != 0 && !self.grow_to(next) { return Err(CollectionErrorKind.AllocationFailed) }
+        if next != 0 && !self.reallocate_to(next) { return Err(CollectionErrorKind.AllocationFailed) }
         return Ok(void)
     }
 
@@ -166,7 +166,7 @@ impl[T] Vec[T] {
             return Err(CollectionErrorKind.BudgetExceeded)
         }
         let started = observer.begin()
-        if !self.grow_to(next) {
+        if !self.reallocate_to(next) {
             observer.reject(CollectionResourceOp.AllocationRejected)
             return Err(CollectionErrorKind.AllocationFailed)
         }
@@ -411,17 +411,21 @@ impl[T] Vec[T] {
     /// whose capacity matches `len()`, releasing the oversized backing buffer
     /// (pop/remove/clear never shrink implicitly).
     pub fn shrink_to_fit(move self) -> Vec[T] {
-        let count = self.len()
-        if self.capacity() <= count {
-            return self
+        let mut owner = move self
+        let count = owner.len()
+        if owner.capacity() <= count {
+            return move owner
         }
-        let mut compact = Vec[T].with_capacity(count)
-        let mut index = 0
-        while index < count {
-            compact.push(self.read(index))
-            index += 1
+        if count == 0 {
+            let alignment = contiguous_align[T]()
+            let manager = buffer_manager(owner.data, owner.tagged)
+            buffer_free(owner.data, owner.tagged, alignment)
+            owner.data = manager
+            owner.tagged = owner.tagged & CUSTOM_MEM_BIT
+            return move owner
         }
-        return compact
+        assert_msg(owner.reallocate_to(count), "Vec capacity allocation failed")
+        return move owner
     }
 
     pub fn shrink_to_fit_observed(move self, observer: CollectionObserver) -> Vec[T] {
