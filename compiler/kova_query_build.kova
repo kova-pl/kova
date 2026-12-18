@@ -47,6 +47,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_NONE,
     cbpir_read_func, cbpir_read_section_dir, cbpir_validate_blob,
 }
+import stage1.storage.text.{domain_split}
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
@@ -1187,7 +1188,8 @@ fn qbuild_merge_relocatable_obj(objects: DomainVec[String], output: String, targ
     let is_wasm = str_starts_with(target_triple, "wasm")
     let args = DomainVec[String].with_capacity(objects.len() + 8)
     defer args.destroy()
-    if is_wasm { args.push("wasm-ld") }
+    let win_wasm = is_wasm && host_os() == "windows"
+    if is_wasm && !win_wasm { args.push("wasm-ld") }
     args.push("-r")
     if str_starts_with(target_triple, "wasm64") {
         args.push("-mwasm64")
@@ -1207,7 +1209,19 @@ fn qbuild_merge_relocatable_obj(objects: DomainVec[String], output: String, targ
     }
     let env = DomainVec[HpsEnvironment].new()
     defer env.drop()
-    let ld_prog = if is_wasm { "/usr/bin/env" } else if is_mac { "/usr/bin/ld" } else { "ld" }
+    let mut ld_prog = if is_wasm { "/usr/bin/env" } else if is_mac { "/usr/bin/ld" } else { "ld" }
+    if win_wasm {
+        // hps_run takes an executable path. Windows has no /usr/bin/env.
+        let dirs = domain_split(unsafe { keel_env_get("PATH") }, ";")
+        defer dirs.drop()
+        ld_prog = ""
+        for dir in dirs {
+            if dir == "" { continue }
+            let candidate = host_path_join(dir, "wasm-ld.exe")
+            if scan_file_exists(candidate) { ld_prog = candidate; break }
+        }
+        if ld_prog == "" { return Err("wasm-ld.exe not found on PATH") }
+    }
     let status = hps_run(ld_prog, "", args, env)
     if status != 0 {
         return Err(ld_prog + " -r failed for " + output + " (status " + i64_text(status) + ")")
