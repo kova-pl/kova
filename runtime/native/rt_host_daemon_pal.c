@@ -186,7 +186,7 @@ void kd_flush(void) { fflush(NULL); }
 
 // Child fd 3 is a readiness channel for serve, or a duplex worker channel.
 // Use spawn file actions so the coordinator never redirects its own stdio.
-int64_t kd_spawn_worker(const char *path, uintptr_t argv, uintptr_t env, int *fds) {
+static int64_t spawn_group(const char *path, uintptr_t argv, uintptr_t env, int *fds, int streaming) {
     int pair[3][2] = {{-1,-1},{-1,-1},{-1,-1}};
     int n = fds ? 3 : 1;
     pid_t pid = -1;
@@ -198,18 +198,40 @@ int64_t kd_spawn_worker(const char *path, uintptr_t argv, uintptr_t env, int *fd
     sigemptyset(&defaults);
     sigaddset(&defaults, SIGINT);
     sigaddset(&defaults, SIGTERM);
+    if (streaming) sigaddset(&defaults, SIGPIPE);
     if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF) ||
         posix_spawnattr_setsigdefault(&attr, &defaults) ||
         posix_spawnattr_setpgroup(&attr, 0)) goto done;
     for (int i = 0; i < n; ++i) {
+#ifdef __linux__
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair[i])) goto done;
+#else
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair[i])) goto done;
-        for (int j = 0; j < 2; ++j)
-            if (fcntl(pair[i][j], F_SETFD, FD_CLOEXEC)) goto done;
+#endif
+        // File actions must not clobber a later source when stdio was closed.
+        for (int j = 0; j < 2; ++j) {
+            int fd = pair[i][j];
+            if (fd <= 3) {
+                int high = fcntl(fd, F_DUPFD_CLOEXEC, 4);
+                if (high < 0) goto done;
+                close(fd);
+                pair[i][j] = high;
+            } else if (fcntl(fd, F_SETFD, FD_CLOEXEC)) goto done;
+        }
+        if (streaming) {
+#ifdef SO_NOSIGPIPE
+            int enabled = 1;
+            if (setsockopt(pair[i][0], SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof enabled)) goto done;
+#endif
+            if (shutdown(pair[i][0], i ? SHUT_WR : SHUT_RD)) goto done;
+        }
         if (fcntl(pair[i][0], F_SETFL, O_NONBLOCK) ||
-            posix_spawn_file_actions_adddup2(&actions, pair[i][1], i ? i : 3)) goto done;
+            posix_spawn_file_actions_adddup2(&actions, pair[i][1], streaming || i ? i : 3)) goto done;
     }
-    for (int i = 0; i < (fds ? 1 : 3); ++i)
-        if (posix_spawn_file_actions_addopen(&actions, i, "/dev/null", O_RDWR, 0)) goto done;
+    if (!streaming) {
+        for (int i = 0; i < (fds ? 1 : 3); ++i)
+            if (posix_spawn_file_actions_addopen(&actions, i, "/dev/null", O_RDWR, 0)) goto done;
+    }
     if (posix_spawn(&pid, path, &actions, &attr, (char **)argv, (char **)env)) {
         pid = -1;
         goto done;
@@ -238,7 +260,48 @@ cleanup:
             if (pair[i][j] >= 0) close(pair[i][j]);
     return pid;
 }
+
+int64_t kd_spawn_worker(const char *path, uintptr_t argv, uintptr_t env, int *fds) {
+    return spawn_group(path, argv, env, fds, 0);
+}
+
+// The packed arguments are owned by the caller until posix_spawn returns.
+int64_t kova_pal_child_spawn(char *args, size_t size, size_t argc, int *fds) {
+    if (!argc || argc > size || args[size - 1] || argc >= SIZE_MAX / sizeof(char *)) return -1;
+    char **argv = calloc(argc + 1, sizeof *argv);
+    if (!argv) return -1;
+    size_t pos = 0;
+    for (size_t i = 0; i < argc; ++i) {
+        if (pos >= size) { free(argv); return -1; }
+        argv[i] = args + pos;
+        pos += strlen(argv[i]) + 1;
+    }
+    extern char **environ;
+    int64_t pid = spawn_group(argv[0], (uintptr_t)argv, (uintptr_t)environ, fds, 1);
+    free(argv);
+    return pid;
+}
+
+int kova_pal_child_signal(int64_t pid, int group) {
+    if (pid <= 1) return -1;
+    return kill(group ? -(pid_t)pid : (pid_t)pid, SIGKILL);
+}
+
+// -2 running, -1 error, otherwise shell-compatible exit status.
+int kova_pal_child_status(int64_t pid, int block) {
+    if (pid <= 1) return -1;
+    int status;
+    pid_t rc;
+    do { rc = waitpid((pid_t)pid, &status, block ? 0 : WNOHANG); }
+    while (rc < 0 && errno == EINTR);
+    if (!rc) return -2;
+    if (rc < 0) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
 #else
+int64_t kova_pal_child_spawn(char *a, size_t n, size_t c, int *f) { return -3; }
+int kova_pal_child_signal(int64_t p, int g) { return -3; }
+int kova_pal_child_status(int64_t p, int b) { return -3; }
 int kova_pal_host_posix(void) { return -3; }
 int kova_pal_unix_bind(const char *p, int64_t n) { return -3; }
 int64_t kd_chunk(int fd, void *buf, int64_t size) { return -1; }
