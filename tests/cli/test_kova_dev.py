@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import statistics
 import struct
@@ -143,6 +144,68 @@ class KovaDevTests(unittest.TestCase):
         path = self.root / name
         self._sockets.append(path)
         return path
+
+    def test_local_dependency_event_and_daemon_reconnect(self):
+        env = _clean_env(self.cache)
+        app, lib = self.root / "app", self.root / "libfoo"
+        for root in (app, lib):
+            (root / "src").mkdir(parents=True)
+        (app / "mod.kova").write_text(
+            'Mod { name: "app", deps: { libfoo: { path: "../libfoo" } } }\n'
+        )
+        (lib / "mod.kova").write_text('Mod { name: "libfoo" }\n')
+        (app / "src/main.kova").write_text(
+            "package app\nimport libfoo.{value}\nfn main() -> i64 { return value() }\n"
+        )
+        helper = lib / "src/libfoo.kova"
+
+        def edit(n):
+            helper.write_text(f"package libfoo\npub fn value() -> i64 {{ return {n} }}\n")
+
+        def status():
+            return json.loads(subprocess.check_output([KOVA, "daemon", "status", "--json"], env=env, timeout=5))
+
+        edit(1)
+        # The query builder resolves imports from src. Keep the watched file in the sibling dependency.
+        (app / "src/libfoo.kova").symlink_to(helper)
+        proc = subprocess.Popen([KOVA, "dev", app, "--cycles", "3", "--restart", "--json"],
+                                cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, bufsize=1)
+        events = []
+        try:
+            def event(name):
+                item = _read_ndjson_until(proc, lambda e: e["event"] in (name, "error"), events)
+                self.assertEqual(item["event"], name, item)
+                return item
+
+            event("restart")
+            original = status()
+            self.assertEqual(original["watch_roots"], 2)
+            start = time.monotonic_ns()
+            edit(2)
+            change = event("change")
+            elapsed = (time.monotonic_ns() - start) / 1e6
+            self.assertIn("libfoo", str(change))
+            event("restart")
+            os.kill(original["pid"], signal.SIGKILL)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                info = status()
+                if info.get("pid") != original["pid"] and info.get("sessions"):
+                    break
+            else:
+                self.fail("dev did not reattach")
+            edit(3)
+            self.assertIn("libfoo", str(event("change")))
+            event("restart")
+            rc, stderr = _drain_ndjson(proc, events)
+            self.assertEqual(rc, 0, stderr)
+            print(f"path dependency edit to change={elapsed:.2f}ms, reconnect={original['pid']}->{info['pid']}")
+            self.assertLess(elapsed, 50)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.communicate(timeout=10)
 
     def test_rejects_no_daemon(self):
         res = subprocess.run([KOVA, "dev", "--once", "--no-daemon"], cwd=self.root,
