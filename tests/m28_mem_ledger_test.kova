@@ -1,6 +1,6 @@
 //! Conformance, hierarchy, reclaim-hook, wholesale-quota, task-context inheritance,
 //! and zero-leak audit tests for `std.mem.ledger` (`MemLedger` + `LedgerQuota`)
-//! across `ScopeArena`, `PinnedBuffer`, `ObjectPool`, and `PagePool`.
+//! across `ScopeArena`, `PinnedBuffer`, `ObjectPool`, `PagePool`, and `IoBufferPool`.
 
 package m28_mem_ledger_test
 
@@ -8,6 +8,7 @@ import rt.atomic.{atomic_fetch_add_u64}
 import std.bytes.bytesize.{ByteSize}
 import std.ffi.{out_i64}
 import std.io.{println}
+import std.io.io_buffer_pool.{IoBufferPool, IoPoolErr}
 import std.mem.audit.{audit_assert_zero_leaks, audit_reset, audit_set_enabled}
 import std.mem.ledger.{
     LEDGER_DEFAULT_QUANTUM_BYTES,
@@ -495,8 +496,27 @@ fn test_managers_and_task_scope_inheritance() -> Result[void, LedgerErr] {
             assert(false)
             return
         }
+        let after_ppool = q.used_bytes()
+        assert(after_ppool > after_opool)
+
+        // `IoBufferPool` automatic ledger binding, cached-slab retention & zero double-charge.
+        let iopool = IoBufferPool.new(4096, 2) catch {
+            assert(false)
+            return
+        }
+        let iobuf = iopool.acquire() catch {
+            assert(false)
+            return
+        }
         let total_live = q.used_bytes()
-        assert(total_live > after_opool)
+        assert(total_live > after_ppool)
+        iobuf.release()
+        assert_eq(q.used_bytes(), total_live)
+        let iobuf2 = iopool.acquire() catch {
+            assert(false)
+            return
+        }
+        assert_eq(q.used_bytes(), total_live)
         unsafe { *peak_ptr = total_live }
 
         // Budget enforcement across managers when `query` hits its 256 KiB hard limit:
@@ -516,7 +536,18 @@ fn test_managers_and_task_scope_inheritance() -> Result[void, LedgerErr] {
             Err(PageError.PoolExhausted) => true,
             _ => false,
         })
-
+        drop(move iobuf2)
+        drop(move iopool)
+        let too_big_io = IoBufferPool.new(300000, 1) catch {
+            assert(false)
+            return
+        }
+        assert(match too_big_io.acquire() {
+            Err(IoPoolErr.PoolExhausted) => true,
+            _ => false,
+        })
+        assert_eq(too_big_io.in_use_count(), 0)
+        drop(move too_big_io)
         drop(move ppool)
         drop(move opool)
         drop(move pbuf)
@@ -573,6 +604,74 @@ fn test_managers_and_task_scope_inheritance() -> Result[void, LedgerErr] {
     return Ok(void)
 }
 
+fn test_io_buffer_pool_ledger_lifecycle() -> Result[void, LedgerErr] {
+    // 64B control + 2 slabs (2 * (512 + 8) = 1040B) = 1104B; reject 3rd slab cleanly.
+    let root = MemLedger.root("io.root", ByteSize.b(1200))?
+    let child = root.child("io.worker", ByteSize.b(1200))?
+    let pool = IoBufferPool.with_ledger("io.worker.pool", 512, 3, child.retain()) catch {
+        assert(false)
+        return Err(LedgerErr.OutOfMemory)
+    }
+    assert_eq(child.used_bytes(), 64)
+    assert_eq(root.used_bytes(), 64)
+
+    let mut b1 = pool.acquire() catch {
+        assert(false)
+        return Err(LedgerErr.OutOfMemory)
+    }
+    let src = "ok"
+    b1.write_bytes(src.as_bytes()) catch {
+        assert(false)
+        return Err(LedgerErr.OutOfMemory)
+    }
+    let b2 = pool.acquire() catch {
+        assert(false)
+        return Err(LedgerErr.OutOfMemory)
+    }
+    let two_slabs = 64 + 2 * (512 + 8)
+    assert_eq(child.used_bytes(), two_slabs)
+    assert_eq(root.used_bytes(), two_slabs)
+
+    // 3rd acquire exceeds hard limit -> rolls back active + owner ref without leaking charge.
+    assert(match pool.acquire() {
+        Err(IoPoolErr.PoolExhausted) => true,
+        _ => false,
+    })
+    assert_eq(pool.in_use_count(), 2)
+    assert_eq(child.used_bytes(), two_slabs)
+
+    // Cache b2; physical memory remains charged and re-acquiring does not double-charge.
+    b2.release()
+    assert_eq(pool.pooled_count(), 1)
+    assert_eq(child.used_bytes(), two_slabs)
+    let b2_reused = pool.acquire() catch {
+        assert(false)
+        return Err(LedgerErr.OutOfMemory)
+    }
+    assert_eq(child.used_bytes(), two_slabs)
+    b2_reused.release()
+
+    // Early pool destruction while b2 is cached and b1 has both IoSlice + IoInFlightPin.
+    let pin = b1.pin_inflight()
+    let slice = b1.freeze(2) catch {
+        assert(false)
+        return Err(LedgerErr.OutOfMemory)
+    }
+    drop(move pool)
+    assert_eq(child.used_bytes(), 64 + (512 + 8))
+    assert_eq(root.used_bytes(), 64 + (512 + 8))
+
+    drop(move slice)
+    assert_eq(child.used_bytes(), 64 + (512 + 8))
+
+    pin.complete()
+    assert_eq(child.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 0)
+    drop(move child)
+    assert_eq(root.used_bytes(), 0)
+    return Ok(void)
+}
+
 fn main() -> i64 {
     audit_set_enabled(true)
     audit_reset()
@@ -585,6 +684,7 @@ fn main() -> i64 {
     assert(test_quota_cached_pressure().is_ok())
     assert(test_adaptive_wholesale_quota_and_spill_checkpoint().is_ok())
     assert(test_managers_and_task_scope_inheritance().is_ok())
+    assert(test_io_buffer_pool_ledger_lifecycle().is_ok())
 
     match audit_assert_zero_leaks() {
         Ok(_) => {},

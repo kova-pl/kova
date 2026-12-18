@@ -1,5 +1,56 @@
 package test_io_pool
+import std.bytes.bytesize.{ByteSize}
 import std.io.io_buffer_pool.{IoBufferPool, IoPoolErr, IoSlice}
+import std.mem.ledger.{LedgerRef, MemLedger}
+import std.mem.object_pool.{ObjectPool, PoolHandle}
+import std.mem.pinned_buffer.{PinnedBuffer}
+
+@unique
+struct IoReclaimCtx {
+    pool: IoBufferPool,
+    ledger: MemLedger,
+    counters_addr: i64,
+}
+
+impl Drop for IoReclaimCtx {
+    fn drop(move self) -> void {
+        let IoReclaimCtx {
+            pool: move pool,
+            ledger: move ledger,
+            counters_addr: _c,
+        } = move self
+        drop(move pool)
+        drop(move ledger)
+    }
+}
+
+@no_alloc
+@no_suspend
+fn io_reclaim_slot_addr(mut holder: ObjectPool[IoReclaimCtx], h: PoolHandle[IoReclaimCtx]) -> i64 {
+    let Some(view) = holder.get(h) else {
+        return 0
+    }
+    return unsafe { builtin.lossy_to[i64](builtin.addr(view.as_ptr())) }
+}
+
+@no_suspend
+fn io_reclaim_hook(ctx: i64, needed: i64) -> i64 {
+    let st = unsafe { ptr.from_addr[*const IoReclaimCtx](builtin.lossy_to[usize](ctx)) }
+    let counters = unsafe { (*st).counters_addr }
+    // Acquiring io_lock via in_use_count() proves acquire() unlocked before
+    // invoking __try_alloc_ledger_sized and ledger reclaim hooks.
+    let active_during_alloc = unsafe { (*st).pool.in_use_count() }
+    unsafe { ptr_store[i64](counters, 0, active_during_alloc) }
+    let calls = unsafe { ptr_load[i64](counters, 1) }
+    unsafe { ptr_store[i64](counters, 1, calls + 1) }
+    let avail = unsafe { ptr_load[i64](counters, 2) }
+    let release = if avail >= needed { needed } else { avail }
+    if release > 0 {
+        unsafe { ptr_store[i64](counters, 2, avail - release) }
+        unsafe { (*st).ledger.uncharge(release) }
+    }
+    return release
+}
 
 fn surviving_slice() -> Result[IoSlice, IoPoolErr] {
     let src = "abc"
@@ -101,8 +152,189 @@ fn cancellation() -> Result[void, IoPoolErr] {
     return Ok(void)
 }
 
+fn ledger_accounting_and_rollback() -> Result[void, IoPoolErr] {
+    // 1. InvalidSize releases the retained ledger reference cleanly.
+    let small = MemLedger.root("io.small", ByteSize.b(256)) catch { return Err(IoPoolErr.OutOfMemory) }
+    assert(match IoBufferPool.with_ledger("bad", 0, 1, small.retain()) {
+        Err(IoPoolErr.InvalidSize) => true,
+        _ => false,
+    })
+    assert(match IoBufferPool.with_ledger("bad", 8, 0, small.retain()) {
+        Err(IoPoolErr.InvalidSize) => true,
+        _ => false,
+    })
+    assert_eq(small.used_bytes(), 0)
+
+    // 2. Control-block budget rejection (< 64B) fails cleanly with zero residual charge.
+    let tiny = MemLedger.root("io.tiny", ByteSize.b(32)) catch { return Err(IoPoolErr.OutOfMemory) }
+    assert(match IoBufferPool.with_ledger("tiny", 16, 1, tiny.retain()) {
+        Err(IoPoolErr.PoolExhausted) => true,
+        _ => false,
+    })
+    assert_eq(tiny.used_bytes(), 0)
+    assert_eq(tiny.stats().hard_rejects, 1)
+
+    // 3. Slab budget rejection rolls back active + owner reservations; cached reuse never double-charges.
+    // 64B control + 1 slab (1024 + 8 = 1032B) = 1096B; headroom 512B is too small for a 2nd slab.
+    let ledger = MemLedger.root("io.budget", ByteSize.b(1608)) catch { return Err(IoPoolErr.OutOfMemory) }
+    let pool = IoBufferPool.with_ledger("budget", 1024, 2, ledger.retain())?
+    assert_eq(ledger.used_bytes(), 64)
+
+    let mut first = pool.acquire()?
+    let first_addr = builtin.addr(first.as_mut_bytes().as_ptr())
+    let one_slab_used = ledger.used_bytes()
+    assert_eq(one_slab_used, 64 + 1032)
+    assert_eq(pool.in_use_count(), 1)
+    assert_eq(pool.pooled_count(), 0)
+    {
+        let mut raw = first.as_mut_bytes()
+        raw[0] = 77
+        raw[1023] = 88
+    }
+
+    // 2nd acquire misses cache, exceeds budget, and rolls back active + owners reservations.
+    assert(match pool.acquire() {
+        Err(IoPoolErr.PoolExhausted) => true,
+        _ => false,
+    })
+    assert_eq(pool.in_use_count(), 1)
+    assert_eq(pool.pooled_count(), 0)
+    assert_eq(ledger.used_bytes(), one_slab_used)
+    assert_eq(ledger.stats().hard_rejects, 1)
+
+    // Returning first caches the slab: physical memory stays accounted in the ledger.
+    first.release()
+    assert_eq(pool.in_use_count(), 0)
+    assert_eq(pool.pooled_count(), 1)
+    assert_eq(ledger.used_bytes(), one_slab_used)
+
+    // Re-acquiring hits cache: reuses address, zeroes stale bytes, and does NOT charge again.
+    let mut reused = pool.acquire()?
+    assert_eq(builtin.addr(reused.as_mut_bytes().as_ptr()), first_addr)
+    assert_eq(reused.as_mut_bytes()[0], 0)
+    assert_eq(reused.as_mut_bytes()[1023], 0)
+    assert_eq(ledger.used_bytes(), one_slab_used)
+    assert_eq(pool.in_use_count(), 1)
+    assert_eq(pool.pooled_count(), 0)
+
+    drop(move reused)
+    drop(move pool)
+    assert_eq(ledger.used_bytes(), 0)
+    return Ok(void)
+}
+
+fn ledger_reclaim_outside_lock() -> Result[void, IoPoolErr] {
+    // 64B control + 2 slabs (2 * 1032B) = 2128B hard limit.
+    let ledger = MemLedger.root("io.reclaim", ByteSize.b(2128)) catch { return Err(IoPoolErr.OutOfMemory) }
+    let pool = IoBufferPool.with_ledger("reclaim", 1024, 3, ledger.retain())?
+    assert_eq(ledger.used_bytes(), 64)
+
+    // Pre-charge 1032B as evictable secondary cache so the 2nd slab triggers the reclaim hook.
+    let _ = ledger.try_charge(1032) catch { return Err(IoPoolErr.OutOfMemory) }
+    assert_eq(ledger.used_bytes(), 64 + 1032)
+
+    let mut counters = PinnedBuffer[i64].zeroed(4)
+    assert(counters.set(2, 1032).is_ok())
+    let counters_addr = builtin.lossy_to[i64](counters.ptr_addr())
+
+    let mut holder = ObjectPool[IoReclaimCtx].with_capacity(1)
+    let h = holder.insert(IoReclaimCtx {
+        pool: move pool,
+        ledger: ledger.retain(),
+        counters_addr: counters_addr,
+    })
+    let ctx_addr = io_reclaim_slot_addr(mut holder, h)
+    assert(ctx_addr != 0)
+    ledger.set_reclaim_hook(ctx_addr, io_reclaim_hook) catch { return Err(IoPoolErr.OutOfMemory) }
+
+    let ok = holder.with_ref[bool](h, |st: IoReclaimCtx| -> bool {
+        let b1 = st.pool.acquire() catch { return false }
+        // 2nd acquire hits hard limit, runs reclaim hook outside io_lock, and succeeds.
+        let b2 = st.pool.acquire() catch { return false }
+        let active_after_reclaim = st.pool.in_use_count()
+        // 3rd acquire hits hard limit with 0 reclaimable bytes, observes active == 3 inside
+        // the hook, then rolls active back to 2 on budget rejection.
+        let rejected = match st.pool.acquire() {
+            Err(IoPoolErr.PoolExhausted) => true,
+            _ => false,
+        }
+        let active_after_rollback = st.pool.in_use_count()
+        drop(move b2)
+        drop(move b1)
+        return active_after_reclaim == 2 &&
+            rejected &&
+            active_after_rollback == 2 &&
+            st.pool.in_use_count() == 0 &&
+            st.pool.pooled_count() == 2
+    }) catch { false }
+    assert(ok)
+    assert_eq(counters.get(0) ?? -1, 3)
+    assert_eq(counters.get(1) ?? -1, 2)
+    assert_eq(counters.get(2) ?? -1, 0)
+
+    ledger.clear_reclaim_hook()
+    drop(move holder)
+    drop(move counters)
+    assert_eq(ledger.used_bytes(), 0)
+    return Ok(void)
+}
+
+fn ledger_early_close_and_ambient_scope() -> Result[void, IoPoolErr] {
+    let ledger = MemLedger.root("io.close", ByteSize.b(4096)) catch { return Err(IoPoolErr.OutOfMemory) }
+    let src = "hi"
+    {
+        let pool = IoBufferPool.with_ledger("close", 256, 2, ledger.retain())?
+        let mut active = pool.acquire()?
+        active.write_bytes(src.as_bytes())?
+        let idle = pool.acquire()?
+        idle.release()
+        assert_eq(pool.pooled_count(), 1)
+        assert_eq(ledger.used_bytes(), 64 + 2 * (256 + 8))
+
+        let pin = active.pin_inflight()
+        let view = active.freeze(2)?
+        // Drop pool while 1 slab is cached and 1 slab has both IoSlice + IoInFlightPin.
+        drop(move pool)
+        // Cached idle slab is freed and uncharged immediately; ctrl + active slab remain accounted.
+        assert_eq(ledger.used_bytes(), 64 + (256 + 8))
+        assert_eq(view.as_bytes()[0], 104)
+        assert_eq(view.as_bytes()[1], 105)
+
+        // Dropping IoSlice leaves IoInFlightPin alive; slab and ctrl stay accounted.
+        drop(move view)
+        assert_eq(ledger.used_bytes(), 64 + (256 + 8))
+
+        // Final pin unpins after pool close: frees slab, frees ctrl, and releases ledger ref.
+        pin.complete()
+        assert_eq(ledger.used_bytes(), 0)
+    }
+
+    // Ambient `MemLedger.with_scope` binds `IoBufferPool.named` / `IoBufferPool.new` automatically.
+    ledger.with_scope[void](|q: LedgerRef| -> void {
+        let pool = IoBufferPool.named("ambient", 128, 2) catch {
+            assert(false)
+            return
+        }
+        assert_eq(q.used_bytes(), 64)
+        let buf = pool.acquire() catch {
+            assert(false)
+            return
+        }
+        assert_eq(q.used_bytes(), 64 + (128 + 8))
+        drop(move buf)
+        assert_eq(q.used_bytes(), 64 + (128 + 8))
+        drop(move pool)
+        assert_eq(q.used_bytes(), 0)
+    })
+    assert_eq(ledger.used_bytes(), 0)
+    return Ok(void)
+}
+
 fn main() -> i64 {
     assert(cancellation().is_ok())
     assert(exercise().is_ok())
+    assert(ledger_accounting_and_rollback().is_ok())
+    assert(ledger_reclaim_outside_lock().is_ok())
+    assert(ledger_early_close_and_ambient_scope().is_ok())
     return 0
 }
