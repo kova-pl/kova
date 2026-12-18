@@ -35,8 +35,8 @@ class CharterTests(unittest.TestCase):
         self.assertEqual(expected["INTERNAL_ONLY"], internal)
         rows = table("Tier")
         self.assertCountEqual([row[0] for row in rows], expected.keys())
-        counts = {"TIER1_FREEZE": 24, "STD_EXPERIMENTAL": 13,
-                  "MOVE_TO_X": 15, "INTERNAL_ONLY": 4}
+        counts = {"TIER1_FREEZE": 24, "STD_EXPERIMENTAL": 14,
+                  "MOVE_TO_X": 16, "INTERNAL_ONLY": 4}
         for tier, count, names in rows:
             with self.subTest(tier=tier):
                 self.assertEqual(int(count), counts[tier])
