@@ -581,7 +581,7 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         llvm::FunctionType* ft = nullptr;
         CAbiArg ext_ret_abi{};
         std::vector<CAbiArg> ext_param_abis;
-        if (is_extern) {
+        if (uses_c_abi(f)) {
             if (!build_c_abi_fn_type(f, true, ft, ext_ret_abi, ext_param_abis, err)) return false;
         } else {
             llvm::Type* ret_ty = nullptr;
@@ -649,7 +649,7 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         if (!fn) {
             fn = llvm::Function::Create(ft, linkage,
                                         llvm::StringRef(link_name.data(), link_name.size()), mod_);
-            if (is_extern) {
+            if (uses_c_abi(f)) {
                 apply_c_abi_fn_attrs(fn, ext_ret_abi, ext_param_abis);
                 apply_runtime_fn_attrs(fn, llvm::StringRef(link_name.data(), link_name.size()));
             }
@@ -667,8 +667,8 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             fn->setDSOLocal(true);
         }
 
-        // Parameter & return attributes (non-extern only; extern attrs applied via apply_c_abi_fn_attrs)
-        if (!is_extern) {
+        // C ABI attributes are applied by apply_c_abi_fn_attrs above.
+        if (!uses_c_abi(f)) {
             fn->addFnAttr(llvm::Attribute::NoUnwind);
             const bool may_suspend = (f.flags & CBPIR_FN_MAY_SUSPEND) != 0u;
             unsigned arg_idx = 0u;
