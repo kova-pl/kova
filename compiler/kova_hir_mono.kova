@@ -1001,6 +1001,18 @@ fn mono_clone_block(hir: TypedHir, mctx: MonoCloneCtx, blk_id: u32) -> u32 {
     return new_bid
 }
 
+pub fn hir_literal_record(hir: TypedHir, id: ExprId) -> bool {
+    let e = hir.exprs.index_get(hir_i64(id))
+    if e.kind != HIR_EXPR_STRUCT_LIT { return false }
+    for i in 0..hir_i64(e.data2) {
+        let v = hir.extra_u32.index_get(hir_i64(e.data1) + i)
+        if v == HIR_NONE { return false }
+        let k = hir.exprs.index_get(hir_i64(v)).kind
+        if k != HIR_EXPR_BOOL && k != HIR_EXPR_STR && k != HIR_EXPR_INT && k != HIR_EXPR_FLOAT { return false }
+    }
+    return true
+}
+
 // Rebuild the declaring package's unqualified scope for deferred bodies.
 // Keep private names out of the caller's normal name tables and public exports.
 fn mono_template_scope(hir: TypedHir, src: TypedHir, ctx: HirResolveContext, template: HirMetaTemplate,
@@ -1049,7 +1061,25 @@ fn mono_template_scope(hir: TypedHir, src: TypedHir, ctx: HirResolveContext, tem
     for g in src.globals {
         let name = src.pool.sym_text(g.name_sym)
         if !g.is_pub && names.contains(name) {
-            let _ = scope.global_by_name.insert(name, mono_x_global(hir, src, x, g.def_id))
+            let id = mono_x_global(hir, src, x, g.def_id)
+            let _ = scope.global_by_name.insert(name, id)
+            if g.is_const {
+                let getter = "__kova_const_" + name
+                for f in src.funcs {
+                    if src.pool.sym_text(f.name_sym) != getter || f.body_id == HIR_NONE { continue }
+                    let root = src.bodies.index_get(hir_i64(f.body_id)).root_block
+                    if root == HIR_NONE { continue }
+                    let b = src.blocks.index_get(hir_i64(root))
+                    if b.stmt_len != 1 { continue }
+                    let stmt = src.stmts.index_get(hir_i64(src.extra_u32.index_get(hir_i64(b.stmt_start))))
+                    if stmt.kind == HIR_STMT_RETURN && stmt.data0 != HIR_NONE && hir_literal_record(src, stmt.data0) {
+                        let mut global = hir.globals.index_get(hir_i64(id))
+                        global.init_expr = mono_x_expr(hir, src, x, stmt.data0)
+                        let mut globals = hir.globals
+                        globals.index_set(hir_i64(id), global)
+                    }
+                }
+            }
         }
     }
     return scope
@@ -1064,6 +1094,13 @@ pub fn hir_run_monomorphize_with_templates(hir: TypedHir, upstream_hirs: DomainV
 pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], ctx: HirResolveContext,
     checker: Option[fn(TypedHir, HirResolveContext, DefId, DomainVec[u32], HirMetaTemplate) -> u32]) -> TypedHir {
     if hir.mono_sites.len() == 0 { return hir }
+    for src in upstream_hirs {
+        let keys = src.attributes.keys()
+        defer keys.destroy()
+        for key in keys {
+            if let Some(value) = src.attributes.get(key) { let _ = hir.attributes.insert(key, value) }
+        }
+    }
 
     let mono_cache = DomainMap[String, u32].with_capacity(hir.mono_sites.len() + 8)
     let site_by_expr = DomainMap[i64, i64].with_capacity(hir.mono_sites.len() + 8)

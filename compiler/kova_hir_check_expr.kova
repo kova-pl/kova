@@ -43,8 +43,73 @@ pub fn hir_meta_name(hir: TypedHir, tid: TypeId) -> String {
     return hir.pool.canonical_type_key(tid)
 }
 
+fn meta_literal(hir: TypedHir, tid: TypeId, raw: String, span: AstSpan) -> ExprId {
+    if tid == HIR_TID_BOOL {
+        if raw == "true" || raw == "false" {
+            return hir.alloc_expr(HIR_EXPR_BOOL, 0, tid, span, if raw == "true" { 1 } else { 0 }, 0, 0, 0)
+        }
+    } else if tid == HIR_TID_STRING || hir.pool.is_int(tid) || hir.pool.is_float(tid) {
+        let kind = if tid == HIR_TID_STRING { HIR_EXPR_STR } else if hir.pool.is_float(tid) { HIR_EXPR_FLOAT } else { HIR_EXPR_INT }
+        return hir.alloc_expr(kind, 0, tid, span, hir.pool.intern_sym(raw), 0, 0, 0)
+    }
+    hir.diags.error("E0202", span, "unsupported reflection literal for " + hir_meta_name(hir, tid))
+    return hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0)
+}
+
+fn meta_attr(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir, ctx: HirResolveContext,
+             st: FnCheckState, node: AstNode) -> ExprId {
+    let idx = arena.node(node.data0)
+    if idx.kind != AST_EXPR_INDEX || idx.data2 == 0 { return HIR_NONE }
+    let field = arena.node(idx.data0)
+    if field.kind != AST_EXPR_FIELD || arena.str_at(field.data1) != "attr" { return HIR_NONE }
+    let recv = arena.node(field.data0)
+    if recv.kind != AST_EXPR_IDENT { return HIR_NONE }
+    let name = arena.str_at(recv.data0)
+    let mut prefix = ""
+    if name == "meta" && idx.data2 == 2 {
+        let owner = hir_resolve_expr_type_arg(arena, stream, hir, ctx, st, arena.extra_at(idx.data1))
+        let did = hir_base_type_def_id(hir, owner)
+        if did != HIR_NONE { prefix = hir_attr_prefix(hir, hir.types.index_get(hir_i64(did)), "") }
+    } else if idx.data2 == 1 {
+        for d in st.descriptors { if d.name == name { prefix = d.prefix } }
+    }
+    if prefix == "" { return HIR_NONE }
+    let tid = hir_resolve_expr_type_arg(arena, stream, hir, ctx, st, arena.extra_at(idx.data1 + idx.data2 - 1))
+    let def = hir_base_type_def_id(hir, tid)
+    if def == HIR_NONE { return HIR_NONE }
+    let td = hir.types.index_get(hir_i64(def))
+    if (td.sema_flags & HIR_TSEMA_ANNOTATION) == 0 {
+        hir.diags.error("E0202", node.span, "expected an @annotation type")
+        return hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0)
+    }
+    let key = prefix + hir.pool.sym_text(td.name_sym)
+    let opt = hir.pool.intern_opt(tid)
+    if !hir.attributes.contains(key) {
+        return hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, opt, node.span, hir.pool.intern_sym("None"), 0, 0, 0)
+    }
+    let vals = DomainVec[u32].new()
+    defer vals.destroy()
+    for i in 0..hir_i64(td.field_len) {
+        let f = hir.fields.index_get(hir_i64(td.field_start) + i)
+        let member = hir.pool.sym_text(f.name_sym)
+        let mut val = hir.attributes.get(key + "." + member)
+        if val.is_none() { val = hir.attributes.get(hir_attr_prefix(hir, td, member) + "=default") }
+        if let Some(raw) = val {
+            vals.push(meta_literal(hir, f.type_id, raw, node.span))
+        } else {
+            hir.diags.error("E0202", node.span, "missing annotation argument " + member)
+            vals.push(HIR_NONE)
+        }
+    }
+    let value = hir.alloc_expr(HIR_EXPR_STRUCT_LIT, 0, tid, node.span, def, hir.push_extra_vec(vals), td.field_len, 0)
+    return hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, opt, node.span, hir.pool.intern_sym("Some"), value, 1, 0)
+}
+
 fn meta_property(hir: TypedHir, d: MetaBinding, prop: String, span: AstSpan) -> ExprId {
     let row = hir.pool.type_row(d.type_id)
+    if prop == "default_value" {
+        if let Some(raw) = hir.attributes.get(d.prefix + "=default") { return meta_literal(hir, d.type_id, raw, span) }
+    }
     let key = d.prefix + "json."
     if prop == "wire_name" || prop == "aliases_json" {
         let text = if prop == "wire_name" { hir.attributes.get(key + "rename") ?? d.member }
@@ -294,6 +359,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         }
         if let Some(gid) = ctx.global_by_name.get(name) {
             let g = hir.globals.index_get(hir_i64(gid))
+            if g.is_const && g.init_expr != HIR_NONE && hir_literal_record(hir, g.init_expr) { return (g.init_expr, st) }
             if g.is_const && !g.has_const_int && g.const_str_sym == HIR_NONE && !g.is_tls {
                 let gshort = hir_last_dot_segment(hir.pool.sym_text(g.name_sym))
                 if let Some(getter_fid) = ctx.func_by_name.get("__kova_const_" + gshort) {
@@ -425,6 +491,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             let lrow = hir.pool.type_row(lty)
             let inner_ty = if lrow.kind == HIR_TY_OPT { lrow.first } else { expected }
             let (rhs, st2) = check_expr(arena, stream_opt, hir, ctx, st1, node.data2, inner_ty)
+            let left = hir.exprs.index_get(hir_i64(lhs))
+            if st.descriptors.len() > 0 && left.kind == HIR_EXPR_ENUM_CTOR && lrow.kind == HIR_TY_OPT {
+                return (if hir.pool.sym_text(left.data0) == "Some" { left.data1 } else { rhs }, st2)
+            }
             let rty = hir.exprs.index_get(hir_i64(rhs)).type_id
             let res_ty = if inner_ty != HIR_NONE && !hir.pool.is_error_or_unknown(inner_ty) { inner_ty } else { rty }
             let eid = hir.alloc_expr(HIR_EXPR_ORELSE, HIR_EFLAG_NONE, res_ty, node.span, lhs, rhs, 0, 0)
@@ -570,6 +640,14 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 if td.is_imported && !fd.is_pub {
                     hir.diags.error("E0961", node.span,
                         "field `" + fname + "` of imported struct `" + hir.pool.sym_text(td.name_sym) + "` is private")
+                }
+                if st.descriptors.len() > 0 && hir_literal_record(hir, recv) {
+                    let lit = hir.exprs.index_get(hir_i64(recv))
+                    for j in 0..hir_i64(lit.data2) {
+                        if hir.fields.index_get(hir_i64(td.field_start) + j).name_sym == fd.name_sym {
+                            return (hir.extra_u32.index_get(hir_i64(lit.data1) + j), st1)
+                        }
+                    }
                 }
                 let mut fty = fd.type_id
                 let base_rrow = if rrow.kind == HIR_TY_REF || rrow.kind == HIR_TY_PTR || rrow.kind == HIR_TY_PTR_MUT {
@@ -856,6 +934,8 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
     }
 
     if node.kind == AST_EXPR_CALL {
+        let attr = meta_attr(arena, stream_opt, hir, ctx, st, node)
+        if attr != HIR_NONE { return (attr, st) }
         let (op, tid) = hir_meta_call(arena, stream_opt, hir, ctx, st, node)
         if op == "type_name" {
             let sym = hir.pool.intern_sym(hir_meta_name(hir, tid))
