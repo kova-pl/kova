@@ -38,7 +38,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_IF_AUX_A, CBPIR_IF_DYN_SYNC, CBPIR_IF_FAIR, CBPIR_IF_LIKELY,
     CBPIR_IF_UNLIKELY, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
     CBPIR_OP_ADDRESS_OF, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE,
-    CBPIR_OP_ALLOCA, CBPIR_OP_ARRAY_GET, CBPIR_OP_ARRAY_LIT, CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_ARRAY_SUB,
+    CBPIR_OP_ALIGNOF, CBPIR_OP_SIZEOF, CBPIR_OP_ALLOCA, CBPIR_OP_ARRAY_GET, CBPIR_OP_ARRAY_LIT, CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_ARRAY_SUB,
     CBPIR_OP_BIT_NOT, CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT, CBPIR_OP_BREAK,
     CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CATCH,
     CBPIR_OP_CLOSURE, CBPIR_OP_CONST, CBPIR_OP_CONTINUE, CBPIR_OP_DEFER,
@@ -73,7 +73,7 @@ import std.text.{contains, starts_with}
 import stage1.pir.hir_to_cbpir_builtin.{h2c_lower_builtin_call, h2c_try_lower_atomic_call}
 import stage1.pir.hir_to_cbpir_stmt.{
     h2c_emit_drop_insts, h2c_emit_match_arm, h2c_emit_move_var, h2c_emit_set_bool_sym,
-    h2c_lower_block, h2c_lower_closure_expr, h2c_lower_expr_as_block,
+    h2c_lower_block, h2c_lower_closure_expr, h2c_lower_closure_impl, h2c_lower_expr_as_block,
     h2c_lower_expr_with_expected, h2c_register_local_drop,
 }
 
@@ -814,6 +814,37 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
             let mut handled_atomic = false
             if e.data0 != HIR_NONE && hir_i64(e.data0) < ctx.hir.funcs.len() {
                 let cname = ctx.hir.pool.sym_text(ctx.hir.funcs.index_get(hir_i64(e.data0)).name_sym)
+                if cname == "spawn" && alen == 2 && e.kind == HIR_EXPR_METHOD_CALL {
+                    let f = ctx.hir.funcs.index_get(hir_i64(e.data0))
+                    let link = ctx.hir.pool.sym_text(f.link_sym)
+                    let body_id = ctx.hir.extra_u32.index_get(astart + 1)
+                    let body = ctx.hir.exprs.index_get(hir_i64(body_id))
+                    if body.kind == HIR_EXPR_CLOSURE && (link == "keel_fn_std_task__TaskMgr.spawn" || link == "keel_fn_std_task__TaskScope.spawn") {
+                        let helper = ctx.hir.find_method_on_type(f.owner_type_id, "__spawn_native")
+                        if helper == HIR_NONE { return Err("missing std.task native spawn helper") }
+                        let target = ctx.fn_map.index_get(hir_i64(helper))
+                        let decl = ctx.pool.funcs.index_get(h2c_i64(target))
+                        let run_ty = ctx.pool.fields.index_get(h2c_i64(decl.params_start) + 1).type_id
+                        let ci = ctx.hir.closures.index_get(hir_i64(body.data0))
+                        let lifted = ctx.fn_map.index_get(hir_i64(ci.lifted_fn_id))
+                        let sym = ctx.pool.funcs.index_get(h2c_i64(lifted)).name_sym
+                        let env_ty = h2c_map_ty(ctx, ci.env_struct_type_id)
+                        let recv = try h2c_lower_expr(mut ctx, pb, ctx.hir.extra_u32.index_get(astart))
+                        let capture = try h2c_lower_closure_impl(mut ctx, recv.1, body_id, false, true)
+                        pb = capture.1
+                        // The native callback enters the synchronous wrapper, never the suspend initializer.
+                        let run = pb.emit_val(CBPIR_OP_FN_ADDR, 0, run_ty, lifted, sym, 0, e.span)
+                        let addr = pb.emit_val(CBPIR_OP_CAST, 0, ctx.i64_tid, capture.0, 0, 0, e.span)
+                        let size = pb.emit_val(CBPIR_OP_SIZEOF, 0, ctx.i64_tid, env_ty, 0, 0, e.span)
+                        let alignment = pb.emit_val(CBPIR_OP_ALIGNOF, 0, ctx.i64_tid, env_ty, 0, 0, e.span)
+                        let start = try ctx.pool.push_extra(recv.0)
+                        let _ = try ctx.pool.push_extra(run)
+                        let _ = try ctx.pool.push_extra(addr)
+                        let _ = try ctx.pool.push_extra(size)
+                        let _ = try ctx.pool.push_extra(alignment)
+                        return Ok((pb.emit_val(CBPIR_OP_CALL_RESOLVED, 0, cb_ty, start, 5, target, e.span), pb))
+                    }
+                }
                 if starts_with(cname, "atomic_") || starts_with(cname, "__kova_atomic_") {
                     let ar = try h2c_try_lower_atomic_call(mut ctx, pb, cname, astart, alen, cb_ty, e.span)
                     handled_atomic = ar.0
