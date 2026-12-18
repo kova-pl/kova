@@ -26,7 +26,6 @@ from typing import Any
 
 EXAMPLE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EXAMPLE_DIR.parent.parent
-DEFAULT_KOVA_BIN = Path("/Users/jihuayu/code/keel-wt-m22-unified/build/kova")
 
 
 def resolve_kova_bin() -> Path:
@@ -37,7 +36,6 @@ def resolve_kova_bin() -> Path:
             return p
         raise RuntimeError(f"KOVA_BIN does not exist: {p}")
     for candidate in (
-        DEFAULT_KOVA_BIN,
         REPO_ROOT / "build" / "kova",
         Path(shutil.which("kova") or ""),
     ):

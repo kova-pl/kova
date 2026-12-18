@@ -32,7 +32,6 @@ def _resolve_kova_core() -> Path:
     candidates = [
         ROOT / "build" / "kova-stage3",
         ROOT / "build" / "kova",
-        Path("/Users/jihuayu/code/keel-wt-m16-lang/build/kova-stage3"),
     ]
     for cand in candidates:
         if cand.exists():

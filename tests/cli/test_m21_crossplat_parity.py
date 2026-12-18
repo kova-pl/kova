@@ -23,7 +23,6 @@ def _resolve_kova_core() -> Path:
     candidates = [
         ROOT / "build" / "kova",
         ROOT / "build" / "kova-stage3",
-        Path("/Users/jihuayu/code/keel-wt-m17-int/build/kova-stage3"),
     ]
     for cand in candidates:
         if cand.is_file():
