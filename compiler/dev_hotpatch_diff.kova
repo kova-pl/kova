@@ -49,6 +49,7 @@ pub struct HotFunction {
     pub linked: bool,
     pub suspend: bool,
     pub private_fn: bool,
+    pub callees: DomainVec[String],
 }
 
 pub struct HotSnapshot {
@@ -61,6 +62,7 @@ pub struct HotSnapshot {
 
 impl HotSnapshot {
     pub fn drop(self) {
+        for i in 0..self.functions.len() { self.functions.index_get(i).callees.drop() }
         self.functions.drop()
         self.by_name.drop()
         self.references.drop()
@@ -279,9 +281,13 @@ fn hp_snapshot(c: CbpirCursor, linked: DomainVec[bool], functions: DomainVec[Hot
         for j in 0..u32_to_i64(f.params_len) { hp_field(c, b, u32_to_i64(f.params_start) + j)? }
         let abi = hp_finish(b)
         let live = linked.index_get(i)
-        if live && f.pod_index != CBPIR_NONE { hp_body(c, b, c.pod_row(u32_to_i64(f.pod_index))?, refs)? }
+        let calls = DomainMap[String, bool].new()
+        defer calls.drop()
+        if live && f.pod_index != CBPIR_NONE { hp_body(c, b, c.pod_row(u32_to_i64(f.pod_index))?, calls)? }
+        let callees = calls.keys()
+        for j in 0..callees.len() { let _ = refs.insert(callees.index_get(j), true) }
         functions.push(HotFunction {
-            name: name, abi_sig_hash: abi, body_hash: hp_finish(b), linked: live,
+            callees: callees, name: name, abi_sig_hash: abi, body_hash: hp_finish(b), linked: live,
             suspend: (f.flags & (CBPIR_FN_MAY_SUSPEND | CBPIR_FN_SL_ENTRY)) != 0 || contains(name, "$sl_"),
             private_fn: (f.flags & CBPIR_FN_IS_PUB) == 0 && f.export_sym == CBPIR_NONE,
         })
@@ -297,6 +303,7 @@ pub fn hotpatch_snapshot(blob: DomainBytes) -> Result[HotSnapshot, String] {
     let names = DomainMap[String, i64].new()
     let refs = DomainMap[String, bool].new()
     let s = hp_snapshot(c, linked, functions, names, refs) catch e {
+        for i in 0..functions.len() { functions.index_get(i).callees.drop() }
         functions.drop(); names.drop(); refs.drop()
         return Err(e.message())
     }
@@ -340,4 +347,45 @@ pub fn hotpatch_diff(old: HotSnapshot, next: HotSnapshot) -> HotDecision {
     }
     if dirty.is_empty() { dirty.drop(); return HotDecision.NO_OP }
     return HotDecision.HOT_PATCH(dirty)
+}
+
+// Use the same module order as the cold dispatch object. Keep this map
+// unchanged across generations even if declaration order changes.
+pub fn hotpatch_add_slots(slots: DomainMap[String, u32], cold: HotSnapshot) {
+    for i in 0..cold.functions.len() {
+        let f = cold.functions.index_get(i)
+        if f.linked && !slots.contains(f.name) { let _ = slots.insert(f.name, i64_to_u32(slots.len())) }
+    }
+}
+
+// Helpers added after cold start have no permanent cell. Include them with
+// their callers so every reference to one resolves inside the new slab.
+pub fn hotpatch_expand_helpers(next: HotSnapshot, slots: DomainMap[String, u32],
+                               dirty: DomainVec[u32]) -> Result[void, String] {
+    let selected = DomainMap[u32, bool].new()
+    defer selected.drop()
+    for i in 0..dirty.len() { let _ = selected.insert(dirty.index_get(i), true) }
+    let mut changed = true
+    while changed {
+        changed = false
+        for i in 0..next.functions.len() {
+            let f = next.functions.index_get(i)
+            if !f.linked { continue }
+            let caller = i64_to_u32(i)
+            for j in 0..f.callees.len() {
+                let name = f.callees.index_get(j)
+                if slots.contains(name) { continue }
+                let k = next.by_name.get(name) ?? { continue }
+                if !next.functions.index_get(k).linked { continue }
+                let helper = i64_to_u32(k)
+                if selected.contains(caller) == selected.contains(helper) { continue }
+                if f.suspend { return Err("async fn modified") }
+                let add = if selected.contains(caller) { helper } else { caller }
+                let _ = selected.insert(add, true)
+                dirty.push(add)
+                changed = true
+            }
+        }
+    }
+    return Ok(void)
 }

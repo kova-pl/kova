@@ -10,7 +10,9 @@ import direct_backend.{
     direct_emit_cgu_bytes, direct_host_default_triple, direct_resolve_mode,
     direct_resolve_target, direct_supported_target,
 }
-import stage1.dev_hotpatch_diff.{hotpatch_linked}
+import stage1.dev_hotpatch_diff.{HotDecision, HotSnapshot, hotpatch_diff, hotpatch_expand_helpers, hotpatch_linked, hotpatch_snapshot}
+import host_hotpatch_uds
+import opt.hotpatch_uds_protocol.{HpUpdate}
 import stage1.direct_common.direct_types.{DirectMode, DirectTarget, DirectLowerOptions}
 import stage1.direct_common.direct_obj.{ObjUnit}
 import stage1.direct_aarch64.arm64_hotpatch.{DispatchSymbol, collect_dispatch, emit_dispatch}
@@ -176,6 +178,38 @@ fn qbuild_cas_rel_obj(key: String) -> String {
 pub fn qbuild_patch_object(blob: DomainBytes, shard_fns: DomainVec[u32]) -> Result[ObjUnit, String] {
     let unit = emit_patch_impl_only(lil_bytes_addr(blob), blob.len(), shard_fns) catch e { return Err(e.message()) }
     return Ok(unit)
+}
+
+// Worker seam. The caller owns the previous snapshot and cold program slot
+// map, and advances its snapshot only after an acknowledged commit or no-op.
+pub fn qbuild_publish_patch(previous: HotSnapshot, blob: DomainBytes, slots: DomainMap[String, u32],
+                            socket: String, cookie: DomainBytes, transaction: u64) -> Result[u64, String] {
+    let next = hotpatch_snapshot(blob)?
+    defer next.drop()
+    let dirty = match hotpatch_diff(previous, next) {
+        HotDecision.MUST_RESTART(reason) => { return Err(reason) },
+        HotDecision.NO_OP => { return Ok(0) },
+        HotDecision.HOT_PATCH(ids) => ids,
+    }
+    defer dirty.drop()
+    hotpatch_expand_helpers(next, slots, dirty)?
+    let unit = qbuild_patch_object(blob, dirty)?
+    defer unit.destroy()
+    let updates = DomainVec[HpUpdate].new()
+    defer updates.drop()
+    for i in 0..dirty.len() {
+        let f = next.functions.index_get(qdb_i64(dirty.index_get(i)))
+        let id = unit.sym_by_name.get(f.name + "$impl") ?? { return Err("missing patch implementation") }
+        let sym = unit.syms.index_get(qdb_i64(id))
+        if let Some(slot) = slots.get(f.name) {
+            updates.push(HpUpdate { slot: slot, offset: sym.offset })
+        } else {
+            if !f.private_fn { return Err("newly referenced unlinked symbol") }
+            let _ = unit.define_func(f.name, false, sym.offset, sym.size)
+        }
+    }
+    if updates.len() == 0 { return Ok(0) }
+    return host_publish_hotpatch(socket, cookie, transaction, unit, updates)
 }
 
 fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
@@ -1153,6 +1187,8 @@ fn qbuild_link_native(objects: DomainVec[String], output: String, kind: u32,
         args.push("-no_deduplicate")
         let target = LilTarget { kind: 0, triple: qbuild_resolve_direct_triple(backend_opts.target), data_layout: "" }
         args.push("-u"); args.push("___kova_hp_manifest_v2")
+        // Pull in the archive member containing the KHP2 startup constructor.
+        args.push("-u"); args.push("_keel_hp_init")
         let mut native_roots = roots
         let xcode_sdk = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
         if native_roots.sdk == "" && unsafe { keel_env_get("SDKROOT") } == "" && scan_dir_exists(xcode_sdk) {

@@ -3,7 +3,7 @@ package m29_hotpatch_diff_reloc_test
 import stage1.direct_aarch64.arm64_hotpatch.{emit_stub, indirect_externals}
 import stage1.direct_common.direct_hotpatch_reloc.{hp_word, hp_store, relocate_slab, slab_layout}
 import stage1.direct_common.direct_obj.{ObjRelocKind, ObjRelocEntry, ObjUnit}
-import stage1.dev_hotpatch_diff.{HotDecision, HotSnapshot, hotpatch_diff, hotpatch_snapshot}
+import stage1.dev_hotpatch_diff.{HotDecision, HotSnapshot, hotpatch_diff, hotpatch_snapshot, hotpatch_add_slots, hotpatch_expand_helpers}
 import stage1.pir.cbpir_format.{
     CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FN_MAY_SUSPEND, CBPIR_FN_WEAK_ODR, CBPIR_GLOBAL_CTX_SLOT,
     CBPIR_GLOBAL_VTABLE, CBPIR_NONE, CBPIR_OP_CALL, CBPIR_OP_CONST, CBPIR_OP_RETURN,
@@ -88,7 +88,7 @@ fn fixture(edit: String) -> Result[HotSnapshot, String] {
         target_sym: CBPIR_NONE, type_id: st, extra_start: table, extra_len: 1, context_id: 0 })
     p.globals.push(CbpirGlobal { kind: CBPIR_GLOBAL_CTX_SLOT, flags: 0, pad: 0, name_sym: p.intern_sym("ctx")?,
         target_sym: CBPIR_NONE, type_id: tid, extra_start: 0, extra_len: 0, context_id: if edit == "global" { 1 } else { 0 } })
-    let count: i64 = if edit == "new" { 4 } else { 3 }
+    let count: i64 = if edit == "new" || edit == "helper_call" { 4 } else { 3 }
     for i in 0..count {
         let id = builtin.lossy_to[u32](i)
         let name = p.intern_sym(if i == 0 { "helper" } else if i == 1 { "async_caller" }
@@ -99,11 +99,11 @@ fn fixture(edit: String) -> Result[HotSnapshot, String] {
             flags: if i == 1 { CBPIR_FN_MAY_SUSPEND } else if i == 2 { CBPIR_FN_WEAK_ODR } else { 0 },
             pod_index: id, effect_mask: 0 })
         let value: u32 = if edit == "ids" { 47 } else { 0 }
-        let call = i == 1 || (i == 0 && edit == "pruned")
+        let call = i == 1 || (i == 0 && (edit == "pruned" || edit == "helper_call"))
         let literal = p.intern_const_scalar(if edit == "body" && i == 0 { 9 } else { 1 }, CBPIR_CONST_INT, tid)?
         p.insts.push(CbpirInst { opcode: if call { CBPIR_OP_CALL } else { CBPIR_OP_CONST },
             flags: 0, result_id: value, type_id: tid, op0: if call { 0 } else { literal }, op1: 0,
-            op2: if i == 0 && call { 2 } else { 0 }, span_id: if edit == "ids" { 8 } else { CBPIR_NONE }, scope_id: CBPIR_NONE })
+            op2: if i == 0 && edit == "helper_call" { 3 } else if i == 0 && call { 2 } else { 0 }, span_id: if edit == "ids" { 8 } else { CBPIR_NONE }, scope_id: CBPIR_NONE })
         p.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: if edit == "async" && i == 1 { 1 } else { 0 },
             result_id: CBPIR_NONE, type_id: tid, op0: value, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
         let start = p.push_extra(0)?
@@ -122,6 +122,16 @@ fn fixture(edit: String) -> Result[HotSnapshot, String] {
 fn test_diff() -> Result[void, String] {
     let base = fixture("")?
     defer base.drop()
+    let slots = DomainMap[String, u32].new()
+    defer slots.drop()
+    hotpatch_add_slots(slots, base)
+    let with_helper = fixture("helper_call")?
+    defer with_helper.drop()
+    let changed_ids = DomainVec[u32].new()
+    defer changed_ids.drop()
+    changed_ids.push(3)
+    hotpatch_expand_helpers(with_helper, slots, changed_ids)?
+    if changed_ids.len() != 2 || changed_ids.index_get(1) != 0 { return Err("missing helper caller") }
     for edit in ["body", "ids", "struct", "sig", "global", "vtable", "async", "pruned", "new"] {
         let changed = fixture(edit)?
         defer changed.drop()
