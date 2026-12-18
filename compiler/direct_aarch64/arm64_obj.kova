@@ -100,6 +100,39 @@ fn macho_reloc_pair(rel: ObjRelocEntry, macho_sym_idx: u32, out: DomainBytes) ->
     return Ok(written + 1)
 }
 
+struct MachSection {
+    name: String,
+    segment: String,
+    data: DomainBytes,
+    relocs: DomainBytes,
+}
+
+fn add_section(sections: DomainVec[MachSection], segment: String, name: String) -> Result[MachSection, DirectError] {
+    let data = DomainBytes.try_with_capacity(256) catch { return Err(DirectError.Encode("oom section")) }
+    let relocs = DomainBytes.try_with_capacity(64) catch { data.drop(); return Err(DirectError.Encode("oom relocs")) }
+    let section = MachSection { name: name, segment: segment, data: data, relocs: relocs }
+    sections.push(section)
+    return Ok(section)
+}
+
+fn compact_unwind(unit: ObjUnit, sections: DomainVec[MachSection], symbols: DomainVec[u32]) -> Result[void, DirectError] {
+    if unit.unwind_infos.len() == 0 { return Ok(void) }
+    let sec = try add_section(sections, "__LD", "__compact_unwind")
+    for i in 0..unit.unwind_infos.len() {
+        let frame = unit.unwind_infos.index_get(i)
+        try put_zeroes(sec.data, 8)
+        try put_le(sec.data, builtin.bitcast[u64](frame.end_offset - frame.begin_offset), 4)
+        try put_le(sec.data, 0x04000000, 4) // MODE_FRAME, no additional saved pairs
+        try put_zeroes(sec.data, 16) // personality and LSDA
+        // Mach-O relocation records are ordered by descending address.
+        let j = unit.unwind_infos.len() - 1 - i
+        let sym = symbols.index_get(u32_to_i64(unit.unwind_infos.index_get(j).func_sym_id))
+        try put_le(sec.relocs, builtin.bitcast[u64](32 * j), 4)
+        try put_le(sec.relocs, 0x0e000000 | builtin.to[u64](sym), 4) // external UNSIGNED, 8 bytes
+    }
+    return Ok(void)
+}
+
 impl Arm64ObjEmitter for MachOArm64Emitter {
     fn emit_object(self, unit: ObjUnit, _source: String) -> Result[DomainBytes, DirectError] {
         let has_rodata = unit.rodata.len() > 0
@@ -152,6 +185,18 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
             }
         }
 
+        let sections = DomainVec[MachSection].new()
+        defer {
+            for i in 0..sections.len() {
+                let sec = sections.index_get(i)
+                sec.data.drop()
+                sec.relocs.drop()
+            }
+            sections.drop()
+        }
+        try compact_unwind(unit, sections, old_to_new)
+        nsects += sections.len()
+
         // Compute header & load command geometry.
         let header_size: i64 = 32
         let seg_cmd_size: i64 = 72 + 80 * nsects
@@ -183,6 +228,10 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
             cur_file = align_up(cur_file + data_size, 8)
         }
 
+        let extra_start = cur_file
+        for i in 0..sections.len() {
+            cur_file = align_up(cur_file + sections.index_get(i).data.len(), 8)
+        }
         let total_seg_size = cur_file - payload_start
         let est_cap = cur_file + (unit.text_relocs.len() + unit.rodata_relocs.len() + unit.data_relocs.len()) * 16 + nsyms * 48 + 256
         let out = DomainBytes.try_with_capacity(est_cap) catch {
@@ -206,6 +255,14 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
         if has_data {
             out.append_bytes(unit.data) catch { out.drop(); return Err(DirectError.Encode("oom macho data")) }
             put_zeroes(out, align_up(out.len(), 8) - out.len()) catch err { out.drop(); return Err(err) }
+        }
+
+        for i in 0..sections.len() {
+            out.append_bytes(sections.index_get(i).data) catch { out.drop(); return Err(DirectError.Encode("oom section data")) }
+            put_zeroes(out, align_up(out.len(), 8) - out.len()) catch err { out.drop(); return Err(err) }
+        }
+        for i in 0..sections.len() {
+            out.append_bytes(sections.index_get(i).relocs) catch { out.drop(); return Err(DirectError.Encode("oom section relocations")) }
         }
 
         // Emit section relocations.
@@ -302,7 +359,7 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
         patch_le(out, seg, 0x19, 4)
         patch_le(out, seg + 4, builtin.bitcast[u64](seg_cmd_size), 4)
         patch_le(out, seg + 24, 0, 8)
-        patch_le(out, seg + 32, builtin.bitcast[u64](cur_vm), 8)
+        patch_le(out, seg + 32, builtin.bitcast[u64](total_seg_size), 8)
         patch_le(out, seg + 40, builtin.bitcast[u64](payload_start), 8)
         patch_le(out, seg + 48, builtin.bitcast[u64](total_seg_size), 8)
         patch_le(out, seg + 56, 7, 4)
@@ -345,6 +402,26 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
             patch_le(out, s_at + 56, builtin.bitcast[u64](data_reloff), 4)
             patch_le(out, s_at + 60, builtin.bitcast[u64](data_nreloc), 4)
             patch_le(out, s_at + 64, 0, 4)
+            s_at += 80
+        }
+
+        let mut offset = extra_start
+        let mut reloc_offset = cur_file
+        for i in 0..sections.len() {
+            let sec = sections.index_get(i)
+            patch_fixed_str16(out, s_at, sec.name)
+            patch_fixed_str16(out, s_at + 16, sec.segment)
+            patch_le(out, s_at + 32, builtin.bitcast[u64](offset - payload_start), 8)
+            patch_le(out, s_at + 40, builtin.bitcast[u64](sec.data.len()), 8)
+            patch_le(out, s_at + 48, builtin.bitcast[u64](offset), 4)
+            patch_le(out, s_at + 52, 3, 4)
+            if sec.relocs.len() > 0 {
+                patch_le(out, s_at + 56, builtin.bitcast[u64](reloc_offset), 4)
+                patch_le(out, s_at + 60, builtin.bitcast[u64](sec.relocs.len() / 8), 4)
+            }
+            patch_le(out, s_at + 64, 0x02000000, 4) // S_ATTR_DEBUG
+            offset = align_up(offset + sec.data.len(), 8)
+            reloc_offset += sec.relocs.len()
             s_at += 80
         }
 

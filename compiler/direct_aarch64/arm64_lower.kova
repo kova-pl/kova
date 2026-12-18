@@ -7,7 +7,7 @@ package stage1.direct_aarch64.arm64_lower
 import stage1.direct_common.direct_cbpir.{
     CbpirCursor, direct_expand_coro_shard, direct_shard_contains,
 }
-import stage1.direct_common.direct_obj.{ObjUnit}
+import stage1.direct_common.direct_obj.{ObjUnit, ObjUnwindInfo}
 import stage1.direct_common.direct_types.{DirectError, DirectLowerOptions, DirectTarget, str_starts_with_ascii}
 import stage1.direct_aarch64.arm64_abi.{
     AbiLeaf, abi_stack, abi_transfer, abi_value, adjust_sp, fn_uses_large_agg_abi, is_large_kova_agg,
@@ -144,6 +144,17 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
     return serialize_arm64_object(opts.target, unit, opts.source_name)
 }
 
+// All three emitters establish x29 with stp x29,x30,[sp,#-16]!; mov x29,sp.
+// Record once per code range, including wrappers but excluding symbol aliases.
+fn record_frame(unit: ObjUnit, sid: u32, start: i64, stack: i64) {
+    unit.unwind_infos.push(ObjUnwindInfo {
+        func_sym_id: sid, begin_offset: start, end_offset: unit.text.len(),
+        prolog_size: 8, frame_bytes: stack + 16, uses_frame_ptr: true,
+        frame_reg: 29, frame_offset: 0, saved_gpr_mask: 0, saved_xmm_mask: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    })
+}
+
 fn emit_entry_wrapper(cur: CbpirCursor, unit: ObjUnit,
                       ret_type: u32, entry_link: String) -> Result[void, DirectError] {
     let mut code = try CodeBuf.with_capacity(96)
@@ -176,7 +187,8 @@ fn emit_entry_wrapper(cur: CbpirCursor, unit: ObjUnit,
     let start_off = unit.text.len()
     unit.text.append_bytes(code.buf) catch { return Err(DirectError.Encode("oom entry text")) }
     for i in 0..code.relocs.len() { unit.text_relocs.push(code.relocs.index_get(i)) }
-    let _ = unit.define_func("main", true, start_off, code.buf.len())
+    let sid = unit.define_func("main", true, start_off, code.buf.len())
+    record_frame(unit, sid, start_off, if has_int_ret { 16 } else { 0 })
     return Ok(void)
 }
 
@@ -263,7 +275,9 @@ fn emit_vtable_thunk(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32]
     unit.text.append_bytes(code.buf) catch { return Err(DirectError.Encode("oom vthunk text")) }
     for i in 0..code.relocs.len() { unit.text_relocs.push(code.relocs.index_get(i)) }
     let tname = "l_vthunk_" + fmt_i64(gi) + "_" + fmt_i64(mi)
-    return Ok(unit.define_func(tname, false, start_off, code.buf.len()))
+    let sid = unit.define_func(tname, false, start_off, code.buf.len())
+    record_frame(unit, sid, start_off, ra.aligned_frame_size())
+    return Ok(sid)
 }
 
 fn emit_vtable_global(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
@@ -474,6 +488,7 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         if name != "" { let _ = unit.define_func(name, true, fn_off, fctx.code.buf.len()) }
     }
     let sid = unit.define_func(link, !export_only, fn_off, fctx.code.buf.len())
+    record_frame(unit, sid, fn_off, fctx.ra.aligned_frame_size())
     if (fd.flags & CBPIR_FN_WEAK_ODR) != 0 { unit.mark_weak(sid, true) }
     return Ok(void)
 }
