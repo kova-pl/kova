@@ -37,7 +37,8 @@ pub fn mono_type_is_cross_pkg_shareable(hir: TypedHir, tid: TypeId) -> bool {
         return false
     }
     if r.kind == HIR_TY_OPT || r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT ||
-       r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_REF || r.kind == HIR_TY_ARRAY {
+       r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_REF || r.kind == HIR_TY_ARRAY ||
+       r.kind == HIR_TY_MAYBE_UNINIT {
         return mono_type_is_cross_pkg_shareable(hir, r.first)
     }
     if r.kind == HIR_TY_RES || r.kind == HIR_TY_FIELD_PROJ {
@@ -556,7 +557,36 @@ fn sg_encode_block(hir: TypedHir, ectx: SgEncCtx, blk_id: u32, buf: DomainBytes)
     return Ok(void)
 }
 
+// A template with package-local tables must be cloned from the upstream
+// HIR. Keep a digest of the provider and its imports for this fallback so
+// that edits invalidate downstream CBPIR even without a portable KGTM body.
+pub fn sg_source_digest(asts: DomainVec[AstArena], imports: PkgExports) -> u64 {
+    let mut h = imports.compute_digest()
+    for arena in asts {
+        h = fnv_mix_u64(h, builtin.bitcast[u64](arena.nodes.len()))
+        for n in arena.nodes {
+            h = fnv_mix_u64(h, (builtin.to[u64](n.kind) << 16) | builtin.to[u64](n.flags))
+            h = fnv_mix_u64(h, (hir_u64(n.data0) << 32) | hir_u64(n.data1))
+            h = fnv_mix_u64(h, (hir_u64(n.data2) << 32) | hir_u64(n.data3))
+        }
+        h = fnv_mix_u64(h, builtin.bitcast[u64](arena.extra.len()))
+        for id in arena.extra { h = fnv_mix_u64(h, hir_u64(id)) }
+        h = fnv_mix_u64(h, builtin.bitcast[u64](arena.strings.len()))
+        for s in arena.strings { h = fnv_mix_str(h, s) }
+    }
+    return h
+}
+
 pub fn hir_encode_exported_generic_body(hir: TypedHir, fn_def_id: DefId, out_pool: DomainBytes) -> (u32, u32) {
+    let (off, len) = sg_encode_template(hir, fn_def_id, out_pool)
+    if len > 0 { return (off, len) }
+    let start = hir_u32(out_pool.len())
+    sg_put_u32(out_pool, 0x5046474b) catch { return (0, 0) } // KGFP
+    sg_put_u64(out_pool, hir.generic_source_digest) catch { return (0, 0) }
+    return (start, 12)
+}
+
+fn sg_encode_template(hir: TypedHir, fn_def_id: DefId, out_pool: DomainBytes) -> (u32, u32) {
     if fn_def_id == HIR_NONE || hir_i64(fn_def_id) >= hir.funcs.len() { return (0, 0) }
     let f = hir.funcs.index_get(hir_i64(fn_def_id))
     if !f.is_generic || f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() { return (0, 0) }
@@ -1070,6 +1100,7 @@ pub fn hir_hydrate_all_exported_generic_bodies(hir: TypedHir, ctx: HirResolveCon
 
 fn sg_hydrate_body_inner(hir: TypedHir, ctx: HirResolveContext, fn_def_id: DefId, mut r: SgReader) -> Result[void, String] {
     let (magic, r0) = sg_read_u32(r)?
+    if magic == 0x5046474b { return Ok(void) } // KGFP, hydrate on demand
     if magic != KGTM_MAGIC { return Err("sg: bad magic") }
     let (bflags, r1) = sg_read_u8(r0)?
     let (bound_n, r2) = sg_read_u32(r1)?; r = r2

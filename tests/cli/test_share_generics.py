@@ -172,6 +172,20 @@ pub fn select_value[T](p: Pair, tag: T) -> i64 { return p.b }
         self.build(flags, ["33"])
         self.assertEqual(len(self.objects() - seen), 1)
 
+    def test_fallback_body_invalidation(self):
+        self.write("main.kova", """package main
+import provider
+fn main() { print_i64(provider.choose[i64](true, 0)) }
+""")
+        for value in (41, 42):
+            self.write("provider/lib.kova", f"""package provider
+pub fn choose[T](flag: bool, tag: T) -> i64 {{
+    return match flag {{ true => {value}, false => 9 }}
+}}
+""")
+            self.build(("--backend=llvm",), [str(value)])
+        self.assertEqual(len(self.objects()), 2)
+
     def test_upstream_specialization(self):
         self.write("provider/lib.kova", """package provider
 pub fn value[T](x: T) -> T { return x }
