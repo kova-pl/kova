@@ -500,6 +500,18 @@ fn dag_targs_are_concrete(hir: TypedHir, targs: DomainVec[u32]) -> bool {
     return targs.len() > 0
 }
 
+// Imported signatures can intern concrete unique types even when no body
+// uses them. PIR registers cleanup for bindings and lowers explicit drop
+// arguments from expressions. Keep the full scan for any unique value so
+// nested field drops are covered, including in newly specialized bodies.
+fn dag_may_need_drop_templates(hir: TypedHir) -> bool {
+    for local in hir.locals { if hir.pool.is_unique(local.type_id) { return true } }
+    for stmt in hir.stmts { if hir.pool.is_unique(stmt.type_id) { return true } }
+    for pat in hir.pats { if hir.pool.is_unique(pat.type_id) { return true } }
+    for expr in hir.exprs { if hir.pool.is_unique(expr.type_id) { return true } }
+    return false
+}
+
 fn dag_find_missing_template_pids(shared: DagSharedContext, hir: TypedHir, dep_q: DomainVec[u32],
                                   loaded_hir: DomainVec[bool], out_missing: DomainVec[u32]) -> void {
     let missing_links = DomainVec[String].with_capacity(8)
@@ -526,7 +538,8 @@ fn dag_find_missing_template_pids(shared: DagSharedContext, hir: TypedHir, dep_q
     // 2. Also collect imported generic `Drop.drop` methods ONLY for *concrete* generic `@unique` structs
     // (mirroring `kova_hir_mono.kova` `mono_targs_are_concrete`, never triggering on unspecialized templates!).
     let mut ti: i64 = 0
-    while ti < hir.pool.types.len() {
+    let need_drops = dag_may_need_drop_templates(hir)
+    while need_drops && ti < hir.pool.types.len() {
         let tid_d = hir_u32(ti)
         let trow_d = hir.pool.type_row(tid_d)
         ti += 1
