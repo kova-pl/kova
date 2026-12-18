@@ -13,6 +13,7 @@
 #include "keel/runtime/rt_stackless.h"
 #include "keel/runtime/rt_sync.h"
 #include "keel/runtime/rt_types.h"
+#include "../../runtime/native/rt_stackless_internal.h"
 
 #include <inttypes.h>
 #include <stdarg.h>
@@ -1151,10 +1152,28 @@ static void test_tcp_connect_addr_detached_and_cancel_ownership(void) {
     keel_tcp_close(listener);
 }
 
+/* Manually driven contexts have no scheduler waker. Supply the same
+ * wait target as block_on so registrations can park before cancellation. */
+static keel_task_ctx_t* create_wait_ctx(void) {
+    keel_task_ctx_t* ctx = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
+    keel_sl_sync_wait_t* sw = calloc(1, sizeof(*sw));
+    require(ctx && sw && keel_os_mutex_init(&sw->gate) && keel_os_cond_init(&sw->cond),
+            "wait context setup failed");
+    atomic_init(&sw->refs, 1);
+    ctx->sync_wait = sw;
+    ctx->is_sync_block_on = 1;
+    return ctx;
+}
+
+static void free_wait_ctx(keel_task_ctx_t* ctx) {
+    keel_carrier_waker_t waker = kova_sl_ctx_waker(ctx);
+    keel_task_ctx_free(ctx);
+    keel_waker_release(waker);
+}
+
 static void test_waitop_and_select_destroy_under_foreign_tls(void) {
-    keel_task_ctx_t* ctx_a = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
-    keel_task_ctx_t* ctx_b = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
-    require(ctx_a != NULL && ctx_b != NULL, "ctx create failed");
+    keel_task_ctx_t* ctx_a = create_wait_ctx();
+    keel_task_ctx_t* ctx_b = create_wait_ctx();
 
     /* 1. WaitOp frame destroyed while TLS points to a different task ctx. */
     keel_comutex_t mutex;
@@ -1195,18 +1214,17 @@ static void test_waitop_and_select_destroy_under_foreign_tls(void) {
     keel_sl_swap_ctx(prev);
 
     keel_mpmc_chan_destroy(ch);
-    keel_task_ctx_free(ctx_b);
-    keel_task_ctx_free(ctx_a);
+    free_wait_ctx(ctx_b);
+    free_wait_ctx(ctx_a);
 }
 
 static void test_singleflight_promoted_leader_cancel_and_reuse(void) {
     keel_singleflight_t sf;
     keel_singleflight_init(&sf);
 
-    keel_task_ctx_t* ctx1 = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
-    keel_task_ctx_t* ctx2 = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
-    keel_task_ctx_t* ctx3 = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
-    require(ctx1 != NULL && ctx2 != NULL && ctx3 != NULL, "sf ctx create failed");
+    keel_task_ctx_t* ctx1 = create_wait_ctx();
+    keel_task_ctx_t* ctx2 = create_wait_ctx();
+    keel_task_ctx_t* ctx3 = create_wait_ctx();
 
     /* Scenario A: Leader 1 abandons -> Waiter 2 promoted to Leader -> canceled before resume ->
      * subsequent Request 3 on the same key must cleanly become Leader and commit. */
@@ -1268,9 +1286,9 @@ static void test_singleflight_promoted_leader_cancel_and_reuse(void) {
     /* ctx3 already received shared value; canceling before resume must free once cleanly. */
     require(keel_sl_trampoline_cancel(ctx3) == KEEL_POLL_READY, "ctx3 shared-value cancel failed");
 
-    keel_task_ctx_free(ctx3);
-    keel_task_ctx_free(ctx2);
-    keel_task_ctx_free(ctx1);
+    free_wait_ctx(ctx3);
+    free_wait_ctx(ctx2);
+    free_wait_ctx(ctx1);
 }
 
 int main(void) {
