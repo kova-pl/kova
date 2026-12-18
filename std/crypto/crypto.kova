@@ -11,8 +11,17 @@ import sha256
 import std.json
 import std.internal.rt
 
+extern "C" fn keel_rt_crypto_hmac_sha256(key: *const u8, key_len: usize,
+    msg: *const u8, msg_len: usize, output: *mut u8) -> i32
+extern "C" fn keel_rt_crypto_constant_time_eq(a: *const u8, b: *const u8, len: usize) -> i32
+extern "C" fn keel_rt_crypto_provider_active() -> i32
+
+pub fn provider_active() -> bool {
+    return unsafe { keel_rt_crypto_provider_active() } != 0
+}
+
 pub fn sha256_hex_bytes_buf(input: Bytes) -> String {
-    return sha256_hex_bytes(ByteString.from_slice(input.as_slice()))
+    return sha256_hex_slice(input.as_slice())
 }
 
 fn hmac_pad(mut block: HashBlock, pad: u32) -> HashBlock {
@@ -24,11 +33,7 @@ fn hmac_pad(mut block: HashBlock, pad: u32) -> HashBlock {
     return block
 }
 
-pub fn hmac_sha256_hex(key: String, msg: String) -> String {
-    return hmac_sha256_hex_bytes(ByteString.from_str(key), ByteString.from_str(msg))
-}
-
-fn hmac_sha256(key: ByteString, msg: ByteString) -> HashWords {
+fn hmac_sha256_pure(key: ByteString, msg: ByteString) -> HashWords {
     let key_block = if key.len() > 64 {
         hash_block(sha256_finish(hash_iv(), key, 0), zero_hash_words())
     } else {
@@ -44,12 +49,98 @@ fn hmac_sha256(key: ByteString, msg: ByteString) -> HashWords {
     return sha256_compress(outer_state, final_block)
 }
 
+fn hmac_sha256_native_raw(key_ptr: *const u8, key_len: i64, msg_ptr: *const u8, msg_len: i64) -> Result[Bytes, i32] {
+    if key_len < 0 || msg_len < 0 { return Err(-1) }
+    let mut out = Bytes.try_with_capacity(32) catch { return Err(-2) }
+    let status = unsafe {
+        keel_rt_crypto_hmac_sha256(key_ptr, builtin.lossy_to[usize](key_len),
+            msg_ptr, builtin.lossy_to[usize](msg_len), out.as_mut_ptr())
+    }
+    if status == 0 {
+        out.set_len(32)
+        return Ok(out)
+    }
+    out.drop()
+    return Err(status)
+}
+
+fn bytes_to_hash_words(buf: []u8) -> HashWords {
+    let mut words: [8]u32 = [0; 8]
+    let mut i = 0
+    while i < 8 {
+        let base = i * 4
+        let a = builtin.to[u32](buf[base])
+        let b = builtin.to[u32](buf[base + 1])
+        let c = builtin.to[u32](buf[base + 2])
+        let d = builtin.to[u32](buf[base + 3])
+        words[i] = (a << 24) | (b << 16) | (c << 8) | d
+        i += 1
+    }
+    return HashWords {
+        a: words[0], b: words[1], c: words[2], d: words[3],
+        e: words[4], f: words[5], g: words[6], h: words[7],
+    }
+}
+
+fn hmac_sha256(key: ByteString, msg: ByteString) -> HashWords {
+    match key.to_bytes() {
+        Ok(move key_buf) => {
+            defer key_buf.drop()
+            match msg.to_bytes() {
+                Ok(move msg_buf) => {
+                    defer msg_buf.drop()
+                    match hmac_sha256_native_raw(key_buf.as_slice().as_ptr(), key_buf.len(),
+                        msg_buf.as_slice().as_ptr(), msg_buf.len()) {
+                        Ok(move digest) => {
+                            defer digest.drop()
+                            let words = bytes_to_hash_words(digest.as_slice())
+                            return words
+                        },
+                        Err(_) => {},
+                    }
+                },
+                Err(_) => {},
+            }
+        },
+        Err(_) => {},
+    }
+    return hmac_sha256_pure(key, msg)
+}
+
+pub fn hmac_sha256_bytes(key: []u8, msg: []u8) -> Result[Bytes, CryptoErr] {
+    match hmac_sha256_native_raw(key.as_ptr(), key.len(), msg.as_ptr(), msg.len()) {
+        Ok(move digest) => { return Ok(digest) },
+        Err(status) => {
+            if status != -3 { return Err(crypto_err(status)) }
+        },
+    }
+    return hash_words_to_bytes(hmac_sha256_pure(ByteString.from_slice(key), ByteString.from_slice(msg)))
+}
+
+pub fn hmac_sha256_hex(key: String, msg: String) -> String {
+    let key_ptr = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](string_base(key))) }
+    let msg_ptr = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](string_base(msg))) }
+    match hmac_sha256_native_raw(key_ptr, key.len(), msg_ptr, msg.len()) {
+        Ok(move digest) => { return digest_bytes_to_hex(move digest) },
+        Err(_) => {},
+    }
+    return hash_hex(hmac_sha256_pure(ByteString.from_str(key), ByteString.from_str(msg)), false)
+}
+
 pub fn hmac_sha256_hex_bytes(key: ByteString, msg: ByteString) -> String {
     return hash_hex(hmac_sha256(key, msg), false)
 }
 
+pub fn hmac_sha256_hex_slice(key: []u8, msg: []u8) -> String {
+    match hmac_sha256_native_raw(key.as_ptr(), key.len(), msg.as_ptr(), msg.len()) {
+        Ok(move digest) => { return digest_bytes_to_hex(move digest) },
+        Err(_) => {},
+    }
+    return hash_hex(hmac_sha256_pure(ByteString.from_slice(key), ByteString.from_slice(msg)), false)
+}
+
 pub fn hmac_sha256_hex_bytes_buf(key: Bytes, msg: Bytes) -> String {
-    return hmac_sha256_hex_bytes(ByteString.from_slice(key.as_slice()), ByteString.from_slice(msg.as_slice()))
+    return hmac_sha256_hex_slice(key.as_slice(), msg.as_slice())
 }
 
 struct BlakeLane {
@@ -181,6 +272,30 @@ pub fn blake3_hex_bytes_buf(input: Bytes) -> String {
     return blake3_hex_bytes(ByteString.from_slice(input.as_slice()))
 }
 
+// Constant-time byte slice equality. Length is public.
+pub fn constant_time_eq(a: []u8, b: []u8) -> bool {
+    let length = a.len()
+    if length != b.len() {
+        return false
+    }
+    if length == 0 {
+        return true
+    }
+    let status = unsafe {
+        keel_rt_crypto_constant_time_eq(a.as_ptr(), b.as_ptr(), builtin.lossy_to[usize](length))
+    }
+    if status == 1 { return true }
+    if status == 0 { return false }
+    if status != -3 { return false }
+    let mut difference: u8 = 0
+    let mut i = 0
+    while i < length {
+        difference |= a[i] ^ b[i]
+        i += 1
+    }
+    return difference == 0
+}
+
 // String length is public. For equal lengths, visit every byte and combine
 // differences before deciding equality.
 pub fn ct_eq(a: String, b: String) -> bool {
@@ -188,8 +303,19 @@ pub fn ct_eq(a: String, b: String) -> bool {
     if length != b.len() {
         return false
     }
+    if length == 0 {
+        return true
+    }
     let left_base = string_base(a)
     let right_base = string_base(b)
+    let left_ptr = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](left_base)) }
+    let right_ptr = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](right_base)) }
+    let status = unsafe {
+        keel_rt_crypto_constant_time_eq(left_ptr, right_ptr, builtin.lossy_to[usize](length))
+    }
+    if status == 1 { return true }
+    if status == 0 { return false }
+    if status != -3 { return false }
     let mut difference = 0
     let mut i = 0
     while i < length {

@@ -10,6 +10,19 @@ const SEED_BYTES: i64 = 32
 const PUBLIC_KEY_BYTES: i64 = 32
 const SIGNATURE_BYTES: i64 = 64
 
+extern "C" fn keel_rt_crypto_ed25519_public(seed: *const u8, public_key: *mut u8) -> i32
+extern "C" fn keel_rt_crypto_ed25519_sign(seed: *const u8, msg: *const u8, msg_len: usize, signature: *mut u8) -> i32
+extern "C" fn keel_rt_crypto_ed25519_verify(public_key: *const u8, msg: *const u8, msg_len: usize, signature: *const u8) -> i32
+
+fn ed25519_provider_err(status: i32) -> CryptoErr {
+    return match status {
+        -1 => CryptoErr.InvalidArgument,
+        -3 => CryptoErr.BackendUnavailable,
+        -4 => CryptoErr.AuthenticationFailed,
+        _ => CryptoErr.System,
+    }
+}
+
 // FIPS 180-4 §4.2.3.
 fn sha512_constants() -> [80]u64 {
     return [
@@ -481,6 +494,18 @@ fn public_key_bytes(seed: []u8) -> Result[Bytes, CryptoErr] {
     if seed.len() != SEED_BYTES { return Err(CryptoErr.InvalidArgument) }
     let mut key = Bytes.try_with_capacity(PUBLIC_KEY_BYTES) catch { return Err(CryptoErr.System) }
 
+    let native_status = unsafe(ffi) {
+        keel_rt_crypto_ed25519_public(seed.as_ptr(), key.as_mut_ptr())
+    }
+    if native_status == 0 {
+        key.set_len(PUBLIC_KEY_BYTES)
+        return Ok(key)
+    }
+    if native_status != -3 {
+        key.drop()
+        return Err(ed25519_provider_err(native_status))
+    }
+
     let mut expanded = expand_seed(seed)
     let mut secret = scalar_load(expanded, 0)
     expanded = [0; 64]
@@ -488,9 +513,14 @@ fn public_key_bytes(seed: []u8) -> Result[Bytes, CryptoErr] {
     secret = [0; 8]
 
     let address = builtin.lossy_to[i64](builtin.addr(key.as_mut_ptr()))
-    for i in 0..32 { unsafe { ptr_store[u8](address, i, encoded[i]) } }
+    for i in 0..32 { unsafe(mem) { ptr_store[u8](address, i, encoded[i]) } }
     key.set_len(PUBLIC_KEY_BYTES)
     return Ok(key)
+}
+
+// Derive a 32-byte public key from a secret 32-byte seed slice.
+pub fn public_key(seed: []u8) -> Result[Bytes, CryptoErr] {
+    return public_key_bytes(seed)
 }
 
 // Derive a 32-byte public key from a secret 32-byte seed.
@@ -502,6 +532,19 @@ pub fn public_key_from_seed(seed: Bytes) -> Result[Bytes, CryptoErr] {
 fn sign_seed(seed: []u8, message: []u8) -> Result[Bytes, CryptoErr] {
     if seed.len() != SEED_BYTES { return Err(CryptoErr.InvalidArgument) }
     let mut signature = Bytes.try_with_capacity(SIGNATURE_BYTES) catch { return Err(CryptoErr.System) }
+
+    let native_status = unsafe(ffi) {
+        keel_rt_crypto_ed25519_sign(seed.as_ptr(), message.as_ptr(),
+            builtin.lossy_to[usize](message.len()), signature.as_mut_ptr())
+    }
+    if native_status == 0 {
+        signature.set_len(SIGNATURE_BYTES)
+        return Ok(signature)
+    }
+    if native_status != -3 {
+        signature.drop()
+        return Err(ed25519_provider_err(native_status))
+    }
 
     let mut expanded = expand_seed(seed)
     let mut secret = scalar_load(expanded, 0)
@@ -527,7 +570,7 @@ fn sign_seed(seed: []u8, message: []u8) -> Result[Bytes, CryptoErr] {
     let address = builtin.lossy_to[i64](builtin.addr(signature.as_mut_ptr()))
     for i in 0..32 {
         let word = s[i / 4] >> builtin.lossy_to[u32](8 * (i % 4))
-        unsafe {
+        unsafe(mem) {
             ptr_store[u8](address, i, r[i])
             ptr_store[u8](address, 32 + i, builtin.truncate[u8](word))
         }
@@ -536,14 +579,56 @@ fn sign_seed(seed: []u8, message: []u8) -> Result[Bytes, CryptoErr] {
     return Ok(signature)
 }
 
+// Sign raw message bytes with a secret 32-byte seed slice.
+pub fn sign_bytes(seed: []u8, message: []u8) -> Result[Bytes, CryptoErr] {
+    return sign_seed(seed, message)
+}
+
 // Sign raw message bytes with a secret 32-byte seed.
 // The caller owns the returned 64-byte signature.
 pub fn sign(seed: Bytes, message: Bytes) -> Result[Bytes, CryptoErr] {
     return sign_seed(seed.as_slice(), message.as_slice())
 }
 
+fn verify_native_single(public_key: []u8, message: []u8, signature: []u8) -> i32 {
+    return unsafe(ffi) {
+        keel_rt_crypto_ed25519_verify(public_key.as_ptr(), message.as_ptr(),
+            builtin.lossy_to[usize](message.len()), signature.as_ptr())
+    }
+}
+
 fn verify_message(public_key: []u8, first: []u8, second: Option[[]u8], signature: []u8) -> bool {
     if public_key.len() != PUBLIC_KEY_BYTES || signature.len() != SIGNATURE_BYTES { return false }
+
+    if let Some(tail) = second {
+        if tail.len() == 0 {
+            let status = verify_native_single(public_key, first, signature)
+            if status == 0 { return true }
+            if status != -3 { return false }
+        } else if first.len() == 0 {
+            let status = verify_native_single(public_key, tail, signature)
+            if status == 0 { return true }
+            if status != -3 { return false }
+        } else {
+            let total = first.len() + tail.len()
+            match Bytes.try_with_capacity(total) {
+                Ok(move raw_combined) => {
+                    let mut combined = move raw_combined
+                    defer combined.drop()
+                    combined.append_bytes(first) catch { return false }
+                    combined.append_bytes(tail) catch { return false }
+                    let status = verify_native_single(public_key, combined.as_slice(), signature)
+                    if status == 0 { return true }
+                    if status != -3 { return false }
+                },
+                Err(_) => {},
+            }
+        }
+    } else {
+        let status = verify_native_single(public_key, first, signature)
+        if status == 0 { return true }
+        if status != -3 { return false }
+    }
 
     let key_address = builtin.lossy_to[i64](builtin.addr(public_key.as_ptr()))
     let sig_address = builtin.lossy_to[i64](builtin.addr(signature.as_ptr()))
@@ -551,9 +636,9 @@ fn verify_message(public_key: []u8, first: []u8, second: Option[[]u8], signature
     let mut r_bytes: [32]u8 = [0; 32]
     let mut sig_bytes: [64]u8 = [0; 64]
     for i in 0..32 {
-        key_bytes[i] = unsafe { ptr_load[u8](key_address, i) }
-        r_bytes[i] = unsafe { ptr_load[u8](sig_address, i) }
-        sig_bytes[32 + i] = unsafe { ptr_load[u8](sig_address, 32 + i) }
+        key_bytes[i] = unsafe(mem) { ptr_load[u8](key_address, i) }
+        r_bytes[i] = unsafe(mem) { ptr_load[u8](sig_address, i) }
+        sig_bytes[32 + i] = unsafe(mem) { ptr_load[u8](sig_address, 32 + i) }
     }
     let s = scalar_load(sig_bytes, 32)
     let (_, borrow) = scalar_subtract_order(s)
@@ -568,6 +653,16 @@ fn verify_message(public_key: []u8, first: []u8, second: Option[[]u8], signature
     let right = point_add(r, point_multiply(a, k))
     return field_equal(field_mul(left.x, right.z), field_mul(right.x, left.z)) &&
         field_equal(field_mul(left.y, right.z), field_mul(right.y, left.z))
+}
+
+// Verify a signature over message bytes using slice views (RFC 8032 strict).
+pub fn verify_bytes(public_key: []u8, message: []u8, signature: []u8) -> bool {
+    return verify_message(public_key, message, None, signature)
+}
+
+// Verify a signature over two contiguous message slices without copying when empty.
+pub fn verify_bytes_parts(public_key: []u8, first: []u8, second: []u8, signature: []u8) -> bool {
+    return verify_message(public_key, first, Some(second), signature)
 }
 
 // Return false for malformed keys or signatures and for signature mismatches.
@@ -592,6 +687,10 @@ impl KeyPair {
     pub fn public_key(self) -> Result[Bytes, CryptoErr] {
         let key = self.verification_key.slice_copy(0, PUBLIC_KEY_BYTES) catch { return Err(CryptoErr.System) }
         return Ok(key)
+    }
+
+    pub fn sign_bytes(self, message: []u8) -> Result[Bytes, CryptoErr] {
+        return sign_seed(self.seed.as_slice(), message)
     }
 
     pub fn sign(self, message: Bytes) -> Result[Bytes, CryptoErr] {
