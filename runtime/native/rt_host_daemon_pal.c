@@ -104,16 +104,27 @@ int kd_output(int fd, const char *buf, int64_t size) {
     }
     return 1;
 }
-int kd_lock(const char *path, int blocking) {
+static int lock_file(const char *path, int mode) {
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
-    while (flock(fd, LOCK_EX | (blocking ? 0 : LOCK_NB))) {
+    while (flock(fd, mode)) {
         if (errno == EINTR) continue;
+        int busy = errno == EWOULDBLOCK || errno == EAGAIN;
         close(fd);
-        return -1;
+        return busy ? -2 : -1;
     }
     return fd;
 }
+
+int kd_lock(const char *path, int blocking) {
+    int result = lock_file(path, LOCK_EX | (blocking ? 0 : LOCK_NB));
+    return result < 0 ? -1 : result;
+}
+
+int kova_pal_flock(const char *path, int shared) {
+    return lock_file(path, LOCK_NB | (shared ? LOCK_SH : LOCK_EX));
+}
+void kova_pal_unlock(int fd) { close(fd); }
 
 int kd_peer(int fd) {
 #ifdef __linux__
@@ -306,6 +317,8 @@ int kova_pal_host_posix(void) { return -3; }
 int kova_pal_unix_bind(const char *p, int64_t n) { return -3; }
 int64_t kd_chunk(int fd, void *buf, int64_t size) { return -1; }
 int kd_output(int fd, const char *buf, int64_t size) { return 0; }
+int kova_pal_flock(const char *p, int s) { return -3; }
+void kova_pal_unlock(int fd) {}
 int kd_lock(const char *p, int b) { return -1; }
 int kd_peer(int fd) { return 0; }
 int kd_add(int fd) { return -1; }

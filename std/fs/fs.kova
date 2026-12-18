@@ -810,3 +810,50 @@ pub fn write_bytes(path: String, data: []u8) -> Result[void, FsErr] {
 pub fn write_string(path: String, text: String) -> Result[void, FsErr] {
     return write_bytes(path, text.as_bytes())
 }
+
+// Host path operations use ambient filesystem permissions, never an OsFs root.
+extern "C" fn keel_cap_require(bit: u64) -> bool
+extern "C" fn kova_pal_flock(path: String, shared: i32) -> i32
+@no_suspend
+extern "C" fn kova_pal_unlock(fd: i32)
+extern "C" fn keel_default_reactor() -> usize
+extern "C" fn keel_cancel_current() -> usize
+extern "C" fn keel_reactor_sleep_ns(reactor: usize, duration: u64, cancel: usize) -> i32
+
+@experimental(reason: "Advisory POSIX locks")
+@unique
+pub struct FileLock { fd: i32 }
+
+impl FileLock {
+    pub fn unlock(move self) { self.drop() }
+}
+
+impl Drop for FileLock {
+    fn drop(move self) { unsafe { kova_pal_unlock(self.fd) } }
+}
+
+fn lock_attempt(path: String, shared: i32) -> Result[Option[FileLock], FsErr] {
+    if path == "" || has_nul(path) { return Err(FsErr.InvalidPath) }
+    if !unsafe { keel_cap_require(2) } { return Err(FsErr.PermissionDenied) }
+    let fd = unsafe { kova_pal_flock(path, shared) }
+    if fd == -3 { return Err(FsErr.Unsupported) }
+    if fd == -2 { return Ok(None) }
+    if fd < 0 { return Err(FsErr.Other) }
+    return Ok(Some(FileLock { fd: fd }))
+}
+
+/// None means another holder conflicts. The lock file remains after unlock.
+@experimental(reason: "Advisory POSIX locks")
+pub fn try_lock_exclusive(path: String) -> Result[Option[FileLock], FsErr] {
+    return lock_attempt(path, 0)
+}
+
+@experimental(reason: "Advisory POSIX locks")
+pub fn lock_shared(path: String) -> Result[FileLock, FsErr] {
+    while true {
+        if let Some(move lock) = try lock_attempt(path, 1) { return Ok(lock) }
+        // flock has no readiness event. Park the task between nonblocking tries.
+        let rc = unsafe { keel_reactor_sleep_ns(keel_default_reactor(), 1000000, keel_cancel_current()) }
+        if rc != 0 { return Err(FsErr.Other) }
+    }
+}
