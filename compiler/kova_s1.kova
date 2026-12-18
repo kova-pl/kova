@@ -1,34 +1,38 @@
+//! Zero-KIR Stage-1 Compiler Entrypoint (`kova_s1`).
+//! Dispatches `build`, `run`, `check`, `test` exclusively through the Zero-KIR
+//! pipeline (`kova_syntax -> kova_hir -> hir_to_cbpir -> kova_query_build`),
+//! alongside `fmt`, `lint`, `lsp`, `doc`, `query`, `sysroot`, `daemon`, `dev`, `obs`.
 package kova_stage1
 
-import kova_s1_frontend
-import kova_s1_codegen
 import kova_s1_driver
 import driver_query.{driver_query_cli}
-import host_tidy_imports
+import driver_main
+import driver_cli
+import driver_fmt_lint
+import driver_lsp
+import driver_lsp_semantic
+import driver_stdio
+import fmt_layout
+import host_obs_cli
+import host_frontend_cache
 import build_cas
+import runtime_abi
+import stage1.storage.vec.{DomainVec}
+import std.mem.{ArenaMgr}
 // Native runtime wait calls are needed even before the runtime archive exists.
 import rt.sync.wait_core_exports
+
+extern "C" fn keel_llvm_bridge_worker_entry(arg: String) -> i32
 
 fn stage1_version() -> String { return "0.5.0" }
 
 @allow(W1210, reason: "Command storage scales with project size and retires on driver exit")
 fn main() -> i64 {
     let argc = unsafe { keel_argc() }
-    if argc >= 3 {
+    if argc == 3 {
         let command = unsafe { keel_argv(1) }
-        if argc == 3 && command == "__internal_llvm_worker" {
+        if command == "__internal_llvm_worker" {
             return builtin.to[i64](unsafe { keel_llvm_bridge_worker_entry(keel_argv(2)) })
-        }
-        if command == "check" {
-            let mut index = 2
-            while index < argc {
-                if (unsafe { keel_argv(index) }) == "--analysis-worker" {
-                    if argc == 3 { return host_run_analysis_worker(stage1_worker_analyze) }
-                    cli_error("use kova check --analysis-worker without additional arguments")
-                    return 2
-                }
-                index += 1
-            }
         }
     }
     stage1_init_streams()
@@ -43,9 +47,6 @@ fn main() -> i64 {
     let arena = ArenaMgr.unbounded()
     defer arena.destroy()
     return with (mem: arena) {
-        if argc >= 3 && argv.index_get(1) == "inspect" && argv.index_get(2) == "wire-shape" {
-            return inspect_wire_cli(argc)
-        }
         if argc >= 2 && argv.index_get(1) == "query" {
             return driver_query_cli(argv, stage1_version(), stage1_stdout, stage1_stderr)
         }
@@ -54,34 +55,32 @@ fn main() -> i64 {
             return 0
         }
         if let Some(status) = host_obs_cli(argv) { return status }
-        if argv.len() > 1 && argv.index_get(1) == "tidy" {
-            let args = hps_argv(2)
-            defer args.drop()
-            return host_run_tidy(args, stage1_tidy_imports)
-        }
         let gc_roots = DomainVec[String].new()
         defer gc_roots.drop()
         defer {
-            if !gc_roots.is_empty() { host_cache_gc_launch(gc_roots, hcd_compiler_path()) }
+            if !gc_roots.is_empty() { host_cache_gc_launch(gc_roots, compiler) }
         }
-        stage1_frontend(|scope: HfcScope| {
-            let mut frontend = scope
-            frontend.gc_queue = Some(HostCacheGcQueue { arena: arena, roots: gc_roots })
-            let services = DriverServices {
-                version: stage1_version(), compiler: compiler,
-                compile: |plan: DriverCommandPlan, project: i64, index: i64| {
-                    return stage1_compile_target(Some(frontend), plan, project, index)
-                },
-                special: |plan: DriverCommandPlan| { return stage1_special(Some(frontend), plan) },
-                format: fmt_format_source, analyze: stage1_analysis,
-                c_interface: stage1_c_interface, read: stage1_read_stdin,
-                out: stage1_stdout, err: stage1_stderr, query: lsp_semantic_query,
-            }
-            return driver_main_with_compiler(argv, services, Some(DriverExecutable {
-                compile: |plan: DriverCommandPlan| { return stage1_dispatch_compiler(Some(frontend), plan) },
-                analyze_overlay: stage1_lint_analysis_with_perf,
-                fetch: stage1_fetch, lsp: driver_lsp_run_stdio,
-            }))
-        })
+        let frontend = HfcScope { cache_override: "", gc_queue: Some(HostCacheGcQueue { arena: arena, roots: gc_roots }) }
+        let services = DriverServices {
+            version: stage1_version(),
+            compiler: compiler,
+            compile: |plan: DriverCommandPlan, _project: i64, _index: i64| {
+                return stage1_dispatch_compiler(Some(frontend), plan)
+            },
+            special: |plan: DriverCommandPlan| { return stage1_special(Some(frontend), plan) },
+            format: fmt_format_source,
+            analyze: stage1_analysis,
+            c_interface: stage1_c_interface,
+            read: stage1_read_stdin,
+            out: stage1_stdout,
+            err: stage1_stderr,
+            query: lsp_semantic_query,
+        }
+        driver_main_with_compiler(argv, services, Some(DriverExecutable {
+            compile: |plan: DriverCommandPlan| { return stage1_dispatch_compiler(Some(frontend), plan) },
+            analyze_overlay: stage1_lint_analysis_with_perf,
+            fetch: stage1_fetch,
+            lsp: driver_lsp_run_stdio,
+        }))
     }
 }

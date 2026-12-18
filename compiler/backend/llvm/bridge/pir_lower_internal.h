@@ -194,6 +194,7 @@ struct PirCleanupEntry {
     enum class Kind { DeferBlock, MemPop, CtxPop, BufFree } kind = Kind::DeferBlock;
     llvm::Value* arg0 = nullptr;
     llvm::Value* arg1 = nullptr;
+    bool is_errdefer = false;
 };
 
 struct PirLocalSlot {
@@ -389,7 +390,8 @@ private:
     bool eval_val(FnCtx& fctx, uint32_t val_or_inst_id, PirVal& out, std::string& err);
     bool eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std::string& err);
     bool coerce_val(FnCtx& fctx, const PirVal& in, uint32_t dst_type_id, PirVal& out, std::string& err);
-    bool emit_cleanups_to(FnCtx& fctx, size_t base_depth, std::string& err);
+    bool emit_cleanups_to(FnCtx& fctx, size_t base_depth, std::string& err,
+                          llvm::Value* is_err_ret = nullptr);
     bool emit_return(FnCtx& fctx, const PirVal& val, bool run_cleanups, std::string& err);
     bool emit_cast(FnCtx& fctx, const PirVal& src, uint32_t dst_tid, PirVal& out, std::string& err);
     bool emit_binary(FnCtx& fctx, const cbpir::CbpirInst& ins, const PirVal& lhs, const PirVal& rhs,
@@ -422,6 +424,7 @@ private:
     std::vector<bool> fn_is_dps_sret_;
     std::vector<bool> fn_is_compact_res_;
     std::unordered_map<uint32_t, llvm::GlobalVariable*> tls_globals_;
+    std::unordered_map<uint32_t, PirPlace> tls_by_sym_;
     std::unordered_map<uint32_t, llvm::GlobalVariable*> vtable_globals_;
     std::unordered_map<std::string, uint64_t> ctx_slot_ids_;
     std::unordered_map<std::string, uint32_t> private_trait_vtable_; // trait_name -> unique vtable global idx

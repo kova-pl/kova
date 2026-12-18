@@ -489,9 +489,11 @@ Status emit_in_worker(keel_llvm_bridge_cgu& cgu, const char* path, const char* d
     if (const auto ec = files.create())
         return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot create LLVM worker directory: " + ec.message());
     const auto bitcode = files.path("module.bc");
-    const auto status = write_output_file(bitcode, [&](llvm::raw_ostream& out) {
-        llvm::WriteBitcodeToFile(*cgu.module, out);
-    }, error);
+    const auto status = run_with_worker_stack([&] {
+        return write_output_file(bitcode, [&](llvm::raw_ostream& out) {
+            llvm::WriteBitcodeToFile(*cgu.module, out);
+        }, error);
+    });
     if (status != KEEL_LLVM_BRIDGE_OK)
         return status;
     const auto level = std::to_string(static_cast<unsigned>(cgu.machine->getOptLevel()));
@@ -784,7 +786,9 @@ void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level, u
     }
     llvm::PassBuilder builder(cgu.machine.get());
     llvm::ModulePassManager pipeline;
-    pipeline.addPass(builder.buildPerModuleDefaultPipeline(level));
+    pipeline.addPass(level == llvm::OptimizationLevel::O0
+        ? builder.buildO0DefaultPipeline(level)
+        : builder.buildPerModuleDefaultPipeline(level));
     if (sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS)
         pipeline.addPass(llvm::AddressSanitizerPass(llvm::AddressSanitizerOptions{}));
     if (sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_THREAD) {
@@ -1047,13 +1051,14 @@ Status keel_llvm_bridge_cgu_lower_pir(keel_llvm_bridge_cgu* cgu, const uint8_t* 
         module->setDataLayout(dl);
 
         std::string lower_err;
-        if (!keel::pir::lower_cbpir_to_module(view, cfg, cgu->context, *module, lower_err))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR,
-                        lower_err.empty() ? "CBPIR lowering failed" : lower_err);
-
-        const auto status = verify_loaded_module(*cgu, *module, error);
-        if (status != KEEL_LLVM_BRIDGE_OK)
-            return status;
+        const auto lower_status = run_with_worker_stack([&] {
+            if (!keel::pir::lower_cbpir_to_module(view, cfg, cgu->context, *module, lower_err))
+                return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR,
+                            lower_err.empty() ? "CBPIR lowering failed" : lower_err);
+            return verify_loaded_module(*cgu, *module, error);
+        });
+        if (lower_status != KEEL_LLVM_BRIDGE_OK)
+            return lower_status;
         cgu->module = std::move(module);
         cgu->state = State::Loaded;
         return KEEL_LLVM_BRIDGE_OK;

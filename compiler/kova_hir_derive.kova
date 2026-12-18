@@ -604,7 +604,7 @@ fn hdrv_emit_error(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolve
     }
     buf_push_str(out, "        }\n    }\n}\n")
 
-    // Emit `@from` conversions
+    // Emit `@from` conversions (`impl From[Inner] for T` for every `@from` variant, plus inherent `from` if single)
     let mut from_count: i64 = 0
     let mut single_vname = ""
     let mut single_inner = ""
@@ -615,14 +615,16 @@ fn hdrv_emit_error(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolve
         let (has_f, _) = hdrv_find_ann_raw(arena, vn_ast.data3, "from")
         if has_f && v.payload_len == 1 {
             from_count += 1
-            single_vname = hir.pool.sym_text(v.name_sym)
-            single_inner = hdrv_type_spelling(hir, hir.extra_u32.index_get(hir_i64(v.payload_start)))
+            let vname = hir.pool.sym_text(v.name_sym)
+            let inner_sp = hdrv_type_spelling(hir, hir.extra_u32.index_get(hir_i64(v.payload_start)))
+            single_vname = vname
+            single_inner = inner_sp
+            buf_push_str(out, "impl From[" + inner_sp + "] for " + tname + " {\n    pub fn from(value: " + inner_sp + ") -> " + tname + " {\n        return " + tname + "." + vname + "(value)\n    }\n}\n")
         }
         i += 1
     }
-    if from_count == 1 && !hdrv_has_method(hir, td.type_id, "from") {
-        buf_push_str(out, "impl " + tname + " {\n    pub fn from(value: " + single_inner + ") -> " + tname + " {\n        return " + tname + "." + single_vname + "(value)\n    }\n}\n")
-    }
+    // Note: each `@from` variant already emits `impl From[Inner] for T { pub fn from(...) }`;
+    // avoid emitting a duplicate inherent `impl T { pub fn from(...) }` that collides on `T.from$t$Inner`.
 }
 
 // ── @derive(SqlRow) Synthesis for TypedHir ────────────────────────────────────
@@ -635,52 +637,183 @@ fn hdrv_emit_sql_row(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResol
     let hdr = hir_i64(decl.data1)
     let f_ast_start = hir_i64(arena.extra_at(hir_u32(hdr + 2)))
 
-    buf_push_str(out, "impl SqlRowModel for " + tname + " {\n    pub fn sql_fields(fields: Vec[SqlRowField]) -> void {\n")
+    buf_push_str(out, "impl SqlRowModel for " + tname + " {\n    pub fn sql_fields(mut fields: Vec[SqlRowField]) -> void {\n")
     let mut i: i64 = 0
     while i < hir_i64(td.field_len) {
         let f = hir.fields.index_get(hir_i64(td.field_start) + i)
         let fname = hir.pool.sym_text(f.name_sym)
         let fn_ast = arena.node(arena.extra_at(hir_u32(f_ast_start + i)))
         let (has_s, sraw) = hdrv_find_ann_raw(arena, fn_ast.data3, "sql")
-        let mut col = fname
-        if has_s {
-            if let Some(c) = hdrv_extract_named_str(sraw, "name") { col = c }
-            else if let Some(c2) = hdrv_extract_named_str(sraw, "column") { col = c2 }
+        let is_flatten = has_s && hdrv_has_named_true(sraw, "flatten")
+        if is_flatten {
+            let frow = hir.pool.type_row(f.type_id)
+            if frow.def_id != HIR_NONE && hir_i64(frow.def_id) < hir.types.len() {
+                let ftd = hir.types.index_get(hir_i64(frow.def_id))
+                let mut fj: i64 = 0
+                while fj < hir_i64(ftd.field_len) {
+                    let sf = hir.fields.index_get(hir_i64(ftd.field_start) + fj)
+                    let sfname = hir.pool.sym_text(sf.name_sym)
+                    let sf_opt = hir.pool.type_row(sf.type_id).kind == HIR_TY_OPT
+                    buf_push_str(out, "        fields.push(SqlRowField { name: " + hdrv_quote(sfname) + ", nullable: " + (if sf_opt { "true" } else { "false" }) + " })\n")
+                    fj += 1
+                }
+            }
+        } else {
+            let mut col = fname
+            if has_s {
+                if let Some(c) = hdrv_extract_named_str(sraw, "name") { col = c }
+                else if let Some(c2) = hdrv_extract_named_str(sraw, "column") { col = c2 }
+            }
+            let is_opt = hir.pool.type_row(f.type_id).kind == HIR_TY_OPT
+            buf_push_str(out, "        fields.push(SqlRowField { name: " + hdrv_quote(col) + ", nullable: " + (if is_opt { "true" } else { "false" }) + " })\n")
         }
-        let is_opt = hir.pool.type_row(f.type_id).kind == HIR_TY_OPT
-        buf_push_str(out, "        fields.push(SqlRowField { name: " + hdrv_quote(col) + ", nullable: " + (if is_opt { "true" } else { "false" }) + " })\n")
         i += 1
     }
     buf_push_str(out, "    }\n    @io\n    pub fn sql_decode(columns: []i64, read: fn(i64) -> Result[SqlValue, ScanErr]) -> Result[" + tname + ", ScanErr] {\n")
-    i = 0
-    while i < hir_i64(td.field_len) {
-        buf_push_str(out, "        let __sc" + i64_text(i) + ": i64 = columns[" + i64_text(i) + "]\n")
-        i += 1
-    }
+    let dec_ctor = buf_new()
+    let mut dec_ci: i64 = 0
     i = 0
     while i < hir_i64(td.field_len) {
         let f = hir.fields.index_get(hir_i64(td.field_start) + i)
-        let frow = hir.pool.type_row(f.type_id)
-        let is_opt = frow.kind == HIR_TY_OPT
-        let inner_ty = if is_opt { frow.first } else { f.type_id }
-        let inner_sp = hdrv_type_spelling(hir, inner_ty)
-        buf_push_str(out, "        let __sr" + i64_text(i) + " = try read(__sc" + i64_text(i) + ")\n")
-        if is_opt {
-            buf_push_str(out, "        let __sf" + i64_text(i) + ": Option[" + inner_sp + "] = match __sr" + i64_text(i) + " { .Null => None, __nn => Some(try " + inner_sp + ".scan_value(__nn)) }\n")
+        let fname = hir.pool.sym_text(f.name_sym)
+        let fn_ast = arena.node(arena.extra_at(hir_u32(f_ast_start + i)))
+        let (has_s, sraw) = hdrv_find_ann_raw(arena, fn_ast.data3, "sql")
+        let is_flatten = has_s && hdrv_has_named_true(sraw, "flatten")
+        let is_json = has_s && hdrv_has_named_true(sraw, "json")
+        if i > 0 { buf_push_str(dec_ctor, ", ") }
+        if is_flatten {
+            let frow = hir.pool.type_row(f.type_id)
+            let fsp = hdrv_type_spelling(hir, f.type_id)
+            buf_push_str(dec_ctor, fname + ": " + fsp + " { ")
+            if frow.def_id != HIR_NONE && hir_i64(frow.def_id) < hir.types.len() {
+                let ftd = hir.types.index_get(hir_i64(frow.def_id))
+                let mut fj: i64 = 0
+                while fj < hir_i64(ftd.field_len) {
+                    let sf = hir.fields.index_get(hir_i64(ftd.field_start) + fj)
+                    let sfname = hir.pool.sym_text(sf.name_sym)
+                    let sfsp = hdrv_type_spelling(hir, sf.type_id)
+                    buf_push_str(out, "        let __sr" + i64_text(dec_ci) + " = try read(columns[" + i64_text(dec_ci) + "])\n")
+                    buf_push_str(out, "        let __sf" + i64_text(dec_ci) + ": " + sfsp + " = try " + sfsp + ".scan_value(__sr" + i64_text(dec_ci) + ")\n")
+                    if fj > 0 { buf_push_str(dec_ctor, ", ") }
+                    buf_push_str(dec_ctor, sfname + ": __sf" + i64_text(dec_ci))
+                    dec_ci += 1
+                    fj += 1
+                }
+            }
+            buf_push_str(dec_ctor, " }")
         } else {
-            buf_push_str(out, "        let __sf" + i64_text(i) + ": " + inner_sp + " = try " + inner_sp + ".scan_value(__sr" + i64_text(i) + ")\n")
+            let frow = hir.pool.type_row(f.type_id)
+            let is_opt = frow.kind == HIR_TY_OPT
+            let inner_ty = if is_opt { frow.first } else { f.type_id }
+            let inner_sp = hdrv_type_spelling(hir, inner_ty)
+            buf_push_str(out, "        let __sr" + i64_text(dec_ci) + " = try read(columns[" + i64_text(dec_ci) + "])\n")
+            if is_json {
+                if is_opt {
+                    buf_push_str(out, "        let __sf" + i64_text(dec_ci) + ": Option[" + inner_sp + "] = match __sr" + i64_text(dec_ci) + " { .Null => None, __nn => { let __js = try String.scan_value(__nn); let __jv = " + inner_sp + ".from_json_typed(__js) catch { return Err(ScanErr.InvalidValue) }; Some(__jv) } }\n")
+                } else {
+                    buf_push_str(out, "        let __js" + i64_text(dec_ci) + " = try String.scan_value(__sr" + i64_text(dec_ci) + ")\n")
+                    buf_push_str(out, "        let __sf" + i64_text(dec_ci) + ": " + inner_sp + " = " + inner_sp + ".from_json_typed(__js" + i64_text(dec_ci) + ") catch { return Err(ScanErr.InvalidValue) }\n")
+                }
+            } else if is_opt {
+                buf_push_str(out, "        let __sf" + i64_text(dec_ci) + ": Option[" + inner_sp + "] = match __sr" + i64_text(dec_ci) + " { .Null => None, __nn => Some(try " + inner_sp + ".scan_value(__nn)) }\n")
+            } else {
+                buf_push_str(out, "        let __sf" + i64_text(dec_ci) + ": " + inner_sp + " = try " + inner_sp + ".scan_value(__sr" + i64_text(dec_ci) + ")\n")
+            }
+            buf_push_str(dec_ctor, fname + ": __sf" + i64_text(dec_ci))
+            dec_ci += 1
         }
         i += 1
     }
-    buf_push_str(out, "        return Ok(" + tname + " { ")
-    i = 0
-    while i < hir_i64(td.field_len) {
-        let f = hir.fields.index_get(hir_i64(td.field_start) + i)
-        if i > 0 { buf_push_str(out, ", ") }
-        buf_push_str(out, hir.pool.sym_text(f.name_sym) + ": __sf" + i64_text(i))
-        i += 1
+    buf_push_str(out, "        return Ok(" + tname + " { " + buf_as_str(dec_ctor) + " })\n    }\n}\n")
+    // Emit `impl T { @io pub fn from_row[R: SqlRow](row: R) -> Result[T, ScanErr] { ... } }`
+    if ctx.trait_by_name.contains("SqlRow") && !hdrv_has_method(hir, td.type_id, "from_row") {
+        let col_names = DomainVec[String].with_capacity(hir_i64(td.field_len) + 4)
+        defer col_names.destroy()
+        let decodes = buf_new()
+        let ctor = buf_new()
+        let mut ci_idx: i64 = 0
+        i = 0
+        while i < hir_i64(td.field_len) {
+            let f = hir.fields.index_get(hir_i64(td.field_start) + i)
+            let fname = hir.pool.sym_text(f.name_sym)
+            let fn_ast = arena.node(arena.extra_at(hir_u32(f_ast_start + i)))
+            let (has_s, sraw) = hdrv_find_ann_raw(arena, fn_ast.data3, "sql")
+            let is_flatten = has_s && hdrv_has_named_true(sraw, "flatten")
+            let is_json = has_s && hdrv_has_named_true(sraw, "json")
+            if i > 0 { buf_push_str(ctor, ", ") }
+            if is_flatten {
+                let frow = hir.pool.type_row(f.type_id)
+                let fsp = hdrv_type_spelling(hir, f.type_id)
+                buf_push_str(ctor, fname + ": " + fsp + " { ")
+                if frow.def_id != HIR_NONE && hir_i64(frow.def_id) < hir.types.len() {
+                    let ftd = hir.types.index_get(hir_i64(frow.def_id))
+                    let mut fj: i64 = 0
+                    while fj < hir_i64(ftd.field_len) {
+                        let sf = hir.fields.index_get(hir_i64(ftd.field_start) + fj)
+                        let sfname = hir.pool.sym_text(sf.name_sym)
+                        let sfsp = hdrv_type_spelling(hir, sf.type_id)
+                        col_names.push(sfname)
+                        buf_push_str(decodes, "        let __sv_" + i64_text(ci_idx) + " = try row.value_at(__sql_col_" + i64_text(ci_idx) + ")\n")
+                        buf_push_str(decodes, "        let __sf_" + i64_text(ci_idx) + ": " + sfsp + " = try " + sfsp + ".scan_value(__sv_" + i64_text(ci_idx) + ")\n")
+                        if fj > 0 { buf_push_str(ctor, ", ") }
+                        buf_push_str(ctor, sfname + ": __sf_" + i64_text(ci_idx))
+                        ci_idx += 1
+                        fj += 1
+                    }
+                }
+                buf_push_str(ctor, " }")
+            } else {
+                let mut col = fname
+                if has_s {
+                    if let Some(c) = hdrv_extract_named_str(sraw, "name") { col = c }
+                    else if let Some(c2) = hdrv_extract_named_str(sraw, "column") { col = c2 }
+                }
+                col_names.push(col)
+                let frow = hir.pool.type_row(f.type_id)
+                let is_opt = frow.kind == HIR_TY_OPT
+                let inner_ty = if is_opt { frow.first } else { f.type_id }
+                let inner_sp = hdrv_type_spelling(hir, inner_ty)
+                buf_push_str(decodes, "        let __sv_" + i64_text(ci_idx) + " = try row.value_at(__sql_col_" + i64_text(ci_idx) + ")\n")
+                if is_json {
+                    if is_opt {
+                        buf_push_str(decodes, "        let __sf_" + i64_text(ci_idx) + ": Option[" + inner_sp + "] = match __sv_" + i64_text(ci_idx) + " { .Null => None, __nn => { let __js = try String.scan_value(__nn); let __jv = " + inner_sp + ".from_json_typed(__js) catch { return Err(ScanErr.InvalidValue) }; Some(__jv) } }\n")
+                    } else {
+                        buf_push_str(decodes, "        let __js_" + i64_text(ci_idx) + " = try String.scan_value(__sv_" + i64_text(ci_idx) + ")\n")
+                        buf_push_str(decodes, "        let __sf_" + i64_text(ci_idx) + ": " + inner_sp + " = " + inner_sp + ".from_json_typed(__js_" + i64_text(ci_idx) + ") catch { return Err(ScanErr.InvalidValue) }\n")
+                    }
+                } else if is_opt {
+                    buf_push_str(decodes, "        let __sf_" + i64_text(ci_idx) + ": Option[" + inner_sp + "] = match __sv_" + i64_text(ci_idx) + " { .Null => None, __nn => Some(try " + inner_sp + ".scan_value(__nn)) }\n")
+                } else {
+                    buf_push_str(decodes, "        let __sf_" + i64_text(ci_idx) + ": " + inner_sp + " = try " + inner_sp + ".scan_value(__sv_" + i64_text(ci_idx) + ")\n")
+                }
+                buf_push_str(ctor, fname + ": __sf_" + i64_text(ci_idx))
+                ci_idx += 1
+            }
+            i += 1
+        }
+        buf_push_str(out, "impl " + tname + " {\n    @io\n    pub fn from_row[R: SqlRow](row: R) -> Result[" + tname + ", ScanErr] {\n        let width = row.column_count()\n")
+        let mut ci: i64 = 0
+        while ci < col_names.len() {
+            buf_push_str(out, "        let mut __sql_col_" + i64_text(ci) + ": i64 = -1\n")
+            ci += 1
+        }
+        buf_push_str(out, "        let mut __sql_ci: i64 = 0\n        while __sql_ci < width {\n            if let Some(__sql_cname) = row.column_name(__sql_ci) {\n")
+        ci = 0
+        while ci < col_names.len() {
+            let cname = col_names.index_get(ci)
+            buf_push_str(out, "                if __sql_cname == " + hdrv_quote(cname) + " { if __sql_col_" + i64_text(ci) + " >= 0 { return Err(ScanErr.AmbiguousColumn(" + hdrv_quote(cname) + ")) }; __sql_col_" + i64_text(ci) + " = __sql_ci }\n")
+            ci += 1
+        }
+        buf_push_str(out, "            }\n            __sql_ci += 1\n        }\n")
+        ci = 0
+        while ci < col_names.len() {
+            let cname = col_names.index_get(ci)
+            buf_push_str(out, "        if __sql_col_" + i64_text(ci) + " < 0 { return Err(ScanErr.MissingColumn(" + hdrv_quote(cname) + ")) }\n")
+            ci += 1
+        }
+        buf_push_str(out, buf_as_str(decodes))
+        buf_push_str(out, "        return Ok(" + tname + " { " + buf_as_str(ctor) + " })\n    }\n}\n")
     }
-    buf_push_str(out, " })\n    }\n}\n")
 }
 
 // ── Public Entrypoint: Pass 2.5 (Derive Expansion) ────────────────────────────
@@ -696,6 +829,9 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
         let d_start = hir_i64(root.data1)
         let d_len = hir_i64(root.data2)
         let mut i: i64 = 0
+        let test_mode = unsafe { keel_env_get("KOVA_TEST_MODE") } == "1"
+        let test_names = DomainVec[String].new()
+        defer test_names.destroy()
         while i < d_len {
             let decl_id = arena.extra_at(hir_u32(d_start + i))
             let decl = arena.node(decl_id)
@@ -715,8 +851,35 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                         hdrv_emit_sql_row(arena, decl_id, hir, ctx, td, synth)
                     }
                 }
+            } else if test_mode && decl.kind == AST_FN_DECL {
+                let fname = arena.str_at(decl.data0)
+                let hdr = hir_i64(decl.data1)
+                let ann_list = arena.extra_at(hir_u32(hdr))
+                let (has_t, traw) = hdrv_find_ann_raw(arena, ann_list, "test")
+                if has_t && hdrv_extract_named_str(traw, "todo").is_none() {
+                    test_names.push(fname)
+                }
             }
             i += 1
+        }
+        if test_mode && test_names.len() > 0 && !ctx.func_by_name.contains("main") {
+            buf_push_str(synth, "fn main() -> void {\n")
+            let mut ti: i64 = 0
+            while ti < test_names.len() {
+                let tn = test_names.index_get(ti)
+                let mut is_res = false
+                if let Some(tfid) = ctx.func_by_name.get(tn) {
+                    let tf = hir.funcs.index_get(hir_i64(tfid))
+                    if hir.pool.type_row(tf.ret_type).kind == HIR_TY_RES { is_res = true }
+                }
+                if is_res {
+                    buf_push_str(synth, "    let _ = " + tn + "() catch { assert_msg(false, " + hdrv_quote("test failed: " + tn) + ") }\n")
+                } else {
+                    buf_push_str(synth, "    " + tn + "()\n")
+                }
+                ti += 1
+            }
+            buf_push_str(synth, "}\n")
         }
         fi += 1
     }
@@ -793,6 +956,8 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
             })
             method_ids.destroy()
             itmap.destroy()
+        } else if decl.kind == AST_FN_DECL {
+            let _fid = register_fn_decl(syn_arena, syn_stream_opt, hir, ctx, syn_file_idx, decl_id, HIR_NONE, HIR_NONE, HIR_NONE, false, AST_NONE)
         }
         si += 1
     }

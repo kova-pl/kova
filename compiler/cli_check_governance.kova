@@ -1,14 +1,12 @@
 //! Source verification monotonicity for `check --ci-governance`.
 package kova_stage1
 
-import annotations
 import diagnostics.registry.{diagnostic_reason}
 import build_fetch
 import host_platform
 import kinds
-import lexer
+import kova_syntax_arena
 import runtime_abi
-import state
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap, DomainSet}
 import std.fmt.{Buf}
@@ -172,15 +170,25 @@ fn gov_source_destroy(source: GovSource) {
     tests.drop()
 }
 
-fn gov_token(input_scope: InputScope, pos: i64) -> i64 { return ivec_get(token_buffer_of(input_scope).tok_kinds, pos) }
+struct GovAnnRecord { name: String, arg_start: i64, arg_end: i64, }
 
-fn gov_token_key(input_scope: InputScope, start: i64, end: i64) -> String {
+fn gov_token(stream: SyntaxTokenStream, pos: i64) -> i64 {
+    if pos < 0 || pos >= stream.len() { return TOK_EOF }
+    return stream.kinds.index_get(pos)
+}
+
+fn gov_text(stream: SyntaxTokenStream, pos: i64) -> String {
+    if pos < 0 || pos >= stream.len() { return "" }
+    return stream.texts.index_get(pos)
+}
+
+fn gov_token_key(stream: SyntaxTokenStream, start: i64, end: i64) -> String {
     let mut out = Buf.new()
     defer out.drop()
     let mut pos = start
     while pos < end {
-        let value = token_text(token_buffer_of(input_scope), pos)
-        out.append(f"{gov_token(input_scope, pos)}:{str_len(value)}:{value}")
+        let value = gov_text(stream, pos)
+        out.append(f"{gov_token(stream, pos)}:{str_len(value)}:{value}")
         pos += 1
     }
     return out.finish()
@@ -194,17 +202,15 @@ fn gov_group_close(kind: i64) -> bool {
     return kind == TOK_RPAREN || kind == TOK_RBRACKET || kind == TOK_RBRACE || kind == TOK_TEMPLATE_END
 }
 
-fn gov_contract_terms(input_scope: InputScope, source: GovSource, subject: String, annotation: String,
+fn gov_contract_terms(stream: SyntaxTokenStream, source: GovSource, subject: String, annotation: String,
     first: i64, end: i64) {
     if first >= end { return }
     let mut depth = 0
     let mut split = -1
     let mut outer_close = -1
     let mut pos = first
-    // Only split an outer conjunction. A disjunction or lower-precedence
-    // expression remains a single predicate, even if it contains `&&`.
     while pos < end {
-        let kind = gov_token(input_scope, pos)
+        let kind = gov_token(stream, pos)
         if gov_group_open(kind) { depth += 1 }
         if gov_group_close(kind) {
             depth -= 1
@@ -217,26 +223,24 @@ fn gov_contract_terms(input_scope: InputScope, source: GovSource, subject: Strin
         }
         pos += 1
     }
-    if gov_token(input_scope, first) == TOK_LPAREN && outer_close == end - 1 {
-        gov_contract_terms(input_scope, source, subject, annotation, first + 1, end - 1)
+    if gov_token(stream, first) == TOK_LPAREN && outer_close == end - 1 {
+        gov_contract_terms(stream, source, subject, annotation, first + 1, end - 1)
     } else if split >= 0 {
-        gov_contract_terms(input_scope, source, subject, annotation, first, split)
-        gov_contract_terms(input_scope, source, subject, annotation, split + 1, end)
+        gov_contract_terms(stream, source, subject, annotation, first, split)
+        gov_contract_terms(stream, source, subject, annotation, split + 1, end)
     } else {
-        source.revision.contracts.push(GovContract { path: source.path, subject: subject, annotation: annotation, predicate: gov_token_key(input_scope, first, end) })
+        source.revision.contracts.push(GovContract { path: source.path, subject: subject, annotation: annotation, predicate: gov_token_key(stream, first, end) })
     }
 }
 
-fn gov_record_test(input_scope: InputScope, source: GovSource, subject: String, todo: bool, records: DomainVec[i64]) {
+fn gov_record_test(stream: SyntaxTokenStream, source: GovSource, subject: String, todo: bool, records: DomainVec[GovAnnRecord]) {
     let targets = DomainSet[String].create()
     for entry in records {
-        if annotation_name(entry) != "cfg" { continue }
-        let mut pos = ivec_get(entry, 1)
-        let end = ivec_get(entry, 2)
-        // cfg_matches combines each key/value pair with AND. Keep the
-        // predicates independent of order, punctuation, and annotation grouping.
+        if entry.name != "cfg" { continue }
+        let mut pos = entry.arg_start
+        let end = entry.arg_end
         while pos + 2 < end {
-            let term = token_text(token_buffer_of(input_scope), pos) + ":" + gov_token_key(input_scope, pos + 2, pos + 3)
+            let term = gov_text(stream, pos) + ":" + gov_token_key(stream, pos + 2, pos + 3)
             let _added = targets.insert(term)
             pos += 4
         }
@@ -249,19 +253,17 @@ fn gov_record_test(input_scope: InputScope, source: GovSource, subject: String, 
     variants.push(GovTest { todo: todo, targets: targets })
 }
 
-// cfg_matches accepts four target dimensions. Encode them in a fixed order
-// so repeated annotations, argument order and ':' versus '=' are immaterial.
-fn gov_cfg_suffix(input_scope: InputScope, records: DomainVec[i64]) -> String {
+fn gov_cfg_suffix(stream: SyntaxTokenStream, records: DomainVec[GovAnnRecord]) -> String {
     let mut os = ""
     let mut arch = ""
     let mut family = ""
     let mut width = ""
     for entry in records {
-        if annotation_name(entry) != "cfg" { continue }
-        let mut pos = ivec_get(entry, 1)
-        while pos + 2 < ivec_get(entry, 2) {
-            let key = token_text(token_buffer_of(input_scope), pos)
-            let value = gov_token_key(input_scope, pos + 2, pos + 3)
+        if entry.name != "cfg" { continue }
+        let mut pos = entry.arg_start
+        while pos + 2 < entry.arg_end {
+            let key = gov_text(stream, pos)
+            let value = gov_token_key(stream, pos + 2, pos + 3)
             if key == "target_os" { os = value }
             if key == "target_arch" { arch = value }
             if key == "target_family" { family = value }
@@ -273,125 +275,171 @@ fn gov_cfg_suffix(input_scope: InputScope, records: DomainVec[i64]) -> String {
     return f" @cfg({os},{arch},{family},{width})"
 }
 
-fn gov_record_declaration(input_scope: InputScope, source: GovSource, subject: String, fn_decl: bool, records: DomainVec[i64]) {
-    let variant = subject + gov_cfg_suffix(input_scope, records)
+fn gov_test_is_todo(stream: SyntaxTokenStream, entry: GovAnnRecord) -> bool {
+    let mut pos = entry.arg_start
+    while pos < entry.arg_end {
+        if gov_token(stream, pos) == TOK_IDENT && gov_text(stream, pos) == "todo" { return true }
+        pos += 1
+    }
+    return false
+}
+
+fn gov_record_declaration(stream: SyntaxTokenStream, source: GovSource, subject: String, fn_decl: bool, records: DomainVec[GovAnnRecord]) {
+    let variant = subject + gov_cfg_suffix(stream, records)
     if fn_decl { let _added = source.revision.functions.insert(variant) }
     for entry in records {
-        let annotation = annotation_name(entry)
+        let annotation = entry.name
         if fn_decl && annotation == "test" {
-            gov_record_test(input_scope, source, "@test " + subject, test_todo_reason(input_scope, entry) != "", records)
+            gov_record_test(stream, source, "@test " + subject, gov_test_is_todo(stream, entry), records)
         }
         if annotation == "requires" || annotation == "ensures" || annotation == "invariant" {
-            gov_contract_terms(input_scope, source, variant, annotation, ivec_get(entry, 1), ivec_get(entry, 2))
+            gov_contract_terms(stream, source, variant, annotation, entry.arg_start, entry.arg_end)
         }
     }
 }
 
-// Only declaration scopes are traversed. Bodies can contain statement
-// annotations and closures, which cannot acquire a top-level identity.
-fn gov_collect_declarations(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, source: GovSource, owner: String) {
-    let records = DomainVec[i64].new()
+fn gov_skip_braced(stream: SyntaxTokenStream, start: i64) -> i64 {
+    if gov_token(stream, start) != TOK_LBRACE { return start }
+    let mut pos = start + 1
+    let mut depth = 1
+    while gov_token(stream, pos) != TOK_EOF && depth > 0 {
+        let k = gov_token(stream, pos)
+        if k == TOK_LBRACE { depth += 1 }
+        else if k == TOK_RBRACE { depth -= 1 }
+        pos += 1
+    }
+    return pos
+}
+
+fn gov_read_annotation(stream: SyntaxTokenStream, start: i64) -> (Option[GovAnnRecord], i64) {
+    let mut pos = start
+    if gov_token(stream, pos) != TOK_IDENT { return (None, pos) }
+    let name = gov_text(stream, pos)
+    pos += 1
+    if gov_token(stream, pos) != TOK_LPAREN {
+        return (Some(GovAnnRecord { name: name, arg_start: pos, arg_end: pos }), pos)
+    }
+    pos += 1
+    let arg_start = pos
+    let mut depth = 1
+    while gov_token(stream, pos) != TOK_EOF && depth > 0 {
+        let k = gov_token(stream, pos)
+        if gov_group_open(k) { depth += 1 }
+        else if gov_group_close(k) { depth -= 1 }
+        if depth > 0 { pos += 1 }
+    }
+    let arg_end = pos
+    if gov_token(stream, pos) == TOK_RPAREN { pos += 1 }
+    return (Some(GovAnnRecord { name: name, arg_start: arg_start, arg_end: arg_end }), pos)
+}
+
+fn gov_collect_declarations(stream: SyntaxTokenStream, start_pos: i64, source: GovSource, owner: String) -> i64 {
+    let records = DomainVec[GovAnnRecord].new()
     defer records.drop()
     let mut scope = owner
-    while peek_kind(input_scope, frame_scope) != TOK_EOF && peek_kind(input_scope, frame_scope) != TOK_RBRACE {
-        if consume_kind(input_scope, frame_scope, TOK_AT) {
-            let start = cur_pos(frame_scope)
-            let entry = read_annotation(input_scope, frame_scope, report_scope, request_scope)
-            if entry != 0 { records.push(entry) } else { records.clear() }
-            if cur_pos(frame_scope) == start { advance(input_scope, frame_scope) }
+    let mut pos = start_pos
+    while gov_token(stream, pos) != TOK_EOF && gov_token(stream, pos) != TOK_RBRACE {
+        if gov_token(stream, pos) == TOK_AT {
+            pos += 1
+            let (rec_opt, next_pos) = gov_read_annotation(stream, pos)
+            if let Some(rec) = rec_opt { records.push(rec) } else { records.clear() }
+            pos = if next_pos == pos { pos + 1 } else { next_pos }
             continue
         }
-        if consume_kw(input_scope, frame_scope, "pub") || consume_kw(input_scope, frame_scope, "comptime") { continue }
-        if consume_kw(input_scope, frame_scope, "extern") {
-            let _abi = consume_kind(input_scope, frame_scope, TOK_STR)
+        let kind_tok = gov_token(stream, pos)
+        let word = gov_text(stream, pos)
+        if kind_tok == TOK_IDENT && (word == "pub" || word == "comptime") { pos += 1; continue }
+        if kind_tok == TOK_IDENT && word == "extern" {
+            pos += 1
+            if gov_token(stream, pos) == TOK_STR { pos += 1 }
             continue
         }
-        let start = cur_pos(frame_scope)
-        let kind = peek_text(input_scope, frame_scope)
-        if owner == "" && consume_kw(input_scope, frame_scope, "package") {
+        let decl_start = pos
+        if owner == "" && kind_tok == TOK_IDENT && word == "package" {
+            pos += 1
             scope = ""
-            while peek_kind(input_scope, frame_scope) == TOK_IDENT {
-                scope = scope + peek_text(input_scope, frame_scope)
-                advance(input_scope, frame_scope)
-                if !consume_kind(input_scope, frame_scope, TOK_DOT) { break }
+            while gov_token(stream, pos) == TOK_IDENT {
+                scope = scope + gov_text(stream, pos)
+                pos += 1
+                if gov_token(stream, pos) != TOK_DOT { break }
+                pos += 1
                 scope = scope + "."
             }
             scope = scope + "::"
-        } else if peek_kind(input_scope, frame_scope) == TOK_IDENT && (kind == "fn" || kind == "struct" || kind == "enum" || kind == "trait" || kind == "type") &&
-            peek_kind_at(input_scope, frame_scope, 1) == TOK_IDENT {
-            advance(input_scope, frame_scope)
-            let subject = (if kind == "fn" { "fn " } else { "type " }) + scope + peek_text(input_scope, frame_scope)
-            gov_record_declaration(input_scope, source, subject, kind == "fn", records)
-            advance(input_scope, frame_scope)
-            if kind == "trait" { gov_collect_members(input_scope, frame_scope, report_scope, request_scope, source, scope + gov_cfg_suffix(input_scope, records), start) }
-        } else if consume_kw(input_scope, frame_scope, "impl") {
-            gov_collect_members(input_scope, frame_scope, report_scope, request_scope, source, scope + gov_cfg_suffix(input_scope, records), start)
-        } else if owner == "" && at_kw(input_scope, frame_scope, "test") && peek_kind_at(input_scope, frame_scope, 1) == TOK_STR {
-            advance(input_scope, frame_scope)
-            let subject = "test " + scope + "\"" + peek_text(input_scope, frame_scope) + "\""
-            advance(input_scope, frame_scope)
-            if peek_kind(input_scope, frame_scope) == TOK_LBRACE && skip_braced_body(input_scope, frame_scope, report_scope, request_scope) {
-                gov_record_test(input_scope, source, subject, false, records)
+        } else if kind_tok == TOK_IDENT && (word == "fn" || word == "struct" || word == "enum" || word == "trait" || word == "type") &&
+            gov_token(stream, pos + 1) == TOK_IDENT {
+            pos += 1
+            let subject = (if word == "fn" { "fn " } else { "type " }) + scope + gov_text(stream, pos)
+            gov_record_declaration(stream, source, subject, word == "fn", records)
+            pos += 1
+            if word == "trait" { pos = gov_collect_members(stream, pos, source, scope + gov_cfg_suffix(stream, records), decl_start) }
+        } else if kind_tok == TOK_IDENT && word == "impl" {
+            pos += 1
+            pos = gov_collect_members(stream, pos, source, scope + gov_cfg_suffix(stream, records), decl_start)
+        } else if owner == "" && kind_tok == TOK_IDENT && word == "test" && gov_token(stream, pos + 1) == TOK_STR {
+            pos += 1
+            let subject = "test " + scope + "\"" + gov_text(stream, pos) + "\""
+            pos += 1
+            if gov_token(stream, pos) == TOK_LBRACE {
+                pos = gov_skip_braced(stream, pos)
+                gov_record_test(stream, source, subject, false, records)
             }
-        } else if peek_kind(input_scope, frame_scope) == TOK_LBRACE {
-            let _body = skip_braced_body(input_scope, frame_scope, report_scope, request_scope)
+        } else if kind_tok == TOK_LBRACE {
+            pos = gov_skip_braced(stream, pos)
         } else {
-            advance(input_scope, frame_scope)
+            pos += 1
         }
         records.clear()
     }
+    return pos
 }
 
-fn gov_collect_members(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, source: GovSource, owner: String, start: i64) {
+fn gov_collect_members(stream: SyntaxTokenStream, start_pos: i64, source: GovSource, owner: String, start: i64) -> i64 {
     let mut depth = 0
-    while peek_kind(input_scope, frame_scope) != TOK_EOF {
-        let kind = peek_kind(input_scope, frame_scope)
-        if depth == 0 && (kind == TOK_AT || kind == TOK_RBRACE || kind == TOK_SEMI) { return }
+    let mut pos = start_pos
+    while gov_token(stream, pos) != TOK_EOF {
+        let kind = gov_token(stream, pos)
+        if depth == 0 && (kind == TOK_AT || kind == TOK_RBRACE || kind == TOK_SEMI) { return pos }
         if depth == 0 && kind == TOK_LBRACE {
-            let mut scope = owner + "[" + token_text(token_buffer_of(input_scope), start)
-            let mut pos = start + 1
-            while pos < cur_pos(frame_scope) { scope = scope + " " + token_text(token_buffer_of(input_scope), pos); pos += 1 }
-            advance(input_scope, frame_scope)
-            gov_collect_declarations(input_scope, frame_scope, report_scope, request_scope, source, scope + "]::")
-            let _close = consume_kind(input_scope, frame_scope, TOK_RBRACE)
-            return
+            let mut scope = owner + "[" + gov_text(stream, start)
+            let mut p = start + 1
+            while p < pos { scope = scope + " " + gov_text(stream, p); p += 1 }
+            pos += 1
+            pos = gov_collect_declarations(stream, pos, source, scope + "]::")
+            if gov_token(stream, pos) == TOK_RBRACE { pos += 1 }
+            return pos
         }
         if gov_group_open(kind) { depth += 1 }
         if gov_group_close(kind) { depth -= 1 }
-        advance(input_scope, frame_scope)
+        pos += 1
     }
+    return pos
 }
 
 fn gov_source(text: String, path: String, revision: GovRevision) -> GovSource {
     let mut source = GovSource { path: path, revision: revision, tests: DomainMap[String, DomainVec[GovTest]].new(),
         legacy_contract: false, escapes: GovEscapes { unsafe_count: 0, allow_count: 0 } }
     if text == "" { return source }
-    let mut st_plan = frontend_plan(false)
-    st_plan.json_diagnostics = 1
-    let st = st_open(st_plan, None)
-    defer st_free(st)
-    // Revisions can contain deliberate syntax-error fixtures. The ratchet
-    // needs the token stream, while ordinary `check` owns syntax diagnostics.
-    lex_source(st.input_scope, st.decl_scope, st.frame_scope, st.report_scope, st.request_scope, text, path)
+    let stream = lex_syntax_source(text, path, 0)
+    defer stream.destroy()
     let mut pos = 0
-    while gov_token(st.input_scope, pos) != TOK_EOF {
-        if gov_token(st.input_scope, pos) == TOK_IDENT {
-            let word = token_text(token_buffer_of(st.input_scope), pos)
-            let annotation = gov_token(st.input_scope, pos - 1) == TOK_AT && gov_token(st.input_scope, pos + 1) != TOK_DOT
-            // A diff-only review may have no semantic entry point.
-            if annotation && hir_contract_annotation(word) && gov_token(st.input_scope, pos + 1) == TOK_LPAREN &&
-                gov_token(st.input_scope, pos + 2) == TOK_IDENT && token_text(token_buffer_of(st.input_scope), pos + 2) == "expr" &&
-                gov_token(st.input_scope, pos + 3) == TOK_COLON && gov_token(st.input_scope, pos + 4) == TOK_STR {
+    while gov_token(stream, pos) != TOK_EOF {
+        if gov_token(stream, pos) == TOK_IDENT {
+            let word = gov_text(stream, pos)
+            let annotation = gov_token(stream, pos - 1) == TOK_AT && gov_token(stream, pos + 1) != TOK_DOT
+            if annotation && (word == "requires" || word == "ensures" || word == "invariant") && gov_token(stream, pos + 1) == TOK_LPAREN &&
+                gov_token(stream, pos + 2) == TOK_IDENT && gov_text(stream, pos + 2) == "expr" &&
+                gov_token(stream, pos + 3) == TOK_COLON && gov_token(stream, pos + 4) == TOK_STR {
                 source.legacy_contract = true
             }
             if annotation && word == "allow" { source.escapes.allow_count += 1 }
-            if word == "unsafe" && (annotation || gov_token(st.input_scope, pos + 1) == TOK_LBRACE) {
+            if word == "unsafe" && (annotation || gov_token(stream, pos + 1) == TOK_LBRACE) {
                 source.escapes.unsafe_count += 1
             }
         }
         pos += 1
     }
-    gov_collect_declarations(st.input_scope, st.frame_scope, st.report_scope, st.request_scope, source, "")
+    let _end = gov_collect_declarations(stream, 0, source, "")
     return source
 }
 

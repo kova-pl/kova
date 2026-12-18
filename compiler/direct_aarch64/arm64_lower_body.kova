@@ -154,6 +154,21 @@ fn eval_place(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         let dst = fctx.ra.alloc_gp() ?? X16; fctx.ra.clobber_gp(dst); fctx.code.compute_addr(dst, base_pl.reg, fl.offset)
         return Ok(PlaceAddr { reg: dst, sp_offset: None, type_id: fl.type_id, size: fty.size, is_float: fty.is_float, is_signed: fty.is_signed })
     }
+    if ins.opcode == CBPIR_OP_ARRAY_GET {
+        let targs = DomainVec[TaggedArg].new()
+        defer targs.drop()
+        try cur.parse_tagged_args(ins.op0, ins.op1, targs)
+        if targs.len() < 2 { return Err(DirectError.InvalidCbpir("place ARRAY_GET requires 2 args")) }
+        let base_pl = eval_place(cur, unit, fctx, targs.index_get(0).payload) catch {
+            let bv = try eval_val(cur, unit, fctx, targs.index_get(0).payload)
+            let bl = try cur.type_layout(bv.type_id)
+            let s = fctx.ra.alloc_slot(bl.size, bl.align)
+            fctx.ra.store_op_to_slot(fctx.code, bv.op, s, bl.size, false)
+            PlaceAddr { reg: SP, sp_offset: Some(s), type_id: bv.type_id, size: bl.size, is_float: false, is_signed: false }
+        }
+        let idx_v = try eval_val(cur, unit, fctx, targs.index_get(1).payload)
+        return emit_array_elem_place(cur, fctx, base_pl, idx_v)
+    }
     return Err(DirectError.Fallback("unsupported place opcode=" + fmt_u64(builtin.to[u64](ins.opcode))))
 }
 

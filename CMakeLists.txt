@@ -2255,7 +2255,7 @@ add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_recipes}" "${_ko
         --out "${_kova_query_index}" --doc-examples "${_kova_query_examples}"
     DEPENDS "${_kova_query_script}" ${_kova_query_inputs}
         scripts/std_visibility.py scripts/generate_std_capability_index.py scripts/audit_std_core_boundaries.py
-        contracts/std_core_manifest.json compiler/kova_s1.kova compiler/parser.kova compiler/query_fingerprints.kova
+        contracts/std_core_manifest.json compiler/kova_s1.kova compiler/query_fingerprints.kova
         "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
     VERBATIM
     COMMENT "Generating the offline std query index and doc-tests")
@@ -2719,7 +2719,7 @@ file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_index_sources.txt"
 add_custom_command(OUTPUT "${_kova_std_index}" "${_kova_std_index_files}"
     COMMAND "${Python3_EXECUTABLE}" "${_kova_std_index_script}" --out "${_kova_std_index_dir}"
     DEPENDS "${_kova_std_index_script}" "${_kova_std_policy}" ${_kova_query_inputs}
-        scripts/std_visibility.py compiler/state_core.kova
+        scripts/std_visibility.py compiler/driver_std.kova
         scripts/audit_std_core_boundaries.py "${CMAKE_CURRENT_BINARY_DIR}/kova_std_index_sources.txt"
     VERBATIM
     COMMENT "Generating the offline std capability index")

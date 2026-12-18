@@ -288,14 +288,20 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             std::string_view base = strip_sl_suffix(lname);
             if (!base.empty()) {
                 auto it = sym_to_fn.find(base);
-                if (it != sym_to_fn.end() && config_.shard_fns.count(it->second) > 0u) {
-                    expanded_shard_fns.insert(i);
-                    continue;
+                if (it != sym_to_fn.end()) {
+                    const auto& pf = view_.funcs[it->second];
+                    const bool parent_defined =
+                        (pf.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0u &&
+                        pf.pod_index != CBPIR_NONE;
+                    if (parent_defined) {
+                        if (config_.shard_fns.count(it->second) > 0u) {
+                            expanded_shard_fns.insert(i);
+                        }
+                        continue;
+                    }
                 }
             }
-            if (lname.size() > 14u &&
-                lname.substr(lname.size() - 14u) == "$sl_sync_thunk" &&
-                config_.defines_vtables()) {
+            if (config_.defines_vtables()) {
                 expanded_shard_fns.insert(i);
             }
         }
@@ -356,8 +362,10 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             }
             for (uint32_t pi = 0; pi < f.params_len; ++pi) {
                 const auto& p = view_.fields[f.params_start + pi];
-                const bool is_mut_self = (pi == 0u && (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u);
-                if (is_mut_self) {
+                const bool is_mut_param =
+                    (pi == 0u && (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u) ||
+                    (p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u;
+                if (is_mut_param) {
                     param_tys.push_back(types_.ptr_type());
                 } else {
                     llvm::Type* pty = types_.get_type(p.type_id, err);
@@ -372,13 +380,23 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         llvm::GlobalValue::VisibilityTypes vis = llvm::GlobalValue::DefaultVisibility;
         if (defined) {
             if (config_.export_only()) {
-                linkage = llvm::GlobalValue::InternalLinkage;
+                if (config_.package_object()) {
+                    linkage = llvm::GlobalValue::WeakODRLinkage;
+                    vis = llvm::GlobalValue::HiddenVisibility;
+                } else {
+                    linkage = llvm::GlobalValue::InternalLinkage;
+                }
             } else if ((f.flags & CBPIR_FN_WEAK_ODR) != 0u) {
                 linkage = llvm::GlobalValue::WeakODRLinkage;
                 vis = llvm::GlobalValue::HiddenVisibility;
-            } else if (config_.coff_exe() && logical_name != "main" && f.export_sym == CBPIR_NONE) {
+            } else if (config_.coff_exe() && logical_name != "main" &&
+                       logical_name != "keel_vthread_entry" &&
+                       logical_name != "keel_vthread_entry$sl_init" &&
+                       f.export_sym == CBPIR_NONE) {
                 linkage = llvm::GlobalValue::InternalLinkage;
             } else if ((config_.shared() || config_.has_shard) && logical_name != "main" &&
+                       logical_name != "keel_vthread_entry" &&
+                       logical_name != "keel_vthread_entry$sl_init" &&
                        f.export_sym == CBPIR_NONE) {
                 vis = llvm::GlobalValue::HiddenVisibility;
             }
@@ -450,12 +468,15 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 const bool is_borrow_mut =
                     (pi == 0u && (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u) ||
                     (p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u;
-                if (is_borrow_mut) {
+                if (is_borrow_mut && !may_suspend && (f.flags & CBPIR_FN_SL_ENTRY) == 0u) {
                     if (exclusive) {
                         fn->addParamAttr(llvm_arg, llvm::Attribute::NoAlias);
                     }
                     fn->addParamAttr(llvm_arg, llvm::Attribute::getWithCaptureInfo(
                                                    ctx_, llvm::CaptureInfo::none()));
+                    fn->addParamAttr(llvm_arg, llvm::Attribute::NonNull);
+                    fn->addParamAttr(llvm_arg, llvm::Attribute::NoUndef);
+                } else if (is_borrow_mut) {
                     fn->addParamAttr(llvm_arg, llvm::Attribute::NonNull);
                     fn->addParamAttr(llvm_arg, llvm::Attribute::NoUndef);
                 } else if (!may_suspend && is_non_poison_scalar_type(p.type_id)) {
@@ -577,6 +598,7 @@ bool PirLowerer::emit_globals(std::string& err) {
             if (matched_fn != CBPIR_NONE) {
                 tls_globals_[matched_fn] = gv;
             }
+            tls_by_sym_[g.name_sym] = PirPlace{gv, g.type_id, std::max<uint32_t>(1u, sl.align)};
             continue;
         }
         if (g.kind == CBPIR_GLOBAL_VTABLE) {
@@ -762,10 +784,13 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
             wrapper = nullptr;
         }
     }
+    const auto exp_linkage = (config_.export_only() && config_.package_object())
+        ? llvm::GlobalValue::WeakODRLinkage
+        : llvm::GlobalValue::ExternalLinkage;
     if (!wrapper) {
-        wrapper = llvm::Function::Create(wrapper_ft, llvm::GlobalValue::ExternalLinkage, ename, mod_);
+        wrapper = llvm::Function::Create(wrapper_ft, exp_linkage, ename, mod_);
     } else {
-        wrapper->setLinkage(llvm::GlobalValue::ExternalLinkage);
+        wrapper->setLinkage(exp_linkage);
         wrapper->setVisibility(llvm::GlobalValue::DefaultVisibility);
     }
     apply_c_abi_fn_attrs(wrapper, ret_abi, param_abis);
@@ -957,8 +982,21 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
     case CBPIR_OP_VAR: {
         PirPlace pl{};
         if (!find_local(fctx, ins.op0, pl)) {
-            err = "cbpir: unknown local variable '" + std::string(view_.sym_str(ins.op0)) + "'";
-            return false;
+            auto tit = tls_by_sym_.find(ins.op0);
+            if (tit != tls_by_sym_.end()) {
+                pl = tit->second;
+            } else {
+                const auto& fd = view_.funcs[fctx.fn_id];
+                for (uint32_t pi = 0; pi < fd.params_len && pi < fctx.param_vals.size(); ++pi) {
+                    const auto& p = view_.fields[fd.params_start + pi];
+                    if (p.name_sym == ins.op0) {
+                        record_ssa({fctx.param_vals[pi], p.type_id, 0});
+                        return true;
+                    }
+                }
+                err = "cbpir: unknown local variable '" + std::string(view_.sym_str(ins.op0)) + "'";
+                return false;
+            }
         }
         llvm::Type* ty = types_.get_type(pl.type_id, err);
         if (!ty || ty->isVoidTy()) { out = {}; return true; }
@@ -986,8 +1024,13 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
         PirPlace pl{};
         if (targs[0].tag == CBPIR_XTAG_SYM || targs[0].tag == CBPIR_XTAG_BINDING) {
             if (!find_local(fctx, targs[0].payload, pl)) {
-                err = "cbpir: SET target local not found: " + std::string(view_.sym_str(targs[0].payload));
-                return false;
+                auto tit = tls_by_sym_.find(targs[0].payload);
+                if (tit != tls_by_sym_.end()) {
+                    pl = tit->second;
+                } else {
+                    err = "cbpir: SET target local not found: " + std::string(view_.sym_str(targs[0].payload));
+                    return false;
+                }
             }
         } else {
             if (!eval_place(fctx, targs[0].payload, pl, err)) return false;
@@ -1187,7 +1230,8 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
         fctx.param_vals.push_back(arg);
         fctx.param_types.push_back(p.type_id);
         if (!fctx.is_raw_ssa && p.name_sym != CBPIR_NONE) {
-            if (pi == 0u && borrowed) {
+            const bool is_mut_param = (pi == 0u && borrowed) || (p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u;
+            if (is_mut_param) {
                 PirTypeLayout pl{};
                 if (!types_.get_layout(p.type_id, pl, err)) return false;
                 fctx.locals.push_back({p.name_sym, p.type_id, arg, std::max<uint64_t>(1u, pl.align)});

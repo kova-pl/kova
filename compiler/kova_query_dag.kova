@@ -20,6 +20,7 @@ import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
 import std.task.native.{WorkerScope, native_workers}
 import std.alloc.{Layout, SystemAllocator}
+import std.mem.{ArenaMgr}
 import rt.atomic.{MemoryOrder, atomic_load_u64, atomic_store_u64, atomic_fetch_add_u64, atomic_cmpxchg_u64_raw}
 
 // ── Front+Back Pipelined Completion Callback & Execution Report ───────────────
@@ -75,6 +76,7 @@ pub struct DagExecOptions {
     pub cache_dir: String, // optional disk cache dir for JIT Red-Green hydration across cold CLI runs
     pub frontend_delay_pkg_id: i64, // optional test hook (-1 = disabled): busy-spin loops for slow sibling simulation
     pub frontend_delay_iters: i64,
+    pub worker_arenas_addr: i64, // optional per-worker ArenaMgr array (count >= workers) for thread-safe arena isolation
 }
 
 impl DagExecOptions {
@@ -92,6 +94,7 @@ impl DagExecOptions {
             cache_dir: "",
             frontend_delay_pkg_id: -1,
             frontend_delay_iters: 0,
+            worker_arenas_addr: 0,
         }
     }
 }
@@ -261,6 +264,7 @@ struct DagSharedContext {
     prev_deps_addr: i64,
     pkg_outputs_addr: i64,
     file_outputs_addr: i64,
+    worker_arenas_addr: i64,
 }
 
 fn dag_hdr_field(hdr_addr: i64, word_index: i64) -> usize {
@@ -381,6 +385,20 @@ fn dag_try_hydrate_from_disk_worker(shared: DagSharedContext, inp: DagPkgInput,
     defer sidecar_raw.drop()
     let sidecar = decode_pkg_exports_sidecar(sidecar_raw) catch { return false }
     if sidecar.input_digest != input_digest {
+        sidecar.destroy()
+        return false
+    }
+    // Generic-provider packages stay in memory so downstream packages can monomorphize their templates
+    let mut has_gen_export = false
+    let mut gfi: i64 = 0
+    while gfi < sidecar.exports.funcs.len() {
+        if sidecar.exports.funcs.index_get(gfi).type_param_count > 0 {
+            has_gen_export = true
+            break
+        }
+        gfi += 1
+    }
+    if has_gen_export {
         sidecar.destroy()
         return false
     }
@@ -518,12 +536,54 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
         fi += 1
     }
 
-    // Assemble thread-local merged `PkgExports` from direct upstream packages
+    // Assemble thread-local merged `PkgExports` from direct + transitive upstream packages
     let merged_deps = PkgExports.new("")
     defer merged_deps.destroy()
+    let seen_dep = DomainVec[bool].with_capacity(shared.pkg_count)
+    defer seen_dep.destroy()
+    let mut sdi: i64 = 0
+    while sdi < shared.pkg_count { seen_dep.push(false); sdi += 1 }
+    let dep_q = DomainVec[u32].with_capacity(inp.dep_len + 8)
+    defer dep_q.destroy()
+    let mut seen_mut = seen_dep
     let mut di: i64 = 0
     while di < inp.dep_len {
         let dep_pid = unsafe { ptr_load[u32](shared.dep_ids_addr + (inp.dep_start + di) * sizeof[u32](), 0) }
+        let dep_i = qdb_i64(dep_pid)
+        let dep_out = unsafe { ptr_load[DagPkgOutput](shared.pkg_outputs_addr + dep_i * out_stride, 0) }
+        deps.push(QueryDep {
+            key: DepKey { kind: QK_PKG_EXPORTS, id: dep_pid },
+            digest: dep_out.final_exports_digest,
+        })
+        if dep_i >= 0 && dep_i < shared.pkg_count && !seen_dep.index_get(dep_i) {
+            seen_mut.index_set(dep_i, true)
+            dep_q.push(dep_pid)
+        }
+        di += 1
+    }
+    let mut qh: i64 = 0
+    while qh < dep_q.len() {
+        let cur_pid = dep_q.index_get(qh)
+        qh += 1
+        let cur_in = unsafe { ptr_load[DagPkgInput](shared.pkg_inputs_addr + qdb_i64(cur_pid) * inp_stride, 0) }
+        let mut tj: i64 = 0
+        while tj < cur_in.dep_len {
+            let tpid = unsafe { ptr_load[u32](shared.dep_ids_addr + (cur_in.dep_start + tj) * sizeof[u32](), 0) }
+            let ti = qdb_i64(tpid)
+            if ti >= 0 && ti < shared.pkg_count && !seen_dep.index_get(ti) {
+                seen_mut.index_set(ti, true)
+                dep_q.push(tpid)
+            }
+            tj += 1
+        }
+    }
+    // Merge deepest transitive dependencies first, then direct dependencies
+    let upstream_hirs = DomainVec[TypedHir].with_capacity(dep_q.len() + 1)
+    defer upstream_hirs.destroy()
+    let mut mi = dep_q.len()
+    while mi > 0 {
+        mi -= 1
+        let dep_pid = dep_q.index_get(mi)
         let dep_i = qdb_i64(dep_pid)
         let dep_out = unsafe { ptr_load[DagPkgOutput](shared.pkg_outputs_addr + dep_i * out_stride, 0) }
         if dep_out.has_new_exports {
@@ -534,15 +594,13 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
                 merged_deps.merge_from(dep_in.prev_exports)
             }
         }
-        deps.push(QueryDep {
-            key: DepKey { kind: QK_PKG_EXPORTS, id: dep_pid },
-            digest: dep_out.final_exports_digest,
-        })
-        di += 1
+        if dep_out.has_new_hir {
+            upstream_hirs.push(dep_out.new_hir)
+        }
     }
 
     // Isolated per-package HIR lowering (ZERO shared mutable state!)
-    let hir = lower_ast_to_hir(asts, merged_deps, shared.target_layout)
+    let hir = lower_ast_to_hir_with_templates(asts, merged_deps, upstream_hirs, shared.target_layout)
     let hir_digest = query_compute_hir_digest(hir, ast_digests)
     let exp_clone = query_clone_pkg_exports(hir.exports)
     let new_exp_digest = exp_clone.exports_digest
@@ -744,7 +802,15 @@ fn dag_worker_loop(shared_addr: i64, worker_idx: i64) -> void {
 
 fn dag_native_worker_entry(arg: *mut void) -> void {
     let scope = unsafe { ptr_load[WorkerScope](builtin.lossy_to[i64](builtin.addr(arg)), 0) }
-    dag_worker_loop(scope.context, scope.index)
+    let shared = unsafe { ptr_load[DagSharedContext](scope.context, 0) }
+    if shared.worker_arenas_addr != 0 {
+        let w_arena = unsafe { ptr_load[ArenaMgr](shared.worker_arenas_addr, scope.index) }
+        with (mem: w_arena) {
+            dag_worker_loop(scope.context, scope.index)
+        }
+    } else {
+        dag_worker_loop(scope.context, scope.index)
+    }
 }
 
 // ── Top-Level Parallel DAG Incremental Executor ───────────────────────────────
@@ -1003,7 +1069,12 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
     defer alloc.free(shared_addr, shared_layout)
 
     let cfg = db.config()
-    let workers_used = if opts.workers <= 1 { 1 } else if opts.workers > n { n } else { opts.workers }
+    let mut workers_used = if opts.workers <= 1 { 1 } else if opts.workers > n { n } else { opts.workers }
+    if workers_used > 1 && opts.worker_arenas_addr == 0 {
+        // Without per-worker ArenaMgr isolation, fall back to deterministic single-thread execution
+        // so parallel OS worker threads never contend on an unsynchronized shared arena.
+        workers_used = 1
+    }
     unsafe {
         ptr_store[DagSharedContext](shared_addr, 0, DagSharedContext {
             pkg_count: n,
@@ -1032,6 +1103,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             prev_deps_addr: prev_deps_addr,
             pkg_outputs_addr: pkg_outputs_addr,
             file_outputs_addr: file_outputs_addr,
+            worker_arenas_addr: opts.worker_arenas_addr,
         })
     }
 

@@ -433,6 +433,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
     let empty_tparams = DomainMap[String, u32].with_capacity(4)
     defer empty_tparams.destroy()
 
+    // Pass 2a: Type aliases & const globals across ALL files in package first (so cross-file array lengths & field types resolve!)
     fi = 0
     while fi < asts.len() {
         let arena = asts.index_get(fi)
@@ -441,8 +442,6 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
         let root = arena.node(arena.root)
         let d_start = hir_i64(root.data1)
         let d_len = hir_i64(root.data2)
-
-        // Pass 2a: Type aliases & const globals first (so array lengths & field types can use them!)
         let mut i: i64 = 0
         while i < d_len {
             let decl_id = arena.extra_at(hir_u32(d_start + i))
@@ -461,6 +460,26 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let target_tid = hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, HIR_NONE, decl.data1)
                 tmap.destroy()
                 let _old = ctx.alias_by_name.insert(aname, target_tid)
+                let alias_def_id = hir_u32(hir.types.len())
+                hir.types.push(HirTypeDef {
+                    def_id: alias_def_id,
+                    name_sym: hir.pool.intern_sym(aname),
+                    pkg_sym: hir.pool.intern_sym_opt(hir.module.pkg_name),
+                    type_id: target_tid,
+                    kind: 255,
+                    is_pub: (decl.flags & AST_FLAG_PUB) != 0,
+                    is_imported: false,
+                    cbpir_flags: 0,
+                    align: 0,
+                    sema_flags: 0,
+                    type_param_start: 0,
+                    type_param_len: 0,
+                    field_start: 0,
+                    field_len: 0,
+                    variant_start: 0,
+                    variant_len: 0,
+                    span: decl.span,
+                })
             } else if decl.kind == AST_CONST_DECL {
                 let pat = arena.node(decl.data0)
                 let gname = if pat.kind == AST_PAT_BIND { arena.str_at(pat.data0) } else { "" }
@@ -507,9 +526,20 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
             }
             i += 1
         }
+        fi += 1
+    }
+
+    fi = 0
+    while fi < asts.len() {
+        let arena = asts.index_get(fi)
+        let stream_opt: Option[SyntaxTokenStream] = if fi < streams.len() { Some(streams.index_get(fi)) } else { None }
+        if arena.root == AST_NONE { fi += 1; continue }
+        let root = arena.node(arena.root)
+        let d_start = hir_i64(root.data1)
+        let d_len = hir_i64(root.data2)
 
         // Pass 2b: Struct fields & Enum variants
-        i = 0
+        let mut i: i64 = 0
         while i < d_len {
             let decl_id = arena.extra_at(hir_u32(d_start + i))
             let decl = arena.node(decl_id)
@@ -526,6 +556,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let f_start = hir_u32(hir.fields.len())
                 let mut f_count: u32 = 0
                 let mut any_unique = (td.sema_flags & HIR_TSEMA_UNIQUE) != 0
+                let mut any_tparam_field = false
                 let mut all_send = (td.sema_flags & HIR_TSEMA_SEND) != 0
                 let mut all_sync = (td.sema_flags & HIR_TSEMA_SYNC) != 0
                 let mut j: i64 = 0
@@ -538,6 +569,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     total_abi += fann.abi_count
                     let fty = hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, td.type_id, fn_ast.data1)
                     if hir.pool.is_unique(fty) { any_unique = true }
+                    if hir.pool.type_row(fty).kind == HIR_TY_PARAM { any_tparam_field = true }
                     if !hir.pool.is_send(fty) && hir.pool.type_row(fty).kind != HIR_TY_PARAM { all_send = false }
                     if !hir.pool.is_sync(fty) && hir.pool.type_row(fty).kind != HIR_TY_PARAM { all_sync = false }
                     hir.fields.push(HirFieldDef {
@@ -559,6 +591,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 td.field_start = f_start
                 td.field_len = f_count
                 if any_unique { td.sema_flags = (td.sema_flags & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE }
+                if any_tparam_field { td.sema_flags = td.sema_flags | HIR_TSEMA_USES_TPARAM }
                 if !all_send { td.sema_flags = td.sema_flags & ~HIR_TSEMA_SEND }
                 if !all_sync { td.sema_flags = td.sema_flags & ~HIR_TSEMA_SYNC }
                 let mut ts = hir.types
@@ -730,7 +763,9 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let ann_count_check = hir_parse_annotations(arena, stream_opt, ann_list, hir)
                 total_stripped += ann_count_check.stripped_count
                 total_abi += ann_count_check.abi_count
+                let fn_cfg_off = ann_count_check.cfg_disabled
                 ann_count_check.destroy()
+                if fn_cfg_off { i += 1; continue }
                 let _fid = register_fn_decl(arena, stream_opt, hir, ctx, fi, decl_id, HIR_NONE, HIR_NONE, HIR_NONE, false, AST_NONE)
             } else if decl.kind == AST_IMPL_DECL {
                 let hdr = hir_i64(decl.data0)
@@ -743,8 +778,10 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let iann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
                 total_stripped += iann.stripped_count
                 total_abi += iann.abi_count
+                let impl_cfg_off = iann.cfg_disabled
                 let impl_no_susp = (iann.effect_flags & HIR_EFF_NO_SUSPEND) != 0
                 iann.destroy()
+                if impl_cfg_off { i += 1; continue }
 
                 let itmap = DomainMap[String, u32].with_capacity(4)
                 let _itp = collect_type_params_into_map(arena, hir, tparams_node, itmap)
@@ -780,7 +817,9 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         let mann = hir_parse_annotations(arena, stream_opt, arena.extra_at(hir_u32(mhdr)), hir)
                         total_stripped += mann.stripped_count
                         total_abi += mann.abi_count
+                        let m_cfg_off = mann.cfg_disabled
                         mann.destroy()
+                        if m_cfg_off { j += 1; continue }
                         let mut m_no_susp = impl_no_susp
                         if !m_no_susp && impl_trait_id != HIR_NONE && hir_i64(impl_trait_id) < hir.traits.len() {
                             let trd = hir.traits.index_get(hir_i64(impl_trait_id))
@@ -800,6 +839,15 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                             }
                         }
                         let fid = register_fn_decl(arena, stream_opt, hir, ctx, fi, m_id, owner_tid, target_tid, impl_id, m_no_susp, tparams_node)
+                        if !str_eq(trait_name, "") {
+                            let mut mf_pub = hir.funcs.index_get(hir_i64(fid))
+                            if !mf_pub.is_pub {
+                                mf_pub.is_pub = true
+                                mf_pub.cbpir_flags = mf_pub.cbpir_flags | CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI
+                                let mut fs_pub = hir.funcs
+                                fs_pub.index_set(hir_i64(fid), mf_pub)
+                            }
+                        }
                         method_ids.push(fid)
                     }
                     j += 1
@@ -895,25 +943,38 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
     hir.exports.destroy()
     let mut exp = PkgExports.new(hir.module.pkg_name)
 
-    // 1. Export ONLY `pub` local types (fields with visibility + variants + ABI flags)
+    // 1. Export all local types (marking non-`pub` types with bit 30 so importers
+    // preserve exact ABI layout for private fields of `pub` structs without exposing
+    // private names in unqualified scope).
     let mut i: i64 = 0
     while i < hir.types.len() {
         let td = hir.types.index_get(i)
-        if td.is_pub && !td.is_imported {
+        if !td.is_imported {
             let f_start = hir_u32(exp.fields.len())
-            let mut j: i64 = 0
-            while j < hir_i64(td.field_len) {
-                let fd = hir.fields.index_get(hir_i64(td.field_start) + j)
+            let mut f_len = td.field_len
+            if td.kind == 255 {
                 exp.fields.push(ExportedField {
-                    name: hir.pool.sym_text(fd.name_sym),
-                    type_key: hir.pool.canonical_type_key(fd.type_id),
-                    is_pub: fd.is_pub,
-                    align: fd.align,
+                    name: "$alias",
+                    type_key: hir.pool.canonical_type_key(td.type_id),
+                    is_pub: td.is_pub,
+                    align: 0,
                 })
-                j += 1
+                f_len = 1
+            } else {
+                let mut j: i64 = 0
+                while j < hir_i64(td.field_len) {
+                    let fd = hir.fields.index_get(hir_i64(td.field_start) + j)
+                    exp.fields.push(ExportedField {
+                        name: hir.pool.sym_text(fd.name_sym),
+                        type_key: hir.pool.canonical_type_key(fd.type_id),
+                        is_pub: fd.is_pub,
+                        align: fd.align,
+                    })
+                    j += 1
+                }
             }
             let v_start = hir_u32(exp.variants.len())
-            j = 0
+            let mut j: i64 = 0
             while j < hir_i64(td.variant_len) {
                 let vd = hir.variants.index_get(hir_i64(td.variant_start) + j)
                 let p_start = hir_u32(exp.str_pool.len())
@@ -931,16 +992,17 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
                 })
                 j += 1
             }
+            let exp_sema: u32 = if td.is_pub { td.sema_flags } else { td.sema_flags | 1073741824 }
             exp.types.push(ExportedType {
                 pkg_name: hir.module.pkg_name,
                 name: hir.pool.sym_text(td.name_sym),
                 kind: td.kind,
                 cbpir_flags: td.cbpir_flags,
                 align: td.align,
-                sema_flags: td.sema_flags,
+                sema_flags: exp_sema,
                 type_param_count: td.type_param_len,
                 field_start: f_start,
-                field_len: td.field_len,
+                field_len: f_len,
                 variant_start: v_start,
                 variant_len: td.variant_len,
             })
@@ -957,7 +1019,13 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
             let mut j: i64 = 0
             while j < hir_i64(f.param_len) {
                 let pm = hir.params.index_get(hir_i64(f.param_start) + j)
-                exp.str_pool.push(hir.pool.canonical_type_key(pm.type_id))
+                let pkey = hir.pool.canonical_type_key(pm.type_id)
+                let enc_key = if !f.is_extern && !pm.is_self && pm.is_mut && !pm.is_move {
+                    "$mut:" + pkey
+                } else if pm.is_move {
+                    "$move:" + pkey
+                } else { pkey }
+                exp.str_pool.push(enc_key)
                 j += 1
             }
             let owner_str = if f.owner_type_id != HIR_NONE { hir.pool.canonical_type_key(f.owner_type_id) } else { "" }
@@ -1016,6 +1084,8 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
         if tr_row.def_id != HIR_NONE {
             let td = hir.types.index_get(hir_i64(tr_row.def_id))
             target_is_pub = td.is_pub && !td.is_imported
+        } else if !hir.pool.is_error_or_unknown(im.target_type_id) {
+            target_is_pub = true
         }
         if target_is_pub {
             exp.impls.push(ExportedImpl {

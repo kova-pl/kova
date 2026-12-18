@@ -129,6 +129,7 @@ pub const HIR_TSEMA_SYNC: u32 = 8
 pub const HIR_TSEMA_THREAD_BOUND: u32 = 16
 pub const HIR_TSEMA_HAS_INVARIANT: u32 = 32
 pub const HIR_TSEMA_SYNC_LOCK_GUARD: u32 = 64
+pub const HIR_TSEMA_USES_TPARAM: u32 = 128
 
 // Function / Closure kind flags packed in `HirTypeRow.tag_bits`
 pub const HIR_FN_KIND_FN: u16 = 0
@@ -784,13 +785,14 @@ impl HirInternPool {
         }
         let start = self.push_extra_vec(args)
         let mut sema = base.sema_flags
+        let base_stores_tparam = (base.sema_flags & HIR_TSEMA_USES_TPARAM) != 0
         i = 0
         while i < args.len() {
             let ar = self.type_row(args.index_get(i))
-            if (ar.sema_flags & HIR_TSEMA_UNIQUE) != 0 {
+            if base_stores_tparam && (ar.sema_flags & HIR_TSEMA_UNIQUE) != 0 {
                 sema = (sema & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
             }
-            if (ar.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0 {
+            if base_stores_tparam && (ar.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0 {
                 sema = (sema & ~(HIR_TSEMA_SEND | HIR_TSEMA_SYNC)) | HIR_TSEMA_THREAD_BOUND
             }
             i += 1
@@ -905,8 +907,33 @@ impl HirInternPool {
         if er.kind == HIR_TY_RES && ar.kind == HIR_TY_RES {
             return self.types_compatible(er.first, ar.first) && self.types_compatible(er.second, ar.second)
         }
-        if er.kind == HIR_TY_SLICE && ar.kind == HIR_TY_ARRAY {
+        if (er.kind == HIR_TY_SLICE || er.kind == HIR_TY_SLICE_MUT) &&
+           (ar.kind == HIR_TY_ARRAY || ar.kind == HIR_TY_SLICE || ar.kind == HIR_TY_SLICE_MUT) {
             return self.types_compatible(er.first, ar.first)
+        }
+        if er.kind == HIR_TY_ARRAY && ar.kind == HIR_TY_ARRAY {
+            if er.second == ar.second || er.second == 0 || ar.second == 0 {
+                return self.types_compatible(er.first, ar.first)
+            }
+        }
+        if (er.kind == HIR_TY_PTR || er.kind == HIR_TY_PTR_MUT) && (ar.kind == HIR_TY_PTR || ar.kind == HIR_TY_PTR_MUT) {
+            return self.types_compatible(er.first, ar.first)
+        }
+        if er.kind == HIR_TY_REF && ar.kind == HIR_TY_REF {
+            return self.types_compatible(er.first, ar.first)
+        }
+        if er.kind == HIR_TY_DYN || er.kind == HIR_TY_ERRUNION {
+            return true
+        }
+        if er.kind == HIR_TY_TUPLE && ar.kind == HIR_TY_TUPLE && er.extra_len == ar.extra_len {
+            let mut ti: i64 = 0
+            while ti < hir_i64(er.extra_len) {
+                if !self.types_compatible(self.extra_at(er.extra_start + hir_u32(ti)), self.extra_at(ar.extra_start + hir_u32(ti))) {
+                    return false
+                }
+                ti += 1
+            }
+            return true
         }
         if (er.kind == HIR_TY_STRUCT || er.kind == HIR_TY_ENUM) && er.kind == ar.kind && er.def_id != HIR_NONE && er.def_id == ar.def_id {
             return true
@@ -921,7 +948,7 @@ impl HirInternPool {
             return self.sym_text(r.name_sym)
         }
         if r.kind == HIR_TY_ERROR { return "<error>" }
-        if r.kind == HIR_TY_PARAM { return "T$" + self.sym_text(r.name_sym) }
+        if r.kind == HIR_TY_PARAM { return "T$" + hir_fmt_u32(r.first) + "$" + self.sym_text(r.name_sym) }
         if r.kind == HIR_TY_INFER { return "?T" + hir_fmt_u32(r.first) }
         if r.kind == HIR_TY_PTR { return "*const " + self.canonical_type_key(r.first) }
         if r.kind == HIR_TY_PTR_MUT { return "*mut " + self.canonical_type_key(r.first) }

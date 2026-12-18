@@ -977,6 +977,7 @@ pub struct QuerySearchRoots {
     pub mod_name: String,
     pub source_dirs: DomainVec[String],
     pub std_dir: String,
+    pub core_dir: String,
     pub runtime_dir: String,
     pub compiler_dir: String,
 }
@@ -1086,6 +1087,14 @@ pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) ->
         else if !str_eq(exe_parent, "") { exe_parent }
         else { project_root }
 
+    // Discover `core/` root
+    let mut core_dir = ""
+    if !str_eq(repo_root, "") && scan_dir_exists(scan_path_join(repo_root, "core")) {
+        core_dir = scan_path_join(repo_root, "core")
+    } else if !str_eq(project_root, "") && scan_dir_exists(scan_path_join(project_root, "core")) {
+        core_dir = scan_path_join(project_root, "core")
+    }
+
     // Discover `runtime/` (or `rt/`) root
     let mut runtime_dir = ""
     let env_rt_dir = unsafe { keel_env_get("KOVA_RUNTIME_DIR") }
@@ -1113,6 +1122,7 @@ pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) ->
         mod_name: mod_name,
         source_dirs: source_dirs,
         std_dir: std_dir,
+        core_dir: core_dir,
         runtime_dir: runtime_dir,
         compiler_dir: compiler_dir,
     }
@@ -1207,9 +1217,43 @@ fn scan_try_resolve_under_base(base: String, rel: String, leaf: String,
 
 pub fn scan_resolve_import_files(imp: String, roots: QuerySearchRoots, include_tests: bool,
                                  out_files: DomainVec[String]) -> bool {
+    return scan_resolve_import_files_from(imp, "", roots, include_tests, out_files)
+}
+
+pub fn scan_resolve_import_files_from(imp: String, cur_dir: String, roots: QuerySearchRoots, include_tests: bool,
+                                      out_files: DomainVec[String]) -> bool {
     if str_eq(imp, "") { return false }
 
-    // 1. Standard library (`std.*`), runtime (`rt.*`), and stage1 (`stage1.*`) namespace roots
+    // 0. Check importing file's own directory first for relative/sibling imports (e.g., `import scan` in `std/text/`)
+    if !str_eq(cur_dir, "") && !scan_starts_with(imp, "std.") && !scan_starts_with(imp, "core.") && !scan_starts_with(imp, "rt.") && !scan_starts_with(imp, "stage1.") {
+        let rel0 = scan_dots_to_slashes(imp)
+        let leaf0 = scan_pkg_leaf_name(imp)
+        if scan_try_resolve_under_base(cur_dir, rel0, leaf0, include_tests, out_files) {
+            return true
+        }
+    }
+
+    // 1. Standard library (`std.*`), shared core (`core.*`), runtime (`rt.*`), and stage1 (`stage1.*`) namespace roots
+    if scan_starts_with(imp, "core.") && !str_eq(roots.core_dir, "") {
+        let mut cur = str_slice(imp, 5, str_len(imp))
+        while !str_eq(cur, "") {
+            let rel = scan_dots_to_slashes(cur)
+            let leaf = scan_pkg_leaf_name(cur)
+            if scan_try_resolve_under_base(roots.core_dir, rel, leaf, include_tests, out_files) {
+                return true
+            }
+            let n = str_len(cur)
+            let mut last_dot: i64 = -1
+            let mut i: i64 = 0
+            while i < n {
+                if unsafe { keel_str_byte_at_known(cur, n, i) } == 46 { last_dot = i }
+                i += 1
+            }
+            if last_dot <= 0 { break }
+            cur = str_slice(cur, 0, last_dot)
+        }
+        return false
+    }
     if scan_starts_with(imp, "std.") && !str_eq(roots.std_dir, "") {
         let mut cur = str_slice(imp, 4, str_len(imp))
         while !str_eq(cur, "") {

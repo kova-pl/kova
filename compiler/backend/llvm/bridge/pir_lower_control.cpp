@@ -168,7 +168,8 @@ bool PirLowerer::emit_atomic(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
     return false;
 }
 
-bool PirLowerer::emit_cleanups_to(FnCtx& fctx, size_t base_depth, std::string& err) {
+bool PirLowerer::emit_cleanups_to(FnCtx& fctx, size_t base_depth, std::string& err,
+                                  llvm::Value* is_err_ret) {
     llvm::Value* prev_shield = nullptr;
     llvm::Value* saved_cancelled = fctx.cleanup_cancelled;
     const bool saved_shield_flag = fctx.shield_cleanup;
@@ -188,6 +189,9 @@ bool PirLowerer::emit_cleanups_to(FnCtx& fctx, size_t base_depth, std::string& e
                                       {llvm::Type::getInt64Ty(ctx_)});
             builder_.CreateCall(fn, {c.arg0});
         } else if (c.kind == PirCleanupEntry::Kind::DeferBlock && c.defer_block != CBPIR_NONE) {
+            if (c.is_errdefer && is_err_ret == nullptr) {
+                continue;
+            }
             if (!prev_shield && saved_shield_flag && !config_.is_wasm) {
                 if (auto* is_canc = mod_.getFunction("keel_task_is_cancelled")) {
                     active_cancelled = create_coerced_call(is_canc, {});
@@ -206,7 +210,18 @@ bool PirLowerer::emit_cleanups_to(FnCtx& fctx, size_t base_depth, std::string& e
             const size_t saved_cleanups = fctx.cleanups.size();
             fctx.shield_cleanup = false;
             fctx.cleanup_cancelled = active_cancelled;
-            const bool ok = lower_structured_block(fctx, c.defer_block, nullptr, err);
+            bool ok = true;
+            if (c.is_errdefer) {
+                auto* run_bb = llvm::BasicBlock::Create(ctx_, "errdefer.run." + std::to_string(fctx.tmp_counter++), fctx.fn);
+                auto* cont_bb = llvm::BasicBlock::Create(ctx_, "errdefer.cont." + std::to_string(fctx.tmp_counter++), fctx.fn);
+                builder_.CreateCondBr(is_err_ret, run_bb, cont_bb);
+                builder_.SetInsertPoint(run_bb);
+                ok = lower_structured_block(fctx, c.defer_block, nullptr, err);
+                if (ok && !is_block_terminated()) builder_.CreateBr(cont_bb);
+                builder_.SetInsertPoint(cont_bb);
+            } else {
+                ok = lower_structured_block(fctx, c.defer_block, nullptr, err);
+            }
             fctx.cleanup_cancelled = saved_cancelled;
             fctx.shield_cleanup = saved_shield_flag;
             if (!ok) return false;
@@ -231,7 +246,14 @@ bool PirLowerer::emit_return(FnCtx& fctx, const PirVal& val, bool run_cleanups, 
         if (!coerce_val(fctx, val, fd.ret_type, coerced, err)) return false;
     }
     if (run_cleanups) {
-        if (!emit_cleanups_to(fctx, 0u, err)) return false;
+        llvm::Value* is_err_ret = nullptr;
+        const auto* rt = types_.raw_type(fd.ret_type);
+        if (rt && (rt->kind == CBPIR_TY_RES || rt->kind == CBPIR_TY_OPT) &&
+            coerced.v && coerced.v->getType()->isStructTy()) {
+            llvm::Value* tag = builder_.CreateExtractValue(coerced.v, {0u});
+            is_err_ret = builder_.CreateICmpEQ(tag, llvm::ConstantInt::get(tag->getType(), 0));
+        }
+        if (!emit_cleanups_to(fctx, 0u, err, is_err_ret)) return false;
         if (is_block_terminated()) return true;
     }
     if (fctx.profile_start) {
@@ -291,6 +313,12 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
     const auto* st = types_.raw_type(scrutinee.type_id);
     if (st && (st->kind == CBPIR_TY_ENUM || st->kind == CBPIR_TY_ERRUNION ||
                st->kind == CBPIR_TY_RES || (st->kind == CBPIR_TY_OPT && !types_.is_nullable_opt(scrutinee.type_id)))) {
+        if (!scrutinee.v || !scrutinee.v->getType()->isStructTy()) {
+            std::string tstr;
+            if (scrutinee.v) { llvm::raw_string_ostream os(tstr); scrutinee.v->getType()->print(os); } else { tstr = "<null>"; }
+            err = "cbpir: match on non-struct scrutinee (" + tstr + ") in " + (fctx.fn ? fctx.fn->getName().str() : "<unknown>");
+            return false;
+        }
         tag_val = builder_.CreateExtractValue(scrutinee.v, {0u});
     } else if (st && st->kind == CBPIR_TY_OPT && types_.is_nullable_opt(scrutinee.type_id)) {
         const auto* inner = types_.raw_type(st->first);
@@ -492,6 +520,9 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
                     uint64_t step = std::max<uint64_t>(8u, pl.size);
                     offset += ((step + 7u) / 8u) * 8u;
                 }
+            } else if (pat_kind == CBPIR_PAT_DEFAULT) {
+                uint32_t btid = (bindings[0].type_id != CBPIR_NONE) ? bindings[0].type_id : scrutinee.type_id;
+                if (!bind_local(fctx, bindings[0].sym, btid, scrutinee, err)) return false;
             }
         }
         PirVal arm_val{};
@@ -549,7 +580,8 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
     (void)record_ssa;
     switch (ins.opcode) {
     case CBPIR_OP_DEFER: {
-        fctx.cleanups.push_back({ins.op0, fctx.locals.size(), PirCleanupEntry::Kind::DeferBlock, nullptr, nullptr});
+        const bool is_errdefer = (ins.flags & CBPIR_IF_AUX_A) != 0u;
+        fctx.cleanups.push_back({ins.op0, fctx.locals.size(), PirCleanupEntry::Kind::DeferBlock, nullptr, nullptr, is_errdefer});
         out = {};
         return true;
     }
@@ -965,11 +997,22 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         llvm::Value* present = nullptr;
         if (is_opt && types_.is_nullable_opt(val.type_id)) {
             const auto* inner = types_.raw_type(ok_tid);
+            if (!val.v) {
+                err = "cbpir: propagate op on null value in " + (fctx.fn ? fctx.fn->getName().str() : "<unknown>");
+                return false;
+            }
             llvm::Value* p = (inner && inner->kind == CBPIR_TY_DYN)
                 ? builder_.CreateExtractValue(val.v, {1u})
                 : val.v;
             present = builder_.CreateICmpNE(p, llvm::ConstantPointerNull::get(types_.ptr_type()));
         } else {
+            if (!val.v || !val.v->getType()->isStructTy()) {
+                std::string tstr;
+                if (val.v) { llvm::raw_string_ostream os(tstr); val.v->getType()->print(os); } else { tstr = "<null>"; }
+                err = "cbpir: propagate op (" + std::to_string(ins.opcode) + ") on non-struct LLVM value (" + tstr +
+                      ") in " + (fctx.fn ? fctx.fn->getName().str() : "<unknown>");
+                return false;
+            }
             present = builder_.CreateExtractValue(val.v, {0u});
         }
 

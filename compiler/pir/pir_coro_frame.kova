@@ -8,7 +8,7 @@
 package stage1.pir.pir_coro_frame
 
 import stage1.pir.cbpir_format.{
-    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN,
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN,
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_SL_ENTRY,
     CBPIR_GLOBALF_SUSPEND_VTABLE,
     CBPIR_GLOBAL_VTABLE, CBPIR_IF_AUX_A, CBPIR_IF_DYN_SYNC, CBPIR_MEM_CTX_PUSH, CBPIR_MEM_PUSH, CBPIR_NONE,
@@ -78,6 +78,7 @@ pub const CTX_FLD_FRAME_HEAD: u32 = 1
 pub const CORO_CLEANUP_DEFER: u32 = 0
 pub const CORO_CLEANUP_MEM_POP: u32 = 1
 pub const CORO_CLEANUP_CTX_POP: u32 = 2
+pub const CORO_CLEANUP_ERRDEFER: u32 = 3
 
 pub const CORO_SLOT_PARAM: u32 = 1
 pub const CORO_SLOT_LOCAL: u32 = 2
@@ -359,6 +360,13 @@ pub struct CoroCleanupSite {
     pub orig_inst: u32,
 }
 
+pub struct CoroBorrowMutParam {
+    pub sym: u32,
+    pub field: u32,
+    pub val_tid: u32,
+    pub ptr_tid: u32,
+}
+
 pub struct PirCoroPlan {
     pub fn_id: u32,
     pub pod_idx: u32,
@@ -375,10 +383,8 @@ pub struct PirCoroPlan {
     pub inst_loop_end_slot: DomainVec[u32],
     pub cleanups: DomainVec[CoroCleanupSite],
     pub inst_cleanup_idx: DomainVec[u32],
-    pub borrow_mut_self_sym: u32,
-    pub borrow_mut_self_field: u32,
-    pub borrow_mut_self_val_tid: u32,
-    pub borrow_mut_self_ptr_tid: u32,
+    pub borrow_mut_params: DomainVec[CoroBorrowMutParam],
+    pub borrow_mut_by_sym: DomainMap[u32, i64],
 }
 
 impl PirCoroPlan {
@@ -391,6 +397,16 @@ impl PirCoroPlan {
         self.inst_loop_end_slot.drop()
         self.cleanups.drop()
         self.inst_cleanup_idx.drop()
+        self.borrow_mut_params.drop()
+        self.borrow_mut_by_sym.drop()
+    }
+
+    pub fn find_borrow_mut(self, sym: u32) -> Option[CoroBorrowMutParam] {
+        if sym == CBPIR_NONE { return None }
+        if let Some(idx) = self.borrow_mut_by_sym.get(sym) {
+            return Some(self.borrow_mut_params.index_get(idx))
+        }
+        return None
     }
 
     pub fn slot_at(self, field_idx: u32) -> CoroFrameSlot {
@@ -498,17 +514,16 @@ pub fn coro_build_plan(pool: CbpirInternPool, abi: CoroAbiTypes,
     let pstart = cf_i64(fd.params_start)
     let plen = cf_i64(fd.params_len)
     let is_borrow_mut_self = (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
-    let mut bms_sym: u32 = CBPIR_NONE
-    let mut bms_field: u32 = CBPIR_NONE
-    let mut bms_val_tid: u32 = CBPIR_NONE
-    let mut bms_ptr_tid: u32 = CBPIR_NONE
+    let borrow_mut_params = DomainVec[CoroBorrowMutParam].with_capacity(4)
+    let borrow_mut_by_sym = DomainMap[u32, i64].with_capacity(4)
     for pi in 0..plen {
         let pm = pool.fields.index_get(pstart + pi)
         if is_void_type(pool, pm.type_id) {
             param_field_ids.push(CBPIR_NONE)
             continue
         }
-        let slot_tid = if pi == 0 && is_borrow_mut_self {
+        let is_mut_param = (pi == 0 && is_borrow_mut_self) || (pm.flags & CBPIR_FIELDF_SCOPED_MUT) != 0
+        let slot_tid = if is_mut_param {
             try coro_intern_ptr_mut(pool, pm.type_id)
         } else { pm.type_id }
         let fidx = try add_payload_slot(
@@ -519,11 +534,15 @@ pub fn coro_build_plan(pool: CbpirInternPool, abi: CoroAbiTypes,
         if pm.name_sym != CBPIR_NONE {
             let _ = local_slot_by_sym.insert(pm.name_sym, fidx)
         }
-        if pi == 0 && is_borrow_mut_self {
-            bms_sym = pm.name_sym
-            bms_field = fidx
-            bms_val_tid = pm.type_id
-            bms_ptr_tid = slot_tid
+        if is_mut_param && pm.name_sym != CBPIR_NONE {
+            let bm_idx = borrow_mut_params.len()
+            borrow_mut_params.push(CoroBorrowMutParam {
+                sym: pm.name_sym,
+                field: fidx,
+                val_tid: pm.type_id,
+                ptr_tid: slot_tid,
+            })
+            let _ = borrow_mut_by_sym.insert(pm.name_sym, bm_idx)
         }
     }
 
@@ -633,8 +652,9 @@ pub fn coro_build_plan(pool: CbpirInternPool, abi: CoroAbiTypes,
         if op == CBPIR_OP_DEFER {
             if cleanups.len() < 64 {
                 let bit = cf_u32(cleanups.len())
+                let ckind = if (ins.flags & CBPIR_IF_AUX_A) != 0 { CORO_CLEANUP_ERRDEFER } else { CORO_CLEANUP_DEFER }
                 cleanups.push(CoroCleanupSite {
-                    bit_idx: bit, kind: CORO_CLEANUP_DEFER, blk_local: ins.op0, orig_inst: i_u32,
+                    bit_idx: bit, kind: ckind, blk_local: ins.op0, orig_inst: i_u32,
                 })
                 inst_cleanup_idx.index_set(i, bit)
             }
@@ -860,10 +880,8 @@ pub fn coro_build_plan(pool: CbpirInternPool, abi: CoroAbiTypes,
         inst_loop_end_slot: inst_loop_end_slot,
         cleanups: cleanups,
         inst_cleanup_idx: inst_cleanup_idx,
-        borrow_mut_self_sym: bms_sym,
-        borrow_mut_self_field: bms_field,
-        borrow_mut_self_val_tid: bms_val_tid,
-        borrow_mut_self_ptr_tid: bms_ptr_tid,
+        borrow_mut_params: borrow_mut_params,
+        borrow_mut_by_sym: borrow_mut_by_sym,
     })
 }
 

@@ -45,7 +45,9 @@ llvm::Function* PirLowerer::emit_vtable_thunk(std::string_view vtable_name, uint
 
     llvm::SmallVector<llvm::Type*, 8> thunk_params;
     thunk_params.push_back(types_.ptr_type()); // ptr %self
-    const bool borrowed = (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u;
+    const bool borrowed =
+        (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u ||
+        (f.params_len > 0u && (view_.fields[f.params_start].flags & CBPIR_FIELDF_SCOPED_MUT) != 0u);
     llvm::Type* receiver_ty = nullptr;
     if (f.params_len > 0u) {
         const auto& p0 = view_.fields[f.params_start];
@@ -53,7 +55,12 @@ llvm::Function* PirLowerer::emit_vtable_thunk(std::string_view vtable_name, uint
         if (!receiver_ty) return nullptr;
     }
     for (uint32_t pi = 1u; pi < f.params_len; ++pi) {
-        llvm::Type* pty = types_.get_type(view_.fields[f.params_start + pi].type_id, err);
+        const auto& pf = view_.fields[f.params_start + pi];
+        if ((pf.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u) {
+            thunk_params.push_back(types_.ptr_type());
+            continue;
+        }
+        llvm::Type* pty = types_.get_type(pf.type_id, err);
         if (!pty) return nullptr;
         if (pty->isVoidTy()) pty = llvm::Type::getInt8Ty(ctx_);
         thunk_params.push_back(pty);
@@ -227,21 +234,31 @@ bool PirLowerer::emit_wrap(FnCtx& fctx, uint32_t wrap_kind, uint32_t res_tid,
         return true;
     }
     if (wrap_kind == CBPIR_WRAP_SOME) {
+        const auto* rt = types_.raw_type(res_tid);
+        PirVal coerced = payload;
+        if (rt && rt->kind == CBPIR_TY_OPT && payload.v) {
+            if (!coerce_val(fctx, payload, rt->first, coerced, err)) return false;
+        }
         if (types_.is_nullable_opt(res_tid)) {
-            out = {payload.v ? payload.v : zero, res_tid, 0};
+            out = {coerced.v ? coerced.v : zero, res_tid, 0};
             return true;
         }
         llvm::Value* v = builder_.CreateInsertValue(zero, llvm::ConstantInt::getTrue(ctx_), {0u});
-        if (payload.v) {
-            v = builder_.CreateInsertValue(v, payload.v, {1u});
+        if (coerced.v) {
+            v = builder_.CreateInsertValue(v, coerced.v, {1u});
         }
         out = {v, res_tid, 0};
         return true;
     }
     if (wrap_kind == CBPIR_WRAP_OK) {
+        const auto* rt = types_.raw_type(res_tid);
+        PirVal coerced = payload;
+        if (rt && rt->kind == CBPIR_TY_RES && payload.v) {
+            if (!coerce_val(fctx, payload, rt->first, coerced, err)) return false;
+        }
         llvm::Value* v = builder_.CreateInsertValue(zero, llvm::ConstantInt::getTrue(ctx_), {0u});
-        if (payload.v) {
-            v = builder_.CreateInsertValue(v, payload.v, {1u});
+        if (coerced.v) {
+            v = builder_.CreateInsertValue(v, coerced.v, {1u});
         }
         out = {v, res_tid, 0};
         return true;
@@ -276,6 +293,11 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
     const auto& ins = view_.insts[fctx.pod->insts_start + inst_local];
     if (ins.opcode == CBPIR_OP_VAR) {
         if (find_local(fctx, ins.op0, out)) return true;
+        auto tit = tls_by_sym_.find(ins.op0);
+        if (tit != tls_by_sym_.end()) {
+            out = tit->second;
+            return true;
+        }
         err = "cbpir: unknown local variable";
         return false;
     }
@@ -474,9 +496,11 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             }
         } else {
             for (uint32_t i = 0; i < ins.op1 && i < sinfo->fields.size(); ++i) {
+                const uint32_t vid = view_.extra_u32[ins.op0 + i];
+                if (vid == CBPIR_NONE) continue;
                 const auto& f = sinfo->fields[i];
                 PirVal fv{};
-                if (!eval_val(fctx, view_.extra_u32[ins.op0 + i], fv, err)) return false;
+                if (!eval_val(fctx, vid, fv, err)) return false;
                 PirVal coerced{};
                 if (!coerce_val(fctx, fv, f.type_id, coerced, err)) return false;
                 llvm::SmallVector<unsigned, 2> path;
@@ -528,6 +552,13 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
     case CBPIR_OP_EXTRACT: {
         PirVal agg{};
         if (!eval_val(fctx, ins.op0, agg, err)) return false;
+        if (!agg.v || !agg.v->getType()->isAggregateType()) {
+            std::string ts;
+            if (agg.v) { llvm::raw_string_ostream os(ts); agg.v->getType()->print(os); } else { ts = "<null>"; }
+            err = "cbpir: EXTRACT on non-aggregate (" + ts + ", idx=" + std::to_string(ins.op1) + ") in " +
+                  (fctx.fn ? fctx.fn->getName().str() : "<unknown>");
+            return false;
+        }
         record_ssa({builder_.CreateExtractValue(agg.v, {ins.op1}), ins.type_id, 0});
         return true;
     }
@@ -657,6 +688,13 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             }
         }
         llvm::Type* tag_ty = types_.get_enum_tag_type(*et);
+        if (!enum_ty->isAggregateType()) {
+            llvm::Value* init = enum_ty->isIntegerTy()
+                ? static_cast<llvm::Value*>(llvm::ConstantInt::get(enum_ty, ordinal))
+                : static_cast<llvm::Value*>(llvm::Constant::getNullValue(enum_ty));
+            record_ssa({init, ins.type_id, 0});
+            return true;
+        }
         llvm::Value* init = builder_.CreateInsertValue(
             llvm::Constant::getNullValue(enum_ty), llvm::ConstantInt::get(tag_ty, ordinal), {0u});
         if (targs.size() <= 3u) {
@@ -762,6 +800,13 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         if (ins.opcode == CBPIR_OP_ARRAY_REPEAT) {
             PirVal val{};
             if (targs.size() >= 2u && !eval_val(fctx, targs[1].payload, val, err)) return false;
+            if (!val.v) { err = "cbpir: ARRAY_REPEAT missing element value"; return false; }
+            const auto* at_raw = types_.raw_type(ins.type_id);
+            if (at_raw && at_raw->first != CBPIR_NONE) {
+                PirVal coerced{};
+                if (!coerce_val(fctx, val, at_raw->first, coerced, err)) return false;
+                val = coerced;
+            }
             PirPlace slot = alloc_local(fctx, ins.type_id, err, "arr.rep");
             if (!slot.ptr) return false;
             auto* wty = types_.word_type();
@@ -900,6 +945,9 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             elem_ty = llvm::Type::getInt8Ty(ctx_);
         } else {
             base_ptr = builder_.CreateExtractValue(sv.v, {0u});
+            if (base_ptr->getType()->isIntegerTy()) {
+                base_ptr = builder_.CreateIntToPtr(base_ptr, types_.ptr_type());
+            }
         }
         auto* gep = builder_.CreateInBoundsGEP(elem_ty, base_ptr,
                                                {builder_.CreateIntCast(idx.v, types_.word_type(), false)});

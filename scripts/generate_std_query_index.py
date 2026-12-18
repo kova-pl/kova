@@ -566,10 +566,13 @@ def build_rows(root):
             exact[alias].update(domains[alias])
         else:
             exact[alias] = {symbol: cards[symbol]}
-    parser = (root / "compiler/parser.kova").read_text(encoding="utf-8")
+    parser = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((root / "compiler").glob("kova_syntax_*.kova"))
+    )
     for word, (symbol, example) in COMPILER_SURFACE.items():
-        # Match the keyword operand independently of the parser's scope names.
-        call = rf'\bat_kw\(\s*(?:\w+\s*,\s*)+"{re.escape(word)}"\s*\)'
+        # Match the keyword operand in the Zero-KIR syntax parser.
+        call = rf'\b(?:at_kw|consume_kw)\(\s*(?:\w+\s*,\s*)*"{re.escape(word)}"\s*\)'
         if not re.search(call, parser) or ALIASES.get(word) != symbol:
             raise ValueError(f"Compiler surface {word!r} is missing or has an invalid std entry point")
         module, export = declarations[symbol]

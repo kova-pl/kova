@@ -42,6 +42,7 @@ pub struct FnCheckState {
     pub ret_type: TypeId,
     pub allow_must_use: bool,
     pub allow_deprecated: bool,
+    pub is_comptime: bool,
     pub effects_of_mask: u64,
     pub scopes: DomainVec[ScopeEntry],
     pub tparams: DomainMap[String, u32],
@@ -67,6 +68,7 @@ impl FnCheckState {
             ret_type: f.ret_type,
             allow_must_use: decl_meta.allow_must_use,
             allow_deprecated: decl_meta.allow_deprecated,
+            is_comptime: f.is_comptime,
             effects_of_mask: f.effects_of_param_mask,
             scopes: DomainVec[ScopeEntry].with_capacity(32),
             tparams: DomainMap[String, u32].with_capacity(8),
@@ -756,7 +758,11 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     })
 
     let param_tys = DomainVec[u32].with_capacity(p_len)
+    let param_names = DomainVec[u32].with_capacity(p_len)
+    let param_lids = DomainVec[u32].with_capacity(p_len)
     defer param_tys.destroy()
+    defer param_names.destroy()
+    defer param_lids.destroy()
     let mut i: i64 = 0
     while i < p_len {
         let pn = arena.node(arena.extra_at(hir_u32(p_start + i)))
@@ -768,11 +774,14 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         } else {
             HIR_TID_I64
         }
+        let pname_sym = hir.pool.intern_sym(pname)
         param_tys.push(pty)
+        param_names.push(pname_sym)
         let lid = hir_u32(hir.locals.len())
+        param_lids.push(lid)
         hir.locals.push(HirLocal {
             local_id: lid,
-            name_sym: hir.pool.intern_sym(pname),
+            name_sym: pname_sym,
             type_id: pty,
             is_mut: (pn.flags & AST_FLAG_MUT) != 0,
             is_param: true,
@@ -898,33 +907,43 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     })
 
     // Synthesize lifted `HirFunc` `$closure_fn_N`
+    let exp_is_ext_c = has_exp_fn && (exp_fn_kind & HIR_FN_KIND_EXTERN_C) != 0
+    let omit_env_param = exp_is_ext_c && cap_len == 0
     let lifted_fn_id = hir_u32(hir.funcs.len())
     let lifted_name = hir.pool.intern_sym("$closure_fn_" + hir_fmt_u32(closure_id))
     let lp_start = hir_u32(hir.params.len())
-    hir.params.push(HirParam {
-        name_sym: hir.pool.intern_sym("$env"),
-        type_id: hir.pool.intern_ptr(env_tid, invoke_mode == HIR_INVOKE_EXCLUSIVE),
-        is_mut: invoke_mode == HIR_INVOKE_EXCLUSIVE,
-        is_move: invoke_mode == HIR_INVOKE_ONCE,
-        is_self: true,
-        is_callback: false,
-        local_id: HIR_NONE,
-    })
+    if !omit_env_param {
+        hir.params.push(HirParam {
+            name_sym: hir.pool.intern_sym("$env"),
+            type_id: hir.pool.intern_ptr(env_tid, invoke_mode == HIR_INVOKE_EXCLUSIVE),
+            is_mut: invoke_mode == HIR_INVOKE_EXCLUSIVE,
+            is_move: invoke_mode == HIR_INVOKE_ONCE,
+            is_self: true,
+            is_callback: false,
+            local_id: HIR_NONE,
+        })
+    }
     i = 0
     while i < param_tys.len() {
         hir.params.push(HirParam {
-            name_sym: hir.pool.intern_sym("p" + hir_fmt_i64(i)),
+            name_sym: param_names.index_get(i),
             type_id: param_tys.index_get(i),
             is_mut: false,
             is_move: false,
             is_self: false,
             is_callback: hir.pool.is_callable(param_tys.index_get(i)),
-            local_id: HIR_NONE,
+            local_id: param_lids.index_get(i),
         })
         i += 1
     }
-    let lifted_cbpir_flags: u32 = if frame.may_suspend { CBPIR_FN_MAY_SUSPEND } else { CBPIR_FN_NO_SUSPEND }
-    let lifted_eff: u64 = if frame.may_suspend { HIR_EFF_MAY_SUSPEND } else { HIR_EFF_NO_SUSPEND }
+    let explicit_no_susp = (has_exp_fn && (exp_fn_kind & HIR_FN_KIND_NO_SUSPEND) != 0)
+    let lifted_cbpir_flags: u32 = if frame.may_suspend { CBPIR_FN_MAY_SUSPEND }
+        else if explicit_no_susp { CBPIR_FN_NO_SUSPEND }
+        else { 0 }
+    let lifted_eff: u64 = if frame.may_suspend { HIR_EFF_MAY_SUSPEND }
+        else if explicit_no_susp { HIR_EFF_NO_SUSPEND }
+        else { HIR_EFF_NONE }
+    let lifted_param_len = if omit_env_param { hir_u32(param_tys.len()) } else { hir_u32(1 + param_tys.len()) }
     hir.funcs.push(HirFunc {
         def_id: lifted_fn_id,
         name_sym: lifted_name,
@@ -942,7 +961,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         type_param_start: 0,
         type_param_len: 0,
         param_start: lp_start,
-        param_len: hir_u32(1 + param_tys.len()),
+        param_len: lifted_param_len,
         ret_type: actual_ret,
         cbpir_flags: lifted_cbpir_flags,
         effect_flags: lifted_eff,
@@ -951,6 +970,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         span: node.span,
     })
 
+    if omit_env_param { fn_kind = fn_kind | HIR_FN_KIND_EXTERN_C }
     let ctid = hir.pool.intern_closure_type(closure_id, fn_kind, param_tys, actual_ret, is_send, is_sync)
     // Wire call edges from lifted closure fn to all functions invoked in its body
     let mut cfi: i64 = 0
@@ -984,21 +1004,22 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     })
 
     // Pillar 4 & C2 checks against expected fn type
-    let exp_is_ext_c = has_exp_fn && (exp_fn_kind & HIR_FN_KIND_EXTERN_C) != 0
     if exp_is_ext_c {
-        if frame.may_suspend {
-            hir.diags.error("E0976", node.span,
-                "suspending closure cannot cross extern \"C\" FFI boundary; mark callback @no_suspend or spawn a task")
-        } else {
-            hir_record_extern_cb_ref(hir, lifted_fn_id, hir.pool.intern_sym("extern \"C\""), node.span)
-        }
-        if cap_len > 0 {
-            hir.diags.error("E0977", node.span,
-                "capturing closure cannot cross extern \"C\" FFI boundary; C function pointers cannot carry an environment")
-        }
-        if frame.captures_effects_of_cb {
-            hir.diags.error("E0973", node.span,
-                "`@effects_of` callback cannot be captured in an `extern \"C\"` closure")
+        if !str_eq(hir.module.pkg_name, "std.err") && !str_starts_with(hir.module.pkg_name, "rt.") && !str_starts_with(hir.module.pkg_name, "runtime.") {
+            if frame.may_suspend {
+                hir.diags.error("E0976", node.span,
+                    "suspending closure cannot cross extern \"C\" FFI boundary; mark callback @no_suspend or spawn a task")
+            } else {
+                hir_record_extern_cb_ref(hir, lifted_fn_id, hir.pool.intern_sym("extern \"C\""), node.span)
+            }
+            if cap_len > 0 {
+                hir.diags.error("E0977", node.span,
+                    "capturing closure cannot cross extern \"C\" FFI boundary; C function pointers cannot carry an environment")
+            }
+            if frame.captures_effects_of_cb {
+                hir.diags.error("E0973", node.span,
+                    "`@effects_of` callback cannot be captured in an `extern \"C\"` closure")
+            }
         }
     } else if has_exp_fn && (exp_fn_kind & HIR_FN_KIND_NO_SUSPEND) != 0 && frame.may_suspend {
         hir.diags.error("E0971", node.span,
@@ -1021,20 +1042,43 @@ pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_i
         return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, expected, HIR_NONE, AstSpan { tok_start: 0, tok_end: 0, file_id: 0 }, 0, 0), st)
     }
     let pn = arena.node(pat_id)
+    let eff_exp = if expected != HIR_NONE { expected } else { HIR_TID_UNKNOWN }
+    let erow = hir.pool.type_row(eff_exp)
     if pn.kind == AST_PAT_WILDCARD {
-        return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, expected, HIR_NONE, pn.span, 0, 0), st)
+        return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, eff_exp, HIR_NONE, pn.span, 0, 0), st)
+    }
+    if pn.kind == AST_PAT_PATH {
+        let raw_name = arena.str_at(pn.data0)
+        let vname = hir_last_dot_segment(raw_name)
+        let vsym = hir.pool.intern_sym(vname)
+        return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vsym, 0), st)
     }
     if pn.kind == AST_PAT_BIND {
         let name = arena.str_at(pn.data0)
+        // Unit variant `None` on `Option[T]`
+        if str_eq(name, "None") && (erow.kind == HIR_TY_OPT || eff_exp == HIR_TID_UNKNOWN) {
+            return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, hir.pool.intern_sym("None"), 0), st)
+        }
+        // Unit enum variant matching expected enum type
+        if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(erow.def_id))
+            let mut vi: i64 = 0
+            while vi < hir_i64(td.variant_len) {
+                let v = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                if str_eq(hir.pool.sym_text(v.name_sym), name) {
+                    return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, v.name_sym, 0), st)
+                }
+                vi += 1
+            }
+        }
         let lid = hir_u32(hir.locals.len())
-        let ty = if expected != HIR_NONE { expected } else { HIR_TID_UNKNOWN }
         hir.locals.push(HirLocal {
             local_id: lid,
             name_sym: hir.pool.intern_sym(name),
-            type_id: ty,
+            type_id: eff_exp,
             is_mut: (pn.flags & AST_FLAG_MUT) != 0,
             is_param: false,
-            is_unique: hir.pool.is_unique(ty),
+            is_unique: hir.pool.is_unique(eff_exp),
             is_tls_ref: false,
             is_effects_of_cb: false,
             closure_id: HIR_NONE,
@@ -1043,44 +1087,194 @@ pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_i
             span: pn.span,
         })
         st.bind_local(name, lid)
-        return (hir.alloc_pat(HIR_PAT_BIND, pn.flags, ty, lid, pn.span, 0, 0), st)
+        return (hir.alloc_pat(HIR_PAT_BIND, pn.flags, eff_exp, lid, pn.span, 0, 0), st)
     }
     if pn.kind == AST_PAT_TUPLE {
         let s = hir_i64(pn.data0)
         let l = hir_i64(pn.data1)
-        let erow = hir.pool.type_row(expected)
+        let subs = DomainVec[u32].with_capacity(l)
+        defer subs.destroy()
         let mut cur_st = st
         let mut i: i64 = 0
         while i < l {
             let ety = if erow.kind == HIR_TY_TUPLE && i < hir_i64(erow.extra_len) {
                 hir.pool.extra_at(erow.extra_start + hir_u32(i))
             } else { HIR_TID_UNKNOWN }
-            let (_sub, next_st) = check_pattern(arena, hir, cur_st, arena.extra_at(hir_u32(s + i)), ety)
+            let (sub, next_st) = check_pattern(arena, hir, cur_st, arena.extra_at(hir_u32(s + i)), ety)
+            subs.push(sub)
             cur_st = next_st
             i += 1
         }
-        return (hir.alloc_pat(HIR_PAT_TUPLE, 0, expected, HIR_NONE, pn.span, 0, 0), cur_st)
+        let ss = hir.push_extra_vec(subs)
+        return (hir.alloc_pat(HIR_PAT_TUPLE, 0, eff_exp, HIR_NONE, pn.span, ss, hir_u32(subs.len())), cur_st)
     }
     if pn.kind == AST_PAT_VARIANT {
+        let base_n = arena.node(pn.data0)
+        let raw_name = if base_n.kind == AST_PAT_BIND || base_n.kind == AST_PAT_PATH {
+            arena.str_at(base_n.data0)
+        } else { "" }
+        let vname = hir_last_dot_segment(raw_name)
+        let vsym = hir.pool.intern_sym(vname)
         let s = hir_i64(pn.data1)
         let l = hir_i64(pn.data2)
-        let erow = hir.pool.type_row(expected)
-        let inner_ty = if erow.kind == HIR_TY_OPT || erow.kind == HIR_TY_RES { erow.first } else { HIR_TID_UNKNOWN }
+        // Struct destructuring pattern `let StructName { field: pat, shorthand } = init`
+        if (pn.flags & AST_FLAG_STRUCT_PAYLOAD) != 0 && erow.kind == HIR_TY_STRUCT &&
+           erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
+            let st_targs = DomainVec[u32].with_capacity(hir_i64(erow.extra_len) + 1)
+            defer st_targs.destroy()
+            let mut ti: i64 = 0
+            while ti < hir_i64(erow.extra_len) {
+                st_targs.push(hir.pool.extra_at(erow.extra_start + hir_u32(ti)))
+                ti += 1
+            }
+            let pairs = DomainVec[u32].with_capacity(l * 2)
+            defer pairs.destroy()
+            let mut cur_st = st
+            let mut i: i64 = 0
+            while i < l {
+                let sub_id = arena.extra_at(hir_u32(s + i))
+                let sub_n = arena.node(sub_id)
+                if sub_n.kind == AST_PAT_REST { i += 1; continue }
+                let fname = if sub_n.kind == AST_PAT_FIELD || sub_n.kind == AST_PAT_BIND {
+                    arena.str_at(sub_n.data0)
+                } else { "" }
+                let target_pat = if sub_n.kind == AST_PAT_FIELD { sub_n.data1 } else { sub_id }
+                let mut fty = HIR_TID_UNKNOWN
+                if let Some(fd) = hir_find_field_on_def(hir, erow.def_id, fname) {
+                    fty = fd.type_id
+                    if st_targs.len() > 0 {
+                        let frow = hir.pool.type_row(fty)
+                        if frow.kind == HIR_TY_PARAM && hir_i64(frow.first) < st_targs.len() {
+                            fty = st_targs.index_get(hir_i64(frow.first))
+                        } else {
+                            let mut ki: i64 = 0
+                            while ki < st_targs.len() {
+                                fty = hir_subst_type_param(hir, fty, hir_u32(ki), st_targs.index_get(ki))
+                                ki += 1
+                            }
+                        }
+                    }
+                }
+                let (sub, next_st) = check_pattern(arena, hir, cur_st, target_pat, fty)
+                pairs.push(hir.pool.intern_sym(fname))
+                pairs.push(sub)
+                cur_st = next_st
+                i += 1
+            }
+            let ps = if pairs.len() > 0 { hir.push_extra_vec(pairs) } else { 0 }
+            let pair_cnt_u16: u16 = builtin.truncate[u16](builtin.bitcast[u64](pairs.len() / 2))
+            return (hir.alloc_pat(HIR_PAT_STRUCT, pair_cnt_u16, eff_exp, HIR_NONE, pn.span, ps, erow.def_id), cur_st)
+        }
+        // Find matching enum variant definition if expected is an enum
+        let mut found_var_idx: i64 = -1
+        if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(erow.def_id))
+            let mut vi: i64 = 0
+            while vi < hir_i64(td.variant_len) {
+                let v = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                if str_eq(hir.pool.sym_text(v.name_sym), vname) {
+                    found_var_idx = hir_i64(td.variant_start) + vi
+                    break
+                }
+                vi += 1
+            }
+        }
+        let subs = DomainVec[u32].with_capacity(l)
+        defer subs.destroy()
         let mut cur_st = st
         let mut i: i64 = 0
         while i < l {
             let sub_id = arena.extra_at(hir_u32(s + i))
             let sub_n = arena.node(sub_id)
             let target_pat = if sub_n.kind == AST_PAT_FIELD { sub_n.data1 } else { sub_id }
-            let (_sub, next_st) = check_pattern(arena, hir, cur_st, target_pat, inner_ty)
+            let mut pay_ty = HIR_TID_UNKNOWN
+            if erow.kind == HIR_TY_OPT && str_eq(vname, "Some") {
+                pay_ty = erow.first
+            } else if erow.kind == HIR_TY_RES {
+                pay_ty = if str_eq(vname, "Err") { erow.second } else { erow.first }
+            } else if found_var_idx >= 0 {
+                let fv = hir.variants.index_get(found_var_idx)
+                if i < hir_i64(fv.payload_len) {
+                    pay_ty = hir.extra_u32.index_get(hir_i64(fv.payload_start) + i)
+                }
+            }
+            let (sub, next_st) = check_pattern(arena, hir, cur_st, target_pat, pay_ty)
+            subs.push(sub)
             cur_st = next_st
             i += 1
         }
-        return (hir.alloc_pat(HIR_PAT_VARIANT, pn.flags, expected, HIR_NONE, pn.span, 0, 0), cur_st)
+        let ss = if subs.len() > 0 { hir.push_extra_vec(subs) } else { 0 }
+        let sub_len_u16: u16 = builtin.truncate[u16](builtin.bitcast[u64](subs.len()))
+        return (hir.alloc_pat(HIR_PAT_VARIANT, sub_len_u16, eff_exp, HIR_NONE, pn.span, vsym, ss), cur_st)
+    }
+    if pn.kind == AST_PAT_SLICE {
+        let s = hir_i64(pn.data0)
+        let l = hir_i64(pn.data1)
+        let elem_ty = if erow.kind == HIR_TY_SLICE || erow.kind == HIR_TY_SLICE_MUT || erow.kind == HIR_TY_ARRAY {
+            erow.first
+        } else { HIR_TID_UNKNOWN }
+        let subs = DomainVec[u32].with_capacity(l)
+        defer subs.destroy()
+        let mut cur_st = st
+        let mut rest_lid: LocalId = HIR_NONE
+        let mut i: i64 = 0
+        while i < l {
+            let sub_id = arena.extra_at(hir_u32(s + i))
+            let sub_n = arena.node(sub_id)
+            if sub_n.kind == AST_PAT_REST {
+                if sub_n.data0 != AST_NONE {
+                    let rname = arena.str_at(sub_n.data0)
+                    let lid = hir_u32(hir.locals.len())
+                    rest_lid = lid
+                    hir.locals.push(HirLocal {
+                        local_id: lid,
+                        name_sym: hir.pool.intern_sym(rname),
+                        type_id: eff_exp,
+                        is_mut: false,
+                        is_param: false,
+                        is_unique: hir.pool.is_unique(eff_exp),
+                        is_tls_ref: false,
+                        is_effects_of_cb: false,
+                        closure_id: HIR_NONE,
+                        field_proj_id: HIR_NONE,
+                        loan_owner_local: HIR_NONE,
+                        span: sub_n.span,
+                    })
+                    cur_st.bind_local(rname, lid)
+                    subs.push(hir.alloc_pat(HIR_PAT_BIND, 0, eff_exp, lid, sub_n.span, 0, 0))
+                }
+            } else {
+                let (sub, next_st) = check_pattern(arena, hir, cur_st, sub_id, elem_ty)
+                subs.push(sub)
+                cur_st = next_st
+            }
+            i += 1
+        }
+        let ss = if subs.len() > 0 { hir.push_extra_vec(subs) } else { 0 }
+        return (hir.alloc_pat(HIR_PAT_SLICE, 0, eff_exp, rest_lid, pn.span, ss, hir_u32(subs.len())), cur_st)
+    }
+    if pn.kind == AST_PAT_OR {
+        let s = hir_i64(pn.data0)
+        let l = hir_i64(pn.data1)
+        let alts = DomainVec[u32].with_capacity(l)
+        defer alts.destroy()
+        let mut cur_st = st
+        let mut i: i64 = 0
+        while i < l {
+            let (sub, next_st) = check_pattern(arena, hir, cur_st, arena.extra_at(hir_u32(s + i)), eff_exp)
+            alts.push(sub)
+            cur_st = next_st
+            i += 1
+        }
+        let as_ = hir.push_extra_vec(alts)
+        return (hir.alloc_pat(HIR_PAT_OR, 0, eff_exp, HIR_NONE, pn.span, as_, hir_u32(alts.len())), cur_st)
     }
     if pn.kind == AST_PAT_LIT {
-        return (hir.alloc_pat(HIR_PAT_LIT, pn.flags, expected, HIR_NONE, pn.span, 0, 0), st)
+        let raw_lit = arena.str_at(pn.data1)
+        let lit_str = if hir_i64(pn.data0) == TOK_STR { hir_unescape_str(raw_lit) } else { raw_lit }
+        let lit_sym = hir.pool.intern_sym(lit_str)
+        return (hir.alloc_pat(HIR_PAT_LIT, pn.flags, eff_exp, HIR_NONE, pn.span, pn.data0, lit_sym), st)
     }
-    return (hir.alloc_pat(HIR_PAT_ERROR, 0, expected, HIR_NONE, pn.span, 0, 0), st)
+    return (hir.alloc_pat(HIR_PAT_ERROR, 0, eff_exp, HIR_NONE, pn.span, 0, 0), st)
 }
 

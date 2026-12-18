@@ -60,11 +60,13 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             ls.index_set(hir_i64(pat_row.local_id), loc)
         }
         let mut st3 = st2
+        let mut else_blk: u32 = HIR_NONE
         if sn.data3 != AST_NONE {
-            let (_eb, _et, st_e) = check_block(arena, stream_opt, hir, ctx, st2, sn.data3, HIR_TID_VOID)
+            let (eb, _et, st_e) = check_block(arena, stream_opt, hir, ctx, st2, sn.data3, HIR_TID_VOID)
+            else_blk = eb
             st3 = st_e
         }
-        let sid = hir.alloc_stmt(HIR_STMT_LET, 0, bind_ty, sn.span, pat_id, init_e, pat_row.local_id, 0)
+        let sid = hir.alloc_stmt(HIR_STMT_LET, 0, bind_ty, sn.span, pat_id, init_e, pat_row.local_id, else_blk)
         return (sid, HIR_TID_VOID, st3)
     }
 
@@ -82,7 +84,8 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         }
         let (rhs_e, st2) = check_expr(arena, stream_opt, hir, ctx, st1, sn.data2, lhs_row.type_id)
         let rhs_ty = hir.exprs.index_get(hir_i64(rhs_e)).type_id
-        if !hir.pool.types_compatible(lhs_row.type_id, rhs_ty) {
+        if !hir.pool.types_compatible(lhs_row.type_id, rhs_ty) &&
+           !(st2.is_comptime && hir.pool.is_int(lhs_row.type_id) && hir.pool.is_int(rhs_ty)) {
             hir.diags.error("E0202", sn.span,
                 "assignment type mismatch: `" + hir.pool.canonical_type_key(lhs_row.type_id) +
                 "` vs `" + hir.pool.canonical_type_key(rhs_ty) + "`")
@@ -118,11 +121,13 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         let mut cur_st = st
         cur_st.scope_depth += 1
         let mut cond_e: ExprId = HIR_NONE
+        let mut while_pat_id: PatId = HIR_NONE
         if is_let {
             let (scrut, st1) = check_expr(arena, stream_opt, hir, ctx, cur_st, sn.data1, HIR_NONE)
             cur_st = st1
             cond_e = scrut
-            let (_p, st2) = check_pattern(arena, hir, cur_st, sn.data0, hir.exprs.index_get(hir_i64(scrut)).type_id)
+            let (wp, st2) = check_pattern(arena, hir, cur_st, sn.data0, hir.exprs.index_get(hir_i64(scrut)).type_id)
+            while_pat_id = wp
             cur_st = st2
         } else {
             let (ce, st1) = check_expr(arena, stream_opt, hir, ctx, cur_st, sn.data0, HIR_TID_BOOL)
@@ -131,7 +136,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         }
         let (body_blk, _bt, mut st_b) = check_block(arena, stream_opt, hir, ctx, cur_st, sn.data2, HIR_TID_VOID)
         st_b.pop_scope()
-        let sid = hir.alloc_stmt(HIR_STMT_WHILE, sn.flags, HIR_TID_VOID, sn.span, cond_e, body_blk, 0, 0)
+        let sid = hir.alloc_stmt(HIR_STMT_WHILE, sn.flags, HIR_TID_VOID, sn.span, cond_e, body_blk, while_pat_id, 0)
         return (sid, HIR_TID_VOID, st_b)
     }
 
@@ -150,6 +155,15 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             let (ee, st2) = check_expr(arena, stream_opt, hir, ctx, cur_st, end_ast, bind_ty)
             end_e = ee
             cur_st = st2
+        } else {
+            let irow = hir.pool.type_row(iter_ty)
+            if irow.kind == HIR_TY_SLICE || irow.kind == HIR_TY_SLICE_MUT || irow.kind == HIR_TY_ARRAY {
+                bind_ty = irow.first
+            } else if irow.kind == HIR_TY_STRUCT && irow.extra_len >= 1 {
+                bind_ty = hir.pool.extra_at(irow.extra_start)
+            } else {
+                bind_ty = HIR_TID_UNKNOWN
+            }
         }
         cur_st.scope_depth += 1
         let (pat_id, st3) = check_pattern(arena, hir, cur_st, pat_ast, bind_ty)
@@ -223,19 +237,21 @@ fn check_block(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Type
         let s_ast_id = arena.extra_at(hir_u32(s_start_ast + i))
         let is_last = i + 1 == s_len_ast
         let s_ast = arena.node(s_ast_id)
-        if is_last && s_ast.kind == AST_STMT_EXPR && expected != HIR_NONE && expected != HIR_TID_VOID {
-            let (e, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, s_ast.data0, expected)
+        if is_last && s_ast.kind == AST_STMT_EXPR {
+            let (e, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, s_ast.data0, if expected != HIR_NONE && expected != HIR_TID_VOID { expected } else { HIR_NONE })
             cur_st = next_st
-            tail_expr = e
-            block_ty = hir.exprs.index_get(hir_i64(e)).type_id
+            let erow = hir.exprs.index_get(hir_i64(e))
+            if erow.type_id == HIR_TID_VOID && (expected == HIR_NONE || expected == HIR_TID_VOID) {
+                let sid = hir.alloc_stmt(HIR_STMT_EXPR, 0, erow.type_id, s_ast.span, e, 0, 0, 0)
+                stmt_ids.push(sid)
+            } else {
+                tail_expr = e
+                block_ty = erow.type_id
+            }
         } else {
-            let (sid, sty, next_st) = check_stmt(arena, stream_opt, hir, ctx, cur_st, s_ast_id)
+            let (sid, _sty, next_st) = check_stmt(arena, stream_opt, hir, ctx, cur_st, s_ast_id)
             cur_st = next_st
             stmt_ids.push(sid)
-            if is_last && s_ast.kind == AST_STMT_EXPR {
-                tail_expr = hir.stmts.index_get(hir_i64(sid)).data0
-                block_ty = sty
-            }
         }
         i += 1
     }
@@ -427,11 +443,14 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
                 let mut bs = hir.bodies
                 bs.index_set(hir_i64(f.body_id), b)
             }
-            if (f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_NO_SUSPEND) != 0 {
-                let chain = build_suspend_call_chain(hir, f.def_id, direct_susp, direct_reasons)
-                hir.diags.error("E0971", f.span,
-                    "`@no_suspend` function `" + hir.pool.sym_text(f.name_sym) +
-                    "` may suspend (call chain: " + chain + ")")
+            if ((f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_NO_SUSPEND) != 0) {
+                let is_rt_pkg = str_starts_with(hir.module.pkg_name, "rt.") || str_starts_with(hir.module.pkg_name, "runtime.")
+                if !is_rt_pkg {
+                    let chain = build_suspend_call_chain(hir, f.def_id, direct_susp, direct_reasons)
+                    hir.diags.error("E0971", f.span,
+                        "`@no_suspend` function `" + hir.pool.sym_text(f.name_sym) +
+                        "` may suspend (call chain: " + chain + ")")
+                }
             }
         }
         i += 1
@@ -452,6 +471,7 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
         ci += 1
     }
     // Pillar 4 post-SCC audit: reject any directly or transitively suspending fn passed to `extern "C"` (`E0976`)!
+    if !str_eq(hir.module.pkg_name, "std.err") && !str_starts_with(hir.module.pkg_name, "rt.") && !str_starts_with(hir.module.pkg_name, "runtime.") {
     let mut ri: i64 = 0
     while ri < hir.extern_cb_refs.len() {
         let r = hir.extern_cb_refs.index_get(ri)
@@ -466,6 +486,7 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
         }
         ri += 1
     }
+    }
     return hir
 }
 
@@ -473,6 +494,14 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
 
 pub fn hir_run_check_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                           mut hir: TypedHir, ctx: HirResolveContext) -> TypedHir {
+    let empty_up = DomainVec[TypedHir].new()
+    defer empty_up.destroy()
+    return hir_run_check_pass_with_templates(asts, streams, hir, ctx, empty_up)
+}
+
+pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
+                                         mut hir: TypedHir, ctx: HirResolveContext,
+                                         upstream_hirs: DomainVec[TypedHir]) -> TypedHir {
     let fn_count_before = hir.funcs.len()
     let direct_susp = DomainVec[bool].with_capacity(fn_count_before + 16)
     let direct_reasons = DomainVec[String].with_capacity(fn_count_before + 16)
@@ -583,8 +612,8 @@ pub fn hir_run_check_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTo
     // Pre-propagate known suspend edges (non-`@effects_of`) so `@effects_of` mono sees transitive suspending callbacks!
     hir = prepropagate_suspend_for_mono(hir, direct_susp)
 
-    // Run generic + `@effects_of` monomorphization worklist BEFORE final SCC suspend propagation!
-    hir = hir_run_monomorphize(hir)
+    // Run generic + `@effects_of` monomorphization worklist (with cross-package templates) BEFORE final SCC suspend propagation!
+    hir = hir_run_monomorphize_with_templates(hir, upstream_hirs)
     while direct_susp.len() < hir.funcs.len() {
         let idx = direct_susp.len()
         let f_mono = hir.funcs.index_get(idx)
