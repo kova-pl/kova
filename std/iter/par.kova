@@ -61,13 +61,13 @@ fn native_destination() -> Result[NativeDestination, ParErr] {
 @io
 @scoped(visit)
 @callback_sync(visit)
-fn run_chunks(length: i64, options: ParOptions, visit: fn(i64, i64, ArenaMgr) -> bool) -> Result[void, ParErr] {
+fn run_chunks_with_manager(manager: TaskMgr, destination: NativeDestination, length: i64, options: ParOptions,
+    visit: @no_suspend fn(i64, i64, ArenaMgr) -> bool) -> Result[void, ParErr] {
     if options.chunk_size <= 0 || options.workers <= 0 || options.scratch_bytes <= 0 {
         return Err(ParErr.InvalidOptions)
     }
     if length == 0 { return Ok(void) }
 
-    let destination = native_destination()?
     let chunk_size = options.chunk_size
     let scratch_bytes = options.scratch_bytes
     let count = 1 + (length - 1) / chunk_size
@@ -77,8 +77,6 @@ fn run_chunks(length: i64, options: ParOptions, visit: fn(i64, i64, ArenaMgr) ->
     let destroy = work_destroy()
     defer { unsafe { destroy(queue) } }
 
-    let manager = TaskMgr.isolated(workers, 0)
-    defer manager.destroy()
     scope_workers(manager, workers, |children| {
         // One evidence frame per worker. Its scratch evacuations target
         // this checked parent. The runtime also restores it on unwind.
@@ -107,6 +105,23 @@ fn run_chunks(length: i64, options: ParOptions, visit: fn(i64, i64, ArenaMgr) ->
     return Ok(void)
 }
 
+@io
+@scoped(visit)
+@callback_sync(visit)
+fn run_chunks(length: i64, options: ParOptions, visit: @no_suspend fn(i64, i64, ArenaMgr) -> bool) -> Result[void, ParErr] {
+    if options.chunk_size <= 0 || options.workers <= 0 || options.scratch_bytes <= 0 {
+        return Err(ParErr.InvalidOptions)
+    }
+    if length == 0 { return Ok(void) }
+
+    let destination = native_destination()?
+    let count = 1 + (length - 1) / options.chunk_size
+    let workers = if options.workers < count { options.workers } else { count }
+    let manager = TaskMgr.isolated(workers, 0)
+    defer manager.destroy()
+    return run_chunks_with_manager(manager, destination, length, options, visit)
+}
+
 // Each invocation owns its chunk and runs with a private scratch arena.
 // The callback cannot suspend while the worker holds a mutable slice.
 // Elements must be evacuable. Shared state captured by the callback requires
@@ -118,12 +133,11 @@ fn run_chunks(length: i64, options: ParOptions, visit: fn(i64, i64, ArenaMgr) ->
 pub fn par_for_each_chunk[T: Send](items: []mut T, options: ParOptions, visit: @no_suspend fn([]mut T) -> void) -> Result[void, ParErr] {
     let address = unsafe { builtin.lossy_to[i64](builtin.addr(items.as_ptr())) }
     return run_chunks(items.len(), options, |start, end, scratch| {
-        with (mem: scratch) {
-            let chunk = exclusive_chunk[T](address, start, end)
-            visit(chunk)
-            for index in 0..chunk.len() {
-                write_element[T](chunk, index, scratch.evacuate(chunk[index]))
-            }
+        let chunk = exclusive_chunk[T](address, start, end)
+        with (mem: scratch) { visit(chunk) }
+        // Evacuation writes into the current arena, so restore the destination first.
+        for index in 0..chunk.len() {
+            write_element[T](chunk, index, scratch.evacuate(chunk[index]))
         }
         return true
     })
@@ -176,7 +190,7 @@ pub fn par_map_into[T: Sync, U: Send](source: []T, output: []mut U, options: Par
     return run_chunks(source.len(), options, |start, end, scratch| {
         let chunk = exclusive_chunk[U](address, start, end)
         for index in start..end {
-            let value = with (mem: scratch) { scratch.evacuate(transform(source[index])) }
+            let value = scratch.evacuate(with (mem: scratch) { transform(source[index]) })
             write_element[U](chunk, index - start, value)
         }
         return true
@@ -205,7 +219,12 @@ pub fn parallel_map[T: Sync + Copy, U: Send, E: Send](source: []T, options: ParO
     run_chunks(length, options, |start, end, scratch| {
         let chunk = exclusive_chunk[Option[Result[U, E]]](address, start, end)
         for index in start..end {
-            let result = with (mem: scratch) { scratch.evacuate(transform(source[index])) }
+            // Evacuate the active payload before releasing this worker's scratch.
+            let item = with (mem: scratch) { transform(source[index]) }
+            let result: Result[U, E] = match move item {
+                Ok(move value) => Ok(scratch.evacuate(move value)),
+                Err(move error) => Err(scratch.evacuate(move error)),
+            }
             let failed = result.is_err()
             write_element[Option[Result[U, E]]](chunk, index - start, Some(move result))
             if failed { return false }
@@ -293,7 +312,7 @@ pub fn par_map_with[T: Sync + Copy, U: Send](items: []T, options: ParOptions,
     run_chunks(length, options, |start, end, scratch| {
         let chunk = exclusive_chunk[Option[U]](address, start, end)
         for index in start..end {
-            let value = with (mem: scratch) { scratch.evacuate(transform(items[index])) }
+            let value = scratch.evacuate(with (mem: scratch) { transform(items[index]) })
             write_element[Option[U]](chunk, index - start, Some(move value))
         }
         return true
@@ -337,7 +356,7 @@ pub fn par_filter_with[T: Sync + Copy + Send](items: []T, options: ParOptions,
             let item = items[index]
             let matched = with (mem: scratch) { pred(item) }
             if matched {
-                let evacuated = with (mem: scratch) { scratch.evacuate(item) }
+                let evacuated = scratch.evacuate(item)
                 write_element[Option[T]](chunk, index - start, Some(evacuated))
             }
         }
@@ -390,8 +409,9 @@ pub fn par_fold_with[T: Sync + Copy, A: Send + Copy](items: []T, options: ParOpt
             for index in start..end {
                 local = fold_op(local, items[index])
             }
-            scratch.evacuate(local)
+            local
         }
+        let acc = scratch.evacuate(acc)
         let slot = exclusive_chunk[Option[A]](address, chunk_idx, chunk_idx + 1)
         write_element[Option[A]](slot, 0, Some(acc))
         return true
@@ -440,8 +460,9 @@ pub fn par_reduce_with[T: Sync + Copy + Send](items: []T, options: ParOptions, i
             for index in start..end {
                 local = combine(local, items[index])
             }
-            scratch.evacuate(local)
+            local
         }
+        let acc = scratch.evacuate(acc)
         let slot = exclusive_chunk[Option[T]](address, chunk_idx, chunk_idx + 1)
         write_element[Option[T]](slot, 0, Some(acc))
         return true
@@ -616,15 +637,28 @@ pub fn par_sort_i64_with(move items: Vec[i64], options: ParOptions) -> Result[Ve
         seq_sort_i64(data.as_mut_slice())
         return Ok(move data)
     }
-    let _ = native_destination()?
+    let destination = native_destination()?
     let chunk_size = if options.chunk_size < 256 { 256 } else { options.chunk_size }
+    let chunk_count = 1 + (length - 1) / chunk_size
+    let sort_workers = if options.workers < chunk_count { options.workers } else { chunk_count }
+    let manager = TaskMgr.isolated(sort_workers, 0)
+    defer manager.destroy()
+
     let sort_opts = ParOptions {
         workers: options.workers,
         chunk_size: chunk_size,
         scratch_bytes: options.scratch_bytes,
     }
-    par_for_each_chunk[i64](data.as_mut_slice(), sort_opts, |chunk| {
-        seq_sort_i64(chunk)
+    let data_addr = unsafe { builtin.lossy_to[i64](builtin.addr(data.as_mut_slice().as_ptr())) }
+    run_chunks_with_manager(manager, destination, length, sort_opts, |start, end, scratch| {
+        with (mem: scratch) {
+            let chunk = exclusive_chunk[i64](data_addr, start, end)
+            seq_sort_i64(chunk)
+            for index in 0..chunk.len() {
+                write_element[i64](chunk, index, scratch.evacuate(chunk[index]))
+            }
+        }
+        return true
     })?
 
     let mut run_len = chunk_size
@@ -647,7 +681,7 @@ pub fn par_sort_i64_with(move items: Vec[i64], options: ParOptions) -> Result[Ve
                 chunk_size: 1,
                 scratch_bytes: options.scratch_bytes,
             }
-            run_chunks(pair_count, merge_opts, |pair_start, pair_end, _scratch| {
+            run_chunks_with_manager(manager, destination, pair_count, merge_opts, |pair_start, pair_end, _scratch| {
                 for p in pair_start..pair_end {
                     let start = p * pair_span
                     let mid_raw = start + run_len

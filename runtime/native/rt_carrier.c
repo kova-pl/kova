@@ -738,6 +738,9 @@ uint64_t keel_exec_owner_id(keel_exec_rec_t* rec) {
 uint64_t keel_carrier_current_owner_id(void) { return keel_exec_owner_id(NULL); }
 
 keel_exec_rec_t* keel_task_interruptible_exec(void) {
+    /* A stackless frame can shield a wait on an already canceled carrier. */
+    keel_task_ctx_t* ctx = keel_sl_current_ctx();
+    if (ctx && ctx->cancel_shield_depth) return NULL;
     keel_exec_rec_t* rec = bound_rec;
     return rec && !rec->cancel_shield_depth ? rec : NULL;
 }
