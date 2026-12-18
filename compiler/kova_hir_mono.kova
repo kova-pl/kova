@@ -1001,6 +1001,60 @@ fn mono_clone_block(hir: TypedHir, mctx: MonoCloneCtx, blk_id: u32) -> u32 {
     return new_bid
 }
 
+// Rebuild the declaring package's unqualified scope for deferred bodies.
+// Keep private names out of the caller's normal name tables and public exports.
+fn mono_template_scope(hir: TypedHir, src: TypedHir, ctx: HirResolveContext, template: HirMetaTemplate,
+                       types: DomainMap[String, u32], funcs: DomainMap[String, u32]) -> HirResolveContext {
+    let scope = HirResolveContext.new(ctx.target)
+    let names = DomainMap[String, bool].new()
+    defer names.destroy()
+    for text in template.tokens.texts {
+        if names.contains(text) { continue }
+        let _ = names.insert(text, true)
+        if let Some(id) = ctx.type_by_name.get(text) { let _ = scope.type_by_name.insert(text, id) }
+        if let Some(id) = ctx.func_by_name.get(text) { let _ = scope.func_by_name.insert(text, id) }
+        if let Some(id) = ctx.global_by_name.get(text) { let _ = scope.global_by_name.insert(text, id) }
+        if let Some(id) = ctx.alias_by_name.get(text) { let _ = scope.alias_by_name.insert(text, id) }
+    }
+    let x = CrossImportCtx {
+        type_cache: DomainMap[i64, u32].new(), tdef_cache: DomainMap[i64, u32].new(),
+        fn_cache: DomainMap[i64, u32].new(), global_cache: DomainMap[i64, u32].new(),
+        local_map: DomainMap[i64, u32].new(), dst_type_by_name: types, dst_fn_by_link: funcs,
+        src_site_by_expr: DomainMap[i64, i64].new(), dst_site_by_expr: DomainMap[i64, i64].new(),
+    }
+    defer {
+        x.type_cache.destroy()
+        x.tdef_cache.destroy()
+        x.fn_cache.destroy()
+        x.global_cache.destroy()
+        x.local_map.destroy()
+        x.src_site_by_expr.destroy()
+        x.dst_site_by_expr.destroy()
+    }
+    for td in src.types {
+        if td.is_imported { continue }
+        let name = src.pool.sym_text(td.name_sym)
+        if names.contains(name) {
+            let _ = scope.type_by_name.insert(name, mono_x_type_def(hir, src, x, td.def_id))
+        }
+    }
+    for f in src.funcs {
+        if f.is_imported { continue }
+        let name = src.pool.sym_text(f.name_sym)
+        if names.contains(name) {
+            let id = mono_x_func(hir, src, x, f.def_id)
+            if !f.is_method { let _ = scope.func_by_name.insert(name, id) }
+        }
+    }
+    for g in src.globals {
+        let name = src.pool.sym_text(g.name_sym)
+        if !g.is_pub && names.contains(name) {
+            let _ = scope.global_by_name.insert(name, mono_x_global(hir, src, x, g.def_id))
+        }
+    }
+    return scope
+}
+
 pub fn hir_run_monomorphize_with_templates(hir: TypedHir, upstream_hirs: DomainVec[TypedHir]) -> TypedHir {
     let ctx = HirResolveContext.new(HirTargetLayout.host_default())
     defer ctx.destroy()
@@ -1340,7 +1394,13 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
                 if let Some(check) = checker {
                     for template in templates {
                         if template.link == link {
-                            new_root = check(hir, ctx, spec_fid, targs, template)
+                            if let Some(src) = upstream_by_link.get(link) {
+                                let scope = mono_template_scope(hir, upstream_hirs.index_get(src >> 32), ctx, template, dst_type_by_name, dst_fn_by_link)
+                                new_root = check(hir, scope, spec_fid, targs, template)
+                                scope.destroy()
+                            } else {
+                                new_root = check(hir, ctx, spec_fid, targs, template)
+                            }
                             break
                         }
                     }
