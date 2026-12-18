@@ -49,7 +49,8 @@ fn read_value[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError]
             return Ok(move values)
         } else comptime if slot.is_struct {
             comptime if (meta.attr[T, serde]() ?? EMPTY).custom {
-                return CustomReader[T].get[D](dec)
+                let value = CustomReader[T].get[D](dec) catch err { return Err(at_path(path, err)) }
+                return Ok(move value)
             } else {
                 return read_struct[T, D]((dec, path), depth)
             }
@@ -65,6 +66,15 @@ fn read_value[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError]
             return Err(failure(path, "unknown variant"))
         }
     }
+}
+
+// A detached field must contain exactly one complete value, even for a
+// custom decoder. Check this before transferring ownership to the builder.
+fn read_field[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError] {
+    let (dec, path) = input
+    let value = read_value[T, D](input, depth)?
+    dec.finish() catch { return Err(failure(path, "trailing field data")) }
+    return Ok(move value)
 }
 
 fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError] {
@@ -110,13 +120,13 @@ fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError
         }
         comptime if f.has_default {
             let value: f.Type = match found {
-                Some(raw) => read_value[f.Type, D]((dec.reopen(raw), child), depth + 1)?,
+                Some(raw) => read_field[f.Type, D]((dec.reopen(raw), child), depth + 1)?,
                 None => f.default_value,
             }
             builder.set(f, move value)
         } else {
             let value: f.Type = match found {
-                Some(raw) => read_value[f.Type, D]((dec.reopen(raw), child), depth + 1)?,
+                Some(raw) => read_field[f.Type, D]((dec.reopen(raw), child), depth + 1)?,
                 None => missing[f.Type](child, rule.default || rule.skip || policy.default)?,
             }
             builder.set(f, move value)

@@ -86,6 +86,14 @@ fn wire_name(name: String, rule: serde) -> String {
     return if rule.rename == "" { name } else { rule.rename }
 }
 
+// Custom codecs report paths relative to their own root.
+fn at_path(path: String, err: SerdePathError) -> SerdePathError {
+    if err.path.len() > 0 && err.path[0] == 36 {
+        return failure(path + err.path[1..err.path.len()], err.message)
+    }
+    return failure(path, err.message)
+}
+
 fn send[E: Encoder](mut enc: E, event: Event, path: String) -> Result[void, SerdePathError] {
     enc.emit(event) catch { return Err(failure(path, "encoder rejected event")) }
     return Ok(void)
@@ -116,7 +124,8 @@ fn write_value[T, E: Encoder](move val: T, mut enc: E, path: String, depth: i64)
             return write_seq(move val, mut enc, path, depth)
         } else comptime if slot.is_struct {
             comptime if (meta.attr[T, serde]() ?? EMPTY).custom {
-                return val.serialize[E](mut enc)
+                val.serialize[E](mut enc) catch err { return Err(at_path(path, err)) }
+                return Ok(void)
             } else {
                 let policy = meta.attr[T, serde]() ?? EMPTY
                 send[E](mut enc, Event.BeginStruct(wire_name(meta.type_name[T](), policy)), path)?
