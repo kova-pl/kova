@@ -105,6 +105,10 @@ fn map_entry_view[K, V](entries: i64, index: i64) -> MapEntryView[K, V] {
     return MapEntryView[K, V] { key: entry.key, value: entry.value }
 }
 
+type SortCleanup = extern "C" fn(usize, i32)
+extern "C" fn keel_cleanup_push(node: usize, kind: i32, cleanup: SortCleanup, handle: usize)
+extern "C" fn keel_cleanup_pop(node: usize)
+
 fn map_sort_insertion_threshold() -> i64 { return 32 }
 
 fn map_index_load(data: i64, index: i64) -> i64 {
@@ -828,7 +832,7 @@ impl[K: HashKey, V] HashMap[K, V] {
     /// Zero-allocation stable insertion sort for small inputs and OOM fallback.
     /// Move whole entries and repair bucket positions immediately, without
     /// duplicating or dropping owners.
-    fn sort_entries_insertion(mut self, state: MapHeader, count: i64, less: fn(MapEntryView[K, V], MapEntryView[K, V]) -> bool) -> void {
+    fn sort_entries_insertion(mut self, state: MapHeader, count: i64, less: @no_suspend fn(MapEntryView[K, V], MapEntryView[K, V]) -> bool) -> void {
         let mut i = 1
         while i < count {
             let mut j = i
@@ -881,7 +885,7 @@ impl[K: HashKey, V] HashMap[K, V] {
     /// merge sort over `MapEntryView` reads, then apply the resulting permutation in
     /// place while repairing bucket->dense mappings.
     @internal
-    pub fn sort_entries(mut self, less: fn(MapEntryView[K, V], MapEntryView[K, V]) -> bool) {
+    pub fn sort_entries(mut self, less: @no_suspend fn(MapEntryView[K, V], MapEntryView[K, V]) -> bool) {
         let count = self.iter_len()
         if count <= 1 { return }
         let state = map_load_header(self.header)
@@ -895,14 +899,25 @@ impl[K: HashKey, V] HashMap[K, V] {
             self.sort_entries_insertion(state, count, less)
             return
         }
-        defer { unsafe { keel_typed_buf_destroy(order) } }
+        // A comparator trap can leave via the native isolation boundary.
+        // Keep each buffer registered until its ordinary cleanup runs.
+        let cleanup: SortCleanup = |handle: usize, reason: i32| {
+            unsafe { keel_typed_buf_destroy(builtin.lossy_to[i64](handle)) }
+        }
+        let mut order_guard: [4]u64 = [0; 4]
+        let order_node = unsafe { builtin.addr(builtin.stack_addr(order_guard)) }
+        unsafe { keel_cleanup_push(order_node, 0, cleanup, builtin.lossy_to[usize](order)) }
+        defer { unsafe { keel_cleanup_pop(order_node); keel_typed_buf_destroy(order) } }
 
         let scratch = unsafe { keel_typed_buf_create_owned(sizeof[i64](), alignof[i64](), count) }
         if scratch == 0 {
             self.sort_entries_insertion(state, count, less)
             return
         }
-        defer { unsafe { keel_typed_buf_destroy(scratch) } }
+        let mut scratch_guard: [4]u64 = [0; 4]
+        let scratch_node = unsafe { builtin.addr(builtin.stack_addr(scratch_guard)) }
+        unsafe { keel_cleanup_push(scratch_node, 0, cleanup, builtin.lossy_to[usize](scratch)) }
+        defer { unsafe { keel_cleanup_pop(scratch_node); keel_typed_buf_destroy(scratch) } }
 
         unsafe {
             keel_typed_buf_set_len(order, count)

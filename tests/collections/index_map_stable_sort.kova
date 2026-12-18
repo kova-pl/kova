@@ -33,13 +33,6 @@ fn bump_counter(addr: usize) -> i64 {
     }
 }
 
-fn set_flag(addr: usize, value: i64) -> void {
-    unsafe {
-        let slot = ptr.from_addr[*mut i64](addr)
-        *slot = value
-    }
-}
-
 fn assert_entry_i64(mut map: IndexMap[i64, i64], index: i64, expected_key: i64, expected_value: i64) -> void {
     let Some(entry) = map.get_index(index) else {
         assert_msg(false, "missing dense i64 entry")
@@ -242,49 +235,43 @@ fn test_sort_after_holes() -> void {
 
 fn test_comparator_trap_case(n: i64, trap_on_cmp: i64) -> void {
     let handles = unsafe { keel_rt_audit_live_handles() }
-    let calls: []mut i64 = [0]
-    let verified: []mut i64 = [0]
-    let calls_addr = builtin.addr(calls.as_ptr())
-    let verified_addr = builtin.addr(verified.as_ptr())
-
-    let result = isolate(|| -> void {
+    {
+        let calls: []mut i64 = [0]
+        let calls_addr = builtin.addr(calls.as_ptr())
         let mut map = IndexMap[CollisionKey, i64].with_capacity(n)
-        defer {
-            assert_eq(map.len(), n)
-            let mut key_sum = 0
-            let mut val_sum = 0
-            for idx in 0..n {
-                let Some(entry) = map.get_index(idx) else {
-                    assert_msg(false, "map must remain readable after comparator trap")
-                    return
-                }
-                assert_entry_collision(mut map, idx, entry.key.id, entry.value)
-                key_sum += entry.key.id
-                val_sum += entry.value
-            }
-            let expected_key_sum = (n * (n - 1)) / 2
-            let expected_val_sum = (n * (n + 1)) / 2
-            assert_eq(key_sum, expected_key_sum)
-            assert_eq(val_sum, expected_val_sum)
-            set_flag(verified_addr, 1)
-        }
         for i in 0..n {
             assert(map.insert(ckey(i), n - i).is_none())
         }
-        map.sort_by(|left: MapEntryView[CollisionKey, i64], right: MapEntryView[CollisionKey, i64]| -> bool {
-            if bump_counter(calls_addr) == trap_on_cmp {
-                assert_msg(false, "comparator trap")
+        // Keep the owner outside the synchronous trap boundary so the
+        // recovered caller can validate every entry before dropping it.
+        let address = unsafe { builtin.addr(builtin.stack_addr(map)) }
+        let result = isolate(|| -> void {
+            unsafe {
+                let target = ptr.from_addr[*mut IndexMap[CollisionKey, i64]](address)
+                (*target).sort_by(|left: MapEntryView[CollisionKey, i64], right: MapEntryView[CollisionKey, i64]| -> bool {
+                    if bump_counter(calls_addr) == trap_on_cmp {
+                        assert_msg(false, "comparator trap")
+                    }
+                    return left.value < right.value
+                })
             }
-            return left.value < right.value
         })
-    })
-
-    let Err(failure) = result else {
-        assert_msg(false, "expected comparator trap to fail isolate")
-        return
+        let Err(failure) = result else {
+            assert_msg(false, "expected comparator trap to fail isolate")
+            return
+        }
+        assert_msg(failure.message == "comparator trap", "unexpected trap message")
+        assert_eq(calls[0], trap_on_cmp)
+        assert_eq(map.len(), n)
+        for idx in 0..n {
+            let Some(entry) = map.get_index(idx) else {
+                assert_msg(false, "map must remain readable after comparator trap")
+                return
+            }
+            assert(entry.key.id >= 0 && entry.key.id < n)
+            assert_entry_collision(mut map, idx, entry.key.id, n - entry.key.id)
+        }
     }
-    assert_msg(failure.message == "comparator trap", "unexpected trap message")
-    assert_eq(verified[0], 1)
     assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
 }
 
