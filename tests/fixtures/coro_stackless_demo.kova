@@ -4,13 +4,13 @@
 //! - multi-level helper calls that each sleep,
 //! - a recursive async function,
 //! - channel fan-in with blocking send/recv primitives,
-//! - and a mutex task that must stay on the hybrid stackful fallback.
+//! - and a mutex task scheduled alongside the fan-in worker.
 package coro_stackless_demo
 
 import std.time.{Deadline, Duration}
 import std.io.{Reactor, IoErr}
 import std.sync.{Channel, Mutex, SyncErr}
-import std.task.{TaskMgr, SpawnErr}
+import std.task.{TaskMgr}
 import std.fmt.{fmt_i64}
 
 extern "C" fn keel_vthread_chan_create(capacity: i64) -> i64
@@ -102,6 +102,30 @@ fn guarded(mutex: Mutex[i64], expected: i64) -> i64 {
     return mutex.with_lock(|value: i64| { return if value == expected { 1 } else { 0 } })
 }
 
+struct RootArgs {
+    reactor: Reactor,
+    fan: i64,
+    slot: i64,
+    total: Channel[i64],
+    mutex: Mutex[i64],
+}
+
+// Direct TaskMgr.spawn closures use native callbacks. Dispatch both roots
+// through the M23 frame entry so the scheduler owns their resumptions.
+fn keel_vthread_entry(entry: i64, address: i64) -> void {
+    let args = unsafe { ptr_load[RootArgs](address, 0) }
+    if entry == 0 {
+        let mut sum = 0
+        sum += countdown(4, args.fan)
+        sum += worker(args.reactor, args.fan, 100)
+        sum += collect(args.fan, args.slot, 7)
+        emit(args.total, sum)
+    } else {
+        let ok = guarded(args.mutex, 7)
+        emit(args.total, 1000 + ok)
+    }
+}
+
 fn main() -> i64 {
     let reactor = Reactor.create()
     defer reactor.destroy()
@@ -118,20 +142,11 @@ fn main() -> i64 {
     let mgr = TaskMgr.isolated(4, 0)
     defer mgr.destroy()
 
-    mgr.spawn(move || {
-        let mut sum = 0
-        sum += countdown(4, fan)
-        sum += worker(reactor, fan, 100)
-        sum += collect(fan, fan_slot, 7)
-        emit(total, sum)
-    }) catch { assert_eq(0, 1) }
-
-    // The mutex gate uses a blocking runtime call, so this root must stay on the
-    // stackful carrier even when stackless lowering is enabled.
-    mgr.spawn(move || {
-        let ok = guarded(mutex, 7)
-        emit(total, 1000 + ok)
-    }) catch { assert_eq(0, 1) }
+    // Both entries borrow this immutable argument bundle through join.
+    let mut args = RootArgs { reactor: reactor, fan: fan, slot: fan_slot, total: total, mutex: mutex }
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(args))) }
+    mgr.__spawn_entry(0, address) catch { assert_eq(0, 1) }
+    mgr.__spawn_entry(1, address) catch { assert_eq(0, 1) }
 
     assert_eq(if mgr.join(Deadline.none()) { 1 } else { 0 }, 1)
     let mut result = 0
