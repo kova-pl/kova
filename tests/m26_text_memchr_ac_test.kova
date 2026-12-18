@@ -2,7 +2,17 @@
 
 package m26_text_memchr_ac_test
 
-import std.text.{memchr, memchr2, memchr3, memrchr, memmem, memchr_count}
+import std.text.{
+    AcErr,
+    AcMatch,
+    AhoCorasick,
+    memchr,
+    memchr2,
+    memchr3,
+    memrchr,
+    memmem,
+    memchr_count,
+}
 
 fn expect_option(actual: Option[i64], expected: i64) -> void {
     if expected < 0 {
@@ -16,9 +26,22 @@ fn expect_option(actual: Option[i64], expected: i64) -> void {
     assert_eq(value, expected)
 }
 
+fn expect_ac_match(actual: Option[AcMatch], pid: i64, start: i64, end: i64) -> void {
+    let Some(m) = actual else {
+        assert(false)
+        return
+    }
+    assert_eq(m.pattern_id, pid)
+    assert_eq(m.start, start)
+    assert_eq(m.end, end)
+}
+
 fn test_empty() -> void {
     let empty = ""
     expect_option(memchr(65, empty.as_bytes()), -1)
+    expect_option(memchr2(65, 66, empty.as_bytes()), -1)
+    expect_option(memchr3(65, 66, 67, empty.as_bytes()), -1)
+    expect_option(memrchr(65, empty.as_bytes()), -1)
     expect_option(memmem(empty.as_bytes(), empty.as_bytes()), 0)
     let abc = "abc"
     expect_option(memmem(empty.as_bytes(), abc.as_bytes()), 0)
@@ -31,21 +54,26 @@ fn test_short_lengths() -> void {
     let one = "A"
     expect_option(memchr(65, one.as_bytes()), 0)
     expect_option(memchr(66, one.as_bytes()), -1)
+    expect_option(memrchr(65, one.as_bytes()), 0)
+    assert_eq(memchr_count(65, one.as_bytes()), 1)
 
     let seven = "123456A"
     expect_option(memchr(65, seven.as_bytes()), 6)
     expect_option(memrchr(65, seven.as_bytes()), 6)
+    assert_eq(memchr_count(65, seven.as_bytes()), 1)
 
     let eight = "1234567A"
     expect_option(memchr(65, eight.as_bytes()), 7)
     expect_option(memrchr(65, eight.as_bytes()), 7)
+    assert_eq(memchr_count(65, eight.as_bytes()), 1)
 
     let nine = "A23456789"
     expect_option(memchr(65, nine.as_bytes()), 0)
     expect_option(memrchr(57, nine.as_bytes()), 8)
+    assert_eq(memchr_count(65, nine.as_bytes()), 1)
 }
 
-fn test_word_edges_and_specials() -> void {
+fn test_word_edges_unaligned_and_specials() -> void {
     let sixty = "01234567012345670123456701234567012345670123456701234567"
     expect_option(memchr(65, sixty.as_bytes()), -1)
     expect_option(memchr(55, sixty.as_bytes()), 7)
@@ -55,25 +83,56 @@ fn test_word_edges_and_specials() -> void {
     let specials = "ab\0cd"
     expect_option(memchr(0, specials.as_bytes()), 2)
 
-    let mut raw: [64]u8 = [0; 64]
+    // Test boundary byte values (0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF) across
+    // aligned and all 8 unaligned slice offsets.
+    let mut raw: [80]u8 = [46; 80]
     raw[0] = 97
     raw[1] = 0
-    raw[2] = 98
-    raw[3] = 255
-    raw[4] = 99
-    raw[5] = 0
-    raw[6] = 100
+    raw[2] = 1
+    raw[3] = 127
+    raw[4] = 128
+    raw[5] = 254
+    raw[6] = 255
+    raw[31] = 128
+    raw[40] = 0
     raw[63] = 255
-    let multi = raw[..]
-    expect_option(memchr(255, multi), 3)
-    assert_eq(memchr_count(255, multi), 2)
-    expect_option(memchr2(0, 255, multi), 1)
-    expect_option(memchr2(255, 99, multi), 3)
-    expect_option(memchr3(100, 255, 99, multi), 3)
-    expect_option(memchr3(100, 200, 99, multi), 4)
-    expect_option(memchr3(120, 121, 122, multi), -1)
-    expect_option(memrchr(255, multi), 63)
-    expect_option(memrchr(97, multi), 0)
+    raw[79] = 127
+
+    let full = raw[0..80]
+    expect_option(memchr(0, full), 1)
+    expect_option(memchr(1, full), 2)
+    expect_option(memchr(127, full), 3)
+    expect_option(memchr(128, full), 4)
+    expect_option(memchr(254, full), 5)
+    expect_option(memchr(255, full), 6)
+    expect_option(memrchr(0, full), 40)
+    expect_option(memrchr(127, full), 79)
+    expect_option(memrchr(128, full), 31)
+    expect_option(memrchr(255, full), 63)
+    assert_eq(memchr_count(0, full), 2)
+    assert_eq(memchr_count(127, full), 2)
+    assert_eq(memchr_count(128, full), 2)
+    assert_eq(memchr_count(255, full), 2)
+    assert_eq(memchr_count(46, full), 69)
+
+    // Check every unaligned start offset 0..7 and varying lengths.
+    let mut shift = 0
+    while shift < 8 {
+        let sub = raw[shift..80]
+        expect_option(memrchr(255, sub), 63 - shift)
+        expect_option(memrchr(127, sub), 79 - shift)
+        expect_option(memchr2(128, 255, sub), if shift <= 4 { 4 - shift } else if shift <= 6 { 6 - shift } else { 31 - shift })
+        expect_option(memchr3(254, 128, 255, sub), if shift <= 4 { 4 - shift } else if shift <= 5 { 5 - shift } else if shift <= 6 { 6 - shift } else { 31 - shift })
+        let expected_ff = if shift <= 6 { 2 } else { 1 }
+        assert_eq(memchr_count(255, sub), expected_ff)
+        shift += 1
+    }
+
+    // All-same-byte 64B buffer verifies branchless SWAR popcount = 8 per word.
+    let mut ones: [64]u8 = [255; 64]
+    assert_eq(memchr_count(255, ones[0..64]), 64)
+    assert_eq(memchr_count(254, ones[0..64]), 0)
+    assert_eq(memchr_count(255, ones[3..61]), 58)
 }
 
 fn test_memmem() -> void {
@@ -95,12 +154,138 @@ fn test_memmem() -> void {
     expect_option(memmem(single.as_bytes(), haystack.as_bytes()), 36)
     expect_option(memmem(miss_tail.as_bytes(), repeated.as_bytes()), -1)
     expect_option(memmem(short.as_bytes(), repeated.as_bytes()), 0)
+
+    // Regression: false first-byte match at index 0, true match right on word
+    // boundary at index 8 (exposes unaligned `start` word-skip bugs).
+    let boundary = "axxxxxxxab1234567890"
+    let ab = "ab"
+    expect_option(memmem(ab.as_bytes(), boundary.as_bytes()), 8)
+
+    // Unaligned slice haystack with match at various offsets.
+    let b_bytes = boundary.as_bytes()
+    expect_option(memmem(ab.as_bytes(), b_bytes[1..20]), 7)
+    expect_option(memmem(ab.as_bytes(), b_bytes[2..20]), 6)
+    expect_option(memmem(ab.as_bytes(), b_bytes[8..20]), 0)
+    expect_option(memmem(ab.as_bytes(), b_bytes[9..20]), -1)
+}
+
+fn test_ac_validation() -> void {
+    let empty_arr: [0]String = []
+    assert(match AhoCorasick.build(empty_arr[..]) {
+        Err(AcErr.EmptyPatterns) => true,
+        _ => false,
+    })
+
+    let with_empty: [2]String = ["ok", ""]
+    assert(match AhoCorasick.build(with_empty[..]) {
+        Err(AcErr.EmptyPattern) => true,
+        _ => false,
+    })
+}
+
+fn test_ac_classic_ushers() -> void {
+    let pats: [4]String = ["he", "she", "his", "hers"]
+    let ac = AhoCorasick.build(pats[..]) catch { assert(false); return }
+    defer ac.drop()
+
+    assert_eq(ac.pattern_count(), 4)
+    assert(ac.is_match("ushers"))
+    assert(!ac.is_match("xyz"))
+    assert(!ac.is_match(""))
+
+    // Leftmost-first on "ushers": "she" (1..4) beats "he" (2..4) and "hers" (2..6).
+    expect_ac_match(ac.find("ushers"), 1, 1, 4)
+
+    let non_overlap = ac.find_all("ushers")
+    defer non_overlap.drop()
+    assert_eq(non_overlap.len(), 1)
+    assert_eq(non_overlap[0].pattern_id, 1)
+    assert_eq(non_overlap[0].start, 1)
+    assert_eq(non_overlap[0].end, 4)
+
+    // Overlapping matches: "she" (1..4), "he" (2..4), "hers" (2..6) with zero duplicates.
+    let overlap = ac.find_overlapping("ushers")
+    defer overlap.drop()
+    assert_eq(overlap.len(), 3)
+    assert_eq(overlap[0].pattern_id, 1)
+    assert_eq(overlap[0].start, 1)
+    assert_eq(overlap[0].end, 4)
+    assert_eq(overlap[1].pattern_id, 0)
+    assert_eq(overlap[1].start, 2)
+    assert_eq(overlap[1].end, 4)
+    assert_eq(overlap[2].pattern_id, 3)
+    assert_eq(overlap[2].start, 2)
+    assert_eq(overlap[2].end, 6)
+}
+
+fn test_ac_leftmost_first_and_dict_link_length() -> void {
+    // Suffix match via dict_link must report pattern length (1), NOT state depth (2).
+    let p1: [2]String = ["abc", "b"]
+    let ac1 = AhoCorasick.build(p1[..]) catch { assert(false); return }
+    defer ac1.drop()
+    expect_ac_match(ac1.find("ab"), 1, 1, 2)
+    expect_ac_match(ac1.find("abc"), 0, 0, 3)
+
+    // Leftmost-first beats earlier-ending inner match.
+    let p2: [2]String = ["abcd", "bc"]
+    let ac2 = AhoCorasick.build(p2[..]) catch { assert(false); return }
+    defer ac2.drop()
+    expect_ac_match(ac2.find("abcd"), 0, 0, 4)
+    expect_ac_match(ac2.find("abcx"), 1, 1, 3)
+
+    // Tie-breaking at same start: earlier pattern_id wins.
+    let p3: [2]String = ["he", "hers"]
+    let ac3 = AhoCorasick.build(p3[..]) catch { assert(false); return }
+    defer ac3.drop()
+    expect_ac_match(ac3.find("hers"), 0, 0, 2)
+
+    let p4: [2]String = ["hers", "he"]
+    let ac4 = AhoCorasick.build(p4[..]) catch { assert(false); return }
+    defer ac4.drop()
+    expect_ac_match(ac4.find("hers"), 0, 0, 4)
+
+    // Duplicate patterns: first pattern_id wins.
+    let p5: [3]String = ["foo", "foo", "bar"]
+    let ac5 = AhoCorasick.build(p5[..]) catch { assert(false); return }
+    defer ac5.drop()
+    expect_ac_match(ac5.find("xxfooyy"), 0, 2, 5)
+    expect_ac_match(ac5.find("xxbaryy"), 2, 2, 5)
+}
+
+fn test_ac_find_all_and_replace_all() -> void {
+    let pats: [3]String = ["cat", "dog", "fox"]
+    let repls: [3]String = ["feline", "canine", ""]
+    let ac = AhoCorasick.build(pats[..]) catch { assert(false); return }
+    defer ac.drop()
+
+    let matches = ac.find_all("the fox and the cat chased the dog")
+    defer matches.drop()
+    assert_eq(matches.len(), 3)
+    assert_eq(matches[0].pattern_id, 2)
+    assert_eq(matches[0].start, 4)
+    assert_eq(matches[0].end, 7)
+    assert_eq(matches[1].pattern_id, 0)
+    assert_eq(matches[1].start, 16)
+    assert_eq(matches[1].end, 19)
+    assert_eq(matches[2].pattern_id, 1)
+    assert_eq(matches[2].start, 31)
+    assert_eq(matches[2].end, 34)
+
+    assert_eq(ac.replace_all("the fox and the cat chased the dog", repls[..]), "the  and the feline chased the canine")
+    assert_eq(ac.replace_all("no match here", repls[..]), "no match here")
+    assert_eq(ac.replace_all("", repls[..]), "")
+    assert_eq(ac.replace_all("catdogfoxcat", repls[..]), "felinecaninefeline")
 }
 
 fn main() -> i64 {
     test_empty()
     test_short_lengths()
-    test_word_edges_and_specials()
+    test_word_edges_unaligned_and_specials()
     test_memmem()
+    test_ac_validation()
+    test_ac_classic_ushers()
+    test_ac_leftmost_first_and_dict_link_length()
+    test_ac_find_all_and_replace_all()
+    println("M26 text memchr + AhoCorasick PASS")
     return 0
 }

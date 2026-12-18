@@ -11,6 +11,7 @@ import std.mem.{UnsafeCell}
 import std.sync.{CoMutex}
 import std.internal.rt.{string_base}
 import std.text.scan.{byte_len, byte_slice, find_byte_offset}
+import std.text.memchr.{memchr}
 
 // Deliberately not `@unique`: `std.http` stores a listener inside its server
 // value and hands streams to keep-alive connections and the fd-based
@@ -205,7 +206,6 @@ pub fn tcp_connect_loopback(port: u16) -> Result[TcpStream, NetErr] {
     }
     return Ok(TcpStream { fd: fd })
 }
-extern "C" fn memchr(address: i64, byte: i32, count: i64) -> i64
 
 const NET_FRAME_LIMIT: u64 = 16777216
 
@@ -281,17 +281,19 @@ pub fn tcp_recv_line(stream: TcpStream, max_line_bytes: ByteSize) -> Result[Stri
         let remaining = bound + 2 - size
         let peek_size = if remaining < net_chunk_size() { remaining } else { net_chunk_size() }
         let peeked = net_recv_into(stream.fd, address, peek_size, 1)?
-        let delimiter = unsafe { memchr(address, 10, peeked) }
-        let payload = if delimiter != 0 { delimiter - address } else { peeked }
+        scratch.set_len(peeked)
+        let found = memchr(10, scratch.as_slice())
+        let has_delimiter = found.is_some()
+        let payload = found ?? peeked
         if size + payload > bound + 1 { return Err(NetErr.FrameTooLarge) }
-        let take = if delimiter != 0 { payload + 1 } else { payload }
+        let take = if has_delimiter { payload + 1 } else { payload }
         net_recv_exact(stream.fd, address, take)?
         if payload > 0 {
             scratch.set_len(payload)
             text.append_bytes(scratch.as_slice()) catch { return Err(NetErr.OutOfMemory) }
             size += payload
         }
-        if delimiter != 0 {
+        if has_delimiter {
             let line = text.to_str() catch { return Err(NetErr.BadFrame) }
             let end = if size > 0 && byte_slice(line, size - 1, size) == "\r" { size - 1 } else { size }
             if end > bound { return Err(NetErr.FrameTooLarge) }

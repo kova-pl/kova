@@ -1,38 +1,56 @@
-//! Word-at-a-time byte search primitives with no C ABI dependency.
+//! Word-at-a-time SWAR byte search primitives with no C ABI dependency.
 //!
-//! Each 64-bit load inspects eight bytes. A zero-byte marker identifies a
-//! candidate word; the eight bytes are then confirmed one at a time, so the
-//! marker never changes the result, only when the confirmation runs.
+//! Each aligned 64-bit load inspects eight bytes using carry-free zero-byte
+//! detection (`~(((diff & 0x7f..7f) + 0x7f..7f) | diff) & 0x80..80`). Leading
+//! unaligned prefix bytes and trailing tail bytes are scanned byte-by-byte so
+//! every 64-bit load is strictly 8-byte aligned and in bounds.
 
 package std.text
 
-const BYTE_ONES: u64 = 72340172838076673
-const BYTE_HIGHS: u64 = 9259542123273814144
-const BYTE_LOWS: u64 = 72340172838076671
+const BYTE_ONES: u64 = 0x0101010101010101
+const BYTE_LOWS: u64 = 0x7f7f7f7f7f7f7f7f
+const BYTE_HIGHS: u64 = 0x8080808080808080
 
+@no_alloc
+@no_suspend
 fn repeated_byte(byte: u8) -> u64 {
-    let value = builtin.to[u64](byte)
-    return value.wrapping_mul(72340172838076673)
+    return builtin.to[u64](byte).wrapping_mul(BYTE_ONES)
 }
 
-fn marker_for(needle: u8, word: u64) -> u64 {
-    let diff = word ^ repeated_byte(needle)
+// Sets bit 7 (0x80) in each byte of `word` that equals the repeated target byte,
+// and 0x00 in every other byte, with no cross-byte carry.
+@no_alloc
+@no_suspend
+fn marker_for_rep(rep: u64, word: u64) -> u64 {
+    let diff = word ^ rep
     let lows = diff & BYTE_LOWS
     return ~((lows + BYTE_LOWS) | diff) & BYTE_HIGHS
 }
 
+@no_alloc
+@no_suspend
 fn mchr_byte(address: i64, index: i64) -> u8 {
     return unsafe { ptr_load[u8](address, index) }
 }
 
-fn mchr_word(address: i64, index: i64) -> u64 {
-    return unsafe { ptr_load[u64](address, index / 8) }
+// Precondition: (address + offset) is 8-byte aligned and [offset, offset + 8) is in bounds.
+@no_alloc
+@no_suspend
+fn mchr_word_aligned(address: i64, offset: i64) -> u64 {
+    return unsafe { ptr_load[u64](address + offset, 0) }
 }
 
+@no_alloc
+@no_suspend
 fn find_byte_from(needle: u8, address: i64, size: i64, start: i64) -> Option[i64] {
     let mut i = if start < 0 { 0 } else { start }
+    while i < size && ((address + i) & 7) != 0 {
+        if mchr_byte(address, i) == needle { return Some(i) }
+        i += 1
+    }
+    let rep = repeated_byte(needle)
     while i + 8 <= size {
-        if marker_for(needle, mchr_word(address, i)) != 0 {
+        if marker_for_rep(rep, mchr_word_aligned(address, i)) != 0 {
             let mut j = 0
             while j < 8 {
                 if mchr_byte(address, i + j) == needle { return Some(i + j) }
@@ -48,11 +66,20 @@ fn find_byte_from(needle: u8, address: i64, size: i64, start: i64) -> Option[i64
     return None
 }
 
+@no_alloc
+@no_suspend
 fn find_two_from(first: u8, second: u8, address: i64, size: i64, start: i64) -> Option[i64] {
     let mut i = if start < 0 { 0 } else { start }
+    while i < size && ((address + i) & 7) != 0 {
+        let byte = mchr_byte(address, i)
+        if byte == first || byte == second { return Some(i) }
+        i += 1
+    }
+    let rep1 = repeated_byte(first)
+    let rep2 = repeated_byte(second)
     while i + 8 <= size {
-        let word = mchr_word(address, i)
-        if marker_for(first, word) | marker_for(second, word) != 0 {
+        let word = mchr_word_aligned(address, i)
+        if (marker_for_rep(rep1, word) | marker_for_rep(rep2, word)) != 0 {
             let mut j = 0
             while j < 8 {
                 let byte = mchr_byte(address, i + j)
@@ -70,11 +97,21 @@ fn find_two_from(first: u8, second: u8, address: i64, size: i64, start: i64) -> 
     return None
 }
 
+@no_alloc
+@no_suspend
 fn find_three_from(first: u8, second: u8, third: u8, address: i64, size: i64, start: i64) -> Option[i64] {
     let mut i = if start < 0 { 0 } else { start }
+    while i < size && ((address + i) & 7) != 0 {
+        let byte = mchr_byte(address, i)
+        if byte == first || byte == second || byte == third { return Some(i) }
+        i += 1
+    }
+    let rep1 = repeated_byte(first)
+    let rep2 = repeated_byte(second)
+    let rep3 = repeated_byte(third)
     while i + 8 <= size {
-        let word = mchr_word(address, i)
-        if marker_for(first, word) | marker_for(second, word) | marker_for(third, word) != 0 {
+        let word = mchr_word_aligned(address, i)
+        if (marker_for_rep(rep1, word) | marker_for_rep(rep2, word) | marker_for_rep(rep3, word)) != 0 {
             let mut j = 0
             while j < 8 {
                 let byte = mchr_byte(address, i + j)
@@ -92,6 +129,8 @@ fn find_three_from(first: u8, second: u8, third: u8, address: i64, size: i64, st
     return None
 }
 
+@no_alloc
+@no_suspend
 fn slice_address(haystack: []u8) -> i64 {
     return builtin.lossy_to[i64](builtin.addr(haystack.as_ptr()))
 }
@@ -99,37 +138,42 @@ fn slice_address(haystack: []u8) -> i64 {
 @no_alloc
 @no_suspend
 pub fn memchr(needle: u8, haystack: []u8) -> Option[i64] {
-    return find_byte_from(needle, slice_address(haystack), haystack.len(), 0)
+    let size = haystack.len()
+    if size <= 0 { return None }
+    return find_byte_from(needle, slice_address(haystack), size, 0)
 }
 
 @no_alloc
 @no_suspend
-pub fn memchr2(first: u8, second: u8, haystack: []u8) -> Option[i64] {
-    return find_two_from(first, second, slice_address(haystack), haystack.len(), 0)
+pub fn memchr2(n1: u8, n2: u8, haystack: []u8) -> Option[i64] {
+    let size = haystack.len()
+    if size <= 0 { return None }
+    return find_two_from(n1, n2, slice_address(haystack), size, 0)
 }
 
 @no_alloc
 @no_suspend
-pub fn memchr3(first: u8, second: u8, third: u8, haystack: []u8) -> Option[i64] {
-    return find_three_from(first, second, third, slice_address(haystack), haystack.len(), 0)
+pub fn memchr3(n1: u8, n2: u8, n3: u8, haystack: []u8) -> Option[i64] {
+    let size = haystack.len()
+    if size <= 0 { return None }
+    return find_three_from(n1, n2, n3, slice_address(haystack), size, 0)
 }
 
 @no_alloc
 @no_suspend
 pub fn memrchr(needle: u8, haystack: []u8) -> Option[i64] {
     let size = haystack.len()
+    if size <= 0 { return None }
     let address = slice_address(haystack)
-    let tail_start = size - size % 8
-    let tail_end = size - 1
-    let mut i = tail_end
-    while i >= tail_start && i >= 0 {
-        if mchr_byte(address, i) == needle { return Some(i) }
+    let mut i = size
+    while i > 0 && ((address + i) & 7) != 0 {
         i -= 1
+        if mchr_byte(address, i) == needle { return Some(i) }
     }
-    i = tail_start
-    while i > 0 {
+    let rep = repeated_byte(needle)
+    while i >= 8 {
         i -= 8
-        if marker_for(needle, mchr_word(address, i)) != 0 {
+        if marker_for_rep(rep, mchr_word_aligned(address, i)) != 0 {
             let mut j = 7
             while j >= 0 {
                 if mchr_byte(address, i + j) == needle { return Some(i + j) }
@@ -137,9 +181,14 @@ pub fn memrchr(needle: u8, haystack: []u8) -> Option[i64] {
             }
         }
     }
+    while i > 0 {
+        i -= 1
+        if mchr_byte(address, i) == needle { return Some(i) }
+    }
     return None
 }
 
+@no_alloc
 @no_suspend
 pub fn memmem(needle: []u8, haystack: []u8) -> Option[i64] {
     let needle_size = needle.len()
@@ -148,14 +197,14 @@ pub fn memmem(needle: []u8, haystack: []u8) -> Option[i64] {
     if needle_size > haystack_size { return None }
     let needle_address = slice_address(needle)
     let haystack_address = slice_address(haystack)
-    if needle_size == 1 { return find_byte_from(mchr_byte(needle_address, 0), haystack_address, haystack_size, 0) }
-    let last_start = haystack_size - needle_size
     let first = mchr_byte(needle_address, 0)
+    if needle_size == 1 { return find_byte_from(first, haystack_address, haystack_size, 0) }
+    let last_start = haystack_size - needle_size
+    let search_limit = last_start + 1
     let last = mchr_byte(needle_address, needle_size - 1)
     let mut start = 0
     while start <= last_start {
-        let Some(candidate) = find_byte_from(first, haystack_address, haystack_size, start) else { return None }
-        if candidate > last_start { return None }
+        let Some(candidate) = find_byte_from(first, haystack_address, search_limit, start) else { return None }
         if mchr_byte(haystack_address, candidate + needle_size - 1) == last {
             let mut offset = 1
             while offset < needle_size - 1 && mchr_byte(haystack_address, candidate + offset) == mchr_byte(needle_address, offset) {
@@ -168,20 +217,24 @@ pub fn memmem(needle: []u8, haystack: []u8) -> Option[i64] {
     return None
 }
 
+@no_alloc
 @no_suspend
 pub fn memchr_count(needle: u8, haystack: []u8) -> i64 {
     let size = haystack.len()
+    if size <= 0 { return 0 }
     let address = slice_address(haystack)
     let mut count = 0
     let mut i = 0
+    while i < size && ((address + i) & 7) != 0 {
+        if mchr_byte(address, i) == needle { count += 1 }
+        i += 1
+    }
+    let rep = repeated_byte(needle)
     while i + 8 <= size {
-        let word = mchr_word(address, i)
-        if marker_for(needle, word) != 0 {
-            let mut j = 0
-            while j < 8 {
-                if mchr_byte(address, i + j) == needle { count += 1 }
-                j += 1
-            }
+        let marker = marker_for_rep(rep, mchr_word_aligned(address, i))
+        if marker != 0 {
+            let matches = ((marker >> 7).wrapping_mul(BYTE_ONES)) >> 56
+            count += builtin.lossy_to[i64](matches)
         }
         i += 8
     }
