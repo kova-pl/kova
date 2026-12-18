@@ -24,16 +24,17 @@ import stage1.direct_x86_64.x64_isa.{
 import stage1.pir.cbpir_format.{
     CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
     CBPIR_FN_IMPORTED, CBPIR_FN_TLS_CELL, CBPIR_IF_AUX_A, CBPIR_IF_NSW, CBPIR_IF_NUW,
-    CBPIR_IF_SCOPED, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND,
-    CBPIR_OP_BIT_NOT, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_BLOCK, CBPIR_OP_BRANCH,
-    CBPIR_OP_BRANCH_HINT, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CONST,
-    CBPIR_OP_COPY, CBPIR_OP_DIV, CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT, CBPIR_OP_GT,
-    CBPIR_OP_IF_EXPR, CBPIR_OP_LE, CBPIR_OP_LET, CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR,
-    CBPIR_OP_LT, CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_NEG, CBPIR_OP_NOP,
-    CBPIR_OP_NOT, CBPIR_OP_PARAM, CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SET,
-    CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_SUB, CBPIR_OP_UPDATE, CBPIR_OP_VAR,
-    CBPIR_OP_VOID_VAL, CBPIR_OP_WHILE, CBPIR_OP_WIDEN, CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM,
-    CBPIR_XTAG_VALUE, CbpirFuncDecl, CbpirInst, CbpirPod,
+    CBPIR_IF_SCOPED, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_AGGREGATE, CBPIR_OP_BITCAST,
+    CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_BLOCK,
+    CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST,
+    CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_DIV, CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT,
+    CBPIR_OP_EXTRACT, CBPIR_OP_FIELD, CBPIR_OP_GT, CBPIR_OP_IF_EXPR, CBPIR_OP_LE,
+    CBPIR_OP_LET, CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MUL,
+    CBPIR_OP_NE, CBPIR_OP_NEG, CBPIR_OP_NOP, CBPIR_OP_NOT, CBPIR_OP_PARAM,
+    CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_SHL, CBPIR_OP_SHR,
+    CBPIR_OP_SUB, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WHILE,
+    CBPIR_OP_WIDEN, CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CbpirFuncDecl,
+    CbpirInst, CbpirPod,
 }
 import stage1.storage.vec.{
     DomainVec,
@@ -405,6 +406,38 @@ fn instruction(b: Body, idx: i64) -> Result[Slot, DirectError] {
             }
             binary(b, update, x, y, x)?
         }
+    } else if op == CBPIR_OP_AGGREGATE {
+        let t = cur.type_row(dst.tid)?
+        let tagged = (ins.flags & CBPIR_IF_AUX_A) != 0
+        let args = DomainVec[TaggedArg].new()
+        defer args.drop()
+        if tagged { cur.parse_tagged_args(ins.op0, ins.op1, args)? }
+        c.mov_ri64(a, 0)
+        for i in 0..((dst.size + 7) / 8) { c.store_mem(a, sp, dst.off + i * 8, 8) }
+        let count = if tagged { (args.len() - 1) / 2 } else { u32_to_i64(ins.op1) }
+        for i in 0..count {
+            let mut fi = i
+            if tagged {
+                let key = cur.sym_str(args.index_get(1 + i * 2).payload)?
+                fi = 0
+                while fi < u32_to_i64(t.extra_len) {
+                    let row = cur.field_row(u32_to_i64(t.extra_start) + fi)?
+                    let name = cur.sym_str(row.name_sym)?
+                    if key == name || key == name + "=" { break }
+                    fi += 1
+                }
+            }
+            let f = cur.struct_field_for_abi(dst.tid, i64_to_u32(fi), CBPIR_NONE, DirectAbi.Win64)?
+            let id = if tagged { args.index_get(2 + i * 2).payload } else { cur.extra_at(u32_to_i64(ins.op0) + i)? }
+            let v = value(b, id)?
+            if v.size != f.size { return Err(DirectError.Fallback("struct field conversion")) }
+            copy_bytes(c, sp, dst.off + f.offset, sp, v.off, v.size)
+        }
+    } else if op == CBPIR_OP_FIELD || op == CBPIR_OP_EXTRACT {
+        let v = value(b, ins.op0)?
+        let f = cur.struct_field_for_abi(v.tid, ins.op1, ins.op2, DirectAbi.Win64)?
+        if f.size != dst.size { return Err(DirectError.Fallback("field size")) }
+        copy_bytes(c, sp, dst.off, sp, v.off + f.offset, dst.size)
     } else if op == CBPIR_OP_LET {
         let v = value(b, ins.op1)?
         b.locals.push(Binding { name: ins.op0, slot: v })
