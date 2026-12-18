@@ -130,7 +130,7 @@ fn write_value[T, E: Encoder](move val: T, mut enc: E, path: String, depth: i64)
                 let policy = meta.attr[T, serde]() ?? EMPTY
                 send[E](mut enc, Event.BeginStruct(wire_name(meta.type_name[T](), policy)), path)?
                 comptime for field in meta.fields(comptime T) {
-                    let rule = field.attr[serde]() ?? EMPTY
+                    let rule = comptime (field.attr[serde]() ?? EMPTY)
                     let key = wire_name(field.name, rule)
                     let mut omit = rule.skip
                     comptime if field.is_optional {
@@ -139,20 +139,34 @@ fn write_value[T, E: Encoder](move val: T, mut enc: E, path: String, depth: i64)
                         }
                     }
                     if !omit {
-                        send[E](mut enc, Event.Field(key), path)?
-                        let child = path + "." + key
-                        comptime if field.is_vec {
-                            if depth >= 32 { return Err(failure(child, "depth limit")) }
-                            send[E](mut enc, Event.BeginSeq, child)?
-                            let mut j: i64 = 0
-                            while j < field.get(val).len() {
-                                write_value(field.get(val).index_get(j), mut enc, child + f"[{j}]", depth + 2)?
-                                j += 1
+                        // Scalar JSON fields can go straight to the checked builder.
+                        // Keep the event protocol for custom encoders and compound values.
+                        comptime if (meta.attr[E, json_adapter]() ?? NO_JSON).enabled &&
+                            (field.is_string || field.is_bool || field.type_name == "i64") {
+                            if depth >= 32 { return Err(failure(path + "." + key, "depth limit")) }
+                            comptime if field.is_string {
+                                enc.writer.field_str(key, field.get(val))
+                            } else comptime if field.is_bool {
+                                enc.writer.field_bool(key, field.get(val))
+                            } else {
+                                enc.writer.field_i64(key, field.get(val))
                             }
-                            send[E](mut enc, Event.EndSeq, child)?
                         } else {
-                            let member = field.get(val)
-                            write_value(move member, mut enc, child, depth + 1)?
+                            send[E](mut enc, Event.Field(key), path)?
+                            let child = path + "." + key
+                            comptime if field.is_vec {
+                                if depth >= 32 { return Err(failure(child, "depth limit")) }
+                                send[E](mut enc, Event.BeginSeq, child)?
+                                let mut j: i64 = 0
+                                while j < field.get(val).len() {
+                                    write_value(field.get(val).index_get(j), mut enc, child + f"[{j}]", depth + 2)?
+                                    j += 1
+                                }
+                                send[E](mut enc, Event.EndSeq, child)?
+                            } else {
+                                let member = field.get(val)
+                                write_value(move member, mut enc, child, depth + 1)?
+                            }
                         }
                     }
                 }
