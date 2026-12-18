@@ -1,0 +1,409 @@
+//! Post-split CBPIR v1 snapshots and restart decisions.
+package stage1.dev_hotpatch_diff
+
+import stage1.direct_common.direct_cbpir.{CbpirCursor, TaggedArg, direct_expand_coro_shard, direct_strip_sl_suffix}
+import stage1.pir.cbpir_cgu.{CbpirCguOptions, cbpir_destroy_cgu_shards, cbpir_partition_cgus}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import stage1.direct_common.direct_types.{DirectError, i64_to_u32, u32_to_i64}
+import stage1.storage.map.{DomainMap}
+import std.crypto.{blake3_hex_bytes}
+import std.text.{contains}
+import stage1.pir.cbpir_format.{
+    CBPIR_FN_IS_PUB, CBPIR_FN_MAY_SUSPEND, CBPIR_FN_SL_ENTRY, CBPIR_GLOBAL_VTABLE, CBPIR_IF_AUX_A,
+    CBPIR_NONE, CBPIR_OP_ADDRESS_OF, CBPIR_OP_AGGREGATE, CBPIR_OP_ALLOCA, CBPIR_OP_ASSERT,
+    CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_LOAD, CBPIR_OP_ATOMIC_RMW, CBPIR_OP_ATOMIC_STORE,
+    CBPIR_OP_BITCAST, CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED,
+    CBPIR_OP_CAST, CBPIR_OP_CATCH, CBPIR_OP_CLOSURE, CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_DEREF,
+    CBPIR_OP_DYN_CALL, CBPIR_OP_ENUM_CTOR, CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT, CBPIR_OP_FIELD,
+    CBPIR_OP_FMT_SPEC, CBPIR_OP_FN_ADDR, CBPIR_OP_FOR, CBPIR_OP_IF_EXPR, CBPIR_OP_INSERT,
+    CBPIR_OP_INTOP, CBPIR_OP_INVOKE, CBPIR_OP_LET, CBPIR_OP_LOAD, CBPIR_OP_LT, CBPIR_OP_MAKE_DYN,
+    CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM, CBPIR_OP_MEM_OP, CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_NEG,
+    CBPIR_OP_PHI, CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SELECT_WAIT, CBPIR_OP_SET,
+    CBPIR_OP_SPAWN_CLOSURE, CBPIR_OP_STORE, CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_STR_CONCAT,
+    CBPIR_OP_SUSPEND_CHUNK, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SWITCH, CBPIR_OP_TRY, CBPIR_OP_VAR,
+    CBPIR_OP_WIDEN, CBPIR_OP_WITH_EXPR, CBPIR_OP_WITH_MEM, CBPIR_OP_WRAP, CBPIR_XTAG_BINDING,
+    CBPIR_TY_ARRAY, CBPIR_TY_CLOSURE, CBPIR_TY_ERRUNION, CBPIR_TY_FNPTR,
+    CBPIR_XTAG_CONST, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CbpirPod,
+}
+import stage1.storage.vec.{DomainVec}
+
+// Reuse the cold compiler's reachability pass, including split entry expansion.
+// The partition count changes placement but never membership.
+pub fn hotpatch_linked(blob: DomainBytes) -> Result[DomainVec[bool], String] {
+    let c = CbpirCursor.open_bytes(blob) catch e { return Err(e.message()) }
+    let parts = cbpir_partition_cgus(blob, 1, CbpirCguOptions.defaults())?
+    defer cbpir_destroy_cgu_shards(parts)
+    let ids = direct_expand_coro_shard(c, Some(parts.index_get(0).fn_ids)) catch e { return Err(e.message()) }
+    let linked = DomainVec[bool].with_capacity(c.func_count)
+    for i in 0..c.func_count { linked.push(false) }
+    if let Some(expanded) = ids {
+        defer expanded.drop()
+        for i in 0..expanded.len() { let _ = linked.set(builtin.to[i64](expanded.index_get(i)), true) }
+    }
+    return Ok(linked)
+}
+
+pub struct HotFunction {
+    pub name: String,
+    pub abi_sig_hash: String,
+    pub body_hash: String,
+    pub linked: bool,
+    pub suspend: bool,
+    pub private_fn: bool,
+    pub callees: DomainVec[String],
+}
+
+pub struct HotSnapshot {
+    pub layout: String,
+    pub globals: String,
+    pub functions: DomainVec[HotFunction],
+    pub by_name: DomainMap[String, i64],
+    pub references: DomainMap[String, bool],
+}
+
+impl HotSnapshot {
+    pub fn drop(self) {
+        for i in 0..self.functions.len() { self.functions.index_get(i).callees.drop() }
+        self.functions.drop()
+        self.by_name.drop()
+        self.references.drop()
+    }
+}
+
+pub enum HotDecision {
+    NO_OP,
+    HOT_PATCH(DomainVec[u32]),
+    MUST_RESTART(String),
+}
+
+fn hp_number(b: DomainBytes, mut n: u64) -> Result[void, DirectError] {
+    for i in 0..8 {
+        b.push_byte(builtin.truncate[u8](n)) catch { return Err(DirectError.Encode("oom snapshot")) }
+        n >>= 8
+    }
+    return Ok(void)
+}
+
+fn hp_digest_word(b: DomainBytes, n: u32) -> Result[void, DirectError] {
+    return hp_number(b, builtin.to[u64](n))
+}
+
+fn hp_string_field(b: DomainBytes, s: String) -> Result[void, DirectError] {
+    hp_number(b, builtin.bitcast[u64](s.as_bytes().len()))?
+    b.append_str(s) catch { return Err(DirectError.Encode("oom snapshot string")) }
+    return Ok(void)
+}
+
+fn hp_finish(b: DomainBytes) -> String {
+    let digest = blake3_hex_bytes(domain_byte_string(b))
+    b.clear()
+    return digest
+}
+
+fn hp_link_name(c: CbpirCursor, id: u32) -> Result[String, DirectError] {
+    if id == CBPIR_NONE { return Ok("") }
+    let fd = c.func_row(u32_to_i64(id))?
+    let link = c.sym_str(fd.link_sym)?
+    if link == "" { return c.sym_str(fd.name_sym) }
+    return Ok(link)
+}
+
+fn hp_field(c: CbpirCursor, b: DomainBytes, i: i64) -> Result[void, DirectError] {
+    let f = c.field_row(i)?
+    hp_string_field(b, c.sym_str(f.name_sym)?)?
+    hp_digest_word(b, f.type_id)?; hp_digest_word(b, f.align)?; hp_digest_word(b, f.flags)?
+    return Ok(void)
+}
+
+fn hp_structure(c: CbpirCursor, b: DomainBytes) -> Result[void, DirectError] {
+    // Parameter rows share FIELDTAB with layout fields. Hash those with
+    // their owning signature so adding a private helper is not a layout edit.
+    let params = DomainMap[i64, bool].new()
+    defer params.drop()
+    for i in 0..c.func_count {
+        let f = c.func_row(i)?
+        for j in 0..u32_to_i64(f.params_len) { let _ = params.insert(u32_to_i64(f.params_start) + j, true) }
+    }
+    hp_number(b, builtin.bitcast[u64](c.type_count))?
+    for i in 0..c.type_count {
+        let t = c.type_row(i64_to_u32(i))?
+        hp_digest_word(b, builtin.to[u32](t.kind))?; hp_digest_word(b, builtin.to[u32](t.flags))?
+        hp_digest_word(b, builtin.to[u32](t.tag_bits))?; hp_digest_word(b, t.align)?
+        hp_string_field(b, c.sym_str(t.name_sym)?)?; hp_string_field(b, c.sym_str(t.pkg_fp_sym)?)?
+        hp_digest_word(b, t.first)?
+        if t.kind == CBPIR_TY_ARRAY { hp_constant(c, b, t.second)? }
+        else { hp_digest_word(b, t.second)? }
+        hp_digest_word(b, t.extra_len)?
+        if t.kind == CBPIR_TY_CLOSURE || t.kind == CBPIR_TY_FNPTR || t.kind == CBPIR_TY_ERRUNION {
+            for j in 0..u32_to_i64(t.extra_len) { hp_digest_word(b, c.extra_at(u32_to_i64(t.extra_start) + j)?)? }
+        } else if t.extra_len > 0 { hp_digest_word(b, t.extra_start)? }
+    }
+    for i in 0..c.field_count { if !params.contains(i) { hp_field(c, b, i)? } }
+    hp_number(b, builtin.bitcast[u64](c.variant_count))?
+    for i in 0..c.variant_count {
+        let v = c.variant_row(i)?
+        hp_string_field(b, c.sym_str(v.name_sym)?)?
+        hp_digest_word(b, v.tag)?; hp_digest_word(b, v.params_start)?; hp_digest_word(b, v.params_len)?
+    }
+    return Ok(void)
+}
+
+fn hp_constant(c: CbpirCursor, b: DomainBytes, id: u32) -> Result[void, DirectError] {
+    let value = c.const_row(id)?
+    hp_digest_word(b, value.type_id)?; hp_digest_word(b, value.len_or_hi)?
+    if c.is_text(value.type_id) || (c.is_ptr_like(value.type_id) && value.len_or_hi > 0) {
+        return hp_string_field(b, c.slice_str(builtin.bitcast[i64](value.bits_or_off), u32_to_i64(value.len_or_hi))?)
+    }
+    return hp_number(b, value.bits_or_off)
+}
+
+fn hp_value_id(ids: DomainMap[u32, u32], id: u32) -> u32 { return ids.get(id) ?? id }
+
+fn hp_tagged(c: CbpirCursor, b: DomainBytes, ids: DomainMap[u32, u32], start: u32, len: u32,
+          refs: DomainMap[String, bool], spawn: bool) -> Result[void, DirectError] {
+    let args = DomainVec[TaggedArg].new()
+    defer args.drop()
+    c.parse_tagged_args(start, len, args)?
+    hp_digest_word(b, len)?
+    for i in 0..args.len() {
+        let a = args.index_get(i)
+        hp_digest_word(b, a.tag)?
+        if a.tag == CBPIR_XTAG_VALUE { hp_digest_word(b, hp_value_id(ids, a.payload))? }
+        else if a.tag == CBPIR_XTAG_CONST { hp_constant(c, b, a.payload)? }
+        else if a.tag == CBPIR_XTAG_SYM || a.tag == CBPIR_XTAG_BINDING {
+            let name = c.sym_str(a.payload)?
+            hp_string_field(b, name)?
+            if spawn && a.tag == CBPIR_XTAG_SYM { let _ = refs.insert(name, true) }
+            if a.tag == CBPIR_XTAG_BINDING { hp_digest_word(b, a.extra)? }
+        } else { hp_digest_word(b, a.payload)? }
+    }
+    return Ok(void)
+}
+
+fn hp_body(c: CbpirCursor, b: DomainBytes, p: CbpirPod, refs: DomainMap[String, bool]) -> Result[void, DirectError] {
+    let ids = DomainMap[u32, u32].new()
+    defer ids.drop()
+    for i in 0..u32_to_i64(p.insts_len) {
+        let x = c.inst_row(u32_to_i64(p.insts_start) + i)?
+        if x.result_id != CBPIR_NONE { let _ = ids.insert(x.result_id, i64_to_u32(i)) }
+    }
+    hp_digest_word(b, p.entry_block)?; hp_digest_word(b, p.blocks_len)?; hp_digest_word(b, p.insts_len)?
+    for i in 0..u32_to_i64(p.blocks_len) {
+        let blk = c.block_row(u32_to_i64(p.blocks_start) + i)?
+        hp_digest_word(b, blk.flags)?; hp_digest_word(b, blk.tail_inst)?; hp_digest_word(b, blk.insts_len)?; hp_digest_word(b, blk.cleanups_len)?
+        for j in 0..u32_to_i64(blk.insts_len) { hp_digest_word(b, c.extra_at(u32_to_i64(blk.insts_start) + j)?)? }
+        for j in 0..u32_to_i64(blk.cleanups_len) { hp_digest_word(b, c.extra_at(u32_to_i64(blk.cleanups_start) + j)?)? }
+    }
+    for i in 0..u32_to_i64(p.insts_len) {
+        let x = c.inst_row(u32_to_i64(p.insts_start) + i)?
+        let op = x.opcode
+        hp_digest_word(b, builtin.to[u32](op))?; hp_digest_word(b, builtin.to[u32](x.flags))?
+        hp_digest_word(b, x.type_id)?; hp_digest_word(b, hp_value_id(ids, x.result_id))?
+        let a = x.op0; let n = x.op1; let d = x.op2
+        let aux = (x.flags & CBPIR_IF_AUX_A) != 0
+        if op == CBPIR_OP_CONST { hp_constant(c, b, a)?; continue }
+        let call = op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_MUST_TAIL_CALL
+        if call || op == CBPIR_OP_INVOKE || (op == CBPIR_OP_AGGREGATE && !aux) ||
+            (op >= CBPIR_OP_SUSPEND_YIELD && op <= CBPIR_OP_SUSPEND_CHUNK) || op == CBPIR_OP_PHI || op == CBPIR_OP_SWITCH {
+            hp_digest_word(b, n)?
+            for j in 0..u32_to_i64(n) {
+                let arg = c.extra_at(u32_to_i64(a) + j)?
+                if op == CBPIR_OP_SWITCH && j % 2 == 1 { hp_constant(c, b, arg)?; continue }
+                hp_digest_word(b, if op == CBPIR_OP_SWITCH || (op == CBPIR_OP_PHI && j % 2 == 0) { arg } else { hp_value_id(ids, arg) })?
+            }
+            if call {
+                let name = if aux { c.sym_str(d)? } else { hp_link_name(c, d)? }
+                hp_string_field(b, name)?
+                let _ = refs.insert(name, true)
+            } else { hp_digest_word(b, if op == CBPIR_OP_INVOKE || op == CBPIR_OP_SWITCH { hp_value_id(ids, d) } else { d })? }
+        } else if op == CBPIR_OP_CLOSURE || op == CBPIR_OP_FN_ADDR || op == CBPIR_OP_ADDRESS_OF {
+            let name = if u32_to_i64(a) < c.func_count { hp_link_name(c, a)? }
+                else { c.sym_str(if op == CBPIR_OP_CLOSURE { d } else if op == CBPIR_OP_FN_ADDR { n } else { a })? }
+            hp_string_field(b, name)?
+            let _ = refs.insert(name, true)
+            if op == CBPIR_OP_CLOSURE { hp_digest_word(b, hp_value_id(ids, n))? }
+        } else if op == CBPIR_OP_MATCH {
+            hp_digest_word(b, hp_value_id(ids, a))?; hp_digest_word(b, d)?
+            for j in 0..u32_to_i64(d) { hp_digest_word(b, c.extra_at(u32_to_i64(n) + j)?)? }
+        } else if op == CBPIR_OP_MATCH_ARM {
+            hp_digest_word(b, a)?; hp_digest_word(b, n)?
+            for j in 0..4 { hp_digest_word(b, c.extra_at(u32_to_i64(d) + j)?)? }
+            let bindings = c.extra_at(u32_to_i64(d) + 3)?
+            hp_tagged(c, b, ids, d + 4, bindings * 3, refs, false)?
+        } else if op == CBPIR_OP_ATOMIC_CMPXCHG {
+            for j in 0..4 { hp_digest_word(b, hp_value_id(ids, c.extra_at(u32_to_i64(a) + j)?))? }
+            hp_string_field(b, c.sym_str(n)?)?; hp_digest_word(b, d)?
+        } else if op == CBPIR_OP_AGGREGATE || (op >= CBPIR_OP_SET && op <= CBPIR_OP_FOR) ||
+            (op >= CBPIR_OP_TRY && op <= CBPIR_OP_CATCH) || (op >= CBPIR_OP_WITH_MEM && op <= CBPIR_OP_WITH_EXPR) ||
+            op == CBPIR_OP_ENUM_CTOR || (op >= CBPIR_OP_STRUCT_SPREAD && op <= CBPIR_OP_SELECT_WAIT) ||
+            op == CBPIR_OP_SPAWN_CLOSURE || op == CBPIR_OP_DYN_CALL || op == CBPIR_OP_ASSERT ||
+            op == CBPIR_OP_FMT_SPEC || op == CBPIR_OP_MEM_OP || (op == CBPIR_OP_EXPR_STMT && n > 0) {
+            hp_tagged(c, b, ids, a, n, refs, op == CBPIR_OP_SPAWN_CLOSURE)?
+            hp_digest_word(b, d)?
+        } else {
+            let binary = (op >= CBPIR_OP_STORE && op <= CBPIR_OP_LT) ||
+                (op >= CBPIR_OP_REM && op <= CBPIR_OP_STR_CONCAT) || op == CBPIR_OP_INTOP ||
+                op == CBPIR_OP_INSERT || op == CBPIR_OP_ATOMIC_STORE || op == CBPIR_OP_ATOMIC_RMW
+            let first = binary || op == CBPIR_OP_COPY || op == CBPIR_OP_LOAD || op == CBPIR_OP_EXTRACT ||
+                op == CBPIR_OP_BRANCH || op == CBPIR_OP_RETURN || op == CBPIR_OP_ALLOCA || op == CBPIR_OP_CAST ||
+                (op >= CBPIR_OP_NEG && op <= CBPIR_OP_DEREF) || op == CBPIR_OP_BITCAST || op == CBPIR_OP_WIDEN ||
+                op == CBPIR_OP_IF_EXPR || op == CBPIR_OP_WRAP || op == CBPIR_OP_FIELD || op == CBPIR_OP_MAKE_DYN ||
+                op == CBPIR_OP_BRANCH_HINT || op == CBPIR_OP_ATOMIC_LOAD || op == CBPIR_OP_EXPR_STMT
+            if op == CBPIR_OP_LET || op == CBPIR_OP_VAR { hp_string_field(b, c.sym_str(a)?)? }
+            else { hp_digest_word(b, if first { hp_value_id(ids, a) } else { a })? }
+            if op == CBPIR_OP_ATOMIC_LOAD { hp_string_field(b, c.sym_str(n)?)? }
+            else { hp_digest_word(b, if binary || op == CBPIR_OP_LET { hp_value_id(ids, n) } else { n })? }
+            if op == CBPIR_OP_FIELD || op == CBPIR_OP_ATOMIC_STORE { hp_string_field(b, c.sym_str(d)?)? }
+            else { hp_digest_word(b, if op == CBPIR_OP_WRAP { hp_value_id(ids, d) } else { d })? }
+        }
+    }
+    return Ok(void)
+}
+
+fn hp_snapshot(c: CbpirCursor, linked: DomainVec[bool], functions: DomainVec[HotFunction],
+            names: DomainMap[String, i64], refs: DomainMap[String, bool]) -> Result[HotSnapshot, DirectError] {
+    let b = DomainBytes.new()
+    defer b.drop()
+    hp_structure(c, b)?
+    let layout = hp_finish(b)
+    for i in 0..c.global_count {
+        let g = c.global_row(i)?
+        hp_digest_word(b, builtin.to[u32](g.kind))?; hp_digest_word(b, builtin.to[u32](g.flags))?
+        hp_string_field(b, c.sym_str(g.name_sym)?)?; hp_string_field(b, c.sym_str(g.target_sym)?)?
+        hp_digest_word(b, g.type_id)?; hp_number(b, g.context_id)?; hp_digest_word(b, g.extra_len)?
+        for j in 0..u32_to_i64(g.extra_len) {
+            let v = c.extra_at(u32_to_i64(g.extra_start) + j)?
+            if g.kind == CBPIR_GLOBAL_VTABLE { hp_string_field(b, hp_link_name(c, v)?)? }
+            else { hp_digest_word(b, v)? }
+        }
+    }
+    let globals = hp_finish(b)
+    // Split wrappers lose MAY_SUSPEND. Recover their original classification
+    // from the resume entries, without marking synchronous callees.
+    let split = DomainMap[String, bool].new()
+    defer split.drop()
+    for i in 0..c.func_count {
+        let decl = c.func_row(i)?
+        if (decl.flags & CBPIR_FN_SL_ENTRY) == 0 { continue }
+        let local = c.sym_str(decl.name_sym)?
+        if contains(local, "$sl_resume") { let _ = split.insert(direct_strip_sl_suffix(local), true) }
+    }
+    for i in 0..c.func_count {
+        let f = c.func_row(i)?
+        let name = hp_link_name(c, i64_to_u32(i))?
+        let _ = names.insert(name, i)
+        hp_digest_word(b, f.ret_type)?; hp_digest_word(b, f.flags)?; hp_number(b, f.effect_mask)?
+        hp_string_field(b, c.sym_str(f.export_sym)?)?; hp_string_field(b, hp_link_name(c, f.tls_dtor_fn)?)?
+        hp_digest_word(b, f.params_len)?
+        for j in 0..u32_to_i64(f.params_len) { hp_field(c, b, u32_to_i64(f.params_start) + j)? }
+        let abi = hp_finish(b)
+        let live = linked.index_get(i)
+        let calls = DomainMap[String, bool].new()
+        defer calls.drop()
+        if live && f.pod_index != CBPIR_NONE { hp_body(c, b, c.pod_row(u32_to_i64(f.pod_index))?, calls)? }
+        let callees = calls.keys()
+        for j in 0..callees.len() { let _ = refs.insert(callees.index_get(j), true) }
+        functions.push(HotFunction {
+            callees: callees, name: name, abi_sig_hash: abi, body_hash: hp_finish(b), linked: live,
+            suspend: (f.flags & (CBPIR_FN_MAY_SUSPEND | CBPIR_FN_SL_ENTRY)) != 0 || contains(name, "$sl_") ||
+                split.contains(c.sym_str(f.name_sym)?),
+            private_fn: (f.flags & CBPIR_FN_IS_PUB) == 0 && f.export_sym == CBPIR_NONE,
+        })
+    }
+    return Ok(HotSnapshot { layout: layout, globals: globals, functions: functions, by_name: names, references: refs })
+}
+
+pub fn hotpatch_snapshot(blob: DomainBytes) -> Result[HotSnapshot, String] {
+    let linked = hotpatch_linked(blob)?
+    defer linked.drop()
+    let c = CbpirCursor.open_bytes(blob) catch e { return Err(e.message()) }
+    let functions = DomainVec[HotFunction].new()
+    let names = DomainMap[String, i64].new()
+    let refs = DomainMap[String, bool].new()
+    let s = hp_snapshot(c, linked, functions, names, refs) catch e {
+        for i in 0..functions.len() { functions.index_get(i).callees.drop() }
+        functions.drop(); names.drop(); refs.drop()
+        return Err(e.message())
+    }
+    return Ok(s)
+}
+
+fn hp_restart_reason(old: HotSnapshot, next: HotSnapshot) -> String {
+    if old.layout != next.layout { return "type or field layout changed" }
+    if old.globals != next.globals { return "global or vtable changed" }
+    for i in 0..old.functions.len() {
+        let f = old.functions.index_get(i)
+        let j = next.by_name.get(f.name) ?? { return "function removed" }
+        let g = next.functions.index_get(j)
+        if !f.linked && (g.linked || (next.references.contains(f.name) && !old.references.contains(f.name))) {
+            return "newly referenced unlinked symbol"
+        }
+        if f.abi_sig_hash != g.abi_sig_hash { return "function ABI changed" }
+        if f.suspend && f.body_hash != g.body_hash { return "async fn modified" }
+    }
+    for i in 0..next.functions.len() {
+        let f = next.functions.index_get(i)
+        if old.by_name.contains(f.name) { continue }
+        if !f.linked && next.references.contains(f.name) { return "newly referenced unlinked symbol" }
+        if f.suspend { return "async fn modified" }
+        if !f.private_fn { return "new public function" }
+    }
+    return ""
+}
+
+pub fn hotpatch_diff(old: HotSnapshot, next: HotSnapshot) -> HotDecision {
+    let reason = hp_restart_reason(old, next)
+    if reason != "" { return HotDecision.MUST_RESTART(reason) }
+    let dirty = DomainVec[u32].new()
+    for i in 0..next.functions.len() {
+        let f = next.functions.index_get(i)
+        if !f.linked { continue }
+        if let Some(j) = old.by_name.get(f.name) {
+            if old.functions.index_get(j).body_hash == f.body_hash { continue }
+        }
+        dirty.push(i64_to_u32(i))
+    }
+    if dirty.is_empty() { dirty.drop(); return HotDecision.NO_OP }
+    return HotDecision.HOT_PATCH(dirty)
+}
+
+// Use the same module order as the cold dispatch object. Keep this map
+// unchanged across generations even if declaration order changes.
+pub fn hotpatch_add_slots(slots: DomainMap[String, u32], cold: HotSnapshot) {
+    for i in 0..cold.functions.len() {
+        let f = cold.functions.index_get(i)
+        if f.linked && !slots.contains(f.name) { let _ = slots.insert(f.name, i64_to_u32(slots.len())) }
+    }
+}
+
+// Helpers added after cold start have no permanent cell. Include them with
+// their callers so every reference to one resolves inside the new slab.
+pub fn hotpatch_expand_helpers(next: HotSnapshot, slots: DomainMap[String, u32],
+                               dirty: DomainVec[u32]) -> Result[void, String] {
+    let selected = DomainMap[u32, bool].new()
+    defer selected.drop()
+    for i in 0..dirty.len() { let _ = selected.insert(dirty.index_get(i), true) }
+    let mut changed = true
+    while changed {
+        changed = false
+        for i in 0..next.functions.len() {
+            let f = next.functions.index_get(i)
+            if !f.linked { continue }
+            let caller = i64_to_u32(i)
+            for j in 0..f.callees.len() {
+                let name = f.callees.index_get(j)
+                if slots.contains(name) { continue }
+                let k = next.by_name.get(name) ?? { continue }
+                if !next.functions.index_get(k).linked { continue }
+                let helper = i64_to_u32(k)
+                if selected.contains(caller) == selected.contains(helper) { continue }
+                if f.suspend { return Err("async fn modified") }
+                let add = if selected.contains(caller) { helper } else { caller }
+                let _ = selected.insert(add, true)
+                dirty.push(add)
+                changed = true
+            }
+        }
+    }
+    return Ok(void)
+}

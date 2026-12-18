@@ -1,0 +1,190 @@
+package m29_hotpatch_diff_reloc_test
+
+import stage1.direct_aarch64.arm64_hotpatch.{emit_stub, indirect_externals}
+import stage1.direct_common.direct_hotpatch_reloc.{hp_word, hp_store, relocate_slab, slab_layout}
+import stage1.direct_common.direct_obj.{ObjRelocKind, ObjRelocEntry, ObjUnit}
+import stage1.dev_hotpatch_diff.{HotDecision, HotSnapshot, hotpatch_diff, hotpatch_snapshot, hotpatch_add_slots, hotpatch_expand_helpers}
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FN_MAY_SUSPEND, CBPIR_FN_WEAK_ODR, CBPIR_GLOBAL_CTX_SLOT,
+    CBPIR_GLOBAL_VTABLE, CBPIR_NONE, CBPIR_OP_CALL, CBPIR_OP_CONST, CBPIR_OP_RETURN,
+    CBPIR_TY_I64, CBPIR_TY_ARRAY, CBPIR_TY_CLOSURE, CBPIR_TY_STRUCT, CbpirBlock, CbpirFuncDecl, CbpirGlobal, CbpirInst,
+    CbpirInternPool, CbpirPod, CbpirType,
+}
+import stage1.opt.hotpatch_uds_protocol.{HpUpdate, OP_COMMIT_BATCH, hp_exchange, hp_commit_body}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+
+@test("typed ARM64 relocations preserve signed addends and synthesize a far veneer")
+fn test_slab() -> Result[void, String] {
+    let u = ObjUnit.create() catch e { return Err(e.message()) }
+    defer u.destroy()
+    let id = u.intern_sym("external")
+    let addresses = DomainMap[String, i64].new()
+    defer addresses.drop()
+    let _ = addresses.insert("external", 0x20001008)
+    for i in 0..16 { u.text.push_byte(0) catch { return Err("oom") } }
+    for i in 0..8 { u.data.push_byte(0) catch { return Err("oom") } }
+    u.rodata.push_byte(1) catch { return Err("oom") }
+    hp_store(u.text, 0, 0x94000000, 4) catch e { return Err(e.message()) }
+    hp_store(u.text, 4, 0x90000010, 4) catch e { return Err(e.message()) }
+    hp_store(u.text, 8, 0x91000210, 4) catch e { return Err(e.message()) }
+    u.text_relocs.push(ObjRelocEntry { offset: 0, sym_id: id, kind: ObjRelocKind.Arm64Branch26, addend: -8 })
+    u.text_relocs.push(ObjRelocEntry { offset: 4, sym_id: id, kind: ObjRelocKind.Arm64Page21, addend: -4 })
+    u.text_relocs.push(ObjRelocEntry { offset: 8, sym_id: id, kind: ObjRelocKind.Arm64PageOff12, addend: -4 })
+    u.data_relocs.push(ObjRelocEntry { offset: 0, sym_id: id, kind: ObjRelocKind.Abs64, addend: -12 })
+    let l = slab_layout(u, 16384) catch e { return Err(e.message()) }
+    if l.ro != 16384 || l.data != 32768 || l.size != 49152 { return Err("segment padding") }
+    let b = relocate_slab(u, 16384, 0x10000000, addresses) catch e { return Err(e.message()) }
+    defer b.drop()
+    if hp_word(b, 0) != 0x94000004 || hp_word(b, 16) != 0x58000050 ||
+        hp_word(b, 20) != 0xd61f0200 || hp_word(b, 24) != 0x20001000 { return Err("veneer") }
+    if hp_word(b, 4) != 0xb0080010 || hp_word(b, 8) != 0x91001210 { return Err("page references") }
+    if hp_word(b, l.data) != 0x20000ffc { return Err("Abs64") }
+    return Ok(void)
+}
+
+@test("permanent ARM64 stub and external slab pointer")
+fn test_stub() -> Result[void, String] {
+    let u = ObjUnit.create() catch e { return Err(e.message()) }
+    defer u.destroy()
+    let id = u.intern_sym("remote")
+    emit_stub(u, id, 32760) catch e { return Err(e.message()) }
+    if u.text.len() != 12 || hp_word(u.text, 0) != 0x90000010 ||
+        hp_word(u.text, 4) != 0xf9400210 || hp_word(u.text, 8) != 0xd61f0200 ||
+        u.text_relocs.index_get(1).addend != 32760 { return Err("stub") }
+    hp_store(u.text, 4, 0x91000210, 4) catch e { return Err(e.message()) }
+    indirect_externals(u) catch e { return Err(e.message()) }
+    let addresses = DomainMap[String, i64].new()
+    defer addresses.drop()
+    let _ = addresses.insert("remote", 0x800000000)
+    let b = relocate_slab(u, 16384, 0x10000000, addresses) catch e { return Err(e.message()) }
+    defer b.drop()
+    if hp_word(b, 4) != 0xf9400210 || hp_word(b, 16384) != 32760 || hp_word(b, 16388) != 8 {
+        return Err("external pointer")
+    }
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    test_diff() catch e { println(e); return 1 }
+    test_batch() catch e { println(e); return 1 }
+    test_stub() catch e { println(e); return 1 }
+    test_slab() catch e { println(e); return 1 }
+    println("PASS M29 hotpatch")
+    return 0
+}
+
+fn fixture(edit: String) -> Result[HotSnapshot, String] {
+    let p = CbpirInternPool.create()?
+    defer p.destroy()
+    let tid = p.intern_type("int", CbpirType { kind: CBPIR_TY_I64, flags: 0, tag_bits: 0, align: 8,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE, first: 0, second: 0, extra_start: 0, extra_len: 0 })?
+    let st = p.intern_type("struct", CbpirType { kind: CBPIR_TY_STRUCT, flags: 0, tag_bits: 0,
+        align: if edit == "struct" { 16 } else { 8 }, name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: 0, second: 0, extra_start: 0, extra_len: 0 })?
+    let length = p.intern_const_scalar(if edit == "array" { 4 } else { 3 }, CBPIR_CONST_INT, tid)?
+    let _ = p.intern_type("array", CbpirType { kind: CBPIR_TY_ARRAY, flags: 0, tag_bits: 0,
+        align: 8, name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: tid, second: length, extra_start: 0, extra_len: 0 })?
+    let arg = p.push_extra(if edit == "closure" { st } else { tid })?
+    let _ = p.intern_type("closure", CbpirType { kind: CBPIR_TY_CLOSURE, flags: 0, tag_bits: 0,
+        align: 8, name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: tid, second: CBPIR_NONE, extra_start: arg, extra_len: 1 })?
+    let table = p.push_extra(if edit == "vtable" { 1 } else { 0 })?
+    p.globals.push(CbpirGlobal { kind: CBPIR_GLOBAL_VTABLE, flags: 0, pad: 0, name_sym: p.intern_sym("vt")?,
+        target_sym: CBPIR_NONE, type_id: st, extra_start: table, extra_len: 1, context_id: 0 })
+    p.globals.push(CbpirGlobal { kind: CBPIR_GLOBAL_CTX_SLOT, flags: 0, pad: 0, name_sym: p.intern_sym("ctx")?,
+        target_sym: CBPIR_NONE, type_id: tid, extra_start: 0, extra_len: 0, context_id: if edit == "global" { 1 } else { 0 } })
+    let count: i64 = if edit == "new" || edit == "helper_call" { 4 } else { 3 }
+    for i in 0..count {
+        let id = builtin.lossy_to[u32](i)
+        let name = p.intern_sym(if i == 0 { "helper" } else if i == 1 { "async_caller" }
+            else if i == 2 { "unused$m$int" } else { "private" })?
+        p.funcs.push(CbpirFuncDecl { name_sym: name, link_sym: name, export_sym: CBPIR_NONE,
+            ret_type: if edit == "sig" && i == 0 { st } else { tid }, params_start: 0, params_len: 0,
+            decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: if i == 1 { CBPIR_FN_MAY_SUSPEND } else if i == 2 { CBPIR_FN_WEAK_ODR } else { 0 },
+            pod_index: id, effect_mask: 0 })
+        let value: u32 = if edit == "ids" { 47 } else { 0 }
+        let call = i == 1 || (i == 0 && (edit == "pruned" || edit == "helper_call"))
+        let literal = p.intern_const_scalar(if edit == "body" && i == 0 { 9 } else { 1 }, CBPIR_CONST_INT, tid)?
+        p.insts.push(CbpirInst { opcode: if call { CBPIR_OP_CALL } else { CBPIR_OP_CONST },
+            flags: 0, result_id: value, type_id: tid, op0: if call { 0 } else { literal }, op1: 0,
+            op2: if i == 0 && edit == "helper_call" { 3 } else if i == 0 && call { 2 } else { 0 }, span_id: if edit == "ids" { 8 } else { CBPIR_NONE }, scope_id: CBPIR_NONE })
+        p.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: if edit == "async" && i == 1 { 1 } else { 0 },
+            result_id: CBPIR_NONE, type_id: tid, op0: value, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        let start = p.push_extra(0)?
+        let _ = p.push_extra(1)?
+        p.blocks.push(CbpirBlock { insts_start: start, insts_len: 2, tail_inst: CBPIR_NONE,
+            cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+        p.pods.push(CbpirPod { fn_id: id, blocks_start: id, blocks_len: 1, insts_start: id * 2, insts_len: 2,
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0 })
+    }
+    let blob = p.serialize(0, CBPIR_NONE, 1, false)?
+    defer blob.drop()
+    return hotpatch_snapshot(blob)
+}
+
+@test("post-split CBPIR classification")
+fn test_diff() -> Result[void, String] {
+    let base = fixture("")?
+    defer base.drop()
+    let slots = DomainMap[String, u32].new()
+    defer slots.drop()
+    hotpatch_add_slots(slots, base)
+    let with_helper = fixture("helper_call")?
+    defer with_helper.drop()
+    let changed_ids = DomainVec[u32].new()
+    defer changed_ids.drop()
+    changed_ids.push(3)
+    hotpatch_expand_helpers(with_helper, slots, changed_ids)?
+    if changed_ids.len() != 2 || changed_ids.index_get(1) != 0 { return Err("missing helper caller") }
+    for edit in ["body", "ids", "struct", "array", "closure", "sig", "global", "vtable", "async", "pruned", "new"] {
+        let changed = fixture(edit)?
+        defer changed.drop()
+        match hotpatch_diff(base, changed) {
+            HotDecision.NO_OP => { if edit != "ids" { return Err("missed " + edit) } },
+            HotDecision.HOT_PATCH(ids) => {
+                defer ids.drop()
+                if ids.len() != 1 || (edit != "body" && edit != "new") ||
+                    ids.index_get(0) != (if edit == "new" { 3 } else { 0 }) { return Err("unexpected patch " + edit) }
+            },
+            HotDecision.MUST_RESTART(reason) => {
+                if edit == "ids" || edit == "body" || edit == "new" ||
+                    (edit == "async" && reason != "async fn modified") ||
+                    (edit == "pruned" && reason != "newly referenced unlinked symbol") { return Err(edit + " " + reason) }
+            },
+        }
+    }
+    return Ok(void)
+}
+
+@test("KHP2 atomically submits two slots and reads the committed epoch")
+fn test_batch() -> Result[void, String] {
+    let updates = DomainVec[HpUpdate].new()
+    defer updates.drop()
+    updates.push(HpUpdate { slot: 4095, offset: 0 })
+    updates.push(HpUpdate { slot: 4096, offset: 12 })
+    let image = DomainBytes.try_with_capacity(32768) catch { return Err("oom") }
+    defer image.drop()
+    for i in 0..32768 { image.push_byte(0) catch { return Err("oom") } }
+    let b = hp_commit_body(17, 4, 0x100000000, 16384, updates, image)?
+    defer b.drop()
+    if b.len() != 32872 || hp_word(b, 0) != 17 || hp_word(b, 8) != 4 || hp_word(b, 12) != 2 ||
+        hp_word(b, 16) != 2 || hp_word(b, 40) != 3 || hp_word(b, 48) != 16384 || hp_word(b, 64) != 1 ||
+        hp_word(b, 72) != 4095 || hp_word(b, 88) != 4096 || hp_word(b, 96) != 12 || hp_word(b, 100) != 1 {
+        return Err("batch layout")
+    }
+    let r = hp_exchange(OP_COMMIT_BATCH, b, 0, |bytes: DomainBytes, writing: bool| {
+        if writing {
+            if bytes.len() == 12 { return hp_word(bytes, 0) == 0x3250484b && hp_word(bytes, 4) == 9 && hp_word(bytes, 8) == 32872 }
+            return bytes.len() == 32872
+        }
+        for i in 0..16 { bytes.set(i, if i == 8 { 21 } else { 0 }) catch { return false } }
+        return true
+    })?
+    r.payload.drop()
+    if r.epoch != 21 { return Err("epoch") }
+    return Ok(void)
+}

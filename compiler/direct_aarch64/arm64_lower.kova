@@ -23,6 +23,7 @@ import stage1.direct_aarch64.arm64_lower_body.{eval_val, lower_inst, lower_struc
 import stage1.direct_aarch64.arm64_lower_ops.{
     CleanupEntry, EvalVal, FnLowerCtx, LocalSlot, LoopLabels, PhiIncoming,
 }
+import stage1.direct_aarch64.arm64_hotpatch.{indirect_externals}
 import stage1.direct_aarch64.arm64_obj.{serialize_arm64_object}
 import stage1.direct_aarch64.arm64_regalloc.{Operand, RegAlloc}
 import stage1.pir.cbpir_format.{
@@ -80,7 +81,29 @@ fn resolve_lines(unit: ObjUnit) {
 
 pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
                                 opts: DirectLowerOptions) -> Result[DomainBytes, DirectError] {
-    let cur = try CbpirCursor.open_raw(blob_addr, blob_len)
+    return arm64_object_bytes(blob_addr, blob_len, opts, false)
+}
+
+pub fn arm64_object_bytes(addr: i64, len: i64, opts: DirectLowerOptions, hot_reload: bool) -> Result[DomainBytes, DirectError] {
+    let unit = ObjUnit.create()?
+    defer unit.destroy()
+    lower_unit(unit, addr, len, opts, hot_reload, false)?
+    resolve_lines(unit)
+    return serialize_arm64_object(opts.target, unit, opts.source_name)
+}
+
+pub fn emit_patch_impl_only(addr: i64, len: i64, shard_fns: DomainVec[u32]) -> Result[ObjUnit, DirectError] {
+    let unit = ObjUnit.create()?
+    let opts = DirectLowerOptions { target: DirectTarget.MacOsArm64, source_name: "patch", emit_entry: false,
+        export_only: false, shard_fns: Some(shard_fns) }
+    lower_unit(unit, addr, len, opts, true, true) catch e { unit.destroy(); return Err(e) }
+    indirect_externals(unit) catch e { unit.destroy(); return Err(e) }
+    return Ok(unit)
+}
+
+fn lower_unit(unit: ObjUnit, blob_addr: i64, blob_len: i64, opts: DirectLowerOptions,
+              hot_reload: bool, patch: bool) -> Result[void, DirectError] {
+    let cur = CbpirCursor.open_raw(blob_addr, blob_len)?
     if (cur.module_flags & CBPIR_MOD_HAS_TLS) != 0 {
         return Err(DirectError.Fallback("module contains thread-local storage"))
     }
@@ -91,8 +114,6 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
         }
     }
 
-    let mut unit = try ObjUnit.create()
-    defer unit.destroy()
 
     let fn_sym_ids = DomainVec[u32].try_with_capacity(cur.func_count) catch {
         return Err(DirectError.Encode("oom fn_sym_ids"))
@@ -103,8 +124,8 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
     }
     defer vtable_sym_ids.drop()
 
-    let eff_shard = try direct_expand_coro_shard(cur, opts.shard_fns)
-    defer { if let Some(sv) = eff_shard { sv.drop() } }
+    let eff_shard = if patch { opts.shard_fns } else { direct_expand_coro_shard(cur, opts.shard_fns)? }
+    defer { if !patch { if let Some(sv) = eff_shard { sv.drop() } } }
 
     let mut has_raw_main_fn = false
     for fi in 0..cur.func_count {
@@ -142,7 +163,7 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
     for gi in 0..cur.global_count {
         let g = try cur.global_row(gi)
         if g.kind == CBPIR_GLOBAL_VTABLE {
-            if define_tables {
+            if define_tables && !patch {
                 vtable_sym_ids.push(try emit_vtable_global(cur, unit, fn_sym_ids, gi, g, is_macos))
             } else {
                 vtable_sym_ids.push(unit.intern_sym(try cur.sym_str(g.name_sym)))
@@ -161,7 +182,7 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
         if (fd.flags & CBPIR_FN_DPS_SRET) != 0 || (fd.flags & CBPIR_FN_COMPACT_RESULT) != 0 {
             return Err(DirectError.Fallback("function uses dps_sret or compact_result ABI"))
         }
-        lower_pod(cur, unit, fn_sym_ids, vtable_sym_ids, is_macos, fn_id, pod, opts.export_only) catch err {
+        lower_pod(cur, unit, fn_sym_ids, vtable_sym_ids, is_macos, fn_id, pod, opts.export_only, hot_reload) catch err {
             if let DirectError.Fallback(reason) = err {
                 return Err(DirectError.Fallback(reason + " in " + (try cur.sym_str(fd.name_sym))))
             }
@@ -190,8 +211,7 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
         }
     }
 
-    resolve_lines(unit)
-    return serialize_arm64_object(opts.target, unit, opts.source_name)
+    return Ok(void)
 }
 
 // All three emitters establish x29 with stp x29,x30,[sp,#-16]!; mov x29,sp.
@@ -351,7 +371,7 @@ fn emit_vtable_global(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32
 // ---------------------------------------------------------------------------
 fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
              vtable_sym_ids: DomainVec[u32], is_macos: bool,
-             fn_id: i64, pod: CbpirPod, export_only: bool) -> Result[void, DirectError] {
+             fn_id: i64, pod: CbpirPod, export_only: bool, hot_reload: bool) -> Result[void, DirectError] {
     let fd = try cur.func_row(fn_id)
     let mut link = try cur.sym_str(fd.link_sym)
     if link == "" { link = try cur.sym_str(fd.name_sym) }
@@ -546,9 +566,9 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
             }
         }
         let name = try cur.sym_str(fd.export_sym)
-        if name != "" { let _ = unit.define_func(name, true, fn_off, fctx.code.buf.len()) }
+        if !hot_reload && name != "" { let _ = unit.define_func(name, true, fn_off, fctx.code.buf.len()) }
     }
-    let sid = unit.define_func(link, !export_only, fn_off, fctx.code.buf.len())
+    let sid = unit.define_func(if hot_reload { link + "$impl" } else { link }, !export_only, fn_off, fctx.code.buf.len())
     record_frame(unit, sid, fn_off, fctx.ra.aligned_frame_size())
     if (fd.flags & CBPIR_FN_WEAK_ODR) != 0 { unit.mark_weak(sid, true) }
     return Ok(void)
