@@ -117,7 +117,7 @@ macOS 27.0.1（Build 26A434）arm64，Apple M2 Max，12 个逻辑 CPU，栈上�
 
 ```sh
 ulimit -Ss 32768
-export KEEL_BACKEND_RSP=/Users/jihuayu/code/keel-wt-m14-perf/build/keel_backend_libs.rsp
+export KEEL_BACKEND_RSP=$PWD/build/keel_backend_libs.rsp
 
 python3 scripts/bench_m13_compare.py build/m14-bench/run --m12 build-baseline/kova-m13 --m13 build/kova-stage3 --rounds 10 --versions m12,m13,rust
 python3 scripts/bench_m13_compare.py build/m14-bench/trace --m12 build-baseline/kova-m13 --m13 build/kova-stage3 --cases C --profiles release --trace --versions m12,m13,m13j1,rust,mod --rounds 5

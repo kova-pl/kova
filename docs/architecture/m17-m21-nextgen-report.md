@@ -16,7 +16,7 @@
 
 ### 测试口径
 
-- **平台与工具链**：macOS 27.0.1（arm64，12 逻辑 CPU）；M16 基线 `/Users/jihuayu/code/keel-wt-m16-lang/build/kova-stage3`（SHA-256 `0401620b...`）；Final M21 `/Users/jihuayu/code/keel-wt-m20-cutover/build/kova-stage3`（SHA-256 `e7fc5275...`）；Rust 使用 `rustc 1.96.1` / `cargo 1.96.1`（LLVM 22.1.2）。
+- **平台与工具链**：macOS 27.0.1（arm64，12 逻辑 CPU）；M16 基线 `../keel-wt-m16-lang/build/kova-stage3`（SHA-256 `0401620b...`）；Final M21 `../keel-wt-m20-cutover/build/kova-stage3`（SHA-256 `e7fc5275...`）；Rust 使用 `rustc 1.96.1` / `cargo 1.96.1`（LLVM 22.1.2）。
 - **工作负载**：`A` 工程（4 个库、每库 50 个普通函数）与 `C` 工程（12 个库、每库 32 种具体类型实现同库 trait，共 384 种实例），均含可执行入口、无第三方依赖。
 - **测量方法**：`scripts/bench_m13_compare.py`（`ulimit -Ss 32768`），预热 1 轮后交替轮换工具链顺序正式测 10 轮，每组独立项目与缓存目录，依次测**首编（first）**、**无修改（noop）**、**私有修改（private）**，取 10 轮中位数；`peak_MiB` 为 macOS 2 ms 采样进程树 RSS。
 
@@ -70,7 +70,7 @@
 ## 4. 自举固定点、架构审计与全量回归验证
 
 1. **8 MiB 默认栈（`ulimit -Ss 8176`）Stage-2 == Stage-3 字节级全同自举**：
-   - 使用 `/Users/jihuayu/code/keel-wt-m18-c/build/kova-stage3` 作为 bootstrap 种子执行 `./scripts/verify_bootstrap.sh build`：
+   - 使用 `../keel-wt-m18-c/build/kova-stage3` 作为 bootstrap 种子执行 `./scripts/verify_bootstrap.sh build`：
    - `stage2.kir` == `stage3.kir`：`cacf391623cb18d71b1b1e104ced8f0d9aac9602923be8b13e14e5f661992c8e`
    - `stage2.a` == `stage3.a`：`c66c5c41e174046872cbc19b91acadae819753d2b32856e42c8acceadc14ec5e`
    - `kova-stage2` == `kova-stage3`：`e7fc52759c04cf40d8c3ae1132f82c36e2492d819166b90e20f5cc33a68a7bb3`
@@ -81,7 +81,7 @@
    - **C++ LLVM Bridge ABI（1/1 PASS）**：`kova_llvm_bridge_abi_tests`（含 `test_pir_opt_attributes`）。
    - **M19–M21 `.kova` 一致性与零泄漏套件（42/42 PASS）**：`kova_syntax_arena_test`（6/6）、`kova_hir_check_test`（10/10）、`hir_to_cbpir_test`（9/9）、`kova_query_dag_test`（8/8）、`lsp_query_engine_test`（5/5）、`std_sysroot_test`（4/4）。
    - **M16–M21 CLI / Daemon / Dev / CAS / 加固 `pytest` 套件（115 passed, 42 subtests passed）**：覆盖 `test_kova_thin_client.py`、`test_kova_daemon.py`、`test_kova_dev.py`、`test_m21_crossplat_parity.py`、`test_m16_closures.py`、`test_m16_effects.py`、`test_m16_field_projection.py`、`test_v051_incremental.py`、`test_atomic_cas_and_lru_gc.py`、`test_m17_hardening.py`、`test_m17_parallel_llvm_lower.py`、`test_m17_perf_cache.py`。
-   - **真实世界 `keel-ui` U9–U16 验证（3/3 PASS）**：在 `/Users/jihuayu/code/keel-ui-wt-u9-16` 中使用新 `build/kova-stage3 run`（默认 ORC JITLink）编译并运行 `test_dogfood_u16_workspace.kova`、`test_incremental_e2e_chain.kova`（`e2e_composed savings=891/1000`、`e2e_list savings=688/1000`）、`test_reactive_telemetry_diagnostics.kova`，全部退出码 0 并打印 `PASS`。
+   - **真实世界 `keel-ui` U9–U16 验证（3/3 PASS）**：在 `../keel-ui-wt-u9-16` 中使用新 `build/kova-stage3 run`（默认 ORC JITLink）编译并运行 `test_dogfood_u16_workspace.kova`、`test_incremental_e2e_chain.kova`（`e2e_composed savings=891/1000`、`e2e_list savings=688/1000`）、`test_reactive_telemetry_diagnostics.kova`，全部退出码 0 并打印 `PASS`。
 
 ## 5. 诚实的剩余路线图（Remaining Roadmap）
 

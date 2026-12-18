@@ -10,7 +10,7 @@ M15 合入的主要优化轨道：
 
 ## 测试口径
 
-macOS 27.0.1（arm64），12 个逻辑 CPU，栈上限 `ulimit -Ss 32768`，`KEEL_BACKEND_RSP=/Users/jihuayu/code/keel-wt-m15-perf/build/keel_backend_libs.rsp`。Kova 使用 Release 自举 Stage‑3（`build-baseline/kova-m14` 与 `build/kova-stage3`）；Rust 使用 Cargo 与 `rustc 1.96.1`。Debug 指 Kova `--opt=0` 与 Cargo dev，Release 指各自的 `--release`（含链接）。
+macOS 27.0.1（arm64），12 个逻辑 CPU，栈上限 `ulimit -Ss 32768`，`KEEL_BACKEND_RSP=$PWD/build/keel_backend_libs.rsp`。Kova 使用 Release 自举 Stage‑3（`build-baseline/kova-m14` 与 `build/kova-stage3`）；Rust 使用 Cargo 与 `rustc 1.96.1`。Debug 指 Kova `--opt=0` 与 Cargo dev，Release 指各自的 `--release`（含链接）。
 
 - A 工程包含 4 个库、每库 50 个普通函数；C 工程包含 12 个库、每库 32 种具体类型实现同一库内的 trait（共 384 种实例），均带入口程序，无第三方依赖。
 - 每轮预热 1 次后正式测量 10 轮（轮换工具链顺序），每组使用全新项目与缓存目录，依次测**首编**、**无修改**、**私有修改**（改最后一个库中私有函数的常数），并在计时外运行可执行文件校验输出。另跑 5 轮带 `--trace`（`KOVA_PIR_TIMINGS=1`）的分阶段对照，以及 5 轮**冷缓存**（每次运行独立临时 `KEEL_GLOBAL_CACHE_DIR` 与 `KEEL_LOCAL_CACHE_DIR`）`build/kova-stage3 run` 的 `KEEL_JIT_RUN=1` vs `0` 对照。
@@ -37,7 +37,7 @@ macOS 27.0.1（arm64），12 个逻辑 CPU，栈上限 `ulimit -Ss 32768`，`KEE
 
 ### M13 → M14 → M15 跨里程碑演进（相对同场 Rust 倍率与耗时）
 
-注：M13 与 M14 历史列引自 [`m14-perf-report.md`](file:///Users/jihuayu/code/keel-wt-m15-perf/docs/architecture/m14-perf-report.md)（当时测得基线绝对耗时较高，括号内为各自对同场 Rust 的倍率）；M14 复测与 M15 为本次同场 10 轮实测结果。
+注：M13 与 M14 历史列引自 [`m14-perf-report.md`](m14-perf-report.md)（当时测得基线绝对耗时较高，括号内为各自对同场 Rust 的倍率）；M14 复测与 M15 为本次同场 10 轮实测结果。
 
 | 工程 | 构建 | M13 历史 (ms / vs Rust) | M14 历史 (ms / vs Rust) | M14 本次复测 (ms / vs Rust) | M15 本次实测 (ms / vs Rust) |
 |---|---|---:|---:|---:|---:|
@@ -136,7 +136,7 @@ macOS 27.0.1（arm64），12 个逻辑 CPU，栈上限 `ulimit -Ss 32768`，`KEE
 
 ```sh
 ulimit -Ss 32768
-export KEEL_BACKEND_RSP=/Users/jihuayu/code/keel-wt-m15-perf/build/keel_backend_libs.rsp
+export KEEL_BACKEND_RSP=$PWD/build/keel_backend_libs.rsp
 
 python3 scripts/bench_m13_compare.py build/m15-bench/run --m12 build-baseline/kova-m14 --m13 build/kova-stage3 --rounds 10 --versions m12,m13,rust
 python3 scripts/bench_m13_compare.py build/m15-bench/trace-rel --m12 build-baseline/kova-m14 --m13 build/kova-stage3 --cases C --profiles release --trace --versions m12,m13,rust,mod --rounds 5
