@@ -441,23 +441,55 @@ impl BigUint {
 
     pub fn from_hex(text: String) -> Result[BigUint, BigIntErr] {
         let start = if text.len() > 0 && text[0] == 43 { 1 } else { 0 }
-        return parse_magnitude(text, skip_hex_prefix(text, start), 16)
+        return parse_hex_magnitude(text, skip_hex_prefix(text, start))
     }
 
     pub fn to_str(self) -> String { return self.format_radix(10, false) }
 
-    pub fn to_hex(self) -> String { return self.format_radix(16, false) }
+    pub fn to_hex(self) -> String { return self.format_hex(false) }
+
+    fn format_hex(self, negative: bool) -> String {
+        if self.is_zero() { return "0" }
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        if negative { unsafe { keel_buf_push_byte(buffer, 45) } }
+
+        let mut i = self.count - 1
+        let high = self.word(i)
+        let mut started = false
+        let mut nibble_idx: u32 = 8
+        while nibble_idx > 0 {
+            nibble_idx -= 1
+            let nibble = (high >> (nibble_idx * 4)) & 0xf
+            if started || nibble != 0 {
+                started = true
+                unsafe { keel_buf_push_byte(buffer, hex_nibble_byte(nibble)) }
+            }
+        }
+
+        while i > 0 {
+            i -= 1
+            let word = self.word(i)
+            let mut k: u32 = 8
+            while k > 0 {
+                k -= 1
+                let nibble = (word >> (k * 4)) & 0xf
+                unsafe { keel_buf_push_byte(buffer, hex_nibble_byte(nibble)) }
+            }
+        }
+        return unsafe { keel_buf_as_str(buffer) } + ""
+    }
 
     fn format_radix(self, radix: u64, negative: bool) -> String {
         if self.is_zero() { return "0" }
         let mut remaining = self.clone()
+        defer { remaining.release() }
         let mut digits = Vec[u8].with_capacity(self.bit_len() / (if radix == 16 { 4 } else { 3 }) + 1)
         defer { digits.drop() }
         while !remaining.is_zero() {
             let digit = remaining.div_small(radix)
             digits.push(builtin.truncate[u8](if digit < 10 { 48 + digit } else { 87 + digit }))
         }
-        remaining.release()
         let buffer = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buffer) } }
         if negative { unsafe { keel_buf_push_byte(buffer, 45) } }
@@ -513,6 +545,53 @@ fn skip_hex_prefix(text: String, start: i64) -> i64 {
         return start + 2
     }
     return start
+}
+
+fn hex_nibble_byte(nibble: u32) -> i64 {
+    return builtin.to[i64](if nibble < 10 { 48 + nibble } else { 87 + nibble })
+}
+
+fn hex_digit_value(ch: u8) -> u32 {
+    if ch >= 48 && ch <= 57 { return builtin.to[u32](ch - 48) }
+    if ch >= 97 && ch <= 102 { return builtin.to[u32](ch - 87) }
+    if ch >= 65 && ch <= 70 { return builtin.to[u32](ch - 55) }
+    return 16
+}
+
+fn parse_hex_magnitude(text: String, start: i64) -> Result[BigUint, BigIntErr] {
+    let end = text.len()
+    if start >= end { return Err(BigIntErr.InvalidSyntax) }
+    let mut first_nonzero = end
+    let mut i = start
+    while i < end {
+        let digit = hex_digit_value(text[i])
+        if digit >= 16 { return Err(BigIntErr.InvalidSyntax) }
+        if first_nonzero == end && digit != 0 {
+            first_nonzero = i
+        }
+        i += 1
+    }
+    if first_nonzero == end { return Ok(BigUint.zero()) }
+
+    let digit_count = end - first_nonzero
+    let limb_count = (digit_count - 1) / 8 + 1
+    let mut result = BigUint.try_with_len(limb_count)?
+
+    let mut limb_index = 0
+    let mut cursor = end
+    while cursor > first_nonzero {
+        let chunk_start = if cursor - first_nonzero >= 8 { cursor - 8 } else { first_nonzero }
+        let mut word: u32 = 0
+        let mut pos = chunk_start
+        while pos < cursor {
+            word = (word << 4) | hex_digit_value(text[pos])
+            pos += 1
+        }
+        result.put(limb_index, word)
+        limb_index += 1
+        cursor = chunk_start
+    }
+    return Ok(result.normalize())
 }
 
 fn parse_magnitude(text: String, start: i64, radix: u64) -> Result[BigUint, BigIntErr] {
@@ -577,12 +656,12 @@ impl BigInt {
     pub fn from_hex(text: String) -> Result[BigInt, BigIntErr] {
         let negative = text.len() > 0 && text[0] == 45
         let start = if negative || (text.len() > 0 && text[0] == 43) { 1 } else { 0 }
-        return Ok(signed(parse_magnitude(text, skip_hex_prefix(text, start), 16)?, negative))
+        return Ok(signed(parse_hex_magnitude(text, skip_hex_prefix(text, start))?, negative))
     }
 
     pub fn to_str(self) -> String { return self.magnitude.format_radix(10, self.negative) }
 
-    pub fn to_hex(self) -> String { return self.magnitude.format_radix(16, self.negative) }
+    pub fn to_hex(self) -> String { return self.magnitude.format_hex(self.negative) }
 
     pub fn release(self) -> void { self.magnitude.release() }
 

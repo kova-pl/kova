@@ -1,0 +1,184 @@
+package main
+
+import std.math.bigint.{BigInt, BigIntErr, BigUint}
+import std.text.{repeat}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+fn must_uint(result: Result[BigUint, BigIntErr]) -> BigUint {
+    match result {
+        Ok(value) => { return value },
+        Err(_) => { assert(false); return BigUint.zero() },
+    }
+}
+
+fn must_int(result: Result[BigInt, BigIntErr]) -> BigInt {
+    match result {
+        Ok(value) => { return value },
+        Err(_) => { assert(false); return BigInt.from_i64(0) },
+    }
+}
+
+fn expect_uint_hex(value: BigUint, expected: String) -> void {
+    defer { value.release() }
+    assert(value.to_hex() == expected)
+}
+
+fn expect_int_hex(value: BigInt, expected: String) -> void {
+    defer { value.release() }
+    assert(value.to_hex() == expected)
+}
+
+fn expect_error[T](result: Result[T, BigIntErr], expected: BigIntErr) -> void {
+    match result {
+        Ok(_) => assert(false),
+        Err(error) => assert(error == expected),
+    }
+}
+
+@test("Hex parsing and formatting preserve zero, sign, prefix, and casing rules")
+fn hex_zero_sign_prefix_casing() {
+    expect_uint_hex(must_uint(BigUint.from_hex("0")), "0")
+    expect_uint_hex(must_uint(BigUint.from_hex("000000")), "0")
+    expect_uint_hex(must_uint(BigUint.from_hex("+0x000")), "0")
+    expect_uint_hex(must_uint(BigUint.from_hex("+0XfF")), "ff")
+    expect_uint_hex(must_uint(BigUint.from_hex("0X0000aBcDeF")), "abcdef")
+
+    let neg_zero = must_int(BigInt.from_hex("-0x000"))
+    defer { neg_zero.release() }
+    assert(neg_zero.is_zero() && !neg_zero.is_negative())
+    assert(neg_zero.to_hex() == "0")
+
+    let pos_hex = must_int(BigInt.from_hex("+0XfF"))
+    defer { pos_hex.release() }
+    assert(!pos_hex.is_negative() && pos_hex.to_hex() == "ff")
+
+    let neg_hex = must_int(BigInt.from_hex("-0xABCDEF"))
+    defer { neg_hex.release() }
+    assert(neg_hex.is_negative() && neg_hex.to_hex() == "-abcdef")
+
+    expect_int_hex(must_int(BigInt.from_hex("0")), "0")
+    expect_int_hex(must_int(BigInt.from_hex("000000")), "0")
+}
+
+@test("Hex parsing rejects empty, incomplete prefix, signed unsigned, and invalid characters")
+fn hex_invalid_syntax() {
+    for text in ["", "+", "0x", "0X", "+0x", "+0X", "-0x", "-0X", "-", "-1", "-0x1", "01g", " 10", "10 ", "1 0", "1é", "0x1é"] {
+        expect_error(BigUint.from_hex(text), BigIntErr.InvalidSyntax)
+    }
+    for text in ["", "+", "-", "0x", "0X", "+0x", "-0x", "-0X", "01g", " 10", "10 ", "1 0", "1é", "-0x1é"] {
+        expect_error(BigInt.from_hex(text), BigIntErr.InvalidSyntax)
+    }
+}
+
+@test("Hex parsing and formatting handle 7, 8, and 9 hex character limb boundaries")
+fn hex_limb_boundaries() {
+    let seven = must_uint(BigUint.from_hex("1234567"))
+    defer { seven.release() }
+    assert(seven.eq(BigUint.from_u64(0x1234567)))
+    assert(seven.to_hex() == "1234567")
+
+    let eight = must_uint(BigUint.from_hex("12345678"))
+    defer { eight.release() }
+    assert(eight.eq(BigUint.from_u64(0x12345678)))
+    assert(eight.to_hex() == "12345678")
+
+    let eight_max = must_uint(BigUint.from_hex("ffffffff"))
+    defer { eight_max.release() }
+    assert(eight_max.eq(BigUint.from_u64(0xffffffff)))
+    assert(eight_max.bit_len() == 32 && eight_max.to_hex() == "ffffffff")
+
+    let nine = must_uint(BigUint.from_hex("123456789"))
+    defer { nine.release() }
+    assert(nine.eq(BigUint.from_u64(0x123456789)))
+    assert(nine.to_hex() == "123456789")
+
+    let nine_min = must_uint(BigUint.from_hex("100000000"))
+    defer { nine_min.release() }
+    assert(nine_min.eq(BigUint.from_u64(0x100000000)))
+    assert(nine_min.bit_len() == 33 && nine_min.to_hex() == "100000000")
+}
+
+@test("Hex parsing respects the 4-limb inline capacity boundary at 31, 32, and 33 hex chars")
+fn hex_inline_capacity_boundaries() {
+    let hex31 = "7ffffffffffffffffffffffffffffff"
+    let hex32 = "ffffffffffffffffffffffffffffffff"
+    let hex33 = "100000000000000000000000000000000"
+
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let v31 = must_uint(BigUint.from_hex(hex31))
+    let v32 = must_uint(BigUint.from_hex(hex32))
+    let after = unsafe { keel_rt_audit_alloc_total() }
+    assert(before == after)
+
+    assert(v31.bit_len() == 123 && v31.to_hex() == hex31)
+    assert(v32.bit_len() == 128 && v32.to_hex() == hex32)
+
+    let v33 = must_uint(BigUint.from_hex(hex33))
+    defer { v33.release() }
+    assert(v33.bit_len() == 129 && v33.to_hex() == hex33)
+
+    let expected33 = v32.add(BigUint.one())
+    defer { expected33.release() }
+    assert(v33.eq(expected33))
+}
+
+@test("Long leading-zero hex inputs skip excess allocation and stay inline when small")
+fn hex_long_leading_zeros() {
+    let zeros = repeat("0", 4096)
+    let small_with_zeros = zeros + "deadbeef01234567"
+    let neg_zeros = "-0x" + zeros
+
+    let before_zero = unsafe { keel_rt_audit_alloc_total() }
+    let z = must_uint(BigUint.from_hex(zeros))
+    let nz = must_int(BigInt.from_hex(neg_zeros))
+    let small = must_uint(BigUint.from_hex(small_with_zeros))
+    let after_zero = unsafe { keel_rt_audit_alloc_total() }
+    assert(before_zero == after_zero)
+
+    assert(z.is_zero() && z.to_hex() == "0")
+    assert(nz.is_zero() && !nz.is_negative() && nz.to_hex() == "0")
+    assert(small.eq(BigUint.from_u64(0xdeadbeef01234567)))
+    assert(small.to_hex() == "deadbeef01234567")
+}
+
+@test("65536-bit all-ones hex round-trips and carries cleanly")
+fn hex_65536_bit_all_ones() {
+    let all_ones = repeat("f", 16384)
+    let value = must_uint(BigUint.from_hex(all_ones))
+    defer { value.release() }
+    assert(value.bit_len() == 65536)
+    assert(value.to_hex() == all_ones)
+
+    let plus_one = value.add(BigUint.one())
+    defer { plus_one.release() }
+    assert(plus_one.bit_len() == 65537)
+    assert(plus_one.to_hex() == "1" + repeat("0", 16384))
+
+    let neg = must_int(BigInt.from_hex("-" + all_ones))
+    defer { neg.release() }
+    assert(neg.is_negative() && neg.to_hex() == "-" + all_ones)
+}
+
+@test("65536-bit mixed-digit hex matches independent expected output")
+fn hex_65536_bit_mixed_digits() {
+    let mixed_input = repeat("9aBcDeF012345678", 1024)
+    let expected = repeat("9abcdef012345678", 1024)
+
+    let value = must_uint(BigUint.from_hex("0X" + mixed_input))
+    defer { value.release() }
+    assert(value.bit_len() == 65536)
+    assert(value.to_hex() == expected)
+
+    let shifted = value.shl(4)
+    defer { shifted.release() }
+    assert(shifted.to_hex() == expected + "0")
+
+    let restored = shifted.shr(4)
+    defer { restored.release() }
+    assert(restored.eq(value))
+
+    let signed_val = must_int(BigInt.from_hex("-0x" + mixed_input))
+    defer { signed_val.release() }
+    assert(signed_val.is_negative() && signed_val.to_hex() == "-" + expected)
+}
