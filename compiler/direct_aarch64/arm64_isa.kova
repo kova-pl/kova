@@ -2,7 +2,8 @@
 
 package stage1.direct_aarch64.arm64_isa
 
-import stage1.direct_aarch64.arm64_ir.{DirectError, a64_i64_u32, a64_u32_i64}
+import stage1.direct_common.direct_obj.{ObjRelocEntry, ObjRelocKind}
+import stage1.direct_common.direct_types.{DirectError, i64_to_u32, u32_to_i64}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64}
@@ -103,25 +104,11 @@ impl Cond {
     }
 }
 
-pub enum RelocKind {
-    Branch26,
-    Page21,
-    PageOff12,
-    Abs64,
-}
-
 pub enum FixupKind {
     Branch26,
     CondBranch19,
     Cbz19,
     Cbnz19,
-}
-
-pub struct RelocEntry {
-    pub offset: i64,
-    pub sym_id: u32,
-    pub kind: RelocKind,
-    pub addend: i64,
 }
 
 pub struct BranchFixup {
@@ -137,7 +124,7 @@ pub struct CodeBuf {
     pub buf: DomainBytes,
     pub labels: DomainVec[Option[i32]],
     pub fixups: DomainVec[BranchFixup],
-    pub relocs: DomainVec[RelocEntry],
+    pub relocs: DomainVec[ObjRelocEntry],
     pub base_offset: i64,
 }
 
@@ -163,7 +150,7 @@ impl CodeBuf {
             labels.drop(); buf.drop()
             return Err(DirectError.Encode("oom fixup table"))
         }
-        let relocs = DomainVec[RelocEntry].try_with_capacity(8) catch {
+        let relocs = DomainVec[ObjRelocEntry].try_with_capacity(8) catch {
             fixups.drop(); labels.drop(); buf.drop()
             return Err(DirectError.Encode("oom reloc table"))
         }
@@ -202,13 +189,13 @@ impl CodeBuf {
     }
 
     pub fn new_label(self) -> u32 {
-        let id = a64_i64_u32(self.labels.len())
+        let id = i64_to_u32(self.labels.len())
         self.labels.push(None)
         return id
     }
 
     pub fn bind_label(self, label_id: u32) {
-        let idx = a64_u32_i64(label_id)
+        let idx = u32_to_i64(label_id)
         let off = builtin.truncate[i32](self.buf.len())
         let mut ls = self.labels
         ls.index_set(idx, Some(off))
@@ -220,22 +207,22 @@ impl CodeBuf {
     pub fn brk(self, imm16: u32) { self.emit_u32(0xd4200000 | ((imm16 & 0xffff) << 5)) }
 
     pub fn stp_pre(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) {
-        let imm7 = a64_i64_u32(byte_off / 8) & 0x7f
+        let imm7 = i64_to_u32(byte_off / 8) & 0x7f
         self.emit_u32(0xa9800000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
     }
 
     pub fn ldp_post(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) {
-        let imm7 = a64_i64_u32(byte_off / 8) & 0x7f
+        let imm7 = i64_to_u32(byte_off / 8) & 0x7f
         self.emit_u32(0xa8c00000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
     }
 
     pub fn stp_signed(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) {
-        let imm7 = a64_i64_u32(byte_off / 8) & 0x7f
+        let imm7 = i64_to_u32(byte_off / 8) & 0x7f
         self.emit_u32(0xa9000000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
     }
 
     pub fn ldp_signed(self, rt1: Reg, rt2: Reg, rn: Reg, byte_off: i64) {
-        let imm7 = a64_i64_u32(byte_off / 8) & 0x7f
+        let imm7 = i64_to_u32(byte_off / 8) & 0x7f
         self.emit_u32(0xa9400000 | (imm7 << 15) | (rt2.code() << 10) | (rn.code() << 5) | rt1.code())
     }
 
@@ -260,8 +247,8 @@ impl CodeBuf {
         if frame_size < 0 || frame_size > 16777200 {
             return Err(DirectError.Fallback("stack frame exceeds 16MiB direct limit"))
         }
-        let lo = a64_i64_u32(frame_size & 0xfff)
-        let hi = a64_i64_u32((frame_size >> 12) & 0xfff)
+        let lo = i64_to_u32(frame_size & 0xfff)
+        let hi = i64_to_u32((frame_size >> 12) & 0xfff)
         if frame_size == 0 {
             self.patch_u32(at, 0xd503201f)
             self.patch_u32(at + 4, 0xd503201f)
@@ -316,7 +303,7 @@ impl CodeBuf {
             for hw in 0..4 {
                 let chunk = (bits >> builtin.bitcast[u64](hw * 16)) & 0xffff
                 if chunk != 0xffff {
-                    let hwu = a64_i64_u32(hw)
+                    let hwu = i64_to_u32(hw)
                     if first {
                         self.movn(rd, builtin.truncate[u32]((inv >> builtin.bitcast[u64](hw * 16)) & 0xffff), hwu, true)
                         first = false
@@ -332,7 +319,7 @@ impl CodeBuf {
         for hw in 0..4 {
             let chunk = (bits >> builtin.bitcast[u64](hw * 16)) & 0xffff
             if chunk != 0 {
-                let hwu = a64_i64_u32(hw)
+                let hwu = i64_to_u32(hw)
                 if first {
                     self.movz(rd, builtin.truncate[u32](chunk), hwu, true)
                     first = false
@@ -348,6 +335,22 @@ impl CodeBuf {
         self.emit_u32(sf_bit(is64) | 0x0b000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
     }
 
+    pub fn adds_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
+        self.emit_u32(sf_bit(is64) | 0x2b000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
+    }
+
+    pub fn adds_imm(self, rd: Reg, rn: Reg, imm12: u32, is64: bool) {
+        self.emit_u32(sf_bit(is64) | 0x31000000 | ((imm12 & 0xfff) << 10) | (rn.code() << 5) | rd.code())
+    }
+
+    pub fn adc_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
+        self.emit_u32(sf_bit(is64) | 0x1a000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
+    }
+
+    pub fn adcs_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
+        self.emit_u32(sf_bit(is64) | 0x3a000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
+    }
+
     pub fn add_ext_sp(self, rd: Reg, rn: Reg, rm: Reg) {
         // Extended-register ADD (UXTX) — treats Rd/Rn=31 as SP!
         self.emit_u32(0x8b206000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
@@ -357,12 +360,36 @@ impl CodeBuf {
         self.emit_u32(sf_bit(is64) | 0x4b000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
     }
 
+    pub fn subs_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
+        self.emit_u32(sf_bit(is64) | 0x6b000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
+    }
+
+    pub fn sbc_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
+        self.emit_u32(sf_bit(is64) | 0x5a000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
+    }
+
+    pub fn sbcs_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
+        self.emit_u32(sf_bit(is64) | 0x7a000000 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
+    }
+
     pub fn neg_reg(self, rd: Reg, rm: Reg, is64: bool) {
         self.sub_reg(rd, XZR, rm, is64)
     }
 
     pub fn mul_reg(self, rd: Reg, rn: Reg, rm: Reg, is64: bool) {
         self.emit_u32(sf_bit(is64) | 0x1b007c00 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
+    }
+
+    pub fn madd_reg(self, rd: Reg, rn: Reg, rm: Reg, ra: Reg, is64: bool) {
+        self.emit_u32(sf_bit(is64) | 0x1b000000 | (rm.code() << 16) | (ra.code() << 10) | (rn.code() << 5) | rd.code())
+    }
+
+    pub fn umulh_reg(self, rd: Reg, rn: Reg, rm: Reg) {
+        self.emit_u32(0x9bc07c00 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
+    }
+
+    pub fn smulh_reg(self, rd: Reg, rn: Reg, rm: Reg) {
+        self.emit_u32(0x9b407c00 | (rm.code() << 16) | (rn.code() << 5) | rd.code())
     }
 
     pub fn msub_reg(self, rd: Reg, rn: Reg, rm: Reg, ra: Reg, is64: bool) {
@@ -395,6 +422,14 @@ impl CodeBuf {
 
     pub fn and_imm1(self, rd: Reg, rn: Reg) {
         self.emit_u32(0x92400000 | (rn.code() << 5) | rd.code())
+    }
+
+    pub fn and_imm_7f(self, rd: Reg, rn: Reg) {
+        self.emit_u32(0x92401800 | (rn.code() << 5) | rd.code())
+    }
+
+    pub fn tst_imm_64(self, rn: Reg) {
+        self.emit_u32(0xf27a001f | (rn.code() << 5))
     }
 
     pub fn eor_imm1(self, rd: Reg, rn: Reg) {
@@ -469,6 +504,10 @@ impl CodeBuf {
         self.emit_u32(sf_bit(is64) | 0x3100001f | ((imm12 & 0xfff) << 10) | (rn.code() << 5))
     }
 
+    pub fn ccmp_reg(self, rn: Reg, rm: Reg, nzcv: u32, cond: Cond, is64: bool) {
+        self.emit_u32(sf_bit(is64) | 0x7a400000 | (rm.code() << 16) | (cond.code() << 12) | (rn.code() << 5) | (nzcv & 0xf))
+    }
+
     pub fn csel(self, rd: Reg, rn: Reg, rm: Reg, cond: Cond, is64: bool) {
         self.emit_u32(sf_bit(is64) | 0x1a800000 | (rm.code() << 16) | (cond.code() << 12) | (rn.code() << 5) | rd.code())
     }
@@ -481,7 +520,7 @@ impl CodeBuf {
     // --- Memory Loads / Stores (unsigned scaled immediate & arbitrary-offset helpers) ---
     pub fn ldr_uoff(self, rt: Reg, rn: Reg, byte_off: i64, width: i64, is_signed: bool) {
         if byte_off >= 0 && (byte_off % width) == 0 && (byte_off / width) < 4096 {
-            let imm12 = a64_i64_u32(byte_off / width) << 10
+            let imm12 = i64_to_u32(byte_off / width) << 10
             let op: u32 = if width == 8 { 0xf9400000 }
                 else if width == 4 { if is_signed { 0xb9800000 } else { 0xb9400000 } }
                 else if width == 2 { if is_signed { 0x79800000 } else { 0x79400000 } }
@@ -489,14 +528,15 @@ impl CodeBuf {
             self.emit_u32(op | imm12 | (rn.code() << 5) | rt.code())
             return
         }
-        // Fallback for large or unaligned offset using X16 scratch.
-        self.compute_addr(X16, rn, byte_off)
-        self.ldr_uoff(rt, X16, 0, width, is_signed)
+        // Keep the other scratch register live (e.g. a pending store address).
+        let addr = if rt.eq(XZR) { X16 } else { rt }
+        self.compute_addr(addr, rn, byte_off)
+        self.ldr_uoff(rt, addr, 0, width, is_signed)
     }
 
     pub fn str_uoff(self, rt: Reg, rn: Reg, byte_off: i64, width: i64) {
         if byte_off >= 0 && (byte_off % width) == 0 && (byte_off / width) < 4096 {
-            let imm12 = a64_i64_u32(byte_off / width) << 10
+            let imm12 = i64_to_u32(byte_off / width) << 10
             let op: u32 = if width == 8 { 0xf9000000 }
                 else if width == 4 { 0xb9000000 }
                 else if width == 2 { 0x79000000 }
@@ -504,14 +544,15 @@ impl CodeBuf {
             self.emit_u32(op | imm12 | (rn.code() << 5) | rt.code())
             return
         }
-        self.compute_addr(X16, rn, byte_off)
-        self.str_uoff(rt, X16, 0, width)
+        let addr = if rt.eq(X16) { X17 } else { X16 }
+        self.compute_addr(addr, rn, byte_off)
+        self.str_uoff(rt, addr, 0, width)
     }
 
     pub fn ldr_fp_uoff(self, vt: FReg, rn: Reg, byte_off: i64, is64: bool) {
         let width: i64 = if is64 { 8 } else { 4 }
         if byte_off >= 0 && (byte_off % width) == 0 && (byte_off / width) < 4096 {
-            let imm12 = a64_i64_u32(byte_off / width) << 10
+            let imm12 = i64_to_u32(byte_off / width) << 10
             let op: u32 = if is64 { 0xfd400000 } else { 0xbd400000 }
             self.emit_u32(op | imm12 | (rn.code() << 5) | vt.code())
             return
@@ -523,7 +564,7 @@ impl CodeBuf {
     pub fn str_fp_uoff(self, vt: FReg, rn: Reg, byte_off: i64, is64: bool) {
         let width: i64 = if is64 { 8 } else { 4 }
         if byte_off >= 0 && (byte_off % width) == 0 && (byte_off / width) < 4096 {
-            let imm12 = a64_i64_u32(byte_off / width) << 10
+            let imm12 = i64_to_u32(byte_off / width) << 10
             let op: u32 = if is64 { 0xfd000000 } else { 0xbd000000 }
             self.emit_u32(op | imm12 | (rn.code() << 5) | vt.code())
             return
@@ -539,14 +580,14 @@ impl CodeBuf {
             return
         }
         if byte_off > 0 && byte_off <= 4095 {
-            self.add_imm(rd, rn, a64_i64_u32(byte_off), false, true)
+            self.add_imm(rd, rn, i64_to_u32(byte_off), false, true)
             return
         }
         if byte_off < 0 && byte_off >= -4095 {
-            self.sub_imm(rd, rn, a64_i64_u32(-byte_off), false, true)
+            self.sub_imm(rd, rn, i64_to_u32(-byte_off), false, true)
             return
         }
-        let tmp = if rd.eq(X17) { X16 } else { X17 }
+        let tmp = if !rd.eq(rn) { rd } else if rd.eq(X17) { X16 } else { X17 }
         self.mov_imm64(tmp, byte_off)
         if rn.eq(SP) {
             self.add_ext_sp(rd, SP, tmp)
@@ -591,7 +632,7 @@ impl CodeBuf {
     pub fn bl_sym(self, sym_id: u32) {
         let off = self.base_offset + self.buf.len()
         self.emit_u32(0x94000000)
-        self.relocs.push(RelocEntry { offset: off, sym_id: sym_id, kind: RelocKind.Branch26, addend: 0 })
+        self.relocs.push(ObjRelocEntry { offset: off, sym_id: sym_id, kind: ObjRelocKind.Arm64Branch26, addend: 0 })
     }
 
     pub fn blr_reg(self, rn: Reg) {
@@ -601,17 +642,17 @@ impl CodeBuf {
     pub fn adrp_add_sym(self, rd: Reg, sym_id: u32, addend: i64) {
         let off_page = self.base_offset + self.buf.len()
         self.emit_u32(0x90000000 | rd.code())
-        self.relocs.push(RelocEntry { offset: off_page, sym_id: sym_id, kind: RelocKind.Page21, addend: addend })
+        self.relocs.push(ObjRelocEntry { offset: off_page, sym_id: sym_id, kind: ObjRelocKind.Arm64Page21, addend: addend })
         let off_lo = self.base_offset + self.buf.len()
         self.add_imm(rd, rd, 0, false, true)
-        self.relocs.push(RelocEntry { offset: off_lo, sym_id: sym_id, kind: RelocKind.PageOff12, addend: addend })
+        self.relocs.push(ObjRelocEntry { offset: off_lo, sym_id: sym_id, kind: ObjRelocKind.Arm64PageOff12, addend: addend })
     }
 
     // O(k) linear in-place branch fixup patching.
     pub fn patch_branches(self) -> Result[void, DirectError] {
         for i in 0..self.fixups.len() {
             let fx = self.fixups.index_get(i)
-            let lidx = a64_u32_i64(fx.label_id)
+            let lidx = u32_to_i64(fx.label_id)
             if lidx < 0 || lidx >= self.labels.len() {
                 return Err(DirectError.Encode("branch fixup label out of range"))
             }
@@ -624,25 +665,25 @@ impl CodeBuf {
                     if delta < -33554432 || delta > 33554431 {
                         return Err(DirectError.Fallback("branch26 range overflow"))
                     }
-                    self.patch_u32(fx.inst_off, 0x14000000 | (a64_i64_u32(delta) & 0x03ffffff))
+                    self.patch_u32(fx.inst_off, 0x14000000 | (i64_to_u32(delta) & 0x03ffffff))
                 },
                 FixupKind.CondBranch19 => {
                     if delta < -262144 || delta > 262143 {
                         return Err(DirectError.Fallback("b.cond19 range overflow"))
                     }
-                    self.patch_u32(fx.inst_off, 0x54000000 | ((a64_i64_u32(delta) & 0x7ffff) << 5) | fx.cond_or_reg)
+                    self.patch_u32(fx.inst_off, 0x54000000 | ((i64_to_u32(delta) & 0x7ffff) << 5) | fx.cond_or_reg)
                 },
                 FixupKind.Cbz19 => {
                     if delta < -262144 || delta > 262143 {
                         return Err(DirectError.Fallback("cbz19 range overflow"))
                     }
-                    self.patch_u32(fx.inst_off, sf_bit(fx.is64) | 0x34000000 | ((a64_i64_u32(delta) & 0x7ffff) << 5) | fx.cond_or_reg)
+                    self.patch_u32(fx.inst_off, sf_bit(fx.is64) | 0x34000000 | ((i64_to_u32(delta) & 0x7ffff) << 5) | fx.cond_or_reg)
                 },
                 FixupKind.Cbnz19 => {
                     if delta < -262144 || delta > 262143 {
                         return Err(DirectError.Fallback("cbnz19 range overflow"))
                     }
-                    self.patch_u32(fx.inst_off, sf_bit(fx.is64) | 0x35000000 | ((a64_i64_u32(delta) & 0x7ffff) << 5) | fx.cond_or_reg)
+                    self.patch_u32(fx.inst_off, sf_bit(fx.is64) | 0x35000000 | ((i64_to_u32(delta) & 0x7ffff) << 5) | fx.cond_or_reg)
                 },
             }
         }

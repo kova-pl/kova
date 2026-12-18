@@ -3,7 +3,7 @@
 //! `@doc`, `@schema`, `@derive`, `@invariant`, etc.) are consumed in HIR and
 //! STRIPPED from `TypedHir`; ONLY ABI/codegen flags survive as bitmasks aligned
 //! 1:1 with `CBPIR_FN_*` and `CBPIR_TYF_*`.
-package kova_stage1
+package stage1.kova_hir_model
 
 import runtime_abi
 import kova_syntax_arena
@@ -119,6 +119,9 @@ pub const HIR_EFLAG_BUILTIN: u16 = 256
 pub const HIR_EFLAG_BUILTIN_HAS_TARG: u16 = 512
 pub const HIR_EFLAG_TRAIT_METHOD: u16 = 1024
 pub const HIR_EFLAG_DYN_SYNC: u16 = 2048
+pub const HIR_EFLAG_ARRAY_REPEAT: u16 = 4096
+pub const HIR_EFLAG_SLICE_LIT: u16 = 8192
+pub const HIR_EFLAG_SUBSLICE: u16 = 16384
 
 // Field[Root, Leaf] runtime op subcodes (stored in data3 of HIR_EXPR_FIELD_OP)
 pub const HIR_FOP_GET: u32 = 1
@@ -143,6 +146,7 @@ pub const HIR_PAT_TUPLE: u16 = 4
 pub const HIR_PAT_SLICE: u16 = 5
 pub const HIR_PAT_OR: u16 = 6
 pub const HIR_PAT_ERROR: u16 = 7
+pub const HIR_PAT_STRUCT: u16 = 8
 
 // ── Diagnostic Severity ───────────────────────────────────────────────────────
 
@@ -336,6 +340,8 @@ pub struct HirBody {
     pub has_errdefer: bool,
     pub may_suspend: bool,
     pub is_poly_witness: bool,
+    pub allow_arena_growth: bool,
+    pub allow_unbounded_arena: bool,
 }
 
 pub struct HirBlock {
@@ -527,11 +533,17 @@ pub fn hir_is_frontend_only_annotation(name: String) -> bool {
         str_eq(name, "validate") || str_eq(name, "arg") || str_eq(name, "qualified_imports") || str_eq(name, "test") ||
         str_eq(name, "cfg") || str_eq(name, "preview") || str_eq(name, "requires") ||
         str_eq(name, "ensures") || str_eq(name, "loop_invariant") || str_eq(name, "annotation") ||
-        str_eq(name, "experimental") || str_eq(name, "internal")
+        str_eq(name, "experimental") || str_eq(name, "internal") || str_eq(name, "proves") ||
+        str_eq(name, "complexity") || str_eq(name, "bench") || str_eq(name, "fuzz") ||
+        str_eq(name, "property") || str_eq(name, "stable") || str_eq(name, "unstable") ||
+        str_eq(name, "since") || str_eq(name, "track_caller") || str_eq(name, "no_mangle") ||
+        str_eq(name, "observes") || str_eq(name, "pure_api") || str_eq(name, "contract") ||
+        str_eq(name, "assumes") || str_eq(name, "decreases")
 }
 
 pub fn hir_is_abi_annotation(name: String) -> bool {
     return str_eq(name, "repr") || str_eq(name, "align") || str_eq(name, "export") ||
+        str_eq(name, "c_layout") || str_eq(name, "packed") ||
         str_eq(name, "inline") || str_eq(name, "hot") || str_eq(name, "cold") ||
         str_eq(name, "no_suspend") || str_eq(name, "effects_of") || str_eq(name, "tls") ||
         str_eq(name, "thread_local") || str_eq(name, "no_sanitize") ||
@@ -550,13 +562,30 @@ pub struct HirFrontendDeclMeta {
     pub is_must_use: bool,
     pub allow_must_use: bool,
     pub allow_deprecated: bool,
+    pub allow_arena_growth: bool,
+    pub allow_unbounded_arena: bool,
     pub is_callback_send: bool,
     pub is_callback_sync: bool,
 }
 
 // ── Top-Level TypedHir Container ──────────────────────────────────────────────
 
+// Reflection needs the concrete receiver layout before checking a generic body.
+// The owning package retains only its body tokens, independent of parser arenas.
+pub struct HirMetaTemplate {
+    pub pkg: String,
+    pub link: String,
+    pub names: DomainVec[String],
+    pub tokens: SyntaxTokenStream,
+}
+
+pub fn hir_attr_prefix(hir: TypedHir, td: HirTypeDef, member: String) -> String {
+    return hir.pool.sym_text(td.pkg_sym) + "." + hir.pool.sym_text(td.name_sym) + "." + member + "@"
+}
+
 pub struct TypedHir {
+    pub attributes: DomainMap[String, String],
+    pub meta_templates: DomainVec[HirMetaTemplate],
     pub pool: HirInternPool,
     pub module: HirModule,
     pub exports: PkgExports,
@@ -595,6 +624,8 @@ impl TypedHir {
         let pool = HirInternPool.new()
         let pkg_sym = pool.intern_sym_opt(pkg_name)
         return TypedHir {
+            attributes: DomainMap[String, String].new(),
+            meta_templates: DomainVec[HirMetaTemplate].new(),
             pool: pool,
             module: HirModule {
                 pkg_name: pkg_name,
@@ -638,6 +669,12 @@ impl TypedHir {
     }
 
     pub fn destroy(self) -> void {
+        for template in self.meta_templates {
+            template.names.destroy()
+            template.tokens.destroy()
+        }
+        self.meta_templates.destroy()
+        self.attributes.destroy()
         self.pool.destroy()
         self.exports.destroy()
         self.types.destroy()
@@ -786,6 +823,7 @@ impl TypedHir {
                     let mut mi: i64 = 0
                     while mi < hir_i64(tr.method_len) {
                         let tm_idx = tr.method_start + hir_u32(mi)
+                        if hir_i64(tm_idx) >= self.trait_methods.len() { break }
                         let tm = self.trait_methods.index_get(hir_i64(tm_idx))
                         if str_eq(self.pool.sym_text(tm.name_sym), method_name) {
                             return tm_idx
@@ -841,4 +879,83 @@ pub fn hir_mangle_fn_link(pkg_name: String, full_name: String, is_extern: bool, 
     let base = if !str_eq(pm, "") { "keel_fn_" + pm + "__" + full_name } else { "keel_fn_" + full_name }
     if is_poly { return base + "$poly" }
     return base
+}
+
+pub fn hir_subst_type_list(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) -> TypeId {
+    if tid == HIR_NONE || targs.len() == 0 { return tid }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_PARAM {
+        let pidx = hir_i64(r.first)
+        if pidx >= 0 && pidx < targs.len() {
+            let sub = targs.index_get(pidx)
+            if sub != HIR_NONE { return sub }
+        }
+        return tid
+    }
+    if r.kind == HIR_TY_OPT {
+        return hir.pool.intern_opt(hir_subst_type_list(hir, r.first, targs))
+    }
+    if r.kind == HIR_TY_RES {
+        return hir.pool.intern_res(
+            hir_subst_type_list(hir, r.first, targs),
+            hir_subst_type_list(hir, r.second, targs),
+        )
+    }
+    if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT {
+        return hir.pool.intern_slice(hir_subst_type_list(hir, r.first, targs), r.kind == HIR_TY_SLICE_MUT)
+    }
+    if r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT {
+        return hir.pool.intern_ptr(hir_subst_type_list(hir, r.first, targs), r.kind == HIR_TY_PTR_MUT)
+    }
+    if r.kind == HIR_TY_REF {
+        return hir.pool.intern_ref(hir_subst_type_list(hir, r.first, targs), r.tag_bits)
+    }
+    if r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir.pool.intern_maybe_uninit(hir_subst_type_list(hir, r.first, targs))
+    }
+    if r.kind == HIR_TY_ARRAY {
+        let mut arr_len = r.second
+        if (arr_len & 2147483648) != 0 {
+            let pidx = hir_i64(arr_len & 2147483647)
+            if pidx >= 0 && pidx < targs.len() {
+                let tr = hir.pool.type_row(targs.index_get(pidx))
+                if tr.kind == HIR_TY_PARAM && str_starts_with(hir.pool.sym_text(tr.name_sym), "$const$") {
+                    arr_len = tr.first
+                }
+            }
+        }
+        return hir.pool.intern_array(hir_subst_type_list(hir, r.first, targs), arr_len)
+    }
+    if r.kind == HIR_TY_TUPLE && r.extra_len > 0 {
+        let elems = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+        defer elems.destroy()
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            elems.push(hir_subst_type_list(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs))
+            i += 1
+        }
+        return hir.pool.intern_tuple(elems)
+    }
+    if r.kind == HIR_TY_STRUCT && r.extra_len > 0 && r.def_id != HIR_NONE {
+        let base_tid = hir.types.index_get(hir_i64(r.def_id)).type_id
+        let new_args = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+        defer new_args.destroy()
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            new_args.push(hir_subst_type_list(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs))
+            i += 1
+        }
+        return hir.pool.intern_generic_inst(base_tid, new_args)
+    }
+    if r.kind == HIR_TY_FNPTR {
+        let ps = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+        defer ps.destroy()
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            ps.push(hir_subst_type_list(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs))
+            i += 1
+        }
+        return hir.pool.intern_fn_type(r.tag_bits, ps, hir_subst_type_list(hir, r.first, targs))
+    }
+    return tid
 }

@@ -1,0 +1,135 @@
+//! Relocate the typed object into a target reservation. No native code runs here.
+package stage1.direct_common.direct_hotpatch_reloc
+
+import stage1.direct_common.direct_obj.{ObjRelocEntry, ObjRelocKind, ObjSection, ObjSymKind, ObjUnit}
+import stage1.direct_common.direct_types.{DirectError, align_up, u32_to_i64}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+
+pub struct SlabLayout {
+    pub ro: i64,
+    pub data: i64,
+    pub size: i64,
+}
+
+pub fn slab_layout(unit: ObjUnit, page: i64) -> Result[SlabLayout, DirectError] {
+    if (page != 4096 && page != 16384) || unit.text.len() == 0 || unit.text.len() % 4 != 0 {
+        return Err(DirectError.Encode("invalid slab alignment"))
+    }
+    // Reserve the worst case before the target chooses an address.
+    let mut end = align_up(unit.text.len(), 8)
+    for i in 0..unit.text_relocs.len() {
+        if unit.text_relocs.index_get(i).kind == ObjRelocKind.Arm64Branch26 { end += 16 }
+    }
+    let ro = align_up(end, page)
+    let data = align_up(ro + unit.rodata.len(), page)
+    let size = align_up(data + unit.data.len(), page)
+    if size > 67108864 { return Err(DirectError.Encode("slab budget exceeded")) }
+    return Ok(SlabLayout { ro: ro, data: data, size: size })
+}
+
+pub fn hp_word(bytes: DomainBytes, at: i64) -> u32 {
+    let mut value: u32 = 0
+    for i in 0..4 {
+        value = (value << 8) | builtin.to[u32](bytes.at(at + 3 - i) ?? 0)
+    }
+    return value
+}
+
+pub fn hp_store(bytes: DomainBytes, at: i64, mut bits: u64, width: i64) -> Result[void, DirectError] {
+    for i in 0..width {
+        bytes.set(at + i, builtin.truncate[u8](bits)) catch { return Err(DirectError.Encode("bad relocation offset")) }
+        bits >>= 8
+    }
+    return Ok(void)
+}
+
+fn append_section(image: DomainBytes, section: DomainBytes, end: i64) -> Result[void, DirectError] {
+    image.append_bytes(section) catch { return Err(DirectError.Encode("oom slab")) }
+    while image.len() < end {
+        image.push_byte(0) catch { return Err(DirectError.Encode("oom slab padding")) }
+    }
+    return Ok(void)
+}
+
+fn fix_section(unit: ObjUnit, relocs: DomainVec[ObjRelocEntry], image: DomainBytes,
+               layout: SlabLayout, start: i64, len: i64, base: i64,
+               resolved: DomainMap[String, i64]) -> Result[void, DirectError] {
+    let mut island = align_up(unit.text.len(), 8)
+    for i in 0..relocs.len() {
+        let r = relocs.index_get(i)
+        let absolute = r.kind == ObjRelocKind.Abs64
+        let width: i64 = if absolute { 8 } else { 4 }
+        if r.offset < 0 || r.offset > len - width || (!absolute && (start != 0 || r.offset % 4 != 0)) {
+            return Err(DirectError.Encode("invalid slab relocation"))
+        }
+        let sym = unit.syms.get(u32_to_i64(r.sym_id)) ?? { return Err(DirectError.Encode("invalid symbol index")) }
+        let addr = if sym.kind == ObjSymKind.ExternUndef {
+            resolved.get(sym.name) ?? { return Err(DirectError.Fallback("newly referenced unlinked symbol")) }
+        } else {
+            let section = match sym.section {
+                ObjSection.Text => 0, ObjSection.Rodata => layout.ro, ObjSection.Data => layout.data,
+            }
+            base + section + sym.offset
+        }
+        if addr <= 0 { return Err(DirectError.Fallback("newly referenced unlinked symbol")) }
+        let sum = builtin.to[i128](addr) + builtin.to[i128](r.addend)
+        if sum < 0 || sum > 0x7fffffffffffffff { return Err(DirectError.Encode("address overflow")) }
+        let target = builtin.lossy_to[i64](sum)
+        let at = start + r.offset
+        if absolute {
+            hp_store(image, at, builtin.bitcast[u64](target), 8)?
+            continue
+        }
+        let pc = base + at
+        let word = hp_word(image, at)
+        let mut patched: u32 = 0
+        match r.kind {
+            ObjRelocKind.Arm64Branch26 => {
+                let mut delta = target - pc
+                if delta % 4 != 0 { return Err(DirectError.Encode("unaligned branch")) }
+                if delta >= 134217728 || delta <= -134217728 {
+                    // LDR X16, #8 / BR X16 / .quad target. BL already set LR.
+                    hp_store(image, island, 0xd61f020058000050, 8)?
+                    hp_store(image, island + 8, builtin.bitcast[u64](target), 8)?
+                    delta = island - at
+                    island += 16
+                }
+                patched = (word & 0xfc000000) | (builtin.lossy_to[u32](delta / 4) & 0x03ffffff)
+            },
+            ObjRelocKind.Arm64Page21 => {
+                // ADRP always uses architectural 4 KiB pages.
+                let pages = target / 4096 - pc / 4096
+                if pages < -1048576 || pages >= 1048576 { return Err(DirectError.Encode("ADRP out of range")) }
+                let imm = builtin.lossy_to[u32](pages) & 0x1fffff
+                patched = (word & 0x9f00001f) | ((imm & 3) << 29) | ((imm >> 2) << 5)
+            },
+            ObjRelocKind.Arm64PageOff12 => {
+                let scale: u32 = if (word & 0x3b000000) == 0x39000000 { word >> 30 } else { 0 }
+                let low = builtin.lossy_to[u32](target) & 4095
+                if ((low >> scale) << scale) != low { return Err(DirectError.Encode("unaligned page offset")) }
+                patched = (word & 0xffc003ff) | ((low >> scale) << 10)
+            },
+            _ => { return Err(DirectError.Encode("unsupported slab relocation")) },
+        }
+        hp_store(image, at, builtin.to[u64](patched), 4)?
+    }
+    return Ok(void)
+}
+
+pub fn relocate_slab(unit: ObjUnit, page: i64, base: i64,
+                     resolved: DomainMap[String, i64]) -> Result[DomainBytes, DirectError] {
+    let l = slab_layout(unit, page)?
+    if base <= 0 || base % page != 0 || base > 0x7fffffffffffffff - l.size {
+        return Err(DirectError.Encode("invalid reservation base"))
+    }
+    let out = DomainBytes.try_with_capacity(l.size) catch { return Err(DirectError.Encode("oom slab")) }
+    append_section(out, unit.text, l.ro) catch e { out.drop(); return Err(e) }
+    append_section(out, unit.rodata, l.data) catch e { out.drop(); return Err(e) }
+    append_section(out, unit.data, l.size) catch e { out.drop(); return Err(e) }
+    fix_section(unit, unit.text_relocs, out, l, 0, unit.text.len(), base, resolved) catch e { out.drop(); return Err(e) }
+    fix_section(unit, unit.rodata_relocs, out, l, l.ro, unit.rodata.len(), base, resolved) catch e { out.drop(); return Err(e) }
+    fix_section(unit, unit.data_relocs, out, l, l.data, unit.data.len(), base, resolved) catch e { out.drop(); return Err(e) }
+    return Ok(out)
+}

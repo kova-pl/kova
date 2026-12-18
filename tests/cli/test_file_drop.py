@@ -18,40 +18,40 @@ fn leave_buffered(move file: File, prefix: String) {
 }
 
 fn exercise() -> Result[void, FsErr] {
-    let fs = try OsFs.open(".")
+    let fs = OsFs.open(".")?
     defer fs.destroy()
-    let directory = try fs.temp_dir()
+    let directory = fs.temp_dir()?
     let path = directory + "/data"
     defer {
         fs.remove(path) catch {}
         fs.remove(directory) catch {}
     }
-    let output = try File.open(fs, path, OpenOptions.create_new())
+    let output = File.open(fs, path, OpenOptions.create_new())?
     leave_buffered(move output, "xy")
-    let actual = try fs.read_bytes(path, ByteSize.b(8))
+    let actual = fs.read_bytes(path, ByteSize.b(8))?
     assert_eq(actual.to_str() catch { "" }, "xyz")
     actual.drop()
 
-    let readonly = try File.open(fs, path, OpenOptions.read_only())
+    let readonly = File.open(fs, path, OpenOptions.read_only())?
     leave_buffered(move readonly, "no")
-    let denied = try File.open(fs, path, OpenOptions.read_only())
+    let denied = File.open(fs, path, OpenOptions.read_only())?
     let mut writer = BufFileWriter.create(move denied, 8)
     assert_eq(writer.write_str("oops") catch { -1 }, 4)
     let (move file, failure) = writer.into_inner()
     assert(failure.is_err())
-    try file.close()
+    file.close()?
 
-    let unchanged = try fs.read_bytes(path, ByteSize.b(8))
+    let unchanged = fs.read_bytes(path, ByteSize.b(8))?
     assert_eq(unchanged.to_str() catch { "" }, "xyz")
     unchanged.drop()
 
-    let explicit = try File.open(fs, path, OpenOptions.read_write())
+    let explicit = File.open(fs, path, OpenOptions.read_write())?
     let mut completed = BufFileWriter.create(move explicit, 8)
     assert_eq(completed.write_str("abc") catch { -1 }, 3)
     let (move returned, success) = completed.into_inner()
     assert(success.is_ok())
-    try returned.close()
-    let written = try fs.read_bytes(path, ByteSize.b(8))
+    returned.close()?
+    let written = fs.read_bytes(path, ByteSize.b(8))?
     assert_eq(written.to_str() catch { "" }, "abc")
     written.drop()
     return Ok(void)

@@ -215,7 +215,7 @@ impl Reader for MemoryReader {
     pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
         let available = self.data.len() - self.cursor
         let count = if dst.len() < available { dst.len() } else { available }
-        for index in 0..count { dst[index] = self.data[self.cursor + index] }
+        copy_memory(dst, self.data[self.cursor..self.cursor + count])
         self.cursor += count
         return Ok(builtin.lossy_to[usize](count))
     }
@@ -223,12 +223,13 @@ impl Reader for MemoryReader {
 
 @unique
 pub struct MemoryWriter {
+    cursor: i64,
     data: Bytes,
 }
 
 impl MemoryWriter {
     pub fn new() -> MemoryWriter {
-        return MemoryWriter { data: io_allocate_buffer(0) }
+        return MemoryWriter { cursor: 0, data: io_allocate_buffer(0) }
     }
 
     @doc(hidden)
@@ -265,11 +266,12 @@ impl MemoryWriter {
     }
 
     pub fn into_bytes(move self) -> Bytes {
-        let MemoryWriter { data: move data } = move self
+        let MemoryWriter { data: move data, .. } = move self
         return move data
     }
 
     pub fn clear(mut self) -> void {
+        self.cursor = 0
         self.data.clear()
     }
 }
@@ -282,7 +284,9 @@ impl Drop for MemoryWriter {
 
 impl Writer for MemoryWriter {
     pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
-        io_append(mut self.data, src)?
+        let offset = self.cursor
+        let count = self.write_at(offset, src)?
+        self.cursor += count
         return Ok(builtin.lossy_to[usize](src.len()))
     }
 
@@ -748,4 +752,115 @@ impl Writer for Stderr {
         return stdio_transfer(2, builtin.addr(src.as_ptr()), src.len())
     }
     pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
+}
+
+@experimental(reason: "Random access I/O may change")
+pub enum SeekFrom {
+    Start(i64),
+    Current(i64),
+    End(i64),
+}
+
+@experimental(reason: "Random access I/O may change")
+pub trait Seek {
+    fn seek(mut self, pos: SeekFrom) -> Result[i64, IoErr]
+}
+
+@experimental(reason: "Random access I/O may change")
+pub trait ReaderAt {
+    fn read_at(self, offset: i64, buf: []mut u8) -> Result[i64, IoErr]
+}
+
+@experimental(reason: "Random access I/O may change")
+pub trait WriterAt {
+    fn write_at(mut self, offset: i64, data: []u8) -> Result[i64, IoErr]
+}
+
+@doc(hidden)
+@experimental(reason: "Shared seek validation")
+pub fn seek_position(pos: SeekFrom, current: i64, end: i64) -> Result[i64, IoErr] {
+    let candidate = match pos {
+        .Start(n) => Some(n),
+        .Current(n) => current.checked_add(n),
+        .End(n) => end.checked_add(n),
+    }
+    let Some(offset) = candidate else { return Err(IoErr.InvalidInput) }
+    if offset < 0 || offset > end { return Err(IoErr.InvalidInput) }
+    return Ok(offset)
+}
+
+// Like memmove, but keep the bounds checked for both borrowed slices.
+@no_alloc
+@no_suspend
+fn copy_memory(dst: []mut u8, src: []u8) {
+    if src.len() == 0 { return }
+    let dest = builtin.addr(dst.as_ptr())
+    let source = builtin.addr(src.as_ptr())
+    if dest > source && dest - source < builtin.lossy_to[usize](src.len()) {
+        let mut i = src.len()
+        while i > 0 {
+            i -= 1
+            dst[i] = src[i]
+        }
+    } else {
+        for i in 0..src.len() { dst[i] = src[i] }
+    }
+}
+
+impl Seek for MemoryReader {
+    pub fn seek(mut self, pos: SeekFrom) -> Result[i64, IoErr] {
+        let next = seek_position(pos, self.cursor, self.data.len())?
+        self.cursor = next
+        return Ok(next)
+    }
+}
+
+impl ReaderAt for MemoryReader {
+    pub fn read_at(self, offset: i64, buf: []mut u8) -> Result[i64, IoErr] {
+        if offset < 0 || offset > self.data.len() || offset.checked_add(buf.len()).is_none() {
+            return Err(IoErr.InvalidInput)
+        }
+        let remaining = self.data.len() - offset
+        let count = if buf.len() < remaining { buf.len() } else { remaining }
+        copy_memory(buf, self.data[offset..offset + count])
+        return Ok(count)
+    }
+}
+
+impl Seek for MemoryWriter {
+    pub fn seek(mut self, pos: SeekFrom) -> Result[i64, IoErr] {
+        let next = seek_position(pos, self.cursor, self.len())?
+        self.cursor = next
+        return Ok(next)
+    }
+}
+
+impl WriterAt for MemoryWriter {
+    /// Overwrite existing bytes and grow at EOF, never creating holes.
+    pub fn write_at(mut self, offset: i64, data: []u8) -> Result[i64, IoErr] {
+        if offset < 0 || offset > self.len() || offset.checked_add(data.len()).is_none() {
+            return Err(IoErr.InvalidInput)
+        }
+        let remaining = self.len() - offset
+        let overlap = if data.len() < remaining { data.len() } else { remaining }
+        let length = data.len()
+        if overlap == 0 {
+            io_append(mut self.data, data)?
+            return Ok(length)
+        }
+        // Rebase a self-borrow after growth. Bytes.append handles the tail
+        // the same way and leaves the prefix intact on allocation failure.
+        let base = builtin.addr(self.data.as_slice().as_ptr())
+        let source = builtin.addr(data.as_ptr())
+        let aliases = source >= base && source - base < builtin.lossy_to[usize](self.len())
+        if overlap < length { io_append(mut self.data, data[overlap..length])? }
+        let dst = self.data.as_mut_slice()
+        if aliases {
+            let start = builtin.lossy_to[i64](source - base)
+            copy_memory(dst[offset..offset + overlap], self.data.as_slice()[start..start + overlap])
+        } else {
+            copy_memory(dst[offset..offset + overlap], data[0..overlap])
+        }
+        return Ok(length)
+    }
 }

@@ -19,10 +19,8 @@ import build_dag
 import build_fetch
 import build_cas
 import build_options
-import bmeta
-import lexer
 import kinds
-import state
+import kova_syntax_arena
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.crypto.{sha256_hex}
@@ -90,25 +88,24 @@ fn hps_tidy_scan(root: String, manifest_source: String, imports: DomainVec[Strin
 }
 
 fn hps_tidy_tokens(source: String, file: String) -> String {
-    let mut st_plan = frontend_plan(false)
-    st_plan.json_diagnostics = 1
-    let st = st_open(st_plan, None)
-    defer st_free(st)
-    lex_source(st.input_scope, st.decl_scope, st.frame_scope, st.report_scope, st.request_scope, source, file)
+    let stream = lex_syntax_source(source, file, 0)
+    defer stream.destroy()
     let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    let n = stream.len()
     let mut i = 0
-    while i < ivec_len(token_buffer_of(st.input_scope).tok_kinds) {
-        let kind = ivec_get(token_buffer_of(st.input_scope).tok_kinds, i)
-        let word = token_text(token_buffer_of(st.input_scope), i)
+    while i < n {
+        let kind = stream.kinds.index_get(i)
+        let word = stream.texts.index_get(i)
         i += 1
         if kind != TOK_IDENT || (word != "import" && word != "package") { continue }
-        while ivec_get(token_buffer_of(st.input_scope).tok_kinds, i) == TOK_SEMI { i += 1 }
-        if ivec_get(token_buffer_of(st.input_scope).tok_kinds, i) != TOK_IDENT { continue }
+        while i < n && stream.kinds.index_get(i) == TOK_SEMI { i += 1 }
+        if i >= n || stream.kinds.index_get(i) != TOK_IDENT { continue }
         buf_push_str(out, if word == "import" { "i:" } else { "p:" })
-        buf_push_str(out, token_text(token_buffer_of(st.input_scope), i))
+        buf_push_str(out, stream.texts.index_get(i))
         i += 1
-        while ivec_get(token_buffer_of(st.input_scope).tok_kinds, i) == TOK_DOT && ivec_get(token_buffer_of(st.input_scope).tok_kinds, i + 1) == TOK_IDENT {
-            buf_push_str(out, "." + token_text(token_buffer_of(st.input_scope), i + 1))
+        while i + 1 < n && stream.kinds.index_get(i) == TOK_DOT && stream.kinds.index_get(i + 1) == TOK_IDENT {
+            buf_push_str(out, "." + stream.texts.index_get(i + 1))
             i += 2
         }
         buf_push_str(out, "\n")

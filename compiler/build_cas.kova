@@ -1,7 +1,7 @@
-package kova_stage1
+package stage1.build_cas
 import std.internal.rt
+import build_dag_json
 import build_dag
-import driver_stdio
 import runtime_abi
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.bytes.{DomainBytes}
@@ -10,13 +10,13 @@ import std.text.{copy_string, find_byte_offset, replace_all, starts_with}
 import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder}
 import std.mem.{ArenaMgr}
-extern "C" fn keel_env_get(name: String) -> String
+pub extern "C" fn keel_env_get(name: String) -> String
 // No process-local index: independently opened caches share the global CAS.
 // Runtime filesystem capabilities supply confined, binary-safe atomic I/O.
-pub struct BuildCas { fs: BuildCacheFs, pin: i64 = 0 }
-pub struct BuildActionOutput { bytes: DomainBytes, used: DomainVec[BuildUsedSymbols], }
-pub struct BuildCachedOutput { bytes: DomainBytes, digest: String, hit: bool, cutoff: i64, }
-fn build_cache_directory(path: String) -> Result[BuildCacheFs, String] {
+pub struct BuildCas { pub fs: BuildCacheFs, pub pin: i64 = 0 }
+pub struct BuildActionOutput { pub bytes: DomainBytes, pub used: DomainVec[BuildUsedSymbols] }
+pub struct BuildCachedOutput { pub bytes: DomainBytes, pub digest: String, pub hit: bool, pub cutoff: i64 }
+pub fn build_cache_directory(path: String) -> Result[BuildCacheFs, String] {
     let opened = BuildCacheFs.open(path) catch { let mut end = build_str_len(path)
         while end > 1 && build_str_at(path, end - 1) == 47 { end -= 1 }
         let clean = build_str_slice(path, 0, end); let mut slash = end - 1
@@ -43,42 +43,42 @@ pub fn build_cas_open(root: String) -> Result[BuildCas, String] {
     return Ok(BuildCas { fs: fs, pin: pin })
 }
 
-struct HostCacheGcQueue { arena: ArenaMgr, roots: DomainVec[String] }
+pub struct HostCacheGcQueue { pub arena: ArenaMgr, pub roots: DomainVec[String] }
 
-fn host_cache_gc_queue(queue: Option[HostCacheGcQueue], root: String) {
+pub fn host_cache_gc_queue(queue: Option[HostCacheGcQueue], root: String) {
     let active = queue ?? { return }
     for path in active.roots { if path == root { return } }
     with (mem: active.arena) { active.roots.push(copy_string(root)) }
 }
 
-fn build_cas_open_with_gc(root: String, queue: Option[HostCacheGcQueue]) -> Result[BuildCas, String] {
+pub fn build_cas_open_with_gc(root: String, queue: Option[HostCacheGcQueue]) -> Result[BuildCas, String] {
     let cache = build_cas_open(root)?
     host_cache_gc_queue(queue, root)
     return Ok(cache)
 }
 
-const BUILD_CACHE_PIN: String = "gc.active"
+pub const BUILD_CACHE_PIN: String = "gc.active"
 
 pub fn build_cas_close(cache: BuildCas) {
     if cache.pin != 0 { unsafe { keel_rt_host_unlock_file(cache.pin) } }
     cache.fs.destroy()
 }
-pub struct BuildCasRoot { pub path: String, pub source: String, error: String = "", }
+pub struct BuildCasRoot { pub path: String, pub source: String, pub error: String = "" }
 
-const BUILD_CAS_ROOT_VARIABLES: [3]String = ["KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"]
+pub const BUILD_CAS_ROOT_VARIABLES: [3]String = ["KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"]
 
-fn build_cas_has_explicit_root() -> bool {
+pub fn build_cas_has_explicit_root() -> bool {
     for name in BUILD_CAS_ROOT_VARIABLES {
         if unsafe { keel_env_get(name) } != "" { return true }
     }
     return false
 }
 
-fn build_cas_is_unc(path: String) -> bool {
+pub fn build_cas_is_unc(path: String) -> bool {
     return starts_with(path, "//") && !starts_with(path, "///")
 }
 
-fn build_cas_normalize_path(path: String) -> String {
+pub fn build_cas_normalize_path(path: String) -> String {
     if path == "" { return "" }
     let clean = replace_all(path, "\\", "/")
     let drive = has_drive_root(clean)
@@ -106,7 +106,7 @@ fn build_cas_normalize_path(path: String) -> String {
     return if result == "" { "." } else { result }
 }
 
-fn build_cache_validate_leaf(path: String) -> Result[String, String] {
+pub fn build_cache_validate_leaf(path: String) -> Result[String, String] {
     let mut status = DomainBytes.try_with_capacity(4) catch { return Err("cannot allocate cache leaf status") }
     defer status.drop()
     let is_link = unsafe { builtin.ptr_cast[*mut i32](status.as_mut_ptr()) }
@@ -115,7 +115,7 @@ fn build_cache_validate_leaf(path: String) -> Result[String, String] {
     return Ok(if canonical == "" { path } else { canonical })
 }
 
-fn build_cache_parent_path(path: String, root_end: i64) -> Result[String, String] {
+pub fn build_cache_parent_path(path: String, root_end: i64) -> Result[String, String] {
     let real = host_root_path(path)
     if real != "" { return Ok(real) }
     if path.len() <= root_end { return Ok(path) }
@@ -125,7 +125,7 @@ fn build_cache_parent_path(path: String, root_end: i64) -> Result[String, String
     return Ok(if leaf == "." || leaf == "" { base } else { host_path_join(base, leaf) })
 }
 
-fn build_cache_root_path(path: String) -> Result[String, String] {
+pub fn build_cache_root_path(path: String) -> Result[String, String] {
     let windows = unsafe { keel_rt_host_os() } == "windows"
     let drive = windows && has_drive_root(path)
     let unc = windows && build_cas_is_unc(path)
@@ -162,7 +162,7 @@ fn build_cache_root_path(path: String) -> Result[String, String] {
     return build_cache_validate_leaf(if leaf == ".." { base } else { host_path_join(base, leaf) })
 }
 
-fn build_cas_root(path: String, source: String) -> BuildCasRoot {
+pub fn build_cas_root(path: String, source: String) -> BuildCasRoot {
     let normalized = if unsafe { keel_rt_host_os() } == "windows" || starts_with(path, "\\\\") {
         replace_all(path, "\\", "/")
     } else { path }
@@ -186,8 +186,8 @@ pub fn build_cas_resolve_root(override: String, host_os: String) -> BuildCasRoot
         else if selected.path != candidate.path {
             let winner = if explicit.source == "" { selected.source + "='" + selected.path + "'" }
                 else { "explicit cache root '" + explicit.path + "'" }
-            let _written = stage1_stderr("warning: conflicting cache roots " + selected.source + "='" +
-                selected.path + "' and " + name + "='" + candidate.path + "'. Using " + winner + "\n")
+            unsafe { keel_eprintln("warning: conflicting cache roots " + selected.source + "='" +
+                selected.path + "' and " + name + "='" + candidate.path + "'. Using " + winner) }
         }
     }
     if explicit.source != "" { return explicit }
@@ -203,12 +203,12 @@ pub fn build_cas_resolve_root(override: String, host_os: String) -> BuildCasRoot
 pub fn build_cas_global_root(override: String, host_os: String) -> String {
     return build_cas_resolve_root(override, host_os).path
 }
-fn build_cas_trace_enabled() -> bool {
+pub fn build_cas_trace_enabled() -> bool {
     let configured = unsafe { keel_env_get("KOVA_CACHE_TRACE") }
     return if configured != "" { configured == "1" } else { unsafe { keel_env_get("KEEL_CACHE_TRACE") == "1" } }
 }
 
-fn build_cas_trace(layer: String, root: String, hits: i64, misses: i64, key: String, hint: String) {
+pub fn build_cas_trace(layer: String, root: String, hits: i64, misses: i64, key: String, hint: String) {
     if !build_cas_trace_enabled() { return }
     let mut json = JsonBuilder.create()
     defer json.close()
@@ -220,19 +220,19 @@ fn build_cas_trace(layer: String, root: String, hits: i64, misses: i64, key: Str
     json.field_str("key", key)
     if hint != "" { json.field_str("hint", hint) }
     json.end_object()
-    let _written = stage1_stderr("[cache-trace] " + json.finish() + "\n")
+    unsafe { keel_eprintln("[cache-trace] " + json.finish()) }
 }
 
-fn build_cas_path(digest: String) -> String { return "cas/" + build_str_slice(digest, 0, 2) + "/" + digest }
-fn build_cache_path(area: String, key: String) -> String { return area + "/" + build_str_slice(key, 0, 2) + "/" + key }
+pub fn build_cas_path(digest: String) -> String { return "cas/" + build_str_slice(digest, 0, 2) + "/" + digest }
+pub fn build_cache_path(area: String, key: String) -> String { return area + "/" + build_str_slice(key, 0, 2) + "/" + key }
 
-fn build_cache_publish_blob(fs: BuildCacheFs, digest: String, bytes: DomainBytes) -> Result[void, String] {
+pub fn build_cache_publish_blob(fs: BuildCacheFs, digest: String, bytes: DomainBytes) -> Result[void, String] {
     // The address is BLAKE3(payload), so the raw blob file is self-verifying
     // and zero-copy clonefile compatible without a detached integrity header.
     return fs.publish_cache_file(build_cas_path(digest), bytes)
 }
 
-fn build_cache_blob_valid(digest: String, bytes: DomainBytes) -> bool {
+pub fn build_cache_blob_valid(digest: String, bytes: DomainBytes) -> bool {
     return build_digest_valid(digest) && build_blake3_bytes(bytes) == digest
 }
 
@@ -275,10 +275,10 @@ pub fn build_cas_get(cache: BuildCas, digest: String) -> Result[Option[DomainByt
 // Each upstream input is BLAKE3(semantic_hex ++ link_hex), at the logical path
 // build_cache_upstream_path(pkg). Both fixed-width hashes participate.
 // Native pack() uses decimal byte lengths and ':', not bmeta's LE32 frames.
-fn build_cache_pack(out: DomainBytes, text: String) {
+pub fn build_cache_pack(out: DomainBytes, text: String) {
     build_append_text(out, build_i64_text(text.len()) + ":"); build_append_text(out, text)
 }
-fn build_cache_action_key(input: String, upstreams: DomainVec[BuildBmeta], early: bool) -> String {
+pub fn build_cache_action_key(input: String, upstreams: DomainVec[BuildBmeta], early: bool) -> String {
     let sorted = build_action_upstreams(upstreams) catch { return "" }; defer sorted.drop()
     let data = build_hash_frame(if early { "keel.early.v1" } else { "keel.action.v1" }); defer data.drop()
     build_cache_pack(data, "0"); build_cache_pack(data, ""); build_cache_pack(data, "keel.stage1")
@@ -295,8 +295,8 @@ fn build_cache_action_key(input: String, upstreams: DomainVec[BuildBmeta], early
     while i < sorted.len() { let metadata = sorted.index_get(i); build_cache_pack(data, build_cache_upstream_path(metadata.pkg)); build_cache_pack(data, metadata.pkg); i += 1 }
     return build_blake3_bytes(data)
 }
-fn build_action_key(input: String, upstreams: DomainVec[BuildBmeta]) -> String { return build_cache_action_key(input, upstreams, false) }
-fn build_action_record(digest: String, upstreams: DomainVec[BuildBmeta], used: DomainVec[BuildUsedSymbols]) -> String {
+pub fn build_action_key(input: String, upstreams: DomainVec[BuildBmeta]) -> String { return build_cache_action_key(input, upstreams, false) }
+pub fn build_action_record(digest: String, upstreams: DomainVec[BuildBmeta], used: DomainVec[BuildUsedSymbols]) -> String {
     // Upstream metadata belongs in the separate native early record. This
     // compatibility helper uses the native renderer's unspecified-size value.
     return build_cache_render_action(digest, 0, used)
@@ -304,19 +304,19 @@ fn build_action_record(digest: String, upstreams: DomainVec[BuildBmeta], used: D
 // Native wire codec: src/build/step_dag.cpp load_action/render_action_record
 // and parse_early_record/render_early_record. The single-output API declares
 // the logical output "artifact"; it has no public-bmeta output of its own.
-struct BuildCacheRecord {
-    digest: String, size: Option[u64], bmeta: String, bmeta_size: Option[u64],
-    used: DomainVec[BuildUsedSymbols],
+pub struct BuildCacheRecord {
+    pub digest: String, size: Option[u64], bmeta: String, bmeta_size: Option[u64],
+    pub used: DomainVec[BuildUsedSymbols],
 }
-struct BuildCacheEarly { key: String, upstreams: DomainVec[BuildBmeta], paths: DomainVec[String] }
-fn build_cache_hex(text: String) -> String { let out = build_buf_new(); let mut i = 0
+pub struct BuildCacheEarly { pub key: String, pub upstreams: DomainVec[BuildBmeta], pub paths: DomainVec[String] }
+pub fn build_cache_hex(text: String) -> String { let out = build_buf_new(); let mut i = 0
     while i < text.len() { let ch = build_str_at(text, i)
         build_buf_push_byte(out, build_str_at("0123456789abcdef", ch / 16))
         build_buf_push_byte(out, build_str_at("0123456789abcdef", ch & 15)); i += 1
     }
     return build_buf_as_str(out)
 }
-fn build_cache_unhex(text: String) -> Result[String, String] {
+pub fn build_cache_unhex(text: String) -> Result[String, String] {
     if text.len() % 2 != 0 { return Err("odd cache hex length") }
     let out = build_buf_new(); defer { unsafe { keel_buf_free(out) } }; let mut i = 0
     while i < text.len() { let mut value = 0; let mut j = 0
@@ -331,7 +331,7 @@ fn build_cache_unhex(text: String) -> Result[String, String] {
     // take_text_value copies the bytes; the defer frees the buffer handle.
     return Ok(unsafe { ptr_load[String](keel_buf_take_text_value(out), 0) })
 }
-fn build_cache_unsigned(text: String) -> Result[u64, String] {
+pub fn build_cache_unsigned(text: String) -> Result[u64, String] {
     if text.len() == 0 { return Err("empty cache integer") }
     let mut value: u64 = 0; let mut i = 0
     while i < text.len() { let ch = build_str_at(text, i)
@@ -342,7 +342,7 @@ fn build_cache_unsigned(text: String) -> Result[u64, String] {
     }
     return Ok(value)
 }
-fn build_cache_fields(text: String, separator: i64) -> DomainVec[String] {
+pub fn build_cache_fields(text: String, separator: i64) -> DomainVec[String] {
     let fields = DomainVec[String].new(); let mut start = 0; let mut i = 0
     while i < text.len() {
         if build_str_at(text, i) == separator { fields.push(build_str_slice(text, start, i)); start = i + 1 }
@@ -350,12 +350,12 @@ fn build_cache_fields(text: String, separator: i64) -> DomainVec[String] {
     }
     fields.push(build_str_slice(text, start, text.len())); return fields
 }
-fn build_cache_lines(text: String) -> Result[DomainVec[String], String] {
+pub fn build_cache_lines(text: String) -> Result[DomainVec[String], String] {
     if text.len() == 0 || text.len() > 1048576 || build_str_at(text, text.len() - 1) != 10 { return Err("truncated or oversized cache record") }
     let lines = build_cache_fields(build_str_slice(text, 0, text.len() - 1), 10)
     return Ok(lines)
 }
-fn build_cache_normalize_usage(used: DomainVec[BuildUsedSymbols]) -> DomainVec[BuildUsedSymbols] {
+pub fn build_cache_normalize_usage(used: DomainVec[BuildUsedSymbols]) -> DomainVec[BuildUsedSymbols] {
     let result = DomainVec[BuildUsedSymbols].new(); let mut i = 0
     while i < used.len() { let usage = used.index_get(i)
         let refs = DomainVec[BuildUsedSymbol].new(); let negative = DomainVec[String].new(); let mut j = 0
@@ -383,13 +383,13 @@ fn build_cache_normalize_usage(used: DomainVec[BuildUsedSymbols]) -> DomainVec[B
     }
     return result
 }
-fn build_cache_usage_destroy(used: DomainVec[BuildUsedSymbols]) { let mut i = 0
+pub fn build_cache_usage_destroy(used: DomainVec[BuildUsedSymbols]) { let mut i = 0
     while i < used.len() { used.index_get(i).referenced.drop(); used.index_get(i).negative.drop(); i += 1 }; used.drop()
 }
-fn build_cache_render_action(digest: String, size: u64, used: DomainVec[BuildUsedSymbols]) -> String {
+pub fn build_cache_render_action(digest: String, size: u64, used: DomainVec[BuildUsedSymbols]) -> String {
     return build_cache_render_native(digest, size, "", None, used)
 }
-fn build_cache_render_native(digest: String, size: u64, bmeta: String, bmeta_size: Option[u64], used: DomainVec[BuildUsedSymbols]) -> String {
+pub fn build_cache_render_native(digest: String, size: u64, bmeta: String, bmeta_size: Option[u64], used: DomainVec[BuildUsedSymbols]) -> String {
     let normalized = build_cache_normalize_usage(used); defer build_cache_usage_destroy(normalized)
     let out = build_buf_new(); build_buf_push_str(out, if used.is_empty() { "keel.action.v2\n" } else { "keel.action.v3\n" })
     let public_size = match bmeta_size { Some(value) => f"{value}", None => "-", }
@@ -406,7 +406,7 @@ fn build_cache_render_native(digest: String, size: u64, bmeta: String, bmeta_siz
     }
     return build_buf_as_str(out)
 }
-fn build_cache_parse_action(text: String) -> Result[BuildCacheRecord, String] {
+pub fn build_cache_parse_action(text: String) -> Result[BuildCacheRecord, String] {
     let lines = build_cache_lines(text)?; defer lines.drop()
     if lines.len() < 2 { return Err("missing action header") }
     let header = lines.index_get(0); let v1 = build_str_eq(header, "keel.action.v1"); let v3 = build_str_eq(header, "keel.action.v3")
@@ -454,8 +454,8 @@ fn build_cache_parse_action(text: String) -> Result[BuildCacheRecord, String] {
 }
 // A byte-preserving package -> logical bmeta path mapping, independent of host
 // path normalization. Native ActionSpec uses these same paths for both maps.
-fn build_cache_upstream_path(pkg: String) -> String { return "upstreams/" + build_cache_hex(pkg) + ".bmeta" }
-fn build_cache_render_early(key: String, dependencies: DomainVec[BuildBmeta]) -> String {
+pub fn build_cache_upstream_path(pkg: String) -> String { return "upstreams/" + build_cache_hex(pkg) + ".bmeta" }
+pub fn build_cache_render_early(key: String, dependencies: DomainVec[BuildBmeta]) -> String {
     let upstreams = build_action_upstreams(dependencies) catch { return "" }; defer upstreams.drop()
     let out = build_buf_new(); build_buf_push_str(out, "keel.early.v1\n" + key + "\n" + build_i64_text(upstreams.len()) + "\n"); let mut i = 0
     while i < upstreams.len() { let metadata = upstreams.index_get(i)
@@ -470,10 +470,10 @@ fn build_cache_render_early(key: String, dependencies: DomainVec[BuildBmeta]) ->
     }
     return build_buf_as_str(out)
 }
-fn build_cache_early_destroy(early: BuildCacheEarly) { let mut i = 0; let upstreams = early.upstreams; let paths = early.paths
+pub fn build_cache_early_destroy(early: BuildCacheEarly) { let mut i = 0; let upstreams = early.upstreams; let paths = early.paths
     while i < upstreams.len() { upstreams.index_get(i).symbols.drop(); i += 1 }; upstreams.drop(); paths.drop()
 }
-fn build_cache_parse_early(text: String) -> Result[BuildCacheEarly, String] {
+pub fn build_cache_parse_early(text: String) -> Result[BuildCacheEarly, String] {
     let lines = build_cache_lines(text)?; defer lines.drop()
     if lines.len() < 3 || !build_str_eq(lines.index_get(0), "keel.early.v1") || !build_digest_valid(lines.index_get(1)) { return Err("invalid early record header") }
     let count = build_cache_unsigned(lines.index_get(2))?
@@ -507,27 +507,27 @@ fn build_cache_parse_early(text: String) -> Result[BuildCacheEarly, String] {
     // Native v1 ignores complete trailing lines after its declared entries.
     ok = true; return Ok(early)
 }
-fn build_read_usage(text: String) -> Result[DomainVec[BuildUsedSymbols], String] {
+pub fn build_read_usage(text: String) -> Result[DomainVec[BuildUsedSymbols], String] {
     let record = build_cache_parse_action(text)?; return Ok(record.used)
 }
-const BUILD_CACHE_RECORD_LIMIT: i64 = 1048576
-const BUILD_CACHE_RECORD_MAGIC: String = "keel.cache.v2\t"
+pub const BUILD_CACHE_RECORD_LIMIT: i64 = 1048576
+pub const BUILD_CACHE_RECORD_MAGIC: String = "keel.cache.v2\t"
 
-fn build_read_cache_text(cache: BuildCas, path: String) -> String {
+pub fn build_read_cache_text(cache: BuildCas, path: String) -> String {
     return build_read_cache_text_limit(cache.fs, path, BUILD_CACHE_RECORD_LIMIT)
 }
 
-fn build_read_cache_text_limit(fs: BuildCacheFs, path: String, limit: i64) -> String {
+pub fn build_read_cache_text_limit(fs: BuildCacheFs, path: String, limit: i64) -> String {
     return build_read_record(fs, path, limit, false)
 }
 
 // Older cache roots can still own referenced blobs. Only collection may
 // inspect unframed records. Never grant a hit from an unchecked payload.
-fn build_gc_read_cache_text(fs: BuildCacheFs, path: String, limit: i64) -> String {
+pub fn build_gc_read_cache_text(fs: BuildCacheFs, path: String, limit: i64) -> String {
     return build_read_record(fs, path, limit, true)
 }
 
-fn build_read_record(fs: BuildCacheFs, path: String, limit: i64, collecting: bool) -> String {
+pub fn build_read_record(fs: BuildCacheFs, path: String, limit: i64, collecting: bool) -> String {
     if !fs.is_file(path) { return "" }
     let bytes = fs.read_bytes(path, limit + 128) catch { return "" }
     defer bytes.drop()
@@ -545,11 +545,11 @@ fn build_read_record(fs: BuildCacheFs, path: String, limit: i64, collecting: boo
         fields.index_get(1) != sha256_hex(path + "\n" + payload) { return "" }
     return payload
 }
-fn build_publish_cache_text(cache: BuildCas, path: String, text: String) -> Result[void, String] {
+pub fn build_publish_cache_text(cache: BuildCas, path: String, text: String) -> Result[void, String] {
     return build_publish_cache_text_limit(cache.fs, path, text, BUILD_CACHE_RECORD_LIMIT)
 }
 
-fn build_publish_cache_text_limit(fs: BuildCacheFs, path: String, text: String, limit: i64) -> Result[void, String] {
+pub fn build_publish_cache_text_limit(fs: BuildCacheFs, path: String, text: String, limit: i64) -> Result[void, String] {
     if text.len() > limit { return Err("oversized cache record") }
     let checksum = sha256_hex(path + "\n" + text)
     let framed = BUILD_CACHE_RECORD_MAGIC + build_i64_text(text.len()) + "\t" + checksum + "\n" + text
@@ -557,13 +557,13 @@ fn build_publish_cache_text_limit(fs: BuildCacheFs, path: String, text: String, 
     defer bytes.drop()
     return fs.publish_cache_file(path, bytes)
 }
-fn build_publish_record(cache: BuildCas, area: String, key: String, text: String) -> Result[void, String] {
+pub fn build_publish_record(cache: BuildCas, area: String, key: String, text: String) -> Result[void, String] {
     if !build_digest_valid(key) { return Err("invalid cache record key") }
     return build_publish_cache_text(cache, build_cache_path(area, key), text)
 }
 // A standalone action record has usage but no previous semantic fingerprint.
 // It can prove only Level 2; lookup pairs it with early metadata for Level 1.
-fn build_record_cutoff(record: String, upstreams: DomainVec[BuildBmeta]) -> i64 {
+pub fn build_record_cutoff(record: String, upstreams: DomainVec[BuildBmeta]) -> i64 {
     let parsed = build_cache_parse_action(record) catch { return 0 }; defer build_cache_usage_destroy(parsed.used)
     if parsed.used.len() != upstreams.len() { return 0 }; let mut i = 0
     while i < upstreams.len() { let current = upstreams.index_get(i); let mut found = -1; let mut j = 0
@@ -575,7 +575,7 @@ fn build_record_cutoff(record: String, upstreams: DomainVec[BuildBmeta]) -> i64 
     }
     return if upstreams.is_empty() { 1 } else { 2 }
 }
-fn build_cache_cutoff(previous: BuildCacheEarly, upstreams: DomainVec[BuildBmeta], used: DomainVec[BuildUsedSymbols]) -> i64 {
+pub fn build_cache_cutoff(previous: BuildCacheEarly, upstreams: DomainVec[BuildBmeta], used: DomainVec[BuildUsedSymbols]) -> i64 {
     if used.len() != upstreams.len() { return 0 }
     let mut verdict = 1; let mut i = 0
     while i < upstreams.len() { let current = upstreams.index_get(i); let mut old = -1; let mut usage = -1; let mut j = 0
@@ -587,7 +587,7 @@ fn build_cache_cutoff(previous: BuildCacheEarly, upstreams: DomainVec[BuildBmeta
     }
     return verdict
 }
-fn build_action_upstreams(dependencies: DomainVec[BuildBmeta]) -> Result[DomainVec[BuildBmeta], String] {
+pub fn build_action_upstreams(dependencies: DomainVec[BuildBmeta]) -> Result[DomainVec[BuildBmeta], String] {
     if dependencies.len() > 4096 { return Err("too many upstream packages") }
     let upstreams = DomainVec[BuildBmeta].new(); let mut i = 0
     while i < dependencies.len() { let upstream = dependencies.index_get(i)
@@ -610,7 +610,7 @@ pub fn build_cache_lookup(cache: BuildCas, input_key: String, dependencies: Doma
     let upstreams = build_action_upstreams(dependencies)?; defer upstreams.drop()
     return build_lookup_action(cache, input_key, upstreams, false)
 }
-fn build_cache_record_blob(cache: BuildCas, record: BuildCacheRecord) -> Result[Option[DomainBytes], String] {
+pub fn build_cache_record_blob(cache: BuildCas, record: BuildCacheRecord) -> Result[Option[DomainBytes], String] {
     // Native size checks are additional integrity checks, never substitutes
     // for digest verification in this read-only Stage-1 API.
     if !build_str_eq(record.bmeta, "") { let metadata = build_cas_get(cache, record.bmeta)?
@@ -630,7 +630,7 @@ fn build_cache_record_blob(cache: BuildCas, record: BuildCacheRecord) -> Result[
         None => { return Ok(None) },
     }
 }
-fn build_lookup_action(cache: BuildCas, input_key: String, upstreams: DomainVec[BuildBmeta], promote: bool) -> Result[Option[BuildCachedOutput], String] {
+pub fn build_lookup_action(cache: BuildCas, input_key: String, upstreams: DomainVec[BuildBmeta], promote: bool) -> Result[Option[BuildCachedOutput], String] {
     let key = build_action_key(input_key, upstreams); let early_key = build_cache_action_key(input_key, upstreams, true)
     let exact = build_read_cache_text(cache, build_cache_path("ac", key))
     // Invalid syntax, declared sizes and damaged CAS blobs are all misses.
@@ -697,45 +697,45 @@ pub fn build_cached_action(cache: BuildCas, input_key: String, dependencies: Dom
     if !upstreams.is_empty() && early_record.len() <= 1048576 { build_publish_record(cache, "early", early, early_record) catch error { output.bytes.drop(); return Err(error) } }
     return Ok(BuildCachedOutput { bytes: output.bytes, digest: digest, hit: false, cutoff: 0 })
 }
-fn build_record_cutoff_exact(record: String, upstreams: DomainVec[BuildBmeta]) -> bool {
+pub fn build_record_cutoff_exact(record: String, upstreams: DomainVec[BuildBmeta]) -> bool {
     // The native exact key already binds upstream inputs. No early metadata
     // or usage is required for an otherwise valid exact record.
     let parsed = build_cache_parse_action(record) catch { return false }; build_cache_usage_destroy(parsed.used); return true
 }
 // Same C11 filesystem capability entries used by std.fs. Bind only these
 // primitives: importing std.fs also defines the Stage-1 path helper names.
-extern "C" fn keel_fs_os_open(root: String) -> i64
-extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
-extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, text: String) -> i64
-extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes: i64) -> i64
-extern "C" fn keel_fs_os_cache_publish(fs: i64, path: String, digest: String, bytes: i64) -> i64
-extern "C" fn keel_fs_os_cache_sync_parent(fs: i64, path: String) -> i64
-extern "C" fn keel_fs_os_materialize(from: i64, source: String, to: i64, path: String, limit: i64, mode: i64) -> i64
-extern "C" fn keel_fs_os_cache_lock(fs: i64, path: String, exclusive: i64) -> i64
-extern "C" fn keel_fs_os_cache_touch(fs: i64, path: String, debounce: i64)
-extern "C" fn keel_fs_os_cache_available(fs: i64) -> i64
-extern "C" fn keel_fs_os_read_string(fs: i64, path: String, limit: i64) -> String
-extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
-extern "C" fn keel_fs_os_last_err() -> i64
-extern "C" fn keel_fs_os_destroy(fs: i64)
-extern "C" fn keel_osfs_read_at_bytes(fs: i64, path: String, path_len: usize, offset: u64,
+pub extern "C" fn keel_fs_os_open(root: String) -> i64
+pub extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
+pub extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, text: String) -> i64
+pub extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes: i64) -> i64
+pub extern "C" fn keel_fs_os_cache_publish(fs: i64, path: String, digest: String, bytes: i64) -> i64
+pub extern "C" fn keel_fs_os_cache_sync_parent(fs: i64, path: String) -> i64
+pub extern "C" fn keel_fs_os_materialize(from: i64, source: String, to: i64, path: String, limit: i64, mode: i64) -> i64
+pub extern "C" fn keel_fs_os_cache_lock(fs: i64, path: String, exclusive: i64) -> i64
+pub extern "C" fn keel_fs_os_cache_touch(fs: i64, path: String, debounce: i64)
+pub extern "C" fn keel_fs_os_cache_available(fs: i64) -> i64
+pub extern "C" fn keel_fs_os_read_string(fs: i64, path: String, limit: i64) -> String
+pub extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
+pub extern "C" fn keel_fs_os_last_err() -> i64
+pub extern "C" fn keel_fs_os_destroy(fs: i64)
+pub extern "C" fn keel_osfs_read_at_bytes(fs: i64, path: String, path_len: usize, offset: u64,
     data: *mut u8, len: usize, count: *mut usize) -> i32
-pub struct BuildCacheFs { handle: i64 }
+pub struct BuildCacheFs { pub handle: i64 }
 impl BuildCacheFs {
     pub fn open(root: String) -> Result[BuildCacheFs, String] { let handle = unsafe { keel_fs_os_open(root) }
         if handle == 0 { return Err("cannot open cache directory") }
         return Ok(BuildCacheFs { handle: handle })
     }
     pub fn destroy(self) { unsafe { keel_fs_os_destroy(self.handle) } }
-    fn mkdir_all(self, path: String) -> Result[void, String] {
+    pub fn mkdir_all(self, path: String) -> Result[void, String] {
         if unsafe { keel_fs_os_mkdir_all(self.handle, path) } != 0 { return Err("cannot create cache directory") }
         return Ok(void)
     }
-    fn is_file(self, path: String) -> bool { return unsafe { keel_fs_os_is_file(self.handle, path) } != 0 }
-    fn touch_cache_hit(self, path: String) {
+    pub fn is_file(self, path: String) -> bool { return unsafe { keel_fs_os_is_file(self.handle, path) } != 0 }
+    pub fn touch_cache_hit(self, path: String) {
         unsafe { keel_fs_os_cache_touch(self.handle, path, 3600) }
     }
-    fn publish_cache_file(self, path: String, bytes: DomainBytes) -> Result[void, String] {
+    pub fn publish_cache_file(self, path: String, bytes: DomainBytes) -> Result[void, String] {
         self.mkdir_all(host_path_dirname(path))?
         let staging_key = sha256_hex(path)
         if unsafe { keel_fs_os_cache_publish(self.handle, path, staging_key, bytes.runtime_handle()) } != 0 {
@@ -743,8 +743,8 @@ impl BuildCacheFs {
         }
         return Ok(void)
     }
-    fn write_all(self, path: String, text: String) -> Result[void, String] { return self.write_atomic(path, text) }
-    fn write_atomic(self, path: String, text: String) -> Result[void, String] {
+    pub fn write_all(self, path: String, text: String) -> Result[void, String] { return self.write_atomic(path, text) }
+    pub fn write_atomic(self, path: String, text: String) -> Result[void, String] {
         if unsafe { keel_fs_os_write_atomic(self.handle, path, text) } != 0 { return Err("cannot write cache record") }
         return Ok(void)
     }
@@ -752,7 +752,7 @@ impl BuildCacheFs {
         if unsafe { keel_fs_os_write_bytes_atomic(self.handle, path, bytes.runtime_handle()) } != 0 { return Err("cannot write CAS blob") }
         return Ok(void)
     }
-    fn read_to_string(self, path: String, limit: i64) -> Result[String, String] { let text = unsafe { keel_fs_os_read_string(self.handle, path, limit) }
+    pub fn read_to_string(self, path: String, limit: i64) -> Result[String, String] { let text = unsafe { keel_fs_os_read_string(self.handle, path, limit) }
         if unsafe { keel_fs_os_last_err() } != 0 { return Err("cannot read cache record") }
         return Ok(text)
     }

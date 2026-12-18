@@ -1,10 +1,10 @@
 //! Pure TOML v1.0.0 parser, serializer, `toml-test` tagged JSON adapter,
 //! `std.time.civil` temporal mapper, `x.diag` source diagnostics, and
-//! `SerializeShape` / `DeserializeShape` + `x.config` integration.
+//! `SerializeShape` / `DeserializeShape` + `x.config_core` integration.
 
 package x.toml
 
-import x.config.{ConfigLayer, ConfigValue, config_encode_wire, load, resolve}
+import x.config_core.{ConfigLayer, ConfigValue, config_bind_file, config_wire_json}
 import x.diag.{LabeledSpan, Severity, SourceDiag, SourceSpan}
 import std.fmt.{fmt_bool, fmt_i64}
 import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str}
@@ -242,8 +242,8 @@ impl TomlDateTime {
             .LocalTime => { return Err(CivilTimeErr.InvalidDate) },
             _ => {},
         }
-        let date = try CivilDate.new(self.year, self.month, self.day)
-        let time = try CivilTime.new(self.hour, self.minute, self.second, self.nanosecond)
+        let date = CivilDate.new(self.year, self.month, self.day)?
+        let time = CivilTime.new(self.hour, self.minute, self.second, self.nanosecond)?
         return Ok(CivilDateTime { date: date, time: time })
     }
 
@@ -637,7 +637,7 @@ impl TomlScan {
                 continue
             }
             if b == 35 {
-                try self.skip_comment(text)
+                self.skip_comment(text)?
                 continue
             }
             if b == 10 {
@@ -666,7 +666,7 @@ impl TomlScan {
     @no_suspend
     fn expect_line_end_or_eof(mut self, text: String) -> Result[void, TomlError] {
         self.skip_hspace(text)
-        try self.skip_comment(text)
+        self.skip_comment(text)?
         if self.pos >= text.len() { return Ok(void) }
         let b = text[self.pos]
         if b == 10 {
@@ -808,11 +808,11 @@ fn toml_parse_basic_string(text: String, mut scan: TomlScan) -> Result[(String, 
                 scan.pos += 1
                 scan.col += 1
                 if esc == 117 {
-                    scan = try toml_parse_unicode_escape(text, scan, 4, buf)
+                    scan = toml_parse_unicode_escape(text, scan, 4, buf)?
                     continue
                 }
                 if esc == 85 {
-                    scan = try toml_parse_unicode_escape(text, scan, 8, buf)
+                    scan = toml_parse_unicode_escape(text, scan, 8, buf)?
                     continue
                 }
                 let mapped: i64 = match builtin.lossy_to[i64](esc) {
@@ -889,11 +889,11 @@ fn toml_parse_basic_string(text: String, mut scan: TomlScan) -> Result[(String, 
             scan.pos += 1
             scan.col += 1
             if esc == 117 {
-                scan = try toml_parse_unicode_escape(text, scan, 4, buf)
+                scan = toml_parse_unicode_escape(text, scan, 4, buf)?
                 continue
             }
             if esc == 85 {
-                scan = try toml_parse_unicode_escape(text, scan, 8, buf)
+                scan = toml_parse_unicode_escape(text, scan, 8, buf)?
                 continue
             }
             let mapped: i64 = match builtin.lossy_to[i64](esc) {
@@ -1104,7 +1104,7 @@ fn toml_parse_key_path(text: String, mut scan: TomlScan, max_depth: i64) -> Resu
             return Err(toml_err(TomlErrKind.MaxDepthExceeded, scan.pos, scan.pos + 1,
                 scan.line, scan.col, "TOML dotted key exceeds max_depth"))
         }
-        let (seg, next_scan) = try toml_parse_simple_key(text, scan)
+        let (seg, next_scan) = toml_parse_simple_key(text, scan)?
         scan = next_scan
         let node = new TomlKeyNode { segment: seg, index: count, prev: last }
         last = Some(node)
@@ -1393,7 +1393,7 @@ fn toml_parse_bare_scalar(text: String, mut scan: TomlScan) -> Result[(TomlValue
         raw[0] >= 48 && raw[0] <= 57) ||
         (raw.len() >= 8 && raw[2] == 58 && raw[5] == 58 &&
         raw[0] >= 48 && raw[0] <= 57) {
-        let dt = try toml_parse_datetime(raw, start, start_line, start_col)
+        let dt = toml_parse_datetime(raw, start, start_line, start_col)?
         return Ok((TomlValue.DateTime(dt), scan))
     }
 
@@ -1405,7 +1405,7 @@ fn toml_parse_bare_scalar(text: String, mut scan: TomlScan) -> Result[(TomlValue
             return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
                 start_line, start_col, "invalid base-prefixed TOML integer `" + raw + "`"))
         }
-        let val = try toml_parse_radix_i64(clean, builtin.lossy_to[u64](radix), false, start, end_pos, start_line, start_col)
+        let val = toml_parse_radix_i64(clean, builtin.lossy_to[u64](radix), false, start, end_pos, start_line, start_col)?
         return Ok((TomlValue.Int(val), scan))
     }
 
@@ -1451,7 +1451,7 @@ fn toml_parse_bare_scalar(text: String, mut scan: TomlScan) -> Result[(TomlValue
             return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
                 start_line, start_col, "leading zeros are forbidden in TOML decimal integers"))
         }
-        let val = try toml_parse_radix_i64(int_clean, 10, neg, start, end_pos, start_line, start_col)
+        let val = toml_parse_radix_i64(int_clean, 10, neg, start, end_pos, start_line, start_col)?
         return Ok((TomlValue.Int(val), scan))
     }
 
@@ -1531,8 +1531,8 @@ fn toml_insert_dotted_in_table(tbl: TomlTable, path: TomlKeyPath, depth_idx: i64
                     return Err(toml_err(TomlErrKind.TableConflict, err_pos, err_pos + seg.len(),
                         err_line, err_col, "cannot reopen dotted table `" + seg + "` from outside its defining block"))
                 }
-                let updated_sub = try toml_insert_dotted_in_table(
-                    sub, path, depth_idx + 1, value, epoch, err_pos, err_line, err_col)
+                let updated_sub = toml_insert_dotted_in_table(
+                    sub, path, depth_idx + 1, value, epoch, err_pos, err_line, err_col)?
                 return Ok(tbl.replace_existing(seg, TomlValue.Table(updated_sub)))
             },
             _ => {
@@ -1543,8 +1543,8 @@ fn toml_insert_dotted_in_table(tbl: TomlTable, path: TomlKeyPath, depth_idx: i64
     }
 
     let fresh = TomlTable.empty(TOML_TABLE_DOTTED_IMPLICIT, epoch)
-    let populated = try toml_insert_dotted_in_table(
-        fresh, path, depth_idx + 1, value, epoch, err_pos, err_line, err_col)
+    let populated = toml_insert_dotted_in_table(
+        fresh, path, depth_idx + 1, value, epoch, err_pos, err_line, err_col)?
     return Ok(tbl.put_new(seg, TomlValue.Table(populated)))
 }
 
@@ -1566,8 +1566,8 @@ fn toml_insert_under_section(tbl: TomlTable, section: Option[TomlKeyPath], sec_i
     }
     return match child {
         .Table(sub) => {
-            let updated = try toml_insert_under_section(
-                sub, section, sec_idx + 1, key_path, value, epoch, err_pos, err_line, err_col)
+            let updated = toml_insert_under_section(
+                sub, section, sec_idx + 1, key_path, value, epoch, err_pos, err_line, err_col)?
             Ok(tbl.replace_existing(seg, TomlValue.Table(updated)))
         },
         .Array(arr) => {
@@ -1581,8 +1581,8 @@ fn toml_insert_under_section(tbl: TomlTable, section: Option[TomlKeyPath], sec_i
             }
             match last_elem {
                 .Table(last_tbl) => {
-                    let updated_last = try toml_insert_under_section(
-                        last_tbl, section, sec_idx + 1, key_path, value, epoch, err_pos, err_line, err_col)
+                    let updated_last = toml_insert_under_section(
+                        last_tbl, section, sec_idx + 1, key_path, value, epoch, err_pos, err_line, err_col)?
                     Ok(tbl.replace_existing(seg, TomlValue.Array(arr.replace_last(TomlValue.Table(updated_last)))))
                 },
                 _ => Err(toml_err(TomlErrKind.TableConflict, err_pos, err_pos + 1,
@@ -1643,7 +1643,7 @@ fn toml_open_header(tbl: TomlTable, path: TomlKeyPath, idx: i64, is_aot: bool, e
                     return Err(toml_err(TomlErrKind.InlineTableImmutable, err_pos, err_pos + seg.len(),
                         err_line, err_col, "cannot define sub-table inside sealed inline table `" + seg + "`"))
                 }
-                let updated = try toml_open_header(sub, path, idx + 1, is_aot, epoch, err_pos, err_line, err_col)
+                let updated = toml_open_header(sub, path, idx + 1, is_aot, epoch, err_pos, err_line, err_col)?
                 Ok(tbl.replace_existing(seg, TomlValue.Table(updated)))
             },
             .Array(arr) => {
@@ -1657,8 +1657,8 @@ fn toml_open_header(tbl: TomlTable, path: TomlKeyPath, idx: i64, is_aot: bool, e
                 }
                 match last_elem {
                     .Table(last_tbl) => {
-                        let updated_last = try toml_open_header(
-                            last_tbl, path, idx + 1, is_aot, epoch, err_pos, err_line, err_col)
+                        let updated_last = toml_open_header(
+                            last_tbl, path, idx + 1, is_aot, epoch, err_pos, err_line, err_col)?
                         Ok(tbl.replace_existing(seg, TomlValue.Array(arr.replace_last(TomlValue.Table(updated_last)))))
                     },
                     _ => Err(toml_err(TomlErrKind.TableConflict, err_pos, err_pos + seg.len(),
@@ -1671,7 +1671,7 @@ fn toml_open_header(tbl: TomlTable, path: TomlKeyPath, idx: i64, is_aot: bool, e
     }
 
     let implicit_parent = TomlTable.empty(TOML_TABLE_OPEN_IMPLICIT, epoch)
-    let populated = try toml_open_header(implicit_parent, path, idx + 1, is_aot, epoch, err_pos, err_line, err_col)
+    let populated = toml_open_header(implicit_parent, path, idx + 1, is_aot, epoch, err_pos, err_line, err_col)?
     return Ok(tbl.put_new(seg, TomlValue.Table(populated)))
 }
 
@@ -1709,11 +1709,11 @@ fn toml_parse_value(text: String, mut scan: TomlScan, depth: i64, limits: TomlLi
 
     let b = text[scan.pos]
     if b == 34 {
-        let (s, next_scan) = try toml_parse_basic_string(text, scan)
+        let (s, next_scan) = toml_parse_basic_string(text, scan)?
         return Ok((TomlValue.Str(s), next_scan))
     }
     if b == 39 {
-        let (s, next_scan) = try toml_parse_literal_string(text, scan)
+        let (s, next_scan) = toml_parse_literal_string(text, scan)?
         return Ok((TomlValue.Str(s), next_scan))
     }
     if b == 91 {
@@ -1722,7 +1722,7 @@ fn toml_parse_value(text: String, mut scan: TomlScan, depth: i64, limits: TomlLi
         scan.col += 1
         let mut arr = TomlArray.empty(false)
         while true {
-            try scan.skip_ws_comments_newlines(text)
+            scan.skip_ws_comments_newlines(text)?
             if scan.pos >= text.len() {
                 return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos,
                     scan.line, scan.col, "unclosed TOML array `[`"))
@@ -1732,10 +1732,10 @@ fn toml_parse_value(text: String, mut scan: TomlScan, depth: i64, limits: TomlLi
                 scan.col += 1
                 return Ok((TomlValue.Array(arr), scan))
             }
-            let (elem, after_elem) = try toml_parse_value(text, scan, depth + 1, limits)
+            let (elem, after_elem) = toml_parse_value(text, scan, depth + 1, limits)?
             scan = after_elem
             arr = arr.push(elem)
-            try scan.skip_ws_comments_newlines(text)
+            scan.skip_ws_comments_newlines(text)?
             if scan.pos < text.len() && text[scan.pos] == 44 {
                 scan.pos += 1
                 scan.col += 1
@@ -1771,7 +1771,7 @@ fn toml_parse_value(text: String, mut scan: TomlScan, depth: i64, limits: TomlLi
             let key_pos = scan.pos
             let key_line = scan.line
             let key_col = scan.col
-            let (kpath, after_key) = try toml_parse_key_path(text, scan, limits.max_depth - depth)
+            let (kpath, after_key) = toml_parse_key_path(text, scan, limits.max_depth - depth)?
             scan = after_key
             scan.skip_hspace(text)
             if scan.pos >= text.len() || text[scan.pos] != 61 {
@@ -1780,9 +1780,9 @@ fn toml_parse_value(text: String, mut scan: TomlScan, depth: i64, limits: TomlLi
             }
             scan.pos += 1
             scan.col += 1
-            let (val, after_val) = try toml_parse_value(text, scan, depth + 1, limits)
+            let (val, after_val) = toml_parse_value(text, scan, depth + 1, limits)?
             scan = after_val
-            tbl = try toml_insert_dotted_in_table(tbl, kpath, 0, val, inline_epoch, key_pos, key_line, key_col)
+            tbl = toml_insert_dotted_in_table(tbl, kpath, 0, val, inline_epoch, key_pos, key_line, key_col)?
             scan.skip_hspace(text)
             if scan.pos < text.len() && text[scan.pos] == 44 {
                 scan.pos += 1
@@ -1824,7 +1824,7 @@ pub fn toml_parse_with_limits(text: String, limits: TomlLimits) -> Result[TomlDo
     let mut active_section: Option[TomlKeyPath] = None
 
     while true {
-        try scan.skip_ws_comments_newlines(text)
+        scan.skip_ws_comments_newlines(text)?
         if scan.pos >= n { break }
 
         if text[scan.pos] == 91 {
@@ -1839,7 +1839,7 @@ pub fn toml_parse_with_limits(text: String, limits: TomlLimits) -> Result[TomlDo
                 scan.pos += 1
                 scan.col += 1
             }
-            let (hpath, after_hdr) = try toml_parse_key_path(text, scan, limits.max_depth)
+            let (hpath, after_hdr) = toml_parse_key_path(text, scan, limits.max_depth)?
             scan = after_hdr
             scan.skip_hspace(text)
             if is_aot {
@@ -1857,9 +1857,9 @@ pub fn toml_parse_with_limits(text: String, limits: TomlLimits) -> Result[TomlDo
                 scan.pos += 1
                 scan.col += 1
             }
-            try scan.expect_line_end_or_eof(text)
+            scan.expect_line_end_or_eof(text)?
             epoch += 1
-            root = try toml_open_header(root, hpath, 0, is_aot, epoch, hdr_pos, hdr_line, hdr_col)
+            root = toml_open_header(root, hpath, 0, is_aot, epoch, hdr_pos, hdr_line, hdr_col)?
             active_section = Some(hpath)
             continue
         }
@@ -1867,7 +1867,7 @@ pub fn toml_parse_with_limits(text: String, limits: TomlLimits) -> Result[TomlDo
         let key_pos = scan.pos
         let key_line = scan.line
         let key_col = scan.col
-        let (kpath, after_key) = try toml_parse_key_path(text, scan, limits.max_depth)
+        let (kpath, after_key) = toml_parse_key_path(text, scan, limits.max_depth)?
         scan = after_key
         scan.skip_hspace(text)
         if scan.pos >= n || text[scan.pos] != 61 {
@@ -1876,11 +1876,11 @@ pub fn toml_parse_with_limits(text: String, limits: TomlLimits) -> Result[TomlDo
         }
         scan.pos += 1
         scan.col += 1
-        let (val, after_val) = try toml_parse_value(text, scan, 1, limits)
+        let (val, after_val) = toml_parse_value(text, scan, 1, limits)?
         scan = after_val
-        try scan.expect_line_end_or_eof(text)
-        root = try toml_insert_under_section(
-            root, active_section, 0, kpath, val, epoch, key_pos, key_line, key_col)
+        scan.expect_line_end_or_eof(text)?
+        root = toml_insert_under_section(
+            root, active_section, 0, kpath, val, epoch, key_pos, key_line, key_col)?
     }
 
     return Ok(TomlDoc { root: root })
@@ -2096,20 +2096,19 @@ pub fn toml_to_config_layer(doc: TomlDoc) -> ConfigLayer {
 
 @pure
 pub fn toml_parse_layer(text: String) -> Result[ConfigLayer, TomlError] {
-    let doc = try toml_parse(text)
+    let doc = toml_parse(text)?
     return Ok(toml_to_config_layer(doc))
 }
 
-// Decode a TOML v1.0.0 document into any typed Kovar struct `T` via `x.config`
+// Decode a TOML v1.0.0 document into any typed Kovar struct `T` via `x.config_core`
 // and `meta.deserialize_shape[T]()`.
 pub fn toml_decode[T](text: String) -> Result[T, TomlError] {
-    let layer = try toml_parse_layer(text)
-    let empty = ConfigLayer.create()
-    let loaded = load[T](resolve(empty, layer, empty, empty)) catch cfg_err {
+    let layer = toml_parse_layer(text)?
+    let decoded = config_bind_file[T](layer) catch cfg_err {
         return Err(toml_err(TomlErrKind.DecodeFailed, 0, 0, 1, 1,
             cfg_err.path + ": " + cfg_err.reason))
     }
-    return Ok(loaded.value)
+    return Ok(decoded)
 }
 
 // ── Deterministic TOML v1.0 Serializer & `SerializeShape` Encoder ────────────
@@ -2271,7 +2270,7 @@ fn toml_from_json_cursor(cursor: JsonCursor) -> Result[Option[TomlValue], TomlEr
         }
         let mut arr = TomlArray.empty(false)
         while cursor.next_array_elem() catch { false } {
-            let item = try toml_from_json_cursor(cursor)
+            let item = toml_from_json_cursor(cursor)?
             if let Some(val) = item {
                 arr = arr.push(val)
             }
@@ -2288,7 +2287,7 @@ fn toml_from_json_cursor(cursor: JsonCursor) -> Result[Option[TomlValue], TomlEr
                 return Err(toml_err(TomlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON object key"))
             }
             let Some(key) = next else { break }
-            let val_opt = try toml_from_json_cursor(cursor)
+            let val_opt = toml_from_json_cursor(cursor)?
             if let Some(val) = val_opt {
                 tbl = tbl.put_new(key, val)
             }
@@ -2326,9 +2325,9 @@ pub fn toml_encode[T](value: T) -> Result[String, TomlError] {
         return Err(toml_err(TomlErrKind.EncodeFailed, 0, 0, 1, 1,
             "TOML root serialization requires an object struct shape"))
     }
-    let raw_json = config_encode_wire[T](value)
+    let raw_json = config_wire_json[T](value)
     let cursor = JsonCursor.create(raw_json)
-    let converted = try toml_from_json_cursor(cursor)
+    let converted = toml_from_json_cursor(cursor)?
     let Some(root_val) = converted else {
         return Err(toml_err(TomlErrKind.EncodeFailed, 0, 0, 1, 1, "TOML root cannot be null"))
     }

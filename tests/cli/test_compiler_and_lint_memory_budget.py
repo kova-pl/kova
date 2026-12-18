@@ -340,7 +340,7 @@ fn fallible_{name}() -> Result[i64, i64] {{ return Ok(1) }}
 pub fn cleanup_{name}() -> Result[i64, i64] {{
     let first = {handle} {{ id: 1 }}
     let second = {handle} {{ id: 2 }}
-    let result = try fallible_{name}()
+    let result = fallible_{name}()?
     defer first.close()
     defer second.close()
     return Ok(result)

@@ -1,0 +1,312 @@
+//! Differential test for AAPCS64 i128/u128 support in direct_aarch64.
+//! Must produce identical stdout under --backend=direct, --opt=0 (LLVM), and --release!
+package direct_i128_test
+
+import std.fmt.{fmt_u64, fmt_i64}
+import std.encoding.{ByteString, base64_encode_bytes}
+
+fn print_u128(label: String, v: u128) {
+    let lo = builtin.truncate[u64](v)
+    let hi = builtin.truncate[u64](v >> 64)
+    println(f"{label}={hi:x}:{lo:x}")
+}
+
+fn print_i128(label: String, v: i128) {
+    let u = builtin.bitcast[u128](v)
+    let lo = builtin.truncate[u64](u)
+    let hi = builtin.truncate[u64](u >> 64)
+    println(f"{label}={hi:x}:{lo:x}")
+}
+
+fn make_u128(hi: u64, lo: u64) -> u128 {
+    return (builtin.to[u128](hi) << 64) | builtin.to[u128](lo)
+}
+
+fn make_i128(hi: u64, lo: u64) -> i128 {
+    return builtin.bitcast[i128](make_u128(hi, lo))
+}
+
+// --- AAPCS64 ABI tests: odd registers, x7 boundary, 16-byte stack alignment ---
+fn abi_odd_and_stack(a: i64, b: i128, c: i64, d: i128, e: i64, f: i128, g: i64, h: i128) -> i128 {
+    let s1 = builtin.to[i128](a).wrapping_add(b)
+    let s2 = s1.wrapping_add(builtin.to[i128](c)).wrapping_add(d)
+    let s3 = s2.wrapping_add(builtin.to[i128](e)).wrapping_add(f)
+    return s3.wrapping_add(builtin.to[i128](g)).wrapping_add(h)
+}
+
+fn abi_x7_spill(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, b: u128, c: i64) -> u128 {
+    let sum_i = a0 + a1 + a2 + a3 + a4 + a5 + a6 + c
+    return b.wrapping_add(builtin.to[u128](builtin.bitcast[u64](sum_i)))
+}
+
+struct MixedAgg {
+    tag: u8,
+    val: u128,
+    tail: i32,
+}
+
+struct FourU128 {
+    a: u128,
+    b: u128,
+    c: u128,
+    d: u128,
+}
+
+struct BigU128Agg {
+    a: u128,
+    b: u128,
+    c: u128,
+    d: u128,
+    extra: u64,
+}
+
+fn ret_mixed_agg(t: u8, v: u128, tail: i32) -> MixedAgg {
+    return MixedAgg { tag: t, val: v, tail: tail }
+}
+
+fn ret_four_u128(x: u128) -> FourU128 {
+    return FourU128 {
+        a: x,
+        b: x.wrapping_add(1),
+        c: x.wrapping_mul(3),
+        d: ~x,
+    }
+}
+
+fn ret_big_u128_agg(x: u128, e: u64) -> BigU128Agg {
+    return BigU128Agg {
+        a: x,
+        b: x ^ make_u128(0xdeadbeefcafebabe, 0x0123456789abcdef),
+        c: x << 13,
+        d: x >> 7,
+        extra: e,
+    }
+}
+
+fn var_shl_u(x: u128, s: u64) -> u128 { return x << builtin.to[u128](s) }
+fn var_shr_u(x: u128, s: u64) -> u128 { return x >> builtin.to[u128](s) }
+fn var_shr_i(x: i128, s: u64) -> i128 { return x >> builtin.to[i128](s) }
+
+fn cmp_u128_code(a: u128, b: u128) -> i64 {
+    let mut r: i64 = 0
+    if a == b { r |= 1 }
+    if a != b { r |= 2 }
+    if a < b  { r |= 4 }
+    if a <= b { r |= 8 }
+    if a > b  { r |= 16 }
+    if a >= b { r |= 32 }
+    return r
+}
+
+fn cmp_i128_code(a: i128, b: i128) -> i64 {
+    let mut r: i64 = 0
+    if a == b { r |= 1 }
+    if a != b { r |= 2 }
+    if a < b  { r |= 4 }
+    if a <= b { r |= 8 }
+    if a > b  { r |= 16 }
+    if a >= b { r |= 32 }
+    return r
+}
+
+pub fn main() -> i32 {
+    let u_zero: u128 = 0
+    let u_one: u128 = 1
+    let u_max: u128 = ~u_zero
+    let u_lo_max: u128 = make_u128(0, 0xffffffffffffffff)
+    let u_bit64: u128 = u_one << 64
+    let u_bit127: u128 = u_one << 127
+
+    let i_zero: i128 = 0
+    let i_one: i128 = 1
+    let i_neg1: i128 = -1
+    let i_min: i128 = make_i128(0x8000000000000000, 0)
+    let i_max: i128 = make_i128(0x7fffffffffffffff, 0xffffffffffffffff)
+
+    // 1. Constants & carry/borrow add/sub/neg
+    print_u128("u_max", u_max)
+    print_u128("carry_add", u_lo_max.wrapping_add(1))
+    print_u128("wrap_add", u_max.wrapping_add(1))
+    print_u128("borrow_sub", u_bit64.wrapping_sub(1))
+    print_u128("wrap_sub", u_zero.wrapping_sub(1))
+    print_i128("neg_0", -i_zero)
+    print_i128("neg_1", -i_one)
+    print_i128("neg_m1", -i_neg1)
+    print_i128("neg_2p64", -make_i128(1, 0))
+    print_i128("i_max_plus_min", i_max.wrapping_add(i_min))
+
+    // 2. Multiplication (lo*lo carry, cross terms, signed, wrap)
+    let m1 = make_u128(0, 0xffffffffffffffff)
+    let m2 = make_u128(0x0000000000000003, 0x123456789abcdef1)
+    print_u128("mul_lo_carry", m1.wrapping_mul(m1))
+    print_u128("mul_cross", m1.wrapping_mul(m2))
+    print_i128("imul_neg_neg", make_i128(0xffffffffffffffff, 0xfffffffffffffe00).wrapping_mul(make_i128(0xffffffffffffffff, 0xffffffffffffff00)))
+    print_i128("imul_neg_pos", make_i128(0xffffffffffffffff, 0xfffffff000000001).wrapping_mul(make_i128(0, 0x100000001)))
+
+    // 3. Division & modulo (signed & unsigned, >64-bit)
+    let div_a = make_u128(0x123456789abcdef0, 0xfedcba9876543210)
+    let div_b = make_u128(0x0000000000000005, 0x0000000100000007)
+    print_u128("udiv_big", div_a / div_b)
+    print_u128("urem_big", div_a % div_b)
+    print_u128("udiv_max_small", u_max / 1000000007)
+    print_u128("urem_max_small", u_max % 1000000007)
+
+    let sd_pos = make_i128(0x0000000000000123, 0x456789abcdef0123)
+    let sd_neg = -sd_pos
+    let sd_dpos = make_i128(0, 0x10000000007)
+    let sd_dneg = -sd_dpos
+    print_i128("sdiv_pp", sd_pos / sd_dpos)
+    print_i128("srem_pp", sd_pos % sd_dpos)
+    print_i128("sdiv_np", sd_neg / sd_dpos)
+    print_i128("srem_np", sd_neg % sd_dpos)
+    print_i128("sdiv_pn", sd_pos / sd_dneg)
+    print_i128("srem_pn", sd_pos % sd_dneg)
+    print_i128("sdiv_nn", sd_neg / sd_dneg)
+    print_i128("srem_nn", sd_neg % sd_dneg)
+
+    // 4. Bitwise ops
+    let bw_a = make_u128(0xf0f0f0f00f0f0f0f, 0xaaaaaaaaaaaaaaaa)
+    let bw_b = make_u128(0x123456789abcdef0, 0x5555555555555555)
+    print_u128("bw_and", bw_a & bw_b)
+    print_u128("bw_or", bw_a | bw_b)
+    print_u128("bw_xor", bw_a ^ bw_b)
+    print_u128("bw_not", ~bw_a)
+
+    // 5. Constant & variable shifts across 0/1/63/64/65/127
+    let sh_u = make_u128(0x89abcdef01234567, 0xfedcba9876543211)
+    let sh_i = make_i128(0x89abcdef01234567, 0xfedcba9876543211)
+    print_u128("cshl_0", sh_u << 0)
+    print_u128("cshl_1", sh_u << 1)
+    print_u128("cshl_63", sh_u << 63)
+    print_u128("cshl_64", sh_u << 64)
+    print_u128("cshl_65", sh_u << 65)
+    print_u128("cshl_127", sh_u << 127)
+    print_u128("clshr_0", sh_u >> 0)
+    print_u128("clshr_1", sh_u >> 1)
+    print_u128("clshr_63", sh_u >> 63)
+    print_u128("clshr_64", sh_u >> 64)
+    print_u128("clshr_65", sh_u >> 65)
+    print_u128("clshr_127", sh_u >> 127)
+    print_i128("cashr_0", sh_i >> 0)
+    print_i128("cashr_1", sh_i >> 1)
+    print_i128("cashr_63", sh_i >> 63)
+    print_i128("cashr_64", sh_i >> 64)
+    print_i128("cashr_65", sh_i >> 65)
+    print_i128("cashr_127", sh_i >> 127)
+
+    let shifts: [7]u64 = [0, 1, 31, 63, 64, 65, 127]
+    for si in 0..7 {
+        let s = shifts[si]
+        print_u128(f"vshl_{s}", var_shl_u(sh_u, s))
+        print_u128(f"vlshr_{s}", var_shr_u(sh_u, s))
+        print_i128(f"vashr_{s}", var_shr_i(sh_i, s))
+    }
+
+    // 6. Signed & unsigned comparisons (same hi / diff lo with MSB set, MIN/MAX, etc.)
+    let c1 = make_u128(5, 0x7fffffffffffffff)
+    let c2 = make_u128(5, 0x8000000000000000)
+    let c3 = make_u128(6, 0)
+    println(f"ucmp_eq={cmp_u128_code(c1, c1)}")
+    println(f"ucmp_lo_lt={cmp_u128_code(c1, c2)}")
+    println(f"ucmp_lo_gt={cmp_u128_code(c2, c1)}")
+    println(f"ucmp_hi_lt={cmp_u128_code(c2, c3)}")
+    println(f"ucmp_max={cmp_u128_code(u_bit127, u_max)}")
+    println(f"ucmp_zero_max={cmp_u128_code(u_zero, u_max)}")
+
+    println(f"icmp_min_max={cmp_i128_code(i_min, i_max)}")
+    println(f"icmp_max_min={cmp_i128_code(i_max, i_min)}")
+    println(f"icmp_neg1_zero={cmp_i128_code(i_neg1, i_zero)}")
+    println(f"icmp_zero_neg1={cmp_i128_code(i_zero, i_neg1)}")
+    println(f"icmp_same_hi_lt={cmp_i128_code(make_i128(0xffffffffffffffff, 0x7fffffffffffffff), make_i128(0xffffffffffffffff, 0x8000000000000000))}")
+    println(f"icmp_eq={cmp_i128_code(i_min, i_min)}")
+
+    // 7. Casts (sext / zext / trunc / i128<->u128 / float<->i128)
+    let n_i8: i8 = -42
+    let n_u8: u8 = 214
+    let n_i32: i32 = -1234567
+    let n_i64: i64 = -9000000000000000000
+    print_i128("sext_i8", builtin.to[i128](n_i8))
+    print_u128("zext_u8", builtin.to[u128](n_u8))
+    print_i128("sext_i32", builtin.to[i128](n_i32))
+    print_i128("sext_i64", builtin.to[i128](n_i64))
+    print_u128("i128_to_u128_m1", builtin.bitcast[u128](i_neg1))
+    let big_src = make_u128(0x1122334455667788, 0x99aabbccddeeff42)
+    println(f"trunc_u8={builtin.truncate[u8](big_src)}")
+    println(f"trunc_i8={builtin.truncate[i8](big_src)}")
+    println(f"trunc_u16={builtin.truncate[u16](big_src)}")
+    println(f"trunc_u32={builtin.truncate[u32](big_src)}")
+    println(f"trunc_u64={builtin.truncate[u64](big_src):x}")
+
+    let f_from_i = builtin.lossy_to[f64](make_i128(0xffffffffffffffff, 0xfffffffffffffb2e)) // -1234
+    let f_from_u = builtin.lossy_to[f64](make_u128(1, 0)) // 2^64
+    println(f"f64_i={builtin.lossy_to[i64](f_from_i)}")
+    print_i128("i128_from_f64", builtin.lossy_to[i128](f_from_i))
+    print_u128("u128_from_f64", builtin.lossy_to[u128](f_from_u))
+
+    // 8. Checked / saturating / rotate intops
+    let ca_ok = i_max.checked_add(0)
+    let ca_ov = i_max.checked_add(1)
+    let cs_ov = i_min.checked_sub(1)
+    let ua_ov = u_max.checked_add(1)
+    let us_ov = u_zero.checked_sub(1)
+    println(f"chk={ca_ok.is_some()},{ca_ov.is_none()},{cs_ov.is_none()},{ua_ov.is_none()},{us_ov.is_none()}")
+    print_i128("sat_iadd", i_max.saturating_add(5))
+    print_i128("sat_isub", i_min.saturating_sub(5))
+    print_u128("sat_uadd", u_max.saturating_add(5))
+    print_u128("sat_usub", u_zero.saturating_sub(5))
+
+    // 9. AAPCS64 ABI calls, structs, equality, arrays, Option[u128]
+    let abi1 = abi_odd_and_stack(
+        10, make_i128(1, 2),
+        20, make_i128(3, 4),
+        30, make_i128(5, 6),
+        40, make_i128(7, 8)
+    )
+    print_i128("abi_odd", abi1)
+    let abi2 = abi_x7_spill(1, 2, 3, 4, 5, 6, 7, make_u128(0x10, 0x20), 8)
+    print_u128("abi_x7", abi2)
+
+    let ma1 = ret_mixed_agg(7, make_u128(0xaaaabbbbccccdddd, 0x1111222233334444), -9)
+    let ma2 = ret_mixed_agg(7, make_u128(0xaaaabbbbccccdddd, 0x1111222233334444), -9)
+    let ma3 = ret_mixed_agg(7, make_u128(0xaaaabbbbccccddde, 0x1111222233334444), -9)
+    print_u128("ma1", ma1.val)
+    println(f"ma_eq={ma1 == ma2},{ma1 == ma3}")
+
+    let f4 = ret_four_u128(make_u128(0x0102030405060708, 0x090a0b0c0d0e0f10))
+    print_u128("f4_a", f4.a)
+    print_u128("f4_b", f4.b)
+    print_u128("f4_c", f4.c)
+    print_u128("f4_d", f4.d)
+
+    let big = ret_big_u128_agg(make_u128(0xfeedfacecafebeef, 0x13579bdf2468ace0), 42)
+    print_u128("big_a", big.a)
+    print_u128("big_b", big.b)
+    print_u128("big_c", big.c)
+    print_u128("big_d", big.d)
+    println(f"big_e={big.extra}")
+
+    // 10. Compound updates, arrays, loops, Option[u128], and std.encoding ByteString (u128 packed)
+    let mut acc: u128 = make_u128(0, 0xfffffffffffffffe)
+    for k in 0..5 {
+        acc += 1
+        let _ = k
+    }
+    print_u128("loop_acc", acc)
+
+    let arr: [3]u128 = [make_u128(1, 10), make_u128(2, 20), make_u128(3, 30)]
+    let opt_v: Option[u128] = Some(arr[1] + arr[2])
+    let unpacked = opt_v ?? 0
+    print_u128("opt_arr", unpacked)
+
+    let bs = ByteString.from_str("hello-i128-direct!")
+    let mut rdr = bs.reader()
+    let mut byte_sum: i64 = 0
+    while rdr.remaining() > 0 {
+        byte_sum += builtin.to[i64](rdr.byte() ?? 0)
+        rdr = rdr.advance()
+    }
+    let b64 = base64_encode_bytes(bs)
+    println(f"bs={byte_sum}:{b64}")
+
+    return 0
+}

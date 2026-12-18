@@ -1,0 +1,284 @@
+//! Private process entry point. Only workers mutate compiler process state.
+package kova_stage1
+
+import daemon_protocol
+import host_platform
+import host_uds
+import runtime_abi
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.mem.{ArenaMgr}
+import std.process.{env_get}
+import std.text.{copy_string, starts_with}
+
+extern "C" fn keel_rt_host_setenv(name: String, value: String) -> i32
+extern "C" fn keel_rt_host_unsetenv(name: String) -> i32
+extern "C" fn keel_rt_host_getenv(name: String, found: *mut i64) -> String
+extern "C" fn keel_rt_host_chdir(path: String) -> i32
+extern "C" fn keel_rt_host_set_args(argc: i32, argv: i64)
+extern "C" fn keel_os_cwd() -> String
+extern "C" fn keel_rt_host_daemon_set_in_server(active: i32)
+
+struct DaemonSavedEnv {
+    name: String,
+    value: Option[String],
+}
+
+fn daemon_env_get(name: String) -> Option[String] {
+    if host_os() != "windows" { return env_get(name) }
+    let mut slot = DomainBytes.try_with_capacity(8) catch { return None }
+    defer slot.drop()
+    let found = unsafe { builtin.ptr_cast[*mut i64](slot.as_mut_ptr()) }
+    let value = unsafe { keel_rt_host_getenv(name, found) }
+    return if unsafe { *found } != 0 { Some(value) } else { None }
+}
+
+fn daemon_env_write(name: String, value: Option[String]) -> bool {
+    return match value {
+        Some(text) => unsafe { keel_rt_host_setenv(name, text) } == 0,
+        None => unsafe { keel_rt_host_unsetenv(name) } == 0,
+    }
+}
+
+fn daemon_env_restore(saved: DomainVec[DaemonSavedEnv]) {
+    let mut i = saved.len()
+    while i > 0 {
+        i -= 1
+        let entry = saved.index_get(i)
+        let _restored = daemon_env_write(entry.name, entry.value)
+    }
+    saved.drop()
+}
+
+fn daemon_now_ns() -> u64 {
+    let now = unsafe { keel_monotonic_now_ns() }
+    return if now < 0 { 0 } else { builtin.lossy_to[u64](now) }
+}
+
+fn daemon_now_ms() -> i64 {
+    return (unsafe { keel_monotonic_now_ns() }) / 1000000
+}
+
+fn daemon_deadline_ms(ms: i64) -> u64 {
+    let delta: u64 = if ms <= 0 { 0 } else { builtin.lossy_to[u64](ms) * 1000000 }
+    return daemon_now_ns() + delta
+}
+
+fn daemon_env_excluded_for_client(key: String) -> bool {
+    return key == "KOVA_DAEMON" || key == "KOVA_DAEMON_SOCK" ||
+        key == "KOVA_DAEMON_STRICT" || key == "KOVA_DAEMON_IDLE_SECS"
+}
+
+fn daemon_read_c_env_entry(entry: i64) -> Option[DaemonEnvPair] {
+    let mut eq: i64 = -1
+    let mut i: i64 = 0
+    while true {
+        let byte = builtin.to[i64](unsafe { ptr_load[u8](entry, i) })
+        if byte == 0 { break }
+        if byte == 61 && eq < 0 { eq = i }
+        i += 1
+    }
+    if eq <= 0 { return None }
+    let kb = buf_new()
+    let vb = buf_new()
+    defer { unsafe { keel_buf_free(kb); keel_buf_free(vb) } }
+    let mut j: i64 = 0
+    while j < eq {
+        buf_push_byte(kb, builtin.to[i64](unsafe { ptr_load[u8](entry, j) }))
+        j += 1
+    }
+    j = eq + 1
+    while j < i {
+        buf_push_byte(vb, builtin.to[i64](unsafe { ptr_load[u8](entry, j) }))
+        j += 1
+    }
+    return Some(DaemonEnvPair {
+        key: copy_string(buf_as_str(kb)),
+        value: copy_string(buf_as_str(vb)),
+    })
+}
+
+fn daemon_snapshot_environ(exclude_daemon_ctrl: bool) -> DomainVec[DaemonEnvPair] {
+    let out = DomainVec[DaemonEnvPair].new()
+    let envp = unsafe { keel_rt_host_environ() }
+    if envp == 0 { return out }
+    let mut idx: i64 = 0
+    while true {
+        let entry = unsafe { ptr_load[i64](envp, idx) }
+        if entry == 0 { break }
+        idx += 1
+        let Some(pair) = daemon_read_c_env_entry(entry) else { continue }
+        if exclude_daemon_ctrl && daemon_env_excluded_for_client(pair.key) { continue }
+        out.push(pair)
+    }
+    return out
+}
+
+fn daemon_apply_request_env(client_env: DomainVec[DaemonEnvPair], saved: DomainVec[DaemonSavedEnv]) -> Result[void, String] {
+    if client_env.is_empty() { return Ok(void) }
+    let current = daemon_snapshot_environ(false)
+    defer current.drop()
+    let mut client_map = DomainMap[String, String].with_capacity(client_env.len())
+    let mut current_map = DomainMap[String, String].with_capacity(current.len())
+    defer { client_map.drop(); current_map.drop() }
+    for pair in client_env { let _ = client_map.insert(pair.key, pair.value) }
+    for pair in current { let _ = current_map.insert(pair.key, pair.value) }
+    let full_snapshot = client_map.contains("PATH")
+    for cur in current {
+        if client_map.contains(cur.key) { continue }
+        let should_unset = full_snapshot || starts_with(cur.key, "KEEL_") || starts_with(cur.key, "KOVA_")
+        if !should_unset { continue }
+        saved.push(DaemonSavedEnv { name: cur.key, value: Some(cur.value) })
+        if !daemon_env_write(cur.key, None) { return Err("cannot unset environment variable " + cur.key) }
+    }
+    for pair in client_env {
+        let existing = current_map.get(pair.key)
+        if existing == Some(pair.value) { continue }
+        saved.push(DaemonSavedEnv { name: pair.key, value: existing })
+        if !daemon_env_write(pair.key, Some(pair.value)) { return Err("cannot set environment variable " + pair.key) }
+    }
+    return Ok(void)
+}
+
+fn daemon_build_c_argv(args: DomainVec[String], storage: DomainVec[i64]) -> i64 {
+    let table = unsafe { calloc(args.len() + 1, 8) }
+    if table == 0 { return 0 }
+    let mut i: i64 = 0
+    while i < args.len() {
+        unsafe { ptr_store[i64](table, i, hps_c_string(args.index_get(i), storage)) }
+        i += 1
+    }
+    return table
+}
+
+fn daemon_free_c_argv(table: i64, storage: DomainVec[i64]) {
+    if table != 0 { unsafe { free(table) } }
+    for b in storage { unsafe { keel_buf_free(b) } }
+    storage.drop()
+}
+
+fn daemon_handle_exec(req: DaemonRequest, compiler_exe: String, compiler_digest: String,
+                      orig_argc: i32, orig_c_argv: i64,
+                      exec_fn: fn(DomainVec[String], String) -> i64,
+                      reset_fn: fn() -> void) -> String {
+    if req.compiler_digest != "" && req.compiler_digest != compiler_digest {
+        return daemon_encode_error_response("compiler_digest mismatch")
+    }
+    if req.argv.len() < 2 {
+        return daemon_encode_error_response("empty argv in exec request")
+    }
+    let started_ns = unsafe { keel_monotonic_now_ns() }
+    let prev_cwd = unsafe { keel_os_cwd() }
+    if req.cwd != "" {
+        if unsafe { keel_rt_host_chdir(req.cwd) } != 0 {
+            return daemon_encode_error_response("cannot chdir to " + req.cwd)
+        }
+    }
+    defer {
+        if prev_cwd != "" { let _ = unsafe { keel_rt_host_chdir(prev_cwd) } }
+    }
+    let saved_env = DomainVec[DaemonSavedEnv].new()
+    defer daemon_env_restore(saved_env)
+    daemon_apply_request_env(req.env, saved_env) catch error {
+        return daemon_encode_error_response(error)
+    }
+
+    let exec_argv = DomainVec[String].new()
+    defer exec_argv.drop()
+    exec_argv.push(compiler_exe)
+    let mut arg_i: i64 = 1
+    while arg_i < req.argv.len() {
+        exec_argv.push(req.argv.index_get(arg_i))
+        arg_i += 1
+    }
+    let req_argv_storage = DomainVec[i64].new()
+    let req_c_argv = daemon_build_c_argv(exec_argv, req_argv_storage)
+    defer daemon_free_c_argv(req_c_argv, req_argv_storage)
+    if req_c_argv == 0 {
+        return daemon_encode_error_response("cannot allocate request argv")
+    }
+    unsafe { keel_rt_host_set_args(builtin.lossy_to[i32](exec_argv.len()), req_c_argv) }
+    defer { unsafe { keel_rt_host_set_args(orig_argc, orig_c_argv) } }
+
+    if !daemon_env_write("KOVA_JOB_CORES", Some("1")) ||
+       !daemon_env_write("KEEL_CGU_COUNT", Some("1")) {
+        return daemon_encode_error_response("cannot apply CPU grant")
+    }
+    let exit_code = exec_fn(exec_argv, compiler_exe)
+    reset_fn()
+    unsafe { kd_flush() }
+    return daemon_encode_exec_response(exit_code, "", "", (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000)
+}
+
+fn worker_request(exe: String, digest: String, argc: i32, argv: i64,
+                  exec_fn: fn(DomainVec[String], String) -> i64, reset_fn: fn() -> void) -> bool {
+    let raw = daemon_receive(3, KD_REQUEST, daemon_deadline_ms(86400000)) catch { return false }
+    let req = daemon_decode_request(raw) catch { return false }
+    defer daemon_request_destroy(req)
+    let response = daemon_handle_exec(req, exe, digest, argc, argv, exec_fn, reset_fn)
+    return daemon_send_frame(3, response, daemon_deadline_ms(5000))
+}
+
+@allow(W1210, reason: "Worker request storage retires after the response")
+pub fn daemon_worker_main(args: DomainVec[String], exe: String, digest: String,
+                          exec_fn: fn(DomainVec[String], String) -> i64,
+                          prewarm_fn: fn() -> void, reset_fn: fn() -> void) -> i64 {
+    unsafe {
+        kd_worker_init()
+        keel_rt_host_daemon_set_in_server(1)
+    }
+    let storage = DomainVec[i64].new()
+    let argv = daemon_build_c_argv(args, storage)
+    defer daemon_free_c_argv(argv, storage)
+    prewarm_fn()
+    while true {
+        let arena = ArenaMgr.unbounded()
+        let keep = with (mem: arena) {
+            worker_request(exe, digest, builtin.lossy_to[i32](args.len()), argv, exec_fn, reset_fn)
+        }
+        arena.destroy()
+        if !keep { break }
+    }
+    return 0
+}
+
+pub struct Worker {
+    pub pid: i64,
+    pub control: i32,
+    pub stdout: i32,
+    pub stderr: i32,
+    pub workspace: String,
+    pub llvm: bool,
+    pub busy: bool,
+    pub slot: i32,
+}
+
+pub fn worker_spawn(exe: String, workspace: String, llvm: bool) -> Option[Worker] {
+    let args = DomainVec[String].new()
+    defer args.drop()
+    args.push(exe)
+    args.push("__worker")
+    let storage = DomainVec[i64].new()
+    let argv = daemon_build_c_argv(args, storage)
+    defer daemon_free_c_argv(argv, storage)
+    if argv == 0 { return None }
+    let mut channels = DomainBytes.try_with_capacity(12) catch { return None }
+    defer channels.drop()
+    channels.set_len(12)
+    let base = unsafe { builtin.lossy_to[i64](builtin.addr(channels.as_mut_ptr())) }
+    let pid = unsafe { kd_spawn_worker(exe, argv, keel_rt_host_environ(), base) }
+    if pid <= 1 { return None }
+    return Some(Worker {
+        pid: pid, control: unsafe { ptr_load[i32](base, 0) },
+        stdout: unsafe { ptr_load[i32](base, 1) }, stderr: unsafe { ptr_load[i32](base, 2) },
+        workspace: workspace, llvm: llvm, busy: false, slot: -1,
+    })
+}
+
+pub fn worker_retire(worker: Worker) {
+    unsafe { kd_kill_pgroup(worker.pid, 9) }
+    host_uds_close(worker.control)
+    host_uds_close(worker.stdout)
+    host_uds_close(worker.stderr)
+}

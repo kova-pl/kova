@@ -77,27 +77,8 @@ fn host_cache_gc_opportunistic(root: String) {
     let _ = host_cache_gc_run(fs, root, options, false, Some(interval))
 }
 
-fn host_cache_gc_cgu_key(path: String, prefix: String, suffix: String) -> String {
-    let name = host_path_basename(path)
-    if !starts_with(name, prefix) || !ends_with(name, suffix) || name.len() != prefix.len() + 64 + suffix.len() { return "" }
-    let key = str_slice(name, prefix.len(), prefix.len() + 64)
-    return if build_digest_valid(key) && path == hac_slot("cas", key, name) { key } else { "" }
-}
-
-fn host_cache_gc_frontend_key(path: String, area: String, suffix: String) -> String {
-    if !starts_with(path, "frontend-v1/" + area + "/") { return "" }
-    let name = host_path_basename(path)
-    if name.len() != 64 + suffix.len() || !ends_with(name, suffix) { return "" }
-    let key = str_slice(name, 0, 64)
-    return if build_digest_valid(key) && path == hfc_blob(area, key, suffix) { key } else { "" }
-}
-
 fn host_cache_gc_blob(path: String) -> bool {
-    return host_cache_shard(path, "cas") || host_cache_gc_cgu_key(path, "cgu-", ".o") != "" ||
-        host_cache_gc_cgu_key(path, "cgu-", ".o.dwo") != "" ||
-        host_cache_gc_frontend_key(path, "kir", ".kbir") != "" ||
-        host_cache_gc_frontend_key(path, "kir", ".kir") != "" ||
-        host_cache_gc_frontend_key(path, "check-reports", ".kchk") != ""
+    return host_cache_shard(path, "cas") || starts_with(path, "m22-obj/") || starts_with(path, "m22-qdb/")
 }
 
 fn host_cache_gc_manifest(path: String) -> bool {
@@ -105,10 +86,7 @@ fn host_cache_gc_manifest(path: String) -> bool {
         if host_cache_shard(path, area) { return true }
     }
     if host_path_dirname(path) == "projection-v1" && build_digest_valid(host_path_basename(path)) { return true }
-    return host_cache_gc_cgu_key(path, "cgu-", ".o.digests") != "" ||
-        host_cache_gc_cgu_key(path, "kir-", ".cgu") != "" ||
-        host_cache_gc_frontend_key(path, "entries", ".json") != "" ||
-        host_cache_gc_frontend_key(path, "checks", ".ref") != ""
+    return false
 }
 
 fn host_cache_gc_reference(path: String, files: DomainMap[String, HostCacheEntry], mut refs: DomainVec[String]) -> bool {
@@ -117,50 +95,10 @@ fn host_cache_gc_reference(path: String, files: DomainMap[String, HostCacheEntry
     return true
 }
 
-fn host_cache_gc_frontend_references(fs: BuildCacheFs, path: String,
-    files: DomainMap[String, HostCacheEntry], mut refs: DomainVec[String]) -> bool {
-    if host_cache_gc_frontend_key(path, "checks", ".ref") != "" {
-        let digest = build_gc_read_cache_text(fs, path, 64)
-        return build_digest_valid(digest) &&
-            host_cache_gc_reference(hfc_blob("check-reports", digest, ".kchk"), files, refs)
-    }
-    let key = host_cache_gc_frontend_key(path, "entries", ".json")
-    let record = build_gc_read_cache_text(fs, path, HFC_MANIFEST_LIMIT)
-    if build_json_text(record, "format") != "keel.frontend.v2" || build_json_text(record, "key") != key { return false }
-    let kir = build_json_text(record, "kir")
-    if !build_digest_valid(kir) { return false }
-    let ordinary = host_cache_gc_reference(hfc_blob("kir", kir, ".kbir"), files, refs)
-    let framed = host_cache_gc_reference(hfc_blob("kir", kir, ".kir"), files, refs)
-    let packages = build_json_array(build_json_raw(record, "packages")) catch { return false }
-    defer packages.drop()
-    let mut valid = (ordinary || framed) && !packages.is_empty()
-    for package_record in packages {
-        let digest = build_json_text(package_record, "bmeta")
-        if !build_digest_valid(digest) || !host_cache_gc_reference(build_cas_path(digest), files, refs) { valid = false }
-    }
-    return valid
-}
-
 fn host_cache_gc_references(fs: BuildCacheFs, root: String, entry: HostCacheEntry,
     files: DomainMap[String, HostCacheEntry], mut refs: DomainVec[String]) -> bool {
     let path = entry.path
     if host_cache_shard(path, "ac") { return host_cache_action_references(fs, entry, files, refs) }
-    if starts_with(path, "frontend-v1/") { return host_cache_gc_frontend_references(fs, path, files, refs) }
-    if starts_with(path, "cas/") {
-        let keys = hac_read_index(host_path_join(root, path))
-        defer keys.drop()
-        if host_cache_gc_cgu_key(path, "kir-", ".cgu") != "" {
-            let mut valid = keys.len() >= 2
-            for key in keys {
-                if !host_cache_gc_reference(hac_slot("cas", key, "cgu-" + key + ".o.digests"), files, refs) { valid = false }
-            }
-            return valid
-        }
-        if keys.len() < 1 || keys.len() > 2 { return false }
-        let object = str_slice(path, 0, path.len() - 8)
-        let present = host_cache_gc_reference(object, files, refs)
-        return if keys.len() == 2 { host_cache_gc_reference(object + ".dwo", files, refs) && present } else { present }
-    }
     let record = build_gc_read_cache_text(fs, path, BUILD_CACHE_RECORD_LIMIT)
     if starts_with(path, "early/") {
         let early = build_cache_parse_early(record) catch { return false }
@@ -187,21 +125,7 @@ fn host_cache_gc_count(counts: DomainMap[String, i64], path: String, fallback: i
 
 fn host_cache_gc_pin_generations(fs: BuildCacheFs, entries: DomainVec[HostCacheEntry],
     files: DomainMap[String, HostCacheEntry], mut counts: DomainMap[String, i64]) -> i64 {
-    let mut kept = 0
-    let mut removed = 0
-    for offset in 0..entries.len() {
-        let entry = entries.index_get(entries.len() - offset - 1)
-        if host_path_dirname(entry.path) != CACHE_GC_GENERATIONS { continue }
-        let key = build_gc_read_cache_text(fs, entry.path, BUILD_CACHE_RECORD_LIMIT)
-        let manifest = if build_digest_valid(key) { hac_slot("cas", key, "kir-" + key + ".cgu") } else { "" }
-        if kept >= 4 || files.get(manifest).is_none() || !hac_generation_complete(fs, key) {
-            if fs.remove(entry.path).is_ok() { removed += entry.size; continue }
-            // Validate excess markers that survive removal before pinning them.
-            if kept < 4 || files.get(manifest).is_none() || !hac_generation_complete(fs, key) { continue }
-        } else { kept += 1 }
-        let _ = counts.insert(manifest, host_cache_gc_count(counts, manifest, 0) + 1)
-    }
-    return removed
+    return 0
 }
 
 fn host_cache_gc_remove_blob(fs: BuildCacheFs, entry: HostCacheEntry) -> i64 {

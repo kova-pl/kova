@@ -4,7 +4,7 @@
 //! The host supplies the reservation base and performs socket I/O,
 //! memory protection, instruction-cache flush, and unwind registration.
 
-package kova_stage1
+package stage1.opt.hotpatch_uds_protocol
 
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
@@ -367,4 +367,86 @@ impl HotpatchRuntime {
         self.disconnect()
         return Err(HotpatchError.InvalidFrame)
     }
+}
+
+// KLHP v2. All integers are little endian. Header and payload are transferred
+// separately so committing a large slab doesn't require a second image copy.
+pub const OP_HELLO: u64 = 7
+pub const OP_RESOLVE_SYMBOLS: u64 = 8
+pub const OP_RESERVE_SLAB: u64 = 2
+pub const OP_COMMIT_BATCH: u64 = 9
+
+pub struct HpUpdate {
+    pub slot: u32,
+    pub offset: i64,
+}
+
+pub struct HpReply {
+    pub epoch: u64,
+    pub payload: DomainBytes,
+}
+
+fn hp_buffer(n: i64) -> Result[DomainBytes, String] {
+    let b = hotpatch_reply(n) catch { return Err("out of memory creating KHP2 frame") }
+    return Ok(b)
+}
+
+pub fn hp_exchange(op: u64, body: DomainBytes, expected: i64,
+                   transfer: fn(DomainBytes, bool) -> bool) -> Result[HpReply, String] {
+    let header = hp_buffer(12)?
+    defer header.drop()
+    hotpatch_write(header, 0, 4, 0x3250484b)
+    hotpatch_write(header, 4, 2, op)
+    hotpatch_write(header, 6, 2, 0)
+    hotpatch_write(header, 8, 4, builtin.bitcast[u64](body.len()))
+    let reply = hp_buffer(16)?
+    defer reply.drop()
+    if !transfer(header, true) || !transfer(body, true) || !transfer(reply, false) { return Err("KHP2 transfer failed") }
+    let status = hotpatch_read(reply, 0, 4)
+    if status == 3 { return Err("BUDGET_EXCEEDED") }
+    if status == 2 { return Err("KHP2 unauthorized") }
+    if status != 0 { return Err("KHP2 request rejected") }
+    if hotpatch_read(reply, 4, 4) != builtin.bitcast[u64](expected) { return Err("KHP2 invalid reply length") }
+    let payload = hp_buffer(expected)?
+    if expected > 0 && !transfer(payload, false) { payload.drop(); return Err("KHP2 incomplete response") }
+    return Ok(HpReply { epoch: hotpatch_read(reply, 8, 8), payload: payload })
+}
+
+pub fn hp_reserve_body(size: i64, hint: u64) -> Result[DomainBytes, String] {
+    let b = hp_buffer(16)?
+    hotpatch_write(b, 0, 8, builtin.bitcast[u64](size))
+    hotpatch_write(b, 8, 8, hint)
+    return Ok(b)
+}
+
+pub fn hp_commit_body(transaction: u64, slab: u32, base: i64, rx: i64, updates: DomainVec[HpUpdate],
+                      image: DomainBytes) -> Result[DomainBytes, String] {
+    let segments: i64 = if image.len() > rx { 2 } else { 1 }
+    let pairs = 24 + 24 * segments
+    let size = pairs + updates.len() * 16
+    if transaction == 0 || updates.len() == 0 || size > 1048576 || rx <= 0 || image.len() < rx ||
+        image.len() > KLHP_MAX_IMAGE { return Err("invalid KHP2 batch") }
+    let b = hp_buffer(size)?
+    hotpatch_write(b, 0, 8, transaction)
+    hotpatch_write(b, 8, 4, builtin.to[u64](slab))
+    hotpatch_write(b, 12, 4, builtin.bitcast[u64](segments))
+    hotpatch_write(b, 16, 8, builtin.bitcast[u64](updates.len()))
+    hotpatch_write(b, 24, 8, 0)
+    hotpatch_write(b, 32, 8, builtin.bitcast[u64](rx))
+    hotpatch_write(b, 40, 8, 3)
+    if segments == 2 {
+        hotpatch_write(b, 48, 8, builtin.bitcast[u64](rx))
+        hotpatch_write(b, 56, 8, builtin.bitcast[u64](image.len() - rx))
+        hotpatch_write(b, 64, 8, 1)
+    }
+    for i in 0..updates.len() {
+        let pair = updates.index_get(i)
+        if pair.offset < 0 || pair.offset >= rx || pair.offset % 4 != 0 || pair.slot == 0xffffffff {
+            b.drop(); return Err("invalid KHP2 slot entry")
+        }
+        hotpatch_write(b, pairs + i * 16, 8, builtin.to[u64](pair.slot))
+        hotpatch_write(b, pairs + i * 16 + 8, 8, builtin.bitcast[u64](base + pair.offset))
+    }
+    b.append_bytes(image) catch { b.drop(); return Err("oom KHP2 batch") }
+    return Ok(b)
 }

@@ -50,6 +50,10 @@ static void keel_lock_default_domain(void) {
 void keel_rt_domain_boot(void) {
     keel_lock_default_domain();
     if (!atomic_load_explicit(&g_default_domain_booted, memory_order_relaxed)) {
+#if defined(KOVA_HOT_RELOAD) && !defined(_WIN32) && !defined(KEEL_WASM_MINIMAL)
+        extern void kova_hp_auto_bootstrap(void);
+        kova_hp_auto_bootstrap();
+#endif
 #if !defined(KEEL_WASM_MINIMAL)
         keel_alloc_track_start_from_env();
 #endif
@@ -636,6 +640,16 @@ void keel_custom_mem_mgr_destroy(int64_t handle) {
     }
     unlock_custom_mem();
     if (destroy_fn) destroy_fn(state);
+}
+
+int64_t keel_scope_arena_mem_handle_create(void* state, keel_custom_alloc_fn alloc_fn,
+                                           keel_custom_destroy_fn destroy_fn,
+                                           keel_custom_used_fn used_fn) {
+    return keel_custom_mem_mgr_create(state, alloc_fn, destroy_fn, used_fn);
+}
+
+void keel_scope_arena_mem_handle_destroy(int64_t handle) {
+    keel_custom_mem_mgr_destroy(handle);
 }
 
 int64_t keel_custom_mem_mgr_used(int64_t handle) {

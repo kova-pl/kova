@@ -110,6 +110,62 @@ int32_t keel_sl_trampoline_cancel(keel_task_ctx_t* ctx) {
     return KEEL_POLL_READY;
 }
 
+static void run_sync_frames(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
+                            keel_task_ctx_t* prev_ctx, keel_task_envelope_64b_t* prev_env) {
+    for (;;) {
+        int32_t st = keel_sl_trampoline_run(ctx);
+        if (st == KEEL_POLL_READY) break;
+        uint32_t pk = ctx->park_kind;
+        uint64_t dl = ctx->park_deadline_ns;
+        ctx->park_kind = KEEL_SL_PARK_NONE;
+        ctx->park_deadline_ns = 0;
+        // A synchronous entry can itself be running on a stackful task.
+        // Park that task, leaving its worker free to run other ready tasks.
+        if (keel_current_carrier().hooks->is_coro) {
+            keel_task_envelope_swap(prev_env);
+            keel_sl_swap_ctx(prev_ctx);
+            if (pk == KEEL_SL_PARK_YIELD) {
+                keel_coro_yield();
+            } else {
+                keel_os_mutex_lock(&sw->gate);
+                if (!sw->notified) {
+                    keel_carrier_waker_t wake = keel_coro_arm_waker();
+                    sw->carrier = wake;
+                    keel_os_mutex_unlock(&sw->gate);
+                    (void)keel_coro_park_with_waker(wake, dl);
+                    keel_coro_disarm_waker(wake);
+                    keel_os_mutex_lock(&sw->gate);
+                    sw->carrier = (keel_carrier_waker_t){0};
+                    keel_waker_release(wake);
+                }
+                sw->notified = false;
+                keel_os_mutex_unlock(&sw->gate);
+            }
+            keel_sl_swap_ctx(ctx);
+            keel_task_envelope_swap(&ctx->envelope);
+            continue;
+        }
+        if (pk == KEEL_SL_PARK_YIELD) {
+            keel_wait_spin_yield();
+            continue;
+        }
+        keel_os_mutex_lock(&sw->gate);
+        if (pk == KEEL_SL_PARK_TIMER) {
+            while (!sw->notified && dl != 0 && keel_monotonic_now_ns() < dl) {
+                (void)keel_os_cond_wait(&sw->cond, &sw->gate, dl);
+            }
+        } else {
+            while (!sw->notified) {
+                if (dl != 0 && keel_monotonic_now_ns() >= dl) break;
+                if (!keel_os_cond_wait(&sw->cond, &sw->gate, dl) && dl != 0) break;
+            }
+        }
+        sw->notified = false;
+        keel_os_mutex_unlock(&sw->gate);
+    }
+
+}
+
 void keel_sl_block_on_frame(keel_task_ctx_t* ctx, keel_coro_frame_hdr_t* root_frame) {
     if (!ctx) return;
     keel_sl_sync_wait_t* sw = calloc(1, sizeof(*sw));
@@ -137,32 +193,7 @@ void keel_sl_block_on_frame(keel_task_ctx_t* ctx, keel_coro_frame_hdr_t* root_fr
     keel_task_ctx_t* prev_ctx = keel_sl_swap_ctx(ctx);
     keel_task_envelope_64b_t* prev_env = keel_task_envelope_swap(&ctx->envelope);
 
-    for (;;) {
-        int32_t st = keel_sl_trampoline_run(ctx);
-        if (st == KEEL_POLL_READY) break;
-        uint32_t pk = ctx->park_kind;
-        uint64_t dl = ctx->park_deadline_ns;
-        ctx->park_kind = KEEL_SL_PARK_NONE;
-        ctx->park_deadline_ns = 0;
-        if (pk == KEEL_SL_PARK_YIELD) {
-            keel_wait_spin_yield();
-            continue;
-        }
-        keel_os_mutex_lock(&sw->gate);
-        if (pk == KEEL_SL_PARK_TIMER) {
-            while (!sw->notified && dl != 0 && keel_monotonic_now_ns() < dl) {
-                (void)keel_os_cond_wait(&sw->cond, &sw->gate, dl);
-            }
-        } else {
-            while (!sw->notified) {
-                if (dl != 0 && keel_monotonic_now_ns() >= dl) break;
-                if (!keel_os_cond_wait(&sw->cond, &sw->gate, dl) && dl != 0) break;
-            }
-        }
-        sw->notified = false;
-        keel_os_mutex_unlock(&sw->gate);
-    }
-
+    run_sync_frames(ctx, sw, prev_ctx, prev_env);
     keel_task_envelope_swap(prev_env);
     keel_sl_swap_ctx(prev_ctx);
     ctx->sync_wait = prev_sw;
@@ -193,31 +224,7 @@ int32_t keel_sl_block_on_init(keel_sl_init_fn_t init_fn, void* arg, void* out) {
     if (root) {
         local_ctx.active_frame = root;
         local_ctx.frame_head = &root->async_hdr;
-        for (;;) {
-            int32_t st = keel_sl_trampoline_run(&local_ctx);
-            if (st == KEEL_POLL_READY) break;
-            uint32_t pk = local_ctx.park_kind;
-            uint64_t dl = local_ctx.park_deadline_ns;
-            local_ctx.park_kind = KEEL_SL_PARK_NONE;
-            local_ctx.park_deadline_ns = 0;
-            if (pk == KEEL_SL_PARK_YIELD) {
-                keel_wait_spin_yield();
-                continue;
-            }
-            keel_os_mutex_lock(&sw->gate);
-            if (pk == KEEL_SL_PARK_TIMER) {
-                while (!sw->notified && dl != 0 && keel_monotonic_now_ns() < dl) {
-                    (void)keel_os_cond_wait(&sw->cond, &sw->gate, dl);
-                }
-            } else {
-                while (!sw->notified) {
-                    if (dl != 0 && keel_monotonic_now_ns() >= dl) break;
-                    if (!keel_os_cond_wait(&sw->cond, &sw->gate, dl) && dl != 0) break;
-                }
-            }
-            sw->notified = false;
-            keel_os_mutex_unlock(&sw->gate);
-        }
+        run_sync_frames(&local_ctx, sw, prev_ctx, prev_env);
     }
     keel_task_envelope_swap(prev_env);
     keel_sl_swap_ctx(prev_ctx);

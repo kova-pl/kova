@@ -1,9 +1,14 @@
 """End-to-end tests and latency checks for `kova daemon` foundation."""
 
+from itertools import permutations
 import json
 import os
 from pathlib import Path
+import signal
 import socket
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import stat
 import statistics
 import struct
@@ -30,27 +35,45 @@ def _clean_env(cache_dir: Path, **extra: str) -> dict[str, str]:
     return env
 
 
+_digests = {}
+
+
 def _uds_rpc(sock_path: Path, payload: dict) -> dict:
-    raw = json.dumps(payload).encode("utf-8")
-    frame = struct.pack("<I", len(raw)) + raw
+    if sock_path not in _digests:
+        status = subprocess.check_output(
+            [KOVA, "daemon", "status", "--json", "--socket", str(sock_path)], timeout=10
+        )
+        _digests[sock_path] = json.loads(status)["compiler_digest"].encode()
+    digest = _digests[sock_path]
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(30.0)
         conn.connect(str(sock_path))
-        conn.sendall(frame)
-        hdr = bytearray()
-        while len(hdr) < 4:
-            chunk = conn.recv(4 - len(hdr))
-            if not chunk:
-                raise RuntimeError("EOF reading daemon response header")
-            hdr.extend(chunk)
-        (length,) = struct.unpack("<I", bytes(hdr))
-        body = bytearray()
-        while len(body) < length:
-            chunk = conn.recv(length - len(body))
-            if not chunk:
-                raise RuntimeError("EOF reading daemon response body")
-            body.extend(chunk)
-        return json.loads(body.decode("utf-8"))
+
+        def send(kind, body):
+            conn.sendall(struct.pack("<IBBH", len(body), 2, kind, 1) + body)
+
+        def read(n):
+            data = bytearray()
+            while len(data) < n:
+                chunk = conn.recv(n - len(data))
+                if not chunk:
+                    raise RuntimeError("EOF reading daemon frame")
+                data.extend(chunk)
+            return bytes(data)
+
+        def receive():
+            size, version, kind, stream = struct.unpack("<IBBH", read(8))
+            assert (version, stream) == (2, 1)
+            return kind, read(size)
+
+        send(1, digest)
+        assert receive() == (2, digest)
+        send(3, json.dumps(payload).encode())
+        while True:
+            kind, body = receive()
+            if kind == 8:
+                return json.loads(body)
+            assert kind in (4, 5)
 
 
 @unittest.skipIf(os.name == "nt", "AF_UNIX daemon requires POSIX host")
@@ -106,7 +129,7 @@ class KovaDaemonTests(unittest.TestCase):
         info = json.loads(started.stdout)
         self.assertTrue(info["ok"])
         self.assertTrue(info["running"])
-        self.assertEqual(info["protocol_version"], 1)
+        self.assertEqual(info["protocol_version"], 2)
         self.assertEqual(info["socket"], str(sock))
         self.assertGreater(info["pid"], 0)
         self.assertTrue(info["compiler_digest"])
@@ -122,14 +145,20 @@ class KovaDaemonTests(unittest.TestCase):
         self.assertEqual(started2.returncode, 0, started2.stdout + started2.stderr)
         self.assertEqual(json.loads(started2.stdout)["pid"], info["pid"])
 
-        # Status reflects live daemon.
-        status = subprocess.run(
-            [KOVA, "daemon", "status", "--socket", str(sock), "--json"],
-            cwd=self.root, env=env, text=True, capture_output=True, timeout=15,
-        )
-        self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
-        status_obj = json.loads(status.stdout)
-        self.assertTrue(status_obj["running"])
+        # Another client can occupy the reactor during the status handshake.
+        # Release it after the short discovery timeout but within the RPC budget.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as pending:
+            pending.connect(str(sock))
+            with subprocess.Popen(
+                [KOVA, "daemon", "status", "--socket", str(sock), "--json"],
+                cwd=self.root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as status:
+                time.sleep(0.5)
+                pending.close()
+                stdout, stderr = status.communicate(timeout=15)
+        self.assertEqual(status.returncode, 0, stdout + stderr)
+        status_obj = json.loads(stdout)
+        self.assertTrue(status_obj["running"], status_obj)
         self.assertEqual(status_obj["pid"], info["pid"])
         self.assertEqual(status_obj["requests_served"], 0)
 
@@ -387,7 +416,7 @@ class KovaDaemonTests(unittest.TestCase):
             sock,
             {
                 "op": "dev_register",
-                "protocol_version": 1,
+                "protocol_version": 2,
                 "session_id": "dev-hot-1",
                 "workspace_root": str(self.root / "ws"),
                 "target": "ui_app",
@@ -401,7 +430,7 @@ class KovaDaemonTests(unittest.TestCase):
 
         # Active dev session prevents idle auto-exit past 2s TTL.
         time.sleep(2.4)
-        status = _uds_rpc(sock, {"op": "status", "protocol_version": 1})
+        status = _uds_rpc(sock, {"op": "status", "protocol_version": 2})
         self.assertTrue(status["running"])
         self.assertEqual(len(status["sessions"]), 1)
         sess = status["sessions"][0]
@@ -414,13 +443,13 @@ class KovaDaemonTests(unittest.TestCase):
         # Unregister session cleanly.
         unreg = _uds_rpc(
             sock,
-            {"op": "dev_unregister", "protocol_version": 1, "session_id": "dev-hot-1"},
+            {"op": "dev_unregister", "protocol_version": 2, "session_id": "dev-hot-1"},
         )
         self.assertTrue(unreg["ok"])
         self.assertTrue(unreg["removed"])
         self.assertEqual(unreg["active_sessions"], 0)
 
-        status2 = _uds_rpc(sock, {"op": "status", "protocol_version": 1})
+        status2 = _uds_rpc(sock, {"op": "status", "protocol_version": 2})
         self.assertEqual(status2["sessions"], [])
 
     def test_warm_daemon_latency_vs_cold(self):
@@ -448,21 +477,13 @@ class KovaDaemonTests(unittest.TestCase):
             [KOVA, "build", str(proj), "-o", str(out_bin)], cwd=self.root, env=daemon_env, check=True, capture_output=True
         )
 
-        def measure(fn, runs=5):
-            samples = []
-            for _ in range(runs):
-                t0 = time.perf_counter()
-                fn()
-                samples.append((time.perf_counter() - t0) * 1000.0)
-            return statistics.median(samples)
-
         def uds_exec(argv):
             env_pairs = [{"k": k, "v": v} for k, v in cold_env.items()]
             resp = _uds_rpc(
                 sock,
                 {
                     "op": "exec",
-                    "protocol_version": 1,
+                    "protocol_version": 2,
                     "cwd": str(self.root),
                     "argv": argv,
                     "env": env_pairs,
@@ -472,52 +493,47 @@ class KovaDaemonTests(unittest.TestCase):
             self.assertEqual(resp["exit_code"], 0, resp)
             return resp
 
-        cold_check_ms = measure(
-            lambda: subprocess.run([KOVA, "check", str(proj)], cwd=self.root, env=cold_env, check=True, capture_output=True)
-        )
-        daemon_cli_check_ms = measure(
-            lambda: subprocess.run([KOVA, "check", str(proj)], cwd=self.root, env=daemon_env, check=True, capture_output=True)
-        )
-        daemon_uds_check_ms = measure(lambda: uds_exec(["kova", "check", str(proj)]))
-
-        cold_noop_ms = measure(
-            lambda: subprocess.run(
-                [KOVA, "build", str(proj), "-o", str(out_bin)], cwd=self.root, env=cold_env, check=True, capture_output=True
-            )
-        )
-        daemon_cli_noop_ms = measure(
-            lambda: subprocess.run(
-                [KOVA, "build", str(proj), "-o", str(out_bin)], cwd=self.root, env=daemon_env, check=True, capture_output=True
-            )
-        )
-        daemon_uds_noop_ms = measure(lambda: uds_exec(["kova", "build", str(proj), "-o", str(out_bin)]))
-
         helper = proj / "src" / "helper.kova"
-        edit_counter = [100]
+        check_args = ["check", str(proj)]
+        build_args = ["build", str(proj), "-o", str(out_bin)]
 
-        def bump_helper():
-            edit_counter[0] += 1
-            helper.write_text(f"package helper\npub fn val() -> i64 {{ return {edit_counter[0]} }}\n")
+        def measure(args, *, edit=False):
+            def cli(env):
+                subprocess.run([KOVA, *args], cwd=self.root, env=env, check=True, capture_output=True)
 
-        def run_cold_edit():
-            bump_helper()
-            subprocess.run(
-                [KOVA, "build", str(proj), "-o", str(out_bin)], cwd=self.root, env=cold_env, check=True, capture_output=True
-            )
+            runs = (lambda: cli(cold_env), lambda: cli(daemon_env), lambda: uds_exec(["kova", *args]))
+            samples = [[], [], []]
+            value = 100
+            # Balance load changes and first/last position across all three paths.
+            for order in permutations(range(len(runs))):
+                for index in order:
+                    if edit:
+                        value += 1
+                        helper.write_text(f"package helper\npub fn val() -> i64 {{ return {value} }}\n")
+                    start = time.perf_counter()
+                    runs[index]()
+                    samples[index].append((time.perf_counter() - start) * 1000)
+                    if edit:
+                        self.assertEqual(subprocess.run([out_bin], timeout=5).returncode, value)
+            return tuple(map(statistics.median, samples))
 
-        def run_daemon_cli_edit():
-            bump_helper()
-            subprocess.run(
-                [KOVA, "build", str(proj), "-o", str(out_bin)], cwd=self.root, env=daemon_env, check=True, capture_output=True
-            )
+        # Prime the check worker and the RPC helper's compiler digest lookup.
+        uds_exec(["kova", *check_args])
+        cold_check_ms, daemon_cli_check_ms, daemon_uds_check_ms = measure(check_args)
+        uds_exec(["kova", *build_args])
+        cold_noop_ms, daemon_cli_noop_ms, daemon_uds_noop_ms = measure(build_args)
 
-        def run_daemon_uds_edit():
-            bump_helper()
-            uds_exec(["kova", "build", str(proj), "-o", str(out_bin)])
+        def build_worker_pid():
+            status = json.loads(subprocess.check_output(
+                [KOVA, "daemon", "status", "--json"], env=daemon_env, timeout=10
+            ))
+            workers = [w for w in status["workers"] if w["pool"] == "llvm"]
+            self.assertEqual(len(workers), 1, workers)
+            return workers[0]["pid"]
 
-        cold_edit_ms = measure(run_cold_edit, runs=5)
-        daemon_cli_edit_ms = measure(run_daemon_cli_edit, runs=5)
-        daemon_uds_edit_ms = measure(run_daemon_uds_edit, runs=5)
+        warm_pid = build_worker_pid()
+        cold_edit_ms, daemon_cli_edit_ms, daemon_uds_edit_ms = measure(build_args, edit=True)
+        self.assertEqual(build_worker_pid(), warm_pid)
 
         print(
             f"\n[bench] check:      cold={cold_check_ms:.1f}ms | KOVA_DAEMON=1={daemon_cli_check_ms:.1f}ms | UDS-RPC={daemon_uds_check_ms:.1f}ms"
@@ -547,6 +563,191 @@ class KovaDaemonTests(unittest.TestCase):
         )
         self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         self.assertFalse(sock_path.exists())
+
+    def test_cold_election(self):
+        sock = self._sock()
+        env = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock))
+        app = self.root / "app.kova"
+        app.write_text("fn main() -> i64 { return 0 }\n")
+        barrier = threading.Barrier(16)
+
+        def invoke(i):
+            args = ["daemon", "start"] if i % 2 else ["dev", app, "--once", "-o", f"out-{i}"]
+            barrier.wait(timeout=10)
+            result = subprocess.run([KOVA, *args, "--json"], cwd=self.root, env=env,
+                                    capture_output=True, text=True, timeout=90)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            if i % 2:
+                return json.loads(result.stdout)["pid"]
+            events = [json.loads(row) for row in result.stdout.splitlines()]
+            self.assertTrue(events[1]["daemon"] and events[1]["ok"], events)
+            return json.loads(subprocess.check_output([KOVA, "daemon", "status", "--json"], env=env))["pid"]
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            pids = list(pool.map(invoke, range(16)))
+        self.assertEqual(len(set(pids)), 1, pids)
+        status = _uds_rpc(sock, {"op": "status", "protocol_version": 2})
+        self.assertEqual(status["requests_served"], 8)
+        self.assertEqual(status["watch_roots"], 0)
+        print(f"cold election: {len(pids)}/16, pid={pids[0]}")
+
+    def test_parallel_git_worktrees(self):
+        sock = self._sock()
+        env = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock), KOVA_DAEMON="1", KOVA_DAEMON_STRICT="1")
+        repo = self.root / "repo"
+        repo.mkdir()
+
+        def git(*args):
+            subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, timeout=15)
+
+        git("init", "-q")
+        (repo / "mod.kova").write_text('Mod { name: "app", paths: ["src"] }\n')
+        git("add", "mod.kova")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+        trees = [self.root / f"tree-{i}" for i in range(4)]
+        for i, tree in enumerate(trees):
+            git("worktree", "add", "-q", "--detach", str(tree))
+            (tree / "src").mkdir()
+            (tree / "src/main.kova").write_text(
+                'package app\nimport std.process.{env_get}\nfn main() -> i64 {\n'
+                '    println(env_get("WORKTREE_TAG") ?? { "missing" })\n'
+                f'    return {10+i}\n}}\n'
+            )
+        barrier = threading.Barrier(4)
+
+        def run(i):
+            def cli(*args):
+                return subprocess.run([KOVA, *args], env=dict(env, WORKTREE_TAG=str(i)),
+                                      cwd=trees[i], capture_output=True, text=True, timeout=90)
+
+            for args in (["check", "."], ["build", ".", "-o", "app-bin"]):
+                barrier.wait(timeout=30)
+                result = cli(*args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(subprocess.run([trees[i] / "app-bin"], capture_output=True).returncode, 10 + i)
+            result = cli("run", ".")
+            self.assertEqual((result.returncode, result.stdout), (10 + i, f"{i}\n"), result.stderr)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            tasks = [pool.submit(run, i) for i in range(4)]
+            peak = 0
+            while any(not t.done() for t in tasks):
+                info = json.loads(subprocess.check_output([KOVA, "daemon", "status", "--json"], env=env, timeout=10))
+                if info.get("running"):
+                    used = sum(w["grant"] for w in info["workers"])
+                    self.assertEqual(used, info["tokens_in_use"])
+                    self.assertLessEqual(used, info["cpu_budget"])
+                    peak = max(peak, used)
+                time.sleep(0.01)
+            for task in tasks:
+                task.result()
+        info = _uds_rpc(sock, {"op": "status", "protocol_version": 2})
+        self.assertEqual(info["requests_served"], 12)
+        self.assertGreater(peak, 0)
+        pid = info["pid"]
+        if sys.platform == "darwin":
+            maps = subprocess.check_output(["lsof", "-p", str(pid)], text=True, timeout=15)
+        else:
+            maps = Path(f"/proc/{pid}/maps").read_text()
+        for name in ("libkova_llvm_bridge", "libkeel_llvm_bridge", "libLLVM", "liblld"):
+            self.assertNotIn(name, maps)
+        print(f"git worktrees: 4/4, pid={pid}, peak grants={peak}/{info['cpu_budget']}, LLVM mappings=0")
+
+    def test_shared_watch_root_push_and_disconnect(self):
+        sock = self._sock()
+        env = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock))
+        start = subprocess.check_output([KOVA, "daemon", "start", "--json"], env=env, timeout=20)
+        digest = json.loads(start)["compiler_digest"].encode()
+
+        def attach(index):
+            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(conn.close)
+            conn.settimeout(5)
+            conn.connect(str(sock))
+            for kind, data in [(1, digest), (3, json.dumps({
+                "protocol_version": 2, "op": "dev_attach", "session_id": f"dev-{index}",
+                "watch_paths": [str(self.root.resolve())],
+            }).encode())]:
+                conn.sendall(struct.pack("<IBBH", len(data), 2, kind, 1) + data)
+                n, version, tag, stream = struct.unpack("<IBBH", conn.recv(8, socket.MSG_WAITALL))
+                body = conn.recv(n, socket.MSG_WAITALL)
+                self.assertEqual((version, tag, stream), (2, 2, 1), body)
+            return conn
+
+        a, b = attach(1), attach(2)
+        self.assertEqual(_uds_rpc(sock, {"op": "status", "protocol_version": 2})["watch_roots"], 1)
+        a.close()
+        (self.root / "new.kova").write_text("package changed\\n")
+        n, version, tag, stream = struct.unpack("<IBBH", b.recv(8, socket.MSG_WAITALL))
+        self.assertEqual((version, tag, stream), (2, 6, 1))
+        self.assertEqual(b.recv(n, socket.MSG_WAITALL).decode(), str(self.root.resolve()))
+        b.close()
+        self.assertEqual(_uds_rpc(sock, {"op": "status", "protocol_version": 2})["watch_roots"], 0)
+
+    def test_singleflight_survives_leader_interrupt(self):
+        sock = self._sock()
+        env = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock), KOVA_DAEMON="1", KOVA_DAEMON_STRICT="1")
+        dirs = [self.root / name for name in ("one", "two")]
+        for d in dirs:
+            d.mkdir()
+            (d / "app.kova").write_text("package app\nfn main() -> i64 { return 1 }\n")
+        check = [KOVA, "check", "app.kova"]
+        subprocess.run(check, cwd=dirs[0], env=env, check=True, timeout=30, capture_output=True)
+
+        def status():
+            return json.loads(subprocess.check_output([KOVA, "daemon", "status", "--json"], env=env, timeout=10))
+
+        def until(predicate):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                info = status()
+                if predicate(info):
+                    return
+            self.fail(str(info))
+
+        worker = status()["workers"][0]["pid"]
+        os.kill(worker, signal.SIGSTOP)
+        clients = []
+        try:
+            for i, d in enumerate(dirs):
+                clients.append(subprocess.Popen(check, cwd=d, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+                until(lambda s: s["requests_served"] >= i + 2)
+            self.assertEqual(status()["singleflight_hits"], 1)
+            clients[0].send_signal(signal.SIGINT)
+            clients[0].communicate(timeout=5)
+            self.assertIn(clients[0].returncode, (130, -signal.SIGINT))
+            os.kill(worker, signal.SIGCONT)
+            output = clients[1].communicate(timeout=15)
+            self.assertEqual(clients[1].returncode, 0, output)
+            self.assertEqual(status()["workers"][0]["pid"], worker)
+        finally:
+            for proc in clients:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.communicate()
+            try:
+                os.kill(worker, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+
+    def test_query_workspace_isolation(self):
+        sock = self._sock()
+        env = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock))
+
+        def check(name, value):
+            directory = self.root / name
+            directory.mkdir(exist_ok=True)
+            entry = directory / "app.kova"
+            if not entry.exists():
+                entry.write_text(f"package app\npub fn value() -> i64 {{ return {value} }}\n")
+            return json.loads(subprocess.check_output(
+                [KOVA, "daemon", "query-check", entry, "--json"], cwd=self.root, env=env, timeout=30
+            ))
+
+        self.assertEqual(check("first", 1)["recomputed_pkgs"], 1)
+        self.assertEqual(check("second", 2)["recomputed_pkgs"], 1)
+        self.assertEqual(check("first", 1)["recomputed_pkgs"], 0)
 
     def test_sysroot_build_and_daemon_persistent_query_check(self):
         std_dir = self.root / "mini_std"

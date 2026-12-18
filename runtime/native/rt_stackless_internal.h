@@ -17,6 +17,7 @@ typedef struct keel_sl_sync_wait {
     keel_os_mutex_t gate;
     keel_os_cond_t cond;
     _Atomic size_t refs;
+    keel_carrier_waker_t carrier;
     bool notified;
     int64_t status;
     int64_t result;

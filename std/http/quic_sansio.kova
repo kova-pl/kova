@@ -1,0 +1,207 @@
+//! In-memory protocol engine. All input slices are borrowed for one call.
+//! Header blocks use alternating NUL-terminated names and values.
+@experimental(reason: "Sans-IO HTTP interfaces are under review")
+package std.http.quic_sansio
+
+import std.bytes.{Bytes}
+import std.internal.opaque.{OpaqueHandle}
+
+extern "C" fn keel_rt_quic_backend_name() -> String
+@no_suspend
+extern "C" fn keel_rt_quic_destroy(p: *mut u8) -> void
+extern "C" fn keel_rt_quic_client_new(first: *const u8, n: usize, second: *const u8, m: usize, err: *mut i32) -> *mut u8
+extern "C" fn keel_rt_quic_server_new(first: *const u8, n: usize, second: *const u8, m: usize, err: *mut i32) -> *mut u8
+extern "C" fn keel_rt_quic_feed_datagram(p: *mut u8, data: *const u8, n: usize, now: i64) -> i32
+extern "C" fn keel_rt_quic_drain_datagram(p: *mut u8, out: *mut u8, cap: usize, now: i64) -> i64
+extern "C" fn keel_rt_quic_next_timeout_ns(p: *mut u8) -> i64
+extern "C" fn keel_rt_quic_handle_expiry(p: *mut u8, now: i64) -> i32
+extern "C" fn keel_rt_quic_open_stream(p: *mut u8) -> i64
+extern "C" fn keel_rt_quic_submit_headers(p: *mut u8, id: i64, data: *const u8, n: usize, fin: i32) -> i32
+extern "C" fn keel_rt_quic_write_stream(p: *mut u8, id: i64, data: *const u8, n: usize, fin: i32) -> i64
+extern "C" fn keel_rt_quic_read_stream(p: *mut u8, id: *mut i64, kind: *mut i32, out: *mut u8, cap: usize) -> i64
+extern "C" fn keel_rt_quic_close_conn(p: *mut u8, code: i64) -> i32
+
+pub enum QuicErr {
+    Invalid,
+    System,
+    Unavailable,
+    Limit,
+    Again,
+}
+
+fn quic_failure(code: i64) -> QuicErr {
+    if code == -2 { return QuicErr.System }
+    if code == -3 { return QuicErr.Unavailable }
+    if code == -4 { return QuicErr.Limit }
+    if code == -5 { return QuicErr.Again }
+    return QuicErr.Invalid
+}
+
+pub fn quic_backend_name() -> String {
+    return unsafe(ffi) { keel_rt_quic_backend_name() } + ""
+}
+
+fn quic_buffer(size: i64) -> Result[Bytes, QuicErr] {
+    let bytes = Bytes.try_with_capacity(size) catch { return Err(QuicErr.System) }
+    return Ok(bytes)
+}
+
+fn quic_input(data: []u8) -> *const u8 {
+    if data.len() == 0 { return unsafe(mem) { ptr.from_addr[*const u8](0) } }
+    return data.as_ptr()
+}
+
+struct QuicTag {}
+
+@unique
+pub struct QuicConn {
+    handle: OpaqueHandle[QuicTag],
+}
+
+impl Drop for QuicConn {
+    fn drop(move self) -> void {
+        let word = self.handle.raw()
+        if word != 0 {
+            let p = unsafe(mem) { ptr.from_addr[*mut u8](builtin.lossy_to[usize](word)) }
+            unsafe(ffi) { keel_rt_quic_destroy(p) }
+        }
+    }
+}
+
+pub enum QuicReadKind {
+    Header,
+    Data,
+    Fin,
+}
+
+pub struct QuicRead {
+    pub kind: QuicReadKind,
+    pub stream_id: i64,
+    pub payload: Bytes,
+}
+
+/// Connections use a single path and the h3 application protocol.
+@unique
+pub struct QuicConfig {
+    first: Bytes,
+    second: Bytes,
+    server: bool,
+}
+
+impl Drop for QuicConfig {
+    fn drop(move self) -> void {
+        let QuicConfig { first, second, server: _ } = move self
+        first.drop()
+        second.drop()
+    }
+}
+
+impl QuicConfig {
+    pub fn client(host: String, trust_pem: []u8) -> Result[QuicConfig, QuicErr] {
+        return QuicConfig.create(host.as_bytes(), trust_pem, false)
+    }
+
+    pub fn server(cert_pem: []u8, key_pem: []u8) -> Result[QuicConfig, QuicErr] {
+        return QuicConfig.create(cert_pem, key_pem, true)
+    }
+
+    fn create(a: []u8, b: []u8, server: bool) -> Result[QuicConfig, QuicErr] {
+        if a.len() == 0 || b.len() == 0 || a.len() > 4194304 || b.len() > 4194304 ||
+            (!server && a.len() > 253) { return Err(QuicErr.Invalid) }
+        let mut first = quic_buffer(a.len())?
+        first.append(a) catch { return Err(QuicErr.System) }
+        let mut second = quic_buffer(b.len())?
+        second.append(b) catch { return Err(QuicErr.System) }
+        return Ok(QuicConfig { first: move first, second: move second, server: server })
+    }
+
+    pub fn connect(self) -> Result[QuicConn, QuicErr] {
+        let server = self.server
+        let a = self.first.as_slice()
+        let b = self.second.as_slice()
+        let mut slot = quic_buffer(4)?
+        let err = unsafe(mem) { ptr.from_addr[*mut i32](builtin.addr(slot.as_mut_ptr())) }
+        let raw = if server {
+            unsafe(ffi) { keel_rt_quic_server_new(quic_input(a), builtin.lossy_to[usize](a.len()), quic_input(b), builtin.lossy_to[usize](b.len()), err) }
+        } else {
+            unsafe(ffi) { keel_rt_quic_client_new(quic_input(a), builtin.lossy_to[usize](a.len()), quic_input(b), builtin.lossy_to[usize](b.len()), err) }
+        }
+        let word = builtin.lossy_to[i64](builtin.addr(raw))
+        if word == 0 {
+            let rc = unsafe(mem) { *err }
+            return Err(quic_failure(builtin.lossy_to[i64](rc)))
+        }
+        return Ok(QuicConn { handle: OpaqueHandle[QuicTag].from_raw(word) })
+    }
+}
+
+impl QuicConn {
+    fn raw(self) -> *mut u8 {
+        return unsafe(mem) { ptr.from_addr[*mut u8](builtin.lossy_to[usize](self.handle.raw())) }
+    }
+
+    pub fn feed_datagram(mut self, data: []u8, now_ns: i64) -> Result[void, QuicErr] {
+        let rc = unsafe(ffi) { keel_rt_quic_feed_datagram(self.raw(), quic_input(data), builtin.lossy_to[usize](data.len()), now_ns) }
+        if rc < 0 { return Err(quic_failure(builtin.lossy_to[i64](rc))) }
+        return Ok(void)
+    }
+
+    pub fn next_timeout_ns(mut self) -> Result[i64, QuicErr] {
+        let rc = unsafe(ffi) { keel_rt_quic_next_timeout_ns(self.raw()) }
+        if rc < 0 { return Err(quic_failure(builtin.lossy_to[i64](rc))) }
+        return Ok(rc)
+    }
+
+    pub fn handle_expiry(mut self, now_ns: i64) -> Result[void, QuicErr] {
+        let rc = unsafe(ffi) { keel_rt_quic_handle_expiry(self.raw(), now_ns) }
+        if rc < 0 { return Err(quic_failure(builtin.lossy_to[i64](rc))) }
+        return Ok(void)
+    }
+
+    pub fn open_stream(mut self) -> Result[i64, QuicErr] {
+        let rc = unsafe(ffi) { keel_rt_quic_open_stream(self.raw()) }
+        if rc < 0 { return Err(quic_failure(builtin.lossy_to[i64](rc))) }
+        return Ok(rc)
+    }
+
+    pub fn submit_headers(mut self, id: i64, data: []u8, fin: bool) -> Result[void, QuicErr] {
+        let rc = unsafe(ffi) { keel_rt_quic_submit_headers(self.raw(), id, quic_input(data), builtin.lossy_to[usize](data.len()), if fin { 1 } else { 0 }) }
+        if rc < 0 { return Err(quic_failure(builtin.lossy_to[i64](rc))) }
+        return Ok(void)
+    }
+
+    pub fn write_stream(mut self, id: i64, data: []u8, fin: bool) -> Result[i64, QuicErr] {
+        let rc = unsafe(ffi) { keel_rt_quic_write_stream(self.raw(), id, quic_input(data), builtin.lossy_to[usize](data.len()), if fin { 1 } else { 0 }) }
+        if rc < 0 { return Err(quic_failure(builtin.lossy_to[i64](rc))) }
+        return Ok(rc)
+    }
+
+    pub fn close_conn(mut self, code: i64) -> Result[void, QuicErr] {
+        let rc = unsafe(ffi) { keel_rt_quic_close_conn(self.raw(), code) }
+        if rc < 0 { return Err(quic_failure(builtin.lossy_to[i64](rc))) }
+        return Ok(void)
+    }
+
+    pub fn drain_datagram(mut self, now_ns: i64) -> Result[Bytes, QuicErr] {
+        let mut out = quic_buffer(1200)?
+        let n = unsafe(ffi) { keel_rt_quic_drain_datagram(self.raw(), out.as_mut_ptr(), 1200, now_ns) }
+        if n < 0 { return Err(quic_failure(n)) }
+        out.set_len(n)
+        return Ok(out)
+    }
+
+    pub fn read_stream(mut self) -> Result[QuicRead, QuicErr] {
+        let mut out = quic_buffer(65536)?
+        let mut slots = quic_buffer(16)?
+        let base = builtin.addr(slots.as_mut_ptr())
+        let id = unsafe(mem) { ptr.from_addr[*mut i64](base) }
+        let tag = unsafe(mem) { ptr.from_addr[*mut i32](base + 8) }
+        let n = unsafe(ffi) { keel_rt_quic_read_stream(self.raw(), id, tag, out.as_mut_ptr(), 65536) }
+        if n < 0 { return Err(quic_failure(n)) }
+        out.set_len(n)
+        let stream = unsafe(mem) { *id }
+        let rc = unsafe(mem) { *tag }
+        let kind = if rc == 1 { QuicReadKind.Header } else if rc == 2 { QuicReadKind.Data } else { QuicReadKind.Fin }
+        return Ok(QuicRead { kind: kind, stream_id: stream, payload: move out })
+    }
+}

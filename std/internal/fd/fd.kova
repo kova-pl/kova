@@ -1,0 +1,89 @@
+//! Shared by nonblocking host sockets and watcher wake pipes.
+package std.internal.fd
+
+import std.internal.task.{is_cancelled}
+import std.bytes.{Bytes}
+import std.io.{IoErr}
+import std.time.{Deadline}
+
+@no_suspend
+extern "C" fn keel_default_reactor() -> usize
+@no_suspend
+extern "C" fn keel_reactor_close_fd(reactor: usize, fd: i64) -> i32
+extern "C" fn keel_cancel_current() -> usize
+// The coroutine lowering routes this symbol through keel_sl_reactor_wait_fd_init
+// and keel_reactor_wait_fd_async. Never poll on the carrier.
+extern "C" fn keel_reactor_wait_fd(reactor: usize, fd: i64, events: u32, cancel: usize, deadline: u64) -> i32
+@no_suspend
+extern "C" fn kova_pal_host_unix_io(fd: i32, data: *mut u8, count: usize, writing: bool) -> i64
+
+pub fn close_fd(fd: i32) {
+    if fd >= 0 {
+        let _ = unsafe { keel_reactor_close_fd(keel_default_reactor(), builtin.to[i64](fd)) }
+    }
+}
+
+pub fn check_limit(limit: Deadline) -> Result[void, IoErr] {
+    if is_cancelled() { return Err(IoErr.Canceled) }
+    if limit.expired() { return Err(IoErr.TimedOut) }
+    return Ok(void)
+}
+
+fn wait_fd(fd: i32, events: u32, limit: Deadline) -> Result[void, IoErr] {
+    check_limit(limit)?
+    let status = unsafe {
+        keel_reactor_wait_fd(keel_default_reactor(), builtin.to[i64](fd), events,
+            keel_cancel_current(), builtin.lossy_to[u64](limit.as_ns()))
+    }
+    return match status {
+        0 => Ok(void),
+        2 => Err(IoErr.Closed),
+        4 => Err(IoErr.Canceled),
+        9 => Err(IoErr.TimedOut),
+        _ => Err(IoErr.Other),
+    }
+}
+
+pub fn wait_fd_readable(fd: i32, limit: Deadline) -> Result[void, IoErr] {
+    return wait_fd(fd, 1, limit)
+}
+
+pub fn wait_fd_writable(fd: i32, limit: Deadline) -> Result[void, IoErr] {
+    return wait_fd(fd, 2, limit)
+}
+
+pub fn read_socket(fd: i32, mut dst: Bytes, limit: Deadline) -> Result[usize, IoErr] {
+    if dst.capacity() == 0 { return Ok(0) }
+    while true {
+        check_limit(limit)?
+        let n = unsafe {
+            kova_pal_host_unix_io(fd, dst.as_mut_ptr(), builtin.lossy_to[usize](dst.capacity()), false)
+        }
+        if n >= 0 {
+            dst.set_len(n)
+            return Ok(builtin.lossy_to[usize](n))
+        }
+        if n != -2 { return Err(IoErr.Other) }
+        wait_fd_readable(fd, limit)?
+    }
+}
+
+pub fn write_socket(fd: i32, mut src: Bytes, limit: Deadline) -> Result[usize, IoErr] {
+    if src.len() == 0 { return Ok(0) }
+    while true {
+        check_limit(limit)?
+        let n = unsafe {
+            kova_pal_host_unix_io(fd, src.as_mut_ptr(), builtin.lossy_to[usize](src.len()), true)
+        }
+        if n >= 0 { return Ok(builtin.lossy_to[usize](n)) }
+        if n != -2 { return Err(IoErr.Other) }
+        wait_fd_writable(fd, limit)?
+    }
+}
+
+extern "C" fn keel_reactor_sleep_ns(reactor: usize, duration: u64, cancel: usize) -> i32
+
+// For portable WNOHANG and LOCK_NB probes without a pollable descriptor.
+pub fn park_retry() -> i32 {
+    return unsafe { keel_reactor_sleep_ns(keel_default_reactor(), 1000000, keel_cancel_current()) }
+}

@@ -1,0 +1,66 @@
+//! Backend-Agnostic M23 Coroutine `$sl_destroy` Emitter.
+//! Split from `pir_coro_lower.kova` to keep compiler modules under 1,500 LOC.
+package stage1.pir.pir_coro_destroy
+
+import stage1.pir.cbpir_format.{
+    CBPIR_NONE, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
+    CBPIR_OP_CAST, CBPIR_OP_NE, CBPIR_OP_PARAM,
+    CbpirInternPool,
+}
+import stage1.pir.pir_coro_frame.{
+    CORO_HDR_FLAGS, CORO_HDR_FRAME_SIZE, CORO_HDR_PARENT, CTX_FLD_FRAME_HEAD,
+    CoroAbiTypes, CoroRtFns, KEEL_CORO_HDR_CANCELLING, KEEL_CORO_HDR_COMPLETED,
+    KEEL_POLL_READY, PirCoroPlan, RawPodBuilder, cf_i64,
+}
+import stage1.pir.pir_coro_lower.{ActiveDefer, LoopTarget, ResumeLowerCtx, emit_drain_cleanups}
+import stage1.storage.vec.{DomainVec}
+
+pub fn coro_emit_sl_destroy(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
+                            plan: PirCoroPlan, sl_destroy_fn: u32,
+                            may_suspend_set: DomainVec[bool],
+                            sl_init_map: DomainVec[u32]) -> Result[void, String] {
+    let mut b = RawPodBuilder.create(); defer b.destroy()
+    let p_frame = b.emit(CBPIR_OP_PARAM, 0, abi.t_ptr_void, 0, 0, 0)
+    let p_ctx = b.emit(CBPIR_OP_PARAM, 0, abi.t_ptr_void, 1, 0, 0)
+    let fp = b.emit(CBPIR_OP_BITCAST, 0, plan.frame_ptr_type_id, p_frame, 0, 0)
+    let free_bb = b.new_block()
+    if plan.cleanups.len() > 0 {
+        let flg = b.load_field(fp, CORO_HDR_FLAGS, abi.t_u32)
+        let c_comp = b.c_scalar(pool, KEEL_CORO_HDR_COMPLETED, abi.t_u32)?
+        let is_done = b.emit(CBPIR_OP_NE, 0, abi.t_bool, b.emit(CBPIR_OP_BIT_AND, 0, abi.t_u32, flg, c_comp, 0), b.c_scalar(pool, 0, abi.t_u32)?, 0)
+        let drain_bb = b.new_block()
+        b.branch(is_done, free_bb, drain_bb, abi.t_void)
+        b.set_block(drain_bb)
+        b.store_field(fp, CORO_HDR_FLAGS, abi.t_u32, abi.t_ptr_u32, b.emit(CBPIR_OP_BIT_OR, 0, abi.t_u32, flg, b.c_scalar(pool, KEEL_CORO_HDR_CANCELLING, abi.t_u32)?, 0), abi.t_void)
+        let mut rctx = ResumeLowerCtx {
+            orig_pod: pool.pods.index_get(cf_i64(plan.pod_idx)), fp: fp, p_ctx: p_ctx,
+            resume_sites: DomainVec[u32].with_capacity(1), resume_blks: DomainVec[u32].with_capacity(1),
+            next_site: 1, loops: DomainVec[LoopTarget].with_capacity(2),
+            active_defers: DomainVec[ActiveDefer].with_capacity(4),
+            result_to_inst: DomainVec[u32].with_capacity(1), cfg_blk_map: DomainVec[u32].with_capacity(1),
+            may_suspend_set: may_suspend_set, sl_init_map: sl_init_map,
+        }
+        defer rctx.destroy()
+        emit_drain_cleanups(pool, abi, rt, plan, mut rctx, mut b, CBPIR_NONE)?
+        b.store_field(fp, CORO_HDR_FLAGS, abi.t_u32, abi.t_ptr_u32, b.emit(CBPIR_OP_BIT_OR, 0, abi.t_u32, b.load_field(fp, CORO_HDR_FLAGS, abi.t_u32), c_comp, 0), abi.t_void)
+        b.jump(free_bb, abi.t_void)
+    } else { b.jump(free_bb, abi.t_void) }
+
+    b.set_block(free_bb)
+    let c_null = b.c_scalar(pool, 0, abi.t_ptr_void)?
+    let pop_bb = b.new_block(); let dealloc_bb = b.new_block()
+    b.branch(b.emit(CBPIR_OP_NE, 0, abi.t_bool, p_ctx, c_null, 0), pop_bb, dealloc_bb, abi.t_void)
+    b.set_block(pop_bb)
+    let ct = b.emit(CBPIR_OP_BITCAST, 0, abi.t_ptr_ctx_head, p_ctx, 0, 0)
+    b.store_field(ct, CTX_FLD_FRAME_HEAD, abi.t_ptr_void, abi.t_ptr_ptr_void, b.load_field(fp, CORO_HDR_PARENT, abi.t_ptr_void), abi.t_void)
+    b.jump(dealloc_bb, abi.t_void)
+    b.set_block(dealloc_bb)
+    let fargs = DomainVec[u32].with_capacity(4); defer fargs.drop()
+    fargs.push(p_ctx); fargs.push(p_frame)
+    fargs.push(b.emit(CBPIR_OP_CAST, 0, abi.t_u64, b.load_field(fp, CORO_HDR_FRAME_SIZE, abi.t_u32), 0, 0))
+    fargs.push(b.load_field(fp, CORO_HDR_FLAGS, abi.t_u32))
+    let _ = b.call_fn(pool, rt.fn_frame_free, fargs, abi.t_void, true)?
+    b.ret(b.c_scalar(pool, builtin.bitcast[u64](KEEL_POLL_READY), abi.t_i32)?, abi.t_void)
+    let _ = b.finalize(pool, sl_destroy_fn, CBPIR_NONE)?
+    return Ok(void)
+}

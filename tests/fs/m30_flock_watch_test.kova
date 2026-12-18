@@ -1,0 +1,149 @@
+package flock_watch_test
+
+import x.fs.watch.{Watcher}
+import std.time.{Deadline, Duration}
+import std.io.{IoErr, Reactor}
+import std.fmt.{fmt_i64}
+import std.bytes.{Bytes}
+import std.fs.capability.{OpenOptions}
+
+import std.fs.{OsFs, ScopedTempDir, read_link, symlink, canonicalize, try_lock_exclusive, lock_shared}
+
+fn expect_busy(path: String) {
+    match try_lock_exclusive(path) {
+        Ok(None) => {},
+        _ => assert(false),
+    }
+}
+
+fn exclusive(path: String) {
+    if let Some(move lock) = try_lock_exclusive(path) catch { assert(false); return } {
+        expect_busy(path)
+        lock.unlock()
+    } else { assert(false) }
+}
+
+@test("exclusive conflicts with shared and exclusive holders until last unlock")
+fn locks() {
+    let fs = OsFs.open(".") catch { assert(false); return }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { assert(false); return }
+    defer { fs.remove(dir) catch { assert(false) } }
+    let path = dir + "/lock"
+    defer { fs.remove(path) catch { assert(false) } }
+    exclusive(path)
+    let a = lock_shared(path) catch { assert(false); return }
+    let b = lock_shared(path) catch { assert(false); return }
+    expect_busy(path)
+    a.unlock()
+    expect_busy(path)
+    b.unlock()
+    exclusive(path)
+}
+
+extern "C" fn keel_rt_host_unlink(path: String) -> i32
+
+@test("symlink text is relative and canonicalization follows the link")
+fn links() {
+    let dir = ScopedTempDir.new(".") catch { assert(false); return }
+    let path = dir.path() + "/link"
+    assert(symlink(".", path).is_ok())
+    assert((read_link(path) catch { "" }) == ".")
+    let target = canonicalize(dir.path()) catch { assert(false); return }
+    assert((canonicalize(path) catch { "" }) == target)
+    assert(unsafe { keel_rt_host_unlink(path) } == 0)
+    assert(dir.close().is_ok())
+    assert(canonicalize(target).is_err())
+}
+
+fn limit() -> Deadline { return Deadline.after(Duration.from_secs(4)) }
+
+@test("watch detects create and in-place modification after a timed-out wait")
+fn changes() {
+    let fs = OsFs.open(".") catch { assert_msg(false, "open root"); return }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { assert_msg(false, "create directory"); return }
+    defer { fs.remove(dir) catch { assert_msg(false, "remove directory") } }
+    let path = dir + "/entry"
+    let mut watcher = Watcher.open(dir) catch { assert_msg(false, "start watcher"); return }
+    defer watcher.close()
+    // FSEvents may include the creation of the root itself.
+    while true {
+        match watcher.next(Deadline.after(Duration.from_ms(30))) {
+            Err(e) => { assert(e == IoErr.TimedOut); break },
+            Ok(_) => {},
+        }
+    }
+    assert_msg(fs.write_atomic(path, "first").is_ok(), "create file")
+    defer { fs.remove(path) catch { assert_msg(false, "remove file") } }
+    let end = limit()
+    while true {
+        let event = watcher.next(end) catch { assert_msg(false, "await create"); return }
+        if event.created { break }
+    }
+    let file = fs.open_file(path, OpenOptions.read_write()) catch { assert_msg(false, "open file"); return }
+    let mut data = Bytes.from_str("second") catch { assert_msg(false, "allocate data"); return }
+    defer data.drop()
+    assert_msg(file.pwrite(0, mut data).is_ok(), "modify file")
+    assert_msg(file.close().is_ok(), "close file")
+    let until = limit()
+    while true {
+        let event = watcher.next(until) catch { assert_msg(false, "await modification"); return }
+        if event.modified { break }
+    }
+}
+
+@test("bounded batch overflow requests a rescan and subsequent waits recover")
+fn overflow() {
+    let fs = OsFs.open(".") catch { assert_msg(false, "open root"); return }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { assert_msg(false, "create directory"); return }
+    defer { fs.remove(dir) catch { assert_msg(false, "remove directory") } }
+    let mut watcher = Watcher.bounded(dir, 1) catch { assert_msg(false, "start bounded watcher"); return }
+    defer watcher.close()
+    for i in 0..12 {
+        assert_msg(fs.write_atomic(dir + "/" + fmt_i64(i), "x").is_ok(), "populate directory")
+    }
+    let timer = Reactor.new()
+    defer timer.destroy()
+    assert_msg(timer.sleep(Duration.from_ms(150)).is_ok(), "wait for batch")
+    let event = watcher.next(limit()) catch { assert_msg(false, "receive batch"); return }
+    assert_msg(event.rescan, "overflow flag")
+    for i in 0..12 {
+        assert_msg(fs.remove(dir + "/" + fmt_i64(i)).is_ok(), "remove entry")
+    }
+    let until = limit()
+    while true {
+        let removed = watcher.next(until) catch { assert_msg(false, "await removal"); return }
+        if removed.removed { break }
+    }
+}
+
+extern "C" fn fcntl(fd: i32, command: i32) -> i32
+
+fn open_count() -> i64 {
+    let mut count = 0
+    for i in 0..512 {
+        if unsafe { fcntl(builtin.lossy_to[i32](i), 1) } >= 0 { count += 1 }
+    }
+    return count
+}
+
+@test("repeated watch shutdown and unlock release all descriptors")
+fn cleanup() {
+    let fs = OsFs.open(".") catch { assert(false); return }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { assert(false); return }
+    defer { fs.remove(dir) catch { assert(false) } }
+    let path = dir + "/file"
+    defer { fs.remove(path) catch { assert(false) } }
+    let warm = Watcher.open(dir) catch { assert(false); return }
+    warm.close()
+    let before = open_count()
+    for i in 0..12 {
+        let watcher = Watcher.open(dir) catch { assert(false); return }
+        exclusive(path)
+        watcher.close()
+    }
+    assert_eq(open_count(), before)
+}

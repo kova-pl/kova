@@ -1,0 +1,292 @@
+//! Owned atomic cells. retain() shares the same storage across tasks.
+//! Invalid orderings fail before accessing the value. Strong CAS returns
+//! (observed value, exchanged), including on a comparison mismatch.
+package std.sync.atomic
+
+import core.atomic.{MemoryOrder, valid_load_order, valid_store_order,
+    valid_rmw_order, valid_cmpxchg_orders, atomic_load_i64, atomic_store_i64,
+    atomic_fetch_add_i64_ordered, atomic_cmpxchg_i64_relaxed_failure}
+import std.mem.{__alloc_state, __free_state}
+
+@experimental(reason: "Atomic API may change")
+pub enum SyncMemoryOrder { Relaxed, Acquire, Release, AcqRel, SeqCst }
+
+@experimental(reason: "Atomic ordering API may change")
+pub enum AtomicErr { InvalidOrder }
+
+fn core_order(order: SyncMemoryOrder) -> MemoryOrder {
+    return match order {
+        .Relaxed => MemoryOrder.Relaxed,
+        .Acquire => MemoryOrder.Acquire,
+        .Release => MemoryOrder.Release,
+        .AcqRel => MemoryOrder.AcqRel,
+        .SeqCst => MemoryOrder.SeqCst,
+    }
+}
+
+// malloc supplies natural alignment. Keep the reference count and payload
+// in separate aligned words. Only the last owner releases the allocation.
+@unique
+struct AtomicCell {
+    base: i64,
+}
+
+impl AtomicCell {
+    fn new(bits: i64) -> AtomicCell {
+        let base = __alloc_state(16)
+        assert_msg(base != 0, "atomic allocation failed")
+        atomic_store_i64(builtin.lossy_to[usize](base), 1, .Relaxed)
+        atomic_store_i64(builtin.lossy_to[usize](base + 8), bits, .Relaxed)
+        return AtomicCell { base: base }
+    }
+
+    fn retain(self) -> AtomicCell {
+        let refs = builtin.lossy_to[usize](self.base)
+        while true {
+            let n = atomic_load_i64(refs, .Relaxed)
+            assert_msg(n < 9223372036854775807, "atomic reference overflow")
+            if atomic_cmpxchg_i64_relaxed_failure(refs, n, n + 1, 0, .Relaxed) {
+                return AtomicCell { base: self.base }
+            }
+        }
+    }
+
+    fn address(self) -> usize { return builtin.lossy_to[usize](self.base + 8) }
+
+    fn load(self, order: SyncMemoryOrder) -> Result[i64, AtomicErr] {
+        let mode = core_order(order)
+        if !valid_load_order(mode) { return Err(AtomicErr.InvalidOrder) }
+        return Ok(atomic_load_i64(self.address(), mode))
+    }
+
+    fn store(self, bits: i64, order: SyncMemoryOrder) -> Result[void, AtomicErr] {
+        let mode = core_order(order)
+        if !valid_store_order(mode) { return Err(AtomicErr.InvalidOrder) }
+        atomic_store_i64(self.address(), bits, mode)
+        return Ok(void)
+    }
+
+    fn add(self, bits: i64, width: i64, order: SyncMemoryOrder) -> Result[i64, AtomicErr] {
+        let mode = core_order(order)
+        if !valid_rmw_order(mode) { return Err(AtomicErr.InvalidOrder) }
+        let addr = self.address()
+        if width == 8 { return Ok(atomic_fetch_add_i64_ordered(addr, bits, mode)) }
+        // Keep widened 32-bit payloads canonical, including across wraparound.
+        while true {
+            let old = atomic_load_i64(addr, .Relaxed)
+            let next = (old + bits) & 4294967295
+            if atomic_cmpxchg_i64_relaxed_failure(addr, old, next, 0, mode) { return Ok(old) }
+        }
+    }
+
+    fn compare(self, expected: i64, desired: i64, success: SyncMemoryOrder,
+        failure: SyncMemoryOrder) -> Result[(i64, bool), AtomicErr] {
+        let yes = core_order(success)
+        let no = core_order(failure)
+        if !valid_rmw_order(yes) || !valid_cmpxchg_orders(yes, no) {
+            return Err(AtomicErr.InvalidOrder)
+        }
+        let addr = self.address()
+        // Only a load with the requested failure order can report mismatch.
+        // Retry if the expected value reappeared after a failed CAS.
+        while true {
+            if atomic_cmpxchg_i64_relaxed_failure(addr, expected, desired, 0, yes) {
+                return Ok((expected, true))
+            }
+            let old = atomic_load_i64(addr, no)
+            if old != expected { return Ok((old, false)) }
+        }
+    }
+}
+
+impl Drop for AtomicCell {
+    fn drop(move self) {
+        let refs = builtin.lossy_to[usize](self.base)
+        if atomic_fetch_add_i64_ordered(refs, -1, .AcqRel) == 1 { __free_state(self.base) }
+    }
+}
+
+@experimental(reason: "Atomic API may change")
+@unique
+pub struct SyncAtomicU32 {
+    cell: AtomicCell,
+}
+
+impl SyncAtomicU32 {
+    pub fn new(value: u32) -> SyncAtomicU32 {
+        return SyncAtomicU32 { cell: AtomicCell.new(builtin.lossy_to[i64](value)) }
+    }
+
+    pub fn retain(self) -> SyncAtomicU32 { return SyncAtomicU32 { cell: self.cell.retain() } }
+
+    pub fn load(self, order: SyncMemoryOrder) -> Result[u32, AtomicErr] {
+        let bits = self.cell.load(order)?
+        return Ok(builtin.lossy_to[u32](bits))
+    }
+
+    pub fn store(self, value: u32, order: SyncMemoryOrder) -> Result[void, AtomicErr] {
+        return self.cell.store(builtin.lossy_to[i64](value), order)
+    }
+
+    pub fn fetch_add(self, value: u32, order: SyncMemoryOrder) -> Result[u32, AtomicErr] {
+        let bits = self.cell.add(builtin.lossy_to[i64](value), sizeof[u32](), order)?
+        return Ok(builtin.lossy_to[u32](bits))
+    }
+
+    pub fn compare_exchange(self, expected: u32, desired: u32, success: SyncMemoryOrder,
+        failure: SyncMemoryOrder) -> Result[(u32, bool), AtomicErr] {
+        let (old, changed) = self.cell.compare(builtin.lossy_to[i64](expected), builtin.lossy_to[i64](desired), success, failure)?
+        return Ok((builtin.lossy_to[u32](old), changed))
+    }
+}
+
+impl Drop for SyncAtomicU32 {
+    fn drop(move self) { self.cell.drop() }
+}
+
+@experimental(reason: "Atomic API may change")
+@unique
+pub struct SyncAtomicU64 {
+    cell: AtomicCell,
+}
+
+impl SyncAtomicU64 {
+    pub fn new(value: u64) -> SyncAtomicU64 {
+        return SyncAtomicU64 { cell: AtomicCell.new(builtin.bitcast[i64](value)) }
+    }
+
+    pub fn retain(self) -> SyncAtomicU64 { return SyncAtomicU64 { cell: self.cell.retain() } }
+
+    pub fn load(self, order: SyncMemoryOrder) -> Result[u64, AtomicErr] {
+        let bits = self.cell.load(order)?
+        return Ok(builtin.bitcast[u64](bits))
+    }
+
+    pub fn store(self, value: u64, order: SyncMemoryOrder) -> Result[void, AtomicErr] {
+        return self.cell.store(builtin.bitcast[i64](value), order)
+    }
+
+    pub fn fetch_add(self, value: u64, order: SyncMemoryOrder) -> Result[u64, AtomicErr] {
+        let bits = self.cell.add(builtin.bitcast[i64](value), sizeof[u64](), order)?
+        return Ok(builtin.bitcast[u64](bits))
+    }
+
+    pub fn compare_exchange(self, expected: u64, desired: u64, success: SyncMemoryOrder,
+        failure: SyncMemoryOrder) -> Result[(u64, bool), AtomicErr] {
+        let (old, changed) = self.cell.compare(builtin.bitcast[i64](expected), builtin.bitcast[i64](desired), success, failure)?
+        return Ok((builtin.bitcast[u64](old), changed))
+    }
+}
+
+impl Drop for SyncAtomicU64 {
+    fn drop(move self) { self.cell.drop() }
+}
+
+@experimental(reason: "Atomic API may change")
+@unique
+pub struct SyncAtomicUsize {
+    cell: AtomicCell,
+}
+
+impl SyncAtomicUsize {
+    pub fn new(value: usize) -> SyncAtomicUsize {
+        return SyncAtomicUsize { cell: AtomicCell.new(builtin.lossy_to[i64](value)) }
+    }
+
+    pub fn retain(self) -> SyncAtomicUsize { return SyncAtomicUsize { cell: self.cell.retain() } }
+
+    pub fn load(self, order: SyncMemoryOrder) -> Result[usize, AtomicErr] {
+        let bits = self.cell.load(order)?
+        return Ok(builtin.lossy_to[usize](bits))
+    }
+
+    pub fn store(self, value: usize, order: SyncMemoryOrder) -> Result[void, AtomicErr] {
+        return self.cell.store(builtin.lossy_to[i64](value), order)
+    }
+
+    pub fn fetch_add(self, value: usize, order: SyncMemoryOrder) -> Result[usize, AtomicErr] {
+        let bits = self.cell.add(builtin.lossy_to[i64](value), sizeof[usize](), order)?
+        return Ok(builtin.lossy_to[usize](bits))
+    }
+
+    pub fn compare_exchange(self, expected: usize, desired: usize, success: SyncMemoryOrder,
+        failure: SyncMemoryOrder) -> Result[(usize, bool), AtomicErr] {
+        let (old, changed) = self.cell.compare(builtin.lossy_to[i64](expected), builtin.lossy_to[i64](desired), success, failure)?
+        return Ok((builtin.lossy_to[usize](old), changed))
+    }
+}
+
+impl Drop for SyncAtomicUsize {
+    fn drop(move self) { self.cell.drop() }
+}
+
+@experimental(reason: "Atomic API may change")
+@unique
+pub struct SyncAtomicI64 {
+    cell: AtomicCell,
+}
+
+impl SyncAtomicI64 {
+    pub fn new(value: i64) -> SyncAtomicI64 {
+        return SyncAtomicI64 { cell: AtomicCell.new(value) }
+    }
+
+    pub fn retain(self) -> SyncAtomicI64 { return SyncAtomicI64 { cell: self.cell.retain() } }
+
+    pub fn load(self, order: SyncMemoryOrder) -> Result[i64, AtomicErr] {
+        let bits = self.cell.load(order)?
+        return Ok(bits)
+    }
+
+    pub fn store(self, value: i64, order: SyncMemoryOrder) -> Result[void, AtomicErr] {
+        return self.cell.store(value, order)
+    }
+
+    pub fn fetch_add(self, value: i64, order: SyncMemoryOrder) -> Result[i64, AtomicErr] {
+        let bits = self.cell.add(value, sizeof[i64](), order)?
+        return Ok(bits)
+    }
+
+    pub fn compare_exchange(self, expected: i64, desired: i64, success: SyncMemoryOrder,
+        failure: SyncMemoryOrder) -> Result[(i64, bool), AtomicErr] {
+        let (old, changed) = self.cell.compare(expected, desired, success, failure)?
+        return Ok((old, changed))
+    }
+}
+
+impl Drop for SyncAtomicI64 {
+    fn drop(move self) { self.cell.drop() }
+}
+
+@experimental(reason: "Atomic API may change")
+@unique
+pub struct SyncAtomicBool {
+    cell: AtomicCell,
+}
+
+impl SyncAtomicBool {
+    pub fn new(value: bool) -> SyncAtomicBool {
+        return SyncAtomicBool { cell: AtomicCell.new(if value { 1 } else { 0 }) }
+    }
+
+    pub fn retain(self) -> SyncAtomicBool { return SyncAtomicBool { cell: self.cell.retain() } }
+
+    pub fn load(self, order: SyncMemoryOrder) -> Result[bool, AtomicErr] {
+        let bits = self.cell.load(order)?
+        return Ok(bits != 0)
+    }
+
+    pub fn store(self, value: bool, order: SyncMemoryOrder) -> Result[void, AtomicErr] {
+        return self.cell.store(if value { 1 } else { 0 }, order)
+    }
+
+    pub fn compare_exchange(self, expected: bool, desired: bool, success: SyncMemoryOrder,
+        failure: SyncMemoryOrder) -> Result[(bool, bool), AtomicErr] {
+        let (old, changed) = self.cell.compare(if expected { 1 } else { 0 }, if desired { 1 } else { 0 }, success, failure)?
+        return Ok((old != 0, changed))
+    }
+}
+
+impl Drop for SyncAtomicBool {
+    fn drop(move self) { self.cell.drop() }
+}

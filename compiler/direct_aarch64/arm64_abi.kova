@@ -1,0 +1,263 @@
+//! LLVM first-class aggregate calling convention. Each leaf names a byte range
+//! in the staged frame. Argument and result registers use independent banks.
+package stage1.direct_aarch64.arm64_abi
+
+import stage1.direct_common.direct_cbpir.{
+    CbpirCursor, direct_fn_uses_large_agg_abi, direct_is_large_kova_agg, enum_tag_size,
+}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError, align_up, i64_to_u32, u32_to_i64}
+import stage1.direct_aarch64.arm64_isa.{CodeBuf, FP, FReg, Reg, SP, X14}
+import stage1.pir.cbpir_format.{
+    CBPIR_FN_COMPACT_RESULT, CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY,
+    CBPIR_NONE, CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION,
+    CBPIR_TY_OPT, CBPIR_TY_RES, CBPIR_TY_STRUCT, CBPIR_TYF_PACKED, CbpirFuncDecl,
+}
+import stage1.storage.vec.{DomainVec}
+
+pub struct AbiLeaf {
+    pub off: i64, pub size: i64, pub fp: bool, pub boolean: bool, pub signed: bool,
+}
+
+pub fn gp_leaf(off: i64, size: i64) -> AbiLeaf {
+    return AbiLeaf { off: off, size: size, fp: false, boolean: false, signed: false }
+}
+
+fn byte_leaves(out: DomainVec[AbiLeaf], off: i64, count: i64, limit: i64) {
+    for i in 0..count {
+        if out.len() >= limit { break }
+        out.push(gp_leaf(off + i, 1))
+    }
+}
+
+fn flatten(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, off: i64, limit: i64) -> Result[void, DirectError] {
+    if out.len() >= limit { return Ok(void) }
+    let l = cur.type_layout(tid)?
+    if l.is_void { out.push(gp_leaf(off, 1)); return Ok(void) }
+    let t = cur.type_row(tid)?
+    if l.is_scalar {
+        out.push(AbiLeaf { off: off, size: l.size, fp: l.is_float, boolean: t.kind == CBPIR_TY_BOOL, signed: l.is_signed })
+    } else if l.is_text {
+        out.push(gp_leaf(off, 8))
+        out.push(gp_leaf(off + 8, 8))
+        out.push(gp_leaf(off + 16, 4))
+        byte_leaves(out, off + 20, 4, limit)
+    } else if t.kind == CBPIR_TY_STRUCT {
+        let first = u32_to_i64(t.extra_start)
+        let count = u32_to_i64(t.extra_len)
+        let packed = (t.flags & CBPIR_TYF_PACKED) != 0
+        let mut custom = packed && t.align > 1
+        for i in 0..count {
+            if (cur.field_row(first + i)?).align > 1 { custom = true; break }
+        }
+        let mut end: i64 = 0
+        for i in 0..count {
+            if out.len() >= limit { break }
+            let f = cur.field_row(first + i)?
+            let fl = cur.payload_layout(f.type_id, 0)?
+            let trap = cur.trap_message(t, f)?
+            let mut alignment: i64 = if packed { 1 } else { fl.align }
+            if u32_to_i64(f.align) > alignment { alignment = u32_to_i64(f.align) }
+            let start = align_up(end, alignment)
+            if custom { byte_leaves(out, off + end, start - end, limit) }
+            if trap { out.push(gp_leaf(off + start, 8)) }
+            else { flatten(cur, out, f.type_id, off + start, limit)? }
+            end = start + (if trap { 8 } else { fl.size })
+        }
+    } else if t.kind == CBPIR_TY_ARRAY {
+        let el = cur.payload_layout(t.first, 0)?
+        if el.size > 0 {
+            for i in 0..(l.size / el.size) {
+                if out.len() >= limit { break }
+                flatten(cur, out, t.first, off + i * el.size, limit)?
+            }
+        }
+    } else if t.kind == CBPIR_TY_OPT || t.kind == CBPIR_TY_RES {
+        if !cur.nullable_opt(tid) {
+            out.push(AbiLeaf { off: off, size: 1, fp: false, boolean: true, signed: false })
+        }
+        flatten(cur, out, t.first, off + (cur.sum_offset(tid, false)?), limit)?
+        if t.kind == CBPIR_TY_RES { flatten(cur, out, t.second, off + (cur.sum_offset(tid, true)?), limit)? }
+    } else if t.kind == CBPIR_TY_ENUM || t.kind == CBPIR_TY_ERRUNION {
+        let width = if t.kind == CBPIR_TY_ENUM { enum_tag_size(t.tag_bits) } else { 4 }
+        out.push(gp_leaf(off, width))
+        byte_leaves(out, off + width, cur.union_capacity(t, 0)?, limit)
+    } else {
+        // Slices, closures and trait objects.
+        out.push(gp_leaf(off, 8))
+        out.push(gp_leaf(off + 8, 8))
+    }
+    return Ok(void)
+}
+
+// AAPCS64 C aggregates use homogeneous FP registers or whole words.
+// A larger non-HFA is passed by address, independently of its leaf count.
+fn homogeneous(fields: DomainVec[AbiLeaf], off: i64, size: i64) -> bool {
+    if fields.len() == 0 || fields.len() > 4 { return false }
+    let width = fields.index_get(0).size
+    if size != width * fields.len() { return false }
+    for i in 0..fields.len() {
+        let f = fields.index_get(i)
+        if !f.fp || f.size != width || f.off != off + i * width { return false }
+    }
+    return true
+}
+
+pub fn is_large_kova_agg(cur: CbpirCursor, tid: u32) -> Result[bool, DirectError] {
+    return direct_is_large_kova_agg(cur, tid, DirectAbi.Aapcs64Darwin)
+}
+
+// Matches PirLowerer::predeclare_functions large_abi_candidates_ predicate.
+pub fn fn_uses_large_agg_abi(cur: CbpirCursor, fd: CbpirFuncDecl) -> Result[bool, DirectError] {
+    return direct_fn_uses_large_agg_abi(cur, fd)
+}
+
+pub fn indirect_c_struct(cur: CbpirCursor, tid: u32) -> Result[bool, DirectError] {
+    if tid == CBPIR_NONE || (cur.type_row(tid)?).kind != CBPIR_TY_STRUCT { return Ok(false) }
+    let l = cur.type_layout(tid)?
+    if l.size <= 16 { return Ok(false) }
+    let fields = DomainVec[AbiLeaf].new()
+    defer fields.drop()
+    flatten(cur, fields, tid, 0, 5)?
+    return Ok(!homogeneous(fields, 0, l.size))
+}
+
+pub fn abi_value(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, slot: i32,
+                 external: bool, result: bool) -> Result[void, DirectError] {
+    let off = builtin.to[i64](slot)
+    if result && cur.is_void(tid) { return Ok(void) }
+    if tid == CBPIR_NONE || (external && cur.is_text(tid)) {
+        out.push(gp_leaf(off, 8))
+    } else if external && (cur.type_row(tid)?).kind == CBPIR_TY_STRUCT {
+        let sl = cur.type_layout(tid)?
+        let size = sl.size
+        let fields = DomainVec[AbiLeaf].new()
+        defer fields.drop()
+        flatten(cur, fields, tid, off, 5)?
+        if homogeneous(fields, off, size) {
+            for i in 0..fields.len() { out.push(fields.index_get(i)) }
+        } else if size <= 16 {
+            // Callers allocate rounded staging slots for C register pairs.
+            if size == 16 && sl.align >= 16 {
+                out.push(gp_leaf(off, 16))
+            } else {
+                if size > 0 { out.push(gp_leaf(off, 8)) }
+                if size > 8 { out.push(gp_leaf(off + 8, 8)) }
+            }
+        } else { return Err(DirectError.Encode("unstaged indirect C aggregate")) }
+    } else {
+        // Seventeen leaves always force sret, regardless of the GP/FP split.
+        flatten(cur, out, tid, off, if result { 17 } else { 513 })?
+    }
+    if out.len() > 512 { return Err(DirectError.Fallback("huge flattened parameter leaf count")) }
+    return Ok(void)
+}
+
+pub fn abi_stack(leaves: DomainVec[AbiLeaf], mac: bool, is_ret: bool) -> i64 {
+    let mut gp: i64 = 0
+    let mut fp: i64 = 0
+    let mut stack: i64 = 0
+    for i in 0..leaves.len() {
+        let a = leaves.index_get(i)
+        if !a.fp && a.size == 16 {
+            // AAPCS64 (Linux): 16-byte aligned integer args align to an even GPR.
+            // Apple arm64 (Darwin) and LLVM return values pack into consecutive GPRs.
+            if !mac && !is_ret && (gp & 1) != 0 { gp += 1 }
+            if gp + 2 <= 8 {
+                gp += 2
+            } else {
+                gp = 8
+                stack = align_up(stack, 16) + 16
+            }
+            continue
+        }
+        let reg = if a.fp { fp } else { gp }
+        if a.fp { fp += 1 } else { gp += 1 }
+        if reg >= 8 {
+            let size: i64 = if mac && a.size <= 4 { 4 } else { 8 }
+            stack = align_up(stack, size) + size
+        }
+    }
+    return align_up(stack, 16)
+}
+
+pub fn adjust_sp(code: CodeBuf, size: i64, reserve: bool) {
+    let hi = i64_to_u32(size / 4096)
+    let lo = i64_to_u32(size % 4096)
+    if reserve {
+        if hi > 0 { code.sub_imm(SP, SP, hi, true, true) }
+        if lo > 0 { code.sub_imm(SP, SP, lo, false, true) }
+    } else {
+        if hi > 0 { code.add_imm(SP, SP, hi, true, true) }
+        if lo > 0 { code.add_imm(SP, SP, lo, false, true) }
+    }
+}
+
+// Incoming transfers write the frame, outgoing transfers read it. Overflow
+// FP values are moved bitwise through a scratch GPR.
+pub fn abi_transfer(code: CodeBuf, leaves: DomainVec[AbiLeaf], mac: bool, incoming: bool, bias: i64, is_ret: bool) {
+    let mut gp: i64 = 0
+    let mut fp: i64 = 0
+    let mut stack: i64 = 0
+    for i in 0..leaves.len() {
+        let a = leaves.index_get(i)
+        let off = a.off + bias
+        if !a.fp && a.size == 16 {
+            if !mac && !is_ret && (gp & 1) != 0 { gp += 1 }
+            if gp + 2 <= 8 {
+                let r_lo = Reg { raw: builtin.truncate[u8](gp) }
+                let r_hi = Reg { raw: builtin.truncate[u8](gp + 1) }
+                gp += 2
+                if incoming {
+                    code.str_uoff(r_lo, SP, off, 8)
+                    code.str_uoff(r_hi, SP, off + 8, 8)
+                } else {
+                    code.ldr_uoff(r_lo, SP, off, 8, false)
+                    code.ldr_uoff(r_hi, SP, off + 8, 8, false)
+                }
+            } else {
+                gp = 8
+                stack = align_up(stack, 16)
+                if incoming {
+                    code.ldr_uoff(X14, FP, 16 + stack, 8, false)
+                    code.str_uoff(X14, SP, off, 8)
+                    code.ldr_uoff(X14, FP, 16 + stack + 8, 8, false)
+                    code.str_uoff(X14, SP, off + 8, 8)
+                } else {
+                    code.ldr_uoff(X14, SP, off, 8, false)
+                    code.str_uoff(X14, SP, stack, 8)
+                    code.ldr_uoff(X14, SP, off + 8, 8, false)
+                    code.str_uoff(X14, SP, stack + 8, 8)
+                }
+                stack += 16
+            }
+            continue
+        }
+        let reg = if a.fp { fp } else { gp }
+        if a.fp { fp += 1 } else { gp += 1 }
+        if reg >= 8 {
+            let size: i64 = if mac && a.size <= 4 { 4 } else { 8 }
+            stack = align_up(stack, size)
+            if incoming {
+                code.ldr_uoff(X14, FP, 16 + stack, a.size, false)
+                if a.boolean { code.and_imm1(X14, X14) }
+                code.str_uoff(X14, SP, off, a.size)
+            } else {
+                code.ldr_uoff(X14, SP, off, a.size, a.signed)
+                code.str_uoff(X14, SP, stack, if a.size <= 4 { 4 } else { 8 })
+            }
+            stack += size
+        } else if a.fp {
+            let r = FReg { raw: builtin.truncate[u8](reg) }
+            if incoming { code.str_fp_uoff(r, SP, off, a.size == 8) }
+            else { code.ldr_fp_uoff(r, SP, off, a.size == 8) }
+        } else {
+            let r = Reg { raw: builtin.truncate[u8](reg) }
+            if incoming {
+                if a.boolean { code.and_imm1(r, r) }
+                code.str_uoff(r, SP, off, a.size)
+            } else {
+                code.ldr_uoff(r, SP, off, a.size, a.signed)
+            }
+        }
+    }
+}

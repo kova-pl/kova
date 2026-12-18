@@ -5,6 +5,7 @@
 #include <llvm/IR/GlobalVariable.h>
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 
 namespace keel::pir {
@@ -195,6 +196,37 @@ bool PirTypeCache::define_named_types(std::string& err) {
         } else if (t.kind == cbpir::CBPIR_TY_ENUM) {
             auto* st = llvm::cast<llvm::StructType>(cache_[i]);
             if (!build_enum_body(i, st, err)) return false;
+        }
+    }
+    // Pass 3: detect any cyclic by-value StructType before LLVM TypeFinder/BitcodeWriter.
+    {
+        std::unordered_map<const llvm::Type*, int> color;
+        std::function<bool(const llvm::Type*, std::string&)> dfs = [&](const llvm::Type* ty, std::string& cycle_name) -> bool {
+            if (!ty) return false;
+            int& c = color[ty];
+            if (c == 1) {
+                if (auto* st = llvm::dyn_cast<llvm::StructType>(ty)) {
+                    cycle_name = st->hasName() ? st->getName().str() : "<anon-struct>";
+                } else {
+                    cycle_name = "<non-struct>";
+                }
+                return true;
+            }
+            if (c == 2) return false;
+            c = 1;
+            for (const llvm::Type* sub : ty->subtypes()) {
+                if (dfs(sub, cycle_name)) return true;
+            }
+            c = 2;
+            return false;
+        };
+        for (uint32_t i = 0; i < view_.type_count; ++i) {
+            if (!cache_[i]) continue;
+            std::string cname;
+            if (dfs(cache_[i], cname)) {
+                err = "cbpir: cyclic by-value LLVM type detected: " + cname;
+                return false;
+            }
         }
     }
     return true;
@@ -665,7 +697,10 @@ const PirStructLayoutInfo* PirTypeCache::get_struct_fields(uint32_t type_id, std
     if (!ty) return nullptr;
     it = struct_info_.find(type_id);
     if (it != struct_info_.end()) return &it->second;
-    err = "cbpir: type is not a struct";
+    const auto* rt = raw_type(type_id);
+    err = "cbpir: type is not a struct (type_id=" + std::to_string(type_id) +
+          ", kind=" + std::to_string(rt ? static_cast<unsigned>(rt->kind) : 999u) +
+          ", name=" + std::string(rt ? view_.sym_str(rt->name_sym) : "<null>") + ")";
     return nullptr;
 }
 
@@ -684,8 +719,8 @@ bool PirTypeCache::is_dps_sret_eligible(uint32_t fn_id, std::string& err) {
     if (fn_id >= view_.func_count) return false;
     const auto& f = view_.funcs[fn_id];
     if ((f.flags & cbpir::CBPIR_FN_DPS_SRET) != 0u) return true;
-    if (!config_.optimized || config_.has_shard || config_.shared() || config_.is_wasm ||
-        config_.is_windows) {
+    if (!config_.optimized || config_.has_shard || config_.shared() || config_.package_object() ||
+        config_.is_wasm || config_.is_windows) {
         return false;
     }
     if ((f.flags & (cbpir::CBPIR_FN_EXTERN | cbpir::CBPIR_FN_IMPORTED | cbpir::CBPIR_FN_PACKAGE_ABI |

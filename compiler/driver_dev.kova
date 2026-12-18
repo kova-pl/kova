@@ -1,8 +1,5 @@
-//! Interactive development hot-reload loop (`kova dev`).
-//! Watches `.kova` source trees, runs incremental Debug (`--opt=0`) builds via
-//! the warm `kova daemon` (or an in-process warm frontend/codegen scope), and
-//! either pushes relocated `.o` / executable images over AF_UNIX UDS hotpatch
-//! or cleanly restarts the child process on each valid save.
+//! Daemon-bound development loop. The subscription lives across builds.
+//! Reconcile content on events and after reconnect to recover missed edits.
 package kova_stage1
 
 import daemon_protocol
@@ -22,29 +19,21 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder}
-import std.mem.{ArenaMgr}
+import build_fetch.{fetch_manifest_destroy}
+import stage1.storage.manifest.{domain_workspace_release}
 import std.process.{env_get}
 import std.text.{copy_string, starts_with, trim}
 
 extern "C" fn keel_rt_host_file_size(path: String) -> i64
 extern "C" fn keel_rt_host_get_pid() -> i64
 extern "C" fn keel_rt_host_sleep_ms(ms: i64)
-extern "C" fn keel_rt_host_daemon_set_in_server(active: i32)
-extern "C" fn keel_rt_host_stdio_capture_begin(state: *mut i32) -> i32
-extern "C" fn keel_rt_host_stdio_capture_end(state: *mut i32, sizes: *mut i64) -> i32
-extern "C" fn keel_rt_host_set_args(argc: i32, argv: i64)
 extern "C" fn keel_rt_host_environ() -> i64
-extern "C" fn keel_rt_host_read(fd: i32, buffer: *mut u8, count: i64) -> i64
 extern "C" fn keel_rt_host_unlink(path: String) -> i32
 extern "C" fn keel_os_cwd() -> String
 extern "C" fn kova_pal_host_spawn(path: String, cwd: String, argv: i64, envp: i64, mode: i32) -> i64
 extern "C" fn kill(pid: i32, sig: i32) -> i32
 extern "C" fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32
 
-const DEV_DEFAULT_POLL_MS: i64 = 100
-const DEV_MIN_POLL_MS: i64 = 10
-const DEV_MAX_POLL_MS: i64 = 60000
-const DEV_MAX_CAPTURE_BYTES: i64 = 16777216
 const DEV_MAX_HASH_FILE_BYTES: i64 = 16777216
 const DEV_SIGTERM: i32 = 15
 const DEV_SIGKILL: i32 = 9
@@ -57,9 +46,7 @@ pub fn driver_dev_usage() -> String {
         "  --restart                     Restart child process on each successful build\n" +
         "  --once                        Run one initial Debug build and exit\n" +
         "  --cycles <N>                  Run bounded N build/reload cycles (N >= 1)\n" +
-        "  --poll-ms <N>                 File-watch poll interval in ms (default 100)\n" +
         "  --json                        Emit newline-delimited JSON status events\n" +
-        "  --no-daemon                   Skip kova daemon DevSession registration and RPC builds\n" +
         "  --socket <path>               Override kova daemon Unix domain socket path\n" +
         "  -o <path>                     Output executable path\n" +
         "  -h, --help                    Show this help message\n"
@@ -75,9 +62,7 @@ struct DevOptions {
     restart: bool,
     once: bool,
     cycles: i64,
-    poll_ms: i64,
     json_mode: bool,
-    no_daemon: bool,
     help: bool,
 }
 
@@ -124,9 +109,7 @@ fn dev_parse_options(argv: DomainVec[String]) -> Result[DevOptions, String] {
         restart: false,
         once: false,
         cycles: 0,
-        poll_ms: DEV_DEFAULT_POLL_MS,
         json_mode: false,
-        no_daemon: false,
         help: false,
     }
     let mut ok = false
@@ -150,7 +133,6 @@ fn dev_parse_options(argv: DomainVec[String]) -> Result[DevOptions, String] {
         if arg == "--restart" { opts.restart = true; continue }
         if arg == "--once" { opts.once = true; continue }
         if arg == "--json" { opts.json_mode = true; continue }
-        if arg == "--no-daemon" { opts.no_daemon = true; continue }
         if !starts_with(arg, "-") {
             if opts.entry != "" {
                 return Err("kova dev: expected a single entry file or project directory, got extra `" + arg + "`")
@@ -172,7 +154,7 @@ fn dev_parse_options(argv: DomainVec[String]) -> Result[DevOptions, String] {
             p += 1
         }
         if name == "--watch" || name == "--hotpatch-sock" || name == "--cycles" ||
-           name == "--poll-ms" || name == "--socket" || name == "-o" {
+           name == "--socket" || name == "-o" {
             if !has_eq {
                 if i >= argv.len() {
                     return Err("kova dev: missing value for " + name)
@@ -199,14 +181,6 @@ fn dev_parse_options(argv: DomainVec[String]) -> Result[DevOptions, String] {
                     return Err("kova dev: --cycles must be >= 1")
                 }
                 opts.cycles = builtin.lossy_to[i64](parsed)
-            } else if name == "--poll-ms" {
-                let Some(parsed) = driver_unsigned(value) else {
-                    return Err("kova dev: invalid --poll-ms value `" + value + "`")
-                }
-                let raw = builtin.lossy_to[i64](parsed)
-                opts.poll_ms = if raw < DEV_MIN_POLL_MS { DEV_MIN_POLL_MS }
-                    else if raw > DEV_MAX_POLL_MS { DEV_MAX_POLL_MS }
-                    else { raw }
             }
             continue
         }
@@ -285,7 +259,7 @@ fn dev_collect_initial_snapshot(entry: String, workspace_root: String,
     }
 }
 
-fn dev_poll_changes(watch_roots: DomainVec[String], watched: DomainVec[DevWatchEntry],
+fn dev_rescan_changes(watch_roots: DomainVec[String], watched: DomainVec[DevWatchEntry],
                     changed: DomainVec[String]) {
     changed.clear()
     if let Ok(discovered) = driver_discover_sources(watch_roots) {
@@ -336,112 +310,8 @@ fn dev_free_c_argv(table: i64, storage: DomainVec[i64]) {
     storage.drop()
 }
 
-fn dev_read_capture_fd(fd: i32, size: i64) -> String {
-    if fd < 0 || size <= 0 { return "" }
-    let cap = if size > DEV_MAX_CAPTURE_BYTES { DEV_MAX_CAPTURE_BYTES } else { size }
-    let mut bytes = DomainBytes.try_with_capacity(cap) catch { return "" }
-    defer bytes.drop()
-    let mut offset: i64 = 0
-    while offset < cap {
-        let dst = unsafe { ptr.from_addr[*mut u8](builtin.addr(bytes.as_mut_ptr()) + builtin.lossy_to[usize](offset)) }
-        let got = unsafe { keel_rt_host_read(fd, dst, cap - offset) }
-        if got <= 0 { break }
-        offset += got
-    }
-    bytes.set_len(offset)
-    if let Ok(text) = bytes.to_str() { return text }
-    let out = buf_new()
-    defer { unsafe { keel_buf_free(out) } }
-    let mut i: i64 = 0
-    while i < offset {
-        let b = builtin.to[i64](bytes.at(i) ?? { 0 })
-        if b == 0 || b >= 128 { buf_push_byte(out, 63) } else { buf_push_byte(out, b) }
-        i += 1
-    }
-    return copy_string(buf_as_str(out))
-}
-
-@allow(W1210, reason: "Each in-process dev build cycle runs inside its own bounded build arena")
-fn dev_build_in_process(build_argv: DomainVec[String], compiler_exe: String,
-                        orig_argc: i32, orig_c_argv: i64,
-                        exec_fn: fn(DomainVec[String], String) -> i64,
-                        reset_fn: fn() -> void) -> DevBuildOutcome {
-    let t0 = driver_daemon_now_ms()
-    let req_storage = DomainVec[i64].new()
-    let req_c_argv = dev_build_c_argv(build_argv, req_storage)
-    defer dev_free_c_argv(req_c_argv, req_storage)
-    if req_c_argv == 0 {
-        return DevBuildOutcome {
-            ok: false, exit_code: 1, stdout: "", stderr: "cannot allocate build argv",
-            elapsed_ms: driver_daemon_now_ms() - t0, used_daemon: false,
-        }
-    }
-    unsafe {
-        keel_rt_host_set_args(builtin.lossy_to[i32](build_argv.len()), req_c_argv)
-        keel_rt_host_daemon_set_in_server(1)
-    }
-    defer {
-        unsafe {
-            keel_rt_host_daemon_set_in_server(0)
-            keel_rt_host_set_args(orig_argc, orig_c_argv)
-        }
-    }
-    let mut cap_state_buf = DomainBytes.try_with_capacity(16) catch {
-        return DevBuildOutcome {
-            ok: false, exit_code: 1, stdout: "", stderr: "cannot allocate capture state",
-            elapsed_ms: driver_daemon_now_ms() - t0, used_daemon: false,
-        }
-    }
-    defer cap_state_buf.drop()
-    cap_state_buf.set_len(16)
-    let mut cap_sizes_buf = DomainBytes.try_with_capacity(16) catch {
-        return DevBuildOutcome {
-            ok: false, exit_code: 1, stdout: "", stderr: "cannot allocate capture sizes",
-            elapsed_ms: driver_daemon_now_ms() - t0, used_daemon: false,
-        }
-    }
-    defer cap_sizes_buf.drop()
-    cap_sizes_buf.set_len(16)
-    let cap_state_ptr = unsafe { builtin.ptr_cast[*mut i32](cap_state_buf.as_mut_ptr()) }
-    let cap_sizes_ptr = unsafe { builtin.ptr_cast[*mut i64](cap_sizes_buf.as_mut_ptr()) }
-    let captured = unsafe { keel_rt_host_stdio_capture_begin(cap_state_ptr) } == 0
-
-    let build_arena = ArenaMgr.unbounded()
-    let exit_code = with (mem: build_arena) {
-        let rc = exec_fn(build_argv, compiler_exe)
-        reset_fn()
-        rc
-    }
-    build_arena.destroy()
-
-    let mut out_text = ""
-    let mut err_text = ""
-    if captured {
-        let _ = unsafe { keel_rt_host_stdio_capture_end(cap_state_ptr, cap_sizes_ptr) }
-        let state_addr = unsafe { builtin.lossy_to[i64](builtin.addr(cap_state_buf.as_mut_ptr())) }
-        let sizes_addr = unsafe { builtin.lossy_to[i64](builtin.addr(cap_sizes_buf.as_mut_ptr())) }
-        let out_fd = unsafe { ptr_load[i32](state_addr, 2) }
-        let err_fd = unsafe { ptr_load[i32](state_addr, 3) }
-        let out_len = unsafe { ptr_load[i64](sizes_addr, 0) }
-        let err_len = unsafe { ptr_load[i64](sizes_addr, 1) }
-        out_text = dev_read_capture_fd(out_fd, out_len)
-        err_text = dev_read_capture_fd(err_fd, err_len)
-    }
-    return DevBuildOutcome {
-        ok: exit_code == 0,
-        exit_code: exit_code,
-        stdout: out_text,
-        stderr: err_text,
-        elapsed_ms: driver_daemon_now_ms() - t0,
-        used_daemon: false,
-    }
-}
-
 fn dev_run_build(entry: String, output_bin: String, obj_path: String,
-                 compiler_exe: String, daemon_sock: String,
-                 orig_argc: i32, orig_c_argv: i64,
-                 exec_fn: fn(DomainVec[String], String) -> i64,
-                 reset_fn: fn() -> void) -> DevBuildOutcome {
+                 compiler_exe: String, daemon_sock: String) -> Option[DevBuildOutcome] {
     let build_argv = DomainVec[String].new()
     defer build_argv.drop()
     build_argv.push(compiler_exe)
@@ -454,20 +324,52 @@ fn dev_run_build(entry: String, output_bin: String, obj_path: String,
         build_argv.push("--keep-obj")
         build_argv.push(obj_path)
     }
-    if daemon_sock != "" {
-        let t0 = driver_daemon_now_ms()
-        if let Some(resp) = driver_daemon_exec_capture(compiler_exe, daemon_sock, build_argv) {
-            return DevBuildOutcome {
-                ok: resp.exit_code == 0,
-                exit_code: resp.exit_code,
-                stdout: resp.stdout,
-                stderr: resp.stderr,
-                elapsed_ms: driver_daemon_now_ms() - t0,
-                used_daemon: true,
+    let t0 = driver_daemon_now_ms()
+    let Some(resp) = driver_daemon_exec_capture(compiler_exe, daemon_sock, build_argv) else { return None }
+    return Some(DevBuildOutcome {
+        ok: resp.exit_code == 0, exit_code: resp.exit_code,
+        stdout: resp.stdout, stderr: resp.stderr,
+        elapsed_ms: driver_daemon_now_ms() - t0, used_daemon: true,
+    })
+}
+
+fn dev_add_dependency_roots(workspace: String, roots: DomainVec[String]) {
+    let pending = DomainVec[String].new()
+    defer pending.drop()
+    pending.push(workspace)
+    let mut index: i64 = 0
+    while index < pending.len() {
+        let root = pending.index_get(index)
+        index += 1
+        let file = hpb_manifest_file(root)
+        if file == "" { continue }
+        let owner = hpb_find_workspace(root) catch { None }
+        defer { if let Some(w) = owner { domain_workspace_release(w.manifest) } }
+        let parsed = hpb_manifest(root, file, owner) catch { continue }
+        defer fetch_manifest_destroy(parsed)
+        let mut group: i64 = 0
+        while group < 3 {
+            for dep in hpb_dependency_group(parsed.manifest, group) {
+                if dep.path == "" { continue }
+                let path = hps_real(hpb_absolute(root, dep.path))
+                if path == "" { continue }
+                dev_unique_str_push(pending, path)
+                dev_unique_str_push(roots, path)
             }
+            group += 1
         }
     }
-    return dev_build_in_process(build_argv, compiler_exe, orig_argc, orig_c_argv, exec_fn, reset_fn)
+}
+
+fn dev_subscribe(exe: String, socket: String, id: String, root: String, opts: DevOptions,
+                 roots: DomainVec[String]) -> i32 {
+    let dirs = DomainVec[String].new()
+    defer dirs.drop()
+    for path in roots {
+        let dir = if canonical_file(path) != "" { host_path_dirname(path) } else { path }
+        dev_unique_str_push(dirs, dir)
+    }
+    return driver_daemon_attach(exe, socket, id, root, opts.entry, opts.hotpatch_sock, dirs)
 }
 
 fn dev_read_c_err_buf(buf: DomainBytes) -> String {
@@ -541,7 +443,8 @@ fn dev_run_hotpatch(output_bin: String, obj_path: String, socket: String, cycle:
 
     // Fallback: publish executable image over KLHP STAGE_IMAGE / COMMIT_IMAGE.
     let now_ns = unsafe { keel_monotonic_now_ns() }
-    let deadline: u64 = (if now_ns < 0 { 0 } else { builtin.lossy_to[u64](now_ns) }) + 500000000
+    let base_ns: u64 = if now_ns < 0 { 0 } else { builtin.lossy_to[u64](now_ns) }
+    let deadline: u64 = base_ns + 500000000
     let fd = unsafe { keel_rt_host_unix_connect(socket, deadline) }
     if fd < 0 {
         let msg = if jitlink_err != "" { jitlink_err } else { "hotpatch listener unavailable at " + socket }
@@ -787,9 +690,7 @@ fn dev_emit_stop(json_mode: bool, out: fn(String) -> bool, cycles: i64, reason: 
 }
 
 pub fn driver_dev_cli(argv: DomainVec[String], compiler: String,
-                      out: fn(String) -> bool, err: fn(String) -> bool,
-                      exec_fn: fn(DomainVec[String], String) -> i64,
-                      prewarm_fn: fn() -> void, reset_fn: fn() -> void) -> i64 {
+                      out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
     let opts = dev_parse_options(argv) catch error {
         return driver_write(error + "\n", err, DRIVER_USAGE)
     }
@@ -827,7 +728,7 @@ pub fn driver_dev_cli(argv: DomainVec[String], compiler: String,
 
     let watched = DomainVec[DevWatchEntry].new()
     defer watched.drop()
-    dev_collect_initial_snapshot(opts.entry, workspace_root, watch_roots, watched)
+    dev_add_dependency_roots(workspace_root, watch_roots)
 
     let staging_dir = scratch_directory()
     if staging_dir == "" {
@@ -839,30 +740,17 @@ pub fn driver_dev_cli(argv: DomainVec[String], compiler: String,
         let exe = unsafe { keel_rt_host_executable() }
         if exe != "" { exe } else { hps_compiler_path(compiler) }
     }
-    let orig_storage = DomainVec[i64].new()
-    let orig_c_argv = dev_build_c_argv(argv, orig_storage)
-    defer dev_free_c_argv(orig_c_argv, orig_storage)
-    let orig_argc = builtin.lossy_to[i32](argv.len())
-
-    // Register DevSession with running kova daemon (if available and enabled).
-    let mut daemon_sock = ""
-    let mut daemon_session_id = ""
-    if !opts.no_daemon {
-        let req_sid = "dev-" + i64_text(unsafe { keel_rt_host_get_pid() })
-        if let Some((sock, sid)) = driver_daemon_dev_register(
-            compiler_exe, opts.daemon_sock, req_sid, workspace_root, opts.entry, opts.hotpatch_sock, watch_roots
-        ) {
-            daemon_sock = sock
-            daemon_session_id = sid
-        }
+    let daemon_sock = daemon_resolve_socket(opts.daemon_sock, daemon_compiler_digest(compiler_exe))
+    let daemon_session_id = "dev-" + i64_text(unsafe { keel_rt_host_get_pid() })
+    let mut events = dev_subscribe(compiler_exe, daemon_sock, daemon_session_id, workspace_root, opts, watch_roots)
+    if events < 0 {
+        return driver_write("kova dev: cannot attach to daemon at " + daemon_sock + "\n", err, DRIVER_FAILURE)
     }
-    defer {
-        if daemon_sock != "" && daemon_session_id != "" {
-            let _ = driver_daemon_dev_unregister(daemon_sock, daemon_session_id)
-        }
-    }
-    if daemon_sock == "" {
-        prewarm_fn()
+    defer host_uds_close(events)
+    unsafe { keel_rt_host_daemon_install_signals() }
+    dev_collect_initial_snapshot(opts.entry, workspace_root, watch_roots, watched)
+    for root in watch_roots {
+        let _ = dev_watch_add_file(watched, host_path_join(root, "mod.kova"))
     }
 
     let has_hotpatch = opts.hotpatch_sock != ""
@@ -883,8 +771,6 @@ pub fn driver_dev_cli(argv: DomainVec[String], compiler: String,
     }
 
     let max_cycles: i64 = if opts.once { 1 } else { opts.cycles }
-    let watcher = host_watch_signals()
-    defer host_watch_close(watcher)
 
     let changed = DomainVec[String].new()
     defer changed.drop()
@@ -920,8 +806,20 @@ pub fn driver_dev_cli(argv: DomainVec[String], compiler: String,
         } else {
             ""
         }
-        let build_res = dev_run_build(opts.entry, built_bin, obj_path, compiler_exe, daemon_sock,
-                                      orig_argc, orig_c_argv, exec_fn, reset_fn)
+        let mut result = dev_run_build(opts.entry, built_bin, obj_path, compiler_exe, daemon_sock)
+        if result.is_none() && unsafe { keel_rt_host_daemon_stop_requested() } == 0 {
+            host_uds_close(events)
+            events = dev_subscribe(compiler_exe, daemon_sock, daemon_session_id, workspace_root, opts, watch_roots)
+            if events >= 0 {
+                result = dev_run_build(opts.entry, built_bin, obj_path, compiler_exe, daemon_sock)
+            }
+        }
+        let Some(build_res) = result else {
+            let _ = err("kova dev: daemon build connection lost\n")
+            stop_reason = "disconnected"
+            last_build_ok = false
+            break
+        }
         last_build_ok = build_res.ok
         if !build_res.ok {
             if !dev_emit_error(opts.json_mode, out, err, cycle, build_res) {
@@ -975,19 +873,27 @@ pub fn driver_dev_cli(argv: DomainVec[String], compiler: String,
         // Wait for next file change or shutdown signal.
         changed.clear()
         while changed.is_empty() {
-            let now_ns = unsafe { keel_monotonic_now_ns() }
-            let deadline_ns = now_ns + opts.poll_ms * 1000000
-            if unsafe { keel_signal_wait_current(watcher, deadline_ns) } != 0 {
+            if unsafe { keel_rt_host_daemon_stop_requested() } != 0 {
                 stopped_by_signal = true
                 stop_reason = "signal"
                 break
             }
-            if active_pid > 0 && dev_child_reaped(active_pid) {
-                active_pid = -1
+            if active_pid > 0 && dev_child_reaped(active_pid) { active_pid = -1 }
+            let _ = unsafe { kd_add(events) }
+            if unsafe { kd_poll(1000) } <= 0 { continue }
+            if daemon_receive(events, KD_EVENT, daemon_deadline_ms(2000)).is_err() {
+                host_uds_close(events)
+                events = dev_subscribe(compiler_exe, daemon_sock, daemon_session_id, workspace_root, opts, watch_roots)
+                if events < 0 {
+                    let _ = err("kova dev: daemon reconnect failed\n")
+                    stop_reason = "disconnected"
+                    last_build_ok = false
+                    break
+                }
             }
-            dev_poll_changes(watch_roots, watched, changed)
+            dev_rescan_changes(watch_roots, watched, changed)
         }
-        if stopped_by_signal {
+        if stopped_by_signal || events < 0 {
             break
         }
     }

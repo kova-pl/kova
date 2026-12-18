@@ -197,7 +197,7 @@ fn main() -> i64 {
     return lkp_with_body_source[i64](source, None, |bodies: LkpBodySource| -> Result[i64, String] {
         let contracts = DomainVec[PirEffectContract].new()
         defer contracts.drop()
-        let (pir, verification) = try lkp_pir_build_source(bodies, "read_set.kova", views, contracts, Some(reads))
+        let (pir, verification) = lkp_pir_build_source(bodies, "read_set.kova", views, contracts, Some(reads))?
         defer pir.destroy()
         match verification { PirVerification.Published => {}, _ => { return Ok(2) }, }
         return Ok(check_reads(pir, digest))

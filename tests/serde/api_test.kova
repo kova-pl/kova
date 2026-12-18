@@ -1,0 +1,255 @@
+import std.collections.{Vec}
+import std.serde.{serde, Encoder, Decoder, Serialize, Deserialize, Event, SerdePathError, failure, serialize_value, EnumIndex, JsonEncoder, JsonDecoder, deserialize_value}
+@serde(deny_unknown_fields: true)
+pub struct Sample {
+    @serde(rename: "key")
+    pub id: i64,
+}
+@test
+fn field_policy() {
+    let err = failure("$.key", "missing")
+    assert_eq(err.path, "$.key")
+}
+
+struct Counter { count: i64 }
+impl Encoder for Counter {
+    type Err = SerdePathError
+    fn emit(mut self, event: Event) -> Result[void, SerdePathError] {
+        match event { Event.Variant(name) => { assert_eq(name, "yes") }, _ => {} }
+        self.count += 1
+        return Ok(void)
+    }
+}
+@test
+fn event_contract() {
+    let mut sink = Counter { count: 0 }
+    sink.emit(Event.Null) catch { assert(false) }
+    assert_eq(sink.count, 1)
+}
+
+@test
+fn reflected_events() {
+    let mut sink = Counter { count: 0 }
+    serialize_value[Sample, Counter](Sample { id: 1 }, mut sink) catch { assert(false) }
+    assert_eq(sink.count, 4)
+}
+
+pub enum Mode {
+    @serde(rename: "yes")
+    On,
+    Off,
+}
+impl EnumIndex for Mode {
+    pub fn ordinal(self) -> i64 { return if self == Mode.On { 0 } else { 1 } }
+    pub fn from_ordinal(index: i64) -> Option[Mode] {
+        return Some(if index == 0 { Mode.On } else { Mode.Off })
+    }
+}
+
+@test
+fn compound_events() {
+    let mut sink = Counter { count: 0 }
+    let mut values = Vec[Option[Mode]].new()
+    values.push(Some(Mode.On))
+    values.push(None)
+    serialize_value[Vec[Option[Mode]], Counter](move values, mut sink) catch { assert(false) }
+    assert_eq(sink.count, 5)
+}
+
+@test
+fn json_events() {
+    let mut enc = JsonEncoder.new()
+    serialize_value[Sample, JsonEncoder](Sample { id: 4 }, mut enc) catch { assert(false) }
+    let raw = enc.finish()
+    assert_eq(raw, "{\"key\":4}")
+    let dec = JsonDecoder.open(raw)
+    dec.begin_map() catch { assert(false) }
+    assert_eq(dec.next_field() catch { None }, Some("key"))
+    assert_eq(dec.integer() catch { 0 }, 4)
+    let end: Option[String] = None; assert_eq(dec.next_field() catch { Some("") }, end)
+    dec.finish() catch { assert(false) }
+}
+
+@test
+fn decode_sample() {
+    let value = deserialize_value[Sample, JsonDecoder](JsonDecoder.open("{\"key\":4}")) catch { assert(false); return }
+    assert_eq(value.id, 4)
+}
+
+pub struct Payload {
+    pub items: Vec[Mode],
+    pub sample: Sample,
+    pub note: Option[String],
+    pub size: u8 = 3,
+}
+
+@test
+fn decode_compound() {
+    let value = deserialize_value[Payload, JsonDecoder](JsonDecoder.open("{\"sample\":{\"key\":7},\"items\":[\"yes\",\"Off\"]}")) catch { assert(false); return }
+    assert_eq(value.sample.id, 7)
+    assert_eq(value.items.len(), 2)
+    assert_eq(value.items.index_get(0), Mode.On)
+    assert_eq(value.size, 3)
+    let mut enc = JsonEncoder.new()
+    serialize_value[Payload, JsonEncoder](move value, mut enc) catch { assert(false) }
+    assert(enc.finish().len() > 0)
+}
+
+@test
+fn partial_failure() {
+    for raw in ["{\"items\":[\"yes\",\"bad\"]}", "{\"items\":[\"yes\"],\"sample\":{\"key\":256.1}}"] {
+        if let Err(err) = deserialize_value[Payload, JsonDecoder](JsonDecoder.open(raw)) {
+            assert(err.path == "$.items[1]" || err.path == "$.sample.key")
+        } else { assert(false) }
+    }
+}
+
+@serde(custom: true)
+pub struct Token { pub label: String }
+
+impl Serialize for Token {
+    pub fn serialize[E: Encoder](self, mut enc: E) -> Result[void, SerdePathError] {
+        enc.emit(Event.Text(self.label)) catch { return Err(failure("$", "invalid token")) }
+        return Ok(void)
+    }
+}
+
+impl Deserialize for Token {
+    pub fn deserialize[D: Decoder](dec: D) -> Result[Token, SerdePathError] {
+        let label = dec.text() catch { return Err(failure("$", "invalid token")) }
+        return Ok(Token { label: label })
+    }
+}
+
+@test
+fn custom_codec() {
+    let mut enc = JsonEncoder.new()
+    serialize_value[Token, JsonEncoder](Token { label: "ok" }, mut enc) catch { assert(false) }
+    let raw = enc.finish()
+    assert_eq(raw, "\"ok\"")
+    let token = deserialize_value[Token, JsonDecoder](JsonDecoder.open(raw)) catch { assert(false); return }
+    assert_eq(token.label, "ok")
+}
+
+pub struct Numbers {
+    pub tiny: i8, pub small: i16, pub medium: i32, pub large: i64,
+    pub byte: u8, pub word: u16, pub wide: u32, pub huge: u64,
+    pub count: usize, pub single: f32, pub double: f64, pub flag: bool,
+}
+
+@test
+fn numeric_roundtrip() {
+    let raw = "{\"tiny\":-128,\"small\":2,\"medium\":3,\"large\":4,\"byte\":255,\"word\":6,\"wide\":7,\"huge\":18446744073709551615,\"count\":9,\"single\":0.5,\"double\":1.25,\"flag\":true}"
+    let n = deserialize_value[Numbers, JsonDecoder](JsonDecoder.open(raw)) catch err { eprintln(err.path); assert(false); return }
+    let mut enc = JsonEncoder.new()
+    serialize_value[Numbers, JsonEncoder](n, mut enc) catch { assert(false) }
+    let result = enc.finish()
+    assert_eq(result, raw)
+}
+
+@test
+fn reject_trailing_owned_value() {
+    if let Err(err) = deserialize_value[Vec[String], JsonDecoder](JsonDecoder.open("[\"owned\"] false")) {
+        assert_eq(err.message, "trailing data")
+    } else { assert(false) }
+}
+
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+@test
+fn owned_cleanup() {
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let allocations = unsafe { keel_rt_audit_alloc_total() }
+    let mut i: i64 = 0
+    while i < 20 {
+        partial_failure()
+        reject_trailing_owned_value()
+        decode_compound()
+        optional_sequence()
+        nested_owner()
+        nested_records()
+        i += 1
+    }
+    assert(unsafe { keel_rt_audit_alloc_total() } > allocations)
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+}
+
+@test
+fn optional_sequence() {
+    let value = deserialize_value[Option[Vec[i64]], JsonDecoder](JsonDecoder.open("[1,2]")) catch { assert(false); return }
+    let mut enc = JsonEncoder.new()
+    serialize_value[Option[Vec[i64]], JsonEncoder](move value, mut enc) catch { assert(false) }
+    assert_eq(enc.finish(), "[1,2]")
+}
+
+pub struct Envelope {
+    pub payload: Option[Payload],
+    pub id: i64,
+}
+
+@test
+fn nested_owner() {
+    let raw = "{\"payload\":{\"items\":[\"yes\"],\"sample\":{\"key\":1}},\"id\":3}"
+    let value = deserialize_value[Envelope, JsonDecoder](JsonDecoder.open(raw)) catch { assert(false); return }
+    assert_eq(value.id, 3)
+    if let Some(inner) = value.payload {
+        assert_eq(inner.items.len(), 1)
+    } else { assert(false) }
+}
+
+pub struct Batch {
+    pub rows: Vec[Sample],
+    pub extra: Option[Sample],
+}
+
+@test
+fn nested_records() {
+    let raw = "{\"rows\":[{\"key\":2},{\"key\":4}],\"extra\":{\"key\":8}}"
+    let batch = deserialize_value[Batch, JsonDecoder](JsonDecoder.open(raw)) catch { assert(false); return }
+    let mut enc = JsonEncoder.new()
+    serialize_value[Batch, JsonEncoder](move batch, mut enc) catch { assert(false) }
+    assert_eq(enc.finish(), raw)
+}
+
+pub struct Layer[T] { pub child: T }
+type Four[T] = Layer[Layer[Layer[Layer[T]]]]
+type Sixteen[T] = Four[Four[Four[Four[T]]]]
+type Deep = Layer[Sixteen[Sixteen[i64]]]
+
+@test
+fn depth_limit() {
+    let mut raw = "1"
+    let mut i: i64 = 0
+    while i < 33 {
+        raw = "{\"child\":" + raw + "}"
+        i += 1
+    }
+    if let Err(err) = deserialize_value[Deep, JsonDecoder](JsonDecoder.open(raw)) {
+        assert_eq(err.message, "depth limit")
+    } else { assert(false) }
+}
+
+@test
+fn explicit_map_and_bytes() {
+    let mut enc = JsonEncoder.new()
+    let data: []u8 = [0, 255]
+    enc.emit(Event.BeginMap) catch { assert(false) }
+    enc.emit(Event.Field("bytes")) catch { assert(false) }
+    enc.emit(Event.Bytes(data)) catch { assert(false) }
+    enc.emit(Event.EndMap) catch { assert(false) }
+    assert_eq(enc.finish(), "{\"bytes\":[0,255]}")
+}
+
+pub struct Auth { pub token: Token }
+
+@test
+fn custom_error_path() {
+    if let Err(err) = deserialize_value[Auth, JsonDecoder](JsonDecoder.open("{\"token\":true}")) {
+        assert_eq(err.path, "$.token")
+        assert_eq(err.message, "invalid token")
+    } else { assert(false) }
+}

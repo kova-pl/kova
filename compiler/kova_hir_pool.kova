@@ -2,7 +2,7 @@
 //! aligned 1:1 with `CBPIR_TY_*`) and `PkgExports` cross-package interface summary
 //! with deterministic Red-Green `exports_digest: u64`.
 //! ZERO mutable globals; ZERO imports of KIR / legacy `state_core` / `state_types`.
-package kova_stage1
+package stage1.kova_hir_pool
 
 import runtime_abi
 import stage1.abi_flags.{
@@ -119,6 +119,7 @@ pub const HIR_TY_INFER: u8 = 39
 pub const HIR_TY_FIELD_PROJ: u8 = 40
 pub const HIR_TY_ERROR: u8 = 41
 pub const HIR_TY_TUPLE: u8 = 42
+pub const HIR_TY_MAYBE_UNINIT: u8 = 43
 
 // Semantic type flags (ownership/concurrency/contract properties in HIR)
 pub const HIR_TSEMA_NONE: u32 = 0
@@ -129,6 +130,8 @@ pub const HIR_TSEMA_SYNC: u32 = 8
 pub const HIR_TSEMA_THREAD_BOUND: u32 = 16
 pub const HIR_TSEMA_HAS_INVARIANT: u32 = 32
 pub const HIR_TSEMA_SYNC_LOCK_GUARD: u32 = 64
+pub const HIR_TSEMA_USES_TPARAM: u32 = 128
+pub const HIR_TSEMA_ANNOTATION: u32 = 256
 
 // Function / Closure kind flags packed in `HirTypeRow.tag_bits`
 pub const HIR_FN_KIND_FN: u16 = 0
@@ -224,7 +227,7 @@ pub struct HirInternPool {
     infer_counter: DomainVec[u32],
 }
 
-fn prim_row(kind: u8, sema: u32, name_sym: SymId, align: u32) -> HirTypeRow {
+pub fn prim_row(kind: u8, sema: u32, name_sym: SymId, align: u32) -> HirTypeRow {
     return HirTypeRow {
         kind: kind,
         cbpir_flags: 0,
@@ -437,6 +440,16 @@ impl HirInternPool {
             second: 0,
             extra_start: 0,
             extra_len: 0,
+        })
+    }
+
+    // An opaque storage slot has the payload layout but owns no live T.
+    pub fn intern_maybe_uninit(self, elem: TypeId) -> TypeId {
+        return self.intern_raw("uninit:" + hir_fmt_u32(elem), HirTypeRow {
+            kind: HIR_TY_MAYBE_UNINIT, cbpir_flags: 0, tag_bits: 0,
+            align: self.type_row(elem).align, sema_flags: HIR_TSEMA_NONE,
+            name_sym: self.intern_sym("MaybeUninit"), pkg_sym: HIR_NONE,
+            def_id: HIR_NONE, first: elem, second: 1, extra_start: 0, extra_len: 0,
         })
     }
 
@@ -784,13 +797,14 @@ impl HirInternPool {
         }
         let start = self.push_extra_vec(args)
         let mut sema = base.sema_flags
+        let base_stores_tparam = (base.sema_flags & HIR_TSEMA_USES_TPARAM) != 0
         i = 0
         while i < args.len() {
             let ar = self.type_row(args.index_get(i))
-            if (ar.sema_flags & HIR_TSEMA_UNIQUE) != 0 {
+            if base_stores_tparam && (ar.sema_flags & HIR_TSEMA_UNIQUE) != 0 {
                 sema = (sema & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
             }
-            if (ar.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0 {
+            if base_stores_tparam && (ar.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0 {
                 sema = (sema & ~(HIR_TSEMA_SEND | HIR_TSEMA_SYNC)) | HIR_TSEMA_THREAD_BOUND
             }
             i += 1
@@ -905,8 +919,33 @@ impl HirInternPool {
         if er.kind == HIR_TY_RES && ar.kind == HIR_TY_RES {
             return self.types_compatible(er.first, ar.first) && self.types_compatible(er.second, ar.second)
         }
-        if er.kind == HIR_TY_SLICE && ar.kind == HIR_TY_ARRAY {
+        if (er.kind == HIR_TY_SLICE || er.kind == HIR_TY_SLICE_MUT) &&
+           (ar.kind == HIR_TY_ARRAY || ar.kind == HIR_TY_SLICE || ar.kind == HIR_TY_SLICE_MUT) {
             return self.types_compatible(er.first, ar.first)
+        }
+        if er.kind == HIR_TY_ARRAY && ar.kind == HIR_TY_ARRAY {
+            if er.second == ar.second || er.second == 0 || ar.second == 0 {
+                return self.types_compatible(er.first, ar.first)
+            }
+        }
+        if (er.kind == HIR_TY_PTR || er.kind == HIR_TY_PTR_MUT) && (ar.kind == HIR_TY_PTR || ar.kind == HIR_TY_PTR_MUT) {
+            return self.types_compatible(er.first, ar.first)
+        }
+        if er.kind == HIR_TY_REF && ar.kind == HIR_TY_REF {
+            return self.types_compatible(er.first, ar.first)
+        }
+        if er.kind == HIR_TY_DYN || er.kind == HIR_TY_ERRUNION {
+            return true
+        }
+        if er.kind == HIR_TY_TUPLE && ar.kind == HIR_TY_TUPLE && er.extra_len == ar.extra_len {
+            let mut ti: i64 = 0
+            while ti < hir_i64(er.extra_len) {
+                if !self.types_compatible(self.extra_at(er.extra_start + hir_u32(ti)), self.extra_at(ar.extra_start + hir_u32(ti))) {
+                    return false
+                }
+                ti += 1
+            }
+            return true
         }
         if (er.kind == HIR_TY_STRUCT || er.kind == HIR_TY_ENUM) && er.kind == ar.kind && er.def_id != HIR_NONE && er.def_id == ar.def_id {
             return true
@@ -921,12 +960,13 @@ impl HirInternPool {
             return self.sym_text(r.name_sym)
         }
         if r.kind == HIR_TY_ERROR { return "<error>" }
-        if r.kind == HIR_TY_PARAM { return "T$" + self.sym_text(r.name_sym) }
+        if r.kind == HIR_TY_PARAM { return "T$" + hir_fmt_u32(r.first) + "$" + self.sym_text(r.name_sym) }
         if r.kind == HIR_TY_INFER { return "?T" + hir_fmt_u32(r.first) }
         if r.kind == HIR_TY_PTR { return "*const " + self.canonical_type_key(r.first) }
         if r.kind == HIR_TY_PTR_MUT { return "*mut " + self.canonical_type_key(r.first) }
         if r.kind == HIR_TY_SLICE { return "[]" + self.canonical_type_key(r.first) }
         if r.kind == HIR_TY_SLICE_MUT { return "[]mut " + self.canonical_type_key(r.first) }
+        if r.kind == HIR_TY_MAYBE_UNINIT { return "MaybeUninit[" + self.canonical_type_key(r.first) + "]" }
         if r.kind == HIR_TY_ARRAY { return "[" + self.canonical_type_key(r.first) + ";" + hir_fmt_u32(r.second) + "]" }
         if r.kind == HIR_TY_REF {
             let pfx = if r.tag_bits == HIR_REF_MUT { "ref mut " } else if r.tag_bits == HIR_REF_FROZEN { "ref frozen " } else { "ref " }
@@ -997,6 +1037,7 @@ pub struct ExportedType {
 }
 
 pub struct ExportedField {
+    pub literal_default: Option[String],
     pub name: String,
     pub type_key: String,
     pub is_pub: bool,
@@ -1059,7 +1100,7 @@ pub struct PkgExports {
     pub str_pool: DomainVec[String],
 }
 
-fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+pub fn fnv_mix_u64(h: u64, v: u64) -> u64 {
     let prime: u64 = 0x00000100000001b3
     let mut acc = h
     acc = (acc ^ (v & 0xff)).wrapping_mul(prime)
@@ -1073,7 +1114,7 @@ fn fnv_mix_u64(h: u64, v: u64) -> u64 {
     return acc
 }
 
-fn fnv_mix_str(h: u64, s: String) -> u64 {
+pub fn fnv_mix_str(h: u64, s: String) -> u64 {
     let sh = cbpir_hash_str(s)
     return fnv_mix_u64(fnv_mix_u64(h, builtin.bitcast[u64](str_len(s))), sh)
 }

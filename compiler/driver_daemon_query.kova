@@ -34,6 +34,67 @@ pub struct DaemonQueryState {
     qmeta: DomainVec[DaemonQueryMeta],
 }
 
+pub struct WorkspaceDb {
+    pub key: WorkspaceKey,
+    pub state: DaemonQueryState,
+    pub arena: ArenaMgr,
+}
+
+pub fn workspace_drop(ws: WorkspaceDb) {
+    daemon_query_state_destroy(ws.state)
+}
+
+pub fn workspace_query(arena: ArenaMgr, workspaces: DomainVec[WorkspaceDb], compiler: String, req: DaemonRequest) -> String {
+    let entry = daemon_query_resolve_entry(req.cwd, req.entry_path)
+    let real = hps_real(entry)
+    let path = if real == "" { entry } else { real }
+    let project = driver_find_project_root(path)
+    let root = if project != "" { hps_real(project) } else { host_path_dirname(path) }
+    let mode = req.mode + if ends_with(path, "_test.kova") { "/test" } else { "/check" }
+    let bundle = daemon_query_resolve_entry(req.cwd, req.sysroot_path)
+    let mut i: i64 = 0
+    while i < workspaces.len() {
+        let ws = workspaces.index_get(i)
+        let key = ws.key
+        if key.root == root && key.target == req.target && key.mode == mode && key.sysroot == bundle {
+            // Most recently used workspace is last.
+            let mut j = i
+            while j + 1 < workspaces.len() {
+                workspaces.set(j, workspaces.index_get(j + 1))
+                j += 1
+            }
+            workspaces.set(j, ws)
+            return workspace_response(ws, req.cwd, path, bundle)
+        }
+        i += 1
+    }
+    if workspaces.len() >= 16 || (!workspaces.is_empty() && host_daemon_rss_exceeded()) {
+        workspace_drop(workspaces.index_get(0))
+        let mut j: i64 = 1
+        while j < workspaces.len() {
+            workspaces.set(j - 1, workspaces.index_get(j))
+            j += 1
+        }
+        let _ = workspaces.pop()
+    }
+    let ws = with (mem: arena) {
+        WorkspaceDb {
+            key: WorkspaceKey { root: copy_string(root), target: copy_string(req.target),
+                mode: copy_string(mode), sysroot: copy_string(bundle) },
+            state: daemon_query_state_new(compiler),
+            arena: arena,
+        }
+    }
+    workspaces.push(ws)
+    return workspace_response(workspaces.index_get(workspaces.len() - 1), req.cwd, path, bundle)
+}
+
+fn workspace_response(ws: WorkspaceDb, cwd: String, path: String, bundle: String) -> String {
+    let resp = daemon_query_check_entry(ws.arena, ws.state, cwd, path, bundle)
+    defer daemon_query_check_response_destroy(resp)
+    return daemon_encode_query_check_response(resp)
+}
+
 fn daemon_query_config_from_env() -> QueryDbConfig {
     let mut cfg = QueryDbConfig.default_config()
     // Bound QueryDb memory budget relative to KOVA_DAEMON_MAX_RSS_MB (default 1536 MiB -> 256 MiB cap).

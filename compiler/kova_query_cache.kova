@@ -15,7 +15,8 @@ import stage1.storage.bytes.{DomainBytes}
 import std.fmt.{fmt_i64, fmt_u64}
 
 pub const KQEX_MAGIC: u32 = 0x5845514b // "KQEX" little-endian
-pub const KQEX_VERSION: u16 = 1
+// Previous test builds could synthesize a main in dependency packages.
+pub const KQEX_VERSION: u16 = 10
 pub const KQ_CACHE_MAX_FILE_BYTES: u64 = 134217728 // 128 MiB per package artifact
 
 // ── Binary Writer / Reader Primitives ─────────────────────────────────────────
@@ -221,6 +222,8 @@ fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_
         kqc_put_str(out, f.type_key)?
         kqc_put_u8(out, if f.is_pub { 1 } else { 0 })?
         kqc_put_u32(out, f.align)?
+        kqc_put_u8(out, if f.literal_default.is_some() { 1 } else { 0 })?
+        if let Some(raw) = f.literal_default { kqc_put_str(out, raw)? }
         i += 1
     }
 
@@ -415,7 +418,13 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
         let (tk, rb) = kqc_read_str(r)?; r = rb
         let (ip, rc) = kqc_read_u8(r)?; r = rc
         let (al, rd) = kqc_read_u32(r)?; r = rd
-        exports.fields.push(ExportedField { name: nm, type_key: tk, is_pub: ip != 0, align: al })
+        let (present, re) = kqc_read_u8(r)?; r = re
+        let mut literal: Option[String] = None
+        if present != 0 {
+            let (raw, rf) = kqc_read_str(r)?; r = rf
+            literal = Some(raw)
+        }
+        exports.fields.push(ExportedField { literal_default: literal, name: nm, type_key: tk, is_pub: ip != 0, align: al })
         i += 1
     }
 
@@ -521,6 +530,7 @@ pub fn cache_pkg_stem(pkg_name: String, input_digest: u64) -> String {
         i += 1
     }
     buf_push_byte(b, 45)
+    if pkg_name != "" && pkg_name == unsafe { keel_env_get("KOVA_TEST_PACKAGE") } { buf_push_str(b, "test-v3-") }
     buf_push_str(b, query_u64_hex(input_digest))
     return buf_as_str(b)
 }

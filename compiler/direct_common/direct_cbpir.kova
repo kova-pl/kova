@@ -1,0 +1,842 @@
+//! Shared zero-copy CBPIR v1 streaming cursor, CGU shard filtering, and ABI-parameterized
+//! type size/align layout helpers used by both `direct_aarch64` and `direct_x86_64`.
+
+package stage1.direct_common.direct_cbpir
+
+import stage1.direct_common.direct_types.{
+    DirectAbi, DirectError, align_up, i64_to_u32, str_ends_with_ascii, u32_to_i64,
+}
+import stage1.pir.cbpir_format.{
+    CBPIR_FN_COMPACT_RESULT, CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY,
+    CBPIR_HEADER_SIZE, CBPIR_MAGIC, CBPIR_NONE, CBPIR_PAYLOAD_OFFSET, CBPIR_SECTION_COUNT,
+    cbpir_section_stride, CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_BYTES, CBPIR_TY_CHAR,
+    CBPIR_TY_CLOSURE, CBPIR_TY_COUNT, CBPIR_TY_DYN, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION,
+    CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_FNPTR, CBPIR_TY_I128, CBPIR_TY_I16, CBPIR_TY_I32,
+    CBPIR_TY_I64, CBPIR_TY_I8, CBPIR_TY_INTERNAL_ERROR, CBPIR_TY_INVALID, CBPIR_TY_ISIZE,
+    CBPIR_TY_MEM, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES,
+    CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRING, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
+    CBPIR_TY_U128, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U8, CBPIR_TY_UNKNOWN,
+    CBPIR_TY_USIZE, CBPIR_TY_VOID, CBPIR_TYF_PACKED, CBPIR_VERSION, CBPIR_XTAG_BINDING,
+    CbpirBlock, CbpirConst, CbpirField, CbpirFuncDecl, CbpirGlobal, CbpirInst, CbpirPod,
+    CbpirType, CbpirVariant,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_len, byte_slice}
+
+pub struct TaggedArg {
+    pub tag: u32,
+    pub payload: u32,
+    pub extra: u32,
+}
+
+pub struct DirectTypeLayout {
+    pub size: i64,
+    pub align: i64,
+    pub is_void: bool,
+    pub is_float: bool,
+    pub is_signed: bool,
+    pub is_scalar: bool,
+    pub is_text: bool,
+}
+
+pub struct DirectDataLayout {
+    pub ptr_size: i64,
+    pub ptr_align: i64,
+    pub i128_align: i64,
+    pub abi: DirectAbi,
+}
+
+// Matches `compiler/target_abi.kova` LLVM DataLayouts (all 4 direct targets are 64-bit LP64/LLP64
+// with `i64:64-i128:128`).
+pub fn direct_data_layout_for_abi(abi: DirectAbi) -> DirectDataLayout {
+    return DirectDataLayout {
+        ptr_size: 8,
+        ptr_align: 8,
+        i128_align: 16,
+        abi: abi,
+    }
+}
+
+pub fn enum_tag_size(bits: u16) -> i64 {
+    return if bits == 8 { 1 } else if bits == 16 { 2 } else if bits == 64 { 8 } else { 4 }
+}
+
+pub fn variant_stride(size: i64) -> i64 {
+    return if size < 8 { 8 } else { align_up(size, 8) }
+}
+
+fn aggregate_layout(size: i64, alignment: i64) -> DirectTypeLayout {
+    return DirectTypeLayout {
+        size: align_up(size, alignment), align: alignment, is_void: false, is_float: false,
+        is_signed: false, is_scalar: false, is_text: false,
+    }
+}
+
+pub struct FieldOffset {
+    pub name_sym: u32,
+    pub type_id: u32,
+    pub offset: i64,
+    pub size: i64,
+    pub align: i64,
+}
+
+// Zero-copy cursor over an in-memory CBPIR v1 blob.
+// All section offsets and element counts are validated once on open().
+pub struct CbpirCursor {
+    pub base: i64,
+    pub size: i64,
+    pub module_flags: u32,
+    pub pkg_name_sym: u32,
+    pub entry_fn_id: u32,
+    pub strtab_off: i64,
+    pub strtab_len: i64,
+    pub syms_off: i64,
+    pub sym_count: i64,
+    pub types_off: i64,
+    pub type_count: i64,
+    pub fields_off: i64,
+    pub field_count: i64,
+    pub variants_off: i64,
+    pub variant_count: i64,
+    pub globals_off: i64,
+    pub global_count: i64,
+    pub funcs_off: i64,
+    pub func_count: i64,
+    pub pods_off: i64,
+    pub pod_count: i64,
+    pub blocks_off: i64,
+    pub block_count: i64,
+    pub insts_off: i64,
+    pub inst_count: i64,
+    pub extra_off: i64,
+    pub extra_count: i64,
+    pub consts_off: i64,
+    pub const_count: i64,
+    pub files_off: i64,
+    pub file_count: i64,
+}
+
+fn raw_u8(base: i64, off: i64) -> u8 {
+    return unsafe { ptr_load[u8](base, off) }
+}
+
+fn raw_u16(base: i64, off: i64) -> u16 {
+    let b0 = builtin.to[u64](raw_u8(base, off))
+    let b1 = builtin.to[u64](raw_u8(base, off + 1))
+    return builtin.truncate[u16](b0 | (b1 << 8))
+}
+
+fn raw_u32(base: i64, off: i64) -> u32 {
+    let b0 = builtin.to[u64](raw_u8(base, off))
+    let b1 = builtin.to[u64](raw_u8(base, off + 1))
+    let b2 = builtin.to[u64](raw_u8(base, off + 2))
+    let b3 = builtin.to[u64](raw_u8(base, off + 3))
+    return builtin.truncate[u32](b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+fn raw_u64(base: i64, off: i64) -> u64 {
+    let lo = builtin.to[u64](raw_u32(base, off))
+    let hi = builtin.to[u64](raw_u32(base, off + 4))
+    return lo | (hi << 32)
+}
+
+impl CbpirCursor {
+    pub fn open_raw(base: i64, size: i64) -> Result[CbpirCursor, DirectError] {
+        if base == 0 || size < CBPIR_PAYLOAD_OFFSET || (size & 7) != 0 {
+            return Err(DirectError.InvalidCbpir("null base, truncated blob, or unaligned size"))
+        }
+        let magic = raw_u32(base, 0)
+        if magic != CBPIR_MAGIC {
+            return Err(DirectError.InvalidCbpir("bad CBPIR magic"))
+        }
+        let version = raw_u16(base, 4)
+        if version != CBPIR_VERSION {
+            return Err(DirectError.InvalidCbpir("unsupported CBPIR version"))
+        }
+        let header_size = raw_u16(base, 6)
+        let total_size = raw_u64(base, 8)
+        let dir_offset = raw_u64(base, 16)
+        let section_count = raw_u32(base, 24)
+        let module_flags = raw_u32(base, 28)
+        let pkg_name_sym = raw_u32(base, 32)
+        let entry_fn_id = raw_u32(base, 36)
+        if header_size != CBPIR_HEADER_SIZE || total_size != builtin.bitcast[u64](size) ||
+            dir_offset != 64 || section_count != CBPIR_SECTION_COUNT {
+            return Err(DirectError.InvalidCbpir("header field mismatch"))
+        }
+
+        let mut offs: [14]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let mut cnts: [14]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let mut expected_off: i64 = CBPIR_PAYLOAD_OFFSET
+        for i in 0..14 {
+            let at = 64 + i * 24
+            let kind = raw_u32(base, at)
+            let stride = raw_u32(base, at + 4)
+            let off_u64 = raw_u64(base, at + 8)
+            let cnt_u64 = raw_u64(base, at + 16)
+            let want_stride = cbpir_section_stride(i)
+            if u32_to_i64(kind) != i + 1 || u32_to_i64(stride) != want_stride ||
+                off_u64 != builtin.bitcast[u64](expected_off) {
+                return Err(DirectError.InvalidCbpir("bad section dir entry " + fmt_i64(i + 1)))
+            }
+            if cnt_u64 > builtin.bitcast[u64]((size - expected_off) / want_stride) {
+                return Err(DirectError.InvalidCbpir("section overflows blob"))
+            }
+            let cnt = builtin.bitcast[i64](cnt_u64)
+            offs[i] = expected_off
+            cnts[i] = cnt
+            let end = expected_off + cnt * want_stride
+            expected_off = align_up(end, 8)
+            if expected_off > size {
+                return Err(DirectError.InvalidCbpir("aligned section overflows blob"))
+            }
+        }
+        if expected_off != size {
+            return Err(DirectError.InvalidCbpir("trailing bytes after final section"))
+        }
+
+        return Ok(CbpirCursor {
+            base: base,
+            size: size,
+            module_flags: module_flags,
+            pkg_name_sym: pkg_name_sym,
+            entry_fn_id: entry_fn_id,
+            strtab_off: offs[0],
+            strtab_len: cnts[0],
+            syms_off: offs[1],
+            sym_count: cnts[1],
+            types_off: offs[2],
+            type_count: cnts[2],
+            fields_off: offs[3],
+            field_count: cnts[3],
+            variants_off: offs[4],
+            variant_count: cnts[4],
+            globals_off: offs[5],
+            global_count: cnts[5],
+            funcs_off: offs[6],
+            func_count: cnts[6],
+            pods_off: offs[7],
+            pod_count: cnts[7],
+            blocks_off: offs[8],
+            block_count: cnts[8],
+            insts_off: offs[9],
+            inst_count: cnts[9],
+            extra_off: offs[10],
+            extra_count: cnts[10],
+            consts_off: offs[11],
+            const_count: cnts[11],
+            files_off: offs[13],
+            file_count: cnts[13],
+        })
+    }
+
+    pub fn open_bytes(blob: DomainBytes) -> Result[CbpirCursor, DirectError] {
+        let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+        return CbpirCursor.open_raw(addr, blob.len())
+    }
+
+    pub fn read_u8(self, off: i64) -> u8 { return raw_u8(self.base, off) }
+    pub fn read_u16(self, off: i64) -> u16 { return raw_u16(self.base, off) }
+    pub fn read_u32(self, off: i64) -> u32 { return raw_u32(self.base, off) }
+    pub fn read_u64(self, off: i64) -> u64 { return raw_u64(self.base, off) }
+
+    pub fn slice_str(self, str_off: i64, str_len: i64) -> Result[String, DirectError] {
+        if str_off < 0 || str_len < 0 || str_off > self.strtab_len || str_len > self.strtab_len - str_off {
+            return Err(DirectError.InvalidCbpir("string slice out of strtab bounds"))
+        }
+        if str_len == 0 { return Ok("") }
+        let buf = DomainBytes.try_with_capacity(str_len) catch {
+            return Err(DirectError.Encode("oom copying strtab slice"))
+        }
+        defer buf.drop()
+        let abs = self.strtab_off + str_off
+        for i in 0..str_len {
+            buf.push_byte(raw_u8(self.base, abs + i)) catch {
+                return Err(DirectError.Encode("oom building string"))
+            }
+        }
+        let s = buf.to_str() catch {
+            return Err(DirectError.InvalidCbpir("invalid utf-8 in strtab"))
+        }
+        return Ok(s)
+    }
+
+    pub fn sym_str(self, sym_id: u32) -> Result[String, DirectError] {
+        if sym_id == CBPIR_NONE { return Ok("") }
+        let idx = u32_to_i64(sym_id)
+        if idx < 0 || idx >= self.sym_count {
+            return Err(DirectError.InvalidCbpir("sym_id out of range"))
+        }
+        let at = self.syms_off + idx * 16
+        let off = u32_to_i64(raw_u32(self.base, at))
+        let len = u32_to_i64(raw_u32(self.base, at + 4))
+        return self.slice_str(off, len)
+    }
+
+    pub fn type_row(self, type_id: u32) -> Result[CbpirType, DirectError] {
+        let idx = u32_to_i64(type_id)
+        if idx < 0 || idx >= self.type_count {
+            return Err(DirectError.InvalidCbpir("type_id out of range: " + fmt_u64(builtin.to[u64](type_id))))
+        }
+        let at = self.types_off + idx * 32
+        let kind = raw_u8(self.base, at)
+        if kind == CBPIR_TY_INVALID || kind >= CBPIR_TY_COUNT {
+            return Err(DirectError.InvalidCbpir("invalid type kind"))
+        }
+        return Ok(CbpirType {
+            kind: kind,
+            flags: raw_u8(self.base, at + 1),
+            tag_bits: raw_u16(self.base, at + 2),
+            align: raw_u32(self.base, at + 4),
+            name_sym: raw_u32(self.base, at + 8),
+            pkg_fp_sym: raw_u32(self.base, at + 12),
+            first: raw_u32(self.base, at + 16),
+            second: raw_u32(self.base, at + 20),
+            extra_start: raw_u32(self.base, at + 24),
+            extra_len: raw_u32(self.base, at + 28),
+        })
+    }
+
+    pub fn field_row(self, idx: i64) -> Result[CbpirField, DirectError] {
+        if idx < 0 || idx >= self.field_count {
+            return Err(DirectError.InvalidCbpir("field index out of range"))
+        }
+        let at = self.fields_off + idx * 16
+        return Ok(CbpirField {
+            name_sym: raw_u32(self.base, at),
+            type_id: raw_u32(self.base, at + 4),
+            align: raw_u32(self.base, at + 8),
+            flags: raw_u32(self.base, at + 12),
+        })
+    }
+
+    pub fn variant_row(self, idx: i64) -> Result[CbpirVariant, DirectError] {
+        if idx < 0 || idx >= self.variant_count {
+            return Err(DirectError.InvalidCbpir("variant index out of range"))
+        }
+        let at = self.variants_off + idx * 16
+        return Ok(CbpirVariant {
+            name_sym: raw_u32(self.base, at),
+            params_start: raw_u32(self.base, at + 4),
+            params_len: raw_u32(self.base, at + 8),
+            tag: raw_u32(self.base, at + 12),
+        })
+    }
+
+    pub fn global_row(self, idx: i64) -> Result[CbpirGlobal, DirectError] {
+        if idx < 0 || idx >= self.global_count {
+            return Err(DirectError.InvalidCbpir("global index out of range"))
+        }
+        let at = self.globals_off + idx * 32
+        return Ok(CbpirGlobal {
+            kind: raw_u8(self.base, at),
+            flags: raw_u8(self.base, at + 1),
+            pad: raw_u16(self.base, at + 2),
+            name_sym: raw_u32(self.base, at + 4),
+            target_sym: raw_u32(self.base, at + 8),
+            type_id: raw_u32(self.base, at + 12),
+            extra_start: raw_u32(self.base, at + 16),
+            extra_len: raw_u32(self.base, at + 20),
+            context_id: raw_u64(self.base, at + 24),
+        })
+    }
+
+    pub fn func_row(self, fn_id: i64) -> Result[CbpirFuncDecl, DirectError] {
+        if fn_id < 0 || fn_id >= self.func_count {
+            return Err(DirectError.InvalidCbpir("fn_id out of range"))
+        }
+        let at = self.funcs_off + fn_id * 48
+        return Ok(CbpirFuncDecl {
+            name_sym: raw_u32(self.base, at),
+            link_sym: raw_u32(self.base, at + 4),
+            export_sym: raw_u32(self.base, at + 8),
+            ret_type: raw_u32(self.base, at + 12),
+            params_start: raw_u32(self.base, at + 16),
+            params_len: raw_u32(self.base, at + 20),
+            decl_span: raw_u32(self.base, at + 24),
+            tls_dtor_fn: raw_u32(self.base, at + 28),
+            flags: raw_u32(self.base, at + 32),
+            pod_index: raw_u32(self.base, at + 36),
+            effect_mask: raw_u64(self.base, at + 40),
+        })
+    }
+
+    pub fn pod_row(self, pod_id: i64) -> Result[CbpirPod, DirectError] {
+        if pod_id < 0 || pod_id >= self.pod_count {
+            return Err(DirectError.InvalidCbpir("pod_id out of range"))
+        }
+        let at = self.pods_off + pod_id * 48
+        return Ok(CbpirPod {
+            fn_id: raw_u32(self.base, at),
+            blocks_start: raw_u32(self.base, at + 4),
+            blocks_len: raw_u32(self.base, at + 8),
+            insts_start: raw_u32(self.base, at + 12),
+            insts_len: raw_u32(self.base, at + 16),
+            spans_start: raw_u32(self.base, at + 20),
+            spans_len: raw_u32(self.base, at + 24),
+            scopes_start: raw_u32(self.base, at + 28),
+            scopes_len: raw_u32(self.base, at + 32),
+            decl_span_id: raw_u32(self.base, at + 36),
+            entry_block: raw_u32(self.base, at + 40),
+            reserved: raw_u32(self.base, at + 44),
+        })
+    }
+
+    pub fn block_row(self, block_idx: i64) -> Result[CbpirBlock, DirectError] {
+        if block_idx < 0 || block_idx >= self.block_count {
+            return Err(DirectError.InvalidCbpir("block index out of range"))
+        }
+        let at = self.blocks_off + block_idx * 24
+        return Ok(CbpirBlock {
+            insts_start: raw_u32(self.base, at),
+            insts_len: raw_u32(self.base, at + 4),
+            tail_inst: raw_u32(self.base, at + 8),
+            cleanups_start: raw_u32(self.base, at + 12),
+            cleanups_len: raw_u32(self.base, at + 16),
+            flags: raw_u32(self.base, at + 20),
+        })
+    }
+
+    pub fn inst_row(self, inst_idx: i64) -> Result[CbpirInst, DirectError] {
+        if inst_idx < 0 || inst_idx >= self.inst_count {
+            return Err(DirectError.InvalidCbpir("inst index out of range"))
+        }
+        let at = self.insts_off + inst_idx * 32
+        return Ok(CbpirInst {
+            opcode: raw_u16(self.base, at),
+            flags: raw_u16(self.base, at + 2),
+            result_id: raw_u32(self.base, at + 4),
+            type_id: raw_u32(self.base, at + 8),
+            op0: raw_u32(self.base, at + 12),
+            op1: raw_u32(self.base, at + 16),
+            op2: raw_u32(self.base, at + 20),
+            span_id: raw_u32(self.base, at + 24),
+            scope_id: raw_u32(self.base, at + 28),
+        })
+    }
+
+    pub fn extra_at(self, idx: i64) -> Result[u32, DirectError] {
+        if idx < 0 || idx >= self.extra_count {
+            return Err(DirectError.InvalidCbpir("extra_u32 index out of range"))
+        }
+        return Ok(raw_u32(self.base, self.extra_off + idx * 4))
+    }
+
+    pub fn const_row(self, cid: u32) -> Result[CbpirConst, DirectError] {
+        let idx = u32_to_i64(cid)
+        if idx < 0 || idx >= self.const_count {
+            return Err(DirectError.InvalidCbpir("const_id out of range"))
+        }
+        let at = self.consts_off + idx * 16
+        return Ok(CbpirConst {
+            bits_or_off: raw_u64(self.base, at),
+            len_or_hi: raw_u32(self.base, at + 8),
+            type_id: raw_u32(self.base, at + 12),
+        })
+    }
+
+    pub fn parse_tagged_args(self, start: u32, word_len: u32,
+                             out: DomainVec[TaggedArg]) -> Result[void, DirectError] {
+        out.clear()
+        let s = u32_to_i64(start)
+        let n = u32_to_i64(word_len)
+        if s < 0 || n < 0 || s + n > self.extra_count {
+            return Err(DirectError.InvalidCbpir("tagged extra args out of bounds"))
+        }
+        let mut i: i64 = 0
+        while i < n {
+            let tag = self.extra_at(s + i)?
+            if tag == CBPIR_XTAG_BINDING {
+                if i + 3 > n { return Err(DirectError.InvalidCbpir("truncated XTAG_BINDING")) }
+                let payload = self.extra_at(s + i + 1)?
+                let extra = self.extra_at(s + i + 2)?
+                out.push(TaggedArg { tag: tag, payload: payload, extra: extra })
+                i += 3
+            } else {
+                if i + 2 > n { return Err(DirectError.InvalidCbpir("truncated tagged arg")) }
+                let payload = self.extra_at(s + i + 1)?
+                out.push(TaggedArg { tag: tag, payload: payload, extra: CBPIR_NONE })
+                i += 2
+            }
+        }
+        return Ok(void)
+    }
+
+    pub fn is_void(self, type_id: u32) -> bool {
+        if type_id == CBPIR_NONE { return true }
+        let row = self.type_row(type_id) catch { return true }
+        return row.kind == CBPIR_TY_VOID
+    }
+
+    pub fn is_unsigned(self, type_id: u32) -> bool {
+        if type_id == CBPIR_NONE { return false }
+        let row = self.type_row(type_id) catch { return false }
+        let k = row.kind
+        return k == CBPIR_TY_BOOL || k == CBPIR_TY_U8 || k == CBPIR_TY_U16 ||
+            k == CBPIR_TY_U32 || k == CBPIR_TY_U64 || k == CBPIR_TY_U128 ||
+            k == CBPIR_TY_USIZE || k == CBPIR_TY_CHAR
+    }
+
+    pub fn is_float(self, type_id: u32) -> bool {
+        if type_id == CBPIR_NONE { return false }
+        let row = self.type_row(type_id) catch { return false }
+        return row.kind == CBPIR_TY_F32 || row.kind == CBPIR_TY_F64
+    }
+
+    pub fn is_text(self, type_id: u32) -> bool {
+        if type_id == CBPIR_NONE { return false }
+        let row = self.type_row(type_id) catch { return false }
+        return row.kind == CBPIR_TY_STRING || row.kind == CBPIR_TY_BYTES
+    }
+
+    pub fn is_ptr_like(self, type_id: u32) -> bool {
+        if type_id == CBPIR_NONE { return false }
+        let row = self.type_row(type_id) catch { return false }
+        let k = row.kind
+        return k == CBPIR_TY_PTR || k == CBPIR_TY_PTR_MUT || k == CBPIR_TY_REF ||
+            k == CBPIR_TY_FNPTR || k == CBPIR_TY_MEM ||
+            k == CBPIR_TY_INTERNAL_ERROR || k == CBPIR_TY_UNKNOWN || k == CBPIR_TY_TRAIT
+    }
+
+    pub fn nullable_opt(self, tid: u32) -> bool {
+        let t = self.type_row(tid) catch { return false }
+        if t.kind != CBPIR_TY_OPT { return false }
+        let inner = self.type_row(t.first) catch { return false }
+        return inner.kind == CBPIR_TY_REF || inner.kind == CBPIR_TY_DYN
+    }
+
+    pub fn type_layout_for_abi(self, type_id: u32, abi: DirectAbi) -> Result[DirectTypeLayout, DirectError] {
+        return self.type_layout_depth(type_id, 0, direct_data_layout_for_abi(abi))
+    }
+
+    pub fn type_layout(self, type_id: u32) -> Result[DirectTypeLayout, DirectError] {
+        return self.type_layout_depth(type_id, 0, direct_data_layout_for_abi(DirectAbi.Aapcs64Darwin))
+    }
+
+    pub fn payload_layout_for_abi(self, tid: u32, depth: i64, dl: DirectDataLayout) -> Result[DirectTypeLayout, DirectError] {
+        let l = self.type_layout_depth(tid, depth, dl)?
+        if l.is_void { return Ok(aggregate_layout(1, 1)) }
+        return Ok(l)
+    }
+
+    pub fn payload_layout(self, tid: u32, depth: i64) -> Result[DirectTypeLayout, DirectError] {
+        return self.payload_layout_for_abi(tid, depth, direct_data_layout_for_abi(DirectAbi.Aapcs64Darwin))
+    }
+
+    pub fn sum_offset_for_abi(self, tid: u32, error_side: bool, abi: DirectAbi) -> Result[i64, DirectError] {
+        let dl = direct_data_layout_for_abi(abi)
+        let t = self.type_row(tid)?
+        if self.nullable_opt(tid) { return Ok(0) }
+        let ok = self.payload_layout_for_abi(t.first, 0, dl)?
+        if !error_side { return Ok(ok.align) }
+        let e = self.payload_layout_for_abi(t.second, 0, dl)?
+        return Ok(align_up(ok.align + ok.size, e.align))
+    }
+
+    pub fn sum_offset(self, tid: u32, error_side: bool) -> Result[i64, DirectError] {
+        return self.sum_offset_for_abi(tid, error_side, DirectAbi.Aapcs64Darwin)
+    }
+
+    pub fn union_capacity_for_abi(self, t: CbpirType, depth: i64, dl: DirectDataLayout) -> Result[i64, DirectError] {
+        let mut cap: i64 = if t.kind == CBPIR_TY_ERRUNION { 40 } else if t.tag_bits == 0 { 32 } else { 0 }
+        for i in 0..u32_to_i64(t.extra_len) {
+            let idx = u32_to_i64(t.extra_start) + i
+            let mut size: i64 = 0
+            if t.kind == CBPIR_TY_ERRUNION {
+                size = (self.type_layout_depth(self.extra_at(idx)?, depth + 1, dl)?).size
+            } else {
+                let v = self.variant_row(idx)?
+                for j in 0..u32_to_i64(v.params_len) {
+                    let fld = self.field_row(u32_to_i64(v.params_start) + j)?
+                    let l = self.type_layout_depth(fld.type_id, depth + 1, dl)?
+                    size += variant_stride(l.size)
+                }
+            }
+            if size > cap { cap = size }
+        }
+        return Ok(cap)
+    }
+
+    pub fn union_capacity(self, t: CbpirType, depth: i64) -> Result[i64, DirectError] {
+        return self.union_capacity_for_abi(t, depth, direct_data_layout_for_abi(DirectAbi.Aapcs64Darwin))
+    }
+
+    pub fn trap_message(self, t: CbpirType, f: CbpirField) -> Result[bool, DirectError] {
+        if !self.is_text(f.type_id) { return Ok(false) }
+        return Ok((self.sym_str(t.name_sym)?) == "$isolate.native_trap" && (self.sym_str(f.name_sym)?) == "message")
+    }
+
+    fn type_layout_depth(self, type_id: u32, depth: i64, dl: DirectDataLayout) -> Result[DirectTypeLayout, DirectError] {
+        if depth > 64 {
+            return Err(DirectError.Fallback("recursive type layout depth exceeded"))
+        }
+        if type_id == CBPIR_NONE {
+            return Ok(DirectTypeLayout {
+                size: 0, align: 1, is_void: true, is_float: false,
+                is_signed: false, is_scalar: false, is_text: false,
+            })
+        }
+        let t = self.type_row(type_id)?
+        let k = t.kind
+        if k == CBPIR_TY_VOID {
+            return Ok(DirectTypeLayout {
+                size: 0, align: 1, is_void: true, is_float: false,
+                is_signed: false, is_scalar: false, is_text: false,
+            })
+        }
+        if k == CBPIR_TY_BOOL || k == CBPIR_TY_U8 {
+            return Ok(DirectTypeLayout {
+                size: 1, align: 1, is_void: false, is_float: false,
+                is_signed: false, is_scalar: true, is_text: false,
+            })
+        }
+        if k == CBPIR_TY_I8 {
+            return Ok(DirectTypeLayout {
+                size: 1, align: 1, is_void: false, is_float: false,
+                is_signed: true, is_scalar: true, is_text: false,
+            })
+        }
+        if k == CBPIR_TY_I16 || k == CBPIR_TY_U16 {
+            return Ok(DirectTypeLayout {
+                size: 2, align: 2, is_void: false, is_float: false,
+                is_signed: k == CBPIR_TY_I16, is_scalar: true, is_text: false,
+            })
+        }
+        if k == CBPIR_TY_I32 || k == CBPIR_TY_U32 || k == CBPIR_TY_CHAR {
+            return Ok(DirectTypeLayout {
+                size: 4, align: 4, is_void: false, is_float: false,
+                is_signed: k == CBPIR_TY_I32, is_scalar: true, is_text: false,
+            })
+        }
+        if k == CBPIR_TY_I64 || k == CBPIR_TY_U64 || k == CBPIR_TY_ISIZE || k == CBPIR_TY_USIZE {
+            return Ok(DirectTypeLayout {
+                size: dl.ptr_size, align: dl.ptr_align, is_void: false, is_float: false,
+                is_signed: k == CBPIR_TY_I64 || k == CBPIR_TY_ISIZE, is_scalar: true, is_text: false,
+            })
+        }
+        if k == CBPIR_TY_F32 {
+            return Ok(DirectTypeLayout {
+                size: 4, align: 4, is_void: false, is_float: true,
+                is_signed: true, is_scalar: true, is_text: false,
+            })
+        }
+        if k == CBPIR_TY_F64 {
+            return Ok(DirectTypeLayout {
+                size: 8, align: 8, is_void: false, is_float: true,
+                is_signed: true, is_scalar: true, is_text: false,
+            })
+        }
+        if k == CBPIR_TY_PTR || k == CBPIR_TY_PTR_MUT || k == CBPIR_TY_REF ||
+            k == CBPIR_TY_FNPTR || k == CBPIR_TY_MEM ||
+            k == CBPIR_TY_INTERNAL_ERROR || k == CBPIR_TY_UNKNOWN || k == CBPIR_TY_TRAIT {
+            return Ok(DirectTypeLayout {
+                size: dl.ptr_size, align: dl.ptr_align, is_void: false, is_float: false,
+                is_signed: false, is_scalar: true, is_text: false,
+            })
+        }
+        if k == CBPIR_TY_STRING || k == CBPIR_TY_BYTES {
+            // %keel.text on 64-bit: { ptr, ptr, i32, [4 x i8] } = 24 bytes, align 8
+            return Ok(DirectTypeLayout {
+                size: 24, align: dl.ptr_align, is_void: false, is_float: false,
+                is_signed: false, is_scalar: false, is_text: true,
+            })
+        }
+        if k == CBPIR_TY_SLICE || k == CBPIR_TY_SLICE_MUT || k == CBPIR_TY_CLOSURE || k == CBPIR_TY_DYN {
+            return Ok(DirectTypeLayout {
+                size: dl.ptr_size * 2, align: dl.ptr_align, is_void: false, is_float: false,
+                is_signed: false, is_scalar: false, is_text: false,
+            })
+        }
+        if k == CBPIR_TY_ARRAY {
+            let elem = self.payload_layout_for_abi(t.first, depth + 1, dl)?
+            let mut count: i64 = 0
+            if u32_to_i64(t.second) < self.const_count {
+                let c = self.const_row(t.second)?
+                count = builtin.bitcast[i64](c.bits_or_off)
+            } else {
+                count = u32_to_i64(t.second)
+            }
+            if count < 0 { return Err(DirectError.InvalidCbpir("negative array length")) }
+            let stride = align_up(elem.size, elem.align)
+            return Ok(DirectTypeLayout {
+                size: stride * count, align: elem.align, is_void: false, is_float: false,
+                is_signed: false, is_scalar: false, is_text: false,
+            })
+        }
+        if k == CBPIR_TY_STRUCT {
+            let packed = (t.flags & CBPIR_TYF_PACKED) != 0
+            let mut offset: i64 = 0
+            let mut max_align: i64 = if t.align > 0 { u32_to_i64(t.align) } else { 1 }
+            let fstart = u32_to_i64(t.extra_start)
+            let flen = u32_to_i64(t.extra_len)
+            for i in 0..flen {
+                let fld = self.field_row(fstart + i)?
+                let fl = if self.trap_message(t, fld)? {
+                    aggregate_layout(dl.ptr_size, dl.ptr_align)
+                } else {
+                    self.type_layout_depth(fld.type_id, depth + 1, dl)?
+                }
+                let fsize = if fl.is_void { 1 } else { fl.size }
+                let mut falign = if packed { 1 } else { fl.align }
+                if fld.align > 0 && u32_to_i64(fld.align) > falign {
+                    falign = u32_to_i64(fld.align)
+                }
+                offset = align_up(offset, falign) + fsize
+                if falign > max_align { max_align = falign }
+            }
+            let total = align_up(offset, max_align)
+            return Ok(DirectTypeLayout {
+                size: total, align: max_align, is_void: false, is_float: false,
+                is_signed: false, is_scalar: false, is_text: false,
+            })
+        }
+        if k == CBPIR_TY_I128 || k == CBPIR_TY_U128 {
+            return Ok(DirectTypeLayout {
+                size: 16, align: dl.i128_align, is_void: false, is_float: false,
+                is_signed: k == CBPIR_TY_I128, is_scalar: true, is_text: false,
+            })
+        }
+        if k == CBPIR_TY_OPT || k == CBPIR_TY_RES {
+            let ok = self.payload_layout_for_abi(t.first, depth + 1, dl)?
+            if self.nullable_opt(type_id) { return Ok(ok) }
+            let end = ok.align + ok.size
+            if k == CBPIR_TY_OPT { return Ok(aggregate_layout(end, ok.align)) }
+            let e = self.payload_layout_for_abi(t.second, depth + 1, dl)?
+            let alignment = if ok.align > e.align { ok.align } else { e.align }
+            return Ok(aggregate_layout(align_up(end, e.align) + e.size, alignment))
+        }
+        if k == CBPIR_TY_ENUM || k == CBPIR_TY_ERRUNION {
+            let cap = self.union_capacity_for_abi(t, depth, dl)?
+            if k == CBPIR_TY_ERRUNION { return Ok(aggregate_layout(4 + cap, 4)) }
+            let tag = enum_tag_size(t.tag_bits)
+            let alignment = if u32_to_i64(t.align) > tag { u32_to_i64(t.align) } else { tag }
+            return Ok(aggregate_layout(tag + cap, alignment))
+        }
+        return Err(DirectError.Fallback("unsupported type kind=" + fmt_i64(builtin.to[i64](k))))
+    }
+
+    pub fn struct_field_for_abi(self, struct_tid: u32, field_idx: u32,
+                                field_name_sym: u32, abi: DirectAbi) -> Result[FieldOffset, DirectError] {
+        let dl = direct_data_layout_for_abi(abi)
+        let t = self.type_row(struct_tid)?
+        if t.kind != CBPIR_TY_STRUCT {
+            return Err(DirectError.Fallback("field access on non-struct type"))
+        }
+        let packed = (t.flags & CBPIR_TYF_PACKED) != 0
+        let fstart = u32_to_i64(t.extra_start)
+        let flen = u32_to_i64(t.extra_len)
+        let want_name = if field_idx == CBPIR_NONE { self.sym_str(field_name_sym)? } else { "" }
+        let mut offset: i64 = 0
+        for i in 0..flen {
+            let fld = self.field_row(fstart + i)?
+            let trap = self.trap_message(t, fld)?
+            let fl = if trap {
+                aggregate_layout(dl.ptr_size, dl.ptr_align)
+            } else {
+                self.type_layout_depth(fld.type_id, 0, dl)?
+            }
+            let fsize = if fl.is_void { 1 } else { fl.size }
+            let mut falign = if packed { 1 } else { fl.align }
+            if fld.align > 0 && u32_to_i64(fld.align) > falign {
+                falign = u32_to_i64(fld.align)
+            }
+            let start = align_up(offset, falign)
+            let matched = if field_idx != CBPIR_NONE {
+                i == u32_to_i64(field_idx)
+            } else {
+                fld.name_sym == field_name_sym || (self.sym_str(fld.name_sym)?) == want_name
+            }
+            if matched {
+                if trap { return Err(DirectError.Fallback("native trap C string field access")) }
+                return Ok(FieldOffset {
+                    name_sym: fld.name_sym,
+                    type_id: fld.type_id,
+                    offset: start,
+                    size: fsize,
+                    align: falign,
+                })
+            }
+            offset = start + fsize
+        }
+        return Err(DirectError.InvalidCbpir("struct field not found"))
+    }
+
+    pub fn struct_field_by_index_or_name(self, struct_tid: u32, field_idx: u32,
+                                         field_name_sym: u32) -> Result[FieldOffset, DirectError] {
+        return self.struct_field_for_abi(struct_tid, field_idx, field_name_sym, DirectAbi.Aapcs64Darwin)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared CGU Shard Filtering & Stackless Coroutine Companion Expansion
+// ---------------------------------------------------------------------------
+pub fn direct_shard_contains(shard_fns: Option[DomainVec[u32]], fn_id: i64) -> bool {
+    let Some(ids) = shard_fns else { return true }
+    let want = i64_to_u32(fn_id)
+    for i in 0..ids.len() {
+        if ids.index_get(i) == want { return true }
+    }
+    return false
+}
+
+pub fn direct_strip_sl_suffix(s: String) -> String {
+    let n = byte_len(s)
+    if n > 12 && str_ends_with_ascii(s, "$sl_raw_init") { return byte_slice(s, 0, n - 12) }
+    if n > 14 && str_ends_with_ascii(s, "$sl_sync_thunk") { return byte_slice(s, 0, n - 14) }
+    if n > 11 && str_ends_with_ascii(s, "$sl_destroy") { return byte_slice(s, 0, n - 11) }
+    if n > 10 && str_ends_with_ascii(s, "$sl_resume") { return byte_slice(s, 0, n - 10) }
+    if n > 9 && str_ends_with_ascii(s, "$sl_vinit") { return byte_slice(s, 0, n - 9) }
+    if n > 8 && str_ends_with_ascii(s, "$sl_init") { return byte_slice(s, 0, n - 8) }
+    return ""
+}
+
+pub fn direct_expand_coro_shard(cur: CbpirCursor,
+                                shard_fns: Option[DomainVec[u32]]) -> Result[Option[DomainVec[u32]], DirectError] {
+    let Some(orig_ids) = shard_fns else { return Ok(None) }
+    let out = DomainVec[u32].try_with_capacity(orig_ids.len() + 16) catch {
+        return Err(DirectError.Encode("oom expand_coro_shard"))
+    }
+    for i in 0..orig_ids.len() { out.push(orig_ids.index_get(i)) }
+    for fi in 0..cur.func_count {
+        let fd = cur.func_row(fi)?
+        if (fd.flags & CBPIR_FN_SL_ENTRY) == 0 { continue }
+        if direct_shard_contains(Some(out), fi) { continue }
+        let lname = cur.sym_str(fd.name_sym)?
+        let base = direct_strip_sl_suffix(lname)
+        if base == "" { continue }
+        for bi in 0..orig_ids.len() {
+            let bfid = u32_to_i64(orig_ids.index_get(bi))
+            if bfid < 0 || bfid >= cur.func_count { continue }
+            let bfd = cur.func_row(bfid)?
+            if (cur.sym_str(bfd.name_sym)?) == base {
+                out.push(i64_to_u32(fi))
+                break
+            }
+        }
+    }
+    return Ok(Some(out))
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Backend Kova >64B Aggregate Parity Helpers (matches `pir_lower.cpp`)
+// ---------------------------------------------------------------------------
+pub fn direct_is_large_kova_agg(cur: CbpirCursor, tid: u32, abi: DirectAbi) -> Result[bool, DirectError] {
+    if tid == CBPIR_NONE { return Ok(false) }
+    let l = cur.type_layout_for_abi(tid, abi)?
+    if l.is_void || l.is_scalar { return Ok(false) }
+    return Ok(l.size > 64)
+}
+
+// Matches `PirLowerer::predeclare_functions` `large_abi_candidates_` predicate.
+// Note: `pir_coro_split` clears `CBPIR_FN_MAY_SUSPEND` on defined pods while leaving it
+// set on imported decls, so eligibility must NOT gate on `CBPIR_FN_MAY_SUSPEND`.
+pub fn direct_fn_uses_large_agg_abi(cur: CbpirCursor, fd: CbpirFuncDecl) -> Result[bool, DirectError] {
+    if (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_SL_ENTRY | CBPIR_FN_COMPACT_RESULT)) != 0 {
+        return Ok(false)
+    }
+    let lname = cur.sym_str(fd.name_sym)?
+    if lname == "main" || lname == "keel_vthread_entry" { return Ok(false) }
+    return Ok(true)
+}

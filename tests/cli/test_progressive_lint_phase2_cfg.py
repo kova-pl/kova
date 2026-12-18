@@ -116,7 +116,7 @@ class ProgressiveLintPhase2Tests(CliTest):
             }
             pub fn late() -> Result[i64, i64] {
                 let handle = Handle { id: 1 }
-                let result = try fallible()
+                let result = fallible()?
                 defer handle.close()
                 return Ok(result)
             }
@@ -130,25 +130,25 @@ class ProgressiveLintPhase2Tests(CliTest):
             pub fn early() -> Result[i64, i64] {
                 let handle = Handle { id: 1 }
                 defer handle.close()
-                let result = try fallible()
+                let result = fallible()?
                 return Ok(result)
             }
             pub fn rollback() -> Result[i64, i64] {
                 let handle = Handle { id: 1 }
                 errdefer handle.close()
-                let result = try fallible()
+                let result = fallible()?
                 handle.close()
                 return Ok(result)
             }
             pub fn acquire_fallibly() -> Result[i64, i64] {
-                let id = try fallible()
+                let id = fallible()?
                 let handle = Handle { id: id }
                 defer handle.close()
                 return Ok(id)
             }
             pub fn disjoint(flag: bool) -> Result[i64, i64] {
                 let handle = Handle { id: 1 }
-                if flag { return Ok(try fallible()) }
+                if flag { return Ok(fallible()?) }
                 defer handle.close()
                 return Ok(0)
             }
@@ -167,7 +167,7 @@ class ProgressiveLintPhase2Tests(CliTest):
             pub fn late_cleanup() -> Result[i64, i64] {
                 let first = Handle { id: 1 }
                 let second = Handle { id: 2 }
-                let result = try fallible()
+                let result = fallible()?
                 defer first.close()
                 defer second.close()
                 return Ok(result)
@@ -344,7 +344,7 @@ class ProgressiveLintPhase2Tests(CliTest):
                 return Ok(text() catch { "" })
             }
             pub fn forwards() -> Result[i64, i64] {
-                let value = try number()
+                let value = number()?
                 return Ok(value)
             }
             pub fn plain() -> i64 {

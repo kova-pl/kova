@@ -33,8 +33,10 @@ void* keel_perf_arena_storage(void) {
     return words;
 }
 
-/* Process-wide static atomic storage for std.mem.audit (zero heap allocation). */
-enum { MEM_AUDIT_WORDS = 8 };
+/* Process-wide static atomic storage for std.mem.audit (zero heap allocation).
+ * Words 0..7: general audit counters; words 8..11: ArenaStats
+ * (peak_bytes, reset_count, alloc_count, bloat_warnings). */
+enum { MEM_AUDIT_WORDS = 12 };
 void* keel_mem_audit_storage(void) {
     static KEEL_RT_ATOMIC(uint64_t) words[MEM_AUDIT_WORDS];
     return words;

@@ -320,7 +320,7 @@ fn next(fail: bool) -> Result[Ticket, i64] {
 }
 fn attempt(fail: bool) -> Result[i64, i64] {
     let mut t = Ticket { id: 1 }
-    t = try next(fail)
+    t = next(fail)?
     println("done")
     return Ok(0)
 }
@@ -471,7 +471,7 @@ fn next(fail: bool) -> Result[Ticket, i64] {
 }
 fn attempt(fail: bool) -> Result[i64, i64] {
     let mut w = Wrapper { owner: Owner { payload: Payload { ticket: Ticket { id: 1 } } } }
-    w.owner.payload.ticket = try next(fail)
+    w.owner.payload.ticket = next(fail)?
     println("done")
     return Ok(0)
 }

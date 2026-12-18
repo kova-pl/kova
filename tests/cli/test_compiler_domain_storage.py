@@ -144,18 +144,18 @@ import stage1.storage.bytes.{DomainBytes}
 import std.bytes.{BytesErr}
 
 fn main() -> Result[void, BytesErr] {
-    let data = try DomainBytes.owned_with_capacity(4)
+    let data = DomainBytes.owned_with_capacity(4)?
     defer data.destroy()
-    try data.append_str("abcd")
-    try data.set(2, 0)
+    data.append_str("abcd")?
+    data.set(2, 0)?
     let alias = data
-    try data.append_range(alias, 1, 4)
+    data.append_range(alias, 1, 4)?
     assert(data.len() == 7)
     let copy = DomainBytes.new()
     defer copy.destroy()
-    try copy.append_range(data, 4, 7)
+    copy.append_range(data, 4, 7)?
     assert(copy.at(0) == Some(98) && copy.at(1) == Some(0) && copy.at(2) == Some(100))
-    try copy.append_range(data, 7, 7)
+    copy.append_range(data, 7, 7)?
     assert(copy.append_range(data, -1, 1).is_err())
     assert(copy.append_range(data, 2, 1).is_err())
     assert(copy.append_range(data, 1, 8).is_err())

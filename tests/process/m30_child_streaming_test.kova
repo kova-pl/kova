@@ -1,0 +1,148 @@
+package child_test
+
+import std.process.{Child, ChildOutput, ProcessErr}
+import std.bytes.{Bytes}
+import std.task.{TaskMgr, TaskScope}
+import std.sync.{Completion}
+import std.time.{Deadline, Duration}
+
+extern "C" fn waitpid(pid: i32, status: usize, flags: i32) -> i32
+extern "C" fn kill(pid: i32, signal: i32) -> i32
+
+fn limit() -> Deadline { return Deadline.after(Duration.from_secs(8)) }
+
+fn shell(script: String) -> Result[Child, ProcessErr] {
+    let args: []String = ["-c", script]
+    return Child.spawn("/bin/sh", args)
+}
+
+fn reaped(pid: i64) {
+    assert(unsafe { waitpid(builtin.lossy_to[i32](pid), 0, 1) } == -1)
+}
+
+fn drain(move pipe: ChildOutput, expected: i64) {
+    defer pipe.close()
+    let mut data = Bytes.with_capacity(16384)
+    defer data.drop()
+    let mut total = 0
+    while true {
+        let n = pipe.read(mut data) catch { assert(false); return }
+        if n == 0 { break }
+        total += data.len()
+    }
+    assert_eq(total, expected)
+}
+
+@test("stdin half-close delivers EOF while both outputs remain readable")
+fn half_close() {
+    let mut child = shell("cat; printf done >&2; exit 7") catch { assert(false); return }
+    defer child.destroy()
+    assert((child.try_wait() catch { assert(false); return }) == None)
+    let input = child.stdin() catch { assert(false); return }
+    let mut data = Bytes.from_str("hello") catch { assert(false); return }
+    defer data.drop()
+    assert((input.write(mut data) catch { assert(false); return }) == 5)
+    input.close()
+    let out = child.stdout() catch { assert(false); return }
+    defer out.close()
+    assert((out.read(mut data) catch { assert(false); return }) == 5)
+    assert((data.to_str() catch { "" }) == "hello")
+    drain(child.stderr() catch { assert(false); return }, 4)
+    assert_eq(child.wait() catch { -1 }, 7)
+    assert_eq(child.wait() catch { -1 }, 7)
+    reaped(child.id())
+}
+
+@test("one carrier drains more than both socket buffers without starvation")
+fn pressure() {
+    let mut child = shell("dd if=/dev/zero bs=65536 count=32 >&2 2>/dev/null & dd if=/dev/zero bs=65536 count=32 2>/dev/null; wait") catch { assert(false); return }
+    defer child.destroy()
+    let out = child.stdout() catch { assert(false); return }
+    let err = child.stderr() catch { assert(false); return }
+    let mgr = TaskMgr.new(1)
+    defer mgr.destroy()
+    assert(mgr.spawn(move || { drain(move out, 2097152) }).is_ok())
+    assert(mgr.spawn(move || { drain(move err, 2097152) }).is_ok())
+    assert(mgr.join(limit()))
+    assert_eq(child.wait() catch { -1 }, 0)
+}
+
+@test("early exit, kill and destroy all reap the direct child")
+fn early() {
+    let mut child = shell("exit 11") catch { assert(false); return }
+    let input = child.stdin() catch { assert(false); return }
+    defer input.close()
+    assert_eq(child.wait() catch { -1 }, 11)
+    let mut data = Bytes.from_str("x") catch { assert(false); return }
+    defer data.drop()
+    assert(input.write(mut data).is_err())
+    assert(child.kill().is_err())
+    child.destroy()
+    let mut running = shell("exec sleep 30") catch { assert(false); return }
+    assert(running.kill().is_ok())
+    assert_eq(running.wait() catch { -1 }, 137)
+    running.destroy()
+    let abandoned = shell("exec sleep 30") catch { assert(false); return }
+    let pid = abandoned.id()
+    abandoned.destroy()
+    reaped(pid)
+}
+
+@test("scope cancellation reaps the shell and kills its sleeping descendant")
+fn cancel_group() {
+    let mgr = TaskMgr.new(1)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+    let ready = Completion.create()
+    defer ready.destroy()
+    let done = Completion.create()
+    defer done.destroy()
+    scope.spawn(move || {
+        let mut child = shell("sleep 30 & printf x; wait") catch { assert(false); return }
+        defer child.destroy()
+        let out = child.stdout() catch { assert(false); return }
+        defer out.close()
+        let mut data = Bytes.with_capacity(1)
+        defer data.drop()
+        assert((out.read(mut data) catch { assert(false); return }) == 1)
+        ready.complete()
+        assert(child.wait() == Err(ProcessErr.Canceled))
+        reaped(child.id())
+        let until = limit()
+        while unsafe { kill(builtin.lossy_to[i32](-child.id()), 0) } == 0 {
+            assert(!until.expired())
+        }
+        done.complete()
+    }) catch { assert(false) }
+    assert(ready.wait_until(limit()).is_ok())
+    scope.cancel()
+    assert(done.wait_until(limit()).is_ok())
+    assert(mgr.join(limit()))
+}
+
+extern "C" fn fcntl(fd: i32, command: i32) -> i32
+
+fn open_count() -> i64 {
+    let mut count = 0
+    for i in 0..512 {
+        if unsafe { fcntl(builtin.lossy_to[i32](i), 1) } >= 0 { count += 1 }
+    }
+    return count
+}
+
+@test("destroy closes all retained endpoints and spawn failures unwind")
+fn cleanup() {
+    let warm = shell("exit 0") catch { assert(false); return }
+    warm.destroy()
+    let before = open_count()
+    for i in 0..16 {
+        let child = shell("exit 0") catch { assert(false); return }
+        let pid = child.id()
+        child.destroy()
+        reaped(pid)
+        let args: []String = ["ignored"]
+        assert(Child.spawn("/missing-kova-m30/program", args).is_err())
+    }
+    assert_eq(open_count(), before)
+}

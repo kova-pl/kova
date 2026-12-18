@@ -5,7 +5,15 @@ import host_platform
 import host_frontend_cache
 import driver_stdio
 import runtime_abi
-import opt.hotpatch_uds_protocol.{HotpatchImageResult, KLHP_MAX_IMAGE, hotpatch_publish_image}
+import opt.hotpatch_uds_protocol.{
+    HotpatchImageResult, KLHP_MAX_IMAGE, hotpatch_publish_image,
+    HpReply, HpUpdate, OP_HELLO, OP_RESOLVE_SYMBOLS, OP_RESERVE_SLAB, OP_COMMIT_BATCH,
+    hp_exchange, hp_commit_body, hp_reserve_body,
+}
+import stage1.direct_common.direct_hotpatch_reloc.{hp_word, relocate_slab, slab_layout}
+import stage1.direct_common.direct_obj.{ObjRelocEntry, ObjSymKind, ObjUnit}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
 import std.text.{parse_i64, trim}
 
@@ -108,4 +116,109 @@ fn host_hotpatch_exchange(fd: i32, output: String, deadline: u64) -> HotpatchIma
     return hotpatch_publish_image(image, |bytes: DomainBytes, writing: bool| {
         return host_uds_transfer(fd, bytes, 0, bytes.len(), writing, deadline)
     })
+}
+
+// KHP2 only. Never route patch objects through the legacy image/JITLink path.
+fn hp_rpc(fd: i32, op: u64, body: DomainBytes, expected: i64) -> Result[HpReply, String] {
+    let deadline = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 2000000000
+    return hp_exchange(op, body, expected, |bytes: DomainBytes, writing: bool| {
+        return host_uds_transfer(fd, bytes, 0, bytes.len(), writing, deadline)
+    })
+}
+
+fn hp_connect(path: String) -> Result[i32, String] {
+    let deadline = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 500000000
+    let fd = unsafe { keel_rt_host_unix_connect(path, deadline) }
+    if fd < 0 { return Err("KHP2 listener unavailable") }
+    return Ok(fd)
+}
+
+fn hp_collect_externals(unit: ObjUnit, relocs: DomainVec[ObjRelocEntry], names: DomainVec[String],
+                        resolved: DomainMap[String, i64]) -> Result[void, String] {
+    for i in 0..relocs.len() {
+        let r = relocs.index_get(i)
+        let s = unit.syms.get(builtin.to[i64](r.sym_id)) ?? { return Err("invalid patch symbol") }
+        if s.kind != ObjSymKind.ExternUndef || resolved.contains(s.name) { continue }
+        names.push(s.name)
+        let _ = resolved.insert(s.name, 0)
+    }
+    return Ok(void)
+}
+
+fn hp_resolve(fd: i32, unit: ObjUnit, resolved: DomainMap[String, i64]) -> Result[void, String] {
+    let names = DomainVec[String].new()
+    defer names.drop()
+    hp_collect_externals(unit, unit.text_relocs, names, resolved)?
+    hp_collect_externals(unit, unit.rodata_relocs, names, resolved)?
+    hp_collect_externals(unit, unit.data_relocs, names, resolved)?
+    let pool = DomainBytes.new()
+    defer pool.drop()
+    let mut start: i64 = 0
+    while start < names.len() {
+        pool.clear()
+        let mut end = start
+        while end < names.len() {
+            let name = names.index_get(end)
+            if name == "" || name.as_bytes().len() >= 1048576 { return Err("invalid external name") }
+            if pool.len() + name.as_bytes().len() >= 1048576 { break }
+            pool.append_str(name) catch { return Err("oom resolve") }
+            pool.push_byte(0) catch { return Err("oom resolve") }
+            end += 1
+        }
+        let reply = hp_rpc(fd, OP_RESOLVE_SYMBOLS, pool, (end - start) * 8)?
+        defer reply.payload.drop()
+        for i in start..end {
+            let addr = builtin.bitcast[i64](hotpatch_read_u64_le(reply.payload, (i - start) * 8))
+            if addr <= 0 { return Err("newly referenced unlinked symbol") }
+            let _ = resolved.insert(names.index_get(i), addr)
+        }
+        start = end
+    }
+    return Ok(void)
+}
+
+fn hp_send_commit(fd: i32, batch: DomainBytes) -> Result[u64, String] {
+    let reply = hp_rpc(fd, OP_COMMIT_BATCH, batch, 0)?
+    reply.payload.drop()
+    return Ok(reply.epoch)
+}
+
+pub fn host_publish_hotpatch(socket: String, cookie: DomainBytes, transaction: u64,
+                             unit: ObjUnit, updates: DomainVec[HpUpdate]) -> Result[u64, String] {
+    if cookie.len() != 16 || transaction == 0 || updates.len() == 0 { return Err("invalid KHP2 request") }
+    let fd = hp_connect(socket)?
+    let mut open = true
+    defer { if open { host_uds_close(fd) } }
+    let hello = hp_rpc(fd, OP_HELLO, cookie, 16)?
+    defer hello.payload.drop()
+    let page = builtin.to[i64](hp_word(hello.payload, 0))
+    if hp_word(hello.payload, 4) == 0 { return Err("target has no W^X support") }
+    let layout = slab_layout(unit, page) catch e { return Err(e.message()) }
+    let resolved = DomainMap[String, i64].new()
+    defer resolved.drop()
+    hp_resolve(fd, unit, resolved)?
+    let hint = hotpatch_read_u64_le(hello.payload, 8)
+    let reserve = hp_reserve_body(layout.size, hint - hint % builtin.bitcast[u64](page))?
+    defer reserve.drop()
+    let reservation = hp_rpc(fd, OP_RESERVE_SLAB, reserve, 16)?
+    defer reservation.payload.drop()
+    let base = builtin.bitcast[i64](hotpatch_read_u64_le(reservation.payload, 0))
+    let slab = hp_word(reservation.payload, 8)
+    let image = relocate_slab(unit, page, base, resolved) catch e { return Err(e.message()) }
+    defer image.drop()
+    let batch = hp_commit_body(transaction, slab, base, layout.ro, updates, image)?
+    defer batch.drop()
+    let epoch = hp_send_commit(fd, batch) catch e {
+        if e != "KHP2 transfer failed" { return Err(e) }
+        // A dropped ACK may follow publication. Replay the identical transaction
+        // after reauthentication without reserving another slab.
+        host_uds_close(fd)
+        open = false
+        let retry = hp_connect(socket)?
+        defer host_uds_close(retry)
+        let again = hp_rpc(retry, OP_HELLO, cookie, 16)?
+        again.payload.drop()
+        return hp_send_commit(retry, batch)
+    }
+    return Ok(epoch)
 }

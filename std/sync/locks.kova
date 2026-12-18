@@ -4,6 +4,7 @@ package std.sync
 
 import std.time.{Deadline}
 import channel
+import std.sync.atomic.owners.{LockRefs}
 
 import std.mem.{__alloc_state, __free_state}
 import std.internal.rt.{keel_sync_completion_create, keel_sync_completion_complete}
@@ -14,6 +15,7 @@ import std.internal.sync.{CoMutex}
 extern "C" fn keel_sync_sem_create(permits: i64) -> i64
 extern "C" fn keel_sync_sem_acquire(semaphore: i64) -> i64
 extern "C" fn keel_sync_sem_release(semaphore: i64) -> void
+@no_suspend
 extern "C" fn keel_sync_sem_destroy(semaphore: i64) -> void
 
 extern "C" fn keel_sync_completion_wait(completion: i64) -> i64
@@ -175,7 +177,8 @@ impl[T] LockSlot[T] {
     }
 
     pub fn set(self, move value: T) {
-        builtin.drop_in_place[T](self.replace(move value))
+        let old = self.replace(move value)
+        builtin.drop_in_place[T](move old)
     }
 
     pub fn destroy(self) {
@@ -416,5 +419,189 @@ impl SyncRwLockWriteGuard {
     @no_suspend
     pub fn unlock(mut self) -> void {
         self.active = false
+    }
+}
+
+@experimental(reason: "Opaque shared once state")
+@trusted_sync
+pub struct OnceState[T] {
+    slot: Mutex[Option[T]],
+}
+
+impl[T] OnceState[T] {
+    @internal
+    pub fn destroy(self) { self.slot.destroy() }
+}
+
+/// Publish only after the initializer returns. The guard unlocks on error
+/// or unwind, leaving an empty slot available for retry. Do not reenter
+/// the same lock from its initializer. Value-returning methods require Copy.
+@experimental(reason: "Once initialization API may change")
+@unique
+pub struct OnceLock[T] {
+    refs: LockRefs,
+    state: OnceState[T],
+}
+
+impl[T] Drop for OnceLock[T] {
+    fn drop(move self) {
+        if self.refs.release_last() { self.state.destroy() }
+    }
+}
+
+impl[T] OnceLock[T] {
+    pub fn retain(self) -> OnceLock[T] {
+        return OnceLock[T] { refs: self.refs.retain(), state: self.state }
+    }
+
+    pub fn destroy(move self) {
+        self.drop()
+    }
+
+    pub fn new() -> OnceLock[T] {
+        let slot = Mutex[Option[T]].new(None)
+        errdefer slot.destroy()
+        return OnceLock[T] { refs: LockRefs.new(), state: OnceState[T] { slot: slot } }
+    }
+
+    pub fn get(self) -> Option[T] { return self.state.slot.get() }
+
+    /// Borrow an initialized payload, including unique values, under the
+    /// gate. Neither callback may reenter the same lock.
+    pub fn with_or_init[R](self, init: fn() -> T, visit: fn(T) -> R) -> R {
+        let slot = self.state.slot
+        let guard = slot.lock()
+        defer guard.drop()
+        if !slot.cell.read[bool](|current| { current.is_some() }) {
+            slot.cell.set(Some(init()))
+        }
+        return slot.cell.read[R](|current| {
+            let Some(value) = current else { while true { assert_msg(false, "once payload missing under lock") } }
+            return visit(value)
+        })
+    }
+
+    pub fn get_or_init(self, init: fn() -> T) -> T {
+        let slot = self.state.slot
+        let guard = slot.lock()
+        defer guard.drop()
+        if let Some(value) = slot.cell.get() { return value }
+        let value = init()
+        slot.cell.set(Some(value))
+        return value
+    }
+
+    pub fn get_or_try_init[E](self, init: fn() -> Result[T, E]) -> Result[T, E] {
+        let slot = self.state.slot
+        let guard = slot.lock()
+        defer guard.drop()
+        if let Some(value) = slot.cell.get() { return Ok(value) }
+        let value = init()?
+        slot.cell.set(Some(value))
+        return Ok(value)
+    }
+}
+
+/// Evaluate the stored initializer on first force, sharing publication
+/// and retry behavior with OnceLock.
+@experimental(reason: "Lazy initialization API may change")
+@unique
+pub struct LazyLock[T] {
+    once: OnceLock[T],
+    init: fn() -> T,
+}
+
+impl[T] LazyLock[T] {
+    pub fn new(init: fn() -> T) -> LazyLock[T] {
+        return LazyLock[T] { once: OnceLock[T].new(), init: init }
+    }
+
+    pub fn retain(self) -> LazyLock[T] {
+        return LazyLock[T] { once: self.once.retain(), init: self.init }
+    }
+
+    pub fn get(self) -> Option[T] { return self.once.get() }
+    pub fn force(self) -> T { return self.once.get_or_init(self.init) }
+
+    pub fn with_value[R](self, visit: fn(T) -> R) -> R {
+        return self.once.with_or_init[R](self.init, visit)
+    }
+
+    pub fn destroy(move self) { self.drop() }
+}
+
+impl[T] Drop for LazyLock[T] {
+    fn drop(move self) { self.once.drop() }
+}
+
+@experimental(reason: "Opaque barrier state")
+@trusted_sync
+pub struct BarrierState {
+    parties: i64,
+    admission: Semaphore,
+    ready: Semaphore,
+    inside: Mutex[i64],
+}
+
+impl BarrierState {
+    @internal
+    pub fn destroy(self) {
+        self.inside.destroy()
+        self.ready.destroy()
+        self.admission.destroy()
+    }
+}
+
+/// Reusable, uncancellable rendezvous. Keep one retained handle per task.
+/// Only the last arrival receives true. Every round needs all participants.
+/// On a fixed worker pool, provision enough workers to run every participant.
+@experimental(reason: "Barrier API may change")
+@unique
+pub struct Barrier {
+    refs: LockRefs,
+    state: BarrierState,
+}
+
+impl Drop for Barrier {
+    fn drop(move self) {
+        if self.refs.release_last() { self.state.destroy() }
+    }
+}
+
+impl Barrier {
+    pub fn retain(self) -> Barrier {
+        return Barrier { refs: self.refs.retain(), state: self.state }
+    }
+
+    pub fn destroy(move self) {
+        self.drop()
+    }
+
+    pub fn new(parties: i64) -> Barrier {
+        assert_msg(parties > 0, "barrier needs at least one participant")
+        let admission = Semaphore.new(parties)
+        errdefer admission.destroy()
+        let ready = Semaphore.new(0)
+        errdefer ready.destroy()
+        let inside = Mutex[i64].new(0)
+        errdefer inside.destroy()
+        return Barrier { refs: LockRefs.new(), state: BarrierState {
+            parties: parties, admission: admission, ready: ready, inside: inside,
+        } }
+    }
+
+    pub fn wait(self) -> bool {
+        let state = self.state
+        state.admission.acquire()
+        let leader = state.inside.update(|n| { n + 1 }) == state.parties
+        if leader {
+            for i in 0..state.parties { state.ready.release() }
+        }
+        state.ready.acquire()
+        // No next-round participant may consume a previous ready permit.
+        if state.inside.update(|n| { n - 1 }) == 0 {
+            for i in 0..state.parties { state.admission.release() }
+        }
+        return leader
     }
 }

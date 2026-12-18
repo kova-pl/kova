@@ -493,7 +493,8 @@ static void sync_wait_wake(keel_wake_target_t* target) {
     keel_sl_sync_wait_t* sw = (keel_sl_sync_wait_t*)(void*)target;
     keel_os_mutex_lock(&sw->gate);
     sw->notified = true;
-    keel_os_cond_signal(&sw->cond);
+    if (sw->carrier.target) keel_waker_wake(sw->carrier);
+    else keel_os_cond_signal(&sw->cond);
     keel_os_mutex_unlock(&sw->gate);
 }
 

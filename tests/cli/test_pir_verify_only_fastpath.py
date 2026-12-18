@@ -54,9 +54,9 @@ fn main() -> i64 {
     defer contracts.drop()
     contracts.push(PirEffectContract { symbol: "callee", roots: PIR_EFFECT_ALLOC })
     return lkp_with_body_source[i64](source, None, |bodies: LkpBodySource| -> Result[i64, String] {
-        let (verified, checked) = try lkp_pir_build_source_with_mode(
+        let (verified, checked) = lkp_pir_build_source_with_mode(
             bodies, "publish.kova", views, contracts, None, PirBuildMode.VerifyOnly,
-        )
+        )?
         defer verified.destroy()
         match checked { PirVerification.Verified => {}, _ => { return Ok(1) }, }
         if verified.is_publishable() { return Ok(2) }
@@ -80,7 +80,7 @@ fn main() -> i64 {
             Ok(bytes) => { bytes.drop(); return Ok(7) },
         }
 
-        let (published, verification) = try lkp_pir_build_source(bodies, "publish.kova", views, contracts, None)
+        let (published, verification) = lkp_pir_build_source(bodies, "publish.kova", views, contracts, None)?
         defer published.destroy()
         match verification { PirVerification.Published => {}, _ => { return Ok(8) }, }
         // The ABI profile slot retains its name but omits the 32-byte graph digest.

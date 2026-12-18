@@ -178,6 +178,20 @@ pub fn scan_package_imports(src: String) -> ScannedPackageHeader {
                     i = next_i
                     continue
                 }
+                // Native Json derives require both JsonCursor and JsonBuilder.
+                if word == "derive" && start > 0 && str_at(src, start - 1) == 64 {
+                    let mut pos = scan_skip_ws_and_comments(src, n, i)
+                    if pos < n && str_at(src, pos) == 40 {
+                        while pos < n {
+                            let (recipe, end) = scan_read_dotted_path(src, n, pos + 1)
+                            if recipe == "Json" && pkg_name != "std.json" && !vec_contains_str(imports, "std.json") {
+                                imports.push("std.json")
+                            }
+                            pos = scan_skip_ws_and_comments(src, n, end)
+                            if pos >= n || str_at(src, pos) != 44 { break }
+                        }
+                    }
+                }
                 if str_eq(word, "import") {
                     let (imp, next_i) = scan_read_dotted_path(src, n, i)
                     if !str_eq(imp, "") && !vec_contains_str(imports, imp) {
@@ -1015,8 +1029,10 @@ pub struct QuerySearchRoots {
     pub mod_name: String,
     pub source_dirs: DomainVec[String],
     pub std_dir: String,
+    pub core_dir: String,
     pub runtime_dir: String,
     pub compiler_dir: String,
+    pub x_dir: String,
     pub has_allow_unsafe: bool,
     pub allow_unsafe_ffi: bool,
     pub allow_unsafe_mem: bool,
@@ -1122,16 +1138,52 @@ pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) ->
         std_dir = scan_path_join(env_inst_root, "std")
     } else if !str_eq(project_root, "") && scan_dir_exists(scan_path_join(project_root, "std")) {
         std_dir = scan_path_join(project_root, "std")
-    } else if !str_eq(exe_parent, "") && scan_dir_exists(scan_path_join(exe_parent, "std")) {
-        std_dir = scan_path_join(exe_parent, "std")
-    } else if !str_eq(exe_dir, "") && scan_dir_exists(scan_path_join(exe_dir, "std")) {
-        std_dir = scan_path_join(exe_dir, "std")
+    } else {
+        // Walk up from `exe_dir` (handles `build/kova`, `build/self-hosted-bin/kova`, `build/stage1-bin/kova`, etc.)
+        let mut cur_e = exe_dir
+        let mut estep: i64 = 0
+        while !str_eq(cur_e, "") && estep < 5 {
+            if scan_dir_exists(scan_path_join(cur_e, "std")) {
+                std_dir = scan_path_join(cur_e, "std")
+                break
+            }
+            let par = scan_path_dirname(cur_e)
+            if str_eq(par, cur_e) { break }
+            cur_e = par
+            estep += 1
+        }
+        // Fallback: walk up from `entry_dir` (e.g. `tests/issues/77/` -> repo root)
+        if str_eq(std_dir, "") {
+            let mut cur_d = entry_dir
+            let mut dstep: i64 = 0
+            while !str_eq(cur_d, "") && dstep < 8 {
+                if scan_dir_exists(scan_path_join(cur_d, "std")) {
+                    std_dir = scan_path_join(cur_d, "std")
+                    break
+                }
+                let par = scan_path_dirname(cur_d)
+                if str_eq(par, cur_d) { break }
+                cur_d = par
+                dstep += 1
+            }
+        }
     }
 
     let repo_root = if !str_eq(std_dir, "") { scan_path_dirname(std_dir) }
         else if !str_eq(env_src_root, "") { env_src_root }
         else if !str_eq(exe_parent, "") { exe_parent }
         else { project_root }
+    if !str_eq(repo_root, "") {
+        scan_push_unique_dir(source_dirs, repo_root)
+    }
+
+    // Discover `core/` root
+    let mut core_dir = ""
+    if !str_eq(repo_root, "") && scan_dir_exists(scan_path_join(repo_root, "core")) {
+        core_dir = scan_path_join(repo_root, "core")
+    } else if !str_eq(project_root, "") && scan_dir_exists(scan_path_join(project_root, "core")) {
+        core_dir = scan_path_join(project_root, "core")
+    }
 
     // Discover `runtime/` (or `rt/`) root
     let mut runtime_dir = ""
@@ -1153,6 +1205,19 @@ pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) ->
         compiler_dir = scan_path_join(project_root, "compiler")
     }
 
+    // Discover `x/` extension root (for `x.*` imports)
+    let mut x_dir = ""
+    // A standalone invocation may use a separately staged std directory.
+    if !str_eq(env_src_root, "") && scan_dir_exists(scan_path_join(env_src_root, "x")) {
+        x_dir = scan_path_join(env_src_root, "x")
+    } else if !str_eq(repo_root, "") && scan_dir_exists(scan_path_join(repo_root, "x")) {
+        x_dir = scan_path_join(repo_root, "x")
+    } else if !str_eq(exe_parent, "") && scan_dir_exists(scan_path_join(exe_parent, "x")) {
+        x_dir = scan_path_join(exe_parent, "x")
+    } else if !str_eq(project_root, "") && scan_dir_exists(scan_path_join(project_root, "x")) {
+        x_dir = scan_path_join(project_root, "x")
+    }
+
     return QuerySearchRoots {
         project_root: project_root,
         entry_file: entry_file,
@@ -1160,8 +1225,10 @@ pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) ->
         mod_name: mod_name,
         source_dirs: source_dirs,
         std_dir: std_dir,
+        core_dir: core_dir,
         runtime_dir: runtime_dir,
         compiler_dir: compiler_dir,
+        x_dir: x_dir,
         has_allow_unsafe: has_allow_unsafe,
         allow_unsafe_ffi: allow_unsafe_ffi,
         allow_unsafe_mem: allow_unsafe_mem,
@@ -1257,15 +1324,74 @@ fn scan_try_resolve_under_base(base: String, rel: String, leaf: String,
 
 pub fn scan_resolve_import_files(imp: String, roots: QuerySearchRoots, include_tests: bool,
                                  out_files: DomainVec[String]) -> bool {
+    return scan_resolve_import_files_from(imp, "", roots, include_tests, out_files)
+}
+
+pub fn scan_resolve_import_files_from(imp: String, cur_dir: String, roots: QuerySearchRoots, include_tests: bool,
+                                      out_files: DomainVec[String]) -> bool {
     if str_eq(imp, "") { return false }
 
-    // 1. Standard library (`std.*`), runtime (`rt.*`), and stage1 (`stage1.*`) namespace roots
+    // 0. Check importing file's own directory first for relative/sibling imports (e.g., `import scan` in `std/text/`)
+    if !str_eq(cur_dir, "") && !scan_starts_with(imp, "std.") && !scan_starts_with(imp, "x.") && !scan_starts_with(imp, "core.") && !scan_starts_with(imp, "rt.") && !scan_starts_with(imp, "stage1.") {
+        let rel0 = scan_dots_to_slashes(imp)
+        let leaf0 = scan_pkg_leaf_name(imp)
+        if scan_try_resolve_under_base(cur_dir, rel0, leaf0, include_tests, out_files) {
+            return true
+        }
+    }
+
+    // 1. Standard library (`std.*`), shared core (`core.*`), runtime (`rt.*`), and stage1 (`stage1.*`) namespace roots
+    if scan_starts_with(imp, "core.") && !str_eq(roots.core_dir, "") {
+        let mut cur = str_slice(imp, 5, str_len(imp))
+        while !str_eq(cur, "") {
+            let rel = scan_dots_to_slashes(cur)
+            let leaf = scan_pkg_leaf_name(cur)
+            if scan_try_resolve_under_base(roots.core_dir, rel, leaf, include_tests, out_files) {
+                return true
+            }
+            let n = str_len(cur)
+            let mut last_dot: i64 = -1
+            let mut i: i64 = 0
+            while i < n {
+                if unsafe { keel_str_byte_at_known(cur, n, i) } == 46 { last_dot = i }
+                i += 1
+            }
+            if last_dot <= 0 { break }
+            cur = str_slice(cur, 0, last_dot)
+        }
+        // Installed trees ship core/atomic.kova. Source trees keep the
+        // same core.atomic package beside its runtime consumers.
+        if str_eq(cur, "atomic") && !str_eq(roots.runtime_dir, "") {
+            return scan_try_resolve_under_base(roots.runtime_dir, cur, cur, include_tests, out_files)
+        }
+        return false
+    }
     if scan_starts_with(imp, "std.") && !str_eq(roots.std_dir, "") {
         let mut cur = str_slice(imp, 4, str_len(imp))
         while !str_eq(cur, "") {
             let rel = scan_dots_to_slashes(cur)
             let leaf = scan_pkg_leaf_name(cur)
             if scan_try_resolve_under_base(roots.std_dir, rel, leaf, include_tests, out_files) {
+                return true
+            }
+            let n = str_len(cur)
+            let mut last_dot: i64 = -1
+            let mut i: i64 = 0
+            while i < n {
+                if unsafe { keel_str_byte_at_known(cur, n, i) } == 46 { last_dot = i }
+                i += 1
+            }
+            if last_dot <= 0 { break }
+            cur = str_slice(cur, 0, last_dot)
+        }
+        return false
+    }
+    if scan_starts_with(imp, "x.") && !str_eq(roots.x_dir, "") {
+        let mut cur = str_slice(imp, 2, str_len(imp))
+        while !str_eq(cur, "") {
+            let rel = scan_dots_to_slashes(cur)
+            let leaf = scan_pkg_leaf_name(cur)
+            if scan_try_resolve_under_base(roots.x_dir, rel, leaf, include_tests, out_files) {
                 return true
             }
             let n = str_len(cur)

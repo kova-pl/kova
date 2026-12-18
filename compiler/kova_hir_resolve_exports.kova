@@ -8,13 +8,14 @@ import kinds
 import kova_syntax_arena
 import kova_hir_pool
 import kova_hir_model
-import stage1.pir.cbpir_format.{
+import stage1.abi_flags.{
     CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_THREAD_BOUND,
     CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_PACKAGE_ABI,
     CBPIR_FN_NO_SUSPEND, CBPIR_FN_NO_SANITIZE, CBPIR_FN_HOT, CBPIR_FN_COLD,
     CBPIR_FN_ALWAYSINLINE, CBPIR_FN_NOINLINE, CBPIR_FN_INLINEHINT,
     CBPIR_FN_IS_PUB, CBPIR_FN_TLS_CELL,
 }
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 
@@ -83,6 +84,8 @@ impl HirResolveContext {
             is_must_use: false,
             allow_must_use: false,
             allow_deprecated: false,
+            allow_arena_growth: false,
+            allow_unbounded_arena: false,
             is_callback_send: false,
             is_callback_sync: false,
         }
@@ -95,39 +98,85 @@ pub fn hir_parse_int_literal(raw: String) -> Option[i64] {
     let n = str_len(raw)
     if n == 0 { return None }
     let mut i: i64 = 0
-    let mut base: i64 = 10
+    let mut base: u64 = 10
     if n >= 2 && str_at(raw, 0) == 48 {
         let c1 = str_at(raw, 1)
         if c1 == 120 || c1 == 88 { base = 16; i = 2 }
         else if c1 == 111 || c1 == 79 { base = 8; i = 2 }
         else if c1 == 98 || c1 == 66 { base = 2; i = 2 }
     }
-    let mut acc: i64 = 0
+    let mut acc: u64 = 0
     let mut digits: i64 = 0
     while i < n {
         let ch = str_at(raw, i)
         if ch == 95 { i += 1; continue } // '_'
-        // Stop at type suffix like `i64` / `u32`
+        // Stop at type suffix like `i64` / `u32` / `u64` / `usize`
         if base == 10 && (ch == 105 || ch == 117) { break }
         let mut d: i64 = -1
         if ch >= 48 && ch <= 57 { d = ch - 48 }
         else if ch >= 97 && ch <= 102 && base == 16 { d = 10 + (ch - 97) }
         else if ch >= 65 && ch <= 70 && base == 16 { d = 10 + (ch - 65) }
-        if d < 0 || d >= base { return None }
-        acc = acc * base + d
+        if d < 0 || builtin.bitcast[u64](d) >= base { return None }
+        acc = acc.wrapping_mul(base).wrapping_add(builtin.bitcast[u64](d))
         digits += 1
         i += 1
     }
     if digits == 0 { return None }
-    return Some(acc)
+    return Some(builtin.bitcast[i64](acc))
+}
+
+fn hir_hex_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    return -1
+}
+
+pub fn hir_unescape_str(raw: String) -> String {
+    let n = str_len(raw)
+    let mut has_bs = false
+    let mut scan: i64 = 0
+    while scan < n {
+        if str_at(raw, scan) == 92 { has_bs = true; break }
+        scan += 1
+    }
+    if !has_bs { return raw }
+    let out = DomainBytes.try_with_capacity(n) catch { return raw }
+    defer out.drop()
+    let mut i: i64 = 0
+    while i < n {
+        let b = str_at(raw, i)
+        i += 1
+        if b == 92 && i < n {
+            let esc = str_at(raw, i)
+            i += 1
+            let mut ch: i64 = esc
+            if esc == 110 { ch = 10 }
+            else if esc == 114 { ch = 13 }
+            else if esc == 116 { ch = 9 }
+            else if esc == 48 { ch = 0 }
+            else if esc == 120 && i + 1 < n {
+                let hi = hir_hex_val(str_at(raw, i))
+                let lo = hir_hex_val(str_at(raw, i + 1))
+                if hi >= 0 && lo >= 0 {
+                    ch = hi * 16 + lo
+                    i += 2
+                }
+            }
+            out.push_byte(builtin.lossy_to[u8](ch)) catch { return raw }
+        } else {
+            out.push_byte(builtin.lossy_to[u8](b)) catch { return raw }
+        }
+    }
+    return out.to_str_raw() catch { "" }
 }
 
 pub fn hir_strip_quotes(s: String) -> String {
     let n = str_len(s)
     if n >= 2 && str_at(s, 0) == 34 && str_at(s, n - 1) == 34 {
-        return str_slice(s, 1, n - 1)
+        return hir_unescape_str(str_slice(s, 1, n - 1))
     }
-    return s
+    return hir_unescape_str(s)
 }
 
 pub fn hir_last_dot_segment(path: String) -> String {
@@ -159,6 +208,8 @@ pub struct ParsedAnnInfo {
     pub is_must_use: bool,
     pub allow_must_use: bool,
     pub allow_deprecated: bool,
+    pub allow_arena_growth: bool,
+    pub allow_unbounded_arena: bool,
     pub is_callback_send: bool,
     pub is_callback_sync: bool,
     pub has_effects_of: bool,
@@ -166,6 +217,7 @@ pub struct ParsedAnnInfo {
     pub derived_traits: DomainVec[String],
     pub stripped_count: u32,
     pub abi_count: u32,
+    pub cfg_disabled: bool,
 }
 
 impl ParsedAnnInfo {
@@ -183,6 +235,8 @@ impl ParsedAnnInfo {
             is_must_use: false,
             allow_must_use: false,
             allow_deprecated: false,
+            allow_arena_growth: false,
+            allow_unbounded_arena: false,
             is_callback_send: false,
             is_callback_sync: false,
             has_effects_of: false,
@@ -190,6 +244,7 @@ impl ParsedAnnInfo {
             derived_traits: DomainVec[String].with_capacity(4),
             stripped_count: 0,
             abi_count: 0,
+            cfg_disabled: false,
         }
     }
 
@@ -197,6 +252,53 @@ impl ParsedAnnInfo {
         self.effects_of_names.destroy()
         self.derived_traits.destroy()
     }
+}
+
+fn hir_raw_has_word(raw: String, needle: String) -> bool {
+    let rlen = str_len(raw)
+    let mut rpos: i64 = 0
+    while rpos < rlen {
+        while rpos < rlen && (str_at(raw, rpos) == 32 || str_at(raw, rpos) == 44 || str_at(raw, rpos) == 40 || str_at(raw, rpos) == 41 || str_at(raw, rpos) == 58) { rpos += 1 }
+        let rstart = rpos
+        while rpos < rlen && str_at(raw, rpos) != 32 && str_at(raw, rpos) != 44 && str_at(raw, rpos) != 40 && str_at(raw, rpos) != 41 && str_at(raw, rpos) != 58 { rpos += 1 }
+        if rpos > rstart && str_eq(str_slice(raw, rstart, rpos), needle) { return true }
+    }
+    return false
+}
+
+fn hir_cfg_eval_raw(raw: String) -> bool {
+    let n = str_len(raw)
+    if n == 0 { return true }
+    let hos = unsafe { keel_rt_host_os() }
+    let harch = unsafe { keel_rt_host_arch() }
+    let hfam = if str_eq(hos, "windows") { "windows" } else { "unix" }
+    let mut pos: i64 = 0
+    while pos < n {
+        while pos < n && (str_at(raw, pos) == 32 || str_at(raw, pos) == 44) { pos += 1 }
+        if pos >= n { break }
+        let kstart = pos
+        while pos < n && str_at(raw, pos) != 32 && str_at(raw, pos) != 58 && str_at(raw, pos) != 61 && str_at(raw, pos) != 44 { pos += 1 }
+        let key = str_slice(raw, kstart, pos)
+        while pos < n && (str_at(raw, pos) == 32 || str_at(raw, pos) == 58 || str_at(raw, pos) == 61) { pos += 1 }
+        if pos >= n { break }
+        let mut val = ""
+        if str_at(raw, pos) == 34 {
+            pos += 1
+            let vstart = pos
+            while pos < n && str_at(raw, pos) != 34 { pos += 1 }
+            val = str_slice(raw, vstart, pos)
+            if pos < n && str_at(raw, pos) == 34 { pos += 1 }
+        } else {
+            let vstart = pos
+            while pos < n && str_at(raw, pos) != 32 && str_at(raw, pos) != 44 { pos += 1 }
+            val = str_slice(raw, vstart, pos)
+        }
+        if str_eq(key, "target_os") && !str_eq(val, hos) { return false }
+        if str_eq(key, "target_arch") && !str_eq(val, harch) { return false }
+        if str_eq(key, "target_family") && !str_eq(val, "native") && !str_eq(val, hfam) { return false }
+        if (str_eq(key, "target_pointer_width") || str_eq(key, "pointer_width")) && !str_eq(val, "64") { return false }
+    }
+    return true
 }
 
 pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStream], ann_list: u32, hir: TypedHir) -> ParsedAnnInfo {
@@ -226,10 +328,14 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                         if arg_start < arg_end && arg_start < st.len() {
                             info.deprecated_msg = hir_strip_quotes(st.texts.index_get(arg_start))
                         }
+                    } else if ann.data3 != AST_NONE {
+                        info.deprecated_msg = hir_strip_quotes(arena.str_at(ann.data3))
                     }
                 }
             } else if str_eq(name, "must_use") {
                 info.is_must_use = true
+            } else if str_eq(name, "annotation") {
+                info.sema_flags = info.sema_flags | HIR_TSEMA_ANNOTATION
             } else if str_eq(name, "invariant") {
                 info.sema_flags = info.sema_flags | HIR_TSEMA_HAS_INVARIANT
             } else if str_eq(name, "allow") {
@@ -240,8 +346,20 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                             let t = st.texts.index_get(k)
                             if str_eq(t, "must_use") || str_eq(t, "unused_must_use") { info.allow_must_use = true }
                             if str_eq(t, "deprecated") { info.allow_deprecated = true }
+                            if str_eq(t, "W0952") || str_eq(t, "arena_loop_growth") || str_eq(t, "arena_growth") { info.allow_arena_growth = true }
+                            if str_eq(t, "W0953") || str_eq(t, "unbounded_ambient_arena") || str_eq(t, "unbounded_arena") || str_eq(t, "W1210") { info.allow_unbounded_arena = true }
                             k += 1
                         }
+                    } else if ann.data3 != AST_NONE {
+                        let raw = arena.str_at(ann.data3)
+                        if hir_raw_has_word(raw, "must_use") || hir_raw_has_word(raw, "unused_must_use") { info.allow_must_use = true }
+                        if hir_raw_has_word(raw, "deprecated") { info.allow_deprecated = true }
+                    }
+                }
+            } else if str_eq(name, "cfg") {
+                if has_args && ann.data3 != AST_NONE {
+                    if !hir_cfg_eval_raw(arena.str_at(ann.data3)) {
+                        info.cfg_disabled = true
                     }
                 }
             } else if str_eq(name, "derive") {
@@ -299,8 +417,36 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                             }
                             k += 1
                         }
+                    } else if ann.data3 != AST_NONE {
+                        let raw = arena.str_at(ann.data3)
+                        let rlen = str_len(raw)
+                        let mut rpos: i64 = 0
+                        while rpos < rlen {
+                            while rpos < rlen && (str_at(raw, rpos) == 32 || str_at(raw, rpos) == 44 || str_at(raw, rpos) == 40 || str_at(raw, rpos) == 41 || str_at(raw, rpos) == 58) { rpos += 1 }
+                            let rstart = rpos
+                            while rpos < rlen && str_at(raw, rpos) != 32 && str_at(raw, rpos) != 44 && str_at(raw, rpos) != 40 && str_at(raw, rpos) != 41 && str_at(raw, rpos) != 58 { rpos += 1 }
+                            if rpos > rstart {
+                                let tok = str_slice(raw, rstart, rpos)
+                                if str_eq(tok, "C") || str_eq(tok, "c") {
+                                    info.cbpir_ty_flags = info.cbpir_ty_flags | CBPIR_TYF_STRUCT_C
+                                } else if str_eq(tok, "packed") {
+                                    info.cbpir_ty_flags = info.cbpir_ty_flags | CBPIR_TYF_PACKED
+                                } else if str_eq(tok, "transparent") {
+                                    info.cbpir_ty_flags = info.cbpir_ty_flags | CBPIR_TYF_TRANSPARENT
+                                } else if str_eq(tok, "align") {
+                                    while rpos < rlen && (str_at(raw, rpos) == 32 || str_at(raw, rpos) == 40 || str_at(raw, rpos) == 58) { rpos += 1 }
+                                    let astart = rpos
+                                    while rpos < rlen && str_at(raw, rpos) >= 48 && str_at(raw, rpos) <= 57 { rpos += 1 }
+                                    if rpos > astart {
+                                        if let Some(v) = hir_parse_int_literal(str_slice(raw, astart, rpos)) {
+                                            if v > 0 { info.align = hir_u32(v) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     } else {
-                        // Without token stream, default `@repr(...)` sets STRUCT_C
+                        // Without token stream or raw args, default `@repr(...)` sets STRUCT_C
                         info.cbpir_ty_flags = info.cbpir_ty_flags | CBPIR_TYF_STRUCT_C
                     }
                 }
@@ -317,6 +463,10 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                             }
                             k += 1
                         }
+                    } else if ann.data3 != AST_NONE {
+                        if let Some(v) = hir_parse_int_literal(arena.str_at(ann.data3)) {
+                            if v > 0 { info.align = hir_u32(v) }
+                        }
                     } else {
                         info.align = 16
                     }
@@ -327,6 +477,23 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                     if let Some(st) = stream_opt {
                         if arg_start < arg_end && arg_start < st.len() {
                             info.export_name = hir_strip_quotes(st.texts.index_get(arg_start))
+                        }
+                    } else if ann.data3 != AST_NONE {
+                        let raw = arena.str_at(ann.data3)
+                        let rlen = str_len(raw)
+                        let mut q0: i64 = -1
+                        let mut q1: i64 = -1
+                        let mut qi: i64 = 0
+                        while qi < rlen {
+                            if str_at(raw, qi) == 34 {
+                                if q0 < 0 { q0 = qi } else { q1 = qi; break }
+                            }
+                            qi += 1
+                        }
+                        if q0 >= 0 && q1 > q0 {
+                            info.export_name = hir_unescape_str(str_slice(raw, q0 + 1, q1))
+                        } else {
+                            info.export_name = hir_strip_quotes(raw)
                         }
                     }
                 }
@@ -345,6 +512,15 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                                 set_mode = true
                             }
                             k += 1
+                        }
+                    } else if ann.data3 != AST_NONE {
+                        let raw = arena.str_at(ann.data3)
+                        if hir_raw_has_word(raw, "always") {
+                            info.cbpir_fn_flags = info.cbpir_fn_flags | CBPIR_FN_ALWAYSINLINE
+                            set_mode = true
+                        } else if hir_raw_has_word(raw, "never") {
+                            info.cbpir_fn_flags = info.cbpir_fn_flags | CBPIR_FN_NOINLINE
+                            set_mode = true
                         }
                     }
                 }
@@ -369,6 +545,18 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                                 info.effects_of_names.push(st.texts.index_get(k))
                             }
                             k += 1
+                        }
+                    } else if ann.data3 != AST_NONE {
+                        let raw = arena.str_at(ann.data3)
+                        let rlen = str_len(raw)
+                        let mut rpos: i64 = 0
+                        while rpos < rlen {
+                            while rpos < rlen && (str_at(raw, rpos) == 32 || str_at(raw, rpos) == 44) { rpos += 1 }
+                            let rstart = rpos
+                            while rpos < rlen && str_at(raw, rpos) != 32 && str_at(raw, rpos) != 44 { rpos += 1 }
+                            if rpos > rstart {
+                                info.effects_of_names.push(str_slice(raw, rstart, rpos))
+                            }
                         }
                     }
                 }
@@ -397,7 +585,14 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                 info.is_callback_sync = true
             }
         } else {
-            // Unknown annotation: warn and strip
+            let mut declared = false
+            for td in hir.types {
+                if (td.sema_flags & HIR_TSEMA_ANNOTATION) != 0 && hir.pool.sym_text(td.name_sym) == name {
+                    declared = true
+                    break
+                }
+            }
+            if declared { i += 1; continue }
             info.stripped_count += 1
             hir.diags.warn("W0801", ann.span, "unrecognized annotation `@" + name + "` stripped in HIR")
         }
@@ -459,29 +654,195 @@ pub fn hir_eval_const_int(arena: AstArena, ctx: HirResolveContext, node_id: u32)
 
 // ── Type Resolution (AST Type Node -> Interned TypeId) ────────────────────────
 
+fn hir_split_top_level_commas(s: String, out: DomainVec[String]) -> void {
+    let n = str_len(s)
+    if n == 0 { return }
+    let mut start: i64 = 0
+    let mut depth: i64 = 0
+    let mut i: i64 = 0
+    while i <= n {
+        let at_end = i == n
+        let ch = if at_end { 44 } else { str_at(s, i) }
+        if ch == 91 || ch == 40 { depth += 1 }
+        else if ch == 93 || ch == 41 { if depth > 0 { depth -= 1 } }
+        else if ch == 44 && depth == 0 {
+            out.push(str_slice(s, start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+fn hir_find_top_level_char(s: String, target: i64) -> i64 {
+    let n = str_len(s)
+    let mut depth: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let ch = str_at(s, i)
+        if ch == target && depth == 0 { return i }
+        if ch == 91 || ch == 40 { depth += 1 }
+        else if ch == 93 || ch == 41 { if depth > 0 { depth -= 1 } }
+        i += 1
+    }
+    return -1
+}
+
 pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: String) -> TypeId {
     if str_eq(key, "") || str_eq(key, "void") { return HIR_TID_VOID }
+    if str_eq(key, "unknown") { return HIR_TID_UNKNOWN }
+    if str_eq(key, "<error>") { return HIR_TID_ERROR }
     let prim = hir.pool.lookup_primitive(key)
     if prim != HIR_NONE { return prim }
+    let klen = str_len(key)
+    if str_starts_with(key, "T$") {
+        let rest = str_slice(key, 2, klen)
+        let rlen = str_len(rest)
+        let mut sep: i64 = -1
+        let mut ri: i64 = 0
+        while ri < rlen {
+            if str_at(rest, ri) == 36 { sep = ri; break }
+            ri += 1
+        }
+        if sep > 0 && sep + 1 < rlen {
+            let idx_val: u32 = if let Some(n) = hir_parse_int_literal(str_slice(rest, 0, sep)) { if n >= 0 { hir_u32(n) } else { 0 } } else { 0 }
+            return hir.pool.intern_type_param(str_slice(rest, sep + 1, rlen), idx_val)
+        }
+        return hir.pool.intern_type_param(rest, 0)
+    }
     if str_starts_with(key, "*mut ") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 5, str_len(key)))
+        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 5, klen))
         return hir.pool.intern_ptr(inner, true)
     }
     if str_starts_with(key, "*const ") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 7, str_len(key)))
+        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 7, klen))
         return hir.pool.intern_ptr(inner, false)
     }
     if str_starts_with(key, "[]mut ") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 6, str_len(key)))
+        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 6, klen))
         return hir.pool.intern_slice(inner, true)
     }
     if str_starts_with(key, "[]") {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 2, str_len(key)))
+        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 2, klen))
         return hir.pool.intern_slice(inner, false)
     }
-    if str_starts_with(key, "Option[") && str_at(key, str_len(key) - 1) == 93 {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 7, str_len(key) - 1))
-        return hir.pool.intern_opt(inner)
+    if str_starts_with(key, "ref mut ") {
+        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 8, klen))
+        return hir.pool.intern_ref(inner, HIR_REF_MUT)
+    }
+    if str_starts_with(key, "ref frozen ") {
+        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 11, klen))
+        return hir.pool.intern_ref(inner, HIR_REF_FROZEN)
+    }
+    if str_starts_with(key, "ref ") {
+        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 4, klen))
+        return hir.pool.intern_ref(inner, HIR_REF_SHARED)
+    }
+    if str_starts_with(key, "dyn ") {
+        let tname = str_slice(key, 4, klen)
+        let tid_def = ctx.trait_by_name.get(tname) ?? { HIR_NONE }
+        return hir.pool.intern_dyn(tname, tid_def)
+    }
+    // Fixed array `[T;N]`
+    if klen >= 4 && str_at(key, 0) == 91 && str_at(key, klen - 1) == 93 {
+        let inner_s = str_slice(key, 1, klen - 1)
+        let semi = hir_find_top_level_char(inner_s, 59)
+        if semi > 0 {
+            let elem = hir_resolve_type_key_str(hir, ctx, str_slice(inner_s, 0, semi))
+            let len_s = str_slice(inner_s, semi + 1, str_len(inner_s))
+            let arr_len: u32 = if let Some(n) = hir_parse_int_literal(len_s) { if n >= 0 { hir_u32(n) } else { 0 } } else { 0 }
+            return hir.pool.intern_array(elem, arr_len)
+        }
+    }
+    // Tuple `(A,B,...)`
+    if klen >= 2 && str_at(key, 0) == 40 && str_at(key, klen - 1) == 41 {
+        let parts = DomainVec[String].with_capacity(4)
+        defer parts.destroy()
+        hir_split_top_level_commas(str_slice(key, 1, klen - 1), parts)
+        let elems = DomainVec[u32].with_capacity(parts.len())
+        defer elems.destroy()
+        let mut pi: i64 = 0
+        while pi < parts.len() {
+            elems.push(hir_resolve_type_key_str(hir, ctx, parts.index_get(pi)))
+            pi += 1
+        }
+        return hir.pool.intern_tuple(elems)
+    }
+    // Function pointer `...fn(A,B)->R`
+    let mut fn_key = key
+    let mut fkind: u16 = HIR_FN_KIND_FN
+    if str_starts_with(fn_key, "extern \"C\" ") { fkind = fkind | HIR_FN_KIND_EXTERN_C | HIR_FN_KIND_NO_SUSPEND; fn_key = str_slice(fn_key, 11, str_len(fn_key)) }
+    if str_starts_with(fn_key, "@no_suspend ") { fkind = fkind | HIR_FN_KIND_NO_SUSPEND; fn_key = str_slice(fn_key, 12, str_len(fn_key)) }
+    if str_starts_with(fn_key, "once ") { fkind = fkind | HIR_FN_KIND_ONCE_FN; fn_key = str_slice(fn_key, 5, str_len(fn_key)) }
+    else if str_starts_with(fn_key, "mut ") { fkind = fkind | HIR_FN_KIND_MUT_FN; fn_key = str_slice(fn_key, 4, str_len(fn_key)) }
+    if str_starts_with(fn_key, "fn(") {
+        let flen = str_len(fn_key)
+        let mut depth: i64 = 0
+        let mut rp: i64 = -1
+        let mut fi: i64 = 2
+        while fi < flen {
+            let ch = str_at(fn_key, fi)
+            if ch == 40 { depth += 1 }
+            else if ch == 41 {
+                depth -= 1
+                if depth == 0 { rp = fi; break }
+            }
+            fi += 1
+        }
+        if rp >= 3 {
+            let pparts = DomainVec[String].with_capacity(4)
+            defer pparts.destroy()
+            hir_split_top_level_commas(str_slice(fn_key, 3, rp), pparts)
+            let ptys = DomainVec[u32].with_capacity(pparts.len())
+            defer ptys.destroy()
+            let mut pi: i64 = 0
+            while pi < pparts.len() {
+                ptys.push(hir_resolve_type_key_str(hir, ctx, pparts.index_get(pi)))
+                pi += 1
+            }
+            let mut ret_t: TypeId = HIR_TID_VOID
+            if rp + 2 < flen && str_at(fn_key, rp + 1) == 45 && str_at(fn_key, rp + 2) == 62 {
+                ret_t = hir_resolve_type_key_str(hir, ctx, str_slice(fn_key, rp + 3, flen))
+            }
+            return hir.pool.intern_fn_type(fkind, ptys, ret_t)
+        }
+    }
+    // Parameterized types: `Option[T]`, `Result[T,E]`, `Field[R,L]`, `Struct[A,B]`
+    if klen >= 3 && str_at(key, klen - 1) == 93 {
+        let lb = hir_find_top_level_char(key, 91)
+        if lb > 0 {
+            let base_name = str_slice(key, 0, lb)
+            let args_s = str_slice(key, lb + 1, klen - 1)
+            let parts = DomainVec[String].with_capacity(4)
+            defer parts.destroy()
+            hir_split_top_level_commas(args_s, parts)
+            if str_eq(base_name, "MaybeUninit") && parts.len() == 1 {
+                return hir.pool.intern_maybe_uninit(hir_resolve_type_key_str(hir, ctx, parts.index_get(0)))
+            }
+            if str_eq(base_name, "Option") && parts.len() == 1 {
+                return hir.pool.intern_opt(hir_resolve_type_key_str(hir, ctx, parts.index_get(0)))
+            }
+            if str_eq(base_name, "Result") && parts.len() == 2 {
+                let ok_t = hir_resolve_type_key_str(hir, ctx, parts.index_get(0))
+                let err_t = hir_resolve_type_key_str(hir, ctx, parts.index_get(1))
+                return hir.pool.intern_res(ok_t, err_t)
+            }
+            if str_eq(base_name, "Field") && parts.len() == 2 {
+                let r_t = hir_resolve_type_key_str(hir, ctx, parts.index_get(0))
+                let l_t = hir_resolve_type_key_str(hir, ctx, parts.index_get(1))
+                return hir.pool.intern_field_proj(r_t, l_t)
+            }
+            let base_tid = hir_resolve_type_key_str(hir, ctx, base_name)
+            if base_tid != HIR_TID_UNKNOWN && parts.len() > 0 {
+                let targs = DomainVec[u32].with_capacity(parts.len())
+                defer targs.destroy()
+                let mut pi: i64 = 0
+                while pi < parts.len() {
+                    targs.push(hir_resolve_type_key_str(hir, ctx, parts.index_get(pi)))
+                    pi += 1
+                }
+                return hir.pool.intern_generic_inst(base_tid, targs)
+            }
+        }
     }
     if let Some(def_id) = ctx.type_by_name.get(key) {
         return hir.types.index_get(hir_i64(def_id)).type_id
@@ -516,6 +877,9 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         // Resolve generic arguments if present
         let arg_start = hir_i64(node.data1)
         let arg_len = hir_i64(node.data2)
+        if str_eq(raw_name, "MaybeUninit") && arg_len == 1 {
+            return hir.pool.intern_maybe_uninit(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tparams, self_ty, arena.extra_at(hir_u32(arg_start))))
+        }
         if str_eq(raw_name, "Option") && arg_len == 1 {
             let inner = hir_resolve_ast_type(arena, stream_opt, hir, ctx, tparams, self_ty, arena.extra_at(hir_u32(arg_start)))
             return hir.pool.intern_opt(inner)
@@ -537,7 +901,13 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
             lookup = mapped
         }
         if let Some(aliased) = ctx.alias_by_name.get(lookup) {
-            return aliased
+            if arg_len == 0 { return aliased }
+            let args = DomainVec[u32].with_capacity(arg_len)
+            defer args.destroy()
+            for i in 0..arg_len {
+                args.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tparams, self_ty, arena.extra_at(hir_u32(arg_start + i))))
+            }
+            return hir_subst_type_list(hir, aliased, args)
         }
         let mut base_tid: TypeId = HIR_NONE
         if let Some(def_id) = ctx.type_by_name.get(lookup) {
@@ -592,6 +962,15 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
 
     if node.kind == AST_TYPE_ARRAY {
         let elem = hir_resolve_ast_type(arena, stream_opt, hir, ctx, tparams, self_ty, node.data0)
+        if node.data1 != AST_NONE && arena.node(node.data1).kind == AST_EXPR_IDENT {
+            let cname = arena.str_at(arena.node(node.data1).data0)
+            if let Some(tp_tid) = tparams.get(cname) {
+                let tp_row = hir.pool.type_row(tp_tid)
+                if tp_row.kind == HIR_TY_PARAM {
+                    return hir.pool.intern_array(elem, 2147483648 | tp_row.first)
+                }
+            }
+        }
         let len_val = hir_eval_const_int(arena, ctx, node.data1) ?? 0
         let count: u32 = if len_val < 0 { 0 } else { hir_u32(len_val) }
         return hir.pool.intern_array(elem, count)
@@ -758,22 +1137,31 @@ pub fn collect_type_params_into_map(arena: AstArena, hir: TypedHir, tparams_node
 
 pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports) -> void {
     // Pass A: Register imported types first so fields/funcs can refer to them
+    let imported_def_ids = DomainVec[u32].with_capacity(imports.types.len() + 1)
+    defer imported_def_ids.destroy()
     let mut i: i64 = 0
     while i < imports.types.len() {
         let et = imports.types.index_get(i)
+        if et.kind == 255 {
+            imported_def_ids.push(HIR_NONE)
+            i += 1
+            continue
+        }
+        let is_pub_t = (et.sema_flags & 1073741824) == 0
+        let clean_sema = et.sema_flags & ~1073741824
         let def_id = hir_u32(hir.types.len())
-        let tid = hir.pool.intern_nominal(et.kind, et.pkg_name, et.name, def_id, et.cbpir_flags, et.align, et.sema_flags)
+        let tid = hir.pool.intern_nominal(et.kind, et.pkg_name, et.name, def_id, et.cbpir_flags, et.align, clean_sema)
         hir.types.push(HirTypeDef {
             def_id: def_id,
             name_sym: hir.pool.intern_sym(et.name),
             pkg_sym: hir.pool.intern_sym_opt(et.pkg_name),
             type_id: tid,
             kind: et.kind,
-            is_pub: true,
+            is_pub: is_pub_t,
             is_imported: true,
             cbpir_flags: et.cbpir_flags,
             align: et.align,
-            sema_flags: et.sema_flags,
+            sema_flags: clean_sema,
             type_param_start: 0,
             type_param_len: et.type_param_count,
             field_start: 0,
@@ -782,12 +1170,17 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             variant_len: 0,
             span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
         })
-        let _old1 = ctx.type_by_name.insert(et.name, def_id)
+        imported_def_ids.push(def_id)
         if !str_eq(et.pkg_name, "") {
             let _old2 = ctx.type_by_name.insert(et.pkg_name + "." + et.name, def_id)
-            let short_pkg = hir_last_dot_segment(et.pkg_name)
-            if !str_eq(short_pkg, et.pkg_name) {
-                let _old3 = ctx.type_by_name.insert(short_pkg + "." + et.name, def_id)
+        }
+        if is_pub_t {
+            let _old1 = ctx.type_by_name.insert(et.name, def_id)
+            if !str_eq(et.pkg_name, "") {
+                let short_pkg = hir_last_dot_segment(et.pkg_name)
+                if !str_eq(short_pkg, et.pkg_name) {
+                    let _old3 = ctx.type_by_name.insert(short_pkg + "." + et.name, def_id)
+                }
             }
         }
         i += 1
@@ -797,12 +1190,36 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
     i = 0
     while i < imports.types.len() {
         let et = imports.types.index_get(i)
-        let Some(def_id) = ctx.type_by_name.get(et.name) else { i += 1; continue }
+        if et.kind == 255 {
+            if et.field_len >= 1 {
+                let ef = imports.fields.index_get(hir_i64(et.field_start))
+                let aty = hir_resolve_type_key_str(hir, ctx, ef.type_key)
+                let is_pub_a = (et.sema_flags & 1073741824) == 0
+                if !str_eq(et.pkg_name, "") {
+                    let _oa2 = ctx.alias_by_name.insert(et.pkg_name + "." + et.name, aty)
+                }
+                if is_pub_a {
+                    let _oa1 = ctx.alias_by_name.insert(et.name, aty)
+                    if !str_eq(et.pkg_name, "") {
+                        let short_pkg = hir_last_dot_segment(et.pkg_name)
+                        if !str_eq(short_pkg, et.pkg_name) {
+                            let _oa3 = ctx.alias_by_name.insert(short_pkg + "." + et.name, aty)
+                        }
+                    }
+                }
+            }
+            i += 1
+            continue
+        }
+        let def_id = imported_def_ids.index_get(i)
         let mut td = hir.types.index_get(hir_i64(def_id))
         let f_start = hir_u32(hir.fields.len())
         let mut j: i64 = 0
         while j < hir_i64(et.field_len) {
             let ef = imports.fields.index_get(hir_i64(et.field_start) + j)
+            if let Some(raw) = ef.literal_default {
+                let _ = hir.attributes.insert(hir_attr_prefix(hir, td, ef.name) + "=default", raw)
+            }
             let fty = hir_resolve_type_key_str(hir, ctx, ef.type_key)
             hir.fields.push(HirFieldDef {
                 name_sym: hir.pool.intern_sym(ef.name),
@@ -810,7 +1227,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 is_pub: ef.is_pub,
                 align: ef.align,
                 cbpir_flags: 0,
-                has_default: false,
+                has_default: ef.literal_default.is_some(),
                 span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
             })
             j += 1
@@ -852,14 +1269,89 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
     while i < imports.traits.len() {
         let etr = imports.traits.index_get(i)
         let def_id = hir_u32(hir.traits.len())
+        let tm_start = hir_u32(hir.trait_methods.len())
+        let mut tm_count: u32 = 0
+        let mut mj: i64 = 0
+        while mj < hir_i64(etr.method_len) {
+            let sig_idx = hir_i64(etr.method_start) + mj
+            if sig_idx >= imports.str_pool.len() { break }
+            let sig = imports.str_pool.index_get(sig_idx)
+            let slen = str_len(sig)
+            let mut lp: i64 = -1
+            let mut rp: i64 = -1
+            let mut depth: i64 = 0
+            let mut si: i64 = 0
+            while si < slen {
+                let ch = str_at(sig, si)
+                if ch == 40 {
+                    if lp < 0 { lp = si }
+                    depth += 1
+                } else if ch == 41 {
+                    depth -= 1
+                    if depth == 0 && lp >= 0 && rp < 0 { rp = si }
+                }
+                si += 1
+            }
+            if lp > 0 && rp > lp {
+                let mname = str_slice(sig, 0, lp)
+                let p_start = hir_u32(hir.params.len())
+                let mut p_len: u32 = 0
+                let params_str = str_slice(sig, lp + 1, rp)
+                let plen_s = str_len(params_str)
+                if plen_s > 0 {
+                    let mut pstart_c: i64 = 0
+                    let mut pdepth: i64 = 0
+                    let mut pi: i64 = 0
+                    while pi <= plen_s {
+                        let at_end = pi == plen_s
+                        let pch = if at_end { 44 } else { str_at(params_str, pi) }
+                        if pch == 91 || pch == 40 { pdepth += 1 }
+                        else if pch == 93 || pch == 41 { if pdepth > 0 { pdepth -= 1 } }
+                        else if pch == 44 && pdepth == 0 {
+                            let pkey = str_slice(params_str, pstart_c, pi)
+                            let pty = hir_resolve_type_key_str(hir, ctx, pkey)
+                            hir.params.push(HirParam {
+                                name_sym: hir.pool.intern_sym("p" + hir_fmt_i64(hir_i64(p_len))),
+                                type_id: pty,
+                                is_mut: false,
+                                is_move: false,
+                                is_self: p_len == 0,
+                                is_callback: hir.pool.is_callable(pty),
+                                local_id: HIR_NONE,
+                            })
+                            p_len += 1
+                            pstart_c = pi + 1
+                        }
+                        pi += 1
+                    }
+                }
+                let mut ret_ty: TypeId = HIR_TID_VOID
+                if rp + 2 < slen && str_at(sig, rp + 1) == 45 && str_at(sig, rp + 2) == 62 {
+                    ret_ty = hir_resolve_type_key_str(hir, ctx, str_slice(sig, rp + 3, slen))
+                }
+                hir.trait_methods.push(HirTraitMethodDef {
+                    trait_id: def_id,
+                    name_sym: hir.pool.intern_sym(mname),
+                    param_start: p_start,
+                    param_len: p_len,
+                    ret_type: ret_ty,
+                    has_self: p_len > 0,
+                    is_mut_self: false,
+                    is_no_suspend: false,
+                    span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+                })
+                tm_count += 1
+            }
+            mj += 1
+        }
         hir.traits.push(HirTraitDef {
             def_id: def_id,
             name_sym: hir.pool.intern_sym(etr.name),
             is_pub: true,
             is_imported: true,
             is_no_suspend: false,
-            method_start: 0,
-            method_len: etr.method_len,
+            method_start: tm_start,
+            method_len: tm_count,
             span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
         })
         let _old = ctx.trait_by_name.insert(etr.name, def_id)
@@ -903,27 +1395,52 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
     while i < imports.funcs.len() {
         let ef = imports.funcs.index_get(i)
         let def_id = hir_u32(hir.funcs.len())
+        let is_meth = !str_eq(ef.owner_type, "")
+        let owner_tid = if is_meth { hir_resolve_type_key_str(hir, ctx, ef.owner_type) } else { HIR_NONE }
+        let owner_def_id = if owner_tid != HIR_NONE { hir.pool.type_row(owner_tid).def_id } else { HIR_NONE }
         let p_start = hir_u32(hir.params.len())
         let mut j: i64 = 0
         while j < hir_i64(ef.param_len) {
-            let pkey = imports.str_pool.index_get(hir_i64(ef.param_start) + j)
+            let raw_pkey = imports.str_pool.index_get(hir_i64(ef.param_start) + j)
+            let mut p_is_self = false
+            let mut p_is_mut = false
+            let mut p_is_move = false
+            let mut pkey = raw_pkey
+            if str_starts_with(pkey, "$mut:") {
+                p_is_mut = true
+                pkey = str_slice(pkey, 5, str_len(pkey))
+            } else if str_starts_with(pkey, "$move:") {
+                p_is_move = true
+                pkey = str_slice(pkey, 6, str_len(pkey))
+            }
             let pty = hir_resolve_type_key_str(hir, ctx, pkey)
+            if j == 0 && is_meth {
+                let mut check_ty = pty
+                let pr0 = hir.pool.type_row(check_ty)
+                if pr0.kind == HIR_TY_REF || pr0.kind == HIR_TY_PTR || pr0.kind == HIR_TY_PTR_MUT {
+                    check_ty = pr0.first
+                }
+                let pr = hir.pool.type_row(check_ty)
+                if check_ty == owner_tid || (owner_def_id != HIR_NONE && pr.def_id == owner_def_id) ||
+                   (ef.cbpir_flags & CBPIR_FN_BORROW_MUT_SELF) != 0 {
+                    p_is_self = true
+                    p_is_mut = (ef.cbpir_flags & CBPIR_FN_BORROW_MUT_SELF) != 0
+                }
+            }
             hir.params.push(HirParam {
-                name_sym: hir.pool.intern_sym("p" + hir_fmt_i64(j)),
+                name_sym: hir.pool.intern_sym(if p_is_self { "self" } else { "p" + hir_fmt_i64(j) }),
                 type_id: pty,
-                is_mut: false,
-                is_move: false,
-                is_self: false,
+                is_mut: p_is_mut,
+                is_move: p_is_move,
+                is_self: p_is_self,
                 is_callback: hir.pool.is_callable(pty),
                 local_id: HIR_NONE,
             })
             j += 1
         }
-        let owner_tid = if str_eq(ef.owner_type, "") { HIR_NONE } else { hir_resolve_type_key_str(hir, ctx, ef.owner_type) }
         let ret_tid = hir_resolve_type_key_str(hir, ctx, ef.ret_key)
         let name_sym = hir.pool.intern_sym(ef.name)
         let is_ext = (ef.cbpir_flags & CBPIR_FN_EXTERN) != 0
-        let is_meth = !str_eq(ef.owner_type, "")
         let full_name = if is_meth { hir_last_dot_segment(ef.owner_type) + "." + ef.name } else { ef.name }
         let link_str = hir_mangle_fn_link(ef.pkg_name, full_name, is_ext, is_meth, ef.type_param_count > 0)
         let pkg_abi_bit: u32 = if !is_ext { CBPIR_FN_PACKAGE_ABI } else { 0 }

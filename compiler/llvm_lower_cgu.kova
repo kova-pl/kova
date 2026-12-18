@@ -15,8 +15,8 @@ import std.text.{contains, copy_string, parse_i64}
 import std.internal.rt.{keel_buf_free}
 import compile_baseline.r1_llvm_cgu_lifecycle.{r1_with_llvm_cgu}
 import std.task.native.{native_workers, WorkerScope, work_next, work_cancel}
-import direct_aarch64.{direct_aarch64_emit_cgu_bytes, direct_aarch64_resolve_mode, direct_aarch64_supported_target}
-import stage1.direct_aarch64.arm64_ir.{DirectMode}
+import direct_backend.{direct_emit_cgu_bytes, direct_resolve_mode, direct_resolve_target, direct_supported_target}
+import stage1.direct_common.direct_types.{DirectMode}
 
 const LIL_PIR_FLAG_ENTRY: u32 = 1
 const LIL_PIR_FLAG_LINE_TABLES: u32 = 2
@@ -257,7 +257,7 @@ pub fn lil_free_storage(storage: DomainVec[DomainBytes]) {
 fn lil_blob_has_coro(blob_addr: i64, blob_len: i64) -> bool {
     if blob_addr == 0 || blob_len < 64 { return false }
     let mod_flags = unsafe { ptr_load[u32](blob_addr + 28, 0) }
-    return (mod_flags & 4) != 0
+    return (mod_flags & 4) != 0 && (mod_flags & 16) == 0
 }
 
 fn lil_pir_flags(lowering: LilLowerOptions, shared: bool, legacy_spawn: bool, defines_vtables: bool) -> u32 {
@@ -354,29 +354,35 @@ fn lil_emit_loaded_object(cgu: LilCgu, options: LilBackendOptions,
     return lil_bridge_check(status, cgu.error, "emit LLVM object")
 }
 
-fn lil_try_direct_aarch64(backend: LilBackend, input_id: String, blob_addr: i64, blob_len: i64,
-                          triple: String, lowering: LilLowerOptions, options: LilBackendOptions,
-                          shared: bool, legacy_spawn: bool,
-                          shard_fns: Option[DomainVec[u32]], object: String) -> Result[bool, String] {
-    let mode = direct_aarch64_resolve_mode(options.direct_backend, unsafe { keel_env_get("KOVA_DEBUG_BACKEND") })
+fn lil_try_direct(backend: LilBackend, input_id: String, blob_addr: i64, blob_len: i64,
+                  triple: String, lowering: LilLowerOptions, options: LilBackendOptions,
+                  shared: bool, legacy_spawn: bool,
+                  shard_fns: Option[DomainVec[u32]], object: String) -> Result[bool, String] {
+    let mode = direct_resolve_mode(options.direct_backend, unsafe { keel_env_get("KOVA_DEBUG_BACKEND") })
     if mode == DirectMode.Off { return Ok(false) }
     if options.opt_level != 0 || options.sanitizer != 0 ||
-        shared || !direct_aarch64_supported_target(triple) {
+        shared || !direct_supported_target(triple) {
         if mode == DirectMode.DirectStrict {
-            return Err("direct-strict aarch64 requires Debug (-O0), non-shared, aarch64 target")
+            return Err("direct-strict requires Debug (-O0), non-shared, supported direct target")
         }
         return Ok(false)
     }
+    let dt = direct_resolve_target(triple) catch err {
+        if mode == DirectMode.DirectStrict { return Err(err) }
+        return Ok(false)
+    }
+    let tag = dt.backend_tag()
+    let err_prefix = dt.error_prefix()
     let cgu_trace = unsafe { keel_env_get("KOVA_CGU_TIMINGS") } == "1"
     let direct_trace = unsafe { keel_env_get("KOVA_DIRECT_TRACE") } == "1"
     let t0 = lil_now()
-    let obj = direct_aarch64_emit_cgu_bytes(blob_addr, blob_len, triple, lowering.entry, lowering.export_only,
+    let obj = direct_emit_cgu_bytes(blob_addr, blob_len, triple, lowering.entry, lowering.export_only,
         shard_fns) catch err {
         if mode == DirectMode.DirectStrict || !err.is_fallback() {
-            return Err(err.message())
+            return Err(err.message_for(err_prefix))
         }
         if direct_trace || cgu_trace {
-            unsafe { keel_eprintln(f"kova direct-aarch64 fallback cgu={input_id}: {err.message()}") }
+            unsafe { keel_eprintln(f"kova {tag} fallback cgu={input_id}: {err.message_for(err_prefix)}") }
         }
         return Ok(false)
     }
@@ -389,7 +395,7 @@ fn lil_try_direct_aarch64(backend: LilBackend, input_id: String, blob_addr: i64,
     lil_tick(backend, 2, t0)
     if cgu_trace || direct_trace {
         let elapsed_us = (lil_max(0, lil_now() - t0) + 500) / 1000
-        unsafe { keel_eprintln(f"kova cgu emit cgu={input_id} backend=direct-aarch64 total_us={elapsed_us}") }
+        unsafe { keel_eprintln(f"kova cgu emit cgu={input_id} backend={tag} total_us={elapsed_us}") }
     }
     return Ok(true)
 }
@@ -399,7 +405,7 @@ pub fn lil_emit_pir_object(backend: LilBackend, cgu: LilCgu, blob_addr: i64, blo
                        shared: bool, legacy_spawn: bool, defines_vtables: bool,
                        shard_fns: Option[DomainVec[u32]], object: String,
                        storage: DomainVec[DomainBytes]) -> Result[void, String] {
-    if lil_try_direct_aarch64(backend, cgu.input_id, blob_addr, blob_len, cgu.target.triple,
+    if lil_try_direct(backend, cgu.input_id, blob_addr, blob_len, cgu.target.triple,
         lowering, options, shared, legacy_spawn, shard_fns, object)? {
         return Ok(void)
     }
@@ -495,7 +501,7 @@ fn lil_compile_shard(backend: LilBackend, blob_addr: i64, blob_len: i64, work: L
     defer lil_free_storage(storage)
     let input_id = i64_text(shard.index) + "/" + i64_text(shard.count)
     let lowering = lil_lower_options(work.options, target, shard.defines_vtables && (kind == 1 || kind == 3))
-    if lil_try_direct_aarch64(backend, input_id, blob_addr, blob_len, target.triple,
+    if lil_try_direct(backend, input_id, blob_addr, blob_len, target.triple,
         lowering, work.options, kind == 2, legacy_spawn && shard.lower_coroutines,
         Some(shard.fn_ids), work.object)? {
         return Ok(void)

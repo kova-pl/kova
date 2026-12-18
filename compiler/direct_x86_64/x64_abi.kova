@@ -1,0 +1,960 @@
+//! Dual x86_64 ABI Contract: Linux System V AMD64 (`DirectAbi.SysVAmd64`) &
+//! Windows x64 MSVC (`DirectAbi.Win64`).
+//!
+//! Covers:
+//! - Parameter & return classification (SysV eightbyte split <=16B + >16B stack/sret;
+//!   Win64 strictly 1/2/4/8B GPR, all others incl. 12B/16B by hidden caller-copy pointer
+//!   or RCX sret also returned in RAX; cross-backend >64B Kova parity with `pir_lower.cpp`).
+//! - Register assignment (SysV 6 GPR RDI..R9 + 8 XMM0..XMM7 vs Win64 4 shared positional
+//!   slots RCX/XMM0..R9/XMM3 + mandatory 32B shadow space + 16B stack alignment).
+//! - Callee-saved GPR/XMM masks and Win64 `>= 4096B` `__chkstk` probe threshold.
+//! - Prologue/epilogue emitter producing exact `ObjUnwindInfo` + `ObjUnwindOp` entries for
+//!   Windows PE/COFF `.pdata`/`.xdata` SEH unwind tables.
+
+package stage1.direct_x86_64.x64_abi
+
+import stage1.direct_common.direct_cbpir.{
+    CbpirCursor, direct_data_layout_for_abi, direct_fn_uses_large_agg_abi, direct_is_large_kova_agg,
+}
+import stage1.direct_common.direct_obj.{
+    ObjUnwindInfo, ObjUnwindOp, UNWIND_OP_ALLOC_LARGE, UNWIND_OP_ALLOC_SMALL,
+    UNWIND_OP_PUSH_NONVOL, UNWIND_OP_SAVE_XMM128, UNWIND_OP_SET_FPREG,
+}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError, align_up, i64_to_u32, u32_to_i64}
+import stage1.direct_x86_64.x64_isa.{
+    X64CodeBuf, X64Reg, X64Xmm, reg_r12, reg_r13, reg_r14, reg_r15, reg_r8, reg_r9, reg_rax,
+    reg_rbp, reg_rbx, reg_rcx, reg_rdi, reg_rdx, reg_rsi, reg_rsp, x64_xmm, xmm_0, xmm_1, xmm_2,
+    xmm_3, xmm_4, xmm_5, xmm_6, xmm_7,
+}
+import stage1.pir.cbpir_format.{
+    CBPIR_FN_EXTERN, CBPIR_NONE, CBPIR_TY_ARRAY, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_ENUM,
+    CBPIR_TY_ERRUNION, CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_I128, CBPIR_TY_OPT, CBPIR_TY_RES,
+    CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRING, CBPIR_TY_BYTES, CBPIR_TY_STRUCT,
+    CBPIR_TY_U128, CBPIR_TY_VOID, CBPIR_TYF_PACKED, CbpirFuncDecl,
+}
+import stage1.storage.vec.{DomainVec}
+
+// ---------------------------------------------------------------------------
+// ABI Register & Stack Constants
+// ---------------------------------------------------------------------------
+// Callee-saved GPR bitmasks (bit i corresponds to X64Reg { raw: i }):
+// SysV AMD64: RBX(3), RBP(5), R12(12), R13(13), R14(14), R15(15)
+pub const X64_SYSV_CALLEE_SAVED_GPR_MASK: u16 = 0xF028
+pub const X64_SYSV_CALLEE_SAVED_XMM_MASK: u16 = 0x0000
+
+// Windows x64: RBX(3), RBP(5), RSI(6), RDI(7), R12(12), R13(13), R14(14), R15(15)
+pub const X64_WIN64_CALLEE_SAVED_GPR_MASK: u16 = 0xF0E8
+// Windows x64: XMM6..XMM15 (bits 6..15)
+pub const X64_WIN64_CALLEE_SAVED_XMM_MASK: u16 = 0xFFC0
+
+pub const X64_WIN64_SHADOW_BYTES: i64 = 32
+pub const X64_WIN64_CHKSTK_THRESHOLD: i64 = 4096
+
+pub fn x64_callee_saved_gpr_mask(abi: DirectAbi) -> u16 {
+    return match abi {
+        DirectAbi.Win64 => X64_WIN64_CALLEE_SAVED_GPR_MASK,
+        _ => X64_SYSV_CALLEE_SAVED_GPR_MASK,
+    }
+}
+
+pub fn x64_callee_saved_xmm_mask(abi: DirectAbi) -> u16 {
+    return match abi {
+        DirectAbi.Win64 => X64_WIN64_CALLEE_SAVED_XMM_MASK,
+        _ => X64_SYSV_CALLEE_SAVED_XMM_MASK,
+    }
+}
+
+pub fn x64_shadow_bytes(abi: DirectAbi) -> i64 {
+    return match abi {
+        DirectAbi.Win64 => X64_WIN64_SHADOW_BYTES,
+        _ => 0,
+    }
+}
+
+pub fn x64_needs_chkstk(abi: DirectAbi, alloc_bytes: i64) -> bool {
+    return match abi {
+        DirectAbi.Win64 => alloc_bytes >= X64_WIN64_CHKSTK_THRESHOLD,
+        _ => false,
+    }
+}
+
+pub fn x64_max_gpr_args(abi: DirectAbi) -> i64 {
+    return match abi {
+        DirectAbi.Win64 => 4,
+        _ => 6,
+    }
+}
+
+pub fn x64_max_xmm_args(abi: DirectAbi) -> i64 {
+    return match abi {
+        DirectAbi.Win64 => 4,
+        _ => 8,
+    }
+}
+
+pub fn x64_arg_gpr(abi: DirectAbi, idx: i64) -> Option[X64Reg] {
+    if abi == DirectAbi.Win64 {
+        if idx == 0 { return Some(reg_rcx()) }
+        if idx == 1 { return Some(reg_rdx()) }
+        if idx == 2 { return Some(reg_r8()) }
+        if idx == 3 { return Some(reg_r9()) }
+        return None
+    }
+    if idx == 0 { return Some(reg_rdi()) }
+    if idx == 1 { return Some(reg_rsi()) }
+    if idx == 2 { return Some(reg_rdx()) }
+    if idx == 3 { return Some(reg_rcx()) }
+    if idx == 4 { return Some(reg_r8()) }
+    if idx == 5 { return Some(reg_r9()) }
+    return None
+}
+
+pub fn x64_arg_xmm(abi: DirectAbi, idx: i64) -> Option[X64Xmm] {
+    let limit = x64_max_xmm_args(abi)
+    if idx < 0 || idx >= limit { return None }
+    if idx == 0 { return Some(xmm_0()) }
+    if idx == 1 { return Some(xmm_1()) }
+    if idx == 2 { return Some(xmm_2()) }
+    if idx == 3 { return Some(xmm_3()) }
+    if idx == 4 { return Some(xmm_4()) }
+    if idx == 5 { return Some(xmm_5()) }
+    if idx == 6 { return Some(xmm_6()) }
+    return Some(xmm_7())
+}
+
+pub fn x64_sret_gpr(abi: DirectAbi) -> X64Reg {
+    return match abi {
+        DirectAbi.Win64 => reg_rcx(),
+        _ => reg_rdi(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Eightbyte & Aggregate ABI Classification (SysV AMD64 + Win64 MSVC)
+// ---------------------------------------------------------------------------
+pub enum X64EightbyteClass {
+    NoClass,
+    Integer,
+    Sse,
+    Memory,
+}
+
+pub enum X64PassMode {
+    Void,
+    Direct,
+    Sret,
+    IndirectPtr,
+    MemoryByVal,
+}
+
+pub struct X64AbiClass {
+    pub pass_mode: X64PassMode,
+    pub eightbytes: i64, // 0 (void), 1, 2, or -1 (memory/sret)
+    pub cls0: X64EightbyteClass,
+    pub cls1: X64EightbyteClass,
+    pub size: i64,
+    pub align: i64,
+    pub is_float: bool,
+    pub is_signed: bool,
+    pub returns_sret_in_rax: bool,
+}
+
+fn merge_eb_class(a: X64EightbyteClass, b: X64EightbyteClass) -> X64EightbyteClass {
+    if a == b { return a }
+    if a == X64EightbyteClass.NoClass { return b }
+    if b == X64EightbyteClass.NoClass { return a }
+    if a == X64EightbyteClass.Memory || b == X64EightbyteClass.Memory { return X64EightbyteClass.Memory }
+    if a == X64EightbyteClass.Integer || b == X64EightbyteClass.Integer { return X64EightbyteClass.Integer }
+    return X64EightbyteClass.Sse
+}
+
+fn eb_set(classes: DomainVec[X64EightbyteClass], idx: i64, cls: X64EightbyteClass) {
+    if idx < 0 || idx >= 2 { return }
+    let mut c = classes
+    let merged = merge_eb_class(c.index_get(idx), cls)
+    c.index_set(idx, merged)
+}
+
+fn sysv_classify_at(cur: CbpirCursor, tid: u32, base_off: i64,
+                    classes: DomainVec[X64EightbyteClass], depth: i64) -> Result[void, DirectError] {
+    if depth > 64 { return Err(DirectError.Fallback("recursive sysv abi classification")) }
+    if tid == CBPIR_NONE { return Ok(void) }
+    let lay = cur.type_layout_for_abi(tid, DirectAbi.SysVAmd64)?
+    if lay.is_void || lay.size == 0 { return Ok(void) }
+    let t = cur.type_row(tid)?
+    let k = t.kind
+    let idx = base_off / 8
+    if idx >= 2 { return Ok(void) }
+
+    if k == CBPIR_TY_I128 || k == CBPIR_TY_U128 {
+        eb_set(classes, 0, X64EightbyteClass.Integer)
+        eb_set(classes, 1, X64EightbyteClass.Integer)
+        return Ok(void)
+    }
+    if k == CBPIR_TY_F32 || k == CBPIR_TY_F64 {
+        eb_set(classes, idx, X64EightbyteClass.Sse)
+        return Ok(void)
+    }
+    if lay.is_scalar {
+        eb_set(classes, idx, X64EightbyteClass.Integer)
+        return Ok(void)
+    }
+    if k == CBPIR_TY_SLICE || k == CBPIR_TY_SLICE_MUT || k == CBPIR_TY_CLOSURE || k == CBPIR_TY_DYN {
+        eb_set(classes, 0, X64EightbyteClass.Integer)
+        eb_set(classes, 1, X64EightbyteClass.Integer)
+        return Ok(void)
+    }
+    if k == CBPIR_TY_OPT {
+        if cur.nullable_opt(tid) {
+            return sysv_classify_at(cur, t.first, base_off, classes, depth + 1)
+        }
+        eb_set(classes, idx, X64EightbyteClass.Integer)
+        let pay_off = cur.sum_offset_for_abi(tid, false, DirectAbi.SysVAmd64)?
+        if cur.is_void(t.first) {
+            eb_set(classes, (base_off + pay_off) / 8, X64EightbyteClass.Integer)
+            return Ok(void)
+        }
+        return sysv_classify_at(cur, t.first, base_off + pay_off, classes, depth + 1)
+    }
+    if k == CBPIR_TY_RES {
+        eb_set(classes, idx, X64EightbyteClass.Integer)
+        let ok_off = cur.sum_offset_for_abi(tid, false, DirectAbi.SysVAmd64)?
+        let err_off = cur.sum_offset_for_abi(tid, true, DirectAbi.SysVAmd64)?
+        if cur.is_void(t.first) {
+            eb_set(classes, (base_off + ok_off) / 8, X64EightbyteClass.Integer)
+        } else {
+            sysv_classify_at(cur, t.first, base_off + ok_off, classes, depth + 1)?
+        }
+        if cur.is_void(t.second) {
+            eb_set(classes, (base_off + err_off) / 8, X64EightbyteClass.Integer)
+        } else {
+            sysv_classify_at(cur, t.second, base_off + err_off, classes, depth + 1)?
+        }
+        return Ok(void)
+    }
+    if k == CBPIR_TY_ENUM || k == CBPIR_TY_ERRUNION {
+        eb_set(classes, 0, X64EightbyteClass.Integer)
+        if lay.size > 8 { eb_set(classes, 1, X64EightbyteClass.Integer) }
+        return Ok(void)
+    }
+    if k == CBPIR_TY_ARRAY {
+        let el = cur.payload_layout_for_abi(t.first, 0, direct_data_layout_for_abi(DirectAbi.SysVAmd64))?
+        if el.size > 0 {
+            let count = lay.size / el.size
+            for i in 0..count {
+                sysv_classify_at(cur, t.first, base_off + i * el.size, classes, depth + 1)?
+            }
+        }
+        return Ok(void)
+    }
+    if k == CBPIR_TY_STRUCT {
+        let packed = (t.flags & CBPIR_TYF_PACKED) != 0
+        let fstart = u32_to_i64(t.extra_start)
+        let flen = u32_to_i64(t.extra_len)
+        let mut off: i64 = 0
+        for i in 0..flen {
+            let fld = cur.field_row(fstart + i)?
+            let fl = cur.type_layout_for_abi(fld.type_id, DirectAbi.SysVAmd64)?
+            let fsize = if fl.is_void { 1 } else { fl.size }
+            let mut falign = if packed { 1 } else { fl.align }
+            if fld.align > 0 && u32_to_i64(fld.align) > falign { falign = u32_to_i64(fld.align) }
+            let start = align_up(off, falign)
+            // SysV AMD64 psABI §3.2.3: any unaligned field forces the entire aggregate to MEMORY.
+            if packed && fl.align > 1 && ((base_off + start) % fl.align) != 0 {
+                eb_set(classes, 0, X64EightbyteClass.Memory)
+                return Ok(void)
+            }
+            if !fl.is_void {
+                sysv_classify_at(cur, fld.type_id, base_off + start, classes, depth + 1)?
+            }
+            off = start + fsize
+        }
+        return Ok(void)
+    }
+    eb_set(classes, 0, X64EightbyteClass.Memory)
+    return Ok(void)
+}
+
+fn is_win64_direct_agg_size(size: i64) -> bool {
+    return size == 1 || size == 2 || size == 4 || size == 8
+}
+
+// Classify a single parameter or return type under `abi` (SysV AMD64 or Win64 MSVC).
+// `kova_large_agg_abi`: true for non-extern Kova functions eligible under `direct_fn_uses_large_agg_abi`
+// (ensuring cross-backend parity with `pir_lower.cpp` where >64B aggregates use sret / readonly ptr).
+pub fn x64_classify_type(cur: CbpirCursor, abi: DirectAbi, tid: u32,
+                         is_ret: bool, kova_large_agg_abi: bool) -> Result[X64AbiClass, DirectError] {
+    if tid == CBPIR_NONE || cur.is_void(tid) {
+        return Ok(X64AbiClass {
+            pass_mode: X64PassMode.Void,
+            eightbytes: 0,
+            cls0: X64EightbyteClass.NoClass,
+            cls1: X64EightbyteClass.NoClass,
+            size: 0,
+            align: 1,
+            is_float: false,
+            is_signed: false,
+            returns_sret_in_rax: false,
+        })
+    }
+    let lay = cur.type_layout_for_abi(tid, abi)?
+    if lay.size == 0 {
+        return Ok(X64AbiClass {
+            pass_mode: X64PassMode.Void,
+            eightbytes: 0,
+            cls0: X64EightbyteClass.NoClass,
+            cls1: X64EightbyteClass.NoClass,
+            size: 0,
+            align: lay.align,
+            is_float: false,
+            is_signed: false,
+            returns_sret_in_rax: false,
+        })
+    }
+
+    // Cross-backend parity with `pir_lower.cpp` for >64B Kova aggregates:
+    if kova_large_agg_abi && (direct_is_large_kova_agg(cur, tid, abi)?) {
+        if is_ret {
+            return Ok(X64AbiClass {
+                pass_mode: X64PassMode.Sret,
+                eightbytes: -1,
+                cls0: X64EightbyteClass.Memory,
+                cls1: X64EightbyteClass.Memory,
+                size: lay.size,
+                align: lay.align,
+                is_float: false,
+                is_signed: false,
+                returns_sret_in_rax: true,
+            })
+        }
+        return Ok(X64AbiClass {
+            pass_mode: X64PassMode.IndirectPtr,
+            eightbytes: 1,
+            cls0: X64EightbyteClass.Integer,
+            cls1: X64EightbyteClass.NoClass,
+            size: lay.size,
+            align: lay.align,
+            is_float: false,
+            is_signed: false,
+            returns_sret_in_rax: false,
+        })
+    }
+
+    // Windows x64 (MSVC) classification:
+    if abi == DirectAbi.Win64 {
+        let t = cur.type_row(tid)?
+        if lay.is_scalar && lay.is_float {
+            return Ok(X64AbiClass {
+                pass_mode: X64PassMode.Direct,
+                eightbytes: 1,
+                cls0: X64EightbyteClass.Sse,
+                cls1: X64EightbyteClass.NoClass,
+                size: lay.size,
+                align: lay.align,
+                is_float: true,
+                is_signed: true,
+                returns_sret_in_rax: false,
+            })
+        }
+        if lay.is_scalar && t.kind != CBPIR_TY_I128 && t.kind != CBPIR_TY_U128 {
+            return Ok(X64AbiClass {
+                pass_mode: X64PassMode.Direct,
+                eightbytes: 1,
+                cls0: X64EightbyteClass.Integer,
+                cls1: X64EightbyteClass.NoClass,
+                size: lay.size,
+                align: lay.align,
+                is_float: false,
+                is_signed: lay.is_signed,
+                returns_sret_in_rax: false,
+            })
+        }
+        // Win64: aggregates strictly 1/2/4/8B pass/return in a single GPR.
+        // ALL others (3B, 5B, 6B, 7B, 12B, 16B, 24B, ...) pass via hidden caller-copy pointer
+        // and return via RCX sret (also returned in RAX).
+        if is_win64_direct_agg_size(lay.size) {
+            return Ok(X64AbiClass {
+                pass_mode: X64PassMode.Direct,
+                eightbytes: 1,
+                cls0: X64EightbyteClass.Integer,
+                cls1: X64EightbyteClass.NoClass,
+                size: lay.size,
+                align: lay.align,
+                is_float: false,
+                is_signed: false,
+                returns_sret_in_rax: false,
+            })
+        }
+        if is_ret {
+            return Ok(X64AbiClass {
+                pass_mode: X64PassMode.Sret,
+                eightbytes: -1,
+                cls0: X64EightbyteClass.Memory,
+                cls1: X64EightbyteClass.Memory,
+                size: lay.size,
+                align: lay.align,
+                is_float: false,
+                is_signed: false,
+                returns_sret_in_rax: true,
+            })
+        }
+        return Ok(X64AbiClass {
+            pass_mode: X64PassMode.IndirectPtr,
+            eightbytes: 1,
+            cls0: X64EightbyteClass.Integer,
+            cls1: X64EightbyteClass.NoClass,
+            size: lay.size,
+            align: lay.align,
+            is_float: false,
+            is_signed: false,
+            returns_sret_in_rax: false,
+        })
+    }
+
+    // Linux System V AMD64 classification:
+    if lay.size > 16 {
+        if is_ret {
+            return Ok(X64AbiClass {
+                pass_mode: X64PassMode.Sret,
+                eightbytes: -1,
+                cls0: X64EightbyteClass.Memory,
+                cls1: X64EightbyteClass.Memory,
+                size: lay.size,
+                align: lay.align,
+                is_float: false,
+                is_signed: false,
+                returns_sret_in_rax: true,
+            })
+        }
+        return Ok(X64AbiClass {
+            pass_mode: X64PassMode.MemoryByVal,
+            eightbytes: -1,
+            cls0: X64EightbyteClass.Memory,
+            cls1: X64EightbyteClass.Memory,
+            size: lay.size,
+            align: lay.align,
+            is_float: false,
+            is_signed: false,
+            returns_sret_in_rax: false,
+        })
+    }
+
+    let classes = DomainVec[X64EightbyteClass].new()
+    defer classes.drop()
+    classes.push(X64EightbyteClass.NoClass)
+    classes.push(X64EightbyteClass.NoClass)
+    sysv_classify_at(cur, tid, 0, classes, 0)?
+    let c0 = classes.index_get(0)
+    let c1 = classes.index_get(1)
+    if c0 == X64EightbyteClass.Memory || c1 == X64EightbyteClass.Memory {
+        return Ok(X64AbiClass {
+            pass_mode: if is_ret { X64PassMode.Sret } else { X64PassMode.MemoryByVal },
+            eightbytes: -1,
+            cls0: X64EightbyteClass.Memory,
+            cls1: X64EightbyteClass.Memory,
+            size: lay.size,
+            align: lay.align,
+            is_float: false,
+            is_signed: false,
+            returns_sret_in_rax: is_ret,
+        })
+    }
+    let ebs = if lay.size > 8 { 2 } else { 1 }
+    let eff0 = if c0 == X64EightbyteClass.NoClass { X64EightbyteClass.Integer } else { c0 }
+    let eff1 = if ebs == 2 && c1 == X64EightbyteClass.NoClass { X64EightbyteClass.Integer } else { c1 }
+    return Ok(X64AbiClass {
+        pass_mode: X64PassMode.Direct,
+        eightbytes: ebs,
+        cls0: eff0,
+        cls1: eff1,
+        size: lay.size,
+        align: lay.align,
+        is_float: lay.is_float,
+        is_signed: lay.is_signed,
+        returns_sret_in_rax: false,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Call Signature Parameter & Return Assignment (`X64CallPlan`)
+// ---------------------------------------------------------------------------
+pub enum X64ArgLoc {
+    Void,
+    Gpr(X64Reg),
+    GprPair(X64Reg, X64Reg),
+    Xmm(X64Xmm),
+    XmmPair(X64Xmm, X64Xmm),
+    GprXmm(X64Reg, X64Xmm),
+    XmmGpr(X64Xmm, X64Reg),
+    IndirectReg(X64Reg),
+    IndirectStack(i64),        // stack offset (relative to outgoing RSP, incl. 32B shadow on Win64)
+    StackByVal(i64, i64, i64), // (offset, size, align)
+}
+
+pub enum X64RetLoc {
+    Void,
+    Gpr(X64Reg),
+    GprPair(X64Reg, X64Reg),
+    Xmm(X64Xmm),
+    XmmPair(X64Xmm, X64Xmm),
+    GprXmm(X64Reg, X64Xmm),
+    XmmGpr(X64Xmm, X64Reg),
+    Sret(X64Reg),
+}
+
+pub struct X64CallPlan {
+    pub abi: DirectAbi,
+    pub ret_loc: X64RetLoc,
+    pub ret_class: X64AbiClass,
+    pub has_sret: bool,
+    pub sret_gpr: Option[X64Reg],
+    pub param_locs: DomainVec[X64ArgLoc],
+    pub outgoing_stack_bytes: i64, // 16-byte aligned total caller stack arg area (incl. 32B Win64 shadow)
+}
+
+impl X64CallPlan {
+    pub fn destroy(self) {
+        self.param_locs.drop()
+    }
+}
+
+fn ret_loc_from_class(abi: DirectAbi, rc: X64AbiClass) -> X64RetLoc {
+    return match rc.pass_mode {
+        X64PassMode.Void => X64RetLoc.Void,
+        X64PassMode.Sret => X64RetLoc.Sret(x64_sret_gpr(abi)),
+        X64PassMode.Direct => {
+            if rc.eightbytes == 1 {
+                if rc.cls0 == X64EightbyteClass.Sse { X64RetLoc.Xmm(xmm_0()) } else { X64RetLoc.Gpr(reg_rax()) }
+            } else {
+                // SysV AMD64 two-eightbyte returns: {RAX/XMM0, RDX/XMM1}
+                if rc.cls0 == X64EightbyteClass.Sse && rc.cls1 == X64EightbyteClass.Sse {
+                    X64RetLoc.XmmPair(xmm_0(), xmm_1())
+                } else if rc.cls0 == X64EightbyteClass.Sse {
+                    X64RetLoc.XmmGpr(xmm_0(), reg_rax())
+                } else if rc.cls1 == X64EightbyteClass.Sse {
+                    X64RetLoc.GprXmm(reg_rax(), xmm_0())
+                } else {
+                    X64RetLoc.GprPair(reg_rax(), reg_rdx())
+                }
+            }
+        },
+        _ => X64RetLoc.Sret(x64_sret_gpr(abi)),
+    }
+}
+
+// Compute complete parameter/return register and stack assignments for a list of CBPIR type IDs.
+pub fn x64_assign_call_plan(cur: CbpirCursor, abi: DirectAbi,
+                            param_tids: DomainVec[u32], ret_tid: u32,
+                            kova_large_agg_abi: bool) -> Result[X64CallPlan, DirectError] {
+    let rc = x64_classify_type(cur, abi, ret_tid, true, kova_large_agg_abi)?
+    let ret_loc = ret_loc_from_class(abi, rc)
+    let has_sret = match ret_loc { X64RetLoc.Sret(_) => true, _ => false }
+    let sret_gpr: Option[X64Reg] = if has_sret { Some(x64_sret_gpr(abi)) } else { None }
+
+    let param_locs = DomainVec[X64ArgLoc].try_with_capacity(param_tids.len()) catch {
+        return Err(DirectError.Encode("oom x64 param_locs"))
+    }
+
+    if abi == DirectAbi.Win64 {
+        // Win64: 4 shared positional slots (slot 0..3 -> RCX/XMM0 .. R9/XMM3).
+        // sret consumes slot 0 (RCX). Outgoing stack starts at [RSP + 32].
+        let mut slot: i64 = if has_sret { 1 } else { 0 }
+        let mut stack_off: i64 = X64_WIN64_SHADOW_BYTES
+        for i in 0..param_tids.len() {
+            let ptid = param_tids.index_get(i)
+            let pc = x64_classify_type(cur, abi, ptid, false, kova_large_agg_abi) catch err {
+                param_locs.drop(); return Err(err)
+            }
+            match pc.pass_mode {
+                X64PassMode.Void => { param_locs.push(X64ArgLoc.Void) },
+                X64PassMode.IndirectPtr => {
+                    if let Some(gpr) = x64_arg_gpr(DirectAbi.Win64, slot) {
+                        param_locs.push(X64ArgLoc.IndirectReg(gpr))
+                    } else {
+                        param_locs.push(X64ArgLoc.IndirectStack(stack_off))
+                        stack_off += 8
+                    }
+                    slot += 1
+                },
+                X64PassMode.Direct => {
+                    if pc.cls0 == X64EightbyteClass.Sse {
+                        if let Some(xmm) = x64_arg_xmm(DirectAbi.Win64, slot) {
+                            param_locs.push(X64ArgLoc.Xmm(xmm))
+                        } else {
+                            param_locs.push(X64ArgLoc.StackByVal(stack_off, 8, 8))
+                            stack_off += 8
+                        }
+                    } else {
+                        if let Some(gpr) = x64_arg_gpr(DirectAbi.Win64, slot) {
+                            param_locs.push(X64ArgLoc.Gpr(gpr))
+                        } else {
+                            param_locs.push(X64ArgLoc.StackByVal(stack_off, 8, 8))
+                            stack_off += 8
+                        }
+                    }
+                    slot += 1
+                },
+                _ => {
+                    if let Some(gpr) = x64_arg_gpr(DirectAbi.Win64, slot) {
+                        param_locs.push(X64ArgLoc.IndirectReg(gpr))
+                    } else {
+                        param_locs.push(X64ArgLoc.IndirectStack(stack_off))
+                        stack_off += 8
+                    }
+                    slot += 1
+                },
+            }
+        }
+        return Ok(X64CallPlan {
+            abi: abi,
+            ret_loc: ret_loc,
+            ret_class: rc,
+            has_sret: has_sret,
+            sret_gpr: sret_gpr,
+            param_locs: param_locs,
+            outgoing_stack_bytes: align_up(stack_off, 16),
+        })
+    }
+
+    // Linux System V AMD64: independent GPR (6: RDI..R9) and XMM (8: XMM0..XMM7) counters.
+    let mut gp: i64 = if has_sret { 1 } else { 0 }
+    let mut fp: i64 = 0
+    let mut stack_off: i64 = 0
+    for i in 0..param_tids.len() {
+        let ptid = param_tids.index_get(i)
+        let pc = x64_classify_type(cur, abi, ptid, false, kova_large_agg_abi) catch err {
+            param_locs.drop(); return Err(err)
+        }
+        match pc.pass_mode {
+            X64PassMode.Void => { param_locs.push(X64ArgLoc.Void) },
+            X64PassMode.IndirectPtr => {
+                if let Some(gpr) = x64_arg_gpr(DirectAbi.SysVAmd64, gp) {
+                    gp += 1
+                    param_locs.push(X64ArgLoc.IndirectReg(gpr))
+                } else {
+                    param_locs.push(X64ArgLoc.IndirectStack(stack_off))
+                    stack_off += 8
+                }
+            },
+            X64PassMode.MemoryByVal => {
+                let salign = if pc.align > 8 { align_up(pc.align, 8) } else { 8 }
+                stack_off = align_up(stack_off, salign)
+                let slot_size = align_up(pc.size, 8)
+                param_locs.push(X64ArgLoc.StackByVal(stack_off, pc.size, salign))
+                stack_off += slot_size
+            },
+            X64PassMode.Direct => {
+                let need_gp: i64 = (if pc.cls0 == X64EightbyteClass.Integer { 1 } else { 0 }) +
+                    (if pc.eightbytes == 2 && pc.cls1 == X64EightbyteClass.Integer { 1 } else { 0 })
+                let need_fp: i64 = (if pc.cls0 == X64EightbyteClass.Sse { 1 } else { 0 }) +
+                    (if pc.eightbytes == 2 && pc.cls1 == X64EightbyteClass.Sse { 1 } else { 0 })
+                // SysV AMD64 atomic allocation: if not enough GPRs or XMMs remain, entire value goes to stack.
+                if gp + need_gp <= 6 && fp + need_fp <= 8 {
+                    if pc.eightbytes == 1 {
+                        if pc.cls0 == X64EightbyteClass.Sse {
+                            let x0 = x64_arg_xmm(DirectAbi.SysVAmd64, fp) ?? xmm_0()
+                            fp += 1
+                            param_locs.push(X64ArgLoc.Xmm(x0))
+                        } else {
+                            let g0 = x64_arg_gpr(DirectAbi.SysVAmd64, gp) ?? reg_rdi()
+                            gp += 1
+                            param_locs.push(X64ArgLoc.Gpr(g0))
+                        }
+                    } else {
+                        if pc.cls0 == X64EightbyteClass.Integer && pc.cls1 == X64EightbyteClass.Integer {
+                            let g0 = x64_arg_gpr(DirectAbi.SysVAmd64, gp) ?? reg_rdi()
+                            let g1 = x64_arg_gpr(DirectAbi.SysVAmd64, gp + 1) ?? reg_rsi()
+                            gp += 2
+                            param_locs.push(X64ArgLoc.GprPair(g0, g1))
+                        } else if pc.cls0 == X64EightbyteClass.Sse && pc.cls1 == X64EightbyteClass.Sse {
+                            let x0 = x64_arg_xmm(DirectAbi.SysVAmd64, fp) ?? xmm_0()
+                            let x1 = x64_arg_xmm(DirectAbi.SysVAmd64, fp + 1) ?? xmm_1()
+                            fp += 2
+                            param_locs.push(X64ArgLoc.XmmPair(x0, x1))
+                        } else if pc.cls0 == X64EightbyteClass.Integer {
+                            let g0 = x64_arg_gpr(DirectAbi.SysVAmd64, gp) ?? reg_rdi()
+                            let x0 = x64_arg_xmm(DirectAbi.SysVAmd64, fp) ?? xmm_0()
+                            gp += 1; fp += 1
+                            param_locs.push(X64ArgLoc.GprXmm(g0, x0))
+                        } else {
+                            let x0 = x64_arg_xmm(DirectAbi.SysVAmd64, fp) ?? xmm_0()
+                            let g0 = x64_arg_gpr(DirectAbi.SysVAmd64, gp) ?? reg_rdi()
+                            gp += 1; fp += 1
+                            param_locs.push(X64ArgLoc.XmmGpr(x0, g0))
+                        }
+                    }
+                } else {
+                    let salign = if pc.align > 8 { align_up(pc.align, 8) } else { 8 }
+                    stack_off = align_up(stack_off, salign)
+                    let slot_size = align_up(pc.size, 8)
+                    param_locs.push(X64ArgLoc.StackByVal(stack_off, pc.size, salign))
+                    stack_off += slot_size
+                }
+            },
+            _ => {
+                stack_off = align_up(stack_off, 8)
+                param_locs.push(X64ArgLoc.StackByVal(stack_off, pc.size, 8))
+                stack_off += align_up(pc.size, 8)
+            },
+        }
+    }
+
+    return Ok(X64CallPlan {
+        abi: abi,
+        ret_loc: ret_loc,
+        ret_class: rc,
+        has_sret: has_sret,
+        sret_gpr: sret_gpr,
+        param_locs: param_locs,
+        outgoing_stack_bytes: align_up(stack_off, 16),
+    })
+}
+
+pub fn x64_assign_func_plan(cur: CbpirCursor, abi: DirectAbi,
+                            fd: CbpirFuncDecl) -> Result[X64CallPlan, DirectError] {
+    let kova_large = direct_fn_uses_large_agg_abi(cur, fd)?
+    let pstart = u32_to_i64(fd.params_start)
+    let plen = u32_to_i64(fd.params_len)
+    let ptids = DomainVec[u32].try_with_capacity(plen) catch {
+        return Err(DirectError.Encode("oom x64 fn ptids"))
+    }
+    defer ptids.drop()
+    for i in 0..plen {
+        let fld = cur.field_row(pstart + i)?
+        ptids.push(fld.type_id)
+    }
+    return x64_assign_call_plan(cur, abi, ptids, fd.ret_type, kova_large)
+}
+
+// ---------------------------------------------------------------------------
+// Prologue / Epilogue Emitter + Win64 SEH `ObjUnwindInfo` Builder
+// ---------------------------------------------------------------------------
+// Canonical push order (RBP is ALWAYS pushed last so `mov rbp, rsp` anchors the frame):
+//   R15, R14, R13, R12, RDI, RSI, RBX, RBP
+// If any callee-saved XMM6..XMM15 registers are saved (Win64):
+//   1. Push non-vol GPRs ending with RBP.
+//   2. `sub rsp, xmm_save_bytes` (aligned so RSP % 16 == 0).
+//   3. `movaps [rsp + 16*k], xmm_i` for each saved XMM.
+//   4. `mov rbp, rsp` -> `UWOP_SET_FPREG (FrameReg=RBP, FrameOffset=0)`. Prolog ends here!
+//   5. Body stack allocation: `sub rsp, body_alloc_bytes` (or Win64 `__chkstk` if >= 4096B).
+//
+// Because `FrameRegister = RBP` (`FrameOffset = 0`) is established at step 4, Win64 SEH
+// unwinds deterministically even across `__chkstk` frames: `RSP = RBP` -> restore XMMs ->
+// `RSP += xmm_save_bytes` -> pop RBP and non-vol GPRs -> return!
+
+pub struct X64ProloguePlan {
+    pub abi: DirectAbi,
+    pub func_sym_id: u32,
+    pub func_begin_offset: i64,
+    pub prolog_size: u8,
+    pub pushed_gpr_count: i64,
+    pub saved_gpr_mask: u16,
+    pub saved_xmm_mask: u16,
+    pub xmm_save_bytes: i64,
+    pub body_alloc_bytes: i64,
+    pub total_frame_bytes: i64,
+    pub incoming_stack_base: i64, // positive offset from RBP to caller's first stack arg
+    pub uses_chkstk: bool,
+    pub unwind_ops: DomainVec[ObjUnwindOp],
+}
+
+impl X64ProloguePlan {
+    pub fn destroy(self) {
+        self.unwind_ops.drop()
+    }
+}
+
+fn bit_is_set(mask: u16, bit: i64) -> bool {
+    let m = builtin.to[u64](mask)
+    let sh = builtin.bitcast[u64](bit)
+    let one: u64 = 1
+    return (m & (one << sh)) != 0
+}
+
+fn emit_push_nonvol(code: X64CodeBuf, start: i64, reg: X64Reg,
+                    ops: DomainVec[ObjUnwindOp]) {
+    code.push(reg)
+    let off = builtin.truncate[u8](builtin.bitcast[u64](code.pos() - start))
+    ops.push(ObjUnwindOp {
+        code_offset: off,
+        op: UNWIND_OP_PUSH_NONVOL,
+        reg_or_info: reg.code(),
+        imm: 0,
+    })
+}
+
+pub fn x64_emit_prologue(
+    code: X64CodeBuf,
+    abi: DirectAbi,
+    func_sym_id: u32,
+    locals_bytes: i64,
+    requested_gpr_mask: u16,
+    requested_xmm_mask: u16,
+    chkstk_sym: u32,
+) -> Result[X64ProloguePlan, DirectError] {
+    let ops = DomainVec[ObjUnwindOp].try_with_capacity(16) catch {
+        return Err(DirectError.Encode("oom x64 unwind ops"))
+    }
+    let start = code.pos()
+    let func_begin_offset = code.base_offset + start
+
+    // Mask to ABI callee-saved registers and always include RBP (bit 5) as frame pointer.
+    let allowed_gpr = x64_callee_saved_gpr_mask(abi)
+    let eff_gpr_mask: u16 = (requested_gpr_mask & allowed_gpr) | 0x0020
+    let allowed_xmm = x64_callee_saved_xmm_mask(abi)
+    let eff_xmm_mask: u16 = requested_xmm_mask & allowed_xmm
+
+    // Push non-volatile GPRs in canonical order, with RBP last.
+    let mut pushed_cnt: i64 = 0
+    if bit_is_set(eff_gpr_mask, 15) { emit_push_nonvol(code, start, reg_r15(), ops); pushed_cnt += 1 }
+    if bit_is_set(eff_gpr_mask, 14) { emit_push_nonvol(code, start, reg_r14(), ops); pushed_cnt += 1 }
+    if bit_is_set(eff_gpr_mask, 13) { emit_push_nonvol(code, start, reg_r13(), ops); pushed_cnt += 1 }
+    if bit_is_set(eff_gpr_mask, 12) { emit_push_nonvol(code, start, reg_r12(), ops); pushed_cnt += 1 }
+    if bit_is_set(eff_gpr_mask, 7) { emit_push_nonvol(code, start, reg_rdi(), ops); pushed_cnt += 1 }
+    if bit_is_set(eff_gpr_mask, 6) { emit_push_nonvol(code, start, reg_rsi(), ops); pushed_cnt += 1 }
+    if bit_is_set(eff_gpr_mask, 3) { emit_push_nonvol(code, start, reg_rbx(), ops); pushed_cnt += 1 }
+    emit_push_nonvol(code, start, reg_rbp(), ops)
+    pushed_cnt += 1
+
+    // Count saved XMMs (Win64 XMM6..XMM15).
+    let mut xmm_cnt: i64 = 0
+    for xi in 6..16 {
+        if bit_is_set(eff_xmm_mask, xi) { xmm_cnt += 1 }
+    }
+
+    // At entry RSP % 16 == 8. After `pushed_cnt` pushes, RSP % 16 == 0 iff `pushed_cnt` is odd.
+    let need_align8 = (pushed_cnt & 1) == 0
+    let mut xmm_save_bytes: i64 = 0
+    if xmm_cnt > 0 {
+        // Reserve 16*xmm_cnt (+8 if pushed_cnt is even) so RSP is 16-byte aligned for `movaps`.
+        xmm_save_bytes = xmm_cnt * 16 + (if need_align8 { 8 } else { 0 })
+        code.sub_rsp(xmm_save_bytes)
+        let sub_off = builtin.truncate[u8](builtin.bitcast[u64](code.pos() - start))
+        if xmm_save_bytes <= 128 {
+            ops.push(ObjUnwindOp {
+                code_offset: sub_off,
+                op: UNWIND_OP_ALLOC_SMALL,
+                reg_or_info: builtin.truncate[u8](builtin.bitcast[u64]((xmm_save_bytes - 8) / 8)),
+                imm: i64_to_u32(xmm_save_bytes),
+            })
+        } else {
+            ops.push(ObjUnwindOp {
+                code_offset: sub_off,
+                op: UNWIND_OP_ALLOC_LARGE,
+                reg_or_info: 0,
+                imm: i64_to_u32(xmm_save_bytes),
+            })
+        }
+        let mut slot_off: i64 = 0
+        for xi in 6..16 {
+            if bit_is_set(eff_xmm_mask, xi) {
+                let xr = x64_xmm(builtin.truncate[u8](builtin.bitcast[u64](xi)))
+                code.movaps_store(xr, reg_rsp(), slot_off)
+                let save_off = builtin.truncate[u8](builtin.bitcast[u64](code.pos() - start))
+                ops.push(ObjUnwindOp {
+                    code_offset: save_off,
+                    op: UNWIND_OP_SAVE_XMM128,
+                    reg_or_info: xr.code(),
+                    imm: i64_to_u32(slot_off),
+                })
+                slot_off += 16
+            }
+        }
+    }
+
+    // Anchor frame pointer `RBP = RSP` (`UWOP_SET_FPREG`, FrameReg=RBP(5), FrameOffset=0).
+    code.mov_rr64(reg_rbp(), reg_rsp())
+    let prolog_end = code.pos() - start
+    if prolog_end > 255 {
+        ops.drop()
+        return Err(DirectError.Encode("x64 prologue exceeds 255-byte Win64 UNWIND_INFO limit"))
+    }
+    let prolog_size = builtin.truncate[u8](builtin.bitcast[u64](prolog_end))
+    ops.push(ObjUnwindOp {
+        code_offset: prolog_size,
+        op: UNWIND_OP_SET_FPREG,
+        reg_or_info: reg_rbp().code(),
+        imm: 0,
+    })
+
+    // Allocate locals + Win64 32-byte shadow space (+8 align pad if no XMM area absorbed it).
+    let shadow = x64_shadow_bytes(abi)
+    let aligned_locals = align_up(if locals_bytes < 0 { 0 } else { locals_bytes }, 16)
+    let extra_align = if xmm_cnt == 0 && need_align8 { 8 } else { 0 }
+    let body_alloc = aligned_locals + shadow + extra_align
+    let uses_chkstk = x64_needs_chkstk(abi, body_alloc)
+    if body_alloc > 0 {
+        if uses_chkstk {
+            code.emit_win64_chkstk_probe(body_alloc, chkstk_sym)
+        } else {
+            code.sub_rsp(body_alloc)
+        }
+    }
+
+    // Offset from RBP to caller's first stack arg:
+    //   [RBP + 0 .. xmm_save_bytes - 1]         = saved XMM area (if any)
+    //   [RBP + xmm_save_bytes .. + 8*pushed - 1]= saved GPRs (RBP .. R15)
+    //   [RBP + xmm_save_bytes + 8*pushed]       = return address (8B)
+    //   [RBP + xmm_save_bytes + 8*pushed + 8]   = Win64 32B shadow space (or SysV stack arg 0)
+    let incoming_base = xmm_save_bytes + pushed_cnt * 8 + 8 + shadow
+
+    return Ok(X64ProloguePlan {
+        abi: abi,
+        func_sym_id: func_sym_id,
+        func_begin_offset: func_begin_offset,
+        prolog_size: prolog_size,
+        pushed_gpr_count: pushed_cnt,
+        saved_gpr_mask: eff_gpr_mask,
+        saved_xmm_mask: eff_xmm_mask,
+        xmm_save_bytes: xmm_save_bytes,
+        body_alloc_bytes: body_alloc,
+        total_frame_bytes: xmm_save_bytes + body_alloc,
+        incoming_stack_base: incoming_base,
+        uses_chkstk: uses_chkstk,
+        unwind_ops: ops,
+    })
+}
+
+pub fn x64_emit_epilogue(code: X64CodeBuf, plan: X64ProloguePlan) {
+    // Restore RSP directly to frame anchor RBP (undoes body_alloc / __chkstk).
+    code.mov_rr64(reg_rsp(), reg_rbp())
+    if plan.xmm_save_bytes > 0 {
+        let mut slot_off: i64 = 0
+        for xi in 6..16 {
+            if bit_is_set(plan.saved_xmm_mask, xi) {
+                let xr = x64_xmm(builtin.truncate[u8](builtin.bitcast[u64](xi)))
+                code.movaps_load(xr, reg_rsp(), slot_off)
+                slot_off += 16
+            }
+        }
+        code.add_rsp(plan.xmm_save_bytes)
+    }
+    // Pop GPRs in exact reverse push order.
+    code.pop(reg_rbp())
+    if bit_is_set(plan.saved_gpr_mask, 3) { code.pop(reg_rbx()) }
+    if bit_is_set(plan.saved_gpr_mask, 6) { code.pop(reg_rsi()) }
+    if bit_is_set(plan.saved_gpr_mask, 7) { code.pop(reg_rdi()) }
+    if bit_is_set(plan.saved_gpr_mask, 12) { code.pop(reg_r12()) }
+    if bit_is_set(plan.saved_gpr_mask, 13) { code.pop(reg_r13()) }
+    if bit_is_set(plan.saved_gpr_mask, 14) { code.pop(reg_r14()) }
+    if bit_is_set(plan.saved_gpr_mask, 15) { code.pop(reg_r15()) }
+    code.ret()
+}
+
+pub fn x64_finalize_unwind(plan: X64ProloguePlan, func_end_offset: i64) -> ObjUnwindInfo {
+    return ObjUnwindInfo {
+        func_sym_id: plan.func_sym_id,
+        begin_offset: plan.func_begin_offset,
+        end_offset: func_end_offset,
+        prolog_size: plan.prolog_size,
+        frame_bytes: plan.total_frame_bytes,
+        saved_gpr_mask: plan.saved_gpr_mask,
+        saved_xmm_mask: plan.saved_xmm_mask,
+        uses_frame_ptr: true,
+        frame_reg: reg_rbp().code(),
+        frame_offset: 0,
+        uses_chkstk: plan.uses_chkstk,
+        ops_start: 0,
+        ops_len: 0,
+    }
+}

@@ -6,6 +6,7 @@ import local
 import std.time.{Duration, Deadline}
 
 import std.internal.opaque.{OpaqueHandle}
+import std.mem.buffer.{buffer_copy}
 import std.mem.{__alloc_state, __free_state}
 import std.internal.sync.{keel_sync_resource_lock, keel_sync_resource_unlock}
 import std.internal.rt.{keel_monotonic_now_ns}
@@ -121,6 +122,44 @@ fn spawn_result(status: i64) -> Result[void, SpawnErr] {
     }
 }
 
+type NativeEntry = extern "C" fn(i64) -> void
+extern "C" fn keel_vthread_spawn_native(manager: i64, run: NativeEntry, arg: i64) -> i64
+extern "C" fn keel_vscope_spawn(scope: i64, run: extern "C" fn(*mut void, i64, *mut i64) -> i32, arg: i64) -> i32
+
+// The caller lends the capture record only until admission. Keep the entry
+// and aligned captures in one allocation owned by the scheduled callback.
+struct NativeTask {
+    run: NativeEntry,
+    env: i64,
+}
+
+fn run_native_task(address: i64) -> void {
+    defer __free_state(address)
+    let task = unsafe { ptr_load[NativeTask](address, 0) }
+    unsafe { task.run(task.env) }
+}
+
+fn spawn_native_task(handle: i64, scoped: bool, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
+    let mask = alignment - 1
+    let address = __alloc_state(sizeof[NativeTask]() + mask + size)
+    if address == 0 { return Err(SpawnErr.Overloaded) }
+    let data = (address + sizeof[NativeTask]() + mask) & ~mask
+    buffer_copy(data, env, size)
+    unsafe { ptr_store[NativeTask](address, 0, NativeTask { run: run, env: data }) }
+    let status = if scoped {
+        let child: extern "C" fn(*mut void, i64, *mut i64) -> i32 = |_cancel: *mut void, arg: i64, _result: *mut i64| {
+            run_native_task(arg)
+            return 0
+        }
+        unsafe { keel_vscope_spawn(handle, child, address) } as i64
+    } else {
+        let child: NativeEntry = |arg: i64| { run_native_task(arg) }
+        unsafe { keel_vthread_spawn_native(handle, child, address) }
+    }
+    if status != 0 { __free_state(address) }
+    return spawn_result(status)
+}
+
 // Native spawn lowering reads both handle fields as ABI words.
 type TaskManagerWord = i64
 type TaskScopeWord = i64
@@ -154,6 +193,11 @@ impl TaskMgr {
     }
 
     // Requires the application to define keel_vthread_entry(entry, arg).
+    @internal
+    pub fn __spawn_native(self, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
+        return spawn_native_task(self.handle, false, run, env, size, alignment)
+    }
+
     pub fn spawn(self, body: TaskEntry) -> Result[void, SpawnErr] {
         assert_msg(false, "spawn requires a direct call")
         return Err(SpawnErr.Other)
@@ -303,6 +347,11 @@ impl TaskScope {
         let handle = unsafe { keel_vthread_scope_create(mgr.handle, effective_deadline_ns(limit)) }
         assert_eq(if handle != 0 { 1 } else { 0 }, 1)
         return TaskScope { handle: handle, guarded: false }
+    }
+
+    @internal
+    pub fn __spawn_native(self, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
+        return spawn_native_task(self.handle, true, run, env, size, alignment)
     }
 
     pub fn spawn(self, body: TaskEntry) -> Result[void, SpawnErr] {
