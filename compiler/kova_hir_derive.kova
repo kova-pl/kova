@@ -320,7 +320,18 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
             let fn_ast = arena.node(arena.extra_at(hir_u32(f_ast_start + i)))
             let (has_j, jraw) = hdrv_find_ann_raw(arena, fn_ast.data3, "json")
             let wire = if has_j { hdrv_extract_named_str(jraw, "rename") ?? fname } else { fname }
-            hdrv_emit_json_write_val(hir, out, f.type_id, wire, "self." + fname, 0)
+            let prefix = hir_attr_prefix(hir, td, fname)
+            let key = prefix + "json."
+            if (hir.attributes.get(key + "skip_serializing") ?? "") != "true" && (hir.attributes.get(key + "skip") ?? "") != "true" {
+                let omit = (hir.attributes.get(key + "omit_none") ?? "") == "true" && hir.pool.type_row(f.type_id).kind == HIR_TY_OPT
+                if omit { buf_push_str(out, "if !self." + fname + ".is_none() {\n") }
+                if hir.attributes.contains(prefix + "sensitive") {
+                    buf_push_str(out, "builder.field_str(" + hdrv_quote(wire) + ", " + hdrv_quote("[REDACTED]") + ")\n")
+                } else {
+                    hdrv_emit_json_write_val(hir, out, f.type_id, wire, "self." + fname, 0)
+                }
+                if omit { buf_push_str(out, "}\n") }
+            }
             i += 1
         }
         buf_push_str(out, "        builder.end_object()\n")
@@ -381,7 +392,18 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
             let fn_ast = arena.node(arena.extra_at(hir_u32(f_ast_start + i)))
             let (has_j, jraw) = hdrv_find_ann_raw(arena, fn_ast.data3, "json")
             let wire = if has_j { hdrv_extract_named_str(jraw, "rename") ?? fname } else { fname }
-            buf_push_str(out, "            if key == " + hdrv_quote(wire) + " {\n                __jf" + i64_text(i) + " = Some(")
+            let key = hir_attr_prefix(hir, td, fname) + "json."
+            if (hir.attributes.get(key + "skip_deserializing") ?? "") == "true" || (hir.attributes.get(key + "skip") ?? "") == "true" {
+                i += 1
+                continue
+            }
+            let aliases = hdrv_extract_quoted_args(hir.attributes.get(key + "aliases") ?? "")
+            defer aliases.destroy()
+            let mut cond = "key == " + hdrv_quote(wire)
+            for alias in aliases { cond = cond + " || key == " + hdrv_quote(hir_unescape_str(alias)) }
+            buf_push_str(out, "            if " + cond + " {\n")
+            buf_push_str(out, "                if !__jf" + i64_text(i) + ".is_none() { return Err(JsonDecodeErr.InvalidSyntax) }\n")
+            buf_push_str(out, "                __jf" + i64_text(i) + " = Some(")
             hdrv_emit_json_decode_val(hir, out, f.type_id)
             buf_push_str(out, ")\n                continue\n            }\n")
             i += 1
@@ -392,7 +414,10 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
             let f = hir.fields.index_get(hir_i64(td.field_start) + i)
             let fname = hir.pool.sym_text(f.name_sym)
             let is_opt = hir.pool.type_row(f.type_id).kind == HIR_TY_OPT
-            let fallback = if is_opt { "None" } else { "{ return Err(JsonDecodeErr.MissingField) }" }
+            let mut fallback = if is_opt { "None" } else { "{ return Err(JsonDecodeErr.MissingField) }" }
+            if let Some(raw) = hir.attributes.get(hir_attr_prefix(hir, td, fname) + "=default") {
+                fallback = if f.type_id == HIR_TID_STRING { hdrv_quote(raw) } else { raw }
+            }
             buf_push_str(out, "            " + fname + ": __jf" + i64_text(i) + " ?? " + fallback + ",\n")
             i += 1
         }
