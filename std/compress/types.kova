@@ -845,3 +845,237 @@ fn checksum_range_test() -> void {
     assert_eq(xxh32_bytes(b, -1, 100, 7), xxh32_slice(b, 7))
     assert_eq(xxh64_bytes(b, 100, -1, 7), xxh64_bytes(b, 0, 0, 7))
 }
+
+// ============================================================================
+// Frozen Sans-IO Native Compression C ABI Bridge (Route C Phase 1)
+// ============================================================================
+
+const COMPRESS_NATIVE_OK: i32 = 0
+const COMPRESS_NATIVE_INVALID: i32 = -1
+const COMPRESS_NATIVE_SYSTEM: i32 = -2
+const COMPRESS_NATIVE_UNAVAILABLE: i32 = -3
+const COMPRESS_NATIVE_LIMIT_EXCEEDED: i32 = -4
+
+const COMPRESS_CAP_ZSTD: u32 = 1
+const COMPRESS_CAP_ZLIB: u32 = 2
+const COMPRESS_CAP_LZ4: u32 = 4
+const COMPRESS_CAP_BROTLI: u32 = 8
+
+const COMPRESS_CODEC_ZSTD: i32 = 0
+const COMPRESS_CODEC_GZIP: i32 = 1
+const COMPRESS_CODEC_ZLIB: i32 = 2
+const COMPRESS_CODEC_DEFLATE: i32 = 3
+const COMPRESS_CODEC_LZ4: i32 = 4
+
+@no_suspend
+extern "C" fn keel_rt_compress_caps() -> u32
+@no_suspend
+extern "C" fn keel_rt_compress_free(ptr: *mut u8) -> void
+@no_suspend
+extern "C" fn keel_rt_compress_copy_to_offset(dst: *mut u8, dst_offset: usize, src: *const u8, len: usize) -> void
+
+@no_suspend
+extern "C" fn keel_rt_zstd_compress(
+    in_ptr: *const u8, in_len: usize, level: i32,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn keel_rt_zstd_decompress(
+    in_ptr: *const u8, in_len: usize, max_output_bytes: usize,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+
+@no_suspend
+extern "C" fn keel_rt_gzip_compress(
+    in_ptr: *const u8, in_len: usize, level: i32,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn keel_rt_gzip_decompress(
+    in_ptr: *const u8, in_len: usize, max_output_bytes: usize,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+
+@no_suspend
+extern "C" fn keel_rt_zlib_compress(
+    in_ptr: *const u8, in_len: usize, level: i32,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn keel_rt_zlib_decompress(
+    in_ptr: *const u8, in_len: usize, max_output_bytes: usize,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+
+@no_suspend
+extern "C" fn keel_rt_deflate_compress(
+    in_ptr: *const u8, in_len: usize, level: i32,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn keel_rt_deflate_decompress(
+    in_ptr: *const u8, in_len: usize, max_output_bytes: usize,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+
+@no_suspend
+extern "C" fn keel_rt_lz4_compress(
+    in_ptr: *const u8, in_len: usize, level: i32,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn keel_rt_lz4_decompress(
+    in_ptr: *const u8, in_len: usize, max_output_bytes: usize,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+
+/// Returns the runtime native compression capability bitmask (`COMPRESS_CAP_*`).
+/// `COMPRESS_CAP_BROTLI` is intentionally 0 in lean core so binaries stay small.
+@no_suspend
+fn native_compress_caps() -> u32 {
+    return unsafe { keel_rt_compress_caps() }
+}
+
+@no_alloc
+@no_suspend
+@pure
+fn native_effective_max_output(input_len: i64, limits: DecompressLimits) -> Result[usize, CompressErr] {
+    if limits.max_output_bytes < 0 {
+        return Err(CompressErr.QuotaExceeded)
+    }
+    let mut cap = limits.max_output_bytes
+    if limits.max_expansion_ratio > 0 {
+        let basis = if input_len > 8 { input_len } else { 8 }
+        if let Some(ratio_cap) = basis.checked_mul(limits.max_expansion_ratio) {
+            let eff_ratio = if ratio_cap < 64 { 64 } else { ratio_cap }
+            if eff_ratio < cap {
+                cap = eff_ratio
+            }
+        }
+    }
+    return Ok(builtin.lossy_to[usize](cap))
+}
+
+fn native_copy_and_free(mut out: Bytes, raw_ptr: *mut u8, raw_len: usize) -> Result[void, CompressErr] {
+    defer {
+        unsafe { keel_rt_compress_free(raw_ptr) }
+    }
+    if raw_len == 0 {
+        return Ok(void)
+    }
+    out.try_reserve(raw_len) catch {
+        return Err(CompressErr.QuotaExceeded)
+    }
+    let old_len = out.len()
+    unsafe {
+        keel_rt_compress_copy_to_offset(
+            out.as_mut_ptr(),
+            builtin.lossy_to[usize](old_len),
+            raw_ptr,
+            raw_len,
+        )
+    }
+    out.set_len(old_len + builtin.lossy_to[i64](raw_len))
+    return Ok(void)
+}
+
+@no_suspend
+fn native_dispatch_compress(
+    codec: i32,
+    in_ptr: *const u8,
+    in_len: usize,
+    level: i32,
+    p_addr: usize,
+    n_addr: usize,
+) -> i32 {
+    let p_out = unsafe { ptr.from_addr[*mut *mut u8](p_addr) }
+    let n_out = unsafe { ptr.from_addr[*mut usize](n_addr) }
+    return match codec {
+        0 => unsafe { keel_rt_zstd_compress(in_ptr, in_len, level, p_out, n_out) },
+        1 => unsafe { keel_rt_gzip_compress(in_ptr, in_len, level, p_out, n_out) },
+        2 => unsafe { keel_rt_zlib_compress(in_ptr, in_len, level, p_out, n_out) },
+        3 => unsafe { keel_rt_deflate_compress(in_ptr, in_len, level, p_out, n_out) },
+        4 => unsafe { keel_rt_lz4_compress(in_ptr, in_len, level, p_out, n_out) },
+        _ => COMPRESS_NATIVE_UNAVAILABLE,
+    }
+}
+
+@no_suspend
+fn native_dispatch_decompress(
+    codec: i32,
+    in_ptr: *const u8,
+    in_len: usize,
+    max_out: usize,
+    p_addr: usize,
+    n_addr: usize,
+) -> i32 {
+    let p_out = unsafe { ptr.from_addr[*mut *mut u8](p_addr) }
+    let n_out = unsafe { ptr.from_addr[*mut usize](n_addr) }
+    return match codec {
+        0 => unsafe { keel_rt_zstd_decompress(in_ptr, in_len, max_out, p_out, n_out) },
+        1 => unsafe { keel_rt_gzip_decompress(in_ptr, in_len, max_out, p_out, n_out) },
+        2 => unsafe { keel_rt_zlib_decompress(in_ptr, in_len, max_out, p_out, n_out) },
+        3 => unsafe { keel_rt_deflate_decompress(in_ptr, in_len, max_out, p_out, n_out) },
+        4 => unsafe { keel_rt_lz4_decompress(in_ptr, in_len, max_out, p_out, n_out) },
+        _ => COMPRESS_NATIVE_UNAVAILABLE,
+    }
+}
+
+fn native_compress_into(
+    codec: i32,
+    mut out: Bytes,
+    input: []u8,
+    start: i64,
+    end: i64,
+    level: i32,
+) -> Result[void, CompressErr] {
+    let mut p_slot: [1]*mut u8 = [unsafe { ptr.from_addr[*mut u8](0) }]
+    let mut n_slot: [1]usize = [0; 1]
+    let p_addr = builtin.addr(p_slot[0..1].as_ptr())
+    let n_addr = builtin.addr(n_slot[0..1].as_ptr())
+    let rc = native_dispatch_compress(
+        codec,
+        input[start..end].as_ptr(),
+        builtin.lossy_to[usize](end - start),
+        level,
+        p_addr,
+        n_addr,
+    )
+    if rc == COMPRESS_NATIVE_OK {
+        return native_copy_and_free(mut out, p_slot[0], n_slot[0])
+    }
+    if rc == COMPRESS_NATIVE_SYSTEM || rc == COMPRESS_NATIVE_LIMIT_EXCEEDED {
+        return Err(CompressErr.QuotaExceeded)
+    }
+    return Err(CompressErr.Malformed)
+}
+
+fn native_decompress_into(
+    codec: i32,
+    mut out: Bytes,
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    let max_out = native_effective_max_output(end - start, limits)?
+    let mut p_slot: [1]*mut u8 = [unsafe { ptr.from_addr[*mut u8](0) }]
+    let mut n_slot: [1]usize = [0; 1]
+    let p_addr = builtin.addr(p_slot[0..1].as_ptr())
+    let n_addr = builtin.addr(n_slot[0..1].as_ptr())
+    let rc = native_dispatch_decompress(
+        codec,
+        input[start..end].as_ptr(),
+        builtin.lossy_to[usize](end - start),
+        max_out,
+        p_addr,
+        n_addr,
+    )
+    if rc == COMPRESS_NATIVE_OK {
+        return native_copy_and_free(mut out, p_slot[0], n_slot[0])
+    }
+    if rc == COMPRESS_NATIVE_LIMIT_EXCEEDED || rc == COMPRESS_NATIVE_SYSTEM {
+        return Err(CompressErr.QuotaExceeded)
+    }
+    return Err(CompressErr.Malformed)
+}

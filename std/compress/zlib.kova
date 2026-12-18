@@ -7,17 +7,27 @@ import std.bytes.bytesize.{ByteSize}
 
 import std.bytes.{Bytes}
 
-pub fn zlib_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
+fn zlib_compress_pure_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
     if start < 0 || end < start || end > input.len() {
         return Err(CompressErr.Malformed)
     }
     // CMF = 0x78 (Deflate, 32 KiB window), FLG = 0x9c ((0x78*256 + 0x9c) % 31 == 0)
     buf_push_i64(mut out, 0x78)?
     buf_push_i64(mut out, 0x9c)?
-    deflate_compress_into(mut out, input, start, end)?
+    deflate_compress_pure_into(mut out, input, start, end)?
     let adler = adler32_bytes(input, start, end)
     buf_put_be(mut out, u32_to_u64(adler), 4)?
     return Ok(void)
+}
+
+pub fn zlib_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
+    if start < 0 || end < start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    if (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZLIB) != 0 {
+        return native_compress_into(COMPRESS_CODEC_ZLIB, mut out, input, start, end, 0)
+    }
+    return zlib_compress_pure_into(mut out, input, start, end)
 }
 
 pub fn zlib_compress_bytes(input: []u8) -> Result[Bytes, CompressErr] {
@@ -29,7 +39,7 @@ pub fn zlib_compress_bytes(input: []u8) -> Result[Bytes, CompressErr] {
     return Ok(out)
 }
 
-pub fn zlib_decompress_into(
+fn zlib_decompress_pure_into(
     mut out: Bytes,
     input: []u8,
     start: i64,
@@ -62,6 +72,32 @@ pub fn zlib_decompress_into(
         return Err(CompressErr.ChecksumMismatch)
     }
     return Ok(void)
+}
+
+pub fn zlib_decompress_into(
+    mut out: Bytes,
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    if start < 0 || end - start < 6 || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    let cmf = u8_to_i64(input[start])
+    let flg = u8_to_i64(input[start + 1])
+    if (cmf & 15) != 8 || (cmf >> 4) > 7 || (cmf * 256 + flg) % 31 != 0 {
+        return Err(CompressErr.Malformed)
+    }
+    if (flg & 32) != 0 {
+        return Err(CompressErr.Unsupported)
+    }
+    let window = 1 << ((cmf >> 4) + 8)
+    limits.check_window(ByteSize.b(builtin.lossy_to[u64](window)))?
+    if (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZLIB) != 0 {
+        return native_decompress_into(COMPRESS_CODEC_ZLIB, mut out, input, start, end, limits)
+    }
+    return zlib_decompress_pure_into(mut out, input, start, end, limits)
 }
 
 pub fn zlib_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
