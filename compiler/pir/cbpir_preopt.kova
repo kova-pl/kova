@@ -1,0 +1,357 @@
+//! Fold local CBPIR constants and choose inline hints before coroutine splitting.
+package stage1.pir.cbpir_preopt
+
+import stage1.pir.cbpir_format.{
+    CbpirInternPool, CbpirPod,
+    CBPIR_CONST_BOOL, CBPIR_CONST_INT,
+    CBPIR_FN_ALWAYSINLINE, CBPIR_FN_COLD, CBPIR_FN_EXTERN, CBPIR_FN_HAS_DEFER,
+    CBPIR_FN_HOT, CBPIR_FN_IMPORTED, CBPIR_FN_INLINEHINT, CBPIR_FN_MAY_SUSPEND,
+    CBPIR_FN_NOINLINE, CBPIR_FN_NO_SANITIZE, CBPIR_FN_OPTSIZE, CBPIR_FN_RUNTIME,
+    CBPIR_FN_SL_ENTRY, CBPIR_FN_TLS_CELL,
+    CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_IF_UNSIGNED,
+    CBPIR_NONE,
+    CBPIR_OP_ADD, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR,
+    CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CONST, CBPIR_OP_COPY,
+    CBPIR_OP_EQ, CBPIR_OP_FMT_SPEC, CBPIR_OP_GE, CBPIR_OP_GT, CBPIR_OP_LE, CBPIR_OP_LT,
+    CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_NOT, CBPIR_OP_STR_CONCAT,
+    CBPIR_OP_SUB, CBPIR_OP_UNREACHABLE, CBPIR_OP_WRAP,
+    CBPIR_TY_BOOL, CBPIR_TY_I64, CBPIR_TY_U64,
+    CBPIR_WRAP_ERR,
+}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.text.{byte_len, byte_slice, find_byte_offset, starts_with}
+
+fn pre_i64(v: u32) -> i64 {
+    return builtin.to[i64](v)
+}
+
+fn pre_u32(v: i64) -> u32 {
+    return builtin.truncate[u32](builtin.bitcast[u64](v))
+}
+
+fn pre_mono_template_stem(name: String) -> String {
+    if let Some(idx) = find_byte_offset(name, "$m$", 0) {
+        return byte_slice(name, 0, idx)
+    }
+    if let Some(idx) = find_byte_offset(name, "$spec.", 0) {
+        return byte_slice(name, 0, idx)
+    }
+    if let Some(idx) = find_byte_offset(name, "[", 0) {
+        return byte_slice(name, 0, idx)
+    }
+    return ""
+}
+
+fn pre_is_trap_callee_name(name: String) -> bool {
+    return starts_with(name, "keel_trap") ||
+        starts_with(name, "keel_panic") ||
+        starts_with(name, "kova_trap") ||
+        name == "abort" ||
+        starts_with(name, "std.todo") ||
+        starts_with(name, "std.unreachable")
+}
+
+fn pre_is_word64_int_type(pool: CbpirInternPool, tid: u32) -> bool {
+    if tid == CBPIR_NONE || pre_i64(tid) >= pool.types.len() { return false }
+    let k = pool.types.index_get(pre_i64(tid)).kind
+    return k == CBPIR_TY_I64 || k == CBPIR_TY_U64
+}
+
+fn pre_is_bool_type(pool: CbpirInternPool, tid: u32) -> bool {
+    if tid == CBPIR_NONE || pre_i64(tid) >= pool.types.len() { return false }
+    return pool.types.index_get(pre_i64(tid)).kind == CBPIR_TY_BOOL
+}
+
+fn pre_signed_add_no_overflow(a: i64, b: i64) -> (bool, i64) {
+    let r = a.wrapping_add(b)
+    let ov = ((a ^ r) & (b ^ r)) < 0
+    return (!ov, r)
+}
+
+fn pre_signed_sub_no_overflow(a: i64, b: i64) -> (bool, i64) {
+    let r = a.wrapping_sub(b)
+    let ov = ((a ^ b) & (a ^ r)) < 0
+    return (!ov, r)
+}
+
+fn pre_signed_mul_no_overflow(a: i64, b: i64) -> (bool, i64) {
+    if a == 0 || b == 0 { return (true, 0) }
+    if a == -1 && b == -9223372036854775807 - 1 { return (false, 0) }
+    if b == -1 && a == -9223372036854775807 - 1 { return (false, 0) }
+    let r = a.wrapping_mul(b)
+    return (r / b == a, r)
+}
+
+fn pre_resolve_local_inst(result_to_local: DomainVec[u32], before: i64, ref_id: u32) -> i64 {
+    let ri = pre_i64(ref_id)
+    if ri >= 0 && ri < result_to_local.len() {
+        let mapped = result_to_local.index_get(ri)
+        if mapped != CBPIR_NONE && pre_i64(mapped) < before {
+            return pre_i64(mapped)
+        }
+    }
+    return -1
+}
+
+fn pre_fold_pod(pool: CbpirInternPool, pod: CbpirPod) -> Result[(bool, bool), String] {
+    let pstart = pre_i64(pod.insts_start)
+    let plen = pre_i64(pod.insts_len)
+    if plen <= 0 { return Ok((false, false)) }
+
+    let mut max_res: i64 = plen
+    let mut i: i64 = 0
+    while i < plen {
+        let rid = pool.insts.index_get(pstart + i).result_id
+        if rid != CBPIR_NONE && pre_i64(rid) + 1 > max_res {
+            max_res = pre_i64(rid) + 1
+        }
+        i += 1
+    }
+    // An empty map disables folding for oversized pods but still collects inline facts.
+    let map_cap = if max_res <= 65536 { max_res } else { 0 }
+    let result_to_local = DomainVec[u32].with_capacity(map_cap)
+    defer result_to_local.drop()
+    i = 0
+    while i < map_cap {
+        result_to_local.push(CBPIR_NONE)
+        i += 1
+    }
+    i = 0
+    while i < plen {
+        let rid = pool.insts.index_get(pstart + i).result_id
+        if rid != CBPIR_NONE && pre_i64(rid) < map_cap {
+            // Reserve plen as a sticky duplicate marker, outside every valid lookup.
+            let unique = result_to_local.index_get(pre_i64(rid)) == CBPIR_NONE
+            let _ = result_to_local.set(pre_i64(rid), pre_u32(if unique { i } else { plen }))
+        }
+        i += 1
+    }
+
+    let mut has_self_recursion = false
+    let mut saw_fmt_or_concat = false
+    let mut ends_in_err_wrap = false
+    let mut calls_trap_uncond = false
+    let pod_fn_id = pod.fn_id
+
+    i = 0
+    while i < plen {
+        let mut ins = pool.insts.index_get(pstart + i)
+        let op = ins.opcode
+
+        if op == CBPIR_OP_STR_CONCAT || op == CBPIR_OP_FMT_SPEC {
+            saw_fmt_or_concat = true
+        } else if op == CBPIR_OP_WRAP && ins.op1 == CBPIR_WRAP_ERR {
+            ends_in_err_wrap = true
+        } else if op == CBPIR_OP_UNREACHABLE {
+            if pod.blocks_len == 1 { calls_trap_uncond = true }
+        } else if op == CBPIR_OP_CALL_RESOLVED {
+            if ins.op2 == pod_fn_id { has_self_recursion = true }
+            if pod.blocks_len == 1 && ins.op2 != CBPIR_NONE && pre_i64(ins.op2) < pool.funcs.len() {
+                let cfd = pool.funcs.index_get(pre_i64(ins.op2))
+                if pre_is_trap_callee_name(pool.sym_str(cfd.name_sym)) ||
+                   pre_is_trap_callee_name(pool.sym_str(cfd.link_sym)) {
+                    calls_trap_uncond = true
+                }
+            }
+        } else if op == CBPIR_OP_CALL && pod.blocks_len == 1 && (ins.flags & CBPIR_IF_AUX_A) != 0 {
+            if pre_is_trap_callee_name(pool.sym_str(ins.op2)) {
+                calls_trap_uncond = true
+            }
+        } else if pre_resolve_local_inst(result_to_local, i + 1, ins.result_id) != i {
+            // Only rewrite unique definitions. Parameters have no defining instruction.
+            i += 1
+            continue
+        } else if op == CBPIR_OP_NOT && pre_is_bool_type(pool, ins.type_id) {
+            let li = pre_resolve_local_inst(result_to_local, i, ins.op0)
+            if li >= 0 {
+                let src = pool.insts.index_get(pstart + li)
+                if src.type_id == ins.type_id && src.opcode == CBPIR_OP_CONST && pre_i64(src.op0) < pool.consts.len() {
+                    let c = pool.consts.index_get(pre_i64(src.op0))
+                    if c.len_or_hi == CBPIR_CONST_BOOL {
+                        let inv: u64 = if c.bits_or_off == 0 { 1 } else { 0 }
+                        let cid = pool.intern_const_scalar(inv, CBPIR_CONST_BOOL, ins.type_id)?
+                        ins.opcode = CBPIR_OP_CONST
+                        ins.flags = 0
+                        ins.op0 = cid
+                        ins.op1 = 0
+                        ins.op2 = 0
+                        let mut iref = pool.insts
+                        let _ = iref.set(pstart + i, ins)
+                    }
+                }
+            }
+        } else if (ins.flags & CBPIR_IF_FP) == 0 &&
+                  (op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL ||
+                   op == CBPIR_OP_BIT_AND || op == CBPIR_OP_BIT_OR || op == CBPIR_OP_BIT_XOR ||
+                   op == CBPIR_OP_EQ || op == CBPIR_OP_NE || op == CBPIR_OP_LT ||
+                   op == CBPIR_OP_LE || op == CBPIR_OP_GT || op == CBPIR_OP_GE) {
+            let l_idx = pre_resolve_local_inst(result_to_local, i, ins.op0)
+            let r_idx = pre_resolve_local_inst(result_to_local, i, ins.op1)
+            if l_idx >= 0 && r_idx >= 0 {
+                let l_ins = pool.insts.index_get(pstart + l_idx)
+                let r_ins = pool.insts.index_get(pstart + r_idx)
+                let l_is_const = l_ins.opcode == CBPIR_OP_CONST && pre_i64(l_ins.op0) < pool.consts.len() &&
+                    pool.consts.index_get(pre_i64(l_ins.op0)).len_or_hi == CBPIR_CONST_INT
+                let r_is_const = r_ins.opcode == CBPIR_OP_CONST && pre_i64(r_ins.op0) < pool.consts.len() &&
+                    pool.consts.index_get(pre_i64(r_ins.op0)).len_or_hi == CBPIR_CONST_INT
+
+                if l_ins.type_id != r_ins.type_id || !pre_is_word64_int_type(pool, l_ins.type_id) {
+                    i += 1
+                    continue
+                }
+                if l_is_const && r_is_const {
+                    let lu = pool.consts.index_get(pre_i64(l_ins.op0)).bits_or_off
+                    let ru = pool.consts.index_get(pre_i64(r_ins.op0)).bits_or_off
+                    let ls = builtin.bitcast[i64](lu)
+                    let rs = builtin.bitcast[i64](ru)
+                    let is_uns = (ins.flags & CBPIR_IF_UNSIGNED) != 0
+
+                    if op == CBPIR_OP_EQ || op == CBPIR_OP_NE || op == CBPIR_OP_LT ||
+                       op == CBPIR_OP_LE || op == CBPIR_OP_GT || op == CBPIR_OP_GE {
+                        if pre_is_bool_type(pool, ins.type_id) {
+                            let cmp = if op == CBPIR_OP_EQ { lu == ru }
+                                else if op == CBPIR_OP_NE { lu != ru }
+                                else if is_uns {
+                                    if op == CBPIR_OP_LT { lu < ru }
+                                    else if op == CBPIR_OP_LE { lu <= ru }
+                                    else if op == CBPIR_OP_GT { lu > ru }
+                                    else { lu >= ru }
+                                } else {
+                                    if op == CBPIR_OP_LT { ls < rs }
+                                    else if op == CBPIR_OP_LE { ls <= rs }
+                                    else if op == CBPIR_OP_GT { ls > rs }
+                                    else { ls >= rs }
+                                }
+                            let cid = pool.intern_const_scalar(if cmp { 1 } else { 0 }, CBPIR_CONST_BOOL, ins.type_id)?
+                            ins.opcode = CBPIR_OP_CONST
+                            ins.flags = 0
+                            ins.op0 = cid
+                            ins.op1 = 0
+                            ins.op2 = 0
+                            let mut iref = pool.insts
+                            let _ = iref.set(pstart + i, ins)
+                        }
+                    } else if ins.type_id == l_ins.type_id {
+                        let mut can_fold = false
+                        let mut folded_u: u64 = 0
+                        if op == CBPIR_OP_BIT_AND {
+                            can_fold = true; folded_u = lu & ru
+                        } else if op == CBPIR_OP_BIT_OR {
+                            can_fold = true; folded_u = lu | ru
+                        } else if op == CBPIR_OP_BIT_XOR {
+                            can_fold = true; folded_u = lu ^ ru
+                        } else if !is_uns {
+                            // Only fold non-overflowing signed ops so checked traps behave identically!
+                            if op == CBPIR_OP_ADD {
+                                let (ok, v) = pre_signed_add_no_overflow(ls, rs)
+                                if ok { can_fold = true; folded_u = builtin.bitcast[u64](v) }
+                            } else if op == CBPIR_OP_SUB {
+                                let (ok, v) = pre_signed_sub_no_overflow(ls, rs)
+                                if ok { can_fold = true; folded_u = builtin.bitcast[u64](v) }
+                            } else if op == CBPIR_OP_MUL {
+                                let (ok, v) = pre_signed_mul_no_overflow(ls, rs)
+                                if ok { can_fold = true; folded_u = builtin.bitcast[u64](v) }
+                            }
+                        } else {
+                            // Unsigned checked overflow: fold only when non-overflowing!
+                            if op == CBPIR_OP_ADD && lu <= 18446744073709551615 - ru {
+                                can_fold = true; folded_u = lu + ru
+                            } else if op == CBPIR_OP_SUB && lu >= ru {
+                                can_fold = true; folded_u = lu - ru
+                            } else if op == CBPIR_OP_MUL && (lu == 0 || ru <= 18446744073709551615 / lu) {
+                                can_fold = true; folded_u = lu * ru
+                            }
+                        }
+                        if can_fold {
+                            let cid = pool.intern_const_scalar(folded_u, CBPIR_CONST_INT, ins.type_id)?
+                            ins.opcode = CBPIR_OP_CONST
+                            ins.flags = 0
+                            ins.op0 = cid
+                            ins.op1 = 0
+                            ins.op2 = 0
+                            let mut iref = pool.insts
+                            let _ = iref.set(pstart + i, ins)
+                        }
+                    }
+                } else if pre_is_word64_int_type(pool, ins.type_id) &&
+                          l_ins.type_id == ins.type_id && r_ins.type_id == ins.type_id &&
+                          (l_is_const || r_is_const) {
+                    let cid = if r_is_const { r_ins.op0 } else { l_ins.op0 }
+                    let bits = pool.consts.index_get(pre_i64(cid)).bits_or_off
+                    let zero_identity = op == CBPIR_OP_ADD || op == CBPIR_OP_BIT_OR ||
+                                        op == CBPIR_OP_BIT_XOR || (r_is_const && op == CBPIR_OP_SUB)
+                    if (bits == 0 && zero_identity) || (bits == 1 && op == CBPIR_OP_MUL) {
+                        ins.opcode = CBPIR_OP_COPY
+                        ins.flags = 0
+                        if l_is_const { ins.op0 = ins.op1 }
+                        ins.op1 = 0
+                        ins.op2 = 0
+                        let mut iref = pool.insts
+                        let _ = iref.set(pstart + i, ins)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    let is_cold_err_builder = pod.blocks_len == 1 && saw_fmt_or_concat && ends_in_err_wrap
+    return Ok((has_self_recursion, calls_trap_uncond || is_cold_err_builder))
+}
+
+pub fn cbpir_preopt_pool(pool: CbpirInternPool) -> Result[void, String] {
+    let fn_count = pool.funcs.len()
+    if fn_count == 0 { return Ok(void) }
+
+    // Pass 1: Count monomorphization fan-out per generic template stem.
+    let fanout_map = DomainMap[String, i64].with_capacity(32)
+    defer fanout_map.drop()
+    let mut fi: i64 = 0
+    while fi < fn_count {
+        let fd = pool.funcs.index_get(fi)
+        if fd.pod_index != CBPIR_NONE && (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 {
+            let nm = pool.sym_str(fd.name_sym)
+            let stem = pre_mono_template_stem(nm)
+            if byte_len(stem) > 0 {
+                let prev = fanout_map.get(stem) ?? 0
+                let _ = fanout_map.insert(stem, prev + 1)
+            }
+        }
+        fi += 1
+    }
+
+    // Pass 2: Pre-fold pods and apply blind-inlining budget governance flags.
+    let explicit_mask: u32 = CBPIR_FN_HOT | CBPIR_FN_COLD | CBPIR_FN_ALWAYSINLINE |
+                             CBPIR_FN_NOINLINE | CBPIR_FN_INLINEHINT | CBPIR_FN_NO_SANITIZE |
+                             CBPIR_FN_RUNTIME | CBPIR_FN_TLS_CELL | CBPIR_FN_SL_ENTRY
+    fi = 0
+    while fi < fn_count {
+        let mut fd = pool.funcs.index_get(fi)
+        if fd.pod_index != CBPIR_NONE && pre_i64(fd.pod_index) < pool.pods.len() &&
+           (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 {
+            let pod = pool.pods.index_get(pre_i64(fd.pod_index))
+            let (is_recursive, is_cold_slow) = pre_fold_pod(pool, pod)?
+            let nm = pool.sym_str(fd.name_sym)
+            let is_main = nm == "main" || fd.export_sym != CBPIR_NONE
+            if !is_main && (fd.flags & explicit_mask) == 0 {
+                if is_cold_slow {
+                    fd.flags = fd.flags | CBPIR_FN_COLD | CBPIR_FN_NOINLINE
+                } else {
+                    let stem = pre_mono_template_stem(nm)
+                    let fanout = if byte_len(stem) > 0 { fanout_map.get(stem) ?? 0 } else { 0 }
+                    if fanout >= 12 && pod.insts_len > 40 {
+                        fd.flags = fd.flags | CBPIR_FN_OPTSIZE
+                    } else if !is_recursive && pod.blocks_len == 1 && pod.insts_len <= 8 &&
+                              (fd.flags & (CBPIR_FN_MAY_SUSPEND | CBPIR_FN_HAS_DEFER)) == 0 {
+                        fd.flags = fd.flags | CBPIR_FN_INLINEHINT
+                    }
+                }
+                let mut fref = pool.funcs
+                let _ = fref.set(fi, fd)
+            }
+        }
+        fi += 1
+    }
+    return Ok(void)
+}
