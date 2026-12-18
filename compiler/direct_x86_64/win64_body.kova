@@ -1,0 +1,390 @@
+//! Structured CBPIR lowering for Windows AMD64.
+package stage1.direct_x86_64.win64_body
+
+import stage1.direct_common.direct_cbpir.{
+    CbpirCursor, TaggedArg, direct_shard_contains,
+}
+import stage1.direct_common.direct_obj.{
+    ObjUnit,
+}
+import stage1.direct_common.direct_types.{
+    DirectAbi, DirectError, DirectLowerOptions, align_up, i64_to_u32,
+    str_starts_with_ascii, u32_to_i64,
+}
+import stage1.direct_x86_64.x64_abi.{
+    X64ArgLoc, X64CallPlan, X64ProloguePlan, X64RetLoc, x64_assign_call_plan,
+    x64_assign_func_plan, x64_emit_epilogue, x64_emit_prologue, x64_finalize_unwind,
+}
+import stage1.direct_x86_64.x64_isa.{
+    X64CodeBuf, X64Reg, reg_r10, reg_r11, reg_rax,
+    reg_rbp, reg_rcx, reg_rdx, reg_rsp,
+}
+import stage1.pir.cbpir_format.{
+    CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
+    CBPIR_FN_IMPORTED, CBPIR_FN_TLS_CELL, CBPIR_IF_AUX_A, CBPIR_NONE, CBPIR_OP_BLOCK,
+    CBPIR_OP_BRANCH_HINT, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CONST, CBPIR_OP_COPY,
+    CBPIR_OP_EXPR_STMT, CBPIR_OP_LET, CBPIR_OP_NOP, CBPIR_OP_PARAM, CBPIR_OP_RETURN,
+    CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_XTAG_VALUE, CbpirFuncDecl, CbpirInst,
+    CbpirPod,
+}
+import stage1.storage.vec.{
+    DomainVec,
+}
+import std.fmt.{fmt_i64}
+
+// Each instruction has a stable, aligned home. Evaluate arguments into their
+// homes before assigning registers so nested calls cannot overwrite them.
+struct Slot {
+    off: i64,
+    tid: u32,
+    size: i64,
+    signed: bool,
+}
+
+struct Binding {
+    name: u32,
+    slot: Slot,
+}
+
+struct Body {
+    cur: CbpirCursor,
+    unit: ObjUnit,
+    code: X64CodeBuf,
+    pod: CbpirPod,
+    homes: DomainVec[Slot],
+    values: DomainVec[u32],
+    locals: DomainVec[Binding],
+    exit_label: u32,
+    ret: X64CallPlan,
+    hidden: i64,
+}
+
+fn home(cur: CbpirCursor, tid: u32, off: i64) -> Result[Slot, DirectError] {
+    let l = cur.type_layout_for_abi(tid, DirectAbi.Win64)?
+    return Ok(Slot { off: off, tid: tid, size: l.size, signed: l.is_signed })
+}
+
+fn copy_bytes(c: X64CodeBuf, dst: X64Reg, to: i64, src: X64Reg, from: i64, size: i64) {
+    let mut i: i64 = 0
+    while i < size {
+        let left = size - i
+        let n = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+        c.load_mem(reg_r11(), src, from + i, n, false)
+        c.store_mem(reg_r11(), dst, to + i, n)
+        i += n
+    }
+}
+
+fn load(c: X64CodeBuf, dst: X64Reg, v: Slot) {
+    c.load_mem(dst, reg_rsp(), v.off, v.size, v.signed)
+}
+
+fn transfer(c: X64CodeBuf, loc: X64ArgLoc, v: Slot, incoming: bool, cstr: bool) -> Result[void, DirectError] {
+    let sp = reg_rsp()
+    match loc {
+        X64ArgLoc.Gpr(r) => {
+            if incoming { c.store_mem(r, sp, v.off, v.size) } else { load(c, r, v) }
+        },
+        X64ArgLoc.Xmm(r) => {
+            if incoming { c.movsd_store(r, sp, v.off) }
+            else { c.movsd_load(r, sp, v.off) }
+        },
+        X64ArgLoc.IndirectReg(r) => {
+            if incoming { copy_bytes(c, sp, v.off, r, 0, v.size) }
+            else if cstr { c.load_mem(r, sp, v.off, 8, false) }
+            else { c.lea_mem(r, sp, v.off) }
+        },
+        X64ArgLoc.IndirectStack(off) => {
+            if incoming {
+                c.load_mem(reg_r10(), reg_rbp(), 16 + off, 8, false)
+                copy_bytes(c, sp, v.off, reg_r10(), 0, v.size)
+            } else {
+                if cstr { c.load_mem(reg_r10(), sp, v.off, 8, false) }
+                else { c.lea_mem(reg_r10(), sp, v.off) }
+                c.store_mem(reg_r10(), sp, off, 8)
+            }
+        },
+        X64ArgLoc.StackByVal(off, _, _) => {
+            if incoming { copy_bytes(c, sp, v.off, reg_rbp(), 16 + off, v.size) }
+            else { copy_bytes(c, sp, off, sp, v.off, v.size) }
+        },
+        X64ArgLoc.Void => {},
+        _ => { return Err(DirectError.Fallback("unexpected Win64 argument class")) },
+    }
+    return Ok(void)
+}
+
+fn link_name(cur: CbpirCursor, f: CbpirFuncDecl) -> Result[String, DirectError] {
+    let link = cur.sym_str(f.link_sym)?
+    if link == "" { return cur.sym_str(f.name_sym) }
+    return Ok(link)
+}
+
+fn supported(f: CbpirFuncDecl) -> Result[void, DirectError] {
+    if (f.flags & (CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT | CBPIR_FN_BORROW_MUT_SELF | CBPIR_FN_TLS_CELL)) != 0 {
+        return Err(DirectError.Fallback("special function ABI"))
+    }
+    return Ok(void)
+}
+
+fn emit_call(b: Body, ins: CbpirInst, dst: Slot) -> Result[void, DirectError] {
+    let c = b.code
+    let cur = b.cur
+    let mut external = (ins.flags & CBPIR_IF_AUX_A) != 0
+    let mut name = ""
+    if external {
+        name = cur.sym_str(ins.op2)?
+        if name == "println" || name == "print_str" || name == "print_i64" || name == "print_bool" ||
+            name == "print_f64" || name == "trap" || name == "assert_eq" { name = "keel_" + name }
+    } else {
+        let f = cur.func_row(u32_to_i64(ins.op2))?
+        supported(f)?
+        external = (f.flags & CBPIR_FN_EXTERN) != 0
+        name = link_name(cur, f)?
+    }
+    if str_starts_with_ascii(name, "$") || str_starts_with_ascii(name, "llvm.") ||
+        (external && cur.is_text(dst.tid)) { return Err(DirectError.Fallback("special call " + name)) }
+    let args = DomainVec[Slot].new()
+    defer args.drop()
+    let tids = DomainVec[u32].new()
+    defer tids.drop()
+    for i in 0..u32_to_i64(ins.op1) {
+        let v = value(b, cur.extra_at(u32_to_i64(ins.op0) + i)?)?
+        args.push(v)
+        tids.push(v.tid)
+    }
+    let plan = x64_assign_call_plan(cur, DirectAbi.Win64, tids, dst.tid, false)?
+    defer plan.destroy()
+    if external {
+        for i in 0..args.len() {
+            let v = args.index_get(i)
+            if cur.is_text(v.tid) {
+                c.lea_mem(reg_rcx(), reg_rsp(), v.off)
+                c.lea_mem(reg_rdx(), reg_rsp(), v.off + 24)
+                c.call_sym(b.unit.intern_sym("keel_str_value_cstr"))
+                c.store_mem(reg_rax(), reg_rsp(), v.off, 8)
+            }
+        }
+    }
+    if plan.has_sret { c.lea_mem(reg_rcx(), reg_rsp(), dst.off) }
+    for i in 0..args.len() {
+        let v = args.index_get(i)
+        transfer(c, plan.param_locs.index_get(i), v, false, external && cur.is_text(v.tid))?
+    }
+    c.call_sym(b.unit.intern_sym(name))
+    match plan.ret_loc {
+        X64RetLoc.Gpr(r) => { c.store_mem(r, reg_rsp(), dst.off, dst.size) },
+        X64RetLoc.Xmm(r) => { c.movsd_store(r, reg_rsp(), dst.off) },
+        X64RetLoc.Void => {},
+        X64RetLoc.Sret(_) => {},
+        _ => { return Err(DirectError.Fallback("Win64 call result")) },
+    }
+    return Ok(void)
+}
+
+fn value(b: Body, id: u32) -> Result[Slot, DirectError] {
+    if id == CBPIR_NONE { return home(b.cur, id, 0) }
+    let i = u32_to_i64(id)
+    if i < b.values.len() && b.values.index_get(i) != CBPIR_NONE {
+        return instruction(b, u32_to_i64(b.values.index_get(i)))
+    }
+    return instruction(b, i)
+}
+
+fn block(b: Body, id: u32) -> Result[Slot, DirectError] {
+    if id == CBPIR_NONE { return home(b.cur, id, 0) }
+    if id >= b.pod.blocks_len { return Err(DirectError.InvalidCbpir("block out of bounds")) }
+    let row = b.cur.block_row(u32_to_i64(b.pod.blocks_start) + u32_to_i64(id))?
+    let depth = b.locals.len()
+    for i in 0..u32_to_i64(row.insts_len) {
+        let idx = b.cur.extra_at(u32_to_i64(row.insts_start) + i)?
+        let _ = instruction(b, u32_to_i64(idx))?
+    }
+    let tail = value(b, row.tail_inst)?
+    while b.locals.len() > depth { let _ = b.locals.pop() }
+    return Ok(tail)
+}
+
+fn instruction(b: Body, idx: i64) -> Result[Slot, DirectError] {
+    if idx >= b.homes.len() { return Err(DirectError.InvalidCbpir("instruction out of bounds")) }
+    let cur = b.cur
+    let c = b.code
+    let sp = reg_rsp()
+    let a = reg_rax()
+    let ins = cur.inst_row(u32_to_i64(b.pod.insts_start) + idx)?
+    let op = ins.opcode
+    let dst = b.homes.index_get(idx)
+    if op == CBPIR_OP_NOP || op == CBPIR_OP_VOID_VAL || op == CBPIR_OP_BLOCK { return Ok(dst) }
+    if op == CBPIR_OP_CONST {
+        let k = cur.const_row(ins.op0)?
+        if cur.is_text(dst.tid) || (cur.is_ptr_like(dst.tid) && k.len_or_hi > 0) {
+            let text = cur.slice_str(builtin.bitcast[i64](k.bits_or_off), u32_to_i64(k.len_or_hi))?
+            c.lea_rip_sym(a, b.unit.intern_cstr(text)?, 0)
+            c.store_mem(a, sp, dst.off, 8)
+            if cur.is_text(dst.tid) {
+                c.mov_ri64(a, 0)
+                c.store_mem(a, sp, dst.off + 8, 8)
+                c.mov_ri64(a, builtin.bitcast[u64](text.len()) | (0x40 << 56))
+                c.store_mem(a, sp, dst.off + 16, 8)
+            }
+        } else {
+            if dst.size > 8 { return Err(DirectError.Fallback("wide constant")) }
+            c.mov_ri64(a, k.bits_or_off)
+            c.store_mem(a, sp, dst.off, dst.size)
+        }
+    } else if op == CBPIR_OP_LET {
+        let v = value(b, ins.op1)?
+        b.locals.push(Binding { name: ins.op0, slot: v })
+    } else if op == CBPIR_OP_VAR || op == CBPIR_OP_PARAM {
+        let mut i = b.locals.len() - 1
+        if op == CBPIR_OP_PARAM { i = u32_to_i64(ins.op0) }
+        while i >= 0 && i < b.locals.len() {
+            let local = b.locals.index_get(i)
+            if op == CBPIR_OP_PARAM || local.name == ins.op0 {
+                if local.slot.size != dst.size { return Err(DirectError.Fallback("variable size")) }
+                copy_bytes(c, sp, dst.off, sp, local.slot.off, dst.size)
+                return Ok(dst)
+            }
+            i -= 1
+        }
+        return Err(DirectError.Fallback("unknown variable"))
+    } else if op == CBPIR_OP_COPY || op == CBPIR_OP_BRANCH_HINT {
+        return value(b, ins.op0)
+    } else if op == CBPIR_OP_EXPR_STMT {
+        let args = DomainVec[TaggedArg].new()
+        defer args.drop()
+        cur.parse_tagged_args(ins.op0, ins.op1, args)?
+        for i in 0..args.len() {
+            let arg = args.index_get(i)
+            if arg.tag == CBPIR_XTAG_VALUE { let _ = value(b, arg.payload)? }
+        }
+    } else if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED {
+        emit_call(b, ins, dst)?
+    } else if op == CBPIR_OP_RETURN {
+        let v = value(b, ins.op0)?
+        match b.ret.ret_loc {
+            X64RetLoc.Gpr(r) => { load(c, r, v) },
+            X64RetLoc.Xmm(r) => { c.movsd_load(r, sp, v.off) },
+            X64RetLoc.Sret(_) => {
+                c.load_mem(a, sp, b.hidden, 8, false)
+                copy_bytes(c, a, 0, sp, v.off, v.size)
+            },
+            X64RetLoc.Void => {},
+            _ => { return Err(DirectError.Fallback("Win64 return")) },
+        }
+        c.jmp_label(b.exit_label)
+    } else {
+        return Err(DirectError.Fallback("Win64 opcode " + fmt_i64(builtin.to[i64](op))))
+    }
+    return Ok(dst)
+}
+
+fn finish(unit: ObjUnit, c: X64CodeBuf, plan: X64ProloguePlan, name: String) -> Result[void, DirectError] {
+    x64_emit_epilogue(c, plan)
+    c.patch_branches()?
+    unit.text.append_bytes(c.buf) catch { return Err(DirectError.Encode("oom x64 text")) }
+    for i in 0..c.relocs.len() { unit.text_relocs.push(c.relocs.index_get(i)) }
+    let _ = unit.define_func(name, true, c.base_offset, c.pos())
+    unit.add_unwind_info(x64_finalize_unwind(plan, unit.text.len()), plan.unwind_ops)
+    return Ok(void)
+}
+
+fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod) -> Result[void, DirectError] {
+    supported(f)?
+    let name = link_name(cur, f)?
+    let ret = x64_assign_func_plan(cur, DirectAbi.Win64, f)?
+    defer ret.destroy()
+    let mut c = X64CodeBuf.with_capacity(256)?
+    defer c.destroy()
+    c.base_offset = unit.text.len()
+    let locals = DomainVec[Binding].new()
+    defer locals.drop()
+    let homes = DomainVec[Slot].new()
+    defer homes.drop()
+    let mut values = DomainVec[u32].new()
+    defer values.drop()
+    let n = u32_to_i64(pod.insts_len)
+    let mut outgoing: i64 = 32
+    for i in 0..n {
+        let ins = cur.inst_row(u32_to_i64(pod.insts_start) + i)?
+        if ins.opcode == CBPIR_OP_CALL || ins.opcode == CBPIR_OP_CALL_RESOLVED {
+            let bytes = (1 + u32_to_i64(ins.op1)) * 8
+            if bytes > outgoing { outgoing = bytes }
+        }
+        values.push(CBPIR_NONE)
+    }
+    let hidden = align_up(outgoing, 16)
+    let mut off = hidden + (if ret.has_sret { 16 } else { 0 })
+    for i in 0..u32_to_i64(f.params_len) {
+        let field = cur.field_row(u32_to_i64(f.params_start) + i)?
+        if (field.flags & CBPIR_FIELDF_SCOPED_MUT) != 0 { return Err(DirectError.Fallback("mutable parameter")) }
+        let v = home(cur, field.type_id, off)?
+        locals.push(Binding { name: field.name_sym, slot: v })
+        off += align_up(v.size, 16)
+    }
+    for i in 0..n {
+        let ins = cur.inst_row(u32_to_i64(pod.insts_start) + i)?
+        if ins.result_id != CBPIR_NONE {
+            let id = u32_to_i64(ins.result_id)
+            if id > n + 1 { return Err(DirectError.Fallback("sparse result ids")) }
+            while values.len() <= id { values.push(CBPIR_NONE) }
+            values.index_set(id, i64_to_u32(i))
+        }
+        let v = home(cur, ins.type_id, off)?
+        homes.push(v)
+        off += if cur.is_text(v.tid) { 48 } else { align_up(v.size, 16) }
+    }
+    if off > 2147483647 { return Err(DirectError.Fallback("Win64 frame too large")) }
+    let plan = x64_emit_prologue(c, DirectAbi.Win64, unit.intern_sym(name), off - 32, 0, 0, unit.intern_sym("__chkstk"))?
+    defer plan.destroy()
+    if ret.has_sret { c.store_mem(reg_rcx(), reg_rsp(), hidden, 8) }
+    for i in 0..locals.len() {
+        transfer(c, ret.param_locs.index_get(i), locals.index_get(i).slot, true, false)?
+    }
+    let b = Body { cur: cur, unit: unit, code: c, pod: pod, homes: homes, values: values,
+        locals: locals, exit_label: c.new_label(), ret: ret, hidden: hidden }
+    let _ = block(b, pod.entry_block)?
+    c.bind_label(b.exit_label)
+    finish(unit, c, plan, name)?
+    if f.export_sym != CBPIR_NONE {
+        let alias = cur.sym_str(f.export_sym)?
+        if alias != name { let _ = unit.define_func(alias, true, c.base_offset, c.pos()) }
+    }
+    return Ok(void)
+}
+
+pub fn win64_lower(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOptions) -> Result[void, DirectError] {
+    if cur.global_count != 0 { return Err(DirectError.Fallback("Win64 globals")) }
+    for i in 0..cur.pod_count {
+        let pod = cur.pod_row(i)?
+        let id = u32_to_i64(pod.fn_id)
+        if !direct_shard_contains(opts.shard_fns, id) { continue }
+        let f = cur.func_row(id)?
+        if (f.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) != 0 { continue }
+        function(cur, unit, f, pod) catch err {
+            if let DirectError.Fallback(reason) = err {
+                return Err(DirectError.Fallback(reason + " in " + (cur.sym_str(f.name_sym)?)))
+            }
+            return Err(err)
+        }
+    }
+    if opts.emit_entry && cur.entry_fn_id != CBPIR_NONE {
+        let f = cur.func_row(u32_to_i64(cur.entry_fn_id))?
+        let entry = link_name(cur, f)?
+        if entry == "main" { return Ok(void) }
+        let mut c = X64CodeBuf.with_capacity(96)?
+        defer c.destroy()
+        c.base_offset = unit.text.len()
+        let plan = x64_emit_prologue(c, DirectAbi.Win64, unit.intern_sym("main"), 16, 0, 0, unit.intern_sym("__chkstk"))?
+        defer plan.destroy()
+        c.call_sym(unit.intern_sym("keel_rt_set_args"))
+        c.call_sym(unit.intern_sym("keel_rt_domain_boot"))
+        c.call_sym(unit.intern_sym(entry))
+        c.store_mem(reg_rax(), reg_rsp(), 32, 4)
+        c.call_sym(unit.intern_sym("keel_rt_domain_shutdown"))
+        if cur.is_void(f.ret_type) { c.mov_ri64(reg_rax(), 0) }
+        else { c.load_mem(reg_rax(), reg_rsp(), 32, 4, false) }
+        finish(unit, c, plan, "main")?
+    }
+    return Ok(void)
+}
