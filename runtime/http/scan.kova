@@ -23,6 +23,8 @@ pub const SOCKET_INTERRUPTED: i64 = -3
 // Pending transport results use the non-parking TLS read ABI values.
 const READ_PENDING: i64 = -8
 const WRITE_PENDING: i64 = -9
+const SCAN_NEXT_HEADER: i32 = 1
+const SCAN_NEXT_CLOSE_DELIMITED: i32 = 2
 const EXCHANGE_NS: u64 = 15000000000
 const RATE_GRACE_NS: u64 = 200000000
 const MIN_READ_BYTES_PER_SEC: u64 = 4096
@@ -218,14 +220,32 @@ pub fn scan_next(handle: i64, header: i32, limit: i64) -> i64 {
     let state = http_read[Wire](wire)
     if state.fd < 0 { return HTTP_IO_FAILED as i64 }
     if state.error != 0 { return state.error as i64 }
-    let deadline = frame_deadline(state, if header != 0 { state.scan_deadline } else { 0 })
-    let count = if limit <= 0 { HTTP_TOO_LARGE as i64 }
-                else { fill_wire(wire, builtin.lossy_to[usize](limit), deadline, false) }
+    if limit <= 0 { return frame_error(wire, HTTP_TOO_LARGE) as i64 }
+    let is_header = (header & SCAN_NEXT_HEADER) != 0
+    let allow_eof = (header & SCAN_NEXT_CLOSE_DELIMITED) != 0
+    let max_bytes = builtin.lossy_to[usize](limit)
+    if allow_eof && state.end - state.start > max_bytes {
+        return frame_error(wire, HTTP_TOO_LARGE) as i64
+    }
+    let deadline = frame_deadline(state, if is_header { state.scan_deadline } else { 0 })
+    let fill_limit = if allow_eof { max_bytes.saturating_add(1) } else { max_bytes }
+    let count = fill_wire(wire, fill_limit, deadline, false)
+    if count == 0 && allow_eof {
+        let current = http_read[Wire](wire)
+        if current.start == current.end {
+            http_write[Wire](wire, wire_clear_buffer(current))
+        }
+        return 0
+    }
     if count <= 0 {
         return frame_error(wire, if count == 0 { HTTP_INCOMPLETE } else { builtin.lossy_to[i32](count) }) as i64
     }
     let updated = http_read[Wire](wire)
-    return builtin.lossy_to[i64](updated.end - updated.start)
+    let used = updated.end - updated.start
+    if allow_eof && used > max_bytes {
+        return frame_error(wire, HTTP_TOO_LARGE) as i64
+    }
+    return builtin.lossy_to[i64](used)
 }
 
 // Non-blocking HTTP wait-readable step hooks.
@@ -330,19 +350,37 @@ pub fn http_step_scan_next(handle: i64, header: i32, limit: i64,
     if state.fd < 0 { return HTTP_IO_FAILED as i64 }
     if state.error != 0 { return state.error as i64 }
     if limit <= 0 { return frame_error(wire, HTTP_TOO_LARGE) as i64 }
-    let deadline = frame_deadline(state, if header != 0 { state.scan_deadline } else { 0 })
-    let count = fill_wire(wire, builtin.lossy_to[usize](limit), deadline, true)
+    let is_header = (header & SCAN_NEXT_HEADER) != 0
+    let allow_eof = (header & SCAN_NEXT_CLOSE_DELIMITED) != 0
+    let max_bytes = builtin.lossy_to[usize](limit)
+    if allow_eof && state.end - state.start > max_bytes {
+        return frame_error(wire, HTTP_TOO_LARGE) as i64
+    }
+    let deadline = frame_deadline(state, if is_header { state.scan_deadline } else { 0 })
+    let fill_limit = if allow_eof { max_bytes.saturating_add(1) } else { max_bytes }
+    let count = fill_wire(wire, fill_limit, deadline, true)
     if count == READ_PENDING || count == WRITE_PENDING {
         if out_fd != 0 { http_write[i64](out_fd, state.fd) }
         if out_events != 0 { http_write[u32](out_events, if count == WRITE_PENDING { WRITE_READY } else { READ_READY }) }
         if out_deadline != 0 { http_write[u64](out_deadline, deadline) }
         return count
     }
+    if count == 0 && allow_eof {
+        let current = http_read[Wire](wire)
+        if current.start == current.end {
+            http_write[Wire](wire, wire_clear_buffer(current))
+        }
+        return 0
+    }
     if count <= 0 {
         return frame_error(wire, if count == 0 { HTTP_INCOMPLETE } else { builtin.lossy_to[i32](count) }) as i64
     }
     let updated = http_read[Wire](wire)
-    return builtin.lossy_to[i64](updated.end - updated.start)
+    let used = updated.end - updated.start
+    if allow_eof && used > max_bytes {
+        return frame_error(wire, HTTP_TOO_LARGE) as i64
+    }
+    return builtin.lossy_to[i64](used)
 }
 
 pub fn scan_data(handle: i64) -> i64 {
