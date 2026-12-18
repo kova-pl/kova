@@ -66,13 +66,21 @@ class SyntaxPruneAndAnnotationsTests(unittest.TestCase):
 
     def test_public_annotation_inventory_and_external_boundary(self):
         registry = (ROOT / "compiler/annotations.kova").read_text(encoding="utf-8")
-        inventory = re.search(
-            r"const PUBLIC_ANNOTATIONS: \[(\d+)\]String = \[(.*?)\]",
+        kernel_inventory = re.search(
+            r"const KERNEL_ANNOTATIONS: \[(\d+)\]String = \[(.*?)\]",
             registry, re.S,
         )
-        self.assertIsNotNone(inventory)
-        names = re.findall(r'"(\w+)"', inventory[2])
-        self.assertEqual(len(names), int(inventory[1]))
+        lib_inventory = re.search(
+            r"const LIBRARY_DERIVE_ANNOTATIONS: \[(\d+)\]String = \[(.*?)\]",
+            registry, re.S,
+        )
+        self.assertIsNotNone(kernel_inventory)
+        self.assertIsNotNone(lib_inventory)
+        kernel_names = re.findall(r'"(\w+)"', kernel_inventory[2])
+        lib_names = re.findall(r'"(\w+)"', lib_inventory[2])
+        self.assertEqual(len(kernel_names), int(kernel_inventory[1]))
+        self.assertEqual(len(lib_names), int(lib_inventory[1]))
+        names = kernel_names + lib_names
         self.assertEqual(len(names), len(PUBLIC))
         self.assertEqual(set(names), PUBLIC)
 

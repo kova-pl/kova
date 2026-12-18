@@ -9,13 +9,35 @@ import scalar_literals
 import annotation_effects
 import annotation_schema
 
-// Closed inventory for application source. Target metadata also describes
-// annotations used by the bundled implementation and the compiler itself.
-const PUBLIC_ANNOTATIONS: [26]String = [
-    "allow", "annotation", "callback_send", "callback_sync", "cfg", "deny", "deprecated", "derive", "effects_of", "error", "expect", "export",
-    "from", "hot", "io", "json", "must_use", "no_alloc", "no_suspend", "pure",
-    "repr", "scoped", "sql", "test", "thread_bound", "unique",
+// Kernel annotations carry fixed compiler semantics (layout, effects, lints,
+// ABI, ownership, comptime schemas). User and library `@annotation(...)`
+// schemas are resolved dynamically without appearing in either table below.
+const KERNEL_ANNOTATIONS: [22]String = [
+    "allow", "annotation", "callback_send", "callback_sync", "cfg", "deny",
+    "deprecated", "derive", "effects_of", "expect", "export", "hot", "io",
+    "must_use", "no_alloc", "no_suspend", "pure", "repr", "scoped", "test",
+    "thread_bound", "unique",
 ]
+
+// Legacy derive-helper annotations retained for compatibility with built-in
+// Json/SqlRow/Error derives until migrated to library `@annotation` schemas.
+const LIBRARY_DERIVE_ANNOTATIONS: [4]String = [
+    "error", "from", "json", "sql",
+]
+
+fn is_kernel_annotation(name: String) -> bool {
+    for kernel_name in KERNEL_ANNOTATIONS {
+        if name == kernel_name { return true }
+    }
+    return false
+}
+
+fn is_library_derive_annotation(name: String) -> bool {
+    for lib_name in LIBRARY_DERIVE_ANNOTATIONS {
+        if name == lib_name { return true }
+    }
+    return false
+}
 
 fn runtime_primitive_package(pkg: String) -> bool {
     return pkg == "runtime" || pkg == "std.internal" ||
@@ -24,9 +46,7 @@ fn runtime_primitive_package(pkg: String) -> bool {
 
 fn internal_annotation(name: String) -> bool {
     if annotation_targets(name) == "" && !discovery_annotation(name) { return false }
-    for public_name in PUBLIC_ANNOTATIONS {
-        if name == public_name { return false }
-    }
+    if is_kernel_annotation(name) || is_library_derive_annotation(name) { return false }
     return true
 }
 
@@ -65,6 +85,75 @@ fn annotation_named(decl_scope: DeclScope, subject: i64, name: String) -> i64 {
     return entry
 }
 
+fn lang_annotation_name(input_scope: InputScope, decl_scope: DeclScope, subject: i64) -> String {
+    if subject < 0 { return "" }
+    let entry = annotation_named(decl_scope, subject, "lang")
+    if entry == 0 { return "" }
+    let args = annotation_arguments(token_buffer_of(input_scope), entry)
+    if ivec_len(args) != 1 { return "" }
+    let arg = ivec_get(args, 0)
+    if ivec_get(arg, 0) >= 0 || !annotation_string_argument(token_buffer_of(input_scope), arg) { return "" }
+    return token_text(token_buffer_of(input_scope), ivec_get(arg, 1))
+}
+
+fn is_bundled_lang_subject(input_scope: InputScope, pos: i64) -> bool {
+    return pos >= 0 && (bundled_effect_declaration(input_scope, pos) ||
+        runtime_primitive_package(package_name(input_scope, pos)) ||
+        metadata_declaration(token_buffer_of(input_scope), pos))
+}
+
+fn has_lang_item(input_scope: InputScope, decl_scope: DeclScope, ty: i64, lang_name: String) -> bool {
+    if ty < first_aggregate_type() { return false }
+    let entry = aggregate_entry(decl_scope, ty)
+    if entry == 0 { return false }
+    let pos = ivec_get(entry, 0)
+    if pos <= 0 || !is_bundled_lang_subject(input_scope, pos) { return false }
+    return str_eq(lang_annotation_name(input_scope, decl_scope, pos - 1), lang_name)
+}
+
+fn fn_has_lang_item(input_scope: InputScope, decl_scope: DeclScope, id: i64, lang_name: String) -> bool {
+    if id < 0 { return false }
+    let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+    if pos < 0 || !is_bundled_lang_subject(input_scope, pos) { return false }
+    let subject = function_subject(input_scope, pos)
+    return str_eq(lang_annotation_name(input_scope, decl_scope, subject), lang_name)
+}
+
+fn find_lang_fn(input_scope: InputScope, decl_scope: DeclScope, lang_name: String) -> i64 {
+    let table = decl_table_of(decl_scope)
+    let count = svec_len(table.fn_names)
+    let mut id = 0
+    while id < count {
+        if fn_has_lang_item(input_scope, decl_scope, id, lang_name) { return id }
+        id += 1
+    }
+    return -1
+}
+
+fn is_lang_vec(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> bool {
+    return has_lang_item(input_scope, decl_scope, ty, "vec") ||
+        declaration_in_package(input_scope, decl_scope, ty, "std.collections", "Vec")
+}
+
+fn is_lang_bytes(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> bool {
+    return has_lang_item(input_scope, decl_scope, ty, "bytes") ||
+        declaration_in_package(input_scope, decl_scope, ty, "std.bytes", "Bytes")
+}
+
+fn is_lang_task_local(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> bool {
+    return has_lang_item(input_scope, decl_scope, ty, "task_local") ||
+        declaration_in_package(input_scope, decl_scope, ty, "std.task", "Local")
+}
+
+fn has_trusted_sync_marker(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> bool {
+    if aggregate_kind(decl_scope, ty) != AGG_STRUCT { return false }
+    let entry = aggregate_entry(decl_scope, ty)
+    if entry == 0 { return false }
+    let pos = ivec_get(entry, 0)
+    return pos > 0 && bundled_effect_declaration(input_scope, pos) &&
+        annotation_named(decl_scope, pos - 1, "trusted_sync") != 0
+}
+
 fn has_callback_contract(decl_scope: DeclScope, declaration: i64) -> bool {
     return pair_index_find(annotation_table_of(decl_scope).callback_bounds, declaration, 0) != 0
 }
@@ -78,7 +167,8 @@ fn declaration_target(input_scope: InputScope, frame_scope: FrameScope) -> Strin
 
 fn annotation_targets(name: String) -> String {
     if name == "callback_send" || name == "callback_sync" || name == "scoped" { return "|fn|" }
-    if name == "internal" { return "|fn|struct|enum|trait|type|const|" }
+    if name == "internal" || name == "lang" { return "|fn|struct|enum|trait|type|const|" }
+    if name == "trusted_sync" { return "|struct|" }
     if name == "thread_local" { return "|let|const|" }
     if name == "doc" || name == "no_sanitize" { return "|fn|" }
     if name == "experimental" { return "|package|fn|struct|enum|trait|type|const|" }
@@ -623,7 +713,8 @@ fn parse_annotation_prefix(input_scope: InputScope, decl_scope: DeclScope, frame
         let name: String = annotation_name(entry)
         let targets: String = annotation_targets(name)
         let imported = annotation_import_package(input_scope, name, pos)
-        if !str_eq(targets, "") && (!annotation_has_target(targets, target) || !str_eq(imported, "")) {
+        if !str_eq(targets, "") && (!annotation_has_target(targets, target) ||
+            (!is_kernel_annotation(name) && !str_eq(imported, ""))) {
             if annotation_table_of(decl_scope).annotation_name_pass == 0 {
                 validate_schema_application(input_scope, decl_scope, frame_scope, report_scope, request_scope, records, i, subject, target, imported)
             }
@@ -680,6 +771,23 @@ fn parse_annotation_prefix(input_scope: InputScope, decl_scope: DeclScope, frame
                 report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "`@max_copy_bytes` requires one non-negative decimal integer that fits in i64")
             } else if str_eq(name, "json") {
                 validate_wire_annotation(input_scope, frame_scope, report_scope, request_scope, entry, target)
+            } else if name == "lang" {
+                if !is_bundled_lang_subject(input_scope, subject) {
+                    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0920", "`@lang` is reserved for bundled std and runtime packages")
+                } else {
+                    let args = annotation_arguments(token_buffer_of(input_scope), entry)
+                    if ivec_len(args) != 1 || ivec_get(ivec_get(args, 0), 0) >= 0 ||
+                        !annotation_string_argument(token_buffer_of(input_scope), ivec_get(args, 0)) ||
+                        annotation_blank(token_text(token_buffer_of(input_scope), ivec_get(ivec_get(args, 0), 1))) {
+                        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "`@lang` requires a single non-empty string literal name")
+                    }
+                }
+            } else if name == "trusted_sync" {
+                if !is_bundled_lang_subject(input_scope, subject) {
+                    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0920", "`@trusted_sync` is reserved for bundled std packages")
+                } else if ivec_get(entry, 1) != ivec_get(entry, 2) {
+                    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "`@trusted_sync` takes no arguments")
+                }
             } else if annotation_no_arguments(name) && ivec_get(entry, 1) != ivec_get(entry, 2) {
                 report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", "`@" + name + "` takes no arguments")
             }
@@ -906,5 +1014,5 @@ fn validate_package_annotations(input_scope: InputScope, decl_scope: DeclScope, 
 fn annotation_no_arguments(name: String) -> bool {
     return annotation_flag(name) != 0 || str_eq(name, "hot") || str_eq(name, "cold") ||
         str_eq(name, "must_tail") || str_eq(name, "sensitive") || str_eq(name, "from") ||
-        name == "qualified_imports" || name == "no_sanitize"
+        name == "qualified_imports" || name == "no_sanitize" || name == "trusted_sync"
 }

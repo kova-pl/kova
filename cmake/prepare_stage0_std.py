@@ -18,9 +18,17 @@ def link_source(source, destination):
             shutil.copy2(source, destination)
 
 
+def strip_stage0_lang_annotations(text):
+    # Pre-M26 Stage-0 bootstrap compilers predate `@lang("...")` and
+    # `@trusted_sync`. Strip them only in the Stage-0 staging copy; Stage-1
+    # reads the original standard library with these markers intact.
+    return re.sub(r'(?m)^[ \t]*@(?:lang\("[^"\n]*"\)|trusted_sync)[ \t]*\n', "", text)
+
+
 def strip_visibility_annotations(text):
     # The portable seed predates these visibility annotations. The current
     # compiler reads the original standard library and enforces them there.
+    text = strip_stage0_lang_annotations(text)
     return re.sub(r'(?m)^[ \t]*@(?:doc\(hidden\)|internal|experimental\(reason: "[^"\n]*"\))[ \t]*\n', "", text)
 
 
@@ -305,6 +313,11 @@ def main():
             destination.parent.mkdir(parents=True, exist_ok=True)
             if args.portable_seed:
                 stage_std_source(path, destination)
+            elif path.suffix == ".kova":
+                destination.write_text(
+                    strip_stage0_lang_annotations(path.read_text(encoding="utf-8")),
+                    encoding="utf-8",
+                )
             else:
                 shutil.copy2(path, destination)
     if args.portable_seed:
