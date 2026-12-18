@@ -819,6 +819,7 @@ impl MemLedger {
             ctrl: __ledger_raw_retain_addr(self.ctrl),
             reserved: 0,
             used: 0,
+            last_pressure: PressureLevel.Normal,
             base_quantum: q,
         }
     }
@@ -834,6 +835,7 @@ impl MemLedger {
             ctrl: __ledger_raw_retain_addr(self.ctrl),
             reserved: 0,
             used: 0,
+            last_pressure: PressureLevel.Normal,
             base_quantum: ledger_clamp_quantum(hard, raw_q),
         })
     }
@@ -971,6 +973,7 @@ pub struct LedgerQuota {
     ctrl: i64,
     reserved: i64,
     used: i64,
+    last_pressure: PressureLevel,
     base_quantum: i64,
 }
 
@@ -1002,24 +1005,37 @@ fn quota_refill_slow(
 }
 
 impl LedgerQuota {
-    /// Sub-allocate `bytes` from the local wholesale ticket (zero atomics on fast path).
+    /// Read live pressure across the ledger tree without changing the cached value.
+    @no_alloc
+    @no_suspend
+    pub fn pressure(self) -> PressureLevel {
+        return ledger_tree_pressure(self.ctrl)
+    }
+
+    /// Return the last refill or release snapshot, initially Normal.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn cached_pressure(self) -> PressureLevel {
+        return self.last_pressure
+    }
+
+    /// Local acquisitions (including zero bytes) return cached pressure without atomics.
     @inline(always)
     @no_suspend
     pub fn try_acquire(mut self, bytes: i64) -> Result[PressureLevel, LedgerErr] {
         if bytes < 0 {
             return Err(LedgerErr.InvalidLimit)
         }
-        if bytes == 0 {
-            return Ok(ledger_tree_pressure(self.ctrl))
-        }
         if bytes <= self.reserved - self.used {
             self.used += bytes
-            return Ok(ledger_tree_pressure(self.ctrl))
+            return Ok(self.last_pressure)
         }
         let added = quota_refill_slow(self.ctrl, self.reserved, self.used, self.base_quantum, bytes)?
         self.reserved += added
         self.used += bytes
-        return Ok(ledger_tree_pressure(self.ctrl))
+        self.last_pressure = ledger_tree_pressure(self.ctrl)
+        return Ok(self.last_pressure)
     }
 
     /// Release `bytes` back to the local ticket, automatically returning excess
@@ -1040,6 +1056,7 @@ impl LedgerQuota {
             if give_back > 0 {
                 self.reserved -= give_back
                 __ledger_raw_uncharge(self.ctrl, give_back)
+                self.last_pressure = ledger_tree_pressure(self.ctrl)
             }
         }
     }
@@ -1053,6 +1070,7 @@ impl LedgerQuota {
             self.reserved = self.used
             __ledger_raw_uncharge(self.ctrl, slack)
         }
+        self.last_pressure = ledger_tree_pressure(self.ctrl)
         return slack
     }
 
@@ -1066,6 +1084,7 @@ impl LedgerQuota {
             self.used = 0
             __ledger_raw_uncharge(self.ctrl, total)
         }
+        self.last_pressure = ledger_tree_pressure(self.ctrl)
         return total
     }
 
@@ -1104,6 +1123,7 @@ impl Drop for LedgerQuota {
             ctrl: ctrl,
             reserved: reserved,
             used: used,
+            last_pressure: _pressure,
             base_quantum: _q,
         } = move self
         let slack = reserved - used

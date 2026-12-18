@@ -299,6 +299,29 @@ fn test_cold_sync_reclaim_and_page_pool_eviction() -> Result[void, LedgerErr] {
     return Ok(void)
 }
 
+fn test_quota_cached_pressure() -> Result[void, LedgerErr] {
+    let root = MemLedger.root_with_soft("pressure", kb(256), mb(1))?
+    let child = root.child("worker", mb(1))?
+    let mut quota = child.quota_with_quantum(kb(64))?
+    assert(match quota.cached_pressure() { .Normal => true, _ => false })
+    let _ = quota.try_acquire(1)?
+    let _ = root.try_charge(262144)?
+    assert(match quota.pressure() { .SoftLimitReached => true, _ => false })
+    assert(match quota.try_acquire(0)? { .Normal => true, _ => false })
+    assert(match quota.try_acquire(1)? { .Normal => true, _ => false })
+    assert(match quota.cached_pressure() { .Normal => true, _ => false })
+    assert_eq(child.used_bytes(), 65536)
+
+    assert(match quota.try_acquire(65536)? { .SoftLimitReached => true, _ => false })
+    root.uncharge(262144)
+    assert(match quota.cached_pressure() { .SoftLimitReached => true, _ => false })
+    let _ = quota.flush_unused()
+    assert(match quota.cached_pressure() { .Normal => true, _ => false })
+    let _ = quota.release_all()
+    assert_eq(root.used_bytes(), 0)
+    return Ok(void)
+}
+
 fn test_adaptive_wholesale_quota_and_spill_checkpoint() -> Result[void, LedgerErr] {
     // 16 MiB hard, 12 MiB soft -> base quantum is full 2 MiB (`LEDGER_DEFAULT_QUANTUM_BYTES`).
     let root = MemLedger.root_with_soft("olap.root", mb(12), mb(16))?
@@ -521,6 +544,7 @@ fn main() -> i64 {
     assert(test_hook_drain(false).is_ok())
     assert(test_hook_drain(true).is_ok())
     assert(test_cold_sync_reclaim_and_page_pool_eviction().is_ok())
+    assert(test_quota_cached_pressure().is_ok())
     assert(test_adaptive_wholesale_quota_and_spill_checkpoint().is_ok())
     assert(test_managers_and_task_scope_inheritance().is_ok())
 
