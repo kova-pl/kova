@@ -780,7 +780,7 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         // leaving it set on imported decls, so large-agg ABI eligibility must not
         // gate on CBPIR_FN_MAY_SUSPEND. Stackless entry points must agree with
         // indirect calls, which also pass aggregates over 64 bytes by pointer.
-        if (!is_extern && !compact_res &&
+        if (!uses_c_abi(f) && !compact_res &&
             logical_name != "main" && logical_name != "keel_vthread_entry") {
             large_abi_candidates_.insert(fn);
         }
