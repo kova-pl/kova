@@ -220,7 +220,13 @@ pub fn parallel_map[T: Sync + Copy, U: Send, E: Send](source: []T, options: ParO
     run_chunks(length, options, |start, end, scratch| {
         let chunk = exclusive_chunk[Option[Result[U, E]]](address, start, end)
         for index in start..end {
-            let result = with (mem: scratch) { scratch.evacuate(transform(source[index])) }
+            // Evacuate the active payload before releasing this worker's scratch.
+            let result: Result[U, E] = with (mem: scratch) {
+                match transform(source[index]) {
+                    Ok(move value) => Ok(scratch.evacuate(move value)),
+                    Err(move error) => Err(scratch.evacuate(move error)),
+                }
+            }
             let failed = result.is_err()
             write_element[Option[Result[U, E]]](chunk, index - start, Some(move result))
             if failed { return false }
