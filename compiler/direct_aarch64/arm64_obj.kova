@@ -133,6 +133,156 @@ fn compact_unwind(unit: ObjUnit, sections: DomainVec[MachSection], symbols: Doma
     return Ok(void)
 }
 
+fn append_uleb(out: DomainBytes, value: u64) -> Result[void, DirectError] {
+    let mut remaining = value
+    while remaining >= 128 {
+        try put_le(out, (remaining & 127) | 128, 1)
+        remaining >>= 7
+    }
+    return put_le(out, remaining, 1)
+}
+
+fn append_sleb(out: DomainBytes, value: i64) -> Result[void, DirectError] {
+    let mut remaining = value
+    while true {
+        let byte = builtin.lossy_to[u64](remaining & 127)
+        remaining >>= 7
+        if (remaining == 0 && byte < 64) || (remaining == -1 && byte >= 64) {
+            return put_le(out, builtin.lossy_to[u64](byte), 1)
+        }
+        try put_le(out, byte | 128, 1)
+    }
+    return Ok(void)
+}
+
+fn length32(out: DomainBytes, at: i64) -> Result[void, DirectError] {
+    let length = out.len() - (at + 4)
+    if length > 0xffffffef { return Err(DirectError.Encode("DWARF32 overflow")) }
+    patch_le(out, at, builtin.lossy_to[u64](length), 4)
+    return Ok(void)
+}
+
+// __text is section 1 at address zero. A local UNSIGNED relocation keeps
+// the object PC in the addend, as required by Darwin debug-map consumers.
+fn text_address(sec: MachSection, pc: i64) -> Result[void, DirectError] {
+    try put_le(sec.relocs, builtin.bitcast[u64](sec.data.len()), 4)
+    try put_le(sec.relocs, 0x06000001, 4)
+    return put_le(sec.data, builtin.bitcast[u64](pc), 8)
+}
+
+fn dwarf_info(unit: ObjUnit, sections: DomainVec[MachSection]) -> Result[void, DirectError] {
+    let abbrev = try add_section(sections, "__DWARF", "__debug_abbrev")
+    for byte in [
+        // CU: name, comp_dir, stmt_list, low_pc, high_pc (length).
+        1, 0x11, 1, 3, 8, 0x1b, 8, 0x10, 0x17, 0x11, 1, 0x12, 7, 0, 0,
+        // Subprogram with and without children: name, range, frame_base.
+        2, 0x2e, 1, 3, 8, 0x11, 1, 0x12, 7, 0x40, 0x18, 0, 0,
+        3, 0x2e, 0, 3, 8, 0x11, 1, 0x12, 7, 0x40, 0x18, 0, 0,
+        // Variable and formal parameter: name, location (exprloc).
+        4, 0x34, 0, 3, 8, 2, 0x18, 0, 0,
+        5, 0x05, 0, 3, 8, 2, 0x18, 0, 0, 0,
+    ] {
+        try put_le(abbrev.data, builtin.lossy_to[u64](byte), 1)
+    }
+    let info = try add_section(sections, "__DWARF", "__debug_info")
+    let out = info.data
+    try put_zeroes(out, 4)
+    try put_le(out, 5, 2)
+    try put_le(out, 1, 1) // DW_UT_compile
+    try put_le(out, 8, 1)
+    try put_zeroes(out, 4) // abbreviation offset
+    try put_le(out, 1, 1)
+    let _ = try append_cstr(out, unit.debug_files.index_get(0))
+    let _ = try append_cstr(out, ".")
+    try put_zeroes(out, 4) // stmt_list
+    try text_address(info, 0)
+    try put_le(out, builtin.bitcast[u64](unit.text.len()), 8)
+    let mut j: i64 = 0
+    for i in 0..unit.unwind_infos.len() {
+        let frame = unit.unwind_infos.index_get(i)
+        let begin = frame.begin_offset
+        let children = j < unit.debug_locals.len() && unit.debug_locals.index_get(j).function_pc == begin
+        try put_le(out, if children { 2 } else { 3 }, 1)
+        let _ = try append_cstr(out, unit.syms.index_get(u32_to_i64(frame.func_sym_id)).name)
+        try text_address(info, begin)
+        try put_le(out, builtin.bitcast[u64](frame.end_offset - begin), 8)
+        try put_le(out, 0x6d01, 2) // exprloc: DW_OP_reg29
+        while j < unit.debug_locals.len() {
+            let local = unit.debug_locals.index_get(j)
+            if local.function_pc != begin { break }
+            try put_le(out, if local.parameter { 5 } else { 4 }, 1)
+            let _ = try append_cstr(out, local.name)
+            // One byte suffices for the length of an opcode plus an i64 SLEB.
+            let at = out.len()
+            try put_le(out, 0x9100, 2) // length placeholder, DW_OP_fbreg
+            try append_sleb(out, local.frame_offset)
+            patch_le(out, at, builtin.bitcast[u64](out.len() - at - 1), 1)
+            j += 1
+        }
+        if children { try put_zeroes(out, 1) }
+    }
+    try put_zeroes(out, 1)
+    return length32(out, 0)
+}
+
+fn dwarf_lines(unit: ObjUnit, sections: DomainVec[MachSection]) -> Result[void, DirectError] {
+    let line = try add_section(sections, "__DWARF", "__debug_line")
+    let out = line.data
+    try put_zeroes(out, 4)
+    try put_le(out, 5, 2)
+    try put_le(out, 8, 2) // address size 8, no segment selector
+    let header = out.len()
+    try put_zeroes(out, 4)
+    for byte in [1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1] {
+        try put_le(out, builtin.lossy_to[u64](byte), 1)
+    }
+    try put_le(out, 0x01080101, 4) // path/string, one directory
+    let _ = try append_cstr(out, ".")
+    try put_le(out, 0x0f02080102, 5) // path/string, directory index/udata
+    try append_uleb(out, builtin.bitcast[u64](unit.debug_files.len()))
+    for i in 0..unit.debug_files.len() {
+        let _ = try append_cstr(out, unit.debug_files.index_get(i))
+        try put_zeroes(out, 1)
+    }
+    try length32(out, header)
+    let mut j: i64 = 0
+    for i in 0..unit.unwind_infos.len() {
+        let frame = unit.unwind_infos.index_get(i)
+        if j >= unit.debug_lines.len() || unit.debug_lines.index_get(j).pc >= frame.end_offset { continue }
+        let mut pc = frame.begin_offset
+        let mut number: i64 = 1
+        let mut file: i64 = -1
+        try put_le(out, 0x020900, 3) // DW_LNE_set_address
+        try text_address(line, pc)
+        while j < unit.debug_lines.len() {
+            let row = unit.debug_lines.index_get(j)
+            if row.pc >= frame.end_offset { break }
+            j += 1
+            if file == row.file && number == row.line { continue }
+            if file != row.file {
+                file = row.file
+                try put_le(out, 4, 1)
+                try append_uleb(out, builtin.bitcast[u64](file))
+            }
+            if row.pc != pc {
+                try put_le(out, 2, 1)
+                try append_uleb(out, builtin.bitcast[u64](row.pc - pc))
+                pc = row.pc
+            }
+            if number != row.line {
+                try put_le(out, 3, 1)
+                try append_sleb(out, row.line - number)
+                number = row.line
+            }
+            try put_le(out, 1, 1) // DW_LNS_copy
+        }
+        try put_le(out, 2, 1)
+        try append_uleb(out, builtin.bitcast[u64](frame.end_offset - pc))
+        try put_le(out, 0x010100, 3) // DW_LNE_end_sequence
+    }
+    return length32(out, 0)
+}
+
 impl Arm64ObjEmitter for MachOArm64Emitter {
     fn emit_object(self, unit: ObjUnit, _source: String) -> Result[DomainBytes, DirectError] {
         let has_rodata = unit.rodata.len() > 0
@@ -195,6 +345,10 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
             sections.drop()
         }
         try compact_unwind(unit, sections, old_to_new)
+        if unit.debug_files.len() > 0 && unit.unwind_infos.len() > 0 {
+            try dwarf_info(unit, sections)
+            try dwarf_lines(unit, sections)
+        }
         nsects += sections.len()
 
         // Compute header & load command geometry.
