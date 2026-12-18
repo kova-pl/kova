@@ -46,6 +46,7 @@
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_test.h"
+#include "keel/runtime/rt_stackless.h"
 #include "keel/runtime/rt_types.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
@@ -1483,8 +1484,168 @@ static void test_task_scope_cold_error_release(void) {
     keel_local_sched_destroy(local);
 }
 
+
+typedef struct {
+    keel_ws_sched_t* ws;
+    keel_local_sched_t* local;
+    uint32_t site_id;
+    TEST_ATOMIC(bool) done;
+} CarrierObsNoteCtx;
+
+static void* obs_systemstack_noop(void* arg) {
+    return arg;
+}
+
+static void carrier_obs_note_task(void* arg) {
+    CarrierObsNoteCtx* ctx = arg;
+    keel_async_frame_hdr_t parent = {0};
+    parent.suspend_point = 202u;
+    keel_async_frame_hdr_t child = {0};
+    child.parent = &parent;
+    child.suspend_point = 101u;
+
+    keel_sched_obs_note_wait(KEEL_OBS_WAIT_IO, UINT64_C(0x1234), 7u, ctx->site_id, UINT64_C(0x9999), &child);
+    keel_sched_obs_worker_t* obs = NULL;
+    if (ctx->ws) {
+        int64_t idx = keel_vthread_worker_index();
+        CHECK(idx >= 0 && (size_t)idx < keel_ws_sched_num_workers(ctx->ws));
+        obs = keel_ws_sched_obs_worker(ctx->ws, (size_t)idx);
+    } else {
+        obs = keel_local_sched_obs_worker(ctx->local);
+    }
+    CHECK(obs != NULL);
+    keel_sched_obs_summary_t summary = keel_sched_obs_summary(obs, 0, 0, 0);
+    CHECK(summary.last_site_id == ctx->site_id);
+    CHECK(keel_sched_obs_systemstack_call(obs_systemstack_noop, ctx) == ctx);
+    STORE(&ctx->done, true, RELEASE);
+}
+
+static void raw_carrier_missing_obs_task(void* arg) {
+    TEST_ATOMIC(bool)* ran = arg;
+    keel_sched_obs_note_wait(KEEL_OBS_WAIT_PARKED, 1u, 1u, 777u, 0u, NULL);
+    STORE(ran, true, RELEASE);
+}
+
+static void test_carrier_thread_obs_note_wait(void) {
+    /* Missing observation context on an ordinary thread must not crash. */
+    keel_sched_obs_note_wait(KEEL_OBS_WAIT_PARKED, 1u, 1u, 777u, 0u, NULL);
+
+    /* Missing scheduler observation context on a raw carrier must not crash. */
+    TEST_ATOMIC(bool) raw_ran = false;
+    keel_exec_rec_t* raw_rec = keel_exec_create(raw_carrier_missing_obs_task, &raw_ran, NULL, NULL);
+    CHECK(raw_rec != NULL);
+    keel_machine_ctx_t machine = {0};
+    CHECK(keel_exec_dispatch(raw_rec, &machine));
+    CHECK(LOAD(raw_ran, ACQUIRE));
+    keel_exec_dispose(raw_rec);
+
+    /* Work-stealing carrier OS thread falls back to dispatch_obs_running. */
+    keel_ws_sched_t* ws = create_ws(2, 0);
+    CarrierObsNoteCtx ws_ctx = {.ws = ws, .local = NULL, .site_id = 4242u, .done = false};
+    SPAWN(ws, ws, carrier_obs_note_task, &ws_ctx);
+    CHECK(IDLE(ws, ws, 10));
+    CHECK(LOAD(ws_ctx.done, ACQUIRE));
+    DRAINED_DESTROY(ws, ws, 1);
+
+    /* Local scheduler carrier OS thread also records last_site_id cleanly. */
+    keel_local_sched_t* local = keel_local_sched_create(0);
+    CHECK(local != NULL);
+    CarrierObsNoteCtx local_ctx = {.ws = NULL, .local = local, .site_id = 5151u, .done = false};
+    SPAWN(local, local, carrier_obs_note_task, &local_ctx);
+    CHECK(IDLE(local, local, 10));
+    CHECK(LOAD(local_ctx.done, ACQUIRE));
+    keel_local_sched_destroy(local);
+}
+
+typedef struct {
+    keel_ws_sched_t* ws;
+    uint32_t task_idx;
+    TEST_ATOMIC(uint64_t)* completed;
+} ShortReschedTask;
+
+static void short_resched_task(void* arg) {
+    ShortReschedTask* t = arg;
+    const size_t workers = keel_ws_sched_num_workers(t->ws);
+    for (uint32_t step = 0; step < 4u; ++step) {
+        int64_t w = keel_vthread_worker_index();
+        CHECK(w >= 0 && (size_t)w < workers);
+        keel_sched_obs_note_wait(KEEL_OBS_WAIT_PARKED, t->task_idx + 1u, step + 1u,
+                                 1000u + (t->task_idx & 0xffu), 0u, NULL);
+        keel_coro_yield();
+    }
+    int64_t final_w = keel_vthread_worker_index();
+    CHECK(final_w >= 0 && (size_t)final_w < workers);
+    INCREMENT(t->completed, RELAXED);
+}
+
+typedef struct {
+    keel_ws_sched_t* ws;
+    keel_carrier_waker_t waker;
+    TEST_ATOMIC(bool) waker_ready;
+    TEST_ATOMIC(uint64_t)* completed;
+} ShortParkPair;
+
+static void short_park_waiter(void* arg) {
+    ShortParkPair* pair = arg;
+    const size_t workers = keel_ws_sched_num_workers(pair->ws);
+    int64_t w = keel_vthread_worker_index();
+    CHECK(w >= 0 && (size_t)w < workers);
+    keel_carrier_waker_t waker = arm_waker();
+    keel_waker_retain(waker);
+    pair->waker = waker;
+    STORE(&pair->waker_ready, true, RELEASE);
+    keel_sched_obs_note_wait(KEEL_OBS_WAIT_PARKED, 2u, 1u, 2001u, 0u, NULL);
+    CHECK(keel_coro_park_with_waker(waker, after_seconds(10)));
+    drop_waker(waker);
+    int64_t resumed_w = keel_vthread_worker_index();
+    CHECK(resumed_w >= 0 && (size_t)resumed_w < workers);
+    INCREMENT(pair->completed, RELAXED);
+}
+
+static void short_park_waker(void* arg) {
+    ShortParkPair* pair = arg;
+    while (!LOAD(pair->waker_ready, ACQUIRE)) keel_coro_yield();
+    keel_waker_wake(pair->waker);
+    keel_waker_release(pair->waker);
+    INCREMENT(pair->completed, RELAXED);
+}
+
+static void test_short_tasks_cross_worker_reschedule(void) {
+    enum { ws_workers = 4, yield_batches = 4, yield_batch_size = 64, park_pairs = 32 };
+    keel_ws_sched_t* ws = create_ws(ws_workers, 0);
+    TEST_ATOMIC(uint64_t) completed = 0;
+
+    for (uint32_t batch = 0; batch < yield_batches; ++batch) {
+        ShortReschedTask tasks[yield_batch_size];
+        for (size_t i = 0; i < yield_batch_size; ++i) {
+            tasks[i] = (ShortReschedTask){
+                .ws = ws,
+                .task_idx = batch * yield_batch_size + (uint32_t)i,
+                .completed = &completed,
+            };
+            SPAWN(ws, ws, short_resched_task, &tasks[i]);
+        }
+        CHECK(IDLE(ws, ws, 30));
+    }
+    CHECK(LOAD(completed, ACQUIRE) == yield_batches * yield_batch_size);
+
+    ShortParkPair pairs[park_pairs];
+    memset(pairs, 0, sizeof(pairs));
+    for (size_t i = 0; i < park_pairs; ++i) {
+        pairs[i].ws = ws;
+        pairs[i].completed = &completed;
+        SPAWN(ws, ws, short_park_waiter, &pairs[i]);
+        SPAWN(ws, ws, short_park_waker, &pairs[i]);
+    }
+    CHECK(IDLE(ws, ws, 30));
+    const uint64_t total_tasks = yield_batches * yield_batch_size + park_pairs * 2;
+    CHECK(LOAD(completed, ACQUIRE) == total_tasks);
+    DRAINED_DESTROY(ws, ws, total_tasks);
+}
+
 int main(void) {
     void (*const tests[])(void) = {
+        test_carrier_thread_obs_note_wait, test_short_tasks_cross_worker_reschedule,
         test_carrier_scope_reuse,
         test_task_scope_cold_error_release,
         test_sim_chaos_replay, test_decision_log_shrinking, test_shrink_revisits_faults_after_reducing_steps,

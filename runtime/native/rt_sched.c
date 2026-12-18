@@ -415,13 +415,19 @@ void keel_sched_obs_end_resource_wait(void) {
     keel_os_mutex_unlock(&task->obs_owner->gate);
 }
 
+static keel_sched_obs_worker_t* current_obs_running(void) {
+    return obs_running ? obs_running : (keel_sched_obs_worker_t*)keel_carrier_dispatch_obs_running();
+}
+
 void keel_sched_obs_note_wait(uint16_t wait_kind, uint64_t wait_target_id,
                               uint32_t wait_target_gen, uint32_t last_site_id,
                               uint64_t request_tag, const keel_async_frame_hdr_t* frame) {
     ready_task_t* task = current_ready_task();
     if (!task) return;
-    atomic_store_explicit(&obs_running->last_site_id, last_site_id, memory_order_relaxed);
+    keel_sched_obs_worker_t* running = current_obs_running();
+    if (running) atomic_store_explicit(&running->last_site_id, last_site_id, memory_order_relaxed);
     keel_sched_obs_worker_t* owner = task->obs_owner;
+    if (!owner) return;
     uint32_t sites[KEEL_OBS_ASYNC_SITES] = {0};
     uint32_t depth = 0;
     while (frame && depth < KEEL_OBS_ASYNC_SITES) {
@@ -456,7 +462,7 @@ static void* obs_systemstack_enter(void* arg) {
 }
 
 void* keel_sched_obs_systemstack_call(void* (*fn)(void*), void* arg) {
-    keel_sched_obs_worker_t* running = obs_running ? obs_running : (keel_sched_obs_worker_t*)keel_carrier_dispatch_obs_running();
+    keel_sched_obs_worker_t* running = current_obs_running();
     if (!running) return keel_systemstack_call(fn, arg);
     obs_systemstack_t call = {running, fn, arg};
     return keel_systemstack_call(obs_systemstack_enter, &call);
@@ -1086,10 +1092,11 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
                           keel_machine_ctx_t* machine) {
     keel_exec_rec_t* rec = task->rec;
     keel_sim_chaos_t* chaos = sched->chaos;
+    const uint64_t sim_id = task->sim_id;
     task->ops = 128;
     if (chaos) {
         ++chaos->dispatches;
-        keel_sim_chaos_trace(chaos, KEEL_CHAOS_DISPATCH, task->sim_id, keel_task_exec_canceled(rec));
+        keel_sim_chaos_trace(chaos, KEEL_CHAOS_DISPATCH, sim_id, keel_task_exec_canceled(rec));
     }
     keel_sched_obs_worker_t* owner = task->obs_owner;
     obs_slot_t* slot = task->obs_slot;
@@ -1113,7 +1120,6 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
     keel_sched_carrier_hb128_step(keel_carrier_hb128_current(), site);
     keel_carrier_set_dispatch_context(rec, worker, task, running);
     bool finished = keel_exec_dispatch(rec, machine);
-    keel_carrier_set_dispatch_context(rec, NULL, NULL, NULL);
     keel_heartbeat_leave(previous);
     atomic_store_explicit(&running->running_since_mono_ns, 0, memory_order_release);
     keel_carrier_warn_stall(now);
@@ -1132,11 +1138,11 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
     }
     if (chaos) {
         keel_sim_chaos_trace(chaos, finished ? KEEL_CHAOS_COMPLETE : KEEL_CHAOS_SUSPEND,
-                             task->sim_id, 0);
+                             sim_id, 0);
         if (finished) {
             --chaos->leaked_tasks;
             if (*keel_carrier_cleanup_slot(rec)) {
-                keel_sim_chaos_observe(chaos, KEEL_SIM_CHAOS_CLEANUP_MISMATCH, task->sim_id, 0);
+                keel_sim_chaos_observe(chaos, KEEL_SIM_CHAOS_CLEANUP_MISMATCH, sim_id, 0);
             }
         }
     }
