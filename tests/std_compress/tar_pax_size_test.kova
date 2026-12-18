@@ -1,0 +1,333 @@
+//! Unit tests for Tar PAX `size` override parsing and orphaned per-file PAX `size` state.
+
+package tests.std_compress.tar_pax_size_test
+
+import std.bytes.{Bytes}
+import std.compress
+
+fn fail_now() -> Bytes {
+    assert_eq(0, 1)
+    return Bytes.new()
+}
+
+fn push_zeros(mut out: Bytes, count: i64) -> void {
+    let mut i = 0
+    while i < count {
+        out.push_byte(builtin.lossy_to[u8](0)) catch { assert_eq(0, 1) }
+        i += 1
+    }
+}
+
+fn push_padded_str(mut out: Bytes, text: String, width: i64) -> void {
+    let raw = Bytes.from_str(text) catch { fail_now() }
+    defer raw.drop()
+    let copy_len = if raw.len() < width { raw.len() } else { width }
+    let mut i = 0
+    while i < copy_len {
+        let b = raw.at(i) ?? (builtin.lossy_to[u8](0))
+        out.push_byte(b) catch { assert_eq(0, 1) }
+        i += 1
+    }
+    push_zeros(mut out, width - copy_len)
+}
+
+fn push_octal_field(mut out: Bytes, mut value: i64, digits: i64) -> void {
+    let mut buf: [16]i64 = [0; 16]
+    let mut i = digits - 1
+    while i >= 0 {
+        buf[i] = 48 + (value & 7)
+        value >>= 3
+        i -= 1
+    }
+    i = 0
+    while i < digits {
+        out.push_byte(builtin.lossy_to[u8](buf[i])) catch { assert_eq(0, 1) }
+        i += 1
+    }
+    out.push_byte(builtin.lossy_to[u8](0)) catch { assert_eq(0, 1) }
+}
+
+fn append_ustar_header(
+    mut out: Bytes,
+    name: String,
+    mode: i64,
+    size: i64,
+    mtime: i64,
+    typeflag: i64,
+) -> void {
+    let hdr_start = out.len()
+    push_padded_str(mut out, name, 100)
+    push_octal_field(mut out, mode & 0xfff, 7)
+    push_octal_field(mut out, 0, 7)
+    push_octal_field(mut out, 0, 7)
+    push_octal_field(mut out, size, 11)
+    push_octal_field(mut out, mtime, 11)
+    let mut c = 0
+    while c < 8 {
+        out.push_byte(builtin.lossy_to[u8](32)) catch { assert_eq(0, 1) }
+        c += 1
+    }
+    out.push_byte(builtin.lossy_to[u8](typeflag)) catch { assert_eq(0, 1) }
+    push_zeros(mut out, 100)
+    // magic "ustar\0" + version "00"
+    out.push_byte(builtin.lossy_to[u8](117)) catch { assert_eq(0, 1) }
+    out.push_byte(builtin.lossy_to[u8](115)) catch { assert_eq(0, 1) }
+    out.push_byte(builtin.lossy_to[u8](116)) catch { assert_eq(0, 1) }
+    out.push_byte(builtin.lossy_to[u8](97)) catch { assert_eq(0, 1) }
+    out.push_byte(builtin.lossy_to[u8](114)) catch { assert_eq(0, 1) }
+    out.push_byte(builtin.lossy_to[u8](0)) catch { assert_eq(0, 1) }
+    out.push_byte(builtin.lossy_to[u8](48)) catch { assert_eq(0, 1) }
+    out.push_byte(builtin.lossy_to[u8](48)) catch { assert_eq(0, 1) }
+    push_zeros(mut out, 64)
+    push_zeros(mut out, 16)
+    push_zeros(mut out, 155)
+    push_zeros(mut out, 12)
+
+    let mut sum = 0
+    let mut i = 0
+    while i < 512 {
+        sum += builtin.lossy_to[i64]((out.at(hdr_start + i) ?? (builtin.lossy_to[u8](0))))
+        i += 1
+    }
+    let mut d = 5
+    while d >= 0 {
+        out.set(hdr_start + 148 + d, builtin.lossy_to[u8]((48 + (sum & 7)))) catch { assert_eq(0, 1) }
+        sum >>= 3
+        d -= 1
+    }
+    out.set(hdr_start + 154, builtin.lossy_to[u8](0)) catch { assert_eq(0, 1) }
+    out.set(hdr_start + 155, builtin.lossy_to[u8](32)) catch { assert_eq(0, 1) }
+}
+
+fn append_pax_header(mut out: Bytes, typeflag: i64, pax_payload: String) -> void {
+    let raw = Bytes.from_str(pax_payload) catch { fail_now() }
+    defer raw.drop()
+    append_ustar_header(mut out, "PaxHeader/test", 420, raw.len(), 0, typeflag)
+    out.append(raw.as_slice()) catch { assert_eq(0, 1) }
+    let pad = (512 - (raw.len() % 512)) % 512
+    push_zeros(mut out, pad)
+}
+
+fn append_regular_file(mut out: Bytes, name: String, ustar_size: i64, payload: String) -> void {
+    let raw = Bytes.from_str(payload) catch { fail_now() }
+    defer raw.drop()
+    append_ustar_header(mut out, name, 420, ustar_size, 1700000000, 48)
+    out.append(raw.as_slice()) catch { assert_eq(0, 1) }
+    let pad = (512 - (raw.len() % 512)) % 512
+    push_zeros(mut out, pad)
+}
+
+fn assert_unpack_malformed(archive: []u8) -> void {
+    match tar_unpack_all_bytes(archive, DecompressLimits.default()) {
+        Ok(move list) => {
+            list.drop()
+            assert_eq(0, 1)
+        },
+        Err(CompressErr.Malformed) => {},
+        Err(_) => {
+            assert_eq(0, 1)
+        },
+    }
+}
+
+fn assert_unpack_quota_exceeded(archive: []u8) -> void {
+    match tar_unpack_all_bytes(archive, DecompressLimits.default()) {
+        Ok(move list) => {
+            list.drop()
+            assert_eq(0, 1)
+        },
+        Err(CompressErr.QuotaExceeded) => {},
+        Err(_) => {
+            assert_eq(0, 1)
+        },
+    }
+}
+
+fn verify_valid_zero_size_override() -> void {
+    let mut tar = Bytes.new()
+    defer tar.drop()
+    // PAX per-file `'x'` (120) header with explicit `size=0` overrides non-zero USTAR size
+    append_pax_header(mut tar, 120, "9 size=0\n")
+    append_regular_file(mut tar, "zero.txt", 999, "")
+    push_zeros(mut tar, 1024)
+
+    let entries = tar_unpack_all_bytes(tar.as_slice(), DecompressLimits.default()) catch { assert_eq(0, 1); return }
+    defer entries.drop()
+    assert_eq(entries.len(), 1)
+    if let Some(e0) = entries.get(0) {
+        assert_eq(if e0[0].path == "zero.txt" { 1 } else { 0 }, 1)
+        assert_eq(e0[0].data.len(), 0)
+    } else {
+        assert_eq(0, 1)
+    }
+}
+
+fn verify_valid_nonzero_size_override() -> void {
+    let mut tar = Bytes.new()
+    defer tar.drop()
+    // PAX per-file `'x'` (120) header with `size=11` overrides USTAR `size=0`
+    append_pax_header(mut tar, 120, "11 size=11\n")
+    append_regular_file(mut tar, "override.txt", 0, "hello world")
+    push_zeros(mut tar, 1024)
+
+    let expected = Bytes.from_str("hello world") catch { fail_now() }
+    defer expected.drop()
+
+    let entries = tar_unpack_all_bytes(tar.as_slice(), DecompressLimits.default()) catch { assert_eq(0, 1); return }
+    defer entries.drop()
+    assert_eq(entries.len(), 1)
+    if let Some(e0) = entries.get(0) {
+        assert_eq(if e0[0].path == "override.txt" && e0[0].data.eq(expected.as_slice()) { 1 } else { 0 }, 1)
+    } else {
+        assert_eq(0, 1)
+    }
+}
+
+fn verify_empty_per_file_size_rejected() -> void {
+    let mut tar = Bytes.new()
+    defer tar.drop()
+    // Empty `size=` in per-file `'x'` header MUST NOT coerce to 0; must fail with Malformed
+    append_pax_header(mut tar, 120, "8 size=\n")
+    append_regular_file(mut tar, "empty_override.txt", 0, "")
+    push_zeros(mut tar, 1024)
+
+    assert_unpack_malformed(tar.as_slice())
+}
+
+fn verify_global_empty_size_deletion_allowed() -> void {
+    let mut tar = Bytes.new()
+    defer tar.drop()
+    // Global `'g'` (103) PAX header with empty `size=` deletion record remains accepted
+    // and leaves the subsequent entry's USTAR size intact.
+    append_pax_header(mut tar, 103, "8 size=\n")
+    append_regular_file(mut tar, "after_global.txt", 4, "kova")
+    push_zeros(mut tar, 1024)
+
+    let expected = Bytes.from_str("kova") catch { fail_now() }
+    defer expected.drop()
+
+    let entries = tar_unpack_all_bytes(tar.as_slice(), DecompressLimits.default()) catch { assert_eq(0, 1); return }
+    defer entries.drop()
+    assert_eq(entries.len(), 1)
+    if let Some(e0) = entries.get(0) {
+        assert_eq(if e0[0].path == "after_global.txt" && e0[0].data.eq(expected.as_slice()) { 1 } else { 0 }, 1)
+    } else {
+        assert_eq(0, 1)
+    }
+}
+
+fn verify_orphaned_pax_size_rejected() -> void {
+    // 1. Orphaned per-file `size=5` immediately before EOF zero blocks
+    let mut tar_eof_nonzero = Bytes.new()
+    defer tar_eof_nonzero.drop()
+    append_pax_header(mut tar_eof_nonzero, 120, "9 size=5\n")
+    push_zeros(mut tar_eof_nonzero, 1024)
+    assert_unpack_malformed(tar_eof_nonzero.as_slice())
+
+    // 2. Orphaned per-file `size=0` immediately before EOF zero blocks
+    let mut tar_eof_zero = Bytes.new()
+    defer tar_eof_zero.drop()
+    append_pax_header(mut tar_eof_zero, 120, "9 size=0\n")
+    push_zeros(mut tar_eof_zero, 1024)
+    assert_unpack_malformed(tar_eof_zero.as_slice())
+
+    // 3. Orphaned per-file `size=5` at natural end of archive (no EOF zero blocks; 1024 bytes total)
+    let mut tar_end_nonzero = Bytes.new()
+    defer tar_end_nonzero.drop()
+    append_pax_header(mut tar_end_nonzero, 120, "9 size=5\n")
+    assert_unpack_malformed(tar_end_nonzero.as_slice())
+
+    // 4. Orphaned per-file `size=0` at natural end of archive (no EOF zero blocks; 1024 bytes total)
+    let mut tar_end_zero = Bytes.new()
+    defer tar_end_zero.drop()
+    append_pax_header(mut tar_end_zero, 120, "9 size=0\n")
+    assert_unpack_malformed(tar_end_zero.as_slice())
+}
+
+fn verify_decimal_overflow_preserved() -> void {
+    let mut tar = Bytes.new()
+    defer tar.drop()
+    // 9223372036854775808 == i64::MAX + 1 -> must fail with QuotaExceeded
+    append_pax_header(mut tar, 120, "28 size=9223372036854775808\n")
+    append_regular_file(mut tar, "overflow.txt", 0, "")
+    push_zeros(mut tar, 1024)
+
+    assert_unpack_quota_exceeded(tar.as_slice())
+}
+
+fn verify_multi_entry_pax_size_isolation() -> void {
+    let mut tar = Bytes.new()
+    defer tar.drop()
+    // Entry 1: PAX `size=5` overrides USTAR `size=0`
+    append_pax_header(mut tar, 120, "9 size=5\n")
+    append_regular_file(mut tar, "first.txt", 0, "alpha")
+    // Entry 2: plain USTAR entry with no PAX override must use USTAR size (9)
+    append_regular_file(mut tar, "second.txt", 9, "beta-nine")
+    // Entry 3: PAX `size=0` overrides USTAR `size=123`
+    append_pax_header(mut tar, 120, "9 size=0\n")
+    append_regular_file(mut tar, "third.txt", 123, "")
+    push_zeros(mut tar, 1024)
+
+    let exp1 = Bytes.from_str("alpha") catch { fail_now() }
+    defer exp1.drop()
+    let exp2 = Bytes.from_str("beta-nine") catch { fail_now() }
+    defer exp2.drop()
+
+    let entries = tar_unpack_all_bytes(tar.as_slice(), DecompressLimits.default()) catch { assert_eq(0, 1); return }
+    defer entries.drop()
+    assert_eq(entries.len(), 3)
+    if let Some(e0) = entries.get(0) {
+        assert_eq(if e0[0].path == "first.txt" && e0[0].data.eq(exp1.as_slice()) { 1 } else { 0 }, 1)
+    } else {
+        assert_eq(0, 1)
+    }
+    if let Some(e1) = entries.get(1) {
+        assert_eq(if e1[0].path == "second.txt" && e1[0].data.eq(exp2.as_slice()) { 1 } else { 0 }, 1)
+    } else {
+        assert_eq(0, 1)
+    }
+    if let Some(e2) = entries.get(2) {
+        assert_eq(if e2[0].path == "third.txt" && e2[0].data.len() == 0 { 1 } else { 0 }, 1)
+    } else {
+        assert_eq(0, 1)
+    }
+}
+
+@test("std.compress tar PAX size=0 valid zero-length override")
+fn test_tar_pax_size_zero_override() -> void {
+    verify_valid_zero_size_override()
+}
+
+@test("std.compress tar PAX non-zero size override")
+fn test_tar_pax_size_nonzero_override() -> void {
+    verify_valid_nonzero_size_override()
+}
+
+@test("std.compress tar PAX empty per-file size rejected and global deletion allowed")
+fn test_tar_pax_empty_size_handling() -> void {
+    verify_empty_per_file_size_rejected()
+    verify_global_empty_size_deletion_allowed()
+}
+
+@test("std.compress tar orphaned per-file PAX size rejected")
+fn test_tar_pax_orphaned_size_rejected() -> void {
+    verify_orphaned_pax_size_rejected()
+}
+
+@test("std.compress tar PAX size overflow and multi-entry isolation")
+fn test_tar_pax_size_overflow_and_multi_entry() -> void {
+    verify_decimal_overflow_preserved()
+    verify_multi_entry_pax_size_isolation()
+}
+
+fn main() -> i64 {
+    verify_valid_zero_size_override()
+    verify_valid_nonzero_size_override()
+    verify_empty_per_file_size_rejected()
+    verify_global_empty_size_deletion_allowed()
+    verify_orphaned_pax_size_rejected()
+    verify_decimal_overflow_preserved()
+    verify_multi_entry_pax_size_isolation()
+    println("PASS tar PAX size override & orphaned-state tests")
+    return 0
+}
