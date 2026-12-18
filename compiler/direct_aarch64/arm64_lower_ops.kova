@@ -176,6 +176,9 @@ pub fn emit_text_as_cstr_slot(mut fctx: FnLowerCtx, unit: ObjUnit, text_op: Oper
 
 // fn_state[0] tracks termination. Remaining slots cache trap labels by reason.
 const TRAP_ARITH: i64 = 1
+const TRAP_DIV_ZERO: i64 = 2
+const TRAP_REM_ZERO: i64 = 3
+const TRAP_DIV_OVERFLOW: i64 = 4
 
 fn emit_trap(code: CodeBuf, mut unit: ObjUnit, kind: i64, msg: String) -> Result[void, DirectError] {
     code.mov_imm64(X0, kind)
@@ -199,7 +202,10 @@ fn trap_if(fctx: FnLowerCtx, unit: ObjUnit, fault: Cond, reason: i64) -> Result[
     state.index_set(reason, a64_u32_i64(cold))
     code.b_cond_label(fault.invert(), ok)
     code.bind_label(cold)
-    try emit_trap(code, unit, 3, "arithmetic overflow")
+    if reason == TRAP_DIV_ZERO { try emit_trap(code, unit, 4, "division by zero") }
+    else if reason == TRAP_REM_ZERO { try emit_trap(code, unit, 4, "modulo by zero") }
+    else if reason == TRAP_DIV_OVERFLOW { try emit_trap(code, unit, 3, "signed division overflow") }
+    else { try emit_trap(code, unit, 3, "arithmetic overflow") }
     code.bind_label(ok)
     return Ok(void)
 }
@@ -420,24 +426,26 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         fctx.ra.emit_sub_fold(fctx.code, dst, rn, rhs.op, is64)
     } else if op == CBPIR_OP_MUL {
         fctx.ra.emit_mul_fold(fctx.code, dst, rn, rhs.op, is64)
-    } else if op == CBPIR_OP_DIV {
+    } else if op == CBPIR_OP_DIV || op == CBPIR_OP_REM {
+        let rem = op == CBPIR_OP_REM
         let rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
         if lhs_l.size < 4 { normalize_int_width(fctx.code, rm, lhs_l.size, !is_uns) }
-        if is_uns { fctx.code.udiv_reg(dst, rn, rm, is64) } else { fctx.code.sdiv_reg(dst, rn, rm, is64) }
-    } else if op == CBPIR_OP_REM {
-        let rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
-        if lhs_l.size < 4 { normalize_int_width(fctx.code, rm, lhs_l.size, !is_uns) }
-        if !dst.eq(rn) && !dst.eq(rm) {
-            if is_uns { fctx.code.udiv_reg(dst, rn, rm, is64) } else { fctx.code.sdiv_reg(dst, rn, rm, is64) }
-            fctx.code.msub_reg(dst, dst, rm, rn, is64)
-        } else {
-            let tmp = fctx.ra.alloc_slot(8, 8)
-            fctx.code.str_uoff(rn, SP, builtin.to[i64](tmp), 8)
-            if is_uns { fctx.code.udiv_reg(dst, rn, rm, is64) } else { fctx.code.sdiv_reg(dst, rn, rm, is64) }
-            fctx.code.mul_reg(dst, dst, rm, is64)
-            fctx.code.ldr_uoff(X17, SP, builtin.to[i64](tmp), 8, false)
-            fctx.code.sub_reg(dst, X17, dst, is64)
+        if !fctx.is_raw_ssa {
+            fctx.code.cmp_imm(rm, 0, is64)
+            try trap_if(fctx, unit, Cond.Eq, if rem { TRAP_REM_ZERO } else { TRAP_DIV_ZERO })
+            if !is_uns && !rem {
+                fctx.code.mov_imm64(X8, (-1) << (lhs_l.size * 8 - 1))
+                fctx.code.cmn_imm(rm, 1, is64)
+                fctx.code.ccmp_reg(rn, X8, 0, Cond.Eq, is64)
+                try trap_if(fctx, unit, Cond.Eq, TRAP_DIV_OVERFLOW)
+            }
         }
+        // AArch64 defines SDIV(MIN, -1) as MIN, so MSUB gives zero even
+        // in this case. Keep the dividend live until the subtraction.
+        let quotient = if rem { X8 } else { dst }
+        if is_uns { fctx.code.udiv_reg(quotient, rn, rm, is64) }
+        else { fctx.code.sdiv_reg(quotient, rn, rm, is64) }
+        if rem { fctx.code.msub_reg(dst, quotient, rm, rn, is64) }
     } else if op == CBPIR_OP_BIT_AND {
         let rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
         fctx.code.and_reg(dst, rn, rm, is64)
@@ -1346,6 +1354,28 @@ fn emit_binary_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         fctx.code.ldr_uoff(X1, SP, builtin.to[i64](ls) + 8, 8, false)
         fctx.code.ldr_uoff(X2, SP, builtin.to[i64](rs), 8, false)
         fctx.code.ldr_uoff(X3, SP, builtin.to[i64](rs) + 8, 8, false)
+        if !fctx.is_raw_ssa {
+            let code = fctx.code
+            let rem = op == CBPIR_OP_REM
+            code.orr_reg(X8, X2, X3, true)
+            code.cmp_imm(X8, 0, true)
+            try trap_if(fctx, unit, Cond.Eq, if rem { TRAP_REM_ZERO } else { TRAP_DIV_ZERO })
+            if !is_uns {
+                code.and_reg(X8, X2, X3, true)
+                code.cmn_imm(X8, 1, true)
+                if rem {
+                    // All dividends have zero remainder modulo either +1 or -1.
+                    code.mov_imm64(X8, 1)
+                    code.csel(X2, X8, X2, Cond.Eq, true)
+                    code.csel(X3, XZR, X3, Cond.Eq, true)
+                } else {
+                    code.mov_imm64(X8, (-1) << 63)
+                    code.ccmp_reg(X0, XZR, 0, Cond.Eq, true)
+                    code.ccmp_reg(X1, X8, 0, Cond.Eq, true)
+                    try trap_if(fctx, unit, Cond.Eq, TRAP_DIV_OVERFLOW)
+                }
+            }
+        }
         let sym = if op == CBPIR_OP_DIV {
             if is_uns { "__udivti3" } else { "__divti3" }
         } else {
