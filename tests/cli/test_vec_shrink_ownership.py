@@ -309,6 +309,7 @@ fn main() -> i64 {
     v.push(1)
     v.push(2)
     println("armed")
+    flush_stdout()
     let shrunk = v.shrink_to_fit()
     shrunk.drop()
     pool.destroy()
@@ -328,13 +329,15 @@ fn main() -> i64 {
         i += 1
     }
     println("armed")
+    flush_stdout()
     let shrunk = v.shrink_to_fit()
     shrunk.drop()
     quota.destroy()
     return 0
 }
 """
-    binary = build_native(kova, opt, "import std.collections.{Vec}\n" + setup)
+    binary = build_native(kova, opt, "import std.collections.{Vec}\nimport std.io.{flush_stdout}\n" + setup)
     result = subprocess.run([binary], capture_output=True, text=True, timeout=10)
     assert "armed" in result.stdout.splitlines(), result
     assert result.returncode != 0, result
+    assert "Vec capacity allocation failed" in result.stderr, result
