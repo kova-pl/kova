@@ -24,6 +24,8 @@ pub enum ObjSymKind {
     LocalFunc,
     GlobalFunc,
     GlobalData,
+    WeakFunc,
+    WeakData,
     ExternUndef,
 }
 
@@ -117,6 +119,13 @@ impl ObjUnit {
         })
         let _ = self.sym_by_name.insert(name, id)
         return id
+    }
+
+    pub fn mark_weak(self, id: u32, is_func: bool) {
+        let mut syms = self.syms
+        let mut sym = syms.index_get(a64_u32_i64(id))
+        sym.kind = if is_func { ObjSymKind.WeakFunc } else { ObjSymKind.WeakData }
+        syms.index_set(a64_u32_i64(id), sym)
     }
 
     // Define (or upgrade from forward ExternUndef) a function symbol in `.text`.
@@ -302,6 +311,8 @@ fn macho_is_extdef(kind: ObjSymKind) -> bool {
     return match kind {
         ObjSymKind.GlobalFunc => true,
         ObjSymKind.GlobalData => true,
+        ObjSymKind.WeakData => true,
+        ObjSymKind.WeakFunc => true,
         _ => false,
     }
 }
@@ -484,7 +495,8 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
             // Materialize `_` prefix ONCE here for external/undefined symbols!
             let full_name = if is_loc { sym.name } else { "_" + sym.name }
             let strx = append_cstr(strtab, full_name) catch err { out.drop(); return Err(err) }
-            let n_type: u64 = if is_loc { 0x0e } else if is_ext { 0x0f } else { 0x01 }
+            let weak = match sym.kind { ObjSymKind.WeakFunc => true, ObjSymKind.WeakData => true, _ => false }
+            let n_type: u64 = if weak { 0x1f } else if is_loc { 0x0e } else if is_ext { 0x0f } else { 0x01 }
             let mut n_sect: u64 = 0
             let mut n_value: u64 = 0
             if is_loc || is_ext {
@@ -506,7 +518,7 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
             put_le(out, strx, 4) catch err { out.drop(); return Err(err) }
             put_le(out, n_type, 1) catch err { out.drop(); return Err(err) }
             put_le(out, n_sect, 1) catch err { out.drop(); return Err(err) }
-            put_le(out, 0, 2) catch err { out.drop(); return Err(err) }
+            put_le(out, if weak { 0x80 } else { 0 }, 2) catch err { out.drop(); return Err(err) }
             put_le(out, n_value, 8) catch err { out.drop(); return Err(err) }
         }
 
@@ -647,6 +659,7 @@ fn elf_append_sym(symtab: DomainBytes, name: u64, info: u64, shndx: u64,
     try put_zeroes(symtab, 24)
     patch_le(symtab, at, name, 4)
     patch_le(symtab, at + 4, info, 1)
+    if (info >> 4) == 2 { patch_le(symtab, at + 5, 2, 1) }
     patch_le(symtab, at + 6, shndx, 2)
     patch_le(symtab, at + 8, value, 8)
     patch_le(symtab, at + 16, size, 8)
@@ -782,6 +795,12 @@ impl Arm64ObjEmitter for Elf64Arm64Emitter {
                 m.index_set(i, elf_idx)
                 let nm = append_cstr(strtab, s.name) catch err { out.drop(); return Err(err) }
                 match s.kind {
+                    ObjSymKind.WeakFunc => {
+                        elf_append_sym(symtab, nm, 0x22, text_shidx, builtin.bitcast[u64](s.offset), builtin.bitcast[u64](s.size)) catch err { out.drop(); return Err(err) }
+                    },
+                    ObjSymKind.WeakData => {
+                        elf_append_sym(symtab, nm, 0x21, data_shidx, builtin.bitcast[u64](s.offset), builtin.bitcast[u64](s.size)) catch err { out.drop(); return Err(err) }
+                    },
                     ObjSymKind.GlobalFunc => {
                         elf_append_sym(symtab, nm, 0x12, text_shidx, builtin.bitcast[u64](s.offset), builtin.bitcast[u64](s.size)) catch err { out.drop(); return Err(err) }
                     },

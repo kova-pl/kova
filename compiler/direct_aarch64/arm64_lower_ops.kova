@@ -2,16 +2,19 @@
 
 package stage1.direct_aarch64.arm64_lower_ops
 
+import stage1.direct_aarch64.arm64_abi.{AbiLeaf, abi_stack, abi_transfer, abi_value, adjust_sp, indirect_c_struct}
 import stage1.direct_aarch64.arm64_ir.{
     CbpirCursor, DirectError, TaggedArg, Arm64TypeLayout, align_up, a64_i64_u32, a64_u32_i64,
 }
 import stage1.direct_aarch64.arm64_isa.{
-    CodeBuf, Cond, FReg, Reg, SP, V0, V1, X0, X1, X2, X3, X4, X5, X6, X7, X9, X10, X16, X17, XZR,
+    CodeBuf, Cond, FReg, Reg, SP, V0, V1, X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X16, X17, XZR,
 }
 import stage1.direct_aarch64.arm64_obj.{ObjUnit}
 import stage1.direct_aarch64.arm64_regalloc.{Operand, RegAlloc, is_pool_fp, is_pool_gp}
 import stage1.pir.cbpir_format.{
     CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN, CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_IF_UNSIGNED,
+    CBPIR_INTOP_CHECKED_ADD, CBPIR_INTOP_CHECKED_SUB, CBPIR_INTOP_CHECKED_MUL,
+    CBPIR_INTOP_SATURATING_ADD, CBPIR_INTOP_SATURATING_SUB, CBPIR_INTOP_SATURATING_MUL,
     CBPIR_INTOP_OVERFLOWING_ADD, CBPIR_INTOP_OVERFLOWING_MUL, CBPIR_INTOP_OVERFLOWING_SUB,
     CBPIR_INTOP_ROTL, CBPIR_INTOP_ROTR, CBPIR_INTOP_WRAPPING_ADD, CBPIR_INTOP_WRAPPING_MUL,
     CBPIR_INTOP_WRAPPING_SUB, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT,
@@ -19,7 +22,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_LE, CBPIR_OP_LT, CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_NEG, CBPIR_OP_NOT, CBPIR_OP_REM,
     CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_CHUNK,
     CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP, CBPIR_OP_SUSPEND_YIELD,
-    CBPIR_TY_BOOL, CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN,
+    CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN,
     CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_I16, CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_I8,
     CBPIR_TY_ISIZE, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_U16, CBPIR_TY_U32,
     CBPIR_TY_U64, CBPIR_TY_U8, CBPIR_TY_USIZE,
@@ -34,7 +37,8 @@ pub struct LocalSlot {
     pub name_sym: u32, pub slot_off: i32, pub type_id: u32, pub size: i64,
     pub is_float: bool, pub is_signed: bool, pub is_ptr_indirect: bool,
 }
-pub struct LoopLabels { pub cont_lbl: u32, pub break_lbl: u32 }
+pub struct CleanupEntry { pub defer_block: u32, pub is_errdefer: bool }
+pub struct LoopLabels { pub cleanup_depth: i64, pub cont_lbl: u32, pub break_lbl: u32 }
 pub struct PhiIncoming {
     pub pred_blk: u32, pub succ_blk: u32, pub phi_slot: i32, pub val_id: u32,
     pub size: i64, pub is_float: bool,
@@ -46,6 +50,7 @@ pub struct PlaceAddr {
 pub struct FnLowerCtx {
     pub fn_id: i64, pub pod: CbpirPod, pub ret_type: u32, pub is_raw_ssa: bool,
     pub is_macos: bool, pub code: CodeBuf, pub ra: RegAlloc, pub epilogue_lbl: u32,
+    pub cleanups: DomainVec[CleanupEntry], pub shield_cleanup: bool, pub cleanup_cancelled: Option[i32],
     pub ret_slot: Option[i32], pub locals: DomainVec[LocalSlot], pub loops: DomainVec[LoopLabels],
     pub param_slots: DomainVec[i32], pub param_types: DomainVec[u32],
     pub ssa_ops: DomainVec[Option[EvalVal]], pub result_to_inst: DomainVec[u32],
@@ -56,7 +61,7 @@ pub struct FnLowerCtx {
 
 impl FnLowerCtx {
     pub fn destroy(self) {
-        self.code.destroy(); self.ra.destroy(); self.locals.drop(); self.loops.drop()
+        self.code.destroy(); self.ra.destroy(); self.locals.drop(); self.loops.drop(); self.cleanups.drop()
         self.param_slots.drop(); self.param_types.drop(); self.ssa_ops.drop()
         self.result_to_inst.drop(); self.cfg_labels.drop(); self.phi_edges.drop(); self.fn_state.drop()
     }
@@ -115,8 +120,6 @@ impl FnLowerCtx {
     }
 }
 
-pub fn gp_arg_reg(index: i64) -> Reg { return Reg { raw: builtin.truncate[u8](index) } }
-pub fn fp_arg_reg(index: i64) -> FReg { return FReg { raw: builtin.truncate[u8](index) } }
 pub fn normalize_int_width(code: CodeBuf, r: Reg, width: i64, is_signed: bool) {
     if width == 1 { if is_signed { code.sxtb(r, r) } else { code.uxtb(r, r) } }
     else if width == 2 { if is_signed { code.sxth(r, r) } else { code.uxth(r, r) } }
@@ -421,6 +424,10 @@ pub fn emit_intop_expr(cur: CbpirCursor, mut fctx: FnLowerCtx,
     let al = try cur.type_layout(a.type_id)
     let is64 = al.size > 4
     let res_tid = if ins.type_id != CBPIR_NONE { ins.type_id } else { a.type_id }
+    if (kind >= CBPIR_INTOP_CHECKED_ADD && kind <= CBPIR_INTOP_CHECKED_MUL) ||
+        (kind >= CBPIR_INTOP_SATURATING_ADD && kind <= CBPIR_INTOP_SATURATING_MUL) {
+        return checked_intop(cur, fctx, ins, a, b, al)
+    }
     let rn = fctx.ra.materialize_gp(fctx.code, a.op, X16)
     let dst = fctx.ra.alloc_gp() ?? X16
     fctx.ra.clobber_gp(dst)
@@ -531,91 +538,74 @@ pub fn emit_cast_expr(cur: CbpirCursor, mut fctx: FnLowerCtx,
 }
 
 // Marshal evaluated arguments into AAPCS64 registers (`x0..x7` / `v0..v7`), invoke callee
-// via `bl_sym` or `blr_reg`, and capture return value (`void`, scalar, `f32`/`f64`, or <=16B struct).
+// via `bl_sym` or `blr_reg`, and capture the result from registers or the X8 destination.
 pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
                              args: DomainVec[EvalVal], is_extern_c: bool,
                              callee_sym: Option[u32], indirect_op: Option[Operand],
                              ret_tid: u32) -> Result[EvalVal, DirectError] {
-    // Stage every argument into a stack slot first so marshaling cannot clobber live temp regs.
-    let n = args.len()
-    let staged_slots = DomainVec[i32].try_with_capacity(n) catch { return Err(DirectError.Encode("oom")) }
-    defer staged_slots.drop()
-    let staged_sizes = DomainVec[i64].try_with_capacity(n) catch { return Err(DirectError.Encode("oom")) }
-    defer staged_sizes.drop()
-    let staged_is_fp = DomainVec[bool].try_with_capacity(n) catch { return Err(DirectError.Encode("oom")) }
-    defer staged_is_fp.drop()
-    let staged_signed = DomainVec[bool].try_with_capacity(n) catch { return Err(DirectError.Encode("oom")) }
-    defer staged_signed.drop()
-
-    for i in 0..n {
-        let av = args.index_get(i)
-        if av.type_id == CBPIR_NONE {
-            if let Operand.Void = av.op {
-                staged_slots.push(0); staged_sizes.push(0); staged_is_fp.push(false); staged_signed.push(false); continue
-            }
-            let slot = fctx.ra.alloc_slot(8, 8); fctx.ra.store_op_to_slot(fctx.code, av.op, slot, 8, false)
-            staged_slots.push(slot); staged_sizes.push(8); staged_is_fp.push(false); staged_signed.push(true); continue
-        }
-        let al = try cur.type_layout(av.type_id)
-        if al.is_text && is_extern_c {
-            staged_slots.push(emit_text_as_cstr_slot(fctx, unit, av.op))
-            staged_sizes.push(8); staged_is_fp.push(false); staged_signed.push(false); continue
-        }
-        if al.is_void {
-            staged_slots.push(0); staged_sizes.push(0); staged_is_fp.push(false); staged_signed.push(false); continue
-        }
-        if al.size > 16 { return Err(DirectError.Fallback("call argument >16B by-value")) }
-        let s = match av.op {
-            Operand.Slot(off, _, _, _) => off,
-            _ => { let slot = fctx.ra.alloc_slot(al.size, al.align); fctx.ra.store_op_to_slot(fctx.code, av.op, slot, al.size, al.is_float); slot },
-        }
-        staged_slots.push(s); staged_sizes.push(al.size); staged_is_fp.push(al.is_float); staged_signed.push(al.is_signed)
-    }
-
-    let mut indirect_slot: Option[i32] = None
+    let params = DomainVec[AbiLeaf].new()
+    defer params.drop()
+    let results = DomainVec[AbiLeaf].new()
+    defer results.drop()
+    let rl = try cur.type_layout(ret_tid)
+    let rs = if rl.is_void { builtin.truncate[i32](0) } else { fctx.ra.alloc_slot(align_up(rl.size, 8), rl.align) }
+    let c_sret = is_extern_c && (try indirect_c_struct(cur, ret_tid))
+    if !c_sret { try abi_value(cur, results, ret_tid, rs, is_extern_c, true) }
+    let indirect = c_sret || abi_stack(results, fctx.is_macos) != 0
+    let mut target: i32 = 0
     if let Some(iop) = indirect_op {
-        let s = fctx.ra.alloc_slot(8, 8); fctx.ra.store_op_to_slot(fctx.code, iop, s, 8, false); indirect_slot = Some(s)
+        target = fctx.ra.alloc_slot(8, 8)
+        fctx.ra.store_op_to_slot(fctx.code, iop, target, 8, false)
+    }
+    for i in 0..args.len() {
+        let av = args.index_get(i)
+        let l = try cur.type_layout(av.type_id)
+        let slot = if is_extern_c && l.is_text {
+            emit_text_as_cstr_slot(fctx, unit, av.op)
+        } else if av.type_id == CBPIR_NONE {
+            let s = fctx.ra.alloc_slot(8, 8)
+            fctx.ra.store_op_to_slot(fctx.code, av.op, s, 8, false)
+            s
+        } else if is_extern_c && !l.is_scalar {
+            let s = fctx.ra.alloc_slot(align_up(l.size, 8), l.align)
+            fctx.ra.store_op_to_slot(fctx.code, av.op, s, l.size, false)
+            s
+        } else {
+            match av.op {
+                Operand.Slot(o, _, _, _) => o,
+                _ => {
+                    let s = fctx.ra.alloc_slot(l.size, l.align)
+                    fctx.ra.store_op_to_slot(fctx.code, av.op, s, if l.is_void { 1 } else { l.size }, l.is_float)
+                    s
+                },
+            }
+        }
+        if is_extern_c && (try indirect_c_struct(cur, av.type_id)) {
+            let ptr = fctx.ra.alloc_slot(8, 8)
+            fctx.code.compute_addr(X16, SP, builtin.to[i64](slot))
+            fctx.code.str_uoff(X16, SP, builtin.to[i64](ptr), 8)
+            try abi_value(cur, params, CBPIR_NONE, ptr, true, false)
+        } else { try abi_value(cur, params, av.type_id, slot, is_extern_c, false) }
     }
     fctx.spill_ssa_temps()
-
-    let mut gp_idx: i64 = 0; let mut fp_idx: i64 = 0
-    for i in 0..n {
-        let sz = staged_sizes.index_get(i); if sz == 0 { continue }
-        let off = builtin.to[i64](staged_slots.index_get(i))
-        let is_fp = staged_is_fp.index_get(i); let is_s = staged_signed.index_get(i)
-        if is_fp {
-            if fp_idx >= 8 { return Err(DirectError.Fallback(">8 FP register arguments")) }
-            fctx.code.ldr_fp_uoff(fp_arg_reg(fp_idx), SP, off, sz == 8); fp_idx += 1
-        } else if sz <= 8 {
-            if gp_idx >= 8 { return Err(DirectError.Fallback(">8 GP register arguments")) }
-            let w = if sz <= 1 { 1 } else if sz <= 2 { 2 } else if sz <= 4 { 4 } else { 8 }
-            fctx.code.ldr_uoff(gp_arg_reg(gp_idx), SP, off, w, is_s); gp_idx += 1
-        } else {
-            if gp_idx + 2 > 8 { return Err(DirectError.Fallback(">8 GP register arguments (composite)")) }
-            fctx.code.ldr_uoff(gp_arg_reg(gp_idx), SP, off, 8, false)
-            fctx.code.ldr_uoff(gp_arg_reg(gp_idx + 1), SP, off + 8, 8, false); gp_idx += 2
-        }
-    }
+    let bias = abi_stack(params, fctx.is_macos)
+    adjust_sp(fctx.code, bias, true)
+    abi_transfer(fctx.code, params, fctx.is_macos, false, bias)
+    if indirect { fctx.code.compute_addr(X8, SP, builtin.to[i64](rs) + bias) }
     if let Some(sym_id) = callee_sym { fctx.code.bl_sym(sym_id) }
-    else if let Some(is) = indirect_slot { fctx.code.ldr_uoff(X16, SP, builtin.to[i64](is), 8, false); fctx.code.blr_reg(X16) }
-    else { return Err(DirectError.Encode("call missing target")) }
+    else if indirect_op.is_some() {
+        fctx.code.ldr_uoff(X16, SP, builtin.to[i64](target) + bias, 8, false)
+        fctx.code.blr_reg(X16)
+    } else { return Err(DirectError.Encode("call missing target")) }
+    adjust_sp(fctx.code, bias, false)
     fctx.ra.invalidate_cache()
-
-    if ret_tid == CBPIR_NONE || cur.is_void(ret_tid) { return Ok(EvalVal { op: Operand.Void, type_id: ret_tid }) }
-    let rl = try cur.type_layout(ret_tid)
     if rl.is_void { return Ok(EvalVal { op: Operand.Void, type_id: ret_tid }) }
-    if rl.is_float { return Ok(EvalVal { op: fctx.ra.finish_fp_result(fctx.code, V0, rl.size == 8), type_id: ret_tid }) }
-    if rl.is_scalar { return Ok(EvalVal { op: fctx.ra.finish_gp_result(fctx.code, X0, a64_i64_u32(rl.size), rl.is_signed), type_id: ret_tid }) }
-    if rl.size <= 8 {
-        let slot = fctx.ra.alloc_slot(8, rl.align); fctx.code.str_uoff(X0, SP, builtin.to[i64](slot), 8)
-        return Ok(EvalVal { op: Operand.Slot(slot, a64_i64_u32(rl.size), false, false), type_id: ret_tid })
-    }
-    if rl.size <= 16 {
-        let slot = fctx.ra.alloc_slot(16, rl.align)
-        fctx.code.str_uoff(X0, SP, builtin.to[i64](slot), 8); fctx.code.str_uoff(X1, SP, builtin.to[i64](slot) + 8, 8)
-        return Ok(EvalVal { op: Operand.Slot(slot, a64_i64_u32(rl.size), false, false), type_id: ret_tid })
-    }
-    return Err(DirectError.Fallback("call return value >16B by-value"))
+    if is_extern_c && rl.is_text {
+        fctx.code.mov_reg(X1, X0, true)
+        fctx.code.compute_addr(X0, SP, builtin.to[i64](rs))
+        fctx.code.bl_sym(unit.intern_sym("keel_str_value_borrow_cstr"))
+    } else if !indirect { abi_transfer(fctx.code, results, fctx.is_macos, true, 0) }
+    return Ok(EvalVal { op: Operand.Slot(rs, a64_i64_u32(rl.size), rl.is_signed, rl.is_float), type_id: ret_tid })
 }
 
 pub fn load_from_place(mut fctx: FnLowerCtx, pl: PlaceAddr) -> EvalVal {
@@ -634,8 +624,9 @@ pub fn load_from_place(mut fctx: FnLowerCtx, pl: PlaceAddr) -> EvalVal {
         return EvalVal { op: fctx.ra.finish_gp_result(fctx.code, rd, a64_i64_u32(pl.size), pl.is_signed), type_id: pl.type_id }
     }
     let slot = fctx.ra.alloc_slot(pl.size, 8)
+    fctx.code.mov_reg(X17, pl.reg, true)
     fctx.code.compute_addr(X16, SP, builtin.to[i64](slot))
-    fctx.ra.emit_memcpy_regs(fctx.code, X16, pl.reg, pl.size); fctx.ra.free_gp(pl.reg)
+    fctx.ra.emit_memcpy_regs(fctx.code, X16, X17, pl.size); fctx.ra.free_gp(pl.reg)
     return EvalVal { op: Operand.Slot(slot, a64_i64_u32(pl.size), false, false), type_id: pl.type_id }
 }
 
@@ -680,6 +671,13 @@ pub fn trim_trailing_eq(s: String) -> String {
 
 pub fn emit_slice_len_op(cur: CbpirCursor, mut fctx: FnLowerCtx,
                          sv: EvalVal, res_tid: u32) -> Result[EvalVal, DirectError] {
+    let t = try cur.type_row(sv.type_id)
+    if t.kind == CBPIR_TY_ARRAY {
+        let l = try cur.type_layout(sv.type_id)
+        let e = try cur.payload_layout(t.first, 0)
+        if e.size == 0 { return Err(DirectError.Fallback("zero sized array length")) }
+        return Ok(EvalVal { op: Operand.Imm(l.size / e.size, 8, false), type_id: res_tid })
+    }
     let Operand.Slot(o, _, _, _) = sv.op else { return Err(DirectError.Fallback("non-slot slice/text len")) }
     let off = builtin.to[i64](o)
     let dst = fctx.ra.alloc_gp() ?? X16
@@ -698,7 +696,7 @@ pub fn emit_ptr_indexed_place(cur: CbpirCursor, mut fctx: FnLowerCtx,
                               elem_tid: u32) -> Result[PlaceAddr, DirectError] {
     let el = try cur.type_layout(elem_tid)
     let br = fctx.ra.materialize_gp(fctx.code, base_v.op, X16)
-    let ir = fctx.ra.materialize_gp(fctx.code, idx_v.op, X17)
+    let ir = fctx.ra.materialize_gp(fctx.code, idx_v.op, X3)
     let addr_r = fctx.ra.alloc_gp() ?? X16
     fctx.ra.clobber_gp(addr_r)
     if el.size == 1 { fctx.code.add_reg(addr_r, br, ir, true) } else {
@@ -796,7 +794,7 @@ pub fn emit_array_elem_place(cur: CbpirCursor, mut fctx: FnLowerCtx,
     let at = try cur.type_row(base_pl.type_id)
     let el = try cur.type_layout(at.first)
     let stride = align_up(el.size, el.align)
-    let ir = fctx.ra.materialize_gp(fctx.code, idx_v.op, X17)
+    let ir = fctx.ra.materialize_gp(fctx.code, idx_v.op, X3)
     let addr_r = fctx.ra.alloc_gp() ?? X16
     fctx.ra.clobber_gp(addr_r)
     if let Some(off) = base_pl.sp_offset { fctx.code.compute_addr(addr_r, SP, builtin.to[i64](off)) }
@@ -983,4 +981,63 @@ pub fn emit_fmt_push_item(cur: CbpirCursor, mut fctx: FnLowerCtx, mut unit: ObjU
     fctx.code.bl_sym(b_span)
     fctx.ra.invalidate_cache()
     return Ok(void)
+}
+
+fn checked_intop(cur: CbpirCursor, mut fctx: FnLowerCtx, ins: CbpirInst, a: EvalVal, b: EvalVal,
+                 l: Arm64TypeLayout) -> Result[EvalVal, DirectError] {
+    let kind = ins.op2
+    let signed = l.is_signed && (ins.flags & CBPIR_IF_UNSIGNED) == 0
+    let sub = kind == CBPIR_INTOP_CHECKED_SUB || kind == CBPIR_INTOP_SATURATING_SUB
+    let mul = kind == CBPIR_INTOP_CHECKED_MUL || kind == CBPIR_INTOP_SATURATING_MUL
+    fctx.ra.load_into_gp(fctx.code, a.op, X0)
+    fctx.ra.load_into_gp(fctx.code, b.op, X1)
+    fctx.ra.release_op(a.op)
+    fctx.ra.release_op(b.op)
+    normalize_int_width(fctx.code, X0, l.size, signed)
+    normalize_int_width(fctx.code, X1, l.size, signed)
+    let mut valid = Cond.Eq
+    if mul {
+        fctx.code.mul_reg(X2, X0, X1, true)
+        if l.size == 8 {
+            if signed {
+                fctx.code.emit_u32(0x9b417c03) // smulh x3, x0, x1
+                fctx.code.asr_imm(X4, X2, 63, true)
+                fctx.code.cmp_reg(X3, X4, true)
+            } else {
+                fctx.code.emit_u32(0x9bc17c03) // umulh x3, x0, x1
+                fctx.code.cmp_imm(X3, 0, true)
+            }
+        }
+    } else {
+        // adds/subs x2, x0, x1
+        fctx.code.emit_u32(if sub { 0xeb010002 } else { 0xab010002 })
+        valid = if signed { Cond.Vc } else if sub { Cond.Cs } else { Cond.Cc }
+    }
+    if l.size < 8 {
+        fctx.code.mov_reg(X3, X2, true)
+        normalize_int_width(fctx.code, X3, l.size, signed)
+        fctx.code.cmp_reg(X3, X2, true)
+        valid = Cond.Eq
+    }
+    if kind <= CBPIR_INTOP_CHECKED_MUL {
+        let opt = try cur.type_layout(ins.type_id)
+        let s = fctx.ra.alloc_slot(opt.size, opt.align)
+        fctx.code.cset(X3, valid, false)
+        fctx.code.csel(X2, X2, XZR, valid, true)
+        fctx.code.str_uoff(X3, SP, builtin.to[i64](s), 1)
+        fctx.code.str_uoff(X2, SP, builtin.to[i64](s) + (try cur.sum_offset(ins.type_id, false)), l.size)
+        return Ok(EvalVal { op: Operand.Slot(s, a64_i64_u32(opt.size), false, false), type_id: ins.type_id })
+    }
+    let done = fctx.code.new_label()
+    fctx.code.b_cond_label(valid, done)
+    if signed {
+        if mul { fctx.code.eor_reg(X0, X0, X1, true) }
+        fctx.code.asr_imm(X0, X0, 63, true)
+        fctx.code.mov_imm64(X2, 9223372036854775807)
+        if l.size < 8 { fctx.code.lsr_imm(X2, X2, a64_i64_u32(64 - l.size * 8), true) }
+        fctx.code.eor_reg(X2, X2, X0, true)
+    } else { fctx.code.mov_imm64(X2, if sub { 0 } else { -1 }) }
+    fctx.code.bind_label(done)
+    normalize_int_width(fctx.code, X2, l.size, signed)
+    return Ok(EvalVal { op: fctx.ra.finish_gp_result(fctx.code, X2, a64_i64_u32(l.size), signed), type_id: ins.type_id })
 }
