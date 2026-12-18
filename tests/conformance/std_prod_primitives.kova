@@ -567,6 +567,49 @@ fn verify_byte_reservation_head_retirement(cancel_head: bool) {
     assert_eq(channel.snapshot().live_reservations, 0)
 }
 
+@test("KOV-1323 byte channel transfers a single queued node to one waiting receiver")
+fn test_byte_single_message_wakes_one_receiver() {
+    let channel = ByteBoundedChannel[i64].create(32)
+    defer channel.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let received = Mutex[i64].create(0)
+    defer received.destroy()
+    let closed = Mutex[i64].create(0)
+    defer closed.destroy()
+
+    let mut index: i64 = 0
+    while index < 8 {
+        manager.spawn(move || {
+            match channel.recv() {
+                Ok(value) => {
+                    assert_eq(value, 91)
+                    let _ = received.update(|count| { return count + 1 })
+                },
+                Err(ByteChanErr.Closed) => {
+                    let _ = closed.update(|count| { return count + 1 })
+                },
+                Err(_) => assert(false),
+            }
+        }) catch { assert(false); return }
+        index += 1
+    }
+
+    assert_eq(manager.pump(16), 8)
+    assert_eq(manager.completed(), 0)
+    channel.try_send(ByteSize.b(8), 91) catch { assert(false); return }
+    assert_eq(manager.pump(32), 1)
+    assert_eq(manager.completed(), 1)
+    assert_eq(received.get(), 1)
+    assert_eq(channel.snapshot().used_bytes, 0)
+    assert_eq(manager.pump(4), 0)
+
+    channel.close()
+    assert_eq(manager.pump(32), 7)
+    assert_eq(closed.get(), 7)
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+}
+
 @test("KOV-1323 permit publication before a waiter parks and shutdown conserve credits")
 fn test_permit_wake_before_park_and_shutdown() {
     let pool = PermitPool.create(19, 2)

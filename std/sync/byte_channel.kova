@@ -141,9 +141,26 @@ fn byte_reserve(owner: usize, _mode: usize, request: usize, _third: usize, waite
     return BYTE_WAIT_OK
 }
 
-fn byte_readable(owner: usize, _first: usize, _second: usize, _third: usize, _node: usize) -> i32 {
-    let state = byte_state_load(builtin.lossy_to[i64](owner))
-    if state.head != 0 { return BYTE_WAIT_OK }
+// Called under the resource gate. Unlinks the head node and releases its byte charge.
+fn byte_pop_head(mut state: ByteQuotaState) -> (ByteQuotaState, i64) {
+    let address = state.head
+    if address == 0 { return (state, 0) }
+    let node = byte_node_load(address)
+    state.head = node.next
+    if state.head == 0 { state.tail = 0 }
+    state.used_bytes -= node.bytes
+    return (state, address)
+}
+
+fn byte_claim_node(owner: usize, _mode: usize, result_slot: usize, _third: usize, _node: usize) -> i32 {
+    let address = builtin.lossy_to[i64](owner)
+    let state = byte_state_load(address)
+    let (next, claimed) = byte_pop_head(state)
+    if claimed != 0 {
+        byte_state_store(address, next)
+        unsafe { ptr_store[i64](builtin.lossy_to[i64](result_slot), 0, claimed) }
+        return BYTE_WAIT_OK
+    }
     if state.closed { return BYTE_WAIT_CLOSED }
     return 0
 }
@@ -382,21 +399,15 @@ impl[T] ByteBoundedChannel[T] {
     pub fn try_recv(self) -> Result[T, ByteChanErr] {
         let owner = builtin.lossy_to[usize](self.state)
         let gate = unsafe { keel_sync_resource_lock(owner) }
-        let mut state = byte_state_load(self.state)
-        let address = state.head
+        let state = byte_state_load(self.state)
+        let (next, address) = byte_pop_head(state)
         if address == 0 {
             unsafe { keel_sync_resource_unlock(gate) }
             return if state.closed { Err(ByteChanErr.Closed) } else { Err(ByteChanErr.Empty) }
         }
-
-        let node = byte_node_load(address)
-        let value = unsafe { ptr_load[T](self.payload_address(address), 0) }
-        state.head = node.next
-        if state.head == 0 { state.tail = 0 }
-        state.used_bytes -= node.bytes
-        byte_state_store(self.state, state)
+        byte_state_store(self.state, next)
         unsafe { keel_sync_resource_publish(gate, owner, 0) }
-        __free_state(address)
+        let value = self.take_node_payload(address)
         return Ok(move value)
     }
 
@@ -405,19 +416,37 @@ impl[T] ByteBoundedChannel[T] {
     }
 
     pub fn recv_until(self, limit: Deadline) -> Result[T, ByteChanErr] {
-        let deadline_ns = limit.as_ns()
-        while true {
-            match self.try_recv() {
-                Ok(move value) => { return Ok(move value) },
-                Err(ByteChanErr.Empty) => {},
-                Err(err) => { return Err(err) },
-            }
-            let status = unsafe {
-                keel_sync_wait_resource(builtin.lossy_to[usize](self.state), byte_readable, BYTE_READ_MODE, 0, 0,
-                    keel_task_ambient_cancel(), deadline_ns, true, false, false)
-            }
-            if status != BYTE_WAIT_OK { return Err(byte_wait_error(status, false)) }
+        match self.try_recv() {
+            Ok(move value) => { return Ok(move value) },
+            Err(ByteChanErr.Empty) => {},
+            Err(err) => { return Err(err) },
         }
+        let owner = builtin.lossy_to[usize](self.state)
+        let slot = __alloc_state(sizeof[i64]())
+        assert_msg(slot != 0, "ByteBoundedChannel wait slot allocation failed")
+        unsafe { ptr_store[i64](slot, 0, 0) }
+        let status = unsafe {
+            keel_sync_wait_resource(owner, byte_claim_node, BYTE_READ_MODE,
+                builtin.lossy_to[usize](slot), 0,
+                keel_task_ambient_cancel(), limit.as_ns(), true, false, false)
+        }
+        let claimed = unsafe { ptr_load[i64](slot, 0) }
+        __free_state(slot)
+        if status != BYTE_WAIT_OK {
+            assert_msg(claimed == 0, "ByteBoundedChannel non-ready receiver claimed node")
+            return Err(byte_wait_error(status, false))
+        }
+        assert_msg(claimed != 0, "ByteBoundedChannel ready receiver missing node")
+        let gate = unsafe { keel_sync_resource_lock(owner) }
+        unsafe { keel_sync_resource_publish(gate, owner, 0) }
+        let value = self.take_node_payload(claimed)
+        return Ok(move value)
+    }
+
+    fn take_node_payload(self, address: i64) -> T {
+        let value = unsafe { ptr_load[T](self.payload_address(address), 0) }
+        __free_state(address)
+        return move value
     }
 
     fn payload_address(self, node: i64) -> i64 {
