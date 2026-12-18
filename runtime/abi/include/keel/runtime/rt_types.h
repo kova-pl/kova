@@ -176,7 +176,6 @@ void keel_buf_push_json_quoted(int64_t h, int64_t value_address, bool key);
 int64_t keel_json_buf_new(int64_t prefix);
 void keel_json_buf_finish(int64_t h, int64_t slot);
 void keel_json_buf_reset(int64_t h);
-bool keel_json_key_equal(const char* source, int64_t start, const char* expected, int64_t size);
 /* prefix must be the first special byte offset, the length, or -1 to scan. */
 void keel_buf_push_json_scanned(int64_t h, int64_t value_address, bool key, int64_t prefix);
 int64_t keel_json_scan_unescaped(int64_t address, int64_t len);

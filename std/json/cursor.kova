@@ -5,6 +5,7 @@ package std.json
 import std.internal.rt
 import builder
 import document
+import project
 
 pub enum JsonErr {
     UnexpectedEof,
@@ -135,6 +136,7 @@ struct JsonCursorNumber {
 struct JsonCursorState {
     input: JsonInput,
     source: String,
+    bytes: []u8,
     pos: i64,
     depth: i64,
     objects: u64,
@@ -309,37 +311,34 @@ fn json_decode_string(input: JsonInput, source: String, start: i64) -> JsonDecod
     return JsonDecodedString { value: value, end: end + 1 }
 }
 
-@pure
-@no_suspend
-extern "C" fn keel_json_key_equal(source: String, start: i64, expected: String, size: i64) -> bool
-
-// A field keeps its owner, never a bare address. Materialize the name
-// only for diagnostics or for callers requesting an owned String.
+// Borrow the validated bytes of a name until dispatch completes.
 pub struct JsonFieldKey {
-    source: String,
-    start: i64,
-    size: i64,
+    bytes: []u8,
 }
 
 impl JsonFieldKey {
     @no_suspend
     pub fn owned(text: String) -> JsonFieldKey {
-        return JsonFieldKey { source: text, start: 0, size: text.len() }
+        return JsonFieldKey { bytes: text.as_bytes() }
     }
 
     @no_suspend
     pub fn text(self) -> String {
-        if self.start == 0 { return self.source }
-        return unsafe { keel_str_slice_cstr(self.source, self.start, self.start + self.size) }
+        let buf = unsafe { keel_buf_new() }
+        json_builder_require(buf != 0, "out of memory copying JSON key")
+        defer { unsafe { keel_buf_free(buf) } }
+        for i in 0..self.bytes.len() {
+            unsafe { keel_buf_push_byte(buf, builtin.to[i64](self.bytes[i])) }
+        }
+        return unsafe { ptr_load[String](keel_buf_take_text_value(buf), 0) }
     }
 
     @no_suspend
-    pub fn len(self) -> i64 { return self.size }
+    pub fn len(self) -> i64 { return self.bytes.len() }
 
     @no_suspend
-    pub fn matches(self, expected: String) -> bool {
-        if self.size != expected.len() { return false }
-        return unsafe { keel_json_key_equal(self.source, self.start, expected, self.size) }
+    pub fn matches(self, expected: []u8) -> bool {
+        return slice_eq_bytes(self.bytes, expected)
     }
 }
 
@@ -352,9 +351,12 @@ pub struct JsonCursor {
 impl JsonCursor {
     @no_suspend
     pub fn new(input: String) -> JsonCursor {
+        let bytes = input.as_bytes()
+        let address = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())) }
         return JsonCursor {
             state: [JsonCursorState {
-                input: JsonInput.open(input), source: input,
+                input: JsonInput { address: address, size: bytes.len() },
+                source: input, bytes: bytes,
                 pos: 0, depth: 0, objects: 0, nonempty: 0, pending: false,
             }],
         }
@@ -496,13 +498,19 @@ impl JsonCursor {
         }
         let colon = self.consume_key_colon(end + 1)
         if colon < 0 { return Err(json_cursor_error(colon)) }
-        return Ok(Some(JsonFieldKey { source: self.state[0].source, start: start, size: end - start }))
+        return Ok(Some(JsonFieldKey { bytes: self.state[0].bytes[start..end] }))
     }
 
     @no_suspend
     pub fn next_object_field(self) -> Result[Option[String], JsonDecodeErr] {
-        let Some(key) = self.next_field_key()? else { return Ok(None) }
-        return Ok(Some(key.text()))
+        let next = self.next_member(true)
+        if next < 0 { return Err(json_cursor_error(next)) }
+        if next == 0 { return Ok(None) }
+        let decoded = json_decode_string(self.state[0].input, self.state[0].source, self.state[0].pos)
+        if decoded.end < 0 { return Err(json_cursor_error(decoded.end)) }
+        let colon = self.consume_key_colon(decoded.end)
+        if colon < 0 { return Err(json_cursor_error(colon)) }
+        return Ok(Some(decoded.value))
     }
 
     @no_suspend
