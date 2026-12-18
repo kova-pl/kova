@@ -87,6 +87,23 @@ bool keel_mem_cache_attach(arena_cache_t* cache) { return init_cache_key() && se
 
 KEEL_WASM_ABI uint64_t keel_resource_next_incarnation(void) {
     static KEEL_RT_ATOMIC(uint64_t) last_resource_incarnation;
+#if !defined(__wasm__)
+    // Reserve (last, last + 4096]. Never form an exclusive upper bound
+    // beyond UINT64_MAX. Unused IDs on thread exit are retired forever.
+    static KEEL_THREAD_LOCAL uint64_t tls_next, tls_limit;
+    if (tls_next == tls_limit) {
+        uint64_t last = keel_rt_atomic_load(&last_resource_incarnation, memory_order_relaxed);
+        do {
+            if (last > UINT64_MAX - 4096) {
+                keel_trap(KEEL_RT_TRAP_TEXT("resource incarnation counter exhausted"));
+            }
+        } while (!keel_rt_atomic_cas_weak(&last_resource_incarnation, &last, last + 4096,
+                                         memory_order_relaxed, memory_order_relaxed));
+        tls_next = last;
+        tls_limit = last + 4096;
+    }
+    return ++tls_next;
+#else
     uint64_t last = keel_rt_atomic_load(&last_resource_incarnation, memory_order_relaxed);
     do {
         if (last == UINT64_MAX) {
@@ -95,6 +112,7 @@ KEEL_WASM_ABI uint64_t keel_resource_next_incarnation(void) {
     } while (!keel_rt_atomic_cas_weak(&last_resource_incarnation, &last, last + 1,
                                      memory_order_relaxed, memory_order_relaxed));
     return last + 1;
+#endif
 }
 
 #if !defined(__wasm__)
