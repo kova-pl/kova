@@ -1112,6 +1112,8 @@ fn dag_exec_backend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) 
     let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 4), 1)
 }
 
+extern "C" fn keel_rt_host_sleep_ms(ms: i64)
+
 fn dag_worker_loop(shared_addr: i64, worker_idx: i64) -> void {
     let shared = unsafe { ptr_load[DagSharedContext](shared_addr, 0) }
     let fe_tail = dag_hdr_field(shared.hdr_addr, 0)
@@ -1120,24 +1122,32 @@ fn dag_worker_loop(shared_addr: i64, worker_idx: i64) -> void {
     let be_head = dag_hdr_field(shared.hdr_addr, 3)
     let completed = dag_hdr_field(shared.hdr_addr, 4)
 
+    let mut idle_polls: i64 = 0
     while true {
         // Prioritize ready backend jobs to maximize Front+Back Pipelined Overlap!
         let be_pkg = dag_try_claim_job(shared.be_slots_addr, be_head, be_tail)
         if be_pkg >= 0 {
+            idle_polls = 0
             dag_exec_backend_job(shared, be_pkg, worker_idx)
             continue
         }
         let fe_pkg = dag_try_claim_job(shared.fe_slots_addr, fe_head, fe_tail)
         if fe_pkg >= 0 {
+            idle_polls = 0
             dag_exec_frontend_job(shared, fe_pkg, worker_idx)
             continue
         }
         if atomic_load_u64(completed, MemoryOrder.Acquire) >= shared.target_jobs {
             break
         }
-        // Brief pause while sibling worker finishes an upstream package
-        let mut pause: i64 = 0
-        while pause < 64 { pause += 1 }
+        // Warm graphs often end in a serial chain of dirty packages. Give
+        // short jobs a chance to publish work, then stop contending with
+        // the active workers for CPU time and the shared queue heads.
+        idle_polls += 1
+        if idle_polls >= 256 {
+            unsafe { keel_rt_host_sleep_ms(1) }
+            idle_polls = 0
+        }
     }
 }
 
