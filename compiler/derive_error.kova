@@ -1,6 +1,7 @@
 package kova_stage1
 
 import runtime_abi
+import derive_common
 import state
 import kinds
 import lexer
@@ -8,30 +9,6 @@ import templates
 import annotations
 import hir_derive
 import stage1.storage.vec.{DomainVec}
-
-fn derive_snake_case(name: String) -> String {
-    let out = buf_new()
-    let len = str_len(name)
-    let mut i: i64 = 0
-    while i < len {
-        let ch = str_at(name, i)
-        if ch >= 65 && ch <= 90 {
-            if i > 0 {
-                let prev = str_at(name, i - 1)
-                let next = if i + 1 < len { str_at(name, i + 1) } else { 0 }
-                if (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57) ||
-                    (prev >= 65 && prev <= 90 && next >= 97 && next <= 122) {
-                    buf_push_byte(out, 95)
-                }
-            }
-            buf_push_byte(out, ch + 32)
-        } else {
-            buf_push_byte(out, ch)
-        }
-        i += 1
-    }
-    return buf_as_str(out)
-}
 
 fn install_error_display_trait(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, starts: i64, pos: i64) {
     if lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, "ErrorDisplay") >= 0 { return }
@@ -45,14 +22,8 @@ fn install_error_display_trait(input_scope: InputScope, decl_scope: DeclScope, f
     let _start: i64 = ivec_push(starts, start)
 }
 
-fn error_display_trait_id(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope) -> i64 {
-    let qualified = lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, "std.err.ErrorDisplay")
-    if qualified >= 0 { return qualified }
-    return lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, "ErrorDisplay")
-}
-
 fn error_payload_supports_error_display(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64) -> i64 {
-    let trait_ty = error_display_trait_id(input_scope, decl_scope, frame_scope, emit_scope)
+    let trait_ty = derive_trait_id(input_scope, decl_scope, frame_scope, emit_scope, "std.err", "ErrorDisplay")
     let target = pointee_type(decl_scope, ty)
     if trait_ty >= 0 && implements_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, trait_ty, target) {
         return trait_ty
@@ -232,12 +203,7 @@ fn error_register_into_trait(input_scope: InputScope, decl_scope: DeclScope, fra
     state_set_active_impl(frame_scope, impl_saved)
     state_set_active_impl_owner(frame_scope, owner_saved)
     set_pos(frame_scope, saved)
-    let pkg = package_name(input_scope, pos)
-    if !str_eq(pkg, "") {
-        let q = lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, pkg + "." + trait_name)
-        if q >= 0 { return q }
-    }
-    return lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, trait_name)
+    return derive_trait_id(input_scope, decl_scope, frame_scope, emit_scope, package_name(input_scope, pos), trait_name)
 }
 
 fn append_error_recipe(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, pos: i64, body: DomainVec[DerivePiece], impls: DomainVec[DerivePiece], methods: i64) {
@@ -245,17 +211,15 @@ fn append_error_recipe(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0827", "`@derive(Error)` is only supported on enums")
         return
     }
-    let err_trait = error_display_trait_id(input_scope, decl_scope, frame_scope, emit_scope)
+    let err_trait = derive_trait_id(input_scope, decl_scope, frame_scope, emit_scope, "std.err", "ErrorDisplay")
     if err_trait < 0 {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0827", "`@derive(Error)` requires `ErrorDisplay` trait in scope")
         return
     }
     let owner = DeriveArg.Type(ty)
-    let entry = aggregate_entry(decl_scope, ty)
-    let variants = ivec_get(entry, 12)
     let names = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
     let types = member_types(decl_scope, ty)
-    let enum_name = if aggregate_arguments(decl_scope, ty) == 0 { aggregate_name(decl_scope, ty) } else { aggregate_base_name(input_scope, decl_scope, ty) }
+    let enum_name = derive_owner_name(input_scope, decl_scope, ty)
 
     // 1. Generate `impl ErrorDisplay for Enum`
     let _m1 = svec_push(methods, "error_code")
@@ -266,41 +230,28 @@ fn append_error_recipe(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     derive_emit(impls, "pub fn error_code(self) -> String {\nmatch self {\n", [])
     let from_indices = ivec_new()
     let from_types = ivec_new()
-    let codes = svec_new()
-    let templates = svec_new()
-    let has_templates = ivec_new()
-    let mut i: i64 = 0
-    while i < ivec_len(variants) {
-        let info = ivec_get(variants, i)
-        let vpos = ivec_get(info, 0)
-        let vname = svec_get(names, i)
+    let messages = DomainVec[DerivePiece].create()
+    defer messages.drop()
+    for i in 0..svec_len(names) {
+        let variant = meta_member(decl_scope, ty, names, i)
+        let vpos = variant.subject
+        let vname = variant.name
         let payload = ivec_get(types, i)
         let default_code = derive_snake_case(vname)
         let err_ann = annotation_named(decl_scope, vpos, "error")
         let mut code = default_code
         let mut tmpl = ""
-        let mut has_tmpl: i64 = 0
+        let mut has_tmpl = false
         if err_ann != 0 {
             let (ok, parsed_code, parsed_msg) = error_parse_variant_annotation(input_scope, frame_scope, report_scope, request_scope, err_ann, default_code)
             if ok {
                 code = parsed_code
                 tmpl = parsed_msg
-                has_tmpl = 1
+                has_tmpl = true
             }
         }
-        let _c = svec_push(codes, code)
-        let _t = svec_push(templates, tmpl)
-        let _h = ivec_push(has_templates, has_tmpl)
-
         derive_emit(impls, ".@", [DeriveArg.Name(vname)])
-        if ivec_len(payload) > 0 {
-            derive_emit(impls, "(", [])
-            for j in 0..ivec_len(payload) {
-                if j > 0 { derive_emit(impls, ", ", []) }
-                derive_emit(impls, "_", [])
-            }
-            derive_emit(impls, ")", [])
-        }
+        derive_payload_pattern(impls, payload, true)
         derive_emit(impls, " => { return @ },\n", [DeriveArg.Text(code)])
 
         let from_ann = annotation_named(decl_scope, vpos, "from")
@@ -317,49 +268,28 @@ fn append_error_recipe(input_scope: InputScope, decl_scope: DeclScope, frame_sco
                 }
             }
         }
-        i += 1
-    }
-    derive_emit(impls, "}\n}\n", [])
 
-    // error_message(self) -> String
-    derive_emit(impls, "pub fn error_message(self) -> String {\nmatch self {\n", [])
-    i = 0
-    while i < ivec_len(variants) {
-        let info = ivec_get(variants, i)
-        let vpos = ivec_get(info, 0)
-        let vnames = ivec_get(info, 3)
-        let vname = svec_get(names, i)
-        let payload = ivec_get(types, i)
+        let vnames = variant.payload_names
         let sensitive = sensitive_member(decl_scope, ty, i)
-        derive_emit(impls, ".@", [DeriveArg.Name(vname)])
+        derive_emit(messages, ".@", [DeriveArg.Name(vname)])
+        derive_payload_pattern(messages, payload, sensitive)
         if sensitive {
-            if ivec_len(payload) > 0 {
-                derive_emit(impls, "(", [])
-                for j in 0..ivec_len(payload) {
-                    if j > 0 { derive_emit(impls, ", ", []) }
-                    derive_emit(impls, "_", [])
-                }
-                derive_emit(impls, ")", [])
-            }
-            derive_emit(impls, " => { return \"[REDACTED]\" },\n", [])
+            derive_emit(messages, " => { return \"[REDACTED]\" },\n", [])
         } else {
-            derive_payload_bindings(impls, payload)
-            derive_emit(impls, " => {\n", [])
-            if ivec_get(has_templates, i) != 0 {
-                let err_ann = annotation_named(decl_scope, vpos, "error")
-                let err_pos = if err_ann != 0 { ivec_get(err_ann, 0) } else { vpos }
-                error_emit_message_body(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, impls, svec_get(templates, i), payload, vnames, err_pos)
+            derive_emit(messages, " => {\n", [])
+            if has_tmpl {
+                let err_pos = ivec_get(err_ann, 0)
+                error_emit_message_body(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, messages, tmpl, payload, vnames, err_pos)
             } else if ivec_len(payload) == 1 && (ivec_get(payload, 0) == 1 ||
                 error_payload_supports_error_display(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(payload, 0)) != -2) {
-                error_emit_message_body(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, impls, "{0}", payload, vnames, vpos)
+                error_emit_message_body(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, messages, "{0}", payload, vnames, vpos)
             } else {
-                derive_emit(impls, "return @\n", [DeriveArg.Text(enum_name + "." + vname)])
+                derive_emit(messages, "return @\n", [DeriveArg.Text(enum_name + "." + vname)])
             }
-            derive_emit(impls, "},\n", [])
+            derive_emit(messages, "},\n", [])
         }
-        i += 1
     }
-    derive_emit(impls, "}\n}\n}\n", [])
+    derive_emit(impls, "}\n}\npub fn error_message(self) -> String {\nmatch self {\n@}\n}\n}\n", [DeriveArg.Code(messages)])
 
     // 2. Generate `@from` conversions (`impl From[Inner] for Enum` when generic From[T] is present,
     //    or sealed `__KovaErrorFrom_<id>` + `Enum.from(...)` for standalone Stage-1 compatibility)

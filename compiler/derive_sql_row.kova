@@ -17,17 +17,6 @@ struct SqlFieldSpec {
     valid: bool,
 }
 
-fn sql_row_annotation(decl_scope: DeclScope, subject: i64) -> i64 {
-    let records = annotations_at(annotation_table_of(decl_scope), subject)
-    let mut i: i64 = 0
-    while i < ivec_len(records) {
-        let entry = ivec_get(records, i)
-        if annotation_base_matches(annotation_name(entry), "sql") { return entry }
-        i += 1
-    }
-    return 0
-}
-
 fn sql_row_parse_field_spec(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, field_name: String, entry: i64) -> SqlFieldSpec {
     let mut spec = SqlFieldSpec { col_name: field_name, has_rename: false, flatten: false, as_json: false, valid: true }
     if entry == 0 { return spec }
@@ -94,12 +83,6 @@ fn sql_row_has_variant(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     if enum_ty < 0 || aggregate_kind(decl_scope, enum_ty) != AGG_ENUM { return false }
     let names = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, enum_ty)
     return find_member_name(names, variant) >= 0
-}
-
-fn sql_row_lookup_trait(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, name: String) -> i64 {
-    let q = lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, "x.sql." + name)
-    if q >= 0 { return q }
-    return lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, name)
 }
 
 fn sql_row_scanner_supports(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, scanner_trait: i64, ty: i64) -> bool {
@@ -174,19 +157,17 @@ fn sql_row_collect_struct(input_scope: InputScope, decl_scope: DeclScope, frame_
     for a in 0..ivec_len(ancestors) { let _c = ivec_push(next_anc, ivec_get(ancestors, a)) }
     let _p = ivec_push(next_anc, record_ty)
 
-    let entry = aggregate_entry(decl_scope, record_ty)
-    let f_entries = ivec_get(entry, 12)
     let f_names = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, record_ty)
-    let f_types = member_types(decl_scope, record_ty)
     let count = svec_len(f_names)
 
     derive_emit(ctor_out, "@ { ", [DeriveArg.Type(record_ty)])
     let mut i: i64 = 0
     while i < count {
-        let fname = svec_get(f_names, i)
-        let fty = ivec_get(f_types, i)
-        let fpos = ivec_get(ivec_get(f_entries, i), 0)
-        let ann = sql_row_annotation(decl_scope, fpos)
+        let field = meta_member(decl_scope, record_ty, f_names, i)
+        let fname = field.name
+        let fty = field.ty
+        let fpos = field.subject
+        let ann = annotation_by_base(decl_scope, fpos, "sql")
         let spec = sql_row_parse_field_spec(input_scope, frame_scope, report_scope, request_scope, fname, ann)
         if !spec.valid { return false }
         if i > 0 { derive_emit(ctor_out, ", ", []) }
@@ -264,7 +245,7 @@ fn append_sql_row_recipe(input_scope: InputScope, decl_scope: DeclScope, frame_s
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0827", "`@derive(SqlRow)` requires a concrete struct")
         return
     }
-    let model_trait = sql_row_lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, "SqlRowModel")
+    let model_trait = derive_trait_id(input_scope, decl_scope, frame_scope, emit_scope, "x.sql", "SqlRowModel")
     if model_trait < 0 {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0827", "`@derive(SqlRow)` requires `SqlRowModel` (e.g. `import x.sql`)")
         return
@@ -300,7 +281,7 @@ fn append_sql_row_recipe(input_scope: InputScope, decl_scope: DeclScope, frame_s
     }
     let sql_val_ty = type_component(decl_scope, read_ret_ty, 0)
     let scan_err_ty = type_component(decl_scope, read_ret_ty, 1)
-    let scanner_trait = sql_row_lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, "SqlScanner")
+    let scanner_trait = derive_trait_id(input_scope, decl_scope, frame_scope, emit_scope, "x.sql", "SqlScanner")
 
     let col_names = svec_new()
     let fields_out = DomainVec[DerivePiece].create()
@@ -344,7 +325,7 @@ fn append_sql_row_recipe(input_scope: InputScope, decl_scope: DeclScope, frame_s
     derive_emit(impls, ")\n    }\n}\n", [])
 
     // Also emit ergonomic `from_row` when `SqlRow` is in scope and `from_row` is not manually defined.
-    let sql_row_trait = sql_row_lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, "SqlRow")
+    let sql_row_trait = derive_trait_id(input_scope, decl_scope, frame_scope, emit_scope, "x.sql", "SqlRow")
     if sql_row_trait >= 0 && lookup_fn(decl_table_of(decl_scope), method_name(input_scope, decl_scope, ty, "from_row")) < 0 &&
         !pattern_keys_have(methods, "from_row") {
         let has_mapping = lookup_aggregate_template(input_scope, decl_scope, emit_scope, "x.sql.SqlRowMapping") != 0 ||
