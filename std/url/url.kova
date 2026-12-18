@@ -99,19 +99,66 @@ fn url_parse_port(raw: String, start: i64, end: i64) -> Result[Option[i64], UrlE
     return Ok(Some(value))
 }
 
+fn url_is_sub_delim(ch: i64) -> bool {
+    return ch == 33 || ch == 36 || ch == 38 || ch == 39 || ch == 40 || ch == 41 ||
+        ch == 42 || ch == 43 || ch == 44 || ch == 59 || ch == 61
+}
+
+fn url_valid_userinfo_range(base: i64, size: i64, start: i64, end: i64) -> bool {
+    let mut index = start
+    while index < end {
+        let ch = url_load(base, size, index)
+        if ch == 37 {
+            if index + 2 >= end || !url_is_hex(url_load(base, size, index + 1)) ||
+                !url_is_hex(url_load(base, size, index + 2)) {
+                return false
+            }
+            index += 3
+        } else if url_is_unreserved(ch) || url_is_sub_delim(ch) || ch == 58 {
+            index += 1
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+// RFC 3986 reg-name: *( unreserved / pct-encoded / sub-delims ).
+// Raw non-ASCII bytes are rejected; internationalized hosts must use
+// Punycode (IDNA) or percent-encoding.
+fn url_valid_reg_name_range(base: i64, size: i64, start: i64, end: i64) -> bool {
+    let mut index = start
+    while index < end {
+        let ch = url_load(base, size, index)
+        if ch == 37 {
+            if index + 2 >= end || !url_is_hex(url_load(base, size, index + 1)) ||
+                !url_is_hex(url_load(base, size, index + 2)) {
+                return false
+            }
+            index += 3
+        } else if url_is_unreserved(ch) || url_is_sub_delim(ch) {
+            index += 1
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
 fn url_parse_authority(raw: String, start: i64, end: i64) -> Result[AuthorityParts, UrlErr] {
     if start >= end {
         return Err(UrlErr.InvalidHost)
     }
     let base = url_base(raw)
     let size = url_size(raw)
-    let mut userinfo_end = start
     let at = url_find_last_char(raw, 64, start, end)
     let mut host_start = start
     let mut username = ""
     let mut password: Option[String] = None
     if at >= 0 {
-        userinfo_end = at
+        if !url_valid_userinfo_range(base, size, start, at) {
+            return Err(UrlErr.InvalidHost)
+        }
         let colon = url_find_char(raw, 58, start, at)
         if colon >= 0 {
             username = url_slice(raw, start, colon)
@@ -143,11 +190,13 @@ fn url_parse_authority(raw: String, start: i64, end: i64) -> Result[AuthorityPar
         }
     } else {
         let colon = url_find_char(raw, 58, host_start, end)
+        let host_end = if colon >= 0 { colon } else { end }
+        if !url_valid_reg_name_range(base, size, host_start, host_end) {
+            return Err(UrlErr.InvalidHost)
+        }
+        host = url_slice(raw, host_start, host_end)
         if colon >= 0 {
-            host = url_slice(raw, host_start, colon)
             port_start = colon + 1
-        } else {
-            host = url_slice(raw, host_start, end)
         }
     }
     if host == "" {
