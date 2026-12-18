@@ -14,6 +14,9 @@
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/PatternMatch.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/DiagnosticPrinter.h>
 #include <llvm/IR/LLVMContext.h>
@@ -818,6 +821,33 @@ struct FoldAggregatePhi : llvm::OptionalPassInfoMixin<FoldAggregatePhi> {
     }
 };
 
+// Keep the overflow bit of checked_add(x, a), but let its value plus a
+// constant b run independently as x + (a + b) modulo the integer width.
+struct FoldCheckedOffset : llvm::OptionalPassInfoMixin<FoldCheckedOffset> {
+    llvm::PreservedAnalyses run(llvm::Function& fn, llvm::FunctionAnalysisManager&) {
+        using namespace llvm::PatternMatch;
+        bool changed = false;
+        for (auto& inst : llvm::instructions(fn)) {
+            llvm::Value* pair;
+            llvm::ConstantInt* offset;
+            if (!match(&inst, m_Add(m_OneUse(m_ExtractValue<0>(m_Value(pair))), m_ConstantInt(offset))))
+                continue;
+            auto* sum = llvm::dyn_cast<llvm::WithOverflowInst>(pair);
+            if (!sum || sum->getBinaryOp() != llvm::Instruction::Add) continue;
+            auto* base = llvm::dyn_cast<llvm::ConstantInt>(sum->getRHS());
+            if (!base) continue;
+            // The check and the new add must agree even for an undef input.
+            auto* x = llvm::IRBuilder<>(sum).CreateFreeze(sum->getLHS());
+            sum->setArgOperand(0, x);
+            inst.dropPoisonGeneratingFlags();
+            inst.setOperand(0, x);
+            inst.setOperand(1, llvm::ConstantInt::get(fn.getContext(), base->getValue() + offset->getValue()));
+            changed = true;
+        }
+        return changed ? llvm::PreservedAnalyses::allInSet<llvm::CFGAnalyses>() : llvm::PreservedAnalyses::all();
+    }
+};
+
 void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level, uint32_t sanitizer) {
     if (sanitizer != KEEL_LLVM_BRIDGE_SANITIZER_NONE) {
         const auto attribute = sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS
@@ -829,10 +859,14 @@ void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level, u
         }
     }
     llvm::PassBuilder builder(cgu.machine.get());
-    if (level == llvm::OptimizationLevel::O3)
+    if (level == llvm::OptimizationLevel::O3) {
         builder.registerPeepholeEPCallback([](llvm::FunctionPassManager& passes, auto) {
             passes.addPass(FoldAggregatePhi());
         });
+        builder.registerScalarOptimizerLateEPCallback([](llvm::FunctionPassManager& passes, auto) {
+            passes.addPass(FoldCheckedOffset());
+        });
+    }
     llvm::ModulePassManager pipeline;
     pipeline.addPass(level == llvm::OptimizationLevel::O0
         ? builder.buildO0DefaultPipeline(level)
