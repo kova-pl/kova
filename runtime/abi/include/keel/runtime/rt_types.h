@@ -181,6 +181,7 @@ int64_t keel_json_scan_unescaped(int64_t address, int64_t len);
 int64_t keel_json_scan_string_run(int64_t address, int64_t size, int64_t pos);
 void keel_buf_push_span(int64_t h, const uint8_t* s, size_t n);
 size_t keel_buf_byte_len(int64_t h);
+void keel_json_push_integer(int64_t h, uint64_t bits, bool negative);
 void keel_buf_push_i64(int64_t h, int64_t v);
 int keel_format_snprintf(char* output, size_t capacity, const char* format, ...);
 #if !defined(KEEL_WASM_MINIMAL)

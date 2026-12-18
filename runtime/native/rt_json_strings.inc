@@ -183,3 +183,28 @@ KEEL_WASM_ABI bool keel_json_key_equal(const char* source, int64_t start, const 
     return !size || memcmp(source + start, expected, (size_t)size) == 0;
 #endif
 }
+
+// Two decimal digits per division, then one contiguous append. Unsigned
+// subtraction also handles the magnitude of INT64_MIN.
+KEEL_WASM_ABI void keel_json_push_integer(int64_t h, uint64_t bits, bool negative) {
+    static const char pairs[] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    uint8_t scratch[24];
+    uint8_t* end = scratch + sizeof(scratch);
+    uint8_t* out = end;
+    uint64_t n = negative ? 0 - bits : bits;
+    while (n >= 100) {
+        unsigned offset = 2 * (unsigned)(n % 100);
+        *--out = pairs[offset + 1];
+        *--out = pairs[offset];
+        n /= 100;
+    }
+    *--out = pairs[2 * n + 1];
+    if (n >= 10) *--out = pairs[2 * n];
+    if (negative) *--out = '-';
+    keel_buf_push_span(h, out, (size_t)(end - out));
+}
