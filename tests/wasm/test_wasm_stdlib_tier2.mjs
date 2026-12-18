@@ -421,6 +421,116 @@ async function verifyBoundedWasiRandom(module) {
   wasm.keel_bytes_destroy(buffer)
 }
 
+function verifyAlignedAlloc(wasm, {wasm64}) {
+  const toSize = wasm64 ? value => BigInt(value) : value => Number(value)
+  const toUnsigned = wasm64 ? value => BigInt.asUintN(64, value) : value => value >>> 0
+  const zero = toSize(0)
+  const minAlign = toSize(16)
+  const sizeMax = wasm64 ? (1n << 64n) - 1n : 0xffffffff
+  const maxPow2 = wasm64 ? (1n << 63n) : 0x80000000
+  const maxPageBytes = wasm64 ? ((1n << 64n) - 65536n) : 0xffff0000
+  const expectedType = wasm64 ? "bigint" : "number"
+
+  const alloc = (alignment, size) => {
+    const ptr = wasm.keel_wasm_aligned_alloc(alignment, size)
+    assert.equal(typeof ptr, expectedType)
+    return toUnsigned(ptr)
+  }
+
+  const baseline = alloc(minAlign, toSize(64))
+  assert.notEqual(baseline, zero)
+  assert.equal(baseline % minAlign, zero)
+  new Uint8Array(wasm.memory.buffer, Number(baseline), 64).fill(0x5a)
+
+  for (const invalidAlignment of [
+    toSize(0), toSize(3), toSize(5), toSize(6), toSize(12), toSize(15),
+    toSize(17), toSize(24), toSize(48), toSize(96), sizeMax,
+  ]) {
+    assert.equal(alloc(invalidAlignment, toSize(16)), zero, `alignment=${invalidAlignment} size=16`)
+    assert.equal(alloc(invalidAlignment, zero), zero, `alignment=${invalidAlignment} size=0`)
+  }
+
+  for (const [alignment, size] of [
+    [minAlign, sizeMax],
+    [minAlign, wasm64 ? sizeMax - 15n : sizeMax - 15],
+    [minAlign, wasm64 ? sizeMax - 31n : sizeMax - 31],
+    [toSize(64), wasm64 ? sizeMax - 64n : sizeMax - 64],
+    [toSize(4096), wasm64 ? sizeMax - 4096n : sizeMax - 4096],
+    [maxPow2, toSize(1)],
+    [maxPow2, maxPow2],
+    [minAlign, maxPageBytes],
+    [toSize(4096), maxPageBytes],
+  ]) {
+    assert.equal(alloc(alignment, size), zero, `overflow alignment=${alignment} size=${size}`)
+  }
+
+  const held = []
+  for (const smallAlignment of [toSize(1), toSize(2), toSize(4), toSize(8)]) {
+    const ptr = alloc(smallAlignment, toSize(32))
+    assert.notEqual(ptr, zero, `small alignment=${smallAlignment}`)
+    assert.equal(ptr % minAlign, zero, `small alignment=${smallAlignment} promoted to 16`)
+    new Uint8Array(wasm.memory.buffer, Number(ptr), 32).fill(Number(smallAlignment))
+    held.push({ptr, len: 32, fill: Number(smallAlignment)})
+  }
+
+  for (const [alignment, size] of [
+    [toSize(16), toSize(24)],
+    [toSize(32), toSize(48)],
+    [toSize(64), toSize(128)],
+    [toSize(4096), toSize(512)],
+    [toSize(4096), toSize(70_000)],
+  ]) {
+    const ptr = alloc(alignment, size)
+    assert.notEqual(ptr, zero, `alignment=${alignment} size=${size}`)
+    assert.equal(ptr % alignment, zero, `alignment=${alignment} satisfied`)
+    const len = Number(size)
+    const view = new Uint8Array(wasm.memory.buffer, Number(ptr), len)
+    view[0] = 0xa1
+    view[len - 1] = 0x1a
+    held.push({ptr, len, first: 0xa1, last: 0x1a})
+  }
+
+  for (const alignment of [toSize(1), toSize(8), toSize(16), toSize(64), toSize(4096)]) {
+    const ptr = alloc(alignment, zero)
+    assert.notEqual(ptr, zero, `zero-size alignment=${alignment}`)
+    const expectedAlign = alignment < minAlign ? minAlign : alignment
+    assert.equal(ptr % expectedAlign, zero, `zero-size alignment=${alignment} satisfied`)
+    new Uint8Array(wasm.memory.buffer, Number(ptr), 1)[0] = 0x7f
+    wasm.free(ptr)
+  }
+
+  assert.deepEqual(new Uint8Array(wasm.memory.buffer, Number(baseline), 64), new Uint8Array(64).fill(0x5a))
+  for (const entry of held) {
+    const view = new Uint8Array(wasm.memory.buffer, Number(entry.ptr), entry.len)
+    if (entry.fill !== undefined) {
+      assert.deepEqual(view, new Uint8Array(entry.len).fill(entry.fill))
+    } else {
+      assert.equal(view[0], entry.first)
+      assert.equal(view[entry.len - 1], entry.last)
+    }
+    wasm.free(entry.ptr)
+  }
+  wasm.free(baseline)
+
+  const m = toUnsigned(wasm.malloc(toSize(40)))
+  assert.notEqual(m, zero)
+  assert.equal(m % minAlign, zero)
+  new Uint8Array(wasm.memory.buffer, Number(m), 40).fill(0x33)
+  const grown = toUnsigned(wasm.realloc(m, toSize(128)))
+  assert.notEqual(grown, zero)
+  assert.equal(grown % minAlign, zero)
+  assert.deepEqual(new Uint8Array(wasm.memory.buffer, Number(grown), 40), new Uint8Array(40).fill(0x33))
+  wasm.free(grown)
+
+  const zeroed = toUnsigned(wasm.calloc(toSize(16), toSize(8)))
+  assert.notEqual(zeroed, zero)
+  assert.equal(zeroed % minAlign, zero)
+  assert.deepEqual(new Uint8Array(wasm.memory.buffer, Number(zeroed), 128), new Uint8Array(128))
+  wasm.free(zeroed)
+
+  assert.equal(toUnsigned(wasm.calloc(sizeMax, toSize(2))), zero)
+}
+
 async function verifyExhaustedWasiRandom(module) {
   const {wasm, state} = await instantiateWasi(module)
   const count = 70_001
@@ -599,6 +709,39 @@ test("Tier 2 WebAssembly stdlib", async t => {
     const capped = await loadModule(cappedPath, [monotonicImport, wallImport, randomImport])
     await verifyBoundedWasiRandom(capped)
     await verifyExhaustedWasiRandom(capped)
+  })
+  await t.test("wasm32 aligned allocator ABI validation and overflow bounds", async () => {
+    const wasmPath = join(work, "allocator-wasm32.wasm")
+    const allocExports = ["keel_wasm_aligned_alloc", "malloc", "calloc", "realloc", "free"]
+    run(linker, [
+      "--no-entry", "--gc-sections", "--max-memory=2097152",
+      ...allocExports.map(name => `--export=${name}`),
+      join(buildDir, "libkeel_rt_micro_wasm32.a"),
+      "-o", wasmPath,
+    ], work)
+    const {exports} = await WebAssembly.instantiate(await loadModule(wasmPath))
+    verifyAlignedAlloc(exports, {wasm64: false})
+  })
+  await t.test("wasm64 aligned allocator ABI validation and overflow bounds", async t => {
+    const archive = join(buildDir, "libkeel_rt_micro_wasm64.a")
+    if (!existsSync(archive)) {
+      t.skip("libkeel_rt_micro_wasm64.a is not present in build directory")
+      return
+    }
+    if (!WebAssembly.validate(wasm64Probe())) {
+      t.skip("memory64 is not supported by this Node runtime")
+      return
+    }
+    const wasmPath = join(work, "allocator-wasm64.wasm")
+    const allocExports = ["keel_wasm_aligned_alloc", "malloc", "calloc", "realloc", "free"]
+    run(linker, [
+      "--no-entry", "--gc-sections", "-mwasm64", "--max-memory=2097152",
+      ...allocExports.map(name => `--export=${name}`),
+      archive,
+      "-o", wasmPath,
+    ], work)
+    const {exports} = await WebAssembly.instantiate(await loadModule(wasmPath))
+    verifyAlignedAlloc(exports, {wasm64: true})
   })
 
   const stage0 = process.argv[3] ? resolve(process.argv[3]) : undefined
