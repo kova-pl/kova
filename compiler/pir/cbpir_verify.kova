@@ -17,7 +17,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_MOD_HAS_CORO, CBPIR_MOD_HAS_TLS,
     CBPIR_NONE,
     CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CLOSURE,
-    CBPIR_OP_CONST, CBPIR_OP_DEFER, CBPIR_OP_FN_ADDR, CBPIR_OP_IF_EXPR,
+    CBPIR_OP_CONST, CBPIR_OP_DEFER, CBPIR_OP_EXPR_STMT, CBPIR_OP_FN_ADDR, CBPIR_OP_IF_EXPR,
     CBPIR_OP_INVOKE, CBPIR_OP_MAKE_DYN, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM,
     CBPIR_OP_SELECT_WAIT, CBPIR_OP_SIZEOF, CBPIR_OP_ALIGNOF,
     CBPIR_OP_SUSPEND_CHUNK, CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND,
@@ -26,6 +26,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_ERRUNION, CBPIR_TY_FNPTR, CBPIR_TY_I32, CBPIR_TY_OPT, CBPIR_TY_PTR,
     CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_SLICE,
     CBPIR_TY_SLICE_MUT, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
+    CBPIR_XTAG_BINDING, CBPIR_XTAG_VALUE,
     cbpir_read_block, cbpir_read_const, cbpir_read_extra_u32, cbpir_read_file,
     cbpir_read_func, cbpir_read_global, cbpir_read_inst, cbpir_read_pod,
     cbpir_read_section_dir, cbpir_read_sym_str, cbpir_read_type, cbpir_validate_blob,
@@ -149,6 +150,63 @@ fn ver_is_suspend_op(op: u16) -> bool {
     return op == CBPIR_OP_SUSPEND_YIELD || op == CBPIR_OP_SUSPEND_SLEEP ||
         op == CBPIR_OP_SUSPEND_RECV || op == CBPIR_OP_SUSPEND_SEND ||
         op == CBPIR_OP_SUSPEND_CHUNK || op == CBPIR_OP_SELECT_WAIT
+}
+
+fn ver_pod_has_value_id(blob: DomainBytes, p_insts_start: i64, p_insts_len: i64, ins_count: i64, val_id: u32) -> bool {
+    if val_id == CBPIR_NONE { return false }
+    if ver_i64(val_id) < p_insts_len { return true }
+    let mut k: i64 = 0
+    while k < p_insts_len {
+        let idx = p_insts_start + k
+        if idx < 0 || idx >= ins_count { return false }
+        let ins = cbpir_read_inst(blob, ver_u32(idx)) catch { return false }
+        if ins.result_id == val_id { return true }
+        k += 1
+    }
+    return false
+}
+
+fn ver_verify_expr_stmt(blob: DomainBytes, mut rep: CbpirVerifyReport, op0: u32, op1: u32,
+                        ext_count: i64, p_insts_start: i64, p_insts_len: i64, ins_count: i64) -> CbpirVerifyReport {
+    let es = ver_i64(op0)
+    let el = ver_i64(op1)
+    if el == 0 {
+        return ver_add_err(rep, "cbpir_verify: EXPR_STMT requires non-empty tagged args")
+    }
+    if es + el > ext_count {
+        return ver_add_err(rep, "cbpir_verify: EXPR_STMT tagged args out of ExtraU32Tab bounds")
+    }
+    let mut pos: i64 = 0
+    let mut saw_value = false
+    while pos < el {
+        let tag = cbpir_read_extra_u32(blob, ver_u32(es + pos)) catch err {
+            return ver_add_err(rep, err)
+        }
+        if tag == CBPIR_XTAG_BINDING {
+            if pos + 3 > el {
+                return ver_add_err(rep, "cbpir_verify: EXPR_STMT truncated XTAG_BINDING arg")
+            }
+            pos += 3
+        } else {
+            if pos + 2 > el {
+                return ver_add_err(rep, "cbpir_verify: EXPR_STMT truncated tagged arg")
+            }
+            let payload = cbpir_read_extra_u32(blob, ver_u32(es + pos + 1)) catch err {
+                return ver_add_err(rep, err)
+            }
+            if tag == CBPIR_XTAG_VALUE {
+                saw_value = true
+                if !ver_pod_has_value_id(blob, p_insts_start, p_insts_len, ins_count, payload) {
+                    rep = ver_add_err(rep, "cbpir_verify: EXPR_STMT VALUE operand out of pod inst range")
+                }
+            }
+            pos += 2
+        }
+    }
+    if !saw_value {
+        rep = ver_add_err(rep, "cbpir_verify: EXPR_STMT missing VALUE operand")
+    }
+    return rep
 }
 
 pub fn cbpir_verify_detailed(blob: DomainBytes) -> CbpirVerifyReport {
@@ -537,6 +595,8 @@ pub fn cbpir_verify_detailed(blob: DomainBytes) -> CbpirVerifyReport {
                 if ver_i64(ins.op0) >= cst_count {
                     rep = ver_add_err(rep, "cbpir_verify: CONST op0 out of ConstTab bounds")
                 }
+            } else if ins.opcode == CBPIR_OP_EXPR_STMT {
+                rep = ver_verify_expr_stmt(blob, rep, ins.op0, ins.op1, ext_count, p_insts_start, p_insts_len, ins_count)
             } else if ins.opcode == CBPIR_OP_DEFER {
                 if !owner_has_defer {
                     rep = ver_add_err(rep, "cbpir_verify: DEFER instruction in function without CBPIR_FN_HAS_DEFER")
