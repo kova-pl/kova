@@ -2,7 +2,49 @@
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
-#ifndef _WIN32
+#ifdef KD_BRIDGE_LOADER
+#include <dlfcn.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+static void *bridge;
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static void open_bridge(void) {
+    char path[PATH_MAX], full[PATH_MAX];
+#ifdef __APPLE__
+    uint32_t size = sizeof path;
+    if (_NSGetExecutablePath(path, &size)) abort();
+#else
+    ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
+    if (n <= 0) abort();
+    path[n] = 0;
+#endif
+    if (!realpath(path, full)) abort();
+    char *base = strrchr(full, '/') + 1;
+    if ((size_t)(base - full) + sizeof KD_BRIDGE_NAME > sizeof full) abort();
+    strcpy(base, KD_BRIDGE_NAME);
+    bridge = dlopen(full, RTLD_LOCAL | RTLD_NOW);
+    if (!bridge) {
+        fprintf(stderr, "kova: cannot load LLVM bridge: %s\n", dlerror());
+        abort();
+    }
+}
+void *kd_bridge_symbol(const char *name) {
+    pthread_once(&once, open_bridge);
+    void *symbol = dlsym(bridge, name);
+    if (!symbol) {
+        fprintf(stderr, "kova: missing LLVM bridge symbol: %s\n", name);
+        abort();
+    }
+    return symbol;
+}
+#elif !defined(_WIN32)
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
