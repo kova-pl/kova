@@ -400,10 +400,12 @@ typedef enum {
 
 typedef struct {
     keel_coro_frame_hdr_t hdr;
+    keel_task_ctx_t* owner;
     uint64_t state[64]; /* 512B pinned storage for Kova SlWaitState (<= 368B) */
     uint64_t deadline_ns;
     int32_t* out;
     void* extra_ptr;
+    void* sf_flight;
     void** token_out;
     int64_t* value_out;
     bool* shared_out;
@@ -415,17 +417,25 @@ typedef struct {
 
 static void sl_waitop_cancel_hook(void* arg) {
     sl_waitop_frame_t* f = (sl_waitop_frame_t*)arg;
-    keel_task_ctx_t* ctx = keel_sl_current_ctx();
     if (!f || !f->armed) return;
+    keel_task_ctx_t* ctx = f->owner ? f->owner : keel_sl_current_ctx();
     f->armed = false;
+    int32_t outcome = SL_WAIT_CANCELED;
     if (ctx) {
-        (void)kova_sl_wait_finish_stackless(f->state, &ctx->wait_op, false, true);
+        outcome = kova_sl_wait_finish_stackless(f->state, &ctx->wait_op, false, true);
     }
     if (f->kind == SL_WAITOP_SINGLEFLIGHT && f->extra_ptr) {
-        free(f->extra_ptr);
+        void* call_addr = f->extra_ptr;
         f->extra_ptr = NULL;
-    }
-    if (f->kind == SL_WAITOP_RWLOCK_EXCL && f->extra_ptr) {
+        void* token = NULL;
+        int64_t val = 0;
+        bool shared = false;
+        int32_t sf_res = keel_singleflight_finish_stackless(call_addr, outcome,
+                                                            &token, &val, &shared);
+        if (sf_res == 7 && token) {
+            keel_singleflight_commit(token, f->sf_flight, 0, false);
+        }
+    } else if (f->kind == SL_WAITOP_RWLOCK_EXCL && outcome != SL_WAIT_READY && f->extra_ptr) {
         kova_sl_rwlock_republish_exclusive(f->extra_ptr);
     }
 }
@@ -484,7 +494,10 @@ static int32_t sl_waitop_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) 
 
 static int32_t sl_waitop_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     sl_waitop_frame_t* f = (sl_waitop_frame_t*)h;
-    if (ctx && ctx->park_cancel_arg == f) keel_sl_park_clear(ctx);
+    keel_task_ctx_t* owner = f->owner ? f->owner : ctx;
+    if (!f->owner) f->owner = ctx;
+    if (owner && owner->park_cancel_arg == f) keel_sl_park_clear(owner);
+    if (ctx && ctx != owner && ctx->park_cancel_arg == f) keel_sl_park_clear(ctx);
     sl_waitop_cancel_hook(f);
     keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
     return KEEL_POLL_READY;
@@ -493,7 +506,10 @@ static int32_t sl_waitop_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
 static sl_waitop_frame_t* waitop_frame_alloc(keel_task_ctx_t* ctx, uint32_t* out_flags) {
     *out_flags = 0;
     sl_waitop_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), out_flags);
-    if (f) memset(f, 0, sizeof(*f));
+    if (f) {
+        memset(f, 0, sizeof(*f));
+        f->owner = ctx;
+    }
     return f;
 }
 
@@ -505,6 +521,7 @@ static keel_coro_frame_hdr_t* waitop_finish_or_link(keel_task_ctx_t* ctx, sl_wai
         if (out) *out = status;
         return NULL;
     }
+    f->owner = ctx;
     f->out = out;
     f->armed = true;
     keel_coro_frame_link(ctx, &f->hdr, sl_waitop_resume, sl_waitop_destroy, fn_name, sizeof(*f), flags);
@@ -669,6 +686,7 @@ keel_coro_frame_hdr_t* keel_sl_singleflight_begin_init(keel_task_ctx_t* ctx, voi
     }
     f->kind = SL_WAITOP_SINGLEFLIGHT;
     f->extra_ptr = call_token;
+    f->sf_flight = flight;
     f->token_out = token_out;
     f->value_out = value_out;
     f->shared_out = shared_out;
@@ -711,6 +729,7 @@ keel_coro_frame_hdr_t* keel_sl_vsupervisor_drain_init(keel_task_ctx_t* ctx, int6
 
 typedef struct {
     keel_coro_frame_hdr_t hdr;
+    keel_task_ctx_t* owner;
     void* select_state;
     uint64_t deadline_ns;
     size_t* winner_out;
@@ -719,8 +738,8 @@ typedef struct {
 
 static void sl_select_cancel_hook(void* arg) {
     sl_select_frame_t* f = (sl_select_frame_t*)arg;
-    keel_task_ctx_t* ctx = keel_sl_current_ctx();
     if (!f || !f->select_state) return;
+    keel_task_ctx_t* ctx = f->owner ? f->owner : keel_sl_current_ctx();
     void* st = f->select_state;
     f->select_state = NULL;
     if (ctx) (void)kova_select_finish_stackless(st, &ctx->wait_op, f->winner_out, false, true);
@@ -755,7 +774,10 @@ static int32_t sl_select_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) 
 
 static int32_t sl_select_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     sl_select_frame_t* f = (sl_select_frame_t*)h;
-    if (ctx && ctx->park_cancel_arg == f) keel_sl_park_clear(ctx);
+    keel_task_ctx_t* owner = f->owner ? f->owner : ctx;
+    if (!f->owner) f->owner = ctx;
+    if (owner && owner->park_cancel_arg == f) keel_sl_park_clear(owner);
+    if (ctx && ctx != owner && ctx->park_cancel_arg == f) keel_sl_park_clear(ctx);
     sl_select_cancel_hook(f);
     keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
     return KEEL_POLL_READY;
@@ -768,6 +790,7 @@ keel_coro_frame_hdr_t* keel_sl_select_wait_init(keel_task_ctx_t* ctx, const void
     sl_select_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
     if (!f) { if (out) *out = SL_WAIT_CLOSED; return NULL; }
     memset(f, 0, sizeof(*f));
+    f->owner = ctx;
     int32_t st = kova_select_arm_stackless(arms, count, cancel, deadline, winner_out,
                                            &ctx->wait_op, ctx, &f->select_state, &f->deadline_ns);
     if (st != SL_WAIT_PENDING) {
