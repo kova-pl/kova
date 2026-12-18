@@ -737,16 +737,25 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                     // Trait dispatch can expose a generic impl only after the
                     // receiver is concrete (e.g. Reader for BufReader[FileIoView]).
                     let receiver = hir.pool.type_row(target_ty)
-                    if cf.is_generic && receiver.kind == HIR_TY_STRUCT &&
-                       receiver.extra_len > 0 && receiver.extra_len == cf.type_param_len {
-                        let args = DomainVec[u32].with_capacity(hir_i64(receiver.extra_len))
+                    if cf.is_generic && cf.type_param_len > 0 {
+                        let args = DomainVec[u32].with_capacity(hir_i64(cf.type_param_len))
                         defer args.destroy()
-                        for ti in 0..hir_i64(receiver.extra_len) {
-                            args.push(hir.pool.extra_at(receiver.extra_start + hir_u32(ti)))
+                        for ti in 0..hir_i64(cf.type_param_len) {
+                            args.push(if receiver.kind == HIR_TY_STRUCT && ti < hir_i64(receiver.extra_len) {
+                                hir.pool.extra_at(receiver.extra_start + hir_u32(ti))
+                            } else { HIR_NONE })
+                        }
+                        // Generic trait methods can bind additional type parameters
+                        // through their arguments, including on a non-generic owner.
+                        for ai in 0..alen {
+                            if ai >= hir_i64(cf.param_len) { break }
+                            let formal = hir.params.index_get(hir_i64(cf.param_start) + ai)
+                            let actual = hir.exprs.index_get(hir_i64(cloned_args.index_get(ai)))
+                            hir_unify_generic_param(hir, formal.type_id, actual.type_id, args)
                         }
                         if mono_targs_are_concrete(hir, args) {
                             impl_targs = hir.push_extra_vec(args)
-                            impl_arity = receiver.extra_len
+                            impl_arity = cf.type_param_len
                             nty = hir_subst_type_list(hir, cf.ret_type, args)
                         }
                     } else if !hir.pool.is_error_or_unknown(cf.ret_type) {
