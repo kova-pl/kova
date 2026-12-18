@@ -7,6 +7,7 @@
 #include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_keel_abi.h"
+#include "../../runtime/native/kova_pal_fs.h"
 #include "../../runtime/native/kova_pal_io.h"
 #include <errno.h>
 #include <inttypes.h>
@@ -15,7 +16,6 @@
 #include <stdlib.h>
 #include <string.h>
 #if defined(_WIN32)
-#include "../../runtime/native/kova_pal_fs.h"
 #include <winioctl.h>
 #include <wchar.h>
 #else
@@ -1004,6 +1004,165 @@ static void test_fs_os_scalars_and_scoped_strings(void) {
     keel_mem_pop(); keel_arena_destroy(arena); CHECK(!keel_chunk_validate(entries_ref)); const char* cwd = keel_os_cwd(); CHECK(cwd && *cwd && strlen(cwd) > 1); free((char*)cwd);
     CHECK(keel_os_pid() > 0 && keel_wall_now_ns() > INT64_C(1700000000000000000)); CHECK(keel_os_args_count() >= 0); keel_fs_os_destroy(fs); fs_fixture_destroy(&fixture);
 }
+
+#if defined(__linux__)
+typedef enum {
+    READ_DIR_HOOK_PASS = 0,
+    READ_DIR_HOOK_WRONG_DEVICE = 1,
+    READ_DIR_HOOK_STAT_FAIL = 2,
+    READ_DIR_HOOK_NON_DIR = 3,
+} read_dir_hook_mode_t;
+
+typedef struct {
+    bool active;
+    bool force_open_beneath_unsupported;
+    read_dir_hook_mode_t mode;
+    int64_t info_fd;
+    unsigned open_beneath_calls;
+    unsigned info_calls;
+    unsigned scan_calls;
+} read_dir_hook_state_t;
+
+static read_dir_hook_state_t read_dir_hook;
+
+int64_t __real_keel_pal_fs_open_beneath(int64_t root, const char *relative, uint32_t mode);
+keel_pal_fs_info __real_keel_pal_fs_info_at(int64_t fd, const char *name);
+uintptr_t __real_keel_pal_fs_scan_borrowed(int64_t file);
+int64_t __wrap_keel_pal_fs_open_beneath(int64_t root, const char *relative, uint32_t mode);
+keel_pal_fs_info __wrap_keel_pal_fs_info_at(int64_t fd, const char *name);
+uintptr_t __wrap_keel_pal_fs_scan_borrowed(int64_t file);
+
+int64_t __wrap_keel_pal_fs_open_beneath(int64_t root, const char *relative, uint32_t mode) {
+    if (read_dir_hook.active && read_dir_hook.force_open_beneath_unsupported) {
+        ++read_dir_hook.open_beneath_calls;
+        return -(int64_t)PAL_FS_UNSUPPORTED;
+    }
+    return __real_keel_pal_fs_open_beneath(root, relative, mode);
+}
+
+keel_pal_fs_info __wrap_keel_pal_fs_info_at(int64_t fd, const char *name) {
+    keel_pal_fs_info result = __real_keel_pal_fs_info_at(fd, name);
+    if (read_dir_hook.active && name == NULL) {
+        read_dir_hook.info_fd = fd;
+        ++read_dir_hook.info_calls;
+        if (read_dir_hook.mode == READ_DIR_HOOK_WRONG_DEVICE) {
+            result.device ^= UINT64_C(1);
+        } else if (read_dir_hook.mode == READ_DIR_HOOK_STAT_FAIL) {
+            result = (keel_pal_fs_info){0};
+            result.kind = -KEEL_IO_OTHER;
+        } else if (read_dir_hook.mode == READ_DIR_HOOK_NON_DIR) {
+            result.kind = 1;
+        }
+    }
+    return result;
+}
+
+uintptr_t __wrap_keel_pal_fs_scan_borrowed(int64_t file) {
+    if (read_dir_hook.active) {
+        ++read_dir_hook.scan_calls;
+    }
+    return __real_keel_pal_fs_scan_borrowed(file);
+}
+
+static void assert_fd_closed(int64_t fd) {
+    CHECK(fd >= 0);
+    errno = 0;
+    CHECK(fcntl((int)fd, F_GETFD) == -1 && errno == EBADF);
+}
+#endif
+
+static void test_fs_os_read_dir_validation(void) {
+    fs_fixture_t fixture;
+    fs_fixture_init(&fixture);
+    int64_t fs = keel_fs_os_open(fixture.root.text);
+    CHECK(fs > 0);
+    CHECK(keel_fs_os_mkdir_all(fs, "sub") == KEEL_IO_OK);
+    CHECK(keel_fs_os_write_atomic(fs, "sub/z.txt", "z") == KEEL_IO_OK);
+    CHECK(keel_fs_os_write_atomic(fs, "sub/a.txt", "a") == KEEL_IO_OK);
+    CHECK(keel_fs_os_write_atomic(fs, "regular.txt", "file") == KEEL_IO_OK);
+
+    keel_chunk_mgr_t* arena = keel_arena_create(KEEL_CHUNK_SIZE);
+    CHECK(arena);
+    keel_mem_push(arena);
+
+    /* Normal same-device directory enumeration preserves sorted output. */
+    CHECK(text_equals(keel_fs_os_read_dir(fs, "sub"), "a.txt\nz.txt\n"));
+
+    /* Non-directory path must be rejected with the empty-string contract. */
+    CHECK(text_equals(keel_fs_os_read_dir(fs, "regular.txt"), ""));
+
+    /* FS_READ capability check remains enforced. */
+    keel_attenuation_cap_t write_only = push_cap(KEEL_CAP_FS_WRITE);
+    CHECK(text_equals(keel_fs_os_read_dir(fs, "sub"), ""));
+    keel_cap_pop(write_only);
+
+#if defined(__linux__)
+    /* Simulated open_beneath fallback: same-device directory succeeds and closes fd. */
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .mode = READ_DIR_HOOK_PASS,
+        .info_fd = -1,
+    };
+    CHECK(text_equals(keel_fs_os_read_dir(fs, "sub"), "a.txt\nz.txt\n"));
+    CHECK(read_dir_hook.open_beneath_calls == 1 && read_dir_hook.info_calls == 1 &&
+          read_dir_hook.scan_calls == 1 && read_dir_hook.info_fd >= 0);
+    assert_fd_closed(read_dir_hook.info_fd);
+
+    /* Simulated open_beneath fallback: mismatched device is rejected before scan and closes fd. */
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .mode = READ_DIR_HOOK_WRONG_DEVICE,
+        .info_fd = -1,
+    };
+    CHECK(text_equals(keel_fs_os_read_dir(fs, "sub"), ""));
+    CHECK(read_dir_hook.open_beneath_calls == 1 && read_dir_hook.info_calls == 1 &&
+          read_dir_hook.scan_calls == 0 && read_dir_hook.info_fd >= 0);
+    assert_fd_closed(read_dir_hook.info_fd);
+
+    /* Simulated open_beneath fallback: stat failure is rejected before scan and closes fd. */
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .mode = READ_DIR_HOOK_STAT_FAIL,
+        .info_fd = -1,
+    };
+    CHECK(text_equals(keel_fs_os_read_dir(fs, "sub"), ""));
+    CHECK(read_dir_hook.open_beneath_calls == 1 && read_dir_hook.info_calls == 1 &&
+          read_dir_hook.scan_calls == 0 && read_dir_hook.info_fd >= 0);
+    assert_fd_closed(read_dir_hook.info_fd);
+
+    /* Simulated open_beneath fallback: non-directory kind is rejected before scan and closes fd. */
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .mode = READ_DIR_HOOK_NON_DIR,
+        .info_fd = -1,
+    };
+    CHECK(text_equals(keel_fs_os_read_dir(fs, "sub"), ""));
+    CHECK(read_dir_hook.open_beneath_calls == 1 && read_dir_hook.info_calls == 1 &&
+          read_dir_hook.scan_calls == 0 && read_dir_hook.info_fd >= 0);
+    assert_fd_closed(read_dir_hook.info_fd);
+
+    /* Simulated open_beneath fallback: real regular file is rejected before scan. */
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .mode = READ_DIR_HOOK_PASS,
+        .info_fd = -1,
+    };
+    CHECK(text_equals(keel_fs_os_read_dir(fs, "regular.txt"), ""));
+    CHECK(read_dir_hook.open_beneath_calls == 1 && read_dir_hook.scan_calls == 0);
+
+    read_dir_hook = (read_dir_hook_state_t){0};
+#endif
+
+    keel_mem_pop();
+    keel_arena_destroy(arena);
+    keel_fs_os_destroy(fs);
+    fs_fixture_destroy(&fixture);
+}
 static void test_osfs_callback_abi(void) {
     fs_fixture_t fixture;
     fs_fixture_init(&fixture);
@@ -1273,7 +1432,7 @@ int main(void) {
     }
     keel_reactor_destroy(standalone);
     test_offload_saturation(); test_offload_shutdown(); test_offload_deadlines(); test_single_carrier_destroy(); test_legacy_offload();
-    test_host_cache_digest(); test_host_cache_publish(); test_fs_os_scalars_and_scoped_strings();
+    test_host_cache_digest(); test_host_cache_publish(); test_fs_os_scalars_and_scoped_strings(); test_fs_os_read_dir_validation();
     test_fs_attenuation(); test_osfs_callback_abi(); test_osfs_and_mounts(); test_host_resolve_leaf(); test_osfs_confinement();
 #if defined(_WIN32)
     test_osfs_windows_delete_type();
