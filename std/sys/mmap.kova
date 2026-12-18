@@ -100,7 +100,7 @@ struct SuspendFrameCancelState {
     cancel_requested: bool,
     external_access_ended: bool,
     cleanup_suspended_count: i64,
-    cleanup_completed_count: i64,
+    cleanup_completed: bool,
     physically_freed: bool,
 }
 
@@ -115,9 +115,21 @@ impl SuspendFrameCancelLedger {
             cancel_requested: false,
             external_access_ended: !pinned_for_ffi,
             cleanup_suspended_count: 0,
-            cleanup_completed_count: 0,
+            cleanup_completed: false,
             physically_freed: false,
         } }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn cleanup_suspended_count(self) -> i64 {
+        return self.state.cleanup_suspended_count
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_cleanup_completed(self) -> bool {
+        return self.state.cleanup_completed
     }
 
     @no_alloc
@@ -132,14 +144,42 @@ impl SuspendFrameCancelLedger {
         return (SuspendFrameCancelLedger { state: ledger }, true)
     }
 
+    /// Record one cleanup suspension without marking cleanup complete.
+    /// Any number of suspensions can never authorize physical reclamation.
+    @no_alloc
+    @no_suspend
+    pub fn record_cleanup_suspend(move self) -> SuspendFrameCancelLedger {
+        let SuspendFrameCancelLedger { state: state } = move self
+        let mut ledger = state
+        if !ledger.cleanup_completed {
+            ledger.cleanup_suspended_count += 1
+        }
+        return SuspendFrameCancelLedger { state: ledger }
+    }
+
+    /// Mark cleanup as completed. Returns true on the first completion
+    /// transition and false on duplicate completions without disturbing
+    /// an already-valid reclamation state.
+    @no_alloc
+    @no_suspend
+    pub fn mark_cleanup_completed(move self) -> (SuspendFrameCancelLedger, bool) {
+        let SuspendFrameCancelLedger { state: state } = move self
+        let mut ledger = state
+        if ledger.cleanup_completed {
+            return (SuspendFrameCancelLedger { state: ledger }, false)
+        }
+        ledger.cleanup_completed = true
+        return (SuspendFrameCancelLedger { state: ledger }, true)
+    }
+
+    /// Compatibility entry point representing one cleanup suspension followed
+    /// by completion.
     @no_alloc
     @no_suspend
     pub fn run_cleanup_with_resuspend(move self) -> SuspendFrameCancelLedger {
-        let SuspendFrameCancelLedger { state: state } = move self
-        let mut ledger = state
-        ledger.cleanup_suspended_count += 1
-        ledger.cleanup_completed_count += 1
-        return SuspendFrameCancelLedger { state: ledger }
+        let suspended = (move self).record_cleanup_suspend()
+        let (move completed, _first) = (move suspended).mark_cleanup_completed()
+        return move completed
     }
 
     @no_alloc
@@ -147,7 +187,7 @@ impl SuspendFrameCancelLedger {
     pub fn try_reclaim_frame(move self) -> (SuspendFrameCancelLedger, bool) {
         let SuspendFrameCancelLedger { state: state } = move self
         let mut ledger = state
-        if ledger.physically_freed || !ledger.external_access_ended || ledger.cleanup_completed_count != 1 {
+        if ledger.physically_freed || !ledger.external_access_ended || !ledger.cleanup_completed {
             return (SuspendFrameCancelLedger { state: ledger }, false)
         }
         ledger.physically_freed = true
@@ -157,6 +197,8 @@ impl SuspendFrameCancelLedger {
     /// Consume only the tracking token, including with `defer token.destroy()`.
     /// Does not free a frame or run cleanup. Use try_reclaim_frame and inspect
     /// its boolean when physical reclamation is required; consume its successor.
+    @no_alloc
+    @no_suspend
     pub fn destroy(move self) -> void {
         let SuspendFrameCancelLedger { state: _state } = move self
     }

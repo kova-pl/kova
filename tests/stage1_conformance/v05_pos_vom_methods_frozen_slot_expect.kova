@@ -44,6 +44,72 @@ fn exercise_fulfilled_expect() -> void {
     must_use_probe(10)
 }
 
+fn check_suspend_frame_ledger_resuspend() -> bool {
+    // 0 suspends: unpinned completes directly, duplicate completion does not break reclaim.
+    let z0 = SuspendFrameCancelLedger.new(100, false)
+    let (move z1, z_early) = z0.try_reclaim_frame()
+    let (move z2, z_done) = z1.mark_cleanup_completed()
+    let (move z3, z_dup) = z2.mark_cleanup_completed()
+    let z_counts_ok = z3.cleanup_suspended_count() == 0 && z3.is_cleanup_completed()
+    let (move z4, z_freed) = z3.try_reclaim_frame()
+    let (move z5, z_again) = z4.try_reclaim_frame()
+    z5.destroy()
+    if z_early || !z_done || z_dup || !z_counts_ok || !z_freed || z_again {
+        return false
+    }
+
+    // 1 suspend: IO before suspend, suspend alone cannot authorize reclaim.
+    let s1_0 = SuspendFrameCancelLedger.new(101, true)
+    let (move s1_1, s1_io) = s1_0.on_late_io_completion(101)
+    let s1_2 = s1_1.record_cleanup_suspend()
+    let s1_mid_ok = s1_2.cleanup_suspended_count() == 1 && !s1_2.is_cleanup_completed()
+    let (move s1_3, s1_early) = s1_2.try_reclaim_frame()
+    let (move s1_4, s1_done) = s1_3.mark_cleanup_completed()
+    let (move s1_5, s1_freed) = s1_4.try_reclaim_frame()
+    let (move s1_6, s1_again) = s1_5.try_reclaim_frame()
+    s1_6.destroy()
+    if !s1_io || !s1_mid_ok || s1_early || !s1_done || !s1_freed || s1_again {
+        return false
+    }
+
+    // 2 suspends: IO arrives between suspend 1 and suspend 2; wrong generation rejected.
+    let s2_0 = SuspendFrameCancelLedger.new(102, true)
+    let s2_1 = s2_0.record_cleanup_suspend()
+    let (move s2_2, s2_stale) = s2_1.on_late_io_completion(999)
+    let (move s2_3, s2_io) = s2_2.on_late_io_completion(102)
+    let s2_4 = s2_3.record_cleanup_suspend()
+    let s2_mid_ok = s2_4.cleanup_suspended_count() == 2 && !s2_4.is_cleanup_completed()
+    let (move s2_5, s2_early) = s2_4.try_reclaim_frame()
+    let (move s2_6, s2_done) = s2_5.mark_cleanup_completed()
+    let (move s2_7, s2_freed) = s2_6.try_reclaim_frame()
+    let (move s2_8, s2_again) = s2_7.try_reclaim_frame()
+    s2_8.destroy()
+    if s2_stale || !s2_io || !s2_mid_ok || s2_early || !s2_done || !s2_freed || s2_again {
+        return false
+    }
+
+    // 100 suspends: IO arrives after completion; wrong generation rejected.
+    let mut m_cur = SuspendFrameCancelLedger.new(103, true)
+    for _ in 0..100 {
+        m_cur = (move m_cur).record_cleanup_suspend()
+    }
+    let m_mid_ok = m_cur.cleanup_suspended_count() == 100 && !m_cur.is_cleanup_completed()
+    let (move m1, m_early1) = (move m_cur).try_reclaim_frame()
+    let (move m2, m_done) = m1.mark_cleanup_completed()
+    let (move m3, m_early2) = m2.try_reclaim_frame()
+    let (move m4, m_stale) = m3.on_late_io_completion(102)
+    let (move m5, m_early3) = m4.try_reclaim_frame()
+    let (move m6, m_io) = m5.on_late_io_completion(103)
+    let (move m7, m_freed) = m6.try_reclaim_frame()
+    let (move m8, m_again) = m7.try_reclaim_frame()
+    m8.destroy()
+    if !m_mid_ok || m_early1 || !m_done || m_early2 || m_stale || m_early3 || !m_io || !m_freed || m_again {
+        return false
+    }
+
+    return true
+}
+
 fn main() -> i64 {
     exercise_fulfilled_expect()
 
@@ -93,7 +159,7 @@ fn main() -> i64 {
     let f3 = f2.run_cleanup_with_resuspend()
     let (move f4, freed) = f3.try_reclaim_frame()
     f4.destroy()
-    let frame_ok: i64 = if freed { 1 } else { 0 }
+    let frame_ok: i64 = if freed && check_suspend_frame_ledger_resuspend() { 1 } else { 0 }
 
     print_i64(vom_score + v1_val + v2_val + backpressured + page_ok + frame_ok)
     return 0
