@@ -1,0 +1,181 @@
+//! Experimental format-independent pull decoding and event encoding.
+@experimental(reason: "Serde events and adapter contracts may evolve")
+package std.serde
+
+import std.collections.{Vec}
+import std.meta
+import json
+import decode
+
+@annotation(targets: [.field, .struct, .enum, .variant])
+pub struct serde {
+    pub rename: String = "",
+    pub alias: String = "",
+    pub default: bool = false,
+    pub skip: bool = false,
+    pub skip_if_none: bool = false,
+    pub deny_unknown_fields: bool = false,
+    pub custom: bool = false,
+}
+
+pub struct SerdePathError {
+    pub path: String,
+    pub message: String,
+}
+
+pub fn failure(path: String, message: String) -> SerdePathError {
+    return SerdePathError { path: path, message: message }
+}
+
+// A field immediately precedes its value. Some is transparent to formats
+// without an option tag. Map and struct keys are strings.
+pub enum Event {
+    Integer(String), Float(f64), Boolean(bool), Text(String), Bytes([]u8),
+    Null, Present, BeginSeq, EndSeq, BeginMap, EndMap,
+    BeginStruct(String), Field(String), EndStruct, Variant(String),
+}
+
+pub trait Encoder {
+    type Err
+    fn emit(mut self, event: Event) -> Result[void, Self.Err]
+}
+
+// take_value detaches one complete value for out-of-order struct fields.
+// Copies of a decoder share a cursor. open creates an independent cursor.
+pub trait Decoder {
+    type Err
+    fn open(raw: String) -> Self
+    fn reopen(self, raw: String) -> Self
+    fn begin_map(self) -> Result[void, Self.Err]
+    fn next_field(self) -> Result[Option[String], Self.Err]
+    fn begin_seq(self) -> Result[void, Self.Err]
+    fn next_element(self) -> Result[bool, Self.Err]
+    fn take_value(self) -> Result[String, Self.Err]
+    fn skip_value(self) -> Result[void, Self.Err]
+    fn take_null(self) -> Result[bool, Self.Err]
+    fn integer(self) -> Result[i64, Self.Err]
+    fn unsigned(self) -> Result[u64, Self.Err]
+    fn float_value(self) -> Result[f64, Self.Err]
+    fn boolean(self) -> Result[bool, Self.Err]
+    fn text(self) -> Result[String, Self.Err]
+    fn finish(self) -> Result[void, Self.Err]
+}
+
+pub trait Serialize {
+    fn serialize[E: Encoder](self, mut enc: E) -> Result[void, SerdePathError]
+}
+
+pub trait Deserialize {
+    fn deserialize[D: Decoder](dec: D) -> Result[Self, SerdePathError]
+}
+
+// Public variant descriptors expose indices but cannot construct values.
+pub trait EnumIndex {
+    fn ordinal(self) -> i64
+    fn from_ordinal(index: i64) -> Option[Self]
+}
+
+struct SerdeSlot[T] { value: T }
+
+const EMPTY: serde = serde {
+    rename: "", alias: "", default: false, skip: false,
+    skip_if_none: false, deny_unknown_fields: false, custom: false,
+}
+
+fn wire_name(name: String, rule: serde) -> String {
+    return if rule.rename == "" { name } else { rule.rename }
+}
+
+// Custom codecs report paths relative to their own root.
+fn at_path(path: String, err: SerdePathError) -> SerdePathError {
+    if err.path.len() > 0 && err.path[0] == 36 {
+        return failure(path + err.path[1..err.path.len()], err.message)
+    }
+    return failure(path, err.message)
+}
+
+fn send[E: Encoder](mut enc: E, event: Event, path: String) -> Result[void, SerdePathError] {
+    enc.emit(event) catch { return Err(failure(path, "encoder rejected event")) }
+    return Ok(void)
+}
+
+pub fn serialize_value[T, E: Encoder](move val: T, mut enc: E) -> Result[void, SerdePathError] {
+    return write_value[T, E](move val, mut enc, "$", 0)
+}
+
+fn write_value[T, E: Encoder](move val: T, mut enc: E, path: String, depth: i64) -> Result[void, SerdePathError] {
+    if depth > 32 { return Err(failure(path, "depth limit")) }
+    comptime for slot in meta.fields(comptime SerdeSlot[T]) {
+        comptime if slot.is_string {
+            return send[E](mut enc, Event.Text(val), path)
+        } else comptime if slot.is_bool {
+            return send[E](mut enc, Event.Boolean(val), path)
+        } else comptime if slot.is_int {
+            return send[E](mut enc, Event.Integer(f"{val}"), path)
+        } else comptime if slot.is_float {
+            return send[E](mut enc, Event.Float(builtin.lossy_to[f64](val)), path)
+        } else comptime if slot.is_optional {
+            if let Some(move item) = val {
+                send[E](mut enc, Event.Present, path)?
+                return write_value(move item, mut enc, path, depth + 1)
+            }
+            return send[E](mut enc, Event.Null, path)
+        } else comptime if slot.is_vec {
+            return write_seq(move val, mut enc, path, depth)
+        } else comptime if slot.is_struct {
+            comptime if (meta.attr[T, serde]() ?? EMPTY).custom {
+                val.serialize[E](mut enc) catch err { return Err(at_path(path, err)) }
+                return Ok(void)
+            } else {
+                let policy = meta.attr[T, serde]() ?? EMPTY
+                send[E](mut enc, Event.BeginStruct(wire_name(meta.type_name[T](), policy)), path)?
+                comptime for field in meta.fields(comptime T) {
+                    let rule = field.attr[serde]() ?? EMPTY
+                    let key = wire_name(field.name, rule)
+                    let mut omit = rule.skip
+                    comptime if field.is_optional {
+                        if rule.skip_if_none {
+                            if let None = field.get(val) { omit = true }
+                        }
+                    }
+                    if !omit {
+                        send[E](mut enc, Event.Field(key), path)?
+                        let child = path + "." + key
+                        comptime if field.is_vec {
+                            if depth >= 32 { return Err(failure(child, "depth limit")) }
+                            send[E](mut enc, Event.BeginSeq, child)?
+                            let mut j: i64 = 0
+                            while j < field.get(val).len() {
+                                write_value(field.get(val).index_get(j), mut enc, child + f"[{j}]", depth + 2)?
+                                j += 1
+                            }
+                            send[E](mut enc, Event.EndSeq, child)?
+                        } else {
+                            let member = field.get(val)
+                            write_value(move member, mut enc, child, depth + 1)?
+                        }
+                    }
+                }
+                return send[E](mut enc, Event.EndStruct, path)
+            }
+        } else {
+            comptime for variant in meta.variants[T]() {
+                comptime if variant.arity != 0 { meta.compile_error("serde requires unit variants") }
+                if (val).ordinal() == variant.index {
+                    return send[E](mut enc, Event.Variant(wire_name(variant.name, comptime (variant.attr[serde]() ?? EMPTY))), path)
+                }
+            }
+            return Err(failure(path, "invalid ordinal"))
+        }
+    }
+}
+
+fn write_seq[U, E: Encoder](move values: Vec[U], mut enc: E, path: String, depth: i64) -> Result[void, SerdePathError] {
+    send[E](mut enc, Event.BeginSeq, path)?
+    let mut i: i64 = 0
+    while i < values.len() {
+        write_value(values.index_get(i), mut enc, path + f"[{i}]", depth + 1)?
+        i += 1
+    }
+    return send[E](mut enc, Event.EndSeq, path)
+}

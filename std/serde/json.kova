@@ -1,0 +1,116 @@
+package std.serde
+
+import std.text.{parse_u64}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+
+@unique
+pub struct JsonEncoder {
+    writer: JsonBuilder,
+    key: Option[String],
+}
+
+impl JsonEncoder {
+    pub fn new() -> JsonEncoder {
+        return JsonEncoder { writer: JsonBuilder.new(), key: None }
+    }
+
+    pub fn finish(mut self) -> String { return self.writer.finish() }
+
+    fn string(mut self, value: String) {
+        if let Some(k) = self.key { self.writer.field_str(k, value) }
+        else { self.writer.elem_str(value) }
+    }
+}
+
+impl Encoder for JsonEncoder {
+    type Err = SerdePathError
+    pub fn emit(mut self, event: Event) -> Result[void, SerdePathError] {
+        match event {
+            Event.Field(key) => { self.key = Some(key); return Ok(void) },
+            Event.Present => { return Ok(void) },
+            Event.BeginStruct(_) | Event.BeginMap => {
+                if let Some(k) = self.key { self.writer.begin_field_object(k) }
+                else { self.writer.begin_object() }
+            },
+            Event.EndStruct | Event.EndMap => { self.writer.end_object() },
+            Event.BeginSeq => {
+                if let Some(k) = self.key { self.writer.begin_field_array(k) }
+                else { self.writer.begin_array() }
+            },
+            Event.EndSeq => { self.writer.end_array() },
+            Event.Text(s) => { self.string(s) },
+            Event.Variant(s) => { self.string(s) },
+            Event.Integer(n) => {
+                let start: i64 = if n.len() > 0 && n[0] == 45 { 1 } else { 0 }
+                if start == n.len() || (n[start] == 48 && start + 1 < n.len()) {
+                    return Err(failure("$", "invalid integer"))
+                }
+                let mut j = start
+                while j < n.len() {
+                    if n[j] < 48 || n[j] > 57 { return Err(failure("$", "invalid integer")) }
+                    j += 1
+                }
+                if let Some(k) = self.key { self.writer.field_raw(k, n) }
+                else { self.writer.elem_raw(n) }
+            },
+            Event.Float(n) => {
+                if n - n != 0.0 { return Err(failure("$", "non-finite float")) }
+                if let Some(k) = self.key { self.writer.field_f64(k, n) }
+                else { self.writer.elem_f64(n) }
+            },
+            Event.Boolean(b) => {
+                if let Some(k) = self.key { self.writer.field_bool(k, b) }
+                else { self.writer.elem_bool(b) }
+            },
+            Event.Null => {
+                if let Some(k) = self.key { self.writer.field_null(k) }
+                else { self.writer.elem_null() }
+            },
+            Event.Bytes(bytes) => {
+                if let Some(k) = self.key { self.writer.begin_field_array(k) }
+                else { self.writer.begin_array() }
+                let mut i: i64 = 0
+                while i < bytes.len() {
+                    self.writer.elem_i64(builtin.to[i64](bytes[i]))
+                    i += 1
+                }
+                self.writer.end_array()
+            },
+        }
+        self.key = None
+        return Ok(void)
+    }
+}
+
+pub struct JsonDecoder { cursor: JsonCursor }
+
+impl Decoder for JsonDecoder {
+    type Err = JsonDecodeErr
+    pub fn open(raw: String) -> JsonDecoder { return JsonDecoder { cursor: JsonCursor.new(raw) } }
+    pub fn reopen(self, raw: String) -> JsonDecoder { return JsonDecoder.open(raw) }
+    pub fn begin_map(self) -> Result[void, JsonDecodeErr] { return self.cursor.expect_object_start() }
+    pub fn next_field(self) -> Result[Option[String], JsonDecodeErr] { return self.cursor.next_object_field() }
+    pub fn begin_seq(self) -> Result[void, JsonDecodeErr] { return self.cursor.expect_array_start() }
+    pub fn next_element(self) -> Result[bool, JsonDecodeErr] { return self.cursor.next_array_elem() }
+    pub fn take_value(self) -> Result[String, JsonDecodeErr] { return self.cursor.read_raw_value() }
+    pub fn skip_value(self) -> Result[void, JsonDecodeErr] { return self.cursor.skip_value() }
+    pub fn take_null(self) -> Result[bool, JsonDecodeErr] {
+        if !self.cursor.is_null() { return Ok(false) }
+        self.cursor.read_null()?
+        return Ok(true)
+    }
+    pub fn integer(self) -> Result[i64, JsonDecodeErr] { return self.cursor.read_i64() }
+    pub fn unsigned(self) -> Result[u64, JsonDecodeErr] {
+        let raw = self.cursor.read_raw_value()?
+        let Some(value) = parse_u64(raw) else { return Err(JsonDecodeErr.TypeMismatch) }
+        return Ok(value)
+    }
+    pub fn float_value(self) -> Result[f64, JsonDecodeErr] { return self.cursor.read_f64() }
+    pub fn boolean(self) -> Result[bool, JsonDecodeErr] { return self.cursor.read_bool() }
+    pub fn text(self) -> Result[String, JsonDecodeErr] { return self.cursor.read_string() }
+    pub fn finish(self) -> Result[void, JsonDecodeErr] { return self.cursor.expect_eof() }
+}
+
+impl Drop for JsonEncoder {
+    fn drop(move self) -> void { self.writer.drop() }
+}
