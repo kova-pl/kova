@@ -1,5 +1,6 @@
 package m29_hotpatch_diff_reloc_test
 
+import stage1.direct_aarch64.arm64_hotpatch.{emit_stub, indirect_externals}
 import stage1.direct_common.direct_hotpatch_reloc.{hp_word, hp_store, relocate_slab, slab_layout}
 import stage1.direct_common.direct_obj.{ObjRelocKind, ObjRelocEntry, ObjUnit}
 import stage1.storage.map.{DomainMap}
@@ -33,7 +34,30 @@ fn test_slab() -> Result[void, String] {
     return Ok(void)
 }
 
+@test("permanent ARM64 stub and external slab pointer")
+fn test_stub() -> Result[void, String] {
+    let u = ObjUnit.create() catch e { return Err(e.message()) }
+    defer u.destroy()
+    let id = u.intern_sym("remote")
+    emit_stub(u, id, 32760) catch e { return Err(e.message()) }
+    if u.text.len() != 12 || hp_word(u.text, 0) != 0x90000010 ||
+        hp_word(u.text, 4) != 0xf9400210 || hp_word(u.text, 8) != 0xd61f0200 ||
+        u.text_relocs.index_get(1).addend != 32760 { return Err("stub") }
+    hp_store(u.text, 4, 0x91000210, 4) catch e { return Err(e.message()) }
+    indirect_externals(u) catch e { return Err(e.message()) }
+    let addresses = DomainMap[String, i64].new()
+    defer addresses.drop()
+    let _ = addresses.insert("remote", 0x800000000)
+    let b = relocate_slab(u, 16384, 0x10000000, addresses) catch e { return Err(e.message()) }
+    defer b.drop()
+    if hp_word(b, 4) != 0xf9400210 || hp_word(b, 16384) != 32760 || hp_word(b, 16388) != 8 {
+        return Err("external pointer")
+    }
+    return Ok(void)
+}
+
 fn main() -> i64 {
+    test_stub() catch e { println(e); return 1 }
     test_slab() catch e { println(e); return 1 }
     println("PASS M29 hotpatch")
     return 0

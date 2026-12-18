@@ -10,7 +10,11 @@ import direct_backend.{
     direct_emit_cgu_bytes, direct_host_default_triple, direct_resolve_mode,
     direct_resolve_target, direct_supported_target,
 }
-import stage1.direct_common.direct_types.{DirectMode}
+import stage1.direct_common.direct_types.{DirectMode, DirectTarget, DirectLowerOptions}
+import stage1.direct_common.direct_obj.{ObjUnit}
+import stage1.direct_aarch64.arm64_hotpatch.{DispatchSymbol, collect_dispatch, emit_dispatch}
+import stage1.direct_aarch64.arm64_lower.{arm64_object_bytes, emit_patch_impl_only}
+import stage1.direct_aarch64.arm64_obj.{serialize_arm64_object}
 import build_cas
 import driver_cli
 import driver_stdio
@@ -168,6 +172,11 @@ fn qbuild_cas_rel_obj(key: String) -> String {
     return "m22-obj/" + str_slice(key, 0, 2) + "/" + key + ".o"
 }
 
+pub fn qbuild_patch_object(blob: DomainBytes, shard_fns: DomainVec[u32]) -> Result[ObjUnit, String] {
+    let unit = emit_patch_impl_only(lil_bytes_addr(blob), blob.len(), shard_fns) catch e { return Err(e.message()) }
+    return Ok(unit)
+}
+
 fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
                                 out_obj_path: String) -> Result[void, String] {
@@ -189,9 +198,15 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
             let tag = dt.backend_tag()
             let err_prefix = dt.error_prefix()
             let t_dir0 = unsafe { keel_monotonic_now_ns() }
-            let emitted = direct_emit_cgu_bytes(
+            let emitted = if cfg.hot_reload {
+                if dt != DirectTarget.MacOsArm64 { return Err("--hot-reload requires macOS arm64") }
+                arm64_object_bytes(lil_bytes_addr(blob), blob.len(), DirectLowerOptions {
+                    target: dt, source_name: "cgu.kova", emit_entry: is_entry && defines_vtables,
+                    export_only: false, shard_fns: shard_fns,
+                }, true)
+            } else { direct_emit_cgu_bytes(
                 lil_bytes_addr(blob), blob.len(), eff_triple, is_entry && defines_vtables, false, shard_fns,
-            )
+            ) }
             match emitted {
                 Ok(obj) => {
                     defer obj.drop()
@@ -1122,9 +1137,40 @@ fn qbuild_merge_relocatable_obj(objects: DomainVec[String], output: String, targ
 }
 
 fn qbuild_link_native(objects: DomainVec[String], output: String, kind: u32,
-                      backend_opts: LilBackendOptions, roots: LilRoots) -> Result[void, String] {
+                      backend_opts: LilBackendOptions, roots: LilRoots, hot_reload: bool) -> Result[void, String] {
     let parent = scan_path_dirname(output)
     if !str_eq(parent, "") && !str_eq(parent, ".") { let _ = qbuild_ensure_dir(parent) }
+    if hot_reload {
+        if kind == 0 { return qbuild_merge_relocatable_obj(objects, output, backend_opts.target) }
+        let args = DomainVec[String].new()
+        defer args.drop()
+        let env = DomainVec[HpsEnvironment].new()
+        defer env.drop()
+        args.push("-arch"); args.push("arm64")
+        args.push("-platform_version"); args.push("macos"); args.push("11.0"); args.push("11.0")
+        args.push("-o"); args.push(output)
+        args.push("-no_deduplicate")
+        let target = LilTarget { kind: 0, triple: qbuild_resolve_direct_triple(backend_opts.target), data_layout: "" }
+        args.push("-u"); args.push("___kova_hp_manifest_v2")
+        let mut native_roots = roots
+        let xcode_sdk = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+        if native_roots.sdk == "" && unsafe { keel_env_get("SDKROOT") } == "" && scan_dir_exists(xcode_sdk) {
+            native_roots.sdk = xcode_sdk
+        }
+        // Address-taken runtime functions use ADRP+ADD, which requires a
+        // definition in this image. Keep the same library ordering as lil.
+        let inputs = DomainVec[String].new()
+        defer inputs.drop()
+        lil_native_inputs(inputs, objects, backend_opts, target, native_roots, false, output)?
+        for arg in inputs {
+            if ends_with(arg, "/libkeel_rt.dylib") {
+                let libs = lil_find_native_runtime_libs(native_roots, false)?
+                for lib in [libs.full, libs.kova_core, libs.crypto] { if lib != "" { args.push(lib) } }
+            } else if arg != "-dead_strip" { args.push(arg) }
+        }
+        if hps_run("/usr/bin/ld", "", args, env) != 0 { return Err("hot reload native link failed") }
+        return Ok(void)
+    }
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let cgu = try lil_cgu_open(backend_opts, true, storage)
@@ -1201,6 +1247,8 @@ fn qbuild_load_lazy_bpir(qdb_cache_dir: String, db: QueryDb, pid: u32, expected_
 fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecReport,
                               cfg: QbuildBackendConfig, qdb_cache_dir: String,
                               out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
+    let dispatch = DomainVec[DispatchSymbol].new()
+    defer dispatch.drop()
     let mut extra_hits: i64 = 0
     let mut extra_misses: i64 = 0
     let mut i: i64 = 0
@@ -1218,6 +1266,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
             qbuild_load_lazy_bpir(qdb_cache_dir, db, pid, ae.cbpir_digest)?
         } else { ae.cbpir_bytes }
         defer { if lazy_loaded { blob.drop() } }
+        if cfg.hot_reload { collect_dispatch(blob, rec.pkg_name, dispatch) catch e { return Err(e.message()) } }
         let digest = blake3_hex_bytes(domain_byte_string(blob))
         let mut all_valid = ae.cgu_handles.len() > 0
         if all_valid {
@@ -1244,6 +1293,16 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
             while ci < fresh_handles.len() { out_objects.push(fresh_handles.index_get(ci).object_path); ci += 1 }
             fresh_handles.destroy()
         }
+    }
+    if cfg.hot_reload {
+        let unit = ObjUnit.create() catch e { return Err(e.message()) }
+        defer unit.destroy()
+        emit_dispatch(unit, dispatch) catch e { return Err(e.message()) }
+        let bytes = serialize_arm64_object(DirectTarget.MacOsArm64, unit, "dispatch") catch e { return Err(e.message()) }
+        defer bytes.drop()
+        let path = host_path_join(cfg.fallback_obj_dir, "dispatch.o")
+        qbuild_write_file_bytes(path, bytes)?
+        out_objects.push(path)
     }
     return Ok((extra_hits, extra_misses))
 }
@@ -1283,6 +1342,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let release_symbols = (driver_option(plan, "--release-symbols") ?? { "" }) == "line-tables"
     let coro_mode = driver_option(plan, "--coro-mode") ?? { "auto" }
     let hot_reload = driver_has_option(plan, "--hot-reload")
+    if hot_reload && (self_link || shared || sanitizer_str != "") { return qbuild_err("--hot-reload requires unsanitized native executable or object") }
     let direct_backend = if hot_reload { "direct-strict" } else { driver_option(plan, "--backend") ?? { "" } }
     let opt_level = if plan.opt_level < 0 { 0 } else { plan.opt_level }
     let no_cache = unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" || unsafe { keel_env_get("KOVA_NO_CACHE") } == "1"
@@ -1462,7 +1522,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         if str_eq(run_dir, "") { return qbuild_err("cannot create scratch dir for run") }
         let exe_path = host_path_join(run_dir, "program" + unsafe { host_executable_suffix() })
         defer { let _ = unsafe { keel_remove_file(exe_path) }; let _ = unsafe { keel_remove_dir(run_dir) } }
-        qbuild_link_native(objects, exe_path, 1, backend_opts, roots) catch lerr { return qbuild_err(lerr) }
+        qbuild_link_native(objects, exe_path, 1, backend_opts, roots, hot_reload) catch lerr { return qbuild_err(lerr) }
         qbuild_emit_trace(if is_test_cmd { "test" } else { "run" }, "native", rep, total_hits, total_misses)
         if sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
         if sanitize_quarantine { unsafe { keel_rt_set_env("KEEL_SANITIZE_QUARANTINE", "1") } }
@@ -1493,7 +1553,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
             defer kbytes.drop()
             qbuild_write_file_bytes(keep_obj_path, kbytes) catch werr { return qbuild_err(werr) }
         } else {
-            qbuild_link_native(objects, keep_obj_path, 0, backend_opts, roots) catch lerr { return qbuild_err(lerr) }
+            qbuild_link_native(objects, keep_obj_path, 0, backend_opts, roots, hot_reload) catch lerr { return qbuild_err(lerr) }
         }
     }
     if emit_obj && objects.len() == 1 {
@@ -1505,7 +1565,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         qbuild_merge_relocatable_obj(objects, output, target_triple) catch merr { return qbuild_err(merr) }
         if !str_eq(link_fp, "") { qbuild_write_link_cache(cas_root, output, out_abs, link_fp) }
     } else {
-        qbuild_link_native(objects, output, link_kind, backend_opts, roots) catch lerr { return qbuild_err(lerr) }
+        qbuild_link_native(objects, output, link_kind, backend_opts, roots, hot_reload) catch lerr { return qbuild_err(lerr) }
         if !str_eq(link_fp, "") { qbuild_write_link_cache(cas_root, output, out_abs, link_fp) }
     }
     if !str_eq(noop_mf_key, "") {

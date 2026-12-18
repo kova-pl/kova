@@ -1,0 +1,119 @@
+//! One program-wide dispatch object. CGUs define only the implementation
+//! symbols, so direct calls, function values and vtables all bind to stubs.
+package stage1.direct_aarch64.arm64_hotpatch
+
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_common.direct_hotpatch_reloc.{hp_store, hp_word}
+import stage1.direct_common.direct_obj.{ObjRelocEntry, ObjRelocKind, ObjSymKind, ObjUnit}
+import stage1.direct_common.direct_types.{DirectError, u32_to_i64}
+import stage1.pir.cbpir_format.{CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_NONE}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+
+pub struct DispatchSymbol {
+    pub name: String,
+    pub module: String,
+    pub alias: String,
+}
+
+pub fn collect_dispatch(blob: DomainBytes, module: String, symbols: DomainVec[DispatchSymbol]) -> Result[void, DirectError] {
+    let cur = CbpirCursor.open_bytes(blob)?
+    for fi in 0..cur.func_count {
+        let f = cur.func_row(fi)?
+        if f.pod_index == CBPIR_NONE || (f.flags & (CBPIR_FN_IMPORTED | CBPIR_FN_EXTERN)) != 0 { continue }
+        let link = cur.sym_str(f.link_sym)?
+        let name = if link == "" { cur.sym_str(f.name_sym)? } else { link }
+        symbols.push(DispatchSymbol { name: name, module: module, alias: cur.sym_str(f.export_sym)? })
+    }
+    return Ok(void)
+}
+
+fn append_le(b: DomainBytes, mut v: u64, n: i64) -> Result[void, DirectError] {
+    for i in 0..n {
+        b.push_byte(builtin.truncate[u8](v)) catch { return Err(DirectError.Encode("oom dispatch")) }
+        v >>= 8
+    }
+    return Ok(void)
+}
+
+fn pointer(b: DomainBytes, rels: DomainVec[ObjRelocEntry], id: u32, offset: i64) -> Result[void, DirectError] {
+    rels.push(ObjRelocEntry { offset: b.len(), sym_id: id, kind: ObjRelocKind.Abs64, addend: offset })
+    // Mach-O UNSIGNED stores the addend in place.
+    return append_le(b, builtin.bitcast[u64](offset), 8)
+}
+
+pub fn emit_stub(u: ObjUnit, block: u32, offset: i64) -> Result[void, DirectError] {
+    let pc = u.text.len()
+    append_le(u.text, 0x90000010, 4)?
+    append_le(u.text, 0xf9400210, 4)?
+    append_le(u.text, 0xd61f0200, 4)?
+    u.text_relocs.push(ObjRelocEntry { offset: pc, sym_id: block, kind: ObjRelocKind.Arm64Page21, addend: offset })
+    u.text_relocs.push(ObjRelocEntry { offset: pc + 4, sym_id: block, kind: ObjRelocKind.Arm64PageOff12, addend: offset })
+    return Ok(void)
+}
+
+fn pool_string(pool: DomainBytes, s: String) -> Result[u64, DirectError] {
+    let off = pool.len()
+    pool.append_str(s) catch { return Err(DirectError.Encode("oom symbol pool")) }
+    append_le(pool, 0, 1)?
+    return Ok(builtin.bitcast[u64](off))
+}
+
+pub fn emit_dispatch(u: ObjUnit, symbols: DomainVec[DispatchSymbol]) -> Result[void, DirectError] {
+    let empty = DomainBytes.new()
+    defer empty.drop()
+    let pool = DomainBytes.new()
+    defer pool.drop()
+    let rows = u.define_data("l_hp_symbols", false, true, 8, empty)?
+    let mut block: u32 = 0
+    let mut count: i64 = 0
+    for i in 0..symbols.len() {
+        let s = symbols.index_get(i)
+        if u.sym_by_name.contains(s.name) { continue }
+        let off = (count % 4096) * 8
+        if off == 0 { block = u.define_data("kova_hp_slots_blk" + fmt_i64(count / 4096), true, false, 8, empty)? }
+        let stub = u.define_func(s.name, true, u.text.len(), 12)
+        if s.alias != "" && s.alias != s.name { let _ = u.define_func(s.alias, true, u.text.len(), 12) }
+        emit_stub(u, block, off)?
+        pointer(u.data, u.data_relocs, u.intern_sym(s.name + "$impl"), 0)?
+        append_le(u.rodata, pool_string(pool, s.name)?, 4)?
+        append_le(u.rodata, pool_string(pool, s.module)?, 4)?
+        append_le(u.rodata, builtin.bitcast[u64](count), 8)?
+        pointer(u.rodata, u.rodata_relocs, stub, 0)?
+        pointer(u.rodata, u.rodata_relocs, block, off)?
+        count += 1
+    }
+    let names = u.define_data("l_hp_names", false, true, 1, pool)?
+    let _ = u.define_data("__kova_hp_manifest_v2", true, true, 8, empty)?
+    append_le(u.rodata, builtin.bitcast[u64](count), 4)?
+    append_le(u.rodata, builtin.bitcast[u64](pool.len()), 4)?
+    pointer(u.rodata, u.rodata_relocs, rows, 0)?
+    pointer(u.rodata, u.rodata_relocs, names, 0)?
+    return Ok(void)
+}
+
+// The backend emits ADRP+ADD pairs for addresses. Keep both instructions
+// slab-relative, loading the full resolved address (including its addend).
+pub fn indirect_externals(u: ObjUnit) -> Result[void, DirectError] {
+    let mut rels = u.text_relocs
+    let empty = DomainBytes.new()
+    defer empty.drop()
+    for i in 0..rels.len() {
+        let mut hi = rels.index_get(i)
+        if hi.kind != ObjRelocKind.Arm64Page21 || u.syms.index_get(u32_to_i64(hi.sym_id)).kind != ObjSymKind.ExternUndef { continue }
+        let mut lo = rels.get(i + 1) ?? { return Err(DirectError.Encode("missing page pair")) }
+        let word = hp_word(u.text, lo.offset)
+        if lo.kind != ObjRelocKind.Arm64PageOff12 || lo.sym_id != hi.sym_id || lo.addend != hi.addend ||
+            lo.offset != hi.offset + 4 || (word & 0xfffffc00) != 0x91000000 {
+            return Err(DirectError.Encode("unexpected address pair"))
+        }
+        let slot = u.define_data("l_hp_ptr_" + fmt_i64(i), false, true, 8, empty)?
+        pointer(u.rodata, u.rodata_relocs, hi.sym_id, hi.addend)?
+        hp_store(u.text, lo.offset, 0xf9400000 | builtin.to[u64](word & 1023), 4)?
+        hi.sym_id = slot; hi.addend = 0
+        lo.sym_id = slot; lo.addend = 0
+        rels.index_set(i, hi); rels.index_set(i + 1, lo)
+    }
+    return Ok(void)
+}
