@@ -3,6 +3,13 @@ package m29_hotpatch_diff_reloc_test
 import stage1.direct_aarch64.arm64_hotpatch.{emit_stub, indirect_externals}
 import stage1.direct_common.direct_hotpatch_reloc.{hp_word, hp_store, relocate_slab, slab_layout}
 import stage1.direct_common.direct_obj.{ObjRelocKind, ObjRelocEntry, ObjUnit}
+import stage1.dev_hotpatch_diff.{HotDecision, HotSnapshot, hotpatch_diff, hotpatch_snapshot}
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FN_MAY_SUSPEND, CBPIR_FN_WEAK_ODR, CBPIR_GLOBAL_CTX_SLOT,
+    CBPIR_GLOBAL_VTABLE, CBPIR_NONE, CBPIR_OP_CALL, CBPIR_OP_CONST, CBPIR_OP_RETURN,
+    CBPIR_TY_I64, CBPIR_TY_STRUCT, CbpirBlock, CbpirFuncDecl, CbpirGlobal, CbpirInst,
+    CbpirInternPool, CbpirPod, CbpirType,
+}
 import stage1.storage.map.{DomainMap}
 
 @test("typed ARM64 relocations preserve signed addends and synthesize a far veneer")
@@ -57,8 +64,76 @@ fn test_stub() -> Result[void, String] {
 }
 
 fn main() -> i64 {
+    test_diff() catch e { println(e); return 1 }
     test_stub() catch e { println(e); return 1 }
     test_slab() catch e { println(e); return 1 }
     println("PASS M29 hotpatch")
     return 0
+}
+
+fn fixture(edit: String) -> Result[HotSnapshot, String] {
+    let p = CbpirInternPool.create()?
+    defer p.destroy()
+    let tid = p.intern_type("int", CbpirType { kind: CBPIR_TY_I64, flags: 0, tag_bits: 0, align: 8,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE, first: 0, second: 0, extra_start: 0, extra_len: 0 })?
+    let st = p.intern_type("struct", CbpirType { kind: CBPIR_TY_STRUCT, flags: 0, tag_bits: 0,
+        align: if edit == "struct" { 16 } else { 8 }, name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: 0, second: 0, extra_start: 0, extra_len: 0 })?
+    let table = p.push_extra(if edit == "vtable" { 1 } else { 0 })?
+    p.globals.push(CbpirGlobal { kind: CBPIR_GLOBAL_VTABLE, flags: 0, pad: 0, name_sym: p.intern_sym("vt")?,
+        target_sym: CBPIR_NONE, type_id: st, extra_start: table, extra_len: 1, context_id: 0 })
+    p.globals.push(CbpirGlobal { kind: CBPIR_GLOBAL_CTX_SLOT, flags: 0, pad: 0, name_sym: p.intern_sym("ctx")?,
+        target_sym: CBPIR_NONE, type_id: tid, extra_start: 0, extra_len: 0, context_id: if edit == "global" { 1 } else { 0 } })
+    let count: i64 = if edit == "new" { 4 } else { 3 }
+    for i in 0..count {
+        let id = builtin.lossy_to[u32](i)
+        let name = p.intern_sym(if i == 0 { "helper" } else if i == 1 { "async_caller" }
+            else if i == 2 { "unused$m$int" } else { "private" })?
+        p.funcs.push(CbpirFuncDecl { name_sym: name, link_sym: name, export_sym: CBPIR_NONE,
+            ret_type: if edit == "sig" && i == 0 { st } else { tid }, params_start: 0, params_len: 0,
+            decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: if i == 1 { CBPIR_FN_MAY_SUSPEND } else if i == 2 { CBPIR_FN_WEAK_ODR } else { 0 },
+            pod_index: id, effect_mask: 0 })
+        let value: u32 = if edit == "ids" { 47 } else { 0 }
+        let call = i == 1 || (i == 0 && edit == "pruned")
+        let literal = p.intern_const_scalar(if edit == "body" && i == 0 { 9 } else { 1 }, CBPIR_CONST_INT, tid)?
+        p.insts.push(CbpirInst { opcode: if call { CBPIR_OP_CALL } else { CBPIR_OP_CONST },
+            flags: 0, result_id: value, type_id: tid, op0: if call { 0 } else { literal }, op1: 0,
+            op2: if i == 0 && call { 2 } else { 0 }, span_id: if edit == "ids" { 8 } else { CBPIR_NONE }, scope_id: CBPIR_NONE })
+        p.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: if edit == "async" && i == 1 { 1 } else { 0 },
+            result_id: CBPIR_NONE, type_id: tid, op0: value, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        let start = p.push_extra(0)?
+        let _ = p.push_extra(1)?
+        p.blocks.push(CbpirBlock { insts_start: start, insts_len: 2, tail_inst: CBPIR_NONE,
+            cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+        p.pods.push(CbpirPod { fn_id: id, blocks_start: id, blocks_len: 1, insts_start: id * 2, insts_len: 2,
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0 })
+    }
+    let blob = p.serialize(0, CBPIR_NONE, 1, false)?
+    defer blob.drop()
+    return hotpatch_snapshot(blob)
+}
+
+@test("post-split CBPIR classification")
+fn test_diff() -> Result[void, String] {
+    let base = fixture("")?
+    defer base.drop()
+    for edit in ["body", "ids", "struct", "sig", "global", "vtable", "async", "pruned", "new"] {
+        let changed = fixture(edit)?
+        defer changed.drop()
+        match hotpatch_diff(base, changed) {
+            HotDecision.NO_OP => { if edit != "ids" { return Err("missed " + edit) } },
+            HotDecision.HOT_PATCH(ids) => {
+                defer ids.drop()
+                if ids.len() != 1 || (edit != "body" && edit != "new") ||
+                    ids.index_get(0) != (if edit == "new" { 3 } else { 0 }) { return Err("unexpected patch " + edit) }
+            },
+            HotDecision.MUST_RESTART(reason) => {
+                if edit == "ids" || edit == "body" || edit == "new" ||
+                    (edit == "async" && reason != "async fn modified") ||
+                    (edit == "pruned" && reason != "newly referenced unlinked symbol") { return Err(edit + " " + reason) }
+            },
+        }
+    }
+    return Ok(void)
 }

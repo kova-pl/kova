@@ -10,6 +10,7 @@ import direct_backend.{
     direct_emit_cgu_bytes, direct_host_default_triple, direct_resolve_mode,
     direct_resolve_target, direct_supported_target,
 }
+import stage1.dev_hotpatch_diff.{hotpatch_linked}
 import stage1.direct_common.direct_types.{DirectMode, DirectTarget, DirectLowerOptions}
 import stage1.direct_common.direct_obj.{ObjUnit}
 import stage1.direct_aarch64.arm64_hotpatch.{DispatchSymbol, collect_dispatch, emit_dispatch}
@@ -328,7 +329,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
     while si < shards.len() {
         let sh = shards.index_get(si)
         let key = qbuild_shard_cache_key(cfg, pkg_name, digest, sh.shard_id, shards.len(), is_entry)
-        let shard_fns: Option[DomainVec[u32]] = if shards.len() > 1 { Some(sh.fn_ids) } else { None }
+        let shard_fns: Option[DomainVec[u32]] = if cfg.hot_reload || shards.len() > 1 { Some(sh.fn_ids) } else { None }
         let mut stored_path = ""
 
         if use_cas {
@@ -1266,7 +1267,11 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
             qbuild_load_lazy_bpir(qdb_cache_dir, db, pid, ae.cbpir_digest)?
         } else { ae.cbpir_bytes }
         defer { if lazy_loaded { blob.drop() } }
-        if cfg.hot_reload { collect_dispatch(blob, rec.pkg_name, dispatch) catch e { return Err(e.message()) } }
+        if cfg.hot_reload {
+            let linked = hotpatch_linked(blob)?
+            defer linked.drop()
+            collect_dispatch(blob, rec.pkg_name, linked, dispatch) catch e { return Err(e.message()) }
+        }
         let digest = blake3_hex_bytes(domain_byte_string(blob))
         let mut all_valid = ae.cgu_handles.len() > 0
         if all_valid {
