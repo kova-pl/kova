@@ -166,7 +166,7 @@ type TaskScopeWord = i64
 
 struct CpuJob[T] {
     body: @no_suspend fn() -> T,
-    output: Result[T, SpawnErr],
+    output: i64,
 }
 
 // The owner destroys the manager once, after all of its scopes are destroyed.
@@ -218,20 +218,23 @@ impl TaskMgr {
     // Runs a CPU callback on this manager's separate, bounded OS thread
     // pool. The caller waits for completion and lends its active arena.
     pub fn offload_cpu[T](self, body: @no_suspend fn() -> T) -> Result[T, SpawnErr] {
-        let mask = alignof[CpuJob[T]]() - 1
-        let storage = __alloc_state(sizeof[CpuJob[T]]() + mask)
+        // Keep the result in an aligned tail slot. Only a successful join
+        // transfers its initialized value back to the caller.
+        let mask = alignof[Result[T, SpawnErr]]() - 1
+        let header = sizeof[CpuJob[T]]()
+        let storage = __alloc_state(header + mask + sizeof[Result[T, SpawnErr]]())
         if storage == 0 { return Err(SpawnErr.Overloaded) }
         defer __free_state(storage)
-        let job = (storage + mask) & ~mask
-        unsafe { ptr_store[CpuJob[T]](job, 0, CpuJob[T] { body: body, output: Err(SpawnErr.Other) }) }
+        let output = (storage + header + mask) & ~mask
+        unsafe { ptr_store[CpuJob[T]](storage, 0, CpuJob[T] { body: body, output: output }) }
         let run: extern "C" fn(i64) -> i64 = |address: i64| {
             let work = unsafe { ptr_load[CpuJob[T]](address, 0) }
-            unsafe { ptr_store[CpuJob[T]](address, 0, CpuJob[T] { body: work.body, output: Ok(work.body()) }) }
+            let result: Result[T, SpawnErr] = Ok(work.body())
+            unsafe { ptr_store[Result[T, SpawnErr]](work.output, 0, move result) }
             return 0
         }
-        spawn_result(unsafe { keel_vthread_offload_cpu(self.handle, run, job) })?
-        let work = unsafe { ptr_load[CpuJob[T]](job, 0) }
-        return work.output
+        spawn_result(unsafe { keel_vthread_offload_cpu(self.handle, run, storage) })?
+        return unsafe { ptr_load[Result[T, SpawnErr]](output, 0) }
     }
 
     // Wait from outside this manager. The scheduler's boolean join ABI

@@ -1,3 +1,4 @@
+import std.text.{starts_with, ends_with}
 import std.time.{Deadline}
 import std.bytes.{Bytes}
 import std.mem.{ByteSize, ArenaMgr}
@@ -25,14 +26,6 @@ extern "C" fn read(fd: i32, buffer: *mut u8, count: usize) -> isize
 @cfg(target_os: "linux")
 extern "C" fn read(fd: i32, buffer: *mut u8, count: usize) -> isize
 
-@cfg(target_os: "macos")
-@repr(.c)
-struct PipeEnds {
-    reader: i32,
-    writer: i32,
-}
-
-@cfg(target_os: "linux")
 @repr(.c)
 struct PipeEnds {
     reader: i32,
@@ -121,9 +114,8 @@ fn run_stalled_carrier(stderr_writer: i32) -> bool {
 }
 
 @cfg(target_os: "macos")
-@test("a non-yielding carrier slice emits a stall warning")
-fn a_non_yielding_carrier_slice_emits_a_stall_warning() -> void {
-    let output = Bytes.owned_with_capacity(1024) catch { assert(false); return }
+fn check_stall_warning() -> void {
+    let mut output = Bytes.try_with_capacity(1024) catch { assert(false); return }
     defer output.drop()
     let storage = output.as_mut_ptr()
     assert_eq(unsafe { pipe(builtin.ptr_cast[*mut i32](storage)) }, 0)
@@ -140,14 +132,13 @@ fn a_non_yielding_carrier_slice_emits_a_stall_warning() -> void {
     let prefix = "keel: carrier stalled for "
     let suffix = " ns; consider TaskMgr.offload_cpu\n"
     assert(warning.len() > prefix.len() + suffix.len())
-    assert(warning[0..prefix.len()] == prefix)
-    assert(warning[(warning.len() - suffix.len())..warning.len()] == suffix)
+    assert(starts_with(warning, prefix))
+    assert(ends_with(warning, suffix))
 }
 
 @cfg(target_os: "linux")
-@test("a non-yielding carrier slice emits a stall warning")
-fn a_non_yielding_carrier_slice_emits_a_stall_warning_2() -> void {
-    let output = Bytes.owned_with_capacity(1024) catch { assert(false); return }
+fn check_stall_warning() -> void {
+    let mut output = Bytes.try_with_capacity(1024) catch { assert(false); return }
     defer output.drop()
     let storage = output.as_mut_ptr()
     assert_eq(unsafe { pipe(builtin.ptr_cast[*mut i32](storage)) }, 0)
@@ -164,8 +155,18 @@ fn a_non_yielding_carrier_slice_emits_a_stall_warning_2() -> void {
     let prefix = "keel: carrier stalled for "
     let suffix = " ns; consider TaskMgr.offload_cpu\n"
     assert(warning.len() > prefix.len() + suffix.len())
-    assert(warning[0..prefix.len()] == prefix)
-    assert(warning[(warning.len() - suffix.len())..warning.len()] == suffix)
+    assert(starts_with(warning, prefix))
+    assert(ends_with(warning, suffix))
+}
+
+@cfg(target_os: "windows")
+fn check_stall_warning() -> void {
+    assert(run_stalled_carrier(0))
+}
+
+@test("a non-yielding carrier slice emits a stall warning")
+fn stall_warning() -> void {
+    check_stall_warning()
 }
 
 @repr(align: 64)
@@ -183,6 +184,7 @@ fn CPU_offload_supports_over_aligned_results() -> void {
     assert_eq(result.value, 42)
     manager.offload_cpu[void](|| { assert_eq(worker_index(), -1) }) catch { assert(false) }
 }
+
 
 @test("CPU offload allocates managed results in the caller arena")
 fn CPU_offload_allocates_managed_results_in_the_caller_arena() -> void {
