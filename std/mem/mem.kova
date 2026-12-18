@@ -1028,7 +1028,6 @@ struct GenPool64State {
     slot_count: i64,
     aligned_base: i64,
     base_addr: i64,
-    generations_addr: i64,
     pool_id: u32,
 }
 
@@ -1060,21 +1059,19 @@ impl GenPool64Mgr {
         let raw_buf = if span > 0 && total > 0 { __alloc_state(total) } else { 0 }
         let aligned = if raw_buf == 0 { 0 } else { (raw_buf.checked_add(63) ?? 0) & (-64) }
         let end = if aligned == 0 { 0 } else { aligned.checked_add(span) ?? 0 }
-        // A valid span already bounds the smaller generation table allocation.
-        let gens = if end != 0 { __alloc_state(slot_count * 8) } else { 0 }
-        if gens == 0 && raw_buf != 0 { __free_state(raw_buf) }
-        let aligned_base = if gens == 0 { 0 } else { aligned }
+        let valid = raw_buf != 0 && span > 0 && aligned != 0 && end != 0 && aligned < end
+        if !valid && raw_buf != 0 { __free_state(raw_buf) }
+        let aligned_base = if valid { aligned } else { 0 }
         let raw_state = __alloc_state(sizeof[GenPool64State]())
         assert_eq(if raw_state != 0 { 1 } else { 0 }, 1)
         unsafe {
             ptr_store[GenPool64State](raw_state, 0, GenPool64State {
                 next_slot_addr: aligned_base,
-                end_slot_addr: if gens == 0 { 0 } else { end },
-                slot_stride: stride,
-                slot_count: if gens == 0 { 0 } else { slot_count },
+                end_slot_addr: if valid { end } else { 0 },
+                slot_stride: if valid { stride } else { 0 },
+                slot_count: if valid { slot_count } else { 0 },
                 aligned_base: aligned_base,
-                base_addr: if gens == 0 { 0 } else { raw_buf },
-                generations_addr: gens,
+                base_addr: if valid { raw_buf } else { 0 },
                 pool_id: pool_id,
             })
         }
@@ -1099,7 +1096,6 @@ impl GenPool64Mgr {
     pub fn destroy(self) -> void {
         let st = unsafe { ptr_load[GenPool64State](self.state.raw(), 0) }
         if st.base_addr != 0 { __free_state(st.base_addr) }
-        if st.generations_addr != 0 { __free_state(st.generations_addr) }
         __free_state(self.state.raw())
     }
 }
