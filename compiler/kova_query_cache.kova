@@ -595,7 +595,34 @@ fn cache_read_domain_bytes(fs: BuildCacheFs, rel_path: String) -> Result[DomainB
     return Ok(out)
 }
 
-fn compute_pkg_cache_input_digest(db: QueryDb, pkg_id: u32) -> Option[u64] {
+// Generic specializations can embed layouts from indirect imports. Use the
+// same breadth-first export order for lowering, cache lookup and publication.
+// Scheduling still uses only direct edges.
+pub fn query_upstream_packages(db: QueryDb, pkg_id: u32) -> DomainVec[u32] {
+    let queue = DomainVec[u32].new()
+    let mut seen = DomainVec[bool].with_capacity(db.pkgs.len())
+    defer seen.destroy()
+    while seen.len() < db.pkgs.len() { seen.push(false) }
+    seen.index_set(qdb_i64(pkg_id), true)
+    let mut current = pkg_id
+    let mut head: i64 = 0
+    while true {
+        let rec = db.pkgs.index_get(qdb_i64(current))
+        for dep in rec.dep_pkg_ids {
+            let idx = qdb_i64(dep)
+            if !seen.index_get(idx) {
+                seen.index_set(idx, true)
+                queue.push(dep)
+            }
+        }
+        if head == queue.len() { break }
+        current = queue.index_get(head)
+        head += 1
+    }
+    return queue
+}
+
+pub fn compute_pkg_cache_input_digest(db: QueryDb, pkg_id: u32) -> Option[u64] {
     let rec = db.pkgs.index_get(qdb_i64(pkg_id))
     let fhashes = DomainVec[u64].with_capacity(rec.file_ids.len())
     defer fhashes.destroy()
@@ -605,11 +632,13 @@ fn compute_pkg_cache_input_digest(db: QueryDb, pkg_id: u32) -> Option[u64] {
         fhashes.push(db.files.index_get(qdb_i64(fid)).content_hash)
         i += 1
     }
-    let dep_digests = DomainVec[u64].with_capacity(rec.dep_pkg_ids.len())
+    let upstream = query_upstream_packages(db, pkg_id)
+    defer upstream.destroy()
+    let dep_digests = DomainVec[u64].with_capacity(upstream.len())
     defer dep_digests.destroy()
     i = 0
-    while i < rec.dep_pkg_ids.len() {
-        let dep_id = rec.dep_pkg_ids.index_get(i)
+    while i < upstream.len() {
+        let dep_id = upstream.index_get(i)
         let de = db.pkg_exports.index_get(qdb_i64(dep_id))
         if !de.has_exports { return None }
         dep_digests.push(de.meta.value_digest)
@@ -699,9 +728,11 @@ pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Re
         return Ok(false)
     }
 
+    let upstream = query_upstream_packages(db, pkg_id)
+    defer upstream.destroy()
     // Build exact QueryDep vector (`FileText` + upstream `PkgExports`) so subsequent
     // incremental runs verify GREEN in O(deps) with 0 parses!
-    let deps = DomainVec[QueryDep].with_capacity(rec.file_ids.len() + rec.dep_pkg_ids.len())
+    let deps = DomainVec[QueryDep].with_capacity(rec.file_ids.len() + upstream.len())
     let mut i: i64 = 0
     while i < rec.file_ids.len() {
         let fid = rec.file_ids.index_get(i)
@@ -712,8 +743,8 @@ pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Re
         i += 1
     }
     i = 0
-    while i < rec.dep_pkg_ids.len() {
-        let dep_id = rec.dep_pkg_ids.index_get(i)
+    while i < upstream.len() {
+        let dep_id = upstream.index_get(i)
         deps.push(QueryDep {
             key: DepKey { kind: QK_PKG_EXPORTS, id: dep_id },
             digest: db.pkg_exports.index_get(qdb_i64(dep_id)).meta.value_digest,

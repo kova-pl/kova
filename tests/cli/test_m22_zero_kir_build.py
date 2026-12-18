@@ -88,6 +88,35 @@ class M22ZeroKirBuildTests(unittest.TestCase):
         )
         return proj
 
+    def test_generic_consumer_tracks_transitive_return_layout(self):
+        proj = self._make_multipkg_project()
+        src = proj / "src"
+        (src / "pkg1" / "pkg1.kova").write_text(
+            "package bench.pkg1\n"
+            "import pkg0\n"
+            "pub fn read[T](item: T) -> i64 { let cursor = make_cursor(); return cursor.value }\n"
+        )
+        (src / "main.kova").write_text(
+            "package bench.app\n"
+            "import pkg1\n"
+            "fn main() -> i64 { return read[i64](0) }\n"
+        )
+        env = _clean_env(self.cache)
+        # Only the indirect provider changes. The specialization in the entry
+        # package must switch from an indirect return to a register return.
+        for fields, values in (("a: i64, b: i64,", "a: 1, b: 2,"), ("", "")):
+            (src / "pkg0" / "pkg0.kova").write_text(
+                "package bench.pkg0\n"
+                f"pub struct Cursor {{ {fields} pub value: i64 }}\n"
+                f"pub fn make_cursor() -> Cursor {{ return Cursor {{ {values} value: 42 }} }}\n"
+            )
+            result = subprocess.run(
+                [str(KOVA), "run", str(proj)], cwd=self.root, env=env,
+                text=True, capture_output=True, timeout=240,
+            )
+            self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
+            self.assertEqual(_parse_trace(result.stderr)["recomputed"], "3", result.stderr)
+
     def test_multipkg_build_red_green_cutoff_jit_run_and_emit_cbpir(self):
         proj = self._make_multipkg_project(priv_val=10)
         env = _clean_env(self.cache)
