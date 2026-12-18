@@ -624,8 +624,6 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
     // coroutine splitting across indirect calls while preserving true coroutines!
     let is_rt_mod = str_starts_with(hir.module.pkg_name, "rt.") || str_starts_with(hir.module.pkg_name, "runtime.")
     let mut has_main = false
-    let mut has_pub_cb_param = false
-    let mut has_imp_susp_cb = false
     let imp_called = DomainVec[bool].with_capacity(n)
     defer imp_called.destroy()
     let mut ic_i: i64 = 0
@@ -639,13 +637,21 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
         }
         ce_i += 1
     }
+    let mut fi_m: i64 = 0
+    while fi_m < n {
+        let fc = hir.funcs.index_get(fi_m)
+        if !fc.is_imported && !fc.is_extern && !fc.is_method && str_eq(hir.pool.sym_text(fc.name_sym), "main") {
+            has_main = true; break
+        }
+        fi_m += 1
+    }
+    let susp_sigs = DomainMap[i64, bool].with_capacity(16)
+    defer susp_sigs.destroy()
+    let mut has_dyn_pub_or_imp = false
     let mut fi_chk: i64 = 0
     while fi_chk < n {
         let fc = hir.funcs.index_get(fi_chk)
-        if !fc.is_imported && !fc.is_extern && !fc.is_method && str_eq(hir.pool.sym_text(fc.name_sym), "main") {
-            has_main = true
-        }
-        let check_pub = !is_rt_mod && fc.is_pub && !fc.is_imported && !fc.is_extern && !(fc.is_generic && fc.type_param_len > 0)
+        let check_pub = !is_rt_mod && !has_main && fc.is_pub && !fc.is_imported && !fc.is_extern && !(fc.is_generic && fc.type_param_len > 0)
         let check_imp = !is_rt_mod && fc.is_imported && !fc.is_extern && imp_called.index_get(fi_chk) &&
             ((fc.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (fc.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0)
         if check_pub || check_imp {
@@ -653,19 +659,19 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
             while pi < hir_i64(fc.param_len) {
                 let pm = hir.params.index_get(hir_i64(fc.param_start) + pi)
                 let pr = hir.pool.type_row(pm.type_id)
-                if pr.kind == HIR_TY_DYN ||
-                   ((pr.kind == HIR_TY_FNPTR || pr.kind == HIR_TY_CLOSURE) &&
-                    (pr.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == 0) {
-                    if check_pub { has_pub_cb_param = true }
-                    if check_imp { has_imp_susp_cb = true }
-                    break
+                if pr.kind == HIR_TY_DYN {
+                    has_dyn_pub_or_imp = true
+                } else if (pr.kind == HIR_TY_FNPTR || pr.kind == HIR_TY_CLOSURE) &&
+                          (pr.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == 0 {
+                    let skey = (hir_i64(pr.extra_len) << 32) | hir_i64(pr.first)
+                    let _ = susp_sigs.insert(skey, true)
                 }
                 pi += 1
             }
         }
         fi_chk += 1
     }
-    if (has_main || !has_pub_cb_param) && !has_imp_susp_cb {
+    if !has_dyn_pub_or_imp {
         let real_susp = DomainVec[bool].with_capacity(n)
         defer real_susp.destroy()
         let mut rfi: i64 = 0
@@ -709,67 +715,154 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
                 ei += 1
             }
         }
-        let mut any_susp_fn_val = false
-        let mut ci_chk: i64 = 0
-        while ci_chk < hir.closures.len() {
-            let cl = hir.closures.index_get(ci_chk)
-            if cl.lifted_fn_id != HIR_NONE && hir_i64(cl.lifted_fn_id) < n && real_susp.index_get(hir_i64(cl.lifted_fn_id)) {
-                any_susp_fn_val = true; break
+        // Signature-aware indirect-call elision: track `(param_len << 32) | ret_type` of closures &
+        // `fn`-refs that can actually reach `real_susp`. Any `HIR_EXPR_INDIRECT_CALL` whose callee
+        // signature is NOT in `susp_sigs` is provably sync-only (`HIR_EFLAG_DYN_SYNC`), eliminating
+        // false-positive coroutine splitting on recursive sync compiler hooks (`check_expr`, etc.)!
+        let fn_of_local = DomainVec[i64].with_capacity(hir.locals.len() + 1)
+        defer fn_of_local.destroy()
+        let mut fli: i64 = 0
+        while fli < hir.locals.len() { fn_of_local.push(-1); fli += 1 }
+        let mut fbi: i64 = 0
+        while fbi < n {
+            let fb = hir.funcs.index_get(fbi)
+            if !fb.is_imported && fb.body_id != HIR_NONE && hir_i64(fb.body_id) < hir.bodies.len() {
+                let bd = hir.bodies.index_get(hir_i64(fb.body_id))
+                let lst = hir_i64(bd.local_start)
+                let len_l = lst + hir_i64(bd.local_len)
+                let mut lxi = lst
+                while lxi < len_l && lxi < fn_of_local.len() {
+                    let mut fm = fn_of_local
+                    fm.index_set(lxi, fbi)
+                    lxi += 1
+                }
             }
-            ci_chk += 1
+            fbi += 1
         }
-        let mut ei_chk: i64 = 0
-        while ei_chk < hir.exprs.len() && !any_susp_fn_val {
-            let ex = hir.exprs.index_get(ei_chk)
-            if ex.kind == HIR_EXPR_FN_REF && ex.data0 != HIR_NONE && hir_i64(ex.data0) < n && real_susp.index_get(hir_i64(ex.data0)) {
-                any_susp_fn_val = true
+        let mut sig_changed = true
+        while sig_changed {
+            sig_changed = false
+            let mut ci_chk: i64 = 0
+            while ci_chk < hir.closures.len() {
+                let cl = hir.closures.index_get(ci_chk)
+                if cl.lifted_fn_id != HIR_NONE && hir_i64(cl.lifted_fn_id) < n && real_susp.index_get(hir_i64(cl.lifted_fn_id)) {
+                    let lf = hir.funcs.index_get(hir_i64(cl.lifted_fn_id))
+                    let up = if lf.param_len > 0 { hir_i64(lf.param_len) - 1 } else { 0 }
+                    let skey = (up << 32) | hir_i64(lf.ret_type)
+                    if !susp_sigs.contains(skey) {
+                        let _ = susp_sigs.insert(skey, true)
+                        sig_changed = true
+                    }
+                }
+                ci_chk += 1
             }
-            ei_chk += 1
-        }
-        if !any_susp_fn_val {
-            let mut any_real_def = false
-            let mut fi_cl: i64 = 0
-            while fi_cl < n {
-                let mut fc = hir.funcs.index_get(fi_cl)
-                if !fc.is_imported {
-                    let keep_s = real_susp.index_get(fi_cl)
-                    if keep_s { any_real_def = true }
-                    if !keep_s {
-                        fc.effect_flags = fc.effect_flags & ~HIR_EFF_MAY_SUSPEND
-                        fc.cbpir_flags = fc.cbpir_flags & ~CBPIR_FN_MAY_SUSPEND
-                        let mut fs = hir.funcs
-                        fs.index_set(fi_cl, fc)
-                        if fc.body_id != HIR_NONE && hir_i64(fc.body_id) < hir.bodies.len() {
-                            let mut b = hir.bodies.index_get(hir_i64(fc.body_id))
-                            b.may_suspend = false
-                            let mut bs = hir.bodies
-                            bs.index_set(hir_i64(fc.body_id), b)
+            let mut ei_chk: i64 = 0
+            while ei_chk < hir.exprs.len() {
+                let ex = hir.exprs.index_get(ei_chk)
+                if ex.kind == HIR_EXPR_FN_REF && ex.data0 != HIR_NONE && hir_i64(ex.data0) < n && real_susp.index_get(hir_i64(ex.data0)) {
+                    let tf = hir.funcs.index_get(hir_i64(ex.data0))
+                    let skey = (hir_i64(tf.param_len) << 32) | hir_i64(tf.ret_type)
+                    if !susp_sigs.contains(skey) {
+                        let _ = susp_sigs.insert(skey, true)
+                        sig_changed = true
+                    }
+                }
+                ei_chk += 1
+            }
+            // Mark callers of indirect calls matching a suspending signature
+            let mut ic_i2: i64 = 0
+            while ic_i2 < hir.exprs.len() {
+                let ex = hir.exprs.index_get(ic_i2)
+                if ex.kind == HIR_EXPR_INDIRECT_CALL && ex.data0 != HIR_NONE && hir_i64(ex.data0) < hir.exprs.len() {
+                    let c_ex = hir.exprs.index_get(hir_i64(ex.data0))
+                    let crow = hir.pool.type_row(c_ex.type_id)
+                    let skey = (hir_i64(crow.extra_len) << 32) | hir_i64(crow.first)
+                    if susp_sigs.contains(skey) {
+                        let mut owner_f: i64 = -1
+                        if ex.data3 != HIR_NONE && hir_i64(ex.data3) < fn_of_local.len() {
+                            owner_f = fn_of_local.index_get(hir_i64(ex.data3))
+                        } else if c_ex.kind == HIR_EXPR_LOCAL && c_ex.data0 != HIR_NONE && hir_i64(c_ex.data0) < fn_of_local.len() {
+                            owner_f = fn_of_local.index_get(hir_i64(c_ex.data0))
+                        }
+                        if owner_f >= 0 && owner_f < n && !real_susp.index_get(owner_f) {
+                            let mut rmut = real_susp
+                            rmut.index_set(owner_f, true)
+                            sig_changed = true
                         }
                     }
                 }
-                fi_cl += 1
+                ic_i2 += 1
             }
-            if !any_real_def {
-                hir.module.module_flags = hir.module.module_flags & ~CBPIR_MOD_HAS_CORO
+            if sig_changed {
+                let mut rchg2 = true
+                while rchg2 {
+                    rchg2 = false
+                    let mut ei2: i64 = 0
+                    while ei2 < hir.call_edges.len() {
+                        let edge = hir.call_edges.index_get(ei2)
+                        let u = hir_i64(edge.caller_fn_id)
+                        let v = hir_i64(edge.callee_fn_id)
+                        if u >= 0 && u < n && v >= 0 && v < n && real_susp.index_get(v) && !real_susp.index_get(u) {
+                            let mut rmut = real_susp
+                            rmut.index_set(u, true)
+                            rchg2 = true
+                        }
+                        ei2 += 1
+                    }
+                }
             }
-            let mut ci_cl: i64 = 0
-            while ci_cl < hir.closures.len() {
-                let mut cl = hir.closures.index_get(ci_cl)
+        }
+        // Apply exact signature-aware elision across functions, closures, and indirect calls!
+        let mut any_real_def = false
+        let mut fi_cl: i64 = 0
+        while fi_cl < n {
+            let mut fc = hir.funcs.index_get(fi_cl)
+            if !fc.is_imported {
+                let keep_s = real_susp.index_get(fi_cl)
+                if keep_s { any_real_def = true }
+                if !keep_s {
+                    fc.effect_flags = fc.effect_flags & ~HIR_EFF_MAY_SUSPEND
+                    fc.cbpir_flags = fc.cbpir_flags & ~CBPIR_FN_MAY_SUSPEND
+                    let mut fs = hir.funcs
+                    fs.index_set(fi_cl, fc)
+                    if fc.body_id != HIR_NONE && hir_i64(fc.body_id) < hir.bodies.len() {
+                        let mut b = hir.bodies.index_get(hir_i64(fc.body_id))
+                        b.may_suspend = false
+                        let mut bs = hir.bodies
+                        bs.index_set(hir_i64(fc.body_id), b)
+                    }
+                }
+            }
+            fi_cl += 1
+        }
+        if !any_real_def {
+            hir.module.module_flags = hir.module.module_flags & ~CBPIR_MOD_HAS_CORO
+        }
+        let mut ci_cl: i64 = 0
+        while ci_cl < hir.closures.len() {
+            let mut cl = hir.closures.index_get(ci_cl)
+            let cl_keep = cl.lifted_fn_id != HIR_NONE && hir_i64(cl.lifted_fn_id) < n && real_susp.index_get(hir_i64(cl.lifted_fn_id))
+            if !cl_keep {
                 cl.may_suspend = false
                 let mut cls = hir.closures
                 cls.index_set(ci_cl, cl)
-                ci_cl += 1
             }
-            let mut ex_cl: i64 = 0
-            while ex_cl < hir.exprs.len() {
-                let mut ex = hir.exprs.index_get(ex_cl)
-                if ex.kind == HIR_EXPR_INDIRECT_CALL {
+            ci_cl += 1
+        }
+        let mut ex_cl: i64 = 0
+        while ex_cl < hir.exprs.len() {
+            let mut ex = hir.exprs.index_get(ex_cl)
+            if ex.kind == HIR_EXPR_INDIRECT_CALL && ex.data0 != HIR_NONE && hir_i64(ex.data0) < hir.exprs.len() {
+                let cty = hir.exprs.index_get(hir_i64(ex.data0)).type_id
+                let crow = hir.pool.type_row(cty)
+                let skey = (hir_i64(crow.extra_len) << 32) | hir_i64(crow.first)
+                if !susp_sigs.contains(skey) {
                     ex.flags = ex.flags | HIR_EFLAG_DYN_SYNC
                     let mut es = hir.exprs
                     es.index_set(ex_cl, ex)
                 }
-                ex_cl += 1
             }
+            ex_cl += 1
         }
     }
     return hir
