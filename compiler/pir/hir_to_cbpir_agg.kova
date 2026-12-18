@@ -5,7 +5,7 @@ package stage1.pir.hir_to_cbpir_agg
 import stage1.kova_hir_model.{
     HirExpr, HirFunc, TypedHir,
     HIR_EXPR_ENUM_CTOR, HIR_EXPR_FIELD_COMPOSE, HIR_EXPR_FIELD_PROJ,
-    HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_STR, hir_mangle_fn_link,
+    HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_STR, hir_mangle_fn_link, hir_subst_type_list,
 }
 import stage1.kova_hir_pool.{
     HIR_FN_KIND_EXTERN_C, HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_STRING, HIR_TID_U64, HIR_TID_VOID,
@@ -450,6 +450,33 @@ pub fn h2c_suspend_opcode(name: String) -> u16 {
 // ── Step 1: Emit Types, Traits, Functions, VTables & Globals ──────────────────
 
 pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
+    // Resolve complete field types before reserving CBPIR IDs. Substitution
+    // can intern more structs, including nested arrays such as [8]Option[T].
+    let field_types = DomainVec[u32].with_capacity(ctx.hir.fields.len())
+    defer field_types.destroy()
+    let mut next_type: i64 = 0
+    let mut depth: i64 = 0
+    while next_type < ctx.hir.pool.types.len() {
+        if depth >= 128 { return Err("hir_to_cbpir: recursive generic field expansion") }
+        depth += 1
+        let end = ctx.hir.pool.types.len()
+        while next_type < end {
+            let row = ctx.hir.pool.types.index_get(next_type)
+            next_type += 1
+            if row.kind != HIR_TY_STRUCT || row.def_id == HIR_NONE || hir_i64(row.def_id) >= ctx.hir.types.len() { continue }
+            let td = ctx.hir.types.index_get(hir_i64(row.def_id))
+            let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+            defer args.destroy()
+            for ai in 0..hir_i64(row.extra_len) {
+                args.push(ctx.hir.pool.extra_at(row.extra_start + h2c_u32(ai)))
+            }
+            for fi in 0..hir_i64(td.field_len) {
+                let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+                field_types.push(hir_subst_type_list(ctx.hir, fd.type_id, args))
+            }
+        }
+    }
+    let mut field_index: i64 = 0
     let n_hir = ctx.hir.pool.types.len()
     let placeholder = CbpirType {
         kind: CBPIR_TY_UNKNOWN,
@@ -533,37 +560,8 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
                 let mut fi: i64 = 0
                 while fi < hir_i64(td.field_len) {
                     let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
-                    let mut fty_hir = fd.type_id
-                    let mut fty_cb = CBPIR_NONE
-                    if row.extra_len > 0 {
-                        let frow = ctx.hir.pool.type_row(fty_hir)
-                        if frow.kind == HIR_TY_PARAM && hir_i64(frow.first) < hir_i64(row.extra_len) {
-                            fty_hir = ctx.hir.pool.extra_at(row.extra_start + frow.first)
-                        } else if (frow.kind == HIR_TY_PTR || frow.kind == HIR_TY_PTR_MUT ||
-                                   frow.kind == HIR_TY_OPT || frow.kind == HIR_TY_SLICE ||
-                                   frow.kind == HIR_TY_SLICE_MUT || frow.kind == HIR_TY_REF) &&
-                                  ctx.hir.pool.type_row(frow.first).kind == HIR_TY_PARAM {
-                            let pidx = ctx.hir.pool.type_row(frow.first).first
-                            if hir_i64(pidx) < hir_i64(row.extra_len) {
-                                let sub_inner = h2c_map_ty(ctx, ctx.hir.pool.extra_at(row.extra_start + pidx))
-                                let syn_tid = ctx.pool.reserve_type("", CbpirType {
-                                    kind: frow.kind,
-                                    flags: frow.cbpir_flags,
-                                    tag_bits: frow.tag_bits,
-                                    align: frow.align,
-                                    name_sym: CBPIR_NONE,
-                                    pkg_fp_sym: CBPIR_NONE,
-                                    first: sub_inner,
-                                    second: CBPIR_NONE,
-                                    extra_start: 0,
-                                    extra_len: 0,
-                                })?
-                                ctx.type_is_affine.push(h2c_is_affine_cbpir_ty(ctx, sub_inner))
-                                fty_cb = syn_tid
-                            }
-                        }
-                    }
-                    if fty_cb == CBPIR_NONE { fty_cb = h2c_map_ty(ctx, fty_hir) }
+                    let fty_cb = h2c_map_ty(ctx, field_types.index_get(field_index))
+                    field_index += 1
                     let fsym = ctx.pool.intern_sym_opt(ctx.hir.pool.sym_text(fd.name_sym))?
                     ctx.pool.fields.try_push(CbpirField {
                         name_sym: fsym,
