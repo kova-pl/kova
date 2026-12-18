@@ -1,0 +1,204 @@
+import std.bytes.{Bytes}
+import std.io.{BufReader, IoErr, MemoryReader}
+
+fn assert_buffer_full_bytes(res: Result[Option[Bytes], IoErr]) -> void {
+    match res {
+        Err(IoErr.BufferFull) => {},
+        Ok(opt) => {
+            match opt {
+                Some(move bytes) => bytes.drop(),
+                None => {},
+            }
+            assert_msg(false, "expected IoErr.BufferFull, got Ok")
+        },
+        Err(_) => assert_msg(false, "expected IoErr.BufferFull, got different IoErr"),
+    }
+}
+
+fn assert_invalid_input_bytes(res: Result[Option[Bytes], IoErr]) -> void {
+    match res {
+        Err(IoErr.InvalidInput) => {},
+        Ok(opt) => {
+            match opt {
+                Some(move bytes) => bytes.drop(),
+                None => {},
+            }
+            assert_msg(false, "expected IoErr.InvalidInput, got Ok")
+        },
+        Err(_) => assert_msg(false, "expected IoErr.InvalidInput, got different IoErr"),
+    }
+}
+
+fn assert_some_str(res: Result[Option[Bytes], IoErr], expected: String) -> void {
+    let opt = res catch {
+        assert_msg(false, "expected Ok(Some), got Err")
+        return
+    }
+    let Some(move bytes) = opt else {
+        assert_msg(false, "expected Ok(Some), got Ok(None)")
+        return
+    }
+    defer bytes.drop()
+    let text = bytes.to_str() catch {
+        assert_msg(false, "invalid UTF-8 in read_until result")
+        return
+    }
+    assert_msg(text == expected, "unexpected read_until output")
+}
+
+fn assert_none_bytes(res: Result[Option[Bytes], IoErr]) -> void {
+    let opt = res catch {
+        assert_msg(false, "expected Ok(None), got Err")
+        return
+    }
+    match opt {
+        None => {},
+        Some(move bytes) => {
+            bytes.drop()
+            assert_msg(false, "expected Ok(None), got Ok(Some)")
+        },
+    }
+}
+
+fn read_byte_expect(mut reader: BufReader[MemoryReader], expected: u8) -> void {
+    let opt = reader.read_byte() catch {
+        assert_msg(false, "unexpected IoErr from read_byte")
+        return
+    }
+    match opt {
+        Some(value) => assert_msg(value == expected, "unexpected next byte after overflow"),
+        None => assert_msg(false, "expected byte, got EOF"),
+    }
+}
+
+fn read_byte_eof(mut reader: BufReader[MemoryReader]) -> void {
+    let opt = reader.read_byte() catch {
+        assert_msg(false, "unexpected IoErr from read_byte at EOF")
+        return
+    }
+    match opt {
+        None => {},
+        Some(_) => assert_msg(false, "expected EOF, got extra byte"),
+    }
+}
+
+@test("read_until counts delimiter toward max_len on exact fit")
+fn test_read_until_exact_fit() -> void {
+    let input = "abc\n"
+    let mut reader = BufReader[MemoryReader].new(MemoryReader.new(input.as_bytes()), 8)
+    defer reader.drop()
+
+    assert_some_str(reader.read_until(10, 4), "abc\n")
+    read_byte_eof(mut reader)
+}
+
+@test("read_until overflow at delimiter preserves newline as next byte")
+fn test_read_until_overflow_preserves_delimiter() -> void {
+    let input = "abc\n"
+    let mut reader = BufReader[MemoryReader].new(MemoryReader.new(input.as_bytes()), 8)
+    defer reader.drop()
+
+    assert_buffer_full_bytes(reader.read_until(10, 3))
+    read_byte_expect(mut reader, 10)
+    read_byte_eof(mut reader)
+}
+
+@test("read_until overflow mid-line preserves first uncopied byte")
+fn test_read_until_overflow_preserves_first_uncopied_byte() -> void {
+    let input = "abcdef\n"
+    let mut reader = BufReader[MemoryReader].new(MemoryReader.new(input.as_bytes()), 8)
+    defer reader.drop()
+
+    assert_buffer_full_bytes(reader.read_until(10, 3))
+    read_byte_expect(mut reader, 100) // 'd'
+    assert_some_str(reader.read_until(10, 4), "ef\n")
+    read_byte_eof(mut reader)
+}
+
+@test("read_until with max_len 0 on non-empty input does not consume first byte")
+fn test_read_until_zero_limit_non_empty() -> void {
+    let input = "abc"
+    let mut reader = BufReader[MemoryReader].new(MemoryReader.new(input.as_bytes()), 8)
+    defer reader.drop()
+
+    assert_buffer_full_bytes(reader.read_until(10, 0))
+    read_byte_expect(mut reader, 97) // 'a'
+    read_byte_expect(mut reader, 98) // 'b'
+    read_byte_expect(mut reader, 99) // 'c'
+    read_byte_eof(mut reader)
+}
+
+@test("read_until with max_len 0 on empty input returns EOF")
+fn test_read_until_zero_limit_empty() -> void {
+    let input = ""
+    let mut reader = BufReader[MemoryReader].new(MemoryReader.new(input.as_bytes()), 8)
+    defer reader.drop()
+
+    assert_none_bytes(reader.read_until(10, 0))
+    read_byte_eof(mut reader)
+}
+
+@test("read_until with negative max_len returns InvalidInput without consuming input")
+fn test_read_until_negative_limit() -> void {
+    let input = "abc\n"
+    let mut reader = BufReader[MemoryReader].new(MemoryReader.new(input.as_bytes()), 8)
+    defer reader.drop()
+
+    assert_invalid_input_bytes(reader.read_until(10, -1))
+    assert_some_str(reader.read_until(10, 4), "abc\n")
+    read_byte_eof(mut reader)
+}
+
+@test("read_until overflow across multiple refills preserves first uncopied byte")
+fn test_read_until_multi_refill_overflow() -> void {
+    let input = "abcdefghij\n"
+
+    // Overflow mid-refill (cap=3, limit=5 -> consumes "abcde", next byte is 'f').
+    let mut r1 = BufReader[MemoryReader].new(MemoryReader.new(input.as_bytes()), 3)
+    defer r1.drop()
+    assert_buffer_full_bytes(r1.read_until(10, 5))
+    read_byte_expect(mut r1, 102) // 'f'
+    assert_some_str(r1.read_until(10, 8), "ghij\n")
+    read_byte_eof(mut r1)
+
+    // Overflow on refill boundary with copied == 0 (cap=3, limit=6 -> consumes "abcdef", next byte is 'g').
+    let mut r2 = BufReader[MemoryReader].new(MemoryReader.new(input.as_bytes()), 3)
+    defer r2.drop()
+    assert_buffer_full_bytes(r2.read_until(10, 6))
+    read_byte_expect(mut r2, 103) // 'g'
+    assert_some_str(r2.read_until(10, 8), "hij\n")
+    read_byte_eof(mut r2)
+
+    // Overflow right before delimiter after multiple refills (cap=3, limit=10 -> consumes "abcdefghij", next byte is '\n').
+    let mut r3 = BufReader[MemoryReader].new(MemoryReader.new(input.as_bytes()), 3)
+    defer r3.drop()
+    assert_buffer_full_bytes(r3.read_until(10, 10))
+    read_byte_expect(mut r3, 10) // '\n'
+    read_byte_eof(mut r3)
+
+    // Exact fit across multiple refills (cap=3, limit=11 -> succeeds).
+    let mut r4 = BufReader[MemoryReader].new(MemoryReader.new(input.as_bytes()), 3)
+    defer r4.drop()
+    assert_some_str(r4.read_until(10, 11), "abcdefghij\n")
+    read_byte_eof(mut r4)
+}
+
+@test("read_line overflow preserves trailing delimiter and subsequent line")
+fn test_read_line_overflow_preserves_next_segment() -> void {
+    let input = "abc\nnext\n"
+    let mut reader = BufReader[MemoryReader].new(MemoryReader.new(input.as_bytes()), 4)
+    defer reader.drop()
+
+    match reader.read_line(3) {
+        Err(IoErr.BufferFull) => {},
+        Ok(_) => assert_msg(false, "expected IoErr.BufferFull from read_line"),
+        Err(_) => assert_msg(false, "expected IoErr.BufferFull, got different IoErr"),
+    }
+    read_byte_expect(mut reader, 10)
+    let next = reader.read_line(8) catch {
+        assert_msg(false, "unexpected IoErr reading subsequent line")
+        return
+    }
+    assert_msg((next ?? "") == "next", "unexpected subsequent line after overflow")
+    read_byte_eof(mut reader)
+}
