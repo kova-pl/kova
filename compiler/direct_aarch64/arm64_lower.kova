@@ -303,7 +303,7 @@ fn emit_vtable_thunk(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32]
     code.mov_sp_reg(FP, SP)
     adjust_sp(code, ra.aligned_frame_size(), true)
     // All staging and copying uses scratch registers, preserving x8 throughout.
-    abi_transfer(code, input, mac, true, 0)
+    abi_transfer(code, input, mac, true, 0, false)
     code.ldr_uoff(X17, SP, builtin.to[i64](self_ptr), 8, false)
     code.compute_addr(X16, SP, builtin.to[i64](recv))
     ra.emit_memcpy_regs(code, X16, X17, pl.size)
@@ -311,9 +311,9 @@ fn emit_vtable_thunk(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32]
         code.compute_addr(X16, SP, builtin.to[i64](recv))
         code.str_uoff(X16, SP, builtin.to[i64](recv_ptr), 8)
     }
-    let bias = abi_stack(output, mac)
+    let bias = abi_stack(output, mac, false)
     adjust_sp(code, bias, true)
-    abi_transfer(code, output, mac, false, bias)
+    abi_transfer(code, output, mac, false, bias, false)
     code.bl_sym(target_sym)
     try code.patch_branches()
     code.mov_sp_reg(SP, FP)
@@ -435,7 +435,7 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         fctx.ret_slot = Some(rs)
         if !large_sret { try abi_value(cur, results, fd.ret_type, rs, false, true) }
     }
-    let indirect = large_sret || abi_stack(results, is_macos) != 0
+    let indirect = large_sret || abi_stack(results, is_macos, true) != 0
     let mut sret_ptr: i32 = 0
     if indirect {
         sret_ptr = fctx.ra.alloc_slot(8, 8)
@@ -472,7 +472,7 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
             })
         }
     }
-    abi_transfer(fctx.code, params, is_macos, true, 0)
+    abi_transfer(fctx.code, params, is_macos, true, 0, false)
     for li in 0..large_param_ptrs.len() {
         fctx.code.ldr_uoff(X17, SP, builtin.to[i64](large_param_ptrs.index_get(li)), 8, false)
         fctx.code.compute_addr(X16, SP, builtin.to[i64](large_param_dsts.index_get(li)))
@@ -495,7 +495,7 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
             fctx.code.ldr_uoff(X16, SP, builtin.to[i64](sret_ptr), 8, false)
             fctx.code.compute_addr(X17, SP, builtin.to[i64](rs))
             fctx.ra.emit_memcpy_regs(fctx.code, X16, X17, ret_l.size)
-        } else { abi_transfer(fctx.code, results, is_macos, false, 0) }
+        } else { abi_transfer(fctx.code, results, is_macos, false, 0, true) }
     }
     fctx.code.mov_sp_reg(SP, FP)
     fctx.code.ldp_post(FP, LR, SP, 16)
@@ -521,7 +521,14 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
                 (is_macos && gp >= 8 && l.size < 4) {
                 return Err(DirectError.Fallback("C export requires a parameter wrapper"))
             }
-            if !l.is_float { gp += 1 }
+            if !l.is_float {
+                if l.size == 16 {
+                    if !is_macos && (gp & 1) != 0 { gp += 1 }
+                    gp += 2
+                } else {
+                    gp += 1
+                }
+            }
         }
         let name = try cur.sym_str(fd.export_sym)
         if name != "" { let _ = unit.define_func(name, true, fn_off, fctx.code.buf.len()) }
@@ -623,9 +630,16 @@ fn lower_raw_ssa_pod(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx) -> R
             if ins.opcode == CBPIR_OP_SWITCH {
                 let sel = try eval_val(cur, unit, fctx, ins.op2)
                 let sl = try cur.type_layout(sel.type_id)
-                let sr = fctx.ra.materialize_gp(fctx.code, sel.op, X16)
-                let sel_slot = fctx.ra.alloc_slot(8, 8)
-                fctx.code.str_uoff(sr, SP, builtin.to[i64](sel_slot), 8)
+                let sel_slot = if sl.size == 16 {
+                    let s = fctx.ra.alloc_slot(16, 16)
+                    fctx.ra.store_op_to_slot(fctx.code, sel.op, s, 16, false)
+                    s
+                } else {
+                    let sr = fctx.ra.materialize_gp(fctx.code, sel.op, X16)
+                    let s = fctx.ra.alloc_slot(8, 8)
+                    fctx.code.str_uoff(sr, SP, builtin.to[i64](s), 8)
+                    s
+                }
                 fctx.spill_ssa_temps()
                 let def_blk = try cur.extra_at(a64_u32_i64(ins.op0))
                 let num_cases = (a64_u32_i64(ins.op1) - 1) / 2
@@ -636,8 +650,17 @@ fn lower_raw_ssa_pod(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx) -> R
                     let cval = builtin.bitcast[i64]((try cur.const_row(cid)).bits_or_off)
                     let tlbl = fctx.code.new_label()
                     case_tramps.push(tlbl)
-                    fctx.code.ldr_uoff(X16, SP, builtin.to[i64](sel_slot), 8, sl.is_signed)
-                    fctx.ra.emit_cmp_fold(fctx.code, X16, Operand.Imm(cval, 8, sl.is_signed), sl.size > 4)
+                    if sl.size == 16 {
+                        fctx.code.ldr_uoff(X16, SP, builtin.to[i64](sel_slot), 8, false)
+                        fctx.ra.emit_cmp_fold(fctx.code, X16, Operand.Imm(cval, 8, false), true)
+                        fctx.code.ldr_uoff(X16, SP, builtin.to[i64](sel_slot) + 8, 8, false)
+                        let cval_hi: i64 = if sl.is_signed && cval < 0 { -1 } else { 0 }
+                        fctx.code.mov_imm64(X17, cval_hi)
+                        fctx.code.ccmp_reg(X16, X17, 0, Cond.Eq, true)
+                    } else {
+                        fctx.code.ldr_uoff(X16, SP, builtin.to[i64](sel_slot), 8, sl.is_signed)
+                        fctx.ra.emit_cmp_fold(fctx.code, X16, Operand.Imm(cval, 8, sl.is_signed), sl.size > 4)
+                    }
                     fctx.code.b_cond_label(Cond.Eq, tlbl)
                 }
                 try emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), def_blk)
@@ -676,7 +699,7 @@ fn emit_phi_edge_copies(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         let e = fctx.phi_edges.index_get(i)
         if e.pred_blk == pred && e.succ_blk == succ {
             let v = try eval_val(cur, unit, fctx, e.val_id)
-            let tmp = fctx.ra.alloc_slot(if e.size < 8 { 8 } else { e.size }, 8)
+            let tmp = fctx.ra.alloc_slot(if e.size < 8 { 8 } else { e.size }, if e.size >= 16 { 16 } else { 8 })
             fctx.ra.store_op_to_slot(fctx.code, v.op, tmp, e.size, e.is_float)
             tmps.push(tmp)
             idxs.push(i)

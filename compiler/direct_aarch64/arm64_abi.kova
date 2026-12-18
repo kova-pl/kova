@@ -135,7 +135,8 @@ pub fn abi_value(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, slot: i32,
     if tid == CBPIR_NONE || (external && cur.is_text(tid)) {
         out.push(gp_leaf(off, 8))
     } else if external && (try cur.type_row(tid)).kind == CBPIR_TY_STRUCT {
-        let size = (try cur.type_layout(tid)).size
+        let sl = try cur.type_layout(tid)
+        let size = sl.size
         let fields = DomainVec[AbiLeaf].new()
         defer fields.drop()
         try flatten(cur, fields, tid, off, 5)
@@ -143,8 +144,12 @@ pub fn abi_value(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, slot: i32,
             for i in 0..fields.len() { out.push(fields.index_get(i)) }
         } else if size <= 16 {
             // Callers allocate rounded staging slots for C register pairs.
-            if size > 0 { out.push(gp_leaf(off, 8)) }
-            if size > 8 { out.push(gp_leaf(off + 8, 8)) }
+            if size == 16 && sl.align >= 16 {
+                out.push(gp_leaf(off, 16))
+            } else {
+                if size > 0 { out.push(gp_leaf(off, 8)) }
+                if size > 8 { out.push(gp_leaf(off + 8, 8)) }
+            }
         } else { return Err(DirectError.Encode("unstaged indirect C aggregate")) }
     } else {
         // Seventeen leaves always force sret, regardless of the GP/FP split.
@@ -154,12 +159,24 @@ pub fn abi_value(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, slot: i32,
     return Ok(void)
 }
 
-pub fn abi_stack(leaves: DomainVec[AbiLeaf], mac: bool) -> i64 {
+pub fn abi_stack(leaves: DomainVec[AbiLeaf], mac: bool, is_ret: bool) -> i64 {
     let mut gp: i64 = 0
     let mut fp: i64 = 0
     let mut stack: i64 = 0
     for i in 0..leaves.len() {
         let a = leaves.index_get(i)
+        if !a.fp && a.size == 16 {
+            // AAPCS64 (Linux): 16-byte aligned integer args align to an even GPR.
+            // Apple arm64 (Darwin) and LLVM return values pack into consecutive GPRs.
+            if !mac && !is_ret && (gp & 1) != 0 { gp += 1 }
+            if gp + 2 <= 8 {
+                gp += 2
+            } else {
+                gp = 8
+                stack = align_up(stack, 16) + 16
+            }
+            continue
+        }
         let reg = if a.fp { fp } else { gp }
         if a.fp { fp += 1 } else { gp += 1 }
         if reg >= 8 {
@@ -184,13 +201,44 @@ pub fn adjust_sp(code: CodeBuf, size: i64, reserve: bool) {
 
 // Incoming transfers write the frame, outgoing transfers read it. Overflow
 // FP values are moved bitwise through a scratch GPR.
-pub fn abi_transfer(code: CodeBuf, leaves: DomainVec[AbiLeaf], mac: bool, incoming: bool, bias: i64) {
+pub fn abi_transfer(code: CodeBuf, leaves: DomainVec[AbiLeaf], mac: bool, incoming: bool, bias: i64, is_ret: bool) {
     let mut gp: i64 = 0
     let mut fp: i64 = 0
     let mut stack: i64 = 0
     for i in 0..leaves.len() {
         let a = leaves.index_get(i)
         let off = a.off + bias
+        if !a.fp && a.size == 16 {
+            if !mac && !is_ret && (gp & 1) != 0 { gp += 1 }
+            if gp + 2 <= 8 {
+                let r_lo = Reg { raw: builtin.truncate[u8](gp) }
+                let r_hi = Reg { raw: builtin.truncate[u8](gp + 1) }
+                gp += 2
+                if incoming {
+                    code.str_uoff(r_lo, SP, off, 8)
+                    code.str_uoff(r_hi, SP, off + 8, 8)
+                } else {
+                    code.ldr_uoff(r_lo, SP, off, 8, false)
+                    code.ldr_uoff(r_hi, SP, off + 8, 8, false)
+                }
+            } else {
+                gp = 8
+                stack = align_up(stack, 16)
+                if incoming {
+                    code.ldr_uoff(X14, FP, 16 + stack, 8, false)
+                    code.str_uoff(X14, SP, off, 8)
+                    code.ldr_uoff(X14, FP, 16 + stack + 8, 8, false)
+                    code.str_uoff(X14, SP, off + 8, 8)
+                } else {
+                    code.ldr_uoff(X14, SP, off, 8, false)
+                    code.str_uoff(X14, SP, stack, 8)
+                    code.ldr_uoff(X14, SP, off + 8, 8, false)
+                    code.str_uoff(X14, SP, stack + 8, 8)
+                }
+                stack += 16
+            }
+            continue
+        }
         let reg = if a.fp { fp } else { gp }
         if a.fp { fp += 1 } else { gp += 1 }
         if reg >= 8 {
