@@ -123,7 +123,20 @@ fn group_create(ws: usize, local: usize, parent: usize, deadline: i64, detached:
     return group
 }
 
+fn group_release_failures(group: usize) {
+    let mut error = read[i64](group + GROUP_FIRST_FAILURE)
+    write[i64](group + GROUP_FIRST_FAILURE, 0)
+    write[i64](group + GROUP_LAST_FAILURE, 0)
+    write[bool](group + GROUP_FAILURE_OOM, false)
+    while error != 0 && error != KOVA_COLD_OOM {
+        let next = unsafe { keel_cold_err_next_cause(error) }
+        unsafe { keel_cold_err_free(error) }
+        error = next
+    }
+}
+
 fn group_destroy(group: usize) {
+    group_release_failures(group)
     unsafe { keel_os_mutex_delete(read[*mut void](group)) }
     kova_cancel_owner_release(read[usize](read[usize](group + GROUP_CANCEL) + CANCEL_OWNER))
     unsafe { free(group) }
@@ -436,12 +449,6 @@ fn scope_destroy_native(scope: usize) {
     if !group_close(scope) { assert_msg(false, "resolve TaskScope permits before destruction"); unsafe { abort() } }
     scope_cancel_native(scope)
     group_wait(scope)
-    let mut error = read[i64](scope + GROUP_FIRST_FAILURE)
-    while error != 0 {
-        let next = unsafe { keel_cold_err_next_cause(error) }
-        unsafe { keel_cold_err_free(error) }
-        error = next
-    }
     group_destroy(scope)
 }
 
