@@ -1,4 +1,4 @@
-"""Field projection after inlining, including errors and aliased memory."""
+"""Inlined aggregate fields, checked offsets and aliased memory."""
 import os
 from pathlib import Path
 import platform
@@ -19,7 +19,7 @@ class AggregateCodegen(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def command(self, *args, source=None):
+    def command(self, *args, source=""):
         result = subprocess.run(
             args, cwd=self.root, text=True, capture_output=True, input=source, timeout=270,
             env=dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KOVA_NO_CACHE="1", KOVA_DIRECT_TRACE="1"),
@@ -30,7 +30,7 @@ class AggregateCodegen(unittest.TestCase):
     def compare(self, package, source, expected, *flags):
         src = self.root / "main.kova"
         src.write_text(f"package {package}\n{source}", encoding="utf-8")
-        release = self.root / "release"
+        release = self.root / ("release.exe" if os.name == "nt" else "release")
         self.command(KOVA, "build", "--release", *flags, src, "-o", release)
         output = self.command(release).stdout
         self.assertEqual(output, expected)
@@ -40,6 +40,51 @@ class AggregateCodegen(unittest.TestCase):
             self.assertIn(f"pkg={package} backend=direct-aarch64", build.stderr)
             self.assertEqual(self.command(direct).stdout, output)
         return release
+
+    def assembly(self, exe, symbol):
+        asm = self.command("otool", "-tvV", exe).stdout
+        function = re.search(rf"(?ms)^_keel_fn_{symbol}:\n(.*?)(?=^_|\Z)", asm)
+        self.assertIsNotNone(function)
+        return function.group(1)
+
+    def test_checked_offset(self):
+        exe = self.compare("offsets", """
+import std.fmt.{fmt_u64}
+extern "C" fn getchar() -> i32
+
+@inline(never)
+fn adjust(x: i64) -> i64 { return (x + 8) - 1 }
+
+@inline(never)
+fn unsigned_offset(x: u64) -> u64 {
+    return (x + 8).wrapping_add(18446744073709551615)
+}
+
+fn main() {
+    let mode = unsafe { getchar() }
+    if mode == 49 {
+        print_i64(adjust(9223372036854775800))
+    } else if mode == 50 {
+        println(fmt_u64(unsigned_offset(18446744073709551608)))
+    } else {
+        print_i64(adjust(-9223372036854775808))
+        print_i64(adjust(9223372036854775799))
+        print_i64(adjust(-7))
+        println(fmt_u64(unsigned_offset(18446744073709551607)))
+    }
+}
+""", "-9223372036854775801\n9223372036854775806\n0\n18446744073709551614\n")
+        # MAX - 7 + 8 must trap, even though the combined offset would fit.
+        for mode in ("1", "2"):
+            with self.subTest(mode=mode):
+                trap = subprocess.run(
+                    [exe], input=mode, cwd=self.root, capture_output=True, text=True, timeout=270,
+                    env=dict(os.environ, KEEL_CRASH_OUT=str(self.root / "trap")),
+                )
+                self.assertNotEqual(trap.returncode, 0)
+                self.assertIn("arithmetic overflow", trap.stderr)
+        if APPLE_ARM64:
+            self.assertRegex(self.assembly(exe, "offsets__adjust"), r"\badd\s+x\d+, x\d+, #(?:0x)?7\b")
 
     def test_inlined_tag_copy(self):
         exe = self.compare("tags", """
@@ -68,10 +113,7 @@ fn main() {
 }
 """, "24384\n-1\n")
         if APPLE_ARM64:
-            asm = self.command("otool", "-tvV", exe).stdout
-            function = re.search(r"(?ms)^_keel_fn_tags__checksum:\n(.*?)(?=^_|\Z)", asm)
-            self.assertIsNotNone(function)
-            body = function.group(1)
+            body = self.assembly(exe, "tags__checksum")
             # The copy remains observable, but neither the success discriminant
             # nor the two bytes just stored should need a byte load.
             self.assertRegex(body, r"\bstrb\b")
