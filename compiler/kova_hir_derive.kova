@@ -57,7 +57,7 @@ fn hdrv_find_ann_raw(arena: AstArena, ann_list: u32, target: String) -> (bool, S
     return (false, "")
 }
 
-fn hdrv_extract_quoted_args(raw: String) -> DomainVec[String] {
+pub fn hdrv_extract_quoted_args(raw: String) -> DomainVec[String] {
     let out = DomainVec[String].with_capacity(4)
     let len = str_len(raw)
     let mut i: i64 = 0
@@ -1294,6 +1294,58 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena],
 
 // Keep declaration metadata independent of parser arena lifetimes. Only
 // named arguments are indexed, so quoted text cannot introduce flags.
+pub fn hir_wire_kind(hir: TypedHir, td: HirTypeDef) -> String {
+    if td.kind == HIR_TY_ENUM { return "enum" }
+    if (hir.attributes.get(hir_attr_prefix(hir, td, "") + "json.transparent") ?? "") == "true" { return "transparent" }
+    return "object"
+}
+
+pub fn hir_wire_shape(hir: TypedHir, td: HirTypeDef, read: bool) -> (String, i64) {
+    let kind = hir_wire_kind(hir, td)
+    let variants = td.kind == HIR_TY_ENUM
+    let count = if variants { td.variant_len } else { td.field_len }
+    let mut hidden = false
+    let mut visible: i64 = 0
+    let mut json = "{\"kind\":" + hdrv_quote(kind)
+    if variants { json = json + ",\"tag_index\":0" }
+    json = json + ",\"members\":["
+    for i in 0..hir_i64(count) {
+        let mut name = ""
+        let mut optional = false
+        let mut secret = false
+        if variants {
+            name = hir.pool.sym_text(hir.variants.index_get(hir_i64(td.variant_start) + i).name_sym)
+        } else {
+            let f = hir.fields.index_get(hir_i64(td.field_start) + i)
+            if !f.is_pub && kind != "transparent" { hidden = true; continue }
+            name = hir.pool.sym_text(f.name_sym)
+            let row = hir.pool.type_row(f.type_id)
+            optional = row.kind == HIR_TY_OPT
+            secret = hir.pool.sym_text(row.name_sym) == "SecretString"
+        }
+        let prefix = hir_attr_prefix(hir, td, name)
+        let key = prefix + "json."
+        let sensitive = secret || hir.attributes.contains(prefix + "sensitive")
+        let skip = if read { "skip_deserializing" } else { "skip_serializing" }
+        let skipped = (hir.attributes.get(key + skip) ?? "") == "true" || (hir.attributes.get(key + "skip") ?? "") == "true"
+        if visible > 0 { json = json + "," }
+        visible += 1
+        json = json + "{\"name\":" + hdrv_quote(name) + ",\"wire_name\":" + hdrv_quote(hir.attributes.get(key + "rename") ?? name)
+        json = json + ",\"skipped\":" + (if skipped { "true" } else { "false" })
+        if sensitive && !read { json = json + ",\"redacted_value\":\"[REDACTED]\"" }
+        if (hir.attributes.get(key + "flatten") ?? "") == "true" { json = json + ",\"flatten\":true" }
+        if read && kind != "transparent" {
+            if let Some(aliases) = hir.attributes.get(key + "aliases") { json = json + ",\"aliases\":" + aliases }
+            if hir.attributes.contains(key + "decoder") { json = json + ",\"custom_decoder\":true" }
+            if let Some(raw) = hir.attributes.get(prefix + "=default") {
+                json = json + ",\"default\":" + hdrv_quote(if sensitive { "[REDACTED]" } else { raw })
+            } else if !optional && !variants && !skipped { json = json + ",\"required\":true" }
+        }
+        json = json + "}"
+    }
+    return (json + "],\"has_unreflected_members\":" + (if hidden { "true" } else { "false" }) + "}", visible)
+}
+
 fn hdrv_index_attrs(arena: AstArena, hir: TypedHir, prefix: String, list: u32) -> void {
     if list == AST_NONE { return }
     let anns = arena.node(list)
@@ -1365,7 +1417,15 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                         hdrv_index_attrs(arena, hir, prefix, member.data3)
                         if td.kind == HIR_TY_STRUCT && member.data2 != AST_NONE {
                             let val = arena.node(member.data2)
-                            if val.kind == AST_EXPR_STR || val.kind == AST_EXPR_INT || val.kind == AST_EXPR_FLOAT {
+                            let source = if fi < streams.len() { Some(streams.index_get(fi)) } else { arena.reflection_tokens }
+                            if val.kind == AST_EXPR_FIELD || val.kind == AST_EXPR_STRUCT_LIT || val.kind == AST_EXPR_BINARY {
+                                let Some(tokens) = source else { continue }
+                                let mut raw = ""
+                                for k in hir_i64(val.span.tok_start)..hir_i64(val.span.tok_end) {
+                                    raw = raw + tokens.texts.index_get(k) + " "
+                                }
+                                let _ = hir.attributes.insert(prefix + "=expr", raw)
+                            } else if val.kind == AST_EXPR_STR || val.kind == AST_EXPR_INT || val.kind == AST_EXPR_FLOAT {
                                 let raw = arena.str_at(val.data0)
                                 let _ = hir.attributes.insert(prefix + "=default", if val.kind == AST_EXPR_STR { hir_unescape_str(raw) } else { raw })
                             } else if val.kind == AST_EXPR_BOOL {

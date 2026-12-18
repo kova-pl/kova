@@ -12,6 +12,10 @@ import kova_hir_check_closures
 import kova_hir_mono
 import stage1.storage.vec.{DomainVec}
 
+import kova_hir_derive.{hir_wire_kind, hir_wire_shape, hdrv_extract_quoted_args}
+import stage1.storage.map.{DomainMap}
+import std.text.{to_upper, replace_all}
+import kova_syntax_expr.{parse_expr}
 import kova_hir_check_call
 // ── Expression Checking (Pass 3 Core) ─────────────────────────────────────────
 
@@ -116,8 +120,60 @@ fn meta_attr(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir, 
     return hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, opt, node.span, hir.pool.intern_sym("Some"), value, 1, 0)
 }
 
+fn meta_config_kind(hir: TypedHir, tid: TypeId) -> i64 {
+    let k = hir.pool.type_row(tid).kind
+    if k == HIR_TY_STRING { return 1 }
+    if k == HIR_TY_BOOL { return 2 }
+    if hir.pool.is_int(tid) {
+        return if (k >= HIR_TY_U8 && k <= HIR_TY_U128) || k == HIR_TY_USIZE { 4 } else { 3 }
+    }
+    if hir.pool.is_float(tid) { return 5 }
+    if hir_meta_name(hir, tid) == "SecretString" { return 6 }
+    if k == HIR_TY_ENUM { return 7 }
+    if hir.pool.canonical_type_key(tid) == "std.time.Duration" { return 8 }
+    return 0
+}
+
+fn check_config_keys(hir: TypedHir, tid: TypeId, parent: String, path: String,
+                     seen: DomainMap[String, String], active: DomainVec[u32], span: AstSpan) {
+    let def = hir_base_type_def_id(hir, tid)
+    if def == HIR_NONE { return }
+    for id in active { if id == def { return } }
+    active.push(def)
+    defer { let _ = active.pop() }
+    let td = hir.types.index_get(hir_i64(def))
+    for i in 0..hir_i64(td.field_len) {
+        let f = hir.fields.index_get(hir_i64(td.field_start) + i)
+        if !f.is_pub { continue }
+        let member = hir.pool.sym_text(f.name_sym)
+        let key = hir_attr_prefix(hir, td, member) + "json."
+        if (hir.attributes.get(key + "skip") ?? "") == "true" || (hir.attributes.get(key + "skip_deserializing") ?? "") == "true" { continue }
+        let names = hdrv_extract_quoted_args(hir.attributes.get(key + "aliases") ?? "")
+        defer names.destroy()
+        names.push(hir.attributes.get(key + "rename") ?? member)
+        let target = path + "." + member
+        for name in names {
+            let env = parent + to_upper(replace_all(replace_all(name, ".", "_"), "-", "_"))
+            if hir.pool.type_row(f.type_id).kind == HIR_TY_STRUCT && meta_config_kind(hir, f.type_id) == 0 && !hir.attributes.contains(key + "decoder") {
+                let flat = (hir.attributes.get(key + "flatten") ?? "") == "true"
+                check_config_keys(hir, f.type_id, if flat { parent } else { env + "_" }, target, seen, active, span)
+            } else if let Some(prev) = seen.insert(env, target) {
+                if prev != target { hir.diags.error("E0828", span, "ambiguous configuration environment key " + env) }
+            }
+        }
+    }
+}
+
 fn meta_property(hir: TypedHir, d: MetaBinding, prop: String, span: AstSpan) -> ExprId {
     let row = hir.pool.type_row(d.type_id)
+    if prop == "value" && row.kind == HIR_TY_ENUM && d.arity == 0 {
+        return hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, d.type_id, span, hir.pool.intern_sym(d.member), row.def_id, 0, 0)
+    }
+    if prop == "default_summary" {
+        let raw = hir.attributes.get(d.prefix + "=default") ?? ""
+        let text = if hir.attributes.contains(d.prefix + "sensitive") { "[REDACTED]" } else { raw }
+        return hir.alloc_expr(HIR_EXPR_STR, 0, HIR_TID_STRING, span, hir.pool.intern_sym(text), 0, 0, 0)
+    }
     if prop == "default_value" {
         if let Some(raw) = hir.attributes.get(d.prefix + "=default") { return meta_literal(hir, d.type_id, raw, span) }
     }
@@ -143,6 +199,7 @@ fn meta_property(hir: TypedHir, d: MetaBinding, prop: String, span: AstSpan) -> 
             (hir.attributes.get(key + prop) ?? "") == "true"
         }
         else if prop == "sensitive" { hir.attributes.contains(d.prefix + "sensitive") || hir_meta_name(hir, d.type_id) == "SecretString" }
+        else if prop == "nested" { row.kind == HIR_TY_STRUCT && meta_config_kind(hir, d.type_id) == 0 && !hir.attributes.contains(key + "decoder") }
         else if prop == "custom_decoder" { hir.attributes.contains(key + "decoder") }
         else if prop == "required" { !d.has_default && row.kind != HIR_TY_OPT }
         else if prop == "is_pub" { d.is_pub }
@@ -268,6 +325,44 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                             let (recv, next) = check_expr(arena, stream_opt, hir, ctx, st, arg, HIR_NONE)
                             let sym = hir.pool.intern_sym(d.member)
                             return (hir.alloc_expr(HIR_EXPR_FIELD, 0, d.type_id, node.span, recv, sym, 0, 0), next)
+                        }
+                        if prop == "default_value" {
+                            if let Some(raw) = hir.attributes.get(d.prefix + "=expr") {
+                                let tokens = lex_syntax_source(raw, "<field-default>", node.span.file_id)
+                                defer tokens.destroy()
+                                let mut parser = SyntaxParser.from_stream(tokens, 0, node.span.file_id)
+                                defer parser.destroy_state()
+                                defer parser.arena.destroy()
+                                parser.expr_hook = Some(parse_expr)
+                                let expr = parse_expr(parser, 0, false, false)
+                                // The template scope contains the library's names. Resolve
+                                // the initializer against the concrete field declaration.
+                                let def = hir_base_type_def_id(hir, d.type_id)
+                                if def != HIR_NONE {
+                                    let name = hir.pool.sym_text(hir.types.index_get(hir_i64(def)).name_sym)
+                                    let old = ctx.type_by_name.insert(name, def)
+                                    defer {
+                                        let _ = ctx.type_by_name.remove(name)
+                                        if let Some(prev) = old { let _ = ctx.type_by_name.insert(name, prev) }
+                                    }
+                                    return check_expr(parser.arena, Some(tokens), hir, ctx, st, expr, d.type_id)
+                                }
+                                return check_expr(parser.arena, Some(tokens), hir, ctx, st, expr, d.type_id)
+                            }
+                        }
+                        if prop == "decode" && node.kind == AST_EXPR_CALL && node.data2 == 1 {
+                            if let Some(decoder) = hir.attributes.get(d.prefix + "json.decoder") {
+                                let fid = hir.find_method_on_type(d.type_id, decoder)
+                                if fid != HIR_NONE {
+                                    let (arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1))
+                                    let (e, next) = check_expr(arena, stream_opt, hir, ctx, st, arg, HIR_TID_STRING)
+                                    let args = DomainVec[u32].new()
+                                    defer args.destroy()
+                                    args.push(e)
+                                    let ret = hir.funcs.index_get(hir_i64(fid)).ret_type
+                                    return (hir.alloc_expr(HIR_EXPR_CALL, 0, ret, node.span, fid, hir.push_extra_vec(args), 1, 0), next)
+                                }
+                            }
                         }
                         let val = meta_property(hir, d, prop, node.span)
                         if val != HIR_NONE { return (val, st) }
@@ -580,7 +675,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 "binary operator operand type mismatch: `" + hir.pool.canonical_type_key(lty) +
                 "` vs `" + hir.pool.canonical_type_key(rty) + "`")
         }
-        if st.descriptors.len() > 0 && (is_log || op == TOK_EQEQ || op == TOK_NE) {
+        if (st.descriptors.len() > 0 || st.template_pkg.is_some()) && (is_log || op == TOK_EQEQ || op == TOK_NE) {
             let a = hir.exprs.index_get(hir_i64(lhs))
             let b = hir.exprs.index_get(hir_i64(rhs))
             let mut folded: Option[bool] = None
@@ -949,13 +1044,70 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let attr = meta_attr(arena, stream_opt, hir, ctx, st, node)
         if attr != HIR_NONE { return (attr, st) }
         let (op, tid) = hir_meta_call(arena, stream_opt, hir, ctx, st, node)
+        if op == "serialize_shape" || op == "deserialize_shape" {
+            let def = hir_base_type_def_id(hir, tid)
+            if def != HIR_NONE && expected != HIR_NONE {
+                let td = hir.types.index_get(hir_i64(def))
+                let (json, count) = hir_wire_shape(hir, td, op == "deserialize_shape")
+                let vals = DomainVec[u32].new()
+                defer vals.destroy()
+                vals.push(meta_literal(hir, HIR_TID_STRING, if op == "deserialize_shape" { "deserialize" } else { "serialize" }, node.span))
+                vals.push(meta_literal(hir, HIR_TID_STRING, hir_meta_name(hir, tid), node.span))
+                vals.push(meta_literal(hir, HIR_TID_STRING, hir_wire_kind(hir, td), node.span))
+                vals.push(meta_literal(hir, HIR_TID_I64, i64_text(count), node.span))
+                vals.push(meta_literal(hir, HIR_TID_STRING, json, node.span))
+                return (hir.alloc_expr(HIR_EXPR_STRUCT_LIT, 0, expected, node.span, hir_base_type_def_id(hir, expected), hir.push_extra_vec(vals), 5, 0), st)
+            }
+        }
+        if op == "config_kind" || op == "config_root_decoder" || op == "config_has_codec" || op == "config_can_encode" || op == "config_env_conflicts" {
+            let mut value: i64 = 0
+            if op == "config_kind" { value = meta_config_kind(hir, tid) }
+            if op == "config_env_conflicts" {
+                let seen = DomainMap[String, String].new()
+                let active = DomainVec[u32].new()
+                defer seen.destroy()
+                defer active.destroy()
+                check_config_keys(hir, tid, "APP_", "", seen, active, node.span)
+            }
+            if op == "config_root_decoder" {
+                let def = hir_base_type_def_id(hir, tid)
+                if def != HIR_NONE && hir.attributes.contains(hir_attr_prefix(hir, hir.types.index_get(hir_i64(def)), "") + "json.decoder") {
+                    hir.diags.error("E0828", node.span, "type-level @json decoder is not supported on a configuration root")
+                    value = 1
+                }
+            }
+            if op == "config_has_codec" && hir.find_method_on_type(tid, "from_json") != HIR_NONE { value = 1 }
+            if op == "config_can_encode" && hir.find_method_on_type(tid, "to_json") != HIR_NONE { value = 1 }
+            return (meta_literal(hir, HIR_TID_I64, i64_text(value), node.span), st)
+        }
+        if op == "config_encode" || op == "config_decode" {
+            let method = hir.find_method_on_type(tid, if op == "config_encode" { "to_json" } else { "from_json" })
+            if method != HIR_NONE && node.data2 == 1 {
+                let (arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1))
+                let (e, next) = check_expr(arena, stream_opt, hir, ctx, st, arg, HIR_NONE)
+                let ret = hir.funcs.index_get(hir_i64(method)).ret_type
+                let args = DomainVec[u32].new()
+                defer args.destroy()
+                args.push(e)
+                return (hir.alloc_expr(HIR_EXPR_CALL, 0, ret, node.span, method, hir.push_extra_vec(args), 1, 0), next)
+            }
+        }
         if op == "builder" && node.data2 == 0 {
             let def = hir_base_type_def_id(hir, tid)
             if def != HIR_NONE && hir.types.index_get(hir_i64(def)).kind == HIR_TY_STRUCT {
                 let count = hir.types.index_get(hir_i64(def)).field_len
                 let fields = DomainVec[u32].new()
                 defer fields.destroy()
-                for i in 0..hir_i64(count) { fields.push(HIR_NONE) }
+                let td = hir.types.index_get(hir_i64(def))
+                for i in 0..hir_i64(count) {
+                    let f = hir.fields.index_get(hir_i64(td.field_start) + i)
+                    let key = hir_attr_prefix(hir, td, hir.pool.sym_text(f.name_sym))
+                    let mut init = HIR_NONE
+                    if !f.is_pub && f.has_default {
+                        if let Some(raw) = hir.attributes.get(key + "=default") { init = meta_literal(hir, f.type_id, raw, node.span) }
+                    }
+                    fields.push(init)
+                }
                 return (hir.alloc_expr(HIR_EXPR_STRUCT_LIT, 0, tid, node.span, def, hir.push_extra_vec(fields), count, 1), st)
             }
         }
@@ -967,6 +1119,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 for j in 0..hir_i64(td.field_len) {
                     let f = hir.fields.index_get(hir_i64(td.field_start) + j)
                     let member = hir.pool.sym_text(f.name_sym)
+                    if !f.is_pub && f.has_default && hir.attributes.contains(hir_attr_prefix(hir, td, member) + "=default") { continue }
                     if !st.builders.contains(hir_fmt_u32(lid) + "." + member) {
                         hir.diags.error("E0202", node.span, "missing builder value for " + member)
                     }
