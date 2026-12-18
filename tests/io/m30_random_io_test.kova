@@ -1,5 +1,5 @@
 package m30_random_io
-import std.fs.{File, OsFs, ScopedTempFile, FsErr}
+import std.fs.{BufFileWriter, read_to_string, File, OsFs, ScopedTempFile, FsErr}
 import std.fs.capability.{OpenOptions}
 import std.sync.rwlock.{RwLock}
 import std.task.{TaskMgr, TaskScope}
@@ -126,3 +126,24 @@ fn overlap() {
     assert_eq(out.as_slice()[0], 1)
     assert_eq(out.as_slice()[3], 4)
 }
+
+fn buffered_seek() -> Result[void, FsErr] {
+    let tmp = ScopedTempFile.new(".")?
+    defer tmp.close()
+    tmp.write_atomic("abcd")?
+    let fs = OsFs.open(".")?
+    defer fs.destroy()
+    let mut file = File.open(fs, tmp.relative_path(), OpenOptions.read_write())?
+    assert_eq(file.seek(.Start(1)) catch { -1 }, 1)
+    let patch: []u8 = [90]
+    assert_eq(file.write_at(3, patch) catch { -1 }, 1)
+    let mut buffered = BufFileWriter.new(move file, 16)
+    assert_eq(buffered.write_str("X") catch { -1 }, 1)
+    assert_eq(buffered.buffered(), 1)
+    buffered.drop()
+    assert(read_to_string(tmp.relative_path())? == "aXcZ")
+    return Ok(void)
+}
+
+@test
+fn cleanup_uses_sequential_position() { assert(buffered_seek().is_ok()) }
