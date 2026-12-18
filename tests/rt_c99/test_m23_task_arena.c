@@ -31,6 +31,12 @@ extern int64_t keel_http_wire_open(int64_t fd, int64_t tls, const char* host);
 extern void keel_http_wire_destroy(int64_t handle);
 extern const char* keel_http_wire_scan_take(int64_t handle, int64_t size);
 extern keel_async_frame_hdr_t** keel_async_frame_slot(void);
+extern int32_t kova_offload_arm_async(void* pool, void* callback, void* arg, void* cancel,
+                                      bool wait_admission, void (*notify_cb)(void*, int32_t),
+                                      void* notify_ctx, void** out_job);
+extern bool kova_offload_poll_async(void* job, int32_t* out_status, int64_t* out_result);
+extern void kova_offload_release_async(void* job);
+extern int64_t kova_tcp_step_accept(int64_t fd);
 
 static void require(bool cond, const char* fmt, ...) {
     if (cond) return;
@@ -934,6 +940,339 @@ static void test_offload_and_vscope_stackless(void) {
     keel_vthread_destroy(mgr);
 }
 
+
+/* ============================================================
+ * 7. Cancellation & Ownership Regressions (Offload, TCP Connect, WaitOp, Singleflight)
+ * ============================================================ */
+
+static void spin_brief_ns(uint64_t ns) {
+    uint64_t end = keel_monotonic_now_ns() + ns;
+    while (keel_monotonic_now_ns() < end) {
+        keel_wait_spin_yield();
+    }
+}
+
+typedef struct {
+    _Atomic uint32_t magic;
+    _Atomic int entered;
+    _Atomic int finished;
+    _Atomic int32_t last_status;
+    uint64_t hold_ns;
+} offload_notify_probe_t;
+
+static void offload_probe_notify_cb(void* arg, int32_t status) {
+    offload_notify_probe_t* p = (offload_notify_probe_t*)arg;
+    require(atomic_load(&p->magic) == 0x5A5A1234u, "notify_ctx poisoned before callback");
+    atomic_store(&p->entered, 1);
+    if (p->hold_ns > 0) spin_brief_ns(p->hold_ns);
+    require(atomic_load(&p->magic) == 0x5A5A1234u, "notify_ctx freed/poisoned during callback");
+    atomic_store(&p->last_status, status);
+    atomic_store(&p->finished, 1);
+}
+
+static int64_t offload_fast_42(void* arg) {
+    (void)arg;
+    return 42;
+}
+
+typedef struct {
+    _Atomic int started;
+    _Atomic int allow_finish;
+    _Atomic int exited;
+} offload_gate_t;
+
+static int64_t offload_gated_worker(void* arg) {
+    offload_gate_t* g = (offload_gate_t*)arg;
+    atomic_store(&g->started, 1);
+    while (atomic_load(&g->allow_finish) == 0) {
+        keel_wait_spin_yield();
+    }
+    atomic_store(&g->exited, 1);
+    return 111;
+}
+
+static int64_t offload_should_not_run(void* arg) {
+    _Atomic int* ran = (_Atomic int*)arg;
+    atomic_fetch_add(ran, 1);
+    return -1;
+}
+
+static void test_offload_async_notify_and_cancel_lifecycle(void) {
+    keel_offload_pool_t* pool = keel_offload_pool_create(1, 4);
+    require(pool != NULL, "offload pool create failed");
+
+    /* 1. Rapid poll/release interleaved with in-flight notify callback. */
+    for (int i = 0; i < 8; ++i) {
+        offload_notify_probe_t* probe = calloc(1, sizeof(*probe));
+        require(probe != NULL, "probe alloc failed");
+        atomic_init(&probe->magic, 0x5A5A1234u);
+        probe->hold_ns = 1000u * 1000u; /* 1ms overlap window */
+
+        void* job = NULL;
+        int32_t arm_st = kova_offload_arm_async(pool, (void*)(uintptr_t)offload_fast_42, NULL,
+                                                NULL, true, offload_probe_notify_cb, probe, &job);
+        require(arm_st == 0 && job != NULL, "arm fast job failed: %d", arm_st);
+
+        int32_t st = -1;
+        int64_t res = 0;
+        while (!kova_offload_poll_async(job, &st, &res)) {
+            keel_wait_spin_yield();
+        }
+        kova_offload_release_async(job);
+        require(atomic_load(&probe->finished) == 1,
+                "release_async returned before notify_cb finished (iter %d)", i);
+        require(atomic_load(&probe->last_status) == 0 && st == 0 && res == 42,
+                "unexpected fast job outcome: cb=%d st=%d res=%" PRId64,
+                atomic_load(&probe->last_status), st, res);
+        atomic_store(&probe->magic, 0xDEADBEEFu);
+        free(probe);
+    }
+
+    /* 2. QUEUED cancellation (via cancel subscription + direct release) and RUNNING detach. */
+    offload_gate_t gate_a;
+    atomic_init(&gate_a.started, 0);
+    atomic_init(&gate_a.allow_finish, 0);
+    atomic_init(&gate_a.exited, 0);
+    offload_notify_probe_t probe_a;
+    memset(&probe_a, 0, sizeof(probe_a));
+    atomic_init(&probe_a.magic, 0x5A5A1234u);
+
+    void* job_a = NULL;
+    require(kova_offload_arm_async(pool, (void*)(uintptr_t)offload_gated_worker, &gate_a,
+                                   NULL, true, offload_probe_notify_cb, &probe_a, &job_a) == 0 &&
+                job_a != NULL,
+            "arm gated job_a failed");
+    while (atomic_load(&gate_a.started) == 0) {
+        keel_wait_spin_yield();
+    }
+
+    /* Job B: QUEUED and canceled through cancel subscription. */
+    keel_cancel_state_t cancel_b;
+    keel_cancel_init(&cancel_b, NULL, 0);
+    _Atomic int ran_b = 0;
+    offload_notify_probe_t probe_b;
+    memset(&probe_b, 0, sizeof(probe_b));
+    atomic_init(&probe_b.magic, 0x5A5A1234u);
+    probe_b.hold_ns = 500u * 1000u;
+
+    void* job_b = NULL;
+    require(kova_offload_arm_async(pool, (void*)(uintptr_t)offload_should_not_run, &ran_b,
+                                   &cancel_b, true, offload_probe_notify_cb, &probe_b, &job_b) == 0 &&
+                job_b != NULL,
+            "arm queued job_b failed");
+    keel_cancel_trigger(&cancel_b);
+    int32_t st_b = -1;
+    int64_t res_b = 0;
+    while (!kova_offload_poll_async(job_b, &st_b, &res_b)) {
+        keel_wait_spin_yield();
+    }
+    kova_offload_release_async(job_b);
+    require(st_b == 4 && atomic_load(&probe_b.finished) == 1 &&
+                atomic_load(&probe_b.last_status) == 4,
+            "queued cancel job_b status mismatch: st=%d cb=%d", st_b, atomic_load(&probe_b.last_status));
+    require(atomic_load(&ran_b) == 0, "queued canceled job_b must not run");
+
+    /* Job C: QUEUED and released directly. */
+    _Atomic int ran_c = 0;
+    offload_notify_probe_t probe_c;
+    memset(&probe_c, 0, sizeof(probe_c));
+    atomic_init(&probe_c.magic, 0x5A5A1234u);
+    void* job_c = NULL;
+    require(kova_offload_arm_async(pool, (void*)(uintptr_t)offload_should_not_run, &ran_c,
+                                   NULL, true, offload_probe_notify_cb, &probe_c, &job_c) == 0 &&
+                job_c != NULL,
+            "arm queued job_c failed");
+    kova_offload_release_async(job_c);
+    require(atomic_load(&ran_c) == 0 && atomic_load(&probe_c.entered) == 0,
+            "released queued job_c must not run or notify");
+
+    /* Job A: release while RUNNING -> detached without blocking; pool_destroy drains it. */
+    kova_offload_release_async(job_a);
+    require(atomic_load(&gate_a.exited) == 0 && atomic_load(&probe_a.entered) == 0,
+            "detached RUNNING job_a must not block release or invoke notify");
+    atomic_store(&gate_a.allow_finish, 1);
+    keel_offload_pool_destroy(pool);
+    require(atomic_load(&gate_a.exited) == 1 && atomic_load(&probe_a.entered) == 0,
+            "detached RUNNING job_a must finish cleanly on pool shutdown without notify");
+}
+
+typedef struct {
+    int64_t port;
+    int64_t* out_fd;
+} connect_addr_test_arg_t;
+
+static keel_coro_frame_hdr_t* connect_addr_test_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    connect_addr_test_arg_t* a = (connect_addr_test_arg_t*)raw_arg;
+    return keel_sl_tcp_connect_addr_init(ctx, "127.0.0.1", a->port, a->out_fd);
+}
+
+static void test_tcp_connect_addr_detached_and_cancel_ownership(void) {
+    int64_t listener = keel_tcp_listen_loopback(0);
+    require(listener >= 0, "tcp_listen_loopback failed");
+    int64_t port = keel_tcp_local_port(listener);
+    require(port > 0, "tcp_local_port failed");
+
+    /* Normal connect_addr transfers fd ownership to caller. */
+    int64_t conn_fd = -1;
+    connect_addr_test_arg_t arg = {.port = port, .out_fd = &conn_fd};
+    keel_sl_block_on_init(connect_addr_test_init, &arg, NULL);
+    require(conn_fd >= 0, "normal tcp_connect_addr failed");
+    int64_t accepted = keel_tcp_accept(listener);
+    require(accepted >= 0, "accept for normal tcp_connect_addr failed");
+    keel_tcp_close(accepted);
+    keel_tcp_close(conn_fd);
+
+    /* Canceled / detached connect_addr must preserve arg lifetime and close undelivered fds. */
+    for (int i = 0; i < 8; ++i) {
+        keel_task_ctx_t* ctx = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
+        require(ctx != NULL, "ctx create failed");
+        int64_t out_fd = -99;
+        keel_coro_frame_hdr_t* frame = keel_sl_tcp_connect_addr_init(ctx, "127.0.0.1", port, &out_fd);
+        if (frame) {
+            if ((i & 1) != 0) {
+                (void)keel_sl_trampoline_run(ctx);
+            }
+            require(keel_sl_trampoline_cancel(ctx) == KEEL_POLL_READY,
+                    "tcp_connect_addr cancel must complete immediately");
+        } else if (out_fd >= 0) {
+            keel_tcp_close(out_fd);
+        }
+        keel_task_ctx_free(ctx);
+    }
+
+    /* Drain any loopback sockets accepted from detached background connects. */
+    spin_brief_ns(10u * 1000u * 1000u);
+    for (;;) {
+        int64_t peer = kova_tcp_step_accept(listener);
+        if (peer < 0) break;
+        keel_tcp_close(peer);
+    }
+    keel_tcp_close(listener);
+}
+
+static void test_waitop_and_select_destroy_under_foreign_tls(void) {
+    keel_task_ctx_t* ctx_a = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
+    keel_task_ctx_t* ctx_b = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
+    require(ctx_a != NULL && ctx_b != NULL, "ctx create failed");
+
+    /* 1. WaitOp frame destroyed while TLS points to a different task ctx. */
+    keel_comutex_t mutex;
+    keel_comutex_init(&mutex);
+    require(keel_comutex_try_lock(&mutex), "comutex initial lock failed");
+
+    int32_t wait_st = -1;
+    keel_coro_frame_hdr_t* wf = keel_sl_comutex_lock_init(ctx_a, &mutex, NULL, 0, &wait_st);
+    require(wf != NULL, "expected pending comutex frame");
+    require(keel_sl_trampoline_run(ctx_a) == KEEL_POLL_PENDING, "expected comutex park");
+
+    keel_task_ctx_t* prev = keel_sl_swap_ctx(ctx_b);
+    require(keel_sl_trampoline_cancel(ctx_a) == KEEL_POLL_READY,
+            "waitop cancel under foreign TLS must succeed");
+    keel_sl_swap_ctx(prev);
+
+    keel_comutex_unlock(&mutex);
+    require(keel_comutex_try_lock(&mutex), "comutex must be cleanly unlocked after foreign-TLS cancel");
+    keel_comutex_unlock(&mutex);
+
+    /* 2. Select frame destroyed while TLS is NULL. */
+    keel_mpmc_chan_t* ch = keel_mpmc_chan_create(0);
+    require(ch != NULL, "mpmc chan create failed");
+    int64_t recv_val = 0;
+    keel_select_arm_t arm = {
+        .kind = KEEL_SELECT_RECV,
+        .as.recv = {ch, &recv_val},
+    };
+    size_t winner = 99;
+    int32_t sel_st = -1;
+    keel_coro_frame_hdr_t* sf = keel_sl_select_wait_init(ctx_a, &arm, 1, NULL, 0, &winner, &sel_st);
+    require(sf != NULL, "expected pending select frame");
+    require(keel_sl_trampoline_run(ctx_a) == KEEL_POLL_PENDING, "expected select park");
+
+    prev = keel_sl_swap_ctx(NULL);
+    require(keel_sl_trampoline_cancel(ctx_a) == KEEL_POLL_READY,
+            "select cancel under NULL TLS must succeed");
+    keel_sl_swap_ctx(prev);
+
+    keel_mpmc_chan_destroy(ch);
+    keel_task_ctx_free(ctx_b);
+    keel_task_ctx_free(ctx_a);
+}
+
+static void test_singleflight_promoted_leader_cancel_and_reuse(void) {
+    keel_singleflight_t sf;
+    keel_singleflight_init(&sf);
+
+    keel_task_ctx_t* ctx1 = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
+    keel_task_ctx_t* ctx2 = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
+    keel_task_ctx_t* ctx3 = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
+    require(ctx1 != NULL && ctx2 != NULL && ctx3 != NULL, "sf ctx create failed");
+
+    /* Scenario A: Leader 1 abandons -> Waiter 2 promoted to Leader -> canceled before resume ->
+     * subsequent Request 3 on the same key must cleanly become Leader and commit. */
+    void* tok1 = NULL;
+    int64_t val1 = 0;
+    bool shared1 = false;
+    int32_t st1 = 0;
+    keel_coro_frame_hdr_t* f1 = keel_sl_singleflight_begin_init(
+        ctx1, &sf, 999, false, NULL, 0, &tok1, &val1, &shared1, &st1);
+    require(f1 == NULL && st1 == 7 && tok1 != NULL,
+            "ctx1 expected immediate leader: st=%d", st1);
+
+    void* tok2 = NULL;
+    int64_t val2 = 0;
+    bool shared2 = false;
+    int32_t st2 = 0;
+    keel_coro_frame_hdr_t* f2 = keel_sl_singleflight_begin_init(
+        ctx2, &sf, 999, false, NULL, 0, &tok2, &val2, &shared2, &st2);
+    require(f2 != NULL, "ctx2 expected pending singleflight waiter");
+    require(keel_sl_trampoline_run(ctx2) == KEEL_POLL_PENDING, "ctx2 expected park");
+
+    /* Leader 1 abandons: ctx2 is now promoted to Leader inside the table before resuming. */
+    keel_singleflight_commit(tok1, &sf, 0, false);
+    tok1 = NULL;
+
+    /* Cancel promoted ctx2 before resume under NULL TLS; must unlink via abandon protocol. */
+    keel_task_ctx_t* prev = keel_sl_swap_ctx(NULL);
+    require(keel_sl_trampoline_cancel(ctx2) == KEEL_POLL_READY,
+            "cancel promoted singleflight leader failed");
+    keel_sl_swap_ctx(prev);
+
+    /* Subsequent request on key 999 must succeed without seeing a dangling FlightCall. */
+    void* tok3 = NULL;
+    int64_t val3 = 0;
+    bool shared3 = false;
+    int32_t st3 = 0;
+    keel_coro_frame_hdr_t* f3 = keel_sl_singleflight_begin_init(
+        ctx3, &sf, 999, false, NULL, 0, &tok3, &val3, &shared3, &st3);
+    require(f3 == NULL && st3 == 7 && tok3 != NULL,
+            "ctx3 expected immediate leader after promoted cancel: st=%d", st3);
+    keel_singleflight_commit(tok3, &sf, 1337, true);
+
+    /* Scenario B: Normal waiter cancel + post-publish shared-value waiter cancel (no double free). */
+    tok1 = NULL;
+    st1 = 0;
+    f1 = keel_sl_singleflight_begin_init(
+        ctx1, &sf, 1000, false, NULL, 0, &tok1, &val1, &shared1, &st1);
+    require(f1 == NULL && st1 == 7 && tok1 != NULL, "ctx1 key 1000 leader failed");
+
+    f2 = keel_sl_singleflight_begin_init(
+        ctx2, &sf, 1000, false, NULL, 0, &tok2, &val2, &shared2, &st2);
+    require(f2 != NULL && keel_sl_trampoline_run(ctx2) == KEEL_POLL_PENDING, "ctx2 key 1000 park");
+    require(keel_sl_trampoline_cancel(ctx2) == KEEL_POLL_READY, "ctx2 normal cancel failed");
+
+    f3 = keel_sl_singleflight_begin_init(
+        ctx3, &sf, 1000, false, NULL, 0, &tok3, &val3, &shared3, &st3);
+    require(f3 != NULL && keel_sl_trampoline_run(ctx3) == KEEL_POLL_PENDING, "ctx3 key 1000 park");
+    keel_singleflight_commit(tok1, &sf, 2026, true);
+    /* ctx3 already received shared value; canceling before resume must free once cleanly. */
+    require(keel_sl_trampoline_cancel(ctx3) == KEEL_POLL_READY, "ctx3 shared-value cancel failed");
+
+    keel_task_ctx_free(ctx3);
+    keel_task_ctx_free(ctx2);
+    keel_task_ctx_free(ctx1);
+}
+
 int main(void) {
     test_abi_layout_and_arena();
     test_lldb_fp_chain_and_cancel();
@@ -944,6 +1283,10 @@ int main(void) {
     test_mpmc_and_select12();
     test_tcp_http_reactor_stackless();
     test_offload_and_vscope_stackless();
+    test_offload_async_notify_and_cancel_lifecycle();
+    test_tcp_connect_addr_detached_and_cancel_ownership();
+    test_waitop_and_select_destroy_under_foreign_tls();
+    test_singleflight_promoted_leader_cancel_and_reuse();
     puts("m23 task arena & stackless runtime tests passed");
     return 0;
 }
