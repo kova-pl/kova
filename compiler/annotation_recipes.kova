@@ -246,7 +246,7 @@ fn recipes_for_struct(input_scope: InputScope, decl_scope: DeclScope, frame_scop
         let name: String = token_text(token_buffer_of(input_scope), field)
         let field_ty: i64 = ivec_get(member_types(decl_scope, ty), i)
         let validation: i64 = annotation_named(decl_scope, field, "validate")
-        if validation != 0 {
+        if validation != 0 && str_eq(annotation_import_package(input_scope, "validate", ivec_get(validation, 0)), "") {
             field_validation(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, constraints, field, field_ty, name, validation)
             validation_pos = ivec_get(validation, 0)
         }
@@ -515,10 +515,35 @@ fn format_recipe_trait(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     return trait_ty
 }
 
-fn derive_known_recipe(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, recipe: String) -> bool {
+fn lookup_derive_trait(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, recipe: String) -> i64 {
+    if str_eq(recipe, "") { return -1 }
+    let saved = cur_pos(frame_scope)
+    set_pos(frame_scope, pos)
+    let resolved = resolve_package_type_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, recipe)
+    let mut trait_ty = lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, resolved)
+    if trait_ty < 0 && !str_eq(resolved, recipe) {
+        trait_ty = lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, recipe)
+    }
+    set_pos(frame_scope, saved)
+    if trait_ty < 0 { return -1 }
+    if trait_ty == builtin_drop_trait(helper_needs_of(emit_scope)) || !str_eq(layout_witness_trait(input_scope, decl_scope, trait_ty), "") {
+        return -1
+    }
+    let entry = aggregate_entry(decl_scope, trait_ty)
+    let decl_pos = ivec_get(entry, 0)
+    let flags = ivec_get(entry, 7)
+    let visible = has_decl_flag(flags, 16) ||
+        same_package(source_snapshot_of(input_scope), token_package(source_snapshot_of(input_scope), pos), token_package(source_snapshot_of(input_scope), decl_pos))
+    return if visible { trait_ty } else { -1 }
+}
+
+fn derive_known_recipe(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, recipe: String) -> bool {
     if recipe == "Eq" || recipe == "Hash" || recipe == "Clone" || recipe == "Debug" ||
         recipe == "Display" || recipe == "Json" || recipe == "Error" || recipe == "SqlRow" ||
         layout_witness_recipe(recipe) { return true }
+    if lookup_derive_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, recipe) >= 0 {
+        return true
+    }
     let message = if recipe == "Cli" || recipe == "copy_from" {
         "`@derive(" + recipe + ")` was removed in the v1.0 kernel"
     } else { "unknown derive recipe `" + recipe + "`" }
@@ -526,7 +551,7 @@ fn derive_known_recipe(input_scope: InputScope, frame_scope: FrameScope, report_
     return false
 }
 
-fn derive_validate_names(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, subject: i64) {
+fn derive_validate_names(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, subject: i64) {
     let records = annotations_at(annotation_table_of(decl_scope), subject)
     for i in 0..ivec_len(records) {
         let record = ivec_get(records, i)
@@ -537,7 +562,7 @@ fn derive_validate_names(input_scope: InputScope, decl_scope: DeclScope, frame_s
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0827", "`@derive` requires a recipe name")
         }
         for j in 0..ivec_len(args) {
-            let _known = derive_known_recipe(input_scope, frame_scope, report_scope, request_scope, pos, annotation_word_argument(input_scope, ivec_get(args, j)))
+            let _known = derive_known_recipe(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, annotation_word_argument(input_scope, ivec_get(args, j)))
         }
     }
 }
@@ -559,6 +584,13 @@ fn synthesize_recipe(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     if recipe == "SqlRow" {
         append_sql_row_recipe(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, pos, body, impls, methods)
         return
+    }
+    if recipe != "Eq" && recipe != "Hash" && recipe != "Clone" && recipe != "Debug" && recipe != "Display" {
+        let trait_ty = lookup_derive_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, recipe)
+        if trait_ty >= 0 {
+            derive_emit(impls, "impl @ for @ {}\n", [DeriveArg.Type(trait_ty), DeriveArg.Type(ty)])
+            return
+        }
     }
     let method = if recipe == "Eq" { "eq" } else if recipe == "Hash" { "hash" } else if recipe == "Clone" { "clone" }
         else if recipe == "Debug" { "debug_str" } else { "to_string" }
@@ -598,7 +630,7 @@ fn synthesize_derives(input_scope: InputScope, decl_scope: DeclScope, frame_scop
             synthesize_recipe(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, ivec_get(record, 0), recipe, methods, body, impls)
         }
     }
-    if svec_len(methods) == 0 || error_count(report_scope) != before { return }
+    if (svec_len(methods) == 0 && impls.len() == 0) || error_count(report_scope) != before { return }
     derive_emit(body, "}\n", [])
     derive_append(body, DeriveArg.Code(impls))
     let original = token_package(source_snapshot_of(input_scope), pos)
@@ -659,7 +691,7 @@ fn generate_recipes(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     for i in 0..ivec_len(specialization_queue_of(decl_scope).aggregate_templates) {
         let template = ivec_get(specialization_queue_of(decl_scope).aggregate_templates, i)
         let pos = ivec_get(template, 0)
-        derive_validate_names(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos - 1)
+        derive_validate_names(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos - 1)
         if ivec_get(template, 1) != AGG_C_STRUCT && has_derive_recipe(input_scope, decl_scope, pos - 1, "AnyBitPattern") {
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0946", "deriving AnyBitPattern requires a C struct; add `@repr(.c)` to `" +
                 token_text(token_buffer_of(input_scope), pos) + "`")
@@ -670,7 +702,7 @@ fn generate_recipes(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         let kind = aggregate_kind(decl_scope, ty)
         let pos = ivec_get(aggregate_entry(decl_scope, ty), 0)
         if kind >= 1 && kind <= 3 && pos >= 0 && aggregate_arguments(decl_scope, ty) == 0 {
-            derive_validate_names(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos - 1)
+            derive_validate_names(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos - 1)
             json_support = json_support || has_derive_recipe(input_scope, decl_scope, pos - 1, "Json")
         }
     }

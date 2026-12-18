@@ -1,0 +1,535 @@
+//! Declarative struct validation using Kova's typed compile-time annotation
+//! processor (`@annotation(targets: [.field]) pub struct validate`),
+//! `meta.fields(comptime T)`, `f.attr[validate]()`, and `@derive(Validate)`.
+
+@experimental(reason: "Validation interfaces may change")
+package std.validate
+
+import std.collections.{Vec}
+import std.json
+import std.meta
+import std.regex.{Regex}
+import std.url.{Url}
+import std.uuid.{Uuid}
+
+@annotation(targets: [.field])
+pub struct validate {
+    pub min_len: Option[i64] = None,
+    pub max_len: Option[i64] = None,
+    pub min: Option[i64] = None,
+    pub max: Option[i64] = None,
+    pub email: bool = false,
+    pub url: bool = false,
+    pub uuid: bool = false,
+    pub ascii: bool = false,
+    pub ascii_alnum: bool = false,
+    pub non_empty: bool = false,
+    pub pattern: Option[String] = None,
+    pub one_of: Option[String] = None,
+    pub optional: bool = false,
+    pub nested: bool = false,
+    pub msg: Option[String] = None,
+}
+
+const EMPTY_VALIDATE: validate = validate {
+    min_len: None,
+    max_len: None,
+    min: None,
+    max: None,
+    email: false,
+    url: false,
+    uuid: false,
+    ascii: false,
+    ascii_alnum: false,
+    non_empty: false,
+    pattern: None,
+    one_of: None,
+    optional: false,
+    nested: false,
+    msg: None,
+}
+
+@derive(Json)
+pub struct FieldError {
+    pub path: String,
+    pub code: String,
+    pub message: String,
+}
+
+@derive(Json)
+pub struct ValidationErrors {
+    pub errors: Vec[FieldError],
+}
+
+impl ValidationErrors {
+    pub fn new() -> ValidationErrors {
+        return ValidationErrors { errors: Vec[FieldError].new() }
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.errors.len() == 0
+    }
+
+    pub fn len(self) -> i64 {
+        return self.errors.len()
+    }
+
+    pub fn get(self, index: i64) -> FieldError {
+        return self.errors.index_get(index)
+    }
+
+    pub fn add(mut self, path: String, code: String, message: String) -> void {
+        self.errors.push(FieldError { path: path, code: code, message: message })
+    }
+
+    pub fn push_nested(mut self, prefix: String, move child: ValidationErrors) -> void {
+        let mut i: i64 = 0
+        while i < child.errors.len() {
+            let item = child.errors.index_get(i)
+            let full_path = if item.path == "" { prefix } else { prefix + "." + item.path }
+            self.errors.push(FieldError { path: full_path, code: item.code, message: item.message })
+            i += 1
+        }
+    }
+
+    pub fn into_result(move self) -> Result[void, ValidationErrors] {
+        if self.errors.len() == 0 {
+            return Ok(void)
+        }
+        return Err(move self)
+    }
+}
+
+pub trait ValidateHook {
+    fn validate_struct(self, mut errs: ValidationErrors) -> void
+}
+
+pub fn val_i64_str(n: i64) -> String {
+    return f"{n}"
+}
+
+pub fn is_valid_ascii(s: String) -> bool {
+    let n = s.len()
+    let mut i: i64 = 0
+    while i < n {
+        if builtin.to[i64](s[i]) >= 128 { return false }
+        i += 1
+    }
+    return true
+}
+
+pub fn is_valid_ascii_alnum(s: String) -> bool {
+    let n = s.len()
+    let mut i: i64 = 0
+    while i < n {
+        let b = builtin.to[i64](s[i])
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if !ok { return false }
+        i += 1
+    }
+    return true
+}
+
+pub fn is_valid_email(s: String) -> bool {
+    let n = s.len()
+    if n < 5 { return false }
+    let mut at_pos: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        let b = builtin.to[i64](s[i])
+        if b <= 32 || b >= 127 { return false }
+        if b == 64 {
+            if at_pos >= 0 { return false }
+            at_pos = i
+        }
+        i += 1
+    }
+    if at_pos <= 0 || at_pos + 3 >= n { return false }
+    if builtin.to[i64](s[0]) == 46 || builtin.to[i64](s[at_pos - 1]) == 46 { return false }
+    i = 1
+    while i < at_pos {
+        if builtin.to[i64](s[i]) == 46 && builtin.to[i64](s[i - 1]) == 46 { return false }
+        i += 1
+    }
+    let domain_start = at_pos + 1
+    if builtin.to[i64](s[domain_start]) == 46 || builtin.to[i64](s[n - 1]) == 46 { return false }
+    let mut last_dot: i64 = -1
+    i = domain_start
+    while i < n {
+        let b = builtin.to[i64](s[i])
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46
+        if !ok { return false }
+        if b == 46 {
+            if i > domain_start && builtin.to[i64](s[i - 1]) == 46 { return false }
+            last_dot = i
+        }
+        i += 1
+    }
+    if last_dot < 0 || n - last_dot - 1 < 2 { return false }
+    return true
+}
+
+pub fn is_valid_url(s: String) -> bool {
+    if s.len() == 0 { return false }
+    return match Url.parse(s) {
+        Ok(u) => u.scheme.len() > 0 && u.host.len() > 0,
+        Err(_) => false,
+    }
+}
+
+pub fn is_valid_uuid(s: String) -> bool {
+    return match Uuid.parse(s) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+pub fn matches_pattern(s: String, pattern: String) -> bool {
+    return match Regex.compile(pattern) {
+        Ok(move re) => {
+            defer re.drop()
+            re.is_match(s)
+        },
+        Err(_) => false,
+    }
+}
+
+pub fn is_one_of(s: String, choices: String) -> bool {
+    let n = choices.len()
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i <= n {
+        if i == n || builtin.to[i64](choices[i]) == 124 {
+            if choices[start..i] == s { return true }
+            start = i + 1
+        }
+        i += 1
+    }
+    return false
+}
+
+fn pick_msg(custom: Option[String], fallback: String) -> String {
+    return match custom {
+        Some(m) => if m != "" { m } else { fallback },
+        None => fallback,
+    }
+}
+
+fn check_string_rules(mut errs: ValidationErrors, path: String, value: String, rule: validate) -> void {
+    if rule.non_empty && value.len() == 0 {
+        errs.add(path, "non_empty", pick_msg(rule.msg, "must not be empty"))
+    }
+    match rule.min_len {
+        Some(ml) => {
+            if value.len() < ml {
+                errs.add(path, "min_len", pick_msg(rule.msg, "length must be at least " + val_i64_str(ml)))
+            }
+        },
+        None => {},
+    }
+    match rule.max_len {
+        Some(mx) => {
+            if value.len() > mx {
+                errs.add(path, "max_len", pick_msg(rule.msg, "length must be at most " + val_i64_str(mx)))
+            }
+        },
+        None => {},
+    }
+    if rule.email && !is_valid_email(value) {
+        errs.add(path, "email", pick_msg(rule.msg, "invalid email address"))
+    }
+    if rule.url && !is_valid_url(value) {
+        errs.add(path, "url", pick_msg(rule.msg, "invalid URL"))
+    }
+    if rule.uuid && !is_valid_uuid(value) {
+        errs.add(path, "uuid", pick_msg(rule.msg, "invalid UUID"))
+    }
+    if rule.ascii && !is_valid_ascii(value) {
+        errs.add(path, "ascii", pick_msg(rule.msg, "must contain only ASCII characters"))
+    }
+    if rule.ascii_alnum && !is_valid_ascii_alnum(value) {
+        errs.add(path, "ascii_alnum", pick_msg(rule.msg, "must contain only ASCII alphanumeric characters"))
+    }
+    match rule.pattern {
+        Some(pat) => {
+            if !matches_pattern(value, pat) {
+                errs.add(path, "pattern", pick_msg(rule.msg, "does not match required pattern"))
+            }
+        },
+        None => {},
+    }
+    match rule.one_of {
+        Some(choices) => {
+            if !is_one_of(value, choices) {
+                errs.add(path, "one_of", pick_msg(rule.msg, "must be one of: " + choices))
+            }
+        },
+        None => {},
+    }
+}
+
+fn check_int_rules(mut errs: ValidationErrors, path: String, value: i64, rule: validate) -> void {
+    match rule.min {
+        Some(mn) => {
+            if value < mn {
+                errs.add(path, "min", pick_msg(rule.msg, "must be at least " + val_i64_str(mn)))
+            }
+        },
+        None => {},
+    }
+    match rule.max {
+        Some(mx) => {
+            if value > mx {
+                errs.add(path, "max", pick_msg(rule.msg, "must be at most " + val_i64_str(mx)))
+            }
+        },
+        None => {},
+    }
+}
+
+fn check_float_rules(mut errs: ValidationErrors, path: String, value: f64, rule: validate) -> void {
+    match rule.min {
+        Some(mn) => {
+            if value < builtin.lossy_to[f64](mn) {
+                errs.add(path, "min", pick_msg(rule.msg, "must be at least " + val_i64_str(mn)))
+            }
+        },
+        None => {},
+    }
+    match rule.max {
+        Some(mx) => {
+            if value > builtin.lossy_to[f64](mx) {
+                errs.add(path, "max", pick_msg(rule.msg, "must be at most " + val_i64_str(mx)))
+            }
+        },
+        None => {},
+    }
+}
+
+/// Validate any struct annotated with `@validate(...)` using Kova's built-in
+/// compile-time annotation processor (`meta.fields(comptime T)` + `f.attr[validate]()`).
+pub fn validate_struct_fields[T](val: T) -> Result[void, ValidationErrors] {
+    let mut errs = ValidationErrors.new()
+    comptime for f in meta.fields(comptime T) {
+        comptime if f.has_attr("validate") {
+            // ── Compile-time rule/type checks ─────────────────────────────
+            comptime if (f.attr[validate]() ?? EMPTY_VALIDATE).min != None || (f.attr[validate]() ?? EMPTY_VALIDATE).max != None {
+                comptime if (!f.is_optional && !f.is_numeric) || (f.is_optional && !f.inner_is_numeric) {
+                    meta.compile_error("`@validate` numeric rule (`min`/`max`) requires a numeric field, got `" + f.type_name + "` on field `" + f.name + "`")
+                }
+            }
+            comptime if (f.attr[validate]() ?? EMPTY_VALIDATE).min != None && (f.attr[validate]() ?? EMPTY_VALIDATE).max != None {
+                comptime if ((f.attr[validate]() ?? EMPTY_VALIDATE).min ?? 0) > ((f.attr[validate]() ?? EMPTY_VALIDATE).max ?? 0) {
+                    meta.compile_error("`@validate` `min` exceeds `max` on field `" + f.name + "`")
+                }
+            }
+            comptime if (f.attr[validate]() ?? EMPTY_VALIDATE).email ||
+                (f.attr[validate]() ?? EMPTY_VALIDATE).url ||
+                (f.attr[validate]() ?? EMPTY_VALIDATE).uuid ||
+                (f.attr[validate]() ?? EMPTY_VALIDATE).ascii ||
+                (f.attr[validate]() ?? EMPTY_VALIDATE).ascii_alnum ||
+                (f.attr[validate]() ?? EMPTY_VALIDATE).pattern != None ||
+                (f.attr[validate]() ?? EMPTY_VALIDATE).one_of != None {
+                comptime if (!f.is_optional && !f.is_string) || (f.is_optional && !f.inner_is_string) {
+                    meta.compile_error("`@validate` string rule requires a `String` field, got `" + f.type_name + "` on field `" + f.name + "`")
+                }
+            }
+            comptime if (f.attr[validate]() ?? EMPTY_VALIDATE).min_len != None ||
+                (f.attr[validate]() ?? EMPTY_VALIDATE).max_len != None ||
+                (f.attr[validate]() ?? EMPTY_VALIDATE).non_empty {
+                comptime if (!f.is_optional && !f.is_string && !f.is_vec) || (f.is_optional && !f.inner_is_string) {
+                    meta.compile_error("`@validate` length rule requires a `String` or `Vec` field, got `" + f.type_name + "` on field `" + f.name + "`")
+                }
+            }
+            comptime if (f.attr[validate]() ?? EMPTY_VALIDATE).min_len != None && (f.attr[validate]() ?? EMPTY_VALIDATE).max_len != None {
+                comptime if ((f.attr[validate]() ?? EMPTY_VALIDATE).min_len ?? 0) > ((f.attr[validate]() ?? EMPTY_VALIDATE).max_len ?? 0) {
+                    meta.compile_error("`@validate` `min_len` exceeds `max_len` on field `" + f.name + "`")
+                }
+            }
+
+            // ── Runtime checks unfolded per field ─────────────────────────
+            let __rule = f.attr[validate]() ?? EMPTY_VALIDATE
+            comptime if f.is_optional {
+                match f.get(val) {
+                    None => {},
+                    Some(__inner) => {
+                        comptime if f.inner_is_string {
+                            check_string_rules(mut errs, f.name, __inner, __rule)
+                        } else comptime if f.inner_is_float {
+                            check_float_rules(mut errs, f.name, builtin.lossy_to[f64](__inner), __rule)
+                        } else comptime if f.inner_is_numeric {
+                            check_int_rules(mut errs, f.name, builtin.lossy_to[i64](__inner), __rule)
+                        } else comptime if f.inner_is_struct && (f.attr[validate]() ?? EMPTY_VALIDATE).nested {
+                            match __inner.validate() {
+                                Ok(_) => {},
+                                Err(move __child) => { errs.push_nested(f.name, move __child) },
+                            }
+                        }
+                    },
+                }
+            } else comptime if f.is_string {
+                check_string_rules(mut errs, f.name, f.get(val), __rule)
+            } else comptime if f.is_float {
+                check_float_rules(mut errs, f.name, builtin.lossy_to[f64](f.get(val)), __rule)
+            } else comptime if f.is_numeric {
+                check_int_rules(mut errs, f.name, builtin.lossy_to[i64](f.get(val)), __rule)
+            } else comptime if f.is_vec {
+                let __vlen = f.get(val).len()
+                if __rule.non_empty && __vlen == 0 {
+                    errs.add(f.name, "non_empty", pick_msg(__rule.msg, "must not be empty"))
+                }
+                match __rule.min_len {
+                    Some(__ml) => {
+                        if __vlen < __ml {
+                            errs.add(f.name, "min_len", pick_msg(__rule.msg, "must contain at least " + val_i64_str(__ml) + " items"))
+                        }
+                    },
+                    None => {},
+                }
+                match __rule.max_len {
+                    Some(__mx) => {
+                        if __vlen > __mx {
+                            errs.add(f.name, "max_len", pick_msg(__rule.msg, "must contain at most " + val_i64_str(__mx) + " items"))
+                        }
+                    },
+                    None => {},
+                }
+                comptime if (f.attr[validate]() ?? EMPTY_VALIDATE).nested {
+                    let mut __vi: i64 = 0
+                    while __vi < __vlen {
+                        match f.get(val).index_get(__vi).validate() {
+                            Ok(_) => {},
+                            Err(move __child) => {
+                                errs.push_nested(f.name + "[" + val_i64_str(__vi) + "]", move __child)
+                            },
+                        }
+                        __vi += 1
+                    }
+                }
+            } else comptime if f.is_struct && (f.attr[validate]() ?? EMPTY_VALIDATE).nested {
+                match f.get(val).validate() {
+                    Ok(_) => {},
+                    Err(move __child) => {
+                        errs.push_nested(f.name, move __child)
+                    },
+                }
+            }
+        }
+    }
+    return errs.into_result()
+}
+
+/// Opt-in trait usable directly with `@derive(Validate)` via Kova's generic
+/// extensible trait derive mechanism (zero compiler hardcoding!).
+/// Runs inline on borrowed `self` so both value and `@unique` structs (such as
+/// structs owning `Vec[T]`) validate with zero copies and zero leaks.
+pub trait Validate {
+    fn validate(self) -> Result[void, ValidationErrors] {
+        let mut errs = ValidationErrors.new()
+        comptime for f in meta.fields(comptime Self) {
+            comptime if f.has_attr("validate") {
+                comptime if (f.attr[validate]() ?? EMPTY_VALIDATE).min != None || (f.attr[validate]() ?? EMPTY_VALIDATE).max != None {
+                    comptime if (!f.is_optional && !f.is_numeric) || (f.is_optional && !f.inner_is_numeric) {
+                        meta.compile_error("`@validate` numeric rule (`min`/`max`) requires a numeric field, got `" + f.type_name + "` on field `" + f.name + "`")
+                    }
+                }
+                comptime if (f.attr[validate]() ?? EMPTY_VALIDATE).min != None && (f.attr[validate]() ?? EMPTY_VALIDATE).max != None {
+                    comptime if ((f.attr[validate]() ?? EMPTY_VALIDATE).min ?? 0) > ((f.attr[validate]() ?? EMPTY_VALIDATE).max ?? 0) {
+                        meta.compile_error("`@validate` `min` exceeds `max` on field `" + f.name + "`")
+                    }
+                }
+                comptime if (f.attr[validate]() ?? EMPTY_VALIDATE).email ||
+                    (f.attr[validate]() ?? EMPTY_VALIDATE).url ||
+                    (f.attr[validate]() ?? EMPTY_VALIDATE).uuid ||
+                    (f.attr[validate]() ?? EMPTY_VALIDATE).ascii ||
+                    (f.attr[validate]() ?? EMPTY_VALIDATE).ascii_alnum ||
+                    (f.attr[validate]() ?? EMPTY_VALIDATE).pattern != None ||
+                    (f.attr[validate]() ?? EMPTY_VALIDATE).one_of != None {
+                    comptime if (!f.is_optional && !f.is_string) || (f.is_optional && !f.inner_is_string) {
+                        meta.compile_error("`@validate` string rule requires a `String` field, got `" + f.type_name + "` on field `" + f.name + "`")
+                    }
+                }
+                comptime if (f.attr[validate]() ?? EMPTY_VALIDATE).min_len != None ||
+                    (f.attr[validate]() ?? EMPTY_VALIDATE).max_len != None ||
+                    (f.attr[validate]() ?? EMPTY_VALIDATE).non_empty {
+                    comptime if (!f.is_optional && !f.is_string && !f.is_vec) || (f.is_optional && !f.inner_is_string) {
+                        meta.compile_error("`@validate` length rule requires a `String` or `Vec` field, got `" + f.type_name + "` on field `" + f.name + "`")
+                    }
+                }
+                comptime if (f.attr[validate]() ?? EMPTY_VALIDATE).min_len != None && (f.attr[validate]() ?? EMPTY_VALIDATE).max_len != None {
+                    comptime if ((f.attr[validate]() ?? EMPTY_VALIDATE).min_len ?? 0) > ((f.attr[validate]() ?? EMPTY_VALIDATE).max_len ?? 0) {
+                        meta.compile_error("`@validate` `min_len` exceeds `max_len` on field `" + f.name + "`")
+                    }
+                }
+
+                let __rule = f.attr[validate]() ?? EMPTY_VALIDATE
+                comptime if f.is_optional {
+                    match f.get(self) {
+                        None => {},
+                        Some(__inner) => {
+                            comptime if f.inner_is_string {
+                                check_string_rules(mut errs, f.name, __inner, __rule)
+                            } else comptime if f.inner_is_float {
+                                check_float_rules(mut errs, f.name, builtin.lossy_to[f64](__inner), __rule)
+                            } else comptime if f.inner_is_numeric {
+                                check_int_rules(mut errs, f.name, builtin.lossy_to[i64](__inner), __rule)
+                            } else comptime if f.inner_is_struct && (f.attr[validate]() ?? EMPTY_VALIDATE).nested {
+                                match __inner.validate() {
+                                    Ok(_) => {},
+                                    Err(move __child) => { errs.push_nested(f.name, move __child) },
+                                }
+                            }
+                        },
+                    }
+                } else comptime if f.is_string {
+                    check_string_rules(mut errs, f.name, f.get(self), __rule)
+                } else comptime if f.is_float {
+                    check_float_rules(mut errs, f.name, builtin.lossy_to[f64](f.get(self)), __rule)
+                } else comptime if f.is_numeric {
+                    check_int_rules(mut errs, f.name, builtin.lossy_to[i64](f.get(self)), __rule)
+                } else comptime if f.is_vec {
+                    let __vlen = f.get(self).len()
+                    if __rule.non_empty && __vlen == 0 {
+                        errs.add(f.name, "non_empty", pick_msg(__rule.msg, "must not be empty"))
+                    }
+                    match __rule.min_len {
+                        Some(__ml) => {
+                            if __vlen < __ml {
+                                errs.add(f.name, "min_len", pick_msg(__rule.msg, "must contain at least " + val_i64_str(__ml) + " items"))
+                            }
+                        },
+                        None => {},
+                    }
+                    match __rule.max_len {
+                        Some(__mx) => {
+                            if __vlen > __mx {
+                                errs.add(f.name, "max_len", pick_msg(__rule.msg, "must contain at most " + val_i64_str(__mx) + " items"))
+                            }
+                        },
+                        None => {},
+                    }
+                    comptime if (f.attr[validate]() ?? EMPTY_VALIDATE).nested {
+                        let mut __vi: i64 = 0
+                        while __vi < __vlen {
+                            match f.get(self).index_get(__vi).validate() {
+                                Ok(_) => {},
+                                Err(move __child) => {
+                                    errs.push_nested(f.name + "[" + val_i64_str(__vi) + "]", move __child)
+                                },
+                            }
+                            __vi += 1
+                        }
+                    }
+                } else comptime if f.is_struct && (f.attr[validate]() ?? EMPTY_VALIDATE).nested {
+                    match f.get(self).validate() {
+                        Ok(_) => {},
+                        Err(move __child) => {
+                            errs.push_nested(f.name, move __child)
+                        },
+                    }
+                }
+            }
+        }
+        return errs.into_result()
+    }
+}

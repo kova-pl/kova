@@ -4791,8 +4791,8 @@ fn parse_let(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameS
     if !expect_kind(input_scope, frame_scope, report_scope, request_scope, 61, "`=` in a variable declaration") {
         return
     }
-    if peek_kind(input_scope, frame_scope) == 1 && str_eq(peek_text(input_scope, frame_scope), "meta") && peek_kind_at(input_scope, frame_scope, 1) == 46 &&
-        str_eq(token_text(token_buffer_of(input_scope), cur_pos(frame_scope) + 2), "builder") {
+    let builder_prefix = meta_prefix_length(input_scope, cur_pos(frame_scope))
+    if builder_prefix > 0 && str_eq(token_text(token_buffer_of(input_scope), cur_pos(frame_scope) + builder_prefix), "builder") {
         parse_builder_decl(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, name_pos, ty)
         return
     }
@@ -6871,6 +6871,8 @@ fn parse_meta_descriptor_member(input_scope: InputScope, decl_scope: DeclScope, 
         return comptime_kir_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, value.ty, value, 0)
     }
     if kind == META_FIELD {
+        let fty: i64 = meta_field_type(decl_scope, owner, item)
+        let inner: i64 = meta_type_inner(input_scope, decl_scope, fty)
         if str_eq(member, "name") {
             set_last_ty(frame_scope, 1)
             return kir_string(svec_get(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner), item))
@@ -6887,7 +6889,33 @@ fn parse_meta_descriptor_member(input_scope: InputScope, decl_scope: DeclScope, 
         }
         if str_eq(member, "type_name") {
             set_last_ty(frame_scope, 1)
-            return kir_string(type_name(input_scope, decl_scope, meta_field_type(decl_scope, owner, item)))
+            return kir_string(type_name(input_scope, decl_scope, fty))
+        }
+        if str_eq(member, "inner_type_name") {
+            set_last_ty(frame_scope, 1)
+            return kir_string(if inner >= 0 { type_name(input_scope, decl_scope, inner) } else { "" })
+        }
+        if str_eq(member, "is_optional") { set_last_ty(frame_scope, 2); return if meta_type_is_optional(decl_scope, fty) { "(bool 1)" } else { "(bool 0)" } }
+        if str_eq(member, "is_numeric") { set_last_ty(frame_scope, 2); return if is_numeric_type(fty) { "(bool 1)" } else { "(bool 0)" } }
+        if str_eq(member, "is_int") { set_last_ty(frame_scope, 2); return if is_integer_type(fty) { "(bool 1)" } else { "(bool 0)" } }
+        if str_eq(member, "is_float") { set_last_ty(frame_scope, 2); return if is_float_type(fty) { "(bool 1)" } else { "(bool 0)" } }
+        if str_eq(member, "is_bool") { set_last_ty(frame_scope, 2); return if fty == TY_BOOL { "(bool 1)" } else { "(bool 0)" } }
+        if str_eq(member, "is_string") { set_last_ty(frame_scope, 2); return if fty == 1 { "(bool 1)" } else { "(bool 0)" } }
+        if str_eq(member, "is_vec") { set_last_ty(frame_scope, 2); return if meta_type_is_vec(input_scope, decl_scope, fty) { "(bool 1)" } else { "(bool 0)" } }
+        if str_eq(member, "is_struct") { set_last_ty(frame_scope, 2); return if is_struct_type(decl_scope, fty) { "(bool 1)" } else { "(bool 0)" } }
+        if str_eq(member, "inner_is_numeric") { set_last_ty(frame_scope, 2); return if inner >= 0 && is_numeric_type(inner) { "(bool 1)" } else { "(bool 0)" } }
+        if str_eq(member, "inner_is_int") { set_last_ty(frame_scope, 2); return if inner >= 0 && is_integer_type(inner) { "(bool 1)" } else { "(bool 0)" } }
+        if str_eq(member, "inner_is_float") { set_last_ty(frame_scope, 2); return if inner >= 0 && is_float_type(inner) { "(bool 1)" } else { "(bool 0)" } }
+        if str_eq(member, "inner_is_bool") { set_last_ty(frame_scope, 2); return if inner >= 0 && inner == TY_BOOL { "(bool 1)" } else { "(bool 0)" } }
+        if str_eq(member, "inner_is_string") { set_last_ty(frame_scope, 2); return if inner >= 0 && inner == 1 { "(bool 1)" } else { "(bool 0)" } }
+        if str_eq(member, "inner_is_struct") { set_last_ty(frame_scope, 2); return if inner >= 0 && is_struct_type(decl_scope, inner) { "(bool 1)" } else { "(bool 0)" } }
+        if str_eq(member, "get") {
+            let _open = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_LPAREN, "`(` before field.get receiver")
+            let input = parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, owner)
+            let receiver = coerce_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, owner, input, "field.get receiver")
+            let _close = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_RPAREN, "`)` after field.get receiver")
+            set_last_ty(frame_scope, fty)
+            return "(field " + receiver + " " + svec_get(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner), item) + " " + i64_text(item) + ")"
         }
         if str_eq(member, "has_default") {
             set_last_ty(frame_scope, 2)
@@ -7255,19 +7283,16 @@ fn parse_comptime_branch(input_scope: InputScope, decl_scope: DeclScope, frame_s
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0101", "expected `if` after `comptime`")
         return
     }
-    let left: i64 = parse_ct_int_expression(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
-    let mut equal: bool = true
-    if consume_kind(input_scope, frame_scope, 11) {
-        equal = true
-    } else if consume_kind(input_scope, frame_scope, 12) {
-        equal = false
-    } else {
-        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0813", "comptime if requires an integer `==` or `!=` condition")
-        return
+    let vm: ComptimeVM = comptime_vm(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+    let cond: ComptimeValue = comptime_root_expression(vm, pos, 1, 0)
+    let mut take: bool = false
+    if read_state_cell(vm.failed) == 0 {
+        if cond.ty == TY_BOOL {
+            take = cond.bits != 0
+        } else {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0813", "comptime if requires a compile-time `bool` condition")
+        }
     }
-    let right: i64 = parse_ct_int_expression(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
-    let mut take: bool = left == right
-    if !equal { take = left != right }
     let selected: bool = !already_taken && take
     if selected {
         parse_unrolled_body(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)

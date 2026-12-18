@@ -204,6 +204,15 @@ fn collect_trait_methods(input_scope: InputScope, decl_scope: DeclScope, frame_s
             }
         }
         let signature: i64 = read_signature(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, true, dyn_ty)
+        if signature != 0 && peek_kind(input_scope, frame_scope) == TOK_LBRACE {
+            let body_start: i64 = cur_pos(frame_scope)
+            if !skip_braced_body(input_scope, frame_scope, report_scope, request_scope) {
+                state_set_active_type_params(frame_scope, saved_params)
+                state_set_active_type_args(frame_scope, saved_args)
+                return false
+            }
+            ivec_set(signature, 7, body_start)
+        }
         state_set_active_type_params(frame_scope, saved_params)
         state_set_active_type_args(frame_scope, saved_args)
         if signature == 0 {
@@ -527,10 +536,36 @@ fn collect_impl(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fra
     let old_owner: i64 = instantiation_frame_of(frame_scope).active_impl_owner
     state_set_active_impl_owner(frame_scope, owner)
     let valid: bool = collect_impl_members(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, owner, implementation)
+    if valid && trait_ty >= 0 && implementation != 0 && !metadata_declaration(token_buffer_of(input_scope), pos) {
+        stamp_trait_default_methods(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, trait_ty, owner, implementation)
+    }
     state_set_active_impl_owner(frame_scope, old_owner)
     state_set_active_trait(frame_scope, -1)
     state_set_active_impl(frame_scope, 0)
     return valid
+}
+
+fn stamp_trait_default_methods(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, trait_ty: i64, owner: i64, implementation: i64) {
+    let methods: i64 = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, trait_ty)
+    let signatures: i64 = member_types(decl_scope, trait_ty)
+    let saved: i64 = cur_pos(frame_scope)
+    let mut m: i64 = 0
+    while m < svec_len(methods) {
+        let contract: i64 = ivec_get(signatures, m)
+        if ivec_get(contract, 7) >= 0 {
+            let mname: String = svec_get(methods, m)
+            let target: String = trait_impl_method_name(input_scope, decl_scope, trait_ty, owner, mname)
+            if lookup_fn(decl_table_of(decl_scope), target) < 0 &&
+                lookup_function_template(specialization_queue_of(decl_scope), target) == 0 {
+                let mpos: i64 = ivec_get(contract, 13)
+                let mflags: i64 = add_decl_flag(trait_method_flags(decl_scope, trait_ty, m), 16)
+                set_pos(frame_scope, mpos)
+                let _ok: bool = collect_signature(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, false, owner, mflags)
+            }
+        }
+        m += 1
+    }
+    set_pos(frame_scope, saved)
 }
 
 fn collect_impl_members(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, implementation: i64) -> bool {
