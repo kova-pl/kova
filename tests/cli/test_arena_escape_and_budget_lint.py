@@ -253,7 +253,7 @@ fn from_plain() -> Bytes {
 }
 
 fn forward_owned() -> Result[Bytes, BytesErr] {
-    let owned = try make_owned()
+    let owned = make_owned()?
     return Ok(owned)
 }
 

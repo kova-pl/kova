@@ -300,7 +300,7 @@ fn main() -> i64 { return value_a() - 42 }
         self.assertIn("host_prelink_elf(", prelink)
         self.assertEqual(code.count("hpb_prelink_c_objects("), 2)
         prepare = code.split("fn hpb_native_dependencies(", 1)[1].split("\nfn ", 1)[0]
-        self.assertLess(prepare.index("try hpb_check_native_symbols(artifacts)"),
+        self.assertLess(prepare.index("hpb_check_native_symbols(artifacts)?"),
                         prepare.index("hpb_prelink_c_objects("))
 
     @unittest.skipUnless(sys.platform == "linux", "fast ELF prelink requires Linux")

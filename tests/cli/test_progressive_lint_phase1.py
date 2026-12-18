@@ -584,8 +584,8 @@ fn main() -> i64 {{
                 let right = Channel.create(1)
                 defer left.destroy()
                 defer right.destroy()
-                let a = try left.recv()
-                let b = try right.recv()
+                let a = left.recv()?
+                let b = right.recv()?
                 return Ok(a + b)
             }
         """)

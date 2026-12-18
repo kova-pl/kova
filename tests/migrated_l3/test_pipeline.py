@@ -718,7 +718,7 @@ class EffectAndOwnershipTests(Case):
 class AdditionalContractTests(Case):
 
     def test_try_in_defer_current_diagnostic(self) -> None:
-        source = self.source('try-in-defer.kova', 'enum E { Fail }\nfn fallible() -> Result[i64, E] { return Ok(1) }\nfn test_bad() -> Result[void, E] {\n    defer { let _x = try fallible() }\n    return Ok(void)\n}\n')
+        source = self.source('try-in-defer.kova', 'enum E { Fail }\nfn fallible() -> Result[i64, E] { return Ok(1) }\nfn test_bad() -> Result[void, E] {\n    defer { let _x = fallible()? }\n    return Ok(void)\n}\n')
         self.assertIn('E0205', self.diagnostic_codes(source))
 
     def test_placement_and_context_diagnostic_matrix(self) -> None:

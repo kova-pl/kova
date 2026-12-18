@@ -38,7 +38,7 @@ fn main() -> i64 {
         let facts = pir_freeze_semantic(grants, rows)
         defer facts.destroy()
         let count = source.declarations().types.len()
-        let (pir, _verification) = try lkp_pir_build_source_checked(source, "echo", views, contracts, None, PirBuildMode.Publishable, facts)
+        let (pir, _verification) = lkp_pir_build_source_checked(source, "echo", views, contracts, None, PirBuildMode.Publishable, facts)?
         if source.declarations().types.len() != count { return Ok(10) }
         defer pir.destroy()
         let caps = DomainVec[PirCapabilityInput].new()
@@ -143,7 +143,7 @@ fn main() -> i64 {
         rows.push(choose)
         let good = pir_freeze_semantic(grants, rows)
         defer good.destroy()
-        let (pair, _ok) = try lkp_pir_build_source_checked(source, "pair", views, contracts, None, PirBuildMode.Publishable, good)
+        let (pair, _ok) = lkp_pir_build_source_checked(source, "pair", views, contracts, None, PirBuildMode.Publishable, good)?
         pair.destroy()
         twins.input = -2
         let _bad = rows.set(0, twins)
@@ -164,7 +164,7 @@ fn main() -> i64 {
             return Ok(22)
         }
         // Ensure previous failures did not poison subsequent verification.
-        let (again, _verified) = try lkp_pir_build_source_checked(source, "echo", views, contracts, None, PirBuildMode.VerifyOnly, facts)
+        let (again, _verified) = lkp_pir_build_source_checked(source, "echo", views, contracts, None, PirBuildMode.VerifyOnly, facts)?
         defer again.destroy()
         if again.is_publishable() { return Ok(16) }
         return Ok(0)

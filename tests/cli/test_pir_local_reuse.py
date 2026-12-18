@@ -28,7 +28,7 @@ import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_u64}
 
 fn key(text: String, fingerprint: String) -> Result[(PirDigest, String), String] {
-    let module = try lkp_parse_kir("KIR 2\n" + text)
+    let module = lkp_parse_kir("KIR 2\n" + text)?
     defer lkp_free_module(module)
     let pir = lkp_to_pir(module, "unit.kova") catch { return Err("lowering") }
     defer pir.destroy()
@@ -43,8 +43,8 @@ fn key(text: String, fingerprint: String) -> Result[(PirDigest, String), String]
 }
 
 fn changed(a: String, b: String) -> Result[bool, String] {
-    let left = try key(a, "target")
-    let right = try key(b, "target")
+    let left = key(a, "target")?
+    let right = key(b, "target")?
     return Ok(!pir_digest_eq(left.0, right.0) && left.1 != right.1)
 }
 
@@ -53,9 +53,9 @@ fn check_bindings() -> Result[void, String] {
     let tail = "RET (int 0)\nENDFN\nFN later i64 x:i64\nLET y i64 (var x)\nRET (var y)\nENDFN\n"
     let before = head + tail
     let after = head + "LET extra i64 (int 1)\n" + tail
-    let original = try lkp_parse_kir(before)
+    let original = lkp_parse_kir(before)?
     defer lkp_free_module(original)
-    let edited = try lkp_parse_kir(after)
+    let edited = lkp_parse_kir(after)?
     defer lkp_free_module(edited)
     let left = lkp_to_pir(original, "unit.kova") catch { return Err("original lowering") }
     defer left.destroy()
@@ -73,22 +73,22 @@ fn check_bindings() -> Result[void, String] {
     defer contracts.destroy()
     for phase in 0..2 {
         let text = if phase == 0 { before } else { after }
-        try lkp_with_body_source[void](text, None, |source: LkpBodySource| -> Result[void, String] {
-            let (pir, status) = try lkp_pir_build_source(source, "unit.kova", views, contracts, None)
+        lkp_with_body_source[void](text, None, |source: LkpBodySource| -> Result[void, String] {
+            let (pir, status) = lkp_pir_build_source(source, "unit.kova", views, contracts, None)?
             defer pir.destroy()
             match status { PirVerification.Published => {}, _ => { return Err("stream publication") }, }
             if !pir_digest_eq(digest, pir.read_pools().pods.index_get(1).body_blake3) {
                 return Err("later streamed body changed")
             }
             return Ok(void)
-        })
+        })?
     }
     return Ok(void)
 }
 
 fn check_cgu_members() -> Result[void, String] {
-    let module = try lkp_parse_kir("KIR 2\nEXT ignored void\n" +
-        "FN helper i64\nRET (int 1)\nENDFN\nFN main i64\nRET (call helper)\nENDFN\n")
+    let module = lkp_parse_kir("KIR 2\nEXT ignored void\n" +
+        "FN helper i64\nRET (int 1)\nENDFN\nFN main i64\nRET (call helper)\nENDFN\n")?
     defer lkp_free_module(module)
     let mut helper = module.functions.index_get(1)
     helper.pir_invalidated = true
@@ -124,8 +124,8 @@ fn check_cgu_members() -> Result[void, String] {
 }
 
 fn check() -> Result[i64, String] {
-    try check_cgu_members()
-    try check_bindings()
+    check_cgu_members()?
+    check_bindings()?
     // Two valid bodies already occupy more than one hash budget.
     let start = 2 * (PIR_MAX_HASH_BYTES - 1)
     let end = start + PIR_MAX_HASH_BYTES - 32
@@ -135,36 +135,36 @@ fn check() -> Result[i64, String] {
     let scalar = "FN a i64\nRET (int 1)\nENDFN\n"
     let first = "STRUCT B x:i64\n"
     let second = "STRUCT B x:u8 y:ptr:i64\n"
-    let a = try key(first + scalar, "target")
-    let b = try key(second + scalar, "target")
+    let a = key(first + scalar, "target")?
+    let b = key(second + scalar, "target")?
     if !pir_digest_eq(a.0, b.0) || a.1 == "" || a.1 != b.1 { return Ok(1) }
-    let other = try key(first + scalar, "other-target")
+    let other = key(first + scalar, "other-target")?
     if a.1 == other.1 { return Ok(2) }
-    let original = try lkp_parse_kir("KIR 2\n" + first + scalar)
+    let original = lkp_parse_kir("KIR 2\n" + first + scalar)?
     defer lkp_free_module(original)
-    let edited = try lkp_parse_kir("KIR 2\n" + second + scalar)
+    let edited = lkp_parse_kir("KIR 2\n" + second + scalar)?
     defer lkp_free_module(edited)
     let old = lkp_to_pir(original, "unit.kova") catch { return Ok(3) }
     defer old.destroy()
     if let Ok(wrong) = lkp_from_pir(edited, old) { lkp_from_pir_destroy(wrong); return Ok(4) }
 
     let body_only = "FN a i64\nRET (sizeof struct:B)\nENDFN\n"
-    if !(try changed(first + body_only, second + body_only)) { return Ok(20) }
+    if !(changed(first + body_only, second + body_only)?) { return Ok(20) }
     let graph = "STRUCT C child:struct:D\nFN a i64 c:struct:C\nRET (int 1)\nENDFN\n"
     let d = "STRUCT D parent:ptr:struct:C n:i64\n"
-    if !(try changed(d + graph, "STRUCT D parent:ptr:struct:C n:u8\n" + graph)) { return Ok(5) }
-    let renumbered = try key(first + d + graph, "target")
-    let plain = try key(d + graph, "target")
+    if !(changed(d + graph, "STRUCT D parent:ptr:struct:C n:u8\n" + graph)?) { return Ok(5) }
+    let renumbered = key(first + d + graph, "target")?
+    let plain = key(d + graph, "target")?
     if !pir_digest_eq(plain.0, renumbered.0) { return Ok(6) }
     let call = "FN a i64\nRET (call b)\nENDFN\nFN b i64\nRET (int 0)\nENDFN\n"
-    if !(try changed(call, call + "ATTR fn b noinline\n")) { return Ok(7) }
+    if !(changed(call, call + "ATTR fn b noinline\n")?) { return Ok(7) }
     let read = "FN a i64\nRET (CTX_ID 17)\nENDFN\n"
-    if !(try changed("CTX_KEY 17 i64\n" + read, "CTX_KEY 17 u8\n" + read)) { return Ok(8) }
+    if !(changed("CTX_KEY 17 i64\n" + read, "CTX_KEY 17 u8\n" + read)?) { return Ok(8) }
 
     let text = "KIR 2\n; @file 0 \"unit.kova\"\n; @loc 0 2 1 pub\nFN a i64 input:i64\n" +
         "EXPR (ctx_get 17 i64)\nRET (call b (var input))\nENDFN\n" +
         "FN b i64 value:i64\nLET copy i64 (var value)\nRET (var copy)\nENDFN\nATTR fn b may_suspend\n"
-    let module = try lkp_parse_kir(text)
+    let module = lkp_parse_kir(text)?
     defer lkp_free_module(module)
     let full = lkp_to_pir(module, "unit.kova") catch { return Ok(9) }
     defer full.destroy()
@@ -176,7 +176,7 @@ fn check() -> Result[i64, String] {
     defer contracts.destroy()
     return lkp_with_body_source[i64](text, None, |source: LkpBodySource| -> Result[i64, String] {
         let before = source.declarations().types.len()
-        let (pir, status) = try lkp_pir_build_source(source, "unit.kova", views, contracts, None)
+        let (pir, status) = lkp_pir_build_source(source, "unit.kova", views, contracts, None)?
         defer pir.destroy()
         match status { PirVerification.Published => {}, _ => { return Ok(11) }, }
         if source.declarations().types.len() <= before { return Ok(12) }
@@ -191,7 +191,7 @@ fn check() -> Result[i64, String] {
         }
         let restored = lkp_pir_verify_with_input(module, decoded, views, Some(contracts), "unit.kova") catch { return Ok(24) }
         match restored { PirVerification.Published => {}, _ => { return Ok(25) }, }
-        let projected = try lkp_from_pir(module, decoded)
+        let projected = lkp_from_pir(module, decoded)?
         defer lkp_from_pir_destroy(projected)
         for pod in decoded.read_pools().pods {
             if (pod.effect_mask & PIR_EFFECT_SUSPEND) == 0 { return Ok(16) }
@@ -204,7 +204,7 @@ fn check() -> Result[i64, String] {
             let digest = kpir_declaration_digest(value) catch { return Ok(17) }
             reads.clear()
             reads.push(KpirDeclarationRead { function: "a", declaration: "const limit", digest: digest })
-            let (next, _) = try lkp_pir_build_source(source, "unit.kova", views, contracts, Some(reads))
+            let (next, _) = lkp_pir_build_source(source, "unit.kova", views, contracts, Some(reads))?
             defer next.destroy()
             let pods = next.read_pools().pods
             if pir_digest_eq(prior, pods.index_get(0).body_blake3) ||

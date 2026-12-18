@@ -300,7 +300,7 @@ fn result_leaf(code: i64) -> Result[i64, Fault] {
 
 fn result_forward(code: i64) -> Result[i64, Fault] {
     defer println("leave forward")
-    return Ok(try result_leaf(code))
+    return Ok(result_leaf(code)?)
 }
 
 fn result_callback(code: i64) -> Result[i64, Fault] {
