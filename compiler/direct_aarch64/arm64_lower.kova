@@ -4,6 +4,8 @@
 
 package stage1.direct_aarch64.arm64_lower
 
+import stage1.runtime_abi
+import stage1.kova_syntax_arena.{lex_syntax_source}
 import stage1.direct_common.direct_cbpir.{
     CbpirCursor, direct_expand_coro_shard, direct_shard_contains,
 }
@@ -16,7 +18,7 @@ import stage1.direct_aarch64.arm64_ir.{a64_i64_u32, a64_u32_i64}
 import stage1.direct_aarch64.arm64_isa.{
     CodeBuf, Cond, FP, LR, SP, V0, X0, X1, X8, X16, X17, XZR,
 }
-import stage1.direct_aarch64.arm64_lower_body.{eval_val, lower_inst, lower_structured_block}
+import stage1.direct_aarch64.arm64_lower_body.{eval_val, lower_inst, lower_structured_block, record_line, record_slot}
 import stage1.direct_aarch64.arm64_lower_ops.{
     CleanupEntry, EvalVal, FnLowerCtx, LocalSlot, LoopLabels, PhiIncoming,
 }
@@ -39,6 +41,34 @@ pub type LowerOptions = DirectLowerOptions
 // ---------------------------------------------------------------------------
 // Module-Level Entry Point
 // ---------------------------------------------------------------------------
+// DirectLowerOptions currently carries no debug policy.
+fn debug_enabled() -> bool {
+    for i in 1..unsafe { keel_argc() } {
+        let arg = unsafe { keel_argv(i) }
+        if arg == "--" { break }
+        if arg == "--no-debug-info" || arg == "--release-symbols=none" { return false }
+    }
+    return true
+}
+
+fn resolve_lines(unit: ObjUnit) {
+    let mut rows = unit.debug_lines
+    for file in 0..unit.debug_files.len() {
+        let path = unit.debug_files.index_get(file)
+        let src = unsafe { keel_read_file(path) }
+        if src == "" { continue }
+        let stream = lex_syntax_source(src, path, 0)
+        for i in 0..rows.len() {
+            let mut row = rows.index_get(i)
+            if row.file == file && row.line < stream.len() {
+                row.line = stream.lines.index_get(row.line)
+                rows.index_set(i, row)
+            }
+        }
+        stream.destroy()
+    }
+}
+
 pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
                                 opts: DirectLowerOptions) -> Result[DomainBytes, DirectError] {
     let cur = try CbpirCursor.open_raw(blob_addr, blob_len)
@@ -86,6 +116,16 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
     }
 
     let is_macos = match opts.target { DirectTarget.MacOsArm64 => true, _ => false }
+    if is_macos && debug_enabled() {
+        // CBPIR v1 FILETAB follows SPAN_SCOPE in the validated directory.
+        let dir = 64 + 13 * 24
+        let base = builtin.bitcast[i64](cur.read_u64(dir + 8))
+        let count = builtin.bitcast[i64](cur.read_u64(dir + 16))
+        for i in 0..count {
+            unit.debug_files.push(try cur.sym_str(cur.read_u32(base + i * 8)))
+        }
+        if count == 0 { unit.debug_files.push(opts.source_name) }
+    }
     // A defined entry is always in shard zero. Library partitions can be
     // hash-based and the API omits defines_vtables, so coalesce hidden weak
     // definitions there instead of guessing which partition owns the tables.
@@ -141,6 +181,7 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
         }
     }
 
+    resolve_lines(unit)
     return serialize_arm64_object(opts.target, unit, opts.source_name)
 }
 
@@ -358,6 +399,8 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     }
     defer fctx.destroy()
 
+    let first_local = unit.debug_locals.len()
+    record_line(cur, unit, fctx, pod.decl_span_id)
     fctx.code.base_offset = unit.text.len()
     fctx.epilogue_lbl = fctx.code.new_label()
 
@@ -420,6 +463,9 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         fctx.param_slots.push(slot)
         fctx.param_types.push(pm.type_id)
         if pm.name_sym != CBPIR_NONE {
+            if !addr && unit.debug_files.len() > 0 {
+                record_slot(unit, try cur.sym_str(pm.name_sym), slot, true)
+            }
             fctx.locals.push(LocalSlot {
                 name_sym: pm.name_sym, slot_off: slot, type_id: pm.type_id, size: pl.size,
                 is_float: pl.is_float, is_signed: pl.is_signed, is_ptr_indirect: addr,
@@ -455,6 +501,12 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     fctx.code.ldp_post(FP, LR, SP, 16)
     fctx.code.ret()
 
+    let mut locals = unit.debug_locals
+    for i in first_local..locals.len() {
+        let mut local = locals.index_get(i)
+        local.frame_offset -= fctx.ra.aligned_frame_size()
+        locals.index_set(i, local)
+    }
     try fctx.code.patch_sub_sp_pair(sub_sp_at, fctx.ra.aligned_frame_size())
     try fctx.code.patch_branches()
 
