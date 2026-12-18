@@ -208,3 +208,58 @@ KEEL_WASM_ABI void keel_json_push_integer(int64_t h, uint64_t bits, bool negativ
     if (negative) *--out = '-';
     keel_buf_push_span(h, out, (size_t)(end - out));
 }
+
+KEEL_WASM_ABI int64_t keel_json_buf_new(int64_t prefix) {
+#if defined(KEEL_WASM_MINIMAL)
+    return keel_buf_new_with_prefix(prefix);
+#else
+    const size_t cap = 128;
+    if (prefix < 0 || prefix % _Alignof(keel_str_t) ||
+        (uint64_t)prefix > SIZE_MAX - sizeof(keel_c_strbuf_t) - cap) return 0;
+    keel_chunk_mgr_t* arena = keel_mem_scoped_arena();
+    if (arena) {
+        size_t bytes = (size_t)prefix + sizeof(keel_c_strbuf_t) + cap;
+        char* storage = keel_mem_scoped_alloc(arena, bytes, 16);
+        if (!storage) return 0;
+        keel_c_strbuf_t* b = (keel_c_strbuf_t*)(storage + prefix);
+        *b = (keel_c_strbuf_t){.arena = arena, .data = (char*)(b + 1), .cap = cap};
+        b->data[0] = 0;
+        return (int64_t)(uintptr_t)b;
+    }
+    int64_t h = keel_buf_new_with_prefix(prefix);
+    if (h && !keel_buf_ensure((keel_c_strbuf_t*)(uintptr_t)h, cap - 1)) {
+        keel_buf_free_with_prefix(h, prefix);
+        return 0;
+    }
+    return h;
+#endif
+}
+
+// A scoped result can retain the allocation itself. The writer must reset
+// before writing again. Heap and Wasm buffers retain their reusable storage.
+KEEL_WASM_ABI void keel_json_buf_finish(int64_t h, int64_t slot) {
+    keel_str_t* result = (keel_str_t*)(uintptr_t)slot;
+#if defined(KEEL_WASM_MINIMAL)
+    *result = *(const keel_str_t*)(uintptr_t)keel_buf_take_text_value(h);
+#else
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(uintptr_t)h;
+    if (b->arena && b->arena == keel_mem_scoped_arena() &&
+        b->len > KEEL_STR_INLINE_CAP && b->len <= UINT32_MAX) {
+        *result = text_view((const uint8_t*)b->data, (uint32_t)b->len, b->arena, KEEL_STR_TAG_ISLAND);
+        b->data = NULL;
+    } else {
+        keel_str_value_copy(result, (const uint8_t*)b->data, b->len, false);
+    }
+#endif
+}
+
+KEEL_WASM_ABI void keel_json_buf_reset(int64_t h) {
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(uintptr_t)h;
+    if (!b->data) {
+        b->data = keel_mem_scoped_alloc(b->arena, b->cap, 16);
+        if (!b->data) keel_trap(KEEL_RT_TRAP_TEXT("out of memory resetting JSON buffer"));
+    }
+#endif
+    keel_buf_reset(h);
+}
