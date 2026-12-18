@@ -64,3 +64,91 @@ pub trait Serialize {
 pub trait Deserialize {
     fn deserialize[D: Decoder](dec: D) -> Result[Self, SerdePathError]
 }
+
+// Public variant descriptors expose indices but cannot construct values.
+pub trait EnumIndex {
+    fn ordinal(self) -> i64
+    fn from_ordinal(index: i64) -> Option[Self]
+}
+
+struct Slot[T] { value: T }
+
+const EMPTY: serde = serde {
+    rename: "", alias: "", default: false, skip: false,
+    skip_if_none: false, deny_unknown_fields: false, custom: false,
+}
+
+fn wire_name(name: String, rule: serde) -> String {
+    return if rule.rename == "" { name } else { rule.rename }
+}
+
+fn send[E: Encoder](mut enc: E, event: Event, path: String) -> Result[void, SerdePathError] {
+    enc.emit(event) catch { return Err(failure(path, "encoder rejected event")) }
+    return Ok(void)
+}
+
+pub fn serialize_value[T, E: Encoder](move val: T, mut enc: E) -> Result[void, SerdePathError] {
+    return write_value[T, E](move val, mut enc, "$", 0)
+}
+
+fn write_value[T, E: Encoder](move val: T, mut enc: E, path: String, depth: i64) -> Result[void, SerdePathError] {
+    if depth > 32 { return Err(failure(path, "depth limit")) }
+    comptime for slot in meta.fields(comptime Slot[T]) {
+        comptime if slot.is_string {
+            return send[E](mut enc, Event.Text(val), path)
+        } else comptime if slot.is_bool {
+            return send[E](mut enc, Event.Boolean(val), path)
+        } else comptime if slot.is_int {
+            return send[E](mut enc, Event.Integer(f"{val}"), path)
+        } else comptime if slot.is_float {
+            return send[E](mut enc, Event.Float(builtin.lossy_to[f64](val)), path)
+        } else comptime if slot.is_optional {
+            if let Some(item) = val {
+                send[E](mut enc, Event.Present, path)?
+                return write_value(item, mut enc, path, depth + 1)
+            }
+            return send[E](mut enc, Event.Null, path)
+        } else comptime if slot.is_vec {
+            return write_seq(move val, mut enc, path, depth)
+        } else comptime if slot.is_struct {
+            comptime if (meta.attr[T, serde]() ?? EMPTY).custom {
+                return val.serialize[E](mut enc)
+            }
+            let policy = meta.attr[T, serde]() ?? EMPTY
+            send[E](mut enc, Event.BeginStruct(wire_name(meta.type_name[T](), policy)), path)?
+            comptime for field in meta.fields(comptime T) {
+                let rule = field.attr[serde]() ?? EMPTY
+                let key = wire_name(field.name, rule)
+                let mut omit = rule.skip
+                comptime if field.is_optional {
+                    if rule.skip_if_none {
+                        if let None = field.get(val) { omit = true }
+                    }
+                }
+                if !omit {
+                    send[E](mut enc, Event.Field(key), path)?
+                    write_value(field.get(val), mut enc, path + "." + key, depth + 1)?
+                }
+            }
+            return send[E](mut enc, Event.EndStruct, path)
+        } else {
+            comptime for variant in meta.variants[T]() {
+                comptime if variant.arity != 0 { meta.compile_error("serde requires unit variants") }
+                if (val).ordinal() == variant.index {
+                    return send[E](mut enc, Event.Variant(wire_name(variant.name, comptime (variant.attr[serde]() ?? EMPTY))), path)
+                }
+            }
+            return Err(failure(path, "invalid ordinal"))
+        }
+    }
+}
+
+fn write_seq[U, E: Encoder](move values: Vec[U], mut enc: E, path: String, depth: i64) -> Result[void, SerdePathError] {
+    send[E](mut enc, Event.BeginSeq, path)?
+    let mut i: i64 = 0
+    while i < values.len() {
+        write_value(values.index_get(i), mut enc, path + f"[{i}]", depth + 1)?
+        i += 1
+    }
+    return send[E](mut enc, Event.EndSeq, path)
+}
