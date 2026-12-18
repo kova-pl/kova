@@ -1,5 +1,6 @@
 """End-to-end tests and latency checks for `kova daemon` foundation."""
 
+from itertools import permutations
 import json
 import os
 from pathlib import Path
@@ -515,31 +516,35 @@ class KovaDaemonTests(unittest.TestCase):
         daemon_uds_noop_ms = measure(lambda: uds_exec(["kova", "build", str(proj), "-o", str(out_bin)]))
 
         helper = proj / "src" / "helper.kova"
-        edit_counter = [100]
+        def build_worker_pid():
+            status = json.loads(subprocess.check_output(
+                [KOVA, "daemon", "status", "--json"], env=daemon_env, timeout=10
+            ))
+            workers = [w for w in status["workers"] if w["pool"] == "llvm"]
+            self.assertEqual(len(workers), 1, workers)
+            return workers[0]["pid"]
 
-        def bump_helper():
-            edit_counter[0] += 1
-            helper.write_text(f"package helper\npub fn val() -> i64 {{ return {edit_counter[0]} }}\n")
+        build_args = ["build", str(proj), "-o", str(out_bin)]
 
-        def run_cold_edit():
-            bump_helper()
-            subprocess.run(
-                [KOVA, "build", str(proj), "-o", str(out_bin)], cwd=self.root, env=cold_env, check=True, capture_output=True
-            )
+        def cli_build(env):
+            subprocess.run([KOVA, *build_args], cwd=self.root, env=env, check=True, capture_output=True)
 
-        def run_daemon_cli_edit():
-            bump_helper()
-            subprocess.run(
-                [KOVA, "build", str(proj), "-o", str(out_bin)], cwd=self.root, env=daemon_env, check=True, capture_output=True
-            )
-
-        def run_daemon_uds_edit():
-            bump_helper()
-            uds_exec(["kova", "build", str(proj), "-o", str(out_bin)])
-
-        cold_edit_ms = measure(run_cold_edit, runs=5)
-        daemon_cli_edit_ms = measure(run_daemon_cli_edit, runs=5)
-        daemon_uds_edit_ms = measure(run_daemon_uds_edit, runs=5)
+        # Rotate the order so load changes and first/last position affect all paths equally.
+        warm_pid = build_worker_pid()
+        builds = (lambda: cli_build(cold_env), lambda: cli_build(daemon_env),
+                  lambda: uds_exec(["kova", *build_args]))
+        samples = [[], [], []]
+        value = 100
+        for order in permutations(range(len(builds))):
+            for index in order:
+                value += 1
+                helper.write_text(f"package helper\npub fn val() -> i64 {{ return {value} }}\n")
+                start = time.perf_counter()
+                builds[index]()
+                samples[index].append((time.perf_counter() - start) * 1000)
+                self.assertEqual(subprocess.run([out_bin], timeout=5).returncode, value)
+        self.assertEqual(build_worker_pid(), warm_pid)
+        cold_edit_ms, daemon_cli_edit_ms, daemon_uds_edit_ms = map(statistics.median, samples)
 
         print(
             f"\n[bench] check:      cold={cold_check_ms:.1f}ms | KOVA_DAEMON=1={daemon_cli_check_ms:.1f}ms | UDS-RPC={daemon_uds_check_ms:.1f}ms"
