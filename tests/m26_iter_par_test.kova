@@ -1,0 +1,245 @@
+import std.collections.{Vec}
+import std.iter.par.{
+    ParErr, ParOptions,
+    par_filter, par_filter_with, par_fold, par_for_each, par_for_each_index,
+    par_map, par_map_with, par_reduce, par_sort_i64, par_sort_i64_with,
+}
+
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn make_pseudo_random(count: i64) -> Vec[i64] {
+    let mut out = Vec[i64].with_capacity(count)
+    let mut state: i64 = 123456789
+    let mut i = 0
+    while i < count {
+        state = (state * 1103515245 + 12345) & 2147483647
+        // Mix positive and negative values with duplicates
+        let val = (state % 4001) - 2000
+        out.push(val)
+        i += 1
+    }
+    return out
+}
+
+fn check_size(count: i64) -> void {
+    let input = make_pseudo_random(count)
+
+    // 1. par_map: exact order preservation vs sequential
+    let mapped = par_map[i64, i64](input.as_slice(), |x| { return x * 3 + 7 }) catch {
+        assert_msg(false, "par_map failed")
+        return
+    }
+    assert(mapped.len() == count)
+    {
+        let src = input.as_slice()
+        let mapped_slice = mapped.as_slice()
+        let mut i = 0
+        while i < count {
+            assert(mapped_slice[i] == src[i] * 3 + 7)
+            i += 1
+        }
+    }
+    mapped.drop()
+
+    // 2. par_filter: exact elements and deterministic order vs sequential
+    let filtered = par_filter[i64](input.as_slice(), |x| { return (x % 2 == 0) && x > 0 }) catch {
+        assert_msg(false, "par_filter failed")
+        return
+    }
+    let mut seq_filtered = Vec[i64].new()
+    {
+        let src = input.as_slice()
+        let mut i = 0
+        while i < count {
+            if (src[i] % 2 == 0) && src[i] > 0 { seq_filtered.push(src[i]) }
+            i += 1
+        }
+        assert(filtered.len() == seq_filtered.len())
+        let f_slice = filtered.as_slice()
+        let sf_slice = seq_filtered.as_slice()
+        i = 0
+        while i < f_slice.len() {
+            assert(f_slice[i] == sf_slice[i])
+            i += 1
+        }
+    }
+    filtered.drop()
+    seq_filtered.drop()
+
+    // 3. par_reduce & par_fold vs sequential
+    let mut seq_sum: i64 = 0
+    let mut seq_sq_sum: i64 = 0
+    let mut orig_xor: i64 = 0
+    let mut to_sort = Vec[i64].with_capacity(count)
+    {
+        let src = input.as_slice()
+        let mut i = 0
+        while i < count {
+            seq_sum += src[i]
+            seq_sq_sum += src[i] * src[i]
+            orig_xor = orig_xor ^ src[i]
+            to_sort.push(src[i])
+            i += 1
+        }
+    }
+    let reduced = par_reduce[i64](input.as_slice(), 0, |a, b| { return a + b }) catch {
+        assert_msg(false, "par_reduce failed")
+        return
+    }
+    assert(reduced == seq_sum)
+
+    let folded = par_fold[i64, i64](input.as_slice(), 0, |acc, x| { return acc + x * x }, |a, b| { return a + b }) catch {
+        assert_msg(false, "par_fold failed")
+        return
+    }
+    assert(folded == seq_sq_sum)
+
+    // 4. par_sort_i64: sorted invariant + exact sum/xor multiset preservation
+    let sorted = par_sort_i64(move to_sort) catch {
+        assert_msg(false, "par_sort_i64 failed")
+        return
+    }
+    assert(sorted.len() == count)
+    {
+        let s_slice = sorted.as_slice()
+        let mut sorted_sum: i64 = 0
+        let mut sorted_xor: i64 = 0
+        let mut i = 0
+        while i < count {
+            if i > 0 { assert(s_slice[i - 1] <= s_slice[i]) }
+            sorted_sum += s_slice[i]
+            sorted_xor = sorted_xor ^ s_slice[i]
+            i += 1
+        }
+        assert(sorted_sum == seq_sum)
+        assert(sorted_xor == orig_xor)
+    }
+    sorted.drop()
+    input.drop()
+}
+
+fn check_sort_adversarial() -> void {
+    // Reverse-sorted 3000 elements (> 1024 parallel cutoff)
+    let mut rev = Vec[i64].with_capacity(3000)
+    let mut i = 0
+    while i < 3000 {
+        rev.push(3000 - i)
+        i += 1
+    }
+    let sorted_rev = par_sort_i64_with(move rev, ParOptions.with_workers(4, 300)) catch {
+        assert_msg(false, "par_sort_i64_with reverse failed")
+        return
+    }
+    let rs = sorted_rev.as_slice()
+    i = 0
+    while i < 3000 {
+        assert(rs[i] == i + 1)
+        i += 1
+    }
+    sorted_rev.drop()
+
+    // All-equal 2500 elements
+    let mut dups = Vec[i64].with_capacity(2500)
+    i = 0
+    while i < 2500 {
+        dups.push(42)
+        i += 1
+    }
+    let sorted_dups = par_sort_i64(move dups) catch {
+        assert_msg(false, "par_sort_i64 duplicates failed")
+        return
+    }
+    let ds = sorted_dups.as_slice()
+    i = 0
+    while i < 2500 {
+        assert(ds[i] == 42)
+        i += 1
+    }
+    sorted_dups.drop()
+}
+
+fn check_for_each_and_errors() -> void {
+    let mut data = Vec[i64].with_capacity(200)
+    let mut i = 0
+    while i < 200 {
+        data.push(i + 1)
+        i += 1
+    }
+    // Each element in data is unique (1..=200), so writing to visited[x - 1] is disjoint.
+    let mut visited = Vec[i64].with_capacity(200)
+    i = 0
+    while i < 200 {
+        visited.push(0)
+        i += 1
+    }
+    let visited_addr = unsafe { builtin.lossy_to[i64](builtin.addr(visited.as_mut_slice().as_ptr())) }
+    par_for_each[i64](data.as_slice(), |x| {
+        unsafe { ptr_store[i64](visited_addr, x - 1, x * 2) }
+    }) catch { assert_msg(false, "par_for_each failed"); return }
+    let vs = visited.as_slice()
+    i = 0
+    while i < 200 {
+        assert(vs[i] == (i + 1) * 2)
+        i += 1
+    }
+    visited.drop()
+
+    let mut indexed = Vec[i64].with_capacity(200)
+    i = 0
+    while i < 200 {
+        indexed.push(0)
+        i += 1
+    }
+    let indexed_addr = unsafe { builtin.lossy_to[i64](builtin.addr(indexed.as_mut_slice().as_ptr())) }
+    par_for_each_index[i64](data.as_slice(), |idx, val| {
+        unsafe { ptr_store[i64](indexed_addr, idx, val * 10 + idx) }
+    }) catch { assert_msg(false, "par_for_each_index failed"); return }
+    let islice = indexed.as_slice()
+    i = 0
+    while i < 200 {
+        assert(islice[i] == (i + 1) * 10 + i)
+        i += 1
+    }
+    indexed.drop()
+
+    // String evacuation from worker scratch arenas in par_map
+    let small: []i64 = [10, 20, 30, 40, 50]
+    let labels = par_map[i64, String](small, |x| {
+        let suffix = match x { 10 => "10", 20 => "20", 30 => "30", 40 => "40", _ => "50" }
+        return "item:" + suffix
+    }) catch {
+        assert_msg(false, "par_map String failed")
+        return
+    }
+    assert(labels.len() == 5)
+    assert(labels.as_slice()[0] == "item:10")
+    assert(labels.as_slice()[4] == "item:50")
+    labels.drop()
+
+    // Invalid options rejected cleanly
+    let bad = ParOptions { workers: 0, chunk_size: 4, scratch_bytes: 4096 }
+    let bad_map = par_map_with[i64, i64](data.as_slice(), bad, |x| { return x })
+    assert(match bad_map { Err(ParErr.InvalidOptions) => true, _ => false })
+    let bad_filter = par_filter_with[i64](data.as_slice(), bad, |x| { return x > 0 })
+    assert(match bad_filter { Err(ParErr.InvalidOptions) => true, _ => false })
+
+    data.drop()
+}
+
+fn main() -> i64 {
+    let baseline_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let baseline_handles = unsafe { keel_rt_audit_live_handles() }
+
+    check_size(0)
+    check_size(1)
+    check_size(100)
+    check_size(10000)
+    check_sort_adversarial()
+    check_for_each_and_errors()
+
+    assert(unsafe { keel_rt_audit_live_bytes() } == baseline_bytes)
+    assert(unsafe { keel_rt_audit_live_handles() } == baseline_handles)
+    println("M26 iter par PASS")
+    return 0
+}
