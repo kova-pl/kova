@@ -1,6 +1,7 @@
 package dwu_008
 
 import std.bytes.bytesize.{ByteSize}
+import std.bytes.{Bytes}
 import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
 import std.http.hpack.{
     DecodedHeader,
@@ -18,6 +19,7 @@ import std.http.hpack.{
     header_field_size,
     huffman_decode,
     huffman_encode,
+    huffman_encode_bytes,
     static_field,
     static_find_exact,
     static_find_name,
@@ -117,6 +119,131 @@ fn check_huffman_primitives() -> void {
     }
     assert_eq(text, "custom-key")
     decoded.drop()
+
+    // Valid 7-bit EOS-prefix padding ("0  ") and valid 30-bit LF symbol.
+    let pad7_input = hex_decode("028a7f") catch {
+        assert_eq(0, 1)
+        return
+    }
+    let pad7_decoded = huffman_decode(pad7_input) catch {
+        assert_eq(0, 1)
+        return
+    }
+    let pad7_text = pad7_decoded.to_str() catch {
+        pad7_decoded.drop()
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(pad7_text, "0  ")
+    pad7_decoded.drop()
+
+    let lf_input = hex_decode("fffffff3") catch {
+        assert_eq(0, 1)
+        return
+    }
+    let lf_decoded = huffman_decode(lf_input) catch {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(lf_decoded.len(), 1)
+    assert_eq(builtin.to[i64](lf_decoded.at(0) ?? 0), 10)
+    lf_decoded.drop()
+}
+
+fn check_huffman_all_256_symbols() -> void {
+    let empty_encoded = huffman_encode("") catch {
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(empty_encoded.len(), 0)
+    let empty_decoded = huffman_decode(ByteString.from_slice(empty_encoded.as_slice())) catch {
+        empty_encoded.drop()
+        assert_eq(0, 1)
+        return
+    }
+    assert_eq(empty_decoded.len(), 0)
+    empty_decoded.drop()
+    empty_encoded.drop()
+
+    let mut all_bytes = Bytes.try_with_capacity(256) catch {
+        assert_eq(0, 1)
+        return
+    }
+    let mut symbol = 0
+    while symbol < 256 {
+        let mut single = Bytes.try_with_capacity(1) catch {
+            all_bytes.drop()
+            assert_eq(0, 1)
+            return
+        }
+        single.push_byte(builtin.truncate[u8](symbol)) catch {
+            single.drop()
+            all_bytes.drop()
+            assert_eq(0, 1)
+            return
+        }
+        all_bytes.push_byte(builtin.truncate[u8](symbol)) catch {
+            single.drop()
+            all_bytes.drop()
+            assert_eq(0, 1)
+            return
+        }
+        let encoded = huffman_encode_bytes(ByteString.from_slice(single.as_slice())) catch {
+            single.drop()
+            all_bytes.drop()
+            assert_eq(0, 1)
+            return
+        }
+        single.drop()
+        let decoded = huffman_decode(ByteString.from_slice(encoded.as_slice())) catch {
+            encoded.drop()
+            all_bytes.drop()
+            assert_eq(0, 1)
+            return
+        }
+        encoded.drop()
+        assert_eq(decoded.len(), 1)
+        let actual = decoded.at(0) ?? {
+            decoded.drop()
+            all_bytes.drop()
+            assert_eq(0, 1)
+            return
+        }
+        assert_eq(builtin.to[i64](actual), symbol)
+        decoded.drop()
+        symbol += 1
+    }
+
+    let all_encoded = huffman_encode_bytes(ByteString.from_slice(all_bytes.as_slice())) catch {
+        all_bytes.drop()
+        assert_eq(0, 1)
+        return
+    }
+    let all_decoded = huffman_decode(ByteString.from_slice(all_encoded.as_slice())) catch {
+        all_encoded.drop()
+        all_bytes.drop()
+        assert_eq(0, 1)
+        return
+    }
+    assert(all_decoded.eq(all_bytes.as_slice()))
+    all_decoded.drop()
+    all_encoded.drop()
+    all_bytes.drop()
+
+    // Embedded NULs mixed with ASCII, high bytes, and 30-bit control codes.
+    let embedded: []u8 = [65, 0, 255, 0, 128, 0, 10, 13]
+    let embedded_encoded = huffman_encode_bytes(ByteString.from_slice(embedded)) catch {
+        assert_eq(0, 1)
+        return
+    }
+    let embedded_decoded = huffman_decode(ByteString.from_slice(embedded_encoded.as_slice())) catch {
+        embedded_encoded.drop()
+        assert_eq(0, 1)
+        return
+    }
+    assert(embedded_decoded.eq(embedded))
+    embedded_decoded.drop()
+    embedded_encoded.drop()
 }
 
 fn check_static_table() -> void {
@@ -484,6 +611,7 @@ fn check_dynamic_table_units() -> void {
 fn main() {
     check_integers()
     check_huffman_primitives()
+    check_huffman_all_256_symbols()
     check_static_table()
     check_c2_representations()
     check_dynamic_table_units()
