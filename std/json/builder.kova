@@ -6,11 +6,13 @@ import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
 
 @no_suspend
+@inline(always)
 fn is_ws(ch: i64) -> bool {
     return ch == 32 || ch == 9 || ch == 10 || ch == 13
 }
 
 @no_suspend
+@inline(always)
 fn is_digit(ch: i64) -> bool {
     return ch >= 48 && ch <= 57
 }
@@ -37,8 +39,7 @@ extern "C" fn keel_json_decimal_point() -> String
 @no_suspend
 extern "C" fn keel_json_parse_f64(text: String) -> f64
 
-// Retain the input's address and length since keel_str_byte_at scans for the
-// C string terminator on every access. The C string must outlive this view.
+// Keep the source String alive while this byte view is in use.
 struct JsonInput {
     address: i64,
     size: i64,
@@ -48,17 +49,66 @@ impl JsonInput {
     @no_suspend
     fn open(text: String) -> JsonInput {
         let size = unsafe { keel_str_byte_len(text) }
-        // With its own bytes as the search set, a nonempty string matches
-        // at its first byte. Empty input never needs a byte load.
-        let address = if size == 0 { 0 } else { unsafe { keel_str_address(text) } }
+        let address = unsafe { keel_str_address(text) }
         return JsonInput { address: address, size: size }
     }
 
     @no_suspend
+    @inline(always)
     fn byte(self, index: i64) -> i64 {
         if index < 0 || index >= self.size { return -1 }
         return unsafe { builtin.to[i64](ptr_load[u8](self.address, index)) }
     }
+}
+
+const JSON_HIGH: u64 = 0x8080808080808080
+const JSON_ONES: u64 = 0x0101010101010101
+
+// Assemble an unaligned word without promising pointer alignment to LLVM.
+// Only the existence of a match matters, so byte order is immaterial.
+@no_suspend
+@inline(always)
+fn json_word(address: i64) -> u64 {
+    unsafe {
+        return builtin.to[u64](ptr_load[u8](address, 0)) |
+            (builtin.to[u64](ptr_load[u8](address, 1)) << 8) |
+            (builtin.to[u64](ptr_load[u8](address, 2)) << 16) |
+            (builtin.to[u64](ptr_load[u8](address, 3)) << 24) |
+            (builtin.to[u64](ptr_load[u8](address, 4)) << 32) |
+            (builtin.to[u64](ptr_load[u8](address, 5)) << 40) |
+            (builtin.to[u64](ptr_load[u8](address, 6)) << 48) |
+            (builtin.to[u64](ptr_load[u8](address, 7)) << 56)
+    }
+}
+
+// Decoders stop on non-ASCII for UTF-8 validation. Writers already have
+// validated text. Borrow propagation cannot create a false first match.
+@no_suspend
+@inline(always)
+fn json_plain_end(address: i64, start: i64, limit: i64, ascii: bool) -> i64 {
+    let mut pos = start
+    while limit - pos >= 8 {
+        let word = json_word(address + pos)
+        let quotes = word ^ 0x2222222222222222
+        let slashes = word ^ 0x5c5c5c5c5c5c5c5c
+        let stop = (word.wrapping_sub(0x2020202020202020) & ~word) |
+            (quotes.wrapping_sub(JSON_ONES) & ~quotes) |
+            (slashes.wrapping_sub(JSON_ONES) & ~slashes)
+        let mask = (stop | (if ascii { word } else { 0 })) & JSON_HIGH
+        if mask != 0 {
+            // json_word puts the earliest byte in the low lane.
+            let half = if (mask & 0xffffffff) == 0 { 4 } else { 0 }
+            let pair = if ((mask >> builtin.bitcast[u64](half * 8)) & 0xffff) == 0 { half + 2 } else { half }
+            return pos + pair + (if ((mask >> builtin.bitcast[u64](pair * 8)) & 255) == 0 { 1 } else { 0 })
+        }
+        pos += 8
+    }
+    while pos < limit {
+        let ch = unsafe { ptr_load[u8](address, pos) }
+        if ch < 32 || ch == 34 || ch == 92 || (ascii && ch >= 128) { break }
+        pos += 1
+    }
+    return pos
 }
 
 @no_suspend
@@ -74,17 +124,26 @@ fn json_builder_require(condition: bool, message: String) -> void {
 @pure
 extern "C" fn keel_buf_data_address(h: i64) -> i64
 @pure
-extern "C" fn keel_buf_new_with_prefix(bytes: i64) -> i64
+extern "C" fn keel_json_buf_new(bytes: i64) -> i64
 @pure
 @no_suspend
 extern "C" fn keel_buf_free_with_prefix(h: i64, bytes: i64) -> void
 @pure
-extern "C" fn keel_buf_reset(h: i64) -> void
+extern "C" fn keel_json_buf_finish(h: i64, slot: i64) -> void
 @pure
-extern "C" fn keel_buf_push_json_quoted(h: i64, value_address: i64, key: bool) -> void
+extern "C" fn keel_json_buf_reset(h: i64) -> void
+@pure
+extern "C" fn keel_buf_push_json_scanned(h: i64, value_address: i64, key: bool, prefix: i64) -> void
+@pure
+@no_suspend
+extern "C" fn keel_json_scan_unescaped(address: i64, len: i64) -> i64
 @pure
 @no_suspend
 extern "C" fn keel_buf_push_text_slice(h: i64, text: String, start: i64, end: i64) -> void
+
+@pure
+@no_suspend
+extern "C" fn keel_json_push_integer(h: i64, bits: u64, negative: bool) -> void
 
 fn json_push_f64(buffer: i64, value: f64) -> void {
     let finite = value - value
@@ -122,6 +181,7 @@ pub struct JsonBuilder {
     buf: i64,
     state_address: OpaqueHandle[JsonBuilderState],
     legacy: bool,
+    finished: bool,
 }
 
 @repr(.c)
@@ -146,16 +206,16 @@ impl JsonBuilder {
 
     fn create_mode(legacy: bool) -> JsonBuilder {
         let bytes = json_builder_state_size()
-        let buffer = unsafe { keel_buf_new_with_prefix(bytes) }
+        let buffer = unsafe { keel_json_buf_new(bytes) }
         json_builder_require(buffer != 0, "out of memory creating JSON builder")
         // The prefix holds the state followed by one String value. The
-        // writer borrows that slot only during the append.
+        // writer reuses the append scratch slot for the finished result.
         let address = buffer - bytes
         unsafe { ptr_store[JsonBuilderState](address, 0, JsonBuilderState { depth: -1, objects: 0, nonempty: 0 }) }
         if legacy { unsafe { keel_buf_push_byte(buffer, 123) } }
         return JsonBuilder {
             buf: buffer, state_address: OpaqueHandle[JsonBuilderState].from_raw(address),
-            legacy: legacy,
+            legacy: legacy, finished: false,
         }
     }
 
@@ -164,7 +224,8 @@ impl JsonBuilder {
     pub fn reset(mut self) -> void {
         json_builder_require(!self.legacy && self.buf != 0, "JSON builder reset needs create()")
         unsafe {
-            keel_buf_reset(self.buf)
+            keel_json_buf_reset(self.buf)
+            self.finished = false
             ptr_store[JsonBuilderState](self.state_address.raw(), 0, JsonBuilderState { depth: -1, objects: 0, nonempty: 0 })
         }
     }
@@ -243,11 +304,19 @@ impl JsonBuilder {
 
     pub fn end_array(mut self) -> void { self.close_container(false) }
 
+    @inline(always)
     fn push_quoted(self, text: String, key: bool) -> void {
         let value_address = self.state_address.raw() + sizeof[JsonBuilderState]()
         unsafe {
             ptr_store[String](value_address, 0, text)
-            keel_buf_push_json_quoted(self.buf, value_address, key)
+            // Borrow the stable prefix slot directly for inline Strings.
+            // rt_types.h stores the tag in the last byte on both pointer widths.
+            let inline_text = ptr_load[u8](value_address, sizeof[String]() - 1) < 64
+            let data = if inline_text { value_address } else { ptr_load[i64](value_address, 0) }
+            let size = text.len()
+            let plain = if size >= 32 { keel_json_scan_unescaped(data, size) }
+                else { json_plain_end(data, 0, size, false) }
+            keel_buf_push_json_scanned(self.buf, value_address, key, plain)
         }
     }
 
@@ -274,7 +343,12 @@ impl JsonBuilder {
 
     pub fn field_i64(mut self, key: String, val: i64) -> void {
         self.write_key(key)
-        unsafe { keel_buf_push_i64(self.buf, val) }
+        unsafe { keel_json_push_integer(self.buf, builtin.bitcast[u64](val), val < 0) }
+    }
+
+    pub fn field_u64(mut self, key: String, val: u64) -> void {
+        self.write_key(key)
+        unsafe { keel_json_push_integer(self.buf, val, false) }
     }
 
     pub fn field_f64(mut self, key: String, val: f64) -> void {
@@ -303,7 +377,12 @@ impl JsonBuilder {
 
     pub fn elem_i64(mut self, val: i64) -> void {
         self.start_value(false)
-        unsafe { keel_buf_push_i64(self.buf, val) }
+        unsafe { keel_json_push_integer(self.buf, builtin.bitcast[u64](val), val < 0) }
+    }
+
+    pub fn elem_u64(mut self, val: u64) -> void {
+        self.start_value(false)
+        unsafe { keel_json_push_integer(self.buf, val, false) }
     }
 
     pub fn elem_f64(mut self, val: f64) -> void {
@@ -332,8 +411,13 @@ impl JsonBuilder {
                 return keel_buf_as_str(self.buf)
             }
         }
-        json_builder_require(unsafe { ptr_load[JsonBuilderState](self.state_address.raw(), 0).depth } == 0, "JSON builder needs a completed root value")
-        return unsafe { keel_buf_as_str(self.buf) } + ""
+        json_builder_require(self.buf != 0 && unsafe { ptr_load[JsonBuilderState](self.state_address.raw(), 0).depth } == 0, "JSON builder needs a completed root value")
+        let slot = self.state_address.raw() + sizeof[JsonBuilderState]()
+        if !self.finished {
+            unsafe { keel_json_buf_finish(self.buf, slot) }
+            self.finished = true
+        }
+        return unsafe { ptr_load[String](slot, 0) }
     }
 
     pub fn close(mut self) -> void {

@@ -1,7 +1,6 @@
 package std.serde
 
-import std.text.{parse_u64}
-import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr, JsonFieldKey}
 
 @json_adapter(enabled: true) @unique
 pub struct JsonEncoder {
@@ -14,7 +13,25 @@ impl JsonEncoder {
         return JsonEncoder { writer: JsonBuilder.new(), key: None }
     }
 
+    // Discard a partial document or start a fresh one after finish().
+    pub fn reset(mut self) {
+        self.key = None
+        self.writer.reset()
+    }
+
     pub fn finish(mut self) -> String { return self.writer.finish() }
+
+    fn signed_integer(mut self, value: i64) {
+        if let Some(k) = self.key { self.writer.field_i64(k, value) }
+        else { self.writer.elem_i64(value) }
+        self.key = None
+    }
+
+    fn unsigned_integer(mut self, value: u64) {
+        if let Some(k) = self.key { self.writer.field_u64(k, value) }
+        else { self.writer.elem_u64(value) }
+        self.key = None
+    }
 
     fn string(mut self, value: String) {
         if let Some(k) = self.key { self.writer.field_str(k, value) }
@@ -84,6 +101,10 @@ impl Encoder for JsonEncoder {
 @json_adapter(enabled: true)
 pub struct JsonDecoder { cursor: JsonCursor }
 
+impl JsonDecoder {
+    fn next_key(self) -> Result[Option[JsonFieldKey], JsonDecodeErr] { return self.cursor.next_field_key() }
+}
+
 impl Decoder for JsonDecoder {
     type Err = JsonDecodeErr
     pub fn open(raw: String) -> JsonDecoder { return JsonDecoder { cursor: JsonCursor.new(raw) } }
@@ -100,11 +121,7 @@ impl Decoder for JsonDecoder {
         return Ok(true)
     }
     pub fn integer(self) -> Result[i64, JsonDecodeErr] { return self.cursor.read_i64() }
-    pub fn unsigned(self) -> Result[u64, JsonDecodeErr] {
-        let raw = self.cursor.read_raw_value()?
-        let Some(value) = parse_u64(raw) else { return Err(JsonDecodeErr.TypeMismatch) }
-        return Ok(value)
-    }
+    pub fn unsigned(self) -> Result[u64, JsonDecodeErr] { return self.cursor.read_u64() }
     pub fn float_value(self) -> Result[f64, JsonDecodeErr] { return self.cursor.read_f64() }
     pub fn boolean(self) -> Result[bool, JsonDecodeErr] { return self.cursor.read_bool() }
     pub fn text(self) -> Result[String, JsonDecodeErr] { return self.cursor.read_string() }
