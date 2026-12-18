@@ -1,0 +1,398 @@
+//! Conformance tests verifying single-node transfer to ready receivers on ByteBoundedChannel.
+//!
+//! Proves via deterministic local-scheduler pumping (`TaskMgr.local` + `pump`) that sending
+//! one message wakes only one waiting consumer (no thundering herd across 1, 8, or 32 waiters),
+//! while preserving cancellation, timeout, close-drain, and FIFO byte-quota fairness.
+
+package tests.conformance.byte_channel_receiver_contention_test
+
+import std.bytes.bytesize.{ByteSize}
+import std.sync.{Mutex}
+import std.sync.byte_channel.{ByteBoundedChannel, ByteChanErr, HOLD_REASON_BYTE_QUOTA_FULL}
+import std.task.{SpawnErr, TaskMgr, TaskScope, monotonic_now_ns}
+import std.time.{Deadline}
+
+@unique
+struct TrackedPayload {
+    id: i64,
+    dropped: Mutex[i64],
+}
+
+impl Drop for TrackedPayload {
+    fn drop(move self) -> void {
+        let _ = self.dropped.update(|count| { return count + 1 })
+    }
+}
+
+fn verify_single_message_wakes_one_waiter(waiter_count: i64) {
+    let channel = ByteBoundedChannel[i64].create(64)
+    defer channel.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let received_count = Mutex[i64].create(0)
+    defer received_count.destroy()
+    let received_sum = Mutex[i64].create(0)
+    defer received_sum.destroy()
+    let closed_count = Mutex[i64].create(0)
+    defer closed_count.destroy()
+
+    let mut i: i64 = 0
+    while i < waiter_count {
+        manager.spawn(move || {
+            match channel.recv() {
+                Ok(value) => {
+                    let _ = received_count.update(|count| { return count + 1 })
+                    let _ = received_sum.update(|sum| { return sum + value })
+                },
+                Err(ByteChanErr.Closed) => {
+                    let _ = closed_count.update(|count| { return count + 1 })
+                },
+                Err(_) => {
+                    assert(false)
+                },
+            }
+        }) catch { assert(false); return }
+        i += 1
+    }
+
+    // Park all waiting consumers.
+    assert_eq(manager.pump(waiter_count * 2), waiter_count)
+    assert_eq(manager.completed(), 0)
+    assert_eq(manager.pump(4), 0)
+
+    // A single message must transfer its node and wake exactly one waiter.
+    channel.try_send(ByteSize.b(8), 777) catch { assert(false); return }
+    assert_eq(manager.pump(waiter_count * 4), 1)
+    assert_eq(manager.completed(), 1)
+    assert_eq(received_count.get(), 1)
+    assert_eq(received_sum.get(), 777)
+    assert_eq(channel.snapshot().used_bytes, 0)
+
+    // Remaining waiters stay parked with zero spurious wakes.
+    assert_eq(manager.pump(4), 0)
+    assert_eq(manager.completed(), 1)
+
+    // Closing wakes the remaining waiters with Closed.
+    channel.close()
+    assert_eq(manager.pump(waiter_count * 4), waiter_count - 1)
+    assert_eq(manager.completed(), waiter_count)
+    assert_eq(closed_count.get(), waiter_count - 1)
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+}
+
+@test("byte channel single message wakes exactly one of 1, 8, or 32 waiting receivers")
+fn test_single_message_wakes_one_waiter() {
+    verify_single_message_wakes_one_waiter(1)
+    verify_single_message_wakes_one_waiter(8)
+    verify_single_message_wakes_one_waiter(32)
+}
+
+@test("byte channel batch messages wake exact count of 32 waiting receivers")
+fn test_batch_messages_wake_exact_count() {
+    let channel = ByteBoundedChannel[i64].create(256)
+    defer channel.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let received_count = Mutex[i64].create(0)
+    defer received_count.destroy()
+    let received_sum = Mutex[i64].create(0)
+    defer received_sum.destroy()
+
+    let mut i: i64 = 0
+    while i < 32 {
+        manager.spawn(move || {
+            let value = channel.recv() catch { assert(false); return }
+            let _ = received_count.update(|count| { return count + 1 })
+            let _ = received_sum.update(|sum| { return sum + value })
+        }) catch { assert(false); return }
+        i += 1
+    }
+
+    assert_eq(manager.pump(64), 32)
+    assert_eq(manager.completed(), 0)
+
+    // Batch 1: 1 message -> exactly 1 scheduler step.
+    channel.try_send(ByteSize.b(4), 0) catch { assert(false); return }
+    assert_eq(manager.pump(128), 1)
+    assert_eq(manager.completed(), 1)
+    assert_eq(manager.pump(4), 0)
+
+    // Batch 2: 7 messages -> exactly 7 scheduler steps.
+    let mut b: i64 = 1
+    while b < 8 {
+        channel.try_send(ByteSize.b(4), b) catch { assert(false); return }
+        b += 1
+    }
+    assert_eq(manager.pump(128), 7)
+    assert_eq(manager.completed(), 8)
+    assert_eq(manager.pump(4), 0)
+
+    // Batch 3: remaining 24 messages -> exactly 24 scheduler steps.
+    while b < 32 {
+        channel.try_send(ByteSize.b(4), b) catch { assert(false); return }
+        b += 1
+    }
+    assert_eq(manager.pump(128), 24)
+    assert_eq(manager.completed(), 32)
+    assert_eq(received_count.get(), 32)
+    assert_eq(received_sum.get(), 496)
+    assert_eq(channel.snapshot().used_bytes, 0)
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+}
+
+@test("byte channel cancel contention does not drop messages or wake extra receivers")
+fn test_cancel_contention_preserves_messages() {
+    let channel = ByteBoundedChannel[i64].create(64)
+    defer channel.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let cancel_scope = TaskScope.new(manager, Deadline.none())
+    defer cancel_scope.destroy()
+    let canceled_count = Mutex[i64].create(0)
+    defer canceled_count.destroy()
+    let received_count = Mutex[i64].create(0)
+    defer received_count.destroy()
+    let received_sum = Mutex[i64].create(0)
+    defer received_sum.destroy()
+
+    let mut i: i64 = 0
+    while i < 4 {
+        cancel_scope.spawn(move || {
+            match channel.recv() {
+                Err(ByteChanErr.Canceled) => {
+                    let _ = canceled_count.update(|count| { return count + 1 })
+                },
+                _ => { assert(false) },
+            }
+        }) catch { assert(false); return }
+        i += 1
+    }
+
+    let mut j: i64 = 0
+    while j < 4 {
+        manager.spawn(move || {
+            let value = channel.recv() catch { assert(false); return }
+            let _ = received_count.update(|count| { return count + 1 })
+            let _ = received_sum.update(|sum| { return sum + value })
+        }) catch { assert(false); return }
+        j += 1
+    }
+
+    assert_eq(manager.pump(16), 8)
+    assert_eq(manager.completed(), 0)
+
+    cancel_scope.cancel()
+    assert_eq(manager.pump(16), 4)
+    assert_eq(canceled_count.get(), 4)
+    assert_eq(manager.completed(), 4)
+    assert_eq(manager.pump(4), 0)
+
+    // Send 1 message: exactly 1 of the 4 live receivers wakes and claims it.
+    channel.try_send(ByteSize.b(8), 10) catch { assert(false); return }
+    assert_eq(manager.pump(16), 1)
+    assert_eq(received_count.get(), 1)
+    assert_eq(received_sum.get(), 10)
+    assert_eq(manager.pump(4), 0)
+
+    // Send 3 more messages for the remaining 3 live receivers.
+    channel.try_send(ByteSize.b(8), 20) catch { assert(false); return }
+    channel.try_send(ByteSize.b(8), 30) catch { assert(false); return }
+    channel.try_send(ByteSize.b(8), 40) catch { assert(false); return }
+    assert_eq(manager.pump(16), 3)
+    assert_eq(received_count.get(), 4)
+    assert_eq(received_sum.get(), 100)
+    assert_eq(channel.snapshot().used_bytes, 0)
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+    assert(cancel_scope.join() == Err(SpawnErr.Canceled))
+}
+
+@test("byte channel timeout leaves queued delivery intact for live receiver")
+fn test_timeout_leaves_delivery_for_live_receiver() {
+    let channel = ByteBoundedChannel[i64].create(32)
+    defer channel.destroy()
+
+    // Already-expired deadline fails on probe without claiming anything.
+    match channel.recv_until(Deadline.at_ns(1)) {
+        Err(ByteChanErr.Timeout) => {},
+        _ => { assert(false) },
+    }
+
+    let manager = TaskMgr.isolated(2, 8)
+    defer manager.destroy()
+    let long_deadline = monotonic_now_ns() + 5000000000
+    let scope = TaskScope.new(manager, Deadline.at_ns(long_deadline))
+    defer scope.destroy()
+    let timed_out = Mutex[i64].create(0)
+    defer timed_out.destroy()
+    let received = Mutex[i64].create(0)
+    defer received.destroy()
+
+    scope.spawn(move || {
+        let short_deadline = monotonic_now_ns() + 20000000
+        match channel.recv_until(Deadline.at_ns(short_deadline)) {
+            Err(ByteChanErr.Timeout) => {
+                let _ = timed_out.update(|count| { return count + 1 })
+                channel.try_send(ByteSize.b(8), 555) catch { assert(false); return }
+            },
+            _ => { assert(false) },
+        }
+    }) catch { assert(false); return }
+
+    scope.spawn(move || {
+        let value = channel.recv_until(Deadline.at_ns(long_deadline)) catch { assert(false); return }
+        assert_eq(value, 555)
+        let _ = received.update(|count| { return count + 1 })
+    }) catch { assert(false); return }
+
+    assert(scope.join().is_ok())
+    assert_eq(timed_out.get(), 1)
+    assert_eq(received.get(), 1)
+    assert_eq(channel.snapshot().used_bytes, 0)
+}
+
+@test("byte channel close drains queued messages before returning Closed")
+fn test_close_drains_queued_messages() {
+    let channel = ByteBoundedChannel[i64].create(64)
+    defer channel.destroy()
+
+    channel.try_send(ByteSize.b(8), 11) catch { assert(false); return }
+    channel.try_send(ByteSize.b(8), 22) catch { assert(false); return }
+    channel.try_send(ByteSize.b(8), 33) catch { assert(false); return }
+    channel.close()
+
+    assert_eq(channel.recv() catch { assert(false); return }, 11)
+    assert_eq(channel.recv() catch { assert(false); return }, 22)
+    assert_eq(channel.recv() catch { assert(false); return }, 33)
+    match channel.recv() {
+        Err(ByteChanErr.Closed) => {},
+        _ => { assert(false) },
+    }
+    let snap = channel.snapshot()
+    assert(snap.closed)
+    assert_eq(snap.used_bytes, 0)
+}
+
+@test("byte channel ready receiver publishes freed quota to FIFO waiting producers")
+fn test_ready_receiver_publishes_quota_to_fifo_producers() {
+    let channel = ByteBoundedChannel[i64].create(10)
+    defer channel.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let first_received = Mutex[i64].create(0)
+    defer first_received.destroy()
+
+    // Hold full 10-byte quota and park waiting producers in FIFO order BEFORE the receiver:
+    // wait queue order is [big(10), small(1), receiver].
+    let initial = channel.try_reserve_bytes(ByteSize.b(10)) catch { assert(false); return }
+    manager.spawn(move || {
+        let big = channel.reserve_until(ByteSize.b(10), Deadline.at_ns(deadline)) catch { assert(false); return }
+        assert_eq(big.hold_reason, HOLD_REASON_BYTE_QUOTA_FULL)
+        channel.send(move big, 200) catch { assert(false); return }
+    }) catch { assert(false); return }
+    manager.spawn(move || {
+        let small = channel.reserve_until(ByteSize.b(1), Deadline.at_ns(deadline)) catch { assert(false); return }
+        assert_eq(small.hold_reason, HOLD_REASON_BYTE_QUOTA_FULL)
+        channel.send(move small, 300) catch { assert(false); return }
+    }) catch { assert(false); return }
+    assert_eq(manager.pump(8), 2)
+    assert_eq(manager.completed(), 0)
+
+    // Park the receiver behind both waiting producers.
+    manager.spawn(move || {
+        let value = channel.recv_until(Deadline.at_ns(deadline)) catch { assert(false); return }
+        let _ = first_received.update(|_prev| { return value })
+    }) catch { assert(false); return }
+    assert_eq(manager.pump(4), 1)
+    assert_eq(manager.completed(), 0)
+
+    // Sending initial fills used_bytes=10: pump_unlock visits big(10) and small(1) while full,
+    // then transfers the node to the receiver. When the receiver resumes, its post-claim publish
+    // must wake big(10) (preserving FIFO ahead of small(1)).
+    channel.send(move initial, 100) catch { assert(false); return }
+    assert_eq(manager.pump(1), 1)
+    assert_eq(first_received.get(), 100)
+    assert_eq(manager.completed(), 1)
+
+    // big(10) was published by the receiver and now sends 200; small(1) remains parked behind it.
+    assert_eq(manager.pump(8), 1)
+    assert_eq(manager.completed(), 2)
+    assert_eq(channel.snapshot().used_bytes, 10)
+
+    // Draining big's message frees quota for small(1).
+    assert_eq(channel.recv_until(Deadline.at_ns(deadline)) catch { assert(false); return }, 200)
+    assert_eq(manager.pump(8), 1)
+    assert_eq(manager.completed(), 3)
+    assert_eq(channel.recv_until(Deadline.at_ns(deadline)) catch { assert(false); return }, 300)
+    assert(manager.join(Deadline.at_ns(deadline)))
+    let snap = channel.snapshot()
+    assert_eq(snap.used_bytes, 0)
+    assert_eq(snap.reserved_bytes, 0)
+    assert_eq(snap.live_reservations, 0)
+}
+
+@test("byte channel 32-consumer contention under tight quota preserves ownership and drops")
+fn test_32_consumers_tight_quota_stress() {
+    let channel = ByteBoundedChannel[TrackedPayload].create(16)
+    defer channel.destroy()
+    let manager = TaskMgr.isolated(4, 64)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + 10000000000
+    let scope = TaskScope.new(manager, Deadline.at_ns(deadline))
+    defer scope.destroy()
+    let dropped = Mutex[i64].create(0)
+    defer dropped.destroy()
+    let received_count = Mutex[i64].create(0)
+    defer received_count.destroy()
+    let received_sum = Mutex[i64].create(0)
+    defer received_sum.destroy()
+
+    let mut c: i64 = 0
+    while c < 32 {
+        scope.spawn(move || {
+            let mut k: i64 = 0
+            while k < 4 {
+                let Ok(move item) = channel.recv_until(Deadline.at_ns(deadline)) else {
+                    assert(false)
+                    return
+                }
+                let id = item.id
+                drop(move item)
+                let _ = received_count.update(|count| { return count + 1 })
+                let _ = received_sum.update(|sum| { return sum + id })
+                k += 1
+            }
+        }) catch { assert(false); return }
+        c += 1
+    }
+
+    let mut p: i64 = 0
+    while p < 4 {
+        let base = p * 32
+        scope.spawn(move || {
+            let mut m: i64 = 0
+            while m < 32 {
+                let ticket = channel.reserve_until(ByteSize.b(4), Deadline.at_ns(deadline)) catch {
+                    assert(false)
+                    return
+                }
+                channel.send(move ticket, TrackedPayload { id: base + m, dropped: dropped }) catch {
+                    assert(false)
+                    return
+                }
+                m += 1
+            }
+        }) catch { assert(false); return }
+        p += 1
+    }
+
+    assert(scope.join().is_ok())
+    assert_eq(received_count.get(), 128)
+    assert_eq(received_sum.get(), 8128)
+    assert_eq(dropped.get(), 128)
+    let snap = channel.snapshot()
+    assert_eq(snap.used_bytes, 0)
+    assert_eq(snap.reserved_bytes, 0)
+    assert_eq(snap.live_reservations, 0)
+    assert(snap.high_water_bytes <= 16)
+}
