@@ -7,6 +7,7 @@
 #include <llvm/ADT/StringMap.h>
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/BinaryFormat/Magic.h>
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -775,6 +776,48 @@ void run_pipeline(llvm::Module& module, llvm::PassBuilder& builder, llvm::Module
     pipeline.run(module, mam);
 }
 
+// Inlining multiple aggregate returns can leave a PHI hiding constant tags
+// and nested fields. Expose them to InstCombine and jump threading without
+// moving any memory accesses.
+struct FoldAggregatePhi : llvm::OptionalPassInfoMixin<FoldAggregatePhi> {
+    llvm::PreservedAnalyses run(llvm::Function& fn, llvm::FunctionAnalysisManager&) {
+        bool changed = false;
+        for (auto& block : fn) {
+            for (auto& phi : block.phis()) {
+                // Bound the number of new projections and leave whole-struct uses alone.
+                constexpr unsigned limit = 8;
+                if (!phi.getType()->isStructTy() || phi.getNumIncomingValues() > limit ||
+                    phi.hasNUsesOrMore(limit + 1) || !llvm::all_of(phi.users(), llvm::IsaPred<llvm::ExtractValueInst>) ||
+                    !llvm::any_of(phi.operands(), llvm::IsaPred<llvm::InsertValueInst, llvm::Constant>))
+                    continue;
+                // Only materialize extracts before ordinary single-edge branches.
+                if (!llvm::all_of(phi.operands(), [&](llvm::Use& use) {
+                    return llvm::isa<llvm::Constant>(use) ||
+                           (llvm::isa<llvm::InsertValueInst, llvm::CallInst>(use) &&
+                            llvm::isa<llvm::UncondBrInst>(phi.getIncomingBlock(use)->getTerminator()));
+                })) continue;
+                for (auto* user : llvm::make_early_inc_range(phi.users())) {
+                    auto* extract = llvm::cast<llvm::ExtractValueInst>(user);
+                    auto indices = extract->getIndices();
+                    auto* merged = llvm::PHINode::Create(extract->getType(), phi.getNumIncomingValues(),
+                                                         "", phi.getIterator());
+                    for (auto& use : phi.operands()) {
+                        auto* pred = phi.getIncomingBlock(use);
+                        auto* value = llvm::FindInsertedValue(use, indices);
+                        if (!value)
+                            value = llvm::IRBuilder<>(pred->getTerminator()).CreateExtractValue(use, indices);
+                        merged->addIncoming(value, pred);
+                    }
+                    extract->replaceAllUsesWith(merged);
+                    extract->eraseFromParent();
+                    changed = true;
+                }
+            }
+        }
+        return changed ? llvm::PreservedAnalyses::allInSet<llvm::CFGAnalyses>() : llvm::PreservedAnalyses::all();
+    }
+};
+
 void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level, uint32_t sanitizer) {
     if (sanitizer != KEEL_LLVM_BRIDGE_SANITIZER_NONE) {
         const auto attribute = sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS
@@ -786,6 +829,10 @@ void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level, u
         }
     }
     llvm::PassBuilder builder(cgu.machine.get());
+    if (level == llvm::OptimizationLevel::O3)
+        builder.registerPeepholeEPCallback([](llvm::FunctionPassManager& passes, auto) {
+            passes.addPass(FoldAggregatePhi());
+        });
     llvm::ModulePassManager pipeline;
     pipeline.addPass(level == llvm::OptimizationLevel::O0
         ? builder.buildO0DefaultPipeline(level)
