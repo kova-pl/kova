@@ -25,7 +25,8 @@ import driver_sysroot
 import host_platform
 import kova_hir_borrow
 import kova_hir_model
-import kova_hir_derive.{hir_wire_shape}
+import kova_hir_derive.{hir_wire_shape, hir_wire_declarations}
+import build_dag_json.{build_json_text}
 import kova_hir_pool.{HIR_TY_ENUM, HIR_TY_STRUCT}
 import kova_query_cache
 import kova_query_dag
@@ -511,7 +512,9 @@ fn qbuild_register_file_from_disk(db: QueryDb, path: String) -> Result[(u32, Str
     }
     let st = query_stat_file(path)
     if !st.exists { return Err("file not found: " + path) }
-    let content = copy_string(unsafe { keel_read_file(path) })
+    let raw = copy_string(unsafe { keel_read_file(path) })
+    let content = if ends_with(path, ".bmeta") { build_json_text(raw, "declarations") } else { raw }
+    if ends_with(path, ".bmeta") && content == "" { return Err("invalid metadata: " + path) }
     let fid = db.register_file(copy_string(path), content, st.mtime_ns, st.size)
     return Ok((fid, content))
 }
@@ -602,7 +605,8 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
         if q_head == 1 { entry_pkg_name = pname }
         let _ = file_pkg_map.insert(cur_path, pname)
 
-        if !str_eq(hdr.pkg_name, "") {
+        // A published header already represents the entire package.
+        if !ends_with(cur_path, ".bmeta") && !str_eq(hdr.pkg_name, "") {
             let dir_key = copy_string(scan_path_dirname(cur_path) + "\n" + pname)
             if !scanned_pkg_dirs.contains(dir_key) {
                 let _ = scanned_pkg_dirs.insert(dir_key, true)
@@ -638,7 +642,12 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
             let resolved_files = DomainVec[String].with_capacity(4)
             defer resolved_files.destroy()
             let cur_dir = scan_path_dirname(cur_path)
-            if scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files) {
+            let resolved = scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
+            if !resolved {
+                let header = scan_path_join(cur_dir, imp + ".bmeta")
+                if scan_file_exists(header) { resolved_files.push(header) }
+            }
+            if resolved || resolved_files.len() > 0 {
                 let mut rfi: i64 = 0
                 while rfi < resolved_files.len() {
                     let rcopy = copy_string(resolved_files.index_get(rfi))
@@ -1854,6 +1863,7 @@ fn qbuild_wire_input(target: String) -> Result[String, String] {
         defer names.destroy()
         if !scan_list_dir_names(dir, names) { continue }
         for name in names {
+            if name == pkg + ".bmeta" { return Ok(scan_path_join(dir, name)) }
             if !ends_with(name, ".kova") || name == "mod.kova" { continue }
             let path = scan_path_join(dir, name)
             let hdr = scan_package_imports(unsafe { keel_read_file(path) })
@@ -1888,6 +1898,7 @@ fn qbuild_wire_json(hir: TypedHir, pkg: String) -> String {
 
 fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let target = if plan.inputs.len() > 0 { plan.inputs.index_get(0) } else { "." }
+    let metadata = driver_has_option(plan, "--emit-bmeta")
     let inspect = plan.action == "wire-shape"
     let input = if inspect { qbuild_wire_input(target) catch err { return qbuild_err(err) } } else { target }
     let emit_cbpir_path = driver_option(plan, "--emit-cbpir") ?? { "" }
@@ -2031,7 +2042,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     exec_opts.worker_arenas_addr = worker_arenas_addr
     exec_opts.emit_artifacts = need_artifacts
     exec_opts.entry_pkg_id = qdb_i64(graph.entry_pkg_id)
-    exec_opts.cache_dir = if inspect { "" } else { qdb_cache_dir }
+    exec_opts.cache_dir = if inspect || metadata || ends_with(input, ".bmeta") { "" } else { qdb_cache_dir }
     exec_opts.lazy_bpir = str_eq(emit_cbpir_path, "")
     if need_objects && !whole_program_prune {
         exec_opts.has_lower_cb = true
@@ -2093,11 +2104,18 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         qbuild_write_file_bytes(emit_cbpir_path, entry_art.cbpir_bytes) catch werr { return qbuild_err(werr) }
     }
     if plan.command == "check" {
-        if inspect {
+        if inspect || metadata {
             let pid = qdb_i64(graph.entry_pkg_id)
             let he = db.pkg_hirs.index_get(pid)
             if !he.has_hir { return qbuild_err("missing package HIR for inspection") }
-            println(qbuild_wire_json(he.hir, db.pkgs.index_get(pid).pkg_name))
+            let pkg = db.pkgs.index_get(pid).pkg_name
+            let wire = qbuild_wire_json(he.hir, pkg)
+            if metadata {
+                let decls = hir_wire_declarations(he.hir, pkg)
+                let digest = blake3_hex(unsafe { keel_read_file(graph.entry_file) })
+                println("{\"declarations\":" + bmeta_quote(decls) + ",\"summary\":{\"wire\":" + wire +
+                    ",\"bmeta_layers\":{\"l3_entry_abi\":" + bmeta_quote(digest) + "}}}")
+            } else { println(wire) }
         }
         qbuild_emit_trace("check", "", rep, 0, 0)
         return 0

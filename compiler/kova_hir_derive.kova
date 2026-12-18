@@ -331,6 +331,13 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
                 let omit = (hir.attributes.get(key + "omit_none") ?? "") == "true" && hir.pool.type_row(f.type_id).kind == HIR_TY_OPT
                 if omit { buf_push_str(out, "if !self." + fname + ".is_none() {\n") }
                 if (hir.attributes.get(key + "flatten") ?? "") == "true" {
+                    let nested = hir.pool.type_row(f.type_id).def_id
+                    if nested != HIR_NONE {
+                        let child = hir.types.index_get(hir_i64(nested))
+                        if (hir.attributes.get(hir_attr_prefix(hir, child, "") + "json.unreflected") ?? "") == "true" {
+                            hir.diags.error("E0827", td.span, "cannot flatten a type with unreflected members")
+                        }
+                    }
                     flattened = true
                     buf_push_str(out, "self." + fname + ".__json_fields(mut builder)\n")
                 } else if hir.attributes.contains(prefix + "sensitive") {
@@ -1325,6 +1332,66 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena],
 
 // Keep declaration metadata independent of parser arena lifetimes. Only
 // named arguments are indexed, so quoted text cannot introduce flags.
+// Publish declaration-only input for the normal syntax and HIR passes. Never
+// serialize function bodies, private members, or sensitive default values.
+pub fn hir_wire_declarations(hir: TypedHir, pkg: String) -> String {
+    let mut text = "package " + pkg + "\n"
+    for td in hir.types {
+        if td.is_imported || !td.is_pub || (td.kind != HIR_TY_STRUCT && td.kind != HIR_TY_ENUM) { continue }
+        let variants = td.kind == HIR_TY_ENUM
+        let count = if variants { td.variant_len } else { td.field_len }
+        let mut body = ""
+        let mut hidden = false
+        for i in 0..hir_i64(count) {
+            let mut name = ""
+            let mut item = ""
+            let mut ty = HIR_NONE
+            if variants {
+                let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
+                name = hir.pool.sym_text(v.name_sym)
+                item = name
+                if v.payload_len > 0 {
+                    item = item + "("
+                    for j in 0..hir_i64(v.payload_len) {
+                        if j > 0 { item = item + ", " }
+                        item = item + hdrv_type_spelling(hir, hir.extra_u32.index_get(hir_i64(v.payload_start) + j))
+                    }
+                    item = item + ")"
+                }
+            } else {
+                let f = hir.fields.index_get(hir_i64(td.field_start) + i)
+                if !f.is_pub { hidden = true; continue }
+                name = hir.pool.sym_text(f.name_sym)
+                ty = f.type_id
+                item = "pub " + name + ": " + hdrv_type_spelling(hir, ty)
+            }
+            let prefix = hir_attr_prefix(hir, td, name)
+            let sensitive = hir.attributes.contains(prefix + "sensitive") || (ty != HIR_NONE && hdrv_type_spelling(hir, ty) == "SecretString")
+            if sensitive { body = body + "@sensitive\n" }
+            let mut opts = ""
+            for option in ["rename", "aliases", "skip", "skip_serializing", "skip_deserializing", "flatten", "omit_none", "decoder"] {
+                if let Some(raw) = hir.attributes.get(prefix + "json." + option) {
+                    if opts != "" { opts = opts + ", " }
+                    opts = opts + option + ": " + (if option == "rename" || option == "decoder" { hdrv_quote(raw) } else { raw })
+                }
+            }
+            if opts != "" { body = body + "@json(" + opts + ")\n" }
+            if let Some(raw) = hir.attributes.get(prefix + "=default") {
+                if !sensitive { item = item + " = " + (if ty == HIR_TID_STRING { hdrv_quote(raw) } else { raw }) }
+                else if ty == HIR_TID_STRING { item = item + " = " + hdrv_quote("[REDACTED]") }
+            } else if !sensitive {
+                if let Some(expr) = hir.attributes.get(prefix + "=expr") { item = item + " = " + expr }
+            }
+            body = body + item + ",\n"
+        }
+        let prefix = hir_attr_prefix(hir, td, "")
+        if hir.attributes.contains(prefix + "=json_derive") { text = text + "@derive(Json)\n" }
+        if hidden { text = text + "@json(unreflected: true)\n" }
+        text = text + (if variants { "pub enum " } else { "pub struct " }) + hir.pool.sym_text(td.name_sym) + " {\n" + body + "}\n"
+    }
+    return text
+}
+
 pub fn hir_wire_kind(hir: TypedHir, td: HirTypeDef) -> String {
     if td.kind == HIR_TY_ENUM { return "enum" }
     if (hir.attributes.get(hir_attr_prefix(hir, td, "") + "json.transparent") ?? "") == "true" { return "transparent" }
@@ -1455,6 +1522,18 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                                 for k in hir_i64(val.span.tok_start)..hir_i64(val.span.tok_end) {
                                     raw = raw + tokens.texts.index_get(k) + " "
                                 }
+                                if val.kind == AST_EXPR_BINARY && hir_i64(val.data0) == TOK_PLUS {
+                                    let left = arena.node(val.data1)
+                                    let right = arena.node(val.data2)
+                                    if left.kind == AST_EXPR_INT && right.kind == AST_EXPR_INT {
+                                        if let Some(a) = hir_parse_int_literal(arena.str_at(left.data0)) {
+                                            if let Some(b) = hir_parse_int_literal(arena.str_at(right.data0)) {
+                                                let _ = hir.attributes.insert(prefix + "=default", i64_text(a + b))
+                                                continue
+                                            }
+                                        }
+                                    }
+                                }
                                 let _ = hir.attributes.insert(prefix + "=expr", raw)
                             } else if val.kind == AST_EXPR_STR || val.kind == AST_EXPR_INT || val.kind == AST_EXPR_FLOAT {
                                 let raw = arena.str_at(val.data0)
@@ -1467,6 +1546,7 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                     // Emit each native recipe once in stable order, even across repeated annotations.
                     let dnames = hdrv_collect_derive_names(arena, ann_list)
                     if hdrv_requested(dnames, "Json") {
+                        let _ = hir.attributes.insert(hir_attr_prefix(hir, td, "") + "=json_derive", "true")
                         hdrv_emit_json(arena, decl_id, hir, ctx, td, synth)
                     }
                     if hdrv_requested(dnames, "Error") {
