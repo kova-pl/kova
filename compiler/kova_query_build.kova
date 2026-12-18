@@ -27,7 +27,9 @@ import llvm_lower_cgu
 import llvm_lower_link
 import runtime_abi
 import stage1.pir.cbpir_cgu.{
-    CBPIR_CGU_MODE_AUTO, CbpirCguOptions, cbpir_destroy_cgu_shards, cbpir_partition_cgus,
+    CBPIR_CGU_MODE_AUTO, CbpirCguOptions, cbpir_compute_whole_program_reachability,
+    cbpir_destroy_cgu_shards, cbpir_partition_cgus, cbpir_partition_cgus_filtered,
+    cbpir_shard_fn_digest,
 }
 import stage1.pir.cbpir_format.{
     CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_NONE,
@@ -37,9 +39,11 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.alloc.{Layout, SystemAllocator}
+import std.bytes.{BytesErr}
 import std.crypto.{blake3_hex}
 import std.mem.{ArenaMgr}
 import std.process.{env_get}
+import std.task.native.{WorkerScope, native_workers, work_cancel, work_next}
 import std.text.{copy_string, ends_with, starts_with}
 
 extern "C" fn keel_llvm_bridge_jit_run_objects(
@@ -153,10 +157,11 @@ fn qbuild_resolve_direct_triple(target_triple: String) -> String {
     return ""
 }
 
-fn qbuild_shard_cache_key(cfg: QbuildBackendConfig, pkg_name: String, cbpir_digest: u64,
-                          shard_id: u32, shard_count: i64, is_entry: bool) -> String {
+fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, cbpir_digest: u64,
+                              shard_id: u32, shard_count: i64, is_entry: bool,
+                              shard_fn_digest: u64, is_pruned: bool) -> String {
     return blake3_hex(
-        "kova-m22-obj-v2\n" + pkg_name + "\n" + query_u64_hex(cbpir_digest) +
+        "kova-m22-obj-v3\n" + pkg_name + "\n" + query_u64_hex(cbpir_digest) +
         "\nshard=" + i64_text(qdb_i64(shard_id)) + "/" + i64_text(shard_count) +
         "\nentry=" + (if is_entry { "1" } else { "0" }) +
         "\nopt=" + i64_text(cfg.opt_level) +
@@ -166,8 +171,14 @@ fn qbuild_shard_cache_key(cfg: QbuildBackendConfig, pkg_name: String, cbpir_dige
         "\nexp=" + (if cfg.export_only { "1" } else { "0" }) +
         "\nself=" + (if cfg.self_link { "1" } else { "0" }) +
         "\nrsym=" + (if cfg.release_symbols { "1" } else { "0" }) +
-        "\nbackend=" + qbuild_direct_tag(cfg)
+        "\nbackend=" + qbuild_direct_tag(cfg) +
+        "\npruned=" + (if is_pruned { "1\nfns=" + query_u64_hex(shard_fn_digest) } else { "0" })
     )
+}
+
+fn qbuild_shard_cache_key(cfg: QbuildBackendConfig, pkg_name: String, cbpir_digest: u64,
+                          shard_id: u32, shard_count: i64, is_entry: bool) -> String {
+    return qbuild_shard_cache_key_ext(cfg, pkg_name, cbpir_digest, shard_id, shard_count, is_entry, 0, false)
 }
 
 fn qbuild_cas_rel_obj(key: String) -> String {
@@ -282,25 +293,39 @@ fn qbuild_defined_fn_count(blob: DomainBytes) -> i64 {
     return defined
 }
 
+fn qbuild_resolve_cgu_options(cfg: QbuildBackendConfig, defined_fns: i64) -> (CbpirCguOptions, i64) {
+    let mut cgu_opts = CbpirCguOptions.defaults()
+    cgu_opts.mode = CBPIR_CGU_MODE_AUTO
+    cgu_opts.optimize = cfg.opt_level > 0
+    cgu_opts.release_nonlto = cfg.opt_level >= 2 && !cfg.self_link && !cfg.release_symbols && !cfg.shared && !cfg.export_only
+    cgu_opts.balance_bodies = cgu_opts.optimize && cgu_opts.release_nonlto
+    cgu_opts.shared_library = cfg.shared
+    let env_cgus = unsafe { keel_env_get("KEEL_CGU_COUNT") }
+    let mut eff_max_cgus: i64 = 0
+    if str_eq(env_cgus, "1") {
+        eff_max_cgus = 1
+    } else if !str_eq(env_cgus, "") && !str_eq(env_cgus, "auto") {
+        if let Some(parsed) = driver_unsigned(env_cgus) {
+            let v = builtin.lossy_to[i64](parsed)
+            if v >= 1 && v <= 64 { eff_max_cgus = v }
+        }
+    }
+    if eff_max_cgus == 0 {
+        if cfg.max_cgus > 0 {
+            eff_max_cgus = cfg.max_cgus
+        } else if cfg.opt_level == 0 && defined_fns < 128 {
+            eff_max_cgus = 1
+        }
+    }
+    return (cgu_opts, eff_max_cgus)
+}
+
 fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, cbpir_digest: u64,
                            cbpir_bytes: DomainBytes, is_entry_pkg: bool) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
     let hdr = try cbpir_validate_blob(cbpir_bytes)
     let is_entry = is_entry_pkg || hdr.entry_fn_id != CBPIR_NONE
 
-    let mut cgu_opts = CbpirCguOptions.defaults()
-    cgu_opts.mode = CBPIR_CGU_MODE_AUTO
-    cgu_opts.optimize = cfg.opt_level > 0
-    cgu_opts.shared_library = cfg.shared
-    let env_cgus = unsafe { keel_env_get("KEEL_CGU_COUNT") }
-    let eff_max_cgus = if str_eq(env_cgus, "1") {
-        1
-    } else if cfg.max_cgus > 0 {
-        cfg.max_cgus
-    } else if cfg.opt_level == 0 && qbuild_defined_fn_count(cbpir_bytes) < 128 {
-        1
-    } else {
-        0
-    }
+    let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, qbuild_defined_fn_count(cbpir_bytes))
     let shards = try cbpir_partition_cgus(cbpir_bytes, eff_max_cgus, cgu_opts)
     defer cbpir_destroy_cgu_shards(shards)
 
@@ -895,6 +920,7 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
     buf_push_str(b, "\ne_std=" + unsafe { keel_env_get("KEEL_STD_DIR") })
     buf_push_str(b, "\ne_rt=" + unsafe { keel_env_get("KEEL_RT_LIB") })
     buf_push_str(b, "\ne_cgu=" + unsafe { keel_env_get("KEEL_CGU_COUNT") })
+    buf_push_str(b, "\ne_prune=" + unsafe { keel_env_get("KOVA_PRUNE_REACHABLE") })
     buf_push_str(b, "\ne_src=" + unsafe { keel_env_get("KEEL_SOURCE_ROOT") })
     buf_push_str(b, "\ne_inst=" + unsafe { keel_env_get("KEEL_INSTALLED_ROOT") })
     return blake3_hex(buf_as_str(b))
@@ -1198,6 +1224,426 @@ fn qbuild_load_lazy_bpir(qdb_cache_dir: String, db: QueryDb, pid: u32, expected_
     return Ok(bpir)
 }
 
+// ── Whole-Program Cross-Package Reachability Pruning + Global Parallel Shard Pool ──
+
+struct QbuildPrunedPkg {
+    pid: u32,
+    pkg_name: String,
+    is_entry: bool,
+    cbpir_digest: u64,
+    blob: DomainBytes,
+    owned_blob: bool,
+}
+
+struct QbuildShardTask {
+    out_slot: i64,
+    pkg_name: String,
+    blob: DomainBytes,
+    is_entry: bool,
+    defines_vtables: bool,
+    use_shard_filter: bool,
+    fn_ids: DomainVec[u32],
+    weight: i64,
+    key: String,
+    use_cas: bool,
+}
+
+struct QbuildShardWorkerRow {
+    cfg: QbuildBackendConfig,
+    tasks: DomainVec[QbuildShardTask],
+    out_paths_addr: i64,
+    completed: i64,
+    failed_ticket: i64,
+    error: Option[Result[DomainBytes, BytesErr]],
+}
+
+fn qbuild_sort_shard_tasks_lpt(mut tasks: DomainVec[QbuildShardTask]) -> void {
+    let n = tasks.len()
+    let mut i: i64 = 1
+    while i < n {
+        let key = tasks.index_get(i)
+        let mut j = i - 1
+        while j >= 0 {
+            let cur = tasks.index_get(j)
+            let before = if key.weight != cur.weight {
+                key.weight > cur.weight
+            } else {
+                key.out_slot < cur.out_slot
+            }
+            if !before { break }
+            let _ = tasks.set(j + 1, cur)
+            j -= 1
+        }
+        let _ = tasks.set(j + 1, key)
+        i += 1
+    }
+}
+
+fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask) -> Result[String, String] {
+    let shard_fns: Option[DomainVec[u32]] = if task.use_shard_filter { Some(task.fn_ids) } else { None }
+    if task.use_cas {
+        let rel = qbuild_cas_rel_obj(task.key)
+        let full_obj = host_path_join(cfg.cache_root, rel)
+        if let Ok(cas) = build_cas_open(cfg.cache_root) {
+            defer build_cas_close(cas)
+            if cas.fs.is_file(rel) && unsafe { keel_rt_host_file_size(full_obj) } > 0 {
+                cas.fs.touch_cache_hit(rel)
+                return Ok(full_obj)
+            }
+            let scratch = unsafe { keel_make_temp_dir("kova-m22-o-") }
+            if str_eq(scratch, "") { return Err("cannot create temp dir for object") }
+            let tmp_obj = host_path_join(scratch, "cgu.o")
+            let emitted = qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, tmp_obj)
+            if let Err(emsg) = emitted {
+                unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+                return Err(emsg)
+            }
+            let obj_bytes = qbuild_read_file_bytes(tmp_obj) catch rerr {
+                unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+                return Err(rerr)
+            }
+            unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+            let _dig = build_cas_put(cas, obj_bytes) catch perr {
+                obj_bytes.drop(); return Err(perr)
+            }
+            cas.fs.publish_cache_file(rel, obj_bytes) catch perr {
+                obj_bytes.drop(); return Err("cannot publish cached object: " + perr)
+            }
+            obj_bytes.drop()
+            return Ok(full_obj)
+        }
+    }
+    let fallback_path = host_path_join(cfg.fallback_obj_dir, task.key + ".o")
+    try qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, fallback_path)
+    return Ok(fallback_path)
+}
+
+fn qbuild_run_shard_worker(arg: *mut void) -> void {
+    let scope = unsafe { ptr_load[WorkerScope](builtin.lossy_to[i64](builtin.addr(arg)), 0) }
+    let row_addr = scope.context + scope.index * sizeof[QbuildShardWorkerRow]()
+    let next = work_next()
+    let cancel = work_cancel()
+    let slot_stride = sizeof[Option[Result[DomainBytes, BytesErr]]]()
+    let mut row = unsafe { ptr_load[QbuildShardWorkerRow](row_addr, 0) }
+    while true {
+        let ticket = unsafe { next(scope.queue) }
+        if ticket < 0 { break }
+        let task = row.tasks.index_get(ticket)
+        let Some(arena) = ArenaMgr.try_unbounded() else {
+            unsafe { cancel(scope.queue) }
+            row.failed_ticket = ticket
+            break
+        }
+        let status: Result[Option[Result[DomainBytes, BytesErr]], String] = with (mem: arena) {
+            match qbuild_emit_and_publish_task(row.cfg, task) {
+                Ok(path) => Ok(Some(DomainBytes.owned_from_str(path))),
+                Err(msg) => Err(msg),
+            }
+        }
+        match status {
+            Ok(owned_path) => {
+                if owned_path.is_some() {
+                    unsafe {
+                        ptr_store[Option[Result[DomainBytes, BytesErr]]](
+                            row.out_paths_addr + task.out_slot * slot_stride, 0, owned_path)
+                    }
+                }
+                arena.destroy()
+                row.completed += 1
+            },
+            Err(emsg) => {
+                unsafe { cancel(scope.queue) }
+                row.failed_ticket = ticket
+                row.error = Some(DomainBytes.owned_from_str(emsg))
+                arena.destroy()
+                break
+            },
+        }
+    }
+    unsafe { ptr_store[QbuildShardWorkerRow](row_addr, 0, row) }
+}
+
+fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[QbuildShardTask],
+                                    mut all_paths: DomainVec[String]) -> Result[void, String] {
+    let count = tasks.len()
+    if count == 0 { return Ok(void) }
+    let workers = qbuild_worker_count(count)
+    if workers <= 1 {
+        let mut ti: i64 = 0
+        while ti < count {
+            let task = tasks.index_get(ti)
+            let shard_arena = ArenaMgr.unbounded()
+            let mut ok = false
+            let mut res_raw = ""
+            with (mem: shard_arena) {
+                match qbuild_emit_and_publish_task(cfg, task) {
+                    Ok(p) => { ok = true; res_raw = p },
+                    Err(e) => { ok = false; res_raw = e },
+                }
+            }
+            let detached = copy_string(res_raw)
+            shard_arena.destroy()
+            if !ok { return Err(detached) }
+            let _ = all_paths.set(task.out_slot, detached)
+            ti += 1
+        }
+        return Ok(void)
+    }
+
+    let total_slots = all_paths.len()
+    let slot_stride = sizeof[Option[Result[DomainBytes, BytesErr]]]()
+    let row_stride = sizeof[QbuildShardWorkerRow]()
+    let mut allocator = SystemAllocator.create()
+    let rows_lay = Layout { size: row_stride * workers, align: alignof[QbuildShardWorkerRow]() }
+    let paths_lay = Layout { size: slot_stride * total_slots, align: alignof[Option[Result[DomainBytes, BytesErr]]]() }
+    let rows_addr = allocator.alloc(rows_lay) catch { 0 }
+    defer { if rows_addr != 0 { allocator.free(rows_addr, rows_lay) } }
+    let paths_addr = if rows_addr != 0 { allocator.alloc(paths_lay) catch { 0 } } else { 0 }
+    if paths_addr != 0 {
+        let none_slot: Option[Result[DomainBytes, BytesErr]] = None
+        let mut si: i64 = 0
+        while si < total_slots {
+            unsafe { ptr_store[Option[Result[DomainBytes, BytesErr]]](paths_addr + si * slot_stride, 0, none_slot) }
+            si += 1
+        }
+    }
+    defer {
+        if paths_addr != 0 {
+            let mut si: i64 = 0
+            while si < total_slots {
+                let slot = unsafe { ptr_load[Option[Result[DomainBytes, BytesErr]]](paths_addr + si * slot_stride, 0) }
+                if let Some(entry) = slot {
+                    match entry { Ok(b) => { b.drop() }, Err(_) => {}, }
+                }
+                si += 1
+            }
+            allocator.free(paths_addr, paths_lay)
+        }
+    }
+
+    let mut dispatched = false
+    if rows_addr != 0 && paths_addr != 0 {
+        let base_row = QbuildShardWorkerRow {
+            cfg: cfg, tasks: tasks, out_paths_addr: paths_addr,
+            completed: 0, failed_ticket: -1, error: None,
+        }
+        let mut wi: i64 = 0
+        while wi < workers {
+            unsafe { ptr_store[QbuildShardWorkerRow](rows_addr + wi * row_stride, 0, base_row) }
+            wi += 1
+        }
+        let entry: extern "C" fn(*mut void) -> void = |arg: *mut void| { qbuild_run_shard_worker(arg) }
+        let run = native_workers()
+        dispatched = unsafe { run(count, workers, rows_addr, entry) }
+    }
+
+    if !dispatched {
+        let mut ti: i64 = 0
+        while ti < count {
+            let task = tasks.index_get(ti)
+            let shard_arena = ArenaMgr.unbounded()
+            let mut ok = false
+            let mut res_raw = ""
+            with (mem: shard_arena) {
+                match qbuild_emit_and_publish_task(cfg, task) {
+                    Ok(p) => { ok = true; res_raw = p },
+                    Err(e) => { ok = false; res_raw = e },
+                }
+            }
+            let detached = copy_string(res_raw)
+            shard_arena.destroy()
+            if !ok { return Err(detached) }
+            let _ = all_paths.set(task.out_slot, detached)
+            ti += 1
+        }
+        return Ok(void)
+    }
+
+    let mut completed: i64 = 0
+    let mut earliest = count
+    let mut diagnostic = ""
+    let mut wi: i64 = 0
+    while wi < workers {
+        let row = unsafe { ptr_load[QbuildShardWorkerRow](rows_addr + wi * row_stride, 0) }
+        completed += row.completed
+        if row.failed_ticket >= 0 {
+            let keep = row.failed_ticket < earliest
+            if keep {
+                earliest = row.failed_ticket
+                diagnostic = "cannot allocate CGU scratch arena"
+            }
+            if let Some(err_opt) = row.error {
+                match err_opt {
+                    Ok(copy) => {
+                        if keep { diagnostic = copy.to_str() catch { "cannot read CGU error" } }
+                        copy.drop()
+                    },
+                    Err(_) => { if keep { diagnostic = "cannot retain CGU error" } },
+                }
+            }
+        }
+        wi += 1
+    }
+    if earliest < count { return Err(diagnostic) }
+    if completed != count { return Err("incomplete parallel CGU worker batch") }
+
+    let mut ti: i64 = 0
+    while ti < count {
+        let out_slot = tasks.index_get(ti).out_slot
+        let slot = unsafe { ptr_load[Option[Result[DomainBytes, BytesErr]]](paths_addr + out_slot * slot_stride, 0) }
+        let path = if let Some(entry) = slot {
+            match entry {
+                Ok(bytes) => bytes.to_str() catch { return Err("cannot read emitted shard object path") },
+                Err(_) => { return Err("cannot retain emitted shard object path") },
+            }
+        } else { return Err("missing emitted shard object path") }
+        let _ = all_paths.set(out_slot, path)
+        ti += 1
+    }
+    return Ok(void)
+}
+
+fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: QbuildBackendConfig,
+                                 qdb_cache_dir: String, is_test_cmd: bool,
+                                 out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
+    let pkgs = DomainVec[QbuildPrunedPkg].with_capacity(graph.topo_order.len())
+    defer {
+        let mut pi: i64 = 0
+        while pi < pkgs.len() {
+            let pp = pkgs.index_get(pi)
+            if pp.owned_blob { pp.blob.drop() }
+            pi += 1
+        }
+        pkgs.destroy()
+    }
+    let blobs = DomainVec[DomainBytes].with_capacity(graph.topo_order.len())
+    defer blobs.drop()
+    let is_entries = DomainVec[bool].with_capacity(graph.topo_order.len())
+    defer is_entries.drop()
+
+    let mut i: i64 = 0
+    while i < graph.topo_order.len() {
+        let pid = graph.topo_order.index_get(i)
+        i += 1
+        if !vec_contains_u32(graph.user_pkg_ids, pid) || qbuild_is_sysroot_pkg(db, pid) { continue }
+        let rec = db.pkgs.index_get(qdb_i64(pid))
+        let ae = db.pkg_artifacts.index_get(qdb_i64(pid))
+        if !ae.has_artifact { return Err("missing CBPIR artifact for package " + rec.pkg_name) }
+        let lazy_loaded = ae.cbpir_bytes.len() == 0
+        let blob = if lazy_loaded {
+            try qbuild_load_lazy_bpir(qdb_cache_dir, db, pid, ae.cbpir_digest)
+        } else {
+            ae.cbpir_bytes
+        }
+        let hdr = cbpir_validate_blob(blob) catch verr {
+            if lazy_loaded { blob.drop() }
+            return Err(verr)
+        }
+        let is_entry = pid == graph.entry_pkg_id || hdr.entry_fn_id != CBPIR_NONE
+        pkgs.push(QbuildPrunedPkg {
+            pid: pid, pkg_name: rec.pkg_name, is_entry: is_entry,
+            cbpir_digest: ae.cbpir_digest, blob: blob, owned_blob: lazy_loaded,
+        })
+        blobs.push(blob)
+        is_entries.push(is_entry)
+    }
+
+    let t_reach0 = unsafe { keel_monotonic_now_ns() }
+    let reach = try cbpir_compute_whole_program_reachability(blobs, is_entries, is_test_cmd)
+    defer reach.destroy()
+    let reach_us = (unsafe { keel_monotonic_now_ns() } - t_reach0) / 1000
+    if unsafe { keel_env_get("KOVA_CGU_TIMINGS") } == "1" {
+        let _ = stage1_stderr(
+            "[zero-kir-prune] pkgs=" + i64_text(pkgs.len()) +
+            " live=" + i64_text(reach.live_pkg_count) +
+            " skipped=" + i64_text(reach.skipped_pkg_count) +
+            " fns=" + i64_text(reach.reachable_defined_fns) + "/" + i64_text(reach.total_defined_fns) +
+            " reach_us=" + i64_text(reach_us) + "\n"
+        )
+    }
+
+    let use_cas = !cfg.no_cache && !str_eq(cfg.cache_root, "")
+    let mut all_paths = DomainVec[String].with_capacity(pkgs.len() * 2 + 8)
+    defer all_paths.destroy()
+    let mut miss_tasks = DomainVec[QbuildShardTask].with_capacity(pkgs.len() * 2 + 8)
+    defer {
+        let mut ti: i64 = 0
+        while ti < miss_tasks.len() {
+            miss_tasks.index_get(ti).fn_ids.drop()
+            ti += 1
+        }
+        miss_tasks.destroy()
+    }
+
+    let mut cas_hits: i64 = 0
+    let mut cas_misses: i64 = 0
+    let mut pi: i64 = 0
+    while pi < pkgs.len() {
+        if !reach.pkg_live.index_get(pi) {
+            pi += 1
+            continue
+        }
+        let pkg = pkgs.index_get(pi)
+        let allowed = reach.pkg_fn_reachable.index_get(pi)
+        let total_def = reach.pkg_total_defined.index_get(pi)
+        let reach_def = reach.pkg_reachable_defined.index_get(pi)
+        let is_pruned = reach_def < total_def
+        let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, reach_def)
+        let shards = try cbpir_partition_cgus_filtered(pkg.blob, eff_max_cgus, cgu_opts, allowed)
+        let shard_count = shards.len()
+        let mut si: i64 = 0
+        while si < shard_count {
+            let sh = shards.index_get(si)
+            let fn_dig = cbpir_shard_fn_digest(sh.fn_ids, sh.defines_vtables)
+            let key = qbuild_shard_cache_key_ext(cfg, pkg.pkg_name, pkg.cbpir_digest, sh.shard_id, shard_count, pkg.is_entry, fn_dig, is_pruned)
+            let mut hit_path = ""
+            if use_cas {
+                let rel = qbuild_cas_rel_obj(key)
+                let full_obj = host_path_join(cfg.cache_root, rel)
+                if scan_file_exists(full_obj) && unsafe { keel_rt_host_file_size(full_obj) } > 0 {
+                    hit_path = full_obj
+                }
+            }
+            if !str_eq(hit_path, "") {
+                cas_hits += 1
+                all_paths.push(hit_path)
+                sh.destroy()
+            } else {
+                cas_misses += 1
+                let slot = all_paths.len()
+                all_paths.push("")
+                miss_tasks.push(QbuildShardTask {
+                    out_slot: slot,
+                    pkg_name: pkg.pkg_name,
+                    blob: pkg.blob,
+                    is_entry: pkg.is_entry,
+                    defines_vtables: sh.defines_vtables,
+                    use_shard_filter: shard_count > 1 || is_pruned,
+                    fn_ids: sh.fn_ids,
+                    weight: sh.inst_weight,
+                    key: key,
+                    use_cas: use_cas,
+                })
+            }
+            si += 1
+        }
+        shards.drop()
+        pi += 1
+    }
+
+    if miss_tasks.len() > 1 {
+        qbuild_sort_shard_tasks_lpt(mut miss_tasks)
+    }
+    try qbuild_exec_shard_tasks_parallel(cfg, miss_tasks, mut all_paths)
+
+    let mut oi: i64 = 0
+    while oi < all_paths.len() {
+        out_objects.push(all_paths.index_get(oi))
+        oi += 1
+    }
+    return Ok((cas_hits, cas_misses))
+}
+
 fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecReport,
                               cfg: QbuildBackendConfig, qdb_cache_dir: String,
                               out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
@@ -1399,13 +1845,16 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         }
     }
 
+    let whole_program_prune = need_objects && !emit_obj && !shared && !export_only &&
+        str_eq(keep_obj_path, "") && unsafe { keel_env_get("KOVA_PRUNE_REACHABLE") } != "0"
+
     let mut exec_opts = DagExecOptions.parallel(worker_cnt)
     exec_opts.worker_arenas_addr = worker_arenas_addr
     exec_opts.emit_artifacts = need_artifacts
     exec_opts.entry_pkg_id = qdb_i64(graph.entry_pkg_id)
     exec_opts.cache_dir = qdb_cache_dir
     exec_opts.lazy_bpir = str_eq(emit_cbpir_path, "")
-    if need_objects {
+    if need_objects && !whole_program_prune {
         exec_opts.has_lower_cb = true
         exec_opts.lower_cb = qbuild_lower_pkg_cb
         exec_opts.lower_ctx = cfg_addr
@@ -1439,7 +1888,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     }
 
     let objects = DomainVec[String].with_capacity(graph.user_pkg_ids.len() + 2); defer objects.destroy()
-    let (extra_hits, extra_misses) = qbuild_collect_pkg_objects(db, graph, rep, cfg, qdb_cache_dir, objects) catch cerr { return qbuild_err(cerr) }
+    let (extra_hits, extra_misses) = if whole_program_prune {
+        qbuild_collect_pruned_objects(db, graph, cfg, qdb_cache_dir, is_test_cmd, objects) catch cerr { return qbuild_err(cerr) }
+    } else {
+        qbuild_collect_pkg_objects(db, graph, rep, cfg, qdb_cache_dir, objects) catch cerr { return qbuild_err(cerr) }
+    }
     let total_hits = rep.cas_hits + extra_hits
     let total_misses = rep.cas_misses + extra_misses
     if objects.len() == 0 { return qbuild_err("no object files produced by zero-KIR build") }
