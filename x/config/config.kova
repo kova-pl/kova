@@ -10,165 +10,7 @@ import std.json
 import std.meta
 import std.text.{parse_i64, replace_all, to_upper}
 import std.time.{Duration}
-
-pub struct SecretString {
-    value: String,
-}
-
-impl SecretString {
-    @pure
-    @no_alloc
-    pub fn create(value: String) -> SecretString {
-        return SecretString { value: value }
-    }
-
-    @pure
-    @no_alloc
-    pub fn display_redacted(self) -> String {
-        return "[REDACTED]"
-    }
-
-    @pure
-    @no_alloc
-    pub fn expose(self) -> String {
-        return self.value
-    }
-}
-
-pub enum ConfigValue {
-    Text(String),
-    Int(i64),
-    Bool(bool),
-    Null,
-    Secret(SecretString),
-    Json(String),
-}
-
-pub enum ConfigSource {
-    Default,
-    File,
-    Env,
-    Cli,
-}
-
-pub struct ConfigEntry {
-    pub value: ConfigValue,
-    pub source: ConfigSource,
-}
-
-// Layers are immutable snapshots. Length-prefixed rows keep keys and values
-// in one contiguous string and preserve the value semantics of set().
-pub struct ConfigLayer {
-    rows: String,
-}
-
-struct ConfigRow {
-    start: i64,
-    key: i64,
-    value: i64,
-    end: i64,
-    tag: i64,
-}
-
-@pure
-@no_alloc
-fn config_decimal(text: String, start: i64, end: i64) -> i64 {
-    let negative = start < end && text[start] == 45
-    let mut i = if negative { start + 1 } else { start }
-    let mut value = 0
-    while i < end {
-        value = value * 10 - (builtin.to[i64](text[i]) - 48)
-        i += 1
-    }
-    return if negative { value } else { -value }
-}
-
-@pure
-@no_alloc
-fn config_row(rows: String, start: i64) -> ConfigRow {
-    let mut split = start + 1
-    while rows[split] != 58 { split += 1 }
-    let mut key = split + 1
-    while rows[key] != 58 { key += 1 }
-    let key_len = config_decimal(rows, start + 1, split)
-    let value_len = config_decimal(rows, split + 1, key)
-    key += 1
-    return ConfigRow { start: start, key: key, value: key + key_len,
-        end: key + key_len + value_len, tag: builtin.to[i64](rows[start]) }
-}
-
-@pure
-@no_alloc
-fn config_row_matches(rows: String, row: ConfigRow, key: String) -> bool {
-    if row.value - row.key != key.len() { return false }
-    let mut i = 0
-    while i < key.len() {
-        if rows[row.key + i] != key[i] { return false }
-        i += 1
-    }
-    return true
-}
-
-impl ConfigLayer {
-    @pure
-    @no_alloc
-    pub fn create() -> ConfigLayer {
-        return ConfigLayer { rows: "" }
-    }
-
-    @pure
-    pub fn set(self, key: String, value: ConfigValue) -> ConfigLayer {
-        let (tag, text) = match value {
-            .Text(text) => ("s", text),
-            .Int(number) => ("i", f"{number}"),
-            .Bool(flag) => ("b", if flag { "1" } else { "0" }),
-            .Null => ("n", ""),
-            .Secret(secret) => ("x", secret.expose()),
-            .Json(raw) => ("j", raw),
-        }
-        let entry = f"{tag}{key.len()}:{text.len()}:" + key + text
-        if let Some(row) = self.find(key) {
-            return ConfigLayer { rows: self.rows[0..row.start] + entry + self.rows[row.end..self.rows.len()] }
-        }
-        return ConfigLayer { rows: self.rows + entry }
-    }
-
-    @pure
-    pub fn set_json(self, key: String, value: JsonVal) -> ConfigLayer {
-        let typed = match value {
-            JsonVal.Str(text) => ConfigValue.Text(text),
-            JsonVal.Int(number) => ConfigValue.Int(number),
-            JsonVal.Bool(flag) => ConfigValue.Bool(flag),
-            JsonVal.Null => ConfigValue.Null,
-        }
-        return self.set(key, typed)
-    }
-
-    @pure
-    @no_alloc
-    fn find(self, key: String) -> Option[ConfigRow] {
-        let mut i = 0
-        while i < self.rows.len() {
-            let row = config_row(self.rows, i)
-            if config_row_matches(self.rows, row, key) { return Some(row) }
-            i = row.end
-        }
-        return None
-    }
-
-    @pure
-    fn lookup(self, key: String) -> Option[ConfigValue] {
-        let Some(row) = self.find(key) else { return None }
-        return Some(match row.tag {
-            105 => ConfigValue.Int(config_decimal(self.rows, row.value, row.end)),
-            98 => ConfigValue.Bool(self.rows[row.value] == 49),
-            110 => ConfigValue.Null,
-            120 => ConfigValue.Secret(SecretString.create(self.rows[row.value..row.end])),
-            106 => ConfigValue.Json(self.rows[row.value..row.end]),
-            _ => ConfigValue.Text(self.rows[row.value..row.end]),
-        })
-    }
-}
+import x.config_core.{ConfigEntry, ConfigLayer, ConfigSource, ConfigValue, SecretString}
 
 pub struct Config {
     defaults: ConfigLayer,
@@ -611,6 +453,11 @@ fn config_decode_value[T](value: ConfigValue) -> Result[T, void] {
     }
 }
 
+fn config_render_duration(value: Duration) -> String {
+    let ns = value.as_ns()
+    return config_quote(f"{ns}ns")
+}
+
 fn config_render[T](value: T) -> String {
     comptime if meta.config_kind[T]() == 1 {
         return config_quote(value)
@@ -625,8 +472,7 @@ fn config_render[T](value: T) -> String {
     } else if meta.config_kind[T]() == 6 {
         return "\"[REDACTED]\""
     } else if meta.config_kind[T]() == 8 {
-        let ns = value.as_ns()
-        return config_quote(f"{ns}ns")
+        return config_render_duration(value)
     } else {
         comptime if meta.config_can_encode[T]() == 1 {
             return meta.config_encode[T](value)
