@@ -5,8 +5,9 @@ package stage1.direct_aarch64.arm64_abi
 import stage1.direct_aarch64.arm64_ir.{CbpirCursor, DirectError, a64_i64_u32, a64_u32_i64, align_up, enum_tag_size}
 import stage1.direct_aarch64.arm64_isa.{CodeBuf, FP, FReg, Reg, SP, X14}
 import stage1.pir.cbpir_format.{
+    CBPIR_FN_COMPACT_RESULT, CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY,
     CBPIR_NONE, CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION,
-    CBPIR_TY_OPT, CBPIR_TY_RES, CBPIR_TY_STRUCT, CBPIR_TYF_PACKED,
+    CBPIR_TY_OPT, CBPIR_TY_RES, CBPIR_TY_STRUCT, CBPIR_TYF_PACKED, CbpirFuncDecl,
 }
 import stage1.storage.vec.{DomainVec}
 
@@ -96,6 +97,25 @@ fn homogeneous(fields: DomainVec[AbiLeaf], off: i64, size: i64) -> bool {
         if !f.fp || f.size != width || f.off != off + i * width { return false }
     }
     return true
+}
+
+pub fn is_large_kova_agg(cur: CbpirCursor, tid: u32) -> Result[bool, DirectError] {
+    if tid == CBPIR_NONE { return Ok(false) }
+    let l = try cur.type_layout(tid)
+    if l.is_void || l.is_scalar { return Ok(false) }
+    return Ok(l.size > 64)
+}
+
+// Matches PirLowerer::predeclare_functions large_abi_candidates_ predicate.
+// Note: pir_coro_split clears CBPIR_FN_MAY_SUSPEND on defined pods while leaving it
+// set on imported decls, so eligibility must not gate on CBPIR_FN_MAY_SUSPEND.
+pub fn fn_uses_large_agg_abi(cur: CbpirCursor, fd: CbpirFuncDecl) -> Result[bool, DirectError] {
+    if (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_SL_ENTRY | CBPIR_FN_COMPACT_RESULT)) != 0 {
+        return Ok(false)
+    }
+    let lname = try cur.sym_str(fd.name_sym)
+    if lname == "main" || lname == "keel_vthread_entry" { return Ok(false) }
+    return Ok(true)
 }
 
 pub fn indirect_c_struct(cur: CbpirCursor, tid: u32) -> Result[bool, DirectError] {

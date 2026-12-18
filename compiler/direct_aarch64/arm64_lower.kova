@@ -4,7 +4,9 @@
 
 package stage1.direct_aarch64.arm64_lower
 
-import stage1.direct_aarch64.arm64_abi.{AbiLeaf, abi_stack, abi_transfer, abi_value, adjust_sp}
+import stage1.direct_aarch64.arm64_abi.{
+    AbiLeaf, abi_stack, abi_transfer, abi_value, adjust_sp, fn_uses_large_agg_abi, is_large_kova_agg,
+}
 import stage1.direct_aarch64.arm64_ir.{
     CbpirCursor, DirectError, DirectTarget, a64_i64_u32, a64_u32_i64,
 }
@@ -250,6 +252,20 @@ fn emit_vtable_thunk(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32]
         return Err(DirectError.Fallback("vtable thunk dps_sret/compact_result"))
     }
     let target_sym = fn_sym_ids.index_get(fi)
+    let large_abi = try fn_uses_large_agg_abi(cur, fd)
+    if !large_abi {
+        // Thunk is always in LLVM large_abi_candidates_; p0 is already ptr %self in the thunk
+        // (and unboxed to match target below), so only >64B returns or >64B params[1..] differ.
+        if try is_large_kova_agg(cur, fd.ret_type) {
+            return Err(DirectError.Fallback("vtable thunk non-large-abi >64B return"))
+        }
+        for pi in 1..a64_u32_i64(fd.params_len) {
+            let pm = try cur.field_row(a64_u32_i64(fd.params_start) + pi)
+            if (pm.flags & CBPIR_FIELDF_SCOPED_MUT) == 0 && (try is_large_kova_agg(cur, pm.type_id)) {
+                return Err(DirectError.Fallback("vtable thunk non-large-abi >64B param"))
+            }
+        }
+    }
     let borrowed = (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
     if fd.params_len == 0 || borrowed { return Ok(target_sym) }
     let p0 = try cur.field_row(a64_u32_i64(fd.params_start))
@@ -265,11 +281,17 @@ fn emit_vtable_thunk(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32]
     let self_ptr = ra.alloc_slot(8, 8)
     let pl = try cur.type_layout(p0.type_id)
     let recv = ra.alloc_slot(pl.size, pl.align)
+    let large_p0 = large_abi && (try is_large_kova_agg(cur, p0.type_id))
+    let recv_ptr = if large_p0 { ra.alloc_slot(8, 8) } else { builtin.truncate[i32](0) }
     try abi_value(cur, input, CBPIR_NONE, self_ptr, false, false)
-    try abi_value(cur, output, p0.type_id, recv, false, false)
+    if large_p0 {
+        try abi_value(cur, output, CBPIR_NONE, recv_ptr, false, false)
+    } else {
+        try abi_value(cur, output, p0.type_id, recv, false, false)
+    }
     for pi in 1..a64_u32_i64(fd.params_len) {
         let pm = try cur.field_row(a64_u32_i64(fd.params_start) + pi)
-        let addr = (pm.flags & CBPIR_FIELDF_SCOPED_MUT) != 0
+        let addr = (pm.flags & CBPIR_FIELDF_SCOPED_MUT) != 0 || (large_abi && (try is_large_kova_agg(cur, pm.type_id)))
         let tid = if addr { CBPIR_NONE } else { pm.type_id }
         let l = try cur.type_layout(tid)
         let s = if addr { ra.alloc_slot(8, 8) } else { ra.alloc_slot(l.size, l.align) }
@@ -285,6 +307,10 @@ fn emit_vtable_thunk(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32]
     code.ldr_uoff(X17, SP, builtin.to[i64](self_ptr), 8, false)
     code.compute_addr(X16, SP, builtin.to[i64](recv))
     ra.emit_memcpy_regs(code, X16, X17, pl.size)
+    if large_p0 {
+        code.compute_addr(X16, SP, builtin.to[i64](recv))
+        code.str_uoff(X16, SP, builtin.to[i64](recv_ptr), 8)
+    }
     let bias = abi_stack(output, mac)
     adjust_sp(code, bias, true)
     abi_transfer(code, output, mac, false, bias)
@@ -402,24 +428,41 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     defer results.drop()
     let params = DomainVec[AbiLeaf].new()
     defer params.drop()
+    let large_abi = try fn_uses_large_agg_abi(cur, fd)
+    let large_sret = large_abi && (try is_large_kova_agg(cur, fd.ret_type))
     if !ret_l.is_void {
         let rs = fctx.ra.alloc_slot(ret_l.size, ret_l.align)
         fctx.ret_slot = Some(rs)
-        try abi_value(cur, results, fd.ret_type, rs, false, true)
+        if !large_sret { try abi_value(cur, results, fd.ret_type, rs, false, true) }
     }
-    let indirect = abi_stack(results, is_macos) != 0
+    let indirect = large_sret || abi_stack(results, is_macos) != 0
     let mut sret_ptr: i32 = 0
     if indirect {
         sret_ptr = fctx.ra.alloc_slot(8, 8)
         fctx.code.str_uoff(X8, SP, builtin.to[i64](sret_ptr), 8)
     }
+    let large_param_ptrs = DomainVec[i32].new()
+    defer large_param_ptrs.drop()
+    let large_param_dsts = DomainVec[i32].new()
+    defer large_param_dsts.drop()
+    let large_param_sizes = DomainVec[i64].new()
+    defer large_param_sizes.drop()
     let borrowed = (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
     for pi in 0..a64_u32_i64(fd.params_len) {
         let pm = try cur.field_row(a64_u32_i64(fd.params_start) + pi)
         let addr = (pi == 0 && borrowed) || (pm.flags & CBPIR_FIELDF_SCOPED_MUT) != 0
         let pl = try cur.type_layout(pm.type_id)
+        let large_param = !addr && large_abi && (try is_large_kova_agg(cur, pm.type_id))
         let slot = if addr { fctx.ra.alloc_slot(8, 8) } else { fctx.ra.alloc_slot(pl.size, pl.align) }
-        try abi_value(cur, params, if addr { CBPIR_NONE } else { pm.type_id }, slot, false, false)
+        if large_param {
+            let ptr_slot = fctx.ra.alloc_slot(8, 8)
+            try abi_value(cur, params, CBPIR_NONE, ptr_slot, false, false)
+            large_param_ptrs.push(ptr_slot)
+            large_param_dsts.push(slot)
+            large_param_sizes.push(pl.size)
+        } else {
+            try abi_value(cur, params, if addr { CBPIR_NONE } else { pm.type_id }, slot, false, false)
+        }
         fctx.param_slots.push(slot)
         fctx.param_types.push(pm.type_id)
         if pm.name_sym != CBPIR_NONE {
@@ -430,6 +473,11 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         }
     }
     abi_transfer(fctx.code, params, is_macos, true, 0)
+    for li in 0..large_param_ptrs.len() {
+        fctx.code.ldr_uoff(X17, SP, builtin.to[i64](large_param_ptrs.index_get(li)), 8, false)
+        fctx.code.compute_addr(X16, SP, builtin.to[i64](large_param_dsts.index_get(li)))
+        fctx.ra.emit_memcpy_regs(fctx.code, X16, X17, large_param_sizes.index_get(li))
+    }
 
     let blocks_len = a64_u32_i64(pod.blocks_len)
     if blocks_len == 0 {

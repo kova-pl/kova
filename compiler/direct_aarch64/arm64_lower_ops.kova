@@ -2,7 +2,9 @@
 
 package stage1.direct_aarch64.arm64_lower_ops
 
-import stage1.direct_aarch64.arm64_abi.{AbiLeaf, abi_stack, abi_transfer, abi_value, adjust_sp, indirect_c_struct}
+import stage1.direct_aarch64.arm64_abi.{
+    AbiLeaf, abi_stack, abi_transfer, abi_value, adjust_sp, indirect_c_struct, is_large_kova_agg,
+}
 import stage1.direct_aarch64.arm64_ir.{
     CbpirCursor, DirectError, TaggedArg, Arm64TypeLayout, align_up, a64_i64_u32, a64_u32_i64,
 }
@@ -540,7 +542,7 @@ pub fn emit_cast_expr(cur: CbpirCursor, mut fctx: FnLowerCtx,
 // Marshal evaluated arguments into AAPCS64 registers (`x0..x7` / `v0..v7`), invoke callee
 // via `bl_sym` or `blr_reg`, and capture the result from registers or the X8 destination.
 pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
-                             args: DomainVec[EvalVal], is_extern_c: bool,
+                             args: DomainVec[EvalVal], is_extern_c: bool, large_abi: bool,
                              callee_sym: Option[u32], indirect_op: Option[Operand],
                              ret_tid: u32) -> Result[EvalVal, DirectError] {
     let params = DomainVec[AbiLeaf].new()
@@ -550,8 +552,9 @@ pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUn
     let rl = try cur.type_layout(ret_tid)
     let rs = if rl.is_void { builtin.truncate[i32](0) } else { fctx.ra.alloc_slot(align_up(rl.size, 8), rl.align) }
     let c_sret = is_extern_c && (try indirect_c_struct(cur, ret_tid))
-    if !c_sret { try abi_value(cur, results, ret_tid, rs, is_extern_c, true) }
-    let indirect = c_sret || abi_stack(results, fctx.is_macos) != 0
+    let k_sret = !is_extern_c && large_abi && (try is_large_kova_agg(cur, ret_tid))
+    if !c_sret && !k_sret { try abi_value(cur, results, ret_tid, rs, is_extern_c, true) }
+    let indirect = c_sret || k_sret || abi_stack(results, fctx.is_macos) != 0
     let mut target: i32 = 0
     if let Some(iop) = indirect_op {
         target = fctx.ra.alloc_slot(8, 8)
@@ -580,11 +583,19 @@ pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUn
                 },
             }
         }
-        if is_extern_c && (try indirect_c_struct(cur, av.type_id)) {
+        let c_ind = is_extern_c && (try indirect_c_struct(cur, av.type_id))
+        let k_ind = !is_extern_c && large_abi && (try is_large_kova_agg(cur, av.type_id))
+        if c_ind || k_ind {
+            let mut src_slot = slot
+            if k_ind {
+                let arg_copy = fctx.ra.alloc_slot(l.size, l.align)
+                fctx.ra.emit_memcpy_sp(fctx.code, arg_copy, slot, l.size)
+                src_slot = arg_copy
+            }
             let ptr = fctx.ra.alloc_slot(8, 8)
-            fctx.code.compute_addr(X16, SP, builtin.to[i64](slot))
+            fctx.code.compute_addr(X16, SP, builtin.to[i64](src_slot))
             fctx.code.str_uoff(X16, SP, builtin.to[i64](ptr), 8)
-            try abi_value(cur, params, CBPIR_NONE, ptr, true, false)
+            try abi_value(cur, params, CBPIR_NONE, ptr, is_extern_c, false)
         } else { try abi_value(cur, params, av.type_id, slot, is_extern_c, false) }
     }
     fctx.spill_ssa_temps()
@@ -843,7 +854,7 @@ pub fn emit_suspend_call(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit, 
         "keel_wasm_require_chunk"
     }
     let out_tid = if op == CBPIR_OP_SUSPEND_YIELD || op == CBPIR_OP_SUSPEND_CHUNK { CBPIR_NONE } else { ret_tid }
-    return emit_aapcs64_call_seq(cur, fctx, unit, call_args, true, Some(unit.intern_sym(sym)), None, out_tid)
+    return emit_aapcs64_call_seq(cur, fctx, unit, call_args, true, false, Some(unit.intern_sym(sym)), None, out_tid)
 }
 
 pub fn update_kind_to_binop(upd: u32) -> u16 {

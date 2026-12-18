@@ -768,8 +768,10 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         }
 
         funcs_[i] = fn;
+        // Note: pir_coro_split clears CBPIR_FN_MAY_SUSPEND on defined pods while
+        // leaving it set on imported decls, so large-agg ABI eligibility must not
+        // gate on CBPIR_FN_MAY_SUSPEND (stackless entries are excluded via is_sl_entry).
         if (!is_extern && !is_sl_entry && !compact_res &&
-            (f.flags & CBPIR_FN_MAY_SUSPEND) == 0u &&
             logical_name != "main" && logical_name != "keel_vthread_entry") {
             large_abi_candidates_.insert(fn);
         }
