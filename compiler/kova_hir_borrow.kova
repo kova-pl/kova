@@ -333,10 +333,14 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
     if e.kind == HIR_EXPR_CLOSURE {
         let cid = e.data0
         let ci = hir.closures.index_get(hir_i64(cid))
+        // The lifted body owns its captures independently of the caller.
+        // Walk its deferred moves too, so PIR clears the local drop flags.
+        let mut inner = BorrowState.new(hir, hir.bodies.index_get(hir_i64(bs.body_id)))
         let mut i: i64 = 0
         while i < hir_i64(ci.capture_len) {
             let cap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
             let cap_loc = hir.locals.index_get(hir_i64(cap.local_id))
+            inner.set_own(cap.local_id, OWN_ALIVE)
             // TLS address captured in a `Send` closure escapes thread!
             if cap_loc.is_tls_ref && ci.is_send {
                 hir.diags.error("E0981", e.span,
@@ -351,6 +355,8 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
             }
             i += 1
         }
+        inner = borrow_check_expr(hir, inner, e.data1, true)
+        inner.destroy()
         return bs
     }
 
