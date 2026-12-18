@@ -42,6 +42,12 @@ static uint8_t wasm_ready[WASM_WAKER_CAP];
 static unsigned wasm_ready_head;
 static unsigned wasm_ready_count;
 
+#if defined(__wasm__)
+static KEEL_WASM_TLS keel_cleanup_node_t* wasm_step_host_cleanup;
+static KEEL_WASM_TLS keel_async_frame_hdr_t* wasm_step_host_frame;
+static KEEL_WASM_TLS bool wasm_step_has_host_state;
+#endif
+
 static unsigned wasm_find_waker_slot(void) {
     for (unsigned i = 0; i < wasm_waker_capacity; ++i) {
         unsigned index = (wasm_next_waker + i) & (wasm_waker_capacity - 1);
@@ -117,13 +123,19 @@ KEEL_WASM_ABI uint32_t keel_wasm_step(void) {
 
 #if defined(__wasm__)
         keel_cleanup_node_t* host_cleanup = keel_wasm_cleanup_chain;
-        keel_wasm_cleanup_chain = waker.cleanup;
         keel_async_frame_hdr_t* host_frame = keel_wasm_swap_frame_head(waker.frame_head);
+        wasm_step_host_cleanup = host_cleanup;
+        wasm_step_host_frame = host_frame;
+        wasm_step_has_host_state = true;
+        keel_wasm_cleanup_chain = waker.cleanup;
 #endif
         waker.resume(waker.frame);
 #if defined(__wasm__)
         keel_wasm_swap_frame_head(host_frame);
         keel_wasm_cleanup_chain = host_cleanup;
+        wasm_step_host_frame = NULL;
+        wasm_step_host_cleanup = NULL;
+        wasm_step_has_host_state = false;
 #endif
     }
     keel_wasm_stepping = false;
@@ -132,5 +144,22 @@ KEEL_WASM_ABI uint32_t keel_wasm_step(void) {
 
 
 #if defined(__wasm__)
+bool keel_wasm_recover_step(void) {
+    const bool had_host_state = wasm_step_has_host_state;
+    if (had_host_state) {
+        keel_wasm_swap_frame_head(wasm_step_host_frame);
+        keel_wasm_cleanup_chain = wasm_step_host_cleanup;
+        wasm_step_host_frame = NULL;
+        wasm_step_host_cleanup = NULL;
+        wasm_step_has_host_state = false;
+    } else if (keel_wasm_stepping) {
+        keel_wasm_swap_frame_head(NULL);
+        keel_wasm_cleanup_chain = NULL;
+    }
+    keel_wasm_canceling = false;
+    keel_wasm_stepping = false;
+    return had_host_state;
+}
+
 KEEL_WASM_ABI uint32_t keel_wasm_ready_count(void) { return wasm_ready_count; }
 #endif
