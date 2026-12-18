@@ -261,3 +261,19 @@ void keel_alloc_track_domain_transfer(const void* resource, uint32_t category) {
     (void)resource;
     (void)category;
 }
+
+#if defined(_MSC_VER) && defined(_M_X64)
+/* MSVC resolves references in unused PAL functions before /OPT:REF.
+ * The seed never runs the test allocator or legacy drain. Keep these aliases
+ * confined to bootstrap links and let real runtime definitions take priority. */
+__declspec(noreturn) void kova_seed_unavailable_callback(void) { abort(); }
+#pragma comment(linker, "/alternatename:kova_core_test_alloc=kova_seed_unavailable_callback")
+#pragma comment(linker, "/alternatename:kova_core_test_resize=kova_seed_unavailable_callback")
+#pragma comment(linker, "/alternatename:kova_core_test_realloc=kova_seed_unavailable_callback")
+#pragma comment(linker, "/alternatename:kova_core_test_free=kova_seed_unavailable_callback")
+#pragma comment(linker, "/alternatename:kova_legacy_drain_ready=kova_seed_unavailable_callback")
+#pragma comment(linker, "/alternatename:kova_legacy_drain_deadline_add=kova_seed_unavailable_callback")
+#pragma comment(linker, "/alternatename:kova_legacy_drain_deadline_remove=kova_seed_unavailable_callback")
+#pragma comment(linker, "/alternatename:kova_legacy_drain_run=kova_seed_unavailable_callback")
+#pragma comment(linker, "/alternatename:kova_legacy_task_mgr_stats=kova_seed_unavailable_callback")
+#endif

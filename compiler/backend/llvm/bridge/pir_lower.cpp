@@ -2150,6 +2150,14 @@ bool PirLowerer::run(std::string& err) {
     if (!lower_all_pods(err)) return false;
     if (!emit_entry_wrapper(err)) return false;
     if (!rewrite_large_aggregates(err)) return false;
+    if (config_.is_windows) {
+        // Multiple runtime roots can include the same package. COFF weak
+        // externals alone give each copy a different fallback symbol.
+        for (auto& object : mod_.global_objects()) {
+            if (object.hasWeakODRLinkage() && !object.isDeclaration() && !object.hasComdat())
+                object.setComdat(mod_.getOrInsertComdat(object.getName()));
+        }
+    }
     dwarf_.finalize();
     return true;
 }

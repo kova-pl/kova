@@ -1321,6 +1321,10 @@ else()
             core ${KEEL_LLVM_TARGETS} support target targetparser mc object bitwriter
             lto demangle option debuginfodwarf binaryformat remarks passes symbolize
         )
+        # Linking lldCOFF by archive path bypasses its imported target dependencies.
+        if(WIN32)
+            list(APPEND _keel_llvm_components libdriver windowsdriver windowsmanifest)
+        endif()
         if("LLVMDTLTO" IN_LIST LLVM_AVAILABLE_LIBS OR "dtlto" IN_LIST LLVM_AVAILABLE_LIBS)
             list(APPEND _keel_llvm_components dtlto)
         endif()
@@ -2374,6 +2378,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             --self-link ${_keel_seed_context_option}
             "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
         LINK_INPUTS ${_keel_seed_context_lib} ${_keel_seed_fs_cache_inputs}
+            "$<$<PLATFORM_ID:Windows>:${_keel_seed_sched_inputs}>"
         DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_bootstrap_link_rsp}" ${_keel_stage1_dll}
                 ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib})
 else()
