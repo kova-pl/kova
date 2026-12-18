@@ -243,6 +243,17 @@ fn alloc_memory_core() -> (i64, i64) {
     return (base, address)
 }
 
+fn find_span_field(fields: []SpanField, key: String) -> Option[String] {
+    let mut i = 0
+    while i < fields.len() {
+        if fields[i].key == key {
+            return Some(fields[i].value + "")
+        }
+        i += 1
+    }
+    return None
+}
+
 fn core_ptr_from_addr(addr: i64) -> *mut MemorySpanCore {
     return unsafe { ptr.from_addr[*mut MemorySpanCore](builtin.lossy_to[usize](addr)) }
 }
@@ -298,105 +309,95 @@ impl MemorySpanCollector {
         return unsafe { (*storage).events.len() }
     }
 
-    fn record_slot_at(self, index: i64) -> Option[LockSlot[SpanRecord]] {
+    fn read_record_at[R](self, index: i64, reader: fn(SpanRecord) -> R) -> Option[R] {
         let storage = core_ptr_from_addr(self.address)
         let gate = unsafe { (*storage).gate }
         gate.lock()
         defer gate.unlock()
         if index < 0 || index >= unsafe { (*storage).records.len() } { return None }
-        return Some(unsafe { (*storage).records.index_get(index) })
+        let slot = unsafe { (*storage).records.index_get(index) }
+        return Some(slot.read[R](reader))
     }
 
-    fn event_slot_at(self, index: i64) -> Option[LockSlot[SpanEvent]] {
+    fn read_record_option_at[R](self, index: i64, reader: fn(SpanRecord) -> Option[R]) -> Option[R] {
+        let storage = core_ptr_from_addr(self.address)
+        let gate = unsafe { (*storage).gate }
+        gate.lock()
+        defer gate.unlock()
+        if index < 0 || index >= unsafe { (*storage).records.len() } { return None }
+        let slot = unsafe { (*storage).records.index_get(index) }
+        return slot.read[Option[R]](reader)
+    }
+
+    fn read_event_at[R](self, index: i64, reader: fn(SpanEvent) -> R) -> Option[R] {
         let storage = core_ptr_from_addr(self.address)
         let gate = unsafe { (*storage).gate }
         gate.lock()
         defer gate.unlock()
         if index < 0 || index >= unsafe { (*storage).events.len() } { return None }
-        return Some(unsafe { (*storage).events.index_get(index) })
+        let slot = unsafe { (*storage).events.index_get(index) }
+        return Some(slot.read[R](reader))
+    }
+
+    fn read_event_option_at[R](self, index: i64, reader: fn(SpanEvent) -> Option[R]) -> Option[R] {
+        let storage = core_ptr_from_addr(self.address)
+        let gate = unsafe { (*storage).gate }
+        gate.lock()
+        defer gate.unlock()
+        if index < 0 || index >= unsafe { (*storage).events.len() } { return None }
+        let slot = unsafe { (*storage).events.index_get(index) }
+        return slot.read[Option[R]](reader)
     }
 
     pub fn span_json_at(self, index: i64) -> Option[String] {
-        let Some(slot) = self.record_slot_at(index) else { return None }
-        return Some(slot.read(|record: SpanRecord| record.to_json()))
+        return self.read_record_at[String](index, |record: SpanRecord| record.to_json())
     }
 
     pub fn event_json_at(self, index: i64) -> Option[String] {
-        let Some(slot) = self.event_slot_at(index) else { return None }
-        return Some(slot.read(|event: SpanEvent| event.to_json()))
+        return self.read_event_at[String](index, |event: SpanEvent| event.to_json())
     }
 
     pub fn span_name_at(self, index: i64) -> Option[String] {
-        let Some(slot) = self.record_slot_at(index) else { return None }
-        return Some(slot.read(|record: SpanRecord| record.name + ""))
+        return self.read_record_at[String](index, |record: SpanRecord| record.name + "")
     }
 
     pub fn span_trace_id_at(self, index: i64) -> Option[String] {
-        let Some(slot) = self.record_slot_at(index) else { return None }
-        return Some(slot.read(|record: SpanRecord| record.trace_id + ""))
+        return self.read_record_at[String](index, |record: SpanRecord| record.trace_id + "")
     }
 
     pub fn span_id_at(self, index: i64) -> Option[String] {
-        let Some(slot) = self.record_slot_at(index) else { return None }
-        return Some(slot.read(|record: SpanRecord| record.span_id + ""))
+        return self.read_record_at[String](index, |record: SpanRecord| record.span_id + "")
     }
 
     pub fn span_parent_id_at(self, index: i64) -> Option[String] {
-        let Some(slot) = self.record_slot_at(index) else { return None }
-        return Some(slot.read(|record: SpanRecord| record.parent_span_id + ""))
+        return self.read_record_at[String](index, |record: SpanRecord| record.parent_span_id + "")
     }
 
     pub fn span_duration_ns_at(self, index: i64) -> Option[i64] {
-        let Some(slot) = self.record_slot_at(index) else { return None }
-        return Some(slot.read(|record: SpanRecord| record.duration_ns))
+        return self.read_record_at[i64](index, |record: SpanRecord| record.duration_ns)
     }
 
     pub fn span_field_value(self, index: i64, key: String) -> Option[String] {
-        let Some(slot) = self.record_slot_at(index) else { return None }
-        return slot.read(|record: SpanRecord| {
-            let fields = record.fields.as_slice()
-            let mut i = 0
-            while i < fields.len() {
-                if fields[i].key == key {
-                    let result: Option[String] = Some(fields[i].value + "")
-                    return result
-                }
-                i += 1
-            }
-            let empty: Option[String] = None
-            return empty
+        return self.read_record_option_at[String](index, |record: SpanRecord| {
+            return find_span_field(record.fields.as_slice(), key)
         })
     }
 
     pub fn event_name_at(self, index: i64) -> Option[String] {
-        let Some(slot) = self.event_slot_at(index) else { return None }
-        return Some(slot.read(|event: SpanEvent| event.name + ""))
+        return self.read_event_at[String](index, |event: SpanEvent| event.name + "")
     }
 
     pub fn event_trace_id_at(self, index: i64) -> Option[String] {
-        let Some(slot) = self.event_slot_at(index) else { return None }
-        return Some(slot.read(|event: SpanEvent| event.trace_id + ""))
+        return self.read_event_at[String](index, |event: SpanEvent| event.trace_id + "")
     }
 
     pub fn event_span_id_at(self, index: i64) -> Option[String] {
-        let Some(slot) = self.event_slot_at(index) else { return None }
-        return Some(slot.read(|event: SpanEvent| event.span_id + ""))
+        return self.read_event_at[String](index, |event: SpanEvent| event.span_id + "")
     }
 
     pub fn event_field_value(self, index: i64, key: String) -> Option[String] {
-        let Some(slot) = self.event_slot_at(index) else { return None }
-        return slot.read(|event: SpanEvent| {
-            let fields = event.fields.as_slice()
-            let mut i = 0
-            while i < fields.len() {
-                if fields[i].key == key {
-                    let result: Option[String] = Some(fields[i].value + "")
-                    return result
-                }
-                i += 1
-            }
-            let empty: Option[String] = None
-            return empty
+        return self.read_event_option_at[String](index, |event: SpanEvent| {
+            return find_span_field(event.fields.as_slice(), key)
         })
     }
 
