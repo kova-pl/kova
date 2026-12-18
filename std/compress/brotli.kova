@@ -301,6 +301,7 @@ fn brotli_read_prefix_tree(
     defer clens.drop()
     let mut space = 32
     let mut num_codes = 0
+    let mut single_cl = 0
     let mut idx = hskip
     while idx < 18 && space > 0 {
         let code_idx = brotli_clen_order(idx)
@@ -334,30 +335,25 @@ fn brotli_read_prefix_tree(
         if v != 0 {
             space -= 32 >> v
             num_codes += 1
+            single_cl = code_idx
         }
         idx += 1
     }
-    if space != 0 || num_codes == 0 {
+    if num_codes == 0 || space < 0 || (num_codes > 1 && space != 0) {
         tree.drop()
         return Err(CompressErr.Malformed)
     }
 
-    let mut cl_tree = DeflateHuffmanTree.new()?
-    defer cl_tree.drop()
-    if num_codes == 1 {
-        let mut single_cl = 0
-        let mut ci = 0
-        while ci < 18 {
-            if clens[ci] != 0 {
-                single_cl = ci
-            }
-            ci += 1
-        }
-        clens[single_cl] = 1
-    }
-    cl_tree.build(mut clens, 0, 18, true) catch err {
+    let mut cl_tree = DeflateHuffmanTree.new() catch err {
         tree.drop()
         return Err(err)
+    }
+    defer cl_tree.drop()
+    if num_codes > 1 {
+        cl_tree.build(mut clens, 0, 18, true) catch err {
+            tree.drop()
+            return Err(err)
+        }
     }
 
     let mut sym = 0
@@ -366,16 +362,8 @@ fn brotli_read_prefix_tree(
     let mut repeat_code_len = 0
     let mut sym_space = 32768
     while sym < alphabet_size && sym_space > 0 {
-        let mut cl_sym = 0
-        if num_codes == 1 {
-            let mut ci = 0
-            while ci < 18 {
-                if clens[ci] != 0 {
-                    cl_sym = ci
-                }
-                ci += 1
-            }
-        } else {
+        let mut cl_sym = single_cl
+        if num_codes > 1 {
             let (r2, decoded_cl) = cl_tree.decode_symbol(r) catch err {
                 tree.drop()
                 return Err(err)
