@@ -9,6 +9,7 @@ import kova_syntax_arena
 import kova_hir_pool
 import kova_hir_model
 import kova_hir_resolve_exports
+import kova_hir_share_generics
 import stage1.abi_flags.{
     CBPIR_MOD_HAS_TLS,
     CBPIR_GLOBAL_TLS,
@@ -240,8 +241,11 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                               mut hir: TypedHir, ctx: HirResolveContext, imports: PkgExports) -> TypedHir {
     hir.module.file_count = hir_u32(asts.len())
 
-    // Step 0: Hydrate cross-package `PkgExports`
+    // Step 0: Hydrate cross-package `PkgExports` + exported `pub` generic HIR templates
+    let first_imp_fn = hir_u32(hir.funcs.len())
     hir_hydrate_pkg_exports(hir, ctx, imports)
+    for sym in imports.shared_monos { let _ = hir.imported_shared_monos.insert(sym, true) }
+    hir_hydrate_all_exported_generic_bodies(hir, ctx, imports, first_imp_fn)
 
     let mut total_stripped: u32 = 0
     let mut total_abi: u32 = 0
@@ -999,6 +1003,14 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
         }
     }
 
+    if sg_provider_enabled(hir.module.pkg_name) {
+        for f in hir.funcs {
+            if f.is_pub && !f.is_imported && f.is_generic && !f.is_method {
+                hir.generic_source_digest = sg_source_digest(asts, imports)
+                break
+            }
+        }
+    }
     hir.stripped_frontend_annotations = total_stripped
     hir.preserved_abi_flags_count = total_abi
     return hir_refresh_pkg_exports(hir)
@@ -1097,6 +1109,9 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
                 j += 1
             }
             let owner_str = if f.owner_type_id != HIR_NONE { hir.pool.canonical_type_key(f.owner_type_id) } else { "" }
+            let (tmpl_off, tmpl_len) = if f.is_generic && !f.is_method && f.body_id != HIR_NONE && sg_provider_enabled(hir.module.pkg_name) {
+                hir_encode_exported_generic_body(hir, f.def_id, exp.generic_templates)
+            } else { (hir_u32(0), hir_u32(0)) }
             exp.funcs.push(ExportedFunc {
                 pkg_name: hir.module.pkg_name,
                 name: hir.pool.sym_text(f.name_sym),
@@ -1108,6 +1123,8 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
                 effect_flags: f.effect_flags,
                 effects_of_mask: f.effects_of_param_mask,
                 type_param_count: f.type_param_len,
+                template_off: tmpl_off,
+                template_len: tmpl_len,
             })
         }
         i += 1
@@ -1182,6 +1199,9 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
         }
         i += 1
     }
+
+    // 6. Export `pub`-reachable shared monomorphizations (`share-generics`)
+    hir_collect_pub_reachable_shared_monos(hir, exp.shared_monos)
 
     let digest = exp.compute_digest()
     exp.exports_digest = digest

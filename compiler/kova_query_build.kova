@@ -25,6 +25,7 @@ import driver_sysroot
 import host_platform
 import kova_hir_borrow
 import kova_hir_model
+import kova_hir_share_generics.{CBPIR_FN_SHARED_MONO}
 import kova_hir_derive.{hir_wire_shape, hir_wire_declarations}
 import build_dag_json.{build_json_text}
 import kova_hir_pool.{HIR_TY_ENUM, HIR_TY_STRUCT}
@@ -39,12 +40,13 @@ import llvm_lower_cgu
 import llvm_lower_link
 import runtime_abi
 import stage1.pir.cbpir_cgu.{
-    CBPIR_CGU_MODE_AUTO, CbpirCguOptions, cbpir_compute_whole_program_reachability,
+    CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguShard, cbpir_compute_whole_program_reachability,
     cbpir_destroy_cgu_shards, cbpir_partition_cgus, cbpir_partition_cgus_filtered,
     cbpir_shard_fn_digest,
 }
 import stage1.pir.cbpir_format.{
     CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_NONE,
+    CBPIR_MOD_HAS_TLS, CBPIR_MOD_HAS_CORO, cbpir_read_sym_str,
     cbpir_read_func, cbpir_read_section_dir, cbpir_validate_blob,
 }
 import stage1.storage.text.{domain_split}
@@ -72,7 +74,7 @@ extern "C" fn keel_llvm_bridge_jit_run_objects(
 
 struct QbuildBackendConfig {
     cache_root: String, target_triple: String, opt_level: i64, sanitizer: u32,
-    shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
+    codegen_mode: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
 }
 
@@ -170,7 +172,7 @@ fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest
                               shard_id: u32, shard_count: i64, is_entry: bool,
                               shard_fn_digest: u64, is_pruned: bool) -> String {
     return blake3_hex(
-        "kova-m31-obj-v3\n" + pkg_name + "\n" + digest +
+        "kova-m31-obj-v5\n" + cfg.codegen_mode + "\n" + pkg_name + "\n" + digest +
         "\nshard=" + i64_text(qdb_i64(shard_id)) + "/" + i64_text(shard_count) +
         "\nentry=" + (if is_entry { "1" } else { "0" }) +
         "\nopt=" + i64_text(cfg.opt_level) +
@@ -185,13 +187,63 @@ fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest
     )
 }
 
+const QBUILD_MONO_SHARD: u32 = 0x80000000
+
+// digest is BLAKE3 over the complete serialized CBPIR, including the
+// referenced string, symbol, type/layout, constant, CFG and operand tables.
+// Hash the entire owner once, not a lossy projection of each instruction.
+// Unpruned batches always contain all shared definitions. Pruned batches
+// additionally identify the exact ordered subset selected for this link.
+fn qbuild_mono_fn_cache_key(cfg: QbuildBackendConfig, digest: String, is_entry: bool,
+                            subset: String) -> String {
+    let key = qbuild_shard_cache_key_ext(cfg, "m22-mono-v2", digest, QBUILD_MONO_SHARD, 1, is_entry, 0, false)
+    return blake3_hex(key + "\n" + subset)
+}
+
+// Retain shard zero for entry points and vtables. A sibling that calls an
+// already owned specialization needs only its declaration in the local CGU.
+fn qbuild_batch_monos(blob: DomainBytes, shards: DomainVec[CbpirCguShard],
+                      owners: DomainMap[String, bool]) -> Result[bool, String] {
+    let ids = DomainVec[u32].new()
+    let mut changed = false
+    for sh in shards {
+        let mut keep: i64 = 0
+        let mut i: i64 = 0
+        while i < sh.fn_ids.len() {
+            let fid = sh.fn_ids.index_get(i)
+            let fd = cbpir_read_func(blob, fid)?
+            if (fd.flags & CBPIR_FN_SHARED_MONO) != 0 {
+                let link = cbpir_read_sym_str(blob, fd.link_sym)?
+                if !owners.contains(link) {
+                    let _ = owners.insert(link, true)
+                    ids.push(fid)
+                }
+                changed = true
+            } else {
+                if keep != i { let _ = sh.fn_ids.set(keep, fid) }
+                keep += 1
+            }
+            i += 1
+        }
+        while sh.fn_ids.len() > keep { let _ = sh.fn_ids.pop() }
+    }
+    if ids.len() > 0 {
+        shards.push(CbpirCguShard {
+            shard_id: QBUILD_MONO_SHARD, defines_vtables: false,
+            fn_ids: ids, inst_weight: ids.len(),
+        })
+    } else { ids.drop() }
+    return Ok(changed)
+}
+
 fn qbuild_shard_cache_key(cfg: QbuildBackendConfig, pkg_name: String, digest: String,
                           shard_id: u32, shard_count: i64, is_entry: bool) -> String {
+    if shard_id == QBUILD_MONO_SHARD { return qbuild_mono_fn_cache_key(cfg, digest, is_entry, "all") }
     return qbuild_shard_cache_key_ext(cfg, pkg_name, digest, shard_id, shard_count, is_entry, 0, false)
 }
 
-fn qbuild_cas_rel_obj(key: String) -> String {
-    return "m22-obj/" + str_slice(key, 0, 2) + "/" + key + ".o"
+fn qbuild_cas_rel_obj(key: String, mono: bool) -> String {
+    return (if mono { "m22-mono/" } else { "m22-obj/" }) + str_slice(key, 0, 2) + "/" + key + ".o"
 }
 
 pub fn qbuild_patch_object(blob: DomainBytes, shard_fns: DomainVec[u32]) -> Result[ObjUnit, String] {
@@ -386,6 +438,12 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
     let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, qbuild_defined_fn_count(cbpir_bytes))
     let shards = cbpir_partition_cgus(cbpir_bytes, eff_max_cgus, cgu_opts)?
     defer cbpir_destroy_cgu_shards(shards)
+    // Export-only LLVM objects internalize helpers. Keep their bodies with callers.
+    if !cfg.export_only && !cfg.hot_reload && (hdr.module_flags & (CBPIR_MOD_HAS_TLS | CBPIR_MOD_HAS_CORO)) == 0 {
+        let owners = DomainMap[String, bool].with_capacity(8)
+        defer owners.destroy()
+        let _ = qbuild_batch_monos(cbpir_bytes, shards, owners)?
+    }
 
     let handles = DomainVec[CguObjectHandle].with_capacity(shards.len())
     let mut cas_hits: i64 = 0
@@ -400,7 +458,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
         let mut stored_path = ""
 
         if use_cas {
-            let rel = qbuild_cas_rel_obj(key)
+            let rel = qbuild_cas_rel_obj(key, sh.shard_id == QBUILD_MONO_SHARD)
             let full_obj = host_path_join(cfg.cache_root, rel)
             if let Ok(cas) = build_cas_open(cfg.cache_root) {
                 defer build_cas_close(cas)
@@ -972,7 +1030,8 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
 
     let b = buf_new()
     defer { unsafe { keel_buf_free(b) } }
-    buf_push_str(b, "kova-m31-noop-v3\n")
+    buf_push_str(b, "kova-m31-noop-v5\n" + cfg.codegen_mode + "\n")
+    buf_push_str(b, "share=" + unsafe { keel_env_get("KOVA_SHARE_GENERICS") } + "\n")
     buf_push_str(b, "in=" + input_canon + "\nout=" + output_abs)
     buf_push_str(b, "\nexe=" + exe_path + ":" + i64_text(exe_st.size) + ":" + i64_text(exe_st.mtime_ns))
     buf_push_str(b, "\nsys=" + bundle + ":" + i64_text(bundle_st.size) + ":" + i64_text(bundle_st.mtime_ns))
@@ -1347,6 +1406,7 @@ struct QbuildPrunedPkg {
     is_entry: bool,
     blob: DomainBytes,
     owned_blob: bool,
+    module_flags: u32,
 }
 
 struct QbuildShardTask {
@@ -1355,6 +1415,7 @@ struct QbuildShardTask {
     blob: DomainBytes,
     is_entry: bool,
     defines_vtables: bool,
+    mono: bool,
     use_shard_filter: bool,
     fn_ids: DomainVec[u32],
     weight: i64,
@@ -1396,7 +1457,7 @@ fn qbuild_sort_shard_tasks_lpt(mut tasks: DomainVec[QbuildShardTask]) -> void {
 fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask) -> Result[String, String] {
     let shard_fns: Option[DomainVec[u32]] = if task.use_shard_filter { Some(task.fn_ids) } else { None }
     if task.use_cas {
-        let rel = qbuild_cas_rel_obj(task.key)
+        let rel = qbuild_cas_rel_obj(task.key, task.mono)
         let full_obj = host_path_join(cfg.cache_root, rel)
         if let Ok(cas) = build_cas_open(cfg.cache_root) {
             defer build_cas_close(cas)
@@ -1656,7 +1717,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         let is_entry = pid == graph.entry_pkg_id || hdr.entry_fn_id != CBPIR_NONE
         pkgs.push(QbuildPrunedPkg {
             pid: pid, pkg_name: rec.pkg_name, is_entry: is_entry,
-            blob: blob, owned_blob: lazy_loaded,
+            blob: blob, owned_blob: lazy_loaded, module_flags: hdr.module_flags,
         })
         blobs.push(blob)
         is_entries.push(is_entry)
@@ -1691,6 +1752,8 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
 
     let mut cas_hits: i64 = 0
     let mut cas_misses: i64 = 0
+    let owners = DomainMap[String, bool].with_capacity(16)
+    defer owners.destroy()
     let mut pi: i64 = 0
     while pi < pkgs.len() {
         if !reach.pkg_live.index_get(pi) {
@@ -1706,15 +1769,25 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         let is_pruned = reach_def < total_def
         let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, reach_def)
         let shards = cbpir_partition_cgus_filtered(pkg.blob, eff_max_cgus, cgu_opts, allowed)?
+        let split = (pkg.module_flags & (CBPIR_MOD_HAS_TLS | CBPIR_MOD_HAS_CORO)) == 0 &&
+            qbuild_batch_monos(pkg.blob, shards, owners)?
         let shard_count = shards.len()
         let mut si: i64 = 0
         while si < shard_count {
             let sh = shards.index_get(si)
             let fn_dig = cbpir_shard_fn_digest(sh.fn_ids, sh.defines_vtables)
-            let key = qbuild_shard_cache_key_ext(cfg, pkg.pkg_name, digest, sh.shard_id, shard_count, pkg.is_entry, fn_dig, is_pruned)
+            let mono = sh.shard_id == QBUILD_MONO_SHARD
+            let key = if mono {
+                let subset = buf_new()
+                defer { unsafe { keel_buf_free(subset) } }
+                for fid in sh.fn_ids { buf_push_str(subset, "/" + i64_text(qdb_i64(fid))) }
+                qbuild_mono_fn_cache_key(cfg, digest, pkg.is_entry, buf_as_str(subset))
+            } else {
+                qbuild_shard_cache_key_ext(cfg, pkg.pkg_name, digest, sh.shard_id, shard_count, pkg.is_entry, fn_dig, is_pruned || split)
+            }
             let mut hit_path = ""
             if use_cas {
-                let rel = qbuild_cas_rel_obj(key)
+                let rel = qbuild_cas_rel_obj(key, sh.shard_id == QBUILD_MONO_SHARD)
                 let full_obj = host_path_join(cfg.cache_root, rel)
                 if scan_file_exists(full_obj) && unsafe { keel_rt_host_file_size(full_obj) } > 0 {
                     hit_path = full_obj
@@ -1734,7 +1807,8 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
                     blob: pkg.blob,
                     is_entry: pkg.is_entry,
                     defines_vtables: sh.defines_vtables,
-                    use_shard_filter: shard_count > 1 || is_pruned,
+                    mono: mono,
+                    use_shard_filter: shard_count > 1 || is_pruned || split,
                     fn_ids: sh.fn_ids,
                     weight: sh.inst_weight,
                     key: key,
@@ -1952,8 +2026,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let output_early = if plan.output_specified { plan.output } else { "a.out" }
     let is_wasm_target = str_starts_with(target_triple, "wasm")
     let link_kind_early: u32 = if emit_obj { 0 } else if is_wasm_target { if shared { 4 } else { 3 } } else if shared { 2 } else { 1 }
+    let codegen_mode = (if driver_has_option(plan, "--release") { "release" } else { "debug" }) +
+        "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } +
+        "\nprofile=" + unsafe { keel_env_get("KEEL_BENCH_PROFILE_BUILD") } +
+        "\ncgus=" + unsafe { keel_env_get("KEEL_CGU_COUNT") }
     let cfg_early = QbuildBackendConfig {
-        cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
+        codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
     }
@@ -1998,7 +2076,15 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     defer graph.destroy()
 
     if !str_eq(cas_root, "") { let _ = qbuild_ensure_dir(cas_root) }
-    let qdb_cache_dir = if !str_eq(cas_root, "") { host_path_join(cas_root, "m22-qdb") } else { "" }
+    // Concurrent native/Wasm compiles must not replace one another's lazy
+    // CBPIR between sidecar validation and object collection.
+    let mut qdb_namespace = if unsafe { keel_env_get("KOVA_SHARE_GENERICS") } == "0" {
+        "m22-qdb-local"
+    } else { "m22-qdb" }
+    if target_triple != "" {
+        qdb_namespace = qdb_namespace + "-" + blake3_hex(target_triple)
+    }
+    let qdb_cache_dir = if cas_root != "" { host_path_join(cas_root, qdb_namespace) } else { "" }
     if !str_eq(qdb_cache_dir, "") { let _ = qbuild_ensure_dir(qdb_cache_dir) }
 
     let fallback_obj_dir = unsafe { keel_make_temp_dir("kova-m22-fb-") }
@@ -2027,7 +2113,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     }
     let need_artifacts = need_objects || !str_eq(emit_cbpir_path, "")
     let cfg = QbuildBackendConfig {
-        cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
+        codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: fallback_obj_dir,
     }

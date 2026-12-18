@@ -9,6 +9,7 @@ import kinds
 import kova_syntax_arena
 import kova_hir_pool
 import kova_hir_model
+import kova_hir_share_generics
 import kova_hir_mono_xpkg
 import kova_hir_resolve_exports
 import kova_hir_check_closures
@@ -1025,6 +1026,7 @@ pub fn hir_run_monomorphize_with_templates(hir: TypedHir, upstream_hirs: DomainV
 pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], ctx: HirResolveContext,
     checker: Option[fn(TypedHir, HirResolveContext, DefId, DomainVec[u32], HirMetaTemplate) -> u32]) -> TypedHir {
     if hir.mono_sites.len() == 0 { return hir }
+    let share_generics = unsafe { keel_env_get("KOVA_SHARE_GENERICS") } != "0"
     let mono_cache = DomainMap[String, u32].with_capacity(hir.mono_sites.len() + 8)
     let site_by_expr = DomainMap[i64, i64].with_capacity(hir.mono_sites.len() + 8)
     let work_exprs = DomainVec[u32].with_capacity(hir.mono_sites.len() + 8)
@@ -1264,9 +1266,21 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
             }
 
             let spec_name = mono_build_spec_name(hir, orig_f, targs, eff_susp_mask)
-            let spec_link = hir_mangle_fn_link(hir.module.pkg_name, spec_name, false, false, false)
+            let provider = if orig_f.is_imported {
+                hir.generic_providers.get(hir_i64(gen_fid)) ?? ""
+            } else { hir.module.pkg_name }
+            let shared = share_generics && orig_f.is_pub && !orig_f.is_method && !has_eff &&
+                provider != "" && sg_provider_enabled(provider) && orig_body.root_block != HIR_NONE &&
+                mono_targs_are_cross_pkg_shareable(hir, targs)
+            let spec_link = hir_mangle_fn_link(if shared { provider } else { hir.module.pkg_name }, spec_name, false, false, false)
+            let upstream = shared && hir.imported_shared_monos.contains(spec_link)
             let spec_ret = hir_subst_type_list(hir, orig_f.ret_type, targs)
             let mut spec_flags = (orig_f.cbpir_flags & ~(CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_IMPORTED)) | CBPIR_FN_WEAK_ODR
+            if upstream {
+                spec_flags = (spec_flags & ~CBPIR_FN_WEAK_ODR) | CBPIR_FN_IMPORTED | CBPIR_FN_PACKAGE_ABI
+            } else if shared {
+                spec_flags = spec_flags | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_SHARED_MONO
+            }
             let mut spec_eff_flags = orig_f.effect_flags
             let mut spec_may_susp = orig_body.may_suspend
             if has_eff {
@@ -1293,7 +1307,7 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
                 owner_type_id: spec_owner,
                 impl_id: HIR_NONE,
                 is_pub: false,
-                is_imported: false,
+                is_imported: upstream,
                 is_method: spec_owner != HIR_NONE,
                 is_extern: false,
                 is_comptime: false,
@@ -1307,81 +1321,83 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
                 cbpir_flags: spec_flags,
                 effect_flags: spec_eff_flags,
                 effects_of_param_mask: 0,
-                body_id: new_body_id,
+                body_id: if upstream { HIR_NONE } else { new_body_id },
                 span: orig_f.span,
             })
 
-            // Reserve body slot before cloning so body_id matches index
-            hir.bodies.push(HirBody {
-                body_id: new_body_id,
-                fn_id: spec_fid,
-                root_block: HIR_NONE,
-                local_start: local_start,
-                local_len: orig_body.local_len,
-                drop_start: 0,
-                drop_len: 0,
-                cfg_block_count: 0,
-                has_defer: orig_body.has_defer,
-                has_errdefer: orig_body.has_errdefer,
-                may_suspend: spec_may_susp,
-                is_poly_witness: false,
-                allow_arena_growth: orig_body.allow_arena_growth,
-                allow_unbounded_arena: orig_body.allow_unbounded_arena,
-            })
+            if !upstream {
+                // Reserve body slot before cloning so body_id matches index
+                hir.bodies.push(HirBody {
+                    body_id: new_body_id,
+                    fn_id: spec_fid,
+                    root_block: HIR_NONE,
+                    local_start: local_start,
+                    local_len: orig_body.local_len,
+                    drop_start: 0,
+                    drop_len: 0,
+                    cfg_block_count: 0,
+                    has_defer: orig_body.has_defer,
+                    has_errdefer: orig_body.has_errdefer,
+                    may_suspend: spec_may_susp,
+                    is_poly_witness: false,
+                    allow_arena_growth: orig_body.allow_arena_growth,
+                    allow_unbounded_arena: orig_body.allow_unbounded_arena,
+                })
 
-            let mctx = MonoCloneCtx {
-                spec_fn_id: spec_fid,
-                targs: targs,
-                local_map: local_map,
-                sync_cb_locals: sync_cb_locals,
-                susp_cb_locals: susp_cb_locals,
-                site_by_expr: site_by_expr,
-                work_exprs: work_exprs,
-                work_fns: work_fns,
-                work_tstarts: work_tstarts,
-                work_tlens: work_tlens,
-                work_eff_masks: work_eff_masks,
-                work_callers: work_callers,
-            }
-            let mut new_root = mono_clone_block(hir, mctx, orig_body.root_block)
-            if orig_body.root_block == HIR_NONE {
-                let link = hir.pool.sym_text(orig_f.link_sym)
-                let mut templates = hir.meta_templates
-                if let Some(src) = upstream_by_link.get(link) {
-                    templates = upstream_hirs.index_get(src >> 32).meta_templates
+                let mctx = MonoCloneCtx {
+                    spec_fn_id: spec_fid,
+                    targs: targs,
+                    local_map: local_map,
+                    sync_cb_locals: sync_cb_locals,
+                    susp_cb_locals: susp_cb_locals,
+                    site_by_expr: site_by_expr,
+                    work_exprs: work_exprs,
+                    work_fns: work_fns,
+                    work_tstarts: work_tstarts,
+                    work_tlens: work_tlens,
+                    work_eff_masks: work_eff_masks,
+                    work_callers: work_callers,
                 }
-                let first_site = hir.mono_sites.len()
-                if let Some(check) = checker {
-                    for template in templates {
-                        if template.link == link {
-                            if let Some(src) = upstream_by_link.get(link) {
-                                let scope = mono_template_scope(hir, upstream_hirs.index_get(src >> 32), ctx, template, dst_type_by_name, dst_fn_by_link)
-                                new_root = check(hir, scope, spec_fid, targs, template)
-                                scope.destroy()
-                            } else {
-                                new_root = check(hir, ctx, spec_fid, targs, template)
+                let mut new_root = mono_clone_block(hir, mctx, orig_body.root_block)
+                if orig_body.root_block == HIR_NONE {
+                    let link = hir.pool.sym_text(orig_f.link_sym)
+                    let mut templates = hir.meta_templates
+                    if let Some(src) = upstream_by_link.get(link) {
+                        templates = upstream_hirs.index_get(src >> 32).meta_templates
+                    }
+                    let first_site = hir.mono_sites.len()
+                    if let Some(check) = checker {
+                        for template in templates {
+                            if template.link == link {
+                                if let Some(src) = upstream_by_link.get(link) {
+                                    let scope = mono_template_scope(hir, upstream_hirs.index_get(src >> 32), ctx, template, dst_type_by_name, dst_fn_by_link)
+                                    new_root = check(hir, scope, spec_fid, targs, template)
+                                    scope.destroy()
+                                } else {
+                                    new_root = check(hir, ctx, spec_fid, targs, template)
+                                }
+                                break
                             }
-                            break
                         }
                     }
+                    if new_root == HIR_NONE { hir.diags.error("E0201", orig_f.span, "missing reflection template for " + link) }
+                    // Checking the concrete body can expose further generic calls.
+                    for idx in first_site..hir.mono_sites.len() {
+                        let site = hir.mono_sites.index_get(idx)
+                        let _ = site_by_expr.insert(hir_i64(site.expr_id), idx)
+                        work_exprs.push(site.expr_id)
+                        work_fns.push(site.generic_fn_id)
+                        work_tstarts.push(site.targ_start)
+                        work_tlens.push(site.targ_len)
+                        work_eff_masks.push(site.eff_susp_mask)
+                        work_callers.push(spec_fid)
+                    }
                 }
-                if new_root == HIR_NONE { hir.diags.error("E0201", orig_f.span, "missing reflection template for " + link) }
-                // Checking the concrete body can expose further generic calls.
-                for idx in first_site..hir.mono_sites.len() {
-                    let site = hir.mono_sites.index_get(idx)
-                    let _ = site_by_expr.insert(hir_i64(site.expr_id), idx)
-                    work_exprs.push(site.expr_id)
-                    work_fns.push(site.generic_fn_id)
-                    work_tstarts.push(site.targ_start)
-                    work_tlens.push(site.targ_len)
-                    work_eff_masks.push(site.eff_susp_mask)
-                    work_callers.push(spec_fid)
-                }
+                let mut bupd = hir.bodies.index_get(hir_i64(new_body_id))
+                bupd.root_block = new_root
+                let mut bs = hir.bodies
+                bs.index_set(hir_i64(new_body_id), bupd)
             }
-            let mut bupd = hir.bodies.index_get(hir_i64(new_body_id))
-            bupd.root_block = new_root
-            let mut bs = hir.bodies
-            bs.index_set(hir_i64(new_body_id), bupd)
             local_map.destroy()
             sync_cb_locals.destroy()
             susp_cb_locals.destroy()
