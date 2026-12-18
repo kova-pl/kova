@@ -891,6 +891,16 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
             arg_tys.push_back(v->getType());
         }
         std::string sym(name);
+        if (name == "$kir.select.fair") {
+            sym = "keel_abi_select_wait_fair";
+            auto* word = llvm::Type::getInt64Ty(ctx_);
+            auto* cursor = new llvm::GlobalVariable(mod_, word, false,
+                llvm::GlobalValue::PrivateLinkage, llvm::ConstantInt::get(word, 0),
+                ".pir.select." + std::to_string(select_cursor_seq_++));
+            cursor->setAlignment(llvm::Align(8));
+            args.push_back(cursor);
+            arg_tys.push_back(cursor->getType());
+        }
         if (!starts_with(sym, "keel_") && !starts_with(sym, "llvm.") &&
             (sym == "println" || sym == "eprintln" || sym == "print_str" || sym == "print_i64" ||
              sym == "print_bool" || sym == "print_f64" || sym == "trap" ||

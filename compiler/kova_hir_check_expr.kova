@@ -297,6 +297,86 @@ fn check_try_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
     return (eid, st1)
 }
 
+// Build an ordinary scoped block and match so captures, branch lifetimes and
+// early exits follow the same rules as in handwritten code.
+fn select_local(a: AstArena, span: AstSpan, stmts: DomainVec[u32], name: u32, init: u32) -> u32 {
+    let pat = a.alloc_node(AST_PAT_BIND, 0, span, name, 0, 0, 0)
+    stmts.push(a.alloc_node(AST_STMT_LET, 0, span, pat, AST_NONE, init, AST_NONE))
+    return a.alloc_node(AST_EXPR_IDENT, 0, span, name, 0, 0, 0)
+}
+
+fn select_call(a: AstArena, span: AstSpan, op: String, args: []u32) -> u32 {
+    let start = hir_u32(a.extra.len())
+    for i in 0..args.len() { let _ = a.push_extra(args[i]) }
+    return a.alloc_node(AST_EXPR_SELECT_CALL, 0, span, a.intern_str(op), start, hir_u32(args.len()), 0)
+}
+
+fn select_block(a: AstArena, span: AstSpan, stmts: DomainVec[u32], tail: u32) -> u32 {
+    stmts.push(a.alloc_node(AST_STMT_EXPR, 0, span, tail, AST_NONE, 0, 0))
+    return a.alloc_node(AST_BLOCK, 0, span, a.push_extra_vec(stmts), hir_u32(stmts.len()), 0, 0)
+}
+
+fn expand_select(a: AstArena, hir: TypedHir, node: AstNode) -> u32 {
+    let stmts = DomainVec[u32].with_capacity(8)
+    defer stmts.destroy()
+    let arms = DomainVec[u32].with_capacity(4)
+    defer arms.destroy()
+    let span = node.span
+    let n = a.alloc_node(AST_EXPR_INT, 0, span, a.intern_str(hir_fmt_u32(node.data1)), 0, 0, 0)
+    let state = select_local(a, span, stmts, a.intern_str("$select"), select_call(a, span, "create", [n]))
+    stmts.push(a.alloc_node(AST_STMT_DEFER, 0, span, select_call(a, span, "destroy", [state]), 0, 0, 0))
+    for i in 0..hir_i64(node.data1) {
+        let arm = a.node(a.extra_at(node.data0 + hir_u32(i)))
+        let op = a.str_at(arm.data0)
+        let start = a.extra_at(arm.data2)
+        let argc = a.extra_at(arm.data2 + 1)
+        let mut body = a.extra_at(arm.data2 + 2)
+        let index = a.intern_str(hir_fmt_u32(hir_u32(i)))
+        let pos = a.alloc_node(AST_EXPR_INT, 0, arm.span, index, 0, 0, 0)
+        let mut setup = AST_NONE
+        if op == "canceled" && argc == 0 {
+            setup = select_call(a, arm.span, "set_canceled", [state, pos])
+        } else if op == "tick_ns" && argc == 1 {
+            setup = select_call(a, arm.span, "set_tick", [state, pos, a.extra_at(start)])
+        } else if (op == "recv" && argc == 1) || (op == "send" && argc == 2) {
+            let channel = select_local(a, arm.span, stmts, a.intern_str("$channel" + hir_fmt_u32(hir_u32(i))), a.extra_at(start))
+            if op == "recv" {
+                setup = select_call(a, arm.span, "set_recv", [state, pos, channel])
+                if arm.data1 != AST_NONE {
+                    let branch = DomainVec[u32].with_capacity(2)
+                    defer branch.destroy()
+                    let method = a.alloc_node(AST_EXPR_FIELD, 0, arm.span, channel, a.intern_str("__select_received"), 0, 0)
+                    let status = select_call(a, arm.span, "status", [state])
+                    let payload = select_call(a, arm.span, "value", [state])
+                    let args = a.push_extra(status)
+                    let _ = a.push_extra(payload)
+                    let value = a.alloc_node(AST_EXPR_CALL, 0, arm.span, method, args, 2, 0)
+                    let _ = select_local(a, arm.span, branch, arm.data1, value)
+                    body = select_block(a, arm.span, branch, body)
+                }
+            } else {
+                setup = select_call(a, arm.span, "set_send", [state, pos, channel, a.extra_at(start + 1)])
+            }
+        } else {
+            hir.diags.error("E0202", arm.span, "invalid select operation or argument count")
+            continue
+        }
+        stmts.push(a.alloc_node(AST_STMT_EXPR, 0, arm.span, setup, AST_NONE, 0, 0))
+        let pat = a.alloc_node(AST_PAT_LIT, 0, arm.span, hir_u32(TOK_INT), index, 0, 0)
+        arms.push(a.alloc_node(AST_EXPR_MATCH_ARM, 0, arm.span, pat, AST_NONE, body, 0))
+    }
+    let wait = if node.data2 != 0 { "wait" } else { "wait_fair" }
+    let winner = select_local(a, span, stmts, a.intern_str("$winner"), select_call(a, span, wait, [state]))
+    // The native wait returns -1 on failure, never a valid arm.
+    let zero = a.alloc_node(AST_EXPR_INT, 0, span, a.intern_str("0"), 0, 0, 0)
+    let valid = a.alloc_node(AST_EXPR_BINARY, 0, span, hir_u32(TOK_GE), winner, zero, AST_NONE)
+    let check = a.alloc_node(AST_EXPR_IDENT, 0, span, a.intern_str("assert"), 0, 0, 0)
+    let guard = a.alloc_node(AST_EXPR_CALL, 0, span, check, a.push_extra(valid), 1, 0)
+    stmts.push(a.alloc_node(AST_STMT_EXPR, 0, span, guard, AST_NONE, 0, 0))
+    let dispatch = a.alloc_node(AST_EXPR_MATCH, 0, span, winner, a.push_extra_vec(arms), hir_u32(arms.len()), 0)
+    return select_block(a, span, stmts, dispatch)
+}
+
 pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
               ctx: HirResolveContext, st_in: FnCheckState, node_id: u32, expected: TypeId) -> (ExprId, FnCheckState) {
     let mut st = st_in
@@ -1258,44 +1338,34 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
     }
 
     if node.kind == AST_EXPR_SELECT {
-        // `select { ... }` is a coroutine suspension point!
-        let mut cur_st = hir_mark_direct_suspend(st, "select")
-        let a_start = hir_i64(node.data0)
-        let a_len = hir_i64(node.data1)
-        let mut res_ty = if expected != HIR_NONE { expected } else { HIR_TID_VOID }
-        let mut i: i64 = 0
-        while i < a_len {
-            let arm = arena.node(arena.extra_at(hir_u32(a_start + i)))
-            let hdr = hir_i64(arm.data2)
-            let body_node = arena.extra_at(hir_u32(hdr + 2))
-            cur_st.scope_depth += 1
-            if arm.data1 != AST_NONE {
-                let bname = arena.str_at(arm.data1)
-                let lid = hir_u32(hir.locals.len())
-                hir.locals.push(HirLocal {
-                    local_id: lid,
-                    name_sym: hir.pool.intern_sym(bname),
-                    type_id: HIR_TID_UNKNOWN,
-                    is_mut: false,
-                    is_param: false,
-                    is_unique: false,
-                    is_tls_ref: false,
-                    is_effects_of_cb: false,
-                    closure_id: HIR_NONE,
-                    field_proj_id: HIR_NONE,
-                    loan_owner_local: HIR_NONE,
-                    span: arm.span,
-                })
-                cur_st.bind_local(bname, lid)
+        let block = expand_select(arena, hir, node)
+        return check_expr(arena, stream_opt, hir, ctx, hir_mark_direct_suspend(st, "select"), block, expected)
+    }
+
+    if node.kind == AST_EXPR_SELECT_CALL {
+        let op = arena.str_at(node.data0)
+        let args = DomainVec[u32].with_capacity(4)
+        defer args.destroy()
+        for i in 0..hir_i64(node.data2) {
+            let (arg, next) = check_expr(arena, stream_opt, hir, ctx, st, arena.extra_at(node.data1 + hir_u32(i)), HIR_TID_I64)
+            st = next
+            let ty = hir.exprs.index_get(hir_i64(arg)).type_id
+            if i == 2 && (op == "set_recv" || op == "set_send") {
+                let key = hir.pool.canonical_type_key(ty)
+                if key != "std.sync.Channel[i64]" && key != "Channel[i64]" {
+                    hir.diags.error("E0202", node.span, "native select requires Channel[i64]")
+                }
+                args.push(hir.alloc_expr(HIR_EXPR_FIELD, 0, HIR_TID_I64, node.span, arg, hir.pool.intern_sym("handle"), 0, 0))
+                continue
             }
-            let (be, mut st2) = check_expr(arena, stream_opt, hir, ctx, cur_st, body_node, expected)
-            st2.pop_scope()
-            cur_st = st2
-            res_ty = hir.exprs.index_get(hir_i64(be)).type_id
-            i += 1
+            if ty != HIR_TID_I64 {
+                hir.diags.error("E0202", node.span, "expected an i64 select argument")
+            }
+            args.push(arg)
         }
-        let eid = hir.alloc_expr(HIR_EXPR_SELECT, HIR_EFLAG_NONE, res_ty, node.span, 0, 0, 0, 0)
-        return (eid, cur_st)
+        let ret = if op == "status" || op == "value" || op == "create" || op == "wait" || op == "wait_fair" { HIR_TID_I64 } else { HIR_TID_VOID }
+        let sym = hir.pool.intern_sym(if op == "wait_fair" { "$kir.select.fair" } else { "keel_abi_select_" + op })
+        return (hir.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_BUILTIN, ret, node.span, HIR_NONE, hir.push_extra_vec(args), node.data2, sym), st)
     }
 
     if node.kind == AST_EXPR_WITH {
