@@ -29,6 +29,24 @@ namespace keel::pir {
 
 using namespace keel::cbpir;
 
+namespace {
+
+llvm::Value* extract_nullable_opt_ptr(llvm::IRBuilder<>& builder, const PirTypeCache& types,
+                                      uint32_t opt_type_id, llvm::Value* opt_val) {
+    if (!opt_val) return nullptr;
+    const auto* opt_ty = types.raw_type(opt_type_id);
+    const auto* inner = opt_ty ? types.raw_type(opt_ty->first) : nullptr;
+    if (inner && inner->kind == CBPIR_TY_DYN) {
+        auto* st_ty = llvm::dyn_cast<llvm::StructType>(opt_val->getType());
+        if (!st_ty || st_ty->getNumElements() < 2u) return nullptr;
+        llvm::Value* vt = builder.CreateExtractValue(opt_val, {1u});
+        return vt->getType()->isPointerTy() ? vt : nullptr;
+    }
+    return opt_val->getType()->isPointerTy() ? opt_val : nullptr;
+}
+
+} // namespace
+
 bool PirLowerer::emit_atomic(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std::string& err) {
     const llvm::AtomicOrdering succ_ord = to_llvm_ordering(unpack_atomic_ord(ins.flags));
 
@@ -248,10 +266,18 @@ bool PirLowerer::emit_return(FnCtx& fctx, const PirVal& val, bool run_cleanups, 
     if (run_cleanups) {
         llvm::Value* is_err_ret = nullptr;
         const auto* rt = types_.raw_type(fd.ret_type);
-        if (rt && (rt->kind == CBPIR_TY_RES || rt->kind == CBPIR_TY_OPT) &&
-            coerced.v && coerced.v->getType()->isStructTy()) {
+        if (rt && rt->kind == CBPIR_TY_OPT && types_.is_nullable_opt(fd.ret_type)) {
+            if (llvm::Value* nullable_ptr =
+                    extract_nullable_opt_ptr(builder_, types_, fd.ret_type, coerced.v)) {
+                is_err_ret = builder_.CreateICmpEQ(
+                    nullable_ptr, llvm::ConstantPointerNull::get(types_.ptr_type()));
+            }
+        } else if (rt && (rt->kind == CBPIR_TY_RES || rt->kind == CBPIR_TY_OPT) &&
+                   coerced.v && coerced.v->getType()->isStructTy()) {
             llvm::Value* tag = builder_.CreateExtractValue(coerced.v, {0u});
-            is_err_ret = builder_.CreateICmpEQ(tag, llvm::ConstantInt::get(tag->getType(), 0));
+            if (tag->getType()->isIntegerTy()) {
+                is_err_ret = builder_.CreateICmpEQ(tag, llvm::ConstantInt::get(tag->getType(), 0));
+            }
         }
         if (!emit_cleanups_to(fctx, 0u, err, is_err_ret)) return false;
         if (is_block_terminated()) return true;
@@ -321,13 +347,15 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
         }
         tag_val = builder_.CreateExtractValue(scrutinee.v, {0u});
     } else if (st && st->kind == CBPIR_TY_OPT && types_.is_nullable_opt(scrutinee.type_id)) {
-        const auto* inner = types_.raw_type(st->first);
-        if (inner && inner->kind == CBPIR_TY_DYN) {
-            auto* vt = builder_.CreateExtractValue(scrutinee.v, {1u});
-            tag_val = builder_.CreateICmpNE(vt, llvm::ConstantPointerNull::get(types_.ptr_type()));
-        } else {
-            tag_val = builder_.CreateICmpNE(scrutinee.v, llvm::ConstantPointerNull::get(types_.ptr_type()));
+        llvm::Value* nullable_ptr =
+            extract_nullable_opt_ptr(builder_, types_, scrutinee.type_id, scrutinee.v);
+        if (!nullable_ptr) {
+            err = "cbpir: match on invalid nullable option in " +
+                  (fctx.fn ? fctx.fn->getName().str() : "<unknown>");
+            return false;
         }
+        tag_val = builder_.CreateICmpNE(
+            nullable_ptr, llvm::ConstantPointerNull::get(types_.ptr_type()));
     }
 
     bool any_live = false;
@@ -996,15 +1024,14 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
 
         llvm::Value* present = nullptr;
         if (is_opt && types_.is_nullable_opt(val.type_id)) {
-            const auto* inner = types_.raw_type(ok_tid);
-            if (!val.v) {
+            llvm::Value* nullable_ptr =
+                extract_nullable_opt_ptr(builder_, types_, val.type_id, val.v);
+            if (!nullable_ptr) {
                 err = "cbpir: propagate op on null value in " + (fctx.fn ? fctx.fn->getName().str() : "<unknown>");
                 return false;
             }
-            llvm::Value* p = (inner && inner->kind == CBPIR_TY_DYN)
-                ? builder_.CreateExtractValue(val.v, {1u})
-                : val.v;
-            present = builder_.CreateICmpNE(p, llvm::ConstantPointerNull::get(types_.ptr_type()));
+            present = builder_.CreateICmpNE(
+                nullable_ptr, llvm::ConstantPointerNull::get(types_.ptr_type()));
         } else {
             if (!val.v || !val.v->getType()->isStructTy()) {
                 std::string tstr;
