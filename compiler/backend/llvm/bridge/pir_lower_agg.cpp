@@ -433,6 +433,10 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
         } else {
             if (!elem_ty) return false;
             base_ptr = builder_.CreateExtractValue(sv.v, {0u});
+            // Vector-backed places carry a word address, just like value indexing.
+            if (base_ptr->getType()->isIntegerTy()) {
+                base_ptr = builder_.CreateIntToPtr(base_ptr, types_.ptr_type());
+            }
         }
         auto* gep = builder_.CreateInBoundsGEP(elem_ty, base_ptr,
                                                {builder_.CreateIntCast(idx_i64, types_.word_type(), false)});
