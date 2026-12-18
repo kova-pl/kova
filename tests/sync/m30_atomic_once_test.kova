@@ -1,0 +1,63 @@
+package m30_atomic_once
+import std.task.{TaskMgr, TaskScope}
+import std.time.{Deadline}
+
+import std.sync.atomic.{SyncAtomicU32, SyncAtomicU64, SyncAtomicUsize, SyncAtomicI64, SyncAtomicBool, AtomicErr, SyncMemoryOrder}
+
+fn orders() -> Result[void, AtomicErr] {
+    let n = SyncAtomicU32.new(4294967295)
+    defer n.drop()
+    assert(n.load(.Release).is_err())
+    assert(n.load(.AcqRel).is_err())
+    assert(n.store(1, .Acquire).is_err())
+    assert(n.store(2, .AcqRel).is_err())
+    assert_eq(n.fetch_add(1, .Release)?, 4294967295)
+    assert_eq(n.load(.Acquire)?, 0)
+    assert(n.compare_exchange(0, 1, .Release, .Acquire).is_err())
+    assert(n.compare_exchange(0, 1, .SeqCst, .Release).is_err())
+    assert(n.compare_exchange(0, 1, .AcqRel, .SeqCst).is_err())
+    let (old, changed) = n.compare_exchange(0, 7, .AcqRel, .Acquire)?
+    assert(changed && old == 0)
+    let (seen, swapped) = n.compare_exchange(0, 9, .SeqCst, .SeqCst)?
+    assert(!swapped && seen == 7)
+    let big = SyncAtomicU64.new(18446744073709551615)
+    defer big.drop()
+    assert_eq(big.fetch_add(1, .Relaxed)?, 18446744073709551615)
+    assert_eq(big.load(.SeqCst)?, 0)
+    let size = SyncAtomicUsize.new(1)
+    defer size.drop()
+    assert_eq(size.fetch_add(3, .Acquire)?, 1)
+    assert_eq(size.load(.Relaxed)?, 4)
+    let signed = SyncAtomicI64.new(-1)
+    defer signed.drop()
+    assert_eq(signed.fetch_add(-2, .SeqCst)?, -1)
+    assert_eq(signed.load(.Relaxed)?, -3)
+    let flag = SyncAtomicBool.new(false)
+    defer flag.drop()
+    flag.store(true, .Release)?
+    let (was, set) = flag.compare_exchange(true, false, .Acquire, .Relaxed)?
+    assert(was && set && !flag.load(.Acquire)?)
+    return Ok(void)
+}
+
+@test
+fn atomic_orders() { assert(orders().is_ok()) }
+
+@test
+fn contended_add() {
+    let counter = SyncAtomicU64.new(0)
+    defer counter.drop()
+    let manager = TaskMgr.isolated(2, 4)
+    defer manager.destroy()
+    let scope = TaskScope.new(manager, Deadline.none())
+    defer scope.destroy()
+    for i in 0..4 {
+        let other = counter.retain()
+        assert(scope.spawn(move || {
+            defer other.drop()
+            for j in 0..1000 { assert(other.fetch_add(1, .Relaxed).is_ok()) }
+        }).is_ok())
+    }
+    assert(scope.join().is_ok())
+    assert_eq(counter.load(.Acquire) catch { 0 }, 4000)
+}
