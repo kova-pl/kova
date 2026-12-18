@@ -1658,21 +1658,20 @@ static void sl_select_trigger_thread(void* raw) {
     }
 }
 
-typedef struct {
-    keel_task_ctx_t* ctx;
-    keel_wait_op_t* op;
-    const keel_select_arm_t* arms;
-    size_t count;
-    size_t winner;
-    void* state;
-    uint64_t deadline_out;
-} SlSelectAllocFailProbe;
-
-static int64_t sl_select_alloc_fail_probe(void* raw) {
-    SlSelectAllocFailProbe* probe = (SlSelectAllocFailProbe*)raw;
-    return kova_select_arm_stackless(probe->arms, probe->count, NULL, 0,
-                                     &probe->winner, probe->op, probe->ctx,
-                                     &probe->state, &probe->deadline_out);
+/* Slab exhaustion is fatal, so CTest runs this probe in its own process. */
+static void test_stackless_select_frame_budget(void) {
+    CHANNEL(0, ch, 1);
+    CANCEL_TOKEN(tok, 0);
+    int64_t value = -1;
+    const keel_select_arm_t arms[] = {SELECT_RECV(ch, &value), SELECT_CANCEL(&tok)};
+    keel_task_ctx_t* ctx = keel_task_ctx_create(64u);
+    CHECK(0, ctx != NULL);
+    WAIT_OP(0, op);
+    size_t winner = 123;
+    void* state = NULL;
+    uint64_t deadline = 0;
+    (void)kova_select_arm_stackless(arms, 2, NULL, 0, &winner, &op, ctx, &state, &deadline);
+    CHECK(0, false);
 }
 
 static void test_stackless_select_cancel_descriptor_lifetime(void) {
@@ -1792,7 +1791,7 @@ static void test_stackless_select_cancel_descriptor_lifetime(void) {
         test_semaphore_destroy(&arg.armed);
     }
 
-    /* 4. Overflow check, allocation failure before arming, and arm failure releasing allocated frame. */
+    /* 4. Overflow check and arm failure releasing allocated frame. */
     {
         CHANNEL(0, ch, 1);
         CANCEL_TOKEN(tok, 0);
@@ -1813,22 +1812,7 @@ static void test_stackless_select_cancel_descriptor_lifetime(void) {
         keel_wait_op_destroy(&overflow_op);
         keel_task_ctx_free(overflow_ctx);
 
-        /* 4b. Frame allocation failure (tiny arena budget) happens before arming wait_op. */
-        keel_task_ctx_t* oom_ctx = keel_task_ctx_create(64u);
-        CHECK(0, oom_ctx != NULL);
-        WAIT_OP(0, oom_op);
-        oom_op.winning_arm = 777;
-        SlSelectAllocFailProbe probe = {
-            .ctx = oom_ctx, .op = &oom_op, .arms = arms, .count = 2,
-            .winner = 123, .state = NULL, .deadline_out = 0
-        };
-        keel_trap_info_t trap_info = {0};
-        CHECK(0, !keel_rt_isolate_call(sl_select_alloc_fail_probe, &probe, NULL, NULL, NULL, &trap_info));
-        CHECK(0, oom_op.winning_arm == 777 && probe.state == NULL);
-        keel_wait_op_destroy(&oom_op);
-        keel_task_ctx_free(oom_ctx);
-
-        /* 4c. Arm failure (unattached ctx has NULL waker) frees the allocated frame with exact size/flags/ctx. */
+        /* 4b. Arm failure (unattached ctx has NULL waker) frees the allocated frame with exact size/flags/ctx. */
         keel_task_ctx_t* unattached_ctx = keel_task_ctx_create(64u * 1024u);
         CHECK(0, unattached_ctx != NULL);
         uint32_t probe_flags_before = 0;
@@ -1852,6 +1836,15 @@ static void test_stackless_select_cancel_descriptor_lifetime(void) {
 }
 
 int main(void) {
+    const char* selected = getenv("KOVA_SYNC_TEST");
+    if (selected && strcmp(selected, "select_budget") == 0) {
+        test_stackless_select_frame_budget();
+        return 1;
+    }
+    if (selected && strcmp(selected, "select_cancel") == 0) {
+        test_stackless_select_cancel_descriptor_lifetime();
+        return 0;
+    }
     test_mutex_owners();
 #if !defined(_WIN32)
     test_shared_lock_auto_poisoning();

@@ -4306,6 +4306,12 @@ keel_add_runtime_test(wait_core keel_rt_obs_stub)
 set_target_properties(kova_rt_wait_core_tests PROPERTIES C_STANDARD 11)
 set_tests_properties(kova_rt_wait_core_tests PROPERTIES TIMEOUT 60)
 keel_add_runtime_test(sync)
+add_test(NAME kova_rt_select_cancel COMMAND kova_rt_sync_tests)
+set_tests_properties(kova_rt_select_cancel PROPERTIES ENVIRONMENT "KOVA_SYNC_TEST=select_cancel" TIMEOUT 60)
+add_test(NAME kova_rt_select_budget COMMAND kova_rt_sync_tests)
+set_tests_properties(kova_rt_select_budget PROPERTIES
+    ENVIRONMENT "KOVA_SYNC_TEST=select_budget"
+    PASS_REGULAR_EXPRESSION "async frame budget exceeded" TIMEOUT 60)
 # Run the native exception check alongside the standalone C99 sync suite.
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rt_sync_native_unwind.cpp" CONTENT [=[
 #include "keel/runtime/rt_conc.h"
@@ -4639,6 +4645,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_rt_sched_deque_tests
         kova_rt_sched_timer_tests
         kova_rt_http_tls_tests
+        kova_rt_select_cancel
+        kova_rt_select_budget
         kova_rt_arena_dma_reclaim_tests
         kova_rt_mem_arena_obs_tests
         kova_rt_debug_tests
