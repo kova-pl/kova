@@ -1282,6 +1282,9 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
 
     exec_resume_thread(rec);
     if (rec->observer) rec->observer(rec->observer_arg, KEEL_SWITCH_AFTER_RETURN);
+    /* Clear per-dispatch context while this dispatch still exclusively owns rec,
+     * before finished/PARKED/READY publication can hand rec to another worker. */
+    keel_carrier_set_dispatch_context(rec, NULL, NULL, NULL);
 
     if (rec->machine.coro.finished) {
         mark_done(rec);
