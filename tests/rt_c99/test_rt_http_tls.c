@@ -948,17 +948,18 @@ static void test_close_delimited_responses(void) {
         close_peers(&peers);
     }
 
-    /* 5. Exact max_body_bytes() (1 MiB) and max_body_bytes() + 1 within max_frame. */
+    /* 5. Check the default 8 MiB body limit independently of the caller limit. */
+    const size_t body_cap = 8 * 1024 * 1024;
+    const int64_t frame_cap = (int64_t)body_cap + 32768;
     {
         const char head[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
-        const size_t body_cap = 1048576;
         const size_t head_len = sizeof(head) - 1;
         peers_t peers = open_peers();
         const int64_t wire = open_wire(&peers.server, 0);
         close_sender_t sender = { peers.client, head, NULL, NULL, body_cap, 'm' };
         worker_t worker;
         start_worker(&worker, send_close_delimited_worker, &sender);
-        const int64_t count = keel_test_http_frame_length(wire, max_frame, 1);
+        const int64_t count = keel_test_http_frame_length(wire, frame_cap, 1);
         require(count == (int64_t)(head_len + body_cap), "accept close-delimited body at exact max_body_bytes()");
         const char* raw = keel_http_wire_scan_take(wire, count);
         require(raw != NULL && memcmp(raw, head, head_len) == 0 && raw[head_len] == 'm' &&
@@ -971,13 +972,13 @@ static void test_close_delimited_responses(void) {
     }
     {
         const char head[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
-        const size_t body_over = 1048577;
+        const size_t body_over = body_cap + 1;
         peers_t peers = open_peers();
         const int64_t wire = open_wire(&peers.server, 0);
         close_sender_t sender = { peers.client, head, NULL, NULL, body_over, 'm' };
         worker_t worker;
         start_worker(&worker, send_close_delimited_worker, &sender);
-        require(!receive_frame(wire, max_frame, 1), "reject close-delimited body 1 byte over max_body_bytes()");
+        require(!receive_frame(wire, frame_cap, 1), "reject close-delimited body 1 byte over max_body_bytes()");
         require(keel_http_wire_error(wire) == KEEL_HTTP_TOO_LARGE, "max_body_bytes() overflow reports TOO_LARGE");
         require(keel_http_wire_buffer_capacity(wire) == 0, "max_body_bytes() overflow releases buffer");
         keel_http_wire_destroy(wire);
