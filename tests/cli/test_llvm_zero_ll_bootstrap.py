@@ -208,6 +208,35 @@ pub fn relay_wide(value: Wide) -> Wide { return value }
                 self.assertEqual("ptr byval(" in signature[0], byval, signature[0])
                 self.assert_in_memory(ir)
 
+    def test_imported_stackless_initializer_preserves_aggregate_and_tail(self):
+        project = self.directory / "split_abi"
+        provider = project / "src" / "provider"
+        provider.mkdir(parents=True)
+        (project / "mod.kova").write_text(
+            'Mod { name: "split_abi", version: "0.1.0", paths: ["src", "mod.kova"] }\n'
+        )
+        # A 24-byte value crosses the AAPCS64 indirect argument threshold.
+        (provider / "provider.kova").write_text("""package split_abi.provider
+pub struct Triple { pub a: i64, pub b: i64, pub c: i64 }
+pub fn resume_sum(t: Triple, tail: i64, op: fn(i64) -> i64) -> i64 {
+    return t.a + t.b + t.c + op(tail)
+}
+""")
+        (project / "src" / "main.kova").write_text("""package split_abi.app
+import provider
+fn caller() -> i64 {
+    let t = Triple { a: 1, b: 2, c: 4 }
+    return resume_sum(t, 8, |x: i64| { x * 2 })
+}
+fn main() -> void { print_i64(caller()) }
+""")
+        output = self.directory / ("aggregate.exe" if os.name == "nt" else "aggregate")
+        for mode in ("--opt=0", "--release"):
+            with self.subTest(mode=mode):
+                self.command(self.compiler, "build", project, "--backend=llvm", mode,
+                             "--global-cache-dir", project / "cache", "-o", output)
+                self.assertEqual(self.command(output, read=True).splitlines(), ["23"])
+
     def test_stackless_coroutine_runs_in_release(self):
         source = self.coroutine_source()
         output = self.directory / ("stackless.exe" if os.name == "nt" else "stackless")

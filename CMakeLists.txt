@@ -2723,6 +2723,8 @@ if(APPLE AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KEEL_PREBUILT_RUNTIME_DIR
         keel_crypto_rt
     )
     add_dependencies(keel_rt_shared kova_rt_core)
+    # The force_load linker flag orders the build but does not track archive changes.
+    set_property(TARGET keel_rt_shared APPEND PROPERTY LINK_DEPENDS "$<TARGET_FILE:kova_rt_core>")
     add_dependencies(kova keel_rt_shared)
     install(FILES "$<TARGET_FILE:keel_rt_shared>" DESTINATION lib)
 endif()

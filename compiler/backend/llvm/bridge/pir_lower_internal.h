@@ -254,6 +254,13 @@ private:
     bool emit_export_wrapper(uint32_t fn_id, std::string& err);
     bool emit_entry_wrapper(std::string& err);
 
+    // The splitter marks imported stackless initializers EXTERN because they
+    // have no local body. Their definitions still take Kova values by value.
+    static bool uses_c_abi(const cbpir::CbpirFuncDecl& f) {
+        return (f.flags & (cbpir::CBPIR_FN_EXTERN | cbpir::CBPIR_FN_SL_ENTRY)) ==
+               cbpir::CBPIR_FN_EXTERN;
+    }
+
     enum class CAbiFamily { SysV, Aapcs64, Win64, Wasm };
     enum class CAbiPass { Direct, Sret, CallerCopy, Byval };
     struct CAbiPiece {
