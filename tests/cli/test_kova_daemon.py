@@ -566,6 +566,24 @@ class KovaDaemonTests(unittest.TestCase):
         self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         self.assertFalse(sock_path.exists())
 
+    def test_query_workspace_isolation(self):
+        sock = self._sock()
+        env = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock))
+
+        def check(name, value):
+            directory = self.root / name
+            directory.mkdir(exist_ok=True)
+            entry = directory / "app.kova"
+            if not entry.exists():
+                entry.write_text(f"package app\npub fn value() -> i64 {{ return {value} }}\n")
+            return json.loads(subprocess.check_output(
+                [KOVA, "daemon", "query-check", entry, "--json"], cwd=self.root, env=env, timeout=30
+            ))
+
+        self.assertEqual(check("first", 1)["recomputed_pkgs"], 1)
+        self.assertEqual(check("second", 2)["recomputed_pkgs"], 1)
+        self.assertEqual(check("first", 1)["recomputed_pkgs"], 0)
+
     def test_sysroot_build_and_daemon_persistent_query_check(self):
         std_dir = self.root / "mini_std"
         std_dir.mkdir()

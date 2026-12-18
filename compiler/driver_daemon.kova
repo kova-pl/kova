@@ -485,7 +485,7 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
                             start_ms: i64, idle_ttl_ms: i64,
                             orig_argc: i32, orig_c_argv: i64,
                             sessions: DomainVec[DaemonDevSession],
-                            query_state: DaemonQueryState,
+                            query_state: DaemonQueryState, workspaces: DomainVec[WorkspaceDb],
                             mut requests_served: i64, mut next_session_num: i64, mut last_activity_ms: i64,
                             exec_fn: fn(DomainVec[String], String) -> i64,
                             reset_fn: fn() -> void) -> DaemonConnOutcome {
@@ -517,7 +517,7 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
     }
     if req.op == "status" {
         let uptime = daemon_now_ms() - start_ms
-        let qstatus = daemon_query_status(query_state)
+        let qstatus = daemon_query_status(if workspaces.is_empty() { query_state } else { workspaces.index_get(workspaces.len() - 1).state })
         let resp = daemon_encode_status_response_with_query(pid, sock_path, compiler_digest, uptime, requests_served, idle_ttl_ms, sessions, qstatus)
         let _ = daemon_send_frame(client_fd, resp, daemon_deadline_ms(5000))
         return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
@@ -549,9 +549,7 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
         }
         requests_served += 1
         last_activity_ms = daemon_now_ms()
-        let qresp = daemon_query_check_entry(server_arena, query_state, req.cwd, req.entry_path, req.sysroot_path)
-        defer daemon_query_check_response_destroy(qresp)
-        let encoded = daemon_encode_query_check_response(qresp)
+        let encoded = workspace_query(server_arena, workspaces, compiler_exe, req)
         last_activity_ms = daemon_now_ms()
         let _ = daemon_send_frame(client_fd, encoded, daemon_deadline_ms(300000))
         return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
@@ -603,6 +601,11 @@ fn driver_daemon_serve(argv: DomainVec[String], ready_fd: i32, sock_override: St
         // Hold persistent QueryDb pre-hydrated with std.sysroot (if available) and bounded LRU.
         let query_state = daemon_query_state_new(compiler_exe)
         defer daemon_query_state_destroy(query_state)
+        let workspaces = DomainVec[WorkspaceDb].new()
+        defer {
+            for ws in workspaces { workspace_drop(ws) }
+            workspaces.drop()
+        }
 
         let orig_argv_storage = DomainVec[i64].new()
         let orig_c_argv = daemon_build_c_argv(argv, orig_argv_storage)
@@ -638,7 +641,7 @@ fn driver_daemon_serve(argv: DomainVec[String], ready_fd: i32, sock_override: St
             let conn_arena = ArenaMgr.unbounded()
             let outcome = with (mem: conn_arena) {
                 daemon_handle_connection(client_fd, server_arena, pid, sock_path, compiler_exe, compiler_digest,
-                    start_ms, idle_ttl_ms, orig_argc, orig_c_argv, sessions, query_state,
+                    start_ms, idle_ttl_ms, orig_argc, orig_c_argv, sessions, query_state, workspaces,
                     requests_served, next_session_num, last_activity_ms, exec_fn, reset_fn)
             }
             conn_arena.destroy()
@@ -841,7 +844,7 @@ pub fn driver_daemon_cli(argv: DomainVec[String], compiler: String,
         }
         let cwd = unsafe { keel_os_cwd() }
         let sysroot = if sysroot_override != "" { sysroot_override } else { daemon_env_get("KOVA_STD_SYSROOT") ?? { "" } }
-        let req = daemon_encode_query_check_request(compiler_digest, cwd, entry_path, sysroot)
+        let req = daemon_encode_query_check_request(compiler_digest, cwd, entry_path, sysroot, target, daemon_env_get("KOVA_CORO_MODE") ?? { "auto" })
         let raw = daemon_rpc(sock_path, req, 500, 300000) catch error {
             return driver_write("kova daemon: " + error + "\n", err, DRIVER_FAILURE)
         }
@@ -1041,7 +1044,7 @@ pub fn driver_daemon_try_query_check(argv: DomainVec[String], compiler: String,
                 let _ = daemon_spawn_detached(compiler_exe, sock_path, daemon_default_idle_secs())
             }
             let sysroot = daemon_env_get("KOVA_STD_SYSROOT") ?? { "" }
-            let req = daemon_encode_query_check_request(compiler_digest, cwd, entry_path, sysroot)
+            let req = daemon_encode_query_check_request(compiler_digest, cwd, entry_path, sysroot, "", daemon_env_get("KOVA_CORO_MODE") ?? { "auto" })
             if let Ok(raw) = daemon_rpc(sock_path, req, 300, 300000) {
                 if let Ok(qresp) = daemon_decode_query_check_response(raw) {
                     defer daemon_query_check_response_destroy(qresp)
