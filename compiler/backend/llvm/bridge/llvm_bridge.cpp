@@ -829,19 +829,34 @@ struct FoldCheckedOffset : llvm::OptionalPassInfoMixin<FoldCheckedOffset> {
         bool changed = false;
         for (auto& inst : llvm::instructions(fn)) {
             llvm::Value* pair;
-            llvm::ConstantInt* offset;
-            if (!match(&inst, m_Add(m_OneUse(m_ExtractValue<0>(m_Value(pair))), m_ConstantInt(offset))))
-                continue;
+            if (!match(&inst, m_OneUse(m_ExtractValue<0>(m_Value(pair))))) continue;
             auto* sum = llvm::dyn_cast<llvm::WithOverflowInst>(pair);
             if (!sum || sum->getBinaryOp() != llvm::Instruction::Add) continue;
             auto* base = llvm::dyn_cast<llvm::ConstantInt>(sum->getRHS());
             if (!base) continue;
-            // The check and the new add must agree even for an undef input.
-            auto* x = llvm::IRBuilder<>(sum).CreateFreeze(sum->getLHS());
-            sum->setArgOperand(0, x);
-            inst.dropPoisonGeneratingFlags();
-            inst.setOperand(0, x);
-            inst.setOperand(1, llvm::ConstantInt::get(fn.getContext(), base->getValue() + offset->getValue()));
+            auto* user = llvm::cast<llvm::Instruction>(*inst.user_begin());
+            llvm::ConstantInt* offset;
+            if (match(user, m_Add(m_Specific(&inst), m_ConstantInt(offset)))) {
+                // The check and the new add must agree even for an undef input.
+                auto* x = llvm::IRBuilder<>(sum).CreateFreeze(sum->getLHS());
+                sum->setArgOperand(0, x);
+                user->dropPoisonGeneratingFlags();
+                user->setOperand(0, x);
+                user->setOperand(1, llvm::ConstantInt::get(fn.getContext(), base->getValue() + offset->getValue()));
+            } else if (llvm::isa<llvm::StoreInst>(user)) {
+                // For power-of-two k dividing b, ((x + a) & -k) + b
+                // equals (x + (a + b)) & -k, independently of the check.
+                llvm::Value* x;
+                llvm::ConstantInt* mask;
+                if (!match(sum->getLHS(), m_And(m_Add(m_Value(x), m_ConstantInt(offset)), m_ConstantInt(mask))) ||
+                    !mask->getValue().isNegatedPowerOf2() || !(base->getValue() & ~mask->getValue()).isZero() ||
+                    !llvm::isGuaranteedNotToBeUndefOrPoison(x)) continue;
+                llvm::IRBuilder<> builder(&inst);
+                auto* combined = llvm::ConstantInt::get(fn.getContext(), base->getValue() + offset->getValue());
+                inst.replaceAllUsesWith(builder.CreateAnd(builder.CreateAdd(x, combined), mask));
+            } else {
+                continue;
+            }
             changed = true;
         }
         return changed ? llvm::PreservedAnalyses::allInSet<llvm::CFGAnalyses>() : llvm::PreservedAnalyses::all();
