@@ -607,6 +607,15 @@ pub fn lil_find_debug_runtime_dylib(libs: LilNativeRuntimeLibs) -> String {
     return ""
 }
 
+fn lil_append_runtime_archive(args: DomainVec[String], library: String, format: String, shared: bool, is_macos: bool) {
+    if library == "" { return }
+    if shared {
+        if is_macos { args.push("-load_hidden") }
+        else if format == "linux" { args.push("--exclude-libs=" + host_path_basename(library)) }
+    }
+    args.push(library)
+}
+
 pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], options: LilBackendOptions, target: LilTarget,
                      roots: LilRoots, shared: bool, output: String) -> Result[void, String] {
     let format = unsafe { keel_rt_host_os() }
@@ -618,6 +627,7 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
         lil_resolve_linux_static_sysroot(lil_linux_arch(target), roots, shared, options.libraries, false, options.libc_mode)
     } else { "" }
     let is_macos = format == "macos" || format == "darwin"
+    let enable_icf = options.opt_level > 0 && unsafe { keel_env_get("KOVA_NO_ICF") } != "1"
     let debug_fast_link = options.opt_level == 0 && !shared && !options.self_link &&
                           options.freestanding_archive == "" && options.sanitizer == 0 &&
                           static_sysroot == "" &&
@@ -634,6 +644,7 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
         if sdk != "" { args.push("-syslibroot"); args.push(sdk) }
         if !debug_fast_link { args.push("-dead_strip") }
         if options.macho_hotpatch { args.push("-no_deduplicate") }
+        else if enable_icf { args.push("--icf=safe") }
         if options.self_link && !shared { args.push("-stack_size"); args.push("0x2000000") }
         if shared { args.push("-install_name"); args.push("@rpath/" + host_path_basename(output)) }
         if debug_dylib != "" {
@@ -647,10 +658,11 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
             args.push(if options.self_link { "/STACK:33554432" } else { "/STACK:8388608" })
         }
         lil_append_windows_link_flags(args)
-        if options.opt_level > 0 { args.push("/OPT:ICF") }
+        if enable_icf { args.push("/OPT:ICF") }
         let bundled_win = lil_bundled_sysroot(roots, "windows-x86_64")
         if bundled_win != "" { args.push("/libpath:" + bundled_win) }
     } else if format == "linux" {
+        if enable_icf { args.push("--icf=safe") }
         if static_sysroot != "" {
             let rcrt = host_path_join(static_sysroot, "rcrt1.o")
             let static_pie = !options.self_link && lil_file_exists(rcrt)
@@ -711,14 +723,9 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
     } else {
         // The static runtime serves this image's exports without adding its own
         // entry points to the shared library's public ABI.
-        for library in [libs.full, libs.kova_core, libs.crypto] {
-            if library == "" { continue }
-            if shared {
-                if is_macos { args.push("-load_hidden") }
-                else if format == "linux" { args.push("--exclude-libs=" + host_path_basename(library)) }
-            }
-            args.push(library)
-        }
+        lil_append_runtime_archive(args, libs.full, format, shared, is_macos)
+        lil_append_runtime_archive(args, libs.kova_core, format, shared, is_macos)
+        lil_append_runtime_archive(args, libs.crypto, format, shared, is_macos)
     }
     if is_macos { args.push("-lSystem") }
     else if format == "windows" {

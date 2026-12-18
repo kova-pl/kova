@@ -151,6 +151,7 @@ inline constexpr uint32_t CBPIR_FN_TLS_CELL        = 1u << 18;
 inline constexpr uint32_t CBPIR_FN_DPS_SRET        = 1u << 19;
 inline constexpr uint32_t CBPIR_FN_COMPACT_RESULT  = 1u << 20;
 inline constexpr uint32_t CBPIR_FN_SL_ENTRY        = 1u << 21;
+inline constexpr uint32_t CBPIR_FN_OPTSIZE         = 1u << 23;
 
 // ---------------------------------------------------------------------------
 // Block Flags (CbpirBlock::flags)

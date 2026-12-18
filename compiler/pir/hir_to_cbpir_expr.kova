@@ -24,7 +24,7 @@ import stage1.kova_hir_model.{
     HIR_STMT_EXPR, HIR_STMT_FOR, HIR_STMT_LET, HIR_STMT_RETURN, HIR_STMT_WHILE,
 }
 import stage1.kova_hir_pool.{
-    HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
+    HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_VOID,
     HIR_TY_DYN, HIR_TY_FNPTR, HIR_TY_OPT, HIR_TY_RES, HIR_TY_STRUCT, HIR_TY_TUPLE,
     TypeId, hir_fmt_i64, hir_i64,
 }
@@ -58,7 +58,9 @@ import stage1.pir.cbpir_format.{
     CBPIR_XTAG_TYPE, CBPIR_XTAG_VALUE,
 }
 import stage1.pir.hir_to_cbpir_agg.{
-    H2C_TOK_AMP, H2C_TOK_BANG, H2C_TOK_EQ, H2C_TOK_MINUS, H2C_TOK_STAR, H2C_TOK_TILDE,
+    H2C_TOK_AMP, H2C_TOK_ANDAND, H2C_TOK_BANG, H2C_TOK_EQ, H2C_TOK_EQEQ, H2C_TOK_GE,
+    H2C_TOK_GT, H2C_TOK_LE, H2C_TOK_LT, H2C_TOK_MINUS, H2C_TOK_NE, H2C_TOK_OROR,
+    H2C_TOK_PLUS, H2C_TOK_STAR, H2C_TOK_TILDE,
     H2cCtx, PodBuilder,
     h2c_bin_opcode, h2c_canonical_fn_name, h2c_find_proj_id,
     h2c_get_or_emit_sl_sync_thunk, h2c_get_or_emit_sl_vinit_decl, h2c_i64,
@@ -79,6 +81,99 @@ import stage1.pir.hir_to_cbpir_stmt.{
 
 import stage1.pir.hir_to_cbpir_match.{h2c_lower_complex_match, h2c_lower_pat_arm_block, h2c_pat_is_complex}
 
+fn h2c_try_eval_const_i64(ctx: H2cCtx, expr_id: u32, depth: i64) -> Option[i64] {
+    if depth > 12 || expr_id == HIR_NONE || hir_i64(expr_id) >= ctx.hir.exprs.len() { return None }
+    let e = ctx.hir.exprs.index_get(hir_i64(expr_id))
+    if e.type_id != HIR_TID_I64 { return None }
+    if e.kind == HIR_EXPR_INT {
+        return Some(builtin.bitcast[i64](h2c_parse_int_u64(ctx.hir.pool.sym_text(e.data0))))
+    }
+    if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == H2C_TOK_MINUS {
+        if let Some(v) = h2c_try_eval_const_i64(ctx, e.data1, depth + 1) {
+            if v != -9223372036854775807 - 1 { return Some(-v) }
+        }
+    }
+    return None
+}
+
+fn h2c_try_eval_const_bool(ctx: H2cCtx, expr_id: u32, depth: i64) -> Option[bool] {
+    if depth > 12 || expr_id == HIR_NONE || hir_i64(expr_id) >= ctx.hir.exprs.len() { return None }
+    let e = ctx.hir.exprs.index_get(hir_i64(expr_id))
+    if e.type_id != HIR_TID_BOOL { return None }
+    if e.kind == HIR_EXPR_BOOL { return Some(e.data0 != 0) }
+    if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == H2C_TOK_BANG {
+        if let Some(b) = h2c_try_eval_const_bool(ctx, e.data1, depth + 1) { return Some(!b) }
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        let op = hir_i64(e.data0)
+        if op == H2C_TOK_ANDAND {
+            if let Some(lb) = h2c_try_eval_const_bool(ctx, e.data1, depth + 1) {
+                if !lb { return Some(false) }
+                return h2c_try_eval_const_bool(ctx, e.data2, depth + 1)
+            }
+        } else if op == H2C_TOK_OROR {
+            if let Some(lb) = h2c_try_eval_const_bool(ctx, e.data1, depth + 1) {
+                if lb { return Some(true) }
+                return h2c_try_eval_const_bool(ctx, e.data2, depth + 1)
+            }
+        } else if op == H2C_TOK_EQEQ || op == H2C_TOK_NE || op == H2C_TOK_LT ||
+                  op == H2C_TOK_LE || op == H2C_TOK_GT || op == H2C_TOK_GE {
+            if let Some(lv) = h2c_try_eval_const_i64(ctx, e.data1, depth + 1) {
+                if let Some(rv) = h2c_try_eval_const_i64(ctx, e.data2, depth + 1) {
+                    if op == H2C_TOK_EQEQ { return Some(lv == rv) }
+                    if op == H2C_TOK_NE { return Some(lv != rv) }
+                    if op == H2C_TOK_LT { return Some(lv < rv) }
+                    if op == H2C_TOK_LE { return Some(lv <= rv) }
+                    if op == H2C_TOK_GT { return Some(lv > rv) }
+                    return Some(lv >= rv)
+                }
+            }
+        }
+    }
+    return None
+}
+
+fn h2c_cold_block(hir: TypedHir, bid: u32) -> bool {
+    if bid == HIR_NONE || hir_i64(bid) >= hir.blocks.len() { return false }
+    let blk = hir.blocks.index_get(hir_i64(bid))
+    let mut id = blk.tail_expr
+    if id == HIR_NONE && blk.stmt_len > 0 {
+        let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start + blk.stmt_len - 1))
+        if hir_i64(sid) >= hir.stmts.len() { return false }
+        let st = hir.stmts.index_get(hir_i64(sid))
+        if st.kind != HIR_STMT_RETURN && st.kind != HIR_STMT_EXPR { return false }
+        id = st.data0
+    }
+    if id == HIR_NONE || hir_i64(id) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(id))
+    if e.kind == HIR_EXPR_ENUM_CTOR { return hir.pool.sym_text(e.data0) == "Err" }
+    if e.kind == HIR_EXPR_CALL && (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+        let name = hir.pool.sym_text(e.data3)
+        return name == "trap" || name == "panic" || name == "todo" || name == "unreachable"
+    }
+    return false
+}
+
+fn h2c_immediate_payload(hir: TypedHir, e: HirExpr) -> u32 {
+    if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.exprs.len() { return HIR_NONE }
+    let ctor = hir.exprs.index_get(hir_i64(e.data0))
+    if ctor.kind != HIR_EXPR_ENUM_CTOR || hir.pool.is_error_or_unknown(e.type_id) { return HIR_NONE }
+    let ty = hir.pool.type_row(ctor.type_id)
+    let name = hir.pool.sym_text(ctor.data0)
+    let mut id = HIR_NONE
+    if ty.kind == HIR_TY_OPT && name == "None" && ctor.data2 == 0 && e.kind == HIR_EXPR_ORELSE {
+        id = e.data1
+    } else if (ty.kind == HIR_TY_OPT && name == "Some") ||
+              (ty.kind == HIR_TY_RES && name == "Ok" && e.kind == HIR_EXPR_TRY) {
+        // Builtin constructors store the expression in data1 even when data2 is zero.
+        if ty.first != e.type_id { return HIR_NONE }
+        id = ctor.data1
+    }
+    if id == HIR_NONE || hir_i64(id) >= hir.exprs.len() { return HIR_NONE }
+    if hir.exprs.index_get(hir_i64(id)).type_id != e.type_id { return HIR_NONE }
+    return id
+}
+
 pub fn h2c_lower_expr_hook_cb(ctx: H2cCtx, pb: PodBuilder, expr_id: u32) -> Result[(u32, PodBuilder), String] {
     let mut mctx = ctx
     let mut mpb = pb
@@ -90,7 +185,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         let vid = pb.emit_val(CBPIR_OP_VOID_VAL, 0, ctx.void_tid, 0, 0, 0, AstSpan { tok_start: 0, tok_end: 0, file_id: 0 })
         return Ok((vid, pb))
     }
-    let e = ctx.hir.exprs.index_get(hir_i64(expr_id))
+    let mut e = ctx.hir.exprs.index_get(hir_i64(expr_id))
     let cb_ty = h2c_map_ty(ctx, e.type_id)
     if h2c_is_affine_cbpir_ty(ctx, cb_ty) {
         pb.pinned = true
@@ -98,7 +193,27 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
 
     let mut out_id: u32 = CBPIR_NONE
 
-    if e.kind == HIR_EXPR_VOID || e.kind == HIR_EXPR_ERROR {
+    let mut selected = HIR_NONE
+    if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_ORELSE {
+        selected = h2c_immediate_payload(ctx.hir, e)
+    } else if e.kind == HIR_EXPR_IF && (e.flags & AST_FLAG_LET_FORM) == 0 {
+        if let Some(taken) = h2c_try_eval_const_bool(ctx, e.data0, 0) {
+            if taken {
+                // Reuse normal scoped block lowering, including void statements and cleanups.
+                e.kind = HIR_EXPR_BLOCK
+                e.data0 = e.data1
+            } else if e.data2 != HIR_NONE {
+                selected = e.data2
+            } else if cb_ty == ctx.void_tid {
+                e.kind = HIR_EXPR_VOID
+            }
+        }
+    }
+    if selected != HIR_NONE {
+        let r = h2c_lower_expr_with_expected(mut ctx, pb, selected, e.type_id)?
+        out_id = r.0
+        pb = r.1
+    } else if e.kind == HIR_EXPR_VOID || e.kind == HIR_EXPR_ERROR {
         out_id = pb.emit_val(CBPIR_OP_VOID_VAL, 0, cb_ty, 0, 0, 0, e.span)
     } else if e.kind == HIR_EXPR_INT {
         let bits = h2c_parse_int_u64(ctx.hir.pool.sym_text(e.data0))
@@ -561,9 +676,24 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         }
     } else if e.kind == HIR_EXPR_IF {
         let rc = h2c_lower_expr(mut ctx, pb, e.data0)?
-        let cond_id = rc.0
+        let mut cond_id = rc.0
         pb = rc.1
         let is_let_form = (e.flags & AST_FLAG_LET_FORM) != 0 && e.data3 != HIR_NONE && hir_i64(e.data3) < ctx.hir.pats.len()
+        if !is_let_form && hir_i64(e.data0) < ctx.hir.exprs.len() {
+            let cond = ctx.hir.exprs.index_get(hir_i64(e.data0))
+            if (cond.flags & (HIR_EFLAG_LIKELY | HIR_EFLAG_UNLIKELY)) == 0 {
+                let cold_then = h2c_cold_block(ctx.hir, e.data1)
+                let mut cold_else = false
+                if e.data2 != HIR_NONE && hir_i64(e.data2) < ctx.hir.exprs.len() {
+                    let alt = ctx.hir.exprs.index_get(hir_i64(e.data2))
+                    cold_else = alt.kind == HIR_EXPR_BLOCK && h2c_cold_block(ctx.hir, alt.data0)
+                }
+                if cold_then != cold_else {
+                    let hint = if cold_then { CBPIR_IF_UNLIKELY } else { CBPIR_IF_LIKELY }
+                    cond_id = pb.emit_val(CBPIR_OP_BRANCH_HINT, hint, ctx.bool_tid, cond_id, 0, 0, e.span)
+                }
+            }
+        }
         let rt = if is_let_form {
             h2c_lower_pat_arm_block(mut ctx, pb, e.data3, e.data1, true, e.span)?
         } else {
