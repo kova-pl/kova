@@ -4,7 +4,7 @@ package std.sync
 
 import std.time.{Deadline}
 import channel
-import std.sync.atomic.owners.{AtomicLockOwner}
+import std.sync.atomic.owners.{LockRefs}
 
 import std.mem.{__alloc_state, __free_state}
 import std.internal.rt.{keel_sync_completion_create, keel_sync_completion_complete}
@@ -177,7 +177,8 @@ impl[T] LockSlot[T] {
     }
 
     pub fn set(self, move value: T) {
-        builtin.drop_in_place[T](self.replace(move value))
+        let old = self.replace(move value)
+        builtin.drop_in_place[T](move old)
     }
 
     pub fn destroy(self) {
@@ -436,21 +437,39 @@ impl[T] OnceState[T] {
 /// or unwind, leaving an empty slot available for retry. Do not reenter
 /// the same lock from its initializer. Value-returning methods require Copy.
 @experimental(reason: "Once initialization API may change")
-pub type OnceLock[T] = AtomicLockOwner[OnceState[T]]
+@unique
+pub struct OnceLock[T] {
+    refs: LockRefs,
+    state: OnceState[T],
+}
 
-impl[T] AtomicLockOwner[OnceState[T]] {
+impl[T] Drop for OnceLock[T] {
+    fn drop(move self) {
+        if self.refs.release_last() { self.state.destroy() }
+    }
+}
+
+impl[T] OnceLock[T] {
+    pub fn retain(self) -> OnceLock[T] {
+        return OnceLock[T] { refs: self.refs.retain(), state: self.state }
+    }
+
+    pub fn destroy(move self) {
+        self.drop()
+    }
+
     pub fn new() -> OnceLock[T] {
         let slot = Mutex[Option[T]].new(None)
         errdefer slot.destroy()
-        return AtomicLockOwner[OnceState[T]].create_owner(OnceState[T] { slot: slot })
+        return OnceLock[T] { refs: LockRefs.new(), state: OnceState[T] { slot: slot } }
     }
 
-    pub fn get(self) -> Option[T] { return self.shared_state().slot.get() }
+    pub fn get(self) -> Option[T] { return self.state.slot.get() }
 
     /// Borrow an initialized payload, including unique values, under the
     /// gate. Neither callback may reenter the same lock.
     pub fn with_or_init[R](self, init: fn() -> T, visit: fn(T) -> R) -> R {
-        let slot = self.shared_state().slot
+        let slot = self.state.slot
         let guard = slot.lock()
         defer guard.drop()
         if !slot.cell.read[bool](|current| { current.is_some() }) {
@@ -463,7 +482,7 @@ impl[T] AtomicLockOwner[OnceState[T]] {
     }
 
     pub fn get_or_init(self, init: fn() -> T) -> T {
-        let slot = self.shared_state().slot
+        let slot = self.state.slot
         let guard = slot.lock()
         defer guard.drop()
         if let Some(value) = slot.cell.get() { return value }
@@ -473,7 +492,7 @@ impl[T] AtomicLockOwner[OnceState[T]] {
     }
 
     pub fn get_or_try_init[E](self, init: fn() -> Result[T, E]) -> Result[T, E] {
-        let slot = self.shared_state().slot
+        let slot = self.state.slot
         let guard = slot.lock()
         defer guard.drop()
         if let Some(value) = slot.cell.get() { return Ok(value) }
@@ -537,9 +556,27 @@ impl BarrierState {
 /// Only the last arrival receives true. Every round needs all participants.
 /// On a fixed worker pool, provision enough workers to run every participant.
 @experimental(reason: "Barrier API may change")
-pub type Barrier = AtomicLockOwner[BarrierState]
+@unique
+pub struct Barrier {
+    refs: LockRefs,
+    state: BarrierState,
+}
 
-impl AtomicLockOwner[BarrierState] {
+impl Drop for Barrier {
+    fn drop(move self) {
+        if self.refs.release_last() { self.state.destroy() }
+    }
+}
+
+impl Barrier {
+    pub fn retain(self) -> Barrier {
+        return Barrier { refs: self.refs.retain(), state: self.state }
+    }
+
+    pub fn destroy(move self) {
+        self.drop()
+    }
+
     pub fn new(parties: i64) -> Barrier {
         assert_msg(parties > 0, "barrier needs at least one participant")
         let admission = Semaphore.new(parties)
@@ -548,13 +585,13 @@ impl AtomicLockOwner[BarrierState] {
         errdefer ready.destroy()
         let inside = Mutex[i64].new(0)
         errdefer inside.destroy()
-        return AtomicLockOwner[BarrierState].create_owner(BarrierState {
+        return Barrier { refs: LockRefs.new(), state: BarrierState {
             parties: parties, admission: admission, ready: ready, inside: inside,
-        })
+        } }
     }
 
     pub fn wait(self) -> bool {
-        let state = self.shared_state()
+        let state = self.state
         state.admission.acquire()
         let leader = state.inside.update(|n| { n + 1 }) == state.parties
         if leader {
