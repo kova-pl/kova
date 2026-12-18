@@ -6,6 +6,7 @@ import std.bytes.{Bytes}
 import std.io.{IoErr}
 import std.time.{Deadline}
 
+extern "C" fn keel_cap_require(bit: u64) -> bool
 extern "C" fn kova_pal_host_posix() -> i32
 extern "C" fn kova_pal_unix_bind(path: String, length: i64) -> i32
 extern "C" fn keel_rt_host_unix_accept(fd: i32, timeout_ms: i64) -> i32
@@ -13,7 +14,7 @@ extern "C" fn kova_pal_host_unix_start(path: String) -> i64
 extern "C" fn kova_pal_host_unix_connected(fd: i32) -> bool
 
 @experimental(reason: "POSIX pathname sockets")
-pub enum UnixErr { Unsupported, InvalidPath, System, Io(IoErr) }
+pub enum UnixErr { Unsupported, PermissionDenied, InvalidPath, System, Io(IoErr) }
 
 @experimental(reason: "POSIX pathname sockets")
 @unique
@@ -25,6 +26,8 @@ pub struct UnixStream { fd: i32 }
 
 impl UnixListener {
     pub fn bind(path: String) -> Result[UnixListener, UnixErr] {
+        // Creating a pathname socket needs both listen and filesystem write.
+        if !unsafe { keel_cap_require(8) && keel_cap_require(2) } { return Err(UnixErr.PermissionDenied) }
         let fd = unsafe { kova_pal_unix_bind(path, path.len()) }
         if fd == -3 { return Err(UnixErr.Unsupported) }
         if fd < 0 { return Err(UnixErr.System) }
@@ -41,12 +44,13 @@ impl UnixListener {
         }
     }
 
-    pub fn close(move self) { close_fd(self.fd) }
+    pub fn close(move self) { self.drop() }
 }
 
 impl UnixStream {
     pub fn connect(path: String, limit: Deadline) -> Result[UnixStream, UnixErr] {
         if unsafe { kova_pal_host_posix() } == -3 { return Err(UnixErr.Unsupported) }
+        if !unsafe { keel_cap_require(4) } { return Err(UnixErr.PermissionDenied) }
         if path == "" { return Err(UnixErr.InvalidPath) }
         let bytes = path.as_bytes()
         for i in 0..bytes.len() {
@@ -77,5 +81,13 @@ impl UnixStream {
         return write_socket(self.fd, mut src, limit)
     }
 
-    pub fn close(move self) { close_fd(self.fd) }
+    pub fn close(move self) { self.drop() }
+}
+
+impl Drop for UnixListener {
+    fn drop(move self) { close_fd(self.fd) }
+}
+
+impl Drop for UnixStream {
+    fn drop(move self) { close_fd(self.fd) }
 }

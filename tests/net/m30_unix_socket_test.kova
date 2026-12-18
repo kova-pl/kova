@@ -50,3 +50,36 @@ fn echo() {
     }
     assert(mgr.join(limit()))
 }
+
+extern "C" fn fcntl(fd: i32, command: i32) -> i32
+
+fn open_count() -> i64 {
+    let mut count = 0
+    for i in 0..512 {
+        if unsafe { fcntl(builtin.lossy_to[i32](i), 1) } >= 0 { count += 1 }
+    }
+    return count
+}
+
+@test("idle read times out, then peer close delivers EOF without leaking sockets")
+fn idle_read() {
+    let path = "/tmp/kova-idle-" + fmt_i64(current_pid()) + ".sock"
+    let listener = UnixListener.bind(path) catch { assert(false); return }
+    defer { unsafe { let _ = keel_rt_host_unlink(path) } }
+    defer listener.close()
+    let mut data = Bytes.with_capacity(16)
+    defer data.drop()
+    for i in 0..10 {
+        let before = open_count()
+        let peer = UnixStream.connect(path, limit()) catch { assert(false); return }
+        let stream = listener.accept(limit()) catch { assert(false); return }
+        match stream.read(mut data, Deadline.after(Duration.from_ms(5))) {
+            Err(e) => assert(e == IoErr.TimedOut),
+            Ok(_) => assert(false),
+        }
+        peer.close()
+        assert((stream.read(mut data, limit()) catch { assert(false); return }) == 0)
+        stream.close()
+        if i > 0 { assert_eq(open_count(), before) }
+    }
+}
