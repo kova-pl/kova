@@ -25,17 +25,19 @@ import stage1.direct_x86_64.x64_isa.{
 import stage1.pir.cbpir_format.{
     CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
     CBPIR_FN_IMPORTED, CBPIR_FN_TLS_CELL, CBPIR_IF_AUX_A, CBPIR_IF_NSW, CBPIR_IF_NUW,
-    CBPIR_IF_SCOPED, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_AGGREGATE, CBPIR_OP_BITCAST,
-    CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_BLOCK,
-    CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST,
-    CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_DIV, CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT,
-    CBPIR_OP_EXTRACT, CBPIR_OP_FIELD, CBPIR_OP_GT, CBPIR_OP_IF_EXPR, CBPIR_OP_LE,
-    CBPIR_OP_LET, CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MUL,
-    CBPIR_OP_NE, CBPIR_OP_NEG, CBPIR_OP_NOP, CBPIR_OP_NOT, CBPIR_OP_PARAM,
-    CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_SHL, CBPIR_OP_SHR,
-    CBPIR_OP_SUB, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WHILE,
-    CBPIR_OP_WIDEN, CBPIR_OP_WITH_EXPR, CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM,
-    CBPIR_XTAG_VALUE, CbpirFuncDecl, CbpirInst, CbpirPod,
+    CBPIR_IF_SCOPED, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_AGGREGATE, CBPIR_OP_ARRAY_GET,
+    CBPIR_OP_ARRAY_LIT, CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_ARRAY_SUB, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND,
+    CBPIR_OP_BIT_NOT, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_BLOCK, CBPIR_OP_BRANCH,
+    CBPIR_OP_BRANCH_HINT, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CONST,
+    CBPIR_OP_COPY, CBPIR_OP_DIV, CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT,
+    CBPIR_OP_FIELD, CBPIR_OP_GT, CBPIR_OP_IF_EXPR, CBPIR_OP_LE, CBPIR_OP_LET,
+    CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MUL, CBPIR_OP_NE,
+    CBPIR_OP_NEG, CBPIR_OP_NOP, CBPIR_OP_NOT, CBPIR_OP_PARAM, CBPIR_OP_REM,
+    CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_SLICE_INDEX,
+    CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT, CBPIR_OP_SLICE_SUB, CBPIR_OP_SUB, CBPIR_OP_UPDATE,
+    CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WHILE, CBPIR_OP_WIDEN, CBPIR_OP_WITH_EXPR,
+    CBPIR_TY_ARRAY, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK,
+    CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CbpirFuncDecl, CbpirInst, CbpirPod,
 }
 import stage1.storage.vec.{
     DomainVec,
@@ -513,6 +515,94 @@ fn instruction(b: Body, idx: i64) -> Result[Slot, DirectError] {
             if arg.tag == CBPIR_XTAG_BLOCK { body = arg.payload }
         }
         return block(b, body)
+    } else if op == CBPIR_OP_ARRAY_LIT || op == CBPIR_OP_ARRAY_REPEAT || op == CBPIR_OP_SLICE_LIT {
+        let args = DomainVec[TaggedArg].new()
+        defer args.drop()
+        cur.parse_tagged_args(ins.op0, ins.op1, args)?
+        let elem = home(cur, (cur.type_row(dst.tid)?).first, 0)?
+        let n = elem.size
+        if n <= 0 || args.len() == 0 { return Err(DirectError.Fallback("array layout")) }
+        if op == CBPIR_OP_ARRAY_REPEAT {
+            if args.len() < 2 { return Err(DirectError.InvalidCbpir("array repeat")) }
+            let v = value(b, args.index_get(1).payload)?
+            if v.size < n { return Err(DirectError.Fallback("array element conversion")) }
+            if dst.size > 0 {
+                c.lea_mem(a, sp, dst.off)
+                c.mov_ri64(reg_rcx(), builtin.bitcast[u64](dst.size / n))
+                let loop = c.new_label()
+                c.bind_label(loop)
+                copy_bytes(c, a, 0, sp, v.off, n)
+                c.add_ri64(a, n)
+                c.sub_ri64(reg_rcx(), 1)
+                c.jcc_label(X64Cond.Ne, loop)
+            }
+        } else {
+            let slice = op == CBPIR_OP_SLICE_LIT
+            let count = args.len() - 1
+            if slice {
+                c.mov_ri64(reg_rcx(), 0)
+                c.mov_ri64(reg_rdx(), builtin.bitcast[u64](count * n))
+                c.call_sym(b.unit.intern_sym("keel_arena_alloc"))
+                c.store_mem(a, sp, dst.off, 8)
+                c.mov_ri64(a, builtin.bitcast[u64](count))
+                c.store_mem(a, sp, dst.off + 8, 8)
+            } else if count * n != dst.size { return Err(DirectError.Fallback("array length")) }
+            for i in 0..count {
+                let v = value(b, args.index_get(i + 1).payload)?
+                if v.size != n { return Err(DirectError.Fallback("element size")) }
+                if slice {
+                    c.load_mem(a, sp, dst.off, 8, false)
+                    copy_bytes(c, a, i * n, sp, v.off, n)
+                } else { copy_bytes(c, sp, dst.off + i * n, sp, v.off, n) }
+            }
+        }
+    } else if op == CBPIR_OP_ARRAY_GET || op == CBPIR_OP_SLICE_INDEX || op == CBPIR_OP_SLICE_LEN ||
+              op == CBPIR_OP_ARRAY_SUB || op == CBPIR_OP_SLICE_SUB {
+        let args = DomainVec[TaggedArg].new()
+        defer args.drop()
+        cur.parse_tagged_args(ins.op0, ins.op1, args)?
+        let range = op == CBPIR_OP_ARRAY_SUB || op == CBPIR_OP_SLICE_SUB
+        let need = if range { 3 } else if op == CBPIR_OP_SLICE_LEN { 1 } else { 2 }
+        if args.len() < need { return Err(DirectError.InvalidCbpir("index operands")) }
+        let v = value(b, args.index_get(0).payload)?
+        let t = cur.type_row(v.tid)?
+        if t.kind != CBPIR_TY_ARRAY && t.kind != CBPIR_TY_SLICE && t.kind != CBPIR_TY_SLICE_MUT {
+            return Err(DirectError.Fallback("non-slice index"))
+        }
+        let n = (home(cur, t.first, 0)?).size
+        if n == 0 { return Err(DirectError.Fallback("zero-size array element")) }
+        let mut first = dst
+        let mut last = dst
+        if need >= 2 { first = value(b, args.index_get(1).payload)? }
+        if range { last = value(b, args.index_get(2).payload)? }
+        if t.kind == CBPIR_TY_ARRAY {
+            c.lea_mem(a, sp, v.off)
+            c.mov_ri64(reg_rdx(), builtin.bitcast[u64](v.size / n))
+        } else {
+            c.load_mem(a, sp, v.off, 8, false)
+            c.load_mem(reg_rdx(), sp, v.off + 8, 8, false)
+        }
+        if op == CBPIR_OP_SLICE_LEN {
+            c.store_mem(reg_rdx(), sp, dst.off, 8)
+            return Ok(dst)
+        }
+        load(c, reg_rcx(), first)
+        if range {
+            load(c, reg_r10(), last)
+            c.alu_rr(ALU_CMP, reg_r10(), reg_rdx(), 64)
+            trap_if(b, X64Cond.A, 2, "slice range out of bounds")?
+            c.sub_rr64(reg_r10(), reg_rcx())
+            trap_if(b, X64Cond.B, 2, "slice range out of bounds")?
+            c.store_mem(reg_r10(), sp, dst.off + 8, 8)
+        } else {
+            c.alu_rr(ALU_CMP, reg_rcx(), reg_rdx(), 64)
+            trap_if(b, X64Cond.Ae, 2, "slice index out of bounds")?
+        }
+        c.mov_ri64(reg_rdx(), builtin.bitcast[u64](n))
+        c.imul_rr64(reg_rcx(), reg_rdx())
+        c.add_rr64(a, reg_rcx())
+        if range { c.store_mem(a, sp, dst.off, 8) }
+        else { copy_bytes(c, sp, dst.off, a, 0, dst.size) }
     } else if op == CBPIR_OP_LET {
         let v = value(b, ins.op1)?
         b.locals.push(Binding { name: ins.op0, slot: v })
