@@ -449,6 +449,16 @@ pub fn popcount_u64(word: u64) -> i64 {
     return builtin.bitcast[i64](sum)
 }
 
+@no_suspend
+fn bitset_trailing_zeros_u64(word: u64) -> i64 {
+    if word == 0 {
+        return 64
+    }
+    let one: u64 = 1
+    let all_ones: u64 = 18446744073709551615
+    return popcount_u64((word - one) & (all_ones ^ word))
+}
+
 /// Fixed integer domain `[0, bit_len)` set (`COL-09`).
 /// Out-of-range operations return `Result[..., CollectionErrorKind]` and never
 /// silently grow the domain; only `resize` changes `bit_len`, keeping all tail
@@ -586,18 +596,33 @@ impl BitSet {
     }
 
     pub fn count(self) -> i64 {
-        let wc = self.words.len()
+        let words = self.words.as_slice()
+        let wc = words.len()
         let mut total = 0
         let mut i = 0
         while i < wc {
-            total += popcount_u64(self.words.as_slice()[i])
+            let word = words[i]
+            if word != 0 {
+                total += popcount_u64(word)
+            }
             i += 1
         }
         return total
     }
 
+    @no_alloc
+    @no_suspend
     pub fn is_empty(self) -> bool {
-        return self.count() == 0
+        let words = self.words.as_slice()
+        let wc = words.len()
+        let mut i = 0
+        while i < wc {
+            if words[i] != 0 {
+                return false
+            }
+            i += 1
+        }
+        return true
     }
 
     pub fn clear(mut self) -> void {
@@ -675,14 +700,28 @@ impl BitSet {
 
     /// Ascending domain order snapshot (`COL-09`).
     pub fn to_vec(self) -> Vec[i64] {
-        let mut out = Vec[i64].with_capacity(self.count())
-        let mut b = 0
-        while b < self.num_bits {
-            if self.contains(b) {
-                let bit = b
-                out.push(bit)
+        let total = self.count()
+        if total == 0 {
+            return Vec[i64].new()
+        }
+        let mut out = Vec[i64].with_capacity(total)
+        let words = self.words.as_slice()
+        let wc = words.len()
+        let one: u64 = 1
+        let mut w_idx = 0
+        while w_idx < wc {
+            let mut word = words[w_idx]
+            if word != 0 {
+                let base = w_idx * 64
+                while word != 0 {
+                    let bit = base + bitset_trailing_zeros_u64(word)
+                    if bit < self.num_bits {
+                        out.push(bit)
+                    }
+                    word = word & (word - one)
+                }
             }
-            b += 1
+            w_idx += 1
         }
         return out
     }
