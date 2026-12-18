@@ -28,6 +28,7 @@ import stage1.pir.pir_coro_frame.{
 }
 import stage1.pir.pir_coro_lower.{coro_emit_sl_destroy, coro_emit_sl_resume}
 import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 
 fn find_existing_decl(pool: CbpirInternPool, orig_fn_count: i64, name: String) -> u32 {
@@ -316,6 +317,18 @@ pub fn pir_coro_split_pool(pool: CbpirInternPool, mod_flags: u32) -> Result[u32,
     let sl_resume_map = DomainVec[u32].with_capacity(orig_fn_count + 1); defer sl_resume_map.drop()
     let sl_destroy_map = DomainVec[u32].with_capacity(orig_fn_count + 1); defer sl_destroy_map.drop()
 
+    let existing_decls = DomainMap[String, u32].with_capacity(64)
+    defer existing_decls.drop()
+    for ei in 0..orig_fn_count {
+        let efd = pool.funcs.index_get(ei)
+        if efd.pod_index == CBPIR_NONE {
+            let nstr = pool.sym_str(efd.name_sym)
+            if nstr != "" && !existing_decls.contains(nstr) { let _ = existing_decls.insert(nstr, cf_u32(ei)) }
+            let lstr = pool.sym_str(efd.link_sym)
+            if lstr != "" && !existing_decls.contains(lstr) { let _ = existing_decls.insert(lstr, cf_u32(ei)) }
+        }
+    }
+
     for fi in 0..orig_fn_count {
         if !may_susp.index_get(fi) {
             sl_init_map.push(CBPIR_NONE); sl_vinit_map.push(CBPIR_NONE); sl_cinit_map.push(CBPIR_NONE)
@@ -324,8 +337,8 @@ pub fn pir_coro_split_pool(pool: CbpirInternPool, mod_flags: u32) -> Result[u32,
         }
         let fd = pool.funcs.index_get(fi)
         let orig_name = pool.sym_str(fd.name_sym)
-        let vinit_existing = find_existing_decl(pool, orig_fn_count, orig_name + "$sl_vinit")
-        let cinit_existing = find_existing_decl(pool, orig_fn_count, orig_name + "$sl_init")
+        let vinit_existing = existing_decls.get(orig_name + "$sl_vinit") ?? { CBPIR_NONE }
+        let cinit_existing = existing_decls.get(orig_name + "$sl_init") ?? { CBPIR_NONE }
         sl_vinit_map.push(vinit_existing)
         sl_cinit_map.push(cinit_existing)
         let is_def = fd.pod_index != CBPIR_NONE && (fd.flags & CBPIR_FN_EXTERN) == 0 && (fd.flags & CBPIR_FN_IMPORTED) == 0
