@@ -216,17 +216,30 @@ fn check_arithmetic(fctx: FnLowerCtx, ins: CbpirInst) -> bool {
     return !fctx.is_raw_ssa && (ins.flags & (CBPIR_IF_NUW | CBPIR_IF_NSW)) == 0
 }
 
-fn fold_overflows(op: u16, lv: i64, rv: i64, uns: bool) -> bool {
+fn extend_constant(value: i64, bits: i64, uns: bool) -> i64 {
+    if bits == 64 { return value }
+    if uns { return value & ((1 << bits) - 1) }
+    let shift = 64 - bits
+    return (value << shift) >> shift
+}
+
+fn fold_checked(op: u16, lv: i64, rv: i64, bits: i64, uns: bool) -> Option[i64] {
+    let lhs = extend_constant(lv, bits, uns)
+    let rhs = extend_constant(rv, bits, uns)
     if uns {
-        let a = builtin.bitcast[u64](lv)
-        let b = builtin.bitcast[u64](rv)
+        let a = builtin.bitcast[u64](lhs)
+        let b = builtin.bitcast[u64](rhs)
         let result = if op == CBPIR_OP_ADD { a.checked_add(b) }
             else if op == CBPIR_OP_SUB { a.checked_sub(b) } else { a.checked_mul(b) }
-        return match result { Some(_) => false, None => true }
+        let value = builtin.bitcast[i64](result ?? { return None })
+        if value != extend_constant(value, bits, true) { return None }
+        return Some(value)
     }
-    let result = if op == CBPIR_OP_ADD { lv.checked_add(rv) }
-        else if op == CBPIR_OP_SUB { lv.checked_sub(rv) } else { lv.checked_mul(rv) }
-    return match result { Some(_) => false, None => true }
+    let result = if op == CBPIR_OP_ADD { lhs.checked_add(rhs) }
+        else if op == CBPIR_OP_SUB { lhs.checked_sub(rhs) } else { lhs.checked_mul(rhs) }
+    let value = result ?? { return None }
+    if value != extend_constant(value, bits, false) { return None }
+    return Some(value)
 }
 
 fn add_sub_fault(sub: bool, uns: bool) -> Cond {
@@ -360,15 +373,19 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
     let checked = (op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL) &&
         check_arithmetic(fctx, ins)
 
-    // Constant folding when both operands are compile-time immediates!
+    // Check at the declared width before returning an immediate.
     if let Operand.Imm(lv, _, _) = lhs.op {
         if let Operand.Imm(rv, _, _) = rhs.op {
-            if is64 && (op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL ||
-                op == CBPIR_OP_BIT_AND || op == CBPIR_OP_BIT_OR || op == CBPIR_OP_BIT_XOR) {
-                if checked && fold_overflows(op, lv, rv, is_uns) {
+            if checked {
+                let result = fold_checked(op, lv, rv, lhs_l.size * 8, is_uns)
+                let value = result ?? {
                     try emit_trap(fctx.code, unit, 3, "arithmetic overflow")
                     return Ok(EvalVal { op: Operand.Imm(0, width_u32, !is_uns), type_id: res_tid })
                 }
+                return Ok(EvalVal { op: Operand.Imm(value, width_u32, !is_uns), type_id: res_tid })
+            }
+            if is64 && (op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL ||
+                op == CBPIR_OP_BIT_AND || op == CBPIR_OP_BIT_OR || op == CBPIR_OP_BIT_XOR) {
                 let folded = if op == CBPIR_OP_ADD { lv.wrapping_add(rv) }
                     else if op == CBPIR_OP_SUB { lv.wrapping_sub(rv) }
                     else if op == CBPIR_OP_MUL { lv.wrapping_mul(rv) }
