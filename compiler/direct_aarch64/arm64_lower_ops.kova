@@ -179,6 +179,7 @@ const TRAP_ARITH: i64 = 1
 const TRAP_DIV_ZERO: i64 = 2
 const TRAP_REM_ZERO: i64 = 3
 const TRAP_DIV_OVERFLOW: i64 = 4
+const TRAP_SHIFT: i64 = 5
 
 fn emit_trap(code: CodeBuf, mut unit: ObjUnit, kind: i64, msg: String) -> Result[void, DirectError] {
     code.mov_imm64(X0, kind)
@@ -205,6 +206,7 @@ fn trap_if(fctx: FnLowerCtx, unit: ObjUnit, fault: Cond, reason: i64) -> Result[
     if reason == TRAP_DIV_ZERO { try emit_trap(code, unit, 4, "division by zero") }
     else if reason == TRAP_REM_ZERO { try emit_trap(code, unit, 4, "modulo by zero") }
     else if reason == TRAP_DIV_OVERFLOW { try emit_trap(code, unit, 3, "signed division overflow") }
+    else if reason == TRAP_SHIFT { try emit_trap(code, unit, 0, "shift count out of bounds") }
     else { try emit_trap(code, unit, 3, "arithmetic overflow") }
     code.bind_label(ok)
     return Ok(void)
@@ -455,27 +457,27 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
     } else if op == CBPIR_OP_BIT_XOR {
         let rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
         fctx.code.eor_reg(dst, rn, rm, is64)
-    } else if op == CBPIR_OP_SHL {
+    } else if op == CBPIR_OP_SHL || op == CBPIR_OP_SHR {
+        let bits = lhs_l.size * 8
         match rhs.op {
             Operand.Imm(sh, _, _) => {
-                let lim: i64 = if is64 { 63 } else { 31 }
-                fctx.code.lsl_imm(dst, rn, a64_i64_u32(sh & lim), is64)
+                if !fctx.is_raw_ssa && (sh < 0 || sh >= bits) {
+                    try emit_trap(fctx.code, unit, 0, "shift count out of bounds")
+                } else {
+                    let count = a64_i64_u32(if fctx.is_raw_ssa { sh & (bits - 1) } else { sh })
+                    if op == CBPIR_OP_SHL { fctx.code.lsl_imm(dst, rn, count, is64) }
+                    else if is_uns { fctx.code.lsr_imm(dst, rn, count, is64) }
+                    else { fctx.code.asr_imm(dst, rn, count, is64) }
+                }
             },
             _ => {
                 let rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
-                fctx.code.lslv_reg(dst, rn, rm, is64)
-            },
-        }
-    } else if op == CBPIR_OP_SHR {
-        match rhs.op {
-            Operand.Imm(sh, _, _) => {
-                let lim: i64 = if is64 { 63 } else { 31 }
-                if is_uns { fctx.code.lsr_imm(dst, rn, a64_i64_u32(sh & lim), is64) }
-                else { fctx.code.asr_imm(dst, rn, a64_i64_u32(sh & lim), is64) }
-            },
-            _ => {
-                let rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
-                if is_uns { fctx.code.lsrv_reg(dst, rn, rm, is64) }
+                if !fctx.is_raw_ssa {
+                    fctx.code.cmp_imm(rm, a64_i64_u32(bits), is64)
+                    try trap_if(fctx, unit, Cond.Cs, TRAP_SHIFT)
+                }
+                if op == CBPIR_OP_SHL { fctx.code.lslv_reg(dst, rn, rm, is64) }
+                else if is_uns { fctx.code.lsrv_reg(dst, rn, rm, is64) }
                 else { fctx.code.asrv_reg(dst, rn, rm, is64) }
             },
         }
@@ -1173,8 +1175,7 @@ fn checked_intop(cur: CbpirCursor, mut fctx: FnLowerCtx, ins: CbpirInst, a: Eval
 // ---------------------------------------------------------------------------
 // 128-bit Integer (i128 / u128) Lowering Helpers (AAPCS64 (lo, hi) pairs)
 // ---------------------------------------------------------------------------
-fn emit_i128_shift_const(code: CodeBuf, is_shl: bool, is_uns: bool, sh_raw: i64) {
-    let s = sh_raw & 127
+fn emit_i128_shift_const(code: CodeBuf, is_shl: bool, is_uns: bool, s: i64) {
     if s == 0 { return }
     if is_shl {
         if s < 64 {
@@ -1391,7 +1392,11 @@ fn emit_binary_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         fctx.ra.materialize_i128(fctx.code, lhs.op, X0, X1)
         match rhs.op {
             Operand.Imm(sh, _, _) => {
-                emit_i128_shift_const(fctx.code, is_shl, is_uns, sh)
+                if !fctx.is_raw_ssa && (sh < 0 || sh >= 128) {
+                    try emit_trap(fctx.code, unit, 0, "shift count out of bounds")
+                } else {
+                    emit_i128_shift_const(fctx.code, is_shl, is_uns, if fctx.is_raw_ssa { sh & 127 } else { sh })
+                }
             },
             _ => {
                 let rhs_l = try cur.type_layout(rhs.type_id)
@@ -1400,7 +1405,15 @@ fn emit_binary_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
                 } else {
                     fctx.ra.load_into_gp(fctx.code, rhs.op, X2)
                 }
-                fctx.code.and_imm_7f(X2, X2)
+                if !fctx.is_raw_ssa {
+                    if rhs_l.size == 16 {
+                        // A nonzero high limb forces C=1 (unsigned out of range).
+                        fctx.code.mov_imm64(X8, 128)
+                        fctx.code.cmp_imm(X3, 0, true)
+                        fctx.code.ccmp_reg(X2, X8, 2, Cond.Eq, true)
+                    } else { fctx.code.cmp_imm(X2, 128, true) }
+                    try trap_if(fctx, unit, Cond.Cs, TRAP_SHIFT)
+                } else { fctx.code.and_imm_7f(X2, X2) }
                 emit_i128_shift_var(fctx.code, is_shl, is_uns)
             },
         }
