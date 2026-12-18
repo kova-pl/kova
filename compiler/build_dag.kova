@@ -39,12 +39,12 @@ pub fn build_dag_depend(dag: BuildDag, consumer: i64, producer: i64) -> Result[v
 // the destination owns fresh edge vectors and survives destruction of source.
 pub fn build_dag_append(dag: BuildDag, source: BuildDag) -> Result[i64, String] {
     if source.names.len() != source.dependencies.len() { return Err("invalid build graph") }
-    let plan = try build_dag_plan(source, -1); defer build_plan_destroy(plan)
+    let plan = build_dag_plan(source, -1)?; defer build_plan_destroy(plan)
     let offset = dag.names.len(); let count = source.names.len(); let mut i = 0
     while i < count { let _id = build_dag_add(dag, source.names.index_get(i)); i += 1 }
     i = 0
     while i < count { let deps = source.dependencies.index_get(i); let mut j = 0
-        while j < deps.len() { try build_dag_depend(dag, offset + i, offset + deps.index_get(j)); j += 1 }
+        while j < deps.len() { build_dag_depend(dag, offset + i, offset + deps.index_get(j))?; j += 1 }
         i += 1
     }
     return Ok(offset)
@@ -100,7 +100,7 @@ pub fn build_dag_plan(dag: BuildDag, target: i64) -> Result[BuildPlan, String] {
     if target < -1 || target >= dag.names.len() { return Err("unknown build target") }
     let active = DomainVec[bool].new(); defer active.drop(); let mut id = 0
     while id < dag.names.len() { active.push(true); id += 1 }
-    let full = try build_schedule(dag, active)
+    let full = build_schedule(dag, active)?
     if target == -1 { return Ok(full) }
     build_plan_destroy(full); id = 0
     while id < active.len() { active.set(id, false); id += 1 }
@@ -202,7 +202,7 @@ fn build_sort_symbols(symbols: DomainVec[BuildSymbol]) -> Result[DomainVec[Build
 pub fn build_bmeta(pkg: String, symbols: DomainVec[BuildSymbol], artifact: String) -> Result[BuildBmeta, String] {
     if build_str_len(pkg) > 65535 { return Err("bmeta package name is too long") }
     if !build_str_eq(artifact, "") && !build_digest_valid(artifact) { return Err("invalid artifact digest") }
-    let sorted = try build_sort_symbols(symbols); let data = build_hash_frame("keel.bmeta.semantic.v1"); defer data.drop(); build_frame(data, pkg)
+    let sorted = build_sort_symbols(symbols)?; let data = build_hash_frame("keel.bmeta.semantic.v1"); defer data.drop(); build_frame(data, pkg)
     build_frame(data, build_i64_text(sorted.len())); let mut i = 0
     while i < sorted.len() {
         let symbol = sorted.index_get(i); build_frame(data, build_kind(symbol.kind)); build_frame(data, symbol.name); build_frame(data, symbol.signature)
@@ -289,13 +289,13 @@ fn build_canonical_value(text: String, depth: i64) -> Result[String, String] {
     let values = DomainVec[String].new(); defer names.drop(); defer values.drop()
     if first == 123 { cursor.expect_object_start() catch { return Err("invalid JSON object") }
         while true { let next = cursor.next_object_field() catch { return Err("invalid JSON field") }; let Some(name) = next else { break }
-            let raw = cursor.read_raw_value() catch { return Err("invalid JSON value") }; let value = try build_canonical_value(raw, depth + 1); let mut j = names.len(); names.push(name); values.push(value)
+            let raw = cursor.read_raw_value() catch { return Err("invalid JSON value") }; let value = build_canonical_value(raw, depth + 1)?; let mut j = names.len(); names.push(name); values.push(value)
             while j > 0 && build_less(name, names.index_get(j - 1)) { names.set(j, names.index_get(j - 1)); values.set(j, values.index_get(j - 1)); j -= 1 }
             names.set(j, name); values.set(j, value)
         }
     } else if first == 91 { cursor.expect_array_start() catch { return Err("invalid JSON array") }
         while cursor.next_array_elem() catch { return Err("invalid JSON array") } {
-            let raw = cursor.read_raw_value() catch { return Err("invalid JSON value") }; values.push(try build_canonical_value(raw, depth + 1))
+            let raw = cursor.read_raw_value() catch { return Err("invalid JSON value") }; values.push(build_canonical_value(raw, depth + 1)?)
         }
     } else {
         let raw = if first == 34 { build_quote(cursor.read_string() catch { return Err("invalid JSON string") })
@@ -327,7 +327,7 @@ fn build_json_array(text: String) -> Result[DomainVec[String], String] { let res
     return Ok(result)
 }
 fn build_string_array(text: String, separator: String) -> Result[String, String] {
-    let items = try build_json_array(text); let out = build_buf_new(); let mut i = 0
+    let items = build_json_array(text)?; let out = build_buf_new(); let mut i = 0
     while i < items.len() {
         let cursor = BuildJsonCursor.create(items.index_get(i)); defer cursor.close(); let item = cursor.read_string() catch { return Err("expected bmeta string element") }
         if i > 0 { build_buf_push_str(out, separator) }
@@ -341,8 +341,8 @@ fn build_layout(collection: String, item: String) -> Result[String, String] { le
         ";repr=" + build_json_text(item, "repr") + ";align=" + build_json_raw(item, "align") +
         ";layout_fingerprint=" + build_json_text(item, "layout_fingerprint") +
         ";has_private_fields=" + (if build_json_flag(item, "has_private_fields") { "true" } else { "false" }) + ";fields=[")
-    let mut fields = try build_json_array(build_json_raw(item, "layout")); let has_layout = !fields.is_empty()
-    if !has_layout { fields = try build_json_array(build_json_raw(item, "pub_fields")) }
+    let mut fields = build_json_array(build_json_raw(item, "layout"))?; let has_layout = !fields.is_empty()
+    if !has_layout { fields = build_json_array(build_json_raw(item, "pub_fields"))? }
     let mut i = 0
     while i < fields.len() { let field = fields.index_get(i)
         if i > 0 { build_buf_push_str(out, ",") }
@@ -350,11 +350,11 @@ fn build_layout(collection: String, item: String) -> Result[String, String] { le
             (if has_layout && !build_json_flag(field, "public") { "priv" } else { "pub" }) + ":" + build_json_raw(field, "align"))
         i += 1
     }
-    build_buf_push_str(out, "];variants=["); let variants = try build_json_array(build_json_raw(item, "variants")); i = 0
+    build_buf_push_str(out, "];variants=["); let variants = build_json_array(build_json_raw(item, "variants"))?; i = 0
     while i < variants.len() {
         let cursor = BuildJsonCursor.create(variants.index_get(i)); defer cursor.close(); let name = cursor.read_string() catch { return Err("invalid bmeta variant") }
         if i > 0 { build_buf_push_str(out, ",") }
-        let payloads = build_json_raw(build_json_raw(item, "variant_payloads"), name); build_buf_push_str(out, name + ":[" + (try build_string_array(payloads, ",")) + "]"); i += 1
+        let payloads = build_json_raw(build_json_raw(item, "variant_payloads"), name); build_buf_push_str(out, name + ":[" + (build_string_array(payloads, ",")?) + "]"); i += 1
     }
     build_buf_push_str(out, "]")
     return Ok(build_buf_as_str(out))
@@ -363,14 +363,14 @@ fn build_legacy_symbols(summary: String) -> Result[DomainVec[BuildSymbol], Strin
     let collections = DomainVec[String].new(); collections.push("fns"); collections.push("methods"); collections.push("structs"); collections.push("enums")
     collections.push("traits"); collections.push("aliases"); collections.push("keys"); collections.push("consts"); collections.push("impls"); let symbols = DomainVec[BuildSymbol].new(); let mut c = 0
     while c < collections.len() {
-        let collection = collections.index_get(c); let items = try build_json_array(build_json_raw(summary, collection)); let mut i = 0
+        let collection = collections.index_get(c); let items = build_json_array(build_json_raw(summary, collection))?; let mut i = 0
         while i < items.len() { let item = items.index_get(i); let name = build_json_text(item, "name")
             if !build_str_eq(name, "") { let kind = if c == 0 { 0 } else if c == 1 { 6 } else if c < 4 { 1 }
                     else if c == 4 { 2 } else if c == 5 { 3 } else if c < 8 { 4 } else { 7 }
-                let params = try build_string_array(build_json_raw(item, "type_params"), ","); let generic = if build_str_eq(params, "") { "" } else { "[" + params + "]" }; let mut signature = ""
+                let params = build_string_array(build_json_raw(item, "type_params"), ",")?; let generic = if build_str_eq(params, "") { "" } else { "[" + params + "]" }; let mut signature = ""
                 if c < 2 {
                     signature = "pub fn " + name + generic + "(" +
-                        (try build_string_array(build_json_raw(item, "params"), ", ")) + ")"
+                        (build_string_array(build_json_raw(item, "params"), ", ")?) + ")"
                     let ret = build_json_text(item, "ret")
                     if !build_str_eq(ret, "") && !build_str_eq(ret, "void") { signature = signature + " -> " + ret }
                 } else if c == 8 { signature = "impl " + build_json_text(item, "trait") + " for " + build_json_text(item, "type")
@@ -379,7 +379,7 @@ fn build_legacy_symbols(summary: String) -> Result[DomainVec[BuildSymbol], Strin
                     let keyword = if c == 2 { "struct" } else if c == 3 { "enum" } else if c == 4 { "trait" } else { "type" }; signature = "pub " + keyword + " " + name + generic
                 }
                 let template = !build_str_eq(params, "") || (c == 8 && build_contains(name, "<")); let compile_time = build_json_flag(item, "comptime")
-                let layout = if c == 2 || c == 3 { try build_layout(collection, item) } else { "" }; let data = build_hash_frame("keel.sym.v2")
+                let layout = if c == 2 || c == 3 { build_layout(collection, item)? } else { "" }; let data = build_hash_frame("keel.sym.v2")
                 build_frame(data, build_kind(kind)); build_frame(data, name); build_frame(data, signature)
                 build_frame(data, if template { "template" } else { "plain" }); build_frame(data, if compile_time { "comptime" } else { "runtime" }); build_frame(data, item); build_frame(data, layout)
                 symbols.push(BuildSymbol { kind: kind, name: name, signature: signature,
@@ -404,9 +404,9 @@ fn build_contains(text: String, needle: String) -> bool { let mut i = 0
 // table. A second table must agree before it can drive cache dependency checks.
 fn build_bmeta_validate_exports(summary: String, symbols: DomainVec[BuildSymbol]) -> Result[void, String] {
     if build_json_raw(summary, "semantic_facts") == "" { return Ok(void) }
-    let declarations = try build_legacy_symbols(summary)
+    let declarations = build_legacy_symbols(summary)?
     defer declarations.drop()
-    let expected = try build_sort_symbols(declarations)
+    let expected = build_sort_symbols(declarations)?
     defer expected.drop()
     if expected.len() != symbols.len() { return Err(FACT_WIRE_ID_ERROR) }
     for i in 0..expected.len() {
@@ -421,7 +421,7 @@ fn build_bmeta_validate_exports(summary: String, symbols: DomainVec[BuildSymbol]
 
 const BMETA_VERSION_ERROR: String = "unsupported bmeta version: expected KBM3 (l3_abi_v3); rebuild dependency"
 
-pub fn build_bmeta_parse_json(text: String) -> Result[BuildBmeta, String] { let canonical = try build_canonical_json(text)
+pub fn build_bmeta_parse_json(text: String) -> Result[BuildBmeta, String] { let canonical = build_canonical_json(text)?
     if !build_str_starts_with(canonical, "{") { return Err("bmeta JSON root is not an object") }
     let summary = build_json_raw(canonical, "summary"); let source_summary = build_json_raw(text, "summary"); let mut pkg = build_json_text(summary, "package")
     if build_str_eq(pkg, "") { pkg = build_json_text(canonical, "pkg") }
@@ -429,9 +429,9 @@ pub fn build_bmeta_parse_json(text: String) -> Result[BuildBmeta, String] { let 
     if build_str_eq(pkg, "") { pkg = build_json_text(canonical, "name") }
     let version = build_json_raw(canonical, "version")
     if version != "" && version != "1" && version != "3" { return Err(BMETA_VERSION_ERROR) }
-    try bmeta_validate_fact_section(summary, pkg, version == "3" && summary != "")
+    bmeta_validate_fact_section(summary, pkg, version == "3" && summary != "")?
     let mut symbols = DomainVec[BuildSymbol].new(); let table = build_json_raw(canonical, "symbols")
-    if build_str_starts_with(table, "[") { let entries = try build_json_array(table); let mut i = 0
+    if build_str_starts_with(table, "[") { let entries = build_json_array(table)?; let mut i = 0
         while i < entries.len() { let entry = entries.index_get(i)
             let mut symbol = build_symbol(build_kind_id(build_json_text(entry, "kind")), build_json_text(entry, "name"),
                 build_json_text(entry, "signature"), build_json_flag(entry, "is_template"),
@@ -447,15 +447,15 @@ pub fn build_bmeta_parse_json(text: String) -> Result[BuildBmeta, String] { let 
         if !build_str_starts_with(summary, "{") || build_str_eq(pkg, "") { return Err("legacy bmeta is missing its summary or package") }
         symbols.drop()
         let declarations = if build_json_raw(summary, "semantic_facts") == "" { source_summary } else { summary }
-        symbols = try build_legacy_symbols(declarations)
+        symbols = build_legacy_symbols(declarations)?
     }
     let mut artifact = build_json_text(canonical, "artifact_digest")
     if !build_digest_valid(artifact) { artifact = "" }
     defer symbols.drop()
-    let mut metadata = try build_bmeta(pkg, symbols, artifact)
+    let mut metadata = build_bmeta(pkg, symbols, artifact)?
     let mut complete = false
     defer { if !complete { metadata.symbols.drop() } }
-    if build_str_starts_with(table, "[") { try build_bmeta_validate_exports(summary, metadata.symbols) }
+    if build_str_starts_with(table, "[") { build_bmeta_validate_exports(summary, metadata.symbols)? }
     let mut semantic = build_json_text(canonical, "semantic_fingerprint")
     if build_str_eq(semantic, "") { semantic = build_json_text(canonical, "fingerprint") }
     // Whole-program summaries can carry the historical FNV fingerprint.
@@ -500,17 +500,17 @@ fn build_text(bytes: DomainBytes, pos: i64, size: i64) -> Result[String, String]
     return Ok(build_buf_as_str(buffer))
 }
 
-pub fn build_bmeta_encode(metadata: BuildBmeta) -> Result[DomainBytes, String] { let symbols = try build_sort_symbols(metadata.symbols)
+pub fn build_bmeta_encode(metadata: BuildBmeta) -> Result[DomainBytes, String] { let symbols = build_sort_symbols(metadata.symbols)?
     defer symbols.drop()
     if build_str_len(metadata.pkg) > 65535 || !build_digest_valid(metadata.semantic) || !build_digest_valid(metadata.link) { return Err("invalid bmeta header") }
     let normalized = BuildBmeta { pkg: metadata.pkg, semantic: metadata.semantic, link: metadata.link,
         symbols: symbols, payload: metadata.payload }
     let mut payload = build_bmeta_json(normalized)
-    if !build_str_eq(metadata.payload, "") { let canonical = try build_canonical_json(metadata.payload)
+    if !build_str_eq(metadata.payload, "") { let canonical = build_canonical_json(metadata.payload)?
         let summary = build_json_raw(canonical, "summary")
         if summary != "" && build_json_raw(canonical, "version") != "3" { return Err(BMETA_VERSION_ERROR) }
-        try bmeta_validate_fact_section(summary, metadata.pkg, summary != "")
-        try build_bmeta_validate_exports(summary, symbols)
+        bmeta_validate_fact_section(summary, metadata.pkg, summary != "")?
+        build_bmeta_validate_exports(summary, symbols)?
         if build_str_starts_with(summary, "{") { payload = canonical }
     }
     if symbols.len() > 4294967295 || build_str_len(payload) > 4294967295 { return Err("bmeta section exceeds binary envelope limit") }
@@ -539,7 +539,7 @@ pub fn build_bmeta_decode(bytes: DomainBytes) -> Result[BuildBmeta, String] {
     if 84 + pkg_len > end || count > (end - 84 - pkg_len) / 39 { return Err("truncated bmeta symbol table") }
     let prefix = bytes.slice(0, end) catch { return Err("truncated bmeta checksum") }; let checksum = build_blake3_bytes(prefix); prefix.drop()
     if !build_str_eq(checksum, build_digest(bytes, end)) { return Err("bmeta checksum mismatch") }
-    let pkg = try build_text(bytes, 84, pkg_len); let symbols = DomainVec[BuildSymbol].new()
+    let pkg = build_text(bytes, 84, pkg_len)?; let symbols = DomainVec[BuildSymbol].new()
     let mut complete = false
     defer { if !complete { symbols.drop() } }
     let mut pos = 84 + pkg_len; let mut i = 0; let mut previous = ""
@@ -548,14 +548,14 @@ pub fn build_bmeta_decode(bytes: DomainBytes) -> Result[BuildBmeta, String] {
         let kind = build_byte(bytes, pos); let flags = build_uint(bytes, pos + 1, 2); let name_len = build_uint(bytes, pos + 3, 2); let sig_len = build_uint(bytes, pos + 5, 2)
         if kind > 7 || flags > 3 { return Err("unsupported bmeta symbol kind or flags") }
         if pos + 39 + name_len + sig_len > end { return Err("truncated bmeta symbol text") }
-        let name = try build_text(bytes, pos + 39, name_len); let signature = try build_text(bytes, pos + 39 + name_len, sig_len)
+        let name = build_text(bytes, pos + 39, name_len)?; let signature = build_text(bytes, pos + 39 + name_len, sig_len)?
         if build_str_eq(name, "") || (i > 0 && !build_less(previous, name)) { return Err("bmeta symbols are not strictly sorted") }
         symbols.push(BuildSymbol { kind: kind, name: name, signature: signature,
             digest: build_digest(bytes, pos + 7), is_template: (flags & 1) != 0, is_comptime: (flags & 2) != 0 })
         previous = name; pos += 39 + name_len + sig_len; i += 1
     }
     if pos + json_len != end { return Err("bmeta payload length mismatch") }
-    let payload = try build_text(bytes, pos, json_len); let canonical = try build_canonical_json(payload)
+    let payload = build_text(bytes, pos, json_len)?; let canonical = build_canonical_json(payload)?
     if !build_str_starts_with(canonical, "{") { return Err("bmeta payload is not an object") }
     let summary = build_json_raw(canonical, "summary")
     let version = build_json_raw(canonical, "version")
@@ -564,9 +564,9 @@ pub fn build_bmeta_decode(bytes: DomainBytes) -> Result[BuildBmeta, String] {
         if canonical != build_bmeta_json(BuildBmeta { pkg: pkg, semantic: build_digest(bytes, 20),
             link: build_digest(bytes, 52), symbols: symbols, payload: "" }) { return Err("bmeta symbol payload mismatch") }
     } else {
-        try bmeta_validate_fact_section(summary, pkg, true)
+        bmeta_validate_fact_section(summary, pkg, true)?
     }
-    try build_bmeta_validate_exports(summary, symbols)
+    build_bmeta_validate_exports(summary, symbols)?
     complete = true
     return Ok(BuildBmeta { pkg: pkg, semantic: build_digest(bytes, 20), link: build_digest(bytes, 52),
         symbols: symbols, payload: if build_str_starts_with(build_json_raw(canonical, "summary"), "{") { canonical } else { "" } })
@@ -656,10 +656,10 @@ fn build_json_string(text: String, start: i64) -> Result[BuildJsonString, String
         if ch < 32 { return Err("unescaped JSON control character") }
         if ch != 92 { build_buf_push_byte(out, ch); continue }
         let escape = build_str_at(text, pos); pos += 1
-        if escape == 117 { let mut code = try build_json_hex4(text, pos); pos += 4
+        if escape == 117 { let mut code = build_json_hex4(text, pos)?; pos += 4
             if code >= 55296 && code <= 56319 {
                 if build_str_at(text, pos) != 92 || build_str_at(text, pos + 1) != 117 { return Err("missing JSON low surrogate") }
-                let low = try build_json_hex4(text, pos + 2)
+                let low = build_json_hex4(text, pos + 2)?
                 if low < 56320 || low > 57343 { return Err("invalid JSON low surrogate") }
                 code = 65536 + (code - 55296) * 1024 + low - 56320; pos += 6
             } else if code >= 56320 && code <= 57343 { return Err("unpaired JSON low surrogate") }
@@ -675,15 +675,15 @@ fn build_json_digit(ch: i64) -> bool { return ch >= 48 && ch <= 57 }
 fn build_json_scan(text: String, start: i64, depth: i64) -> Result[i64, String] {
     if depth > 64 { return Err("JSON nesting limit") }
     let mut pos = build_json_ws(text, start); let ch = build_str_at(text, pos)
-    if ch == 34 { return Ok((try build_json_string(text, pos)).end) }
+    if ch == 34 { return Ok((build_json_string(text, pos)?).end) }
     if ch == 123 || ch == 91 { let close = if ch == 123 { 125 } else { 93 }; pos = build_json_ws(text, pos + 1)
         if build_str_at(text, pos) == close { return Ok(pos + 1) }
         while true {
-            if ch == 123 { pos = build_json_ws(text, (try build_json_string(text, pos)).end)
+            if ch == 123 { pos = build_json_ws(text, (build_json_string(text, pos)?).end)
                 if build_str_at(text, pos) != 58 { return Err("expected JSON colon") }
                 pos += 1
             }
-            pos = build_json_ws(text, try build_json_scan(text, pos, depth + 1))
+            pos = build_json_ws(text, build_json_scan(text, pos, depth + 1)?)
             if build_str_at(text, pos) == close { return Ok(pos + 1) }
             if build_str_at(text, pos) != 44 { return Err("expected JSON comma") }
             pos = build_json_ws(text, pos + 1)
@@ -742,19 +742,19 @@ impl BuildJsonCursor {
         return Ok(true)
     }
     fn next_object_field(self) -> Result[Option[String], String] {
-        if !(try self.next(123)) { return Ok(None) }
-        let name = try self.read_string(); self.skip_ws()
+        if !(self.next(123)?) { return Ok(None) }
+        let name = self.read_string()?; self.skip_ws()
         if self.peek_byte() != 58 { return Err("expected JSON colon") }
         self.state.set(0, self.state.index_get(0) + 1)
         return Ok(Some(name))
     }
     fn next_array_elem(self) -> Result[bool, String] { return self.next(91) }
-    fn read_string(self) -> Result[String, String] { self.skip_ws(); let decoded = try build_json_string(self.text, self.state.index_get(0)); self.state.set(0, decoded.end); return Ok(decoded.value) }
+    fn read_string(self) -> Result[String, String] { self.skip_ws(); let decoded = build_json_string(self.text, self.state.index_get(0))?; self.state.set(0, decoded.end); return Ok(decoded.value) }
     fn read_raw_value(self) -> Result[String, String] {
-        self.skip_ws(); let start = self.state.index_get(0); let end = try build_json_scan(self.text, start, 0); self.state.set(0, end)
+        self.skip_ws(); let start = self.state.index_get(0); let end = build_json_scan(self.text, start, 0)?; self.state.set(0, end)
         return Ok(build_str_slice(self.text, start, end))
     }
-    fn skip_value(self) -> Result[void, String] { let _value = try self.read_raw_value(); return Ok(void) }
+    fn skip_value(self) -> Result[void, String] { let _value = self.read_raw_value()?; return Ok(void) }
 }
 // BLAKE3-256, unkeyed. The output node retains its final block so ROOT is
 // applied to the final compression rather than to an intermediate chain value.

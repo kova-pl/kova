@@ -35,7 +35,7 @@ fn grammar_covers_all_v1_tags_and_rejects_unknowns() -> Result[void, PirError] {
         "jump", "branch", "return", "unreachable", "phi", "alloca", "cast", "address_of",
         "call_resolved"]
     for i in 0..27 {
-        let grammar = try pir_grammar(builtin.truncate[u16](i))
+        let grammar = pir_grammar(builtin.truncate[u16](i))?
         assert(grammar.name == names[i])
         if i == 13 || i == 26 {
             assert(grammar.result == PirResult.Optional && grammar.extra == PirExtra.Call)
@@ -117,12 +117,12 @@ fn borrow_report_points_at_the_suspending_instruction() -> Result[void, PirError
         "; @loc 0 20 3\nEXPR (call keel_coro_yield)\n; @loc 0 21 5\nRET (var w)\nENDFN\n"
     let parsed = lkp_parse_kir(kir) catch { return Err(PirError.InvalidRecord) }
     defer lkp_free_module(parsed)
-    let module = try lkp_to_pir_lowered(parsed, "")
+    let module = lkp_to_pir_lowered(parsed, "")?
     defer module.destroy()
     let views = DomainSet[String].create()
     defer views.drop()
     let _marked = views.insert("Window")
-    let result = try lkp_pir_verify(parsed, module, views, None)
+    let result = lkp_pir_verify(parsed, module, views, None)?
     let PirVerification.Borrow(issue) = result else { return Err(PirError.InvalidRecord) }
     assert_eq(issue.location.file_id, 0)
     assert_eq(issue.location.line, 20)
@@ -138,7 +138,7 @@ fn detached_module(text: String, mode: PirBuildMode) -> Result[PirModule, PirErr
     defer { views.drop(); contracts.drop() }
     let _marked = views.insert("Window")
     let result = lkp_with_body_source[PirModule](text, None, |source| {
-        let (pir, verdict) = try lkp_pir_build_source_with_mode(source, "", views, contracts, None, mode)
+        let (pir, verdict) = lkp_pir_build_source_with_mode(source, "", views, contracts, None, mode)?
         if let PirVerification.Borrow(issue) = verdict {
             assert_eq(issue.location.file_id, 0)
             assert_eq(issue.location.line, 20)
@@ -159,14 +159,14 @@ const DETACHED_KIR: String = "KIR 2\nSTRUCT Window n:i64\nEXT keel_coro_yield vo
 
 @test
 fn detached_verifier_rebuilds_transitive_effects_after_source_destroy() -> Result[void, PirError] {
-    try check_detached_mode(PirBuildMode.VerifyOnly)
+    check_detached_mode(PirBuildMode.VerifyOnly)?
     return check_detached_mode(PirBuildMode.Publishable)
 }
 
 fn check_detached_mode(mode: PirBuildMode) -> Result[void, PirError] {
     let contracts = DomainVec[PirEffectContract].new()
     defer contracts.drop()
-    let module = try detached_module(DETACHED_KIR, mode)
+    let module = detached_module(DETACHED_KIR, mode)?
     defer module.destroy()
     let mut pools = module.pools()
     for i in 0..pools.pods.len() {
@@ -175,7 +175,7 @@ fn check_detached_mode(mode: PirBuildMode) -> Result[void, PirError] {
         pools.pods.index_set(i, pod)
     }
     module.store_pools(pools)
-    let Some(issue) = try pir_verify_semantics(module, contracts) else { return Err(PirError.InvalidRecord) }
+    let Some(issue) = pir_verify_semantics(module, contracts)? else { return Err(PirError.InvalidRecord) }
     let PirSemanticIssue.Borrow(report) = issue else { return Err(PirError.InvalidRecord) }
     let Some(span) = report.span else { return Err(PirError.InvalidRecord) }
     assert_eq(span.line, 20)
@@ -191,10 +191,10 @@ fn detached_verifier_rejects_missing_facts_and_forged_body() -> Result[void, Pir
     defer contracts.drop()
     let parsed = lkp_parse_kir(DETACHED_KIR) catch { return Err(PirError.InvalidRecord) }
     defer lkp_free_module(parsed)
-    let raw = try lkp_to_pir_lowered(parsed, "")
+    let raw = lkp_to_pir_lowered(parsed, "")?
     defer raw.destroy()
     assert(pir_verify_semantics(raw, contracts).is_err())
-    let module = try detached_module(DETACHED_KIR, PirBuildMode.Publishable)
+    let module = detached_module(DETACHED_KIR, PirBuildMode.Publishable)?
     defer module.destroy()
     let mut pools = module.pools()
     let caller = pools.pods.index_get(1)
@@ -225,7 +225,7 @@ fn publication_requires_matching_kir_bodies() -> Result[void, PirError] {
     let empty = lkp_parse_kir("KIR 2\n") catch { return Err(PirError.InvalidRecord) }
     let changed = lkp_parse_kir("KIR 2\nFN demo i64\nRET (int 2)\nENDFN\n") catch { return Err(PirError.InvalidRecord) }
     defer { lkp_free_module(parsed); lkp_free_module(empty); lkp_free_module(changed) }
-    let module = try lkp_to_pir_lowered(parsed, "")
+    let module = lkp_to_pir_lowered(parsed, "")?
     defer module.destroy()
     let views = DomainSet[String].create()
     defer views.drop()
@@ -233,17 +233,17 @@ fn publication_requires_matching_kir_bodies() -> Result[void, PirError] {
     assert(!module.is_publishable())
     assert(lkp_pir_verify(changed, module, views, None).is_err())
     assert(!module.is_publishable())
-    try require_published(try lkp_pir_verify(parsed, module, views, None))
+    require_published(lkp_pir_verify(parsed, module, views, None)?)?
     assert(lkp_pir_verify(changed, module, views, None).is_err())
     assert(!module.is_publishable())
-    try require_published(try lkp_pir_verify(parsed, module, views, None))
-    let data = try kpir_encode(module)
+    require_published(lkp_pir_verify(parsed, module, views, None)?)?
+    let data = kpir_encode(module)?
     defer data.drop()
-    let decoded = try kpir_decode(data)
+    let decoded = kpir_decode(data)?
     defer decoded.destroy()
     assert(lkp_pir_verify(empty, decoded, views, None).is_err())
     assert(!decoded.is_publishable())
-    try require_published(try lkp_pir_verify(parsed, decoded, views, None))
+    require_published(lkp_pir_verify(parsed, decoded, views, None)?)?
     return Ok(void)
 }
 
@@ -251,11 +251,11 @@ fn publication_requires_matching_kir_bodies() -> Result[void, PirError] {
 fn publication_rejects_unverified_declaration_reads() -> Result[void, PirError] {
     let parsed = lkp_parse_kir("KIR 2\nFN demo i64\nRET (int 1)\nENDFN\n") catch { return Err(PirError.InvalidRecord) }
     defer lkp_free_module(parsed)
-    let module = try lkp_to_pir_lowered(parsed, "")
+    let module = lkp_to_pir_lowered(parsed, "")?
     defer module.destroy()
     let views = DomainSet[String].create()
     defer views.drop()
-    try require_published(try lkp_pir_verify(parsed, module, views, None))
+    require_published(lkp_pir_verify(parsed, module, views, None)?)?
     let pools = module.pools()
     let symbol = pools.operands.index_get(builtin.to[i64](pools.pods.index_get(0).symbol_id))
     // Point at existing bytes so all original pool contents still match.
@@ -277,9 +277,9 @@ fn publication_requires_matching_kir_structure() -> Result[void, PirError] {
     defer lkp_free_module(parsed)
     let views = DomainSet[String].create()
     defer views.drop()
-    let module = try lkp_to_pir_lowered(parsed, "fallback.kova")
+    let module = lkp_to_pir_lowered(parsed, "fallback.kova")?
     defer module.destroy()
-    try require_published(try lkp_pir_verify_with_input(parsed, module, views, None, "fallback.kova"))
+    require_published(lkp_pir_verify_with_input(parsed, module, views, None, "fallback.kova")?)?
     assert(lkp_pir_verify(parsed, module, views, None).is_err())
     assert(!module.is_publishable())
     let changed_global = lkp_parse_kir("KIR 2\nCTX_KEY 2 i64\n" + body) catch { return Err(PirError.InvalidRecord) }
@@ -292,20 +292,20 @@ fn publication_requires_matching_kir_structure() -> Result[void, PirError] {
 
     let mut pools = module.pools()
     let original = pools.pods.index_get(0)
-    let digest = try pir_body_blake3(module, original)
+    let digest = pir_body_blake3(module, original)?
     let path = pools.files.index_get(0)
     pools.content.set(builtin.to[i64](path.start), 88) catch { return Err(PirError.InvalidRecord) }
-    assert(pir_digest_eq(digest, try pir_body_blake3(module, original)))
+    assert(pir_digest_eq(digest, pir_body_blake3(module, original)?))
     assert(lkp_pir_verify_with_input(parsed, module, views, None, "fallback.kova").is_err())
     pools.content.set(builtin.to[i64](path.start), 102) catch { return Err(PirError.InvalidRecord) }
     let scope = pools.scopes.index_get(0)
     pools.scopes.index_set(0, PirScope { parent_id: PIR_NONE, span_id: PIR_NONE })
-    assert(pir_digest_eq(digest, try pir_body_blake3(module, original)))
+    assert(pir_digest_eq(digest, pir_body_blake3(module, original)?))
     assert(lkp_pir_verify_with_input(parsed, module, views, None, "fallback.kova").is_err())
     pools.scopes.index_set(0, scope)
-    try require_published(try lkp_pir_verify_with_input(parsed, module, views, None, "fallback.kova"))
+    require_published(lkp_pir_verify_with_input(parsed, module, views, None, "fallback.kova")?)?
     pools.operands.push(pools.operands.index_get(0))
-    assert(pir_digest_eq(digest, try pir_body_blake3(module, original)))
+    assert(pir_digest_eq(digest, pir_body_blake3(module, original)?))
     assert(lkp_pir_verify_with_input(parsed, module, views, None, "fallback.kova").is_err())
     assert(!module.is_publishable())
     return Ok(void)
@@ -318,7 +318,7 @@ fn published_fixture(kir: String) -> Result[PirModule, PirError] {
     let contracts = DomainVec[PirEffectContract].new()
     defer { views.drop(); contracts.drop() }
     contracts.push(PirEffectContract { symbol: "demo.entry", roots: EFFECTS })
-    let module = try lkp_to_pir_lowered(parsed, "")
+    let module = lkp_to_pir_lowered(parsed, "")?
     let verification = lkp_pir_verify(parsed, module, views, Some(contracts)) catch error {
         module.destroy()
         return Err(error)
@@ -351,17 +351,17 @@ fn add_fixture(pools: PirPools, shifted: bool) -> Result[void, PirError] {
     let mut base: u32 = 0
     let mut extra: u32 = 0
     if shifted {
-        try add_content(pools, PIR_TYPE, PIR_NONE, "unrelated")
+        add_content(pools, PIR_TYPE, PIR_NONE, "unrelated")?
         pools.extra_u32_pool.push(0xffffffff)
         base = 1
         extra = 1
     }
-    try add_content(pools, PIR_TYPE, PIR_NONE, "(fnptr)->Pair")
-    try add_content(pools, PIR_TYPE, PIR_NONE, "u8")
-    try add_content(pools, PIR_TYPE, PIR_NONE, "Pair{u8,u8}")
-    try add_content(pools, PIR_TYPE, PIR_NONE, "(u8,u8)->u8")
-    try add_content(pools, PIR_SYMBOL, base, "demo.entry")
-    try add_content(pools, PIR_SYMBOL, base + 3, "demo.helper")
+    add_content(pools, PIR_TYPE, PIR_NONE, "(fnptr)->Pair")?
+    add_content(pools, PIR_TYPE, PIR_NONE, "u8")?
+    add_content(pools, PIR_TYPE, PIR_NONE, "Pair{u8,u8}")?
+    add_content(pools, PIR_TYPE, PIR_NONE, "(u8,u8)->u8")?
+    add_content(pools, PIR_SYMBOL, base, "demo.entry")?
+    add_content(pools, PIR_SYMBOL, base + 3, "demo.helper")?
     let literal = builtin.truncate[u32](pools.content.len())
     pools.content.push_byte(0) catch { return Err(PirError.OutOfMemory) }
     pools.content.push_byte(1) catch { return Err(PirError.OutOfMemory) }
@@ -430,7 +430,7 @@ fn add_fixture(pools: PirPools, shifted: bool) -> Result[void, PirError] {
 
 // Hash normalization and validation also exercise deliberately noncanonical pools.
 fn synthetic_fixture(shifted: bool) -> Result[PirModule, PirError] {
-    let module = try PirModule.create()
+    let module = PirModule.create()?
     add_fixture(module.pools(), shifted) catch error {
         module.destroy()
         return Err(error)
@@ -482,18 +482,18 @@ fn fixed_width_layout() -> Result[void, PirError] {
 
 @test
 fn kpir_roundtrip_and_disassembly() -> Result[void, PirError] {
-    let module = try published_fixture(WIRE_KIR)
+    let module = published_fixture(WIRE_KIR)?
     defer module.destroy()
-    let data = try kpir_encode(module)
+    let data = kpir_encode(module)?
     defer data.drop()
-    let loaded = try kpir_decode(data)
+    let loaded = kpir_decode(data)?
     defer loaded.destroy()
     assert(!loaded.is_publishable())
     assert(kpir_encode(loaded).is_err())
     let pools = loaded.read_pools()
     let pod = pools.pods.index_get(1)
-    assert(pir_digest_eq(pod.body_blake3, try pir_body_blake3(module, module.read_pools().pods.index_get(1))))
-    let disassembly = try pir_print(module)
+    assert(pir_digest_eq(pod.body_blake3, pir_body_blake3(module, module.read_pools().pods.index_get(1))?))
+    let disassembly = pir_print(module)?
     assert(pir_print(loaded).is_err())
     let parsed = lkp_parse_kir(WIRE_KIR) catch { return Err(PirError.InvalidRecord) }
     defer lkp_free_module(parsed)
@@ -501,8 +501,8 @@ fn kpir_roundtrip_and_disassembly() -> Result[void, PirError] {
     let contracts = DomainVec[PirEffectContract].new()
     defer { views.destroy(); contracts.destroy() }
     contracts.push(PirEffectContract { symbol: "demo.entry", roots: EFFECTS })
-    try require_published(try lkp_pir_verify(parsed, loaded, views, Some(contracts)))
-    assert_eq(try pir_print(loaded), disassembly)
+    require_published(lkp_pir_verify(parsed, loaded, views, Some(contracts))?)?
+    assert_eq(pir_print(loaded)?, disassembly)
     for fragment in ["demo.helper", "demo.entry", "helper.kova", "entry.kova", "switch ", "aggregate ", "call ["] {
         assert(contains(disassembly, fragment))
     }
@@ -511,14 +511,14 @@ fn kpir_roundtrip_and_disassembly() -> Result[void, PirError] {
 
 @test
 fn unpublished_synthetic_module_cannot_print() -> Result[void, PirError] {
-    let module = try synthetic_fixture(false)
+    let module = synthetic_fixture(false)?
     defer module.destroy()
     let pod = module.read_pools().pods.index_get(1)
     assert_eq(pod.spans_start, 1)
     assert_eq(pod.edges_start, 1)
     assert_eq(pod.decl_span_id, 0)
     assert_eq(pod.scope_id, 1)
-    try pir_validate(module.read_pools())
+    pir_validate(module.read_pools())?
     assert(!module.is_publishable())
     let _ = pir_print(module) catch error {
         return match error {
@@ -531,21 +531,21 @@ fn unpublished_synthetic_module_cannot_print() -> Result[void, PirError] {
 
 @test
 fn body_hash_dereferences_operands_and_ignores_source_metadata() -> Result[void, PirError] {
-    let original = try synthetic_fixture(false)
+    let original = synthetic_fixture(false)?
     defer original.destroy()
-    let shifted = try synthetic_fixture(true)
+    let shifted = synthetic_fixture(true)?
     defer shifted.destroy()
     let pools = shifted.pools()
     let pod = pools.pods.index_get(1)
-    let expected = try pir_body_blake3(original, original.pools().pods.index_get(1))
-    assert(pir_digest_eq(expected, try pir_body_blake3(shifted, pod)))
+    let expected = pir_body_blake3(original, original.pools().pods.index_get(1))?
+    assert(pir_digest_eq(expected, pir_body_blake3(shifted, pod)?))
     let mut spans = pools.spans
     spans.index_set(1, PirSpan8 { line: 137, column: 3, file_id: 0 })
     spans.index_set(2, PirSpan8 { line: 140, column: 9, file_id: 0 })
     let mut moved = pod
     moved.decl_span_id = 1
     moved.scope_id = 0
-    assert(pir_digest_eq(expected, try pir_body_blake3(shifted, moved)))
+    assert(pir_digest_eq(expected, pir_body_blake3(shifted, moved)?))
 
     let symbol = pools.operands.index_get(6)
     let literal = pools.operands.index_get(7)
@@ -554,7 +554,7 @@ fn body_hash_dereferences_operands_and_ignores_source_metadata() -> Result[void,
         let pos = builtin.to[i64](target)
         let before = pools.content.at(pos) ?? 0
         pools.content.set(pos, 42) catch { return Err(PirError.InvalidRecord) }
-        assert(!pir_digest_eq(expected, try pir_body_blake3(shifted, pod)))
+        assert(!pir_digest_eq(expected, pir_body_blake3(shifted, pod)?))
         pools.content.set(pos, before) catch { return Err(PirError.InvalidRecord) }
     }
     return Ok(void)
@@ -562,10 +562,10 @@ fn body_hash_dereferences_operands_and_ignores_source_metadata() -> Result[void,
 
 @test
 fn malformed_extra_operands_are_rejected() -> Result[void, PirError] {
-    let module = try synthetic_fixture(false)
+    let module = synthetic_fixture(false)?
     defer module.destroy()
     let pools = module.pools()
-    try pir_validate(pools.read())
+    pir_validate(pools.read())?
     let mut words = pools.extra_u32_pool
     words.index_set(0, 6) // A literal cannot be a callee.
     assert(pir_validate(pools.read()).is_err())
@@ -580,16 +580,16 @@ fn malformed_extra_operands_are_rejected() -> Result[void, PirError] {
 
 @test
 fn empty_module_roundtrips() -> Result[void, PirError] {
-    let module = try published_fixture("KIR 2\n")
+    let module = published_fixture("KIR 2\n")?
     defer module.destroy()
-    let data = try kpir_encode(module)
+    let data = kpir_encode(module)?
     defer data.drop()
-    let loaded = try kpir_decode(data)
+    let loaded = kpir_decode(data)?
     defer loaded.destroy()
     assert(!loaded.is_publishable())
     assert(kpir_encode(loaded).is_err())
     assert(pir_print(loaded).is_err())
-    assert_eq(try pir_print(module), "pir v1\n")
+    assert_eq(pir_print(module)?, "pir v1\n")
     return Ok(void)
 }
 
@@ -647,7 +647,7 @@ fn check_slice_flow(body: String, live: bool) -> Result[void, PirError] {
     let contracts = DomainVec[PirEffectContract].new()
     defer { views.drop(); contracts.drop() }
     let module = lkp_with_body_source[PirModule](text, None, |source| {
-        let (pir, verdict) = try lkp_pir_build_source_with_mode(source, "", views, contracts, None, PirBuildMode.VerifyOnly)
+        let (pir, verdict) = lkp_pir_build_source_with_mode(source, "", views, contracts, None, PirBuildMode.VerifyOnly)?
         let matches = match verdict {
             PirVerification.Verified => !live,
             PirVerification.Borrow(issue) => live && issue.symbol == "sample",
@@ -657,7 +657,7 @@ fn check_slice_flow(body: String, live: bool) -> Result[void, PirError] {
         return Ok(pir)
     }) catch { return Err(PirError.InvalidRecord) }
     defer module.destroy()
-    let detached = try pir_verify_semantics(module, contracts)
+    let detached = pir_verify_semantics(module, contracts)?
     if let Some(issue) = detached {
         let PirSemanticIssue.Borrow(report) = issue else { return Err(PirError.InvalidRecord) }
         assert_msg(report.symbol == "sample", "wrong detached symbol")
@@ -671,19 +671,19 @@ fn check_slice_flow(body: String, live: bool) -> Result[void, PirError] {
 fn detached_slice_flow_respects_cleanup_and_backedges() -> Result[void, PirError] {
     let read = "EXPR (call touch (var x))\n"
     let wait = "EXPR (call keel_coro_yield)\n"
-    try check_slice_flow(read + wait, false)
-    try check_slice_flow(wait + read, true)
-    try check_slice_flow("DEFER\n" + read + "ENDDEFER\n" + wait, true)
-    try check_slice_flow("IF (var flag)\n" + wait + "ELSE\n" + read + "ENDIF\n", false)
-    try check_slice_flow("WHILE (var flag)\n" + read + wait + "ENDWHILE\n", true)
-    try check_slice_flow("WHILE (var flag)\n" + read + wait + "BREAK\nENDWHILE\n", false)
+    check_slice_flow(read + wait, false)?
+    check_slice_flow(wait + read, true)?
+    check_slice_flow("DEFER\n" + read + "ENDDEFER\n" + wait, true)?
+    check_slice_flow("IF (var flag)\n" + wait + "ELSE\n" + read + "ENDIF\n", false)?
+    check_slice_flow("WHILE (var flag)\n" + read + wait + "ENDWHILE\n", true)?
+    check_slice_flow("WHILE (var flag)\n" + read + wait + "BREAK\nENDWHILE\n", false)?
     return Ok(void)
 }
 
 // All replacements still satisfy the wire grammar. Only typed witnesses
 // distinguish the original order of same-typed values and valid block ids.
 fn reject_detached_mutation(pir: PirModule, contracts: DomainVec[PirEffectContract]) -> Result[void, PirError] {
-    try pir_validate(pir.read_pools())
+    pir_validate(pir.read_pools())?
     assert(pir_verify_semantics(pir, contracts).is_err())
     assert(!pir.is_publishable())
     return Ok(void)
@@ -695,7 +695,7 @@ fn detached_binary_sources_preserve_operand_order() -> Result[void, PirError] {
         "LET a i64 (bin + (var x) (var y))\nLET b i64 (bin - (var x) (var y))\n" +
         "LET c i64 (bin * (var x) (var y))\nLET d i64 (bin / (var x) (var y))\n" +
         "LET e bool (bin == (var x) (var y))\nLET f bool (bin < (var x) (var y))\nRET (var a)\nENDFN\n"
-    let module = try published_fixture(text)
+    let module = published_fixture(text)?
     let contracts = DomainVec[PirEffectContract].new()
     defer { contracts.drop(); module.destroy() }
     let mut pools = module.pools()
@@ -707,12 +707,12 @@ fn detached_binary_sources_preserve_operand_order() -> Result[void, PirError] {
         swapped.op0 = original.op1
         swapped.op1 = original.op0
         pools.insts.index_set(i, swapped)
-        try reject_detached_mutation(module, contracts)
+        reject_detached_mutation(module, contracts)?
         pools.insts.index_set(i, original)
         tested += 1
     }
     assert_eq(tested, 6)
-    assert((try pir_verify_semantics(module, contracts)).is_none())
+    assert((pir_verify_semantics(module, contracts)?).is_none())
     return Ok(void)
 }
 
@@ -721,7 +721,7 @@ fn detached_switch_binds_selector_patterns_destinations_and_edges() -> Result[vo
     let text = "KIR 2\nFN sample i64 x:i64 y:i64\n" +
         "LET a i64 (bin + (var x) (var y))\nMATCH (var x)\n" +
         "ARM int:0\nRET (var a)\nARM int:1\nRET (var y)\nDEFAULT\nRET (var x)\nENDMATCH\nENDFN\n"
-    let module = try published_fixture(text)
+    let module = published_fixture(text)?
     let contracts = DomainVec[PirEffectContract].new()
     defer { contracts.drop(); module.destroy() }
     let mut pools = module.pools()
@@ -736,13 +736,13 @@ fn detached_switch_binds_selector_patterns_destinations_and_edges() -> Result[vo
         let keep = pools.extra_u32_pool.index_get(base + i)
         let changed = if i == 0 { other } else { pools.extra_u32_pool.index_get(base + i + 2) }
         pools.extra_u32_pool.index_set(base + i, changed)
-        try reject_detached_mutation(module, contracts)
+        reject_detached_mutation(module, contracts)?
         pools.extra_u32_pool.index_set(base + i, keep)
     }
     let edge = pools.edges.index_get(0)
     pools.edges.index_set(0, pools.edges.index_get(1))
-    try reject_detached_mutation(module, contracts)
+    reject_detached_mutation(module, contracts)?
     pools.edges.index_set(0, edge)
-    assert((try pir_verify_semantics(module, contracts)).is_none())
+    assert((pir_verify_semantics(module, contracts)?).is_none())
     return Ok(void)
 }

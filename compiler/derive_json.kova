@@ -11,8 +11,8 @@ import stage1.storage.vec.{DomainVec}
 fn json_recipe_support(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
     let source: String =
         "@no_suspend\npub fn __keel_json_read_unsigned(cursor: JsonCursor) -> Result[u64, JsonDecodeErr] {\n" +
-        "  let start = try cursor.value_start()\n" +
-        "  let number = try cursor.scan_number(start)\n" +
+        "  let start = cursor.value_start()?\n" +
+        "  let number = cursor.scan_number(start)?\n" +
         "  let input = cursor.input\n" +
         "  if !number.integer || input.byte(start) == 45 { return Err(JsonDecodeErr.TypeMismatch) }\n" +
         "  let mut value: u64 = 0\n" +
@@ -31,8 +31,8 @@ fn json_recipe_support(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         "  json_push_f64(builder.buf, value)\n" +
         "}\n" +
         "@no_suspend\npub fn __keel_json_read_raw(cursor: JsonCursor) -> Result[String, JsonDecodeErr] {\n" +
-        "  let start = try cursor.value_start()\n" +
-        "  try cursor.skip_value()\n" +
+        "  let start = cursor.value_start()?\n" +
+        "  cursor.skip_value()?\n" +
         "  return Ok(json_span_text(cursor.source, JsonSpan { start: start, end: cursor.state[0].pos }))\n" +
         "}\n" +
         "pub fn __keel_json_flatten(mut builder: JsonBuilder, raw: String) {\n" +
@@ -46,7 +46,7 @@ fn json_recipe_support(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         "  }\n" +
         "}\n" +
         "@no_suspend\npub fn __keel_json_is_string(cursor: JsonCursor) -> Result[bool, JsonDecodeErr] {\n" +
-        "  let start = try cursor.value_start()\n" +
+        "  let start = cursor.value_start()?\n" +
         "  return Ok(cursor.input.byte(start) == 34)\n" +
         "}\n" +
         "pub fn __keel_json_problem(error: JsonDecodeErr, path: String) -> String {\n" +
@@ -421,7 +421,7 @@ fn json_read_value(input_scope: InputScope, decl_scope: DeclScope, out: DomainVe
         json_read_value(input_scope, decl_scope, out, type_component(decl_scope, ty, 0), path)
         derive_emit(out, ")\n})", [])
     } else {
-        derive_emit(out, "(try @.__keel_json_read(cursor))", [DeriveArg.Type(ty)])
+        derive_emit(out, "(@.__keel_json_read(cursor)?)", [DeriveArg.Type(ty)])
     }
 }
 
@@ -523,7 +523,7 @@ fn json_read_struct(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         derive_emit(out, "\n@: ", [DeriveArg.Name(field.name)])
         if field.flatten && !field.skipped {
             if field.defaulted { derive_emit(out, "if @ { ", [json_flatten_seen(i)]) }
-            derive_emit(out, "try @.from_json(@.finish())", [DeriveArg.Type(field.ty), json_flatten_local(i)])
+            derive_emit(out, "@.from_json(@.finish())?", [DeriveArg.Type(field.ty), json_flatten_local(i)])
             if field.defaulted {
                 derive_emit(out, " } else { ", [])
                 json_read_default(decl_scope, out, ty, i, field, path)
@@ -603,21 +603,21 @@ fn json_read_enum(input_scope: InputScope, decl_scope: DeclScope, frame_scope: F
 fn json_decode_typed_range(decl_scope: DeclScope, out: DomainVec[DerivePiece], ty: i64, read: String, condition: String) {
     let err_ty = json_std_type(decl_scope, "JsonDecodeErr")
     if condition != "" {
-        derive_emit(out, "({ let number = try ", [])
+        derive_emit(out, "({ let number = ", [])
         derive_emit(out, read, [])
-        derive_emit(out, "\nif ", [])
+        derive_emit(out, "?\nif ", [])
         derive_emit(out, condition, [])
         derive_emit(out, " { return Err(@.InvalidNumber) }\nbuiltin.lossy_to[@](number)\n})", [err_ty, DeriveArg.Type(ty)])
     } else {
-        derive_emit(out, "builtin.lossy_to[@](try ", [DeriveArg.Type(ty)])
+        derive_emit(out, "builtin.lossy_to[@](", [DeriveArg.Type(ty)])
         derive_emit(out, read, [])
-        derive_emit(out, ")", [])
+        derive_emit(out, "?)", [])
     }
 }
 
 fn json_decode_typed_custom(decl_scope: DeclScope, out: DomainVec[DerivePiece], ty: i64, decoder: String) {
     let err_ty = json_std_type(decl_scope, "JsonDecodeErr")
-    derive_emit(out, "(@.@(try __keel_json_read_raw(cursor)) catch _ { return Err(@.InvalidSyntax) })",
+    derive_emit(out, "(@.@(__keel_json_read_raw(cursor)?) catch _ { return Err(@.InvalidSyntax) })",
         [DeriveArg.Type(ty), DeriveArg.Name(decoder), err_ty])
 }
 
@@ -625,14 +625,14 @@ fn json_decode_typed_value(input_scope: InputScope, decl_scope: DeclScope, out: 
     let decoder = wire_decoder(input_scope, decl_scope, ty)
     if decoder != "" { json_decode_typed_custom(decl_scope, out, ty, decoder); return }
     if wire_secret_string(input_scope, decl_scope, ty) {
-        derive_emit(out, "SecretString.create(try cursor.read_string())", [])
+        derive_emit(out, "SecretString.create(cursor.read_string()?)", [])
         return
     }
-    if ty == 0 { derive_emit(out, "(try cursor.read_i64())", []); return }
-    if ty == 1 { derive_emit(out, "(try cursor.read_string())", []); return }
-    if ty == 2 { derive_emit(out, "(try cursor.read_bool())", []); return }
-    if ty == 4 { derive_emit(out, "(try cursor.read_f64())", []); return }
-    if ty == 12 { derive_emit(out, "(try __keel_json_read_unsigned(cursor))", []); return }
+    if ty == 0 { derive_emit(out, "(cursor.read_i64()?)", []); return }
+    if ty == 1 { derive_emit(out, "(cursor.read_string()?)", []); return }
+    if ty == 2 { derive_emit(out, "(cursor.read_bool()?)", []); return }
+    if ty == 4 { derive_emit(out, "(cursor.read_f64()?)", []); return }
+    if ty == 12 { derive_emit(out, "(__keel_json_read_unsigned(cursor)?)", []); return }
     if ty == 6 { json_decode_typed_range(decl_scope, out, ty, "cursor.read_i64()", "number < -128 || number > 127"); return }
     if ty == 7 { json_decode_typed_range(decl_scope, out, ty, "cursor.read_i64()", "number < -32768 || number > 32767"); return }
     if ty == 8 { json_decode_typed_range(decl_scope, out, ty, "cursor.read_i64()", "number < -2147483648 || number > 2147483647"); return }
@@ -641,19 +641,19 @@ fn json_decode_typed_value(input_scope: InputScope, decl_scope: DeclScope, out: 
     if ty == 10 { json_decode_typed_range(decl_scope, out, ty, "__keel_json_read_unsigned(cursor)", "number > 65535"); return }
     if ty == 11 { json_decode_typed_range(decl_scope, out, ty, "__keel_json_read_unsigned(cursor)", "number > 4294967295"); return }
     if ty == 14 { json_decode_typed_range(decl_scope, out, ty, "__keel_json_read_unsigned(cursor)", ""); return }
-    if ty == 15 { derive_emit(out, "builtin.lossy_to[f32](try cursor.read_f64())", []); return }
+    if ty == 15 { derive_emit(out, "builtin.lossy_to[f32](cursor.read_f64()?)", []); return }
     let element = json_vec_element(input_scope, decl_scope, ty)
     if element >= 0 {
-        derive_emit(out, "({ let mut __json_vec = @.new()\ntry cursor.expect_array_start()\nwhile try cursor.next_array_elem() {\nlet __json_element: @ = ",
+        derive_emit(out, "({ let mut __json_vec = @.new()\ncursor.expect_array_start()?\nwhile cursor.next_array_elem()? {\nlet __json_element: @ = ",
             [DeriveArg.Type(ty), DeriveArg.Type(element)])
         json_decode_typed_value(input_scope, decl_scope, out, element)
         derive_emit(out, "\n__json_vec.push(__json_element)\n}\n__json_vec })", [])
     } else if aggregate_kind(decl_scope, ty) == AGG_OPTION {
-        derive_emit(out, "(if cursor.is_null() {\ntry cursor.read_null()\nNone\n} else {\nSome(", [])
+        derive_emit(out, "(if cursor.is_null() {\ncursor.read_null()?\nNone\n} else {\nSome(", [])
         json_decode_typed_value(input_scope, decl_scope, out, type_component(decl_scope, ty, 0))
         derive_emit(out, ")\n})", [])
     } else {
-        derive_emit(out, "(try @.decode_json(cursor))", [DeriveArg.Type(ty)])
+        derive_emit(out, "(@.decode_json(cursor)?)", [DeriveArg.Type(ty)])
     }
 }
 
@@ -685,7 +685,7 @@ fn json_decode_typed_struct(input_scope: InputScope, decl_scope: DeclScope, fram
         return
     }
     let count = svec_len(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty))
-    derive_emit(out, "try cursor.expect_object_start()\n", [])
+    derive_emit(out, "cursor.expect_object_start()?\n", [])
     for i in 0..count {
         let field = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, i, WIRE_READ)
         if field.skipped { continue }
@@ -697,7 +697,7 @@ fn json_decode_typed_struct(input_scope: InputScope, decl_scope: DeclScope, fram
             derive_emit(out, "let mut @: Option[@] = None\n", [json_field_local(i), DeriveArg.Type(field.ty)])
         }
     }
-    derive_emit(out, "while true {\nlet key = (try cursor.next_object_key()) ?? { break }\n", [])
+    derive_emit(out, "while true {\nlet key = (cursor.next_object_key()?) ?? { break }\n", [])
     for i in 0..count {
         let field = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, i, WIRE_READ)
         if field.skipped { continue }
@@ -706,7 +706,7 @@ fn json_decode_typed_struct(input_scope: InputScope, decl_scope: DeclScope, fram
             let keys = svec_new()
             let _valid = json_wire_keys(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field.ty, WIRE_READ, keys, 0)
             json_matches_names(out, keys, DeriveArg.Name("key"))
-            derive_emit(out, " {\n@.field_raw(key, try __keel_json_read_raw(cursor))\n@ = true\n", [json_flatten_local(i), json_flatten_seen(i)])
+            derive_emit(out, " {\n@.field_raw(key, __keel_json_read_raw(cursor)?)\n@ = true\n", [json_flatten_local(i), json_flatten_seen(i)])
         } else {
             let local = json_field_local(i)
             json_matches(out, field, DeriveArg.Name("key"))
@@ -716,7 +716,7 @@ fn json_decode_typed_struct(input_scope: InputScope, decl_scope: DeclScope, fram
         }
         derive_emit(out, "continue\n}\n", [])
     }
-    derive_emit(out, "try cursor.skip_value()\n}\n", [])
+    derive_emit(out, "cursor.skip_value()?\n}\n", [])
     for i in 0..count {
         let field = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, i, WIRE_READ)
         if field.flatten && !field.skipped { derive_emit(out, "@.end_object()\n", [json_flatten_local(i)]) }
@@ -728,7 +728,7 @@ fn json_decode_typed_struct(input_scope: InputScope, decl_scope: DeclScope, fram
         derive_emit(out, "\n@: ", [DeriveArg.Name(field.name)])
         if field.flatten && !field.skipped {
             if field.defaulted { derive_emit(out, "if @ { ", [json_flatten_seen(i)]) }
-            derive_emit(out, "try @.from_json_typed(@.finish())", [DeriveArg.Type(field.ty), json_flatten_local(i)])
+            derive_emit(out, "@.from_json_typed(@.finish())?", [DeriveArg.Type(field.ty), json_flatten_local(i)])
             if field.defaulted {
                 derive_emit(out, " } else { ", [])
                 json_decode_typed_default(decl_scope, out, ty, i, field)
@@ -750,7 +750,7 @@ fn json_decode_typed_enum(input_scope: InputScope, decl_scope: DeclScope, frame_
     let variants = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
     let types = member_types(decl_scope, ty)
     if json_is_unit_only_enum(decl_scope, ty) {
-        derive_emit(out, "let mut tag = \"\"\nif try __keel_json_is_string(cursor) {\ntag = try cursor.read_string()\n} else {\ntry cursor.expect_array_start()\nif !(try cursor.next_array_elem()) { return Err(@.MissingField) }\ntag = try cursor.read_string()\nif try cursor.next_array_elem() { return Err(@.InvalidSyntax) }\n}\n", [err_ty, err_ty])
+        derive_emit(out, "let mut tag = \"\"\nif __keel_json_is_string(cursor)? {\ntag = cursor.read_string()?\n} else {\ncursor.expect_array_start()?\nif !(cursor.next_array_elem()?) { return Err(@.MissingField) }\ntag = cursor.read_string()?\nif cursor.next_array_elem()? { return Err(@.InvalidSyntax) }\n}\n", [err_ty, err_ty])
         for tag in 0..svec_len(variants) {
             let variant = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, tag, WIRE_READ)
             derive_emit(out, "if ", [])
@@ -760,7 +760,7 @@ fn json_decode_typed_enum(input_scope: InputScope, decl_scope: DeclScope, frame_
         derive_emit(out, "return Err(@.TypeMismatch)\n", [err_ty])
         return
     }
-    derive_emit(out, "try cursor.expect_array_start()\nif !(try cursor.next_array_elem()) { return Err(@.MissingField) }\nlet tag = try cursor.read_string()\n", [err_ty])
+    derive_emit(out, "cursor.expect_array_start()?\nif !(cursor.next_array_elem()?) { return Err(@.MissingField) }\nlet tag = cursor.read_string()?\n", [err_ty])
     for tag in 0..svec_len(variants) {
         let variant = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, tag, WIRE_READ)
         let payload = ivec_get(types, tag)
@@ -769,12 +769,12 @@ fn json_decode_typed_enum(input_scope: InputScope, decl_scope: DeclScope, frame_
         derive_emit(out, " {\n", [])
         for i in 0..ivec_len(payload) {
             let field_ty = ivec_get(payload, i)
-            derive_emit(out, "if !(try cursor.next_array_elem()) { return Err(@.MissingField) }\nlet @: @ = ",
+            derive_emit(out, "if !(cursor.next_array_elem()?) { return Err(@.MissingField) }\nlet @: @ = ",
                 [err_ty, DeriveArg.Name(recipe_payload_name(i)), DeriveArg.Type(field_ty)])
             json_decode_typed_value(input_scope, decl_scope, out, field_ty)
             derive_emit(out, "\n", [])
         }
-        derive_emit(out, "if try cursor.next_array_elem() { return Err(@.InvalidSyntax) }\nreturn Ok(@.@",
+        derive_emit(out, "if cursor.next_array_elem()? { return Err(@.InvalidSyntax) }\nreturn Ok(@.@",
             [err_ty, DeriveArg.Type(ty), DeriveArg.Name(variant.name)])
         derive_payload_bindings(out, payload)
         derive_emit(out, ")\n}\n", [])
@@ -822,7 +822,7 @@ fn append_json_recipe(input_scope: InputScope, decl_scope: DeclScope, frame_scop
         json_decode_typed_struct(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, out)
     }
     derive_emit(out, "}\npub fn from_json_typed(raw: String) -> Result[@, @] {\n" +
-        "let cursor = @.create(raw)\nlet value = try @.decode_json(cursor)\ntry cursor.expect_eof()\nreturn Ok(value)\n}\n",
+        "let cursor = @.create(raw)\nlet value = @.decode_json(cursor)?\ncursor.expect_eof()?\nreturn Ok(value)\n}\n",
         [owner, err_ty, cursor_ty, owner])
     derive_emit(out, "pub fn __keel_json_read(cursor: @) -> Result[@, String] {\n", [cursor_ty, owner])
     if decoder != "" {
@@ -832,7 +832,7 @@ fn append_json_recipe(input_scope: InputScope, decl_scope: DeclScope, frame_scop
     } else if aggregate_kind(decl_scope, ty) == AGG_ENUM { json_read_enum(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, name, out) }
     else { json_read_struct(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, name, out) }
     derive_emit(out, "}\npub fn from_json(raw: String) -> Result[@, String] {\n" +
-        "let cursor = @.create(raw)\nlet value = try @.__keel_json_read(cursor)\n", [owner, cursor_ty, owner])
+        "let cursor = @.create(raw)\nlet value = @.__keel_json_read(cursor)?\n", [owner, cursor_ty, owner])
     json_read_checked(out, "cursor.expect_eof()", name)
     derive_emit(out, "\nreturn Ok(value)\n}\n", [])
 }

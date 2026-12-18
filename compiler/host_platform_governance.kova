@@ -48,19 +48,19 @@ fn hps_gov_review(base: GovernanceBase, changes: DomainVec[HpsGovChange]) -> Res
     let root = base.root
     let id = base.revision
     if root == "" || id == "" { return Err("missing governance root or baseline") }
-    let diff = try hps_gov_git(root, hps_args(["diff", "--no-ext-diff", "--binary", id, "--"]))
-    let listing = try hps_gov_git(root, hps_args(["diff", "--name-only", "--no-renames", id, "--"]))
+    let diff = hps_gov_git(root, hps_args(["diff", "--no-ext-diff", "--binary", id, "--"]))?
+    let listing = hps_gov_git(root, hps_args(["diff", "--name-only", "--no-renames", id, "--"]))?
     if diff.status != 0 || listing.status != 0 { return Err("cannot read the reviewed Git diff") }
     let names = domain_split(listing.text, "\n")
     defer names.drop()
     for raw in names {
         if raw == "" { continue }
-        let path = try hps_git_name(hps_trim_newlines(raw))
+        let path = hps_git_name(hps_trim_newlines(raw))?
         let name = host_path_basename(path)
         if !hps_gov_baseline(name) && !hps_gov_bmeta(name) { continue }
-        let before = try hps_gov_git(root, hps_args(["show", id + ":" + path]))
+        let before = hps_gov_git(root, hps_args(["show", id + ":" + path]))?
         let source = host_path_join(root, path)
-        let after = if canonical_file(source) == "" { "" } else { try hps_gov_evidence(source) }
+        let after = if canonical_file(source) == "" { "" } else { hps_gov_evidence(source)? }
         changes.push(HpsGovChange { path: path,
             before: if before.status == 0 { build_quote(before.text) } else { "" },
             after: if canonical_file(source) != "" { build_quote(after) } else { "" } })
@@ -107,10 +107,10 @@ fn hps_gov_ids(raw: String, ids: DomainVec[String], config: DomainVec[HpsJsonFie
     hps_json_fields(raw, fields) catch { return Err("invalid baseline") }
     let version = hps_json_find(fields, "schema_version")
     if version != "1" && version != "2" { return Err("invalid baseline schema_version") }
-    let entries = try hps_required_items(raw, "entries")
+    let entries = hps_required_items(raw, "entries")?
     defer entries.drop()
     for entry in entries {
-        let id = try hps_required_string(entry, "id")
+        let id = hps_required_string(entry, "id")?
         if hps_has(ids, id) { return Err("invalid duplicate baseline id") }
         ids.push(id)
     }
@@ -146,7 +146,7 @@ fn hps_gov_bench_fields(old: DomainVec[HpsJsonField], current: DomainVec[HpsJson
     for field in old {
         let next = hps_json_find(current, field.key)
         if next == "" { return Ok(true) }
-        if try hps_gov_bench(field.value, next, hps_gov_bound(field.key, thresholds), thresholds || field.key == "thresholds") {
+        if hps_gov_bench(field.value, next, hps_gov_bound(field.key, thresholds), thresholds || field.key == "thresholds")? {
             return Ok(true)
         }
     }
@@ -158,7 +158,7 @@ fn hps_gov_bench_fields(old: DomainVec[HpsJsonField], current: DomainVec[HpsJson
 }
 
 fn hps_gov_bench(old: String, current: String, bound: i64, thresholds: bool) -> Result[bool, String] {
-    if (try build_canonical_json(old)) == (try build_canonical_json(current)) { return Ok(false) }
+    if (build_canonical_json(old)?) == (build_canonical_json(current)?) { return Ok(false) }
     if bound != 0 && hps_gov_number(old).is_some() { return Ok(!hps_gov_tightened(old, current, bound)) }
     let prior = DomainVec[HpsJsonField].new()
     let after = DomainVec[HpsJsonField].new()
@@ -173,11 +173,11 @@ struct HpsGovFrame { key: String, limit: u64, aligned: bool, fallback_free: bool
 fn hps_gov_perf(raw: String, effects: DomainVec[String], frames: DomainVec[HpsGovFrame]) -> Result[void, String] {
     if raw == "" { return Ok(void) }
     if hps_gov_field(raw, "schema") != "keel.perf-lock.v1" { return Err("invalid perf-lock schema") }
-    let rules = try hps_required_items(raw, "forbid_effects")
+    let rules = hps_required_items(raw, "forbid_effects")?
     defer rules.drop()
     for rule in rules {
-        let symbol = try hps_required_string(rule, "symbol")
-        let forbidden = try hps_required_items(rule, "forbid")
+        let symbol = hps_required_string(rule, "symbol")?
+        let forbidden = hps_required_items(rule, "forbid")?
         defer forbidden.drop()
         for value in forbidden {
             let effect = hps_json_string(value) ?? { "" }
@@ -187,19 +187,19 @@ fn hps_gov_perf(raw: String, effects: DomainVec[String], frames: DomainVec[HpsGo
             hps_add(effects, bmeta_quote(symbol) + ":" + effect)
         }
     }
-    let budgets = try hps_required_items(raw, "frame_budgets")
+    let budgets = hps_required_items(raw, "frame_budgets")?
     defer budgets.drop()
     for rule in budgets {
-        let symbol = try hps_required_string(rule, "symbol")
-        let target = try hps_required_string(rule, "target")
-        let opt = try hps_required_string(rule, "opt_mode")
+        let symbol = hps_required_string(rule, "symbol")?
+        let target = hps_required_string(rule, "target")?
+        let opt = hps_required_string(rule, "opt_mode")?
         let generic = lsp_raw(rule, "generic_specialization")
         let specialization = if generic == "" { "" } else { hps_json_string(generic) ?? { return Err("invalid generic_specialization") } }
         let key = bmeta_quote(symbol) + "," + bmeta_quote(target) + "," + bmeta_quote(opt) + "," + bmeta_quote(specialization)
         let limit = hps_unsigned(lsp_raw(rule, "max_coro_frame_bytes")) ?? { return Err("invalid max_coro_frame_bytes") }
-        let fallback = try hps_required_bool(rule, "require_zero_stackful_fallbacks")
+        let fallback = hps_required_bool(rule, "require_zero_stackful_fallbacks")?
         let aligned = if lsp_raw(rule, "coro_frame_includes_header_align") == "" { true }
-            else { try hps_required_bool(rule, "coro_frame_includes_header_align") }
+            else { hps_required_bool(rule, "coro_frame_includes_header_align")? }
         for frame in frames { if frame.key == key { return Err("invalid duplicate frame budget") } }
         frames.push(HpsGovFrame { key: key, limit: limit, aligned: aligned, fallback_free: fallback })
     }
@@ -213,8 +213,8 @@ fn hps_gov_relaxed(before: String, after: String, name: String) -> Result[bool, 
         let old_frames = DomainVec[HpsGovFrame].new()
         let new_frames = DomainVec[HpsGovFrame].new()
         defer { old_effects.drop(); new_effects.drop(); old_frames.drop(); new_frames.drop() }
-        try hps_gov_perf(before, old_effects, old_frames)
-        try hps_gov_perf(after, new_effects, new_frames)
+        hps_gov_perf(before, old_effects, old_frames)?
+        hps_gov_perf(after, new_effects, new_frames)?
         for effect in old_effects { if !hps_has(new_effects, effect) { return Ok(true) } }
         for previous in old_frames {
             let mut kept = false
@@ -234,8 +234,8 @@ fn hps_gov_relaxed(before: String, after: String, name: String) -> Result[bool, 
         let old_config = DomainVec[HpsJsonField].new()
         let new_config = DomainVec[HpsJsonField].new()
         defer { old_ids.drop(); new_ids.drop(); old_config.drop(); new_config.drop() }
-        try hps_gov_ids(before, old_ids, old_config)
-        try hps_gov_ids(after, new_ids, new_config)
+        hps_gov_ids(before, old_ids, old_config)?
+        hps_gov_ids(after, new_ids, new_config)?
         for id in new_ids { if !hps_has(old_ids, id) { return Ok(true) } }
         return hps_gov_bench_fields(old_config, new_config, false)
     }
@@ -254,10 +254,10 @@ fn hps_gov_relaxed(before: String, after: String, name: String) -> Result[bool, 
 struct HpsGovMask { name: String, effects: u64, }
 
 fn hps_gov_add_masks(summary: String, field: String, prefix: String, masks: DomainVec[HpsGovMask]) -> Result[void, String] {
-    let functions = try hps_required_items(summary, field)
+    let functions = hps_required_items(summary, field)?
     defer functions.drop()
     for function in functions {
-        let name = prefix + (try hps_required_string(function, "name"))
+        let name = prefix + (hps_required_string(function, "name")?)
         let effects = hps_unsigned(lsp_raw(function, "effect_mask")) ?? { return Err("invalid effect_mask") }
         if effects > 4294967295 { return Err("invalid effect_mask") }
         for old in masks { if old.name == name { return Err("invalid duplicate public symbol") } }
@@ -273,14 +273,14 @@ fn hps_gov_masks(text: String, masks: DomainVec[HpsGovMask]) -> Result[void, Str
     let summary = lsp_raw(text, "summary")
     let package = hps_json_string(lsp_raw(summary, "package")) ?? { return Err("invalid package") }
     let prefix = package + "::"
-    try hps_gov_add_masks(summary, "fns", prefix, masks)
-    if lsp_raw(summary, "methods") != "" { try hps_gov_add_masks(summary, "methods", prefix, masks) }
+    hps_gov_add_masks(summary, "fns", prefix, masks)?
+    if lsp_raw(summary, "methods") != "" { hps_gov_add_masks(summary, "methods", prefix, masks)? }
     if lsp_raw(summary, "traits") != "" {
-        let traits = try hps_required_items(summary, "traits")
+        let traits = hps_required_items(summary, "traits")?
         defer traits.drop()
         for trait_value in traits {
-            let name = try hps_required_string(trait_value, "name")
-            try hps_gov_add_masks(trait_value, "methods", prefix + name + ".", masks)
+            let name = hps_required_string(trait_value, "name")?
+            hps_gov_add_masks(trait_value, "methods", prefix + name + ".", masks)?
         }
     }
     return Ok(void)
@@ -345,7 +345,7 @@ fn hps_gov_artifact(change: HpsGovChange, acks: DomainVec[String], hash: String,
 }
 
 fn hps_gov_fixture(raw: String) -> Result[String, String] {
-    let hash = try hps_required_string(raw, "semantic_output_sha256")
+    let hash = hps_required_string(raw, "semantic_output_sha256")?
     if str_len(hash) != 64 || !manifest_lower_hex(hash) { return Err("invalid semantic_output_sha256") }
     let buckets = lsp_raw(raw, "expected_error_buckets")
     let fields = DomainVec[HpsJsonField].new()
@@ -354,9 +354,9 @@ fn hps_gov_fixture(raw: String) -> Result[String, String] {
     for field in fields {
         if field.key == "" || !hps_unsigned(field.value).is_some() { return Err("invalid expected_error_buckets") }
     }
-    let cancelled = try hps_required_bool(raw, "cancel_delivery_verified")
-    let clean = try hps_required_bool(raw, "test_domain_audit_clean")
-    return Ok(hash + bmeta_bool(cancelled) + bmeta_bool(clean) + (try build_canonical_json(buckets)))
+    let cancelled = hps_required_bool(raw, "cancel_delivery_verified")?
+    let clean = hps_required_bool(raw, "test_domain_audit_clean")?
+    return Ok(hash + bmeta_bool(cancelled) + bmeta_bool(clean) + (build_canonical_json(buckets)?))
 }
 
 fn hps_gov_evaluate(input: String, ref: String, exact_base: bool, evidence_path: String, compiler: String, ack_all: bool,
@@ -365,10 +365,10 @@ fn hps_gov_evaluate(input: String, ref: String, exact_base: bool, evidence_path:
     let dir = if hps_is_dir(entry) { entry } else { host_path_dirname(entry) }
     let changes = DomainVec[HpsGovChange].new()
     defer changes.drop()
-    let base = try governance_base(dir, ref, exact_base)
-    let diff = try hps_gov_review(base, changes)
-    let evidence = if evidence_path == "" { "{}" } else { try hps_gov_evidence(evidence_path) }
-    let _validated = try build_canonical_json(evidence)
+    let base = governance_base(dir, ref, exact_base)?
+    let diff = hps_gov_review(base, changes)?
+    let evidence = if evidence_path == "" { "{}" } else { hps_gov_evidence(evidence_path)? }
+    let _validated = build_canonical_json(evidence)?
     let artifacts = hps_gov_array(evidence, "artifacts")
     defer artifacts.drop()
     for item in artifacts {
@@ -379,8 +379,8 @@ fn hps_gov_evaluate(input: String, ref: String, exact_base: bool, evidence_path:
     let acks = DomainVec[String].new()
     defer acks.drop()
     if trusted_path != "" {
-        let text = try hps_gov_evidence(trusted_path)
-        let _checked = try build_canonical_json(text)
+        let text = hps_gov_evidence(trusted_path)?
+        let _checked = build_canonical_json(text)?
         hps_json_items(text, acks) catch { acks.clear() }
     }
     let mut blanket = ack_all
@@ -389,7 +389,7 @@ fn hps_gov_evaluate(input: String, ref: String, exact_base: bool, evidence_path:
     let hash = if blanket || reviewed == "" || acks.is_empty() { "" } else { sha256_hex(reviewed) }
     let now = unsafe { keel_wall_now_ns() } / 1000000000
     for change in changes { hps_gov_artifact(change, acks, hash, now, base.revision, findings) }
-    try governance_verify_sources(base, |scope: String| { return hps_gov_ack(acks, scope, hash, now, base.revision) }, findings)
+    governance_verify_sources(base, |scope: String| { return hps_gov_ack(acks, scope, hash, now, base.revision) }, findings)?
     let traps = hps_gov_array(evidence, "trap_paths")
     defer traps.drop()
     for trap in traps {
@@ -423,9 +423,9 @@ fn hps_gov_evaluate(input: String, ref: String, exact_base: bool, evidence_path:
         defer args.drop()
         let program = hps_compiler_path(compiler)
         let cmd = Cmd.new(program) catch { return Err("cannot create governance compiler") }
-        let report = try hps_capture_cmd(domain_command(cmd.env("CI", "true"), args), program)
+        let report = hps_capture_cmd(domain_command(cmd.env("CI", "true"), args), program)?
         if report.text != "" {
-            let _snapshot = try build_canonical_json(report.text)
+            let _snapshot = build_canonical_json(report.text)?
             let issues = hps_gov_array(report.text, "diagnostics")
             defer issues.drop()
             for issue in issues {

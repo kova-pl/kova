@@ -64,13 +64,13 @@ fn pb_extra(reader: BorrowReader, row: PirInst, at: i64) -> Result[u32, PirError
 }
 
 fn pb_arg(reader: BorrowReader, row: PirInst, at: i64) -> Result[PirOperand, PirError] {
-    let id = try pb_extra(reader, row, at)
+    let id = pb_extra(reader, row, at)?
     let Some(value) = reader.pools.operands.get(builtin.to[i64](id)) else { return Err(PirError.InvalidRecord) }
     return Ok(value)
 }
 
 fn pb_ordinal(reader: BorrowReader, row: PirInst, at: i64) -> Result[i64, PirError] {
-    let value = try pb_arg(reader, row, at)
+    let value = pb_arg(reader, row, at)?
     if value.kind != PIR_LITERAL || builtin.to[i64](value.type_id) != PIR_STRUCT_INDEX || value.hi != 8 {
         return Err(PirError.InvalidRecord)
     }
@@ -79,7 +79,7 @@ fn pb_ordinal(reader: BorrowReader, row: PirInst, at: i64) -> Result[i64, PirErr
 
 fn pb_value(reader: BorrowReader, value: PirOperand) -> Result[BorrowArg, PirError] {
     if value.kind != PIR_VALUE { return Err(PirError.InvalidRecord) }
-    let id = try pb_row(reader, builtin.to[i64](value.lo))
+    let id = pb_row(reader, builtin.to[i64](value.lo))?
     let producer = reader.pools.insts.index_get(reader.base + id)
     if producer.result_id != value.lo || producer.type_id != value.type_id { return Err(PirError.InvalidRecord) }
     return Ok(BorrowArg { kind: "expr", index: id })
@@ -91,13 +91,13 @@ fn pb_structured_arg(reader: BorrowReader, value: PirOperand) -> Result[BorrowAr
     let tag = builtin.to[i64](value.type_id)
     let start = builtin.to[i64](value.lo)
     if tag >= PIR_STRUCT_TYPE_BASE {
-        let ty = try pb_type(reader, value.type_id)
+        let ty = pb_type(reader, value.type_id)?
         if value.hi == 0 { return Ok(BorrowArg { kind: "type", index: ty }) }
         if reader.pools.content.at(start) != Some(58) { return Err(PirError.InvalidRecord) }
-        return Ok(BorrowArg { kind: "binding", index: ty, text: try pir_text(reader.pools, value.lo + 1, value.hi - 1) })
+        return Ok(BorrowArg { kind: "binding", index: ty, text: pir_text(reader.pools, value.lo + 1, value.hi - 1)? })
     }
     if tag == PIR_STRUCT_WORD {
-        return Ok(BorrowArg { kind: "word", text: try pir_text(reader.pools, value.lo, value.hi) })
+        return Ok(BorrowArg { kind: "word", text: pir_text(reader.pools, value.lo, value.hi)? })
     }
     if tag == PIR_STRUCT_STRING || (tag == PIR_STRUCT_NUMERIC_WORD && value.hi >= 17) {
         return Ok(BorrowArg { kind: "literal" })
@@ -105,32 +105,32 @@ fn pb_structured_arg(reader: BorrowReader, value: PirOperand) -> Result[BorrowAr
     if value.hi < 8 { return Err(PirError.InvalidRecord) }
     let id = builtin.bitcast[i64](reader.pools.content.read_word(start, 8))
     if tag == PIR_STRUCT_BINDING && id == -1 {
-        return Ok(BorrowArg { kind: "binding", text: try pir_text(reader.pools, value.lo + 8, value.hi - 8) })
+        return Ok(BorrowArg { kind: "binding", text: pir_text(reader.pools, value.lo + 8, value.hi - 8)? })
     }
     if value.hi != 8 { return Err(PirError.InvalidRecord) }
     if tag == PIR_STRUCT_BLOCK_REF { return pb_block_ref(reader, id) }
-    if tag == PIR_STRUCT_EXPR_REF { return Ok(BorrowArg { kind: "expr", index: try pb_row(reader, id) }) }
+    if tag == PIR_STRUCT_EXPR_REF { return Ok(BorrowArg { kind: "expr", index: pb_row(reader, id)? }) }
     return Err(PirError.InvalidRecord)
 }
 
 fn pb_structured(reader: BorrowReader, row: PirInst, mut node: BorrowInst) -> Result[BorrowInst, PirError] {
-    let count = try pb_ordinal(reader, row, 1)
+    let count = pb_ordinal(reader, row, 1)?
     let end = builtin.to[i64](row.op1)
     if count < 0 || count > end - 3 { return Err(PirError.InvalidRecord) }
     for i in 0..count {
-        node.operands.push(try pb_structured_arg(reader, try pb_arg(reader, row, i + 2)))
+        node.operands.push(pb_structured_arg(reader, pb_arg(reader, row, i + 2)?)?)
     }
-    let pattern = try pb_arg(reader, row, count + 2)
+    let pattern = pb_arg(reader, row, count + 2)?
     if pattern.kind != PIR_LITERAL || builtin.to[i64](pattern.type_id) != PIR_STRUCT_WORD {
         return Err(PirError.InvalidRecord)
     }
     let mut next = count + 3
     if pattern.hi > 0 {
-        let _tag = try pb_ordinal(reader, row, next)
-        let _member = try pb_ordinal(reader, row, next + 1)
+        let _tag = pb_ordinal(reader, row, next)?
+        let _member = pb_ordinal(reader, row, next + 1)?
         next += 2
     }
-    for i in next..end { node.cleanups.push(try pb_row(reader, try pb_ordinal(reader, row, i))) }
+    for i in next..end { node.cleanups.push(pb_row(reader, pb_ordinal(reader, row, i)?)?) }
     // A select records its wait both as evidence and inside the dispatch
     // block. Evaluating the evidence operand again would duplicate the wait.
     if node.opcode == PIR_STRUCT_SELECT || node.opcode == PIR_STRUCT_SELECT_FAIR {
@@ -148,7 +148,7 @@ fn pb_instruction(reader: BorrowReader, row: PirInst, id: i64) -> Result[BorrowI
     if row.result_id != PIR_NONE && builtin.to[i64](row.result_id) != id { return Err(PirError.InvalidRecord) }
     let args = DomainVec[BorrowArg].new()
     let mut node = BorrowInst {
-        opcode: "", type_id: if row.type_id == PIR_NONE { -1 } else { try pb_type(reader, row.type_id) },
+        opcode: "", type_id: if row.type_id == PIR_NONE { -1 } else { pb_type(reader, row.type_id)? },
         operands: args, cleanups: DomainVec[i64].new(),
     }
     let op = row.opcode
@@ -156,33 +156,33 @@ fn pb_instruction(reader: BorrowReader, row: PirInst, id: i64) -> Result[BorrowI
         node.opcode = "const"
     } else if op >= PIR_ADD && op <= PIR_LT {
         node.opcode = "bin"
-        args.push(try pb_value(reader, reader.pools.operands.index_get(builtin.to[i64](row.op0))))
-        args.push(try pb_value(reader, reader.pools.operands.index_get(builtin.to[i64](row.op1))))
+        args.push(pb_value(reader, reader.pools.operands.index_get(builtin.to[i64](row.op0)))?)
+        args.push(pb_value(reader, reader.pools.operands.index_get(builtin.to[i64](row.op1)))?)
     } else if op == PIR_RETURN {
         node.opcode = "RET"
-        if row.op0 != PIR_NONE { args.push(try pb_value(reader, reader.pools.operands.index_get(builtin.to[i64](row.op0)))) }
+        if row.op0 != PIR_NONE { args.push(pb_value(reader, reader.pools.operands.index_get(builtin.to[i64](row.op0)))?) }
     } else if op == PIR_BRANCH {
         node.opcode = "IF"
-        args.push(try pb_value(reader, reader.pools.operands.index_get(builtin.to[i64](row.op0))))
-        args.push(try pb_block_ref(reader, builtin.to[i64](row.op1)))
-        args.push(try pb_block_ref(reader, builtin.to[i64](row.op2)))
+        args.push(pb_value(reader, reader.pools.operands.index_get(builtin.to[i64](row.op0)))?)
+        args.push(pb_block_ref(reader, builtin.to[i64](row.op1))?)
+        args.push(pb_block_ref(reader, builtin.to[i64](row.op2))?)
     } else if op == PIR_SWITCH {
         node.opcode = "MATCH"
-        args.push(try pb_value(reader, try pb_arg(reader, row, 0)))
+        args.push(pb_value(reader, pb_arg(reader, row, 0)?)?)
         let mut i = 3
         while i < builtin.to[i64](row.op1) {
-            args.push(try pb_block_ref(reader, builtin.to[i64](try pb_extra(reader, row, i))))
+            args.push(pb_block_ref(reader, builtin.to[i64](pb_extra(reader, row, i)?))?)
             i += 2
         }
-        args.push(try pb_block_ref(reader, builtin.to[i64](try pb_extra(reader, row, 1))))
+        args.push(pb_block_ref(reader, builtin.to[i64](pb_extra(reader, row, 1)?))?)
     } else if op == PIR_AGGREGATE {
         node.opcode = "struct"
-        for i in 0..builtin.to[i64](row.op1) { args.push(try pb_value(reader, try pb_arg(reader, row, i))) }
+        for i in 0..builtin.to[i64](row.op1) { args.push(pb_value(reader, pb_arg(reader, row, i)?)?) }
     } else if op == PIR_CALL || op == PIR_CALL_RESOLVED {
-        let target = try pb_arg(reader, row, 0)
-        if op == PIR_CALL_RESOLVED { node.callee = try pir_symbol(reader.pools, row.op2) }
+        let target = pb_arg(reader, row, 0)?
+        if op == PIR_CALL_RESOLVED { node.callee = pir_symbol(reader.pools, row.op2)? }
         if target.kind == PIR_SYMBOL {
-            let name = try pir_symbol(reader.pools, try pb_extra(reader, row, 0))
+            let name = pir_symbol(reader.pools, pb_extra(reader, row, 0)?)?
             if builtin.to[i64](target.type_id) == PIR_STRUCT_INTRINSIC {
                 node.opcode = name
                 return pb_structured(reader, row, node)
@@ -192,9 +192,9 @@ fn pb_instruction(reader: BorrowReader, row: PirInst, id: i64) -> Result[BorrowI
             node.callee = name
         } else {
             node.opcode = "INVOKE"
-            args.push(try pb_value(reader, target))
+            args.push(pb_value(reader, target)?)
         }
-        for i in 1..builtin.to[i64](row.op1) { args.push(try pb_value(reader, try pb_arg(reader, row, i))) }
+        for i in 1..builtin.to[i64](row.op1) { args.push(pb_value(reader, pb_arg(reader, row, i)?)?) }
     } else {
         return Err(PirError.InvalidRecord)
     }
@@ -203,25 +203,25 @@ fn pb_instruction(reader: BorrowReader, row: PirInst, id: i64) -> Result[BorrowI
 
 fn pb_block(reader: BorrowReader, row: PirInst, id: i64) -> Result[BorrowBlock, PirError] {
     if row.opcode != PIR_CALL || row.result_id != PIR_NONE { return Err(PirError.InvalidRecord) }
-    let marker = try pb_arg(reader, row, 0)
+    let marker = pb_arg(reader, row, 0)?
     if marker.kind != PIR_SYMBOL || builtin.to[i64](marker.type_id) != PIR_STRUCT_INTRINSIC ||
-        (try pir_symbol(reader.pools, try pb_extra(reader, row, 0))) != PIR_STRUCT_BLOCK_BODY {
+        (pir_symbol(reader.pools, pb_extra(reader, row, 0)?)?) != PIR_STRUCT_BLOCK_BODY {
         return Err(PirError.InvalidRecord)
     }
-    let count = try pb_ordinal(reader, row, 1)
+    let count = pb_ordinal(reader, row, 1)?
     let mut end = builtin.to[i64](row.op1)
     if count < 0 || count > end - 3 { return Err(PirError.InvalidRecord) }
-    let tail = try pb_ordinal(reader, row, 2)
+    let tail = pb_ordinal(reader, row, 2)?
     let block = BorrowBlock {
         instructions: DomainVec[i64].new(), cleanups: DomainVec[i64].new(),
-        tail: if tail == -1 { -1 } else { try pb_row(reader, tail) },
+        tail: if tail == -1 { -1 } else { pb_row(reader, tail)? },
     }
-    for i in 0..count { block.instructions.push(try pb_row(reader, try pb_ordinal(reader, row, i + 3))) }
+    for i in 0..count { block.instructions.push(pb_row(reader, pb_ordinal(reader, row, i + 3)?)?) }
     if id == 0 && end > count + 3 {
-        let last = try pb_arg(reader, row, end - 1)
+        let last = pb_arg(reader, row, end - 1)?
         if last.kind == PIR_LITERAL && builtin.to[i64](last.type_id) == PIR_STRUCT_WORD && last.hi == 32 { end -= 1 }
     }
-    for i in (count + 3)..end { block.cleanups.push(try pb_row(reader, try pb_ordinal(reader, row, i))) }
+    for i in (count + 3)..end { block.cleanups.push(pb_row(reader, pb_ordinal(reader, row, i)?)?) }
     return Ok(block)
 }
 
@@ -235,12 +235,12 @@ fn pb_read_body(pools: PirReadPools, pod: PirPod, types: i64) -> Result[BorrowBo
     let body = BorrowBody { instructions: DomainVec[BorrowInst].with_capacity(reader.rows),
         blocks: DomainVec[BorrowBlock].with_capacity(reader.blocks) }
     for i in 0..reader.rows {
-        body.instructions.push(try pb_instruction(reader, pools.insts.index_get(start + i), i))
+        body.instructions.push(pb_instruction(reader, pools.insts.index_get(start + i), i)?)
     }
     for i in 0..reader.blocks {
         let block = pools.insts.index_get(blocks + i * 2)
         if block.opcode != PIR_BLOCK || builtin.to[i64](block.op0) != i { return Err(PirError.InvalidRecord) }
-        body.blocks.push(try pb_block(reader, pools.insts.index_get(blocks + i * 2 + 1), i))
+        body.blocks.push(pb_block(reader, pools.insts.index_get(blocks + i * 2 + 1), i)?)
     }
     return Ok(body)
 }
@@ -345,15 +345,15 @@ fn pb_cleanup_block(plan: PirCleanupPlan, id: i64) -> Result[void, PirError] {
             // loop. Its children execute before the next enclosing cleanup.
             let local = DomainVec[i64].new()
             defer local.drop()
-            try pb_cleanup_block(PirCleanupPlan { body: plan.body, active: local, in_cleanup: true },
-                node.operands.index_get(0).index)
+            pb_cleanup_block(PirCleanupPlan { body: plan.body, active: local, in_cleanup: true },
+                node.operands.index_get(0).index)?
             plan.active.push(row)
         } else {
-            try pb_cleanup_inst(plan, row)
+            pb_cleanup_inst(plan, row)?
         }
     }
-    if block.tail >= 0 { try pb_cleanup_inst(plan, block.tail) }
-    try pb_cleanup_route(plan, floor, block.cleanups)
+    if block.tail >= 0 { pb_cleanup_inst(plan, block.tail)? }
+    pb_cleanup_route(plan, floor, block.cleanups)?
     while plan.active.len() > floor { let _done = plan.active.pop() }
     return Ok(void)
 }
@@ -363,9 +363,9 @@ fn pb_cleanup_inst(plan: PirCleanupPlan, id: i64) -> Result[void, PirError] {
     let op = node.opcode
     if op == "RET" || op == "ret" || op == "try" {
         if plan.in_cleanup { return Err(PirError.InvalidRecord) }
-        try pb_cleanup_route(plan, 0, node.cleanups)
+        pb_cleanup_route(plan, 0, node.cleanups)?
     } else if op == "BREAK" || op == "break" || op == "CONTINUE" || op == "continue" {
-        try pb_cleanup_route(plan, plan.loop_base, node.cleanups)
+        pb_cleanup_route(plan, plan.loop_base, node.cleanups)?
     } else if !node.cleanups.is_empty() || op == "DEFER" || op == "defer" {
         return Err(PirError.InvalidRecord)
     }
@@ -374,8 +374,8 @@ fn pb_cleanup_inst(plan: PirCleanupPlan, id: i64) -> Result[void, PirError] {
         child.loop_base = plan.active.len()
     }
     for arg in node.operands {
-        if arg.kind == "block" { try pb_cleanup_block(child, arg.index) }
-        if arg.kind == "expr" { try pb_cleanup_inst(plan, arg.index) }
+        if arg.kind == "block" { pb_cleanup_block(child, arg.index)? }
+        if arg.kind == "expr" { pb_cleanup_inst(plan, arg.index)? }
     }
     return Ok(void)
 }

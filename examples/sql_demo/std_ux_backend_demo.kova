@@ -42,13 +42,13 @@ fn check_http_helpers() -> Result[void, HttpErr] {
     require("text status", HttpResponse.text(HttpStatus.custom(202), "accepted").status == 202)
 
     let redirect = HttpResponse.redirect(HttpStatus.found(), "/next")
-    let redirect_wire = try format_http_response(redirect)
+    let redirect_wire = format_http_response(redirect)?
     require("redirect status and location", redirect.status == 302 &&
         contains(redirect_wire, "HTTP/1.1 302 Found\r\n") &&
         contains(redirect_wire, "Location: /next\r\n"))
 
     let tagged = HttpResponse.ok("ok").with_header("X-Trace", "abc").with_header("X-Mode", "demo")
-    let tagged_wire = try format_http_response(tagged)
+    let tagged_wire = format_http_response(tagged)?
     require("custom response headers", contains(tagged_wire, "X-Trace: abc\r\n") &&
         contains(tagged_wire, "X-Mode: demo\r\n") && contains(tagged_wire, "\r\n\r\nok"))
 
@@ -72,19 +72,19 @@ fn check_http_helpers() -> Result[void, HttpErr] {
     let hooks: []HttpMiddleware = [HttpMiddleware { before: ident, after: tag }]
     let chain = MiddlewareChain.create(hooks, recover)
     defer chain.drop()
-    let request = try parse_http_request("PATCH /items/9 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let request = parse_http_request("PATCH /items/9 HTTP/1.1\r\nHost: localhost\r\n\r\n")?
     let routed = router.handle_with_middleware(request, chain)
     require("dynamic PATCH route through middleware", routed.response.status == 200 &&
         (routed.response.body_text() catch { "" }) == "patched 9|")
 
-    let wrong = try parse_http_request("GET /items/9 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let wrong = parse_http_request("GET /items/9 HTTP/1.1\r\nHost: localhost\r\n\r\n")?
     let refused = router.handle_with_middleware(wrong, chain)
     require("dynamic 405 keeps Allow", refused.response.status == 405 && refused.allow == "PATCH")
     return Ok(void)
 }
 
 fn check_http_client_headers() -> Result[void, HttpErr] {
-    let mut server = try HttpServer.bind_loopback()
+    let mut server = HttpServer.bind_loopback()?
     defer server.close()
     let manager = TaskMgr.isolated(1, 4)
     defer manager.destroy()
@@ -102,18 +102,18 @@ fn check_http_client_headers() -> Result[void, HttpErr] {
         }
     }) catch { return Err(HttpErr.Incomplete) }
 
-    let client = try HttpClientConn.connect_loopback(server.port())
+    let client = HttpClientConn.connect_loopback(server.port())?
     defer client.close()
     client.set_timeouts(HttpTimeouts { read_header_ns: 1000000000, idle_ns: 1000000000 })
-    let response = try client.request_with_headers(.Post, "/echo?mode=live",
-        "X-Trace: trace-7\r\n", "application/json", "{\"name\":\"keel\"}")
+    let response = client.request_with_headers(.Post, "/echo?mode=live",
+        "X-Trace: trace-7\r\n", "application/json", "{\"name\":\"keel\"}")?
     require("custom-header response", response.status == 201 && (response.body_text() catch { "" }) == "{\"echo\":true}")
     assert(scope.join().is_ok())
     return Ok(void)
 }
 
 fn check_http_urls() -> Result[void, HttpErr] {
-    let mut server = try HttpServer.bind_loopback()
+    let mut server = HttpServer.bind_loopback()?
     defer server.close()
     let manager = TaskMgr.isolated(1, 4)
     defer manager.destroy()
@@ -142,26 +142,26 @@ fn check_http_urls() -> Result[void, HttpErr] {
     }) catch { return Err(HttpErr.Incomplete) }
 
     let base = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](server.port()))
-    let get = try HttpClient.get_url(base + "/hello?name=keel")
+    let get = HttpClient.get_url(base + "/hello?name=keel")?
     require("get_url response", get.status == 200 && (get.body_text() catch { "" }) == "url-get")
-    let post = try HttpClient.post_url(base + "/echo", "text/plain", "url-body")
+    let post = HttpClient.post_url(base + "/echo", "text/plain", "url-body")?
     require("post_url response", post.status == 200 && (post.body_text() catch { "" }) == "url-post")
     assert(scope.join().is_ok())
     return Ok(void)
 }
 
 fn check_sql() -> Result[void, SqlErr] {
-    let db = try SqlDb.open_memory()
+    let db = SqlDb.open_memory()?
     defer db.close()
-    try db.exec("CREATE TABLE items (id INT, active BOOL)")
-    let insert = try db.prepare("INSERT INTO items (id, active) VALUES ($1, $2)")
+    db.exec("CREATE TABLE items (id INT, active BOOL)")?
+    let insert = db.prepare("INSERT INTO items (id, active) VALUES ($1, $2)")?
     defer insert.finalize()
-    try insert.bind_i64(1, 7)
-    try insert.bind_bool(2, true)
-    assert_eq(try insert.exec(), 1)
-    let value = try db.query_i64("SELECT id FROM items WHERE id = 7")
+    insert.bind_i64(1, 7)?
+    insert.bind_bool(2, true)?
+    assert_eq(insert.exec()?, 1)
+    let value = db.query_i64("SELECT id FROM items WHERE id = 7")?
     require("unified SQL try", value == Some(7))
-    let active = try db.query_i64("SELECT active FROM items WHERE id = 7")
+    let active = db.query_i64("SELECT active FROM items WHERE id = 7")?
     require("boolean binding", active == Some(1))
     let text = sql_build_select_eq_i64("users", "id", "name", 42) catch {
         return Err(SqlErr.InvalidIdentifier)
@@ -180,14 +180,14 @@ fn check_json() -> Result[void, JsonDecodeErr] {
     builder.end_array()
     let text = builder.finish()
     let cursor = JsonCursor.create(text)
-    try cursor.expect_array_start()
-    require("float element", try cursor.next_array_elem())
-    require("float round trip", (try cursor.read_f64()) == 1.5)
-    require("null element", try cursor.next_array_elem())
+    cursor.expect_array_start()?
+    require("float element", cursor.next_array_elem()?)
+    require("float round trip", (cursor.read_f64()?) == 1.5)
+    require("null element", cursor.next_array_elem()?)
     require("null look-ahead", cursor.is_null())
-    try cursor.read_null()
-    require("array exhausted", !(try cursor.next_array_elem()))
-    try cursor.expect_eof()
+    cursor.read_null()?
+    require("array exhausted", !(cursor.next_array_elem()?))
+    cursor.expect_eof()?
     return Ok(void)
 }
 

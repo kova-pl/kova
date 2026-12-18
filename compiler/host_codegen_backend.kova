@@ -40,10 +40,10 @@ pub struct HcbLegacyKirAdapter {
 
 fn hcb_prepare_split(request: HcdSplitRequest, legacy: Option[HcbLegacyKirAdapter]) -> Result[HcdPreparedSplit, String] {
     let verify: Option[fn(HwsVerifyRequest) -> String] = if let Some(ad) = legacy { ad.verify_split } else { None }
-    let result = try hws_prepare_split(HwsPrepareRequest {
+    let result = hws_prepare_split(HwsPrepareRequest {
         root: request.root, input: request.input, project: request.frontend_project,
         plan: request.plan, target: request.target, apply: request.apply, dry_run: request.dry_run,
-    }, verify)
+    }, verify)?
     return Ok(HcdPreparedSplit {
         session: HcdSplitSession { handle: result.handle, close: hws_close_split }, overlays: result.overlays,
     })
@@ -59,14 +59,14 @@ fn hcb_read_cbpir_blob(tagged: String) -> Result[DomainBytes, String] {
     } else {
         tagged
     }
-    let fs = try BuildCacheFs.open(host_path_dirname(path))
+    let fs = BuildCacheFs.open(host_path_dirname(path))?
     defer fs.destroy()
     return fs.read_bytes(host_path_basename(path), 536870912)
 }
 
 fn hcb_functions_cbpir(blob: DomainBytes, input: String, snapshot: String) -> Result[DomainVec[HcbFunction], String] {
-    let _hdr = try cbpir_validate_blob(blob)
-    let fn_dir = try cbpir_read_section_dir(blob, 6)
+    let _hdr = cbpir_validate_blob(blob)?
+    let fn_dir = cbpir_read_section_dir(blob, 6)?
     let fn_count = builtin.bitcast[i64](fn_dir.count)
     let files = hdd_parse_stage1_wasm_files(snapshot) catch { return Err("invalid WASM frontend snapshot") }
     let Some(files) = files else { return Err("missing WASM frontend snapshot") }
@@ -81,7 +81,7 @@ fn hcb_functions_cbpir(blob: DomainBytes, input: String, snapshot: String) -> Re
     }
     let functions = DomainVec[HcbFunction].new()
     for i in 0..fn_count {
-        let fd = try cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](i)))
+        let fd = cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](i)))?
         if (fd.flags & CBPIR_FN_EXTERN) != 0 || fd.decl_span == CBPIR_NONE { continue }
         let sp = cbpir_read_span(blob, fd.decl_span) catch { continue }
         let frec = cbpir_read_file(blob, builtin.to[u32](sp.file_id)) catch { continue }
@@ -90,7 +90,7 @@ fn hcb_functions_cbpir(blob: DomainBytes, input: String, snapshot: String) -> Re
         if let Some(file) = owners.get(src) {
             let path = hws_snapshot_path(directory, file.path)
             let owner = hws_package_name(path, file.package_name)
-            let name = try cbpir_read_sym_str(blob, fd.name_sym)
+            let name = cbpir_read_sym_str(blob, fd.name_sym)?
             functions.push(HcbFunction {
                 name: name, package_name: owner, file: path, line: builtin.to[i64](sp.line),
                 published: (fd.flags & CBPIR_FN_IS_PUB) != 0,
@@ -103,7 +103,7 @@ fn hcb_functions_cbpir(blob: DomainBytes, input: String, snapshot: String) -> Re
 
 fn hcb_functions(kir: String, input: String, snapshot: String, legacy: Option[HcbLegacyKirAdapter]) -> Result[DomainVec[HcbFunction], String] {
     if starts_with(kir, "cbpir-file:") {
-        let blob = try hcb_read_cbpir_blob(kir)
+        let blob = hcb_read_cbpir_blob(kir)?
         defer blob.drop()
         return hcb_functions_cbpir(blob, input, snapshot)
     }
@@ -147,19 +147,19 @@ fn hcb_write_owners(mut writer: JsonBuilder, functions: DomainVec[HcbFunction]) 
 }
 
 fn hcb_wasm_effects_cbpir(blob: DomainBytes) -> Result[String, String] {
-    let _hdr = try cbpir_validate_blob(blob)
-    let fn_dir = try cbpir_read_section_dir(blob, 6)
+    let _hdr = cbpir_validate_blob(blob)?
+    let fn_dir = cbpir_read_section_dir(blob, 6)?
     let fn_count = builtin.bitcast[i64](fn_dir.count)
     let mut result = JsonBuilder.create()
     defer result.close()
     result.begin_object()
     for i in 0..fn_count {
-        let fd = try cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](i)))
+        let fd = cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](i)))?
         let is_extern = (fd.flags & CBPIR_FN_EXTERN) != 0
         let may_suspend = (fd.flags & CBPIR_FN_MAY_SUSPEND) != 0
         let no_suspend = (fd.flags & CBPIR_FN_NO_SUSPEND) != 0
         if !is_extern || may_suspend || no_suspend {
-            let name = try cbpir_read_sym_str(blob, fd.name_sym)
+            let name = cbpir_read_sym_str(blob, fd.name_sym)?
             result.field_bool(name, may_suspend)
         }
     }
@@ -180,16 +180,16 @@ fn hcb_infer_wasm(state: HcbWasmState, request: HwsBuildRequest, plan: HwsChunkP
     defer routes.drop()
     if !routes.is_empty() {
         let raw = if starts_with(request.kir, "cbpir-file:") {
-            let blob = try hcb_read_cbpir_blob(request.kir)
+            let blob = hcb_read_cbpir_blob(request.kir)?
             defer blob.drop()
-            try hcb_wasm_effects_cbpir(blob)
+            hcb_wasm_effects_cbpir(blob)?
         } else if let Some(ad) = legacy {
             let eff_fn = ad.wasm_effects
-            try eff_fn(request.kir, request.target, writer.finish())
+            eff_fn(request.kir, request.target, writer.finish())?
         } else {
             return Err("WASM effect inference requires CBPIR input")
         }
-        let fields = try hws_fields(raw)
+        let fields = hws_fields(raw)?
         defer fields.drop()
         for field in fields { state.effects.insert(field.key, field.value == "true") }
     }
@@ -219,19 +219,19 @@ fn hcb_link_base(request: HwsLinkRequest, mut writer: JsonBuilder,
         writer.end_array()
         return Ok("")
     }
-    let source = try hws_standard_source(base.std_root, name)
+    let source = hws_standard_source(base.std_root, name)?
     let kir_path = host_path_join(request.scratch, "base.kir")
     let args = DomainVec[String].new()
     defer args.drop()
     for arg in ["check", source, "--target=" + base.target, "--emit-kir=" + kir_path] { args.push(arg) }
-    let child = try hps_gov_capture(hws_compiler(), args)
+    let child = hps_gov_capture(hws_compiler(), args)?
     if child.status != 0 { return Err("cannot compile bundled `" + name + "` with the Stage-1 frontend\n" + child.error) }
-    let kir = try hws_read(kir_path)
+    let kir = hws_read(kir_path)?
     let exports = DomainVec[String].new()
     defer exports.drop()
     let Some(ad) = legacy else { return Err("base chunk export inspection requires CBPIR or legacy KIR parser") }
     let parse_exports = ad.parse_base_exports
-    try parse_exports(kir, request.chunk.package.sources, exports)
+    parse_exports(kir, request.chunk.package.sources, exports)?
     writer.begin_field_array("exports")
     for symbol in exports { writer.elem_str(symbol) }
     writer.end_array()
@@ -286,7 +286,7 @@ fn hcb_link_chunk(state: Option[HcbWasmState], request: HwsLinkRequest,
     writer.field_str("package", request.chunk.package.name)
     writer.field_bool("standard", hws_is_standard(request.chunk.package.name))
     let base = request.chunk.layer < 2
-    let _kir = if base { try hcb_link_base(request, mut writer, legacy) } else { try hcb_link_app(state ?? { return Err("missing WASM symbol locations") }, request, mut writer) }
+    let _kir = if base { hcb_link_base(request, mut writer, legacy)? } else { hcb_link_app(state ?? { return Err("missing WASM symbol locations") }, request, mut writer)? }
     return Err("layered Wasm chunk textual IR rewriting was removed in M18 CBPIR backend")
 }
 
@@ -315,7 +315,7 @@ fn hcb_wasm_build(request: HcdWasmRequest, queue: Option[HostCacheGcQueue],
                   legacy: Option[HcbLegacyKirAdapter]) -> Result[i64, String] {
     let overlays = hcd_project_overlays(request.project)
     defer overlays.drop()
-    let functions = try hcb_functions(request.kir, request.input, request.snapshot, legacy)
+    let functions = hcb_functions(request.kir, request.input, request.snapshot, legacy)?
     let effects = DomainMap[String, bool].new()
     defer { functions.drop(); effects.drop() }
     let state = HcbWasmState { functions: functions, effects: effects }
@@ -341,7 +341,7 @@ fn hcb_observed(request: HacObservedLink, frames: DomainVec[HacCoroFrame],
     let opts = LilBackendOptions { opt_level: request.opt_level, self_link: request.self_link,
         release_symbols: request.release_symbols, libraries: request.libraries, libc_mode: request.libc_mode }
     let raw = if starts_with(request.kir, "cbpir-file:") {
-        let blob = try hcb_read_cbpir_blob(request.kir)
+        let blob = hcb_read_cbpir_blob(request.kir)?
         defer blob.drop()
         let fn_keys = DomainVec[String].new()
         let fn_inv = DomainVec[bool].new()
@@ -352,15 +352,15 @@ fn hcb_observed(request: HacObservedLink, frames: DomainVec[HacCoroFrame],
             blob: blob, fn_cache_keys: fn_keys, fn_invalidated: fn_inv, thread_local: false,
         }, request.object, opts)
         if res.status != 0 { return Err(res.diagnostic) }
-        try lil_link_single_object(request.object, request.output, opts)
+        lil_link_single_object(request.object, request.output, opts)?
         "[]"
     } else if let Some(ad) = legacy {
         let obs_fn = ad.link_observed
-        try obs_fn(request.kir, request.output, request.object, opts)
+        obs_fn(request.kir, request.output, request.object, opts)?
     } else {
         return Err("observed build requires CBPIR input")
     }
-    let rows = try hws_items(raw)
+    let rows = hws_items(raw)?
     defer rows.drop()
     for row in rows {
         frames.push(HacCoroFrame { symbol: hac_text(row, "symbol"), generic_specialization: hac_text(row, "generic"),

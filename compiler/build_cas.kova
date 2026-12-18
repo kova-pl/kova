@@ -23,7 +23,7 @@ fn build_cache_directory(path: String) -> Result[BuildCacheFs, String] {
         while slash >= 0 && build_str_at(clean, slash) != 47 { slash -= 1 }
         let parent = if slash < 0 { "." } else if slash == 0 { "/" } else { build_str_slice(clean, 0, slash) }; let leaf = build_str_slice(clean, slash + 1, end)
         if build_str_eq(clean, ".") || build_str_eq(clean, "/") || build_str_eq(leaf, "") { return Err("cannot open global cache root") }
-        let fs = try build_cache_directory(parent); defer fs.destroy(); fs.mkdir_all(leaf) catch { return Err("cannot create global cache root") }
+        let fs = build_cache_directory(parent)?; defer fs.destroy(); fs.mkdir_all(leaf) catch { return Err("cannot create global cache root") }
         let created = BuildCacheFs.open(clean) catch { return Err("cannot open global cache root") }
         return Ok(created)
     }
@@ -32,7 +32,7 @@ fn build_cache_directory(path: String) -> Result[BuildCacheFs, String] {
 
 pub fn build_cas_open(root: String) -> Result[BuildCas, String] {
     if build_str_eq(root, "") { return Err("global cache root is empty") }
-    let fs = try build_cache_directory(root)
+    let fs = build_cache_directory(root)?
     // Concurrent readers and publishers all share the pin. The collector
     // takes it exclusively before snapshotting manifests or removing files.
     let pin = unsafe { keel_fs_os_cache_lock(fs.handle, BUILD_CACHE_PIN, 0) }
@@ -52,7 +52,7 @@ fn host_cache_gc_queue(queue: Option[HostCacheGcQueue], root: String) {
 }
 
 fn build_cas_open_with_gc(root: String, queue: Option[HostCacheGcQueue]) -> Result[BuildCas, String] {
-    let cache = try build_cas_open(root)
+    let cache = build_cas_open(root)?
     host_cache_gc_queue(queue, root)
     return Ok(cache)
 }
@@ -121,7 +121,7 @@ fn build_cache_parent_path(path: String, root_end: i64) -> Result[String, String
     if path.len() <= root_end { return Ok(path) }
     let leaf = host_path_basename(path)
     if leaf == ".." { return Err("cannot resolve parent directory in cache path: " + path) }
-    let base = try build_cache_parent_path(host_path_dirname(path), root_end)
+    let base = build_cache_parent_path(host_path_dirname(path), root_end)?
     return Ok(if leaf == "." || leaf == "" { base } else { host_path_join(base, leaf) })
 }
 
@@ -158,7 +158,7 @@ fn build_cache_root_path(path: String) -> Result[String, String] {
             if host_root_path(prefix) == "" { return Err("cannot resolve parent directory in cache path: " + parent) }
         }
     }
-    let base = try build_cache_parent_path(parent, root_end)
+    let base = build_cache_parent_path(parent, root_end)?
     return build_cache_validate_leaf(if leaf == ".." { base } else { host_path_join(base, leaf) })
 }
 
@@ -254,7 +254,7 @@ pub fn build_cas_put(cache: BuildCas, bytes: DomainBytes) -> Result[String, Stri
             return Ok(digest)
         }
     }
-    try build_cache_publish_blob(cache.fs, digest, bytes)
+    build_cache_publish_blob(cache.fs, digest, bytes)?
     return Ok(digest)
 }
 // Native cache reads fail closed: missing, oversized, unreadable, truncated
@@ -407,7 +407,7 @@ fn build_cache_render_native(digest: String, size: u64, bmeta: String, bmeta_siz
     return build_buf_as_str(out)
 }
 fn build_cache_parse_action(text: String) -> Result[BuildCacheRecord, String] {
-    let lines = try build_cache_lines(text); defer lines.drop()
+    let lines = build_cache_lines(text)?; defer lines.drop()
     if lines.len() < 2 { return Err("missing action header") }
     let header = lines.index_get(0); let v1 = build_str_eq(header, "keel.action.v1"); let v3 = build_str_eq(header, "keel.action.v3")
     if !v1 && !v3 && !build_str_eq(header, "keel.action.v2") { return Err("unsupported action version") }
@@ -415,7 +415,7 @@ fn build_cache_parse_action(text: String) -> Result[BuildCacheRecord, String] {
     if public.len() != (if v1 { 1 } else { 2 }) { return Err("invalid public bmeta record") }
     let bmeta = public.index_get(0); let mut bmeta_size: Option[u64] = None
     if !build_str_eq(bmeta, "-") && !build_digest_valid(bmeta) { return Err("invalid public bmeta digest") }
-    if !v1 && !build_str_eq(public.index_get(1), "-") { bmeta_size = Some(try build_cache_unsigned(public.index_get(1))) }
+    if !v1 && !build_str_eq(public.index_get(1), "-") { bmeta_size = Some(build_cache_unsigned(public.index_get(1))?) }
     let mut digest = ""; let mut size: Option[u64] = None; let mut i = 2; let mut marker = false
     while i < lines.len() {
         if v3 && build_str_eq(lines.index_get(i), "@used-symbols") { marker = true; i += 1; break }
@@ -423,7 +423,7 @@ fn build_cache_parse_action(text: String) -> Result[BuildCacheRecord, String] {
         if fields.len() != (if v1 { 2 } else { 3 }) || !build_str_eq(digest, "") { return Err("invalid single-output action record") }
         digest = fields.index_get(0)
         if !build_digest_valid(digest) || !build_str_eq(fields.index_get(1), "artifact") { return Err("invalid action artifact") }
-        if !v1 { size = Some(try build_cache_unsigned(fields.index_get(2))) }; i += 1
+        if !v1 { size = Some(build_cache_unsigned(fields.index_get(2))?) }; i += 1
     }
     if build_str_eq(digest, "") || (v3 && !marker) { return Err("incomplete action record") }
     let used = DomainVec[BuildUsedSymbols].new(); let mut ok = false
@@ -433,19 +433,19 @@ fn build_cache_parse_action(text: String) -> Result[BuildCacheRecord, String] {
         let tag = fields.index_get(0)
         if build_str_eq(tag, "U") {
             if fields.len() != 4 || positive != seen_positive || negative != seen_negative { return Err("truncated usage record") }
-            let pkg = try build_cache_unhex(fields.index_get(1))
+            let pkg = build_cache_unhex(fields.index_get(1))?
             if pkg.len() == 0 { return Err("empty usage package") }; let mut j = 0
             while j < used.len() { if build_str_eq(used.index_get(j).pkg, pkg) { return Err("duplicate usage package") }; j += 1 }
-            positive = try build_cache_unsigned(fields.index_get(2)); negative = try build_cache_unsigned(fields.index_get(3)); seen_positive = 0; seen_negative = 0
+            positive = build_cache_unsigned(fields.index_get(2))?; negative = build_cache_unsigned(fields.index_get(3))?; seen_positive = 0; seen_negative = 0
             used.push(BuildUsedSymbols { pkg: pkg, referenced: DomainVec[BuildUsedSymbol].new(), negative: DomainVec[String].new() })
         } else if build_str_eq(tag, "P") {
             if fields.len() != 3 || used.is_empty() { return Err("orphan symbol reference") }
-            let name = try build_cache_unhex(fields.index_get(1)); let ref_digest = fields.index_get(2)
+            let name = build_cache_unhex(fields.index_get(1))?; let ref_digest = fields.index_get(2)
             if name.len() == 0 || !build_digest_valid(ref_digest) { return Err("invalid symbol reference") }
             used.index_get(used.len() - 1).referenced.push(BuildUsedSymbol { name: name, digest: ref_digest }); seen_positive += 1
         } else if build_str_eq(tag, "N") {
             if fields.len() != 2 || used.is_empty() { return Err("orphan negative reference") }
-            used.index_get(used.len() - 1).negative.push(try build_cache_unhex(fields.index_get(1))); seen_negative += 1
+            used.index_get(used.len() - 1).negative.push(build_cache_unhex(fields.index_get(1))?); seen_negative += 1
         } else { return Err("unknown usage tag") }; i += 1
     }
     if positive != seen_positive || negative != seen_negative { return Err("truncated symbol usage") }
@@ -474,9 +474,9 @@ fn build_cache_early_destroy(early: BuildCacheEarly) { let mut i = 0; let upstre
     while i < upstreams.len() { upstreams.index_get(i).symbols.drop(); i += 1 }; upstreams.drop(); paths.drop()
 }
 fn build_cache_parse_early(text: String) -> Result[BuildCacheEarly, String] {
-    let lines = try build_cache_lines(text); defer lines.drop()
+    let lines = build_cache_lines(text)?; defer lines.drop()
     if lines.len() < 3 || !build_str_eq(lines.index_get(0), "keel.early.v1") || !build_digest_valid(lines.index_get(1)) { return Err("invalid early record header") }
-    let count = try build_cache_unsigned(lines.index_get(2))
+    let count = build_cache_unsigned(lines.index_get(2))?
     if count > 4096 { return Err("too many early upstreams") }
     let upstreams = DomainVec[BuildBmeta].new(); let early = BuildCacheEarly { key: lines.index_get(1), upstreams: upstreams, paths: DomainVec[String].new() }; let mut ok = false
     defer { if !ok { build_cache_early_destroy(early) } }; let mut i = 3; let mut slot: u64 = 0
@@ -484,11 +484,11 @@ fn build_cache_parse_early(text: String) -> Result[BuildCacheEarly, String] {
         if i + 1 >= lines.len() { return Err("truncated early metadata") }
         let a = build_cache_fields(lines.index_get(i), 9); defer a.drop(); let h = build_cache_fields(lines.index_get(i + 1), 9); defer h.drop()
         if a.len() != 2 || !build_str_eq(a.index_get(0), "A") || h.len() != 5 || !build_str_eq(h.index_get(0), "H") { return Err("invalid early metadata tags") }
-        let path = try build_cache_unhex(a.index_get(1)); let pkg = try build_cache_unhex(h.index_get(1)); let semantic = h.index_get(2); let link = h.index_get(3)
+        let path = build_cache_unhex(a.index_get(1))?; let pkg = build_cache_unhex(h.index_get(1))?; let semantic = h.index_get(2); let link = h.index_get(3)
         if pkg.len() == 0 || path.len() == 0 || !build_digest_valid(semantic) || !build_digest_valid(link) { return Err("invalid early metadata") }
         let mut j = 0
         while j < early.paths.len() { if build_str_eq(early.paths.index_get(j), path) { return Err("duplicate early upstream") }; j += 1 }
-        let symbol_count = try build_cache_unsigned(h.index_get(4))
+        let symbol_count = build_cache_unsigned(h.index_get(4))?
         if symbol_count > 1000000 { return Err("too many early symbols") }
         early.paths.push(path); let symbols = DomainVec[BuildSymbol].new(); upstreams.push(BuildBmeta { pkg: pkg, semantic: semantic, link: link, symbols: symbols, payload: "" }); i += 2
         let mut symbol_slot: u64 = 0
@@ -496,8 +496,8 @@ fn build_cache_parse_early(text: String) -> Result[BuildCacheEarly, String] {
             if i >= lines.len() { return Err("truncated early symbol") }
             let fields = build_cache_fields(lines.index_get(i), 9); defer fields.drop()
             if fields.len() != 6 || !build_str_eq(fields.index_get(0), "S") { return Err("invalid early symbol tag") }
-            let kind = try build_cache_unsigned(fields.index_get(1)); let flags = fields.index_get(2)
-            let name = try build_cache_unhex(fields.index_get(3)); let signature = try build_cache_unhex(fields.index_get(4)); let digest = fields.index_get(5)
+            let kind = build_cache_unsigned(fields.index_get(1))?; let flags = fields.index_get(2)
+            let name = build_cache_unhex(fields.index_get(3))?; let signature = build_cache_unhex(fields.index_get(4))?; let digest = fields.index_get(5)
             if kind > 7 || flags.len() != 2 || name.len() == 0 || !build_digest_valid(digest) { return Err("invalid early symbol") }
             // Native v1 treats each flag byte as true exactly when it is '1'.
             symbols.push(BuildSymbol { kind: builtin.lossy_to[i64](kind), name: name, signature: signature, digest: digest,
@@ -508,7 +508,7 @@ fn build_cache_parse_early(text: String) -> Result[BuildCacheEarly, String] {
     ok = true; return Ok(early)
 }
 fn build_read_usage(text: String) -> Result[DomainVec[BuildUsedSymbols], String] {
-    let record = try build_cache_parse_action(text); return Ok(record.used)
+    let record = build_cache_parse_action(text)?; return Ok(record.used)
 }
 const BUILD_CACHE_RECORD_LIMIT: i64 = 1048576
 const BUILD_CACHE_RECORD_MAGIC: String = "keel.cache.v2\t"
@@ -607,13 +607,13 @@ fn build_action_upstreams(dependencies: DomainVec[BuildBmeta]) -> Result[DomainV
 // Read-only query: owns returned bytes, never executes or promotes records.
 // Missing or corrupt records/blobs are misses; invalid metadata is an error.
 pub fn build_cache_lookup(cache: BuildCas, input_key: String, dependencies: DomainVec[BuildBmeta]) -> Result[Option[BuildCachedOutput], String] {
-    let upstreams = try build_action_upstreams(dependencies); defer upstreams.drop()
+    let upstreams = build_action_upstreams(dependencies)?; defer upstreams.drop()
     return build_lookup_action(cache, input_key, upstreams, false)
 }
 fn build_cache_record_blob(cache: BuildCas, record: BuildCacheRecord) -> Result[Option[DomainBytes], String] {
     // Native size checks are additional integrity checks, never substitutes
     // for digest verification in this read-only Stage-1 API.
-    if !build_str_eq(record.bmeta, "") { let metadata = try build_cas_get(cache, record.bmeta)
+    if !build_str_eq(record.bmeta, "") { let metadata = build_cas_get(cache, record.bmeta)?
         match metadata {
             None => { return Ok(None) },
             Some(bytes) => { let length = builtin.lossy_to[u64](bytes.len()); bytes.drop()
@@ -621,7 +621,7 @@ fn build_cache_record_blob(cache: BuildCas, record: BuildCacheRecord) -> Result[
             },
         }
     }
-    let found = try build_cas_get(cache, record.digest)
+    let found = build_cas_get(cache, record.digest)?
     match found {
         Some(bytes) => {
             match record.size { Some(size) => { if size != builtin.lossy_to[u64](bytes.len()) { bytes.drop(); return Ok(None) } }, None => {} }
@@ -637,7 +637,7 @@ fn build_lookup_action(cache: BuildCas, input_key: String, upstreams: DomainVec[
     // A corrupt exact hit must still allow the independent early candidate.
     let parsed = build_cache_parse_action(exact)
     match parsed {
-        Ok(record) => { defer build_cache_usage_destroy(record.used); let found = try build_cache_record_blob(cache, record)
+        Ok(record) => { defer build_cache_usage_destroy(record.used); let found = build_cache_record_blob(cache, record)?
             match found {
                 Some(bytes) => {
                     cache.fs.touch_cache_hit(build_cache_path("ac", key))
@@ -655,7 +655,7 @@ fn build_lookup_action(cache: BuildCas, input_key: String, upstreams: DomainVec[
     let record = build_cache_parse_action(previous) catch { return Ok(None) }; defer build_cache_usage_destroy(record.used)
     let cutoff = build_cache_cutoff(early, upstreams, record.used)
     if cutoff == 0 { return Ok(None) }
-    let found = try build_cache_record_blob(cache, record)
+    let found = build_cache_record_blob(cache, record)?
     match found {
         Some(bytes) => {
             cache.fs.touch_cache_hit(build_cache_path("early", early_key))
@@ -678,11 +678,11 @@ fn build_lookup_action(cache: BuildCas, input_key: String, upstreams: DomainVec[
 // Callbacks run only on a miss; successful results alone publish records.
 pub fn build_cached_action(cache: BuildCas, input_key: String, dependencies: DomainVec[BuildBmeta],
     execute: fn() -> Result[BuildActionOutput, String]) -> Result[BuildCachedOutput, String] {
-    let upstreams = try build_action_upstreams(dependencies); defer upstreams.drop()
-    let found = try build_lookup_action(cache, input_key, upstreams, true)
+    let upstreams = build_action_upstreams(dependencies)?; defer upstreams.drop()
+    let found = build_lookup_action(cache, input_key, upstreams, true)?
     match found { Some(output) => { return Ok(output) }, None => {} }
     let key = build_action_key(input_key, upstreams); let early = build_cache_action_key(input_key, upstreams, true)
-    let output = try execute()
+    let output = execute()?
     if output.bytes.len() > 268435456 { output.bytes.drop(); return Err("CAS blob exceeds read limit") }
     let digest = build_blake3_bytes(output.bytes)
     let record = build_cache_render_action(digest, builtin.lossy_to[u64](output.bytes.len()), output.used)
@@ -736,7 +736,7 @@ impl BuildCacheFs {
         unsafe { keel_fs_os_cache_touch(self.handle, path, 3600) }
     }
     fn publish_cache_file(self, path: String, bytes: DomainBytes) -> Result[void, String] {
-        try self.mkdir_all(host_path_dirname(path))
+        self.mkdir_all(host_path_dirname(path))?
         let staging_key = sha256_hex(path)
         if unsafe { keel_fs_os_cache_publish(self.handle, path, staging_key, bytes.runtime_handle()) } != 0 {
             return Err("cannot publish cache file " + path)

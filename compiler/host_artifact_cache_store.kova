@@ -242,7 +242,7 @@ fn hac_generation_complete(fs: BuildCacheFs, key: String) -> bool {
     return true
 }
 pub fn hac_write_index(path: String, digests: DomainVec[String]) -> Result[void, String] {
-    return hpb_write(path, try hac_render_index(path, digests))
+    return hpb_write(path, hac_render_index(path, digests)?)
 }
 fn hac_render_index(path: String, digests: DomainVec[String]) -> Result[String, String] {
     if digests.is_empty() || digests.len() >= HAC_INDEX_LIMIT / 65 { return Err("invalid CGU cache index size") }
@@ -257,7 +257,7 @@ fn hac_render_index(path: String, digests: DomainVec[String]) -> Result[String, 
     return Ok(blake3_hex(host_path_basename(path) + rows) + "\n" + rows)
 }
 fn hac_publish_index(fs: BuildCacheFs, path: String, digests: DomainVec[String]) -> Result[void, String] {
-    let bytes = DomainBytes.from_str(try hac_render_index(path, digests)) catch { return Err("cannot allocate cache index") }
+    let bytes = DomainBytes.from_str(hac_render_index(path, digests)?) catch { return Err("cannot allocate cache index") }
     defer bytes.drop()
     return fs.publish_cache_file(path, bytes)
 }
@@ -288,7 +288,7 @@ fn hac_publish_cgu_blob(layout: HacCacheLayout, fs: BuildCacheFs,
                         name: String, digest: String, object: DomainBytes) -> Result[void, String] {
     let blob = hac_cas_path(layout, digest)
     if hac_file_digest(blob, false) != digest {
-        try build_cache_publish_blob(fs, digest, object)
+        build_cache_publish_blob(fs, digest, object)?
     }
     if unsafe { keel_fs_os_materialize(fs.handle, build_cas_path(digest), fs.handle, name, object.len(), 292) } < 0 {
         return Err("cannot materialize cached CGU")
@@ -302,7 +302,7 @@ pub fn hac_cgu_store(layout: HacCacheLayout, key: String, object: DomainBytes, d
         return Err("cannot verify newly compiled CGU artifacts")
     }
     let path = hac_cgu_object_path(layout, key)
-    let cache = try build_cas_open(layout.root)
+    let cache = build_cas_open(layout.root)?
     defer build_cas_close(cache)
     let fs = cache.fs
     let digests = DomainVec[String].new()
@@ -313,12 +313,12 @@ pub fn hac_cgu_store(layout: HacCacheLayout, key: String, object: DomainBytes, d
         digests.push(blake3_hex_bytes(domain_byte_string(bytes)))
     }
     let name = hac_slot("cas", key, host_path_basename(path))
-    try fs.mkdir_all(host_path_dirname(name))
+    fs.mkdir_all(host_path_dirname(name))?
     let shared = share_blob && unsafe { keel_rt_host_os() } != "windows" &&
         hac_publish_cgu_blob(layout, fs, name, digest, object).is_ok()
-    if !shared { try fs.publish_cache_file(name, object) }
-    if let Some(bytes) = dwo { try fs.publish_cache_file(name + ".dwo", bytes) }
-    try hac_publish_index(fs, name + ".digests", digests)
+    if !shared { fs.publish_cache_file(name, object)? }
+    if let Some(bytes) = dwo { fs.publish_cache_file(name + ".dwo", bytes)? }
+    hac_publish_index(fs, name + ".digests", digests)?
     return Ok(path)
 }
 pub fn hac_kir_lookup(layout: HacCacheLayout, key: String, max_count: i64, split_dwarf: bool) -> Option[DomainVec[String]] {
@@ -339,7 +339,7 @@ pub fn hac_kir_lookup(layout: HacCacheLayout, key: String, max_count: i64, split
 }
 pub fn hac_kir_store(layout: HacCacheLayout, key: String, keys: DomainVec[String]) -> Result[void, String] {
     if layout.root == "" || !build_digest_valid(key) { return Err("invalid KIR cache key") }
-    let cache = try build_cas_open(layout.root)
+    let cache = build_cas_open(layout.root)?
     defer build_cas_close(cache)
     let fs = cache.fs
     for cgu in keys {
@@ -399,9 +399,9 @@ pub fn hac_wasm_store(layout: HacCacheLayout, chunk: HacWasmChunk, bytes: Domain
         i += 1
     }
     if bytes.len() > HAC_ARTIFACT_LIMIT { return Err("CAS blob exceeds read limit") }
-    let cache = try build_cas_open(layout.root)
+    let cache = build_cas_open(layout.root)?
     defer build_cas_close(cache)
-    let digest = try build_cas_put(cache, bytes)
+    let digest = build_cas_put(cache, bytes)?
     let record = "keel.action.v2\n-\t-\n" + f"{digest}\tchunk.wasm\t{bytes.len()}\n"
     return build_publish_record(cache, "ac", chunk.key, record)
 }
@@ -421,19 +421,19 @@ pub fn hac_cached_wasm_chunk(layout: HacCacheLayout, chunk: HacWasmChunk, lock: 
     compile: fn(HacWasmChunk) -> Result[DomainBytes, String], queue: Option[HostCacheGcQueue]) -> Result[HacWasmCached, String] {
     if !build_digest_valid(chunk.key) { return Err("invalid WASM chunk key for `" + chunk.name + "`") }
     let pinned = build_cas_open_with_gc(layout.root, queue) catch {
-        return Ok(HacWasmCached { bytes: try compile(chunk), hit: false })
+        return Ok(HacWasmCached { bytes: compile(chunk)?, hit: false })
     }
     defer build_cas_close(pinned)
     let acquire = lock.acquire
     let lookup = || { return hac_wasm_lookup(layout, chunk.key) }
     let claim = || { return acquire(hac_lock_path(layout, chunk.key)) }
-    let (bytes, hit) = try cas_singleflight_resolve(lookup, claim, lock.release, || {
+    let (bytes, hit) = cas_singleflight_resolve(lookup, claim, lock.release, || {
         let bytes = compile(chunk) catch error {
             return Err(if error == "" { "cannot compile WASM chunk " + chunk.name } else { error })
         }
         hac_wasm_store(layout, chunk, bytes) catch error { bytes.drop(); return Err(error) }
         return Ok(bytes)
-    })
+    })?
     if hit && unsafe { keel_env_get("KOVA_COMPILER_DEV") } == "canary" {
         let requested = build_cli_uint(unsafe { keel_env_get("KOVA_DEV_CANARY_SAMPLE_BPS") }) ??
             builtin.bitcast[u64](DEV_CANARY_DEFAULT_SAMPLE_BPS)
@@ -498,7 +498,7 @@ fn hac_optional(row: String, field: String) -> bool {
     return raw != "" && raw != "null"
 }
 fn hac_strings(row: String, field: String) -> Result[DomainVec[String], String] {
-    let items = try hps_required_items(row, field)
+    let items = hps_required_items(row, field)?
     defer items.drop()
     let strings = DomainVec[String].new()
     for raw in items {
@@ -596,7 +596,7 @@ fn hac_wasm_package_parse(name: String, value: String) -> Result[HacWasmStaticPa
     if fields.len() != 7 || !hac_wasm_base_package(name) || !hac_fingerprint_valid(semantic) ||
         logical != "keel:" + name + "@" + str_slice(semantic, 0, 16) ||
         !build_digest_valid(key) || !hac_wasm_url_valid(url) || !build_digest_valid(digest) { return Err(error) }
-    if integrity != (try hac_wasm_sri(digest)) { return Err(error) }
+    if integrity != (hac_wasm_sri(digest)?) { return Err(error) }
     let preload = hac_strings(value, "preload") catch { return Err("invalid WASM static manifest preload") }
     return Ok(HacWasmStaticPackage { name: name, logical_id: logical, semantic_fingerprint: semantic,
         key: key, url: url, sha256: digest, integrity: integrity, preload: preload })

@@ -155,13 +155,13 @@ fn mhp_relocations(object: DomainBytes, layout: MhpLayout, words: DomainMap[i64,
 
 fn mhp_plan(old: DomainBytes, current: DomainBytes, image: DomainBytes, cd: ParsedMachoCodeDir,
     edits: DomainVec[MachoCodeEdit]) -> Result[void, i64] {
-    let obj = try mhp_layout(old, 1) // MH_OBJECT
+    let obj = mhp_layout(old, 1)? // MH_OBJECT
     let end = obj.text + obj.text_size
     if old.len() != current.len() || !mhp_range_eq(old, current, 0, obj.text) ||
         !mhp_range_eq(old, current, end, old.len() - end) { return Err(MHP_GEOMETRY) }
     if mhp_range_eq(old, current, obj.text, obj.text_size) { return Ok(void) }
 
-    let linked = try mhp_layout(image, MH_EXECUTE)
+    let linked = mhp_layout(image, MH_EXECUTE)?
     if linked.text + linked.text_size > cd.code_limit { return Err(MHP_GEOMETRY) }
     let before = DomainVec[MhpSymbol].new()
     let after = DomainVec[MhpSymbol].new()
@@ -221,7 +221,7 @@ fn mhp_write_stage(file: String, image: DomainBytes, cd: ParsedMachoCodeDir, liv
     if handle == 0 { return Err(MHP_VERIFY) }
     defer { let _ = unsafe { fclose(handle) } }
     let fd = unsafe { keel_host_file_fileno(handle) }
-    let count = try refresh_macho_arm64_staging(image, cd, builtin.lossy_to[i64](live.inode),
+    let count = refresh_macho_arm64_staging(image, cd, builtin.lossy_to[i64](live.inode),
         builtin.lossy_to[i64](staged.inode), edits, |start: i64, size: i64| {
             return unsafe { keel_host_pwrite(fd, builtin.ptr_cast[*const u8](mhp_ptr(image, start)),
                 builtin.lossy_to[usize](size), start) } == size
@@ -229,7 +229,7 @@ fn mhp_write_stage(file: String, image: DomainBytes, cd: ParsedMachoCodeDir, liv
             let digest = unsafe { keel_host_sha256(builtin.ptr_cast[*const u8](mhp_ptr(image, start)),
                 builtin.lossy_to[u32](size), mhp_ptr(image, hash)) }
             return builtin.addr(digest) != 0
-        })
+        })?
     if unsafe { keel_host_fsync(fd) } != 0 { return Err(MHP_VERIFY) }
     return Ok(count)
 }
@@ -246,7 +246,7 @@ fn mhp_update(output: String, expected: String, old: DomainBytes, current: Domai
     if mhp_stamp(live) != expected || unsafe { keel_rt_host_executable_access(output) } != 0 { return Err(MHP_VERIFY) }
     let edits = DomainVec[MachoCodeEdit].new()
     defer edits.drop()
-    try mhp_plan(old, current, image, cd, edits)
+    mhp_plan(old, current, image, cd, edits)?
     if edits.is_empty() { return Ok(MhpResult { pages: 0, page_shift: cd.page_shift, slots: cd.n_code_slots }) }
 
     let parent = host_path_dirname(output)
@@ -265,7 +265,7 @@ fn mhp_update(output: String, expected: String, old: DomainBytes, current: Domai
     }
     let staged = hca_file_stamp(file) catch { return Err(MHP_VERIFY) }
     if staged.size != live.size { return Err(MHP_GEOMETRY) }
-    let pages = try mhp_write_stage(file, image, cd, live, staged, edits)
+    let pages = mhp_write_stage(file, image, cd, live, staged, edits)?
     let command = Cmd.new("/usr/bin/codesign") catch { return Err(MHP_VERIFY) }
     let status = command.arg("--verify").arg("--strict").arg(file).timeout(Duration.from_ms(2000)).status() catch {
         return Err(MHP_VERIFY)

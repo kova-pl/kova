@@ -191,7 +191,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
             match emitted {
                 Ok(obj) => {
                     defer obj.drop()
-                    try qbuild_write_file_bytes(out_obj_path, obj)
+                    qbuild_write_file_bytes(out_obj_path, obj)?
                     if direct_trace {
                         let _ = stage1_stderr("kova cgu emit pkg=" + pkg_name + " backend=direct-aarch64\n")
                     }
@@ -215,15 +215,15 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
         package_object: !is_entry, self_link: cfg.self_link, release_symbols: cfg.release_symbols,
         direct_backend: cfg.direct_backend,
     }
-    let cgu = try lil_cgu_open(backend_opts, true, storage)
+    let cgu = lil_cgu_open(backend_opts, true, storage)?
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
     let mut lowering = lil_lower_options(backend_opts, cgu.target, is_entry && defines_vtables)
     lowering.package_object = !is_entry
-    let need_opt = try lil_cgu_lower_pir_raw(
+    let need_opt = lil_cgu_lower_pir_raw(
         cgu, lil_bytes_addr(blob), blob.len(), lowering, backend_opts,
         cfg.shared, legacy_spawn, defines_vtables, shard_fns,
-    )
-    if need_opt { try lil_cgu_optimize(cgu, backend_opts.opt_level, backend_opts.sanitizer) }
+    )?
+    if need_opt { lil_cgu_optimize(cgu, backend_opts.opt_level, backend_opts.sanitizer)? }
     let res = lil_emit_loaded_object(cgu, backend_opts, out_obj_path, storage)
     if res.is_ok() && direct_trace {
         let _ = stage1_stderr("kova cgu emit pkg=" + pkg_name + " backend=llvm\n")
@@ -248,7 +248,7 @@ fn qbuild_defined_fn_count(blob: DomainBytes) -> i64 {
 
 fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, cbpir_digest: u64,
                            cbpir_bytes: DomainBytes, is_entry_pkg: bool) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
-    let hdr = try cbpir_validate_blob(cbpir_bytes)
+    let hdr = cbpir_validate_blob(cbpir_bytes)?
     let is_entry = is_entry_pkg || hdr.entry_fn_id != CBPIR_NONE
 
     let mut cgu_opts = CbpirCguOptions.defaults()
@@ -262,7 +262,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, cbpir_dig
     } else {
         0
     }
-    let shards = try cbpir_partition_cgus(cbpir_bytes, eff_max_cgus, cgu_opts)
+    let shards = cbpir_partition_cgus(cbpir_bytes, eff_max_cgus, cgu_opts)?
     defer cbpir_destroy_cgu_shards(shards)
 
     let handles = DomainVec[CguObjectHandle].with_capacity(shards.len())
@@ -352,7 +352,7 @@ fn qbuild_lower_pkg_cb(ctx: i64, in_ptr: *const DagBackendLowerInput, out_ptr: *
 
 fn qbuild_register_file_from_disk(db: QueryDb, path: String) -> Result[(u32, String), String] {
     if let Some(existing_fid) = db.file_by_path.get(path) {
-        let _changed = try db.refresh_file_from_disk(existing_fid)
+        let _changed = db.refresh_file_from_disk(existing_fid)?
         return Ok((existing_fid, db.files.index_get(qdb_i64(existing_fid)).content))
     }
     let st = query_stat_file(path)
@@ -442,7 +442,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
     while q_head < queue.len() {
         let cur_path = queue.index_get(q_head)
         q_head += 1
-        let (fid, content) = try qbuild_register_file_from_disk(db, cur_path)
+        let (fid, content) = qbuild_register_file_from_disk(db, cur_path)?
         let hdr = scan_package_imports(content)
         let pname = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else { cur_path })
         if q_head == 1 { entry_pkg_name = pname }
@@ -588,14 +588,14 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
 
 fn qbuild_cstr_table(items: DomainVec[String], allow_empty: bool,
                      storage: DomainVec[DomainBytes]) -> Result[DomainBytes, String] {
-    let table = try lil_bytes((if items.len() == 0 { 1 } else { items.len() }) * sizeof[usize]())
+    let table = lil_bytes((if items.len() == 0 { 1 } else { items.len() }) * sizeof[usize]())?
     storage.push(table)
     let address = lil_bytes_addr(table)
     let mut i: i64 = 0
     while i < items.len() {
         let item = items.index_get(i)
         if !allow_empty && str_eq(item, "") { return Err("empty JIT bridge argument") }
-        let pointer = try lil_cstring(item, storage, false)
+        let pointer = lil_cstring(item, storage, false)?
         unsafe { ptr_store[usize](address, i, builtin.addr(pointer)) }
         i += 1
     }
@@ -718,7 +718,7 @@ fn qbuild_link_native(objects: DomainVec[String], output: String, kind: u32,
     if !str_eq(parent, "") && !str_eq(parent, ".") { let _ = qbuild_ensure_dir(parent) }
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
-    let cgu = try lil_cgu_open(backend_opts, true, storage)
+    let cgu = lil_cgu_open(backend_opts, true, storage)?
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
     let backend = lil_backend_create(roots, LilHooks {})
     defer lil_backend_destroy(backend)
@@ -780,7 +780,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
             while ci < ae.cgu_handles.len() { out_objects.push(ae.cgu_handles.index_get(ci).object_path); ci += 1 }
             if pkg_rep.was_green { extra_hits += ae.cgu_handles.len() }
         } else {
-            let (fresh_handles, h, m) = try qbuild_lower_pkg_to_cas(cfg, rec.pkg_name, ae.cbpir_digest, ae.cbpir_bytes, is_entry)
+            let (fresh_handles, h, m) = qbuild_lower_pkg_to_cas(cfg, rec.pkg_name, ae.cbpir_digest, ae.cbpir_bytes, is_entry)?
             extra_hits += h; extra_misses += m
             let mut ci: i64 = 0
             while ci < fresh_handles.len() { out_objects.push(fresh_handles.index_get(ci).object_path); ci += 1 }

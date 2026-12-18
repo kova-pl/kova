@@ -82,12 +82,12 @@ fn hfc_destroy_entry(entry: HfcEntry) {
 fn hfc_json_strings(json: String) -> Result[DomainVec[String], String] {
     let reader = BuildJsonCursor.create(json)
     defer reader.close()
-    try reader.expect_array_start()
+    reader.expect_array_start()?
     let values = DomainVec[String].new()
     let mut success = false
     defer { if !success { values.drop() } }
-    while try reader.next_array_elem() { values.push(try reader.read_string()) }
-    try reader.expect_eof()
+    while reader.next_array_elem()? { values.push(reader.read_string()?) }
+    reader.expect_eof()?
     success = true
     return Ok(values)
 }
@@ -105,7 +105,7 @@ fn hfc_parse_package(json: String) -> Result[HfcPackage, String] {
     let surface = build_json_text(json, "surface")
     if name == "" || !build_digest_valid(bmeta) || !build_digest_valid(semantic) ||
         (surface != "" && !build_digest_valid(surface)) { return Err("invalid cached package") }
-    let files = try hfc_json_strings(build_json_raw(json, "files"))
+    let files = hfc_json_strings(build_json_raw(json, "files"))?
     let functions = hfc_json_strings(build_json_raw(json, "functions")) catch error {
         files.drop()
         return Err(error)
@@ -172,7 +172,7 @@ fn hfc_blob(area: String, digest: String, ext: String) -> String {
 
 fn hfc_read_snapshot(fs: BuildCacheFs, path: String, digest: String,
                      kind: StateSnapshotKind, limit: i64) -> Result[String, String] {
-    let data = try fs.read_bytes(path, limit + limit / 255 + 32)
+    let data = fs.read_bytes(path, limit + limit / 255 + 32)?
     defer data.drop()
     if hfc_binary_digest(data) != digest { return Err("snapshot content digest mismatch") }
     let text = open_compiler_snapshot(kind, data, limit) catch { return Err("invalid snapshot header or payload") }
@@ -187,7 +187,7 @@ fn hfc_write_snapshot(fs: BuildCacheFs, area: String, extension: String, kind: S
     let path = hfc_blob(area, digest, extension)
     let old = fs.read_bytes(path, data.len()) catch { build_bytes() }
     defer old.drop()
-    if !old.eq(data) { try fs.publish_cache_file(path, data) }
+    if !old.eq(data) { fs.publish_cache_file(path, data)? }
     return Ok(digest)
 }
 
@@ -207,8 +207,8 @@ fn hfc_package_index(entry: HfcEntry, file: String) -> i64 {
 }
 
 fn hfc_publish_check(fs: BuildCacheFs, slot: String, report: String) -> Result[void, String] {
-    let digest = try hfc_write_snapshot(fs, "check-reports", ".kchk", StateSnapshotKind.CheckReport,
-        report, HFC_MANIFEST_LIMIT)
+    let digest = hfc_write_snapshot(fs, "check-reports", ".kchk", StateSnapshotKind.CheckReport,
+        report, HFC_MANIFEST_LIMIT)?
     return build_publish_cache_text_limit(fs, slot, digest, 64)
 }
 
@@ -416,8 +416,8 @@ fn hfc_old_closures(base: HfcKir, entry: HfcEntry, package: HfcPackage,
     }
     // A nested closure may be reachable from both an edited and an untouched
     // function. Follow each set to a fixed point before choosing replacements.
-    try hfc_follow_closures(base, names, selected, tokens)
-    try hfc_follow_closures(base, other_names, others, tokens)
+    hfc_follow_closures(base, names, selected, tokens)?
+    hfc_follow_closures(base, other_names, others, tokens)?
     for name in names {
         if others.contains(name) { return Err("closure " + name + " is shared across packages") }
     }
@@ -461,13 +461,13 @@ fn hfc_append_replacement(out: i64, base: HfcKir, old: HfcKirSegment, fresh: Hfc
 
 fn hfc_splice(entry: HfcEntry, package: HfcPackage, text: String, unused: DomainSet[String],
               contract: String) -> Result[String, String] {
-    let base = try hfc_parse_kir(entry.kir)
+    let base = hfc_parse_kir(entry.kir)?
     defer hfc_destroy_kir(base)
-    let fresh = try hfc_parse_kir(text)
+    let fresh = hfc_parse_kir(text)?
     defer hfc_destroy_kir(fresh)
     let tokens = DomainVec[KirGeneratedToken].new()
     defer tokens.drop()
-    try hfc_check_splice(base, fresh, package, tokens, unused)
+    hfc_check_splice(base, fresh, package, tokens, unused)?
 
     let old_closures = DomainSet[String].with_capacity(8)
     let new_closures = DomainVec[String].new()
@@ -483,13 +483,13 @@ fn hfc_splice(entry: HfcEntry, package: HfcPackage, text: String, unused: Domain
         let _changed = changed.insert(name)
         let _replace = replacements.insert(name, fresh.blocks.index_get(name))
     }
-    try hfc_old_closures(base, entry, package, old_closures, tokens)
+    hfc_old_closures(base, entry, package, old_closures, tokens)?
     for segment in fresh.segments {
         if changed.contains(segment.name) {
             hfc_collect_tokens(fresh, segment, "$closure.", new_closures, seen, tokens)
         }
     }
-    try hfc_follow_closures(fresh, new_closures, seen, tokens)
+    hfc_follow_closures(fresh, new_closures, seen, tokens)?
     if old_closures.len() != new_closures.len() {
         return Err("changed package closure count differs from cached KIR")
     }
@@ -592,8 +592,8 @@ fn hfc_pir_old_closures(base: HfcKir, packages: DomainVec[HfcPackage], package: 
         if owner == package.name { hfc_collect_tokens(base, segment, "$closure.", names, selected, tokens) }
         else { hfc_collect_tokens(base, segment, "$closure.", other_names, others, tokens) }
     }
-    try hfc_follow_closures(base, names, selected, tokens)
-    try hfc_follow_closures(base, other_names, others, tokens)
+    hfc_follow_closures(base, names, selected, tokens)?
+    hfc_follow_closures(base, other_names, others, tokens)?
     for name in names {
         if others.contains(name) { return Err("closure " + name + " is shared across packages") }
     }
@@ -798,9 +798,9 @@ fn hfc_pir_check_splice(base: HfcKir, fresh: HfcKir, package: HfcPackage,
 fn hfc_pir_splice_forms(packages: DomainVec[HfcPackage], base_kir: String, package: HfcPackage,
                         fresh_kir: String, contract: String,
                         patched_out: DomainSet[String]) -> Result[String, String] {
-    let base = try hfc_parse_kir(base_kir)
+    let base = hfc_parse_kir(base_kir)?
     defer hfc_destroy_kir(base)
-    let fresh = try hfc_parse_kir(fresh_kir)
+    let fresh = hfc_parse_kir(fresh_kir)?
     defer hfc_destroy_kir(fresh)
 
     let base_files = DomainMap[String, i64].new()
@@ -823,7 +823,7 @@ fn hfc_pir_splice_forms(packages: DomainVec[HfcPackage], base_kir: String, packa
         for i in 0..fresh.lines.len() {
             let line = fresh.lines.index_get(i)
             if starts_with(line, "; @loc ") || contains(line, " (@loc ") {
-                let remapped = try hfc_remap_loc_line(line, fresh_file_map)
+                let remapped = hfc_remap_loc_line(line, fresh_file_map)?
                 fresh.lines.set(i, remapped)
             }
         }
@@ -831,7 +831,7 @@ fn hfc_pir_splice_forms(packages: DomainVec[HfcPackage], base_kir: String, packa
 
     let tokens = DomainVec[KirGeneratedToken].new()
     defer tokens.drop()
-    try hfc_pir_check_splice(base, fresh, package, tokens)
+    hfc_pir_check_splice(base, fresh, package, tokens)?
 
     let old_closures = DomainSet[String].with_capacity(8)
     let new_closures = DomainVec[String].new()
@@ -844,13 +844,13 @@ fn hfc_pir_splice_forms(packages: DomainVec[HfcPackage], base_kir: String, packa
         let _r = replacements.insert(name, fresh.blocks.index_get(name))
         let _p = patched_out.insert(name)
     }
-    try hfc_pir_old_closures(base, packages, package, old_closures, tokens)
+    hfc_pir_old_closures(base, packages, package, old_closures, tokens)?
     for segment in fresh.segments {
         if changed.contains(segment.name) {
             hfc_collect_tokens(fresh, segment, "$closure.", new_closures, seen, tokens)
         }
     }
-    try hfc_follow_closures(fresh, new_closures, seen, tokens)
+    hfc_follow_closures(fresh, new_closures, seen, tokens)?
     if old_closures.len() != new_closures.len() {
         return Err("changed package closure count differs from cached KIR")
     }
@@ -922,7 +922,7 @@ fn kprf_w_i64(mut out: DomainBytes, val: i64) -> Result[void, String] {
 fn kprf_w_str(mut out: DomainBytes, text: String) -> Result[void, String] {
     let bytes = text.as_bytes()
     let n = bytes.len()
-    try kprf_w_i64(mut out, n)
+    kprf_w_i64(mut out, n)?
     if n > 0 {
         out.reserve(n) catch { return Err("oom") }
         let off = out.len()
@@ -935,7 +935,7 @@ fn kprf_w_str(mut out: DomainBytes, text: String) -> Result[void, String] {
 }
 
 fn kprf_w_bytes(mut out: DomainBytes, data: DomainBytes) -> Result[void, String] {
-    try kprf_w_i64(mut out, data.len())
+    kprf_w_i64(mut out, data.len())?
     if data.len() > 0 {
         out.append_bytes(data) catch { return Err("oom") }
     }
@@ -943,194 +943,194 @@ fn kprf_w_bytes(mut out: DomainBytes, data: DomainBytes) -> Result[void, String]
 }
 
 fn kprf_w_strings(mut out: DomainBytes, items: DomainVec[String]) -> Result[void, String] {
-    try kprf_w_i64(mut out, items.len())
-    for item in items { try kprf_w_str(mut out, item) }
+    kprf_w_i64(mut out, items.len())?
+    for item in items { kprf_w_str(mut out, item)? }
     return Ok(void)
 }
 
 fn kprf_w_files(mut out: DomainBytes, files: DomainVec[HfcFile]) -> Result[void, String] {
-    try kprf_w_i64(mut out, files.len())
+    kprf_w_i64(mut out, files.len())?
     for f in files {
-        try kprf_w_str(mut out, f.id)
-        try kprf_w_str(mut out, f.path)
-        try kprf_w_str(mut out, f.digest)
+        kprf_w_str(mut out, f.id)?
+        kprf_w_str(mut out, f.path)?
+        kprf_w_str(mut out, f.digest)?
     }
     return Ok(void)
 }
 
 fn kprf_w_abi_loc(mut out: DomainBytes, loc: PirAbiLocation) -> Result[void, String] {
-    try kprf_w_i64(mut out, loc.file_id)
-    try kprf_w_i64(mut out, loc.line)
-    try kprf_w_i64(mut out, loc.column)
-    try kprf_w_i64(mut out, loc.kir_line)
+    kprf_w_i64(mut out, loc.file_id)?
+    kprf_w_i64(mut out, loc.line)?
+    kprf_w_i64(mut out, loc.column)?
+    kprf_w_i64(mut out, loc.kir_line)?
     return kprf_w_bool(mut out, loc.is_pub)
 }
 
 fn kprf_w_abi_fields(mut out: DomainBytes, fields: DomainVec[PirAbiField]) -> Result[void, String] {
-    try kprf_w_i64(mut out, fields.len())
+    kprf_w_i64(mut out, fields.len())?
     for f in fields {
-        try kprf_w_str(mut out, f.name)
-        try kprf_w_i64(mut out, f.type_id)
-        try kprf_w_i64(mut out, f.alignment)
+        kprf_w_str(mut out, f.name)?
+        kprf_w_i64(mut out, f.type_id)?
+        kprf_w_i64(mut out, f.alignment)?
     }
     return Ok(void)
 }
 
 fn kprf_w_abi_sig(mut out: DomainBytes, sig: PirAbiSignature) -> Result[void, String] {
-    try kprf_w_str(mut out, sig.name)
-    try kprf_w_i64(mut out, sig.result)
-    try kprf_w_bool(mut out, sig.runtime)
+    kprf_w_str(mut out, sig.name)?
+    kprf_w_i64(mut out, sig.result)?
+    kprf_w_bool(mut out, sig.runtime)?
     return kprf_w_abi_fields(mut out, sig.params)
 }
 
 fn kprf_w_abi(mut out: DomainBytes, abi: PirAbiImage) -> Result[void, String] {
-    try kprf_w_i64(mut out, abi.version)
-    try kprf_w_str(mut out, abi.package_name)
-    try kprf_w_str(mut out, abi.global_text)
-    try kprf_w_bool(mut out, abi.cleanup_push_compat)
-    try kprf_w_i64(mut out, abi.types.len())
+    kprf_w_i64(mut out, abi.version)?
+    kprf_w_str(mut out, abi.package_name)?
+    kprf_w_str(mut out, abi.global_text)?
+    kprf_w_bool(mut out, abi.cleanup_push_compat)?
+    kprf_w_i64(mut out, abi.types.len())?
     for ty in abi.types {
-        try kprf_w_str(mut out, ty.kind)
-        try kprf_w_i64(mut out, ty.abi_slot)
-        try kprf_w_str(mut out, ty.name)
-        try kprf_w_i64(mut out, ty.first)
-        try kprf_w_i64(mut out, ty.second)
-        try kprf_w_abi_fields(mut out, ty.fields)
-        try kprf_w_i64(mut out, ty.cases.len())
-        for c in ty.cases { try kprf_w_abi_sig(mut out, c) }
-        try kprf_w_i64(mut out, ty.members.len())
-        for m in ty.members { try kprf_w_i64(mut out, m) }
-        try kprf_w_str(mut out, ty.repr)
-        try kprf_w_i64(mut out, ty.tag_bits)
-        try kprf_w_i64(mut out, ty.alignment)
+        kprf_w_str(mut out, ty.kind)?
+        kprf_w_i64(mut out, ty.abi_slot)?
+        kprf_w_str(mut out, ty.name)?
+        kprf_w_i64(mut out, ty.first)?
+        kprf_w_i64(mut out, ty.second)?
+        kprf_w_abi_fields(mut out, ty.fields)?
+        kprf_w_i64(mut out, ty.cases.len())?
+        for c in ty.cases { kprf_w_abi_sig(mut out, c)? }
+        kprf_w_i64(mut out, ty.members.len())?
+        for m in ty.members { kprf_w_i64(mut out, m)? }
+        kprf_w_str(mut out, ty.repr)?
+        kprf_w_i64(mut out, ty.tag_bits)?
+        kprf_w_i64(mut out, ty.alignment)?
         if let Some(len) = ty.array_length {
-            try kprf_w_bool(mut out, true)
-            try kprf_w_u64(mut out, len)
+            kprf_w_bool(mut out, true)?
+            kprf_w_u64(mut out, len)?
         } else {
-            try kprf_w_bool(mut out, false)
+            kprf_w_bool(mut out, false)?
         }
-        try kprf_w_i64(mut out, ty.array_element)
-        try kprf_w_str(mut out, ty.package_fingerprint)
-        try kprf_w_bool(mut out, ty.thread_bound)
+        kprf_w_i64(mut out, ty.array_element)?
+        kprf_w_str(mut out, ty.package_fingerprint)?
+        kprf_w_bool(mut out, ty.thread_bound)?
     }
-    try kprf_w_i64(mut out, abi.functions.len())
+    kprf_w_i64(mut out, abi.functions.len())?
     for f in abi.functions {
-        try kprf_w_abi_sig(mut out, f.signature)
-        try kprf_w_bool(mut out, f.is_extern)
-        try kprf_w_bool(mut out, f.is_imported)
-        try kprf_w_str(mut out, f.source)
-        try kprf_w_abi_loc(mut out, f.location)
-        try kprf_w_str(mut out, f.source_file)
-        try kprf_w_str(mut out, f.cgu_origin.path)
-        try kprf_w_str(mut out, f.cgu_origin.package_name)
-        try kprf_w_str(mut out, f.cgu_origin.shared_body)
-        try kprf_w_i64(mut out, f.locations.len())
-        for l in f.locations { try kprf_w_abi_loc(mut out, l) }
-        try kprf_w_str(mut out, f.inline_mode)
-        try kprf_w_str(mut out, f.temperature)
-        try kprf_w_str(mut out, f.suspension)
-        try kprf_w_str(mut out, f.dyn_abi)
-        try kprf_w_str(mut out, f.instance_abi)
-        try kprf_w_str(mut out, f.export_symbol)
-        try kprf_w_bool(mut out, f.borrow_mut_self)
-        try kprf_w_bool(mut out, f.wasm_math_intrinsic)
-        try kprf_w_str(mut out, f.tls_destructor)
+        kprf_w_abi_sig(mut out, f.signature)?
+        kprf_w_bool(mut out, f.is_extern)?
+        kprf_w_bool(mut out, f.is_imported)?
+        kprf_w_str(mut out, f.source)?
+        kprf_w_abi_loc(mut out, f.location)?
+        kprf_w_str(mut out, f.source_file)?
+        kprf_w_str(mut out, f.cgu_origin.path)?
+        kprf_w_str(mut out, f.cgu_origin.package_name)?
+        kprf_w_str(mut out, f.cgu_origin.shared_body)?
+        kprf_w_i64(mut out, f.locations.len())?
+        for l in f.locations { kprf_w_abi_loc(mut out, l)? }
+        kprf_w_str(mut out, f.inline_mode)?
+        kprf_w_str(mut out, f.temperature)?
+        kprf_w_str(mut out, f.suspension)?
+        kprf_w_str(mut out, f.dyn_abi)?
+        kprf_w_str(mut out, f.instance_abi)?
+        kprf_w_str(mut out, f.export_symbol)?
+        kprf_w_bool(mut out, f.borrow_mut_self)?
+        kprf_w_bool(mut out, f.wasm_math_intrinsic)?
+        kprf_w_str(mut out, f.tls_destructor)?
     }
-    try kprf_w_i64(mut out, abi.globals.len())
+    kprf_w_i64(mut out, abi.globals.len())?
     for g in abi.globals {
-        try kprf_w_str(mut out, g.kind)
-        try kprf_w_str(mut out, g.name)
-        try kprf_w_str(mut out, g.target)
-        try kprf_w_str(mut out, g.text)
-        try kprf_w_i64(mut out, g.type_id)
-        try kprf_w_u64(mut out, g.context_id)
-        try kprf_w_strings(mut out, g.symbols)
+        kprf_w_str(mut out, g.kind)?
+        kprf_w_str(mut out, g.name)?
+        kprf_w_str(mut out, g.target)?
+        kprf_w_str(mut out, g.text)?
+        kprf_w_i64(mut out, g.type_id)?
+        kprf_w_u64(mut out, g.context_id)?
+        kprf_w_strings(mut out, g.symbols)?
     }
-    try kprf_w_i64(mut out, abi.files.len())
+    kprf_w_i64(mut out, abi.files.len())?
     for e in abi.files {
-        try kprf_w_i64(mut out, e.key)
-        try kprf_w_str(mut out, e.value)
+        kprf_w_i64(mut out, e.key)?
+        kprf_w_str(mut out, e.value)?
     }
-    try kprf_w_i64(mut out, abi.cgu_contracts.len())
+    kprf_w_i64(mut out, abi.cgu_contracts.len())?
     for e in abi.cgu_contracts {
-        try kprf_w_str(mut out, e.key)
-        try kprf_w_str(mut out, e.value)
+        kprf_w_str(mut out, e.key)?
+        kprf_w_str(mut out, e.value)?
     }
-    try kprf_w_i64(mut out, abi.cgu_owners.len())
+    kprf_w_i64(mut out, abi.cgu_owners.len())?
     for e in abi.cgu_owners {
-        try kprf_w_str(mut out, e.key)
-        try kprf_w_str(mut out, e.value)
+        kprf_w_str(mut out, e.key)?
+        kprf_w_str(mut out, e.value)?
     }
     return Ok(void)
 }
 
 fn kprf_w_contract(mut out: DomainBytes, c: PirEffectContract) -> Result[void, String] {
-    try kprf_w_str(mut out, c.pinned_root)
-    try kprf_w_i64(mut out, c.pinned_argument)
-    try kprf_w_str(mut out, c.write_binding)
-    try kprf_w_i64(mut out, c.write_start)
-    try kprf_w_i64(mut out, c.write_end)
-    try kprf_w_bool(mut out, c.write_slice)
-    try kprf_w_str(mut out, c.write_target)
-    try kprf_w_i64(mut out, c.write_argument)
-    try kprf_w_str(mut out, c.loan_binding)
-    try kprf_w_i64(mut out, c.relay_slot)
-    try kprf_w_str(mut out, c.relay_binding)
-    try kprf_w_str(mut out, c.drain_entry)
-    try kprf_w_str(mut out, c.drain_callee)
-    try kprf_w_i64(mut out, c.loan_owner)
-    try kprf_w_i64(mut out, c.loan_count)
-    try kprf_w_i64(mut out, c.loan_scope)
-    try kprf_w_i64(mut out, c.loan_submission)
-    try kprf_w_str(mut out, c.symbol)
-    try kprf_w_u64(mut out, c.roots)
+    kprf_w_str(mut out, c.pinned_root)?
+    kprf_w_i64(mut out, c.pinned_argument)?
+    kprf_w_str(mut out, c.write_binding)?
+    kprf_w_i64(mut out, c.write_start)?
+    kprf_w_i64(mut out, c.write_end)?
+    kprf_w_bool(mut out, c.write_slice)?
+    kprf_w_str(mut out, c.write_target)?
+    kprf_w_i64(mut out, c.write_argument)?
+    kprf_w_str(mut out, c.loan_binding)?
+    kprf_w_i64(mut out, c.relay_slot)?
+    kprf_w_str(mut out, c.relay_binding)?
+    kprf_w_str(mut out, c.drain_entry)?
+    kprf_w_str(mut out, c.drain_callee)?
+    kprf_w_i64(mut out, c.loan_owner)?
+    kprf_w_i64(mut out, c.loan_count)?
+    kprf_w_i64(mut out, c.loan_scope)?
+    kprf_w_i64(mut out, c.loan_submission)?
+    kprf_w_str(mut out, c.symbol)?
+    kprf_w_u64(mut out, c.roots)?
     return kprf_w_u64(mut out, c.forbidden)
 }
 
 fn kprf_encode_body(mut out: DomainBytes, entry: HfcPirEntry) -> Result[void, String] {
     // 8 byte header (magic + ver + res) + 32 byte raw BLAKE3 digest
-    try kprf_w_u64(mut out, KPRF_MAGIC | (KPRF_VERSION << 32))
-    try kprf_w_u64(mut out, 0)
-    try kprf_w_u64(mut out, 0)
-    try kprf_w_u64(mut out, 0)
-    try kprf_w_u64(mut out, 0)
-    try kprf_w_str(mut out, entry.state_key)
-    try kprf_w_str(mut out, entry.key)
-    try kprf_w_files(mut out, entry.files)
-    try kprf_w_strings(mut out, entry.loaded)
-    try kprf_w_files(mut out, entry.ext_deps)
-    try kprf_w_i64(mut out, entry.packages.len())
+    kprf_w_u64(mut out, KPRF_MAGIC | (KPRF_VERSION << 32))?
+    kprf_w_u64(mut out, 0)?
+    kprf_w_u64(mut out, 0)?
+    kprf_w_u64(mut out, 0)?
+    kprf_w_u64(mut out, 0)?
+    kprf_w_str(mut out, entry.state_key)?
+    kprf_w_str(mut out, entry.key)?
+    kprf_w_files(mut out, entry.files)?
+    kprf_w_strings(mut out, entry.loaded)?
+    kprf_w_files(mut out, entry.ext_deps)?
+    kprf_w_i64(mut out, entry.packages.len())?
     for pkg in entry.packages {
-        try kprf_w_str(mut out, pkg.name)
-        try kprf_w_strings(mut out, pkg.files)
-        try kprf_w_strings(mut out, pkg.dependencies)
-        try kprf_w_strings(mut out, pkg.functions)
-        try kprf_w_str(mut out, pkg.imports)
-        try kprf_w_str(mut out, pkg.surface)
-        try kprf_w_str(mut out, pkg.projection)
-        try kprf_w_str(mut out, pkg.bmeta)
-        try kprf_w_str(mut out, pkg.semantic)
-        try kprf_w_bool(mut out, pkg.has_main)
-        try kprf_w_str(mut out, pkg.bmeta_payload)
-        try kprf_w_str(mut out, pkg.effect_digest)
-        try kprf_w_bool(mut out, pkg.domain_unsafe)
+        kprf_w_str(mut out, pkg.name)?
+        kprf_w_strings(mut out, pkg.files)?
+        kprf_w_strings(mut out, pkg.dependencies)?
+        kprf_w_strings(mut out, pkg.functions)?
+        kprf_w_str(mut out, pkg.imports)?
+        kprf_w_str(mut out, pkg.surface)?
+        kprf_w_str(mut out, pkg.projection)?
+        kprf_w_str(mut out, pkg.bmeta)?
+        kprf_w_str(mut out, pkg.semantic)?
+        kprf_w_bool(mut out, pkg.has_main)?
+        kprf_w_str(mut out, pkg.bmeta_payload)?
+        kprf_w_str(mut out, pkg.effect_digest)?
+        kprf_w_bool(mut out, pkg.domain_unsafe)?
     }
-    try kprf_w_strings(mut out, entry.shadowed)
-    try kprf_w_bool(mut out, entry.patchable)
-    try kprf_w_bool(mut out, entry.thread_local)
-    try kprf_w_abi(mut out, entry.abi)
-    try kprf_w_bytes(mut out, entry.pir_bytes)
-    try kprf_w_str(mut out, entry.forms)
-    try kprf_w_strings(mut out, entry.views)
-    try kprf_w_i64(mut out, entry.contracts.len())
-    for c in entry.contracts { try kprf_w_contract(mut out, c) }
-    try kprf_w_i64(mut out, entry.digests.len())
+    kprf_w_strings(mut out, entry.shadowed)?
+    kprf_w_bool(mut out, entry.patchable)?
+    kprf_w_bool(mut out, entry.thread_local)?
+    kprf_w_abi(mut out, entry.abi)?
+    kprf_w_bytes(mut out, entry.pir_bytes)?
+    kprf_w_str(mut out, entry.forms)?
+    kprf_w_strings(mut out, entry.views)?
+    kprf_w_i64(mut out, entry.contracts.len())?
+    for c in entry.contracts { kprf_w_contract(mut out, c)? }
+    kprf_w_i64(mut out, entry.digests.len())?
     for pair in entry.digests {
-        try kprf_w_str(mut out, pair.key)
-        try kprf_w_u64(mut out, pair.value.word0)
-        try kprf_w_u64(mut out, pair.value.word1)
-        try kprf_w_u64(mut out, pair.value.word2)
-        try kprf_w_u64(mut out, pair.value.word3)
+        kprf_w_str(mut out, pair.key)?
+        kprf_w_u64(mut out, pair.value.word0)?
+        kprf_w_u64(mut out, pair.value.word1)?
+        kprf_w_u64(mut out, pair.value.word2)?
+        kprf_w_u64(mut out, pair.value.word3)?
     }
     return Ok(void)
 }
@@ -1171,7 +1171,7 @@ fn kprf_r_u8(mut r: KprfReader) -> Result[u8, String] {
 }
 
 fn kprf_r_bool(mut r: KprfReader) -> Result[bool, String] {
-    let v = try kprf_r_u8(mut r)
+    let v = kprf_r_u8(mut r)?
     if v > 1 { return Err("invalid PIR cache bool") }
     return Ok(v == 1)
 }
@@ -1184,11 +1184,11 @@ fn kprf_r_u64(mut r: KprfReader) -> Result[u64, String] {
 }
 
 fn kprf_r_i64(mut r: KprfReader) -> Result[i64, String] {
-    return Ok(builtin.bitcast[i64](try kprf_r_u64(mut r)))
+    return Ok(builtin.bitcast[i64](kprf_r_u64(mut r)?))
 }
 
 fn kprf_r_str(mut r: KprfReader) -> Result[String, String] {
-    let n = try kprf_r_i64(mut r)
+    let n = kprf_r_i64(mut r)?
     if n < 0 || n > r.len - r.at { return Err("invalid PIR cache string length") }
     if n == 0 { return Ok("") }
     let slice = r.data.slice(r.at, r.at + n) catch { return Err("cannot slice PIR cache string") }
@@ -1199,7 +1199,7 @@ fn kprf_r_str(mut r: KprfReader) -> Result[String, String] {
 }
 
 fn kprf_r_bytes_owned(mut r: KprfReader) -> Result[DomainBytes, String] {
-    let n = try kprf_r_i64(mut r)
+    let n = kprf_r_i64(mut r)?
     if n < 0 || n > r.len - r.at { return Err("invalid PIR cache bytes length") }
     let bytes = r.data.slice_owned(r.at, r.at + n) catch { return Err("cannot copy PIR cache bytes") }
     r.at += n
@@ -1207,7 +1207,7 @@ fn kprf_r_bytes_owned(mut r: KprfReader) -> Result[DomainBytes, String] {
 }
 
 fn kprf_r_strings(mut r: KprfReader) -> Result[DomainVec[String], String] {
-    let n = try kprf_r_i64(mut r)
+    let n = kprf_r_i64(mut r)?
     if n < 0 || n > 1048576 { return Err("invalid PIR cache string vec") }
     let out = DomainVec[String].with_capacity(n)
     for _ in 0..n {
@@ -1218,7 +1218,7 @@ fn kprf_r_strings(mut r: KprfReader) -> Result[DomainVec[String], String] {
 }
 
 fn kprf_r_files(mut r: KprfReader) -> Result[DomainVec[HfcFile], String] {
-    let n = try kprf_r_i64(mut r)
+    let n = kprf_r_i64(mut r)?
     if n < 0 || n > 1048576 { return Err("invalid PIR cache file vec") }
     let out = DomainVec[HfcFile].with_capacity(n)
     for _ in 0..n {
@@ -1232,16 +1232,16 @@ fn kprf_r_files(mut r: KprfReader) -> Result[DomainVec[HfcFile], String] {
 
 fn kprf_r_abi_loc(mut r: KprfReader) -> Result[PirAbiLocation, String] {
     return Ok(PirAbiLocation {
-        file_id: try kprf_r_i64(mut r),
-        line: try kprf_r_i64(mut r),
-        column: try kprf_r_i64(mut r),
-        kir_line: try kprf_r_i64(mut r),
-        is_pub: try kprf_r_bool(mut r),
+        file_id: kprf_r_i64(mut r)?,
+        line: kprf_r_i64(mut r)?,
+        column: kprf_r_i64(mut r)?,
+        kir_line: kprf_r_i64(mut r)?,
+        is_pub: kprf_r_bool(mut r)?,
     })
 }
 
 fn kprf_r_abi_fields(mut r: KprfReader) -> Result[DomainVec[PirAbiField], String] {
-    let n = try kprf_r_i64(mut r)
+    let n = kprf_r_i64(mut r)?
     if n < 0 || n > 1048576 { return Err("invalid ABI fields") }
     let out = DomainVec[PirAbiField].with_capacity(n)
     for _ in 0..n {
@@ -1254,18 +1254,18 @@ fn kprf_r_abi_fields(mut r: KprfReader) -> Result[DomainVec[PirAbiField], String
 }
 
 fn kprf_r_abi_sig(mut r: KprfReader) -> Result[PirAbiSignature, String] {
-    let name = try kprf_r_str(mut r)
-    let result = try kprf_r_i64(mut r)
-    let runtime = try kprf_r_bool(mut r)
-    let params = try kprf_r_abi_fields(mut r)
+    let name = kprf_r_str(mut r)?
+    let result = kprf_r_i64(mut r)?
+    let runtime = kprf_r_bool(mut r)?
+    let params = kprf_r_abi_fields(mut r)?
     return Ok(PirAbiSignature { name: name, result: result, runtime: runtime, params: params })
 }
 
 fn kprf_r_abi(mut r: KprfReader) -> Result[PirAbiImage, String] {
-    let version = try kprf_r_i64(mut r)
-    let package_name = try kprf_r_str(mut r)
-    let global_text = try kprf_r_str(mut r)
-    let cleanup_push_compat = try kprf_r_bool(mut r)
+    let version = kprf_r_i64(mut r)?
+    let package_name = kprf_r_str(mut r)?
+    let global_text = kprf_r_str(mut r)?
+    let cleanup_push_compat = kprf_r_bool(mut r)?
     let mut abi = PirAbiImage {
         version: version, package_name: package_name, global_text: global_text,
         cleanup_push_compat: cleanup_push_compat,
@@ -1275,17 +1275,17 @@ fn kprf_r_abi(mut r: KprfReader) -> Result[PirAbiImage, String] {
     }
     let mut ok = false
     defer { if !ok { pir_drop_abi(abi) } }
-    let n_types = try kprf_r_i64(mut r)
+    let n_types = kprf_r_i64(mut r)?
     if n_types < 0 || n_types > 1048576 { return Err("invalid ABI type count") }
     abi.types.reserve(n_types)
     for _ in 0..n_types {
-        let kind = try kprf_r_str(mut r)
-        let abi_slot = try kprf_r_i64(mut r)
-        let name = try kprf_r_str(mut r)
-        let first = try kprf_r_i64(mut r)
-        let second = try kprf_r_i64(mut r)
-        let fields = try kprf_r_abi_fields(mut r)
-        let n_cases = try kprf_r_i64(mut r)
+        let kind = kprf_r_str(mut r)?
+        let abi_slot = kprf_r_i64(mut r)?
+        let name = kprf_r_str(mut r)?
+        let first = kprf_r_i64(mut r)?
+        let second = kprf_r_i64(mut r)?
+        let fields = kprf_r_abi_fields(mut r)?
+        let n_cases = kprf_r_i64(mut r)?
         if n_cases < 0 || n_cases > 1048576 { fields.drop(); return Err("invalid ABI case count") }
         let cases = DomainVec[PirAbiSignature].with_capacity(n_cases)
         for _ in 0..n_cases {
@@ -1297,7 +1297,7 @@ fn kprf_r_abi(mut r: KprfReader) -> Result[PirAbiImage, String] {
             }
             cases.push(c)
         }
-        let n_members = try kprf_r_i64(mut r)
+        let n_members = kprf_r_i64(mut r)?
         if n_members < 0 || n_members > 1048576 {
             fields.drop(); for x in cases { x.params.drop() }; cases.drop(); return Err("invalid ABI member count")
         }
@@ -1325,11 +1325,11 @@ fn kprf_r_abi(mut r: KprfReader) -> Result[PirAbiImage, String] {
             package_fingerprint: package_fingerprint, thread_bound: thread_bound,
         })
     }
-    let n_fns = try kprf_r_i64(mut r)
+    let n_fns = kprf_r_i64(mut r)?
     if n_fns < 0 || n_fns > 1048576 { return Err("invalid ABI fn count") }
     abi.functions.reserve(n_fns)
     for _ in 0..n_fns {
-        let sig = try kprf_r_abi_sig(mut r)
+        let sig = kprf_r_abi_sig(mut r)?
         let is_extern = kprf_r_bool(mut r) catch err { sig.params.drop(); return Err(err) }
         let is_imported = kprf_r_bool(mut r) catch err { sig.params.drop(); return Err(err) }
         let source = kprf_r_str(mut r) catch err { sig.params.drop(); return Err(err) }
@@ -1364,40 +1364,40 @@ fn kprf_r_abi(mut r: KprfReader) -> Result[PirAbiImage, String] {
             wasm_math_intrinsic: wasm_math_intrinsic, tls_destructor: tls_destructor,
         })
     }
-    let n_globals = try kprf_r_i64(mut r)
+    let n_globals = kprf_r_i64(mut r)?
     if n_globals < 0 || n_globals > 1048576 { return Err("invalid ABI global count") }
     for _ in 0..n_globals {
-        let kind = try kprf_r_str(mut r)
-        let name = try kprf_r_str(mut r)
-        let target = try kprf_r_str(mut r)
-        let text = try kprf_r_str(mut r)
-        let type_id = try kprf_r_i64(mut r)
-        let context_id = try kprf_r_u64(mut r)
-        let symbols = try kprf_r_strings(mut r)
+        let kind = kprf_r_str(mut r)?
+        let name = kprf_r_str(mut r)?
+        let target = kprf_r_str(mut r)?
+        let text = kprf_r_str(mut r)?
+        let type_id = kprf_r_i64(mut r)?
+        let context_id = kprf_r_u64(mut r)?
+        let symbols = kprf_r_strings(mut r)?
         abi.globals.push(PirAbiGlobal {
             kind: kind, name: name, target: target, text: text,
             type_id: type_id, context_id: context_id, symbols: symbols,
         })
     }
-    let n_files = try kprf_r_i64(mut r)
+    let n_files = kprf_r_i64(mut r)?
     if n_files < 0 || n_files > 1048576 { return Err("invalid ABI files count") }
     for _ in 0..n_files {
-        let k = try kprf_r_i64(mut r)
-        let v = try kprf_r_str(mut r)
+        let k = kprf_r_i64(mut r)?
+        let v = kprf_r_str(mut r)?
         let _ = abi.files.insert(k, v)
     }
-    let n_contracts = try kprf_r_i64(mut r)
+    let n_contracts = kprf_r_i64(mut r)?
     if n_contracts < 0 || n_contracts > 1048576 { return Err("invalid ABI contracts count") }
     for _ in 0..n_contracts {
-        let k = try kprf_r_str(mut r)
-        let v = try kprf_r_str(mut r)
+        let k = kprf_r_str(mut r)?
+        let v = kprf_r_str(mut r)?
         let _ = abi.cgu_contracts.insert(k, v)
     }
-    let n_owners = try kprf_r_i64(mut r)
+    let n_owners = kprf_r_i64(mut r)?
     if n_owners < 0 || n_owners > 1048576 { return Err("invalid ABI owners count") }
     for _ in 0..n_owners {
-        let k = try kprf_r_str(mut r)
-        let v = try kprf_r_str(mut r)
+        let k = kprf_r_str(mut r)?
+        let v = kprf_r_str(mut r)?
         let _ = abi.cgu_owners.insert(k, v)
     }
     ok = true
@@ -1406,26 +1406,26 @@ fn kprf_r_abi(mut r: KprfReader) -> Result[PirAbiImage, String] {
 
 fn kprf_r_contract(mut r: KprfReader) -> Result[PirEffectContract, String] {
     return Ok(PirEffectContract {
-        pinned_root: try kprf_r_str(mut r),
-        pinned_argument: try kprf_r_i64(mut r),
-        write_binding: try kprf_r_str(mut r),
-        write_start: try kprf_r_i64(mut r),
-        write_end: try kprf_r_i64(mut r),
-        write_slice: try kprf_r_bool(mut r),
-        write_target: try kprf_r_str(mut r),
-        write_argument: try kprf_r_i64(mut r),
-        loan_binding: try kprf_r_str(mut r),
-        relay_slot: try kprf_r_i64(mut r),
-        relay_binding: try kprf_r_str(mut r),
-        drain_entry: try kprf_r_str(mut r),
-        drain_callee: try kprf_r_str(mut r),
-        loan_owner: try kprf_r_i64(mut r),
-        loan_count: try kprf_r_i64(mut r),
-        loan_scope: try kprf_r_i64(mut r),
-        loan_submission: try kprf_r_i64(mut r),
-        symbol: try kprf_r_str(mut r),
-        roots: try kprf_r_u64(mut r),
-        forbidden: try kprf_r_u64(mut r),
+        pinned_root: kprf_r_str(mut r)?,
+        pinned_argument: kprf_r_i64(mut r)?,
+        write_binding: kprf_r_str(mut r)?,
+        write_start: kprf_r_i64(mut r)?,
+        write_end: kprf_r_i64(mut r)?,
+        write_slice: kprf_r_bool(mut r)?,
+        write_target: kprf_r_str(mut r)?,
+        write_argument: kprf_r_i64(mut r)?,
+        loan_binding: kprf_r_str(mut r)?,
+        relay_slot: kprf_r_i64(mut r)?,
+        relay_binding: kprf_r_str(mut r)?,
+        drain_entry: kprf_r_str(mut r)?,
+        drain_callee: kprf_r_str(mut r)?,
+        loan_owner: kprf_r_i64(mut r)?,
+        loan_count: kprf_r_i64(mut r)?,
+        loan_scope: kprf_r_i64(mut r)?,
+        loan_submission: kprf_r_i64(mut r)?,
+        symbol: kprf_r_str(mut r)?,
+        roots: kprf_r_u64(mut r)?,
+        forbidden: kprf_r_u64(mut r)?,
     })
 }
 
@@ -1621,11 +1621,11 @@ fn hfc_pir_decode_entry_with_verify(data: DomainBytes, expected_state_key: Strin
     }
 
     let mut r = KprfReader { data: data, base: base, len: len, at: KPRF_HEADER_LEN }
-    let state_key = try kprf_r_str(mut r)
+    let state_key = kprf_r_str(mut r)?
     if state_key != expected_state_key { return Err("PIR frontend cache environment mismatch") }
-    let key = try kprf_r_str(mut r)
+    let key = kprf_r_str(mut r)?
     if !build_digest_valid(key) { return Err("invalid PIR frontend cache key") }
-    let files = try kprf_r_files(mut r)
+    let files = kprf_r_files(mut r)?
     let loaded = kprf_r_strings(mut r) catch err { files.drop(); return Err(err) }
     let ext_deps = kprf_r_files(mut r) catch err { files.drop(); loaded.drop(); return Err(err) }
     let n_pkgs = kprf_r_i64(mut r) catch err { files.drop(); loaded.drop(); ext_deps.drop(); return Err(err) }
@@ -1636,8 +1636,8 @@ fn hfc_pir_decode_entry_with_verify(data: DomainBytes, expected_state_key: Strin
     let mut pkgs_ok = false
     defer { if !pkgs_ok { files.drop(); loaded.drop(); ext_deps.drop(); hfc_destroy_packages(packages) } }
     for _ in 0..n_pkgs {
-        let name = try kprf_r_str(mut r)
-        let p_files = try kprf_r_strings(mut r)
+        let name = kprf_r_str(mut r)?
+        let p_files = kprf_r_strings(mut r)?
         let p_deps = kprf_r_strings(mut r) catch err { p_files.drop(); return Err(err) }
         let p_fns = kprf_r_strings(mut r) catch err { p_files.drop(); p_deps.drop(); return Err(err) }
         let imports = kprf_r_str(mut r) catch err { p_files.drop(); p_deps.drop(); p_fns.drop(); return Err(err) }
@@ -1659,37 +1659,37 @@ fn hfc_pir_decode_entry_with_verify(data: DomainBytes, expected_state_key: Strin
             bmeta_payload: bmeta_payload, effect_digest: effect_digest, domain_unsafe: domain_unsafe,
         })
     }
-    let shadowed = try kprf_r_strings(mut r)
+    let shadowed = kprf_r_strings(mut r)?
     let mut tail_ok = false
     defer { if !tail_ok { shadowed.drop() } }
-    let patchable = try kprf_r_bool(mut r)
-    let thread_local = try kprf_r_bool(mut r)
-    let abi = try kprf_r_abi(mut r)
+    let patchable = kprf_r_bool(mut r)?
+    let thread_local = kprf_r_bool(mut r)?
+    let abi = kprf_r_abi(mut r)?
     let mut abi_ok = false
     defer { if !abi_ok { pir_drop_abi(abi) } }
-    let pir_bytes = try kprf_r_bytes_owned(mut r)
+    let pir_bytes = kprf_r_bytes_owned(mut r)?
     let mut bytes_ok = false
     defer { if !bytes_ok { pir_bytes.drop() } }
-    let forms = try kprf_r_str(mut r)
-    let views = try kprf_r_strings(mut r)
+    let forms = kprf_r_str(mut r)?
+    let views = kprf_r_strings(mut r)?
     let mut views_ok = false
     defer { if !views_ok { views.drop() } }
-    let n_contracts = try kprf_r_i64(mut r)
+    let n_contracts = kprf_r_i64(mut r)?
     if n_contracts < 0 || n_contracts > 1048576 { return Err("invalid PIR cache contract count") }
     let contracts = DomainVec[PirEffectContract].with_capacity(n_contracts)
     let mut contracts_ok = false
     defer { if !contracts_ok { contracts.drop() } }
-    for _ in 0..n_contracts { contracts.push(try kprf_r_contract(mut r)) }
-    let n_digests = try kprf_r_i64(mut r)
+    for _ in 0..n_contracts { contracts.push(kprf_r_contract(mut r)?) }
+    let n_digests = kprf_r_i64(mut r)?
     if n_digests < 0 || n_digests > 1048576 { return Err("invalid PIR cache digest count") }
     let digests = DomainMap[String, PirDigest].with_capacity(n_digests + 1)
     let mut digests_ok = false
     defer { if !digests_ok { digests.drop() } }
     for _ in 0..n_digests {
-        let dk = try kprf_r_str(mut r)
+        let dk = kprf_r_str(mut r)?
         let d = PirDigest {
-            word0: try kprf_r_u64(mut r), word1: try kprf_r_u64(mut r),
-            word2: try kprf_r_u64(mut r), word3: try kprf_r_u64(mut r),
+            word0: kprf_r_u64(mut r)?, word1: kprf_r_u64(mut r)?,
+            word2: kprf_r_u64(mut r)?, word3: kprf_r_u64(mut r)?,
         }
         let _ = digests.insert(dk, d)
     }
@@ -1710,6 +1710,6 @@ fn hfc_pir_decode_entry_with_verify(data: DomainBytes, expected_state_key: Strin
 }
 
 fn hfc_pir_decode_entry(data: DomainBytes, expected_state_key: String) -> Result[HfcPirEntry, String] {
-    let (entry, _digest) = try hfc_pir_decode_entry_with_verify(data, expected_state_key, true)
+    let (entry, _digest) = hfc_pir_decode_entry_with_verify(data, expected_state_key, true)?
     return Ok(entry)
 }

@@ -54,7 +54,7 @@ fn http_wire_read(handle: i64, mut dst: Bytes, count: i64) -> Result[i64, HttpEr
     let end = dst.len()
     dst.try_reserve(builtin.lossy_to[usize](count)) catch { return Err(HttpErr.OutOfMemory) }
     let target = builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](end)
-    let received = try http_wire_take(handle, target, count)
+    let received = http_wire_take(handle, target, count)?
     dst.set_len(end + received)
     return Ok(received)
 }
@@ -114,7 +114,7 @@ impl HttpSocket {
     fn open_peer(peer: i64, tls: i64) -> Result[HttpKeepAliveConn, HttpErr] {
         let handle = unsafe { keel_http_wire_open_peer(peer, tls) }
         let socket = HttpSocket { handle: OpaqueHandle[HttpSocketTag].from_raw(handle), limits: HttpLimits.defaults(), managed: true }
-        try socket.check()
+        socket.check()?
         return Ok(HttpKeepAliveConn { socket: socket })
     }
 
@@ -182,9 +182,9 @@ impl HttpSocket {
         }
         let mut head_bytes = Bytes.try_with_capacity(pos) catch { return Err(HttpErr.OutOfMemory) }
         defer head_bytes.drop()
-        let _ = try http_wire_read(handle, mut head_bytes, pos)
+        let _ = http_wire_read(handle, mut head_bytes, pos)?
         let raw = head_bytes.to_str() catch { return Err(HttpErr.Malformed) }
-        return Ok(Some(try split_head(raw)))
+        return Ok(Some(split_head(raw)?))
     }
 
     fn read_block(self, dst: usize, max_bytes: ByteSize) -> Result[i64, HttpErr] {
@@ -252,7 +252,7 @@ impl HttpBodyReader {
             if used == 0 { return Err(HttpErr.Incomplete) }
             let address = unsafe { keel_http_wire_scan_data(handle) }
             let lf = scan_find(address, 0, used, 10)
-            let _ = try http_wire_read(handle, mut line, if lf < 0 { used } else { lf + 1 })
+            let _ = http_wire_read(handle, mut line, if lf < 0 { used } else { lf + 1 })?
             if lf >= 0 {
                 if line.len() < 2 || line.at(line.len() - 2) != Some(13) { return Err(HttpErr.Malformed) }
                 return Ok(void)
@@ -265,18 +265,18 @@ impl HttpBodyReader {
         let mut line = Bytes.try_with_capacity(64) catch { return Err(HttpErr.OutOfMemory) }
         defer line.drop()
         if self.chunk_end {
-            try self.read_chunk_line(mut line)
+            self.read_chunk_line(mut line)?
             if line.len() != 2 { return Err(HttpErr.Malformed) }
         }
-        try self.read_chunk_line(mut line)
-        self.remaining = try read_chunk_size(http_bytes_address(line.as_slice()), 0, line.len() - 2, self.budget)
+        self.read_chunk_line(mut line)?
+        self.remaining = read_chunk_size(http_bytes_address(line.as_slice()), 0, line.len() - 2, self.budget)?
         if self.remaining != 0 {
             self.chunk_end = true
             return Ok(void)
         }
         let mut trailers = 0
         while true {
-            try self.read_chunk_line(mut line)
+            self.read_chunk_line(mut line)?
             if line.len() == 2 { break }
             trailers += line.len()
             if trailers > max_head_bytes() { return Err(HttpErr.MessageTooLarge) }
@@ -289,7 +289,7 @@ impl HttpBodyReader {
     fn read_checked(mut self, dst: usize, max_bytes: i64) -> Result[i64, HttpErr] {
         if self.done || max_bytes == 0 { return Ok(0) }
         if self.chunked && self.remaining == 0 {
-            try self.next_chunk()
+            self.next_chunk()?
             if self.done { return Ok(0) }
         }
         if self.close_delimited && self.budget == 0 {
@@ -301,7 +301,7 @@ impl HttpBodyReader {
         let available = if self.close_delimited { self.budget } else { self.remaining }
         if available == 0 { return Ok(self.finish()) }
         let limit = scan_min(max_bytes, available)
-        let count = try self.socket.read_block(dst, ByteSize.b(builtin.bitcast[u64](limit)))
+        let count = self.socket.read_block(dst, ByteSize.b(builtin.bitcast[u64](limit)))?
         if count == 0 {
             if self.close_delimited { return Ok(self.finish()) }
             return Err(HttpErr.Incomplete)
@@ -320,7 +320,7 @@ impl HttpBodyReader {
         let limit = http_byte_limit(max_bytes, 16384)
         dst.try_reserve(builtin.lossy_to[usize](limit)) catch { return Err(HttpErr.OutOfMemory) }
         let target = builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](end)
-        let count = try self.read_span(target, limit)
+        let count = self.read_span(target, limit)?
         dst.set_len(end + count)
         return Ok(count)
     }
@@ -333,7 +333,7 @@ impl HttpBodyReader {
     }
 
     fn collect(mut self, mut dst: Bytes) -> Result[void, HttpErr] {
-        while try self.read_block(mut dst, ByteSize.b(16384)) > 0 {}
+        while self.read_block(mut dst, ByteSize.b(16384))? > 0 {}
         return Ok(void)
     }
 }
@@ -380,8 +380,8 @@ impl HttpBodyWriter {
             return Err(http_wire_error(builtin.to[i64](status)))
         }
         if size == 0 || self.head_only { return Ok(void) }
-        try self.socket.send_spans(fmt_hex_lower(size) + "\r\n", address, size)
-        try self.socket.send_text("\r\n")
+        self.socket.send_spans(fmt_hex_lower(size) + "\r\n", address, size)?
+        self.socket.send_text("\r\n")?
         return Ok(void)
     }
 
@@ -389,7 +389,7 @@ impl HttpBodyWriter {
         if self.finished { return Ok(void) }
         self.finished = true
         if unsafe { keel_http_wire_writer_finish(self.socket.handle.raw(), self.generation) } == 0 { return Ok(void) }
-        if !self.head_only { try self.socket.send_text("0\r\n\r\n") }
+        if !self.head_only { self.socket.send_text("0\r\n\r\n")? }
         if self.response_status != 0 { self.socket.finish_response(self.keep, self.response_status) }
         return Ok(void)
     }
@@ -437,12 +437,12 @@ impl HttpKeepAliveConn {
 
     fn open_request(self) -> Result[Option[HttpIncomingRequest], HttpErr] {
         if self.socket.handle.raw() == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
-        let Some(head) = try self.socket.receive_head(true) else {
+        let Some(head) = self.socket.receive_head(true)? else {
             self.socket.disconnect()
             return Ok(None)
         }
-        let line = try parse_request_line(head)
-        let body = try HttpBodyReader.open(self.socket, request_length(head.fields), head.fields.chunked, false, false)
+        let line = parse_request_line(head)?
+        let body = HttpBodyReader.open(self.socket, request_length(head.fields), head.fields.chunked, false, false)?
         self.socket.set_request(!head.fields.close_connection, line.method == "HEAD")
         return Ok(Some(HttpIncomingRequest {
             method: line.method, path: line.target.path, query: line.target.query, headers: head.headers, body: body,
@@ -500,9 +500,9 @@ impl HttpKeepAliveConn {
         let flags = self.socket.request_flags()
         if flags < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
-        let head = try format_response_head(mut response, keep, allow, false, self.socket.limits.body_bytes)
+        let head = format_response_head(mut response, keep, allow, false, self.socket.limits.body_bytes)?
         let size = if (flags & 2) != 0 { 0 } else { response.body.len() }
-        try self.socket.send_spans(head, http_bytes_address(response.body.as_slice()), size)
+        self.socket.send_spans(head, http_bytes_address(response.body.as_slice()), size)?
         self.socket.finish_response(keep, response.status)
         return Ok(void)
     }
@@ -520,20 +520,20 @@ impl HttpKeepAliveConn {
         let flags = self.socket.request_flags()
         if flags < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
-        let head = try format_response_head(mut response, keep, "", true, self.socket.limits.body_bytes)
-        try self.socket.send_text(head)
+        let head = format_response_head(mut response, keep, "", true, self.socket.limits.body_bytes)?
+        self.socket.send_text(head)?
         return Ok(HttpBodyWriter.open(self.socket, keep, (flags & 2) != 0, response.status))
     }
 
     pub fn respond_chunked(self, status: HttpStatus, content_type: String, chunks: []String, keep_alive: bool) -> Result[void, HttpErr] {
         let mut response = HttpResponse.binary(status, content_type, http_text_bytes(""))
 
-        let mut writer = try self.begin_chunked(mut response, keep_alive)
+        let mut writer = self.begin_chunked(mut response, keep_alive)?
         let mut i = 0
         while i < chunks.len() {
-            let chunk = try http_bytes_from_text(chunks[i])
+            let chunk = http_bytes_from_text(chunks[i])?
             defer chunk.drop()
-            try writer.write_chunk(chunk.as_slice())
+            writer.write_chunk(chunk.as_slice())?
             i += 1
         }
         return writer.finish()

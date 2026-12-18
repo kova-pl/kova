@@ -17,7 +17,7 @@ import runtime_abi
 // Match the build CAS digest: lowercase BLAKE3 hex without a prefix.
 pub fn v2_artifact_from_file(path: String, format: String) -> Result[V2Artifact, String] {
     if path == "" || format == "" { return Err("artifact path and format are required") }
-    let bytes = try hfc_read_bytes(path, 1073741824)
+    let bytes = hfc_read_bytes(path, 1073741824)?
     defer bytes.drop()
     return Ok(V2Artifact { path: path, format: format, digest: blake3_hex_bytes(domain_byte_string(bytes)) })
 }
@@ -26,7 +26,7 @@ pub fn v2_link_artifact(backend: LilBackend, object: V2Artifact, config: V2Codeg
     libraries: String, archive: bool, shared: bool, staging: String) -> Result[V2Artifact, String] {
     if staging == "" || staging == object.path { return Err("link staging path must differ from object path") }
     if archive && shared { return Err("archive and shared link modes are mutually exclusive") }
-    let verified = try v2_artifact_from_file(object.path, object.format)
+    let verified = v2_artifact_from_file(object.path, object.format)?
     if verified.digest != object.digest { return Err("object artifact digest changed before linking") }
     let options = LilBackendOptions { target: config.target, opt_level: config.opt_level,
         sanitizer: config.sanitizer, verify_llvm: config.verify_llvm, release_symbols: config.release_symbols,
@@ -41,20 +41,20 @@ pub fn v2_link_artifact(backend: LilBackend, object: V2Artifact, config: V2Codeg
 // The original staging artifact remains available for cache commit and retry.
 pub fn v2_publish_artifact(artifact: V2Artifact, output: String) -> Result[void, String] {
     if output == "" || artifact.path == output { return Err("publication output must differ from staging path") }
-    let bytes = try hfc_read_bytes(artifact.path, 1073741824)
+    let bytes = hfc_read_bytes(artifact.path, 1073741824)?
     defer bytes.drop()
     if blake3_hex_bytes(domain_byte_string(bytes)) != artifact.digest { return Err("artifact digest changed before publication") }
     let parent = host_path_dirname(output)
-    let fs = try BuildCacheFs.open(parent)
+    let fs = BuildCacheFs.open(parent)?
     defer fs.destroy()
-    let stage = try fs.temp_dir()
+    let stage = fs.temp_dir()?
     let file = host_path_join(stage, "artifact")
     defer {
         fs.remove(file) catch {}
         let _removed = unsafe { keel_remove_dir(host_path_join(parent, stage)) }
     }
-    try fs.write_bytes_atomic(file, bytes)
-    try hpb_copy_mode(artifact.path, host_path_join(parent, file))
+    fs.write_bytes_atomic(file, bytes)?
+    hpb_copy_mode(artifact.path, host_path_join(parent, file))?
     if unsafe { keel_fs_os_rename(fs.handle, file, host_path_basename(output)) } != 0 {
         return Err("cannot publish artifact")
     }

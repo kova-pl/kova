@@ -142,7 +142,7 @@ fn discover_directory(backend: InputDiscoveryBackend, snapshot: InputDiscoverySn
                       directory: String, files: DomainVec[String]) -> Result[String, String] {
     let names = DomainVec[InputDirectoryEntry].new()
     defer names.drop()
-    let present = try backend.list(snapshot.root, directory, names)
+    let present = backend.list(snapshot.root, directory, names)?
     let listing = DomainBytes.from_str(if present { "kova.input-dir.v1" } else { "kova.input-dir.absent.v1" }) catch {
         return Err("cannot encode directory listing")
     }
@@ -158,7 +158,7 @@ fn discover_directory(backend: InputDiscoveryBackend, snapshot: InputDiscoverySn
             let name = entry.name
             if !normal_component(name) || name == previous { return Err("invalid directory entry") }
             previous = name
-            try frame(listing, name)
+            frame(listing, name)?
             let canonical = nfc(name, default_nfc_limits()) catch { return Err("invalid Unicode input path") }
             collision(normalized, canonical, name, directory, "Unicode normalization collision", snapshot.diagnostics)
             collision(folded, to_lower(name), name, directory, "ASCII case collision", snapshot.diagnostics)
@@ -199,15 +199,15 @@ fn fill_snapshot(backend: InputDiscoveryBackend, previous: Option[InputDiscovery
         if (directory != "." && !confined_relative(directory)) || output.directories.contains(directory) {
             return Err("invalid or duplicate search directory")
         }
-        let digest = try discover_directory(backend, output, directory, files)
+        let digest = discover_directory(backend, output, directory, files)?
         let _saved = output.directories.insert(directory, digest)
-        try frame(tree, "directory")
-        try frame(tree, directory)
-        try frame(tree, digest)
+        frame(tree, "directory")?
+        frame(tree, directory)?
+        frame(tree, digest)?
     }
 
     for path in files {
-        let mut before = try backend.observe(output.root, path)
+        let mut before = backend.observe(output.root, path)?
         let mut hash = ""
         let mut checked_at = options.now_ns
         if let Some(old) = previous {
@@ -227,11 +227,11 @@ fn fill_snapshot(backend: InputDiscoveryBackend, previous: Option[InputDiscovery
                 if !confined_relative(before.target) || before.size < 0 || before.size > options.max_file_bytes {
                     return Err("invalid target or input exceeds size limit: " + path)
                 }
-                let data = try backend.read(output.root, before.target, options.max_file_bytes)
+                let data = backend.read(output.root, before.target, options.max_file_bytes)?
                 defer data.drop()
                 output.full_reads += 1
                 output.bytes_read += data.len()
-                let after = try backend.observe(output.root, path)
+                let after = backend.observe(output.root, path)?
                 if input_stamp_equal(before, after) && data.len() == after.size {
                     hash = sha256_hex_bytes(domain_byte_string(data))
                     break
@@ -243,10 +243,10 @@ fn fill_snapshot(backend: InputDiscoveryBackend, previous: Option[InputDiscovery
         }
         if before.size > options.max_file_bytes { return Err("input exceeds size limit: " + path) }
         let _saved = output.files.insert(path, IndexedInput { stamp: before, hash: hash, checked_at_ns: checked_at })
-        try frame(tree, "file")
-        try frame(tree, path)
-        try frame(tree, before.target)
-        try frame(tree, hash)
+        frame(tree, "file")?
+        frame(tree, path)?
+        frame(tree, before.target)?
+        frame(tree, hash)?
     }
 
     output.digest = sha256_hex_bytes(domain_byte_string(tree))
@@ -287,7 +287,7 @@ fn native_relative_target(root: String, absolute: String) -> Result[String, Stri
 fn native_list(root: String, path: String, names: DomainVec[InputDirectoryEntry]) -> Result[bool, String] {
     let absolute = unsafe { keel_rt_host_realpath(root + "/" + path) }
     if absolute == "" && unsafe { keel_rt_host_errno() } == 2 { return Ok(false) }
-    let _relative = try native_relative_target(root, absolute)
+    let _relative = native_relative_target(root, absolute)?
     let directory = unsafe { keel_rt_host_dir_open(absolute) }
     if directory == 0 { return Err("cannot open search directory: " + path) }
     defer { unsafe { keel_rt_host_dir_close(directory) } }
@@ -351,16 +351,16 @@ fn darwin_file_stamp(file: HostInputStat, target: String) -> Result[InputFileSta
 
 @cfg(target_os: "macos", target_arch: "aarch64")
 pub fn input_native_file_stamp(path: String) -> Result[InputFileStamp, String] {
-    return darwin_file_stamp(try native_input_stat(path), path)
+    return darwin_file_stamp(native_input_stat(path)?, path)
 }
 
 @cfg(target_os: "macos", target_arch: "aarch64")
 fn darwin_observe(root: String, path: String) -> Result[InputFileStamp, String] {
     let absolute = root + "/" + path
-    let first = try native_input_stat(absolute)
-    let target = try native_relative_target(root, unsafe { keel_rt_host_realpath(absolute) })
-    let file = if target == path { first } else { try native_input_stat(root + "/" + target) }
-    let mut stamp = try darwin_file_stamp(file, target)
+    let first = native_input_stat(absolute)?
+    let target = native_relative_target(root, unsafe { keel_rt_host_realpath(absolute) })?
+    let file = if target == path { first } else { native_input_stat(root + "/" + target)? }
+    let mut stamp = darwin_file_stamp(file, target)?
     if (first.mode & 0xf000) == 0xa000 { stamp.link_ctime_ns = first.ctime_ns }
     return Ok(stamp)
 }

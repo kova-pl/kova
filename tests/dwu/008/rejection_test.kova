@@ -262,29 +262,29 @@ fn block_from_hex(wire: String) -> ByteString {
 fn check_encoder_size_updates() -> Result[void, HpackErr] {
     let mut encoder = HpackEncoder.create(4096, false)
     let fields: []HeaderField = [HeaderField.new("custom", "value")]
-    let initial = try encoder.encode(fields)
+    let initial = encoder.encode(fields)?
     initial.drop()
     assert_eq(encoder.table_len(), 1)
 
-    try encoder.set_table_limit(0)
+    encoder.set_table_limit(0)?
     assert_eq(encoder.table_len(), 0)
     let empty: []HeaderField = []
-    let reduced = try encoder.encode(empty)
+    let reduced = encoder.encode(empty)?
     assert_eq(wire_hex(reduced.as_slice()), "20")
     reduced.drop()
 
-    try encoder.set_table_limit(4096)
-    try encoder.set_max_table_size(4096)
-    let seeded = try encoder.encode(fields)
+    encoder.set_table_limit(4096)?
+    encoder.set_max_table_size(4096)?
+    let seeded = encoder.encode(fields)?
     seeded.drop()
     assert_eq(encoder.table_len(), 1)
-    try encoder.set_max_table_size(0)
-    try encoder.set_max_table_size(256)
-    try encoder.set_max_table_size(4096)
-    let updates = try encoder.encode(empty)
+    encoder.set_max_table_size(0)?
+    encoder.set_max_table_size(256)?
+    encoder.set_max_table_size(4096)?
+    let updates = encoder.encode(empty)?
     assert_eq(wire_hex(updates.as_slice()), "203fe11f")
     updates.drop()
-    let following = try encoder.encode(empty)
+    let following = encoder.encode(empty)?
     assert_eq(following.len(), 0)
     following.drop()
     encoder.drop()
@@ -293,8 +293,8 @@ fn check_encoder_size_updates() -> Result[void, HpackErr] {
 
 fn check_decoder_size_updates() -> Result[void, HpackErr] {
     let mut decoder = HpackDecoder.create(4096)
-    try decoder.set_table_limit(256)
-    try decoder.set_table_limit(4096)
+    decoder.set_table_limit(256)?
+    decoder.set_table_limit(4096)?
     let rejections: []String = ["", "82", "4001610162", "3fe11f2082"]
     for wire in rejections {
         match decoder.decode(block_from_hex(wire)) {
@@ -308,11 +308,11 @@ fn check_decoder_size_updates() -> Result[void, HpackErr] {
     assert_eq(decoder.table_len(), 0)
     assert_eq(decoder.max_table_size(), 256)
 
-    let fields = try decoder.decode(block_from_hex("203fe11f82"))
+    let fields = decoder.decode(block_from_hex("203fe11f82"))?
     assert_eq(fields.len(), 1)
     assert_eq(decoder.max_table_size(), 4096)
     destroy_decoded_headers(fields)
-    let following = try decoder.decode(block_from_hex("82"))
+    let following = decoder.decode(block_from_hex("82"))?
     assert_eq(following.len(), 1)
     destroy_decoded_headers(following)
     decoder.drop()
@@ -321,7 +321,7 @@ fn check_decoder_size_updates() -> Result[void, HpackErr] {
 
 fn check_header_list_limit() -> Result[void, HpackErr] {
     let mut indexed = HpackDecoder.create_with_header_list_limit(ByteSize.b(4096), ByteSize.b(84))
-    let exact = try indexed.decode(block_from_hex("8282"))
+    let exact = indexed.decode(block_from_hex("8282"))?
     assert_eq(exact.len(), 2)
     destroy_decoded_headers(exact)
     match indexed.decode(block_from_hex("828282")) {
@@ -345,23 +345,23 @@ fn check_header_list_limit() -> Result[void, HpackErr] {
         }
         assert_eq(literals.table_len(), 0)
     }
-    let literal = try literals.decode(block_from_hex("400161026263"))
+    let literal = literals.decode(block_from_hex("400161026263"))?
     assert_eq(literal.len(), 1)
     destroy_decoded_headers(literal)
-    let dynamic = try literals.decode(block_from_hex("be"))
+    let dynamic = literals.decode(block_from_hex("be"))?
     assert_eq(dynamic.len(), 1)
     destroy_decoded_headers(dynamic)
     literals.drop()
 
     let mut huffman = HpackDecoder.create_with_header_list_limit(ByteSize.b(4096), ByteSize.b(37))
-    let decoded = try huffman.decode(block_from_hex("4001618300000f"))
+    let decoded = huffman.decode(block_from_hex("4001618300000f"))?
     let field = decoded.get(0) ?? { return Err(HpackErr.InvalidIndex) }
     assert_eq(field[0].value.to_str() catch { "" }, "0000")
     destroy_decoded_headers(decoded)
     huffman.drop()
 
     let mut zero = HpackDecoder.create_with_header_list_limit(ByteSize.b(4096), ByteSize.b(0))
-    let update_only = try zero.decode(block_from_hex("20"))
+    let update_only = zero.decode(block_from_hex("20"))?
     assert_eq(update_only.len(), 0)
     destroy_decoded_headers(update_only)
     zero.drop()
@@ -374,13 +374,13 @@ fn check_opaque_fields(huffman: bool) -> Result[void, HpackErr] {
     let mut name = Bytes.from_str("x-opaque") catch { return Err(HpackErr.BufferError) }
     let mut value = block_from_hex("80ff").to_bytes() catch { return Err(HpackErr.BufferError) }
     let input: []HeaderField = [HeaderField.from_bytes(mut name, mut value)]
-    let wire = try encoder.encode(input)
+    let wire = encoder.encode(input)?
     name.drop()
     value.drop()
     if !huffman {
         assert_eq(wire_hex(wire.as_slice()), "4008782d6f70617175650280ff")
     }
-    let decoded = try decoder.decode(ByteString.from_slice(wire.as_slice()))
+    let decoded = decoder.decode(ByteString.from_slice(wire.as_slice()))?
     wire.drop()
     let field = decoded.get(0) ?? { return Err(HpackErr.InvalidIndex) }
     let opaque: []u8 = [128, 255]
@@ -395,18 +395,18 @@ fn check_opaque_fields(huffman: bool) -> Result[void, HpackErr] {
     let repeated: []HeaderField = [HeaderField.from_bytes(mut copied_name, mut copied_value)]
     copied_name.drop()
     copied_value.drop()
-    let indexed = try encoder.encode(repeated)
+    let indexed = encoder.encode(repeated)?
     assert_eq(wire_hex(indexed.as_slice()), "be")
-    let indexed_headers = try decoder.decode(ByteString.from_slice(indexed.as_slice()))
+    let indexed_headers = decoder.decode(ByteString.from_slice(indexed.as_slice()))?
     indexed.drop()
     let indexed_field = indexed_headers.get(0) ?? { return Err(HpackErr.InvalidIndex) }
     assert(indexed_field[0].value.eq(opaque))
     assert_eq(indexed_field[0].representation == HeaderRepresentation.Indexed, true)
 
-    let named = try encoder.encode_with_policy(repeated, HeaderIndexing.WithoutIndexing)
+    let named = encoder.encode_with_policy(repeated, HeaderIndexing.WithoutIndexing)?
     assert_eq(builtin.to[i64](named.at(0) ?? 0), 15)
     assert_eq(builtin.to[i64](named.at(1) ?? 0), 47)
-    let named_headers = try decoder.decode(ByteString.from_slice(named.as_slice()))
+    let named_headers = decoder.decode(ByteString.from_slice(named.as_slice()))?
     named.drop()
     let named_field = named_headers.get(0) ?? { return Err(HpackErr.InvalidIndex) }
     assert_eq(named_field[0].name.to_str() catch { "" }, "x-opaque")

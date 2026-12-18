@@ -59,11 +59,11 @@ fn lkp_raw_query(triple: String, decls: String, llvm: String, capacity: i64) -> 
                 alignment: builtin.lossy_to[u64](layout.align()), offsets: DomainVec[u64].new() })
         }
     }
-    let scalar = try lkp_layout_bytes(16)
+    let scalar = lkp_layout_bytes(16)?
     defer scalar.drop()
-    let error = try lkp_layout_bytes(512)
+    let error = lkp_layout_bytes(512)?
     defer error.drop()
-    let fields = try lkp_layout_bytes(capacity)
+    let fields = lkp_layout_bytes(capacity)?
     defer fields.drop()
     let address = unsafe { builtin.addr(scalar.as_mut_ptr()) }
     let status = unsafe {
@@ -78,7 +78,7 @@ fn lkp_raw_query(triple: String, decls: String, llvm: String, capacity: i64) -> 
     let word = builtin.lossy_to[i64](address)
     let size = unsafe { ptr_load[u64](word, 0) }
     let alignment = unsafe { ptr_load[u64](word, 1) }
-    let offsets = try lkp_offsets(lkp_c_text(fields, capacity))
+    let offsets = lkp_offsets(lkp_c_text(fields, capacity))?
     return Ok(LkpRawLayout { size: size, alignment: alignment, offsets: offsets })
 }
 
@@ -108,7 +108,7 @@ fn lkp_target_header(triple: String, data_layout: String) -> String {
 }
 
 fn lkp_layout_plan(module: LkpModule, triple: String, data_layout: String) -> Result[LkpLayoutPlan, String] {
-    let pointer = try lkp_raw_query(triple, "", "ptr", 8)
+    let pointer = lkp_raw_query(triple, "", "ptr", 8)?
     let offsets = pointer.offsets
     offsets.drop()
     let mut capacity = 512
@@ -159,7 +159,7 @@ fn lkp_raw_type(plan: LkpLayoutPlan, llvm: String) -> Result[LkpRawLayout, Strin
         None => {},
     }
     let decls = if llvm_scalar_layout(llvm).is_some() { "" } else { lkp_probe_text(plan) }
-    let value = try lkp_raw_query(plan.triple, decls, llvm, plan.offset_capacity)
+    let value = lkp_raw_query(plan.triple, decls, llvm, plan.offset_capacity)?
     let _insert = plan.metrics.insert(llvm, value)
     return Ok(value)
 }
@@ -199,8 +199,8 @@ fn lkp_enum_payload(plan: LkpLayoutPlan, ty: LkpType) -> Result[u64, String] {
     let mut i = 0
     if ty.kind == "errunion" {
         while i < ty.members.len() {
-            let child = try lkp_physical(plan, ty.members.index_get(i))
-            let metrics = try lkp_raw_type(plan, child.llvm)
+            let child = lkp_physical(plan, ty.members.index_get(i))?
+            let metrics = lkp_raw_type(plan, child.llvm)?
             payload = lkp_max_u64(payload, metrics.size)
             i += 1
         }
@@ -210,9 +210,9 @@ fn lkp_enum_payload(plan: LkpLayoutPlan, ty: LkpType) -> Result[u64, String] {
             let mut bytes: u64 = 0
             let mut j = 0
             while j < params.len() {
-                let child = try lkp_physical(plan, params.index_get(j).type_id)
-                let metrics = try lkp_raw_type(plan, child.llvm)
-                let slot = try lkp_align_up(lkp_max_u64(8, metrics.size), 8)
+                let child = lkp_physical(plan, params.index_get(j).type_id)?
+                let metrics = lkp_raw_type(plan, child.llvm)?
+                let slot = lkp_align_up(lkp_max_u64(8, metrics.size), 8)?
                 if bytes > LKP_U64_MAX - slot { return Err("LLVM enum layout size overflow") }
                 bytes += slot
                 j += 1
@@ -240,13 +240,13 @@ fn lkp_record_layout(plan: LkpLayoutPlan, ty: LkpType, fields: DomainVec[LkpLayo
     while i < ty.fields.len() {
         let field = ty.fields.index_get(i)
         let llvm = if ty.repr == "c" && ty.name == "$isolate.native_trap" && field.name == "message" { "ptr" }
-            else { (try lkp_physical(plan, field.type_id)).llvm }
+            else { (lkp_physical(plan, field.type_id)?).llvm }
         let stored = if llvm == "void" { "[0 x i8]" } else { llvm }
         let explicit_alignment = builtin.bitcast[u64](field.alignment)
         if custom {
-            let raw = try lkp_raw_type(plan, stored)
+            let raw = lkp_raw_type(plan, stored)?
             let required = lkp_max_u64(if packed { 1 } else { raw.alignment }, explicit_alignment)
-            let position = try lkp_align_up(offset, required)
+            let position = lkp_align_up(offset, required)?
             if position > offset { body.push(lkp_array_llvm("i8", position - offset)) }
             if position > LKP_U64_MAX - raw.size { return Err("LLVM struct layout size overflow") }
             offset = position + raw.size
@@ -279,7 +279,7 @@ fn lkp_llvm_scalar(plan: LkpLayoutPlan, ty: LkpType) -> String {
 }
 
 fn lkp_layout_payload(plan: LkpLayoutPlan, id: i64) -> Result[String, String] {
-    let child = try lkp_physical(plan, id)
+    let child = lkp_physical(plan, id)?
     return Ok(if child.llvm == "void" { "i8" } else { child.llvm })
 }
 
@@ -289,7 +289,7 @@ fn lkp_build_physical(plan: LkpLayoutPlan, ty: LkpType, fields: DomainVec[LkpLay
     if ty.fields.is_empty() {
         match ty.array_length {
             Some(count) => {
-                let element = try lkp_physical(plan, ty.array_element)
+                let element = lkp_physical(plan, ty.array_element)?
                 return Ok(LkpPhysicalType { llvm: lkp_array_llvm(element.llvm, count), fields: fields })
             },
             None => {},
@@ -300,7 +300,7 @@ fn lkp_build_physical(plan: LkpLayoutPlan, ty: LkpType, fields: DomainVec[LkpLay
     defer body.drop()
     if ty.kind == "enum" || ty.kind == "errunion" {
         let tag = "i" + fmt_i64(ty.tag_bits)
-        let payload = lkp_array_llvm("i8", try lkp_enum_payload(plan, ty))
+        let payload = lkp_array_llvm("i8", lkp_enum_payload(plan, ty)?)
         lkp_add_physical(body, fields, tag, 0)
         lkp_add_physical(body, fields, payload, 0)
         if ty.alignment > 1 {
@@ -324,8 +324,8 @@ fn lkp_build_physical(plan: LkpLayoutPlan, ty: LkpType, fields: DomainVec[LkpLay
         if ty.kind == "opt" && inner.kind == "ref" { return Ok(LkpPhysicalType { llvm: "ptr", fields: fields }) }
         if ty.kind == "opt" && inner.kind == "dyn" { return lkp_build_physical(plan, inner, fields) }
         lkp_add_physical(body, fields, "i1", 0)
-        lkp_add_physical(body, fields, try lkp_layout_payload(plan, ty.first), 0)
-        if ty.kind == "res" { lkp_add_physical(body, fields, try lkp_layout_payload(plan, ty.second), 0) }
+        lkp_add_physical(body, fields, lkp_layout_payload(plan, ty.first)?, 0)
+        if ty.kind == "res" { lkp_add_physical(body, fields, lkp_layout_payload(plan, ty.second)?, 0) }
     } else {
         return Err("unsupported LLVM layout for KIR type " + ty.kind)
     }
@@ -369,13 +369,13 @@ fn lkp_layout_input(decls: String) -> String {
 }
 
 fn lkp_emit_layout_impl(decls: String, triple: String, data_layout: String) -> Result[String, String] {
-    let module = try lkp_parse_kir_declarations(lkp_layout_input(decls))
+    let module = lkp_parse_kir_declarations(lkp_layout_input(decls))?
     defer lkp_free_module(module)
-    let plan = try lkp_layout_plan(module, triple, data_layout)
+    let plan = lkp_layout_plan(module, triple, data_layout)?
     defer lkp_free_layout_plan(plan)
     let mut i = 0
     while i < module.types.len() {
-        if module.types.index_get(i).kind != "trait" { let _type = try lkp_physical(plan, i) }
+        if module.types.index_get(i).kind != "trait" { let _type = lkp_physical(plan, i)? }
         i += 1
     }
     return Ok(lkp_probe_text(plan))
@@ -388,13 +388,13 @@ pub fn lkp_emit_layout_probe_ll(decls: String, triple: String, data_layout: Stri
 }
 
 fn lkp_query_layout_id(plan: LkpLayoutPlan, id: i64) -> Result[LkpTypeLayout, String] {
-    let shape = try lkp_physical(plan, id)
-    let raw = try lkp_raw_type(plan, shape.llvm)
+    let shape = lkp_physical(plan, id)?
+    let raw = lkp_raw_type(plan, shape.llvm)?
     let mut offsets = raw.offsets
     let mut offset: u64 = 0
     if shape.packed_body != "" {
         offset = raw.offsets.index_get(0)
-        let packed = try lkp_raw_type(plan, shape.packed_body)
+        let packed = lkp_raw_type(plan, shape.packed_body)?
         offsets = packed.offsets
     }
     let fields = DomainVec[LkpFieldLayout].new()
@@ -419,7 +419,7 @@ fn lkp_query_layout_id(plan: LkpLayoutPlan, id: i64) -> Result[LkpTypeLayout, St
 // Pass the canonical triple and DataLayout from the same bridge target.
 // Struct field entries use logical indexes even for explicit padding.
 pub fn lkp_query_type_layout(decls: String, triple: String, data_layout: String, type_expr: String) -> Result[LkpTypeLayout, String] {
-    let module = try lkp_parse_kir(lkp_layout_input(decls))
+    let module = lkp_parse_kir(lkp_layout_input(decls))?
     defer lkp_free_module(module)
     let mut c = lkp_cursor(LkpLine { number: 1, text: type_expr })
     let no_lines = DomainVec[LkpLine].new()
@@ -439,9 +439,9 @@ pub fn lkp_query_type_layout(decls: String, triple: String, data_layout: String,
         i += 1
     }
     let _string_alias = p.primitives.insert("str", lkp_primitive(p, "String"))
-    let id = try lkp_read_type(p, mut c)
-    try lkp_end(mut c)
-    let plan = try lkp_layout_plan(module, triple, data_layout)
+    let id = lkp_read_type(p, mut c)?
+    lkp_end(mut c)?
+    let plan = lkp_layout_plan(module, triple, data_layout)?
     defer lkp_free_layout_plan(plan)
     return lkp_query_layout_id(plan, id)
 }

@@ -157,7 +157,7 @@ fn dx_eval_place_addr(mut ctx: DxLowerCtx, place_op: LkpOperand, dst_gpr: i64) -
         return Ok(info.type_id)
     }
     if inst.opcode == "un" && inst.operands.index_get(0).text == "*" {
-        let ptr_slot = try dx_lower_expr(mut ctx, inst.operands.index_get(1).index)
+        let ptr_slot = dx_lower_expr(mut ctx, inst.operands.index_get(1).index)?
         dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, ptr_slot, dst_gpr)
         return Ok(inst.type_id)
     }
@@ -167,28 +167,28 @@ fn dx_eval_place_addr(mut ctx: DxLowerCtx, place_op: LkpOperand, dst_gpr: i64) -
         let base_ty = ctx.module.types.index_get(base_inst.type_id)
         let field_idx = builtin.lossy_to[i64](dx_parse_nat(inst.operands.index_get(2).text))
         if base_ty.kind == "ref" {
-            let ref_slot = try dx_lower_expr(mut ctx, base_op.index)
-            let foff = try dx_struct_field_offset(ctx.module, base_ty.first, field_idx)
+            let ref_slot = dx_lower_expr(mut ctx, base_op.index)?
+            let foff = dx_struct_field_offset(ctx.module, base_ty.first, field_idx)?
             dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, ref_slot, dst_gpr)
             if dst_gpr == RAX && foff != 0 { dx_cache_invalidate_gpr(ctx.cache) }
             x64_add_ri64(ctx.enc, dst_gpr, foff)
             return Ok(inst.type_id)
         }
-        let struct_id = try dx_eval_place_addr(mut ctx, base_op, dst_gpr)
-        let foff = try dx_struct_field_offset(ctx.module, struct_id, field_idx)
+        let struct_id = dx_eval_place_addr(mut ctx, base_op, dst_gpr)?
+        let foff = dx_struct_field_offset(ctx.module, struct_id, field_idx)?
         if dst_gpr == RAX && foff != 0 { dx_cache_invalidate_gpr(ctx.cache) }
         x64_add_ri64(ctx.enc, dst_gpr, foff)
         return Ok(inst.type_id)
     }
     if inst.opcode == "SLICE_BYTE" || inst.opcode == "slice_byte" {
-        let slice_slot = try dx_lower_expr(mut ctx, inst.operands.index_get(0).index)
-        let idx_slot = try dx_lower_expr(mut ctx, inst.operands.index_get(1).index)
+        let slice_slot = dx_lower_expr(mut ctx, inst.operands.index_get(0).index)?
+        let idx_slot = dx_lower_expr(mut ctx, inst.operands.index_get(1).index)?
         dx_cache_invalidate_gpr(ctx.cache)
         x64_load_mem(ctx.enc, RAX, RBP, idx_slot.rbp_off, 8, false)
         x64_load_mem(ctx.enc, RCX, RBP, slice_slot.rbp_off + 8, 8, false)
         x64_alu_rr(ctx.enc, ALU_CMP, RAX, RCX, 64)
-        try dx_emit_trap_if_cc(ctx.enc, ctx.cache, ctx.frame, ctx.rodata, CC_AE, 2, "slice index out of bounds")
-        let elay = try dx_type_layout(ctx.module, inst.type_id)
+        dx_emit_trap_if_cc(ctx.enc, ctx.cache, ctx.frame, ctx.rodata, CC_AE, 2, "slice index out of bounds")?
+        let elay = dx_type_layout(ctx.module, inst.type_id)?
         if elay.size > 1 {
             x64_mov_ri64(ctx.enc, RCX, builtin.bitcast[u64](elay.size))
             x64_alu_rr(ctx.enc, ALU_IMUL, RAX, RCX, 64)
@@ -207,7 +207,7 @@ fn dx_emit_cleanups(mut ctx: DxLowerCtx, cleanups: DomainVec[i64]) -> Result[voi
         let cnode = ctx.module.instructions.index_get(cid)
         if cnode.opcode == "DEFER" || cnode.opcode == "defer" {
             let blk_id = cnode.operands.index_get(0).index
-            let _unused = try dx_lower_block(mut ctx, blk_id, ctx.void_type_id)
+            let _unused = dx_lower_block(mut ctx, blk_id, ctx.void_type_id)?
         } else if cnode.opcode == "mem_pop" {
             dx_cache_invalidate_all(ctx.cache)
             dx_require_extern(ctx.frame, "keel_mem_scope_pop")
@@ -239,8 +239,8 @@ fn dx_lower_match_common(
     first_arm_idx: i64,
     res_type_id: i64,
 ) -> Result[DxSlot, String] {
-    let dst = try dx_temp_slot(ctx.module, ctx.frame, res_type_id)
-    let scrut = try dx_lower_expr(mut ctx, scrutinee_expr_id)
+    let dst = dx_temp_slot(ctx.module, ctx.frame, res_type_id)?
+    let scrut = dx_lower_expr(mut ctx, scrutinee_expr_id)?
     let sty = ctx.module.types.index_get(scrut.type_id)
     let end_lbl = x64_new_label(ctx.enc)
 
@@ -255,7 +255,7 @@ fn dx_lower_match_common(
         }
 
         if pat.kind == "default" {
-            let val = try dx_lower_branch_target(mut ctx, body_op, res_type_id)
+            let val = dx_lower_branch_target(mut ctx, body_op, res_type_id)?
             dx_copy_into_slot(ctx, dst, val)
             x64_jmp(ctx.enc, end_lbl)
         } else if pat.kind == "int" || pat.kind == "bool" {
@@ -263,7 +263,7 @@ fn dx_lower_match_common(
             x64_mov_ri64(ctx.enc, RCX, builtin.bitcast[u64](pat.tag))
             x64_alu_rr(ctx.enc, ALU_CMP, RAX, RCX, 64)
             x64_jcc(ctx.enc, CC_NE, next_arm_lbl)
-            let val = try dx_lower_branch_target(mut ctx, body_op, res_type_id)
+            let val = dx_lower_branch_target(mut ctx, body_op, res_type_id)?
             dx_copy_into_slot(ctx, dst, val)
             x64_jmp(ctx.enc, end_lbl)
         } else if pat.kind == "none" || pat.kind == "some" {
@@ -280,11 +280,11 @@ fn dx_lower_match_common(
             x64_jcc(ctx.enc, if pat.kind == "none" { CC_NE } else { CC_E }, next_arm_lbl)
             if pat.kind == "some" {
                 let bind_op = arm.operands.index_get(arm.operands.len() - 2)
-                let pay_off = try dx_opt_payload_offset(ctx.module, scrut.type_id)
-                let binfo = try dx_bind_local(ctx.module, mut ctx.frame, bind_op.text, bind_op.index, false)
+                let pay_off = dx_opt_payload_offset(ctx.module, scrut.type_id)?
+                let binfo = dx_bind_local(ctx.module, mut ctx.frame, bind_op.text, bind_op.index, false)?
                 dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, binfo.rbp_offset, RBP, scrut.rbp_off + pay_off, binfo.size)
             }
-            let val = try dx_lower_branch_target(mut ctx, body_op, res_type_id)
+            let val = dx_lower_branch_target(mut ctx, body_op, res_type_id)?
             dx_copy_into_slot(ctx, dst, val)
             x64_jmp(ctx.enc, end_lbl)
         } else if pat.kind == "ok" || pat.kind == "err" {
@@ -293,11 +293,11 @@ fn dx_lower_match_common(
             x64_cmp_ri(ctx.enc, RAX, if pat.kind == "ok" { 1 } else { 0 }, 32)
             x64_jcc(ctx.enc, CC_NE, next_arm_lbl)
             let bind_op = arm.operands.index_get(arm.operands.len() - 2)
-            let (ok_off, err_off) = try dx_res_offsets(ctx.module, scrut.type_id)
+            let (ok_off, err_off) = dx_res_offsets(ctx.module, scrut.type_id)?
             let pay_off = if pat.kind == "ok" { ok_off } else { err_off }
-            let binfo = try dx_bind_local(ctx.module, mut ctx.frame, bind_op.text, bind_op.index, false)
+            let binfo = dx_bind_local(ctx.module, mut ctx.frame, bind_op.text, bind_op.index, false)?
             dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, binfo.rbp_offset, RBP, scrut.rbp_off + pay_off, binfo.size)
-            let val = try dx_lower_branch_target(mut ctx, body_op, res_type_id)
+            let val = dx_lower_branch_target(mut ctx, body_op, res_type_id)?
             dx_copy_into_slot(ctx, dst, val)
             x64_jmp(ctx.enc, end_lbl)
         } else if pat.kind == "variant" {
@@ -311,12 +311,12 @@ fn dx_lower_match_common(
             let mut bi: i64 = 3
             while bi + 1 < arm.operands.len() - 1 {
                 let bind_op = arm.operands.index_get(bi + 1)
-                let binfo = try dx_bind_local(ctx.module, mut ctx.frame, bind_op.text, bind_op.index, false)
+                let binfo = dx_bind_local(ctx.module, mut ctx.frame, bind_op.text, bind_op.index, false)?
                 dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, binfo.rbp_offset, RBP, scrut.rbp_off + pay_off, binfo.size)
                 pay_off += dx_align_up(dx_max(8, binfo.size), 8)
                 bi += 2
             }
-            let val = try dx_lower_branch_target(mut ctx, body_op, res_type_id)
+            let val = dx_lower_branch_target(mut ctx, body_op, res_type_id)?
             dx_copy_into_slot(ctx, dst, val)
             x64_jmp(ctx.enc, end_lbl)
         } else {
@@ -333,13 +333,13 @@ fn dx_lower_match_common(
 
 fn dx_lower_text_call(mut ctx: DxLowerCtx, symbol: String, inst: LkpInst) -> Result[DxSlot, String] {
     let args = inst.operands
-    let input = try dx_lower_expr(mut ctx, args.index_get(1).index)
-    let output = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+    let input = dx_lower_expr(mut ctx, args.index_get(1).index)?
+    let output = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
     let abi = ctx.frame.abi
     dx_require_extern(ctx.frame, symbol)
     if symbol == "keel_str_value_slice_bytes" {
-        let start = try dx_lower_expr(mut ctx, args.index_get(2).index)
-        let end = try dx_lower_expr(mut ctx, args.index_get(3).index)
+        let start = dx_lower_expr(mut ctx, args.index_get(2).index)?
+        let end = dx_lower_expr(mut ctx, args.index_get(3).index)?
         dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, start, dx_abi_arg_gpr(abi, 2))
         dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, end, dx_abi_arg_gpr(abi, 3))
         dx_cache_invalidate_all(ctx.cache)
@@ -349,7 +349,7 @@ fn dx_lower_text_call(mut ctx: DxLowerCtx, symbol: String, inst: LkpInst) -> Res
         return Ok(output)
     }
     if symbol == "keel_str_value_byte_at" {
-        let index = try dx_lower_expr(mut ctx, args.index_get(2).index)
+        let index = dx_lower_expr(mut ctx, args.index_get(2).index)?
         dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, index, dx_abi_arg_gpr(abi, 1))
     }
     dx_cache_invalidate_all(ctx.cache)
@@ -364,13 +364,13 @@ fn dx_lower_runtime_call(mut ctx: DxLowerCtx, name: String, inst: LkpInst) -> Re
         return dx_lower_expr(mut ctx, inst.operands.index_get(1).index)
     }
     if name == "keel_str_concat" {
-        let lhs = try dx_lower_expr(mut ctx, inst.operands.index_get(1).index)
-        let rhs = try dx_lower_expr(mut ctx, inst.operands.index_get(2).index)
+        let lhs = dx_lower_expr(mut ctx, inst.operands.index_get(1).index)?
+        let rhs = dx_lower_expr(mut ctx, inst.operands.index_get(2).index)?
         return dx_emit_binary(ctx.module, ctx.enc, ctx.cache, ctx.frame, ctx.rodata, "++", inst.type_id, lhs, rhs)
     }
     if name == "$kir.string.evacuate" {
-        let src = try dx_lower_expr(mut ctx, inst.operands.index_get(1).index)
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+        let src = dx_lower_expr(mut ctx, inst.operands.index_get(1).index)?
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
         dx_cache_invalidate_all(ctx.cache)
         dx_require_extern(ctx.frame, "keel_str_value_evacuate")
         x64_lea_mem(ctx.enc, dx_abi_arg_gpr(ctx.frame.abi, 0), RBP, dst.rbp_off)
@@ -379,8 +379,8 @@ fn dx_lower_runtime_call(mut ctx: DxLowerCtx, name: String, inst: LkpInst) -> Re
         return Ok(dst)
     }
     if name == "assert_eq" {
-        let a = try dx_lower_expr(mut ctx, inst.operands.index_get(1).index)
-        let b = try dx_lower_expr(mut ctx, inst.operands.index_get(2).index)
+        let a = dx_lower_expr(mut ctx, inst.operands.index_get(1).index)?
+        let b = dx_lower_expr(mut ctx, inst.operands.index_get(2).index)?
         dx_require_extern(ctx.frame, "keel_assert_eq")
         dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, b, dx_abi_arg_gpr(ctx.frame.abi, 1))
         dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, a, dx_abi_arg_gpr(ctx.frame.abi, 0))
@@ -395,7 +395,7 @@ fn dx_lower_runtime_call(mut ctx: DxLowerCtx, name: String, inst: LkpInst) -> Re
         sym != "keel_arena_used" && sym != "keel_arena_live" {
         return Err("unsupported runtime call in direct_x86_64: " + name)
     }
-    let v = try dx_lower_expr(mut ctx, inst.operands.index_get(1).index)
+    let v = dx_lower_expr(mut ctx, inst.operands.index_get(1).index)?
     let vty = ctx.module.types.index_get(v.type_id)
     dx_require_extern(ctx.frame, sym)
     if vty.kind == "String" {
@@ -411,7 +411,7 @@ fn dx_lower_runtime_call(mut ctx: DxLowerCtx, name: String, inst: LkpInst) -> Re
         x64_ud2(ctx.enc)
         return Ok(dx_void_slot(ctx.void_type_id))
     }
-    let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+    let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
     if dst.size > 0 {
         dx_store_gpr_cached(ctx.module, ctx.enc, ctx.cache, dst, RAX)
     }
@@ -427,7 +427,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         return Ok(dx_void_slot(ctx.void_type_id))
     }
     if op == "int" || op == "bool" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
         let bits = dx_last_operand(inst).integer_bits ?? 0
         dx_cache_invalidate_gpr(ctx.cache)
         x64_mov_ri64(ctx.enc, RAX, bits)
@@ -435,9 +435,9 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         return Ok(dst)
     }
     if op == "float" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
         let fv = dx_last_operand(inst).float_value ?? 0.0
-        let bits = try dx_f64_to_u64_bits(fv)
+        let bits = dx_f64_to_u64_bits(fv)?
         dx_cache_invalidate_gpr(ctx.cache)
         dx_cache_invalidate_range(ctx.cache, dst.rbp_off, 8)
         x64_mov_ri64(ctx.enc, RAX, bits)
@@ -445,17 +445,17 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         return Ok(dst)
     }
     if op == "scalar" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
         let tk = ctx.module.types.index_get(inst.type_id).kind
         let last = dx_last_operand(inst)
         dx_cache_invalidate_gpr(ctx.cache)
         if tk == "f64" {
-            let bits = try dx_f64_to_u64_bits(last.float_value ?? 0.0)
+            let bits = dx_f64_to_u64_bits(last.float_value ?? 0.0)?
             dx_cache_invalidate_range(ctx.cache, dst.rbp_off, 8)
             x64_mov_ri64(ctx.enc, RAX, bits)
             x64_store_mem(ctx.enc, RAX, RBP, dst.rbp_off, 8)
         } else if tk == "f32" {
-            let bits = try dx_f32_to_u32_bits(last.float_value ?? 0.0)
+            let bits = dx_f32_to_u32_bits(last.float_value ?? 0.0)?
             dx_cache_invalidate_range(ctx.cache, dst.rbp_off, 4)
             x64_mov_ri64(ctx.enc, RAX, bits)
             x64_store_mem(ctx.enc, RAX, RBP, dst.rbp_off, 4)
@@ -480,16 +480,16 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         return dx_lower_expr(mut ctx, args.index_get(0).index)
     }
     if op == "sizeof" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
-        let lay = try dx_type_layout(ctx.module, args.index_get(0).index)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
+        let lay = dx_type_layout(ctx.module, args.index_get(0).index)?
         dx_cache_invalidate_gpr(ctx.cache)
         x64_mov_ri64(ctx.enc, RAX, builtin.bitcast[u64](lay.size))
         dx_store_gpr_cached(ctx.module, ctx.enc, ctx.cache, dst, RAX)
         return Ok(dst)
     }
     if op == "ALIGNOF" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
-        let lay = try dx_type_layout(ctx.module, args.index_get(0).index)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
+        let lay = dx_type_layout(ctx.module, args.index_get(0).index)?
         dx_cache_invalidate_gpr(ctx.cache)
         x64_mov_ri64(ctx.enc, RAX, builtin.bitcast[u64](lay.align))
         dx_store_gpr_cached(ctx.module, ctx.enc, ctx.cache, dst, RAX)
@@ -497,19 +497,19 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
     }
     if op == "un" {
         let uop = args.index_get(0).text
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
         if uop == "*" {
-            let ptr_slot = try dx_lower_expr(mut ctx, args.index_get(1).index)
+            let ptr_slot = dx_lower_expr(mut ctx, args.index_get(1).index)?
             dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, ptr_slot, RSI)
             dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, dst.rbp_off, RSI, 0, dst.size)
             return Ok(dst)
         }
         if uop == "&" || uop == "&mut" {
-            let _pty = try dx_eval_place_addr(mut ctx, args.index_get(1), RAX)
+            let _pty = dx_eval_place_addr(mut ctx, args.index_get(1), RAX)?
             dx_store_gpr_cached(ctx.module, ctx.enc, ctx.cache, dst, RAX)
             return Ok(dst)
         }
-        let val = try dx_lower_expr(mut ctx, args.index_get(1).index)
+        let val = dx_lower_expr(mut ctx, args.index_get(1).index)?
         let vty = ctx.module.types.index_get(val.type_id)
         if uop == "!" {
             dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, val, RAX)
@@ -544,7 +544,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
                 dx_store_xmm_cached(ctx.module, ctx.enc, ctx.cache, dst, XMM0)
                 return Ok(dst)
             }
-            let zero = try dx_temp_slot(ctx.module, ctx.frame, val.type_id)
+            let zero = dx_temp_slot(ctx.module, ctx.frame, val.type_id)?
             dx_zero_mem_cached(ctx.enc, ctx.cache, RBP, zero.rbp_off, zero.size)
             return dx_emit_binary(ctx.module, ctx.enc, ctx.cache, ctx.frame, ctx.rodata, "-", inst.type_id, zero, val)
         }
@@ -553,14 +553,14 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
     if op == "bin" {
         let bop = args.index_get(0).text
         if bop == "&&" || bop == "||" {
-            let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
-            let lhs = try dx_lower_expr(mut ctx, args.index_get(1).index)
+            let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
+            let lhs = dx_lower_expr(mut ctx, args.index_get(1).index)?
             let short_lbl = x64_new_label(ctx.enc)
             let done_lbl = x64_new_label(ctx.enc)
             dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, lhs, RAX)
             x64_cmp_ri(ctx.enc, RAX, 0, 32)
             x64_jcc(ctx.enc, if bop == "&&" { CC_E } else { CC_NE }, short_lbl)
-            let rhs = try dx_lower_expr(mut ctx, args.index_get(2).index)
+            let rhs = dx_lower_expr(mut ctx, args.index_get(2).index)?
             dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, rhs, RAX)
             dx_store_gpr_cached(ctx.module, ctx.enc, ctx.cache, dst, RAX)
             x64_jmp(ctx.enc, done_lbl)
@@ -570,36 +570,36 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
             dx_bind_label_cached(ctx.enc, ctx.cache, done_lbl)
             return Ok(dst)
         }
-        let lhs = try dx_lower_expr(mut ctx, args.index_get(1).index)
-        let rhs = try dx_lower_expr(mut ctx, args.index_get(2).index)
+        let lhs = dx_lower_expr(mut ctx, args.index_get(1).index)?
+        let rhs = dx_lower_expr(mut ctx, args.index_get(2).index)?
         return dx_emit_binary(ctx.module, ctx.enc, ctx.cache, ctx.frame, ctx.rodata, bop, inst.type_id, lhs, rhs)
     }
     if op == "intop" {
         let iop = args.index_get(0).text
-        let lhs = try dx_lower_expr(mut ctx, args.index_get(1).index)
-        let rhs = try dx_lower_expr(mut ctx, args.index_get(2).index)
+        let lhs = dx_lower_expr(mut ctx, args.index_get(1).index)?
+        let rhs = dx_lower_expr(mut ctx, args.index_get(2).index)?
         return dx_emit_intop(ctx.module, ctx.enc, ctx.cache, ctx.frame, iop, inst.type_id, lhs, rhs)
     }
     if op == "cast" || op == "bitcast" {
-        let src = try dx_lower_expr(mut ctx, args.index_get(1).index)
+        let src = dx_lower_expr(mut ctx, args.index_get(1).index)?
         return dx_emit_cast(ctx.module, ctx.enc, ctx.cache, ctx.frame, ctx.rodata, inst.type_id, src, op == "bitcast")
     }
     if op == "call" {
         let name = args.index_get(0).text
         if starts_with(name, "$scoped_mut.address.") {
-            let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+            let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
             if starts_with(name, "$scoped_mut.address.ref.") {
-                let reference = try dx_lower_expr(mut ctx, args.index_get(1).index)
+                let reference = dx_lower_expr(mut ctx, args.index_get(1).index)?
                 dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, reference, RAX)
             } else {
-                let _pty = try dx_eval_place_addr(mut ctx, args.index_get(1), RAX)
+                let _pty = dx_eval_place_addr(mut ctx, args.index_get(1), RAX)?
             }
             dx_store_gpr_cached(ctx.module, ctx.enc, ctx.cache, dst, RAX)
             return Ok(dst)
         }
         if starts_with(name, "$ffi.slice_ptr.") {
-            let base = try dx_lower_expr(mut ctx, args.index_get(1).index)
-            let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+            let base = dx_lower_expr(mut ctx, args.index_get(1).index)?
+            let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
             dx_cache_invalidate_gpr(ctx.cache)
             x64_load_mem(ctx.enc, RAX, RBP, base.rbp_off, 8, false)
             dx_store_gpr_cached(ctx.module, ctx.enc, ctx.cache, dst, RAX)
@@ -627,7 +627,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
                 let ainst = ctx.module.instructions.index_get(aop.index)
                 let aty = ctx.module.types.index_get(ainst.type_id)
                 if aty.kind == "ref" {
-                    let rslot = try dx_lower_expr(mut ctx, aop.index)
+                    let rslot = dx_lower_expr(mut ctx, aop.index)?
                     dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, rslot, RAX)
                     x64_store_mem(ctx.enc, RAX, RBP, pslot, 8)
                     call_args.push(rslot)
@@ -638,7 +638,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
                             call_args.push(DxSlot { rbp_off: pslot, type_id: ainst.type_id, size: 8 })
                         },
                         Err(_) => {
-                            let vslot = try dx_lower_expr(mut ctx, aop.index)
+                            let vslot = dx_lower_expr(mut ctx, aop.index)?
                             dx_cache_invalidate_gpr(ctx.cache)
                             x64_lea_mem(ctx.enc, RAX, RBP, vslot.rbp_off)
                             x64_store_mem(ctx.enc, RAX, RBP, pslot, 8)
@@ -648,7 +648,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
                 }
                 borrowed_ptr_slot = pslot
             } else {
-                call_args.push(try dx_lower_expr(mut ctx, args.index_get(ai).index))
+                call_args.push(dx_lower_expr(mut ctx, args.index_get(ai).index)?)
             }
             ai += 1
         }
@@ -658,7 +658,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
 
     // ── M4: Function Pointers, Closures, INVOKE, make_dyn & dyn_call ──────────
     if op == "FN_ADDR" || op == "CLOSURE" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
         let target_name = args.index_get(1).text
         let Some(fn_idx) = ctx.fn_by_name.get(target_name) else {
             return Err("unknown callable target `" + target_name + "` in " + op)
@@ -674,7 +674,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         x64_store_mem(ctx.enc, RAX, RBP, dst.rbp_off, 8)
         if op == "CLOSURE" {
             if args.len() > 2 {
-                let env_slot = try dx_lower_expr(mut ctx, args.index_get(2).index)
+                let env_slot = dx_lower_expr(mut ctx, args.index_get(2).index)?
                 dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, env_slot, RAX)
                 x64_store_mem(ctx.enc, RAX, RBP, dst.rbp_off + 8, 8)
             } else {
@@ -685,13 +685,13 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         return Ok(dst)
     }
     if op == "INVOKE" || op == "INVOKE_NOSUSPEND" {
-        let callable = try dx_lower_expr(mut ctx, args.index_get(0).index)
+        let callable = dx_lower_expr(mut ctx, args.index_get(0).index)?
         let cty = ctx.module.types.index_get(callable.type_id)
         let user_args = DomainVec[DxSlot].new()
         defer user_args.drop()
         let mut ai: i64 = 1
         while ai < args.len() {
-            user_args.push(try dx_lower_expr(mut ctx, args.index_get(ai).index))
+            user_args.push(dx_lower_expr(mut ctx, args.index_get(ai).index)?)
             ai += 1
         }
         if cty.kind == "fnptr" {
@@ -700,7 +700,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
             )
         }
         // Closure `{ fn_ptr, env_ptr }`: branch on `env_ptr != 0`
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
         let plain_lbl = x64_new_label(ctx.enc)
         let join_lbl = x64_new_label(ctx.enc)
         dx_cache_invalidate_gpr(ctx.cache)
@@ -716,16 +716,16 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
             env_args.push(user_args.index_get(ui))
             ui += 1
         }
-        let r_env = try dx_emit_abi_call(
+        let r_env = dx_emit_abi_call(
             ctx.module, ctx.enc, ctx.cache, ctx.frame, "", callable.rbp_off, false, inst.type_id, env_args, 0
-        )
+        )?
         dx_copy_into_slot(ctx, dst, r_env)
         x64_jmp(ctx.enc, join_lbl)
 
         dx_bind_label_cached(ctx.enc, ctx.cache, plain_lbl)
-        let r_plain = try dx_emit_abi_call(
+        let r_plain = dx_emit_abi_call(
             ctx.module, ctx.enc, ctx.cache, ctx.frame, "", callable.rbp_off, false, inst.type_id, user_args, 0
-        )
+        )?
         dx_copy_into_slot(ctx, dst, r_plain)
         dx_bind_label_cached(ctx.enc, ctx.cache, join_lbl)
         return Ok(dst)
@@ -737,8 +737,8 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         let Some(vtable_sym) = ctx.vtables_by_pair.get(trait_name + "::" + concrete_name) else {
             return Err("missing vtable for `" + trait_name + "` on `" + concrete_name + "`")
         }
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
-        let val = try dx_lower_expr(mut ctx, args.index_get(2).index)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
+        let val = dx_lower_expr(mut ctx, args.index_get(2).index)?
         let vty = ctx.module.types.index_get(val.type_id)
         if vty.kind == "ref" {
             dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, val, RAX)
@@ -763,14 +763,14 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
     if op == "dyn_call" || op == "dyn_call_nosuspend" {
         // operands: [trait_name, method_idx_word, result_type, receiver_expr, extra_args...]
         let method_idx = builtin.lossy_to[i64](dx_parse_nat(args.index_get(1).text))
-        let recv = try dx_lower_expr(mut ctx, args.index_get(3).index)
+        let recv = dx_lower_expr(mut ctx, args.index_get(3).index)?
         let call_args = DomainVec[DxSlot].new()
         defer call_args.drop()
         // First argument to vtable thunk is `data_ptr` at `[recv.rbp_off + 0]`
         call_args.push(DxSlot { rbp_off: recv.rbp_off, type_id: ctx.i64_type_id, size: 8 })
         let mut ai: i64 = 4
         while ai < args.len() {
-            call_args.push(try dx_lower_expr(mut ctx, args.index_get(ai).index))
+            call_args.push(dx_lower_expr(mut ctx, args.index_get(ai).index)?)
             ai += 1
         }
         let fn_ptr_slot = dx_alloc_slot(ctx.frame, 8, 8)
@@ -784,11 +784,11 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
     }
 
     if op == "struct" || op == "struct_view" || op == "struct_spread" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
         let sty = ctx.module.types.index_get(inst.type_id)
         let mut cursor: i64 = 1
         if op == "struct_spread" {
-            let base = try dx_lower_expr(mut ctx, args.index_get(1).index)
+            let base = dx_lower_expr(mut ctx, args.index_get(1).index)?
             dx_copy_into_slot(ctx, dst, base)
             cursor = 2
         } else {
@@ -799,11 +799,11 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
             let fname = if byte_len(raw_fname) > 0 && byte_at(raw_fname, byte_len(raw_fname) - 1) == 61 {
                 byte_slice(raw_fname, 0, byte_len(raw_fname) - 1)
             } else { raw_fname }
-            let fval = try dx_lower_expr(mut ctx, args.index_get(cursor + 1).index)
+            let fval = dx_lower_expr(mut ctx, args.index_get(cursor + 1).index)?
             let mut fi: i64 = 0
             while fi < sty.fields.len() {
                 if sty.fields.index_get(fi).name == fname {
-                    let foff = try dx_struct_field_offset(ctx.module, inst.type_id, fi)
+                    let foff = dx_struct_field_offset(ctx.module, inst.type_id, fi)?
                     dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, dst.rbp_off + foff, RBP, fval.rbp_off, fval.size)
                     break
                 }
@@ -814,22 +814,22 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         return Ok(dst)
     }
     if op == "field" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
-        let base_slot = try dx_lower_expr(mut ctx, args.index_get(0).index)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
+        let base_slot = dx_lower_expr(mut ctx, args.index_get(0).index)?
         let bty = ctx.module.types.index_get(base_slot.type_id)
         let fidx = builtin.lossy_to[i64](dx_parse_nat(args.index_get(2).text))
         if bty.kind == "ref" {
-            let foff = try dx_struct_field_offset(ctx.module, bty.first, fidx)
+            let foff = dx_struct_field_offset(ctx.module, bty.first, fidx)?
             dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, base_slot, RSI)
             dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, dst.rbp_off, RSI, foff, dst.size)
         } else {
-            let foff = try dx_struct_field_offset(ctx.module, base_slot.type_id, fidx)
+            let foff = dx_struct_field_offset(ctx.module, base_slot.type_id, fidx)?
             dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, dst.rbp_off, RBP, base_slot.rbp_off + foff, dst.size)
         }
         return Ok(dst)
     }
     if op == "enum" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
         dx_zero_mem_cached(ctx.enc, ctx.cache, RBP, dst.rbp_off, dst.size)
         let ety = ctx.module.types.index_get(inst.type_id)
         let tag_sz = dx_enum_tag_bytes(ety)
@@ -840,7 +840,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         let mut pay_off = tag_sz
         let mut ai: i64 = 3
         while ai < args.len() {
-            let pval = try dx_lower_expr(mut ctx, args.index_get(ai).index)
+            let pval = dx_lower_expr(mut ctx, args.index_get(ai).index)?
             dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, dst.rbp_off + pay_off, RBP, pval.rbp_off, pval.size)
             pay_off += dx_align_up(dx_max(8, pval.size), 8)
             ai += 1
@@ -849,18 +849,18 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
     }
     if op == "wrap" {
         let wtag = args.index_get(0).text
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
         dx_zero_mem_cached(ctx.enc, ctx.cache, RBP, dst.rbp_off, dst.size)
         if wtag == "none" { return Ok(dst) }
         let wty = ctx.module.types.index_get(inst.type_id)
         if wtag == "some" {
             if args.len() > 2 {
-                let pval = try dx_lower_expr(mut ctx, args.index_get(2).index)
+                let pval = dx_lower_expr(mut ctx, args.index_get(2).index)?
                 if dx_opt_uses_niche(ctx.module, wty.first) {
                     dx_copy_into_slot(ctx, dst, pval)
                     return Ok(dst)
                 }
-                let pay_off = try dx_opt_payload_offset(ctx.module, inst.type_id)
+                let pay_off = dx_opt_payload_offset(ctx.module, inst.type_id)?
                 dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, dst.rbp_off + pay_off, RBP, pval.rbp_off, pval.size)
             }
             dx_cache_invalidate_gpr(ctx.cache)
@@ -868,32 +868,32 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
             x64_store_mem(ctx.enc, RAX, RBP, dst.rbp_off, 1)
             return Ok(dst)
         }
-        let (ok_off, err_off) = try dx_res_offsets(ctx.module, inst.type_id)
+        let (ok_off, err_off) = dx_res_offsets(ctx.module, inst.type_id)?
         if wtag == "ok" {
             dx_cache_invalidate_gpr(ctx.cache)
             x64_mov_ri64(ctx.enc, RAX, 1)
             x64_store_mem(ctx.enc, RAX, RBP, dst.rbp_off, 1)
             if args.len() > 2 {
-                let pval = try dx_lower_expr(mut ctx, args.index_get(2).index)
+                let pval = dx_lower_expr(mut ctx, args.index_get(2).index)?
                 dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, dst.rbp_off + ok_off, RBP, pval.rbp_off, pval.size)
             }
             return Ok(dst)
         }
         if wtag == "err" {
             if args.len() > 2 {
-                let pval = try dx_lower_expr(mut ctx, args.index_get(2).index)
+                let pval = dx_lower_expr(mut ctx, args.index_get(2).index)?
                 dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, dst.rbp_off + err_off, RBP, pval.rbp_off, pval.size)
             }
             if args.len() > 3 {
-                let _hook = try dx_lower_expr(mut ctx, args.index_get(3).index)
+                let _hook = dx_lower_expr(mut ctx, args.index_get(3).index)?
             }
             return Ok(dst)
         }
         return Err("unknown wrap kind: " + wtag)
     }
     if op == "try" || op == "catch" || op == "orelse" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
-        let lhs = try dx_lower_expr(mut ctx, args.index_get(0).index)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
+        let lhs = dx_lower_expr(mut ctx, args.index_get(0).index)?
         let lty = ctx.module.types.index_get(lhs.type_id)
         let ok_lbl = x64_new_label(ctx.enc)
         let done_lbl = x64_new_label(ctx.enc)
@@ -909,37 +909,37 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
             }
             x64_cmp_ri(ctx.enc, RAX, 0, 64)
             x64_jcc(ctx.enc, CC_NE, ok_lbl)
-            let fb = try dx_lower_branch_target(mut ctx, args.index_get(1), inst.type_id)
+            let fb = dx_lower_branch_target(mut ctx, args.index_get(1), inst.type_id)?
             dx_copy_into_slot(ctx, dst, fb)
             x64_jmp(ctx.enc, done_lbl)
             dx_bind_label_cached(ctx.enc, ctx.cache, ok_lbl)
-            let pay_off = try dx_opt_payload_offset(ctx.module, lhs.type_id)
+            let pay_off = dx_opt_payload_offset(ctx.module, lhs.type_id)?
             dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, dst.rbp_off, RBP, lhs.rbp_off + pay_off, dst.size)
             dx_bind_label_cached(ctx.enc, ctx.cache, done_lbl)
             return Ok(dst)
         }
 
-        let (ok_off, err_off) = try dx_res_offsets(ctx.module, lhs.type_id)
+        let (ok_off, err_off) = dx_res_offsets(ctx.module, lhs.type_id)?
         x64_load_mem(ctx.enc, RAX, RBP, lhs.rbp_off, 1, false)
         x64_cmp_ri(ctx.enc, RAX, 0, 32)
         x64_jcc(ctx.enc, CC_NE, ok_lbl)
 
         if op == "try" {
             if args.len() > 1 {
-                let _hook = try dx_lower_expr(mut ctx, args.index_get(1).index)
+                let _hook = dx_lower_expr(mut ctx, args.index_get(1).index)?
             }
-            let ret_lay = try dx_type_layout(ctx.module, ctx.frame.ret_type_id)
-            let (_, fn_err_off) = try dx_res_offsets(ctx.module, ctx.frame.ret_type_id)
-            let err_lay = try dx_type_layout(ctx.module, lty.second)
+            let ret_lay = dx_type_layout(ctx.module, ctx.frame.ret_type_id)?
+            let (_, fn_err_off) = dx_res_offsets(ctx.module, ctx.frame.ret_type_id)?
+            let err_lay = dx_type_layout(ctx.module, lty.second)?
             dx_zero_mem_cached(ctx.enc, ctx.cache, RBP, ctx.frame.ret_val_slot, ret_lay.size)
             dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, ctx.frame.ret_val_slot + fn_err_off, RBP, lhs.rbp_off + err_off, err_lay.size)
-            try dx_emit_cleanups(mut ctx, inst.cleanups)
+            dx_emit_cleanups(mut ctx, inst.cleanups)?
             x64_jmp(ctx.enc, ctx.frame.epilogue_label)
         } else {
             let bind_op = args.index_get(2)
-            let binfo = try dx_bind_local(ctx.module, mut ctx.frame, bind_op.text, bind_op.index, false)
+            let binfo = dx_bind_local(ctx.module, mut ctx.frame, bind_op.text, bind_op.index, false)?
             dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, binfo.rbp_offset, RBP, lhs.rbp_off + err_off, binfo.size)
-            let fb = try dx_lower_branch_target(mut ctx, args.index_get(3), inst.type_id)
+            let fb = dx_lower_branch_target(mut ctx, args.index_get(3), inst.type_id)?
             dx_copy_into_slot(ctx, dst, fb)
             x64_jmp(ctx.enc, done_lbl)
         }
@@ -950,18 +950,18 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         return Ok(dst)
     }
     if op == "ifexpr" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
-        let cond = try dx_lower_expr(mut ctx, args.index_get(1).index)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
+        let cond = dx_lower_expr(mut ctx, args.index_get(1).index)?
         let else_lbl = x64_new_label(ctx.enc)
         let done_lbl = x64_new_label(ctx.enc)
         dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, cond, RAX)
         x64_cmp_ri(ctx.enc, RAX, 0, 32)
         x64_jcc(ctx.enc, CC_E, else_lbl)
-        let yes = try dx_lower_branch_target(mut ctx, args.index_get(2), inst.type_id)
+        let yes = dx_lower_branch_target(mut ctx, args.index_get(2), inst.type_id)?
         dx_copy_into_slot(ctx, dst, yes)
         x64_jmp(ctx.enc, done_lbl)
         dx_bind_label_cached(ctx.enc, ctx.cache, else_lbl)
-        let no = try dx_lower_branch_target(mut ctx, args.index_get(3), inst.type_id)
+        let no = dx_lower_branch_target(mut ctx, args.index_get(3), inst.type_id)?
         dx_copy_into_slot(ctx, dst, no)
         dx_bind_label_cached(ctx.enc, ctx.cache, done_lbl)
         return Ok(dst)
@@ -971,17 +971,17 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
     }
     if op == "new" || op == "NEW" || op == "new_in" || op == "NEW_IN" {
         let explicit = op == "new_in" || op == "NEW_IN"
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
         let mgr_off = dx_alloc_slot(ctx.frame, 8, 8)
         if explicit {
-            let mgr_slot = try dx_lower_expr(mut ctx, args.index_get(0).index)
+            let mgr_slot = dx_lower_expr(mut ctx, args.index_get(0).index)?
             x64_load_mem(ctx.enc, RAX, RBP, mgr_slot.rbp_off, 8, false)
             x64_store_mem(ctx.enc, RAX, RBP, mgr_off, 8)
             dx_cache_invalidate_gpr(ctx.cache)
         } else {
             dx_zero_mem_cached(ctx.enc, ctx.cache, RBP, mgr_off, 8)
         }
-        let val = try dx_lower_expr(mut ctx, args.index_get(if explicit { 1 } else { 0 }).index)
+        let val = dx_lower_expr(mut ctx, args.index_get(if explicit { 1 } else { 0 }).index)?
         dx_cache_invalidate_all(ctx.cache)
         dx_require_extern(ctx.frame, "keel_arena_alloc")
         x64_load_mem(ctx.enc, dx_abi_arg_gpr(ctx.frame.abi, 0), RBP, mgr_off, 8, false)
@@ -998,7 +998,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         while i + 1 < args.len() {
             let pnode = ctx.module.instructions.index_get(args.index_get(i).index)
             if pnode.opcode == "mem" {
-                let mgr = try dx_lower_expr(mut ctx, pnode.operands.index_get(0).index)
+                let mgr = dx_lower_expr(mut ctx, pnode.operands.index_get(0).index)?
                 dx_cache_invalidate_all(ctx.cache)
                 dx_require_extern(ctx.frame, "keel_mem_scope_push")
                 x64_load_mem(ctx.enc, dx_abi_arg_gpr(ctx.frame.abi, 0), RBP, mgr.rbp_off, 8, false)
@@ -1010,7 +1010,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         return dx_lower_block(mut ctx, body_op.index, inst.type_id)
     }
     if op == "CTX_ID" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
         let cid = args.index_get(0).integer_bits ?? dx_parse_nat(args.index_get(0).text)
         dx_cache_invalidate_gpr(ctx.cache)
         x64_mov_ri64(ctx.enc, RAX, cid)
@@ -1018,12 +1018,12 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         return Ok(dst)
     }
     if op == "ASSERT" {
-        let cond = try dx_lower_expr(mut ctx, args.index_get(0).index)
+        let cond = dx_lower_expr(mut ctx, args.index_get(0).index)?
         let pass_lbl = x64_new_label(ctx.enc)
         dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, cond, RAX)
         x64_cmp_ri(ctx.enc, RAX, 0, 32)
         x64_jcc(ctx.enc, CC_NE, pass_lbl)
-        let msg = try dx_lower_expr(mut ctx, args.index_get(1).index)
+        let msg = dx_lower_expr(mut ctx, args.index_get(1).index)?
         dx_emit_string_to_cstr(ctx.enc, ctx.cache, ctx.frame, msg, dx_abi_arg_gpr(ctx.frame.abi, 1))
         dx_require_extern(ctx.frame, "keel_trap_with_kind")
         x64_mov_ri64(ctx.enc, dx_abi_arg_gpr(ctx.frame.abi, 0), 8)
@@ -1033,12 +1033,12 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         return Ok(dx_void_slot(ctx.void_type_id))
     }
     if op == "ARRAY_LIT" || op == "ARRAY_REPEAT" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
         let aty = ctx.module.types.index_get(inst.type_id)
         let count = builtin.lossy_to[i64](aty.array_length ?? 0)
-        let elay = try dx_type_layout(ctx.module, aty.array_element)
+        let elay = dx_type_layout(ctx.module, aty.array_element)?
         if op == "ARRAY_REPEAT" {
-            let elem = try dx_lower_expr(mut ctx, args.index_get(1).index)
+            let elem = dx_lower_expr(mut ctx, args.index_get(1).index)?
             let mut i: i64 = 0
             while i < count {
                 dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, dst.rbp_off + i * elay.size, RBP, elem.rbp_off, elay.size)
@@ -1047,7 +1047,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         } else {
             let mut i: i64 = 0
             while i < count && i + 1 < args.len() {
-                let elem = try dx_lower_expr(mut ctx, args.index_get(i + 1).index)
+                let elem = dx_lower_expr(mut ctx, args.index_get(i + 1).index)?
                 dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, dst.rbp_off + i * elay.size, RBP, elem.rbp_off, elay.size)
                 i += 1
             }
@@ -1055,32 +1055,32 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         return Ok(dst)
     }
     if op == "ARRAY_GET" || op == "ARRAY_WITH" {
-        let arr_slot = try dx_lower_expr(mut ctx, args.index_get(0).index)
-        let idx_slot = try dx_lower_expr(mut ctx, args.index_get(1).index)
+        let arr_slot = dx_lower_expr(mut ctx, args.index_get(0).index)?
+        let idx_slot = dx_lower_expr(mut ctx, args.index_get(1).index)?
         let aty = ctx.module.types.index_get(arr_slot.type_id)
         let count = builtin.lossy_to[i64](aty.array_length ?? 0)
-        let elay = try dx_type_layout(ctx.module, aty.array_element)
+        let elay = dx_type_layout(ctx.module, aty.array_element)?
         dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, idx_slot, RAX)
         dx_cache_invalidate_gpr(ctx.cache)
         x64_mov_ri64(ctx.enc, RCX, builtin.bitcast[u64](count))
         x64_alu_rr(ctx.enc, ALU_CMP, RAX, RCX, 64)
-        try dx_emit_trap_if_cc(ctx.enc, ctx.cache, ctx.frame, ctx.rodata, CC_AE, 2, "fixed array index is out of bounds")
+        dx_emit_trap_if_cc(ctx.enc, ctx.cache, ctx.frame, ctx.rodata, CC_AE, 2, "fixed array index is out of bounds")?
         if elay.size > 1 {
             x64_mov_ri64(ctx.enc, RCX, builtin.bitcast[u64](elay.size))
             x64_alu_rr(ctx.enc, ALU_IMUL, RAX, RCX, 64)
         }
         if op == "ARRAY_GET" {
-            let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+            let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
             x64_lea_mem(ctx.enc, RSI, RBP, arr_slot.rbp_off)
             x64_alu_rr(ctx.enc, ALU_ADD, RSI, RAX, 64)
             dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, dst.rbp_off, RSI, 0, dst.size)
             return Ok(dst)
         }
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
         dx_copy_into_slot(ctx, dst, arr_slot)
         let off_save = dx_alloc_slot(ctx.frame, 8, 8)
         x64_store_mem(ctx.enc, RAX, RBP, off_save, 8)
-        let val = try dx_lower_expr(mut ctx, args.index_get(2).index)
+        let val = dx_lower_expr(mut ctx, args.index_get(2).index)?
         dx_cache_invalidate_gpr(ctx.cache)
         x64_load_mem(ctx.enc, RAX, RBP, off_save, 8, false)
         x64_lea_mem(ctx.enc, RDI, RBP, dst.rbp_off)
@@ -1089,9 +1089,9 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         return Ok(dst)
     }
     if op == "SLICE_LITERAL" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
         let sty = ctx.module.types.index_get(inst.type_id)
-        let elay = try dx_type_layout(ctx.module, sty.first)
+        let elay = dx_type_layout(ctx.module, sty.first)?
         let count = args.len() - 1
         if count <= 0 {
             dx_zero_mem_cached(ctx.enc, ctx.cache, RBP, dst.rbp_off, 16)
@@ -1100,7 +1100,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         let backing = dx_alloc_slot(ctx.frame, dx_max(8, count * elay.size), dx_max(8, elay.align))
         let mut i: i64 = 0
         while i < count {
-            let elem = try dx_lower_expr(mut ctx, args.index_get(i + 1).index)
+            let elem = dx_lower_expr(mut ctx, args.index_get(i + 1).index)?
             dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, backing + i * elay.size, RBP, elem.rbp_off, elay.size)
             i += 1
         }
@@ -1113,8 +1113,8 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         return Ok(dst)
     }
     if op == "SLICE_LEN" || op == "slice_len" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
-        let base = try dx_lower_expr(mut ctx, args.index_get(0).index)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
+        let base = dx_lower_expr(mut ctx, args.index_get(0).index)?
         let bty = ctx.module.types.index_get(base.type_id)
         dx_cache_invalidate_gpr(ctx.cache)
         if bty.kind == "String" {
@@ -1135,9 +1135,9 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         return Ok(dst)
     }
     if op == "SLICE_BYTE" || op == "slice_byte" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
-        let base = try dx_lower_expr(mut ctx, args.index_get(0).index)
-        let idx = try dx_lower_expr(mut ctx, args.index_get(1).index)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
+        let base = dx_lower_expr(mut ctx, args.index_get(0).index)?
+        let idx = dx_lower_expr(mut ctx, args.index_get(1).index)?
         let bty = ctx.module.types.index_get(base.type_id)
         dx_cache_invalidate_gpr(ctx.cache)
         if bty.kind == "String" {
@@ -1153,7 +1153,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
             x64_bind_label(ctx.enc, chk_lbl)
             x64_load_mem(ctx.enc, RAX, RBP, idx.rbp_off, 8, false)
             x64_alu_rr(ctx.enc, ALU_CMP, RAX, RCX, 64)
-            try dx_emit_trap_if_cc(ctx.enc, ctx.cache, ctx.frame, ctx.rodata, CC_AE, 2, "slice index out of bounds")
+            dx_emit_trap_if_cc(ctx.enc, ctx.cache, ctx.frame, ctx.rodata, CC_AE, 2, "slice index out of bounds")?
             dx_cache_invalidate_all(ctx.cache)
             x64_lea_mem(ctx.enc, dx_abi_arg_gpr(ctx.frame.abi, 0), RBP, base.rbp_off)
             x64_call_symbol(ctx.enc, "keel_str_value_address")
@@ -1163,11 +1163,11 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
             dx_store_gpr_cached(ctx.module, ctx.enc, ctx.cache, dst, RAX)
             return Ok(dst)
         }
-        let elay = try dx_type_layout(ctx.module, inst.type_id)
+        let elay = dx_type_layout(ctx.module, inst.type_id)?
         x64_load_mem(ctx.enc, RAX, RBP, idx.rbp_off, 8, false)
         x64_load_mem(ctx.enc, RCX, RBP, base.rbp_off + 8, 8, false)
         x64_alu_rr(ctx.enc, ALU_CMP, RAX, RCX, 64)
-        try dx_emit_trap_if_cc(ctx.enc, ctx.cache, ctx.frame, ctx.rodata, CC_AE, 2, "slice index out of bounds")
+        dx_emit_trap_if_cc(ctx.enc, ctx.cache, ctx.frame, ctx.rodata, CC_AE, 2, "slice index out of bounds")?
         if elay.size > 1 {
             x64_mov_ri64(ctx.enc, RCX, builtin.bitcast[u64](elay.size))
             x64_alu_rr(ctx.enc, ALU_IMUL, RAX, RCX, 64)
@@ -1178,9 +1178,9 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         return Ok(dst)
     }
     if op == "PTR_LOAD" || op == "PTR_LOAD_VERIFIED" || op == "PTR_LOAD_VERIFIED_INVARIANT" {
-        let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
-        let addr_slot = try dx_lower_expr(mut ctx, args.index_get(1).index)
-        let idx_slot = try dx_lower_expr(mut ctx, args.index_get(2).index)
+        let dst = dx_temp_slot(ctx.module, ctx.frame, inst.type_id)?
+        let addr_slot = dx_lower_expr(mut ctx, args.index_get(1).index)?
+        let idx_slot = dx_lower_expr(mut ctx, args.index_get(2).index)?
         dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, addr_slot, RSI)
         dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, idx_slot, RAX)
         dx_cache_invalidate_gpr(ctx.cache)
@@ -1193,10 +1193,10 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         return Ok(dst)
     }
     if op == "PTR_STORE" || op == "PTR_STORE_VERIFIED" {
-        let ty_lay = try dx_type_layout(ctx.module, args.index_get(0).index)
-        let addr_slot = try dx_lower_expr(mut ctx, args.index_get(1).index)
-        let idx_slot = try dx_lower_expr(mut ctx, args.index_get(2).index)
-        let val_slot = try dx_lower_expr(mut ctx, args.index_get(3).index)
+        let ty_lay = dx_type_layout(ctx.module, args.index_get(0).index)?
+        let addr_slot = dx_lower_expr(mut ctx, args.index_get(1).index)?
+        let idx_slot = dx_lower_expr(mut ctx, args.index_get(2).index)?
+        let val_slot = dx_lower_expr(mut ctx, args.index_get(3).index)?
         dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, addr_slot, RDI)
         dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, idx_slot, RAX)
         dx_cache_invalidate_all(ctx.cache)
@@ -1219,10 +1219,10 @@ fn dx_lower_stmt(mut ctx: DxLowerCtx, stmt_id: i64) -> Result[void, String] {
     let args = inst.operands
 
     if op == "LET" || op == "let" {
-        let val = try dx_lower_expr(mut ctx, args.index_get(1).index)
+        let val = dx_lower_expr(mut ctx, args.index_get(1).index)?
         let bind_op = args.index_get(2)
         if bind_op.text != "_" {
-            let binfo = try dx_bind_local(ctx.module, mut ctx.frame, bind_op.text, bind_op.index, false)
+            let binfo = dx_bind_local(ctx.module, mut ctx.frame, bind_op.text, bind_op.index, false)?
             let bslot = DxSlot { rbp_off: binfo.rbp_offset, type_id: binfo.type_id, size: binfo.size }
             if dx_is_scalar_reg_type(ctx.module, binfo.type_id) {
                 let tk = ctx.module.types.index_get(binfo.type_id).kind
@@ -1241,10 +1241,10 @@ fn dx_lower_stmt(mut ctx: DxLowerCtx, stmt_id: i64) -> Result[void, String] {
     }
     if op == "SET" || op == "set" {
         let addr_save = dx_alloc_slot(ctx.frame, 8, 8)
-        let pty_id = try dx_eval_place_addr(mut ctx, args.index_get(0), RAX)
+        let pty_id = dx_eval_place_addr(mut ctx, args.index_get(0), RAX)?
         x64_store_mem(ctx.enc, RAX, RBP, addr_save, 8)
-        let rhs = try dx_lower_expr(mut ctx, args.index_get(1).index)
-        let play = try dx_type_layout(ctx.module, pty_id)
+        let rhs = dx_lower_expr(mut ctx, args.index_get(1).index)?
+        let play = dx_type_layout(ctx.module, pty_id)?
         x64_load_mem(ctx.enc, RDI, RBP, addr_save, 8, false)
         dx_copy_mem_cached(ctx.enc, ctx.cache, RDI, 0, RBP, rhs.rbp_off, play.size)
         return Ok(void)
@@ -1253,31 +1253,31 @@ fn dx_lower_stmt(mut ctx: DxLowerCtx, stmt_id: i64) -> Result[void, String] {
         let uop_raw = args.index_get(0).text
         let bop = byte_slice(uop_raw, 0, byte_len(uop_raw) - 1)
         let addr_save = dx_alloc_slot(ctx.frame, 8, 8)
-        let pty_id = try dx_eval_place_addr(mut ctx, args.index_get(1), RAX)
+        let pty_id = dx_eval_place_addr(mut ctx, args.index_get(1), RAX)?
         x64_store_mem(ctx.enc, RAX, RBP, addr_save, 8)
-        let lhs_tmp = try dx_temp_slot(ctx.module, ctx.frame, pty_id)
+        let lhs_tmp = dx_temp_slot(ctx.module, ctx.frame, pty_id)?
         x64_load_mem(ctx.enc, RSI, RBP, addr_save, 8, false)
         dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, lhs_tmp.rbp_off, RSI, 0, lhs_tmp.size)
-        let rhs = try dx_lower_expr(mut ctx, args.index_get(2).index)
-        let res = try dx_emit_binary(ctx.module, ctx.enc, ctx.cache, ctx.frame, ctx.rodata, bop, pty_id, lhs_tmp, rhs)
+        let rhs = dx_lower_expr(mut ctx, args.index_get(2).index)?
+        let res = dx_emit_binary(ctx.module, ctx.enc, ctx.cache, ctx.frame, ctx.rodata, bop, pty_id, lhs_tmp, rhs)?
         x64_load_mem(ctx.enc, RDI, RBP, addr_save, 8, false)
         dx_copy_mem_cached(ctx.enc, ctx.cache, RDI, 0, RBP, res.rbp_off, res.size)
         return Ok(void)
     }
     if op == "ARRAY_SET" {
         let addr_save = dx_alloc_slot(ctx.frame, 8, 8)
-        let arr_ty_id = try dx_eval_place_addr(mut ctx, args.index_get(0), RAX)
+        let arr_ty_id = dx_eval_place_addr(mut ctx, args.index_get(0), RAX)?
         x64_store_mem(ctx.enc, RAX, RBP, addr_save, 8)
-        let idx_slot = try dx_lower_expr(mut ctx, args.index_get(1).index)
-        let val_slot = try dx_lower_expr(mut ctx, args.index_get(2).index)
+        let idx_slot = dx_lower_expr(mut ctx, args.index_get(1).index)?
+        let val_slot = dx_lower_expr(mut ctx, args.index_get(2).index)?
         let aty = ctx.module.types.index_get(arr_ty_id)
         let count = builtin.lossy_to[i64](aty.array_length ?? 0)
-        let elay = try dx_type_layout(ctx.module, aty.array_element)
+        let elay = dx_type_layout(ctx.module, aty.array_element)?
         dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, idx_slot, RAX)
         dx_cache_invalidate_gpr(ctx.cache)
         x64_mov_ri64(ctx.enc, RCX, builtin.bitcast[u64](count))
         x64_alu_rr(ctx.enc, ALU_CMP, RAX, RCX, 64)
-        try dx_emit_trap_if_cc(ctx.enc, ctx.cache, ctx.frame, ctx.rodata, CC_AE, 2, "fixed array index is out of bounds")
+        dx_emit_trap_if_cc(ctx.enc, ctx.cache, ctx.frame, ctx.rodata, CC_AE, 2, "fixed array index is out of bounds")?
         if elay.size > 1 {
             x64_mov_ri64(ctx.enc, RCX, builtin.bitcast[u64](elay.size))
             x64_alu_rr(ctx.enc, ALU_IMUL, RAX, RCX, 64)
@@ -1288,21 +1288,21 @@ fn dx_lower_stmt(mut ctx: DxLowerCtx, stmt_id: i64) -> Result[void, String] {
         return Ok(void)
     }
     if op == "EXPR" || op == "expr" {
-        let _discard = try dx_lower_expr(mut ctx, args.index_get(0).index)
+        let _discard = dx_lower_expr(mut ctx, args.index_get(0).index)?
         return Ok(void)
     }
     if op == "MUST_TAIL_CALL" || op == "must_tail_call" {
-        let val = try dx_lower_expr(mut ctx, args.index_get(0).index)
+        let val = dx_lower_expr(mut ctx, args.index_get(0).index)?
         if val.size > 0 {
             dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, ctx.frame.ret_val_slot, RBP, val.rbp_off, val.size)
         }
-        try dx_emit_cleanups(mut ctx, inst.cleanups)
+        dx_emit_cleanups(mut ctx, inst.cleanups)?
         x64_jmp(ctx.enc, ctx.frame.epilogue_label)
         return Ok(void)
     }
     if op == "RET" || op == "ret" {
         if args.len() > 0 {
-            let val = try dx_lower_expr(mut ctx, args.index_get(0).index)
+            let val = dx_lower_expr(mut ctx, args.index_get(0).index)?
             if val.size > 0 {
                 let rslot = DxSlot { rbp_off: ctx.frame.ret_val_slot, type_id: ctx.frame.ret_type_id, size: val.size }
                 if dx_is_scalar_reg_type(ctx.module, ctx.frame.ret_type_id) {
@@ -1319,30 +1319,30 @@ fn dx_lower_stmt(mut ctx: DxLowerCtx, stmt_id: i64) -> Result[void, String] {
                 }
             }
         }
-        try dx_emit_cleanups(mut ctx, inst.cleanups)
+        dx_emit_cleanups(mut ctx, inst.cleanups)?
         x64_jmp(ctx.enc, ctx.frame.epilogue_label)
         return Ok(void)
     }
     if op == "BREAK" || op == "break" || op == "CONTINUE" || op == "continue" {
         if ctx.frame.loops.is_empty() { return Err("loop exit outside loop in direct_x86_64") }
         let lctx = ctx.frame.loops.index_get(ctx.frame.loops.len() - 1)
-        try dx_emit_cleanups(mut ctx, inst.cleanups)
+        dx_emit_cleanups(mut ctx, inst.cleanups)?
         let target = if op == "BREAK" || op == "break" { lctx.break_label } else { lctx.continue_label }
         x64_jmp(ctx.enc, target)
         return Ok(void)
     }
     if op == "IF" || op == "if" {
-        let cond = try dx_lower_expr(mut ctx, args.index_get(0).index)
+        let cond = dx_lower_expr(mut ctx, args.index_get(0).index)?
         let else_lbl = x64_new_label(ctx.enc)
         let end_lbl = x64_new_label(ctx.enc)
         dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, cond, RAX)
         x64_cmp_ri(ctx.enc, RAX, 0, 32)
         x64_jcc(ctx.enc, CC_E, if args.len() > 2 { else_lbl } else { end_lbl })
-        let _then = try dx_lower_block(mut ctx, args.index_get(1).index, ctx.void_type_id)
+        let _then = dx_lower_block(mut ctx, args.index_get(1).index, ctx.void_type_id)?
         if args.len() > 2 {
             x64_jmp(ctx.enc, end_lbl)
             dx_bind_label_cached(ctx.enc, ctx.cache, else_lbl)
-            let _else = try dx_lower_block(mut ctx, args.index_get(2).index, ctx.void_type_id)
+            let _else = dx_lower_block(mut ctx, args.index_get(2).index, ctx.void_type_id)?
         }
         dx_bind_label_cached(ctx.enc, ctx.cache, end_lbl)
         return Ok(void)
@@ -1351,23 +1351,23 @@ fn dx_lower_stmt(mut ctx: DxLowerCtx, stmt_id: i64) -> Result[void, String] {
         let head_lbl = x64_new_label(ctx.enc)
         let exit_lbl = x64_new_label(ctx.enc)
         dx_bind_label_cached(ctx.enc, ctx.cache, head_lbl)
-        let cond = try dx_lower_expr(mut ctx, args.index_get(0).index)
+        let cond = dx_lower_expr(mut ctx, args.index_get(0).index)?
         dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, cond, RAX)
         x64_cmp_ri(ctx.enc, RAX, 0, 32)
         x64_jcc(ctx.enc, CC_E, exit_lbl)
         ctx.frame.loops.push(DxLoopCtx { continue_label: head_lbl, break_label: exit_lbl })
-        let _body = try dx_lower_block(mut ctx, args.index_get(1).index, ctx.void_type_id)
+        let _body = dx_lower_block(mut ctx, args.index_get(1).index, ctx.void_type_id)?
         let _popped = ctx.frame.loops.pop()
         x64_jmp(ctx.enc, head_lbl)
         dx_bind_label_cached(ctx.enc, ctx.cache, exit_lbl)
         return Ok(void)
     }
     if op == "FOR" || op == "for" {
-        let start_val = try dx_lower_expr(mut ctx, args.index_get(0).index)
-        let end_val = try dx_lower_expr(mut ctx, args.index_get(1).index)
+        let start_val = dx_lower_expr(mut ctx, args.index_get(0).index)?
+        let end_val = dx_lower_expr(mut ctx, args.index_get(1).index)?
         let inclusive = args.index_get(2).text == "1"
         let bind_op = args.index_get(3)
-        let iter_info = try dx_bind_local(ctx.module, mut ctx.frame, bind_op.text, ctx.i64_type_id, false)
+        let iter_info = dx_bind_local(ctx.module, mut ctx.frame, bind_op.text, ctx.i64_type_id, false)?
         let end_slot = dx_alloc_slot(ctx.frame, 8, 8)
         let cur_slot = dx_alloc_slot(ctx.frame, 8, 8)
         dx_copy_mem_cached(ctx.enc, ctx.cache, RBP, cur_slot, RBP, start_val.rbp_off, 8)
@@ -1387,7 +1387,7 @@ fn dx_lower_stmt(mut ctx: DxLowerCtx, stmt_id: i64) -> Result[void, String] {
             dx_cache_record_gpr(ctx.cache, iter_info.rbp_offset, 8, true)
         }
         ctx.frame.loops.push(DxLoopCtx { continue_label: step_lbl, break_label: exit_lbl })
-        let _body = try dx_lower_block(mut ctx, args.index_get(4).index, ctx.void_type_id)
+        let _body = dx_lower_block(mut ctx, args.index_get(4).index, ctx.void_type_id)?
         let _popped = ctx.frame.loops.pop()
 
         dx_bind_label_cached(ctx.enc, ctx.cache, step_lbl)
@@ -1409,25 +1409,25 @@ fn dx_lower_stmt(mut ctx: DxLowerCtx, stmt_id: i64) -> Result[void, String] {
     if op == "WITH_MEM" || op == "WITH_CTX" {
         let pnode = ctx.module.instructions.index_get(args.index_get(0).index)
         if pnode.opcode == "mem" {
-            let mgr = try dx_lower_expr(mut ctx, pnode.operands.index_get(0).index)
+            let mgr = dx_lower_expr(mut ctx, pnode.operands.index_get(0).index)?
             dx_cache_invalidate_all(ctx.cache)
             dx_require_extern(ctx.frame, "keel_mem_scope_push")
             x64_load_mem(ctx.enc, dx_abi_arg_gpr(ctx.frame.abi, 0), RBP, mgr.rbp_off, 8, false)
             x64_call_symbol(ctx.enc, "keel_mem_scope_push")
         }
-        let _body = try dx_lower_block(mut ctx, args.index_get(1).index, ctx.void_type_id)
+        let _body = dx_lower_block(mut ctx, args.index_get(1).index, ctx.void_type_id)?
         return Ok(void)
     }
     if op == "block" {
-        let _body = try dx_lower_block(mut ctx, args.index_get(0).index, ctx.void_type_id)
+        let _body = dx_lower_block(mut ctx, args.index_get(0).index, ctx.void_type_id)?
         return Ok(void)
     }
     if op == "MATCH" {
-        let _m = try dx_lower_match_common(mut ctx, inst, args.index_get(0).index, 1, ctx.void_type_id)
+        let _m = dx_lower_match_common(mut ctx, inst, args.index_get(0).index, 1, ctx.void_type_id)?
         return Ok(void)
     }
     if op == "match" {
-        let _m = try dx_lower_match_common(mut ctx, inst, args.index_get(1).index, 2, ctx.void_type_id)
+        let _m = dx_lower_match_common(mut ctx, inst, args.index_get(1).index, 2, ctx.void_type_id)?
         return Ok(void)
     }
     return Err("unsupported KIR statement in direct_x86_64: " + op)
@@ -1437,22 +1437,22 @@ fn dx_lower_block(mut ctx: DxLowerCtx, block_id: i64, expected_type_id: i64) -> 
     let blk = ctx.module.blocks.index_get(block_id)
     let mut i: i64 = 0
     while i < blk.instructions.len() {
-        try dx_lower_stmt(mut ctx, blk.instructions.index_get(i))
+        dx_lower_stmt(mut ctx, blk.instructions.index_get(i))?
         i += 1
     }
     let tail_val = if blk.tail >= 0 {
-        try dx_lower_expr(mut ctx, blk.tail)
+        dx_lower_expr(mut ctx, blk.tail)?
     } else {
         dx_void_slot(ctx.void_type_id)
     }
     let saved = if tail_val.size > 0 && !blk.cleanups.is_empty() {
-        let tmp = try dx_temp_slot(ctx.module, ctx.frame, expected_type_id)
+        let tmp = dx_temp_slot(ctx.module, ctx.frame, expected_type_id)?
         dx_copy_into_slot(ctx, tmp, tail_val)
         tmp
     } else {
         tail_val
     }
-    try dx_emit_cleanups(mut ctx, blk.cleanups)
+    dx_emit_cleanups(mut ctx, blk.cleanups)?
     return Ok(saved)
 }
 
@@ -1475,7 +1475,7 @@ fn dx_emit_epilogue_params(module: LkpModule, enc: X64Encoder, cache: DxRaxCache
         }
     }
 
-    let ret_abi = try dx_abi_classify_ret(frame.abi, module, frame.ret_type_id)
+    let ret_abi = dx_abi_classify_ret(frame.abi, module, frame.ret_type_id)?
     if ret_abi.pass_mode == DX_PASS_SRET {
         x64_load_mem(enc, RDI, RBP, frame.ret_sret_slot, 8, false)
         dx_copy_mem_cached(enc, cache, RDI, 0, RBP, frame.ret_val_slot, ret_abi.size)
@@ -1593,8 +1593,8 @@ fn dx_emit_vtable_thunk(
         externs: externs,
     }
 
-    let ret_lay = try dx_type_layout(module, target_fn.signature.result)
-    let ret_abi = try dx_abi_classify_ret(abi, module, target_fn.signature.result)
+    let ret_lay = dx_type_layout(module, target_fn.signature.result)?
+    let ret_abi = dx_abi_classify_ret(abi, module, target_fn.signature.result)?
     if ret_abi.pass_mode == DX_PASS_SRET {
         frame.ret_sret_slot = dx_alloc_slot(frame, 8, 8)
     }
@@ -1603,7 +1603,7 @@ fn dx_emit_vtable_thunk(
     }
 
     // Spill incoming ABI registers BEFORE zeroing `ret_val_slot` (rep stosb clobbers RCX/RDI!).
-    try dx_spill_signature_params(module, enc, mut frame, target_fn.signature.result, thunk_params, false)
+    dx_spill_signature_params(module, enc, mut frame, target_fn.signature.result, thunk_params, false)?
     if ret_lay.size > 0 {
         dx_zero_mem_cached(enc, cache, RBP, frame.ret_val_slot, ret_lay.size)
     }
@@ -1612,7 +1612,7 @@ fn dx_emit_vtable_thunk(
     let Some(ptr_local) = frame.locals_map.get("$self_ptr.0") else {
         return Err("internal vtable thunk missing self pointer")
     }
-    let unboxed_self = try dx_temp_slot(module, frame, p0.type_id)
+    let unboxed_self = dx_temp_slot(module, frame, p0.type_id)?
     x64_load_mem(enc, RSI, RBP, ptr_local.rbp_offset, 8, false)
     dx_copy_mem_cached(enc, cache, RBP, unboxed_self.rbp_off, RSI, 0, unboxed_self.size)
 
@@ -1629,16 +1629,16 @@ fn dx_emit_vtable_thunk(
         pi += 1
     }
 
-    let call_res = try dx_emit_abi_call(
+    let call_res = dx_emit_abi_call(
         module, enc, cache, frame, target_sym, 0, false, target_fn.signature.result, fwd_args, 0
-    )
+    )?
     if call_res.size > 0 && frame.ret_val_slot != 0 {
         dx_copy_mem_cached(enc, cache, RBP, frame.ret_val_slot, RBP, call_res.rbp_off, call_res.size)
     }
 
-    let restored_at = try dx_emit_epilogue_params(module, enc, cache, frame, thunk_params, false)
+    let restored_at = dx_emit_epilogue_params(module, enc, cache, frame, thunk_params, false)?
     let _aligned = dx_patch_frame_size(enc, frame)
-    try x64_resolve_fixups(enc)
+    x64_resolve_fixups(enc)?
 
     let fn_size = x64_pos(enc) - fn_start
     definitions.push(ElfSymbol { name: thunk_sym, section: ".text", offset: fn_start, size: fn_size, kind: ELF_FUNC })
@@ -1879,9 +1879,9 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
         gi += 1
     }
 
-    let enc = try x64_new()
+    let enc = x64_new()?
     defer x64_destroy(enc)
-    let rodata = try dx_rodata_new()
+    let rodata = dx_rodata_new()?
     defer dx_rodata_destroy(rodata)
     let data_buf = binary_buffer(64) catch { return Err("cannot allocate .data buffer") }
     defer data_buf.drop()
@@ -2022,8 +2022,8 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
             }
         }
 
-        let ret_lay = try dx_type_layout(module, f.signature.result)
-        let ret_abi = try dx_abi_classify_ret(abi, module, f.signature.result)
+        let ret_lay = dx_type_layout(module, f.signature.result)?
+        let ret_abi = dx_abi_classify_ret(abi, module, f.signature.result)?
         if ret_abi.pass_mode == DX_PASS_SRET {
             ctx.frame.ret_sret_slot = dx_alloc_slot(ctx.frame, 8, 8)
         }
@@ -2032,7 +2032,7 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
         }
 
         // Spill incoming ABI registers BEFORE zeroing `ret_val_slot` (rep stosb clobbers RCX/RDI!).
-        let incoming_stack_bytes = try dx_spill_parameters(module, enc, mut ctx.frame, f)
+        let incoming_stack_bytes = dx_spill_parameters(module, enc, mut ctx.frame, f)?
         if ret_lay.size > 0 {
             dx_zero_mem_cached(enc, cache, RBP, ctx.frame.ret_val_slot, ret_lay.size)
         }
@@ -2046,17 +2046,17 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
             })
         }
 
-        let body_res = try dx_lower_block(mut ctx, f.body, f.signature.result)
+        let body_res = dx_lower_block(mut ctx, f.body, f.signature.result)?
         if body_res.size > 0 && ctx.frame.ret_val_slot != 0 {
             dx_copy_mem_cached(enc, cache, RBP, ctx.frame.ret_val_slot, RBP, body_res.rbp_off, body_res.size)
         }
-        restored_at = try dx_emit_epilogue(module, enc, cache, ctx.frame, f)
+        restored_at = dx_emit_epilogue(module, enc, cache, ctx.frame, f)?
         let _aligned_frame = dx_patch_frame_size(enc, ctx.frame)
         total_cache_hits += dx_cache_hits(cache)
         let fn_size = x64_pos(enc) - fn_start
         let entry_start = if hotpatch { x64_pos(enc) } else { fn_start }
         if hotpatch { dx_emit_hotpatch_entry(enc, ctx.frame, original, incoming_stack_bytes, f, fn_fidx, debug_fns) }
-        try x64_resolve_fixups(enc)
+        x64_resolve_fixups(enc)?
         let entry_size = if hotpatch { x64_pos(enc) - entry_start } else { fn_size }
         definitions.push(ElfSymbol { name: sym, section: ".text", offset: entry_start, size: entry_size, kind: ELF_FUNC })
         if f.export_symbol != "" && f.export_symbol != sym {
@@ -2092,9 +2092,9 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
                     return Err("unknown vtable method `" + mname + "`")
                 }
                 let mfn = module.functions.index_get(m_idx)
-                let entry_sym = try dx_emit_vtable_thunk(
+                let entry_sym = dx_emit_vtable_thunk(
                     abi, module, enc, definitions, unwind_fns, extern_set, externs, debug_fns, g.name, mfn, i64_id
-                )
+                )?
                 data_relocs.push(ElfRelocation {
                     offset: vt_off + mi * 8,
                     target: entry_sym,
@@ -2120,15 +2120,15 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
 
     if main_idx >= 0 {
         while x64_pos(enc) % 16 != 0 { x64_b(enc, 0x90) }
-        try dx_emit_c_main_entry(
+        dx_emit_c_main_entry(
             abi, module, enc, definitions, unwind_fns, extern_set, externs, debug_fns,
             module.functions.index_get(main_idx), main_file_idx, hotpatch_options
-        )
-        try x64_resolve_fixups(enc)
+        )?
+        x64_resolve_fixups(enc)?
     }
     if hotpatch_symbol != "" {
         if !has_hotpatch_entry { return Err("undefined Direct hotpatch symbol " + hotpatch_symbol) }
-        try dx_emit_hotpatch_data(data_buf, data_relocs, definitions, enc, extern_set, hotpatch_options, main_idx >= 0)
+        dx_emit_hotpatch_data(data_buf, data_relocs, definitions, enc, extern_set, hotpatch_options, main_idx >= 0)?
     }
 
     let extras = DomainVec[ElfExtraSection].new()
@@ -2175,7 +2175,7 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
         return Ok(obj)
     }
 
-    try dx_append_dwarf5_sections(extras, module, debug_files, enc.buf.len(), debug_fns)
+    dx_append_dwarf5_sections(extras, module, debug_files, enc.buf.len(), debug_fns)?
 
     let primary_base = debug_files.files.index_get(0).basename
     let obj = build_elf64_relocatable(
@@ -2215,7 +2215,7 @@ pub fn direct_x86_64_hotpatch_object(kir: String, input: String, target: String,
 
 fn dx_object_for_target(kir: String, input: String, target: String, out_hits: Option[DomainVec[i64]],
                         hotpatch: DxHotpatch) -> Result[DomainBytes, String] {
-    let abi = try dx_target_abi_for(target)
+    let abi = dx_target_abi_for(target)?
     let mode = dx_pir_env("KEEL_DIRECT_X86_64_IR")
     let trace = dx_pir_env("KEEL_DIRECT_X86_64_IR_TIMINGS") == "1"
     let parse = dx_pir_now()
@@ -2232,7 +2232,7 @@ fn dx_object_for_target(kir: String, input: String, target: String, out_hits: Op
     let _mode = mode
 
     let emit = dx_pir_now()
-    let object = try dx_emit_module(module, input, abi, out_hits, hotpatch)
+    let object = dx_emit_module(module, input, abi, out_hits, hotpatch)?
     if trace {
         dx_pir_log_timings("lkp", parse, parse_ns, bridge_ns, ingest_ns, emit_ns + (dx_pir_now() - emit))
     }

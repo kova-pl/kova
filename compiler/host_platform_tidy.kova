@@ -63,7 +63,7 @@ fn hps_tidy_scan(root: String, manifest_source: String, imports: DomainVec[Strin
         let arena = ArenaMgr.unbounded()
         defer arena.destroy()
         // The caller's sets outlive this per-file scanner.
-        let source = try driver_tool_read(host_path_join(root, file))
+        let source = driver_tool_read(host_path_join(root, file))?
         let stem = str_slice(file, 0, str_len(file) - 5)
         let path = if str_starts_with(stem, "src/") { str_slice(stem, 4, str_len(stem)) } else { stem }
         hps_add(modules, replace_all(path, "/", "."))
@@ -128,7 +128,7 @@ struct HpsLocalPackage { alias: String, package: String, root: String, version: 
 fn hps_local_package(root: String, alias: String, out: DomainVec[HpsLocalPackage], replace: bool) -> Result[void, String] {
     let leaf = hpb_manifest_file(root)
     if leaf == "" { return Ok(void) }
-    let manifest = try domain_parse_manifest(try driver_tool_read(host_path_join(root, leaf)))
+    let manifest = domain_parse_manifest(driver_tool_read(host_path_join(root, leaf))?)?
     defer domain_manifest_release(manifest)
     let name = if alias == "" { manifest.name } else { alias }
     let item = HpsLocalPackage { alias: name, package: manifest.name, root: root, version: manifest.version, fingerprint: manifest.fingerprint }
@@ -156,7 +156,7 @@ fn hps_tidy_members(dir: String, pattern: DomainVec[String], offset: i64, out: D
     defer children.drop()
     for child in children {
         if child != "" && unsafe { keel_fs_os_is_dir(fs, child) } != 0 {
-            try hps_tidy_members(host_path_join(dir, child), pattern, offset + 1, out)
+            hps_tidy_members(host_path_join(dir, child), pattern, offset + 1, out)?
         }
     }
     return Ok(void)
@@ -169,14 +169,14 @@ fn hps_tidy_cache_leaf(root: String) -> String {
 fn hps_tidy_discover(root: String, workspace: DomainVec[HpsLocalPackage], cached: DomainVec[HpsLocalPackage]) -> Result[void, String] {
     let mut dir = root
     while true {
-        if let Some(selected) = try hpb_workspace_at(dir) {
+        if let Some(selected) = hpb_workspace_at(dir)? {
             let manifest = selected.manifest
             defer domain_workspace_release(manifest)
             let members = DomainVec[String].new()
             defer members.drop()
-            try hpb_members(selected, members)
-            for member in members { try hps_local_package(member, "", workspace, false) }
-            for item in manifest.overrides { try hps_local_package(hps_canonical(host_path_join(dir, item.value)), item.name, workspace, true) }
+            hpb_members(selected, members)?
+            for member in members { hps_local_package(member, "", workspace, false)? }
+            for item in manifest.overrides { hps_local_package(hps_canonical(host_path_join(dir, item.value)), item.name, workspace, true)? }
             break
         }
         let parent = host_path_dirname(dir)
@@ -193,7 +193,7 @@ fn hps_tidy_discover(root: String, workspace: DomainVec[HpsLocalPackage], cached
             for child in children {
                 let relative = host_path_join(cache, child)
                 if child != "" && unsafe { keel_fs_os_is_dir(fs, relative) } != 0 {
-                    try hps_local_package(host_path_join(root, relative), "", cached, false)
+                    hps_local_package(host_path_join(root, relative), "", cached, false)?
                 }
             }
         }
@@ -205,8 +205,8 @@ fn hps_tidy_find(root: String, alias: String, workspace: DomainVec[HpsLocalPacka
     for item in workspace { if item.alias == alias { return Ok(Some(item)) } }
     let siblings = DomainVec[HpsLocalPackage].new()
     defer siblings.drop()
-    try hps_local_package(host_path_join(host_path_dirname(root), alias), "", siblings, false)
-    try hps_local_package(host_path_join(root, alias), "", siblings, false)
+    hps_local_package(host_path_join(host_path_dirname(root), alias), "", siblings, false)?
+    hps_local_package(host_path_join(root, alias), "", siblings, false)?
     for item in siblings { if item.alias == alias { return Ok(Some(item)) } }
     for item in cached { if item.alias == alias { return Ok(Some(item)) } }
     return Ok(None)
@@ -417,7 +417,7 @@ fn hps_tidy_path_dep(state: HpsTidyLock, declaring: String, dep: DomainDependenc
     defer { let _removed = state.visiting.pop() }
     let leaf = hpb_manifest_file(root)
     if leaf == "" { return Err("cannot find mod.kova in " + root) }
-    let package = try domain_parse_manifest(try driver_tool_read(host_path_join(root, leaf)))
+    let package = domain_parse_manifest(driver_tool_read(host_path_join(root, leaf))?)?
     if (dep.package != "" && dep.package != package.name) ||
         (dep.fingerprint != 0 && package.fingerprint != 0 && dep.fingerprint != package.fingerprint) ||
         !fetch_version_matches(dep.version, package.version) {
@@ -425,13 +425,13 @@ fn hps_tidy_path_dep(state: HpsTidyLock, declaring: String, dep: DomainDependenc
     }
     hps_tidy_alias(state, dep.alias, package.name)
     let entry = FetchLockEntry { name: package.name, version: package.version, fingerprint: package.fingerprint,
-        hash: try hpb_dependency_digest(root, false), url: "path:" + path_relative(state.root, root),
+        hash: hpb_dependency_digest(root, false)?, url: "path:" + path_relative(state.root, root),
         lazy: dep.lazy, git_revision: "", links_native: package.links_native, options: fetch_options_copy(dep.options),
         capabilities: package.capabilities, dependencies: DomainVec[ManifestEntry].new() }
     for index in 0..2 {
         let group = if index == 0 { package.deps } else { package.build_deps }
         for dependency in group {
-            let version = try hps_tidy_dependency(state, root, dependency)
+            let version = hps_tidy_dependency(state, root, dependency)?
             let mut duplicate = false
             for previous in entry.dependencies {
                 if previous.name == dependency.alias {
@@ -449,7 +449,7 @@ fn hps_tidy_path_dep(state: HpsTidyLock, declaring: String, dep: DomainDependenc
 fn hps_tidy_dependency(state: HpsTidyLock, declaring: String, dep: DomainDependency) -> Result[String, String] {
     if dep.workspace_alias.is_some() {
         let Some(workspace) = state.workspace else { return Err("missing workspace for dependency " + dep.alias) }
-        let inherited = try domain_inherit(dep, workspace.manifest)
+        let inherited = domain_inherit(dep, workspace.manifest)?
         defer domain_dependency_release(inherited)
         return hps_tidy_dependency(state, workspace.root, inherited)
     }
@@ -532,7 +532,7 @@ fn hps_tidy_remove(root: String, fs: i64, relative: String) -> Result[void, Stri
         let names = hps_children(path)
         defer names.drop()
         for name in names {
-            if name != "" { try hps_tidy_remove(root, fs, host_path_join(relative, name)) }
+            if name != "" { hps_tidy_remove(root, fs, host_path_join(relative, name))? }
         }
     }
     if unsafe { keel_fs_os_remove(fs, relative) } != 0 { return Err("cannot prune " + path) }
@@ -545,7 +545,7 @@ struct HpsTidyReport {
 }
 
 fn hps_tidy_lock_group(state: HpsTidyLock, root: String, group: DomainVec[DomainDependency]) -> Result[void, String] {
-    for dep in group { let _version = try hps_tidy_dependency(state, root, dep) }
+    for dep in group { let _version = hps_tidy_dependency(state, root, dep)? }
     return Ok(void)
 }
 
@@ -555,14 +555,14 @@ fn hps_tidy_project(project: String, check: bool) -> Result[HpsTidyReport, Strin
     let leaf = hpb_manifest_file(root)
     let modern = true
     let file = host_path_join(root, leaf)
-    let original = try driver_tool_read(file)
-    let manifest = try domain_parse_manifest(original)
-    let work: Option[HpbWorkspace] = if modern { try hpb_find_workspace(root) } else { None }
+    let original = driver_tool_read(file)?
+    let manifest = domain_parse_manifest(original)?
+    let work: Option[HpbWorkspace] = if modern { hpb_find_workspace(root)? } else { None }
     defer { if let Some(w) = work { domain_workspace_release(w.manifest) } }
     let imports = DomainVec[String].new()
     let modules = DomainVec[String].new()
     hps_add(modules, manifest.name)
-    try hps_tidy_scan(root, if modern { original } else { "" }, imports, modules)
+    hps_tidy_scan(root, if modern { original } else { "" }, imports, modules)?
     let external = DomainVec[String].new()
     let mut previous = ""
     for full in imports {
@@ -602,12 +602,12 @@ fn hps_tidy_project(project: String, check: bool) -> Result[HpsTidyReport, Strin
     while manifest.dependencies.len() > count { let _name = manifest.dependencies.pop() }
     let workspace = DomainVec[HpsLocalPackage].new()
     let cached = DomainVec[HpsLocalPackage].new()
-    try hps_tidy_discover(root, workspace, cached)
+    hps_tidy_discover(root, workspace, cached)?
     let added = DomainVec[String].new()
     let unresolved = DomainVec[String].new()
     for alias in external {
         if hps_has(declared, alias) { continue }
-        let Some(found) = (try hps_tidy_find(root, alias, workspace, cached)) else {
+        let Some(found) = (hps_tidy_find(root, alias, workspace, cached)?) else {
             unresolved.push(alias)
             continue
         }
@@ -630,14 +630,14 @@ fn hps_tidy_project(project: String, check: bool) -> Result[HpsTidyReport, Strin
     let lock_name = "kova.lock"
     let lock_path = host_path_join(owner, lock_name)
     let lock_exists = hps_regular(lock_path)
-    let old_lock = if lock_exists { try driver_tool_read(lock_path) } else { "" }
-    let prior = try fetch_prior(owner)
+    let old_lock = if lock_exists { driver_tool_read(lock_path)? } else { "" }
+    let prior = fetch_prior(owner)?
     let next = FetchLock { entries: DomainVec[FetchLockEntry].new() }
     let sync = HpsTidyLock { root: owner, lock_name: lock_name, workspace: work, prior: prior, next: next,
         visiting: DomainVec[String].new(), aliases: DomainVec[ManifestEntry].new() }
-    try hps_tidy_lock_group(sync, root, manifest.deps)
-    try hps_tidy_lock_group(sync, root, manifest.dev_deps)
-    try hps_tidy_lock_group(sync, root, manifest.build_deps)
+    hps_tidy_lock_group(sync, root, manifest.deps)?
+    hps_tidy_lock_group(sync, root, manifest.dev_deps)?
+    hps_tidy_lock_group(sync, root, manifest.build_deps)?
     hps_tidy_transitive(sync)
     // Other workspace members can still need pins that this member no longer uses.
     if work.is_some() {
@@ -655,15 +655,15 @@ fn hps_tidy_project(project: String, check: bool) -> Result[HpsTidyReport, Strin
     let report = HpsTidyReport { root: root, added: added, removed: removed, unresolved: unresolved, orphans: orphans,
         manifest_changed: rendered != original, lock_changed: if lock_exists { lock != old_lock } else { !next.entries.is_empty() } }
     if !check {
-        if report.manifest_changed { try driver_tool_write(file, rendered) }
-        if report.lock_changed { try driver_tool_write(lock_path, lock) }
+        if report.manifest_changed { driver_tool_write(file, rendered)? }
+        if report.lock_changed { driver_tool_write(lock_path, lock)? }
         if !orphans.is_empty() {
             let fs = unsafe { keel_fs_os_open(root) }
             if fs == 0 { return Err("cannot open " + root) }
             defer { unsafe { keel_fs_os_destroy(fs) } }
             for relative in orphans {
                 if unsafe { keel_fs_os_is_dir(fs, relative) } == 0 { return Err("cache entry changed: " + relative) }
-                try hps_tidy_remove(root, fs, relative)
+                hps_tidy_remove(root, fs, relative)?
             }
         }
     }

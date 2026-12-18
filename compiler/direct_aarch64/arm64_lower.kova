@@ -74,17 +74,17 @@ fn expand_coro_shard(cur: CbpirCursor, shard_fns: Option[DomainVec[u32]]) -> Res
     }
     for i in 0..orig_ids.len() { out.push(orig_ids.index_get(i)) }
     for fi in 0..cur.func_count {
-        let fd = try cur.func_row(fi)
+        let fd = cur.func_row(fi)?
         if (fd.flags & CBPIR_FN_SL_ENTRY) == 0 { continue }
         if shard_contains(Some(out), fi) { continue }
-        let lname = try cur.sym_str(fd.name_sym)
+        let lname = cur.sym_str(fd.name_sym)?
         let base = strip_sl_suffix_a64(lname)
         if base == "" { continue }
         for bi in 0..orig_ids.len() {
             let bfid = a64_u32_i64(orig_ids.index_get(bi))
             if bfid < 0 || bfid >= cur.func_count { continue }
-            let bfd = try cur.func_row(bfid)
-            if (try cur.sym_str(bfd.name_sym)) == base {
+            let bfd = cur.func_row(bfid)?
+            if (cur.sym_str(bfd.name_sym)?) == base {
                 out.push(a64_i64_u32(fi))
                 break
             }
@@ -98,18 +98,18 @@ fn expand_coro_shard(cur: CbpirCursor, shard_fns: Option[DomainVec[u32]]) -> Res
 // ---------------------------------------------------------------------------
 pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
                                 opts: LowerOptions) -> Result[DomainBytes, DirectError] {
-    let cur = try CbpirCursor.open_raw(blob_addr, blob_len)
+    let cur = CbpirCursor.open_raw(blob_addr, blob_len)?
     if (cur.module_flags & CBPIR_MOD_HAS_TLS) != 0 {
         return Err(DirectError.Fallback("module contains thread-local storage"))
     }
     for gi in 0..cur.global_count {
-        let g = try cur.global_row(gi)
+        let g = cur.global_row(gi)?
         if g.kind != CBPIR_GLOBAL_CTX_SLOT && g.kind != CBPIR_GLOBAL_CTX_KEY && g.kind != CBPIR_GLOBAL_VTABLE {
             return Err(DirectError.Fallback("unsupported global kind=" + fmt_i64(builtin.to[i64](g.kind))))
         }
     }
 
-    let mut unit = try ObjUnit.create()
+    let mut unit = ObjUnit.create()?
     defer unit.destroy()
 
     let fn_sym_ids = DomainVec[u32].try_with_capacity(cur.func_count) catch {
@@ -121,14 +121,14 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
     }
     defer vtable_sym_ids.drop()
 
-    let eff_shard = try expand_coro_shard(cur, opts.shard_fns)
+    let eff_shard = expand_coro_shard(cur, opts.shard_fns)?
     defer { if let Some(sv) = eff_shard { sv.drop() } }
 
     let mut has_raw_main_fn = false
     for fi in 0..cur.func_count {
-        let fd = try cur.func_row(fi)
-        let lname = try cur.sym_str(fd.name_sym)
-        let mut link = try cur.sym_str(fd.link_sym)
+        let fd = cur.func_row(fi)?
+        let lname = cur.sym_str(fd.name_sym)?
+        let mut link = cur.sym_str(fd.link_sym)?
         if link == "" { link = lname }
         if (fd.flags & CBPIR_FN_TLS_CELL) != 0 || str_starts_with_ascii(lname, "$tls.") {
             return Err(DirectError.Fallback("tls cell " + lname))
@@ -144,9 +144,9 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
 
     // Emit CBPIR_GLOBAL_VTABLE pointer tables (with receiver-unboxing thunks & Abs64 relocs).
     for gi in 0..cur.global_count {
-        let g = try cur.global_row(gi)
+        let g = cur.global_row(gi)?
         if g.kind == CBPIR_GLOBAL_VTABLE {
-            vtable_sym_ids.push(try emit_vtable_global(cur, unit, fn_sym_ids, gi, g))
+            vtable_sym_ids.push(emit_vtable_global(cur, unit, fn_sym_ids, gi, g)?)
         } else {
             vtable_sym_ids.push(CBPIR_NONE)
         }
@@ -154,10 +154,10 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
 
     let is_macos = match opts.target { DirectTarget.MacOsArm64 => true, _ => false }
     for pi in 0..cur.pod_count {
-        let pod = try cur.pod_row(pi)
+        let pod = cur.pod_row(pi)?
         let fn_id = a64_u32_i64(pod.fn_id)
         if !shard_contains(eff_shard, fn_id) { continue }
-        let fd = try cur.func_row(fn_id)
+        let fd = cur.func_row(fn_id)?
         if (fd.flags & CBPIR_FN_EXTERN) != 0 || (fd.flags & CBPIR_FN_IMPORTED) != 0 { continue }
         if (fd.flags & CBPIR_FN_HAS_DEFER) != 0 {
             return Err(DirectError.Fallback("function has defer/errdefer cleanups"))
@@ -168,26 +168,26 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
         if fd.export_sym != CBPIR_NONE {
             return Err(DirectError.Fallback("export C-ABI wrapper function"))
         }
-        try lower_pod(cur, unit, fn_sym_ids, vtable_sym_ids, is_macos, fn_id, pod, opts.export_only)
+        lower_pod(cur, unit, fn_sym_ids, vtable_sym_ids, is_macos, fn_id, pod, opts.export_only)?
     }
 
     if opts.emit_entry && !has_raw_main_fn {
         let mut entry_id = cur.entry_fn_id
         if entry_id == CBPIR_NONE {
             for fi in 0..cur.func_count {
-                let fd = try cur.func_row(fi)
-                if (try cur.sym_str(fd.name_sym)) == "main" && (fd.flags & CBPIR_FN_EXTERN) == 0 {
+                let fd = cur.func_row(fi)?
+                if (cur.sym_str(fd.name_sym)?) == "main" && (fd.flags & CBPIR_FN_EXTERN) == 0 {
                     entry_id = a64_i64_u32(fi)
                     break
                 }
             }
         }
         if entry_id != CBPIR_NONE && a64_u32_i64(entry_id) < cur.func_count {
-            let ef = try cur.func_row(a64_u32_i64(entry_id))
-            let mut elink = try cur.sym_str(ef.link_sym)
-            if elink == "" { elink = try cur.sym_str(ef.name_sym) }
+            let ef = cur.func_row(a64_u32_i64(entry_id))?
+            let mut elink = cur.sym_str(ef.link_sym)?
+            if elink == "" { elink = cur.sym_str(ef.name_sym)? }
             if elink != "main" {
-                try emit_entry_wrapper(cur, unit, ef.ret_type, elink)
+                emit_entry_wrapper(cur, unit, ef.ret_type, elink)?
             }
         }
     }
@@ -197,11 +197,11 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
 
 fn emit_entry_wrapper(cur: CbpirCursor, unit: ObjUnit,
                       ret_type: u32, entry_link: String) -> Result[void, DirectError] {
-    let mut code = try CodeBuf.with_capacity(96)
+    let mut code = CodeBuf.with_capacity(96)?
     defer code.destroy()
     code.base_offset = unit.text.len()
 
-    let ret_l = try cur.type_layout(ret_type)
+    let ret_l = cur.type_layout(ret_type)?
     let has_int_ret = !ret_l.is_void && !ret_l.is_float && ret_l.is_scalar
 
     code.stp_pre(FP, LR, SP, -16)
@@ -235,21 +235,21 @@ fn emit_vtable_thunk(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32]
                      gi: i64, mi: i64, mfid: u32) -> Result[u32, DirectError] {
     let fi = a64_u32_i64(mfid)
     if fi < 0 || fi >= cur.func_count { return Err(DirectError.InvalidCbpir("vtable method fn_id out of range")) }
-    let fd = try cur.func_row(fi)
+    let fd = cur.func_row(fi)?
     if (fd.flags & (CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT)) != 0 {
         return Err(DirectError.Fallback("vtable thunk dps_sret/compact_result"))
     }
     let target_sym = fn_sym_ids.index_get(fi)
     let borrowed = (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
     if fd.params_len == 0 || borrowed { return Ok(target_sym) }
-    let p0 = try cur.field_row(a64_u32_i64(fd.params_start))
+    let p0 = cur.field_row(a64_u32_i64(fd.params_start))?
     if cur.is_ptr_like(p0.type_id) { return Ok(target_sym) }
-    let pl = try cur.type_layout(p0.type_id)
+    let pl = cur.type_layout(p0.type_id)?
     if pl.is_void { return Ok(target_sym) }
     if pl.size > 16 || pl.is_float {
         return Err(DirectError.Fallback("vtable thunk unsupported receiver layout"))
     }
-    let mut code = try CodeBuf.with_capacity(64)
+    let mut code = CodeBuf.with_capacity(64)?
     defer code.destroy()
     code.base_offset = unit.text.len()
     code.stp_pre(FP, LR, SP, -16)
@@ -284,9 +284,9 @@ fn emit_vtable_global(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32
     let slot_syms = DomainVec[u32].try_with_capacity(n + 1) catch { return Err(DirectError.Encode("oom vt slots")) }
     defer slot_syms.drop()
     for mi in 0..n {
-        let mfid = try cur.extra_at(a64_u32_i64(g.extra_start) + mi)
+        let mfid = cur.extra_at(a64_u32_i64(g.extra_start) + mi)?
         if mfid == CBPIR_NONE { slot_syms.push(CBPIR_NONE) }
-        else { slot_syms.push(try emit_vtable_thunk(cur, unit, fn_sym_ids, gi, mi, mfid)) }
+        else { slot_syms.push(emit_vtable_thunk(cur, unit, fn_sym_ids, gi, mi, mfid)?) }
     }
     let vname = "l_vtbl_" + fmt_i64(gi)
     return unit.define_ptr_table(vname, false, slot_syms)
@@ -298,11 +298,11 @@ fn emit_vtable_global(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32
 fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
              vtable_sym_ids: DomainVec[u32], is_macos: bool,
              fn_id: i64, pod: CbpirPod, export_only: bool) -> Result[void, DirectError] {
-    let fd = try cur.func_row(fn_id)
-    let mut link = try cur.sym_str(fd.link_sym)
-    if link == "" { link = try cur.sym_str(fd.name_sym) }
+    let fd = cur.func_row(fn_id)?
+    let mut link = cur.sym_str(fd.link_sym)?
+    if link == "" { link = cur.sym_str(fd.name_sym)? }
 
-    let ret_l = try cur.type_layout(fd.ret_type)
+    let ret_l = cur.type_layout(fd.ret_type)?
     if !ret_l.is_void && ret_l.size > 16 {
         return Err(DirectError.Fallback("return type >16B in " + link))
     }
@@ -314,7 +314,7 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     let mut has_param_op = false
     let mut has_struct_ops = false
     for i in 0..insts_len {
-        let ins = try cur.inst_row(insts_start + i)
+        let ins = cur.inst_row(insts_start + i)?
         if ins.result_id != CBPIR_NONE && a64_u32_i64(ins.result_id) >= max_res {
             max_res = a64_u32_i64(ins.result_id) + 1
         }
@@ -328,7 +328,7 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     }
     let is_raw_ssa = has_cfg_ops || (has_param_op && !has_struct_ops)
 
-    let code = try CodeBuf.with_capacity(insts_len * 12 + 96)
+    let code = CodeBuf.with_capacity(insts_len * 12 + 96)?
     let fn_state = DomainVec[i64].new()
     fn_state.push(0)
     let mut fctx = FnLowerCtx {
@@ -361,7 +361,7 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     for _ in 0..insts_len { fctx.ssa_ops.push(None) }
     for _ in 0..max_res { fctx.result_to_inst.push(CBPIR_NONE) }
     for i in 0..insts_len {
-        let ins = try cur.inst_row(insts_start + i)
+        let ins = cur.inst_row(insts_start + i)?
         if ins.result_id != CBPIR_NONE {
             let mut r2i = fctx.result_to_inst
             r2i.index_set(a64_u32_i64(ins.result_id), a64_i64_u32(i))
@@ -382,9 +382,9 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     let pstart = a64_u32_i64(fd.params_start)
     let plen = a64_u32_i64(fd.params_len)
     for pi in 0..plen {
-        let pm = try cur.field_row(pstart + pi)
+        let pm = cur.field_row(pstart + pi)?
         let is_mut_self = pi == 0 && borrowed
-        let pl = try cur.type_layout(pm.type_id)
+        let pl = cur.type_layout(pm.type_id)?
         if is_mut_self {
             if gp_idx >= 8 { return Err(DirectError.Fallback(">8 GP params")) }
             let slot = fctx.ra.alloc_slot(8, 8)
@@ -461,9 +461,9 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     if blocks_len == 0 {
         fctx.code.b_label(fctx.epilogue_lbl)
     } else if is_raw_ssa {
-        try lower_raw_ssa_pod(cur, unit, fctx)
+        lower_raw_ssa_pod(cur, unit, fctx)?
     } else {
-        let _ = try lower_structured_block(cur, unit, fctx, pod.entry_block, false)
+        let _ = lower_structured_block(cur, unit, fctx, pod.entry_block, false)?
         if !fctx.is_terminated() {
             if let Some(rs) = fctx.ret_slot {
                 fctx.code.str_uoff(XZR, SP, builtin.to[i64](rs), 8)
@@ -492,8 +492,8 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     fctx.code.ldp_post(FP, LR, SP, 16)
     fctx.code.ret()
 
-    try fctx.code.patch_sub_sp_pair(sub_sp_at, fctx.ra.aligned_frame_size())
-    try fctx.code.patch_branches()
+    fctx.code.patch_sub_sp_pair(sub_sp_at, fctx.ra.aligned_frame_size())?
+    fctx.code.patch_branches()?
 
     let fn_off = unit.text.len()
     unit.text.append_bytes(fctx.code.buf) catch { return Err(DirectError.Encode("oom append fn text")) }
@@ -513,14 +513,14 @@ fn lower_raw_ssa_pod(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx) -> R
     for _ in 0..blocks_len { fctx.cfg_labels.push(fctx.code.new_label()) }
 
     for bi in 0..blocks_len {
-        let blk = try cur.block_row(blocks_start + bi)
+        let blk = cur.block_row(blocks_start + bi)?
         let is_start = a64_u32_i64(blk.insts_start)
         let is_len = a64_u32_i64(blk.insts_len)
         for ii in 0..is_len {
-            let inst_local = try cur.extra_at(is_start + ii)
-            let ins = try cur.inst_row(insts_start + a64_u32_i64(inst_local))
+            let inst_local = cur.extra_at(is_start + ii)?
+            let ins = cur.inst_row(insts_start + a64_u32_i64(inst_local))?
             if ins.opcode == CBPIR_OP_PHI {
-                let pl = try cur.type_layout(ins.type_id)
+                let pl = cur.type_layout(ins.type_id)?
                 let slot = fctx.ra.alloc_slot(if pl.size < 8 { 8 } else { pl.size }, pl.align)
                 let mut ops = fctx.ssa_ops
                 ops.index_set(a64_u32_i64(inst_local), Some(EvalVal {
@@ -531,8 +531,8 @@ fn lower_raw_ssa_pod(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx) -> R
                 let elen = a64_u32_i64(ins.op1)
                 let mut k: i64 = 0
                 while k + 1 < elen {
-                    let pred = try cur.extra_at(es + k)
-                    let vid = try cur.extra_at(es + k + 1)
+                    let pred = cur.extra_at(es + k)?
+                    let vid = cur.extra_at(es + k + 1)?
                     fctx.phi_edges.push(PhiIncoming {
                         pred_blk: pred, succ_blk: a64_i64_u32(bi),
                         phi_slot: slot, val_id: vid, size: pl.size, is_float: pl.is_float,
@@ -551,23 +551,23 @@ fn lower_raw_ssa_pod(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx) -> R
         fctx.ra.invalidate_cache()
         fctx.set_terminated(false)
         fctx.code.bind_label(fctx.cfg_labels.index_get(bi))
-        let blk = try cur.block_row(blocks_start + bi)
+        let blk = cur.block_row(blocks_start + bi)?
         let is_start = a64_u32_i64(blk.insts_start)
         let is_len = a64_u32_i64(blk.insts_len)
         for ii in 0..is_len {
             if fctx.is_terminated() { break }
-            let inst_local = try cur.extra_at(is_start + ii)
-            let ins = try cur.inst_row(insts_start + a64_u32_i64(inst_local))
+            let inst_local = cur.extra_at(is_start + ii)?
+            let ins = cur.inst_row(insts_start + a64_u32_i64(inst_local))?
             if ins.opcode == CBPIR_OP_PHI { continue }
             if ins.opcode == CBPIR_OP_JUMP {
-                try emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), ins.op0)
+                emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), ins.op0)?
                 fctx.spill_ssa_temps()
                 fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(ins.op0)))
                 fctx.set_terminated(true)
                 continue
             }
             if ins.opcode == CBPIR_OP_BRANCH {
-                let cond = try eval_val(cur, unit, fctx, ins.op0)
+                let cond = eval_val(cur, unit, fctx, ins.op0)?
                 let t_has = has_phi_edge(fctx, a64_i64_u32(bi), ins.op1)
                 let f_has = has_phi_edge(fctx, a64_i64_u32(bi), ins.op2)
                 let cr = fctx.ra.materialize_gp(fctx.code, cond.op, X16)
@@ -581,49 +581,49 @@ fn lower_raw_ssa_pod(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx) -> R
                 } else {
                     let t_tramp = fctx.code.new_label()
                     fctx.code.cbnz_label(X16, t_tramp, false)
-                    try emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), ins.op2)
+                    emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), ins.op2)?
                     fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(ins.op2)))
                     fctx.code.bind_label(t_tramp)
                     fctx.ra.invalidate_cache()
-                    try emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), ins.op1)
+                    emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), ins.op1)?
                     fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(ins.op1)))
                 }
                 fctx.set_terminated(true)
                 continue
             }
             if ins.opcode == CBPIR_OP_SWITCH {
-                let sel = try eval_val(cur, unit, fctx, ins.op2)
-                let sl = try cur.type_layout(sel.type_id)
+                let sel = eval_val(cur, unit, fctx, ins.op2)?
+                let sl = cur.type_layout(sel.type_id)?
                 let sr = fctx.ra.materialize_gp(fctx.code, sel.op, X16)
                 let sel_slot = fctx.ra.alloc_slot(8, 8)
                 fctx.code.str_uoff(sr, SP, builtin.to[i64](sel_slot), 8)
                 fctx.spill_ssa_temps()
-                let def_blk = try cur.extra_at(a64_u32_i64(ins.op0))
+                let def_blk = cur.extra_at(a64_u32_i64(ins.op0))?
                 let num_cases = (a64_u32_i64(ins.op1) - 1) / 2
                 let case_tramps = DomainVec[u32].new()
                 defer case_tramps.drop()
                 for ci in 0..num_cases {
-                    let cid = try cur.extra_at(a64_u32_i64(ins.op0) + 1 + ci * 2)
-                    let cval = builtin.bitcast[i64]((try cur.const_row(cid)).bits_or_off)
+                    let cid = cur.extra_at(a64_u32_i64(ins.op0) + 1 + ci * 2)?
+                    let cval = builtin.bitcast[i64]((cur.const_row(cid)?).bits_or_off)
                     let tlbl = fctx.code.new_label()
                     case_tramps.push(tlbl)
                     fctx.code.ldr_uoff(X16, SP, builtin.to[i64](sel_slot), 8, sl.is_signed)
                     fctx.ra.emit_cmp_fold(fctx.code, X16, Operand.Imm(cval, 8, sl.is_signed), sl.size > 4)
                     fctx.code.b_cond_label(Cond.Eq, tlbl)
                 }
-                try emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), def_blk)
+                emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), def_blk)?
                 fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(def_blk)))
                 for ci in 0..num_cases {
-                    let target_blk = try cur.extra_at(a64_u32_i64(ins.op0) + 2 + ci * 2)
+                    let target_blk = cur.extra_at(a64_u32_i64(ins.op0) + 2 + ci * 2)?
                     fctx.code.bind_label(case_tramps.index_get(ci))
                     fctx.ra.invalidate_cache()
-                    try emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), target_blk)
+                    emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), target_blk)?
                     fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(target_blk)))
                 }
                 fctx.set_terminated(true)
                 continue
             }
-            let _ = try lower_inst(cur, unit, fctx, inst_local, true)
+            let _ = lower_inst(cur, unit, fctx, inst_local, true)?
         }
     }
     return Ok(void)
@@ -646,7 +646,7 @@ fn emit_phi_edge_copies(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     for i in 0..fctx.phi_edges.len() {
         let e = fctx.phi_edges.index_get(i)
         if e.pred_blk == pred && e.succ_blk == succ {
-            let v = try eval_val(cur, unit, fctx, e.val_id)
+            let v = eval_val(cur, unit, fctx, e.val_id)?
             let tmp = fctx.ra.alloc_slot(if e.size < 8 { 8 } else { e.size }, 8)
             fctx.ra.store_op_to_slot(fctx.code, v.op, tmp, e.size, e.is_float)
             tmps.push(tmp)

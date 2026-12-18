@@ -274,25 +274,25 @@ fn hdrv_emit_json_write_val(hir: TypedHir, out: i64, tid: TypeId, key: String, e
 fn hdrv_emit_json_decode_val(hir: TypedHir, out: i64, tid: TypeId) {
     let row = hir.pool.type_row(tid)
     let vec_el = hdrv_vec_elem(hir, tid)
-    if row.kind == HIR_TY_STRING { buf_push_str(out, "(try cursor.read_string())") }
-    else if row.kind == HIR_TY_BOOL { buf_push_str(out, "(try cursor.read_bool())") }
-    else if row.kind == HIR_TY_I64 { buf_push_str(out, "(try cursor.read_i64())") }
-    else if row.kind == HIR_TY_F64 { buf_push_str(out, "(try cursor.read_f64())") }
-    else if row.kind == HIR_TY_F32 { buf_push_str(out, "builtin.lossy_to[f32](try cursor.read_f64())") }
+    if row.kind == HIR_TY_STRING { buf_push_str(out, "(cursor.read_string()?)") }
+    else if row.kind == HIR_TY_BOOL { buf_push_str(out, "(cursor.read_bool()?)") }
+    else if row.kind == HIR_TY_I64 { buf_push_str(out, "(cursor.read_i64()?)") }
+    else if row.kind == HIR_TY_F64 { buf_push_str(out, "(cursor.read_f64()?)") }
+    else if row.kind == HIR_TY_F32 { buf_push_str(out, "builtin.lossy_to[f32](cursor.read_f64()?)") }
     else if hdrv_is_int_kind(row.kind) {
-        buf_push_str(out, "builtin.lossy_to[" + hdrv_type_spelling(hir, tid) + "](try cursor.read_i64())")
+        buf_push_str(out, "builtin.lossy_to[" + hdrv_type_spelling(hir, tid) + "](cursor.read_i64()?)")
     } else if row.kind == HIR_TY_OPT {
-        buf_push_str(out, "(if cursor.is_null() { try cursor.read_null(); None } else { Some(")
+        buf_push_str(out, "(if cursor.is_null() { cursor.read_null()?; None } else { Some(")
         hdrv_emit_json_decode_val(hir, out, row.first)
         buf_push_str(out, ") })")
     } else if vec_el != HIR_NONE {
         let ty_sp = hdrv_type_spelling(hir, tid)
         let el_sp = hdrv_type_spelling(hir, vec_el)
-        buf_push_str(out, "({ let mut __jv = " + ty_sp + ".new()\ntry cursor.expect_array_start()\nwhile try cursor.next_array_elem() {\nlet __jel: " + el_sp + " = ")
+        buf_push_str(out, "({ let mut __jv = " + ty_sp + ".new()\ncursor.expect_array_start()?\nwhile cursor.next_array_elem()? {\nlet __jel: " + el_sp + " = ")
         hdrv_emit_json_decode_val(hir, out, vec_el)
         buf_push_str(out, "\n__jv.push(__jel)\n}\n__jv })")
     } else {
-        buf_push_str(out, "(try " + hdrv_type_spelling(hir, tid) + ".decode_json(cursor))")
+        buf_push_str(out, "(" + hdrv_type_spelling(hir, tid) + ".decode_json(cursor)?)")
     }
 }
 
@@ -415,14 +415,14 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
     // decode_json(cursor: JsonCursor) -> Result[T, JsonDecodeErr]
     buf_push_str(out, "    pub fn decode_json(cursor: JsonCursor) -> Result[" + tname + ", JsonDecodeErr] {\n")
     if td.kind == HIR_TY_STRUCT {
-        buf_push_str(out, "        try cursor.expect_object_start()\n")
+        buf_push_str(out, "        cursor.expect_object_start()?\n")
         let mut i: i64 = 0
         while i < hir_i64(td.field_len) {
             let f = hir.fields.index_get(hir_i64(td.field_start) + i)
             buf_push_str(out, "        let mut __jf" + i64_text(i) + ": Option[" + hdrv_type_spelling(hir, f.type_id) + "] = None\n")
             i += 1
         }
-        buf_push_str(out, "        while true {\n            let key = (try cursor.next_object_key()) ?? { break }\n")
+        buf_push_str(out, "        while true {\n            let key = (cursor.next_object_key()?) ?? { break }\n")
         i = 0
         while i < hir_i64(td.field_len) {
             let f = hir.fields.index_get(hir_i64(td.field_start) + i)
@@ -435,7 +435,7 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
             buf_push_str(out, ")\n                continue\n            }\n")
             i += 1
         }
-        buf_push_str(out, "            try cursor.skip_value()\n        }\n        return Ok(" + tname + " {\n")
+        buf_push_str(out, "            cursor.skip_value()?\n        }\n        return Ok(" + tname + " {\n")
         i = 0
         while i < hir_i64(td.field_len) {
             let f = hir.fields.index_get(hir_i64(td.field_start) + i)
@@ -447,7 +447,7 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
         }
         buf_push_str(out, "        })\n")
     } else if hdrv_is_unit_only_enum(hir, td) {
-        buf_push_str(out, "        let tag = try cursor.read_string()\n")
+        buf_push_str(out, "        let tag = cursor.read_string()?\n")
         let mut i: i64 = 0
         while i < hir_i64(td.variant_len) {
             let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
@@ -460,7 +460,7 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
         }
         buf_push_str(out, "        return Err(JsonDecodeErr.TypeMismatch)\n")
     } else {
-        buf_push_str(out, "        try cursor.expect_array_start()\n        if !(try cursor.next_array_elem()) { return Err(JsonDecodeErr.MissingField) }\n        let tag = try cursor.read_string()\n")
+        buf_push_str(out, "        cursor.expect_array_start()?\n        if !(cursor.next_array_elem()?) { return Err(JsonDecodeErr.MissingField) }\n        let tag = cursor.read_string()?\n")
         let mut i: i64 = 0
         while i < hir_i64(td.variant_len) {
             let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
@@ -469,12 +469,12 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
             let mut j: i64 = 0
             while j < hir_i64(v.payload_len) {
                 let ptid = hir.extra_u32.index_get(hir_i64(v.payload_start) + j)
-                buf_push_str(out, "            if !(try cursor.next_array_elem()) { return Err(JsonDecodeErr.MissingField) }\n            let __p" + i64_text(j) + " = ")
+                buf_push_str(out, "            if !(cursor.next_array_elem()?) { return Err(JsonDecodeErr.MissingField) }\n            let __p" + i64_text(j) + " = ")
                 hdrv_emit_json_decode_val(hir, out, ptid)
                 buf_push_str(out, "\n")
                 j += 1
             }
-            buf_push_str(out, "            if try cursor.next_array_elem() { return Err(JsonDecodeErr.InvalidSyntax) }\n            return Ok(" + tname + "." + vname)
+            buf_push_str(out, "            if cursor.next_array_elem()? { return Err(JsonDecodeErr.InvalidSyntax) }\n            return Ok(" + tname + "." + vname)
             if v.payload_len > 0 {
                 buf_push_str(out, "(")
                 j = 0
@@ -490,7 +490,7 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
         }
         buf_push_str(out, "        return Err(JsonDecodeErr.TypeMismatch)\n")
     }
-    buf_push_str(out, "    }\n    pub fn from_json_typed(raw: String) -> Result[" + tname + ", JsonDecodeErr] {\n        let cursor = JsonCursor.create(raw)\n        let value = try " + tname + ".decode_json(cursor)\n        try cursor.expect_eof()\n        return Ok(value)\n    }\n    pub fn from_json(raw: String) -> Result[" + tname + ", String] {\n        let res = " + tname + ".from_json_typed(raw)\n        return match res { Ok(v) => Ok(v), Err(_) => Err(" + hdrv_quote(tname + ": JSON decode error") + ") }\n    }\n}\n")
+    buf_push_str(out, "    }\n    pub fn from_json_typed(raw: String) -> Result[" + tname + ", JsonDecodeErr] {\n        let cursor = JsonCursor.create(raw)\n        let value = " + tname + ".decode_json(cursor)?\n        cursor.expect_eof()?\n        return Ok(value)\n    }\n    pub fn from_json(raw: String) -> Result[" + tname + ", String] {\n        let res = " + tname + ".from_json_typed(raw)\n        return match res { Ok(v) => Ok(v), Err(_) => Err(" + hdrv_quote(tname + ": JSON decode error") + ") }\n    }\n}\n")
 }
 
 // ── @derive(Error) Synthesis for TypedHir ─────────────────────────────────────
@@ -664,11 +664,11 @@ fn hdrv_emit_sql_row(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResol
         let is_opt = frow.kind == HIR_TY_OPT
         let inner_ty = if is_opt { frow.first } else { f.type_id }
         let inner_sp = hdrv_type_spelling(hir, inner_ty)
-        buf_push_str(out, "        let __sr" + i64_text(i) + " = try read(__sc" + i64_text(i) + ")\n")
+        buf_push_str(out, "        let __sr" + i64_text(i) + " = read(__sc" + i64_text(i) + ")?\n")
         if is_opt {
-            buf_push_str(out, "        let __sf" + i64_text(i) + ": Option[" + inner_sp + "] = match __sr" + i64_text(i) + " { .Null => None, __nn => Some(try " + inner_sp + ".scan_value(__nn)) }\n")
+            buf_push_str(out, "        let __sf" + i64_text(i) + ": Option[" + inner_sp + "] = match __sr" + i64_text(i) + " { .Null => None, __nn => Some(" + inner_sp + ".scan_value(__nn)?) }\n")
         } else {
-            buf_push_str(out, "        let __sf" + i64_text(i) + ": " + inner_sp + " = try " + inner_sp + ".scan_value(__sr" + i64_text(i) + ")\n")
+            buf_push_str(out, "        let __sf" + i64_text(i) + ": " + inner_sp + " = " + inner_sp + ".scan_value(__sr" + i64_text(i) + ")?\n")
         }
         i += 1
     }

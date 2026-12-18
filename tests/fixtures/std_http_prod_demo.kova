@@ -27,9 +27,9 @@ fn require(condition: bool, label: String) -> void {
 
 fn check_chunks() -> Result[void, HttpErr] {
     let chunks: []String = ["one", "", "two"]
-    let wire = try encode_http_chunks(chunks)
+    let wire = encode_http_chunks(chunks)?
     require(wire == "3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n", "chunk encoding")
-    require((try decode_http_chunks("3;tag=\"a b\"\r\none\r\n0\r\nChecksum: demo\r\n\r\n", 0)) ==
+    require((decode_http_chunks("3;tag=\"a b\"\r\none\r\n0\r\nChecksum: demo\r\n\r\n", 0)?) ==
         "one", "trailer and extension decoding")
     let conflict = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
     require(match parse_http_request(conflict) {
@@ -48,7 +48,7 @@ fn check_many_chunks() -> Result[void, HttpErr] {
         count += 1
     }
     builder.write_str("0\r\n\r\n") catch { return Err(HttpErr.MessageTooLarge) }
-    let decoded = try decode_http_chunks(builder.finish(), 0)
+    let decoded = decode_http_chunks(builder.finish(), 0)?
     require(byte_len(decoded) == count, "large number of one-byte chunks")
     return Ok(void)
 }
@@ -118,7 +118,7 @@ fn test_router() -> Result[void, HttpErr] {
     ]
     let mut router = HttpRouter.from_routes(routes)
     defer router.drop()
-    let extension = try parse_http_request("PROPFIND /orders/42 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let extension = parse_http_request("PROPFIND /orders/42 HTTP/1.1\r\nHost: localhost\r\n\r\n")?
     require(extension.method == "PROPFIND" && extension.method_kind() == None, "extension method preserved")
     let denied = router.handle(move extension)
     require(denied.response.status == 405 && denied.allow == "GET, POST, PUT, DELETE, HEAD", "extension method denied")
@@ -142,18 +142,18 @@ fn test_router() -> Result[void, HttpErr] {
     ]
     let mut chain = MiddlewareChain.create(hooks, demo_recover)
     defer chain.drop()
-    let request = try parse_http_request("GET /orders/42 HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: request-7\r\n\r\n")
+    let request = parse_http_request("GET /orders/42 HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: request-7\r\n\r\n")?
     let result = router.dispatch(move request, mut chain, demo_route)
     require((result.response.body_text() catch { "" }) == "42:request-7|log|request-7", "ordered middleware and injected id")
-    let missing = try parse_http_request("GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let missing = parse_http_request("GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n")?
     require(router.dispatch(move missing, mut chain, demo_route).response.status == 404, "automatic 404")
-    let mismatch = try parse_http_request("PATCH /orders/42 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let mismatch = parse_http_request("PATCH /orders/42 HTTP/1.1\r\nHost: localhost\r\n\r\n")?
     let refused = router.dispatch(move mismatch, mut chain, demo_route)
     require(refused.response.status == 405 && refused.allow == "GET, POST, PUT, DELETE, HEAD", "automatic 405 and Allow")
-    let bad = try parse_http_request("GET /error HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let bad = parse_http_request("GET /error HTTP/1.1\r\nHost: localhost\r\n\r\n")?
     let recovered = router.dispatch(move bad, mut chain, demo_route)
     require((recovered.response.body_text() catch { "" }) == "recovered|log|generated-42", "handler error recovery")
-    let invalid = try parse_http_request("GET /error HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: invalid\r\n\r\n")
+    let invalid = parse_http_request("GET /error HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: invalid\r\n\r\n")?
     let rejected = router.dispatch(move invalid, mut chain, demo_route)
     require((rejected.response.body_text() catch { "" }) == "invalid id|log|invalid", "short circuit")
     return Ok(void)
@@ -162,14 +162,14 @@ fn test_router() -> Result[void, HttpErr] {
 fn http_demo_serve_pair(move conn: HttpKeepAliveConn) -> Result[void, HttpErr] {
     defer conn.close()
     conn.set_timeouts(HttpTimeouts { read_header_ns: 1000000000, idle_ns: 1000000000 })
-    let Some(request) = (try conn.next_request()) else { return Err(HttpErr.Incomplete) }
+    let Some(request) = (conn.next_request()?) else { return Err(HttpErr.Incomplete) }
     require(request.path == "/orders/42" && (request.body_text() catch { "" }) == "first second", "receive chunked request")
     let chunks: []String = ["reply", " chunks"]
-    try conn.respond_chunked(HttpStatus.ok(), "text/plain", chunks, true)
-    let Some(next) = (try conn.next_request()) else { return Err(HttpErr.Incomplete) }
+    conn.respond_chunked(HttpStatus.ok(), "text/plain", chunks, true)?
+    let Some(next) = (conn.next_request()?) else { return Err(HttpErr.Incomplete) }
     require(next.method == "HEAD" && next.path == "/orders/43", "reuse connection for HEAD")
     let mut head_response = HttpResponse.ok("head body is omitted")
-    try conn.respond(mut head_response, false)
+    conn.respond(mut head_response, false)?
     return Ok(void)
 }
 
@@ -177,15 +177,15 @@ fn http_demo_client_pair(client: HttpClientConn) -> Result[void, HttpErr] {
     defer client.close()
     client.set_timeouts(HttpTimeouts { read_header_ns: 1000000000, idle_ns: 1000000000 })
     let chunks: []String = ["first", " second"]
-    let first = try client.request_chunked(.Post, "/orders/42", "text/plain", chunks)
+    let first = client.request_chunked(.Post, "/orders/42", "text/plain", chunks)?
     require(first.status == 200 && (first.body_text() catch { "" }) == "reply chunks", "receive chunked response")
-    let head = try client.request(.Head, "/orders/43", "", "")
+    let head = client.request(.Head, "/orders/43", "", "")?
     require(head.status == 200 && (head.body_text() catch { "" }) == "", "HEAD response has no body")
     return Ok(void)
 }
 
 fn test_http_exchange() -> Result[void, HttpErr] {
-    let server = try HttpServer.bind_loopback()
+    let server = HttpServer.bind_loopback()?
     let port = server.port()
     let manager = TaskMgr.isolated(1, 4)
     defer manager.destroy()
@@ -195,7 +195,7 @@ fn test_http_exchange() -> Result[void, HttpErr] {
         let conn = server.accept_conn() catch { require(false, "accept HTTP"); return }
         http_demo_serve_pair(move conn) catch { require(false, "HTTP server exchange") }
     }) catch { return Err(HttpErr.Incomplete) }
-    try http_demo_client_pair(try HttpClientConn.connect_loopback(port))
+    http_demo_client_pair(HttpClientConn.connect_loopback(port)?)?
     assert(scope.join().is_ok())
     return Ok(void)
 }
@@ -208,7 +208,7 @@ fn test_https_exchange() -> Result[void, HttpErr] {
     if !backend_available() { return Err(HttpErr.Tls(TlsErr.BackendUnavailable)) }
     let deadline = monotonic_now_ns() + 5000000000
     let config = TlsServerConfig { cert_file: cert, key_file: key, deadline_ns: deadline }
-    let server = try HttpsServer.bind("127.0.0.1", 0, config)
+    let server = HttpsServer.bind("127.0.0.1", 0, config)?
     let port = server.port()
     let manager = TaskMgr.isolated(1, 4)
     defer manager.destroy()
@@ -219,7 +219,7 @@ fn test_https_exchange() -> Result[void, HttpErr] {
         http_demo_serve_pair(move conn) catch { require(false, "HTTPS server exchange") }
     }) catch { return Err(HttpErr.Incomplete) }
     let client = TlsClientConfig { hostname: "localhost", ca_file: ca, deadline_ns: deadline }
-    try http_demo_client_pair(try HttpClientConn.connect_tls("127.0.0.1", port, client))
+    http_demo_client_pair(HttpClientConn.connect_tls("127.0.0.1", port, client)?)?
     assert(scope.join().is_ok())
     return Ok(void)
 }
@@ -241,10 +241,10 @@ impl HttpPeerHandler for DemoHandler {
 }
 
 fn demo_connect(port: u16, config: Option[TlsClientConfig]) -> Result[HttpClientConn, HttpErr] {
-    let client = try match config {
+    let client = (match config {
         Some(tls) => HttpClientConn.connect_tls("127.0.0.1", port, tls),
         None => HttpClientConn.connect_loopback(port),
-    }
+    })?
     client.set_timeouts(HttpTimeouts { read_header_ns: 1000000000, idle_ns: 1000000000 })
     return Ok(client)
 }
@@ -254,7 +254,7 @@ fn test_drain(move listener: DemoListener, config: Option[TlsClientConfig]) -> R
         DemoListener.Plain(server) => server.port(),
         DemoListener.Secure(server) => server.port(),
     }
-    let shutdown = try ServerShutdown.create()
+    let shutdown = ServerShutdown.create()?
     defer shutdown.close()
     let manager = TaskMgr.isolated(2, 8)
     defer manager.destroy()
@@ -270,9 +270,9 @@ fn test_drain(move listener: DemoListener, config: Option[TlsClientConfig]) -> R
         } catch { require(false, "serve and drain") }
     }) catch { return Err(HttpErr.Incomplete) }
 
-    let idle = try demo_connect(port, config)
+    let idle = demo_connect(port, config)?
     defer idle.close()
-    let warm = try idle.get("/warm")
+    let warm = idle.get("/warm")?
     require((warm.body_text() catch { "" }) == "ready", "establish an idle keep-alive connection")
 
     scope.spawn(move || {
@@ -299,29 +299,29 @@ fn test_drain(move listener: DemoListener, config: Option[TlsClientConfig]) -> R
 }
 
 fn check_draining() -> Result[void, HttpErr] {
-    try test_drain(DemoListener.Plain(try HttpServer.bind_loopback()), None)
+    test_drain(DemoListener.Plain(HttpServer.bind_loopback()?), None)?
     let ca = unsafe { keel_env_get("KEEL_HTTP_TLS_CA") }
     let cert = unsafe { keel_env_get("KEEL_HTTP_TLS_CERT") }
     let key = unsafe { keel_env_get("KEEL_HTTP_TLS_KEY") }
     if ca == "" || cert == "" || key == "" { return Ok(void) }
-    let server = try HttpsServer.bind("127.0.0.1", 0, TlsServerConfig.create(cert, key))
+    let server = HttpsServer.bind("127.0.0.1", 0, TlsServerConfig.create(cert, key))?
     let client = TlsClientConfig.create("localhost").with_ca(ca)
     return test_drain(DemoListener.Secure(move server), Some(client))
 }
 
 fn check_read_timeout() -> Result[void, HttpErr] {
-    let mut server = try HttpServer.bind_loopback()
+    let mut server = HttpServer.bind_loopback()?
     defer server.close()
-    let client = try HttpClientConn.connect_loopback(server.port())
+    let client = HttpClientConn.connect_loopback(server.port())?
     defer client.close()
-    let conn = try server.accept_conn()
+    let conn = server.accept_conn()?
     defer conn.close()
     conn.set_timeouts(HttpTimeouts { read_header_ns: 50000000, idle_ns: 1000000000 })
     require(match conn.next_request() {
         Err(HttpErr.Timeout) => true,
         _ => false,
     }, "silent first request returns HttpErr.Timeout")
-    require(match try conn.next_request() { None => true, Some(_) => false }, "timed-out connection stays closed")
+    require(match conn.next_request()? { None => true, Some(_) => false }, "timed-out connection stays closed")
     return Ok(void)
 }
 

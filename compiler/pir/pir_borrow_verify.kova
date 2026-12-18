@@ -293,15 +293,15 @@ fn pb_verify_function(pools: PirReadPools, pod: PirPod, types: PirRows[PirBorrow
                       may_suspend: DomainSet[String], loans: DomainMap[String, DomainVec[PirEffectContract]],
                       relays: DomainMap[String, DomainVec[PirEffectContract]],
                       contracts: DomainVec[PirEffectContract], pins: DomainVec[PirEffectContract]) -> Result[Option[i64], PirError] {
-    let body = try pb_read_body(pools, pod, types.len())
-    try pb_check_body(body)
+    let body = pb_read_body(pools, pod, types.len())?
+    pb_check_body(body)?
     let nodes = DomainVec[PirBorrowNode].new()
     let scoped_values = DomainSet[i64].create()
     let scoped_bindings = DomainSet[String].create()
-    let loan: Option[DomainVec[PirEffectContract]] = if loans.len() == 0 { None } else { loans.get(try pir_symbol(pools, pod.symbol_id)) }
+    let loan: Option[DomainVec[PirEffectContract]] = if loans.len() == 0 { None } else { loans.get(pir_symbol(pools, pod.symbol_id)?) }
     let environments = DomainSet[i64].create()
     if loan.is_some() {
-        pb_drain_environments(body, try pir_symbol(pools, pod.symbol_id), contracts, environments)
+        pb_drain_environments(body, pir_symbol(pools, pod.symbol_id)?, contracts, environments)
         // A mutable slot can never reuse a read-only declaration witness.
         for node in body.instructions {
             if node.opcode == "SET" || node.opcode == "set" {
@@ -317,7 +317,7 @@ fn pb_verify_function(pools: PirReadPools, pod: PirPod, types: PirRows[PirBorrow
         scoped_values: scoped_values, scoped_bindings: scoped_bindings }
     pb_scoped_propagate(flow)
     let entry = pb_block_entry(flow, 0, -1)
-    if pins.len() > 0 { try pb_apply_pins(body, nodes, pins) }
+    if pins.len() > 0 { pb_apply_pins(body, nodes, pins)? }
     return Ok(pir_live_borrow_at_suspend(nodes, entry))
 }
 
@@ -325,7 +325,7 @@ fn pb_suspend_set(pir: PirModule, contracts: DomainVec[PirEffectContract], mut m
     let pools = pir.read_pools()
     for pod in pools.pods {
         if (pod.effect_mask & PIR_EFFECT_SUSPEND) != 0 {
-            let _added = may_suspend.insert(try pir_symbol(pools, pod.symbol_id))
+            let _added = may_suspend.insert(pir_symbol(pools, pod.symbol_id)?)
         }
     }
     for contract in contracts {
@@ -350,33 +350,33 @@ pub fn pir_verify_semantics(pir: PirModule, contracts: DomainVec[PirEffectContra
     let mut t = if unsafe { keel_env_get("KOVA_PIR_TIMINGS") } == "1" { unsafe { keel_monotonic_now_ns() } } else { 0 }
     pir.mark_lowered()
     let pools = pir.read_pools()
-    try pir_verify_relations(pir)
+    pir_verify_relations(pir)?
     t = pb_prof_span(t, "sub_sem_relations")
-    let types = try pir.borrow_type_facts()
-    try pir_verify_exclusive(pools, types.len(), contracts)
+    let types = pir.borrow_type_facts()?
+    pir_verify_exclusive(pools, types.len(), contracts)?
     t = pb_prof_span(t, "sub_sem_exclusive")
     let pins = DomainVec[PirEffectContract].new()
     defer pins.drop()
-    try pb_collect_pins(pools, types.len(), contracts, pins)
+    pb_collect_pins(pools, types.len(), contracts, pins)?
     t = pb_prof_span(t, "sub_sem_pins")
-    if let Some(issue) = try pir_verify_scc(pir, contracts) { return Ok(Some(PirSemanticIssue.Effect(issue))) }
+    if let Some(issue) = pir_verify_scc(pir, contracts)? { return Ok(Some(PirSemanticIssue.Effect(issue))) }
     t = pb_prof_span(t, "sub_sem_scc")
     let mut may_suspend = DomainSet[String].create()
     defer may_suspend.drop()
-    try pb_suspend_set(pir, contracts, mut may_suspend)
+    pb_suspend_set(pir, contracts, mut may_suspend)?
     let relays = DomainMap[String, DomainVec[PirEffectContract]].new()
     defer {
         for pair in relays { pair.value.drop() }
         relays.drop()
     }
-    try pb_read_relays(pools, types, contracts, relays)
+    pb_read_relays(pools, types, contracts, relays)?
     let loans = DomainMap[String, DomainVec[PirEffectContract]].new()
     defer {
         for pair in loans { pair.value.drop() }
         loans.drop()
     }
     for contract in contracts {
-        if contract.loan_binding != "" { try pb_add_loan(loans, contract) }
+        if contract.loan_binding != "" { pb_add_loan(loans, contract)? }
     }
     for pair in loans {
         if pair.value.len() != pair.value.index_get(0).loan_count { return Err(PirError.InvalidRecord) }
@@ -400,11 +400,11 @@ pub fn pir_verify_semantics(pir: PirModule, contracts: DomainVec[PirEffectContra
             defer arena.destroy()
             let checked = with (mem: arena) { pb_verify_function(pools, pod, types, may_suspend, loans, relays, contracts, pins) }
             pir.record_fn_hir_watermark(arena.used())
-            if let Some(anchor) = try checked {
+            if let Some(anchor) = checked? {
                 let row = pools.insts.index_get(builtin.to[i64](pod.insts_start) + anchor)
                 let span: Option[PirSpan8] = if row.span_id == PIR_NONE { None }
                     else { pools.spans.get(builtin.to[i64](pod.spans_start) + builtin.to[i64](row.span_id)) }
-                found = Some(PirSemanticIssue.Borrow(PirBorrowIssue { span: span, symbol: try pir_symbol(pools, pod.symbol_id) }))
+                found = Some(PirSemanticIssue.Borrow(PirBorrowIssue { span: span, symbol: pir_symbol(pools, pod.symbol_id)? }))
                 break
             }
         }
@@ -526,7 +526,7 @@ fn pb_verify_suspend_pods_parallel(pir: PirModule, pools: PirReadPools, suspend_
             let row = pools.insts.index_get(builtin.to[i64](pod.insts_start) + res.anchor)
             let span: Option[PirSpan8] = if row.span_id == PIR_NONE { None }
                 else { pools.spans.get(builtin.to[i64](pod.spans_start) + builtin.to[i64](row.span_id)) }
-            return Ok(Some(PirSemanticIssue.Borrow(PirBorrowIssue { span: span, symbol: try pir_symbol(pools, pod.symbol_id) })))
+            return Ok(Some(PirSemanticIssue.Borrow(PirBorrowIssue { span: span, symbol: pir_symbol(pools, pod.symbol_id)? })))
         }
     }
     return Ok(None)
