@@ -1,0 +1,292 @@
+//! ForeignMemoryLedger ownership, detached snapshot, borrow accounting, and rollback tests.
+
+package tests.conformance.foreign_ledger_lifetime_test
+
+import rt.obs.ledger.{can_reclaim_canceled_region, init_owner_ledger}
+import std.sys.foreign_lease.{
+    FOREIGN_SUB_BUCKET_COUNT,
+    ForeignLedgerErr,
+    ForeignMemoryLedger,
+    ForeignMemoryLedgerSnapshot,
+    SUB_BUCKET_DATA,
+    SUB_BUCKET_FFI_ARROW,
+    SUB_BUCKET_INDEX,
+    SUB_BUCKET_NET_RX,
+    SUB_BUCKET_SCRATCH,
+    SUB_BUCKET_WAL,
+}
+
+fn sum_all_buckets(snapshot: ForeignMemoryLedgerSnapshot) -> i64 {
+    let mut total: i64 = 0
+    let mut slot: u8 = 0
+    while slot < FOREIGN_SUB_BUCKET_COUNT {
+        total += snapshot.sub_bucket_bytes(slot)
+        slot += 1
+    }
+    return total
+}
+
+@test("detached foreign ledger snapshots remain safely readable after owner destroy")
+fn test_snapshot_survives_owner_destroy() {
+    let mut owner = init_owner_ledger(91, 1, 57, 0)
+    owner.committed_bytes = 2048
+    owner.quiescent_verified = 1
+
+    let ledger = ForeignMemoryLedger.from_runtime(owner)
+    let (after_data, data_lease) = ledger.register_foreign(256, 1)
+    let (after_arrow, arrow_lease) = ledger.register_foreign_sub_bucket(512, 2, SUB_BUCKET_FFI_ARROW)
+    let live_snapshot = ledger.snapshot()
+
+    assert_eq(after_data.external_registered_bytes, 256)
+    assert_eq(after_data.live_leases, 1)
+    assert_eq(after_arrow.external_registered_bytes, 768)
+    assert_eq(after_arrow.live_leases, 2)
+    assert_eq(ledger.runtime_ledger().external_borrows_active, 2)
+    assert(!can_reclaim_canceled_region(ledger.runtime_ledger()))
+
+    let after_first_release = ledger.release_foreign(data_lease)
+    assert_eq(after_first_release.external_registered_bytes, 512)
+    assert_eq(after_first_release.live_leases, 1)
+    assert_eq(ledger.runtime_ledger().external_borrows_active, 1)
+    assert(!can_reclaim_canceled_region(ledger.runtime_ledger()))
+
+    let settled = ledger.release_foreign(arrow_lease)
+    assert_eq(settled.external_registered_bytes, 0)
+    assert_eq(settled.live_leases, 0)
+    assert_eq(ledger.runtime_ledger().external_borrows_active, 0)
+    assert(can_reclaim_canceled_region(ledger.runtime_ledger()))
+
+    // Consume the unique owner and free its heap ForeignState.
+    ledger.destroy()
+
+    // Pure-value snapshots must remain valid and readable without touching freed state.
+    assert_eq(live_snapshot.owner_ledger_id, 91)
+    assert_eq(live_snapshot.managed_bytes, 2048)
+    assert_eq(live_snapshot.external_registered_bytes, 768)
+    assert_eq(live_snapshot.live_leases, 2)
+    assert_eq(live_snapshot.sub_bucket_bytes(SUB_BUCKET_DATA), 256)
+    assert_eq(live_snapshot.sub_bucket_bytes(SUB_BUCKET_FFI_ARROW), 512)
+    let (dom_bucket, dom_bytes) = live_snapshot.dominant_sub_bucket()
+    assert_eq(dom_bucket, SUB_BUCKET_FFI_ARROW)
+    assert_eq(dom_bytes, 512)
+    assert_eq(live_snapshot.unattributed_offheap_gap(4096), 1280)
+    assert_eq(live_snapshot.unattributed_offheap_gap_bytes(4096), 1280)
+    assert_eq(sum_all_buckets(live_snapshot), live_snapshot.external_registered_bytes)
+
+    assert_eq(after_arrow.external_registered_bytes, 768)
+    assert_eq(settled.external_registered_bytes, 0)
+    assert_eq(settled.sub_bucket_bytes(SUB_BUCKET_DATA), 0)
+    assert_eq(settled.sub_bucket_bytes(SUB_BUCKET_FFI_ARROW), 0)
+    assert_eq(settled.unattributed_offheap_gap(4096), 2048)
+    assert_eq(sum_all_buckets(settled), 0)
+}
+
+@test("zero and negative byte registrations do not acquire runtime borrows or block destroy")
+fn test_zero_and_negative_byte_registrations() {
+    let mut owner = init_owner_ledger(92, 1, 57, 0)
+    owner.quiescent_verified = 1
+    let ledger = ForeignMemoryLedger.from_runtime(owner)
+    defer ledger.destroy()
+
+    let (snap0, lease0) = ledger.register_foreign(0, 10)
+    let (snap_neg, lease_neg) = ledger.register_foreign_sub_bucket(-128, 11, SUB_BUCKET_WAL)
+    let try_res = ledger.try_register_foreign(0, 12) catch { assert(false); return }
+    let (snap_try, lease_try) = try_res
+
+    assert_eq(lease0.byte_count(), 0)
+    assert_eq(lease_neg.byte_count(), 0)
+    assert_eq(lease_try.byte_count(), 0)
+    assert(lease0.belongs_to(ledger))
+    assert(lease_neg.belongs_to(ledger))
+    assert(lease_try.belongs_to(ledger))
+
+    assert_eq(snap0.external_registered_bytes, 0)
+    assert_eq(snap0.live_leases, 0)
+    assert_eq(snap_neg.external_registered_bytes, 0)
+    assert_eq(snap_neg.live_leases, 0)
+    assert_eq(snap_try.external_registered_bytes, 0)
+    assert_eq(snap_try.live_leases, 0)
+    assert_eq(ledger.runtime_ledger().external_borrows_active, 0)
+    assert(can_reclaim_canceled_region(ledger.runtime_ledger()))
+
+    // Releasing zero-byte leases (including replays) is a safe no-op.
+    let after0 = ledger.release_foreign(lease0)
+    let after0_replay = ledger.release_foreign(lease0)
+    let after_neg = ledger.release_foreign(lease_neg)
+    assert_eq(after0.external_registered_bytes, 0)
+    assert_eq(after0_replay.external_registered_bytes, 0)
+    assert_eq(after_neg.external_registered_bytes, 0)
+    assert_eq(ledger.runtime_ledger().external_borrows_active, 0)
+    // Intentionally leave `lease_try` (0 bytes) unreleased to verify destroy succeeds.
+}
+
+@test("replayed leases and wrong owners never double-decrement accounting or runtime borrows")
+fn test_replay_and_wrong_owner_rejection() {
+    let mut owner_a = init_owner_ledger(93, 1, 57, 0)
+    owner_a.quiescent_verified = 1
+    let mut owner_b = init_owner_ledger(93, 2, 57, 0)
+    owner_b.quiescent_verified = 1
+
+    let ledger_a = ForeignMemoryLedger.from_runtime(owner_a)
+    defer ledger_a.destroy()
+    let ledger_b = ForeignMemoryLedger.from_runtime(owner_b)
+    defer ledger_b.destroy()
+
+    let (_, lease1) = ledger_a.register_foreign(100, 1)
+    let (both, lease2) = ledger_a.register_foreign_sub_bucket(200, 2, SUB_BUCKET_INDEX)
+    assert_eq(both.external_registered_bytes, 300)
+    assert_eq(both.live_leases, 2)
+    assert(lease1.belongs_to(ledger_a))
+    assert(!lease1.belongs_to(ledger_b))
+
+    // Wrong owner rejects the lease without affecting either ledger.
+    let b_snap = ledger_b.release_foreign(lease1)
+    assert_eq(b_snap.external_registered_bytes, 0)
+    assert_eq(b_snap.live_leases, 0)
+    assert_eq(ledger_a.snapshot().external_registered_bytes, 300)
+    assert_eq(ledger_a.snapshot().live_leases, 2)
+    assert_eq(ledger_a.runtime_ledger().external_borrows_active, 2)
+
+    // First valid release decrements once; replays are no-ops.
+    let once = ledger_a.release_foreign(lease1)
+    assert_eq(once.external_registered_bytes, 200)
+    assert_eq(once.live_leases, 1)
+    assert_eq(ledger_a.runtime_ledger().external_borrows_active, 1)
+    assert(!can_reclaim_canceled_region(ledger_a.runtime_ledger()))
+
+    let replay1 = ledger_a.release_foreign(lease1)
+    let replay2 = ledger_a.release_foreign(lease1)
+    assert_eq(replay1.external_registered_bytes, 200)
+    assert_eq(replay1.live_leases, 1)
+    assert_eq(replay2.external_registered_bytes, 200)
+    assert_eq(replay2.live_leases, 1)
+    assert_eq(ledger_a.runtime_ledger().external_borrows_active, 1)
+    assert(!can_reclaim_canceled_region(ledger_a.runtime_ledger()))
+
+    // Releasing the final valid lease authorizes reclamation.
+    let settled = ledger_a.release_foreign(lease2)
+    assert_eq(settled.external_registered_bytes, 0)
+    assert_eq(settled.live_leases, 0)
+    assert_eq(ledger_a.runtime_ledger().external_borrows_active, 0)
+    assert(can_reclaim_canceled_region(ledger_a.runtime_ledger()))
+}
+
+@test("external_registered_bytes always equals the sum of all sub-buckets")
+fn test_bucket_sum_matches_external_registered_bytes() {
+    let ledger = ForeignMemoryLedger.create(94)
+    defer ledger.destroy()
+
+    let (s1, l1) = ledger.register_foreign_sub_bucket(64, 1, SUB_BUCKET_DATA)
+    assert_eq(sum_all_buckets(s1), s1.external_registered_bytes)
+    let (s2, l2) = ledger.register_foreign_sub_bucket(128, 2, SUB_BUCKET_INDEX)
+    assert_eq(sum_all_buckets(s2), s2.external_registered_bytes)
+    let (s3, l3) = ledger.register_foreign_sub_bucket(256, 3, SUB_BUCKET_WAL)
+    assert_eq(sum_all_buckets(s3), s3.external_registered_bytes)
+    let (s4, l4) = ledger.register_foreign_sub_bucket(512, 4, SUB_BUCKET_NET_RX)
+    assert_eq(sum_all_buckets(s4), s4.external_registered_bytes)
+    let (s5, l5) = ledger.register_foreign_sub_bucket(1024, 5, SUB_BUCKET_SCRATCH)
+    assert_eq(sum_all_buckets(s5), s5.external_registered_bytes)
+    // Slot wrapping (& 15) maps 16 + SUB_BUCKET_DATA back into SUB_BUCKET_DATA.
+    let (s6, l6) = ledger.register_foreign_sub_bucket(32, 6, 16 + SUB_BUCKET_DATA)
+    assert_eq(s6.sub_bucket_bytes(SUB_BUCKET_DATA), 96)
+    assert_eq(s6.external_registered_bytes, 2016)
+    assert_eq(sum_all_buckets(s6), s6.external_registered_bytes)
+
+    let r1 = ledger.release_foreign(l3)
+    assert_eq(sum_all_buckets(r1), r1.external_registered_bytes)
+    let r2 = ledger.release_foreign(l6)
+    assert_eq(r2.sub_bucket_bytes(SUB_BUCKET_DATA), 64)
+    assert_eq(sum_all_buckets(r2), r2.external_registered_bytes)
+    let r2_replay = ledger.release_foreign(l6)
+    assert_eq(sum_all_buckets(r2_replay), r2_replay.external_registered_bytes)
+    let r3 = ledger.release_foreign(l1)
+    assert_eq(sum_all_buckets(r3), r3.external_registered_bytes)
+    let r4 = ledger.release_foreign(l5)
+    assert_eq(sum_all_buckets(r4), r4.external_registered_bytes)
+    let r5 = ledger.release_foreign(l2)
+    assert_eq(sum_all_buckets(r5), r5.external_registered_bytes)
+    let r6 = ledger.release_foreign(l4)
+    assert_eq(r6.external_registered_bytes, 0)
+    assert_eq(r6.live_leases, 0)
+    assert_eq(sum_all_buckets(r6), 0)
+}
+
+@test("overflow and runtime borrow failure roll back runtime borrows and claim allocations")
+fn test_overflow_and_runtime_borrow_failure_rollback() {
+    let mut owner = init_owner_ledger(95, 1, 57, 0)
+    owner.quiescent_verified = 1
+    let ledger = ForeignMemoryLedger.from_runtime(owner)
+    defer ledger.destroy()
+
+    let near_max: i64 = 9223372036854775807 - 64
+    let (base_snap, base_lease) = ledger.register_foreign(near_max, 1)
+    assert_eq(base_snap.external_registered_bytes, near_max)
+    assert_eq(base_snap.live_leases, 1)
+    assert_eq(ledger.runtime_ledger().external_borrows_active, 1)
+
+    // Overflowing registration must release the pre-acquired runtime borrow and free the claim node.
+    match ledger.try_register_foreign_sub_bucket(65, 2, SUB_BUCKET_FFI_ARROW) {
+        Err(ForeignLedgerErr.ByteOverflow) => {},
+        _ => assert(false),
+    }
+    let after_overflow = ledger.snapshot()
+    assert_eq(after_overflow.external_registered_bytes, near_max)
+    assert_eq(after_overflow.live_leases, 1)
+    assert_eq(after_overflow.sub_bucket_bytes(SUB_BUCKET_FFI_ARROW), 0)
+    assert_eq(sum_all_buckets(after_overflow), near_max)
+    assert_eq(ledger.runtime_ledger().external_borrows_active, 1)
+
+    let settled = ledger.release_foreign(base_lease)
+    assert_eq(settled.external_registered_bytes, 0)
+    assert_eq(settled.live_leases, 0)
+    assert_eq(ledger.runtime_ledger().external_borrows_active, 0)
+    assert(can_reclaim_canceled_region(ledger.runtime_ledger()))
+
+    // Runtime borrow limit exhaustion must free the allocated claim node without mutating state.
+    let mut saturated = init_owner_ledger(96, 1, 57, 0)
+    saturated.external_borrows_active = 4294967295
+    let ledger_sat = ForeignMemoryLedger.from_runtime(saturated)
+    defer ledger_sat.destroy()
+    match ledger_sat.try_register_foreign(128, 3) {
+        Err(ForeignLedgerErr.RuntimeBorrowFailed) => {},
+        _ => assert(false),
+    }
+    assert_eq(ledger_sat.snapshot().external_registered_bytes, 0)
+    assert_eq(ledger_sat.snapshot().live_leases, 0)
+}
+
+@test("runtime reclamation remains blocked until the last valid foreign borrow is released")
+fn test_last_borrow_gates_reclamation_across_shared_runtime_owners() {
+    let mut owner = init_owner_ledger(97, 7, 57, 0)
+    owner.quiescent_verified = 1
+
+    let first = ForeignMemoryLedger.from_runtime(owner)
+    defer first.destroy()
+    let second = ForeignMemoryLedger.from_runtime(owner)
+    defer second.destroy()
+
+    let (_, f1) = first.register_foreign(64, 1)
+    let (_, f2) = first.register_foreign(128, 2)
+    let (_, s1) = second.register_foreign(256, 3)
+    assert_eq(first.runtime_ledger().external_borrows_active, 3)
+    assert(!can_reclaim_canceled_region(owner))
+
+    let _ = first.release_foreign(f1)
+    let _ = first.release_foreign(f1) // replay
+    assert_eq(first.runtime_ledger().external_borrows_active, 2)
+    assert(!can_reclaim_canceled_region(owner))
+
+    let _ = second.release_foreign(s1)
+    let _ = second.release_foreign(s1) // replay
+    assert_eq(first.runtime_ledger().external_borrows_active, 1)
+    assert(!can_reclaim_canceled_region(owner))
+    assert(!can_reclaim_canceled_region(first.runtime_ledger()))
+
+    let final_snap = first.release_foreign(f2)
+    assert_eq(final_snap.external_registered_bytes, 0)
+    assert_eq(final_snap.live_leases, 0)
+    assert_eq(first.runtime_ledger().external_borrows_active, 0)
+    assert(can_reclaim_canceled_region(owner))
+    assert(can_reclaim_canceled_region(first.runtime_ledger()))
+    assert(can_reclaim_canceled_region(second.runtime_ledger()))
+}
