@@ -1,0 +1,190 @@
+//! An attached session owns one reference to each native watch until EOF.
+package kova_stage1
+
+import daemon_protocol
+import daemon_worker
+import host_uds
+import runtime_abi
+import stage1.storage.vec.{DomainVec}
+import std.json.{JsonBuilder}
+import std.mem.{ArenaMgr}
+import std.text.{copy_string}
+
+struct WatchRoot {
+    path: String,
+    handle: i64,
+    refs: i64,
+    slot: i32,
+}
+
+pub struct WatchSet {
+    roots: DomainVec[WatchRoot],
+    history: DomainVec[String],
+}
+
+pub fn session_watches() -> WatchSet {
+    return WatchSet { roots: DomainVec[WatchRoot].new(), history: DomainVec[String].new() }
+}
+
+fn daemon_copy_session_to_arena(server_arena: ArenaMgr, session_id: String, req: DaemonRequest) -> DaemonDevSession {
+    return with (mem: server_arena) {
+        let watch = DomainVec[String].new()
+        for p in req.watch_paths { watch.push(copy_string(p)) }
+        DaemonDevSession {
+            fd: -1, slot: -1,
+            session_id: copy_string(session_id),
+            workspace_root: copy_string(req.workspace_root),
+            target: copy_string(req.target),
+            hotpatch_sock: copy_string(req.hotpatch_sock),
+            watch_paths: watch,
+        }
+    }
+}
+
+fn root_index(roots: DomainVec[WatchRoot], path: String) -> i64 {
+    let mut i: i64 = 0
+    while i < roots.len() {
+        if roots.index_get(i).path == path { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn release_root(roots: DomainVec[WatchRoot], path: String) {
+    let i = root_index(roots, path)
+    if i < 0 { return }
+    let mut root = roots.index_get(i)
+    root.refs -= 1
+    if root.refs > 0 { roots.set(i, root); return }
+    unsafe { kd_unwatch(root.handle) }
+    roots.set(i, roots.index_get(roots.len() - 1))
+    let _ = roots.pop()
+}
+
+pub fn daemon_register_session(arena: ArenaMgr, watches: WatchSet, sessions: DomainVec[DaemonDevSession],
+                               req: DaemonRequest, next_id: i64, fd: i32) -> (String, i64) {
+    let counter = if req.session_id == "" { next_id + 1 } else { next_id }
+    let id = if req.session_id == "" { "dev-" + i64_text(counter) } else { req.session_id }
+    let mut session = daemon_copy_session_to_arena(arena, id, req)
+    session.fd = fd
+    let roots = watches.roots
+    if fd >= 0 {
+        let mut added: i64 = 0
+        for path in session.watch_paths {
+            let i = root_index(roots, path)
+            if i >= 0 {
+                let mut root = roots.index_get(i)
+                root.refs += 1
+                roots.set(i, root)
+            } else {
+                let handle = unsafe { kd_watch(path) }
+                if handle == 0 { break }
+                roots.push(WatchRoot { path: path, refs: 1, handle: handle, slot: -1 })
+            }
+            added += 1
+        }
+        if added == 0 || added != session.watch_paths.len() {
+            while added > 0 {
+                added -= 1
+                release_root(roots, session.watch_paths.index_get(added))
+            }
+            daemon_dev_session_destroy(session)
+            return ("", counter)
+        }
+    }
+    let _ = daemon_unregister_session(watches, sessions, id)
+    sessions.push(session)
+    return (id, counter)
+}
+
+pub fn daemon_unregister_session(watches: WatchSet, sessions: DomainVec[DaemonDevSession], id: String) -> bool {
+    let mut i: i64 = 0
+    while i < sessions.len() {
+        let s = sessions.index_get(i)
+        if s.session_id == id {
+            if s.fd >= 0 {
+                for path in s.watch_paths { release_root(watches.roots, path) }
+                host_uds_close(s.fd)
+            }
+            if watches.history.len() == 16 {
+                let mut j: i64 = 1
+                while j < 16 {
+                    watches.history.set(j - 1, watches.history.index_get(j))
+                    j += 1
+                }
+                let _ = watches.history.pop()
+            }
+            watches.history.push(s.session_id)
+            daemon_dev_session_destroy(s)
+            sessions.set(i, sessions.index_get(sessions.len() - 1))
+            let _ = sessions.pop()
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+pub fn session_interest(watches: WatchSet, sessions: DomainVec[DaemonDevSession]) {
+    let mut i: i64 = 0
+    while i < watches.roots.len() {
+        let mut root = watches.roots.index_get(i)
+        root.slot = unsafe { kd_add(kd_watch_fd(root.handle)) }
+        watches.roots.set(i, root)
+        i += 1
+    }
+    i = 0
+    while i < sessions.len() {
+        let mut session = sessions.index_get(i)
+        if session.fd >= 0 {
+            session.slot = unsafe { kd_add(session.fd) }
+            sessions.set(i, session)
+        }
+        i += 1
+    }
+}
+
+pub fn session_service(watches: WatchSet, sessions: DomainVec[DaemonDevSession]) {
+    for root in watches.roots {
+        if unsafe { kd_ready(root.slot) } != 0 { unsafe { kd_drain(root.handle) } }
+    }
+    let mut i = sessions.len()
+    while i > 0 {
+        i -= 1
+        let session = sessions.index_get(i)
+        if session.fd < 0 { continue }
+        let mut closed = unsafe { kd_ready(session.slot) } != 0
+        if !closed {
+            for path in session.watch_paths {
+                let root = watches.roots.index_get(root_index(watches.roots, path))
+                if unsafe { kd_ready(root.slot) } != 0 {
+                    closed = !daemon_send(session.fd, KD_EVENT, path, daemon_deadline_ms(100))
+                    break
+                }
+            }
+        }
+        if closed { let _ = daemon_unregister_session(watches, sessions, session.session_id) }
+    }
+}
+
+pub fn session_close(watches: WatchSet, sessions: DomainVec[DaemonDevSession]) {
+    while !sessions.is_empty() {
+        let _ = daemon_unregister_session(watches, sessions, sessions.index_get(0).session_id)
+    }
+    sessions.drop()
+    watches.roots.drop()
+    watches.history.drop()
+}
+
+pub fn session_status(watches: WatchSet, base: String) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_i64("watch_roots", watches.roots.len())
+    json.begin_field_array("session_history")
+    for id in watches.history { json.elem_str(id) }
+    json.end_array()
+    json.end_object()
+    let extra = json.finish()
+    return str_slice(base, 0, str_len(base) - 1) + "," + str_slice(extra, 1, str_len(extra))
+}

@@ -567,6 +567,37 @@ class KovaDaemonTests(unittest.TestCase):
         self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         self.assertFalse(sock_path.exists())
 
+    def test_shared_watch_root_push_and_disconnect(self):
+        sock = self._sock()
+        env = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock))
+        start = subprocess.check_output([KOVA, "daemon", "start", "--json"], env=env, timeout=20)
+        digest = json.loads(start)["compiler_digest"].encode()
+
+        def attach(index):
+            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(conn.close)
+            conn.settimeout(5)
+            conn.connect(str(sock))
+            for kind, data in [(1, digest), (3, json.dumps({
+                "protocol_version": 2, "op": "dev_attach", "session_id": f"dev-{index}",
+                "watch_paths": [str(self.root.resolve())],
+            }).encode())]:
+                conn.sendall(struct.pack("<IBBH", len(data), 2, kind, 1) + data)
+                n, version, tag, stream = struct.unpack("<IBBH", conn.recv(8, socket.MSG_WAITALL))
+                body = conn.recv(n, socket.MSG_WAITALL)
+                self.assertEqual((version, tag, stream), (2, 2, 1), body)
+            return conn
+
+        a, b = attach(1), attach(2)
+        self.assertEqual(_uds_rpc(sock, {"op": "status", "protocol_version": 2})["watch_roots"], 1)
+        a.close()
+        (self.root / "new.kova").write_text("package changed\\n")
+        n, version, tag, stream = struct.unpack("<IBBH", b.recv(8, socket.MSG_WAITALL))
+        self.assertEqual((version, tag, stream), (2, 6, 1))
+        self.assertEqual(b.recv(n, socket.MSG_WAITALL).decode(), str(self.root.resolve()))
+        b.close()
+        self.assertEqual(_uds_rpc(sock, {"op": "status", "protocol_version": 2})["watch_roots"], 0)
+
     def test_singleflight_survives_leader_interrupt(self):
         sock = self._sock()
         env = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock), KOVA_DAEMON="1", KOVA_DAEMON_STRICT="1")

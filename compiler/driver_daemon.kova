@@ -4,6 +4,7 @@ package kova_stage1
 import build_cas
 import daemon_protocol
 import daemon_worker
+import daemon_session
 import daemon_scheduler
 import driver_cli
 import driver_daemon_query
@@ -162,61 +163,6 @@ fn daemon_ping(sock_path: String, timeout_ms: i64) -> Result[DaemonPingResponse,
     return daemon_decode_ping_response(raw)
 }
 
-fn daemon_copy_session_to_arena(server_arena: ArenaMgr, session_id: String, req: DaemonRequest) -> DaemonDevSession {
-    return with (mem: server_arena) {
-        let watch = DomainVec[String].new()
-        for p in req.watch_paths { watch.push(copy_string(p)) }
-        DaemonDevSession {
-            session_id: copy_string(session_id),
-            workspace_root: copy_string(req.workspace_root),
-            target: copy_string(req.target),
-            hotpatch_sock: copy_string(req.hotpatch_sock),
-            watch_paths: watch,
-        }
-    }
-}
-
-fn daemon_register_session(server_arena: ArenaMgr, sessions: DomainVec[DaemonDevSession],
-                           req: DaemonRequest, next_id: i64) -> (String, i64) {
-    let mut id = req.session_id
-    let mut counter = next_id
-    if id == "" {
-        counter += 1
-        id = "dev-" + i64_text(counter)
-    }
-    let copied = daemon_copy_session_to_arena(server_arena, id, req)
-    let mut i: i64 = 0
-    while i < sessions.len() {
-        if sessions.index_get(i).session_id == id {
-            let old = sessions.index_get(i)
-            daemon_dev_session_destroy(old)
-            sessions.set(i, copied)
-            return (id, counter)
-        }
-        i += 1
-    }
-    sessions.push(copied)
-    return (id, counter)
-}
-
-fn daemon_unregister_session(sessions: DomainVec[DaemonDevSession], session_id: String) -> bool {
-    let mut i: i64 = 0
-    while i < sessions.len() {
-        if sessions.index_get(i).session_id == session_id {
-            let removed = sessions.index_get(i)
-            daemon_dev_session_destroy(removed)
-            let last = sessions.len() - 1
-            if i < last {
-                sessions.set(i, sessions.index_get(last))
-            }
-            let _ = sessions.pop()
-            return true
-        }
-        i += 1
-    }
-    return false
-}
-
 struct DaemonConnOutcome {
     stop_after: bool,
     requests_served: i64,
@@ -227,7 +173,7 @@ struct DaemonConnOutcome {
 fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
                             pid: i64, sock_path: String, compiler_exe: String, compiler_digest: String,
                             start_ms: i64, idle_ttl_ms: i64,
-                            pool: Scheduler,
+                            pool: Scheduler, watches: WatchSet,
                             sessions: DomainVec[DaemonDevSession],
                             query_state: DaemonQueryState, workspaces: DomainVec[WorkspaceDb],
                             mut requests_served: i64, mut next_session_num: i64, mut last_activity_ms: i64) -> DaemonConnOutcome {
@@ -262,7 +208,7 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
         let uptime = daemon_now_ms() - start_ms
         let qstatus = daemon_query_status(if workspaces.is_empty() { query_state } else { workspaces.index_get(workspaces.len() - 1).state })
         let base = daemon_encode_status_response_with_query(pid, sock_path, compiler_digest, uptime, requests_served, idle_ttl_ms, sessions, qstatus)
-        let resp = scheduler_status(pool, base)
+        let resp = scheduler_status(pool, session_status(watches, base))
         let _ = daemon_send_frame(client_fd, resp, daemon_deadline_ms(5000))
         return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
     }
@@ -271,16 +217,22 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
         let _ = daemon_send_frame(client_fd, resp, daemon_deadline_ms(5000))
         return DaemonConnOutcome { stop_after: true, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
     }
-    if req.op == "dev_register" {
-        let (sid, next_num) = daemon_register_session(server_arena, sessions, req, next_session_num)
+    if req.op == "dev_register" || req.op == "dev_attach" {
+        let fd = if req.op == "dev_attach" { client_fd } else { -1 }
+        let (sid, next_num) = daemon_register_session(server_arena, watches, sessions, req, next_session_num, fd)
         next_session_num = next_num
         last_activity_ms = daemon_now_ms()
-        let resp = daemon_encode_dev_session_response(sid, false, sessions.len())
-        let _ = daemon_send_frame(client_fd, resp, daemon_deadline_ms(5000))
+        if sid == "" {
+            let _ = daemon_send_frame(client_fd, daemon_encode_error_response("cannot watch dev roots"), daemon_deadline_ms(500))
+        } else {
+            let resp = daemon_encode_dev_session_response(sid, false, sessions.len())
+            retained = fd >= 0
+            let _ = daemon_send(client_fd, if retained { KD_ACK } else { KD_RESPONSE_END }, resp, daemon_deadline_ms(500))
+        }
         return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
     }
     if req.op == "dev_unregister" {
-        let removed = daemon_unregister_session(sessions, req.session_id)
+        let removed = daemon_unregister_session(watches, sessions, req.session_id)
         last_activity_ms = daemon_now_ms()
         let resp = daemon_encode_dev_session_response(req.session_id, removed, sessions.len())
         let _ = daemon_send_frame(client_fd, resp, daemon_deadline_ms(5000))
@@ -356,11 +308,9 @@ fn driver_daemon_serve(ready_fd: i32, sock_override: String, idle_secs: i64,
         let idle_ttl_ms = if idle_secs > 0 { idle_secs * 1000 } else { 0 }
         let mut requests_served: i64 = 0
         let mut next_session_num: i64 = 0
+        let watches = session_watches()
         let sessions = DomainVec[DaemonDevSession].new()
-        defer {
-            for s in sessions { daemon_dev_session_destroy(s) }
-            sessions.drop()
-        }
+        defer session_close(watches, sessions)
 
         if ready_fd >= 0 && unsafe { kd_ready_fd(ready_fd) } == 0 { return DRIVER_FAILURE }
         let mut running = true
@@ -379,8 +329,12 @@ fn driver_daemon_serve(ready_fd: i32, sock_override: String, idle_secs: i64,
                 scheduler_dispatch(pool, compiler_exe)
                 let listener = unsafe { kd_add(listen_fd) }
                 scheduler_interest(pool)
+                session_interest(watches, sessions)
                 let count = unsafe { kd_poll(200) }
-                if count > 0 { scheduler_service(pool) }
+                if count > 0 {
+                    scheduler_service(pool)
+                    session_service(watches, sessions)
+                }
                 count > 0 && unsafe { kd_ready(listener) } != 0
             }
             tick.destroy()
@@ -391,7 +345,7 @@ fn driver_daemon_serve(ready_fd: i32, sock_override: String, idle_secs: i64,
             let conn_arena = ArenaMgr.unbounded()
             let outcome = with (mem: conn_arena) {
                 daemon_handle_connection(client_fd, server_arena, pid, sock_path, compiler_exe, compiler_digest,
-                    start_ms, idle_ttl_ms, pool, sessions, query_state, workspaces,
+                    start_ms, idle_ttl_ms, pool, watches, sessions, query_state, workspaces,
                     requests_served, next_session_num, last_activity_ms)
             }
             conn_arena.destroy()
