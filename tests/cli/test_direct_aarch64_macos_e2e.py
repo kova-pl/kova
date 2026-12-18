@@ -89,7 +89,7 @@ class DirectAarch64MacOsE2E(unittest.TestCase):
 
             backend_flag = "--backend=direct-strict" if strict else "--backend=direct"
             r_dir = subprocess.run(
-                [str(self.kova), "build", backend_flag, str(src), "-o", str(bin_direct), "--keep-obj", str(obj_direct)],
+                [str(self.kova), "build", backend_flag, "--opt=0", str(src), "-o", str(bin_direct), "--keep-obj", str(obj_direct)],
                 env=self.base_env(p / "cache-direct", extra_env),
                 capture_output=True,
                 text=True,
@@ -120,6 +120,28 @@ class DirectAarch64MacOsE2E(unittest.TestCase):
             self.assertEqual(run_dir.returncode, run_llvm.returncode, f"exit code mismatch for {name}")
             self.assertEqual(run_dir.stdout, run_llvm.stdout, f"stdout mismatch for {name}")
             return run_dir.stdout, r_dir.stderr
+
+    def test_marker_vtable_scope_arena(self) -> None:
+        out, trace = self.build_and_compare(
+            "marker_vtable",
+            """
+import std.mem.{BitwiseCopy}
+import std.mem.scope_arena.{ScopeArena}
+
+@derive(BitwiseCopy)
+struct OrderNode { id: i64 }
+
+fn main() {
+    let mut arena = ScopeArena.named(1024, "orders") catch { return }
+    let item = arena.alloc_pod[OrderNode](OrderNode { id: 42 }) catch { return }
+    let node = arena.get[OrderNode](item) catch { return }
+    print_i64(node.id)
+}
+""",
+            strict=False,
+        )
+        self.assertIn("backend=direct-aarch64", trace)
+        self.assertEqual(out, "42\n")
 
     def test_01_hello_and_strings(self) -> None:
         out, _ = self.build_and_compare(
