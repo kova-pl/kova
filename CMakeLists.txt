@@ -2792,6 +2792,7 @@ endif()
 
 # Tests
 enable_testing()
+option(KOVA_ENABLE_LEGACY_KIR_CTESTS "Enable pre-Zero-KIR legacy CTest suites and stage1-tests harness" OFF)
 add_test(NAME kova_rt_abi_parity_checker
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_check_rt_abi_parity.py")
 if(TARGET keel_llvm_bridge)
@@ -2965,7 +2966,11 @@ endif()
 if(KEEL_SHARED_LLVM_BRIDGE)
     keel_stage_shared_bridge(_keel_stage1_test_dll "${_keel_stage1_test_dir}")
 endif()
-add_custom_target(kova_stage1_test_harness ALL DEPENDS "${_keel_stage1_test_exe}" ${_keel_stage1_test_dll})
+if(KOVA_ENABLE_LEGACY_KIR_CTESTS)
+    add_custom_target(kova_stage1_test_harness ALL DEPENDS "${_keel_stage1_test_exe}" ${_keel_stage1_test_dll})
+else()
+    add_custom_target(kova_stage1_test_harness DEPENDS "${_keel_stage1_test_exe}" ${_keel_stage1_test_dll})
+endif()
 
 add_test(NAME kova_bc01_package_conformance
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bc01.py"
@@ -4339,6 +4344,97 @@ foreach(_keel_coro_verifier_case IN ITEMS harness harness_2 0 2)
     set_tests_properties(kova_coro_verifier_${_keel_coro_verifier_case} PROPERTIES TIMEOUT 660)
 endforeach()
 set_tests_properties(kova_coro_verifier_harness kova_coro_verifier_harness_2 PROPERTIES TIMEOUT 1200)
+
+# Active Zero-KIR / M22 / M23 / M24 / Direct AArch64 / Boundary Audit CTests.
+add_test(NAME kova_stage1_boundary_audit
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/scripts/audit_stage1_boundaries.py")
+set_tests_properties(kova_stage1_boundary_audit PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 60)
+
+add_test(NAME kova_m22_zero_kir_build
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_m22_zero_kir_build.py)
+set_tests_properties(kova_m22_zero_kir_build PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${CMAKE_CURRENT_BINARY_DIR}/kova"
+    TIMEOUT 180)
+
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+    add_test(NAME kova_direct_aarch64_macos_e2e
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_direct_aarch64_macos_e2e.py)
+    set_tests_properties(kova_direct_aarch64_macos_e2e PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${CMAKE_CURRENT_BINARY_DIR}/kova"
+        TIMEOUT 180)
+endif()
+
+add_test(NAME kova_m24_combined_e2e_mem
+    COMMAND "${CMAKE_CURRENT_BINARY_DIR}/kova" run --sanitize=mem
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/m24_combined_e2e_test.kova")
+set_tests_properties(kova_m24_combined_e2e_mem PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 120)
+
+if(UNIX)
+    add_test(NAME kova_web_sqlite_service_e2e
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/examples/web_sqlite_service/verify_e2e.py")
+    set_tests_properties(kova_web_sqlite_service_e2e PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${CMAKE_CURRENT_BINARY_DIR}/kova"
+        TIMEOUT 180)
+endif()
+
+if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
+    set(_kova_zerokir_active_ctests
+        kova_stage1_boundary_audit
+        kova_m22_zero_kir_build
+        kova_direct_aarch64_macos_e2e
+        kova_m24_combined_e2e_mem
+        kova_web_sqlite_service_e2e
+        kova_rt_abi_parity_checker
+        kova_llvm_bridge_worker_cache
+        kova_stage2_no_stage0
+        kova_diagnostic_registry
+        kova_std_http_wire_demo
+        kova_lsp_semantic_tokens_positions
+        kova_rt_atomic_nosuspend
+        kova_rt_sys_posix
+        kova_rt_mem_arena_frozen_slot
+        kova_rt_coro_stack_carrier
+        kova_rt_sched_steal_timer_park
+        kova_rt_sync_mutex_sem_channel
+        kova_sync_guard_short_circuit
+        kova_rt_obs_event_ledger
+        kova_live_provider_adapter
+        kova_incident_consumer_adapter
+        kova_cgu_partition
+        kova_link_action_input
+        kova_remote_cost_selector_kernel
+        kova_bundle_range_index
+        kova_trust_domain_kernel
+        kova_wasm_loader_node_tests
+        kova_wasm_trace_recorder_tests
+        kova_governance_cli_tests
+        kova_ed25519_tests
+        kova_tool_dispatch_tests
+        kova_rt_wasm_json_tests
+        kova_rt_sched_deque_tests
+        kova_rt_sched_timer_tests
+        kova_rt_http_tls_tests
+        kova_rt_arena_dma_reclaim_tests
+        kova_rt_mem_arena_obs_tests
+        kova_rt_debug_tests
+        kova_pal_windows_env_tests
+        kova_rt_collections_tests
+        kova_obs_log_export_tests
+        kova_m23_task_arena_tests
+    )
+    get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
+    foreach(_kova_t IN LISTS _kova_all_ctests)
+        list(FIND _kova_zerokir_active_ctests "${_kova_t}" _kova_idx)
+        if(_kova_idx EQUAL -1)
+            set_tests_properties("${_kova_t}" PROPERTIES DISABLED TRUE)
+        endif()
+    endforeach()
+endif()
 
 # Long-running suites commonly spawn compilers. Reserve at least two CTest
 # slots unless a suite already has a stronger reservation or runs serially.

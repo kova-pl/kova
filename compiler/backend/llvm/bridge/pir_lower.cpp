@@ -403,12 +403,20 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         }
 
         llvm::Function* fn = mod_.getFunction(llvm::StringRef(link_name.data(), link_name.size()));
+        const bool stub_win32_extern = is_extern && !config_.is_windows &&
+            view_.sym_str(view_.header->pkg_name_sym) == "rt.sys.windows";
         if (!fn) {
-            fn = llvm::Function::Create(ft, linkage,
+            fn = llvm::Function::Create(ft, stub_win32_extern ? llvm::GlobalValue::InternalLinkage : linkage,
                                         llvm::StringRef(link_name.data(), link_name.size()), mod_);
             if (is_extern) {
                 apply_c_abi_fn_attrs(fn, ext_ret_abi, ext_param_abis);
                 apply_runtime_fn_attrs(fn, llvm::StringRef(link_name.data(), link_name.size()));
+            }
+            if (stub_win32_extern) {
+                auto* sbb = llvm::BasicBlock::Create(ctx_, "entry", fn);
+                llvm::IRBuilder<> sb(sbb);
+                if (ft->getReturnType()->isVoidTy()) sb.CreateRetVoid();
+                else sb.CreateRet(llvm::Constant::getNullValue(ft->getReturnType()));
             }
         } else if (defined) {
             fn->setLinkage(linkage);
@@ -1156,6 +1164,7 @@ bool PirLowerer::lower_structured_block(FnCtx& fctx, uint32_t blk_local, PirVal*
 
 bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err) {
     llvm::Function* fn = funcs_[fn_id];
+    if (!fn->empty()) return true;
     const auto& fd = view_.funcs[fn_id];
     std::string_view logical_name = view_.sym_str(fd.name_sym);
 
@@ -1323,6 +1332,7 @@ bool PirLowerer::lower_all_pods(std::string& err) {
     for (uint32_t pi = 0; pi < view_.pod_count; ++pi) {
         const auto& pod = view_.pods[pi];
         if (!fn_is_defined_[pod.fn_id] || !funcs_[pod.fn_id]) continue;
+        if (view_.funcs[pod.fn_id].pod_index != pi) continue;
         if (!lower_pod(pod.fn_id, pod, err)) return false;
         if (view_.funcs[pod.fn_id].export_sym != CBPIR_NONE) {
             if (!emit_export_wrapper(pod.fn_id, err)) return false;
