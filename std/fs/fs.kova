@@ -857,3 +857,85 @@ pub fn lock_shared(path: String) -> Result[FileLock, FsErr] {
         if rc != 0 { return Err(FsErr.Other) }
     }
 }
+
+extern "C" fn kova_pal_symlink(target: String, path: String) -> i32
+extern "C" fn kova_pal_readlink(path: String, data: *mut u8, capacity: i64) -> i64
+extern "C" fn keel_rt_host_realpath(path: String) -> String
+
+@experimental(reason: "Host path operations")
+pub fn symlink(target: String, path: String) -> Result[void, FsErr] {
+    if target == "" || path == "" || has_nul(target) || has_nul(path) { return Err(FsErr.InvalidPath) }
+    if !unsafe { keel_cap_require(2) } { return Err(FsErr.PermissionDenied) }
+    let rc = unsafe { kova_pal_symlink(target, path) }
+    if rc == -3 { return Err(FsErr.Unsupported) }
+    if rc != 0 { return Err(FsErr.Other) }
+    return Ok(void)
+}
+
+@experimental(reason: "Host path operations")
+pub fn read_link(path: String) -> Result[String, FsErr] {
+    if path == "" || has_nul(path) { return Err(FsErr.InvalidPath) }
+    if !unsafe { keel_cap_require(1) } { return Err(FsErr.PermissionDenied) }
+    let mut data = Bytes.with_capacity(256)
+    defer data.drop()
+    while true {
+        let capacity = data.capacity()
+        let n = unsafe { kova_pal_readlink(path, data.as_mut_ptr(), capacity) }
+        if n == -3 { return Err(FsErr.Unsupported) }
+        if n < 0 { return Err(FsErr.Other) }
+        if n < capacity {
+            data.set_len(n)
+            return Ok(data.to_str() catch { return Err(FsErr.InvalidData) })
+        }
+        if capacity >= 1048576 { return Err(FsErr.LimitExceeded) }
+        data.try_reserve_total(builtin.lossy_to[usize](capacity * 2)) catch { return Err(FsErr.Other) }
+    }
+}
+
+@experimental(reason: "Host path operations")
+pub fn canonicalize(path: String) -> Result[String, FsErr] {
+    if path == "" || has_nul(path) { return Err(FsErr.InvalidPath) }
+    if !unsafe { keel_cap_require(1) } { return Err(FsErr.PermissionDenied) }
+    let resolved = unsafe { keel_rt_host_realpath(path) }
+    if resolved == "" { return Err(FsErr.Other) }
+    return Ok(resolved)
+}
+
+/// A private directory under root. Remove entries before closing. Implicit
+/// cleanup only removes empty directories and never follows child symlinks.
+@cfg(target_family: "native")
+@experimental(reason: "Scoped temporary directories")
+@unique
+pub struct ScopedTempDir {
+    fs: OsFs,
+    name: String,
+}
+
+@cfg(target_family: "native")
+impl ScopedTempDir {
+    pub fn new(root: String) -> Result[ScopedTempDir, FsErr] {
+        let fs = try OsFs.open(root)
+        let name = fs.temp_dir() catch e {
+            fs.destroy()
+            return Err(e)
+        }
+        return Ok(ScopedTempDir { fs: fs, name: name })
+    }
+
+    pub fn path(self) -> String { return path_join(self.fs.root, self.name) }
+
+    pub fn close(move self) -> Result[void, FsErr] {
+        let ScopedTempDir { fs, name } = move self
+        defer fs.destroy()
+        return fs.remove(name)
+    }
+}
+
+@cfg(target_family: "native")
+impl Drop for ScopedTempDir {
+    fn drop(move self) {
+        let ScopedTempDir { fs, name } = move self
+        let _ = unsafe { keel_fs_os_remove(fs.handle.raw(), name) }
+        fs.destroy()
+    }
+}

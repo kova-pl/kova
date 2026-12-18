@@ -126,6 +126,13 @@ int kova_pal_flock(const char *path, int shared) {
 }
 void kova_pal_unlock(int fd) { close(fd); }
 
+int kova_pal_symlink(const char *target, const char *path) {
+    return symlink(target, path);
+}
+int64_t kova_pal_readlink(const char *path, void *buf, int64_t size) {
+    return readlink(path, buf, (size_t)size);
+}
+
 int kd_peer(int fd) {
 #ifdef __linux__
     struct ucred peer;
@@ -319,6 +326,8 @@ int64_t kd_chunk(int fd, void *buf, int64_t size) { return -1; }
 int kd_output(int fd, const char *buf, int64_t size) { return 0; }
 int kova_pal_flock(const char *p, int s) { return -3; }
 void kova_pal_unlock(int fd) {}
+int kova_pal_symlink(const char *t, const char *p) { return -3; }
+int64_t kova_pal_readlink(const char *p, void *b, int64_t n) { return -3; }
 int kd_lock(const char *p, int b) { return -1; }
 int kd_peer(int fd) { return 0; }
 int kd_add(int fd) { return -1; }
