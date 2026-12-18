@@ -7,7 +7,7 @@ import std.bytes.{Bytes}
 import std.fs.capability.{DirEntry, FileKind, FsErr, Metadata, OpenOptions, ReadDir, ReadDirBuilder}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
-import std.io.{BufReader, IoErr, Reader, Writer, io_buffered_flush, io_buffered_write, io_copy, read_append}
+import std.io.{BufReader, IoErr, Reader, Writer, Seek, SeekFrom, ReaderAt, WriterAt, seek_position, io_buffered_flush, io_buffered_write, io_copy, read_append}
 
 @cfg(target_family: "native")
 extern "C" fn keel_fs_os_open(root: String) -> i64
@@ -475,7 +475,7 @@ pub struct FileIoView {
 }
 
 @cfg(target_family: "native")
-fn file_transfer(handle: i64, address: usize, size: i64, writing: bool) -> Result[usize, IoErr] {
+fn file_transfer(handle: i64, offset: i64, address: usize, size: i64, writing: bool) -> Result[usize, IoErr] {
     if size == 0 { return Ok(0) }
     // rt.collections.bytes.Bytes is repr(C). stream_transfer only
     // borrows data, length and capacity until its blocking job completes.
@@ -485,8 +485,8 @@ fn file_transfer(handle: i64, address: usize, size: i64, writing: bool) -> Resul
     let words = header[..]
     let buffer = builtin.lossy_to[i64](builtin.addr(words.as_ptr()))
     let count = unsafe {
-        if writing { keel_fs_stream_write(handle, -1, buffer) }
-        else { keel_fs_stream_read(handle, -1, size, buffer) }
+        if writing { keel_fs_stream_write(handle, offset, buffer) }
+        else { keel_fs_stream_read(handle, offset, size, buffer) }
     }
     if count < 0 { return Err(file_io_error(fs_error(-count))) }
     return Ok(builtin.lossy_to[usize](count))
@@ -495,14 +495,14 @@ fn file_transfer(handle: i64, address: usize, size: i64, writing: bool) -> Resul
 @cfg(target_family: "native")
 impl Reader for FileIoView {
     pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
-        return file_transfer(self.handle.raw(), builtin.addr(dst.as_ptr()), dst.len(), false)
+        return file_transfer(self.handle.raw(), -1, builtin.addr(dst.as_ptr()), dst.len(), false)
     }
 }
 
 @cfg(target_family: "native")
 impl Writer for FileIoView {
     pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
-        return file_transfer(self.handle.raw(), builtin.addr(src.as_ptr()), src.len(), true)
+        return file_transfer(self.handle.raw(), -1, builtin.addr(src.as_ptr()), src.len(), true)
     }
 
     pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
@@ -809,4 +809,55 @@ pub fn write_bytes(path: String, data: []u8) -> Result[void, FsErr] {
 
 pub fn write_string(path: String, text: String) -> Result[void, FsErr] {
     return write_bytes(path, text.as_bytes())
+}
+
+@cfg(target_family: "native")
+impl File {
+    fn regular_size(self) -> Result[i64, IoErr] {
+        let size = unsafe { keel_fs_stream_metadata(self.handle.raw()) }
+        if size == -1 { return Err(IoErr.InvalidInput) }
+        if size < 0 { return Err(file_io_error(fs_error(-size))) }
+        return Ok(size)
+    }
+
+    fn check_transfer(self, offset: i64, length: i64) -> Result[void, IoErr] {
+        if offset < 0 || offset.checked_add(length).is_none() { return Err(IoErr.InvalidInput) }
+        if offset > self.regular_size()? { return Err(IoErr.InvalidInput) }
+        return Ok(void)
+    }
+}
+
+@cfg(target_family: "native")
+impl Seek for File {
+    pub fn seek(mut self, pos: SeekFrom) -> Result[i64, IoErr] {
+        let end = self.regular_size()?
+        // runtime/fs/stream.kova open_stream returns a live @repr(.c) Stream
+        // beginning with fd: i64, cursor: u64. The PAL uses positional I/O,
+        // so lseek on fd would not affect sequential reads or cleanup writes.
+        // Exclusive File access keeps this cursor stable across validation.
+        let stream = self.handle.raw()
+        let cursor = unsafe { ptr_load[u64](stream, 1) }
+        let Some(current) = builtin.try_to[i64](cursor) else { return Err(IoErr.InvalidInput) }
+        let next = seek_position(pos, current, end)?
+        unsafe { ptr_store[u64](stream, 1, builtin.lossy_to[u64](next)) }
+        return Ok(next)
+    }
+}
+
+@cfg(target_family: "native")
+impl ReaderAt for File {
+    pub fn read_at(self, offset: i64, buf: []mut u8) -> Result[i64, IoErr] {
+        self.check_transfer(offset, buf.len())?
+        let n = file_transfer(self.handle.raw(), offset, builtin.addr(buf.as_ptr()), buf.len(), false)?
+        return Ok(builtin.lossy_to[i64](n))
+    }
+}
+
+@cfg(target_family: "native")
+impl WriterAt for File {
+    pub fn write_at(mut self, offset: i64, data: []u8) -> Result[i64, IoErr] {
+        self.check_transfer(offset, data.len())?
+        let n = file_transfer(self.handle.raw(), offset, builtin.addr(data.as_ptr()), data.len(), true)?
+        return Ok(builtin.lossy_to[i64](n))
+    }
 }

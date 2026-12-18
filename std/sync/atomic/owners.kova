@@ -1,0 +1,42 @@
+//! An affine reference to synchronized state. The compiler derives Send
+//! structurally here, requiring the state itself to be transferable.
+package std.sync.atomic.owners
+
+import core.atomic.{atomic_fetch_add_u64, atomic_store_u64}
+import std.mem.{__alloc_state, __free_state}
+
+@experimental(reason: "Shared synchronization ownership may change")
+@unique
+pub struct AtomicLockOwner[S] {
+    refs: i64,
+    state: S,
+}
+
+impl[S] AtomicLockOwner[S] {
+    @internal
+    pub fn create_owner(state: S) -> AtomicLockOwner[S] {
+        let refs = __alloc_state(8)
+        assert_msg(refs != 0, "std.sync: out of memory")
+        atomic_store_u64(builtin.lossy_to[usize](refs), 1, .Relaxed)
+        return AtomicLockOwner[S] { refs: refs, state: state }
+    }
+
+    @internal
+    pub fn shared_state(self) -> S { return self.state }
+
+    pub fn retain(self) -> AtomicLockOwner[S] {
+        let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](self.refs), 1)
+        return AtomicLockOwner[S] { refs: self.refs, state: self.state }
+    }
+
+    pub fn destroy(move self) { self.drop() }
+}
+
+impl[S] Drop for AtomicLockOwner[S] {
+    fn drop(move self) {
+        if atomic_fetch_add_u64(builtin.lossy_to[usize](self.refs), 18446744073709551615) == 1 {
+            __free_state(self.refs)
+            self.state.destroy()
+        }
+    }
+}
