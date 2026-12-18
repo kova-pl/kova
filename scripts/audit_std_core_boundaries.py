@@ -312,24 +312,38 @@ def resolved_module_path(repo_root: Path, module: str) -> Path | None:
 
 
 def package_graph(repo_root: Path, packages: set[str]) -> dict[str, set[str]]:
+    # Classify by top-level owner, but follow the actual package declarations.
+    # For example, importing std.bytes.bytesize does not import std.bytes.
     edges = {package: set() for package in packages}
+    declarations = {}
+    imports = {}
     for tree in PACKAGE_TREES:
         for path in keel_files(repo_root / tree):
-            source = package_for_file(path, repo_root, tree)
-            if source not in edges:
+            owner = package_for_file(path, repo_root, tree)
+            if owner not in packages:
                 continue
-            for module in keel_imports(path.read_text(encoding="utf-8")):
-                parts = module.split(".")
-                if parts[0] not in PACKAGE_TREES or len(parts) < 2:
-                    continue
-                imported = f"{parts[0]}.{parts[1]}"
-                if imported not in packages:
-                    continue
-                target = resolved_module_path(repo_root, module)
-                if target is not None and target == path.resolve():
-                    edges[source].add(source)
-                elif imported != source:
-                    edges[source].add(imported)
+            source = path.read_text(encoding="utf-8")
+            tokens = tokenize_keel_source(source)
+            declared = _parse_import_path(tokens, tokens.index("package") + 1)[0] if "package" in tokens else None
+            name = declared or owner
+            declarations[path.resolve()] = name
+            edges.setdefault(name, set())
+            imports[path] = (owner, name, keel_imports(source))
+
+    for path, (owner, source, modules) in imports.items():
+        for module in modules:
+            parts = module.split(".")
+            if len(parts) < 2 or parts[0] not in PACKAGE_TREES:
+                continue
+            target = resolved_module_path(repo_root, module)
+            if target == path.resolve():
+                edges[owner].add(owner)
+                continue
+            imported = declarations.get(target, module)
+            while imported not in edges and "." in imported:
+                imported = imported.rsplit(".", 1)[0]
+            if imported in edges and imported != source:
+                edges[source].add(imported)
     return edges
 
 

@@ -89,20 +89,18 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertEqual(report["schema_version"], 1)
         self.assertIn(report["roots"]["runtime"], {"rt", "runtime"})
         self.assertIn(report["roots"]["compiler"], {"compiler", "stage1"})
-        self.assertEqual(report["inventory"]["top_level_packages"], 56)
+        self.assertEqual(report["inventory"]["top_level_packages"], 60)
         for scope in ("std", "x"):
             self.assertEqual(report["inventory"]["keel_files"][scope],
                              len(list((ROOT / scope).rglob("*.kova"))))
         self.assertEqual(report["summary"], {"violations": 0, "warnings": 0})
         self.assertEqual(
             report["checks"]["package_cycles"]["actual"],
-            [
-                ["std.sync", "std.task"],
-            ],
+            [],
         )
         self.assertEqual(report["checks"]["compiler_boundary"]["x_imports"], [])
         self.assertEqual(report["checks"]["runtime_boundary"]["imports"], [])
-        self.assertEqual(len(report["checks"]["internal_opaque"]["imports"]), 17)
+        self.assertEqual(len(report["checks"]["internal_opaque"]["imports"]), 19)
 
     def test_resource_failure_and_policy_contracts(self):
         self.write_manifest()
@@ -518,6 +516,20 @@ class StdCoreBoundaryTests(unittest.TestCase):
                     report["checks"]["internal_opaque"]["imports"],
                     [{"path": "std/foo/foo.kova", "package": "std.foo"}],
                 )
+
+    def test_nested_import_cycle_uses_declared_packages(self):
+        audit = runpy.run_path(str(SCRIPT))
+        self.write("std/foo/a.kova", "package std.foo.a\nimport std.bar\n")
+        self.write("std/foo/b.kova", "package std.foo.b\n")
+        self.write("std/bar/bar.kova", "package std.bar\nimport std.foo.b\n")
+
+        def cycles():
+            graph = audit["package_graph"](self.fixture, {"std.foo", "std.bar"})
+            return [c for c in audit["strongly_connected_components"](graph) if len(c) > 1]
+
+        self.assertEqual(cycles(), [])
+        self.write("std/foo/b.kova", "package std.foo.b\nimport std.foo.a\n")
+        self.assertEqual(cycles(), [["std.bar", "std.foo.a", "std.foo.b"]])
 
     def test_new_scc_cycle_fails(self):
         self.write_manifest()
