@@ -74,18 +74,26 @@ int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
     while (ctx->active_frame != NULL) {
         keel_coro_frame_hdr_t* f = ctx->active_frame;
         ctx->frame_head = &f->async_hdr;
-        int32_t st = (f->flags & KEEL_CORO_HDR_CANCELLING)
-            ? (f->destroy_fn ? f->destroy_fn(f, ctx) : KEEL_POLL_READY)
-            : (f->resume_fn ? f->resume_fn(f, ctx) : KEEL_POLL_READY);
-        if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
-        if (st == KEEL_POLL_TAILCALL) continue;
-        /* KEEL_POLL_READY: capture parent BEFORE destroy_fn frees f. */
+        const bool cancelling = (f->flags & KEEL_CORO_HDR_CANCELLING) != 0u;
         keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
         keel_coro_frame_hdr_t* parent = frame_parent(f);
-        if ((f->flags & KEEL_CORO_HDR_CANCELLING) == 0u && f->destroy_fn) {
-            int32_t dst = f->destroy_fn(f, ctx);
+
+        if (cancelling) {
+            int32_t dst = f->destroy_fn ? f->destroy_fn(f, ctx) : KEEL_POLL_READY;
             if (dst == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
             if (dst == KEEL_POLL_TAILCALL) continue;
+        } else {
+            int32_t st = f->resume_fn ? f->resume_fn(f, ctx) : KEEL_POLL_READY;
+            if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
+            if (st == KEEL_POLL_TAILCALL) continue;
+            /* KEEL_POLL_READY: capture parent BEFORE destroy_fn frees f. */
+            parent_hdr = f->async_hdr.parent;
+            parent = frame_parent(f);
+            if (f->destroy_fn) {
+                int32_t dst = f->destroy_fn(f, ctx);
+                if (dst == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
+                if (dst == KEEL_POLL_TAILCALL) continue;
+            }
         }
         ctx->active_frame = parent;
         ctx->frame_head = parent_hdr;
