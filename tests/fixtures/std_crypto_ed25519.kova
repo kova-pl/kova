@@ -1,6 +1,15 @@
 import std.bytes.{Bytes}
 import std.crypto.{CryptoErr}
-import std.crypto.ed25519.{generate_keypair, keypair_from_seed, public_key_from_seed, sign, verify}
+import std.crypto.ed25519.{
+    generate_keypair,
+    keypair_from_seed,
+    public_key,
+    public_key_from_seed,
+    sign,
+    sign_bytes,
+    verify,
+    verify_bytes,
+}
 import std.encoding.{hex_decode}
 
 fn from_hex(text: String) -> Result[Bytes, i64] {
@@ -10,32 +19,45 @@ fn from_hex(text: String) -> Result[Bytes, i64] {
 }
 
 fn check_vector(seed_hex: String, key_hex: String, message_hex: String, signature_hex: String) -> i64 {
-    let seed = from_hex(seed_hex) catch { return 1 }
+    let mut seed = from_hex(seed_hex) catch { return 1 }
     defer seed.drop()
     let expected_key = from_hex(key_hex) catch { return 2 }
     defer expected_key.drop()
-    let message = from_hex(message_hex) catch { return 3 }
+    let mut message = from_hex(message_hex) catch { return 3 }
     defer message.drop()
     let expected_signature = from_hex(signature_hex) catch { return 4 }
     defer expected_signature.drop()
 
     let key = public_key_from_seed(seed) catch { return 5 }
     defer key.drop()
-    if !key.eq(expected_key) { return 6 }
+    if !key.eq(expected_key.as_slice()) { return 6 }
     let signature = sign(seed, message) catch { return 7 }
     defer signature.drop()
-    if !signature.eq(expected_signature) { return 8 }
+    if !signature.eq(expected_signature.as_slice()) { return 8 }
     if !verify(expected_key, message, expected_signature) { return 9 }
+
+    // Repeated derivation and signing via slice APIs must remain deterministic
+    // and leave the caller's seed untouched after internal temporaries are zeroized.
+    let slice_key = public_key(seed.as_slice()) catch { return 20 }
+    defer slice_key.drop()
+    if !slice_key.eq(expected_key.as_slice()) { return 21 }
+    let slice_signature = sign_bytes(seed.as_slice(), message.as_slice()) catch { return 22 }
+    defer slice_signature.drop()
+    if !slice_signature.eq(expected_signature.as_slice()) { return 23 }
+    if !verify_bytes(slice_key.as_slice(), message.as_slice(), slice_signature.as_slice()) { return 24 }
 
     let pair = keypair_from_seed(seed) catch { return 10 }
     defer pair.drop()
     seed.clear()
     let pair_key = pair.public_key() catch { return 11 }
     defer pair_key.drop()
-    if !pair_key.eq(expected_key) { return 12 }
+    if !pair_key.eq(expected_key.as_slice()) { return 12 }
     let pair_signature = pair.sign(message) catch { return 13 }
     defer pair_signature.drop()
-    if !pair_signature.eq(expected_signature) { return 14 }
+    if !pair_signature.eq(expected_signature.as_slice()) { return 14 }
+    let pair_slice_signature = pair.sign_bytes(message.as_slice()) catch { return 25 }
+    defer pair_slice_signature.drop()
+    if !pair_slice_signature.eq(expected_signature.as_slice()) { return 26 }
 
     message.push_byte(0) catch { return 15 }
     if verify(key, message, signature) { return 16 }
@@ -57,11 +79,15 @@ fn check_generated_keypair() -> i64 {
     let signature = pair.sign(message) catch { return 4 }
     defer signature.drop()
     if !verify(key, message, signature) { return 5 }
+    let second_signature = pair.sign_bytes(message.as_slice()) catch { return 6 }
+    defer second_signature.drop()
+    if !second_signature.eq(signature.as_slice()) { return 7 }
+    if !verify_bytes(key.as_slice(), message.as_slice(), second_signature.as_slice()) { return 8 }
     return 0
 }
 
 fn main() -> i64 {
-    // RFC 8032 §7.1, TEST 1 and TEST 2.
+    // RFC 8032 §7.1, TEST 1, TEST 2, and TEST 3.
     let first = check_vector(
         "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
         "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
@@ -73,8 +99,14 @@ fn main() -> i64 {
         "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
         "72",
         "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")
-    if second != 0 { return 20 + second }
+    if second != 0 { return 30 + second }
+    let third = check_vector(
+        "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+        "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+        "af82",
+        "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a")
+    if third != 0 { return 60 + third }
     let generated = check_generated_keypair()
-    if generated != 0 { return 40 + generated }
+    if generated != 0 { return 90 + generated }
     return 0
 }

@@ -71,6 +71,11 @@ fn assert_buf(actual: PathBuf, expected: String) -> void {
     assert_eq(actual.as_str(), expected)
 }
 
+fn assert_buf_styled(actual: PathBuf, expected: String, style: PathStyle) -> void {
+    assert_eq(actual.as_str(), expected)
+    assert_eq(actual.style(), style)
+}
+
 fn assert_some_buf(actual: Option[PathBuf], expected: String, label: String) -> void {
     match actual {
         Some(value) => assert_eq(value.as_str(), expected),
@@ -120,6 +125,56 @@ fn check_missing_parent_releases_scratch() -> void {
         index += 1
     }
     assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+fn check_cross_style_joins() -> void {
+    let posix_base = PathView.posix("a")
+    let posix_root = PathView.posix("/base")
+    let posix_backslash = PathView.posix("a\\")
+    let win_base = PathView.windows("C:\\a")
+    let win_drive = PathView.windows("C:")
+    let win_verbatim_drive = PathView.windows("\\\\?\\C:")
+    let win_unc = PathView.windows("\\\\srv\\sh\\a")
+
+    // POSIX receiver interprets Windows-typed children using POSIX syntax.
+    assert_buf_styled(posix_base.join(PathView.windows("")), "a", PathStyle.Posix)
+    assert_buf_styled(posix_base.join(PathView.windows("C:\\b")), "a/C:\\b", PathStyle.Posix)
+    assert_buf_styled(posix_base.join(PathView.windows("\\b")), "a/\\b", PathStyle.Posix)
+    let posix_unc_joined = posix_root.join(PathView.windows("\\\\srv\\sh\\x"))
+    assert_buf_styled(posix_unc_joined, "/base/\\\\srv\\sh\\x", PathStyle.Posix)
+    assert_buf_styled(posix_backslash.join(PathView.windows("b")), "a\\/b", PathStyle.Posix)
+    assert_buf_styled(posix_base.join(PathView.windows("/b")), "/b", PathStyle.Posix)
+
+    // Windows receiver interprets POSIX-typed children using Windows syntax.
+    assert_buf_styled(win_base.join(PathView.posix("")), "C:\\a", PathStyle.Windows)
+    assert_buf_styled(win_base.join(PathView.posix("D:\\b")), "D:\\b", PathStyle.Windows)
+    assert_buf_styled(win_base.join(PathView.posix("D:rel")), "D:rel", PathStyle.Windows)
+    let win_unc_child = PathView.posix("\\\\srv\\sh\\x")
+    assert_buf_styled(win_base.join(win_unc_child), "\\\\srv\\sh\\x", PathStyle.Windows)
+    assert_buf_styled(win_base.join(PathView.posix("\\b")), "C:\\b", PathStyle.Windows)
+    assert_buf_styled(win_unc.join(PathView.posix("\\b")), "\\\\srv\\sh\\b", PathStyle.Windows)
+    assert_buf_styled(win_base.join(PathView.posix("/b\\.\\c")), "C:\\b\\c", PathStyle.Windows)
+    assert_buf_styled(win_drive.join(PathView.posix("foo")), "C:foo", PathStyle.Windows)
+    assert_buf_styled(win_drive.join(PathView.posix("\\foo")), "C:\\foo", PathStyle.Windows)
+    let verbatim_cross = win_verbatim_drive.join(PathView.posix("foo"))
+    assert_buf_styled(verbatim_cross, "\\\\?\\C:\\foo", PathStyle.Windows)
+
+    // Delegating join/push entrypoints on PathView and PathBuf preserve receiver style.
+    assert_buf_styled(posix_base.join_buf(PathBuf.windows("\\b")), "a/\\b", PathStyle.Posix)
+    assert_buf_styled(win_base.join_buf(PathBuf.posix("\\b")), "C:\\b", PathStyle.Windows)
+    assert_buf_styled(posix_base.push(PathView.windows("C:\\b")), "a/C:\\b", PathStyle.Posix)
+    assert_buf_styled(win_base.push(PathView.posix("D:\\b")), "D:\\b", PathStyle.Windows)
+
+    let posix_buf = PathBuf.posix("a")
+    let win_buf = PathBuf.windows("C:\\a")
+    assert_buf_styled(posix_buf.join(PathBuf.windows("\\b")), "a/\\b", PathStyle.Posix)
+    assert_buf_styled(win_buf.join(PathBuf.posix("\\b")), "C:\\b", PathStyle.Windows)
+    assert_buf_styled(posix_buf.join_view(PathView.windows("C:\\b")), "a/C:\\b", PathStyle.Posix)
+    assert_buf_styled(win_buf.join_view(PathView.posix("D:\\b")), "D:\\b", PathStyle.Windows)
+    assert_buf_styled(posix_buf.push(PathBuf.windows("\\b")), "a/\\b", PathStyle.Posix)
+    assert_buf_styled(win_buf.push(PathBuf.posix("\\b")), "C:\\b", PathStyle.Windows)
+    assert_buf_styled(posix_buf.push_view(PathView.windows("C:\\b")), "a/C:\\b", PathStyle.Posix)
+    assert_buf_styled(win_buf.push_view(PathView.posix("D:\\b")), "D:\\b", PathStyle.Windows)
 }
 
 fn main() -> i64 {
@@ -300,6 +355,7 @@ fn main() -> i64 {
     assert_buf(PathBuf.windows("\\").pop(), "\\")
     let unc_owned = PathBuf.windows("\\\\server\\share")
     assert_buf(unc_owned.pop(), "\\\\server\\share")
+    check_cross_style_joins()
 
     assert_buf(PathView.posix("").normalize_lexical(), "")
     assert_buf(PathView.posix(".").normalize_lexical(), ".")

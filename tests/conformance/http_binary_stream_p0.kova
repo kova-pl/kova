@@ -3,6 +3,7 @@ package tests.conformance.http_binary_stream_p0
 import std.bytes.bytesize.{ByteSize}
 import std.time.{Deadline}
 import std.bytes.{Bytes}
+import std.fmt.{fmt_i64}
 import std.http
 import std.io.{BufReader, Writer, MemoryReader, IoErr, io_copy, io_copy_n, write_buffer}
 import std.mem.{ByteSize, ArenaMgr}
@@ -417,8 +418,8 @@ fn test_streaming() {
 }
 
 struct HandlerContext {
-    started: Channel,
-    release: Channel,
+    started: Channel[i64],
+    release: Channel[i64],
     upstream_port: u16,
 }
 
@@ -474,9 +475,9 @@ fn overload_exchange() -> Result[void, HttpErr] {
     defer workers.destroy()
     let shutdown = ServerShutdown.create()?
     defer shutdown.close()
-    let started = Channel.create(0)
+    let started = Channel[i64].new(0)
     defer started.destroy()
-    let release = Channel.create(0)
+    let release = Channel[i64].new(0)
     defer release.destroy()
     // Warm the native socket reactor before recording the descriptor count.
     let mut warm = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
@@ -487,9 +488,10 @@ fn overload_exchange() -> Result[void, HttpErr] {
     assert(runner.spawn(move || {
         assert_msg(serve_upstream(mut upstream).is_ok(), "forward trace to upstream")
     }).is_ok())
-    let server = HttpServer.bind_loopback()?
+    let mut server = HttpServer.bind_loopback()?
     let port = server.port()
     assert(runner.spawn(move || {
+        defer server.close()
         assert_msg(server.serve_with_shutdown(shutdown, workers, test_timeouts(), ctx).is_ok(), "drain listener")
     }).is_ok())
     defer shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
@@ -541,4 +543,304 @@ fn overload_exchange() -> Result[void, HttpErr] {
 @test("100 full-manager admissions close only those peers and leave the listener healthy")
 fn test_overload() {
     assert_msg(overload_exchange().is_ok(), "overload recovery")
+}
+
+fn url_authority_validation() -> Result[void, HttpErr] {
+    let rejected: []String = [
+        "http://user@127.0.0.1:80/path",
+        "http://user:pass@127.0.0.1:8080/path",
+        "http://127.0.0.1:80@evil.test/path",
+        "http://127.0.0.1\\evil.test/path",
+        "http://127.0.0.1[0]/path",
+        "http://127.0.0.1]/path",
+        "http://[::1]extra/path",
+        "http://[::1[2]]/path",
+        "http://127.0.0.1:80:80/path",
+        "http://127.0.0.1:abc/path",
+        "http://127.0.0.1:/path",
+    ]
+    let mut i = 0
+    while i < rejected.len() {
+        assert_msg(match HttpClient.get_url(rejected[i]) {
+            Err(HttpErr.Malformed) => true,
+            _ => false,
+        }, "get_url should reject malformed authority before connecting")
+        assert_msg(match HttpClient.post_url(rejected[i], "text/plain", "x") {
+            Err(HttpErr.Malformed) => true,
+            _ => false,
+        }, "post_url should reject malformed authority before connecting")
+        i += 1
+    }
+    assert(match HttpClient.get_url("http://127.0.0.1:0/path") {
+        Err(HttpErr.InvalidPort) => true,
+        _ => false,
+    })
+    assert(match HttpClient.get_url("http://127.0.0.1:70000/path") {
+        Err(HttpErr.InvalidPort) => true,
+        _ => false,
+    })
+    // Bracketed IPv6 with valid port, path, and query passes authority parsing.
+    assert(match HttpClient.get_url("http://[::1]:1/ok?x=1") {
+        Err(HttpErr.Malformed) => false,
+        Err(HttpErr.InvalidPort) => false,
+        Err(_) => true,
+        Ok(_) => false,
+    })
+
+    let server = HttpServer.bind_loopback()?
+    let port = server.port()
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        let conn = server.accept_conn() catch { assert_msg(false, "accept url test"); return }
+        defer conn.close()
+        conn.set_timeouts(test_timeouts())
+        let Some(move req) = (conn.next_request() catch { assert_msg(false, "read url request"); return }) else {
+            assert(false)
+            return
+        }
+        assert_eq(req.path, "/items")
+        assert_eq(req.query, "a=1&b=2")
+        let mut resp = HttpResponse.ok("url-ok")
+        assert(conn.respond(mut resp, false).is_ok())
+    }).is_ok())
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](port)) + "/items?a=1&b=2"
+    let response = HttpClient.get_url(url)?
+    assert_eq(response.status, 200)
+    assert_eq(response.body_text()?, "url-ok")
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)))
+    return Ok(void)
+}
+
+@test("HTTP client URL parser rejects userinfo and illegal host delimiters before connecting")
+fn test_url_authority_validation() {
+    assert_msg(url_authority_validation().is_ok(), "url authority validation")
+}
+
+fn send_raw_text(mut stream: TcpStream, text: String) -> Result[void, HttpErr] {
+    let mut data = Bytes.from_str(text) catch { return Err(HttpErr.OutOfMemory) }
+    defer data.drop()
+    write_buffer(mut stream, mut data) catch { return Err(HttpErr.Incomplete) }
+    return Ok(void)
+}
+
+fn body_early_eof_bounded_alloc() -> Result[void, HttpErr] {
+    // Server side: 4 MiB Content-Length with immediate EOF must not eagerly allocate 4 MiB.
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let mut sender = tcp_connect_loopback(listener.port) catch error { return Err(HttpErr.Network(error)) }
+    let peer = listener.accept() catch error { sender.close(); return Err(HttpErr.Network(error)) }
+    let conn = HttpKeepAliveConn.from_stream(peer)
+    defer conn.close()
+    conn.set_timeouts(test_timeouts())
+    send_raw_text(mut sender, "POST /early-eof HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4194304\r\n\r\n")?
+    sender.close()
+    let Some(server_arena) = ArenaMgr.try_create(ByteSize.b(262144)) else { return Err(HttpErr.OutOfMemory) }
+    defer server_arena.destroy()
+    let server_result = conn.__next_request_in(Some(server_arena))
+    assert_msg(match server_result {
+        Err(HttpErr.Incomplete) => true,
+        _ => false,
+    }, "server early EOF with 4 MiB Content-Length should stay within 256 KiB arena")
+
+    // Client side: 4 MiB Content-Length response with immediate EOF must not eagerly allocate 4 MiB.
+    let mut resp_listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    let resp_port = resp_listener.port
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        defer resp_listener.close()
+        let mut accepted = resp_listener.accept() catch { assert_msg(false, "accept early eof client"); return }
+        defer accepted.close()
+        let req_bytes = accepted.recv_bytes(ByteSize.b(4096)) catch { assert_msg(false, "recv client head"); return }
+        req_bytes.drop()
+        assert(send_raw_text(mut accepted, "HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\n\r\n").is_ok())
+    }).is_ok())
+    let client = HttpClientConn.connect_loopback(resp_port)?
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    let Some(client_arena) = ArenaMgr.try_create(ByteSize.b(262144)) else { return Err(HttpErr.OutOfMemory) }
+    defer client_arena.destroy()
+    let client_result = with (mem: client_arena) { client.get("/early-eof") }
+    assert_msg(match client_result {
+        Err(HttpErr.Incomplete) => true,
+        _ => false,
+    }, "client early EOF with 4 MiB Content-Length should stay within 256 KiB arena")
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)))
+
+    // OOM during initial body allocation must return OutOfMemory and disconnect cleanly.
+    let mut oom_listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer oom_listener.close()
+    let mut oom_sender = tcp_connect_loopback(oom_listener.port) catch error { return Err(HttpErr.Network(error)) }
+    defer oom_sender.close()
+    let oom_peer = oom_listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    let oom_conn = HttpKeepAliveConn.from_stream(oom_peer)
+    defer oom_conn.close()
+    oom_conn.set_timeouts(test_timeouts())
+    send_raw_text(mut oom_sender, "POST /oom HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 65536\r\n\r\n")?
+    let Some(tiny_arena) = ArenaMgr.try_create(ByteSize.b(16384)) else { return Err(HttpErr.OutOfMemory) }
+    defer tiny_arena.destroy()
+    let oom_result = oom_conn.__next_request_in(Some(tiny_arena))
+    assert_msg(match oom_result {
+        Err(HttpErr.OutOfMemory) => true,
+        _ => false,
+    }, "initial body allocation failure should return OutOfMemory")
+    assert_msg(match oom_conn.wait_readable() {
+        Ok(false) => true,
+        Err(_) => true,
+        Ok(true) => false,
+    }, "connection should be disconnected after body allocation OOM")
+    return Ok(void)
+}
+
+@test("HTTP body allocation is bounded before payload arrives and cleans up on OOM")
+fn test_body_early_eof_bounded_alloc() {
+    assert_msg(body_early_eof_bounded_alloc().is_ok(), "bounded pre-body allocation and OOM cleanup")
+}
+
+fn body_segmented_and_limit_bounds() -> Result[void, HttpErr] {
+    // 1. Segmented read larger than 65536-byte initial cap (128 KiB in 8 KiB segments).
+    let expected = binary_block(131072)?
+    defer expected.drop()
+    let server = HttpServer.bind_loopback()?
+    let port = server.port()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        let conn = server.accept_conn() catch { assert_msg(false, "accept segmented"); return }
+        defer conn.close()
+        conn.set_timeouts(test_timeouts())
+        let Some(move req) = (conn.next_request() catch { assert_msg(false, "read segmented"); return }) else {
+            assert(false)
+            return
+        }
+        let check = binary_block(131072) catch { assert(false); return }
+        defer check.drop()
+        assert_eq(req.body.len(), 131072)
+        assert(req.body.eq(check.as_slice()))
+        let mut resp = HttpResponse.binary(HttpStatus.ok(), "application/octet-stream", move req.body)
+        assert(conn.respond(mut resp, false).is_ok())
+    }).is_ok())
+    let mut raw = tcp_connect_loopback(port) catch error { return Err(HttpErr.Network(error)) }
+    defer raw.close()
+    send_raw_text(mut raw, "POST /segmented HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 131072\r\n\r\n")?
+    let mut offset = 0
+    while offset < 131072 {
+        let mut segment = expected.slice_copy(offset, offset + 8192) catch { return Err(HttpErr.OutOfMemory) }
+        write_buffer(mut raw, mut segment) catch {
+            segment.drop()
+            return Err(HttpErr.Incomplete)
+        }
+        segment.drop()
+        offset += 8192
+    }
+    let mut reply = Bytes.try_with_capacity(131584) catch { return Err(HttpErr.OutOfMemory) }
+    defer reply.drop()
+    while true {
+        let part = raw.recv_bytes(ByteSize.b(16384)) catch error { return Err(HttpErr.Network(error)) }
+        let n = part.len()
+        reply.append_bytes(part.as_slice()) catch { part.drop(); return Err(HttpErr.OutOfMemory) }
+        part.drop()
+        if n == 0 { break }
+    }
+    let mut sep = 0
+    while sep + 3 < reply.len() {
+        if reply.at(sep) == Some(13) && reply.at(sep + 1) == Some(10) &&
+            reply.at(sep + 2) == Some(13) && reply.at(sep + 3) == Some(10) { break }
+        sep += 1
+    }
+    assert(sep + 3 < reply.len())
+    let echoed = reply.slice_copy(sep + 4, reply.len()) catch { return Err(HttpErr.OutOfMemory) }
+    defer echoed.drop()
+    assert(echoed.eq(expected.as_slice()))
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)))
+
+    // 2. Client receive > 65536 and exact HttpLimits boundary (70000 ok, 70001 rejected).
+    let limits = HttpLimits { body_bytes: 70000 }
+    let bound_server = (HttpServer.bind_loopback()?).with_limits(limits)
+    let bound_port = bound_server.port()
+    let bound_manager = TaskMgr.isolated(1, 4)
+    defer bound_manager.destroy()
+    assert(bound_manager.spawn(move || {
+        let conn = bound_server.accept_conn() catch { assert_msg(false, "accept exact boundary"); return }
+        defer conn.close()
+        conn.set_timeouts(test_timeouts())
+        let Some(move req) = (conn.next_request() catch { assert_msg(false, "read exact boundary"); return }) else {
+            assert(false)
+            return
+        }
+        assert_eq(req.body.len(), 70000)
+        let mut resp = HttpResponse.binary(HttpStatus.ok(), "application/octet-stream", move req.body)
+        assert(conn.respond(mut resp, false).is_ok())
+    }).is_ok())
+    let client = (HttpClientConn.connect_loopback(bound_port)?).with_limits(limits)
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    assert(match client.request_bytes(.Post, "/too-large", "application/octet-stream", binary_block(70001)?) {
+        Err(HttpErr.MessageTooLarge) => true,
+        _ => false,
+    })
+    let exact_expected = binary_block(70000)?
+    defer exact_expected.drop()
+    let exact_resp = client.request_bytes(.Post, "/exact", "application/octet-stream", binary_block(70000)?)?
+    assert_eq(exact_resp.status, 200)
+    assert(exact_resp.body.eq(exact_expected.as_slice()))
+    assert(bound_manager.join(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)))
+    return Ok(void)
+}
+
+@test("HTTP body collection handles segmented reads above 64 KiB and enforces limit boundaries")
+fn test_body_segmented_and_limit_bounds() {
+    assert_msg(body_segmented_and_limit_bounds().is_ok(), "segmented reads and limit boundaries")
+}
+
+fn response_header_ownership() -> Result[void, HttpErr] {
+    let expected = binary_block(512)?
+    defer expected.drop()
+    let mut response = HttpResponse.binary(HttpStatus.ok(), "application/octet-stream", binary_block(512)?)
+    let initial_addr = builtin.addr(response.body.as_slice().as_ptr())
+    assert(initial_addr != 0)
+
+    // Consuming with_header transfers body ownership in place without copying storage.
+    response = response
+        .with_header("X-One", "alpha")
+        .with_header("X-Two", "beta")
+        .with_header("X-Three", "gamma")
+    assert_eq(builtin.addr(response.body.as_slice().as_ptr()), initial_addr)
+    assert(header_value(response.headers, "x-one") == Some("alpha"))
+    assert(header_value(response.headers, "x-two") == Some("beta"))
+    assert(header_value(response.headers, "x-three") == Some("gamma"))
+
+    // Invalid or managed headers return the original response without copying or mutating headers.
+    response = response
+        .with_header("Content-Length", "999")
+        .with_header("Bad Name", "v")
+        .with_header("X-Bad", "a\r\nb")
+    assert_eq(builtin.addr(response.body.as_slice().as_ptr()), initial_addr)
+    assert(header_value(response.headers, "content-length") == None)
+    assert(header_value(response.headers, "x-bad") == None)
+    assert(header_value(response.headers, "x-one") == Some("alpha"))
+    assert(response.body.eq(expected.as_slice()))
+    assert_eq(response.body.at(0) ?? 1, 0)
+    assert_eq(response.body.at(128) ?? 0, 128)
+    assert_eq(response.body.at(255) ?? 0, 255)
+
+    // Borrowed try_with_header validates identically and keeps an independent body copy.
+    assert(match response.try_with_header("Content-Length", "1") { Err(HttpErr.Malformed) => true, _ => false })
+    assert(match response.try_with_header("Bad Name", "1") { Err(HttpErr.Malformed) => true, _ => false })
+    assert(match response.try_with_header("X-Bad", "a\r\nb") { Err(HttpErr.Malformed) => true, _ => false })
+    let cloned = response.try_with_header("X-Clone", "yes")?
+    assert(builtin.addr(cloned.body.as_slice().as_ptr()) != initial_addr)
+    assert(cloned.body.eq(expected.as_slice()))
+    assert(response.body.eq(expected.as_slice()))
+    assert_eq(cloned.body.at(0) ?? 1, 0)
+    assert_eq(cloned.body.at(255) ?? 0, 255)
+    assert(header_value(cloned.headers, "x-clone") == Some("yes"))
+    assert(header_value(response.headers, "x-clone") == None)
+    return Ok(void)
+}
+
+@test("consuming with_header moves binary body without copying while try_with_header clones")
+fn test_response_header_ownership() {
+    assert_msg(response_header_ownership().is_ok(), "response header ownership")
 }

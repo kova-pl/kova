@@ -77,6 +77,11 @@ fn http_wire_take(handle: i64, dst: usize, count: i64) -> Result[i64, HttpErr] {
     return Ok(count)
 }
 
+fn http_initial_body_capacity(remaining: i64) -> i64 {
+    if remaining <= 0 { return 0 }
+    return scan_min(remaining, 65536)
+}
+
 fn http_io_error(error: HttpErr) -> IoErr {
     return match error {
         HttpErr.Canceled => IoErr.Canceled,
@@ -332,9 +337,25 @@ impl HttpBodyReader {
         })
     }
 
-    fn collect(mut self, mut dst: Bytes) -> Result[void, HttpErr] {
-        while self.read_block(mut dst, ByteSize.b(16384))? > 0 {}
-        return Ok(void)
+    fn collect(mut self, arena: Option[ArenaMgr]) -> Result[Bytes, HttpErr] {
+        let mut body = match arena {
+            Some(owner) => Bytes.new_in(owner),
+            None => Bytes.new(),
+        }
+        let capacity = http_initial_body_capacity(self.remaining)
+        body.try_reserve_total(builtin.lossy_to[usize](capacity)) catch {
+            body.drop()
+            self.socket.disconnect()
+            return Err(HttpErr.OutOfMemory)
+        }
+        while true {
+            let count = self.read_block(mut body, ByteSize.b(16384)) catch error {
+                body.drop()
+                self.socket.disconnect()
+                return Err(error)
+            }
+            if count == 0 { return Ok(move body) }
+        }
     }
 }
 
@@ -463,19 +484,18 @@ impl HttpKeepAliveConn {
     }
 
     pub fn next_request(self) -> Result[Option[HttpRequest], HttpErr] {
+        return self.__next_request_in(None)
+    }
+
+    // An explicit arena must outlive the returned request body.
+    @internal
+    pub fn __next_request_in(self, arena: Option[ArenaMgr]) -> Result[Option[HttpRequest], HttpErr] {
         let next = self.open_request() catch error {
             self.socket.disconnect()
             return Err(error)
         }
         let Some(mut incoming) = next else { return Ok(None) }
-        let mut body = Bytes.try_with_capacity(incoming.body.remaining) catch {
-            self.socket.disconnect()
-            return Err(HttpErr.OutOfMemory)
-        }
-        incoming.body.collect(mut body) catch error {
-            body.drop()
-            return Err(error)
-        }
+        let body = incoming.body.collect(arena)?
         if !self.socket.admit() {
             body.drop()
             self.socket.disconnect()

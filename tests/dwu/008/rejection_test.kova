@@ -123,8 +123,18 @@ fn check_integer_rejections() -> void {
 fn check_huffman_rejections() -> void {
     // EOS appears as 30 one bits, and padding longer than seven bits is illegal.
     reject_huffman("ffffffff", "Huffman EOS")
-    reject_huffman("ff", "Huffman padding length")
+    reject_huffman("07ffffffff", "Huffman EOS after 5-bit symbol")
+    reject_huffman("53ffffffff", "Huffman EOS after 6-bit symbol")
+    reject_huffman("fe3fffffff", "Huffman EOS on byte boundary")
+    reject_huffman("ff", "Huffman padding length 8")
+    reject_huffman("ffff", "Huffman padding length 16")
+    reject_huffman("07ff", "Huffman padding length 11 after symbol")
     reject_huffman("00", "Huffman padding value")
+    reject_huffman("06", "Huffman non-EOS padding 110")
+    reject_huffman("05", "Huffman non-EOS padding 101")
+    reject_huffman("03", "Huffman non-EOS padding 011")
+    reject_huffman("028a7e", "Huffman non-EOS 7-bit padding")
+    reject_huffman("fffffe", "Huffman truncated multi-byte symbol")
     println("Huffman rejection PASS")
 }
 
@@ -137,8 +147,11 @@ fn check_block_rejections() -> void {
     reject_block(4096, "400a61", HpackErr.Truncated, "truncated literal name")
     reject_block(4096, "4001610562", HpackErr.Truncated, "truncated literal value")
     reject_block(4096, "0082ff", HpackErr.Truncated, "truncated Huffman payload")
+    reject_block(4096, "0084f1e3", HpackErr.Truncated, "truncated multi-byte Huffman payload")
     reject_block(4096, "0084ffffffff", HpackErr.InvalidHuffman, "Huffman EOS in field")
+    reject_block(4096, "008507ffffffff", HpackErr.InvalidHuffman, "Huffman EOS after symbol in field")
     reject_block(4096, "008100", HpackErr.InvalidHuffman, "Huffman bad padding")
+    reject_block(4096, "0083028a7e", HpackErr.InvalidHuffman, "Huffman bad 7-bit padding in field")
 
     reject_block(256, "3fe11f", HpackErr.TableSizeExceedsLimit, "size update above limit")
     reject_block(4096, "8220", HpackErr.InvalidTableSizeUpdate, "size update after field")
@@ -334,7 +347,13 @@ fn check_header_list_limit() -> Result[void, HpackErr] {
     indexed.drop()
 
     let mut literals = HpackDecoder.create_with_header_list_limit(ByteSize.b(4096), ByteSize.b(35))
-    let too_large: []String = ["40046162636400", "40016103626364", "4001618300000f", "4200"]
+    let too_large: []String = [
+        "40046162636400",
+        "40016103626364",
+        "400161820001",
+        "4001618300000f",
+        "4200",
+    ]
     for wire in too_large {
         match literals.decode(block_from_hex(wire)) {
             Err(error) => assert_eq(error == HpackErr.HeaderListTooLarge, true),
@@ -354,6 +373,14 @@ fn check_header_list_limit() -> Result[void, HpackErr] {
     literals.drop()
 
     let mut huffman = HpackDecoder.create_with_header_list_limit(ByteSize.b(4096), ByteSize.b(37))
+    match huffman.decode(block_from_hex("400161840000007f")) {
+        Err(error) => assert_eq(error == HpackErr.HeaderListTooLarge, true),
+        Ok(move headers) => {
+            destroy_decoded_headers(headers)
+            assert_eq(0, 1)
+        },
+    }
+    assert_eq(huffman.table_len(), 0)
     let decoded = huffman.decode(block_from_hex("4001618300000f"))?
     let field = decoded.get(0) ?? { return Err(HpackErr.InvalidIndex) }
     assert_eq(field[0].value.to_str() catch { "" }, "0000")
