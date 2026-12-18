@@ -287,10 +287,59 @@ fn check_int_rules(mut errs: ValidationErrors, path: String, value: i64, rule: v
     }
 }
 
+fn check_uint_rules(mut errs: ValidationErrors, path: String, value: u64, rule: validate) -> void {
+    match rule.min {
+        Some(mn) => {
+            match builtin.try_to[u64](mn) {
+                Some(mn_u64) => {
+                    if value < mn_u64 {
+                        errs.add(path, "min", pick_msg(rule.msg, "must be at least " + val_i64_str(mn)))
+                    }
+                },
+                None => {},
+            }
+        },
+        None => {},
+    }
+    match rule.max {
+        Some(mx) => {
+            match builtin.try_to[u64](mx) {
+                Some(mx_u64) => {
+                    if value > mx_u64 {
+                        errs.add(path, "max", pick_msg(rule.msg, "must be at most " + val_i64_str(mx)))
+                    }
+                },
+                None => {
+                    errs.add(path, "max", pick_msg(rule.msg, "must be at most " + val_i64_str(mx)))
+                },
+            }
+        },
+        None => {},
+    }
+}
+
+fn check_int_overflow_rules(mut errs: ValidationErrors, path: String, below_i64_min: bool, rule: validate) -> void {
+    if below_i64_min {
+        match rule.min {
+            Some(mn) => {
+                errs.add(path, "min", pick_msg(rule.msg, "must be at least " + val_i64_str(mn)))
+            },
+            None => {},
+        }
+    } else {
+        match rule.max {
+            Some(mx) => {
+                errs.add(path, "max", pick_msg(rule.msg, "must be at most " + val_i64_str(mx)))
+            },
+            None => {},
+        }
+    }
+}
+
 fn check_float_rules(mut errs: ValidationErrors, path: String, value: f64, rule: validate) -> void {
     match rule.min {
         Some(mn) => {
-            if value < builtin.lossy_to[f64](mn) {
+            if !(value >= builtin.lossy_to[f64](mn)) {
                 errs.add(path, "min", pick_msg(rule.msg, "must be at least " + val_i64_str(mn)))
             }
         },
@@ -298,7 +347,7 @@ fn check_float_rules(mut errs: ValidationErrors, path: String, value: f64, rule:
     }
     match rule.max {
         Some(mx) => {
-            if value > builtin.lossy_to[f64](mx) {
+            if !(value <= builtin.lossy_to[f64](mx)) {
                 errs.add(path, "max", pick_msg(rule.msg, "must be at most " + val_i64_str(mx)))
             }
         },
@@ -358,7 +407,21 @@ pub fn validate_struct_fields[T](val: T) -> Result[void, ValidationErrors] {
                         } else comptime if f.inner_is_float {
                             check_float_rules(mut errs, f.name, builtin.lossy_to[f64](__inner), __rule)
                         } else comptime if f.inner_is_numeric {
-                            check_int_rules(mut errs, f.name, builtin.lossy_to[i64](__inner), __rule)
+                            match builtin.try_to[i64](__inner) {
+                                Some(__signed) => {
+                                    check_int_rules(mut errs, f.name, __signed, __rule)
+                                },
+                                None => {
+                                    match builtin.try_to[u64](__inner) {
+                                        Some(__unsigned) => {
+                                            check_uint_rules(mut errs, f.name, __unsigned, __rule)
+                                        },
+                                        None => {
+                                            check_int_overflow_rules(mut errs, f.name, __inner < 0, __rule)
+                                        },
+                                    }
+                                },
+                            }
                         } else comptime if f.inner_is_struct && (f.attr[validate]() ?? EMPTY_VALIDATE).nested {
                             match __inner.validate() {
                                 Ok(_) => {},
@@ -372,7 +435,22 @@ pub fn validate_struct_fields[T](val: T) -> Result[void, ValidationErrors] {
             } else comptime if f.is_float {
                 check_float_rules(mut errs, f.name, builtin.lossy_to[f64](f.get(val)), __rule)
             } else comptime if f.is_numeric {
-                check_int_rules(mut errs, f.name, builtin.lossy_to[i64](f.get(val)), __rule)
+                let __num = f.get(val)
+                match builtin.try_to[i64](__num) {
+                    Some(__signed) => {
+                        check_int_rules(mut errs, f.name, __signed, __rule)
+                    },
+                    None => {
+                        match builtin.try_to[u64](__num) {
+                            Some(__unsigned) => {
+                                check_uint_rules(mut errs, f.name, __unsigned, __rule)
+                            },
+                            None => {
+                                check_int_overflow_rules(mut errs, f.name, __num < 0, __rule)
+                            },
+                        }
+                    },
+                }
             } else comptime if f.is_vec {
                 let __vlen = f.get(val).len()
                 if __rule.non_empty && __vlen == 0 {
@@ -472,7 +550,21 @@ pub trait Validate {
                             } else comptime if f.inner_is_float {
                                 check_float_rules(mut errs, f.name, builtin.lossy_to[f64](__inner), __rule)
                             } else comptime if f.inner_is_numeric {
-                                check_int_rules(mut errs, f.name, builtin.lossy_to[i64](__inner), __rule)
+                                match builtin.try_to[i64](__inner) {
+                                    Some(__signed) => {
+                                        check_int_rules(mut errs, f.name, __signed, __rule)
+                                    },
+                                    None => {
+                                        match builtin.try_to[u64](__inner) {
+                                            Some(__unsigned) => {
+                                                check_uint_rules(mut errs, f.name, __unsigned, __rule)
+                                            },
+                                            None => {
+                                                check_int_overflow_rules(mut errs, f.name, __inner < 0, __rule)
+                                            },
+                                        }
+                                    },
+                                }
                             } else comptime if f.inner_is_struct && (f.attr[validate]() ?? EMPTY_VALIDATE).nested {
                                 match __inner.validate() {
                                     Ok(_) => {},
@@ -486,7 +578,22 @@ pub trait Validate {
                 } else comptime if f.is_float {
                     check_float_rules(mut errs, f.name, builtin.lossy_to[f64](f.get(self)), __rule)
                 } else comptime if f.is_numeric {
-                    check_int_rules(mut errs, f.name, builtin.lossy_to[i64](f.get(self)), __rule)
+                    let __num = f.get(self)
+                    match builtin.try_to[i64](__num) {
+                        Some(__signed) => {
+                            check_int_rules(mut errs, f.name, __signed, __rule)
+                        },
+                        None => {
+                            match builtin.try_to[u64](__num) {
+                                Some(__unsigned) => {
+                                    check_uint_rules(mut errs, f.name, __unsigned, __rule)
+                                },
+                                None => {
+                                    check_int_overflow_rules(mut errs, f.name, __num < 0, __rule)
+                                },
+                            }
+                        },
+                    }
                 } else comptime if f.is_vec {
                     let __vlen = f.get(self).len()
                     if __rule.non_empty && __vlen == 0 {
