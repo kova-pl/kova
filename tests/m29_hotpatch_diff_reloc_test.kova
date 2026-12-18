@@ -1,0 +1,40 @@
+package m29_hotpatch_diff_reloc_test
+
+import stage1.direct_common.direct_hotpatch_reloc.{hp_word, hp_store, relocate_slab, slab_layout}
+import stage1.direct_common.direct_obj.{ObjRelocKind, ObjRelocEntry, ObjUnit}
+import stage1.storage.map.{DomainMap}
+
+@test("typed ARM64 relocations preserve signed addends and synthesize a far veneer")
+fn test_slab() -> Result[void, String] {
+    let u = ObjUnit.create() catch e { return Err(e.message()) }
+    defer u.destroy()
+    let id = u.intern_sym("external")
+    let addresses = DomainMap[String, i64].new()
+    defer addresses.drop()
+    let _ = addresses.insert("external", 0x20001008)
+    for i in 0..16 { u.text.push_byte(0) catch { return Err("oom") } }
+    for i in 0..8 { u.data.push_byte(0) catch { return Err("oom") } }
+    u.rodata.push_byte(1) catch { return Err("oom") }
+    hp_store(u.text, 0, 0x94000000, 4) catch e { return Err(e.message()) }
+    hp_store(u.text, 4, 0x90000010, 4) catch e { return Err(e.message()) }
+    hp_store(u.text, 8, 0x91000210, 4) catch e { return Err(e.message()) }
+    u.text_relocs.push(ObjRelocEntry { offset: 0, sym_id: id, kind: ObjRelocKind.Arm64Branch26, addend: -8 })
+    u.text_relocs.push(ObjRelocEntry { offset: 4, sym_id: id, kind: ObjRelocKind.Arm64Page21, addend: -4 })
+    u.text_relocs.push(ObjRelocEntry { offset: 8, sym_id: id, kind: ObjRelocKind.Arm64PageOff12, addend: -4 })
+    u.data_relocs.push(ObjRelocEntry { offset: 0, sym_id: id, kind: ObjRelocKind.Abs64, addend: -12 })
+    let l = slab_layout(u, 16384) catch e { return Err(e.message()) }
+    if l.ro != 16384 || l.data != 32768 || l.size != 49152 { return Err("segment padding") }
+    let b = relocate_slab(u, 16384, 0x10000000, addresses) catch e { return Err(e.message()) }
+    defer b.drop()
+    if hp_word(b, 0) != 0x94000004 || hp_word(b, 16) != 0x58000050 ||
+        hp_word(b, 20) != 0xd61f0200 || hp_word(b, 24) != 0x20001000 { return Err("veneer") }
+    if hp_word(b, 4) != 0xb0080010 || hp_word(b, 8) != 0x91001210 { return Err("page references") }
+    if hp_word(b, l.data) != 0x20000ffc { return Err("Abs64") }
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    test_slab() catch e { println(e); return 1 }
+    println("PASS M29 hotpatch")
+    return 0
+}
