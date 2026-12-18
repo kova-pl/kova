@@ -1887,7 +1887,7 @@ private:
     llvm::DenseMap<llvm::StringRef, uint64_t> symtab_;
 };
 
-bool orc_object_has_tls(llvm::MemoryBufferRef buf) {
+bool orc_object_requires_native_link(llvm::MemoryBufferRef buf) {
     auto obj_or_err = llvm::object::ObjectFile::createObjectFile(buf);
     if (!obj_or_err) {
         llvm::consumeError(obj_or_err.takeError());
@@ -1900,6 +1900,18 @@ bool orc_object_has_tls(llvm::MemoryBufferRef buf) {
             // Mach-O thread-local section types: S_THREAD_LOCAL_REGULAR (0x11)
             // through S_THREAD_LOCAL_INIT_FUNCTION_POINTERS (0x15).
             if (sec_type >= 0x11u && sec_type <= 0x15u)
+                return true;
+        }
+        // Isolated workers use runtime TLS even when the user object has no
+        // TLS sections. Their arena cache teardown can crash in the forked
+        // macOS JIT child. Use the driver's native executable fallback.
+        for (const auto& symbol : macho->symbols()) {
+            auto name = symbol.getName();
+            if (!name) {
+                llvm::consumeError(name.takeError());
+                continue;
+            }
+            if (*name == "_keel_vthread_isolated_create")
                 return true;
         }
         return false;
@@ -1951,9 +1963,9 @@ Status run_orc_jit_objects(const char* const* object_paths, size_t object_count,
                         "cannot open object " + std::string(object_paths[i]) + ": " +
                             buf_or_err.getError().message());
         }
-        if (orc_object_has_tls((*buf_or_err)->getMemBufferRef())) {
+        if (orc_object_requires_native_link((*buf_or_err)->getMemBufferRef())) {
             return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET,
-                        "ORC JIT does not support thread-local sections");
+                        "native linking required for TLS sections or macOS isolated workers");
         }
         buffers.push_back(std::move(*buf_or_err));
     }
