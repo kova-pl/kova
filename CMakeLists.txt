@@ -962,6 +962,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_tls_dyn.c
     runtime/native/rt_tls_sansio.c
     ${_keel_http_sources}
+    runtime/native/rt_tls_os_roots.c
     runtime/native/kova_pal_tls.c
     runtime/native/kova_pal_fs.c
     runtime/native/rt_fs.c
@@ -1767,7 +1768,7 @@ if(NOT _keel_compiler_only AND _keel_musl_triple)
     configure_file("${_keel_static_sdk_root}/share/licenses/${_keel_crypto_license}"
         "${_keel_packaged_crypto_license}" COPYONLY)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${_keel_packaged_crypto_license}" DESTINATION share/licenses)
-    add_library(keel_rt_tls_static STATIC runtime/native/rt_tls_dyn.c runtime/native/rt_tls_sansio.c)
+    add_library(keel_rt_tls_static STATIC runtime/native/rt_tls_dyn.c runtime/native/rt_tls_sansio.c runtime/native/rt_tls_os_roots.c)
     target_include_directories(keel_rt_tls_static PRIVATE runtime/abi/include)
     target_compile_definitions(keel_rt_tls_static PRIVATE _GNU_SOURCE)
     if(_keel_static_aws_lc)

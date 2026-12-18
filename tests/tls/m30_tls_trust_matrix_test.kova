@@ -1,0 +1,131 @@
+//! Offline TLS 1.3 trust matrix. The test-only leaf has both client and server EKUs.
+//! Its expired counterpart uses the same key, issuer and DNS/IP SANs.
+import std.tls.sansio.{
+    SansIoTlsClientConfig, SansIoTlsServerConfig, SansIoTlsSession,
+    SansIoTlsVersion, SansIoTlsErr,
+}
+import x.tls.webpki_roots.{client_config_with_webpki_roots}
+
+fn ca_pem() -> String {
+    return "-----BEGIN CERTIFICATE-----\n" +
+        "MIIBNjCB3aADAgECAhRNNXhd8G0GjH0Hr7XopbMP/dLpgzAKBggqhkjOPQQDAjAQ\n" +
+        "MQ4wDAYDVQQDDAVNMzBDQTAgFw0wMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAw\n" +
+        "MFowEDEOMAwGA1UEAwwFTTMwQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARq\n" +
+        "KlkErryHxXLQQwVewyBXsSV0f5QFrIREUfaQTbCNtda+/dI2maYuCmidjP+knivS\n" +
+        "bkEwG/VqvxPEK7a4h2mJoxMwETAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMC\n" +
+        "A0gAMEUCIGGFk8RpQwPbbNH3IpnRQvabHaQqTx6P8I32ItNZ5ZJoAiEA0gSYPnas\n" +
+        "E9Y1wj8yKsqYTQ30x/8tBALXQ1vQqZZMW/k=\n" +
+        "-----END CERTIFICATE-----\n"
+}
+
+fn valid_pem() -> String {
+    return "-----BEGIN CERTIFICATE-----\n" +
+        "MIIBczCCARmgAwIBAgIUEAWdTL6ca8SZeOs5/YZqZsnTRXwwCgYIKoZIzj0EAwIw\n" +
+        "EDEOMAwGA1UEAwwFTTMwQ0EwIBcNMDEwMTAxMDAwMDAwWhgPMjExOTAxMDEwMDAw\n" +
+        "MDBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEH\n" +
+        "A0IABDXM8xpARkdwEfeFOmHnOM/MxYf68KYnblfmvga9s6kSUpegCTbi4pvcHsCx\n" +
+        "6TRgY9p13lBQWqRRYm8V4zXYAHSjSzBJMAwGA1UdEwEB/wQCMAAwGgYDVR0RBBMw\n" +
+        "EYIJbG9jYWxob3N0hwR/AAABMB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcD\n" +
+        "AjAKBggqhkjOPQQDAgNIADBFAiEAigN1pX58eLfSFRxrIO17UP1ACvB4qJW20/UG\n" +
+        "/GnmfF8CIHO4JmysS6GYJmSl/5EXr/ahwKuobwpoZVzZIr60/HQi\n" +
+        "-----END CERTIFICATE-----\n"
+}
+
+fn expired_pem() -> String {
+    return "-----BEGIN CERTIFICATE-----\n" +
+        "MIIBcjCCARegAwIBAgIUfXOL2aLyrt984VMSpNN+Hfwo5NAwCgYIKoZIzj0EAwIw\n" +
+        "EDEOMAwGA1UEAwwFTTMwQ0EwHhcNMDEwMTAxMDAwMDAwWhcNMDIwMTAxMDAwMDAw\n" +
+        "WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\n" +
+        "AAQ1zPMaQEZHcBH3hTph5zjPzMWH+vCmJ25X5r4GvbOpElKXoAk24uKb3B7Asek0\n" +
+        "YGPadd5QUFqkUWJvFeM12AB0o0swSTAMBgNVHRMBAf8EAjAAMBoGA1UdEQQTMBGC\n" +
+        "CWxvY2FsaG9zdIcEfwAAATAdBgNVHSUEFjAUBggrBgEFBQcDAQYIKwYBBQUHAwIw\n" +
+        "CgYIKoZIzj0EAwIDSQAwRgIhAPKArnnoKRJiCsTC1g3/67YXVU+sd2W0f/h3RMXH\n" +
+        "hCVSAiEAo+dJaU+LJiJXGc5HakwvgRgQbiL28wH83RTWZg+z9Ik=\n" +
+        "-----END CERTIFICATE-----\n"
+}
+
+fn peer_key() -> String {
+    return "-----BEGIN PRIVATE KEY-----\n" +
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgsMPvujVCtu4U4Oc0\n" +
+        "T7pl7pORNd9oRN/1tQVGrewdVSmhRANCAAQ1zPMaQEZHcBH3hTph5zjPzMWH+vCm\n" +
+        "J25X5r4GvbOpElKXoAk24uKb3B7Asek0YGPadd5QUFqkUWJvFeM12AB0\n" +
+        "-----END PRIVATE KEY-----\n"
+}
+
+fn pump_bytes(mut from: SansIoTlsSession, mut to: SansIoTlsSession) -> Result[i64, SansIoTlsErr] {
+    let wire = from.drain_ciphertext()?
+    defer wire.drop()
+    if wire.is_empty() { return Ok(0) }
+    return to.feed_ciphertext(wire.as_slice())
+}
+
+fn drive_handshake(mut client: SansIoTlsSession, mut server: SansIoTlsSession) -> Result[void, SansIoTlsErr] {
+    let mut rounds = 0
+    while rounds < 32 {
+        if !client.is_handshake_complete() {
+            let _ = client.step_handshake()?
+        }
+        let _ = pump_bytes(mut client, mut server)?
+        if !server.is_handshake_complete() {
+            let _ = server.step_handshake()?
+        }
+        let _ = pump_bytes(mut server, mut client)?
+        if client.is_handshake_complete() && server.is_handshake_complete() {
+            return Ok(void)
+        }
+        rounds += 1
+    }
+    return Err(SansIoTlsErr.HandshakeFailed)
+}
+
+fn handshake(host: String, leaf: String, trusted: bool, mtls: bool) -> Result[void, SansIoTlsErr] {
+    let ca = ca_pem()
+    let key = peer_key()
+    let empty = ""
+    let version = SansIoTlsVersion.Tls13
+    let server_cfg = if mtls {
+        SansIoTlsServerConfig.from_pem_mtls(leaf.as_bytes(), key.as_bytes(), ca.as_bytes(), version, empty.as_bytes())?
+    } else {
+        SansIoTlsServerConfig.from_pem(leaf.as_bytes(), key.as_bytes(), version, empty.as_bytes())?
+    }
+    let client_cfg = if mtls {
+        SansIoTlsClientConfig.from_pem_with_client_auth(ca.as_bytes(), leaf.as_bytes(), key.as_bytes(), version, empty.as_bytes(), true)?
+    } else if trusted {
+        SansIoTlsClientConfig.from_pem(ca.as_bytes(), version, empty.as_bytes(), true)?
+    } else {
+        client_config_with_webpki_roots(version, empty.as_bytes())?
+    }
+    let mut server = server_cfg.create_session()?
+    let mut client = client_cfg.create_session(host)?
+    return drive_handshake(mut client, mut server)
+}
+
+fn rejected(host: String, leaf: String, trusted: bool) -> bool {
+    match handshake(host, leaf, trusted, false) {
+        Ok(_) => { return false },
+        Err(e) => { return e == SansIoTlsErr.VerificationFailed },
+    }
+}
+
+fn main() -> i64 {
+    let version = SansIoTlsVersion.Tls13
+    let system = SansIoTlsClientConfig.new_default(version) catch { return 1 }
+    match system.create_session("") {
+        Ok(_) => { return 2 },
+        Err(e) => { if e != SansIoTlsErr.InvalidArgument { return 3 } },
+    }
+    let empty = ""
+    let insecure = SansIoTlsClientConfig.from_pem(empty.as_bytes(), version, empty.as_bytes(), false) catch { return 4 }
+    let anonymous = insecure.create_session("") catch { return 5 }
+
+    let leaf = valid_pem()
+    handshake("localhost", leaf, true, false) catch { return 6 }
+    handshake("127.0.0.1", leaf, true, false) catch { return 7 }
+    handshake("localhost", leaf, true, true) catch { return 8 }
+    if !rejected("wrong.invalid", leaf, true) { return 9 }
+    if !rejected("127.0.0.2", leaf, true) { return 10 }
+    if !rejected("localhost", expired_pem(), true) { return 11 }
+    if !rejected("localhost", leaf, false) { return 12 }
+    println("M30 TLS trust matrix passed")
+    return 0
+}
