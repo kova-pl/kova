@@ -92,22 +92,27 @@ fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError
         let key = dec.next_field() catch { return Err(failure(path, "invalid field")) }
         let Some(name) = key else { break }
         let mut index: i64 = -1
+        let mut skipped = false
         let mut kind = FieldKind.Detached
         comptime for (i, f) in meta.fields(comptime T) {
             let rule = comptime (f.attr[serde]() ?? EMPTY)
             let wire = if rule.rename.len() == 0 { f.name } else { rule.rename }
             if (name.len() == wire.len() && name == wire) || (rule.alias.len() != 0 && name == rule.alias) {
-                if index != -1 { return Err(failure(path + "." + name, "ambiguous field")) }
-                index = if rule.skip { -2 } else { i }
-                comptime if (meta.attr[D, json_adapter]() ?? NO_JSON).enabled {
-                    comptime if f.is_string { kind = FieldKind.Text }
-                    else comptime if f.is_bool { kind = FieldKind.Flag }
-                    else comptime if f.type_name == "i64" { kind = FieldKind.Integer }
+                if rule.skip {
+                    skipped = true
+                } else {
+                    if index != -1 { return Err(failure(path + "." + name, "ambiguous field")) }
+                    index = i
+                    comptime if (meta.attr[D, json_adapter]() ?? NO_JSON).enabled {
+                        comptime if f.is_string { kind = FieldKind.Text }
+                        else comptime if f.is_bool { kind = FieldKind.Flag }
+                        else comptime if f.type_name == "i64" { kind = FieldKind.Integer }
+                    }
                 }
             }
         }
         if index < 0 {
-            if index == -1 && policy.deny_unknown_fields { return Err(failure(path + "." + name, "unknown field")) }
+            if !skipped && policy.deny_unknown_fields { return Err(failure(path + "." + name, "unknown field")) }
             dec.skip_value() catch { return Err(failure(path + "." + name, "invalid skipped value")) }
             continue
         }
