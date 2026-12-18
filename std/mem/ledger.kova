@@ -964,6 +964,9 @@ impl Drop for MemLedger {
 
 /// Worker-local adaptive wholesale reservation ticket backed by a `MemLedger`.
 ///
+/// Drop returns both used bytes and unused slack, including on early error returns.
+/// Call `transfer_out` before handing a charge to an owner that outlives the quota.
+///
 /// Sub-allocations within `reserved - used` execute in ~1 ns with zero atomic
 /// instructions. When `MemLedger` enters `SoftLimitReached`, wholesale refills
 /// shrink automatically from `base_quantum` (default 2 MiB) down to 64 KiB (with
@@ -1036,6 +1039,19 @@ impl LedgerQuota {
         self.used += bytes
         self.last_pressure = ledger_tree_pressure(self.ctrl)
         return Ok(self.last_pressure)
+    }
+
+    /// Hand off used bytes without changing ledger usage. The new owner must
+    /// retain the backing ledger and call `uncharge(bytes)` when finished.
+    @no_alloc
+    @no_suspend
+    pub fn transfer_out(mut self, bytes: i64) -> Result[i64, LedgerErr] {
+        if bytes < 0 || bytes > self.used {
+            return Err(LedgerErr.InvalidLimit)
+        }
+        self.used -= bytes
+        self.reserved -= bytes
+        return Ok(bytes)
     }
 
     /// Release `bytes` back to the local ticket, automatically returning excess
@@ -1117,18 +1133,18 @@ impl LedgerQuota {
     }
 }
 
+/// Return the entire remaining reservation. Transferred charges belong to the recipient.
 impl Drop for LedgerQuota {
     fn drop(move self) -> void {
         let LedgerQuota {
             ctrl: ctrl,
             reserved: reserved,
-            used: used,
+            used: _used,
             last_pressure: _pressure,
             base_quantum: _q,
         } = move self
-        let slack = reserved - used
-        if slack > 0 {
-            __ledger_raw_uncharge(ctrl, slack)
+        if reserved > 0 {
+            __ledger_raw_uncharge(ctrl, reserved)
         }
         __ledger_raw_release(ctrl)
     }

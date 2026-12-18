@@ -299,6 +299,37 @@ fn test_cold_sync_reclaim_and_page_pool_eviction() -> Result[void, LedgerErr] {
     return Ok(void)
 }
 
+fn fail_with_live_quota(move root: MemLedger) -> Result[void, LedgerErr] {
+    let mut quota = root.quota()
+    let _ = quota.try_acquire(1024)?
+    assert_eq(quota.used_bytes(), 1024)
+    let _ = quota.try_acquire(root.hard_limit_bytes())?
+    return Ok(void)
+}
+
+fn test_quota_ownership() -> Result[void, LedgerErr] {
+    let root = MemLedger.root_with_soft("ownership", kb(512), mb(1))?
+    assert(match fail_with_live_quota(root.retain()) { Err(LedgerErr.HardLimitExceeded) => true, _ => false })
+    assert_eq(root.used_bytes(), 0)
+
+    let mut quota = root.quota()
+    let _ = quota.try_acquire(1024)?
+    let reserved = quota.reserved_bytes()
+    assert(match quota.transfer_out(-1) { Err(LedgerErr.InvalidLimit) => true, _ => false })
+    assert(match quota.transfer_out(1025) { Err(LedgerErr.InvalidLimit) => true, _ => false })
+    assert_eq(quota.transfer_out(0)?, 0)
+    let transferred = quota.transfer_out(768)?
+    assert_eq(transferred, 768)
+    assert_eq(quota.used_bytes(), 256)
+    assert_eq(quota.reserved_bytes(), reserved - transferred)
+    assert_eq(root.used_bytes(), reserved)
+    drop(move quota)
+    assert_eq(root.used_bytes(), transferred)
+    root.uncharge(transferred)
+    assert_eq(root.used_bytes(), 0)
+    return Ok(void)
+}
+
 fn test_quota_cached_pressure() -> Result[void, LedgerErr] {
     let root = MemLedger.root_with_soft("pressure", kb(256), mb(1))?
     let child = root.child("worker", mb(1))?
@@ -544,6 +575,7 @@ fn main() -> i64 {
     assert(test_hook_drain(false).is_ok())
     assert(test_hook_drain(true).is_ok())
     assert(test_cold_sync_reclaim_and_page_pool_eviction().is_ok())
+    assert(test_quota_ownership().is_ok())
     assert(test_quota_cached_pressure().is_ok())
     assert(test_adaptive_wholesale_quota_and_spill_checkpoint().is_ok())
     assert(test_managers_and_task_scope_inheritance().is_ok())
