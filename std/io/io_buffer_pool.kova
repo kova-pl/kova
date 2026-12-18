@@ -3,10 +3,13 @@
 package std.io
 
 import core.atomic.{atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64, atomic_cmpxchg_u64_raw}
-import std.mem.{__alloc_state, __free_state}
+import std.mem.ledger.{MemLedger, __current_ledger_retain, __free_ledger_sized, __ledger_raw_release, __try_alloc_ledger_sized}
 import std.io.{io_destination, io_source}
 
 pub enum IoPoolErr { InvalidSize, PoolExhausted, OutOfMemory, SliceOutOfRange }
+
+const IO_CTRL_BYTES: i64 = 64
+const IO_SLAB_HEADER: i64 = 8
 
 @unique
 pub struct IoBufferPool {
@@ -38,27 +41,38 @@ pub struct IoSlice {
     count: i64,
 }
 
-// Control: owners (pool + checked-out slabs), free-list lock, head,
-// in-use count, cached count (-1 after close), atomic operation count.
+// Control: owners (pool + checked-out/allocating slabs), free-list lock, head,
+// in-use count, cached count (-1 after close), atomic operation count,
+// retained ledger control pointer, fixed slab allocation size.
 // Only the final pin may cache a slab, reusing its pin count as the next pointer.
+@no_alloc
+@no_suspend
 fn io_word(p: i64) -> usize { return builtin.lossy_to[usize](p) }
 
+@no_alloc
+@no_suspend
 fn io_lock(ctrl: i64) -> void {
     while !atomic_cmpxchg_u64_raw(io_word(ctrl + 8), 0, 1, 0) {}
 }
 
+@no_alloc
+@no_suspend
 fn io_unlock(ctrl: i64) -> void {
     atomic_store_u64(io_word(ctrl + 8), 0, .Release)
 }
 
+@no_suspend
 fn io_detach(ctrl: i64) -> void {
     if atomic_fetch_add_u64(io_word(ctrl), 18446744073709551615) == 1 {
-        __free_state(ctrl)
+        let ledger = unsafe { ptr_load[i64](ctrl, 6) }
+        __free_ledger_sized(ledger, ctrl, IO_CTRL_BYTES)
+        __ledger_raw_release(ledger)
     }
 }
 
 // Detach the entire free list under the lock, then drain outside it.
 // Outstanding completions now free their own slabs independently.
+@no_suspend
 fn io_close(ctrl: i64) -> void {
     io_lock(ctrl)
     let mut p = unsafe { ptr_load[i64](ctrl, 2) }
@@ -67,21 +81,26 @@ fn io_close(ctrl: i64) -> void {
         ptr_store[i64](ctrl, 4, -1)
     }
     io_unlock(ctrl)
+    let ledger = unsafe { ptr_load[i64](ctrl, 6) }
+    let slab_bytes = unsafe { ptr_load[i64](ctrl, 7) }
     while p != 0 {
         let next = unsafe { ptr_load[i64](p, 0) }
-        __free_state(p)
+        __free_ledger_sized(ledger, p, slab_bytes)
         p = next
     }
     io_detach(ctrl)
 }
 
+@no_suspend
 fn io_unpin(ctrl: i64, slab: i64) -> void {
     if atomic_fetch_add_u64(io_word(slab), 18446744073709551615) != 1 { return }
     io_lock(ctrl)
     let cached = unsafe { ptr_load[i64](ctrl, 4) }
     if cached < 0 {
         io_unlock(ctrl)
-        __free_state(slab)
+        let ledger = unsafe { ptr_load[i64](ctrl, 6) }
+        let slab_bytes = unsafe { ptr_load[i64](ctrl, 7) }
+        __free_ledger_sized(ledger, slab, slab_bytes)
         io_detach(ctrl)
         return
     }
@@ -95,20 +114,49 @@ fn io_unpin(ctrl: i64, slab: i64) -> void {
     io_detach(ctrl)
 }
 
+fn io_pool_init(
+    name: String,
+    buf_size: i64,
+    max_pooled: i64,
+    ledger_ctrl: i64,
+) -> Result[IoBufferPool, IoPoolErr] {
+    if buf_size <= 0 || buf_size > 9223372036854775799 || max_pooled <= 0 {
+        __ledger_raw_release(ledger_ctrl)
+        return Err(IoPoolErr.InvalidSize)
+    }
+    let ctrl = match __try_alloc_ledger_sized(ledger_ctrl, IO_CTRL_BYTES) {
+        Ok(addr) => addr,
+        Err(is_budget) => {
+            __ledger_raw_release(ledger_ctrl)
+            return Err(if is_budget { IoPoolErr.PoolExhausted } else { IoPoolErr.OutOfMemory })
+        },
+    }
+    unsafe { ptr_store[i64](ctrl, 0, 1) }
+    for i in 1..6 { unsafe { ptr_store[i64](ctrl, i, 0) } }
+    unsafe {
+        ptr_store[i64](ctrl, 6, ledger_ctrl)
+        ptr_store[i64](ctrl, 7, buf_size + IO_SLAB_HEADER)
+    }
+    return Ok(IoBufferPool { name: name, control: ctrl, size: buf_size, limit: max_pooled })
+}
+
 impl IoBufferPool {
     pub fn new(buf_size: i64, max_pooled: i64) -> Result[IoBufferPool, IoPoolErr] {
         return IoBufferPool.named("io", buf_size, max_pooled)
     }
 
     pub fn named(name: String, buf_size: i64, max_pooled: i64) -> Result[IoBufferPool, IoPoolErr] {
-        if buf_size <= 0 || buf_size > 9223372036854775799 || max_pooled <= 0 {
-            return Err(IoPoolErr.InvalidSize)
-        }
-        let ctrl = __alloc_state(48)
-        if ctrl == 0 { return Err(IoPoolErr.OutOfMemory) }
-        unsafe { ptr_store[i64](ctrl, 0, 1) }
-        for i in 1..6 { unsafe { ptr_store[i64](ctrl, i, 0) } }
-        return Ok(IoBufferPool { name: name, control: ctrl, size: buf_size, limit: max_pooled })
+        return io_pool_init(name, buf_size, max_pooled, __current_ledger_retain())
+    }
+
+    pub fn with_ledger(
+        name: String,
+        buf_size: i64,
+        max_pooled: i64,
+        move ledger: MemLedger,
+    ) -> Result[IoBufferPool, IoPoolErr] {
+        let ledger_ctrl = ledger.__retain_ctrl()
+        return io_pool_init(name, buf_size, max_pooled, ledger_ctrl)
     }
 
     pub fn acquire(self) -> Result[IoBufMut, IoPoolErr] {
@@ -120,30 +168,44 @@ impl IoBufferPool {
             return Err(IoPoolErr.PoolExhausted)
         }
         let mut slab = unsafe { ptr_load[i64](ctrl, 2) }
-        if slab == 0 {
-            slab = __alloc_state(self.size + 8)
-            if slab == 0 {
-                io_unlock(ctrl)
-                return Err(IoPoolErr.OutOfMemory)
-            }
-        } else {
+        if slab != 0 {
             unsafe {
                 ptr_store[i64](ctrl, 2, ptr_load[i64](slab, 0))
+                ptr_store[i64](ctrl, 3, active + 1)
                 ptr_store[i64](ctrl, 4, ptr_load[i64](ctrl, 4) - 1)
+                ptr_store[i64](slab, 0, 1)
             }
+            let _ = atomic_fetch_add_u64(io_word(ctrl), 1)
+            io_unlock(ctrl)
+            // Direct writes through as_mut_bytes may initialize any prefix.
+            // Never expose a previous request's data through freeze(len).
+            for i in 0..self.size { unsafe { ptr_store[u8](slab + IO_SLAB_HEADER, i, 0) } }
+            return Ok(IoBufMut { control: ctrl, slab: slab, size: self.size, written: 0 })
         }
-        unsafe {
-            ptr_store[i64](ctrl, 3, active + 1)
-            ptr_store[i64](slab, 0, 1)
-        }
+        unsafe { ptr_store[i64](ctrl, 3, active + 1) }
         let _ = atomic_fetch_add_u64(io_word(ctrl), 1)
+        let ledger = unsafe { ptr_load[i64](ctrl, 6) }
+        let slab_bytes = unsafe { ptr_load[i64](ctrl, 7) }
         io_unlock(ctrl)
+
+        slab = match __try_alloc_ledger_sized(ledger, slab_bytes) {
+            Ok(addr) => addr,
+            Err(is_budget) => {
+                io_lock(ctrl)
+                unsafe { ptr_store[i64](ctrl, 3, ptr_load[i64](ctrl, 3) - 1) }
+                io_unlock(ctrl)
+                io_detach(ctrl)
+                return Err(if is_budget { IoPoolErr.PoolExhausted } else { IoPoolErr.OutOfMemory })
+            },
+        }
+        unsafe { ptr_store[i64](slab, 0, 1) }
         // Direct writes through as_mut_bytes may initialize any prefix.
         // Never expose a previous request's data through freeze(len).
-        for i in 0..self.size { unsafe { ptr_store[u8](slab + 8, i, 0) } }
+        for i in 0..self.size { unsafe { ptr_store[u8](slab + IO_SLAB_HEADER, i, 0) } }
         return Ok(IoBufMut { control: ctrl, slab: slab, size: self.size, written: 0 })
     }
 
+    @no_suspend
     fn counter(self, index: i64) -> i64 {
         io_lock(self.control)
         let n = unsafe { ptr_load[i64](self.control, index) }
@@ -151,10 +213,13 @@ impl IoBufferPool {
         return n
     }
 
+    @no_suspend
     pub fn in_use_count(self) -> i64 { return self.counter(3) }
+    @no_suspend
     pub fn inflight_count(self) -> usize {
         return builtin.lossy_to[usize](atomic_load_u64(io_word(self.control + 40), .Acquire))
     }
+    @no_suspend
     pub fn pooled_count(self) -> i64 { return self.counter(4) }
 }
 
@@ -172,12 +237,12 @@ impl IoBufMut {
     }
 
     pub fn as_mut_bytes(mut self) -> []mut u8 {
-        return io_destination(io_word(self.slab + 8), self.size)
+        return io_destination(io_word(self.slab + IO_SLAB_HEADER), self.size)
     }
 
     pub fn write_bytes(mut self, bytes: []u8) -> Result[void, IoPoolErr] {
         if bytes.len() > self.remaining() { return Err(IoPoolErr.SliceOutOfRange) }
-        for i in 0..bytes.len() { unsafe { ptr_store[u8](self.slab + 8 + self.written, i, bytes[i]) } }
+        for i in 0..bytes.len() { unsafe { ptr_store[u8](self.slab + IO_SLAB_HEADER + self.written, i, bytes[i]) } }
         self.written += bytes.len()
         return Ok(void)
     }
@@ -198,7 +263,7 @@ impl IoSlice {
     pub fn len(self) -> i64 { return self.count }
 
     pub fn as_bytes(self) -> []u8 {
-        return io_source(io_word(self.slab + 8 + self.offset), self.count)
+        return io_source(io_word(self.slab + IO_SLAB_HEADER + self.offset), self.count)
     }
 
     pub fn pin_count(self) -> u64 { return atomic_load_u64(io_word(self.slab), .Acquire) }

@@ -1,0 +1,179 @@
+package conformance.entity_slot_resolution
+
+import std.collections.{SlotKey, SlotMap}
+import std.collections.entity_store.{EntityId, EntityStore, LeaseErr}
+
+fn test_slotmap_resolution_and_swap_remove() -> i64 {
+    let mut slots = SlotMap[i64].new()
+    defer slots.drop()
+    let mut foreign_slots = SlotMap[i64].new()
+    defer foreign_slots.drop()
+
+    let k0 = slots.insert(10)
+    let k1 = slots.insert(20)
+    let k2 = slots.insert(30)
+    let k3 = slots.insert(40)
+    let foreign_k0 = foreign_slots.insert(999)
+    assert(k0.index == foreign_k0.index && k0.generation == foreign_k0.generation && k0.instance != foreign_k0.instance)
+
+    // Remove slot 0 to force swap_remove relocation of k3 into dense index 0.
+    assert_eq(slots.remove(k0) ?? -1, 10)
+    assert(!slots.contains(k0) && !slots.contains_key(k0))
+    assert(slots.get(k0).is_none())
+    assert(slots.get_mut(k0).is_none())
+    assert(!slots.set(k0, 11))
+    assert(slots.replace(k0, 11).is_err())
+    assert(slots.remove(k0).is_none())
+
+    // Relocated k3 and untouched k1/k2 must resolve to their repaired dense entries.
+    let Some(v3) = slots.get(k3) else { return 1 }
+    assert_eq(v3[0], 40)
+    let Some(v1) = slots.get(k1) else { return 2 }
+    assert_eq(v1[0], 20)
+    let Some(v2) = slots.get(k2) else { return 3 }
+    assert_eq(v2[0], 30)
+
+    let Some(mut m3) = slots.get_mut(k3) else { return 4 }
+    m3[0] = 41
+    let Ok(prev3) = slots.replace(k3, 45) else { return 5 }
+    assert_eq(prev3, 41)
+    assert(slots.set(k3, 46))
+    let Some(v3_after) = slots.get(k3) else { return 6 }
+    assert_eq(v3_after[0], 46)
+
+    // Reusing freed slot 0 yields a live key at the same index as stale k0.
+    let k0_live = slots.insert(100)
+    assert(k0_live.index == k0.index && k0_live.generation != k0.generation)
+    assert(!slots.contains(k0) && slots.contains(k0_live))
+    assert(slots.get(k0).is_none() && slots.get_mut(k0).is_none())
+    assert(!slots.set(k0, 101) && slots.replace(k0, 101).is_err() && slots.remove(k0).is_none())
+    let Some(v0_live) = slots.get(k0_live) else { return 7 }
+    assert_eq(v0_live[0], 100)
+
+    // Reject generation == 0, null index, default instance, and foreign instance at same index.
+    let zero_gen = SlotKey { index: k0_live.index, generation: 0, instance: k0_live.instance }
+    let null_key = SlotKey { index: -1, generation: k0_live.generation, instance: k0_live.instance }
+    let default_inst = SlotKey { index: k0_live.index, generation: k0_live.generation }
+    assert(!slots.contains(zero_gen) && slots.get(zero_gen).is_none() && slots.get_mut(zero_gen).is_none())
+    assert(!slots.set(zero_gen, 1) && slots.replace(zero_gen, 1).is_err() && slots.remove(zero_gen).is_none())
+    assert(!slots.contains(null_key) && slots.get(null_key).is_none() && slots.remove(null_key).is_none())
+    assert(!slots.contains(default_inst) && slots.get(default_inst).is_none() && slots.remove(default_inst).is_none())
+    assert(!slots.contains(foreign_k0) && slots.get(foreign_k0).is_none() && slots.get_mut(foreign_k0).is_none())
+    assert(!slots.set(foreign_k0, 1) && slots.replace(foreign_k0, 1).is_err() && slots.remove(foreign_k0).is_none())
+
+    // Second swap_remove repair and full drain.
+    assert_eq(slots.remove(k1) ?? -1, 20)
+    assert_eq(slots.remove(k0_live) ?? -1, 100)
+    assert_eq(slots.remove(k2) ?? -1, 30)
+    assert_eq(slots.remove(k3) ?? -1, 46)
+    assert(slots.is_empty())
+    return 0
+}
+
+fn test_entity_store_resolution_and_pairs() -> i64 {
+    let mut store_a = EntityStore[i64].new()
+    defer store_a.drop()
+    let mut store_b = EntityStore[i64].new()
+    defer store_b.drop()
+
+    let a0 = store_a.insert(10)
+    let a1 = store_a.insert(20)
+    let a2 = store_a.insert(30)
+    let b0 = store_b.insert(100)
+    assert(a0.index == b0.index && a0.generation == b0.generation && a0.store_id != b0.store_id)
+
+    // Cross-store handle with identical index & generation must be rejected as StaleOrInvalidEntity.
+    let Err(LeaseErr.StaleOrInvalidEntity) = store_a.validate_id(b0) else { return 10 }
+    assert(store_a.get(b0).is_none() && store_a.get_mut(b0).is_none() && store_a.remove(b0).is_none())
+    let Err(LeaseErr.StaleOrInvalidEntity) = store_a.read(b0, |v| -> i64 {
+        assert(false)
+        return v
+    }) else { return 11 }
+    let Err(LeaseErr.StaleOrInvalidEntity) = store_a.modify(b0, |v| -> i64 {
+        assert(false)
+        return v
+    }) else { return 12 }
+    let Err(LeaseErr.StaleOrInvalidEntity) = store_a.modify_pair(a0, b0, |left, right| -> i64 {
+        assert(false)
+        return left + right
+    }) else { return 13 }
+    let Err(LeaseErr.StaleOrInvalidEntity) = store_a.modify_pair(b0, a0, |left, right| -> i64 {
+        assert(false)
+        return left + right
+    }) else { return 14 }
+
+    // generation == 0 at a live index must be rejected as StaleOrInvalidEntity (not SameEntityPairForbidden).
+    let zero_gen = EntityId { store_id: a0.store_id, index: a0.index, generation: 0 }
+    let Err(LeaseErr.StaleOrInvalidEntity) = store_a.validate_id(zero_gen) else { return 15 }
+    assert(store_a.get(zero_gen).is_none() && store_a.get_mut(zero_gen).is_none() && store_a.remove(zero_gen).is_none())
+    let Err(LeaseErr.StaleOrInvalidEntity) = store_a.modify_pair(a0, zero_gen, |left, right| -> i64 {
+        assert(false)
+        return left + right
+    }) else { return 16 }
+    let Err(LeaseErr.StaleOrInvalidEntity) = store_a.modify_pair(zero_gen, a0, |left, right| -> i64 {
+        assert(false)
+        return left + right
+    }) else { return 17 }
+    let Err(LeaseErr.StaleOrInvalidEntity) = store_a.modify_pair(zero_gen, zero_gen, |left, right| -> i64 {
+        assert(false)
+        return left + right
+    }) else { return 18 }
+
+    // Same live entity pair must fail with SameEntityPairForbidden and skip callback.
+    let Err(LeaseErr.SameEntityPairForbidden) = store_a.modify_pair(a0, a0, |left, right| -> i64 {
+        assert(false)
+        return left + right
+    }) else { return 19 }
+
+    // Remove a0 (swap_remove moves a2 into dense index 0) and reuse slot 0 with a0_live.
+    assert_eq(store_a.remove(a0) ?? -1, 10)
+    let a2_val = store_a.read(a2, |v| -> i64 { return v }) catch _ { -1 }
+    assert_eq(a2_val, 30)
+    let a0_live = store_a.insert(15)
+    assert(a0_live.index == a0.index && a0_live.generation != a0.generation)
+
+    // Stale/live handles sharing the same slot index must report StaleOrInvalidEntity and skip callback.
+    let Err(LeaseErr.StaleOrInvalidEntity) = store_a.validate_id(a0) else { return 20 }
+    assert(store_a.get(a0).is_none() && store_a.get_mut(a0).is_none() && store_a.remove(a0).is_none())
+    let Err(LeaseErr.StaleOrInvalidEntity) = store_a.modify_pair(a0_live, a0, |left, right| -> i64 {
+        assert(false)
+        return left + right
+    }) else { return 21 }
+    let Err(LeaseErr.StaleOrInvalidEntity) = store_a.modify_pair(a0, a0_live, |left, right| -> i64 {
+        assert(false)
+        return left + right
+    }) else { return 22 }
+    let Err(LeaseErr.StaleOrInvalidEntity) = store_a.modify_pair(a0, a0, |left, right| -> i64 {
+        assert(false)
+        return left + right
+    }) else { return 23 }
+
+    // Valid modify_pair across repaired dense slots must mutate both distinct entities accurately.
+    let pair_sum = store_a.modify_pair(a0_live, a2, |x, y| -> i64 {
+        x += 5
+        y += 7
+        return x + y
+    }) catch _ { -1 }
+    assert_eq(pair_sum, 57)
+
+    let a0_after = store_a.read(a0_live, |v| -> i64 { return v }) catch _ { -1 }
+    let a1_after = store_a.read(a1, |v| -> i64 { return v }) catch _ { -1 }
+    let a2_after = store_a.read(a2, |v| -> i64 { return v }) catch _ { -1 }
+    assert_eq(a0_after, 20)
+    assert_eq(a1_after, 20)
+    assert_eq(a2_after, 37)
+
+    assert_eq(store_a.remove(a0_live) ?? -1, 20)
+    assert_eq(store_a.remove(a1) ?? -1, 20)
+    assert_eq(store_a.remove(a2) ?? -1, 37)
+    assert(store_a.is_empty())
+    return 0
+}
+
+fn main() -> i64 {
+    let rc1 = test_slotmap_resolution_and_swap_remove()
+    if rc1 != 0 { return rc1 }
+    let rc2 = test_entity_store_resolution_and_pairs()
+    if rc2 != 0 { return rc2 }
+    return 0
+}

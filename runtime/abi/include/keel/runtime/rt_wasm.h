@@ -96,6 +96,8 @@ typedef struct keel_cleanup_node {
 void keel_cleanup_push(keel_cleanup_node_t* node, keel_cleanup_kind_t kind,
                        keel_cleanup_fn_t fn, void* ctx);
 void keel_cleanup_pop(keel_cleanup_node_t* node);
+void keel_cleanup_register_owned(keel_cleanup_node_t* node, keel_cleanup_fn_t fn, void* owner);
+void keel_cleanup_remove(keel_cleanup_node_t* node);
 void keel_cleanup_disarm(keel_cleanup_node_t* node);
 keel_cleanup_node_t* keel_cleanup_top(void);
 void keel_cleanup_unwind_to(keel_cleanup_node_t* target_top, keel_cleanup_reason_t reason);

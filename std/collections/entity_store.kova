@@ -83,7 +83,7 @@ impl[T] EntityStore[T] {
 
     @no_suspend
     pub fn validate_id(self, id: EntityId) -> Result[usize, LeaseErr] {
-        if id.store_id != self.slots.instance_tag() || id.generation == 0 || !self.slots.contains(self.key(id)) {
+        if !self.slots.contains(self.key(id)) {
             return Err(LeaseErr.StaleOrInvalidEntity)
         }
         return Ok(id.index)
@@ -91,13 +91,11 @@ impl[T] EntityStore[T] {
 
     @no_suspend
     pub fn get(self, id: EntityId) -> Option[[]T] {
-        if self.validate_id(id).is_err() { return None }
         return self.slots.get(self.key(id))
     }
 
     @no_suspend
     pub fn get_mut(mut self, id: EntityId) -> Option[[]mut T] {
-        if self.validate_id(id).is_err() { return None }
         return self.slots.get_mut(self.key(id))
     }
 
@@ -121,20 +119,22 @@ impl[T] EntityStore[T] {
     @no_suspend
     @effects_of(modifier)
     pub fn modify_pair[R](mut self, left_id: EntityId, right_id: EntityId, modifier: fn(mut T, mut T) -> R) -> Result[R, LeaseErr] {
-        let left = self.validate_id(left_id)?
-        let right = self.validate_id(right_id)?
-        if left == right { return Err(LeaseErr.SameEntityPairForbidden) }
+        let Some(mut a) = self.get_mut(left_id) else { return Err(LeaseErr.StaleOrInvalidEntity) }
+        if left_id.index == right_id.index {
+            if left_id.store_id == right_id.store_id && left_id.generation == right_id.generation {
+                return Err(LeaseErr.SameEntityPairForbidden)
+            }
+            return Err(LeaseErr.StaleOrInvalidEntity)
+        }
+        let ptr_a = unsafe { ptr.from_addr[*mut T](builtin.addr(a.as_ptr())) }
         // Distinct live indices map to distinct dense slots. No structural
         // mutation can occur between the two projections or in the callback.
-        let Some(mut a) = self.get_mut(left_id) else { return Err(LeaseErr.StaleOrInvalidEntity) }
-        let ptr_a = unsafe { ptr.from_addr[*mut T](builtin.addr(a.as_ptr())) }
         let Some(mut b) = self.get_mut(right_id) else { return Err(LeaseErr.StaleOrInvalidEntity) }
         let ptr_b = unsafe { ptr.from_addr[*mut T](builtin.addr(b.as_ptr())) }
         return Ok(unsafe { modifier(mut *ptr_a, mut *ptr_b) })
     }
 
     pub fn remove(mut self, id: EntityId) -> Option[T] {
-        if self.validate_id(id).is_err() { return None }
         return self.slots.remove(self.key(id))
     }
 

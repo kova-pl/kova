@@ -301,6 +301,18 @@ KEEL_WASM_ABI void keel_cleanup_push(keel_cleanup_node_t* node, keel_cleanup_kin
     keel_wasm_cleanup_chain = node;
 }
 
+KEEL_WASM_ABI void keel_cleanup_register_owned(keel_cleanup_node_t* node, keel_cleanup_fn_t fn, void* owner) {
+    keel_cleanup_push(node, KEEL_CLEANUP_KIND_USING, fn, owner);
+}
+
+KEEL_WASM_ABI void keel_cleanup_remove(keel_cleanup_node_t* node) {
+    keel_cleanup_node_t** link = &keel_wasm_cleanup_chain;
+    while (*link && *link != node) link = &(*link)->prev;
+    if (!*link) keel_rt_fatal_trap(KEEL_RT_TRAP_TEXT("cleanup node is outside the current chain"));
+    *link = node->prev;
+    node->armed = 0;
+}
+
 KEEL_WASM_ABI void keel_cleanup_pop(keel_cleanup_node_t* node) {
     if (!node || node != keel_wasm_cleanup_chain) keel_rt_fatal_trap(KEEL_RT_TRAP_TEXT("cleanup pop out of order"));
     keel_wasm_cleanup_chain = node->prev;

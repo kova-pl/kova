@@ -1,0 +1,336 @@
+package main
+
+import std.collections.{HashKey, IndexMap, MapEntryView}
+import std.err.{isolate}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "C" fn keel_rt_audit_oom_disarm() -> void
+
+pub struct CollisionKey {
+    id: i64,
+    tag: i64,
+}
+
+impl HashKey for CollisionKey {
+    @no_suspend
+    pub fn hash(self) -> i64 { return 7 }
+
+    @no_suspend
+    pub fn equal(self, other: CollisionKey) -> bool { return self.id == other.id }
+}
+
+fn ckey(id: i64) -> CollisionKey {
+    return CollisionKey { id: id, tag: id * 3 + 1 }
+}
+
+fn bump_counter(addr: usize) -> i64 {
+    unsafe {
+        let slot = ptr.from_addr[*mut i64](addr)
+        let next = *slot + 1
+        *slot = next
+        return next
+    }
+}
+
+fn assert_entry_i64(mut map: IndexMap[i64, i64], index: i64, expected_key: i64, expected_value: i64) -> void {
+    let Some(entry) = map.get_index(index) else {
+        assert_msg(false, "missing dense i64 entry")
+        return
+    }
+    assert_eq(entry.key, expected_key)
+    assert_eq(entry.value, expected_value)
+    assert_eq(map.index_of(expected_key) ?? { -1 }, index)
+    let Some(view) = map.get(expected_key) else {
+        assert_msg(false, "missing i64 key in get")
+        return
+    }
+    assert_eq(view[0], expected_value)
+}
+
+fn assert_entry_collision(mut map: IndexMap[CollisionKey, i64], index: i64, expected_id: i64, expected_value: i64) -> void {
+    let Some(entry) = map.get_index(index) else {
+        assert_msg(false, "missing dense collision entry")
+        return
+    }
+    assert_eq(entry.key.id, expected_id)
+    assert_eq(entry.key.tag, expected_id * 3 + 1)
+    assert_eq(entry.value, expected_value)
+    assert_eq(map.index_of(ckey(expected_id)) ?? { -1 }, index)
+    let Some(view) = map.get(ckey(expected_id)) else {
+        assert_msg(false, "missing collision key in get")
+        return
+    }
+    assert_eq(view[0], expected_value)
+}
+
+fn run_reverse_nlogn(n: i64, max_comparisons: i64) -> i64 {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let comparisons: []mut i64 = [0]
+    let cmp_addr = builtin.addr(comparisons.as_ptr())
+    {
+        let mut map = IndexMap[i64, i64].with_capacity(n)
+        for i in 0..n {
+            assert(map.insert(i, n - 1 - i).is_none())
+        }
+        map.sort_by(|left: MapEntryView[i64, i64], right: MapEntryView[i64, i64]| -> bool {
+            let _ = bump_counter(cmp_addr)
+            return left.value < right.value
+        })
+        assert_eq(map.len(), n)
+        for i in 0..n {
+            assert_entry_i64(mut map, i, n - 1 - i, i)
+        }
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_msg(comparisons[0] > 0, "comparator must be invoked")
+    assert_msg(comparisons[0] <= max_comparisons, "reverse sort must stay within O(N log N) comparisons")
+    return comparisons[0]
+}
+
+fn test_reverse_large_nlogn() -> void {
+    // 4096 * log2(4096) = 49152; 16384 * log2(16384) = 229376.
+    // O(N^2) insertion sort would require 8.38M and 134.2M comparisons.
+    let cmp_4096 = run_reverse_nlogn(4096, 65536)
+    let cmp_16384 = run_reverse_nlogn(16384, 327680)
+    assert_msg(cmp_16384 < cmp_4096 * 6, "comparison growth from 4096 to 16384 must be O(N log N), not quadratic")
+}
+
+fn test_equal_value_groups_stable_size(n: i64) -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    {
+        let mut map = IndexMap[i64, i64].with_capacity(n)
+        for i in 0..n {
+            let group = (n - 1 - i) % 7
+            assert(map.insert(i, group).is_none())
+        }
+        map.sort_by(|left: MapEntryView[i64, i64], right: MapEntryView[i64, i64]| -> bool {
+            return left.value < right.value
+        })
+        assert_eq(map.len(), n)
+        let mut prev_val = -1
+        let mut prev_key = -1
+        for i in 0..n {
+            let Some(entry) = map.get_index(i) else {
+                assert_msg(false, "missing entry after stable sort")
+                return
+            }
+            if prev_val == entry.value {
+                assert_msg(prev_key < entry.key, "equal-value group must preserve insertion order")
+            } else {
+                assert_msg(prev_val < entry.value, "values must be non-decreasing")
+            }
+            assert_entry_i64(mut map, i, entry.key, entry.value)
+            prev_val = entry.value
+            prev_key = entry.key
+        }
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+}
+
+fn test_equal_value_groups_stable() -> void {
+    test_equal_value_groups_stable_size(20)
+    test_equal_value_groups_stable_size(256)
+}
+
+fn test_heavy_hash_collisions() -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    {
+        let n = 128
+        let mut map = IndexMap[CollisionKey, i64].with_capacity(n)
+        for i in 0..n {
+            let group = ((i * 37) + 13) % 16
+            assert(map.insert(ckey(i), group).is_none())
+        }
+        map.sort_by(|left: MapEntryView[CollisionKey, i64], right: MapEntryView[CollisionKey, i64]| -> bool {
+            return left.value < right.value
+        })
+        assert_eq(map.len(), n)
+        let mut prev_val = -1
+        let mut prev_id = -1
+        for i in 0..n {
+            let Some(entry) = map.get_index(i) else {
+                assert_msg(false, "missing colliding entry")
+                return
+            }
+            if prev_val == entry.value {
+                assert_msg(prev_id < entry.key.id, "colliding equal-value keys must preserve order")
+            } else {
+                assert_msg(prev_val < entry.value, "colliding values must be sorted")
+            }
+            assert_entry_collision(mut map, i, entry.key.id, entry.value)
+            prev_val = entry.value
+            prev_id = entry.key.id
+        }
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+}
+
+fn test_sort_after_holes() -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    {
+        // Large path with holes (> 32 live entries after removals)
+        let mut map = IndexMap[CollisionKey, i64].with_capacity(160)
+        for i in 0..160 {
+            assert(map.insert(ckey(i), 160 - i).is_none())
+        }
+        let mut removed_count = 0
+        for i in 0..160 {
+            if i % 3 == 0 {
+                assert_eq(map.shift_remove(ckey(i)) ?? { -1 }, 160 - i)
+                removed_count += 1
+            }
+        }
+        let expected_len = 160 - removed_count
+        assert_eq(map.len(), expected_len)
+        map.sort_by(|left: MapEntryView[CollisionKey, i64], right: MapEntryView[CollisionKey, i64]| -> bool {
+            return left.value < right.value
+        })
+        assert_eq(map.len(), expected_len)
+        let mut prev_val = -1
+        for i in 0..expected_len {
+            let Some(entry) = map.get_index(i) else {
+                assert_msg(false, "missing entry after hole sort")
+                return
+            }
+            assert_msg(prev_val < entry.value, "sorted values after holes must strictly increase")
+            assert_entry_collision(mut map, i, entry.key.id, entry.value)
+            prev_val = entry.value
+        }
+        for i in 0..160 {
+            if i % 3 == 0 {
+                assert(map.index_of(ckey(i)).is_none())
+                assert(map.get(ckey(i)).is_none())
+            }
+        }
+    }
+    {
+        // Small path with holes (<= 32 live entries after removals)
+        let mut small = IndexMap[i64, i64].with_capacity(20)
+        for i in 0..20 {
+            assert(small.insert(i, 20 - i).is_none())
+        }
+        for i in 0..20 {
+            if i % 4 == 0 {
+                assert_eq(small.shift_remove(i) ?? { -1 }, 20 - i)
+            }
+        }
+        assert_eq(small.len(), 15)
+        small.sort_by(|left: MapEntryView[i64, i64], right: MapEntryView[i64, i64]| -> bool {
+            return left.value < right.value
+        })
+        let mut prev_val = -1
+        for i in 0..15 {
+            let Some(entry) = small.get_index(i) else {
+                assert_msg(false, "missing small entry after hole sort")
+                return
+            }
+            assert_msg(prev_val < entry.value, "small sorted values after holes must increase")
+            assert_entry_i64(mut small, i, entry.key, entry.value)
+            prev_val = entry.value
+        }
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+}
+
+fn test_comparator_trap_case(n: i64, trap_on_cmp: i64) -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    {
+        let calls: []mut i64 = [0]
+        let calls_addr = builtin.addr(calls.as_ptr())
+        let mut map = IndexMap[CollisionKey, i64].with_capacity(n)
+        for i in 0..n {
+            assert(map.insert(ckey(i), n - i).is_none())
+        }
+        // Keep the owner outside the synchronous trap boundary so the
+        // recovered caller can validate every entry before dropping it.
+        let address = unsafe { builtin.addr(builtin.stack_addr(map)) }
+        let result = isolate(|| -> void {
+            unsafe {
+                let target = ptr.from_addr[*mut IndexMap[CollisionKey, i64]](address)
+                (*target).sort_by(|left: MapEntryView[CollisionKey, i64], right: MapEntryView[CollisionKey, i64]| -> bool {
+                    if bump_counter(calls_addr) == trap_on_cmp {
+                        assert_msg(false, "comparator trap")
+                    }
+                    return left.value < right.value
+                })
+            }
+        })
+        let Err(failure) = result else {
+            assert_msg(false, "expected comparator trap to fail isolate")
+            return
+        }
+        assert_msg(failure.message == "comparator trap", "unexpected trap message")
+        assert_eq(calls[0], trap_on_cmp)
+        assert_eq(map.len(), n)
+        for idx in 0..n {
+            let Some(entry) = map.get_index(idx) else {
+                assert_msg(false, "map must remain readable after comparator trap")
+                return
+            }
+            assert(entry.key.id >= 0 && entry.key.id < n)
+            assert_entry_collision(mut map, idx, entry.key.id, n - entry.key.id)
+        }
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+}
+
+fn test_comparator_trap() -> void {
+    // Large merge-sort path: temp buffers must be freed and map remains intact/readable
+    test_comparator_trap_case(96, 50)
+    // Small insertion-sort path: map remains coherent and readable
+    test_comparator_trap_case(12, 5)
+}
+
+fn test_temp_alloc_oom_fallback() -> void {
+    // Test OOM failure at each allocation step of the temporary index buffers
+    // (0: order header, 1: order data, 2: scratch header, 3: scratch data).
+    for fail_after in 0..4 {
+        let handles_outer = unsafe { keel_rt_audit_live_handles() }
+        {
+            let n = 96
+            let mut map = IndexMap[CollisionKey, i64].with_capacity(n)
+            for i in 0..n {
+                let group = (n - 1 - i) % 11
+                assert(map.insert(ckey(i), group).is_none())
+            }
+            let handles_before_sort = unsafe { keel_rt_audit_live_handles() }
+            unsafe { keel_rt_audit_oom_arm(fail_after) }
+            map.sort_by(|left: MapEntryView[CollisionKey, i64], right: MapEntryView[CollisionKey, i64]| -> bool {
+                return left.value < right.value
+            })
+            unsafe { keel_rt_audit_oom_disarm() }
+            assert_eq(unsafe { keel_rt_audit_live_handles() }, handles_before_sort)
+            assert_eq(map.len(), n)
+
+            let mut prev_val = -1
+            let mut prev_id = -1
+            for i in 0..n {
+                let Some(entry) = map.get_index(i) else {
+                    assert_msg(false, "missing entry after OOM fallback sort")
+                    return
+                }
+                if prev_val == entry.value {
+                    assert_msg(prev_id < entry.key.id, "OOM fallback sort must preserve stability")
+                } else {
+                    assert_msg(prev_val < entry.value, "OOM fallback sort must order entries")
+                }
+                assert_entry_collision(mut map, i, entry.key.id, entry.value)
+                prev_val = entry.value
+                prev_id = entry.key.id
+            }
+        }
+        assert_eq(unsafe { keel_rt_audit_live_handles() }, handles_outer)
+    }
+}
+
+fn main() -> i64 {
+    test_reverse_large_nlogn()
+    test_equal_value_groups_stable()
+    test_heavy_hash_collisions()
+    test_sort_after_holes()
+    test_comparator_trap()
+    test_temp_alloc_oom_fallback()
+    println("index_map_stable_sort PASS")
+    return 0
+}
