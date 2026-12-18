@@ -4,6 +4,7 @@
 
 package m28_mem_ledger_test
 
+import rt.atomic.{atomic_fetch_add_u64}
 import std.bytes.bytesize.{ByteSize}
 import std.ffi.{out_i64}
 import std.io.{println}
@@ -168,6 +169,59 @@ fn test_cache_line_alignment_and_3level_hierarchy() -> Result[void, LedgerErr] {
     assert_eq(tenant_b.used_bytes(), 0)
     assert_eq(root.used_bytes(), 0)
     assert_eq(root.peak_bytes(), 204800)
+    return Ok(void)
+}
+
+@no_suspend
+fn slow_reclaim(ctx: i64, _needed: i64) -> i64 {
+    let addr = builtin.lossy_to[usize](ctx)
+    let _ = atomic_fetch_add_u64(addr, 1)
+    while atomic_fetch_add_u64(addr, 0) == 1 {}
+    // Keep accessing the context while the owner clears or replaces the hook.
+    let mut i = 0
+    while i < 100000 {
+        let _ = atomic_fetch_add_u64(addr, 0)
+        i += 1
+    }
+    let _ = atomic_fetch_add_u64(addr, 1)
+    return 0
+}
+
+@no_suspend
+fn no_reclaim(_ctx: i64, _needed: i64) -> i64 {
+    return 0
+}
+
+fn test_hook_drain(replace: bool) -> Result[void, LedgerErr] {
+    let root = MemLedger.root_with_soft("drain", kb(1), kb(2))?
+    let _ = root.try_charge(2048)?
+    let workers = TaskMgr.isolated(2, 4)
+    defer workers.destroy()
+    let state = PinnedBuffer[u64].zeroed(1)
+    let addr = state.ptr_addr()
+    assert(root.set_reclaim_hook(builtin.lossy_to[i64](addr), slow_reclaim).is_ok())
+    // Keep the worker's retained handle in a stable slot until drain_until.
+    let mut handles = ObjectPool[MemLedger].with_capacity(1)
+    let handle = handles.insert(root.retain())
+    let Some(view) = handles.get(handle) else { return Err(LedgerErr.OutOfMemory) }
+    let slot = unsafe { builtin.addr(view.as_ptr()) }
+    assert(workers.spawn(move || {
+        let ledger = unsafe { ptr.from_addr[*const MemLedger](slot) }
+        assert(unsafe { (*ledger).try_charge(1).is_err() })
+    }).is_ok())
+    while atomic_fetch_add_u64(addr, 0) == 0 {}
+    let _ = atomic_fetch_add_u64(addr, 1)
+    if replace {
+        assert(root.set_reclaim_hook(0, no_reclaim).is_ok())
+    } else {
+        root.clear_reclaim_hook()
+    }
+    assert_eq(atomic_fetch_add_u64(addr, 0), 3)
+    drop(move state)
+    assert(workers.drain_until(Deadline.none()) == Ok(CleanupDrain.Drained))
+    assert(root.try_charge(1).is_err())
+    assert_eq(root.stats().reclaim_calls, builtin.lossy_to[u64](if replace { 2 } else { 1 }))
+    root.uncharge(2048)
     return Ok(void)
 }
 
@@ -424,14 +478,13 @@ fn test_managers_and_task_scope_inheritance() -> Result[void, LedgerErr] {
     let detached_done = Completion.create()
     defer detached_done.destroy()
 
-    let mut child_charged = out_i64()
-    let mut detached_has_ledger = out_i64()
-    let child_ptr = child_charged.as_mut_ptr()
-    let detached_ptr = detached_has_ledger.as_mut_ptr()
+    // Keep the result slots alive until both workers have drained.
+    let results = PinnedBuffer[i64].zeroed(2)
+    let slots = builtin.lossy_to[i64](results.ptr_addr())
 
     query.scope[void](|| -> void {
         assert(workers.spawn(move || {
-            unsafe { *detached_ptr = if MemLedger.has_current() { 1 } else { 0 } }
+            unsafe { ptr_store[i64](slots, 1, if MemLedger.has_current() { 1 } else { 0 }) }
             detached_done.complete()
         }).is_ok())
 
@@ -441,7 +494,7 @@ fn test_managers_and_task_scope_inheritance() -> Result[void, LedgerErr] {
                 if MemLedger.has_current() {
                     let buf = PinnedBuffer[u64].with_capacity(128)
                     let observed = MemLedger.current_used_bytes() ?? 0
-                    unsafe { *child_ptr = observed }
+                    unsafe { ptr_store[i64](slots, 0, observed) }
                     drop(move buf)
                 }
             }).is_ok())
@@ -453,8 +506,8 @@ fn test_managers_and_task_scope_inheritance() -> Result[void, LedgerErr] {
 
     assert(detached_done.wait().is_ok())
     assert(workers.drain_until(Deadline.none()) == Ok(CleanupDrain.Drained))
-    assert(child_charged.get() >= 1024)
-    assert_eq(detached_has_ledger.get(), 0)
+    assert((results.get(0) ?? 0) >= 1024)
+    assert_eq(results.get(1) ?? -1, 0)
     assert_eq(query.used_bytes(), 0)
     assert_eq(root.used_bytes(), 0)
     return Ok(void)
@@ -465,6 +518,8 @@ fn main() -> i64 {
     audit_reset()
 
     assert(test_cache_line_alignment_and_3level_hierarchy().is_ok())
+    assert(test_hook_drain(false).is_ok())
+    assert(test_hook_drain(true).is_ok())
     assert(test_cold_sync_reclaim_and_page_pool_eviction().is_ok())
     assert(test_adaptive_wholesale_quota_and_spill_checkpoint().is_ok())
     assert(test_managers_and_task_scope_inheritance().is_ok())

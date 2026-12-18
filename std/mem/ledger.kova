@@ -354,16 +354,31 @@ fn ledger_tree_charge_fast(ctrl: i64, bytes: i64) -> i64 {
     return 0
 }
 
+// Wait for a callback using the previous context to leave the gate.
+@no_alloc
+@no_suspend
+fn ledger_drain_reclaim_gate(ctrl: i64) -> void {
+    let gate = ledger_slot(ctrl, OFF_RECLAIMING)
+    while !atomic_cmpxchg_u64_raw(gate, 0, 1, 0) {}
+    atomic_store_u64(gate, 0, .Release)
+}
+
 @cold
 @inline(never)
 @no_suspend
 fn ledger_invoke_node_hook(ctrl: i64, needed: i64) -> bool {
-    let active_box = builtin.lossy_to[i64](atomic_load_u64(ledger_slot(ctrl, OFF_HOOK_ACTIVE), .Acquire))
-    if active_box == 0 {
+    let active = ledger_slot(ctrl, OFF_HOOK_ACTIVE)
+    if atomic_load_u64(active, .Acquire) == 0 {
         return false
     }
     let gate = ledger_slot(ctrl, OFF_RECLAIMING)
     if !atomic_cmpxchg_u64_raw(gate, 0, 1, 0) {
+        return false
+    }
+    // A clear or replacement may have drained the gate since our fast check.
+    let active_box = builtin.lossy_to[i64](atomic_load_u64(active, .Acquire))
+    if active_box == 0 {
+        atomic_store_u64(gate, 0, .Release)
         return false
     }
     let before = ledger_node_used(ctrl)
@@ -672,6 +687,8 @@ impl MemLedger {
     }
 
     /// Register or replace the synchronous `@no_suspend` cold-path reclaim callback.
+    /// On success the previous context can be dropped. Never call this from a
+    /// SyncReclaimFn on this node because replacement waits for it to finish.
     @no_suspend
     pub fn set_reclaim_hook(self, ctx: i64, hook: SyncReclaimFn) -> Result[void, LedgerErr] {
         let box_addr = __alloc_state(sizeof[LedgerHookBox]())
@@ -689,19 +706,30 @@ impl MemLedger {
                 })
             }
             if atomic_cmpxchg_u64_raw(head_slot, cur_head, builtin.lossy_to[u64](box_addr), 0) {
-                atomic_store_u64(ledger_slot(self.ctrl, OFF_HOOK_ACTIVE), builtin.lossy_to[u64](box_addr), .Release)
-                return Ok(void)
+                break
+            }
+        }
+        let active = ledger_slot(self.ctrl, OFF_HOOK_ACTIVE)
+        while true {
+            let previous = atomic_load_u64(active, .Acquire)
+            if atomic_cmpxchg_u64_raw(active, previous, builtin.lossy_to[u64](box_addr), 0) {
+                if previous != 0 {
+                    ledger_drain_reclaim_gate(self.ctrl)
+                }
+                break
             }
         }
         return Ok(void)
     }
 
-    /// Disable any active synchronous reclaim callback on this ledger node.
+    /// Disable the callback and wait until its context can be dropped.
+    /// Never call this from a SyncReclaimFn on this node as it would wait for itself.
     @inline(always)
     @no_alloc
     @no_suspend
     pub fn clear_reclaim_hook(self) -> void {
         atomic_store_u64(ledger_slot(self.ctrl, OFF_HOOK_ACTIVE), 0, .Release)
+        ledger_drain_reclaim_gate(self.ctrl)
     }
 
     /// Charge `bytes` against this ledger and all ancestors, invoking cold-path
