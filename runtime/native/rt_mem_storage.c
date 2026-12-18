@@ -249,6 +249,161 @@ void keel_mem_print_warning(int64_t used, int64_t threshold, int64_t budget) {
             " budget=%" PRId64 " arena_budget=%" PRId64 "\n", used, threshold, budget);
 }
 
+/* ── M28: Arena Bloat High-Water-Mark Guard + std.mem.audit ArenaStats ────── */
+
+extern void* keel_mem_audit_storage(void);
+
+enum {
+    AUDIT_WORD_ENABLED = 0,
+    AUDIT_WORD_ARENA_PEAK_BYTES = 8,
+    AUDIT_WORD_ARENA_RESET_COUNT = 9,
+    AUDIT_WORD_ARENA_ALLOC_COUNT = 10,
+    AUDIT_WORD_ARENA_BLOAT_WARNINGS = 11,
+};
+
+static KEEL_RT_ATOMIC(int64_t) g_arena_bloat_env_bytes = -2;
+
+static bool parse_strict_u64_env(const char* text, uint64_t* out) {
+    if (!text || !*text) return false;
+    uint64_t val = 0;
+    for (const unsigned char* p = (const unsigned char*)text; *p; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        uint64_t digit = (uint64_t)(*p - '0');
+        if (val > (UINT64_MAX - digit) / 10ULL) return false;
+        val = val * 10ULL + digit;
+    }
+    *out = val;
+    return true;
+}
+
+static bool sanitize_flag_enabled_local(void) {
+    int32_t value = keel_rt_atomic_load(&pool_storage.sanitize, memory_order_relaxed);
+    if (value == 0) {
+        const char* text = getenv("KEEL_SANITIZE_MEM");
+        bool enabled = false;
+        if (text && text[0] != '\0') {
+            enabled = !(text[0] == '0' && text[1] == '\0');
+        }
+        int32_t initial = enabled ? 2 : 1;
+        int32_t expected = 0;
+        if (keel_rt_atomic_cas(&pool_storage.sanitize, &expected, initial,
+                               memory_order_relaxed, memory_order_relaxed)) {
+            value = initial;
+        } else {
+            value = keel_rt_atomic_load(&pool_storage.sanitize, memory_order_relaxed);
+        }
+    }
+    return value == 2;
+}
+
+int64_t keel_mem_arena_bloat_threshold(void) {
+    int64_t env_bytes = keel_rt_atomic_load(&g_arena_bloat_env_bytes, memory_order_relaxed);
+    if (env_bytes == -2) {
+        int64_t resolved = -1;
+        const char* kb_str = getenv("KOVA_ARENA_WARN_KB");
+        if (kb_str) {
+            uint64_t kb = 0;
+            if (parse_strict_u64_env(kb_str, &kb) && kb > 0 && kb <= (uint64_t)INT64_MAX / 1024ULL) {
+                resolved = (int64_t)(kb * 1024ULL);
+            } else {
+                resolved = 0;
+            }
+        } else {
+            const char* mb_str = getenv("KOVA_ARENA_WARN_MB");
+            if (mb_str) {
+                uint64_t mb = 0;
+                if (parse_strict_u64_env(mb_str, &mb) && mb > 0 && mb <= (uint64_t)INT64_MAX / (1024ULL * 1024ULL)) {
+                    resolved = (int64_t)(mb * 1024ULL * 1024ULL);
+                } else {
+                    resolved = 0;
+                }
+            }
+        }
+        int64_t expected = -2;
+        if (keel_rt_atomic_cas(&g_arena_bloat_env_bytes, &expected, resolved,
+                               memory_order_relaxed, memory_order_relaxed)) {
+            env_bytes = resolved;
+        } else {
+            env_bytes = keel_rt_atomic_load(&g_arena_bloat_env_bytes, memory_order_relaxed);
+        }
+    }
+    if (env_bytes >= 0) return env_bytes;
+    return sanitize_flag_enabled_local() ? (64LL * 1024LL * 1024LL) : 0;
+}
+
+bool keel_mem_arena_tracking_active(void) {
+    if (keel_mem_arena_bloat_threshold() > 0) return true;
+    KEEL_RT_ATOMIC(uint64_t)* words = (KEEL_RT_ATOMIC(uint64_t)*)keel_mem_audit_storage();
+    return keel_rt_atomic_load(&words[AUDIT_WORD_ENABLED], memory_order_relaxed) != 0;
+}
+
+void keel_mem_arena_record_peak(uint64_t peak_bytes) {
+    if (peak_bytes == 0) return;
+    KEEL_RT_ATOMIC(uint64_t)* words = (KEEL_RT_ATOMIC(uint64_t)*)keel_mem_audit_storage();
+    uint64_t cur = keel_rt_atomic_load(&words[AUDIT_WORD_ARENA_PEAK_BYTES], memory_order_relaxed);
+    while (peak_bytes > cur) {
+        if (keel_rt_atomic_cas_weak(&words[AUDIT_WORD_ARENA_PEAK_BYTES], &cur, peak_bytes,
+                                    memory_order_relaxed, memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+void keel_mem_arena_record_reset(void) {
+    KEEL_RT_ATOMIC(uint64_t)* words = (KEEL_RT_ATOMIC(uint64_t)*)keel_mem_audit_storage();
+    keel_rt_atomic_add(&words[AUDIT_WORD_ARENA_RESET_COUNT], 1ULL, memory_order_relaxed);
+}
+
+void keel_mem_arena_record_allocs(uint64_t count) {
+    if (count == 0) return;
+    KEEL_RT_ATOMIC(uint64_t)* words = (KEEL_RT_ATOMIC(uint64_t)*)keel_mem_audit_storage();
+    keel_rt_atomic_add(&words[AUDIT_WORD_ARENA_ALLOC_COUNT], count, memory_order_relaxed);
+}
+
+void keel_mem_arena_check_bloat(const char* label, uint64_t peak_bytes, uint64_t reset_count, uint64_t alloc_count) {
+    int64_t threshold = keel_mem_arena_bloat_threshold();
+    KEEL_RT_ATOMIC(uint64_t)* words = (KEEL_RT_ATOMIC(uint64_t)*)keel_mem_audit_storage();
+    bool audit_on = keel_rt_atomic_load(&words[AUDIT_WORD_ENABLED], memory_order_relaxed) != 0;
+    if (threshold <= 0 && !audit_on) return;
+    if (peak_bytes > 0) keel_mem_arena_record_peak(peak_bytes);
+    if (threshold > 0 && peak_bytes >= (uint64_t)threshold && reset_count == 0 && alloc_count > 0) {
+        keel_rt_atomic_add(&words[AUDIT_WORD_ARENA_BLOAT_WARNINGS], 1ULL, memory_order_relaxed);
+        const char* safe_label = (label && *label) ? label : "unnamed";
+        if (peak_bytes >= 1024ULL * 1024ULL) {
+            fprintf(stderr,
+                    "[kova:mem] ARENA BLOAT WARNING: arena \"%s\" peak=%" PRIu64 " MiB | resets=0 | allocs=%" PRIu64 "\n"
+                    "  Hint: Arena grew monotonically without reset(). Wrap each loop iteration in `ScopeArena.scoped(...)` or `scratch.step(...)` / `arena.reset()`.\n",
+                    safe_label, peak_bytes / (1024ULL * 1024ULL), alloc_count);
+        } else {
+            uint64_t kib = (peak_bytes + 1023ULL) / 1024ULL;
+            fprintf(stderr,
+                    "[kova:mem] ARENA BLOAT WARNING: arena \"%s\" peak=%" PRIu64 " KiB | resets=0 | allocs=%" PRIu64 "\n"
+                    "  Hint: Arena grew monotonically without reset(). Wrap each loop iteration in `ScopeArena.scoped(...)` or `scratch.step(...)` / `arena.reset()`.\n",
+                    safe_label, kib, alloc_count);
+        }
+        fflush(stderr);
+    }
+}
+
+void keel_mem_arena_check_bloat_cstr(const char* label, uint64_t peak_bytes, uint64_t reset_count, uint64_t alloc_count) {
+    keel_mem_arena_check_bloat(label, peak_bytes, reset_count, alloc_count);
+}
+
+void keel_mem_arena_bloat_suppress_current_process(void) {
+    keel_rt_atomic_store(&g_arena_bloat_env_bytes, 0, memory_order_relaxed);
+}
+
+void keel_mem_copy_label(char* dst, size_t cap, const char* src) {
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t i = 0;
+    while (i + 1 < cap && src[i] != '\0') {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
 void keel_mem_print_stage(const char* phase, uint64_t rss, uint64_t peak, int64_t used,
                           uint64_t bytes, int64_t objects) {
     fprintf(stderr, "kova stage memory: %s rss_bytes=%" PRIu64 " peak_rss_bytes=%" PRIu64
@@ -308,5 +463,21 @@ uint32_t keel_mem_capture_stack_id(uint64_t caller_pc) {
 #endif
     if (caller_pc) pcs[0] = caller_pc;
     return keel_mem_pc_intern(pcs);
+}
+#else
+int64_t keel_mem_arena_bloat_threshold(void) { return 0; }
+bool keel_mem_arena_tracking_active(void) { return false; }
+void keel_mem_arena_record_peak(uint64_t peak_bytes) { (void)peak_bytes; }
+void keel_mem_arena_record_reset(void) {}
+void keel_mem_arena_record_allocs(uint64_t count) { (void)count; }
+void keel_mem_arena_check_bloat(const char* label, uint64_t peak_bytes, uint64_t reset_count, uint64_t alloc_count) {
+    (void)label; (void)peak_bytes; (void)reset_count; (void)alloc_count;
+}
+void keel_mem_arena_check_bloat_cstr(const char* label, uint64_t peak_bytes, uint64_t reset_count, uint64_t alloc_count) {
+    (void)label; (void)peak_bytes; (void)reset_count; (void)alloc_count;
+}
+void keel_mem_arena_bloat_suppress_current_process(void) {}
+void keel_mem_copy_label(char* dst, size_t cap, const char* src) {
+    (void)dst; (void)cap; (void)src;
 }
 #endif

@@ -828,6 +828,12 @@ fn import_table_of(input_scope: InputScope) -> FrontendImportTable {
 
 struct FrontendRegionFacts {
     arena_context: i64,
+    mem_with_depth: i64,
+    arena_loop_mem_depth: i64,
+    arena_loop_has_alloc: i64,
+    arena_loop_has_guard: i64,
+    last_expr_unbounded_arena: i64,
+    unbounded_arena_vars: i64,
     island_frame: i64,
     isolate_base: i64,
     isolate_trap_ty: i64,
@@ -854,6 +860,116 @@ fn state_set_arena_context(frame_scope: FrameScope, value: i64) {
     let mut record = unsafe { *address }
     record.arena_context = value
     unsafe { *address = record }
+}
+
+fn state_set_mem_with_depth(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
+    let mut record = unsafe { *address }
+    record.mem_with_depth = value
+    unsafe { *address = record }
+}
+
+fn state_set_arena_loop_mem_depth(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
+    let mut record = unsafe { *address }
+    record.arena_loop_mem_depth = value
+    unsafe { *address = record }
+}
+
+fn state_set_arena_loop_has_alloc(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
+    let mut record = unsafe { *address }
+    record.arena_loop_has_alloc = value
+    unsafe { *address = record }
+}
+
+fn state_set_arena_loop_has_guard(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
+    let mut record = unsafe { *address }
+    record.arena_loop_has_guard = value
+    unsafe { *address = record }
+}
+
+fn state_set_last_expr_unbounded_arena(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).region_facts }
+    let mut record = unsafe { *address }
+    record.last_expr_unbounded_arena = value
+    unsafe { *address = record }
+}
+
+fn arena_str_ends_with(text: String, suffix: String) -> bool {
+    let tlen = str_len(text)
+    let slen = str_len(suffix)
+    if slen > tlen { return false }
+    return str_eq(str_slice(text, tlen - slen, tlen), suffix)
+}
+
+fn is_arena_guard_call_name(name: String) -> bool {
+    return str_eq(name, "reset") || str_eq(name, "step") || str_eq(name, "scoped") || str_eq(name, "scoped_named") ||
+        arena_str_ends_with(name, ".reset") || arena_str_ends_with(name, ".step") ||
+        arena_str_ends_with(name, ".scoped") || arena_str_ends_with(name, ".scoped_named") ||
+        arena_str_ends_with(name, "::reset") || arena_str_ends_with(name, "::step") ||
+        arena_str_ends_with(name, "::scoped") || arena_str_ends_with(name, "::scoped_named")
+}
+
+fn is_arena_alloc_call_name(name: String) -> bool {
+    if str_eq(name, "keel_arena_alloc") || str_eq(name, "keel_chunk_mgr_alloc") ||
+        str_eq(name, "keel_chunk_mgr_alloc_bytes") || str_eq(name, "keel_chunk_mgr_alloc_aligned") ||
+        str_eq(name, "keel_mem_scoped_alloc") || str_eq(name, "keel_mem_cell_alloc") ||
+        str_eq(name, "keel_rt_alloc_cstr") || str_eq(name, "keel_buf_new") ||
+        str_eq(name, "keel_str_concat") || str_eq(name, "keel_str_slice_cstr") ||
+        str_eq(name, "malloc") || str_eq(name, "calloc") || str_eq(name, "realloc") ||
+        str_eq(name, "alloc") || str_eq(name, "alloc_pod") || str_eq(name, "alloc_slice_copy") ||
+        str_eq(name, "alloc_str") || str_eq(name, "alloc_bytes") || str_eq(name, "alloc_fast_64") ||
+        str_eq(name, "alloc_slot") || str_eq(name, "try_alloc") || str_eq(name, "fmt_i64") ||
+        str_eq(name, "fmt_u64") || str_eq(name, "fmt_f64") || str_eq(name, "format") ||
+        str_eq(name, "copy_string") || str_eq(name, "to_string") || str_eq(name, "str_concat") ||
+        str_eq(name, "from_str") || str_eq(name, "with_capacity") || str_eq(name, "push") ||
+        str_eq(name, "push_str") {
+        return true
+    }
+    if arena_str_ends_with(name, ".alloc") || arena_str_ends_with(name, ".alloc_pod") ||
+        arena_str_ends_with(name, ".alloc_slice_copy") || arena_str_ends_with(name, ".alloc_str") ||
+        arena_str_ends_with(name, ".alloc_bytes") || arena_str_ends_with(name, ".alloc_fast_64") ||
+        arena_str_ends_with(name, ".alloc_slot") || arena_str_ends_with(name, ".alloc_slot_fast") ||
+        arena_str_ends_with(name, ".try_alloc") || arena_str_ends_with(name, ".new_in") ||
+        arena_str_ends_with(name, ".from_str") || arena_str_ends_with(name, ".with_capacity") ||
+        arena_str_ends_with(name, ".push") || arena_str_ends_with(name, ".push_str") ||
+        arena_str_ends_with(name, ".to_string") || arena_str_ends_with(name, ".format") ||
+        arena_str_ends_with(name, ".clone") {
+        return true
+    }
+    if arena_str_ends_with(name, ".new") && (str_starts_with(name, "Vec") || str_starts_with(name, "Map") ||
+        str_starts_with(name, "Set") || str_starts_with(name, "Bytes") || str_starts_with(name, "StringBuilder") ||
+        str_starts_with(name, "UnsafeCell") || str_starts_with(name, "ArenaRef")) {
+        return true
+    }
+    return false
+}
+
+fn note_arena_loop_alloc(frame_scope: FrameScope) {
+    let rf = region_facts_of(frame_scope)
+    if rf.arena_loop_mem_depth > 0 && rf.mem_with_depth == rf.arena_loop_mem_depth {
+        state_set_arena_loop_has_alloc(frame_scope, 1)
+    }
+}
+
+fn note_arena_loop_guard(frame_scope: FrameScope) {
+    let rf = region_facts_of(frame_scope)
+    if rf.arena_loop_mem_depth > 0 && rf.mem_with_depth == rf.arena_loop_mem_depth {
+        state_set_arena_loop_has_guard(frame_scope, 1)
+    }
+}
+
+fn enter_arena_loop(frame_scope: FrameScope) -> i64 {
+    let rf = region_facts_of(frame_scope)
+    let saved = (rf.arena_loop_mem_depth << 2) | (rf.arena_loop_has_alloc << 1) | rf.arena_loop_has_guard
+    if rf.mem_with_depth > 0 {
+        state_set_arena_loop_mem_depth(frame_scope, rf.mem_with_depth)
+        state_set_arena_loop_has_alloc(frame_scope, 0)
+        state_set_arena_loop_has_guard(frame_scope, 0)
+    }
+    return saved
 }
 
 fn state_set_island_frame(frame_scope: FrameScope, value: i64) {
@@ -2501,6 +2617,12 @@ fn st_open(build_plan: FrontendBuildPlan, todos: Option[DomainVec[TestTodoCase]]
     let region_facts = unsafe { ptr.from_addr[*mut FrontendRegionFacts](builtin.lossy_to[usize](region_facts_raw)) }
     unsafe { *region_facts = FrontendRegionFacts {
         arena_context: 0,
+        mem_with_depth: 0,
+        arena_loop_mem_depth: 0,
+        arena_loop_has_alloc: 0,
+        arena_loop_has_guard: 0,
+        last_expr_unbounded_arena: 0,
+        unbounded_arena_vars: ivec_new(),
         island_frame: 0,
         isolate_base: -1,
         isolate_trap_ty: -1,
@@ -3303,6 +3425,11 @@ fn check_call_effects(input_scope: InputScope, decl_scope: DeclScope, frame_scop
 }
 
 fn validate_call_effects(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, name: String, callee: i64) {
+    if is_arena_guard_call_name(name) {
+        note_arena_loop_guard(frame_scope)
+    } else if is_arena_alloc_call_name(name) {
+        note_arena_loop_alloc(frame_scope)
+    }
     if body_frame_of(frame_scope).guard_depth > 0 && !has_decl_flag(callee, 1) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0845", "match guard cannot call suspendable function `" + name + "`")
     }
@@ -3351,6 +3478,7 @@ fn is_bind_local_kir(input_scope: InputScope, expr: String) -> bool {
 }
 
 fn check_no_alloc(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, operation: String) {
+    note_arena_loop_alloc(frame_scope)
     note_body_effect(frame_scope, report_scope, pos, operation, 2)
     let flags = body_frame_of(frame_scope).current_fn_flags
     let no_alloc = has_decl_flag(flags, 64)
