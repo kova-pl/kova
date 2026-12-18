@@ -78,7 +78,7 @@ fn read_field[T, D: Decoder](input: (D, String), depth: i64) -> Result[T, SerdeP
     return Ok(move value)
 }
 
-enum FieldKind { Detached, Text, Flag, Integer }
+enum FieldKind { Detached, Text, Flag, Integer, Unsigned }
 
 fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError] {
     let (dec, path) = input
@@ -112,6 +112,7 @@ fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError
                     comptime if f.is_string { kind = FieldKind.Text }
                     else comptime if f.is_bool { kind = FieldKind.Flag }
                     else comptime if f.type_name == "i64" { kind = FieldKind.Integer }
+                    else comptime if f.type_name == "u64" { kind = FieldKind.Unsigned }
                 }
             }
         }
@@ -144,6 +145,10 @@ fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError
             FieldKind.Integer => {
                 entry.number = dec.integer() catch { return Err(failure(path + "." + name.text(), "expected integer")) }
             },
+            FieldKind.Unsigned => {
+                let value = dec.unsigned() catch { return Err(failure(path + "." + name.text(), "expected unsigned integer")) }
+                entry.number = builtin.bitcast[i64](value)
+            },
             FieldKind.Detached => {
                 entry.text = dec.take_value() catch { return Err(failure(path + "." + name.text(), "invalid value")) }
             },
@@ -169,9 +174,10 @@ fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError
         let mut decoded: Option[f.Type] = None
         if let Some(entry) = found {
             comptime if (meta.attr[D, json_adapter]() ?? NO_JSON).enabled &&
-                (f.is_string || f.is_bool || f.type_name == "i64") {
+                (f.is_string || f.is_bool || f.type_name == "i64" || f.type_name == "u64") {
                 comptime if f.is_string { decoded = Some(entry.text) }
                 else comptime if f.is_bool { decoded = Some(entry.number != 0) }
+                else comptime if f.type_name == "u64" { decoded = Some(builtin.bitcast[u64](entry.number)) }
                 else { decoded = Some(entry.number) }
             } else {
                 let child = path + "." + wire_name(f.name, rule)

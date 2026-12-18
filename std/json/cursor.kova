@@ -558,21 +558,48 @@ impl JsonCursor {
 
     @no_suspend
     pub fn read_i64(self) -> Result[i64, JsonDecodeErr] {
+        let bits = self.read_integer(true)?
+        return Ok(builtin.bitcast[i64](bits))
+    }
+
+    @no_suspend
+    pub fn read_u64(self) -> Result[u64, JsonDecodeErr] {
+        return self.read_integer(false)
+    }
+
+    // Accumulate the magnitude, including the extra unit allowed for MIN.
+    // Only malformed tokens and non-integers need the general number parser.
+    @no_suspend
+    fn read_integer(self, signed: bool) -> Result[u64, JsonDecodeErr] {
         let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
-        let digit = if self.state[0].input.byte(start) == 45 { start + 1 } else { start }
-        let integer = json_integer_prefix(self.state[0].input, start, self.state[0].input.size)
-        if integer.end > digit &&
-            (integer.end == digit + 1 || self.state[0].input.byte(digit) != 48) &&
-            json_value_delimiter(self.state[0].input.byte(integer.end)) {
-            self.did_read(integer.end)
-            return Ok(integer.value)
+        let input = self.state[0].input
+        let negative = unsafe { ptr_load[u8](input.address, start) } == 45
+        if negative && !signed { return Err(JsonDecodeErr.TypeMismatch) }
+        let first = if negative { start + 1 } else { start }
+        let cutoff: u64 = if signed { 922337203685477580 } else { 1844674407370955161 }
+        let last: u64 = if negative { 8 } else if signed { 7 } else { 5 }
+        let mut pos = first
+        let mut value: u64 = 0
+        let mut ch: i64 = -1
+        while pos < input.size {
+            ch = unsafe { builtin.to[i64](ptr_load[u8](input.address, pos)) }
+            if ch < 48 || ch > 57 { break }
+            if pos != first && value == 0 { return Err(JsonDecodeErr.InvalidNumber) }
+            let digit = builtin.bitcast[u64](ch - 48)
+            if value > cutoff || (value == cutoff && digit > last) { return Err(JsonDecodeErr.InvalidNumber) }
+            value = value * 10 + digit
+            pos += 1
         }
-        // Keep the general number grammar and its diagnostics for decimals,
-        // exponents, overflow and malformed tokens.
+        if pos > first && (pos == input.size || ch == 44 || ch == 125 || json_value_delimiter(ch)) {
+            self.state[0].pos = pos
+            self.state[0].pending = false
+            let zero: u64 = 0
+            return Ok(if negative { zero.wrapping_sub(value) } else { value })
+        }
         let number = self.scan_number_token(start)
         if number.end < 0 { return Err(json_cursor_error(number.end)) }
-        return Err(if number.integer { JsonDecodeErr.InvalidNumber } else { JsonDecodeErr.TypeMismatch })
+        return Err(JsonDecodeErr.TypeMismatch)
     }
 
     @no_suspend
