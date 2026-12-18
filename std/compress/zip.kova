@@ -164,7 +164,7 @@ impl ZipWriter {
             // Unix regular file mode 0100644 (`0x81a4 << 16`)
             let ext_attr: u64 = 0x81a40000
             buf_put_le(mut self.out, ZIP_CENTRAL_SIG, 4)?
-            buf_put_le(mut self.out, (3 << 8) | ver, 2)? // version made by: Unix (3)
+            buf_put_le(mut self.out, (to_u64(3) << 8) | ver, 2)? // version made by: Unix (3)
             buf_put_le(mut self.out, ver, 2)?
             buf_put_le(mut self.out, ZIP_UTF8_FLAG, 2)?
             buf_put_le(mut self.out, to_u64(rec.method_code), 2)?
@@ -219,6 +219,34 @@ struct ZipCentralMeta {
     is_dir: bool,
 }
 
+struct ZipLocalSpan {
+    start: i64,
+    end: i64,
+}
+
+fn zip_local_span_less(left: ZipLocalSpan, right: ZipLocalSpan) -> bool {
+    if left.start != right.start {
+        return left.start < right.start
+    }
+    return left.end < right.end
+}
+
+fn zip_spans_overlap(mut spans: Vec[ZipLocalSpan], sorted: bool) -> bool {
+    if !sorted {
+        spans.sort_by(zip_local_span_less)
+    }
+    let mut i = 1
+    while i < spans.len() {
+        let prev = spans[i - 1]
+        let cur = spans[i]
+        if cur.start < prev.end {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
 fn zip_find_eocd(archive: []u8) -> Result[i64, CompressErr] {
     let total = archive.len()
     if total < 22 {
@@ -237,6 +265,15 @@ fn zip_find_eocd(archive: []u8) -> Result[i64, CompressErr] {
         pos -= 1
     }
     return Err(CompressErr.Malformed)
+}
+
+@no_alloc
+@pure
+fn zip64_checked_i64(value: u64) -> Result[i64, CompressErr] {
+    let Some(checked) = builtin.try_to[i64](value) else {
+        return Err(CompressErr.Unsupported)
+    }
+    return Ok(checked)
 }
 
 // Parses ZIP64 Extra Field `0x0001` when 32-bit fields hold `0xffffffff`.
@@ -262,17 +299,20 @@ fn zip_parse_zip64_extra(
             let fend = pos + data_size
             if uncomp_size == 4294967295 {
                 if fend - fpos < 8 { return Err(CompressErr.Malformed) }
-                uncomp_size = u64_to_i64(buf_read_le(archive, fpos, 8)?)
+                let raw_uncomp = buf_read_le(archive, fpos, 8)?
+                uncomp_size = zip64_checked_i64(raw_uncomp)?
                 fpos += 8
             }
             if comp_size == 4294967295 {
                 if fend - fpos < 8 { return Err(CompressErr.Malformed) }
-                comp_size = u64_to_i64(buf_read_le(archive, fpos, 8)?)
+                let raw_comp = buf_read_le(archive, fpos, 8)?
+                comp_size = zip64_checked_i64(raw_comp)?
                 fpos += 8
             }
             if local_offset == 4294967295 {
                 if fend - fpos < 8 { return Err(CompressErr.Malformed) }
-                local_offset = u64_to_i64(buf_read_le(archive, fpos, 8)?)
+                let raw_offset = buf_read_le(archive, fpos, 8)?
+                local_offset = zip64_checked_i64(raw_offset)?
             }
             return Ok((uncomp_size, comp_size, local_offset))
         }
@@ -401,19 +441,16 @@ impl ZipReader {
         }
 
         // Layer-1 `42.zip` overlapping local-header bomb check:
-        // Verify every local header span `[local_offset, local_end)` lies strictly before `cd_offset`
+        // Verify every local header span `[local_offset, span_end)` lies strictly before `cd_offset`
         // AND no two Central Directory entries alias/overlap the same compressed byte range!
-        let mut spans_start = Vec[i64].try_with_capacity(total_entries) catch {
+        let mut spans = Vec[ZipLocalSpan].try_with_capacity(total_entries) catch {
             metas.drop()
             return Err(CompressErr.QuotaExceeded)
         }
-        defer spans_start.drop()
-        let mut spans_end = Vec[i64].try_with_capacity(total_entries) catch {
-            metas.drop()
-            return Err(CompressErr.QuotaExceeded)
-        }
-        defer spans_end.drop()
+        defer spans.drop()
 
+        let mut sorted = true
+        let mut prev_start = -1
         let mut i = 0
         while i < total_entries {
             let m = metas[i]
@@ -437,20 +474,19 @@ impl ZipReader {
                 return Err(CompressErr.Malformed)
             }
             let span_end = data_start + m.comp_size
-            // Check against previously seen spans for overlap (`42.zip` kernel reuse detection)
-            let mut j = 0
-            while j < spans_start.len() {
-                let s0 = spans_start[j]
-                let e0 = spans_end[j]
-                if m.local_offset < e0 && span_end > s0 {
-                    metas.drop()
-                    return Err(CompressErr.QuotaExceeded)
-                }
-                j += 1
+            if i > 0 && m.local_offset < prev_start {
+                sorted = false
             }
-            spans_start.push(m.local_offset)
-            spans_end.push(span_end)
+            prev_start = m.local_offset
+            spans.push(ZipLocalSpan {
+                start: m.local_offset,
+                end: span_end,
+            })
             i += 1
+        }
+        if zip_spans_overlap(mut spans, sorted) {
+            metas.drop()
+            return Err(CompressErr.QuotaExceeded)
         }
 
         return Ok(ZipReader {
@@ -629,6 +665,85 @@ fn zip_writer_finish_record_limit_test() -> void {
     match writer.finish() {
         Err(CompressErr.Unsupported) => {},
         Ok(move out) => { out.drop(); assert_eq(0, 1) },
+        _ => { assert_eq(0, 1) },
+    }
+}
+
+@test("ZIP local span validation handles sorted, unsorted, adjacent, and overlapping spans")
+fn zip_span_overlap_bounds_test() -> void {
+    let mut sorted_adj = Vec[ZipLocalSpan].new()
+    defer sorted_adj.drop()
+    sorted_adj.push(ZipLocalSpan { start: 0, end: 40 })
+    sorted_adj.push(ZipLocalSpan { start: 40, end: 80 })
+    sorted_adj.push(ZipLocalSpan { start: 80, end: 120 })
+    assert_eq(if zip_spans_overlap(mut sorted_adj, true) { 1 } else { 0 }, 0)
+
+    let mut sorted_ov = Vec[ZipLocalSpan].new()
+    defer sorted_ov.drop()
+    sorted_ov.push(ZipLocalSpan { start: 0, end: 41 })
+    sorted_ov.push(ZipLocalSpan { start: 40, end: 80 })
+    assert_eq(if zip_spans_overlap(mut sorted_ov, true) { 1 } else { 0 }, 1)
+
+    let mut unsorted_adj = Vec[ZipLocalSpan].new()
+    defer unsorted_adj.drop()
+    unsorted_adj.push(ZipLocalSpan { start: 80, end: 120 })
+    unsorted_adj.push(ZipLocalSpan { start: 0, end: 40 })
+    unsorted_adj.push(ZipLocalSpan { start: 40, end: 80 })
+    assert_eq(if zip_spans_overlap(mut unsorted_adj, false) { 1 } else { 0 }, 0)
+
+    let mut unsorted_ov = Vec[ZipLocalSpan].new()
+    defer unsorted_ov.drop()
+    unsorted_ov.push(ZipLocalSpan { start: 80, end: 120 })
+    unsorted_ov.push(ZipLocalSpan { start: 0, end: 41 })
+    unsorted_ov.push(ZipLocalSpan { start: 40, end: 80 })
+    assert_eq(if zip_spans_overlap(mut unsorted_ov, false) { 1 } else { 0 }, 1)
+}
+
+@test("ZIP64 extra rejects unrepresentable u64 fields and accepts i64 max")
+fn zip64_checked_conversion_test() -> void {
+    let mut valid_extra = buf_new_cap(32) catch { assert_eq(0, 1); return }
+    defer valid_extra.drop()
+    buf_put_le(mut valid_extra, 1, 2) catch { assert_eq(0, 1); return }
+    buf_put_le(mut valid_extra, 24, 2) catch { assert_eq(0, 1); return }
+    buf_put_le(mut valid_extra, 0x7fffffffffffffff, 8) catch { assert_eq(0, 1); return }
+    buf_put_le(mut valid_extra, 4294967296, 8) catch { assert_eq(0, 1); return }
+    buf_put_le(mut valid_extra, 0, 8) catch { assert_eq(0, 1); return }
+    match zip_parse_zip64_extra(valid_extra.as_slice(), 0, valid_extra.len(), 4294967295, 4294967295, 4294967295) {
+        Ok(vals) => {
+            let (u64_sz, c64_sz, off64) = vals
+            assert_eq(u64_sz, 9223372036854775807)
+            assert_eq(c64_sz, 4294967296)
+            assert_eq(off64, 0)
+        },
+        Err(_) => { assert_eq(0, 1) },
+    }
+
+    // Missing ZIP64 extra leaves classic max u32 fields unchanged.
+    match zip_parse_zip64_extra(valid_extra.as_slice(), 0, 0, 4294967295, 0, 0) {
+        Ok(vals) => {
+            let (u64_sz, c64_sz, off64) = vals
+            assert_eq(u64_sz, 4294967295)
+            assert_eq(c64_sz, 0)
+            assert_eq(off64, 0)
+        },
+        Err(_) => { assert_eq(0, 1) },
+    }
+
+    let mut bad_extra = buf_new_cap(16) catch { assert_eq(0, 1); return }
+    defer bad_extra.drop()
+    buf_put_le(mut bad_extra, 1, 2) catch { assert_eq(0, 1); return }
+    buf_put_le(mut bad_extra, 8, 2) catch { assert_eq(0, 1); return }
+    buf_put_le(mut bad_extra, 0x8000000000000000, 8) catch { assert_eq(0, 1); return }
+    match zip_parse_zip64_extra(bad_extra.as_slice(), 0, bad_extra.len(), 4294967295, 5, 0) {
+        Err(CompressErr.Unsupported) => {},
+        _ => { assert_eq(0, 1) },
+    }
+    match zip_parse_zip64_extra(bad_extra.as_slice(), 0, bad_extra.len(), 5, 4294967295, 0) {
+        Err(CompressErr.Unsupported) => {},
+        _ => { assert_eq(0, 1) },
+    }
+    match zip_parse_zip64_extra(bad_extra.as_slice(), 0, bad_extra.len(), 5, 5, 4294967295) {
+        Err(CompressErr.Unsupported) => {},
         _ => { assert_eq(0, 1) },
     }
 }

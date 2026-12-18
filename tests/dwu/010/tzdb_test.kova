@@ -1275,6 +1275,271 @@ fn expect_tzif_compile_error(data: ByteString, expected: TzdbErr, label: String)
     inputs.drop()
 }
 
+fn check_leap_transition_normalization() -> void {
+    let mut no_links = Vec[ZoneLink].new()
+    defer no_links.drop()
+
+    // Two raw transitions collapsing to the same POSIX instant keep only the
+    // final effective type and avoid a spurious gap from the intermediate type.
+    let mut transition_times = Vec[i64].new()
+    defer transition_times.drop()
+    transition_times.push(78796799)
+    transition_times.push(78796800)
+    let mut transition_types = Vec[i64].new()
+    defer transition_types.drop()
+    transition_types.push(1)
+    transition_types.push(2)
+    let mut offsets = Vec[i64].new()
+    defer offsets.drop()
+    offsets.push(0)
+    offsets.push(7200)
+    offsets.push(3600)
+    let mut dst_flags = Vec[bool].new()
+    defer dst_flags.drop()
+    dst_flags.push(false)
+    dst_flags.push(true)
+    dst_flags.push(false)
+    let mut leap_times = Vec[i64].new()
+    defer leap_times.drop()
+    leap_times.push(78796800)
+    let mut leap_corrections = Vec[i64].new()
+    defer leap_corrections.drop()
+    leap_corrections.push(1)
+    let data = make_tzif(50,
+        transition_times.as_slice(),
+        transition_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        leap_times.as_slice(), leap_corrections.as_slice(), "",
+    ) catch {
+        fail("could not build colliding leap transition TZif")
+        return
+    }
+    defer data.drop()
+    let mut inputs = Vec[TzifInput].new()
+    defer inputs.drop()
+    inputs.push(TzifInput {
+        zone: "Test/LeapCollapse",
+        data: ByteString.from_slice(data.as_slice()),
+    })
+    let mut db = compile_tzdb("leap-collapse-v1", mut inputs, mut no_links) catch {
+        fail("colliding leap transition TZif rejected")
+        return
+    }
+    defer db.drop()
+    expect_i64(db.transition_count("Test/LeapCollapse") catch { -1 }, 1,
+        "colliding leap transition count",
+    )
+    let normalized = db.transition_at("Test/LeapCollapse", 0) catch {
+        fail("missing normalized leap transition")
+        return
+    }
+    expect_i64(normalized.at_unix_secs, 78796799, "normalized leap transition instant")
+    expect_i64(normalized.type_index, 2, "normalized leap transition final type")
+    expect_offset(mut db, "Test/LeapCollapse", 78796798, 0, false, "STD",
+        "colliding leap before instant",
+    )
+    expect_offset(mut db, "Test/LeapCollapse", 78796799, 3600, false, "STD",
+        "colliding leap at instant",
+    )
+    expect_gap(mut db,
+        "Test/LeapCollapse",
+        local_time(1972, 7, 1, 0, 30, 0),
+        78796799,
+        78796799,
+        78800399,
+        0,
+        3600,
+        "colliding leap real gap",
+    )
+    expect_unique(mut db,
+        "Test/LeapCollapse",
+        local_time(1972, 7, 1, 1, 30, 0),
+        78798600,
+        3600,
+        "colliding leap no intermediate gap",
+    )
+
+    // Colliding back to the initial offset must not invent a spurious gap.
+    let mut nogap_types = Vec[i64].new()
+    defer nogap_types.drop()
+    nogap_types.push(1)
+    nogap_types.push(0)
+    let nogap_data = make_tzif(50,
+        transition_times.as_slice(),
+        nogap_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        leap_times.as_slice(), leap_corrections.as_slice(), "",
+    ) catch {
+        fail("could not build zero-duration leap TZif")
+        return
+    }
+    defer nogap_data.drop()
+    let mut nogap_inputs = Vec[TzifInput].new()
+    defer nogap_inputs.drop()
+    nogap_inputs.push(TzifInput {
+        zone: "Test/LeapNoGap",
+        data: ByteString.from_slice(nogap_data.as_slice()),
+    })
+    let mut nogap_db = compile_tzdb("leap-nogap-v1", mut nogap_inputs, mut no_links) catch {
+        fail("zero-duration leap TZif rejected")
+        return
+    }
+    defer nogap_db.drop()
+    expect_i64(nogap_db.transition_count("Test/LeapNoGap") catch { -1 }, 1,
+        "zero-duration leap transition count",
+    )
+    expect_offset(mut nogap_db, "Test/LeapNoGap", 78796799, 0, false, "STD",
+        "zero-duration leap final offset",
+    )
+    expect_unique(mut nogap_db,
+        "Test/LeapNoGap",
+        local_time(1972, 7, 1, 0, 30, 0),
+        78798600,
+        0,
+        "zero-duration leap no spurious gap",
+    )
+
+    // Leap subtraction overflow must still report TzdbErr.TimeOverflow.
+    let mut overflow_times = Vec[i64].new()
+    defer overflow_times.drop()
+    overflow_times.push(9223372036854775807)
+    let mut overflow_types = Vec[i64].new()
+    defer overflow_types.drop()
+    overflow_types.push(1)
+    let mut neg_leap_corrections = Vec[i64].new()
+    defer neg_leap_corrections.drop()
+    neg_leap_corrections.push(-1)
+    let overflow_data = make_tzif(50,
+        overflow_times.as_slice(),
+        overflow_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        leap_times.as_slice(), neg_leap_corrections.as_slice(), "",
+    ) catch {
+        fail("could not build leap overflow TZif")
+        return
+    }
+    defer overflow_data.drop()
+    expect_tzif_compile_error(ByteString.from_slice(overflow_data.as_slice()), TzdbErr.TimeOverflow,
+        "leap subtraction overflow",
+    )
+}
+
+fn expect_posix_footer_error(footer: String, label: String) -> void {
+    let mut transitions = Vec[i64].new()
+    defer transitions.drop()
+    let mut transition_types = Vec[i64].new()
+    defer transition_types.drop()
+    let mut offsets = Vec[i64].new()
+    defer offsets.drop()
+    offsets.push(0)
+    let mut dst_flags = Vec[bool].new()
+    defer dst_flags.drop()
+    dst_flags.push(false)
+    let mut leap_times = Vec[i64].new()
+    defer leap_times.drop()
+    let mut leap_corrections = Vec[i64].new()
+    defer leap_corrections.drop()
+    let data = make_tzif(50,
+        transitions.as_slice(),
+        transition_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        leap_times.as_slice(), leap_corrections.as_slice(), footer,
+    ) catch {
+        fail("could not build POSIX footer TZif for " + label)
+        return
+    }
+    defer data.drop()
+    expect_tzif_compile_error(ByteString.from_slice(data.as_slice()), TzdbErr.InvalidFooter, label)
+}
+
+fn check_posix_offset_bounds() -> void {
+    let mut no_links = Vec[ZoneLink].new()
+    defer no_links.drop()
+    let mut transitions = Vec[i64].new()
+    defer transitions.drop()
+    let mut transition_types = Vec[i64].new()
+    defer transition_types.drop()
+    let mut offsets = Vec[i64].new()
+    defer offsets.drop()
+    offsets.push(0)
+    let mut dst_flags = Vec[bool].new()
+    defer dst_flags.drop()
+    dst_flags.push(false)
+    let mut leap_times = Vec[i64].new()
+    defer leap_times.drop()
+    let mut leap_corrections = Vec[i64].new()
+    defer leap_corrections.drop()
+
+    // Valid POSIX UTC offset bounds and extended HMS rule transition times.
+    let valid_min_data = make_tzif(50,
+        transitions.as_slice(),
+        transition_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        leap_times.as_slice(), leap_corrections.as_slice(), "STD+24:59:59",
+    ) catch {
+        fail("could not build valid min POSIX offset TZif")
+        return
+    }
+    defer valid_min_data.drop()
+    let mut valid_min_inputs = Vec[TzifInput].new()
+    defer valid_min_inputs.drop()
+    valid_min_inputs.push(TzifInput {
+        zone: "Test/PosixMin",
+        data: ByteString.from_slice(valid_min_data.as_slice()),
+    })
+    let mut valid_min_db = compile_tzdb("posix-min-v1", mut valid_min_inputs, mut no_links) catch {
+        fail("valid min POSIX offset rejected")
+        return
+    }
+    defer valid_min_db.drop()
+    expect_offset(mut valid_min_db, "Test/PosixMin", 1704067200, -89999, false, "STD",
+        "valid min POSIX offset",
+    )
+
+    let valid_default_dst_data = make_tzif(50,
+        transitions.as_slice(),
+        transition_types.as_slice(),
+        offsets.as_slice(),
+        dst_flags.as_slice(),
+        leap_times.as_slice(), leap_corrections.as_slice(),
+        "STD-24:59:59DST,M3.2.0/50:00,M11.1.0/-2:00",
+    ) catch {
+        fail("could not build extended HMS POSIX rule TZif")
+        return
+    }
+    defer valid_default_dst_data.drop()
+    let mut valid_ext_inputs = Vec[TzifInput].new()
+    defer valid_ext_inputs.drop()
+    valid_ext_inputs.push(TzifInput {
+        zone: "Test/PosixExtRule",
+        data: ByteString.from_slice(valid_default_dst_data.as_slice()),
+    })
+    let mut valid_ext_db = compile_tzdb("posix-ext-v1", mut valid_ext_inputs, mut no_links) catch {
+        fail("valid boundary default DST with extended rule HMS rejected")
+        return
+    }
+    defer valid_ext_db.drop()
+    expect_offset(mut valid_ext_db, "Test/PosixExtRule", 1704067200, 89999, false, "STD",
+        "extended rule winter offset",
+    )
+    expect_offset(mut valid_ext_db, "Test/PosixExtRule", 1719792000, 93599, true, "DST",
+        "extended rule summer default DST offset",
+    )
+
+    // Out-of-range explicit std/dst offsets and both default std_offset + 3600 paths.
+    expect_posix_footer_error("STD+25", "POSIX std offset below min")
+    expect_posix_footer_error("STD-26", "POSIX std offset above max")
+    expect_posix_footer_error("STD0DST+25,M3.2.0,M11.1.0", "POSIX dst offset below min")
+    expect_posix_footer_error("STD0DST-26,M3.2.0,M11.1.0", "POSIX dst offset above max")
+    expect_posix_footer_error("STD-25:00:00DST", "POSIX default dst without rules above max")
+    expect_posix_footer_error("STD-25:00:00DST,M3.2.0,M11.1.0", "POSIX default dst with rules")
+}
+
 fn check_leap_validation() -> void {
     let mut transitions = Vec[i64].new()
     let mut transition_types = Vec[i64].new()
@@ -1584,6 +1849,8 @@ fn main() -> i64 {
     check_extreme_gap_transition()
     check_leap_transition_scale()
     check_v4_leap_tables()
+    check_leap_transition_normalization()
+    check_posix_offset_bounds()
     check_leap_validation()
     check_errors(mut db, utc)
 

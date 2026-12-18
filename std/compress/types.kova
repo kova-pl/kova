@@ -263,29 +263,122 @@ pub fn compress_stream[R: Reader, W: Writer, C: Compressor](
     return Ok(total_written)
 }
 
-// Stream adapter driving any Decompressor from a `std.io.Reader` into a `std.io.Writer`
-// under strict `DecompressLimits`.
-pub fn decompress_stream[R: Reader, W: Writer, D: Decompressor](
+// Maximum bytes `std.io.read_append` can consume per call (matches its 4 KiB scratch buffer).
+const DECOMPRESS_STREAM_READ_STEP_CAP: i64 = 4096
+
+/// Compatible default minimum buffered compressed-input budget (64 MiB) used by
+/// `decompress_stream`. Callers needing an explicit tighter or larger input budget
+/// should call `decompress_stream_bounded`.
+pub const DECOMPRESS_STREAM_DEFAULT_MAX_INPUT_BYTES: i64 = 67108864
+
+@no_alloc
+@pure
+fn decompress_stream_step_bytes(chunk_size: i64) -> i64 {
+    if chunk_size <= 0 || chunk_size > DECOMPRESS_STREAM_READ_STEP_CAP {
+        return DECOMPRESS_STREAM_READ_STEP_CAP
+    }
+    return chunk_size
+}
+
+@no_alloc
+@pure
+fn decompress_stream_initial_capacity(step_bytes: i64, max_input_bytes: i64) -> i64 {
+    if max_input_bytes <= 0 {
+        return 0
+    }
+    if max_input_bytes < step_bytes {
+        return max_input_bytes
+    }
+    return step_bytes
+}
+
+@no_alloc
+@pure
+fn default_decompress_stream_max_input_bytes(limits: DecompressLimits) -> i64 {
+    if limits.max_output_bytes > DECOMPRESS_STREAM_DEFAULT_MAX_INPUT_BYTES {
+        return limits.max_output_bytes
+    }
+    return DECOMPRESS_STREAM_DEFAULT_MAX_INPUT_BYTES
+}
+
+// Shared bounded input reader used by `decompress_stream` and `decompress_stream_bounded`.
+// Bounds initial allocation by actual per-call read capability (4 KiB) and `max_input_bytes`,
+// caps every read to the remaining input budget before appending, and accepts clean EOF
+// when logical input length reaches `max_input_bytes` exactly.
+fn read_bounded_stream_input[R: Reader](
+    mut reader: R,
+    max_input_bytes: i64,
+    chunk_size: i64,
+) -> Result[Bytes, CompressErr] {
+    if max_input_bytes < 0 {
+        return Err(CompressErr.QuotaExceeded)
+    }
+    let step_bytes = decompress_stream_step_bytes(chunk_size)
+    let init_cap = decompress_stream_initial_capacity(step_bytes, max_input_bytes)
+    let mut in_buf = Bytes.try_with_capacity(init_cap) catch { return Err(CompressErr.QuotaExceeded) }
+    while true {
+        let current_len = in_buf.len()
+        let Some(remaining) = max_input_bytes.checked_sub(current_len) else {
+            in_buf.drop()
+            return Err(CompressErr.QuotaExceeded)
+        }
+        if remaining <= 0 {
+            let probe: []mut u8 = [0]
+            let extra = reader.read(probe) catch {
+                in_buf.drop()
+                return Err(CompressErr.Malformed)
+            }
+            if extra == 0 {
+                break
+            }
+            in_buf.drop()
+            if extra > 1 {
+                return Err(CompressErr.Malformed)
+            }
+            return Err(CompressErr.QuotaExceeded)
+        }
+        let read_limit = if remaining < step_bytes { remaining } else { step_bytes }
+        let count = read_append(mut reader, mut in_buf, read_limit) catch err {
+            in_buf.drop()
+            return match err {
+                IoErr.OutOfMemory => Err(CompressErr.QuotaExceeded),
+                _ => Err(CompressErr.Malformed),
+            }
+        }
+        let Some(got) = builtin.try_to[i64](count) else {
+            in_buf.drop()
+            return Err(CompressErr.QuotaExceeded)
+        }
+        if got == 0 {
+            break
+        }
+        let Some(next_len) = current_len.checked_add(got) else {
+            in_buf.drop()
+            return Err(CompressErr.QuotaExceeded)
+        }
+        if next_len > max_input_bytes {
+            in_buf.drop()
+            return Err(CompressErr.QuotaExceeded)
+        }
+    }
+    return Ok(in_buf)
+}
+
+fn decompress_stream_with_input_limit[R: Reader, W: Writer, D: Decompressor](
     mut reader: R,
     mut writer: W,
     mut codec: D,
     limits: DecompressLimits,
+    max_input_bytes: i64,
     chunk_size: i64,
 ) -> Result[i64, CompressErr] {
-    let step_bytes = if chunk_size <= 0 { 16384 } else { chunk_size }
-    let mut in_buf = Bytes.try_with_capacity(step_bytes) catch { return Err(CompressErr.QuotaExceeded) }
-    defer in_buf.drop()
-    while true {
-        let count = read_append(mut reader, mut in_buf, step_bytes) catch { return Err(CompressErr.Malformed) }
-        let got = builtin.lossy_to[i64](count)
-        if got == 0 {
-            break
-        }
-        if in_buf.len() > limits.max_output_bytes && limits.max_output_bytes >= 0 && in_buf.len() > 67108864 {
-            return Err(CompressErr.QuotaExceeded)
-        }
+    if limits.max_output_bytes < 0 || max_input_bytes < 0 {
+        return Err(CompressErr.QuotaExceeded)
     }
-    let mut out_buf = Bytes.try_with_capacity(256) catch { return Err(CompressErr.QuotaExceeded) }
+    let in_buf = read_bounded_stream_input(mut reader, max_input_bytes, chunk_size)?
+    defer in_buf.drop()
+    let init_out_cap = if limits.max_output_bytes < 256 { limits.max_output_bytes } else { 256 }
+    let mut out_buf = Bytes.try_with_capacity(init_out_cap) catch { return Err(CompressErr.QuotaExceeded) }
     defer out_buf.drop()
     let step = codec.decompress_step(in_buf.as_slice(), 0, in_buf.len(), mut out_buf, limits)?
     match step.status {
@@ -297,6 +390,50 @@ pub fn decompress_stream[R: Reader, W: Writer, D: Decompressor](
     }
     writer.flush() catch { return Err(CompressErr.Malformed) }
     return Ok(out_buf.len())
+}
+
+// Stream adapter driving any Decompressor from a `std.io.Reader` into a `std.io.Writer`
+// under strict `DecompressLimits` and an explicit `max_input_bytes` compressed-input budget.
+pub fn decompress_stream_bounded[R: Reader, W: Writer, D: Decompressor](
+    mut reader: R,
+    mut writer: W,
+    mut codec: D,
+    limits: DecompressLimits,
+    max_input_bytes: i64,
+    chunk_size: i64,
+) -> Result[i64, CompressErr] {
+    return decompress_stream_with_input_limit(
+        mut reader,
+        mut writer,
+        mut codec,
+        limits,
+        max_input_bytes,
+        chunk_size,
+    )
+}
+
+// Stream adapter driving any Decompressor from a `std.io.Reader` into a `std.io.Writer`
+// under strict `DecompressLimits` with a compatible default compressed-input budget
+// (`max(DECOMPRESS_STREAM_DEFAULT_MAX_INPUT_BYTES, limits.max_output_bytes)`).
+pub fn decompress_stream[R: Reader, W: Writer, D: Decompressor](
+    mut reader: R,
+    mut writer: W,
+    mut codec: D,
+    limits: DecompressLimits,
+    chunk_size: i64,
+) -> Result[i64, CompressErr] {
+    if limits.max_output_bytes < 0 {
+        return Err(CompressErr.QuotaExceeded)
+    }
+    let max_input_bytes = default_decompress_stream_max_input_bytes(limits)
+    return decompress_stream_with_input_limit(
+        mut reader,
+        mut writer,
+        mut codec,
+        limits,
+        max_input_bytes,
+        chunk_size,
+    )
 }
 
 // Shared Bytes helpers.

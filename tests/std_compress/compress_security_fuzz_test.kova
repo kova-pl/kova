@@ -389,9 +389,198 @@ fn std_compress_Zip_Slip_Tar_Slip_PAX_override_and_symlink_defenses() -> void {
     verify_zip_slip_and_tar_slip_defenses()
 }
 
+fn append_stored_local_entry(mut out: Bytes, name: String, payload_str: String) -> (i64, u32) {
+    let offset = out.len()
+    let payload = Bytes.from_str(payload_str) catch { fail_now() }
+    defer payload.drop()
+    let crc = crc32_ieee_bytes(payload.as_slice(), 0, payload.len())
+    let name_bytes = name.as_bytes()
+    put_le_raw(mut out, 0x04034b50, 4)
+    put_le_raw(mut out, 20, 2)
+    put_le_raw(mut out, 0, 2)
+    put_le_raw(mut out, 0, 2)
+    put_le_raw(mut out, 0, 4)
+    put_le_raw(mut out, builtin.lossy_to[u64](crc), 4)
+    put_le_raw(mut out, builtin.lossy_to[u64](payload.len()), 4)
+    put_le_raw(mut out, builtin.lossy_to[u64](payload.len()), 4)
+    put_le_raw(mut out, builtin.lossy_to[u64](name_bytes.len()), 2)
+    put_le_raw(mut out, 0, 2)
+    out.append_str(name) catch { assert_eq(0, 1) }
+    out.append_str(payload_str) catch { assert_eq(0, 1) }
+    return (offset, crc)
+}
+
+fn append_stored_cd_entry(
+    mut out: Bytes,
+    name: String,
+    crc: u32,
+    comp_size: u64,
+    uncomp_size: u64,
+    local_offset: u64,
+    extra: []u8,
+) -> void {
+    let name_bytes = name.as_bytes()
+    put_le_raw(mut out, 0x02014b50, 4)
+    put_le_raw(mut out, 20, 2)
+    put_le_raw(mut out, 20, 2)
+    put_le_raw(mut out, 0, 2)
+    put_le_raw(mut out, 0, 2)
+    put_le_raw(mut out, 0, 4)
+    put_le_raw(mut out, builtin.lossy_to[u64](crc), 4)
+    put_le_raw(mut out, comp_size, 4)
+    put_le_raw(mut out, uncomp_size, 4)
+    put_le_raw(mut out, builtin.lossy_to[u64](name_bytes.len()), 2)
+    put_le_raw(mut out, builtin.lossy_to[u64](extra.len()), 2)
+    put_le_raw(mut out, 0, 2)
+    put_le_raw(mut out, 0, 2)
+    put_le_raw(mut out, 0, 2)
+    put_le_raw(mut out, 0, 4)
+    put_le_raw(mut out, local_offset, 4)
+    out.append_str(name) catch { assert_eq(0, 1) }
+    if extra.len() > 0 {
+        out.append(extra) catch { assert_eq(0, 1) }
+    }
+}
+
+fn append_zip_eocd(mut out: Bytes, entry_count: u64, cd_start: i64, cd_len: i64) -> void {
+    put_le_raw(mut out, 0x06054b50, 4)
+    put_le_raw(mut out, 0, 4)
+    put_le_raw(mut out, entry_count, 2)
+    put_le_raw(mut out, entry_count, 2)
+    put_le_raw(mut out, builtin.lossy_to[u64](cd_len), 4)
+    put_le_raw(mut out, builtin.lossy_to[u64](cd_start), 4)
+    put_le_raw(mut out, 0, 2)
+}
+
+fn assert_next_zip_entry(mut reader: ZipReader, expected_path: String, expected_body: String) -> void {
+    let expected_bytes = Bytes.from_str(expected_body) catch { fail_now() }
+    defer expected_bytes.drop()
+    let step = reader.next_entry(DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    match move step {
+        Some(move entry) => {
+            assert_eq(if entry.path == expected_path && entry.data.eq(expected_bytes.as_slice()) { 1 } else { 0 }, 1)
+            entry.drop()
+        },
+        None => { assert_eq(0, 1) },
+    }
+}
+
+fn verify_zip_span_and_zip64_boundaries() -> void {
+    let empty_extra = Bytes.new()
+    defer empty_extra.drop()
+
+    // 1. Sorted adjacent half-open spans `[0, off_b)` and `[off_b, cd_start)` succeed in CD order.
+    let mut ordered_zip = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer ordered_zip.drop()
+    let (off_a, crc_a) = append_stored_local_entry(mut ordered_zip, "a.txt", "alpha")
+    let (off_b, crc_b) = append_stored_local_entry(mut ordered_zip, "b.txt", "bravo")
+    let ord_cd_start = ordered_zip.len()
+    append_stored_cd_entry(mut ordered_zip, "a.txt", crc_a, 5, 5, builtin.lossy_to[u64](off_a), empty_extra.as_slice())
+    append_stored_cd_entry(mut ordered_zip, "b.txt", crc_b, 5, 5, builtin.lossy_to[u64](off_b), empty_extra.as_slice())
+    append_zip_eocd(mut ordered_zip, 2, ord_cd_start, ordered_zip.len() - ord_cd_start)
+
+    let mut ord_reader = ZipReader.open(ordered_zip.as_slice(), DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer ord_reader.drop()
+    assert_eq(ord_reader.entry_count(), 2)
+    assert_next_zip_entry(mut ord_reader, "a.txt", "alpha")
+    assert_next_zip_entry(mut ord_reader, "b.txt", "bravo")
+    let ord_done = ord_reader.next_entry(DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    match move ord_done {
+        None => {},
+        Some(move e) => { e.drop(); assert_eq(0, 1) },
+    }
+
+    // 2. Unsorted adjacent spans succeed and `ZipReader.next_entry` preserves Central Directory order.
+    let mut unsorted_zip = Bytes.try_with_capacity(512) catch { fail_now() }
+    defer unsorted_zip.drop()
+    let (off_1, crc_1) = append_stored_local_entry(mut unsorted_zip, "first.txt", "one")
+    let (off_2, crc_2) = append_stored_local_entry(mut unsorted_zip, "second.txt", "two")
+    let (off_3, crc_3) = append_stored_local_entry(mut unsorted_zip, "third.txt", "three")
+    let uns_cd_start = unsorted_zip.len()
+    append_stored_cd_entry(mut unsorted_zip, "third.txt", crc_3, 5, 5, builtin.lossy_to[u64](off_3), empty_extra.as_slice())
+    append_stored_cd_entry(mut unsorted_zip, "first.txt", crc_1, 3, 3, builtin.lossy_to[u64](off_1), empty_extra.as_slice())
+    append_stored_cd_entry(mut unsorted_zip, "second.txt", crc_2, 3, 3, builtin.lossy_to[u64](off_2), empty_extra.as_slice())
+    append_zip_eocd(mut unsorted_zip, 3, uns_cd_start, unsorted_zip.len() - uns_cd_start)
+
+    let mut uns_reader = ZipReader.open(unsorted_zip.as_slice(), DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer uns_reader.drop()
+    assert_eq(uns_reader.entry_count(), 3)
+    assert_next_zip_entry(mut uns_reader, "third.txt", "three")
+    assert_next_zip_entry(mut uns_reader, "first.txt", "one")
+    assert_next_zip_entry(mut uns_reader, "second.txt", "two")
+    let uns_done = uns_reader.next_entry(DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    match move uns_done {
+        None => {},
+        Some(move e) => { e.drop(); assert_eq(0, 1) },
+    }
+
+    // 3. Unsorted overlapping spans (CD lists higher offset first; lower offset extends 1 byte into it).
+    let mut uns_ov_zip = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer uns_ov_zip.drop()
+    let (ov_off_1, ov_crc_1) = append_stored_local_entry(mut uns_ov_zip, "first.txt", "hello")
+    let (ov_off_2, ov_crc_2) = append_stored_local_entry(mut uns_ov_zip, "second.txt", "world")
+    let ov_cd_start = uns_ov_zip.len()
+    append_stored_cd_entry(mut uns_ov_zip, "second.txt", ov_crc_2, 5, 5, builtin.lossy_to[u64](ov_off_2), empty_extra.as_slice())
+    append_stored_cd_entry(mut uns_ov_zip, "first.txt", ov_crc_1, 6, 6, builtin.lossy_to[u64](ov_off_1), empty_extra.as_slice())
+    append_zip_eocd(mut uns_ov_zip, 2, ov_cd_start, uns_ov_zip.len() - ov_cd_start)
+
+    match ZipReader.open(uns_ov_zip.as_slice(), DecompressLimits.default()) {
+        Ok(move zr) => { zr.drop(); assert_eq(0, 1) },
+        Err(CompressErr.QuotaExceeded) => {},
+        Err(_) => { assert_eq(0, 1) },
+    }
+
+    // 4. Unrepresentable ZIP64 extra fields (> i64::MAX) fail with `CompressErr.Unsupported`.
+    let mut bad_z64_extra = Bytes.try_with_capacity(16) catch { fail_now() }
+    defer bad_z64_extra.drop()
+    put_le_raw(mut bad_z64_extra, 1, 2)
+    put_le_raw(mut bad_z64_extra, 8, 2)
+    put_le_raw(mut bad_z64_extra, 0x8000000000000000, 8)
+
+    let mut case_idx = 0
+    while case_idx < 3 {
+        let mut z64_zip = Bytes.try_with_capacity(256) catch { fail_now() }
+        let (zoff, zcrc) = append_stored_local_entry(mut z64_zip, "big.bin", "hello")
+        let zcd_start = z64_zip.len()
+        let comp_f: u64 = if case_idx == 1 { 4294967295 } else { 5 }
+        let uncomp_f: u64 = if case_idx == 0 { 4294967295 } else { 5 }
+        let off_f: u64 = if case_idx == 2 { 4294967295 } else { builtin.lossy_to[u64](zoff) }
+        append_stored_cd_entry(mut z64_zip, "big.bin", zcrc, comp_f, uncomp_f, off_f, bad_z64_extra.as_slice())
+        append_zip_eocd(mut z64_zip, 1, zcd_start, z64_zip.len() - zcd_start)
+
+        match ZipReader.open(z64_zip.as_slice(), DecompressLimits.default()) {
+            Ok(move zr) => { zr.drop(); assert_eq(0, 1) },
+            Err(CompressErr.Unsupported) => {},
+            Err(_) => { assert_eq(0, 1) },
+        }
+        z64_zip.drop()
+        case_idx += 1
+    }
+}
+
 @test("std.compress truncation and mutation fuzzing zero-panic gate")
 fn std_compress_truncation_and_mutation_fuzzing_zero_panic_gate() -> void {
     verify_truncation_and_mutation_fuzzing()
+}
+
+@test("std.compress ZIP span ordering, overlap, and ZIP64 checked bounds")
+fn std_compress_zip_span_and_zip64_boundaries() -> void {
+    verify_zip_span_and_zip64_boundaries()
 }
 
 fn main() -> i64 {
@@ -403,5 +592,8 @@ fn main() -> i64 {
 
     verify_truncation_and_mutation_fuzzing()
     println("PASS truncation & 2700x deterministic fuzzing runs (0 panics / 0 OOB)")
+
+    verify_zip_span_and_zip64_boundaries()
+    println("PASS ZIP span ordering, overlap, and ZIP64 checked bounds")
     return 0
 }

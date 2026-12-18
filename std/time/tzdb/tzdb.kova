@@ -18,6 +18,8 @@ const TZDB_MAX_TRANSITIONS: i64 = 65536
 const TZDB_MAX_TYPES: i64 = 256
 const TZDB_MAX_CHARS: i64 = 65536
 const TZDB_MAX_LEAPS: i64 = 1024
+const TZDB_MIN_UTC_OFFSET: i64 = -89999
+const TZDB_MAX_UTC_OFFSET: i64 = 93599
 
 pub enum TzdbErr {
     InvalidVersion,
@@ -371,7 +373,7 @@ fn read_tzif_block(data: ByteString, block_start: i64, header: TzifHeader, wide:
     while index < header.typecnt {
         let record = types_start + index * 6
         let utc_offset = tzdb_read_i32_be(data, record)?
-        if utc_offset < -89999 || utc_offset > 93599 {
+        if !valid_utc_offset(utc_offset) {
             return Err(TzdbErr.MalformedTzif)
         }
         let is_dst_byte = tzdb_byte(data, record + 4)
@@ -461,9 +463,25 @@ fn read_tzif_block(data: ByteString, block_start: i64, header: TzifHeader, wide:
         let Some(posix_instant) = instant.checked_sub(correction) else {
             return Err(TzdbErr.TimeOverflow)
         }
+        let type_index = tzdb_byte(data, indices_start + index)
+        if !transitions.is_empty() {
+            let last_index = transitions.len() - 1
+            let last = transitions.index_get(last_index)
+            if posix_instant < last.at_unix_secs {
+                return Err(TzdbErr.MalformedTzif)
+            }
+            if posix_instant == last.at_unix_secs {
+                transitions.index_set(last_index, Transition {
+                    at_unix_secs: posix_instant,
+                    type_index: type_index,
+                })
+                index += 1
+                continue
+            }
+        }
         transitions.try_push(Transition {
             at_unix_secs: posix_instant,
-            type_index: tzdb_byte(data, indices_start + index),
+            type_index: type_index,
         }) catch { return Err(TzdbErr.OutOfMemory) }
         index += 1
     }
@@ -517,6 +535,17 @@ fn posix_char(text: String, index: i64) -> i64 {
 
 fn posix_error() -> TzdbErr {
     return TzdbErr.InvalidFooter
+}
+
+fn valid_utc_offset(offset: i64) -> bool {
+    return offset >= TZDB_MIN_UTC_OFFSET && offset <= TZDB_MAX_UTC_OFFSET
+}
+
+fn validate_posix_utc_offset(offset: i64) -> Result[i64, TzdbErr] {
+    if !valid_utc_offset(offset) {
+        return Err(posix_error())
+    }
+    return Ok(offset)
 }
 
 fn posix_letters_end(text: String, start: i64) -> i64 {
@@ -697,7 +726,7 @@ fn parse_posix_spec(text: String) -> Result[PosixSpec, TzdbErr] {
     let std_offset_west = parse_posix_hms(text, std_name.next)?
     let mut spec = empty_posix_spec()
     spec.present = true
-    spec.std_offset = -std_offset_west.value
+    spec.std_offset = validate_posix_utc_offset(-std_offset_west.value)?
     spec.std_abbreviation = std_name.value
     let mut index = std_offset_west.next
     if index == unsafe { keel_str_byte_len(text) } {
@@ -708,16 +737,16 @@ fn parse_posix_spec(text: String) -> Result[PosixSpec, TzdbErr] {
     spec.dst_abbreviation = dst_name.value
     index = dst_name.next
     if index == unsafe { keel_str_byte_len(text) } {
-        spec.dst_offset = spec.std_offset + 3600
+        spec.dst_offset = validate_posix_utc_offset(spec.std_offset + 3600)?
         return Ok(spec)
     }
     let next = posix_char(text, index)
     if next == 43 || next == 45 || (next >= 48 && next <= 57) {
         let dst_offset_west = parse_posix_hms(text, index)?
-        spec.dst_offset = -dst_offset_west.value
+        spec.dst_offset = validate_posix_utc_offset(-dst_offset_west.value)?
         index = dst_offset_west.next
     } else if next == 44 {
-        spec.dst_offset = spec.std_offset + 3600
+        spec.dst_offset = validate_posix_utc_offset(spec.std_offset + 3600)?
     } else {
         return Err(posix_error())
     }
