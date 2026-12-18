@@ -30,27 +30,45 @@ def _clean_env(cache_dir: Path, **extra: str) -> dict[str, str]:
     return env
 
 
+_digests = {}
+
+
 def _uds_rpc(sock_path: Path, payload: dict) -> dict:
-    raw = json.dumps(payload).encode("utf-8")
-    frame = struct.pack("<I", len(raw)) + raw
+    if sock_path not in _digests:
+        status = subprocess.check_output(
+            [KOVA, "daemon", "status", "--json", "--socket", str(sock_path)], timeout=10
+        )
+        _digests[sock_path] = json.loads(status)["compiler_digest"].encode()
+    digest = _digests[sock_path]
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(30.0)
         conn.connect(str(sock_path))
-        conn.sendall(frame)
-        hdr = bytearray()
-        while len(hdr) < 4:
-            chunk = conn.recv(4 - len(hdr))
-            if not chunk:
-                raise RuntimeError("EOF reading daemon response header")
-            hdr.extend(chunk)
-        (length,) = struct.unpack("<I", bytes(hdr))
-        body = bytearray()
-        while len(body) < length:
-            chunk = conn.recv(length - len(body))
-            if not chunk:
-                raise RuntimeError("EOF reading daemon response body")
-            body.extend(chunk)
-        return json.loads(body.decode("utf-8"))
+
+        def send(kind, body):
+            conn.sendall(struct.pack("<IBBH", len(body), 2, kind, 1) + body)
+
+        def read(n):
+            data = bytearray()
+            while len(data) < n:
+                chunk = conn.recv(n - len(data))
+                if not chunk:
+                    raise RuntimeError("EOF reading daemon frame")
+                data.extend(chunk)
+            return bytes(data)
+
+        def receive():
+            size, version, kind, stream = struct.unpack("<IBBH", read(8))
+            assert (version, stream) == (2, 1)
+            return kind, read(size)
+
+        send(1, digest)
+        assert receive() == (2, digest)
+        send(3, json.dumps(payload).encode())
+        while True:
+            kind, body = receive()
+            if kind == 8:
+                return json.loads(body)
+            assert kind in (4, 5)
 
 
 @unittest.skipIf(os.name == "nt", "AF_UNIX daemon requires POSIX host")
@@ -106,7 +124,7 @@ class KovaDaemonTests(unittest.TestCase):
         info = json.loads(started.stdout)
         self.assertTrue(info["ok"])
         self.assertTrue(info["running"])
-        self.assertEqual(info["protocol_version"], 1)
+        self.assertEqual(info["protocol_version"], 2)
         self.assertEqual(info["socket"], str(sock))
         self.assertGreater(info["pid"], 0)
         self.assertTrue(info["compiler_digest"])
@@ -387,7 +405,7 @@ class KovaDaemonTests(unittest.TestCase):
             sock,
             {
                 "op": "dev_register",
-                "protocol_version": 1,
+                "protocol_version": 2,
                 "session_id": "dev-hot-1",
                 "workspace_root": str(self.root / "ws"),
                 "target": "ui_app",
@@ -401,7 +419,7 @@ class KovaDaemonTests(unittest.TestCase):
 
         # Active dev session prevents idle auto-exit past 2s TTL.
         time.sleep(2.4)
-        status = _uds_rpc(sock, {"op": "status", "protocol_version": 1})
+        status = _uds_rpc(sock, {"op": "status", "protocol_version": 2})
         self.assertTrue(status["running"])
         self.assertEqual(len(status["sessions"]), 1)
         sess = status["sessions"][0]
@@ -414,13 +432,13 @@ class KovaDaemonTests(unittest.TestCase):
         # Unregister session cleanly.
         unreg = _uds_rpc(
             sock,
-            {"op": "dev_unregister", "protocol_version": 1, "session_id": "dev-hot-1"},
+            {"op": "dev_unregister", "protocol_version": 2, "session_id": "dev-hot-1"},
         )
         self.assertTrue(unreg["ok"])
         self.assertTrue(unreg["removed"])
         self.assertEqual(unreg["active_sessions"], 0)
 
-        status2 = _uds_rpc(sock, {"op": "status", "protocol_version": 1})
+        status2 = _uds_rpc(sock, {"op": "status", "protocol_version": 2})
         self.assertEqual(status2["sessions"], [])
 
     def test_warm_daemon_latency_vs_cold(self):
@@ -462,7 +480,7 @@ class KovaDaemonTests(unittest.TestCase):
                 sock,
                 {
                     "op": "exec",
-                    "protocol_version": 1,
+                    "protocol_version": 2,
                     "cwd": str(self.root),
                     "argv": argv,
                     "env": env_pairs,

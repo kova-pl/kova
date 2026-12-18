@@ -1,5 +1,5 @@
 //! Framed IPC protocol for `kova daemon` (and future `kova dev` / LSP sessions).
-//! Wire format: 4-byte little-endian unsigned length prefix + UTF-8 JSON payload over AF_UNIX.
+//! Wire format: LE u32 payload length, u8 version, u8 kind, LE u16 stream. Control payloads are UTF-8.
 package kova_stage1
 
 import host_uds
@@ -8,7 +8,15 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.json.{JsonBuilder, JsonCursor}
 
-pub const DAEMON_PROTOCOL_VERSION: i64 = 1
+pub const DAEMON_PROTOCOL_VERSION: i64 = 2
+pub const KD_HELLO: u8 = 1
+pub const KD_ACK: u8 = 2
+pub const KD_REQUEST: u8 = 3
+pub const KD_STDOUT_CHUNK: u8 = 4
+pub const KD_STDERR_CHUNK: u8 = 5
+pub const KD_EVENT: u8 = 6
+pub const KD_CANCEL: u8 = 7
+pub const KD_RESPONSE_END: u8 = 8
 pub const DAEMON_MAX_FRAME_BYTES: i64 = 67108864
 pub const DAEMON_DEFAULT_IDLE_SECS: i64 = 600
 
@@ -112,28 +120,39 @@ pub fn daemon_dev_session_destroy(session: DaemonDevSession) {
     watch.drop()
 }
 
-pub fn daemon_send_frame(fd: i32, payload: String, deadline: u64) -> bool {
-    let length = str_len(payload)
+pub fn daemon_send_header(fd: i32, kind: u8, length: i64, deadline: u64) -> bool {
     if length < 0 || length > DAEMON_MAX_FRAME_BYTES { return false }
-    let mut frame = DomainBytes.try_with_capacity(4 + length) catch { return false }
+    let mut frame = DomainBytes.try_with_capacity(8) catch { return false }
     defer frame.drop()
-    frame.set_len(4)
+    frame.set_len(8)
     let len_u = builtin.lossy_to[u64](length)
     frame.set(0, builtin.lossy_to[u8](len_u & 255)) catch { return false }
     frame.set(1, builtin.lossy_to[u8]((len_u >> 8) & 255)) catch { return false }
     frame.set(2, builtin.lossy_to[u8]((len_u >> 16) & 255)) catch { return false }
     frame.set(3, builtin.lossy_to[u8]((len_u >> 24) & 255)) catch { return false }
-    if length > 0 {
-        frame.append_str(payload) catch { return false }
-    }
+    frame.set(4, 2) catch { return false }
+    frame.set(5, kind) catch { return false }
+    frame.set(6, 1) catch { return false }
+    frame.set(7, 0) catch { return false }
     return host_uds_transfer(fd, frame, 0, frame.len(), true, deadline)
 }
 
-pub fn daemon_recv_frame(fd: i32, deadline: u64) -> Result[String, String] {
-    let mut header = DomainBytes.try_with_capacity(4) catch { return Err("cannot allocate daemon header") }
+pub fn daemon_send(fd: i32, kind: u8, payload: String, deadline: u64) -> bool {
+    let bytes = DomainBytes.from_str(payload) catch { return false }
+    defer bytes.drop()
+    return daemon_send_header(fd, kind, bytes.len(), deadline) &&
+        host_uds_transfer(fd, bytes, 0, bytes.len(), true, deadline)
+}
+
+pub fn daemon_send_frame(fd: i32, payload: String, deadline: u64) -> bool {
+    return daemon_send(fd, KD_RESPONSE_END, payload, deadline)
+}
+
+pub fn daemon_header(fd: i32, deadline: u64) -> Result[(u8, i64), String] {
+    let mut header = DomainBytes.try_with_capacity(8) catch { return Err("cannot allocate daemon header") }
     defer header.drop()
-    header.set_len(4)
-    if !host_uds_transfer(fd, header, 0, 4, false, deadline) {
+    header.set_len(8)
+    if !host_uds_transfer(fd, header, 0, 8, false, deadline) {
         return Err("cannot read daemon frame header")
     }
     let b0 = builtin.to[i64](header.at(0) ?? { 0 })
@@ -144,6 +163,13 @@ pub fn daemon_recv_frame(fd: i32, deadline: u64) -> Result[String, String] {
     if length < 0 || length > DAEMON_MAX_FRAME_BYTES {
         return Err("invalid daemon frame length")
     }
+    if (header.at(4) ?? { 255 }) != 2 || (header.at(6) ?? { 255 }) != 1 || (header.at(7) ?? { 255 }) != 0 {
+        return Err("invalid daemon version or stream")
+    }
+    return Ok((header.at(5) ?? { 0 }, length))
+}
+
+pub fn daemon_payload(fd: i32, length: i64, deadline: u64) -> Result[String, String] {
     if length == 0 { return Ok("") }
     let mut payload = DomainBytes.try_with_capacity(length) catch { return Err("cannot allocate daemon payload") }
     defer payload.drop()
@@ -153,6 +179,16 @@ pub fn daemon_recv_frame(fd: i32, deadline: u64) -> Result[String, String] {
     }
     let text = payload.to_str() catch { return Err("invalid UTF-8 daemon frame") }
     return Ok(text)
+}
+
+pub fn daemon_receive(fd: i32, expected: u8, deadline: u64) -> Result[String, String] {
+    let (kind, size) = daemon_header(fd, deadline)?
+    if kind != expected { return Err("unexpected daemon frame") }
+    return daemon_payload(fd, size, deadline)
+}
+
+pub fn daemon_recv_frame(fd: i32, deadline: u64) -> Result[String, String] {
+    return daemon_receive(fd, KD_RESPONSE_END, deadline)
 }
 
 pub fn daemon_encode_simple_request(op: String) -> String {
