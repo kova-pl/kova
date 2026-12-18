@@ -820,7 +820,7 @@ keel_tls_sansio_session_t* keel_tls_sansio_session_create(
     const char* sni_hostname, size_t sni_len,
     int32_t* out_err) {
     if (ctx && !ctx->is_server && ctx->verify_peer && (!sni_hostname || sni_len == 0)) {
-        set_out_err(out_err, -9); /* SansIoTlsErr.InvalidHostname */
+        set_out_err(out_err, KEEL_TLS_SANSIO_ERR_INVALID_ARG); /* missing peer identity */
         return NULL;
     }
     if (!ctx || (!sni_hostname && sni_len > 0)) {
