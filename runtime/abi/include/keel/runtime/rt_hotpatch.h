@@ -137,6 +137,7 @@ typedef struct keel_dev_ctx {
     struct hp_export *exports;
     const keel_hp_manifest_t *manifest;
     uint32_t page_size, wx_mode;
+    uint64_t owner_uid;
     uint8_t cookie[16], v2, authenticated;
     uint64_t mapped_bytes;
     KEEL_HP_ATOMIC(uint64_t) epoch;

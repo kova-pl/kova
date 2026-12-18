@@ -198,6 +198,7 @@ static int hp_owned_listen(keel_dev_ctx_t *ctx, const char *path) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->listen_fd = ctx->client_fd = ctx->lock_fd = -1;
     ctx->next_slab_id = 1;
+    ctx->owner_uid = geteuid();
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0 || page > KEEL_HP_BYTE_LIMIT) return EINVAL;
     ctx->page_size = (uint32_t)page;
@@ -926,7 +927,7 @@ int keel_hp_poll_once(keel_dev_ctx_t *ctx, int timeout_ms) {
         return 0;
     }
 #endif
-    if (uid != geteuid() || fcntl(cfd, F_SETFD, FD_CLOEXEC) < 0 ||
+    if (uid != ctx->owner_uid || fcntl(cfd, F_SETFD, FD_CLOEXEC) < 0 ||
         setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) ||
         setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout)) {
         close(cfd);
@@ -1006,11 +1007,8 @@ void keel_hp_direct_stop(void) {
 }
 #endif
 
-#ifdef __APPLE__
-extern const keel_hp_manifest_t __kova_hp_manifest_v2 __attribute__((weak_import));
-#else
-extern const keel_hp_manifest_t __kova_hp_manifest_v2 __attribute__((weak));
-#endif
+/* Overridden by the strong definition in a --hot-reload object. */
+__attribute__((weak)) const keel_hp_manifest_t __kova_hp_manifest_v2 = {0};
 static pthread_t hp_listener;
 static atomic_bool hp_running;
 static char hp_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
