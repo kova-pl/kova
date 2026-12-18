@@ -10,6 +10,9 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_I64, CBPIR_TY_STRUCT, CbpirBlock, CbpirFuncDecl, CbpirGlobal, CbpirInst,
     CbpirInternPool, CbpirPod, CbpirType,
 }
+import stage1.opt.hotpatch_uds_protocol.{HpUpdate, OP_COMMIT_BATCH, hp_exchange, hp_commit_body}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 
 @test("typed ARM64 relocations preserve signed addends and synthesize a far veneer")
@@ -65,6 +68,7 @@ fn test_stub() -> Result[void, String] {
 
 fn main() -> i64 {
     test_diff() catch e { println(e); return 1 }
+    test_batch() catch e { println(e); return 1 }
     test_stub() catch e { println(e); return 1 }
     test_slab() catch e { println(e); return 1 }
     println("PASS M29 hotpatch")
@@ -135,5 +139,34 @@ fn test_diff() -> Result[void, String] {
             },
         }
     }
+    return Ok(void)
+}
+
+@test("KHP2 atomically submits two slots and reads the committed epoch")
+fn test_batch() -> Result[void, String] {
+    let updates = DomainVec[HpUpdate].new()
+    defer updates.drop()
+    updates.push(HpUpdate { slot: 4095, offset: 0 })
+    updates.push(HpUpdate { slot: 4096, offset: 12 })
+    let image = DomainBytes.try_with_capacity(32768) catch { return Err("oom") }
+    defer image.drop()
+    for i in 0..32768 { image.push_byte(0) catch { return Err("oom") } }
+    let b = hp_commit_body(17, 4, 0x100000000, 16384, updates, image)?
+    defer b.drop()
+    if b.len() != 32872 || hp_word(b, 0) != 17 || hp_word(b, 8) != 4 || hp_word(b, 12) != 2 ||
+        hp_word(b, 16) != 2 || hp_word(b, 40) != 3 || hp_word(b, 48) != 16384 || hp_word(b, 64) != 1 ||
+        hp_word(b, 72) != 4095 || hp_word(b, 88) != 4096 || hp_word(b, 96) != 12 || hp_word(b, 100) != 1 {
+        return Err("batch layout")
+    }
+    let r = hp_exchange(OP_COMMIT_BATCH, b, 0, |bytes: DomainBytes, writing: bool| {
+        if writing {
+            if bytes.len() == 12 { return hp_word(bytes, 0) == 0x3250484b && hp_word(bytes, 4) == 9 && hp_word(bytes, 8) == 32872 }
+            return bytes.len() == 32872
+        }
+        for i in 0..16 { bytes.set(i, if i == 8 { 21 } else { 0 }) catch { return false } }
+        return true
+    })?
+    r.payload.drop()
+    if r.epoch != 21 { return Err("epoch") }
     return Ok(void)
 }
