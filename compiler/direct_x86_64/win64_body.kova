@@ -50,35 +50,35 @@ import std.fmt.{fmt_i64}
 
 // Each instruction has a stable, aligned home. Evaluate arguments into their
 // homes before assigning registers so nested calls cannot overwrite them.
-struct Slot {
+struct Win64Slot {
     off: i64,
     tid: u32,
     size: i64,
     signed: bool,
 }
 
-struct Binding {
+struct Win64Binding {
     name: u32,
-    slot: Slot,
+    slot: Win64Slot,
 }
 
-struct Body {
+struct Win64Body {
     cur: CbpirCursor,
     unit: ObjUnit,
     code: X64CodeBuf,
     pod: CbpirPod,
-    homes: DomainVec[Slot],
+    homes: DomainVec[Win64Slot],
     values: DomainVec[u32],
-    locals: DomainVec[Binding],
+    locals: DomainVec[Win64Binding],
     exit_label: u32,
     ret: X64CallPlan,
     hidden: i64,
-    failure: Slot,
+    failure: Win64Slot,
 }
 
-fn home(cur: CbpirCursor, tid: u32, off: i64) -> Result[Slot, DirectError] {
+fn home(cur: CbpirCursor, tid: u32, off: i64) -> Result[Win64Slot, DirectError] {
     let l = cur.type_layout_for_abi(tid, DirectAbi.Win64)?
-    return Ok(Slot { off: off, tid: tid, size: l.size, signed: l.is_signed })
+    return Ok(Win64Slot { off: off, tid: tid, size: l.size, signed: l.is_signed })
 }
 
 fn copy_bytes(c: X64CodeBuf, dst: X64Reg, to: i64, src: X64Reg, from: i64, size: i64) {
@@ -92,11 +92,11 @@ fn copy_bytes(c: X64CodeBuf, dst: X64Reg, to: i64, src: X64Reg, from: i64, size:
     }
 }
 
-fn load(c: X64CodeBuf, dst: X64Reg, v: Slot) {
+fn load(c: X64CodeBuf, dst: X64Reg, v: Win64Slot) {
     c.load_mem(dst, reg_rsp(), v.off, v.size, v.signed)
 }
 
-fn transfer(c: X64CodeBuf, loc: X64ArgLoc, v: Slot, incoming: bool, pointer_value: bool) -> Result[void, DirectError] {
+fn transfer(c: X64CodeBuf, loc: X64ArgLoc, v: Win64Slot, incoming: bool, pointer_value: bool) -> Result[void, DirectError] {
     let sp = reg_rsp()
     match loc {
         X64ArgLoc.Gpr(r) => {
@@ -144,7 +144,7 @@ fn supported(f: CbpirFuncDecl) -> Result[void, DirectError] {
     return Ok(void)
 }
 
-fn emit_call(b: Body, ins: CbpirInst, dst: Slot) -> Result[void, DirectError] {
+fn emit_call(b: Win64Body, ins: CbpirInst, dst: Win64Slot) -> Result[void, DirectError] {
     let c = b.code
     let cur = b.cur
     let mut external = (ins.flags & CBPIR_IF_AUX_A) != 0
@@ -168,14 +168,14 @@ fn emit_call(b: Body, ins: CbpirInst, dst: Slot) -> Result[void, DirectError] {
     }
     if str_starts_with_ascii(name, "$") || str_starts_with_ascii(name, "llvm.") ||
         (external && cur.is_text(dst.tid)) { return Err(DirectError.Fallback("special call " + name)) }
-    let args = DomainVec[Slot].new()
+    let args = DomainVec[Win64Slot].new()
     defer args.drop()
     let tids = DomainVec[u32].new()
     defer tids.drop()
     if closure {
         // The environment is already a pointer. Reserve the same single
         // positional slot as an indirect aggregate, without taking its address.
-        args.push(Slot { off: callable.off + 8, tid: callable.tid, size: 8, signed: false })
+        args.push(Win64Slot { off: callable.off + 8, tid: callable.tid, size: 8, signed: false })
         tids.push(callable.tid)
     }
     for i in 0..u32_to_i64(ins.op1) {
@@ -215,7 +215,7 @@ fn emit_call(b: Body, ins: CbpirInst, dst: Slot) -> Result[void, DirectError] {
     return Ok(void)
 }
 
-fn value(b: Body, id: u32) -> Result[Slot, DirectError] {
+fn value(b: Win64Body, id: u32) -> Result[Win64Slot, DirectError] {
     if id == CBPIR_NONE { return home(b.cur, id, 0) }
     let i = u32_to_i64(id)
     if i < b.values.len() && b.values.index_get(i) != CBPIR_NONE {
@@ -224,7 +224,7 @@ fn value(b: Body, id: u32) -> Result[Slot, DirectError] {
     return instruction(b, i)
 }
 
-fn block(b: Body, id: u32) -> Result[Slot, DirectError] {
+fn block(b: Win64Body, id: u32) -> Result[Win64Slot, DirectError] {
     if id == CBPIR_NONE { return home(b.cur, id, 0) }
     if id >= b.pod.blocks_len { return Err(DirectError.InvalidCbpir("block out of bounds")) }
     let row = b.cur.block_row(u32_to_i64(b.pod.blocks_start) + u32_to_i64(id))?
@@ -238,7 +238,7 @@ fn block(b: Body, id: u32) -> Result[Slot, DirectError] {
     return Ok(tail)
 }
 
-fn trap_if(b: Body, fault: X64Cond, kind: u64, message: String) -> Result[void, DirectError] {
+fn win64_trap_if(b: Win64Body, fault: X64Cond, kind: u64, message: String) -> Result[void, DirectError] {
     let c = b.code
     let ok = c.new_label()
     c.jcc_label(fault.invert(), ok)
@@ -250,7 +250,7 @@ fn trap_if(b: Body, fault: X64Cond, kind: u64, message: String) -> Result[void, 
     return Ok(void)
 }
 
-fn binary(b: Body, ins: CbpirInst, x: Slot, y: Slot, dst: Slot) -> Result[void, DirectError] {
+fn binary(b: Win64Body, ins: CbpirInst, x: Win64Slot, y: Win64Slot, dst: Win64Slot) -> Result[void, DirectError] {
     let c = b.code
     let a = reg_rax()
     let r = reg_rcx()
@@ -265,21 +265,21 @@ fn binary(b: Body, ins: CbpirInst, x: Slot, y: Slot, dst: Slot) -> Result[void, 
     load(c, r, y)
     if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB {
         c.alu_rr(if op == CBPIR_OP_ADD { ALU_ADD } else { ALU_SUB }, a, r, bits)
-        if checked { trap_if(b, if x.signed { X64Cond.O } else { X64Cond.B }, 3, "arithmetic overflow")? }
+        if checked { win64_trap_if(b, if x.signed { X64Cond.O } else { X64Cond.B }, 3, "arithmetic overflow")? }
     } else if op == CBPIR_OP_MUL {
         if x.signed { c.imul_rr64(a, r) } else { c.mul_r64(r) }
         if checked {
-            if bits == 64 { trap_if(b, X64Cond.O, 3, "arithmetic overflow")? }
+            if bits == 64 { win64_trap_if(b, X64Cond.O, 3, "arithmetic overflow")? }
             else {
                 c.mov_rr64(r, a)
                 c.sign_or_zero_extend(r, bits, x.signed)
                 c.alu_rr(ALU_CMP, a, r, 64)
-                trap_if(b, X64Cond.Ne, 3, "arithmetic overflow")?
+                win64_trap_if(b, X64Cond.Ne, 3, "arithmetic overflow")?
             }
         }
     } else if op == CBPIR_OP_DIV || op == CBPIR_OP_REM {
         c.cmp_ri(r, 0, 64)
-        trap_if(b, X64Cond.E, 4, if op == CBPIR_OP_DIV { "division by zero" } else { "modulo by zero" })?
+        win64_trap_if(b, X64Cond.E, 4, if op == CBPIR_OP_DIV { "division by zero" } else { "modulo by zero" })?
         let done = c.new_label()
         if x.signed {
             let normal = c.new_label()
@@ -291,7 +291,7 @@ fn binary(b: Body, ins: CbpirInst, x: Slot, y: Slot, dst: Slot) -> Result[void, 
                 c.jmp_label(done)
             } else {
                 c.neg(a, bits)
-                trap_if(b, X64Cond.O, 3, "signed division overflow")?
+                win64_trap_if(b, X64Cond.O, 3, "signed division overflow")?
                 c.jmp_label(done)
             }
             c.bind_label(normal)
@@ -301,7 +301,7 @@ fn binary(b: Body, ins: CbpirInst, x: Slot, y: Slot, dst: Slot) -> Result[void, 
         c.bind_label(done)
     } else if op == CBPIR_OP_SHL || op == CBPIR_OP_SHR {
         c.cmp_ri(r, bits, 64)
-        trap_if(b, X64Cond.Ae, 0, "shift count out of bounds")?
+        win64_trap_if(b, X64Cond.Ae, 0, "shift count out of bounds")?
         c.shift_cl(if op == CBPIR_OP_SHL { SHIFT_SHL } else if x.signed { SHIFT_SAR } else { SHIFT_SHR }, a, bits)
     } else if op >= CBPIR_OP_BIT_AND && op <= CBPIR_OP_BIT_XOR {
         c.alu_rr(if op == CBPIR_OP_BIT_AND { ALU_AND } else if op == CBPIR_OP_BIT_OR { ALU_OR } else { ALU_XOR }, a, r, bits)
@@ -318,7 +318,7 @@ fn binary(b: Body, ins: CbpirInst, x: Slot, y: Slot, dst: Slot) -> Result[void, 
     return Ok(void)
 }
 
-fn float_binary(b: Body, op: u16, x: Slot, y: Slot, dst: Slot) -> Result[void, DirectError] {
+fn float_binary(b: Win64Body, op: u16, x: Win64Slot, y: Win64Slot, dst: Win64Slot) -> Result[void, DirectError] {
     let c = b.code
     let sp = reg_rsp()
     let u = xmm_0()
@@ -354,7 +354,7 @@ fn float_binary(b: Body, op: u16, x: Slot, y: Slot, dst: Slot) -> Result[void, D
     return Ok(void)
 }
 
-fn wrap(b: Body, dst: Slot, kind: u32, v: Slot) -> Result[void, DirectError] {
+fn wrap(b: Win64Body, dst: Win64Slot, kind: u32, v: Win64Slot) -> Result[void, DirectError] {
     let c = b.code
     let sp = reg_rsp()
     c.mov_ri64(reg_rax(), 0)
@@ -371,7 +371,7 @@ fn wrap(b: Body, dst: Slot, kind: u32, v: Slot) -> Result[void, DirectError] {
     return Ok(void)
 }
 
-fn emit_return(b: Body, v: Slot) -> Result[void, DirectError] {
+fn win64_emit_return(b: Win64Body, v: Win64Slot) -> Result[void, DirectError] {
     let c = b.code
     let sp = reg_rsp()
     let a = reg_rax()
@@ -389,7 +389,7 @@ fn emit_return(b: Body, v: Slot) -> Result[void, DirectError] {
     return Ok(void)
 }
 
-fn instruction(b: Body, idx: i64) -> Result[Slot, DirectError] {
+fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
     if idx >= b.homes.len() { return Err(DirectError.InvalidCbpir("instruction out of bounds")) }
     let cur = b.cur
     let c = b.code
@@ -455,7 +455,7 @@ fn instruction(b: Body, idx: i64) -> Result[Slot, DirectError] {
         load(c, a, v)
         if op == CBPIR_OP_NEG {
             c.neg(a, dst.size * 8)
-            trap_if(b, X64Cond.O, 3, "arithmetic overflow")?
+            win64_trap_if(b, X64Cond.O, 3, "arithmetic overflow")?
         } else if op == CBPIR_OP_BIT_NOT { c.not_reg(a, 64) }
         else if op == CBPIR_OP_NOT { c.cmp_ri(a, 0, 64); c.setcc_zx64(X64Cond.E, a) }
         c.store_mem(a, sp, dst.off, dst.size)
@@ -651,13 +651,13 @@ fn instruction(b: Body, idx: i64) -> Result[Slot, DirectError] {
         if range {
             load(c, reg_r10(), last)
             c.alu_rr(ALU_CMP, reg_r10(), reg_rdx(), 64)
-            trap_if(b, X64Cond.A, 2, "slice range out of bounds")?
+            win64_trap_if(b, X64Cond.A, 2, "slice range out of bounds")?
             c.sub_rr64(reg_r10(), reg_rcx())
-            trap_if(b, X64Cond.B, 2, "slice range out of bounds")?
+            win64_trap_if(b, X64Cond.B, 2, "slice range out of bounds")?
             c.store_mem(reg_r10(), sp, dst.off + 8, 8)
         } else {
             c.alu_rr(ALU_CMP, reg_rcx(), reg_rdx(), 64)
-            trap_if(b, X64Cond.Ae, 2, "slice index out of bounds")?
+            win64_trap_if(b, X64Cond.Ae, 2, "slice index out of bounds")?
         }
         c.mov_ri64(reg_rdx(), builtin.bitcast[u64](n))
         c.imul_rr64(reg_rcx(), reg_rdx())
@@ -691,7 +691,7 @@ fn instruction(b: Body, idx: i64) -> Result[Slot, DirectError] {
                 let _ = value(b, args.index_get(1).payload)?
             }
             wrap(b, b.failure, CBPIR_WRAP_ERR, err)?
-            emit_return(b, b.failure)?
+            win64_emit_return(b, b.failure)?
         } else {
             let depth = b.locals.len()
             let mut handler = CBPIR_NONE
@@ -699,7 +699,7 @@ fn instruction(b: Body, idx: i64) -> Result[Slot, DirectError] {
                 let arg = args.index_get(i)
                 if arg.tag == CBPIR_XTAG_BLOCK { handler = arg.payload }
                 if arg.tag == CBPIR_XTAG_BINDING || arg.tag == CBPIR_XTAG_SYM {
-                    b.locals.push(Binding { name: arg.payload, slot: err })
+                    b.locals.push(Win64Binding { name: arg.payload, slot: err })
                 }
             }
             let fallback = if handler != CBPIR_NONE { block(b, handler)? }
@@ -736,7 +736,7 @@ fn instruction(b: Body, idx: i64) -> Result[Slot, DirectError] {
         copy_bytes(c, sp, dst.off, a, 0, dst.size)
     } else if op == CBPIR_OP_LET {
         let v = value(b, ins.op1)?
-        b.locals.push(Binding { name: ins.op0, slot: v })
+        b.locals.push(Win64Binding { name: ins.op0, slot: v })
     } else if op == CBPIR_OP_VAR || op == CBPIR_OP_PARAM {
         let mut i = b.locals.len() - 1
         if op == CBPIR_OP_PARAM { i = u32_to_i64(ins.op0) }
@@ -764,7 +764,7 @@ fn instruction(b: Body, idx: i64) -> Result[Slot, DirectError] {
         emit_call(b, ins, dst)?
     } else if op == CBPIR_OP_RETURN {
         let v = value(b, ins.op0)?
-        emit_return(b, v)?
+        win64_emit_return(b, v)?
     } else {
         return Err(DirectError.Fallback("Win64 opcode " + fmt_i64(builtin.to[i64](op))))
     }
@@ -789,9 +789,9 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod) ->
     let mut c = X64CodeBuf.with_capacity(256)?
     defer c.destroy()
     c.base_offset = unit.text.len()
-    let locals = DomainVec[Binding].new()
+    let locals = DomainVec[Win64Binding].new()
     defer locals.drop()
-    let homes = DomainVec[Slot].new()
+    let homes = DomainVec[Win64Slot].new()
     defer homes.drop()
     let mut values = DomainVec[u32].new()
     defer values.drop()
@@ -811,7 +811,7 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod) ->
         let field = cur.field_row(u32_to_i64(f.params_start) + i)?
         if (field.flags & CBPIR_FIELDF_SCOPED_MUT) != 0 { return Err(DirectError.Fallback("mutable parameter")) }
         let v = home(cur, field.type_id, off)?
-        locals.push(Binding { name: field.name_sym, slot: v })
+        locals.push(Win64Binding { name: field.name_sym, slot: v })
         off += align_up(v.size, 16)
     }
     for i in 0..n {
@@ -835,7 +835,7 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod) ->
     for i in 0..locals.len() {
         transfer(c, ret.param_locs.index_get(i), locals.index_get(i).slot, true, false)?
     }
-    let b = Body { cur: cur, unit: unit, code: c, pod: pod, homes: homes, values: values,
+    let b = Win64Body { cur: cur, unit: unit, code: c, pod: pod, homes: homes, values: values,
         locals: locals, exit_label: c.new_label(), ret: ret, hidden: hidden, failure: failure }
     let _ = block(b, pod.entry_block)?
     c.bind_label(b.exit_label)
