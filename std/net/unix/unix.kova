@@ -1,0 +1,81 @@
+//! Same-user pathname sockets. The caller removes the path after closing.
+package std.net.unix
+
+import std.internal.fd.{check_limit, close_fd, read_socket, wait_fd_readable, wait_fd_writable, write_socket}
+import std.bytes.{Bytes}
+import std.io.{IoErr}
+import std.time.{Deadline}
+
+extern "C" fn kova_pal_host_posix() -> i32
+extern "C" fn kova_pal_unix_bind(path: String, length: i64) -> i32
+extern "C" fn keel_rt_host_unix_accept(fd: i32, timeout_ms: i64) -> i32
+extern "C" fn kova_pal_host_unix_start(path: String) -> i64
+extern "C" fn kova_pal_host_unix_connected(fd: i32) -> bool
+
+@experimental(reason: "POSIX pathname sockets")
+pub enum UnixErr { Unsupported, InvalidPath, System, Io(IoErr) }
+
+@experimental(reason: "POSIX pathname sockets")
+@unique
+pub struct UnixListener { fd: i32 }
+
+@experimental(reason: "POSIX pathname sockets")
+@unique
+pub struct UnixStream { fd: i32 }
+
+impl UnixListener {
+    pub fn bind(path: String) -> Result[UnixListener, UnixErr] {
+        let fd = unsafe { kova_pal_unix_bind(path, path.len()) }
+        if fd == -3 { return Err(UnixErr.Unsupported) }
+        if fd < 0 { return Err(UnixErr.System) }
+        return Ok(UnixListener { fd: fd })
+    }
+
+    pub fn accept(self, limit: Deadline) -> Result[UnixStream, IoErr] {
+        while true {
+            try check_limit(limit)
+            let fd = unsafe { keel_rt_host_unix_accept(self.fd, 0) }
+            if fd >= 0 { return Ok(UnixStream { fd: fd }) }
+            if fd != -2 { return Err(IoErr.Other) }
+            try wait_fd_readable(self.fd, limit)
+        }
+    }
+
+    pub fn close(move self) { close_fd(self.fd) }
+}
+
+impl UnixStream {
+    pub fn connect(path: String, limit: Deadline) -> Result[UnixStream, UnixErr] {
+        if unsafe { kova_pal_host_posix() } == -3 { return Err(UnixErr.Unsupported) }
+        if path == "" { return Err(UnixErr.InvalidPath) }
+        let bytes = path.as_bytes()
+        for i in 0..bytes.len() {
+            if bytes[i] == 0 { return Err(UnixErr.InvalidPath) }
+        }
+        check_limit(limit) catch e { return Err(UnixErr.Io(e)) }
+        // Host ABI encodes immediate success as fd+1 and pending as -fd-2.
+        let start = unsafe { kova_pal_host_unix_start(path) }
+        if start == -1 || start == 0 { return Err(UnixErr.System) }
+        if start > 0 { return Ok(UnixStream { fd: builtin.lossy_to[i32](start - 1) }) }
+        let fd = builtin.lossy_to[i32](-start - 2)
+        wait_fd_writable(fd, limit) catch e {
+            close_fd(fd)
+            return Err(UnixErr.Io(e))
+        }
+        if !unsafe { kova_pal_host_unix_connected(fd) } {
+            close_fd(fd)
+            return Err(UnixErr.System)
+        }
+        return Ok(UnixStream { fd: fd })
+    }
+
+    pub fn read(self, mut dst: Bytes, limit: Deadline) -> Result[usize, IoErr] {
+        return read_socket(self.fd, mut dst, limit)
+    }
+
+    pub fn write(self, mut src: Bytes, limit: Deadline) -> Result[usize, IoErr] {
+        return write_socket(self.fd, mut src, limit)
+    }
+
+    pub fn close(move self) { close_fd(self.fd) }
+}

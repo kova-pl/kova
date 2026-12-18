@@ -1,0 +1,52 @@
+package unix_test
+
+import std.net.unix.{UnixListener, UnixStream}
+import std.bytes.{Bytes}
+import std.io.{IoErr}
+import std.fmt.{fmt_i64}
+import std.process.{current_pid}
+import std.task.{TaskMgr}
+import std.time.{Deadline, Duration}
+
+extern "C" fn keel_rt_host_unlink(path: String) -> i32
+
+fn limit() -> Deadline { return Deadline.after(Duration.from_ms(3000)) }
+
+fn client(path: String, value: u8) {
+    let stream = UnixStream.connect(path, limit()) catch { assert(false); return }
+    defer stream.close()
+    let mut msg = Bytes.with_capacity(1)
+    defer msg.drop()
+    msg.push_byte(value) catch { assert(false) }
+    assert((stream.write(mut msg, limit()) catch { assert(false); return }) == 1)
+    let mut dst = Bytes.with_capacity(1)
+    defer dst.drop()
+    assert((stream.read(mut dst, limit()) catch { assert(false); return }) == 1)
+    assert(dst.as_slice()[0] == value)
+}
+
+
+@test("accept timeout and two simultaneous echo clients on one carrier")
+fn echo() {
+    let path = "/tmp/kova-m30-" + fmt_i64(current_pid()) + ".sock"
+    let listener = UnixListener.bind(path) catch { assert(false); return }
+    defer { unsafe { let _ = keel_rt_host_unlink(path) } }
+    defer listener.close()
+    match listener.accept(Deadline.after(Duration.from_ms(10))) {
+        Err(e) => assert(e == IoErr.TimedOut),
+        Ok(move stream) => { stream.close(); assert(false) },
+    }
+    let mgr = TaskMgr.new(1)
+    defer mgr.destroy()
+    mgr.spawn(move || { client(path, 65) }) catch { assert(false) }
+    mgr.spawn(move || { client(path, 66) }) catch { assert(false) }
+    for i in 0..2 {
+        let stream = listener.accept(limit()) catch { assert(false); return }
+        defer stream.close()
+        let mut dst = Bytes.with_capacity(1)
+        defer dst.drop()
+        assert((stream.read(mut dst, limit()) catch { assert(false); return }) == 1)
+        assert((stream.write(mut dst, limit()) catch { assert(false); return }) == 1)
+    }
+    assert(mgr.join(limit()))
+}

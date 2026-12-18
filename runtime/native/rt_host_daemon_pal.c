@@ -53,11 +53,43 @@ void *kd_bridge_symbol(const char *name) {
 #include <stdlib.h>
 #include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <libproc.h>
 #endif
+
+int kova_pal_host_posix(void) { return 1; }
+
+// Unlike the daemon, user listeners must never chmod a parent directory
+// or remove an existing pathname. The caller owns the bound pathname.
+int kova_pal_unix_bind(const char *path, int64_t len) {
+    struct sockaddr_un addr = {0};
+    if (len <= 0 || (uint64_t)len >= sizeof addr.sun_path || strlen(path) != (size_t)len)
+        return -1;
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, len + 1);
+#ifdef __APPLE__
+    addr.sun_len = sizeof addr;
+#endif
+#ifdef __linux__
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+#else
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+#endif
+    if (fd < 0) return -1;
+#ifndef __linux__
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) || fcntl(fd, F_SETFL, O_NONBLOCK)) goto fail;
+#endif
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr)) goto fail;
+    if (!listen(fd, SOMAXCONN)) return fd;
+    unlink(path);
+fail:
+    close(fd);
+    return -1;
+}
 
 int64_t kd_chunk(int fd, void *buf, int64_t size) {
     return recv(fd, buf, (size_t)size, MSG_DONTWAIT);
@@ -207,6 +239,8 @@ cleanup:
     return pid;
 }
 #else
+int kova_pal_host_posix(void) { return -3; }
+int kova_pal_unix_bind(const char *p, int64_t n) { return -3; }
 int64_t kd_chunk(int fd, void *buf, int64_t size) { return -1; }
 int kd_output(int fd, const char *buf, int64_t size) { return 0; }
 int kd_lock(const char *p, int b) { return -1; }
