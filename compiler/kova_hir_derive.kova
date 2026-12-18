@@ -1267,6 +1267,46 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena],
 
 // ── Public Entrypoint: Pass 2.5 (Derive Expansion) ────────────────────────────
 
+// Keep declaration metadata independent of parser arena lifetimes. Only
+// named arguments are indexed, so quoted text cannot introduce flags.
+fn hdrv_index_attrs(arena: AstArena, hir: TypedHir, prefix: String, list: u32) -> void {
+    if list == AST_NONE { return }
+    let anns = arena.node(list)
+    if anns.kind != AST_LIST { return }
+    for j in 0..hir_i64(anns.data1) {
+        let ann = arena.node(arena.extra_at(anns.data0 + hir_u32(j)))
+        if ann.kind != AST_ANNOTATION || ann.data0 == AST_NONE { continue }
+        let key = prefix + hir_last_dot_segment(arena.str_at(ann.data0))
+        let _ = hir.attributes.insert(key, "")
+        if ann.data3 == AST_NONE { continue }
+        let tokens = lex_syntax_source(arena.str_at(ann.data3), "<attribute>", 0)
+        defer tokens.destroy()
+        let mut i: i64 = 0
+        while i + 2 < tokens.len() {
+            let sep = tokens.texts.index_get(i + 1)
+            if sep != ":" && sep != "=" { break }
+            let name = tokens.texts.index_get(i)
+            i += 2
+            let mut value = tokens.texts.index_get(i)
+            if tokens.kinds.index_get(i) == TOK_STR {
+                value = hir_unescape_str(value)
+            } else if value == "[" {
+                i += 1
+                while i < tokens.len() && tokens.texts.index_get(i) != "]" {
+                    let text = tokens.texts.index_get(i)
+                    value = value + if tokens.kinds.index_get(i) == TOK_STR { hdrv_quote(hir_unescape_str(text)) } else { text }
+                    i += 1
+                }
+                value = value + "]"
+            }
+            let _ = hir.attributes.insert(key + "." + name, value)
+            i += 1
+            if i >= tokens.len() || tokens.texts.index_get(i) != "," { break }
+            i += 1
+        }
+    }
+}
+
 pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                            mut hir: TypedHir, ctx: HirResolveContext) -> (TypedHir, Option[AstArena], Option[SyntaxTokenStream]) {
     let synth = buf_new()
@@ -1291,6 +1331,23 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                 let ann_list = arena.extra_at(hir_u32(hdr))
                 if let Some(def_id) = ctx.type_by_name.get(name) {
                     let td = hir.types.index_get(hir_i64(def_id))
+                    hdrv_index_attrs(arena, hir, hir_attr_prefix(hir, td, ""), ann_list)
+                    let start = arena.extra_at(hir_u32(hdr + 2))
+                    let count = if td.kind == HIR_TY_STRUCT { td.field_len } else { td.variant_len }
+                    for j in 0..hir_i64(count) {
+                        let member = arena.node(arena.extra_at(start + hir_u32(j)))
+                        let prefix = hir_attr_prefix(hir, td, arena.str_at(member.data0))
+                        hdrv_index_attrs(arena, hir, prefix, member.data3)
+                        if td.kind == HIR_TY_STRUCT && member.data2 != AST_NONE {
+                            let val = arena.node(member.data2)
+                            if val.kind == AST_EXPR_STR || val.kind == AST_EXPR_INT || val.kind == AST_EXPR_FLOAT {
+                                let raw = arena.str_at(val.data0)
+                                let _ = hir.attributes.insert(prefix + "=default", if val.kind == AST_EXPR_STR { hir_unescape_str(raw) } else { raw })
+                            } else if val.kind == AST_EXPR_BOOL {
+                                let _ = hir.attributes.insert(prefix + "=default", if val.flags == 0 { "false" } else { "true" })
+                            }
+                        }
+                    }
                     // Emit each native recipe once in stable order, even across repeated annotations.
                     let dnames = hdrv_collect_derive_names(arena, ann_list)
                     if hdrv_requested(dnames, "Json") {
