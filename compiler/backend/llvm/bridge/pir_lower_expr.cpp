@@ -456,13 +456,39 @@ bool PirLowerer::emit_equal(FnCtx& fctx, const PirVal& a, const PirVal& b,
         auto* t0 = builder_.CreateExtractValue(a.v, {0u});
         auto* t1 = builder_.CreateExtractValue(b.v, {0u});
         auto* tag_eq = builder_.CreateICmpEQ(t0, t1);
+        const bool is_errunion = (t->kind == CBPIR_TY_ERRUNION);
         bool has_payload = false;
-        if (t->kind == CBPIR_TY_ENUM) {
-            for (uint32_t vi = 0; vi < t->extra_len; ++vi) {
-                if (view_.variants[t->extra_start + vi].params_len > 0u) {
+        if (is_errunion) {
+            if (static_cast<size_t>(t->extra_start) + static_cast<size_t>(t->extra_len) > view_.extra_u32_count) {
+                err = "cbpir: errunion member range out of bounds";
+                return false;
+            }
+            for (uint32_t mi = 0; mi < t->extra_len; ++mi) {
+                uint32_t mtid = view_.extra_u32[t->extra_start + mi];
+                if (mtid != CBPIR_NONE && !types_.is_void(mtid)) {
                     has_payload = true;
                     break;
                 }
+            }
+        } else {
+            if (static_cast<size_t>(t->extra_start) + static_cast<size_t>(t->extra_len) > view_.variant_count) {
+                err = "cbpir: enum variant range out of bounds";
+                return false;
+            }
+            for (uint32_t vi = 0; vi < t->extra_len; ++vi) {
+                const auto& v = view_.variants[t->extra_start + vi];
+                if (static_cast<size_t>(v.params_start) + static_cast<size_t>(v.params_len) > view_.field_count) {
+                    err = "cbpir: enum variant payload range out of bounds";
+                    return false;
+                }
+                for (uint32_t pi = 0; pi < v.params_len; ++pi) {
+                    uint32_t ptid = view_.fields[v.params_start + pi].type_id;
+                    if (ptid != CBPIR_NONE && !types_.is_void(ptid)) {
+                        has_payload = true;
+                        break;
+                    }
+                }
+                if (has_payload) break;
             }
         }
         if (!has_payload) {
@@ -470,20 +496,21 @@ bool PirLowerer::emit_equal(FnCtx& fctx, const PirVal& a, const PirVal& b,
             return true;
         }
         auto* cur_bb = builder_.GetInsertBlock();
-        auto* sw_bb = llvm::BasicBlock::Create(ctx_, "enum.eq.sw." + std::to_string(fctx.tmp_counter++), fctx.fn);
-        auto* join_bb = llvm::BasicBlock::Create(ctx_, "enum.eq.end." + std::to_string(fctx.tmp_counter++), fctx.fn);
+        const std::string prefix = is_errunion ? "errunion.eq" : "enum.eq";
+        auto* sw_bb = llvm::BasicBlock::Create(ctx_, prefix + ".sw." + std::to_string(fctx.tmp_counter++), fctx.fn);
+        auto* join_bb = llvm::BasicBlock::Create(ctx_, prefix + ".end." + std::to_string(fctx.tmp_counter++), fctx.fn);
         builder_.CreateCondBr(tag_eq, sw_bb, join_bb);
 
         builder_.SetInsertPoint(sw_bb);
-        PirPlace sa = alloc_local(fctx, a.type_id, err, "enum.eq.a");
-        PirPlace sb = alloc_local(fctx, b.type_id, err, "enum.eq.b");
+        PirPlace sa = alloc_local(fctx, a.type_id, err, prefix + ".a");
+        PirPlace sb = alloc_local(fctx, b.type_id, err, prefix + ".b");
         if (!sa.ptr || !sb.ptr) return false;
         builder_.CreateAlignedStore(a.v, sa.ptr, llvm::Align(sa.align));
         builder_.CreateAlignedStore(b.v, sb.ptr, llvm::Align(sb.align));
         llvm::Type* ety = a.v->getType();
         auto* pay_a_ptr = builder_.CreateStructGEP(ety, sa.ptr, 1u);
         auto* pay_b_ptr = builder_.CreateStructGEP(ety, sb.ptr, 1u);
-        auto* def_bb = llvm::BasicBlock::Create(ctx_, "enum.eq.unit." + std::to_string(fctx.tmp_counter++), fctx.fn);
+        auto* def_bb = llvm::BasicBlock::Create(ctx_, prefix + ".unit." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* sw = builder_.CreateSwitch(t0, def_bb, t->extra_len);
 
         llvm::SmallVector<std::pair<llvm::Value*, llvm::BasicBlock*>, 8> incoming;
@@ -493,27 +520,74 @@ bool PirLowerer::emit_equal(FnCtx& fctx, const PirVal& a, const PirVal& b,
         builder_.CreateBr(join_bb);
         incoming.push_back({llvm::ConstantInt::getTrue(ctx_), def_bb});
 
-        for (uint32_t vi = 0; vi < t->extra_len; ++vi) {
-            const auto& v = view_.variants[t->extra_start + vi];
-            if (v.params_len == 0u) continue;
-            uint32_t ptid = view_.fields[v.params_start].type_id;
-            if (types_.is_void(ptid)) continue;
-            llvm::Type* pty = types_.get_type(ptid, err);
-            if (!pty) return false;
-            auto* vbb = llvm::BasicBlock::Create(ctx_, "enum.eq.v." + std::to_string(fctx.tmp_counter++), fctx.fn);
-            sw->addCase(llvm::cast<llvm::ConstantInt>(llvm::ConstantInt::get(t0->getType(), v.tag)), vbb);
-            builder_.SetInsertPoint(vbb);
-            PirVal pa{builder_.CreateAlignedLoad(pty, pay_a_ptr, llvm::Align(1)), ptid, 0};
-            PirVal pb{builder_.CreateAlignedLoad(pty, pay_b_ptr, llvm::Align(1)), ptid, 0};
-            PirVal peq{};
-            if (!emit_equal(fctx, pa, pb, peq, err)) return false;
-            auto* vend_bb = builder_.GetInsertBlock();
-            builder_.CreateBr(join_bb);
-            incoming.push_back({peq.v, vend_bb});
+        if (is_errunion) {
+            for (uint32_t mi = 0; mi < t->extra_len; ++mi) {
+                uint32_t mtid = view_.extra_u32[t->extra_start + mi];
+                if (mtid == CBPIR_NONE || types_.is_void(mtid)) continue;
+                llvm::Type* mty = types_.get_type(mtid, err);
+                if (!mty) return false;
+                auto* mbb = llvm::BasicBlock::Create(ctx_, "errunion.eq.m." + std::to_string(fctx.tmp_counter++), fctx.fn);
+                sw->addCase(llvm::cast<llvm::ConstantInt>(llvm::ConstantInt::get(t0->getType(), mi)), mbb);
+                builder_.SetInsertPoint(mbb);
+                PirVal pa{builder_.CreateAlignedLoad(mty, pay_a_ptr, llvm::Align(1)), mtid, 0};
+                PirVal pb{builder_.CreateAlignedLoad(mty, pay_b_ptr, llvm::Align(1)), mtid, 0};
+                PirVal peq{};
+                if (!emit_equal(fctx, pa, pb, peq, err)) return false;
+                auto* mend_bb = builder_.GetInsertBlock();
+                if (!is_block_terminated()) {
+                    builder_.CreateBr(join_bb);
+                    incoming.push_back({peq.v, mend_bb});
+                }
+            }
+        } else {
+            for (uint32_t vi = 0; vi < t->extra_len; ++vi) {
+                const auto& v = view_.variants[t->extra_start + vi];
+                if (v.params_len == 0u) continue;
+                bool has_non_void = false;
+                for (uint32_t pi = 0; pi < v.params_len; ++pi) {
+                    uint32_t ptid = view_.fields[v.params_start + pi].type_id;
+                    if (ptid != CBPIR_NONE && !types_.is_void(ptid)) {
+                        has_non_void = true;
+                        break;
+                    }
+                }
+                if (!has_non_void) continue;
+                auto* vbb = llvm::BasicBlock::Create(ctx_, "enum.eq.v." + std::to_string(fctx.tmp_counter++), fctx.fn);
+                sw->addCase(llvm::cast<llvm::ConstantInt>(llvm::ConstantInt::get(t0->getType(), v.tag)), vbb);
+                builder_.SetInsertPoint(vbb);
+                llvm::Value* acc = nullptr;
+                uint64_t offset = 0u;
+                for (uint32_t pi = 0; pi < v.params_len; ++pi) {
+                    uint32_t ptid = view_.fields[v.params_start + pi].type_id;
+                    PirTypeLayout layout{};
+                    if (!types_.get_layout(ptid, layout, err)) return false;
+                    if (ptid != CBPIR_NONE && !types_.is_void(ptid)) {
+                        llvm::Type* pty = types_.get_type(ptid, err);
+                        if (!pty) return false;
+                        auto* fa_ptr = builder_.CreateGEP(llvm::Type::getInt8Ty(ctx_), pay_a_ptr,
+                                                          {llvm::ConstantInt::get(types_.word_type(), offset)});
+                        auto* fb_ptr = builder_.CreateGEP(llvm::Type::getInt8Ty(ctx_), pay_b_ptr,
+                                                          {llvm::ConstantInt::get(types_.word_type(), offset)});
+                        PirVal pa{builder_.CreateAlignedLoad(pty, fa_ptr, llvm::Align(1)), ptid, 0};
+                        PirVal pb{builder_.CreateAlignedLoad(pty, fb_ptr, llvm::Align(1)), ptid, 0};
+                        PirVal peq{};
+                        if (!emit_equal(fctx, pa, pb, peq, err)) return false;
+                        if (is_block_terminated()) break;
+                        acc = acc ? builder_.CreateAnd(acc, peq.v) : peq.v;
+                    }
+                    offset += ((std::max<uint64_t>(8u, layout.size) + 7u) / 8u) * 8u;
+                }
+                auto* vend_bb = builder_.GetInsertBlock();
+                if (!is_block_terminated()) {
+                    llvm::Value* vres = acc ? acc : llvm::ConstantInt::getTrue(ctx_);
+                    builder_.CreateBr(join_bb);
+                    incoming.push_back({vres, vend_bb});
+                }
+            }
         }
 
         builder_.SetInsertPoint(join_bb);
-        auto* phi = builder_.CreatePHI(llvm::Type::getInt1Ty(ctx_), static_cast<unsigned>(incoming.size()), "enum.eq");
+        auto* phi = builder_.CreatePHI(llvm::Type::getInt1Ty(ctx_), static_cast<unsigned>(incoming.size()), prefix);
         for (const auto& inc : incoming) {
             phi->addIncoming(inc.first, inc.second);
         }
