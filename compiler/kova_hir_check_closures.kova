@@ -808,15 +808,18 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     while i < p_len {
         let pn = arena.node(arena.extra_at(hir_u32(p_start + i)))
         let pname = arena.str_at(pn.data0)
-        let mut pty = if pn.data1 != AST_NONE {
-            hir_resolve_ast_type(arena, stream_opt, hir, ctx, st.tparams, st.owner_type_id, pn.data1)
-        } else if has_exp_fn && i < hir_i64(hir.pool.type_row(expected).extra_len) {
+        let expected_param = if has_exp_fn && i < hir_i64(hir.pool.type_row(expected).extra_len) {
             hir.pool.extra_at(hir.pool.type_row(expected).extra_start + hir_u32(i))
         } else {
             HIR_TID_I64
         }
+        let row = hir.pool.type_row(expected_param)
+        let scoped = row.kind == HIR_TY_REF && row.tag_bits == HIR_REF_SCOPED_MUT
+        let pty = if pn.data1 != AST_NONE {
+            hir_resolve_ast_type(arena, stream_opt, hir, ctx, st.tparams, st.owner_type_id, pn.data1)
+        } else if scoped { row.first } else { expected_param }
         let pname_sym = hir.pool.intern_sym(pname)
-        param_tys.push(pty)
+        param_tys.push(if scoped { hir.pool.intern_ref(pty, HIR_REF_SCOPED_MUT) } else { pty })
         param_names.push(pname_sym)
         let lid = hir_u32(hir.locals.len())
         param_lids.push(lid)
@@ -824,7 +827,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
             local_id: lid,
             name_sym: pname_sym,
             type_id: pty,
-            is_mut: (pn.flags & AST_FLAG_MUT) != 0,
+            is_mut: scoped || (pn.flags & AST_FLAG_MUT) != 0,
             is_param: true,
             is_unique: hir.pool.is_unique(pty),
             is_tls_ref: false,
@@ -985,13 +988,16 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     }
     i = 0
     while i < param_tys.len() {
+        let param = hir.pool.type_row(param_tys.index_get(i))
+        let scoped = param.kind == HIR_TY_REF && param.tag_bits == HIR_REF_SCOPED_MUT
+        let inner = if scoped { param.first } else { param_tys.index_get(i) }
         hir.params.push(HirParam {
             name_sym: param_names.index_get(i),
-            type_id: param_tys.index_get(i),
-            is_mut: false,
+            type_id: inner,
+            is_mut: scoped,
             is_move: false,
             is_self: false,
-            is_callback: hir.pool.is_callable(param_tys.index_get(i)),
+            is_callback: hir.pool.is_callable(inner),
             local_id: param_lids.index_get(i),
         })
         i += 1
