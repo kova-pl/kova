@@ -1,0 +1,463 @@
+//! Dense slot reuse on replacement and eviction across edge cases.
+
+package dwu.w3_044
+
+import std.collections.{HashKey, Vec}
+import std.collections.lru.{LruCache, LruEntry}
+
+pub struct CollidingKey {
+    id: i64,
+    gen: i64,
+}
+
+impl HashKey for CollidingKey {
+    @no_suspend
+    pub fn hash(self) -> i64 { return 1 }
+    @no_suspend
+    pub fn equal(self, other: CollidingKey) -> bool { return self.id == other.id }
+}
+
+fn colliding_key(id: i64, gen: i64) -> CollidingKey {
+    return CollidingKey { id: id, gen: gen }
+}
+
+pub struct LargeValue {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    e: i64,
+    f: i64,
+    g: i64,
+    h: i64,
+    i: i64,
+    j: i64,
+    k: i64,
+    l: i64,
+    m: i64,
+    n: i64,
+    o: i64,
+    p: i64,
+}
+
+fn make_large(seed: i64) -> LargeValue {
+    return LargeValue {
+        a: seed,
+        b: seed + 1,
+        c: seed + 2,
+        d: seed + 3,
+        e: seed + 4,
+        f: seed + 5,
+        g: seed + 6,
+        h: seed + 7,
+        i: seed + 8,
+        j: seed + 9,
+        k: seed + 10,
+        l: seed + 11,
+        m: seed + 12,
+        n: seed + 13,
+        o: seed + 14,
+        p: seed + 15,
+    }
+}
+
+fn assert_large(value: LargeValue, seed: i64) -> void {
+    assert_eq(value.a, seed)
+    assert_eq(value.h, seed + 7)
+    assert_eq(value.p, seed + 15)
+}
+
+pub struct IdentityKey {
+    id: i64,
+    generation: i64,
+    payload: Vec[i64],
+    releases: Vec[i64],
+}
+
+impl IdentityKey {
+    fn create(id: i64, generation: i64, payload: i64, releases: Vec[i64]) -> IdentityKey {
+        let values = Vec[i64].with_capacity(1)
+        values.push(payload)
+        return IdentityKey {
+            id: id,
+            generation: generation,
+            payload: values,
+            releases: releases,
+        }
+    }
+
+    fn probe(id: i64, releases: Vec[i64]) -> IdentityKey {
+        return IdentityKey {
+            id: id,
+            generation: 0,
+            payload: Vec[i64].new(),
+            releases: releases,
+        }
+    }
+}
+
+impl HashKey for IdentityKey {
+    @no_suspend
+    pub fn hash(self) -> i64 { return self.id }
+    @no_suspend
+    pub fn equal(self, other: IdentityKey) -> bool { return self.id == other.id }
+}
+
+fn release_identity(mut key: IdentityKey, value: i64) -> void {
+    let _ = value
+    key.releases.push(key.generation)
+    key.payload.drop()
+}
+
+fn test_high_frequency_overwrites() -> void {
+    let cap = 16
+    let mut cache = LruCache[i64, i64].with_capacity(cap)
+    cache.reserve_index_for_test(32)
+    let mut expected_slots = Vec[i64].with_capacity(cap)
+    let mut expected_values = Vec[i64].with_capacity(cap)
+
+    let mut i = 0
+    while i < cap {
+        assert(cache.put(i, i * 100).is_none())
+        expected_slots.push(cache.slot_for_test(i))
+        expected_values.push(i * 100)
+        i += 1
+    }
+
+    let mut step = 0
+    while step < 2000 {
+        let k = (step * 7) % cap
+        let next_val = step + 10000
+        let prev_val = expected_values.index_get(k)
+        let Some(replaced) = cache.put(k, next_val) else {
+            assert_msg(false, "overwrite must return previous entry")
+            return
+        }
+        assert_eq(replaced.key, k)
+        assert_eq(replaced.value, prev_val)
+        expected_values.index_set(k, next_val)
+
+        assert_eq(cache.len(), cap)
+        assert_eq(cache.index_holes_for_test(), 0)
+        assert_eq(cache.slot_for_test(k), expected_slots.index_get(k))
+
+        let Some(newest) = cache.peek_newest() else {
+            assert_msg(false, "missing newest after overwrite")
+            return
+        }
+        assert_eq(newest.key, k)
+        assert_eq(newest.value[0], next_val)
+        step += 1
+    }
+
+    i = 0
+    while i < cap {
+        assert_eq(cache.slot_for_test(i), expected_slots.index_get(i))
+        let Some(view) = cache.peek(i) else {
+            assert_msg(false, "missing key after high-frequency overwrites")
+            return
+        }
+        assert_eq(view[0], expected_values.index_get(i))
+        i += 1
+    }
+
+    expected_slots.drop()
+    expected_values.drop()
+    cache.drop()
+}
+
+fn test_continuous_full_evictions() -> void {
+    let cap = 8
+    let mut cache = LruCache[i64, i64].with_capacity(cap)
+    cache.reserve_index_for_test(32)
+
+    let mut i = 0
+    while i < cap {
+        assert(cache.put(i, i * 10).is_none())
+        i += 1
+    }
+
+    let mut next_key = cap
+    while next_key < 1000 + cap {
+        let expected_evicted = next_key - cap
+        let oldest_slot = cache.slot_for_test(expected_evicted)
+        assert(oldest_slot >= 0)
+
+        let Some(evicted) = cache.put(next_key, next_key * 10) else {
+            assert_msg(false, "full-capacity put must evict oldest")
+            return
+        }
+        assert_eq(evicted.key, expected_evicted)
+        assert_eq(evicted.value, expected_evicted * 10)
+        assert_eq(cache.len(), cap)
+        assert_eq(cache.index_holes_for_test(), 0)
+        assert(!cache.contains(expected_evicted))
+        assert_eq(cache.slot_for_test(expected_evicted), -1)
+        assert_eq(cache.slot_for_test(next_key), oldest_slot)
+
+        let Some(newest) = cache.peek_newest() else {
+            assert_msg(false, "missing newest after eviction")
+            return
+        }
+        assert_eq(newest.key, next_key)
+        assert_eq(newest.value[0], next_key * 10)
+
+        let Some(oldest) = cache.peek_oldest() else {
+            assert_msg(false, "missing oldest after eviction")
+            return
+        }
+        assert_eq(oldest.key, expected_evicted + 1)
+        next_key += 1
+    }
+
+    cache.drop()
+}
+
+fn test_capacity_one_and_zero() -> void {
+    let mut zero = LruCache[i64, i64].with_capacity(0)
+    let Some(rejected) = zero.put(42, 420) else {
+        assert_msg(false, "zero-capacity cache must return offered pair")
+        return
+    }
+    assert_eq(rejected.key, 42)
+    assert_eq(rejected.value, 420)
+    assert_eq(zero.len(), 0)
+    assert_eq(zero.index_holes_for_test(), 0)
+    zero.drop()
+
+    let mut single = LruCache[i64, i64].with_capacity(1)
+    assert(single.put(1, 10).is_none())
+    assert_eq(single.slot_for_test(1), 0)
+
+    let Some(rep) = single.put(1, 11) else {
+        assert_msg(false, "capacity=1 overwrite missing")
+        return
+    }
+    assert_eq(rep.key, 1)
+    assert_eq(rep.value, 10)
+    assert_eq(single.slot_for_test(1), 0)
+    assert_eq(single.len(), 1)
+    assert_eq(single.index_holes_for_test(), 0)
+
+    let mut k = 2
+    while k <= 64 {
+        let prev = k - 1
+        let expected_val = if prev == 1 { 11 } else { prev * 10 }
+        let Some(evicted) = single.put(k, k * 10) else {
+            assert_msg(false, "capacity=1 eviction missing")
+            return
+        }
+        assert_eq(evicted.key, prev)
+        assert_eq(evicted.value, expected_val)
+        assert_eq(single.slot_for_test(k), 0)
+        assert_eq(single.slot_for_test(prev), -1)
+        assert_eq(single.len(), 1)
+        assert_eq(single.index_holes_for_test(), 0)
+
+        let Some(newest) = single.peek_newest() else {
+            assert_msg(false, "capacity=1 newest missing")
+            return
+        }
+        let Some(oldest) = single.peek_oldest() else {
+            assert_msg(false, "capacity=1 oldest missing")
+            return
+        }
+        assert_eq(newest.key, k)
+        assert_eq(oldest.key, k)
+        assert_eq(newest.value[0], k * 10)
+        k += 1
+    }
+
+    single.drop()
+}
+
+fn test_heavy_hash_collisions() -> void {
+    let cap = 8
+    let mut cache = LruCache[CollidingKey, i64].with_capacity(cap)
+    cache.reserve_index_for_test(16)
+    let mut slots = Vec[i64].with_capacity(cap)
+
+    let mut i = 0
+    while i < cap {
+        assert(cache.put(colliding_key(i, 1), i * 10).is_none())
+        slots.push(cache.slot_for_test(colliding_key(i, 999)))
+        i += 1
+    }
+
+    // Overwrite oldest, middle, and newest colliding keys in place.
+    i = 0
+    while i < cap {
+        let Some(replaced) = cache.put(colliding_key(i, 2), i * 100) else {
+            assert_msg(false, "colliding overwrite missing")
+            return
+        }
+        assert_eq(replaced.key.id, i)
+        assert_eq(replaced.key.gen, 1)
+        assert_eq(replaced.value, i * 10)
+        assert_eq(cache.slot_for_test(colliding_key(i, 999)), slots.index_get(i))
+        assert_eq(cache.index_holes_for_test(), 0)
+
+        let Some(entry) = cache.peek_entry(colliding_key(i, 999)) else {
+            assert_msg(false, "colliding entry missing after overwrite")
+            return
+        }
+        assert_eq(entry.key.gen, 2)
+        assert_eq(entry.value[0], i * 100)
+        i += 1
+    }
+
+    // All surviving colliding keys kept their original slots.
+    i = 0
+    while i < cap {
+        assert_eq(cache.slot_for_test(colliding_key(i, 999)), slots.index_get(i))
+        i += 1
+    }
+
+    // Continuous full-capacity eviction under total hash collision.
+    let mut next_id = cap
+    while next_id < cap + 128 {
+        let oldest_id = next_id - cap
+        let reused_slot = cache.slot_for_test(colliding_key(oldest_id, 999))
+        assert(reused_slot >= 0)
+
+        let Some(evicted) = cache.put(colliding_key(next_id, 3), next_id * 100) else {
+            assert_msg(false, "colliding eviction missing")
+            return
+        }
+        assert_eq(evicted.key.id, oldest_id)
+        assert_eq(evicted.key.gen, if oldest_id < cap { 2 } else { 3 })
+        assert_eq(evicted.value, oldest_id * 100)
+        assert_eq(cache.slot_for_test(colliding_key(oldest_id, 999)), -1)
+        assert_eq(cache.slot_for_test(colliding_key(next_id, 999)), reused_slot)
+        assert_eq(cache.index_holes_for_test(), 0)
+        next_id += 1
+    }
+
+    slots.drop()
+    cache.drop()
+}
+
+fn test_large_values() -> void {
+    let cap = 8
+    let mut cache = LruCache[i64, LargeValue].with_capacity(cap)
+
+    let mut i = 0
+    while i < cap {
+        assert(cache.put(i, make_large(i * 100)).is_none())
+        assert_eq(cache.slot_for_test(i), i)
+        i += 1
+    }
+
+    // Overwrite middle slot in place with a large value.
+    let mid_slot = cache.slot_for_test(3)
+    let Some(replaced) = cache.put(3, make_large(3333)) else {
+        assert_msg(false, "large value overwrite missing")
+        return
+    }
+    assert_eq(replaced.key, 3)
+    assert_large(replaced.value, 300)
+    assert_eq(cache.slot_for_test(3), mid_slot)
+    assert_eq(cache.index_holes_for_test(), 0)
+
+    let Some(view) = cache.peek(3) else {
+        assert_msg(false, "large value missing after overwrite")
+        return
+    }
+    assert_large(view[0], 3333)
+
+    // Evict oldest (key 0, slot 0) and verify slot reuse without moving other large values.
+    let oldest_slot = cache.slot_for_test(0)
+    let Some(evicted) = cache.put(100, make_large(10000)) else {
+        assert_msg(false, "large value eviction missing")
+        return
+    }
+    assert_eq(evicted.key, 0)
+    assert_large(evicted.value, 0)
+    assert_eq(cache.slot_for_test(100), oldest_slot)
+    assert_eq(cache.slot_for_test(3), mid_slot)
+    assert_eq(cache.index_holes_for_test(), 0)
+
+    let Some(new_view) = cache.peek(100) else {
+        assert_msg(false, "new large value missing after eviction")
+        return
+    }
+    assert_large(new_view[0], 10000)
+    cache.drop()
+}
+
+fn test_equal_distinct_identity_keys() -> void {
+    let releases = Vec[i64].with_capacity(16)
+    let mut cache = LruCache[IdentityKey, i64].with_capacity(2)
+
+    assert(!cache.put_with(IdentityKey.create(10, 1, 101, releases), 1, release_identity))
+    assert(!cache.put_with(IdentityKey.create(20, 10, 201, releases), 2, release_identity))
+    let slot10 = cache.slot_for_test(IdentityKey.probe(10, releases))
+    let slot20 = cache.slot_for_test(IdentityKey.probe(20, releases))
+    assert(slot10 >= 0)
+    assert(slot20 >= 0)
+
+    // Replace key 10 (gen 1 -> gen 2): old key released once, slot reused, new key visible.
+    assert(cache.put_with(IdentityKey.create(10, 2, 102, releases), 11, release_identity))
+    assert_eq(releases.len(), 1)
+    assert_eq(releases.index_get(0), 1)
+    assert_eq(cache.slot_for_test(IdentityKey.probe(10, releases)), slot10)
+    assert_eq(cache.slot_for_test(IdentityKey.probe(20, releases)), slot20)
+    assert_eq(cache.index_holes_for_test(), 0)
+
+    match cache.peek_entry(IdentityKey.probe(10, releases)) {
+        Some(entry) => {
+            assert_eq(entry.key.generation, 2)
+            assert_eq(entry.key.payload.index_get(0), 102)
+            assert_eq(entry.value[0], 11)
+        },
+        None => { assert_msg(false, "key 10 missing after first identity overwrite") },
+    }
+
+    // Second replacement (gen 2 -> gen 3) verifies index adopted gen 2 and drops it cleanly.
+    assert(cache.put_with(IdentityKey.create(10, 3, 103, releases), 12, release_identity))
+    assert_eq(releases.len(), 2)
+    assert_eq(releases.index_get(1), 2)
+    assert_eq(cache.slot_for_test(IdentityKey.probe(10, releases)), slot10)
+
+    // Evict oldest (key 20, gen 10) by inserting key 30 (gen 30), reusing slot20.
+    assert(cache.put_with(IdentityKey.create(30, 30, 301, releases), 3, release_identity))
+    assert_eq(releases.len(), 3)
+    assert_eq(releases.index_get(2), 10)
+    assert_eq(cache.slot_for_test(IdentityKey.probe(30, releases)), slot20)
+    assert_eq(cache.slot_for_test(IdentityKey.probe(10, releases)), slot10)
+    assert_eq(cache.index_holes_for_test(), 0)
+
+    match cache.peek_entry(IdentityKey.probe(30, releases)) {
+        Some(entry) => {
+            assert_eq(entry.key.generation, 30)
+            assert_eq(entry.key.payload.index_get(0), 301)
+            assert_eq(entry.value[0], 3)
+        },
+        None => { assert_msg(false, "key 30 missing after eviction") },
+    }
+
+    // Release remaining live entries cleanly via clear_with (uses detach).
+    cache.clear_with(release_identity)
+    assert_eq(releases.len(), 5)
+    assert_eq(releases.index_get(3), 30)
+    assert_eq(releases.index_get(4), 3)
+    assert(cache.is_empty())
+    cache.drop()
+    releases.drop()
+}
+
+fn main() -> i64 {
+    test_high_frequency_overwrites()
+    test_continuous_full_evictions()
+    test_capacity_one_and_zero()
+    test_heavy_hash_collisions()
+    test_large_values()
+    test_equal_distinct_identity_keys()
+    println("dwu/044 slot reuse PASS")
+    return 0
+}
+
+@test("dense slot reuse on replacement and eviction")
+fn slot_reuse_on_replacement_and_eviction() -> void {
+    assert_eq(main(), 0)
+}
