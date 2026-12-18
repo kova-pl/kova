@@ -693,6 +693,15 @@ static void* custom_mem_alloc_aligned(keel_custom_mem_mgr_t* mgr, int64_t size, 
     return ptr;
 }
 
+static bool custom_mem_size_representable(size_t value) {
+#if SIZE_MAX > UINT64_C(0x7fffffffffffffff)
+    return value <= (size_t)INT64_MAX;
+#else
+    (void)value;
+    return true;
+#endif
+}
+
 static void* custom_mem_alloc(keel_custom_mem_mgr_t* mgr, int64_t size) {
     return custom_mem_alloc_aligned(mgr, size, 16);
 }
@@ -991,6 +1000,9 @@ void* keel_mem_scoped_alloc(void* arena, size_t size, size_t align) {
     if (keel_mem_handle_is_custom(arena)) {
         keel_custom_mem_mgr_t* custom = custom_mem_mgr(arena);
         if (!custom) keel_trap("invalid custom MemManager handle");
+        if (!custom_mem_size_representable(size) || !custom_mem_size_representable(align)) {
+            return NULL;
+        }
         return custom_mem_alloc_aligned(custom, size == 0 ? 8 : (int64_t)size,
                                         align == 0 ? 16 : (int64_t)align);
     }
@@ -1011,6 +1023,7 @@ char* keel_rt_alloc_cstr(size_t len) {
     if (keel_mem_handle_is_custom(arena)) {
         keel_custom_mem_mgr_t* custom = custom_mem_mgr(arena);
         if (!custom) keel_trap("invalid custom MemManager handle");
+        if (!custom_mem_size_representable(len + 1)) return NULL;
         return custom_mem_alloc(custom, (int64_t)(len + 1));
     }
     return keel_chunk_mgr_alloc_bytes((keel_chunk_mgr_t*)arena, len + 1);

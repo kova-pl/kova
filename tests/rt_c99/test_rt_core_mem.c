@@ -1135,6 +1135,88 @@ static int64_t release_missing_foreign_borrow(void* arg) {
     return 0;
 }
 
+typedef struct {
+    unsigned char storage[128 + 64];
+    int64_t last_size;
+    int64_t last_align;
+    int calls;
+    int destroys;
+} RecordingCustomMem;
+
+static void* recording_custom_alloc(void* state, int64_t size, int64_t align) {
+    RecordingCustomMem* rec = state;
+    ++rec->calls;
+    rec->last_size = size;
+    rec->last_align = align;
+    if (size > 128 || align > 64) return NULL;
+    const size_t padding = (64 - ((uintptr_t)rec->storage % 64)) % 64;
+    return rec->storage + padding;
+}
+
+static void recording_custom_destroy(void* state) { ++((RecordingCustomMem*)state)->destroys; }
+static int64_t recording_custom_used(void* state) { (void)state; return 0; }
+static int64_t scoped_alloc_non_pow2_align(void* arg) {
+    (void)keel_mem_scoped_alloc(arg, 16, 3);
+    return 0;
+}
+
+static void test_custom_mem_size_and_align_bounds(void) {
+    RecordingCustomMem rec = {0};
+    const int64_t handle = keel_custom_mem_mgr_create(&rec, recording_custom_alloc,
+                                                      recording_custom_destroy, recording_custom_used);
+    assert(handle != 0);
+    void* active = (void*)(uintptr_t)handle;
+
+    /* Normal valid allocation preserves size and alignment. */
+    void* ptr = keel_mem_scoped_alloc(active, 48, 32);
+    assert(ptr != NULL && ((uintptr_t)ptr % 32) == 0);
+    assert(rec.calls == 1 && rec.last_size == 48 && rec.last_align == 32);
+
+    /* Zero size and zero alignment preserve existing defaults (8B and 16B). */
+    ptr = keel_mem_scoped_alloc(active, 0, 32);
+    assert(ptr != NULL && ((uintptr_t)ptr % 32) == 0);
+    assert(rec.calls == 2 && rec.last_size == 8 && rec.last_align == 32);
+
+    ptr = keel_mem_scoped_alloc(active, 24, 0);
+    assert(ptr != NULL && ((uintptr_t)ptr % 16) == 0);
+    assert(rec.calls == 3 && rec.last_size == 24 && rec.last_align == 16);
+
+    ptr = keel_mem_scoped_alloc(active, 0, 0);
+    assert(ptr != NULL && ((uintptr_t)ptr % 16) == 0);
+    assert(rec.calls == 4 && rec.last_size == 8 && rec.last_align == 16);
+
+    /* Invalid non-power-of-two alignment preserves existing trap without entering callback. */
+    check_island_trap(scoped_alloc_non_pow2_align, active, "invalid scoped allocation alignment");
+    assert(rec.calls == 4);
+
+    keel_mem_push(active);
+
+    /* Normal C-string allocation and SIZE_MAX rejection. */
+    char* text = keel_rt_alloc_cstr(8);
+    assert(text != NULL && rec.calls == 5 && rec.last_size == 9 && rec.last_align == 16);
+    assert(keel_rt_alloc_cstr(SIZE_MAX) == NULL && rec.calls == 5);
+
+#if SIZE_MAX > UINT64_C(0x7fffffffffffffff)
+    /* Largest representable int64_t size reaches callback without sign truncation. */
+    assert(keel_mem_scoped_alloc(active, (size_t)INT64_MAX, 64) == NULL);
+    assert(rec.calls == 6 && rec.last_size == INT64_MAX && rec.last_align == 64);
+
+    /* Unrepresentable sizes and alignments are rejected before entering callback. */
+    assert(keel_mem_scoped_alloc(active, (size_t)INT64_MAX + 1u, 16) == NULL && rec.calls == 6);
+    assert(keel_mem_scoped_alloc(active, SIZE_MAX, 16) == NULL && rec.calls == 6);
+    assert(keel_mem_scoped_alloc(active, 16, (size_t)1u << 63) == NULL && rec.calls == 6);
+
+    /* C-string len + 1 boundary: INT64_MAX - 1 fits, INT64_MAX overflows int64_t. */
+    assert(keel_rt_alloc_cstr((size_t)INT64_MAX - 1u) == NULL);
+    assert(rec.calls == 7 && rec.last_size == INT64_MAX && rec.last_align == 16);
+    assert(keel_rt_alloc_cstr((size_t)INT64_MAX) == NULL && rec.calls == 7);
+#endif
+
+    keel_mem_pop();
+    keel_custom_mem_mgr_destroy(handle);
+    assert(rec.destroys == 1);
+}
+
 static void test_foreign_borrow_shard_survives_trap(void) {
     check_island_trap(release_missing_foreign_borrow, NULL, "no active foreign borrow for owner");
     assert(keel_foreign_borrow_acquire(5, 17, 1));
@@ -1331,7 +1413,7 @@ int main(void) {
         test_shared_write_lock_forces_abort, test_recursive_trap_handler_aborts,
 #endif
         test_suspend_inside_isolation_succeeds, test_custom_mem_manager, test_custom_mem_collection_routing,
-        test_custom_mem_descriptor_reuse, test_foreign_borrow_shard_survives_trap,
+        test_custom_mem_descriptor_reuse, test_custom_mem_size_and_align_bounds, test_foreign_borrow_shard_survives_trap,
         test_external_buffer_claim_consumed_once, test_modal_islands, test_modal_island_retirement,
     };
     for (size_t i = 0; i < ARRAY_COUNT(tests); ++i) tests[i]();
