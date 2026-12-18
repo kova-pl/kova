@@ -44,6 +44,9 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_io.h"
+#include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_test.h"
+#include "keel/runtime/rt_types.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #elif defined(__GNUC__)
@@ -1270,9 +1273,220 @@ static void test_shrink_revisits_faults_after_reducing_steps(void) {
                 result.replay_verified && result.log.count == 1 && result.log.decisions[0].kind == KEEL_SIM_STEP_TASK && result.log.decisions[0].value == 1);
 }
 
+
+typedef struct {
+    keel_vscope_t* scope;
+    const char* code;
+    const char* message;
+    uint32_t site;
+    bool fail_fast;
+    bool done;
+} ScopeErrorChild;
+
+static int record_scope_error_child(keel_cancel_state_t* cancel, void* arg, int64_t* out) {
+    (void)cancel;
+    (void)out;
+    ScopeErrorChild* child = arg;
+    keel_coro_yield();
+    keel_cold_err_t err = keel_cold_err_new(child->code, child->message, child->site);
+    CHECK(err != 0);
+    keel_vthread_scope_record_error((int64_t)(intptr_t)child->scope, err, child->fail_fast);
+    child->done = true;
+    return 0;
+}
+
+typedef struct {
+    keel_local_sched_t* local;
+    ScopeErrorChild child;
+} GuardUnwindErrorCtx;
+
+static int64_t guard_unwind_with_unclaimed_errors(void* arg) {
+    GuardUnwindErrorCtx* ctx = arg;
+    keel_task_scope_guard_t guard;
+    CHECK(keel_task_scope_guard_enter_local(&guard, ctx->local, 0));
+    ctx->child = (ScopeErrorChild){guard.scope, "UNWIND_CHILD", "child error before trap", 10, false, false};
+    CHECK(keel_task_scope_guard_spawn(&guard, record_scope_error_child, &ctx->child) == KEEL_SPAWN_OK);
+    keel_cold_err_t direct = keel_cold_err_new("UNWIND_DIRECT", "direct error before trap", 11);
+    CHECK(direct != 0);
+    keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, direct, false);
+    keel_coro_yield();
+    keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "unwind guard with unclaimed cold errors");
+    return 0;
+}
+
+static keel_cold_err_t acquire_cold_oom_sentinel(void) {
+    keel_cold_err_test_fail_alloc(0);
+    keel_cold_err_t oom = keel_cold_err_new("OOM_PROBE", "force sentinel", 0);
+    keel_cold_err_test_fail_alloc(-1);
+    CHECK(oom != 0 && strcmp(keel_cold_err_code(oom), "OUT_OF_MEMORY") == 0);
+    return oom;
+}
+
+static void run_task_scope_cold_error_release_cases(void* arg) {
+    keel_local_sched_t* local = arg;
+    const int64_t baseline = keel_cold_err_live_count();
+    const keel_cold_err_t oom = acquire_cold_oom_sentinel();
+    CHECK(keel_cold_err_live_count() == baseline);
+
+    /* 1. Guard with a single unclaimed cold error (normal cleanup). */
+    {
+        keel_task_scope_guard_t guard;
+        CHECK(keel_task_scope_guard_enter_local(&guard, local, 0));
+        keel_cold_err_t err = keel_cold_err_new("GUARD_SINGLE", "single unclaimed error", 1);
+        CHECK(err != 0 && keel_cold_err_live_count() == baseline + 1);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err, false);
+        CHECK(keel_task_scope_guard_leave(&guard, KEEL_CLEANUP_NORMAL) == 1);
+        CHECK(guard.scope == NULL && keel_cold_err_live_count() == baseline);
+    }
+
+    /* 2. Guard with multiple unclaimed errors and fail-fast child drain. */
+    {
+        keel_task_scope_guard_t guard;
+        CHECK(keel_task_scope_guard_enter_local(&guard, local, 0));
+        ScopeErrorChild child = {guard.scope, "GUARD_CHILD_FF", "fail-fast child error", 2, true, false};
+        CHECK(keel_task_scope_guard_spawn(&guard, record_scope_error_child, &child) == KEEL_SPAWN_OK);
+        keel_cold_err_t err1 = keel_cold_err_new("GUARD_MULTI_1", "first unclaimed error", 3);
+        keel_cold_err_t err2 = keel_cold_err_new("GUARD_MULTI_2", "second unclaimed error", 4);
+        CHECK(err1 != 0 && err2 != 0);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err1, false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err2, false);
+        CHECK(keel_task_scope_guard_leave(&guard, KEEL_CLEANUP_NORMAL) == 1);
+        CHECK(child.done && guard.scope == NULL && keel_cold_err_live_count() == baseline);
+    }
+
+    /* 3. Abnormal cleanup reason: explicit trap leave and isolated unwind. */
+    {
+        keel_task_scope_guard_t guard;
+        CHECK(keel_task_scope_guard_enter_local(&guard, local, 0));
+        keel_cold_err_t err1 = keel_cold_err_new("ABNORMAL_1", "abnormal leave first", 5);
+        keel_cold_err_t err2 = keel_cold_err_new("ABNORMAL_2", "abnormal leave second", 6);
+        CHECK(err1 != 0 && err2 != 0 && keel_cold_err_live_count() == baseline + 2);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err1, false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err2, false);
+        CHECK(keel_task_scope_guard_leave(&guard, KEEL_CLEANUP_TRAP) == 1);
+        CHECK(guard.scope == NULL && keel_cold_err_live_count() == baseline);
+
+        GuardUnwindErrorCtx unwind_ctx = {.local = local};
+        keel_trap_info_t trap = {0};
+        CHECK(!keel_rt_isolate_call(guard_unwind_with_unclaimed_errors, &unwind_ctx, NULL, NULL, NULL, &trap));
+        CHECK(trap.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC && unwind_ctx.child.done);
+        CHECK(keel_cold_err_live_count() == baseline);
+    }
+
+    /* 4. Normal errors combined with KOVA_COLD_OOM sentinel, plus OOM-only. */
+    {
+        keel_task_scope_guard_t guard;
+        CHECK(keel_task_scope_guard_enter_local(&guard, local, 0));
+        keel_cold_err_t err1 = keel_cold_err_new("MIX_1", "before oom", 7);
+        keel_cold_err_t err2 = keel_cold_err_new("MIX_2", "after oom", 8);
+        CHECK(err1 != 0 && err2 != 0 && keel_cold_err_live_count() == baseline + 2);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err1, false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, oom, false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err2, false);
+        CHECK(keel_task_scope_guard_leave(&guard, KEEL_CLEANUP_NORMAL) == 1);
+        CHECK(guard.scope == NULL && keel_cold_err_live_count() == baseline);
+        CHECK(strcmp(keel_cold_err_code(oom), "OUT_OF_MEMORY") == 0);
+
+        CHECK(keel_task_scope_guard_enter_local(&guard, local, 0));
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, oom, true);
+        CHECK(keel_task_scope_guard_leave(&guard, KEEL_CLEANUP_TRAP) == 1);
+        CHECK(guard.scope == NULL && keel_cold_err_live_count() == baseline);
+        CHECK(strcmp(keel_cold_err_code(oom), "OUT_OF_MEMORY") == 0);
+    }
+
+    /* 5. Explicit scope_join_error transfers ownership before destroy/leave. */
+    {
+        keel_task_scope_guard_t guard;
+        CHECK(keel_task_scope_guard_enter_local(&guard, local, 0));
+        keel_cold_err_t err1 = keel_cold_err_new("CLAIMED_1", "claimed first", 9);
+        keel_cold_err_t err2 = keel_cold_err_new("CLAIMED_2", "claimed second", 10);
+        CHECK(err1 != 0 && err2 != 0);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err1, false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err2, false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, oom, false);
+        keel_cold_err_t claimed = keel_vthread_scope_join_error((int64_t)(intptr_t)guard.scope);
+        CHECK(claimed != 0 && keel_cold_err_live_count() == baseline + 1);
+        CHECK(keel_task_scope_guard_leave(&guard, KEEL_CLEANUP_NORMAL) == 1);
+        CHECK(guard.scope == NULL && keel_cold_err_live_count() == baseline + 1);
+        CHECK(keel_cold_err_cause_count(claimed) == 3);
+        CHECK(keel_cold_err_has_code(claimed, "CLAIMED_1"));
+        CHECK(keel_cold_err_has_code(claimed, "CLAIMED_2"));
+        CHECK(keel_cold_err_has_code(claimed, "OUT_OF_MEMORY"));
+        keel_cold_err_free(claimed);
+        CHECK(keel_cold_err_live_count() == baseline);
+
+        keel_vscope_t* raw_claimed_scope = keel_vscope_create_local(local, NULL, 0);
+        CHECK(raw_claimed_scope != NULL);
+        keel_cold_err_t raw_err = keel_cold_err_new("RAW_SINGLE", "raw claimed error", 11);
+        CHECK(raw_err != 0);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)raw_claimed_scope, raw_err, false);
+        keel_cold_err_t raw_claimed = keel_vthread_scope_join_error((int64_t)(intptr_t)raw_claimed_scope);
+        keel_vscope_destroy(raw_claimed_scope);
+        CHECK(raw_claimed == raw_err && keel_cold_err_live_count() == baseline + 1);
+        CHECK(strcmp(keel_cold_err_code(raw_claimed), "RAW_SINGLE") == 0);
+        keel_cold_err_free(raw_claimed);
+        CHECK(keel_cold_err_live_count() == baseline);
+
+        keel_vscope_t* raw_unclaimed_scope = keel_vscope_create_local(local, NULL, 0);
+        CHECK(raw_unclaimed_scope != NULL);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)raw_unclaimed_scope,
+                                        keel_cold_err_new("RAW_DROP_1", "raw dropped first", 12), false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)raw_unclaimed_scope, oom, false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)raw_unclaimed_scope,
+                                        keel_cold_err_new("RAW_DROP_2", "raw dropped second", 13), false);
+        keel_vscope_destroy(raw_unclaimed_scope);
+        CHECK(keel_cold_err_live_count() == baseline);
+    }
+
+    /* 6. Supervisor with empty error chain destroys cleanly. */
+    {
+        keel_vsupervisor_t* sup = keel_vsupervisor_create_local(local, 4);
+        CHECK(sup != NULL);
+        keel_vsupervisor_destroy(sup);
+        CHECK(keel_cold_err_live_count() == baseline);
+    }
+
+    /* 7. Batch create/destroy cycles return live count to baseline. */
+    for (unsigned round = 0; round < 64; ++round) {
+        keel_task_scope_guard_t guard;
+        CHECK(keel_task_scope_guard_enter_local(&guard, local, 0));
+        unsigned count = (round % 3u) + 1u;
+        for (unsigned j = 0; j < count; ++j) {
+            keel_cold_err_t err = keel_cold_err_new("BATCH_ERR", "batch unclaimed error", round * 4u + j);
+            CHECK(err != 0);
+            keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err, j == 0 && (round % 2u) == 0);
+        }
+        if ((round % 4u) == 0) {
+            keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, oom, false);
+        }
+        keel_cleanup_reason_t reason = (round % 2u) == 0 ? KEEL_CLEANUP_NORMAL : KEEL_CLEANUP_TRAP;
+        CHECK(keel_task_scope_guard_leave(&guard, reason) == 1);
+        CHECK(guard.scope == NULL);
+
+        keel_vscope_t* scope = keel_vscope_create_local(local, NULL, 0);
+        CHECK(scope != NULL);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)scope,
+                                        keel_cold_err_new("BATCH_RAW_1", "batch raw 1", round), false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)scope,
+                                        keel_cold_err_new("BATCH_RAW_2", "batch raw 2", round), false);
+        keel_vscope_destroy(scope);
+    }
+    CHECK(keel_cold_err_live_count() == baseline);
+    CHECK(strcmp(keel_cold_err_code(oom), "OUT_OF_MEMORY") == 0);
+}
+
+static void test_task_scope_cold_error_release(void) {
+    keel_local_sched_t* local = keel_local_sched_create(0);
+    CHECK(local != NULL);
+    SPAWN(local, local, run_task_scope_cold_error_release_cases, local);
+    CHECK(IDLE(local, local, 10));
+    keel_local_sched_destroy(local);
+}
+
 int main(void) {
     void (*const tests[])(void) = {
         test_carrier_scope_reuse,
+        test_task_scope_cold_error_release,
         test_sim_chaos_replay, test_decision_log_shrinking, test_shrink_revisits_faults_after_reducing_steps,
         test_raw_carrier_smoke, test_wait_arbitration, test_scheduler_deadlines,
         test_deadline_not_starved_by_yield,
