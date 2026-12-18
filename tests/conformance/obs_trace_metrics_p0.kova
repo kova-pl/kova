@@ -308,6 +308,143 @@ fn assert_registry() {
     assert(registry.export_otlp(TestOtlpExporter {}).is_ok())
 }
 
+fn observe_large_histogram(mut histogram: Histogram) -> void {
+    let mut i = 0
+    while i < 25 {
+        assert(histogram.observe(-1000).is_ok())
+        assert(histogram.observe(-512).is_ok())
+        assert(histogram.observe(-511).is_ok())
+        assert(histogram.observe(-1).is_ok())
+        assert(histogram.observe(0).is_ok())
+        assert(histogram.observe(1).is_ok())
+        assert(histogram.observe(512).is_ok())
+        assert(histogram.observe(513).is_ok())
+        i += 1
+    }
+}
+
+struct LargeHistogramOtlpExporter {}
+
+impl OtlpMetricsExporter for LargeHistogramOtlpExporter {
+    fn export(self, payload: OtlpMetrics) -> Result[void, ObsErr] {
+        assert(payload.metrics.len() == 3)
+
+        let large_metric = payload.metrics.index_get(0)
+        assert(large_metric.name == "large_latency" && large_metric.kind == MetricKind.Histogram)
+        assert(large_metric.points.len() == 1)
+        let OtlpPointData.Histogram(large) = large_metric.points.index_get(0).data else {
+            return Err(ObsErr.ExportFailed)
+        }
+        assert(large.count == 1600 && large.sum == -199600)
+        assert(large.bounds.len() == 129 && large.bucket_counts.len() == 130)
+        assert(large.bounds.index_get(0) == -512 && large.bounds.index_get(64) == 0 && large.bounds.index_get(128) == 512)
+        let mut i = 0
+        while i < large.bucket_counts.len() {
+            let expected = if i == 0 || i == 64 {
+                400
+            } else if i == 1 || i == 65 || i == 128 || i == 129 {
+                200
+            } else {
+                0
+            }
+            assert(large.bucket_counts.index_get(i) == expected)
+            i += 1
+        }
+
+        let empty_metric = payload.metrics.index_get(1)
+        assert(empty_metric.name == "overflow_only" && empty_metric.kind == MetricKind.Histogram)
+        let OtlpPointData.Histogram(empty_hist) = empty_metric.points.index_get(0).data else {
+            return Err(ObsErr.ExportFailed)
+        }
+        assert(empty_hist.bounds.len() == 0 && empty_hist.bucket_counts.len() == 1)
+        assert(empty_hist.count == 3 && empty_hist.sum == 4 && empty_hist.bucket_counts.index_get(0) == 3)
+
+        let atomic_metric = payload.metrics.index_get(2)
+        assert(atomic_metric.name == "atomic_overflow" && atomic_metric.kind == MetricKind.Histogram)
+        let OtlpPointData.Histogram(atomic_hist) = atomic_metric.points.index_get(0).data else {
+            return Err(ObsErr.ExportFailed)
+        }
+        assert(atomic_hist.count == 2 && atomic_hist.sum == 9223372036854775790)
+        assert(atomic_hist.bucket_counts.len() == 4)
+        assert(atomic_hist.bucket_counts.index_get(0) == 1 && atomic_hist.bucket_counts.index_get(1) == 0)
+        assert(atomic_hist.bucket_counts.index_get(2) == 0 && atomic_hist.bucket_counts.index_get(3) == 1)
+        return Ok(void)
+    }
+}
+
+@test("histogram binary search handles large bounds, exact boundaries, negatives, overflow atomicity, and concurrency")
+fn test_histogram_binary_search() { with_test_arena(assert_histogram_binary_search) }
+
+fn assert_histogram_binary_search() {
+    let registry = MetricsRegistry.create()
+    defer registry.destroy()
+    let labels = Vec[MetricLabel].new()
+    defer labels.drop()
+    labels.push(MetricLabel.create("op", "scan"))
+
+    let large_bounds = Vec[i64].new()
+    defer large_bounds.drop()
+    let mut b = 0
+    while b < 129 {
+        large_bounds.push((b * 8) - 512)
+        b += 1
+    }
+    let Ok(large_hist) = registry.histogram("large_latency", "Large bucket histogram", labels, large_bounds) else {
+        assert(false)
+        return
+    }
+
+    let empty_bounds = Vec[i64].new()
+    defer empty_bounds.drop()
+    let Ok(mut empty_hist) = registry.histogram("overflow_only", "Overflow only histogram", labels, empty_bounds) else {
+        assert(false)
+        return
+    }
+    assert(empty_hist.observe(-5).is_ok())
+    assert(empty_hist.observe(0).is_ok())
+    assert(empty_hist.observe(9).is_ok())
+
+    let atomic_bounds = Vec[i64].new()
+    defer atomic_bounds.drop()
+    for boundary in [-10, 0, 10] { atomic_bounds.push(boundary) }
+    let Ok(mut atomic_hist) = registry.histogram("atomic_overflow", "Atomic overflow histogram", labels, atomic_bounds) else {
+        assert(false)
+        return
+    }
+    assert(atomic_hist.observe(9223372036854775800).is_ok())
+    match atomic_hist.observe(10) {
+        Err(ObsErr.Overflow) => {},
+        _ => assert(false),
+    }
+    assert(atomic_hist.count() == 1 && atomic_hist.sum() == 9223372036854775800)
+    assert(atomic_hist.observe(-10).is_ok())
+    assert(atomic_hist.count() == 2 && atomic_hist.sum() == 9223372036854775790)
+
+    let manager = TaskMgr.isolated(4, 8)
+    defer manager.destroy()
+    let mut worker = 0
+    while worker < 8 {
+        assert(manager.spawn(move || { observe_large_histogram(large_hist) }).is_ok())
+        worker += 1
+    }
+    assert(manager.join(Deadline.none()))
+    assert(large_hist.count() == 1600 && large_hist.sum() == -199600)
+
+    let text = registry.render_prometheus()
+    assert(contains(text, "large_latency_bucket{op=\"scan\",le=\"-512\"} 400\n"))
+    assert(contains(text, "large_latency_bucket{op=\"scan\",le=\"-504\"} 600\n"))
+    assert(contains(text, "large_latency_bucket{op=\"scan\",le=\"0\"} 1000\n"))
+    assert(contains(text, "large_latency_bucket{op=\"scan\",le=\"8\"} 1200\n"))
+    assert(contains(text, "large_latency_bucket{op=\"scan\",le=\"512\"} 1400\n"))
+    assert(contains(text, "large_latency_bucket{op=\"scan\",le=\"+Inf\"} 1600\n"))
+    assert(contains(text, "large_latency_sum{op=\"scan\"} -199600\n"))
+    assert(contains(text, "large_latency_count{op=\"scan\"} 1600\n"))
+    assert(contains(text, "overflow_only_bucket{op=\"scan\",le=\"+Inf\"} 3\n"))
+    assert(contains(text, "overflow_only_sum{op=\"scan\"} 4\n"))
+    assert(contains(text, "overflow_only_count{op=\"scan\"} 3\n"))
+    assert(registry.export_otlp(LargeHistogramOtlpExporter {}).is_ok())
+}
+
 fn export_text_equals(field: ExportLogText, expected: String) -> bool {
     if field.truncated != 0 || builtin.to[i64](field.len) != byte_len(expected) { return false }
     let mut i = 0
