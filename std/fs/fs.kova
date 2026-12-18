@@ -160,7 +160,13 @@ impl OsFs {
     // Preserves every byte, including embedded NUL bytes.
     pub fn write_bytes_atomic(self, path: String, mut data: Bytes) -> Result[void, FsErr] {
         if has_nul(path) { return Err(FsErr.InvalidPath) }
-        return fs_result(unsafe { keel_fs_os_write_bytes_atomic(self.handle.raw(), path, data.runtime_handle()) })
+        // rt.collections.bytes.Bytes is repr(C). Provide an empty stack
+        // descriptor when data has zero capacity without mutating data.
+        let empty: [5]usize = [0, 0, 0, 0, 0]
+        let words = empty[..]
+        let raw = data.runtime_handle()
+        let bytes_handle = if raw != 0 { raw } else { builtin.lossy_to[i64](builtin.addr(words.as_ptr())) }
+        return fs_result(unsafe { keel_fs_os_write_bytes_atomic(self.handle.raw(), path, bytes_handle) })
     }
 
     pub fn read_to_string(self, path: String, max_bytes: ByteSize) -> Result[String, FsErr] {
@@ -327,8 +333,12 @@ impl File {
         // Match the maximum single native transfer size.
         let capacity = file_read_capacity(max)
         let mut buffer = Bytes.try_with_capacity(capacity) catch { return Err(FsErr.Other) }
+        let empty: [5]usize = [0, 0, 0, 0, 0]
+        let words = empty[..]
+        let raw = buffer.runtime_handle()
+        let bytes_handle = if raw != 0 { raw } else { builtin.lossy_to[i64](builtin.addr(words.as_ptr())) }
         let count = unsafe {
-            keel_fs_stream_read(self.handle.raw(), offset, capacity, buffer.runtime_handle())
+            keel_fs_stream_read(self.handle.raw(), offset, capacity, bytes_handle)
         }
         if count < 0 {
             buffer.drop()
@@ -364,7 +374,11 @@ impl File {
     }
 
     fn write_offset(self, offset: i64, mut data: Bytes) -> Result[i64, FsErr] {
-        let count = unsafe { keel_fs_stream_write(self.handle.raw(), offset, data.runtime_handle()) }
+        let empty: [5]usize = [0, 0, 0, 0, 0]
+        let words = empty[..]
+        let raw = data.runtime_handle()
+        let bytes_handle = if raw != 0 { raw } else { builtin.lossy_to[i64](builtin.addr(words.as_ptr())) }
+        let count = unsafe { keel_fs_stream_write(self.handle.raw(), offset, bytes_handle) }
         if count < 0 { return Err(fs_error(-count)) }
         return Ok(count)
     }
