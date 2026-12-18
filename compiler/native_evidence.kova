@@ -103,11 +103,19 @@ fn wrap_custom_mem_scope(input_scope: InputScope, decl_scope: DeclScope, frame_s
     return wrap_with_clause("(ctx " + key + " " + manager + ")", body, result)
 }
 
-fn emit_typed_evidence_runtime(frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope) {
+fn emit_typed_evidence_runtime(decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope) {
     if loan_facts_of(frame_scope).task_evidence != 0 {
         emit_line(emit_scope, report_scope, "EXT keel_evidence_task_push void i64 i64 i64")
         emit_line(emit_scope, report_scope, "EXT keel_evidence_task_pop void i64 i64")
         emit_line(emit_scope, report_scope, "EXT keel_evidence_task_current i64")
+    }
+    if loan_facts_of(frame_scope).task_local_evidence != 0 {
+        if lookup_fn(decl_table_of(decl_scope), "keel_task_local_push") < 0 {
+            emit_line(emit_scope, report_scope, "EXT keel_task_local_push i64 i64 i64")
+        }
+        if lookup_fn(decl_table_of(decl_scope), "keel_task_local_pop") < 0 {
+            emit_line(emit_scope, report_scope, "EXT keel_task_local_pop void i64")
+        }
     }
     if loan_facts_of(frame_scope).typed_error_evidence != 0 {
         emit_line(emit_scope, report_scope, "STRUCT_C $evidence.error.manager [ decide:(fnptr:((i64),(i64),(bool)):(i32)) ctx:i64 ]")
@@ -151,5 +159,33 @@ fn wrap_typed_error_scope(input_scope: InputScope, decl_scope: DeclScope, frame_
         " (let " + policy + " i64 " + stack_slot(input_scope, decl_scope, frame_scope, pos, "err_policy", descriptor) + ")" +
         " (expr (call keel_evidence_err_push (var " + frame + ") (var " + node + ") (var " + policy + ")))" +
         " (defer (block (expr (call keel_evidence_err_pop (var " + frame + ") (var " + node + ")))))"
+    return evidence_scope_body(setup, inner, result)
+}
+
+fn wrap_task_local_scope(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, slot_ty: i64, payload_ty: i64, slot_var: String, value_var: String, inner: String, result: String) -> String {
+    let local_pkg = token_package(source_snapshot_of(input_scope), ivec_get(aggregate_entry(decl_scope, slot_ty), 0))
+    let mut local_trait = trait_in_package(input_scope, decl_scope, "LocalValue", local_pkg)
+    if local_trait < 0 { local_trait = lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, "LocalValue") }
+    let encode_id = if local_trait >= 0 {
+        lookup_trait_method_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, payload_ty, "encode_local", local_trait)
+    } else { -1 }
+    if encode_id < 0 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0210", "`with (local: value)` requires the value type to implement `LocalValue`")
+        return inner
+    }
+    let id_field = lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, slot_ty, "id")
+    if id_field < 0 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0733", "task-local slot type is missing `id` field")
+        return inner
+    }
+    state_set_task_local_evidence(frame_scope, 1)
+    let enc = new_temporary(frame_scope)
+    let addr = new_temporary(frame_scope)
+    let binding = new_temporary(frame_scope)
+    let encode_fn = kir_function_name(decl_scope, request_scope, svec_get(decl_table_of(decl_scope).fn_names, encode_id))
+    let setup = " (let " + enc + " str (call " + encode_fn + " " + value_var + "))" +
+        " (let " + addr + " i64 " + stack_slot(input_scope, decl_scope, frame_scope, pos, "task_local_" + enc, "(var " + enc + ")") + ")" +
+        " (let " + binding + " i64 (call keel_task_local_push (field " + slot_var + " id " + i64_text(id_field) + ") (var " + addr + ")))" +
+        " (defer (block (expr (call keel_task_local_pop (var " + binding + ")))))"
     return evidence_scope_body(setup, inner, result)
 }

@@ -364,9 +364,9 @@ fn parse_named_primary(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         type_args = parse_parameter_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, 0)
     }
     if !strict && !compiler_builtin && str_eq(name, "eprintln") && var_id < 0 &&
-        lookup_fn(decl_table_of(decl_scope), name) < 0 && lookup_function_template(specialization_queue_of(decl_scope), name) == 0 &&
-        lookup_fn(decl_table_of(decl_scope), std_io_eprintln_name()) >= 0 {
-        name = std_io_eprintln_name()
+        lookup_fn(decl_table_of(decl_scope), name) < 0 && lookup_function_template(specialization_queue_of(decl_scope), name) == 0 {
+        let eprintln_fn = lang_eprintln_fn_name(input_scope, decl_scope)
+        if !str_eq(eprintln_fn, "") { name = eprintln_fn }
     }
     if consume_kind(input_scope, frame_scope, 40) {
         if !compiler_builtin && !has_import && var_id < 0 && type_args == 0 &&
@@ -3158,7 +3158,7 @@ fn parse_string_method(input_scope: InputScope, decl_scope: DeclScope, frame_sco
 }
 
 fn check_buffer_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, owner: i64, receiver: String, name: String, ret_ty: i64, result: String) {
-    if name == "set" && declaration_in_package(input_scope, decl_scope, owner, "std.collections", "Vec") &&
+    if name == "set" && is_lang_vec(input_scope, decl_scope, owner) &&
         buffer_has_unique_elements(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0713", "Vec.set requires a copyable element; use replace to recover rejected owners")
     }
@@ -3183,7 +3183,7 @@ fn check_buffer_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope
         name == "peek_newest" || name == "peek_oldest"
     let format_view = (name == "as_str" || name == "as_bytes") && declaration_in_package(input_scope, decl_scope, owner, "std.fmt", "Buf")
     if format_view || (view && (container_storage_type(input_scope, decl_scope, owner) ||
-        declaration_in_package(input_scope, decl_scope, owner, "std.bytes", "Bytes") || compiler_domain_bytes(input_scope, decl_scope, owner)) && type_contains_slice_or_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ret_ty)) {
+        is_lang_bytes(input_scope, decl_scope, owner) || compiler_domain_bytes(input_scope, decl_scope, owner)) && type_contains_slice_or_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ret_ty)) {
         let binding = operand_binding(frame_scope, receiver, true)
         if binding < 0 {
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0712", "a borrowed slice requires a named owner")
@@ -5750,6 +5750,8 @@ fn parse_with(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
     let kinds: i64 = ivec_new()
     let values: i64 = svec_new()
     let ids: i64 = ivec_new()
+    let local_slots: i64 = svec_new()
+    let local_slot_tys: i64 = ivec_new()
     let seen: i64 = ivec_new()
     let prelude: i64 = svec_new()
     let mut memory_source = ""
@@ -5758,28 +5760,59 @@ fn parse_with(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
         let pos: i64 = cur_pos(frame_scope)
         let mut slot: i64 = 0
         let mut name: String = ""
+        let mut custom_local_var: String = ""
+        let mut custom_local_ty: i64 = -1
+        let mut custom_payload_ty: i64 = -1
         let named: i64 = with_binding_length(input_scope, frame_scope)
         if named == 0 {
             report_syntax_migration(input_scope, frame_scope, report_scope, request_scope, pos, "with")
         } else {
-            let end: i64 = pos + named
-            while cur_pos(frame_scope) < end {
-                name = name + peek_text(input_scope, frame_scope)
-                advance(input_scope, frame_scope)
-            }
-            advance(input_scope, frame_scope)
-            if named == 1 {
+            if named == 1 && peek_kind(input_scope, frame_scope) == 1 {
+                name = peek_text(input_scope, frame_scope)
                 slot = builtin_scope_slot(name)
             }
-            if slot == 0 {
-                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0733",
-                    "named `with` bindings require a built-in manager slot; use Local.with for task metadata or pass a capability explicitly")
-            } else if slot <= 3 && !has_decl_flag(body_frame_of(frame_scope).current_fn_flags, 256) {
-                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0730", "DomainScope slot `" + name + "` can only be bound in `main` or `@domain_entry`")
+            if slot > 0 {
+                advance(input_scope, frame_scope)
+                advance(input_scope, frame_scope)
+                if slot <= 3 && !has_decl_flag(body_frame_of(frame_scope).current_fn_flags, 256) {
+                    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0730", "DomainScope slot `" + name + "` can only be bound in `main` or `@domain_entry`")
+                }
+            } else {
+                let unknown_bare = named == 1 && peek_kind(input_scope, frame_scope) == 1 &&
+                    lookup_var(decl_scope, frame_scope, name) < 0 &&
+                    comptime_constant_named(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, name) == 0 &&
+                    lookup_fn(decl_table_of(decl_scope), name) < 0
+                if unknown_bare {
+                    advance(input_scope, frame_scope)
+                    advance(input_scope, frame_scope)
+                    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0733",
+                        "named `with` bindings require a built-in manager slot or a `std.task.Local[T]` value")
+                } else {
+                    let slot_raw: String = parse_scoped_expr(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, -1)
+                    let slot_ty: i64 = get_last_ty(body_frame_of(frame_scope))
+                    let _colon: bool = expect_kind(input_scope, frame_scope, report_scope, request_scope, 58, "`:` after with slot expression")
+                    if is_lang_task_local(input_scope, decl_scope, slot_ty) && ivec_len(aggregate_arguments(decl_scope, slot_ty)) == 1 {
+                        custom_local_ty = slot_ty
+                        custom_payload_ty = ivec_get(aggregate_arguments(decl_scope, slot_ty), 0)
+                        let slot_temp: String = new_temporary(frame_scope)
+                        let _slot_let: i64 = svec_push(prelude, " (let " + slot_temp + " " +
+                            ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, slot_ty) + " " + slot_raw + ")")
+                        custom_local_var = "(var " + slot_temp + ")"
+                    } else {
+                        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0733",
+                            "named `with` bindings require a built-in manager slot or a `std.task.Local[T]` value")
+                    }
+                }
             }
         }
-        let mut raw: String = parse_scoped_expr(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, -1)
-        let ty: i64 = get_last_ty(body_frame_of(frame_scope))
+        let expected_rhs: i64 = if custom_payload_ty >= 0 { custom_payload_ty } else { -1 }
+        let rhs_pos: i64 = cur_pos(frame_scope)
+        let mut raw: String = parse_scoped_expr(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, expected_rhs)
+        let mut ty: i64 = get_last_ty(body_frame_of(frame_scope))
+        if custom_payload_ty >= 0 && ty >= 0 {
+            raw = coerce_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, rhs_pos, custom_payload_ty, raw, "task-local context value")
+            ty = get_last_ty(body_frame_of(frame_scope))
+        }
         let source_raw = raw
         if ty >= 0 {
             let temporary: String = new_temporary(frame_scope)
@@ -5787,7 +5820,13 @@ fn parse_with(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
                 ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) + " " + raw + ")")
             raw = "(var " + temporary + ")"
         }
-        if slot == 9 {
+        if custom_local_ty >= 0 {
+            let _kind: i64 = ivec_push(kinds, 7)
+            let _value: i64 = svec_push(values, raw)
+            let _id: i64 = ivec_push(ids, custom_payload_ty)
+            let _slot_var: i64 = svec_push(local_slots, custom_local_var)
+            let _slot_ty: i64 = ivec_push(local_slot_tys, custom_local_ty)
+        } else if slot == 9 {
             if is_memory_manager(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
                 memory_source = source_raw
                 memory_ty = ty
@@ -5836,6 +5875,10 @@ fn parse_with(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
             let _kind: i64 = ivec_push(kinds, 2)
             let _value: i64 = svec_push(values, raw)
             let _id: i64 = ivec_push(ids, slot)
+        }
+        while ivec_len(local_slot_tys) < ivec_len(kinds) {
+            let _pad_var: i64 = svec_push(local_slots, "")
+            let _pad_ty: i64 = ivec_push(local_slot_tys, -1)
         }
         if slot > 0 {
             if contains_number(seen, slot) {
@@ -5890,6 +5933,8 @@ fn parse_with(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
             expression = wrap_task_evidence(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, with_pos, ivec_get(ids, i), svec_get(values, i), expression, result)
         } else if kind == 6 {
             expression = wrap_typed_error_scope(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, with_pos, ivec_get(ids, i), svec_get(values, i), expression, result)
+        } else if kind == 7 {
+            expression = wrap_task_local_scope(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, with_pos, ivec_get(local_slot_tys, i), ivec_get(ids, i), svec_get(local_slots, i), svec_get(values, i), expression, result)
         }
     }
     if arena_evacuation != 0 {
@@ -6844,9 +6889,9 @@ fn parse_meta_descriptor_member(input_scope: InputScope, decl_scope: DeclScope, 
     let kind: i64 = meta_binding_index(emit_scope, index, 1)
     let owner: i64 = meta_binding_index(emit_scope, index, 2)
     let item: i64 = meta_binding_index(emit_scope, index, 3)
-    if kind == META_WIRE_FIELD || kind == META_WIRE_VARIANT {
+    if is_meta_wire_binding(kind) {
         if str_eq(package_name(input_scope, pos), "x.config") {
-            if kind == META_WIRE_FIELD && str_eq(member, "get") {
+            if is_meta_wire_field_binding(kind) && str_eq(member, "get") {
                 let _open = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_LPAREN, "`(` before the wire field receiver")
                 let input = parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, owner)
                 let receiver = coerce_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, owner, input, "wire field receiver")
@@ -6854,11 +6899,11 @@ fn parse_meta_descriptor_member(input_scope: InputScope, decl_scope: DeclScope, 
                 set_last_ty(frame_scope, meta_field_type(decl_scope, owner, item))
                 return "(field " + receiver + " " + svec_get(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner), item) + " " + i64_text(item) + ")"
             }
-            if kind == META_WIRE_FIELD && str_eq(member, "decode") {
+            if is_meta_wire_field_binding(kind) && str_eq(member, "decode") {
                 let field = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner, item, WIRE_READ)
                 return parse_wire_codec_call(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, field.ty, field.decoder, true)
             }
-            if kind == META_WIRE_VARIANT && str_eq(member, "value") && meta_variant_arity(decl_scope, owner, item) == 0 {
+            if is_meta_wire_variant_binding(kind) && str_eq(member, "value") && meta_variant_arity(decl_scope, owner, item) == 0 {
                 set_last_ty(frame_scope, owner)
                 let value = comptime_value(owner, item, "")
                 return comptime_kir_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, owner, value, 0)
@@ -7040,7 +7085,7 @@ fn parse_builder_method(input_scope: InputScope, decl_scope: DeclScope, frame_sc
         if descriptor >= 0 {
             let descriptor_kind = meta_binding_index(emit_scope, descriptor, 1)
             if descriptor_kind == META_FIELD ||
-                (descriptor_kind == META_WIRE_FIELD && meta_field_is_pub(decl_scope, owner, meta_binding_index(emit_scope, descriptor, 3))) {
+                (is_meta_wire_field_binding(descriptor_kind) && meta_field_is_pub(decl_scope, owner, meta_binding_index(emit_scope, descriptor, 3))) {
                 if meta_binding_index(emit_scope, descriptor, 2) == owner { valid = true }
             }
         }
@@ -7084,7 +7129,7 @@ fn parse_unrolled_body(input_scope: InputScope, decl_scope: DeclScope, frame_sco
 }
 
 fn unroll_meta_fields(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, indices: i64, first: i64, second: i64, direction: i64) {
-    let kind = if direction == 0 { META_FIELD } else if aggregate_kind(decl_scope, owner) == AGG_ENUM { META_WIRE_VARIANT } else { META_WIRE_FIELD }
+    let kind = if direction == 0 { META_FIELD } else { meta_wire_binding_kind(decl_scope, owner) }
     let count = ivec_len(indices)
     if count == 0 {
         let _skip: bool = skip_braced_body(input_scope, frame_scope, report_scope, request_scope)
