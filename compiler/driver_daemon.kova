@@ -522,7 +522,7 @@ pub fn driver_daemon_cli(argv: DomainVec[String], compiler: String,
         if workspace_root == "" {
             return driver_write("kova daemon dev-register requires --workspace <dir>\n", err, DRIVER_USAGE)
         }
-        let req = daemon_encode_dev_register_request(session_id, workspace_root, target, hotpatch_sock, watch_paths)
+        let req = daemon_encode_dev_register_request("dev_register", session_id, workspace_root, target, hotpatch_sock, watch_paths)
         let resp = daemon_rpc(sock_path, req, 500, 2000) catch error {
             return driver_write("kova daemon: " + error + "\n", err, DRIVER_FAILURE)
         }
@@ -632,7 +632,7 @@ pub fn driver_daemon_try_exec(argv: DomainVec[String], compiler: String,
     let cwd = unsafe { keel_os_cwd() }
     let env = daemon_snapshot_environ(true)
     defer env.drop()
-    let request_json = daemon_encode_exec_request(compiler_digest, cwd, req_argv, env)
+    let request_json = daemon_encode_exec_request("exec", compiler_digest, cwd, req_argv, env)
     let io_deadline = daemon_deadline_ms(300000)
     if !daemon_send(fd, KD_REQUEST, request_json, io_deadline) {
         if strict {
@@ -657,7 +657,7 @@ fn daemon_exec_stream(fd: i32, capture: bool) -> Result[DaemonExecResponse, Stri
     let mut chunk = DomainBytes.try_with_capacity(32768) catch { return Err("out of memory") }
     defer chunk.drop()
     while true {
-        if !capture && unsafe { keel_rt_host_daemon_stop_requested() } != 0 {
+        if unsafe { keel_rt_host_daemon_stop_requested() } != 0 {
             let _ = daemon_send(fd, KD_CANCEL, "", daemon_deadline_ms(100))
             return Ok(DaemonExecResponse { ok: true, exit_code: 130, stdout: "", stderr: "", error: "", elapsed_us: 0 })
         }
@@ -716,25 +716,23 @@ fn daemon_decode_dev_register_session_id(payload: String, fallback: String) -> O
     return if ok { Some(sid) } else { None }
 }
 
-pub fn driver_daemon_dev_register(compiler: String, sock_override: String, session_id: String,
-                                  workspace_root: String, target: String, hotpatch_sock: String,
-                                  watch_paths: DomainVec[String]) -> Option[(String, String)] {
-    let compiler_exe = daemon_compiler_executable(compiler)
-    let compiler_digest = daemon_compiler_digest(compiler_exe)
-    let sock_path = daemon_resolve_socket(sock_override, compiler_digest)
-    let pong = daemon_ping(sock_path, 200) catch { return None }
-    if !pong.ok { return None }
-    let req = daemon_encode_dev_register_request(session_id, workspace_root, target, hotpatch_sock, watch_paths)
-    let raw = daemon_rpc(sock_path, req, 500, 2000) catch { return None }
-    let Some(sid) = daemon_decode_dev_register_session_id(raw, session_id) else { return None }
-    return Some((sock_path, sid))
-}
-
-pub fn driver_daemon_dev_unregister(sock_path: String, session_id: String) -> bool {
-    if sock_path == "" || session_id == "" { return false }
-    let req = daemon_encode_dev_unregister_request(session_id)
-    let res = daemon_rpc(sock_path, req, 500, 2000)
-    return res.is_ok()
+pub fn driver_daemon_attach(exe: String, socket: String, id: String, workspace: String,
+                            target: String, hotpatch: String, roots: DomainVec[String]) -> i32 {
+    let digest = daemon_compiler_digest(exe)
+    let mut fd = daemon_connect(socket, digest, 1000)
+    if fd < 0 && daemon_spawn_detached(exe, socket, daemon_default_idle_secs()) >= 0 {
+        fd = daemon_connect(socket, digest, 2000)
+    }
+    if fd < 0 { return -1 }
+    let req = daemon_encode_dev_register_request("dev_attach", id, workspace, target, hotpatch, roots)
+    let deadline = daemon_deadline_ms(5000)
+    if daemon_send(fd, KD_REQUEST, req, deadline) {
+        if let Ok(reply) = daemon_receive(fd, KD_ACK, deadline) {
+            if daemon_decode_dev_register_session_id(reply, "") == Some(id) { return fd }
+        }
+    }
+    host_uds_close(fd)
+    return -1
 }
 
 pub fn driver_daemon_exec_capture(compiler: String, sock_path: String,
@@ -745,7 +743,7 @@ pub fn driver_daemon_exec_capture(compiler: String, sock_path: String,
     let cwd = unsafe { keel_os_cwd() }
     let env = daemon_snapshot_environ(true)
     defer env.drop()
-    let req = daemon_encode_exec_request(compiler_digest, cwd, req_argv, env)
+    let req = daemon_encode_exec_request("dev_build", compiler_digest, cwd, req_argv, env)
     let fd = daemon_connect(sock_path, compiler_digest, 2000)
     if fd < 0 { return None }
     defer host_uds_close(fd)

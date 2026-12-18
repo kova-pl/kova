@@ -30,6 +30,7 @@ def _clean_env(cache_dir: Path, **extra: str) -> dict[str, str]:
         KEEL_STD_DIR=str(ROOT / "std"),
         KOVA_STD_DIR=str(ROOT / "std"),
         KOVA_CACHE_GC_INTERVAL_SECONDS="disabled",
+        KOVA_DAEMON_SOCK=str(cache_dir.parent / "auto.sock"),
     )
     env.update(extra)
     return env
@@ -121,7 +122,7 @@ class KovaDevTests(unittest.TestCase):
         self.root = Path(self._tmp.name)
         self.cache = self.root / "cache"
         self.cache.mkdir()
-        self._sockets: list[Path] = []
+        self._sockets: list[Path] = [self.root / "auto.sock"]
         self.addCleanup(self._stop_all_daemons)
 
     def _stop_all_daemons(self):
@@ -143,13 +144,20 @@ class KovaDevTests(unittest.TestCase):
         self._sockets.append(path)
         return path
 
+    def test_rejects_no_daemon(self):
+        res = subprocess.run([KOVA, "dev", "--once", "--no-daemon"], cwd=self.root,
+                             env=_clean_env(self.cache), text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("unknown option", res.stderr)
+        self.assertFalse((self.root / "auto.sock").exists())
+
     def test_1_once_json_builds_entry_and_emits_structured_status(self):
         src = self.root / "hello.kova"
         out_bin = self.root / "hello_bin"
         src.write_text('fn main() -> i64 {\n    println("hello from kova dev once")\n    return 42\n}\n')
 
         res = subprocess.run(
-            [KOVA, "dev", str(src), "--once", "--json", "--no-daemon", "-o", str(out_bin)],
+            [KOVA, "dev", str(src), "--once", "--json", "-o", str(out_bin)],
             cwd=self.root,
             env=_clean_env(self.cache),
             text=True,
@@ -163,7 +171,8 @@ class KovaDevTests(unittest.TestCase):
 
         start_evt, build_evt, stop_evt = events
         self.assertEqual(start_evt["mode"], "once")
-        self.assertFalse(start_evt["daemon"])
+        self.assertTrue(start_evt["daemon"])
+        self.assertTrue(build_evt["daemon"])
         self.assertGreaterEqual(start_evt["watched_files"], 1)
 
         self.assertTrue(build_evt["ok"])
@@ -187,7 +196,7 @@ class KovaDevTests(unittest.TestCase):
         _write_marker_source(src, marker, "v1")
 
         proc = subprocess.Popen(
-            [KOVA, "dev", str(src), "--cycles", "2", "--restart", "--poll-ms", "30", "--json", "--no-daemon"],
+            [KOVA, "dev", str(src), "--cycles", "2", "--restart", "--json"],
             cwd=self.root,
             env=_clean_env(self.cache),
             stdout=subprocess.PIPE,
@@ -226,7 +235,7 @@ class KovaDevTests(unittest.TestCase):
         src.write_text('fn main() -> i64 {\n    return "not_an_int"\n}\n', encoding="utf-8")
 
         proc = subprocess.Popen(
-            [KOVA, "dev", str(src), "--cycles", "2", "--restart", "--poll-ms", "30", "--json", "--no-daemon"],
+            [KOVA, "dev", str(src), "--cycles", "2", "--restart", "--json"],
             cwd=self.root,
             env=_clean_env(self.cache),
             stdout=subprocess.PIPE,
@@ -279,7 +288,7 @@ class KovaDevTests(unittest.TestCase):
         _write_marker_source(main_src, marker, "daemon-v1")
 
         proc = subprocess.Popen(
-            [KOVA, "dev", str(proj), "--cycles", "2", "--restart", "--poll-ms", "30", "--socket", str(sock), "--json"],
+            [KOVA, "dev", str(proj), "--cycles", "2", "--restart", "--socket", str(sock), "--json"],
             cwd=self.root,
             env=env,
             stdout=subprocess.PIPE,
@@ -349,7 +358,7 @@ class KovaDevTests(unittest.TestCase):
         # Part A: Missing UDS listener -> graceful fallback report without crashing.
         missing_sock = self.root / "missing-hp.sock"
         res_unavail = subprocess.run(
-            [KOVA, "dev", str(src), "--once", "--hotpatch-sock", str(missing_sock), "--json", "--no-daemon"],
+            [KOVA, "dev", str(src), "--once", "--hotpatch-sock", str(missing_sock), "--json"],
             cwd=self.root,
             env=_clean_env(self.cache),
             text=True,
@@ -416,7 +425,7 @@ class KovaDevTests(unittest.TestCase):
         try:
             proc = subprocess.Popen(
                 [KOVA, "dev", str(src), "--cycles", "2", "--hotpatch-sock", str(hp_sock),
-                 "--poll-ms", "30", "--json", "--no-daemon"],
+                 "--json"],
                 cwd=self.root,
                 env=_clean_env(self.cache),
                 stdout=subprocess.PIPE,
@@ -481,7 +490,7 @@ class KovaDevTests(unittest.TestCase):
         def run_session(extra_args: list[str], cycles: int = 4) -> list[dict]:
             helper.write_text('package helper\npub fn val() -> i64 { return 1 }\n', encoding="utf-8")
             proc = subprocess.Popen(
-                [KOVA, "dev", str(proj), "--cycles", str(cycles), "--restart", "--poll-ms", "20", "--json"]
+                [KOVA, "dev", str(proj), "--cycles", str(cycles), "--restart", "--json"]
                 + extra_args,
                 cwd=self.root,
                 env=env,
@@ -504,7 +513,6 @@ class KovaDevTests(unittest.TestCase):
             return evts
 
         daemon_evts = run_session(["--socket", str(sock)], cycles=4)
-        local_evts = run_session(["--no-daemon"], cycles=4)
 
         def summarize(evts: list[dict]) -> tuple[int, float, float]:
             builds = [e for e in evts if e["event"] == "build"]
@@ -515,13 +523,10 @@ class KovaDevTests(unittest.TestCase):
             return init_ms, inc_build_med, restart_med
 
         d_init, d_inc, d_rst = summarize(daemon_evts)
-        l_init, l_inc, l_rst = summarize(local_evts)
         print(
             f"\n[kova dev latency] warm-daemon: init={d_init}ms | incr_build_med={d_inc:.1f}ms | restart_med={d_rst:.1f}ms"
-            f"\n[kova dev latency] in-process:  init={l_init}ms | incr_build_med={l_inc:.1f}ms | restart_med={l_rst:.1f}ms"
         )
         self.assertGreaterEqual(d_inc, 0)
-        self.assertGreaterEqual(l_inc, 0)
 
     def test_7_restart_terminates_long_running_child_cleanly(self):
         app_dir = self.root / "srv_app"
@@ -550,7 +555,7 @@ class KovaDevTests(unittest.TestCase):
 
         write_server("srv-v1")
         proc = subprocess.Popen(
-            [KOVA, "dev", str(src), "--cycles", "2", "--restart", "--poll-ms", "30", "--json", "--no-daemon"],
+            [KOVA, "dev", str(src), "--cycles", "2", "--restart", "--json"],
             cwd=self.root,
             env=_clean_env(self.cache),
             stdout=subprocess.PIPE,
