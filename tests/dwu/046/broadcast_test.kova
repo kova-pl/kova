@@ -6,7 +6,7 @@ import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.sync.broadcast.{Broadcast, BroadcastErr}
 import std.sync.{Channel, Completion, Mutex}
-import std.task.{SpawnErr, TaskMgr, TaskScope, cancel_current, is_canceled, monotonic_now_ns}
+import std.task.{SpawnErr, TaskMgr, TaskScope, cancel_current, deadline, is_canceled, monotonic_now_ns, with_cancel_shield}
 import std.testing.{TestDomain}
 import std.time.{Duration, Deadline}
 
@@ -525,6 +525,135 @@ fn test_parked_receive_cancellation(timed: bool) -> void {
     }
 }
 
+fn test_gate_lock_oom_and_cancel_restore() -> void {
+    let channel = Broadcast[i64].create(2)
+    defer channel.destroy()
+    let receiver = channel.subscribe()
+    defer receiver.destroy()
+    match channel.send(42) {
+        Ok(_) => {},
+        Err(_) => { require("oom gate setup send", false) },
+    }
+
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let length = channel.len()
+    let closed = channel.is_closed()
+    let subscribers = channel.subscriber_count()
+    let waiting = channel.waiting_count()
+    let rx_waiting = receiver.is_waiting()
+    let rx_closed = receiver.is_closed()
+    let received = receiver.try_recv()
+    let direct_hits = unsafe { keel_rt_audit_oom_hits() }
+    unsafe { keel_rt_audit_oom_disarm() }
+
+    require("oom ordinary gate queries do not allocate", direct_hits == 0)
+    require("oom len returns buffered count", length == 1)
+    require("oom is_closed reports open", !closed)
+    require("oom subscriber_count reports one", subscribers == 1)
+    require("oom waiting_count reports zero", waiting == 0)
+    require("oom receiver is_waiting reports false", !rx_waiting)
+    require("oom receiver is_closed reports false", !rx_closed)
+    require_value("oom try_recv drains without allocating", received, 42)
+
+    let uncontended_ok = Mutex[bool].create(false)
+    defer uncontended_ok.destroy()
+    let uncontended_hits = Mutex[i64].create(-1)
+    defer uncontended_hits.destroy()
+    let canceled_ok = Mutex[bool].create(false)
+    defer canceled_ok.destroy()
+    let canceled_hits = Mutex[i64].create(-1)
+    defer canceled_hits.destroy()
+
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 5000000000))
+    defer scope.destroy()
+
+    match scope.spawn(move || {
+        let shielded_ok = with_cancel_shield[bool](Duration.from_ms(1000), || {
+            let before_ns = (deadline() ?? Deadline.none()).as_ns()
+            cancel_current()
+            unsafe { keel_rt_audit_oom_arm(0) }
+            let observed_len = channel.len()
+            let observed_closed = channel.is_closed()
+            let after_ns = (deadline() ?? Deadline.none()).as_ns()
+            let still_shielded = !is_canceled()
+            let hits = unsafe { keel_rt_audit_oom_hits() }
+            unsafe { keel_rt_audit_oom_disarm() }
+            uncontended_hits.set(hits)
+            return before_ns != 0 && after_ns == before_ns && still_shielded &&
+                observed_len == 1 && !observed_closed
+        })
+        uncontended_ok.set(shielded_ok && is_canceled())
+
+        unsafe { keel_rt_audit_oom_arm(0) }
+        let canceled_len = channel.len()
+        let canceled_closed = channel.is_closed()
+        let still_canceled = is_canceled()
+        let hits = unsafe { keel_rt_audit_oom_hits() }
+        unsafe { keel_rt_audit_oom_disarm() }
+        canceled_hits.set(hits)
+        canceled_ok.set(still_canceled && canceled_len == 1 && !canceled_closed)
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("oom cancel restore spawn", false) },
+    }
+    require("oom cancel restore scope join", scope.join().is_ok())
+    require("oom shielded gate queries do not allocate", uncontended_hits.get() == 0)
+    require("oom shielded gate preserves deadline, depth, and cancellation", uncontended_ok.get())
+    require("oom canceled gate queries do not allocate", canceled_hits.get() == 0)
+    require("oom canceled gate queries preserve cancellation", canceled_ok.get())
+
+    let started = Completion.create()
+    defer started.destroy()
+    let queued = Completion.create()
+    defer queued.destroy()
+    let contended_ok = Mutex[bool].create(false)
+    defer contended_ok.destroy()
+
+    let wait_deadline = monotonic_now_ns() + 5000000000
+    let contended_scope = TaskScope.new(manager, Deadline.at_ns(wait_deadline))
+    defer contended_scope.destroy()
+
+    channel.gate.lock()
+    match contended_scope.spawn(move || {
+        let resumed_ok = with_cancel_shield[bool](Duration.from_ms(2000), || {
+            let before_ns = (deadline() ?? Deadline.none()).as_ns()
+            cancel_current()
+            started.complete()
+            let observed_len = channel.len()
+            let observed_closed = channel.is_closed()
+            let after_ns = (deadline() ?? Deadline.none()).as_ns()
+            return before_ns != 0 && after_ns == before_ns && !is_canceled() &&
+                observed_len == 1 && !observed_closed
+        })
+        contended_ok.set(resumed_ok && is_canceled())
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("contended gate restore spawn", false) },
+    }
+    match started.wait_until(Deadline.at_ns(wait_deadline)) {
+        Ok(_) => {},
+        Err(_) => { require("contended gate restore waiter starts", false) },
+    }
+    match contended_scope.spawn(move || { queued.complete() }) {
+        Ok(_) => {},
+        Err(_) => { require("contended gate restore marker spawn", false) },
+    }
+    match queued.wait_until(Deadline.at_ns(wait_deadline)) {
+        Ok(_) => {},
+        Err(_) => { require("contended gate restore waiter parks on gate", false) },
+    }
+    unsafe { keel_rt_audit_oom_arm(0) }
+    channel.gate.unlock()
+    let contended_joined = contended_scope.join()
+    let contended_hits = unsafe { keel_rt_audit_oom_hits() }
+    unsafe { keel_rt_audit_oom_disarm() }
+    require("contended gate restore scope join", contended_joined.is_ok())
+    require("contended gate resume does not allocate", contended_hits == 0)
+    require("contended gate resume preserves shield and cancellation", contended_ok.get())
+}
+
 fn test_owner_destroy_before_receiver() -> void {
     let channel = Broadcast[i64].create(2)
     let receiver = channel.subscribe()
@@ -826,6 +955,7 @@ fn main() -> i64 {
     test_parked_receive_cancellation(false)
     test_parked_receive_cancellation(true)
     test_sticky_receive_cancellation()
+    test_gate_lock_oom_and_cancel_restore()
     test_owner_destroy_before_receiver()
     test_close_wakes_after_drain()
     test_concurrent_senders_and_receivers()
