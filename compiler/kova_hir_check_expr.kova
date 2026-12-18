@@ -793,11 +793,40 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
     let a_len = hir_i64(node.data2)
     let callee_ast = arena.node(callee_ast_id)
 
-    // 0. Check namespace builtins (`builtin.to[T](x)`, `builtin.addr(p)`, `ptr.from_addr[T](a)`, `ptr.null[T]()`)
+    // 0. Check namespace builtins (`builtin.to[T](x)`, `builtin.addr(p)`, `ptr.from_addr[T](a)`, `ptr.null[T]()`, `meta.type_name[T]()`, `meta.field_count[T]()`)
     if callee_ast.kind == AST_EXPR_INDEX && arena.node(callee_ast.data0).kind == AST_EXPR_FIELD {
         let fn_field = arena.node(callee_ast.data0)
-        if arena.node(fn_field.data0).kind == AST_EXPR_IDENT {
-            let ns = arena.str_at(arena.node(fn_field.data0).data0)
+        let fn_recv = arena.node(fn_field.data0)
+        let is_meta_ns = (fn_recv.kind == AST_EXPR_IDENT && str_eq(arena.str_at(fn_recv.data0), "meta")) ||
+            (fn_recv.kind == AST_EXPR_FIELD && str_eq(arena.str_at(fn_recv.data1), "meta") &&
+                arena.node(fn_recv.data0).kind == AST_EXPR_IDENT && str_eq(arena.str_at(arena.node(fn_recv.data0).data0), "std"))
+        if is_meta_ns {
+            let mm = arena.str_at(fn_field.data1)
+            let mtargs = DomainVec[u32].with_capacity(2)
+            defer mtargs.destroy()
+            hir_collect_expr_type_args(arena, stream_opt, hir, ctx, st, callee_ast_id, mtargs)
+            if mtargs.len() == 1 {
+                let target_tid = mtargs.index_get(0)
+                if str_eq(mm, "type_name") {
+                    let trow = hir.pool.type_row(target_tid)
+                    let tname = hir.pool.sym_text(trow.name_sym)
+                    let sym = hir.pool.intern_sym(tname)
+                    let eid = hir.alloc_expr(HIR_EXPR_STR, HIR_EFLAG_NONE, HIR_TID_STRING, node.span, sym, 0, 0, 0)
+                    return (eid, st)
+                }
+                if str_eq(mm, "field_count") {
+                    let trow = hir.pool.type_row(target_tid)
+                    let fcount: i64 = if trow.def_id != HIR_NONE {
+                        hir_i64(hir.types.index_get(hir_i64(trow.def_id)).field_len)
+                    } else { 0 }
+                    let sym = hir.pool.intern_sym(i64_text(fcount))
+                    let eid = hir.alloc_expr(HIR_EXPR_INT, HIR_EFLAG_NONE, HIR_TID_I64, node.span, sym, 0, 0, 0)
+                    return (eid, st)
+                }
+            }
+        }
+        if fn_recv.kind == AST_EXPR_IDENT {
+            let ns = arena.str_at(fn_recv.data0)
             if str_eq(ns, "builtin") || str_eq(ns, "ptr") {
                 let q = ns + "." + arena.str_at(fn_field.data1)
                 if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, q, callee_ast_id, a_start, a_len) {
