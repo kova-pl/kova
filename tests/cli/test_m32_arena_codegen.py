@@ -49,6 +49,7 @@ class AggregateCodegen(unittest.TestCase):
 
     def test_checked_offset(self):
         exe = self.compare("offsets", """
+import std.ffi.{out_i64}
 import std.fmt.{fmt_u64}
 extern "C" fn getchar() -> i32
 
@@ -60,22 +61,42 @@ fn unsigned_offset(x: u64) -> u64 {
     return (x + 8).wrapping_add(18446744073709551615)
 }
 
+@inline(never)
+fn advance(x: i64, p: *mut i64, q: *mut i64) {
+    let start = (x + 16 - 1) & -16
+    unsafe {
+        *p = start + 32
+        *q = start + 31
+    }
+}
+
 fn main() {
+    let mut p = out_i64()
+    let mut q = out_i64()
     let mode = unsafe { getchar() }
     if mode == 49 {
         print_i64(adjust(9223372036854775800))
     } else if mode == 50 {
         println(fmt_u64(unsigned_offset(18446744073709551608)))
+    } else if mode == 51 {
+        advance(9223372036854775776, p.as_mut_ptr(), q.as_mut_ptr())
     } else {
         print_i64(adjust(-9223372036854775808))
         print_i64(adjust(9223372036854775799))
         print_i64(adjust(-7))
         println(fmt_u64(unsigned_offset(18446744073709551607)))
+        advance(17, p.as_mut_ptr(), q.as_mut_ptr())
+        print_i64(p.get())
+        print_i64(q.get())
+        advance(-17, p.as_mut_ptr(), q.as_mut_ptr())
+        print_i64(p.get())
+        print_i64(q.get())
     }
 }
-""", "-9223372036854775801\n9223372036854775806\n0\n18446744073709551614\n")
-        # MAX - 7 + 8 must trap, even though the combined offset would fit.
-        for mode in ("1", "2"):
+""", "-9223372036854775801\n9223372036854775806\n0\n18446744073709551614\n64\n63\n16\n15\n")
+        # The first two inputs overflow before cancellation. The third
+        # overflows only when adding 32 to the aligned address.
+        for mode in ("1", "2", "3"):
             with self.subTest(mode=mode):
                 trap = subprocess.run(
                     [exe], input=mode, cwd=self.root, capture_output=True, text=True, timeout=270,
@@ -85,6 +106,8 @@ fn main() {
                 self.assertIn("arithmetic overflow", trap.stderr)
         if APPLE_ARM64:
             self.assertRegex(self.assembly(exe, "offsets__adjust"), r"\badd\s+x\d+, x\d+, #(?:0x)?7\b")
+            # Only 32 is divisible by 16, so only that store can use x + 47.
+            self.assertRegex(self.assembly(exe, "offsets__advance"), r"\badd\s+x\d+, x\d+, #(?:0x2f|47)\b")
 
     def test_inlined_tag_copy(self):
         exe = self.compare("tags", """
