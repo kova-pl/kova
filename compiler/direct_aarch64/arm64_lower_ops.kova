@@ -28,7 +28,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_I16, CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_I8,
     CBPIR_TY_ISIZE, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_U16, CBPIR_TY_U32,
     CBPIR_TY_U64, CBPIR_TY_U8, CBPIR_TY_USIZE,
-    CbpirInst, CbpirPod,
+    CbpirInst, CbpirPod, CbpirType,
 }
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
@@ -186,6 +186,14 @@ fn emit_trap(code: CodeBuf, mut unit: ObjUnit, kind: i64, msg: String) -> Result
     code.adrp_add_sym(X1, unit.intern_cstr(msg)?, 0)
     code.bl_sym(unit.intern_sym("keel_trap_with_kind"))
     code.brk(a64_i64_u32(kind))
+    return Ok(void)
+}
+
+pub fn check_bounds(mut fctx: FnLowerCtx, mut unit: ObjUnit, valid: Cond, msg: String) -> Result[void, DirectError] {
+    let ok = fctx.code.new_label()
+    fctx.code.b_cond_label(valid, ok)
+    emit_trap(fctx.code, unit, 2, msg)?
+    fctx.code.bind_label(ok)
     return Ok(void)
 }
 
@@ -936,18 +944,60 @@ pub fn emit_const_op(cur: CbpirCursor, mut fctx: FnLowerCtx, mut unit: ObjUnit,
     return Ok(EvalVal { op: op, type_id: tid })
 }
 
-pub fn emit_array_elem_place(cur: CbpirCursor, mut fctx: FnLowerCtx,
+fn resolve_array_length(cur: CbpirCursor, at: CbpirType) -> Result[i64, DirectError] {
+    if at.kind != CBPIR_TY_ARRAY {
+        return Err(DirectError.InvalidCbpir("expected fixed array type"))
+    }
+    if at.second == CBPIR_NONE {
+        return Err(DirectError.InvalidCbpir("missing fixed array length"))
+    }
+    let mut count: i64 = 0
+    if a64_u32_i64(at.second) < cur.const_count {
+        let c = cur.const_row(at.second)?
+        count = builtin.bitcast[i64](c.bits_or_off)
+    } else {
+        count = a64_u32_i64(at.second)
+    }
+    if count < 0 {
+        return Err(DirectError.InvalidCbpir("negative array length"))
+    }
+    return Ok(count)
+}
+
+fn is_fixed_array_index_type(kind: u8) -> bool {
+    return kind == CBPIR_TY_I8 || kind == CBPIR_TY_I16 || kind == CBPIR_TY_I32 ||
+        kind == CBPIR_TY_I64 || kind == CBPIR_TY_ISIZE ||
+        kind == CBPIR_TY_U8 || kind == CBPIR_TY_U16 || kind == CBPIR_TY_U32 ||
+        kind == CBPIR_TY_U64 || kind == CBPIR_TY_USIZE
+}
+
+pub fn emit_array_elem_place(cur: CbpirCursor, mut fctx: FnLowerCtx, mut unit: ObjUnit,
                              base_pl: PlaceAddr, idx_v: EvalVal) -> Result[PlaceAddr, DirectError] {
     let at = cur.type_row(base_pl.type_id)?
+    let arr_len = resolve_array_length(cur, at)?
     let el = cur.type_layout(at.first)?
     let stride = align_up(el.size, el.align)
-    let ir = fctx.ra.materialize_gp(fctx.code, idx_v.op, X3)
+    let idx_t = cur.type_row(idx_v.type_id)?
+    let idx_l = cur.type_layout(idx_v.type_id)?
+    if !is_fixed_array_index_type(idx_t.kind) || !idx_l.is_scalar || idx_l.is_float ||
+        idx_l.size <= 0 || idx_l.size > 8 {
+        return Err(DirectError.Fallback("unsupported fixed array index type"))
+    }
+    fctx.ra.load_into_gp(fctx.code, idx_v.op, X3)
+    fctx.ra.clobber_gp(X3)
+    if idx_l.size < 8 { normalize_int_width(fctx.code, X3, idx_l.size, idx_l.is_signed) }
+    fctx.ra.clobber_gp(X17)
+    fctx.code.mov_imm64(X17, arr_len)
+    fctx.code.cmp_reg(X3, X17, true)
+    check_bounds(fctx, unit, Cond.Cc, "fixed array index is out of bounds")?
     let addr_r = fctx.ra.alloc_gp() ?? X16
     fctx.ra.clobber_gp(addr_r)
     if let Some(off) = base_pl.sp_offset { fctx.code.compute_addr(addr_r, SP, builtin.to[i64](off)) }
     else { fctx.code.mov_reg(addr_r, base_pl.reg, true) }
-    fctx.ra.emit_mul_fold(fctx.code, X17, ir, Operand.Imm(stride, 8, false), true)
-    fctx.code.add_reg(addr_r, addr_r, X17, true)
+    if stride != 0 {
+        fctx.ra.emit_mul_fold(fctx.code, X17, X3, Operand.Imm(stride, 8, false), true)
+        fctx.code.add_reg(addr_r, addr_r, X17, true)
+    }
     fctx.ra.release_op(idx_v.op)
     return Ok(PlaceAddr {
         reg: addr_r, sp_offset: None, type_id: at.first,
