@@ -282,17 +282,11 @@ int32_t keel_host_fsync(int32_t fd) {
 #endif
 }
 int32_t keel_host_lstat_raw(const char *path, keel_host_stat *output) {
-#if defined(_WIN32)
-    (void)path; (void)output;
-    errno = ENOSYS;
-    return -1;
-#else
     keel_pal_fs_info info;
     if (keel_pal_fs_stat(-1, path, &info)) return -1;
     *output = (keel_host_stat){info.device, info.inode, (int64_t)info.size,
         info.mtime_ns, info.ctime_ns, info.mode};
     return 0;
-#endif
 }
 uint8_t *keel_host_sha256(const uint8_t *data, uint32_t length, uint8_t *output) {
 #if defined(__APPLE__)

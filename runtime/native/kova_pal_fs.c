@@ -236,7 +236,7 @@ static bool unsupported(DWORD error) {
            error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_LEVEL;
 }
 
-int64_t keel_pal_fs_open_root(const char *path) {
+static int64_t open_host_path(const char *path, DWORD access) {
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
     if (!n) return -KEEL_IO_INVALID_PATH;
     wchar_t *wide = malloc((size_t)n * sizeof(*wide));
@@ -245,11 +245,15 @@ int64_t keel_pal_fs_open_root(const char *path) {
         free(wide);
         return -KEEL_IO_INVALID_PATH;
     }
-    HANDLE file = CreateFileW(wide, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, DIR_SHARE, NULL,
+    HANDLE file = CreateFileW(wide, access, DIR_SHARE, NULL,
         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     DWORD error = GetLastError();
     free(wide);
     return file == INVALID_HANDLE_VALUE ? -win_error(error) : (int64_t)(intptr_t)file;
+}
+
+int64_t keel_pal_fs_open_root(const char *path) {
+    return open_host_path(path, FILE_TRAVERSE | FILE_READ_ATTRIBUTES);
 }
 
 static int64_t nt_child(int64_t parent, const char *name, uint32_t mode, ULONG disposition) {
@@ -298,7 +302,10 @@ int keel_pal_fs_mkdir(int64_t parent, const char *name) {
 }
 
 int keel_pal_fs_stat(int64_t fd, const char *name, keel_pal_fs_info *out) {
-    int64_t file = name ? nt_child(fd, name, PAL_FS_STAT, 1) : fd;
+    // As on POSIX, -1 selects a host pathname for lstat. Relative capability
+    // lookups still go through NtCreateFile with the supplied directory handle.
+    int64_t file = !name ? fd : fd == -1 ? open_host_path(name, FILE_READ_ATTRIBUTES)
+                                         : nt_child(fd, name, PAL_FS_STAT, 1);
     if (file < 0) return (int)-file;
     BY_HANDLE_FILE_INFORMATION info;
     BOOL ok = GetFileInformationByHandle(HANDLE_OF(file), &info);
