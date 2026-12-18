@@ -53,7 +53,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_UNKNOWN, CBPIR_TY_USIZE, CBPIR_TYF_THREAD_BOUND,
     CBPIR_UPD_ADD, CBPIR_UPD_AND, CBPIR_UPD_DIV, CBPIR_UPD_MUL, CBPIR_UPD_OR,
     CBPIR_UPD_REM, CBPIR_UPD_SHL, CBPIR_UPD_SHR, CBPIR_UPD_SUB, CBPIR_UPD_XOR,
-    CBPIR_WRAP_SOME,
+    CBPIR_OP_IF_EXPR, CBPIR_OP_LET, CBPIR_OP_WITH_EXPR, CBPIR_WRAP_NONE, CBPIR_WRAP_SOME, CBPIR_XTAG_BLOCK,
     CBPIR_XTAG_TYPE, CBPIR_XTAG_VALUE,
     cbpir_atomic_ord_from_str, cbpir_pack_atomic_ord,
 }
@@ -487,6 +487,41 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         pb = r0.1
         let fl = h2c_numeric_flags(ctx, targ_cb)
+        let source = ctx.hir.exprs.index_get(hir_i64(ctx.hir.extra_u32.index_get(args_start))).type_id
+        if ctx.hir.pool.is_int(source) && ctx.hir.pool.is_int(targ_hir) {
+            // Bind the operand once. The round trip catches discarded high bits,
+            // but a sign change can preserve every bit while changing the value.
+            let src = h2c_map_ty(ctx, source)
+            let outer = pb.reserve_block(0)
+            let sym = ctx.pool.intern_sym("$narrow_" + hir_fmt_u32(outer))?
+            let binding = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sym, r0.0, src, span)
+            let value = pb.emit_val(CBPIR_OP_VAR, 0, src, sym, 0, 0, span)
+            let converted = pb.emit_val(CBPIR_OP_CAST, fl, targ_cb, value, 0, 0, span)
+            let src_flags = h2c_numeric_flags(ctx, src)
+            let restored = pb.emit_val(CBPIR_OP_CAST, src_flags, src, converted, 0, 0, span)
+            let mut fits = pb.emit_val(CBPIR_OP_EQ, src_flags, ctx.bool_tid, value, restored, 0, span)
+            if src_flags != fl {
+                let signed_ty = if src_flags == 0 { src } else { targ_cb }
+                let signed_val = if src_flags == 0 { value } else { converted }
+                let cid = ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, signed_ty)?
+                let zero = pb.emit_val(CBPIR_OP_CONST, 0, signed_ty, cid, 0, 0, span)
+                let nonnegative = pb.emit_val(CBPIR_OP_GE, 0, ctx.bool_tid, signed_val, zero, 0, span)
+                fits = pb.emit_val(CBPIR_OP_LOG_AND, 0, ctx.bool_tid, fits, nonnegative, 0, span)
+            }
+            let yes = pb.reserve_block(0)
+            let no = pb.reserve_block(0)
+            let some = pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, converted, CBPIR_WRAP_SOME, CBPIR_NONE, span)
+            let none = pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, CBPIR_NONE, CBPIR_WRAP_NONE, CBPIR_NONE, span)
+            pb.patch_block(yes, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: some, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+            pb.patch_block(no, CbpirBlock { insts_start: 0, insts_len: 0, tail_inst: none, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+            let result = pb.emit_val(CBPIR_OP_IF_EXPR, 0, ret_cb_ty, fits, yes, no, span)
+            let start = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(binding)?
+            pb.patch_block(outer, CbpirBlock { insts_start: start, insts_len: 1, tail_inst: result, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
+            let _ = ctx.pool.push_extra(outer)?
+            return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ret_cb_ty, start + 1, 2, 0, span), pb))
+        }
         let cast_v = pb.emit_val(CBPIR_OP_CAST, fl, targ_cb, r0.0, 0, 0, span)
         return Ok((pb.emit_val(CBPIR_OP_WRAP, 0, ret_cb_ty, cast_v, CBPIR_WRAP_SOME, CBPIR_NONE, span), pb))
     }
