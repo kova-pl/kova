@@ -1,10 +1,10 @@
-//! Long-lived compiler daemon (`kova daemon`) and transparent opt-in client mode.
-//! Keeps LLVM/LLD, compiler digest, and runtime ABI warm across invocations and
-//! hosts the `DevSession` registry for future `kova dev` hot reload and LSP sessions.
+//! Coordinator reactor and client entry points. Compiler execution lives in __worker.
 package kova_stage1
 
 import build_cas
 import daemon_protocol
+import daemon_worker
+import daemon_scheduler
 import driver_cli
 import driver_daemon_query
 import driver_stdio
@@ -14,60 +14,19 @@ import host_platform
 import host_uds
 import runtime_abi
 import stage1.storage.bytes.{DomainBytes}
-import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder, JsonCursor}
 import std.mem.{ArenaMgr}
-import std.process.{env_get}
 import std.text.{copy_string, ends_with, starts_with}
 
-extern "C" fn keel_rt_host_setenv(name: String, value: String) -> i32
-extern "C" fn keel_rt_host_unsetenv(name: String) -> i32
-extern "C" fn keel_rt_host_getenv(name: String, found: *mut i64) -> String
 extern "C" fn keel_rt_host_get_pid() -> i64
-extern "C" fn keel_rt_host_chdir(path: String) -> i32
 extern "C" fn keel_rt_host_sleep_ms(ms: i64)
 extern "C" fn keel_rt_host_daemon_install_signals()
 extern "C" fn keel_rt_host_daemon_stop_requested() -> i32
 extern "C" fn keel_rt_host_daemon_set_in_server(active: i32)
 extern "C" fn keel_rt_host_daemon_in_server() -> i32
-extern "C" fn keel_rt_host_stdio_capture_begin(state: *mut i32) -> i32
-extern "C" fn keel_rt_host_stdio_capture_end(state: *mut i32, sizes: *mut i64) -> i32
-extern "C" fn keel_rt_host_set_args(argc: i32, argv: i64)
-extern "C" fn keel_os_cwd() -> String
 extern "C" fn keel_rt_host_euid() -> u32
-
-struct DaemonSavedEnv {
-    name: String,
-    value: Option[String],
-}
-
-fn daemon_env_get(name: String) -> Option[String] {
-    if host_os() != "windows" { return env_get(name) }
-    let mut slot = DomainBytes.try_with_capacity(8) catch { return None }
-    defer slot.drop()
-    let found = unsafe { builtin.ptr_cast[*mut i64](slot.as_mut_ptr()) }
-    let value = unsafe { keel_rt_host_getenv(name, found) }
-    return if unsafe { *found } != 0 { Some(value) } else { None }
-}
-
-fn daemon_env_write(name: String, value: Option[String]) -> bool {
-    return match value {
-        Some(text) => unsafe { keel_rt_host_setenv(name, text) } == 0,
-        None => unsafe { keel_rt_host_unsetenv(name) } == 0,
-    }
-}
-
-fn daemon_env_restore(saved: DomainVec[DaemonSavedEnv]) {
-    let mut i = saved.len()
-    while i > 0 {
-        i -= 1
-        let entry = saved.index_get(i)
-        let _restored = daemon_env_write(entry.name, entry.value)
-    }
-    saved.drop()
-}
 
 pub fn driver_daemon_in_server() -> bool {
     return unsafe { keel_rt_host_daemon_in_server() } != 0
@@ -97,20 +56,6 @@ pub fn driver_daemon_usage() -> String {
         "  KOVA_DAEMON_STRICT=1          Fail instead of falling back locally if daemon is unavailable\n" +
         "  KOVA_QUERY_CHECK=1            Route simple `kova check <file.kova>` onto QueryDb fastpath\n" +
         "  KOVA_STD_SYSROOT=<path>       Pre-hydrate daemon QueryDb from KSYS1 std.sysroot bundle\n"
-}
-
-fn daemon_now_ns() -> u64 {
-    let now = unsafe { keel_monotonic_now_ns() }
-    return if now < 0 { 0 } else { builtin.lossy_to[u64](now) }
-}
-
-fn daemon_now_ms() -> i64 {
-    return (unsafe { keel_monotonic_now_ns() }) / 1000000
-}
-
-fn daemon_deadline_ms(ms: i64) -> u64 {
-    let delta: u64 = if ms <= 0 { 0 } else { builtin.lossy_to[u64](ms) * 1000000 }
-    return daemon_now_ns() + delta
 }
 
 fn daemon_compiler_executable(fallback: String) -> String {
@@ -155,126 +100,6 @@ fn daemon_resolve_socket(explicit_socket: String, compiler_digest: String) -> St
     }
     let uid = i64_text(builtin.to[i64](unsafe { keel_rt_host_euid() }))
     return "/tmp/kova-d-" + uid + "-" + short_digest + ".sock"
-}
-
-fn daemon_env_excluded_for_client(key: String) -> bool {
-    return key == "KOVA_DAEMON" || key == "KOVA_DAEMON_SOCK" ||
-        key == "KOVA_DAEMON_STRICT" || key == "KOVA_DAEMON_IDLE_SECS"
-}
-
-fn daemon_read_c_env_entry(entry: i64) -> Option[DaemonEnvPair] {
-    let mut eq: i64 = -1
-    let mut i: i64 = 0
-    while true {
-        let byte = builtin.to[i64](unsafe { ptr_load[u8](entry, i) })
-        if byte == 0 { break }
-        if byte == 61 && eq < 0 { eq = i }
-        i += 1
-    }
-    if eq <= 0 { return None }
-    let kb = buf_new()
-    let vb = buf_new()
-    defer { unsafe { keel_buf_free(kb); keel_buf_free(vb) } }
-    let mut j: i64 = 0
-    while j < eq {
-        buf_push_byte(kb, builtin.to[i64](unsafe { ptr_load[u8](entry, j) }))
-        j += 1
-    }
-    j = eq + 1
-    while j < i {
-        buf_push_byte(vb, builtin.to[i64](unsafe { ptr_load[u8](entry, j) }))
-        j += 1
-    }
-    return Some(DaemonEnvPair {
-        key: copy_string(buf_as_str(kb)),
-        value: copy_string(buf_as_str(vb)),
-    })
-}
-
-fn daemon_snapshot_environ(exclude_daemon_ctrl: bool) -> DomainVec[DaemonEnvPair] {
-    let out = DomainVec[DaemonEnvPair].new()
-    let envp = unsafe { keel_rt_host_environ() }
-    if envp == 0 { return out }
-    let mut idx: i64 = 0
-    while true {
-        let entry = unsafe { ptr_load[i64](envp, idx) }
-        if entry == 0 { break }
-        idx += 1
-        let Some(pair) = daemon_read_c_env_entry(entry) else { continue }
-        if exclude_daemon_ctrl && daemon_env_excluded_for_client(pair.key) { continue }
-        out.push(pair)
-    }
-    return out
-}
-
-fn daemon_apply_request_env(client_env: DomainVec[DaemonEnvPair], saved: DomainVec[DaemonSavedEnv]) -> Result[void, String] {
-    if client_env.is_empty() { return Ok(void) }
-    let current = daemon_snapshot_environ(false)
-    defer current.drop()
-    let mut client_map = DomainMap[String, String].with_capacity(client_env.len())
-    let mut current_map = DomainMap[String, String].with_capacity(current.len())
-    defer { client_map.drop(); current_map.drop() }
-    for pair in client_env { let _ = client_map.insert(pair.key, pair.value) }
-    for pair in current { let _ = current_map.insert(pair.key, pair.value) }
-    let full_snapshot = client_map.contains("PATH")
-    for cur in current {
-        if client_map.contains(cur.key) { continue }
-        let should_unset = full_snapshot || starts_with(cur.key, "KEEL_") || starts_with(cur.key, "KOVA_")
-        if !should_unset { continue }
-        saved.push(DaemonSavedEnv { name: cur.key, value: Some(cur.value) })
-        if !daemon_env_write(cur.key, None) { return Err("cannot unset environment variable " + cur.key) }
-    }
-    for pair in client_env {
-        let existing = current_map.get(pair.key)
-        if existing == Some(pair.value) { continue }
-        saved.push(DaemonSavedEnv { name: pair.key, value: existing })
-        if !daemon_env_write(pair.key, Some(pair.value)) { return Err("cannot set environment variable " + pair.key) }
-    }
-    return Ok(void)
-}
-
-fn daemon_build_c_argv(args: DomainVec[String], storage: DomainVec[i64]) -> i64 {
-    let table = unsafe { calloc(args.len() + 1, 8) }
-    if table == 0 { return 0 }
-    let mut i: i64 = 0
-    while i < args.len() {
-        unsafe { ptr_store[i64](table, i, hps_c_string(args.index_get(i), storage)) }
-        i += 1
-    }
-    return table
-}
-
-fn daemon_free_c_argv(table: i64, storage: DomainVec[i64]) {
-    if table != 0 { unsafe { free(table) } }
-    for b in storage { unsafe { keel_buf_free(b) } }
-    storage.drop()
-}
-
-fn daemon_read_capture_fd(fd: i32, size: i64) -> String {
-    if fd < 0 || size <= 0 { return "" }
-    let cap = if size > DAEMON_MAX_FRAME_BYTES / 2 { DAEMON_MAX_FRAME_BYTES / 2 } else { size }
-    let mut bytes = DomainBytes.try_with_capacity(cap) catch { return "" }
-    defer bytes.drop()
-    let mut offset: i64 = 0
-    while offset < cap {
-        let dst = unsafe { ptr.from_addr[*mut u8](builtin.addr(bytes.as_mut_ptr()) + builtin.lossy_to[usize](offset)) }
-        let got = unsafe { keel_rt_host_read(fd, dst, cap - offset) }
-        if got <= 0 { break }
-        offset += got
-    }
-    bytes.set_len(offset)
-    if let Ok(text) = bytes.to_str() { return text }
-    let out = buf_new()
-    defer { unsafe { keel_buf_free(out) } }
-    let mut i: i64 = 0
-    while i < offset {
-        let b = builtin.to[i64](bytes.at(i) ?? { 0 })
-        if b == 0 { buf_push_byte(out, 63) }
-        else if b < 128 { buf_push_byte(out, b) }
-        else { buf_push_byte(out, 63) }
-        i += 1
-    }
-    return copy_string(buf_as_str(out))
 }
 
 fn daemon_spawn_detached(compiler_exe: String, sock_path: String, idle_secs: i64) -> i64 {
@@ -392,87 +217,6 @@ fn daemon_unregister_session(sessions: DomainVec[DaemonDevSession], session_id: 
     return false
 }
 
-@allow(W1210, reason: "Each daemon exec request runs inside its own bounded request arena")
-fn daemon_handle_exec(req: DaemonRequest, compiler_exe: String, compiler_digest: String,
-                      orig_argc: i32, orig_c_argv: i64,
-                      exec_fn: fn(DomainVec[String], String) -> i64,
-                      reset_fn: fn() -> void) -> String {
-    if req.compiler_digest != "" && req.compiler_digest != compiler_digest {
-        return daemon_encode_error_response("compiler_digest mismatch")
-    }
-    if req.argv.len() < 2 {
-        return daemon_encode_error_response("empty argv in exec request")
-    }
-    let started_ns = unsafe { keel_monotonic_now_ns() }
-    let prev_cwd = unsafe { keel_os_cwd() }
-    if req.cwd != "" {
-        if unsafe { keel_rt_host_chdir(req.cwd) } != 0 {
-            return daemon_encode_error_response("cannot chdir to " + req.cwd)
-        }
-    }
-    defer {
-        if prev_cwd != "" { let _ = unsafe { keel_rt_host_chdir(prev_cwd) } }
-    }
-    let saved_env = DomainVec[DaemonSavedEnv].new()
-    defer daemon_env_restore(saved_env)
-    daemon_apply_request_env(req.env, saved_env) catch error {
-        return daemon_encode_error_response(error)
-    }
-
-    let exec_argv = DomainVec[String].new()
-    defer exec_argv.drop()
-    exec_argv.push(compiler_exe)
-    let mut arg_i: i64 = 1
-    while arg_i < req.argv.len() {
-        exec_argv.push(req.argv.index_get(arg_i))
-        arg_i += 1
-    }
-    let req_argv_storage = DomainVec[i64].new()
-    let req_c_argv = daemon_build_c_argv(exec_argv, req_argv_storage)
-    defer daemon_free_c_argv(req_c_argv, req_argv_storage)
-    if req_c_argv == 0 {
-        return daemon_encode_error_response("cannot allocate request argv")
-    }
-    unsafe { keel_rt_host_set_args(builtin.lossy_to[i32](exec_argv.len()), req_c_argv) }
-    defer { unsafe { keel_rt_host_set_args(orig_argc, orig_c_argv) } }
-
-    let mut cap_state_buf = DomainBytes.try_with_capacity(16) catch {
-        return daemon_encode_error_response("cannot allocate stdio capture state")
-    }
-    defer cap_state_buf.drop()
-    cap_state_buf.set_len(16)
-    let mut cap_sizes_buf = DomainBytes.try_with_capacity(16) catch {
-        return daemon_encode_error_response("cannot allocate stdio capture sizes")
-    }
-    defer cap_sizes_buf.drop()
-    cap_sizes_buf.set_len(16)
-    let cap_state_ptr = unsafe { builtin.ptr_cast[*mut i32](cap_state_buf.as_mut_ptr()) }
-    let cap_sizes_ptr = unsafe { builtin.ptr_cast[*mut i64](cap_sizes_buf.as_mut_ptr()) }
-    if unsafe { keel_rt_host_stdio_capture_begin(cap_state_ptr) } != 0 {
-        return daemon_encode_error_response("cannot capture stdio")
-    }
-
-    let req_arena = ArenaMgr.unbounded()
-    let exit_code = with (mem: req_arena) {
-        let rc = exec_fn(exec_argv, compiler_exe)
-        reset_fn()
-        rc
-    }
-    req_arena.destroy()
-
-    let _ = unsafe { keel_rt_host_stdio_capture_end(cap_state_ptr, cap_sizes_ptr) }
-    let cap_state_addr = unsafe { builtin.lossy_to[i64](builtin.addr(cap_state_buf.as_mut_ptr())) }
-    let cap_sizes_addr = unsafe { builtin.lossy_to[i64](builtin.addr(cap_sizes_buf.as_mut_ptr())) }
-    let out_fd = unsafe { ptr_load[i32](cap_state_addr, 2) }
-    let err_fd = unsafe { ptr_load[i32](cap_state_addr, 3) }
-    let out_len = unsafe { ptr_load[i64](cap_sizes_addr, 0) }
-    let err_len = unsafe { ptr_load[i64](cap_sizes_addr, 1) }
-    let stdout_text = daemon_read_capture_fd(out_fd, out_len)
-    let stderr_text = daemon_read_capture_fd(err_fd, err_len)
-    let elapsed_us = (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000
-    return daemon_encode_exec_response(exit_code, stdout_text, stderr_text, elapsed_us)
-}
-
 struct DaemonConnOutcome {
     stop_after: bool,
     requests_served: i64,
@@ -483,13 +227,12 @@ struct DaemonConnOutcome {
 fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
                             pid: i64, sock_path: String, compiler_exe: String, compiler_digest: String,
                             start_ms: i64, idle_ttl_ms: i64,
-                            orig_argc: i32, orig_c_argv: i64,
+                            pool: Scheduler,
                             sessions: DomainVec[DaemonDevSession],
                             query_state: DaemonQueryState, workspaces: DomainVec[WorkspaceDb],
-                            mut requests_served: i64, mut next_session_num: i64, mut last_activity_ms: i64,
-                            exec_fn: fn(DomainVec[String], String) -> i64,
-                            reset_fn: fn() -> void) -> DaemonConnOutcome {
-    defer host_uds_close(client_fd)
+                            mut requests_served: i64, mut next_session_num: i64, mut last_activity_ms: i64) -> DaemonConnOutcome {
+    let mut retained = false
+    defer { if !retained { host_uds_close(client_fd) } }
     let read_deadline = daemon_deadline_ms(5000)
     let hello = daemon_receive(client_fd, KD_HELLO, read_deadline) catch { "" }
     if unsafe { kd_peer(client_fd) } == 0 || hello != compiler_digest ||
@@ -518,7 +261,8 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
     if req.op == "status" {
         let uptime = daemon_now_ms() - start_ms
         let qstatus = daemon_query_status(if workspaces.is_empty() { query_state } else { workspaces.index_get(workspaces.len() - 1).state })
-        let resp = daemon_encode_status_response_with_query(pid, sock_path, compiler_digest, uptime, requests_served, idle_ttl_ms, sessions, qstatus)
+        let base = daemon_encode_status_response_with_query(pid, sock_path, compiler_digest, uptime, requests_served, idle_ttl_ms, sessions, qstatus)
+        let resp = scheduler_status(pool, base)
         let _ = daemon_send_frame(client_fd, resp, daemon_deadline_ms(5000))
         return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
     }
@@ -554,12 +298,13 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
         let _ = daemon_send_frame(client_fd, encoded, daemon_deadline_ms(300000))
         return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
     }
-    if req.op == "exec" {
+    if req.op == "exec" || req.op == "dev_build" {
         requests_served += 1
         last_activity_ms = daemon_now_ms()
-        let resp = daemon_handle_exec(req, compiler_exe, compiler_digest, orig_argc, orig_c_argv, exec_fn, reset_fn)
-        last_activity_ms = daemon_now_ms()
-        let _ = daemon_send_frame(client_fd, resp, daemon_deadline_ms(300000))
+        retained = scheduler_enqueue(pool, server_arena, req, raw, client_fd)
+        if !retained {
+            let _ = daemon_send_frame(client_fd, daemon_encode_error_response("invalid or overloaded worker request"), daemon_deadline_ms(500))
+        }
         return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
     }
     let _ = daemon_send_frame(client_fd, daemon_encode_error_response("unknown operation: " + req.op), daemon_deadline_ms(5000))
@@ -567,10 +312,8 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
 }
 
 @allow(W1210, reason: "Daemon server arena holds only long-lived metadata while each request runs in its own arena")
-fn driver_daemon_serve(argv: DomainVec[String], ready_fd: i32, sock_override: String, idle_secs: i64,
-                       compiler: String, err: fn(String) -> bool,
-                       exec_fn: fn(DomainVec[String], String) -> i64,
-                       prewarm_fn: fn() -> void, reset_fn: fn() -> void) -> i64 {
+fn driver_daemon_serve(ready_fd: i32, sock_override: String, idle_secs: i64,
+                       compiler: String, err: fn(String) -> bool) -> i64 {
     let server_arena = ArenaMgr.unbounded()
     defer server_arena.destroy()
     return with (mem: server_arena) {
@@ -595,8 +338,8 @@ fn driver_daemon_serve(argv: DomainVec[String], ready_fd: i32, sock_override: St
         }
         defer { unsafe { keel_rt_host_daemon_set_in_server(0) } }
 
-        // Pre-warm compiler digest and runtime ABI header hash in the persistent HfcScope.
-        prewarm_fn()
+        let pool = scheduler_new()
+        defer scheduler_drop(pool)
 
         // Hold persistent QueryDb pre-hydrated with std.sysroot (if available) and bounded LRU.
         let query_state = daemon_query_state_new(compiler_exe)
@@ -606,11 +349,6 @@ fn driver_daemon_serve(argv: DomainVec[String], ready_fd: i32, sock_override: St
             for ws in workspaces { workspace_drop(ws) }
             workspaces.drop()
         }
-
-        let orig_argv_storage = DomainVec[i64].new()
-        let orig_c_argv = daemon_build_c_argv(argv, orig_argv_storage)
-        defer daemon_free_c_argv(orig_c_argv, orig_argv_storage)
-        let orig_argc = builtin.lossy_to[i32](argv.len())
 
         let pid = unsafe { keel_rt_host_get_pid() }
         let start_ms = daemon_now_ms()
@@ -629,20 +367,32 @@ fn driver_daemon_serve(argv: DomainVec[String], ready_fd: i32, sock_override: St
         while running {
             if unsafe { keel_rt_host_daemon_stop_requested() } != 0 { break }
             let now_ms = daemon_now_ms()
+            if !pool.jobs.is_empty() { last_activity_ms = now_ms }
             if idle_ttl_ms > 0 && sessions.is_empty() && now_ms - last_activity_ms >= idle_ttl_ms {
                 break
             }
-            if sessions.len() == 0 && host_daemon_rss_exceeded() {
+            if pool.jobs.is_empty() && sessions.len() == 0 && host_daemon_rss_exceeded() {
                 break
             }
-            let client_fd = host_uds_accept(listen_fd, 200)
+            let tick = ArenaMgr.unbounded()
+            let incoming = with (mem: tick) {
+                scheduler_dispatch(pool, compiler_exe)
+                let listener = unsafe { kd_add(listen_fd) }
+                scheduler_interest(pool)
+                let count = unsafe { kd_poll(200) }
+                if count > 0 { scheduler_service(pool) }
+                count > 0 && unsafe { kd_ready(listener) } != 0
+            }
+            tick.destroy()
+            if !incoming { continue }
+            let client_fd = host_uds_accept(listen_fd, 0)
             if client_fd == -2 { continue }
             if client_fd < 0 { break }
             let conn_arena = ArenaMgr.unbounded()
             let outcome = with (mem: conn_arena) {
                 daemon_handle_connection(client_fd, server_arena, pid, sock_path, compiler_exe, compiler_digest,
-                    start_ms, idle_ttl_ms, orig_argc, orig_c_argv, sessions, query_state, workspaces,
-                    requests_served, next_session_num, last_activity_ms, exec_fn, reset_fn)
+                    start_ms, idle_ttl_ms, pool, sessions, query_state, workspaces,
+                    requests_served, next_session_num, last_activity_ms)
             }
             conn_arena.destroy()
             requests_served = outcome.requests_served
@@ -683,6 +433,10 @@ pub fn driver_daemon_cli(argv: DomainVec[String], compiler: String,
                          out: fn(String) -> bool, err: fn(String) -> bool,
                          exec_fn: fn(DomainVec[String], String) -> i64,
                          prewarm_fn: fn() -> void, reset_fn: fn() -> void) -> i64 {
+    if argv.len() == 2 && argv.index_get(1) == "__worker" {
+        let exe = daemon_compiler_executable(compiler)
+        return daemon_worker_main(argv, exe, daemon_compiler_digest(exe), exec_fn, prewarm_fn, reset_fn)
+    }
     if argv.len() < 3 {
         return driver_write(driver_daemon_usage(), err, DRIVER_USAGE)
     }
@@ -757,7 +511,7 @@ pub fn driver_daemon_cli(argv: DomainVec[String], compiler: String,
     }
 
     if sub == "serve" {
-        return driver_daemon_serve(argv, ready_fd, sock_override, idle_secs, compiler, err, exec_fn, prewarm_fn, reset_fn)
+        return driver_daemon_serve(ready_fd, sock_override, idle_secs, compiler, err)
     }
 
     let compiler_exe = daemon_compiler_executable(compiler)
@@ -932,27 +686,56 @@ pub fn driver_daemon_try_exec(argv: DomainVec[String], compiler: String,
         }
         return None
     }
-    let raw_resp = daemon_recv_frame(fd, io_deadline) catch error {
-        if strict {
-            return Some(driver_write("kova: daemon response failed: " + error + "\n", err, DRIVER_FAILURE))
-        }
-        return None
+    // Once submitted, never replay a command after a worker or transport failure.
+    unsafe { keel_rt_host_daemon_install_signals() }
+    let resp = daemon_exec_stream(fd, false) catch error {
+        return Some(driver_write("kova: daemon response failed: " + error + "\n", err, DRIVER_FAILURE))
     }
-    let resp = daemon_decode_exec_response(raw_resp) catch error {
-        if strict {
-            return Some(driver_write("kova: invalid daemon response: " + error + "\n", err, DRIVER_FAILURE))
-        }
-        return None
-    }
-    if !resp.ok {
-        if strict {
-            return Some(driver_write("kova: daemon error: " + resp.error + "\n", err, DRIVER_FAILURE))
-        }
-        return None
-    }
-    if resp.stdout != "" && !out(resp.stdout) { return Some(DRIVER_USAGE) }
-    if resp.stderr != "" && !err(resp.stderr) { return Some(DRIVER_USAGE) }
+    if !resp.ok { return Some(driver_write("kova: daemon error: " + resp.error + "\n", err, DRIVER_FAILURE)) }
     return Some(resp.exit_code)
+}
+
+fn daemon_exec_stream(fd: i32, capture: bool) -> Result[DaemonExecResponse, String] {
+    let stdout = DomainBytes.try_with_capacity(0) catch { return Err("out of memory") }
+    defer stdout.drop()
+    let stderr = DomainBytes.try_with_capacity(0) catch { return Err("out of memory") }
+    defer stderr.drop()
+    let mut chunk = DomainBytes.try_with_capacity(32768) catch { return Err("out of memory") }
+    defer chunk.drop()
+    while true {
+        if !capture && unsafe { keel_rt_host_daemon_stop_requested() } != 0 {
+            let _ = daemon_send(fd, KD_CANCEL, "", daemon_deadline_ms(100))
+            return Ok(DaemonExecResponse { ok: true, exit_code: 130, stdout: "", stderr: "", error: "", elapsed_us: 0 })
+        }
+        let _ = unsafe { kd_add(fd) }
+        if unsafe { kd_poll(1000) } <= 0 { continue }
+        let deadline = daemon_deadline_ms(5000)
+        let (kind, n) = daemon_header(fd, deadline)?
+        if kind == KD_RESPONSE_END {
+            let raw = daemon_payload(fd, n, deadline)?
+            let mut resp = daemon_decode_exec_response(raw)?
+            if capture {
+                resp.stdout = stdout.to_str() catch { "" }
+                resp.stderr = stderr.to_str() catch { "" }
+            }
+            return Ok(resp)
+        }
+        if (kind != KD_STDOUT_CHUNK && kind != KD_STDERR_CHUNK) || n > 32768 {
+            return Err("invalid stream chunk")
+        }
+        chunk.set_len(n)
+        if !host_uds_transfer(fd, chunk, 0, n, false, deadline) { return Err("truncated stream") }
+        if capture {
+            let dest = if kind == KD_STDOUT_CHUNK { stdout } else { stderr }
+            if dest.len() < DAEMON_MAX_FRAME_BYTES {
+                dest.append_bytes(chunk) catch { return Err("cannot buffer compiler output") }
+            }
+        } else {
+            let channel: i32 = if kind == KD_STDOUT_CHUNK { 1 } else { 2 }
+            if unsafe { kd_output(channel, chunk.as_mut_ptr(), n) } == 0 { return Err("output failed") }
+        }
+    }
+    return Err("daemon disconnected")
 }
 
 pub fn driver_daemon_now_ms() -> i64 {
@@ -1009,8 +792,11 @@ pub fn driver_daemon_exec_capture(compiler: String, sock_path: String,
     let env = daemon_snapshot_environ(true)
     defer env.drop()
     let req = daemon_encode_exec_request(compiler_digest, cwd, req_argv, env)
-    let raw = daemon_rpc(sock_path, req, 500, 300000) catch { return None }
-    let resp = daemon_decode_exec_response(raw) catch { return None }
+    let fd = daemon_connect(sock_path, compiler_digest, 2000)
+    if fd < 0 { return None }
+    defer host_uds_close(fd)
+    if !daemon_send(fd, KD_REQUEST, req, daemon_deadline_ms(2000)) { return None }
+    let resp = daemon_exec_stream(fd, true) catch { return None }
     if !resp.ok { return None }
     return Some(resp)
 }

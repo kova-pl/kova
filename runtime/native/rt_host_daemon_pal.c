@@ -59,6 +59,19 @@ void *kd_bridge_symbol(const char *name) {
 #include <libproc.h>
 #endif
 
+int64_t kd_chunk(int fd, void *buf, int64_t size) {
+    return recv(fd, buf, (size_t)size, MSG_DONTWAIT);
+}
+int kd_output(int fd, const char *buf, int64_t size) {
+    while (size > 0) {
+        ssize_t n = write(fd, buf, (size_t)size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return 0;
+        size -= n;
+        buf += n;
+    }
+    return 1;
+}
 int kd_lock(const char *path, int blocking) {
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
@@ -194,6 +207,8 @@ cleanup:
     return pid;
 }
 #else
+int64_t kd_chunk(int fd, void *buf, int64_t size) { return -1; }
+int kd_output(int fd, const char *buf, int64_t size) { return 0; }
 int kd_lock(const char *p, int b) { return -1; }
 int kd_peer(int fd) { return 0; }
 int kd_add(int fd) { return -1; }
