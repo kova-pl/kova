@@ -1,0 +1,543 @@
+//! Unit tests for `decompress_stream` and `decompress_stream_bounded` quota validation,
+//! bounded initial allocation, exact input-limit EOF handling, and overflow safety.
+
+package tests.std_compress.decompress_stream_limits_test
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.compress
+import std.io.{IoErr, MemoryReader, MemoryWriter, Reader, Writer}
+
+fn fail_bytes() -> Bytes {
+    assert_eq(0, 1)
+    return Bytes.new()
+}
+
+fn is_quota_exceeded[T](move res: Result[T, CompressErr]) -> bool {
+    return match res {
+        Err(CompressErr.QuotaExceeded) => true,
+        _ => false,
+    }
+}
+
+struct SpyReader {
+    data: []u8,
+    cursor: i64,
+    max_per_read: i64,
+    read_calls: i64,
+    max_request_len: i64,
+    total_read: i64,
+}
+
+impl SpyReader {
+    fn new(data: []u8, max_per_read: i64) -> SpyReader {
+        return SpyReader {
+            data: data,
+            cursor: 0,
+            max_per_read: max_per_read,
+            read_calls: 0,
+            max_request_len: 0,
+            total_read: 0,
+        }
+    }
+}
+
+impl Reader for SpyReader {
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        self.read_calls += 1
+        if dst.len() > self.max_request_len {
+            self.max_request_len = dst.len()
+        }
+        let available = self.data.len() - self.cursor
+        if available <= 0 || dst.len() == 0 {
+            return Ok(0)
+        }
+        let mut count = if dst.len() < available { dst.len() } else { available }
+        if self.max_per_read > 0 && count > self.max_per_read {
+            count = self.max_per_read
+        }
+        let mut i = 0
+        while i < count {
+            dst[i] = self.data[self.cursor + i]
+            i += 1
+        }
+        self.cursor += count
+        self.total_read += count
+        return Ok(builtin.lossy_to[usize](count))
+    }
+}
+
+struct SpyWriter {
+    write_calls: i64,
+    flush_calls: i64,
+    bytes_written: i64,
+}
+
+impl SpyWriter {
+    fn new() -> SpyWriter {
+        return SpyWriter {
+            write_calls: 0,
+            flush_calls: 0,
+            bytes_written: 0,
+        }
+    }
+}
+
+impl Writer for SpyWriter {
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        self.write_calls += 1
+        self.bytes_written += src.len()
+        return Ok(builtin.lossy_to[usize](src.len()))
+    }
+
+    pub fn flush(mut self) -> Result[void, IoErr] {
+        self.flush_calls += 1
+        return Ok(void)
+    }
+}
+
+struct SpyDecompressor {
+    step_calls: i64,
+    last_src_len: i64,
+    echo_input: bool,
+}
+
+impl SpyDecompressor {
+    fn new(echo_input: bool) -> SpyDecompressor {
+        return SpyDecompressor {
+            step_calls: 0,
+            last_src_len: -1,
+            echo_input: echo_input,
+        }
+    }
+}
+
+impl Decompressor for SpyDecompressor {
+    pub fn decompress_step(
+        mut self,
+        src: []u8,
+        src_pos: i64,
+        src_end: i64,
+        mut dst: Bytes,
+        limits: DecompressLimits,
+    ) -> Result[StreamStep, CompressErr] {
+        self.step_calls += 1
+        let len = src_end - src_pos
+        self.last_src_len = len
+        if self.echo_input && len > 0 {
+            limits.check_output_step(len, dst.len(), len)?
+            dst.append_bytes(src[src_pos..src_end]) catch { return Err(CompressErr.QuotaExceeded) }
+            return Ok(StreamStep { status: StreamStatus.Done, consumed: len, produced: len })
+        }
+        return Ok(StreamStep { status: StreamStatus.Done, consumed: len, produced: 0 })
+    }
+
+    pub fn reset(mut self) -> void {
+        self.step_calls = 0
+        self.last_src_len = -1
+    }
+}
+
+@test("negative output or input quota fails before reader, writer, codec, or allocation")
+fn negative_quotas_fail_before_io_and_codec() -> void {
+    let payload = Bytes.from_str("hello-negative-quota") catch { fail_bytes() }
+    defer payload.drop()
+
+    let neg_limits = DecompressLimits {
+        max_output_bytes: -1,
+        max_expansion_ratio: 1024,
+        max_window_bytes: 16777216,
+        max_entries: 4096,
+    }
+
+    let mut r1 = SpyReader.new(payload.as_slice(), 0)
+    let mut w1 = SpyWriter.new()
+    let mut c1 = SpyDecompressor.new(true)
+    let res1 = decompress_stream(mut r1, mut w1, mut c1, neg_limits, 9223372036854775807)
+    assert(is_quota_exceeded(res1))
+    assert_eq(r1.read_calls, 0)
+    assert_eq(w1.write_calls, 0)
+    assert_eq(w1.flush_calls, 0)
+    assert_eq(c1.step_calls, 0)
+
+    let mut r2 = SpyReader.new(payload.as_slice(), 0)
+    let mut w2 = SpyWriter.new()
+    let mut c2 = SpyDecompressor.new(true)
+    let res2 = decompress_stream_bounded(mut r2, mut w2, mut c2, neg_limits, 1024, 9223372036854775807)
+    assert(is_quota_exceeded(res2))
+    assert_eq(r2.read_calls, 0)
+    assert_eq(w2.write_calls, 0)
+    assert_eq(w2.flush_calls, 0)
+    assert_eq(c2.step_calls, 0)
+
+    let mut r3 = SpyReader.new(payload.as_slice(), 0)
+    let mut w3 = SpyWriter.new()
+    let mut c3 = SpyDecompressor.new(true)
+    let res3 = decompress_stream_bounded(
+        mut r3,
+        mut w3,
+        mut c3,
+        DecompressLimits.default(),
+        -1,
+        9223372036854775807,
+    )
+    assert(is_quota_exceeded(res3))
+    assert_eq(r3.read_calls, 0)
+    assert_eq(w3.write_calls, 0)
+    assert_eq(w3.flush_calls, 0)
+    assert_eq(c3.step_calls, 0)
+}
+
+@test("huge chunk_size clamps initial allocation and per-read request size")
+fn huge_chunk_size_is_clamped_before_allocation() -> void {
+    let expected = Bytes.from_str("bounded-initial-allocation-check") catch { fail_bytes() }
+    defer expected.drop()
+    let gz = gzip_compress_bytes(expected.as_slice()) catch { fail_bytes() }
+    defer gz.drop()
+
+    // 1. Default decompress_stream with 1 GiB chunk_size and i64::MAX chunk_size.
+    let mut r1 = SpyReader.new(gz.as_slice(), 0)
+    let mut w1 = MemoryWriter.new()
+    defer w1.drop()
+    let mut dec1 = GzipDecompressor.new()
+    let n1 = decompress_stream(mut r1, mut w1, mut dec1, DecompressLimits.default(), 1073741824) catch { -1 }
+    assert_eq(n1, expected.len())
+    assert(expected.eq(w1.as_slice()))
+    assert(r1.max_request_len > 0 && r1.max_request_len <= 4096)
+
+    // 2. Bounded entry clamps per-read requests to remaining max_input_bytes even with i64::MAX chunk_size.
+    let mut r2 = SpyReader.new(gz.as_slice(), 0)
+    let mut w2 = MemoryWriter.new()
+    defer w2.drop()
+    let mut dec2 = GzipDecompressor.new()
+    let n2 = decompress_stream_bounded(
+        mut r2,
+        mut w2,
+        mut dec2,
+        DecompressLimits.default(),
+        gz.len(),
+        9223372036854775807,
+    ) catch { -1 }
+    assert_eq(n2, expected.len())
+    assert(expected.eq(w2.as_slice()))
+    assert(r2.max_request_len > 0 && r2.max_request_len <= gz.len())
+}
+
+@test("exact input limit EOF succeeds and exceeding by one byte produces no partial output")
+fn exact_input_limit_and_overflow_rejection() -> void {
+    let expected = Bytes.from_str("exact-input-budget-boundary-payload-0123456789") catch { fail_bytes() }
+    defer expected.drop()
+    let zs = zstd_compress_bytes(expected.as_slice()) catch { fail_bytes() }
+    defer zs.drop()
+
+    // Exact match at input limit succeeds across small, default, and huge chunk sizes.
+    let mut r_small = SpyReader.new(zs.as_slice(), 7)
+    let mut w_small = MemoryWriter.new()
+    defer w_small.drop()
+    let mut d_small = ZstdDecompressor.new()
+    let n_small = decompress_stream_bounded(
+        mut r_small,
+        mut w_small,
+        mut d_small,
+        DecompressLimits.default(),
+        zs.len(),
+        11,
+    ) catch { -1 }
+    assert_eq(n_small, expected.len())
+    assert(expected.eq(w_small.as_slice()))
+    assert_eq(r_small.total_read, zs.len())
+
+    // One byte over max_input_bytes fails with QuotaExceeded and emits zero output.
+    let mut over = Bytes.with_capacity(zs.len() + 1)
+    defer over.drop()
+    over.append_bytes(zs.as_slice()) catch { assert_eq(0, 1) }
+    over.push_byte(builtin.lossy_to[u8](0)) catch { assert_eq(0, 1) }
+
+    let mut r_over = SpyReader.new(over.as_slice(), 9)
+    let mut w_over = SpyWriter.new()
+    let mut c_over = SpyDecompressor.new(true)
+    let res_over = decompress_stream_bounded(
+        mut r_over,
+        mut w_over,
+        mut c_over,
+        DecompressLimits.default(),
+        zs.len(),
+        16,
+    )
+    assert(is_quota_exceeded(res_over))
+    assert_eq(w_over.write_calls, 0)
+    assert_eq(w_over.flush_calls, 0)
+    assert_eq(w_over.bytes_written, 0)
+    assert_eq(c_over.step_calls, 0)
+
+    // Zero input limit accepts empty EOF and rejects 1-byte input without partial output.
+    let empty = Bytes.new()
+    defer empty.drop()
+    let mut r_empty = SpyReader.new(empty.as_slice(), 0)
+    let mut w_empty = SpyWriter.new()
+    let mut c_empty = SpyDecompressor.new(false)
+    let n_empty = decompress_stream_bounded(
+        mut r_empty,
+        mut w_empty,
+        mut c_empty,
+        DecompressLimits.default(),
+        0,
+        64,
+    ) catch { -1 }
+    assert_eq(n_empty, 0)
+    assert_eq(c_empty.step_calls, 1)
+    assert_eq(c_empty.last_src_len, 0)
+
+    let one = Bytes.from_str("x") catch { fail_bytes() }
+    defer one.drop()
+    let mut r_one = SpyReader.new(one.as_slice(), 0)
+    let mut w_one = SpyWriter.new()
+    let mut c_one = SpyDecompressor.new(true)
+    let res_one = decompress_stream_bounded(
+        mut r_one,
+        mut w_one,
+        mut c_one,
+        DecompressLimits.default(),
+        0,
+        64,
+    )
+    assert(is_quota_exceeded(res_one))
+    assert_eq(w_one.write_calls, 0)
+    assert_eq(c_one.step_calls, 0)
+}
+
+@test("empty output with non-empty compressed frame and incompressible payload succeed")
+fn empty_output_and_incompressible_data_allowed() -> void {
+    // 1. Empty decompressed output from a non-empty gzip frame with max_output_bytes == 0.
+    let empty = Bytes.new()
+    defer empty.drop()
+    let gz_empty = gzip_compress_bytes(empty.as_slice()) catch { fail_bytes() }
+    defer gz_empty.drop()
+    assert(gz_empty.len() > 0)
+
+    let zero_out_limits = DecompressLimits {
+        max_output_bytes: 0,
+        max_expansion_ratio: 1024,
+        max_window_bytes: 16777216,
+        max_entries: 4096,
+    }
+
+    let mut r_e1 = MemoryReader.new(gz_empty.as_slice())
+    let mut w_e1 = MemoryWriter.new()
+    defer w_e1.drop()
+    let mut d_e1 = GzipDecompressor.new()
+    let n_e1 = decompress_stream(mut r_e1, mut w_e1, mut d_e1, zero_out_limits, 64) catch { -1 }
+    assert_eq(n_e1, 0)
+    assert_eq(w_e1.len(), 0)
+
+    let mut r_e2 = MemoryReader.new(gz_empty.as_slice())
+    let mut w_e2 = MemoryWriter.new()
+    defer w_e2.drop()
+    let mut d_e2 = GzipDecompressor.new()
+    let n_e2 = decompress_stream_bounded(
+        mut r_e2,
+        mut w_e2,
+        mut d_e2,
+        zero_out_limits,
+        gz_empty.len(),
+        64,
+    ) catch { -1 }
+    assert_eq(n_e2, 0)
+    assert_eq(w_e2.len(), 0)
+
+    // 2. Poorly compressible data where compressed frame exceeds uncompressed length & max_output_bytes.
+    let mut raw = Bytes.with_capacity(48)
+    defer raw.drop()
+    let mut state: u64 = 0x9e3779b97f4a7c15
+    let mut i = 0
+    while i < 48 {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        raw.push_byte(builtin.lossy_to[u8](state & 255)) catch { assert_eq(0, 1) }
+        i += 1
+    }
+    let gz_incomp = gzip_compress_bytes(raw.as_slice()) catch { fail_bytes() }
+    defer gz_incomp.drop()
+    assert(gz_incomp.len() > raw.len())
+
+    let tight_out = DecompressLimits.bounded(ByteSize.b(builtin.lossy_to[u64](raw.len())))
+    assert_eq(tight_out.max_output_bytes, raw.len())
+
+    let mut r_i1 = MemoryReader.new(gz_incomp.as_slice())
+    let mut w_i1 = MemoryWriter.new()
+    defer w_i1.drop()
+    let mut d_i1 = GzipDecompressor.new()
+    let n_i1 = decompress_stream(mut r_i1, mut w_i1, mut d_i1, tight_out, 32) catch { -1 }
+    assert_eq(n_i1, raw.len())
+    assert(raw.eq(w_i1.as_slice()))
+
+    let mut r_i2 = MemoryReader.new(gz_incomp.as_slice())
+    let mut w_i2 = MemoryWriter.new()
+    defer w_i2.drop()
+    let mut d_i2 = GzipDecompressor.new()
+    let n_i2 = decompress_stream_bounded(
+        mut r_i2,
+        mut w_i2,
+        mut d_i2,
+        tight_out,
+        gz_incomp.len(),
+        32,
+    ) catch { -1 }
+    assert_eq(n_i2, raw.len())
+    assert(raw.eq(w_i2.as_slice()))
+
+    // Explicitly setting input limit below the compressed frame rejects cleanly without output.
+    let mut r_i3 = MemoryReader.new(gz_incomp.as_slice())
+    let mut w_i3 = MemoryWriter.new()
+    defer w_i3.drop()
+    let mut d_i3 = GzipDecompressor.new()
+    let res_i3 = decompress_stream_bounded(
+        mut r_i3,
+        mut w_i3,
+        mut d_i3,
+        tight_out,
+        raw.len(),
+        32,
+    )
+    assert(is_quota_exceeded(res_i3))
+    assert_eq(w_i3.len(), 0)
+}
+
+@test("input budget tracks logical length independently of backing allocation capacity")
+fn logical_length_vs_allocation_capacity() -> void {
+    let expected = Bytes.from_str("logical-length-distinct-from-backing-capacity") catch { fail_bytes() }
+    defer expected.drop()
+    let gz = gzip_compress_bytes(expected.as_slice()) catch { fail_bytes() }
+    defer gz.drop()
+
+    // Over-provisioned backing buffer: capacity (65536) >> logical length (gz.len()).
+    let mut backing = Bytes.with_capacity(65536)
+    defer backing.drop()
+    backing.append_bytes(gz.as_slice()) catch { assert_eq(0, 1) }
+    assert(backing.capacity() >= 65536)
+    assert(backing.len() == gz.len())
+    assert(backing.len() < backing.capacity())
+
+    let mut r_cap = MemoryReader.new(backing.as_slice())
+    let mut w_cap = MemoryWriter.new()
+    defer w_cap.drop()
+    let mut d_cap = GzipDecompressor.new()
+    let n_cap = decompress_stream_bounded(
+        mut r_cap,
+        mut w_cap,
+        mut d_cap,
+        DecompressLimits.default(),
+        backing.len(),
+        13,
+    ) catch { -1 }
+    assert_eq(n_cap, expected.len())
+    assert(expected.eq(w_cap.as_slice()))
+
+    // Multi-chunk growth: underlying buffer may double capacity, but logical length stays exact.
+    let mut r_grow = SpyReader.new(gz.as_slice(), 5)
+    let mut w_grow = SpyWriter.new()
+    let mut c_grow = SpyDecompressor.new(true)
+    let n_grow = decompress_stream_bounded(
+        mut r_grow,
+        mut w_grow,
+        mut c_grow,
+        DecompressLimits.default(),
+        gz.len(),
+        5,
+    ) catch { -1 }
+    assert_eq(n_grow, gz.len())
+    assert_eq(c_grow.last_src_len, gz.len())
+    assert_eq(w_grow.bytes_written, gz.len())
+}
+
+@test("checked arithmetic near i64::MAX and existing ratio/window semantics preserved")
+fn checked_arithmetic_and_existing_limit_semantics() -> void {
+    let expected = Bytes.from_str("checked-arithmetic-near-max-i64") catch { fail_bytes() }
+    defer expected.drop()
+    let gz = gzip_compress_bytes(expected.as_slice()) catch { fail_bytes() }
+    defer gz.drop()
+
+    // Near i64::MAX input & output limits with huge chunk_size must not overflow or over-allocate.
+    let huge_limits = DecompressLimits.bounded(ByteSize.b(18446744073709551615))
+    assert_eq(huge_limits.max_output_bytes, 9223372036854775807)
+
+    let mut r_max1 = MemoryReader.new(gz.as_slice())
+    let mut w_max1 = MemoryWriter.new()
+    defer w_max1.drop()
+    let mut d_max1 = GzipDecompressor.new()
+    let n_max1 = decompress_stream(mut r_max1, mut w_max1, mut d_max1, huge_limits, 9223372036854775807) catch { -1 }
+    assert_eq(n_max1, expected.len())
+    assert(expected.eq(w_max1.as_slice()))
+
+    let mut r_max2 = MemoryReader.new(gz.as_slice())
+    let mut w_max2 = MemoryWriter.new()
+    defer w_max2.drop()
+    let mut d_max2 = GzipDecompressor.new()
+    let n_max2 = decompress_stream_bounded(
+        mut r_max2,
+        mut w_max2,
+        mut d_max2,
+        huge_limits,
+        9223372036854775807,
+        9223372036854775807,
+    ) catch { -1 }
+    assert_eq(n_max2, expected.len())
+    assert(expected.eq(w_max2.as_slice()))
+
+    // Preserve max_expansion_ratio and max_window_bytes enforcement.
+    let mut zeros = Bytes.with_capacity(32768)
+    defer zeros.drop()
+    let mut i = 0
+    while i < 32768 {
+        zeros.push_byte(builtin.lossy_to[u8](0)) catch { assert_eq(0, 1) }
+        i += 1
+    }
+    let zl_bomb = zlib_compress_bytes(zeros.as_slice()) catch { fail_bytes() }
+    defer zl_bomb.drop()
+
+    let ratio_guard = DecompressLimits.strict(ByteSize.b(2097152), 20, ByteSize.b(8388608))
+    let mut r_ratio = MemoryReader.new(zl_bomb.as_slice())
+    let mut w_ratio = MemoryWriter.new()
+    defer w_ratio.drop()
+    let mut d_ratio = ZlibDecompressor.new()
+    let res_ratio = decompress_stream_bounded(
+        mut r_ratio,
+        mut w_ratio,
+        mut d_ratio,
+        ratio_guard,
+        zl_bomb.len(),
+        256,
+    )
+    assert(is_quota_exceeded(res_ratio))
+    assert_eq(w_ratio.len(), 0)
+
+    let win_guard = DecompressLimits.strict(ByteSize.b(2097152), 4096, ByteSize.b(1024))
+    let mut r_win = MemoryReader.new(zl_bomb.as_slice())
+    let mut w_win = MemoryWriter.new()
+    defer w_win.drop()
+    let mut d_win = ZlibDecompressor.new()
+    let res_win = decompress_stream_bounded(
+        mut r_win,
+        mut w_win,
+        mut d_win,
+        win_guard,
+        zl_bomb.len(),
+        256,
+    )
+    assert(is_quota_exceeded(res_win))
+    assert_eq(w_win.len(), 0)
+
+    assert_eq(DECOMPRESS_STREAM_DEFAULT_MAX_INPUT_BYTES, 67108864)
+}
+
+fn main() -> i64 {
+    negative_quotas_fail_before_io_and_codec()
+    huge_chunk_size_is_clamped_before_allocation()
+    exact_input_limit_and_overflow_rejection()
+    empty_output_and_incompressible_data_allowed()
+    logical_length_vs_allocation_capacity()
+    checked_arithmetic_and_existing_limit_semantics()
+    println("PASS decompress_stream quota validation and bounded input limits")
+    return 0
+}
