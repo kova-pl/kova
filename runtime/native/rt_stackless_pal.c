@@ -512,8 +512,24 @@ keel_carrier_waker_t kova_sl_ctx_waker(keel_task_ctx_t* ctx) {
     return (keel_carrier_waker_t){NULL, NULL};
 }
 
+void kova_sl_wait_drain(sl_task_view_t* view) {
+    if (!view || !view->platform) return;
+    /* The channel waiter is already unregistered. A claimed wake can still
+     * hold the task and take the scheduler gate until delivery finishes. */
+    while (atomic_load_explicit(&view->platform->wake_target.claimed, memory_order_acquire) != 0)
+        keel_wait_spin_yield();
+}
+
+void kova_sl_ctx_wait_drain(keel_task_ctx_t* ctx) {
+    /* Only scheduled tasks use sl_wait_target_t.claimed; sync block_on contexts
+     * have sched_task_view == NULL and keep their refcounted sync_wait path. */
+    if (!ctx || !ctx->sched_task_view) return;
+    kova_sl_wait_drain((sl_task_view_t*)ctx->sched_task_view);
+}
+
 void kova_sl_ctx_wait_reset(keel_task_ctx_t* ctx) {
     if (!ctx) return;
+    kova_sl_ctx_wait_drain(ctx);
     keel_wait_op_reset(&ctx->wait_op);
     ctx->wait_op.waker = kova_sl_ctx_waker(ctx);
     ctx->wait_node = (keel_carrier_wait_node_t){0};
@@ -521,13 +537,6 @@ void kova_sl_ctx_wait_reset(keel_task_ctx_t* ctx) {
 
 void kova_sl_wait_reset(sl_task_view_t* view) {
     kova_sl_ctx_wait_reset(&view->platform->ctx);
-}
-
-void kova_sl_wait_drain(sl_task_view_t* view) {
-    /* The channel waiter is already unregistered. A claimed wake can still
-     * hold the task and take the scheduler gate until delivery finishes. */
-    while (atomic_load_explicit(&view->platform->wake_target.claimed, memory_order_acquire) != 0)
-        keel_wait_spin_yield();
 }
 
 _Static_assert(sizeof(keel_heartbeat_snapshot_t) == 40, "Kova heartbeat storage");

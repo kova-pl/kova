@@ -1333,6 +1333,207 @@ static void test_scheduler_destroy_waits_for_claimed_channel_wake(void) {
 }
 
 typedef struct {
+    keel_mpmc_chan_t* channel1;
+    keel_mpmc_chan_t* channel2;
+    int64_t r1_timeout_ns;
+    int64_t r2_timeout_ns;
+    int64_t recv1;
+    int64_t recv2;
+    int32_t status1;
+    int32_t status2;
+    keel_atomic_i64_t start_close;
+    keel_atomic_i64_t entering_round2;
+    keel_atomic_i64_t round2_armed;
+    keel_atomic_i64_t completed;
+    keel_atomic_i64_t destroyed;
+} consecutive_await_arg_t;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    consecutive_await_arg_t* arg;
+} consecutive_await_frame_t;
+
+static void* close_consecutive_await_channel(void* raw) {
+    consecutive_await_arg_t* arg = raw;
+    while (!keel_atomic_i64_load(&arg->start_close, KEEL_MEM_ACQUIRE)) sched_yield();
+    keel_mpmc_chan_close(arg->channel1);
+    return NULL;
+}
+
+static int32_t consecutive_await_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    consecutive_await_frame_t* f = (consecutive_await_frame_t*)h;
+    consecutive_await_arg_t* arg = f->arg;
+    if (h->state == 0) {
+        h->state = 1;
+        const int64_t r1_deadline = (int64_t)keel_monotonic_now_ns() + arg->r1_timeout_ns;
+        if (keel_sl_mpmc_chan_recv_wait_init(ctx, arg->channel1, &arg->recv1, NULL,
+                                             r1_deadline, &arg->status1) != NULL) {
+            return KEEL_POLL_TAILCALL;
+        }
+    }
+    if (h->state == 1) {
+        h->state = 2;
+        keel_atomic_i64_store(&arg->entering_round2, 1, KEEL_MEM_RELEASE);
+        const int64_t r2_deadline = (int64_t)keel_monotonic_now_ns() + arg->r2_timeout_ns;
+        keel_coro_frame_hdr_t* child = keel_sl_mpmc_chan_recv_wait_init(
+            ctx, arg->channel2, &arg->recv2, NULL, r2_deadline, &arg->status2);
+        keel_atomic_i64_store(&arg->round2_armed, 1, KEEL_MEM_RELEASE);
+        if (child != NULL) {
+            return KEEL_POLL_TAILCALL;
+        }
+    }
+    keel_atomic_i64_store(&arg->completed, 1, KEEL_MEM_RELEASE);
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t consecutive_await_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    consecutive_await_frame_t* f = (consecutive_await_frame_t*)h;
+    keel_atomic_i64_fetch_add(&f->arg->destroyed, 1, KEEL_MEM_RELEASE);
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* consecutive_await_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    consecutive_await_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    require(f != NULL, "consecutive await frame allocation failed");
+    memset(f, 0, sizeof(*f));
+    f->arg = (consecutive_await_arg_t*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, consecutive_await_resume, consecutive_await_destroy,
+                         "consecutive_await", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_consecutive_await_drains_claimed_wake(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    for (int iter = 0; iter < 4; ++iter) {
+        channel_wake_race barrier = {0};
+        keel_mpmc_chan_t* ch1 = keel_mpmc_chan_create(0);
+        keel_mpmc_chan_t* ch2 = keel_mpmc_chan_create(1);
+        keel_sl_sched_t* sched = keel_sl_sched_create(1, 0);
+        require(ch1 && ch2 && sched, "consecutive await setup failed");
+
+        /* Register a barrier receiver first so closing ch1 settles both
+         * receivers and retains the stackless task's wake, then stalls before
+         * delivering and releasing that wake. */
+        static const keel_wake_ops_t ops = {
+            ignore_test_wake_ref, ignore_test_wake_ref, hold_channel_wake};
+        keel_wait_op_t op = {0};
+        keel_wait_op_reset(&op);
+        op.waker = (keel_carrier_waker_t){(keel_wake_target_t*)&barrier, &ops};
+        keel_carrier_wait_node_t node = {0};
+        keel_wait_status_t barrier_status = 0;
+        int64_t barrier_received = 0;
+        require(!keel_mpmc_chan_wait_op_arm_recv(ch1, &op, &node, &barrier_received, &barrier_status),
+                "consecutive await barrier receiver must register");
+
+        consecutive_await_arg_t arg = {
+            .channel1 = ch1,
+            .channel2 = ch2,
+            .r1_timeout_ns = INT64_C(80000000),
+            .r2_timeout_ns = INT64_C(5000000000),
+        };
+        pthread_t closer;
+        require(pthread_create(&closer, NULL, close_consecutive_await_channel, &arg) == 0,
+                "start consecutive await closer");
+
+        const int64_t suspends = keel_sl_global_stats().suspends;
+        require(keel_sl_sched_spawn_frame(sched, consecutive_await_init, &arg, NULL) == KEEL_SPAWN_OK,
+                "consecutive await task spawn failed");
+
+        const uint64_t deadline = keel_monotonic_now_ns() + UINT64_C(5000000000);
+        while (keel_sl_global_stats().suspends == suspends && keel_monotonic_now_ns() < deadline)
+            sched_yield();
+        require(keel_sl_global_stats().suspends > suspends, "round 1 await did not park");
+
+        /* Close ch1 immediately so round 1 settles as CLOSED with an in-flight wake. */
+        keel_atomic_i64_store(&arg.start_close, 1, KEEL_MEM_RELEASE);
+        while (!keel_atomic_i64_load(&barrier.wake_blocked, KEEL_MEM_ACQUIRE) &&
+               keel_monotonic_now_ns() < deadline)
+            pause_millisecond();
+        require(keel_atomic_i64_load(&barrier.wake_blocked, KEEL_MEM_ACQUIRE),
+                "round 1 close did not claim wake batch");
+
+        /* Round 1's short timer resumes the task while round 1's wake is still
+         * claimed; round 2 must drain that wake before resetting wait_op. */
+        while (!keel_atomic_i64_load(&arg.entering_round2, KEEL_MEM_ACQUIRE) &&
+               keel_monotonic_now_ns() < deadline)
+            pause_millisecond();
+        require(keel_atomic_i64_load(&arg.entering_round2, KEEL_MEM_ACQUIRE),
+                "task did not advance to round 2 await");
+        for (int i = 0; i < 20; ++i) pause_millisecond();
+        require(!keel_atomic_i64_load(&arg.round2_armed, KEEL_MEM_ACQUIRE),
+                "round 2 await must drain claimed round 1 wake before rearming");
+
+        keel_atomic_i64_store(&barrier.release_wake, 1, KEEL_MEM_RELEASE);
+        require(pthread_join(closer, NULL) == 0, "join consecutive await closer");
+
+        while (!keel_atomic_i64_load(&arg.round2_armed, KEEL_MEM_ACQUIRE) &&
+               keel_monotonic_now_ns() < deadline)
+            pause_millisecond();
+        require(keel_atomic_i64_load(&arg.round2_armed, KEEL_MEM_ACQUIRE),
+                "round 2 await did not arm after round 1 wake drained");
+
+        for (int i = 0; i < 20; ++i) pause_millisecond();
+        require(!keel_atomic_i64_load(&arg.completed, KEEL_MEM_ACQUIRE),
+                "stale round 1 wake must not complete round 2 await");
+
+        const int64_t expected = 40 + iter;
+        keel_wait_status_t send_status = KEEL_SYNC_WAIT_CLOSED;
+        require(keel_mpmc_chan_try_send_status(ch2, expected, &send_status) &&
+                    send_status == KEEL_WAIT_OK,
+                "round 2 channel send failed");
+
+        require(keel_sl_sched_wait_idle(sched, (int64_t)deadline) == 1,
+                "consecutive await task did not drain");
+        require(keel_atomic_i64_load(&arg.completed, KEEL_MEM_ACQUIRE) == 1,
+                "consecutive await task must complete once");
+        require(keel_atomic_i64_load(&arg.destroyed, KEEL_MEM_ACQUIRE) == 1,
+                "consecutive await frame must be destroyed once");
+        require(arg.status1 == KEEL_SYNC_WAIT_CLOSED,
+                "round 1 must observe CLOSED settlement (got %d)", arg.status1);
+        require(arg.status2 == KEEL_WAIT_OK && arg.recv2 == expected,
+                "round 2 must receive payload cleanly (status=%d, recv=%" PRId64 ")",
+                arg.status2, arg.recv2);
+
+        keel_sl_sched_destroy(sched);
+        keel_mpmc_chan_destroy(ch2);
+        keel_mpmc_chan_destroy(ch1);
+    }
+
+    /* Verify sync block_on (sync_wait != NULL, sched_task_view == NULL) is not
+     * treated as a scheduler wake target during consecutive awaits. */
+    keel_mpmc_chan_t* sync_ch1 = keel_mpmc_chan_create(0);
+    keel_mpmc_chan_t* sync_ch2 = keel_mpmc_chan_create(0);
+    require(sync_ch1 && sync_ch2, "sync consecutive await setup failed");
+    consecutive_await_arg_t sync_arg = {
+        .channel1 = sync_ch1,
+        .channel2 = sync_ch2,
+        .r1_timeout_ns = INT64_C(5000000),
+        .r2_timeout_ns = INT64_C(5000000),
+    };
+    require(keel_sl_block_on_init(consecutive_await_init, &sync_arg, NULL) == 0,
+            "sync block_on consecutive await failed");
+    require(keel_atomic_i64_load(&sync_arg.completed, KEEL_MEM_ACQUIRE) == 1 &&
+                keel_atomic_i64_load(&sync_arg.destroyed, KEEL_MEM_ACQUIRE) == 1,
+            "sync block_on consecutive await must complete and destroy once");
+    require(sync_arg.status1 == KEEL_SYNC_WAIT_TIMED_OUT && sync_arg.status2 == KEEL_SYNC_WAIT_TIMED_OUT,
+            "sync block_on consecutive await must preserve timeout outcomes (got %d, %d)",
+            sync_arg.status1, sync_arg.status2);
+    keel_mpmc_chan_destroy(sync_ch2);
+    keel_mpmc_chan_destroy(sync_ch1);
+
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active, "consecutive await leaked active task");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "consecutive await leaked frame slab");
+}
+
+typedef struct {
     int64_t manager;
     keel_atomic_i64_t start;
     int64_t spawn_status;
@@ -1805,6 +2006,7 @@ int main(int argc, char** argv) {
     test_local_mixed_pump();
     test_local_mixed_join();
     test_scheduler_destroy_waits_for_claimed_channel_wake();
+    test_consecutive_await_drains_claimed_wake();
     test_manager_destroy_races_first_stackless_spawn();
     test_reactor_sleep_concurrent_cancel();
     test_reactor_timer_callback_cancels_token();
