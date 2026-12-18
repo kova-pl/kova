@@ -48,7 +48,12 @@ def compiler_package_layer(module):
         return 0
     if module.startswith(("kova_hir_", "hir_facts/")):
         return 1
-    if module.startswith(("pir/", "direct_aarch64/", "compile_baseline/")) or module in (
+    if module.startswith((
+        "pir/", "direct_aarch64/", "direct_common/", "direct_x86_64/", "compile_baseline/",
+    )) or module in (
+        "direct_backend",
+        "opt/coff_x86_64_writer",
+        "opt/elf64_direct_writer",
         "direct_aarch64",
         "direct_wasm32",
         "opt/wasm32_direct_emitter",
