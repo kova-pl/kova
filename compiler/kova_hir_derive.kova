@@ -5,6 +5,7 @@
 package kova_stage1
 
 import runtime_abi
+import derive_common
 import kinds
 import kova_syntax_arena
 import kova_syntax_decl
@@ -34,55 +35,6 @@ fn hdrv_quote(text: String) -> String {
     }
     buf_push_byte(out, 34)
     return buf_as_str(out)
-}
-
-fn hdrv_snake_case(name: String) -> String {
-    let out = buf_new()
-    let len = str_len(name)
-    let mut i: i64 = 0
-    while i < len {
-        let ch = str_at(name, i)
-        if ch >= 65 && ch <= 90 {
-            if i > 0 {
-                let prev = str_at(name, i - 1)
-                let next = if i + 1 < len { str_at(name, i + 1) } else { 0 }
-                if (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57) ||
-                    (prev >= 65 && prev <= 90 && next >= 97 && next <= 122) {
-                    buf_push_byte(out, 95)
-                }
-            }
-            buf_push_byte(out, ch + 32)
-        } else {
-            buf_push_byte(out, ch)
-        }
-        i += 1
-    }
-    return buf_as_str(out)
-}
-
-fn hdrv_has_derive(arena: AstArena, ann_list: u32, target: String) -> bool {
-    if ann_list == AST_NONE { return false }
-    let ln = arena.node(ann_list)
-    if ln.kind != AST_LIST { return false }
-    let start = hir_i64(ln.data0)
-    let count = hir_i64(ln.data1)
-    let mut i: i64 = 0
-    while i < count {
-        let ann = arena.node(arena.extra_at(hir_u32(start + i)))
-        if ann.kind == AST_ANNOTATION && str_eq(arena.str_at(ann.data0), "derive") && ann.data3 != AST_NONE {
-            let raw = arena.str_at(ann.data3)
-            let rlen = str_len(raw)
-            let mut p: i64 = 0
-            while p < rlen {
-                while p < rlen && (str_at(raw, p) == 32 || str_at(raw, p) == 44) { p += 1 }
-                let s = p
-                while p < rlen && str_at(raw, p) != 32 && str_at(raw, p) != 44 { p += 1 }
-                if p > s && str_eq(str_slice(raw, s, p), target) { return true }
-            }
-        }
-        i += 1
-    }
-    return false
 }
 
 fn hdrv_find_ann_raw(arena: AstArena, ann_list: u32, target: String) -> (bool, String) {
@@ -552,7 +504,7 @@ fn hdrv_emit_error(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolve
         let vname = hir.pool.sym_text(v.name_sym)
         let vn_ast = arena.node(arena.extra_at(hir_u32(v_ast_start + i)))
         let (has_e, eraw) = hdrv_find_ann_raw(arena, vn_ast.data3, "error")
-        let mut code = hdrv_snake_case(vname)
+        let mut code = derive_snake_case(vname)
         if has_e {
             let qargs = hdrv_extract_quoted_args(eraw)
             if qargs.len() >= 2 { code = qargs.index_get(0) }
@@ -685,11 +637,11 @@ fn hdrv_emit_sql_row(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResol
 
 // ── Extensible @derive(AnyTraitInScope) Synthesis for TypedHir ───────────────
 
-fn hdrv_is_builtin_recipe(name: String) -> bool {
-    return str_eq(name, "Json") || str_eq(name, "Error") || str_eq(name, "SqlRow") ||
-        str_eq(name, "Eq") || str_eq(name, "Hash") || str_eq(name, "Clone") ||
-        str_eq(name, "Debug") || str_eq(name, "Display") ||
-        str_eq(name, "BitwiseCopy") || str_eq(name, "AnyBitPattern") || str_eq(name, "NoPadding")
+fn hdrv_requested(names: DomainVec[String], target: String) -> bool {
+    for i in 0..names.len() {
+        if str_eq(names.index_get(i), target) { return true }
+    }
+    return false
 }
 
 fn hdrv_collect_derive_names(arena: AstArena, ann_list: u32) -> DomainVec[String] {
@@ -1203,20 +1155,21 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                 let ann_list = arena.extra_at(hir_u32(hdr))
                 if let Some(def_id) = ctx.type_by_name.get(name) {
                     let td = hir.types.index_get(hir_i64(def_id))
-                    if hdrv_has_derive(arena, ann_list, "Json") {
+                    // Emit each native recipe once in stable order, even across repeated annotations.
+                    let dnames = hdrv_collect_derive_names(arena, ann_list)
+                    if hdrv_requested(dnames, "Json") {
                         hdrv_emit_json(arena, decl_id, hir, ctx, td, synth)
                     }
-                    if hdrv_has_derive(arena, ann_list, "Error") {
+                    if hdrv_requested(dnames, "Error") {
                         hdrv_emit_error(arena, decl_id, hir, ctx, td, synth)
                     }
-                    if hdrv_has_derive(arena, ann_list, "SqlRow") {
+                    if hdrv_requested(dnames, "SqlRow") {
                         hdrv_emit_sql_row(arena, decl_id, hir, ctx, td, synth)
                     }
-                    let dnames = hdrv_collect_derive_names(arena, ann_list)
                     let mut dni: i64 = 0
                     while dni < dnames.len() {
                         let dname = dnames.index_get(dni)
-                        if !hdrv_is_builtin_recipe(dname) {
+                        if !derive_builtin_recipe(dname) {
                             hdrv_emit_extensible_trait(asts, hir, td, dname, synth)
                         }
                         dni += 1
