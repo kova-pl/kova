@@ -1,0 +1,67 @@
+//! Recursive, coalesced root notifications. Rename may set both created and
+//! removed. Rescan the whole root when rescan is true. Flags are hints only.
+package x.fs.watch
+
+import std.fs.{canonicalize}
+import std.internal.fd.{close_fd, wait_fd_readable, check_limit}
+import std.io.{IoErr}
+import std.time.{Deadline}
+
+extern "C" fn kova_pal_watch_open(root: String, limit: u32) -> i64
+@no_suspend
+extern "C" fn kova_pal_watch_fd(handle: i64) -> i32
+@no_suspend
+extern "C" fn kova_pal_watch_take(handle: i64) -> i32
+@no_suspend
+extern "C" fn kova_pal_watch_stop(handle: i64) -> i32
+
+pub enum WatchErr { Unsupported, InvalidRoot, InvalidLimit, System }
+
+pub struct WatchEvent {
+    pub created: bool,
+    pub modified: bool,
+    pub removed: bool,
+    pub rescan: bool,
+}
+
+@unique
+pub struct Watcher { handle: i64 }
+
+impl Watcher {
+    pub fn open(root: String) -> Result[Watcher, WatchErr] {
+        return Watcher.bounded(root, 4096)
+    }
+
+    /// Beyond max_events per batch the consumer must rebuild its snapshot.
+    pub fn bounded(root: String, max_events: i64) -> Result[Watcher, WatchErr] {
+        if max_events < 1 || max_events > 268435455 { return Err(WatchErr.InvalidLimit) }
+        let path = canonicalize(root) catch { return Err(WatchErr.InvalidRoot) }
+        let handle = unsafe { kova_pal_watch_open(path, builtin.lossy_to[u32](max_events)) }
+        if handle == -3 { return Err(WatchErr.Unsupported) }
+        if handle == 0 { return Err(WatchErr.System) }
+        return Ok(Watcher { handle: handle })
+    }
+
+    pub fn next(mut self, limit: Deadline) -> Result[WatchEvent, IoErr] {
+        let fd = unsafe { kova_pal_watch_fd(self.handle) }
+        while true {
+            try check_limit(limit)
+            let bits = unsafe { kova_pal_watch_take(self.handle) }
+            if bits != 0 {
+                return Ok(WatchEvent {
+                    created: (bits & 1) != 0,
+                    modified: (bits & 2) != 0,
+                    removed: (bits & 4) != 0,
+                    rescan: (bits & 8) != 0,
+                })
+            }
+            try wait_fd_readable(fd, limit)
+        }
+    }
+
+    pub fn close(move self) { self.drop() }
+}
+
+impl Drop for Watcher {
+    fn drop(move self) { close_fd(unsafe { kova_pal_watch_stop(self.handle) }) }
+}
