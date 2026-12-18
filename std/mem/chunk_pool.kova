@@ -1,0 +1,98 @@
+//! Process-wide idle storage for ScopeArena. Counters include the two header
+//! words. Concurrent stats are approximate and become exact at quiescence.
+package std.mem
+
+import std.mem.{__drain_scope_pool}
+import std.mem.ledger.{
+    __free_ledger_sized, __ledger_raw_release, __ledger_raw_retain_addr,
+    __ledger_raw_root, __ledger_raw_transfer, __ledger_take_idle,
+}
+
+type PoolDispose = extern "C" fn(i64, i64, i64)
+
+@no_suspend
+extern "C" fn keel_scope_pool_acquire(cls: i64) -> i64
+@no_suspend
+extern "C" fn keel_scope_pool_release(cls: i64, address: i64, root: i64, dispose: PoolDispose)
+@no_suspend
+extern "C" fn keel_scope_pool_stat(field: i64) -> i64
+
+pub struct ChunkPoolStats {
+    pub idle_bytes: i64,
+    pub hits: i64,
+    pub misses: i64,
+    pub upstream_frees: i64,
+    pub tls_bytes: i64,
+    pub global_bytes: i64,
+}
+
+pub struct ChunkPool {}
+
+impl ChunkPool {
+    @no_suspend
+    pub fn stats() -> ChunkPoolStats {
+        return unsafe { ChunkPoolStats {
+            idle_bytes: keel_scope_pool_stat(0),
+            hits: keel_scope_pool_stat(1),
+            misses: keel_scope_pool_stat(2),
+            upstream_frees: keel_scope_pool_stat(3),
+            tls_bytes: keel_scope_pool_stat(4),
+            global_bytes: keel_scope_pool_stat(5),
+        } }
+    }
+
+    @no_suspend
+    pub fn drain_all() -> void { __drain_scope_pool() }
+}
+
+@no_suspend
+fn pool_class(bytes: i64) -> i64 {
+    if bytes == 65536 + 16 { return 0 }
+    if bytes == 262144 + 16 { return 1 }
+    if bytes == 1048576 + 16 { return 2 }
+    return -1
+}
+
+// The pool owns one retained root per block, including while detached for
+// transfer. Its finalizer can run on another thread or at domain teardown.
+@no_suspend
+fn pool_publish(cls: i64, addr: i64, root: i64) -> void {
+    let dispose: PoolDispose = |owner: i64, address: i64, bytes: i64| {
+        __free_ledger_sized(owner, address, bytes)
+        __ledger_raw_release(owner)
+    }
+    unsafe { keel_scope_pool_release(cls, addr, root, dispose) }
+}
+
+// Zero is a cache miss. Budget rejection preserves the original ownership.
+@internal
+@no_suspend
+pub fn __pool_acquire(ledger: i64, bytes: i64) -> Result[i64, bool] {
+    let cls = pool_class(bytes)
+    if cls < 0 { return Ok(0) }
+    let addr = unsafe { keel_scope_pool_acquire(cls) }
+    if addr == 0 { return Ok(0) }
+    let root = unsafe { ptr_load[i64](addr, 1) }
+    if !__ledger_take_idle(root, ledger, bytes) {
+        pool_publish(cls, addr, root)
+        return Err(true)
+    }
+    __ledger_raw_release(root)
+    return Ok(addr)
+}
+
+@internal
+@no_suspend
+pub fn __pool_release(ledger: i64, addr: i64, bytes: i64, hard: bool) -> void {
+    let cls = pool_class(bytes)
+    if hard || cls < 0 {
+        __free_ledger_sized(ledger, addr, bytes)
+        return
+    }
+    let root = __ledger_raw_root(ledger)
+    if !__ledger_raw_transfer(ledger, root, bytes) {
+        __free_ledger_sized(ledger, addr, bytes)
+        return
+    }
+    pool_publish(cls, addr, __ledger_raw_retain_addr(root))
+}
