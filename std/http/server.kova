@@ -284,9 +284,8 @@ fn http_serve_exchange[H: HttpPeerHandler + Send + Sync](mut conn: HttpKeepAlive
     return true
 }
 
-// The accepted descriptor remains registered with ServerShutdown until
-// a connection takes it. The moved task environment also owns this guard
-// during admission failure and cancellation before the worker ever runs.
+// The guard covers cancellation after admission. A rejected spawn never
+// initializes the worker, so the listener must close the peer itself.
 @unique
 struct PendingHttpPeer {
     raw: i64,
@@ -325,6 +324,7 @@ fn http_admit_peers_fd[H: HttpPeerHandler + Send + Sync](listener_fd: i64, limit
         if peer == 0 { return Ok(void) }
         let pending = PendingHttpPeer { raw: peer }
         peers.spawn(move || { http_serve_peer(move pending, tls, limits, manager, timeouts, handler) }) catch error {
+            unsafe { keel_http_peer_close(peer) }
             if error != SpawnErr.Overloaded { return Err(http_spawn_error(error)) }
         }
     }
