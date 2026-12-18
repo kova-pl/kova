@@ -4,6 +4,7 @@ package std.sync
 
 import std.time.{Deadline}
 import channel
+import std.sync.atomic.owners.{AtomicLockOwner}
 
 import std.mem.{__alloc_state, __free_state}
 import std.internal.rt.{keel_sync_completion_create, keel_sync_completion_complete}
@@ -417,4 +418,78 @@ impl SyncRwLockWriteGuard {
     pub fn unlock(mut self) -> void {
         self.active = false
     }
+}
+
+@experimental(reason: "Opaque shared once state")
+@trusted_sync
+pub struct OnceState[T] {
+    slot: Mutex[Option[T]],
+}
+
+impl[T] OnceState[T] {
+    @internal
+    pub fn destroy(self) { self.slot.destroy() }
+}
+
+/// Publish only after the initializer returns. The guard unlocks on error
+/// or unwind, leaving an empty slot available for retry. Do not reenter
+/// the same lock from its initializer. Value-returning methods require Copy.
+@experimental(reason: "Once initialization API may change")
+pub type OnceLock[T] = AtomicLockOwner[OnceState[T]]
+
+impl[T] AtomicLockOwner[OnceState[T]] {
+    pub fn new() -> OnceLock[T] {
+        let slot = Mutex[Option[T]].new(None)
+        errdefer slot.destroy()
+        return AtomicLockOwner[OnceState[T]].create_owner(OnceState[T] { slot: slot })
+    }
+
+    pub fn get(self) -> Option[T] { return self.shared_state().slot.get() }
+
+    pub fn get_or_init(self, init: fn() -> T) -> T {
+        let slot = self.shared_state().slot
+        let guard = slot.lock()
+        defer guard.drop()
+        if let Some(value) = slot.cell.get() { return value }
+        let value = init()
+        slot.cell.set(Some(value))
+        return value
+    }
+
+    pub fn get_or_try_init[E](self, init: fn() -> Result[T, E]) -> Result[T, E] {
+        let slot = self.shared_state().slot
+        let guard = slot.lock()
+        defer guard.drop()
+        if let Some(value) = slot.cell.get() { return Ok(value) }
+        let value = init()?
+        slot.cell.set(Some(value))
+        return Ok(value)
+    }
+}
+
+/// Evaluate the stored initializer on first force, sharing publication
+/// and retry behavior with OnceLock.
+@experimental(reason: "Lazy initialization API may change")
+@unique
+pub struct LazyLock[T] {
+    once: OnceLock[T],
+    init: fn() -> T,
+}
+
+impl[T] LazyLock[T] {
+    pub fn new(init: fn() -> T) -> LazyLock[T] {
+        return LazyLock[T] { once: OnceLock[T].new(), init: init }
+    }
+
+    pub fn retain(self) -> LazyLock[T] {
+        return LazyLock[T] { once: self.once.retain(), init: self.init }
+    }
+
+    pub fn get(self) -> Option[T] { return self.once.get() }
+    pub fn force(self) -> T { return self.once.get_or_init(self.init) }
+    pub fn destroy(move self) { self.drop() }
+}
+
+impl[T] Drop for LazyLock[T] {
+    fn drop(move self) { self.once.drop() }
 }

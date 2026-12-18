@@ -1,4 +1,5 @@
 package m30_atomic_once
+import std.sync.{OnceLock, LazyLock}
 import std.task.{TaskMgr, TaskScope}
 import std.time.{Deadline}
 
@@ -60,4 +61,50 @@ fn contended_add() {
     }
     assert(scope.join().is_ok())
     assert_eq(counter.load(.Acquire) catch { 0 }, 4000)
+}
+
+fn fail_init() -> Result[i64, i64] { return Err(7) }
+fn retry_init() -> Result[i64, i64] { return Ok(42) }
+fn first_value() -> i64 { return 17 }
+
+@test
+fn retry_publication() {
+    let once = OnceLock[i64].new()
+    defer once.destroy()
+    assert(once.get_or_try_init[i64](fail_init).is_err())
+    assert(once.get().is_none())
+    assert_eq(once.get_or_try_init[i64](retry_init) catch { 0 }, 42)
+    assert_eq(once.get_or_init(first_value), 42)
+    let lazy = LazyLock[i64].new(first_value)
+    let other = lazy.retain()
+    assert(lazy.get().is_none())
+    assert_eq(other.force(), 17)
+    other.destroy()
+    assert_eq(lazy.get() ?? 0, 17)
+    lazy.destroy()
+}
+
+@test
+fn racing_initializers() {
+    let calls = SyncAtomicU32.new(0)
+    defer calls.drop()
+    let once = OnceLock[i64].new()
+    defer once.destroy()
+    let manager = TaskMgr.isolated(2, 4)
+    defer manager.destroy()
+    let scope = TaskScope.new(manager, Deadline.none())
+    defer scope.destroy()
+    for i in 0..4 {
+        let lock = once.retain()
+        let count = calls.retain()
+        assert(scope.spawn(move || {
+            defer lock.destroy()
+            defer count.drop()
+            let published = lock.get_or_init(|| { i })
+            if published == i { assert(count.fetch_add(1, .Relaxed).is_ok()) }
+        }).is_ok())
+    }
+    assert(scope.join().is_ok())
+    assert_eq(calls.load(.Relaxed) catch { 0 }, 1)
+    assert(once.get().is_some())
 }
