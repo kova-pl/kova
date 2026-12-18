@@ -33,11 +33,11 @@ import stage1.pir.cbpir_format.{
     CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_NONE,
     cbpir_read_func, cbpir_read_section_dir, cbpir_validate_blob,
 }
-import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.alloc.{Layout, SystemAllocator}
-import std.crypto.{blake3_hex}
+import std.crypto.{blake3_hex, blake3_hex_bytes}
 import std.mem.{ArenaMgr}
 import std.process.{env_get}
 import std.text.{copy_string, ends_with, starts_with}
@@ -55,7 +55,7 @@ extern "C" fn keel_llvm_bridge_jit_run_objects(
 struct QbuildBackendConfig {
     cache_root: String, target_triple: String, opt_level: i64, sanitizer: u32,
     shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
-    coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
+    hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
 }
 
 struct QbuildDiscoveredPkg { pkg_name: String, file_ids: DomainVec[u32], imports: DomainVec[String], }
@@ -147,15 +147,15 @@ fn qbuild_resolve_direct_triple(target_triple: String) -> String {
     return direct_host_default_triple(host_os(), host_arch())
 }
 
-fn qbuild_shard_cache_key(cfg: QbuildBackendConfig, pkg_name: String, cbpir_digest: u64,
+fn qbuild_shard_cache_key(cfg: QbuildBackendConfig, pkg_name: String, digest: String,
                           shard_id: u32, shard_count: i64, is_entry: bool) -> String {
     return blake3_hex(
-        "kova-m22-obj-v2\n" + pkg_name + "\n" + query_u64_hex(cbpir_digest) +
+        "kova-m29-obj-v3\n" + pkg_name + "\n" + digest +
         "\nshard=" + i64_text(qdb_i64(shard_id)) + "/" + i64_text(shard_count) +
         "\nentry=" + (if is_entry { "1" } else { "0" }) +
         "\nopt=" + i64_text(cfg.opt_level) +
-        "\ntarget=" + cfg.target_triple +
-        "\nsan=" + i64_text(builtin.to[i64](cfg.sanitizer)) +
+        "\ntarget=" + qbuild_resolve_direct_triple(cfg.target_triple) + "\nhot_reload=" + (if cfg.hot_reload { "1" } else { "0" }) +
+        "\ncoro=" + cfg.coro_mode + "\nsan=" + i64_text(builtin.to[i64](cfg.sanitizer)) +
         "\nshared=" + (if cfg.shared { "1" } else { "0" }) +
         "\nexp=" + (if cfg.export_only { "1" } else { "0" }) +
         "\nself=" + (if cfg.self_link { "1" } else { "0" }) +
@@ -282,7 +282,7 @@ fn qbuild_defined_fn_count(blob: DomainBytes) -> i64 {
     return defined
 }
 
-fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, cbpir_digest: u64,
+fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: String,
                            cbpir_bytes: DomainBytes, is_entry_pkg: bool) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
     let hdr = try cbpir_validate_blob(cbpir_bytes)
     let is_entry = is_entry_pkg || hdr.entry_fn_id != CBPIR_NONE
@@ -312,7 +312,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, cbpir_dig
     let mut si: i64 = 0
     while si < shards.len() {
         let sh = shards.index_get(si)
-        let key = qbuild_shard_cache_key(cfg, pkg_name, cbpir_digest, sh.shard_id, shards.len(), is_entry)
+        let key = qbuild_shard_cache_key(cfg, pkg_name, digest, sh.shard_id, shards.len(), is_entry)
         let shard_fns: Option[DomainVec[u32]] = if shards.len() > 1 { Some(sh.fn_ids) } else { None }
         let mut stored_path = ""
 
@@ -385,7 +385,7 @@ fn qbuild_lower_pkg_cb(ctx: i64, in_ptr: *const DagBackendLowerInput, out_ptr: *
     let mut hits: i64 = 0
     let mut misses: i64 = 0
     with (mem: lower_arena) {
-        match qbuild_lower_pkg_to_cas(cfg, inp.pkg_name, inp.cbpir_digest, inp.cbpir_bytes, inp.is_entry_pkg) {
+        match qbuild_lower_pkg_to_cas(cfg, inp.pkg_name, blake3_hex_bytes(domain_byte_string(inp.cbpir_bytes)), inp.cbpir_bytes, inp.is_entry_pkg) {
             Ok(res) => {
                 ok = true
                 tmp_handles = res.0
@@ -883,7 +883,7 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
     buf_push_str(b, "\nexe=" + exe_path + ":" + i64_text(exe_st.size) + ":" + i64_text(exe_st.mtime_ns))
     buf_push_str(b, "\nsys=" + bundle + ":" + i64_text(bundle_st.size) + ":" + i64_text(bundle_st.mtime_ns))
     buf_push_str(b, "\nkind=" + i64_text(builtin.to[i64](link_kind)))
-    buf_push_str(b, "\ntarget=" + cfg.target_triple + "\nopt=" + i64_text(cfg.opt_level))
+    buf_push_str(b, "\ntarget=" + qbuild_resolve_direct_triple(cfg.target_triple) + "\nhot_reload=" + (if cfg.hot_reload { "1" } else { "0" }) + "\nopt=" + i64_text(cfg.opt_level))
     buf_push_str(b, "\nsan=" + i64_text(builtin.to[i64](cfg.sanitizer)))
     buf_push_str(b, "\nshared=" + (if cfg.shared { "1" } else { "0" }))
     buf_push_str(b, "\nself=" + (if cfg.self_link { "1" } else { "0" }))
@@ -1213,12 +1213,18 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
         let pkg_rep = rep.pkgs.index_get(qdb_i64(pid))
         if !ae.has_artifact { return Err("missing CBPIR artifact for package " + rec.pkg_name) }
         let is_entry = pid == graph.entry_pkg_id
+        let lazy_loaded = ae.cbpir_bytes.len() == 0
+        let blob = if lazy_loaded {
+            qbuild_load_lazy_bpir(qdb_cache_dir, db, pid, ae.cbpir_digest)?
+        } else { ae.cbpir_bytes }
+        defer { if lazy_loaded { blob.drop() } }
+        let digest = blake3_hex_bytes(domain_byte_string(blob))
         let mut all_valid = ae.cgu_handles.len() > 0
         if all_valid {
             let mut ci: i64 = 0
             while ci < ae.cgu_handles.len() {
                 let h = ae.cgu_handles.index_get(ci)
-                let expected_key = qbuild_shard_cache_key(cfg, rec.pkg_name, ae.cbpir_digest, h.cgu_index, ae.cgu_handles.len(), is_entry)
+                let expected_key = qbuild_shard_cache_key(cfg, rec.pkg_name, digest, h.cgu_index, ae.cgu_handles.len(), is_entry)
                 if h.cgu_digest != query_hash_fnv64(expected_key) || !scan_file_exists(h.object_path) ||
                    unsafe { keel_rt_host_file_size(h.object_path) } <= 0 {
                     all_valid = false; break
@@ -1231,14 +1237,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
             while ci < ae.cgu_handles.len() { out_objects.push(ae.cgu_handles.index_get(ci).object_path); ci += 1 }
             if pkg_rep.was_green { extra_hits += ae.cgu_handles.len() }
         } else {
-            let lazy_loaded = ae.cbpir_bytes.len() == 0
-            let blob = if lazy_loaded {
-                try qbuild_load_lazy_bpir(qdb_cache_dir, db, pid, ae.cbpir_digest)
-            } else {
-                ae.cbpir_bytes
-            }
-            let lower_res = qbuild_lower_pkg_to_cas(cfg, rec.pkg_name, ae.cbpir_digest, blob, is_entry)
-            if lazy_loaded { blob.drop() }
+            let lower_res = qbuild_lower_pkg_to_cas(cfg, rec.pkg_name, digest, blob, is_entry)
             let (fresh_handles, h, m) = try lower_res
             extra_hits += h; extra_misses += m
             let mut ci: i64 = 0
@@ -1283,7 +1282,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let emit_depfile_path = driver_option(plan, "--emit-depfile") ?? { "" }
     let release_symbols = (driver_option(plan, "--release-symbols") ?? { "" }) == "line-tables"
     let coro_mode = driver_option(plan, "--coro-mode") ?? { "auto" }
-    let direct_backend = driver_option(plan, "--backend") ?? { "" }
+    let hot_reload = driver_has_option(plan, "--hot-reload")
+    let direct_backend = if hot_reload { "direct-strict" } else { driver_option(plan, "--backend") ?? { "" } }
     let opt_level = if plan.opt_level < 0 { 0 } else { plan.opt_level }
     let no_cache = unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" || unsafe { keel_env_get("KOVA_NO_CACHE") } == "1"
 
@@ -1304,7 +1304,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let cfg_early = QbuildBackendConfig {
         cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
-        coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
+        hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
     }
     // Top-level No-op Fastpath: before graph discovery, `.exports`/`.bpir` hydration, or CBPIR validation,
     // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
@@ -1378,7 +1378,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let cfg = QbuildBackendConfig {
         cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
-        coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: fallback_obj_dir,
+        hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: fallback_obj_dir,
     }
     let mut cfg_alloc = SystemAllocator.create()
     let cfg_lay = Layout { size: sizeof[QbuildBackendConfig](), align: alignof[QbuildBackendConfig]() }
@@ -1452,7 +1452,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     }
 
     if plan.command == "run" || is_test_cmd {
-        if !is_test_cmd && opt_level == 0 && sanitizer == 0 && !sanitize_mem && !shared && !self_link && str_eq(target_triple, "") && str_eq(libraries_str, "") {
+        if !hot_reload && !is_test_cmd && opt_level == 0 && sanitizer == 0 && !sanitize_mem && !shared && !self_link && str_eq(target_triple, "") && str_eq(libraries_str, "") {
             if let Some(rc) = qbuild_try_jit_run(objects, roots, graph.entry_file, plan.program_args) {
                 qbuild_emit_trace("run", "jit", rep, total_hits, total_misses)
                 return rc
