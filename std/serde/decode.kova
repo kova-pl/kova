@@ -3,7 +3,7 @@ package std.serde
 import std.collections.{Vec}
 import std.meta
 
-struct PendingField { index: i64, raw: String }
+struct PendingField { index: i64, text: String, number: i64 }
 
 pub fn deserialize_value[T, D: Decoder](dec: D) -> Result[T, SerdePathError] {
     let value = read_value[T, D]((dec, "$"), 0)?
@@ -59,7 +59,7 @@ fn read_value[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError]
             comptime for variant in meta.variants[T]() {
                 comptime if variant.arity != 0 { meta.compile_error("serde requires unit variants") }
                 let rule = comptime (variant.attr[serde]() ?? EMPTY)
-                if name == wire_name(variant.name, rule) || (rule.alias != "" && name == rule.alias) {
+                if name == wire_name(variant.name, rule) || (rule.alias.len() != 0 && name == rule.alias) {
                     if let Some(value) = EnumReader[T].get(variant.index) { return Ok(value) }
                 }
             }
@@ -77,57 +77,108 @@ fn read_field[T, D: Decoder](input: (D, String), depth: i64) -> Result[T, SerdeP
     return Ok(move value)
 }
 
+enum FieldKind { Detached, Text, Flag, Integer }
+
 fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError] {
     let (dec, path) = input
     dec.begin_map() catch { return Err(failure(path, "expected object")) }
-    let policy = meta.attr[T, serde]() ?? EMPTY
-    let mut fields = Vec[PendingField].new()
+    let policy = comptime (meta.attr[T, serde]() ?? EMPTY)
+    // The builder needs declaration order. Keep common JSON scalars in
+    // indexed slots and detach only values requiring a separate decoder.
+    let mut seen: u64 = 0
+    let mut slots: [64]PendingField = [PendingField { index: 0, text: "", number: 0 }; 64]
+    let mut overflow = Vec[PendingField].new()
     while true {
         let key = dec.next_field() catch { return Err(failure(path, "invalid field")) }
         let Some(name) = key else { break }
-        let child = path + "." + name
         let mut index: i64 = -1
+        let mut kind = FieldKind.Detached
         comptime for (i, f) in meta.fields(comptime T) {
-            let rule = f.attr[serde]() ?? EMPTY
-            if name == wire_name(f.name, rule) || (rule.alias != "" && name == rule.alias) {
-                if index != -1 { return Err(failure(child, "ambiguous field")) }
+            let rule = comptime (f.attr[serde]() ?? EMPTY)
+            let wire = if rule.rename.len() == 0 { f.name } else { rule.rename }
+            if (name.len() == wire.len() && name == wire) || (rule.alias.len() != 0 && name == rule.alias) {
+                if index != -1 { return Err(failure(path + "." + name, "ambiguous field")) }
                 index = if rule.skip { -2 } else { i }
+                comptime if (meta.attr[D, json_adapter]() ?? NO_JSON).enabled {
+                    comptime if f.is_string { kind = FieldKind.Text }
+                    else comptime if f.is_bool { kind = FieldKind.Flag }
+                    else comptime if f.type_name == "i64" { kind = FieldKind.Integer }
+                }
             }
         }
         if index < 0 {
-            if index == -1 && policy.deny_unknown_fields { return Err(failure(child, "unknown field")) }
-            dec.skip_value() catch { return Err(failure(child, "invalid skipped value")) }
+            if index == -1 && policy.deny_unknown_fields { return Err(failure(path + "." + name, "unknown field")) }
+            dec.skip_value() catch { return Err(failure(path + "." + name, "invalid skipped value")) }
+            continue
+        }
+        if index < 64 {
+            let bit = builtin.bitcast[u64](1) << builtin.bitcast[u64](index)
+            if (seen & bit) != 0 { return Err(failure(path + "." + name, "duplicate field")) }
+            seen = seen | bit
         } else {
             let mut j: i64 = 0
-            while j < fields.len() {
-                if fields.index_get(j).index == index { return Err(failure(child, "duplicate field")) }
+            while j < overflow.len() {
+                if overflow.index_get(j).index == index { return Err(failure(path + "." + name, "duplicate field")) }
                 j += 1
             }
-            let raw = dec.take_value() catch { return Err(failure(child, "invalid value")) }
-            fields.push(PendingField { index: index, raw: raw })
         }
+        if kind != FieldKind.Detached && depth >= 32 { return Err(failure(path + "." + name, "depth limit")) }
+        let mut entry = PendingField { index: index, text: "", number: 0 }
+        match kind {
+            FieldKind.Text => {
+                entry.text = dec.text() catch { return Err(failure(path + "." + name, "expected string")) }
+            },
+            FieldKind.Flag => {
+                let flag = dec.boolean() catch { return Err(failure(path + "." + name, "expected boolean")) }
+                entry.number = if flag { 1 } else { 0 }
+            },
+            FieldKind.Integer => {
+                entry.number = dec.integer() catch { return Err(failure(path + "." + name, "expected integer")) }
+            },
+            FieldKind.Detached => {
+                entry.text = dec.take_value() catch { return Err(failure(path + "." + name, "invalid value")) }
+            },
+        }
+        if index < 64 { slots[index] = entry }
+        else { overflow.push(entry) }
     }
     let mut builder = meta.builder[T]()
     comptime for (i, f) in meta.fields(comptime T) {
-        let rule = f.attr[serde]() ?? EMPTY
-        let child = path + "." + wire_name(f.name, rule)
-        let mut found: Option[String] = None
-        let mut j: i64 = 0
-        while j < fields.len() {
-            let entry = fields.index_get(j)
-            if entry.index == i { found = Some(entry.raw) }
-            j += 1
+        let rule = comptime (f.attr[serde]() ?? EMPTY)
+        let mut found: Option[PendingField] = None
+        if i < 64 {
+            let bit = builtin.bitcast[u64](1) << builtin.bitcast[u64](i)
+            if (seen & bit) != 0 { found = Some(slots[i]) }
+        } else {
+            let mut j: i64 = 0
+            while j < overflow.len() {
+                let entry = overflow.index_get(j)
+                if entry.index == i { found = Some(entry); break }
+                j += 1
+            }
+        }
+        let mut decoded: Option[f.Type] = None
+        if let Some(entry) = found {
+            comptime if (meta.attr[D, json_adapter]() ?? NO_JSON).enabled &&
+                (f.is_string || f.is_bool || f.type_name == "i64") {
+                comptime if f.is_string { decoded = Some(entry.text) }
+                else comptime if f.is_bool { decoded = Some(entry.number != 0) }
+                else { decoded = Some(entry.number) }
+            } else {
+                let child = path + "." + wire_name(f.name, rule)
+                decoded = Some(read_field[f.Type, D]((dec.reopen(entry.text), child), depth + 1)?)
+            }
         }
         comptime if f.has_default {
-            let value: f.Type = match found {
-                Some(raw) => read_field[f.Type, D]((dec.reopen(raw), child), depth + 1)?,
+            let value: f.Type = match decoded {
+                Some(move v) => move v,
                 None => f.default_value,
             }
             builder.set(f, move value)
         } else {
-            let value: f.Type = match found {
-                Some(raw) => read_field[f.Type, D]((dec.reopen(raw), child), depth + 1)?,
-                None => missing[f.Type](child, rule.default || rule.skip || policy.default)?,
+            let value: f.Type = match decoded {
+                Some(move v) => move v,
+                None => missing[f.Type](path + "." + wire_name(f.name, rule), rule.default || rule.skip || policy.default)?,
             }
             builder.set(f, move value)
         }
