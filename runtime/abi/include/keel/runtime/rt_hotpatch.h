@@ -2,6 +2,7 @@
 #define KEEL_RUNTIME_RT_HOTPATCH_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -87,7 +88,9 @@ enum keel_hp_opcode {
     KEEL_HP_OP_COMMIT_BATCH,
     KEEL_HP_OP_ASSET_CHANGED,
     KEEL_HP_OP_PREPARE_RESTART,
-    KEEL_HP_OP_RELOAD_STATUS
+    KEEL_HP_OP_RELOAD_STATUS,
+    KEEL_HP_OP_WATCH_ASSETS,
+    KEEL_HP_OP_RESTORE_STATE
 };
 
 enum keel_hp_seg_prot { KEEL_HP_PROT_RO = 1, KEEL_HP_PROT_RW = 2, KEEL_HP_PROT_RX = 3 };
@@ -148,6 +151,23 @@ typedef struct keel_dev_ctx {
 
     keel_hp_slab_t slabs[KEEL_HP_MAX_SLABS];
 } keel_dev_ctx_t;
+
+/* SDK bridge. Registrations last for the process. Events are borrowed until
+ * return. ASSET_CHANGED and RELOAD_STATUS carry one NUL-terminated string.
+ * WATCH_ASSETS(empty) returns NUL-separated globs. PREPARE_RESTART(empty)
+ * returns records {u32 key_bytes,u32 value_bytes,key,value} without padding.
+ * RESTORE_STATE accepts those records before framework initialization. */
+typedef void (*keel_hp_callback_t)(void *closure, void *event);
+void *kova_hp_callback_alloc(size_t bytes);
+void kova_hp_subscribe(uint32_t opcode, keel_hp_callback_t run, void *closure);
+uint64_t kova_hp_epoch(void);
+uint64_t kova_hp_event_epoch(void *event);
+uint32_t kova_hp_event_count(void *event);
+const char *kova_hp_event_text(void *event, uint32_t index, bool module);
+void kova_hp_watch(const char *pattern, size_t len);
+bool kova_hp_state_put(void *event, const char *key, size_t len, const void *data, size_t bytes);
+int64_t kova_hp_state_take(const char *key, size_t len, void *data, size_t capacity);
+void kova_hp_auto_bootstrap(void);
 
 int keel_hp_init_v2(keel_dev_ctx_t *, const char *path, const uint8_t cookie[16], const keel_hp_manifest_t *);
 int keel_hp_init(keel_dev_ctx_t *ctx, const char *uds_path);

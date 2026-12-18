@@ -57,6 +57,8 @@ uintptr_t keel_hp_slot_entry(const keel_dev_ctx_t *ctx, uint32_t slot_idx) {
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
+#include <limits.h>
+#include <time.h>
 #include <stdbool.h>
 #include <pthread.h>
 #include <sys/time.h>
@@ -373,6 +375,196 @@ static int hp_reserve(keel_dev_ctx_t *ctx, const keel_hp_reserve_t *r, keel_hp_r
     return KEEL_HP_OK;
 }
 
+/* A process has one SDK registry. Publish immutable subscriptions only after
+ * the Kova trampoline has initialized the closure storage. */
+struct hp_subscription {
+    struct hp_subscription *next;
+    uint32_t opcode;
+    keel_hp_callback_t run;
+    max_align_t storage[];
+};
+static _Atomic(struct hp_subscription *) hp_callbacks;
+static keel_dev_ctx_t hp_auto;
+static pthread_mutex_t hp_data_lock = PTHREAD_MUTEX_INITIALIZER;
+#define HP_DATA_LIMIT (1u << 20)
+struct hp_buffer {
+    char *data;
+    uint32_t len;
+};
+static struct hp_buffer hp_globs, hp_restored;
+struct hp_event {
+    keel_dev_ctx_t *ctx;
+    const keel_hp_pair_t *pairs;
+    uint32_t count;
+    const char *text;
+    struct hp_buffer state;
+};
+
+void *kova_hp_callback_alloc(size_t bytes) {
+    if (bytes > HP_DATA_LIMIT) return NULL;
+    struct hp_subscription *s = calloc(1, sizeof(*s) + bytes);
+    return s ? s->storage : NULL;
+}
+void kova_hp_subscribe(uint32_t opcode, keel_hp_callback_t run, void *closure) {
+    if (!closure) return;
+    struct hp_subscription *s = (void *)((char *)closure - offsetof(struct hp_subscription, storage));
+    s->opcode = opcode;
+    s->run = run;
+    s->next = atomic_load(&hp_callbacks);
+    while (!atomic_compare_exchange_weak(&hp_callbacks, &s->next, s)) {
+    }
+}
+static void hp_dispatch(uint32_t op, struct hp_event *e) {
+    for (struct hp_subscription *s = atomic_load(&hp_callbacks); s; s = s->next)
+        if (s->opcode == op) s->run(s->storage, e);
+}
+uint64_t kova_hp_epoch(void) { return atomic_load_explicit(&hp_auto.epoch, memory_order_acquire); }
+uint64_t kova_hp_event_epoch(void *event) {
+    struct hp_event *e = event;
+    return e->ctx ? atomic_load(&e->ctx->epoch) : 0;
+}
+uint32_t kova_hp_event_count(void *event) { return ((struct hp_event *)event)->count; }
+const char *kova_hp_event_text(void *event, uint32_t index, bool module) {
+    struct hp_event *e = event;
+    if (e->text) return e->text;
+    if (index >= e->count) return "";
+    struct hp_slot *s = hp_slot(e->ctx, e->pairs[index].slot_id, false);
+    if (!s || !s->symbol) return "";
+    return e->ctx->manifest->pool + (module ? s->symbol->module : s->symbol->name);
+}
+static char *hp_extend(struct hp_buffer *b, size_t n) {
+    if (!n || n > HP_DATA_LIMIT - b->len) return NULL;
+    char *p = realloc(b->data, b->len + n);
+    if (!p) return NULL;
+    b->data = p;
+    p += b->len;
+    b->len += n;
+    return p;
+}
+void kova_hp_watch(const char *pattern, size_t len) {
+    if (!len || len >= HP_DATA_LIMIT || memchr(pattern, 0, len)) return;
+    pthread_mutex_lock(&hp_data_lock);
+    char *p = hp_extend(&hp_globs, len + 1);
+    if (p) {
+        memcpy(p, pattern, len);
+        p[len] = 0;
+    }
+    pthread_mutex_unlock(&hp_data_lock);
+}
+bool kova_hp_state_put(void *event, const char *key, size_t len, const void *data, size_t bytes) {
+    struct hp_event *e = event;
+    if (!len || len > HP_DATA_LIMIT || bytes > HP_DATA_LIMIT) return false;
+    uint32_t sizes[2] = {(uint32_t)len, (uint32_t)bytes};
+    char *p = hp_extend(&e->state, 8 + len + bytes);
+    if (!p) return false;
+    memcpy(p, sizes, 8);
+    memcpy(p + 8, key, len);
+    if (bytes) memcpy(p + 8 + len, data, bytes);
+    return true;
+}
+static bool hp_restore(void *buf, size_t n) {
+    size_t pos = 0;
+    while (pos < n) {
+        uint32_t sizes[2];
+        if (n - pos < 8) return false;
+        memcpy(sizes, (char *)buf + pos, 8);
+        pos += 8;
+        if (!sizes[0] || sizes[0] > n - pos || sizes[1] > n - pos - sizes[0]) return false;
+        pos += sizes[0] + sizes[1];
+    }
+    pthread_mutex_lock(&hp_data_lock);
+    free(hp_restored.data);
+    hp_restored = (struct hp_buffer){buf, n};
+    pthread_mutex_unlock(&hp_data_lock);
+    return true;
+}
+/* A NULL destination queries the size. Only a successful copy consumes it. */
+int64_t kova_hp_state_take(const char *key, size_t len, void *data, size_t capacity) {
+    pthread_mutex_lock(&hp_data_lock);
+    int64_t result = -1;
+    for (size_t i = 0; i < hp_restored.len;) {
+        uint32_t sizes[2];
+        char *p = hp_restored.data + i;
+        memcpy(sizes, p, 8);
+        size_t record = 8 + sizes[0] + sizes[1];
+        if (len == sizes[0] && !memcmp(key, p + 8, len)) {
+            result = sizes[1];
+            if (data && capacity >= sizes[1]) {
+                memcpy(data, p + 8 + len, sizes[1]);
+                hp_restored.len -= record;
+                memmove(p, p + record, hp_restored.len - i);
+            }
+            break;
+        }
+        i += record;
+    }
+    pthread_mutex_unlock(&hp_data_lock);
+    return result;
+}
+
+/* A late callback owns its private sink until it exits. Never cancel user
+ * code or let a timed-out writer access the socket or its next response. */
+static atomic_bool hp_preparing;
+struct hp_job {
+    pthread_mutex_t lock;
+    pthread_cond_t done;
+    bool finished, abandoned;
+    struct hp_event event;
+};
+static void hp_job_free(struct hp_job *j) {
+    pthread_mutex_destroy(&j->lock);
+    pthread_cond_destroy(&j->done);
+    free(j->event.state.data);
+    free(j);
+    atomic_store(&hp_preparing, false);
+}
+static void *hp_prepare_worker(void *arg) {
+    struct hp_job *j = arg;
+    hp_dispatch(KEEL_HP_OP_PREPARE_RESTART, &j->event);
+    pthread_mutex_lock(&j->lock);
+    j->finished = true;
+    bool abandoned = j->abandoned;
+    pthread_cond_signal(&j->done);
+    pthread_mutex_unlock(&j->lock);
+    if (abandoned) hp_job_free(j);
+    return NULL;
+}
+static int hp_prepare(void **out, uint32_t *len) {
+    if (atomic_exchange(&hp_preparing, true)) return KEEL_HP_TIMEOUT;
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += 200000000;
+    if (until.tv_nsec >= 1000000000) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000;
+    }
+    struct hp_job *j = calloc(1, sizeof(*j));
+    if (!j) {
+        atomic_store(&hp_preparing, false);
+        return KEEL_HP_INVALID;
+    }
+    pthread_mutex_init(&j->lock, NULL);
+    pthread_cond_init(&j->done, NULL);
+    pthread_t t;
+    if (pthread_create(&t, NULL, hp_prepare_worker, j)) {
+        hp_job_free(j);
+        return KEEL_HP_INVALID;
+    }
+    pthread_detach(t);
+    pthread_mutex_lock(&j->lock);
+    while (!j->finished && !pthread_cond_timedwait(&j->done, &j->lock, &until)) {
+    }
+    bool finished = j->finished;
+    j->abandoned = !finished;
+    pthread_mutex_unlock(&j->lock);
+    if (!finished) return KEEL_HP_TIMEOUT;
+    *len = j->event.state.len;
+    *out = j->event.state.data;
+    j->event.state.data = NULL;
+    hp_job_free(j);
+    return KEEL_HP_OK;
+}
+
 static int hp_commit(keel_dev_ctx_t *ctx, const keel_hp_batch_t *b, size_t len, uint64_t *epoch) {
     if (len < sizeof(*b) || !b->transaction || !b->count || b->reserved || !b->segments ||
         b->segments > KEEL_HP_MAX_SEGS)
@@ -437,6 +629,8 @@ static int hp_commit(keel_dev_ctx_t *ctx, const keel_hp_batch_t *b, size_t len, 
     ctx->mapped_bytes += s->total_bytes;
     ctx->in_flight_slab_id = 0;
     *epoch = s->epoch = atomic_fetch_add_explicit(&ctx->epoch, 1, memory_order_release) + 1;
+    struct hp_event event = {.ctx = ctx, .pairs = pairs, .count = b->count};
+    hp_dispatch(KEEL_HP_OP_COMMIT_BATCH, &event);
     return KEEL_HP_OK;
 }
 
@@ -499,6 +693,37 @@ static int hp_v2(keel_dev_ctx_t *ctx, keel_hp_msg_hdr_t hdr) {
     case KEEL_HP_OP_COMMIT_BATCH:
         r.status = hp_commit(ctx, buf, n, &r.epoch);
         if (r.status) hp_rollback(ctx);
+        break;
+    case KEEL_HP_OP_RELOAD_STATUS:
+    case KEEL_HP_OP_ASSET_CHANGED:
+        if (n && memchr(buf, 0, n) == (char *)buf + n - 1) {
+            struct hp_event event = {.ctx = ctx, .text = buf};
+            hp_dispatch(hdr.opcode, &event);
+            r.status = 0;
+        }
+        break;
+    case KEEL_HP_OP_WATCH_ASSETS:
+        if (n) break;
+        pthread_mutex_lock(&hp_data_lock);
+        if (!hp_globs.len || (owned = malloc(hp_globs.len))) {
+            if (owned) memcpy(owned, hp_globs.data, hp_globs.len);
+            r.payload_len = hp_globs.len;
+            out = owned;
+            r.status = 0;
+        }
+        pthread_mutex_unlock(&hp_data_lock);
+        break;
+    case KEEL_HP_OP_PREPARE_RESTART:
+        if (!n) {
+            r.status = hp_prepare(&owned, &r.payload_len);
+            out = owned;
+        }
+        break;
+    case KEEL_HP_OP_RESTORE_STATE:
+        if (hp_restore(buf, n)) {
+            buf = NULL;
+            r.status = 0;
+        }
         break;
     default:
         break;
@@ -780,6 +1005,71 @@ void keel_hp_direct_stop(void) {
     keel_hp_shutdown(&hp_direct_ctx, hp_direct_path);
 }
 #endif
+
+#ifdef __APPLE__
+extern const keel_hp_manifest_t __kova_hp_manifest_v2 __attribute__((weak_import));
+#else
+extern const keel_hp_manifest_t __kova_hp_manifest_v2 __attribute__((weak));
+#endif
+static pthread_t hp_listener;
+static atomic_bool hp_running;
+static char hp_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+static void *hp_run(void *arg) {
+    while (atomic_load(&hp_running))
+        keel_hp_poll_once(arg, 25);
+    return NULL;
+}
+static void hp_stop(void) {
+    if (!atomic_exchange(&hp_running, false)) return;
+    pthread_join(hp_listener, NULL);
+    /* Other threads (including the one calling exit) can still have frames
+     * in committed code. The OS will release those mappings at process exit. */
+    for (size_t i = 0; i < hp_auto.epoch; i++)
+        hp_auto.slabs[i].active = 0;
+    keel_hp_shutdown(&hp_auto, hp_path);
+}
+static int hp_hex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static int hp_ready_fd(void) {
+    const char *s = getenv("KOVA_HOTPATCH_READY_FD");
+    if (!s || !*s) return -1;
+    char *end;
+    long fd = strtol(s, &end, 10);
+    return *end || fd < 0 || fd > INT_MAX ? -1 : (int)fd;
+}
+void kova_hp_auto_bootstrap(void) {
+    const char *path = getenv("KOVA_HOTPATCH_SOCK"), *token = getenv("KOVA_HOTPATCH_COOKIE");
+    if (!path || !token || atomic_load(&hp_running)) return;
+    int ready = hp_ready_fd();
+    uint8_t cookie[16] = {0};
+    bool valid = *path && strlen(path) < sizeof hp_path && strlen(token) == 32;
+    for (int i = 0; valid && i < 16; i++) {
+        int a = hp_hex(token[i * 2]), b = hp_hex(token[i * 2 + 1]);
+        if (a < 0 || b < 0)
+            valid = false;
+        else
+            cookie[i] = (uint8_t)(16 * a + b);
+    }
+    if (valid) strcpy(hp_path, path);
+    unsetenv("KOVA_HOTPATCH_SOCK");
+    unsetenv("KOVA_HOTPATCH_COOKIE");
+    unsetenv("KOVA_HOTPATCH_READY_FD");
+    if (valid && !keel_hp_init_v2(&hp_auto, hp_path, cookie, &__kova_hp_manifest_v2)) {
+        atomic_store(&hp_running, true);
+        if (atexit(hp_stop) || pthread_create(&hp_listener, NULL, hp_run, &hp_auto)) {
+            atomic_store(&hp_running, false);
+            keel_hp_shutdown(&hp_auto, hp_path);
+        } else if (ready >= 0) {
+            while (write(ready, "1", 1) < 0 && errno == EINTR) {
+            }
+        }
+    }
+    if (ready >= 0) close(ready);
+}
 
 #endif /* _WIN32 */
 
