@@ -1,0 +1,272 @@
+package main
+
+import std.bytes.{Bytes}
+import std.http.h2_sansio.{H2Session, H2Config, H2Err, H2EventKind, h2_backend_name}
+import std.http.quic_sansio.{QuicConn, QuicConfig, QuicErr, QuicReadKind, quic_backend_name}
+
+extern "C" fn keel_rt_h2_feed_bytes(p: *mut u8, data: *const u8, n: usize) -> i64
+extern "C" fn keel_rt_quic_next_timeout_ns(p: *mut u8) -> i64
+
+@test
+fn invalid_abi_handles() -> void {
+    let missing = unsafe(mem) { ptr.from_addr[*mut u8](0) }
+    let data = "x"
+    let h2 = unsafe(ffi) { keel_rt_h2_feed_bytes(missing, data.as_bytes().as_ptr(), 1) }
+    let quic = unsafe(ffi) { keel_rt_quic_next_timeout_ns(missing) }
+    assert(h2 == -1 && quic == -1)
+}
+
+fn pair(mut out: Bytes, name: String, value: String) -> void {
+    out.append_str(name) catch { assert(false) }
+    out.push_byte(0) catch { assert(false) }
+    out.append_str(value) catch { assert(false) }
+    out.push_byte(0) catch { assert(false) }
+}
+
+fn request_headers() -> Bytes {
+    let mut out = Bytes.new()
+    pair(mut out, ":method", "POST")
+    pair(mut out, ":scheme", "https")
+    pair(mut out, ":authority", "sansio.test")
+    pair(mut out, ":path", "/")
+    return out
+}
+
+fn response_headers() -> Bytes {
+    let mut out = Bytes.new()
+    pair(mut out, ":status", "200")
+    return out
+}
+
+fn transfer(mut from: H2Session, mut to: H2Session) -> Result[void, H2Err] {
+    let mut i = 0
+    while i < 100 {
+        let wire = from.drain_bytes(7)?
+        if wire.is_empty() { return Ok(void) }
+        let consumed = to.feed_bytes(wire.as_slice())?
+        assert(consumed == wire.len())
+        i = i + 1
+    }
+    return Err(H2Err.Limit)
+}
+
+fn exchange() -> Result[void, H2Err] {
+    let config = H2Config.new(32, 65535, 16384)?
+    if h2_backend_name() == "none" {
+        match config.client() {
+            Err(H2Err.Unavailable) => {},
+            _ => assert(false),
+        }
+        match config.server() {
+            Err(H2Err.Unavailable) => {},
+            _ => assert(false),
+        }
+        return Ok(void)
+    }
+    assert(h2_backend_name() == "nghttp2")
+    let mut client = config.client()?
+    let mut server = config.server()?
+    let empty = ""
+    match client.feed_bytes(empty.as_bytes()) {
+        Err(H2Err.Invalid) => {},
+        _ => assert(false),
+    }
+    let bad = "bad"
+    match client.submit_request(bad.as_bytes(), true) {
+        Err(H2Err.Invalid) => {},
+        _ => assert(false),
+    }
+    let initial = client.poll_event(64)?
+    assert(initial.kind == H2EventKind.WantWrite)
+    transfer(mut client, mut server)?
+    transfer(mut server, mut client)?
+    transfer(mut client, mut server)?
+    let req = request_headers()
+    let id = client.submit_request(req.as_slice(), false)?
+    assert(id == 1)
+    transfer(mut client, mut server)?
+    let body = "abc"
+    client.submit_data(id, body.as_bytes(), true)?
+    transfer(mut client, mut server)?
+    match server.poll_event(1) {
+        Err(H2Err.Limit) => {},
+        _ => assert(false),
+    }
+    let mut fields = 0
+    let mut bytes = Bytes.new()
+    let mut ended = false
+    while !ended {
+        let ev = server.poll_event(256)?
+        assert(ev.stream_id == id)
+        if ev.kind == H2EventKind.Headers {
+            if !ev.payload.is_empty() { fields = fields + 1 }
+        } else {
+            assert(ev.kind == H2EventKind.Data)
+            bytes.append(ev.payload.as_slice()) catch { return Err(H2Err.System) }
+            ended = ev.detail == 1
+        }
+    }
+    let text = bytes.to_str() catch { return Err(H2Err.Invalid) }
+    assert(fields == 4 && text == body)
+    let resp = response_headers()
+    server.submit_response(id, resp.as_slice(), true)?
+    transfer(mut server, mut client)?
+    let status = client.poll_event(64)?
+    assert(status.kind == H2EventKind.Headers && status.payload.len() == resp.len())
+    let marker = client.poll_event(64)?
+    assert(marker.kind == H2EventKind.Headers && marker.detail == 1)
+    let close = client.poll_event(64)?
+    assert(close.kind == H2EventKind.StreamClose && close.detail == 0)
+    let idle = client.poll_event(64)?
+    assert(idle.kind == H2EventKind.WantRead)
+    return Ok(void)
+}
+
+@test
+fn http2_sansio() -> void {
+    match H2Config.new(0, 1, 16384) {
+        Err(H2Err.Invalid) => {},
+        _ => assert(false),
+    }
+    match H2Config.new(1, -1, 16384) {
+        Err(H2Err.Invalid) => {},
+        _ => assert(false),
+    }
+    match H2Config.new(1, 65535, 16777216) {
+        Err(H2Err.Invalid) => {},
+        _ => assert(false),
+    }
+    exchange() catch { assert(false) }
+}
+
+// Same test-only trust chain as tests/tls/m27_tls_sansio_test.kova.
+fn test_ca_pem() -> String {
+    return "-----BEGIN CERTIFICATE-----\n" +
+        "MIIBfTCCASKgAwIBAgIUJyNkvVgW76sAOr0GKYRLYWHbH/AwCgYIKoZIzj0EAwIw\n" +
+        "GzEZMBcGA1UEAwwQS2VlbCBNMjcgVGVzdCBDQTAgFw0yNjEyMTgwMTM1MzZaGA8y\n" +
+        "MTI2MTEyNDAxMzUzNlowGzEZMBcGA1UEAwwQS2VlbCBNMjcgVGVzdCBDQTBZMBMG\n" +
+        "ByqGSM49AgEGCCqGSM49AwEHA0IABASkbNeJX0gaZDsWMZpQu3cRBbQWKRY7BpA6\n" +
+        "TEt3nP10s5Nmd/h54I6BJm5UM6hXLN/m0AtXbqJEMeNm730QpJGjQjBAMB0GA1Ud\n" +
+        "DgQWBBRtOwEylR6Gh8yiVAd5Srt0tzIpAzAPBgNVHRMBAf8EBTADAQH/MA4GA1Ud\n" +
+        "DwEB/wQEAwIBBjAKBggqhkjOPQQDAgNJADBGAiEAkjd80FvEPcAyfabJ/CXX2+Ka\n" +
+        "/qYGjnqPGX7tIoBCVpICIQCKVbos0/Z2cG5uJtpl3qHazDh49toV+l5FrEwBYpOH\n" +
+        "yg==\n" +
+        "-----END CERTIFICATE-----\n"
+}
+
+fn test_server_cert_pem() -> String {
+    return "-----BEGIN CERTIFICATE-----\n" +
+        "MIIBkDCCATagAwIBAgIUDV58U5G+5ihFuF4fL9Y+MKutAO0wCgYIKoZIzj0EAwIw\n" +
+        "GzEZMBcGA1UEAwwQS2VlbCBNMjcgVGVzdCBDQTAgFw0yNjEyMTgwMTM1MzZaGA8y\n" +
+        "MTI2MTEyNDAxMzUzNlowFjEUMBIGA1UEAwwLc2Fuc2lvLnRlc3QwWTATBgcqhkjO\n" +
+        "PQIBBggqhkjOPQMBBwNCAAS7Awo4BOfmczxijxKKeDyVsViZJkTun87WZwH7sge6\n" +
+        "P7CBQJ386AXaHkaCaji0iOaqDM3Yp82Kf/anqiF0zLzio1swWTAJBgNVHRMEAjAA\n" +
+        "MA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAnBgNVHREEIDAe\n" +
+        "ggtzYW5zaW8udGVzdIIJbG9jYWxob3N0hwR/AAABMAoGCCqGSM49BAMCA0gAMEUC\n" +
+        "IBNDO5ZcB4jeY6TGeOUdo0kiRB3ttx3f/e7cDDiwqMUCAiEAjD9eilIcVR37nUC/\n" +
+        "uFRr4qpXemcYgxM1uTQs5bXtswE=\n" +
+        "-----END CERTIFICATE-----\n"
+}
+
+fn test_server_key_pem() -> String {
+    return "-----BEGIN EC PRIVATE KEY-----\n" +
+        "MHcCAQEEIMnc+R2EmmkS2U2x8NxLlYmftlAKoNz1BC2iLl6ycqWuoAoGCCqGSM49\n" +
+        "AwEHoUQDQgAEuwMKOATn5nM8Yo8Sing8lbFYmSZE7p/O1mcB+7IHuj+wgUCd/OgF\n" +
+        "2h5Ggmo4tIjmqgzN2KfNin/2p6ohdMy84g==\n" +
+        "-----END EC PRIVATE KEY-----\n"
+}
+
+fn datagram(mut from: QuicConn, mut to: QuicConn, now: i64) -> Result[void, QuicErr] {
+    let deadline = from.next_timeout_ns()?
+    if deadline <= now { from.handle_expiry(now)? }
+    let packet = from.drain_datagram(now)?
+    if !packet.is_empty() { to.feed_datagram(packet.as_slice(), now)? }
+    return Ok(void)
+}
+
+fn http3_exchange() -> Result[void, QuicErr] {
+    let ca = test_ca_pem()
+    let cc = QuicConfig.client("sansio.test", ca.as_bytes())?
+    let cert = test_server_cert_pem()
+    let key = test_server_key_pem()
+    let sc = QuicConfig.server(cert.as_bytes(), key.as_bytes())?
+    if quic_backend_name() == "none" {
+        match cc.connect() {
+            Err(QuicErr.Unavailable) => {},
+            _ => assert(false),
+        }
+        match sc.connect() {
+            Err(QuicErr.Unavailable) => {},
+            _ => assert(false),
+        }
+        return Ok(void)
+    }
+    assert(quic_backend_name() == "ngtcp2+nghttp3")
+    let mut client = cc.connect()?
+    let mut server = sc.connect()?
+    match client.drain_datagram(-1) {
+        Err(QuicErr.Invalid) => {},
+        _ => assert(false),
+    }
+    let mut sent = false
+    let mut received = false
+    let mut now: i64 = 0
+    while now < 1000000000 {
+        now = now + 1000000
+        datagram(mut client, mut server, now)?
+        datagram(mut server, mut client, now)?
+        if !sent {
+            match client.open_stream() {
+                Ok(id) => {
+                    let req = request_headers()
+                    client.submit_headers(id, req.as_slice(), false)?
+                    let body = "abc"
+                    let n = client.write_stream(id, body.as_bytes(), true)?
+                    assert(n == 3)
+                    sent = true
+                },
+                Err(QuicErr.Again) => {},
+                Err(e) => { return Err(e) },
+            }
+        }
+        match server.read_stream() {
+            Ok(ev) => {
+                if ev.kind == QuicReadKind.Data {
+                    let text = ev.payload.to_str() catch { return Err(QuicErr.Invalid) }
+                    assert(text == "abc")
+                    received = true
+                }
+                if ev.kind == QuicReadKind.Fin {
+                    let resp = response_headers()
+                    server.submit_headers(ev.stream_id, resp.as_slice(), true)?
+                }
+            },
+            Err(QuicErr.Again) => {},
+            Err(e) => { return Err(e) },
+        }
+        match client.read_stream() {
+            Ok(ev) => {
+                if ev.kind == QuicReadKind.Fin {
+                    assert(received && ev.stream_id == 0)
+                    client.close_conn(0)?
+                    let close = client.drain_datagram(now)?
+                    assert(!close.is_empty())
+                    return Ok(void)
+                }
+            },
+            Err(QuicErr.Again) => {},
+            Err(e) => { return Err(e) },
+        }
+    }
+    return Err(QuicErr.Limit)
+}
+
+@test
+fn quic_sansio() -> void {
+    let bad = "bad"
+    match QuicConfig.client("", bad.as_bytes()) {
+        Err(QuicErr.Invalid) => {},
+        _ => assert(false),
+    }
+    http3_exchange() catch { assert(false) }
+}
