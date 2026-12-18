@@ -1,0 +1,154 @@
+//! Regression tests for Brotli singleton code-length alphabets (RFC 7932 §3.5)
+//! and Deflate strict/non-strict Huffman code-length tree completeness (RFC 1951 §3.2.7).
+
+package tests.std_compress.huffman_code_length_test
+
+import std.bytes.{Bytes}
+import std.compress
+import std.encoding.{hex_decode}
+
+fn decode_hex(hex: String) -> Bytes {
+    let raw_bs = hex_decode(hex) catch {
+        assert_eq(0, 1)
+        return Bytes.new()
+    }
+    let raw_bytes = raw_bs.to_bytes() catch {
+        assert_eq(0, 1)
+        return Bytes.new()
+    }
+    return raw_bytes
+}
+
+fn expect_brotli_ok(hex: String, expected: String) -> void {
+    let wire = decode_hex(hex)
+    defer wire.drop()
+    let out = brotli_decompress_bytes(wire.as_slice(), DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer out.drop()
+    let exp = Bytes.from_str(expected) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer exp.drop()
+    assert_eq(if out.eq(exp.as_slice()) { 1 } else { 0 }, 1)
+}
+
+fn expect_brotli_malformed(hex: String) -> void {
+    let wire = decode_hex(hex)
+    defer wire.drop()
+    let res = brotli_decompress_bytes(wire.as_slice(), DecompressLimits.default())
+    match res {
+        Ok(move b) => {
+            b.drop()
+            assert_eq(0, 1)
+        },
+        Err(CompressErr.Malformed) => {},
+        Err(_) => {
+            assert_eq(0, 1)
+        },
+    }
+}
+
+fn expect_deflate_ok(hex: String, expected: String) -> void {
+    let wire = decode_hex(hex)
+    defer wire.drop()
+    let out = deflate_decompress_bytes(wire.as_slice(), DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer out.drop()
+    let exp = Bytes.from_str(expected) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer exp.drop()
+    assert_eq(if out.eq(exp.as_slice()) { 1 } else { 0 }, 1)
+}
+
+fn expect_deflate_malformed(hex: String) -> void {
+    let wire = decode_hex(hex)
+    defer wire.drop()
+    let res = deflate_decompress_bytes(wire.as_slice(), DecompressLimits.default())
+    match res {
+        Ok(move b) => {
+            b.drop()
+            assert_eq(0, 1)
+        },
+        Err(CompressErr.Malformed) => {},
+        Err(_) => {
+            assert_eq(0, 1)
+        },
+    }
+}
+
+fn verify_brotli_singleton_code_lengths() -> void {
+    // 1. Valid RFC 7932 §3.5 singleton code-length alphabet (HSKIP=0, single_cl=8 with v=1):
+    //    reads all 18 code-length entries, consumes zero extra bits per literal length,
+    //    assigns length 8 to all 256 literals, and decodes "Kova".
+    expect_brotli_ok("62000000000000070004080148dbbb1902", "Kova")
+
+    // 2. Valid singleton code-length alphabet with HSKIP=2 and non-1 code length (single_cl=8, v=4):
+    //    decodes "Test" without reading extra code-length symbol bits.
+    expect_brotli_ok("6200000008001000102004a062eaec02", "Test")
+}
+
+fn verify_brotli_invalid_code_length_trees() -> void {
+    // 1. Zero non-zero code-length symbols (num_codes == 0)
+    expect_brotli_malformed("620000000000000000014200d2f66e86")
+
+    // 2. Oversubscribed code-length tree (space < 0: lengths [1, 2, 1])
+    expect_brotli_malformed("6200000070bb002100697b3743")
+
+    // 3. Multi-symbol incomplete code-length tree (num_codes == 2, space == 16 != 0)
+    expect_brotli_malformed("62000000b00100000004080148dbbb1902")
+
+    // 4. Singleton code-length symbol (single_cl=15) producing an incomplete final complex prefix tree
+    expect_brotli_malformed("6200000000000000c005080148dbbb1902")
+
+    // 5. Truncated singleton code-length alphabet before all 18 entries are read
+    expect_brotli_malformed("620000000000")
+}
+
+fn verify_deflate_code_length_completeness() -> void {
+    // 1. Valid RFC 1951 dynamic block with complete code-length tree and
+    //    single-symbol distance tree of length 1 (non-strict exception) -> "aaaa".
+    expect_deflate_ok("0dc0010900000080a0adfe3f515a", "aaaa")
+
+    // 2. Valid RFC 1951 dynamic block with complete code-length tree,
+    //    empty distance tree, and single-symbol EOB literal tree of length 1 -> "".
+    expect_deflate_ok("05c0810800000000207feb03", "")
+
+    // 3. Invalid dynamic block with single-symbol length-1 code-length tree
+    //    (must be rejected by strict_full completeness check).
+    expect_deflate_malformed("050000040000")
+
+    // 4. Invalid dynamic block with multi-symbol incomplete code-length tree.
+    expect_deflate_malformed("050024000000")
+
+    // 5. Truncated dynamic Deflate header.
+    expect_deflate_malformed("0dc00109")
+}
+
+@test("Brotli singleton code-length alphabets decode without extra symbol bits")
+fn test_brotli_singleton_code_lengths() -> void {
+    verify_brotli_singleton_code_lengths()
+}
+
+@test("Brotli rejects zero, oversubscribed, incomplete, and truncated code-length trees")
+fn test_brotli_invalid_code_length_trees() -> void {
+    verify_brotli_invalid_code_length_trees()
+}
+
+@test("Deflate enforces strict_full code-length trees while preserving RFC single/empty exceptions")
+fn test_deflate_code_length_completeness() -> void {
+    verify_deflate_code_length_completeness()
+}
+
+fn main() -> i64 {
+    verify_brotli_singleton_code_lengths()
+    verify_brotli_invalid_code_length_trees()
+    verify_deflate_code_length_completeness()
+    return 0
+}
