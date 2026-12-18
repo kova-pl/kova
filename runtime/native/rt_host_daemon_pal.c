@@ -1,0 +1,167 @@
+// POSIX primitives for the compiler coordinator. Policy lives in compiler/daemon_*.kova.
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#ifndef _WIN32
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdlib.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
+
+int kd_lock(const char *path, int blocking) {
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    while (flock(fd, LOCK_EX | (blocking ? 0 : LOCK_NB))) {
+        if (errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int kd_peer(int fd) {
+#ifdef __linux__
+    struct ucred peer;
+    socklen_t size = sizeof peer;
+    return !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) &&
+           size == sizeof peer && peer.uid == geteuid();
+#else
+    uid_t uid;
+    gid_t gid;
+    return !getpeereid(fd, &uid, &gid) && uid == geteuid();
+#endif
+}
+
+// Each process has one reactor thread. Reset the interest set after every wait.
+static _Thread_local struct pollfd interests[4096];
+static _Thread_local nfds_t count;
+int kd_add(int fd) {
+    if (fd < 0 || count == 4096) return -1;
+    interests[count] = (struct pollfd){fd, POLLIN, 0};
+    return (int)count++;
+}
+int kd_poll(int timeout) {
+    int rc = poll(interests, count, timeout);
+    count = 0;
+    return rc;
+}
+int kd_ready(int i) {
+    return i >= 0 && i < 4096 && interests[i].revents != 0;
+}
+
+int64_t kd_cores(void) { return sysconf(_SC_NPROCESSORS_ONLN); }
+int64_t kd_rss_bytes(int64_t pid) {
+#ifdef __APPLE__
+    struct proc_taskinfo info;
+    if (proc_pidinfo((int)pid, PROC_PIDTASKINFO, 0, &info, sizeof info) == sizeof info)
+        return (int64_t)info.pti_resident_size;
+#elif defined(__linux__)
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%ld/statm", (long)pid);
+    FILE *f = fopen(path, "r");
+    if (f) {
+        long pages = 0;
+        int n = fscanf(f, "%*d %ld", &pages);
+        fclose(f);
+        if (n == 1) return pages * sysconf(_SC_PAGESIZE);
+    }
+#endif
+    return 0;
+}
+
+void kd_kill_pgroup(int64_t pid, int sig) {
+    if (pid > 1) {
+        kill(-(pid_t)pid, sig);
+        if (sig == SIGKILL) while (waitpid((pid_t)pid, NULL, 0) < 0 && errno == EINTR) {}
+    }
+}
+
+int kd_ready_fd(int fd) {
+    char byte = 1;
+    int ok = write(fd, &byte, 1) == 1;
+    close(fd);
+    return ok;
+}
+void kd_worker_init(void) {
+    fcntl(3, F_SETFD, FD_CLOEXEC);
+    fcntl(3, F_SETFL, O_NONBLOCK);
+}
+void kd_flush(void) { fflush(NULL); }
+
+// Child fd 3 is a readiness channel for serve, or a duplex worker channel.
+// Use spawn file actions so the coordinator never redirects its own stdio.
+int64_t kd_spawn_worker(const char *path, uintptr_t argv, uintptr_t env, int *fds) {
+    int pair[3][2] = {{-1,-1},{-1,-1},{-1,-1}};
+    int n = fds ? 3 : 1;
+    pid_t pid = -1;
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    if (posix_spawn_file_actions_init(&actions)) return -1;
+    if (posix_spawnattr_init(&attr)) goto cleanup;
+    sigset_t defaults;
+    sigemptyset(&defaults);
+    sigaddset(&defaults, SIGINT);
+    sigaddset(&defaults, SIGTERM);
+    if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF) ||
+        posix_spawnattr_setsigdefault(&attr, &defaults) ||
+        posix_spawnattr_setpgroup(&attr, 0)) goto done;
+    for (int i = 0; i < n; ++i) {
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair[i])) goto done;
+        for (int j = 0; j < 2; ++j)
+            if (fcntl(pair[i][j], F_SETFD, FD_CLOEXEC)) goto done;
+        if (fcntl(pair[i][0], F_SETFL, O_NONBLOCK) ||
+            posix_spawn_file_actions_adddup2(&actions, pair[i][1], i ? i : 3)) goto done;
+    }
+    for (int i = 0; i < (fds ? 1 : 3); ++i)
+        if (posix_spawn_file_actions_addopen(&actions, i, "/dev/null", O_RDWR, 0)) goto done;
+    if (posix_spawn(&pid, path, &actions, &attr, (char **)argv, (char **)env)) {
+        pid = -1;
+        goto done;
+    }
+    if (fds) {
+        for (int i = 0; i < n; ++i) {
+            fds[i] = pair[i][0];
+            pair[i][0] = -1;
+        }
+    } else {
+        close(pair[0][1]);
+        pair[0][1] = -1;
+        struct pollfd p = {pair[0][0], POLLIN, 0};
+        char byte;
+        if (poll(&p, 1, 10000) <= 0 || read(p.fd, &byte, 1) != 1) {
+            kd_kill_pgroup(pid, SIGKILL);
+            pid = -1;
+        }
+    }
+done:
+    posix_spawnattr_destroy(&attr);
+cleanup:
+    posix_spawn_file_actions_destroy(&actions);
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < 2; ++j)
+            if (pair[i][j] >= 0) close(pair[i][j]);
+    return pid;
+}
+#else
+int kd_lock(const char *p, int b) { return -1; }
+int kd_peer(int fd) { return 0; }
+int kd_add(int fd) { return -1; }
+int kd_poll(int t) { return -1; }
+int kd_ready(int i) { return 0; }
+int64_t kd_cores(void) { return 1; }
+int64_t kd_rss_bytes(int64_t pid) { return 0; }
+void kd_kill_pgroup(int64_t pid, int sig) {}
+int kd_ready_fd(int fd) { return 0; }
+void kd_worker_init(void) {}
+void kd_flush(void) {}
+int64_t kd_spawn_worker(const char *p, uintptr_t a, uintptr_t e, int *f) { return -1; }
+#endif

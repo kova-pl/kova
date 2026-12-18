@@ -885,6 +885,8 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_hotpatch.c
     runtime/native/rt_os_crypto.c
     runtime/native/kova_pal_debug_os.c
+    runtime/native/rt_host_daemon_pal.c
+    runtime/native/kova_pal_fswatch.c
     runtime/native/rt_crypto_openssl.c
     runtime/native/rt_crypto_provider.c
     ${_keel_wasm_crypto_sources}
