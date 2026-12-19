@@ -312,3 +312,298 @@ test("cross_runtime_demand_promotion", async () => {
   assert.equal(rt2.getDiagnosticSummary().peakTotalConcurrency, 0);
   assert.equal(rt2.telemetry.coalescedSingleflightHits, 1);
 });
+
+test("abort_before_fetch_refunds_reservation", async () => {
+  resetSharedCompiledCacheForTests();
+  const a = makeJsAsset("A");
+  const b = makeJsAsset("B");
+  const c = makeJsAsset("C");
+  const manifest = makeManifest("r29-abort-before-fetch", {
+    partA: makePartitionSpec("partA", a, { gzipBytes: 100 }),
+    partB: makePartitionSpec("partB", b, { gzipBytes: 150 }),
+    partC: makePartitionSpec("partC", c, { gzipBytes: 150 }),
+  });
+
+  const fetcher = makeControlledFetcher({ "partA.mjs": a, "partB.mjs": b, "partC.mjs": c });
+  const gateA = fetcher.hold("partA.mjs");
+
+  const rt = createDependencyAwarePrefetchRuntime(manifest, {
+    initialLcpSettled: true,
+    initialRouteEpoch: 1,
+    fetchResource: fetcher.fetchResource,
+    budget: { maxConcurrentLoads: 2, maxPrefetchConcurrency: 1, maxPrefetchGzipBytes: 250 },
+  });
+
+  const prefA = rt.schedulePrefetch("partA", { trigger: "intent", routeEpoch: 1 });
+  await fetcher.waitStarted("partA.mjs");
+
+  // partB reserves 150B (total 250B) and waits in queue before fetch starts.
+  const prefB = rt.schedulePrefetch("partB", { trigger: "intent", routeEpoch: 1 });
+  assert.equal(fetcher.counts["partB.mjs"] || 0, 0);
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 250);
+
+  // partC cannot fit while partA + partB hold 250B.
+  const rejectedC = await rt.schedulePrefetch("partC", { trigger: "intent", routeEpoch: 1 });
+  assert.equal(rejectedC.admitted, false);
+  assert.equal(rejectedC.reason, "prefetch_byte_budget_exceeded");
+
+  // Route change aborts both queued partB (before fetch) and in-flight partA.
+  rt.advanceRouteEpoch(2);
+  assert.equal((await prefB).reason, "aborted_by_route_change");
+  assert.equal((await prefA).reason, "aborted_by_route_change");
+  assert.equal(fetcher.counts["partB.mjs"] || 0, 0);
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 0);
+
+  // Now partC fits cleanly under budget on epoch 2.
+  const admittedC = await rt.schedulePrefetch("partC", { trigger: "intent", routeEpoch: 2 });
+  assert.equal(admittedC.admitted, true);
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 150);
+  gateA.resolve();
+});
+
+test("network_failure_refunds_reservation", async () => {
+  resetSharedCompiledCacheForTests();
+  const a = makeJsAsset("A");
+  const b = makeJsAsset("B");
+  const manifest = makeManifest("r29-network-failure-refund", {
+    partA: makePartitionSpec("partA", a, { gzipBytes: 200 }),
+    partB: makePartitionSpec("partB", b, { gzipBytes: 200 }),
+  });
+
+  let attemptsA = 0;
+  const rt = createDependencyAwarePrefetchRuntime(manifest, {
+    initialLcpSettled: true,
+    budget: { maxConcurrentLoads: 2, maxPrefetchConcurrency: 2, maxPrefetchGzipBytes: 200, maxTransientRetries: 1 },
+    async fetchResource(relPath) {
+      if (relPath === "partA.mjs") {
+        attemptsA += 1;
+        return { status: 404, contentType: "text/plain", bytes: new Uint8Array() };
+      }
+      return { status: 200, contentType: "text/javascript", bytes: b.bytes };
+    },
+  });
+
+  await assert.rejects(
+    () => rt.schedulePrefetch("partA", { trigger: "intent" }),
+    (err) => err.code === "KW_P2_NOT_FOUND_404" && err.attempts === 2
+  );
+  assert.equal(attemptsA, 2);
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 0);
+
+  const resB = await rt.schedulePrefetch("partB", { trigger: "intent" });
+  assert.equal(resB.admitted, true);
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 200);
+});
+
+test("partial_closure_failure_preserves_completed_dependency", async () => {
+  resetSharedCompiledCacheForTests();
+  const dep = makeJsAsset("DEP");
+  const target = makeJsAsset("TARGET");
+  const other = makeJsAsset("OTHER");
+  const manifest = makeManifest("r29-partial-closure-failure", {
+    dep: makePartitionSpec("dep", dep, { gzipBytes: 100 }),
+    target: makePartitionSpec("target", target, { gzipBytes: 200, dependsOn: ["dep"] }),
+    other: makePartitionSpec("other", other, { gzipBytes: 200 }),
+  });
+
+  const rt = createDependencyAwarePrefetchRuntime(manifest, {
+    initialLcpSettled: true,
+    budget: { maxConcurrentLoads: 2, maxPrefetchConcurrency: 2, maxPrefetchGzipBytes: 300, maxTransientRetries: 0 },
+    async fetchResource(relPath) {
+      if (relPath === "dep.mjs") {
+        return { status: 200, contentType: "text/javascript", bytes: dep.bytes };
+      }
+      if (relPath === "target.mjs") {
+        return { status: 403, contentType: "application/json", bytes: new Uint8Array() };
+      }
+      return { status: 200, contentType: "text/javascript", bytes: other.bytes };
+    },
+  });
+
+  await assert.rejects(
+    () => rt.schedulePrefetch("target", { trigger: "intent" }),
+    (err) => err.code === "KW_P2_AUTH_FORBIDDEN_403"
+  );
+
+  // dep (100B) succeeded and must stay accounted; failed target (200B) must be refunded.
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 100);
+
+  // Remaining budget is 200B, so other (200B) fits exactly.
+  const resOther = await rt.schedulePrefetch("other", { trigger: "intent" });
+  assert.equal(resOther.admitted, true);
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 300);
+});
+
+test("shared_dependency_reservation_is_counted_once", async () => {
+  resetSharedCompiledCacheForTests();
+  const dep = makeJsAsset("DEP");
+  const a = makeJsAsset("A");
+  const b = makeJsAsset("B");
+  const manifest = makeManifest("r29-shared-dep-once", {
+    dep: makePartitionSpec("dep", dep, { gzipBytes: 100 }),
+    partA: makePartitionSpec("partA", a, { gzipBytes: 120, dependsOn: ["dep"] }),
+    partB: makePartitionSpec("partB", b, { gzipBytes: 130, dependsOn: ["dep"] }),
+  });
+
+  const depStarted = deferred();
+  const depGate = deferred();
+  const aStarted = deferred();
+  const aGate = deferred();
+  const bStarted = deferred();
+  const bGate = deferred();
+  let failA = true;
+
+  const rt = createDependencyAwarePrefetchRuntime(manifest, {
+    initialLcpSettled: true,
+    budget: { maxConcurrentLoads: 4, maxPrefetchConcurrency: 4, maxPrefetchGzipBytes: 350, maxTransientRetries: 0 },
+    async fetchResource(relPath) {
+      if (relPath === "dep.mjs") {
+        depStarted.resolve();
+        await depGate.promise;
+        return { status: 200, contentType: "text/javascript", bytes: dep.bytes };
+      }
+      if (relPath === "partA.mjs") {
+        aStarted.resolve();
+        await aGate.promise;
+        if (failA) {
+          return { status: 403, contentType: "application/json", bytes: new Uint8Array() };
+        }
+        return { status: 200, contentType: "text/javascript", bytes: a.bytes };
+      }
+      if (relPath === "partB.mjs") {
+        bStarted.resolve();
+        await bGate.promise;
+        return { status: 200, contentType: "text/javascript", bytes: b.bytes };
+      }
+      throw new Error(`unexpected asset ${relPath}`);
+    },
+  });
+
+  // Both closures share dep (100B). Total budget is exactly 100 + 120 + 130 = 350B.
+  const prefA = rt.schedulePrefetch("partA", { trigger: "intent" });
+  await depStarted.promise;
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 220);
+
+  const prefB = rt.schedulePrefetch("partB", { trigger: "intent" });
+  // dep is counted once (100 + 120 + 130 = 350), not twice (450 would exceed 350).
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 350);
+
+  // Release dep -> both partA and partB start; partA fails while partB succeeds.
+  depGate.resolve();
+  await Promise.all([aStarted.promise, bStarted.promise]);
+
+  aGate.resolve();
+  await assert.rejects(() => prefA, (err) => err.code === "KW_P2_AUTH_FORBIDDEN_403");
+  // partA (120B) refunded; dep (100B) completed and partB (130B) still reserved -> 230B.
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 230);
+
+  bGate.resolve();
+  assert.equal((await prefB).admitted, true);
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 230);
+
+  // Retry partA now that it succeeds -> charges 120B once more -> 350B total.
+  failA = false;
+  assert.equal((await rt.schedulePrefetch("partA", { trigger: "intent" })).admitted, true);
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 350);
+});
+
+test("old_epoch_cleanup_preserves_new_reservation", async () => {
+  resetSharedCompiledCacheForTests();
+  const p = makeJsAsset("P");
+  const q = makeJsAsset("Q");
+  const manifest = makeManifest("r29-old-epoch-preserves-new", {
+    partP: makePartitionSpec("partP", p, { gzipBytes: 150 }),
+    partQ: makePartitionSpec("partQ", q, { gzipBytes: 150 }),
+  });
+
+  const firstStarted = deferred();
+  const firstReleaseAfterAbort = deferred();
+  const secondStarted = deferred();
+  const secondRelease = deferred();
+  let callNum = 0;
+
+  const rt = createDependencyAwarePrefetchRuntime(manifest, {
+    initialLcpSettled: true,
+    initialRouteEpoch: 1,
+    budget: { maxConcurrentLoads: 2, maxPrefetchConcurrency: 2, maxPrefetchGzipBytes: 200, maxTransientRetries: 0 },
+    async fetchResource(relPath, { signal }) {
+      if (relPath === "partP.mjs") {
+        callNum += 1;
+        if (callNum === 1) {
+          firstStarted.resolve();
+          // Intentionally delay rejection after abort until epoch 2 has already reserved partP.
+          await firstReleaseAfterAbort.promise;
+          const e = new Error("aborted");
+          e.name = "AbortError";
+          throw e;
+        }
+        secondStarted.resolve();
+        await secondRelease.promise;
+        assert.ok(!signal?.aborted);
+        return { status: 200, contentType: "text/javascript", bytes: p.bytes };
+      }
+      return { status: 200, contentType: "text/javascript", bytes: q.bytes };
+    },
+  });
+
+  const oldPrefetch = rt.schedulePrefetch("partP", { trigger: "intent", routeEpoch: 1 });
+  await firstStarted.promise;
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 150);
+
+  // Switch to epoch 2 and immediately re-request partP BEFORE old epoch cleanup runs.
+  rt.advanceRouteEpoch(2);
+  const newPrefetch = rt.schedulePrefetch("partP", { trigger: "intent", routeEpoch: 2 });
+  await secondStarted.promise;
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 150);
+
+  // Now let the old epoch reject and run its finally cleanup.
+  firstReleaseAfterAbort.resolve();
+  assert.equal((await oldPrefetch).reason, "aborted_by_route_change");
+
+  // Old epoch cleanup MUST NOT revoke epoch 2's active reservation of 150B!
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 150);
+
+  // Because 150B is still reserved by epoch 2, partQ (150B) must NOT fit inside 200B budget.
+  const overBudgetQ = await rt.schedulePrefetch("partQ", { trigger: "intent", routeEpoch: 2 });
+  assert.equal(overBudgetQ.admitted, false);
+  assert.equal(overBudgetQ.reason, "prefetch_byte_budget_exceeded");
+
+  // Completing epoch 2's prefetch keeps partP permanently accounted at 150B.
+  secondRelease.resolve();
+  assert.equal((await newPrefetch).admitted, true);
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 150);
+});
+
+test("aborted_partition_can_retry", async () => {
+  resetSharedCompiledCacheForTests();
+  const p = makeJsAsset("P");
+  const manifest = makeManifest("r29-aborted-can-retry", {
+    partP: makePartitionSpec("partP", p, { gzipBytes: 180 }),
+  });
+
+  const fetcher = makeControlledFetcher({ "partP.mjs": p });
+  const gate1 = fetcher.hold("partP.mjs");
+
+  const rt = createDependencyAwarePrefetchRuntime(manifest, {
+    initialLcpSettled: true,
+    initialRouteEpoch: 1,
+    fetchResource: fetcher.fetchResource,
+    budget: { maxConcurrentLoads: 2, maxPrefetchConcurrency: 2, maxPrefetchGzipBytes: 200 },
+  });
+
+  const firstAttempt = rt.schedulePrefetch("partP", { trigger: "intent", routeEpoch: 1 });
+  await fetcher.waitStarted("partP.mjs");
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 180);
+
+  rt.advanceRouteEpoch(2);
+  assert.equal((await firstAttempt).reason, "aborted_by_route_change");
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 0);
+
+  // Retry on epoch 2 succeeds and accounts 180B accurately.
+  gate1.resolve();
+  const retryAttempt = await rt.schedulePrefetch("partP", { trigger: "intent", routeEpoch: 2 });
+  assert.equal(retryAttempt.admitted, true);
+  assert.equal(retryAttempt.deltaGzip, 180);
+  assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 180);
+  assert.equal(fetcher.counts["partP.mjs"], 2);
+});
