@@ -107,7 +107,6 @@ enum {
     X(void, SSL_set_connect_state, (SSL*)) \
     X(void, SSL_set_accept_state, (SSL*)) \
     X(int, SSL_do_handshake, (SSL*)) \
-    X(int, SSL_is_init_finished, (const SSL*)) \
     X(int, SSL_version, (const SSL*)) \
     X(void, SSL_get0_alpn_selected, (const SSL*, const unsigned char**, unsigned int*)) \
     X(long, SSL_ctrl, (SSL*, int, long, void*)) \
@@ -773,15 +772,17 @@ void keel_tls_sansio_ctx_destroy(keel_tls_sansio_ctx_t* ctx) {
     free(ctx);
 }
 
+/* Project-level client hostname / SNI input budget (255 bytes):
+ * Aligns with RFC 6066 TLS SNI HostName (TLSEXT_MAXLEN_host_name = 255) and
+ * RFC 1035 DNS presentation length ceiling while covering IPv4/IPv6 text literals.
+ * Enforced before scanning, allocating, or copying caller bytes. */
+#define KEEL_TLS_SANSIO_MAX_HOSTNAME_LEN ((size_t)255)
+
 static bool sansio_apply_sni(SSL* ssl, bool verify_peer, const char* sni, size_t sni_len) {
     if (!sni || sni_len == 0) return !verify_peer;
+    if (sni_len > KEEL_TLS_SANSIO_MAX_HOSTNAME_LEN) return false;
     if (memchr(sni, '\0', sni_len) != NULL) return false;
-    char stack_buf[256];
-    char* host = stack_buf;
-    if (sni_len >= sizeof(stack_buf)) {
-        host = malloc(sni_len + 1);
-        if (!host) return false;
-    }
+    char host[KEEL_TLS_SANSIO_MAX_HOSTNAME_LEN + 1];
     memcpy(host, sni, sni_len);
     host[sni_len] = '\0';
 
@@ -811,7 +812,6 @@ static bool sansio_apply_sni(SSL* ssl, bool verify_peer, const char* sni, size_t
         ok = S_CALL(SSL_ctrl)(ssl, S_SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, host) == 1;
 #endif
     }
-    if (host != stack_buf) free(host);
     return ok;
 }
 
@@ -819,13 +819,19 @@ keel_tls_sansio_session_t* keel_tls_sansio_session_create(
     keel_tls_sansio_ctx_t* ctx,
     const char* sni_hostname, size_t sni_len,
     int32_t* out_err) {
-    if (ctx && !ctx->is_server && ctx->verify_peer && (!sni_hostname || sni_len == 0)) {
-        set_out_err(out_err, KEEL_TLS_SANSIO_ERR_INVALID_ARG); /* missing peer identity */
-        return NULL;
-    }
     if (!ctx || (!sni_hostname && sni_len > 0)) {
         set_out_err(out_err, KEEL_TLS_SANSIO_ERR_INVALID_ARG);
         return NULL;
+    }
+    if (!ctx->is_server) {
+        if (ctx->verify_peer && (!sni_hostname || sni_len == 0)) {
+            set_out_err(out_err, KEEL_TLS_SANSIO_ERR_INVALID_ARG); /* missing peer identity */
+            return NULL;
+        }
+        if (sni_len > KEEL_TLS_SANSIO_MAX_HOSTNAME_LEN) {
+            set_out_err(out_err, KEEL_TLS_SANSIO_ERR_INVALID_ARG);
+            return NULL;
+        }
     }
     if (!sansio_ensure_ready()) {
         set_out_err(out_err, KEEL_TLS_SANSIO_ERR_UNAVAILABLE);
@@ -1007,6 +1013,10 @@ int64_t keel_tls_sansio_read_plaintext(
         set_out_err(out_status, KEEL_TLS_SANSIO_OK);
         return 0;
     }
+    if (!session->handshake_done) {
+        set_out_err(out_status, KEEL_TLS_SANSIO_ERR_STATE);
+        return KEEL_TLS_SANSIO_ERR_STATE;
+    }
 
     size_t req = cap;
 #if defined(KEEL_TLS_STATIC_AWS_LC)
@@ -1070,6 +1080,10 @@ int64_t keel_tls_sansio_write_plaintext(
         set_out_err(out_status, KEEL_TLS_SANSIO_OK);
         return 0;
     }
+    if (!session->handshake_done) {
+        set_out_err(out_status, KEEL_TLS_SANSIO_ERR_STATE);
+        return KEEL_TLS_SANSIO_ERR_STATE;
+    }
 
     size_t req = len;
 #if defined(KEEL_TLS_STATIC_AWS_LC)
@@ -1111,7 +1125,7 @@ int64_t keel_tls_sansio_write_plaintext(
 
 int32_t keel_tls_sansio_shutdown(keel_tls_sansio_session_t* session) {
     if (!session) return KEEL_TLS_SANSIO_ERR_INVALID_ARG;
-    if (session->failed) return KEEL_TLS_SANSIO_ERR_STATE;
+    if (session->failed || !session->handshake_done) return KEEL_TLS_SANSIO_ERR_STATE;
 
     S_CALL(ERR_clear_error)();
     int ret = S_CALL(SSL_shutdown)(session->ssl);
@@ -1133,7 +1147,7 @@ int32_t keel_tls_sansio_shutdown(keel_tls_sansio_session_t* session) {
 
 int32_t keel_tls_sansio_is_handshake_complete(const keel_tls_sansio_session_t* session) {
     if (!session) return KEEL_TLS_SANSIO_ERR_INVALID_ARG;
-    return (session->handshake_done || S_CALL(SSL_is_init_finished)(session->ssl) != 0) ? 1 : 0;
+    return session->handshake_done ? 1 : 0;
 }
 
 int32_t keel_tls_sansio_protocol_version(const keel_tls_sansio_session_t* session) {
