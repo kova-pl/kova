@@ -342,6 +342,13 @@ def _convert_test_to_main(test_src: str) -> str:
     return f"{converted}\npub fn main() -> i64 {{\n{calls}\n    return 0\n}}\n"
 
 
+def coverage_fixture(path: Path) -> str:
+    # The shared fixtures predate the compiler's migration to DomainVec.
+    source = path.read_text(encoding="utf-8")
+    source = source.replace("import std.collections.{Vec}", "import stage1.storage.vec.{DomainVec}")
+    return re.sub(r"\bVec\[", "DomainVec[", source)
+
+
 class TestC4FullCoverageGate(unittest.TestCase):
     def _env(self) -> dict[str, str]:
         EXEC_TMP_ROOT.mkdir(parents=True, exist_ok=True)
@@ -364,7 +371,8 @@ class TestC4FullCoverageGate(unittest.TestCase):
             pkg.mkdir()
             for m in (REPO_ROOT / "compiler" / "coverage").glob("*.kova"):
                 shutil.copy2(m, pkg / m.name)
-            shutil.copy2(REPO_ROOT / "tests" / "coverage" / "test_c4_lcov_lsp_e2e.kova", pkg / "test_c4_lcov_lsp_e2e.kova")
+            fixture = REPO_ROOT / "tests" / "coverage" / "test_c4_lcov_lsp_e2e.kova"
+            (pkg / fixture.name).write_text(coverage_fixture(fixture), encoding="utf-8")
 
             res = subprocess.run(
                 [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_c4_lcov_lsp_e2e.kova")],
@@ -400,10 +408,10 @@ import region_contract
 import llvm23_instrprof_covmap
 import native_fast_counter_cache
 import lcov_json_lsp_reporter
-import std.collections.{{Vec}}
+import stage1.storage.vec.{{DomainVec}}
 
 pub fn main() -> i32 {{
-    let files = Vec[String].new()
+    let files = DomainVec[String].new()
     files.push("{src_keel}")
     let covmap = cov_encode_covmap_filenames(files)
 
@@ -411,18 +419,18 @@ pub fn main() -> i32 {{
     let (p1, _t, _f) = cov_emit_if_else(p0, cov_counter_ref(0), 2, 8, 2, 13, 2, 14, 4, 6, true, 4, 12, 6, 6)
     let plan = cov_finalize_fn_plan(p1)
 
-    let vf = Vec[i64].new(); vf.push(0)
+    let vf = DomainVec[i64].new(); vf.push(0)
     let rec = cov_build_covfun_record("keel_fn_decide", covmap.filenames_ref, vf, plan)
-    let recs = Vec[EncodedCovFunRecord].new(); recs.push(rec)
+    let recs = DomainVec[EncodedCovFunRecord].new(); recs.push(rec)
 
     let ir = cov_emit_llvm23_coverage_globals_ir("{TARGET_TRIPLE}", covmap, recs)
     let inc0 = cov_emit_instrprof_increment_ir("keel_fn_decide", plan.structural_func_hash, 2, 0)
     let inc1 = cov_emit_instrprof_increment_ir("keel_fn_decide", plan.structural_func_hash, 2, 1)
 
-    let phys = Vec[i64].new(); phys.push(12); phys.push(9)
+    let phys = DomainVec[i64].new(); phys.push(12); phys.push(9)
     let ptxt = cov_emit_proftext_record("keel_fn_decide", plan.structural_func_hash, phys)
     let snap = cov_evaluate_fast_fn_snapshot("keel_fn_decide", plan, phys)
-    let snaps = Vec[FastFunctionSnapshot].new(); snaps.push(snap)
+    let snaps = DomainVec[FastFunctionSnapshot].new(); snaps.push(snap)
     let sum = cov_aggregate_file_coverage("{src_keel}", snaps)
     let kovar_lcov = cov_export_lcov_info("", sum)
     let kovar_json = cov_export_json_v1(sum, 0)
@@ -524,7 +532,7 @@ pub fn main() -> i32 {{
                 for m in mod_files:
                     shutil.copy2(m, sdir / m.name)
                 runner = sdir / f"__runner_{tf.name}"
-                runner.write_text(_convert_test_to_main(tf.read_text(encoding="utf-8")), encoding="utf-8")
+                runner.write_text(_convert_test_to_main(coverage_fixture(tf)), encoding="utf-8")
                 kir_p = sdir / "raw.kir"
                 subprocess.run(
                     [str(KOVA_BIN), "build", "--release-symbols=line-tables", f"--emit-kir={kir_p}", str(runner), "-o", str(sdir / "u")],
@@ -532,6 +540,7 @@ pub fn main() -> i32 {{
                     env=env,
                     check=True,
                 )
+                self.assertTrue(kir_p.is_file(), f"--emit-kir produced no KIR for {tf.name}")
                 snapshots.append((sdir, instrument_kir_text(kir_p.read_text(encoding="utf-8"), target_modules, reg, "main")))
 
             total_probes = len(reg.id_to_key)
@@ -549,7 +558,7 @@ pub fn main() -> i32 {{
                         str(cov_rt_o),
                         *coverage_link_archives(),
                         str(BUILD_LIB_DIR / "libkeel_crypto_rt.a"),
-                        str(BUILD_LIB_DIR / "libkeel_common.a"),
+                        *map(str, BUILD_LIB_DIR.glob("libkeel_common.a")),
                         "-lm",
                         "-lpthread",
                         "-ldl",
@@ -703,7 +712,7 @@ import region_contract
 import llvm23_instrprof_covmap
 import native_fast_counter_cache
 import lcov_json_lsp_reporter
-import std.collections.{{Vec}}
+import stage1.storage.vec.{{DomainVec}}
 import std.json.{{JsonCursor}}
 
 fn decode_fixture(raw: String) -> String {{
@@ -720,11 +729,11 @@ fn emit_case(label: String, tn_json: String, sf_json: String, sym_json: String, 
     let (p1, _t, _f) = cov_emit_if_else(p0, cov_counter_ref(0), 2, 8, 2, 13, 2, 14, 4, 6, true, 4, 12, 6, 6)
     let plan = cov_finalize_fn_plan(p1)
 
-    let phys = Vec[i64].new()
+    let phys = DomainVec[i64].new()
     phys.push(5)
     phys.push(3)
     let snap = cov_evaluate_fast_fn_snapshot(sym, plan, phys)
-    let snaps = Vec[FastFunctionSnapshot].new()
+    let snaps = DomainVec[FastFunctionSnapshot].new()
     snaps.push(snap)
     let sum = cov_aggregate_file_coverage(sf, snaps)
     let lcov = cov_export_lcov_info(tn, sum)
