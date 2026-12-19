@@ -960,6 +960,77 @@ static void test_images_and_v2(void) {
             "damaged v2 checksum accepted");
 }
 
+extern int32_t kova_pal_debug_offline(const char* path, uint64_t base, uint64_t address,
+                                      char* out, size_t size);
+
+static void test_offline_symbolizer_bounds(const keel_crash_packet_t* packet,
+                                           const char* self_path,
+                                           const char* debug_object) {
+    const char* target = (debug_object && *debug_object) ? debug_object : self_path;
+    const uint64_t base = packet->module_base;
+    const uint64_t address = packet->frames[0] > base ? packet->frames[0] - 1 : packet->frames[0];
+    char out[64];
+    memset(out, 0x5a, sizeof(out));
+
+    require(kova_pal_debug_offline("/no-such-image/test_rt_debug", base, address, NULL, sizeof(out)) == -1,
+            "offline symbolizer accepted NULL output buffer");
+    require(kova_pal_debug_offline("/no-such-image/test_rt_debug", base, address, NULL, 0) == -1,
+            "offline symbolizer accepted NULL output buffer with zero capacity");
+    require(kova_pal_debug_offline("/no-such-image/test_rt_debug", base, address, out, 0) == -1 &&
+                out[0] == 0x5a,
+            "offline symbolizer accepted zero output capacity or modified buffer");
+    require(kova_pal_debug_offline(NULL, base, address, out, sizeof(out)) == -1,
+            "offline symbolizer accepted NULL object path");
+    require(kova_pal_debug_offline("", base, address, out, sizeof(out)) == -1,
+            "offline symbolizer accepted empty object path");
+    if (target && *target) {
+        require(kova_pal_debug_offline(target, base, address, NULL, sizeof(out)) == -1,
+                "offline symbolizer accepted NULL output buffer for valid object");
+        require(kova_pal_debug_offline(target, base, address, out, 0) == -1 && out[0] == 0x5a,
+                "offline symbolizer accepted zero output capacity for valid object");
+    }
+
+#if defined(_WIN32)
+    if (target && *target) {
+        char one[2] = {0x5a, 0x5a};
+        require(kova_pal_debug_offline(target, base, address, one, 1) == -1 && one[1] == 0x5a,
+                "Windows offline symbolizer did not return unavailable for minimum capacity");
+        require(kova_pal_debug_offline(target, base, address, out, sizeof(out)) == -1,
+                "Windows offline symbolizer did not return unavailable");
+    }
+#else
+    if (target && *target) {
+        char full[512];
+        memset(full, 0x5a, sizeof(full));
+        const int32_t full_len = kova_pal_debug_offline(target, base, address, full, sizeof(full));
+        char one[2] = {0x5a, 0x5a};
+        const int32_t one_len = kova_pal_debug_offline(target, base, address, one, 1);
+        if (full_len >= 0) {
+            require((size_t)full_len < sizeof(full) && full[full_len] == '\0' &&
+                        strlen(full) == (size_t)full_len,
+                    "offline symbolizer returned an improperly terminated normal output");
+            require(one_len == 0 && one[0] == '\0' && one[1] == 0x5a,
+                    "offline symbolizer minimum capacity did not write only NUL");
+            if (full_len > 1) {
+                char truncated[9];
+                const size_t cap = (size_t)full_len < sizeof(truncated) - 1
+                                       ? (size_t)full_len
+                                       : sizeof(truncated) - 1;
+                memset(truncated, 0x5a, sizeof(truncated));
+                const int32_t trunc_len =
+                    kova_pal_debug_offline(target, base, address, truncated, cap);
+                require(trunc_len == (int32_t)(cap - 1) && truncated[cap - 1] == '\0' &&
+                            truncated[cap] == 0x5a && memcmp(truncated, full, cap - 1) == 0,
+                        "offline symbolizer truncated output did not match prefix or overflowed");
+            }
+        } else {
+            require(one_len == -1 && one[1] == 0x5a,
+                    "offline symbolizer failed inconsistently with minimum capacity");
+        }
+    }
+#endif
+}
+
 static void test_symbols(keel_crash_packet_t packet, const char* debug_object, const char* stripped_object) {
     char frame[1024];
 #if !defined(_WIN32)
@@ -1091,6 +1162,7 @@ int main(int argc, char** argv) {
     test_crash_handlers();
     test_competing_crashes();
 #endif
+    test_offline_symbolizer_bounds(&virtual_packet, argc > 0 ? argv[0] : NULL, argc > 1 ? argv[1] : NULL);
     test_symbols(virtual_packet, argc > 1 ? argv[1] : NULL, argc > 2 ? argv[2] : NULL);
     puts("rt_debug PASS");
     return 0;
