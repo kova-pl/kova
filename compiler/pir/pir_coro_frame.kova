@@ -1141,21 +1141,66 @@ impl RawPodBuilder {
         self.mark_term()
     }
     pub fn finalize(self, pool: CbpirInternPool, fn_id: u32, replace_pod_idx: u32) -> Result[u32, String] {
+        let res = self.finalize_with_ops(pool, fn_id, replace_pod_idx)?
+        return Ok(res.0)
+    }
+    pub fn finalize_with_ops(self, pool: CbpirInternPool, fn_id: u32, replace_pod_idx: u32) -> Result[(u32, i64), String] {
+        let mut ops: i64 = 0
         let insts_start = cf_u32(pool.insts.len())
         for i in 0..self.insts.len() {
             pool.insts.try_push(self.insts.index_get(i)) catch { return Err("pir_coro_frame: oom insts") }
         }
-        let blocks_start = cf_u32(pool.blocks.len())
-        for bi in 0..self.num_blocks {
-            let bi_u = cf_u32(bi)
-            let es = cf_u32(pool.extra_u32.len())
-            let mut cnt: i64 = 0
-            for k in 0..self.blk_insts.len() {
-                if self.blk_owners.index_get(k) == bi_u {
-                    let _ = pool.push_extra(self.blk_insts.index_get(k))?
-                    cnt += 1
-                }
+        let num_b = self.num_blocks
+        let num_attached = self.blk_insts.len()
+        let mut counts = DomainVec[i64].with_capacity(num_b + 1)
+        defer counts.drop()
+        for _ in 0..num_b {
+            counts.push(0)
+            ops += 1
+        }
+        for k in 0..num_attached {
+            ops += 1
+            let owner = cf_i64(self.blk_owners.index_get(k))
+            if owner >= 0 && owner < num_b {
+                counts.index_set(owner, counts.index_get(owner) + 1)
             }
+        }
+        let mut offsets = DomainVec[i64].with_capacity(num_b + 1)
+        defer offsets.drop()
+        let mut cursors = DomainVec[i64].with_capacity(num_b + 1)
+        defer cursors.drop()
+        let mut total: i64 = 0
+        for bi in 0..num_b {
+            ops += 1
+            offsets.push(total)
+            cursors.push(total)
+            total += counts.index_get(bi)
+        }
+        let mut flat = DomainVec[u32].with_capacity(total + 1)
+        defer flat.drop()
+        for _ in 0..total {
+            flat.push(0)
+            ops += 1
+        }
+        for k in 0..num_attached {
+            ops += 1
+            let owner = cf_i64(self.blk_owners.index_get(k))
+            if owner >= 0 && owner < num_b {
+                let pos = cursors.index_get(owner)
+                flat.index_set(pos, self.blk_insts.index_get(k))
+                cursors.index_set(owner, pos + 1)
+            }
+        }
+        let base_es = pool.extra_u32.len()
+        for i in 0..total {
+            ops += 1
+            let _ = pool.push_extra(flat.index_get(i))?
+        }
+        let blocks_start = cf_u32(pool.blocks.len())
+        for bi in 0..num_b {
+            ops += 1
+            let es = cf_u32(base_es + offsets.index_get(bi))
+            let cnt = counts.index_get(bi)
             pool.blocks.try_push(CbpirBlock {
                 insts_start: es, insts_len: cf_u32(cnt), tail_inst: CBPIR_NONE,
                 cleanups_start: 0, cleanups_len: 0,
@@ -1181,7 +1226,7 @@ impl RawPodBuilder {
         fd.pod_index = pod_idx
         let mut funcs_mut = pool.funcs
         funcs_mut.index_set(cf_i64(fn_id), fd)
-        return Ok(pod_idx)
+        return Ok((pod_idx, ops))
     }
 }
 
