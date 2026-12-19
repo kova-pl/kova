@@ -48,21 +48,28 @@ struct KovaObsParts {
 fn kova_obs_render(e: KovaObsEnvelope, kind: String, p: KovaObsParts, format: String, tokens: i64) -> String {
     let limit = if tokens > 0 && tokens < 512 { tokens * 4 } else { 2048 }
     let target = if limit < 1536 { limit } else { 1536 }
-    let capture = kova_obs_quote(e.capture)
+    let quoted = kova_obs_quote(e.capture)
+    // An oversized label cannot be preserved byte-for-byte. Replace it as
+    // a whole, never expose a prefix, and report the loss in the envelope.
+    let oversized = byte_len(quoted) > 1024 || byte_len(e.capture) > 2048
+    let capture = if oversized { "\"[REDACTED]\"" } else { quoted }
     let coverage = if e.coverage == "complete" || e.coverage == "sampled" { e.coverage } else { "partial" }
     let confidence = if e.confidence == "high" || e.confidence == "medium" { e.confidence } else { "low" }
     let evidence = kova_obs_quote(e.evidence)
+    let mut skip_next = false
     let mut steps = ""
     for step in e.next {
+        if byte_len(step) > 2048 { skip_next = true; break }
         if step != "" {
             if steps != "" { steps = steps + "," }
             steps = steps + kova_obs_quote(step)
         }
     }
+    let clipped = e.truncated || oversized || skip_next || byte_len(e.evidence) > 2048
     if format == "text" {
         let head = f"{kind}  capture={capture}  window={e.window_us}us\n{coverage}  lost={e.lost}  confidence={confidence}"
         let body = head + "\n" + p.title + "\n" + p.summary + "\n" + p.metrics + "\n" + p.context
-        let full = body + f"\nevidence={evidence}  next=[{steps}]  truncated={e.truncated}"
+        let full = body + f"\nevidence={evidence}  next=[{steps}]  truncated={clipped}"
         if byte_len(full) <= target { return full }
         let brief = head + "\n" + p.title + "\n" + p.summary + "\ntruncated=true"
         if byte_len(brief) <= target { return brief }
@@ -78,8 +85,8 @@ fn kova_obs_render(e: KovaObsEnvelope, kind: String, p: KovaObsParts, format: St
         else if level < 4 { out = out + p.detail }
         if level < 3 { out = out + p.nested }
         if level < 5 { out = out + f",\"evidence\":[{evidence}]" }
-        if level == 0 { out = out + f",\"next\":[{steps}]" }
-        out = out + (if level > 0 || e.truncated { ",\"truncated\":true}" } else { ",\"truncated\":false}" })
+        if level == 0 && !skip_next { out = out + f",\"next\":[{steps}]" }
+        out = out + (if level > 0 || clipped { ",\"truncated\":true}" } else { ",\"truncated\":false}" })
         if byte_len(out) <= target { return out }
     }
     return ""
@@ -100,6 +107,18 @@ pub fn kova_obs_incident(e: KovaObsEnvelope, trigger: String, root: String, site
         repro: KovaObsRepro { build: "", workers: 0, site: site, workload_class: "unknown" } }
 }
 
+// Reproduction metadata accepts only a bounded build identifier. In
+// particular, never forward free-form request text as the build label.
+fn kova_obs_build_label(value: String) -> String {
+    if byte_len(value) > 128 { return "\"[REDACTED]\"" }
+    for i in 0..byte_len(value) {
+        let ch = byte_at(value, i)
+        if (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) { continue }
+        if ch != 45 && ch != 46 && ch != 95 { return "\"[REDACTED]\"" }
+    }
+    return kova_obs_quote(value)
+}
+
 pub fn kova_obs_render_incident(c: KovaObsIncidentCard, format: String, tokens: i64) -> String {
     let root = kova_obs_quote(c.root)
     let trigger = kova_obs_quote(c.trigger)
@@ -114,7 +133,7 @@ pub fn kova_obs_render_incident(c: KovaObsIncidentCard, format: String, tokens: 
         if i == 0 { first = chain }
     }
     let r = c.repro
-    let build = kova_obs_quote(r.build)
+    let build = kova_obs_build_label(r.build)
     let workload = if r.workload_class == "cpu" || r.workload_class == "io" || r.workload_class == "mixed" { r.workload_class } else { "unknown" }
     let nested = f",\"repro\":{{\"build\":{build},\"workers\":{r.workers},\"site\":{r.site},\"workload_class\":\"{workload}\"}}"
     let parts = KovaObsParts {
@@ -162,11 +181,25 @@ pub fn kova_obs_render_diff(c: KovaObsDiffLatencyCard, format: String, tokens: i
     let runnable = kova_obs_pair(a.runnable, b.runnable)
     let blocked = kova_obs_pair(a.blocked, b.blocked)
     let other = kova_obs_pair(a.other, b.other)
+    let mut detail_text = f"blocked={blocked} other={other}"
     let mut nested = ""
-    if c.wait != "" { nested = nested + ",\"wait\":" + kova_obs_quote(c.wait) }
-    if c.waker != "" { nested = nested + ",\"waker\":" + kova_obs_quote(c.waker) }
-    if c.has_carrier_occupancy_evidence && c.culprit != "" { nested = nested + ",\"culprit\":" + kova_obs_quote(c.culprit) }
+    if c.wait != "" {
+        let label = kova_obs_quote(c.wait)
+        nested = nested + ",\"wait\":" + label
+        detail_text = detail_text + " wait=" + label
+    }
+    if c.waker != "" {
+        let label = kova_obs_quote(c.waker)
+        nested = nested + ",\"waker\":" + label
+        detail_text = detail_text + " waker=" + label
+    }
+    if c.has_carrier_occupancy_evidence && c.culprit != "" {
+        let label = kova_obs_quote(c.culprit)
+        nested = nested + ",\"culprit\":" + label
+        detail_text = detail_text + " culprit=" + label
+    }
     if c.arena != 0 || c.pool_miss_us != 0 {
+        detail_text = detail_text + f" arena={c.arena} pool_miss={c.pool_miss_us}us (nested)"
         nested = nested + f",\"arena\":{{\"id\":{c.arena},\"pool_miss_us\":{c.pool_miss_us},\"nested\":true}}"
     }
     let parts = KovaObsParts {
@@ -174,7 +207,7 @@ pub fn kova_obs_render_diff(c: KovaObsDiffLatencyCard, format: String, tokens: i
         detail: f",\"cpu\":{cpu},\"runnable\":{runnable},\"blocked\":{blocked},\"other\":{other}",
         extra: "", nested: nested, title: f"operation={op} samples={c.samples}",
         summary: f"p50={a.total}us p99={b.total}us", metrics: f"cpu={cpu} runnable={runnable}",
-        context: f"blocked={blocked} other={other}" + nested }
+        context: detail_text }
     return kova_obs_render(c.envelope, "diff_latency", parts, format, tokens)
 }
 
