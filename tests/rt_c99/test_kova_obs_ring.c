@@ -18,6 +18,11 @@
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
+#ifdef __linux__
+#include <dirent.h>
+#include <signal.h>
+#include <sys/resource.h>
+#endif
 
 static void kova_obs_check_image(const kova_obs_ring_header_t *h) {
     uintptr_t pc = (uintptr_t)&kova_obs_check_image;
@@ -187,6 +192,119 @@ static void kova_obs_check_abrupt_exit(void) {
     assert(snap.count == 4091 && snap.slots[0].task_id == 6 && snap.slots[4089].task_id == 4095);
     assert(!remove(path));
 }
+#ifdef __linux__
+static size_t kova_obs_count_entries(const char *dir_path) {
+    DIR *d = opendir(dir_path);
+    assert(d);
+    size_t count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") && strcmp(ent->d_name, ".."))
+            ++count;
+    }
+    assert(closedir(d) == 0);
+    return count;
+}
+
+static void kova_obs_check_linux_storage_reservation(void) {
+    char dir[] = "/tmp/kova_obs_reserve_XXXXXX";
+    assert(mkdtemp(dir));
+    const char *prev_env = getenv("KOVA_OBS_RING_DIR");
+    char saved_dir[4096];
+    bool had_prev = prev_env != NULL;
+    if (had_prev) {
+        assert(strlen(prev_env) < sizeof(saved_dir));
+        strcpy(saved_dir, prev_env);
+    }
+    assert(setenv("KOVA_OBS_RING_DIR", dir, 1) == 0);
+
+    struct rlimit saved_limit;
+    assert(getrlimit(RLIMIT_FSIZE, &saved_limit) == 0);
+    void (*saved_sigxfsz)(int) = signal(SIGXFSZ, SIG_IGN);
+    assert(saved_sigxfsz != SIG_ERR);
+
+    // Deterministically fail Linux backing storage reservation via RLIMIT_FSIZE.
+    struct rlimit small = {.rlim_cur = 4096, .rlim_max = saved_limit.rlim_max};
+    assert(setrlimit(RLIMIT_FSIZE, &small) == 0);
+
+    size_t fds_before = kova_obs_count_entries("/proc/self/fd");
+    assert(kova_obs_ring_init(77, NULL));
+    assert(!kova_obs_ring_acquire_worker(11));
+    assert(kova_obs_ring_mapped_bytes() == 0);
+    assert(!kova_obs_ring_worker_path(11));
+    assert(!kova_obs_ring_is_frozen());
+    kova_obs_decoded_snapshot_t snap = {.slots = kova_obs_slots, .capacity = 16};
+    assert(!kova_obs_ring_read_worker_snapshot(11, &snap));
+    assert(kova_obs_count_entries(dir) == 0);
+    assert(kova_obs_count_entries("/proc/self/fd") == fds_before);
+
+    // Lift the limit and re-bind the same worker ID.
+    assert(setrlimit(RLIMIT_FSIZE, &saved_limit) == 0);
+    const kova_obs_ring_header_t *h = kova_obs_ring_acquire_worker(11);
+    assert(h && h->worker_id == 11 && h->slot_count == KOVA_OBS_RING_DEFAULT_SLOTS);
+    assert(kova_obs_ring_mapped_bytes() == 131072);
+    const char *wpath = kova_obs_ring_worker_path(11);
+    assert(wpath && strncmp(wpath, dir, strlen(dir)) == 0);
+    struct stat st;
+    assert(stat(wpath, &st) == 0 && st.st_size == 131072);
+    assert((uint64_t)st.st_blocks * 512u >= (uint64_t)st.st_size);
+    assert(kova_obs_count_entries(dir) == 1);
+
+    // A second worker failing reservation must not disturb existing workers or leak files/FDs.
+    assert(setrlimit(RLIMIT_FSIZE, &small) == 0);
+    size_t fds_mid = kova_obs_count_entries("/proc/self/fd");
+    assert(!kova_obs_ring_acquire_worker(12));
+    assert(kova_obs_ring_mapped_bytes() == 131072);
+    assert(!kova_obs_ring_worker_path(12));
+    assert(kova_obs_ring_worker_path(11) == wpath);
+    assert(kova_obs_count_entries(dir) == 1);
+    assert(kova_obs_count_entries("/proc/self/fd") == fds_mid);
+
+    assert(setrlimit(RLIMIT_FSIZE, &saved_limit) == 0);
+    assert(signal(SIGXFSZ, saved_sigxfsz) != SIG_ERR);
+
+    // Re-bind worker 11 and verify normal emit, dump, freeze, shutdown, and decode.
+    assert(kova_obs_ring_acquire_worker(11) == h);
+    kova_obs_emit(KOVA_OBS_EV_TASK_UNPARK, 0x22, 101, 7, 1001, 2002);
+    kova_obs_emit(KOVA_OBS_EV_POLL_END, 0x33, 102, 8, 3003, 4004);
+
+    char dump_path[4096];
+    int dn = snprintf(dump_path, sizeof(dump_path), "%s/merged.kobs", dir);
+    assert(dn > 0 && (size_t)dn < sizeof(dump_path));
+    assert(kova_obs_ring_dump_to_file(dump_path));
+    assert(kova_obs_ring_decode_file(dump_path, &snap));
+    assert(snap.count == 3 && snap.slots[0].event_kind == KOVA_OBS_EV_TIME_EPOCH);
+    assert(snap.slots[1].event_kind == KOVA_OBS_EV_TASK_UNPARK && snap.slots[1].task_id == 101 &&
+           snap.slots[1].arg0 == 1001 && snap.slots[1].arg1 == 2002);
+    assert(snap.slots[2].event_kind == KOVA_OBS_EV_POLL_END && snap.slots[2].task_id == 102 &&
+           snap.slots[2].arg0 == 3003 && snap.slots[2].arg1 == 4004);
+    assert(!remove(dump_path));
+
+    char frozen_path[4096];
+    assert(strlen(wpath) < sizeof(frozen_path));
+    strcpy(frozen_path, wpath);
+    kova_obs_freeze_summary_t summary;
+    assert(kova_obs_ring_freeze(5, 102, &summary));
+    assert(summary.workers == 1 && summary.retained == 3 && summary.dropped == 0 && !summary.flush_errors);
+    kova_obs_ring_shutdown();
+    assert(kova_obs_ring_mapped_bytes() == 0);
+
+    assert(kova_obs_ring_decode_file(frozen_path, &snap));
+    assert(snap.header.worker_id == 11 && (snap.header.flags & KOVA_OBS_FLAG_FROZEN));
+    assert(snap.count == 3);
+    assert(snap.slots[0].event_kind == KOVA_OBS_EV_TASK_UNPARK && snap.slots[0].task_id == 101);
+    assert(snap.slots[1].event_kind == KOVA_OBS_EV_POLL_END && snap.slots[1].task_id == 102);
+    assert(snap.slots[2].event_kind == KOVA_OBS_EV_RING_FREEZE && snap.slots[2].task_id == 102 &&
+           snap.slots[2].arg0 == 5);
+    assert(!remove(frozen_path));
+    assert(rmdir(dir) == 0);
+
+    if (had_prev)
+        assert(setenv("KOVA_OBS_RING_DIR", saved_dir, 1) == 0);
+    else
+        assert(unsetenv("KOVA_OBS_RING_DIR") == 0);
+}
+#endif
 #endif
 
 extern void kova_obs_emit_compile_cache_stat(uint64_t hits, uint64_t misses);
@@ -207,6 +325,9 @@ int main(int argc, char **argv) {
     unsetenv("KOVA_OBS_RING_SLOTS");
     kova_obs_check_dump(argv[0]);
     kova_obs_check_abrupt_exit();
+#ifdef __linux__
+    kova_obs_check_linux_storage_reservation();
+#endif
 #endif
     kova_obs_check_epoch();
     assert(kova_obs_ring_init(42, NULL));
