@@ -23,6 +23,7 @@ import obs_client
 import obs_protocol.{OBS_WIRE_HEADER_SIZE, decode_obs_stub_header}
 import obs_mtls
 import std.bytes.{Bytes}
+import std.mem.buffer.{buffer_slice}
 import std.collections.{Vec}
 import stage1.storage.vec.{DomainVec}
 import std.mem.{ByteSize, ArenaMgr, __alloc_state, __free_state}
@@ -392,12 +393,14 @@ fn kova_obs_window_us(ticks: u64, rate: u64) -> Result[u64,String] {
 
 fn kova_obs_file(o: KovaObsOptions, symbols: String, stores: []String) -> Result[i64, String] {
     let path = str_slice(o.capture, 5, str_len(o.capture))
-    let data = hfc_read_bytes(hps_real(path),4194304) catch { return Err("cannot read local OBS capture") }
-    defer data.drop()
+    let owner = hfc_read_bytes(hps_real(path),4194304) catch { return Err("cannot read local OBS capture") }
+    defer owner.drop()
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(owner.as_mut_ptr())) }
+    let [..data] = buffer_slice[u8](address,owner.len())
     // Only the explicitly named legacy .ring adapter accepts KOVOBS01.
-    if ends_with(path,".ring") && data.len() >= 8 && kova_obs_wire_word(data,0,8) == 0x313053424f564f4b {
+    if ends_with(path,".ring") && data.len() >= 8 && obs_read_le(data,0,8) == 0x313053424f564f4b {
         if str_starts_with(symbols,"file:") { return Err("build_id_missing") }
-        return kova_obs_frozen_memory(o,data)
+        return kova_obs_frozen_memory(o,owner)
     }
     let mut events = Vec[KovaObsRecord].new()
     defer events.drop()
@@ -859,8 +862,10 @@ fn kova_obs_print_event(seq: u64, event: KovaObsRecord, result: KovaObsSymbolRes
 }
 
 fn kova_obs_offline(command: String, path: String, format: String, symbols: String, stores: []String) -> Result[i64,String] {
-    let data = hfc_read_bytes(hps_real(path),4194304) catch { return Err("cannot read local .kobs recording") }
-    defer data.drop()
+    let owner = hfc_read_bytes(hps_real(path),4194304) catch { return Err("cannot read local .kobs recording") }
+    defer owner.drop()
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(owner.as_mut_ptr())) }
+    let [..data] = buffer_slice[u8](address,owner.len())
     let h = kova_obs_header(data)?
     if command == "inspect" { return kova_obs_output(kova_obs_inspect(h,format)) }
     let source = kova_obs_lookup(h.identity,path,symbols,stores)?

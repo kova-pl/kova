@@ -1,7 +1,8 @@
 package kova_stage1
 
 import stage1.storage.bytes.{DomainBytes}
-import kova_obs_core.{KovaObsIdentity, kova_obs_wire_identity, kova_obs_wire_word}
+import kova_obs_core.{KovaObsIdentity, kova_obs_wire_identity}
+import std.mem.buffer.{buffer_slice}
 import kova_obs_symbol_store.{kova_obs_match}
 import kova_obs_cards.{kova_obs_sensitive}
 import std.text.{byte_at, byte_len, byte_slice, replace_all, starts_with, contains}
@@ -11,6 +12,17 @@ pub struct KovaObsSymbolResult { pub status: String, pub loc: String = "", pub f
 // Borrows the immutable sidecar. Validate once, then use offsets directly.
 pub struct KovaObsSymbols {
     data: DomainBytes, rvas: i64, functions: i64, files: i64, strings: i64,
+}
+
+// The validated symbol view retains the client buffer handle. No borrowed
+// slices escape into the lookup table or the shared decoder.
+fn kova_obs_wire_word(data: DomainBytes, offset: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    for i in 0..width {
+        let byte = data.at(offset + width - i - 1) ?? 0
+        value = (value << 8) | builtin.to[u64](byte)
+    }
+    return value
 }
 
 fn kova_obs_index(data: DomainBytes, at: i64) -> i64 {
@@ -23,7 +35,9 @@ pub fn kova_obs_read_symbols(data: DomainBytes, key: KovaObsIdentity) -> Result[
         kova_obs_wire_word(data,68,8) != 0 || kova_obs_wire_word(data,76,4) != 0 {
         return Err("unsupported_format")
     }
-    let actual = kova_obs_wire_identity(data,10,16)?
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(data.as_mut_ptr())) }
+    let [..header] = buffer_slice[u8](address,80)
+    let actual = kova_obs_wire_identity(header,10,16)?
     kova_obs_match(key,actual)?
     if actual.machine > 4 { return Err("unsupported_module") }
     let nl = kova_obs_index(data,48)
