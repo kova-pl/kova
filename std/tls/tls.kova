@@ -10,8 +10,9 @@ import std.internal.rt.{string_base}
 import std.text.scan.{byte_len}
 
 import std.bytes.{Bytes}
+import std.io.{IoErr, Reader, Writer}
 import std.mem.buffer.{BufferManager}
-import std.net.{TcpStream}
+import std.net.{NetErr, TcpStream, net_interruption}
 
 extern "C" fn keel_tls_backend_status() -> i32
 extern "C" fn keel_tls_connect_fd(fd: i64, host: String, ca_file: String, deadline_ns: u64) -> i64
@@ -23,6 +24,7 @@ extern "C" fn keel_tls_config_release(handle: i64) -> void
 extern "C" fn keel_tls_connect_config(fd: i64, config: i64, deadline_ns: u64) -> i64
 extern "C" fn keel_tls_accept_config(fd: i64, config: i64, deadline_ns: u64) -> i64
 extern "C" fn keel_tls_selected_alpn(handle: i64, output: *mut u8, capacity: i64) -> i64
+extern "C" fn keel_tls_read(handle: i64, output: *mut u8, count: i64, deadline: u64) -> i64
 extern "C" fn keel_tls_write(handle: i64, data: *mut u8, length: i64, deadline_ns: u64) -> i64
 extern "C" fn keel_tls_send_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
 extern "C" fn keel_tls_recv_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
@@ -283,4 +285,39 @@ impl TlsStream {
     pub fn abort(self) -> void {
         let _status = unsafe { keel_tls_close(self.handle.raw(), 1) }
     }
+}
+
+fn tls_io_error(error: NetErr) -> IoErr {
+    return match error {
+        NetErr.Canceled => IoErr.Canceled,
+        NetErr.Timeout => IoErr.TimedOut,
+        _ => IoErr.Other,
+    }
+}
+
+fn tls_io_count(count: i64) -> Result[usize, IoErr] {
+    if count < 0 {
+        if let Some(pending) = net_interruption() { return Err(tls_io_error(pending)) }
+        return Err(match count { -6 => IoErr.Canceled, -7 => IoErr.TimedOut, _ => IoErr.Other })
+    }
+    return Ok(builtin.lossy_to[usize](count))
+}
+
+impl Reader for TlsStream {
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        if dst.len() == 0 { return Ok(0) }
+        let output = unsafe { ptr.from_addr[*mut u8](builtin.addr(dst.as_ptr())) }
+        return tls_io_count(unsafe { keel_tls_read(self.runtime_handle(), output, dst.len(), 0) })
+    }
+}
+
+impl Writer for TlsStream {
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        if src.len() == 0 { return Ok(0) }
+        // Match the shared compiler declaration. The native TLS input is const.
+        let input = unsafe { ptr.from_addr[*mut u8](builtin.addr(src.as_ptr())) }
+        return tls_io_count(unsafe { keel_tls_write(self.runtime_handle(), input, src.len(), 0) })
+    }
+
+    pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
 }

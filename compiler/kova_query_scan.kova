@@ -1540,3 +1540,682 @@ pub fn scan_resolve_import_files_from(imp: String, cur_dir: String, roots: Query
     return false
 }
 
+// ── Selective Import Scanner & Demand-Driven `std.*` Sibling Loader ──────────
+
+pub struct ScannedImportSpec {
+    pub path: String,
+    pub is_selective: bool,
+    pub symbols: DomainVec[String],
+}
+
+impl ScannedImportSpec {
+    pub fn destroy(self) -> void {
+        self.symbols.destroy()
+    }
+}
+
+pub struct ScannedPackageDetail {
+    pub pkg_name: String,
+    pub imports: DomainVec[ScannedImportSpec],
+}
+
+impl ScannedPackageDetail {
+    pub fn destroy(self) -> void {
+        let mut i: i64 = 0
+        while i < self.imports.len() {
+            self.imports.index_get(i).destroy()
+            i += 1
+        }
+        self.imports.destroy()
+    }
+}
+
+pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
+    let n = str_len(src)
+    let imports = DomainVec[ScannedImportSpec].with_capacity(8)
+    let mut pkg_name = ""
+    let mut depth: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        i = scan_skip_ws_and_comments(src, n, i)
+        if i >= n { break }
+        let ch = unsafe { keel_str_byte_at_known(src, n, i) }
+        if ch == 34 || ch == 39 {
+            i = scan_skip_quoted(src, n, i, ch)
+            continue
+        }
+        if ch == 123 { // '{'
+            depth += 1
+            i += 1
+            continue
+        }
+        if ch == 125 { // '}'
+            if depth > 0 { depth -= 1 }
+            i += 1
+            continue
+        }
+        if depth > 0 {
+            i += 1
+            while i < n {
+                let c = unsafe { keel_str_byte_at_known(src, n, i) }
+                if c == 123 || c == 125 || c == 34 || c == 39 || c == 47 { break }
+                i += 1
+            }
+            continue
+        }
+        if scan_is_ident_start(ch) {
+            let start = i
+            i += 1
+            while i < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, i) }) { i += 1 }
+            if i < n && unsafe { keel_str_byte_at_known(src, n, i) } == 34 {
+                i = scan_skip_quoted(src, n, i, 34)
+                continue
+            }
+            let word = str_slice(src, start, i)
+            if str_eq(word, "package") && str_eq(pkg_name, "") {
+                let (p, next_i) = scan_read_dotted_path(src, n, i)
+                if !str_eq(p, "") { pkg_name = p }
+                i = next_i
+                continue
+            }
+            if word == "derive" && start > 0 && str_at(src, start - 1) == 64 {
+                let mut pos = scan_skip_ws_and_comments(src, n, i)
+                if pos < n && str_at(src, pos) == 40 {
+                    while pos < n {
+                        let (recipe, end) = scan_read_dotted_path(src, n, pos + 1)
+                        if recipe == "Json" && pkg_name != "std.json" {
+                            imports.push(ScannedImportSpec {
+                                path: "std.json",
+                                is_selective: false,
+                                symbols: DomainVec[String].with_capacity(0),
+                            })
+                        }
+                        pos = scan_skip_ws_and_comments(src, n, end)
+                        if pos >= n || str_at(src, pos) != 44 { break }
+                    }
+                }
+            }
+            if str_eq(word, "import") {
+                let (imp, next_i) = scan_read_dotted_path(src, n, i)
+                let mut cur_pos = next_i
+                let mut is_sel = false
+                let syms = DomainVec[String].with_capacity(4)
+                let after = scan_skip_ws_and_comments(src, n, next_i)
+                if after < n && unsafe { keel_str_byte_at_known(src, n, after) } == 46 {
+                    let brace_pos = scan_skip_ws_and_comments(src, n, after + 1)
+                    if brace_pos < n && unsafe { keel_str_byte_at_known(src, n, brace_pos) } == 123 {
+                        is_sel = true
+                        let mut p = brace_pos + 1
+                        while p < n {
+                            p = scan_skip_ws_and_comments(src, n, p)
+                            if p >= n { is_sel = false; break }
+                            let c = unsafe { keel_str_byte_at_known(src, n, p) }
+                            if c == 125 { p += 1; break }
+                            if c == 42 { is_sel = false; p += 1; continue }
+                            if c == 44 { p += 1; continue }
+                            if scan_is_ident_start(c) {
+                                let s0 = p
+                                p += 1
+                                while p < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, p) }) { p += 1 }
+                                let sym = str_slice(src, s0, p)
+                                if !vec_contains_str(syms, sym) { syms.push(sym) }
+                                let p_after = scan_skip_ws_and_comments(src, n, p)
+                                if p_after < n && scan_is_ident_start(unsafe { keel_str_byte_at_known(src, n, p_after) }) {
+                                    let mut a_end = p_after + 1
+                                    while a_end < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, a_end) }) { a_end += 1 }
+                                    if str_eq(str_slice(src, p_after, a_end), "as") {
+                                        let al_start = scan_skip_ws_and_comments(src, n, a_end)
+                                        let mut al_end = al_start
+                                        while al_end < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, al_end) }) { al_end += 1 }
+                                        p = al_end
+                                    }
+                                }
+                                continue
+                            }
+                            is_sel = false
+                            p += 1
+                        }
+                        if syms.len() == 0 { is_sel = false }
+                        cur_pos = p
+                    }
+                }
+                if !str_eq(imp, "") {
+                    imports.push(ScannedImportSpec {
+                        path: imp,
+                        is_selective: is_sel,
+                        symbols: syms,
+                    })
+                } else {
+                    syms.destroy()
+                }
+                i = cur_pos
+                continue
+            }
+            continue
+        }
+        i += 1
+    }
+    return ScannedPackageDetail { pkg_name: pkg_name, imports: imports }
+}
+
+struct StdFileEntry {
+    path: String,
+    content: String,
+    defs: DomainVec[String],
+    inherent_impls: DomainVec[String],
+    trait_impl_traits: DomainVec[String],
+    trait_impl_types: DomainVec[String],
+    active: bool,
+    idents_scanned: bool,
+}
+
+impl StdFileEntry {
+    fn destroy(self) -> void {
+        self.defs.destroy()
+        self.inherent_impls.destroy()
+        self.trait_impl_traits.destroy()
+        self.trait_impl_types.destroy()
+    }
+}
+
+struct StdDirDemand {
+    dir: String,
+    pkg_name: String,
+    files: DomainVec[StdFileEntry],
+    defined_traits: DomainMap[String, bool],
+    all_defs: DomainMap[String, bool],
+    seen_idents: DomainMap[String, bool],
+    need_full: bool,
+    full_emitted: bool,
+}
+
+impl StdDirDemand {
+    fn destroy(self) -> void {
+        let mut i: i64 = 0
+        while i < self.files.len() {
+            self.files.index_get(i).destroy()
+            i += 1
+        }
+        self.files.destroy()
+        self.defined_traits.destroy()
+        self.all_defs.destroy()
+        self.seen_idents.destroy()
+    }
+}
+
+pub struct StdDemandState {
+    std_dir: String,
+    include_tests: bool,
+    dirs: DomainVec[StdDirDemand],
+    dir_idx: DomainMap[String, i64],
+    file_pkg_cache: DomainMap[String, String],
+}
+
+fn scan_skip_balanced(src: String, n: i64, start: i64, open_ch: i64, close_ch: i64) -> i64 {
+    if start >= n || unsafe { keel_str_byte_at_known(src, n, start) } != open_ch { return start }
+    let mut depth: i64 = 1
+    let mut i = start + 1
+    while i < n && depth > 0 {
+        i = scan_skip_ws_and_comments(src, n, i)
+        if i >= n { break }
+        let ch = unsafe { keel_str_byte_at_known(src, n, i) }
+        if ch == 34 || ch == 39 {
+            i = scan_skip_quoted(src, n, i, ch)
+            continue
+        }
+        if ch == open_ch { depth += 1 }
+        else if ch == close_ch { depth -= 1 }
+        i += 1
+    }
+    return i
+}
+
+fn scan_read_type_leaf(src: String, n: i64, start: i64) -> (String, i64) {
+    let pos = scan_skip_ws_and_comments(src, n, start)
+    if pos >= n || !scan_is_ident_start(unsafe { keel_str_byte_at_known(src, n, pos) }) {
+        return ("", pos)
+    }
+    let (dotted, end_pos) = scan_read_dotted_path(src, n, pos)
+    return (scan_pkg_leaf_name(dotted), end_pos)
+}
+
+fn scan_std_file_decls(path: String, src: String,
+                       defined_traits: DomainMap[String, bool],
+                       all_defs: DomainMap[String, bool]) -> StdFileEntry {
+    let n = str_len(src)
+    let defs = DomainVec[String].with_capacity(16)
+    let inherent_impls = DomainVec[String].with_capacity(4)
+    let trait_impl_traits = DomainVec[String].with_capacity(4)
+    let trait_impl_types = DomainVec[String].with_capacity(4)
+    let mut depth: i64 = 0
+    let mut paren_depth: i64 = 0
+    let mut bracket_depth: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        i = scan_skip_ws_and_comments(src, n, i)
+        if i >= n { break }
+        let ch = unsafe { keel_str_byte_at_known(src, n, i) }
+        if ch == 34 || ch == 39 {
+            i = scan_skip_quoted(src, n, i, ch)
+            continue
+        }
+        if ch == 123 { depth += 1; i += 1; continue }
+        if ch == 125 { if depth > 0 { depth -= 1 }; i += 1; continue }
+        if depth > 0 {
+            i += 1
+            while i < n {
+                let c = unsafe { keel_str_byte_at_known(src, n, i) }
+                if c == 123 || c == 125 || c == 34 || c == 39 || c == 47 { break }
+                i += 1
+            }
+            continue
+        }
+        if ch == 40 { paren_depth += 1; i += 1; continue }
+        if ch == 41 { if paren_depth > 0 { paren_depth -= 1 }; i += 1; continue }
+        if ch == 91 { bracket_depth += 1; i += 1; continue }
+        if ch == 93 { if bracket_depth > 0 { bracket_depth -= 1 }; i += 1; continue }
+        if paren_depth > 0 || bracket_depth > 0 {
+            i += 1
+            continue
+        }
+        if scan_is_ident_start(ch) {
+            let start = i
+            i += 1
+            while i < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, i) }) { i += 1 }
+            if i < n && unsafe { keel_str_byte_at_known(src, n, i) } == 34 {
+                i = scan_skip_quoted(src, n, i, 34)
+                continue
+            }
+            let word = str_slice(src, start, i)
+            if str_eq(word, "package") || str_eq(word, "import") {
+                let (_p, next_i) = scan_read_dotted_path(src, n, i)
+                let after = scan_skip_ws_and_comments(src, n, next_i)
+                if str_eq(word, "import") && after < n && unsafe { keel_str_byte_at_known(src, n, after) } == 46 {
+                    let bpos = scan_skip_ws_and_comments(src, n, after + 1)
+                    if bpos < n && unsafe { keel_str_byte_at_known(src, n, bpos) } == 123 {
+                        i = scan_skip_balanced(src, n, bpos, 123, 125)
+                        continue
+                    }
+                }
+                i = next_i
+                continue
+            }
+            if str_eq(word, "fn") || str_eq(word, "struct") || str_eq(word, "enum") ||
+               str_eq(word, "trait") || str_eq(word, "type") || str_eq(word, "const") {
+                let p = scan_skip_ws_and_comments(src, n, i)
+                if p < n && scan_is_ident_start(unsafe { keel_str_byte_at_known(src, n, p) }) {
+                    let mut end = p + 1
+                    while end < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, end) }) { end += 1 }
+                    let nm = str_slice(src, p, end)
+                    if !vec_contains_str(defs, nm) { defs.push(nm) }
+                    let _ = all_defs.insert(nm, true)
+                    if str_eq(word, "trait") { let _ = defined_traits.insert(nm, true) }
+                    i = end
+                    continue
+                }
+                continue
+            }
+            if str_eq(word, "impl") {
+                let mut p = scan_skip_ws_and_comments(src, n, i)
+                if p < n && unsafe { keel_str_byte_at_known(src, n, p) } == 91 {
+                    p = scan_skip_balanced(src, n, p, 91, 93)
+                }
+                let (first_ty, p1) = scan_read_type_leaf(src, n, p)
+                p = scan_skip_ws_and_comments(src, n, p1)
+                if p < n && unsafe { keel_str_byte_at_known(src, n, p) } == 91 {
+                    p = scan_skip_balanced(src, n, p, 91, 93)
+                    p = scan_skip_ws_and_comments(src, n, p)
+                }
+                let mut is_for = false
+                if p < n && scan_is_ident_start(unsafe { keel_str_byte_at_known(src, n, p) }) {
+                    let mut fend = p + 1
+                    while fend < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, fend) }) { fend += 1 }
+                    if str_eq(str_slice(src, p, fend), "for") {
+                        is_for = true
+                        let (target_ty, p2) = scan_read_type_leaf(src, n, fend)
+                        if !str_eq(first_ty, "") {
+                            trait_impl_traits.push(first_ty)
+                            trait_impl_types.push(target_ty)
+                        }
+                        i = p2
+                        continue
+                    }
+                }
+                if !is_for && !str_eq(first_ty, "") {
+                    if !vec_contains_str(inherent_impls, first_ty) { inherent_impls.push(first_ty) }
+                }
+                i = p
+                continue
+            }
+            continue
+        }
+        i += 1
+    }
+    return StdFileEntry {
+        path: path,
+        content: src,
+        defs: defs,
+        inherent_impls: inherent_impls,
+        trait_impl_traits: trait_impl_traits,
+        trait_impl_types: trait_impl_types,
+        active: false,
+        idents_scanned: false,
+    }
+}
+
+fn scan_std_file_idents_into(src: String, out: DomainMap[String, bool]) -> void {
+    let n = str_len(src)
+    let mut depth: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        i = scan_skip_ws_and_comments(src, n, i)
+        if i >= n { break }
+        let ch = unsafe { keel_str_byte_at_known(src, n, i) }
+        if ch == 34 || ch == 39 {
+            i = scan_skip_quoted(src, n, i, ch)
+            continue
+        }
+        if ch == 123 { depth += 1; i += 1; continue }
+        if ch == 125 { if depth > 0 { depth -= 1 }; i += 1; continue }
+        if scan_is_ident_start(ch) {
+            let start = i
+            i += 1
+            while i < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, i) }) { i += 1 }
+            // Template strings f"...{expr}..." may reference identifiers inside `{...}`:
+            // let the scanner inspect them by advancing past the opening quote on `f"`.
+            if i < n && unsafe { keel_str_byte_at_known(src, n, i) } == 34 {
+                if i - start == 1 && unsafe { keel_str_byte_at_known(src, n, start) } == 102 {
+                    i += 1
+                    while i < n {
+                        let c = unsafe { keel_str_byte_at_known(src, n, i) }
+                        if c == 92 { i += 2; continue }
+                        if c == 34 { i += 1; break }
+                        if c == 123 {
+                            let end_interp = scan_skip_balanced(src, n, i, 123, 125)
+                            scan_std_file_idents_into(str_slice(src, i + 1, if end_interp > i + 1 { end_interp - 1 } else { i + 1 }), out)
+                            i = end_interp
+                            continue
+                        }
+                        i += 1
+                    }
+                    continue
+                }
+                i = scan_skip_quoted(src, n, i, 34)
+                continue
+            }
+            let word = str_slice(src, start, i)
+            if depth == 0 && (str_eq(word, "package") || str_eq(word, "import")) {
+                let (_p, next_i) = scan_read_dotted_path(src, n, i)
+                let after = scan_skip_ws_and_comments(src, n, next_i)
+                if str_eq(word, "import") && after < n && unsafe { keel_str_byte_at_known(src, n, after) } == 46 {
+                    let bpos = scan_skip_ws_and_comments(src, n, after + 1)
+                    if bpos < n && unsafe { keel_str_byte_at_known(src, n, bpos) } == 123 {
+                        i = scan_skip_balanced(src, n, bpos, 123, 125)
+                        continue
+                    }
+                }
+                i = next_i
+                continue
+            }
+            let _ = out.insert(word, true)
+            continue
+        }
+        i += 1
+    }
+}
+
+impl StdDemandState {
+    pub fn new(std_dir: String, include_tests: bool) -> StdDemandState {
+        return StdDemandState {
+            std_dir: std_dir,
+            include_tests: include_tests,
+            dirs: DomainVec[StdDirDemand].with_capacity(16),
+            dir_idx: DomainMap[String, i64].with_capacity(16),
+            file_pkg_cache: DomainMap[String, String].with_capacity(32),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let mut i: i64 = 0
+        while i < self.dirs.len() {
+            self.dirs.index_get(i).destroy()
+            i += 1
+        }
+        self.dirs.destroy()
+        self.dir_idx.destroy()
+        self.file_pkg_cache.destroy()
+    }
+
+    pub fn peek_pkg_name(self, path: String) -> String {
+        if let Some(cached) = self.file_pkg_cache.get(path) {
+            return cached
+        }
+        let src = unsafe { keel_read_file(path) }
+        let hdr = scan_package_header(src, false)
+        let pname = hdr.pkg_name + ""
+        hdr.destroy()
+        let _ = self.file_pkg_cache.insert(path, pname)
+        return pname
+    }
+
+    fn ensure_dir(self, dir: String, pkg_name: String) -> i64 {
+        let key = dir + "\n" + pkg_name
+        if let Some(idx) = self.dir_idx.get(key) {
+            return idx
+        }
+        let files = DomainVec[StdFileEntry].with_capacity(8)
+        let defined_traits = DomainMap[String, bool].with_capacity(8)
+        let all_defs = DomainMap[String, bool].with_capacity(32)
+        let seen_idents = DomainMap[String, bool].with_capacity(64)
+        let names = DomainVec[String].with_capacity(8)
+        defer names.destroy()
+        if scan_list_dir_names(dir, names) {
+            let mut i: i64 = 0
+            while i < names.len() {
+                let nm = names.index_get(i)
+                i += 1
+                if str_eq(nm, "mod.kova") || !scan_ends_with(nm, ".kova") { continue }
+                if !self.include_tests && scan_ends_with(nm, "_test.kova") { continue }
+                let fp = scan_path_join(dir, nm)
+                if !scan_file_exists(fp) { continue }
+                let src = unsafe { keel_read_file(fp) }
+                let hdr = scan_package_header(src, false)
+                let matches = str_eq(hdr.pkg_name, pkg_name)
+                let cached_pkg = hdr.pkg_name + ""
+                hdr.destroy()
+                let _ = self.file_pkg_cache.insert(fp, cached_pkg)
+                if !matches { continue }
+                if scan_is_child_extension(dir, pkg_name, src) { continue }
+                files.push(scan_std_file_decls(fp, src, defined_traits, all_defs))
+            }
+        }
+        let idx = self.dirs.len()
+        self.dirs.push(StdDirDemand {
+            dir: dir,
+            pkg_name: pkg_name,
+            files: files,
+            defined_traits: defined_traits,
+            all_defs: all_defs,
+            seen_idents: seen_idents,
+            need_full: false,
+            full_emitted: false,
+        })
+        let _ = self.dir_idx.insert(key, idx)
+        return idx
+    }
+
+    fn expand_closure(self, d_idx: i64, out_new: DomainVec[String]) -> void {
+        let mut d = self.dirs.index_get(d_idx)
+        let m = d.files.len()
+        if d.need_full {
+            if !d.full_emitted {
+                let mut fmut = d.files
+                let mut i: i64 = 0
+                while i < m {
+                    let mut fe = fmut.index_get(i)
+                    if !fe.active {
+                        fe.active = true
+                        fmut.index_set(i, fe)
+                        out_new.push(fe.path)
+                    }
+                    i += 1
+                }
+                d.full_emitted = true
+                let mut dmut = self.dirs
+                dmut.index_set(d_idx, d)
+            }
+            return
+        }
+        let mut changed = true
+        while changed {
+            changed = false
+            // 1. Scan identifiers for every newly active file
+            let mut fmut = d.files
+            let mut i: i64 = 0
+            while i < m {
+                let mut fe = fmut.index_get(i)
+                if fe.active && !fe.idents_scanned {
+                    let mut di: i64 = 0
+                    while di < fe.defs.len() {
+                        let _ = d.seen_idents.insert(fe.defs.index_get(di), true)
+                        di += 1
+                    }
+                    scan_std_file_idents_into(fe.content, d.seen_idents)
+                    fe.idents_scanned = true
+                    fmut.index_set(i, fe)
+                    changed = true
+                }
+                i += 1
+            }
+            // 2. Activate any inactive sibling defining a referenced symbol or needed impl
+            i = 0
+            while i < m {
+                let mut fe = fmut.index_get(i)
+                if !fe.active {
+                    let mut needed = false
+                    let mut k: i64 = 0
+                    while k < fe.defs.len() {
+                        if d.seen_idents.contains(fe.defs.index_get(k)) {
+                            needed = true
+                            break
+                        }
+                        k += 1
+                    }
+                    if !needed {
+                        k = 0
+                        while k < fe.inherent_impls.len() {
+                            if d.seen_idents.contains(fe.inherent_impls.index_get(k)) {
+                                needed = true
+                                break
+                            }
+                            k += 1
+                        }
+                    }
+                    if !needed {
+                        k = 0
+                        while k < fe.trait_impl_traits.len() {
+                            let tr = fe.trait_impl_traits.index_get(k)
+                            let ty = fe.trait_impl_types.index_get(k)
+                            let tr_local = d.defined_traits.contains(tr)
+                            let ty_local = !str_eq(ty, "") && d.all_defs.contains(ty)
+                            if ty_local {
+                                if d.seen_idents.contains(ty) && (!tr_local || d.seen_idents.contains(tr)) {
+                                    needed = true
+                                    break
+                                }
+                            } else if d.seen_idents.contains(tr) {
+                                needed = true
+                                break
+                            }
+                            k += 1
+                        }
+                    }
+                    if needed {
+                        fe.active = true
+                        fmut.index_set(i, fe)
+                        out_new.push(fe.path)
+                        changed = true
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+
+    pub fn request_full(self, dir: String, pkg_name: String, out_new: DomainVec[String]) -> void {
+        let d_idx = self.ensure_dir(dir, pkg_name)
+        let mut d = self.dirs.index_get(d_idx)
+        d.need_full = true
+        let mut dmut = self.dirs
+        dmut.index_set(d_idx, d)
+        self.expand_closure(d_idx, out_new)
+    }
+
+    pub fn request_symbols(self, dir: String, pkg_name: String, syms: DomainVec[String],
+                           out_new: DomainVec[String]) -> void {
+        let d_idx = self.ensure_dir(dir, pkg_name)
+        let mut d = self.dirs.index_get(d_idx)
+        if d.need_full {
+            self.expand_closure(d_idx, out_new)
+            return
+        }
+        let m = d.files.len()
+        if m <= 1 {
+            d.need_full = true
+            let mut dmut = self.dirs
+            dmut.index_set(d_idx, d)
+            self.expand_closure(d_idx, out_new)
+            return
+        }
+        let mut si: i64 = 0
+        while si < syms.len() {
+            let sym = syms.index_get(si)
+            si += 1
+            if !d.all_defs.contains(sym) {
+                // Soundness fallback: unknown symbol loads full package so typechecker
+                // handles re-exports or diagnostics without false pruning.
+                d.need_full = true
+                let mut dmut = self.dirs
+                dmut.index_set(d_idx, d)
+                self.expand_closure(d_idx, out_new)
+                return
+            }
+            let _ = d.seen_idents.insert(sym, true)
+        }
+        self.expand_closure(d_idx, out_new)
+    }
+
+    pub fn on_file_active(self, path: String, pkg_name: String, out_new: DomainVec[String]) -> void {
+        let dir = scan_path_dirname(path)
+        let d_idx = self.ensure_dir(dir, pkg_name)
+        let d = self.dirs.index_get(d_idx)
+        let mut fmut = d.files
+        let mut i: i64 = 0
+        while i < fmut.len() {
+            let mut fe = fmut.index_get(i)
+            if str_eq(fe.path, path) {
+                if !fe.active {
+                    fe.active = true
+                    fmut.index_set(i, fe)
+                }
+                break
+            }
+            i += 1
+        }
+        self.expand_closure(d_idx, out_new)
+    }
+
+    pub fn first_active_file(self, dir: String, pkg_name: String) -> String {
+        let d_idx = self.ensure_dir(dir, pkg_name)
+        let d = self.dirs.index_get(d_idx)
+        let mut i: i64 = 0
+        while i < d.files.len() {
+            let fe = d.files.index_get(i)
+            if fe.active { return fe.path }
+            i += 1
+        }
+        if d.files.len() > 0 { return d.files.index_get(0).path }
+        return ""
+    }
+}
+

@@ -694,6 +694,8 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
     let scanned_pkg_dirs = DomainMap[String, bool].with_capacity(16); defer scanned_pkg_dirs.destroy()
     let import_file_map = DomainMap[String, String].with_capacity(16); defer import_file_map.destroy()
     let file_pkg_map = DomainMap[String, String].with_capacity(16); defer file_pkg_map.destroy()
+    let std_prune_enabled = !str_eq(roots.std_dir, "") && unsafe { keel_env_get("KOVA_STD_PRUNE") } != "0"
+    let std_demand = StdDemandState.new(roots.std_dir, include_tests); defer std_demand.destroy()
     queue.push(entry_abs); let _ = visited.insert(entry_abs, true)
     let discovered = DomainVec[QbuildDiscoveredPkg].with_capacity(8); defer qbuild_destroy_discovered(discovered)
     let disc_by_name = DomainMap[String, i64].with_capacity(8); defer disc_by_name.destroy()
@@ -704,24 +706,41 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
         let cur_path = queue.index_get(q_head)
         q_head += 1
         let (fid, content) = qbuild_register_file_from_disk(db, cur_path)?
-        let hdr = scan_package_imports(content)
+        let hdr = scan_package_imports_detailed(content)
         let pname = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else { cur_path })
         if q_head == 1 { entry_pkg_name = pname }
         let _ = file_pkg_map.insert(cur_path, pname)
 
         // A published header already represents the entire package.
         if !ends_with(cur_path, ".bmeta") && !str_eq(hdr.pkg_name, "") {
-            let dir_key = copy_string(scan_path_dirname(cur_path) + "\n" + pname)
-            if !scanned_pkg_dirs.contains(dir_key) {
-                let _ = scanned_pkg_dirs.insert(dir_key, true)
+            let cur_dir_sib = scan_path_dirname(cur_path)
+            if std_prune_enabled && starts_with(pname, "std.") {
                 let sibs = DomainVec[String].with_capacity(8)
                 defer sibs.destroy()
-                scan_collect_pkg_siblings(cur_path, pname, include_tests, sibs)
+                if q_head == 1 {
+                    std_demand.request_full(cur_dir_sib, pname, sibs)
+                } else {
+                    std_demand.on_file_active(cur_path, pname, sibs)
+                }
                 let mut si: i64 = 0
                 while si < sibs.len() {
                     let spath = copy_string(sibs.index_get(si))
                     si += 1
                     if !visited.contains(spath) { let _ = visited.insert(spath, true); queue.push(spath) }
+                }
+            } else {
+                let dir_key = copy_string(cur_dir_sib + "\n" + pname)
+                if !scanned_pkg_dirs.contains(dir_key) {
+                    let _ = scanned_pkg_dirs.insert(dir_key, true)
+                    let sibs = DomainVec[String].with_capacity(8)
+                    defer sibs.destroy()
+                    scan_collect_pkg_siblings(cur_path, pname, include_tests, sibs)
+                    let mut si: i64 = 0
+                    while si < sibs.len() {
+                        let spath = copy_string(sibs.index_get(si))
+                        si += 1
+                        if !visited.contains(spath) { let _ = visited.insert(spath, true); queue.push(spath) }
+                    }
                 }
             }
         }
@@ -739,9 +758,10 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
 
         let mut ii: i64 = 0
         while ii < hdr.imports.len() {
-            let imp = copy_string(hdr.imports.index_get(ii))
+            let spec = hdr.imports.index_get(ii)
+            let imp = copy_string(spec.path)
             ii += 1
-            drec.imports.push(imp)
+            if !vec_contains_str(drec.imports, imp) { drec.imports.push(imp) }
             let imp_key = copy_string(pname + "\n" + imp)
             let resolved_files = DomainVec[String].with_capacity(4)
             defer resolved_files.destroy()
@@ -752,12 +772,45 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
                 if scan_file_exists(header) { resolved_files.push(header) }
             }
             if resolved || resolved_files.len() > 0 {
-                let mut rfi: i64 = 0
-                while rfi < resolved_files.len() {
-                    let rcopy = copy_string(resolved_files.index_get(rfi))
-                    if rfi == 0 && !import_file_map.contains(imp_key) { let _ = import_file_map.insert(imp_key, rcopy) }
-                    if !visited.contains(rcopy) { let _ = visited.insert(rcopy, true); queue.push(rcopy) }
-                    rfi += 1
+                let mut handled_std = false
+                if std_prune_enabled && resolved && resolved_files.len() > 0 {
+                    let first_file = resolved_files.index_get(0)
+                    let target_pkg = std_demand.peek_pkg_name(first_file)
+                    if starts_with(target_pkg, "std.") {
+                        handled_std = true
+                        let target_dir = scan_path_dirname(first_file)
+                        if str_eq(target_pkg, pname) && str_eq(target_dir, cur_dir) {
+                            // Same-package sibling import inside `std.*`: handled soundly
+                            // by intra-package demand closure (`on_file_active`).
+                        } else {
+                            let demanded = DomainVec[String].with_capacity(4)
+                            defer demanded.destroy()
+                            if spec.is_selective && spec.symbols.len() > 0 {
+                                std_demand.request_symbols(target_dir, target_pkg, spec.symbols, demanded)
+                            } else {
+                                std_demand.request_full(target_dir, target_pkg, demanded)
+                            }
+                            let anchor = copy_string(std_demand.first_active_file(target_dir, target_pkg))
+                            if !str_eq(anchor, "") && !import_file_map.contains(imp_key) {
+                                let _ = import_file_map.insert(imp_key, anchor)
+                            }
+                            let mut di: i64 = 0
+                            while di < demanded.len() {
+                                let dpath = copy_string(demanded.index_get(di))
+                                di += 1
+                                if !visited.contains(dpath) { let _ = visited.insert(dpath, true); queue.push(dpath) }
+                            }
+                        }
+                    }
+                }
+                if !handled_std {
+                    let mut rfi: i64 = 0
+                    while rfi < resolved_files.len() {
+                        let rcopy = copy_string(resolved_files.index_get(rfi))
+                        if rfi == 0 && !import_file_map.contains(imp_key) { let _ = import_file_map.insert(imp_key, rcopy) }
+                        if !visited.contains(rcopy) { let _ = visited.insert(rcopy, true); queue.push(rcopy) }
+                        rfi += 1
+                    }
                 }
             } else if let Some(existing_pid) = resolve_import_to_pkg(imp, db.pkg_by_name) {
                 let existing_pkg = db.pkgs.index_get(qdb_i64(existing_pid))
