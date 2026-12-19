@@ -248,9 +248,6 @@ class M22ZeroKirBuildTests(unittest.TestCase):
         ui = proj / "x" / "ui"
         ui.mkdir(parents=True)
         (proj / "mod.kova").write_text('Mod { name: "extensions", paths: ["x"] }\n')
-        (proj / "main.kova").write_text(
-            "package main\nimport x.ui.foo.{answer}\nfn main() -> i64 { return answer() - 42 }\n"
-        )
         (ui / "foo.kova").write_text(
             "package x.ui.foo\nimport x.ui.core.{value}\npub fn answer() -> i64 { return value() }\n"
         )
@@ -268,12 +265,17 @@ class M22ZeroKirBuildTests(unittest.TestCase):
             "package x.ui.unused\nimport main\nfn unused() -> i64 { return missing() }\n"
         )
         env = _clean_env(self.cache)
-        for command in ("check", "run"):
-            result = subprocess.run(
-                [str(KOVA), command, "main.kova"], cwd=proj, env=env,
-                capture_output=True, text=True, timeout=60,
+        for module, name in (("x.ui.foo", "answer"), ("x.ui", "value")):
+            (proj / "main.kova").write_text(
+                f"package main\nimport {module}.{{{name}}}\nfn main() -> i64 {{ return {name}() - 42 }}\n"
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
+            for command in ("check", "run"):
+                with self.subTest(module=module, command=command):
+                    result = subprocess.run(
+                        [str(KOVA), command, "main.kova"], cwd=proj, env=env,
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_mod_build_script_selects_executable_and_test(self):
         proj = self.root / "scripted"
