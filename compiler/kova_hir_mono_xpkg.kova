@@ -11,6 +11,74 @@ import std.text.{str_eq}
 
 // ── Cross-Package Generic Template Importer (Zero-Reparse HIR Cloning) ────────
 
+pub struct CrossImportSession {
+    pub src_site_indices: DomainVec[DomainMap[i64, i64]],
+    pub src_site_built: DomainVec[bool],
+    pub stats: DomainVec[i64],
+}
+
+impl CrossImportSession {
+    pub fn new(upstream_count: i64) -> CrossImportSession {
+        let cap = if upstream_count > 0 { upstream_count } else { 1 }
+        let indices = DomainVec[DomainMap[i64, i64]].with_capacity(cap)
+        let built = DomainVec[bool].with_capacity(cap)
+        let mut i: i64 = 0
+        while i < upstream_count {
+            indices.push(DomainMap[i64, i64].new())
+            built.push(false)
+            i += 1
+        }
+        let stats = DomainVec[i64].with_capacity(2)
+        stats.push(0)
+        stats.push(0)
+        return CrossImportSession {
+            src_site_indices: indices,
+            src_site_built: built,
+            stats: stats,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let mut i: i64 = 0
+        while i < self.src_site_indices.len() {
+            self.src_site_indices.index_get(i).destroy()
+            i += 1
+        }
+        self.src_site_indices.destroy()
+        self.src_site_built.destroy()
+        self.stats.destroy()
+    }
+
+    pub fn site_index_build_count(self) -> i64 {
+        return self.stats.index_get(0)
+    }
+
+    pub fn imported_body_count(self) -> i64 {
+        return self.stats.index_get(1)
+    }
+
+    pub fn note_imported_body(self) -> void {
+        let mut stats_ref = self.stats
+        stats_ref.index_set(1, stats_ref.index_get(1) + 1)
+    }
+
+    pub fn get_or_build_src_site_index(self, uhi: i64, src: TypedHir) -> DomainMap[i64, i64] {
+        let idx_map = self.src_site_indices.index_get(uhi)
+        if !self.src_site_built.index_get(uhi) {
+            let mut si: i64 = 0
+            while si < src.mono_sites.len() {
+                let _ = idx_map.insert(hir_i64(src.mono_sites.index_get(si).expr_id), si)
+                si += 1
+            }
+            let mut built_ref = self.src_site_built
+            built_ref.index_set(uhi, true)
+            let mut stats_ref = self.stats
+            stats_ref.index_set(0, stats_ref.index_get(0) + 1)
+        }
+        return idx_map
+    }
+}
+
 pub struct CrossImportCtx {
     pub type_cache: DomainMap[i64, u32],
     pub tdef_cache: DomainMap[i64, u32],
@@ -717,20 +785,14 @@ pub fn mono_x_block(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, blk_id: 
     return new_bid
 }
 
-fn mono_import_src_func_body(dst: TypedHir, src: TypedHir, src_fid: DefId, dst_fid: DefId,
-                             dst_type_by_name: DomainMap[String, u32],
-                             dst_fn_by_link: DomainMap[String, u32],
-                             dst_site_by_expr: DomainMap[i64, i64]) -> bool {
+pub fn mono_import_src_func_body(dst: TypedHir, src: TypedHir, src_fid: DefId, dst_fid: DefId,
+                                 dst_type_by_name: DomainMap[String, u32],
+                                 dst_fn_by_link: DomainMap[String, u32],
+                                 dst_site_by_expr: DomainMap[i64, i64],
+                                 src_site_by_expr: DomainMap[i64, i64]) -> bool {
     let sf = src.funcs.index_get(hir_i64(src_fid))
     if sf.body_id == HIR_NONE || hir_i64(sf.body_id) >= src.bodies.len() { return false }
     let sb = src.bodies.index_get(hir_i64(sf.body_id))
-
-    let src_site_by_expr = DomainMap[i64, i64].with_capacity(src.mono_sites.len() + 4)
-    let mut si: i64 = 0
-    while si < src.mono_sites.len() {
-        let _ = src_site_by_expr.insert(hir_i64(src.mono_sites.index_get(si).expr_id), si)
-        si += 1
-    }
     let xctx = CrossImportCtx {
         type_cache: DomainMap[i64, u32].with_capacity(64),
         tdef_cache: DomainMap[i64, u32].with_capacity(32),
@@ -750,7 +812,6 @@ fn mono_import_src_func_body(dst: TypedHir, src: TypedHir, src_fid: DefId, dst_f
         xctx.global_cache.destroy()
         xctx.local_map.destroy()
         xctx.closure_map.destroy()
-        src_site_by_expr.destroy()
     }
     let _ = xctx.fn_cache.insert(hir_i64(src_fid), dst_fid)
 
