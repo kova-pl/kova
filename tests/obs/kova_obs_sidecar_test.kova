@@ -1,0 +1,54 @@
+import stage1.kova_obs_sidecar.{
+    KovaObsSymLoc, KovaObsSymRva, kova_obs_sym_doc, kova_obs_sym_drop,
+    kova_obs_sidecar_encode, kova_obs_sidecar_decode, kova_obs_sidecar_lookup_loc,
+    kova_obs_sidecar_lookup_rva, kova_obs_sidecar_matches_build_id, kova_obs_sidecar_sanitize_path,
+}
+
+@test
+fn kova_obs_roundtrip() {
+    let mut doc = kova_obs_sym_doc()
+    defer kova_obs_sym_drop(move doc)
+    doc.hdr.build_id_kind = 2
+    doc.hdr.build_id_len = 1
+    doc.hdr.build_id[0] = 42
+    doc.files.push("/home/person/test.kova")
+    doc.functions.push("work")
+    doc.locs.push(KovaObsSymLoc { file_idx: 0, fn_idx: 0, line: 5, col: 3 })
+    let last = KovaObsSymRva { rva_start: 30, rva_end: 40, file_idx: 0, fn_idx: 0, line: 8 }
+    doc.rvas.push(last)
+    doc.rvas.push(KovaObsSymRva { rva_start: 10, rva_end: 20, file_idx: 0, fn_idx: 0, line: 5 })
+    doc.rvas.push(last)
+    let mut b = kova_obs_sidecar_encode(doc) catch { assert(false); return }
+    defer b.drop()
+    let v = kova_obs_sidecar_decode(b.as_slice()) catch { assert(false); return }
+    assert(v.rva_count == 2)
+    let Some(l) = kova_obs_sidecar_lookup_loc(v, 1) else { assert(false); return }
+    assert(l.function == "work" && l.file == "test.kova" && l.line == 5 && l.col == 3)
+    assert(kova_obs_sidecar_lookup_loc(v, 0).is_none() && kova_obs_sidecar_lookup_loc(v, 2).is_none())
+    for x in [9, 20, 25, 40] { assert(kova_obs_sidecar_lookup_rva(v, builtin.lossy_to[u32](x)).is_none()) }
+    let Some(a) = kova_obs_sidecar_lookup_rva(v, 10) else { assert(false); return }
+    let Some(z) = kova_obs_sidecar_lookup_rva(v, 39) else { assert(false); return }
+    assert(a.line == 5 && z.line == 8)
+    let id: [2]u8 = [42, 0]
+    assert(kova_obs_sidecar_matches_build_id(v.hdr, 2, 1, id[..]))
+    assert(!kova_obs_sidecar_matches_build_id(v.hdr, 1, 1, id[..]))
+    assert(!kova_obs_sidecar_matches_build_id(v.hdr, 2, 2, id[..]))
+    let bad: [2]u8 = [42, 1]
+    assert(!kova_obs_sidecar_matches_build_id(v.hdr, 2, 1, bad[..]))
+    assert(!kova_obs_sidecar_matches_build_id(v.hdr, 2, 1, bad[1..2]))
+    assert(kova_obs_sidecar_decode(b.as_slice()[0..79]).is_err())
+    b.set(8, 2) catch { assert(false) }
+    assert(kova_obs_sidecar_decode(b.as_slice()).is_err())
+    b.set(8, 1) catch { assert(false) }
+    b.set(0, 0) catch { assert(false) }
+    assert(kova_obs_sidecar_decode(b.as_slice()).is_err())
+    doc.rvas.push(KovaObsSymRva { rva_start: 19, rva_end: 30, file_idx: 0, fn_idx: 0, line: 1 })
+    assert(kova_obs_sidecar_encode(doc).is_err())
+}
+
+@test
+fn kova_obs_paths() {
+    assert(kova_obs_sidecar_sanitize_path("/Users/dev/ws/src/a", "/Users/dev/ws/") == "src/a")
+    assert(kova_obs_sidecar_sanitize_path("/Users/dev/ws2/src/a", "/Users/dev/ws") == "a")
+    assert(kova_obs_sidecar_sanitize_path("C:\\Users\\dev\\a", "") == "a")
+}

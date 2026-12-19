@@ -1,0 +1,228 @@
+//! KOVSYM01. The view borrows the input bytes for its entire lifetime.
+package kova_stage1
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len, byte_slice, replace_all, starts_with}
+
+pub struct KovaObsSymHeader {
+    pub machine: u16 = 0, pub build_id_kind: u8 = 0, pub build_id_len: u8 = 0,
+    pub build_id: [32]u8 = [0; 32],
+}
+pub struct KovaObsSymLoc {
+    pub file_idx: u32, pub fn_idx: u32, pub line: u32, pub col: u32, pub inline_parent_loc_id: u32 = 0,
+}
+pub struct KovaObsSymRva {
+    pub rva_start: u32, pub rva_end: u32, pub file_idx: u32, pub fn_idx: u32, pub line: u32,
+}
+pub struct KovaObsSymDoc {
+    pub hdr: KovaObsSymHeader, pub locs: Vec[KovaObsSymLoc], pub rvas: Vec[KovaObsSymRva],
+    pub functions: Vec[String], pub files: Vec[String],
+}
+pub fn kova_obs_sym_doc() -> KovaObsSymDoc {
+    return KovaObsSymDoc { hdr: KovaObsSymHeader {}, locs: Vec[KovaObsSymLoc].new(),
+        rvas: Vec[KovaObsSymRva].new(), functions: Vec[String].new(), files: Vec[String].new() }
+}
+pub fn kova_obs_sym_drop(move doc: KovaObsSymDoc) {
+    let KovaObsSymDoc { locs, rvas, functions, files, .. } = move doc
+    locs.drop()
+    rvas.drop()
+    functions.drop()
+    files.drop()
+}
+pub struct KovaObsSymView {
+    pub hdr: KovaObsSymHeader, pub data: []u8, pub loc_count: i64, pub rva_count: i64,
+    rvas: i64, functions: i64, files: i64, strings: i64,
+}
+pub struct KovaObsResolvedLoc {
+    pub file: String, pub function: String, pub line: u32, pub col: u32, pub inline_parent_loc_id: u32,
+}
+
+pub fn kova_obs_sidecar_sanitize_path(path: String, workspace_root: String) -> String {
+    let p = replace_all(path, "\\", "/")
+    let root = replace_all(workspace_root, "\\", "/")
+    let n = byte_len(p)
+    let mut k = byte_len(root)
+    while k > 0 && byte_at(root, k - 1) == 47 { k -= 1 }
+    if k > 0 && starts_with(p, byte_slice(root, 0, k)) {
+        if n == k { return "" }
+        if byte_at(p, k) == 47 {
+            while k < n && byte_at(p, k) == 47 { k += 1 }
+            return byte_slice(p, k, n)
+        }
+    }
+    if starts_with(p, "/") || (n >= 2 && byte_at(p, 1) == 58) {
+        let mut i = n
+        while i > 0 && byte_at(p, i - 1) != 47 { i -= 1 }
+        return if i == 0 { "" } else { byte_slice(p, i, n) }
+    }
+    return p
+}
+
+pub fn kova_obs_sidecar_matches_build_id(hdr: KovaObsSymHeader, kind: u8, len: u8, id: []u8) -> bool {
+    let n = builtin.to[i64](len)
+    if hdr.build_id_kind != kind || hdr.build_id_len != len || n > 32 || id.len() < n || id.len() > 32 { return false }
+    for i in 0..32 {
+        if i < n {
+            if hdr.build_id[i] != id[i] { return false }
+        } else if hdr.build_id[i] != 0 || (i < id.len() && id[i] != 0) { return false }
+    }
+    return true
+}
+
+fn kova_obs_word(d: []u8, at: i64, width: i64) -> i64 {
+    if at < 0 || at > d.len() - width { return 0 }
+    let mut value: i64 = 0
+    let mut i = width
+    while i > 0 {
+        i -= 1
+        value = (value << 8) | builtin.to[i64](d[at + i])
+    }
+    return value
+}
+fn kova_obs_u32(d: []u8, at: i64) -> u32 {
+    return builtin.lossy_to[u32](kova_obs_word(d, at, 4))
+}
+fn kova_obs_put(mut b: Bytes, mut x: i64, width: i64) -> void {
+    for i in 0..width {
+        b.push_byte(builtin.lossy_to[u8](x)) catch { return }
+        x >>= 8
+    }
+}
+fn kova_obs_less(a: KovaObsSymRva, b: KovaObsSymRva) -> bool {
+    return a.rva_start < b.rva_start
+}
+fn kova_obs_valid_header(h: KovaObsSymHeader) -> bool {
+    if h.machine > 4 || h.build_id_kind > 3 || h.build_id_len > 32 { return false }
+    for i in builtin.to[i64](h.build_id_len)..32 { if h.build_id[i] != 0 { return false } }
+    return true
+}
+pub fn kova_obs_sidecar_encode(doc: KovaObsSymDoc) -> Result[Bytes, String] {
+    let h = doc.hdr
+    if !kova_obs_valid_header(h) { return Err("invalid symbol header") }
+    let mut rows = Vec[KovaObsSymRva].new()
+    defer rows.drop()
+    for r in doc.rvas.as_slice() { rows.push(r) }
+    rows.sort_by(kova_obs_less)
+    let mut count = 0
+    for r in rows.as_slice() {
+        if r.rva_start >= r.rva_end { return Err("empty RVA range") }
+        if count > 0 {
+            let p = rows[count - 1]
+            if r.rva_start == p.rva_start && r.rva_end == p.rva_end && r.fn_idx == p.fn_idx &&
+                r.file_idx == p.file_idx && r.line == p.line { continue }
+            if r.rva_start < p.rva_end { return Err("overlapping RVA ranges") }
+        }
+        rows[count] = r
+        count += 1
+    }
+    let mut names = Vec[String].new()
+    defer names.drop()
+    for name in doc.functions.as_slice() { names.push(kova_obs_sidecar_sanitize_path(name, "")) }
+    for path in doc.files.as_slice() { names.push(kova_obs_sidecar_sanitize_path(path, "")) }
+    let mut size = 0
+    for name in names.as_slice() { size += byte_len(name) }
+    let total = 80 + 20 * (doc.locs.len() + count) + 8 * names.len() + size
+    if total > 4294967295 { return Err("symbol table too large") }
+    let mut b = Bytes.try_with_capacity(total) catch { return Err("symbol allocation failed") }
+    b.append_str("KOVSYM01") catch { b.drop(); return Err("symbol write failed") }
+    kova_obs_put(mut b, 1, 2)
+    kova_obs_put(mut b, builtin.to[i64](h.machine), 2)
+    kova_obs_put(mut b, builtin.to[i64](h.build_id_kind), 1)
+    kova_obs_put(mut b, builtin.to[i64](h.build_id_len), 1)
+    kova_obs_put(mut b, 0, 2)
+    for x in h.build_id { kova_obs_put(mut b, builtin.to[i64](x), 1) }
+    for x in [doc.locs.len(), count, doc.functions.len(), doc.files.len(), size, 0, 0, 0] { kova_obs_put(mut b, x, 4) }
+    for l in doc.locs.as_slice() {
+        for x in [l.file_idx, l.fn_idx, l.line, l.col, l.inline_parent_loc_id] { kova_obs_put(mut b, builtin.to[i64](x), 4) }
+    }
+    for i in 0..count {
+        let r = rows[i]
+        for x in [r.rva_start, r.rva_end, r.file_idx, r.fn_idx, r.line] { kova_obs_put(mut b, builtin.to[i64](x), 4) }
+    }
+    let mut off = 0
+    for name in names.as_slice() {
+        kova_obs_put(mut b, off, 4)
+        kova_obs_put(mut b, byte_len(name), 4)
+        off += byte_len(name)
+    }
+    for name in names.as_slice() { b.append_str(name) catch { b.drop(); return Err("symbol write failed") } }
+    if b.len() != total || kova_obs_sidecar_decode(b.as_slice()).is_err() { b.drop(); return Err("invalid symbol document") }
+    return Ok(move b)
+}
+
+pub fn kova_obs_sidecar_decode(data: []u8) -> Result[KovaObsSymView, String] {
+    if data.len() < 80 { return Err("short symbol header") }
+    for i in 0..8 { if data[i] != "KOVSYM01"[i] { return Err("bad symbol magic") } }
+    if kova_obs_word(data, 8, 2) != 1 || kova_obs_word(data, 14, 2) != 0 { return Err("unsupported symbol format") }
+    for i in 68..80 { if data[i] != 0 { return Err("reserved symbol bytes") } }
+    let mut h = KovaObsSymHeader { machine: builtin.lossy_to[u16](kova_obs_word(data, 10, 2)),
+        build_id_kind: data[12], build_id_len: data[13] }
+    for i in 0..32 { h.build_id[i] = data[16 + i] }
+    if !kova_obs_valid_header(h) { return Err("invalid symbol identity") }
+    let nl = kova_obs_word(data, 48, 4)
+    let nr = kova_obs_word(data, 52, 4)
+    let nf = kova_obs_word(data, 56, 4)
+    let np = kova_obs_word(data, 60, 4)
+    let size = kova_obs_word(data, 64, 4)
+    let rvas = 80 + 20 * nl
+    let functions = rvas + 20 * nr
+    let files = functions + 8 * nf
+    let strings = files + 8 * np
+    if strings + size != data.len() { return Err("invalid symbol size") }
+    let mut end = 0
+    for i in 0..(nl + nr) {
+        let at = 80 + 20 * i
+        let mut ref_at = at
+        if i < nl {
+            if kova_obs_word(data, at + 16, 4) > nl { return Err("invalid inline parent") }
+        } else {
+            let start = kova_obs_word(data, at, 4)
+            if start < end { return Err("unsorted RVA ranges") }
+            end = kova_obs_word(data, at + 4, 4)
+            if end <= start { return Err("invalid RVA range") }
+            ref_at += 8
+        }
+        if kova_obs_word(data, ref_at, 4) >= np || kova_obs_word(data, ref_at + 4, 4) >= nf { return Err("invalid symbol index") }
+    }
+    for i in 0..(nf + np) {
+        let at = functions + i * 8
+        if kova_obs_word(data, at, 4) + kova_obs_word(data, at + 4, 4) > size { return Err("invalid string span") }
+    }
+    return Ok(KovaObsSymView { hdr: h, data: data, loc_count: nl, rva_count: nr,
+        rvas: rvas, functions: functions, files: files, strings: strings })
+}
+
+fn kova_obs_text(d: []u8, start: i64, n: i64) -> String {
+    let mut b = Bytes.try_with_capacity(n) catch { return "" }
+    defer b.drop()
+    for i in 0..n { b.push_byte(d[start + i]) catch { return "" } }
+    return b.to_str() catch { return "" }
+}
+fn kova_obs_name(v: KovaObsSymView, at: i64) -> String {
+    return kova_obs_text(v.data, v.strings + kova_obs_word(v.data, at, 4), kova_obs_word(v.data, at + 4, 4))
+}
+fn kova_obs_resolve(v: KovaObsSymView, at: i64, loc: bool) -> KovaObsResolvedLoc {
+    return KovaObsResolvedLoc {
+        file: kova_obs_name(v, v.files + 8 * kova_obs_word(v.data, at, 4)),
+        function: kova_obs_name(v, v.functions + 8 * kova_obs_word(v.data, at + 4, 4)),
+        line: kova_obs_u32(v.data, at + 8), col: if loc { kova_obs_u32(v.data, at + 12) } else { 0 },
+        inline_parent_loc_id: if loc { kova_obs_u32(v.data, at + 16) } else { 0 } }
+}
+pub fn kova_obs_sidecar_lookup_loc(view: KovaObsSymView, loc_id: u32) -> Option[KovaObsResolvedLoc] {
+    let i = builtin.to[i64](loc_id)
+    if i < 1 || i > view.loc_count { return None }
+    return Some(kova_obs_resolve(view, 80 + (i - 1) * 20, true))
+}
+pub fn kova_obs_sidecar_lookup_rva(view: KovaObsSymView, rva: u32) -> Option[KovaObsResolvedLoc] {
+    let mut lo = 0
+    let mut hi = view.rva_count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = view.rvas + 20 * mid
+        if rva < kova_obs_u32(view.data, at) { hi = mid }
+        else if rva >= kova_obs_u32(view.data, at + 4) { lo = mid + 1 }
+        else { return Some(kova_obs_resolve(view, at + 8, false)) }
+    }
+    return None
+}
