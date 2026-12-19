@@ -1,0 +1,95 @@
+import stage1.kova_obs_sidecar.{
+    kova_obs_extract_image, KovaObsSymLoc, KovaObsSymRva, kova_obs_sym_doc, kova_obs_sym_drop,
+    kova_obs_sidecar_encode, kova_obs_sidecar_decode, kova_obs_sidecar_lookup_loc,
+    kova_obs_sidecar_lookup_rva, kova_obs_sidecar_matches_build_id, kova_obs_sidecar_sanitize_path,
+}
+
+@test
+fn kova_obs_roundtrip() {
+    let mut doc = kova_obs_sym_doc()
+    defer kova_obs_sym_drop(move doc)
+    doc.hdr.build_id_kind = 2
+    doc.hdr.build_id_len = 1
+    doc.hdr.build_id[0] = 42
+    doc.files.push("/home/person/test.kova")
+    doc.functions.push("work")
+    doc.locs.push(KovaObsSymLoc { file_idx: 0, fn_idx: 0, line: 5, col: 3 })
+    let last = KovaObsSymRva { rva_start: 30, rva_end: 40, file_idx: 0, fn_idx: 0, line: 8 }
+    doc.rvas.push(last)
+    doc.rvas.push(KovaObsSymRva { rva_start: 10, rva_end: 20, file_idx: 0, fn_idx: 0, line: 5 })
+    doc.rvas.push(last)
+    let mut b = kova_obs_sidecar_encode(mut doc) catch { assert(false); return }
+    defer b.drop()
+    let mut v = kova_obs_sidecar_decode(b.as_slice()) catch { assert(false); return }
+    defer v.data.drop()
+    assert(v.rva_count == 2)
+    let Some(l) = kova_obs_sidecar_lookup_loc(mut v, 1) else { assert(false); return }
+    assert(l.function == "work" && l.file == "test.kova" && l.line == 5 && l.col == 3)
+    assert(kova_obs_sidecar_lookup_loc(mut v, 0).is_none() && kova_obs_sidecar_lookup_loc(mut v, 2).is_none())
+    for x in [9, 20, 25, 40] { assert(kova_obs_sidecar_lookup_rva(mut v, builtin.lossy_to[u32](x)).is_none()) }
+    let Some(a) = kova_obs_sidecar_lookup_rva(mut v, 10) else { assert(false); return }
+    let Some(z) = kova_obs_sidecar_lookup_rva(mut v, 39) else { assert(false); return }
+    assert(a.line == 5 && z.line == 8)
+    let id: [2]u8 = [42, 0]
+    assert(kova_obs_sidecar_matches_build_id(v.hdr, 2, 1, id[..]))
+    assert(!kova_obs_sidecar_matches_build_id(v.hdr, 1, 1, id[..]))
+    assert(!kova_obs_sidecar_matches_build_id(v.hdr, 2, 2, id[..]))
+    let bad: [2]u8 = [42, 1]
+    assert(!kova_obs_sidecar_matches_build_id(v.hdr, 2, 1, bad[..]))
+    assert(!kova_obs_sidecar_matches_build_id(v.hdr, 2, 1, bad[1..2]))
+    assert(kova_obs_sidecar_decode(b.as_slice()[0..79]).is_err())
+    b.set(8, 2) catch { assert(false) }
+    assert(kova_obs_sidecar_decode(b.as_slice()).is_err())
+    b.set(8, 1) catch { assert(false) }
+    b.set(0, 0) catch { assert(false) }
+    assert(kova_obs_sidecar_decode(b.as_slice()).is_err())
+    doc.rvas.push(KovaObsSymRva { rva_start: 19, rva_end: 30, file_idx: 0, fn_idx: 0, line: 1 })
+    assert(kova_obs_sidecar_encode(mut doc).is_err())
+}
+
+@test
+fn kova_obs_paths() {
+    assert(kova_obs_sidecar_sanitize_path("/Users/dev/ws/src/a", "/Users/dev/ws/") == "src/a")
+    assert(kova_obs_sidecar_sanitize_path("/Users/dev/ws2/src/a", "/Users/dev/ws") == "a")
+    assert(kova_obs_sidecar_sanitize_path("C:\\Users\\dev\\a", "") == "a")
+}
+
+@test
+fn kova_obs_pe_rsds() {
+    // PE32+ with a nonzero timestamp, one COFF function, and one
+    // IMAGE_DEBUG_DIRECTORY pointing at GUID + age in the raw section.
+    let mut d: [640]u8 = [0; 640]
+    d[0] = 77; d[1] = 90; d[60] = 64
+    d[64] = 80; d[65] = 69
+    d[68] = 0x64; d[69] = 0x86; d[70] = 1
+    d[75] = 0x60; d[77] = 2; d[80] = 1; d[84] = 240
+    d[88] = 11; d[89] = 2
+    d[248] = 16; d[249] = 16; d[252] = 28
+    d[336] = 120; d[341] = 16; d[344] = 120
+    d[348] = 128; d[349] = 1; d[367] = 32
+    d[412] = 2; d[416] = 24; d[424] = 192; d[425] = 1
+    d[448] = 82; d[449] = 83; d[450] = 68; d[451] = 83
+    d[452] = 17; d[467] = 31; d[468] = 3
+    d[512] = 102; d[524] = 1; d[526] = 32
+    let doc = kova_obs_extract_image(d[..], "") catch { assert(false); return }
+    defer kova_obs_sym_drop(move doc)
+    assert(doc.hdr.machine == 2 && doc.hdr.build_id_kind == 3 && doc.hdr.build_id_len == 20)
+    assert(doc.hdr.build_id[0] == 17 && doc.hdr.build_id[15] == 31 && doc.hdr.build_id[16] == 3)
+    assert(doc.rvas.len() == 1 && doc.functions[0] == "f" && doc.rvas[0].rva_start == 4096)
+}
+
+@test
+fn kova_obs_elf_note() {
+    // A sectionless ELF64 can still carry the build ID in PT_NOTE.
+    let mut d: [156]u8 = [0; 156]
+    d[0] = 127; d[1] = 69; d[2] = 76; d[3] = 70
+    d[4] = 2; d[5] = 1; d[18] = 183; d[32] = 64; d[54] = 56; d[56] = 1
+    d[64] = 4; d[72] = 120; d[96] = 36
+    d[120] = 4; d[124] = 20; d[128] = 3
+    d[132] = 71; d[133] = 78; d[134] = 85
+    d[136] = 29; d[155] = 13
+    let doc = kova_obs_extract_image(d[..], "") catch { assert(false); return }
+    defer kova_obs_sym_drop(move doc)
+    assert(doc.hdr.machine == 1 && doc.hdr.build_id_kind == 1 && doc.hdr.build_id_len == 20)
+    assert(doc.hdr.build_id[0] == 29 && doc.hdr.build_id[19] == 13)
+}
