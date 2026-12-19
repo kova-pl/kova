@@ -68,6 +68,8 @@ struct ScopeArenaState {
     ledger: i64,
     reset_count: u64,
     reported_allocs: u64,
+    // Stable across handle invalidation on reset. Read only on cold paths.
+    kova_obs_arena_id: u64,
 }
 
 @inline(always)
@@ -249,11 +251,11 @@ fn scope_state_bump_slow(st: *mut ScopeArenaState, bytes: i64, alignment: i64) -
                 next = 0
                 // Only the inactive suffix from an earlier generation is detached.
                 let hard = scope_pressure((*st).ledger) == PressureLevel.HardLimitExceeded
-                (*st).reserved = scope_trim((*st).generation, (*st).head, (*st).activated, (*st).activated, (*st).ledger, hard)
+                (*st).reserved = scope_trim((*st).kova_obs_arena_id, (*st).head, (*st).activated, (*st).activated, (*st).ledger, hard)
             }
             let idle = next
             let alloc_bytes = size + SCOPE_CHUNK_HDR
-            let backing = scope_backing((*st).generation, (*st).ledger, alloc_bytes)?
+            let backing = scope_backing((*st).kova_obs_arena_id, (*st).ledger, alloc_bytes)?
             next = backing.address
             pad = scope_align(next + SCOPE_CHUNK_HDR, alignment) - (next + SCOPE_CHUNK_HDR)
             if bytes > size - pad {
@@ -265,7 +267,7 @@ fn scope_state_bump_slow(st: *mut ScopeArenaState, bytes: i64, alignment: i64) -
             ptr_store[i64]((*st).head, 0, next)
             (*st).upstream += backing.upstream
             (*st).reserved += size
-            kova_obs_memory(31, (*st).generation, kova_obs_ledger_id((*st).ledger), alloc_bytes, 0)
+            kova_obs_memory(31, (*st).kova_obs_arena_id, kova_obs_ledger_id((*st).ledger), alloc_bytes, 0)
         }
         let address = next + SCOPE_CHUNK_HDR + pad
         (*st).activated += size
@@ -287,10 +289,10 @@ fn scope_state_bump_slow(st: *mut ScopeArenaState, bytes: i64, alignment: i64) -
 fn kova_obs_trim_reset(st: *mut ScopeArenaState, target: i64, hard: bool) {
     unsafe {
         let before = (*st).reserved
-        let after = scope_trim((*st).generation, (*st).first, (*st).initial, target, (*st).ledger, hard)
+        let after = scope_trim((*st).kova_obs_arena_id, (*st).first, (*st).initial, target, (*st).ledger, hard)
         (*st).reserved = after
         match (*st).policy {
-            .Adaptive => { kova_obs_memory(33, (*st).generation, kova_obs_ledger_id((*st).ledger), before - after, 0) },
+            .Adaptive => { kova_obs_memory(33, (*st).kova_obs_arena_id, kova_obs_ledger_id((*st).ledger), before - after, 0) },
             .FirstChunkOnly => {},
             .KeepAll => {},
         }
@@ -375,7 +377,7 @@ fn scope_arena_init(name: String, initial: ByteSize, budget: ByteSize, ledger: i
     }
     let start = head + SCOPE_CHUNK_HDR
     unsafe { ptr_store[ScopeArenaState](state, 0, ScopeArenaState {
-        generation: generation,
+        generation: generation, kova_obs_arena_id: generation,
         first: head, activated: size, policy: policy, history: [0; 8], hist_idx: 0, upstream: backing.upstream,
         head: head, capacity: size, initial: size, reserved: size,
         cur_ptr: start, end_ptr: start + size, chunk_start: start, completed_used: 0,
@@ -546,7 +548,7 @@ impl Drop for ScopeArena {
             let threshold = audit_arena_threshold_bytes()
             let peak = scope_peak(self.state)
             if threshold > 0 && peak >= threshold && st.reset_count == 0 && st.alloc_count > 0 {
-                kova_obs_memory(36, st.generation, kova_obs_ledger_id(st.ledger), peak, 0)
+                kova_obs_memory(36, st.kova_obs_arena_id, kova_obs_ledger_id(st.ledger), peak, 0)
             }
             audit_check_arena_bloat(self.name, builtin.lossy_to[u64](peak), st.reset_count, st.alloc_count)
         }
@@ -555,8 +557,8 @@ impl Drop for ScopeArena {
         }
         scope_run_drops(st.drops)
         let hard = scope_pressure(st.ledger) == PressureLevel.HardLimitExceeded
-        let _ = scope_trim(st.generation, st.first, st.initial, st.initial, st.ledger, hard)
-        __pool_release(st.generation, st.ledger, st.first, st.initial + SCOPE_CHUNK_HDR, hard)
+        let _ = scope_trim(st.kova_obs_arena_id, st.first, st.initial, st.initial, st.ledger, hard)
+        __pool_release(st.kova_obs_arena_id, st.ledger, st.first, st.initial + SCOPE_CHUNK_HDR, hard)
         __ledger_raw_release(st.ledger)
         __free_state(builtin.lossy_to[i64](builtin.addr(self.state)))
     }
