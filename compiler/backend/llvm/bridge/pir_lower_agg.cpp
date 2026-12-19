@@ -4,6 +4,7 @@
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
@@ -31,6 +32,20 @@ namespace keel::pir {
 using namespace keel::cbpir;
 
 namespace {
+
+// Direct field lowering bypasses the extractvalue/insertvalue rewrites.
+// Include every enclosing GEP: two packed offsets of one byte can together
+// reach a two-byte-aligned address in an aligned stack allocation.
+llvm::Align field_access_align(const llvm::DataLayout& dl, llvm::Value* ptr,
+                               llvm::Type* field, uint64_t declared) {
+    llvm::APInt offset(dl.getIndexTypeSizeInBits(ptr->getType()), 0);
+    const auto* base = ptr->stripAndAccumulateConstantOffsets(dl, offset, false);
+    if (const auto* slot = llvm::dyn_cast<llvm::AllocaInst>(base)) {
+        const auto guaranteed = llvm::commonAlignment(slot->getAlign(), offset.getZExtValue());
+        return std::min(guaranteed, dl.getABITypeAlign(field));
+    }
+    return llvm::Align(std::max<uint64_t>(1, declared));
+}
 
 struct CheckedIndex {
     llvm::Value* idx_cmp = nullptr;
@@ -679,7 +694,8 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 if (f.custom_layout) idx.push_back(llvm::ConstantInt::get(i32_ty, 0));
                 idx.push_back(llvm::ConstantInt::get(i32_ty, f.phys_index));
                 auto* fptr = builder_.CreateInBoundsGEP(agg_ty, slot.ptr, idx);
-                emit_store_val(fctx, val, fptr, std::max<uint64_t>(1u, f.field_align));
+                const auto align = field_access_align(mod_.getDataLayout(), fptr, val->getType(), f.field_align);
+                emit_store_val(fctx, val, fptr, align.value());
             };
             if (is_tagged) {
                 std::vector<TaggedArg> targs;
@@ -912,7 +928,8 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             if (fld->custom_layout) idx.push_back(llvm::ConstantInt::get(i32_ty, 0));
             idx.push_back(llvm::ConstantInt::get(i32_ty, fld->phys_index));
             auto* gep = builder_.CreateInBoundsGEP(struct_ty, base_ptr, idx);
-            res = builder_.CreateAlignedLoad(field_ty, gep, llvm::Align(fld->field_align));
+            const auto align = field_access_align(mod_.getDataLayout(), gep, field_ty, fld->field_align);
+            res = builder_.CreateAlignedLoad(field_ty, gep, align);
         } else {
             llvm::SmallVector<unsigned, 2> idx;
             if (fld->custom_layout) idx.push_back(0u);

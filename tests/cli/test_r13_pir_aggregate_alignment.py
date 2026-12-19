@@ -157,6 +157,36 @@ def find_gep_names(fn_ir: str) -> list[str]:
     return re.findall(r"(?m)^\s*(%[^\s=]+)\s*=\s*getelementptr\s+inbounds\b", fn_ir)
 
 
+# The query driver checks source without rendering LLVM IR. Use the same
+# native bridge as the compiler to inspect the unoptimized PIR rewrites.
+IR_DRIVER = """
+import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+import stage1.pir.hir_to_cbpir.{hir_emit_cbpir}
+import stage1.llvm_ir_lower.{LilLowerOptions, LilTarget, lil_lower_pir_blob_to_ll}
+
+extern "C" fn keel_read_file(path: String) -> String
+
+fn main() {
+    let path = "r13_pir_aggregate_alignment.kova"
+    let source = unsafe { keel_read_file(path) }
+    let exports = PkgExports.empty()
+    defer exports.destroy()
+    let hir = lower_source_to_hir(source, path, 1, exports, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_msg(hir.error_count() == 0, "failed to lower alignment fixture")
+    let blob = hir_emit_cbpir(hir, false) catch err { assert_msg(false, err); return }
+    defer blob.drop()
+    let result = lil_lower_pir_blob_to_ll(blob, LilLowerOptions {
+        target: LilTarget { kind: 1, triple: "", data_layout: "" },
+        entry: true, line_tables: false, optimized: false, split_dwarf_name: "",
+    })
+    assert_msg(result.diagnostic == "", result.diagnostic)
+    println(result.ll)
+}
+"""
+
+
 class PirAggregateAlignmentTest(CompilerTest):
     def setUp(self):
         self.trace = dict(
@@ -170,10 +200,12 @@ class PirAggregateAlignmentTest(CompilerTest):
         self.source.write_text(SOURCE, encoding="utf-8")
 
     def emit_o0_ir(self) -> str:
-        ir = self.command(
-            self.compiler, "check", self.source, "--emit-llvm", "-O0",
-            env=self.trace, read=True,
-        )
+        driver = self.directory / "emit_ir.kova"
+        binary = driver.with_suffix(".exe" if os.name == "nt" else "")
+        if not binary.exists():
+            driver.write_text(IR_DRIVER, encoding="utf-8")
+            self.command(self.compiler, "build", driver, "--self-link", "-o", binary)
+        ir = self.command(binary, env=self.trace, read=True)
         self.assertIn(PIR_MODULE, ir)
         return ir
 
@@ -191,8 +223,8 @@ class PirAggregateAlignmentTest(CompilerTest):
         for fn_name, load_ty, expected_align in cases:
             with self.subTest(fn=fn_name, expected_align=expected_align):
                 fn_ir = extract_function_ir(ir, fn_name)
-                # Confirm Phase 1 + Phase 4a rewrite was entered (indirect ptr arg + GEP + scalar load).
-                self.assertIn("ptr readonly align 8", fn_ir.splitlines()[0], fn_ir)
+                # Check the final indirect argument and field access (indirect ptr arg + GEP + scalar load).
+                self.assertRegex(fn_ir.splitlines()[0], r"ptr (?:noundef |nonnull )*readonly align 8\b", fn_ir)
                 geps = find_gep_names(fn_ir)
                 self.assertTrue(geps, f"Expected rewritten GEP in {fn_name}:\n{fn_ir}")
                 self.assertNotIn("extractvalue", fn_ir, fn_ir)
@@ -230,7 +262,7 @@ class PirAggregateAlignmentTest(CompilerTest):
         for fn_name, expected_align in scalar_cases:
             with self.subTest(fn=fn_name, expected_align=expected_align):
                 fn_ir = extract_function_ir(ir, fn_name)
-                # Confirm Phase 4b rewrote the insertvalue chain into GEP + scalar stores.
+                # Check GEP + scalar stores from direct lowering or Phase 4b.
                 geps = find_gep_names(fn_ir)
                 self.assertTrue(geps, f"Expected rewritten GEPs in {fn_name}:\n{fn_ir}")
                 self.assertNotIn("insertvalue", fn_ir, fn_ir)
@@ -289,6 +321,7 @@ class PirAggregateAlignmentTest(CompilerTest):
                 output = self.directory / f"r13_agg_{mode_name}{'.exe' if os.name == 'nt' else ''}"
                 trace = self.command(
                     self.compiler, "build", self.source, "--backend=llvm", *opt_flags, "-o", output,
+                    "--global-cache-dir", self.directory / f"cache_{mode_name}",
                     env=self.trace, read=True,
                 )
                 self.assertIn(PIR_MODULE, trace)
