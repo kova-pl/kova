@@ -3,7 +3,6 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import textwrap
 import unittest
@@ -28,22 +27,8 @@ class LintAutofixBoundariesTests(CliTest):
         self.assertEqual(proc.returncode, status, output)
         return proc.stdout
 
-    def build_compiler_overlay(self):
-        overlay = self.work / "compiler_overlay"
-        overlay.mkdir()
-        for entry in (ROOT / "compiler").iterdir():
-            target = overlay / entry.name
-            try:
-                target.symlink_to(entry, target_is_directory=entry.is_dir())
-            except OSError:
-                if entry.is_dir():
-                    shutil.copytree(entry, target)
-                else:
-                    shutil.copy2(entry, target)
-        return overlay
-
     def test_autofix_utf8_boundaries_and_zero_width_conflicts(self):
-        overlay = self.build_compiler_overlay()
+        overlay = self.work
         cases_dir = self.work / "cases"
         cases_dir.mkdir()
         cases_literal = json.dumps(str(cases_dir))
@@ -53,11 +38,11 @@ class LintAutofixBoundariesTests(CliTest):
             textwrap.dedent(f"""\
                 package kova_stage1
 
-                import driver_tool_inputs
-                import host_platform
-                import lint.autofix
-                import lint.engine
-                import lint.model
+                import stage1.driver_tool_inputs
+                import stage1.host_platform
+                import stage1.lint.autofix
+                import stage1.lint.engine
+                import stage1.lint.model
                 import stage1.storage.bytes.{{DomainBytes}}
                 import stage1.storage.vec.{{DomainVec}}
                 import std.crypto.{{sha256_hex}}
@@ -260,7 +245,10 @@ class LintAutofixBoundariesTests(CliTest):
             encoding="utf-8",
         )
 
-        stdout = self.invoke("run", harness, cwd=overlay)
+        build = COMPILER.parent
+        libs = (build / "keel_backend_libs.rsp").read_text().splitlines()
+        libs.append(str(build / "libkeel_rt_obs_stub.a"))
+        stdout = self.invoke("run", harness, *(f"--link-lib={lib}" for lib in libs))
         self.assertIn("r18 autofix boundaries passed", stdout)
 
     def test_cli_lint_fix_preserves_multibyte_utf8_source(self):
