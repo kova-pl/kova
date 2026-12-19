@@ -4,6 +4,7 @@ package std.collections
 
 import std.contracts.collections.{spec_slice_range_valid}
 
+import std.mem.{BitwiseCopy}
 import std.mem.buffer
 
 // The initialized prefix owns its elements until removal, clear, or drop.
@@ -92,8 +93,16 @@ impl[T] Vec[T] {
     }
 
     @no_suspend
-    pub fn reserve(mut self, additional: usize) -> void {
-        self.try_reserve(additional) catch { assert_msg(false, "Vec reserve failed") }
+    pub fn reserve(mut self, additional: i64) -> void {
+        assert_msg(additional >= 0, "negative Vec reserve")
+        if additional > self.capacity() - self.count { self.grow_slow(additional) }
+    }
+
+    @no_suspend
+    @inline(never)
+    fn grow_slow(mut self, additional: i64) -> void {
+        assert_msg(additional <= CUSTOM_MEM_BIT - 1 - self.count, "Vec capacity exceeded")
+        self.reserve_total_plain(self.count + additional) catch { assert_msg(false, "Vec reserve failed") }
     }
 
     @no_suspend
@@ -185,12 +194,14 @@ impl[T] Vec[T] {
         unsafe { ptr_store[T](self.data, index, move value) }
     }
 
+    @inline(always)
     @no_suspend
     @complexity(steps: "O(1)_amortized", max_allocs: 1)
     pub fn push(mut self, move value: T) -> void {
-        if self.count == self.capacity() { self.reserve(1) }
-        self.write(self.count, move value)
-        self.count += 1
+        let index = self.count
+        if index >= self.capacity() { self.grow_slow(1) }
+        unsafe { ptr_store[T](self.data, index, move value) }
+        self.count = index + 1
     }
 
     @no_suspend
@@ -626,6 +637,69 @@ impl[T] Vec[T] {
             assert_msg(false, "Vec index out of bounds")
         }
         return self.read(index)
+    }
+}
+
+// Stage1 does not enforce imported impl bounds at every call site. Reflect
+// the element type to prevent accidental duplication of owning values.
+struct VecCopySlot[T] { value: T }
+
+impl[T: BitwiseCopy] Vec[T] {
+    @inline(always)
+    @no_suspend
+    fn require_copy_scalar(self) -> void {
+        comptime for slot in meta.fields(comptime VecCopySlot[T]) {
+            comptime if !slot.is_numeric && !slot.is_bool {
+                assert_msg(false, "Vec block copy requires numeric or boolean elements")
+            }
+        }
+    }
+
+    /// Append numeric or boolean elements in one block. Rebase a borrowed
+    /// subslice if growth moves it.
+    @no_suspend
+    pub fn extend_from_slice(mut self, src: []T) -> void {
+        self.require_copy_scalar()
+        let n = src.len()
+        if n == 0 { return }
+        let stride = contiguous_stride[T]()
+        let used = self.count * stride
+        let mut source = unsafe { builtin.lossy_to[i64](builtin.addr(src.as_ptr())) }
+        if n > self.capacity() - self.count {
+            let old = self.data
+            self.grow_slow(n)
+            if source >= old && source < old + used {
+                source = self.data + (source - old)
+            }
+        }
+        buffer_copy(self.data + used, source, n * stride)
+        self.count += n
+    }
+
+    /// Append count numeric or boolean elements starting at start. Reads
+    /// past the old end repeat the suffix, as in an overlapping LZ4 match.
+    /// An empty suffix is valid only for a zero-length copy.
+    @no_suspend
+    pub fn extend_from_within(mut self, start: i64, count: i64) -> void {
+        self.require_copy_scalar()
+        let end = self.count
+        assert_msg(start >= 0 && start <= end, "Vec copy start out of bounds")
+        assert_msg(count >= 0 && (count == 0 || start < end), "invalid Vec copy count")
+        if count == 0 { return }
+        self.reserve(count)
+        let stride = contiguous_stride[T]()
+        let source = self.data + start * stride
+        let mut available = (end - start) * stride
+        let mut remaining = count * stride
+        // Each full copy doubles the initialized pattern. The source range
+        // ends at or before the destination, even for distance one.
+        while remaining > available {
+            buffer_copy(source + available, source, available)
+            remaining -= available
+            available += available
+        }
+        buffer_copy(source + available, source, remaining)
+        self.count = end + count
     }
 }
 
