@@ -1,0 +1,131 @@
+package kova_stage1
+
+import kova_obs_core.{KovaObsIdentity}
+import std.collections.{Vec}
+import std.json.{JsonCursor}
+import std.text.{byte_at, byte_len, byte_slice, ends_with, starts_with, split, replace_all}
+
+// Candidates are hints only. A reader must verify the embedded identity
+// before accepting any of them, including an explicit file.
+pub struct KovaObsCandidate { pub path: String, pub native: bool = false, }
+
+pub fn kova_obs_match(expected: KovaObsIdentity, actual: KovaObsIdentity) -> Result[void, String] {
+    if expected.id == "" || expected.kind == 0 { return Err("build_id_missing") }
+    if expected.kind != actual.kind || expected.id != actual.id || expected.machine != actual.machine {
+        return Err("build_id_mismatch")
+    }
+    return Ok(void)
+}
+
+// KOBS carries the canonical GUID followed by the little-endian RSDS age.
+fn kova_obs_reverse_bytes(id: String, start: i64, mut end: i64) -> String {
+    let mut out = ""
+    while end > start {
+        end -= 2
+        out = out + byte_slice(id,end,end+2)
+    }
+    return out
+}
+
+fn kova_obs_store_paths(mut paths: Vec[KovaObsCandidate], root: String, key: KovaObsIdentity, module: String) {
+    if root == "" { return }
+    let id = key.id
+    let n = byte_len(id)
+    let mut base = root + "/elf/" + id + "/image"
+    let mut guidage = ""
+    if key.kind == 2 { base = root + "/macho/" + id + "/image" }
+    if key.kind == 3 {
+        if n != 40 { return }
+        let guid = byte_slice(id,0,32)
+        let raw = kova_obs_reverse_bytes(id,32,40)
+        let mut i = 0
+        while i < 7 && byte_at(raw,i) == 48 { i += 1 }
+        let age = byte_slice(raw,i,8)
+        base = root + "/pe/" + guid + "-" + age + "/image"
+        guidage = guid + age
+        for j in 0..6 {
+            guidage = replace_all(guidage,byte_slice("abcdef",j,j+1),byte_slice("ABCDEF",j,j+1))
+        }
+    }
+    paths.push(KovaObsCandidate { path: base + ".kova_sym" })
+    if key.kind == 1 {
+        paths.push(KovaObsCandidate { path: base + ".debug", native: true })
+        if n > 2 {
+            let debug = root + "/.build-id/" + byte_slice(id,0,2) + "/" + byte_slice(id,2,n) + ".debug"
+            paths.push(KovaObsCandidate { path: debug, native: true })
+        }
+    } else if key.kind == 2 {
+        let dwarf = ".dSYM/Contents/Resources/DWARF/"
+        paths.push(KovaObsCandidate { path: base + dwarf + "image", native: true })
+        paths.push(KovaObsCandidate { path: base + dwarf + module, native: true })
+        paths.push(KovaObsCandidate { path: root + "/" + module + dwarf + module, native: true })
+    } else if key.kind == 3 {
+        let pdb = module + ".pdb"
+        paths.push(KovaObsCandidate { path: base + ".pdb", native: true })
+        paths.push(KovaObsCandidate { path: root + "/" + pdb + "/" + guidage + "/" + pdb, native: true })
+    }
+}
+
+pub fn kova_obs_candidates(mut paths: Vec[KovaObsCandidate], key: KovaObsIdentity, capture: String,
+    symbols: String, stores: []String, environment: String, separator: String, index: String) {
+    if symbols == "off" { return }
+    if starts_with(symbols,"file:") {
+        paths.push(KovaObsCandidate { path: byte_slice(symbols,5,byte_len(symbols)) })
+        return
+    }
+    if key.id == "" || key.kind == 0 { return }
+    let path = replace_all(capture,"\\","/")
+    let stem = if ends_with(path,".kobs") { byte_slice(path,0,byte_len(path)-5) } else { path }
+    let mut begin = byte_len(stem)
+    while begin > 0 && byte_at(stem,begin-1) != 47 { begin -= 1 }
+    let module = byte_slice(stem,begin,byte_len(stem))
+    for root in stores { kova_obs_store_paths(mut paths,root,key,module) }
+    let mut roots = split(environment,separator)
+    while let Some(part) = roots.next() {
+        roots = part.rest
+        kova_obs_store_paths(mut paths,part.value,key,module)
+    }
+    if index != "" { kova_obs_index_candidates(mut paths,key,index) }
+    paths.push(KovaObsCandidate { path: stem + ".kova_sym" })
+    paths.push(KovaObsCandidate { path: capture + ".kova_sym" })
+    let local = if begin == 0 { "." } else { byte_slice(stem,0,begin) + "." }
+    kova_obs_store_paths(mut paths,local,key,module)
+}
+
+
+// Read the bounded array published by the build daemon. Do not trust its
+// metadata as proof of identity: candidate contents are checked on open.
+fn kova_obs_index_candidates(mut paths: Vec[KovaObsCandidate], key: KovaObsIdentity, text: String) {
+    let cursor = JsonCursor.create(text)
+    cursor.expect_array_start() catch { return }
+    for _ in 0..256 {
+        if !(cursor.next_array_elem() catch { false }) { break }
+        cursor.expect_object_start() catch { return }
+        let mut kind = 0
+        let mut machine = 0
+        let mut id = ""
+        let mut sym = ""
+        let mut debug = ""
+        let mut exe = ""
+        while true {
+            let field = cursor.next_object_field() catch { return }
+            let Some(name) = field else { break }
+            if name == "build_id_kind" { kind = cursor.read_i64() catch { return } }
+            else if name == "machine" { machine = cursor.read_i64() catch { return } }
+            else if name == "build_id_hex" { id = cursor.read_string() catch { return } }
+            else if name == "kova_sym_path" { sym = cursor.read_string() catch { return } }
+            else if name == "debug_path" { debug = cursor.read_string() catch { return } }
+            else if name == "exe_path" { exe = cursor.read_string() catch { return } }
+            else { return }
+        }
+        if id != key.id || kind != builtin.lossy_to[i64](key.kind) || machine != builtin.lossy_to[i64](key.machine) { continue }
+        if sym != "" { paths.push(KovaObsCandidate { path: sym }) }
+        if ends_with(debug,".dSYM") {
+            let path = replace_all(exe,"\\","/")
+            let mut start = byte_len(path)
+            while start > 0 && byte_at(path,start-1) != 47 { start -= 1 }
+            debug = debug + "/Contents/Resources/DWARF/" + byte_slice(path,start,byte_len(path))
+        }
+        if debug != "" { paths.push(KovaObsCandidate { path: debug, native: true }) }
+    }
+}

@@ -5,13 +5,16 @@ import std.collections.{HashMap, Vec}
 import std.bytes.{Bytes}
 import std.text.{byte_at, byte_len, contains}
 
+pub struct KovaObsLocEnrichment { pub loc: String, pub fn_name: String, }
+
 pub struct KovaObsEnvelope {
+    pub enrichment: Option[KovaObsLocEnrichment],
     pub capture: String, pub window_us: u64, pub coverage: String, pub lost: u64,
     pub confidence: String, pub evidence: String, pub next: [2]String, pub truncated: bool,
 }
 
 pub fn kova_obs_envelope(capture: String, window_us: u64, lost: u64) -> KovaObsEnvelope {
-    return KovaObsEnvelope { capture: capture, window_us: window_us, lost: lost,
+    return KovaObsEnvelope { enrichment: None, capture: capture, window_us: window_us, lost: lost,
         coverage: if lost == 0 { "complete" } else { "partial" },
         confidence: if lost == 0 { "high" } else { "low" },
         evidence: "slots", next: ["", ""], truncated: false }
@@ -19,22 +22,27 @@ pub fn kova_obs_envelope(capture: String, window_us: u64, lost: u64) -> KovaObsE
 
 // Match embedded keys too, including mixed case and separator variants.
 // Bound work before escaping untrusted labels.
-fn kova_obs_quote(value: String) -> String {
-    if byte_len(value) > 2048 { return "\"[REDACTED]\"" }
-    let mut normalized = Bytes.try_with_capacity(byte_len(value)) catch { return "\"[REDACTED]\"" }
+pub fn kova_obs_sensitive(value: String) -> bool {
+    if byte_len(value) > 2048 { return true }
+    let mut normalized = Bytes.try_with_capacity(byte_len(value)) catch { return true }
     defer normalized.drop()
     for i in 0..byte_len(value) {
         let ch = byte_at(value, i)
         let lower = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
         if lower >= 97 && lower <= 122 {
-            normalized.push_byte(builtin.lossy_to[u8](lower)) catch { return "\"[REDACTED]\"" }
+            normalized.push_byte(builtin.lossy_to[u8](lower)) catch { return true }
         }
     }
-    let key = normalized.to_str() catch { return "\"[REDACTED]\"" }
-    if obs_secret_key(key) { return "\"[REDACTED]\"" }
+    let key = normalized.to_str() catch { return true }
+    if obs_secret_key(key) { return true }
     for marker in ["password","passwd","secret","token","apikey","privatekey","authorization","cookie","credentials","bearer"] {
-        if contains(key, marker) { return "\"[REDACTED]\"" }
+        if contains(key, marker) { return true }
     }
+    return false
+}
+
+fn kova_obs_quote(value: String) -> String {
+    if kova_obs_sensitive(value) { return "\"[REDACTED]\"" }
     return obs_agent_quote(value)
 }
 
@@ -66,11 +74,22 @@ fn kova_obs_render(e: KovaObsEnvelope, kind: String, p: KovaObsParts, format: St
         }
     }
     let clipped = e.truncated || oversized || skip_next || byte_len(e.evidence) > 2048
+    let mut loc = ""
+    let mut name = ""
+    if let Some(info) = e.enrichment {
+        if info.loc != "" { loc = (if format == "text" { "  loc=" } else { ",\"loc\":" }) + kova_obs_quote(info.loc) }
+        if info.fn_name != "" { name = (if format == "text" { "  fn=" } else { ",\"fn\":" }) + kova_obs_quote(info.fn_name) }
+    }
     if format == "text" {
         let head = f"{kind}  capture={capture}  window={e.window_us}us\n{coverage}  lost={e.lost}  confidence={confidence}"
         let body = head + "\n" + p.title + "\n" + p.summary + "\n" + p.metrics + "\n" + p.context
-        let full = body + f"\nevidence={evidence}  next=[{steps}]  truncated={clipped}"
+        let base = body + f"\nevidence={evidence}  next=[{steps}]"
+        let full = base + loc + name + f"  truncated={clipped}"
         if byte_len(full) <= target { return full }
+        for extra in [loc, ""] {
+            let shorter = base + extra + "  truncated=true"
+            if byte_len(shorter) <= target { return shorter }
+        }
         let brief = head + "\n" + p.title + "\n" + p.summary + "\ntruncated=true"
         if byte_len(brief) <= target { return brief }
         let minimal = f"{kind}\ncapture={capture}\n{coverage} lost={e.lost}\nconfidence={confidence}\ntruncated=true"
@@ -86,7 +105,14 @@ fn kova_obs_render(e: KovaObsEnvelope, kind: String, p: KovaObsParts, format: St
         if level < 3 { out = out + p.nested }
         if level < 5 { out = out + f",\"evidence\":[{evidence}]" }
         if level == 0 && !skip_next { out = out + f",\"next\":[{steps}]" }
-        out = out + (if level > 0 || clipped { ",\"truncated\":true}" } else { ",\"truncated\":false}" })
+        let suffix = if level > 0 || clipped { ",\"truncated\":true}" } else { ",\"truncated\":false}" }
+        if level == 0 && (loc != "" || name != "") {
+            let full = out + loc + name + suffix
+            if byte_len(full) <= target { return full }
+            let shorter = out + loc + ",\"truncated\":true}"
+            if byte_len(shorter) <= target { return shorter }
+            out = out + ",\"truncated\":true}"
+        } else { out = out + suffix }
         if byte_len(out) <= target { return out }
     }
     return ""
@@ -248,28 +274,29 @@ pub fn kova_obs_render_memory(c: KovaObsMemorySpikeCard, format: String, tokens:
 // Normalized, chronological 32-byte descriptors. These are not the legacy
 // wire's 64-byte events. IDs and durations are numeric, never payloads.
 pub struct KovaObsRawEvent {
-    pub mono_ns: u64, pub task_id: u64, pub arg0: u32, pub arg1: u32,
+    pub task_id: u64, pub arg0: u64, pub arg1: u32,
     pub site_id: u32, pub kind: u16, pub aux: u16,
 }
 
 // Edge arg0 = peer task, arg1 = blocked microseconds.
-pub const KOVA_OBS_CANCEL: u16 = 1
-pub const KOVA_OBS_DRAIN: u16 = 2
-pub const KOVA_OBS_PARK: u16 = 3
-pub const KOVA_OBS_UNPARK: u16 = 4
+pub const KOVA_OBS_CANCEL: u16 = 0x1005
+pub const KOVA_OBS_DRAIN: u16 = 0x1007
+pub const KOVA_OBS_PARK: u16 = 0x1003
+pub const KOVA_OBS_UNPARK: u16 = 0x1004
 // Completed operation: total, cpu, aux=runnable (all microseconds).
-pub const KOVA_OBS_LATENCY: u16 = 5
+pub const KOVA_OBS_LATENCY: u16 = 0x1002
 // Manager events use site_id for arena and arg0 for bytes or count.
-pub const KOVA_OBS_BORROW: u16 = 6
-pub const KOVA_OBS_RELEASE: u16 = 7
-pub const KOVA_OBS_POOL_MISS: u16 = 8
-pub const KOVA_OBS_SHRINK: u16 = 9
-pub const KOVA_OBS_RSS: u16 = 10
-pub const KOVA_OBS_REQUEST_END: u16 = 11
-pub const KOVA_OBS_GROWTH_WINDOW: u16 = 12
+pub const KOVA_OBS_BORROW: u16 = 0x2001
+pub const KOVA_OBS_RELEASE: u16 = 0x2004
+pub const KOVA_OBS_POOL_MISS: u16 = 0x2002
+pub const KOVA_OBS_SHRINK: u16 = 0x2003
+// Internal card samples only, never accepted as v2 wire events.
+pub const KOVA_OBS_RSS: u16 = 0xf001
+pub const KOVA_OBS_REQUEST_END: u16 = 0xf002
+pub const KOVA_OBS_GROWTH_WINDOW: u16 = 0xf003
 // Native trim records describe capacity returned to the pool. Only a
 // subsequent OS release frees backing bytes (including chunk headers).
-pub const KOVA_OBS_POOL_TRIM: u16 = 13
+pub const KOVA_OBS_POOL_TRIM: u16 = 0xf004
 
 fn kova_obs_missing(mut e: KovaObsEnvelope) {
     e.coverage = "partial"
@@ -281,17 +308,26 @@ pub fn kova_obs_aggregate_slots_incident(e: KovaObsEnvelope, slots: []KovaObsRaw
     let mut card = kova_obs_incident(e, "manual", "unknown", 0)
     let mut peer: u64 = 0
     for s in slots {
-        if s.kind < KOVA_OBS_CANCEL || s.kind > KOVA_OBS_UNPARK { continue }
+        if s.kind == 0x4001 || s.kind == 0x4002 || s.kind == 0x2005 {
+            card.trigger = if s.kind == 0x4001 { "trap" } else if s.kind == 0x4002 { "watchdog_stall" } else { "hard_quota" }
+            card.site = s.site_id
+            card.repro.site = s.site_id
+            if card.count == 0 { card.root = f"task:{s.task_id}" }
+            return card
+        }
+        if s.kind < KOVA_OBS_PARK || s.kind > 0x1008 { continue }
+        let cancel = s.kind == KOVA_OBS_CANCEL || s.kind == 0x1006
+        let drain = s.kind == KOVA_OBS_DRAIN || s.kind == 0x1008
         if card.count == 0 {
             card.root = f"task:{s.task_id}"
             card.site = s.site_id
             card.repro.site = s.site_id
         } else if s.task_id != peer { continue }
         if card.count == 4 { card.envelope.truncated = true; break }
-        let relation = if s.kind == KOVA_OBS_CANCEL { "cancel" } else if s.kind == KOVA_OBS_DRAIN { "drain" }
+        let relation = if cancel { "cancel" } else if drain { "drain" }
             else if s.kind == KOVA_OBS_PARK { "park" } else { "unpark" }
-        if s.kind == KOVA_OBS_CANCEL || s.kind == KOVA_OBS_DRAIN { card.trigger = "cancel_drain" }
-        peer = builtin.to[u64](s.arg0)
+        if cancel || drain { card.trigger = "cancel_drain" }
+        peer = s.arg0
         card.chain[card.count] = KovaObsEdge { from: s.task_id, relation: relation, to: peer }
         card.count += 1
         card.blocked_us += builtin.to[u64](s.arg1)
@@ -316,7 +352,7 @@ pub fn kova_obs_aggregate_slots_diff(e: KovaObsEnvelope, operation: String, site
             let _old = pending.insert(s.task_id, prior + builtin.to[i64](s.arg1))
         } else if s.kind == KOVA_OBS_LATENCY {
             let blocked = pending.remove(s.task_id) ?? 0
-            samples.push(kova_obs_exemplar(builtin.to[i64](s.arg0), builtin.to[i64](s.arg1), builtin.to[i64](s.aux), blocked))
+            samples.push(kova_obs_exemplar(builtin.lossy_to[i64](s.arg0), builtin.to[i64](s.arg1), builtin.to[i64](s.aux), blocked))
         }
     }
     let n = samples.len()
@@ -340,12 +376,12 @@ pub fn kova_obs_aggregate_slots_memory(e: KovaObsEnvelope, arena: u64, slots: []
     let mut outstanding = HashMap[u64, i64].new()
     defer outstanding.drop()
     for s in slots {
-        let amount = builtin.to[i64](s.arg0)
+        let amount = builtin.lossy_to[i64](s.arg0)
         if s.kind == KOVA_OBS_RSS {
             c.rss_delta_b += amount - builtin.to[i64](s.arg1)
             continue
         }
-        if s.kind < KOVA_OBS_BORROW || s.kind > KOVA_OBS_POOL_TRIM { continue }
+        if (s.kind < KOVA_OBS_BORROW || s.kind > 0x2006) && (s.kind < KOVA_OBS_REQUEST_END || s.kind > KOVA_OBS_POOL_TRIM) { continue }
         if !matched && arena == 0 { c.arena = builtin.to[u64](s.site_id) }
         if builtin.to[u64](s.site_id) != c.arena { continue }
         matched = true

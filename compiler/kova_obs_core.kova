@@ -213,3 +213,96 @@ pub fn kova_obs_daemon_dispatch(path: String, mut request: ObsFrame,
         return kova_obs_local_path(probe.instance)
     }, exchange)
 }
+
+pub struct KovaObsIdentity {
+    pub machine: u64, pub kind: u64, pub id: String,
+}
+
+pub fn kova_obs_wire_identity(data: []u8, pos: i64, id: i64) -> Result[KovaObsIdentity, String] {
+    if id < 4 || id > data.len()-32 || pos < 0 || pos > id-4 { return Err("invalid_build_id") }
+    let kind = obs_read_le(data,pos+2,1)
+    let size = builtin.lossy_to[i64](obs_read_le(data,pos+3,1))
+    if kind > 3 { return Err("unsupported_module") }
+    if size > 32 || (kind == 0 && size != 0) { return Err("invalid_build_id") }
+    for i in size..32 {
+        if obs_read_le(data,id+i,1) != 0 { return Err("invalid_build_id") }
+    }
+    return Ok(KovaObsIdentity { machine: obs_read_le(data,pos,2), kind: kind, id: obs_hex(data[id..id+size],size) })
+}
+
+pub struct KovaObsHeader {
+    pub identity: KovaObsIdentity, pub registry_version: u64, pub text_rva: u64,
+    pub ticks_per_second: u64, pub next_seq: u64, pub origin_ticks: u64, pub origin_unix_ns: u64,
+    pub run_id: String, pub worker_id: u64, pub slot_count: u64, pub dropped_events: u64,
+    pub clock_kind: u64, pub flags: u64, pub first_seq: u64,
+}
+
+pub fn kova_obs_header(data: []u8) -> Result[KovaObsHeader, String] {
+    if data.len() < 128 || obs_read_le(data,0,4) != 0x53424f4b || obs_read_le(data,4,2) != 2 ||
+        obs_read_le(data,6,2) != 128 || obs_read_le(data,120,2) != 32 {
+        return Err("incompatible .kobs recording: expected KOBS v2.0, 128-byte header and 32-byte slots")
+    }
+    let registry = obs_read_le(data,12,4)
+    if registry != 2 { return Err("incompatible .kobs event registry: expected v2") }
+    let capacity = obs_read_le(data,108,4)
+    let rate = obs_read_le(data,56,8)
+    if capacity < 2 || capacity > 16384 || data.len() != 128 + builtin.lossy_to[i64](capacity)*32 || rate == 0 {
+        return Err("invalid .kobs slot count, file size or clock rate")
+    }
+    let seq = obs_read_le(data,64,8)
+    // One spare slot protects against a partially published write.
+    let first = if seq >= capacity { seq - capacity + 1 } else { 0 }
+    return Ok(KovaObsHeader { identity: kova_obs_wire_identity(data,8,24)?, registry_version: registry,
+        text_rva: obs_read_le(data,16,8), ticks_per_second: rate, next_seq: seq,
+        origin_ticks: obs_read_le(data,72,8), origin_unix_ns: obs_read_le(data,80,8),
+        run_id: obs_hex(data[88..104],16), worker_id: obs_read_le(data,104,4), slot_count: capacity,
+        dropped_events: obs_read_le(data,112,8), clock_kind: obs_read_le(data,122,2),
+        flags: obs_read_le(data,124,4), first_seq: first })
+}
+
+pub struct KovaObsRecord {
+    pub ticks: u64, pub kind: u16, pub flags: u16, pub task_id: u32,
+    pub loc_id: u32, pub arg0: u64, pub arg1: u64,
+}
+
+pub fn kova_obs_decode(data: []u8, mut events: Vec[KovaObsRecord]) -> Result[KovaObsHeader, String] {
+    let h = kova_obs_header(data)?
+    let mut epoch = h.origin_ticks
+    let mut seq = h.first_seq
+    while seq < h.next_seq {
+        let at = 128 + builtin.lossy_to[i64](seq % h.slot_count)*32
+        let kind = builtin.lossy_to[u16](obs_read_le(data,at+4,2))
+        let arg0 = obs_read_le(data,at+16,8)
+        let delta = obs_read_le(data,at,4)
+        if kind == 1 { epoch = arg0 }
+        else if epoch > 18446744073709551615 - delta { return Err("invalid .kobs tick overflow") }
+        events.push(KovaObsRecord { ticks: if kind == 1 { epoch } else { epoch + delta },
+            kind: kind, flags: builtin.lossy_to[u16](obs_read_le(data,at+6,2)),
+            task_id: builtin.lossy_to[u32](obs_read_le(data,at+8,4)),
+            loc_id: builtin.lossy_to[u32](obs_read_le(data,at+12,4)), arg0: arg0, arg1: obs_read_le(data,at+24,8) })
+        seq += 1
+    }
+    return Ok(h)
+}
+
+pub fn kova_obs_event_name(kind: u16) -> String {
+    if kind == 1 { return "time_epoch" }
+    if kind == 2 { return "ring_freeze" }
+    if kind >= 0x1001 && kind <= 0x100b {
+        let names = ["poll_begin","poll_end","park","unpark","cancel_root","cancel_cascade",
+            "drain_wait_begin","drain_wait_end","lock_contended","lock_acquire","lock_release"]
+        return names[builtin.to[i64](kind)-0x1001]
+    }
+    if kind >= 0x2001 && kind <= 0x2006 {
+        let names = ["arena_chunk_borrow","chunk_pool_miss","adaptive_shrink","release_os","ledger_quota_cross","arena_bloat_retire"]
+        return names[builtin.to[i64](kind)-0x2001]
+    }
+    if kind >= 0x3001 && kind <= 0x3004 {
+        let names = ["io_submit","io_complete","io_cancel","io_orphan_cqe"]
+        return names[builtin.to[i64](kind)-0x3001]
+    }
+    if kind == 0x4001 { return "fault_trap" }
+    if kind == 0x4002 { return "watchdog_stall" }
+    if kind == 0x5001 { return "probe_hit" }
+    return "unknown"
+}
