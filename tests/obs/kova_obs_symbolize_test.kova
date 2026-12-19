@@ -1,3 +1,6 @@
+import std.fs.{ScopedTempFile}
+import std.bytes.{Bytes}
+import std.process.{Cmd}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.kova_obs_symbolize.{kova_obs_read_symbols, kova_obs_symbolize, kova_obs_location}
 import std.text.{byte_len, contains}
@@ -127,4 +130,48 @@ fn kova_obs_lookup() {
     for _ in 0..80 { long = long + "界" }
     let bounded = kova_obs_location(long,long,10,1)
     assert(byte_len(bounded.loc) <= 160 && byte_len(bounded.fn_name) <= 96 && contains(bounded.loc,":10:1"))
+}
+
+fn kova_obs_fixture_file(file: ScopedTempFile, data: DomainBytes) {
+    let mut out = Bytes.new()
+    defer out.drop()
+    for i in 0..data.len() { out.push_byte(data.at(i) ?? 0) catch { assert(false); return } }
+    file.write_bytes_atomic(mut out) catch { assert(false); return }
+}
+
+fn kova_obs_command(args: []String, ok: bool, expected: String) {
+    let cmd = Cmd.new("./build/kova") catch { assert(false); return }
+    let mut values = Vec[String].new()
+    defer values.drop()
+    for arg in args { values.push(arg) }
+    let out = cmd.arg("obs").args(values).output() catch { assert(false); return }
+    defer out.drop()
+    let text = if out.success() { out.stdout_str() catch { "" } } else { out.stderr_str() catch { "" } }
+    assert_msg(out.success() == ok && contains(text,expected),text)
+    assert(!contains(text,"/home/") && !contains(text,"PLAINTEXT"))
+}
+
+@test
+fn kova_obs_offline_commands() {
+    let capture = ScopedTempFile.new(".") catch { assert(false); return }
+    defer capture.close()
+    let sidecar = ScopedTempFile.new(".") catch { assert(false); return }
+    defer sidecar.close()
+    let d = kova_obs_capture_fixture()
+    defer d.drop()
+    let s = kova_obs_sidecar_fixture()
+    defer s.drop()
+    kova_obs_fixture_file(capture,d)
+    kova_obs_fixture_file(sidecar,s)
+    let path = capture.relative_path()
+    let file = sidecar.relative_path()
+    kova_obs_command(["inspect",path,"--format","json"],true,"\"first_seq\":3")
+    kova_obs_command(["decode",path,"--symbols","file:"+file,"--format","jsonl"],true,"\"loc\":\"main.kova:60\"")
+    kova_obs_command(["decode",path,"--symbols","off","--symbol-store","one","--symbol-store","two"],true,"ticks=4294967317")
+    kova_obs_command(["verify",path,"--symbols",file],true,"verified")
+    kova_obs_command(["verify",path],false,"requires --symbols")
+    kova_obs_write(s,10,2,2)
+    kova_obs_fixture_file(sidecar,s)
+    kova_obs_command(["verify",path,"--symbols",file],false,"build_id_mismatch")
+    kova_obs_command(["decode",path,"--symbols","file:"+file],false,"build_id_mismatch")
 }
