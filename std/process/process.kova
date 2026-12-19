@@ -26,6 +26,22 @@ extern "C" fn keel_process_capture_signal(handle: i64) -> i32
 extern "C" fn keel_process_capture_timed_out(handle: i64) -> i32
 extern "C" fn keel_process_capture_destroy(handle: i64) -> void
 
+extern "C" fn kova_rt_process_run_ext(
+    argv_packed: *mut u8, argv_bytes: usize, argc: usize,
+    directory: String,
+    env_packed: *mut u8, env_bytes: usize, envc: usize,
+    stdio_flags: u32,
+    stdin_data: *mut u8, stdin_len: usize,
+    max_bytes: i64, timeout_ns: i64,
+    out_handle: *mut i64,
+) -> i32
+extern "C" fn kova_rt_process_result_exit_code(handle: i64) -> i64
+extern "C" fn kova_rt_process_result_signal(handle: i64) -> i32
+extern "C" fn kova_rt_process_result_timed_out(handle: i64) -> i32
+extern "C" fn kova_rt_process_result_len(handle: i64, stream: i32) -> i64
+extern "C" fn kova_rt_process_result_copy(handle: i64, stream: i32, buffer: i64) -> i64
+extern "C" fn kova_rt_process_result_destroy(handle: i64) -> void
+
 pub enum ProcessErr {
     EmptyProgram,
     Unsupported,
@@ -155,6 +171,117 @@ fn run_process(program: String, arguments: []String, directory: Option[String], 
     return process_capture(handle, config, max_output_bytes, timeout_ns)
 }
 
+fn valid_env_key(key: String) -> bool {
+    if key == "" { return false }
+    for byte in key.as_bytes() {
+        if byte == 61 || byte == 0 { return false }
+    }
+    return true
+}
+
+fn has_nul_byte(text: String) -> bool {
+    for byte in text.as_bytes() {
+        if byte == 0 { return true }
+    }
+    return false
+}
+
+fn ext_take_bytes(handle: i64, stream: i32) -> Result[Bytes, ProcessErr] {
+    let size = unsafe { kova_rt_process_result_len(handle, stream) }
+    let mut bytes = Bytes.try_with_capacity(size) catch {
+        return Err(ProcessErr.System)
+    }
+    let count = if size == 0 { 0 } else {
+        unsafe { kova_rt_process_result_copy(handle, stream, bytes.runtime_handle()) }
+    }
+    if count < 0 || count > size {
+        bytes.drop()
+        return Err(ProcessErr.System)
+    }
+    bytes.set_len(count)
+    return Ok(bytes)
+}
+
+fn run_process_ext(
+    program: String,
+    arguments: []String,
+    directory: Option[String],
+    env: []String,
+    stdio_flags: u32,
+    stdin_data: []u8,
+    max_output_bytes: i64,
+    timeout_ns: i64,
+) -> Result[ProcessOutput, ProcessErr] {
+    if program == "" {
+        return Err(ProcessErr.EmptyProgram)
+    }
+    if is_canceled() {
+        return Err(ProcessErr.Canceled)
+    }
+    if !unsafe { keel_cap_require(16) } {
+        return Err(ProcessErr.PermissionDenied)
+    }
+    if directory == Some("") {
+        return Err(ProcessErr.InvalidArgument)
+    }
+    let dir_str = directory ?? ""
+    if dir_str != "" && has_nul_byte(dir_str) {
+        return Err(ProcessErr.NulByte)
+    }
+    let mut packed_argv = Bytes.new()
+    defer packed_argv.drop()
+    pack_argument(mut packed_argv, program)?
+    for i in 0..arguments.len() {
+        pack_argument(mut packed_argv, arguments[i])?
+    }
+    let mut packed_env = Bytes.new()
+    defer packed_env.drop()
+    for i in 0..env.len() {
+        if env[i] == "" { return Err(ProcessErr.InvalidArgument) }
+        pack_argument(mut packed_env, env[i])?
+    }
+    let out_handle: []mut i64 = [0]
+    let status = unsafe {
+        kova_rt_process_run_ext(
+            packed_argv.as_mut_ptr(),
+            builtin.lossy_to[usize](packed_argv.len()),
+            builtin.lossy_to[usize](arguments.len() + 1),
+            dir_str,
+            packed_env.as_mut_ptr(),
+            builtin.lossy_to[usize](packed_env.len()),
+            builtin.lossy_to[usize](env.len()),
+            stdio_flags,
+            ptr.from_addr[*mut u8](builtin.addr(stdin_data.as_ptr())),
+            builtin.lossy_to[usize](stdin_data.len()),
+            max_output_bytes,
+            timeout_ns,
+            ptr.from_addr[*mut i64](builtin.addr(out_handle.as_ptr())),
+        )
+    }
+    if status != 0 {
+        return Err(process_status_error(builtin.to[i64](status)))
+    }
+    let handle = out_handle[0]
+    if handle == 0 {
+        return Err(ProcessErr.System)
+    }
+    defer { unsafe { kova_rt_process_result_destroy(handle) } }
+    let stdout = ext_take_bytes(handle, 0)?
+    let stderr = ext_take_bytes(handle, 1) catch error {
+        stdout.drop()
+        return Err(error)
+    }
+    let signal_num = builtin.to[i64](unsafe { kova_rt_process_result_signal(handle) })
+    return Ok(ProcessOutput {
+        exit_code: unsafe { kova_rt_process_result_exit_code(handle) },
+        signaled: signal_num != 0,
+        signal_num: signal_num,
+        timed_out: unsafe { kova_rt_process_result_timed_out(handle) } != 0,
+        stdout: move stdout,
+        stderr: move stderr,
+    })
+}
+
 @unique
 pub struct CmdOutput {
     pub exit_code: i64,
@@ -234,6 +361,10 @@ pub struct Cmd {
     overrides: Vec[String],
     timeout: Duration,
     max_bytes: i64,
+    stdin_buf: Bytes,
+    stdio_flags: u32,
+    has_env_remove: bool,
+    stdin_failed: bool,
 }
 
 impl Cmd {
@@ -248,13 +379,21 @@ impl Cmd {
             overrides: Vec[String].new(),
             timeout: Duration.zero(),
             max_bytes: default_max_output(),
+            stdin_buf: Bytes.new(),
+            stdio_flags: 0,
+            has_env_remove: false,
+            stdin_failed: false,
         })
     }
 
     pub fn arg(move self, value: String) -> Cmd {
         let mut cmd = move self
-        cmd.argv.push(value)
+        cmd.push_arg(value)
         return cmd
+    }
+
+    pub fn push_arg(mut self, value: String) -> void {
+        self.argv.push(value)
     }
 
     pub fn args(move self, values: Vec[String]) -> Cmd {
@@ -263,35 +402,108 @@ impl Cmd {
         return cmd
     }
 
+    pub fn push_args(mut self, values: []String) -> void {
+        for index in 0..values.len() { self.argv.push(values[index]) }
+    }
+
     /// Set the child working directory. The parent is never changed.
     pub fn cwd(move self, path: String) -> Cmd {
         let mut cmd = move self
-        cmd.directory = Some(path)
+        cmd.set_cwd(path)
         return cmd
+    }
+
+    /// Set the child working directory in place.
+    pub fn set_cwd(mut self, path: String) -> void {
+        self.directory = Some(path)
     }
 
     /// Override an inherited variable. The last assignment wins. An empty
     /// entry records an invalid key for output/status to reject before spawn.
     pub fn env(move self, key: String, value: String) -> Cmd {
         let mut cmd = move self
-        let mut valid = key != ""
-        for byte in key.as_bytes() {
-            if byte == 61 || byte == 0 { valid = false }
-        }
-        cmd.overrides.push(if valid { key + "=" + value } else { "" })
+        cmd.set_env(key, value)
         return cmd
+    }
+
+    /// Override an inherited environment variable in place.
+    pub fn set_env(mut self, key: String, value: String) -> void {
+        let valid = valid_env_key(key)
+        self.overrides.push(if valid { key + "=" + value } else { "" })
+    }
+
+    /// Remove an inherited or previously configured environment variable from the child.
+    pub fn env_remove(mut self, key: String) -> void {
+        let valid = valid_env_key(key)
+        self.overrides.push(if valid { key } else { "" })
+        self.has_env_remove = true
     }
 
     pub fn timeout(move self, duration: Duration) -> Cmd {
         let mut cmd = move self
-        cmd.timeout = duration
+        cmd.set_timeout(duration)
         return cmd
+    }
+
+    pub fn set_timeout(mut self, duration: Duration) -> void {
+        self.timeout = duration
     }
 
     pub fn max_output_bytes(move self, limit: i64) -> Cmd {
         let mut cmd = move self
-        cmd.max_bytes = if limit < 0 { 0 } else { limit }
+        cmd.set_max_output_bytes(limit)
         return cmd
+    }
+
+    pub fn set_max_output_bytes(mut self, limit: i64) -> void {
+        self.max_bytes = if limit < 0 { 0 } else { limit }
+    }
+
+    /// Inherit stdin, stdout, and stderr directly from the parent process.
+    pub fn inherit_stdio(mut self) -> void {
+        self.stdin_buf.clear()
+        self.stdin_failed = false
+        let flags: u32 = 7
+        self.stdio_flags = flags
+    }
+
+    /// Inherit stdin directly from the parent process.
+    pub fn stdin_inherit(mut self) -> void {
+        self.stdin_buf.clear()
+        self.stdin_failed = false
+        let clear_pipe: u32 = 0xFFFFFFF7
+        let inherit_bit: u32 = 1
+        self.stdio_flags = (self.stdio_flags & clear_pipe) | inherit_bit
+    }
+
+    /// Inherit stdout directly from the parent process (captured stdout will be empty).
+    pub fn stdout_inherit(mut self) -> void {
+        let inherit_bit: u32 = 2
+        self.stdio_flags = self.stdio_flags | inherit_bit
+    }
+
+    /// Inherit stderr directly from the parent process (captured stderr will be empty).
+    pub fn stderr_inherit(mut self) -> void {
+        let inherit_bit: u32 = 4
+        self.stdio_flags = self.stdio_flags | inherit_bit
+    }
+
+    /// Pipe raw bytes to the child's stdin and close stdin on EOF.
+    pub fn stdin_bytes(mut self, data: []u8) -> void {
+        self.stdin_buf.clear()
+        self.stdin_failed = false
+        self.stdin_buf.append_bytes(data) catch {
+            self.stdin_failed = true
+            return
+        }
+        let clear_inherit: u32 = 0xFFFFFFFE
+        let pipe_bit: u32 = 8
+        self.stdio_flags = (self.stdio_flags & clear_inherit) | pipe_bit
+    }
+
+    /// Pipe a UTF-8 string to the child's stdin and close stdin on EOF.
+    pub fn stdin_str(mut self, text: String) -> void {
+        self.stdin_bytes(text.as_bytes())
     }
 
     pub fn preview(self) -> String {
@@ -319,9 +531,18 @@ impl Cmd {
 
     // Consumes the argument buffer, so a Cmd must not be reused after running.
     pub fn output(move self) -> Result[CmdOutput, ProcessErr] {
-        defer self.drop()
-        let timeout = self.timeout_ns()?
-        let raw = run_process(self.program, self.argv.as_slice(), self.directory, self.overrides.as_slice(), self.max_bytes, timeout)?
+        let mut cmd = move self
+        defer cmd.drop()
+        if cmd.stdin_failed {
+            return Err(ProcessErr.System)
+        }
+        let timeout = cmd.timeout_ns()?
+        let raw = if cmd.stdio_flags == 0 && !cmd.has_env_remove {
+            run_process(cmd.program, cmd.argv.as_slice(), cmd.directory, cmd.overrides.as_slice(), cmd.max_bytes, timeout)?
+        } else {
+            run_process_ext(cmd.program, cmd.argv.as_slice(), cmd.directory, cmd.overrides.as_slice(),
+                cmd.stdio_flags, cmd.stdin_buf.as_slice(), cmd.max_bytes, timeout)?
+        }
         return Ok(CmdOutput {
             exit_code: raw.exit_code,
             signaled: raw.signaled,
@@ -368,9 +589,10 @@ impl Cmd {
 
 impl Drop for Cmd {
     fn drop(move self) -> void {
-        let Cmd { argv: move argv, overrides: move overrides, .. } = move self
+        let Cmd { argv: move argv, overrides: move overrides, stdin_buf: move stdin_buf, .. } = move self
         argv.drop()
         overrides.drop()
+        stdin_buf.drop()
     }
 }
 

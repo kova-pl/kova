@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,7 @@ typedef struct {
     wchar_t* pair;
     size_t key_len;
     size_t order;
+    bool remove;
 } windows_env_entry;
 
 static int compare_env_keys(const windows_env_entry* a, const windows_env_entry* b) {
@@ -51,14 +53,21 @@ static wchar_t* build_windows_environment(wchar_t* inherited, const char* const 
     size_t count = 0;
     for (wchar_t* p = inherited; *p; p += wcslen(p) + 1) {
         // Drive working directories have names like "=C:".
-        entries[count] = (windows_env_entry){p, 1 + wcscspn(p + 1, L"="), count};
+        entries[count] = (windows_env_entry){p, 1 + wcscspn(p + 1, L"="), count, false};
         ++count;
     }
     for (size_t i = 0; i < edits; ++i) {
         wchar_t* pair = widen(overrides[i]);
-        wchar_t* eq = pair ? wcschr(pair, L'=') : NULL;
-        if (!eq || eq == pair) { free(pair); goto done; }
-        entries[count] = (windows_env_entry){pair, (size_t)(eq - pair), count};
+        if (!pair || !pair[0]) { free(pair); goto done; }
+        wchar_t* eq = wcschr(pair, L'=');
+        if (!eq) {
+            entries[count] = (windows_env_entry){pair, wcslen(pair), count, true};
+        } else if (eq == pair) {
+            free(pair);
+            goto done;
+        } else {
+            entries[count] = (windows_env_entry){pair, (size_t)(eq - pair), count, false};
+        }
         ++count;
     }
     qsort(entries, count, sizeof(*entries), compare_env_entries);
@@ -74,6 +83,7 @@ static wchar_t* build_windows_environment(wchar_t* inherited, const char* const 
     size_t used = 0;
     for (size_t i = 0; i < count; ++i) {
         if (i + 1 < count && compare_env_keys(&entries[i], &entries[i + 1]) == 0) continue;
+        if (entries[i].remove) continue;
         size_t len = wcslen(entries[i].pair) + 1;
         memcpy(block + used, entries[i].pair, len * sizeof(*block));
         used += len;

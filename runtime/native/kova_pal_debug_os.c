@@ -40,6 +40,7 @@ typedef SOCKET signal_fd_t;
 #define SIGNAL_INVALID INVALID_SOCKET
 #else
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <spawn.h>
@@ -346,12 +347,25 @@ static bool process_start(process_t* process, const char* const argv[], const ch
         if (count) memcpy(edited, env, count * sizeof(*edited));
         for (size_t i = 0; i < extra; ++i) {
             const char* pair = overrides[i];
-            size_t key = strcspn(pair, "=");
-            if (!key || !pair[key]) { free(edited); goto done; }
-            size_t j = 0;
-            while (j < count && strncmp(edited[j], pair, key + 1)) ++j;
-            edited[j] = (char*)pair;
-            if (j == count) ++count;
+            if (!pair[0]) { free(edited); goto done; }
+            const char* eq = strchr(pair, '=');
+            if (!eq) {
+                size_t klen = strlen(pair);
+                size_t out = 0;
+                for (size_t j = 0; j < count; ++j) {
+                    if (strncmp(edited[j], pair, klen) == 0 && edited[j][klen] == '=') continue;
+                    edited[out++] = edited[j];
+                }
+                count = out;
+                edited[count] = NULL;
+            } else {
+                size_t key = (size_t)(eq - pair);
+                if (!key) { free(edited); goto done; }
+                size_t j = 0;
+                while (j < count && strncmp(edited[j], pair, key + 1)) ++j;
+                edited[j] = (char*)pair;
+                if (j == count) { ++count; edited[count] = NULL; }
+            }
         }
         env = edited;
     }
@@ -453,6 +467,654 @@ void kova_pal_process_release(process_t* process) {
 #else
     (void)process;
 #endif
+}
+
+/* Extended process runner supporting inherited stdio, env_remove, and stdin piping. */
+typedef struct {
+    int64_t exit_code;
+    int32_t signal_num;
+    int32_t timed_out;
+    uint8_t* streams[2];
+    size_t lens[2];
+    size_t caps[2];
+} kova_rt_proc_result_t;
+
+static void kova_rt_proc_result_free(kova_rt_proc_result_t* res) {
+    if (!res) return;
+    free(res->streams[0]);
+    free(res->streams[1]);
+    free(res);
+}
+
+static bool kova_rt_proc_append(kova_rt_proc_result_t* res, int stream,
+                                const uint8_t* data, size_t count,
+                                size_t* remaining) {
+    if (count == 0 || *remaining == 0) return true;
+    size_t kept = count < *remaining ? count : *remaining;
+    size_t needed = res->lens[stream] + kept;
+    if (needed > res->caps[stream]) {
+        size_t cap = res->caps[stream] ? res->caps[stream] * 2 : 1024;
+        while (cap < needed) cap *= 2;
+        uint8_t* grown = realloc(res->streams[stream], cap);
+        if (!grown) return false;
+        res->streams[stream] = grown;
+        res->caps[stream] = cap;
+    }
+    memcpy(res->streams[stream] + res->lens[stream], data, kept);
+    res->lens[stream] = needed;
+    *remaining -= kept;
+    return true;
+}
+
+static bool kova_rt_unpack_strings(const uint8_t* packed, size_t packed_len,
+                                   size_t count, const char*** out_vec) {
+    *out_vec = NULL;
+    if (count == 0) return true;
+    if (!packed) return false;
+    const char** vec = calloc(count + 1, sizeof(*vec));
+    if (!vec) return false;
+    size_t offset = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (offset >= packed_len) {
+            free(vec);
+            return false;
+        }
+        const uint8_t* nul = memchr(packed + offset, 0, packed_len - offset);
+        if (!nul) {
+            free(vec);
+            return false;
+        }
+        vec[i] = (const char*)(packed + offset);
+        offset = (size_t)(nul - packed) + 1;
+    }
+    *out_vec = vec;
+    return true;
+}
+
+#if !defined(_WIN32)
+static uint64_t kova_rt_proc_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static bool kova_rt_make_stdin_pipe(int ends[2]) {
+#if defined(__linux__)
+    if (pipe2(ends, O_CLOEXEC) != 0) return false;
+#else
+    if (pipe(ends) != 0) return false;
+    for (int i = 0; i < 2; ++i) {
+        if (fcntl(ends[i], F_SETFD, FD_CLOEXEC) < 0) goto fail;
+    }
+#endif
+    for (int i = 0; i < 2; ++i) {
+        if (ends[i] < 3) {
+            int fd = fcntl(ends[i], F_DUPFD_CLOEXEC, 3);
+            if (fd < 0) goto fail;
+            close(ends[i]);
+            ends[i] = fd;
+        }
+    }
+    /* Keep child read end ends[0] blocking; set parent write end ends[1] non-blocking. */
+    int flags = fcntl(ends[1], F_GETFL);
+    if (flags < 0 || fcntl(ends[1], F_SETFL, flags | O_NONBLOCK) < 0) goto fail;
+#if defined(__APPLE__) && defined(F_SETNOSIGPIPE)
+    (void)fcntl(ends[1], F_SETNOSIGPIPE, 1);
+#endif
+    return true;
+fail:
+    close(ends[0]);
+    close(ends[1]);
+    ends[0] = ends[1] = -1;
+    return false;
+}
+
+static ssize_t kova_rt_write_stdin(int fd, const uint8_t* data, size_t len) {
+#if defined(__APPLE__) && defined(F_SETNOSIGPIPE)
+    return write(fd, data, len);
+#else
+    sigset_t block, prev, pending;
+    sigemptyset(&block);
+    sigaddset(&block, SIGPIPE);
+    bool masked = pthread_sigmask(SIG_BLOCK, &block, &prev) == 0;
+    bool already_pending = false;
+    if (masked && sigpending(&pending) == 0) {
+        already_pending = sigismember(&pending, SIGPIPE) == 1;
+    }
+    ssize_t n = write(fd, data, len);
+    int saved = errno;
+    if (masked) {
+        if (!already_pending && sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1) {
+            struct timespec zero = {0, 0};
+            (void)sigtimedwait(&block, NULL, &zero);
+        }
+        (void)pthread_sigmask(SIG_SETMASK, &prev, NULL);
+    }
+    errno = saved;
+    return n;
+#endif
+}
+
+static char** kova_rt_build_posix_env(const char* const overrides[], bool* ok) {
+    *ok = true;
+#if defined(__APPLE__)
+    char** base = *_NSGetEnviron();
+#else
+    char** base = environ;
+#endif
+    if (!overrides || !overrides[0]) return base;
+    size_t count = 0, extra = 0;
+    while (base && base[count]) ++count;
+    while (overrides[extra]) ++extra;
+    char** edited = calloc(count + extra + 1, sizeof(*edited));
+    if (!edited) {
+        *ok = false;
+        return NULL;
+    }
+    if (count) memcpy(edited, base, count * sizeof(*edited));
+    for (size_t i = 0; i < extra; ++i) {
+        const char* entry = overrides[i];
+        if (!entry[0]) {
+            free(edited);
+            *ok = false;
+            return NULL;
+        }
+        const char* eq = strchr(entry, '=');
+        if (!eq) {
+            size_t klen = strlen(entry);
+            size_t out = 0;
+            for (size_t j = 0; j < count; ++j) {
+                if (strncmp(edited[j], entry, klen) == 0 && edited[j][klen] == '=') continue;
+                edited[out++] = edited[j];
+            }
+            count = out;
+            edited[count] = NULL;
+        } else {
+            size_t key = (size_t)(eq - entry);
+            if (!key) {
+                free(edited);
+                *ok = false;
+                return NULL;
+            }
+            size_t j = 0;
+            while (j < count && strncmp(edited[j], entry, key + 1)) ++j;
+            edited[j] = (char*)entry;
+            if (j == count) {
+                ++count;
+                edited[count] = NULL;
+            }
+        }
+    }
+    return edited;
+}
+#endif
+
+int32_t kova_rt_process_run_ext(
+    const uint8_t* argv_packed, size_t argv_bytes, size_t argc,
+    const char* directory,
+    const uint8_t* env_packed, size_t env_bytes, size_t envc,
+    uint32_t stdio_flags,
+    const uint8_t* stdin_data, size_t stdin_len,
+    int64_t max_bytes, int64_t timeout_ns,
+    int64_t* out_handle) {
+    if (!out_handle) return -2;
+    *out_handle = 0;
+    if (argc == 0 || max_bytes < 0 || timeout_ns < 0) return -2;
+
+    const char** argv = NULL;
+    const char** env_ops = NULL;
+    if (!kova_rt_unpack_strings(argv_packed, argv_bytes, argc, &argv)) return -2;
+    if (!argv || !argv[0] || argv[0][0] == '\0') {
+        free(argv);
+        return -2;
+    }
+    if (envc > 0 && !kova_rt_unpack_strings(env_packed, env_bytes, envc, &env_ops)) {
+        free(argv);
+        return -2;
+    }
+    if (env_ops) {
+        for (size_t i = 0; i < envc; ++i) {
+            if (!env_ops[i][0] || env_ops[i][0] == '=') {
+                free(env_ops);
+                free(argv);
+                return -2;
+            }
+        }
+    }
+
+    kova_rt_proc_result_t* res = calloc(1, sizeof(*res));
+    if (!res) {
+        free(env_ops);
+        free(argv);
+        return -1;
+    }
+
+    const bool stdin_pipe = (stdio_flags & 8u) != 0;
+    const bool stdin_inherit = !stdin_pipe && ((stdio_flags & 1u) != 0);
+    const bool stdout_inherit = (stdio_flags & 2u) != 0;
+    const bool stderr_inherit = (stdio_flags & 4u) != 0;
+    size_t remaining = (size_t)max_bytes;
+    int32_t status_code = -1;
+
+#if defined(_WIN32)
+    STARTUPINFOEXW startup = {0};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    PROCESS_INFORMATION info;
+    SECURITY_ATTRIBUTES inherit = { sizeof(inherit), NULL, TRUE };
+    HANDLE child_io[3] = { INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE };
+    bool own_child_io[3] = { false, false, false };
+    HANDLE stdin_writer = NULL;
+    HANDLE readers[2] = { NULL, NULL };
+    SIZE_T attr_size = 0;
+    bool attr_ready = false;
+    bool started = false;
+    wchar_t* line = malloc(32767 * sizeof(*line));
+    wchar_t* program = process_widen(argv[0]);
+    wchar_t* environment = env_ops ? child_environment(env_ops) : NULL;
+    wchar_t* cwd = (directory && directory[0]) ? process_widen(directory) : NULL;
+    wchar_t* executable = malloc(32768 * sizeof(*executable));
+    if (env_ops && !environment) goto win_done;
+    if (!line || !program || !executable || ((directory && directory[0]) && !cwd) || wcschr(program, L'"')) goto win_done;
+    wchar_t* filename = NULL;
+    DWORD resolved = SearchPathW(NULL, program, L".exe", 32768, executable, &filename);
+    if (resolved == 0 || resolved >= 32768 || !filename) goto win_done;
+    size_t used = 0;
+    for (size_t i = 0; argv[i]; ++i) {
+        wchar_t* arg = process_widen(argv[i]);
+        bool ok = arg && append_windows_arg(line, &used, arg);
+        free(arg);
+        if (!ok) goto win_done;
+    }
+    if (stdin_pipe) {
+        if (!CreatePipe(&child_io[0], &stdin_writer, &inherit, 0) ||
+            !SetHandleInformation(stdin_writer, HANDLE_FLAG_INHERIT, 0)) goto win_done;
+        own_child_io[0] = true;
+    } else if (stdin_inherit) {
+        child_io[0] = GetStdHandle(STD_INPUT_HANDLE);
+    } else {
+        child_io[0] = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (child_io[0] == INVALID_HANDLE_VALUE) goto win_done;
+        own_child_io[0] = true;
+    }
+    for (int i = 0; i < 2; ++i) {
+        bool inh = (i == 0) ? stdout_inherit : stderr_inherit;
+        if (inh) {
+            child_io[i + 1] = GetStdHandle(i == 0 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
+        } else {
+            if (!CreatePipe(&readers[i], &child_io[i + 1], &inherit, 0) ||
+                !SetHandleInformation(readers[i], HANDLE_FLAG_INHERIT, 0)) goto win_done;
+            own_child_io[i + 1] = true;
+        }
+    }
+    HANDLE handle_list[3];
+    size_t handle_count = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (child_io[i] && child_io[i] != INVALID_HANDLE_VALUE) {
+            handle_list[handle_count++] = child_io[i];
+        }
+    }
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    startup.lpAttributeList = malloc(attr_size);
+    if (!startup.lpAttributeList ||
+        !InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &attr_size)) goto win_done;
+    attr_ready = true;
+    if (handle_count > 0 &&
+        !UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                   handle_list, handle_count * sizeof(HANDLE), NULL, NULL)) goto win_done;
+    startup.StartupInfo.hStdInput = child_io[0];
+    startup.StartupInfo.hStdOutput = child_io[1];
+    startup.StartupInfo.hStdError = child_io[2];
+    started = CreateProcessW(executable, line, NULL, NULL, TRUE,
+                             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                             environment, cwd, &startup.StartupInfo, &info) != 0;
+    if (!started) goto win_done;
+    CloseHandle(info.hThread);
+    for (int i = 0; i < 3; ++i) {
+        if (own_child_io[i] && child_io[i] != INVALID_HANDLE_VALUE) {
+            CloseHandle(child_io[i]);
+            child_io[i] = INVALID_HANDLE_VALUE;
+        }
+    }
+    if (stdin_writer) {
+        size_t written_total = 0;
+        while (written_total < stdin_len) {
+            DWORD chunk = (stdin_len - written_total) > 4096 ? 4096 : (DWORD)(stdin_len - written_total);
+            DWORD wrote = 0;
+            if (!WriteFile(stdin_writer, stdin_data + written_total, chunk, &wrote, NULL) || wrote == 0) break;
+            written_total += wrote;
+        }
+        CloseHandle(stdin_writer);
+        stdin_writer = NULL;
+    }
+    uint64_t start_ms = GetTickCount64();
+    uint64_t timeout_ms = timeout_ns > 0 ? (uint64_t)((timeout_ns + 999999) / 1000000) : 0;
+    uint8_t buf[8192];
+    bool exited = false;
+    for (;;) {
+        if (timeout_ms > 0 && !res->timed_out && (GetTickCount64() - start_ms) >= timeout_ms) {
+            res->timed_out = 1;
+            TerminateProcess(info.hProcess, 1);
+        }
+        if (!exited) {
+            DWORD wait_rc = WaitForSingleObject(info.hProcess, 0);
+            if (wait_rc == WAIT_OBJECT_0) {
+                DWORD code = 0;
+                if (GetExitCodeProcess(info.hProcess, &code)) res->exit_code = (int64_t)code;
+                exited = true;
+            }
+        }
+        bool progress = false;
+        int open_readers = 0;
+        for (int i = 0; i < 2; ++i) {
+            if (!readers[i]) continue;
+            int n = read_pipe(readers[i], buf, sizeof(buf));
+            if (n > 0) {
+                progress = true;
+                open_readers++;
+                if (!kova_rt_proc_append(res, i, buf, (size_t)n, &remaining)) goto win_abort;
+            } else if (n == -2) {
+                open_readers++;
+            } else {
+                CloseHandle(readers[i]);
+                readers[i] = NULL;
+            }
+        }
+        if (exited && (open_readers == 0 || res->timed_out)) {
+            status_code = 0;
+            break;
+        }
+        if (!progress) Sleep(2);
+    }
+win_abort:
+    if (!exited) {
+        TerminateProcess(info.hProcess, 1);
+        WaitForSingleObject(info.hProcess, INFINITE);
+    }
+    CloseHandle(info.hProcess);
+win_done:
+    if (attr_ready) DeleteProcThreadAttributeList(startup.lpAttributeList);
+    free(startup.lpAttributeList);
+    if (stdin_writer) CloseHandle(stdin_writer);
+    for (int i = 0; i < 2; ++i) {
+        if (readers[i]) CloseHandle(readers[i]);
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (own_child_io[i] && child_io[i] != INVALID_HANDLE_VALUE) CloseHandle(child_io[i]);
+    }
+    free(executable);
+    free(environment);
+    free(cwd);
+    free(program);
+    free(line);
+#else
+    int in_pipe[2] = {-1, -1};
+    int out_pipes[2][2] = {{-1, -1}, {-1, -1}};
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attrs;
+    bool actions_ready = false;
+    bool attrs_ready = false;
+    char** edited_env = NULL;
+    bool env_ok = true;
+    pid_t child = -1;
+    bool started = false;
+
+    if (stdin_pipe && !kova_rt_make_stdin_pipe(in_pipe)) goto posix_done;
+    if (!stdout_inherit && !make_pipe(out_pipes[0], false)) goto posix_done;
+    if (!stderr_inherit && !make_pipe(out_pipes[1], false)) goto posix_done;
+
+    if (posix_spawn_file_actions_init(&actions) != 0) goto posix_done;
+    actions_ready = true;
+
+    if (directory && directory[0]) {
+#if defined(__APPLE__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+        if (posix_spawn_file_actions_addchdir_np(&actions, directory) != 0) goto posix_done;
+#if defined(__APPLE__)
+#pragma clang diagnostic pop
+#endif
+    }
+
+    if (stdin_pipe) {
+        if (posix_spawn_file_actions_adddup2(&actions, in_pipe[0], STDIN_FILENO) != 0) goto posix_done;
+    } else if (stdin_inherit) {
+#if defined(__APPLE__)
+        if (posix_spawn_file_actions_addinherit_np(&actions, STDIN_FILENO) != 0) goto posix_done;
+#endif
+    } else {
+        if (posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) != 0) goto posix_done;
+    }
+
+    if (stdout_inherit) {
+#if defined(__APPLE__)
+        if (posix_spawn_file_actions_addinherit_np(&actions, STDOUT_FILENO) != 0) goto posix_done;
+#endif
+    } else {
+        if (posix_spawn_file_actions_adddup2(&actions, out_pipes[0][1], STDOUT_FILENO) != 0) goto posix_done;
+    }
+
+    if (stderr_inherit) {
+#if defined(__APPLE__)
+        if (posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO) != 0) goto posix_done;
+#endif
+    } else {
+        if (posix_spawn_file_actions_adddup2(&actions, out_pipes[1][1], STDERR_FILENO) != 0) goto posix_done;
+    }
+
+    if (posix_spawnattr_init(&attrs) != 0) goto posix_done;
+    attrs_ready = true;
+    sigset_t unblocked, defaults;
+    sigemptyset(&unblocked);
+    sigemptyset(&defaults);
+    sigaddset(&defaults, SIGINT);
+    sigaddset(&defaults, SIGTERM);
+    sigaddset(&defaults, SIGPIPE);
+    short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+#if defined(__APPLE__)
+    flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+    if (posix_spawnattr_setsigmask(&attrs, &unblocked) != 0 ||
+        posix_spawnattr_setsigdefault(&attrs, &defaults) != 0 ||
+        posix_spawnattr_setflags(&attrs, flags) != 0) goto posix_done;
+
+    char** env = kova_rt_build_posix_env(env_ops, &env_ok);
+    if (!env_ok) goto posix_done;
+    if (env_ops && env_ops[0]) edited_env = env;
+
+    if (posix_spawnp(&child, argv[0], &actions, &attrs, (char* const*)argv, env) != 0) {
+        goto posix_done;
+    }
+    started = true;
+
+    /* Close child pipe ends in parent immediately. */
+    if (in_pipe[0] >= 0) { close(in_pipe[0]); in_pipe[0] = -1; }
+    for (int i = 0; i < 2; ++i) {
+        if (out_pipes[i][1] >= 0) { close(out_pipes[i][1]); out_pipes[i][1] = -1; }
+    }
+    if (in_pipe[1] >= 0 && stdin_len == 0) {
+        close(in_pipe[1]);
+        in_pipe[1] = -1;
+    }
+
+    uint64_t deadline = 0;
+    if (timeout_ns > 0) {
+        uint64_t now = kova_rt_proc_now_ns();
+        deadline = now + (uint64_t)timeout_ns;
+        if (deadline < now) deadline = UINT64_MAX;
+    }
+
+    size_t stdin_written = 0;
+    bool exited = false;
+    uint8_t buf[8192];
+
+    for (;;) {
+        uint64_t now = deadline ? kova_rt_proc_now_ns() : 0;
+        if (deadline && now >= deadline && !res->timed_out) {
+            res->timed_out = 1;
+            while (kill(child, SIGKILL) < 0 && errno == EINTR) {}
+        }
+
+        if (!exited) {
+            int wstatus = 0;
+            pid_t wrc = waitpid(child, &wstatus, WNOHANG);
+            if (wrc == child && (WIFEXITED(wstatus) || WIFSIGNALED(wstatus))) {
+                exited = true;
+                res->signal_num = WIFSIGNALED(wstatus) ? WTERMSIG(wstatus) : 0;
+                res->exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+            } else if (wrc < 0 && errno != EINTR) {
+                if (errno == ECHILD) exited = true;
+                goto posix_done;
+            }
+        }
+
+        if (exited && out_pipes[0][0] < 0 && out_pipes[1][0] < 0) {
+            status_code = 0;
+            break;
+        }
+        if (res->timed_out && exited) {
+            status_code = 0;
+            break;
+        }
+
+        struct pollfd pfds[3];
+        int pmap[3]; /* 0 = stdout, 1 = stderr, 2 = stdin */
+        nfds_t nfds = 0;
+        if (in_pipe[1] >= 0 && !exited && !res->timed_out) {
+            pfds[nfds].fd = in_pipe[1];
+            pfds[nfds].events = POLLOUT;
+            pfds[nfds].revents = 0;
+            pmap[nfds] = 2;
+            ++nfds;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (out_pipes[i][0] >= 0) {
+                pfds[nfds].fd = out_pipes[i][0];
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                pmap[nfds] = i;
+                ++nfds;
+            }
+        }
+
+        if (nfds == 0) {
+            /* Waiting for child with inherited stdio. */
+            struct timespec nap = {0, 2000000};
+            nanosleep(&nap, NULL);
+            continue;
+        }
+
+        int wait_ms = 20;
+        if (deadline && !res->timed_out) {
+            uint64_t cur = kova_rt_proc_now_ns();
+            if (cur >= deadline) {
+                wait_ms = 0;
+            } else {
+                uint64_t rem_ms = (deadline - cur + 999999) / 1000000;
+                if (rem_ms < (uint64_t)wait_ms) wait_ms = (int)rem_ms;
+            }
+        }
+
+        int prc = poll(pfds, nfds, wait_ms);
+        if (prc < 0 && errno != EINTR) goto posix_done;
+        if (prc <= 0) continue;
+
+        for (nfds_t k = 0; k < nfds; ++k) {
+            if (pfds[k].revents == 0) continue;
+            if (pmap[k] == 2) {
+                if (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                    close(in_pipe[1]);
+                    in_pipe[1] = -1;
+                } else if (pfds[k].revents & POLLOUT) {
+                    ssize_t n = kova_rt_write_stdin(in_pipe[1], stdin_data + stdin_written,
+                                                    stdin_len - stdin_written);
+                    if (n > 0) {
+                        stdin_written += (size_t)n;
+                        if (stdin_written >= stdin_len) {
+                            close(in_pipe[1]);
+                            in_pipe[1] = -1;
+                        }
+                    } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                        close(in_pipe[1]);
+                        in_pipe[1] = -1;
+                    }
+                }
+            } else {
+                int s = pmap[k];
+                ssize_t n = read(out_pipes[s][0], buf, sizeof(buf));
+                if (n > 0) {
+                    if (!kova_rt_proc_append(res, s, buf, (size_t)n, &remaining)) goto posix_done;
+                } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    close(out_pipes[s][0]);
+                    out_pipes[s][0] = -1;
+                }
+            }
+        }
+    }
+
+posix_done:
+    if (attrs_ready) posix_spawnattr_destroy(&attrs);
+    if (actions_ready) posix_spawn_file_actions_destroy(&actions);
+    free(edited_env);
+    if (in_pipe[0] >= 0) close(in_pipe[0]);
+    if (in_pipe[1] >= 0) close(in_pipe[1]);
+    for (int i = 0; i < 2; ++i) {
+        if (out_pipes[i][0] >= 0) close(out_pipes[i][0]);
+        if (out_pipes[i][1] >= 0) close(out_pipes[i][1]);
+    }
+    if (started && status_code != 0) {
+        while (kill(child, SIGKILL) < 0 && errno == EINTR) {}
+        int wstatus = 0;
+        while (waitpid(child, &wstatus, 0) < 0 && errno == EINTR) {}
+    }
+#endif
+
+    free(env_ops);
+    free(argv);
+    if (status_code != 0) {
+        kova_rt_proc_result_free(res);
+        return status_code;
+    }
+    *out_handle = (int64_t)(intptr_t)res;
+    return 0;
+}
+
+int64_t kova_rt_process_result_exit_code(int64_t handle) {
+    if (!handle) return -1;
+    return ((const kova_rt_proc_result_t*)(intptr_t)handle)->exit_code;
+}
+
+int32_t kova_rt_process_result_signal(int64_t handle) {
+    if (!handle) return 0;
+    return ((const kova_rt_proc_result_t*)(intptr_t)handle)->signal_num;
+}
+
+int32_t kova_rt_process_result_timed_out(int64_t handle) {
+    if (!handle) return 0;
+    return ((const kova_rt_proc_result_t*)(intptr_t)handle)->timed_out;
+}
+
+int64_t kova_rt_process_result_len(int64_t handle, int32_t stream) {
+    if (!handle || (stream != 0 && stream != 1)) return 0;
+    return (int64_t)((const kova_rt_proc_result_t*)(intptr_t)handle)->lens[stream];
+}
+
+int64_t kova_rt_process_result_copy(int64_t handle, int32_t stream, int64_t bytes_handle) {
+    if (!handle || (stream != 0 && stream != 1) || !bytes_handle) return -2;
+    const kova_rt_proc_result_t* res = (const kova_rt_proc_result_t*)(intptr_t)handle;
+    size_t len = res->lens[stream];
+    if ((uint64_t)keel_bytes_capacity(bytes_handle) < (uint64_t)len) return -2;
+    if (len > 0) {
+        memcpy(keel_bytes_data(bytes_handle), res->streams[stream], len);
+    }
+    keel_bytes_commit(bytes_handle, (int64_t)len);
+    return (int64_t)len;
+}
+
+void kova_rt_process_result_destroy(int64_t handle) {
+    kova_rt_proc_result_free((kova_rt_proc_result_t*)(intptr_t)handle);
 }
 
 #if defined(_WIN32)
