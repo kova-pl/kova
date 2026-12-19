@@ -362,9 +362,14 @@ def main():
     shutil.copytree(args.source / "core", args.destination / "core")
     staged_rt = args.destination / "runtime"
     shutil.copytree(args.source / "runtime", staged_rt)
+    atomic_source = (args.source / "bootstrap" / "stage0_atomic.kova" if args.portable_seed
+                     else args.source / "runtime" / "atomic.kova")
+    atomic = atomic_source.read_text(encoding="utf-8")
+    (args.destination / "core" / "atomic.kova").write_text(atomic, encoding="utf-8")
+    staged_std_core = args.destination / "std" / "core"
+    staged_std_core.mkdir(parents=True, exist_ok=True)
+    (staged_std_core / "atomic.kova").write_text(atomic, encoding="utf-8")
     if args.portable_seed:
-        atomic = (args.source / "bootstrap" / "stage0_atomic.kova").read_text(encoding="utf-8")
-        (args.destination / "core" / "atomic.kova").write_text(atomic, encoding="utf-8")
         (staged_rt / "atomic.kova").write_text(
             atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
         )
