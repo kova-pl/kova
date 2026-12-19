@@ -1370,6 +1370,10 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
         PirVal lhs{cur_ld, pl.type_id, 0};
         PirVal rhs{};
         if (!eval_val(fctx, targs[idx + 1u].payload, rhs, err)) return false;
+        if (is_block_terminated()) {
+            out = {};
+            return true;
+        }
         uint16_t bin_op = CBPIR_OP_ADD;
         switch (ins.op2) {
         case CBPIR_UPD_ADD: bin_op = CBPIR_OP_ADD; break;
