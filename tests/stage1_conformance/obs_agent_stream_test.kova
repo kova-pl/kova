@@ -253,6 +253,162 @@ fn agent_empty_page() {
     assert_msg(contains(error.json, "\"build_id\":\"build\\\"\\n\\\\\"") && contains(error.json, "\"missing\":[\"error\\\"\\n\\\\\\t\"]"), "error envelope strings are escaped")
 }
 
+fn agent_lock_event(time: u64, entity: u64, generation: u64, tag: u64, kind: u64, peer: u64, peer_gen: u64, interval: u64) -> ObsEvent {
+    return ObsEvent {
+        time: time, entity: entity, tag: tag, generation: generation,
+        site: 7, worker: 1, kind: kind, flags: 0,
+        peer: peer, peer_generation: peer_gen, interval: interval,
+    }
+}
+
+fn agent_lock_overlap_semantics() {
+    // Normal partial overlap: hold has a different tag (99) than wait (81) and input is out of timestamp order.
+    let mut partial = obs_empty_evidence("b")
+    partial.start = 100; partial.end = 1000
+    partial.events.push(agent_lock_event(400, 10, 1, 81, 261, 500, 1, 1))
+    partial.events.push(agent_lock_event(300, 20, 1, 99, 259, 500, 1, 2))
+    partial.events.push(agent_lock_event(200, 10, 1, 81, 260, 500, 1, 1))
+    partial.events.push(agent_lock_event(150, 20, 1, 99, 258, 500, 1, 2))
+    let mut partial_slice = obs_slice(mut partial, OBS_OK, 37, 81, 10000000000, "")
+    assert_eq(partial.events.len(), 4)
+    assert_eq(partial.events.index_get(0).time, builtin.lossy_to[u64](400))
+    assert_eq(partial.events.index_get(3).time, builtin.lossy_to[u64](150))
+    assert_eq(partial_slice.edges.len(), 1)
+    assert_eq(partial_slice.correlated.len(), 0)
+    let expected_edge = "{\"kind\":\"lock_overlap\",\"lock_id\":500,\"lock_generation\":1,\"overlap_start_mono_ns\":200,\"overlap_end_mono_ns\":300,\"from\":{\"entity_id\":20,\"generation\":1,\"mono_ns\":150,\"site_id\":7,\"worker\":1,\"event_kind\":258},\"to\":{\"entity_id\":10,\"generation\":1,\"mono_ns\":200,\"site_id\":7,\"worker\":1,\"event_kind\":260}}"
+    assert_msg(partial_slice.edges.index_get(0) == expected_edge, "normal partial overlap JSON and interval bounds")
+
+    // Same lock but non-overlapping intervals (touching boundary and disjoint).
+    let mut non_overlap = obs_empty_evidence("b")
+    non_overlap.start = 100; non_overlap.end = 1000
+    non_overlap.events.push(agent_lock_event(100, 10, 1, 81, 260, 501, 1, 1))
+    non_overlap.events.push(agent_lock_event(200, 10, 1, 81, 261, 501, 1, 1))
+    non_overlap.events.push(agent_lock_event(200, 20, 1, 81, 258, 501, 1, 2))
+    non_overlap.events.push(agent_lock_event(300, 20, 1, 81, 259, 501, 1, 2))
+    non_overlap.events.push(agent_lock_event(350, 30, 1, 81, 260, 501, 1, 3))
+    non_overlap.events.push(agent_lock_event(450, 30, 1, 81, 261, 501, 1, 3))
+    let mut non_overlap_slice = obs_slice(mut non_overlap, OBS_OK, 37, 81, 10000000000, "")
+    assert_eq(non_overlap_slice.edges.len(), 0)
+
+    // Duplicate start or end endpoints must be treated as ambiguous (0 edges).
+    let mut dup_wait_start = obs_empty_evidence("b")
+    dup_wait_start.start = 100; dup_wait_start.end = 1000
+    dup_wait_start.events.push(agent_lock_event(150, 20, 1, 81, 258, 502, 1, 2))
+    dup_wait_start.events.push(agent_lock_event(300, 20, 1, 81, 259, 502, 1, 2))
+    dup_wait_start.events.push(agent_lock_event(180, 10, 1, 81, 260, 502, 1, 1))
+    dup_wait_start.events.push(agent_lock_event(200, 10, 1, 81, 260, 502, 1, 1))
+    dup_wait_start.events.push(agent_lock_event(400, 10, 1, 81, 261, 502, 1, 1))
+    let dup_wait_slice = obs_slice(mut dup_wait_start, OBS_OK, 37, 81, 10000000000, "")
+    assert_eq(dup_wait_slice.edges.len(), 0)
+
+    let mut dup_hold_end = obs_empty_evidence("b")
+    dup_hold_end.start = 100; dup_hold_end.end = 1000
+    dup_hold_end.events.push(agent_lock_event(150, 20, 1, 81, 258, 503, 1, 2))
+    dup_hold_end.events.push(agent_lock_event(280, 20, 1, 81, 259, 503, 1, 2))
+    dup_hold_end.events.push(agent_lock_event(300, 20, 1, 81, 259, 503, 1, 2))
+    dup_hold_end.events.push(agent_lock_event(200, 10, 1, 81, 260, 503, 1, 1))
+    dup_hold_end.events.push(agent_lock_event(400, 10, 1, 81, 261, 503, 1, 1))
+    let dup_hold_slice = obs_slice(mut dup_hold_end, OBS_OK, 37, 81, 10000000000, "")
+    assert_eq(dup_hold_slice.edges.len(), 0)
+
+    // Missing release event (no 259) produces no edge.
+    let mut missing_release = obs_empty_evidence("b")
+    missing_release.start = 100; missing_release.end = 1000
+    missing_release.events.push(agent_lock_event(150, 20, 1, 81, 258, 504, 1, 2))
+    missing_release.events.push(agent_lock_event(200, 10, 1, 81, 260, 504, 1, 1))
+    missing_release.events.push(agent_lock_event(400, 10, 1, 81, 261, 504, 1, 1))
+    let missing_release_slice = obs_slice(mut missing_release, OBS_OK, 37, 81, 10000000000, "")
+    assert_eq(missing_release_slice.edges.len(), 0)
+
+    // Same entity + same generation must not self-overlap; same entity + different generation produces an edge.
+    let mut same_entity = obs_empty_evidence("b")
+    same_entity.start = 100; same_entity.end = 1000
+    same_entity.events.push(agent_lock_event(150, 10, 1, 81, 258, 505, 1, 1))
+    same_entity.events.push(agent_lock_event(350, 10, 1, 81, 259, 505, 1, 1))
+    same_entity.events.push(agent_lock_event(200, 10, 1, 81, 260, 505, 1, 2))
+    same_entity.events.push(agent_lock_event(400, 10, 1, 81, 261, 505, 1, 2))
+    same_entity.events.push(agent_lock_event(200, 10, 2, 81, 260, 505, 1, 3))
+    same_entity.events.push(agent_lock_event(400, 10, 2, 81, 261, 505, 1, 3))
+    let mut same_entity_slice = obs_slice(mut same_entity, OBS_OK, 37, 81, 10000000000, "")
+    assert_eq(same_entity_slice.edges.len(), 1)
+    assert_msg(contains(same_entity_slice.edges.index_get(0), "\"to\":{\"entity_id\":10,\"generation\":2,"), "same entity different generation preserved")
+
+    // Equal timestamps preserve deterministic obs_interval_less edge ordering.
+    let mut equal_ts = obs_empty_evidence("b")
+    equal_ts.start = 100; equal_ts.end = 1000
+    equal_ts.events.push(agent_lock_event(200, 12, 1, 81, 260, 506, 1, 2))
+    equal_ts.events.push(agent_lock_event(300, 12, 1, 81, 261, 506, 1, 2))
+    equal_ts.events.push(agent_lock_event(200, 11, 1, 81, 260, 506, 1, 1))
+    equal_ts.events.push(agent_lock_event(300, 11, 1, 81, 261, 506, 1, 1))
+    equal_ts.events.push(agent_lock_event(200, 22, 1, 81, 258, 506, 1, 4))
+    equal_ts.events.push(agent_lock_event(300, 22, 1, 81, 259, 506, 1, 4))
+    equal_ts.events.push(agent_lock_event(200, 21, 1, 81, 258, 506, 1, 3))
+    equal_ts.events.push(agent_lock_event(300, 21, 1, 81, 259, 506, 1, 3))
+    let mut equal_ts_slice = obs_slice(mut equal_ts, OBS_OK, 37, 81, 10000000000, "")
+    assert_eq(equal_ts_slice.edges.len(), 4)
+    assert_msg(contains(equal_ts_slice.edges.index_get(0), "\"from\":{\"entity_id\":21,") && contains(equal_ts_slice.edges.index_get(0), "\"to\":{\"entity_id\":11,"), "equal timestamp edge 0 order")
+    assert_msg(contains(equal_ts_slice.edges.index_get(1), "\"from\":{\"entity_id\":22,") && contains(equal_ts_slice.edges.index_get(1), "\"to\":{\"entity_id\":11,"), "equal timestamp edge 1 order")
+    assert_msg(contains(equal_ts_slice.edges.index_get(2), "\"from\":{\"entity_id\":21,") && contains(equal_ts_slice.edges.index_get(2), "\"to\":{\"entity_id\":12,"), "equal timestamp edge 2 order")
+    assert_msg(contains(equal_ts_slice.edges.index_get(3), "\"from\":{\"entity_id\":22,") && contains(equal_ts_slice.edges.index_get(3), "\"to\":{\"entity_id\":12,"), "equal timestamp edge 3 order")
+}
+
+fn agent_lock_overlap_edge_limit() {
+    let mut evidence = obs_empty_evidence("b")
+    evidence.start = 100; evidence.end = 1000
+    for i in 1..34 {
+        let u = builtin.lossy_to[u64](i)
+        evidence.events.push(agent_lock_event(100, u, 1, 81, 260, 700, 1, u))
+        evidence.events.push(agent_lock_event(500, u, 1, 81, 261, 700, 1, u))
+        evidence.events.push(agent_lock_event(150, 100 + u, 1, 81, 258, 700, 1, 100 + u))
+        evidence.events.push(agent_lock_event(450, 100 + u, 1, 81, 259, 700, 1, 100 + u))
+    }
+    let mut slice = obs_slice(mut evidence, OBS_OK, 37, 81, 10000000000, "")
+    assert_eq(slice.edges.len(), 1024)
+    assert_eq(slice.envelope.status, OBS_PARTIAL)
+    assert_msg(contains(slice.envelope.missing, "\"causal_edge_limit\""), "edge limit records causal_edge_limit")
+    let page = obs_slice_page(mut slice, 37, 81, 8192, "", 0)
+    assert_eq(page.status, OBS_PARTIAL)
+    assert_msg(contains(page.json, "\"causal_edge_limit\""), "page surfaces causal_edge_limit")
+}
+
+fn agent_lock_scale_case(total_events: i64) {
+    let pairs = total_events / 4
+    let mut evidence = obs_empty_evidence("b")
+    evidence.start = 100; evidence.end = 1000000
+    for i in 0..pairs {
+        let u = builtin.lossy_to[u64](i)
+        let lock_id = 10000 + u
+        evidence.events.push(agent_lock_event(100 + u, 1 + 2 * u, 1, 81, 260, lock_id, 1, 1))
+        evidence.events.push(agent_lock_event(300 + u, 1 + 2 * u, 1, 81, 261, lock_id, 1, 1))
+        evidence.events.push(agent_lock_event(150 + u, 2 + 2 * u, 1, 99, 258, lock_id, 1, 2))
+        evidence.events.push(agent_lock_event(250 + u, 2 + 2 * u, 1, 99, 259, lock_id, 1, 2))
+    }
+    let mut slice = obs_slice(mut evidence, OBS_OK, 37, 81, 10000000000, "")
+    assert_eq(slice.edges.len(), pairs)
+    assert_eq(slice.envelope.status, OBS_OK)
+}
+
+fn agent_lock_overlap_disjoint_and_scaling() {
+    // 256 wait pairs + 256 hold pairs on distinct peers: 0 edges, no cubic full-event rescans.
+    let mut disjoint = obs_empty_evidence("b")
+    disjoint.start = 100; disjoint.end = 1000000
+    for i in 0..256 {
+        let u = builtin.lossy_to[u64](i)
+        disjoint.events.push(agent_lock_event(100 + u, 1 + u, 1, 81, 260, 1000 + u, 1, 1))
+        disjoint.events.push(agent_lock_event(400 + u, 1 + u, 1, 81, 261, 1000 + u, 1, 1))
+        disjoint.events.push(agent_lock_event(150 + u, 1001 + u, 1, 81, 258, 5000 + u, 1, 2))
+        disjoint.events.push(agent_lock_event(350 + u, 1001 + u, 1, 81, 259, 5000 + u, 1, 2))
+    }
+    let mut disjoint_slice = obs_slice(mut disjoint, OBS_OK, 37, 81, 10000000000, "")
+    assert_eq(disjoint_slice.edges.len(), 0)
+    assert_eq(disjoint_slice.envelope.status, OBS_OK)
+
+    // 256, 512, and 1024 event scales.
+    agent_lock_scale_case(256)
+    agent_lock_scale_case(512)
+    agent_lock_scale_case(1024)
+}
+
 @test("agent JSONL encoding and invalid input")
 fn agent_JSONL_encoding_and_invalid_input() -> void { agent_scope(agent_jsonl) }
 @test("agent payload and nesting bounds")
@@ -263,6 +419,12 @@ fn agent_backpressure_and_clock_bounds() -> void { agent_scope(agent_stream_boun
 fn agent_cursor_pages_and_partial_coverage() -> void { agent_scope(agent_pages) }
 @test("agent empty pages and error envelopes")
 fn agent_empty_pages_and_error_envelopes() -> void { agent_scope(agent_empty_page) }
+@test("agent lock overlap semantics and invariants")
+fn agent_lock_overlap_semantics_and_invariants() -> void { agent_scope(agent_lock_overlap_semantics) }
+@test("agent lock overlap edge limit")
+fn agent_lock_overlap_edge_limit_test() -> void { agent_scope(agent_lock_overlap_edge_limit) }
+@test("agent lock overlap disjoint and scaling")
+fn agent_lock_overlap_disjoint_and_scaling_test() -> void { agent_scope(agent_lock_overlap_disjoint_and_scaling) }
 
 fn main() -> i64 {
     agent_scope(agent_jsonl)
@@ -270,5 +432,8 @@ fn main() -> i64 {
     agent_scope(agent_stream_bounds)
     agent_scope(agent_pages)
     agent_scope(agent_empty_page)
+    agent_scope(agent_lock_overlap_semantics)
+    agent_scope(agent_lock_overlap_edge_limit)
+    agent_scope(agent_lock_overlap_disjoint_and_scaling)
     return 0
 }
