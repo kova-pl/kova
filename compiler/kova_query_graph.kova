@@ -179,7 +179,7 @@ impl QueryDb {
         let tick = self.next_access_tick()
         let fsize = if size >= 0 { size } else { str_len(content) }
         let chash = query_hash_fnv64(content)
-        let b3 = query_u64_hex(chash)
+        let b3 = query_hash_blake3_hex(content)
         self.files.push(FileTextEntry {
             file_id: fid,
             path: path,
@@ -191,6 +191,11 @@ impl QueryDb {
             revision: rev,
             verified_at: rev,
             last_access: tick,
+            device: 0,
+            inode: 0,
+            ctime_ns: 0,
+            mode: 0,
+            has_identity: false,
         })
         self.asts.push(FileAstEntry {
             file_id: fid,
@@ -214,11 +219,17 @@ impl QueryDb {
         let fsize = if size >= 0 { size } else { str_len(content) }
         let new_hash = query_hash_fnv64(content)
         let tick = self.next_access_tick()
+        // In-memory update cannot vouch for disk identity; clear any prior stat tuple.
+        entry.device = 0
+        entry.inode = 0
+        entry.ctime_ns = 0
+        entry.mode = 0
+        entry.has_identity = false
+        entry.mtime_ns = mtime_ns
+        entry.size = fsize
+        entry.last_access = tick
         if new_hash == entry.content_hash && str_eq(content, entry.content) {
-            entry.mtime_ns = mtime_ns
-            entry.size = fsize
             entry.verified_at = self.revision()
-            entry.last_access = tick
             let mut fm = self.files
             fm.index_set(idx, entry)
             return false
@@ -226,12 +237,50 @@ impl QueryDb {
         let new_rev = self.bump_revision()
         entry.content = content
         entry.content_hash = new_hash
-        entry.blake3_hex = query_u64_hex(new_hash)
-        entry.mtime_ns = mtime_ns
-        entry.size = fsize
+        entry.blake3_hex = query_hash_blake3_hex(content)
         entry.revision = new_rev
         entry.verified_at = new_rev
+        let mut fm = self.files
+        fm.index_set(idx, entry)
+        return true
+    }
+
+    fn apply_disk_file_text(self, file_id: u32, content: String, st: QueryFileStat, trust_identity: bool) -> bool {
+        let idx = qdb_i64(file_id)
+        let mut entry = self.files.index_get(idx)
+        let new_hash = query_hash_fnv64(content)
+        let tick = self.next_access_tick()
+        let content_unchanged = new_hash == entry.content_hash && str_eq(content, entry.content)
+        if trust_identity {
+            entry.mtime_ns = st.mtime_ns
+            entry.size = st.size
+            entry.device = st.device
+            entry.inode = st.inode
+            entry.ctime_ns = st.ctime_ns
+            entry.mode = st.mode
+            entry.has_identity = true
+        } else {
+            entry.mtime_ns = 0
+            entry.size = str_len(content)
+            entry.device = 0
+            entry.inode = 0
+            entry.ctime_ns = 0
+            entry.mode = 0
+            entry.has_identity = false
+        }
         entry.last_access = tick
+        if content_unchanged {
+            entry.verified_at = self.revision()
+            let mut fm = self.files
+            fm.index_set(idx, entry)
+            return false
+        }
+        let new_rev = self.bump_revision()
+        entry.content = content
+        entry.content_hash = new_hash
+        entry.blake3_hex = query_hash_blake3_hex(content)
+        entry.revision = new_rev
+        entry.verified_at = new_rev
         let mut fm = self.files
         fm.index_set(idx, entry)
         return true
@@ -242,8 +291,8 @@ impl QueryDb {
         let mut entry = self.files.index_get(idx)
         let st = query_stat_file(entry.path)
         if !st.exists { return Err("file not found: " + entry.path) }
-        // Fast-check: identical mtime + size -> skip reading & hashing disk!
-        if entry.mtime_ns != 0 && st.mtime_ns == entry.mtime_ns && st.size == entry.size {
+        // Fast-check: skip disk read only when a complete, trustworthy regular-file identity matches.
+        if entry.has_identity && query_stat_matches_entry(st, entry) {
             entry.verified_at = self.revision()
             entry.last_access = self.next_access_tick()
             let mut fm = self.files
@@ -251,7 +300,9 @@ impl QueryDb {
             return Ok(false)
         }
         let content = unsafe { keel_read_file(entry.path) }
-        return Ok(self.update_file_text(file_id, content, st.mtime_ns, st.size))
+        let st_after = query_stat_file(entry.path)
+        let trust_identity = query_stat_same_identity(st, st_after) && str_len(content) == st_after.size
+        return Ok(self.apply_disk_file_text(file_id, content, st_after, trust_identity))
     }
 
     // ── Package Graph Registration ────────────────────────────────────────────

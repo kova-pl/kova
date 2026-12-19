@@ -10,9 +10,9 @@ import stage1.pir.cbpir_format.{CBPIR_MOD_HAS_CORO, cbpir_hash_str, cbpir_valida
 import stage1.pir.hir_to_cbpir.{hir_emit_cbpir_with_files}
 import stage1.pir.pir_coro_split.{pir_coro_split_blob}
 import stage1.storage.vec.{DomainVec}
-import stage1.storage.bytes.{DomainBytes, domain_byte_string}
-import std.crypto.{blake3_hex_bytes}
-import std.fmt.{fmt_i64, fmt_u64}
+import stage1.storage.bytes.{DomainBytes}
+import std.crypto.{blake3_hex}
+import std.fmt.{fmt_i64}
 
 // ── Query Kinds & States ──────────────────────────────────────────────────────
 
@@ -87,9 +87,9 @@ pub fn query_hash_bytes_fnv64(bytes: DomainBytes) -> u64 {
 }
 
 pub fn query_hash_blake3_hex(text: String) -> String {
-    let buf = DomainBytes.owned_from_str(text) catch { return fmt_u64(query_hash_fnv64(text)) }
-    defer buf.drop()
-    return blake3_hex_bytes(domain_byte_string(buf))
+    let hex = blake3_hex(text)
+    if str_len(hex) != 64 { return "" }
+    return hex
 }
 
 pub fn query_u64_hex(v: u64) -> String {
@@ -104,9 +104,12 @@ pub fn query_u64_hex(v: u64) -> String {
     return buf_as_str(b)
 }
 
-// ── Native File Stat Fast-Check (mtime + size) ────────────────────────────────
+// ── Native File Stat Fast-Check (full regular-file identity) ──────────────────
 
 extern "C" fn keel_host_lstat_raw(path: String, output: *mut u8) -> i32
+
+pub const QUERY_STAT_MODE_TYPE_MASK: u32 = 0xf000
+pub const QUERY_STAT_MODE_REGULAR: u32 = 0x8000
 
 @repr(.c)
 pub struct QueryRawStat {
@@ -122,6 +125,32 @@ pub struct QueryFileStat {
     pub exists: bool,
     pub size: i64,
     pub mtime_ns: i64,
+    pub device: u64 = 0,
+    pub inode: u64 = 0,
+    pub ctime_ns: i64 = 0,
+    pub mode: u32 = 0,
+    pub has_identity: bool = false,
+}
+
+pub fn query_stat_has_trusted_identity(st: QueryFileStat) -> bool {
+    return st.exists &&
+        st.has_identity &&
+        (st.mode & QUERY_STAT_MODE_TYPE_MASK) == QUERY_STAT_MODE_REGULAR &&
+        st.size >= 0 &&
+        st.inode != 0 &&
+        st.mtime_ns != 0 &&
+        st.ctime_ns != 0
+}
+
+pub fn query_stat_same_identity(a: QueryFileStat, b: QueryFileStat) -> bool {
+    return query_stat_has_trusted_identity(a) &&
+        query_stat_has_trusted_identity(b) &&
+        a.device == b.device &&
+        a.inode == b.inode &&
+        a.size == b.size &&
+        a.mtime_ns == b.mtime_ns &&
+        a.ctime_ns == b.ctime_ns &&
+        a.mode == b.mode
 }
 
 pub fn query_stat_file(path: String) -> QueryFileStat {
@@ -134,7 +163,18 @@ pub fn query_stat_file(path: String) -> QueryFileStat {
         return QueryFileStat { exists: false, size: 0, mtime_ns: 0 }
     }
     let st = unsafe { *p }
-    return QueryFileStat { exists: true, size: st.size, mtime_ns: st.mtime_ns }
+    let is_regular = (st.mode & QUERY_STAT_MODE_TYPE_MASK) == QUERY_STAT_MODE_REGULAR
+    let has_id = is_regular && st.size >= 0 && st.inode != 0 && st.mtime_ns != 0 && st.ctime_ns != 0
+    return QueryFileStat {
+        exists: true,
+        size: st.size,
+        mtime_ns: st.mtime_ns,
+        device: st.device,
+        inode: st.inode,
+        ctime_ns: st.ctime_ns,
+        mode: st.mode,
+        has_identity: has_id,
+    }
 }
 
 // ── Core Red-Green Metadata & Dependency Records ──────────────────────────────
@@ -198,6 +238,23 @@ pub struct FileTextEntry {
     pub revision: u64,
     pub verified_at: u64,
     pub last_access: u64,
+    pub device: u64 = 0,
+    pub inode: u64 = 0,
+    pub ctime_ns: i64 = 0,
+    pub mode: u32 = 0,
+    pub has_identity: bool = false,
+}
+
+pub fn query_stat_matches_entry(st: QueryFileStat, entry: FileTextEntry) -> bool {
+    if !entry.has_identity || !query_stat_has_trusted_identity(st) {
+        return false
+    }
+    return st.device == entry.device &&
+        st.inode == entry.inode &&
+        st.size == entry.size &&
+        st.mtime_ns == entry.mtime_ns &&
+        st.ctime_ns == entry.ctime_ns &&
+        st.mode == entry.mode
 }
 
 pub struct FileAstEntry {
