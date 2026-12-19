@@ -1062,8 +1062,13 @@ endif()
 add_library(keel_rt_compact STATIC $<TARGET_OBJECTS:keel_rt_compact_objects>)
 add_library(keel_rt_core STATIC $<TARGET_OBJECTS:keel_rt_core_objects>)
 add_library(keel_rt_sys STATIC $<TARGET_OBJECTS:keel_rt_sys_objects>)
+# Only the optional recorder member references the safepoint adapter.
+# The off-mode linker leaves both members (including TLS) in the archive.
+set(kova_obs_sources runtime/native/kova_obs_ring.c runtime/native/kova_obs_safepoint.c)
+set_property(SOURCE runtime/native/kova_obs_ring.c APPEND PROPERTY COMPILE_DEFINITIONS
+    kova_obs_install=kova_obs_install_safepoint)
 add_library(keel_rt STATIC
-    runtime/native/kova_obs_ring.c
+    ${kova_obs_sources}
     $<TARGET_OBJECTS:keel_rt_core_objects>
     $<TARGET_OBJECTS:keel_rt_sys_objects>
 )
@@ -1181,7 +1186,7 @@ if(NOT MSVC)
         target_compile_options(${runtime_objects} PRIVATE -fexceptions)
     endforeach()
 endif()
-add_library(keel_rt_obs_stub STATIC runtime/native/rt_obs_stub.c runtime/native/kova_obs_ring.c)
+add_library(keel_rt_obs_stub STATIC runtime/native/rt_obs_stub.c ${kova_obs_sources})
 if(WIN32)
     target_link_libraries(keel_rt PUBLIC advapi32)
     target_link_libraries(keel_rt_obs_stub PUBLIC advapi32)
