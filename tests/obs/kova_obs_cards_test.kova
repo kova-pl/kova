@@ -1,0 +1,190 @@
+import stage1.kova_obs_cards.{
+    KovaObsRawEvent, KovaObsEdge, kova_obs_envelope, kova_obs_incident, kova_obs_diff, kova_obs_memory,
+    kova_obs_exemplar, kova_obs_render_incident, kova_obs_render_diff, kova_obs_render_memory,
+    kova_obs_classify_memory_spike, kova_obs_aggregate_slots_incident, kova_obs_aggregate_slots_diff,
+    kova_obs_aggregate_slots_memory, KOVA_OBS_CANCEL, KOVA_OBS_DRAIN, KOVA_OBS_PARK, KOVA_OBS_UNPARK,
+    KOVA_OBS_LATENCY, KOVA_OBS_BORROW, KOVA_OBS_RELEASE, KOVA_OBS_RSS, KOVA_OBS_SHRINK, KOVA_OBS_POOL_MISS,
+}
+import stage1.obs_agent_stream.{obs_json_redact}
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len, contains}
+import std.process.{Cmd}
+
+fn kova_obs_check(out: String, kind: String, format: String, limit: i64) {
+    assert(byte_len(out) > 0 && byte_len(out) <= limit && byte_len(out) <= 2048)
+    assert(contains(out, kind))
+    assert(!contains(out, "PLAINTEXT"))
+    if format == "text" {
+        let mut lines = 1
+        for i in 0..byte_len(out) { if byte_at(out, i) == 10 { lines += 1 } }
+        assert(lines >= 5 && lines <= 7)
+        return
+    }
+    let paths = Vec[String].new()
+    defer paths.drop()
+    assert(!obs_json_redact(out, false, paths.as_slice()).is_none())
+    assert(!contains(out, "\n"))
+    assert(contains(out, "\"v\":1") && contains(out, "\"capture\":"))
+    assert(contains(out, "\"coverage\":") && contains(out, "\"lost\":") && contains(out, "\"confidence\":"))
+    if limit == 160 { assert(contains(out, "\"truncated\":true")) }
+}
+
+@test
+fn kova_obs_formats() {
+    let mut e = kova_obs_envelope("trace-你好", 120, 3)
+    e.next = ["inspect", "repeat"]
+    let incident = kova_obs_incident(e, "trap", "root", 11)
+    let mem = kova_obs_memory(e, 12)
+    let mut diff = kova_obs_diff(e, "read", 100, kova_obs_exemplar(20, 8, 4, 3), kova_obs_exemplar(80, 5, 20, 45))
+    diff.arena = 1
+    diff.pool_miss_us = 35
+    diff.culprit = "carrier"
+    for format in ["json", "agent", "text"] {
+        kova_obs_check(kova_obs_render_incident(incident, format, 0), "incident", format, 1536)
+        kova_obs_check(kova_obs_render_memory(mem, format, 0), "memory_spike", format, 1536)
+        let out = kova_obs_render_diff(diff, format, 0)
+        kova_obs_check(out, "diff_latency", format, 1536)
+        assert(!contains(out, "culprit") && !contains(out, "carrier"))
+        if format != "text" {
+            assert(contains(out, "\"p50_us\":20,\"p99_us\":80"))
+            assert(contains(out, "\"cpu\":[8,5,-3],\"runnable\":[4,20,16],\"blocked\":[3,45,42],\"other\":[5,10,5]"))
+            assert(contains(out, "\"pool_miss_us\":35,\"nested\":true"))
+            kova_obs_check(kova_obs_render_diff(diff, format, 40), "diff_latency", format, 160)
+            kova_obs_check(kova_obs_render_incident(incident, format, 40), "incident", format, 160)
+            kova_obs_check(kova_obs_render_memory(mem, format, 40), "memory_spike", format, 160)
+        }
+    }
+    diff.has_carrier_occupancy_evidence = true
+    assert(contains(kova_obs_render_diff(diff, "json", 0), "\"culprit\":\"carrier\""))
+    let bad = kova_obs_exemplar(10, 8, 5, 5)
+    assert(bad.cpu + bad.runnable + bad.blocked + bad.other == 10)
+    assert(kova_obs_render_memory(mem, "agent", 1) == "")
+}
+
+@test
+fn kova_obs_privacy() {
+    let mut e = kova_obs_envelope("cookie=PLAINTEXT", 1, 0)
+    e.next = ["password:PLAINTEXT", "authorization PLAINTEXT"]
+    e.evidence = "private-key=PLAINTEXT"
+    let mut c = kova_obs_incident(e, "trap", "Token PLAINTEXT", 1)
+    c.repro.workload_class = "secret=PLAINTEXT"
+    c.repro.build = "api_key=PLAINTEXT"
+    c.chain[0] = KovaObsEdge { from: 1, relation: "passwd=PLAINTEXT", to: 2 }
+    c.count = 1
+    let sample = kova_obs_exemplar(1, 0, 0, 0)
+    let mut d = kova_obs_diff(e, "Api-Key:PLAINTEXT", 1, sample, sample)
+    d.wait = "secret=PLAINTEXT"
+    d.waker = "bearer PLAINTEXT"
+    d.has_carrier_occupancy_evidence = true
+    d.culprit = "credentials PLAINTEXT"
+    for format in ["json", "agent", "text"] {
+        let out = kova_obs_render_incident(c, format, 0)
+        assert(contains(out, "[REDACTED]"))
+        kova_obs_check(out, "incident", format, 1536)
+        kova_obs_check(kova_obs_render_diff(d, format, 0), "diff_latency", format, 1536)
+        kova_obs_check(kova_obs_render_memory(kova_obs_memory(e, 1), format, 0), "memory_spike", format, 1536)
+    }
+}
+
+@test
+fn kova_obs_budget() {
+    let mut label = "😀\"\n"
+    for i in 0..8 { label = label + label }
+    let mut e = kova_obs_envelope("c", 50, 9)
+    e.next = [label, label]
+    let mut c = kova_obs_incident(e, "manual", "task", 3)
+    c.count = 4
+    for i in 0..4 { c.chain[i] = KovaObsEdge { from: 1, relation: "cancel", to: 2 } }
+    for format in ["agent", "json"] {
+        let out = kova_obs_render_incident(c, format, 0)
+        kova_obs_check(out, "incident", format, 1536)
+        assert(!contains(out, "\"next\"") && contains(out, "\"repro\"") && contains(out, "\"truncated\":true"))
+        for budget in [40, 55, 70, 100, 120] {
+            let short = kova_obs_render_incident(c, format, budget)
+            kova_obs_check(short, "incident", format, budget*4)
+            assert(contains(short, "\"lost\":9") && contains(short, "\"confidence\":\"low\""))
+        }
+    }
+    c.envelope.next = [label + label, ""]
+    c.repro.build = "business payload PLAINTEXT"
+    let bounded = kova_obs_render_incident(c, "agent", 0)
+    kova_obs_check(bounded, "incident", "agent", 1536)
+    assert(!contains(bounded, "\"next\"") && contains(bounded, "\"truncated\":true"))
+}
+
+@test
+fn kova_obs_classifications() {
+    assert(kova_obs_classify_memory_spike(true, 1, 0, 0, 0) == "request_spike")
+    assert(kova_obs_classify_memory_spike(false, 2, 1, 0, 0) == "persistent_retention")
+    assert(kova_obs_classify_memory_spike(false, 0, 0, 3, 0) == "adaptive_thrash_suspected")
+    assert(kova_obs_classify_memory_spike(false, 2, 1, 0, 2) == "suspected_leak")
+    assert(kova_obs_classify_memory_spike(false, 1, 1, 2, 1) == "unknown")
+}
+
+fn kova_obs_slot(kind: u16, task: u64, a: u32, b: u32) -> KovaObsRawEvent {
+    return KovaObsRawEvent { kind: kind, mono_ns: 100, task_id: task, arg0: a, arg1: b, site_id: 4, aux: 1 }
+}
+
+@test
+fn kova_obs_slots() {
+    assert(sizeof[KovaObsRawEvent]() == 32)
+    let e = kova_obs_envelope("case", 100, 0)
+    let slots = [kova_obs_slot(KOVA_OBS_CANCEL, 1, 2, 0), kova_obs_slot(KOVA_OBS_DRAIN, 2, 3, 3),
+        kova_obs_slot(KOVA_OBS_LATENCY, 1, 10, 6), kova_obs_slot(KOVA_OBS_PARK, 3, 4, 12),
+        kova_obs_slot(KOVA_OBS_LATENCY, 3, 50, 20), kova_obs_slot(KOVA_OBS_UNPARK, 4, 5, 0),
+        kova_obs_slot(KOVA_OBS_DRAIN, 5, 6, 9), kova_obs_slot(KOVA_OBS_RSS, 1, 500, 100),
+        kova_obs_slot(KOVA_OBS_BORROW, 1, 30, 8), kova_obs_slot(KOVA_OBS_POOL_MISS, 1, 1, 0),
+        kova_obs_slot(KOVA_OBS_SHRINK, 1, 10, 8), kova_obs_slot(KOVA_OBS_BORROW, 1, 5, 8),
+        kova_obs_slot(KOVA_OBS_RELEASE, 1, 25, 8)]
+    let c = kova_obs_aggregate_slots_incident(e, slots[0..13])
+    assert(c.count == 4 && c.blocked_us == 15 && c.chain[3].to == 5 && c.envelope.truncated)
+    kova_obs_check(kova_obs_render_incident(c, "json", 0), "incident", "json", 1536)
+    let d = kova_obs_aggregate_slots_diff(e, "op", 4, slots[0..13])
+    assert(d.samples == 2 && d.p50.total == 10 && d.p99.total == 50 && d.p99.blocked == 12)
+    kova_obs_check(kova_obs_render_diff(d, "agent", 0), "diff_latency", "agent", 1536)
+    let m = kova_obs_aggregate_slots_memory(e, 4, slots[0..13])
+    assert(m.rss_delta_b == 400 && m.retained_delta_b == 0 && m.pool_misses == 1)
+    assert(m.classification == "request_spike" && m.shrink_reborrow_cycles == 1)
+    kova_obs_check(kova_obs_render_memory(m, "json", 0), "memory_spike", "json", 1536)
+}
+
+@test
+fn kova_obs_interleaved_tasks() {
+    let e = kova_obs_envelope("parallel", 50, 0)
+    let events = [kova_obs_slot(KOVA_OBS_PARK, 1, 3, 4), kova_obs_slot(KOVA_OBS_PARK, 2, 3, 8),
+        kova_obs_slot(KOVA_OBS_PARK, 1, 3, 2), kova_obs_slot(KOVA_OBS_LATENCY, 1, 10, 2),
+        kova_obs_slot(KOVA_OBS_LATENCY, 2, 20, 5), kova_obs_slot(KOVA_OBS_BORROW, 1, 20, 0),
+        kova_obs_slot(KOVA_OBS_BORROW, 2, 30, 0), kova_obs_slot(KOVA_OBS_RELEASE, 2, 5, 0),
+        kova_obs_slot(KOVA_OBS_RELEASE, 1, 20, 0)]
+    let d = kova_obs_aggregate_slots_diff(e, "op", 4, events[0..5])
+    assert(d.p50.blocked == 6 && d.p99.blocked == 8)
+    assert(kova_obs_aggregate_slots_memory(e, 4, events[5..8]).classification == "unknown")
+    assert(kova_obs_aggregate_slots_memory(e, 4, events[5..9]).classification == "request_spike")
+}
+
+fn kova_obs_cli(args: []String, ok: bool, expected: String) {
+    let cmd = Cmd.new("./build/kova") catch { assert(false); return }
+    let mut values = Vec[String].new()
+    defer values.drop()
+    for arg in args { values.push(arg) }
+    let out = cmd.arg("obs").args(values).output() catch { assert(false); return }
+    defer out.drop()
+    assert(out.success() == ok)
+    let text = if ok { out.stdout_str() catch { "" } } else { out.stderr_str() catch { "" } }
+    assert(contains(text, expected))
+}
+
+@test
+fn kova_obs_arguments() {
+    kova_obs_cli(["incident", "--capture", "x", "--format=agent", "--max-tokens", "40", "--help"], true, "incident")
+    kova_obs_cli(["diff", "--operation", "read", "--p99-vs-p50", "--format", "json", "--help"], true, "--operation")
+    kova_obs_cli(["memory", "--arena", "5", "--format", "text", "--help"], true, "--arena")
+    kova_obs_cli(["diff", "--json"], false, "requires --operation")
+    kova_obs_cli(["incident", "--format", "yaml"], false, "expected --format")
+    kova_obs_cli(["memory", "--arena", "bad"], false, "invalid numeric")
+    kova_obs_cli(["overview", "--json", "--help"], true, "overview")
+    kova_obs_cli(["probe", "open", "--help"], true, "probe open")
+    kova_obs_cli(["probe", "close", "--help"], true, "probe close")
+    kova_obs_cli(["drill-down", "--format=json", "--help"], true, "drill-down")
+    kova_obs_cli(["causal-slice", "--help"], true, "causal-slice")
+}
