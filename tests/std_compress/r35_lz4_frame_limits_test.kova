@@ -1,0 +1,544 @@
+//! Unit tests for concatenated LZ4 frame validation and quota enforcement across
+//! native (`liblz4`) and pure-Kova decompression backends.
+
+package tests.std_compress.r35_lz4_frame_limits_test
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.compress
+
+extern "C" fn keel_rt_compress_caps() -> u32
+extern "C" fn keel_rt_set_env(name: String, value: String) -> void
+
+const LZ4_MAGIC: u64 = 0x184d2204
+const LZ4_SKIPPABLE_BASE: u64 = 0x184d2a50
+const LZ4_CAP_BIT: u32 = 4
+
+fn fail_bytes() -> Bytes {
+    assert_eq(0, 1)
+    return Bytes.new()
+}
+
+fn is_quota_exceeded[T](move res: Result[T, CompressErr]) -> bool {
+    return match res {
+        Err(CompressErr.QuotaExceeded) => true,
+        _ => false,
+    }
+}
+
+fn is_unsupported[T](move res: Result[T, CompressErr]) -> bool {
+    return match res {
+        Err(CompressErr.Unsupported) => true,
+        _ => false,
+    }
+}
+
+fn is_malformed[T](move res: Result[T, CompressErr]) -> bool {
+    return match res {
+        Err(CompressErr.Malformed) => true,
+        _ => false,
+    }
+}
+
+fn is_checksum_mismatch[T](move res: Result[T, CompressErr]) -> bool {
+    return match res {
+        Err(CompressErr.ChecksumMismatch) => true,
+        _ => false,
+    }
+}
+
+fn push_u8(mut out: Bytes, v: i64) -> void {
+    out.push_byte(builtin.lossy_to[u8](v & 255)) catch { assert_eq(0, 1) }
+}
+
+fn push_le32(mut out: Bytes, v: u64) -> void {
+    let mut i = 0
+    while i < 4 {
+        let shift = builtin.bitcast[u64](i * 8)
+        out.push_byte(builtin.lossy_to[u8]((v >> shift) & 255)) catch { assert_eq(0, 1) }
+        i += 1
+    }
+}
+
+fn push_le64(mut out: Bytes, v: u64) -> void {
+    let mut i = 0
+    while i < 8 {
+        let shift = builtin.bitcast[u64](i * 8)
+        out.push_byte(builtin.lossy_to[u8]((v >> shift) & 255)) catch { assert_eq(0, 1) }
+        i += 1
+    }
+}
+
+fn append_skippable_frame(mut out: Bytes, variant: i64, payload: []u8) -> void {
+    let magic = LZ4_SKIPPABLE_BASE | builtin.bitcast[u64](variant & 15)
+    push_le32(mut out, magic)
+    push_le32(mut out, builtin.bitcast[u64](payload.len()))
+    if payload.len() > 0 {
+        out.append_bytes(payload) catch { assert_eq(0, 1) }
+    }
+}
+
+// Appends a standard LZ4 frame with uncompressed block payload (or empty frame when payload is empty).
+fn append_lz4_frame(
+    mut out: Bytes,
+    payload: []u8,
+    bd_code: i64,
+    block_indep: bool,
+    with_block_csum: bool,
+    with_content_size: bool,
+    declared_size: u64,
+    with_content_csum: bool,
+    with_dict_id: bool,
+    dict_id: u64,
+) -> void {
+    push_le32(mut out, LZ4_MAGIC)
+    let desc_start = out.len()
+    let mut flg = 0x40
+    if block_indep {
+        flg |= 0x20
+    }
+    if with_block_csum {
+        flg |= 0x10
+    }
+    if with_content_size {
+        flg |= 0x08
+    }
+    if with_content_csum {
+        flg |= 0x04
+    }
+    if with_dict_id {
+        flg |= 0x01
+    }
+    push_u8(mut out, flg)
+    push_u8(mut out, (bd_code & 7) << 4)
+    if with_content_size {
+        push_le64(mut out, declared_size)
+    }
+    if with_dict_id {
+        push_le32(mut out, dict_id)
+    }
+    let hc = (xxh32_bytes(out.as_slice(), desc_start, out.len(), 0) >> 8) & 0xff
+    out.push_byte(builtin.lossy_to[u8](hc)) catch { assert_eq(0, 1) }
+
+    if payload.len() > 0 {
+        let raw_hdr = builtin.bitcast[u64](payload.len()) | 0x80000000
+        push_le32(mut out, raw_hdr)
+        out.append_bytes(payload) catch { assert_eq(0, 1) }
+        if with_block_csum {
+            let bcs = xxh32_bytes(payload, 0, payload.len(), 0)
+            push_le32(mut out, builtin.to[u64](bcs))
+        }
+    }
+
+    // EndMark
+    push_le32(mut out, 0)
+    if with_content_csum {
+        let ccs = xxh32_bytes(payload, 0, payload.len(), 0)
+        push_le32(mut out, builtin.to[u64](ccs))
+    }
+}
+
+fn build_n_empty_frames(count: i64) -> Bytes {
+    let empty: []u8 = []
+    let mut single = Bytes.with_capacity(32)
+    defer single.drop()
+    append_lz4_frame(mut single, empty, 4, true, false, true, 0, true, false, 0)
+
+    let mut out = Bytes.with_capacity(single.len() * count)
+    let mut i = 0
+    while i < count {
+        out.append_bytes(single.as_slice()) catch { assert_eq(0, 1) }
+        i += 1
+    }
+    return out
+}
+
+fn check_empty_frame_count_boundaries() -> void {
+    let empty: []u8 = []
+
+    // 1 empty frame: max_entries == 1, 0, -1 all succeed.
+    let f1 = build_n_empty_frames(1)
+    defer f1.drop()
+
+    let d1 = lz4_decompress_bytes(f1.as_slice(), DecompressLimits.default().with_entries(1)) catch { fail_bytes() }
+    defer d1.drop()
+    assert(d1.eq(empty))
+
+    let d1_zero = lz4_decompress_bytes(f1.as_slice(), DecompressLimits.default().with_entries(0)) catch { fail_bytes() }
+    defer d1_zero.drop()
+    assert(d1_zero.eq(empty))
+
+    let d1_neg = lz4_decompress_bytes(f1.as_slice(), DecompressLimits.default().with_entries(-1)) catch { fail_bytes() }
+    defer d1_neg.drop()
+    assert(d1_neg.eq(empty))
+
+    // 2 empty frames: succeeds at 2, fails at 1, unlimited at 0 and -5.
+    let f2 = build_n_empty_frames(2)
+    defer f2.drop()
+
+    let d2 = lz4_decompress_bytes(f2.as_slice(), DecompressLimits.default().with_entries(2)) catch { fail_bytes() }
+    defer d2.drop()
+    assert(d2.eq(empty))
+
+    assert(is_quota_exceeded(lz4_decompress_bytes(f2.as_slice(), DecompressLimits.default().with_entries(1))))
+
+    let d2_zero = lz4_decompress_bytes(f2.as_slice(), DecompressLimits.default().with_entries(0)) catch { fail_bytes() }
+    defer d2_zero.drop()
+    assert(d2_zero.eq(empty))
+
+    let d2_neg = lz4_decompress_bytes(f2.as_slice(), DecompressLimits.default().with_entries(-5)) catch { fail_bytes() }
+    defer d2_neg.drop()
+    assert(d2_neg.eq(empty))
+
+    // 4096 empty frames: succeeds under default max_entries (4096), fails at 4095.
+    let f4096 = build_n_empty_frames(4096)
+    defer f4096.drop()
+
+    let d4096 = lz4_decompress_bytes(f4096.as_slice(), DecompressLimits.default()) catch { fail_bytes() }
+    defer d4096.drop()
+    assert(d4096.eq(empty))
+
+    assert(is_quota_exceeded(lz4_decompress_bytes(f4096.as_slice(), DecompressLimits.default().with_entries(4095))))
+
+    // 4097 empty frames: fails under default max_entries (4096), succeeds at 4097 and 0.
+    let f4097 = build_n_empty_frames(4097)
+    defer f4097.drop()
+
+    assert(is_quota_exceeded(lz4_decompress_bytes(f4097.as_slice(), DecompressLimits.default())))
+
+    let d4097 = lz4_decompress_bytes(f4097.as_slice(), DecompressLimits.default().with_entries(4097)) catch { fail_bytes() }
+    defer d4097.drop()
+    assert(d4097.eq(empty))
+
+    let d4097_unlim = lz4_decompress_bytes(f4097.as_slice(), DecompressLimits.default().with_entries(0)) catch { fail_bytes() }
+    defer d4097_unlim.drop()
+    assert(d4097_unlim.eq(empty))
+}
+
+fn check_later_frame_dict_and_budgets() -> void {
+    let p1 = Bytes.from_str("123456") catch { fail_bytes() }
+    defer p1.drop()
+    let p2 = Bytes.from_str("7890") catch { fail_bytes() }
+    defer p2.drop()
+    let expect_10 = Bytes.from_str("1234567890") catch { fail_bytes() }
+    defer expect_10.drop()
+
+    // 1. Valid first frame followed by second frame with non-zero DictID -> Unsupported.
+    let mut ok_then_dict = Bytes.with_capacity(96)
+    defer ok_then_dict.drop()
+    append_lz4_frame(mut ok_then_dict, p1.as_slice(), 4, true, false, true, 6, true, false, 0)
+    append_lz4_frame(mut ok_then_dict, p2.as_slice(), 4, true, false, true, 4, true, true, 0x12345678)
+    assert(is_unsupported(lz4_decompress_bytes(ok_then_dict.as_slice(), DecompressLimits.default())))
+
+    // Second frame with DictID flag set but value 0 is accepted.
+    let mut ok_then_zero_dict = Bytes.with_capacity(96)
+    defer ok_then_zero_dict.drop()
+    append_lz4_frame(mut ok_then_zero_dict, p1.as_slice(), 4, true, false, true, 6, true, false, 0)
+    append_lz4_frame(mut ok_then_zero_dict, p2.as_slice(), 4, true, false, true, 4, true, true, 0)
+    let dec_zd = lz4_decompress_bytes(ok_then_zero_dict.as_slice(), DecompressLimits.default()) catch { fail_bytes() }
+    defer dec_zd.drop()
+    assert(dec_zd.eq(expect_10.as_slice()))
+
+    // 2. Two frames each fit the 9-byte budget individually (6 <= 9, 4 <= 9),
+    //    but cumulative declared size (6 + 4 = 10) exceeds max_output_bytes = 9.
+    let mut two_known = Bytes.with_capacity(96)
+    defer two_known.drop()
+    append_lz4_frame(mut two_known, p1.as_slice(), 4, true, true, true, 6, true, false, 0)
+    append_lz4_frame(mut two_known, p2.as_slice(), 5, false, true, true, 4, true, false, 0)
+
+    let lim_10 = DecompressLimits.strict(ByteSize.b(10), 1024, ByteSize.b(65536)).with_entries(2)
+    let dec_k10 = lz4_decompress_bytes(two_known.as_slice(), lim_10) catch { fail_bytes() }
+    defer dec_k10.drop()
+    assert(dec_k10.eq(expect_10.as_slice()))
+
+    let lim_9 = DecompressLimits.strict(ByteSize.b(9), 1024, ByteSize.b(65536)).with_entries(2)
+    assert(is_quota_exceeded(lz4_decompress_bytes(two_known.as_slice(), lim_9)))
+
+    // Window below 64 KiB is rejected on concatenated frames as well.
+    let lim_small_win = DecompressLimits.strict(ByteSize.b(10), 1024, ByteSize.b(65535)).with_entries(2)
+    assert(is_quota_exceeded(lz4_decompress_bytes(two_known.as_slice(), lim_small_win)))
+
+    // Overflow defense: second frame declaring u64::MAX must never wrap remaining budget.
+    let mut overflow_decl = Bytes.with_capacity(96)
+    defer overflow_decl.drop()
+    append_lz4_frame(mut overflow_decl, p1.as_slice(), 4, true, false, true, 6, true, false, 0)
+    append_lz4_frame(mut overflow_decl, p2.as_slice(), 4, true, false, true, 0xffffffffffffffff, true, false, 0)
+    assert(is_quota_exceeded(lz4_decompress_bytes(overflow_decl.as_slice(), DecompressLimits.default())))
+
+    // 3. Mixed known + unknown declared content size frames.
+    let mut known_then_unknown = Bytes.with_capacity(96)
+    defer known_then_unknown.drop()
+    append_lz4_frame(mut known_then_unknown, p1.as_slice(), 4, true, false, true, 6, true, false, 0)
+    append_lz4_frame(mut known_then_unknown, p2.as_slice(), 6, true, true, false, 0, true, false, 0)
+
+    let dec_ku10 = lz4_decompress_bytes(known_then_unknown.as_slice(), lim_10) catch { fail_bytes() }
+    defer dec_ku10.drop()
+    assert(dec_ku10.eq(expect_10.as_slice()))
+    assert(is_quota_exceeded(lz4_decompress_bytes(known_then_unknown.as_slice(), lim_9)))
+
+    let mut unknown_then_known = Bytes.with_capacity(96)
+    defer unknown_then_known.drop()
+    append_lz4_frame(mut unknown_then_known, p1.as_slice(), 7, false, true, false, 0, false, false, 0)
+    append_lz4_frame(mut unknown_then_known, p2.as_slice(), 4, true, false, true, 4, true, false, 0)
+
+    let dec_uk10 = lz4_decompress_bytes(unknown_then_known.as_slice(), lim_10) catch { fail_bytes() }
+    defer dec_uk10.drop()
+    assert(dec_uk10.eq(expect_10.as_slice()))
+    assert(is_quota_exceeded(lz4_decompress_bytes(unknown_then_known.as_slice(), lim_9)))
+
+    // Two unknown-size frames remain bounded by actual output budget.
+    let mut two_unknown = Bytes.with_capacity(96)
+    defer two_unknown.drop()
+    append_lz4_frame(mut two_unknown, p1.as_slice(), 4, true, false, false, 0, false, false, 0)
+    append_lz4_frame(mut two_unknown, p2.as_slice(), 4, true, false, false, 0, false, false, 0)
+
+    let dec_uu10 = lz4_decompress_bytes(two_unknown.as_slice(), lim_10) catch { fail_bytes() }
+    defer dec_uu10.drop()
+    assert(dec_uu10.eq(expect_10.as_slice()))
+    assert(is_quota_exceeded(lz4_decompress_bytes(two_unknown.as_slice(), lim_9)))
+}
+
+fn check_skippable_interleaving() -> void {
+    let empty: []u8 = []
+    let meta1 = Bytes.from_str("skip-prefix") catch { fail_bytes() }
+    defer meta1.drop()
+    let meta2 = Bytes.from_str("skip-mid-2") catch { fail_bytes() }
+    defer meta2.drop()
+    let p1 = Bytes.from_str("hello-") catch { fail_bytes() }
+    defer p1.drop()
+    let p2 = Bytes.from_str("world") catch { fail_bytes() }
+    defer p2.drop()
+    let expect_hw = Bytes.from_str("hello-world") catch { fail_bytes() }
+    defer expect_hw.drop()
+
+    // Leading skippable + Data1 + consecutive skippables (empty + non-empty) + Data2 + trailing skippables.
+    let mut interleaved = Bytes.with_capacity(256)
+    defer interleaved.drop()
+    append_skippable_frame(mut interleaved, 0, meta1.as_slice())
+    append_skippable_frame(mut interleaved, 1, empty)
+    append_lz4_frame(mut interleaved, p1.as_slice(), 4, true, true, true, 6, true, false, 0)
+    append_skippable_frame(mut interleaved, 7, empty)
+    append_skippable_frame(mut interleaved, 15, meta2.as_slice())
+    append_lz4_frame(mut interleaved, p2.as_slice(), 6, false, true, true, 5, true, false, 0)
+    append_skippable_frame(mut interleaved, 3, meta1.as_slice())
+
+    // Only the 2 standard data frames count toward max_entries.
+    let dec2 = lz4_decompress_bytes(interleaved.as_slice(), DecompressLimits.default().with_entries(2)) catch { fail_bytes() }
+    defer dec2.drop()
+    assert(dec2.eq(expect_hw.as_slice()))
+
+    assert(is_quota_exceeded(lz4_decompress_bytes(interleaved.as_slice(), DecompressLimits.default().with_entries(1))))
+
+    // Interleaved skippable frames must not bypass DictID validation on a later data frame.
+    let mut skip_then_dict = Bytes.with_capacity(160)
+    defer skip_then_dict.drop()
+    append_lz4_frame(mut skip_then_dict, p1.as_slice(), 4, true, false, true, 6, true, false, 0)
+    append_skippable_frame(mut skip_then_dict, 4, meta1.as_slice())
+    append_skippable_frame(mut skip_then_dict, 9, meta2.as_slice())
+    append_lz4_frame(mut skip_then_dict, p2.as_slice(), 4, true, false, true, 5, true, true, 42)
+    assert(is_unsupported(lz4_decompress_bytes(skip_then_dict.as_slice(), DecompressLimits.default())))
+}
+
+fn check_truncation_and_framing_errors() -> void {
+    let lim = DecompressLimits.default()
+    let p1 = Bytes.from_str("first-ok") catch { fail_bytes() }
+    defer p1.drop()
+    let p2 = Bytes.from_str("second-block") catch { fail_bytes() }
+    defer p2.drop()
+
+    let mut base = Bytes.with_capacity(64)
+    defer base.drop()
+    append_lz4_frame(mut base, p1.as_slice(), 4, true, false, true, 8, true, false, 0)
+
+    // 1. Truncated descriptor in second frame (magic + FLG only, missing BD and HC).
+    let mut trunc_desc = Bytes.with_capacity(64)
+    defer trunc_desc.drop()
+    trunc_desc.append_bytes(base.as_slice()) catch { assert_eq(0, 1) }
+    push_le32(mut trunc_desc, LZ4_MAGIC)
+    push_u8(mut trunc_desc, 0x6c)
+    assert(is_malformed(lz4_decompress_bytes(trunc_desc.as_slice(), lim)))
+
+    // 2. Truncated content-size field in second frame descriptor.
+    let mut trunc_cs = Bytes.with_capacity(64)
+    defer trunc_cs.drop()
+    trunc_cs.append_bytes(base.as_slice()) catch { assert_eq(0, 1) }
+    push_le32(mut trunc_cs, LZ4_MAGIC)
+    push_u8(mut trunc_cs, 0x6c)
+    push_u8(mut trunc_cs, 0x40)
+    push_le32(mut trunc_cs, 12)
+    assert(is_malformed(lz4_decompress_bytes(trunc_cs.as_slice(), lim)))
+
+    // 3. Truncated header checksum byte in second frame.
+    let mut trunc_hc = Bytes.with_capacity(64)
+    defer trunc_hc.drop()
+    trunc_hc.append_bytes(base.as_slice()) catch { assert_eq(0, 1) }
+    push_le32(mut trunc_hc, LZ4_MAGIC)
+    push_u8(mut trunc_hc, 0x60)
+    push_u8(mut trunc_hc, 0x40)
+    assert(is_malformed(lz4_decompress_bytes(trunc_hc.as_slice(), lim)))
+
+    // 4. Corrupted header checksum byte in second frame -> ChecksumMismatch.
+    let mut bad_hc = Bytes.with_capacity(96)
+    defer bad_hc.drop()
+    bad_hc.append_bytes(base.as_slice()) catch { assert_eq(0, 1) }
+    let second_start = bad_hc.len()
+    append_lz4_frame(mut bad_hc, p2.as_slice(), 4, true, false, false, 0, false, false, 0)
+    // Header checksum sits at offset +6 (4 magic + 1 FLG + 1 BD).
+    let hc_idx = second_start + 6
+    let orig_hc = bad_hc.as_slice()[hc_idx]
+    let mut bad_hc_mut = Bytes.with_capacity(bad_hc.len())
+    defer bad_hc_mut.drop()
+    bad_hc_mut.append_bytes(bad_hc.as_slice()[0..hc_idx]) catch { assert_eq(0, 1) }
+    bad_hc_mut.push_byte(orig_hc ^ 0xff) catch { assert_eq(0, 1) }
+    bad_hc_mut.append_bytes(bad_hc.as_slice()[hc_idx + 1..bad_hc.len()]) catch { assert_eq(0, 1) }
+    assert(is_checksum_mismatch(lz4_decompress_bytes(bad_hc_mut.as_slice(), lim)))
+
+    // 5. Block size exceeding BD block_max (BD=4 -> 64 KiB, block size = 65537) -> Malformed.
+    let mut oversize_blk = Bytes.with_capacity(64)
+    defer oversize_blk.drop()
+    oversize_blk.append_bytes(base.as_slice()) catch { assert_eq(0, 1) }
+    push_le32(mut oversize_blk, LZ4_MAGIC)
+    let od_start = oversize_blk.len()
+    push_u8(mut oversize_blk, 0x60)
+    push_u8(mut oversize_blk, 0x40)
+    let od_hc = (xxh32_bytes(oversize_blk.as_slice(), od_start, oversize_blk.len(), 0) >> 8) & 0xff
+    oversize_blk.push_byte(builtin.lossy_to[u8](od_hc)) catch { assert_eq(0, 1) }
+    push_le32(mut oversize_blk, 65537 | 0x80000000)
+    assert(is_malformed(lz4_decompress_bytes(oversize_blk.as_slice(), lim)))
+
+    // 6. Full second frame with Block Checksum + Content Checksum, then slice-truncate at each boundary:
+    //    - inside block data
+    //    - inside block checksum
+    //    - inside EndMark
+    //    - inside content checksum
+    let mut full = Bytes.with_capacity(128)
+    defer full.drop()
+    full.append_bytes(base.as_slice()) catch { assert_eq(0, 1) }
+    append_lz4_frame(mut full, p2.as_slice(), 4, true, true, true, 12, true, false, 0)
+
+    // Sanity check: complete stream decodes cleanly.
+    let expect_full = Bytes.from_str("first-oksecond-block") catch { fail_bytes() }
+    defer expect_full.drop()
+    let dec_full = lz4_decompress_bytes(full.as_slice(), lim) catch { fail_bytes() }
+    defer dec_full.drop()
+    assert(dec_full.eq(expect_full.as_slice()))
+
+    let full_len = full.len()
+    // Layout from end of second frame:
+    //   [... block_data (12) | block_csum (4) | EndMark (4) | content_csum (4)]
+    // Truncated content checksum (-2 bytes and -4 bytes)
+    assert(is_malformed(lz4_decompress_bytes(full.as_slice()[0..full_len - 2], lim)))
+    assert(is_malformed(lz4_decompress_bytes(full.as_slice()[0..full_len - 4], lim)))
+    // Truncated EndMark (-6 bytes and -8 bytes)
+    assert(is_malformed(lz4_decompress_bytes(full.as_slice()[0..full_len - 6], lim)))
+    assert(is_malformed(lz4_decompress_bytes(full.as_slice()[0..full_len - 8], lim)))
+    // Truncated block checksum (-10 bytes and -12 bytes)
+    assert(is_malformed(lz4_decompress_bytes(full.as_slice()[0..full_len - 10], lim)))
+    assert(is_malformed(lz4_decompress_bytes(full.as_slice()[0..full_len - 12], lim)))
+    // Truncated block data (-16 bytes)
+    assert(is_malformed(lz4_decompress_bytes(full.as_slice()[0..full_len - 16], lim)))
+}
+
+fn check_slice_range_and_output_prefix() -> void {
+    let skip_tag = Bytes.from_str("hdr") catch { fail_bytes() }
+    defer skip_tag.drop()
+    let p1 = Bytes.from_str("part1-") catch { fail_bytes() }
+    defer p1.drop()
+    let p2 = Bytes.from_str("part2") catch { fail_bytes() }
+    defer p2.drop()
+
+    let mut framed = Bytes.with_capacity(160)
+    defer framed.drop()
+    // Leading non-LZ4 guard bytes outside [start, end).
+    push_u8(mut framed, 0xff)
+    push_u8(mut framed, 0xee)
+    push_u8(mut framed, 0xdd)
+    let start = framed.len()
+    append_skippable_frame(mut framed, 4, skip_tag.as_slice())
+    append_lz4_frame(mut framed, p1.as_slice(), 4, true, true, true, 6, true, false, 0)
+    append_lz4_frame(mut framed, p2.as_slice(), 5, true, false, true, 5, true, false, 0)
+    let end = framed.len()
+    // Trailing non-LZ4 guard bytes outside [start, end).
+    push_u8(mut framed, 0xaa)
+    push_u8(mut framed, 0xbb)
+
+    // Existing output prefix is preserved and excluded from the 11-byte output quota.
+    let mut out = Bytes.from_str("PREFIX:") catch { fail_bytes() }
+    defer out.drop()
+    let lim_ok = DecompressLimits.strict(ByteSize.b(11), 1024, ByteSize.b(65536)).with_entries(2)
+    lz4_decompress_into(mut out, framed.as_slice(), start, end, lim_ok) catch {
+        assert_eq(0, 1)
+        return
+    }
+    let expected = Bytes.from_str("PREFIX:part1-part2") catch { fail_bytes() }
+    defer expected.drop()
+    assert(out.eq(expected.as_slice()))
+
+    // Exceeding cumulative output budget (10 < 6 + 5) returns QuotaExceeded.
+    let mut out_q = Bytes.from_str("KEEP:") catch { fail_bytes() }
+    defer out_q.drop()
+    let lim_out_10 = DecompressLimits.strict(ByteSize.b(10), 1024, ByteSize.b(65536)).with_entries(2)
+    assert(is_quota_exceeded(lz4_decompress_into(mut out_q, framed.as_slice(), start, end, lim_out_10)))
+
+    // Exceeding max_entries on [start, end) returns QuotaExceeded.
+    let mut out_e = Bytes.from_str("KEEP:") catch { fail_bytes() }
+    defer out_e.drop()
+    let lim_one = DecompressLimits.strict(ByteSize.b(11), 1024, ByteSize.b(65536)).with_entries(1)
+    assert(is_quota_exceeded(lz4_decompress_into(mut out_e, framed.as_slice(), start, end, lim_one)))
+
+    // Logical end cutting 1 byte short of content checksum returns Malformed even with trailing bytes.
+    let mut out_short = Bytes.new()
+    defer out_short.drop()
+    assert(is_malformed(lz4_decompress_into(mut out_short, framed.as_slice(), start, end - 1, lim_ok)))
+
+    // Including 1 trailing guard byte inside [start, end) returns Malformed.
+    let mut out_trail = Bytes.new()
+    defer out_trail.drop()
+    assert(is_malformed(lz4_decompress_into(mut out_trail, framed.as_slice(), start, end + 1, lim_ok)))
+}
+
+fn verify_full_matrix() -> void {
+    check_empty_frame_count_boundaries()
+    check_later_frame_dict_and_budgets()
+    check_skippable_interleaving()
+    check_truncation_and_framing_errors()
+    check_slice_range_and_output_prefix()
+}
+
+@test("LZ4 empty frame count boundaries (1, 2, 4096, 4097)")
+fn r35_lz4_empty_frame_count_boundaries_test() -> void {
+    check_empty_frame_count_boundaries()
+}
+
+@test("LZ4 later-frame DictID, cumulative known size, and mixed unknown size limits")
+fn r35_lz4_later_frame_dict_and_budgets_test() -> void {
+    check_later_frame_dict_and_budgets()
+}
+
+@test("LZ4 skippable prefix, middle, and consecutive frames do not consume max_entries")
+fn r35_lz4_skippable_interleaving_test() -> void {
+    check_skippable_interleaving()
+}
+
+@test("LZ4 truncated descriptor, block data, block checksum, EndMark, and content checksum")
+fn r35_lz4_truncation_and_framing_errors_test() -> void {
+    check_truncation_and_framing_errors()
+}
+
+@test("LZ4 decompress_into respects non-zero start, logical end, and pre-existing output prefix")
+fn r35_lz4_slice_range_and_output_prefix_test() -> void {
+    check_slice_range_and_output_prefix()
+}
+
+@test("LZ4 native and pure paths enforce identical concatenated frame limits when COMPRESS_CAP_LZ4 is active")
+fn r35_lz4_native_pure_parity_test() -> void {
+    let had_native = (unsafe(ffi) { keel_rt_compress_caps() } & LZ4_CAP_BIT) != 0
+    verify_full_matrix()
+    if had_native {
+        unsafe(ffi) { keel_rt_set_env("KEEL_COMPRESS_DISABLE_NATIVE", "1") }
+        assert_eq(unsafe(ffi) { keel_rt_compress_caps() } & LZ4_CAP_BIT, 0)
+        verify_full_matrix()
+        unsafe(ffi) { keel_rt_set_env("KEEL_COMPRESS_DISABLE_NATIVE", "0") }
+        assert_eq(unsafe(ffi) { keel_rt_compress_caps() } & LZ4_CAP_BIT, LZ4_CAP_BIT)
+    }
+}
