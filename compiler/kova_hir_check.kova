@@ -858,8 +858,8 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
             if !rs && rfi < direct_susp.len() && direct_susp.index_get(rfi) {
                 let reason = if rfi < direct_reasons.len() { direct_reasons.index_get(rfi) } else { "" }
                 // Direct suspend from real primitives (`yield`, `sleep`, `select`, `recv`, `send`, `spawn`, runtime)
-                // rather than an indirect callback/dyn call!
-                if str_eq(reason, "select") || str_starts_with(reason, "yield") || str_starts_with(reason, "sleep") ||
+                // or a dynamic method without a no-suspend contract.
+                if str_starts_with(reason, "dyn ") || str_eq(reason, "select") || str_starts_with(reason, "yield") || str_starts_with(reason, "sleep") ||
                    str_starts_with(reason, "recv") || str_starts_with(reason, "send") || str_starts_with(reason, "suspend") ||
                    str_starts_with(reason, "spawn") || str_starts_with(reason, "keel_") {
                     rs = true
@@ -875,6 +875,14 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
             }
             real_susp.push(rs)
             rfi += 1
+        }
+        // Lifted closures record suspension on their frame. They do not have
+        // a source body in direct_reasons, so preserve that evidence here.
+        for cl in hir.closures {
+            if cl.may_suspend && cl.lifted_fn_id != HIR_NONE && hir_i64(cl.lifted_fn_id) < n {
+                let mut seeds = real_susp
+                seeds.index_set(hir_i64(cl.lifted_fn_id), true)
+            }
         }
         let mut rchg = true
         while rchg {
@@ -954,7 +962,7 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
                     let c_ex = hir.exprs.index_get(hir_i64(ex.data0))
                     let crow = hir.pool.type_row(c_ex.type_id)
                     let skey = (hir_i64(crow.extra_len) << 32) | hir_i64(crow.first)
-                    if susp_sigs.contains(skey) {
+                    if (ex.flags & HIR_EFLAG_DYN_SYNC) == 0 && susp_sigs.contains(skey) {
                         let mut owner_f: i64 = -1
                         if ex.data3 != HIR_NONE && hir_i64(ex.data3) < fn_of_local.len() {
                             owner_f = fn_of_local.index_get(hir_i64(ex.data3))
