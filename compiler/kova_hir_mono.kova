@@ -212,11 +212,11 @@ pub fn hir_type_has_param(hir: TypedHir, tid: TypeId) -> bool {
 }
 
 pub fn hir_unify_generic_param(hir: TypedHir, pat_ty: TypeId, arg_ty: TypeId, inferred_targs: DomainVec[u32]) {
-    if pat_ty == HIR_NONE || arg_ty == HIR_NONE || arg_ty == HIR_TID_UNKNOWN { return }
+    if pat_ty == HIR_NONE || arg_ty == HIR_NONE || arg_ty == HIR_TID_UNKNOWN || arg_ty == HIR_TID_ERROR { return }
     let pr = hir.pool.type_row(pat_ty)
     let ar = hir.pool.type_row(arg_ty)
     if pr.kind == HIR_TY_PARAM {
-        if ar.kind == HIR_TY_UNKNOWN { return }
+        if ar.kind == HIR_TY_UNKNOWN || ar.kind == HIR_TY_ERROR { return }
         let tp_idx = hir_i64(pr.first)
         if tp_idx >= 0 && tp_idx < inferred_targs.len() {
             let cur = inferred_targs.index_get(tp_idx)
@@ -227,14 +227,20 @@ pub fn hir_unify_generic_param(hir: TypedHir, pat_ty: TypeId, arg_ty: TypeId, in
         }
         return
     }
-    if pr.kind == HIR_TY_SLICE || pr.kind == HIR_TY_SLICE_MUT || pr.kind == HIR_TY_ARRAY || pr.kind == HIR_TY_MAYBE_UNINIT ||
+    if pr.kind == HIR_TY_SLICE {
+        if ar.kind == HIR_TY_SLICE || ar.kind == HIR_TY_SLICE_MUT || ar.kind == HIR_TY_ARRAY {
+            hir_unify_generic_param(hir, pr.first, ar.first, inferred_targs)
+        }
+        return
+    }
+    if pr.kind == HIR_TY_SLICE_MUT || pr.kind == HIR_TY_ARRAY || pr.kind == HIR_TY_MAYBE_UNINIT ||
        pr.kind == HIR_TY_OPT || pr.kind == HIR_TY_PTR || pr.kind == HIR_TY_PTR_MUT || pr.kind == HIR_TY_REF {
         if ar.kind == pr.kind {
             hir_unify_generic_param(hir, pr.first, ar.first, inferred_targs)
         }
         return
     }
-    if pr.kind == HIR_TY_RES && ar.kind == HIR_TY_RES {
+    if (pr.kind == HIR_TY_RES || pr.kind == HIR_TY_FIELD_PROJ) && ar.kind == pr.kind {
         hir_unify_generic_param(hir, pr.first, ar.first, inferred_targs)
         hir_unify_generic_param(hir, pr.second, ar.second, inferred_targs)
         return
@@ -251,10 +257,21 @@ pub fn hir_unify_generic_param(hir: TypedHir, pat_ty: TypeId, arg_ty: TypeId, in
         }
         return
     }
-    if (pr.kind == HIR_TY_STRUCT || pr.kind == HIR_TY_ENUM || pr.kind == HIR_TY_TUPLE) && ar.kind == pr.kind {
-        let n = if pr.extra_len < ar.extra_len { hir_i64(pr.extra_len) } else { hir_i64(ar.extra_len) }
+    if (pr.kind == HIR_TY_STRUCT || pr.kind == HIR_TY_ENUM) && ar.kind == pr.kind {
+        if pr.def_id == HIR_NONE || pr.def_id != ar.def_id { return }
+        if pr.extra_len == 0 || pr.extra_len != ar.extra_len { return }
         let mut i: i64 = 0
-        while i < n {
+        while i < hir_i64(pr.extra_len) {
+            hir_unify_generic_param(hir, hir.pool.extra_at(pr.extra_start + hir_u32(i)),
+                hir.pool.extra_at(ar.extra_start + hir_u32(i)), inferred_targs)
+            i += 1
+        }
+        return
+    }
+    if (pr.kind == HIR_TY_TUPLE || pr.kind == HIR_TY_ERRUNION) && ar.kind == pr.kind {
+        if pr.extra_len != ar.extra_len { return }
+        let mut i: i64 = 0
+        while i < hir_i64(pr.extra_len) {
             hir_unify_generic_param(hir, hir.pool.extra_at(pr.extra_start + hir_u32(i)),
                 hir.pool.extra_at(ar.extra_start + hir_u32(i)), inferred_targs)
             i += 1

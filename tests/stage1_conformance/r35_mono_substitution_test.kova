@@ -1,0 +1,572 @@
+//! Conformance and regression tests for PR-05 (R35):
+//! - Generic substitution for Field[Root, Leaf], ErrUnion, and closure signatures
+//! - Specialized closure identity & metadata consistency (first creation & cache hit)
+//! - Nominal-checked generic unification, array/slice-to-slice inference, and array literal inference
+//! - Unresolved generic call diagnostics (direct & method) vs deferred generic templates
+package kova_r35_mono_tests
+
+import stage1.kova_syntax_arena.{AstArena, SyntaxTokenStream, lex_syntax_source}
+import stage1.kova_syntax_decl.{parse_syntax_tokens}
+import stage1.kova_hir_pool.{
+    HirTargetLayout, PkgExports,
+    HIR_NONE, HIR_TID_I64, HIR_TID_STRING, HIR_TID_BOOL,
+    HIR_TY_STRUCT, HIR_TY_ENUM, HIR_TY_FIELD_PROJ, HIR_TY_ERRUNION, HIR_TY_CLOSURE,
+    HIR_TY_SLICE, HIR_FN_KIND_SHARED,
+    hir_i64, hir_u32,
+}
+import stage1.kova_hir_model.{
+    TypedHir, HirExpr, HirStmt, HirBlock,
+    HIR_EXPR_CLOSURE, HIR_EXPR_CALL, HIR_STMT_EXPR,
+    HIR_EFLAG_NONE,
+    hir_subst_type_list, hir_subst_closure_type,
+}
+import stage1.kova_hir_mono.{
+    hir_type_has_param, hir_unify_generic_param, hir_run_monomorphize_with_templates,
+}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+import stage1.storage.vec.{DomainVec}
+import std.text.{contains, str_eq}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn assert_no_hir_errors(hir: TypedHir, label: String) {
+    if hir.error_count() > 0 {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            unsafe { keel_eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg) }
+            i += 1
+        }
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+    }
+}
+
+fn find_spec_func(hir: TypedHir, needle: String) -> u32 {
+    let mut i: i64 = 0
+    while i < hir.funcs.len() {
+        let f = hir.funcs.index_get(i)
+        if !f.is_generic && contains(hir.pool.sym_text(f.name_sym), needle) {
+            return f.def_id
+        }
+        i += 1
+    }
+    return HIR_NONE
+}
+
+fn find_closure_exprs_in_block(hir: TypedHir, blk_id: u32, out: DomainVec[u32]) {
+    if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return }
+    let b = hir.blocks.index_get(hir_i64(blk_id))
+    let mut i: i64 = 0
+    while i < hir_i64(b.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(b.stmt_start) + i)
+        if sid != HIR_NONE && hir_i64(sid) < hir.stmts.len() {
+            let s = hir.stmts.index_get(hir_i64(sid))
+            if s.data0 != HIR_NONE && hir_i64(s.data0) < hir.exprs.len() {
+                if hir.exprs.index_get(hir_i64(s.data0)).kind == HIR_EXPR_CLOSURE {
+                    out.push(s.data0)
+                }
+            }
+            if s.data1 != HIR_NONE && hir_i64(s.data1) < hir.exprs.len() {
+                if hir.exprs.index_get(hir_i64(s.data1)).kind == HIR_EXPR_CLOSURE {
+                    out.push(s.data1)
+                }
+            }
+        }
+        i += 1
+    }
+    if b.tail_expr != HIR_NONE && hir_i64(b.tail_expr) < hir.exprs.len() {
+        if hir.exprs.index_get(hir_i64(b.tail_expr)).kind == HIR_EXPR_CLOSURE {
+            out.push(b.tail_expr)
+        }
+    }
+}
+
+// ── 1 & 2. Recursive Substitution: Field[Root[T], T] & ErrUnion[T] ────────────
+
+@test("R35-01: recursive substitution of Field[Root[T], T] and ErrUnion containing T")
+fn test_r35_subst_field_proj_and_errunion() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo.r35_subst\n" +
+        "struct Root[T] { val: T }\n" +
+        "struct ErrA { code: i64 }\n" +
+        "fn main() -> i64 { return 0 }\n"
+    let hir = lower_source_to_hir(src, "r35_subst.kova", 3501, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "r35_subst")
+
+    let root_did = hir.find_type_by_name("Root")
+    let erra_did = hir.find_type_by_name("ErrA")
+    assert_msg(root_did != HIR_NONE && erra_did != HIR_NONE, "expected Root and ErrA defs")
+    let root_base = hir.types.index_get(hir_i64(root_did)).type_id
+    let erra_tid = hir.types.index_get(hir_i64(erra_did)).type_id
+    let t_param = hir.pool.intern_type_param("T", 0)
+
+    // 1. Field[Root[T], T]
+    let root_t_args = DomainVec[u32].with_capacity(1)
+    root_t_args.push(t_param)
+    let root_t = hir.pool.intern_generic_inst(root_base, root_t_args)
+    root_t_args.destroy()
+
+    let fp_t = hir.pool.intern_field_proj(root_t, t_param)
+    assert_msg(hir_type_has_param(hir, fp_t), "Field[Root[T], T] must report hir_type_has_param == true")
+
+    let sub_i64 = DomainVec[u32].with_capacity(1)
+    sub_i64.push(HIR_TID_I64)
+    let fp_i64 = hir_subst_type_list(hir, fp_t, sub_i64)
+    sub_i64.destroy()
+
+    assert_msg(!hir_type_has_param(hir, fp_i64), "substituted Field[Root[i64], i64] must be concrete")
+    let fp_row = hir.pool.type_row(fp_i64)
+    assert_msg(fp_row.kind == HIR_TY_FIELD_PROJ, "substituted Field must keep HIR_TY_FIELD_PROJ kind")
+    assert_eq(hir_i64(fp_row.second), hir_i64(HIR_TID_I64))
+    let root_row = hir.pool.type_row(fp_row.first)
+    assert_msg(root_row.kind == HIR_TY_STRUCT && root_row.def_id == root_did && root_row.extra_len == 1,
+        "substituted Field root must be Root[i64]")
+    assert_eq(hir_i64(hir.pool.extra_at(root_row.extra_start)), hir_i64(HIR_TID_I64))
+
+    // 2. ErrUnion containing type parameter (ErrA | Root[T] | T)
+    let eu_members = DomainVec[u32].with_capacity(3)
+    eu_members.push(erra_tid)
+    eu_members.push(root_t)
+    eu_members.push(t_param)
+    let eu_t = hir.pool.intern_errunion(eu_members)
+    eu_members.destroy()
+    assert_msg(hir_type_has_param(hir, eu_t), "ErrUnion with T must report hir_type_has_param == true")
+
+    let sub_str = DomainVec[u32].with_capacity(1)
+    sub_str.push(HIR_TID_STRING)
+    let eu_str = hir_subst_type_list(hir, eu_t, sub_str)
+    sub_str.destroy()
+
+    assert_msg(!hir_type_has_param(hir, eu_str), "substituted ErrUnion must be concrete")
+    let eu_row = hir.pool.type_row(eu_str)
+    assert_msg(eu_row.kind == HIR_TY_ERRUNION, "substituted ErrUnion must keep HIR_TY_ERRUNION kind")
+    assert_eq(hir_i64(eu_row.extra_len), 3)
+    assert_eq(hir_i64(hir.pool.extra_at(eu_row.extra_start)), hir_i64(erra_tid))
+    let m1 = hir.pool.type_row(hir.pool.extra_at(eu_row.extra_start + 1))
+    assert_msg(m1.kind == HIR_TY_STRUCT && m1.def_id == root_did &&
+        hir.pool.extra_at(m1.extra_start) == HIR_TID_STRING, "ErrUnion member 1 must be Root[String]")
+    assert_eq(hir_i64(hir.pool.extra_at(eu_row.extra_start + 2)), hir_i64(HIR_TID_STRING))
+
+    // Also verify hir_subst_closure_type produces distinct closure identities without mutating original
+    let cl_params = DomainVec[u32].with_capacity(1)
+    cl_params.push(t_param)
+    let orig_cl_ty = hir.pool.intern_closure_type(900, HIR_FN_KIND_SHARED, cl_params, t_param, true, true)
+    cl_params.destroy()
+    assert_msg(hir_type_has_param(hir, orig_cl_ty), "template closure type must report hir_type_has_param == true")
+
+    let sub_a = DomainVec[u32].with_capacity(1)
+    sub_a.push(HIR_TID_I64)
+    let cl_ty_i64 = hir_subst_closure_type(hir, orig_cl_ty, 901, sub_a, true, true)
+    sub_a.destroy()
+
+    let sub_b = DomainVec[u32].with_capacity(1)
+    sub_b.push(HIR_TID_STRING)
+    let cl_ty_str = hir_subst_closure_type(hir, orig_cl_ty, 902, sub_b, true, true)
+    sub_b.destroy()
+
+    assert_msg(cl_ty_i64 != orig_cl_ty && cl_ty_str != orig_cl_ty && cl_ty_i64 != cl_ty_str,
+        "specialized closure types must have distinct TypeIds")
+    assert_msg(hir_type_has_param(hir, orig_cl_ty), "original template closure type must remain untouched")
+    assert_msg(!hir_type_has_param(hir, cl_ty_i64) && !hir_type_has_param(hir, cl_ty_str),
+        "specialized closure types must be concrete")
+    assert_eq(hir_i64(hir.pool.type_row(cl_ty_i64).second), 901)
+    assert_eq(hir_i64(hir.pool.type_row(cl_ty_i64).first), hir_i64(HIR_TID_I64))
+    assert_eq(hir_i64(hir.pool.type_row(cl_ty_str).second), 902)
+    assert_eq(hir_i64(hir.pool.type_row(cl_ty_str).first), hir_i64(HIR_TID_STRING))
+}
+
+// ── 3 & 4. Generic Closure Specialized for i64 and String + Metadata Consistency ──
+
+@test("R35-02: generic closure specialized for i64 and String preserves distinct identity and metadata")
+fn test_r35_closure_mono_identity_and_metadata() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo.r35_closure_mono\n" +
+        "fn run_id[T](seed: T, x: T) -> T {\n" +
+        "    let f = |v: T| -> T {\n" +
+        "        let _keep = seed\n" +
+        "        return v\n" +
+        "    }\n" +
+        "    return f(x)\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    let a = run_id[i64](1, 42)\n" +
+        "    let _b = run_id[String](\"k\", \"v\")\n" +
+        "    return a\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "r35_closure_mono.kova", 3502, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "r35_closure_mono")
+
+    let orig_fid = hir.find_func_by_name("run_id")
+    let spec_i64_fid = find_spec_func(hir, "run_id$m$i64")
+    let spec_str_fid = find_spec_func(hir, "run_id$m$String")
+    assert_msg(orig_fid != HIR_NONE, "expected original run_id template")
+    assert_msg(spec_i64_fid != HIR_NONE, "expected run_id$m$i64 specialization")
+    assert_msg(spec_str_fid != HIR_NONE, "expected run_id$m$String specialization")
+
+    let orig_body = hir.bodies.index_get(hir_i64(hir.funcs.index_get(hir_i64(orig_fid)).body_id))
+    let i64_body = hir.bodies.index_get(hir_i64(hir.funcs.index_get(hir_i64(spec_i64_fid)).body_id))
+    let str_body = hir.bodies.index_get(hir_i64(hir.funcs.index_get(hir_i64(spec_str_fid)).body_id))
+
+    let orig_cls = DomainVec[u32].with_capacity(2)
+    let i64_cls = DomainVec[u32].with_capacity(2)
+    let str_cls = DomainVec[u32].with_capacity(2)
+    defer orig_cls.destroy()
+    defer i64_cls.destroy()
+    defer str_cls.destroy()
+
+    find_closure_exprs_in_block(hir, orig_body.root_block, orig_cls)
+    find_closure_exprs_in_block(hir, i64_body.root_block, i64_cls)
+    find_closure_exprs_in_block(hir, str_body.root_block, str_cls)
+    assert_eq(orig_cls.len(), 1)
+    assert_eq(i64_cls.len(), 1)
+    assert_eq(str_cls.len(), 1)
+
+    let orig_ce = hir.exprs.index_get(hir_i64(orig_cls.index_get(0)))
+    let i64_ce = hir.exprs.index_get(hir_i64(i64_cls.index_get(0)))
+    let str_ce = hir.exprs.index_get(hir_i64(str_cls.index_get(0)))
+
+    let orig_ci = hir.closures.index_get(hir_i64(orig_ce.data0))
+    let i64_ci = hir.closures.index_get(hir_i64(i64_ce.data0))
+    let str_ci = hir.closures.index_get(hir_i64(str_ce.data0))
+
+    // Distinct closure identities and non-mutated template
+    assert_msg(orig_ci.closure_id != i64_ci.closure_id && orig_ci.closure_id != str_ci.closure_id &&
+        i64_ci.closure_id != str_ci.closure_id, "template, i64, and String closures must have distinct closure_ids")
+    assert_msg(orig_ci.closure_type_id != i64_ci.closure_type_id &&
+        orig_ci.closure_type_id != str_ci.closure_type_id &&
+        i64_ci.closure_type_id != str_ci.closure_type_id, "closure_type_ids must be distinct")
+    assert_msg(hir_type_has_param(hir, orig_ci.closure_type_id), "template closure_type_id must remain generic")
+
+    // Verify full metadata consistency for i64 specialization
+    assert_eq(hir_i64(i64_ce.data0), hir_i64(i64_ci.closure_id))
+    assert_msg(i64_ce.data1 != HIR_NONE && i64_ce.data1 != orig_ce.data1, "i64 closure body must be cloned")
+    assert_eq(hir_i64(i64_ce.data2), hir_i64(i64_ci.env_struct_type_id))
+    assert_eq(hir_i64(i64_ce.data3), hir_i64(i64_ci.lifted_fn_id))
+    assert_eq(hir_i64(i64_ce.type_id), hir_i64(i64_ci.closure_type_id))
+    assert_msg(i64_ce.data2 != orig_ce.data2 && i64_ce.data3 != orig_ce.data3,
+        "i64 closure must not reuse template env or lifted fn")
+    let i64_ctrow = hir.pool.type_row(i64_ci.closure_type_id)
+    assert_msg(i64_ctrow.kind == HIR_TY_CLOSURE, "i64 closure type must be HIR_TY_CLOSURE")
+    assert_eq(hir_i64(i64_ctrow.second), hir_i64(i64_ci.closure_id))
+    assert_eq(hir_i64(i64_ctrow.first), hir_i64(HIR_TID_I64))
+    assert_eq(hir_i64(hir.pool.extra_at(i64_ctrow.extra_start)), hir_i64(HIR_TID_I64))
+    assert_msg(!hir_type_has_param(hir, i64_ci.closure_type_id), "i64 closure type must be concrete")
+
+    // Verify full metadata consistency for String specialization
+    assert_eq(hir_i64(str_ce.data0), hir_i64(str_ci.closure_id))
+    assert_msg(str_ce.data1 != HIR_NONE && str_ce.data1 != orig_ce.data1, "String closure body must be cloned")
+    assert_eq(hir_i64(str_ce.data2), hir_i64(str_ci.env_struct_type_id))
+    assert_eq(hir_i64(str_ce.data3), hir_i64(str_ci.lifted_fn_id))
+    assert_eq(hir_i64(str_ce.type_id), hir_i64(str_ci.closure_type_id))
+    assert_msg(str_ce.data2 != i64_ce.data2 && str_ce.data3 != i64_ce.data3,
+        "String closure must not share i64 env or lifted fn")
+    let str_ctrow = hir.pool.type_row(str_ci.closure_type_id)
+    assert_msg(str_ctrow.kind == HIR_TY_CLOSURE, "String closure type must be HIR_TY_CLOSURE")
+    assert_eq(hir_i64(str_ctrow.second), hir_i64(str_ci.closure_id))
+    assert_eq(hir_i64(str_ctrow.first), hir_i64(HIR_TID_STRING))
+    assert_eq(hir_i64(hir.pool.extra_at(str_ctrow.extra_start)), hir_i64(HIR_TID_STRING))
+    assert_msg(!hir_type_has_param(hir, str_ci.closure_type_id), "String closure type must be concrete")
+
+    // Verify closure local's closure_id and type_id match specialized HirClosureInfo
+    let mut found_i64_loc = false
+    let mut li: i64 = 0
+    while li < hir_i64(i64_body.local_len) {
+        let loc = hir.locals.index_get(hir_i64(i64_body.local_start) + li)
+        if str_eq(hir.pool.sym_text(loc.name_sym), "f") {
+            assert_eq(hir_i64(loc.closure_id), hir_i64(i64_ci.closure_id))
+            assert_eq(hir_i64(loc.type_id), hir_i64(i64_ci.closure_type_id))
+            found_i64_loc = true
+        }
+        li += 1
+    }
+    assert_msg(found_i64_loc, "expected closure local f in run_id$m$i64")
+
+    let mut found_str_loc = false
+    li = 0
+    while li < hir_i64(str_body.local_len) {
+        let loc = hir.locals.index_get(hir_i64(str_body.local_start) + li)
+        if str_eq(hir.pool.sym_text(loc.name_sym), "f") {
+            assert_eq(hir_i64(loc.closure_id), hir_i64(str_ci.closure_id))
+            assert_eq(hir_i64(loc.type_id), hir_i64(str_ci.closure_type_id))
+            found_str_loc = true
+        }
+        li += 1
+    }
+    assert_msg(found_str_loc, "expected closure local f in run_id$m$String")
+}
+
+// ── 5. Closure Map Cache Hit Uses Specialized Env, Lifted Fn & Closure Type ──
+
+@test("R35-03: closure_map cache hit keeps specialized env_struct_type_id, lifted_fn_id, and closure_type_id")
+fn test_r35_closure_map_cache_hit() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Start with a generic template not yet specialized for bool; then duplicate its closure expr
+    // in the template block and run monomorphization for bool to exercise closure_map cache hit.
+    let src = "package demo.r35_cl_cache\n" +
+        "fn make_cl[T](x: T) -> T {\n" +
+        "    let f = |v: T| -> T { return v }\n" +
+        "    return f(x)\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    let _a = make_cl[i64](7)\n" +
+        "    return 0\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "r35_cl_cache.kova", 3503, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "r35_cl_cache")
+
+    let orig_fid = hir.find_func_by_name("make_cl")
+    assert_msg(orig_fid != HIR_NONE, "expected make_cl")
+    let orig_body = hir.bodies.index_get(hir_i64(hir.funcs.index_get(hir_i64(orig_fid)).body_id))
+    let orig_cls = DomainVec[u32].with_capacity(2)
+    defer orig_cls.destroy()
+    find_closure_exprs_in_block(hir, orig_body.root_block, orig_cls)
+    assert_eq(orig_cls.len(), 1)
+    let orig_ce_id = orig_cls.index_get(0)
+    let orig_ce = hir.exprs.index_get(hir_i64(orig_ce_id))
+
+    // Append a second statement referencing the exact same HIR_EXPR_CLOSURE in the template root block
+    let dup_stmt = hir.alloc_stmt(HIR_STMT_EXPR, 0, orig_ce.type_id, orig_ce.span, orig_ce_id, 0, 0, 0)
+    let rb = hir.blocks.index_get(hir_i64(orig_body.root_block))
+    let new_stmts = DomainVec[u32].with_capacity(hir_i64(rb.stmt_len) + 1)
+    let mut si: i64 = 0
+    while si < hir_i64(rb.stmt_len) {
+        new_stmts.push(hir.extra_u32.index_get(hir_i64(rb.stmt_start) + si))
+        si += 1
+    }
+    new_stmts.push(dup_stmt)
+    let new_start = hir.push_extra_vec(new_stmts)
+    new_stmts.destroy()
+    let mut rb_upd = rb
+    rb_upd.stmt_start = new_start
+    rb_upd.stmt_len = rb.stmt_len + 1
+    let mut blocks_ref = hir.blocks
+    blocks_ref.index_set(hir_i64(orig_body.root_block), rb_upd)
+
+    // Add a concrete mono_site for make_cl[bool] and run monomorphizer
+    let dummy_call = hir.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_NONE, HIR_TID_BOOL, orig_ce.span, orig_fid, 0, 0, 0)
+    let t_bool = DomainVec[u32].with_capacity(1)
+    t_bool.push(HIR_TID_BOOL)
+    let t_start = hir.push_extra_vec(t_bool)
+    t_bool.destroy()
+    hir.mono_sites.push(stage1.kova_hir_model.HirMonoCallSite {
+        expr_id: dummy_call,
+        generic_fn_id: orig_fid,
+        targ_start: t_start,
+        targ_len: 1,
+        eff_susp_mask: 0,
+        caller_fn_id: HIR_NONE,
+    })
+    let empty_up = DomainVec[TypedHir].with_capacity(0)
+    defer empty_up.destroy()
+    let _ = hir_run_monomorphize_with_templates(hir, empty_up)
+
+    let spec_bool_fid = find_spec_func(hir, "make_cl$m$bool")
+    assert_msg(spec_bool_fid != HIR_NONE, "expected make_cl$m$bool specialization")
+    let bool_body = hir.bodies.index_get(hir_i64(hir.funcs.index_get(hir_i64(spec_bool_fid)).body_id))
+    let cloned_cls = DomainVec[u32].with_capacity(4)
+    defer cloned_cls.destroy()
+    find_closure_exprs_in_block(hir, bool_body.root_block, cloned_cls)
+    assert_eq(cloned_cls.len(), 2)
+
+    let c0 = hir.exprs.index_get(hir_i64(cloned_cls.index_get(0)))
+    let c1 = hir.exprs.index_get(hir_i64(cloned_cls.index_get(1)))
+    let ci = hir.closures.index_get(hir_i64(c0.data0))
+
+    assert_msg(c0.data0 != orig_ce.data0, "specialized closure must get a fresh closure_id")
+    assert_eq(hir_i64(c1.data0), hir_i64(c0.data0))
+    assert_eq(hir_i64(c1.data2), hir_i64(ci.env_struct_type_id))
+    assert_eq(hir_i64(c1.data3), hir_i64(ci.lifted_fn_id))
+    assert_eq(hir_i64(c1.type_id), hir_i64(ci.closure_type_id))
+    assert_msg(c1.data2 != orig_ce.data2 && c1.data3 != orig_ce.data3 && c1.type_id != orig_ce.type_id,
+        "cache-hit closure expr must use specialized env, lifted fn, and closure_type_id")
+}
+
+// ── 6. Unrelated Nominal Types Must Not Pollute Generic Inference ─────────────
+
+@test("R35-04: unrelated nominal struct/enum types do not pollute generic unification or duplicate errors")
+fn test_r35_nominal_unification_guard() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo.r35_nom\n" +
+        "struct BoxA[T] { v: T }\n" +
+        "struct BoxB[T] { v: T }\n" +
+        "enum EnA[T] { V(T) }\n" +
+        "enum EnB[T] { V(T) }\n" +
+        "fn take_a[T](b: BoxA[T]) -> i64 { return 0 }\n" +
+        "fn main() -> i64 {\n" +
+        "    let b = BoxB[i64] { v: 1 }\n" +
+        "    return take_a(b)\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "r35_nom.kova", 3504, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+
+    // Should emit exactly 1 argument type mismatch E0202, and NOT a duplicate "cannot infer" error
+    assert_eq(hir.diags.error_count(), 1)
+    assert_msg(hir.diags.has_code("E0202"), "expected E0202 argument mismatch")
+    assert_msg(!contains(hir.diags.first_msg_for_code("E0202"), "cannot infer"),
+        "must not emit duplicate cannot-infer error after argument type mismatch")
+    assert_msg(find_spec_func(hir, "take_a$m$i64") == HIR_NONE,
+        "unrelated BoxB[i64] must not produce a polluted take_a$m$i64 specialization")
+
+    // Unit-level unification checks for struct, enum, and tuple
+    let box_a_base = hir.types.index_get(hir_i64(hir.find_type_by_name("BoxA"))).type_id
+    let box_b_base = hir.types.index_get(hir_i64(hir.find_type_by_name("BoxB"))).type_id
+    let en_a_base = hir.types.index_get(hir_i64(hir.find_type_by_name("EnA"))).type_id
+    let en_b_base = hir.types.index_get(hir_i64(hir.find_type_by_name("EnB"))).type_id
+    let t0 = hir.pool.intern_type_param("T", 0)
+
+    let a_t = DomainVec[u32].with_capacity(1); a_t.push(t0)
+    let a_i = DomainVec[u32].with_capacity(1); a_i.push(HIR_TID_I64)
+    let pat_struct = hir.pool.intern_generic_inst(box_a_base, a_t)
+    let arg_other_struct = hir.pool.intern_generic_inst(box_b_base, a_i)
+    let arg_same_struct = hir.pool.intern_generic_inst(box_a_base, a_i)
+    let pat_enum = hir.pool.intern_generic_inst(en_a_base, a_t)
+    let arg_other_enum = hir.pool.intern_generic_inst(en_b_base, a_i)
+    a_t.destroy(); a_i.destroy()
+
+    let inf1 = DomainVec[u32].with_capacity(1); inf1.push(HIR_NONE)
+    hir_unify_generic_param(hir, pat_struct, arg_other_struct, inf1)
+    assert_eq(hir_i64(inf1.index_get(0)), hir_i64(HIR_NONE))
+    hir_unify_generic_param(hir, pat_enum, arg_other_enum, inf1)
+    assert_eq(hir_i64(inf1.index_get(0)), hir_i64(HIR_NONE))
+    hir_unify_generic_param(hir, pat_struct, arg_same_struct, inf1)
+    assert_eq(hir_i64(inf1.index_get(0)), hir_i64(HIR_TID_I64))
+    inf1.destroy()
+
+    // Tuple structural unification
+    let tp_pat = DomainVec[u32].with_capacity(2); tp_pat.push(t0); tp_pat.push(HIR_TID_I64)
+    let tp_arg = DomainVec[u32].with_capacity(2); tp_arg.push(HIR_TID_STRING); tp_arg.push(HIR_TID_I64)
+    let tup_pat = hir.pool.intern_tuple(tp_pat)
+    let tup_arg = hir.pool.intern_tuple(tp_arg)
+    tp_pat.destroy(); tp_arg.destroy()
+
+    let inf2 = DomainVec[u32].with_capacity(1); inf2.push(HIR_NONE)
+    hir_unify_generic_param(hir, tup_pat, tup_arg, inf2)
+    assert_eq(hir_i64(inf2.index_get(0)), hir_i64(HIR_TID_STRING))
+    inf2.destroy()
+}
+
+// ── 7 & 8. Array Local, Array Literal, Mutable Slice -> []T + Valid mono_sites ──
+
+@test("R35-05: array local, array literal, and mutable slice infer []T and produce concrete mono_sites")
+fn test_r35_slice_inference_and_mono_sites() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo.r35_slice_infer\n" +
+        "fn count_elems[T](xs: []T) -> i64 {\n" +
+        "    return xs.len()\n" +
+        "}\n" +
+        "fn count_from_mut(ms: []mut String) -> i64 {\n" +
+        "    return count_elems(ms)\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    let arr: [i64; 3] = [1, 2, 3]\n" +
+        "    let a = count_elems(arr)\n" +
+        "    let b = count_elems([10, 20, 30, 40])\n" +
+        "    let c = count_elems([true, false])\n" +
+        "    return a + b + c\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "r35_slice_infer.kova", 3505, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "r35_slice_infer")
+
+    let gen_fid = hir.find_func_by_name("count_elems")
+    assert_msg(gen_fid != HIR_NONE, "expected count_elems")
+
+    // Verify mono_sites recorded concrete type arguments for i64, bool, and String
+    let mut saw_site_i64 = false
+    let mut saw_site_bool = false
+    let mut saw_site_str = false
+    let mut si: i64 = 0
+    while si < hir.mono_sites.len() {
+        let s = hir.mono_sites.index_get(si)
+        if s.generic_fn_id == gen_fid && s.targ_len == 1 {
+            let tid = hir.extra_u32.index_get(hir_i64(s.targ_start))
+            if tid == HIR_TID_I64 { saw_site_i64 = true }
+            if tid == HIR_TID_BOOL { saw_site_bool = true }
+            if tid == HIR_TID_STRING { saw_site_str = true }
+        }
+        si += 1
+    }
+    assert_msg(saw_site_i64, "expected concrete mono_site for count_elems[i64]")
+    assert_msg(saw_site_bool, "expected concrete mono_site for count_elems[bool]")
+    assert_msg(saw_site_str, "expected concrete mono_site for count_elems[String]")
+
+    // Verify actual concrete specializations exist with bodies
+    let spec_i64 = find_spec_func(hir, "count_elems$m$i64")
+    let spec_bool = find_spec_func(hir, "count_elems$m$bool")
+    let spec_str = find_spec_func(hir, "count_elems$m$String")
+    assert_msg(spec_i64 != HIR_NONE && hir.funcs.index_get(hir_i64(spec_i64)).body_id != HIR_NONE,
+        "expected specialized count_elems$m$i64 with body")
+    assert_msg(spec_bool != HIR_NONE && hir.funcs.index_get(hir_i64(spec_bool)).body_id != HIR_NONE,
+        "expected specialized count_elems$m$bool with body")
+    assert_msg(spec_str != HIR_NONE && hir.funcs.index_get(hir_i64(spec_str)).body_id != HIR_NONE,
+        "expected specialized count_elems$m$String with body")
+}
+
+// ── 8b & 9. Unresolved Concrete Calls Diagnose; Generic Callers Defer Cleanly ──
+
+@test("R35-06: unresolved concrete generic direct and method calls emit diagnostic without false positives in generic callers")
+fn test_r35_unresolved_concrete_vs_generic_caller() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // 1. Concrete caller with uninferable direct call, empty slice literal call, and generic method call
+    let bad_src = "package demo.r35_unresolved\n" +
+        "struct Helper { id: i64 }\n" +
+        "impl Helper {\n" +
+        "    fn tag[T](self) -> i64 { return self.id }\n" +
+        "}\n" +
+        "fn phantom[T]() -> i64 { return 0 }\n" +
+        "fn count_elems[T](xs: []T) -> i64 { return xs.len() }\n" +
+        "fn main() -> i64 {\n" +
+        "    let h = Helper { id: 1 }\n" +
+        "    let a = phantom()\n" +
+        "    let b = h.tag()\n" +
+        "    let c = count_elems([])\n" +
+        "    return a + b + c\n" +
+        "}\n"
+    let bad_hir = lower_source_to_hir(bad_src, "r35_unresolved.kova", 3506, empty_exp, HirTargetLayout.host_default())
+    defer bad_hir.destroy()
+
+    assert_eq(bad_hir.diags.count_code("E0202"), 3)
+    let mut i: i64 = 0
+    while i < bad_hir.diags.items.len() {
+        let d = bad_hir.diags.items.index_get(i)
+        assert_msg(contains(d.msg, "cannot infer type arguments"),
+            "expected cannot-infer diagnostic, got: " + d.msg)
+        i += 1
+    }
+
+    // 2. Generic caller deferring unification/specialization must NOT emit false-positive errors
+    let ok_src = "package demo.r35_generic_caller\n" +
+        "fn count_elems[T](xs: []T) -> i64 { return xs.len() }\n" +
+        "fn phantom[T]() -> i64 { return 0 }\n" +
+        "fn relay_slice[U](xs: []U) -> i64 { return count_elems(xs) }\n" +
+        "fn relay_lit[U](x: U) -> i64 { return count_elems([x]) }\n" +
+        "fn deferred_template[U]() -> i64 { return phantom() }\n" +
+        "fn main() -> i64 {\n" +
+        "    let a = relay_slice([1, 2, 3])\n" +
+        "    let b = relay_lit(99)\n" +
+        "    return a + b\n" +
+        "}\n"
+    let ok_hir = lower_source_to_hir(ok_src, "r35_generic_caller.kova", 3507, empty_exp, HirTargetLayout.host_default())
+    defer ok_hir.destroy()
+    assert_no_hir_errors(ok_hir, "r35_generic_caller")
+
+    assert_msg(find_spec_func(ok_hir, "relay_slice$m$i64") != HIR_NONE, "expected relay_slice$m$i64")
+    assert_msg(find_spec_func(ok_hir, "relay_lit$m$i64") != HIR_NONE, "expected relay_lit$m$i64")
+    assert_msg(find_spec_func(ok_hir, "count_elems$m$i64") != HIR_NONE, "expected transitive count_elems$m$i64")
+}
