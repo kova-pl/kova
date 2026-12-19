@@ -67,7 +67,7 @@ class KovaObsSymEmit(unittest.TestCase):
             self.assertEqual(data[16:48], uuid + bytes(16))
             self.assertEqual(data[68:80], bytes(12))
             self.assertNotIn(os.fsencode(root), data)
-            self.assertNotIn(b"/Users/", data)
+            self.assertNotIn(os.fsencode(Path.home().parent) + b"/", data)
             self.assertFalse(exe.with_suffix(".dSYM").exists())
             entries = json.loads(index.read_text())
             self.assertEqual(entries[0]["build_id_hex"], uuid.hex())
