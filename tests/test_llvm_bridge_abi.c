@@ -1829,6 +1829,183 @@ static void test_pir_malformed_rejection(void)
     free(valid);
 }
 
+typedef struct {
+    cbpir_builder b;
+    uint32_t pkg_sym;
+    uint32_t t_i64;
+    uint32_t t_str;
+    uint32_t t_bytes;
+    uint32_t t_ptr_u8;
+    uint32_t t_ptr_mut_u8;
+    uint32_t cstr_off;
+    uint32_t tail_off;
+} pir_const_fixture;
+
+static void pir_init_const_fixture(pir_const_fixture *f, int empty_strtab)
+{
+    memset(f, 0, sizeof(*f));
+    cb_init(&f->b);
+    if (empty_strtab) {
+        f->pkg_sym = TB_NONE;
+        f->t_i64 = cb_type(&f->b, 6 /*I64*/, 0, 0, 8, TB_NONE, TB_NONE, TB_NONE, 0, 0);
+        uint32_t t_u8 = cb_type(&f->b, 8 /*U8*/, 0, 0, 1, TB_NONE, TB_NONE, TB_NONE, 0, 0);
+        f->t_str = cb_type(&f->b, 18 /*STRING*/, 0, 0, 8, TB_NONE, TB_NONE, TB_NONE, 0, 0);
+        f->t_bytes = cb_type(&f->b, 19 /*BYTES*/, 0, 0, 8, TB_NONE, TB_NONE, TB_NONE, 0, 0);
+        f->t_ptr_u8 = cb_type(&f->b, 31 /*PTR*/, 0, 0, 8, TB_NONE, t_u8, TB_NONE, 0, 0);
+        f->t_ptr_mut_u8 = cb_type(&f->b, 32 /*PTR_MUT*/, 0, 0, 8, TB_NONE, t_u8, TB_NONE, 0, 0);
+        f->b.func_count = 1;
+        f->b.funcs[0].name_sym = TB_NONE;
+        f->b.funcs[0].link_sym = TB_NONE;
+        f->b.funcs[0].export_sym = TB_NONE;
+        f->b.funcs[0].ret_type = f->t_i64;
+        f->b.funcs[0].decl_span = TB_NONE;
+        f->b.funcs[0].tls_dtor_fn = TB_NONE;
+        f->b.funcs[0].pod_index = 0;
+        CHECK(f->b.strtab_len == 0);
+    } else {
+        f->pkg_sym = cb_sym(&f->b, "const_bounds");
+        f->t_i64 = cb_type(&f->b, 6 /*I64*/, 0, 0, 8, cb_sym(&f->b, "i64"), TB_NONE, TB_NONE, 0, 0);
+        uint32_t t_u8 = cb_type(&f->b, 8 /*U8*/, 0, 0, 1, cb_sym(&f->b, "u8"), TB_NONE, TB_NONE, 0, 0);
+        f->t_str = cb_type(&f->b, 18 /*STRING*/, 0, 0, 8, cb_sym(&f->b, "String"), TB_NONE, TB_NONE, 0, 0);
+        f->t_bytes = cb_type(&f->b, 19 /*BYTES*/, 0, 0, 8, cb_sym(&f->b, "Bytes"), TB_NONE, TB_NONE, 0, 0);
+        f->t_ptr_u8 = cb_type(&f->b, 31 /*PTR*/, 0, 0, 8, cb_sym(&f->b, "ptr_u8"), t_u8, TB_NONE, 0, 0);
+        f->t_ptr_mut_u8 = cb_type(&f->b, 32 /*PTR_MUT*/, 0, 0, 8, cb_sym(&f->b, "ptr_mut_u8"), t_u8, TB_NONE, 0, 0);
+        uint32_t fn = cb_func(&f->b, "const_fn", "keel_fn_const_fn", f->t_i64, 0, 0, 0, TB_NONE);
+        CHECK(fn == 0);
+        f->b.funcs[0].pod_index = 0;
+
+        f->cstr_off = f->b.strtab_len;
+        CHECK(f->cstr_off + 9 < sizeof(f->b.strtab));
+        memcpy(f->b.strtab + f->b.strtab_len, "cstr\0", 5);
+        f->b.strtab_len += 5;
+
+        /* Raw tail bytes reaching exact end of strtab with NO trailing NUL. */
+        f->tail_off = f->b.strtab_len;
+        memcpy(f->b.strtab + f->b.strtab_len, "tail", 4);
+        f->b.strtab_len += 4;
+    }
+
+    uint32_t cid = cb_const_int(&f->b, 0, f->t_i64);
+    CHECK(cid == 0);
+    cb_inst(&f->b, 3 /*CONST*/, 0, 0, f->t_i64, cid, 0, 0, TB_NONE);
+    cb_inst(&f->b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 0, 0, 0, TB_NONE);
+    uint32_t b0s = cb_extra(&f->b, 0);
+    cb_extra(&f->b, 1);
+    cb_block(&f->b, b0s, 2, 1);
+    f->b.pods[f->b.pod_count++] = (test_cbpir_pod){
+        0, 0, 1, 0, 2, 0, 0, 0, 0, TB_NONE, 0, 0
+    };
+}
+
+static void pir_check_const_case(const pir_const_fixture *f, uint32_t tid,
+                                 uint64_t bits_or_off, uint32_t len_or_hi,
+                                 keel_llvm_bridge_status expected_status,
+                                 const char *directory, const char *tag,
+                                 const char *must_contain_ir,
+                                 const char *must_contain_err)
+{
+    cbpir_builder b = f->b;
+    b.funcs[0].ret_type = tid;
+    b.consts[0].bits_or_off = bits_or_off;
+    b.consts[0].len_or_hi = len_or_hi;
+    b.consts[0].type_id = tid;
+    b.insts[0].type_id = tid;
+
+    size_t sz = 0;
+    uint8_t *blob = cb_serialize(&b, 0, f->pkg_sym, TB_NONE, &sz);
+    keel_llvm_bridge_cgu_options cgu_opts = native_options();
+    keel_llvm_bridge_pir_options pir_opts = {
+        0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "const_bounds.pir"
+    };
+    keel_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error),
+           expected_status);
+    if (expected_status == KEEL_LLVM_BRIDGE_OK && must_contain_ir != NULL) {
+        char ir_path[4096], ir_name[128];
+        snprintf(ir_name, sizeof(ir_name), "pir_const_%s.ll", tag);
+        make_path(ir_path, sizeof(ir_path), directory, ir_name);
+        STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
+        CHECK(file_contains(ir_path, must_contain_ir, strlen(must_contain_ir)));
+        CHECK(remove(ir_path) == 0);
+    } else if (expected_status != KEEL_LLVM_BRIDGE_OK && must_contain_err != NULL) {
+        CHECK(strstr(error.message, must_contain_err) != NULL);
+    }
+    keel_llvm_bridge_cgu_destroy(cgu);
+    free(blob);
+}
+
+static void test_pir_const_strtab_bounds(const char *directory)
+{
+    pir_const_fixture norm;
+    pir_const_fixture empty;
+    pir_init_const_fixture(&norm, 0);
+    pir_init_const_fixture(&empty, 1);
+
+    const uint32_t slen = norm.b.strtab_len;
+
+    /* Valid empty strtab + empty text/bytes constants */
+    pir_check_const_case(&empty, empty.t_str, 0, 0, KEEL_LLVM_BRIDGE_OK,
+                         directory, "empty_str", NULL, NULL);
+    pir_check_const_case(&empty, empty.t_bytes, 0, 0, KEEL_LLVM_BRIDGE_OK,
+                         directory, "empty_bytes", NULL, NULL);
+
+    /* Valid empty string at exact end of non-empty strtab */
+    pir_check_const_case(&norm, norm.t_str, slen, 0, KEEL_LLVM_BRIDGE_OK,
+                         directory, "end_empty", NULL, NULL);
+
+    /* Valid ordinary text and bytes reaching exact end of strtab (no trailing NUL) */
+    pir_check_const_case(&norm, norm.t_str, norm.tail_off, 4, KEEL_LLVM_BRIDGE_OK,
+                         directory, "tail_str", "c\"tail\\00\"", NULL);
+    pir_check_const_case(&norm, norm.t_bytes, norm.tail_off, 4, KEEL_LLVM_BRIDGE_OK,
+                         directory, "tail_bytes", "c\"tail\\00\"", NULL);
+
+    /* Valid NUL-terminated u8 / mut u8 pointer string constants */
+    pir_check_const_case(&norm, norm.t_ptr_u8, norm.cstr_off, 4, KEEL_LLVM_BRIDGE_OK,
+                         directory, "cstr_u8", "c\"cstr\\00\"", NULL);
+    pir_check_const_case(&norm, norm.t_ptr_mut_u8, norm.cstr_off, 4, KEEL_LLVM_BRIDGE_OK,
+                         directory, "cstr_mut_u8", "c\"cstr\\00\"", NULL);
+
+    /* Valid integer, null pointer, and numeric pointer constants */
+    pir_check_const_case(&norm, norm.t_i64, 42, 0, KEEL_LLVM_BRIDGE_OK,
+                         directory, "int42", "ret i64 42", NULL);
+    pir_check_const_case(&norm, norm.t_ptr_u8, 0, 0, KEEL_LLVM_BRIDGE_OK,
+                         directory, "null_ptr", "ret ptr null", NULL);
+    pir_check_const_case(&norm, norm.t_ptr_u8, 0x1000u, 0, KEEL_LLVM_BRIDGE_OK,
+                         directory, "num_ptr", "inttoptr", NULL);
+
+    /* Reject text/bytes out-of-bounds offset, wraparound offset, and out-of-bounds length */
+    pir_check_const_case(&norm, norm.t_str, UINT64_MAX - 1u, 4, KEEL_LLVM_BRIDGE_INVALID_IR,
+                         directory, NULL, NULL, "strtab");
+    pir_check_const_case(&norm, norm.t_str, (uint64_t)slen + 1u, 0, KEEL_LLVM_BRIDGE_INVALID_IR,
+                         directory, NULL, NULL, "strtab");
+    pir_check_const_case(&norm, norm.t_str, (uint64_t)(slen - 2u), 3, KEEL_LLVM_BRIDGE_INVALID_IR,
+                         directory, NULL, NULL, "strtab");
+    pir_check_const_case(&norm, norm.t_str, 1, UINT32_MAX, KEEL_LLVM_BRIDGE_INVALID_IR,
+                         directory, NULL, NULL, "strtab");
+    pir_check_const_case(&norm, norm.t_bytes, UINT64_MAX - 1u, 4, KEEL_LLVM_BRIDGE_INVALID_IR,
+                         directory, NULL, NULL, "strtab");
+    pir_check_const_case(&norm, norm.t_bytes, slen, 1, KEEL_LLVM_BRIDGE_INVALID_IR,
+                         directory, NULL, NULL, "strtab");
+
+    /* Reject empty strtab with non-empty or non-zero offset constants */
+    pir_check_const_case(&empty, empty.t_str, 0, 1, KEEL_LLVM_BRIDGE_INVALID_IR,
+                         directory, NULL, NULL, "strtab");
+    pir_check_const_case(&empty, empty.t_bytes, 1, 0, KEEL_LLVM_BRIDGE_INVALID_IR,
+                         directory, NULL, NULL, "strtab");
+    pir_check_const_case(&empty, empty.t_ptr_u8, 0, 1, KEEL_LLVM_BRIDGE_INVALID_IR,
+                         directory, NULL, NULL, "strtab");
+
+    /* Reject u8 / mut u8 pointer strings with wraparound, OOB, missing NUL room, or non-NUL */
+    pir_check_const_case(&norm, norm.t_ptr_u8, UINT64_MAX - 1u, 4, KEEL_LLVM_BRIDGE_INVALID_IR,
+                         directory, NULL, NULL, "strtab");
+    pir_check_const_case(&norm, norm.t_ptr_u8, norm.tail_off, 4, KEEL_LLVM_BRIDGE_INVALID_IR,
+                         directory, NULL, NULL, "strtab");
+    pir_check_const_case(&norm, norm.t_ptr_u8, norm.tail_off, 2, KEEL_LLVM_BRIDGE_INVALID_IR,
+                         directory, NULL, NULL, "strtab");
+    pir_check_const_case(&norm, norm.t_ptr_mut_u8, norm.cstr_off, UINT32_MAX, KEEL_LLVM_BRIDGE_INVALID_IR,
+                         directory, NULL, NULL, "strtab");
+}
+
 /* Test 7: LLVM optimization attributes (noalias/noundef/willreturn/nounwind/readonly) + ASan/TSan */
 static void test_pir_opt_attributes(const char *directory)
 {
@@ -2021,6 +2198,7 @@ int main(int argc, char **argv)
     test_pir_sharding_and_threads(directory);
     test_pir_dwarf_and_stackless(directory);
     test_pir_malformed_rejection();
+    test_pir_const_strtab_bounds(directory);
     test_pir_opt_attributes(directory);
     return 0;
 }
