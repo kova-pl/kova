@@ -588,13 +588,45 @@ pub fn emit_intop_expr(cur: CbpirCursor, mut fctx: FnLowerCtx,
         fctx.ra.emit_sub_fold(fctx.code, dst, rn, b.op, is64)
     } else if kind == CBPIR_INTOP_WRAPPING_MUL || kind == CBPIR_INTOP_OVERFLOWING_MUL {
         fctx.ra.emit_mul_fold(fctx.code, dst, rn, b.op, is64)
-    } else if kind == CBPIR_INTOP_ROTR {
-        let rm = fctx.ra.materialize_gp(fctx.code, b.op, X17)
-        fctx.code.rorv_reg(dst, rn, rm, is64)
-    } else if kind == CBPIR_INTOP_ROTL {
-        let rm = fctx.ra.materialize_gp(fctx.code, b.op, X17)
-        fctx.code.neg_reg(X17, rm, is64)
-        fctx.code.rorv_reg(dst, rn, X17, is64)
+    } else if kind == CBPIR_INTOP_ROTR || kind == CBPIR_INTOP_ROTL {
+        let is_rotl = kind == CBPIR_INTOP_ROTL
+        if al.size == 1 {
+            // Replicate the zero-extended byte across all 4 lanes of a 32-bit word
+            // so 32-bit RORV rotates modulo 8 for any count.
+            fctx.code.uxtb(X8, rn)
+            fctx.code.lsl_imm(X17, X8, 8, false)
+            fctx.code.orr_reg(X8, X8, X17, false)
+            fctx.code.lsl_imm(X17, X8, 16, false)
+            fctx.code.orr_reg(X8, X8, X17, false)
+            let rm = fctx.ra.materialize_gp(fctx.code, b.op, X17)
+            if is_rotl {
+                fctx.code.neg_reg(X17, rm, false)
+                fctx.code.rorv_reg(dst, X8, X17, false)
+            } else {
+                fctx.code.rorv_reg(dst, X8, rm, false)
+            }
+        } else if al.size == 2 {
+            // Replicate the zero-extended halfword into both halves of a 32-bit word
+            // so 32-bit RORV rotates modulo 16 for any count.
+            fctx.code.uxth(X8, rn)
+            fctx.code.lsl_imm(X17, X8, 16, false)
+            fctx.code.orr_reg(X8, X8, X17, false)
+            let rm = fctx.ra.materialize_gp(fctx.code, b.op, X17)
+            if is_rotl {
+                fctx.code.neg_reg(X17, rm, false)
+                fctx.code.rorv_reg(dst, X8, X17, false)
+            } else {
+                fctx.code.rorv_reg(dst, X8, rm, false)
+            }
+        } else {
+            let rm = fctx.ra.materialize_gp(fctx.code, b.op, X17)
+            if is_rotl {
+                fctx.code.neg_reg(X17, rm, is64)
+                fctx.code.rorv_reg(dst, rn, X17, is64)
+            } else {
+                fctx.code.rorv_reg(dst, rn, rm, is64)
+            }
+        }
     } else {
         fctx.ra.free_gp(dst)
         return Err(DirectError.Fallback("intop kind=" + fmt_u64(builtin.to[u64](kind))))
