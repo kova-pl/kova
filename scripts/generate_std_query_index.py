@@ -761,11 +761,14 @@ def publish(path, data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--doc-examples", type=Path, required=True)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--doc-examples", type=Path)
     parser.add_argument("--update-fingerprints", action="store_true",
                         help="refresh the checked-in compiler constants after changing the SDK surface")
     args = parser.parse_args()
+    fingerprints_only = args.update_fingerprints and args.out is None and args.doc_examples is None
+    if not fingerprints_only and (args.out is None or args.doc_examples is None):
+        parser.error("--out and --doc-examples are required together for index generation")
     version = VERSION.search((args.root / "compiler/kova_s1.kova").read_text(encoding="utf-8"))
     if not version:
         raise ValueError("Cannot bind the query index to the Stage-1 compiler version")
@@ -787,6 +790,8 @@ def main():
     )
     if args.update_fingerprints:
         publish(constants, expected.encode())
+        if fingerprints_only:
+            return
     elif constants.read_text(encoding="utf-8") != expected:
         parser.error("stale compiler/query_fingerprints.kova, rerun this command with --update-fingerprints")
     publish(args.out.with_name("std_query_recipes.index"), recipes)
