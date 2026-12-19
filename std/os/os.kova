@@ -2,12 +2,10 @@
 
 package std.os
 
-import std.time.{Deadline}
 import std.collections.{Vec}
-import std.encoding
-import std.internal.opaque.{OpaqueHandle}
-import std.process.{current_args, current_dir, current_pid, env_get}
-import std.text.{contains}
+import std.internal.rt
+import env
+import signal
 
 pub enum OsErr {
     NulByte,
@@ -24,8 +22,77 @@ extern "C" fn keel_rt_host_os() -> String
 extern "C" fn keel_rt_host_arch() -> String
 extern "C" fn keel_rt_host_cpu_count() -> i64
 
-pub fn args() -> Vec[String] { return current_args() }
-pub fn pid() -> i64 { return current_pid() }
+fn os_env_get(key: String) -> Option[String] {
+    if key == "" {
+        return None
+    }
+    let pointer = unsafe { getenv(key) }
+    if pointer == 0 {
+        return None
+    }
+    let mut length = 0
+    while unsafe { ptr_load[u8](pointer, length) } != 0 {
+        length += 1
+    }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut index = 0
+    while index < length {
+        unsafe { keel_buf_push_byte(buffer, builtin.to[i64](ptr_load[u8](pointer, index))) }
+        index += 1
+    }
+    return Some(unsafe { keel_buf_as_str(buffer) } + "")
+}
+
+fn os_is_valid_utf8(bytes: []u8) -> bool {
+    let n = bytes.len()
+    let mut i = 0
+    while i < n {
+        let b0 = builtin.to[i64](bytes[i])
+        if b0 < 0x80 {
+            i += 1
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            if i + 1 >= n { return false }
+            let b1 = builtin.to[i64](bytes[i + 1])
+            if (b1 & 0xC0) != 0x80 { return false }
+            i += 2
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            if i + 2 >= n { return false }
+            let b1 = builtin.to[i64](bytes[i + 1])
+            let b2 = builtin.to[i64](bytes[i + 2])
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return false }
+            if b0 == 0xE0 && b1 < 0xA0 { return false }
+            if b0 == 0xED && b1 >= 0xA0 { return false }
+            i += 3
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            if i + 3 >= n { return false }
+            let b1 = builtin.to[i64](bytes[i + 1])
+            let b2 = builtin.to[i64](bytes[i + 2])
+            let b3 = builtin.to[i64](bytes[i + 3])
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return false }
+            if b0 == 0xF0 && b1 < 0x90 { return false }
+            if b0 == 0xF4 && b1 >= 0x90 { return false }
+            i += 4
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn args() -> Vec[String] {
+    let mut values = Vec[String].new()
+    let count = unsafe { keel_argc() }
+    let mut index = 0
+    while index < count {
+        let value = unsafe { keel_argv(index) }
+        values.push(value + "")
+        index += 1
+    }
+    return values
+}
+
+pub fn pid() -> i64 { return unsafe { keel_os_pid() } }
 
 /// Return the host operating system name ("macos", "linux", or "windows").
 pub fn host_os() -> String { return unsafe { keel_rt_host_os() } }
@@ -42,7 +109,7 @@ pub fn cpu_count() -> i64 {
 @cfg(target_os: "windows")
 fn host_home_dir() -> Option[String] {
     for key in ["USERPROFILE", "HOME"] {
-        if let Some(path) = env_get(key) {
+        if let Some(path) = os_env_get(key) {
             if path != "" { return Some(path) }
         }
     }
@@ -56,7 +123,7 @@ fn host_home_dir() -> Option[String] { return unix_home_dir() }
 fn host_home_dir() -> Option[String] { return unix_home_dir() }
 
 fn unix_home_dir() -> Option[String] {
-    if let Some(path) = env_get("HOME") {
+    if let Some(path) = os_env_get("HOME") {
         if path != "" { return Some(path) }
     }
     return None
@@ -66,13 +133,16 @@ fn unix_home_dir() -> Option[String] {
 pub fn home_dir() -> Option[String] { return host_home_dir() }
 
 pub fn cwd() -> Result[String, OsErr] {
-    return Ok(current_dir() catch { return Err(OsErr.System) })
+    let directory = unsafe { keel_os_cwd() }
+    if directory == "" { return Err(OsErr.System) }
+    if !os_is_valid_utf8(directory.as_bytes()) { return Err(OsErr.System) }
+    return Ok(directory)
 }
 
 @cfg(target_os: "windows")
 fn host_temp_dir() -> String {
     for key in ["TMP", "TEMP", "USERPROFILE", "SystemRoot"] {
-        if let Some(path) = env_get(key) {
+        if let Some(path) = os_env_get(key) {
             if path != "" { return path }
         }
     }
@@ -86,163 +156,9 @@ fn host_temp_dir() -> String { return unix_temp_dir() }
 fn host_temp_dir() -> String { return unix_temp_dir() }
 
 fn unix_temp_dir() -> String {
-    let path = env_get("TMPDIR") ?? ""
+    let path = os_env_get("TMPDIR") ?? ""
     return if path == "" { "/tmp" } else { path }
 }
 
 /// Return the temporary directory without creating any files.
 pub fn temp_dir() -> String { return host_temp_dir() }
-
-// String values are length-aware and can carry embedded NUL bytes.
-// Check every byte while the length is known so C-string consumers never truncate.
-fn has_nul(text: String) -> bool {
-    let bytes = text.as_bytes()
-    let mut i = 0
-    while i < bytes.len() {
-        if bytes[i] == 0 {
-            return true
-        }
-        i += 1
-    }
-    return false
-}
-
-// Reject embedded NUL and invalid UTF-8 before converting binary bytes to String.
-fn os_text(bytes: ByteString) -> Result[String, OsErr] {
-    let mut reader = bytes.reader()
-    while reader.remaining() > 0 {
-        if reader.byte() == Some(builtin.truncate[u8](0)) {
-            return Err(OsErr.NulByte)
-        }
-        reader = reader.advance()
-    }
-    let Some(value) = bytes.as_text() else { return Err(OsErr.InvalidUtf8) }
-    return Ok(value)
-}
-
-struct EnvPair {
-    key: String,
-    value: String,
-    previous: Option[ref EnvPair],
-}
-
-pub struct EnvPairs {
-    last: Option[ref EnvPair],
-}
-
-impl EnvPairs {
-    pub fn new() -> EnvPairs {
-        return EnvPairs.empty()
-    }
-
-    pub fn empty() -> EnvPairs {
-        return EnvPairs { last: None }
-    }
-
-    pub fn pair(self, key: String, value: String) -> EnvPairs {
-        let entry = new EnvPair { key: key, value: value, previous: self.last }
-        return EnvPairs { last: Some(entry) }
-    }
-
-    pub fn pair_bytes(self, key: ByteString, value: ByteString) -> Result[EnvPairs, OsErr] {
-        return Ok(self.pair(os_text(key)?, os_text(value)?))
-    }
-}
-
-pub struct EnvSnapshot {
-    last: Option[ref EnvPair],
-}
-
-impl EnvSnapshot {
-    pub fn new(pairs: EnvPairs) -> Result[EnvSnapshot, OsErr] {
-        return EnvSnapshot.from_pairs(pairs)
-    }
-
-    // The source list is immutable. Repeated keys use the last supplied value.
-    pub fn from_pairs(pairs: EnvPairs) -> Result[EnvSnapshot, OsErr] {
-        let mut cursor = pairs.last
-        while true {
-            let Some(entry) = cursor else { break }
-            if has_nul(entry.key) || has_nul(entry.value) {
-                return Err(OsErr.NulByte)
-            }
-            if entry.key == "" || contains(entry.key, "=") {
-                return Err(OsErr.InvalidEnvKey)
-            }
-            cursor = entry.previous
-        }
-        return Ok(EnvSnapshot { last: pairs.last })
-    }
-
-    pub fn get(self, key: String) -> Option[String] {
-        let mut cursor = self.last
-        while true {
-            let Some(entry) = cursor else { return None }
-            if entry.key == key {
-                return Some(entry.value)
-            }
-            cursor = entry.previous
-        }
-        return None
-    }
-
-    pub fn has(self, key: String) -> bool {
-        return match self.get(key) {
-            Some(_) => true,
-            None => false,
-        }
-    }
-}
-
-extern "C" fn keel_signal_watch_shutdown() -> i64
-extern "C" fn keel_signal_wait_current(watcher: i64, deadline_ns: i64) -> i64
-extern "C" fn keel_signal_trigger_for_test(watcher: i64, sig: i32) -> i32
-extern "C" fn keel_signal_close(watcher: i64) -> void
-
-fn os_runtime_error(status: i64) -> OsErr {
-    return match status {
-        -2 => OsErr.InvalidArgument,
-        -3 => OsErr.Busy,
-        -4 => OsErr.Canceled,
-        -5 => OsErr.Closed,
-        _ => OsErr.System,
-    }
-}
-
-// The process owns at most one active shutdown watcher. Copies share it.
-struct OsSignalWatcherTag {}
-
-pub struct SignalWatcher {
-    handle: OpaqueHandle[OsSignalWatcherTag],
-}
-
-impl SignalWatcher {
-    pub fn new() -> Result[SignalWatcher, OsErr] {
-        return SignalWatcher.watch_shutdown()
-    }
-
-    pub fn watch_shutdown() -> Result[SignalWatcher, OsErr] {
-        let handle = unsafe { keel_signal_watch_shutdown() }
-        if handle < 0 { return Err(os_runtime_error(handle)) }
-        return Ok(SignalWatcher { handle: OpaqueHandle[OsSignalWatcherTag].from_raw(handle) })
-    }
-
-    // Absolute monotonic deadline in ns. Zero waits until a signal or cancellation.
-    pub fn wait(self, deadline: Deadline) -> Result[Option[i64], OsErr] {
-        let signal_num = unsafe { keel_signal_wait_current(self.handle.raw(), deadline.as_ns()) }
-        if signal_num < 0 { return Err(os_runtime_error(signal_num)) }
-        if signal_num == 0 { return Ok(None) }
-        return Ok(Some(signal_num))
-    }
-
-    pub fn trigger_for_test(self, sig: i64) -> Result[void, OsErr] {
-        if sig < 1 || sig > 255 { return Err(OsErr.InvalidArgument) }
-        let status = unsafe { keel_signal_trigger_for_test(self.handle.raw(), builtin.truncate[i32](sig)) }
-        if status < 0 { return Err(os_runtime_error(builtin.to[i64](status))) }
-        return Ok(void)
-    }
-
-    pub fn close(self) -> void {
-        unsafe { keel_signal_close(self.handle.raw()) }
-    }
-}
