@@ -41,7 +41,8 @@ static kova_obs_mapping_t kova_obs_workers[KOVA_OBS_MAX_WORKERS];
 // The high bit seals registration. The low bits publish initialized mappings.
 static _Atomic(uint32_t) kova_obs_state;
 static atomic_flag kova_obs_registering = ATOMIC_FLAG_INIT;
-static uint32_t kova_obs_capacity, kova_obs_epoch = 1;
+static uint32_t kova_obs_capacity;
+static _Atomic(uint32_t) kova_obs_epoch = 1;
 static uint64_t kova_obs_incarnation;
 static kova_obs_ring_header_t kova_obs_template;
 static _Thread_local struct {
@@ -406,7 +407,16 @@ static kova_obs_mapping_t *kova_obs_register(uint32_t id) {
 extern void kova_obs_install_safepoint(uintptr_t, uint32_t);
 extern void keel_mem_warn_arena_bloat(uintptr_t, int64_t, int64_t);
 
+bool kova_obs_ring_binding_live(void) {
+    return kova_obs_local.mapping &&
+           kova_obs_local.epoch == atomic_load_explicit(&kova_obs_epoch, memory_order_acquire);
+}
+
 static void kova_obs_forward(uintptr_t address) {
+    if (!kova_obs_ring_binding_live()) {
+        kova_obs_install_safepoint(0, 0);
+        return;
+    }
     kova_exec_safepoint_poll();
     kova_obs_record_t slot;
     memcpy(&slot, (const void *)address, sizeof(slot));
@@ -424,7 +434,7 @@ const kova_obs_ring_header_t *kova_obs_ring_acquire_worker(uint32_t id) {
     while (atomic_flag_test_and_set(&kova_obs_registering)) {
     }
     kova_obs_local.mapping = kova_obs_register(id);
-    kova_obs_local.epoch = kova_obs_epoch;
+    kova_obs_local.epoch = atomic_load_explicit(&kova_obs_epoch, memory_order_acquire);
     atomic_flag_clear(&kova_obs_registering);
     kova_obs_install_safepoint(kova_obs_local.mapping ? (uintptr_t)&kova_obs_sink : 0, 0);
     return kova_obs_local.mapping ? kova_obs_local.mapping->hdr : NULL;
@@ -471,7 +481,7 @@ static void kova_obs_write(kova_obs_mapping_t *m, kova_obs_record_t record) {
 
 void kova_obs_emit(uint16_t kind, uint16_t flags, uint32_t task, uint32_t loc, uint64_t arg0, uint64_t arg1) {
     kova_obs_mapping_t *m = kova_obs_local.mapping;
-    if (!m || kova_obs_local.epoch != kova_obs_epoch || kova_obs_ring_is_frozen())
+    if (!kova_obs_ring_binding_live() || kova_obs_ring_is_frozen())
         return;
     atomic_store(&m->writing, true);
     if (!kova_obs_ring_is_frozen())
@@ -487,7 +497,8 @@ bool kova_obs_ring_freeze(uint32_t kind, uint64_t task, kova_obs_freeze_summary_
     uint32_t count = atomic_fetch_or(&kova_obs_state, KOVA_OBS_FROZEN);
     if (count & KOVA_OBS_FROZEN)
         return false;
-    kova_obs_freeze_summary_t summary = {.epoch = kova_obs_epoch, .workers = count};
+    uint32_t epoch = atomic_load_explicit(&kova_obs_epoch, memory_order_acquire);
+    kova_obs_freeze_summary_t summary = {.epoch = epoch, .workers = count};
     for (uint32_t i = 0; i < count; ++i) {
         kova_obs_ring_header_t *h = kova_obs_workers[i].hdr;
         // Never wait for an interrupted worker or overwrite its spare slot.
@@ -527,7 +538,10 @@ static void kova_obs_close(bool reset) {
     kova_obs_local.mapping = NULL;
     kova_obs_image_base = kova_obs_exec_start = kova_obs_exec_end = 0;
     kova_obs_capacity = 0;
-    ++kova_obs_epoch;
+    uint32_t next_epoch = atomic_load_explicit(&kova_obs_epoch, memory_order_relaxed) + 1;
+    if (!next_epoch)
+        next_epoch = 1;
+    atomic_store_explicit(&kova_obs_epoch, next_epoch, memory_order_release);
     atomic_store(&kova_obs_state, 0);
 }
 

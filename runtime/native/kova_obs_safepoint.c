@@ -3,6 +3,7 @@
 
 extern uint64_t keel_monotonic_now_ns(void);
 extern void kova_obs_install(uintptr_t, uint32_t);
+extern bool kova_obs_ring_binding_live(void);
 
 // Keep the controller entry points alongside the rooted recorder on GC links.
 #if defined(__APPLE__)
@@ -17,7 +18,7 @@ extern void kova_obs_install(uintptr_t, uint32_t);
 #endif
 
 _Thread_local kova_exec_flags_t kova_exec_worker_flags;
-static _Thread_local const kova_obs_ring_header_t *kova_obs_bound;
+static _Thread_local bool kova_obs_bound;
 static _Thread_local kova_obs_probe_lease_t kova_obs_lease;
 static _Thread_local uint64_t kova_obs_window_start, kova_obs_window_count;
 
@@ -34,16 +35,33 @@ static void kova_obs_disarm(void) {
 // A lease must never follow a worker across a rebind.
 void kova_obs_install_safepoint(uintptr_t cell, uint32_t elevated) {
     kova_obs_disarm();
-    kova_obs_bound = NULL;
+    kova_obs_bound = false;
     kova_obs_install(cell, elevated);
 }
 
 KOVA_OBS_ENTRY bool kova_exec_bind_worker(uint32_t worker_id) {
-    kova_obs_bound = kova_obs_ring_acquire_worker(worker_id);
-    return kova_obs_bound != NULL;
+    kova_obs_bound = kova_obs_ring_acquire_worker(worker_id) != NULL;
+    return kova_obs_bound;
+}
+
+static bool kova_obs_binding_live(bool taken) {
+    if (!kova_obs_bound)
+        return false;
+    if (kova_obs_ring_binding_live())
+        return true;
+    // An exchange already consumed CONTROL when called from the slow path.
+    if (taken)
+        kova_obs_lease.lease_id = 0;
+    else
+        kova_obs_disarm();
+    kova_obs_bound = false;
+    kova_obs_install(0, 0);
+    return false;
 }
 
 static bool kova_obs_live(uint64_t now, bool taken) {
+    if (!kova_obs_binding_live(taken))
+        return false;
     if (!kova_obs_lease.lease_id)
         return false;
     if (now < kova_obs_window_start || now >= kova_obs_lease.expires_mono_ns ||
@@ -61,7 +79,7 @@ static bool kova_obs_live(uint64_t now, bool taken) {
 
 KOVA_OBS_ENTRY bool kova_obs_probe_install(const kova_obs_probe_lease_t *p) {
     uint64_t now = kova_obs_mono_ns();
-    if (!kova_obs_bound || kova_obs_ring_is_frozen() || kova_obs_live(now, false) ||
+    if (!kova_obs_binding_live(false) || kova_obs_ring_is_frozen() || kova_obs_live(now, false) ||
         !p || !p->lease_id || !p->site_mask || !now || now >= p->expires_mono_ns ||
         !p->max_events || p->max_bytes < sizeof(kova_obs_record_t) || !p->rate_limit_per_sec ||
         (p->allowed_field_mask & ~UINT64_C(7)) || p->pred_count > KOVA_OBS_MAX_PRED)
@@ -79,7 +97,7 @@ KOVA_OBS_ENTRY bool kova_obs_probe_install(const kova_obs_probe_lease_t *p) {
 }
 
 KOVA_OBS_ENTRY bool kova_obs_probe_revoke(uint64_t id) {
-    if (!id || kova_obs_lease.lease_id != id)
+    if (!kova_obs_binding_live(false) || !id || kova_obs_lease.lease_id != id)
         return false;
     kova_obs_disarm();
     return true;
