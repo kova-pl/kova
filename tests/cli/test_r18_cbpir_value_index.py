@@ -500,7 +500,7 @@ fn test_legacy_error_parity() -> Result[void, String] {
     push_pod_record(pool, "parity_pod0", s0, l0)?
 
     // Pod 1: references pod0's sparse ID 200001 (must fail) and its own 300001 (must pass)
-    // AND has insts_len extending 2 slots past ins_count to verify OOB truncation parity.
+    // Keep slices valid so structural validation reaches the VALUE checks.
     let s1 = u32_of(pool.insts.len())
     pool.insts.push(make_nop(300001))
     let v1 = DomainVec[u32].with_capacity(3)
@@ -510,7 +510,7 @@ fn test_legacy_error_parity() -> Result[void, String] {
     v1.push(CBPIR_NONE)
     push_expr_stmt(pool, v1)?
     let actual_l1 = pool.insts.len() - i64_of(s1)
-    push_pod_record(pool, "parity_pod1_oob", s1, u32_of(actual_l1 + 2))?
+    push_pod_record(pool, "parity_pod1", s1, u32_of(actual_l1))?
 
     let blob = pool.serialize(0, pkg, 0, false)?
     defer blob.drop()
@@ -524,6 +524,21 @@ fn test_legacy_error_parity() -> Result[void, String] {
         return Err("test_legacy_error_parity: expected errors")
     }
     assert_errors_equal("test_legacy_error_parity", rep.errors, expected)?
+
+    // A malformed slice is rejected before per-pod verification begins.
+    let mut pod = pool.pods.index_get(1)
+    pod.insts_len = u32_of(actual_l1 + 2)
+    let mut pods = pool.pods
+    pods.index_set(1, pod)
+    let invalid = pool.serialize(0, pkg, 0, false)?
+    defer invalid.drop()
+    let rejected = cbpir_verify_detailed_with_value_index_stats(invalid)
+    defer rejected.0.destroy()
+    if rejected.0.ok || rejected.0.errors.len() != 1 ||
+       rejected.0.errors.index_get(0) != "cbpir: pod slice out of bounds" ||
+       rejected.1.index_builds != 0 {
+        return Err("malformed pod must fail structural validation before indexing")
+    }
     return Ok(void)
 }
 
