@@ -433,6 +433,7 @@ struct MonoCloneCtx {
     spec_fn_id: DefId,
     targs: DomainVec[u32],
     local_map: DomainMap[i64, u32],
+    closure_map: DomainMap[i64, u32],
     sync_cb_locals: DomainMap[i64, u32],
     susp_cb_locals: DomainMap[i64, u32],
     site_by_expr: DomainMap[i64, i64],
@@ -751,6 +752,9 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
         }
         return new_eid
     } else if e.kind == HIR_EXPR_CLOSURE && hir_i64(e.data0) < hir.closures.len() {
+        if let Some(existing_cl) = mctx.closure_map.get(hir_i64(e.data0)) {
+            d0 = existing_cl
+        } else {
         let orig_cl = hir.closures.index_get(hir_i64(e.data0))
         let orig_lf = hir.funcs.index_get(hir_i64(orig_cl.lifted_fn_id))
         let new_cl_id = hir_u32(hir.closures.len())
@@ -871,7 +875,9 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
             capture_len: orig_cl.capture_len,
             span: orig_cl.span,
         })
+        let _ = mctx.closure_map.insert(hir_i64(e.data0), new_cl_id)
         d0 = new_cl_id
+        }
         if e.data1 != HIR_NONE { d1 = mono_clone_expr(hir, mctx, e.data1) }
     }
 
@@ -977,7 +983,7 @@ fn mono_template_scope(hir: TypedHir, src: TypedHir, ctx: HirResolveContext, tem
     let x = CrossImportCtx {
         type_cache: DomainMap[i64, u32].new(), tdef_cache: DomainMap[i64, u32].new(),
         fn_cache: DomainMap[i64, u32].new(), global_cache: DomainMap[i64, u32].new(),
-        local_map: DomainMap[i64, u32].new(), dst_type_by_name: types, dst_fn_by_link: funcs,
+        local_map: DomainMap[i64, u32].new(), closure_map: DomainMap[i64, u32].new(), dst_type_by_name: types, dst_fn_by_link: funcs,
         src_site_by_expr: DomainMap[i64, i64].new(), dst_site_by_expr: DomainMap[i64, i64].new(),
     }
     defer {
@@ -986,6 +992,7 @@ fn mono_template_scope(hir: TypedHir, src: TypedHir, ctx: HirResolveContext, tem
         x.fn_cache.destroy()
         x.global_cache.destroy()
         x.local_map.destroy()
+        x.closure_map.destroy()
         x.src_site_by_expr.destroy()
         x.dst_site_by_expr.destroy()
     }
@@ -1215,6 +1222,7 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
             let new_body_id = hir_u32(hir.bodies.len())
             let local_start = hir_u32(hir.locals.len())
             let local_map = DomainMap[i64, u32].with_capacity(hir_i64(orig_body.local_len) + 4)
+            let closure_map = DomainMap[i64, u32].with_capacity(4)
             let sync_cb_locals = DomainMap[i64, u32].with_capacity(4)
             let susp_cb_locals = DomainMap[i64, u32].with_capacity(4)
 
@@ -1234,13 +1242,31 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
                     is_unique: hir.pool.is_unique(nty),
                     is_tls_ref: oloc.is_tls_ref,
                     is_effects_of_cb: oloc.is_effects_of_cb,
-                    closure_id: oloc.closure_id,
+                    closure_id: HIR_NONE,
                     field_proj_id: oloc.field_proj_id,
                     loan_owner_local: HIR_NONE,
                     span: oloc.span,
                 })
                 let _lm = local_map.insert(hir_i64(olid), nlid)
                 li += 1
+            }
+            // Backfill loan_owner_local now that local_map covers every local in this body
+            let mut lbi: i64 = 0
+            while lbi < hir_i64(orig_body.local_len) {
+                let olid = orig_body.local_start + hir_u32(lbi)
+                let oloc = hir.locals.index_get(hir_i64(olid))
+                if oloc.loan_owner_local != HIR_NONE {
+                    if let Some(nlid) = local_map.get(hir_i64(olid)) {
+                        let mapped_owner = local_map.get(hir_i64(oloc.loan_owner_local)) ?? HIR_NONE
+                        if mapped_owner != HIR_NONE {
+                            let mut nl = hir.locals.index_get(hir_i64(nlid))
+                            nl.loan_owner_local = mapped_owner
+                            let mut ls_ref = hir.locals
+                            ls_ref.index_set(hir_i64(nlid), nl)
+                        }
+                    }
+                }
+                lbi += 1
             }
 
             // Clone params with substituted types, `@effects_of` sync/suspend narrowing & remapped local_ids
@@ -1362,6 +1388,7 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
                     spec_fn_id: spec_fid,
                     targs: targs,
                     local_map: local_map,
+                    closure_map: closure_map,
                     sync_cb_locals: sync_cb_locals,
                     susp_cb_locals: susp_cb_locals,
                     site_by_expr: site_by_expr,
@@ -1373,6 +1400,23 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
                     work_callers: work_callers,
                 }
                 let mut new_root = mono_clone_block(hir, mctx, orig_body.root_block)
+                // Backfill local closure_ids after all closure expressions in the body have been cloned
+                let mut cli: i64 = 0
+                while cli < hir_i64(orig_body.local_len) {
+                    let olid = orig_body.local_start + hir_u32(cli)
+                    let oloc = hir.locals.index_get(hir_i64(olid))
+                    if oloc.closure_id != HIR_NONE {
+                        if let Some(mapped_cl) = closure_map.get(hir_i64(oloc.closure_id)) {
+                            if let Some(nlid) = local_map.get(hir_i64(olid)) {
+                                let mut nl = hir.locals.index_get(hir_i64(nlid))
+                                nl.closure_id = mapped_cl
+                                let mut ls_ref = hir.locals
+                                ls_ref.index_set(hir_i64(nlid), nl)
+                            }
+                        }
+                    }
+                    cli += 1
+                }
                 if orig_body.root_block == HIR_NONE {
                     let link = hir.pool.sym_text(orig_f.link_sym)
                     let mut templates = hir.meta_templates
@@ -1413,6 +1457,7 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
                 bs.index_set(hir_i64(new_body_id), bupd)
             }
             local_map.destroy()
+            closure_map.destroy()
             sync_cb_locals.destroy()
             susp_cb_locals.destroy()
         }
