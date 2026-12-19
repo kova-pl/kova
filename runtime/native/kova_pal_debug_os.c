@@ -1041,6 +1041,8 @@ static bool start_symbolizer(char* const argv[], const int fds[2], pid_t* pid) {
 }
 
 static int32_t read_symbolizer(char* const argv[], char* result, size_t size) {
+    if (!result || size == 0) return -1;
+
     int fds[2];
     if (pipe(fds)) return -1;
 
@@ -1055,15 +1057,18 @@ static int32_t read_symbolizer(char* const argv[], char* result, size_t size) {
     }
 
     size_t used = 0;
+    const size_t max_bytes = size - 1 < (size_t)INT32_MAX ? size - 1 : (size_t)INT32_MAX;
     char chunk[256];
     ssize_t n;
     do {
         n = read(fds[0], chunk, sizeof(chunk));
         if (n > 0) {
-            size_t space = size - 1 - used;
+            size_t space = max_bytes - used;
             size_t copied = (size_t)n < space ? (size_t)n : space;
-            memcpy(result + used, chunk, copied);
-            used += copied;
+            if (copied > 0) {
+                memcpy(result + used, chunk, copied);
+                used += copied;
+            }
         }
     } while (n > 0 || (n < 0 && errno == EINTR));
     close(fds[0]);
@@ -1080,6 +1085,7 @@ static int32_t read_symbolizer(char* const argv[], char* result, size_t size) {
 }
 
 int32_t kova_pal_debug_offline(const char* path, uint64_t base, uint64_t address, char* out, size_t size) {
+    if (!path || !*path || !out || size == 0) return -1;
     char addr[2 + 16 + 1];
 #if defined(__APPLE__)
 #if defined(__aarch64__)
