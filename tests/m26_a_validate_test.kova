@@ -5,7 +5,7 @@
 
 import std.collections.{Vec}
 import std.text.{contains}
-import std.validate.{validate, Validate, ValidateHook, ValidationErrors, FieldError, validate_struct_fields}
+import std.validate.{validate, Validate, ValidateHook, ValidationErrors, FieldError, validate_struct_fields, is_valid_email}
 
 @derive(Validate)
 pub struct Tag {
@@ -384,13 +384,79 @@ fn test_derive_validate() {
     run_checks()
 }
 
+@derive(Validate)
+pub struct EmailPayload {
+    @validate(email: true)
+    pub email: String,
+}
+
+fn assert_email_accepted(addr: String) {
+    assert(is_valid_email(addr))
+    let payload = EmailPayload { email: addr }
+    assert(match payload.validate() { Ok(_) => true, Err(_) => false })
+    assert(match validate_struct_fields[EmailPayload](payload) { Ok(_) => true, Err(_) => false })
+}
+
+fn assert_email_rejected(addr: String) {
+    assert(!is_valid_email(addr))
+    let payload = EmailPayload { email: addr }
+    match payload.validate() {
+        Ok(_) => { assert(false) },
+        Err(move errs) => {
+            assert_eq(errs.len(), 1)
+            assert_eq(errs.get(0).path, "email")
+            assert_eq(errs.get(0).code, "email")
+        },
+    }
+    match validate_struct_fields[EmailPayload](payload) {
+        Ok(_) => { assert(false) },
+        Err(move errs) => {
+            assert_eq(errs.len(), 1)
+            assert_eq(errs.get(0).path, "email")
+            assert_eq(errs.get(0).code, "email")
+        },
+    }
+}
+
+fn run_email_validation_checks() {
+    // Accepted restricted ASCII dot-atom local-part & valid domain labels
+    assert_email_accepted("ada@example.com")
+    assert_email_accepted("user.name+tag@sub.example.com")
+    assert_email_accepted("o'hara@example.com")
+    assert_email_accepted("a_b@example-domain.com")
+    assert_email_accepted("a!#$%&'*+-/=?^_`{|}~@example.co")
+
+    // Rejected local-part specials, consecutive/edge dots, and invalid domain label boundaries
+    assert_email_rejected("a,b@example.com")
+    assert_email_rejected("a;b@example.com")
+    assert_email_rejected("user;bcc:x@example.com")
+    assert_email_rejected("\"><script>@example.com")
+    assert_email_rejected("a@-b.com")
+    assert_email_rejected("a@b-.com")
+    assert_email_rejected("a@b.-c.com")
+    assert_email_rejected("a@b.--.com")
+    assert_email_rejected("a..b@example.com")
+    assert_email_rejected(".a@example.com")
+    assert_email_rejected("a.@example.com")
+    assert_email_rejected("a@example.co-")
+    assert_email_rejected("a@example.-co")
+    assert_email_rejected("a@example.c")
+    assert_email_rejected("a@b@example.com")
+}
+
 @test("M26-A @derive(Validate) NaN bounds and unsigned range preservation")
 fn test_validate_nan_and_unsigned_bounds() {
     run_numeric_boundary_checks()
 }
 
+@test("M26-A @derive(Validate) email dot-atom local-part and domain label boundaries")
+fn test_validate_email_dot_atom_and_domain_labels() {
+    run_email_validation_checks()
+}
+
 fn main() {
     run_checks()
     run_numeric_boundary_checks()
+    run_email_validation_checks()
     println("m26_a validate ok")
 }
