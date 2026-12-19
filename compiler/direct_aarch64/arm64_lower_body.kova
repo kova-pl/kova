@@ -740,7 +740,7 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
 
     // Structured Control Flow: RETURN / UNREACHABLE / BRANCH / IF_EXPR / WHILE / FOR / BREAK / CONTINUE / SWITCH / ASSERT
     if op == CBPIR_OP_DEFER {
-        fctx.cleanups.push(CleanupEntry { defer_block: ins.op0, is_errdefer: (ins.flags & CBPIR_IF_AUX_A) != 0 })
+        fctx.cleanups.push(CleanupEntry { defer_block: ins.op0, is_errdefer: (ins.flags & CBPIR_IF_AUX_A) != 0, fmt_buf_slot: None })
         return Ok(empty_val())
     }
     if op == CBPIR_OP_RETURN {
@@ -1041,6 +1041,8 @@ fn lower_fmt_spec(cur: CbpirCursor, mut unit: ObjUnit, mut fctx: FnLowerCtx, ins
     fctx.spill_ssa_temps()
     fctx.code.bl_sym(unit.intern_sym("keel_buf_new"))
     fctx.code.str_uoff(X0, SP, boff, 8); fctx.ra.invalidate_cache()
+    let cleanup_depth = fctx.cleanups.len()
+    fctx.cleanups.push(CleanupEntry { defer_block: CBPIR_NONE, is_errdefer: false, fmt_buf_slot: Some(buf_slot) })
     let b_span = unit.intern_sym("keel_buf_push_span")
     let mut ti: i64 = 0
     while ti < targs.len() {
@@ -1066,7 +1068,10 @@ fn lower_fmt_spec(cur: CbpirCursor, mut unit: ObjUnit, mut fctx: FnLowerCtx, ins
         if spec == "-" { spec = "" }
         let item = eval_val(cur, unit, fctx, targs.index_get(ti + 1).payload)?
         ti += 2
-        if fctx.is_terminated() { return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE }) }
+        if fctx.is_terminated() {
+            while fctx.cleanups.len() > cleanup_depth { let _ = fctx.cleanups.pop() }
+            return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE })
+        }
         emit_fmt_push_item(cur, fctx, unit, buf_slot, spec, item)?
     }
     let out_slot = fctx.ra.alloc_slot(24, 8)
@@ -1082,6 +1087,7 @@ fn lower_fmt_spec(cur: CbpirCursor, mut unit: ObjUnit, mut fctx: FnLowerCtx, ins
     fctx.code.movz(X3, 0, 0, false); fctx.code.bl_sym(unit.intern_sym("keel_str_value_copy"))
     fctx.code.ldr_uoff(X0, SP, boff, 8, false); fctx.code.bl_sym(unit.intern_sym("keel_buf_free"))
     fctx.ra.invalidate_cache()
+    while fctx.cleanups.len() > cleanup_depth { let _ = fctx.cleanups.pop() }
     return Ok(EvalVal { op: Operand.Slot(out_slot, 24, false, false), type_id: ins.type_id })
 }
 
@@ -1264,6 +1270,13 @@ fn emit_cleanups_to(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     while i > depth && !fctx.is_terminated() {
         i -= 1
         let c = fctx.cleanups.index_get(i)
+        if let Some(buf_slot) = c.fmt_buf_slot {
+            fctx.spill_ssa_temps()
+            fctx.code.ldr_uoff(X0, SP, builtin.to[i64](buf_slot), 8, false)
+            fctx.code.bl_sym(unit.intern_sym("keel_buf_free"))
+            fctx.ra.invalidate_cache()
+            continue
+        }
         if c.defer_block == CBPIR_NONE || (c.is_errdefer && error_tag.is_none()) { continue }
         fctx.spill_ssa_temps()
         if outer && shield.is_none() {
