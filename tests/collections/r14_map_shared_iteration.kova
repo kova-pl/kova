@@ -1,0 +1,552 @@
+package main
+
+import std.collections.{HashKey, HashMap, HashSet, IndexMap, MapEntryView, Vec}
+import std.err.{isolate}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "C" fn keel_rt_audit_oom_disarm() -> void
+
+pub struct CollisionKey {
+    id: i64,
+    tag: i64,
+}
+
+impl HashKey for CollisionKey {
+    @no_suspend
+    pub fn hash(self) -> i64 { return 11 }
+
+    @no_suspend
+    pub fn equal(self, other: CollisionKey) -> bool { return self.id == other.id }
+}
+
+fn ckey(id: i64) -> CollisionKey {
+    return CollisionKey { id: id, tag: id * 5 + 3 }
+}
+
+fn bump_counter(addr: usize) -> i64 {
+    unsafe {
+        let slot = ptr.from_addr[*mut i64](addr)
+        let next = *slot + 1
+        *slot = next
+        return next
+    }
+}
+
+fn assert_bidirectional_index(map: HashMap[i64, i64], expected_keys: Vec[i64], expected_values: Vec[i64]) -> void {
+    let n = expected_keys.len()
+    assert_eq(map.len(), n)
+    assert_eq(map.iter_len(), n)
+    assert(map.get_index(-1).is_none())
+    assert(map.get_index(n).is_none())
+    let mut i = 0
+    while i < n {
+        let ek = expected_keys[i]
+        let ev = expected_values[i]
+        let iter_entry = map.iter_get(i)
+        assert_eq(iter_entry.key, ek)
+        assert_eq(iter_entry.value, ev)
+        let Some(idx_entry) = map.get_index(i) else {
+            assert_msg(false, "missing get_index entry")
+            return
+        }
+        assert_eq(idx_entry.key, ek)
+        assert_eq(idx_entry.value, ev)
+        assert_eq(map.index_of(ek) ?? { -1 }, i)
+        let Some(view) = map.get(ek) else {
+            assert_msg(false, "missing get view")
+            return
+        }
+        assert_eq(view[0], ev)
+        i += 1
+    }
+}
+
+fn test_borrowed_value_preserved_across_shared_iteration() -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    {
+        let mut map = HashMap[i64, i64].with_capacity(8)
+        assert(map.insert(1, 100).is_none())
+        assert(map.insert(2, 200).is_none())
+        assert(map.insert(3, 300).is_none())
+        assert_eq(map.dense_holes_for_test(), 0)
+
+        // Delete the first element to create a leading hole at dense index 0.
+        assert_eq(map.remove(1) ?? { -1 }, 100)
+        assert_eq(map.dense_holes_for_test(), 1)
+
+        // Hold a borrowed slice view of the middle element across shared reads.
+        let Some(mid_view) = map.get(2) else {
+            assert_msg(false, "missing middle element view")
+            return
+        }
+        assert_eq(mid_view[0], 200)
+
+        // iter_len must not compact or shift dense entries.
+        assert_eq(map.iter_len(), 2)
+        assert_eq(map.dense_holes_for_test(), 1)
+        assert_eq(mid_view[0], 200)
+
+        // iter_get must locate live elements without compacting or moving entries.
+        let first = map.iter_get(0)
+        assert_eq(first.key, 2)
+        assert_eq(first.value, 200)
+        assert_eq(map.dense_holes_for_test(), 1)
+        assert_eq(mid_view[0], 200)
+
+        let second = map.iter_get(1)
+        assert_eq(second.key, 3)
+        assert_eq(second.value, 300)
+        assert_eq(map.dense_holes_for_test(), 1)
+        assert_eq(mid_view[0], 200)
+
+        // get_index and index_of must also preserve the borrowed view and hole count.
+        let Some(g1) = map.get_index(1) else {
+            assert_msg(false, "missing get_index(1)")
+            return
+        }
+        assert_eq(g1.key, 3)
+        assert_eq(g1.value, 300)
+        assert_eq(map.index_of(2) ?? { -1 }, 0)
+        assert_eq(map.index_of(3) ?? { -1 }, 1)
+        assert(map.index_of(1).is_none())
+        assert_eq(map.dense_holes_for_test(), 1)
+        assert_eq(mid_view[0], 200)
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+}
+
+fn test_hole_patterns_and_mutation_consistency() -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    {
+        // 1. Single hole (middle)
+        let mut single = HashMap[i64, i64].with_capacity(8)
+        for i in 0..5 {
+            assert(single.insert(i, i * 10).is_none())
+        }
+        let Some(rem) = single.remove_entry(2) else {
+            assert_msg(false, "remove_entry(2) should succeed")
+            return
+        }
+        assert_eq(rem.key, 2)
+        assert_eq(rem.value, 20)
+        assert_eq(single.dense_holes_for_test(), 1)
+        let mut ek = Vec[i64].new()
+        let mut ev = Vec[i64].new()
+        ek.push(0); ev.push(0)
+        ek.push(1); ev.push(10)
+        ek.push(3); ev.push(30)
+        ek.push(4); ev.push(40)
+        assert_bidirectional_index(single, ek, ev)
+        assert_eq(single.dense_holes_for_test(), 1)
+
+        // 2. Multiple scattered holes + rehash + insert_reserved (no implicit growth)
+        let mut scattered = HashMap[i64, i64].with_capacity(32)
+        for i in 0..20 {
+            assert(scattered.insert(i, i * 100).is_none())
+        }
+        assert(scattered.remove_entry(0).is_some())
+        assert(scattered.remove_entry(4).is_some())
+        assert(scattered.remove_entry(9).is_some())
+        assert(scattered.remove_entry(15).is_some())
+        assert_eq(scattered.dense_holes_for_test(), 4)
+
+        let mut sk = Vec[i64].new()
+        let mut sv = Vec[i64].new()
+        for i in 0..20 {
+            if i != 0 && i != 4 && i != 9 && i != 15 {
+                sk.push(i + 0)
+                sv.push(i * 100)
+            }
+        }
+        assert_bidirectional_index(scattered, sk, sv)
+        assert_eq(scattered.dense_holes_for_test(), 4)
+
+        // Rehash preserves holes and rank consistency.
+        assert(scattered.rehash().is_ok())
+        assert_eq(scattered.dense_holes_for_test(), 4)
+        assert_bidirectional_index(scattered, sk, sv)
+
+        // insert_reserved must not allocate even with valid rank_index and holes.
+        unsafe { keel_rt_audit_oom_arm(0) }
+        let res = scattered.insert_reserved(20, 2000)
+        unsafe { keel_rt_audit_oom_disarm() }
+        assert(res.is_ok())
+        sk.push(20)
+        sv.push(2000)
+        assert_bidirectional_index(scattered, sk, sv)
+
+        // swap_remove_entry moves last live element into vacated slot and trims trailing holes.
+        let Some(swapped) = scattered.swap_remove_entry(5) else {
+            assert_msg(false, "swap_remove_entry(5) should succeed")
+            return
+        }
+        assert_eq(swapped.key, 5)
+        assert_eq(swapped.value, 500)
+        // Build expected list: key 20 took key 5's position.
+        let mut swk = Vec[i64].new()
+        let mut swv = Vec[i64].new()
+        for idx in 0..sk.len() - 1 {
+            let k = sk[idx]
+            if k == 5 {
+                swk.push(20)
+                swv.push(2000)
+            } else {
+                swk.push(k + 0)
+                swv.push(sv[idx] + 0)
+            }
+        }
+        assert_bidirectional_index(scattered, swk, swv)
+
+        // 3. Trailing holes + pop_entry
+        let mut tail = HashMap[i64, i64].with_capacity(16)
+        for i in 0..8 {
+            assert(tail.insert(i, i + 10).is_none())
+        }
+        assert(tail.remove_entry(7).is_some())
+        assert(tail.remove_entry(6).is_some())
+        assert(tail.remove_entry(2).is_some())
+        assert_eq(tail.dense_holes_for_test(), 3)
+
+        let mut tk = Vec[i64].new()
+        let mut tv = Vec[i64].new()
+        tk.push(0); tv.push(10)
+        tk.push(1); tv.push(11)
+        tk.push(3); tv.push(13)
+        tk.push(4); tv.push(14)
+        tk.push(5); tv.push(15)
+        assert_bidirectional_index(tail, tk, tv)
+        assert_eq(tail.dense_holes_for_test(), 3)
+
+        let Some(popped) = tail.pop_entry() else {
+            assert_msg(false, "pop_entry should return last live entry")
+            return
+        }
+        assert_eq(popped.key, 5)
+        assert_eq(popped.value, 15)
+        assert_eq(tail.dense_holes_for_test(), 1)
+        let mut pk = Vec[i64].new()
+        let mut pv = Vec[i64].new()
+        pk.push(0); pv.push(10)
+        pk.push(1); pv.push(11)
+        pk.push(3); pv.push(13)
+        pk.push(4); pv.push(14)
+        assert_bidirectional_index(tail, pk, pv)
+
+        // clear and reset leave empty, zero-hole, consistent maps.
+        tail.clear()
+        assert_eq(tail.len(), 0)
+        assert_eq(tail.iter_len(), 0)
+        assert_eq(tail.dense_holes_for_test(), 0)
+        assert(tail.get_index(0).is_none())
+        assert(tail.index_of(0).is_none())
+        assert(tail.insert(99, 990).is_none())
+        assert_eq(tail.iter_get(0).key, 99)
+        assert_eq(tail.index_of(99) ?? { -1 }, 0)
+
+        tail.reset()
+        assert_eq(tail.len(), 0)
+        assert_eq(tail.iter_len(), 0)
+        assert_eq(tail.dense_holes_for_test(), 0)
+        assert(tail.get_index(0).is_none())
+        assert(tail.insert(77, 770).is_none())
+        assert_eq(tail.iter_get(0).key, 77)
+        assert_eq(tail.index_of(77) ?? { -1 }, 0)
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+}
+
+fn measure_linear_traversal_work(n: i64) -> i64 {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let mut first_pass_steps: i64 = 0
+    {
+        let mut map = HashMap[i64, i64].with_capacity(n + 16)
+        for i in 0..n {
+            assert(map.insert(i, i * 2 + 1).is_none())
+        }
+        // Remove ~10% of elements (well below compaction threshold holes > length)
+        // so holes remain present throughout shared iteration.
+        let mut removed = 0
+        let mut i = 0
+        while i < n {
+            if i % 10 == 0 {
+                assert(map.remove_entry(i).is_some())
+                removed += 1
+            }
+            i += 1
+        }
+        let expected_len = n - removed
+        assert_eq(map.len(), expected_len)
+        assert_eq(map.iter_len(), expected_len)
+        assert_eq(map.dense_holes_for_test(), removed)
+
+        let steps_before = map.dense_scan_steps_for_test()
+        let mut expected_key = 0
+        for rank in 0..map.iter_len() {
+            while expected_key % 10 == 0 {
+                expected_key += 1
+            }
+            let entry = map.iter_get(rank)
+            assert_eq(entry.key, expected_key)
+            assert_eq(entry.value, expected_key * 2 + 1)
+            expected_key += 1
+        }
+        first_pass_steps = map.dense_scan_steps_for_test() - steps_before
+        assert_eq(map.dense_holes_for_test(), removed)
+        assert_msg(first_pass_steps <= n + 16, "first traversal must scan linearly")
+
+        // Second pass reuses rank_index with zero additional dense scans.
+        let steps_before_second = map.dense_scan_steps_for_test()
+        let mut sum: i64 = 0
+        for rank in 0..map.iter_len() {
+            sum += map.iter_get(rank).key
+        }
+        assert_msg(sum > 0, "second traversal must visit live entries")
+        assert_eq(map.dense_scan_steps_for_test(), steps_before_second)
+
+        // Reverse lookups via index_of also reuse rank_index without rescanning.
+        let steps_before_lookup = map.dense_scan_steps_for_test()
+        assert_eq(map.index_of(1) ?? { -1 }, 0)
+        assert_eq(map.index_of(n - 1) ?? { -1 }, expected_len - 1)
+        assert_eq(map.dense_scan_steps_for_test(), steps_before_lookup)
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    return first_pass_steps
+}
+
+fn test_large_traversal_non_quadratic() -> void {
+    let steps_5000 = measure_linear_traversal_work(5000)
+    let steps_10000 = measure_linear_traversal_work(10000)
+    assert_msg(steps_5000 > 0, "5000-element traversal with holes must record scan work")
+    assert_msg(steps_10000 > 0, "10000-element traversal with holes must record scan work")
+    // Linear scaling gives ~2x; quadratic scaling would give ~4x (~12.5M -> ~50M).
+    assert_msg(steps_10000 < steps_5000 * 3, "scan work from 5000 to 10000 must grow linearly, not quadratically")
+
+    // Verify OOM fallback cursor also keeps sequential traversal linear with zero allocations.
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    {
+        let mut map = HashMap[i64, i64].with_capacity(512)
+        for i in 0..256 {
+            assert(map.insert(i, i * 3).is_none())
+        }
+        for i in 0..256 {
+            if i % 8 == 0 {
+                assert(map.remove_entry(i).is_some())
+            }
+        }
+        let holes_before = map.dense_holes_for_test()
+        assert_msg(holes_before > 0, "expected holes for OOM fallback test")
+        let handles_before = unsafe { keel_rt_audit_live_handles() }
+        unsafe { keel_rt_audit_oom_arm(0) }
+        let mut expected_key = 0
+        for rank in 0..map.iter_len() {
+            while expected_key % 8 == 0 {
+                expected_key += 1
+            }
+            let entry = map.iter_get(rank)
+            assert_eq(entry.key, expected_key)
+            assert_eq(entry.value, expected_key * 3)
+            expected_key += 1
+        }
+        assert_eq(map.index_of(255) ?? { -1 }, map.len() - 1)
+        assert_eq(map.index_of(1) ?? { -1 }, 0)
+        unsafe { keel_rt_audit_oom_disarm() }
+        assert_eq(unsafe { keel_rt_audit_live_handles() }, handles_before)
+        assert_eq(map.dense_holes_for_test(), holes_before)
+        assert_msg(map.dense_scan_steps_for_test() <= 1024, "OOM cursor fallback must stay linear")
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+}
+
+fn test_sort_with_holes_trap_and_oom() -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    {
+        // Large sort with holes (> 32 live entries)
+        let mut map = IndexMap[CollisionKey, i64].with_capacity(160)
+        for i in 0..120 {
+            assert(map.insert(ckey(i), 120 - i).is_none())
+        }
+        let mut removed = 0
+        for i in 0..120 {
+            if i % 4 == 0 {
+                assert_eq(map.shift_remove(ckey(i)) ?? { -1 }, 120 - i)
+                removed += 1
+            }
+        }
+        let expected_len = 120 - removed
+        assert_eq(map.len(), expected_len)
+        map.sort_by(|left: MapEntryView[CollisionKey, i64], right: MapEntryView[CollisionKey, i64]| -> bool {
+            return left.value < right.value
+        })
+        assert_eq(map.len(), expected_len)
+        let mut prev = -1
+        for i in 0..expected_len {
+            let Some(entry) = map.get_index(i) else {
+                assert_msg(false, "missing sorted entry")
+                return
+            }
+            assert_msg(prev < entry.value, "sorted values must increase")
+            assert_eq(map.index_of(ckey(entry.key.id)) ?? { -1 }, i)
+            prev = entry.value
+        }
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+
+    // Comparator trap with holes present before sort_by
+    {
+        let calls: []mut i64 = [0]
+        let calls_addr = builtin.addr(calls.as_ptr())
+        let mut map = IndexMap[CollisionKey, i64].with_capacity(128)
+        for i in 0..80 {
+            assert(map.insert(ckey(i), 80 - i).is_none())
+        }
+        for i in 0..80 {
+            if i % 5 == 0 {
+                assert(map.shift_remove(ckey(i)).is_some())
+            }
+        }
+        let expected_len = map.len()
+        let address = unsafe { builtin.addr(builtin.stack_addr(map)) }
+        let result = isolate(|| -> void {
+            unsafe {
+                let target = ptr.from_addr[*mut IndexMap[CollisionKey, i64]](address)
+                (*target).sort_by(|left: MapEntryView[CollisionKey, i64], right: MapEntryView[CollisionKey, i64]| -> bool {
+                    if bump_counter(calls_addr) == 30 {
+                        assert_msg(false, "r14 comparator trap")
+                    }
+                    return left.value < right.value
+                })
+            }
+        })
+        let Err(failure) = result else {
+            assert_msg(false, "expected comparator trap to fail isolate")
+            return
+        }
+        assert_msg(failure.message == "r14 comparator trap", "unexpected trap message")
+        assert_eq(map.len(), expected_len)
+        for idx in 0..expected_len {
+            let Some(entry) = map.get_index(idx) else {
+                assert_msg(false, "map must stay readable after comparator trap")
+                return
+            }
+            assert_eq(map.index_of(ckey(entry.key.id)) ?? { -1 }, idx)
+            assert_eq((map.get(ckey(entry.key.id)) ?? { assert(false); return })[0], 80 - entry.key.id)
+        }
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+
+    // Sort temporary buffer OOM fallback with holes present before sort_by
+    for fail_after in 0..4 {
+        let handles_outer = unsafe { keel_rt_audit_live_handles() }
+        {
+            let mut map = IndexMap[CollisionKey, i64].with_capacity(128)
+            for i in 0..96 {
+                assert(map.insert(ckey(i), (96 - i) % 13).is_none())
+            }
+            for i in 0..96 {
+                if i % 6 == 0 {
+                    assert(map.shift_remove(ckey(i)).is_some())
+                }
+            }
+            let expected_len = map.len()
+            let handles_before_sort = unsafe { keel_rt_audit_live_handles() }
+            unsafe { keel_rt_audit_oom_arm(fail_after) }
+            map.sort_by(|left: MapEntryView[CollisionKey, i64], right: MapEntryView[CollisionKey, i64]| -> bool {
+                return left.value < right.value
+            })
+            unsafe { keel_rt_audit_oom_disarm() }
+            assert_eq(unsafe { keel_rt_audit_live_handles() }, handles_before_sort)
+            assert_eq(map.len(), expected_len)
+            let mut prev_val = -1
+            let mut prev_id = -1
+            for i in 0..expected_len {
+                let Some(entry) = map.get_index(i) else {
+                    assert_msg(false, "missing entry after OOM sort fallback")
+                    return
+                }
+                if prev_val == entry.value {
+                    assert_msg(prev_id < entry.key.id, "OOM fallback sort must be stable")
+                } else {
+                    assert_msg(prev_val < entry.value, "OOM fallback sort must be ordered")
+                }
+                assert_eq(map.index_of(ckey(entry.key.id)) ?? { -1 }, i)
+                prev_val = entry.value
+                prev_id = entry.key.id
+            }
+        }
+        assert_eq(unsafe { keel_rt_audit_live_handles() }, handles_outer)
+    }
+}
+
+fn test_hashset_and_indexmap_delegation() -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    {
+        // HashSet with holes: iter_len / iter_get / union / intersection / difference
+        let mut left = HashSet[i64].with_capacity(16)
+        for i in 0..6 {
+            assert(left.insert(i))
+        }
+        assert(left.remove(0))
+        assert(left.remove(3))
+        assert_eq(left.iter_len(), 4)
+        assert_eq(left.iter_get(0), 1)
+        assert_eq(left.iter_get(1), 2)
+        assert_eq(left.iter_get(2), 4)
+        assert_eq(left.iter_get(3), 5)
+
+        let mut right = HashSet[i64].with_capacity(16)
+        assert(right.insert(2))
+        assert(right.insert(4))
+        assert(right.insert(7))
+        assert(right.remove(2))
+
+        let uni = left.union(right)
+        assert_eq(uni.len(), 5)
+        assert_eq(uni.iter_get(0), 1)
+        assert_eq(uni.iter_get(1), 2)
+        assert_eq(uni.iter_get(2), 4)
+        assert_eq(uni.iter_get(3), 5)
+        assert_eq(uni.iter_get(4), 7)
+
+        let inter = left.intersection(right)
+        assert_eq(inter.len(), 1)
+        assert_eq(inter.iter_get(0), 4)
+
+        let diff = left.difference(right)
+        assert_eq(diff.len(), 3)
+        assert_eq(diff.iter_get(0), 1)
+        assert_eq(diff.iter_get(1), 2)
+        assert_eq(diff.iter_get(2), 5)
+
+        // IndexMap delegation with holes and borrowed view preservation
+        let mut imap = IndexMap[i64, i64].with_capacity(16)
+        assert(imap.insert(10, 1000).is_none())
+        assert(imap.insert(20, 2000).is_none())
+        assert(imap.insert(30, 3000).is_none())
+        assert(imap.insert(40, 4000).is_none())
+        assert_eq(imap.shift_remove(10) ?? { -1 }, 1000)
+
+        let Some(iview) = imap.get(20) else {
+            assert_msg(false, "missing IndexMap view")
+            return
+        }
+        assert_eq(iview[0], 2000)
+        assert_eq(imap.iter_len(), 3)
+        assert_eq(imap.iter_get(0).key, 20)
+        assert_eq(imap.iter_get(1).key, 30)
+        assert_eq(imap.iter_get(2).key, 40)
+        assert_eq(imap.index_of(30) ?? { -1 }, 1)
+        assert_eq(iview[0], 2000)
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+}
+
+fn main() -> i64 {
+    test_borrowed_value_preserved_across_shared_iteration()
+    test_hole_patterns_and_mutation_consistency()
+    test_large_traversal_non_quadratic()
+    test_sort_with_holes_trap_and_oom()
+    test_hashset_and_indexmap_delegation()
+    println("r14_map_shared_iteration PASS")
+    return 0
+}
