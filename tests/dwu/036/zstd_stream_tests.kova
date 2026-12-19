@@ -929,6 +929,278 @@ fn test_compressed_snapshot_linearity() -> i64 {
     return 0
 }
 
+fn test_concat_fcs_header_reject_after_partial_read(hello: ByteString,
+    hdr_prefix: ByteString, hdr_fcs: ByteString,
+) -> i64 {
+    let limits = ZstdLimits.create(
+        ByteSize.b(1024),
+        ByteSize.b(1024),
+        ByteSize.b(28),
+        0,
+    ) catch { return 1 }
+    let options = ZstdOptions.create(
+        true,
+        ByteSize.b(4),
+        ZstdTrailingPolicy.Concatenated,
+    ) catch { return 2 }
+    let mut decoder = ZstdDecoder.create(limits, options) catch { return 3 }
+    defer decoder.close()
+    decoder.write(hello) catch { return 4 }
+    let partial = decoder.read(ByteSize.b(10)) catch { return 5 }
+    defer partial.drop()
+    let expected_partial = "hello hell"
+    if !partial.eq(expected_partial.as_bytes()) {
+        return fail("partial read before second frame header")
+    }
+    decoder.write(hdr_prefix) catch {
+        return fail("incomplete second frame header rejected early")
+    }
+    match decoder.write(hdr_fcs) {
+        Ok(_) => { return fail("second frame header FCS exceeded remaining budget") },
+        Err(error) => {
+            if expect_err("second frame header FCS exceeded remaining budget",
+                error, ZstdErr.OutputLimitExceeded,
+            ) != 0 {
+                return 6
+            }
+        },
+    }
+    match decoder.finish() {
+        Ok(_) => { return fail("finish cleared header FCS output limit error") },
+        Err(error) => {
+            if expect_err("sticky header FCS output limit on finish",
+                error, ZstdErr.OutputLimitExceeded,
+            ) != 0 {
+                return 7
+            }
+        },
+    }
+    return match decoder.read(ByteSize.b(1)) {
+        Ok(move value) => {
+            value.drop()
+            fail("read cleared header FCS output limit error")
+        },
+        Err(error) => expect_err("sticky header FCS output limit on read",
+            error, ZstdErr.OutputLimitExceeded,
+        ),
+    }
+}
+
+fn test_concat_fcs_header_reject_after_full_read(hello: ByteString,
+    second_header: ByteString,
+) -> i64 {
+    let limits = ZstdLimits.create(
+        ByteSize.b(1024),
+        ByteSize.b(1024),
+        ByteSize.b(28),
+        0,
+    ) catch { return 1 }
+    let options = ZstdOptions.create(
+        true,
+        ByteSize.b(4),
+        ZstdTrailingPolicy.Concatenated,
+    ) catch { return 2 }
+    let mut decoder = ZstdDecoder.create(limits, options) catch { return 3 }
+    defer decoder.close()
+    decoder.write(hello) catch { return 4 }
+    let drained = decoder.read(ByteSize.b(24)) catch { return 5 }
+    defer drained.drop()
+    let expected_first = "hello hello hello hello\n"
+    if !drained.eq(expected_first.as_bytes()) || decoder.available() != 0 {
+        return fail("full read of first frame before second header")
+    }
+    return match decoder.write(second_header) {
+        Ok(_) => fail("drained output was excluded from remaining FCS budget"),
+        Err(error) => expect_err("drained output counts toward remaining FCS budget",
+            error, ZstdErr.OutputLimitExceeded,
+        ),
+    }
+}
+
+fn test_concat_fcs_within_budget(hello: ByteString, rle: ByteString, empty_fcs: ByteString,
+    max_output: u64, append_empty: bool, label: String,
+) -> i64 {
+    let limits = ZstdLimits.create(
+        ByteSize.b(1024),
+        ByteSize.b(1024),
+        ByteSize.b(max_output),
+        0,
+    ) catch { return 1 }
+    let options = ZstdOptions.create(
+        true,
+        ByteSize.b(4),
+        ZstdTrailingPolicy.Concatenated,
+    ) catch { return 2 }
+    let mut decoder = ZstdDecoder.create(limits, options) catch { return 3 }
+    defer decoder.close()
+    let mut collected = Bytes.try_with_capacity(32) catch { return 4 }
+    defer collected.drop()
+    decoder.write(hello) catch { return fail(label + " write first frame") }
+    let partial = decoder.read(ByteSize.b(10)) catch { return fail(label + " partial read") }
+    if append_buffer(mut collected, partial.as_slice()) != 0 {
+        partial.drop()
+        return 5
+    }
+    partial.drop()
+    decoder.write(rle) catch { return fail(label + " write second frame") }
+    if append_empty {
+        decoder.write(empty_fcs) catch {
+            return fail(label + " write zero-FCS frame at exact budget")
+        }
+    }
+    decoder.finish() catch { return fail(label + " finish") }
+    if drain_decoder(mut decoder, mut collected, 7) != 0 {
+        return fail(label + " drain")
+    }
+    let expected = "hello hello hello hello\nAAAAA"
+    if !collected.eq(expected.as_bytes()) {
+        return fail(label + " output mismatch")
+    }
+    return 0
+}
+
+fn test_concat_no_fcs_budget(hello: ByteString) -> i64 {
+    let options = ZstdOptions.create(
+        true,
+        ByteSize.b(4),
+        ZstdTrailingPolicy.Concatenated,
+    ) catch { return 1 }
+    let encode_limits = ZstdLimits.create(
+        ByteSize.b(1024),
+        ByteSize.b(1024),
+        ByteSize.b(1024),
+        0,
+    ) catch { return 2 }
+    let no_fcs_buf = encode_all(
+        ByteString.from_str("BBBBB"),
+        encode_limits,
+        options,
+    ) catch { return 3 }
+    defer no_fcs_buf.drop()
+    let no_fcs = ByteString.from_slice(no_fcs_buf.as_slice())
+
+    let mut hdr_buf = Bytes.try_with_capacity(6) catch { return 4 }
+    defer hdr_buf.drop()
+    if append_bytestring_range(mut hdr_buf, no_fcs, 0, 6) != 0 {
+        return 5
+    }
+    let mut body_buf = Bytes.try_with_capacity(no_fcs.len() - 6) catch { return 6 }
+    defer body_buf.drop()
+    if append_bytestring_range(mut body_buf, no_fcs, 6, no_fcs.len() - 6) != 0 {
+        return 7
+    }
+
+    let tight_limits = ZstdLimits.create(
+        ByteSize.b(1024),
+        ByteSize.b(1024),
+        ByteSize.b(28),
+        0,
+    ) catch { return 8 }
+    let mut dec_tight = ZstdDecoder.create(tight_limits, options) catch { return 9 }
+    defer dec_tight.close()
+    dec_tight.write(hello) catch { return 10 }
+    let p1 = dec_tight.read(ByteSize.b(6)) catch { return 11 }
+    defer p1.drop()
+    dec_tight.write(ByteString.from_slice(hdr_buf.as_slice())) catch {
+        return fail("no-FCS frame header rejected before block decoding")
+    }
+    match dec_tight.write(ByteString.from_slice(body_buf.as_slice())) {
+        Ok(_) => { return fail("no-FCS frame body exceeded cumulative output budget") },
+        Err(error) => {
+            if expect_err("no-FCS frame body output limit",
+                error, ZstdErr.OutputLimitExceeded,
+            ) != 0 {
+                return 12
+            }
+        },
+    }
+
+    let exact_limits = ZstdLimits.create(
+        ByteSize.b(1024),
+        ByteSize.b(1024),
+        ByteSize.b(29),
+        0,
+    ) catch { return 13 }
+    let mut dec_exact = ZstdDecoder.create(exact_limits, options) catch { return 14 }
+    defer dec_exact.close()
+    let mut collected = Bytes.try_with_capacity(32) catch { return 15 }
+    defer collected.drop()
+    dec_exact.write(hello) catch { return 16 }
+    let p2 = dec_exact.read(ByteSize.b(6)) catch { return 17 }
+    if append_buffer(mut collected, p2.as_slice()) != 0 {
+        p2.drop()
+        return 18
+    }
+    p2.drop()
+    dec_exact.write(no_fcs) catch { return fail("no-FCS frame exact budget write") }
+    dec_exact.finish() catch { return fail("no-FCS frame exact budget finish") }
+    if drain_decoder(mut dec_exact, mut collected, 5) != 0 {
+        return fail("no-FCS frame exact budget drain")
+    }
+    let expected = "hello hello hello hello\nBBBBB"
+    if !collected.eq(expected.as_bytes()) {
+        return fail("no-FCS frame exact budget output mismatch")
+    }
+    return 0
+}
+
+fn test_concat_fcs_unsigned_overflow(rle: ByteString, huge_fcs_header: ByteString) -> i64 {
+    let limits = ZstdLimits.create(
+        ByteSize.b(1024),
+        ByteSize.b(1024),
+        ByteSize.b(64),
+        0,
+    ) catch { return 1 }
+    let options = ZstdOptions.create(
+        true,
+        ByteSize.b(4),
+        ZstdTrailingPolicy.Concatenated,
+    ) catch { return 2 }
+    let mut decoder = ZstdDecoder.create(limits, options) catch { return 3 }
+    defer decoder.close()
+    decoder.write(rle) catch { return 4 }
+    return match decoder.write(huge_fcs_header) {
+        Ok(_) => fail("unsigned 8-byte FCS overflow accepted"),
+        Err(error) => expect_err("unsigned 8-byte FCS overflow",
+            error, ZstdErr.OutputLimitExceeded,
+        ),
+    }
+}
+
+fn test_concatenated_fcs_output_budget() -> i64 {
+    let hello = fixture_bytes("hello_compressed.zst.hex") catch { return 1 }
+    let rle = fixture_bytes("rle_block.zst.hex") catch { return 2 }
+    let hdr_prefix = hex_decode("28b52ffd20") catch { return 3 }
+    let hdr_fcs = hex_decode("05") catch { return 4 }
+    let second_header = hex_decode("28b52ffd2005") catch { return 5 }
+    let empty_fcs = hex_decode("28b52ffd2000010000") catch { return 6 }
+    let huge_fcs_header = hex_decode("28b52ffdc000ffffffffffffffff") catch { return 7 }
+
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    if test_concat_fcs_header_reject_after_partial_read(hello, hdr_prefix, hdr_fcs) != 0 {
+        return 8
+    }
+    if test_concat_fcs_header_reject_after_full_read(hello, second_header) != 0 {
+        return 9
+    }
+    if test_concat_fcs_within_budget(hello, rle, empty_fcs, 29, true, "concat FCS exact budget") != 0 {
+        return 10
+    }
+    if test_concat_fcs_within_budget(hello, rle, empty_fcs, 40, false, "concat FCS under budget") != 0 {
+        return 11
+    }
+    if test_concat_no_fcs_budget(hello) != 0 {
+        return 12
+    }
+    if test_concat_fcs_unsigned_overflow(rle, huge_fcs_header) != 0 {
+        return 13
+    }
+    if (unsafe { keel_rt_audit_live_handles() }) != handles {
+        return fail("concatenated FCS output budget test leaked a heap handle")
+    }
+    return 0
+}
+
 fn main() -> i64 {
     let vectors = test_vectors()
     if vectors != 0 {
@@ -969,6 +1241,10 @@ fn main() -> i64 {
     let linearity = test_compressed_snapshot_linearity()
     if linearity != 0 {
         return 180 + linearity
+    }
+    let concat_fcs = test_concatenated_fcs_output_budget()
+    if concat_fcs != 0 {
+        return 200 + concat_fcs
     }
     println("zstd_stream DWU 036 PASS")
     return 0
