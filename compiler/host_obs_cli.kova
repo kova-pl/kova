@@ -179,8 +179,25 @@ fn hoc_plan(path: String, mut site: u32) -> Result[Bytes, String] {
     if !have_site || !have_plan || site == 0 || bytes.len() == 0 { bytes.drop(); return Err("lease plan requires site_id and instructions") }
     return Ok(bytes)
 }
-fn hoc_print(response: ObsResponse) -> i64 {
-    if response.json != "" { println(response.json) }
+// Legacy JSON and agent modes share the byte-bounded protocol envelope.
+// Text prints one top-level field per line without losing pagination data.
+fn kova_obs_print_legacy(format: String, json: String) {
+    if format != "text" || !str_starts_with(json, "{") { println(json); return }
+    let paths = Vec[String].new()
+    defer paths.drop()
+    let mut cursor = ObsJsonCursor { text: json, pos: 1 }
+    while cursor.pos < str_len(json) {
+        obs_json_ws(mut cursor)
+        let Some(key) = obs_json_string(mut cursor, true) else { break }
+        if !hoc_json_take(mut cursor, 58) { break }
+        let Some(value) = obs_redact_value(mut cursor, paths.as_slice(), "", obs_secret_key(key), 1) else { break }
+        println(key + " = " + value)
+        if !hoc_json_take(mut cursor, 44) { break }
+    }
+}
+
+fn hoc_print(format: String, response: ObsResponse) -> i64 {
+    if response.json != "" { kova_obs_print_legacy(format, response.json) }
     return if response.status == OBS_OK || response.status == OBS_PARTIAL { 0 } else { 1 }
 }
 // CLI invocations share authenticated checkpoints beside the audit file.
@@ -341,7 +358,7 @@ fn kova_obs_local(exe: String) -> Result[String, String] {
                 if found != "" { return Err("multiple local daemon sockets found, specify --target") }
                 found = host_path_join(directory, entry.name)
             }
-            if found == path { return Ok(path) }
+            if found != "" { return Ok(found) }
         }
     }
     if host_file_stamp(path) == 0 { return Err("no local observability runtime found, specify --target") }
@@ -592,7 +609,7 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
         let paths = Vec[String].new(); defer paths.drop()
         if obs_json_redact(json, false, paths.as_slice()).is_none() { return Err("invalid catalog JSON") }
         if str_len(json) > budget { return Err("catalog exceeds token budget") }
-        println(json); return Ok(if reply.status == OBS_OK || reply.status == OBS_PARTIAL { 0 } else { 1 })
+        kova_obs_print_legacy(format, json); return Ok(if reply.status == OBS_OK || reply.status == OBS_PARTIAL { 0 } else { 1 })
     }
     let token = hoc_hex(get("--token", kova_obs_env("KOVA_OBS_TOKEN", "KEEL_OBS_TOKEN")), 32, false)?; defer token.drop()
     let build = get("--build-id", kova_obs_env("KOVA_OBS_BUILD_ID", "KEEL_OBS_BUILD_ID"))
@@ -615,7 +632,7 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     let mut client = move client_owner; defer obs_client_destroy(move client)
     if card { return kova_obs_live(mut client, options) }
     let checkpoint = audit_path + ".obs-" + str_slice(build_blake3_hex(target + "\n" + obs_hex(auth.as_slice(), 64)), 0, 32)
-    if command == "overview" { return Ok(hoc_print(obs_client_overview(mut client, budget))) }
+    if command == "overview" { return Ok(hoc_print(format, obs_client_overview(mut client, budget))) }
     if command == "open" {
         let mut site: u32 = 0
         let mut instructions = hoc_plan(get("--plan", ""), mut site)?
@@ -636,10 +653,10 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
                 if rollback.status != OBS_OK && rollback.status != OBS_EXPIRED {
                     cli_error(f"checkpoint write failed and rollback failed for remote observability lease {lease.id}. The lease may still be active.")
                 }
-                return Ok(hoc_print(obs_failure(client.build_id, OBS_DENIED, 2048, "checkpoint")))
+                return Ok(hoc_print(format, obs_failure(client.build_id, OBS_DENIED, 2048, "checkpoint")))
             }
         }
-        return Ok(hoc_print(response))
+        return Ok(hoc_print(format, response))
     }
     let lease = hoc_number(get("--lease", ""), 18446744073709551615)?
     let lease_path = checkpoint + f".lease-{lease}"
@@ -648,17 +665,17 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
         // A failed remote close leaves the checkpoint available for retry.
         if response.status == OBS_OK && !hoc_unlink_checkpoint(lease_path, true) {
             cli_error(f"remote observability lease {lease} closed, but its local checkpoint could not be removed")
-            return Ok(hoc_print(obs_failure(client.build_id, OBS_DENIED, 2048, "checkpoint")))
+            return Ok(hoc_print(format, obs_failure(client.build_id, OBS_DENIED, 2048, "checkpoint")))
         }
-        return Ok(hoc_print(response))
+        return Ok(hoc_print(format, response))
     }
     let _restored = hoc_restore_lease(mut client, target, lease_path, lease)
-    if command == "causal-slice" { return Ok(hoc_print(hoc_causal_slice(mut client, target, checkpoint, lease, hoc_number(get("--request-tag", ""), 18446744073709551615)?, budget, get("--cursor", "")))) }
+    if command == "causal-slice" { return Ok(hoc_print(format, hoc_causal_slice(mut client, target, checkpoint, lease, hoc_number(get("--request-tag", ""), 18446744073709551615)?, budget, get("--cursor", "")))) }
     let entity = get("--entity", ""); let colon = hoc_split(entity, 58)
     if colon < 0 { return Err("entity requires id:generation") }
     let id = hoc_number(str_slice(entity, 0, colon), 18446744073709551615)?
     let generation = hoc_number(str_slice(entity, colon + 1, str_len(entity)), 4294967295)?
-    return Ok(hoc_print(obs_client_drill_down(mut client, lease, id, builtin.lossy_to[u32](generation), budget)))
+    return Ok(hoc_print(format, obs_client_drill_down(mut client, lease, id, builtin.lossy_to[u32](generation), budget)))
 }
 // argv includes the executable at index 0 and the subcommand at index 1.
 pub fn host_obs_cli(argv: DomainVec[String]) -> Option[i64] {
