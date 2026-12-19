@@ -181,14 +181,15 @@ static void assert_rejected_and_rolled_back(int fd, uint32_t bad_slab_id, uint32
     close(fd);
 }
 
-static void send_commit_frame(int fd, uint32_t payload_len, const v1_commit_meta_t *meta,
-                              const keel_hp_seg_desc_t *segs, size_t segs_count,
-                              const uint8_t *slab_bytes, size_t slab_len,
-                              const uint8_t *extra_bytes, size_t extra_len) {
+static void send_commit_frame_with_reserved(int fd, uint16_t reserved, uint32_t payload_len,
+                                            const v1_commit_meta_t *meta,
+                                            const keel_hp_seg_desc_t *segs, size_t segs_count,
+                                            const uint8_t *slab_bytes, size_t slab_len,
+                                            const uint8_t *extra_bytes, size_t extra_len) {
     keel_hp_msg_hdr_t hdr = {
         .magic = KEEL_HP_MAGIC,
         .opcode = KEEL_HP_OP_COMMIT_SLAB,
-        .reserved = 0,
+        .reserved = reserved,
         .payload_len = payload_len,
     };
     write_all(fd, &hdr, sizeof(hdr));
@@ -196,6 +197,14 @@ static void send_commit_frame(int fd, uint32_t payload_len, const v1_commit_meta
     if (segs && segs_count > 0) write_all(fd, segs, segs_count * sizeof(*segs));
     if (slab_bytes && slab_len > 0) write_all(fd, slab_bytes, slab_len);
     if (extra_bytes && extra_len > 0) write_all(fd, extra_bytes, extra_len);
+}
+
+static void send_commit_frame(int fd, uint32_t payload_len, const v1_commit_meta_t *meta,
+                              const keel_hp_seg_desc_t *segs, size_t segs_count,
+                              const uint8_t *slab_bytes, size_t slab_len,
+                              const uint8_t *extra_bytes, size_t extra_len) {
+    send_commit_frame_with_reserved(fd, 0, payload_len, meta, segs, segs_count, slab_bytes,
+                                    slab_len, extra_bytes, extra_len);
 }
 
 /* Darwin registers each FDE separately. Model one length-prefixed FDE
@@ -299,6 +308,70 @@ static void test_valid_commit_without_unwind(uintptr_t *out_entry, uint32_t *out
     const keel_hp_slab_t *slab = find_slab_by_id(r.slab_id);
     assert(slab != NULL && slab->committed == 1);
     assert(slab->eh_frame_addr == 0 && slab->eh_frame_size == 0);
+
+    *out_entry = (uintptr_t)r.remote_base;
+    *out_slab_id = r.slab_id;
+    free(image);
+    close(fd);
+    assert(keel_hp_poll_once(&g_ctx, 1000) == -1);
+}
+
+static void test_valid_multistage_rx_ro_rw_commit(uintptr_t *out_entry, uint32_t *out_slab_id) {
+    int fd = dial_and_accept();
+    size_t total_bytes = 3 * g_page;
+    v1_reserve_resp_t r = reserve_slab(fd, total_bytes);
+
+    uint8_t *image = calloc(1, total_bytes);
+    assert(image != NULL);
+    fill_return_imm(image, 33);
+    fill_mock_fde(image + g_page + 32);
+    uint32_t initial_rw_val = 0x12345678u;
+    memcpy(image + 2 * g_page, &initial_rw_val, sizeof(initial_rw_val));
+
+    keel_hp_seg_desc_t segs[3] = {
+        {.page_offset = 0, .page_bytes = g_page, .prot_kind = KEEL_HP_PROT_RX, .pad = 0},
+        {.page_offset = g_page, .page_bytes = g_page, .prot_kind = KEEL_HP_PROT_RO, .pad = 0},
+        {.page_offset = 2 * g_page, .page_bytes = g_page, .prot_kind = KEEL_HP_PROT_RW, .pad = 0},
+    };
+    v1_commit_meta_t meta = {
+        .slab_id = r.slab_id,
+        .slot_index = 7,
+        .entry_addr = r.remote_base,
+        .eh_frame_addr = r.remote_base + g_page + 32,
+        .eh_frame_size = 64,
+        .num_segs = 3,
+        .pad = 0,
+    };
+    uint32_t payload_len = (uint32_t)(sizeof(meta) + sizeof(segs) + total_bytes);
+    int reg_before = g_register_frame_calls;
+
+    send_commit_frame(fd, payload_len, &meta, segs, 3, image, total_bytes, NULL, 0);
+    assert(keel_hp_poll_once(&g_ctx, 1000) == 1);
+
+    v1_commit_ack_t ack;
+    assert(read_all(fd, &ack, sizeof(ack)) == 0);
+    assert(ack.status == 0 && ack.active_epoch == 3);
+    assert(atomic_load(&g_ctx.epoch) == 3);
+    assert(g_ctx.in_flight_slab_id == 0);
+    assert(keel_hp_slot_entry(&g_ctx, 7) == (uintptr_t)r.remote_base);
+    assert(call_entry_if_supported(keel_hp_slot_entry(&g_ctx, 7), 33));
+
+    /* Verify RW data segment remains readable and writable. */
+    uint32_t *rw_cell = (uint32_t *)(uintptr_t)(r.remote_base + 2 * g_page);
+    assert(*rw_cell == 0x12345678u);
+    *rw_cell = 0x87654321u;
+    assert(*rw_cell == 0x87654321u);
+
+    const keel_hp_slab_t *slab = find_slab_by_id(r.slab_id);
+    assert(slab != NULL && slab->committed == 1);
+    assert(slab->eh_frame_addr == (uintptr_t)(r.remote_base + g_page + 32));
+    assert(slab->eh_frame_size == 64);
+#if defined(__GNUC__) || defined(__clang__)
+    assert(g_register_frame_calls == reg_before + 1);
+    assert(g_last_registered_frame == (const void *)(uintptr_t)meta.eh_frame_addr);
+#else
+    (void)reg_before;
+#endif
 
     *out_entry = (uintptr_t)r.remote_base;
     *out_slab_id = r.slab_id;
@@ -478,13 +551,106 @@ static void test_invalid_unwind_and_entry_ranges(uintptr_t prev_entry, uint64_t 
     free(image);
 }
 
+static void test_invalid_segment_layouts_and_metadata(uintptr_t prev_entry, uint64_t prev_epoch,
+                                                      size_t prev_active_slabs, int prev_ret_val) {
+    size_t max_bytes = 3 * g_page;
+    uint8_t *image = calloc(1, max_bytes);
+    assert(image != NULL);
+    fill_return_imm(image, 88);
+
+    for (int mode = 0; mode < 11; ++mode) {
+        size_t total_bytes = (mode == 7) ? (3 * g_page) : (2 * g_page);
+        int fd = dial_and_accept();
+        v1_reserve_resp_t r = reserve_slab(fd, total_bytes);
+        int reg_before = g_register_frame_calls;
+
+        uint16_t hdr_reserved = 0;
+        keel_hp_seg_desc_t segs[3];
+        memset(segs, 0, sizeof(segs));
+        uint32_t num_segs = 2;
+        segs[0] = (keel_hp_seg_desc_t){
+            .page_offset = 0, .page_bytes = g_page, .prot_kind = KEEL_HP_PROT_RX, .pad = 0};
+        segs[1] = (keel_hp_seg_desc_t){
+            .page_offset = g_page, .page_bytes = g_page, .prot_kind = KEEL_HP_PROT_RO, .pad = 0};
+
+        v1_commit_meta_t meta = {
+            .slab_id = r.slab_id,
+            .slot_index = 7,
+            .entry_addr = r.remote_base,
+            .eh_frame_addr = 0,
+            .eh_frame_size = 0,
+            .num_segs = num_segs,
+            .pad = 0,
+        };
+
+        switch (mode) {
+        case 0: /* non-zero header reserved */
+            hdr_reserved = 1;
+            break;
+        case 1: /* non-zero meta.pad */
+            meta.pad = 1;
+            break;
+        case 2: /* non-zero seg.pad */
+            segs[1].pad = 1;
+            break;
+        case 3: /* invalid prot_kind below RO (0) */
+            segs[1].prot_kind = 0;
+            break;
+        case 4: /* invalid prot_kind above RX (4) */
+            segs[1].prot_kind = 4;
+            break;
+        case 5: /* incomplete trailing coverage (leaves second page uncovered) */
+            num_segs = 1;
+            meta.num_segs = 1;
+            break;
+        case 6: /* leading gap (starts at page 1 instead of 0) */
+            num_segs = 1;
+            meta.num_segs = 1;
+            segs[0].page_offset = g_page;
+            meta.entry_addr = r.remote_base + g_page;
+            break;
+        case 7: /* middle gap between segments */
+            segs[1].page_offset = 2 * g_page;
+            break;
+        case 8: /* overlapping duplicate page ownership (RX + RW on page 0) */
+            segs[1].page_offset = 0;
+            segs[1].page_bytes = g_page;
+            segs[1].prot_kind = KEEL_HP_PROT_RW;
+            break;
+        case 9: /* partial overlap ([0, 2*page) RX and [page, 2*page) RW) */
+            segs[0].page_bytes = 2 * g_page;
+            segs[1].page_offset = g_page;
+            segs[1].page_bytes = g_page;
+            segs[1].prot_kind = KEEL_HP_PROT_RW;
+            break;
+        case 10: /* out-of-order segments ([page, 2*page) RO before [0, page) RX) */
+            segs[0] = (keel_hp_seg_desc_t){.page_offset = g_page,
+                                           .page_bytes = g_page,
+                                           .prot_kind = KEEL_HP_PROT_RO,
+                                           .pad = 0};
+            segs[1] = (keel_hp_seg_desc_t){
+                .page_offset = 0, .page_bytes = g_page, .prot_kind = KEEL_HP_PROT_RX, .pad = 0};
+            break;
+        }
+
+        uint32_t payload_len =
+            (uint32_t)(sizeof(meta) + (size_t)num_segs * sizeof(keel_hp_seg_desc_t) + total_bytes);
+        send_commit_frame_with_reserved(fd, hdr_reserved, payload_len, &meta, segs, num_segs, image,
+                                        total_bytes, NULL, 0);
+        assert_rejected_and_rolled_back(fd, r.slab_id, 7, prev_entry, prev_epoch, prev_active_slabs,
+                                        reg_before, prev_ret_val);
+    }
+
+    free(image);
+}
+
 static void test_reconnect_and_commit_after_failures(uintptr_t prev_entry, uint32_t prev_slab_id) {
     /* Pin the previously committed slab so it remains valid during replacement. */
     uint32_t pinned_id = keel_hp_pin_slot_scc(&g_ctx, 7);
     assert(pinned_id == prev_slab_id);
 
     int fd = dial_and_accept();
-    size_t total_bytes = 2 * g_page;
+    size_t total_bytes = 3 * g_page;
     v1_reserve_resp_t r = reserve_slab(fd, total_bytes);
 
     uint8_t *image = calloc(1, total_bytes);
@@ -492,34 +658,35 @@ static void test_reconnect_and_commit_after_failures(uintptr_t prev_entry, uint3
     fill_return_imm(image, 42);
     fill_mock_fde(image + g_page);
 
-    keel_hp_seg_desc_t segs[2] = {
+    keel_hp_seg_desc_t segs[3] = {
         {.page_offset = 0, .page_bytes = g_page, .prot_kind = KEEL_HP_PROT_RX, .pad = 0},
         {.page_offset = g_page, .page_bytes = g_page, .prot_kind = KEEL_HP_PROT_RO, .pad = 0},
+        {.page_offset = 2 * g_page, .page_bytes = g_page, .prot_kind = KEEL_HP_PROT_RW, .pad = 0},
     };
-    /* Exact full-segment unwind interval should be accepted. */
+    /* Exact full-segment unwind interval should be accepted alongside RW data. */
     v1_commit_meta_t meta = {
         .slab_id = r.slab_id,
         .slot_index = 7,
         .entry_addr = r.remote_base,
         .eh_frame_addr = r.remote_base + g_page,
         .eh_frame_size = g_page,
-        .num_segs = 2,
+        .num_segs = 3,
         .pad = 0,
     };
     uint32_t payload_len = (uint32_t)(sizeof(meta) + sizeof(segs) + total_bytes);
     int reg_before = g_register_frame_calls;
 
-    send_commit_frame(fd, payload_len, &meta, segs, 2, image, total_bytes, NULL, 0);
+    send_commit_frame(fd, payload_len, &meta, segs, 3, image, total_bytes, NULL, 0);
     assert(keel_hp_poll_once(&g_ctx, 1000) == 1);
 
     v1_commit_ack_t ack;
     assert(read_all(fd, &ack, sizeof(ack)) == 0);
-    assert(ack.status == 0 && ack.active_epoch == 3);
-    assert(atomic_load(&g_ctx.epoch) == 3);
+    assert(ack.status == 0 && ack.active_epoch == 4);
+    assert(atomic_load(&g_ctx.epoch) == 4);
     assert(keel_hp_slot_entry(&g_ctx, 7) == (uintptr_t)r.remote_base);
     assert(call_entry_if_supported(keel_hp_slot_entry(&g_ctx, 7), 42));
     /* Old pinned version stays valid until released. */
-    assert(call_entry_if_supported(prev_entry, 22));
+    assert(call_entry_if_supported(prev_entry, 33));
 #if defined(__GNUC__) || defined(__clang__)
     assert(g_register_frame_calls == reg_before + 1);
     assert(g_last_registered_frame == (const void *)(uintptr_t)meta.eh_frame_addr);
@@ -558,12 +725,18 @@ int main(void) {
     assert(g_last_deregistered_frame != NULL);
 #endif
 
+    uintptr_t entry3 = 0;
+    uint32_t slab3 = 0;
+    test_valid_multistage_rx_ro_rw_commit(&entry3, &slab3);
+    assert(find_slab_by_id(slab2) == NULL);
+
     size_t active_before = count_active_slabs();
     assert(active_before == 1);
 
-    test_invalid_payload_lengths(entry2, 2, active_before, 22);
-    test_invalid_unwind_and_entry_ranges(entry2, 2, active_before, 22);
-    test_reconnect_and_commit_after_failures(entry2, slab2);
+    test_invalid_payload_lengths(entry3, 3, active_before, 33);
+    test_invalid_unwind_and_entry_ranges(entry3, 3, active_before, 33);
+    test_invalid_segment_layouts_and_metadata(entry3, 3, active_before, 33);
+    test_reconnect_and_commit_after_failures(entry3, slab3);
 
     keel_hp_shutdown(&g_ctx, g_sock_path);
     char lock_path[sizeof(g_sock_path) + 8];
