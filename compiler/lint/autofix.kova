@@ -7,21 +7,31 @@ import host_platform
 import runtime_abi
 import lint.model
 import lint.registry
-import std.bytes.{Bytes}
-import std.collections.{Vec}
-import std.mem.{ByteSize, ArenaMgr}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.mem.{ArenaMgr}
 import std.text.{starts_with}
 
 fn driver_lint_fixable(item: DriverToolDiagnostic) -> bool {
     return lint_rule_spec(item.code).machine_applicable && item.fix_title != "" && (item.fix_start != item.fix_end || item.fix_replacement != "")
 }
 
-fn driver_lint_edits(report: DriverLintRun, path: String, length: i64) -> Vec[DriverToolDiagnostic] {
-    let edits = Vec[DriverToolDiagnostic].new()
+fn driver_lint_utf8_boundary(original: DomainBytes, offset: i64) -> bool {
+    let length = original.len()
+    if offset < 0 || offset > length { return false }
+    if offset == 0 || offset == length { return true }
+    let byte = original.at(offset) ?? { return false }
+    return byte < 128 || byte >= 192
+}
+
+fn driver_lint_edits(report: DriverLintRun, path: String, original: DomainBytes) -> DomainVec[DriverToolDiagnostic] {
+    let length = original.len()
+    let edits = DomainVec[DriverToolDiagnostic].new()
     for warning in report.warnings {
         let item = warning.diagnostic
         if warning.ack_status == "unacked" && item.file == path && driver_lint_fixable(item) && item.fix_start >= 0 &&
-            item.fix_start <= item.fix_end && item.fix_end <= length {
+            item.fix_start <= item.fix_end && item.fix_end <= length &&
+            driver_lint_utf8_boundary(original, item.fix_start) && driver_lint_utf8_boundary(original, item.fix_end) {
             edits.push(item)
         }
     }
@@ -34,39 +44,54 @@ fn driver_lint_edits(report: DriverLintRun, path: String, length: i64) -> Vec[Dr
     return edits
 }
 
-fn driver_lint_apply_fixes(report: DriverLintRun, originals: Vec[Bytes],
+@allow(W1210, reason: "Edit scratch scales with one file and retires before the next file")
+fn driver_lint_apply_fixes(report: DriverLintRun, originals: DomainVec[DomainBytes],
     analyze: fn(String, String, DriverLintAnalysisOutput) -> Result[String, String]) -> i64 {
     let mut applied = 0
     for index in 0..report.files.len() {
-        let scratch = ArenaMgr.create(ByteSize.b(9223372036854775807))
+        let scratch = ArenaMgr.unbounded()
         defer scratch.destroy()
         with (mem: scratch) {
             let path = report.files.index_get(index)
             let original = originals.index_get(index)
             let length = original.len()
-            let edits = driver_lint_edits(report, path, length)
+            let edits = driver_lint_edits(report, path, original)
             defer edits.drop()
             if edits.is_empty() { continue }
             let source = original.to_str() catch { continue }
             let mut offset = 0
             let mut count = 0
             let mut candidate = ""
-            let mut prior_start = -1
-            let mut prior_end = -1
-            let mut prior_replacement = ""
-            for edit in edits {
-                if edit.fix_start < offset || (edit.fix_start == prior_start &&
-                    edit.fix_end == prior_end && edit.fix_replacement == prior_replacement) { continue }
+            let mut edit_index = 0
+            while edit_index < edits.len() {
+                let edit = edits.index_get(edit_index)
+                if edit.fix_start == edit.fix_end {
+                    let pos = edit.fix_start
+                    let mut group_end = edit_index + 1
+                    let mut conflict = false
+                    while group_end < edits.len() {
+                        let next = edits.index_get(group_end)
+                        if next.fix_start != pos || next.fix_end != pos { break }
+                        if next.fix_replacement != edit.fix_replacement { conflict = true }
+                        group_end += 1
+                    }
+                    edit_index = group_end
+                    if pos < offset || conflict { continue }
+                    candidate = candidate + str_slice(source, offset, pos) + edit.fix_replacement
+                    offset = pos
+                    count += 1
+                    continue
+                }
+                edit_index += 1
+                if edit.fix_start < offset { continue }
                 candidate = candidate + str_slice(source, offset, edit.fix_start) + edit.fix_replacement
                 offset = edit.fix_end
-                prior_start = edit.fix_start
-                prior_end = edit.fix_end
-                prior_replacement = edit.fix_replacement
                 count += 1
             }
+            if count == 0 { continue }
             candidate = candidate + str_slice(source, offset, length)
             if candidate == source { continue }
-            let validation = Vec[DriverToolDiagnostic].new()
+            let validation = DomainVec[DriverToolDiagnostic].new()
             defer validation.drop()
             let _context = analyze(path, candidate, DriverLintAnalysisOutput { findings: validation }) catch { continue }
             let mut passed = true

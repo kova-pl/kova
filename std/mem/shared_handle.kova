@@ -1,0 +1,690 @@
+//! M25-A Top-Down Lifecycle Manager: `LocalHandle[T]` / `LocalWeak[T]` (single-thread zero-lock)
+//! and `SharedHandle[T]` / `WeakHandle[T]` (cross-coroutine atomic refcount + cooperative mutex).
+//! Both support deterministic `close()` to break reference cycles / release resources eagerly
+//! before the last handle drops, and use the implicit strong-group weak-ref protocol so weak
+//! cycles never leak or UAF.
+
+package std.mem
+
+import core.atomic.{atomic_cmpxchg_u64_raw, atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
+import std.internal.sync.{CoMutex}
+import std.mem.{__alloc_state, __free_state}
+
+const U64_DEC_ONE: u64 = 18446744073709551615
+
+const LOCAL_HDR_SIZE: i64 = 40
+const LOCAL_OFF_STRONG: i64 = 0
+const LOCAL_OFF_WEAK: i64 = 8
+const LOCAL_OFF_FLAGS: i64 = 16
+const LOCAL_OFF_PAYLOAD: i64 = 24
+const LOCAL_OFF_RAW: i64 = 32
+
+const LOCAL_FLAG_CLOSED: i64 = 1
+const LOCAL_FLAG_MUT_BORROWED: i64 = 2
+const LOCAL_READ_STEP: i64 = 4
+
+const SHARED_HDR_SIZE: i64 = 64
+const SHARED_OFF_STRONG: i64 = 0
+const SHARED_OFF_WEAK: i64 = 8
+const SHARED_OFF_CLOSED: i64 = 16
+const SHARED_OFF_PAYLOAD: i64 = 24
+const SHARED_OFF_RAW: i64 = 32
+const SHARED_OFF_GATE: i64 = 40
+
+pub enum HandleError {
+    Closed,
+    AlreadyClosed,
+    BorrowConflict,
+    WouldBlock,
+    OutOfMemory,
+}
+
+pub type HandleErr = HandleError
+
+@pure
+@no_alloc
+@no_suspend
+fn cell_payload_align[T]() -> i64 {
+    let a = alignof[T]()
+    return if a > 8 { a } else { 8 }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn cell_payload_size[T]() -> i64 {
+    let s = sizeof[T]()
+    return if s > 0 { s } else { 1 }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn cell_load_i64(addr: i64, offset: i64) -> i64 {
+    return unsafe { ptr_load[i64](addr + offset, 0) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn cell_store_i64(addr: i64, offset: i64, val: i64) -> void {
+    unsafe { ptr_store[i64](addr + offset, 0, val) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn cell_payload_ptr[T](payload_addr: i64) -> *mut T {
+    return unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](payload_addr)) }
+}
+
+// ── A. Single-Thread Zero-Lock: LocalHandle[T] + LocalWeak[T] ───────────────
+
+/// Single-thread ref-counted interior-mutable handle with ZERO atomic/mutex overhead,
+/// runtime reentrancy borrow guards, and eager `close()` teardown.
+@unique
+pub struct LocalHandle[T] {
+    cell: i64,
+}
+
+/// Non-owning weak reference to a `LocalHandle[T]` control block.
+@unique
+pub struct LocalWeak[T] {
+    cell: i64,
+}
+
+impl[T] LocalHandle[T] {
+    /// Fallible allocation of a new `LocalHandle[T]`.
+    pub fn try_new(move value: T) -> Result[LocalHandle[T], HandleError] {
+        let align = cell_payload_align[T]()
+        let size = cell_payload_size[T]()
+        let header_padded = ((LOCAL_HDR_SIZE + align - 1) / align) * align
+        let Some(body) = header_padded.checked_add(size) else { return Err(HandleError.OutOfMemory) }
+        let Some(total) = body.checked_add(align) else { return Err(HandleError.OutOfMemory) }
+        let raw = __alloc_state(total)
+        if raw == 0 {
+            return Err(HandleError.OutOfMemory)
+        }
+        let base = (raw + align - 1) & (-align)
+        let payload_addr = base + header_padded
+        cell_store_i64(base, LOCAL_OFF_STRONG, 1)
+        cell_store_i64(base, LOCAL_OFF_WEAK, 1)
+        cell_store_i64(base, LOCAL_OFF_FLAGS, 0)
+        cell_store_i64(base, LOCAL_OFF_PAYLOAD, payload_addr)
+        cell_store_i64(base, LOCAL_OFF_RAW, raw)
+        let dst = cell_payload_ptr[T](payload_addr)
+        unsafe { *dst = move value }
+        return Ok(LocalHandle[T] { cell: base })
+    }
+
+    /// Create a new single-thread `LocalHandle[T]`.
+    pub fn new(move value: T) -> LocalHandle[T] {
+        return LocalHandle[T].try_new(move value) catch {
+            assert_msg(false, "LocalHandle allocation failed")
+            LocalHandle[T] { cell: 0 }
+        }
+    }
+
+    /// Clone the strong handle (non-atomic refcount increment).
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn clone_handle(self) -> LocalHandle[T] {
+        let strong = cell_load_i64(self.cell, LOCAL_OFF_STRONG)
+        cell_store_i64(self.cell, LOCAL_OFF_STRONG, strong + 1)
+        return LocalHandle[T] { cell: self.cell }
+    }
+
+    /// Spec alias for `clone_handle`.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn retain(self) -> LocalHandle[T] {
+        return self.clone_handle()
+    }
+
+    /// Create a non-owning `LocalWeak[T]` reference that does not keep `T` alive.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn downgrade(self) -> LocalWeak[T] {
+        let weak = cell_load_i64(self.cell, LOCAL_OFF_WEAK)
+        cell_store_i64(self.cell, LOCAL_OFF_WEAK, weak + 1)
+        return LocalWeak[T] { cell: self.cell }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn strong_count(self) -> i64 {
+        if self.cell == 0 { return 0 }
+        return cell_load_i64(self.cell, LOCAL_OFF_STRONG)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn weak_count(self) -> i64 {
+        if self.cell == 0 { return 0 }
+        let strong = cell_load_i64(self.cell, LOCAL_OFF_STRONG)
+        let weak = cell_load_i64(self.cell, LOCAL_OFF_WEAK)
+        return if strong > 0 && weak > 0 { weak - 1 } else { weak }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn is_closed(self) -> bool {
+        if self.cell == 0 { return true }
+        return (cell_load_i64(self.cell, LOCAL_OFF_FLAGS) & LOCAL_FLAG_CLOSED) != 0
+    }
+
+    /// Shared read-only borrow with runtime check against concurrent mutable borrow.
+    @inline(always)
+    @effects_of(f)
+    pub fn with_ref[R](self, f: fn(T) -> R) -> Result[R, HandleError] {
+        let flags = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
+        if (flags & LOCAL_FLAG_CLOSED) != 0 {
+            return Err(HandleError.Closed)
+        }
+        if (flags & LOCAL_FLAG_MUT_BORROWED) != 0 {
+            return Err(HandleError.BorrowConflict)
+        }
+        cell_store_i64(self.cell, LOCAL_OFF_FLAGS, flags + LOCAL_READ_STEP)
+        defer {
+            let cur = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
+            cell_store_i64(self.cell, LOCAL_OFF_FLAGS, cur - LOCAL_READ_STEP)
+        }
+        let payload = cell_payload_ptr[T](cell_load_i64(self.cell, LOCAL_OFF_PAYLOAD))
+        return Ok(unsafe { f(*payload) })
+    }
+
+    /// Spec alias for `with_ref`.
+    @inline(always)
+    @effects_of(f)
+    pub fn with[R](self, f: fn(T) -> R) -> Result[R, HandleError] {
+        return self.with_ref[R](f)
+    }
+
+    /// Shared read-only borrow passing a borrowed argument (enables passing `@unique` values without capture).
+    @inline(always)
+    @effects_of(f)
+    pub fn with_ref_arg[A, R](self, mut arg: A, f: fn(T, A) -> R) -> Result[R, HandleError] {
+        let flags = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
+        if (flags & LOCAL_FLAG_CLOSED) != 0 {
+            return Err(HandleError.Closed)
+        }
+        if (flags & LOCAL_FLAG_MUT_BORROWED) != 0 {
+            return Err(HandleError.BorrowConflict)
+        }
+        cell_store_i64(self.cell, LOCAL_OFF_FLAGS, flags + LOCAL_READ_STEP)
+        defer {
+            let cur = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
+            cell_store_i64(self.cell, LOCAL_OFF_FLAGS, cur - LOCAL_READ_STEP)
+        }
+        let payload = cell_payload_ptr[T](cell_load_i64(self.cell, LOCAL_OFF_PAYLOAD))
+        return Ok(unsafe { f(*payload, arg) })
+    }
+
+    /// Exclusive mutable borrow guarded by a runtime reentrancy flag (never aliases UB).
+    @inline(always)
+    @effects_of(f)
+    pub fn try_with_mut[R](self, f: fn(mut T) -> R) -> Result[R, HandleError] {
+        let flags = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
+        if (flags & LOCAL_FLAG_CLOSED) != 0 {
+            return Err(HandleError.Closed)
+        }
+        if flags != 0 {
+            return Err(HandleError.BorrowConflict)
+        }
+        cell_store_i64(self.cell, LOCAL_OFF_FLAGS, LOCAL_FLAG_MUT_BORROWED)
+        defer {
+            let cur = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
+            cell_store_i64(self.cell, LOCAL_OFF_FLAGS, cur & (~LOCAL_FLAG_MUT_BORROWED))
+        }
+        let payload = cell_payload_ptr[T](cell_load_i64(self.cell, LOCAL_OFF_PAYLOAD))
+        return Ok(unsafe { f(mut *payload) })
+    }
+
+    /// Exclusive mutable borrow passing a borrowed argument (enables accessing/cloning `@unique` handles).
+    @inline(always)
+    @effects_of(f)
+    pub fn with_mut_arg[A, R](self, mut arg: A, f: fn(mut T, A) -> R) -> Result[R, HandleError] {
+        let flags = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
+        if (flags & LOCAL_FLAG_CLOSED) != 0 {
+            return Err(HandleError.Closed)
+        }
+        if flags != 0 {
+            return Err(HandleError.BorrowConflict)
+        }
+        cell_store_i64(self.cell, LOCAL_OFF_FLAGS, LOCAL_FLAG_MUT_BORROWED)
+        defer {
+            let cur = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
+            cell_store_i64(self.cell, LOCAL_OFF_FLAGS, cur & (~LOCAL_FLAG_MUT_BORROWED))
+        }
+        let payload = cell_payload_ptr[T](cell_load_i64(self.cell, LOCAL_OFF_PAYLOAD))
+        return Ok(unsafe { f(mut *payload, arg) })
+    }
+
+    /// Exclusive mutable borrow (alias for `try_with_mut`).
+    @inline(always)
+    @effects_of(f)
+    pub fn with_mut[R](self, f: fn(mut T) -> R) -> Result[R, HandleError] {
+        return self.try_with_mut[R](f)
+    }
+
+    /// Deterministically drop the inner `T` immediately (breaking strong reference cycles).
+    /// Fails with `BorrowConflict` if called while an active borrow closure is on the stack.
+    pub fn close(self) -> Result[void, HandleError] {
+        let flags = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
+        if (flags & LOCAL_FLAG_CLOSED) != 0 {
+            return Err(HandleError.AlreadyClosed)
+        }
+        if flags != 0 {
+            return Err(HandleError.BorrowConflict)
+        }
+        // Mark closed BEFORE running T::drop to prevent double-drop or reentrant access.
+        cell_store_i64(self.cell, LOCAL_OFF_FLAGS, LOCAL_FLAG_CLOSED)
+        let payload = cell_payload_ptr[T](cell_load_i64(self.cell, LOCAL_OFF_PAYLOAD))
+        unsafe { builtin.drop_in_place[T](*payload) }
+        return Ok(void)
+    }
+}
+
+impl[T] Drop for LocalHandle[T] {
+    fn drop(move self) -> void {
+        let LocalHandle { cell: cell } = move self
+        if cell == 0 {
+            return
+        }
+        let strong = cell_load_i64(cell, LOCAL_OFF_STRONG) - 1
+        cell_store_i64(cell, LOCAL_OFF_STRONG, strong)
+        if strong == 0 {
+            let flags = cell_load_i64(cell, LOCAL_OFF_FLAGS)
+            if (flags & LOCAL_FLAG_CLOSED) == 0 {
+                cell_store_i64(cell, LOCAL_OFF_FLAGS, flags | LOCAL_FLAG_CLOSED)
+                let payload = cell_payload_ptr[T](cell_load_i64(cell, LOCAL_OFF_PAYLOAD))
+                unsafe { builtin.drop_in_place[T](*payload) }
+            }
+            let weak = cell_load_i64(cell, LOCAL_OFF_WEAK) - 1
+            cell_store_i64(cell, LOCAL_OFF_WEAK, weak)
+            if weak == 0 {
+                let raw = cell_load_i64(cell, LOCAL_OFF_RAW)
+                __free_state(raw)
+            }
+        }
+    }
+}
+
+impl[T] LocalWeak[T] {
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn clone_weak(self) -> LocalWeak[T] {
+        if self.cell != 0 {
+            let weak = cell_load_i64(self.cell, LOCAL_OFF_WEAK)
+            cell_store_i64(self.cell, LOCAL_OFF_WEAK, weak + 1)
+        }
+        return LocalWeak[T] { cell: self.cell }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn strong_count(self) -> i64 {
+        if self.cell == 0 { return 0 }
+        return cell_load_i64(self.cell, LOCAL_OFF_STRONG)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn is_alive(self) -> bool {
+        if self.cell == 0 { return false }
+        let strong = cell_load_i64(self.cell, LOCAL_OFF_STRONG)
+        let flags = cell_load_i64(self.cell, LOCAL_OFF_FLAGS)
+        return strong > 0 && (flags & LOCAL_FLAG_CLOSED) == 0
+    }
+
+    /// Upgrade to a strong `LocalHandle[T]` if the inner value is still alive and open.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn upgrade(self) -> Option[LocalHandle[T]] {
+        if !self.is_alive() {
+            return None
+        }
+        let strong = cell_load_i64(self.cell, LOCAL_OFF_STRONG)
+        cell_store_i64(self.cell, LOCAL_OFF_STRONG, strong + 1)
+        return Some(LocalHandle[T] { cell: self.cell })
+    }
+}
+
+impl[T] Drop for LocalWeak[T] {
+    fn drop(move self) -> void {
+        let LocalWeak { cell: cell } = move self
+        if cell == 0 {
+            return
+        }
+        let weak = cell_load_i64(cell, LOCAL_OFF_WEAK) - 1
+        cell_store_i64(cell, LOCAL_OFF_WEAK, weak)
+        if weak == 0 {
+            let raw = cell_load_i64(cell, LOCAL_OFF_RAW)
+            __free_state(raw)
+        }
+    }
+}
+
+// ── B. Cross-Coroutine Thread-Safe: SharedHandle[T] + WeakHandle[T] ─────────
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn shared_word(cell: i64, offset: i64) -> usize {
+    return builtin.lossy_to[usize](cell + offset)
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn shared_gate(cell: i64) -> CoMutex {
+    return unsafe { ptr_load[CoMutex](cell + SHARED_OFF_GATE, 0) }
+}
+
+/// Cross-coroutine thread-safe handle backed by atomic refcounts and a cooperative `CoMutex`.
+@unique
+pub struct SharedHandle[T] {
+    cell: i64,
+}
+
+/// Non-owning thread-safe weak reference to a `SharedHandle[T]` control block.
+@unique
+pub struct WeakHandle[T] {
+    cell: i64,
+}
+
+impl[T] SharedHandle[T] {
+    /// Fallible allocation of a new `SharedHandle[T]`.
+    pub fn try_new(move value: T) -> Result[SharedHandle[T], HandleError] {
+        let align = cell_payload_align[T]()
+        let size = cell_payload_size[T]()
+        let header_padded = ((SHARED_HDR_SIZE + align - 1) / align) * align
+        let Some(body) = header_padded.checked_add(size) else { return Err(HandleError.OutOfMemory) }
+        let Some(total) = body.checked_add(align) else { return Err(HandleError.OutOfMemory) }
+        let Some(gate) = CoMutex.try_create() else {
+            return Err(HandleError.OutOfMemory)
+        }
+        let raw = __alloc_state(total)
+        if raw == 0 {
+            gate.destroy()
+            return Err(HandleError.OutOfMemory)
+        }
+        let base = (raw + align - 1) & (-align)
+        let payload_addr = base + header_padded
+        atomic_store_u64(shared_word(base, SHARED_OFF_STRONG), 1, .Relaxed)
+        atomic_store_u64(shared_word(base, SHARED_OFF_WEAK), 1, .Relaxed)
+        atomic_store_u64(shared_word(base, SHARED_OFF_CLOSED), 0, .Relaxed)
+        cell_store_i64(base, SHARED_OFF_PAYLOAD, payload_addr)
+        cell_store_i64(base, SHARED_OFF_RAW, raw)
+        unsafe { ptr_store[CoMutex](base + SHARED_OFF_GATE, 0, gate) }
+        let dst = cell_payload_ptr[T](payload_addr)
+        unsafe { *dst = move value }
+        return Ok(SharedHandle[T] { cell: base })
+    }
+
+    /// Create a new cross-coroutine `SharedHandle[T]`.
+    pub fn new(move value: T) -> SharedHandle[T] {
+        return SharedHandle[T].try_new(move value) catch {
+            assert_msg(false, "SharedHandle allocation failed")
+            SharedHandle[T] { cell: 0 }
+        }
+    }
+
+    /// Atomically increment the strong reference count and return a cloned handle.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn clone_handle(self) -> SharedHandle[T] {
+        let _ = atomic_fetch_add_u64(shared_word(self.cell, SHARED_OFF_STRONG), 1)
+        return SharedHandle[T] { cell: self.cell }
+    }
+
+    /// Spec alias for `clone_handle`.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn retain(self) -> SharedHandle[T] {
+        return self.clone_handle()
+    }
+
+    /// Atomically create a `WeakHandle[T]` referencing the same control block.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn downgrade(self) -> WeakHandle[T] {
+        let _ = atomic_fetch_add_u64(shared_word(self.cell, SHARED_OFF_WEAK), 1)
+        return WeakHandle[T] { cell: self.cell }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn strong_count(self) -> i64 {
+        if self.cell == 0 { return 0 }
+        return builtin.lossy_to[i64](atomic_load_u64(shared_word(self.cell, SHARED_OFF_STRONG), .Acquire))
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn weak_count(self) -> i64 {
+        if self.cell == 0 { return 0 }
+        let strong = atomic_load_u64(shared_word(self.cell, SHARED_OFF_STRONG), .Acquire)
+        let weak = atomic_load_u64(shared_word(self.cell, SHARED_OFF_WEAK), .Acquire)
+        if strong > 0 && weak > 0 {
+            return builtin.lossy_to[i64](weak - 1)
+        }
+        return builtin.lossy_to[i64](weak)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn is_closed(self) -> bool {
+        if self.cell == 0 { return true }
+        return atomic_load_u64(shared_word(self.cell, SHARED_OFF_CLOSED), .Acquire) != 0
+    }
+
+    /// Acquire the cooperative mutex and invoke `f(mut T)` exclusively.
+    @inline(always)
+    @effects_of(f)
+    pub fn with_lock[R](self, f: fn(mut T) -> R) -> Result[R, HandleError] {
+        let gate = shared_gate(self.cell)
+        gate.lock()
+        defer gate.unlock()
+        if atomic_load_u64(shared_word(self.cell, SHARED_OFF_CLOSED), .Acquire) != 0 {
+            return Err(HandleError.Closed)
+        }
+        let payload = cell_payload_ptr[T](cell_load_i64(self.cell, SHARED_OFF_PAYLOAD))
+        return Ok(unsafe { f(mut *payload) })
+    }
+
+    /// Spec alias for `with_lock`.
+    @inline(always)
+    @effects_of(f)
+    pub fn with_mut[R](self, f: fn(mut T) -> R) -> Result[R, HandleError] {
+        return self.with_lock[R](f)
+    }
+
+    /// Acquire the cooperative mutex and invoke `f(mut T, arg)` with a borrowed extra argument.
+    @inline(always)
+    @effects_of(f)
+    pub fn with_lock_arg[A, R](self, mut arg: A, f: fn(mut T, A) -> R) -> Result[R, HandleError] {
+        let gate = shared_gate(self.cell)
+        gate.lock()
+        defer gate.unlock()
+        if atomic_load_u64(shared_word(self.cell, SHARED_OFF_CLOSED), .Acquire) != 0 {
+            return Err(HandleError.Closed)
+        }
+        let payload = cell_payload_ptr[T](cell_load_i64(self.cell, SHARED_OFF_PAYLOAD))
+        return Ok(unsafe { f(mut *payload, arg) })
+    }
+
+    /// Non-blocking lock acquisition: returns `Err(HandleError.WouldBlock)` if contended.
+    @inline(always)
+    @effects_of(f)
+    pub fn try_with_lock[R](self, f: fn(mut T) -> R) -> Result[R, HandleError] {
+        let gate = shared_gate(self.cell)
+        if !gate.try_lock() {
+            return Err(HandleError.WouldBlock)
+        }
+        defer gate.unlock()
+        if atomic_load_u64(shared_word(self.cell, SHARED_OFF_CLOSED), .Acquire) != 0 {
+            return Err(HandleError.Closed)
+        }
+        let payload = cell_payload_ptr[T](cell_load_i64(self.cell, SHARED_OFF_PAYLOAD))
+        return Ok(unsafe { f(mut *payload) })
+    }
+
+    /// Acquire the cooperative mutex and invoke read-only `f(T)`.
+    @inline(always)
+    @effects_of(f)
+    pub fn with[R](self, f: fn(T) -> R) -> Result[R, HandleError] {
+        let gate = shared_gate(self.cell)
+        gate.lock()
+        defer gate.unlock()
+        if atomic_load_u64(shared_word(self.cell, SHARED_OFF_CLOSED), .Acquire) != 0 {
+            return Err(HandleError.Closed)
+        }
+        let payload = cell_payload_ptr[T](cell_load_i64(self.cell, SHARED_OFF_PAYLOAD))
+        return Ok(unsafe { f(*payload) })
+    }
+
+    /// Alias for `with`.
+    @inline(always)
+    @effects_of(f)
+    pub fn with_ref[R](self, f: fn(T) -> R) -> Result[R, HandleError] {
+        return self.with[R](f)
+    }
+
+    /// Acquire the cooperative mutex and invoke read-only `f(T, arg)` with a borrowed extra argument.
+    @inline(always)
+    @effects_of(f)
+    pub fn with_arg[A, R](self, mut arg: A, f: fn(T, A) -> R) -> Result[R, HandleError] {
+        let gate = shared_gate(self.cell)
+        gate.lock()
+        defer gate.unlock()
+        if atomic_load_u64(shared_word(self.cell, SHARED_OFF_CLOSED), .Acquire) != 0 {
+            return Err(HandleError.Closed)
+        }
+        let payload = cell_payload_ptr[T](cell_load_i64(self.cell, SHARED_OFF_PAYLOAD))
+        return Ok(unsafe { f(*payload, arg) })
+    }
+
+    /// Deterministically close and drop the inner `T` outside the mutex (deadlock-free
+    /// even if `T::drop` touches other handles or breaks a strong reference cycle).
+    pub fn close(self) -> Result[void, HandleError] {
+        let gate = shared_gate(self.cell)
+        gate.lock()
+        if !atomic_cmpxchg_u64_raw(shared_word(self.cell, SHARED_OFF_CLOSED), 0, 1, 0) {
+            gate.unlock()
+            return Err(HandleError.AlreadyClosed)
+        }
+        let payload = cell_payload_ptr[T](cell_load_i64(self.cell, SHARED_OFF_PAYLOAD))
+        let owned = unsafe { *payload }
+        gate.unlock()
+        drop(move owned)
+        return Ok(void)
+    }
+}
+
+impl[T] Drop for SharedHandle[T] {
+    fn drop(move self) -> void {
+        let SharedHandle { cell: cell } = move self
+        if cell == 0 {
+            return
+        }
+        let prev = atomic_fetch_add_u64(shared_word(cell, SHARED_OFF_STRONG), U64_DEC_ONE)
+        if prev == 1 {
+            if atomic_cmpxchg_u64_raw(shared_word(cell, SHARED_OFF_CLOSED), 0, 1, 0) {
+                let payload = cell_payload_ptr[T](cell_load_i64(cell, SHARED_OFF_PAYLOAD))
+                unsafe { builtin.drop_in_place[T](*payload) }
+            }
+            let prev_weak = atomic_fetch_add_u64(shared_word(cell, SHARED_OFF_WEAK), U64_DEC_ONE)
+            if prev_weak == 1 {
+                let gate = shared_gate(cell)
+                let raw = cell_load_i64(cell, SHARED_OFF_RAW)
+                gate.destroy()
+                __free_state(raw)
+            }
+        }
+    }
+}
+
+impl[T] WeakHandle[T] {
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn clone_weak(self) -> WeakHandle[T] {
+        if self.cell != 0 {
+            let _ = atomic_fetch_add_u64(shared_word(self.cell, SHARED_OFF_WEAK), 1)
+        }
+        return WeakHandle[T] { cell: self.cell }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn strong_count(self) -> i64 {
+        if self.cell == 0 { return 0 }
+        return builtin.lossy_to[i64](atomic_load_u64(shared_word(self.cell, SHARED_OFF_STRONG), .Acquire))
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn is_alive(self) -> bool {
+        if self.cell == 0 { return false }
+        let strong = atomic_load_u64(shared_word(self.cell, SHARED_OFF_STRONG), .Acquire)
+        let closed = atomic_load_u64(shared_word(self.cell, SHARED_OFF_CLOSED), .Acquire)
+        return strong > 0 && closed == 0
+    }
+
+    /// Atomically upgrade to a strong `SharedHandle[T]` if strong_count > 0 and not closed.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn upgrade(self) -> Option[SharedHandle[T]] {
+        if self.cell == 0 {
+            return None
+        }
+        let strong_addr = shared_word(self.cell, SHARED_OFF_STRONG)
+        let closed_addr = shared_word(self.cell, SHARED_OFF_CLOSED)
+        while true {
+            let cur = atomic_load_u64(strong_addr, .Acquire)
+            if cur == 0 || atomic_load_u64(closed_addr, .Acquire) != 0 {
+                return None
+            }
+            if atomic_cmpxchg_u64_raw(strong_addr, cur, cur + 1, 0) {
+                return Some(SharedHandle[T] { cell: self.cell })
+            }
+        }
+        return None
+    }
+}
+
+impl[T] Drop for WeakHandle[T] {
+    fn drop(move self) -> void {
+        let WeakHandle { cell: cell } = move self
+        if cell == 0 {
+            return
+        }
+        let prev_weak = atomic_fetch_add_u64(shared_word(cell, SHARED_OFF_WEAK), U64_DEC_ONE)
+        if prev_weak == 1 {
+            let gate = shared_gate(cell)
+            let raw = cell_load_i64(cell, SHARED_OFF_RAW)
+            gate.destroy()
+            __free_state(raw)
+        }
+    }
+}

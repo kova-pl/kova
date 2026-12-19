@@ -45,7 +45,7 @@ impl[K: HashKey, V] LruCache[K, V] {
         if capacity < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
         let Some(total) = builtin.try_to[usize](capacity) else { return Err(CollectionErrorKind.CapacityExceeded) }
         let mut out = LruCache[K, V].new()
-        try out.try_reserve_total(total)
+        out.try_reserve_total(total)?
         return Ok(out)
     }
 
@@ -64,11 +64,11 @@ impl[K: HashKey, V] LruCache[K, V] {
     }
 
     pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, CollectionErrorKind] {
-        let target = try checked_usize_to_i64(capacity)
+        let target = checked_usize_to_i64(capacity)?
         if target <= self.limit { return Ok(void) }
-        try self.index.try_reserve_total(capacity)
-        try self.nodes.try_reserve_total(capacity)
-        try self.values.try_reserve_total(capacity)
+        self.index.try_reserve_total(capacity)?
+        self.nodes.try_reserve_total(capacity)?
+        self.values.try_reserve_total(capacity)?
         self.limit = target
         return Ok(void)
     }
@@ -86,6 +86,12 @@ impl[K: HashKey, V] LruCache[K, V] {
 
     @doc(hidden)
     pub fn index_holes_for_test(self) -> i64 { return self.index.dense_holes_for_test() }
+
+    @doc(hidden)
+    pub fn slot_for_test(self, key: K) -> i64 {
+        let Some(slot) = self.position(key) else { return -1 }
+        return slot
+    }
 
     fn position(self, key: K) -> Option[i64] {
         let Some(view) = self.index.get(key) else { return None }
@@ -158,21 +164,39 @@ impl[K: HashKey, V] LruCache[K, V] {
         return Some(LruEntry[K, V] { key: node.key, value: move value })
     }
 
+    fn reuse_slot(mut self, slot: i64, key: K, move value: V) -> Option[LruEntry[K, V]] {
+        let mut node = self.nodes.index_get(slot)
+        let old_key = node.key
+        let Ok(move old_value) = self.values.replace(slot, move value) else {
+            assert_msg(false, "lru slot out of range")
+            return None
+        }
+        node.key = key
+        self.nodes.index_set(slot, node)
+        let _ = self.index.swap_remove(old_key)
+        let _ = self.index.insert(key, slot)
+        self.promote(slot)
+        return Some(LruEntry[K, V] { key: old_key, value: move old_value })
+    }
+
     /// Return the old pair on replacement, the LRU pair on eviction, or
     /// the offered pair when the cache has no admission budget.
     pub fn put(mut self, key: K, move value: V) -> Option[LruEntry[K, V]] {
-        if self.limit == 0 { return Some(LruEntry[K, V] { key: key, value: move value }) }
-        let displaced: Option[LruEntry[K, V]] = if let Some(index) = self.position(key) {
-            self.detach(index)
-        } else if self.len() == self.limit {
-            self.detach(self.oldest)
-        } else { None }
+        if self.limit == 0 {
+            return Some(LruEntry[K, V] { key: key, value: move value })
+        }
+        if let Some(index) = self.position(key) {
+            return self.reuse_slot(index, key, move value)
+        }
+        if self.len() == self.limit {
+            return self.reuse_slot(self.oldest, key, move value)
+        }
         let slot = self.len()
-        let _ = self.index.insert(key, self.len())
+        let _ = self.index.insert(key, slot)
         self.nodes.push(LruLink[K] { key: key, newer: -1, older: -1 })
         self.values.push(move value)
         self.link_newest(slot)
-        return move displaced
+        return None
     }
 
     pub fn insert(mut self, key: K, move value: V) -> Option[LruEntry[K, V]] {
@@ -352,7 +376,7 @@ impl Evacuable for String {
 impl Evacuable for Bytes {
     fn evacuate_for_cache(self) -> Bytes {
         return match self.evacuate() {
-            Ok(copied) => copied,
+            Ok(move copied) => copied,
             Err(_) => {
                 assert_msg(false, "Bytes evacuation failed")
                 return self

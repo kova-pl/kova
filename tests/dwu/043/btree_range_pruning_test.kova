@@ -1,0 +1,432 @@
+//! DWU 043 differential and O(log N + K) pruning tests for BTreeMap/BTreeSet range collection.
+
+package dwu.w3_043
+
+import std.collections.{Vec}
+import std.collections.btree.{BTreeKey, BTreeMap, BTreeSet}
+import std.fmt.{fmt_i64}
+import std.mem.{__alloc_state, __free_state}
+import std.time.{Instant}
+
+pub struct CountedKey {
+    value: i64,
+    comparisons: i64,
+}
+
+impl BTreeKey for CountedKey {
+    @no_suspend
+    pub fn compare(self, other: CountedKey) -> i64 {
+        unsafe {
+            let count = ptr_load[i64](self.comparisons, 0)
+            ptr_store[i64](self.comparisons, 0, count + 1)
+        }
+        if self.value < other.value { return -1 }
+        if self.value > other.value { return 1 }
+        return 0
+    }
+}
+
+fn make_counted(value: i64, counter: i64) -> CountedKey {
+    return CountedKey { value: value, comparisons: counter }
+}
+
+fn reset_counter(counter: i64) -> void {
+    unsafe { ptr_store[i64](counter, 0, 0) }
+}
+
+fn read_counter(counter: i64) -> i64 {
+    return unsafe { ptr_load[i64](counter, 0) }
+}
+
+fn value_for_key(key: i64) -> i64 {
+    return key * 10 + 3
+}
+
+fn check_differential_pair(mut map: BTreeMap[i64, i64], mut expected_keys: Vec[i64],
+                           start: i64, end: i64) -> void {
+    let ranged = map.range(start, end)
+    let mut expected_count = 0
+    let mut index = 0
+    while index < expected_keys.len() {
+        let key = expected_keys.index_get(index)
+        if key >= start && key < end {
+            assert_msg(expected_count < ranged.len(), "range returned fewer entries than model")
+            let entry = ranged.index_get(expected_count)
+            assert_eq(entry.key, key)
+            assert_eq(entry.value, value_for_key(key))
+            expected_count += 1
+        }
+        index += 1
+    }
+    assert_eq(ranged.len(), expected_count)
+    ranged.drop()
+
+    let inclusive = map.range_inclusive(start, end)
+    expected_count = 0
+    index = 0
+    while index < expected_keys.len() {
+        let key = expected_keys.index_get(index)
+        if key >= start && key <= end {
+            assert_msg(expected_count < inclusive.len(), "range_inclusive returned fewer entries than model")
+            let entry = inclusive.index_get(expected_count)
+            assert_eq(entry.key, key)
+            assert_eq(entry.value, value_for_key(key))
+            expected_count += 1
+        }
+        index += 1
+    }
+    assert_eq(inclusive.len(), expected_count)
+    inclusive.drop()
+}
+
+fn test_empty_and_degenerate_ranges() -> void {
+    let mut empty = BTreeMap[i64, i64].new()
+    let r0 = empty.range(0, 10)
+    assert_eq(r0.len(), 0)
+    assert_eq(r0.capacity(), 0)
+    r0.drop()
+
+    let r1 = empty.range(5, 5)
+    assert_eq(r1.len(), 0)
+    r1.drop()
+
+    let r2 = empty.range(10, 0)
+    assert_eq(r2.len(), 0)
+    r2.drop()
+
+    let ri0 = empty.range_inclusive(0, 10)
+    assert_eq(ri0.len(), 0)
+    assert_eq(ri0.capacity(), 0)
+    ri0.drop()
+
+    let ri1 = empty.range_inclusive(5, 5)
+    assert_eq(ri1.len(), 0)
+    ri1.drop()
+
+    let ri2 = empty.range_inclusive(10, 0)
+    assert_eq(ri2.len(), 0)
+    ri2.drop()
+
+    // Populate and drain all keys so root exists as an empty leaf.
+    let mut k = 0
+    while k < 24 {
+        let _ = empty.insert(k, value_for_key(k))
+        k += 1
+    }
+    k = 0
+    while k < 24 {
+        let _ = empty.remove(k)
+        k += 1
+    }
+    assert_eq(empty.len(), 0)
+    assert_msg(empty.validate(), "drained tree remains valid")
+
+    let drained_r = empty.range(-5, 30)
+    assert_eq(drained_r.len(), 0)
+    drained_r.drop()
+
+    let drained_ri = empty.range_inclusive(-5, 30)
+    assert_eq(drained_ri.len(), 0)
+    drained_ri.drop()
+    empty.drop()
+
+    // Non-empty tree: equal endpoints, reversed intervals, absent bounds.
+    let mut map = BTreeMap[i64, i64].new()
+    k = 0
+    while k < 30 {
+        let _ = map.insert(k * 2, value_for_key(k * 2))
+        k += 1
+    }
+
+    let eq_half_present = map.range(10, 10)
+    assert_eq(eq_half_present.len(), 0)
+    eq_half_present.drop()
+
+    let eq_half_absent = map.range(11, 11)
+    assert_eq(eq_half_absent.len(), 0)
+    eq_half_absent.drop()
+
+    let eq_closed_present = map.range_inclusive(10, 10)
+    assert_eq(eq_closed_present.len(), 1)
+    assert_eq(eq_closed_present.index_get(0).key, 10)
+    assert_eq(eq_closed_present.index_get(0).value, value_for_key(10))
+    eq_closed_present.drop()
+
+    let eq_closed_absent = map.range_inclusive(11, 11)
+    assert_eq(eq_closed_absent.len(), 0)
+    eq_closed_absent.drop()
+
+    let rev_half = map.range(40, 10)
+    assert_eq(rev_half.len(), 0)
+    rev_half.drop()
+
+    let rev_closed = map.range_inclusive(40, 10)
+    assert_eq(rev_closed.len(), 0)
+    rev_closed.drop()
+
+    let below = map.range_inclusive(-100, -1)
+    assert_eq(below.len(), 0)
+    below.drop()
+
+    let above = map.range_inclusive(59, 200)
+    assert_eq(above.len(), 0)
+    above.drop()
+
+    let absent_bounds = map.range(11, 17)
+    assert_eq(absent_bounds.len(), 3)
+    assert_eq(absent_bounds.index_get(0).key, 12)
+    assert_eq(absent_bounds.index_get(1).key, 14)
+    assert_eq(absent_bounds.index_get(2).key, 16)
+    absent_bounds.drop()
+
+    map.drop()
+}
+
+fn test_exhaustive_differential_and_separators() -> void {
+    let mut map = BTreeMap[i64, i64].new()
+    let mut set = BTreeSet[i64].new()
+    let mut expected_keys = Vec[i64].with_capacity(80)
+
+    let mut i = 1
+    while i <= 80 {
+        let key = i * 2
+        let _ = map.insert(key, value_for_key(key))
+        let _ = set.insert(key)
+        expected_keys.push(key)
+        i += 1
+    }
+    assert_msg(map.validate(), "multi-level map is valid before range checks")
+    assert_msg(map.height() >= 3, "80-entry degree-4 B-tree has at least 3 levels")
+
+    // Verify range does not disturb tree structure or explicit cursor state.
+    let first_cursor = map.next()
+    assert_eq(match first_cursor { Some(e) => e.key, None => -1 }, 2)
+
+    // Probe grid covering below-min, leftmost branch, internal separators, gaps,
+    // rightmost branch, last-child boundaries, and above-max.
+    let mut probes = Vec[i64].with_capacity(24)
+    probes.push(0)
+    probes.push(1)
+    probes.push(2)
+    probes.push(3)
+    probes.push(8)
+    probes.push(15)
+    probes.push(16)
+    probes.push(17)
+    probes.push(31)
+    probes.push(32)
+    probes.push(33)
+    probes.push(63)
+    probes.push(64)
+    probes.push(65)
+    probes.push(95)
+    probes.push(96)
+    probes.push(127)
+    probes.push(128)
+    probes.push(129)
+    probes.push(158)
+    probes.push(159)
+    probes.push(160)
+    probes.push(161)
+    probes.push(162)
+
+    let mut si = 0
+    while si < probes.len() {
+        let start = probes.index_get(si)
+        let mut ei = 0
+        while ei < probes.len() {
+            let end = probes.index_get(ei)
+            check_differential_pair(mut map, mut expected_keys, start, end)
+            ei += 1
+        }
+        si += 1
+    }
+
+    // Tight sliding windows across every key and gap (hits every separator key).
+    let mut k = 0
+    while k <= 162 {
+        check_differential_pair(mut map, mut expected_keys, k, k)
+        check_differential_pair(mut map, mut expected_keys, k, k + 1)
+        check_differential_pair(mut map, mut expected_keys, k, k + 2)
+        check_differential_pair(mut map, mut expected_keys, k - 1, k + 3)
+        k += 1
+    }
+
+    // Explicit cursor must resume cleanly at the second entry after range queries.
+    let second_cursor = map.next()
+    assert_eq(match second_cursor { Some(e) => e.key, None => -1 }, 4)
+    assert_msg(map.validate(), "map invariants unchanged after range queries")
+
+    // Verify BTreeSet range & range_inclusive as well.
+    let set_half = set.range(16, 24)
+    assert_eq(set_half.len(), 4)
+    assert_eq(set_half.index_get(0), 16)
+    assert_eq(set_half.index_get(1), 18)
+    assert_eq(set_half.index_get(2), 20)
+    assert_eq(set_half.index_get(3), 22)
+    set_half.drop()
+
+    let set_closed = set.range_inclusive(154, 160)
+    assert_eq(set_closed.len(), 4)
+    assert_eq(set_closed.index_get(0), 154)
+    assert_eq(set_closed.index_get(1), 156)
+    assert_eq(set_closed.index_get(2), 158)
+    assert_eq(set_closed.index_get(3), 160)
+    set_closed.drop()
+
+    probes.drop()
+    expected_keys.drop()
+    set.drop()
+    map.drop()
+}
+
+fn should_keep_after_deletes(key: i64) -> bool {
+    if key < 25 || key >= 225 { return false }
+    if key >= 80 && key < 150 { return false }
+    if key % 3 == 0 { return false }
+    return true
+}
+
+fn test_post_delete_merge_differential() -> void {
+    let mut map = BTreeMap[i64, i64].new()
+    let mut k = 0
+    while k < 250 {
+        let _ = map.insert(k, value_for_key(k))
+        k += 1
+    }
+
+    // Delete in multiple patterns to trigger borrows and node merges.
+    k = 0
+    while k < 250 {
+        if !should_keep_after_deletes(k) {
+            let removed = map.remove(k)
+            assert_eq(removed ?? -1, value_for_key(k))
+        }
+        k += 1
+    }
+    assert_msg(map.validate(), "post-delete merged tree is valid")
+
+    let mut expected_keys = Vec[i64].with_capacity(120)
+    k = 0
+    while k < 250 {
+        if should_keep_after_deletes(k) {
+            expected_keys.push(k)
+        }
+        k += 1
+    }
+    assert_eq(map.len(), expected_keys.len())
+
+    let mut probes = Vec[i64].with_capacity(20)
+    probes.push(-10)
+    probes.push(0)
+    probes.push(24)
+    probes.push(25)
+    probes.push(26)
+    probes.push(50)
+    probes.push(78)
+    probes.push(79)
+    probes.push(80)
+    probes.push(115)
+    probes.push(149)
+    probes.push(150)
+    probes.push(151)
+    probes.push(180)
+    probes.push(223)
+    probes.push(224)
+    probes.push(225)
+    probes.push(250)
+    probes.push(300)
+
+    let mut si = 0
+    while si < probes.len() {
+        let start = probes.index_get(si)
+        let mut ei = 0
+        while ei < probes.len() {
+            let end = probes.index_get(ei)
+            check_differential_pair(mut map, mut expected_keys, start, end)
+            ei += 1
+        }
+        si += 1
+    }
+
+    probes.drop()
+    expected_keys.drop()
+    map.drop()
+}
+
+@io
+fn verify_counted_window(mut map: BTreeMap[CountedKey, i64], counter: i64,
+                         start: i64, end: i64, include_end: bool,
+                         expected_len: i64, expected_first: i64,
+                         max_comparisons: i64, label: String) -> void {
+    reset_counter(counter)
+    let started = Instant.now()
+    let result = if include_end {
+        map.range_inclusive(make_counted(start, counter), make_counted(end, counter))
+    } else {
+        map.range(make_counted(start, counter), make_counted(end, counter))
+    }
+    let elapsed_ns = started.elapsed_ns()
+    let comparisons = read_counter(counter)
+
+    assert_eq(result.len(), expected_len)
+    assert_msg(result.capacity() <= 64, "small range must not over-allocate output capacity")
+    let mut i = 0
+    while i < expected_len {
+        let entry = result.index_get(i)
+        let want_key = expected_first + i
+        assert_eq(entry.key.value, want_key)
+        assert_eq(entry.value, want_key * 3 + 1)
+        i += 1
+    }
+    result.drop()
+
+    assert_msg(comparisons <= max_comparisons,
+        "range pruning exceeded O(log N + K) comparison budget")
+    println("range_pruning " + label + " len=" + fmt_i64(expected_len) +
+        " comparisons=" + fmt_i64(comparisons) + " elapsed_ns=" + fmt_i64(elapsed_ns))
+}
+
+@io
+fn test_million_scale_pruning_and_complexity() -> void {
+    let counter = __alloc_state(sizeof[i64]())
+    defer { __free_state(counter) }
+    reset_counter(counter)
+
+    let total: i64 = 1000000
+    let mut map = BTreeMap[CountedKey, i64].with_capacity(total)
+    defer map.drop()
+
+    let mut i: i64 = 0
+    while i < total {
+        let _ = map.insert(make_counted(i, counter), i * 3 + 1)
+        i += 1
+    }
+    assert_eq(map.len(), total)
+    assert_msg(map.height() >= 6, "million-entry B-tree has expected logarithmic height")
+
+    // Fixed 10-element queries across leftmost, middle, and rightmost branches,
+    // plus out-of-range and single-point queries. Unpruned scan would exceed 2,000,000
+    // comparisons; pruned O(log N + K) stays within a few hundred comparisons.
+    let budget: i64 = 512
+    verify_counted_window(mut map, counter, 0, 10, false, 10, 0, budget, "1M_left_half_open")
+    verify_counted_window(mut map, counter, 0, 9, true, 10, 0, budget, "1M_left_closed")
+    verify_counted_window(mut map, counter, 500000, 500010, false, 10, 500000, budget, "1M_mid_half_open")
+    verify_counted_window(mut map, counter, 500000, 500009, true, 10, 500000, budget, "1M_mid_closed")
+    verify_counted_window(mut map, counter, 999990, 1000000, false, 10, 999990, budget, "1M_right_half_open")
+    verify_counted_window(mut map, counter, 999990, 999999, true, 10, 999990, budget, "1M_right_closed")
+    verify_counted_window(mut map, counter, -100, -90, false, 0, 0, budget, "1M_below_min")
+    verify_counted_window(mut map, counter, 1000010, 1000020, true, 0, 0, budget, "1M_above_max")
+    verify_counted_window(mut map, counter, 777777, 777777, true, 1, 777777, budget, "1M_point_closed")
+    verify_counted_window(mut map, counter, 777777, 777777, false, 0, 0, budget, "1M_point_half_open")
+}
+
+@io
+pub fn main() -> i64 {
+    test_empty_and_degenerate_ranges()
+    test_exhaustive_differential_and_separators()
+    test_post_delete_merge_differential()
+    test_million_scale_pruning_and_complexity()
+    println("dwu/043 btree range pruning PASS")
+    return 0
+}

@@ -7,11 +7,25 @@ import driver_stdio
 import host_uds
 import build_cas
 import build_dag
+import kova_obs_cards
+import kova_obs_core
+import kova_obs_symbol_store
+import kova_obs_symbolize
+import host_debug_format
+import host_debug_symbolize
+import driver_daemon
+import daemon_protocol
+import host_platform
+import host_frontend_cache
+import stage1.storage.bytes.{DomainBytes}
 import obs_agent_stream
 import obs_client
+import obs_protocol.{OBS_WIRE_HEADER_SIZE, decode_obs_stub_header}
 import obs_mtls
 import std.bytes.{Bytes}
+import std.mem.buffer.{buffer_slice}
 import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.mem.{ByteSize, ArenaMgr, __alloc_state, __free_state}
 import std.text.{ends_with}
 
@@ -21,19 +35,13 @@ extern "C" fn keel_tcp_connect_addr(host: String, port: i64) -> i64
 extern "C" fn keel_rt_host_audit_write(path: String, record: String, length: i64) -> i32
 extern "C" fn keel_rt_host_unlink(path: String) -> i32
 
-fn hoc_unix_exchange(path: String, request: Bytes) -> Option[Bytes] {
+fn hoc_unix_exchange(path: String, request: []u8) -> Option[Bytes] {
     if !obs_mtls_c_text(path) { return None }
-    let deadline = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 2000000000
+    let deadline = daemon_deadline_ms(2000)
     let fd = unsafe { keel_rt_host_unix_connect(path, deadline) }
     if fd < 0 { return None }
-    defer { let _closed = unsafe { keel_rt_host_close(fd) } }
-    if !host_uds_transfer(fd, request, 0, request.len(), true, deadline) { return None }
-    let mut reply = Bytes.try_with_capacity(32 + OBS_MAX_PAYLOAD) catch { return None }; reply.set_len(32)
-    if !host_uds_transfer(fd, reply, 0, 32, false, deadline) { reply.drop(); return None }
-    let size = builtin.lossy_to[i64](obs_read_le(reply.as_slice(), 8, 4)); if size > OBS_MAX_PAYLOAD { reply.drop(); return None }; reply.set_len(32 + size)
-    if !host_uds_transfer(fd, reply, 32, 32 + size, false, deadline) { reply.drop(); return None }
-    let Some(frame) = obs_decode_frame(mut reply) else { reply.drop(); return None }; frame.payload.drop()
-    return Some(reply)
+    defer host_uds_close(fd)
+    return kova_obs_transfer(fd, request, deadline)
 }
 
 struct HocConnectJob { host: String, port: i64, fd: i64, }
@@ -58,9 +66,20 @@ fn hoc_audit(path: String, record: String) -> bool {
 }
 
 fn hoc_usage() {
-    println("usage: kova obs {overview|probe open|drill-down|causal-slice|probe close} --target <target> [--json]")
+    println("usage: kova obs <command> [--target <endpoint>] [--format text|agent|json] [--json]")
+    println("  inspect <file.kobs> [--format text|json]")
+    println("  decode <file.kobs> [--format text|jsonl]")
+    println("  decode and inspect accept --card=auto|incident|memory|diff|compile|ui [--format agent|json|text]")
+    println("  verify <file.kobs> --symbols <file.kova_sym>")
+    println("  Decode and file cards accept --symbols auto|off|file:<path> and repeatable --symbol-store <dir>")
+    println("  incident [--capture <id>]")
+    println("  diff --operation <op> [--p99-vs-p50] [--capture <id>]")
+    println("  memory [--arena <id>] [--capture <id>]")
+    println("  Cards accept --max-tokens <n> and --capture file:<file.kobs>")
+    println("  overview | probe open | drill-down | causal-slice | probe close")
+    println("  Local discovery uses kova daemon and KOVA_OBS_RUNTIME_DIR/kova_obs_<pid>.sock")
     println("  Unix socket or https://host[:port][/instance] with --cert <pem> --key <pem> --ca <pem>")
-    println("  --token <hex> --build-id <hex> (or KEEL_OBS_TARGET, KEEL_OBS_TOKEN, KEEL_OBS_BUILD_ID)")
+    println("  --token <hex> --build-id <hex> (or KOVA_OBS_TARGET, KOVA_OBS_TOKEN, KOVA_OBS_BUILD_ID)")
     println("  probe open --plan <json> --idempotency-key <key> [--ttl 15s] [--audit <file>]")
     println("  drill-down --lease <id> --entity <id:generation> [--max-tokens <n>]")
     println("  causal-slice --lease <id> --request-tag <id> [--max-tokens <n>] [--cursor <cursor>]")
@@ -104,10 +123,10 @@ fn hoc_json_scalar(mut c: ObsJsonCursor, maximum: u64, signed: bool) -> Result[u
     if negative { obs_json_move(mut c, 1) }
     let start = c.pos
     while obs_json_digit(obs_json_at(c)) { obs_json_move(mut c, 1) }
-    let value = try hoc_number(str_slice(c.text, start, c.pos), if negative { 9223372036854775808 } else { maximum })
+    let value = hoc_number(str_slice(c.text, start, c.pos), if negative { 9223372036854775808 } else { maximum })?
     return Ok(if negative && value != 0 { (~value) + 1 } else { value })
 }
-fn hoc_plan(path: String, site: Vec[u32]) -> Result[Bytes, String] {
+fn hoc_plan(path: String, mut site: u32) -> Result[Bytes, String] {
     let text = unsafe { keel_read_file(path) }; let paths = Vec[String].new(); defer paths.drop()
     if obs_json_redact(text, false, paths.as_slice()).is_none() { return Err("invalid lease plan JSON") }
     let mut c = ObsJsonCursor { text: text, pos: 0 }
@@ -119,7 +138,7 @@ fn hoc_plan(path: String, site: Vec[u32]) -> Result[Bytes, String] {
         if !hoc_json_take(mut c, 58) { bytes.drop(); return Err("invalid lease plan field") }
         if name == "site_id" && !have_site {
             let value = hoc_json_scalar(mut c, 4294967295, false) catch { bytes.drop(); return Err("invalid site_id") }
-            let _set = site.set(0, builtin.lossy_to[u32](value)); have_site = true
+            site = builtin.lossy_to[u32](value); have_site = true
         } else if name == "instructions" && !have_plan {
             have_plan = true
             if !hoc_json_take(mut c, 91) { bytes.drop(); return Err("invalid instructions") }
@@ -127,7 +146,7 @@ fn hoc_plan(path: String, site: Vec[u32]) -> Result[Bytes, String] {
                 while true {
                     if bytes.len() >= 512 || !hoc_json_take(mut c, 123) { bytes.drop(); return Err("invalid instruction count or object") }
                     let start = bytes.len(); bytes.set_len(start + 16)
-                    let fields = Vec[String].new(); defer fields.drop()
+                    let fields = DomainVec[String].new(); defer fields.drop()
                     if !hoc_json_take(mut c, 125) {
                         while true {
                             obs_json_ws(mut c); let Some(key) = obs_json_string(mut c, true) else { bytes.drop(); return Err("invalid instruction field") }
@@ -149,16 +168,33 @@ fn hoc_plan(path: String, site: Vec[u32]) -> Result[Bytes, String] {
         if hoc_json_take(mut c, 125) { break }
         if !hoc_json_take(mut c, 44) { bytes.drop(); return Err("invalid lease plan") }
     }
-    if !have_site || !have_plan || site.index_get(0) == 0 || bytes.len() == 0 { bytes.drop(); return Err("lease plan requires site_id and instructions") }
+    if !have_site || !have_plan || site == 0 || bytes.len() == 0 { bytes.drop(); return Err("lease plan requires site_id and instructions") }
     return Ok(bytes)
 }
-fn hoc_print(response: ObsResponse) -> i64 {
-    if response.json != "" { println(response.json) }
+// Legacy JSON and agent modes share the byte-bounded protocol envelope.
+// Text prints one top-level field per line without losing pagination data.
+fn kova_obs_print_legacy(format: String, json: String) {
+    if format != "text" || !str_starts_with(json, "{") { println(json); return }
+    let paths = Vec[String].new()
+    defer paths.drop()
+    let mut cursor = ObsJsonCursor { text: json, pos: 1 }
+    while cursor.pos < str_len(json) {
+        obs_json_ws(mut cursor)
+        let Some(key) = obs_json_string(mut cursor, true) else { break }
+        if !hoc_json_take(mut cursor, 58) { break }
+        let Some(value) = obs_redact_value(mut cursor, paths.as_slice(), "", obs_secret_key(key), 1) else { break }
+        println(key + " = " + value)
+        if !hoc_json_take(mut cursor, 44) { break }
+    }
+}
+
+fn hoc_print(format: String, response: ObsResponse) -> i64 {
+    if response.json != "" { kova_obs_print_legacy(format, response.json) }
     return if response.status == OBS_OK || response.status == OBS_PARTIAL { 0 } else { 1 }
 }
 // CLI invocations share authenticated checkpoints beside the audit file.
 // Only public frozen rows are stored; credentials remain in the HMAC key.
-fn hoc_checkpoint_mac(client: ObsClient, target: String, body: String) -> String {
+fn hoc_checkpoint_mac(mut client: ObsClient, target: String, body: String) -> String {
     // HMAC-BLAKE3 with the existing 64-byte identity as the block-sized key.
     let inner = build_bytes(); defer inner.drop(); let outer = build_bytes(); defer outer.drop()
     for i in 0..64 {
@@ -167,7 +203,11 @@ fn hoc_checkpoint_mac(client: ObsClient, target: String, body: String) -> String
     }
     inner.append_str("obs-cli-v1\n" + obs_agent_quote(target) + "\n" + body) catch { return "" }
     let digest = hoc_hex(build_blake3_bytes(inner), 32, false) catch { return "" }; defer digest.drop()
-    outer.append_bytes(digest) catch { return "" }; return build_blake3_bytes(outer)
+    for i in 0..digest.len() {
+        let byte = digest.at(i) ?? { return "" }
+        outer.push_byte(byte) catch { return "" }
+    }
+    return build_blake3_bytes(outer)
 }
 fn hoc_path_separator(byte: i64) -> bool {
     return byte == 47 || (byte == 92 && unsafe { keel_rt_host_os() } == "windows")
@@ -181,8 +221,8 @@ fn hoc_checkpoint_name(path: String) -> i64 {
     return start
 }
 
-fn hoc_checkpoint_write(client: ObsClient, target: String, path: String, body: String) -> bool {
-    let mac = hoc_checkpoint_mac(client, target, body)
+fn hoc_checkpoint_write(mut client: ObsClient, target: String, path: String, body: String) -> bool {
+    let mac = hoc_checkpoint_mac(mut client, target, body)
     if str_len(mac) != 64 { return false }
     let start = hoc_checkpoint_name(path)
     let parent = if start == 0 { "." } else { str_slice(path, 0, start) }
@@ -192,7 +232,7 @@ fn hoc_checkpoint_write(client: ObsClient, target: String, path: String, body: S
     return true
 }
 
-fn hoc_checkpoint_read(client: ObsClient, target: String, path: String) -> String {
+fn hoc_checkpoint_read(mut client: ObsClient, target: String, path: String) -> String {
     let start = hoc_checkpoint_name(path)
     let parent = if start == 0 { "." } else { str_slice(path, 0, start) }
     let fs = BuildCacheFs.open(parent) catch { return "" }
@@ -201,23 +241,23 @@ fn hoc_checkpoint_read(client: ObsClient, target: String, path: String) -> Strin
     let text = fs.read_to_string(str_slice(path, start, str_len(path)), 16 * OBS_MAX_PAYLOAD) catch { return "" }
     if str_len(text) < 66 || str_at(text, 64) != 10 { return "" }
     let body = str_slice(text, 65, str_len(text))
-    if str_slice(text, 0, 64) != hoc_checkpoint_mac(client, target, body) { return "" }
+    if str_slice(text, 0, 64) != hoc_checkpoint_mac(mut client, target, body) { return "" }
     return body
 }
 fn hoc_unlink_checkpoint(path: String, allow_missing: bool) -> bool {
     if !obs_mtls_c_text(path) { return false }
     return unsafe { keel_rt_host_unlink(path) } == 0 || (allow_missing && unsafe { keel_rt_host_errno() } == 2)
 }
-fn hoc_checkpoint_lines(body: String) -> Vec[String] {
-    let lines = Vec[String].new(); let mut start = 0
+fn hoc_checkpoint_lines(body: String) -> DomainVec[String] {
+    let lines = DomainVec[String].new(); let mut start = 0
     for i in 0..str_len(body) {
         if str_at(body, i) == 10 { lines.push(str_slice(body, start, i)); start = i + 1 }
     }
     if start != str_len(body) { lines.clear() }
     return lines
 }
-fn hoc_restore_lease(client: ObsClient, target: String, path: String, lease: u64) -> bool {
-    let lines = hoc_checkpoint_lines(hoc_checkpoint_read(client, target, path)); defer lines.drop()
+fn hoc_restore_lease(mut client: ObsClient, target: String, path: String, lease: u64) -> bool {
+    let lines = hoc_checkpoint_lines(hoc_checkpoint_read(mut client, target, path)); defer lines.drop()
     if lines.len() != 3 { return false }
     let id = hoc_number(lines.index_get(0), 18446744073709551615) catch { return false }
     let deadline = hoc_number(lines.index_get(1), 9223372036854775806) catch { return false }
@@ -228,15 +268,17 @@ fn hoc_restore_lease(client: ObsClient, target: String, path: String, lease: u64
     client.leases.push(ObsLease { id: id, deadline: deadline, closed: builtin.lossy_to[u64](unsafe { keel_wall_now_ns() }) >= wall })
     return true
 }
-fn hoc_save_slice(client: ObsClient, target: String, path: String, slice: ObsSlice) -> bool {
+fn hoc_save_slice(mut client: ObsClient, target: String, path: String, mut slice: ObsSlice) -> bool {
     let state = slice.state.index_get(0); let env = slice.envelope
     let mut body = f"{slice.lease}\n{slice.tag}\n{slice.deadline}\n{env.status}\n" + env.coverage + "\n" + env.missing + "\n" + env.breaker +
         f"\n{slice.history_gap}\n{state.offset}\n{state.remaining}\n" + state.cursor + f"\n{slice.edges.len()}\n{slice.entities.len()}\n{slice.correlated.len()}\n"
-    for rows in [slice.edges, slice.entities, slice.correlated] { for row in rows { body = body + row + "\n" } }
-    return hoc_checkpoint_write(client, target, path, body)
+    for i in 0..slice.edges.len() { body = body + slice.edges.index_get(i) + "\n" }
+    for i in 0..slice.entities.len() { body = body + slice.entities.index_get(i) + "\n" }
+    for i in 0..slice.correlated.len() { body = body + slice.correlated.index_get(i) + "\n" }
+    return hoc_checkpoint_write(mut client, target, path, body)
 }
-fn hoc_restore_slice(client: ObsClient, target: String, path: String, lease: u64, tag: u64, cursor: String) -> bool {
-    let lines = hoc_checkpoint_lines(hoc_checkpoint_read(client, target, path)); defer lines.drop()
+fn hoc_restore_slice(mut client: ObsClient, target: String, path: String, lease: u64, tag: u64, cursor: String) -> bool {
+    let lines = hoc_checkpoint_lines(hoc_checkpoint_read(mut client, target, path)); defer lines.drop()
     if lines.len() < 14 { return false }
     let id = hoc_number(lines.index_get(0), 18446744073709551615) catch { return false }
     let saved_tag = hoc_number(lines.index_get(1), 18446744073709551615) catch { return false }
@@ -250,14 +292,14 @@ fn hoc_restore_slice(client: ObsClient, target: String, path: String, lease: u64
     if id != lease || saved_tag != tag || lines.index_get(10) != cursor || client.leases.is_empty() ||
         deadline != client.leases.index_get(0).deadline || offset > edges + entities + correlated ||
         builtin.lossy_to[u64](lines.len()) != 14 + edges + entities + correlated { return false }
-    let state = Vec[ObsPageState].new(); state.push(ObsPageState { offset: builtin.lossy_to[i64](offset), remaining: builtin.lossy_to[i64](remaining), cursor: cursor, started: true })
-    let slice = ObsSlice { envelope: ObsEnvelope { build_id: client.build_id, status: builtin.lossy_to[i64](status), coverage: lines.index_get(4), missing: lines.index_get(5), ttl: 0, lease: lease, breaker: lines.index_get(6) },
-        lease: lease, tag: tag, deadline: deadline, history_gap: lines.index_get(7) == "true", edges: Vec[String].new(), entities: Vec[String].new(), correlated: Vec[String].new(), state: state }
+    let mut state = Vec[ObsPageState].new(); state.push(ObsPageState { offset: builtin.lossy_to[i64](offset), remaining: builtin.lossy_to[i64](remaining), cursor: cursor, started: true })
+    let mut slice = ObsSlice { envelope: ObsEnvelope { build_id: client.build_id, status: builtin.lossy_to[i64](status), coverage: lines.index_get(4), missing: lines.index_get(5), ttl: 0, lease: lease, breaker: lines.index_get(6) },
+        lease: lease, tag: tag, deadline: deadline, history_gap: lines.index_get(7) == "true", edges: Vec[String].new(), entities: Vec[String].new(), correlated: Vec[String].new(), state: move state }
     let mut index = 14
     for i in 0..builtin.lossy_to[i64](edges) { slice.edges.push(lines.index_get(index)); index += 1 }
     for i in 0..builtin.lossy_to[i64](entities) { slice.entities.push(lines.index_get(index)); index += 1 }
     for i in 0..builtin.lossy_to[i64](correlated) { slice.correlated.push(lines.index_get(index)); index += 1 }
-    client.slices.push(slice); return true
+    client.slices.push(move slice); return true
 }
 fn hoc_causal_slice(mut client: ObsClient, target: String, prefix: String, lease: u64, tag: u64, budget: i64, cursor: String) -> ObsResponse {
     let denied = obs_failure(client.build_id, OBS_DENIED, budget, "cursor")
@@ -266,13 +308,20 @@ fn hoc_causal_slice(mut client: ObsClient, target: String, prefix: String, lease
         // A cursor is an opaque random identifier, never a pathname.
         if str_len(cursor) != 32 { return denied }
         let bytes = hoc_hex(cursor, 16, false) catch { return denied }; bytes.drop()
-        if !hoc_restore_slice(client, target, path, lease, tag, cursor) { return denied }
+        if !hoc_restore_slice(mut client, target, path, lease, tag, cursor) { return denied }
     }
+    // A CLI client serves exactly one request. Release the lease's local
+    // cache entries after checkpoint publication, before client teardown.
+    defer obs_client_clear(mut client, lease)
     let response = obs_client_causal_slice(mut client, lease, tag, budget, cursor)
     if response.status != OBS_OK && response.status != OBS_PARTIAL { return response }
     let next_path = prefix + ".cursor-" + response.cursor
     if response.cursor != "" {
-        if !hoc_save_slice(client, target, next_path, client.slices.index_get(0)) { return denied }
+        // Paging places the updated slice last. Consume it once.
+        let Some(move stored) = client.slices.pop() else { return denied }
+        let mut current = move stored
+        let saved = hoc_save_slice(mut client, target, next_path, mut current)
+        if !saved { return denied }
     }
     // Publish the next checkpoint before consuming this one. Failed admission
     // leaves the old cursor retryable; successful pages consume it exactly once.
@@ -282,34 +331,327 @@ fn hoc_causal_slice(mut client: ObsClient, target: String, prefix: String, lease
     }
     return response
 }
-fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
+fn kova_obs_env(name: String, legacy: String) -> String {
+    let value = unsafe { keel_env_get(name) }
+    return if value != "" { value } else { unsafe { keel_env_get(legacy) } }
+}
+
+fn kova_obs_output(out: String) -> Result[i64, String] {
+    if out == "" { return Err("capture or --max-tokens cannot fit the mandatory card envelope") }
+    println(out)
+    return Ok(0)
+}
+
+// KOVOBS01 has two cache lines of metadata followed by circular slots.
+// Match kova_obs_snapshot: exclude the slot an interrupted writer could finish.
+fn kova_obs_frozen_memory(o: KovaObsOptions, data: DomainBytes) -> Result[i64, String] {
+    if o.command != "memory" { return Err("frozen rings require obs memory") }
+    if data.len() < 128 || kova_obs_wire_word(data, 8, 4) != 1 || kova_obs_wire_word(data, 80, 4) == 0 {
+        return Err("expected frozen OBS v1 header")
+    }
+    let capacity = kova_obs_wire_word(data, 56, 4)
+    let seq = kova_obs_wire_word(data, 96, 8)
+    let published = kova_obs_wire_word(data, 64, 8)
+    if capacity < 4096 || capacity > 16384 || data.len() != 128 + builtin.lossy_to[i64](capacity)*32 ||
+       seq > published || published - seq > 1 { return Err("invalid OBS ring window") }
+    let kept = if seq < capacity { seq } else { capacity - 1 }
+    let lost = seq - kept
+    let mut slots = Vec[KovaObsRawEvent].new()
+    defer slots.drop()
+    let mut start: u64 = 0
+    let mut end: u64 = 0
+    for i in 0..builtin.lossy_to[i64](kept) {
+        let at = 128 + builtin.lossy_to[i64]((lost + builtin.lossy_to[u64](i)) % capacity)*32
+        let ns = kova_obs_wire_word(data, at, 8)
+        if i == 0 { start = ns }
+        if ns < end { return Err("unordered OBS slots") }
+        end = ns
+        let kind = kova_obs_wire_word(data, at+30, 1)
+        if kind < 31 || kind > 34 { continue }
+        if kova_obs_wire_word(data, at+28, 2) != kind || kova_obs_wire_word(data, at+31, 1) >= 128 {
+            return Err("invalid or overflowing OBS manager slot")
+        }
+        let normalized = if kind == 31 { KOVA_OBS_BORROW } else if kind == 32 { KOVA_OBS_POOL_MISS }
+            else if kind == 33 { KOVA_OBS_POOL_TRIM } else { KOVA_OBS_RELEASE }
+        // arg0 packs (arena << 32) | ledger. arg1 is the byte count.
+        slots.push(KovaObsRawEvent { task_id: kova_obs_wire_word(data, at+8, 8),
+            arg0: kova_obs_wire_word(data, at+24, 4),
+            arg1: kova_obs_wire_word(data, at+16, 4),
+            site_id: builtin.lossy_to[u32](kova_obs_wire_word(data, at+20, 4)), kind: normalized, aux: 0 })
+    }
+    let e = kova_obs_envelope(f"ring-{end}", (end-start)/1000, lost)
+    if !kova_obs_print_slots(o, e, 0, slots.as_slice()) { return Err("--max-tokens cannot fit the mandatory card envelope") }
+    return Ok(0)
+}
+
+// Convert the retained interval without overflowing on long runs.
+fn kova_obs_window_us(ticks: u64, rate: u64) -> Result[u64,String] {
+    let seconds = ticks/rate
+    let remainder = ticks%rate
+    if seconds > 18446744073708 || remainder > 18446744073709 { return Err("invalid .kobs clock range") }
+    return Ok(seconds*1000000 + remainder*1000000/rate)
+}
+
+fn kova_obs_auto_card(mut events: Vec[KovaObsRecord]) -> String {
+    let mut ui = false
+    let mut incident = false
+    let mut memory = false
+    let mut latency = false
+    for event in events.as_slice() {
+        let domain = kova_obs_event_domain(event.kind)
+        if domain == "compile" { return "compile" }
+        if domain == "ui" { ui = true }
+        if domain == "memory" { memory = true }
+        if event.kind == KOVA_OBS_LATENCY { latency = true }
+        if event.kind == 0x4001 || event.kind == 0x4002 || event.kind == 0x2005 ||
+            (event.kind >= 0x1003 && event.kind <= 0x1008) { incident = true }
+    }
+    if ui { return "ui" }
+    if incident { return "incident" }
+    if memory { return "memory" }
+    if latency { return "diff" }
+    return "incident"
+}
+
+fn kova_obs_file(options: KovaObsOptions, symbols: String, stores: []String) -> Result[i64, String] {
+    let mut o = options
+    let path = str_slice(o.capture, 5, str_len(o.capture))
+    let owner = hfc_read_bytes(hps_real(path),4194304) catch { return Err("cannot read local OBS capture") }
+    defer owner.drop()
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(owner.as_mut_ptr())) }
+    let [..data] = buffer_slice[u8](address,owner.len())
+    // Only the explicitly named legacy .ring adapter accepts KOVOBS01.
+    if ends_with(path,".ring") && data.len() >= 8 && obs_read_le(data,0,8) == 0x313053424f564f4b {
+        if str_starts_with(symbols,"file:") { return Err("build_id_missing") }
+        return kova_obs_frozen_memory(o,owner)
+    }
+    let mut events = Vec[KovaObsRecord].new()
+    defer events.drop()
+    let h = kova_obs_decode(data,mut events)?
+    if o.command == "auto" { o.command = kova_obs_auto_card(mut events) }
+    let source = kova_obs_lookup(h.identity,path,symbols,stores)?
+    defer kova_obs_close_lookup(source)
+    let mut slots = Vec[KovaObsRawEvent].new()
+    defer slots.drop()
+    let mut start: u64 = 0
+    let mut end: u64 = 0
+    let mut site: u32 = 0
+    let mut seen = false
+    let numeric = hoc_number(o.operation,4294967295) catch { 4294967296 }
+    let mut arena = o.arena
+    let mut sum: u64 = 0
+    for i in 0..events.len() {
+        let event = events.index_get(i)
+        if i == 0 { start = event.ticks }
+        if event.ticks < end { return Err("unordered .kobs ticks") }
+        end = event.ticks
+        let kind = event.kind
+        let task = builtin.to[u64](event.task_id)
+        if o.command == "compile" || o.command == "ui" {
+            slots.push(KovaObsRawEvent { task_id: task, site_id: event.loc_id, kind: kind,
+                arg0: event.arg0, arg1: event.arg1, aux: event.flags })
+        } else if o.command == "memory" {
+            if kind < 0x2001 || kind > 0x2006 { continue }
+            // Manager payload is (arena << 32 | ledger, bytes). A trim
+            // returns capacity to the pool, not to the operating system.
+            let owner = event.arg0 >> 32
+            if !seen && arena == 0 { arena = owner }
+            if owner != arena { continue }
+            seen = true
+            if site == 0 { site = event.loc_id }
+            if event.arg1 > 9223372036854775807 - sum { return Err("overflowing .kobs memory totals") }
+            sum += event.arg1
+            slots.push(KovaObsRawEvent { task_id: task, site_id: builtin.lossy_to[u32](owner),
+                kind: if kind == KOVA_OBS_SHRINK { KOVA_OBS_POOL_TRIM } else { kind },
+                arg0: event.arg1, arg1: event.arg0 & 0xffffffff, aux: 0 })
+        } else if o.command == "diff" {
+            if kind != KOVA_OBS_LATENCY { continue }
+            if numeric <= 4294967295 && builtin.to[u64](event.loc_id) != numeric { continue }
+            if seen && site != event.loc_id {
+                if options.operation == "" { continue }
+                return Err("multiple operations, specify a numeric --operation site")
+            }
+            if !seen && o.operation == "" { o.operation = f"{event.loc_id}" }
+            site = event.loc_id
+            seen = true
+            // POLL_END carries elapsed nanoseconds and a sequence number.
+            slots.push(KovaObsRawEvent { task_id: task, site_id: site, kind: kind,
+                arg0: event.arg0/1000, arg1: 0, aux: 0 })
+        } else if (kind >= 0x1003 && kind <= 0x1008) || kind == 0x4001 || kind == 0x4002 || kind == 0x2005 {
+            // Edge arg1 is a generation, never a blocked duration.
+            slots.push(KovaObsRawEvent { task_id: task, site_id: event.loc_id, kind: kind,
+                arg0: event.arg0, arg1: 0, aux: 0 })
+        }
+    }
+    let window = kova_obs_window_us(end-start,h.ticks_per_second)?
+    let mut e = kova_obs_envelope(f"{h.run_id}-{h.worker_id}-{h.next_seq}",window,h.dropped_events)
+    if !kova_obs_print_card(o,mut e,h.identity.id,source,site,slots.as_slice()) {
+        return Err("--max-tokens cannot fit the mandatory card envelope")
+    }
+    return Ok(0)
+}
+
+fn kova_obs_print_card(o: KovaObsOptions, mut e: KovaObsEnvelope, build: String, source: KovaObsLookup,
+    site: u32, slots: []KovaObsRawEvent) -> bool {
+    if o.command == "compile" || o.command == "ui" {
+        let out = if o.command == "compile" {
+            let mut card = kova_obs_aggregate_slots_compile(e,slots)
+            card.envelope.enrichment = kova_obs_enrichment(source,card.site)
+            kova_obs_render_compile(card,o.format,o.tokens)
+        } else {
+            let mut card = kova_obs_aggregate_slots_ui(e,slots)
+            card.envelope.enrichment = kova_obs_enrichment(source,card.site)
+            kova_obs_render_ui(card,o.format,o.tokens)
+        }
+        if out == "" { return false }
+        println(out)
+        return true
+    }
+    if o.command == "incident" {
+        let mut card = kova_obs_aggregate_slots_incident(e,slots)
+        card.repro.build = build
+        card.envelope.enrichment = kova_obs_enrichment(source,card.site)
+        let out = kova_obs_render_incident(card,o.format,o.tokens)
+        if out == "" { return false }
+        println(out)
+        return true
+    }
+    e.enrichment = kova_obs_enrichment(source,site)
+    return kova_obs_print_slots(o,e,site,slots)
+}
+
+fn kova_obs_enrichment(source: KovaObsLookup, site: u32) -> Option[KovaObsLocEnrichment] {
+    let result = kova_obs_resolve_id(source,site)
+    if result.status != "resolved" { return None }
+    return Some(KovaObsLocEnrichment { loc: result.loc, fn_name: result.fn_name })
+}
+
+fn kova_obs_print_slots(o: KovaObsOptions, e: KovaObsEnvelope, site: u32, slots: []KovaObsRawEvent) -> bool {
+    let out = kova_obs_slots(o, e, site, slots)
+    if out == "" { return false }
+    println(out)
+    return true
+}
+
+// Existing overview replies have no operation exemplars or manager records.
+// Never reinterpret legacy event args as durations, bytes, or occupancy.
+fn kova_obs_live(mut client: ObsClient, o: KovaObsOptions, routed: bool) -> Result[i64, String] {
+    let Some(move owner) = obs_client_args(mut client, 0) else { return Err("cannot prepare overview") }
+    let mut args = move owner
+    defer args.drop()
+    if routed && !kova_obs_card_args(mut args, o) { return Err("invalid OBS card options or budget") }
+    let Some(move frame) = obs_client_call(mut client, 2, mut args) else { return Err("cannot read runtime overview") }
+    let mut reply = move frame
+    defer reply.payload.drop()
+    if reply.status != OBS_OK && reply.status != OBS_PARTIAL { return Err("runtime denied overview") }
+    if routed {
+        if reply.payload.len() > 2048 { return Err("oversized OBS card") }
+        let out = reply.payload.to_str() catch { return Err("invalid OBS card") }
+        let paths = Vec[String].new()
+        defer paths.drop()
+        if o.format != "text" && obs_json_redact(out, false, paths.as_slice()).is_none() { return Err("invalid OBS card JSON") }
+        return kova_obs_output(out)
+    }
+    return kova_obs_output(kova_obs_live_card(mut reply, client.build_id, o)?)
+}
+
+fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     let argc = argv.len()
     if argc < 3 { hoc_usage(); return Ok(2) }
     let mut command = argv.index_get(2); let mut index = 3
     if command == "--help" || command == "-h" { hoc_usage(); return Ok(0) }
     if command == "probe" && index < argc { command = argv.index_get(index); index += 1 }
-    if command != "overview" && command != "open" && command != "close" && command != "drill-down" && command != "causal-slice" { return Err("unknown observability command") }
-    let keys = Vec[String].new(); defer keys.drop(); let values = Vec[String].new(); defer values.drop()
+    let card = command == "incident" || command == "diff" || command == "memory"
+    let offline = command == "inspect" || command == "decode" || command == "verify"
+    let mut recording = ""
+    if offline && index < argc && !str_starts_with(argv.index_get(index), "--") {
+        recording = argv.index_get(index)
+        index += 1
+    }
+    let mut stores = Vec[String].new()
+    defer stores.drop()
+    if !offline && !card && command != "overview" && command != "open" && command != "close" && command != "drill-down" && command != "causal-slice" { return Err("unknown observability command") }
+    let keys = DomainVec[String].new(); defer keys.drop(); let values = DomainVec[String].new(); defer values.drop()
     while index < argc {
         let arg = argv.index_get(index); index += 1
-        if arg == "--json" { continue }
+        if arg == "--p99-vs-p50" && command == "diff" {
+            for prior in keys { if prior == arg { return Err("duplicate " + arg) } }
+            keys.push(arg); values.push("true"); continue
+        }
+        if arg == "--json" {
+            for prior in keys { if prior == "--format" { return Err("duplicate --format") } }
+            keys.push("--format"); values.push("json"); continue
+        }
         if arg == "--help" { hoc_usage(); return Ok(0) }
         let equals = hoc_split(arg, 61); let key = if equals < 0 { arg } else { str_slice(arg, 0, equals) }
-        if key != "--target" && key != "--token" && key != "--build-id" && key != "--audit" && key != "--lease" && key != "--max-tokens" && key != "--entity" && key != "--request-tag" && key != "--plan" && key != "--ttl" && key != "--idempotency-key" && key != "--cert" && key != "--key" && key != "--ca" && key != "--cursor" { return Err("invalid observability option " + key) }
+        let file_card = command == "decode" || command == "inspect"
+        let card_option = file_card && key == "--card"
+        let symbol_option = (offline || card) && key == "--symbols"
+        let store_option = (file_card || card) && key == "--symbol-store"
+        if offline && !card_option && !symbol_option && !store_option && key != "--format" { return Err("invalid offline observability option " + key) }
+        let specific = card_option || symbol_option || store_option || (card && key == "--capture") || (command == "diff" && key == "--operation") || (command == "memory" && key == "--arena")
+        if !specific && key != "--format" && key != "--target" && key != "--token" && key != "--build-id" && key != "--audit" && key != "--lease" && key != "--max-tokens" && key != "--entity" && key != "--request-tag" && key != "--plan" && key != "--ttl" && key != "--idempotency-key" && key != "--cert" && key != "--key" && key != "--ca" && key != "--cursor" { return Err("invalid observability option " + key) }
         for prior in keys { if prior == key { return Err("duplicate " + key) } }
         let value = if equals >= 0 { str_slice(arg, equals + 1, str_len(arg)) } else {
             if index >= argc { return Err("missing value for " + key) }
             let value = argv.index_get(index); index += 1; value
         }
         if value == "" || str_starts_with(value, "--") || hoc_split(value, 0) >= 0 { return Err("missing value for " + key) }
+        if store_option { stores.push(value); continue }
         keys.push(key); values.push(value)
     }
     let get: fn(String, String) -> String = move |key: String, fallback: String| -> String {
         for i in 0..keys.len() { if keys.index_get(i) == key { return values.index_get(i) } }; return fallback
     }
-    let target = get("--target", unsafe { keel_env_get("KEEL_OBS_TARGET") })
-    let requested_budget = try hoc_number(get("--max-tokens", "1200"), 18446744073709551615)
+    let mut symbols = get("--symbols","auto")
+    if command == "verify" {
+        if symbols == "auto" || symbols == "off" { return Err("verify requires --symbols <file.kova_sym>") }
+    }
+    if offline && symbols != "auto" && symbols != "off" && !str_starts_with(symbols,"file:") {
+        symbols = "file:" + symbols
+    }
+    if symbols != "auto" && symbols != "off" && (!str_starts_with(symbols,"file:") || str_len(symbols) == 5) {
+        return Err("expected --symbols auto|off|file:<path>")
+    }
+    let format = get("--format", "text")
+    if offline {
+        if recording == "" { return Err("expected a .kobs recording") }
+        let selected = get("--card", "")
+        if selected != "" {
+            if selected != "auto" && selected != "incident" && selected != "memory" && selected != "diff" &&
+                selected != "compile" && selected != "ui" { return Err("invalid --card") }
+            if format != "agent" && format != "json" && format != "text" { return Err("expected --format agent|json|text") }
+            let options = KovaObsOptions { command: selected, format: format, tokens: 0,
+                capture: "file:" + recording, operation: "", arena: 0 }
+            let status = kova_obs_file(options,symbols,stores.as_slice())?
+            return Ok(status)
+        }
+        if command == "inspect" && (stores.len() > 0 || get("--symbols","") != "") { return Err("inspect symbols require --card") }
+        if command == "decode" {
+            if format != "text" && format != "jsonl" { return Err("expected --format text|jsonl") }
+        } else if format != "text" && format != "json" { return Err("expected --format text|json") }
+        let status = kova_obs_offline(command,recording,format,symbols,stores.as_slice())?
+        return Ok(status)
+    }
+    if format != "agent" && format != "json" && format != "text" { return Err("expected --format agent|json|text") }
+    if command == "diff" && get("--operation", "") == "" { return Err("diff requires --operation") }
+    let requested_budget = hoc_number(get("--max-tokens", "1200"), 18446744073709551615)?
     let budget = builtin.lossy_to[i64](if requested_budget > 65536 { 65536 } else { requested_budget })
+    let options = KovaObsOptions { command: command, format: format, tokens: budget, operation: get("--operation", ""),
+        capture: get("--capture", "live"), arena: hoc_number(get("--arena", "0"), 18446744073709551615)? }
+    if card && str_starts_with(options.capture, "file:") {
+        if get("--target", "") != "" { return Err("local file capture cannot use --target") }
+        let status = kova_obs_file(options,symbols,stores.as_slice())?
+        return Ok(status)
+    }
+    if stores.len() > 0 || str_starts_with(symbols,"file:") { return Err("offline symbols require --capture file:<file.kobs>") }
+    let configured = get("--target", kova_obs_env("KOVA_OBS_TARGET", "KEEL_OBS_TARGET"))
+    if get("--target", "") == "" && str_starts_with(configured, "https://") {
+        return Err("remote observability requires explicit --target")
+    }
+    let discover = configured == ""
+    let socket = if discover { kova_obs_daemon_socket(argv.index_get(0))? } else { "" }
+    let target = if discover { kova_obs_local(socket)? } else { configured }
     if target == "" || hoc_split(target, 0) >= 0 { return Err("observability requires a Unix socket or HTTPS target") }
     let tls = str_starts_with(target, "https://"); let mut host = ""; let mut port: i64 = 443; let mut instance = ""
     let mut unix_path = ""; let mut audit_default = ""
@@ -331,7 +673,7 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
         }
         if suffix != "" {
             if !str_starts_with(suffix, ":") { return Err("invalid target port") }
-            port = builtin.lossy_to[i64](try hoc_number(str_slice(suffix, 1, str_len(suffix)), 65535))
+            port = builtin.lossy_to[i64](hoc_number(str_slice(suffix, 1, str_len(suffix)), 65535)?)
         }
         if host == "" || port == 0 || hoc_split(host, 91) >= 0 || hoc_split(host, 93) >= 0 || !obs_mtls_config_valid(config) { return Err("HTTPS requires host, port, --cert, --key and --ca") }
         audit_default = instance + ".audit"
@@ -342,23 +684,26 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
         if hoc_split(path, 58) >= 0 { return Err("unsupported observability target scheme") }
         unix_path = path; audit_default = path + ".audit"
     }
-    let exchange: fn(Bytes) -> Option[Bytes] = move |input: Bytes| -> Option[Bytes] {
-        let mut wire = move input
+    let exchange: fn([]u8) -> Option[Bytes] = move |wire: []u8| -> Option[Bytes] {
+        if discover { return kova_obs_passthrough(socket, target, wire) }
         if !tls { return hoc_unix_exchange(unix_path, wire) }
-        let Some(request) = obs_decode_frame(mut wire) else { return None }; defer request.payload.drop()
+        let address = unsafe { builtin.lossy_to[i64](builtin.addr(wire.as_ptr())) }
+        let Some(request) = decode_obs_stub_header(address, wire.len()) else { return None }
+        let body = wire[OBS_WIRE_HEADER_SIZE..wire.len()]
+        // Finish reading the borrowed frame before the first suspension.
+        let mut payload = Bytes.try_with_capacity(body.len() + 256) catch { return None }
+        if instance != "" {
+            payload.push_byte(builtin.lossy_to[u8](str_len(instance))) catch { return None }
+            payload.append_str(instance) catch { return None }
+        }
+        payload.append_bytes(body) catch { return None }
+        let mut outbound = ObsFrame { opcode: request.opcode, flags: request.flags | (if instance == "" { 0 } else { 1 }), request_id: request.request_id, status: request.status, payload: move payload }
         let sent = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }); let deadline = sent + 3000000000
         let fd = hoc_connect(host, port, deadline)
         if fd < 0 { obs_mtls_debug_status("TCP connect", fd); return None }
         let mut session = obs_mtls_connect_fd(fd, host, config, deadline) catch {
             obs_mtls_debug("could not establish TLS session"); return None
         }; defer obs_mtls_session_destroy(mut session)
-        let mut payload = Bytes.try_with_capacity(request.payload.len() + 256) catch { return None }
-        if instance != "" {
-            payload.push_byte(builtin.lossy_to[u8](str_len(instance))) catch { return None }
-            payload.append_str(instance) catch { return None }
-        }
-        payload.append_bytes(request.payload.as_slice()) catch { return None }
-        let mut outbound = ObsFrame { opcode: request.opcode, flags: request.flags | (if instance == "" { 0 } else { 1 }), request_id: request.request_id, status: request.status, payload: move payload }
         obs_mtls_send(mut session, mut outbound, deadline) catch {
             obs_mtls_debug("could not send request frame"); return None
         }
@@ -382,81 +727,86 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
         let mut empty = Bytes.try_with_capacity(8) catch { return Err("out of memory") }; empty.set_len(8)
         let _budget = obs_write_le(mut empty, 0, 8, builtin.lossy_to[u64](budget))
         let mut frame = ObsFrame { opcode: 2, flags: 2, request_id: 1, status: OBS_OK, payload: move empty }
-        let Some(wire) = obs_encode_frame(mut frame) else { return Err("cannot encode catalog request") }
-        let Some(mut raw) = exchange(move wire) else { return Err("cannot read observability catalog") }; defer raw.drop()
-        let Some(reply) = obs_decode_frame(mut raw) else { return Err("invalid catalog reply") }; defer reply.payload.drop()
+        let Some(move wire) = obs_encode_frame(mut frame) else { return Err("cannot encode catalog request") }
+        let Some(move raw_owner) = exchange(wire.as_slice()) else { return Err("cannot read observability catalog") }
+        let mut raw = move raw_owner; defer raw.drop()
+        let Some(move reply) = obs_decode_frame(mut raw) else { return Err("invalid catalog reply") }; defer reply.payload.drop()
         if reply.flags != 0 { return Err("invalid catalog flags") }
         if reply.payload.len() == 0 { return Ok(if reply.status == OBS_OK || reply.status == OBS_PARTIAL { 0 } else { 1 }) }
         let json = reply.payload.to_str() catch { return Err("invalid catalog JSON") }
         let paths = Vec[String].new(); defer paths.drop()
         if obs_json_redact(json, false, paths.as_slice()).is_none() { return Err("invalid catalog JSON") }
         if str_len(json) > budget { return Err("catalog exceeds token budget") }
-        println(json); return Ok(if reply.status == OBS_OK || reply.status == OBS_PARTIAL { 0 } else { 1 })
+        kova_obs_print_legacy(format, json); return Ok(if reply.status == OBS_OK || reply.status == OBS_PARTIAL { 0 } else { 1 })
     }
-    let token = try hoc_hex(get("--token", unsafe { keel_env_get("KEEL_OBS_TOKEN") }), 32, false); defer token.drop()
-    let build = get("--build-id", unsafe { keel_env_get("KEEL_OBS_BUILD_ID") })
-    let mut auth = if build != "" { try hoc_hex(build, 32, true) } else {
+    let token = hoc_hex(get("--token", kova_obs_env("KOVA_OBS_TOKEN", "KEEL_OBS_TOKEN")), 32, false)?; defer token.drop()
+    let build = get("--build-id", kova_obs_env("KOVA_OBS_BUILD_ID", "KEEL_OBS_BUILD_ID"))
+    let mut auth = if build != "" { hoc_hex(build, 32, true)? } else {
         let mut empty = Bytes.try_with_capacity(0) catch { return Err("out of memory") }
         let mut frame = ObsFrame { opcode: 1, flags: 0, request_id: 1, status: OBS_OK, payload: move empty }
-        let Some(wire) = obs_encode_frame(mut frame) else { return Err("cannot encode manifest request") }
-        let Some(mut raw) = exchange(move wire) else { return Err("cannot read observability instance build ID") }; defer raw.drop()
-        let Some(reply) = obs_decode_frame(mut raw) else { return Err("invalid manifest reply") }; defer reply.payload.drop()
+        let Some(move wire) = obs_encode_frame(mut frame) else { return Err("cannot encode manifest request") }
+        let Some(move raw_owner) = exchange(wire.as_slice()) else { return Err("cannot read observability instance build ID") }
+        let mut raw = move raw_owner; defer raw.drop()
+        let Some(move reply) = obs_decode_frame(mut raw) else { return Err("invalid manifest reply") }; defer reply.payload.drop()
         if reply.opcode != 1 || reply.request_id != 1 || reply.flags != 0 || reply.status != OBS_OK || reply.payload.len() != 256 { return Err("invalid manifest reply") }
-        reply.payload.slice(0, 32) catch { return Err("out of memory") }
+        reply.payload.slice_copy(0, 32) catch { return Err("out of memory") }
     }; defer auth.drop()
     auth.append_bytes(token.as_slice()) catch { return Err("out of memory") }
     let audit_path = get("--audit", audit_default)
     let audit: fn(String) -> bool = move |record: String| -> bool {
         return hoc_audit(audit_path, record)
     }
-    let Some(mut client) = obs_client(mut auth, exchange, || -> u64 { return builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) }, audit) else { return Err("cannot initialize observability client") }; defer obs_client_destroy(move client)
+    let Some(move client_owner) = obs_client(mut auth, exchange, || -> u64 { return builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) }, audit) else { return Err("cannot initialize observability client") }
+    let mut client = move client_owner; defer obs_client_destroy(move client)
+    if card { return kova_obs_live(mut client, options, discover || tls) }
     let checkpoint = audit_path + ".obs-" + str_slice(build_blake3_hex(target + "\n" + obs_hex(auth.as_slice(), 64)), 0, 32)
-    if command == "overview" { return Ok(hoc_print(obs_client_overview(mut client, budget))) }
+    if command == "overview" { return Ok(hoc_print(format, obs_client_overview(mut client, budget))) }
     if command == "open" {
-        let site = Vec[u32].new(); defer site.drop(); site.push(0)
-        let mut instructions = try hoc_plan(get("--plan", ""), site); defer instructions.drop()
+        let mut site: u32 = 0
+        let mut instructions = hoc_plan(get("--plan", ""), mut site)?
+        defer instructions.drop()
         let text = get("--ttl", "15s"); let ms = ends_with(text, "ms"); let suffix = if ms { 2 } else { 1 }
         if !ms && !ends_with(text, "s") { return Err("TTL requires a duration in s or ms") }
-        let ttl = (try hoc_number(str_slice(text, 0, str_len(text) - suffix), if ms { 4294967295 } else { 4294967 })) * (if ms { 1 } else { 1000 })
+        let ttl = (hoc_number(str_slice(text, 0, str_len(text) - suffix), if ms { 4294967295 } else { 4294967 })?) * (if ms { 1 } else { 1000 })
         let key_text = get("--idempotency-key", ""); if key_text == "" { return Err("missing --idempotency-key") }
-        let mut key = try hoc_hex(str_slice(build_blake3_hex(key_text), 0, 32), 16, false); defer key.drop()
-        let response = obs_client_open_lease(mut client, site.index_get(0), mut instructions, builtin.lossy_to[u32](ttl), mut key, builtin.lossy_to[u64](unsafe { keel_wall_now_ns() } / 1000000))
+        let mut key = hoc_hex(str_slice(build_blake3_hex(key_text), 0, 32), 16, false)?; defer key.drop()
+        let response = obs_client_open_lease(mut client, site, mut instructions, builtin.lossy_to[u32](ttl), mut key, builtin.lossy_to[u64](unsafe { keel_wall_now_ns() } / 1000000))
         if response.status == OBS_OK {
             let lease = client.leases.index_get(0); let path = checkpoint + f".lease-{lease.id}"
             let now = (client.clock)(); let wall = builtin.lossy_to[u64](unsafe { keel_wall_now_ns() }) + (if lease.deadline > now { lease.deadline - now } else { 0 })
-            if !hoc_checkpoint_write(client, target, path, f"{lease.id}\n{lease.deadline}\n{wall}\n") {
+            if !hoc_checkpoint_write(mut client, target, path, f"{lease.id}\n{lease.deadline}\n{wall}\n") {
                 // A lease without durable local state cannot be used by the
                 // next invocation. Roll back the remote admission as well.
                 let rollback = obs_client_close_lease(mut client, lease.id)
                 if rollback.status != OBS_OK && rollback.status != OBS_EXPIRED {
                     cli_error(f"checkpoint write failed and rollback failed for remote observability lease {lease.id}. The lease may still be active.")
                 }
-                return Ok(hoc_print(obs_failure(client.build_id, OBS_DENIED, 2048, "checkpoint")))
+                return Ok(hoc_print(format, obs_failure(client.build_id, OBS_DENIED, 2048, "checkpoint")))
             }
         }
-        return Ok(hoc_print(response))
+        return Ok(hoc_print(format, response))
     }
-    let lease = try hoc_number(get("--lease", ""), 18446744073709551615)
+    let lease = hoc_number(get("--lease", ""), 18446744073709551615)?
     let lease_path = checkpoint + f".lease-{lease}"
     if command == "close" {
         let response = obs_client_close_lease(mut client, lease)
         // A failed remote close leaves the checkpoint available for retry.
         if response.status == OBS_OK && !hoc_unlink_checkpoint(lease_path, true) {
             cli_error(f"remote observability lease {lease} closed, but its local checkpoint could not be removed")
-            return Ok(hoc_print(obs_failure(client.build_id, OBS_DENIED, 2048, "checkpoint")))
+            return Ok(hoc_print(format, obs_failure(client.build_id, OBS_DENIED, 2048, "checkpoint")))
         }
-        return Ok(hoc_print(response))
+        return Ok(hoc_print(format, response))
     }
-    let _restored = hoc_restore_lease(client, target, lease_path, lease)
-    if command == "causal-slice" { return Ok(hoc_print(hoc_causal_slice(mut client, target, checkpoint, lease, try hoc_number(get("--request-tag", ""), 18446744073709551615), budget, get("--cursor", "")))) }
+    let _restored = hoc_restore_lease(mut client, target, lease_path, lease)
+    if command == "causal-slice" { return Ok(hoc_print(format, hoc_causal_slice(mut client, target, checkpoint, lease, hoc_number(get("--request-tag", ""), 18446744073709551615)?, budget, get("--cursor", "")))) }
     let entity = get("--entity", ""); let colon = hoc_split(entity, 58)
     if colon < 0 { return Err("entity requires id:generation") }
-    let id = try hoc_number(str_slice(entity, 0, colon), 18446744073709551615)
-    let generation = try hoc_number(str_slice(entity, colon + 1, str_len(entity)), 4294967295)
-    return Ok(hoc_print(obs_client_drill_down(mut client, lease, id, builtin.lossy_to[u32](generation), budget)))
+    let id = hoc_number(str_slice(entity, 0, colon), 18446744073709551615)?
+    let generation = hoc_number(str_slice(entity, colon + 1, str_len(entity)), 4294967295)?
+    return Ok(hoc_print(format, obs_client_drill_down(mut client, lease, id, builtin.lossy_to[u32](generation), budget)))
 }
 // argv includes the executable at index 0 and the subcommand at index 1.
-pub fn host_obs_cli(argv: Vec[String]) -> Option[i64] {
+pub fn host_obs_cli(argv: DomainVec[String]) -> Option[i64] {
     if argv.len() < 2 || argv.index_get(1) != "obs" { return None }
     let arena = ArenaMgr.create(ByteSize.b(67108864))
     defer arena.destroy()
@@ -468,4 +818,167 @@ pub fn host_obs_cli(argv: Vec[String]) -> Option[i64] {
         }
     }
     return Some(status)
+}
+
+struct KovaObsLookup {
+    native: Option[HddObject] = None, base: u64 = 0,
+    table: Option[KovaObsSymbols] = None, owner: Option[DomainBytes] = None,
+    reason: String = "debug_info_missing",
+}
+
+fn kova_obs_close_lookup(source: KovaObsLookup) {
+    if let Some(image) = source.native { hdd_destroy_object(image) }
+    if let Some(bytes) = source.owner { bytes.drop() }
+}
+
+fn kova_obs_lookup(key: KovaObsIdentity, path: String, symbols: String, stores: []String) -> Result[KovaObsLookup,String] {
+    if symbols == "off" { return Ok(KovaObsLookup {}) }
+    let explicit = str_starts_with(symbols,"file:")
+    if key.kind == 0 || key.id == "" {
+        if explicit { return Err("build_id_missing") }
+        return Ok(KovaObsLookup { reason: "build_id_missing" })
+    }
+    let mut paths = Vec[KovaObsCandidate].new()
+    defer paths.drop()
+    let mut index = unsafe { keel_env_get("KOVA_OBS_SYMBOL_INDEX") }
+    if !explicit && index == "" {
+        let root = build_cas_resolve_root("",host_os()).path
+        if root != "" { index = host_path_join(root,"daemon/kova_obs_symbols.json") }
+    }
+    let text = if explicit || index == "" { "" } else { hfc_read_text(hps_real(index),1048576) catch { "" } }
+    kova_obs_candidates(mut paths,key,path,symbols,stores,unsafe { keel_env_get("KOVA_OBS_SYMBOL_STORE") },
+        if host_os() == "windows" { ";" } else { ":" },text)
+    let mut reason = "debug_info_missing"
+    for candidate in paths.as_slice() {
+        let real = hdd_regular_path(candidate.path)
+        if real == "" { continue }
+        if candidate.native {
+            if key.kind == 3 { reason = "unsupported_format"; continue }
+            let image = hdd_read_object(real) catch { reason = "unsupported_format"; continue }
+            let base = kova_obs_native_base(image,key) catch error {
+                hdd_destroy_object(image)
+                reason = error
+                continue
+            }
+            return Ok(KovaObsLookup { native: Some(image), base: base })
+        }
+        let bytes = hfc_read_bytes(real,268435456) catch { continue }
+        let table = kova_obs_read_symbols(bytes,key) catch error {
+            bytes.drop()
+            if explicit { return Err(error) }
+            reason = error
+            continue
+        }
+        return Ok(KovaObsLookup { owner: Some(bytes), table: Some(table) })
+    }
+    if explicit { return Err(reason) }
+    return Ok(KovaObsLookup { reason: reason })
+}
+
+fn kova_obs_resolve_id(source: KovaObsLookup, id: u32) -> KovaObsSymbolResult {
+    if id == 0 { return KovaObsSymbolResult { status: "location_missing" } }
+    if let Some(table) = source.table { return kova_obs_symbolize(table,id) }
+    if let Some(image) = source.native {
+        if id < 0x80000000 { return KovaObsSymbolResult { status: "debug_info_missing" } }
+        let rva = builtin.to[u64](id & 0x7fffffff)
+        if source.base > 18446744073709551615-rva { return KovaObsSymbolResult { status: "address_unmapped" } }
+        let chain = DomainVec[HddInlineFrame].new()
+        defer chain.drop()
+        hdd_symbolize(image,source.base+rva,chain) catch { return KovaObsSymbolResult { status: "debug_info_missing" } }
+        if chain.len() == 0 { return KovaObsSymbolResult { status: "address_unmapped" } }
+        let frame = chain.index_get(0)
+        return kova_obs_location(frame.file,frame.function_name,frame.line,frame.column)
+    }
+    return KovaObsSymbolResult { status: source.reason }
+}
+
+fn kova_obs_inspect(h: KovaObsHeader, format: String) -> String {
+    let key = h.identity
+    let kept = h.next_seq-h.first_seq
+    if format == "json" {
+        return f"{{\"abi_major\":2,\"abi_minor\":0,\"header_bytes\":128,\"slot_bytes\":32,\"build_id_kind\":{key.kind},\"build_id\":\"{key.id}\",\"machine\":{key.machine}," +
+            f"\"worker_id\":{h.worker_id},\"slot_count\":{h.slot_count},\"next_seq\":{h.next_seq},\"dropped_events\":{h.dropped_events}," +
+            f"\"first_seq\":{h.first_seq},\"retained\":{kept},\"ticks_per_second\":{h.ticks_per_second},\"origin_ticks\":{h.origin_ticks}," +
+            f"\"origin_unix_ns\":{h.origin_unix_ns},\"registry_version\":{h.registry_version},\"text_rva\":{h.text_rva},\"clock_kind\":{h.clock_kind},\"flags\":{h.flags},\"run_id\":\"{h.run_id}\"}}"
+    }
+    return f"KOBS v2.0  build_id_kind={key.kind} build_id={key.id} machine={key.machine}\n" +
+        f"worker_id={h.worker_id} slot_count={h.slot_count} next_seq={h.next_seq} dropped_events={h.dropped_events}\n" +
+        f"retained={kept} [{h.first_seq},{h.next_seq}) ticks_per_second={h.ticks_per_second} origin_ticks={h.origin_ticks}"
+}
+
+fn kova_obs_print_event(seq: u64, event: KovaObsRecord, result: KovaObsSymbolResult, format: String) {
+    let name = kova_obs_event_name(event.kind)
+    let mut extra = ""
+    if format == "jsonl" {
+        if result.loc != "" { extra = ",\"loc\":" + obs_agent_quote(result.loc) }
+        if result.fn_name != "" { extra = extra + ",\"fn\":" + obs_agent_quote(result.fn_name) }
+        println(f"{{\"seq\":{seq},\"ticks\":{event.ticks},\"event_kind\":{event.kind},\"event\":\"{name}\",\"flags\":{event.flags}," +
+            f"\"task_id\":{event.task_id},\"loc_id\":{event.loc_id},\"arg0\":{event.arg0},\"arg1\":{event.arg1},\"status\":\"{result.status}\"{extra}}}")
+    } else {
+        if result.loc != "" { extra = " loc=" + obs_agent_quote(result.loc) }
+        if result.fn_name != "" { extra = extra + " fn=" + obs_agent_quote(result.fn_name) }
+        println(f"seq={seq} ticks={event.ticks} {name} event_kind={event.kind} flags={event.flags} task_id={event.task_id} loc_id={event.loc_id} arg0={event.arg0} arg1={event.arg1} status={result.status}{extra}")
+    }
+}
+
+fn kova_obs_offline(command: String, path: String, format: String, symbols: String, stores: []String) -> Result[i64,String] {
+    let owner = hfc_read_bytes(hps_real(path),4194304) catch { return Err("cannot read local .kobs recording") }
+    defer owner.drop()
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(owner.as_mut_ptr())) }
+    let [..data] = buffer_slice[u8](address,owner.len())
+    let h = kova_obs_header(data)?
+    if command == "inspect" { return kova_obs_output(kova_obs_inspect(h,format)) }
+    let source = kova_obs_lookup(h.identity,path,symbols,stores)?
+    defer kova_obs_close_lookup(source)
+    if command == "verify" {
+        return kova_obs_output(if format == "json" { "{\"status\":\"verified\"}" } else { "verified" })
+    }
+    let mut events = Vec[KovaObsRecord].new()
+    defer events.drop()
+    let _header = kova_obs_decode(data,mut events)?
+    let mut seq = h.first_seq
+    for event in events.as_slice() {
+        kova_obs_print_event(seq,event,kova_obs_resolve_id(source,event.loc_id),format)
+        seq += 1
+    }
+    return Ok(0)
+}
+
+// The runtime tags offsets from the lowest ELF PT_LOAD or Mach-O __TEXT.
+// DWARF uses link-time addresses. Read the base from the same verified
+// object that is retained for lookup, without reopening it by path.
+fn kova_obs_native_base(image: HddObject, key: KovaObsIdentity) -> Result[u64,String] {
+    let data = image.bytes
+    if image.big_endian || image.address_size != 8 { return Err("unsupported_module") }
+    let elf = kova_obs_wire_word(data,0,4) == 0x464c457f
+    let cpu = if elf { kova_obs_wire_word(data,18,2) } else { kova_obs_wire_word(data,4,4) }
+    let machine: u64 = if cpu == (if elf { 183 } else { 0x0100000c }) { 1 }
+        else if cpu == (if elf { 62 } else { 0x01000007 }) { 2 } else { 0 }
+    if machine == 0 { return Err("unsupported_module") }
+    kova_obs_match(key,KovaObsIdentity { machine: machine, kind: if elf { 1 } else { 2 }, id: image.build_id })?
+    if elf {
+        let offset = builtin.lossy_to[i64](kova_obs_wire_word(data,32,8))
+        let stride = builtin.lossy_to[i64](kova_obs_wire_word(data,54,2))
+        let count = builtin.lossy_to[i64](kova_obs_wire_word(data,56,2))
+        if offset < 0 || stride < 56 || offset > data.len()-stride*count { return Err("unsupported_format") }
+        let mut base: u64 = 18446744073709551615
+        for i in 0..count {
+            let at = offset+i*stride
+            if kova_obs_wire_word(data,at,4) != 1 { continue }
+            let address = kova_obs_wire_word(data,at+16,8)
+            if address < base { base = address }
+        }
+        if base != 18446744073709551615 { return Ok(base) }
+    } else {
+        // hdd_read_object validated the complete load command list.
+        let mut at = 32
+        let count = builtin.lossy_to[i64](kova_obs_wire_word(data,16,4))
+        for _ in 0..count {
+            let size = builtin.lossy_to[i64](kova_obs_wire_word(data,at+4,4))
+            if size >= 72 && kova_obs_wire_word(data,at,4) == 0x19 &&
+                kova_obs_wire_word(data,at+8,7) == 0x545845545f5f { return Ok(kova_obs_wire_word(data,at+24,8)) }
+            at += size
+        }
+    }
+    return Err("unsupported_module")
 }

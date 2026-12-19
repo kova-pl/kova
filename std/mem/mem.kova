@@ -10,11 +10,26 @@ import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt.{ManagedRef, keel_chunk_mgr_create, keel_chunk_mgr_alloc}
 import std.internal.rt.{keel_chunk_validate, keel_borrow_write_begin_ref, keel_borrow_write_end}
 
+/// How much scratch capacity a ScopeArena keeps between resets.
+pub enum RetainPolicy { FirstChunkOnly, Adaptive, KeepAll }
+
+@no_suspend
+extern "C" fn keel_chunk_pool_drain_all() -> void
+
+@internal
+@no_suspend
+pub fn __drain_scope_pool() -> void {
+    unsafe { keel_chunk_pool_drain_all() }
+}
+
 // Current modal lowering reads ArenaMgr.handle as a runtime ABI word.
 type ArenaWord = i64
 
 extern "C" fn keel_mem_current() -> usize
 extern "C" fn keel_arena_create(budget: i64) -> ArenaWord
+@no_suspend
+extern "C" fn keel_arena_set_label(arena: ArenaWord, label: String) -> void
+@no_suspend
 extern "C" fn keel_arena_destroy(arena: ArenaWord) -> void
 extern "C" fn keel_arena_used(arena: ArenaWord) -> i64
 extern "C" fn keel_arena_live(arena: ArenaWord) -> i64
@@ -35,14 +50,25 @@ fn mem_state_load(address: i64) -> i64 {
 // State-plane allocation helpers shared by the other standard managers. The
 // C symbols themselves may only be declared once per program, so packages that
 // need control-plane storage import these instead of redeclaring malloc/free.
+@no_suspend
 @internal
 pub fn __alloc_state(bytes: i64) -> i64 {
     return unsafe { malloc(bytes) }
 }
 
+@no_suspend
 @internal
 pub fn __free_state(address: i64) -> void {
     unsafe { free(address) }
+}
+
+@no_suspend
+@internal
+pub fn __free_sized(address: i64, bytes: i64) -> void {
+    let _ = bytes
+    if address != 0 {
+        unsafe { free(address) }
+    }
 }
 
 // Deliberately not `@unique`: `with (mem: arena)` binds the manager by value
@@ -50,6 +76,7 @@ pub fn __free_state(address: i64) -> void {
 // so the ergonomic lifetime is "borrow, then `defer arena.destroy()`". Making
 // the handle linear would force `with (mem: move arena)` and invalidate those
 // borrows, so callers own the destroy obligation instead.
+@lang("arena_mgr")
 pub struct ArenaMgr {
     handle: ArenaWord,
 }
@@ -62,14 +89,44 @@ fn budget_bytes(size: ByteSize) -> i64 {
 }
 
 impl ArenaMgr {
-    /// Creates an arena without a practical byte limit. Zero would select
-    /// one runtime chunk. Prefer an explicit budget in production.
-    pub fn default() -> ArenaMgr {
-        return ArenaMgr.new(ByteSize.b(9223372036854775807))
+    /// Legacy spelling. Prefer an explicit budget or unbounded().
+    pub fn default() -> ArenaMgr { return ArenaMgr.unbounded() }
+
+    /// For APIs that take an arena budget before creating their own domains.
+    pub fn unbounded_budget() -> ByteSize { return ByteSize.b(9223372036854775807) }
+
+    /// Use the largest runtime budget. This does not preallocate the budget.
+    /// Creation traps on failure. The caller must destroy the arena once.
+    pub fn unbounded() -> ArenaMgr {
+        return ArenaMgr.new(ArenaMgr.unbounded_budget())
+    }
+
+    /// As unbounded(), but return None if creation fails. Later allocations
+    /// can still fail even when arena creation succeeds.
+    pub fn try_unbounded() -> Option[ArenaMgr] {
+        return ArenaMgr.try_create(ArenaMgr.unbounded_budget())
+    }
+
+    /// Allocate scratch storage for one synchronous computation. Only plain
+    /// results may outlive the arena. Pure callbacks cannot publish scratch
+    /// values through external state. Use an explicit arena for evacuation.
+    pub fn scoped[R](
+        budget: ByteSize,
+        action: @pure @no_suspend fn() -> R,
+    ) -> R {
+        let arena = ArenaMgr.new(budget)
+        defer arena.destroy()
+        return with (mem: arena) { action() }
     }
 
     pub fn new(budget: ByteSize) -> ArenaMgr {
         return ArenaMgr { handle: unsafe { keel_arena_create(budget_bytes(budget)) } }
+    }
+
+    pub fn named(budget: ByteSize, label: String) -> ArenaMgr {
+        let handle = unsafe { keel_arena_create(budget_bytes(budget)) }
+        unsafe { keel_arena_set_label(handle, label) }
+        return ArenaMgr { handle: handle }
     }
 
     @doc(hidden)
@@ -81,6 +138,7 @@ impl ArenaMgr {
         return Some(ArenaMgr { handle: builtin.lossy_to[i64](handle) })
     }
 
+    @no_suspend
     pub fn destroy(self) -> void {
         unsafe { keel_arena_destroy(self.handle) }
     }
@@ -103,6 +161,11 @@ impl ArenaMgr {
 @no_alloc
 @no_suspend
 pub fn __arena_handle(mgr: ArenaMgr) -> i64 { return mgr.handle }
+
+@internal
+@no_alloc
+@no_suspend
+pub fn __arena_from_handle(handle: i64) -> ArenaMgr { return ArenaMgr { handle: handle } }
 
 // Borrows the current arena for lexical code that joins all its workers.
 @internal
@@ -190,10 +253,12 @@ impl[T] UnsafeCell[T] {
     @doc(hidden)
     pub fn create(value: T) -> UnsafeCell[T] { return UnsafeCell[T].new(value) }
 
+    @no_suspend
     pub fn get(self) -> T {
         return unsafe { *self.storage }
     }
 
+    @no_suspend
     pub fn set(self, value: T) -> void {
         unsafe { *self.storage = value }
     }
@@ -284,7 +349,7 @@ impl[Root] MutIsland[Root] {
 
     /// The caller owns the manager on both success and failure.
     pub fn try_create_with_mgr[Mgr: IslandManager](mgr: Mgr, value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
-        let budget = try checked_island_budget(mgr.island_budget())
+        let budget = checked_island_budget(mgr.island_budget())?
         return MutIsland[Root].try_create_with_budget(budget, value)
     }
 
@@ -407,7 +472,7 @@ impl[Root] Drop for FrozenIsland[Root] {
 // storage while references, callbacks or mounted scopes can still use it.
 // Reclamation calls require unsafe; copies of handles do not prove quiescence.
 // The runtime converts 0 to the managed "budget exceeded" trap.
-pub trait MemManager {
+pub trait MemManager: NoDrop {
     pub fn alloc_bytes(self, size: i64, align: i64) -> i64
     pub fn reset(self) -> void
     pub fn used_bytes(self) -> i64
@@ -416,7 +481,7 @@ pub trait MemManager {
 // Safe admission and observation only. A policy may reject a request, track
 // quotas or record metrics. It cannot supply an address or reclaim storage.
 // Callbacks receive the normalized request and no allocation references.
-pub trait MemPolicy {
+pub trait MemPolicy: NoDrop {
     pub fn admit(self, size: i64, align: i64) -> bool
     pub fn record(self, size: i64, align: i64, success: bool) -> void
 }
@@ -963,7 +1028,6 @@ struct GenPool64State {
     slot_count: i64,
     aligned_base: i64,
     base_addr: i64,
-    generations_addr: i64,
     pool_id: u32,
 }
 
@@ -995,21 +1059,19 @@ impl GenPool64Mgr {
         let raw_buf = if span > 0 && total > 0 { __alloc_state(total) } else { 0 }
         let aligned = if raw_buf == 0 { 0 } else { (raw_buf.checked_add(63) ?? 0) & (-64) }
         let end = if aligned == 0 { 0 } else { aligned.checked_add(span) ?? 0 }
-        // A valid span already bounds the smaller generation table allocation.
-        let gens = if end != 0 { __alloc_state(slot_count * 8) } else { 0 }
-        if gens == 0 && raw_buf != 0 { __free_state(raw_buf) }
-        let aligned_base = if gens == 0 { 0 } else { aligned }
+        let valid = raw_buf != 0 && span > 0 && aligned != 0 && end != 0 && aligned < end
+        if !valid && raw_buf != 0 { __free_state(raw_buf) }
+        let aligned_base = if valid { aligned } else { 0 }
         let raw_state = __alloc_state(sizeof[GenPool64State]())
         assert_eq(if raw_state != 0 { 1 } else { 0 }, 1)
         unsafe {
             ptr_store[GenPool64State](raw_state, 0, GenPool64State {
                 next_slot_addr: aligned_base,
-                end_slot_addr: if gens == 0 { 0 } else { end },
-                slot_stride: stride,
-                slot_count: if gens == 0 { 0 } else { slot_count },
+                end_slot_addr: if valid { end } else { 0 },
+                slot_stride: if valid { stride } else { 0 },
+                slot_count: if valid { slot_count } else { 0 },
                 aligned_base: aligned_base,
-                base_addr: if gens == 0 { 0 } else { raw_buf },
-                generations_addr: gens,
+                base_addr: if valid { raw_buf } else { 0 },
                 pool_id: pool_id,
             })
         }
@@ -1034,7 +1096,6 @@ impl GenPool64Mgr {
     pub fn destroy(self) -> void {
         let st = unsafe { ptr_load[GenPool64State](self.state.raw(), 0) }
         if st.base_addr != 0 { __free_state(st.base_addr) }
-        if st.generations_addr != 0 { __free_state(st.generations_addr) }
         __free_state(self.state.raw())
     }
 }
@@ -1144,4 +1205,29 @@ fn __block_slab_release[T](ctrl: i64, initialized_len: i64) -> bool {
     if raw_data != 0 { __free_state(raw_data) }
     __free_state(ctrl)
     return true
+}
+
+@no_suspend
+extern "C" fn memcpy(dst: *mut u8, src: *const u8, size: usize) -> *mut u8
+
+@no_suspend
+@internal
+pub fn __buffer_copy(dst: i64, src: i64, size: i64) -> void {
+    if size > 0 {
+        let _ = unsafe { memcpy(ptr.from_addr[*mut u8](builtin.lossy_to[usize](dst)),
+            ptr.from_addr[*const u8](builtin.lossy_to[usize](src)), builtin.lossy_to[usize](size)) }
+    }
+}
+
+// B0 slices are two target-sized words. Load the descriptor by value from
+// the stack. Only the initialized payload is borrowed, never the descriptor.
+@no_alloc
+@no_suspend
+@internal
+pub fn __buffer_slice[T](data: i64, count: i64) -> []mut T {
+    let base = if count == 0 { 0 } else { data }
+    let words: [2]usize = [builtin.lossy_to[usize](base), builtin.lossy_to[usize](count)]
+    let header = words[0..2]
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(header.as_ptr())) }
+    return unsafe { ptr_load[[]mut T](address, 0) }
 }

@@ -1,0 +1,370 @@
+//! Target-neutral relocatable object accumulation unit (`ObjUnit`) shared across
+//! AArch64 (Mach-O / ELF64) and x86_64 (ELF64 / PE-COFF).
+//! Tracks symbols by integer `sym_id: u32`, deduplicates strings/symbols, records
+//! cross-ISA relocations, and captures per-function unwind metadata (`ObjUnwindInfo`).
+
+package stage1.direct_common.direct_obj
+
+import stage1.direct_common.direct_types.{DirectError, align_up, i64_to_u32, u32_to_i64}
+import stage1.pir.cbpir_format.{CBPIR_NONE}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+
+pub enum ObjSection {
+    Text,
+    Rodata,
+    Data,
+}
+
+pub enum ObjSymKind {
+    LocalData,
+    LocalFunc,
+    GlobalFunc,
+    GlobalData,
+    WeakFunc,
+    WeakData,
+    ExternUndef,
+}
+
+pub struct ObjSymDef {
+    pub name: String,
+    pub kind: ObjSymKind,
+    pub section: ObjSection,
+    pub offset: i64,
+    pub size: i64,
+}
+
+// Superset relocation kinds covering AArch64 (Mach-O & ELF64) and x86_64 (ELF64 & PE/COFF).
+pub enum ObjRelocKind {
+    Arm64Branch26,
+    Arm64Page21,
+    Arm64PageOff12,
+    X64Pc32,
+    X64Plt32,
+    X64Rel32,
+    X64Addr32Nb,
+    Abs64,
+}
+
+pub struct ObjRelocEntry {
+    pub offset: i64,
+    pub sym_id: u32,
+    pub kind: ObjRelocKind,
+    pub addend: i64,
+}
+
+// Win64 x64 SEH UNWIND_OP constants (shared between x64_abi prologue emitter and x64_obj .xdata writer).
+pub const UNWIND_OP_PUSH_NONVOL: u8 = 0
+pub const UNWIND_OP_ALLOC_LARGE: u8 = 1
+pub const UNWIND_OP_ALLOC_SMALL: u8 = 2
+pub const UNWIND_OP_SET_FPREG: u8 = 3
+pub const UNWIND_OP_SAVE_NONVOL: u8 = 4
+pub const UNWIND_OP_SAVE_XMM128: u8 = 8
+
+// Flat POD unwind operation record stored in `ObjUnit.unwind_ops`.
+pub struct ObjUnwindOp {
+    pub code_offset: u8,
+    pub op: u8,
+    pub reg_or_info: u8,
+    pub imm: u32,
+}
+
+// Per-function unwind metadata (POD) supporting Win64 `.pdata`/`.xdata` and future DWARF/eh_frame.
+pub struct ObjUnwindInfo {
+    pub func_sym_id: u32,
+    pub begin_offset: i64,
+    pub end_offset: i64,
+    pub prolog_size: u8,
+    pub frame_bytes: i64,
+    pub saved_gpr_mask: u16,
+    pub saved_xmm_mask: u16,
+    pub uses_frame_ptr: bool,
+    pub frame_reg: u8,
+    pub frame_offset: u8,
+    pub uses_chkstk: bool,
+    pub ops_start: u32,
+    pub ops_len: u32,
+}
+
+pub fn obj_sym_is_local(kind: ObjSymKind) -> bool {
+    return match kind {
+        ObjSymKind.LocalData => true,
+        ObjSymKind.LocalFunc => true,
+        _ => false,
+    }
+}
+
+pub fn obj_sym_is_extdef(kind: ObjSymKind) -> bool {
+    return match kind {
+        ObjSymKind.GlobalFunc => true,
+        ObjSymKind.GlobalData => true,
+        ObjSymKind.WeakFunc => true,
+        ObjSymKind.WeakData => true,
+        _ => false,
+    }
+}
+
+pub fn obj_sym_is_weak(kind: ObjSymKind) -> bool {
+    return match kind {
+        ObjSymKind.WeakFunc => true,
+        ObjSymKind.WeakData => true,
+        _ => false,
+    }
+}
+
+// Rows use section-relative PCs. Locals belong to a function by its text
+// offset and use signed offsets relative to that function's frame base.
+pub struct ObjDebugLine {
+    pub pc: i64,
+    pub file: i64,
+    pub line: i64,
+}
+
+pub struct ObjDebugLocal {
+    pub function_pc: i64,
+    pub name: String,
+    pub frame_offset: i64,
+    pub parameter: bool,
+}
+
+pub struct ObjUnit {
+    pub debug_files: DomainVec[String],
+    pub debug_lines: DomainVec[ObjDebugLine],
+    pub debug_locals: DomainVec[ObjDebugLocal],
+    pub text: DomainBytes,
+    pub rodata: DomainBytes,
+    pub data: DomainBytes,
+    pub syms: DomainVec[ObjSymDef],
+    pub sym_by_name: DomainMap[String, u32],
+    pub text_relocs: DomainVec[ObjRelocEntry],
+    pub rodata_relocs: DomainVec[ObjRelocEntry],
+    pub data_relocs: DomainVec[ObjRelocEntry],
+    pub unwind_infos: DomainVec[ObjUnwindInfo],
+    pub unwind_ops: DomainVec[ObjUnwindOp],
+    pub cstr_by_text: DomainMap[String, u32],
+    pub counters: DomainVec[i64],
+}
+
+impl ObjUnit {
+    pub fn create() -> Result[ObjUnit, DirectError] {
+        let text = DomainBytes.try_with_capacity(1024) catch {
+            return Err(DirectError.Encode("oom obj text"))
+        }
+        let rodata = DomainBytes.try_with_capacity(256) catch {
+            text.drop(); return Err(DirectError.Encode("oom obj rodata"))
+        }
+        let data = DomainBytes.try_with_capacity(64) catch {
+            rodata.drop(); text.drop(); return Err(DirectError.Encode("oom obj data"))
+        }
+        let syms = DomainVec[ObjSymDef].try_with_capacity(32) catch {
+            data.drop(); rodata.drop(); text.drop(); return Err(DirectError.Encode("oom obj syms"))
+        }
+        let text_relocs = DomainVec[ObjRelocEntry].try_with_capacity(32) catch {
+            syms.drop(); data.drop(); rodata.drop(); text.drop(); return Err(DirectError.Encode("oom obj trelocs"))
+        }
+        let rodata_relocs = DomainVec[ObjRelocEntry].try_with_capacity(8) catch {
+            text_relocs.drop(); syms.drop(); data.drop(); rodata.drop(); text.drop()
+            return Err(DirectError.Encode("oom obj rrelocs"))
+        }
+        let data_relocs = DomainVec[ObjRelocEntry].try_with_capacity(8) catch {
+            rodata_relocs.drop(); text_relocs.drop(); syms.drop(); data.drop(); rodata.drop(); text.drop()
+            return Err(DirectError.Encode("oom obj drelocs"))
+        }
+        let unwind_infos = DomainVec[ObjUnwindInfo].try_with_capacity(8) catch {
+            data_relocs.drop(); rodata_relocs.drop(); text_relocs.drop(); syms.drop(); data.drop(); rodata.drop(); text.drop()
+            return Err(DirectError.Encode("oom obj unwind infos"))
+        }
+        let unwind_ops = DomainVec[ObjUnwindOp].try_with_capacity(32) catch {
+            unwind_infos.drop(); data_relocs.drop(); rodata_relocs.drop(); text_relocs.drop()
+            syms.drop(); data.drop(); rodata.drop(); text.drop()
+            return Err(DirectError.Encode("oom obj unwind ops"))
+        }
+        let counters = DomainVec[i64].new()
+        counters.push(0)
+        return Ok(ObjUnit {
+            debug_files: DomainVec[String].new(),
+            debug_lines: DomainVec[ObjDebugLine].new(),
+            debug_locals: DomainVec[ObjDebugLocal].new(),
+            text: text,
+            rodata: rodata,
+            data: data,
+            syms: syms,
+            sym_by_name: DomainMap[String, u32].with_capacity(64),
+            text_relocs: text_relocs,
+            rodata_relocs: rodata_relocs,
+            data_relocs: data_relocs,
+            unwind_infos: unwind_infos,
+            unwind_ops: unwind_ops,
+            cstr_by_text: DomainMap[String, u32].with_capacity(32),
+            counters: counters,
+        })
+    }
+
+    pub fn destroy(self) {
+        self.debug_files.drop()
+        self.debug_lines.drop()
+        self.debug_locals.drop()
+        self.text.drop()
+        self.rodata.drop()
+        self.data.drop()
+        self.syms.drop()
+        self.sym_by_name.drop()
+        self.text_relocs.drop()
+        self.rodata_relocs.drop()
+        self.data_relocs.drop()
+        self.unwind_infos.drop()
+        self.unwind_ops.drop()
+        self.cstr_by_text.drop()
+        self.counters.drop()
+    }
+
+    // Intern an external/forward-referenced symbol by integer ID.
+    pub fn intern_sym(self, name: String) -> u32 {
+        if let Some(existing) = self.sym_by_name.get(name) {
+            return existing
+        }
+        let id = i64_to_u32(self.syms.len())
+        self.syms.push(ObjSymDef {
+            name: name,
+            kind: ObjSymKind.ExternUndef,
+            section: ObjSection.Text,
+            offset: 0,
+            size: 0,
+        })
+        let _ = self.sym_by_name.insert(name, id)
+        return id
+    }
+
+    // Intern a Windows PE/COFF DLL import slot symbol (`__imp_<name>`) as ExternUndef.
+    pub fn intern_dll_import(self, name: String) -> u32 {
+        return self.intern_sym("__imp_" + name)
+    }
+
+    pub fn mark_weak(self, id: u32, is_func: bool) {
+        let mut syms = self.syms
+        let mut sym = syms.index_get(u32_to_i64(id))
+        sym.kind = if is_func { ObjSymKind.WeakFunc } else { ObjSymKind.WeakData }
+        syms.index_set(u32_to_i64(id), sym)
+    }
+
+    // Define (or upgrade from forward ExternUndef) a function symbol in `.text`.
+    pub fn define_func(self, name: String, is_global: bool, offset: i64, size: i64) -> u32 {
+        let kind = if is_global { ObjSymKind.GlobalFunc } else { ObjSymKind.LocalFunc }
+        if let Some(existing) = self.sym_by_name.get(name) {
+            let mut s = self.syms
+            s.index_set(u32_to_i64(existing), ObjSymDef {
+                name: name, kind: kind, section: ObjSection.Text, offset: offset, size: size,
+            })
+            return existing
+        }
+        let id = i64_to_u32(self.syms.len())
+        self.syms.push(ObjSymDef {
+            name: name, kind: kind, section: ObjSection.Text, offset: offset, size: size,
+        })
+        let _ = self.sym_by_name.insert(name, id)
+        return id
+    }
+
+    // Intern a NUL-terminated UTF-8 string into rodata and return its local symbol ID.
+    pub fn intern_cstr(self, text: String) -> Result[u32, DirectError] {
+        if let Some(existing) = self.cstr_by_text.get(text) {
+            return Ok(existing)
+        }
+        let off = self.rodata.len()
+        self.rodata.append_str(text) catch { return Err(DirectError.Encode("oom rodata cstr")) }
+        self.rodata.push_byte(0) catch { return Err(DirectError.Encode("oom rodata nul")) }
+        let size = self.rodata.len() - off
+        let id = i64_to_u32(self.syms.len())
+        let cnt = self.counters.index_get(0)
+        let mut m = self.counters
+        m.index_set(0, cnt + 1)
+        let lname = "l_kstr_" + fmt_i64(cnt)
+        self.syms.push(ObjSymDef {
+            name: lname, kind: ObjSymKind.LocalData, section: ObjSection.Rodata, offset: off, size: size,
+        })
+        let _ = self.sym_by_name.insert(lname, id)
+        let _ = self.cstr_by_text.insert(text, id)
+        return Ok(id)
+    }
+
+    // Define an aligned global data blob in `.data` (or `.rodata`) and return its symbol ID.
+    pub fn define_data(self, name: String, is_global: bool, readonly: bool,
+                       align: i64, bytes: DomainBytes) -> Result[u32, DirectError] {
+        let target = if readonly { self.rodata } else { self.data }
+        let sec = if readonly { ObjSection.Rodata } else { ObjSection.Data }
+        let aligned = align_up(target.len(), if align < 1 { 1 } else { align })
+        while target.len() < aligned {
+            target.push_byte(0) catch { return Err(DirectError.Encode("oom data align")) }
+        }
+        let off = target.len()
+        target.append_bytes(bytes) catch { return Err(DirectError.Encode("oom data append")) }
+        let kind = if is_global { ObjSymKind.GlobalData } else { ObjSymKind.LocalData }
+        if let Some(existing) = self.sym_by_name.get(name) {
+            let mut s = self.syms
+            s.index_set(u32_to_i64(existing), ObjSymDef {
+                name: name, kind: kind, section: sec, offset: off, size: bytes.len(),
+            })
+            return Ok(existing)
+        }
+        let id = i64_to_u32(self.syms.len())
+        self.syms.push(ObjSymDef {
+            name: name, kind: kind, section: sec, offset: off, size: bytes.len(),
+        })
+        let _ = self.sym_by_name.insert(name, id)
+        return Ok(id)
+    }
+
+    // Define an 8-byte-aligned pointer array (e.g. CBPIR_GLOBAL_VTABLE) in `.data`
+    // with `ObjRelocKind.Abs64` relocations per non-null entry.
+    pub fn define_ptr_table(self, name: String, is_global: bool,
+                            target_syms: DomainVec[u32]) -> Result[u32, DirectError] {
+        let aligned = align_up(self.data.len(), 8)
+        while self.data.len() < aligned {
+            self.data.push_byte(0) catch { return Err(DirectError.Encode("oom ptr table align")) }
+        }
+        let base_off = self.data.len()
+        let n = target_syms.len()
+        for i in 0..n {
+            let sid = target_syms.index_get(i)
+            let slot_off = self.data.len()
+            for _ in 0..8 {
+                self.data.push_byte(0) catch { return Err(DirectError.Encode("oom ptr table entry")) }
+            }
+            if sid != CBPIR_NONE {
+                self.data_relocs.push(ObjRelocEntry {
+                    offset: slot_off, sym_id: sid, kind: ObjRelocKind.Abs64, addend: 0,
+                })
+            }
+        }
+        let kind = if is_global { ObjSymKind.GlobalData } else { ObjSymKind.LocalData }
+        let size = self.data.len() - base_off
+        if let Some(existing) = self.sym_by_name.get(name) {
+            let mut s = self.syms
+            s.index_set(u32_to_i64(existing), ObjSymDef {
+                name: name, kind: kind, section: ObjSection.Data, offset: base_off, size: size,
+            })
+            return Ok(existing)
+        }
+        let id = i64_to_u32(self.syms.len())
+        self.syms.push(ObjSymDef {
+            name: name, kind: kind, section: ObjSection.Data, offset: base_off, size: size,
+        })
+        let _ = self.sym_by_name.insert(name, id)
+        return Ok(id)
+    }
+
+    // Record per-function unwind info along with an optional sequence of unwind ops.
+    pub fn add_unwind_info(self, info: ObjUnwindInfo, ops: DomainVec[ObjUnwindOp]) {
+        let start = i64_to_u32(self.unwind_ops.len())
+        let count = i64_to_u32(ops.len())
+        for i in 0..ops.len() {
+            self.unwind_ops.push(ops.index_get(i))
+        }
+        let mut rec = info
+        rec.ops_start = start
+        rec.ops_len = count
+        self.unwind_infos.push(rec)
+    }
+}

@@ -6,9 +6,9 @@ package kova_stage1
 import build_cas.{BuildCas, build_cas_open, build_cas_close, build_cas_get, build_cas_put,
     build_publish_cache_text, build_read_cache_text}
 import build_dag.{build_digest_valid}
-import std.bytes.{Bytes}
-import std.collections.{HashMap, Vec}
-import std.collections.ring_buf.{RingBuf}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.fmt.{fmt_hex_lower}
 import std.text.{byte_slice}
 
@@ -59,6 +59,38 @@ fn projection_splitmix(value: u64) -> u64 {
     return b ^ (b >> 31)
 }
 
+pub const PROJECTION_FNV_OFFSET: u64 = 0xcbf29ce484222325
+pub const PROJECTION_FNV_PRIME: u64 = 0x100000001b3
+
+pub fn projection_fnv1a_step(hash: u64, byte: u64) -> u64 {
+    return (hash ^ (byte & 255)).wrapping_mul(PROJECTION_FNV_PRIME)
+}
+
+pub fn projection_fnv1a_bytes(mut hash: u64, text: String) -> u64 {
+    let mut i: i64 = 0
+    while i < text.len() {
+        let b: u8 = text[i]
+        hash = projection_fnv1a_step(hash, builtin.to[u64](b))
+        i += 1
+    }
+    return hash
+}
+
+// Stable, deterministic 64-bit path ID for `field(Root.a.b)`.
+// Streaming FNV-1a over "<root_canonical>::<field_path>" ensures that
+// `projection_field_path_extend(id(Root, "a"), "b") == id(Root, "a.b")`.
+pub fn projection_field_path_id(root_canonical: String, field_path: String) -> u64 {
+    let mut h = projection_fnv1a_bytes(PROJECTION_FNV_OFFSET, root_canonical)
+    h = projection_fnv1a_step(h, 58)
+    h = projection_fnv1a_step(h, 58)
+    return projection_fnv1a_bytes(h, field_path)
+}
+
+pub fn projection_field_path_extend(base_path_id: u64, suffix_path: String) -> u64 {
+    let h = projection_fnv1a_step(base_path_id, 46)
+    return projection_fnv1a_bytes(h, suffix_path)
+}
+
 // C3-06 mixes the explicit little-endian wire bytes of each aligned record.
 // Reserved words are zero. The second lane uses a byte index within the record.
 fn projection_mix_word(mut key: ProjectionCasKey, value: u64, start: i64, width: i64) -> ProjectionCasKey {
@@ -76,8 +108,8 @@ fn projection_mix_word(mut key: ProjectionCasKey, value: u64, start: i64, width:
 
 // The local digest must bind the HIR body, target, compiler and codegen
 // options. The projection IDs must stay stable across compilation sessions.
-pub fn projection_cas_key(local_digest: u64, fields: Vec[ProjectedFieldAccess],
-    signatures: Vec[ProjectedFnSigAccess]) -> Result[ProjectionCasKey, String] {
+pub fn projection_cas_key(local_digest: u64, fields: DomainVec[ProjectedFieldAccess],
+    signatures: DomainVec[ProjectedFnSigAccess]) -> Result[ProjectionCasKey, String] {
     let Some(sorted_fields) = fields.try_clone_owned() else { return Err("cannot copy field projections") }
     defer sorted_fields.drop()
     let Some(sorted_signatures) = signatures.try_clone_owned() else { return Err("cannot copy signature projections") }
@@ -113,40 +145,60 @@ pub fn projection_cas_key(local_digest: u64, fields: Vec[ProjectedFieldAccess],
     return Ok(key)
 }
 
+// Each session has one writer. Copies of the session borrow all three
+// handles. Only close() releases them and the detached blob allocations.
+const PROJECTION_FIFO_HEAD: i64 = 0
+const PROJECTION_LIVE_BYTES: i64 = 1
+
 struct ProjectionRamRing {
-    fifo: RingBuf[String],
-    blobs: HashMap[String, Bytes],
-    live_bytes: Vec[i64],
+    fifo: DomainVec[String],
+    blobs: DomainMap[String, DomainBytes],
+    counters: DomainVec[i64],
+    entry_limit: i64,
     byte_limit: i64,
 }
 
 impl ProjectionRamRing {
     fn create(entries: i64, byte_limit: i64) -> ProjectionRamRing {
-        let live_bytes = Vec[i64].with_capacity(1)
-        live_bytes.push(0)
+        let counters = DomainVec[i64].with_capacity(2)
+        counters.push(0)
+        counters.push(0)
         return ProjectionRamRing {
-            fifo: RingBuf[String].with_capacity(entries), blobs: HashMap[String, Bytes].new(),
-            live_bytes: live_bytes, byte_limit: byte_limit,
+            fifo: DomainVec[String].with_capacity(entries), blobs: DomainMap[String, DomainBytes].new(),
+            counters: counters, entry_limit: entries, byte_limit: byte_limit,
         }
     }
 
-    fn remember(self, digest: String, bytes: Bytes) {
+    fn remember(self, digest: String, bytes: DomainBytes) {
         let size = bytes.len()
-        if self.fifo.capacity() == 0 || size > self.byte_limit || self.blobs.contains(digest) { return }
+        if self.entry_limit == 0 || size > self.byte_limit || self.blobs.contains(digest) { return }
         let owned = bytes.slice_owned(0, size) catch { return }
-        let mut used = self.live_bytes.index_get(0)
-        while self.fifo.is_full() || size > self.byte_limit - used {
-            let Some(victim) = self.fifo.pop_front() else { break }
-            let Some(evicted) = self.blobs.remove(victim) else { continue }
+        let mut used = self.counters.index_get(PROJECTION_LIVE_BYTES)
+        let mut head = self.counters.index_get(PROJECTION_FIFO_HEAD)
+        while self.blobs.len() == self.entry_limit || size > self.byte_limit - used {
+            let victim = self.fifo.index_get(head)
+            self.fifo.set(head, "")
+            head += 1
+            if head == self.entry_limit { head = 0 }
+            let Some(evicted) = self.blobs.remove(victim) else {
+                owned.drop()
+                assert_msg(false, "projection FIFO and blob map disagree")
+                return
+            }
             used -= evicted.len()
             evicted.drop()
         }
-        self.fifo.push_back(digest)
+        // Before the first wrap, only the initialized prefix may be read.
+        let mut tail = head + self.blobs.len()
+        if tail >= self.entry_limit { tail -= self.entry_limit }
+        if tail == self.fifo.len() { self.fifo.push(digest) }
+        else { self.fifo.set(tail, digest) }
         let _ = self.blobs.insert(digest, owned)
-        self.live_bytes.set(0, used + size)
+        self.counters.set(PROJECTION_FIFO_HEAD, head)
+        self.counters.set(PROJECTION_LIVE_BYTES, used + size)
     }
 
-    fn lookup(self, digest: String) -> Option[Bytes] {
+    fn lookup(self, digest: String) -> Option[DomainBytes] {
         let Some(blob) = self.blobs.get(digest) else { return None }
         let copy = blob.slice_owned(0, blob.len()) catch { return None }
         return Some(copy)
@@ -155,7 +207,7 @@ impl ProjectionRamRing {
     fn destroy(self) {
         let blobs = self.blobs
         let fifo = self.fifo
-        let live_bytes = self.live_bytes
+        let counters = self.counters
         let mut i = 0
         while i < blobs.len() {
             let blob = blobs.iter_get(i).value
@@ -164,7 +216,7 @@ impl ProjectionRamRing {
         }
         blobs.drop()
         fifo.drop()
-        live_bytes.drop()
+        counters.drop()
     }
 }
 
@@ -176,7 +228,7 @@ pub enum ProjectionCacheTier {
 pub struct ProjectionArtifact {
     pub digest: String,
     // Caller owns this buffer.
-    pub bytes: Bytes,
+    pub bytes: DomainBytes,
     pub tier: ProjectionCacheTier,
 }
 
@@ -190,7 +242,7 @@ pub struct ProjectionCas {
 impl ProjectionCas {
     pub fn open(root: String, ring_entries: i64, ring_bytes: i64) -> Result[ProjectionCas, String] {
         if ring_entries < 0 || ring_bytes < 0 { return Err("negative projection ring limit") }
-        let disk = try build_cas_open(root)
+        let disk = build_cas_open(root)?
         return Ok(ProjectionCas { disk: disk, ring: ProjectionRamRing.create(ring_entries, ring_bytes) })
     }
 
@@ -201,16 +253,16 @@ impl ProjectionCas {
         build_cas_close(disk)
     }
 
-    pub fn store(self, key: ProjectionCasKey, bytes: Bytes) -> Result[String, String] {
-        let digest = try self.store_blob(bytes)
+    pub fn store(self, key: ProjectionCasKey, bytes: DomainBytes) -> Result[String, String] {
+        let digest = self.store_blob(bytes)?
         let path = "projection-v1/" + key.hex()
-        try build_publish_cache_text(self.disk, path, digest)
+        build_publish_cache_text(self.disk, path, digest)?
         return Ok(digest)
     }
 
     // A consumer with an atomic manifest can publish the address there.
-    pub fn store_blob(self, bytes: Bytes) -> Result[String, String] {
-        let digest = try build_cas_put(self.disk, bytes)
+    pub fn store_blob(self, bytes: DomainBytes) -> Result[String, String] {
+        let digest = build_cas_put(self.disk, bytes)?
         self.ring.remember(digest, bytes)
         return Ok(digest)
     }
@@ -218,7 +270,7 @@ impl ProjectionCas {
     pub fn lookup(self, key: ProjectionCasKey) -> Result[Option[ProjectionArtifact], String] {
         let path = "projection-v1/" + key.hex()
         let digest = build_read_cache_text(self.disk, path)
-        let artifact = try self.lookup_blob(digest)
+        let artifact = self.lookup_blob(digest)?
         if artifact.is_some() { self.disk.fs.touch_cache_hit(path) }
         return Ok(artifact)
     }
@@ -230,7 +282,7 @@ impl ProjectionCas {
         if let Some(bytes) = self.ring.lookup(digest) {
             return Ok(Some(ProjectionArtifact { digest: digest, bytes: bytes, tier: ProjectionCacheTier.Ram }))
         }
-        let Some(bytes) = (try build_cas_get(self.disk, digest)) else { return Ok(None) }
+        let Some(bytes) = (build_cas_get(self.disk, digest)?) else { return Ok(None) }
         self.ring.remember(digest, bytes)
         return Ok(Some(ProjectionArtifact { digest: digest, bytes: bytes, tier: ProjectionCacheTier.Disk }))
     }

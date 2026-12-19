@@ -6,7 +6,8 @@ import build_options
 import build_dag
 import build_cas
 import std.process.{Cmd, env_or}
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.command.{domain_command}
 import std.mem.{ByteSize, ArenaMgr}
 extern "C" fn keel_make_temp_dir(prefix: String) -> String
 extern "C" fn keel_remove_dir(path: String) -> i64
@@ -98,6 +99,7 @@ fn main() -> i64 {
         fetch_fixture_dir(fs, "digest")
         test_fetch_validation(); test_fetch_unc_cache_path(); test_fetch_digest(root + "/digest"); test_fetch_sealing(root, fs); test_fetch_manifest(); test_fetch_locks(root, fs); test_fetch_cache_roots(root)
         test_fetch_paths(root, fs); test_fetch_symlinks(root, fs); test_fetch_git(root, fs); test_fetch_cache_git(root, fs)
+        test_fetch_checkout_failures(root, fs)
         test_fetch_cache_parent_resolution(root, fs)
     }
     println("build fetch conformance PASS"); return 0
@@ -133,7 +135,7 @@ fn test_fetch_locks(root: String, fs: BuildCacheFs) {
     let serialized = serialize_fetch_lock(lock)
     let golden = "{\n  \"lock_version\": 1,\n  \"packages\": [\n    {\"name\":\"lib\",\"vers\":\"1.2.3\",\"hash\":\"blake3-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"url\":\"path:../lib\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{}}\n  ]\n}\n"
     assert_msg(serialized == golden, "native lock serialization golden")
-    let raw_entries = Vec[FetchLockEntry].new(); defer raw_entries.drop(); let mut raw = lock.entries.index_get(0)
+    let raw_entries = DomainVec[FetchLockEntry].new(); defer raw_entries.drop(); let mut raw = lock.entries.index_get(0)
     raw.hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; raw_entries.push(raw)
     assert_msg(serialize_fetch_lock(FetchLock { entries: raw_entries }) == golden, "writer normalizes in-memory digests")
     let again = fetch_must(parse_fetch_lock(serialized)); defer fetch_lock_destroy(again)
@@ -191,7 +193,7 @@ fn test_fetch_locks(root: String, fs: BuildCacheFs) {
     fetch_bad(read_fetch_lock(root + "/kova.lock"), "trailing")
     fetch_ok(write_fetch_lock(root, lock))
     // Reject invalid in-memory locks before touching the existing file.
-    let invalid = FetchLock { entries: Vec[FetchLockEntry].new() }; defer fetch_lock_destroy(invalid)
+    let invalid = FetchLock { entries: DomainVec[FetchLockEntry].new() }; defer fetch_lock_destroy(invalid)
     invalid.entries.push(fetch_lock_entry_new()); fetch_bad(write_fetch_lock(root, invalid), "BLAKE3")
     assert_msg(fetch_fixture_read(fs, "kova.lock") == serialized, "failed publication preserves original lock")
 }
@@ -233,12 +235,12 @@ fn test_fetch_paths(root: String, fs: BuildCacheFs) {
     let empty = fetch_must(load_dependency_sources(root + "/app")); defer loaded_dependency_sources_destroy(empty); assert_eq(empty.sources.len(), 0)
     fetch_ok(fetch_dependencies(root + "/app", offline))
 }
-fn fetch_fixture_command(program: String, args: Vec[String]) {
+fn fetch_fixture_command(program: String, args: DomainVec[String]) {
     let cmd = Cmd.new(program) catch { assert_msg(false, "fixture command"); return }
-    let output = cmd.args(args).output_checked() catch { assert_msg(false, "fixture command failed: " + program); return }; output.drop()
+    let output = domain_command(move cmd, args).output_checked() catch { assert_msg(false, "fixture command failed: " + program); return }; output.drop()
 }
 fn fetch_fixture_git(repo: String, action: String, extra: String) {
-    let args = Vec[String].new(); defer args.drop(); args.push("-C"); args.push(repo); args.push(action)
+    let args = DomainVec[String].new(); defer args.drop(); args.push("-C"); args.push(repo); args.push(action)
     if extra != "" { args.push(extra) }; fetch_fixture_command("git", args)
 }
 fn fetch_test_mode(path: String, expected: String) {
@@ -254,7 +256,7 @@ fn test_fetch_sealing(root: String, fs: BuildCacheFs) {
     fetch_write(fs, "digest/seal/mod.kova", "Mod {name: \"sealed\"}")
     let path = root + "/digest/seal/tool with spaces.sh"
     fetch_write(fs, "digest/seal/tool with spaces.sh", "#!/bin/sh\nexit 0\n")
-    let args = Vec[String].new(); defer args.drop()
+    let args = DomainVec[String].new(); defer args.drop()
     args.push("0751"); args.push(path); fetch_fixture_command("chmod", args)
     args.clear(); args.push("0666"); args.push(root + "/digest/seal/mod.kova"); fetch_fixture_command("chmod", args)
     let digest = fetch_must(fetch_tree_digest(root + "/digest/seal", true))
@@ -266,7 +268,7 @@ fn test_fetch_sealing(root: String, fs: BuildCacheFs) {
     args.clear(); fetch_fixture_command(path, args)
 }
 fn test_fetch_symlinks(root: String, fs: BuildCacheFs) {
-    let args = Vec[String].new(); defer args.drop(); args.push("-s"); args.push("a.kova"); args.push(root + "/digest/link.kova")
+    let args = DomainVec[String].new(); defer args.drop(); args.push("-s"); args.push("a.kova"); args.push(root + "/digest/link.kova")
     fetch_fixture_command("ln", args); fetch_bad(fetch_tree_digest(root + "/digest", false), "symbolic link")
     assert_eq(unsafe { keel_remove_file(root + "/digest/link.kova") }, 0)
     args.clear(); args.push("-s"); args.push("digest"); args.push(root + "/linked")
@@ -277,7 +279,7 @@ fn test_fetch_symlinks(root: String, fs: BuildCacheFs) {
     assert_eq(unsafe { keel_remove_file(root + "/app/kova.lock") }, 0)
 }
 fn fetch_fixture_git_revision(repo: String, ref: String) -> String {
-    let args = Vec[String].new()
+    let args = DomainVec[String].new()
     defer args.drop()
     args.push("-C"); args.push(repo); args.push("rev-parse"); args.push(ref)
     return build_text_slice(fetch_must(fetch_git(args)), 0, 40)
@@ -302,9 +304,9 @@ fn test_fetch_git(root: String, fs: BuildCacheFs) {
     fetch_write(fs, "repo/mod.kova", "Mod {name: \"gitlib\", version: \"1.0.0\"}"); fetch_write(fs, "repo/data.txt", "all Git files are hashed")
     fetch_fixture_dir(fs, "repo/nested"); fetch_write(fs, "repo/nested/data.txt", "nested package file")
     fetch_write(fs, "repo/nested/run tool.sh", "#!/bin/sh\nexit 0\n")
-    let modes = Vec[String].new(); defer modes.drop(); modes.push("0755"); modes.push(repo + "/nested/run tool.sh"); fetch_fixture_command("chmod", modes)
+    let modes = DomainVec[String].new(); defer modes.drop(); modes.push("0755"); modes.push(repo + "/nested/run tool.sh"); fetch_fixture_command("chmod", modes)
     fetch_fixture_git(repo, "init", "--quiet")
-    let args = Vec[String].new(); defer args.drop(); args.push("-C"); args.push(repo); args.push("add"); args.push("."); fetch_fixture_command("git", args)
+    let args = DomainVec[String].new(); defer args.drop(); args.push("-C"); args.push(repo); args.push("add"); args.push("."); fetch_fixture_command("git", args)
     args.clear(); args.push("-C"); args.push(repo); args.push("-c"); args.push("user.name=Fetch Test"); args.push("-c"); args.push("user.email=fetch@example.invalid")
     args.push("-c"); args.push("commit.gpgsign=false"); args.push("commit"); args.push("--quiet"); args.push("-m"); args.push("fixture"); fetch_fixture_command("git", args)
     fetch_fixture_git(repo, "tag", "v1")
@@ -344,7 +346,7 @@ fn test_fetch_git(root: String, fs: BuildCacheFs) {
     let updated_text = fetch_fixture_read(fs, "gitapp/kova.lock"); assert_msg(updated_text != text, "explicit update changes locked commit")
     let updated = fetch_must(parse_fetch_lock(updated_text)); defer fetch_lock_destroy(updated)
     let declaration = fetch_must(fetch_read_manifest(app)); defer fetch_manifest_destroy(declaration)
-    let empty_cache = FetchLock { entries: Vec[FetchLockEntry].new() }; defer fetch_lock_destroy(empty_cache)
+    let empty_cache = FetchLock { entries: DomainVec[FetchLockEntry].new() }; defer fetch_lock_destroy(empty_cache)
     let cache_state = fetch_must(fetch_state(app, offline, empty_cache)); defer fetch_state_destroy(cache_state)
     let cache = fetch_must(BuildCacheFs.open(cache_state.cache)); defer cache.destroy()
     let cache_handle = unsafe { keel_fs_os_open(cache_state.cache) }; defer { unsafe { keel_fs_os_destroy(cache_handle) } }
@@ -374,7 +376,7 @@ fn test_fetch_git(root: String, fs: BuildCacheFs) {
     assert_eq(unsafe { keel_remove_file(repo + "/link.txt") }, 0)
     // Traversal is checked before attempting to open the escaped package.
     let prior = fetch_must(parse_fetch_manifest("{name: \"app\", deps: {gitlib: {git: \"repo\"}}}")); defer fetch_manifest_destroy(prior)
-    let empty = FetchLock { entries: Vec[FetchLockEntry].new() }; defer fetch_lock_destroy(empty)
+    let empty = FetchLock { entries: DomainVec[FetchLockEntry].new() }; defer fetch_lock_destroy(empty)
     let state = fetch_must(fetch_state(app, online, empty)); defer fetch_state_destroy(state)
     let escape = fetch_must(parse_fetch_manifest("{name: \"gitlib\", deps: {outside: {path: \"../../escape\"}}}")); defer fetch_manifest_destroy(escape)
     fetch_bad(fetch_visit(state, checkout, escape.manifest, escape.git_sources, checkout), "escapes its Git checkout")
@@ -394,7 +396,7 @@ fn test_fetch_cache_roots(root: String) {
     let old_kova = fetch_test_env("KOVA_CACHE_DIR", ""); defer { let _old = fetch_test_env("KOVA_CACHE_DIR", old_kova) }
     let old_keel = fetch_test_env("KEEL_CACHE_DIR", ""); defer { let _old = fetch_test_env("KEEL_CACHE_DIR", old_keel) }
     let old_global = fetch_test_env("KEEL_GLOBAL_CACHE_DIR", ""); defer { let _old = fetch_test_env("KEEL_GLOBAL_CACHE_DIR", old_global) }
-    let empty = FetchLock { entries: Vec[FetchLockEntry].new() }; defer fetch_lock_destroy(empty)
+    let empty = FetchLock { entries: DomainVec[FetchLockEntry].new() }; defer fetch_lock_destroy(empty)
     for os in ["linux", "macos", "windows"] {
         fetch_test_cache_root(root, empty, os, root + "/home/.cache/kova", true)
     }
@@ -419,7 +421,7 @@ fn test_fetch_cache_roots(root: String) {
 fn test_fetch_cache_parent_resolution(root: String, fs: BuildCacheFs) {
     fetch_fixture_dir(fs, "cache-parent-resolution/child")
     let base = root + "/cache-parent-resolution"
-    let args = Vec[String].new(); defer args.drop()
+    let args = DomainVec[String].new(); defer args.drop()
     args.push("-s"); args.push(base + "/child"); args.push(base + "/ancestor")
     fetch_fixture_command("ln", args)
     args.clear(); args.push("-s"); args.push(base + "/missing"); args.push(base + "/cache")
@@ -440,7 +442,7 @@ fn test_fetch_cache_git(root: String, fs: BuildCacheFs) {
     defer { fetch_remove_tree(root, fs, handle, "cacheapp", 0); fetch_remove_tree(root, fs, handle, "cache-parent", 0)
         let _link = unsafe { keel_remove_file(root + "/cache-link") } }
     fetch_fixture_dir(fs, "cache-parent/existing")
-    let args = Vec[String].new(); defer args.drop(); args.push("-s"); args.push("cache-parent"); args.push(root + "/cache-link")
+    let args = DomainVec[String].new(); defer args.drop(); args.push("-s"); args.push("cache-parent"); args.push(root + "/cache-link")
     fetch_fixture_command("ln", args)
     let old_local = fetch_test_env("KOVA_CACHE_DIR", root + "/cache-link/existing"); defer { let _old = fetch_test_env("KOVA_CACHE_DIR", old_local) }
     let app = root + "/cacheapp"; let online = FetchOptions { update: false, offline: false }; let offline = FetchOptions { update: false, offline: true }
@@ -465,7 +467,7 @@ fn test_fetch_cache_git(root: String, fs: BuildCacheFs) {
     assert_msg(build_text_starts(checkout, root + "/cache-parent/shared/p/"), "global cache layout under canonical parent")
     fetch_test_mode(checkout + "/nested/run tool.sh", "555")
     fetch_test_mode(checkout + "/nested/data.txt", "444")
-    let no_args = Vec[String].new(); defer no_args.drop(); fetch_fixture_command(checkout + "/nested/run tool.sh", no_args)
+    let no_args = DomainVec[String].new(); defer no_args.drop(); fetch_fixture_command(checkout + "/nested/run tool.sh", no_args)
     // POSIX test -w checks actual file permissions rather than atomic replacement,
     // which is still possible because package directories remain writable.
     let probe = Cmd.new("test") catch { assert_msg(false, "permission probe"); return }
@@ -494,4 +496,66 @@ fn test_fetch_cache_git(root: String, fs: BuildCacheFs) {
     let opted = fetch_must(load_dependency_sources(app)); defer loaded_dependency_sources_destroy(opted)
     let expected = root + "/cache-parent/home/.cache/kova/p/"
     assert_msg(build_text_starts(opted.sources.index_get(0).root, expected), "offline opt-in uses platform cache root without remote")
+}
+
+fn test_fetch_checkout_failures(root: String, fs: BuildCacheFs) {
+    let handle = unsafe { keel_fs_os_open(root) }; defer { unsafe { keel_fs_os_destroy(handle) } }
+    let chmod_cleanup = DomainVec[String].new(); defer chmod_cleanup.drop()
+    fetch_fixture_dir(fs, "checkout-fail/app")
+    defer {
+        chmod_cleanup.clear(); chmod_cleanup.push("-R"); chmod_cleanup.push("u+w"); chmod_cleanup.push(root + "/checkout-fail")
+        fetch_fixture_command("chmod", chmod_cleanup)
+        fetch_remove_tree(root, fs, handle, "checkout-fail", 0)
+    }
+    fetch_fixture_dir(fs, "checkout-fail/readonly-cache")
+    fetch_fixture_dir(fs, "checkout-fail/git-fail-cache")
+    fetch_fixture_dir(fs, "checkout-fail/meta-fail-cache")
+    fetch_fixture_dir(fs, "checkout-fail/meta-bin")
+    let repo = root + "/repo"
+    let v1_rev = fetch_fixture_git_revision(repo, "v1")
+    let placeholder_hash = "blake3-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let app = root + "/checkout-fail/app"
+    let online = FetchOptions { update: false, offline: false }
+    let old_kova = fetch_test_env("KOVA_CACHE_DIR", "")
+    defer { let _old = fetch_test_env("KOVA_CACHE_DIR", old_kova) }
+
+    // Cache root open/creation failure when cache path is a regular file.
+    fetch_write(fs, "checkout-fail/app/mod.kova", fetch_fixture_git_manifest(v1_rev, placeholder_hash))
+    fetch_write(fs, "checkout-fail/cache-file", "not a cache directory")
+    let _file_cache = fetch_test_env("KOVA_CACHE_DIR", root + "/checkout-fail/cache-file")
+    fetch_bad(fetch_dependencies(app, online), "cannot create Git cache")
+    assert_msg(!fs.exists("checkout-fail/app/kova.lock"), "cache root open failure does not publish lock")
+    assert_msg(fetch_fixture_read(fs, "checkout-fail/cache-file") == "not a cache directory", "cache file remains intact")
+
+    // Staging directory creation failure in a read-only cache root.
+    let readonly_cache = root + "/checkout-fail/readonly-cache"
+    let args = DomainVec[String].new(); defer args.drop()
+    args.push("0555"); args.push(readonly_cache); fetch_fixture_command("chmod", args)
+    let _ro_cache = fetch_test_env("KOVA_CACHE_DIR", readonly_cache)
+    fetch_bad(fetch_dependencies(app, online), "cannot create fetch staging directory")
+    assert_msg(unsafe { keel_fs_os_read_dir(handle, "checkout-fail/readonly-cache") } == "", "staging failure leaves cache root empty")
+    args.clear(); args.push("0755"); args.push(readonly_cache); fetch_fixture_command("chmod", args)
+
+    // Git checkout failure removes staging via the single reused cache handle before fs.destroy().
+    let missing_rev = "0000000000000000000000000000000000000000"
+    fetch_write(fs, "checkout-fail/app/mod.kova", fetch_fixture_git_manifest(missing_rev, placeholder_hash))
+    let _git_cache = fetch_test_env("KOVA_CACHE_DIR", root + "/checkout-fail/git-fail-cache")
+    fetch_bad(fetch_dependencies(app, online), "Git command failed")
+    assert_msg(unsafe { keel_fs_os_read_dir(handle, "checkout-fail/git-fail-cache") } == "", "failed Git checkout removes staging directory")
+    assert_msg(!fs.exists("checkout-fail/app/kova.lock"), "failed Git checkout does not publish lock")
+
+    // Git metadata cleanup failure reports an error and does not publish the package.
+    fetch_write(fs, "checkout-fail/app/mod.kova", fetch_fixture_git_manifest(v1_rev, placeholder_hash))
+    let real_path = env_or("PATH", "")
+    let old_real_path = fetch_test_env("KOVA_TEST_REAL_PATH", real_path)
+    defer { let _old = fetch_test_env("KOVA_TEST_REAL_PATH", old_real_path) }
+    fetch_write(fs, "checkout-fail/meta-bin/git",
+        "#!/bin/sh\nPATH=\"$KOVA_TEST_REAL_PATH\" git \"$@\"\nstatus=$?\nif [ \"$status\" -eq 0 ]; then\n  dir=\"\"\n  prev=\"\"\n  is_checkout=0\n  for arg in \"$@\"; do\n    if [ \"$prev\" = \"-C\" ]; then dir=\"$arg\"; fi\n    if [ \"$arg\" = \"checkout\" ]; then is_checkout=1; fi\n    prev=\"$arg\"\n  done\n  if [ \"$is_checkout\" -eq 1 ] && [ -n \"$dir\" ] && [ -d \"$dir/.git\" ]; then\n    chmod 0555 \"$dir/.git\"\n  fi\nfi\nexit \"$status\"\n")
+    args.clear(); args.push("0755"); args.push(root + "/checkout-fail/meta-bin/git"); fetch_fixture_command("chmod", args)
+    let old_path = fetch_test_env("PATH", root + "/checkout-fail/meta-bin:" + real_path)
+    defer { let _old = fetch_test_env("PATH", old_path) }
+    let _meta_cache = fetch_test_env("KOVA_CACHE_DIR", root + "/checkout-fail/meta-fail-cache")
+    fetch_bad(fetch_dependencies(app, online), "cannot remove Git metadata")
+    assert_msg(!fs.exists("checkout-fail/app/kova.lock"), "Git metadata cleanup failure does not publish lock")
+    assert_msg(!fs.exists("checkout-fail/meta-fail-cache/p"), "Git metadata cleanup failure does not publish package")
 }

@@ -1,0 +1,84 @@
+package tests.std_units.task
+
+import std.http.{HttpLimits}
+import std.sync.{Channel}
+import std.task.{TaskEntry, TaskMgr, TaskScope}
+import std.time.{Deadline}
+
+@unique
+struct OwnedToken {
+    value: i64,
+}
+
+fn consume_token(move token: OwnedToken) -> i64 {
+    let OwnedToken { value: value } = move token
+    return value
+}
+
+fn noop_entry() -> void {}
+
+@test
+fn test_task_mgr_spawn_once_unique_capture() -> void {
+    let out = Channel[i64].create(4)
+    defer out.destroy()
+    let mgr = TaskMgr.new(1)
+    defer mgr.destroy()
+
+    let token = OwnedToken { value: 101 }
+    mgr.spawn(move || {
+        let v = consume_token(move token)
+        out.send(v) catch { assert_msg(false, "send mgr once token") }
+    }) catch {
+        assert_msg(false, "TaskMgr.spawn admits once fn closure")
+    }
+
+    assert_msg(mgr.join(Deadline.none()), "manager drains once fn task")
+    assert_eq(out.try_recv() ?? 0, 101)
+}
+
+@test
+fn test_task_scope_spawn_once_unique_capture() -> void {
+    let out = Channel[i64].create(4)
+    defer out.destroy()
+    let mgr = TaskMgr.new(1)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+
+    let token = OwnedToken { value: 202 }
+    scope.spawn(move || {
+        let v = consume_token(move token)
+        out.send(v) catch { assert_msg(false, "send scope once token") }
+    }) catch {
+        assert_msg(false, "TaskScope.spawn admits once fn closure")
+    }
+
+    assert(scope.join().is_ok())
+    assert_eq(out.try_recv() ?? 0, 202)
+    assert_msg(mgr.join(Deadline.none()), "manager drains scoped once fn task")
+}
+
+@test
+fn test_task_entry_reusable_and_std_http_compiles() -> void {
+    let limits = HttpLimits.defaults()
+    assert(limits.body_bytes > 0)
+
+    let entry: TaskEntry = noop_entry
+    let mgr = TaskMgr.new(1)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+
+    // Ensure repeatable TaskEntry values coerce to `once fn() -> void` without
+    // losing reusability across multiple spawn calls.
+    let _ = entry
+    scope.spawn(move || { entry() }) catch {
+        assert_msg(false, "TaskScope.spawn admits TaskEntry wrapper")
+    }
+    mgr.spawn(move || { entry() }) catch {
+        assert_msg(false, "TaskMgr.spawn admits TaskEntry wrapper")
+    }
+
+    assert(scope.join().is_ok())
+    assert_msg(mgr.join(Deadline.none()), "manager drains reusable entry tasks")
+}

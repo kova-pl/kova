@@ -38,7 +38,7 @@ class EffectPolarity(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     errors = [
-                        item for item in json.loads(result.stdout)["diagnostics"]
+                        item for item in json.loads(result.stdout)["targets"][0]["diagnostics"]
                         if item["severity"] == "error"
                     ]
                     self.assertEqual([item["code"] for item in errors], ["E0238"], errors)
@@ -86,7 +86,7 @@ class EffectPolarity(unittest.TestCase):
             with self.subTest(fixture=fixture):
                 result = self.invoke(fixture, "check", "--format=json")
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                diagnostics = json.loads(result.stdout)["diagnostics"]
+                diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
                 errors = [item for item in diagnostics if item["severity"] == "error"]
                 self.assertEqual(len(errors), sum(map(len, expected.values())), errors)
                 for code, traces in expected.items():
@@ -130,7 +130,7 @@ class EffectPolarity(unittest.TestCase):
 
         negative = self.invoke("generic_constructor_shadow_negative", "check", "--format=json")
         self.assertEqual(negative.returncode, 1, negative.stdout + negative.stderr)
-        errors = [item for item in json.loads(negative.stdout)["diagnostics"]
+        errors = [item for item in json.loads(negative.stdout)["targets"][0]["diagnostics"]
                   if item["severity"] == "error"]
         self.assertEqual([item["code"] for item in errors], ["E0220"], errors)
         self.assertIn("wrap -> Ok -> opaque_wait", errors[0]["message"])

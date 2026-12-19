@@ -1,0 +1,395 @@
+//! Regression tests for ZIP Darwin POSIX mode handling and strict empty directory
+//! zero-payload metadata enforcement (`std.compress.zip`).
+
+package tests.std_compress.r33_zip_entry_contract_test
+
+import std.bytes.{Bytes}
+import std.compress
+
+fn fail_now() -> Bytes {
+    assert_eq(0, 1)
+    return Bytes.new()
+}
+
+fn put_le_raw(mut b: Bytes, mut v: u64, width: i64) -> void {
+    let mut i = 0
+    while i < width {
+        b.push_byte(builtin.lossy_to[u8](v & 255)) catch { assert_eq(0, 1) }
+        v >>= 8
+        i += 1
+    }
+}
+
+fn append_local_entry(
+    mut out: Bytes,
+    flags: u64,
+    method: u64,
+    crc: u64,
+    comp_size: u64,
+    uncomp_size: u64,
+    name: String,
+    extra: []u8,
+    payload: []u8,
+) -> i64 {
+    let offset = out.len()
+    let name_bytes = name.as_bytes()
+    put_le_raw(mut out, 0x04034b50, 4)
+    put_le_raw(mut out, 20, 2)
+    put_le_raw(mut out, flags, 2)
+    put_le_raw(mut out, method, 2)
+    put_le_raw(mut out, 0, 4)
+    put_le_raw(mut out, crc, 4)
+    put_le_raw(mut out, comp_size, 4)
+    put_le_raw(mut out, uncomp_size, 4)
+    put_le_raw(mut out, builtin.lossy_to[u64](name_bytes.len()), 2)
+    put_le_raw(mut out, builtin.lossy_to[u64](extra.len()), 2)
+    out.append_str(name) catch { assert_eq(0, 1) }
+    if extra.len() > 0 {
+        out.append(extra) catch { assert_eq(0, 1) }
+    }
+    if payload.len() > 0 {
+        out.append(payload) catch { assert_eq(0, 1) }
+    }
+    return offset
+}
+
+fn append_cd_entry(
+    mut out: Bytes,
+    host_os: u64,
+    flags: u64,
+    method: u64,
+    crc: u64,
+    comp_size: u64,
+    uncomp_size: u64,
+    ext_attr: u64,
+    local_offset: u64,
+    name: String,
+    extra: []u8,
+) -> void {
+    let name_bytes = name.as_bytes()
+    let ver_made: u64 = (host_os << 8) | 20
+    put_le_raw(mut out, 0x02014b50, 4)
+    put_le_raw(mut out, ver_made, 2)
+    put_le_raw(mut out, 20, 2)
+    put_le_raw(mut out, flags, 2)
+    put_le_raw(mut out, method, 2)
+    put_le_raw(mut out, 0, 4)
+    put_le_raw(mut out, crc, 4)
+    put_le_raw(mut out, comp_size, 4)
+    put_le_raw(mut out, uncomp_size, 4)
+    put_le_raw(mut out, builtin.lossy_to[u64](name_bytes.len()), 2)
+    put_le_raw(mut out, builtin.lossy_to[u64](extra.len()), 2)
+    put_le_raw(mut out, 0, 2)
+    put_le_raw(mut out, 0, 2)
+    put_le_raw(mut out, 0, 2)
+    put_le_raw(mut out, ext_attr, 4)
+    put_le_raw(mut out, local_offset, 4)
+    out.append_str(name) catch { assert_eq(0, 1) }
+    if extra.len() > 0 {
+        out.append(extra) catch { assert_eq(0, 1) }
+    }
+}
+
+fn append_eocd(mut out: Bytes, entry_count: u64, cd_start: i64, cd_len: i64) -> void {
+    put_le_raw(mut out, 0x06054b50, 4)
+    put_le_raw(mut out, 0, 4)
+    put_le_raw(mut out, entry_count, 2)
+    put_le_raw(mut out, entry_count, 2)
+    put_le_raw(mut out, builtin.lossy_to[u64](cd_len), 4)
+    put_le_raw(mut out, builtin.lossy_to[u64](cd_start), 4)
+    put_le_raw(mut out, 0, 2)
+}
+
+fn build_zip64_sizes_extra(uncomp_size: u64, comp_size: u64) -> Bytes {
+    let mut extra = Bytes.try_with_capacity(20) catch { fail_now() }
+    put_le_raw(mut extra, 1, 2)
+    put_le_raw(mut extra, 16, 2)
+    put_le_raw(mut extra, uncomp_size, 8)
+    put_le_raw(mut extra, comp_size, 8)
+    return extra
+}
+
+fn assert_zip_open_unsafe_path(archive: []u8) -> void {
+    match ZipReader.open(archive, DecompressLimits.default()) {
+        Ok(move zr) => { zr.drop(); assert_eq(0, 1) },
+        Err(CompressErr.UnsafePath) => {},
+        Err(_) => { assert_eq(0, 1) },
+    }
+}
+
+fn assert_next_entry_malformed(archive: []u8) -> void {
+    let mut reader = ZipReader.open(archive, DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer reader.drop()
+    match reader.next_entry(DecompressLimits.default()) {
+        Ok(move opt) => {
+            match move opt {
+                Some(move e) => { e.drop() },
+                None => {},
+            }
+            assert_eq(0, 1)
+        },
+        Err(CompressErr.Malformed) => {},
+        Err(_) => { assert_eq(0, 1) },
+    }
+}
+
+fn assert_next_zip_entry(mut reader: ZipReader, expected_path: String, expected_body: String) -> void {
+    let expected_bytes = Bytes.from_str(expected_body) catch { fail_now() }
+    defer expected_bytes.drop()
+    let step = reader.next_entry(DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    match move step {
+        Some(move entry) => {
+            assert_eq(if entry.path == expected_path && entry.data.eq(expected_bytes.as_slice()) { 1 } else { 0 }, 1)
+            entry.drop()
+        },
+        None => { assert_eq(0, 1) },
+    }
+}
+
+fn assert_zip_eof(mut reader: ZipReader) -> void {
+    let step = reader.next_entry(DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    match move step {
+        None => {},
+        Some(move e) => { e.drop(); assert_eq(0, 1) },
+    }
+}
+
+fn build_single_file_zip(host_os: u64, ext_attr: u64, name: String, body: String) -> Bytes {
+    let empty_extra = Bytes.new()
+    defer empty_extra.drop()
+    let payload = Bytes.from_str(body) catch { fail_now() }
+    defer payload.drop()
+    let crc = builtin.lossy_to[u64](crc32_ieee_bytes(payload.as_slice(), 0, payload.len()))
+    let sz = builtin.lossy_to[u64](payload.len())
+
+    let mut out = Bytes.try_with_capacity(256) catch { fail_now() }
+    let off = append_local_entry(mut out, 0, 0, crc, sz, sz, name, empty_extra.as_slice(), payload.as_slice())
+    let cd_start = out.len()
+    append_cd_entry(
+        mut out, host_os, 0, 0, crc, sz, sz, ext_attr,
+        builtin.lossy_to[u64](off), name, empty_extra.as_slice(),
+    )
+    append_eocd(mut out, 1, cd_start, out.len() - cd_start)
+    return out
+}
+
+fn verify_darwin_and_unix_posix_modes() -> void {
+    // 1. Darwin (host_os = 19) symlink (`S_IFLNK = 0o120777` -> `0xa1ff0000`) is rejected with UnsafePath.
+    let darwin_sym = build_single_file_zip(19, 0xa1ff0000, "mac_link", "target.txt")
+    defer darwin_sym.drop()
+    assert_zip_open_unsafe_path(darwin_sym.as_slice())
+
+    // 2. Unix (host_os = 3) symlink remains rejected with UnsafePath.
+    let unix_sym = build_single_file_zip(3, 0xa1ff0000, "unix_link", "target.txt")
+    defer unix_sym.drop()
+    assert_zip_open_unsafe_path(unix_sym.as_slice())
+
+    // 3. Non-Unix/non-Darwin host OS (MS-DOS = 0, NTFS = 10) external attributes are NOT interpreted as POSIX mode.
+    let dos_zip = build_single_file_zip(0, 0xa1ff0000, "dos.txt", "dos-data")
+    defer dos_zip.drop()
+    let mut dos_reader = ZipReader.open(dos_zip.as_slice(), DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer dos_reader.drop()
+    assert_next_zip_entry(mut dos_reader, "dos.txt", "dos-data")
+    assert_zip_eof(mut dos_reader)
+
+    let ntfs_zip = build_single_file_zip(10, 0xa1ff0000, "ntfs.txt", "ntfs-data")
+    defer ntfs_zip.drop()
+    let mut ntfs_reader = ZipReader.open(ntfs_zip.as_slice(), DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer ntfs_reader.drop()
+    assert_next_zip_entry(mut ntfs_reader, "ntfs.txt", "ntfs-data")
+    assert_zip_eof(mut ntfs_reader)
+
+    // 4. Normal Unix and Darwin regular files + empty directories read cleanly in CD order.
+    let empty_extra = Bytes.new()
+    defer empty_extra.drop()
+    let empty_payload = Bytes.new()
+    defer empty_payload.drop()
+    let body_u = Bytes.from_str("unix-body") catch { fail_now() }
+    defer body_u.drop()
+    let body_d = Bytes.from_str("darwin-body") catch { fail_now() }
+    defer body_d.drop()
+    let crc_u = builtin.lossy_to[u64](crc32_ieee_bytes(body_u.as_slice(), 0, body_u.len()))
+    let crc_d = builtin.lossy_to[u64](crc32_ieee_bytes(body_d.as_slice(), 0, body_d.len()))
+
+    let mut mixed = Bytes.try_with_capacity(512) catch { fail_now() }
+    defer mixed.drop()
+    let off_udir = append_local_entry(mut mixed, 0, 0, 0, 0, 0, "unix_dir/", empty_extra.as_slice(), empty_payload.as_slice())
+    let off_ufile = append_local_entry(
+        mut mixed, 0, 0, crc_u, builtin.lossy_to[u64](body_u.len()), builtin.lossy_to[u64](body_u.len()),
+        "unix_dir/a.txt", empty_extra.as_slice(), body_u.as_slice(),
+    )
+    let off_ddir = append_local_entry(mut mixed, 0, 0, 0, 0, 0, "darwin_dir/", empty_extra.as_slice(), empty_payload.as_slice())
+    let off_dfile = append_local_entry(
+        mut mixed, 0, 0, crc_d, builtin.lossy_to[u64](body_d.len()), builtin.lossy_to[u64](body_d.len()),
+        "darwin_dir/b.txt", empty_extra.as_slice(), body_d.as_slice(),
+    )
+
+    let cd_start = mixed.len()
+    append_cd_entry(mut mixed, 3, 0, 0, 0, 0, 0, 0x41ed0000, builtin.lossy_to[u64](off_udir), "unix_dir/", empty_extra.as_slice())
+    append_cd_entry(
+        mut mixed, 3, 0, 0, crc_u, builtin.lossy_to[u64](body_u.len()), builtin.lossy_to[u64](body_u.len()),
+        0x81a40000, builtin.lossy_to[u64](off_ufile), "unix_dir/a.txt", empty_extra.as_slice(),
+    )
+    append_cd_entry(mut mixed, 19, 0, 0, 0, 0, 0, 0x41ed0000, builtin.lossy_to[u64](off_ddir), "darwin_dir/", empty_extra.as_slice())
+    append_cd_entry(
+        mut mixed, 19, 0, 0, crc_d, builtin.lossy_to[u64](body_d.len()), builtin.lossy_to[u64](body_d.len()),
+        0x81a40000, builtin.lossy_to[u64](off_dfile), "darwin_dir/b.txt", empty_extra.as_slice(),
+    )
+    append_eocd(mut mixed, 4, cd_start, mixed.len() - cd_start)
+
+    let mut mixed_reader = ZipReader.open(mixed.as_slice(), DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer mixed_reader.drop()
+    assert_eq(mixed_reader.entry_count(), 4)
+    assert_next_zip_entry(mut mixed_reader, "unix_dir/a.txt", "unix-body")
+    assert_next_zip_entry(mut mixed_reader, "darwin_dir/b.txt", "darwin-body")
+    assert_zip_eof(mut mixed_reader)
+}
+
+fn verify_directory_empty_payload_contract() -> void {
+    let empty_extra = Bytes.new()
+    defer empty_extra.drop()
+    let empty_payload = Bytes.new()
+    defer empty_payload.drop()
+
+    // 1. Directory with non-zero compressed size (`uncomp_size = 0`, `comp_size = 2`, `crc = 0`) -> Malformed.
+    let mut empty_deflate = Bytes.try_with_capacity(2) catch { fail_now() }
+    defer empty_deflate.drop()
+    empty_deflate.push_byte(builtin.lossy_to[u8](0x03)) catch { assert_eq(0, 1) }
+    empty_deflate.push_byte(builtin.lossy_to[u8](0x00)) catch { assert_eq(0, 1) }
+
+    let mut bad_comp_dir = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer bad_comp_dir.drop()
+    let off_bc = append_local_entry(mut bad_comp_dir, 0, 8, 0, 2, 0, "sub/", empty_extra.as_slice(), empty_deflate.as_slice())
+    let cd_bc = bad_comp_dir.len()
+    append_cd_entry(mut bad_comp_dir, 3, 0, 8, 0, 2, 0, 0x41ed0000, builtin.lossy_to[u64](off_bc), "sub/", empty_extra.as_slice())
+    append_eocd(mut bad_comp_dir, 1, cd_bc, bad_comp_dir.len() - cd_bc)
+    assert_next_entry_malformed(bad_comp_dir.as_slice())
+
+    // 2. Directory with non-zero uncompressed size -> Malformed.
+    let smuggled = Bytes.from_str("hello") catch { fail_now() }
+    defer smuggled.drop()
+    let crc_smuggled = builtin.lossy_to[u64](crc32_ieee_bytes(smuggled.as_slice(), 0, smuggled.len()))
+    let mut bad_uncomp_dir = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer bad_uncomp_dir.drop()
+    let off_bu = append_local_entry(mut bad_uncomp_dir, 0, 0, crc_smuggled, 5, 5, "sub/", empty_extra.as_slice(), smuggled.as_slice())
+    let cd_bu = bad_uncomp_dir.len()
+    append_cd_entry(mut bad_uncomp_dir, 3, 0, 0, crc_smuggled, 5, 5, 0x41ed0000, builtin.lossy_to[u64](off_bu), "sub/", empty_extra.as_slice())
+    append_eocd(mut bad_uncomp_dir, 1, cd_bu, bad_uncomp_dir.len() - cd_bu)
+    assert_next_entry_malformed(bad_uncomp_dir.as_slice())
+
+    // 3. Directory with zero sizes but non-zero CRC (`crc = 1`) -> Malformed.
+    let mut bad_crc_dir = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer bad_crc_dir.drop()
+    let off_crc = append_local_entry(mut bad_crc_dir, 0, 0, 1, 0, 0, "sub/", empty_extra.as_slice(), empty_payload.as_slice())
+    let cd_crc = bad_crc_dir.len()
+    append_cd_entry(mut bad_crc_dir, 3, 0, 0, 1, 0, 0, 0x41ed0000, builtin.lossy_to[u64](off_crc), "sub/", empty_extra.as_slice())
+    append_eocd(mut bad_crc_dir, 1, cd_crc, bad_crc_dir.len() - cd_crc)
+    assert_next_entry_malformed(bad_crc_dir.as_slice())
+
+    // 4. ZIP64 empty directory (resolved `uncomp_size = 0`, `comp_size = 0`, `crc = 0`) skips cleanly
+    //    without disturbing the following regular file.
+    let z64_zero = build_zip64_sizes_extra(0, 0)
+    defer z64_zero.drop()
+    let after_body = Bytes.from_str("after-z64-dir") catch { fail_now() }
+    defer after_body.drop()
+    let crc_after = builtin.lossy_to[u64](crc32_ieee_bytes(after_body.as_slice(), 0, after_body.len()))
+    let sz_after = builtin.lossy_to[u64](after_body.len())
+
+    let mut ok_z64_dir = Bytes.try_with_capacity(384) catch { fail_now() }
+    defer ok_z64_dir.drop()
+    let off_zd = append_local_entry(
+        mut ok_z64_dir, 0, 0, 0, 4294967295, 4294967295,
+        "z64_dir/", z64_zero.as_slice(), empty_payload.as_slice(),
+    )
+    let off_zf = append_local_entry(
+        mut ok_z64_dir, 0, 0, crc_after, sz_after, sz_after,
+        "z64_dir/file.txt", empty_extra.as_slice(), after_body.as_slice(),
+    )
+    let cd_zd = ok_z64_dir.len()
+    append_cd_entry(
+        mut ok_z64_dir, 19, 0, 0, 0, 4294967295, 4294967295,
+        0x41ed0000, builtin.lossy_to[u64](off_zd), "z64_dir/", z64_zero.as_slice(),
+    )
+    append_cd_entry(
+        mut ok_z64_dir, 19, 0, 0, crc_after, sz_after, sz_after,
+        0x81a40000, builtin.lossy_to[u64](off_zf), "z64_dir/file.txt", empty_extra.as_slice(),
+    )
+    append_eocd(mut ok_z64_dir, 2, cd_zd, ok_z64_dir.len() - cd_zd)
+
+    let mut zd_reader = ZipReader.open(ok_z64_dir.as_slice(), DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer zd_reader.drop()
+    assert_eq(zd_reader.entry_count(), 2)
+    assert_next_zip_entry(mut zd_reader, "z64_dir/file.txt", "after-z64-dir")
+    assert_zip_eof(mut zd_reader)
+
+    // 5. ZIP64 directory with resolved `uncomp_size = 0`, `comp_size = 2` -> Malformed.
+    let z64_bad_comp = build_zip64_sizes_extra(0, 2)
+    defer z64_bad_comp.drop()
+    let mut bad_z64_comp_dir = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer bad_z64_comp_dir.drop()
+    let off_zbc = append_local_entry(
+        mut bad_z64_comp_dir, 0, 8, 0, 4294967295, 4294967295,
+        "z64_bad/", z64_bad_comp.as_slice(), empty_deflate.as_slice(),
+    )
+    let cd_zbc = bad_z64_comp_dir.len()
+    append_cd_entry(
+        mut bad_z64_comp_dir, 19, 0, 8, 0, 4294967295, 4294967295,
+        0x41ed0000, builtin.lossy_to[u64](off_zbc), "z64_bad/", z64_bad_comp.as_slice(),
+    )
+    append_eocd(mut bad_z64_comp_dir, 1, cd_zbc, bad_z64_comp_dir.len() - cd_zbc)
+    assert_next_entry_malformed(bad_z64_comp_dir.as_slice())
+
+    // 6. ZIP64 directory with resolved non-zero `uncomp_size = 5`, `comp_size = 5` -> Malformed.
+    let z64_bad_uncomp = build_zip64_sizes_extra(5, 5)
+    defer z64_bad_uncomp.drop()
+    let mut bad_z64_uncomp_dir = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer bad_z64_uncomp_dir.drop()
+    let off_zbu = append_local_entry(
+        mut bad_z64_uncomp_dir, 0, 0, crc_smuggled, 4294967295, 4294967295,
+        "z64_bad/", z64_bad_uncomp.as_slice(), smuggled.as_slice(),
+    )
+    let cd_zbu = bad_z64_uncomp_dir.len()
+    append_cd_entry(
+        mut bad_z64_uncomp_dir, 19, 0, 0, crc_smuggled, 4294967295, 4294967295,
+        0x41ed0000, builtin.lossy_to[u64](off_zbu), "z64_bad/", z64_bad_uncomp.as_slice(),
+    )
+    append_eocd(mut bad_z64_uncomp_dir, 1, cd_zbu, bad_z64_uncomp_dir.len() - cd_zbu)
+    assert_next_entry_malformed(bad_z64_uncomp_dir.as_slice())
+}
+
+@test("ZIP aligns Darwin POSIX symlink detection without misinterpreting non-POSIX host OS")
+fn r33_zip_darwin_posix_mode_test() -> void {
+    verify_darwin_and_unix_posix_modes()
+}
+
+@test("ZIP enforces strict empty-directory metadata contract across classic and ZIP64 headers")
+fn r33_zip_empty_directory_contract_test() -> void {
+    verify_directory_empty_payload_contract()
+}
+
+fn main() -> i64 {
+    verify_darwin_and_unix_posix_modes()
+    verify_directory_empty_payload_contract()
+    return 0
+}

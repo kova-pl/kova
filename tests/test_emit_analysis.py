@@ -169,11 +169,7 @@ fn main() {
     }
     assert export(source, temp / "bare-filter.json", "--analysis-filter=inspect") == small
     group = export(source, temp / "package.json", "--analysis-filter=demo")
-    # The unfiltered report also includes the implicitly loaded prelude.
-    expected_group = dict(report)
-    expected_group["packages"] = [p for p in report["packages"] if p["name"] != "std.prelude"]
-    expected_group["functions"] = [f for f in report["functions"] if f["package"] != "std.prelude"]
-    assert group == expected_group
+    assert group == report
     missing = export(source, temp / "missing.json", "--analysis-filter=demo.an")
     assert not missing["structs"] and not missing["enums"] and not missing["functions"]
 
@@ -392,7 +388,7 @@ fn main() -> i64 {
 def check_builtin_annotation(temp):
     source = temp / "invalid-annotation.kova"
     source.write_text("@unique\nfn invalid() {}\n", newline="\n")
-    diagnostics = json.loads(run("check", source, "--format=json", expected=1))["diagnostics"]
+    diagnostics = json.loads(run("check", source, "--format=json", expected=1))["targets"][0]["diagnostics"]
     assert [item["code"] for item in diagnostics] == ["E0801"], diagnostics
 
 
@@ -549,8 +545,8 @@ pub fn leak() -> Window {
     return Window { items: items[..] }
 }
 """)
-    diagnostics = json.loads(run("check", entry, "--format=json", expected=1))["diagnostics"]
-    assert [(item["code"], item["file"]) for item in diagnostics] == [("E0712", "x/example.kova")]
+    diagnostics = json.loads(run("check", entry, "--format=json", expected=1))["targets"][0]["diagnostics"]
+    assert [(item["code"], item["file"]) for item in diagnostics] == [("E0712", str(module.resolve()))]
 
 
 with TemporaryDirectory(prefix="keel-analysis-") as temporary:

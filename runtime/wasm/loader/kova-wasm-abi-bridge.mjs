@@ -10,6 +10,12 @@ import { KovaTrapError, Ok, Err, Some, None } from "../../web/esm_runtime.mjs";
 const UTF8_ENC = new TextEncoder();
 const UTF8_DEC = new TextDecoder("utf-8", { fatal: true });
 
+// Module-global monotonic counters prevent distinct GenerationHandleTable instances
+// (including across revisions of the same instanceId) from ever emitting identical
+// (instanceId, slot, generation) triples or colliding callback IDs.
+let nextHandleGeneration = 1;
+let nextCallbackId = 1;
+
 export { layout, bindHost };
 
 export class GenerationHandleTable {
@@ -22,8 +28,7 @@ export class GenerationHandleTable {
 
   insertOwned(resource, disposer = null) {
     const slot = this.nextSlot++;
-    const prevGen = this.slots.get(slot)?.generation ?? 0;
-    const generation = (prevGen + 1) >>> 0;
+    const generation = nextHandleGeneration++;
     this.slots.set(slot, { alive: true, generation, resource, disposer });
     return Object.freeze({ instanceId: this.instanceId, slot, generation });
   }
@@ -40,11 +45,15 @@ export class GenerationHandleTable {
   }
 
   dispose(handle) {
-    const entry = this.slots.get(handle?.slot);
-    if (!entry || !entry.alive || entry.generation !== handle.generation || handle.instanceId !== this.instanceId) {
+    if (!handle || handle.instanceId !== this.instanceId) {
+      throw new KovaTrapError("stale_or_disposed_handle");
+    }
+    const entry = this.slots.get(handle.slot);
+    if (!entry || !entry.alive || entry.generation !== handle.generation) {
       throw new KovaTrapError("stale_or_disposed_handle");
     }
     entry.alive = false;
+    this.slots.delete(handle.slot);
     const d = entry.disposer;
     entry.resource = null;
     entry.disposer = null;
@@ -52,7 +61,7 @@ export class GenerationHandleTable {
   }
 
   registerCallback(fn) {
-    const id = this.nextSlot++;
+    const id = nextCallbackId++;
     this.callbacks.set(id, fn);
     return id;
   }
@@ -69,14 +78,26 @@ export class GenerationHandleTable {
 
   disposeAll() {
     this.callbacks.clear();
+    if (this.slots.size === 0) return;
     const entries = Array.from(this.slots.values()).reverse();
     this.slots.clear();
+    let firstErr = null;
     for (const e of entries) {
-      if (e.alive && e.disposer) {
+      if (e.alive) {
         e.alive = false;
-        e.disposer();
+        const d = e.disposer;
+        e.resource = null;
+        e.disposer = null;
+        if (d) {
+          try {
+            d();
+          } catch (err) {
+            if (!firstErr) firstErr = err;
+          }
+        }
       }
     }
+    if (firstErr) throw firstErr;
   }
 }
 
@@ -107,8 +128,21 @@ export function transferUint8ArrayToWasm(sourceArray, wasmMemory, allocFn) {
     throw new KovaTrapError("transferred_buffer_already_detached");
   }
   const len = sourceArray.byteLength;
-  const ptr = allocFn(len) >>> 0;
+  const rawPtr = allocFn(len);
+  if (
+    typeof rawPtr !== "number" ||
+    !Number.isSafeInteger(rawPtr) ||
+    rawPtr <= 0 ||
+    rawPtr > 0xffffffff
+  ) {
+    throw new KovaTrapError("wasm_allocation_failed");
+  }
+  const ptr = rawPtr >>> 0;
   // Re-acquire fresh view AFTER allocFn in case allocFn triggered memory.grow!
+  const memByteLength = wasmMemory.buffer.byteLength;
+  if (ptr > memByteLength || len > memByteLength - ptr) {
+    throw new KovaTrapError("wasm_allocation_failed");
+  }
   new Uint8Array(wasmMemory.buffer, ptr, len).set(sourceArray);
   // Detach transferable ArrayBuffer so caller can no longer alias transferred bytes
   if (typeof sourceArray.buffer.transfer === "function") {
@@ -159,13 +193,59 @@ export function decodeNestedOptionUtf8(bytes) {
 export class RevisionFencedBridge {
   constructor({ instanceId = 1, abiVersion = 1 } = {}) {
     if (abiVersion !== 1) throw new KovaTrapError("abi_version_mismatch");
-    this.handles = new GenerationHandleTable(instanceId);
+    this.instanceId = instanceId >>> 0;
     this.currentRevision = 1;
+    this._revisions = new Map();
+    const initialScope = this._createRevisionScope(this.currentRevision);
+    this.handles = initialScope.handles;
     this.committedState = null;
   }
 
+  _createRevisionScope(revision) {
+    const scope = {
+      revision,
+      handles: new GenerationHandleTable(this.instanceId),
+      activeCalls: new Set(),
+      retainedCallTables: new Set(),
+      succeededCalls: 0,
+      disposed: false,
+    };
+    this._revisions.set(revision, scope);
+    return scope;
+  }
+
+  _disposeRevisionScope(scope) {
+    if (!scope || scope.disposed) return;
+    scope.disposed = true;
+    if (scope.revision !== this.currentRevision) {
+      this._revisions.delete(scope.revision);
+    }
+    let firstErr = null;
+    const retained = Array.from(scope.retainedCallTables).reverse();
+    scope.retainedCallTables.clear();
+    for (const table of retained) {
+      try {
+        table.disposeAll();
+      } catch (err) {
+        if (!firstErr) firstErr = err;
+      }
+    }
+    try {
+      scope.handles.disposeAll();
+    } catch (err) {
+      if (!firstErr) firstErr = err;
+    }
+    if (firstErr) throw firstErr;
+  }
+
   bumpRevision() {
+    const prevScope = this._revisions.get(this.currentRevision);
     this.currentRevision += 1;
+    const nextScope = this._createRevisionScope(this.currentRevision);
+    this.handles = nextScope.handles;
+    if (prevScope && prevScope.activeCalls.size === 0) {
+      this._disposeRevisionScope(prevScope);
+    }
     return this.currentRevision;
   }
 
@@ -179,46 +259,70 @@ export class RevisionFencedBridge {
   }
 
   async runSuspendableCall(expectedRevision, abortSignal, loaderOrKernelFn, fallbackConfig = null) {
-    if (abortSignal?.aborted) {
-      this.handles.disposeAll();
-      return Err("cancelled_before_start");
-    }
-    try {
-      const val = await loaderOrKernelFn();
-      if (abortSignal?.aborted) {
-        this.handles.disposeAll();
-        return Err("cancelled_during_load");
+    // Capture revision ownership before awaiting so exception/cancel paths never
+    // re-read and dispose a newer revision's handle table.
+    const ownerScope = this._revisions.get(expectedRevision) ?? null;
+    const callHandles = new GenerationHandleTable(this.instanceId);
+    const callToken = Symbol("suspendable_call");
+
+    // A throwing disposer must not pin the retired revision or trigger fallback.
+    const releaseOwner = () => {
+      if (!ownerScope) return;
+      ownerScope.activeCalls.delete(callToken);
+      if (ownerScope.activeCalls.size !== 0) return;
+      if (ownerScope.revision !== this.currentRevision) {
+        this._disposeRevisionScope(ownerScope);
+      } else if (ownerScope.succeededCalls === 0) {
+        ownerScope.handles.disposeAll();
       }
-      if (expectedRevision !== this.currentRevision) {
-        return Err("stale_revision_suppressed");
+    };
+
+    const commitSuccess = (val) => {
+      if (ownerScope) {
+        ownerScope.activeCalls.delete(callToken);
+        ownerScope.succeededCalls += 1;
+        if (callHandles.slots.size > 0 || callHandles.callbacks.size > 0) {
+          ownerScope.retainedCallTables.add(callHandles);
+        }
       }
       this.committedState = val;
       return Ok(val);
-    } catch (err) {
-      if (abortSignal?.aborted) {
-        this.handles.disposeAll();
-        return Err("cancelled_during_load");
-      }
-      if (fallbackConfig) {
+    };
+
+    ownerScope?.activeCalls.add(callToken);
+    let committed = false;
+    try {
+      if (abortSignal?.aborted) return Err("cancelled_before_start");
+      let val;
+      try {
+        val = await loaderOrKernelFn(callHandles);
+      } catch (err) {
+        if (abortSignal?.aborted) return Err("cancelled_during_load");
+        if (!fallbackConfig) throw err;
         if (!fallbackConfig.verifiedSemanticEquivalent) {
           throw new KovaTrapError("unverified_js_fallback_forbidden");
         }
-        const fbVal = await fallbackConfig.runJsFallback();
-        if (abortSignal?.aborted) {
-          this.handles.disposeAll();
-          return Err("cancelled_during_load");
-        }
-        if (expectedRevision !== this.currentRevision) {
-          return Err("stale_revision_suppressed");
-        }
-        this.committedState = fbVal;
-        return Ok(fbVal);
+        val = await fallbackConfig.runJsFallback(callHandles);
       }
-      this.handles.disposeAll();
+      if (abortSignal?.aborted) return Err("cancelled_during_load");
+      if (expectedRevision !== this.currentRevision) return Err("stale_revision_suppressed");
+      const result = commitSuccess(val);
+      committed = true;
+      return result;
+    } catch (err) {
+      if (abortSignal?.aborted) return Err("cancelled_during_load");
       if (err instanceof WebAssembly.RuntimeError) {
         throw new KovaTrapError("wasm_unreachable_trap", err.message);
       }
       throw err;
+    } finally {
+      if (!committed) {
+        try {
+          callHandles.disposeAll();
+        } finally {
+          releaseOwner();
+        }
+      }
     }
   }
 }

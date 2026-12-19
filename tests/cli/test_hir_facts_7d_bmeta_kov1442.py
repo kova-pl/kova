@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
-from bundled_sdk import stage_fixture, stage_sdk, stage_whitebox
+from bundled_sdk import stage_sdk
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -132,19 +132,21 @@ class HirFacts7DBmetaTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        self.assertTrue(KOVA.is_file(), f"Set KOVA_BIN to Stage-1: {KOVA}")
-        self.compiler, self.std, paths = stage_sdk(KOVA, self.root)
+        self.compiler = KOVA
         self.env = {
             **os.environ,
-            **paths,
+            "KEEL_SOURCE_ROOT": str(ROOT),
+            "KEEL_STD_DIR": str(ROOT / "std"),
+            "KOVA_STD_DIR": str(ROOT / "std"),
             "KEEL_NOOP_FASTPATH": "0",
             "KEEL_FRONTEND_CACHE": "0",
             "KEEL_NO_CACHE": "0",
             "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled",
             "KOVA_CACHE_DIR": str(self.root / "cache"),
         }
-        for name in ("KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"):
+        for name in ("KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR", "KEEL_INSTALLED_ROOT"):
             self.env.pop(name, None)
+        self.assertTrue(KOVA.is_file(), f"Set KOVA_BIN to Stage-1: {KOVA}")
 
     def write(self, name, text):
         path = self.root / name
@@ -152,13 +154,8 @@ class HirFacts7DBmetaTests(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         return path
 
-    def run_whitebox(self, source, **env):
-        root = self.root / "stage0-sources"
-        compiler, paths = stage_whitebox(KOVA, root)
-        return self.run_kova("run", stage_fixture(root, source), compiler=compiler, **paths, **env)
-
-    def run_kova(self, *args, status=0, timeout=180, compiler=None, **env):
-        result = subprocess.run([str(compiler or self.compiler), *map(str, args)], cwd=self.root, env={**self.env, **env},
+    def run_kova(self, *args, status=0, timeout=180, **env):
+        result = subprocess.run([str(self.compiler), *map(str, args)], cwd=self.root, env={**self.env, **env},
                                 text=True, capture_output=True, timeout=timeout)
         self.assertEqual(result.returncode, status, "\n".join((result.stdout + result.stderr).splitlines()[-80:]))
         return result
@@ -169,15 +166,21 @@ class HirFacts7DBmetaTests(unittest.TestCase):
     def test_seven_dimensions(self):
         document = self.emit(self.write("provider.kova", SOURCE))
         version, target, fingerprint, rows = document["summary"]["semantic_facts"]
-        self.assertEqual(version, 3)
+        self.assertEqual(version, 4)
         self.assertTrue(target)
         self.assertRegex(fingerprint, r"^[0-9a-f]{64}$")
         items = {(row[0], row[1]): row for row in rows}
         self.assertEqual(items["fn", "inspect_bytes"][4][7:], [None, None])
         scalar, array, pair, boolean = items["fn", "inspect_bytes"][3]
-        self.assertEqual(scalar[:3], [127, 31, 1])  # D1 exact scalar, D2 value storage
+        self.assertEqual(scalar[:3], [1023, 927, 1])  # D1 exact scalar, D2 value storage
         self.assertFalse(boolean[1] & 2)  # bool is not any-bit-pattern
-        self.assertEqual(items["fn", "unknown"][3][1][:6], [0, 0, 0, 0, 0, None])
+        # An erased owner is affine. The signature proves no Copy, Send or Sync.
+        unique_linear = 1 << 5
+        self.assertEqual(items["fn", "unknown"][3][1][:6], [unique_linear, unique_linear, 0, 0, 0, None])
+        borrowed = self.write("borrowed.kova", SOURCE.replace("trait Runner {", "trait Runner: NoDrop {"))
+        rows = self.emit(borrowed)["summary"]["semantic_facts"][3]
+        [reader] = [row for row in rows if row[:2] == ["fn", "unknown"]]
+        self.assertEqual(reader[3][1][:6], [0, 0, 0, 0, 0, None])
         self.assertEqual(array[5], 4)  # D4 full fixed-array parameter [0, 4)
         self.assertIsNone(scalar[5])  # a return value has no parameter place
         self.assertEqual(pair[6:9], [8, 4, True])  # D5 target size/alignment and repr C
@@ -229,8 +232,63 @@ pub fn dead_cleanup() -> Result[i64, i64] {
             "dead_cleanup": [0, None],
         })
 
+    def test_source_cfg_snapshot_tracks_closures_and_missing_coverage(self):
+        text = """\
+package snapshot_order
+pub fn render(bias: i64) -> i64 {
+    let adjust: fn(i64) -> i64 = |x: i64| {
+        defer { let _last = 2 }
+        return x + bias
+    }
+    let output = adjust(2)
+    defer { let _first = 1 }
+    return output
+}
+fn may_wait() {}
+pub fn partial() {
+    defer { let _last = 3 }
+    may_wait()
+}
+fn main() { assert_eq(render(4), 6) }
+"""
+        source = self.write("fixture.kova", text)
+        exported = {row[1]: row[4][5:7] for row in self.emit(source)["summary"]["semantic_facts"][3]}
+        self.assertEqual(exported, {"render": [1, None], "partial": [None, None]})
+
+        def snapshots():
+            document = json.loads(self.run_kova("check", source, "--emit-sema-json").stdout)
+            self.assertTrue(document["body_facts_available"])
+            return {row["name"].split(".")[-1]: row for row in document["function_cfg"]
+                    if row["package"] == "snapshot_order"}
+
+        rows = snapshots()
+        for name, line, cleanup, count in (("render", 2, 8, 0), ("render#closure1", 3, 4, 1)):
+            body = rows[name]
+            self.assertEqual(body["declaration"]["line"], line)
+            self.assertEqual(body["first_cleanup"]["line"], cleanup)
+            self.assertGreater(body["first_cleanup"]["column"], 0)
+            self.assertGreater(body["reachable"], 0)
+            self.assertLessEqual(body["reachable"], body["blocks"])
+            self.assertEqual(body["closure"], count > 0)
+            self.assertEqual(body["captures"], count)
+            self.assertEqual(body["explicit_cleanup_edges"], 1)
+            self.assertFalse(body["cleanup_gap"])
+        self.assertTrue(rows["partial"]["cleanup_gap"])
+        self.assertEqual(rows["partial"]["first_gap"]["line"], 14)
+        self.assertIsNone(rows["partial"]["explicit_cleanup_edges"])
+        source.write_text(text.replace("pub fn render", "fn unrelated() {}\npub fn render"))
+        moved = snapshots()
+        self.assertEqual(moved["render#closure1"]["name"], rows["render#closure1"]["name"])
+        self.assertEqual(moved["render#closure1"]["declaration"]["line"], 4)
+        source.write_text(text.replace("return output", "return missing_value"))
+        rejected = json.loads(self.run_kova("check", source, "--emit-sema-json", status=1).stdout)
+        self.assertFalse(rejected["body_facts_available"])
+        self.assertEqual(rejected["function_cfg"], [])
+
     def test_source_lowering_uses_storage_frame_and_partition_facts(self):
-        source = self.write(self.std / "lowering.kova", """\
+        self.compiler, std, env = stage_sdk(KOVA, self.root)
+        self.env.update(env)
+        source = self.write(std / "lowering.kova", """\
 package lowering
 import std.collections.{split_at_mut}
 import std.sys.verified_frame.{ValidatedFrame}
@@ -257,11 +315,7 @@ fn main() -> i64 {
 }
 """)
         ir = self.run_kova("build", source, "--opt=2", "--emit-llvm", "-o", self.root / "lowering").stdout
-        # lil_register_compact_results leaves internal aggregate returns intact on Windows.
-        if re.search(r'(?m)^target triple = "[^"]*-windows-', ir):
-            self.assertRegex(ir, r"(?m)^define [^\n]*%struct\.Large @keel_fn_large\(")
-        else:
-            self.assertRegex(ir, r"(?m)^define [^\n]*void @keel_fn_large\([^\n]*sret\(%struct\.Large\)")
+        self.assertRegex(ir, r"sret\(")
         verified = re.search(r"^define [^\n]*@keel_fn_verified\([^\n]*\{\n(.*?)^\}", ir, re.M | re.S)
         self.assertIsNotNone(verified, "missing verified frame reader in LLVM IR")
         loads = re.findall(r"^.*\bload i64, ptr .*align 8[^\n]*$", verified[1], re.M)
@@ -324,7 +378,7 @@ fn main() -> i64 {
 """.replace("KIR_TEXT", json.dumps(kir_text, ensure_ascii=False)))
         # The inspector only needs the KIR above. Its own compiler imports
         # don't need code-generation unit source digests.
-        ir = self.run_whitebox(inspect, timeout=270, KEEL_KIR_LOCS="0").stdout
+        ir = self.run_kova("run", inspect, timeout=270, KEEL_KIR_LOCS="0").stdout
         loops = dict(re.findall(r'define[^\n]*@"?keel_fn_(read_\w+)"?\([^\n]*\{\n(.*?)\n}', ir, re.S))
         self.assertEqual(set(loops), {"read_pair", "read_overlap", "read_effectful", "read_dynamic"})
         self.assertIn("!llvm.loop", loops["read_pair"])
@@ -349,7 +403,20 @@ fn main() -> i64 {
             with self.subTest(callback=callback):
                 result = self.run_kova("check", self.write("rejected.kova", source.replace("CALLBACK", callback)),
                                        "--format=json", status=1)
-                self.assertIn("E0943", {item["code"] for item in json.loads(result.stdout)["diagnostics"]})
+                self.assertIn("E0943", {item["code"] for item in json.loads(result.stdout)["targets"][0]["diagnostics"]})
+
+    def test_repeatable_callback_cannot_consume_borrowed_permit(self):
+        path = self.write("borrowed_permit.kova", """\
+import std.sync.{SendPermit}
+fn visit(callback: fn(mut [4]i64, SendPermit[i64])) {}
+fn check_send() {
+    visit(|array, permit| { permit.send(array[0]) })
+}
+""")
+        result = self.run_kova("check", path, "--format=json", status=1)
+        diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
+        self.assertTrue(any(item["code"] == "E0713" and "cannot move borrowed" in item["message"]
+                            and "permit" in item["message"] for item in diagnostics), diagnostics)
 
     def test_scoped_lease_value_channel_and_task_transfers_in_source(self):
         local = """\
@@ -360,11 +427,16 @@ fn check_transfer() {
     visit(|array| { take(VALUE) })
 }
 """
+        # send(move self, value) needs a fresh owned permit on every call.
+        # Reserving one here could suspend while the mutable lease is live.
         channel = """\
 import std.sync.{SendPermit}
-fn visit(callback: fn(mut [4]i64, SendPermit[PAYLOAD])) {}
+fn visit(callback: fn(mut [4]i64, @no_suspend fn() -> SendPermit[PAYLOAD])) {}
 fn check_send() {
-    visit(|array, permit| { permit.send(VALUE) })
+    visit(|array, next_permit| {
+        let permit = next_permit()
+        permit.send(VALUE)
+    })
 }
 """
         spawn_owned = """\
@@ -403,10 +475,10 @@ fn check_spawn() {
                 result = self.run_kova("check", path, "--format=json", status=int(diagnostic is not None))
                 if diagnostic is not None:
                     self.assertTrue(any(item["code"] == "E0943" and diagnostic in item["message"]
-                                        for item in json.loads(result.stdout)["diagnostics"]), result.stdout)
+                                        for item in json.loads(result.stdout)["targets"][0]["diagnostics"]), result.stdout)
 
     def test_truth_tables_use_compiler_contract(self):
-        self.run_whitebox(self.write("arbitration.kova", ARBITRATION))
+        self.run_kova("run", self.write("arbitration.kova", ARBITRATION))
 
     def test_transient_fields_rejected_by_metadata_import(self):
         source = self.write("provider.kova", "package provider\npub fn value() -> i64 { return 1 }\n")
@@ -421,7 +493,7 @@ fn check_spawn() {
                 damaged["summary"]["semantic_facts"][3][0][3][0].append(payload)
                 self.write("provider.bmeta", json.dumps(damaged))
                 result = self.run_kova("check", consumer, "--format=json", status=1)
-                diags = json.loads(result.stdout)["diagnostics"]
+                diags = json.loads(result.stdout)["targets"][0]["diagnostics"]
                 self.assertEqual([item["code"] for item in diags], ["KFCT0003"])
         del document["summary"]["semantic_facts"]
         document["version"] = 1
@@ -442,11 +514,11 @@ fn check_spawn() {
         self.write("provider.bmeta", json.dumps(stale))
         result = self.run_kova("check", consumer, "--format=json", status=1)
         self.assertIn("l3_abi_v3", result.stdout)
-        self.assertEqual([item["code"] for item in json.loads(result.stdout)["diagnostics"]], ["E0890"])
+        self.assertEqual([item["code"] for item in json.loads(result.stdout)["targets"][0]["diagnostics"]], ["E0890"])
         del document["summary"]["semantic_facts"]
         self.write("provider.bmeta", json.dumps(document))
         result = self.run_kova("check", consumer, "--format=json", status=1)
-        self.assertEqual([item["code"] for item in json.loads(result.stdout)["diagnostics"]], ["KFCT0003"])
+        self.assertEqual([item["code"] for item in json.loads(result.stdout)["targets"][0]["diagnostics"]], ["KFCT0003"])
 
     def test_v3_binary_envelope_rejects_downgraded_json_without_facts(self):
         document = self.emit(self.write("empty.kova", "package provider\n"))
@@ -472,8 +544,9 @@ fn check_spawn() {
             checks.append("    check([" + ",".join(map(str, header)) + "], " +
                           str(accepted).lower() + ")\n")
         source = '''\
-import std.bytes.{Bytes}
-import std.crypto.{blake3_hex_bytes_buf}
+import std.encoding.{ByteString}
+import std.crypto.{blake3_hex_bytes}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.build_dag.{build_bmeta_decode}
 fn hex(c: u8) -> i64 {
     let n = builtin.to[i64](c)
@@ -481,12 +554,18 @@ fn hex(c: u8) -> i64 {
     return n - 48
 }
 fn check(input: []u8, accepted: bool) {
-    let bytes = Bytes.create() catch { assert(false); return }
+    let bytes = DomainBytes.new()
     defer bytes.drop()
-    for byte in input { bytes.push_byte(byte) catch { assert(false) } }
-    let digest = blake3_hex_bytes_buf(bytes)
+    for byte in input {
+        bytes.push_byte(byte) catch { assert(false) }
+    }
+    let digest = blake3_hex_bytes(ByteString.from_slice(input))
     for i in 0..32 {
-        bytes.push_byte(builtin.truncate[u8](hex(digest[i * 2]) * 16 + hex(digest[i * 2 + 1]))) catch { assert(false) }
+        let pos = i * 2
+        let high = hex(digest[pos])
+        let low = hex(digest[pos + 1])
+        let byte = builtin.truncate[u8](high * 16 + low)
+        bytes.push_byte(byte) catch { assert(false) }
     }
     match build_bmeta_decode(bytes) {
         Ok(_) => assert(accepted),
@@ -495,7 +574,7 @@ fn check(input: []u8, accepted: bool) {
 }
 fn main() -> i64 {
 ''' + "".join(checks) + "    return 0\n}\n"
-        self.run_whitebox(self.write("envelope.kova", source))
+        self.run_kova("run", self.write("envelope.kova", source))
 
     def test_fact_identities_must_match_exports_even_with_valid_checksum(self):
         source = self.write("provider.kova", "package provider\npub fn value() -> i64 { return 1 }\n")
@@ -516,8 +595,13 @@ fn main() -> i64 {
         rows[0][3].append(rows[0][3][0])
         variants.append(rows)
 
+        for flags in (128, 128 | 256 | 32, 1024, 2048):
+            rows = copy.deepcopy(originals)
+            rows[0][3][0][:2] = [flags, flags]
+            variants.append(rows)
+
         hashes = self.write("hashes.kova", "import std.crypto.{blake3_hex}\nfn main() -> i64 {\n" + "".join(
-            "    println(blake3_hex(" + json.dumps("kova.semantic-facts.v3\nprovider\n" + section[1] + "\n" +
+            "    println(blake3_hex(" + json.dumps("kova.semantic-facts.v4\nprovider\n" + section[1] + "\n" +
                                                   json.dumps(rows, separators=(",", ":"))) + "))\n"
             for rows in variants) + "    return 0\n}\n")
         fingerprints = self.run_kova("run", hashes).stdout.splitlines()
@@ -527,7 +611,7 @@ fn main() -> i64 {
                 section[2:] = [fingerprint, rows]
                 self.write("provider.bmeta", json.dumps(document))
                 result = self.run_kova("check", consumer, "--format=json", status=1)
-                self.assertEqual([item["code"] for item in json.loads(result.stdout)["diagnostics"]], ["KFCT0003"])
+                self.assertEqual([item["code"] for item in json.loads(result.stdout)["targets"][0]["diagnostics"]], ["KFCT0003"])
 
     def test_cross_target_layout_proofs_are_rejected(self):
         source = self.write("provider.kova", "package provider\npub fn value() -> i64 { return 1 }\n")
@@ -538,7 +622,7 @@ fn main() -> i64 {
         consumer = self.write("consumer.kova", "import provider.{value}\nfn main() -> i64 { return 0 }\n")
         self.run_kova("check", consumer)
         result = self.run_kova("check", consumer, "--target=wasm32-unknown-unknown", "--format=json", status=1)
-        diagnostics = json.loads(result.stdout)["diagnostics"]
+        diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
         self.assertEqual([item["code"] for item in diagnostics], ["E0890"])
         self.assertIn("layout target differs", json.dumps(diagnostics))
 

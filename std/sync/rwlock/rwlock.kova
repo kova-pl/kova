@@ -46,9 +46,13 @@ const GATE_TICKET_STEP: i64 = 4
 const SELECT_COMPLETION: i32 = 2
 
 // rt_coro.h takes addresses here. Keel passes them as 64-bit register values
-// on the supported targets.
+// on the supported targets. The three atomic exports only access native
+// words. The select operation below can suspend while waiting for admission.
+@no_suspend
 extern "C" fn keel_atomic_i64_load(value: i64, order: i32) -> i64
+@no_suspend
 extern "C" fn keel_atomic_i64_fetch_add(value: i64, delta: i64, order: i32) -> i64
+@no_suspend
 extern "C" fn keel_atomic_i64_cas(value: i64, expected: i64, desired: i64, order: i32) -> bool
 extern "C" fn keel_select_wait(arms: i64, count: u64, cancel: *mut void, deadline_ns: i64,
     winner: i64,
@@ -701,13 +705,13 @@ impl[T] RwLock[T] {
     // Acquisition can suspend and fail as for read/write. On success the
     // callback borrows the slot without allocation until the guard releases.
     pub fn with_read[R](self, f: fn(T) -> R) -> Result[R, RwLockErr] {
-        let guard = try self.read()
+        let guard = self.read()?
         defer guard.drop()
         return Ok(self.cell.read[R](f))
     }
 
     pub fn with_write[R](self, f: fn(mut T) -> R) -> Result[R, RwLockErr] {
-        let guard = try self.write()
+        let guard = self.write()?
         defer guard.drop()
         return Ok(self.cell.write[R](f))
     }
@@ -719,7 +723,7 @@ impl[T] RwLock[T] {
 
     // Use Deadline.none() to inherit only the task deadline.
     pub fn read_until(self, deadline: Deadline) -> Result[ReadGuard[T], RwLockErr] {
-        try acquire_until(self, RW_READ, deadline)
+        acquire_until(self, RW_READ, deadline)?
         return Ok(ReadGuard[T] { lock: self })
     }
 
@@ -742,7 +746,7 @@ impl[T] RwLock[T] {
     }
 
     pub fn write_until(self, deadline: Deadline) -> Result[WriteGuard[T], RwLockErr] {
-        try acquire_until(self, RW_WRITE, deadline)
+        acquire_until(self, RW_WRITE, deadline)?
         return Ok(WriteGuard[T] { lock: self })
     }
 
@@ -768,7 +772,7 @@ impl[T] RwLock[T] {
         self,
         deadline: Deadline,
     ) -> Result[UpgradableReadGuard[T], RwLockErr] {
-        try acquire_until(self, RW_UPGRADABLE, deadline)
+        acquire_until(self, RW_UPGRADABLE, deadline)?
         return Ok(UpgradableReadGuard[T] { lock: self })
     }
 
@@ -1004,13 +1008,13 @@ impl[T] UpgradableReadGuard[T] {
     // poisoning this guard is released and no lock count leaks.
     pub fn upgrade(move self) -> Result[WriteGuard[T], RwLockErr] {
         let UpgradableReadGuard { lock } = move self
-        try upgrade_until(lock, Deadline.none())
+        upgrade_until(lock, Deadline.none())?
         return Ok(WriteGuard[T] { lock: lock })
     }
 
     pub fn upgrade_until(move self, deadline: Deadline) -> Result[WriteGuard[T], RwLockErr] {
         let UpgradableReadGuard { lock } = move self
-        try upgrade_until(lock, deadline)
+        upgrade_until(lock, deadline)?
         return Ok(WriteGuard[T] { lock: lock })
     }
 

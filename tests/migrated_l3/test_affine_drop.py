@@ -80,7 +80,7 @@ fn attempt(flag: bool) -> Result[i64, i64] {
     let a = Ticket { n: 1 }
     let b = Ticket { n: 2 }
     if flag { a.drop() }
-    let n = try fail()
+    let n = fail()?
     return Ok(n)
 }
 fn main() {
@@ -383,7 +383,7 @@ fn fail(ok: bool) -> Result[i64, i64] {
 }
 fn attempt(n: i64) -> Result[i64, i64] {
     let ticket = Ticket { n: n }
-    consume(move ticket, try fail(n == 2))
+    consume(move ticket, fail(n == 2)?)
     return Ok(0)
 }
 fn main() {

@@ -526,7 +526,7 @@ fn call(p: *mut void) { imported_native(p) }
         self.check("check", unresolved, status=1)
         malformed = self.write("malformed.kova", "fn main() -> Unknown { return missing().field + }\n")
         output = self.check("check", malformed, "--syntax-only", "--format=json", status=1)
-        diagnostic = json.loads(output)["diagnostics"][0]
+        diagnostic = json.loads(output)["targets"][0]["diagnostics"][0]
         self.assertEqual(diagnostic["code"], "E0101")
         self.assertGreater(diagnostic["offset"], 30)
 
@@ -599,6 +599,26 @@ fn main() -> i64 {
         self.write("my-project/tests/extra_test.kova", '@test("extra")\nfn extra() -> void { missing() }\n')
         self.assertIn("extra_test.kova", self.invoke("test", cwd=project / "src", status=None).stderr)
 
+    def test_lsp_syntax_error_and_recovery(self):
+        document = {"uri": (self.root / "broken.kova").as_uri()}
+        session = (
+            lsp_frame("initialize", request_id=1, params={})
+            + lsp_frame("initialized", params={})
+            + lsp_frame("textDocument/didOpen", params={"textDocument": {
+                **document, "version": 1, "languageId": "kova", "text": "fn main( {"}})
+            + lsp_frame("textDocument/didChange", params={
+                "textDocument": {**document, "version": 2},
+                "contentChanges": [{"text": "fn main() {}"}]})
+            + lsp_frame("shutdown", request_id=2) + lsp_frame("exit")
+        )
+        _, opened, changed, _ = lsp_responses(self.invoke("lsp", input=session).stdout)
+        diagnostic, = opened["params"]["diagnostics"]
+        self.assertEqual(diagnostic["code"], "E0101")
+        self.assertEqual(diagnostic["severity"], 1)
+        self.assertIn("parameter", diagnostic["message"])
+        self.assertEqual(diagnostic["range"]["start"], {"line": 0, "character": 9})
+        self.assertEqual(changed["params"]["diagnostics"], [])
+
     def test_lsp_hir_note(self):
         path = self.root / "field.kova"
         session = (
@@ -616,6 +636,29 @@ fn main() -> i64 {
         message = next(d["message"] for d in diagnostics if d["code"] == "E0901")
         self.assertIn("(note: UserLayout.borrowed)", message)
         self.assertNotIn("\n", message)
+
+    def test_lsp_denied_lint_and_recovery(self):
+        document = {"uri": (self.root / "denied.kova").as_uri()}
+        source = "@deny(unused_variables)\npub fn main() -> i64 { let unused = 1; return 0 }\n"
+        session = (
+            lsp_frame("initialize", request_id=1, params={})
+            + lsp_frame("initialized", params={})
+            + lsp_frame("textDocument/didOpen", params={"textDocument": {
+                **document, "version": 1, "languageId": "kova", "text": source,
+            }})
+            + lsp_frame("textDocument/didChange", params={
+                "textDocument": {**document, "version": 2},
+                "contentChanges": [{"text": source.replace("return 0", "return unused")}],
+            })
+            + lsp_frame("shutdown", request_id=2)
+            + lsp_frame("exit")
+        )
+        _, opened, changed, _ = lsp_responses(self.check("lsp", input=session))
+        self.assertEqual(opened["method"], "textDocument/publishDiagnostics")
+        diagnostic, = opened["params"]["diagnostics"]
+        self.assertEqual((diagnostic["code"], diagnostic["severity"]), ("E0809", 1))
+        self.assertIn("unused", diagnostic["message"])
+        self.assertEqual(changed["params"]["diagnostics"], [])
 
     def test_lsp_overlay(self):
         path = self.root / "unsaved file.kova"
@@ -765,7 +808,7 @@ struct Bad {
 }
 """)
         output = self.check("check", source, "--format=json", status=1)
-        diagnostics = json.loads(output)["diagnostics"]
+        diagnostics = json.loads(output)["targets"][0]["diagnostics"]
         self.assertTrue(any(d["code"] == "E0225" and d["line"] == 6 and d["col"] == 5
                             for d in diagnostics), diagnostics)
         unsafe_source = self.write("ffi-unsafe.kova", """

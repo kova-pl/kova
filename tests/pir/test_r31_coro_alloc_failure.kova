@@ -1,0 +1,546 @@
+//! Run with kova test --sanitize=mem --self-link to link the native LLVM bridge.
+//! Regression tests for PR-03 (R31): unified coroutine frame and sync context allocation
+//! failure handling in `emit_sl_init` and `emit_sync_wrapper`.
+//! - Generated `$sl_init`: frame allocation success dominates all frame field writes;
+//!   failure block calls `keel_rt_fatal_trap` and terminates with `CBPIR_OP_UNREACHABLE`.
+//! - Non-void sync wrapper: checks `keel_task_ctx_create` and `$sl_init` independently,
+//!   traps on either failure, and ensures result `CBPIR_OP_LOAD` is dominated by
+//!   `keel_sl_block_on_frame` on the success path only.
+//! - Void sync wrapper: checks `keel_task_ctx_create` and `$sl_init` independently,
+//!   preserves `keel_task_ctx_free` on success, and emits no return slot `ALLOCA` or `LOAD`.
+//! - Parent-child, recursive, and `dyn Trait` coroutines preserve suspend/resume ABI
+//!   and existing null-child synchronous completion semantics.
+//! - Modules that already declare `extern "C" fn keel_rt_fatal_trap(message: String)` reuse
+//!   that declaration cleanly under `cbpir_verify` and LLVM IR verification.
+
+package pir_r31_coro_alloc_failure_tests
+
+import stage1.llvm_ir_lower.{LilLowerOptions, LilTarget, lil_lower_pir_blob_to_ll}
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FN_EXTERN, CBPIR_FN_MAY_SUSPEND,
+    CBPIR_FN_NO_SUSPEND, CBPIR_FN_SL_ENTRY, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
+    CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_ALLOCA, CBPIR_OP_BITCAST,
+    CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CONST, CBPIR_OP_DYN_CALL,
+    CBPIR_OP_FIELD, CBPIR_OP_LOAD, CBPIR_OP_LT, CBPIR_OP_NE, CBPIR_OP_RETURN,
+    CBPIR_OP_STORE, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SWITCH,
+    CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR,
+    CBPIR_TY_BOOL, CBPIR_TY_DYN, CBPIR_TY_I64, CBPIR_TY_STRING, CBPIR_TY_VOID,
+    CBPIR_XTAG_CONST, CBPIR_XTAG_SYM, CBPIR_XTAG_TYPE, CBPIR_XTAG_VALUE,
+    CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool,
+    CbpirPod, CbpirType, cbpir_read_block, cbpir_read_extra_u32, cbpir_read_func,
+    cbpir_read_inst, cbpir_read_pod, cbpir_read_section_dir, cbpir_read_sym_str,
+}
+import stage1.pir.cbpir_verify.{cbpir_verify}
+import stage1.pir.pir_coro_frame.{cf_i64, cf_u32}
+import stage1.pir.pir_coro_split.{pir_coro_split_blob}
+import stage1.storage.bytes.{DomainBytes}
+import std.text.{contains}
+
+fn prim_ty(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    }
+}
+
+fn find_fn_by_name(blob: DomainBytes, want: String) -> i64 {
+    let fdir = cbpir_read_section_dir(blob, 6) catch { return -1 }
+    let n = builtin.bitcast[i64](fdir.count)
+    for i in 0..n {
+        let fd = cbpir_read_func(blob, cf_u32(i)) catch { continue }
+        let nm = cbpir_read_sym_str(blob, fd.name_sym) catch { "" }
+        if nm == want { return i }
+    }
+    return -1
+}
+
+fn fn_name_of(blob: DomainBytes, fn_id: u32) -> String {
+    if fn_id == CBPIR_NONE { return "" }
+    let fd = cbpir_read_func(blob, fn_id) catch { return "" }
+    return cbpir_read_sym_str(blob, fd.name_sym) catch { "" }
+}
+
+fn verify_with_llvm(blob: DomainBytes) -> Result[String, String] {
+    let opts = LilLowerOptions {
+        target: LilTarget { kind: 1, triple: "", data_layout: "" },
+        entry: false, line_tables: false, optimized: false, split_dwarf_name: "",
+    }
+    let lowered = lil_lower_pir_blob_to_ll(blob, opts)
+    if lowered.diagnostic != "" {
+        return Err("llvm verification failed: " + lowered.diagnostic)
+    }
+    return Ok(lowered.ll)
+}
+
+fn assert_trap_block(blob: DomainBytes, pod: CbpirPod, blk_idx: u32, label: String) -> Result[void, String] {
+    let blk = cbpir_read_block(blob, pod.blocks_start + blk_idx)?
+    let mut saw_trap_call = false
+    let mut saw_unreachable = false
+    let mut saw_store = false
+    let mut saw_load = false
+    let mut saw_field = false
+    let mut saw_ret = false
+    let mut trap_pos: i64 = -1
+    let mut unreach_pos: i64 = -1
+    for k in 0..cf_i64(blk.insts_len) {
+        let local_id = cbpir_read_extra_u32(blob, blk.insts_start + cf_u32(k))?
+        let ins = cbpir_read_inst(blob, pod.insts_start + local_id)?
+        if ins.opcode == CBPIR_OP_CALL {
+            let cname = fn_name_of(blob, ins.op2)
+            assert_msg(cname == "keel_rt_fatal_trap", label + ": failure block must only call keel_rt_fatal_trap")
+            saw_trap_call = true
+            trap_pos = k
+        } else if ins.opcode == CBPIR_OP_UNREACHABLE {
+            saw_unreachable = true
+            unreach_pos = k
+        } else if ins.opcode == CBPIR_OP_STORE {
+            saw_store = true
+        } else if ins.opcode == CBPIR_OP_LOAD {
+            saw_load = true
+        } else if ins.opcode == CBPIR_OP_FIELD || ins.opcode == CBPIR_OP_ADDR_LOCAL {
+            saw_field = true
+        } else if ins.opcode == CBPIR_OP_RETURN {
+            saw_ret = true
+        }
+    }
+    assert_msg(saw_trap_call, label + ": failure block must call keel_rt_fatal_trap")
+    assert_msg(saw_unreachable, label + ": failure block must terminate with CBPIR_OP_UNREACHABLE")
+    assert_msg(trap_pos >= 0 && unreach_pos > trap_pos, label + ": fatal trap call must precede CBPIR_OP_UNREACHABLE")
+    assert_msg(!saw_store, label + ": failure block must not write frame/memory fields")
+    assert_msg(!saw_load, label + ": failure block must not load result or frame fields")
+    assert_msg(!saw_field, label + ": failure block must not address or access frame fields")
+    assert_msg(!saw_ret, label + ": failure block must not return a forged value")
+    return Ok(void)
+}
+
+fn assert_sl_init_alloc_guard(blob: DomainBytes, fn_name: String) -> Result[void, String] {
+    let init_id = find_fn_by_name(blob, fn_name + "$sl_init")
+    assert_msg(init_id >= 0, fn_name + "$sl_init must exist")
+    let init_fd = cbpir_read_func(blob, cf_u32(init_id))?
+    let pod = cbpir_read_pod(blob, init_fd.pod_index)?
+
+    // Entry block (block 0): must allocate via keel_task_frame_alloc, compare != null,
+    // branch to (ok_bb, fail_bb), and perform zero frame field accesses or frame bitcasts.
+    let entry_blk = cbpir_read_block(blob, pod.blocks_start)?
+    let mut saw_alloc = false
+    let mut saw_ne = false
+    let mut ok_bb = CBPIR_NONE
+    let mut fail_bb = CBPIR_NONE
+    for k in 0..cf_i64(entry_blk.insts_len) {
+        let local_id = cbpir_read_extra_u32(blob, entry_blk.insts_start + cf_u32(k))?
+        let ins = cbpir_read_inst(blob, pod.insts_start + local_id)?
+        if ins.opcode == CBPIR_OP_CALL && fn_name_of(blob, ins.op2) == "keel_task_frame_alloc" {
+            saw_alloc = true
+        } else if ins.opcode == CBPIR_OP_NE {
+            saw_ne = true
+        } else if ins.opcode == CBPIR_OP_BRANCH {
+            ok_bb = ins.op1
+            fail_bb = ins.op2
+        } else if ins.opcode == CBPIR_OP_FIELD || ins.opcode == CBPIR_OP_ADDR_LOCAL || ins.opcode == CBPIR_OP_BITCAST {
+            return Err(fn_name + "$sl_init: entry block must not cast or access frame fields before alloc check")
+        }
+    }
+    assert_msg(saw_alloc, fn_name + "$sl_init: entry block must call keel_task_frame_alloc")
+    assert_msg(saw_ne, fn_name + "$sl_init: entry block must check allocated pointer != null")
+    assert_msg(ok_bb != CBPIR_NONE && fail_bb != CBPIR_NONE && ok_bb != fail_bb,
+        fn_name + "$sl_init: entry block must branch to distinct ok and fail blocks")
+
+    assert_trap_block(blob, pod, fail_bb, fn_name + "$sl_init alloc_fail")?
+
+    // Allocation-success block must perform the first frame bitcast and header field stores.
+    let ok_blk = cbpir_read_block(blob, pod.blocks_start + ok_bb)?
+    let mut ok_saw_bitcast = false
+    let mut ok_saw_store = false
+    for k in 0..cf_i64(ok_blk.insts_len) {
+        let local_id = cbpir_read_extra_u32(blob, ok_blk.insts_start + cf_u32(k))?
+        let ins = cbpir_read_inst(blob, pod.insts_start + local_id)?
+        if ins.opcode == CBPIR_OP_BITCAST { ok_saw_bitcast = true }
+        if ins.opcode == CBPIR_OP_STORE { ok_saw_store = true }
+    }
+    assert_msg(ok_saw_bitcast, fn_name + "$sl_init: alloc_ok block must cast frame pointer")
+    assert_msg(ok_saw_store, fn_name + "$sl_init: alloc_ok block must perform first frame field writes")
+    return Ok(void)
+}
+
+fn assert_sync_wrapper_guards(blob: DomainBytes, fn_name: String, is_void: bool) -> Result[void, String] {
+    let sync_id = find_fn_by_name(blob, fn_name)
+    assert_msg(sync_id >= 0, fn_name + " sync wrapper must exist")
+    let sync_fd = cbpir_read_func(blob, cf_u32(sync_id))?
+    let pod = cbpir_read_pod(blob, sync_fd.pod_index)?
+    let sl_init_name = fn_name + "$sl_init"
+
+    // Block 0: call keel_task_ctx_create, check != null, branch to (ctx_ok_bb, ctx_fail_bb).
+    let b0 = cbpir_read_block(blob, pod.blocks_start)?
+    let mut saw_ctx_create = false
+    let mut saw_ctx_ne = false
+    let mut ctx_ok_bb = CBPIR_NONE
+    let mut ctx_fail_bb = CBPIR_NONE
+    for k in 0..cf_i64(b0.insts_len) {
+        let local_id = cbpir_read_extra_u32(blob, b0.insts_start + cf_u32(k))?
+        let ins = cbpir_read_inst(blob, pod.insts_start + local_id)?
+        if ins.opcode == CBPIR_OP_CALL {
+            let cname = fn_name_of(blob, ins.op2)
+            assert_msg(cname == "keel_task_ctx_create", fn_name + ": entry block must not call init/block_on before ctx check")
+            saw_ctx_create = true
+        } else if ins.opcode == CBPIR_OP_NE {
+            saw_ctx_ne = true
+        } else if ins.opcode == CBPIR_OP_BRANCH {
+            ctx_ok_bb = ins.op1
+            ctx_fail_bb = ins.op2
+        } else if ins.opcode == CBPIR_OP_LOAD {
+            return Err(fn_name + ": entry block must not load return slot")
+        }
+    }
+    assert_msg(saw_ctx_create, fn_name + ": entry block must call keel_task_ctx_create")
+    assert_msg(saw_ctx_ne, fn_name + ": entry block must check ctx != null")
+    assert_msg(ctx_ok_bb != CBPIR_NONE && ctx_fail_bb != CBPIR_NONE && ctx_ok_bb != ctx_fail_bb,
+        fn_name + ": entry block must branch to distinct ctx_ok and ctx_fail blocks")
+
+    assert_trap_block(blob, pod, ctx_fail_bb, fn_name + " ctx_fail")?
+
+    // ctx_ok_bb: call $sl_init, check != null, branch to (run_bb, init_fail_bb).
+    let b_ok = cbpir_read_block(blob, pod.blocks_start + ctx_ok_bb)?
+    let mut saw_init_call = false
+    let mut saw_frame_ne = false
+    let mut run_bb = CBPIR_NONE
+    let mut init_fail_bb = CBPIR_NONE
+    for k in 0..cf_i64(b_ok.insts_len) {
+        let local_id = cbpir_read_extra_u32(blob, b_ok.insts_start + cf_u32(k))?
+        let ins = cbpir_read_inst(blob, pod.insts_start + local_id)?
+        if ins.opcode == CBPIR_OP_CALL {
+            let cname = fn_name_of(blob, ins.op2)
+            assert_msg(cname == sl_init_name, fn_name + ": ctx_ok block must only call " + sl_init_name)
+            saw_init_call = true
+        } else if ins.opcode == CBPIR_OP_NE {
+            saw_frame_ne = true
+        } else if ins.opcode == CBPIR_OP_BRANCH {
+            run_bb = ins.op1
+            init_fail_bb = ins.op2
+        } else if ins.opcode == CBPIR_OP_LOAD {
+            return Err(fn_name + ": ctx_ok block must not load result before block_on")
+        }
+    }
+    assert_msg(saw_init_call, fn_name + ": ctx_ok block must call " + sl_init_name)
+    assert_msg(saw_frame_ne, fn_name + ": ctx_ok block must check $sl_init frame != null")
+    assert_msg(run_bb != CBPIR_NONE && init_fail_bb != CBPIR_NONE && run_bb != init_fail_bb,
+        fn_name + ": ctx_ok block must branch to distinct run and init_fail blocks")
+
+    assert_trap_block(blob, pod, init_fail_bb, fn_name + " init_fail")?
+
+    // run_bb: sole success execution path — block_on -> ctx_free -> (optional LOAD) -> RETURN.
+    let b_run = cbpir_read_block(blob, pod.blocks_start + run_bb)?
+    let mut block_on_pos: i64 = -1
+    let mut ctx_free_pos: i64 = -1
+    let mut load_pos: i64 = -1
+    let mut ret_pos: i64 = -1
+    let mut ret_val = CBPIR_NONE
+    for k in 0..cf_i64(b_run.insts_len) {
+        let local_id = cbpir_read_extra_u32(blob, b_run.insts_start + cf_u32(k))?
+        let ins = cbpir_read_inst(blob, pod.insts_start + local_id)?
+        if ins.opcode == CBPIR_OP_CALL {
+            let cname = fn_name_of(blob, ins.op2)
+            if cname == "keel_sl_block_on_frame" { block_on_pos = k }
+            if cname == "keel_task_ctx_free" { ctx_free_pos = k }
+        } else if ins.opcode == CBPIR_OP_LOAD {
+            load_pos = k
+        } else if ins.opcode == CBPIR_OP_RETURN {
+            ret_pos = k
+            ret_val = ins.op0
+        }
+    }
+    assert_msg(block_on_pos >= 0, fn_name + ": run_bb must call keel_sl_block_on_frame")
+    assert_msg(ctx_free_pos > block_on_pos, fn_name + ": run_bb must free ctx after block_on")
+    assert_msg(ret_pos > ctx_free_pos, fn_name + ": run_bb must return after ctx_free")
+    if is_void {
+        assert_msg(load_pos < 0, fn_name + ": void sync wrapper must not emit result LOAD")
+        assert_msg(ret_val == CBPIR_NONE, fn_name + ": void sync wrapper must return void")
+    } else {
+        assert_msg(load_pos > block_on_pos && load_pos < ret_pos,
+            fn_name + ": non-void sync wrapper must LOAD result strictly after block_on")
+    }
+
+    // Global pod audit: void wrapper has zero ALLOCA and zero LOAD; non-void wrapper has LOAD only in run_bb.
+    let mut total_allocas: i64 = 0
+    let mut total_loads: i64 = 0
+    for bi in 0..cf_i64(pod.blocks_len) {
+        let blk = cbpir_read_block(blob, pod.blocks_start + cf_u32(bi))?
+        for k in 0..cf_i64(blk.insts_len) {
+            let local_id = cbpir_read_extra_u32(blob, blk.insts_start + cf_u32(k))?
+            let ins = cbpir_read_inst(blob, pod.insts_start + local_id)?
+            if ins.opcode == CBPIR_OP_ALLOCA { total_allocas += 1 }
+            if ins.opcode == CBPIR_OP_LOAD {
+                total_loads += 1
+                assert_msg(cf_u32(bi) == run_bb, fn_name + ": result LOAD may only exist in run_bb")
+            }
+        }
+    }
+    if is_void {
+        assert_eq(total_allocas, 0)
+        assert_eq(total_loads, 0)
+    } else {
+        assert_eq(total_allocas, 1)
+        assert_eq(total_loads, 1)
+    }
+    return Ok(void)
+}
+
+fn build_simple_coro_blob(fn_name: String, is_void: bool, predeclare_string_trap: bool) -> Result[DomainBytes, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
+    let t_str = pool.intern_type("String", prim_ty(CBPIR_TY_STRING))?
+
+    let s_fn = pool.intern_sym(fn_name)?
+    let s_x = pool.intern_sym("x")?
+
+    let pstart = cf_u32(pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_x, type_id: t_i64, align: 8, flags: 0 })
+
+    let mut fn_id: u32 = 0
+    if predeclare_string_trap {
+        let s_trap = pool.intern_sym("keel_rt_fatal_trap")?
+        let s_msg = pool.intern_sym("message")?
+        let tpstart = cf_u32(pool.fields.len())
+        pool.fields.push(CbpirField { name_sym: s_msg, type_id: t_str, align: 8, flags: 0 })
+        pool.funcs.push(CbpirFuncDecl {
+            name_sym: s_trap, link_sym: s_trap, export_sym: CBPIR_NONE, ret_type: t_void,
+            params_start: tpstart, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: CBPIR_FN_EXTERN | CBPIR_FN_NO_SUSPEND, pod_index: CBPIR_NONE, effect_mask: 0,
+        })
+        fn_id = 1
+    }
+
+    if is_void {
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_YIELD, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: CBPIR_NONE, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        let b0_es = pool.push_extra(0)?; let _ = pool.push_extra(1)?
+        pool.blocks.push(CbpirBlock { insts_start: b0_es, insts_len: 2, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+        pool.funcs.push(CbpirFuncDecl {
+            name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_void,
+            params_start: pstart, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: CBPIR_FN_MAY_SUSPEND, pod_index: 0, effect_mask: 0,
+        })
+        pool.pods.push(CbpirPod {
+            fn_id: fn_id, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 2,
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+            entry_block: 0, reserved: 0,
+        })
+    } else {
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_YIELD, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 1, type_id: t_i64, op0: s_x, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        let b0_es = pool.push_extra(0)?; let _ = pool.push_extra(2)?
+        pool.blocks.push(CbpirBlock { insts_start: b0_es, insts_len: 2, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+        pool.funcs.push(CbpirFuncDecl {
+            name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_i64,
+            params_start: pstart, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: CBPIR_FN_MAY_SUSPEND, pod_index: 0, effect_mask: 0,
+        })
+        pool.pods.push(CbpirPod {
+            fn_id: fn_id, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 3,
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+            entry_block: 0, reserved: 0,
+        })
+    }
+
+    return pool.serialize(CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_NONE, false)
+}
+
+@test("PR-03: non-void $sl_init and sync wrapper trap allocation failures before frame writes or result load")
+fn test_r31_non_void_coro_alloc_failure_guards() -> Result[void, String] {
+    let pre = build_simple_coro_blob("compute_yield", false, false)?
+    defer pre.drop()
+    let split = pir_coro_split_blob(pre)?
+    defer split.drop()
+
+    let rep = cbpir_verify(split)?
+    rep.destroy()
+
+    assert_sl_init_alloc_guard(split, "compute_yield")?
+    assert_sync_wrapper_guards(split, "compute_yield", false)?
+
+    let ll = verify_with_llvm(split)?
+    assert_msg(contains(ll, "keel_rt_fatal_trap"), "LLVM IR must call keel_rt_fatal_trap on allocation failure")
+    assert_msg(contains(ll, "unreachable"), "LLVM IR must terminate failure blocks with unreachable")
+    return Ok(void)
+}
+
+@test("PR-03: void sync wrapper traps ctx/init failures without forged return slot or load")
+fn test_r31_void_sync_wrapper_alloc_failure_guards() -> Result[void, String] {
+    let pre = build_simple_coro_blob("void_yield", true, false)?
+    defer pre.drop()
+    let split = pir_coro_split_blob(pre)?
+    defer split.drop()
+
+    let rep = cbpir_verify(split)?
+    rep.destroy()
+
+    assert_sl_init_alloc_guard(split, "void_yield")?
+    assert_sync_wrapper_guards(split, "void_yield", true)?
+
+    let ll = verify_with_llvm(split)?
+    assert_msg(contains(ll, "keel_rt_fatal_trap"), "LLVM IR for void wrapper must call keel_rt_fatal_trap")
+    return Ok(void)
+}
+
+@test("PR-03: reuses predeclared String-typed keel_rt_fatal_trap extern cleanly under LLVM verify")
+fn test_r31_reuses_predeclared_string_fatal_trap() -> Result[void, String] {
+    let pre = build_simple_coro_blob("reuse_trap_coro", false, true)?
+    defer pre.drop()
+    let split = pir_coro_split_blob(pre)?
+    defer split.drop()
+
+    let rep = cbpir_verify(split)?
+    rep.destroy()
+
+    assert_sl_init_alloc_guard(split, "reuse_trap_coro")?
+    assert_sync_wrapper_guards(split, "reuse_trap_coro", false)?
+
+    let ll = verify_with_llvm(split)?
+    assert_msg(contains(ll, "keel_rt_fatal_trap"), "LLVM IR must lower predeclared keel_rt_fatal_trap cleanly")
+    return Ok(void)
+}
+
+@test("PR-03: parent-child, recursive, and dyn coroutines preserve suspend/resume ABI and null-child fast path")
+fn test_r31_parent_child_recursive_and_dyn_abi_preserved() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
+    let t_bool = pool.intern_type("bool", prim_ty(CBPIR_TY_BOOL))?
+    let t_dyn = pool.intern_type("dyn.Work", prim_ty(CBPIR_TY_DYN))?
+
+    let s_leaf = pool.intern_sym("leaf_rec")?
+    let s_parent = pool.intern_sym("parent_dyn")?
+    let s_n = pool.intern_sym("n")?
+    let s_d = pool.intern_sym("d")?
+    let s_trait = pool.intern_sym("Work")?
+
+    let p0_start = cf_u32(pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_n, type_id: t_i64, align: 8, flags: 0 })
+    let p1_start = cf_u32(pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_d, type_id: t_dyn, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_n, type_id: t_i64, align: 8, flags: 0 })
+
+    let c0 = pool.intern_const_scalar(0, CBPIR_CONST_INT, t_i64)?
+    let c1 = pool.intern_const_scalar(1, CBPIR_CONST_INT, t_i64)?
+
+    // Pod 0 (leaf_rec): recursive suspending coroutine
+    let rec_arg_es = pool.push_extra(5)?
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_i64, op0: s_n, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 1, type_id: t_i64, op0: c1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_LT, flags: 0, result_id: 2, type_id: t_bool, op0: 0, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_BRANCH, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 2, op1: 1, op2: CBPIR_NONE, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_YIELD, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUB, flags: 0, result_id: 5, type_id: t_i64, op0: 0, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CALL, flags: 0, result_id: 6, type_id: t_i64, op0: rec_arg_es, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_ADD, flags: 0, result_id: 7, type_id: t_i64, op0: 6, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 7, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 9, type_id: t_i64, op0: c0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 9, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+
+    let p0_b0 = pool.push_extra(3)?; let _ = pool.push_extra(4)?; let _ = pool.push_extra(8)?
+    let p0_b1 = pool.push_extra(10)?
+    pool.blocks.push(CbpirBlock { insts_start: p0_b0, insts_len: 3, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.blocks.push(CbpirBlock { insts_start: p0_b1, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+
+    // Pod 1 (parent_dyn): dyn call + child coroutine call leaf_rec(n)
+    let p1_is = cf_u32(pool.insts.len())
+    let p1_bs = cf_u32(pool.blocks.len())
+    let dyn_es = pool.push_extra(CBPIR_XTAG_SYM)?; let _ = pool.push_extra(s_trait)?
+    let _ = pool.push_extra(CBPIR_XTAG_CONST)?; let _ = pool.push_extra(c0)?
+    let _ = pool.push_extra(CBPIR_XTAG_TYPE)?; let _ = pool.push_extra(t_i64)?
+    let _ = pool.push_extra(CBPIR_XTAG_VALUE)?; let _ = pool.push_extra(0)?
+    let _ = pool.push_extra(CBPIR_XTAG_VALUE)?; let _ = pool.push_extra(1)?
+    let call_es = pool.push_extra(1)?
+
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_dyn, op0: s_d, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 1, type_id: t_i64, op0: s_n, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_DYN_CALL, flags: 0, result_id: 2, type_id: t_i64, op0: dyn_es, op1: 10, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CALL, flags: 0, result_id: 3, type_id: t_i64, op0: call_es, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 3, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+
+    let p1_b0 = pool.push_extra(2)?; let _ = pool.push_extra(4)?
+    pool.blocks.push(CbpirBlock { insts_start: p1_b0, insts_len: 2, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_leaf, link_sym: s_leaf, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: p0_start, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_MAY_SUSPEND, pod_index: 0, effect_mask: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_parent, link_sym: s_parent, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: p1_start, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 1, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 2, insts_start: 0, insts_len: 11,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 1, blocks_start: p1_bs, blocks_len: 1, insts_start: p1_is, insts_len: 5,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+
+    let pre = pool.serialize(CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_NONE, false)?
+    defer pre.drop()
+    let split = pir_coro_split_blob(pre)?
+    defer split.drop()
+
+    let rep = cbpir_verify(split)?
+    rep.destroy()
+
+    // Verify both $sl_init and sync wrappers guard allocations properly.
+    assert_sl_init_alloc_guard(split, "leaf_rec")?
+    assert_sl_init_alloc_guard(split, "parent_dyn")?
+    assert_sync_wrapper_guards(split, "leaf_rec", false)?
+    assert_sync_wrapper_guards(split, "parent_dyn", false)?
+
+    // Verify suspend/resume ABI signatures and null-child fast-path semantics remain intact.
+    let f_leaf_init = find_fn_by_name(split, "leaf_rec$sl_init")
+    let f_leaf_res = find_fn_by_name(split, "leaf_rec$sl_resume")
+    let f_leaf_des = find_fn_by_name(split, "leaf_rec$sl_destroy")
+    let f_par_init = find_fn_by_name(split, "parent_dyn$sl_init")
+    let f_par_res = find_fn_by_name(split, "parent_dyn$sl_resume")
+    let f_par_des = find_fn_by_name(split, "parent_dyn$sl_destroy")
+    assert_msg(f_leaf_init >= 0 && f_leaf_res >= 0 && f_leaf_des >= 0, "leaf_rec entries must exist")
+    assert_msg(f_par_init >= 0 && f_par_res >= 0 && f_par_des >= 0, "parent_dyn entries must exist")
+
+    let leaf_init_fd = cbpir_read_func(split, cf_u32(f_leaf_init))?
+    let par_init_fd = cbpir_read_func(split, cf_u32(f_par_init))?
+    let par_res_fd = cbpir_read_func(split, cf_u32(f_par_res))?
+    assert_msg((leaf_init_fd.flags & CBPIR_FN_SL_ENTRY) != 0, "leaf_rec$sl_init must keep CBPIR_FN_SL_ENTRY")
+    assert_msg((par_init_fd.flags & CBPIR_FN_SL_ENTRY) != 0, "parent_dyn$sl_init must keep CBPIR_FN_SL_ENTRY")
+    assert_msg((par_res_fd.flags & CBPIR_FN_SL_ENTRY) != 0, "parent_dyn$sl_resume must keep CBPIR_FN_SL_ENTRY")
+    assert_eq(cf_i64(leaf_init_fd.params_len), 3)
+    assert_eq(cf_i64(par_init_fd.params_len), 4)
+    assert_eq(cf_i64(par_res_fd.params_len), 2)
+
+    // parent_dyn$sl_resume must keep CBPIR_OP_SWITCH, call leaf_rec$sl_init, and NOT trap on null child.
+    let par_res_pod = cbpir_read_pod(split, par_res_fd.pod_index)?
+    let mut saw_switch = false
+    let mut saw_child_init = false
+    let mut saw_trap_in_resume = false
+    for ii in 0..cf_i64(par_res_pod.insts_len) {
+        let ins = cbpir_read_inst(split, par_res_pod.insts_start + cf_u32(ii))?
+        assert_msg(ins.opcode != CBPIR_OP_SUSPEND_YIELD, "no SUSPEND_YIELD may remain in $sl_resume")
+        if ins.opcode == CBPIR_OP_SWITCH { saw_switch = true }
+        if ins.opcode == CBPIR_OP_CALL {
+            let cname = fn_name_of(split, ins.op2)
+            if cname == "leaf_rec$sl_init" { saw_child_init = true }
+            if cname == "keel_rt_fatal_trap" { saw_trap_in_resume = true }
+        }
+    }
+    assert_msg(saw_switch, "parent_dyn$sl_resume must keep CBPIR_OP_SWITCH dispatcher")
+    assert_msg(saw_child_init, "parent_dyn$sl_resume must keep child $sl_init call ABI")
+    assert_msg(!saw_trap_in_resume, "parent_dyn$sl_resume must preserve null-child synchronous completion semantics")
+
+    let _ll = verify_with_llvm(split)?
+    return Ok(void)
+}

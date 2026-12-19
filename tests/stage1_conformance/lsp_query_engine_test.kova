@@ -1,0 +1,513 @@
+//! End-to-end conformance test suite for M21-A: LSP wired directly onto
+//! `kova_query` (`QueryDb`) + `kova_syntax` (`AstArena` / `AST_ERROR_*`) + `kova_hir` (`TypedHir`),
+//! with ZERO legacy KIR dependency.
+package lsp_query_engine_tests
+
+import stage1.driver_lsp.{
+    LspServer, LspDocument, LspPosition,
+    lsp_server_new, lsp_server_destroy, lsp_dispatch_default, lsp_dispatch_messages_default,
+    lsp_position, lsp_position_json, lsp_path_for, lsp_exited, lsp_exit_status,
+}
+import stage1.driver_lsp_query.{
+    LspQueryEngine, LspQueryDiag, LspQueryHover, LspQueryLocation,
+    LspQueryCompletionItem, LspQueryMetrics,
+    lsp_query_diagnostics, lsp_query_hover, lsp_query_definition, lsp_query_completions,
+}
+import stage1.storage.vec.{DomainVec}
+import std.json.{JsonBuilder, JsonCursor, json_get_raw, json_get_i64, json_get_string}
+import std.mem.{ByteSize, ArenaMgr}
+import std.text.{byte_len, byte_slice, contains, find_byte_offset}
+import std.fmt.{fmt_i64}
+import std.testing.{TestDomain}
+
+extern "C" fn keel_eprintln(s: String)
+extern "C" fn keel_monotonic_now_ns() -> i64
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn fmt_two_digit(n: i64) -> String {
+    if n < 10 { return "0" + fmt_i64(n) }
+    return fmt_i64(n)
+}
+
+fn make_lib_src(idx: i64, priv_val: i64, extra_param: bool) -> String {
+    let tag = fmt_two_digit(idx)
+    let pub_sig = if extra_param {
+        "pub fn compute_" + tag + "(x: i64, scale: i64) -> i64 {\n" +
+        "    return helper_" + tag + "(x) * scale\n" +
+        "}\n"
+    } else {
+        "pub fn compute_" + tag + "(x: i64) -> i64 {\n" +
+        "    return helper_" + tag + "(x)\n" +
+        "}\n"
+    }
+    return "package ws.lib_" + tag + "\n" +
+        "/// Library struct " + tag + ".\n" +
+        "pub struct Item_" + tag + " { pub val: i64 }\n" +
+        "fn helper_" + tag + "(v: i64) -> i64 {\n" +
+        "    let bias: i64 = " + fmt_i64(priv_val) + "\n" +
+        "    return v + bias\n" +
+        "}\n" +
+        pub_sig
+}
+
+fn make_root_src(lib_count: i64) -> String {
+    let mut s = "package ws.root\n"
+    let mut i: i64 = 0
+    while i < lib_count {
+        s = s + "import ws.lib_" + fmt_two_digit(i) + "\n"
+        i += 1
+    }
+    s = s + "pub fn app_main(seed: i64) -> i64 {\n"
+    s = s + "    let mut acc: i64 = 0\n"
+    i = 0
+    while i < lib_count {
+        s = s + "    acc = acc + compute_" + fmt_two_digit(i) + "(seed)\n"
+        i += 1
+    }
+    s = s + "    return acc\n"
+    s = s + "}\n"
+    return s
+}
+
+fn has_diag_code(diags: DomainVec[LspQueryDiag], code: String) -> bool {
+    let mut i: i64 = 0
+    while i < diags.len() {
+        if diags.index_get(i).code == code { return true }
+        i += 1
+    }
+    return false
+}
+
+fn has_completion(items: DomainVec[LspQueryCompletionItem], label: String) -> bool {
+    let mut i: i64 = 0
+    while i < items.len() {
+        if items.index_get(i).label == label { return true }
+        i += 1
+    }
+    return false
+}
+
+fn j_raw(json: String, path: String) -> String {
+    return (json_get_raw(json, path) catch { return "" }) ?? { "" }
+}
+
+fn j_str(json: String, path: String) -> String {
+    return (json_get_string(json, path) catch { return "" }) ?? { "" }
+}
+
+fn j_int(json: String, path: String) -> i64 {
+    return (json_get_i64(json, path) catch { return -999 }) ?? { -999 }
+}
+
+fn quote_json_str(s: String) -> String {
+    let mut builder = JsonBuilder.create()
+    builder.begin_array()
+    builder.elem_str(s)
+    builder.end_array()
+    let result = builder.finish()
+    builder.close()
+    return byte_slice(result, 1, byte_len(result) - 1)
+}
+
+fn lsp_req(mut server: LspServer, method: String, params: String) -> String {
+    return lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" +
+        method + "\",\"params\":" + params + "}")
+}
+
+fn lsp_notif(mut server: LspServer, method: String, params: String) -> String {
+    return lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"" +
+        method + "\",\"params\":" + params + "}")
+}
+
+// ── Test 1: Multi-Package Red-Green Early Cutoff (< 1-2ms incremental LSP!) ──
+
+@test("1. Multi-package workspace didOpen -> didChange private fn body triggers Red-Green early cutoff")
+fn test_multipkg_red_green_early_cutoff() {
+    let engine = LspQueryEngine.new()
+    defer engine.destroy()
+
+    let lib_count: i64 = 12
+    let mut i: i64 = 0
+    while i < lib_count {
+        let tag = fmt_two_digit(i)
+        let path = "/__lsp_ws__/lib_" + tag + ".kova"
+        let uri = "file://" + path
+        engine.did_open(path, uri, 1, make_lib_src(i, i * 10 + 1, false))
+        i += 1
+    }
+    let root_path = "/__lsp_ws__/root.kova"
+    engine.did_open(root_path, "file://" + root_path, 1, make_root_src(lib_count))
+
+    // Cold full check of all 13 packages
+    let cold = engine.check_workspace_incremental()
+    assert_eq(cold.syntax_errors, 0)
+    assert_eq(cold.semantic_errors, 0)
+    assert_eq(cold.ast_recomputes, 13)
+    assert_eq(cold.hir_recomputes, 13)
+
+    // Edit ONLY private fn body in `lib_11` -> triggers Red-Green early cutoff!
+    engine.reset_stats()
+    let lib11_path = "/__lsp_ws__/lib_11.kova"
+    let changed = engine.did_change(lib11_path, 2, make_lib_src(11, 99999, false))
+    assert(changed)
+
+    let t0 = unsafe { keel_monotonic_now_ns() }
+    let inc = engine.check_workspace_incremental()
+    let diags_root = lsp_query_diagnostics(engine, root_path)
+    let elapsed_ns = unsafe { keel_monotonic_now_ns() } - t0
+    defer diags_root.destroy()
+
+    assert_eq(diags_root.len(), 0)
+    assert_eq(inc.syntax_errors, 0)
+    assert_eq(inc.semantic_errors, 0)
+    // ONLY lib_11 was re-parsed & re-lowered! All 11 sibling libs + root were GREEN skipped!
+    assert_eq(inc.ast_recomputes, 1)
+    assert_eq(inc.hir_recomputes, 1)
+    assert_msg(inc.hir_green_hits >= 12, "expected >= 12 green HIR hits on unchanged pkgs + root")
+    assert_msg(inc.exports_green_cutoffs >= 1, "expected Red-Green exports early cutoff on lib_11")
+    assert_eq(inc.exports_red_changes, 0)
+
+    let elapsed_us = elapsed_ns / 1000
+    unsafe {
+        keel_eprintln("[M21-A BENCH] 13-pkg LSP Red-Green cutoff: inc_us=" + fmt_i64(elapsed_us) +
+            " ast_recomputes=" + fmt_i64(inc.ast_recomputes) +
+            " hir_recomputes=" + fmt_i64(inc.hir_recomputes) +
+            " hir_green_hits=" + fmt_i64(inc.hir_green_hits) +
+            " exports_green_cutoffs=" + fmt_i64(inc.exports_green_cutoffs))
+    }
+    // Sanity latency bound (generous upper bound for CI + mem-sanitizer overhead; typically < 1ms)
+    assert_msg(elapsed_us < 50000, "incremental LSP Red-Green check took too long: " + fmt_i64(elapsed_us) + " us")
+
+    // Now edit `pub fn compute_11` signature -> RED propagates to root (call site type/arity mismatch)!
+    let _ch2 = engine.did_change(lib11_path, 3, make_lib_src(11, 99999, true))
+    let inc_red = engine.check_workspace_incremental()
+    assert_eq(inc_red.ast_recomputes, 1)
+    assert_eq(inc_red.hir_recomputes, 2) // ONLY lib_11 + root recomputed; 11 siblings stay GREEN!
+    assert_msg(inc_red.exports_red_changes >= 1, "pub fn signature change must trigger RED export change")
+}
+
+// ── Test 2: Half-Typed / Broken File Error Recovery + Hover/Def/Completions ──
+
+@test("2. Half-typed / syntactically broken file emits AST_ERROR diagnostics AND resolves hover/def/completions")
+fn test_broken_file_error_recovery_ide_queries() {
+    let engine = LspQueryEngine.new()
+    defer engine.destroy()
+
+    let path = "/__lsp_broken__/partial.kova"
+    let src = "package demo.partial\n" +
+        "/// 2D point coordinate.\n" +
+        "pub struct Point {\n" +
+        "    pub x: i64,\n" +
+        "    pub y: i64,\n" +
+        "}\n" +
+        "/// Computes Manhattan norm.\n" +
+        "pub fn manhattan(p: Point) -> i64 {\n" +
+        "    return p.x + p.y\n" +
+        "}\n" +
+        "fn broken_decl( {\n" +
+        "    let = ???\n" +
+        "}\n" +
+        "pub fn caller(pt: Point) -> i64 {\n" +
+        "    let dist = manhattan(pt)\n" +
+        "    let partial = pt.\n" +
+        "    return dist\n" +
+        "}\n"
+
+    engine.did_open(path, "file://" + path, 1, src)
+
+    // 1. Accurate syntax diagnostics emitted via kova_syntax AST_ERROR_* recovery!
+    let diags = lsp_query_diagnostics(engine, path)
+    defer diags.destroy()
+    assert_msg(diags.len() >= 1, "expected syntax diagnostics on broken file")
+    assert_msg(has_diag_code(diags, "E0101"), "expected E0101 syntax diagnostic from kova_syntax")
+
+    // 2. Hover on valid `manhattan(pt)` call STILL works despite syntax errors in the same file!
+    let call_off = (find_byte_offset(src, "manhattan(pt)", 0) ?? { -1 }) + 2
+    assert_msg(call_off > 0, "find manhattan(pt)")
+    let hover = lsp_query_hover(engine, path, call_off)
+    assert_msg(hover.found, "hover must resolve valid call in syntactically broken file")
+    assert_msg(contains(hover.markdown, "fn manhattan(p: Point) -> i64"), "hover sig: " + hover.markdown)
+    assert_msg(contains(hover.markdown, "Computes Manhattan norm."), "hover doc: " + hover.markdown)
+
+    // 3. Goto-definition on `manhattan(pt)` jumps to `pub fn manhattan`!
+    let def_loc = lsp_query_definition(engine, path, call_off)
+    assert_msg(def_loc.found, "definition must resolve valid fn in broken file")
+    assert_eq(def_loc.file, path)
+    let expected_fn_off = find_byte_offset(src, "manhattan(p: Point)", 0) ?? { -1 }
+    assert_eq(def_loc.offset, expected_fn_off)
+
+    // 4. Goto-definition on `Point` in `pt: Point` jumps to `pub struct Point`!
+    let ty_off = (find_byte_offset(src, "pt: Point", 0) ?? { -1 }) + 5
+    let ty_def = lsp_query_definition(engine, path, ty_off)
+    assert_msg(ty_def.found, "definition must resolve struct type in broken file")
+    assert_eq(ty_def.offset, find_byte_offset(src, "Point {", 0) ?? { -1 })
+
+    // 5. Dot completion right after half-typed `pt.` suggests `Point`'s fields (`x`, `y`)!
+    let dot_off = (find_byte_offset(src, "let partial = pt.", 0) ?? { -1 }) + byte_len("let partial = pt.")
+    let dot_items = lsp_query_completions(engine, path, dot_off)
+    defer dot_items.destroy()
+    assert_msg(has_completion(dot_items, "x"), "dot completion after half-typed `pt.` must suggest `x`")
+    assert_msg(has_completion(dot_items, "y"), "dot completion after half-typed `pt.` must suggest `y`")
+    assert_msg(!has_completion(dot_items, "fn"), "dot completion must not suggest keywords")
+
+    // 6. Scope completion inside `caller` suggests in-scope locals (`pt`, `dist`) & top-level decls (`Point`, `manhattan`)!
+    let ret_off = find_byte_offset(src, "return dist", 0) ?? { -1 }
+    let scope_items = lsp_query_completions(engine, path, ret_off)
+    defer scope_items.destroy()
+    assert_msg(has_completion(scope_items, "pt"), "scope completion must suggest param `pt`")
+    assert_msg(has_completion(scope_items, "dist"), "scope completion must suggest local `dist`")
+    assert_msg(has_completion(scope_items, "manhattan"), "scope completion must suggest `manhattan`")
+    assert_msg(has_completion(scope_items, "Point"), "scope completion must suggest `Point`")
+}
+
+// ── Test 3: C1 Closures, C2 Effects, C3 Field[Root, Leaf], @unique Move Errors ─
+
+@test("3. Semantic diagnostics for C1 closures, C2 @no_suspend, C3 Field[Root, Leaf], and @unique moves")
+fn test_c1_c2_c3_unique_lsp_diagnostics() {
+    let engine = LspQueryEngine.new()
+    defer engine.destroy()
+
+    // 3a. C1 closures: `once fn` double-call (E0941), uncalled drop (E0942), `mut fn` reentrancy (E0943)
+    let c1_path = "/__lsp_sem__/c1.kova"
+    let c1_src = "package sem.c1\n" +
+        "@unique\n" +
+        "struct Handle { fd: i64 }\n" +
+        "fn consume(h: Handle) -> i64 { return h.fd }\n" +
+        "fn bad_once_double() -> i64 {\n" +
+        "    let h = Handle { fd: 7 }\n" +
+        "    let f: once fn() -> i64 = move || -> i64 { return consume(move h) }\n" +
+        "    let a = f()\n" +
+        "    let b = f()\n" +
+        "    return a + b\n" +
+        "}\n" +
+        "fn bad_once_drop(f: once fn() -> i64) -> i64 { return 0 }\n" +
+        "fn bad_mut_reent() -> i64 {\n" +
+        "    let mut acc: i64 = 0\n" +
+        "    let mut g = mut |x: i64| -> i64 { acc = acc + x; return acc }\n" +
+        "    return g(g(1))\n" +
+        "}\n"
+    engine.did_open(c1_path, "file://" + c1_path, 1, c1_src)
+    let c1_diags = lsp_query_diagnostics(engine, c1_path)
+    defer c1_diags.destroy()
+    assert_msg(has_diag_code(c1_diags, "E0941"), "expected C1 E0941 (once fn double-call)")
+    assert_msg(has_diag_code(c1_diags, "E0942"), "expected C1 E0942 (once fn uncalled drop)")
+    assert_msg(has_diag_code(c1_diags, "E0943"), "expected C1 E0943 (mut fn reentrancy)")
+
+    // 3b. C2 effects: `@no_suspend` transitive call-chain (E0971) & `@effects_of` escape (E0973)
+    let c2_path = "/__lsp_sem__/c2.kova"
+    let c2_src = "package sem.c2\n" +
+        "struct Holder { cb: fn(i64) -> i64 }\n" +
+        "fn leaf() { yield() }\n" +
+        "fn mid() { leaf() }\n" +
+        "@no_suspend\n" +
+        "fn top() { mid() }\n" +
+        "@effects_of(a)\n" +
+        "fn bad_store(a: fn(i64) -> i64) -> Holder { return Holder { cb: a } }\n"
+    engine.did_open(c2_path, "file://" + c2_path, 1, c2_src)
+    let c2_diags = lsp_query_diagnostics(engine, c2_path)
+    defer c2_diags.destroy()
+    assert_msg(has_diag_code(c2_diags, "E0971"), "expected C2 E0971 (@no_suspend violation)")
+    assert_msg(has_diag_code(c2_diags, "E0973"), "expected C2 E0973 (@effects_of stored callback)")
+
+    // 3c. C3 Field[Root, Leaf]: cross-package private field projection (E0961), @unique Field.get (E0963), @invariant Field.set (E0964)
+    let up_path = "/__lsp_sem__/upstream.kova"
+    let up_src = "package sem.upstream\n" +
+        "pub struct Vault { pub pub_id: i64, secret_key: i64 }\n"
+    engine.did_open(up_path, "file://" + up_path, 1, up_src)
+
+    let c3_path = "/__lsp_sem__/c3.kova"
+    let c3_src = "package sem.c3\n" +
+        "import sem.upstream\n" +
+        "@unique\n" +
+        "struct Key { raw: i64 }\n" +
+        "struct Bag { k: Key }\n" +
+        "@invariant(x > 0)\n" +
+        "struct Positive { x: i64 }\n" +
+        "fn bad_projections(v: Vault, b: Bag, mut p: Positive) -> i64 {\n" +
+        "    let priv_f = field(Vault.secret_key)\n" +
+        "    let key_f = field(Bag.k)\n" +
+        "    let _k = key_f.get(b)\n" +
+        "    let pos_f = field(Positive.x)\n" +
+        "    pos_f.set(mut p, -1)\n" +
+        "    return priv_f.get(v)\n" +
+        "}\n"
+    engine.did_open(c3_path, "file://" + c3_path, 1, c3_src)
+    let c3_diags = lsp_query_diagnostics(engine, c3_path)
+    defer c3_diags.destroy()
+    assert_msg(has_diag_code(c3_diags, "E0961"), "expected C3 E0961 (cross-pkg private field projection)")
+    assert_msg(has_diag_code(c3_diags, "E0963"), "expected C3 E0963 (@unique Field.get rejection)")
+    assert_msg(has_diag_code(c3_diags, "E0964"), "expected C3 E0964 (@invariant Field.set rejection)")
+
+    // 3d. `@unique` use-after-move error (E0208)
+    let uq_path = "/__lsp_sem__/unique_move.kova"
+    let uq_src = "package sem.unique_move\n" +
+        "@unique\n" +
+        "struct Token { id: i64 }\n" +
+        "fn drop_tok(t: Token) -> i64 { return t.id }\n" +
+        "fn bad_move() -> i64 {\n" +
+        "    let t = Token { id: 42 }\n" +
+        "    let a = drop_tok(move t)\n" +
+        "    let b = drop_tok(move t)\n" +
+        "    return a + b\n" +
+        "}\n"
+    engine.did_open(uq_path, "file://" + uq_path, 1, uq_src)
+    let uq_diags = lsp_query_diagnostics(engine, uq_path)
+    defer uq_diags.destroy()
+    assert_msg(has_diag_code(uq_diags, "E0208"), "expected E0208 (@unique use-after-move)")
+}
+
+// ── Test 4: Full JSON-RPC LspServer Protocol + Semantic Tokens + Zero-Leak ───
+
+@test("4. Full JSON-RPC LspServer roundtrip (didOpen/didChange/didSave/didClose, hover, def, semanticTokens, 0 leaks)")
+fn test_jsonrpc_lsp_server_and_zero_leaks() {
+    let baseline_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let baseline_handles = unsafe { keel_rt_audit_live_handles() }
+
+    let scratch = ArenaMgr.create(ByteSize.b(16777216))
+    with (mem: scratch) {
+        let mut server = lsp_server_new()
+        defer lsp_server_destroy(server)
+
+        let init = lsp_req(mut server, "initialize", "{}")
+        assert_msg(contains(init, "\"hoverProvider\":true"), init)
+
+        let helper_uri = "file:///__lsp_rpc__/helper.kova"
+        let main_uri = "file:///__lsp_rpc__/main.kova"
+        let helper_src = "package helper\n/// Doubles an integer.\npub fn twice(v: i64) -> i64 { return v * 2 }\n"
+        let main_src = "package demo\nimport helper\nstruct Box { value: i64 }\n" +
+            "fn main() -> i64 {\n    let b = Box { value: 7 }\n    return twice(b.value)\n}\n"
+
+        let open_h = lsp_notif(mut server, "textDocument/didOpen",
+            "{\"textDocument\":{\"uri\":" + quote_json_str(helper_uri) + ",\"version\":1,\"text\":" + quote_json_str(helper_src) + "}}")
+        assert_eq(j_raw(open_h, "params.diagnostics"), "[]")
+
+        let open_m = lsp_notif(mut server, "textDocument/didOpen",
+            "{\"textDocument\":{\"uri\":" + quote_json_str(main_uri) + ",\"version\":1,\"text\":" + quote_json_str(main_src) + "}}")
+        assert_eq(j_raw(open_m, "params.diagnostics"), "[]")
+
+        // Cross-file hover & definition through JSON-RPC
+        let call_off = (find_byte_offset(main_src, "twice(b.value)", 0) ?? { -1 }) + 1
+        let pos_params = "{\"textDocument\":{\"uri\":" + quote_json_str(main_uri) + "},\"position\":" +
+            lsp_position_json(lsp_position(main_src, call_off)) + "}"
+        let hover = lsp_req(mut server, "textDocument/hover", pos_params)
+        let md = j_str(hover, "result.contents.value")
+        assert_msg(contains(md, "fn twice(v: i64) -> i64") && contains(md, "Doubles an integer."), hover)
+
+        let def_reply = lsp_req(mut server, "textDocument/definition", pos_params)
+        assert_eq(j_str(def_reply, "result.uri"), helper_uri)
+        assert_eq(j_int(def_reply, "result.range.start.line"), 2)
+        assert_eq(j_int(def_reply, "result.range.start.character"), 7)
+
+        // Semantic tokens exact UTF-16 encoding check (matching test_lsp_semantic_tokens_positions.py!)
+        let tok_uri = "file:///__lsp_rpc__/tokens.kova"
+        let tok_src = "fn main() -> i64 {\r\n    // 中文😀\r\n    let text = \"中文😀\"\r\n    /* 中文😀\r\n       second line */\r\n    let copy = text\r\n    return 0\r\n}\r\n"
+        let _open_t = lsp_notif(mut server, "textDocument/didOpen",
+            "{\"textDocument\":{\"uri\":" + quote_json_str(tok_uri) + ",\"version\":1,\"text\":" + quote_json_str(tok_src) + "}}")
+        let tok_reply = lsp_req(mut server, "textDocument/semanticTokens/full",
+            "{\"textDocument\":{\"uri\":" + quote_json_str(tok_uri) + "}}")
+        assert_eq(j_raw(tok_reply, "result.data"),
+            "[0,0,2,10,0,0,3,4,5,1,0,7,2,14,0,1,4,7,13,0,1,4,3,10,0,0,4,4,8,1,0,5,1,14,0,0,2,6,11,0,1,4,7,13,0,2,4,3,10,0,0,4,4,8,1,0,5,1,14,0,0,2,4,8,0,1,4,6,10,0,0,7,1,12,0]")
+
+        // didSave notification
+        let saved = lsp_notif(mut server, "textDocument/didSave",
+            "{\"textDocument\":{\"uri\":" + quote_json_str(main_uri) + "}}")
+        assert_eq(j_raw(saved, "params.diagnostics"), "[]")
+
+        // didClose helper -> main gets E0151 via multi-message dispatch
+        let closed_msgs = lsp_dispatch_messages_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":" + quote_json_str(helper_uri) + "}}}")
+        defer closed_msgs.drop()
+        assert_msg(closed_msgs.len() >= 2, "didClose must publish clear + importer diagnostics")
+        let mut saw_e0151 = false
+        let mut mi: i64 = 0
+        while mi < closed_msgs.len() {
+            if contains(closed_msgs.index_get(mi), "\"E0151\"") { saw_e0151 = true }
+            mi += 1
+        }
+        assert_msg(saw_e0151, "closing helper.kova must surface E0151 in main.kova")
+
+        let _shut = lsp_req(mut server, "shutdown", "{}")
+        let _ex = lsp_notif(mut server, "exit", "{}")
+        assert(lsp_exited(server))
+        assert_eq(lsp_exit_status(server), 0)
+    }
+    scratch.destroy()
+
+    // Verify 0 leaked bytes and 0 leaked handles outside any arena!
+    let after_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let after_handles = unsafe { keel_rt_audit_live_handles() }
+    assert_eq(after_bytes, baseline_bytes)
+    assert_eq(after_handles, baseline_handles)
+}
+
+// ── Test 5: DocumentSymbol, References, Cross-File Rename, SignatureHelp, InlayHint, WorkspaceSymbol ─
+
+@test("5. Rich IDE features over QueryDb: documentSymbol, references, rename, signatureHelp, inlayHint, workspace/symbol")
+fn test_rich_ide_features_over_query_db() {
+    let scratch = ArenaMgr.create(ByteSize.b(16777216))
+    defer scratch.destroy()
+    with (mem: scratch) {
+        let mut server = lsp_server_new()
+        defer lsp_server_destroy(server)
+        let _init = lsp_req(mut server, "initialize", "{}")
+
+        let helper_uri = "file:///__lsp_rich__/math_util.kova"
+        let main_uri = "file:///__lsp_rich__/app.kova"
+        let helper_src = "package math_util\n/// Adds two integers.\npub fn add_pair(a: i64, b: i64) -> i64 { return a + b }\n"
+        let main_src = "package app\nimport math_util\nstruct Pair { left: i64, right: i64 }\n" +
+            "fn main() -> i64 {\n    let p = Pair { left: 3, right: 4 }\n    let total = add_pair(p.left, p.right)\n    return total\n}\n"
+
+        let _oh = lsp_notif(mut server, "textDocument/didOpen",
+            "{\"textDocument\":{\"uri\":" + quote_json_str(helper_uri) + ",\"version\":1,\"text\":" + quote_json_str(helper_src) + "}}")
+        let _om = lsp_notif(mut server, "textDocument/didOpen",
+            "{\"textDocument\":{\"uri\":" + quote_json_str(main_uri) + ",\"version\":1,\"text\":" + quote_json_str(main_src) + "}}")
+
+        // documentSymbol
+        let outline = lsp_req(mut server, "textDocument/documentSymbol",
+            "{\"textDocument\":{\"uri\":" + quote_json_str(main_uri) + "}}")
+        assert_eq(j_str(outline, "result.0.name"), "Pair")
+        assert_eq(j_str(outline, "result.0.children.0.name"), "left")
+        assert_eq(j_str(outline, "result.0.children.1.name"), "right")
+
+        // workspace/symbol
+        let ws_syms = lsp_req(mut server, "workspace/symbol", "{\"query\":\"add_pair\"}")
+        assert_msg(contains(ws_syms, "\"add_pair\""), ws_syms)
+        assert_msg(contains(ws_syms, helper_uri), ws_syms)
+
+        // signatureHelp on 2nd argument of `add_pair(p.left, p.right)`
+        let sig_off = (find_byte_offset(main_src, "p.right", 0) ?? { -1 }) + 1
+        let sig_reply = lsp_req(mut server, "textDocument/signatureHelp",
+            "{\"textDocument\":{\"uri\":" + quote_json_str(main_uri) + "},\"position\":" +
+            lsp_position_json(lsp_position(main_src, sig_off)) + "}")
+        assert_msg(contains(sig_reply, "fn add_pair(a: i64, b: i64) -> i64"), sig_reply)
+        assert_eq(j_int(sig_reply, "result.activeParameter"), 1)
+
+        // inlayHint on inferred local `let total = ...`
+        let hint_reply = lsp_req(mut server, "textDocument/inlayHint",
+            "{\"textDocument\":{\"uri\":" + quote_json_str(main_uri) +
+            "},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":10,\"character\":0}}}")
+        assert_msg(contains(hint_reply, "\": Pair\"") && contains(hint_reply, "\": i64\""), hint_reply)
+
+        // references + prepareRename + cross-file rename of `add_pair` -> `sum_pair`
+        let call_off = (find_byte_offset(main_src, "add_pair(p.left", 0) ?? { -1 }) + 2
+        let call_pos = lsp_position_json(lsp_position(main_src, call_off))
+        let refs_reply = lsp_req(mut server, "textDocument/references",
+            "{\"textDocument\":{\"uri\":" + quote_json_str(main_uri) + "},\"position\":" + call_pos +
+            ",\"context\":{\"includeDeclaration\":true}}")
+        assert_msg(contains(refs_reply, main_uri) && contains(refs_reply, helper_uri), refs_reply)
+
+        let prep_reply = lsp_req(mut server, "textDocument/prepareRename",
+            "{\"textDocument\":{\"uri\":" + quote_json_str(main_uri) + "},\"position\":" + call_pos + "}")
+        assert_eq(j_str(prep_reply, "result.placeholder"), "add_pair")
+
+        let ren_reply = lsp_req(mut server, "textDocument/rename",
+            "{\"textDocument\":{\"uri\":" + quote_json_str(main_uri) + "},\"position\":" + call_pos +
+            ",\"newName\":\"sum_pair\"}")
+        assert_msg(contains(ren_reply, main_uri) && contains(ren_reply, helper_uri), ren_reply)
+        assert_msg(contains(ren_reply, "\"newText\":\"sum_pair\""), ren_reply)
+
+        let _shut = lsp_req(mut server, "shutdown", "{}")
+        let _ex = lsp_notif(mut server, "exit", "{}")
+    }
+}

@@ -1,0 +1,88 @@
+import std.json.{JsonCursor, JsonDecodeErr}
+
+@pure
+@no_suspend
+extern "C" fn keel_rt_audit_alloc_total() -> u64
+
+fn check_bits(text: String, expected: u64) {
+    let cursor = JsonCursor.new(text)
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let result = cursor.read_f64()
+    let after = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(after, before)
+    match result {
+        Ok(value) => assert_eq(builtin.bitcast[u64](value), expected),
+        Err(_) => assert(false),
+    }
+    assert(cursor.expect_eof().is_ok())
+}
+
+@test
+fn cursor_f64_binary64_boundaries() {
+    check_bits("-0", 0x8000000000000000)
+    check_bits("-0.000E+22", 0x8000000000000000)
+    check_bits("  -12.345e+2 ", 0xc0934a0000000000)
+    check_bits("1e22", 0x4480f0cf064dd592)
+    check_bits("1E-22", 0x3b5e392010175ee6)
+    check_bits("1e23", 0x44b52d02c7e14af6)
+    check_bits("1e-23", 0x3b282db34012b251)
+    check_bits("0.000000000000000000000001e24", 0x3ff0000000000000)
+    check_bits("9007199254740992", 0x4340000000000000)
+    check_bits("9007199254740993", 0x4340000000000000)
+    check_bits("9007199254740995", 0x4340000000000002)
+    check_bits("1.00000000000000011102230246251565404236316680908203125", 0x3ff0000000000000)
+    check_bits("1.00000000000000011102230246251565404236316680908203126", 0x3ff0000000000001)
+    check_bits("5e-324", 0x0000000000000001)
+    check_bits("2e-324", 0x0000000000000000)
+    check_bits("2.2250738585072014e-308", 0x0010000000000000)
+    check_bits("1.7976931348623157e308", 0x7fefffffffffffff)
+    check_bits("-1e-999999999999999999999", 0x8000000000000000)
+    check_bits("0e999999999999999999999", 0x0000000000000000)
+}
+
+@test
+fn cursor_f64_dense_coordinates() {
+    let cursor = JsonCursor.new("[-140.0,46.0,-139.993679,46.009231,-139.987358,46.001629,5e-324,46.201234]")
+    let expected: [8]u64 = [
+        0xc061800000000000, 0x4047000000000000, 0xc0617fcc37e6f71a, 0x4047012e7b3d8e00,
+        0xc0617f986fcdee35, 0x40470035610adcd3, 0x0000000000000001, 0x404719c209246bf0,
+    ]
+    assert(cursor.expect_array_start().is_ok())
+    for i in 0..8 {
+        let more = cursor.next_array_elem() catch { assert(false); return }
+        assert(more)
+        let value = cursor.read_f64() catch { assert(false); return }
+        assert_eq(builtin.bitcast[u64](value), expected[i])
+    }
+    let more = cursor.next_array_elem() catch { assert(false); return }
+    assert(!more)
+    assert(cursor.expect_eof().is_ok())
+}
+
+fn reject(text: String, expected: JsonDecodeErr) {
+    let cursor = JsonCursor.new(text)
+    match cursor.read_f64() {
+        Err(error) => assert(error == expected),
+        Ok(_) => assert(false),
+    }
+    assert_eq(cursor.peek_byte(), builtin.to[i64](text[0]))
+}
+
+@test
+fn cursor_f64_rejects_invalid_tokens() {
+    reject("-", JsonDecodeErr.InvalidNumber)
+    reject("01", JsonDecodeErr.InvalidNumber)
+    reject("-00.5", JsonDecodeErr.InvalidNumber)
+    reject("1.", JsonDecodeErr.InvalidNumber)
+    reject("-.5", JsonDecodeErr.InvalidNumber)
+    reject("1.e2", JsonDecodeErr.InvalidNumber)
+    reject("1e", JsonDecodeErr.InvalidNumber)
+    reject("1E+", JsonDecodeErr.InvalidNumber)
+    reject("1e-2x", JsonDecodeErr.InvalidNumber)
+    reject("123456789012345678901e-", JsonDecodeErr.InvalidNumber)
+    reject("1.7976931348623159e308", JsonDecodeErr.InvalidNumber)
+    reject("1e999999999999999999999", JsonDecodeErr.InvalidNumber)
+    reject("+1", JsonDecodeErr.TypeMismatch)
+    reject("NaN", JsonDecodeErr.TypeMismatch)
+    reject("Infinity", JsonDecodeErr.TypeMismatch)
+}

@@ -1,0 +1,195 @@
+//! M26-3: Generalized `with (local: value)` non-`mem` context slots.
+//! Verifies custom `std.task.Local[T]` bindings across nested calls,
+//! early exits (`return`, `?`), stackless suspension points, child task
+//! inheritance, combined `with (local: ..., mem: arena)` clauses, and
+//! clean restoration with zero leaks under `--sanitize=mem`.
+
+import std.task.{Local, LocalValue, TaskMgr, request_id}
+import std.sync.{Channel, Completion}
+import std.time.{Deadline}
+import std.mem.{ArenaMgr, ByteSize}
+import std.fmt.{fmt_i64}
+import std.text.{split_once}
+
+struct TenantTag {
+    pub name: String,
+    pub tier: i64,
+}
+
+impl LocalValue for TenantTag {
+    fn encode_local(self) -> String {
+        return self.name + ":" + fmt_i64(self.tier)
+    }
+
+    fn decode_local(value: String) -> TenantTag {
+        let Some((head, tail)) = split_once(value, ":") else {
+            return TenantTag { name: value, tier: 0 }
+        }
+        let tier: i64 = if tail == "3" { 3 } else if tail == "2" { 2 } else { 1 }
+        return TenantTag { name: head, tier: tier }
+    }
+}
+
+struct CtxHolder {
+    pub tenant: Local[String],
+    pub depth: Local[i64],
+}
+
+fn read_nested(slot: Local[String]) -> String {
+    return slot.get_or("<unset>")
+}
+
+fn early_return_inside_with(slot: Local[String], bail: bool) -> String {
+    with (slot: "ephemeral") {
+        assert(read_nested(slot) == "ephemeral")
+        if bail {
+            return "bailed:" + read_nested(slot)
+        }
+    }
+    return "completed:" + read_nested(slot)
+}
+
+fn fallible_step(fail: bool) -> Result[i64, String] {
+    if fail { return Err("boom") }
+    return Ok(7)
+}
+
+fn qmark_exit_inside_with(slot: Local[i64], fail: bool) -> Result[i64, String] {
+    with (slot: 99) {
+        assert_eq(slot.get_or(0), 99)
+        let v = fallible_step(fail)?
+        return Ok(v + slot.get_or(0))
+    }
+}
+
+fn suspending_worker(slot: Local[String], num_slot: Local[i64], gate: Completion, ch: Channel[String]) {
+    with (slot: "worker-outer", num_slot: 10) {
+        assert(slot.get_or("") == "worker-outer")
+        assert_eq(num_slot.get_or(0), 10)
+        // Genuine stackless suspension point!
+        assert(gate.wait().is_ok())
+        // Binding survives stackless suspension point!
+        assert(slot.get_or("") == "worker-outer")
+        assert_eq(num_slot.get_or(0), 10)
+        with (slot: "worker-inner", num_slot: 20) {
+            assert(gate.wait().is_ok())
+            assert(slot.get_or("") == "worker-inner")
+            assert_eq(num_slot.get_or(0), 20)
+            assert(ch.send(slot.get_or("") + ":" + fmt_i64(num_slot.get_or(0))).is_ok())
+        }
+        // Restored after inner `with` across suspension points!
+        assert(slot.get_or("") == "worker-outer")
+        assert_eq(num_slot.get_or(0), 10)
+    }
+    assert(slot.get().is_none())
+    assert(num_slot.get().is_none())
+}
+
+fn main() {
+    let my_ctx = Local[String].new()
+    let my_num = Local[i64].new()
+    let my_flag = Local[bool].new()
+    let my_tenant = Local[TenantTag].new()
+
+    // 1. Basic binding, shadowing, expression return value, and clean restoration.
+    assert(my_ctx.get().is_none())
+    let yielded = with (my_ctx: "hello") {
+        assert(read_nested(my_ctx) == "hello")
+        let inner = with (my_ctx: "nested") {
+            assert(read_nested(my_ctx) == "nested")
+            read_nested(my_ctx)
+        }
+        assert(inner == "nested")
+        assert(read_nested(my_ctx) == "hello")
+        read_nested(my_ctx) + "-ok"
+    }
+    assert(yielded == "hello-ok")
+    assert(my_ctx.get().is_none())
+
+    // 2. Multiple simultaneous custom locals + custom `LocalValue` struct.
+    with (my_ctx: "alpha", my_num: 42, my_flag: true, my_tenant: TenantTag { name: "acme", tier: 3 }) {
+        assert(my_ctx.get_or("") == "alpha")
+        assert_eq(my_num.get_or(0), 42)
+        assert(my_flag.get_or(false))
+        let Some(t) = my_tenant.get() else {
+            assert_msg(false, "expected custom LocalValue struct")
+            return
+        }
+        assert(t.name == "acme")
+        assert_eq(t.tier, 3)
+    }
+    assert(my_ctx.get().is_none())
+    assert(my_num.get().is_none())
+    assert(my_flag.get().is_none())
+    assert(my_tenant.get().is_none())
+
+    // 3. Field-projection slot (`holder.tenant`) and call-expression slot (`request_id()`).
+    let holder = CtxHolder { tenant: my_ctx, depth: my_num }
+    with (holder.tenant: "field-slot", holder.depth: 5, request_id(): "req-m26") {
+        assert(my_ctx.get_or("") == "field-slot")
+        assert_eq(my_num.get_or(0), 5)
+        assert(request_id().get_or("") == "req-m26")
+    }
+    assert(my_ctx.get().is_none())
+    assert(my_num.get().is_none())
+    assert(request_id().get().is_none())
+
+    // 4. Early `return` and `?` error propagation cleanly pop the task-local binding.
+    assert(early_return_inside_with(my_ctx, true) == "bailed:ephemeral")
+    assert(my_ctx.get().is_none())
+    assert(early_return_inside_with(my_ctx, false) == "completed:<unset>")
+    assert(my_ctx.get().is_none())
+
+    let err_res = qmark_exit_inside_with(my_num, true)
+    assert(err_res.is_err())
+    assert(my_num.get().is_none())
+    let ok_res = qmark_exit_inside_with(my_num, false)
+    assert_eq(ok_res catch { -1 }, 106)
+    assert(my_num.get().is_none())
+
+    // 5. Combined `with (mem: arena, my_ctx: ...)` preserves both arena and custom local.
+    let arena = ArenaMgr.new(ByteSize.b(65536))
+    defer arena.destroy()
+    with (mem: arena, my_ctx: "arena-bound") {
+        assert(my_ctx.get_or("") == "arena-bound")
+    }
+    assert(my_ctx.get().is_none())
+
+    // 6. Stackless suspension points + spawned child task inheritance.
+    let mgr = TaskMgr.isolated(2, 8)
+    defer mgr.destroy()
+    let ch = Channel[String].new(4)
+    defer ch.destroy()
+
+    let inherited_ch = Channel[String].new(4)
+    defer inherited_ch.destroy()
+
+    let gate = Completion.new()
+    defer gate.destroy()
+
+    with (my_ctx: "parent-inherited") {
+        assert(mgr.spawn(move || {
+            assert(gate.wait().is_ok())
+            assert(inherited_ch.send(my_ctx.get_or("<missing>")).is_ok())
+        }).is_ok())
+    }
+    assert(my_ctx.get().is_none())
+
+    assert(mgr.spawn(move || {
+        suspending_worker(my_ctx, my_num, gate, ch)
+    }).is_ok())
+
+    // Unblock both suspended tasks cleanly.
+    gate.complete()
+
+    assert(mgr.join(Deadline.none()))
+
+    let inherited_msg = inherited_ch.recv() catch { "" }
+    assert(inherited_msg == "parent-inherited")
+    let worker_msg = ch.recv() catch { "" }
+    assert(worker_msg == "worker-inner:20")
+    assert(my_ctx.get().is_none())
+    assert(my_num.get().is_none())
+
+    println("m26_despec_with_custom_ctx_test: PASS")
+}

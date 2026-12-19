@@ -7,6 +7,7 @@
 #include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_keel_abi.h"
+#include "../../runtime/native/kova_pal_fs.h"
 #include "../../runtime/native/kova_pal_io.h"
 #include <errno.h>
 #include <inttypes.h>
@@ -15,7 +16,6 @@
 #include <stdlib.h>
 #include <string.h>
 #if defined(_WIN32)
-#include "../../runtime/native/kova_pal_fs.h"
 #include <winioctl.h>
 #include <wchar.h>
 #else
@@ -405,6 +405,96 @@ static void test_reactor_close_from_readiness_callback(void) {
     write_payload(pair.writer, reactor_payload);
     CHECK(signal_take(&close.done, 2 * SECOND_NS));
     CHECK(close_watched_fd(reactor, pair.writer));
+    keel_reactor_destroy(reactor);
+}
+static void async_fd_wait_cb(void* ctx, int32_t status) {
+    async_watch_cb(ctx, (keel_io_err_t)status);
+}
+static void test_reactor_wait_fd_async_admission_failure_and_immediate_ready(void) {
+    keel_reactor_t* reactor = keel_reactor_create();
+    CHECK(reactor);
+#if !defined(_WIN32)
+    {
+        io_pair_t pair = make_io_pair();
+        async_watch_t w1 = {.result = KEEL_IO_OTHER};
+        async_watch_t w2 = {.result = KEEL_IO_OTHER};
+        void* h1 = NULL;
+        void* h2 = (void*)(uintptr_t)1;
+        CHECK(keel_reactor_wait_fd_async(reactor, pair.reader, KEEL_REACTOR_READ, NULL, 0,
+                                         async_fd_wait_cb, &w1, &h1) == KEEL_IO_OK && h1 != NULL);
+        CHECK(close((int)pair.reader) == 0);
+        int32_t st2 = keel_reactor_wait_fd_async(reactor, pair.reader, KEEL_REACTOR_WRITE, NULL, 0,
+                                                 async_fd_wait_cb, &w2, &h2);
+        CHECK(st2 == KEEL_IO_CLOSED && h2 == NULL);
+        CHECK(watch_finished(&w1, KEEL_IO_CLOSED));
+        CHECK(atomic_load(&w2.calls) == 0 && !signal_take(&w2.done, MS(10)));
+        int32_t polled1 = KEEL_IO_OTHER;
+        CHECK(keel_reactor_wait_fd_poll(h1, &polled1) && polled1 == KEEL_IO_CLOSED);
+        keel_reactor_wait_fd_release(h1);
+        CHECK(close((int)pair.writer) == 0);
+    }
+    {
+        io_pair_t multi = make_io_pair();
+        async_watch_t m1 = {.result = KEEL_IO_OTHER};
+        async_watch_t m2 = {.result = KEEL_IO_OTHER};
+        async_watch_t m3 = {.result = KEEL_IO_OTHER};
+        async_watch_t m_fail = {.result = KEEL_IO_OTHER};
+        void* hm1 = NULL;
+        void* hm2 = NULL;
+        void* h_fail = (void*)(uintptr_t)1;
+        CHECK(keel_reactor_wait_fd_async(reactor, multi.reader, KEEL_REACTOR_READ, NULL, 0,
+                                         async_fd_wait_cb, &m1, &hm1) == KEEL_IO_OK && hm1 != NULL);
+        CHECK(keel_reactor_wait_fd_async(reactor, multi.reader, KEEL_REACTOR_READ, NULL, deadline_after(5),
+                                         async_fd_wait_cb, &m2, &hm2) == KEEL_IO_OK && hm2 != NULL);
+        CHECK(keel_reactor_watch_fd_async(reactor, multi.reader, KEEL_REACTOR_READ, deadline_after(3),
+                                          async_watch_cb, &m3) == KEEL_IO_OK);
+        CHECK(close((int)multi.reader) == 0);
+        int32_t st_fail = keel_reactor_wait_fd_async(reactor, multi.reader, KEEL_REACTOR_WRITE, NULL,
+                                                     deadline_after(4), async_fd_wait_cb, &m_fail, &h_fail);
+        CHECK(st_fail == KEEL_IO_CLOSED && h_fail == NULL);
+        CHECK(watch_finished(&m1, KEEL_IO_CLOSED));
+        CHECK(watch_finished(&m2, KEEL_IO_CLOSED));
+        CHECK(watch_finished(&m3, KEEL_IO_CLOSED));
+        CHECK(atomic_load(&m_fail.calls) == 0 && !signal_take(&m_fail.done, MS(10)));
+        int32_t polled_m1 = KEEL_IO_OTHER;
+        int32_t polled_m2 = KEEL_IO_OTHER;
+        CHECK(keel_reactor_wait_fd_poll(hm1, &polled_m1) && polled_m1 == KEEL_IO_CLOSED);
+        CHECK(keel_reactor_wait_fd_poll(hm2, &polled_m2) && polled_m2 == KEEL_IO_CLOSED);
+        keel_reactor_wait_fd_release(hm1);
+        keel_reactor_wait_fd_release(hm2);
+        CHECK(close((int)multi.writer) == 0);
+    }
+#endif
+    {
+        io_pair_t ready_pair = make_io_pair();
+        async_watch_t prime = {.result = KEEL_IO_OTHER};
+        void* h_prime = NULL;
+        CHECK(keel_reactor_wait_fd_async(reactor, ready_pair.reader, KEEL_REACTOR_READ, NULL,
+                                         deadline_after(5), async_fd_wait_cb, &prime, &h_prime) == KEEL_IO_OK &&
+              h_prime != NULL);
+        keel_reactor_wait_fd_release(h_prime);
+        write_payload(ready_pair.writer, reactor_payload);
+        CHECK(keel_reactor_sleep_ns(reactor, MS(5), NULL) == KEEL_IO_OK);
+        async_watch_t imm = {.result = KEEL_IO_OTHER};
+        void* h_imm = (void*)(uintptr_t)1;
+        int32_t st_imm = keel_reactor_wait_fd_async(reactor, ready_pair.reader, KEEL_REACTOR_READ, NULL,
+                                                    deadline_after(5), async_fd_wait_cb, &imm, &h_imm);
+#if !defined(_WIN32)
+        CHECK(st_imm == KEEL_IO_OK && h_imm == NULL);
+        CHECK(atomic_load(&imm.calls) == 0 && !signal_take(&imm.done, MS(10)));
+#else
+        CHECK(st_imm == KEEL_IO_OK);
+        if (h_imm == NULL) {
+            CHECK(atomic_load(&imm.calls) == 0 && !signal_take(&imm.done, MS(10)));
+        } else {
+            CHECK(watch_finished(&imm, KEEL_IO_OK));
+            keel_reactor_wait_fd_release(h_imm);
+        }
+#endif
+        read_payload(ready_pair.reader);
+        CHECK(close_watched_fd(reactor, ready_pair.reader));
+        CHECK(close_watched_fd(reactor, ready_pair.writer));
+    }
     keel_reactor_destroy(reactor);
 }
 typedef struct { test_signal_t* older_done; _Atomic bool saw_older; _Atomic int calls; keel_io_err_t result; } ordered_close_t;
@@ -914,6 +1004,165 @@ static void test_fs_os_scalars_and_scoped_strings(void) {
     keel_mem_pop(); keel_arena_destroy(arena); CHECK(!keel_chunk_validate(entries_ref)); const char* cwd = keel_os_cwd(); CHECK(cwd && *cwd && strlen(cwd) > 1); free((char*)cwd);
     CHECK(keel_os_pid() > 0 && keel_wall_now_ns() > INT64_C(1700000000000000000)); CHECK(keel_os_args_count() >= 0); keel_fs_os_destroy(fs); fs_fixture_destroy(&fixture);
 }
+
+#if defined(__linux__)
+typedef enum {
+    READ_DIR_HOOK_PASS = 0,
+    READ_DIR_HOOK_WRONG_DEVICE = 1,
+    READ_DIR_HOOK_STAT_FAIL = 2,
+    READ_DIR_HOOK_NON_DIR = 3,
+} read_dir_hook_mode_t;
+
+typedef struct {
+    bool active;
+    bool force_open_beneath_unsupported;
+    read_dir_hook_mode_t mode;
+    int64_t info_fd;
+    unsigned open_beneath_calls;
+    unsigned info_calls;
+    unsigned scan_calls;
+} read_dir_hook_state_t;
+
+static read_dir_hook_state_t read_dir_hook;
+
+int64_t __real_keel_pal_fs_open_beneath(int64_t root, const char *relative, uint32_t mode);
+keel_pal_fs_info __real_keel_pal_fs_info_at(int64_t fd, const char *name);
+uintptr_t __real_keel_pal_fs_scan_borrowed(int64_t file);
+int64_t __wrap_keel_pal_fs_open_beneath(int64_t root, const char *relative, uint32_t mode);
+keel_pal_fs_info __wrap_keel_pal_fs_info_at(int64_t fd, const char *name);
+uintptr_t __wrap_keel_pal_fs_scan_borrowed(int64_t file);
+
+int64_t __wrap_keel_pal_fs_open_beneath(int64_t root, const char *relative, uint32_t mode) {
+    if (read_dir_hook.active && read_dir_hook.force_open_beneath_unsupported) {
+        ++read_dir_hook.open_beneath_calls;
+        return -(int64_t)PAL_FS_UNSUPPORTED;
+    }
+    return __real_keel_pal_fs_open_beneath(root, relative, mode);
+}
+
+keel_pal_fs_info __wrap_keel_pal_fs_info_at(int64_t fd, const char *name) {
+    keel_pal_fs_info result = __real_keel_pal_fs_info_at(fd, name);
+    if (read_dir_hook.active && name == NULL) {
+        read_dir_hook.info_fd = fd;
+        ++read_dir_hook.info_calls;
+        if (read_dir_hook.mode == READ_DIR_HOOK_WRONG_DEVICE) {
+            result.device ^= UINT64_C(1);
+        } else if (read_dir_hook.mode == READ_DIR_HOOK_STAT_FAIL) {
+            result = (keel_pal_fs_info){0};
+            result.kind = -KEEL_IO_OTHER;
+        } else if (read_dir_hook.mode == READ_DIR_HOOK_NON_DIR) {
+            result.kind = 1;
+        }
+    }
+    return result;
+}
+
+uintptr_t __wrap_keel_pal_fs_scan_borrowed(int64_t file) {
+    if (read_dir_hook.active) {
+        ++read_dir_hook.scan_calls;
+    }
+    return __real_keel_pal_fs_scan_borrowed(file);
+}
+
+static void assert_fd_closed(int64_t fd) {
+    CHECK(fd >= 0);
+    errno = 0;
+    CHECK(fcntl((int)fd, F_GETFD) == -1 && errno == EBADF);
+}
+#endif
+
+static void test_fs_os_read_dir_validation(void) {
+    fs_fixture_t fixture;
+    fs_fixture_init(&fixture);
+    int64_t fs = keel_fs_os_open(fixture.root.text);
+    CHECK(fs > 0);
+    CHECK(keel_fs_os_mkdir_all(fs, "sub") == KEEL_IO_OK);
+    CHECK(keel_fs_os_write_atomic(fs, "sub/z.txt", "z") == KEEL_IO_OK);
+    CHECK(keel_fs_os_write_atomic(fs, "sub/a.txt", "a") == KEEL_IO_OK);
+    CHECK(keel_fs_os_write_atomic(fs, "regular.txt", "file") == KEEL_IO_OK);
+
+    keel_chunk_mgr_t* arena = keel_arena_create(KEEL_CHUNK_SIZE);
+    CHECK(arena);
+    keel_mem_push(arena);
+
+    /* Normal same-device directory enumeration preserves sorted output. */
+    CHECK(text_equals(keel_fs_os_read_dir(fs, "sub"), "a.txt\nz.txt\n"));
+
+    /* Non-directory path must be rejected with the empty-string contract. */
+    CHECK(text_equals(keel_fs_os_read_dir(fs, "regular.txt"), ""));
+
+    /* FS_READ capability check remains enforced. */
+    keel_attenuation_cap_t write_only = push_cap(KEEL_CAP_FS_WRITE);
+    CHECK(text_equals(keel_fs_os_read_dir(fs, "sub"), ""));
+    keel_cap_pop(write_only);
+
+#if defined(__linux__)
+    /* Simulated open_beneath fallback: same-device directory succeeds and closes fd. */
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .mode = READ_DIR_HOOK_PASS,
+        .info_fd = -1,
+    };
+    CHECK(text_equals(keel_fs_os_read_dir(fs, "sub"), "a.txt\nz.txt\n"));
+    CHECK(read_dir_hook.open_beneath_calls == 1 && read_dir_hook.info_calls == 1 &&
+          read_dir_hook.scan_calls == 1 && read_dir_hook.info_fd >= 0);
+    assert_fd_closed(read_dir_hook.info_fd);
+
+    /* Simulated open_beneath fallback: mismatched device is rejected before scan and closes fd. */
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .mode = READ_DIR_HOOK_WRONG_DEVICE,
+        .info_fd = -1,
+    };
+    CHECK(text_equals(keel_fs_os_read_dir(fs, "sub"), ""));
+    CHECK(read_dir_hook.open_beneath_calls == 1 && read_dir_hook.info_calls == 1 &&
+          read_dir_hook.scan_calls == 0 && read_dir_hook.info_fd >= 0);
+    assert_fd_closed(read_dir_hook.info_fd);
+
+    /* Simulated open_beneath fallback: stat failure is rejected before scan and closes fd. */
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .mode = READ_DIR_HOOK_STAT_FAIL,
+        .info_fd = -1,
+    };
+    CHECK(text_equals(keel_fs_os_read_dir(fs, "sub"), ""));
+    CHECK(read_dir_hook.open_beneath_calls == 1 && read_dir_hook.info_calls == 1 &&
+          read_dir_hook.scan_calls == 0 && read_dir_hook.info_fd >= 0);
+    assert_fd_closed(read_dir_hook.info_fd);
+
+    /* Simulated open_beneath fallback: non-directory kind is rejected before scan and closes fd. */
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .mode = READ_DIR_HOOK_NON_DIR,
+        .info_fd = -1,
+    };
+    CHECK(text_equals(keel_fs_os_read_dir(fs, "sub"), ""));
+    CHECK(read_dir_hook.open_beneath_calls == 1 && read_dir_hook.info_calls == 1 &&
+          read_dir_hook.scan_calls == 0 && read_dir_hook.info_fd >= 0);
+    assert_fd_closed(read_dir_hook.info_fd);
+
+    /* Simulated open_beneath fallback: real regular file is rejected before scan. */
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .mode = READ_DIR_HOOK_PASS,
+        .info_fd = -1,
+    };
+    CHECK(text_equals(keel_fs_os_read_dir(fs, "regular.txt"), ""));
+    CHECK(read_dir_hook.open_beneath_calls == 1 && read_dir_hook.scan_calls == 0);
+
+    read_dir_hook = (read_dir_hook_state_t){0};
+#endif
+
+    keel_mem_pop();
+    keel_arena_destroy(arena);
+    keel_fs_os_destroy(fs);
+    fs_fixture_destroy(&fixture);
+}
 static void test_osfs_callback_abi(void) {
     fs_fixture_t fixture;
     fs_fixture_init(&fixture);
@@ -1171,6 +1420,7 @@ int main(void) {
     test_socket_reactor(1); test_socket_reactor(4); test_udp_reactor();
     test_reactor_deadlines_and_cancel(); test_reactor_watch_rehash_stress(); test_reactor_async_watch(); test_reactor_close_wake_order();
     test_reactor_close_from_readiness_callback();
+    test_reactor_wait_fd_async_admission_failure_and_immediate_ready();
     keel_reactor_t* standalone = keel_reactor_create();
     keel_reactor_t* reactors[] = {standalone, keel_default_reactor()};
     for (size_t i = 0; i < ARRAY_COUNT(reactors); ++i) {
@@ -1182,7 +1432,7 @@ int main(void) {
     }
     keel_reactor_destroy(standalone);
     test_offload_saturation(); test_offload_shutdown(); test_offload_deadlines(); test_single_carrier_destroy(); test_legacy_offload();
-    test_host_cache_digest(); test_host_cache_publish(); test_fs_os_scalars_and_scoped_strings();
+    test_host_cache_digest(); test_host_cache_publish(); test_fs_os_scalars_and_scoped_strings(); test_fs_os_read_dir_validation();
     test_fs_attenuation(); test_osfs_callback_abi(); test_osfs_and_mounts(); test_host_resolve_leaf(); test_osfs_confinement();
 #if defined(_WIN32)
     test_osfs_windows_delete_type();

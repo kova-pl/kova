@@ -1,22 +1,22 @@
 package kova_stage1
 
-import std.sys.workspace.{ManifestDependency, BuildManifest, ManifestEntry, WorkspaceManifest, ModKovaManifest,
-    manifest_path_valid, manifest_dependency_destroy, manifest_new, build_manifest_destroy,
-    workspace_manifest_destroy, mod_kova_manifest_destroy, parse_mod_kova,
-    inherit_workspace_dependency, BuildOptionValue}
-import std.sys.workspace.governance.{workspace_relative_path, workspace_path_excluded, workspace_path_segments,
-    workspace_segment_matches, workspace_selects_package, workspace_host_build_allowed}
-import std.text.{split_vec}
+import std.sys.workspace.{ManifestEntry, manifest_path_valid, BuildOptionValue}
+import stage1.storage.manifest.{DomainDependency, DomainBuildManifest, DomainWorkspace, DomainDocument, domain_dependency_release, domain_manifest_new, domain_manifest_release, domain_workspace_release, domain_document_release, domain_parse_document, domain_inherit}
+import std.sys.workspace.governance.{workspace_relative_path, workspace_segment_matches, workspace_selects_package}
+import stage1.storage.manifest.{domain_path_excluded, domain_path_segments, domain_host_allowed}
+import stage1.storage.text.{domain_split}
 import runtime_abi
+import frontend_sources
 import host_platform
-import llvm_ir_lower.{LilBackendOptions, host_link_kir, host_native_musl_libdir, host_prelink_elf}
+import llvm_ir_lower.{LilBackendOptions, host_native_musl_libdir, host_prelink_elf}
 import opt.package_prelink_plan.{PrelinkConfig, PrelinkObject, PrelinkPackage, plan_package_prelink}
 import build_engine
 import build_fetch
 import build_script
 import host_cache_accel
-import std.collections.{Vec, HashSet}
-import std.bytes.{Bytes}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
+import stage1.storage.bytes.{DomainBytes}
 import std.mem.{malloc, free}
 import std.internal.rt.{keel_buf_free}
 
@@ -24,7 +24,7 @@ import host_project_build_manifest
 import host_project_build_deps
 
 fn hpb_new_link() -> HpbLink {
-    return HpbLink { objects: Vec[String].new(), libraries: Vec[String].new() }
+    return HpbLink { objects: DomainVec[String].new(), libraries: DomainVec[String].new() }
 }
 
 fn hpb_link_destroy(link: HpbLink) {
@@ -35,7 +35,7 @@ fn hpb_link_destroy(link: HpbLink) {
 }
 
 fn hpb_library(link: HpbLink, name: String) -> Result[void, String] {
-    let key = try fetch_native_library_key(name)
+    let key = fetch_native_library_key(name)?
     if build_text_starts(key, "framework:") {
         let library = build_text_slice(key, 10, key.len())
         let mut i = 1
@@ -53,7 +53,7 @@ fn hpb_library(link: HpbLink, name: String) -> Result[void, String] {
     return Ok(void)
 }
 
-fn hpb_append_link(buffer: i64, items: Vec[String]) -> Result[void, String] {
+fn hpb_append_link(buffer: i64, items: DomainVec[String]) -> Result[void, String] {
     let mut i = 0
     while i < items.len() {
         let arg = items.index_get(i)
@@ -73,13 +73,13 @@ fn hpb_link_text(link: HpbLink, user_libraries: String, archive: bool) -> Result
     }
     let buffer = build_buf_new()
     defer { unsafe { keel_buf_free(buffer) } }
-    try hpb_append_link(buffer, link.objects)
+    hpb_append_link(buffer, link.objects)?
     if !archive {
         if user_libraries != "" {
             build_buf_push_str(buffer, user_libraries)
             if !build_text_ends(user_libraries, "\n") { build_buf_push_byte(buffer, 10) }
         }
-        try hpb_append_link(buffer, link.libraries)
+        hpb_append_link(buffer, link.libraries)?
     }
     return Ok(unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) })
 }
@@ -126,7 +126,7 @@ fn hpb_cxx_libraries(tool: String, root: String, link: HpbLink) -> Result[void, 
         }
         return Ok(void)
     }
-    let args = Vec[String].new()
+    let args = DomainVec[String].new()
     defer args.drop()
     args.push(tool)
     let names = hpb_lines("stdc++\ngcc_s\n")
@@ -135,29 +135,29 @@ fn hpb_cxx_libraries(tool: String, root: String, link: HpbLink) -> Result[void, 
     while i < names.len() {
         let name = names.index_get(i)
         args.push("-print-file-name=lib" + name + ".so")
-        let path = hpb_trim_lines(try hpb_run(args, root, false))
+        let path = hpb_trim_lines(hpb_run(args, root, false)?)
         let _arg = args.pop()
         if build_text_starts(path, "/") { hpb_unique(link.libraries, path) }
-        else { try hpb_library(link, name) }
+        else { hpb_library(link, name)? }
         i += 1
     }
     return hpb_library(link, "m")
 }
 
-fn hpb_compile_c(source: String, flags: Vec[String], includes: Vec[String], root: String,
+fn hpb_compile_c(source: String, flags: DomainVec[String], includes: DomainVec[String], root: String,
     cache: String, scratch: String, link: HpbLink) -> Result[void, String] {
     let cxx = build_text_ends(source, ".cpp") || build_text_ends(source, ".cc") || build_text_ends(source, ".mm")
     let objc = build_text_ends(source, ".m") || build_text_ends(source, ".mm")
     let configured = hpb_env(if cxx { "CXX" } else { "CC" })
     let tool = if configured != "" { configured } else if cxx { "clang++" } else { "clang" }
-    if objc && hpb_os() == "macos" { try hpb_library(link, "objc") }
-    if cxx { try hpb_cxx_libraries(tool, root, link) }
+    if objc && hpb_os() == "macos" { hpb_library(link, "objc")? }
+    if cxx { hpb_cxx_libraries(tool, root, link)? }
 
-    let args = Vec[String].new()
+    let args = DomainVec[String].new()
     defer args.drop()
     args.push(tool)
     args.push("--version")
-    let version = try hpb_run(args, root, false)
+    let version = hpb_run(args, root, false)?
     let _version_flag = args.pop()
     if hpb_os() == "windows" {
         let crt = unsafe { keel_rt_host_win_crt() }
@@ -196,7 +196,7 @@ fn hpb_compile_c(source: String, flags: Vec[String], includes: Vec[String], root
     preprocess.push(source)
     preprocess.push("-o")
     preprocess.push(expanded)
-    let _preprocessed = try hpb_run(preprocess, root, false)
+    let _preprocessed = hpb_run(preprocess, root, false)?
     let fs = BuildCacheFs.open(scratch) catch { return Err("cannot open native staging directory") }
     defer fs.destroy()
     let contents = fs.read_bytes(expanded_name, HPB_ARTIFACT_LIMIT) catch { return Err("cannot read preprocessed native source") }
@@ -224,7 +224,7 @@ fn hpb_compile_c(source: String, flags: Vec[String], includes: Vec[String], root
         args.push(expanded)
         args.push("-o")
         args.push(temporary)
-        let _compiled = try hpb_run(args, root, false)
+        let _compiled = hpb_run(args, root, false)?
         let parent = BuildCacheFs.open(cache) catch { return Err("cannot open native object cache") }
         defer parent.destroy()
         let relative = host_path_join(host_path_basename(scratch), "native.o")
@@ -236,9 +236,9 @@ fn hpb_compile_c(source: String, flags: Vec[String], includes: Vec[String], root
     return Ok(void)
 }
 
-fn hpb_generated_files(root: String, dir: String, outputs: Vec[String], depth: i64) -> Result[void, String] {
+fn hpb_generated_files(root: String, dir: String, outputs: DomainVec[String], depth: i64) -> Result[void, String] {
     if depth > 128 { return Err("generated directory nesting limit") }
-    let names = try hpb_list(host_path_join(root, dir))
+    let names = hpb_list(host_path_join(root, dir))?
     defer names.drop()
     let mut i = 0
     while i < names.len() {
@@ -246,7 +246,7 @@ fn hpb_generated_files(root: String, dir: String, outputs: Vec[String], depth: i
         let file = host_path_join(root, relative)
         if hpb_is_link(file) { return Err("symbolic link in generated inputs: " + relative) }
         outputs.push(relative)
-        if hpb_is_dir(file) { try hpb_generated_files(root, relative, outputs, depth + 1) }
+        if hpb_is_dir(file) { hpb_generated_files(root, relative, outputs, depth + 1)? }
         else if !hpb_is_file(file) { return Err("invalid generated input " + relative) }
         i += 1
     }
@@ -255,9 +255,9 @@ fn hpb_generated_files(root: String, dir: String, outputs: Vec[String], depth: i
 
 fn hpb_cache_generated(root: String, cache: String) -> Result[String, String] {
     if !hpb_is_dir(root) { return Ok(root) }
-    let outputs = Vec[String].new()
+    let outputs = DomainVec[String].new()
     defer outputs.drop()
-    try hpb_generated_files(root, "", outputs, 0)
+    hpb_generated_files(root, "", outputs, 0)?
     let material = build_bytes()
     defer material.drop()
     build_frame(material, "kova.native.generated.v1")
@@ -268,7 +268,7 @@ fn hpb_cache_generated(root: String, cache: String) -> Result[String, String] {
         build_frame(material, relative)
         let mut digest = ""
         if !hpb_is_dir(file) {
-            let parent = try hpb_open_parent(file)
+            let parent = hpb_open_parent(file)?
             defer parent.destroy()
             let data = parent.read_bytes(host_path_basename(file), HPB_ARTIFACT_LIMIT) catch { return Err("cannot read " + file) }
             defer data.drop()
@@ -280,15 +280,15 @@ fn hpb_cache_generated(root: String, cache: String) -> Result[String, String] {
     let destination = "generated/" + build_blake3_bytes(material)
     let path = host_path_join(cache, destination)
     if hpb_is_dir(path) { return Ok(path) }
-    try hpb_mkdir(host_path_dirname(path))
-    let stage = try hpb_scratch(cache)
+    hpb_mkdir(host_path_dirname(path))?
+    let stage = hpb_scratch(cache)?
     defer hpb_remove_scratch(stage)
     i = 0
     while i < outputs.len() {
         let relative = outputs.index_get(i)
         let file = host_path_join(root, relative)
         let copy = host_path_join(stage, relative)
-        if hpb_is_dir(file) { try hpb_mkdir(copy) } else { try hpb_copy(file, copy) }
+        if hpb_is_dir(file) { hpb_mkdir(copy)? } else { hpb_copy(file, copy)? }
         i += 1
     }
     let fs = BuildCacheFs.open(cache) catch { return Err("cannot open native generated-input cache") }
@@ -302,13 +302,13 @@ fn hpb_cache_generated(root: String, cache: String) -> Result[String, String] {
 fn hpb_prepare(project: HpbProject, entry: HpbEntry, target: String, testing: bool, cache: String,
     link: HpbLink) -> Result[void, String] {
     if entry.step >= 0 && !project.scripts.is_empty() {
-        try hpb_prepare_script(project, project.scripts.index_get(0), entry.step, link)
-        if project.manifest.links_native != "" { try hpb_library(link, project.manifest.links_native) }
+        hpb_prepare_script(project, project.scripts.index_get(0), entry.step, link)?
+        if project.manifest.links_native != "" { hpb_library(link, project.manifest.links_native)? }
     } else if project.root != "" {
-        let loaded = Vec[ManifestEntry].new()
+        let loaded = DomainVec[ManifestEntry].new()
         defer loaded.drop()
         loaded.push(ManifestEntry { name: project.root, value: hpb_weak_path(entry.source) })
-        let _compiled = try hpb_prepare_package(project, loaded, target, cache, testing, false, link)
+        let _compiled = hpb_prepare_package(project, loaded, target, cache, testing, false, link)?
     }
     return hpb_native_dependencies(project, target, cache, link)
 }
@@ -318,7 +318,7 @@ fn hpb_finish(project: HpbProject, entry: HpbEntry, output: String) -> Result[vo
     let script = project.scripts.index_get(0)
     let target = script.graph.default_target
     if target < 0 || target == entry.step { return Ok(void) }
-    let plan = try build_dag_plan(script.dag, target)
+    let plan = build_dag_plan(script.dag, target)?
     defer build_plan_destroy(plan)
     let mut needed = false
     let mut i = 0
@@ -332,8 +332,8 @@ fn hpb_finish(project: HpbProject, entry: HpbEntry, output: String) -> Result[vo
         i += 1
     }
     if needed {
-        let copy = host_path_join(try hpb_script_generated(project, script), script.graph.steps.index_get(entry.step).output)
-        try hpb_copy(hpb_absolute(hpb_real("."), output), copy)
+        let copy = host_path_join(hpb_script_generated(project, script)?, script.graph.steps.index_get(entry.step).output)
+        hpb_copy(hpb_absolute(hpb_real("."), output), copy)?
     }
     return hpb_execute(project, script, target, entry.step)
 }
@@ -343,7 +343,8 @@ fn hpb_destroy(project: HpbProject) {
     while i < project.children.len() { host_close_project(project.children.index_get(i)); i += 1 }
     i = 0
     while i < project.scripts.len() { hpb_script_destroy(project.scripts.index_get(i)); i += 1 }
-    build_manifest_destroy(project.manifest)
+    hpb_remove_scratch(project.native_temp)
+    domain_manifest_release(project.manifest)
     dependency_sources_destroy(project.dependencies)
     let flags = project.flags
     let inputs = project.inputs
@@ -373,7 +374,7 @@ fn hpb_destroy(project: HpbProject) {
     active.drop()
 }
 
-fn hpb_x_dependency(manifest: BuildManifest) -> bool {
+fn hpb_x_dependency(manifest: DomainBuildManifest) -> bool {
     let mut group = 0
     while group < 3 {
         let deps = hpb_dependency_group(manifest, group)
@@ -389,24 +390,30 @@ fn hpb_x_dependency(manifest: BuildManifest) -> bool {
 
 fn hpb_package(root: String, file: String, workspace: Option[HpbWorkspace], definitions: String, libc_mode: String,
     compile: Option[fn(String, i64, String, i64) -> String]) -> Result[i64, String] {
-    let parsed = if file == "" { FetchManifest { manifest: manifest_new(), git_sources: Vec[FetchGitSource].new() } }
-        else { try hpb_manifest(root, file, workspace) }
+    let parsed = if file == "" { FetchManifest { manifest: domain_manifest_new(), git_sources: DomainVec[FetchGitSource].new() } }
+        else { hpb_manifest(root, file, workspace)? }
     defer parsed.git_sources.drop()
     let mut project = hpb_project_cache(hpb_new_project(root, parsed.manifest, compile), workspace)
     let mut success = false
     defer { if !success { hpb_destroy(project) } }
+    // Allocate before entering the per-input arena. Link arguments can outlive
+    // dependency discovery, and project teardown must still own the path.
+    if unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" {
+        project.native_temp = hpb_slashes(unsafe { keel_make_temp_dir("keel-native-") })
+        if project.native_temp == "" { return Err("cannot create temporary native build directory") }
+    }
     project.libc_mode = libc_mode
     project.x_dependency = hpb_x_dependency(parsed.manifest)
     hpb_flags(definitions, project.flags)
-    try hpb_load_dependencies(root, parsed, workspace, project.dependencies)
-    let mounted = HashSet[String].create()
-    let links = Vec[ManifestEntry].new()
+    hpb_load_dependencies(root, parsed, workspace, project.dependencies)?
+    let mounted = DomainSet[String].create()
+    let links = DomainVec[ManifestEntry].new()
     defer { mounted.drop(); links.drop() }
-    try fetch_claim_native_library(links, project.manifest.links_native, project.manifest.name)
+    fetch_claim_native_library(links, project.manifest.links_native, project.manifest.name)?
     let mut i = 0
     while i < project.dependencies.len() {
         let dep = project.dependencies.index_get(i)
-        try fetch_claim_native_library(links, dep.manifest.links_native, dep.package)
+        fetch_claim_native_library(links, dep.manifest.links_native, dep.package)?
         let alias = host_path_join(hpb_dependency_mount_dir(project, dep.importer), dep.alias)
         let binding = script_entry_index(project.dependency_aliases, alias)
         if binding < 0 {
@@ -415,12 +422,12 @@ fn hpb_package(root: String, file: String, workspace: Option[HpbWorkspace], defi
             return Err("conflicting dependency alias " + dep.alias + " in package " + dep.importer)
         }
         if !mounted.contains(dep.package) {
-            try hpb_mount_dependency(project, dep)
+            hpb_mount_dependency(project, dep)?
             mounted.insert(dep.package)
         }
         i += 1
     }
-    let handle = try hpb_store(project)
+    let handle = hpb_store(project)?
     success = true
     return Ok(handle)
 }
@@ -437,25 +444,25 @@ fn hpb_select_entry(handle: i64, input: String, command: String, target: String,
     let root = project.root
     let out = host_path_join(root, "kova-out")
     if command != "test" && eject {
-        try hpb_eject(project)
+        hpb_eject(project)?
         return Ok(void)
     }
-    if let Some(input) = try hpb_build_source(root) {
-        let script = try hpb_script_new(project, input, target)
+    if let Some(input) = hpb_build_source(root)? {
+        let script = hpb_script_new(project, input, target)?
         project.scripts.push(script)
         // Linking and install steps run inside the per-input PIR arena.
         // Allocate their shared scratch path in the project scope so it
         // remains valid through the last input and hpb_script_destroy.
         if !help && (command == "build" || command == "run" || command == "test") {
-            let _generated = try hpb_script_generated(project, script)
+            let _generated = hpb_script_generated(project, script)?
         }
         if command == "test" {
             let mut i = 0
             while i < script.graph.steps.len() {
                 let step = script.graph.steps.index_get(i)
                 if step.kind == "test" {
-                    project.inputs.push(HpbEntry { source: try hpb_source(project, script, step), step: i })
-                    try hpb_script_modules(project, script, step)
+                    project.inputs.push(HpbEntry { source: hpb_source(project, script, step)?, step: i })
+                    hpb_script_modules(project, script, step)?
                 }
                 i += 1
             }
@@ -465,19 +472,19 @@ fn hpb_select_entry(handle: i64, input: String, command: String, target: String,
                 return Ok(void)
             }
             let cache = hpb_package_cache_dir(project)
-            try hpb_write(host_path_join(cache, "build_cfg.kova"), build_options_emit_build_cfg(script.graph.options))
-            try hpb_write(host_path_join(cache, "graph.key"), hpb_graph_key(project, script) + "\n")
+            hpb_write(host_path_join(cache, "build_cfg.kova"), build_options_emit_build_cfg(script.graph.options))?
+            hpb_write(host_path_join(cache, "graph.key"), hpb_graph_key(project, script) + "\n")?
             let id = script.graph.entry_step
             if id >= 0 {
                 let step = script.graph.steps.index_get(id)
-                project.inputs.push(HpbEntry { source: try hpb_source(project, script, step), step: id })
-                try hpb_script_modules(project, script, step)
+                project.inputs.push(HpbEntry { source: hpb_source(project, script, step)?, step: id })
+                hpb_script_modules(project, script, step)?
                 if command == "build" && step.kind == "lib" && !build_text_starts(target, "wasm") {
                     project.library_output = if step.shared { 2 } else { 1 }
                     project.output = host_path_join(out, "lib/lib" + host_path_basename(step.output))
                 }
             } else if script.graph.default_target >= 0 {
-                if command == "build" { try hpb_execute(project, script, script.graph.default_target, -1) }
+                if command == "build" { hpb_execute(project, script, script.graph.default_target, -1)? }
                 return Ok(void)
             } else {
                 return Err("project has no entry source")
@@ -490,7 +497,7 @@ fn hpb_select_entry(handle: i64, input: String, command: String, target: String,
         let entry = hpb_default_entry(root)
         if entry != "" { project.inputs.push(HpbEntry { source: entry, step: -1 }) }
         if command == "test" {
-            let tests = try hpb_default_sources(root, "tests", "_test.kova")
+            let tests = hpb_default_sources(root, "tests", "_test.kova")?
             defer tests.drop()
             let mut i = 0
             while i < tests.len() {
@@ -514,7 +521,7 @@ fn hpb_select_entry(handle: i64, input: String, command: String, target: String,
     return Ok(void)
 }
 
-fn hpb_order_workspace(workspace: HpbWorkspace, roots: Vec[String], projects: Vec[i64]) -> Result[BuildPlan, String] {
+fn hpb_order_workspace(workspace: HpbWorkspace, roots: DomainVec[String], projects: DomainVec[i64]) -> Result[BuildPlan, String] {
     let dag = build_dag_new()
     defer build_dag_destroy(dag)
     let mut i = 0
@@ -525,14 +532,14 @@ fn hpb_order_workspace(workspace: HpbWorkspace, roots: Vec[String], projects: Ve
     let all = build_dag_add(dag, workspace.root)
     i = 0
     while i < roots.len() {
-        try build_dag_depend(dag, all, i)
+        build_dag_depend(dag, all, i)?
         let project = hpb_get(projects.index_get(i))
         let mut j = 0
         while j < project.dependencies.len() {
             let root = project.dependencies.index_get(j).root
             let mut k = 0
             while k < roots.len() {
-                if root == roots.index_get(k) && i != k { try build_dag_depend(dag, i, k); break }
+                if root == roots.index_get(k) && i != k { build_dag_depend(dag, i, k)?; break }
                 k += 1
             }
             j += 1
@@ -545,28 +552,28 @@ fn hpb_order_workspace(workspace: HpbWorkspace, roots: Vec[String], projects: Ve
 fn hpb_workspace_package_name(root: String) -> Result[String, String] {
     let file = hpb_manifest_file(root)
     if file == "mod.kova" {
-        let doc = try hpb_read_mod_kova(root)
-        defer mod_kova_manifest_destroy(doc)
+        let doc = hpb_read_mod_kova(root)?
+        defer domain_document_release(doc)
         if let Some(package) = doc.package { return Ok(package.name) }
     }
     return Ok("")
 }
 
-fn hpb_workspace_scope(workspace: HpbWorkspace, scope: HpbWorkspaceScope, roots: Vec[String]) -> Result[void, String] {
-    let members = Vec[String].new()
+fn hpb_workspace_scope(workspace: HpbWorkspace, scope: HpbWorkspaceScope, roots: DomainVec[String]) -> Result[void, String] {
+    let members = DomainVec[String].new()
     defer members.drop()
-    try hpb_members(workspace, members)
-    let root_name = try hpb_workspace_package_name(workspace.root)
+    hpb_members(workspace, members)?
+    let root_name = hpb_workspace_package_name(workspace.root)?
     if root_name != "" { hpb_unique(members, workspace.root) }
-    let selected = split_vec(scope.packages, "\n")
+    let selected = domain_split(scope.packages, "\n")
     defer selected.drop()
     // The compiler passes a newline-separated list of explicit package specs.
     if selected.last() == Some("") { let _empty = selected.pop() }
     let patterns = if scope.all { selected } else if selected.is_empty() { workspace.manifest.default_members } else { selected }
-    let names = Vec[String].new()
+    let names = DomainVec[String].new()
     defer names.drop()
     for i in 0..members.len() {
-        let name = try hpb_workspace_package_name(members.index_get(i))
+        let name = hpb_workspace_package_name(members.index_get(i))?
         if name != "" && hpb_contains(names, name) { return Err("duplicate workspace package name `" + name + "`") }
         names.push(name)
     }
@@ -600,12 +607,12 @@ fn hpb_workspace_scope(workspace: HpbWorkspace, scope: HpbWorkspaceScope, roots:
 fn hpb_open_workspace(workspace: HpbWorkspace, scope: HpbWorkspaceScope, command: String, target: String,
     eject: bool, help: bool, definitions: String,
     compile: Option[fn(String, i64, String, i64) -> String]) -> Result[i64, String] {
-    let roots = Vec[String].new()
+    let roots = DomainVec[String].new()
     defer roots.drop()
-    try hpb_workspace_scope(workspace, scope, roots)
+    hpb_workspace_scope(workspace, scope, roots)?
     if roots.is_empty() { return Err("workspace has no package members") }
     if command == "run" && roots.len() != 1 { return Err("run requires a single workspace package") }
-    let projects = Vec[i64].new()
+    let projects = DomainVec[i64].new()
     defer {
         let mut i = 0
         while i < projects.len() { host_close_project(projects.index_get(i)); i += 1 }
@@ -614,12 +621,12 @@ fn hpb_open_workspace(workspace: HpbWorkspace, scope: HpbWorkspaceScope, command
     let mut i = 0
     while i < roots.len() {
         let root = roots.index_get(i)
-        projects.push(try hpb_package(root, hpb_manifest_file(root), Some(workspace), definitions, scope.libc_mode, compile))
+        projects.push(hpb_package(root, hpb_manifest_file(root), Some(workspace), definitions, scope.libc_mode, compile)?)
         i += 1
     }
-    let order = try hpb_order_workspace(workspace, roots, projects)
+    let order = hpb_order_workspace(workspace, roots, projects)?
     defer build_plan_destroy(order)
-    let mut project = hpb_new_project(workspace.root, manifest_new(), compile)
+    let mut project = hpb_new_project(workspace.root, domain_manifest_new(), compile)
     project.cwd = workspace.root
     let mut success = false
     defer { if !success { hpb_destroy(project) } }
@@ -628,13 +635,13 @@ fn hpb_open_workspace(workspace: HpbWorkspace, scope: HpbWorkspaceScope, command
         let id = order.order.index_get(i)
         if id < projects.len() {
             let member = projects.index_get(id)
-            try hpb_select_entry(member, "", command, target, eject, help)
+            hpb_select_entry(member, "", command, target, eject, help)?
             project.children.push(member)
             projects.set(id, 0)
         }
         i += 1
     }
-    let handle = try hpb_store(project)
+    let handle = hpb_store(project)?
     success = true
     return Ok(handle)
 }
@@ -649,11 +656,11 @@ fn hpb_resolve(input: String, command: String, target: String, eject: bool, help
     if !stdin && !directory && !driver_source_file(input) {
         return Err(driver_unsupported_source(input))
     }
-    let location = try hpb_discover(if stdin { cwd } else if directory { path } else { host_path_dirname(path) })
+    let location = hpb_discover(if stdin { cwd } else if directory { path } else { host_path_dirname(path) })?
     if location.root == "" && directory { return Err("no mod.kova found") }
 
-    let workspace: Option[HpbWorkspace] = if location.root == "" { None } else { try hpb_find_workspace(location.root) }
-    defer { if let Some(w) = workspace { workspace_manifest_destroy(w.manifest) } }
+    let workspace: Option[HpbWorkspace] = if location.root == "" { None } else { hpb_find_workspace(location.root)? }
+    defer { if let Some(w) = workspace { domain_workspace_release(w.manifest) } }
     if scope.all || scope.packages != "" {
         let Some(w) = workspace else { return Err("workspace selection requires a workspace directory") }
         if !directory { return Err("workspace selection requires a workspace directory") }
@@ -661,9 +668,9 @@ fn hpb_resolve(input: String, command: String, target: String, eject: bool, help
     }
     let mut file = location.file
     if file != "" {
-        let doc = try hpb_read_mod_kova(location.root)
+        let doc = hpb_read_mod_kova(location.root)?
         if !doc.package.is_some() { file = "" }
-        mod_kova_manifest_destroy(doc)
+        domain_document_release(doc)
     }
     if let Some(w) = workspace {
         if location.root == w.root && directory && (file == "" || (path == w.root && !w.manifest.members.is_empty())) {
@@ -671,7 +678,7 @@ fn hpb_resolve(input: String, command: String, target: String, eject: bool, help
         }
         if file == "" { return Err("select a package inside the workspace") }
     }
-    let handle = try hpb_package(location.root, file, workspace, definitions, scope.libc_mode, compile)
+    let handle = hpb_package(location.root, file, workspace, definitions, scope.libc_mode, compile)?
     hpb_select_entry(handle, if directory { "" } else { path }, command, target, eject, help) catch error {
         host_close_project(handle)
         return Err(error)
@@ -696,9 +703,9 @@ pub fn host_resolve_project_with_compiler(input: String, command: String, target
 // file. Mount that project's dependencies without evaluating build steps.
 fn host_open_analysis_project(entry: String, root: String, target: String) -> Result[i64, String] {
     if root == "" { return host_resolve_project(entry, "check", target, 0, 0, 0, "") }
-    let workspace = try hpb_find_workspace(root)
-    defer { if let Some(w) = workspace { workspace_manifest_destroy(w.manifest) } }
-    let handle = try hpb_package(root, hpb_manifest_file(root), workspace, "", "", None)
+    let workspace = hpb_find_workspace(root)?
+    defer { if let Some(w) = workspace { domain_workspace_release(w.manifest) } }
+    let handle = hpb_package(root, hpb_manifest_file(root), workspace, "", "", None)?
     let project = hpb_get(handle)
     project.inputs.push(HpbEntry { source: entry, step: -1 })
     return Ok(handle)
@@ -820,19 +827,6 @@ pub fn host_std_root() -> String {
 
 const STD_SDK_ABI: String = "2"
 
-struct HpbStdSdk {
-    directory: String,
-    packages: String,
-}
-
-struct HpbStdSdkEntry {
-    owner: String,
-    metadata: String,
-    archive: String,
-    exports: String,
-    standalone: bool,
-}
-
 fn hpb_std_sdk_target(target: String, libc: String) -> String {
     if target != "" { return target }
     let arch = hpb_arch()
@@ -943,8 +937,8 @@ fn host_std_sdk_entry(sdk: HpbStdSdk, name: String, source: String) -> Option[Hp
         exports: exports, standalone: standalone })
 }
 
-fn host_std_sdk_archives(project: i64, directory: String) -> Vec[String] {
-    let archives = Vec[String].new()
+fn host_std_sdk_archives(project: i64, directory: String) -> DomainVec[String] {
+    let archives = DomainVec[String].new()
     let handle = hpb_active(project)
     if directory == "" || handle == 0 { return archives }
     for path in hpb_get(handle).loaded {
@@ -1075,12 +1069,6 @@ pub fn host_mounted_source(project: i64, path: String) -> String {
     return p.overlays.index_get(index).source
 }
 
-struct HpbBmetaRead {
-    text: String = "",
-    raw: Option[String] = None,
-    companion: Option[String] = None,
-}
-
 fn hpb_bmeta(path: String) -> HpbBmetaRead {
     if !build_text_ends(path, ".bmeta") { return HpbBmetaRead {} }
     let sibling = build_text_slice(path, 0, path.len() - 6) + ".comptime"
@@ -1125,8 +1113,8 @@ fn host_source_read(project: i64, path: String) -> (String, HpbBmetaRead) {
 
 // Return an owned snapshot for frontend fingerprinting. Apply the same
 // precedence as the source reader so the cache sees the active virtual text.
-pub fn host_project_overlays(project: i64) -> Vec[HostProjectOverlay] {
-    let result = Vec[HostProjectOverlay].new()
+pub fn host_project_overlays(project: i64) -> DomainVec[HostProjectOverlay] {
+    let result = DomainVec[HostProjectOverlay].new()
     let handle = hpb_active(project)
     if handle == 0 { return result }
     let p = hpb_get(handle)
@@ -1176,21 +1164,19 @@ pub fn host_record_loaded_source(project: i64, path: String) -> void {
     if handle != 0 { hpb_get(handle).loaded.push(hpb_source_key(path)) }
 }
 
-pub fn host_snapshot_loaded_sources_into(project: i64, out: Bytes) -> void {
+pub fn host_snapshot_loaded_sources_into(project: i64, out: DomainBytes) -> bool {
     let handle = hpb_active(project)
-    if handle == 0 { return }
+    if handle == 0 { return true }
     let p = hpb_get(handle)
     for path in p.loaded {
-        let mut ok = true
-        out.append_str(path) catch { ok = false }
-        if ok {
-            out.push_byte(0) catch {}
-        }
+        out.append_str(path) catch { return false }
+        out.push_byte(0) catch { return false }
     }
+    return true
 }
 
-pub fn host_loaded_sources(project: i64) -> Vec[String] {
-    let sources = Vec[String].new()
+pub fn host_loaded_sources(project: i64) -> DomainVec[String] {
+    let sources = DomainVec[String].new()
     let handle = hpb_active(project)
     if handle == 0 { return sources }
     let p = hpb_get(handle)
@@ -1240,15 +1226,15 @@ fn hpb_status(result: Result[void, String]) -> i64 {
 
 fn hpb_set_link(project: HpbProject, entry: HpbEntry, target: String, testing: bool,
     libraries: String, cache: String, archive: bool, shared: bool, prelink: bool,
-    std_archives: Vec[String]) -> Result[void, String] {
+    std_archives: DomainVec[String]) -> Result[void, String] {
     project.link_args.clear()
     let mut link = hpb_new_link()
     link.prelink = prelink && hpb_os() == "linux" && unsafe { keel_env_get("KOVA_COMPILER_DEV") } == "fast"
     link.musl_libdir = host_native_musl_libdir(shared, project.libc_mode)
     defer hpb_link_destroy(link)
-    try hpb_prepare(project, entry, target, testing, try hpb_cache(project, cache), link)
+    hpb_prepare(project, entry, target, testing, hpb_cache(project, cache)?, link)?
     for path in std_archives { hpb_unique(link.objects, path) }
-    project.link_args.push(try hpb_link_text(link, libraries, archive))
+    project.link_args.push(hpb_link_text(link, libraries, archive)?)
     return Ok(void)
 }
 

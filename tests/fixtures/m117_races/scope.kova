@@ -1,0 +1,95 @@
+// A local manager never dispatches on a worker thread. Rejections must
+// destroy captured tickets on the producer; cancellation drains on the owner.
+package tests.m117_races.scope
+
+import std.task.{TaskMgr, TaskScope, SpawnErr}
+import std.time.{Deadline}
+
+@no_suspend
+extern "C" fn kova_core_os_thread_id() -> u64
+
+@unique
+struct Ticket {
+    id: i64,
+    expected_thread: u64,
+}
+
+impl Drop for Ticket {
+    fn drop(move self) {
+        let here = unsafe { kova_core_os_thread_id() }
+        assert_eq(here, self.expected_thread)
+        println(f"drop {self.id}")
+    }
+}
+
+fn round(i: i64) {
+    let owner = unsafe { kova_core_os_thread_id() }
+    let manager = TaskMgr.local(1)
+    defer manager.destroy()
+    let tasks = TaskScope.new(manager, Deadline.none())
+    defer tasks.destroy()
+    let canceled = TaskScope.new(manager, Deadline.none())
+    defer canceled.destroy()
+    let producer = TaskMgr.isolated(1, 1)
+    defer producer.destroy()
+
+    let submitted = producer.spawn(move || {
+        let here = unsafe { kova_core_os_thread_id() }
+        assert(here != owner)
+        let queued = Ticket { id: i, expected_thread: owner }
+        let accepted = tasks.spawn(move || {
+            defer println("unexpected queued defer")
+            queued.drop()
+            assert(false)
+        })
+        assert(accepted.is_ok())
+        let extra = Ticket { id: i + 1, expected_thread: here }
+        let full = tasks.spawn(move || {
+            defer println("unexpected full defer")
+            extra.drop()
+            assert(false)
+        })
+        assert(match full { Err(SpawnErr.Overloaded) => true, _ => false })
+        println("full")
+
+        assert(!tasks.poll())
+        let closed = Ticket { id: i + 2, expected_thread: here }
+        let rejected = tasks.spawn(move || {
+            defer println("unexpected closed defer")
+            closed.drop()
+            assert(false)
+        })
+        assert(match rejected { Err(SpawnErr.ShuttingDown) => true, _ => false })
+        println("closed")
+    })
+    assert(submitted.is_ok())
+    assert(producer.join(Deadline.none()))
+    assert_eq(manager.active(), 1)
+    assert_eq(manager.completed(), 0)
+    tasks.cancel()
+    tasks.cancel()
+    assert(!tasks.poll())
+    println("canceled")
+    assert(manager.join(Deadline.none()))
+    assert(tasks.poll())
+    assert(tasks.join() == Err(SpawnErr.Canceled))
+    assert_eq(manager.completed(), 1)
+    assert_eq(manager.active(), 0)
+    println("drained")
+
+    canceled.cancel()
+    let late = Ticket { id: i + 3, expected_thread: owner }
+    let refused = canceled.spawn(move || {
+        defer println("unexpected canceled defer")
+        late.drop()
+        assert(false)
+    })
+    assert(match refused { Err(SpawnErr.Canceled) => true, _ => false })
+    assert(canceled.join() == Err(SpawnErr.Canceled))
+    assert_eq(manager.spawned(), 1)
+    println("refused")
+}
+
+fn main() {
+    for i in 0..16 { round(i * 4) }
+}

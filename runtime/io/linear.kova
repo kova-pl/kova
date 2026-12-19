@@ -4,7 +4,7 @@ package rt.sync.io_linear
 
 import rt.mem.allocation.{calloc, free}
 import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_mutex_lock, keel_os_mutex_unlock}
-import rt.io.watch.{at, put, Notify, IO_OK, IO_CANCELED, IO_WOULD_BLOCK, IO_OTHER,
+import rt.io.watch.{begin_io_wait, end_io_wait, at, put, Notify, IO_OK, IO_CANCELED, IO_WOULD_BLOCK, IO_OTHER,
     keel_os_thread_start, keel_os_thread_join, keel_cancel_is_canceled}
 import rt.io.buffer.{OWNED, IN_FLIGHT, ORPHAN, admitted_data, admitted_size, delete_buffer, move_buffer}
 import rt.io.backend.{
@@ -14,6 +14,8 @@ import rt.io.backend.{
     kova_pal_uring_pop, kova_pal_file_open, kova_pal_file_close, kova_pal_file_size,
     kova_pal_file_submit, kova_pal_file_cancel, kova_pal_file_transfer,
 }
+
+extern "C" fn kova_sched_consume_op()
 
 const CAPACITY: usize = 64
 const MAX_FILE_OFFSET: u64 = 9223372036854775807
@@ -453,6 +455,7 @@ fn submit_locked(loop_addr: usize, fd: i64, address: usize, buffer: usize, offse
 }
 
 pub fn submit(loop_addr: usize, fd: i64, buffer_slot: usize, offset: u64, write: bool) -> usize {
+    unsafe { kova_sched_consume_op() }
     if loop_addr == 0 || buffer_slot == 0 || offset > MAX_FILE_OFFSET { return 0 }
     unsafe {
         let source = at[usize](buffer_slot)
@@ -497,6 +500,7 @@ pub fn cancel_inflight(address: usize) {
 }
 
 pub fn await_inflight(address: usize, result: usize, buffer: usize) -> i32 {
+    unsafe { kova_sched_consume_op() }
     if address == 0 || result == 0 || buffer == 0 { return IO_OTHER }
     unsafe {
         let own = address + IO_CLEANUP
@@ -504,7 +508,9 @@ pub fn await_inflight(address: usize, result: usize, buffer: usize) -> i32 {
         while node != 0 && node != own { node = (*at[CleanupNode](node)).prev }
         if node == 0 || (*at[CleanupNode](node)).armed == 0 { return IO_PERMISSION_DENIED }
         put[usize](buffer, 0)
+        let observed = begin_io_wait(address)
         let status = keel_completion_wait(address + IO_COMPLETION, keel_task_io_cancel(), 0)
+        end_io_wait(observed)
         if status != COMPLETION_OK {
             cancel_inflight(address)
             if status == COMPLETION_CANCELED { return IO_CANCELED }

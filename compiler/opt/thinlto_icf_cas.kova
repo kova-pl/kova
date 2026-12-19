@@ -1,8 +1,10 @@
 package stage1.opt.thinlto_icf_cas
 
-import std.bytes.{Bytes}
-import std.collections.{HashMap, Vec}
-import std.crypto.{sha256_hex_bytes_buf}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import std.encoding.{ByteString}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import std.crypto.{sha256_hex_bytes}
 import std.fmt.{fmt_i64}
 import std.text.scan.{byte_at, byte_len}
 
@@ -38,17 +40,17 @@ fn thinlto_export_less(left: SemanticOptExport, right: SemanticOptExport) -> boo
     return byte_len(left.symbol) < byte_len(right.symbol)
 }
 
-fn append_field(data: Bytes, value: String) -> Result[void, String] {
+fn append_field(data: DomainBytes, value: String) -> Result[void, String] {
     data.append_str(fmt_i64(byte_len(value)) + ":") catch { return Err("cannot build optimization key") }
     data.append_str(value) catch { return Err("cannot build optimization key") }
     return Ok(void)
 }
 
-pub fn semantic_opt_summary(exports: Vec[SemanticOptExport]) -> Result[SemanticOptSummary, String] {
+pub fn semantic_opt_summary(exports: DomainVec[SemanticOptExport]) -> Result[SemanticOptSummary, String] {
     let ordered = exports.clone()
     defer ordered.drop()
     ordered.sort_by(thinlto_export_less)
-    let data = Bytes.from_str("kova.thinlto.summary.v1") catch { return Err("cannot build optimization summary") }
+    let data = DomainBytes.from_str("kova.thinlto.summary.v1") catch { return Err("cannot build optimization summary") }
     defer data.drop()
     let mut previous = ""
     for item in ordered {
@@ -58,14 +60,14 @@ pub fn semantic_opt_summary(exports: Vec[SemanticOptExport]) -> Result[SemanticO
         if item.inline_eligible && item.inline_ir_digest == "" {
             return Err("inline-eligible export needs an inline IR digest")
         }
-        try append_field(data, item.symbol)
-        try append_field(data, item.caller_contract)
-        try append_field(data, fmt_i64(item.effects))
-        try append_field(data, if item.inline_eligible { "inline" } else { "opaque" })
-        if item.inline_eligible { try append_field(data, item.inline_ir_digest) }
+        append_field(data, item.symbol)?
+        append_field(data, item.caller_contract)?
+        append_field(data, fmt_i64(item.effects))?
+        append_field(data, if item.inline_eligible { "inline" } else { "opaque" })?
+        if item.inline_eligible { append_field(data, item.inline_ir_digest)? }
         previous = item.symbol
     }
-    return Ok(SemanticOptSummary { digest: sha256_hex_bytes_buf(data) })
+    return Ok(SemanticOptSummary { digest: sha256_hex_bytes(domain_byte_string(data)) })
 }
 
 // This decides propagation to importers. The edited producer still rebuilds.
@@ -74,7 +76,7 @@ pub fn thinlto_can_skip_importer(previous: SemanticOptSummary, current: Semantic
 }
 
 pub struct PostOptFunction {
-    pub code: Bytes,
+    pub code: DomainBytes,
     // Target ABI, entry alignment, unwind semantics and linker visibility.
     pub link_context: String,
     // Canonical relocation table including targets and addends. Some("") means
@@ -86,22 +88,22 @@ pub struct PostOptFunction {
 pub fn post_opt_icf_key(body: PostOptFunction) -> Result[Option[String], String] {
     if body.address_significant || body.link_context == "" || body.code.is_empty() { return Ok(None) }
     if let Some(relocations) = body.relocations {
-        let data = Bytes.from_str("kova.post-opt.icf.v1") catch { return Err("cannot build ICF key") }
+        let data = DomainBytes.from_str("kova.post-opt.icf.v1") catch { return Err("cannot build ICF key") }
         defer data.drop()
-        try append_field(data, body.link_context)
-        try append_field(data, relocations)
+        append_field(data, body.link_context)?
+        append_field(data, relocations)?
         data.append_bytes(body.code) catch { return Err("cannot build ICF key") }
-        return Ok(Some(sha256_hex_bytes_buf(data)))
+        return Ok(Some(sha256_hex_bytes(domain_byte_string(data))))
     }
     return Ok(None)
 }
 
 // Each slot maps to the first equivalent body in input order. Unfoldable
 // bodies are their own representatives. The caller owns the returned vector.
-pub fn plan_post_opt_icf(bodies: Vec[PostOptFunction]) -> Result[Vec[i64], String] {
-    let first = HashMap[String, i64].new()
+pub fn plan_post_opt_icf(bodies: DomainVec[PostOptFunction]) -> Result[DomainVec[i64], String] {
+    let first = DomainMap[String, i64].new()
     defer first.drop()
-    let representatives = Vec[i64].new()
+    let representatives = DomainVec[i64].new()
     let mut i = 0
     while i < bodies.len() {
         let key = post_opt_icf_key(bodies.index_get(i)) catch error {
@@ -170,7 +172,7 @@ struct CasIdentity {
 }
 
 fn regular_identity(path: String) -> Option[CasIdentity] {
-    let mut storage = Bytes.try_with_capacity(sizeof[CasIdentity]()) catch { return None }
+    let mut storage = DomainBytes.try_with_capacity(sizeof[CasIdentity]()) catch { return None }
     defer storage.drop()
     let pointer = storage.as_mut_ptr()
     if unsafe { keel_rt_host_file_identity(path, -1, 0, pointer) } != 0 { return None }

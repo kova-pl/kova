@@ -1,0 +1,40 @@
+package tests.std_units.core
+
+import std.mem.scope_arena.{ArenaErr, ScopeArena}
+
+@test("POD alignment, exact fit and generation checks survive address reuse")
+fn scope_pod_boundary() {
+    let mut a = ScopeArena.named(16, "a") catch { assert(false); return }
+    let mut b = ScopeArena.named(16, "b") catch { assert(false); return }
+    let _ = a.alloc_pod[u8](1) catch { assert(false); return }
+    let old = a.alloc_pod[i64](42) catch { assert(false); return }
+    assert(a.bytes_used() == 16)
+    assert(match a.alloc_pod[u8](0) { Err(ArenaErr.BudgetExceeded) => true, _ => false })
+    assert(a.alloc_count() == 2)
+    assert(match b.get[i64](old) { Err(ArenaErr.StaleHandle) => true, _ => false })
+    a.reset()
+    let _ = a.alloc_pod[u8](2) catch { assert(false); return }
+    let fresh = a.alloc_pod[i64](99) catch { assert(false); return }
+    assert(match a.set[i64](old, 0) { Err(ArenaErr.StaleHandle) => true, _ => false })
+    assert((a.get[i64](fresh) catch { 0 }) == 99)
+}
+
+@test("ScopeSlice batch reads check ownership and bounds before copying")
+fn scope_slice_batch() {
+    let mut a = ScopeArena.named(64, "source") catch { assert(false); return }
+    let b = ScopeArena.named(64, "other") catch { assert(false); return }
+    let src: [3]i64 = [10, 20, 30]
+    let s = a.alloc_slice_copy[i64](src[..]) catch { assert(false); return }
+    let dst: []mut i64 = [0, 0]
+    assert(a.copy_to[i64](s, 1, dst).is_ok())
+    assert(dst[0] == 20 && dst[1] == 30)
+    assert(match a.get_at[i64](s, -1) { Err(ArenaErr.OutOfBounds) => true, _ => false })
+    assert(a.copy_to[i64](s, 3, dst[0..0]).is_ok())
+    assert(match a.copy_to[i64](s, -1, dst) { Err(ArenaErr.OutOfBounds) => true, _ => false })
+    assert(match a.copy_to[i64](s, 9223372036854775807, dst) { Err(ArenaErr.OutOfBounds) => true, _ => false })
+    assert(match a.copy_to[i64](s, 2, dst) { Err(ArenaErr.OutOfBounds) => true, _ => false })
+    assert(match b.copy_to[i64](s, 0, dst) { Err(ArenaErr.StaleHandle) => true, _ => false })
+    a.reset()
+    assert(match a.copy_to[i64](s, -1, dst) { Err(ArenaErr.StaleHandle) => true, _ => false })
+    assert(dst[0] == 20 && dst[1] == 30)
+}

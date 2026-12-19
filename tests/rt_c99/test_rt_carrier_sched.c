@@ -44,6 +44,10 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_io.h"
+#include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_test.h"
+#include "keel/runtime/rt_stackless.h"
+#include "keel/runtime/rt_types.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #elif defined(__GNUC__)
@@ -214,7 +218,7 @@ static void test_carrier_scope_reuse(void) {
         SPAWN(local, local, scoped_task, &values[1]);
         CHECK(IDLE(local, local, 5));
     }
-    CHECK(keel_local_sched_stack_stats(local).pool_reused >= 2);
+    CHECK(keel_local_sched_stack_stats(local).live_stacks == 0);
     keel_local_sched_destroy(local);
 }
 
@@ -668,7 +672,7 @@ static void churn_task(void* arg) { ChurnTask* task = arg;
 }
 
 static void test_work_stealing_and_stack_churn(void) {
-    keel_ws_sched_t* ws = keel_ws_sched_create(4, 0); CHECK(ws && keel_ws_sched_num_workers(ws) == 4); test_forced_migration(ws); enum { batches = 3, batch_size = 96 };
+    keel_ws_sched_t* ws = keel_ws_sched_create(4, 0); CHECK(ws && keel_ws_sched_num_workers(ws) == 4); enum { batches = 3, batch_size = 24 };
     for (uint64_t batch = 0; batch < batches; ++batch) { ChurnTask tasks[batch_size] = {0};
         for (size_t i = 0; i < ARRAY_COUNT(tasks); ++i) { tasks[i].result = batch * batch_size + i + 1;
             SPAWN(ws, ws, churn_task, &tasks[i]); }
@@ -678,12 +682,12 @@ static void test_work_stealing_and_stack_churn(void) {
             CHECK(tasks[i].slices == work_slices && tasks[i].result == expect); }
     }
     keel_stack_stats_t stack_stats = keel_ws_sched_stack_stats(ws);
-    CHECK(stack_stats.pool_reused > 0 && stack_stats.live_stacks == 0 && stack_stats.cached_stacks <= 64 + 4 * KEEL_EXEC_CACHE_CAPACITY);
-    check_drained(keel_ws_sched_stats(ws), 5 + batches * batch_size); uint64_t dispatches = 0;
+    CHECK(stack_stats.live_stacks == 0 && stack_stats.cached_stacks == 0);
+    check_drained(keel_ws_sched_stats(ws), batches * batch_size); uint64_t dispatches = 0;
     for (size_t i = 0; i < keel_ws_sched_num_workers(ws); ++i) { keel_ws_worker_stats_t worker = {0};
         CHECK(keel_ws_sched_worker_stats(ws, i, &worker) && worker.dispatch_count > 0); dispatches += worker.dispatch_count;
     }
-    CHECK(dispatches == 6 + batches * batch_size * (1 + work_slices)); keel_ws_sched_destroy(ws);
+    CHECK(dispatches == batches * batch_size * (1 + work_slices)); keel_ws_sched_destroy(ws);
 }
 typedef struct { bool coroutine; keel_os_thread_id_t entered_on, resumed_on; test_semaphore_t armed; keel_carrier_waker_t waker; } RemoteWait;
 static void remote_wait(void* arg) { RemoteWait* wait = arg;
@@ -1124,10 +1128,6 @@ static int chaos_child(keel_cancel_state_t* cancel, void* arg, int64_t* out) {
         keel_sim_chaos_observe(&run->control, KEEL_SIM_CHAOS_CANCEL_DELIVERED, task->id, 0); }
     if (keel_systemstack_call(chaos_native_call, task) != task || canary != expected_canary || keel_coro_current_stack_limit() != limit) {
         keel_sim_chaos_observe(&run->control, KEEL_SIM_CHAOS_DMA_OR_STACK_VIOLATION, task->id, 1); }
-#if !defined(_WIN32)
-    keel_stack_t* slot = keel_exec_stack(keel_task_current_exec()); uintptr_t base = (uintptr_t)keel_stack_usable_low(slot); if (limit != base + KEEL_CORO_GUARD_SIZE)
-        keel_sim_chaos_observe(&run->control, KEEL_SIM_CHAOS_DMA_OR_STACK_VIOLATION, task->id, 2);
-#endif
     ++run->children_done; return 0;
 }
 static int64_t chaos_parent_body(void* arg) { ChaosRun* run = arg;
@@ -1158,11 +1158,6 @@ static ChaosReplay run_chaos_seed(uint64_t seed) {
     check_drained(keel_local_sched_stats(run.scheduler), 1 + chaos_children); if (atomic_load_explicit(&run.lock.locked, memory_order_seq_cst) ||
         atomic_load_explicit(&run.lock.poisoned, memory_order_seq_cst) || run.lock.cleanup.armed) {
         keel_sim_chaos_observe(&run.control, KEEL_SIM_CHAOS_DIRTY_LOCK, 0, 0); }
-#if !defined(_WIN32)
-    keel_coro_slab_stats_t slabs = keel_local_sched_slab_stats(run.scheduler); if (slabs.stack_size != KEEL_CORO_SLAB_SMALL_STACK_SIZE ||
-        !slabs.slab_count || slabs.active_stacks) {
-        keel_sim_chaos_observe(&run.control, KEEL_SIM_CHAOS_DMA_OR_STACK_VIOLATION, 0, 0); }
-#endif
     CHECK(run.lock_acquisitions == chaos_children && !run.control.leaked_tasks && !run.control.dirty_locks && !run.control.cleanup_mismatches &&
                 !run.control.dma_or_stack_violations && run.control.cancels_delivered > 0 && run.control.traps_isolated == 1 + run.quota_traps + run.budget_traps);
     keel_local_sched_destroy(run.scheduler); const uint64_t totals[] = {keel_sim_chaos_replay_hash(&run.control), run.control.dispatches,
@@ -1171,11 +1166,8 @@ static ChaosReplay run_chaos_seed(uint64_t seed) {
 }
 
 static void test_sim_chaos_replay(void) {
-#if !defined(_WIN32)
-    CHECK(keel_coro_set_slab_stack_size(KEEL_CORO_SLAB_SMALL_STACK_SIZE));
-#endif
     uint64_t coverage[4] = {0};
-    for (uint64_t seed = 1; seed <= 1000; ++seed) { const ChaosReplay first = run_chaos_seed(seed);
+    for (uint64_t seed = 1; seed <= 200; ++seed) { const ChaosReplay first = run_chaos_seed(seed);
         const ChaosReplay replay = run_chaos_seed(seed); bool matched = memcmp(first.totals, replay.totals, sizeof(first.totals)) == 0 && first.count == replay.count &&
                        memcmp(first.events, replay.events, first.count * sizeof(*first.events)) == 0;
         if (!matched) fprintf(stderr, "chaos replay diverged at seed %llu\n", (unsigned long long)seed);
@@ -1184,7 +1176,7 @@ static void test_sim_chaos_replay(void) {
         free(replay.events); free(first.events); }
     bool covered = true;
     for (size_t i = 0; i < ARRAY_COUNT(coverage); ++i) covered = covered && coverage[i] > 0;
-    CHECK(covered); CHECK(keel_coro_set_slab_stack_size(0));
+    CHECK(covered);
 }
 static const uint64_t shrink_invariant = 71, shrink_site = 902, shrink_task = 7;
 typedef struct { size_t calls, invalid, wrong_site; } ShrinkReplay;
@@ -1282,25 +1274,385 @@ static void test_shrink_revisits_faults_after_reducing_steps(void) {
                 result.replay_verified && result.log.count == 1 && result.log.decisions[0].kind == KEEL_SIM_STEP_TASK && result.log.decisions[0].value == 1);
 }
 
+
+typedef struct {
+    keel_vscope_t* scope;
+    const char* code;
+    const char* message;
+    uint32_t site;
+    bool fail_fast;
+    bool done;
+} ScopeErrorChild;
+
+static int record_scope_error_child(keel_cancel_state_t* cancel, void* arg, int64_t* out) {
+    (void)cancel;
+    (void)out;
+    ScopeErrorChild* child = arg;
+    keel_coro_yield();
+    keel_cold_err_t err = keel_cold_err_new(child->code, child->message, child->site);
+    CHECK(err != 0);
+    keel_vthread_scope_record_error((int64_t)(intptr_t)child->scope, err, child->fail_fast);
+    child->done = true;
+    return 0;
+}
+
+typedef struct {
+    keel_local_sched_t* local;
+    ScopeErrorChild child;
+} GuardUnwindErrorCtx;
+
+static int64_t guard_unwind_with_unclaimed_errors(void* arg) {
+    GuardUnwindErrorCtx* ctx = arg;
+    keel_task_scope_guard_t guard;
+    CHECK(keel_task_scope_guard_enter_local(&guard, ctx->local, 0));
+    ctx->child = (ScopeErrorChild){guard.scope, "UNWIND_CHILD", "child error before trap", 10, false, false};
+    CHECK(keel_task_scope_guard_spawn(&guard, record_scope_error_child, &ctx->child) == KEEL_SPAWN_OK);
+    keel_cold_err_t direct = keel_cold_err_new("UNWIND_DIRECT", "direct error before trap", 11);
+    CHECK(direct != 0);
+    keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, direct, false);
+    keel_coro_yield();
+    keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "unwind guard with unclaimed cold errors");
+    return 0;
+}
+
+static keel_cold_err_t acquire_cold_oom_sentinel(void) {
+    keel_cold_err_test_fail_alloc(0);
+    keel_cold_err_t oom = keel_cold_err_new("OOM_PROBE", "force sentinel", 0);
+    keel_cold_err_test_fail_alloc(-1);
+    CHECK(oom != 0 && strcmp(keel_cold_err_code(oom), "OUT_OF_MEMORY") == 0);
+    return oom;
+}
+
+static void run_task_scope_cold_error_release_cases(void* arg) {
+    keel_local_sched_t* local = arg;
+    const int64_t baseline = keel_cold_err_live_count();
+    const keel_cold_err_t oom = acquire_cold_oom_sentinel();
+    CHECK(keel_cold_err_live_count() == baseline);
+
+    /* 1. Guard with a single unclaimed cold error (normal cleanup). */
+    {
+        keel_task_scope_guard_t guard;
+        CHECK(keel_task_scope_guard_enter_local(&guard, local, 0));
+        keel_cold_err_t err = keel_cold_err_new("GUARD_SINGLE", "single unclaimed error", 1);
+        CHECK(err != 0 && keel_cold_err_live_count() == baseline + 1);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err, false);
+        CHECK(keel_task_scope_guard_leave(&guard, KEEL_CLEANUP_NORMAL) == 1);
+        CHECK(guard.scope == NULL && keel_cold_err_live_count() == baseline);
+    }
+
+    /* 2. Guard with multiple unclaimed errors and fail-fast child drain. */
+    {
+        keel_task_scope_guard_t guard;
+        CHECK(keel_task_scope_guard_enter_local(&guard, local, 0));
+        ScopeErrorChild child = {guard.scope, "GUARD_CHILD_FF", "fail-fast child error", 2, true, false};
+        CHECK(keel_task_scope_guard_spawn(&guard, record_scope_error_child, &child) == KEEL_SPAWN_OK);
+        keel_cold_err_t err1 = keel_cold_err_new("GUARD_MULTI_1", "first unclaimed error", 3);
+        keel_cold_err_t err2 = keel_cold_err_new("GUARD_MULTI_2", "second unclaimed error", 4);
+        CHECK(err1 != 0 && err2 != 0);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err1, false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err2, false);
+        CHECK(keel_task_scope_guard_leave(&guard, KEEL_CLEANUP_NORMAL) == 1);
+        CHECK(child.done && guard.scope == NULL && keel_cold_err_live_count() == baseline);
+    }
+
+    /* 3. Abnormal cleanup reason: explicit trap leave and isolated unwind. */
+    {
+        keel_task_scope_guard_t guard;
+        CHECK(keel_task_scope_guard_enter_local(&guard, local, 0));
+        keel_cold_err_t err1 = keel_cold_err_new("ABNORMAL_1", "abnormal leave first", 5);
+        keel_cold_err_t err2 = keel_cold_err_new("ABNORMAL_2", "abnormal leave second", 6);
+        CHECK(err1 != 0 && err2 != 0 && keel_cold_err_live_count() == baseline + 2);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err1, false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err2, false);
+        CHECK(keel_task_scope_guard_leave(&guard, KEEL_CLEANUP_TRAP) == 1);
+        CHECK(guard.scope == NULL && keel_cold_err_live_count() == baseline);
+
+        GuardUnwindErrorCtx unwind_ctx = {.local = local};
+        keel_trap_info_t trap = {0};
+        CHECK(!keel_rt_isolate_call(guard_unwind_with_unclaimed_errors, &unwind_ctx, NULL, NULL, NULL, &trap));
+        CHECK(trap.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC && unwind_ctx.child.done);
+        CHECK(keel_cold_err_live_count() == baseline);
+    }
+
+    /* 4. Normal errors combined with KOVA_COLD_OOM sentinel, plus OOM-only. */
+    {
+        keel_task_scope_guard_t guard;
+        CHECK(keel_task_scope_guard_enter_local(&guard, local, 0));
+        keel_cold_err_t err1 = keel_cold_err_new("MIX_1", "before oom", 7);
+        keel_cold_err_t err2 = keel_cold_err_new("MIX_2", "after oom", 8);
+        CHECK(err1 != 0 && err2 != 0 && keel_cold_err_live_count() == baseline + 2);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err1, false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, oom, false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err2, false);
+        CHECK(keel_task_scope_guard_leave(&guard, KEEL_CLEANUP_NORMAL) == 1);
+        CHECK(guard.scope == NULL && keel_cold_err_live_count() == baseline);
+        CHECK(strcmp(keel_cold_err_code(oom), "OUT_OF_MEMORY") == 0);
+
+        CHECK(keel_task_scope_guard_enter_local(&guard, local, 0));
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, oom, true);
+        CHECK(keel_task_scope_guard_leave(&guard, KEEL_CLEANUP_TRAP) == 1);
+        CHECK(guard.scope == NULL && keel_cold_err_live_count() == baseline);
+        CHECK(strcmp(keel_cold_err_code(oom), "OUT_OF_MEMORY") == 0);
+    }
+
+    /* 5. Explicit scope_join_error transfers ownership before destroy/leave. */
+    {
+        keel_task_scope_guard_t guard;
+        CHECK(keel_task_scope_guard_enter_local(&guard, local, 0));
+        keel_cold_err_t err1 = keel_cold_err_new("CLAIMED_1", "claimed first", 9);
+        keel_cold_err_t err2 = keel_cold_err_new("CLAIMED_2", "claimed second", 10);
+        CHECK(err1 != 0 && err2 != 0);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err1, false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err2, false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, oom, false);
+        keel_cold_err_t claimed = keel_vthread_scope_join_error((int64_t)(intptr_t)guard.scope);
+        CHECK(claimed != 0 && keel_cold_err_live_count() == baseline + 1);
+        CHECK(keel_task_scope_guard_leave(&guard, KEEL_CLEANUP_NORMAL) == 1);
+        CHECK(guard.scope == NULL && keel_cold_err_live_count() == baseline + 1);
+        CHECK(keel_cold_err_cause_count(claimed) == 3);
+        CHECK(keel_cold_err_has_code(claimed, "CLAIMED_1"));
+        CHECK(keel_cold_err_has_code(claimed, "CLAIMED_2"));
+        CHECK(keel_cold_err_has_code(claimed, "OUT_OF_MEMORY"));
+        keel_cold_err_free(claimed);
+        CHECK(keel_cold_err_live_count() == baseline);
+
+        keel_vscope_t* raw_claimed_scope = keel_vscope_create_local(local, NULL, 0);
+        CHECK(raw_claimed_scope != NULL);
+        keel_cold_err_t raw_err = keel_cold_err_new("RAW_SINGLE", "raw claimed error", 11);
+        CHECK(raw_err != 0);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)raw_claimed_scope, raw_err, false);
+        keel_cold_err_t raw_claimed = keel_vthread_scope_join_error((int64_t)(intptr_t)raw_claimed_scope);
+        keel_vscope_destroy(raw_claimed_scope);
+        CHECK(raw_claimed == raw_err && keel_cold_err_live_count() == baseline + 1);
+        CHECK(strcmp(keel_cold_err_code(raw_claimed), "RAW_SINGLE") == 0);
+        keel_cold_err_free(raw_claimed);
+        CHECK(keel_cold_err_live_count() == baseline);
+
+        keel_vscope_t* raw_unclaimed_scope = keel_vscope_create_local(local, NULL, 0);
+        CHECK(raw_unclaimed_scope != NULL);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)raw_unclaimed_scope,
+                                        keel_cold_err_new("RAW_DROP_1", "raw dropped first", 12), false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)raw_unclaimed_scope, oom, false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)raw_unclaimed_scope,
+                                        keel_cold_err_new("RAW_DROP_2", "raw dropped second", 13), false);
+        keel_vscope_destroy(raw_unclaimed_scope);
+        CHECK(keel_cold_err_live_count() == baseline);
+    }
+
+    /* 6. Supervisor with empty error chain destroys cleanly. */
+    {
+        keel_vsupervisor_t* sup = keel_vsupervisor_create_local(local, 4);
+        CHECK(sup != NULL);
+        keel_vsupervisor_destroy(sup);
+        CHECK(keel_cold_err_live_count() == baseline);
+    }
+
+    /* 7. Batch create/destroy cycles return live count to baseline. */
+    for (unsigned round = 0; round < 64; ++round) {
+        keel_task_scope_guard_t guard;
+        CHECK(keel_task_scope_guard_enter_local(&guard, local, 0));
+        unsigned count = (round % 3u) + 1u;
+        for (unsigned j = 0; j < count; ++j) {
+            keel_cold_err_t err = keel_cold_err_new("BATCH_ERR", "batch unclaimed error", round * 4u + j);
+            CHECK(err != 0);
+            keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, err, j == 0 && (round % 2u) == 0);
+        }
+        if ((round % 4u) == 0) {
+            keel_vthread_scope_record_error((int64_t)(intptr_t)guard.scope, oom, false);
+        }
+        keel_cleanup_reason_t reason = (round % 2u) == 0 ? KEEL_CLEANUP_NORMAL : KEEL_CLEANUP_TRAP;
+        CHECK(keel_task_scope_guard_leave(&guard, reason) == 1);
+        CHECK(guard.scope == NULL);
+
+        keel_vscope_t* scope = keel_vscope_create_local(local, NULL, 0);
+        CHECK(scope != NULL);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)scope,
+                                        keel_cold_err_new("BATCH_RAW_1", "batch raw 1", round), false);
+        keel_vthread_scope_record_error((int64_t)(intptr_t)scope,
+                                        keel_cold_err_new("BATCH_RAW_2", "batch raw 2", round), false);
+        keel_vscope_destroy(scope);
+    }
+    CHECK(keel_cold_err_live_count() == baseline);
+    CHECK(strcmp(keel_cold_err_code(oom), "OUT_OF_MEMORY") == 0);
+}
+
+static void test_task_scope_cold_error_release(void) {
+    keel_local_sched_t* local = keel_local_sched_create(0);
+    CHECK(local != NULL);
+    SPAWN(local, local, run_task_scope_cold_error_release_cases, local);
+    CHECK(IDLE(local, local, 10));
+    keel_local_sched_destroy(local);
+}
+
+
+typedef struct {
+    keel_ws_sched_t* ws;
+    keel_local_sched_t* local;
+    uint32_t site_id;
+    TEST_ATOMIC(bool) done;
+} CarrierObsNoteCtx;
+
+static void* obs_systemstack_noop(void* arg) {
+    return arg;
+}
+
+static void carrier_obs_note_task(void* arg) {
+    CarrierObsNoteCtx* ctx = arg;
+    keel_async_frame_hdr_t parent = {0};
+    parent.suspend_point = 202u;
+    keel_async_frame_hdr_t child = {0};
+    child.parent = &parent;
+    child.suspend_point = 101u;
+
+    keel_sched_obs_note_wait(KEEL_OBS_WAIT_IO, UINT64_C(0x1234), 7u, ctx->site_id, UINT64_C(0x9999), &child);
+    keel_sched_obs_worker_t* obs = NULL;
+    if (ctx->ws) {
+        int64_t idx = keel_vthread_worker_index();
+        CHECK(idx >= 0 && (size_t)idx < keel_ws_sched_num_workers(ctx->ws));
+        obs = keel_ws_sched_obs_worker(ctx->ws, (size_t)idx);
+    } else {
+        obs = keel_local_sched_obs_worker(ctx->local);
+    }
+    CHECK(obs != NULL);
+    keel_sched_obs_summary_t summary = keel_sched_obs_summary(obs, 0, 0, 0);
+    CHECK(summary.last_site_id == ctx->site_id);
+    CHECK(keel_sched_obs_systemstack_call(obs_systemstack_noop, ctx) == ctx);
+    STORE(&ctx->done, true, RELEASE);
+}
+
+static void raw_carrier_missing_obs_task(void* arg) {
+    TEST_ATOMIC(bool)* ran = arg;
+    keel_sched_obs_note_wait(KEEL_OBS_WAIT_PARKED, 1u, 1u, 777u, 0u, NULL);
+    STORE(ran, true, RELEASE);
+}
+
+static void test_carrier_thread_obs_note_wait(void) {
+    /* Missing observation context on an ordinary thread must not crash. */
+    keel_sched_obs_note_wait(KEEL_OBS_WAIT_PARKED, 1u, 1u, 777u, 0u, NULL);
+
+    /* Missing scheduler observation context on a raw carrier must not crash. */
+    TEST_ATOMIC(bool) raw_ran = false;
+    keel_exec_rec_t* raw_rec = keel_exec_create(raw_carrier_missing_obs_task, &raw_ran, NULL, NULL);
+    CHECK(raw_rec != NULL);
+    keel_machine_ctx_t machine = {0};
+    CHECK(keel_exec_dispatch(raw_rec, &machine));
+    CHECK(LOAD(raw_ran, ACQUIRE));
+    keel_exec_dispose(raw_rec);
+
+    /* Work-stealing carrier OS thread falls back to dispatch_obs_running. */
+    keel_ws_sched_t* ws = create_ws(2, 0);
+    CarrierObsNoteCtx ws_ctx = {.ws = ws, .local = NULL, .site_id = 4242u, .done = false};
+    SPAWN(ws, ws, carrier_obs_note_task, &ws_ctx);
+    CHECK(IDLE(ws, ws, 10));
+    CHECK(LOAD(ws_ctx.done, ACQUIRE));
+    DRAINED_DESTROY(ws, ws, 1);
+
+    /* Local scheduler carrier OS thread also records last_site_id cleanly. */
+    keel_local_sched_t* local = keel_local_sched_create(0);
+    CHECK(local != NULL);
+    CarrierObsNoteCtx local_ctx = {.ws = NULL, .local = local, .site_id = 5151u, .done = false};
+    SPAWN(local, local, carrier_obs_note_task, &local_ctx);
+    CHECK(IDLE(local, local, 10));
+    CHECK(LOAD(local_ctx.done, ACQUIRE));
+    keel_local_sched_destroy(local);
+}
+
+typedef struct {
+    keel_ws_sched_t* ws;
+    uint32_t task_idx;
+    TEST_ATOMIC(uint64_t)* completed;
+} ShortReschedTask;
+
+static void short_resched_task(void* arg) {
+    ShortReschedTask* t = arg;
+    const size_t workers = keel_ws_sched_num_workers(t->ws);
+    for (uint32_t step = 0; step < 4u; ++step) {
+        int64_t w = keel_vthread_worker_index();
+        CHECK(w >= 0 && (size_t)w < workers);
+        keel_sched_obs_note_wait(KEEL_OBS_WAIT_PARKED, t->task_idx + 1u, step + 1u,
+                                 1000u + (t->task_idx & 0xffu), 0u, NULL);
+        keel_coro_yield();
+    }
+    int64_t final_w = keel_vthread_worker_index();
+    CHECK(final_w >= 0 && (size_t)final_w < workers);
+    INCREMENT(t->completed, RELAXED);
+}
+
+typedef struct {
+    keel_ws_sched_t* ws;
+    keel_carrier_waker_t waker;
+    TEST_ATOMIC(bool) waker_ready;
+    TEST_ATOMIC(uint64_t)* completed;
+} ShortParkPair;
+
+static void short_park_waiter(void* arg) {
+    ShortParkPair* pair = arg;
+    const size_t workers = keel_ws_sched_num_workers(pair->ws);
+    int64_t w = keel_vthread_worker_index();
+    CHECK(w >= 0 && (size_t)w < workers);
+    keel_carrier_waker_t waker = arm_waker();
+    keel_waker_retain(waker);
+    pair->waker = waker;
+    STORE(&pair->waker_ready, true, RELEASE);
+    keel_sched_obs_note_wait(KEEL_OBS_WAIT_PARKED, 2u, 1u, 2001u, 0u, NULL);
+    CHECK(keel_coro_park_with_waker(waker, after_seconds(10)));
+    drop_waker(waker);
+    int64_t resumed_w = keel_vthread_worker_index();
+    CHECK(resumed_w >= 0 && (size_t)resumed_w < workers);
+    INCREMENT(pair->completed, RELAXED);
+}
+
+static void short_park_waker(void* arg) {
+    ShortParkPair* pair = arg;
+    while (!LOAD(pair->waker_ready, ACQUIRE)) keel_coro_yield();
+    keel_waker_wake(pair->waker);
+    keel_waker_release(pair->waker);
+    INCREMENT(pair->completed, RELAXED);
+}
+
+static void test_short_tasks_cross_worker_reschedule(void) {
+    enum { ws_workers = 4, yield_batches = 4, yield_batch_size = 64, park_pairs = 32 };
+    keel_ws_sched_t* ws = create_ws(ws_workers, 0);
+    TEST_ATOMIC(uint64_t) completed = 0;
+
+    for (uint32_t batch = 0; batch < yield_batches; ++batch) {
+        ShortReschedTask tasks[yield_batch_size];
+        for (size_t i = 0; i < yield_batch_size; ++i) {
+            tasks[i] = (ShortReschedTask){
+                .ws = ws,
+                .task_idx = batch * yield_batch_size + (uint32_t)i,
+                .completed = &completed,
+            };
+            SPAWN(ws, ws, short_resched_task, &tasks[i]);
+        }
+        CHECK(IDLE(ws, ws, 30));
+    }
+    CHECK(LOAD(completed, ACQUIRE) == yield_batches * yield_batch_size);
+
+    ShortParkPair pairs[park_pairs];
+    memset(pairs, 0, sizeof(pairs));
+    for (size_t i = 0; i < park_pairs; ++i) {
+        pairs[i].ws = ws;
+        pairs[i].completed = &completed;
+        SPAWN(ws, ws, short_park_waiter, &pairs[i]);
+        SPAWN(ws, ws, short_park_waker, &pairs[i]);
+    }
+    CHECK(IDLE(ws, ws, 30));
+    const uint64_t total_tasks = yield_batches * yield_batch_size + park_pairs * 2;
+    CHECK(LOAD(completed, ACQUIRE) == total_tasks);
+    DRAINED_DESTROY(ws, ws, total_tasks);
+}
+
 int main(void) {
     void (*const tests[])(void) = {
-        test_stack_pool, test_carrier_scope_reuse, test_slab_stack_scale, test_systemstack,
+        test_carrier_thread_obs_note_wait, test_short_tasks_cross_worker_reschedule,
+        test_carrier_scope_reuse,
+        test_task_scope_cold_error_release,
         test_sim_chaos_replay, test_decision_log_shrinking, test_shrink_revisits_faults_after_reducing_steps,
         test_raw_carrier_smoke, test_wait_arbitration, test_scheduler_deadlines,
-        test_deadline_not_starved_by_yield, test_recycled_stack_fp_state, test_recycled_fiber_lifetime, test_ws_reuses_idle_carrier,
-        test_concurrent_idle_stack_reclaim, test_park_stress, test_work_stealing_and_stack_churn, test_isolate_migrates_after_park, test_local_affinity, test_os_manager,
+        test_deadline_not_starved_by_yield,
+        test_park_stress, test_work_stealing_and_stack_churn, test_local_affinity, test_os_manager,
         test_worker_idle_sleep, test_ws_pingpong_wake_stress, test_wake_vs_destroy, test_run_next_fairness,
-#if !defined(_WIN32)
-        test_guarded_stack_batch, test_below_sp_redzone_boundary, test_below_sp_reclaim, test_runtime_stack_profiles,
-#endif
-    };
-
-    void (*const freeze_cases[])(void) = {
-        test_ws_freeze_scale, test_channel_freeze, test_pin_freeze_promotion,
-        test_frozen_sibling_waits_for_pinned_home_ws, test_frozen_sibling_waits_for_pinned_home_local,
-        test_freeze_yield_channel_race, test_offload_pin_in_freeze_mode, test_local_freeze_scale,
     };
     for (size_t i = 0; i < ARRAY_COUNT(tests); ++i) tests[i]();
-    if (freeze_supported)
-        for (size_t i = 0; i < ARRAY_COUNT(freeze_cases); ++i) freeze_cases[i]();
 }

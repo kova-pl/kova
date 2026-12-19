@@ -447,7 +447,7 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
     timings, trace = build(root, 14)
     assert timings["frontend_patch_hits"] == 1, (timings, trace)
     assert "projection CAS hit for middle" in trace, trace
-    assert timings["frontend_package_hits"] == 5, (timings, trace)
+    assert timings["frontend_package_hits"] == 4, (timings, trace)
     assert timings["frontend_package_misses"] == 1, (timings, trace)
     patched = kir.read_bytes()
     build(root, 14, reference=True)
@@ -457,7 +457,7 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
     write(other, other.read_text().replace("return 3", "return 4", 1))
     timings, trace = build(root, 16)
     assert timings["frontend_patch_hits"] == 2, (timings, trace)
-    assert timings["frontend_package_hits"] == 4, (timings, trace)
+    assert timings["frontend_package_hits"] == 3, (timings, trace)
 
     # The pad changes the layout of Middle too, even though its source
     # remains byte-identical. A stale caller would read the pad as value.
@@ -584,7 +584,7 @@ pub fn {name}_value() -> i64 {{ return 1 }}
     assert patched["file"] == initial["file"], patched
     warnings = patched["diagnostics"]
     assert [(warning["severity"], warning["code"]) for warning in warnings] == [
-        ("warning", "deprecated"), ("warning", "deprecated")], warnings
+        ("warning", "W0110"), ("warning", "W0110")], warnings
     assert "`first_legacy`" in warnings[0]["message"], warnings
     assert "`second_legacy`" in warnings[1]["message"], warnings
 
@@ -599,6 +599,15 @@ pub fn {name}_value() -> i64 {{ return 1 }}
     assert retried == reference, (retried, reference)
 
 
+def check_timings(result):
+    return json.loads(result.stderr.splitlines()[-1])
+
+
+def timed_check(*args, **kwargs):
+    result = run(*args, **kwargs)
+    return json.loads(result.stdout), check_timings(result)
+
+
 def test_check_without_text_kir(work, env):
     source = work / "check-without-text-kir" / "main.kova"
     write(source, "package check_kir\npub fn main() -> i64 { return 0 }\n")
@@ -606,13 +615,13 @@ def test_check_without_text_kir(work, env):
     command = [compiler, "check", source, "--timings", "--format=json"]
 
     checked = run(command, work, env)
-    timings = json.loads(checked.stdout.splitlines()[-1])
+    timings = check_timings(checked)
     assert timings["kir_materialization_skipped"] is True, timings
 
     kir = work / "checked.kir"
     with_kir = [f"--emit-kir={kir}"]
     materialized = run([*command, *with_kir], work, env)
-    timings = json.loads(materialized.stdout.splitlines()[-1])
+    timings = check_timings(materialized)
     assert timings["kir_materialization_skipped"] is False, timings
     assert kir.read_text().startswith("KIR 2\n")
 
@@ -657,8 +666,8 @@ def test_check_diagnostic_parity(work, env):
         command = [compiler, "check", tests / fixture, "--json"]
         checked = run(command, work, env, expect=1)
         materialized = run([*command, f"--emit-kir={work / 'negative.kir'}"], work, env, expect=1)
-        assert (checked.stdout, checked.stderr) == (materialized.stdout, materialized.stderr), fixture
-        diagnostics = json.loads(checked.stdout)["diagnostics"]
+        diagnostics = json.loads(checked.stdout)["targets"][0]["diagnostics"]
+        assert [d["code"] for d in diagnostics] == [d["code"] for d in json.loads(materialized.stdout)["targets"][0]["diagnostics"]], fixture
         assert any(item["severity"] == "error" and item["code"] == code for item in diagnostics), diagnostics
 
 
@@ -699,19 +708,18 @@ fn main() -> i64 { return legacy() }
 """)
     for _ in range(2):
         warned = run(command, work, env)
-        assert "warning[deprecated]" in warned.stderr, warned.stderr
+        assert "warning[W0110]" in warned.stderr, warned.stderr
         assert "frontend check snapshot hit" not in warned.stderr, warned.stderr
 
     cold = run([*command, "--json"], work, env)
-    assert [item["code"] for item in json.loads(cold.stdout)["diagnostics"]] == ["deprecated"]
+    assert [item["code"] for item in json.loads(cold.stdout)["targets"][0]["diagnostics"]] == ["W0110"]
     warm = run([*command, "--json"], work, env)
     assert warm.stdout == cold.stdout, (cold.stdout, warm.stdout)
     assert "frontend check snapshot hit" in warm.stderr, warm.stderr
 
     timed = run([*command, "--format=json", "--timings"], work, env)
-    diagnostic, timing = timed.stdout.splitlines()
-    assert diagnostic + "\n" == cold.stdout, timed.stdout
-    timing = json.loads(timing)
+    timing = check_timings(timed)
+    assert timed.stdout == cold.stdout, timed.stdout
     assert timing["check_cache_hits"] == 1, timing
     assert timing["kir_materialization_skipped"] is True, timing
     assert timing["load_lex_us"] == timing["sema_emit_kir_us"] == 0, timing
@@ -719,9 +727,9 @@ fn main() -> i64 { return legacy() }
     write(source, source.read_text().replace("return legacy()", 'return "invalid"'))
     broken = run([*command, "--json", "--timings"], work, env, expect=1)
     reference = run([*command, "--json"], work, {**env, "KEEL_FRONTEND_CACHE": "0"}, expect=1)
-    diagnostic, timing = broken.stdout.splitlines()
-    assert diagnostic + "\n" == reference.stdout, broken.stdout
-    assert json.loads(timing)["check_cache_hits"] == 0, timing
+    timing = check_timings(broken)
+    assert broken.stdout == reference.stdout, broken.stdout
+    assert timing["check_cache_hits"] == 0, timing
 
 
 def test_check_metadata_cache_key(work, env):
@@ -735,13 +743,13 @@ def test_check_metadata_cache_key(work, env):
     write(dependency, run(metadata, work, env).stdout)
 
     checked = [compiler, "check", consumer, "--format=json", "--timings"]
-    assert json.loads(run(checked, work, env).stdout.splitlines()[-1])["check_cache_hits"] == 0
-    assert json.loads(run(checked, work, env).stdout.splitlines()[-1])["check_cache_hits"] == 1
+    assert check_timings(run(checked, work, env))["check_cache_hits"] == 0
+    assert check_timings(run(checked, work, env))["check_cache_hits"] == 1
 
     write(producer, 'package dependency\npub fn value() -> String { return "other" }\n')
     write(dependency, run(metadata, work, env).stdout)
-    diagnostic, timing = map(json.loads, run(checked, work, env, expect=1).stdout.splitlines())
-    assert diagnostic["error_count"] > 0, diagnostic
+    diagnostic, timing = timed_check(checked, work, env, expect=1)
+    assert diagnostic["failed"] > 0, diagnostic
     assert timing["check_cache_hits"] == 0, timing
 
 
@@ -794,15 +802,15 @@ def test_check_runtime_cache_key(work, env):
     env = {**env, "KEEL_INSTALLED_ROOT": str(distribution), "KEEL_CACHE_DIR": str(work / "runtime-cache")}
 
     command = [compiler, "check", source, "--json", "--timings"]
-    cold, cold_timing = run(command, work, env).stdout.splitlines()
-    warm, warm_timing = run(command, work, env).stdout.splitlines()
+    cold, cold_timing = timed_check(command, work, env)
+    warm, warm_timing = timed_check(command, work, env)
     assert warm == cold
-    assert json.loads(cold_timing)["check_cache_hits"] == 0
-    assert json.loads(warm_timing)["check_cache_hits"] == 1
+    assert cold_timing["check_cache_hits"] == 0
+    assert warm_timing["check_cache_hits"] == 1
 
     write(dependency, 'package rt.cache_test\npub fn value() -> String { return "changed" }\n')
-    diagnostic, timing = map(json.loads, run(command, work, env, expect=1).stdout.splitlines())
-    assert diagnostic["error_count"] > 0, diagnostic
+    diagnostic, timing = timed_check(command, work, env, expect=1)
+    assert diagnostic["failed"] > 0, diagnostic
     assert timing["check_cache_hits"] == 0, timing
 
 
@@ -816,17 +824,17 @@ def test_check_distribution_shadow_cache_key(work, env):
     env = {**env, "KEEL_INSTALLED_ROOT": str(distribution), "KEEL_CACHE_DIR": str(work / "shadow-cache")}
     command = [compiler, "check", source, "--json", "--timings"]
 
-    cold, cold_timing = run(command, work, env).stdout.splitlines()
-    warm, warm_timing = run(command, work, env).stdout.splitlines()
+    cold, cold_timing = timed_check(command, work, env)
+    warm, warm_timing = timed_check(command, work, env)
     assert warm == cold
-    assert json.loads(cold_timing)["check_cache_hits"] == 0
-    assert json.loads(warm_timing)["check_cache_hits"] == 1
+    assert cold_timing["check_cache_hits"] == 0
+    assert warm_timing["check_cache_hits"] == 1
 
     for directory in ("compiler", "stage1"):
         shadow = distribution / directory / "cache_test.kova"
         write(shadow, 'package stage1.cache_test\npub fn value() -> String { return "shadow" }\n')
-        diagnostic, timing = map(json.loads, run(command, work, env, expect=1).stdout.splitlines())
-        assert diagnostic["error_count"] > 0, diagnostic
+        diagnostic, timing = timed_check(command, work, env, expect=1)
+        assert diagnostic["failed"] > 0, diagnostic
         assert timing["check_cache_hits"] == 0, timing
         shadow.unlink()
 

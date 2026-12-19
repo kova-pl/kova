@@ -16,7 +16,7 @@ if len(sys.argv) > 1 and Path(sys.argv[1]).is_file():
     BINARY = Path(sys.argv.pop(1)).resolve()
 
 IMPORTS = """import std.mem.{ByteSize, ArenaMgr}
-import std.collections.{BoundedVec, Vec, HashMap, HashSet}
+import std.collections.{Vec, HashMap, HashSet}
 import std.collections.inline_vec.{IndexMap, IndexSet}
 import std.bytes.{Bytes}
 """
@@ -31,7 +31,7 @@ extern "C" fn keel_arena_alloc(manager: i64, size: i64) -> *mut u8
 
 class ArenaEscapeTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="kova-arena-", ignore_cleanup_errors=os.name == "nt")
+        self.temp = tempfile.TemporaryDirectory(prefix="kova-arena-")
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
 
@@ -59,7 +59,7 @@ class ArenaEscapeTests(unittest.TestCase):
     def assert_escape(self, source):
         result = self.invoke("check", "--format=json", source)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        diagnostics = json.loads(result.stdout)["diagnostics"]
+        diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
         errors = [d for d in diagnostics if d["code"] == "E0707"]
         self.assertTrue(errors, diagnostics)
         self.assertTrue(any("evacuate" in d["message"] and "owned" in d["message"] for d in errors), errors)
@@ -73,7 +73,7 @@ fn main() {
 """, imports=False)
         result = self.invoke("check", "--format=json", source)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        diagnostics = json.loads(result.stdout)["diagnostics"]
+        diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
         self.assertTrue(any(d["code"] == "E0202" and "ByteSize" in d["message"]
                             for d in diagnostics), diagnostics)
 
@@ -85,7 +85,6 @@ fn main() {
             ("HashSet[i64]", "let x = HashSet[i64].create(); let _ = x.insert(42); return x"),
             ("IndexMap[i64, i64]", "let x = IndexMap[i64, i64].create(); let _ = x.insert(1, 42); return x"),
             ("IndexSet[i64]", "let x = IndexSet[i64].create(); let _ = x.insert(42); return x"),
-            ("Bytes", 'return Bytes.from_str("text") catch { return child() }'),
         ]
         for ty, body in cases:
             with self.subTest(ty=ty):
@@ -98,6 +97,17 @@ fn leak() -> {ty} {{
 }}
 """)
                 self.assert_escape(source)
+
+        # Bytes.from_str now owns a detached heap copy. Exercise an actual
+        # arena-backed source, including the callee's explicit dependency.
+        self.assert_escape(self.source("""
+fn child(owner: ArenaMgr) -> Bytes { return Bytes.new_in(owner) }
+fn leak() -> Bytes {
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
+    defer scratch.destroy()
+    return with (mem: scratch) { child(scratch) }
+}
+"""))
 
     def test_collection_storage_in_scratch(self):
         for module, ty in [
@@ -151,8 +161,8 @@ fn main() {
 }
 """))
         self.assert_escape(self.source("""
-fn child() -> Vec[i64] { return Vec[i64].new() }
-fn leak() -> Vec[i64] {
+fn child() -> String { return "transient string allocation" + "!" }
+fn leak() -> String {
     let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
     return with (mem: scratch) {
@@ -175,8 +185,8 @@ fn leak() -> Vec[i64] {
 
     def test_nested_evacuation_keeps_destination_lifetime(self):
         self.assert_escape(self.source("""
-fn child() -> BoundedVec[i64] { return BoundedVec[i64].with_capacity(1) }
-fn leak() -> BoundedVec[i64] {
+fn child() -> String { return "a long string in a nested arena" + "!" }
+fn leak() -> String {
     let outer = ArenaMgr.create(ByteSize.b(65536))
     let escaped = with (mem: outer) {
         let inner = ArenaMgr.create(ByteSize.b(65536))
@@ -188,12 +198,8 @@ fn leak() -> BoundedVec[i64] {
 }
 """))
         source = self.source("""
-fn child() -> BoundedVec[i64] {
-    let v = BoundedVec[i64].with_capacity(1)
-    assert(v.try_push(42))
-    return v
-}
-fn copy_into_caller(outer: ArenaMgr) -> BoundedVec[i64] {
+fn child() -> String { return "a long string in a nested arena" + "!" }
+fn copy_into_caller(outer: ArenaMgr) -> String {
     return with (mem: outer) {
         let inner = ArenaMgr.create(ByteSize.b(65536))
         defer inner.destroy()
@@ -203,8 +209,7 @@ fn copy_into_caller(outer: ArenaMgr) -> BoundedVec[i64] {
 fn main() -> i64 {
     let outer = ArenaMgr.create(ByteSize.b(65536))
     let copied = copy_into_caller(outer)
-    assert_eq(copied.iter_get(0), 42)
-    copied.destroy()
+    assert_eq(copied, "a long string in a nested arena!")
     outer.destroy()
     return 0
 }
@@ -212,45 +217,8 @@ fn main() -> i64 {
         self.assert_ok("check", source)
         self.assert_ok("run", source, "--sanitize=mem")
 
-    def test_priority_queue_evacuation_is_rejected(self):
-        source = self.source("""import std.mem.{ByteSize, ArenaMgr}
-import std.collections.{PriorityQueue}
-fn main() {
-    let scratch = ArenaMgr.create(ByteSize.b(65536))
-    with (mem: scratch) {
-        let queue = PriorityQueue[i64].new()
-        let copied = scratch.evacuate(queue)
-    }
-    scratch.destroy()
-}
-""", imports=False)
-        result = self.invoke("check", "--format=json", source)
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        diagnostics = json.loads(result.stdout)["diagnostics"]
-        self.assertTrue(any(d["code"] == "E0905" for d in diagnostics), diagnostics)
-
     def test_pod_owned_and_evacuated_values_survive_destroy(self):
-        source = self.source('''
-struct Pod { count: i64, ready: bool }
-fn main() -> i64 {
-    let owned = Bytes.from_str("owned bytes") catch { return 1 }
-    let scratch = ArenaMgr.create(ByteSize.b(65536))
-    let pod = with (mem: scratch) { Pod { count: 42, ready: true } }
-    let copied = with (mem: scratch) {
-        let values = BoundedVec[i64].with_capacity(1)
-        assert(values.try_push(42))
-        scratch.evacuate(values)
-    }
-    scratch.destroy()
-    assert_eq(pod.count, 42)
-    assert(pod.ready)
-    assert_eq(copied.iter_get(0), 42)
-    assert_eq(owned.to_str() catch { return 2 }, "owned bytes")
-    copied.destroy()
-    owned.drop()
-    return 0
-}
-''')
+        source = ROOT / "tests/conformance/arena_escape_uaf_regression.kova"
         self.assert_ok("check", source)
         self.assert_ok("run", source, "--sanitize=mem")
 
@@ -275,27 +243,26 @@ import std.bytes.{BytesErr}
 fn from_result() -> Result[Bytes, BytesErr] {
     let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
-    let text = with (mem: scratch) { scratch.evacuate("owned " + "helper") }
-    return forward_owned(text)
+    return with (mem: scratch) { forward_owned() }
 }
 
 fn from_plain() -> Bytes {
     let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
-    let text = with (mem: scratch) { scratch.evacuate("owned " + "helper") }
-    return make_plain(text)
+    return with (mem: scratch) { make_plain() }
 }
 
-fn forward_owned(text: String) -> Result[Bytes, BytesErr] {
-    let owned = try make_owned(text)
+fn forward_owned() -> Result[Bytes, BytesErr] {
+    let owned = make_owned()?
     return Ok(owned)
 }
 
-fn make_plain(text: String) -> Bytes {
-    return make_owned(text) catch { return Bytes.new() }
+fn make_plain() -> Bytes {
+    let owned = make_owned() catch { return make_plain() }
+    return owned
 }
 
-fn make_owned(text: String) -> Result[Bytes, BytesErr] { Bytes.from_str(text) }
+fn make_owned() -> Result[Bytes, BytesErr] { Bytes.from_str("owned helper") }
 
 fn main() -> i64 {
     let a = from_result() catch { return 1 }
@@ -316,14 +283,31 @@ import std.bytes.{BytesErr}
 fn leak() -> Result[Bytes, BytesErr] {
     let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
-    return with (mem: scratch) { maybe_owned(false, scratch) }
+    return with (mem: scratch) { maybe_owned(scratch, false) }
 }
 
-fn maybe_owned(owned: bool, scratch: ArenaMgr) -> Result[Bytes, BytesErr] {
+fn maybe_owned(manager: ArenaMgr, owned: bool) -> Result[Bytes, BytesErr] {
     if owned { return Bytes.from_str("heap") }
-    return Ok(Bytes.new_in(scratch))
+    return Ok(Bytes.new_in(manager))
 }
 """))
+
+    def test_explicit_owner_is_not_a_copyable_evacuation_record(self):
+        for ty in ("Bytes", "Vec[i64]"):
+            with self.subTest(ty=ty):
+                path = self.source(f"""
+fn main() {{
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
+    defer scratch.destroy()
+    let copy = with (mem: scratch) {{
+        let local = {ty}.new_in(scratch)
+        scratch.evacuate(local)
+    }}
+}}
+""")
+                result = self.invoke("check", path)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("E0905", result.stderr)
 
     def test_owned_capacity_and_slice(self):
         source = self.source("""
@@ -338,6 +322,8 @@ fn main() -> i64 {
         source.slice_copy(0, 6) catch { return 3 }
     }
     scratch.destroy()
+    assert(!owned.is_arena_backed())
+    assert(!copy.is_arena_backed())
     assert_eq(owned.len(), 0)
     assert_eq(copy.to_str() catch { return 4 }, "copied")
     owned.drop()
@@ -353,7 +339,7 @@ fn main() -> i64 {
 struct VecPod { handle: i64 }
 fn child() -> Vec[i64] { let mut x = Vec[i64].new(); x.push(42); return x }
 fn pod() -> VecPod { return VecPod { handle: 42 } }
-fn summary(values: Vec[i64]) -> VecPod { return VecPod { handle: values.len() } }
+fn summary(move values: Vec[i64]) -> VecPod { return VecPod { handle: values.len() } }
 fn main() -> i64 {
     let scratch = ArenaMgr.create(ByteSize.b(65536))
     let count = with (mem: scratch) {

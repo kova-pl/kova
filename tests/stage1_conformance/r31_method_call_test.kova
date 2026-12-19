@@ -1,0 +1,330 @@
+//! Conformance tests for resolved static & instance method signature checking
+//! and mutable receiver projection diagnostics (R31 PR-04).
+package kova_hir_tests
+
+import stage1.kova_hir_pool.{
+    HirTargetLayout, PkgExports,
+}
+import stage1.kova_hir_model.{
+    TypedHir,
+    HIR_EXPR_METHOD_CALL,
+    HIR_EFLAG_DYN_SYNC, HIR_EFLAG_TRAIT_METHOD,
+}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn assert_no_hir_errors(hir: TypedHir, label: String) {
+    if hir.error_count() > 0 {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            unsafe { keel_eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg) }
+            i += 1
+        }
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+    }
+}
+
+fn count_diag_code(hir: TypedHir, code: String) -> i64 {
+    let mut n: i64 = 0
+    let mut i: i64 = 0
+    while i < hir.diags.items.len() {
+        if hir.diags.items.index_get(i).code == code {
+            n += 1
+        }
+        i += 1
+    }
+    return n
+}
+
+// ── 1. Static associated method arity & type checks ───────────────────────────
+
+@test("1. static method arity mismatch (too few / too many) and incompatible arg type -> E0202")
+fn test_static_method_signature_checks() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let base_def = "package demo.static_meth\n" +
+        "struct Pair { a: i64, b: i64 }\n" +
+        "impl Pair {\n" +
+        "    fn make(a: i64, b: i64) -> Pair { return Pair { a: a, b: b } }\n" +
+        "}\n"
+
+    // Too few args
+    let few_src = base_def +
+        "fn bad_few() -> Pair { return Pair.make(1) }\n"
+    let few_hir = lower_source_to_hir(few_src, "static_few.kova", 1, empty_exp, HirTargetLayout.host_default())
+    defer few_hir.destroy()
+    assert_msg(few_hir.diags.has_code("E0202"), "static method too few args must emit E0202")
+
+    // Too many args
+    let many_src = base_def +
+        "fn bad_many() -> Pair { return Pair.make(1, 2, 3) }\n"
+    let many_hir = lower_source_to_hir(many_src, "static_many.kova", 2, empty_exp, HirTargetLayout.host_default())
+    defer many_hir.destroy()
+    assert_msg(many_hir.diags.has_code("E0202"), "static method too many args must emit E0202")
+
+    // Incompatible type
+    let bad_ty_src = base_def +
+        "fn bad_ty() -> Pair { return Pair.make(1, \"oops\") }\n"
+    let bad_ty_hir = lower_source_to_hir(bad_ty_src, "static_ty.kova", 3, empty_exp, HirTargetLayout.host_default())
+    defer bad_ty_hir.destroy()
+    assert_msg(bad_ty_hir.diags.has_code("E0202"), "static method incompatible arg type must emit E0202")
+
+    // Valid static call
+    let ok_src = base_def +
+        "fn ok_call() -> Pair { return Pair.make(1, 2) }\n"
+    let ok_hir = lower_source_to_hir(ok_src, "static_ok.kova", 4, empty_exp, HirTargetLayout.host_default())
+    defer ok_hir.destroy()
+    assert_no_hir_errors(ok_hir, "static_ok")
+}
+
+// ── 2. Instance method arity & type checks ────────────────────────────────────
+
+@test("2. instance method arity mismatch (too few / too many) and incompatible arg type -> E0202")
+fn test_instance_method_signature_checks() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let base_def = "package demo.inst_meth\n" +
+        "struct Acc { total: i64 }\n" +
+        "impl Acc {\n" +
+        "    fn add_scaled(self, x: i64, scale: i64) -> i64 { return self.total + x * scale }\n" +
+        "}\n"
+
+    // Too few args
+    let few_src = base_def +
+        "fn bad_few(a: Acc) -> i64 { return a.add_scaled(1) }\n"
+    let few_hir = lower_source_to_hir(few_src, "inst_few.kova", 11, empty_exp, HirTargetLayout.host_default())
+    defer few_hir.destroy()
+    assert_msg(few_hir.diags.has_code("E0202"), "instance method too few args must emit E0202")
+
+    // Too many args
+    let many_src = base_def +
+        "fn bad_many(a: Acc) -> i64 { return a.add_scaled(1, 2, 3) }\n"
+    let many_hir = lower_source_to_hir(many_src, "inst_many.kova", 12, empty_exp, HirTargetLayout.host_default())
+    defer many_hir.destroy()
+    assert_msg(many_hir.diags.has_code("E0202"), "instance method too many args must emit E0202")
+
+    // Incompatible type
+    let bad_ty_src = base_def +
+        "fn bad_ty(a: Acc) -> i64 { return a.add_scaled(1, \"nope\") }\n"
+    let bad_ty_hir = lower_source_to_hir(bad_ty_src, "inst_ty.kova", 13, empty_exp, HirTargetLayout.host_default())
+    defer bad_ty_hir.destroy()
+    assert_msg(bad_ty_hir.diags.has_code("E0202"), "instance method incompatible arg type must emit E0202")
+
+    // Valid instance call
+    let ok_src = base_def +
+        "fn ok_call(a: Acc) -> i64 { return a.add_scaled(3, 4) }\n"
+    let ok_hir = lower_source_to_hir(ok_src, "inst_ok.kova", 14, empty_exp, HirTargetLayout.host_default())
+    defer ok_hir.destroy()
+    assert_no_hir_errors(ok_hir, "inst_ok")
+}
+
+// ── 3. Generic method inference & post-inference incompatibility ──────────────
+
+@test("3. generic method post-inference incompatibility -> E0202 and valid generic inference")
+fn test_generic_method_inference_and_mismatch() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let base_def = "package demo.gen_meth\n" +
+        "struct Selector { bias: i64 }\n" +
+        "impl Selector {\n" +
+        "    fn pick[T](self, first: T, second: T) -> T { return first }\n" +
+        "    fn make_same[T](a: T, b: T) -> T { return b }\n" +
+        "}\n"
+
+    // Instance generic method: T inferred as i64 from first arg, second arg is String -> E0202
+    let bad_inst_src = base_def +
+        "fn bad_inst(s: Selector) -> i64 { return s.pick(1, \"mismatch\") }\n"
+    let bad_inst_hir = lower_source_to_hir(bad_inst_src, "gen_inst_bad.kova", 21, empty_exp, HirTargetLayout.host_default())
+    defer bad_inst_hir.destroy()
+    assert_msg(bad_inst_hir.diags.has_code("E0202"), "generic instance method post-inference mismatch must emit E0202")
+
+    // Static generic method: T inferred as i64 from first arg, second arg is String -> E0202
+    let bad_static_src = base_def +
+        "fn bad_static() -> i64 { return Selector.make_same(10, \"mismatch\") }\n"
+    let bad_static_hir = lower_source_to_hir(bad_static_src, "gen_static_bad.kova", 22, empty_exp, HirTargetLayout.host_default())
+    defer bad_static_hir.destroy()
+    assert_msg(bad_static_hir.diags.has_code("E0202"), "generic static method post-inference mismatch must emit E0202")
+
+    // Valid generic method calls (return type inferred properly as i64 and String)
+    let ok_src = base_def +
+        "fn ok_gen(s: Selector) -> i64 {\n" +
+        "    let a: i64 = s.pick(10, 20)\n" +
+        "    let b: String = s.pick(\"x\", \"y\")\n" +
+        "    let c: i64 = Selector.make_same(3, 4)\n" +
+        "    let _unused: String = b\n" +
+        "    return a + c\n" +
+        "}\n"
+    let ok_hir = lower_source_to_hir(ok_src, "gen_ok.kova", 23, empty_exp, HirTargetLayout.host_default())
+    defer ok_hir.destroy()
+    assert_no_hir_errors(ok_hir, "gen_ok")
+}
+
+// ── 4. Mutable receiver projections (fields, nested fields, arrays, pointers) ─
+
+@test("4. mutable receiver diagnostics on immutable projections -> E0203 and valid mutable projections")
+fn test_mutable_receiver_projections() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let base_def = "package demo.mut_proj\n" +
+        "struct Inner { v: i64 }\n" +
+        "impl Inner {\n" +
+        "    fn mutate(mut self) -> i64 { self.v = self.v + 1; return self.v }\n" +
+        "}\n" +
+        "struct Outer { inner: Inner }\n" +
+        "struct Deep { outer: Outer, items: [Inner; 2] }\n"
+
+    // Immutable nested field: s.inner.mutate() -> E0203
+    let immut_field_src = base_def +
+        "fn bad_field() -> i64 {\n" +
+        "    let s = Outer { inner: Inner { v: 1 } }\n" +
+        "    return s.inner.mutate()\n" +
+        "}\n"
+    let f_hir = lower_source_to_hir(immut_field_src, "immut_field.kova", 31, empty_exp, HirTargetLayout.host_default())
+    defer f_hir.destroy()
+    assert_msg(f_hir.diags.has_code("E0203"), "immutable s.inner.mutate() must emit E0203")
+
+    // Immutable array element: arr[0].mutate() -> E0203
+    let immut_arr_src = base_def +
+        "fn bad_arr() -> i64 {\n" +
+        "    let arr = [Inner { v: 1 }, Inner { v: 2 }]\n" +
+        "    return arr[0].mutate()\n" +
+        "}\n"
+    let a_hir = lower_source_to_hir(immut_arr_src, "immut_arr.kova", 32, empty_exp, HirTargetLayout.host_default())
+    defer a_hir.destroy()
+    assert_msg(a_hir.diags.has_code("E0203"), "immutable arr[0].mutate() must emit E0203")
+
+    // Immutable deeply nested field + array index: d.outer.inner.mutate() and d.items[1].mutate() -> E0203
+    let immut_deep_src = base_def +
+        "fn bad_deep() -> i64 {\n" +
+        "    let d = Deep { outer: Outer { inner: Inner { v: 0 } }, items: [Inner { v: 1 }, Inner { v: 2 }] }\n" +
+        "    let x = d.outer.inner.mutate()\n" +
+        "    let y = d.items[1].mutate()\n" +
+        "    return x + y\n" +
+        "}\n"
+    let d_hir = lower_source_to_hir(immut_deep_src, "immut_deep.kova", 33, empty_exp, HirTargetLayout.host_default())
+    defer d_hir.destroy()
+    assert_eq(count_diag_code(d_hir, "E0203"), 2)
+
+    // Valid mutable nested fields, array elements, mutable pointer, and temporary receiver
+    let ok_mut_src = base_def +
+        "fn ok_mut(p: *mut Inner) -> i64 {\n" +
+        "    let mut s = Outer { inner: Inner { v: 1 } }\n" +
+        "    let a = s.inner.mutate()\n" +
+        "    let mut arr = [Inner { v: 2 }, Inner { v: 3 }]\n" +
+        "    let b = arr[0].mutate()\n" +
+        "    let mut d = Deep { outer: Outer { inner: Inner { v: 4 } }, items: [Inner { v: 5 }, Inner { v: 6 }] }\n" +
+        "    let c = d.outer.inner.mutate()\n" +
+        "    let e = d.items[1].mutate()\n" +
+        "    let f = p.mutate()\n" +
+        "    let g = Inner { v: 9 }.mutate()\n" +
+        "    return a + b + c + e + f + g\n" +
+        "}\n"
+    let ok_hir = lower_source_to_hir(ok_mut_src, "ok_mut.kova", 34, empty_exp, HirTargetLayout.host_default())
+    defer ok_hir.destroy()
+    assert_no_hir_errors(ok_hir, "ok_mut_projections")
+}
+
+// ── 5. Cross-package imported methods (valid calls + arity check stability) ───
+
+@test("5. cross-package imported methods pass valid calls and reject wrong arity without flipping self")
+fn test_imported_method_calls() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let up_src = "package demo.lib_counter\n" +
+        "pub struct Counter { pub value: i64 }\n" +
+        "impl Counter {\n" +
+        "    pub fn new(init: i64) -> Counter { return Counter { value: init } }\n" +
+        "    pub fn add(mut self, delta: i64) -> i64 {\n" +
+        "        self.value = self.value + delta\n" +
+        "        return self.value\n" +
+        "    }\n" +
+        "    pub fn get(self) -> i64 { return self.value }\n" +
+        "}\n"
+    let up_hir = lower_source_to_hir(up_src, "lib_counter.kova", 41, empty_exp, HirTargetLayout.host_default())
+    defer up_hir.destroy()
+    assert_no_hir_errors(up_hir, "up_lib_counter")
+
+    // Valid cross-package static + instance + mut self calls
+    let ok_src = "package demo.app_ok\n" +
+        "import demo.lib_counter.{Counter}\n" +
+        "fn run() -> i64 {\n" +
+        "    let mut c = Counter.new(10)\n" +
+        "    let a = c.add(5)\n" +
+        "    let b = c.get()\n" +
+        "    return a + b\n" +
+        "}\n"
+    let ok_hir = lower_source_to_hir(ok_src, "app_ok.kova", 42, up_hir.exports, HirTargetLayout.host_default())
+    defer ok_hir.destroy()
+    assert_no_hir_errors(ok_hir, "imported_ok")
+
+    // Wrong arity on imported instance method must emit E0202 (not flip self classification)
+    let bad_src = "package demo.app_bad\n" +
+        "import demo.lib_counter.{Counter}\n" +
+        "fn run_bad() -> i64 {\n" +
+        "    let mut c = Counter.new(10)\n" +
+        "    return c.add()\n" +
+        "}\n"
+    let bad_hir = lower_source_to_hir(bad_src, "app_bad.kova", 43, up_hir.exports, HirTargetLayout.host_default())
+    defer bad_hir.destroy()
+    assert_msg(bad_hir.diags.has_code("E0202"), "imported instance method missing arg must emit E0202")
+}
+
+// ── 6. Regression: generic trait methods & dyn Trait method calls ─────────────
+
+@test("6. regression: valid generic methods, trait bound methods, and dyn Trait calls")
+fn test_trait_and_dyn_method_regressions() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo.trait_dyn_reg\n" +
+        "trait Scorer {\n" +
+        "    @no_suspend\n" +
+        "    fn score(self, weight: i64) -> i64\n" +
+        "}\n" +
+        "struct Meter { base: i64 }\n" +
+        "impl Scorer for Meter {\n" +
+        "    @no_suspend\n" +
+        "    fn score(self, weight: i64) -> i64 { return self.base * weight }\n" +
+        "}\n" +
+        "fn eval_generic[T: Scorer](item: T, w: i64) -> i64 {\n" +
+        "    return item.score(w)\n" +
+        "}\n" +
+        "@no_suspend\n" +
+        "fn eval_dyn(obj: dyn Scorer, w: i64) -> i64 {\n" +
+        "    return obj.score(w)\n" +
+        "}\n" +
+        "fn run(d: dyn Scorer) -> i64 {\n" +
+        "    let m = Meter { base: 7 }\n" +
+        "    let a = eval_generic[Meter](m, 2)\n" +
+        "    let b = eval_dyn(d, 3)\n" +
+        "    return a + b\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "trait_dyn_reg.kova", 51, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "trait_dyn_reg")
+
+    // Verify both trait-bound and dyn-sync method call nodes are preserved
+    let mut trait_calls: i64 = 0
+    let mut dyn_sync_calls: i64 = 0
+    let mut i: i64 = 0
+    while i < hir.exprs.len() {
+        let e = hir.exprs.index_get(i)
+        if e.kind == HIR_EXPR_METHOD_CALL && (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+            trait_calls += 1
+            if (e.flags & HIR_EFLAG_DYN_SYNC) != 0 {
+                dyn_sync_calls += 1
+            }
+        }
+        i += 1
+    }
+    assert_msg(trait_calls >= 2, "expected at least 2 trait/dyn method calls")
+    assert_msg(dyn_sync_calls >= 1, "expected at least 1 dyn sync method call")
+}

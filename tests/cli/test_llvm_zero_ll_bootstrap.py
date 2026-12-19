@@ -57,6 +57,37 @@ pub fn signed_min() -> i64 { return -9223372036854775808 }
         inputs = [line for line in log.splitlines() if line.startswith("kova llvm input: ")]
         self.assertCountEqual(inputs, [f"{PIR_MODULE} cgu={index}/{cgus}" for index in range(cgus)])
 
+    def test_debug_parallel_deep_left_operands(self):
+        # A Debug compiler used to recurse through lil_expr + lil_operand
+        # for every operator, exhausting an 8 MiB CGU worker stack.
+        source = self.directory / "left_spine.kova"
+        output = self.directory / ("spine.exe" if os.name == "nt" else "spine")
+        chain = "x" + " + x - 1" * 64
+        functions = "\n".join(f"fn deep{i}(x: i64) -> i64 {{ return {chain} }}" for i in range(8))
+        checks = "\n".join(f"    assert_eq(deep{i}(2), 66)" for i in range(8))
+        source.write_text(functions + """
+fn observe(n: i64) -> i64 { println(f"seen {n}"); return n }
+fn skipped() -> bool { println("unexpected"); return false }
+fn rotate(x: u64) -> u64 { return ((x << 8) | (x >> 56)) | 1 }
+fn main() -> i64 {
+""" + checks + """
+    assert_eq(observe(10) - observe(3) - observe(2), 5)
+    assert((true || skipped()) && true)
+    assert((false && skipped()) || true)
+    let n: i64 = 1
+    assert_eq(n.wrapping_add(3).wrapping_mul(2) - 1, 7)
+    assert(rotate(1) == 257)
+    return 0
+}
+""", encoding="utf-8")
+        env = dict(self.trace, KEEL_CGU_MODE="consistent-hash", KEEL_CGU_COUNT="4", KEEL_CGU_JOBS="3")
+        trace = self.command(self.compiler, "build", source, "--verify-llvm", "-O0", "-o", output,
+                             env=env, read=True)
+        self.assert_in_memory(trace, cgus=4)
+        self.assertEqual(self.command(output, read=True).splitlines(), ["seen 10", "seen 3", "seen 2"])
+        ir = self.command(self.compiler, "check", source, "--emit-llvm", "-O0", read=True)
+        self.assertIn("call i64 @llvm.fshl.i64", ir)
+
     def test_release_native_link_builds_a_module_in_memory(self):
         source = self.directory / "main.kova"
         source.write_text("fn main() -> i64 { return 0 }\n", encoding="utf-8")
@@ -97,13 +128,17 @@ pub fn signed_min() -> i64 { return -9223372036854775808 }
                     )
                     assembly = self.directory / f"{triple}.ll"
                     assembly.write_text(ir, encoding="utf-8")
+                    # Ask Clang to emit reproducible COFF instead of masking
+                    # timestamp bytes after compilation. Keep native Kova's
+                    # byte comparison independent of the foreign inspector.
+                    coff = triple == "x86_64-pc-windows-msvc"
+                    options = ("-Xclang", "-mno-incremental-linker-compatible") if coff else ()
                     for _ in range(2):
-                        self.command(clang, f"--target={triple}", "-x", "ir", "-c", assembly, "-o", output)
+                        self.command(clang, f"--target={triple}", *options, "-x", "ir", "-c", assembly, "-o", output)
                         artifacts.append(output.read_bytes())
+                        if coff:
+                            self.assertEqual(artifacts[-1][4:8], bytes(4), "COFF TimeDateStamp")
                 self.assertTrue(artifacts[0].startswith(magic))
-                if triple == "x86_64-pc-windows-msvc":
-                    # Clang can stamp each COFF header with a different Unix second.
-                    artifacts = [obj[:4] + b"\0" * 4 + obj[8:] for obj in artifacts]
                 self.assertEqual(*artifacts)
                 info = self.command(readobj, "--file-headers", "--symbols", output, read=True)
                 self.assertIn(machine, info)
@@ -172,6 +207,35 @@ pub fn relay_wide(value: Wide) -> Wide { return value }
                 byval = triple in ("x86_64-unknown-linux-gnu", "wasm32-unknown-unknown")
                 self.assertEqual("ptr byval(" in signature[0], byval, signature[0])
                 self.assert_in_memory(ir)
+
+    def test_imported_stackless_initializer_preserves_aggregate_and_tail(self):
+        project = self.directory / "split_abi"
+        provider = project / "src" / "provider"
+        provider.mkdir(parents=True)
+        (project / "mod.kova").write_text(
+            'Mod { name: "split_abi", version: "0.1.0", paths: ["src", "mod.kova"] }\n'
+        )
+        # A 24-byte value crosses the AAPCS64 indirect argument threshold.
+        (provider / "provider.kova").write_text("""package split_abi.provider
+pub struct Triple { pub a: i64, pub b: i64, pub c: i64 }
+pub fn resume_sum(t: Triple, tail: i64, op: fn(i64) -> i64) -> i64 {
+    return t.a + t.b + t.c + op(tail)
+}
+""")
+        (project / "src" / "main.kova").write_text("""package split_abi.app
+import provider
+fn caller() -> i64 {
+    let t = Triple { a: 1, b: 2, c: 4 }
+    return resume_sum(t, 8, |x: i64| { x * 2 })
+}
+fn main() -> void { print_i64(caller()) }
+""")
+        output = self.directory / ("aggregate.exe" if os.name == "nt" else "aggregate")
+        for mode in ("--opt=0", "--release"):
+            with self.subTest(mode=mode):
+                self.command(self.compiler, "build", project, "--backend=llvm", mode,
+                             "--global-cache-dir", project / "cache", "-o", output)
+                self.assertEqual(self.command(output, read=True).splitlines(), ["23"])
 
     def test_stackless_coroutine_runs_in_release(self):
         source = self.coroutine_source()

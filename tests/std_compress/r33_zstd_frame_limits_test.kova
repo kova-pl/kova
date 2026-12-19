@@ -1,0 +1,384 @@
+//! Unit tests for consistent Zstandard data-frame quota enforcement across
+//! native (`libzstd`) and pure-Kova decompression backends.
+
+package tests.std_compress.r33_zstd_frame_limits_test
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.compress
+
+fn fail_bytes() -> Bytes {
+    assert_eq(0, 1)
+    return Bytes.new()
+}
+
+fn is_quota_exceeded[T](move res: Result[T, CompressErr]) -> bool {
+    return match res {
+        Err(CompressErr.QuotaExceeded) => true,
+        _ => false,
+    }
+}
+
+fn is_unsupported[T](move res: Result[T, CompressErr]) -> bool {
+    return match res {
+        Err(CompressErr.Unsupported) => true,
+        _ => false,
+    }
+}
+
+fn is_malformed[T](move res: Result[T, CompressErr]) -> bool {
+    return match res {
+        Err(CompressErr.Malformed) => true,
+        _ => false,
+    }
+}
+
+fn push_u8(mut b: Bytes, v: i64) -> void {
+    b.push_byte(builtin.lossy_to[u8](v & 255)) catch { assert_eq(0, 1) }
+}
+
+fn push_le24(mut b: Bytes, v: i64) -> void {
+    push_u8(mut b, v & 255)
+    push_u8(mut b, (v >> 8) & 255)
+    push_u8(mut b, (v >> 16) & 255)
+}
+
+fn push_le32(mut b: Bytes, v: i64) -> void {
+    push_u8(mut b, v & 255)
+    push_u8(mut b, (v >> 8) & 255)
+    push_u8(mut b, (v >> 16) & 255)
+    push_u8(mut b, (v >> 24) & 255)
+}
+
+fn append_zstd_magic(mut out: Bytes) -> void {
+    push_u8(mut out, 0x28)
+    push_u8(mut out, 0xb5)
+    push_u8(mut out, 0x2f)
+    push_u8(mut out, 0xfd)
+}
+
+fn append_skippable_frame(mut out: Bytes, variant: i64, payload: []u8) -> void {
+    // RFC 8878 §3.1.2: magic 0x184D2A50..0x184D2A5F (little-endian), 4-byte size, user data.
+    push_u8(mut out, 0x50 | (variant & 0x0f))
+    push_u8(mut out, 0x2a)
+    push_u8(mut out, 0x4d)
+    push_u8(mut out, 0x18)
+    push_le32(mut out, payload.len())
+    out.append_bytes(payload) catch { assert_eq(0, 1) }
+}
+
+// Builds a valid RFC 8878 single-segment raw-block frame with known 1-byte content size
+// (requires `payload.len() <= 255`, no checksum).
+fn append_known_size_raw_frame(mut out: Bytes, payload: []u8) -> void {
+    append_zstd_magic(mut out)
+    // Single_Segment_Flag = 1 (0x20), FCS_Field_Size = 0 (1-byte FCS), no checksum, no dict.
+    push_u8(mut out, 0x20)
+    push_u8(mut out, payload.len())
+    // Last_Block = 1, Block_Type = 0 (Raw), Block_Size = payload.len()
+    push_le24(mut out, (payload.len() << 3) | 1)
+    out.append_bytes(payload) catch { assert_eq(0, 1) }
+}
+
+// Builds a valid RFC 8878 raw-block frame with explicit Window_Descriptor and unknown content size.
+// `window_code = 0` -> 1024 B window; `window_code = 16` -> 4096 B window.
+fn append_windowed_raw_frame(mut out: Bytes, window_code: i64, payload: []u8) -> void {
+    append_zstd_magic(mut out)
+    // Single_Segment_Flag = 0, FCS_Field_Size = 0 (unknown size), no checksum, no dict.
+    push_u8(mut out, 0x00)
+    push_u8(mut out, window_code)
+    push_le24(mut out, (payload.len() << 3) | 1)
+    out.append_bytes(payload) catch { assert_eq(0, 1) }
+}
+
+// Builds a single-segment raw-block frame declaring a 1-byte non-zero Dictionary_ID.
+fn append_dict_raw_frame(mut out: Bytes, dict_id: i64, payload: []u8) -> void {
+    append_zstd_magic(mut out)
+    // Single_Segment_Flag = 1 (0x20), Dictionary_ID_Flag = 1 (1-byte dict ID).
+    push_u8(mut out, 0x21)
+    push_u8(mut out, dict_id)
+    push_u8(mut out, payload.len())
+    push_le24(mut out, (payload.len() << 3) | 1)
+    out.append_bytes(payload) catch { assert_eq(0, 1) }
+}
+
+@test("single Zstd frame enforces window, dictionary, output, and entry limits")
+fn single_frame_limits_test() -> void {
+    let payload = Bytes.from_str("single-frame-zstd-payload") catch { fail_bytes() }
+    defer payload.drop()
+    let comp = zstd_compress_bytes(payload.as_slice()) catch { fail_bytes() }
+    defer comp.drop()
+
+    // Exact max_entries = 1 and unlimited semantics (0 and -1) all succeed.
+    let lim_one = DecompressLimits.default().with_entries(1)
+    let dec1 = zstd_decompress_bytes(comp.as_slice(), lim_one) catch { fail_bytes() }
+    defer dec1.drop()
+    assert(dec1.eq(payload.as_slice()))
+
+    let lim_zero = DecompressLimits.default().with_entries(0)
+    let dec0 = zstd_decompress_bytes(comp.as_slice(), lim_zero) catch { fail_bytes() }
+    defer dec0.drop()
+    assert(dec0.eq(payload.as_slice()))
+
+    let lim_neg = DecompressLimits.default().with_entries(-1)
+    let dec_neg = zstd_decompress_bytes(comp.as_slice(), lim_neg) catch { fail_bytes() }
+    defer dec_neg.drop()
+    assert(dec_neg.eq(payload.as_slice()))
+
+    // Single frame window limit boundary (window_code = 16 -> 4096 B).
+    let win_payload = Bytes.from_str("win-ok") catch { fail_bytes() }
+    defer win_payload.drop()
+    let mut win_frame = Bytes.with_capacity(32)
+    defer win_frame.drop()
+    append_windowed_raw_frame(mut win_frame, 16, win_payload.as_slice())
+
+    let win_exact = DecompressLimits.strict(ByteSize.b(64), 1024, ByteSize.b(4096)).with_entries(1)
+    let win_dec = zstd_decompress_bytes(win_frame.as_slice(), win_exact) catch { fail_bytes() }
+    defer win_dec.drop()
+    assert(win_dec.eq(win_payload.as_slice()))
+
+    let win_tight = DecompressLimits.strict(ByteSize.b(64), 1024, ByteSize.b(4095)).with_entries(1)
+    assert(is_quota_exceeded(zstd_decompress_bytes(win_frame.as_slice(), win_tight)))
+
+    // Single frame non-zero Dictionary_ID returns Unsupported.
+    let mut dict_frame = Bytes.with_capacity(32)
+    defer dict_frame.drop()
+    append_dict_raw_frame(mut dict_frame, 7, win_payload.as_slice())
+    assert(is_unsupported(zstd_decompress_bytes(dict_frame.as_slice(), DecompressLimits.default())))
+
+    // Single frame known content size over max_output_bytes returns QuotaExceeded.
+    let tight_out = DecompressLimits.bounded(ByteSize.b(builtin.lossy_to[u64](payload.len() - 1)))
+    assert(is_quota_exceeded(zstd_decompress_bytes(comp.as_slice(), tight_out)))
+}
+
+@test("concatenated Zstd frames enforce max_entries boundary and unlimited semantics")
+fn concatenated_frames_entry_quota_test() -> void {
+    let p1 = Bytes.from_str("alpha-") catch { fail_bytes() }
+    defer p1.drop()
+    let p2 = Bytes.from_str("beta-") catch { fail_bytes() }
+    defer p2.drop()
+    let p3 = Bytes.from_str("gamma") catch { fail_bytes() }
+    defer p3.drop()
+
+    let f1 = zstd_compress_bytes(p1.as_slice()) catch { fail_bytes() }
+    defer f1.drop()
+    let f2 = zstd_compress_bytes(p2.as_slice()) catch { fail_bytes() }
+    defer f2.drop()
+    let f3 = zstd_compress_bytes(p3.as_slice()) catch { fail_bytes() }
+    defer f3.drop()
+
+    let mut two_frames = Bytes.with_capacity(f1.len() + f2.len())
+    defer two_frames.drop()
+    two_frames.append_bytes(f1.as_slice()) catch { assert_eq(0, 1) }
+    two_frames.append_bytes(f2.as_slice()) catch { assert_eq(0, 1) }
+
+    let expect_two = Bytes.from_str("alpha-beta-") catch { fail_bytes() }
+    defer expect_two.drop()
+
+    let lim2 = DecompressLimits.default().with_entries(2)
+    let dec2 = zstd_decompress_bytes(two_frames.as_slice(), lim2) catch { fail_bytes() }
+    defer dec2.drop()
+    assert(dec2.eq(expect_two.as_slice()))
+
+    let lim1 = DecompressLimits.default().with_entries(1)
+    assert(is_quota_exceeded(zstd_decompress_bytes(two_frames.as_slice(), lim1)))
+
+    // max_entries <= 0 preserves unlimited frame count semantics.
+    let lim_zero = DecompressLimits.default().with_entries(0)
+    let dec_zero = zstd_decompress_bytes(two_frames.as_slice(), lim_zero) catch { fail_bytes() }
+    defer dec_zero.drop()
+    assert(dec_zero.eq(expect_two.as_slice()))
+
+    let lim_neg = DecompressLimits.default().with_entries(-3)
+    let dec_neg = zstd_decompress_bytes(two_frames.as_slice(), lim_neg) catch { fail_bytes() }
+    defer dec_neg.drop()
+    assert(dec_neg.eq(expect_two.as_slice()))
+
+    // Three concatenated frames succeed at max_entries == 3 and fail at max_entries == 2.
+    let mut three_frames = Bytes.with_capacity(two_frames.len() + f3.len())
+    defer three_frames.drop()
+    three_frames.append_bytes(two_frames.as_slice()) catch { assert_eq(0, 1) }
+    three_frames.append_bytes(f3.as_slice()) catch { assert_eq(0, 1) }
+
+    let expect_three = Bytes.from_str("alpha-beta-gamma") catch { fail_bytes() }
+    defer expect_three.drop()
+
+    let lim3 = DecompressLimits.default().with_entries(3)
+    let dec3 = zstd_decompress_bytes(three_frames.as_slice(), lim3) catch { fail_bytes() }
+    defer dec3.drop()
+    assert(dec3.eq(expect_three.as_slice()))
+
+    assert(is_quota_exceeded(zstd_decompress_bytes(three_frames.as_slice(), lim2)))
+}
+
+@test("skippable frames do not count toward max_entries and do not bypass later checks")
+fn skippable_frames_policy_and_validation_test() -> void {
+    let skip_meta = Bytes.from_str("skip-meta") catch { fail_bytes() }
+    defer skip_meta.drop()
+    let p1 = Bytes.from_str("hello-") catch { fail_bytes() }
+    defer p1.drop()
+    let p2 = Bytes.from_str("world") catch { fail_bytes() }
+    defer p2.drop()
+
+    let f1 = zstd_compress_bytes(p1.as_slice()) catch { fail_bytes() }
+    defer f1.drop()
+    let f2 = zstd_compress_bytes(p2.as_slice()) catch { fail_bytes() }
+    defer f2.drop()
+
+    // Skippable + Data1 + Skippable + Data2 + Skippable -> only 2 data frames counted.
+    let mut interleaved = Bytes.with_capacity(128)
+    defer interleaved.drop()
+    append_skippable_frame(mut interleaved, 0, skip_meta.as_slice())
+    interleaved.append_bytes(f1.as_slice()) catch { assert_eq(0, 1) }
+    append_skippable_frame(mut interleaved, 15, skip_meta.as_slice())
+    interleaved.append_bytes(f2.as_slice()) catch { assert_eq(0, 1) }
+    append_skippable_frame(mut interleaved, 3, skip_meta.as_slice())
+
+    let expect_hw = Bytes.from_str("hello-world") catch { fail_bytes() }
+    defer expect_hw.drop()
+
+    let lim2 = DecompressLimits.default().with_entries(2)
+    let dec_hw = zstd_decompress_bytes(interleaved.as_slice(), lim2) catch { fail_bytes() }
+    defer dec_hw.drop()
+    assert(dec_hw.eq(expect_hw.as_slice()))
+
+    let lim1 = DecompressLimits.default().with_entries(1)
+    assert(is_quota_exceeded(zstd_decompress_bytes(interleaved.as_slice(), lim1)))
+
+    // Leading skippable frame must NOT bypass window limit on following data frame.
+    let mut skip_then_win = Bytes.with_capacity(64)
+    defer skip_then_win.drop()
+    append_skippable_frame(mut skip_then_win, 1, skip_meta.as_slice())
+    append_windowed_raw_frame(mut skip_then_win, 16, p1.as_slice())
+
+    let win_ok = DecompressLimits.strict(ByteSize.b(64), 1024, ByteSize.b(4096)).with_entries(1)
+    let dec_sw = zstd_decompress_bytes(skip_then_win.as_slice(), win_ok) catch { fail_bytes() }
+    defer dec_sw.drop()
+    assert(dec_sw.eq(p1.as_slice()))
+
+    let win_bad = DecompressLimits.strict(ByteSize.b(64), 1024, ByteSize.b(4095)).with_entries(1)
+    assert(is_quota_exceeded(zstd_decompress_bytes(skip_then_win.as_slice(), win_bad)))
+
+    // Leading skippable frame must NOT bypass dictionary rejection on following data frame.
+    let mut skip_then_dict = Bytes.with_capacity(64)
+    defer skip_then_dict.drop()
+    append_skippable_frame(mut skip_then_dict, 2, skip_meta.as_slice())
+    append_dict_raw_frame(mut skip_then_dict, 9, p2.as_slice())
+    assert(is_unsupported(zstd_decompress_bytes(skip_then_dict.as_slice(), DecompressLimits.default())))
+}
+
+@test("later concatenated frames enforce window, dictionary, and cumulative output budgets")
+fn later_frame_window_dict_and_output_budgets_test() -> void {
+    let p1 = Bytes.from_str("123456") catch { fail_bytes() }
+    defer p1.drop()
+    let p2 = Bytes.from_str("7890") catch { fail_bytes() }
+    defer p2.drop()
+    let expect_10 = Bytes.from_str("1234567890") catch { fail_bytes() }
+    defer expect_10.drop()
+
+    // 1. Second frame window exceeds max_window_bytes while first frame fits.
+    let mut small_then_large_win = Bytes.with_capacity(64)
+    defer small_then_large_win.drop()
+    append_known_size_raw_frame(mut small_then_large_win, p1.as_slice())
+    append_windowed_raw_frame(mut small_then_large_win, 16, p2.as_slice())
+
+    let win_4k = DecompressLimits.strict(ByteSize.b(64), 1024, ByteSize.b(4096)).with_entries(2)
+    let dec_4k = zstd_decompress_bytes(small_then_large_win.as_slice(), win_4k) catch { fail_bytes() }
+    defer dec_4k.drop()
+    assert(dec_4k.eq(expect_10.as_slice()))
+
+    let win_2k = DecompressLimits.strict(ByteSize.b(64), 1024, ByteSize.b(2048)).with_entries(2)
+    assert(is_quota_exceeded(zstd_decompress_bytes(small_then_large_win.as_slice(), win_2k)))
+
+    // 2. Second frame declares non-zero Dictionary_ID -> Unsupported.
+    let mut ok_then_dict = Bytes.with_capacity(64)
+    defer ok_then_dict.drop()
+    append_known_size_raw_frame(mut ok_then_dict, p1.as_slice())
+    append_dict_raw_frame(mut ok_then_dict, 5, p2.as_slice())
+    assert(is_unsupported(zstd_decompress_bytes(ok_then_dict.as_slice(), DecompressLimits.default())))
+
+    // 3. Cumulative known content size budget: 6 + 4 = 10 succeeds at 10, fails at 9.
+    let mut two_known = Bytes.with_capacity(64)
+    defer two_known.drop()
+    append_known_size_raw_frame(mut two_known, p1.as_slice())
+    append_known_size_raw_frame(mut two_known, p2.as_slice())
+
+    let lim_out_10 = DecompressLimits.strict(ByteSize.b(10), 1024, ByteSize.b(4096)).with_entries(2)
+    let dec_k10 = zstd_decompress_bytes(two_known.as_slice(), lim_out_10) catch { fail_bytes() }
+    defer dec_k10.drop()
+    assert(dec_k10.eq(expect_10.as_slice()))
+
+    let lim_out_9 = DecompressLimits.strict(ByteSize.b(9), 1024, ByteSize.b(4096)).with_entries(2)
+    assert(is_quota_exceeded(zstd_decompress_bytes(two_known.as_slice(), lim_out_9)))
+
+    // 4. Unknown content size frames remain bounded by actual decoded output budget.
+    let mut two_unknown = Bytes.with_capacity(64)
+    defer two_unknown.drop()
+    append_windowed_raw_frame(mut two_unknown, 0, p1.as_slice())
+    append_windowed_raw_frame(mut two_unknown, 0, p2.as_slice())
+
+    let dec_u10 = zstd_decompress_bytes(two_unknown.as_slice(), lim_out_10) catch { fail_bytes() }
+    defer dec_u10.drop()
+    assert(dec_u10.eq(expect_10.as_slice()))
+    assert(is_quota_exceeded(zstd_decompress_bytes(two_unknown.as_slice(), lim_out_9)))
+
+    // 5. Mixed known + unknown content size frames respect total output budget.
+    let mut mixed_known_unknown = Bytes.with_capacity(64)
+    defer mixed_known_unknown.drop()
+    append_known_size_raw_frame(mut mixed_known_unknown, p1.as_slice())
+    append_windowed_raw_frame(mut mixed_known_unknown, 0, p2.as_slice())
+
+    let dec_m10 = zstd_decompress_bytes(mixed_known_unknown.as_slice(), lim_out_10) catch { fail_bytes() }
+    defer dec_m10.drop()
+    assert(dec_m10.eq(expect_10.as_slice()))
+    assert(is_quota_exceeded(zstd_decompress_bytes(mixed_known_unknown.as_slice(), lim_out_9)))
+}
+
+@test("zstd_decompress_into honors [start, end) range, output prefix, and malformed framing")
+fn zstd_slice_range_prefix_and_malformed_test() -> void {
+    let skip_tag = Bytes.from_str("hdr") catch { fail_bytes() }
+    defer skip_tag.drop()
+    let p1 = Bytes.from_str("part1-") catch { fail_bytes() }
+    defer p1.drop()
+    let p2 = Bytes.from_str("part2") catch { fail_bytes() }
+    defer p2.drop()
+
+    let f1 = zstd_compress_bytes(p1.as_slice()) catch { fail_bytes() }
+    defer f1.drop()
+    let f2 = zstd_compress_bytes(p2.as_slice()) catch { fail_bytes() }
+    defer f2.drop()
+
+    // Wrap valid frames in non-Zstd guard bytes outside `[start, end)`.
+    let mut framed = Bytes.with_capacity(128)
+    defer framed.drop()
+    push_u8(mut framed, 0xff)
+    push_u8(mut framed, 0xee)
+    push_u8(mut framed, 0xdd)
+    let start = framed.len()
+    append_skippable_frame(mut framed, 4, skip_tag.as_slice())
+    framed.append_bytes(f1.as_slice()) catch { assert_eq(0, 1) }
+    framed.append_bytes(f2.as_slice()) catch { assert_eq(0, 1) }
+    let end = framed.len()
+    push_u8(mut framed, 0xaa)
+    push_u8(mut framed, 0xbb)
+
+    // Existing output prefix is preserved and excluded from the 11-byte decompressed output quota.
+    let mut out = Bytes.from_str("PREFIX:") catch { fail_bytes() }
+    defer out.drop()
+    let lim_ok = DecompressLimits.strict(ByteSize.b(11), 1024, ByteSize.b(16777216)).with_entries(2)
+    zstd_decompress_into(mut out, framed.as_slice(), start, end, lim_ok) catch { assert_eq(0, 1); return }
+
+    let expected = Bytes.from_str("PREFIX:part1-part2") catch { fail_bytes() }
+    defer expected.drop()
+    assert(out.eq(expected.as_slice()))
+
+    // Exceeding max_entries on `[start, end)` returns QuotaExceeded.
+    let mut out_err = Bytes.from_str("KEEP:") catch { fail_bytes() }
+    defer out_err.drop()
+    let lim_one = DecompressLimits.strict(ByteSize.b(11), 1024, ByteSize.b(16777216)).with_entries(1)
+    assert(is_quota_exceeded(zstd_decompress_into(mut out_err, framed.as_slice(), start, end, lim_one)))
+
+    // Trailing garbage inside `[start, end)` returns Malformed.
+    let mut out_bad = Bytes.new()
+    defer out_bad.drop()
+    assert(is_malformed(zstd_decompress_into(mut out_bad, framed.as_slice(), start, end + 1, lim_ok)))
+}

@@ -93,7 +93,7 @@ typedef struct keel_llvm_bridge_link_options {
  * a caller-owned handle and retains its own target configuration. On failure
  * it clears out_cgu when supplied. Use a handle from one thread at a time.
  *
- * Use create, load_ir or begin_module/finish_module, optional optimization and
+ * Use create, load_ir or lower_pir, optional optimization and
  * emissions, then destroy. After create
  * and before load_ir, get_target_info can be called to build target-specific
  * IR. It requires out_target and returns the resolved triple and LLVM data
@@ -154,6 +154,30 @@ enum {
     KEEL_LLVM_BRIDGE_SANITIZER_THREAD = 2
 };
 
+enum {
+    KEEL_LLVM_BRIDGE_PIR_FLAG_ENTRY           = 1u << 0,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_LINE_TABLES     = 1u << 1,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_SHARED          = 1u << 2,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_EXPORT_ONLY     = 1u << 3,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_PACKAGE_OBJECT  = 1u << 4,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_COFF_EXE        = 1u << 5,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_TLS_PIC         = 1u << 6,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_BENCH_PROFILE   = 1u << 7,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_LEGACY_SPAWN    = 1u << 8,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_COMPACT_WASM    = 1u << 9,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES = 1u << 10,
+    KOVA_OBS_PIR_FLAG_OFF                     = 1u << 11
+};
+
+typedef struct keel_llvm_bridge_pir_options {
+    uint32_t opt_level;           /* 0, 2, 3, 4(Os), 5(Oz) */
+    uint32_t flags;               /* KEEL_LLVM_BRIDGE_PIR_FLAG_* bitmask */
+    uint32_t sanitizer;           /* KEEL_LLVM_BRIDGE_SANITIZER_* */
+    uint32_t shard_fn_count;      /* 0 => define all non-extern/non-imported funcs */
+    const uint32_t *shard_fn_ids; /* sorted FuncId subset to define in this CGU */
+    const char *module_name;      /* nullable -> "<pir>" */
+} keel_llvm_bridge_pir_options;
+
 #ifndef KEEL_LLVM_BRIDGE_USE_STUBS
 /* Executables using object emission or linking must dispatch
  * "__internal_llvm_worker <request>" to this function and return its exit code.
@@ -184,19 +208,13 @@ keel_llvm_bridge_status keel_llvm_bridge_cgu_get_target_info(
 keel_llvm_bridge_status keel_llvm_bridge_cgu_load_ir(
     keel_llvm_bridge_cgu *cgu, const char *ir, size_t ir_size,
     keel_llvm_bridge_error *error);
-/* Begin construction of a target-configured module. The output is a borrowed
- * LLVMModuleRef (the void pointer keeps LLVM headers out of this ABI). Build
- * into it with the LLVM C API, disposing builders before finish_module.
- * Never dispose the module or its context. The borrow ends at finish_module
- * or destroy. finish_module verifies the module and closes it to mutation.
+/* Lower an immutable zero-copy CBPIR v1 binary blob directly into the CGU's
+ * LLVM module via llvm::IRBuilder, bypassing textual IR parsing. Transitions
+ * the CGU from Created to Loaded and verifies the resulting LLVM module.
  */
-keel_llvm_bridge_status keel_llvm_bridge_cgu_begin_module(
-    keel_llvm_bridge_cgu *cgu, const char *name, void **out_module, keel_llvm_bridge_error *error);
-/* Borrow the immutable, versioned LLVM C API dispatch table used by the
- * compiler's module builder. An unsupported version returns NULL. */
-const void *keel_llvm_bridge_module_api(uint32_t version);
-keel_llvm_bridge_status keel_llvm_bridge_cgu_finish_module(
-    keel_llvm_bridge_cgu *cgu, keel_llvm_bridge_error *error);
+keel_llvm_bridge_status keel_llvm_bridge_cgu_lower_pir(
+    keel_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
+    const keel_llvm_bridge_pir_options *options, keel_llvm_bridge_error *error);
 /* Load bitcode with an empty triple and data layout into a native CGU.
  * The caller must supply IR lowered for a portable 64-bit native ABI. */
 keel_llvm_bridge_status keel_llvm_bridge_cgu_load_portable_bitcode(
@@ -232,6 +250,16 @@ keel_llvm_bridge_status keel_llvm_bridge_jitlink_hotpatch(
     const char *entry_symbol, uint32_t slot_index, uint64_t addr_hint,
     uint64_t *out_entry_addr, uint64_t *out_epoch,
     keel_llvm_bridge_error *error);
+/* Link and execute native relocatable objects in memory using LLVM ORC JITLink
+ * inside a forked child process, isolating exit/signals/stdio from the host. */
+keel_llvm_bridge_status keel_llvm_bridge_jit_run_objects(
+    const char *const *object_paths,
+    size_t object_count,
+    const char *runtime_dylib_path,
+    int argc,
+    const char *const *argv,
+    int *out_exit_code,
+    char *error_buf);
 #else
 /* Standalone compile/link smoke tests can opt in to these temporary stubs. */
 static inline keel_llvm_bridge_status keel_llvm_bridge_stub_error(keel_llvm_bridge_error *error)
@@ -332,27 +360,15 @@ static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_load_ir(
     return keel_llvm_bridge_stub_error(error);
 }
 
-static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_begin_module(
-    keel_llvm_bridge_cgu *cgu, const char *name, void **out_module, keel_llvm_bridge_error *error)
+static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_lower_pir(
+    keel_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
+    const keel_llvm_bridge_pir_options *options, keel_llvm_bridge_error *error)
 {
     (void)cgu;
-    (void)name;
-    if (out_module != NULL)
-        *out_module = NULL;
+    (void)pir_blob;
+    (void)pir_size;
+    (void)options;
     return keel_llvm_bridge_stub_error(error);
-}
-
-static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_finish_module(
-    keel_llvm_bridge_cgu *cgu, keel_llvm_bridge_error *error)
-{
-    (void)cgu;
-    return keel_llvm_bridge_stub_error(error);
-}
-
-static inline const void *keel_llvm_bridge_module_api(uint32_t version)
-{
-    (void)version;
-    return NULL;
 }
 
 static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_optimize(
@@ -447,6 +463,28 @@ static inline keel_llvm_bridge_status keel_llvm_bridge_jitlink_hotpatch(
     if (out_entry_addr != NULL) *out_entry_addr = 0;
     if (out_epoch != NULL) *out_epoch = 0;
     return keel_llvm_bridge_stub_error(error);
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_jit_run_objects(
+    const char *const *object_paths,
+    size_t object_count,
+    const char *runtime_dylib_path,
+    int argc,
+    const char *const *argv,
+    int *out_exit_code,
+    char *error_buf)
+{
+    (void)object_paths;
+    (void)object_count;
+    (void)runtime_dylib_path;
+    (void)argc;
+    (void)argv;
+    if (out_exit_code != NULL) *out_exit_code = 0;
+    if (error_buf != NULL) {
+        const char message[] = "LLVM bridge implementation unavailable";
+        memcpy(error_buf, message, sizeof(message));
+    }
+    return KEEL_LLVM_BRIDGE_UNAVAILABLE;
 }
 #endif
 

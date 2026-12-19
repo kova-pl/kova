@@ -1,0 +1,318 @@
+//! Regression tests for HTTP exchange body_bytes validation and single-pass
+//! tracestate assembly across single-line, multi-line, invalid, and bounded
+//! limit configurations.
+
+package main
+
+import std.bytes.{Bytes}
+import std.fmt.{fmt_i64}
+import std.http
+import std.obs.trace.{format_tracestate, parse_traceparent}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+
+const TEST_TIMEOUT_NS: i64 = 12000000000
+const TRACE_PARENT: String = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+
+fn test_timeouts() -> HttpTimeouts {
+    return HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
+}
+
+struct TraceEchoHandler {}
+
+impl HttpPeerHandler for TraceEchoHandler {
+    fn handle(self, move request: HttpRequest, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
+        if request.path == "/zero" {
+            return Ok(HttpResponse.ok(""))
+        }
+        let Some(trace) = scope.trace else { return Ok(HttpResponse.ok("no-trace")) }
+        let body = match trace.state {
+            Some(state) => "some:" + format_tracestate(state),
+            None => "none",
+        }
+        return Ok(HttpResponse.ok(body))
+    }
+}
+
+struct CountingRejectHandler {
+    calls: Channel[i64],
+}
+
+impl HttpPeerHandler for CountingRejectHandler {
+    fn handle(self, move request: HttpRequest, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
+        self.calls.send(1) catch {}
+        return Ok(HttpResponse.ok("unexpected"))
+    }
+}
+
+fn build_multiline_tracestate_headers(count: i64) -> String {
+    let mut out = Bytes.new()
+    defer out.drop()
+    out.append_str("traceparent: ") catch { assert(false) }
+    out.append_str(TRACE_PARENT) catch { assert(false) }
+    let mut i = 0
+    while i < count {
+        out.append_str("\r\ntracestate: k") catch { assert(false) }
+        out.append_str(fmt_i64(i)) catch { assert(false) }
+        out.append_str("=v") catch { assert(false) }
+        out.append_str(fmt_i64(i)) catch { assert(false) }
+        i += 1
+    }
+    return out.to_str() catch { assert(false); return "" }
+}
+
+fn build_expected_tracestate(count: i64) -> String {
+    let mut out = Bytes.new()
+    defer out.drop()
+    let mut i = 0
+    while i < count {
+        if i > 0 {
+            out.push_byte(44) catch { assert(false) }
+        }
+        out.push_byte(107) catch { assert(false) }
+        out.append_str(fmt_i64(i)) catch { assert(false) }
+        out.append_str("=v") catch { assert(false) }
+        out.append_str(fmt_i64(i)) catch { assert(false) }
+        i += 1
+    }
+    return out.to_str() catch { assert(false); return "" }
+}
+
+fn check_valid_tracestate_exchange() -> Result[void, HttpErr] {
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let workers = TaskMgr.isolated(1, 4)
+    defer workers.destroy()
+    let shutdown = ServerShutdown.create()?
+    defer shutdown.close()
+
+    let mut server = HttpServer.bind_loopback()?
+    let port = server.port()
+    assert(runner.spawn(move || {
+        defer server.close()
+        assert_msg(server.serve_with_shutdown(shutdown, workers, test_timeouts(), TraceEchoHandler {}).is_ok(),
+            "serve valid tracestate")
+    }).is_ok())
+    defer shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
+
+    // 1. Valid single-line tracestate with OWS.
+    let single = HttpClientConn.connect_loopback(port)?
+    defer single.close()
+    single.set_timeouts(test_timeouts())
+    let single_res = single.request_with_headers(.Get, "/single",
+        "traceparent: " + TRACE_PARENT + "\r\ntracestate:   vendor=ready\t ", "", "")?
+    assert_eq(single_res.status, 200)
+    assert_eq(single_res.body_text()?, "some:vendor=ready")
+    assert(header_value(single_res.headers, "tracestate") == Some("vendor=ready"))
+    let Some(single_tp) = header_value(single_res.headers, "traceparent") else { return Err(HttpErr.Malformed) }
+    let single_parent = parse_traceparent(single_tp) catch { return Err(HttpErr.Malformed) }
+    assert_eq(single_parent.trace_id_hi, 0x0123456789abcdef)
+    assert_eq(single_parent.flags, 1)
+
+    // 2. Valid multi-line tracestate with leading, middle, and trailing empty lines and OWS.
+    let multi = HttpClientConn.connect_loopback(port)?
+    defer multi.close()
+    multi.set_timeouts(test_timeouts())
+    let multi_headers = "traceparent: " + TRACE_PARENT +
+        "\r\ntracestate:   " +
+        "\r\ntracestate:  alpha=1 tenant " +
+        "\r\ntracestate: \t" +
+        "\r\ntracestate: 9foo@bar=two" +
+        "\r\ntracestate: rojo=3" +
+        "\r\ntracestate: "
+    let multi_res = multi.request_with_headers(.Get, "/multi", multi_headers, "", "")?
+    assert_eq(multi_res.status, 200)
+    assert_eq(multi_res.body_text()?, "some:alpha=1 tenant,9foo@bar=two,rojo=3")
+    assert(header_value(multi_res.headers, "tracestate") == Some("alpha=1 tenant,9foo@bar=two,rojo=3"))
+
+    // 3. Valid traceparent with absent tracestate preserves existing empty-state semantics.
+    let empty = HttpClientConn.connect_loopback(port)?
+    defer empty.close()
+    empty.set_timeouts(test_timeouts())
+    let empty_res = empty.request_with_headers(.Get, "/empty", "traceparent: " + TRACE_PARENT, "", "")?
+    assert_eq(empty_res.status, 200)
+    assert_eq(empty_res.body_text()?, "some:")
+    assert(header_value(empty_res.headers, "tracestate") == None)
+
+    // 4. Maximum 32 multi-line tracestate headers preserve member order.
+    let many = HttpClientConn.connect_loopback(port)?
+    defer many.close()
+    many.set_timeouts(test_timeouts())
+    let many_headers = build_multiline_tracestate_headers(32)
+    let expected_many = build_expected_tracestate(32)
+    let many_res = many.request_with_headers(.Get, "/many", many_headers, "", "")?
+    assert_eq(many_res.status, 200)
+    assert_eq(many_res.body_text()?, "some:" + expected_many)
+    assert(header_value(many_res.headers, "tracestate") == Some(expected_many))
+
+    let deadline = monotonic_now_ns() + TEST_TIMEOUT_NS
+    shutdown.signal(Deadline.at_ns(deadline))
+    assert(runner.join(Deadline.at_ns(deadline)))
+    assert(workers.join(Deadline.at_ns(deadline)))
+    return Ok(void)
+}
+
+fn check_invalid_tracestate_exchange() -> Result[void, HttpErr] {
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let workers = TaskMgr.isolated(1, 4)
+    defer workers.destroy()
+    let shutdown = ServerShutdown.create()?
+    defer shutdown.close()
+
+    let mut server = HttpServer.bind_loopback()?
+    let port = server.port()
+    assert(runner.spawn(move || {
+        defer server.close()
+        assert_msg(server.serve_with_shutdown(shutdown, workers, test_timeouts(), TraceEchoHandler {}).is_ok(),
+            "serve invalid tracestate")
+    }).is_ok())
+    defer shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
+
+    // 1. Duplicate tracestate key across lines drops state while keeping traceparent.
+    let dup = HttpClientConn.connect_loopback(port)?
+    defer dup.close()
+    dup.set_timeouts(test_timeouts())
+    let dup_res = dup.request_with_headers(.Get, "/dup",
+        "traceparent: " + TRACE_PARENT + "\r\ntracestate: alpha=1\r\ntracestate: alpha=2", "", "")?
+    assert_eq(dup_res.status, 200)
+    assert_eq(dup_res.body_text()?, "none")
+    assert(header_value(dup_res.headers, "tracestate") == None)
+    let Some(dup_tp) = header_value(dup_res.headers, "traceparent") else { return Err(HttpErr.Malformed) }
+    let dup_parent = parse_traceparent(dup_tp) catch { return Err(HttpErr.Malformed) }
+    assert_eq(dup_parent.trace_id_hi, 0x0123456789abcdef)
+    assert_eq(dup_parent.flags, 1)
+
+    // 2. Invalid key syntax drops state while keeping traceparent.
+    let bad = HttpClientConn.connect_loopback(port)?
+    defer bad.close()
+    bad.set_timeouts(test_timeouts())
+    let bad_res = bad.request_with_headers(.Get, "/bad",
+        "traceparent: " + TRACE_PARENT + "\r\ntracestate: valid=1\r\ntracestate: InvalidKey=2", "", "")?
+    assert_eq(bad_res.status, 200)
+    assert_eq(bad_res.body_text()?, "none")
+    assert(header_value(bad_res.headers, "tracestate") == None)
+
+    // 3. Over-limit (>32) multi-line tracestate drops state while keeping traceparent.
+    let over = HttpClientConn.connect_loopback(port)?
+    defer over.close()
+    over.set_timeouts(test_timeouts())
+    let over_res = over.request_with_headers(.Get, "/over",
+        build_multiline_tracestate_headers(33), "", "")?
+    assert_eq(over_res.status, 200)
+    assert_eq(over_res.body_text()?, "none")
+    assert(header_value(over_res.headers, "tracestate") == None)
+    let Some(over_tp) = header_value(over_res.headers, "traceparent") else { return Err(HttpErr.Malformed) }
+    let over_parent = parse_traceparent(over_tp) catch { return Err(HttpErr.Malformed) }
+    assert_eq(over_parent.trace_id_hi, 0x0123456789abcdef)
+    assert_eq(over_parent.flags, 1)
+
+    // 4. Duplicate traceparent headers are rejected and tracestate is ignored.
+    let dup_tp_conn = HttpClientConn.connect_loopback(port)?
+    defer dup_tp_conn.close()
+    dup_tp_conn.set_timeouts(test_timeouts())
+    let dup_tp_res = dup_tp_conn.request_with_headers(.Get, "/dup-tp",
+        "traceparent: " + TRACE_PARENT + "\r\ntraceparent: " + TRACE_PARENT + "\r\ntracestate: vendor=ready",
+        "", "")?
+    assert_eq(dup_tp_res.status, 200)
+    assert_eq(dup_tp_res.body_text()?, "none")
+    assert(header_value(dup_tp_res.headers, "tracestate") == None)
+    let Some(fresh_tp) = header_value(dup_tp_res.headers, "traceparent") else { return Err(HttpErr.Malformed) }
+    let fresh_parent = parse_traceparent(fresh_tp) catch { return Err(HttpErr.Malformed) }
+    assert_eq(fresh_parent.flags, 0)
+
+    let deadline = monotonic_now_ns() + TEST_TIMEOUT_NS
+    shutdown.signal(Deadline.at_ns(deadline))
+    assert(runner.join(Deadline.at_ns(deadline)))
+    assert(workers.join(Deadline.at_ns(deadline)))
+    return Ok(void)
+}
+
+fn check_negative_body_limit(limit: i64) -> Result[void, HttpErr] {
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let workers = TaskMgr.isolated(1, 2)
+    defer workers.destroy()
+    let shutdown = ServerShutdown.create()?
+    defer shutdown.close()
+    let calls = Channel[i64].new(4)
+    defer calls.destroy()
+
+    let mut server = (HttpServer.bind_loopback()?).with_limits(HttpLimits { body_bytes: limit })
+    let port = server.port()
+    let handler = CountingRejectHandler { calls: calls }
+    assert(runner.spawn(move || {
+        defer server.close()
+        assert_msg(server.serve_with_shutdown(shutdown, workers, test_timeouts(), handler).is_ok(),
+            "serve negative limit")
+    }).is_ok())
+    defer shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
+
+    let client = HttpClientConn.connect_loopback(port)?
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    assert_msg(client.get("/reject").is_err(), "negative body_bytes limit must reject exchange")
+
+    let deadline = monotonic_now_ns() + TEST_TIMEOUT_NS
+    shutdown.signal(Deadline.at_ns(deadline))
+    assert(runner.join(Deadline.at_ns(deadline)))
+    assert(workers.join(Deadline.at_ns(deadline)))
+    assert(calls.try_recv() == None)
+    return Ok(void)
+}
+
+fn check_zero_body_limit() -> Result[void, HttpErr] {
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let workers = TaskMgr.isolated(1, 2)
+    defer workers.destroy()
+    let shutdown = ServerShutdown.create()?
+    defer shutdown.close()
+
+    let mut server = (HttpServer.bind_loopback()?).with_limits(HttpLimits { body_bytes: 0 })
+    let port = server.port()
+    assert(runner.spawn(move || {
+        defer server.close()
+        assert_msg(server.serve_with_shutdown(shutdown, workers, test_timeouts(), TraceEchoHandler {}).is_ok(),
+            "serve zero limit")
+    }).is_ok())
+    defer shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
+
+    let ok_client = HttpClientConn.connect_loopback(port)?
+    defer ok_client.close()
+    ok_client.set_timeouts(test_timeouts())
+    let ok_res = ok_client.get("/zero")?
+    assert_eq(ok_res.status, 200)
+    assert_eq(ok_res.body_text()?, "")
+
+    let rejected_client = HttpClientConn.connect_loopback(port)?
+    defer rejected_client.close()
+    rejected_client.set_timeouts(test_timeouts())
+    assert_msg(rejected_client.post("/zero", "text/plain", "x").is_err(),
+        "non-empty body must be rejected when body_bytes == 0")
+
+    let deadline = monotonic_now_ns() + TEST_TIMEOUT_NS
+    shutdown.signal(Deadline.at_ns(deadline))
+    assert(runner.join(Deadline.at_ns(deadline)))
+    assert(workers.join(Deadline.at_ns(deadline)))
+    return Ok(void)
+}
+
+@test("single-line and multi-line tracestate preserve order, OWS, and empty semantics")
+fn test_valid_tracestate_assembly() {
+    assert_msg(check_valid_tracestate_exchange().is_ok(), "valid tracestate exchange")
+}
+
+@test("invalid tracestate drops state while preserving valid traceparent")
+fn test_invalid_tracestate_handling() {
+    assert_msg(check_invalid_tracestate_exchange().is_ok(), "invalid tracestate exchange")
+}
+
+@test("negative body_bytes limits are rejected before exchange dispatch while zero remains valid")
+fn test_exchange_body_limits() {
+    assert_msg(check_negative_body_limit(-1).is_ok(), "negative limit -1")
+    assert_msg(check_negative_body_limit(-100000).is_ok(), "negative limit -100000")
+    assert_msg(check_negative_body_limit(-9223372036854775807).is_ok(), "negative limit near i64 min")
+    assert_msg(check_zero_body_limit().is_ok(), "zero body_bytes limit")
+}

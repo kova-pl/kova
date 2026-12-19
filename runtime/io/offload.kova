@@ -7,13 +7,15 @@ import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_con
     keel_os_mutex_lock, keel_os_mutex_unlock}
 import rt.io.reactor_native.{wait_for_users}
 import rt.io.watch.{
-    Wake, IO_OK, IO_CLOSED, IO_CANCELED, IO_WOULD_BLOCK, IO_OTHER, INFINITE, at, put, abort,
+    Wake, IoCallback, IO_OK, IO_CLOSED, IO_CANCELED, IO_WOULD_BLOCK, IO_OTHER, INFINITE, at, put, abort,
     keel_cancel_subscribe, keel_cancel_unsubscribe, keel_carrier_may_freeze,
-    keel_coro_arm_waker, keel_coro_disarm_waker, keel_coro_park_with_waker,
+    keel_coro_arm_waker, keel_coro_disarm_waker, park_io,
     keel_coro_pin_freeze, keel_coro_unpin_freeze, keel_monotonic_now_ns,
     keel_os_cond_broadcast, keel_os_cond_destroy, keel_os_cond_wait,
     keel_os_thread_join, keel_os_thread_start, keel_waker_retain, keel_waker_release, keel_waker_wake,
 }
+
+extern "C" fn kova_sched_consume_op()
 
 type Blocking = extern "C" fn(usize) -> i64
 
@@ -48,6 +50,18 @@ struct Job {
     phase: i32,
     status: i32,
     canceled: bool,
+    notify_cb: usize,
+    notify_ctx: usize,
+    subscription: usize,
+    detached: bool,
+    notify_in_flight: bool,
+}
+
+struct NotifyPlan {
+    waker: Wake,
+    cb: usize,
+    ctx: usize,
+    status: i32,
 }
 
 @repr(.c)
@@ -62,6 +76,7 @@ struct Pool {
     stopping: bool,
     queue: Queue,
     admission: Queue,
+    notify_done: *mut void,
 }
 
 const JOB_PREV: usize = 8
@@ -73,6 +88,11 @@ const JOB_RESULT: usize = 72
 const JOB_PHASE: usize = 80
 const JOB_STATUS: usize = 84
 const JOB_CANCELED: usize = 88
+const JOB_NOTIFY_CB: usize = 96
+const JOB_NOTIFY_CTX: usize = 104
+const JOB_SUBSCRIPTION: usize = 112
+const JOB_DETACHED: usize = 120
+const JOB_NOTIFY_IN_FLIGHT: usize = 121
 const POOL_DRAIN: usize = 16
 const POOL_STARTED: usize = 40
 const POOL_USERS: usize = 56
@@ -120,7 +140,7 @@ fn promote(address: usize, pool: *mut Pool) {
     }
 }
 
-fn finish(job: *mut Job, status: i32, result: i64) -> Wake {
+fn finish_and_claim_notify(job: *mut Job, status: i32, result: i64) -> NotifyPlan {
     let address = builtin.addr(job)
     put[i32](address + JOB_PHASE, DONE)
     put[i32](address + JOB_STATUS, status)
@@ -128,19 +148,37 @@ fn finish(job: *mut Job, status: i32, result: i64) -> Wake {
     unsafe {
         let waker = (*job).waker
         keel_waker_retain(waker)
-        return waker
-    }
-}
-
-fn notify(waker: Wake) {
-    unsafe {
-        keel_waker_wake(waker)
-        keel_waker_release(waker)
+        let mut cb: usize = 0
+        let mut ctx: usize = 0
+        if !(*job).detached && (*job).notify_cb != 0 {
+            cb = (*job).notify_cb
+            ctx = (*job).notify_ctx
+            put[usize](address + JOB_NOTIFY_CB, 0)
+            put[bool](address + JOB_NOTIFY_IN_FLIGHT, true)
+        }
+        return NotifyPlan { waker: waker, cb: cb, ctx: ctx, status: status }
     }
 }
 
 fn expired(deadline: u64) -> bool {
     return deadline != 0 && deadline <= unsafe { keel_monotonic_now_ns() }
+}
+
+fn deliver_notify(pool: *mut Pool, job: *mut Job, plan: NotifyPlan) {
+    unsafe {
+        if plan.cb != 0 {
+            let mut cb_addr = plan.cb
+            let cb = *at[IoCallback](builtin.addr(builtin.stack_addr(cb_addr)))
+            cb(plan.ctx, plan.status)
+            let gate = (*pool).gate
+            keel_os_mutex_lock(gate)
+            put[bool](builtin.addr(job) + JOB_NOTIFY_IN_FLIGHT, false)
+            keel_os_cond_broadcast((*pool).notify_done)
+            keel_os_mutex_unlock(gate)
+        }
+        keel_waker_wake(plan.waker)
+        keel_waker_release(plan.waker)
+    }
 }
 
 fn cancel_job(address: usize) {
@@ -149,16 +187,18 @@ fn cancel_job(address: usize) {
         let owner = (*job).pool
         let pool = at[Pool](owner)
         let gate = (*pool).gate
-        let mut waker = Wake { target: 0, ops: 0 }
+        let mut plan = NotifyPlan { waker: Wake { target: 0, ops: 0 }, cb: 0, ctx: 0, status: IO_CANCELED }
+        let mut fire = false
         keel_os_mutex_lock(gate)
         put[bool](address + JOB_CANCELED, true)
         if (*job).phase == QUEUED {
             remove(job)
             promote(owner, pool)
-            waker = finish(job, IO_CANCELED, 0)
+            plan = finish_and_claim_notify(job, IO_CANCELED, 0)
+            fire = true
         }
         keel_os_mutex_unlock(gate)
-        notify(waker)
+        if fire { deliver_notify(pool, job, plan) }
     }
 }
 
@@ -190,9 +230,20 @@ fn worker(address: usize) {
                 if (*job).canceled { status = IO_CANCELED }
                 else if !expired((*job).deadline) { status = IO_OK }
             }
-            let waker = finish(job, status, result)
+            let free_now = (*job).detached
+            let plan = finish_and_claim_notify(job, status, result)
+            if free_now {
+                let users = at[usize](address + POOL_USERS)
+                *users = *users - 1
+                if *users == 0 { keel_waker_wake((*pool).drain) }
+            }
             keel_os_mutex_unlock(gate)
-            notify(waker)
+            if free_now {
+                keel_waker_release(plan.waker)
+                free(first)
+            } else {
+                deliver_notify(pool, job, plan)
+            }
             keel_os_mutex_lock(gate)
         }
         keel_os_mutex_unlock(gate)
@@ -218,6 +269,8 @@ pub fn pool_destroy(address: usize) {
             keel_os_thread_join(thread)
             i += 1
         }
+        keel_os_cond_destroy((*pool).notify_done)
+        free(builtin.addr((*pool).notify_done))
         keel_os_cond_destroy((*pool).available)
         free(builtin.addr((*pool).available))
         keel_os_mutex_delete(gate)
@@ -235,7 +288,12 @@ pub fn pool_create(workers: usize, capacity: usize) -> usize {
         let threads = calloc(workers, width)
         let gate = if threads != 0 { keel_os_mutex_create() } else { at[void](0) }
         let available = if builtin.addr(gate) != 0 { keel_os_cond_create() } else { at[void](0) }
-        if builtin.addr(available) == 0 {
+        let notify_done = if builtin.addr(available) != 0 { keel_os_cond_create() } else { at[void](0) }
+        if builtin.addr(notify_done) == 0 {
+            if builtin.addr(available) != 0 {
+                keel_os_cond_destroy(available)
+                free(builtin.addr(available))
+            }
             if builtin.addr(gate) != 0 { keel_os_mutex_delete(gate) }
             free(threads)
             free(address)
@@ -244,7 +302,7 @@ pub fn pool_create(workers: usize, capacity: usize) -> usize {
         let empty = Queue { head: 0, tail: 0, count: 0 }
         put[Pool](address, Pool { gate: gate, available: available, drain: Wake { target: 0, ops: 0 },
             workers: threads, started: 0, capacity: capacity, users: 0, stopping: false,
-            queue: empty, admission: empty })
+            queue: empty, admission: empty, notify_done: notify_done })
         let mut i: usize = 0
         while i < workers {
             let thread = at[usize](threads + i * width)
@@ -286,7 +344,7 @@ fn enqueue(pool: *mut Pool, job: *mut Job, wait_admission: bool) -> bool {
 
 fn park_job(pool: *mut Pool, job: *mut Job) {
     unsafe {
-        if keel_coro_park_with_waker((*job).waker, (*job).deadline) { return }
+        if park_io(builtin.addr(job), (*job).waker, (*job).deadline) { return }
         let address = builtin.addr(job)
         let gate = (*pool).gate
         keel_os_mutex_lock(gate)
@@ -303,7 +361,7 @@ fn park_job(pool: *mut Pool, job: *mut Job) {
             if waker.target == 0 { abort() }
             put[Wake](address + JOB_WAKER, waker)
             keel_os_mutex_unlock(gate)
-            let _ = keel_coro_park_with_waker(waker, 0)
+            let _ = park_io(address, waker, 0)
             keel_os_mutex_lock(gate)
         }
         keel_os_mutex_unlock(gate)
@@ -312,6 +370,7 @@ fn park_job(pool: *mut Pool, job: *mut Job) {
 
 fn run(address: usize, callback: usize, arg: usize, cancel: usize,
        out: usize, wait_admission: bool) -> i32 {
+    unsafe { kova_sched_consume_op() }
     if address == 0 || callback == 0 { return IO_OTHER }
     unsafe {
         if *kova_pal_active_offload() == address { return IO_WOULD_BLOCK }
@@ -326,7 +385,8 @@ fn run(address: usize, callback: usize, arg: usize, cancel: usize,
             return IO_OTHER
         }
         let mut local = Job { pool: address, prev: 0, next: 0, queue: 0, callback: callback,
-            arg: arg, waker: waker, deadline: deadline, result: 0, phase: 0, status: IO_OTHER, canceled: false }
+            arg: arg, waker: waker, deadline: deadline, result: 0, phase: 0, status: IO_OTHER, canceled: false,
+            notify_cb: 0, notify_ctx: 0, subscription: 0, detached: false, notify_in_flight: false }
         let job = builtin.stack_addr(local)
         let pool = at[Pool](address)
         let gate = (*pool).gate
@@ -373,4 +433,116 @@ pub fn ffi_offload(callback: usize, arg: usize) -> i64 {
         let function = *at[Blocking](builtin.addr(slot))
         return function(arg)
     }
+}
+
+@export("kova_offload_default_pool")
+pub fn offload_default_pool() -> usize {
+    return unsafe { kova_pal_io_once(1, default_pool) }
+}
+
+@export("kova_offload_arm_async")
+pub fn offload_arm_async(address: usize, callback: usize, arg: usize, cancel: usize,
+                         wait_admission: bool, notify_cb: usize, notify_ctx: usize,
+                         out_job: usize) -> i32 {
+    if out_job != 0 { unsafe { put[usize](out_job, 0) } }
+    if address == 0 || callback == 0 || notify_cb == 0 { return IO_OTHER }
+    unsafe {
+        if *kova_pal_active_offload() == address { return IO_WOULD_BLOCK }
+        let limit = kova_pal_cancel_deadline(cancel)
+        let deadline = if limit > 0 { limit as u64 } else { 0 }
+        if expired(deadline) { return IO_WOULD_BLOCK }
+        let job_addr = calloc(1, sizeof[Job]() as usize)
+        if job_addr == 0 { return IO_OTHER }
+        let job = at[Job](job_addr)
+        *job = Job { pool: address, prev: 0, next: 0, queue: 0, callback: callback,
+            arg: arg, waker: Wake { target: 0, ops: 0 }, deadline: deadline, result: 0,
+            phase: 0, status: IO_OTHER, canceled: false,
+            notify_cb: notify_cb, notify_ctx: notify_ctx, subscription: 0, detached: false,
+            notify_in_flight: false }
+        let pool = at[Pool](address)
+        let gate = (*pool).gate
+        keel_os_mutex_lock(gate)
+        let users = at[usize](address + POOL_USERS)
+        *users = *users + 1
+        let queued = enqueue(pool, job, wait_admission)
+        if !queued {
+            let status = (*job).status
+            *users = *users - 1
+            if *users == 0 { keel_waker_wake((*pool).drain) }
+            keel_os_mutex_unlock(gate)
+            free(job_addr)
+            return status
+        }
+        keel_os_mutex_unlock(gate)
+        if cancel != 0 {
+            put[usize](job_addr + JOB_SUBSCRIPTION, keel_cancel_subscribe(cancel, cancel_job, job_addr))
+        }
+        if out_job != 0 { put[usize](out_job, job_addr) }
+        return IO_OK
+    }
+}
+
+@export("kova_offload_poll_async")
+pub fn offload_poll_async(job_addr: usize, out_status: usize, out_result: usize) -> bool {
+    if job_addr == 0 { return true }
+    let job = at[Job](job_addr)
+    unsafe {
+        let pool = at[Pool]((*job).pool)
+        let gate = (*pool).gate
+        keel_os_mutex_lock(gate)
+        let done = (*job).phase == DONE
+        if done {
+            if out_status != 0 { put[i32](out_status, (*job).status) }
+            if out_result != 0 { put[i64](out_result, (*job).result) }
+        }
+        keel_os_mutex_unlock(gate)
+        return done
+    }
+}
+
+fn release_async_impl(job_addr: usize) -> bool {
+    if job_addr == 0 { return false }
+    let job = at[Job](job_addr)
+    unsafe {
+        if (*job).subscription != 0 { keel_cancel_unsubscribe((*job).subscription) }
+        let owner = (*job).pool
+        let pool = at[Pool](owner)
+        let gate = (*pool).gate
+        keel_os_mutex_lock(gate)
+        put[usize](job_addr + JOB_NOTIFY_CB, 0)
+        while (*job).notify_in_flight {
+            let _ = keel_os_cond_wait((*pool).notify_done, gate, 0)
+        }
+        let mut free_now = false
+        let mut detached = false
+        if (*job).phase == QUEUED {
+            remove(job)
+            promote(owner, pool)
+            put[i32](job_addr + JOB_PHASE, DONE)
+            free_now = true
+        } else if (*job).phase == DONE {
+            free_now = true
+        } else {
+            put[bool](job_addr + JOB_DETACHED, true)
+            detached = true
+        }
+        if free_now {
+            let users = at[usize](owner + POOL_USERS)
+            *users = *users - 1
+            if *users == 0 { keel_waker_wake((*pool).drain) }
+        }
+        keel_os_mutex_unlock(gate)
+        if free_now { free(job_addr) }
+        return detached
+    }
+}
+
+@export("kova_offload_release_async")
+pub fn offload_release_async(job_addr: usize) {
+    let _ = release_async_impl(job_addr)
+}
+
+@export("kova_offload_release_async_detached")
+pub fn offload_release_async_detached(job_addr: usize) -> bool {
+    return release_async_impl(job_addr)
 }

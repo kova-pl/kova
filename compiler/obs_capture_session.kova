@@ -17,7 +17,7 @@
 
 package stage1.obs_capture_session
 
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.json.{JsonBuilder}
 import std.text.scan.{byte_len}
 
@@ -152,7 +152,7 @@ pub struct CaptureSessionController {
     pub max_hits: i64,
     pub require_all_workers_armed: bool,
     pub worker_count: i64,
-    pub worker_armed: Vec[bool],
+    pub worker_armed: DomainVec[bool],
     pub in_flight_writers: i64,
     pub retirement_pending: bool,
     pub reserved_pool_bytes: i64,
@@ -164,12 +164,13 @@ pub struct CaptureSessionController {
     pub failed_claims_charged: i64,
     pub empty_polls_charged: i64,
     pub drain_units_charged: i64,
+    pub claimed_payload_bytes: i64,
     pub exported_bytes_charged: i64,
     pub pre_arm_ignored: i64,
     pub stale_gen_rejected: i64,
     pub collector_connected: bool,
     pub wire_remaining_attempts_known: bool,
-    pub records: Vec[ClaimedCaptureRecord],
+    pub records: DomainVec[ClaimedCaptureRecord],
 }
 
 impl CaptureSessionController {
@@ -224,8 +225,8 @@ fn make_rejected_session(
     now_ns: i64,
     code: String,
 ) -> CaptureSessionController {
-    let armed = Vec[bool].create()
-    let recs = Vec[ClaimedCaptureRecord].create()
+    let armed = DomainVec[bool].create()
+    let recs = DomainVec[ClaimedCaptureRecord].create()
     return CaptureSessionController {
         session_id: 0,
         session_generation: 0,
@@ -256,6 +257,7 @@ fn make_rejected_session(
         failed_claims_charged: 0,
         empty_polls_charged: 0,
         drain_units_charged: 0,
+        claimed_payload_bytes: 0,
         exported_bytes_charged: 0,
         pre_arm_ignored: 0,
         stale_gen_rejected: 0,
@@ -296,13 +298,13 @@ fn admit_fresh_session(
         return make_rejected_session(plan, now_ns, "CAP_BUDGET_REJECTED")
     }
 
-    let armed = Vec[bool].create()
+    let armed = DomainVec[bool].create()
     let mut w = 0
     while w < plan.worker_count {
         armed.push(false)
         w += 1
     }
-    let recs = Vec[ClaimedCaptureRecord].create()
+    let recs = DomainVec[ClaimedCaptureRecord].create()
     return CaptureSessionController {
         session_id: gen_num,
         session_generation: gen_num,
@@ -333,6 +335,7 @@ fn admit_fresh_session(
         failed_claims_charged: 0,
         empty_polls_charged: 0,
         drain_units_charged: 0,
+        claimed_payload_bytes: 0,
         exported_bytes_charged: 0,
         pre_arm_ignored: 0,
         stale_gen_rejected: 0,
@@ -440,8 +443,11 @@ pub fn on_candidate_event(
         s.failed_claims_charged += 1
         return transition_to_closed_or_draining(s, TerminalReason.Completed)
     }
-    let used_bytes = s.records.len() * payload_bytes
-    if used_bytes + payload_bytes > s.capture_byte_budget {
+    if payload_bytes < 0 {
+        s.failed_claims_charged += 1
+        return transition_to_closed_or_draining(s, TerminalReason.Failed)
+    }
+    if payload_bytes > s.capture_byte_budget - s.claimed_payload_bytes {
         s.failed_claims_charged += 1
         return transition_to_closed_or_draining(s, TerminalReason.BudgetExhausted)
     }
@@ -457,6 +463,7 @@ pub fn on_candidate_event(
         payload_bytes: payload_bytes,
         writer_completed: !keep_writer_in_flight,
     })
+    s.claimed_payload_bytes += payload_bytes
     if keep_writer_in_flight {
         s.in_flight_writers += 1
     }
@@ -556,7 +563,7 @@ pub fn poll_session_envelope(mut s: CaptureSessionController) -> PollSessionResu
     }
 
     let mut armed_cnt: i64 = 0
-    let missing = Vec[String].create()
+    let missing = DomainVec[String].create()
     let mut w = 0
     while w < s.worker_count {
         if s.worker_armed.index_get(w) {
@@ -597,7 +604,7 @@ pub fn poll_session_envelope(mut s: CaptureSessionController) -> PollSessionResu
     }
 
     // Note: for pure Kovar envelope without missing_wire masquerading `Ok` as error, only keep real gaps
-    let clean_missing = Vec[String].create()
+    let clean_missing = DomainVec[String].create()
     let mut mi = 0
     while mi < missing.len() {
         let item = missing.index_get(mi)
@@ -608,9 +615,9 @@ pub fn poll_session_envelope(mut s: CaptureSessionController) -> PollSessionResu
     }
     missing.drop()
 
-    let shards = Vec[ShardSampleMeta].create()
-    let dropped = Vec[DroppedRange].create()
-    let queries = Vec[String].create()
+    let shards = DomainVec[ShardSampleMeta].create()
+    let dropped = DomainVec[DroppedRange].create()
+    let queries = DomainVec[String].create()
     queries.push("capture.status")
 
     let mut sb = JsonBuilder.create()

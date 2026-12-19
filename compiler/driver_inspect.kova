@@ -1,14 +1,15 @@
 package kova_stage1
 
 import host_project_build
-import std.sys.workspace.{build_manifest_destroy, workspace_manifest_destroy}
+import stage1.storage.manifest.{domain_manifest_release, domain_workspace_release}
 import host_platform_services
 import driver_fmt_lint
 import driver_lsp
-import bmeta
-import std.collections.{Vec}
+import driver_stdio
+import stage1.storage.vec.{DomainVec}
 import std.json.{JsonCursor}
-import std.text.{starts_with, ends_with, split_vec, find_byte_offset, contains}
+import stage1.storage.text.{domain_split}
+import std.text.{copy_string, starts_with, ends_with, find_byte_offset, contains}
 
 fn inspect_display_name(qualified: String) -> String {
     let mut split = 0
@@ -27,13 +28,59 @@ fn inspect_json_raw_field(row: String, key: String, fallback: String) -> String 
     return if raw == "" { fallback } else { raw }
 }
 
+// Keep a valid empty array distinct from missing, partial or ill-typed facts.
+const INSPECT_UNKNOWN: String = "[\"UNKNOWN\"]"
+
+fn inspect_bool_field(row: String, key: String) -> bool {
+    let value = lsp_raw(row, key)
+    return value == "true" || value == "false"
+}
+
+fn inspect_effect_record(item: String) -> bool {
+    if driver_lint_text(item, "function") == "" { return false }
+    for key in ["may_allocate", "may_suspend", "has_side_effects", "may_evacuate", "may_cold_err"] {
+        if !inspect_bool_field(item, key) { return false }
+    }
+    let sites = JsonCursor.create(lsp_raw(item, "allocations"))
+    sites.expect_array_start() catch { return false }
+    while sites.next_array_elem() catch { return false } {
+        let site = sites.read_raw_value() catch { return false }
+        if driver_lint_text(site, "kind") == "" || (lsp_integer(site, "line") ?? { -1 }) < 0 ||
+            !inspect_bool_field(site, "managed") || !inspect_bool_field(site, "in_loop") { return false }
+    }
+    sites.expect_eof() catch { return false }
+    return true
+}
+
+fn inspect_body_field(snapshot: String, field: String) -> String {
+    if lsp_raw(snapshot, "body_facts_available") != "true" { return INSPECT_UNKNOWN }
+    let raw = lsp_raw(snapshot, field)
+    if field == "inferred_effects" { return inspect_metadata(raw, field) }
+    return if raw == "" { INSPECT_UNKNOWN } else { raw }
+}
+
+fn inspect_metadata(raw: String, field: String) -> String {
+    let cursor = JsonCursor.create(raw)
+    cursor.expect_array_start() catch { return INSPECT_UNKNOWN }
+    while cursor.next_array_elem() catch { return INSPECT_UNKNOWN } {
+        if field == "inferred_effects" {
+            let item = cursor.read_raw_value() catch { return INSPECT_UNKNOWN }
+            if !inspect_effect_record(item) { return INSPECT_UNKNOWN }
+        } else {
+            let _name = cursor.read_string() catch { return INSPECT_UNKNOWN }
+        }
+    }
+    cursor.expect_eof() catch { return INSPECT_UNKNOWN }
+    return raw
+}
+
 fn inspect_source_prefix(path: String, virtual: String) -> (String, String) {
     let root = driver_find_project_root(host_path_dirname(path))
     if root == "" { return ("", "") }
     let document = hpb_read_mod_kova(root) catch { return ("", "") }
-    if let Some(workspace) = document.workspace { workspace_manifest_destroy(workspace) }
+    if let Some(workspace) = document.workspace { domain_workspace_release(workspace) }
     let Some(mod) = document.package else { return ("", "") }
-    defer build_manifest_destroy(mod)
+    defer domain_manifest_release(mod)
     let package = mod.name
     let workspace = "/keel-ws/" + package + "/"
     let installed = "/keel-pkg/" + package + "@" + mod.version + "-"
@@ -58,7 +105,7 @@ fn inspect_validate_manifest(text: String) -> Result[void, String] {
     if driver_lint_text(text, "build_id") == "" { return Err("invalid or missing build_id") }
     let sites = driver_lint_array(text, "sites")
     defer sites.drop()
-    let ids = Vec[String].new()
+    let ids = DomainVec[String].new()
     defer ids.drop()
     for site in sites {
         let id = lsp_raw(site, "site_id")
@@ -70,7 +117,7 @@ fn inspect_validate_manifest(text: String) -> Result[void, String] {
             return Err("invalid or missing virtual_file")
         }
         if contains(virtual, "\\") || hps_has_nul(virtual) { return Err("invalid or missing virtual_file") }
-        let parts = split_vec(str_slice(virtual, 1, str_len(virtual)), "/")
+        let parts = domain_split(str_slice(virtual, 1, str_len(virtual)), "/")
         defer parts.drop()
         if parts.len() < 3 { return Err("invalid or missing virtual_file") }
         for part in parts {
@@ -82,11 +129,11 @@ fn inspect_validate_manifest(text: String) -> Result[void, String] {
 
 struct InspectProfile { json: String, text: String, }
 
-fn inspect_profile(path: String, explicit_manifest: String, files: Vec[String],
-    warnings: Vec[String], filter: String) -> InspectProfile {
-    let missing = Vec[String].new()
+fn inspect_profile(path: String, explicit_manifest: String, files: DomainVec[String],
+    warnings: DomainVec[String], filter: String) -> InspectProfile {
+    let missing = DomainVec[String].new()
     defer missing.drop()
-    let rows = Vec[String].new()
+    let rows = DomainVec[String].new()
     defer rows.drop()
     let report = driver_tool_read(path) catch error {
         missing.push("profile report unavailable: " + error)
@@ -143,7 +190,7 @@ fn inspect_profile(path: String, explicit_manifest: String, files: Vec[String],
                     if relevant { driver_unique_push(missing, "unmapped virtual path " + virtual) }
                     continue
                 }
-                let hints = Vec[String].new()
+                let hints = DomainVec[String].new()
                 defer hints.drop()
                 let line = inspect_json_raw_field(anchor, "line", "0")
                 let cost = inspect_json_raw_field(hot, "cost", "0")
@@ -179,18 +226,18 @@ fn inspect_profile(path: String, explicit_manifest: String, files: Vec[String],
             ",\"coverage\":{\"missing\":" + hps_json_array(missing) + "},\"hot_sites\":[" + hps_join_rows(rows) + "]}" }
 }
 
-fn hps_join_rows(rows: Vec[String]) -> String {
+fn hps_join_rows(rows: DomainVec[String]) -> String {
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
     for i in 0..rows.len() {
         if i != 0 { buf_push_byte(out, 44) }
         buf_push_str(out, rows.index_get(i))
     }
-    return buf_as_str(out) + ""
+    return copy_string(buf_as_str(out))
 }
 
 fn inspect_lint_profile_report(report: String, profile: String, manifest: String, json: bool) -> String {
-    let files = Vec[String].new()
+    let files = DomainVec[String].new()
     defer files.drop()
     let targets = driver_lint_array(report, "targets")
     defer targets.drop()
@@ -202,7 +249,7 @@ fn inspect_lint_profile_report(report: String, profile: String, manifest: String
     return if json { str_slice(report, 0, end) + attribution.json + "}\n" } else { attribution.text }
 }
 
-fn inspect_fields_size(symbols: Vec[String], record: String, depth: i64) -> (i64, i64) {
+fn inspect_fields_size(symbols: DomainVec[String], record: String, depth: i64) -> (i64, i64) {
     if depth > 16 { return (8, 8) }
     let owner = driver_lint_text(record, "name")
     let file = driver_lint_text(record, "file")
@@ -219,7 +266,7 @@ fn inspect_fields_size(symbols: Vec[String], record: String, depth: i64) -> (i64
     return (((offset + alignment - 1) / alignment) * alignment, alignment)
 }
 
-fn inspect_type_size(symbols: Vec[String], ty: String, depth: i64) -> (i64, i64) {
+fn inspect_type_size(symbols: DomainVec[String], ty: String, depth: i64) -> (i64, i64) {
     if ty == "i8" || ty == "u8" || ty == "bool" { return (1, 1) }
     if ty == "i16" || ty == "u16" { return (2, 2) }
     if ty == "i32" || ty == "u32" || ty == "f32" { return (4, 4) }
@@ -235,20 +282,25 @@ fn inspect_type_size(symbols: Vec[String], ty: String, depth: i64) -> (i64, i64)
 }
 
 struct InspectEvidence {
-    symbols: Vec[String], references: Vec[String], calls: Vec[String], contexts: Vec[String], effects: Vec[String],
+    calls_known: bool, contexts_known: bool, effects_known: bool,
+    symbols: DomainVec[String], references: DomainVec[String], calls: DomainVec[String], contexts: DomainVec[String], effects: DomainVec[String],
 }
 
 fn inspect_decl(in_file: String, row: String, evidence: InspectEvidence) -> String {
     let name = driver_lint_text(row, "name")
     let qualified = driver_lint_text(row, "qualified_name")
     let kind = driver_lint_text(row, "kind")
-    let annotations = Vec[String].new(); defer annotations.drop()
-    let calls = Vec[String].new(); defer calls.drop()
-    let callers = Vec[String].new(); defer callers.drop()
-    let contexts = Vec[String].new(); defer contexts.drop()
-    let allocations = Vec[String].new(); defer allocations.drop()
-    let effects = driver_lint_array(row, "effects"); defer effects.drop()
-    for effect in effects { annotations.push("@" + (hps_json_string(effect) ?? { "" })) }
+    let annotations = DomainVec[String].new(); defer annotations.drop()
+    let calls = DomainVec[String].new(); defer calls.drop()
+    let callers = DomainVec[String].new(); defer callers.drop()
+    let contexts = DomainVec[String].new(); defer contexts.drop()
+    let allocations = DomainVec[String].new(); defer allocations.drop()
+    if inspect_metadata(lsp_raw(row, "effects"), "effects") == INSPECT_UNKNOWN {
+        annotations.push("UNKNOWN")
+    } else {
+        let effects = driver_lint_array(row, "effects"); defer effects.drop()
+        for effect in effects { annotations.push("@" + (hps_json_string(effect) ?? { "UNKNOWN" })) }
+    }
     for call in evidence.calls {
         let caller = driver_lint_text(call, "caller")
         let callee = driver_lint_text(call, "callee")
@@ -284,8 +336,10 @@ fn inspect_decl(in_file: String, row: String, evidence: InspectEvidence) -> Stri
             driver_unique_push(contexts, "with(" + slot + (if manager == "" { "" } else { ": " + manager }) + ")")
         }
     }
+    let mut allocations_known = evidence.effects_known && kind != "fn"
     for effect in evidence.effects {
         if driver_lint_text(effect, "function") != qualified { continue }
+        allocations_known = true
         let sites = driver_lint_array(effect, "allocations")
         for site in sites { allocations.push(site) }
         sites.drop()
@@ -294,14 +348,14 @@ fn inspect_decl(in_file: String, row: String, evidence: InspectEvidence) -> Stri
     return "{\"name\":" + bmeta_quote(name) + ",\"qualified_name\":" + bmeta_quote(qualified) +
         ",\"kind\":" + bmeta_quote(kind) + ",\"signature\":" + inspect_json_string_field(row, "signature") +
         ",\"line\":" + inspect_json_raw_field(row, "line", "0") + ",\"annotations\":" + hps_json_array(annotations) +
-        ",\"estimated_bytes\":" + i64_text(size) + ",\"context_slots_touched\":" + hps_json_array(contexts) +
-        ",\"calls\":" + hps_json_array(calls) + ",\"callers\":" + hps_json_array(callers) +
-        ",\"allocation_sites\":[" + hps_join_rows(allocations) + "]}"
+        ",\"estimated_bytes\":" + i64_text(size) + ",\"context_slots_touched\":" + (if evidence.contexts_known { hps_json_array(contexts) } else { INSPECT_UNKNOWN }) +
+        ",\"calls\":" + (if evidence.calls_known { hps_json_array(calls) } else { INSPECT_UNKNOWN }) + ",\"callers\":" + (if evidence.calls_known { hps_json_array(callers) } else { INSPECT_UNKNOWN }) +
+        ",\"allocation_sites\":" + (if allocations_known { "[" + hps_join_rows(allocations) + "]" } else { INSPECT_UNKNOWN }) + "}"
 }
 
 struct InspectOptions { path: String, filter: String, profile: String, manifest: String, json: bool, slim: bool, help: bool, }
 
-fn inspect_options(args: Vec[String]) -> Result[InspectOptions, String] {
+fn inspect_options(args: DomainVec[String]) -> Result[InspectOptions, String] {
     let mut opts = InspectOptions { path: "", filter: "", profile: "", manifest: "", json: false, slim: false, help: false }
     let mut profile_option = ""
     let mut i = 1
@@ -341,8 +395,8 @@ fn inspect_matches(row: String, path: String, filter: String) -> bool {
     return filter == "" || driver_lint_text(row, "name") == filter || driver_lint_text(row, "qualified_name") == filter
 }
 
-fn inspect_slim(path: String, package: String, filter: String, declarations: Vec[String]) -> Result[i64, String] {
-    let symbols = Vec[String].new(); defer symbols.drop()
+fn inspect_slim(path: String, package: String, filter: String, declarations: DomainVec[String]) -> Result[i64, String] {
+    let symbols = DomainVec[String].new(); defer symbols.drop()
     for row in declarations {
         if !inspect_matches(row, path, filter) { continue }
         let entry = "{\"pkg\":" + bmeta_quote(package) + ",\"symbol\":" + inspect_json_string_field(row, "name") +
@@ -361,27 +415,27 @@ fn inspect_slim(path: String, package: String, filter: String, declarations: Vec
     return Ok(0)
 }
 
-fn host_inspect_context(args: Vec[String], analyze: fn(String, String) -> Result[String, String]) -> Result[i64, String] {
-    let opts = try inspect_options(args)
+fn host_inspect_context(args: DomainVec[String], analyze: fn(String, String) -> Result[String, String]) -> Result[i64, String] {
+    let opts = inspect_options(args)?
     if opts.help {
         println("usage: kova inspect ai-context <file.kova> [--symbol <name>] [--format=json] [--slim | --with-profile <file> [--obs-manifest <file>]]")
         return Ok(0)
     }
     let path = canonical_file(opts.path)
-    let source = try driver_tool_read(path)
-    let snapshot = try analyze(path, source)
+    let source = driver_tool_read(path)?
+    let snapshot = analyze(path, source)?
     let all_files = driver_lint_array(snapshot, "files")
     defer all_files.drop()
-    let mut package = ""; let mut imports = "[]"
+    let mut package = ""; let mut imports_raw = ""
     for file in all_files {
         if driver_graph_path(host_path_dirname(path), driver_lint_text(file, "path")) != path { continue }
         package = driver_lint_text(file, "package")
-        imports = inspect_json_raw_field(file, "imports", "[]")
+        imports_raw = lsp_raw(file, "imports")
         break
     }
     let declarations = driver_lint_array(snapshot, "symbols"); defer declarations.drop()
     if opts.slim { return inspect_slim(path, package, opts.filter, declarations) }
-    let files = Vec[String].new(); defer files.drop(); files.push(path)
+    let files = DomainVec[String].new(); defer files.drop(); files.push(path)
     let lint_options = DriverLintOptions {
         deny_warnings: false, ai_hints: true, strict_ai: false, show_acked: false, no_baseline: false,
         baseline: "", ack: "", ack_all: false, reason: "", reason_set: false, update_baseline: false, fix: false,
@@ -393,21 +447,34 @@ fn host_inspect_context(args: Vec[String], analyze: fn(String, String) -> Result
     let references = driver_lint_array(snapshot, "references"); defer references.drop()
     let calls = driver_lint_array(snapshot, "call_graph"); defer calls.drop()
     let contexts = driver_lint_array(snapshot, "context_uses"); defer contexts.drop()
-    let effects = driver_lint_array(snapshot, "inferred_effects"); defer effects.drop()
+    let inferred = inspect_body_field(snapshot, "inferred_effects")
+    let graph = inspect_body_field(snapshot, "call_graph")
+    let uses = inspect_body_field(snapshot, "context_uses")
+    let effects = if inferred == INSPECT_UNKNOWN { DomainVec[String].new() } else { driver_lint_array(snapshot, "inferred_effects") }
+    defer effects.drop()
     let evidence = InspectEvidence { symbols: declarations, references: references,
-        calls: calls, contexts: contexts, effects: effects }
-    let symbols = Vec[String].new(); defer symbols.drop()
+        calls_known: graph != INSPECT_UNKNOWN, contexts_known: uses != INSPECT_UNKNOWN,
+        effects_known: inferred != INSPECT_UNKNOWN, calls: calls, contexts: contexts, effects: effects }
+    let symbols = DomainVec[String].new(); defer symbols.drop()
     for row in evidence.symbols {
         if !inspect_matches(row, path, opts.filter) { continue }
         symbols.push(inspect_decl(path, row, evidence))
     }
-    let findings = Vec[String].new(); defer findings.drop()
-    let opportunities = Vec[String].new(); defer opportunities.drop()
-    let risks = Vec[String].new(); defer risks.drop()
-    let boundaries = Vec[String].new(); defer boundaries.drop()
-    let dependencies = Vec[String].new(); defer dependencies.drop()
-    hps_json_items(imports, dependencies) catch { dependencies.clear() }
-    for dependency in dependencies { boundaries.push("package " + package + " depends on " + (hps_json_string(dependency) ?? { "" })) }
+    let findings = DomainVec[String].new(); defer findings.drop()
+    let opportunities = DomainVec[String].new(); defer opportunities.drop()
+    let risks = DomainVec[String].new(); defer risks.drop()
+    let boundaries = DomainVec[String].new(); defer boundaries.drop()
+    let imports = inspect_metadata(imports_raw, "imports")
+    if imports == INSPECT_UNKNOWN {
+        boundaries.push("package " + package + " imports UNKNOWN")
+    } else {
+        let cursor = JsonCursor.create(imports)
+        cursor.expect_array_start() catch { return Err("invalid imports") }
+        while cursor.next_array_elem() catch { return Err("invalid imports") } {
+            let dependency = cursor.read_string() catch { return Err("invalid import") }
+            boundaries.push("package " + package + " depends on " + dependency)
+        }
+    }
     if boundaries.is_empty() { boundaries.push("package " + package + " has no cross-package imports") }
     for warning in warnings {
         if driver_lint_text(warning, "ack_status") != "unacked" { continue }
@@ -431,14 +498,15 @@ fn host_inspect_context(args: Vec[String], analyze: fn(String, String) -> Result
             ",\"summary\":{\"optimization_opportunities\":" + hps_json_array(opportunities) +
             ",\"module_boundaries\":" + hps_json_array(boundaries) + ",\"tail_latency_risks\":" + hps_json_array(risks) + "}" +
             ",\"body_facts_available\":" + inspect_json_raw_field(snapshot, "body_facts_available", "false") +
-            ",\"call_graph\":" + inspect_json_raw_field(snapshot, "call_graph", "[]") +
-            ",\"context_uses\":" + inspect_json_raw_field(snapshot, "context_uses", "[]") +
-            ",\"mgr_graph\":" + inspect_json_raw_field(snapshot, "mgr_graph", "{}") +
-            ",\"inferred_effects\":" + inspect_json_raw_field(snapshot, "inferred_effects", "[]") + attribution.json + "}")
+            ",\"call_graph\":" + graph +
+            ",\"context_uses\":" + uses +
+            ",\"mgr_graph\":" + inspect_body_field(snapshot, "mgr_graph") +
+            ",\"inferred_effects\":" + inferred + attribution.json + "}")
     } else {
         println("file: " + path)
         println("package: " + package)
         println("imports: " + imports)
+        if inferred == INSPECT_UNKNOWN { println("inferred effects and allocation sites: UNKNOWN") }
         println("symbols (" + i64_text(symbols.len()) + "):")
         for symbol in symbols {
             println("  " + driver_lint_text(symbol, "kind") + " " + driver_lint_text(symbol, "name") +

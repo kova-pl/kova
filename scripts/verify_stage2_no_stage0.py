@@ -23,7 +23,8 @@ PRODUCTION_LIBRARIES = {
     "kova_rt_core",
 }
 STAGE0_OBJECT = re.compile(
-    r"^(?:lexer|parser|formatter|checker|bmeta|eval|lower|loader)\.cpp\.(?:o|obj)$",
+    r"^(?:(?:lexer|parser|formatter|checker|bmeta|eval|lower|loader)\.cpp|"
+    r"(?:boot_from_kir|seed_\w+_(?:stubs|compat))\.c)\.(?:o|obj)$",
     re.IGNORECASE,
 )
 LIBRARY_FILE = re.compile(r"(?:\.dll\.a|\.a|\.lib|\.dylib|\.dll|\.so(?:\.[^/]+)?)$", re.IGNORECASE)
@@ -261,6 +262,11 @@ class SelfTests(unittest.TestCase):
                     "--library=keel_ir_lower"):
             with self.subTest(arg=arg), self.assertRaisesRegex(AuditError, "forbidden Stage-0 library"):
                 self.audit(arg)
+
+    def test_forbidden_seed_objects(self):
+        for name in ("seed_udp_stubs.c.o", "seed_udp_stubs.c.obj", "seed_flight_compat.c.obj", "boot_from_kir.c.o"):
+            with self.subTest(name=name), self.assertRaisesRegex(AuditError, "forbidden Stage-0 object"):
+                self.audit(f"CMakeFiles/keel_seed_wait_stubs.dir/bootstrap/{name}")
 
     def test_forbidden_object_in_nested_response(self):
         (self.build_dir / "nested.rsp").write_text(

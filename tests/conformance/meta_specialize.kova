@@ -1,0 +1,93 @@
+package conformance.meta_specialize
+import std.meta
+
+struct Pair { left: i64, right: bool }
+
+fn name[T]() -> String { return meta.type_name[T]() }
+fn count[T]() -> i64 { return meta.field_count[T]() }
+
+enum Choice { First, Second(i64) }
+
+fn sum[T](value: T) -> i64 {
+    let mut result: i64 = 0
+    comptime for (i, f) in meta.fields(comptime T) {
+        comptime if f.is_int {
+            let n: f.Type = f.get(value)
+            result += n
+        } else {
+            assert(f.name == "right" && i == 1)
+        }
+    }
+    return result
+}
+
+fn main() -> i64 {
+    directions[Record]()
+    attributes[Annotated]()
+    let pair = rebuild[Pair](Pair { left: 19, right: true })
+    assert(pair.left == 19 && pair.right)
+    assert(name[Pair]() == "Pair")
+    assert(name[String]() == "String")
+    assert_eq(count[Pair](), 2)
+    assert_msg(sum[Pair](Pair { left: 17, right: false }) == 17, "sum")
+    let mut total: i64 = 0
+    comptime for v in meta.variants[Choice]() {
+        comptime if v.arity != 0 && v.name == "Second" {
+            total += v.arity + v.index
+        } else comptime if v.index != 0 || v.name != "First" {
+            invalid_branch()
+        }
+    }
+    assert_msg(total == 2, "variants")
+    return 0
+}
+
+struct Record {
+    @json(rename: "new", aliases: ["old", "older"], skip_serializing: true)
+    @sensitive
+    pub label: String = "",
+}
+
+fn directions[T]() {
+    comptime for f in meta.deserialize_shape[T]() {
+        assert(f.wire_name == "new")
+        assert(f.aliases_json == "[\"old\",\"older\"]")
+        assert(f.sensitive && !f.required && !f.skipped)
+    }
+    comptime for f in meta.serialize_shape[T]() {
+        assert(f.skipped)
+    }
+}
+
+@annotation(targets: [.field, .struct])
+struct rule { enabled: bool = true, label: String = "" }
+
+@rule(label: "top")
+struct Annotated {
+    @rule(enabled: false)
+    pub item: i64 = 21,
+    pub other: bool,
+}
+
+fn attributes[T]() {
+    let top = meta.attr[T, rule]() ?? rule { enabled: false, label: "" }
+    assert(top.enabled && top.label == "top")
+    comptime for f in meta.fields[T]() {
+        comptime if f.has_default {
+            assert_eq(f.default_value, 21)
+            comptime if (f.attr[rule]() ?? rule { enabled: true, label: "" }).enabled {
+                invalid_branch()
+            }
+        } else {
+            assert(f.attr[rule]().is_none())
+        }
+    }
+}
+
+fn rebuild[T](x: T) -> T {
+    let mut b = meta.builder[T]()
+    comptime for f in meta.fields[T]() {
+        b.set(f, f.get(x))
+    }
+    return b.finish()
+}

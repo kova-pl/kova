@@ -202,9 +202,7 @@ class EphemeralProbeMigration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         compiler = COMPILER or resolve_compiler()
-        scratch = tempfile.TemporaryDirectory(
-            prefix="keel-ephemeral-probe-", ignore_cleanup_errors=(os.name == "nt")
-        )
+        scratch = tempfile.TemporaryDirectory(prefix="keel-ephemeral-probe-")
         cls.addClassCleanup(scratch.cleanup)
         cls.distribution = Path(scratch.name) / "distribution"
         cls.compiler = stage_distribution_compiler(compiler, cls.distribution)

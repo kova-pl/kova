@@ -1,5 +1,4 @@
 import std.bytes.bytesize.{ByteSize}
-import std.sync.byte_channel.{ByteBoundedChannel}
 import std.time.{Deadline}
 import std.collections.{BitSet, Deque, HashMap, HashSet, PriorityQueue, SlotMap, Vec}
 import std.collections.btree.{BTreeMap, BTreeSet}
@@ -18,7 +17,7 @@ extern "C" fn keel_rt_audit_alloc_total() -> i64
 
 @test("HashMap and HashSet preserve live iteration order")
 fn check_map_order() -> void {
-    let mut map = HashMap[i64, i64].with_capacity(16)
+    let map = HashMap[i64, i64].with_capacity(16)
     defer map.drop()
     for key in 0..6 { assert(map.insert(key, key + 10).is_none()) }
     assert_eq(map.remove(1) ?? -1, 11)
@@ -42,21 +41,21 @@ fn check_map_order() -> void {
     assert_eq(values[3], 32)
 
     map.rehash() catch { assert(false); return }
-    let Some(value) = map.get(3) else { assert(false); return }
-    assert_eq(value[0], 13)
+    assert_eq(map.get(3) ?? -1, 13)
     assert_eq(map.iter_get(1).key, 3)
-    for index in 0..map.iter_len() {
-        let entry = map.iter_get(index)
+    let mut index = 0
+    for entry in map {
         assert_eq(entry.key, keys[index])
         assert_eq(entry.value, values[index])
+        index += 1
     }
-    assert_eq(map.iter_len(), 4)
+    assert_eq(index, 4)
     map.clear()
     assert(map.is_empty())
     assert(map.insert_reserved(7, 70).is_ok())
     assert_eq(map.iter_get(0).key, 7)
 
-    let mut set = HashSet[i64].with_capacity(8)
+    let set = HashSet[i64].with_capacity(8)
     defer set.drop()
     assert(set.insert(1) && set.insert(2) && set.insert(3))
     assert(set.remove(2))
@@ -67,15 +66,14 @@ fn check_map_order() -> void {
 
 @test("Reserved HashMap churn makes zero allocation attempts")
 fn check_map_reserved() -> void {
-    let mut map = HashMap[i64, i64].with_capacity(16)
+    let map = HashMap[i64, i64].with_capacity(16)
     defer map.drop()
     let buckets = map.bucket_capacity()
     assert_eq(map.capacity(), 16)
     let before = unsafe { keel_rt_audit_alloc_total() }
     for key in 0..15 { assert(map.insert_reserved(key, key).is_ok()) }
     for key in 15..10015 {
-        let value = key
-        assert(map.insert_reserved(key, value).is_ok())
+        assert(map.insert_reserved(key, key).is_ok())
         assert_eq(map.remove(key) ?? -1, key)
     }
     let after = unsafe { keel_rt_audit_alloc_total() }
@@ -89,7 +87,7 @@ fn check_map_reserved() -> void {
 
 @test("HashMap front removals preserve the remaining order")
 fn check_map_front_removals() -> void {
-    let mut map = HashMap[i64, i64].with_capacity(10000)
+    let map = HashMap[i64, i64].with_capacity(10000)
     defer map.drop()
     for key in 0..10000 { let _ = map.insert(key, key) }
 
@@ -106,29 +104,12 @@ fn check_map_front_removals() -> void {
     assert_eq(map.iter_get(4998).key, 9999)
 }
 
-// A handle keeps observations shared without retaining slice borrows across callbacks.
-struct CleanupEvents {
-    entries: ByteBoundedChannel[i64],
-}
-
-impl CleanupEvents {
-    fn push(self, value: i64) {
-        assert(self.entries.try_send(ByteSize.b(8), value).is_ok())
-    }
-
-    fn expect(self, expected: i64) {
-        assert_eq(self.entries.try_recv() catch { assert(false); return }, expected)
-    }
-
-    fn assert_empty(self) { assert(self.entries.try_recv().is_err()) }
-}
-
 @test("Collection cleanup visits only live entries")
 fn check_collection_cleanup() -> void {
-    let seen = CleanupEvents { entries: ByteBoundedChannel[i64].create(3 * 8) }
-    defer seen.entries.destroy()
+    let seen = Vec[i64].new()
+    defer seen.drop()
 
-    let mut map = HashMap[i64, i64].new()
+    let map = HashMap[i64, i64].new()
     let _ = map.insert(1, 10)
     let _ = map.insert(2, 20)
     assert_eq(map.remove(1) ?? -1, 10)
@@ -136,20 +117,22 @@ fn check_collection_cleanup() -> void {
     assert(map.is_empty())
     let _ = map.insert(3, 30)
     map.destroy_with(|key, value| { seen.push(key + value) })
-    seen.expect(22)
-    seen.expect(33)
-    seen.assert_empty()
+    assert_eq(seen.len(), 2)
+    assert_eq(seen[0], 22)
+    assert_eq(seen[1], 33)
+    seen.clear()
 
-    let mut set = HashSet[i64].create()
+    let set = HashSet[i64].create()
     assert(set.insert(1) && set.insert(2))
     assert(set.remove(1))
     set.clear_with(|value| { seen.push(value) })
     assert(set.is_empty())
     assert(set.insert(3))
     set.destroy_with(|value| { seen.push(value) })
-    seen.expect(2)
-    seen.expect(3)
-    seen.assert_empty()
+    assert_eq(seen.len(), 2)
+    assert_eq(seen[0], 2)
+    assert_eq(seen[1], 3)
+    seen.clear()
 
     let mut deque = Deque[i64].new()
     deque.push_front(2)
@@ -158,10 +141,11 @@ fn check_collection_cleanup() -> void {
     assert(deque.is_empty())
     deque.push_back(3)
     deque.destroy_with(|value| { seen.push(value) })
-    seen.expect(1)
-    seen.expect(2)
-    seen.expect(3)
-    seen.assert_empty()
+    assert_eq(seen.len(), 3)
+    assert_eq(seen[0], 1)
+    assert_eq(seen[1], 2)
+    assert_eq(seen[2], 3)
+    seen.clear()
 
     let mut queue = PriorityQueue[i64].new()
     queue.push(7, 1)
@@ -175,11 +159,12 @@ fn check_collection_cleanup() -> void {
     assert(queue.is_empty())
     queue.push(7, 4)
     queue.destroy_with(|value| { seen.push(value) })
-    seen.expect(3)
-    seen.expect(4)
-    seen.assert_empty()
+    assert_eq(seen.len(), 2)
+    assert_eq(seen[0], 3)
+    assert_eq(seen[1], 4)
+    seen.clear()
 
-    let mut slots = SlotMap[i64].new()
+    let slots = SlotMap[i64].new()
     let removed = slots.insert(1)
     let stale = slots.insert(2)
     assert_eq(slots.remove(removed) ?? -1, 1)
@@ -187,59 +172,49 @@ fn check_collection_cleanup() -> void {
     assert(slots.get(stale).is_none())
     let _ = slots.insert(3)
     slots.destroy_with(|value| { seen.push(value) })
-    seen.expect(2)
-    seen.expect(3)
-    seen.assert_empty()
+    assert_eq(seen.len(), 2)
+    assert_eq(seen[0], 2)
+    assert_eq(seen[1], 3)
 }
 
-struct CleanupFixture { map: HashMap[i64, Bytes] }
+fn check_map_cleanup_alias(destroy: bool) -> void {
+    let map = HashMap[i64, Bytes].new()
+    for key in 1..5 {
+        let value = Bytes.owned_from_str(fmt_i64(key)) catch { assert(false); return }
+        let _ = map.insert(key, value)
+    }
+    let removed = map.remove(1) ?? { assert(false); return }
+    removed.drop()
 
-fn cleanup_map(alias: []mut CleanupFixture, destroy: bool, seen: CleanupEvents) -> void {
+    let alias = map
+    let seen = Vec[i64].new()
+    defer seen.drop()
+    let lengths = Vec[i64].new()
+    defer lengths.drop()
     let cleanup = |key: i64, value: Bytes| {
-        assert_eq(alias[0].map.iter_len(), 0)
-        assert_eq(alias[0].map.len(), 0)
-        assert(!alias[0].map.contains(key))
+        lengths.push(alias.iter_len())
+        assert_eq(alias.len(), 0)
+        assert(match alias.get(key) { None => true, Some(_) => false })
         assert_eq(value.to_str() catch { "" }, fmt_i64(key))
         seen.push(key)
         value.drop()
     }
     if destroy {
-        alias[0].map.destroy_with(cleanup)
+        map.destroy_with(cleanup)
     } else {
-        alias[0].map.clear_with(cleanup)
+        map.clear_with(cleanup)
+        assert(map.is_empty())
+        let value = Bytes.owned_from_str("reused") catch { assert(false); return }
+        let _ = map.insert(4, value)
+        assert_eq(map.iter_len(), 1)
+        assert_eq(map.iter_get(0).key, 4)
+        map.destroy_with(|_, value| { value.drop() })
     }
-}
-
-fn check_map_cleanup_alias(destroy: bool) -> void {
-    let mut map = HashMap[i64, Bytes].new()
-    for key in 1..5 {
-        let value = Bytes.from_str(fmt_i64(key)) catch { assert(false); return }
-        let _ = map.insert(key, move value)
+    assert_eq(seen.len(), 3)
+    for index in 0..3 {
+        assert_eq(seen[index], index + 2)
+        assert_eq(lengths[index], 0)
     }
-    let removed = map.remove(1) ?? { assert(false); return }
-    removed.drop()
-
-    let seen = CleanupEvents { entries: ByteBoundedChannel[i64].create(3 * 8) }
-    defer seen.entries.destroy()
-    if destroy {
-        cleanup_map([CleanupFixture { map: move map }], true, seen)
-    } else {
-        let mut fixtures = Vec[CleanupFixture].new()
-        defer fixtures.drop()
-        fixtures.push(CleanupFixture { map: move map })
-        cleanup_map(fixtures.as_mut_slice(), false, seen)
-        let mut fixture = fixtures.pop() ?? { assert(false); return }
-        assert(fixture.map.is_empty())
-        let value = Bytes.from_str("reused") catch { assert(false); return }
-        let _ = fixture.map.insert(4, move value)
-        assert_eq(fixture.map.iter_len(), 1)
-        assert_eq(fixture.map.index_of(4), Some(0))
-        fixture.map.destroy_with(|_, value| { value.drop() })
-    }
-    seen.expect(2)
-    seen.expect(3)
-    seen.expect(4)
-    seen.assert_empty()
 }
 
 @test("HashMap cleanup detaches live entries before callbacks read an alias")
@@ -320,6 +295,148 @@ fn check_release_tokens() -> void {
     assert(!again)
 }
 
+@test("SuspendFrameCancelLedger separates cleanup suspension from completion")
+fn check_suspend_frame_cancel_ledger_resuspend() -> void {
+    // 0 suspends, unpinned: cannot reclaim before completion, duplicate completion is harmless, reclaim once.
+    let z0 = SuspendFrameCancelLedger.new(20, false)
+    assert_eq(z0.cleanup_suspended_count(), 0)
+    assert(!z0.is_cleanup_completed())
+    let (move z1, early0) = z0.try_reclaim_frame()
+    assert(!early0)
+    let (move z2, first0) = z1.mark_cleanup_completed()
+    assert(first0)
+    assert_eq(z2.cleanup_suspended_count(), 0)
+    assert(z2.is_cleanup_completed())
+    let (move z3, dup0) = z2.mark_cleanup_completed()
+    assert(!dup0)
+    let (move z4, freed0) = z3.try_reclaim_frame()
+    assert(freed0)
+    let (move z5, dup_after0) = z4.mark_cleanup_completed()
+    assert(!dup_after0)
+    let (move z6, again0) = z5.try_reclaim_frame()
+    assert(!again0)
+    z6.destroy()
+
+    // 0 suspends, pinned: IO arrives after completion, wrong generation ignored.
+    let p0 = SuspendFrameCancelLedger.new(21, true)
+    let (move p1, p_done) = p0.mark_cleanup_completed()
+    assert(p_done)
+    let (move p2, p_early) = p1.try_reclaim_frame()
+    assert(!p_early)
+    let (move p3, p_stale) = p2.on_late_io_completion(99)
+    assert(!p_stale)
+    let (move p4, p_still_blocked) = p3.try_reclaim_frame()
+    assert(!p_still_blocked)
+    let (move p5, p_matched) = p4.on_late_io_completion(21)
+    assert(p_matched)
+    let (move p6, p_freed) = p5.try_reclaim_frame()
+    assert(p_freed)
+    let (move p7, p_again) = p6.try_reclaim_frame()
+    assert(!p_again)
+    p7.destroy()
+
+    // 1 suspend: IO arrives before suspend; suspend alone never authorizes reclamation.
+    let s1_0 = SuspendFrameCancelLedger.new(22, true)
+    let (move s1_1, s1_io) = s1_0.on_late_io_completion(22)
+    assert(s1_io)
+    let s1_2 = s1_1.record_cleanup_suspend()
+    assert_eq(s1_2.cleanup_suspended_count(), 1)
+    assert(!s1_2.is_cleanup_completed())
+    let (move s1_3, s1_early) = s1_2.try_reclaim_frame()
+    assert(!s1_early)
+    let (move s1_4, s1_done) = s1_3.mark_cleanup_completed()
+    assert(s1_done)
+    let (move s1_5, s1_freed) = s1_4.try_reclaim_frame()
+    assert(s1_freed)
+    let (move s1_6, s1_again) = s1_5.try_reclaim_frame()
+    assert(!s1_again)
+    s1_6.destroy()
+
+    // 1 suspend compat entry: repeated run_cleanup_with_resuspend does not poison reclamation.
+    let c0 = SuspendFrameCancelLedger.new(23, false)
+    let c1 = c0.run_cleanup_with_resuspend()
+    assert_eq(c1.cleanup_suspended_count(), 1)
+    assert(c1.is_cleanup_completed())
+    let c2 = c1.run_cleanup_with_resuspend()
+    assert_eq(c2.cleanup_suspended_count(), 1)
+    assert(c2.is_cleanup_completed())
+    let (move c3, c_freed) = c2.try_reclaim_frame()
+    assert(c_freed)
+    let (move c4, c_again) = c3.try_reclaim_frame()
+    assert(!c_again)
+    c4.destroy()
+
+    // 2 suspends: IO arrives between suspend 1 and suspend 2.
+    let s2_0 = SuspendFrameCancelLedger.new(24, true)
+    let s2_1 = s2_0.record_cleanup_suspend()
+    let (move s2_2, s2_early1) = s2_1.try_reclaim_frame()
+    assert(!s2_early1)
+    let (move s2_3, s2_stale) = s2_2.on_late_io_completion(23)
+    assert(!s2_stale)
+    let (move s2_4, s2_io) = s2_3.on_late_io_completion(24)
+    assert(s2_io)
+    let (move s2_5, s2_early2) = s2_4.try_reclaim_frame()
+    assert(!s2_early2)
+    let s2_6 = s2_5.record_cleanup_suspend()
+    assert_eq(s2_6.cleanup_suspended_count(), 2)
+    assert(!s2_6.is_cleanup_completed())
+    let (move s2_7, s2_early3) = s2_6.try_reclaim_frame()
+    assert(!s2_early3)
+    let (move s2_8, s2_done) = s2_7.mark_cleanup_completed()
+    assert(s2_done)
+    let s2_9 = s2_8.record_cleanup_suspend()
+    assert_eq(s2_9.cleanup_suspended_count(), 2)
+    assert(s2_9.is_cleanup_completed())
+    let (move s2_10, s2_freed) = s2_9.try_reclaim_frame()
+    assert(s2_freed)
+    let (move s2_11, s2_again) = s2_10.try_reclaim_frame()
+    assert(!s2_again)
+    s2_11.destroy()
+
+    // 100 suspends: IO arrives before completion.
+    let (move m0, m_io) = SuspendFrameCancelLedger.new(25, true).on_late_io_completion(25)
+    assert(m_io)
+    let mut m_cur = move m0
+    for _ in 0..100 {
+        m_cur = (move m_cur).record_cleanup_suspend()
+    }
+    assert_eq(m_cur.cleanup_suspended_count(), 100)
+    assert(!m_cur.is_cleanup_completed())
+    let (move m1, m_early) = (move m_cur).try_reclaim_frame()
+    assert(!m_early)
+    let (move m2, m_done) = m1.mark_cleanup_completed()
+    assert(m_done)
+    let (move m3, m_dup) = m2.mark_cleanup_completed()
+    assert(!m_dup)
+    let (move m4, m_freed) = m3.try_reclaim_frame()
+    assert(m_freed)
+    let (move m5, m_again) = m4.try_reclaim_frame()
+    assert(!m_again)
+    m5.destroy()
+
+    // 100 suspends: IO arrives after completion.
+    let mut n_cur = SuspendFrameCancelLedger.new(26, true)
+    for _ in 0..100 {
+        n_cur = (move n_cur).record_cleanup_suspend()
+    }
+    assert_eq(n_cur.cleanup_suspended_count(), 100)
+    let (move n1, n_done) = (move n_cur).mark_cleanup_completed()
+    assert(n_done)
+    let (move n2, n_early) = n1.try_reclaim_frame()
+    assert(!n_early)
+    let (move n3, n_stale) = n2.on_late_io_completion(25)
+    assert(!n_stale)
+    let (move n4, n_still_blocked) = n3.try_reclaim_frame()
+    assert(!n_still_blocked)
+    let (move n5, n_io) = n4.on_late_io_completion(26)
+    assert(n_io)
+    let (move n6, n_freed) = n5.try_reclaim_frame()
+    assert(n_freed)
+    let (move n7, n_again) = n6.try_reclaim_frame()
+    assert(!n_again)
+    n7.destroy()
+}
+
 @test("Authorization tokens can be consumed by defer without physical cleanup")
 fn check_token_defers() -> void {
     let capsule = ExternalBufferCapsule.import_immutable(2, 64, false) catch { assert(false); return }
@@ -331,7 +448,7 @@ fn check_token_defers() -> void {
 }
 
 fn write_file(path: String, fs: OsFs) -> Result[void, FsErr] {
-    let mut file = try File.open(fs, path, OpenOptions.create_new())
+    let mut file = File.open(fs, path, OpenOptions.create_new())?
     defer (move file).drop()
     let data = "abcdef"
     let bytes = data.as_bytes()
@@ -342,15 +459,15 @@ fn write_file(path: String, fs: OsFs) -> Result[void, FsErr] {
 }
 
 fn check_file_destroy() -> Result[void, FsErr] {
-    let fs = try OsFs.open(".")
+    let fs = OsFs.open(".")?
     defer fs.destroy()
-    let directory = try fs.temp_dir()
+    let directory = fs.temp_dir()?
     let path = directory + "/a0-file"
     defer {
         fs.remove(path) catch {}
         fs.remove(directory) catch {}
     }
-    try write_file(path, fs)
+    write_file(path, fs)?
 
     let manager = TaskMgr.new(1)
     defer manager.destroy()
@@ -384,9 +501,9 @@ fn check_file_teardown() -> void {
 }
 
 fn owned_buffered_file_io() -> Result[void, FsErr] {
-    let fs = try OsFs.open(".")
+    let fs = OsFs.open(".")?
     defer fs.destroy()
-    let directory = try fs.temp_dir()
+    let directory = fs.temp_dir()?
     let source = directory + "/buffered-source"
     let destination = directory + "/copied-destination"
     defer {
@@ -395,7 +512,7 @@ fn owned_buffered_file_io() -> Result[void, FsErr] {
         fs.remove(directory) catch {}
     }
 
-    let output = try File.open(fs, source, OpenOptions.create_new())
+    let output = File.open(fs, source, OpenOptions.create_new())?
     let mut writer = BufFileWriter.create(move output, 8)
     assert_eq(writer.write_str("abc") catch { -1 }, 3)
     assert_eq(writer.write_str("def") catch { -1 }, 3)
@@ -403,14 +520,14 @@ fn owned_buffered_file_io() -> Result[void, FsErr] {
     let (move written, flushed) = writer.into_inner()
     assert(flushed.is_ok())
     assert_eq((written.metadata() catch { written.drop(); return Err(FsErr.Other) }).size(), 6)
-    try written.close()
+    written.close()?
 
-    let input = try File.open(fs, source, OpenOptions.read_only())
+    let input = File.open(fs, source, OpenOptions.read_only())?
     let mut reader = BufFileReader.create(move input, 2)
     assert_eq((reader.read_byte() catch { None }) ?? 0, 97)
     let prefix = reader.read_until(99, 8) catch { None }
     match prefix {
-        Some(move bytes) => { assert_eq(bytes.to_str() catch { "" }, "bc"); bytes.drop() },
+        Some(bytes) => { assert_eq(bytes.to_str() catch { "" }, "bc"); bytes.drop() },
         None => assert(false),
     }
     let rest = reader.read_all(ByteSize.b(8)) catch { reader.drop(); return Err(FsErr.Other) }
@@ -420,20 +537,20 @@ fn owned_buffered_file_io() -> Result[void, FsErr] {
     let eof = returned.read_bytes(ByteSize.b(1)) catch { returned.drop(); return Err(FsErr.Other) }
     assert_eq(eof.len(), 0)
     eof.drop()
-    try returned.close()
+    returned.close()?
 
-    let input_copy = try File.open(fs, source, OpenOptions.read_only())
+    let input_copy = File.open(fs, source, OpenOptions.read_only())?
     let output_copy = File.open(fs, destination, OpenOptions.create_new()) catch error {
         input_copy.drop()
         return Err(error)
     }
     assert_eq(io_copy_files(move input_copy, move output_copy, ByteSize.b(2)) catch { -1 }, 6)
-    let copied = try fs.read_bytes(destination, ByteSize.b(16))
+    let copied = fs.read_bytes(destination, ByteSize.b(16))?
     assert_eq(copied.to_str() catch { "" }, "abcdef")
     copied.drop()
 
     // Error paths must return or close both unique owners too.
-    let invalid_input = try File.open(fs, source, OpenOptions.read_only())
+    let invalid_input = File.open(fs, source, OpenOptions.read_only())?
     let invalid_output = File.open(fs, destination, OpenOptions.read_write()) catch error {
         invalid_input.drop()
         return Err(error)
@@ -441,17 +558,17 @@ fn owned_buffered_file_io() -> Result[void, FsErr] {
     assert(match io_copy_files(move invalid_input, move invalid_output, ByteSize.b(0)) {
         Err(IoErr.InvalidInput) => true, _ => false,
     })
-    let readonly = try File.open(fs, source, OpenOptions.read_only())
+    let readonly = File.open(fs, source, OpenOptions.read_only())?
     let mut failing = BufFileWriter.create(move readonly, 8)
     assert_eq(failing.write_str("x") catch { -1 }, 1)
     let (move recovered, failure) = failing.into_inner()
     assert(failure.is_err())
-    try recovered.close()
+    recovered.close()?
 
-    let discard_read = try File.open(fs, source, OpenOptions.read_only())
+    let discard_read = File.open(fs, source, OpenOptions.read_only())?
     let buffered_read = BufFileReader.create(move discard_read, 2)
     defer buffered_read.drop()
-    let discard_write = try File.open(fs, destination, OpenOptions.read_write())
+    let discard_write = File.open(fs, destination, OpenOptions.read_write())?
     let mut buffered_write = BufFileWriter.create(move discard_write, 8)
     defer buffered_write.drop()
     assert_eq(buffered_write.write_str("abc") catch { -1 }, 3)
@@ -471,6 +588,7 @@ fn main() -> i64 {
     check_map_cleanup_aliases()
     check_collection_constructors()
     check_release_tokens()
+    check_suspend_frame_cancel_ledger_resuspend()
     check_token_defers()
     check_file_teardown()
     check_owned_file_io()

@@ -1,0 +1,200 @@
+import std.collections.{Vec}
+import std.iter.par.{ParErr, ParOptions, par_sort_i64, par_sort_i64_with}
+
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn make_pseudo_random(count: i64, seed: i64) -> Vec[i64] {
+    let mut out = Vec[i64].with_capacity(count)
+    let mut state = seed
+    let mut i = 0
+    while i < count {
+        state = (state * 1103515245 + 12345) & 2147483647
+        let val = (state % 4001) - 2000
+        out.push(val)
+        i += 1
+    }
+    return out
+}
+
+fn verify_sorted(sorted: []i64, expected_len: i64, expected_sum: i64, expected_xor: i64) -> void {
+    assert(sorted.len() == expected_len)
+    let mut sorted_sum: i64 = 0
+    let mut sorted_xor: i64 = 0
+    let mut i = 0
+    while i < expected_len {
+        if i > 0 { assert(sorted[i - 1] <= sorted[i]) }
+        sorted_sum += sorted[i]
+        sorted_xor = sorted_xor ^ sorted[i]
+        i += 1
+    }
+    assert(sorted_sum == expected_sum)
+    assert(sorted_xor == expected_xor)
+}
+
+fn check_sort_with(move input: Vec[i64], options: ParOptions) -> void {
+    let count = input.len()
+    let mut orig_sum: i64 = 0
+    let mut orig_xor: i64 = 0
+    {
+        let src = input.as_slice()
+        let mut i = 0
+        while i < count {
+            orig_sum += src[i]
+            orig_xor = orig_xor ^ src[i]
+            i += 1
+        }
+    }
+
+    let sorted = par_sort_i64_with(move input, options) catch {
+        assert_msg(false, "par_sort_i64_with failed")
+        return
+    }
+    verify_sorted(sorted.as_slice(), count, orig_sum, orig_xor)
+    sorted.drop()
+}
+
+fn check_sort_default(move input: Vec[i64]) -> void {
+    let count = input.len()
+    let mut orig_sum: i64 = 0
+    let mut orig_xor: i64 = 0
+    {
+        let src = input.as_slice()
+        let mut i = 0
+        while i < count {
+            orig_sum += src[i]
+            orig_xor = orig_xor ^ src[i]
+            i += 1
+        }
+    }
+
+    let sorted = par_sort_i64(move input) catch {
+        assert_msg(false, "par_sort_i64 failed")
+        return
+    }
+    verify_sorted(sorted.as_slice(), count, orig_sum, orig_xor)
+    sorted.drop()
+}
+
+fn check_reverse_exact(count: i64, options: ParOptions) -> void {
+    let mut rev = Vec[i64].with_capacity(count)
+    let mut i = 0
+    while i < count {
+        rev.push(count - i)
+        i += 1
+    }
+    let sorted = par_sort_i64_with(move rev, options) catch {
+        assert_msg(false, "par_sort_i64_with reverse failed")
+        return
+    }
+    assert(sorted.len() == count)
+    {
+        let s = sorted.as_slice()
+        i = 0
+        while i < count {
+            assert(s[i] == i + 1)
+            i += 1
+        }
+    }
+    sorted.drop()
+}
+
+fn check_duplicates() -> void {
+    // All-equal multi-round merge (11 runs of 256)
+    let mut all_same = Vec[i64].with_capacity(2600)
+    let mut i = 0
+    while i < 2600 {
+        all_same.push(42)
+        i += 1
+    }
+    let sorted_same = par_sort_i64_with(move all_same, ParOptions.with_workers(4, 256)) catch {
+        assert_msg(false, "par_sort_i64_with all-equal failed")
+        return
+    }
+    assert(sorted_same.len() == 2600)
+    {
+        let s = sorted_same.as_slice()
+        i = 0
+        while i < 2600 {
+            assert(s[i] == 42)
+            i += 1
+        }
+    }
+    sorted_same.drop()
+
+    // Heavy duplicates with 3 distinct values across 3003 elements (12 runs, non-divisible)
+    let mut three_vals = Vec[i64].with_capacity(3003)
+    i = 0
+    while i < 3003 {
+        let v = (i % 3) - 1
+        three_vals.push(v)
+        i += 1
+    }
+    check_sort_with(move three_vals, ParOptions.with_workers(4, 256))
+}
+
+fn check_boundaries_and_odd_runs() -> void {
+    // 1024 sequential boundary vs 1025 parallel boundary
+    check_reverse_exact(1024, ParOptions.with_workers(4, 256))
+    check_reverse_exact(1025, ParOptions.with_workers(4, 256))
+    check_sort_default(make_pseudo_random(1024, 1024))
+    check_sort_default(make_pseudo_random(1025, 1025))
+
+    // Odd run counts + non-divisible chunks:
+    // 3 runs: 400 + 400 + 225 = 1025
+    check_reverse_exact(1025, ParOptions.with_workers(4, 400))
+    // 5 runs: 4 * 256 + 176 = 1200
+    check_reverse_exact(1200, ParOptions.with_workers(4, 256))
+    // 7 runs: 6 * 256 + 137 = 1673
+    check_reverse_exact(1673, ParOptions.with_workers(4, 256))
+    // 9 runs: 8 * 256 + 205 = 2253
+    check_reverse_exact(2253, ParOptions.with_workers(4, 256))
+    // 13 runs with prime chunk size 257: 12 * 257 + 249 = 3333
+    check_sort_with(make_pseudo_random(3333, 777), ParOptions.with_workers(4, 257))
+    // 17 runs reverse-sorted: 16 * 256 + 3 = 4099
+    check_reverse_exact(4099, ParOptions.with_workers(4, 256))
+
+    // Chunk size below 256 clamps to 256; chunk size >= length returns after single chunk sort
+    check_sort_with(make_pseudo_random(2000, 99), ParOptions.with_workers(4, 64))
+    check_reverse_exact(1500, ParOptions.with_workers(4, 2000))
+}
+
+fn check_worker_counts() -> void {
+    // Test workers = 1, 2, 4, 8 across multi-round parallel merges
+    let mut w = 1
+    while w <= 8 {
+        check_sort_with(make_pseudo_random(3500, 314159 + w), ParOptions.with_workers(w, 256))
+        check_reverse_exact(1025, ParOptions.with_workers(w, 256))
+        check_reverse_exact(2253, ParOptions.with_workers(w, 256))
+        w = w * 2
+    }
+}
+
+fn check_invalid_options() -> void {
+    let input = make_pseudo_random(1200, 11)
+    let bad_workers = par_sort_i64_with(move input, ParOptions { workers: 0, chunk_size: 256, scratch_bytes: 65536 })
+    assert(match bad_workers { Err(ParErr.InvalidOptions) => true, _ => false })
+
+    let input2 = make_pseudo_random(1200, 12)
+    let bad_chunk = par_sort_i64_with(move input2, ParOptions { workers: 4, chunk_size: 0, scratch_bytes: 65536 })
+    assert(match bad_chunk { Err(ParErr.InvalidOptions) => true, _ => false })
+
+    let input3 = make_pseudo_random(1200, 13)
+    let bad_scratch = par_sort_i64_with(move input3, ParOptions { workers: 4, chunk_size: 256, scratch_bytes: 0 })
+    assert(match bad_scratch { Err(ParErr.InvalidOptions) => true, _ => false })
+}
+
+fn main() -> i64 {
+    let baseline_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let baseline_handles = unsafe { keel_rt_audit_live_handles() }
+
+    check_boundaries_and_odd_runs()
+    check_duplicates()
+    check_worker_counts()
+    check_invalid_options()
+
+    assert(unsafe { keel_rt_audit_live_bytes() } == baseline_bytes)
+    assert(unsafe { keel_rt_audit_live_handles() } == baseline_handles)
+    println("sort_manager_reuse PASS")
+    return 0
+}

@@ -4,7 +4,8 @@ import rt.http.pool.{BUFFER_SIZE, http_read, http_write, http_pool_acquire, http
                     http_audit_alloc, http_audit_grow, http_audit_may_alloc, keel_rt_audit_resize}
 import rt.http.shutdown.{HTTP_IO_FAILED, HTTP_TIMED_OUT, READ_READY, WRITE_READY, WAIT_OK, readiness_error, cancellation_error, wait_socket,
                         deadline_after, deadline_from, earlier_deadline, keel_monotonic_now_ns,
-                        keel_cancel_current, keel_cancel_is_canceled, peer_prepare_read}
+                        keel_cancel_current, keel_cancel_is_canceled, peer_prepare_read,
+                        peer_stop_cancel, peer_is_stopping}
 import rt.http.wire.{Wire, HTTP_INCOMPLETE, HTTP_MALFORMED, HTTP_TOO_LARGE, HTTP_OUT_OF_MEMORY,
                     wire_lookup, wire_clear_buffer, kova_core_empty_cstr}
 
@@ -22,6 +23,8 @@ pub const SOCKET_INTERRUPTED: i64 = -3
 // Pending transport results use the non-parking TLS read ABI values.
 const READ_PENDING: i64 = -8
 const WRITE_PENDING: i64 = -9
+const SCAN_NEXT_HEADER: i32 = 1
+const SCAN_NEXT_CLOSE_DELIMITED: i32 = 2
 const EXCHANGE_NS: u64 = 15000000000
 const RATE_GRACE_NS: u64 = 200000000
 const MIN_READ_BYTES_PER_SEC: u64 = 4096
@@ -217,14 +220,167 @@ pub fn scan_next(handle: i64, header: i32, limit: i64) -> i64 {
     let state = http_read[Wire](wire)
     if state.fd < 0 { return HTTP_IO_FAILED as i64 }
     if state.error != 0 { return state.error as i64 }
-    let deadline = frame_deadline(state, if header != 0 { state.scan_deadline } else { 0 })
-    let count = if limit <= 0 { HTTP_TOO_LARGE as i64 }
-                else { fill_wire(wire, builtin.lossy_to[usize](limit), deadline, false) }
+    if limit <= 0 { return frame_error(wire, HTTP_TOO_LARGE) as i64 }
+    let is_header = (header & SCAN_NEXT_HEADER) != 0
+    let allow_eof = (header & SCAN_NEXT_CLOSE_DELIMITED) != 0
+    let max_bytes = builtin.lossy_to[usize](limit)
+    if allow_eof && state.end - state.start > max_bytes {
+        return frame_error(wire, HTTP_TOO_LARGE) as i64
+    }
+    let deadline = frame_deadline(state, if is_header { state.scan_deadline } else { 0 })
+    let fill_limit = if allow_eof { max_bytes.saturating_add(1) } else { max_bytes }
+    let count = fill_wire(wire, fill_limit, deadline, false)
+    if count == 0 && allow_eof {
+        let current = http_read[Wire](wire)
+        if current.start == current.end {
+            http_write[Wire](wire, wire_clear_buffer(current))
+        }
+        return 0
+    }
     if count <= 0 {
         return frame_error(wire, if count == 0 { HTTP_INCOMPLETE } else { builtin.lossy_to[i32](count) }) as i64
     }
     let updated = http_read[Wire](wire)
-    return builtin.lossy_to[i64](updated.end - updated.start)
+    let used = updated.end - updated.start
+    if allow_eof && used > max_bytes {
+        return frame_error(wire, HTTP_TOO_LARGE) as i64
+    }
+    return builtin.lossy_to[i64](used)
+}
+
+// Non-blocking HTTP wait-readable step hooks.
+// step_wait_readable returns: 1 ready, 0 wait on (*out_fd, *out_deadline), < 0 error.
+@export("kova_http_step_wait_readable")
+pub fn http_step_wait_readable(handle: i64, out_fd: usize, out_deadline: usize) -> i32 {
+    let wire = wire_lookup(handle)
+    if wire == 0 { return 0 }
+    let state = http_read[Wire](wire)
+    if state.fd < 0 { return 0 }
+    if state.error != 0 { return state.error }
+    if state.start < state.end { return 1 }
+    let header_deadline: u64 = if state.received { 0 } else { deadline_after(state.header_ns) }
+    let deadline = earlier_deadline(header_deadline, deadline_after(state.idle_ns))
+    if out_fd != 0 { http_write[i64](out_fd, state.fd) }
+    if out_deadline != 0 { http_write[u64](out_deadline, deadline) }
+    return -8
+}
+
+@export("kova_http_step_wait_readable_finish")
+pub fn http_step_wait_readable_finish(handle: i64, ready: i32) -> i32 {
+    let wire = wire_lookup(handle)
+    if wire == 0 { return 0 }
+    let mut state = http_read[Wire](wire)
+    let status: i32 = if ready == WAIT_OK { 1 } else { readiness_error(ready) }
+    if status < 0 {
+        state.error = status
+    } else if state.peer == 0 {
+        state.read_ready = status == 1
+    }
+    http_write[Wire](wire, state)
+    return status
+}
+
+// Non-blocking HTTP scan_begin step: returns > 0 buffered bytes, 0 EOF, -8/-9 wait READ/WRITE, else error.
+@export("kova_http_step_wire_cancel")
+pub fn http_step_wire_cancel(handle: i64) -> usize {
+    let wire = wire_lookup(handle)
+    if wire == 0 { return 0 }
+    let state = http_read[Wire](wire)
+    return peer_stop_cancel(state.peer)
+}
+
+@export("kova_http_step_wire_stopping")
+pub fn http_step_wire_stopping(handle: i64) -> bool {
+    let wire = wire_lookup(handle)
+    if wire == 0 { return false }
+    let state = http_read[Wire](wire)
+    return peer_is_stopping(state.peer)
+}
+
+@export("kova_http_step_scan_begin")
+pub fn http_step_scan_begin(handle: i64, track_progress: i32, limit: i64,
+                            out_fd: usize, out_events: usize, out_deadline: usize) -> i64 {
+    let wire = wire_lookup(handle)
+    if wire == 0 { return 0 }
+    let mut state = http_read[Wire](wire)
+    if state.fd < 0 { return 0 }
+    if state.error != 0 { return state.error as i64 }
+    if limit <= 0 { return frame_error(wire, HTTP_TOO_LARGE) as i64 }
+    if state.peer != 0 && peer_is_stopping(state.peer) { return 0 }
+    let now = unsafe { keel_monotonic_now_ns() }
+    let is_retry = (track_progress & 2) != 0
+    let track = (track_progress & 1) != 0
+    if !is_retry {
+        state.scan_deadline = if state.received { 0 } else { deadline_from(now, state.header_ns) }
+        state.scan_progress_deadline = if track { deadline_from(now, EXCHANGE_NS) } else { 0 }
+        state.scan_consumed_bytes = 0
+        state.scan_first_byte = 0
+        http_write[Wire](wire, state)
+    }
+    let first_wait = earlier_deadline(earlier_deadline(state.scan_deadline, deadline_from(now, state.idle_ns)),
+                                     state.scan_progress_deadline)
+    if state.start == state.end {
+        let count = fill_wire(wire, builtin.lossy_to[usize](limit), first_wait, true)
+        if count == READ_PENDING || count == WRITE_PENDING {
+            http_write[Wire](wire, wire_clear_buffer(http_read[Wire](wire)))
+            if out_fd != 0 { http_write[i64](out_fd, state.fd) }
+            if out_events != 0 { http_write[u32](out_events, if count == WRITE_PENDING { WRITE_READY } else { READ_READY }) }
+            if out_deadline != 0 { http_write[u64](out_deadline, first_wait) }
+            return count
+        }
+        if count <= 0 {
+            if count < 0 { let _ = frame_error(wire, builtin.lossy_to[i32](count)) }
+            else { http_write[Wire](wire, wire_clear_buffer(http_read[Wire](wire))) }
+            return count
+        }
+        state = http_read[Wire](wire)
+    }
+    state.scan_first_byte = unsafe { keel_monotonic_now_ns() }
+    if state.received { state.scan_deadline = deadline_from(state.scan_first_byte, state.header_ns) }
+    http_write[Wire](wire, state)
+    return builtin.lossy_to[i64](state.end - state.start)
+}
+
+@export("kova_http_step_scan_next")
+pub fn http_step_scan_next(handle: i64, header: i32, limit: i64,
+                           out_fd: usize, out_events: usize, out_deadline: usize) -> i64 {
+    let wire = wire_lookup(handle)
+    if wire == 0 { return HTTP_IO_FAILED as i64 }
+    let state = http_read[Wire](wire)
+    if state.fd < 0 { return HTTP_IO_FAILED as i64 }
+    if state.error != 0 { return state.error as i64 }
+    if limit <= 0 { return frame_error(wire, HTTP_TOO_LARGE) as i64 }
+    let is_header = (header & SCAN_NEXT_HEADER) != 0
+    let allow_eof = (header & SCAN_NEXT_CLOSE_DELIMITED) != 0
+    let max_bytes = builtin.lossy_to[usize](limit)
+    if allow_eof && state.end - state.start > max_bytes {
+        return frame_error(wire, HTTP_TOO_LARGE) as i64
+    }
+    let deadline = frame_deadline(state, if is_header { state.scan_deadline } else { 0 })
+    let fill_limit = if allow_eof { max_bytes.saturating_add(1) } else { max_bytes }
+    let count = fill_wire(wire, fill_limit, deadline, true)
+    if count == READ_PENDING || count == WRITE_PENDING {
+        if out_fd != 0 { http_write[i64](out_fd, state.fd) }
+        if out_events != 0 { http_write[u32](out_events, if count == WRITE_PENDING { WRITE_READY } else { READ_READY }) }
+        if out_deadline != 0 { http_write[u64](out_deadline, deadline) }
+        return count
+    }
+    if count == 0 && allow_eof {
+        let current = http_read[Wire](wire)
+        if current.start == current.end {
+            http_write[Wire](wire, wire_clear_buffer(current))
+        }
+        return 0
+    }
+    if count <= 0 {
+        return frame_error(wire, if count == 0 { HTTP_INCOMPLETE } else { builtin.lossy_to[i32](count) }) as i64
+    }
+    let updated = http_read[Wire](wire)
+    let used = updated.end - updated.start
+    if allow_eof && used > max_bytes {
+        return frame_error(wire, HTTP_TOO_LARGE) as i64
+    }
+    return builtin.lossy_to[i64](used)
 }
 
 pub fn scan_data(handle: i64) -> i64 {

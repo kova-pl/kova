@@ -16,6 +16,88 @@ TEMPLATE_TAGS = frozenset({"f", "sql", "cmd", "log"})
 DECLARATION_KEYWORDS = frozenset(
     {"fn", "struct", "enum", "const", "let", "trait", "impl", "extern"}
 )
+PACKAGE_LAYER_NAMES = (
+    "kova_syntax",
+    "kova_hir",
+    "kova_pir",
+    "kova_llvm",
+    "kova_driver",
+)
+BANNED_LEGACY_FILES = frozenset({
+    "parser.kova",
+    "lkp_to_pir.kova",
+    "state_core.kova",
+    "kir_cbpir_bridge.kova",
+    "kir_verify.kova",
+    "llvm_kir_emit.kova",
+    "llvm_kir_expr.kova",
+    "llvm_kir_stmt.kova",
+    "llvm_kir_lower.kova",
+})
+
+
+def compiler_package_layer(module):
+    """Map every stage1 module onto the 5-package acyclic compiler DAG (0..4)."""
+    if module.startswith(("storage/", "kova_syntax_")) or module in (
+        "kinds",
+        "abi_flags",
+        "runtime_abi",
+        "diagnostics/registry",
+        "build_dag_json",
+    ):
+        return 0
+    if module.startswith(("kova_hir_", "hir_facts/")):
+        return 1
+    if module.startswith((
+        "pir/", "direct_aarch64/", "direct_common/", "direct_x86_64/", "compile_baseline/",
+    )) or module in (
+        "direct_backend",
+        "opt/coff_x86_64_writer",
+        "opt/elf64_direct_writer",
+        "direct_aarch64",
+        "direct_wasm32",
+        "opt/wasm32_direct_emitter",
+        "pir_abi_image",
+        "rt_suspend_contracts",
+    ):
+        return 2
+    if module.startswith((
+        "llvm_",
+        "lld_",
+        "host_llvm",
+        "cgu_",
+        "opt/",
+        "build_",
+        "dev_cache/",
+    )) or module in ("macho_hotpatch", "target_abi"):
+        return 3
+    return 4
+
+
+def package_layer_violations(graph):
+    """Reject any upward cross-package edge (src_layer < dst_layer) in the 5-package DAG."""
+    violations = []
+    for src, targets in sorted(graph.items()):
+        src_layer = compiler_package_layer(src)
+        for dst in sorted(targets):
+            dst_layer = compiler_package_layer(dst)
+            if dst_layer > src_layer:
+                violations.append({
+                    "source": src,
+                    "source_package": PACKAGE_LAYER_NAMES[src_layer],
+                    "target": dst,
+                    "target_package": PACKAGE_LAYER_NAMES[dst_layer],
+                })
+    return violations
+
+
+def banned_legacy_files(root):
+    stage1 = root / COMPILER_ROOT
+    found = []
+    for path in keel_files(stage1):
+        if path.name in BANNED_LEGACY_FILES:
+            found.append(path.relative_to(root).as_posix())
+    return sorted(found)
 
 
 @dataclass(frozen=True)
@@ -34,7 +116,6 @@ class ImportRecord:
 class SourceFacts:
     imports: tuple
     has_declarations: bool
-    is_main: bool
 
 
 def read_text(path):
@@ -232,10 +313,12 @@ def source_facts(text):
         elif depth == 0 and token.text in DECLARATION_KEYWORDS:
             has_declarations = True
             break
-    is_main = [token.text for token in tokens[:2]] == ["package", "main"] and (
-        len(tokens) == 2 or tokens[2].text != "."
-    )
-    return SourceFacts(tuple(imports), has_declarations, is_main)
+    return SourceFacts(tuple(imports), has_declarations)
+
+
+def import_records(path):
+    for record in source_facts(read_text(path)).imports:
+        yield record.name, record.line
 
 
 def keel_files(base):
@@ -496,16 +579,12 @@ def layering_violations(root):
     )
     for layer, base in source_layers:
         for path in keel_files(base):
-            facts = source_facts(read_text(path))
-            # Query recipes are standalone programs that exercise public APIs.
-            recipe = path.parent == root / "std/recipes" and facts.is_main
-            for record in facts.imports:
-                name, line = record.name, record.line
+            for name, line in import_records(path):
                 reason = None
                 package = ".".join(name.split(".")[:2])
                 if packages and package.startswith(("std.", "x.")) and package not in packages:
                     reason = "unclassified package"
-                elif layer == "std" and not recipe and in_namespace(name, "x"):
+                elif layer == "std" and in_namespace(name, "x"):
                     reason = "standard library imports extension"
                 elif layer == "std" and in_namespace(name, "rt"):
                     reason = "imports rt namespace"
@@ -541,14 +620,22 @@ def audit(root):
     cycles = import_cycles(graph)
     inversions = facade_inversions(graph, facades)
     layering = layering_violations(root)
+    pkg_violations = package_layer_violations(graph)
+    banned = banned_legacy_files(root)
+    pkg_counts = {name: 0 for name in PACKAGE_LAYER_NAMES}
+    for mod in modules:
+        pkg_counts[PACKAGE_LAYER_NAMES[compiler_package_layer(mod)]] += 1
     return {
-        "ok": not cycles and not inversions and not layering,
+        "ok": not cycles and not inversions and not layering and not pkg_violations and not banned,
         "stage1_modules": len(modules),
         "stage1_edges": sum(len(dependencies) for dependencies in graph.values()),
+        "package_counts": pkg_counts,
         "facades": sorted(facades),
         "cycles": cycles,
         "facade_inversions": inversions,
         "layering_violations": layering,
+        "package_layer_violations": pkg_violations,
+        "banned_legacy_files": banned,
     }
 
 
@@ -557,6 +644,8 @@ def print_report(report):
     print(f"Stage-1 boundary audit: {status}")
     print(f"stage1 modules: {report['stage1_modules']}")
     print(f"stage1 import edges: {report['stage1_edges']}")
+    pkg_summary = ", ".join(f"{k}={report['package_counts'][k]}" for k in PACKAGE_LAYER_NAMES)
+    print(f"5-package DAG: {pkg_summary}")
     print(f"facades: {len(report['facades'])}")
     if report["facades"]:
         print("  " + ", ".join(report["facades"]))
@@ -569,8 +658,18 @@ def print_report(report):
             f"layering violation: {violation['module']}:{violation['line']} "
             f"{violation['import']} ({violation['reason']})"
         )
+    for violation in report["package_layer_violations"]:
+        print(
+            f"package layer violation: {violation['source']} ({violation['source_package']}) -> "
+            f"{violation['target']} ({violation['target_package']})"
+        )
+    for legacy in report["banned_legacy_files"]:
+        print(f"banned legacy KIR file present: {legacy}")
     if report["ok"]:
-        print("violations: 0 cycles, 0 facade inversions, 0 layering violations")
+        print(
+            "violations: 0 cycles, 0 facade inversions, 0 layering violations, "
+            "0 upward 5-package edges, 0 banned legacy files"
+        )
 
 
 def main(argv=None):

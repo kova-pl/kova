@@ -1,0 +1,70 @@
+package carriers.drain
+
+import std.task.{TaskMgr, SpawnErr, scope, with_cancel_shield, monotonic_now_ns}
+import std.sync.{Completion}
+import std.io.{Reactor}
+import std.time.{Deadline, Duration}
+import std.process.{env_get}
+
+fn supervised(manager: TaskMgr) {
+    defer { println("parent defer") }
+    let ready = Completion.create()
+    defer ready.destroy()
+    let canceled = Completion.create()
+    defer canceled.destroy()
+    let items: [2]i64 = [20, 22]
+    let outcome = scope[i64](manager, Deadline.none(), |children| {
+        assert(children.spawn(move || {
+            defer { println("child defer") }
+            with_cancel_shield[void](Duration.from_ms(5000), || {
+                ready.complete()
+                assert(canceled.wait().is_ok())
+                let reactor = Reactor.create()
+                defer reactor.destroy()
+                let start = monotonic_now_ns()
+                assert(reactor.sleep(Duration.from_ms(10)).is_ok())
+                assert(monotonic_now_ns() >= start + 10000000)
+                println(f"last read {items[0] + items[1]}")
+            })
+        }).is_ok())
+        assert(ready.wait().is_ok())
+        // Root, supervisor and shielded child own all three admissions.
+        let rejected = children.spawn(|| {
+            defer { println("unexpected defer") }
+            println("unexpected admission")
+        })
+        assert(match rejected { Err(SpawnErr.Overloaded) => true, _ => false })
+        println("overloaded")
+        children.cancel()
+        println("cancel requested")
+        canceled.complete()
+        return 7
+    })
+    assert(match outcome { Err(SpawnErr.Canceled) => true, _ => false })
+    println("child drained")
+}
+
+fn main() -> i64 {
+    let mode = env_get("KOVA_TEST_CARRIERS") ?? ""
+    let workers = if mode == "local" { 0 } else if mode == "1" { 1 }
+        else if mode == "2" { 2 } else if mode == "4" { 4 }
+        else if mode == "8" { 8 } else { -1 }
+    if workers < 0 { return 1 }
+    let manager = if workers == 0 { TaskMgr.local(3) } else { TaskMgr.isolated(workers, 3) }
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        defer { println("root defer") }
+        let outer = scope[i64](manager, Deadline.none(), |children| {
+            assert(children.spawn(move || { supervised(manager) }).is_ok())
+            return 42
+        })
+        assert_eq(outer catch { -1 }, 42)
+        println("parent drained")
+    }).is_ok())
+    assert(manager.join(Deadline.none()))
+    assert_eq(manager.active(), 0)
+    assert_eq(manager.spawned(), 3)
+    assert_eq(manager.completed(), 3)
+    println("root drained")
+    return 42
+}

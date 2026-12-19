@@ -18,11 +18,110 @@ fn child_settings() {
     assert_eq(current_dir() catch { "" }, parent)
 }
 
-@test("invalid environment keys fail before spawn")
-fn invalid_environment() {
+fn assert_invalid_cmd_env(key: String) {
     let cmd = Cmd.new("unused") catch { assert(false); return }
-    match cmd.env("a=b", "value").status() {
+    match cmd.env(key, "value").status() {
         Err(e) => assert(e == ProcessErr.InvalidArgument),
         Ok(_) => assert(false),
     }
+}
+
+@test("invalid environment keys fail before spawn")
+fn invalid_environment() {
+    assert_invalid_cmd_env("")
+    assert_invalid_cmd_env("a=b")
+    assert_invalid_cmd_env("\0")
+    assert_invalid_cmd_env("PATH\0ignored")
+}
+
+@test("env lookup rejects invalid keys and embedded nul suffixes")
+fn invalid_env_lookup() {
+    assert(env_get("") == None)
+    assert(env_get("A=B") == None)
+    assert(env_get("\0") == None)
+    assert(env_get("PATH\0ignored") == None)
+
+    assert_eq(env_or("", "fallback"), "fallback")
+    assert_eq(env_or("A=B", "fallback"), "fallback")
+    assert_eq(env_or("\0", "fallback"), "fallback")
+    assert_eq(env_or("PATH\0ignored", "fallback"), "fallback")
+
+    let mut known_key = "PATH"
+    if env_get("KOVA_TEST_PYTHON") != None {
+        known_key = "KOVA_TEST_PYTHON"
+    }
+    if env_get("KOVA_R26_ENV_SENTINEL") != None {
+        known_key = "KOVA_R26_ENV_SENTINEL"
+    }
+    let Some(known_value) = env_get(known_key) else { assert(false); return }
+    assert(known_value != "")
+    assert_eq(env_get(known_key), Some(known_value))
+    assert_eq(env_or(known_key, "fallback"), known_value)
+    assert(env_get(known_key + "\0ignored") == None)
+    assert_eq(env_or(known_key + "\0ignored", "fallback"), "fallback")
+}
+
+@repr(.c)
+struct CapMask {
+    mask: u64,
+}
+
+extern "C" fn keel_cap_push_attenuated(cap: CapMask) -> CapMask
+extern "C" fn keel_cap_pop(previous: CapMask) -> void
+
+fn assert_spawn_denied(python: String) {
+    let previous = unsafe { keel_cap_push_attenuated(CapMask { mask: 0 }) }
+    defer { unsafe { keel_cap_pop(previous) } }
+
+    let raw_preview = Cmd.new(python) catch { assert(false); return }
+    let preview_cmd = raw_preview.arg("-c").arg("print('ok')")
+    defer preview_cmd.drop()
+    assert(preview_cmd.preview() != "")
+
+    let plain_cmd = Cmd.new(python) catch { assert(false); return }
+    match plain_cmd.arg("-c").arg("print('denied')").output() {
+        Err(e) => assert(e == ProcessErr.PermissionDenied),
+        Ok(move out) => {
+            out.drop()
+            assert(false)
+        },
+    }
+
+    let cwd_cmd = Cmd.new(python) catch { assert(false); return }
+    match cwd_cmd.cwd(".").arg("-c").arg("print('denied')").output_checked() {
+        Err(e) => assert(e == ProcessErr.PermissionDenied),
+        Ok(move out) => {
+            out.drop()
+            assert(false)
+        },
+    }
+
+    let env_cmd = Cmd.new(python) catch { assert(false); return }
+    match env_cmd.env("KOVA_TEST_CAP_DENIED", "1").arg("-c").arg("raise SystemExit(0)").status() {
+        Err(e) => assert(e == ProcessErr.PermissionDenied),
+        Ok(_) => assert(false),
+    }
+}
+
+@test("cmd execution enforces spawn capability and recovers after scope exit")
+fn spawn_capability_enforced() {
+    let python = env_or("KOVA_TEST_PYTHON", "python3")
+    assert_spawn_denied(python)
+
+    let out_cmd = Cmd.new(python) catch { assert(false); return }
+    let out = out_cmd.arg("-c").arg("import sys; sys.stdout.write('restored')").output() catch { assert(false); return }
+    defer out.drop()
+    assert(out.success())
+    assert_eq(out.stdout_str() catch { "" }, "restored")
+
+    let checked_cmd = Cmd.new(python) catch { assert(false); return }
+    let checked = checked_cmd.cwd(".").env("KOVA_TEST_CAP_RESTORED", "ok")
+        .arg("-c").arg("import os,sys; sys.stdout.write(os.environ['KOVA_TEST_CAP_RESTORED'])")
+        .output_checked() catch { assert(false); return }
+    defer checked.drop()
+    assert_eq(checked.stdout_str() catch { "" }, "ok")
+
+    let status_cmd = Cmd.new(python) catch { assert(false); return }
+    let code = status_cmd.arg("-c").arg("raise SystemExit(0)").status() catch { assert(false); return }
+    assert_eq(code, 0)
 }

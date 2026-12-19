@@ -59,6 +59,9 @@ class PrepareCiKovaTests(unittest.TestCase):
                     for key in ("KEEL_STD_DIR", "KOVA_STD_DIR"):
                         self.assertEqual(build_env[key], str(extracted / sdk_name / "std"))
                     self.assertEqual(build_env["KEEL_RT_LIB"], str(extracted / sdk_name / "lib/libkeel_rt.a"))
+                    self.assertEqual(build_env["KEEL_NO_CACHE"], "1")
+                    self.assertEqual(build_env["KEEL_CGU_CACHE"], "0")
+                    self.assertEqual(build_env["KEEL_FRONTEND_CACHE"], "0")
                     self.assertFalse(source.exists())
                     self.assertEqual(output.read_text(encoding="utf-8"), f"kova={kova.as_posix()}\n")
 

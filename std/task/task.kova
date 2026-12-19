@@ -5,8 +5,8 @@ package std.task
 import local
 import std.time.{Duration, Deadline}
 
-import std.collections.{BoundedVec}
 import std.internal.opaque.{OpaqueHandle}
+import std.mem.buffer.{buffer_copy}
 import std.mem.{__alloc_state, __free_state}
 import std.internal.sync.{keel_sync_resource_lock, keel_sync_resource_unlock}
 import std.internal.rt.{keel_monotonic_now_ns}
@@ -20,15 +20,25 @@ extern "C" fn keel_vthread_call_entry(entry: i64, arg: i64) -> void
 @no_suspend
 extern "C" fn keel_vthread_spawn_prepare(manager: i64, size: i64, alignment: i64) -> i64
 @no_suspend
+extern "C" fn keel_vthread_scope_spawn_prepare(scope: i64, size: i64, alignment: i64) -> i64
+@no_suspend
+extern "C" fn keel_vthread_scope_try_reserve(scope: i64, size: i64, alignment: i64) -> i64
+@no_suspend
 extern "C" fn keel_vthread_spawn_permit_storage(permit: i64) -> i64
 @no_suspend
 extern "C" fn keel_vthread_spawn_permit_commit(permit: i64, run: extern "C" fn(i64) -> void, drop: extern "C" fn(i64) -> void) -> void
 @no_suspend
 extern "C" fn keel_vthread_spawn_permit_abort(permit: i64) -> void
+extern "C" fn keel_vthread_pump(manager: i64, limit: i64) -> i64
 extern "C" fn keel_vthread_join(manager: i64, deadline_ns: i64) -> i64
 extern "C" fn keel_vthread_spawned(manager: i64) -> i64
 extern "C" fn keel_vthread_completed(manager: i64) -> i64
 extern "C" fn keel_vthread_active(manager: i64) -> i64
+extern "C" fn keel_vthread_close(manager: i64) -> void
+@no_suspend
+extern "C" fn keel_vthread_report_cleanup_failure(manager: i64, code: i64) -> bool
+extern "C" fn keel_vthread_join_cleanup(manager: i64, deadline_ns: i64) -> i64
+extern "C" fn keel_vthread_destroy_checked(manager: i64) -> i64
 extern "C" fn keel_vthread_destroy(manager: i64) -> void
 extern "C" fn keel_vthread_offload_cpu(manager: i64, entry: extern "C" fn(i64) -> i64, arg: i64) -> i64
 @no_suspend
@@ -36,8 +46,11 @@ extern "C" fn keel_vthread_worker_index() -> i64
 
 extern "C" fn keel_vthread_scope_create(manager: i64, deadline_ns: i64) -> i64
 extern "C" fn keel_vthread_scope_spawn_dispatch(scope: i64, entry: i64, arg: i64) -> i64
+@no_suspend
 extern "C" fn keel_vthread_scope_cancel(scope: i64) -> void
 extern "C" fn keel_vthread_scope_join(scope: i64) -> i64
+@no_suspend
+extern "C" fn keel_vthread_scope_poll(scope: i64) -> bool
 extern "C" fn keel_vthread_scope_destroy(scope: i64) -> void
 
 pub fn is_canceled() -> bool { return is_cancelled() }
@@ -48,16 +61,32 @@ pub enum TaskErr {
     Canceled,
 }
 
+/// Only Drained and DrainErr.Failed describe completion. Pending retains
+/// every live task on its manager until a later drain or destruction.
+pub enum CleanupDrain {
+    Drained,
+    Pending,
+}
+
+pub enum DrainErr {
+    Invalid,
+    Canceled,
+    Failed(i64),
+}
+
 pub enum SpawnErr {
     Overloaded,
     ShuttingDown,
     TimedOut,
     Canceled,
     Other,
+    UnresolvedPermit,
 }
 
 // The callable form of TaskMgr.spawn and TaskScope.spawn takes a zero-argument
-// task. Use `move || { ... }` when the task captures local values.
+// task (`once fn() -> void`). `TaskEntry` names a repeatable, non-capturing
+// entry (`fn() -> void`), which coerces to `once fn() -> void`.
+// Use `move || { ... }` when the task captures local values.
 pub type TaskEntry = fn() -> void
 
 // The payload type is the captured type, a tuple of captured types in order
@@ -70,9 +99,10 @@ pub struct SpawnPermit[Payload] {
 impl[Payload] SpawnPermit[Payload] {
     // The compiler moves captures into the reserved storage and publishes
     // the task. This operation has no admission error.
-    pub fn spawn_with_permit(move self, body: TaskEntry) -> void {
+    pub fn spawn_with_permit(move self, move body: once fn() -> void) -> void {
         self.drop()
         assert_msg(false, "spawn_with_permit requires a direct call")
+        body()
     }
 }
 
@@ -95,13 +125,51 @@ fn spawn_result(status: i64) -> Result[void, SpawnErr] {
     }
 }
 
+type NativeEntry = extern "C" fn(i64) -> void
+extern "C" fn keel_vthread_spawn_native(manager: i64, run: NativeEntry, arg: i64) -> i64
+extern "C" fn keel_vscope_spawn(scope: i64, run: extern "C" fn(*mut void, i64, *mut i64) -> i32, arg: i64) -> i32
+
+// The caller lends the capture record only until admission. Keep the entry
+// and aligned captures in one allocation owned by the scheduled callback.
+struct NativeTask {
+    run: NativeEntry,
+    env: i64,
+}
+
+fn run_native_task(address: i64) -> void {
+    defer __free_state(address)
+    let task = unsafe { ptr_load[NativeTask](address, 0) }
+    unsafe { task.run(task.env) }
+}
+
+fn spawn_native_task(handle: i64, scoped: bool, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
+    let mask = alignment - 1
+    let address = __alloc_state(sizeof[NativeTask]() + mask + size)
+    if address == 0 { return Err(SpawnErr.Overloaded) }
+    let data = (address + sizeof[NativeTask]() + mask) & ~mask
+    buffer_copy(data, env, size)
+    unsafe { ptr_store[NativeTask](address, 0, NativeTask { run: run, env: data }) }
+    let status = if scoped {
+        let child: extern "C" fn(*mut void, i64, *mut i64) -> i32 = |_cancel: *mut void, arg: i64, _result: *mut i64| {
+            run_native_task(arg)
+            return 0
+        }
+        unsafe { keel_vscope_spawn(handle, child, address) } as i64
+    } else {
+        let child: NativeEntry = |arg: i64| { run_native_task(arg) }
+        unsafe { keel_vthread_spawn_native(handle, child, address) }
+    }
+    if status != 0 { __free_state(address) }
+    return spawn_result(status)
+}
+
 // Native spawn lowering reads both handle fields as ABI words.
 type TaskManagerWord = i64
 type TaskScopeWord = i64
 
 struct CpuJob[T] {
     body: @no_suspend fn() -> T,
-    output: Result[T, SpawnErr],
+    output: i64,
 }
 
 // The owner destroys the manager once, after all of its scopes are destroyed.
@@ -128,8 +196,14 @@ impl TaskMgr {
     }
 
     // Requires the application to define keel_vthread_entry(entry, arg).
-    pub fn spawn(self, body: TaskEntry) -> Result[void, SpawnErr] {
+    @internal
+    pub fn __spawn_native(self, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
+        return spawn_native_task(self.handle, false, run, env, size, alignment)
+    }
+
+    pub fn spawn(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
         assert_msg(false, "spawn requires a direct call")
+        body()
         return Err(SpawnErr.Other)
     }
 
@@ -148,20 +222,23 @@ impl TaskMgr {
     // Runs a CPU callback on this manager's separate, bounded OS thread
     // pool. The caller waits for completion and lends its active arena.
     pub fn offload_cpu[T](self, body: @no_suspend fn() -> T) -> Result[T, SpawnErr] {
-        let mask = alignof[CpuJob[T]]() - 1
-        let storage = __alloc_state(sizeof[CpuJob[T]]() + mask)
+        // Keep the result in an aligned tail slot. Only a successful join
+        // transfers its initialized value back to the caller.
+        let mask = alignof[Result[T, SpawnErr]]() - 1
+        let header = sizeof[CpuJob[T]]()
+        let storage = __alloc_state(header + mask + sizeof[Result[T, SpawnErr]]())
         if storage == 0 { return Err(SpawnErr.Overloaded) }
         defer __free_state(storage)
-        let job = (storage + mask) & ~mask
-        unsafe { ptr_store[CpuJob[T]](job, 0, CpuJob[T] { body: body, output: Err(SpawnErr.Other) }) }
+        let output = (storage + header + mask) & ~mask
+        unsafe { ptr_store[CpuJob[T]](storage, 0, CpuJob[T] { body: body, output: output }) }
         let run: extern "C" fn(i64) -> i64 = |address: i64| {
             let work = unsafe { ptr_load[CpuJob[T]](address, 0) }
-            unsafe { ptr_store[CpuJob[T]](address, 0, CpuJob[T] { body: work.body, output: Ok(work.body()) }) }
+            let result: Result[T, SpawnErr] = Ok(work.body())
+            unsafe { ptr_store[Result[T, SpawnErr]](work.output, 0, move result) }
             return 0
         }
-        try spawn_result(unsafe { keel_vthread_offload_cpu(self.handle, run, job) })
-        let work = unsafe { ptr_load[CpuJob[T]](job, 0) }
-        return work.output
+        spawn_result(unsafe { keel_vthread_offload_cpu(self.handle, run, storage) })?
+        return unsafe { ptr_load[Result[T, SpawnErr]](output, 0) }
     }
 
     // Wait from outside this manager. The scheduler's boolean join ABI
@@ -182,6 +259,14 @@ impl TaskMgr {
         }
     }
 
+    // Drive up to limit ready steps on the creating thread without waiting
+    // for events. A step delivers one timer or runs a task until it yields
+    // or exits. This bounds steps, not elapsed time. Returns -1 on a negative
+    // limit, isolated manager, foreign thread or recursive drive.
+    pub fn pump(self, limit: i64) -> i64 {
+        return unsafe { keel_vthread_pump(self.handle, limit) }
+    }
+
     // Join from outside the manager's tasks. For a local manager, the creating
     // thread runs its tasks here. Use Deadline.none() for an unbounded wait.
     pub fn join(self, deadline: Deadline) -> bool {
@@ -200,6 +285,50 @@ impl TaskMgr {
         return unsafe { keel_vthread_active(self.handle) }
     }
 
+    // Stop admission without canceling accepted tasks. Existing permits may
+    // still commit or abort. Resolve them before calling join or destroy.
+    pub fn close(self) -> void {
+        unsafe { keel_vthread_close(self.handle) }
+    }
+
+    /// Report a positive application code from a cleanup handler. Only the
+    /// first report wins. On rejection the caller must handle the given code.
+    @no_suspend
+    pub fn report_cleanup_failure(self, code: i64) -> Result[void, i64] {
+        if unsafe { keel_vthread_report_cleanup_failure(self.handle, code) } { return Ok(void) }
+        return Err(code)
+    }
+
+    /// Close admission and observe accepted work, including its cleanup.
+    /// A timeout returns Pending. Caller cancellation returns Canceled.
+    /// Neither releases loans, cancels the children or retires the manager.
+    /// Retry on the same manager. The local owner must keep driving it.
+    /// A dispatch step is cooperative and can run past the time budget.
+    /// Structured scopes must still join even when this call returns.
+    pub fn drain_until(self, limit: Deadline) -> Result[CleanupDrain, DrainErr] {
+        let status = unsafe { keel_vthread_join_cleanup(self.handle, effective_deadline_ns(limit)) }
+        if status == 0 { return Ok(CleanupDrain.Drained) }
+        if status == -2 { return Ok(CleanupDrain.Pending) }
+        if status == -3 { return Err(DrainErr.Canceled) }
+        if status > 0 { return Err(DrainErr.Failed(status)) }
+        return Err(DrainErr.Invalid)
+    }
+
+    /// Unconditionally drain and retire. Failed carries the first cleanup
+    /// failure, including failures already observed via drain_until.
+    /// Invalid means the caller cannot destroy the manager.
+    pub fn destroy_checked(self) -> Result[void, DrainErr] {
+        let status = unsafe { keel_vthread_destroy_checked(self.handle) }
+        if status == 0 { return Ok(void) }
+        if status > 0 { return Err(DrainErr.Failed(status)) }
+        return Err(DrainErr.Invalid)
+    }
+
+    // Call from outside this manager's workers. A self-join returns false,
+    // and self-destruction leaves the handle live for an external owner.
+    // A local manager can only be drained by its creating thread.
+    // With cleanup reporting, call destroy_checked or observe the terminal
+    // drain result first. Unobserved cleanup failures abort on destroy.
     pub fn destroy(self) -> void {
         unsafe { keel_vthread_destroy(self.handle) }
     }
@@ -227,9 +356,29 @@ impl TaskScope {
         return TaskScope { handle: handle, guarded: false }
     }
 
-    pub fn spawn(self, body: TaskEntry) -> Result[void, SpawnErr] {
+    @internal
+    pub fn __spawn_native(self, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
+        return spawn_native_task(self.handle, true, run, env, size, alignment)
+    }
+
+    pub fn spawn(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
         assert_msg(false, "spawn requires a direct call")
+        body()
         return Err(SpawnErr.Other)
+    }
+
+    /// Reserve before moving an owned payload. Failure leaves the payload
+    /// with the caller. Commit transfers it even if cancellation arrives
+    /// before dispatch. The worker then drops it without entering the body.
+    /// Commit or drop the permit before join, destroy, or leaving scope.
+    pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
+        let handle = unsafe { keel_vthread_scope_try_reserve(self.handle, sizeof[Payload](), alignof[Payload]()) }
+        if handle == -1 { return Err(SpawnErr.Overloaded) }
+        if handle == -2 { return Err(SpawnErr.ShuttingDown) }
+        if handle == -3 { return Err(SpawnErr.TimedOut) }
+        if handle == -4 { return Err(SpawnErr.Canceled) }
+        if handle <= 0 { return Err(SpawnErr.Other) }
+        return Ok(SpawnPermit[Payload] { handle: handle })
     }
 
     @internal
@@ -237,15 +386,28 @@ impl TaskScope {
         return spawn_result(unsafe { keel_vthread_scope_spawn_dispatch(self.handle, entry, arg) })
     }
 
+    // Signal only. Joining, which can suspend, remains a separate operation.
+    @no_suspend
     pub fn cancel(self) -> void {
         unsafe { keel_vthread_scope_cancel(self.handle) }
     }
 
+    /// Permanently closes admission. Returns true once all children have
+    /// exited, including their deferred cleanup. Never runs or waits for a
+    /// child. Call join after true to observe cancellation or failure.
+    @no_suspend
+    pub fn poll(self) -> bool {
+        return unsafe { keel_vthread_scope_poll(self.handle) }
+    }
+
     // Closes admission and waits for the children. The owner of a local
     // manager can drain it with TaskMgr.join before joining pending children.
+    /// Closes admission. UnresolvedPermit means an explicit reservation
+    /// still exists. Commit or drop it, then retry join before destruction.
     pub fn join(self) -> Result[void, SpawnErr] {
         let status = unsafe { keel_vthread_scope_join(self.handle) }
         if status == 0 { return Ok(void) }
+        if status == -3 { return Err(SpawnErr.UnresolvedPermit) }
         if status == -2 { return Err(SpawnErr.TimedOut) }
         if status == -1 { return Err(SpawnErr.Canceled) }
         return Err(SpawnErr.Other)
@@ -361,8 +523,9 @@ impl LimitMgr {
         __free_state(state)
     }
 
-    pub fn spawn(self, body: TaskEntry) -> Result[void, SpawnErr] {
+    pub fn spawn(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
         assert_msg(false, "spawn requires a direct call")
+        body()
         return Err(SpawnErr.Other)
     }
 
@@ -389,16 +552,43 @@ impl LimitMgr {
     }
 
     fn release_slot(self) -> void {
-        let gate = self.lock()
-        defer { unsafe { keel_sync_resource_unlock(gate) } }
-        let mut state = limit_state(self.state.raw())
-        state.inflight -= 1
-        limit_store(self.state.raw(), state)
+        limit_release_slot(self.state.raw())
     }
 }
 
+fn limit_release_slot(address: i64) -> void {
+    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
+    defer { unsafe { keel_sync_resource_unlock(gate) } }
+    let mut state = limit_state(address)
+    state.inflight -= 1
+    limit_store(address, state)
+}
+
+// limit_spawn_prepare owns one limiter slot until the runtime has either
+// executed the task or finished destroying its never-started environment.
+// A failed scheduler reservation never publishes a task and runs no callback.
+@no_suspend
+extern "C" fn keel_vthread_spawn_prepare_notified(manager: i64, size: i64, alignment: i64, done: extern "C" fn(i64) -> void, ctx: i64) -> i64
+
+fn limit_spawn_prepare(manager: LimitMgr, size: i64, alignment: i64) -> i64 {
+    if manager.reserve_slot().is_err() { return -1 }
+    let done: extern "C" fn(i64) -> void = |address: i64| {
+        limit_release_slot(address)
+    }
+    let permit = unsafe {
+        keel_vthread_spawn_prepare_notified(manager.inner.handle, size, alignment, done, manager.state.raw())
+    }
+    if permit <= 0 {
+        manager.release_slot()
+        return permit
+    }
+    manager.record_admission()
+    return permit
+}
+
+// Compatibility entry for compilers that still box plain closures.
 fn limit_spawn_closure(manager: LimitMgr, run: extern "C" fn(i64) -> void, env: i64) -> Result[void, SpawnErr] {
-    try manager.reserve_slot()
+    manager.reserve_slot()?
     manager.inner.spawn(move || {
         defer manager.release_slot()
         unsafe { run(env) }
@@ -487,34 +677,37 @@ fn register_scope_cleanup(address: i64) -> void {
 // The manager must be able to run children while the caller joins. Use an
 // isolated manager or call from within a running local manager. The borrowed
 // scope is valid during body. Return values may be used after all children join.
+@scoped(body)
 pub fn scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
-    return try with_task_scope[Result[T, SpawnErr]](mgr, limit, |children| {
+    return with_task_scope[Result[T, SpawnErr]](mgr, limit, |children| {
         let result: Result[T, SpawnErr] = Ok(body(children))
         children.join() catch error {
             match result { Ok(_) => {}, Err(_) => {} };
             return Err(error)
         }
         return result
-    })
+    })?
 }
 
 // Launches a batch of workers that may depend on one another. A failed
 // admission cancels the workers already running before the scope joins them.
-@internal
-pub fn __scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScope) -> void) -> Result[void, SpawnErr] {
-    let admission = BoundedVec[Option[SpawnErr]].with_capacity(1)
-    defer admission.destroy()
-    builtin.assert(admission.try_push(None))
-    scope[void](mgr, Deadline.none(), |children| {
+// Zero workers is an empty batch. A negative count is invalid.
+@scoped(worker)
+@callback_sync(worker)
+pub fn scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScope) -> void) -> Result[void, SpawnErr] {
+    if count < 0 { return Err(SpawnErr.Other) }
+    if count == 0 { return Ok(void) }
+    return with_task_scope[Result[void, SpawnErr]](mgr, Deadline.none(), |children| {
         for _ in 0..count {
             children.spawn(move || { worker(children) }) catch error {
-                builtin.assert(admission.replace(0, Some(error)).is_ok())
                 children.cancel()
-                return
+                // The original admission error takes precedence over cancellation.
+                let _ = children.join().is_ok()
+                return Err(error)
             }
         }
-    }) catch error { return Err(admission.iter_get(0) ?? error) }
-    return Ok(void)
+        return children.join()
+    })?
 }
 
 fn cancellation_error() -> SpawnErr {
@@ -522,6 +715,7 @@ fn cancellation_error() -> SpawnErr {
     return if inherited.expired() { SpawnErr.TimedOut } else { SpawnErr.Canceled }
 }
 
+@scoped(body)
 fn with_task_scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
     if is_cancelled() { return Err(cancellation_error()) }
     if limit.expired() { return Err(SpawnErr.TimedOut) }
@@ -595,12 +789,17 @@ fn par_take[T, E](storage: i64) -> Option[Result[T, E]] {
     return move slot
 }
 
-fn par_slot_destroy[T, E](storage: i64, discard: fn(Result[T, E]) -> void) {
+fn par_slot_destroy[T, E](storage: i64) {
     if storage == 0 { return }
     let slot = par_take[T, E](storage)
     __free_state(storage)
     match move slot {
-        Some(move result) => { discard(move result) },
+        Some(move result) => {
+            match move result {
+                Ok(move value) => { drop(move value) },
+                Err(move error) => { drop(move error) },
+            }
+        },
         None => {},
     };
 }
@@ -612,33 +811,37 @@ fn par_output[T, E](storage: i64) -> Result[T, E] {
     };
 }
 
-fn par_spawn[T, E](children: TaskScope, batch_address: i64, storage: i64, index: i64,
-                   body: fn() -> Result[T, E]) -> Result[void, SpawnErr] {
-    let start = unsafe { ptr_load[ParBatch](batch_address, 0) }.start
-    return children.spawn(move || {
-        // No branch executes until the entire batch has been admitted.
-        start.wait() catch { return }
-        let result = body()
-        let failed = result.is_err()
-        let cell = par_cell[T, E](storage)
-        unsafe { *cell = Some(move result) }
-        if failed && index != 0 {
-            // Publish the winning index before cancellation wakes its siblings.
-            let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](batch_address)) }
-            let mut batch = unsafe { ptr_load[ParBatch](batch_address, 0) }
-            let first = batch.winner == 0
-            if first {
-                batch.winner = index
-                unsafe { ptr_store[ParBatch](batch_address, 0, batch) }
-            }
-            unsafe { keel_sync_resource_unlock(gate) }
-            if first { children.cancel() }
+@scoped(body)
+@callback_send(body)
+@callback_sync(body)
+fn par_execute[T: Send, E: Send](children: TaskScope, start: Completion, batch_address: i64,
+                                  storage: i64, index: i64, body: fn() -> Result[T, E]) {
+    // No branch executes until the entire batch has been admitted.
+    start.wait() catch { return }
+    let result = body()
+    let failed = result.is_err()
+    let cell = par_cell[T, E](storage)
+    unsafe { *cell = Some(move result) }
+    if failed && index != 0 {
+        // Publish the winning index before cancellation wakes its siblings.
+        let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](batch_address)) }
+        let mut batch = unsafe { ptr_load[ParBatch](batch_address, 0) }
+        let first = batch.winner == 0
+        if first {
+            batch.winner = index
+            unsafe { ptr_store[ParBatch](batch_address, 0, batch) }
         }
-    })
+        unsafe { keel_sync_resource_unlock(gate) }
+        if first { children.cancel() }
+    }
+}
+
+fn par_start(address: i64) -> Completion {
+    return unsafe { ptr_load[ParBatch](address, 0) }.start
 }
 
 fn par_join(children: TaskScope, address: i64) -> Result[i64, SpawnErr] {
-    let start = unsafe { ptr_load[ParBatch](address, 0) }.start
+    let start = par_start(address)
     start.complete()
     let join_error: Option[SpawnErr] = match children.join() {
         Ok(_) => None,
@@ -665,66 +868,74 @@ fn par_failure[T, E](storage: i64) -> E {
     };
 }
 
-fn par_pair[A, B, E](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
+@scoped(first, second)
+@callback_send(first, second)
+@callback_sync(first, second)
+fn par_pair[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
                      a: i64, b: i64, fail_fast: bool) -> Result[i64, SpawnErr] {
     let batch = par_batch()
     if batch == 0 { return Err(SpawnErr.Overloaded) }
     defer par_batch_destroy(batch)
-    return try with_task_scope[Result[i64, SpawnErr]](mgr, Deadline.none(), |children| {
-        try par_spawn[A, E](children, batch, a, if fail_fast { 1 } else { 0 }, first)
-        try par_spawn[B, E](children, batch, b, if fail_fast { 2 } else { 0 }, second)
+    let start = par_start(batch)
+    return with_task_scope[Result[i64, SpawnErr]](mgr, Deadline.none(), |children| {
+        children.spawn(move || { par_execute[A, E](children, start, batch, a, if fail_fast { 1 } else { 0 }, first) })?
+        children.spawn(move || { par_execute[B, E](children, start, batch, b, if fail_fast { 2 } else { 0 }, second) })?
         return par_join(children, batch)
-    })
+    })?
 }
 
 fn par_values[A, B, E](a: i64, b: i64) -> Result[(A, B), E] {
-    return Ok((try par_output[A, E](a), try par_output[B, E](b)))
+    return Ok((par_output[A, E](a)?, par_output[B, E](b)?))
 }
 
 fn par_values3[A, B, C, E](a: i64, b: i64, c: i64) -> Result[(A, B, C), E] {
-    return Ok((try par_output[A, E](a), try par_output[B, E](b), try par_output[C, E](c)))
+    return Ok((par_output[A, E](a)?, par_output[B, E](b)?, par_output[C, E](c)?))
 }
 
 // Runs both branches in one scope. The outer result reports admission or
 // scope failure. The inner result preserves the first observed branch error.
-// Each discard callback owns its branch's unreturned result, whether Ok or Err.
-// Callbacks run after drain. The caller owns the values and errors it receives.
-pub fn par[A, B, E](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
-                    discard_first: fn(Result[A, E]) -> void,
-                    discard_second: fn(Result[B, E]) -> void) -> Result[Result[(A, B), E], SpawnErr] {
+// After join the parent drops every result it does not return,
+// including losing errors. The caller owns only the values it receives.
+// Remove former discard callbacks and implement Drop on owned types.
+@scoped(first, second)
+@callback_send(first, second)
+@callback_sync(first, second)
+pub fn par[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E]) -> Result[Result[(A, B), E], SpawnErr] {
     let a = par_slot[A, E]()
-    defer par_slot_destroy[A, E](a, discard_first)
+    defer par_slot_destroy[A, E](a)
     let b = par_slot[B, E]()
-    defer par_slot_destroy[B, E](b, discard_second)
+    defer par_slot_destroy[B, E](b)
     if a == 0 || b == 0 { return Err(SpawnErr.Overloaded) }
-    let winner = try par_pair[A, B, E](mgr, first, second, a, b, true)
+    let winner = par_pair[A, B, E](mgr, first, second, a, b, true)?
     let result: Result[(A, B), E] = if winner == 1 { Err(par_failure[A, E](a)) }
         else if winner == 2 { Err(par_failure[B, E](b)) }
         else { par_values[A, B, E](a, b) }
     return Ok(move result)
 }
 
-// The discard callbacks follow the same ownership contract as par.
-pub fn par3[A, B, C, E](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
-                        third: fn() -> Result[C, E], discard_first: fn(Result[A, E]) -> void,
-                        discard_second: fn(Result[B, E]) -> void,
-                        discard_third: fn(Result[C, E]) -> void) -> Result[Result[(A, B, C), E], SpawnErr] {
+// The same ownership and automatic cleanup rules apply as for par.
+@scoped(first, second, third)
+@callback_send(first, second, third)
+@callback_sync(first, second, third)
+pub fn par3[A: Send, B: Send, C: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
+                        third: fn() -> Result[C, E]) -> Result[Result[(A, B, C), E], SpawnErr] {
     let a = par_slot[A, E]()
-    defer par_slot_destroy[A, E](a, discard_first)
+    defer par_slot_destroy[A, E](a)
     let b = par_slot[B, E]()
-    defer par_slot_destroy[B, E](b, discard_second)
+    defer par_slot_destroy[B, E](b)
     let c = par_slot[C, E]()
-    defer par_slot_destroy[C, E](c, discard_third)
+    defer par_slot_destroy[C, E](c)
     if a == 0 || b == 0 || c == 0 { return Err(SpawnErr.Overloaded) }
     let batch = par_batch()
     if batch == 0 { return Err(SpawnErr.Overloaded) }
     defer par_batch_destroy(batch)
-    let winner = try (try with_task_scope[Result[i64, SpawnErr]](mgr, Deadline.none(), |children| {
-        try par_spawn[A, E](children, batch, a, 1, first)
-        try par_spawn[B, E](children, batch, b, 2, second)
-        try par_spawn[C, E](children, batch, c, 3, third)
+    let start = par_start(batch)
+    let winner = (with_task_scope[Result[i64, SpawnErr]](mgr, Deadline.none(), |children| {
+        children.spawn(move || { par_execute[A, E](children, start, batch, a, 1, first) })?
+        children.spawn(move || { par_execute[B, E](children, start, batch, b, 2, second) })?
+        children.spawn(move || { par_execute[C, E](children, start, batch, c, 3, third) })?
         return par_join(children, batch)
-    }))
+    })?)?
     let result: Result[(A, B, C), E] = if winner == 1 { Err(par_failure[A, E](a)) }
         else if winner == 2 { Err(par_failure[B, E](b)) }
         else if winner == 3 { Err(par_failure[C, E](c)) }
@@ -733,15 +944,17 @@ pub fn par3[A, B, C, E](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() 
 }
 
 // Business errors settle independently. Both results retain argument order.
-// On scope failure each discard callback owns its branch's published result.
-pub fn par_settled[A, B, E](mgr: TaskMgr, first: fn() -> Result[A, E],
-                            second: fn() -> Result[B, E], discard_first: fn(Result[A, E]) -> void,
-                            discard_second: fn(Result[B, E]) -> void) -> Result[(Result[A, E], Result[B, E]), SpawnErr] {
+// On scope failure the parent drops both published results after joining.
+@scoped(first, second)
+@callback_send(first, second)
+@callback_sync(first, second)
+pub fn par_settled[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E],
+                            second: fn() -> Result[B, E]) -> Result[(Result[A, E], Result[B, E]), SpawnErr] {
     let a = par_slot[A, E]()
-    defer par_slot_destroy[A, E](a, discard_first)
+    defer par_slot_destroy[A, E](a)
     let b = par_slot[B, E]()
-    defer par_slot_destroy[B, E](b, discard_second)
+    defer par_slot_destroy[B, E](b)
     if a == 0 || b == 0 { return Err(SpawnErr.Overloaded) }
-    let _joined = try par_pair[A, B, E](mgr, first, second, a, b, false)
+    let _joined = par_pair[A, B, E](mgr, first, second, a, b, false)?
     return Ok((par_output[A, E](a), par_output[B, E](b)))
 }

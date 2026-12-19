@@ -1,0 +1,432 @@
+//! Pure-Kova verification suite for `direct_common` + `direct_x86_64` system/platform layer:
+//! 1. Linux System V AMD64 & Windows x64 MSVC ABI classification matrices (scalars, i128,
+//!    1/2/3/4/8/12/16/24B aggregates, packed unaligned structs, >64B `pir_lower.cpp` parity).
+//! 2. Dual-ABI call plan register/stack assignment (SysV 6 GPR + 8 XMM vs Win64 4 shared
+//!    positional slots + 32B shadow space + RCX sret shift).
+//! 3. Prologue/epilogue emitter, callee-saved GPR/XMM masks, Win64 >=4096B `__chkstk` probe,
+//!    and exact `ObjUnwindInfo` + `.pdata`/`.xdata` SEH unwind encoding.
+//! 4. Real ELF64 `.o` and Windows PE/COFF `.obj` emission + byte-for-byte determinism across
+//!    two independent runs (and optional artifact dump via `KOVA_X64_DUMP_DIR` for
+//!    `llvm-objdump` / `llvm-readobj` binary validation).
+
+package direct_x64_sys_test
+
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_common.direct_obj.{
+    ObjUnit, UNWIND_OP_ALLOC_SMALL, UNWIND_OP_PUSH_NONVOL, UNWIND_OP_SAVE_XMM128,
+    UNWIND_OP_SET_FPREG,
+}
+import stage1.direct_common.direct_types.{
+    DirectAbi, DirectArch, DirectError, DirectLowerOptions, DirectOs, DirectTarget,
+}
+import stage1.direct_x86_64.x64_abi.{
+    X64ArgLoc, X64EightbyteClass, X64PassMode, X64RetLoc, X64_SYSV_CALLEE_SAVED_GPR_MASK,
+    X64_SYSV_CALLEE_SAVED_XMM_MASK, X64_WIN64_CALLEE_SAVED_GPR_MASK,
+    X64_WIN64_CALLEE_SAVED_XMM_MASK, x64_assign_call_plan, x64_callee_saved_gpr_mask,
+    x64_callee_saved_xmm_mask, x64_classify_type, x64_emit_epilogue, x64_emit_prologue,
+    x64_finalize_unwind, x64_needs_chkstk, x64_shadow_bytes,
+}
+import stage1.direct_x86_64.x64_isa.{
+    X64CodeBuf, reg_r8, reg_r9, reg_rax, reg_rbp, reg_rcx, reg_rdi, reg_rdx, reg_rsi, xmm_0,
+    xmm_1, xmm_2, xmm_3,
+}
+import stage1.direct_x86_64.x64_lower.{
+    direct_x86_64_emit_smoke_object, direct_x86_64_lower_raw,
+}
+import stage1.direct_x86_64.x64_obj.{encode_win64_xdata}
+import stage1.opt.coff_x86_64_writer.{CoffUnwindRecord, IMAGE_FILE_MACHINE_AMD64}
+import stage1.pir.cbpir_format.{
+    CBPIR_CONST_INT, CBPIR_NONE, CBPIR_TY_ARRAY, CBPIR_TY_F64, CBPIR_TY_I128, CBPIR_TY_I32,
+    CBPIR_TY_I64, CBPIR_TY_PTR, CBPIR_TY_STRING, CBPIR_TY_STRUCT, CBPIR_TY_U8, CBPIR_TY_VOID,
+    CBPIR_TYF_PACKED, CbpirField, CbpirInternPool, CbpirType,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+
+extern "C" fn keel_env_get(name: String) -> String
+extern "C" fn fopen(path: String, mode: String) -> i64
+extern "C" fn fwrite(ptr: i64, size: i64, count: i64, stream: i64) -> i64
+extern "C" fn fclose(stream: i64) -> i32
+
+fn le_word(bytes: DomainBytes, off: i64, width: i64) -> u64 {
+    let mut val: u64 = 0
+    for i in 0..width {
+        let b = bytes.at(off + i) ?? 0
+        val = val | (builtin.to[u64](b) << builtin.bitcast[u64](i * 8))
+    }
+    return val
+}
+
+fn bytes_equal(a: DomainBytes, b: DomainBytes) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ba = a.at(i) ?? 0
+        let bb = b.at(i) ?? 0
+        if ba != bb { return false }
+    }
+    return true
+}
+
+fn write_file_bytes(path: String, data: DomainBytes) -> Result[void, String] {
+    let f = unsafe { fopen(path, "wb") }
+    if f == 0 { return Err("cannot open " + path) }
+    let ptr = unsafe { builtin.lossy_to[i64](builtin.addr(data.as_mut_ptr())) }
+    let n = data.len()
+    let mut ok = true
+    if n > 0 {
+        let w = unsafe { fwrite(ptr, 1, n, f) }
+        if w != n { ok = false }
+    }
+    if unsafe { fclose(f) } != 0 { ok = false }
+    if !ok { return Err("short write to " + path) }
+    return Ok(void)
+}
+
+fn prim_ty(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    }
+}
+
+fn push_struct(pool: CbpirInternPool, name: String, packed: bool,
+               field_tids: DomainVec[u32]) -> Result[u32, String] {
+    let start = builtin.truncate[u32](pool.fields.len())
+    for i in 0..field_tids.len() {
+        let fname = pool.intern_sym("f")?
+        pool.fields.push(CbpirField {
+            name_sym: fname,
+            type_id: field_tids.index_get(i),
+            align: 0,
+            flags: 0,
+        })
+    }
+    let sname = pool.intern_sym(name)?
+    return pool.intern_type(name, CbpirType {
+        kind: CBPIR_TY_STRUCT,
+        flags: if packed { CBPIR_TYF_PACKED } else { 0 },
+        tag_bits: 0,
+        align: 0,
+        name_sym: sname,
+        pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE,
+        second: CBPIR_NONE,
+        extra_start: start,
+        extra_len: builtin.truncate[u32](field_tids.len()),
+    })
+}
+
+fn test_abi_classification_matrix() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_u8 = pool.intern_type("u8", prim_ty(CBPIR_TY_U8))?
+    let t_i32 = pool.intern_type("i32", prim_ty(CBPIR_TY_I32))?
+    let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
+    let t_f64 = pool.intern_type("f64", prim_ty(CBPIR_TY_F64))?
+    let t_i128 = pool.intern_type("i128", prim_ty(CBPIR_TY_I128))?
+    let t_str = pool.intern_type("String", prim_ty(CBPIR_TY_STRING))?
+    let t_ptr = pool.intern_type("ptr", prim_ty(CBPIR_TY_PTR))?
+
+    let f = DomainVec[u32].new()
+    defer f.drop()
+
+    // S3: { u8, u8, u8 } = 3 bytes (Win64 must pass indirectly; SysV passes in 1 GPR)
+    f.clear(); f.push(t_u8); f.push(t_u8); f.push(t_u8)
+    let t_s3 = push_struct(pool, "S3", false, f)?
+
+    // S8: { i64 } = 8 bytes (Direct GPR on both)
+    f.clear(); f.push(t_i64)
+    let t_s8 = push_struct(pool, "S8", false, f)?
+
+    // S12: { i32, i32, i32 } = 12 bytes (SysV Direct 2xInt; Win64 Indirect/Sret)
+    f.clear(); f.push(t_i32); f.push(t_i32); f.push(t_i32)
+    let t_s12 = push_struct(pool, "S12", false, f)?
+
+    // S16_IF: { i64, f64 } = 16 bytes (SysV Direct {Int, Sse}; Win64 Indirect/Sret)
+    f.clear(); f.push(t_i64); f.push(t_f64)
+    let t_s16_if = push_struct(pool, "S16IF", false, f)?
+
+    // S16_FF: { f64, f64 } = 16 bytes (SysV Direct {Sse, Sse}; Win64 Indirect/Sret)
+    f.clear(); f.push(t_f64); f.push(t_f64)
+    let t_s16_ff = push_struct(pool, "S16FF", false, f)?
+
+    // S_PACKED: packed { u8, i64 } = 9 bytes with unaligned i64 -> SysV MEMORY, Win64 Indirect
+    f.clear(); f.push(t_u8); f.push(t_i64)
+    let t_spacked = push_struct(pool, "SPacked", true, f)?
+
+    // S24: { i64, i64, i64 } = 24 bytes (SysV MemoryByVal/Sret; Win64 Indirect/Sret)
+    f.clear(); f.push(t_i64); f.push(t_i64); f.push(t_i64)
+    let t_s24 = push_struct(pool, "S24", false, f)?
+
+    // S80: [10]i64 = 80 bytes (>64B parity with pir_lower.cpp!)
+    let c10 = pool.intern_const_scalar(10, CBPIR_CONST_INT, t_i64)?
+    let t_s80 = pool.intern_type("S80", CbpirType {
+        kind: CBPIR_TY_ARRAY, flags: 0, tag_bits: 0, align: 0,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: t_i64, second: c10, extra_start: 0, extra_len: 0,
+    })?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+
+    // 1. Void & scalars
+    let v_sysv = x64_classify_type(cur, DirectAbi.SysVAmd64, t_void, true, true) catch err { return Err(err.message()) }
+    assert_msg(v_sysv.pass_mode == X64PassMode.Void, "void must classify Void")
+    let f_win = x64_classify_type(cur, DirectAbi.Win64, t_f64, false, true) catch err { return Err(err.message()) }
+    assert_msg(f_win.pass_mode == X64PassMode.Direct && f_win.cls0 == X64EightbyteClass.Sse, "win64 f64 SSE")
+
+    // 2. i128: SysV 2xInt Direct vs Win64 IndirectPtr / Sret
+    let i128_sp = x64_classify_type(cur, DirectAbi.SysVAmd64, t_i128, false, true) catch err { return Err(err.message()) }
+    assert_msg(i128_sp.pass_mode == X64PassMode.Direct && i128_sp.eightbytes == 2, "sysv i128 direct pair")
+    let i128_wp = x64_classify_type(cur, DirectAbi.Win64, t_i128, false, true) catch err { return Err(err.message()) }
+    assert_msg(i128_wp.pass_mode == X64PassMode.IndirectPtr, "win64 i128 indirect param")
+    let i128_wr = x64_classify_type(cur, DirectAbi.Win64, t_i128, true, true) catch err { return Err(err.message()) }
+    assert_msg(i128_wr.pass_mode == X64PassMode.Sret && i128_wr.returns_sret_in_rax, "win64 i128 sret+rax")
+
+    // 3. 3B struct: SysV Direct vs Win64 IndirectPtr/Sret (only 1/2/4/8B allowed in GPR on Win64)
+    let s3_sp = x64_classify_type(cur, DirectAbi.SysVAmd64, t_s3, false, true) catch err { return Err(err.message()) }
+    assert_msg(s3_sp.pass_mode == X64PassMode.Direct && s3_sp.eightbytes == 1, "sysv 3B direct")
+    let s3_wp = x64_classify_type(cur, DirectAbi.Win64, t_s3, false, true) catch err { return Err(err.message()) }
+    assert_msg(s3_wp.pass_mode == X64PassMode.IndirectPtr, "win64 3B indirect")
+    let s3_wr = x64_classify_type(cur, DirectAbi.Win64, t_s3, true, true) catch err { return Err(err.message()) }
+    assert_msg(s3_wr.pass_mode == X64PassMode.Sret && s3_wr.returns_sret_in_rax, "win64 3B sret")
+
+    // 4. 8B struct: Direct GPR on both SysV and Win64
+    let s8_wp = x64_classify_type(cur, DirectAbi.Win64, t_s8, false, true) catch err { return Err(err.message()) }
+    assert_msg(s8_wp.pass_mode == X64PassMode.Direct && s8_wp.cls0 == X64EightbyteClass.Integer, "win64 8B direct GPR")
+
+    // 5. 12B & 16B structs: SysV eightbyte split vs Win64 IndirectPtr / Sret
+    let s12_sp = x64_classify_type(cur, DirectAbi.SysVAmd64, t_s12, false, true) catch err { return Err(err.message()) }
+    assert_msg(s12_sp.pass_mode == X64PassMode.Direct && s12_sp.eightbytes == 2 &&
+        s12_sp.cls0 == X64EightbyteClass.Integer && s12_sp.cls1 == X64EightbyteClass.Integer, "sysv 12B 2xInt")
+    let s12_wp = x64_classify_type(cur, DirectAbi.Win64, t_s12, false, true) catch err { return Err(err.message()) }
+    assert_msg(s12_wp.pass_mode == X64PassMode.IndirectPtr, "win64 12B indirect")
+
+    let s16if_sp = x64_classify_type(cur, DirectAbi.SysVAmd64, t_s16_if, false, true) catch err { return Err(err.message()) }
+    assert_msg(s16if_sp.pass_mode == X64PassMode.Direct && s16if_sp.eightbytes == 2 &&
+        s16if_sp.cls0 == X64EightbyteClass.Integer && s16if_sp.cls1 == X64EightbyteClass.Sse, "sysv 16B Int+Sse")
+    let s16if_wr = x64_classify_type(cur, DirectAbi.Win64, t_s16_if, true, true) catch err { return Err(err.message()) }
+    assert_msg(s16if_wr.pass_mode == X64PassMode.Sret && s16if_wr.returns_sret_in_rax, "win64 16B sret")
+
+    let s16ff_sr = x64_classify_type(cur, DirectAbi.SysVAmd64, t_s16_ff, true, true) catch err { return Err(err.message()) }
+    assert_msg(s16ff_sr.pass_mode == X64PassMode.Direct && s16ff_sr.eightbytes == 2 &&
+        s16ff_sr.cls0 == X64EightbyteClass.Sse && s16ff_sr.cls1 == X64EightbyteClass.Sse, "sysv 16B Sse+Sse")
+
+    // 6. Packed unaligned struct -> SysV MEMORY, Win64 Indirect
+    let spk_sp = x64_classify_type(cur, DirectAbi.SysVAmd64, t_spacked, false, true) catch err { return Err(err.message()) }
+    assert_msg(spk_sp.pass_mode == X64PassMode.MemoryByVal, "sysv packed unaligned MEMORY")
+    let spk_wp = x64_classify_type(cur, DirectAbi.Win64, t_spacked, false, true) catch err { return Err(err.message()) }
+    assert_msg(spk_wp.pass_mode == X64PassMode.IndirectPtr, "win64 packed 9B indirect")
+
+    // 7. 24B struct & String (24B)
+    let s24_sp = x64_classify_type(cur, DirectAbi.SysVAmd64, t_s24, false, true) catch err { return Err(err.message()) }
+    assert_msg(s24_sp.pass_mode == X64PassMode.MemoryByVal, "sysv 24B stack byval")
+    let str_sr = x64_classify_type(cur, DirectAbi.SysVAmd64, t_str, true, true) catch err { return Err(err.message()) }
+    assert_msg(str_sr.pass_mode == X64PassMode.Sret && str_sr.returns_sret_in_rax, "sysv String 24B sret")
+    let str_wp = x64_classify_type(cur, DirectAbi.Win64, t_str, false, true) catch err { return Err(err.message()) }
+    assert_msg(str_wp.pass_mode == X64PassMode.IndirectPtr, "win64 String 24B indirect")
+
+    // 8. >64B Kova aggregate parity with `pir_lower.cpp`:
+    //    Non-extern Kova fn (`kova_large_agg_abi = true`) -> IndirectPtr param on SysV too!
+    let s80_kova = x64_classify_type(cur, DirectAbi.SysVAmd64, t_s80, false, true) catch err { return Err(err.message()) }
+    assert_msg(s80_kova.pass_mode == X64PassMode.IndirectPtr, "sysv >64B Kova parity IndirectPtr")
+    let s80_ext = x64_classify_type(cur, DirectAbi.SysVAmd64, t_s80, false, false) catch err { return Err(err.message()) }
+    assert_msg(s80_ext.pass_mode == X64PassMode.MemoryByVal, "sysv >64B extern C MemoryByVal")
+    let s80_ret = x64_classify_type(cur, DirectAbi.SysVAmd64, t_s80, true, true) catch err { return Err(err.message()) }
+    assert_msg(s80_ret.pass_mode == X64PassMode.Sret && s80_ret.returns_sret_in_rax, "sysv >64B Kova sret")
+
+    // 9. Call plan assignment: SysV 6 GPR + 8 XMM vs Win64 4 shared positional slots + 32B shadow
+    let ptids = DomainVec[u32].new()
+    defer ptids.drop()
+    ptids.push(t_i64)
+    ptids.push(t_f64)
+    ptids.push(t_ptr)
+    ptids.push(t_f64)
+    ptids.push(t_i64)
+
+    // Win64 without sret: (RCX, XMM1, R8, XMM3, Stack@32), outgoing_stack_bytes = 48 (16B aligned)
+    let wplan = x64_assign_call_plan(cur, DirectAbi.Win64, ptids, t_i64, true) catch err { return Err(err.message()) }
+    defer wplan.destroy()
+    assert_msg(!wplan.has_sret, "win64 i64 ret no sret")
+    assert_eq(wplan.outgoing_stack_bytes, 48)
+    assert_msg(match wplan.param_locs.index_get(0) { X64ArgLoc.Gpr(r) => r.eq(reg_rcx()), _ => false }, "win64 slot0 RCX")
+    assert_msg(match wplan.param_locs.index_get(1) { X64ArgLoc.Xmm(x) => x.eq(xmm_1()), _ => false }, "win64 slot1 XMM1")
+    assert_msg(match wplan.param_locs.index_get(2) { X64ArgLoc.Gpr(r) => r.eq(reg_r8()), _ => false }, "win64 slot2 R8")
+    assert_msg(match wplan.param_locs.index_get(3) { X64ArgLoc.Xmm(x) => x.eq(xmm_3()), _ => false }, "win64 slot3 XMM3")
+    assert_msg(match wplan.param_locs.index_get(4) { X64ArgLoc.StackByVal(off, _, _) => off == 32, _ => false }, "win64 slot4 stack+32")
+
+    // Win64 WITH sret (S16_IF): sret in RCX shifts params to (RDX, XMM2, R9, Stack@32, Stack@40)
+    let wplan_sret = x64_assign_call_plan(cur, DirectAbi.Win64, ptids, t_s16_if, true) catch err { return Err(err.message()) }
+    defer wplan_sret.destroy()
+    assert_msg(wplan_sret.has_sret, "win64 S16IF needs sret")
+    assert_msg(match wplan_sret.ret_loc { X64RetLoc.Sret(r) => r.eq(reg_rcx()), _ => false }, "win64 sret in RCX")
+    assert_msg(match wplan_sret.param_locs.index_get(0) { X64ArgLoc.Gpr(r) => r.eq(reg_rdx()), _ => false }, "win64 sret shifts p0 to RDX")
+    assert_msg(match wplan_sret.param_locs.index_get(1) { X64ArgLoc.Xmm(x) => x.eq(xmm_2()), _ => false }, "win64 sret shifts p1 to XMM2")
+    assert_msg(match wplan_sret.param_locs.index_get(2) { X64ArgLoc.Gpr(r) => r.eq(reg_r9()), _ => false }, "win64 sret shifts p2 to R9")
+    assert_msg(match wplan_sret.param_locs.index_get(3) { X64ArgLoc.StackByVal(off, _, _) => off == 32, _ => false }, "win64 sret p3 stack+32")
+
+    // SysV without sret: (RDI, XMM0, RSI, XMM1, RDX), outgoing_stack_bytes = 0
+    let splan = x64_assign_call_plan(cur, DirectAbi.SysVAmd64, ptids, t_s16_if, true) catch err { return Err(err.message()) }
+    defer splan.destroy()
+    assert_msg(!splan.has_sret, "sysv S16IF returned directly")
+    assert_msg(match splan.ret_loc { X64RetLoc.GprXmm(r, x) => r.eq(reg_rax()) && x.eq(xmm_0()), _ => false }, "sysv S16IF ret RAX+XMM0")
+    assert_eq(splan.outgoing_stack_bytes, 0)
+    assert_msg(match splan.param_locs.index_get(0) { X64ArgLoc.Gpr(r) => r.eq(reg_rdi()), _ => false }, "sysv p0 RDI")
+    assert_msg(match splan.param_locs.index_get(1) { X64ArgLoc.Xmm(x) => x.eq(xmm_0()), _ => false }, "sysv p1 XMM0")
+    assert_msg(match splan.param_locs.index_get(2) { X64ArgLoc.Gpr(r) => r.eq(reg_rsi()), _ => false }, "sysv p2 RSI")
+    assert_msg(match splan.param_locs.index_get(3) { X64ArgLoc.Xmm(x) => x.eq(xmm_1()), _ => false }, "sysv p3 XMM1")
+    assert_msg(match splan.param_locs.index_get(4) { X64ArgLoc.Gpr(r) => r.eq(reg_rdx()), _ => false }, "sysv p4 RDX")
+
+    // Verify DirectTarget helpers
+    assert_msg(DirectTarget.LinuxX86_64.arch() == DirectArch.X86_64, "linux x64 arch")
+    assert_msg(DirectTarget.LinuxX86_64.os() == DirectOs.Linux, "linux x64 os")
+    assert_msg(DirectTarget.LinuxX86_64.abi() == DirectAbi.SysVAmd64, "linux x64 abi")
+    assert_msg(DirectTarget.WindowsX86_64.arch() == DirectArch.X86_64, "win64 arch")
+    assert_msg(DirectTarget.WindowsX86_64.os() == DirectOs.Windows, "win64 os")
+    assert_msg(DirectTarget.WindowsX86_64.abi() == DirectAbi.Win64, "win64 abi")
+
+    // Verify direct_x86_64_lower_raw returns clean Fallback on valid CBPIR
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+    match direct_x86_64_lower_raw(addr, blob.len(), DirectLowerOptions {
+        target: DirectTarget.LinuxX86_64,
+        source_name: "stub.kova",
+        emit_entry: false,
+        export_only: false,
+        shard_fns: None,
+    }) {
+        Ok(b) => { b.drop(); return Err("expected Fallback from direct_x86_64_lower_raw") },
+        Err(e) => {
+            assert_msg(e.is_fallback(), "direct_x86_64_lower_raw must return Fallback")
+            assert_eq(e.message_for("direct_x86_64"),
+                "direct_x86_64_fallback: direct_x86_64: CBPIR body lowering pending on target host")
+        },
+    }
+    return Ok(void)
+}
+
+fn test_prologue_unwind_and_chkstk() -> Result[void, String] {
+    assert_eq(x64_callee_saved_gpr_mask(DirectAbi.SysVAmd64), X64_SYSV_CALLEE_SAVED_GPR_MASK)
+    assert_eq(x64_callee_saved_xmm_mask(DirectAbi.SysVAmd64), X64_SYSV_CALLEE_SAVED_XMM_MASK)
+    assert_eq(x64_callee_saved_gpr_mask(DirectAbi.Win64), X64_WIN64_CALLEE_SAVED_GPR_MASK)
+    assert_eq(x64_callee_saved_xmm_mask(DirectAbi.Win64), X64_WIN64_CALLEE_SAVED_XMM_MASK)
+    assert_eq(x64_shadow_bytes(DirectAbi.SysVAmd64), 0)
+    assert_eq(x64_shadow_bytes(DirectAbi.Win64), 32)
+    assert_msg(!x64_needs_chkstk(DirectAbi.SysVAmd64, 8192), "sysv never needs chkstk")
+    assert_msg(!x64_needs_chkstk(DirectAbi.Win64, 4080), "win64 <4096 no chkstk")
+    assert_msg(x64_needs_chkstk(DirectAbi.Win64, 4096), "win64 >=4096 needs chkstk")
+
+    // Build a Win64 function saving RBX, R12, RBP + XMM6, XMM7 + 4096B frame (triggers __chkstk)
+    let mut unit = ObjUnit.create() catch err { return Err(err.message()) }
+    defer unit.destroy()
+    let fn_sym = unit.intern_sym("win64_complex_fn")
+    let chk_sym = unit.intern_sym("__chkstk")
+    let code = X64CodeBuf.with_capacity(256) catch err { return Err(err.message()) }
+    defer code.destroy()
+
+    let gpr_mask: u16 = 0x1028 // RBX(3), RBP(5), R12(12) (3 pushes -> odd -> RSP%16==0)
+    let xmm_mask: u16 = 0x00C0 // XMM6(6), XMM7(7) (32B save area)
+    let plan = x64_emit_prologue(code, DirectAbi.Win64, fn_sym, 4096, gpr_mask, xmm_mask, chk_sym) catch err {
+        return Err(err.message())
+    }
+    defer plan.destroy()
+    assert_msg(plan.uses_chkstk, "4096B Win64 frame must emit __chkstk")
+    assert_eq(plan.pushed_gpr_count, 3)
+    assert_eq(plan.xmm_save_bytes, 32)
+    assert_eq(plan.body_alloc_bytes, 4128) // 4096 + 32 shadow
+    assert_eq(code.relocs.len(), 1)        // __chkstk call relocation
+    // Check 16B stack alignment invariant: (8 ret + 8*pushed + total_frame) % 16 == 0
+    assert_eq((8 + 8 * plan.pushed_gpr_count + plan.total_frame_bytes) % 16, 0)
+
+    // Verify recorded unwind ops: 3x PUSH_NONVOL + 1x ALLOC_SMALL + 2x SAVE_XMM128 + 1x SET_FPREG = 7 ops
+    assert_eq(plan.unwind_ops.len(), 7)
+    assert_eq(plan.unwind_ops.index_get(0).op, UNWIND_OP_PUSH_NONVOL)
+    assert_eq(plan.unwind_ops.index_get(3).op, UNWIND_OP_ALLOC_SMALL)
+    assert_eq(plan.unwind_ops.index_get(4).op, UNWIND_OP_SAVE_XMM128)
+    assert_eq(plan.unwind_ops.index_get(5).op, UNWIND_OP_SAVE_XMM128)
+    assert_eq(plan.unwind_ops.index_get(6).op, UNWIND_OP_SET_FPREG)
+
+    x64_emit_epilogue(code, plan)
+    let uinfo = x64_finalize_unwind(plan, code.pos())
+    unit.add_unwind_info(uinfo, plan.unwind_ops)
+
+    let xdata = DomainBytes.try_with_capacity(64) catch { return Err("oom") }
+    defer xdata.drop()
+    let recs = DomainVec[CoffUnwindRecord].new()
+    defer recs.drop()
+    encode_win64_xdata(unit, xdata, recs) catch err { return Err(err.message()) }
+    assert_eq(recs.len(), 1)
+    assert_eq(xdata.len() % 4, 0)
+    // Header: Version=1, SizeOfProlog=plan.prolog_size, CountOfCodes=9 (3+1+2+2+1), FrameReg=RBP(5)
+    assert_eq(xdata.at(0) ?? 0, 0x01)
+    assert_eq(xdata.at(1) ?? 0, plan.prolog_size)
+    assert_eq(xdata.at(2) ?? 0, 9)
+    assert_eq(xdata.at(3) ?? 0, reg_rbp().code())
+    return Ok(void)
+}
+
+fn test_emit_elf64_and_coff_determinism() -> Result[void, String] {
+    let elf1 = direct_x86_64_emit_smoke_object(DirectTarget.LinuxX86_64, "smoke_linux.kova") catch err {
+        return Err(err.message())
+    }
+    defer elf1.drop()
+    let elf2 = direct_x86_64_emit_smoke_object(DirectTarget.LinuxX86_64, "smoke_linux.kova") catch err {
+        return Err(err.message())
+    }
+    defer elf2.drop()
+
+    // Validate ELF64 header: \x7fELF, ELFCLASS64, ET_REL=1, EM_X86_64=62
+    assert_msg(elf1.len() > 256, "elf64 smoke non-empty")
+    assert_eq(le_word(elf1, 0, 4), 0x464c457f)
+    assert_eq(le_word(elf1, 16, 2), 1)
+    assert_eq(le_word(elf1, 18, 2), 62)
+    assert_msg(bytes_equal(elf1, elf2), "ELF64 output must be byte-for-byte deterministic")
+
+    let coff1 = direct_x86_64_emit_smoke_object(DirectTarget.WindowsX86_64, "smoke_win64.kova") catch err {
+        return Err(err.message())
+    }
+    defer coff1.drop()
+    let coff2 = direct_x86_64_emit_smoke_object(DirectTarget.WindowsX86_64, "smoke_win64.kova") catch err {
+        return Err(err.message())
+    }
+    defer coff2.drop()
+
+    // Validate PE/COFF header: IMAGE_FILE_MACHINE_AMD64=0x8664, TimeDateStamp=0 (/Brepro), >=5 sections
+    assert_msg(coff1.len() > 256, "coff smoke non-empty")
+    assert_eq(le_word(coff1, 0, 2), IMAGE_FILE_MACHINE_AMD64)
+    assert_msg(le_word(coff1, 2, 2) >= 5, "coff should contain .text, .rdata, .data, .xdata, .pdata")
+    assert_eq(le_word(coff1, 4, 4), 0) // /Brepro TimeDateStamp = 0
+    assert_msg(bytes_equal(coff1, coff2), "PE/COFF output must be byte-for-byte deterministic")
+
+    // Optional dump for external `llvm-objdump` / `llvm-readobj` verification
+    let dump_dir = unsafe { keel_env_get("KOVA_X64_DUMP_DIR") }
+    if dump_dir != "" {
+        write_file_bytes(dump_dir + "/smoke_linux.o", elf1)?
+        write_file_bytes(dump_dir + "/smoke_win64.obj", coff1)?
+    }
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    test_abi_classification_matrix() catch err {
+        println("FAIL test_abi_classification_matrix: " + err)
+        return 1
+    }
+    println("PASS test_abi_classification_matrix")
+
+    test_prologue_unwind_and_chkstk() catch err {
+        println("FAIL test_prologue_unwind_and_chkstk: " + err)
+        return 1
+    }
+    println("PASS test_prologue_unwind_and_chkstk")
+
+    test_emit_elf64_and_coff_determinism() catch err {
+        println("FAIL test_emit_elf64_and_coff_determinism: " + err)
+        return 1
+    }
+    println("PASS test_emit_elf64_and_coff_determinism")
+    return 0
+}

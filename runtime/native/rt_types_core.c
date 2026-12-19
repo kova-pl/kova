@@ -41,6 +41,9 @@ _Static_assert(offsetof(keel_str_t, u.view.owner_island) == 8, "owner slot must 
 _Static_assert(offsetof(keel_str_t, u.view.len) == 16, "view length must be at byte 16");
 _Static_assert(offsetof(keel_str_t, u.sso.meta) == 23, "SSO tag must be at byte 23");
 _Static_assert(offsetof(keel_str_t, u.view.meta) == 23, "view tag must be at byte 23");
+enum { KEEL_STR_VIEW_UNTERMINATED = 0x01 };
+_Static_assert((KEEL_STR_VIEW_UNTERMINATED & KEEL_STR_TAG_MASK) == 0,
+               "view termination flag must not overlap tag bits");
 
 static KEEL_RT_ATOMIC(keel_chunk_mgr_t*) process_text_arena;
 
@@ -181,6 +184,9 @@ bool keel_str_is_static(keel_str_t s) { return (s.u.sso.meta & KEEL_STR_TAG_MASK
 
 bool keel_str_is_island(keel_str_t s) { return (s.u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_ISLAND; }
 static bool text_is_inline(const keel_str_t* s) { return (s->u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_SSO; }
+static bool text_view_is_terminated(const keel_str_t* s) {
+    return (s->u.view.meta & KEEL_STR_VIEW_UNTERMINATED) == 0;
+}
 static size_t text_length(const keel_str_t* s) { return text_is_inline(s) ? s->u.sso.meta : s->u.view.len; }
 KEEL_WASM_ABI size_t keel_str_len(keel_str_t s) { return text_length(&s); }
 
@@ -200,6 +206,7 @@ KEEL_WASM_ABI keel_str_t keel_str_slice(keel_str_t s, size_t start, size_t end, 
     if (sub_len <= KEEL_STR_INLINE_CAP) return inline_text(ptr + start, sub_len);
     s.u.view.ptr = ptr + start;
     s.u.view.len = (uint32_t)sub_len;
+    if (end < len) s.u.view.meta |= KEEL_STR_VIEW_UNTERMINATED;
     return s;
 }
 
@@ -311,24 +318,32 @@ KEEL_WASM_ABI void keel_str_value_borrow_cstr(keel_str_t* out, const char* s) {
     *out = text_view((const uint8_t*)s, (uint32_t)len, NULL, KEEL_STR_TAG_ISLAND);
 }
 
-KEEL_WASM_ABI const char* keel_str_value_cstr(const keel_str_t* s, char scratch[24]) {
-    if (!text_is_inline(s)) return (const char*)s->u.view.ptr;
-    size_t len = text_length(s);
-    if (len) memcpy(scratch, s->u.sso.buf, len);
-    scratch[len] = 0;
-    return scratch;
-}
-
-KEEL_WASM_ABI const char* keel_str_value_address(const keel_str_t* s) {
-    if (!text_is_inline(s)) return (const char*)s->u.view.ptr;
-    size_t len = text_length(s);
+static const char* materialize_cstr(const uint8_t* ptr, size_t len, const char* trap_msg) {
     if (!len) return "";
     keel_chunk_mgr_t* arena = keel_mem_scoped_arena();
     uint8_t* data = allocate_text(len, &arena);
-    if (!data) keel_trap(KEEL_RT_TRAP_TEXT("string address allocation failed"));
-    memcpy(data, s->u.sso.buf, len);
+    if (!data) keel_trap(trap_msg);
+    memcpy(data, ptr, len);
     data[len] = 0;
     return (const char*)data;
+}
+
+KEEL_WASM_ABI const char* keel_str_value_cstr(const keel_str_t* s, char scratch[24]) {
+    if (text_is_inline(s)) {
+        size_t len = s->u.sso.meta;
+        if (len) memcpy(scratch, s->u.sso.buf, len);
+        scratch[len] = 0;
+        return scratch;
+    }
+    if (text_view_is_terminated(s)) return (const char*)s->u.view.ptr;
+    return materialize_cstr(s->u.view.ptr, s->u.view.len,
+                            KEEL_RT_TRAP_TEXT("string cstr allocation failed"));
+}
+
+KEEL_WASM_ABI const char* keel_str_value_address(const keel_str_t* s) {
+    if (!text_is_inline(s) && text_view_is_terminated(s)) return (const char*)s->u.view.ptr;
+    return materialize_cstr(keel_str_data(s), text_length(s),
+                            KEEL_RT_TRAP_TEXT("string address allocation failed"));
 }
 
 KEEL_WASM_ABI keel_german_bytes_t keel_gbytes_from(const uint8_t* data, size_t len) {

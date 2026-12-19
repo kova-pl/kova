@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 
+from migrated_l3.compiler_sidecar import stage_distribution_compiler
+
 
 BOOTSTRAP_MESSAGE = "Bootstrapping the self-hosted kova"
 COLD_BOOTSTRAP_MESSAGE = "Bootstrapping self-hosted kova from the Stage-1 seed"
@@ -81,21 +83,13 @@ import sys
 if sys.argv[1:4] != ["build", {STAGE1_ENTRY!r}, "-o"] or len(sys.argv) < 5:
     sys.exit(f"unexpected bootstrap arguments: {{sys.argv[1:]!r}}")
 
-sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
-from stage_stage1_test_harness import stage_whitebox
-
 source = Path.cwd()
-root = Path(__file__).parent / "stage0-sources"
-compiler, paths = stage_whitebox(Path({str(compiler)!r}), root, source)
-# The pinned overlay must not restore the dependency removed by the last probe.
-vec = Path("std/collections/vec.kova")
-if not (source / vec).exists():
-    (root / vec).unlink()
-env = {{**os.environ, **paths}}
+env = {{**os.environ, "KEEL_INSTALLED_ROOT": str(source),
+       "KEEL_STD_DIR": str(source / "std"), "KOVA_STD_DIR": str(source / "std")}}
 # Exercise the materialized KIR path used by bootstrap builds. The check
 # still resolves the full Stage-1 import graph and verifies the emitted KIR.
 kir = Path(__file__).with_suffix(".kir")
-result = subprocess.run([compiler, "check", root / sys.argv[2], "--emit-kir", str(kir)], env=env)
+result = subprocess.run([{str(compiler)!r}, "check", sys.argv[2], "--emit-kir", str(kir)], env=env)
 if result.returncode < 0:
     sys.exit(f"bootstrap compiler check terminated by {{signal.Signals(-result.returncode).name}}")
 if result.returncode:
@@ -170,6 +164,8 @@ def main() -> None:
         workspace = Path(temporary)
         clone = workspace / "source"
         timed("copy", lambda: copy_source_tree(source, clone, fast=fast))
+        if fast:
+            compiler = stage_distribution_compiler(compiler, clone)
         build = workspace / "build"
         configure = [args.cmake, "-S", str(clone), "-B", str(build), "-G", args.generator]
         cache_values = {

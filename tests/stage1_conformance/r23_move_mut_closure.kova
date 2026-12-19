@@ -1,0 +1,235 @@
+//! R23 PR-03 white-box HIR conformance tests:
+//! Preserve `HIR_INVOKE_EXCLUSIVE` for mutating / `move mut` closures and prevent
+//! exclusive (`mut fn`) capability downgrade to shared `fn` in `HirInternPool.types_compatible`.
+package kova_hir_r23_move_mut_closure_tests
+
+import stage1.kova_hir_pool.{
+    HirInternPool, HirTargetLayout, PkgExports,
+    HIR_NONE, HIR_TID_I64,
+    HIR_TY_PTR, HIR_TY_PTR_MUT,
+    HIR_TSEMA_THREAD_BOUND,
+    HIR_FN_KIND_FN, HIR_FN_KIND_MUT_FN, HIR_FN_KIND_ONCE_FN,
+    hir_i64,
+}
+import stage1.kova_hir_model.{
+    TypedHir,
+    HIR_CAP_MOVE,
+    HIR_INVOKE_SHARED, HIR_INVOKE_EXCLUSIVE, HIR_INVOKE_ONCE,
+    HIR_XFER_SEND, HIR_XFER_THREAD_BOUND,
+}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+import stage1.storage.vec.{DomainVec}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn assert_no_hir_errors(hir: TypedHir, label: String) {
+    if hir.error_count() > 0 {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            unsafe { keel_eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg) }
+            i += 1
+        }
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+    }
+}
+
+fn assert_exclusive_move_closure_invariants(hir: TypedHir, closure_idx: i64, label: String) {
+    assert_msg(closure_idx < hir.closures.len(), label + ": closure index out of bounds")
+    let ci = hir.closures.index_get(closure_idx)
+    assert_eq(ci.capture_mode, HIR_CAP_MOVE)
+    assert_eq(ci.invoke_mode, HIR_INVOKE_EXCLUSIVE)
+    assert_eq(ci.transfer_mode, HIR_XFER_THREAD_BOUND)
+    assert_msg(!ci.is_send, label + ": exclusive closure must not be Send")
+    assert_msg(!ci.is_sync, label + ": exclusive closure must not be Sync")
+
+    // Environment struct type must be !Send, !Sync, and ThreadBound
+    assert_msg(ci.env_struct_type_id != HIR_NONE, label + ": env struct must be synthesized")
+    assert_msg(!hir.pool.is_send(ci.env_struct_type_id), label + ": env type must not be Send")
+    assert_msg(!hir.pool.is_sync(ci.env_struct_type_id), label + ": env type must not be Sync")
+    let env_row = hir.pool.type_row(ci.env_struct_type_id)
+    assert_msg((env_row.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0, label + ": env type must be ThreadBound")
+
+    // Closure type must be !Send, !Sync, and carry HIR_FN_KIND_MUT_FN
+    assert_msg(!hir.pool.is_send(ci.closure_type_id), label + ": closure type must not be Send")
+    assert_msg(!hir.pool.is_sync(ci.closure_type_id), label + ": closure type must not be Sync")
+    let cl_row = hir.pool.type_row(ci.closure_type_id)
+    assert_msg((cl_row.tag_bits & HIR_FN_KIND_MUT_FN) != 0, label + ": closure type must carry HIR_FN_KIND_MUT_FN")
+    assert_msg((cl_row.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0, label + ": closure type must be ThreadBound")
+
+    // Lifted function `$env` parameter must be `*mut $closure_env_N` with `is_mut = true`
+    assert_msg(ci.lifted_fn_id != HIR_NONE, label + ": lifted fn must be synthesized")
+    let lf = hir.funcs.index_get(hir_i64(ci.lifted_fn_id))
+    assert_msg(lf.param_len >= 1, label + ": lifted fn must have $env param")
+    let env_p = hir.params.index_get(hir_i64(lf.param_start))
+    assert_eq(hir.pool.sym_text(env_p.name_sym), "$env")
+    assert_msg(env_p.is_mut, label + ": lifted fn $env param must have is_mut=true")
+    let env_p_row = hir.pool.type_row(env_p.type_id)
+    assert_eq(env_p_row.kind, HIR_TY_PTR_MUT)
+    assert_eq(env_p_row.first, ci.env_struct_type_id)
+}
+
+@test("r23-pr03-1: mutating move closure and explicit move mut classify as MOVE + EXCLUSIVE")
+fn test_move_mut_closure_classification_and_lifted_env() {
+    let src = "package demo.r23_move_mut\n" +
+        "fn test_mutating_move() -> i64 {\n" +
+        "    let mut count: i64 = 0\n" +
+        "    let mut inc = move || -> i64 { count = count + 1; return count }\n" +
+        "    let a = inc()\n" +
+        "    let b = inc()\n" +
+        "    return a + b\n" +
+        "}\n" +
+        "fn test_explicit_move_mut() -> i64 {\n" +
+        "    let base: i64 = 10\n" +
+        "    let mut f = move mut || -> i64 { return base }\n" +
+        "    return f()\n" +
+        "}\n"
+
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_source_to_hir(src, "r23_move_mut.kova", 1, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+
+    assert_no_hir_errors(hir, "move_mut_classification")
+    assert_eq(hir.closures.len(), 2)
+    assert_exclusive_move_closure_invariants(hir, 0, "mutating_move")
+    assert_exclusive_move_closure_invariants(hir, 1, "explicit_move_mut")
+}
+
+@test("r23-pr03-2: read-only move closures stay MOVE + SHARED and consuming @unique stays ONCE")
+fn test_readonly_move_shared_and_once_priority() {
+    let src = "package demo.r23_modes\n" +
+        "@unique\n" +
+        "struct Token { id: i64 }\n" +
+        "fn consume(t: Token) -> i64 { return t.id }\n" +
+        "fn test_readonly_move() -> i64 {\n" +
+        "    let x: i64 = 42\n" +
+        "    let r = move || -> i64 { return x }\n" +
+        "    return r() + r()\n" +
+        "}\n" +
+        "fn test_readonly_move_unique() -> i64 {\n" +
+        "    let tok = Token { id: 7 }\n" +
+        "    let r = move || -> i64 { return tok.id }\n" +
+        "    return r() + r()\n" +
+        "}\n" +
+        "fn test_consuming_unique_takes_once_priority() -> i64 {\n" +
+        "    let mut n: i64 = 1\n" +
+        "    let tok = Token { id: 9 }\n" +
+        "    let f = move || -> i64 { n = n + 1; return consume(move tok) + n }\n" +
+        "    return f()\n" +
+        "}\n"
+
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_source_to_hir(src, "r23_modes.kova", 2, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+
+    assert_no_hir_errors(hir, "readonly_and_once")
+    assert_eq(hir.closures.len(), 3)
+
+    // 0: read-only move closure -> MOVE + SHARED + Send + Sync + const *env
+    let c0 = hir.closures.index_get(0)
+    assert_eq(c0.capture_mode, HIR_CAP_MOVE)
+    assert_eq(c0.invoke_mode, HIR_INVOKE_SHARED)
+    assert_eq(c0.transfer_mode, HIR_XFER_SEND)
+    assert(c0.is_send)
+    assert(c0.is_sync)
+    let lf0 = hir.funcs.index_get(hir_i64(c0.lifted_fn_id))
+    let env_p0 = hir.params.index_get(hir_i64(lf0.param_start))
+    assert_msg(!env_p0.is_mut, "read-only move closure $env must have is_mut=false")
+    assert_eq(hir.pool.type_row(env_p0.type_id).kind, HIR_TY_PTR)
+
+    // 1: read-only move capturing @unique without consuming -> MOVE + SHARED
+    let c1 = hir.closures.index_get(1)
+    assert_eq(c1.capture_mode, HIR_CAP_MOVE)
+    assert_eq(c1.invoke_mode, HIR_INVOKE_SHARED)
+    assert(!c1.consumes_unique_capture)
+
+    // 2: consuming owned @unique capture -> ONCE takes priority over mutating capture
+    let c2 = hir.closures.index_get(2)
+    assert_eq(c2.capture_mode, HIR_CAP_MOVE)
+    assert_eq(c2.invoke_mode, HIR_INVOKE_ONCE)
+    assert(c2.consumes_unique_capture)
+    assert_msg((hir.pool.type_row(c2.closure_type_id).tag_bits & HIR_FN_KIND_ONCE_FN) != 0,
+        "consuming @unique closure must carry HIR_FN_KIND_ONCE_FN")
+}
+
+@test("r23-pr03-3: exclusive closure and mut fn reject downgrade to shared fn, accept mut fn")
+fn test_exclusive_fn_type_compatibility() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Passing mutating move closure to compatible `mut fn` succeeds
+    let ok_src = "package demo.r23_compat_ok\n" +
+        "fn take_mut(mut f: mut fn() -> i64) -> i64 { return f() }\n" +
+        "fn ok_calls() -> i64 {\n" +
+        "    let mut n: i64 = 0\n" +
+        "    let a = take_mut(move || -> i64 { n = n + 1; return n })\n" +
+        "    let mut m: i64 = 5\n" +
+        "    let b = take_mut(move mut || -> i64 { m = m + 2; return m })\n" +
+        "    return a + b\n" +
+        "}\n"
+    let ok_hir = lower_source_to_hir(ok_src, "r23_compat_ok.kova", 3, empty_exp, HirTargetLayout.host_default())
+    defer ok_hir.destroy()
+    assert_no_hir_errors(ok_hir, "mut_fn_compat_ok")
+
+    // Passing mutating move closure to shared `fn` is rejected with E0202
+    let bad_closure_src = "package demo.r23_compat_bad_cl\n" +
+        "fn take_shared(f: fn() -> i64) -> i64 { return f() }\n" +
+        "fn bad_call() -> i64 {\n" +
+        "    let mut n: i64 = 0\n" +
+        "    return take_shared(move || -> i64 { n = n + 1; return n })\n" +
+        "}\n"
+    let bad_cl_hir = lower_source_to_hir(bad_closure_src, "r23_compat_bad_cl.kova", 4, empty_exp, HirTargetLayout.host_default())
+    defer bad_cl_hir.destroy()
+    assert_msg(bad_cl_hir.diags.has_code("E0202"),
+        "expected E0202 when passing exclusive move closure to shared fn")
+
+    // Passing `mut fn` parameter to shared `fn` parameter is rejected with E0202
+    let bad_fn_src = "package demo.r23_compat_bad_fn\n" +
+        "fn take_shared(f: fn() -> i64) -> i64 { return f() }\n" +
+        "fn bad_forward(mut f: mut fn() -> i64) -> i64 { return take_shared(f) }\n"
+    let bad_fn_hir = lower_source_to_hir(bad_fn_src, "r23_compat_bad_fn.kova", 5, empty_exp, HirTargetLayout.host_default())
+    defer bad_fn_hir.destroy()
+    assert_msg(bad_fn_hir.diags.has_code("E0202"),
+        "expected E0202 when passing mut fn to shared fn")
+
+    // Direct white-box verification of HirInternPool.types_compatible lattice
+    let pool = HirInternPool.new()
+    defer pool.destroy()
+    let params = DomainVec[u32].with_capacity(0)
+    defer params.destroy()
+    let fn_shared = pool.intern_fn_type(HIR_FN_KIND_FN, params, HIR_TID_I64)
+    let fn_mut = pool.intern_fn_type(HIR_FN_KIND_MUT_FN, params, HIR_TID_I64)
+    let fn_once = pool.intern_fn_type(HIR_FN_KIND_ONCE_FN, params, HIR_TID_I64)
+    let cl_mut = pool.intern_closure_type(0, HIR_FN_KIND_MUT_FN, params, HIR_TID_I64, false, false)
+
+    assert_msg(!pool.types_compatible(fn_shared, cl_mut), "exclusive closure must not coerce to shared fn")
+    assert_msg(pool.types_compatible(fn_mut, cl_mut), "exclusive closure must coerce to mut fn")
+    assert_msg(pool.types_compatible(fn_once, cl_mut), "exclusive closure may coerce to once fn")
+    assert_msg(!pool.types_compatible(fn_shared, fn_mut), "mut fn must not coerce to shared fn")
+    assert_msg(pool.types_compatible(fn_mut, fn_mut), "mut fn must match mut fn")
+    assert_msg(pool.types_compatible(fn_once, fn_mut), "mut fn may coerce to once fn")
+    assert_msg(pool.types_compatible(fn_mut, fn_shared), "shared fn may coerce to mut fn")
+    assert_msg(!pool.types_compatible(fn_mut, fn_once), "once fn must not coerce to mut fn")
+}
+
+@test("r23-pr03-4: calling exclusive move closure through immutable binding emits E0203")
+fn test_immutable_binding_exclusive_move_closure_e0203() {
+    let src = "package demo.r23_immut_call\n" +
+        "fn bad_immut_call() -> i64 {\n" +
+        "    let mut n: i64 = 0\n" +
+        "    let f = move || -> i64 { n = n + 1; return n }\n" +
+        "    return f()\n" +
+        "}\n"
+
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_source_to_hir(src, "r23_immut_call.kova", 6, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+
+    assert_msg(hir.diags.has_code("E0203"),
+        "expected E0203 when invoking exclusive move closure via immutable binding")
+    assert_exclusive_move_closure_invariants(hir, 0, "immut_binding_exclusive")
+}

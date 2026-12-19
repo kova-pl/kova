@@ -1,0 +1,311 @@
+//! Exhaustive model, wrap-around, Drop, and delegation tests for Deque.remove shorter-side shifting.
+package collections.deque_remove_shorter_side
+
+import std.collections.{Deque, Vec}
+import std.collections.ring_buf.{RingBuf}
+import std.mem.{UnsafeCell}
+
+@unique
+struct Tracked {
+    drops: UnsafeCell[i64],
+    id: i64,
+}
+
+impl Drop for Tracked {
+    fn drop(move self) -> void {
+        self.drops.set(self.drops.get() + 1)
+    }
+}
+
+fn build_deque_at_head(cap: i64, head: i64, len: i64) -> Deque[i64] {
+    let mut deque = Deque[i64].with_capacity(cap)
+    if len == 0 {
+        return move deque
+    }
+    if head == 0 {
+        for k in 0..len {
+            deque.push_back(100 + k)
+        }
+        return move deque
+    }
+    deque.push_back(-1)
+    for _ in 0..(head - 1) {
+        deque.push_back(-1)
+        let _ = deque.pop_front()
+    }
+    deque.push_back(100)
+    let _ = deque.pop_front()
+    for k in 1..len {
+        deque.push_back(100 + k)
+    }
+    return move deque
+}
+
+fn test_zero_capacity() -> void {
+    let mut empty_new = Deque[i64].new()
+    assert_eq(empty_new.capacity(), 0)
+    assert_eq(empty_new.len(), 0)
+    assert(empty_new.remove(-1).is_none())
+    assert(empty_new.remove(0).is_none())
+    assert(empty_new.remove(1).is_none())
+    assert(empty_new.take(0).is_none())
+    let r0 = empty_new.as_slices()
+    assert_eq(r0.first_start, 0)
+    assert_eq(r0.first_len, 0)
+    assert_eq(r0.second_len, 0)
+    empty_new.drop()
+
+    let mut empty_cap0 = Deque[i64].with_capacity(0)
+    assert_eq(empty_cap0.capacity(), 0)
+    assert(empty_cap0.remove(0).is_none())
+    assert(empty_cap0.take(0).is_none())
+    assert_eq(empty_cap0.capacity(), 0)
+    empty_cap0.drop()
+}
+
+fn check_remove_case(cap: i64, head: i64, len: i64, index: i64, use_take: bool) -> void {
+    let mut deque = build_deque_at_head(cap, head, len)
+    assert_eq(deque.capacity(), cap)
+    assert_eq(deque.len(), len)
+    assert_eq(deque.as_slices().first_start, head)
+
+    assert(deque.remove(-1).is_none())
+    assert(deque.remove(len).is_none())
+    assert_eq(deque.len(), len)
+    assert_eq(deque.capacity(), cap)
+    assert_eq(deque.as_slices().first_start, head)
+
+    let removed = if use_take { deque.take(index) } else { deque.remove(index) }
+    assert_eq(removed ?? -999, 100 + index)
+    assert_eq(deque.len(), len - 1)
+    assert_eq(deque.capacity(), cap)
+
+    let prefix = index
+    let suffix = len - index - 1
+    let ranges = deque.as_slices()
+    assert_eq(ranges.first_len + ranges.second_len, len - 1)
+
+    if len - 1 == 0 {
+        assert(deque.is_empty())
+        assert_eq(ranges.first_start, 0)
+        // Push one element to verify internal head was reset to 0 after emptying.
+        deque.push_back(777)
+        assert_eq(deque.as_slices().first_start, 0)
+        assert_eq(deque.pop_front() ?? -1, 777)
+    } else {
+        let expected_head = if prefix < suffix {
+            if head + 1 == cap { 0 } else { head + 1 }
+        } else {
+            head
+        }
+        assert_eq(ranges.first_start, expected_head)
+        for k in 0..(len - 1) {
+            let expected = if k < index { 100 + k } else { 100 + k + 1 }
+            let slot = deque.get(k) ?? { assert(false); return }
+            assert_eq(slot[0], expected)
+            assert_eq(deque.iter_get(k), expected)
+        }
+    }
+    deque.drop()
+}
+
+fn test_exhaustive_capacities() -> void {
+    let caps: [6]i64 = [1, 2, 3, 5, 8, 17]
+    for ci in 0..6 {
+        let cap = caps[ci]
+
+        // Empty deque at each capacity.
+        let mut empty = Deque[i64].with_capacity(cap)
+        assert_eq(empty.capacity(), cap)
+        assert(empty.remove(0).is_none())
+        assert(empty.remove(-1).is_none())
+        assert_eq(empty.capacity(), cap)
+        empty.drop()
+
+        // Exhaustively test every (len, head, index) permutation.
+        for len in 1..(cap + 1) {
+            for head in 0..cap {
+                for index in 0..len {
+                    let use_take = ((head + index) & 1) == 1
+                    check_remove_case(cap, head, len, index, use_take)
+                }
+            }
+        }
+    }
+}
+
+fn test_wrap_boundary_sequence() -> void {
+    // cap = 8, head = 6, len = 6 -> physical slots [6, 7, 0, 1, 2, 3]
+    let mut deque = build_deque_at_head(8, 6, 6)
+    assert_eq(deque.as_slices().first_start, 6)
+    assert_eq(deque.as_slices().first_len, 2)
+    assert_eq(deque.as_slices().second_len, 4)
+
+    // Remove index 2 (physical 0, across wrap boundary): prefix = 2 < suffix = 3 -> shift prefix, head 6 -> 7.
+    assert_eq(deque.remove(2) ?? -1, 102)
+    assert_eq(deque.as_slices().first_start, 7)
+    assert_eq(deque.len(), 5)
+    assert_eq(deque.capacity(), 8)
+
+    // Remove index 1 (physical 0, across wrap boundary): prefix = 1 < suffix = 3 -> shift prefix, head 7 -> 0.
+    assert_eq(deque.remove(1) ?? -1, 101)
+    assert_eq(deque.as_slices().first_start, 0)
+    assert_eq(deque.len(), 4)
+
+    // Remove front (index 0): prefix = 0 < suffix = 3 -> head 0 -> 1.
+    assert_eq(deque.remove(0) ?? -1, 100)
+    assert_eq(deque.as_slices().first_start, 1)
+    assert_eq(deque.len(), 3)
+
+    // Remove back (index 2): prefix = 2 >= suffix = 0 -> head stays 1.
+    assert_eq(deque.remove(2) ?? -1, 105)
+    assert_eq(deque.as_slices().first_start, 1)
+    assert_eq(deque.len(), 2)
+
+    // Remove middle/front (index 0): prefix = 0 < suffix = 1 -> head 1 -> 2.
+    assert_eq(deque.remove(0) ?? -1, 103)
+    assert_eq(deque.as_slices().first_start, 2)
+    assert_eq(deque.len(), 1)
+
+    // Remove last remaining element -> head resets to 0.
+    assert_eq(deque.remove(0) ?? -1, 104)
+    assert(deque.is_empty())
+    assert_eq(deque.capacity(), 8)
+    deque.push_back(999)
+    assert_eq(deque.as_slices().first_start, 0)
+    assert_eq(deque.pop_front() ?? -1, 999)
+    deque.drop()
+}
+
+fn check_drop_case(cap: i64, head: i64, len: i64, index: i64) -> void {
+    let mut counters = Vec[UnsafeCell[i64]].with_capacity(len)
+    for _ in 0..len {
+        counters.push(UnsafeCell[i64].new(0))
+    }
+
+    let dummy_drops = UnsafeCell[i64].new(0)
+    let mut deque = Deque[Tracked].with_capacity(cap)
+    if head == 0 {
+        for k in 0..len {
+            deque.push_back(Tracked { drops: counters.index_get(k), id: 200 + k })
+        }
+    } else {
+        deque.push_back(Tracked { drops: dummy_drops, id: -1 })
+        for _ in 0..(head - 1) {
+            deque.push_back(Tracked { drops: dummy_drops, id: -1 })
+            if let Some(move d) = deque.pop_front() { d.drop() }
+        }
+        deque.push_back(Tracked { drops: counters.index_get(0), id: 200 })
+        if let Some(move d) = deque.pop_front() { d.drop() }
+        for k in 1..len {
+            deque.push_back(Tracked { drops: counters.index_get(k), id: 200 + k })
+        }
+    }
+    assert_eq(dummy_drops.get(), head)
+    assert_eq(deque.as_slices().first_start, head)
+
+    if let Some(move removed) = deque.remove(index) {
+        assert_eq(removed.id, 200 + index)
+        // Neither removed nor remaining elements have been dropped yet.
+        for k in 0..len {
+            assert_eq(counters.index_get(k).get(), 0)
+        }
+        removed.drop()
+    } else {
+        assert(false)
+    }
+
+    // Only the removed element has been dropped, and exactly once.
+    for k in 0..len {
+        let expected_drops = if k == index { 1 } else { 0 }
+        assert_eq(counters.index_get(k).get(), expected_drops)
+    }
+
+    assert_eq(deque.len(), len - 1)
+    assert_eq(deque.capacity(), cap)
+    for k in 0..(len - 1) {
+        let expected_id = if k < index { 200 + k } else { 200 + k + 1 }
+        let slot = deque.get(k) ?? { assert(false); return }
+        assert_eq(slot[0].id, expected_id)
+    }
+
+    deque.drop()
+    // After dropping the deque, every element has been dropped exactly once.
+    for k in 0..len {
+        assert_eq(counters.index_get(k).get(), 1)
+    }
+    counters.drop()
+}
+
+fn test_drop_elements() -> void {
+    // Cover prefix shift, suffix shift, wrap-around heads, front, back, middle, and emptying.
+    check_drop_case(1, 0, 1, 0)
+    check_drop_case(3, 2, 3, 0)
+    check_drop_case(3, 2, 3, 1)
+    check_drop_case(3, 2, 3, 2)
+    check_drop_case(5, 4, 5, 0)
+    check_drop_case(5, 4, 5, 1)
+    check_drop_case(5, 4, 5, 2)
+    check_drop_case(5, 3, 5, 1)
+    check_drop_case(5, 3, 5, 4)
+    check_drop_case(8, 6, 6, 2)
+    check_drop_case(8, 7, 6, 1)
+    check_drop_case(8, 7, 6, 3)
+    check_drop_case(8, 5, 1, 0)
+}
+
+fn test_ring_buf_delegation() -> void {
+    let mut ring = RingBuf[i64].with_capacity(5)
+    // Advance head to 4 via push/pop without emptying.
+    ring.push_back(1)
+    ring.push_back(2)
+    assert_eq(ring.pop_front() ?? -1, 1)
+    ring.push_back(3)
+    assert_eq(ring.pop_front() ?? -1, 2)
+    ring.push_back(4)
+    assert_eq(ring.pop_front() ?? -1, 3)
+    ring.push_back(10)
+    assert_eq(ring.pop_front() ?? -1, 4)
+    ring.push_back(20)
+    ring.push_back(30)
+    ring.push_back(40)
+    ring.push_back(50)
+    assert_eq(ring.as_slices().first_start, 4)
+    assert_eq(ring.len(), 5)
+    assert_eq(ring.capacity(), 5)
+
+    // prefix = 1 < suffix = 3 -> shifts prefix across wrap boundary, head 4 -> 0.
+    assert_eq(ring.remove(1) ?? -1, 20)
+    assert_eq(ring.as_slices().first_start, 0)
+    assert_eq(ring.len(), 4)
+    assert_eq(ring.remaining(), 1)
+
+    // take delegates to remove: prefix = 0 < suffix = 3 -> head 0 -> 1.
+    assert_eq(ring.take(0) ?? -1, 10)
+    assert_eq(ring.as_slices().first_start, 1)
+    assert_eq(ring.len(), 3)
+
+    // suffix shift: prefix = 1 >= suffix = 1 -> head stays 1.
+    assert_eq(ring.remove(1) ?? -1, 40)
+    assert_eq(ring.as_slices().first_start, 1)
+    assert_eq(ring.len(), 2)
+    assert_eq((ring.get(0) ?? { assert(false); return })[0], 30)
+    assert_eq((ring.get(1) ?? { assert(false); return })[0], 50)
+
+    assert_eq(ring.take(1) ?? -1, 50)
+    assert_eq(ring.remove(0) ?? -1, 30)
+    assert(ring.is_empty())
+    assert_eq(ring.capacity(), 5)
+    ring.push_back(77)
+    assert_eq(ring.as_slices().first_start, 0)
+    assert_eq(ring.pop_front() ?? -1, 77)
+    ring.drop()
+}
+
+fn main() -> void {
+    test_zero_capacity()
+    test_exhaustive_capacities()
+    test_wrap_boundary_sequence()
+    test_drop_elements()
+    test_ring_buf_delegation()
+}

@@ -143,7 +143,7 @@ fn main() {
 ''')
         result = self.invoke("check", "--format=json", source)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("E0907", [d["code"] for d in json.loads(result.stdout)["diagnostics"]])
+        self.assertIn("E0907", [d["code"] for d in json.loads(result.stdout)["targets"][0]["diagnostics"]])
 
     def test_nested_blocks_and_explicit_manager_switches_at_runtime(self):
         source = self.source('''package snapshot_order

@@ -1,0 +1,413 @@
+//! Regression test suite for R9-07a..R9-07h (monomorphization metadata,
+//! generic enums, and cross-package mono_site index reuse).
+package kova_r9_mono_tests
+
+import stage1.kova_syntax_arena.{AstArena, SyntaxTokenStream, lex_syntax_source}
+import stage1.kova_syntax_decl.{parse_syntax_tokens}
+import stage1.kova_hir_pool.{
+    HirTargetLayout, PkgExports,
+    HIR_NONE, HIR_TID_I64, HIR_TY_ENUM, HIR_TY_OPT, HIR_TY_RES,
+    hir_i64,
+}
+import stage1.kova_hir_model.{
+    TypedHir, HIR_EXPR_ENUM_CTOR, hir_subst_type_list,
+}
+import stage1.kova_hir_mono.{hir_type_has_param}
+import stage1.kova_hir_mono_xpkg.{CrossImportSession}
+import stage1.kova_hir_borrow.{
+    lower_source_to_hir, lower_ast_with_tokens_to_hir_with_templates,
+}
+import stage1.storage.vec.{DomainVec}
+import std.text.{contains, str_eq}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn assert_no_hir_errors(hir: TypedHir, label: String) {
+    if hir.error_count() > 0 {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            unsafe { keel_eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg) }
+            i += 1
+        }
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+    }
+}
+
+fn lower_source_with_upstream(src: String, file: String, file_id: u16,
+                              exports: PkgExports, upstream: DomainVec[TypedHir]) -> TypedHir {
+    let stream = lex_syntax_source(src, file, file_id)
+    let arena = parse_syntax_tokens(stream, 0, file_id)
+    let asts = DomainVec[AstArena].with_capacity(1)
+    let streams = DomainVec[SyntaxTokenStream].with_capacity(1)
+    asts.push(arena)
+    streams.push(stream)
+    let hir = lower_ast_with_tokens_to_hir_with_templates(
+        asts, streams, exports, upstream, HirTargetLayout.host_default()
+    )
+    asts.destroy()
+    streams.destroy()
+    arena.destroy()
+    stream.destroy()
+    return hir
+}
+
+// ── 1. Cross-Package Generic Enum Constructors (Zero, Single, Multi, Option/Result) ──
+
+@test("R9-07a: cross-package generic enum ctor preserves arity and payload encoding")
+fn test_r9_xpkg_generic_enum_ctor_encoding() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let up_src = "package demo.r9_enum_up\n" +
+        "pub enum Choice[T] {\n" +
+        "    Empty,\n" +
+        "    One(T),\n" +
+        "    Pair(T, i64),\n" +
+        "}\n" +
+        "pub fn make_empty[T]() -> Choice[T] { return Choice.Empty }\n" +
+        "pub fn make_one[T](x: T) -> Choice[T] { return Choice.One(x) }\n" +
+        "pub fn make_pair[T](x: T) -> Choice[T] { return Choice.Pair(x, 7) }\n" +
+        "pub fn make_opt[T](x: T) -> Option[T] {\n" +
+        "    let _none: Option[T] = None\n" +
+        "    return Some(x)\n" +
+        "}\n" +
+        "pub fn make_res[T](x: T, fail: bool) -> Result[T, i64] {\n" +
+        "    if fail { return Err(9) }\n" +
+        "    return Ok(x)\n" +
+        "}\n"
+    let up_hir = lower_source_to_hir(up_src, "r9_enum_up.kova", 101, empty_exp, HirTargetLayout.host_default())
+    defer up_hir.destroy()
+    assert_no_hir_errors(up_hir, "r9_enum_up")
+
+    let upstream = DomainVec[TypedHir].with_capacity(1)
+    defer upstream.destroy()
+    upstream.push(up_hir)
+
+    let main_src = "package demo.r9_enum_main\n" +
+        "import demo.r9_enum_up.{Choice, make_empty, make_one, make_pair, make_opt, make_res}\n" +
+        "fn main() -> i64 {\n" +
+        "    let _a = make_empty[i64]()\n" +
+        "    let _b = make_one[i64](11)\n" +
+        "    let _c = make_pair[i64](22)\n" +
+        "    let _d = make_opt[i64](33)\n" +
+        "    let _e = make_res[i64](44, false)\n" +
+        "    return 0\n" +
+        "}\n"
+    let main_hir = lower_source_with_upstream(main_src, "r9_enum_main.kova", 102, up_hir.exports, upstream)
+    defer main_hir.destroy()
+    assert_no_hir_errors(main_hir, "r9_enum_main")
+
+    let mut saw_empty = false
+    let mut saw_one = false
+    let mut saw_pair = false
+    let mut saw_some = false
+    let mut saw_none = false
+    let mut saw_ok = false
+    let mut saw_err = false
+    let mut ei: i64 = 0
+    while ei < main_hir.exprs.len() {
+        let e = main_hir.exprs.index_get(ei)
+        if e.kind == HIR_EXPR_ENUM_CTOR {
+            let vname = main_hir.pool.sym_text(e.data0)
+            let ek = main_hir.pool.type_row(e.type_id).kind
+            if str_eq(vname, "Empty") && ek == HIR_TY_ENUM {
+                assert_eq(hir_i64(e.data2), 0)
+                saw_empty = true
+            } else if str_eq(vname, "One") && ek == HIR_TY_ENUM {
+                assert_eq(hir_i64(e.data2), 1)
+                assert_msg(e.data1 != HIR_NONE && hir_i64(e.data1) < main_hir.exprs.len(),
+                    "single-payload enum ctor must keep valid payload ExprId")
+                saw_one = true
+            } else if str_eq(vname, "Pair") && ek == HIR_TY_ENUM {
+                assert_eq(hir_i64(e.data2), 2)
+                let p0 = main_hir.extra_u32.index_get(hir_i64(e.data1))
+                let p1 = main_hir.extra_u32.index_get(hir_i64(e.data1) + 1)
+                assert_msg(p0 != HIR_NONE && hir_i64(p0) < main_hir.exprs.len(), "pair payload[0] must be valid ExprId")
+                assert_msg(p1 != HIR_NONE && hir_i64(p1) < main_hir.exprs.len(), "pair payload[1] must be valid ExprId")
+                saw_pair = true
+            } else if str_eq(vname, "Some") && ek == HIR_TY_OPT {
+                assert_msg(hir_i64(e.data2) <= 1, "Some arity must not be remapped as DefId")
+                assert_msg(e.data1 != HIR_NONE && hir_i64(e.data1) < main_hir.exprs.len(), "Some payload must be valid ExprId")
+                saw_some = true
+            } else if str_eq(vname, "None") && ek == HIR_TY_OPT {
+                assert_eq(hir_i64(e.data2), 0)
+                saw_none = true
+            } else if str_eq(vname, "Ok") && ek == HIR_TY_RES {
+                assert_msg(hir_i64(e.data2) <= 1, "Ok arity must not be remapped as DefId")
+                assert_msg(e.data1 != HIR_NONE && hir_i64(e.data1) < main_hir.exprs.len(), "Ok payload must be valid ExprId")
+                saw_ok = true
+            } else if str_eq(vname, "Err") && ek == HIR_TY_RES {
+                assert_msg(hir_i64(e.data2) <= 1, "Err arity must not be remapped as DefId")
+                assert_msg(e.data1 != HIR_NONE && hir_i64(e.data1) < main_hir.exprs.len(), "Err payload must be valid ExprId")
+                saw_err = true
+            }
+        }
+        ei += 1
+    }
+    assert_msg(saw_empty, "expected imported Choice.Empty ctor")
+    assert_msg(saw_one, "expected imported Choice.One ctor")
+    assert_msg(saw_pair, "expected imported Choice.Pair ctor")
+    assert_msg(saw_some, "expected imported Some ctor")
+    assert_msg(saw_none, "expected imported None ctor")
+    assert_msg(saw_ok, "expected imported Ok ctor")
+    assert_msg(saw_err, "expected imported Err ctor")
+}
+
+// ── 2. Nested Generic Enum[T], Type Substitution & Trait Receiver Extraction ──
+
+@test("R9-07e..g: nested Enum[T] has_param, subst_type_list, and trait receiver dispatch")
+fn test_r9_nested_generic_enum_and_trait_dispatch() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo.r9_nested_enum\n" +
+        "enum Inner[T] { Leaf(T) }\n" +
+        "enum Outer[T] { Wrap(Inner[T]) }\n" +
+        "trait Measure {\n" +
+        "    fn score(self) -> i64\n" +
+        "}\n" +
+        "impl[T] Measure for Inner[T] {\n" +
+        "    fn score(self) -> i64 { return 7 }\n" +
+        "}\n" +
+        "fn eval_score[M: Measure](m: M) -> i64 {\n" +
+        "    return m.score()\n" +
+        "}\n" +
+        "fn wrap_nested[T](x: T) -> Outer[T] {\n" +
+        "    return Outer.Wrap(Inner.Leaf(x))\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    let _w = wrap_nested[i64](10)\n" +
+        "    let leaf: Inner[i64] = Inner.Leaf(5)\n" +
+        "    return eval_score[Inner[i64]](leaf)\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "r9_nested_enum.kova", 103, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "r9_nested_enum")
+
+    // Unit-check hir_type_has_param and hir_subst_type_list on nested Enum[T]
+    let inner_did = hir.find_type_by_name("Inner")
+    let outer_did = hir.find_type_by_name("Outer")
+    assert_msg(inner_did != HIR_NONE && outer_did != HIR_NONE, "expected Inner and Outer enum defs")
+    let inner_base = hir.types.index_get(hir_i64(inner_did)).type_id
+    let outer_base = hir.types.index_get(hir_i64(outer_did)).type_id
+    let t_param = hir.pool.intern_type_param("T", 0)
+
+    let inner_t_args = DomainVec[u32].with_capacity(1)
+    inner_t_args.push(t_param)
+    let inner_t = hir.pool.intern_generic_inst(inner_base, inner_t_args)
+    inner_t_args.destroy()
+
+    let outer_inner_t_args = DomainVec[u32].with_capacity(1)
+    outer_inner_t_args.push(inner_t)
+    let outer_inner_t = hir.pool.intern_generic_inst(outer_base, outer_inner_t_args)
+    outer_inner_t_args.destroy()
+
+    assert_msg(hir_type_has_param(hir, inner_t), "Inner[T] must report hir_type_has_param == true")
+    assert_msg(hir_type_has_param(hir, outer_inner_t), "Outer[Inner[T]] must report hir_type_has_param == true")
+
+    let sub_args = DomainVec[u32].with_capacity(1)
+    sub_args.push(HIR_TID_I64)
+    let concrete_nested = hir_subst_type_list(hir, outer_inner_t, sub_args)
+    sub_args.destroy()
+    assert_msg(!hir_type_has_param(hir, concrete_nested), "substituted Outer[Inner[i64]] must be concrete")
+    let crow = hir.pool.type_row(concrete_nested)
+    assert_msg(crow.kind == HIR_TY_ENUM, "substituted Outer[Inner[i64]] must remain HIR_TY_ENUM")
+
+    // Verify Inner[i64].score was specialized via trait receiver enum type-arg extraction
+    let mut found_score_spec = false
+    let mut fi: i64 = 0
+    while fi < hir.funcs.len() {
+        let f = hir.funcs.index_get(fi)
+        let fname = hir.pool.sym_text(f.name_sym)
+        if !f.is_generic && contains(fname, "score$m$") {
+            found_score_spec = true
+            break
+        }
+        fi += 1
+    }
+    assert_msg(found_score_spec, "expected monomorphized Inner[i64].score specialization")
+}
+
+// ── 3. Specialized Body E0946 (loan_owner_local Remapping) ────────────────────
+
+@test("R9-07b: specialized body remaps loan_owner_local and reports E0946")
+fn test_r9_mono_specialized_e0946() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo.r9_e0946\n" +
+        "struct Key { id: i64 }\n" +
+        "struct Vault { key: Key }\n" +
+        "fn bad_borrow[T](_tag: T) -> i64 {\n" +
+        "    let mut v = Vault { key: Key { id: 1 } }\n" +
+        "    let k_proj = field(Vault.key)\n" +
+        "    let borrowed = k_proj.borrow(v)\n" +
+        "    v = Vault { key: Key { id: 2 } }\n" +
+        "    let _use = borrowed\n" +
+        "    return 0\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    return bad_borrow[i64](0)\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "r9_e0946.kova", 104, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_msg(hir.diags.has_code("E0946"), "expected E0946 inside monomorphized bad_borrow[i64]")
+
+    // Verify the specialized body's `borrowed` local points to a local inside the SAME specialized body
+    let mut checked_spec = false
+    let mut fi: i64 = 0
+    while fi < hir.funcs.len() {
+        let f = hir.funcs.index_get(fi)
+        if !f.is_generic && f.body_id != HIR_NONE && contains(hir.pool.sym_text(f.name_sym), "bad_borrow$m$") {
+            let body = hir.bodies.index_get(hir_i64(f.body_id))
+            let b_lo = hir_i64(body.local_start)
+            let b_hi = b_lo + hir_i64(body.local_len)
+            let mut li = b_lo
+            while li < b_hi {
+                let loc = hir.locals.index_get(li)
+                if str_eq(hir.pool.sym_text(loc.name_sym), "borrowed") {
+                    assert_msg(loc.loan_owner_local != HIR_NONE, "borrowed.loan_owner_local must be populated")
+                    let owner_idx = hir_i64(loc.loan_owner_local)
+                    assert_msg(owner_idx >= b_lo && owner_idx < b_hi,
+                        "borrowed.loan_owner_local must point to a local in the specialized body")
+                    checked_spec = true
+                }
+                li += 1
+            }
+        }
+        fi += 1
+    }
+    assert_msg(checked_spec, "expected specialized bad_borrow$m$ body with remapped loan_owner_local")
+}
+
+// ── 4. Local Closure E0944 (closure_id Backfill in Specialized Body) ──────────
+
+@test("R9-07c: specialized body remaps local closure_id and reports E0944")
+fn test_r9_mono_local_closure_e0944() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo.r9_e0944\n" +
+        "struct Key { id: i64 }\n" +
+        "struct Vault { key: Key }\n" +
+        "fn bad_local_cb[T](_tag: T) -> i64 {\n" +
+        "    let mut v = Vault { key: Key { id: 1 } }\n" +
+        "    let k_proj = field(Vault.key)\n" +
+        "    let cb = |k: Key| -> i64 { v = Vault { key: Key { id: 3 } }; return k.id }\n" +
+        "    return k_proj.read(v, cb)\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    return bad_local_cb[i64](0)\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "r9_e0944.kova", 105, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_msg(hir.diags.has_code("E0944"), "expected E0944 for local closure variable inside specialized body")
+
+    // Verify `cb` in the specialized body points to a closure owned by the specialized function
+    let mut checked_cb = false
+    let mut fi: i64 = 0
+    while fi < hir.funcs.len() {
+        let f = hir.funcs.index_get(fi)
+        if !f.is_generic && f.body_id != HIR_NONE && contains(hir.pool.sym_text(f.name_sym), "bad_local_cb$m$") {
+            let body = hir.bodies.index_get(hir_i64(f.body_id))
+            let b_lo = hir_i64(body.local_start)
+            let b_hi = b_lo + hir_i64(body.local_len)
+            let mut li = b_lo
+            while li < b_hi {
+                let loc = hir.locals.index_get(li)
+                if str_eq(hir.pool.sym_text(loc.name_sym), "cb") {
+                    assert_msg(loc.closure_id != HIR_NONE, "cb.closure_id must be backfilled after closure cloning")
+                    let ci = hir.closures.index_get(hir_i64(loc.closure_id))
+                    assert_eq(hir_i64(ci.owner_fn_id), hir_i64(f.def_id))
+                    checked_cb = true
+                }
+                li += 1
+            }
+        }
+        fi += 1
+    }
+    assert_msg(checked_cb, "expected specialized bad_local_cb$m$ body with remapped local closure_id")
+}
+
+// ── 5. Generic @unique Enum Drop Specialization Seeding ───────────────────────
+
+@test("R9-07h: generic @unique enum seeds Drop.drop specialization exactly once")
+fn test_r9_unique_enum_drop_seeding() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo.r9_unique_enum_drop\n" +
+        "@unique\n" +
+        "enum OwnedSlot[T] {\n" +
+        "    Empty,\n" +
+        "    Full(T),\n" +
+        "}\n" +
+        "impl[T] Drop for OwnedSlot[T] {\n" +
+        "    fn drop(move self) {}\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    let _s1: OwnedSlot[i64] = OwnedSlot.Full(1)\n" +
+        "    let _s2: OwnedSlot[i64] = OwnedSlot.Empty\n" +
+        "    return 0\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "r9_unique_enum_drop.kova", 106, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "r9_unique_enum_drop")
+
+    let mut drop_spec_count: i64 = 0
+    let mut fi: i64 = 0
+    while fi < hir.funcs.len() {
+        let f = hir.funcs.index_get(fi)
+        let fname = hir.pool.sym_text(f.name_sym)
+        if !f.is_generic && contains(fname, "drop$m$") && contains(fname, "OwnedSlot") {
+            drop_spec_count += 1
+        }
+        fi += 1
+    }
+    assert_eq(drop_spec_count, 1)
+}
+
+// ── 6. Cross-Package src_site_by_expr Index Build Count Assertion ─────────────
+
+@test("R9-07d: cross-package src_site_by_expr index is built once per upstream HIR")
+fn test_r9_xpkg_site_index_build_count() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let up_src = "package demo.r9_idx_up\n" +
+        "fn leaf_id[T](x: T) -> T { return x }\n" +
+        "pub fn entry_a[T](x: T) -> T { return leaf_id[T](x) }\n" +
+        "pub fn entry_b[T](x: T) -> T { return leaf_id[T](x) }\n" +
+        "pub fn entry_c[T](x: T) -> T { return leaf_id[T](x) }\n"
+    let up_hir = lower_source_to_hir(up_src, "r9_idx_up.kova", 107, empty_exp, HirTargetLayout.host_default())
+    defer up_hir.destroy()
+    assert_no_hir_errors(up_hir, "r9_idx_up")
+
+    // Unit-check CrossImportSession builds index once per upstream HIR across repeated queries
+    let sess = CrossImportSession.new(1)
+    defer sess.destroy()
+    let _m1 = sess.get_or_build_src_site_index(0, up_hir)
+    let _m2 = sess.get_or_build_src_site_index(0, up_hir)
+    let _m3 = sess.get_or_build_src_site_index(0, up_hir)
+    assert_eq(sess.site_index_build_count(), 1)
+
+    // End-to-end: importing 3 distinct generic functions from 1 upstream HIR builds index only ONCE
+    let upstream = DomainVec[TypedHir].with_capacity(1)
+    defer upstream.destroy()
+    upstream.push(up_hir)
+
+    let main_src = "package demo.r9_idx_main\n" +
+        "import demo.r9_idx_up.{entry_a, entry_b, entry_c}\n" +
+        "fn main() -> i64 {\n" +
+        "    let a = entry_a[i64](1)\n" +
+        "    let b = entry_b[i64](2)\n" +
+        "    let c = entry_c[i64](3)\n" +
+        "    return a + b + c\n" +
+        "}\n"
+    let main_hir = lower_source_with_upstream(main_src, "r9_idx_main.kova", 108, up_hir.exports, upstream)
+    defer main_hir.destroy()
+    assert_no_hir_errors(main_hir, "r9_idx_main")
+    assert_eq(hir_i64(main_hir.xpkg_site_index_builds), 1)
+}

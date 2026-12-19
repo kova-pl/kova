@@ -11,7 +11,6 @@ import sys
 from tempfile import TemporaryDirectory
 
 from migrated_l3.compiler_sidecar import stage_distribution_compiler, stage_shared_bridge
-from stage_stage1_test_harness import stage_fixture, stage_whitebox
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,25 +39,20 @@ def backend_libraries(response):
 
 def compiler_fixture(compiler, build, work, name):
     stage1 = work / "compiler"
+    shutil.copytree(ROOT / "compiler", stage1)
+    for tree in ("std", "runtime", "x", "core"):
+        shutil.copytree(ROOT / tree, work / tree)
+    compiler = stage_distribution_compiler(compiler, work)
     source = FIXTURES / name
-    if name == "obs_agent_stream_test.kova":
-        # This fixture exercises the current slice-based observability API.
-        shutil.copytree(ROOT / "compiler", stage1)
-        for tree in ("std", "runtime", "x", "core"):
-            shutil.copytree(ROOT / tree, work / tree)
-        compiler = stage_distribution_compiler(compiler, work)
-        entry = stage1 / name
-        shutil.copyfile(source, entry)
-        paths = dict(KEEL_INSTALLED_ROOT=str(work), KEEL_STD_DIR=str(work / "std"),
-                     KOVA_STD_DIR=str(work / "std"))
-    else:
-        compiler, paths = stage_whitebox(compiler, work)
-        entry = stage_fixture(work, source)
+    entry = stage1 / name
+    shutil.copyfile(source, entry)
     response = build / "keel_backend_libs.rsp"
     if not response.is_file():
         response = build.parent / response.name
     response = Path(os.environ.get("KEEL_BACKEND_RSP", response)).resolve()
-    env = {**os.environ, **paths, "KEEL_BACKEND_RSP": str(response)}
+    env = {**os.environ, "KEEL_BACKEND_RSP": str(response),
+           "KEEL_INSTALLED_ROOT": str(work), "KEEL_STD_DIR": str(work / "std"),
+           "KOVA_STD_DIR": str(work / "std")}
     expectation = source.with_suffix(".stdout")
     if expectation.is_file():
         actual = invoke(compiler, ["run", entry], stage1, env=env).replace("\r\n", "\n")
@@ -96,7 +90,7 @@ def word_width(compiler, work):
 
 
 def stdin_cli(compiler, work):
-    (work / "dep.kova").write_text("package dep\npub fn value() -> i64 { return 42 }\n", encoding="utf-8")
+    (work / "dep.kova").write_text("package dep\npub fn value() -> i64 { return 42 }\n")
     source = b"import dep.{value}\nfn main() -> i64 { let v: String = value(); return 0 }\n"
     for alias in ("-", "<stdin>", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"):
         output = invoke(compiler, ["check", alias, "--emit-sema-json"], work, source=source, status=1)
@@ -202,8 +196,8 @@ def relative_import_order(compiler, work):
         sibling.unlink()
 
 
-def compile_fail_blocks(compiler, work, fixture, cwd, *, support=(), require_main_diagnostic=False):
-    for block in fixture.read_text(encoding="utf-8").split("// BEGIN compile-fail ")[1:]:
+def compile_fail_blocks(compiler, work, fixture, cwd, *, support=()):
+    for block in fixture.read_text().split("// BEGIN compile-fail ")[1:]:
         header, _, tail = block.partition("\n")
         name, *expected = header.split()
         directory = work / name
@@ -218,14 +212,12 @@ def compile_fail_blocks(compiler, work, fixture, cwd, *, support=(), require_mai
             elif line.startswith("//| "):
                 fragments.setdefault(source, []).append(line.removeprefix("//| "))
         for path, lines in fragments.items():
-            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            path.write_text("\n".join(lines) + "\n")
         output = invoke(compiler, ["check", directory / "main.kova", "--format=json"], cwd, status=1)
         report = json.loads(output)
         diagnostics = report.get("diagnostics", [])
         for target in report.get("targets", []):
             diagnostics.extend(target["diagnostics"])
-        if require_main_diagnostic:
-            diagnostics = [item for item in diagnostics if Path(item.get("file", "")).name == "main.kova"]
         codes = {item["code"] for item in diagnostics}
         assert set(expected) <= codes, (name, expected, output)
 
@@ -259,8 +251,7 @@ def main():
     compiler = Path(sys.argv[1]).resolve()
     build = compiler.parent
     case = sys.argv[2]
-    # Windows can briefly keep the staged LLVM bridge DLL mapped after exit.
-    with TemporaryDirectory(prefix="v044-", dir=build, ignore_cleanup_errors=os.name == "nt") as directory:
+    with TemporaryDirectory(prefix="v044-", dir=build) as directory:
         work = Path(directory)
         if case == "word-width":
             word_width(compiler, work)
@@ -276,8 +267,7 @@ def main():
         elif case == "sql-compile-fail":
             demo = ROOT / "examples/sql_demo"
             support = [demo / f"{name}.kova" for name in ("engine", "file", "parser", "sql", "storage", "wal")]
-            compile_fail_blocks(compiler, work, demo / "std_sql_comprehensive.kova", ROOT,
-                                support=support, require_main_diagnostic=True)
+            compile_fail_blocks(compiler, work, demo / "std_sql_comprehensive.kova", ROOT, support=support)
         elif case == "fs-streaming-compile-fail":
             fixture = ROOT / "tests/conformance/fs_streaming_file_p0.kova"
             compile_fail_blocks(compiler, work, fixture, ROOT)

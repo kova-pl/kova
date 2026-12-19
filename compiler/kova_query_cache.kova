@@ -1,0 +1,782 @@
+//! Per-Package Cold-Start Persistence Cache (`.bpir` + `.exports` sidecar files
+//! keyed by per-package content digest — ZERO whole-program `splice`!).
+//! Cleanly flushes `QueryDb` per-package artifacts to disk and hydrates a cold
+//! `QueryDb` on daemon startup with 0 re-parses for unchanged packages.
+package kova_stage1
+
+import build_cas.{BuildCacheFs}
+import runtime_abi
+import kova_hir_pool
+import kova_query_model
+import kova_query_graph
+import stage1.pir.cbpir_format.{cbpir_validate_blob}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.bytes.{DomainBytes}
+import std.fmt.{fmt_i64, fmt_u64}
+
+pub const KQEX_MAGIC: u32 = 0x5845514b // "KQEX" little-endian
+// KQEX v2 carries KGTM templates. Keep the Zero-KIR cache epoch in the
+// reserved header word to reject historical v2 sidecars and v10 artifacts.
+pub const KQEX_VERSION: u16 = 2
+const KQEX_EPOCH: u16 = 17
+pub const KQ_CACHE_MAX_FILE_BYTES: u64 = 134217728 // 128 MiB per package artifact
+
+// ── Binary Writer / Reader Primitives ─────────────────────────────────────────
+
+fn kqc_put_u8(out: DomainBytes, v: u8) -> Result[void, String] {
+    out.push_byte(v) catch { return Err("cache: oom u8") }
+    return Ok(void)
+}
+
+fn kqc_put_u16(out: DomainBytes, v: u16) -> Result[void, String] {
+    let u = builtin.to[u64](v)
+    kqc_put_u8(out, builtin.truncate[u8](u))?
+    kqc_put_u8(out, builtin.truncate[u8](u >> 8))?
+    return Ok(void)
+}
+
+fn kqc_put_u32(out: DomainBytes, v: u32) -> Result[void, String] {
+    let u = builtin.to[u64](v)
+    kqc_put_u8(out, builtin.truncate[u8](u))?
+    kqc_put_u8(out, builtin.truncate[u8](u >> 8))?
+    kqc_put_u8(out, builtin.truncate[u8](u >> 16))?
+    kqc_put_u8(out, builtin.truncate[u8](u >> 24))?
+    return Ok(void)
+}
+
+fn kqc_put_u64(out: DomainBytes, v: u64) -> Result[void, String] {
+    let mut i: i64 = 0
+    while i < 8 {
+        kqc_put_u8(out, builtin.truncate[u8](v >> builtin.bitcast[u64](i * 8)))?
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn kqc_put_str(out: DomainBytes, s: String) -> Result[void, String] {
+    let n = str_len(s)
+    kqc_put_u32(out, qdb_u32(n))?
+    if n > 0 {
+        out.append_str(s) catch { return Err("cache: oom str") }
+    }
+    return Ok(void)
+}
+
+struct KqcReader {
+    bytes: DomainBytes,
+    base: i64,
+    len: i64,
+    pos: i64,
+}
+
+fn kqc_read_u8(mut r: KqcReader) -> Result[(u8, KqcReader), String] {
+    if r.pos + 1 > r.len { return Err("cache: unexpected eof reading u8") }
+    let v = unsafe { ptr_load[u8](r.base, r.pos) }
+    r.pos += 1
+    return Ok((v, r))
+}
+
+fn kqc_read_u16(mut r: KqcReader) -> Result[(u16, KqcReader), String] {
+    if r.pos + 2 > r.len { return Err("cache: unexpected eof reading u16") }
+    let b0 = builtin.to[u16](unsafe { ptr_load[u8](r.base, r.pos) })
+    let b1 = builtin.to[u16](unsafe { ptr_load[u8](r.base, r.pos + 1) })
+    r.pos += 2
+    return Ok((b0 | (b1 << 8), r))
+}
+
+fn kqc_read_u32(mut r: KqcReader) -> Result[(u32, KqcReader), String] {
+    if r.pos + 4 > r.len { return Err("cache: unexpected eof reading u32") }
+    let b0 = builtin.to[u32](unsafe { ptr_load[u8](r.base, r.pos) })
+    let b1 = builtin.to[u32](unsafe { ptr_load[u8](r.base, r.pos + 1) })
+    let b2 = builtin.to[u32](unsafe { ptr_load[u8](r.base, r.pos + 2) })
+    let b3 = builtin.to[u32](unsafe { ptr_load[u8](r.base, r.pos + 3) })
+    r.pos += 4
+    return Ok((b0 | (b1 << 8) | (b2 << 16) | (b3 << 24), r))
+}
+
+fn kqc_read_u64(mut r: KqcReader) -> Result[(u64, KqcReader), String] {
+    if r.pos + 8 > r.len { return Err("cache: unexpected eof reading u64") }
+    let mut v: u64 = 0
+    let mut i: i64 = 0
+    while i < 8 {
+        let b = builtin.to[u64](unsafe { ptr_load[u8](r.base, r.pos + i) })
+        v = v | (b << builtin.bitcast[u64](i * 8))
+        i += 1
+    }
+    r.pos += 8
+    return Ok((v, r))
+}
+
+fn kqc_read_str(mut r: KqcReader) -> Result[(String, KqcReader), String] {
+    let (ulen, r1) = kqc_read_u32(r)?
+    r = r1
+    let n = qdb_i64(ulen)
+    if n < 0 || r.pos + n > r.len { return Err("cache: string out of bounds") }
+    if n == 0 { return Ok(("", r)) }
+    let sl = r.bytes.slice_owned(r.pos, r.pos + n) catch { return Err("cache: oom string slice") }
+    defer sl.drop()
+    let txt = sl.to_str() catch { return Err("cache: invalid utf8 string") }
+    r.pos += n
+    return Ok((txt, r))
+}
+
+fn kqc_hash_range(bytes: DomainBytes, start: i64, count: i64) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](count))
+    if count > 0 {
+        let base = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())) }
+        let prime: u64 = 0x00000100000001b3
+        let mut i: i64 = 0
+        while i < count {
+            let b = builtin.to[u64](unsafe { ptr_load[u8](base, start + i) })
+            h = (h ^ b).wrapping_mul(prime)
+            i += 1
+        }
+    }
+    if h == 0 { return 1 }
+    return h
+}
+
+fn kqc_hash_prefix(bytes: DomainBytes, prefix_len: i64) -> u64 {
+    return kqc_hash_range(bytes, 0, prefix_len)
+}
+
+// ── Sidecar `.exports` Binary Codec ───────────────────────────────────────────
+
+pub struct HydratedPkgSidecar {
+    pub input_digest: u64,
+    pub exports_digest: u64,
+    pub hir_digest: u64,
+    pub cbpir_digest: u64,
+    pub exports: PkgExports,
+    pub cgus: DomainVec[CguObjectHandle],
+}
+
+impl HydratedPkgSidecar {
+    pub fn destroy(self) -> void {
+        self.exports.destroy()
+        self.cgus.destroy()
+    }
+}
+
+pub fn encode_pkg_exports_sidecar(exports: PkgExports, input_digest: u64, hir_digest: u64,
+                                  cbpir_digest: u64, cgus: DomainVec[CguObjectHandle]) -> Result[DomainBytes, String] {
+    let out = DomainBytes.owned_with_capacity(512) catch { return Err("cache: oom encode") }
+    let res = encode_pkg_exports_sidecar_into(out, exports, input_digest, hir_digest, cbpir_digest, cgus)
+    match res {
+        Ok(_) => { return Ok(out) },
+        Err(e) => {
+            out.drop()
+            return Err(e)
+        },
+    }
+}
+
+fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_digest: u64,
+                                   hir_digest: u64, cbpir_digest: u64,
+                                   cgus: DomainVec[CguObjectHandle]) -> Result[void, String] {
+    kqc_put_u32(out, KQEX_MAGIC)?
+    kqc_put_u16(out, KQEX_VERSION)?
+    kqc_put_u16(out, KQEX_EPOCH)?
+    kqc_put_u64(out, input_digest)?
+    kqc_put_u64(out, exports.exports_digest)?
+    kqc_put_u64(out, hir_digest)?
+    kqc_put_u64(out, cbpir_digest)?
+    kqc_put_str(out, exports.pkg_name)?
+
+    // CGU handles
+    kqc_put_u32(out, qdb_u32(cgus.len()))?
+    let mut i: i64 = 0
+    while i < cgus.len() {
+        let c = cgus.index_get(i)
+        kqc_put_u32(out, c.cgu_index)?
+        kqc_put_u64(out, c.cgu_digest)?
+        kqc_put_u32(out, c.fn_count)?
+        kqc_put_str(out, c.object_path)?
+        i += 1
+    }
+
+    // Exported types
+    kqc_put_u32(out, qdb_u32(exports.types.len()))?
+    i = 0
+    while i < exports.types.len() {
+        let t = exports.types.index_get(i)
+        kqc_put_str(out, t.pkg_name)?
+        kqc_put_str(out, t.name)?
+        kqc_put_u8(out, t.kind)?
+        kqc_put_u8(out, t.cbpir_flags)?
+        kqc_put_u32(out, t.align)?
+        kqc_put_u32(out, t.sema_flags)?
+        kqc_put_u32(out, t.type_param_count)?
+        kqc_put_u32(out, t.field_start)?
+        kqc_put_u32(out, t.field_len)?
+        kqc_put_u32(out, t.variant_start)?
+        kqc_put_u32(out, t.variant_len)?
+        i += 1
+    }
+
+    // Exported fields
+    kqc_put_u32(out, qdb_u32(exports.fields.len()))?
+    i = 0
+    while i < exports.fields.len() {
+        let f = exports.fields.index_get(i)
+        kqc_put_str(out, f.name)?
+        kqc_put_str(out, f.type_key)?
+        kqc_put_u8(out, if f.is_pub { 1 } else { 0 })?
+        kqc_put_u32(out, f.align)?
+        kqc_put_u8(out, if f.literal_default.is_some() { 1 } else { 0 })?
+        if let Some(raw) = f.literal_default { kqc_put_str(out, raw)? }
+        i += 1
+    }
+
+    // Exported variants
+    kqc_put_u32(out, qdb_u32(exports.variants.len()))?
+    i = 0
+    while i < exports.variants.len() {
+        let v = exports.variants.index_get(i)
+        kqc_put_str(out, v.name)?
+        kqc_put_u32(out, v.tag)?
+        kqc_put_u32(out, v.payload_start)?
+        kqc_put_u32(out, v.payload_len)?
+        i += 1
+    }
+
+    // Exported funcs
+    kqc_put_u32(out, qdb_u32(exports.funcs.len()))?
+    i = 0
+    while i < exports.funcs.len() {
+        let f = exports.funcs.index_get(i)
+        kqc_put_str(out, f.pkg_name)?
+        kqc_put_str(out, f.name)?
+        kqc_put_str(out, f.owner_type)?
+        kqc_put_u32(out, f.param_start)?
+        kqc_put_u32(out, f.param_len)?
+        kqc_put_str(out, f.ret_key)?
+        kqc_put_u32(out, f.cbpir_flags)?
+        kqc_put_u64(out, f.effect_flags)?
+        kqc_put_u64(out, f.effects_of_mask)?
+        kqc_put_u32(out, f.type_param_count)?
+        kqc_put_u32(out, f.template_off)?
+        kqc_put_u32(out, f.template_len)?
+        i += 1
+    }
+
+    // Exported traits
+    kqc_put_u32(out, qdb_u32(exports.traits.len()))?
+    i = 0
+    while i < exports.traits.len() {
+        let tr = exports.traits.index_get(i)
+        kqc_put_str(out, tr.pkg_name)?
+        kqc_put_str(out, tr.name)?
+        kqc_put_u32(out, tr.method_start)?
+        kqc_put_u32(out, tr.method_len)?
+        i += 1
+    }
+
+    // Exported impls
+    kqc_put_u32(out, qdb_u32(exports.impls.len()))?
+    i = 0
+    while i < exports.impls.len() {
+        let im = exports.impls.index_get(i)
+        kqc_put_str(out, im.pkg_name)?
+        kqc_put_str(out, im.trait_name)?
+        kqc_put_str(out, im.target_name)?
+        kqc_put_u8(out, if im.is_no_suspend { 1 } else { 0 })?
+        i += 1
+    }
+
+    // Exported consts
+    kqc_put_u32(out, qdb_u32(exports.consts.len()))?
+    i = 0
+    while i < exports.consts.len() {
+        let c = exports.consts.index_get(i)
+        kqc_put_str(out, c.pkg_name)?
+        kqc_put_str(out, c.name)?
+        kqc_put_str(out, c.type_key)?
+        kqc_put_u8(out, if c.has_int_val { 1 } else { 0 })?
+        kqc_put_u64(out, builtin.bitcast[u64](c.int_val))?
+        kqc_put_str(out, c.str_val)?
+        i += 1
+    }
+
+    // String pool
+    kqc_put_u32(out, qdb_u32(exports.str_pool.len()))?
+    i = 0
+    while i < exports.str_pool.len() {
+        kqc_put_str(out, exports.str_pool.index_get(i))?
+        i += 1
+    }
+
+    // Shared monomorphizations (`share-generics`)
+    kqc_put_u32(out, qdb_u32(exports.shared_monos.len()))?
+    i = 0
+    while i < exports.shared_monos.len() {
+        kqc_put_str(out, exports.shared_monos.index_get(i))?
+        i += 1
+    }
+
+    // Exported generic HIR template blob
+    let gt_len = exports.generic_templates.len()
+    kqc_put_u32(out, qdb_u32(gt_len))?
+    if gt_len > 0 {
+        out.append_bytes(exports.generic_templates) catch { return Err("cache: oom generic_templates") }
+    }
+
+    // Trailer integrity checksum
+    let csum = kqc_hash_prefix(out, out.len())
+    kqc_put_u64(out, csum)?
+    return Ok(void)
+}
+
+pub fn decode_pkg_exports_sidecar(bytes: DomainBytes) -> Result[HydratedPkgSidecar, String] {
+    return decode_pkg_exports_sidecar_range(bytes, 0, bytes.len())
+}
+
+pub fn decode_pkg_exports_sidecar_range(bytes: DomainBytes, start: i64, total: i64) -> Result[HydratedPkgSidecar, String] {
+    let n = bytes.len()
+    if start < 0 || total < 48 || start > n || total > n - start {
+        return Err("cache: sidecar too short")
+    }
+    let end = start + total
+    let payload_end = end - 8
+    let base = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())) }
+    let mut r = KqcReader { bytes: bytes, base: base, len: payload_end, pos: start }
+
+    // Verify trailer checksum before trusting payload
+    let expected_csum = kqc_hash_range(bytes, start, total - 8)
+    let mut tail_r = KqcReader { bytes: bytes, base: base, len: end, pos: payload_end }
+    let (stored_csum, _) = kqc_read_u64(tail_r)?
+    if stored_csum != expected_csum {
+        return Err("cache: sidecar checksum mismatch")
+    }
+
+    let (magic, r1) = kqc_read_u32(r)?; r = r1
+    if magic != KQEX_MAGIC { return Err("cache: invalid sidecar magic") }
+    let (ver, r2) = kqc_read_u16(r)?; r = r2
+    if ver != KQEX_VERSION { return Err("cache: unsupported sidecar version") }
+    let (epoch, r3) = kqc_read_u16(r)?; r = r3
+    if epoch != KQEX_EPOCH { return Err("cache: incompatible sidecar epoch") }
+    let (input_digest, r4) = kqc_read_u64(r)?; r = r4
+    let (exports_digest, r5) = kqc_read_u64(r)?; r = r5
+    let (hir_digest, r6) = kqc_read_u64(r)?; r = r6
+    let (cbpir_digest, r7) = kqc_read_u64(r)?; r = r7
+    let (pkg_name, r8) = kqc_read_str(r)?; r = r8
+
+    let mut exports = PkgExports.new(pkg_name)
+    let cgus = DomainVec[CguObjectHandle].with_capacity(4)
+
+    let parsed = decode_pkg_exports_tables(r, exports, cgus)
+    match parsed {
+        Ok(end_r) => {
+            if end_r.pos != payload_end {
+                exports.destroy()
+                cgus.destroy()
+                return Err("cache: trailing bytes in sidecar")
+            }
+            let recomputed = exports.compute_digest()
+            if recomputed != exports_digest {
+                exports.destroy()
+                cgus.destroy()
+                return Err("cache: exports_digest mismatch on hydrate")
+            }
+            exports.exports_digest = exports_digest
+            return Ok(HydratedPkgSidecar {
+                input_digest: input_digest,
+                exports_digest: exports_digest,
+                hir_digest: hir_digest,
+                cbpir_digest: cbpir_digest,
+                exports: exports,
+                cgus: cgus,
+            })
+        },
+        Err(e) => {
+            exports.destroy()
+            cgus.destroy()
+            return Err(e)
+        },
+    }
+}
+
+fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: DomainVec[CguObjectHandle]) -> Result[KqcReader, String] {
+    // CGU handles
+    let (cgu_n, r0) = kqc_read_u32(r)?; r = r0
+    let mut i: i64 = 0
+    while i < qdb_i64(cgu_n) {
+        let (ci, ra) = kqc_read_u32(r)?; r = ra
+        let (cd, rb) = kqc_read_u64(r)?; r = rb
+        let (fc, rc) = kqc_read_u32(r)?; r = rc
+        let (op, rd) = kqc_read_str(r)?; r = rd
+        cgus.push(CguObjectHandle { cgu_index: ci, cgu_digest: cd, fn_count: fc, object_path: op })
+        i += 1
+    }
+
+    // Exported types
+    let (ty_n, r1) = kqc_read_u32(r)?; r = r1
+    i = 0
+    while i < qdb_i64(ty_n) {
+        let (pn, ra) = kqc_read_str(r)?; r = ra
+        let (nm, rb) = kqc_read_str(r)?; r = rb
+        let (kd, rc) = kqc_read_u8(r)?; r = rc
+        let (cf, rd) = kqc_read_u8(r)?; r = rd
+        let (al, re) = kqc_read_u32(r)?; r = re
+        let (sf, rf) = kqc_read_u32(r)?; r = rf
+        let (tp, rg) = kqc_read_u32(r)?; r = rg
+        let (fs, rh) = kqc_read_u32(r)?; r = rh
+        let (fl, ri) = kqc_read_u32(r)?; r = ri
+        let (vs, rj) = kqc_read_u32(r)?; r = rj
+        let (vl, rk) = kqc_read_u32(r)?; r = rk
+        exports.types.push(ExportedType {
+            pkg_name: pn, name: nm, kind: kd, cbpir_flags: cf,
+            align: al, sema_flags: sf, type_param_count: tp,
+            field_start: fs, field_len: fl, variant_start: vs, variant_len: vl,
+        })
+        i += 1
+    }
+
+    // Exported fields
+    let (f_n, r2) = kqc_read_u32(r)?; r = r2
+    i = 0
+    while i < qdb_i64(f_n) {
+        let (nm, ra) = kqc_read_str(r)?; r = ra
+        let (tk, rb) = kqc_read_str(r)?; r = rb
+        let (ip, rc) = kqc_read_u8(r)?; r = rc
+        let (al, rd) = kqc_read_u32(r)?; r = rd
+        let (present, re) = kqc_read_u8(r)?; r = re
+        let mut literal: Option[String] = None
+        if present != 0 {
+            let (raw, rf) = kqc_read_str(r)?; r = rf
+            literal = Some(raw)
+        }
+        exports.fields.push(ExportedField { literal_default: literal, name: nm, type_key: tk, is_pub: ip != 0, align: al })
+        i += 1
+    }
+
+    // Exported variants
+    let (v_n, r3) = kqc_read_u32(r)?; r = r3
+    i = 0
+    while i < qdb_i64(v_n) {
+        let (nm, ra) = kqc_read_str(r)?; r = ra
+        let (tg, rb) = kqc_read_u32(r)?; r = rb
+        let (ps, rc) = kqc_read_u32(r)?; r = rc
+        let (pl, rd) = kqc_read_u32(r)?; r = rd
+        exports.variants.push(ExportedVariant { name: nm, tag: tg, payload_start: ps, payload_len: pl })
+        i += 1
+    }
+
+    // Exported funcs
+    let (fn_n, r4) = kqc_read_u32(r)?; r = r4
+    i = 0
+    while i < qdb_i64(fn_n) {
+        let (pn, ra) = kqc_read_str(r)?; r = ra
+        let (nm, rb) = kqc_read_str(r)?; r = rb
+        let (ot, rc) = kqc_read_str(r)?; r = rc
+        let (ps, rd) = kqc_read_u32(r)?; r = rd
+        let (pl, re) = kqc_read_u32(r)?; r = re
+        let (rk, rf) = kqc_read_str(r)?; r = rf
+        let (cf, rg) = kqc_read_u32(r)?; r = rg
+        let (ef, rh) = kqc_read_u64(r)?; r = rh
+        let (em, ri) = kqc_read_u64(r)?; r = ri
+        let (tp, rj) = kqc_read_u32(r)?; r = rj
+        let (to, rk2) = kqc_read_u32(r)?; r = rk2
+        let (tl, rl2) = kqc_read_u32(r)?; r = rl2
+        exports.funcs.push(ExportedFunc {
+            pkg_name: pn, name: nm, owner_type: ot,
+            param_start: ps, param_len: pl, ret_key: rk,
+            cbpir_flags: cf, effect_flags: ef, effects_of_mask: em, type_param_count: tp,
+            template_off: to, template_len: tl,
+        })
+        i += 1
+    }
+
+    // Exported traits
+    let (tr_n, r5) = kqc_read_u32(r)?; r = r5
+    i = 0
+    while i < qdb_i64(tr_n) {
+        let (pn, ra) = kqc_read_str(r)?; r = ra
+        let (nm, rb) = kqc_read_str(r)?; r = rb
+        let (ms, rc) = kqc_read_u32(r)?; r = rc
+        let (ml, rd) = kqc_read_u32(r)?; r = rd
+        exports.traits.push(ExportedTrait { pkg_name: pn, name: nm, method_start: ms, method_len: ml })
+        i += 1
+    }
+
+    // Exported impls
+    let (im_n, r6) = kqc_read_u32(r)?; r = r6
+    i = 0
+    while i < qdb_i64(im_n) {
+        let (pn, ra) = kqc_read_str(r)?; r = ra
+        let (tn, rb) = kqc_read_str(r)?; r = rb
+        let (tg, rc) = kqc_read_str(r)?; r = rc
+        let (ns, rd) = kqc_read_u8(r)?; r = rd
+        exports.impls.push(ExportedImpl { pkg_name: pn, trait_name: tn, target_name: tg, is_no_suspend: ns != 0 })
+        i += 1
+    }
+
+    // Exported consts
+    let (co_n, r7) = kqc_read_u32(r)?; r = r7
+    i = 0
+    while i < qdb_i64(co_n) {
+        let (pn, ra) = kqc_read_str(r)?; r = ra
+        let (nm, rb) = kqc_read_str(r)?; r = rb
+        let (tk, rc) = kqc_read_str(r)?; r = rc
+        let (hi, rd) = kqc_read_u8(r)?; r = rd
+        let (iv, re) = kqc_read_u64(r)?; r = re
+        let (sv, rf) = kqc_read_str(r)?; r = rf
+        exports.consts.push(ExportedConst {
+            pkg_name: pn, name: nm, type_key: tk,
+            has_int_val: hi != 0, int_val: builtin.bitcast[i64](iv), str_val: sv,
+        })
+        i += 1
+    }
+
+    // String pool
+    let (sp_n, r8) = kqc_read_u32(r)?; r = r8
+    i = 0
+    while i < qdb_i64(sp_n) {
+        let (s, ra) = kqc_read_str(r)?; r = ra
+        exports.str_pool.push(s)
+        i += 1
+    }
+
+    // Shared monomorphizations
+    let (sm_n, r9) = kqc_read_u32(r)?; r = r9
+    i = 0
+    while i < qdb_i64(sm_n) {
+        let (sm, ra) = kqc_read_str(r)?; r = ra
+        exports.shared_monos.push(sm)
+        i += 1
+    }
+
+    // Exported generic HIR template blob
+    let (gt_u32, r10) = kqc_read_u32(r)?; r = r10
+    let gt_len = qdb_i64(gt_u32)
+    if gt_len < 0 || r.pos + gt_len > r.len { return Err("cache: generic_templates out of bounds") }
+    for f in exports.funcs {
+        if qdb_i64(f.template_off) + qdb_i64(f.template_len) > gt_len {
+            return Err("cache: invalid template range")
+        }
+    }
+    if gt_len > 0 {
+        exports.generic_templates.append_range(r.bytes, r.pos, r.pos + gt_len) catch {
+            return Err("cache: oom generic_templates decode")
+        }
+        r.pos += gt_len
+    }
+    return Ok(r)
+}
+
+// ── Atomic Per-Package Disk Cache I/O & Cold-Start Hydration ──────────────────
+
+pub fn cache_pkg_stem(pkg_name: String, input_digest: u64) -> String {
+    let b = buf_new()
+    let n = str_len(pkg_name)
+    let mut i: i64 = 0
+    while i < n {
+        let ch = str_at(pkg_name, i)
+        if (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch == 45 {
+            buf_push_byte(b, ch)
+        } else {
+            buf_push_byte(b, 95)
+        }
+        i += 1
+    }
+    buf_push_byte(b, 45)
+    if pkg_name != "" && pkg_name == unsafe { keel_env_get("KOVA_TEST_PACKAGE") } { buf_push_str(b, "test-v3-") }
+    buf_push_str(b, query_u64_hex(input_digest))
+    return buf_as_str(b)
+}
+
+fn cache_write_domain_bytes(fs: BuildCacheFs, rel_path: String, data: DomainBytes) -> Result[void, String] {
+    fs.write_bytes_atomic(rel_path, data) catch { return Err("cache: write_bytes_atomic failed for " + rel_path) }
+    return Ok(void)
+}
+
+fn cache_read_domain_bytes(fs: BuildCacheFs, rel_path: String) -> Result[DomainBytes, String] {
+    let out = fs.read_bytes(rel_path, builtin.bitcast[i64](KQ_CACHE_MAX_FILE_BYTES)) catch {
+        return Err("cache: read_bytes failed for " + rel_path)
+    }
+    return Ok(out)
+}
+
+// Generic specializations can embed layouts from indirect imports. Use the
+// same breadth-first export order for lowering, cache lookup and publication.
+// Scheduling still uses only direct edges.
+pub fn query_upstream_packages(db: QueryDb, pkg_id: u32) -> DomainVec[u32] {
+    let queue = DomainVec[u32].new()
+    let mut seen = DomainVec[bool].with_capacity(db.pkgs.len())
+    defer seen.destroy()
+    while seen.len() < db.pkgs.len() { seen.push(false) }
+    seen.index_set(qdb_i64(pkg_id), true)
+    let mut current = pkg_id
+    let mut head: i64 = 0
+    while true {
+        let rec = db.pkgs.index_get(qdb_i64(current))
+        for dep in rec.dep_pkg_ids {
+            let idx = qdb_i64(dep)
+            if !seen.index_get(idx) {
+                seen.index_set(idx, true)
+                queue.push(dep)
+            }
+        }
+        if head == queue.len() { break }
+        current = queue.index_get(head)
+        head += 1
+    }
+    return queue
+}
+
+pub fn compute_pkg_cache_input_digest(db: QueryDb, pkg_id: u32) -> Option[u64] {
+    let rec = db.pkgs.index_get(qdb_i64(pkg_id))
+    let fhashes = DomainVec[u64].with_capacity(rec.file_ids.len())
+    defer fhashes.destroy()
+    let mut i: i64 = 0
+    while i < rec.file_ids.len() {
+        let fid = rec.file_ids.index_get(i)
+        fhashes.push(db.files.index_get(qdb_i64(fid)).content_hash)
+        i += 1
+    }
+    let upstream = query_upstream_packages(db, pkg_id)
+    defer upstream.destroy()
+    let dep_digests = DomainVec[u64].with_capacity(upstream.len())
+    defer dep_digests.destroy()
+    i = 0
+    while i < upstream.len() {
+        let dep_id = upstream.index_get(i)
+        let de = db.pkg_exports.index_get(qdb_i64(dep_id))
+        if !de.has_exports { return None }
+        dep_digests.push(de.meta.value_digest)
+        i += 1
+    }
+    return Some(query_compute_pkg_input_digest(rec.pkg_name, fhashes, dep_digests))
+}
+
+pub fn flush_pkg_to_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result[String, String] {
+    let idx = qdb_i64(pkg_id)
+    let rec = db.pkgs.index_get(idx)
+    let ee = db.pkg_exports.index_get(idx)
+    let he = db.pkg_hirs.index_get(idx)
+    let ae = db.pkg_artifacts.index_get(idx)
+    if !ee.has_exports || !ae.has_artifact {
+        return Err("cache: package has no exports/artifact to flush: " + rec.pkg_name)
+    }
+    let Some(input_digest) = compute_pkg_cache_input_digest(db, pkg_id) else {
+        return Err("cache: missing upstream exports for " + rec.pkg_name)
+    }
+    let stem = cache_pkg_stem(rec.pkg_name, input_digest)
+    let sidecar_bytes = encode_pkg_exports_sidecar(
+        ee.exports, input_digest, he.meta.value_digest, ae.cbpir_digest, ae.cgu_handles,
+    )?
+    defer sidecar_bytes.drop()
+
+    let fs = BuildCacheFs.open(cache_dir) catch { return Err("cache: cannot open cache dir " + cache_dir) }
+    defer fs.destroy()
+    cache_write_domain_bytes(fs, stem + ".bpir", ae.cbpir_bytes)?
+    cache_write_domain_bytes(fs, stem + ".exports", sidecar_bytes)?
+    return Ok(stem)
+}
+
+pub fn flush_db_to_cache(cache_dir: String, db: QueryDb) -> Result[i64, String] {
+    let mut flushed: i64 = 0
+    let mut i: i64 = 0
+    while i < db.pkgs.len() {
+        let ee = db.pkg_exports.index_get(i)
+        let ae = db.pkg_artifacts.index_get(i)
+        if ee.has_exports && ae.has_artifact {
+            let _stem = flush_pkg_to_cache(cache_dir, db, qdb_u32(i))?
+            flushed += 1
+        }
+        i += 1
+    }
+    return Ok(flushed)
+}
+
+pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result[bool, String] {
+    let idx = qdb_i64(pkg_id)
+    let rec = db.pkgs.index_get(idx)
+    let Some(input_digest) = compute_pkg_cache_input_digest(db, pkg_id) else {
+        return Ok(false)
+    }
+    let stem = cache_pkg_stem(rec.pkg_name, input_digest)
+    let bpir_rel = stem + ".bpir"
+    let exp_rel = stem + ".exports"
+
+    let fs = BuildCacheFs.open(cache_dir) catch { return Err("cache: cannot open cache dir " + cache_dir) }
+    defer fs.destroy()
+    if !fs.is_file(bpir_rel) || !fs.is_file(exp_rel) {
+        return Ok(false)
+    }
+
+    let sidecar_raw = cache_read_domain_bytes(fs, exp_rel)?
+    defer sidecar_raw.drop()
+    let sidecar = decode_pkg_exports_sidecar(sidecar_raw) catch {
+        return Ok(false)
+    }
+    if sidecar.input_digest != input_digest {
+        sidecar.destroy()
+        return Ok(false)
+    }
+
+    let bpir = cache_read_domain_bytes(fs, bpir_rel) catch {
+        sidecar.destroy()
+        return Ok(false)
+    }
+    let _hdr = cbpir_validate_blob(bpir) catch {
+        bpir.drop()
+        sidecar.destroy()
+        return Ok(false)
+    }
+    if query_hash_bytes_fnv64(bpir) != sidecar.cbpir_digest {
+        bpir.drop()
+        sidecar.destroy()
+        return Ok(false)
+    }
+
+    let upstream = query_upstream_packages(db, pkg_id)
+    defer upstream.destroy()
+    // Build exact QueryDep vector (`FileText` + upstream `PkgExports`) so subsequent
+    // incremental runs verify GREEN in O(deps) with 0 parses!
+    let deps = DomainVec[QueryDep].with_capacity(rec.file_ids.len() + upstream.len())
+    let mut i: i64 = 0
+    while i < rec.file_ids.len() {
+        let fid = rec.file_ids.index_get(i)
+        deps.push(QueryDep {
+            key: DepKey { kind: QK_FILE_TEXT, id: fid },
+            digest: db.files.index_get(qdb_i64(fid)).content_hash,
+        })
+        i += 1
+    }
+    i = 0
+    while i < upstream.len() {
+        let dep_id = upstream.index_get(i)
+        deps.push(QueryDep {
+            key: DepKey { kind: QK_PKG_EXPORTS, id: dep_id },
+            digest: db.pkg_exports.index_get(qdb_i64(dep_id)).meta.value_digest,
+        })
+        i += 1
+    }
+
+    // Transfer ownership of `sidecar.exports`, `bpir`, `sidecar.cgus`, `deps` into `db`
+    db.install_hydrated_pkg(
+        pkg_id,
+        sidecar.exports,
+        sidecar.hir_digest,
+        bpir,
+        sidecar.cbpir_digest,
+        sidecar.cgus,
+        deps,
+    )
+    return Ok(true)
+}
+
+pub fn hydrate_db_from_cache(cache_dir: String, db: QueryDb, topo_order: DomainVec[u32]) -> Result[i64, String] {
+    let mut hydrated: i64 = 0
+    let mut i: i64 = 0
+    while i < topo_order.len() {
+        let pid = topo_order.index_get(i)
+        if hydrate_pkg_from_cache(cache_dir, db, pid)? {
+            hydrated += 1
+        }
+        i += 1
+    }
+    return Ok(hydrated)
+}

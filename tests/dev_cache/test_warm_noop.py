@@ -8,13 +8,16 @@ The compiler's usual stdlib and native runtime lookup must work in the fixture.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -48,7 +51,7 @@ def checked_run(args: list[str | Path], **kwargs) -> subprocess.CompletedProcess
     return run
 
 
-def exercise(compiler: Path, root: Path) -> None:
+def exercise(compiler: Path, root: Path, *, verified_pir: bool = False) -> None:
     workspace = root / "workspace"
     sources = workspace / "src"
     leaf = sources / "leaf"
@@ -71,7 +74,7 @@ def exercise(compiler: Path, root: Path) -> None:
         KOVA_LOCAL_CACHE_DIR="",
         KEEL_SOURCE_ROOT=str(REPO),
         KEEL_CACHE_ACCEL="1",
-        KEEL_FRONTEND_CACHE="1",
+        KEEL_FRONTEND_CACHE="" if verified_pir else "1",
         KEEL_CGU_CACHE="1",
         KEEL_CGU_COUNT="",
         KEEL_NO_CACHE="0",
@@ -87,20 +90,16 @@ def exercise(compiler: Path, root: Path) -> None:
     cache.mkdir()
     checked_run([compiler, "cache", "gc"], cwd=workspace, env=env)
 
-    previous_stderr = last_stderr = ""
+    last_stderr = ""
 
     def build(*extra: str, opt: str = "-O0", changes: dict[str, str] | None = None,
               timing_options: tuple[str, ...] = ("--timings", "--format=json")) -> dict:
-        nonlocal previous_stderr, last_stderr
-        if os.name == "nt":
-            # hno_track_file refuses to publish a memo for inputs changed on
-            # the same GetSystemTimeAsFileTime tick as the build started.
-            time.sleep(0.025)
+        nonlocal last_stderr
         run = checked_run(
             [compiler, "build", ".", "-o", output, opt, *timing_options, *extra],
             cwd=workspace, env={**env, **(changes or {})},
         )
-        previous_stderr, last_stderr = last_stderr, run.stderr
+        last_stderr = run.stderr
         try:
             return json.loads(run.stdout.splitlines()[-1])
         except (IndexError, json.JSONDecodeError) as error:
@@ -111,16 +110,87 @@ def exercise(compiler: Path, root: Path) -> None:
         assert timing["project_resolve_us"] > 0, (timing, last_stderr)
 
     def hit(timing: dict, *, restored: bool = False) -> None:
-        assert timing.get("noop_fastpath") is True, (timing, previous_stderr, last_stderr)
+        assert timing.get("noop_fastpath") is True, (timing, last_stderr)
         assert timing["noop_restored"] is restored, timing
         assert all(timing[phase] == 0 for phase in PHASES), timing
 
     def program(expected: str) -> None:
         assert checked_run([output]).stdout.strip() == expected
 
+    # Force the >= start branch independently of process startup latency.
+    # Leave main.kova old enough for both mtime and ctime to be non-racy.
+    future = time.time_ns() + 60_000_000_000
+    os.utime(source, ns=(source.stat().st_atime_ns, future))
+    os.utime(manifest, ns=(manifest.stat().st_atime_ns, future))
+    memos = workspace / ".kova-cache" / "noop-builds-v2"
+
+    args = [compiler, "build", ".", "-o", output, "-O0", "--timings", "--format=json"]
+
+    def mutate_after_capture(target: Path, offset: int, value: bytes) -> list[str]:
+        with subprocess.Popen(args, cwd=workspace, env=env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            watchdog = threading.Timer(240, proc.kill)
+            watchdog.start()
+            try:
+                messages = []
+                for line in proc.stderr:
+                    messages.append(line)
+                    if "captured racy no-op input " in line and line.rstrip().endswith("/leaf.kova"):
+                        with target.open("r+b") as handle:
+                            handle.seek(offset)
+                            handle.write(value)
+                        os.utime(target, ns=(target.stat().st_atime_ns, future))
+                stdout = proc.stdout.read()
+                assert proc.wait() == 0, (stdout, messages)
+            finally:
+                watchdog.cancel()
+        assert not list(memos.glob("??/*")), "mutated input seeded a no-op manifest"
+        return messages
+
+    # The loader reads B after discovery keyed A. Even if the no-op stamp
+    # check catches the edit, a poisoned KIR would survive restoring A.
+    original_source = source.read_bytes()
+    messages = mutate_after_capture(source, original_source.index(b'"one"') + 1, b"two")
+    program("two")
+    assert any("no-op cache skipped: source differs from frontend fingerprint" in line
+               and "leaf.kova" in line for line in messages), messages
+    assert not list(cache.rglob("entries/*/*.json")), "published KIR under stale source digest"
+    source.write_bytes(original_source)
+    os.utime(source, ns=(source.stat().st_atime_ns, future))
+
+    if verified_pir:
+        miss(build())
+        hit(build())
+        program("one")
+        source.write_bytes(original_source.replace(b'"one"', b'"two"'))
+        miss(build())
+        program("two")
+        return
+
+    # mod.kova was captured before project resolution and isn't loader text.
+    version_byte = manifest.read_bytes().index(b"0.1.0") + 4
+    messages = mutate_after_capture(manifest, version_byte, b"1")
+    program("one")
+    assert any("racy input changed during build " in line and line.rstrip().endswith("/mod.kova")
+               for line in messages), messages
+    manifest.write_text(MANIFEST, encoding="utf-8")
+    time.sleep(0.05)
+    os.utime(source, ns=(source.stat().st_atime_ns, time.time_ns() + 60_000_000_000))
+
     miss(build())
+    memo, = memos.glob("??/*")
+    rows = [line.split("\t") for line in memo.read_text(encoding="utf-8").splitlines()[4:]]
+    leaf_row, = [row for row in rows if row[1] == "rsrc/leaf/leaf.kova"]
+    main_row, = [row for row in rows if row[1] == "rsrc/main.kova"]
+    assert leaf_row[0] == "R" and int(leaf_row[4]) == source.stat().st_size, leaf_row
+    assert leaf_row[7] == hashlib.sha256(source.read_bytes()).hexdigest(), leaf_row
+    assert main_row[0] == "F", main_row
     before = snapshot(root)
     hit(build())
+    verified = [line for line in last_stderr.splitlines() if "verifying no-op SHA-256 " in line]
+    assert any(line.endswith("/src/leaf/leaf.kova") for line in verified), verified
+    if int(main_row[6]) != 0:  # Portable stamps always require byte verification.
+        assert not any(line.endswith("/src/main.kova") for line in verified), verified
     assert snapshot(root) == before, "intact hit rewrote cache or output files"
     program("one")
 
@@ -138,19 +208,38 @@ def exercise(compiler: Path, root: Path) -> None:
         assert debug_object.is_file()
         hit(build())
 
-    # Size alone must never qualify a source for a hit.
+    # POSIX utime cannot restore ctime. First simulate an exact stamp
+    # collision by changing only the expected digest and resealing the memo.
+    blake3 = runpy.run_path(str(REPO / "tests/cli/test_kpir_binary_protocol.py"))["blake3_256"]
+    checksum, body = memo.read_bytes().split(b"\n", 1)
+    assert blake3(body).hex().encode() == checksum
+    changed = source.read_bytes().replace(b'"one"', b'"onE"')
+    row = "\t".join(leaf_row).encode()
+    assert body.count(row) == 1
+    body = body.replace(row, row[:-64] + hashlib.sha256(changed).hexdigest().encode())
+    memo.write_bytes(blake3(body).hex().encode() + b"\n" + body)
+    miss(build())
+    hit(build())
+
+    # A real same-length edit with restored timestamps must also recompile.
     stat = source.stat()
-    source.write_bytes(source.read_bytes().replace(b'"one"', b'"onE"'))
+    source.write_bytes(changed)
     assert source.stat().st_size == stat.st_size
-    if os.name == "nt" or (sys.platform == "darwin" and os.uname().machine == "arm64"):
-        # Check change time by restoring the recorded modification time.
-        os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    restored = source.stat()
+    assert (restored.st_atime_ns, restored.st_mtime_ns) == (stat.st_atime_ns, stat.st_mtime_ns)
     miss(build())
     program("onE")
     hit(build())
 
-    stat = source.stat()
-    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns - 1_000_000_000))
+    # Changed stamps immediately invalidate racy rows, even for a touch.
+    # Republish with an old stamp and retain ordinary touch reuse.
+    old = time.time_ns() - 5_000_000_000
+    os.utime(source, ns=(stat.st_atime_ns, old))
+    time.sleep(0.05)
+    miss(build())
+    hit(build())
+    os.utime(source, ns=(stat.st_atime_ns, old - 1_000_000_000))
     hit(build())
 
     extra = leaf / "extra.kova"
@@ -288,6 +377,8 @@ def main() -> None:
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="keel-warm-noop-") as temp:
         exercise(args.compiler.resolve(strict=True), Path(temp).resolve())
+    with tempfile.TemporaryDirectory(prefix="keel-pir-noop-") as temp:
+        exercise(args.compiler.resolve(strict=True), Path(temp).resolve(), verified_pir=True)
     print("whole-build hit, CAS restore, timing schemas and invalidations verified")
 
 

@@ -10,6 +10,14 @@ import std.sync.{LockSlot}
 import std.fmt
 import std.task
 import std.obs.trace.{trace_id, span_id}
+import std.obs.span.{
+    SpanField, SpanRecord, SpanEvent, SpanContext, SpanCollector,
+    StderrSpanCollector, MemorySpanCollector, NoopSpanCollector,
+    field_str, field_i64, field_bool,
+    current_trace_id, current_span_id, current_span,
+    in_span, in_span_with, span_event, span_event_with,
+    with_memory_collector, with_stderr_collector, with_noop_collector,
+}
 import fields
 import progress
 import std.text
@@ -800,6 +808,24 @@ impl MetricDescriptor {
         return self.state.read(|state: MetricDescriptorState| state.bounds.index_get(index))
     }
 
+    fn bucket_index(self, value: i64) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.state.read(|state: MetricDescriptorState| {
+            let mut low: i64 = 0
+            let mut high: i64 = state.bounds.len()
+            while low < high {
+                let mid = low + ((high - low) / 2)
+                if state.bounds.index_get(mid) < value {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            return low
+        })
+    }
+
     fn copy_bounds(self) -> Vec[i64] {
         self.gate.lock()
         defer self.gate.unlock()
@@ -918,9 +944,7 @@ impl MetricSeries {
     }
 
     fn observe(self, value: i64) -> Result[void, ObsErr] {
-        let mut bucket = 0
-        let bounds_len = self.descriptor.bounds_len()
-        while bucket < bounds_len && value > self.descriptor.bound_at(bucket) { bucket += 1 }
+        let bucket = self.descriptor.bucket_index(value)
         self.gate.lock()
         defer self.gate.unlock()
         let current_count = self.state.read(|state: MetricSeriesState| state.values.index_get(0))

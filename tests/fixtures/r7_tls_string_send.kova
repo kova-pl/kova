@@ -1,0 +1,275 @@
+import std.bytes.bytesize.{ByteSize}
+import std.bytes.{Bytes, BytesErr}
+import std.net.{TcpListener, TcpStream}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.scan.{byte_len, byte_slice}
+import std.time.{Deadline}
+import std.tls.{TlsClientConfig, TlsErr, TlsServerConfig, TlsStream, backend_available}
+
+extern "C" fn keel_env_get(name: String) -> String
+
+@io
+fn require(ok: bool, message: String) -> void {
+    if !ok {
+        assert_msg(false, message)
+    }
+}
+
+fn close_tls(stream: TlsStream) -> void {
+    // Socket ownership ends even if the peer has already gone away.
+    match stream.close() { Ok(_) => {}, Err(_) => {} }
+}
+
+fn send_all_str(stream: TlsStream, text: String) -> Result[i64, TlsErr] {
+    let total = byte_len(text)
+    if total == 0 {
+        return stream.send(text)
+    }
+    let mut sent: i64 = 0
+    while sent < total {
+        let piece = if sent == 0 { text } else { byte_slice(text, sent, total) }
+        let count = stream.send(piece)?
+        require(count > 0, "TLS send must make progress on non-empty input")
+        sent += count
+    }
+    return Ok(sent)
+}
+
+fn recv_exact(stream: TlsStream, expected_len: i64) -> Result[Bytes, TlsErr] {
+    let mut incoming = Bytes.new()
+    while incoming.len() < expected_len {
+        let remaining = expected_len - incoming.len()
+        let chunk = stream.recv_bytes(ByteSize.b(builtin.bitcast[u64](remaining))) catch err {
+            incoming.drop()
+            return Err(err)
+        }
+        defer chunk.drop()
+        require(!chunk.is_empty(), "TLS unexpectedly reached EOF")
+        incoming.append_bytes(chunk.as_slice()) catch {
+            incoming.drop()
+            return Err(TlsErr.IoFailed)
+        }
+    }
+    return Ok(incoming)
+}
+
+fn send_ack(stream: TlsStream) -> Result[void, TlsErr] {
+    assert_eq(stream.send("K")?, 1)
+    return Ok(void)
+}
+
+fn recv_ack(stream: TlsStream) -> Result[void, TlsErr] {
+    let ack = recv_exact(stream, 1)?
+    defer ack.drop()
+    let mut expected = Bytes.new()
+    defer expected.drop()
+    expected.push_byte(75) catch { return Err(TlsErr.IoFailed) }
+    require(ack.eq(expected.as_slice()), "TLS ack byte")
+    return Ok(void)
+}
+
+fn expected_hello() -> Result[Bytes, BytesErr] {
+    let mut out = Bytes.new()
+    out.append_str("hello")?
+    return Ok(out)
+}
+
+fn expected_hello_nul_world() -> Result[Bytes, BytesErr] {
+    let mut out = Bytes.new()
+    out.append_str("hello")?
+    out.push_byte(0)?
+    out.append_str("world")?
+    return Ok(out)
+}
+
+fn expected_leading_nul() -> Result[Bytes, BytesErr] {
+    let mut out = Bytes.new()
+    out.push_byte(0)?
+    out.append_str("payload")?
+    return Ok(out)
+}
+
+fn expected_multi_nul() -> Result[Bytes, BytesErr] {
+    let mut out = Bytes.new()
+    out.push_byte(97)?
+    out.push_byte(0)?
+    out.push_byte(98)?
+    out.push_byte(0)?
+    out.push_byte(99)?
+    return Ok(out)
+}
+
+fn expected_utf8_nul() -> Result[Bytes, BytesErr] {
+    let mut out = Bytes.new()
+    out.append_str("中")?
+    out.push_byte(0)?
+    out.append_str("文")?
+    return Ok(out)
+}
+
+fn expected_large_nul() -> Result[Bytes, BytesErr] {
+    // 24 bytes * 1024 = 24576 bytes (> 16384-byte TLS record plaintext limit).
+    let mut out = Bytes.try_with_capacity(24576)?
+    let mut i: i64 = 0
+    while i < 1024 {
+        out.append_str("ab")?
+        out.push_byte(0)?
+        out.append_str("cd")?
+        out.push_byte(0)?
+        out.append_str("ef")?
+        out.push_byte(0)?
+        out.append_str("gh")?
+        out.push_byte(0)?
+        out.append_str("ij")?
+        out.push_byte(0)?
+        out.append_str("kl")?
+        out.push_byte(0)?
+        out.append_str("mn")?
+        out.push_byte(0)?
+        out.append_str("op")?
+        out.push_byte(0)?
+        i += 1
+    }
+    return Ok(out)
+}
+
+fn verify_case(stream: TlsStream, expected: []u8, label: String) -> Result[void, TlsErr] {
+    let received = recv_exact(stream, expected.len())?
+    defer received.drop()
+    require(received.eq(expected), label)
+    return send_ack(stream)
+}
+
+fn accept_tls(listener: TcpListener, config: TlsServerConfig) -> Result[void, TlsErr] {
+    let mut tcp = listener.accept() catch { return Err(TlsErr.IoFailed) }
+    let stream = TlsStream.accept(tcp, config) catch err {
+        tcp.close()
+        return Err(err)
+    }
+    defer close_tls(stream)
+
+    let exp_hello = expected_hello() catch { return Err(TlsErr.IoFailed) }
+    defer exp_hello.drop()
+    assert_eq(exp_hello.len(), 5)
+    verify_case(stream, exp_hello.as_slice(), "TLS recv hello")?
+
+    let exp_hello_nul = expected_hello_nul_world() catch { return Err(TlsErr.IoFailed) }
+    defer exp_hello_nul.drop()
+    assert_eq(exp_hello_nul.len(), 11)
+    verify_case(stream, exp_hello_nul.as_slice(), "TLS recv hello\\0world")?
+
+    let exp_leading_nul = expected_leading_nul() catch { return Err(TlsErr.IoFailed) }
+    defer exp_leading_nul.drop()
+    assert_eq(exp_leading_nul.len(), 8)
+    verify_case(stream, exp_leading_nul.as_slice(), "TLS recv \\0payload")?
+
+    let exp_multi_nul = expected_multi_nul() catch { return Err(TlsErr.IoFailed) }
+    defer exp_multi_nul.drop()
+    assert_eq(exp_multi_nul.len(), 5)
+    verify_case(stream, exp_multi_nul.as_slice(), "TLS recv a\\0b\\0c")?
+
+    let exp_utf8_nul = expected_utf8_nul() catch { return Err(TlsErr.IoFailed) }
+    defer exp_utf8_nul.drop()
+    assert_eq(exp_utf8_nul.len(), 7)
+    verify_case(stream, exp_utf8_nul.as_slice(), "TLS recv utf8 with NUL")?
+
+    let exp_large = expected_large_nul() catch { return Err(TlsErr.IoFailed) }
+    defer exp_large.drop()
+    assert_eq(exp_large.len(), 24576)
+    verify_case(stream, exp_large.as_slice(), "TLS recv multi-record NUL")?
+
+    return Ok(void)
+}
+
+fn dial_tls(mut tcp: TcpStream, config: TlsClientConfig) -> Result[void, TlsErr] {
+    let stream = TlsStream.connect(tcp, config) catch err {
+        tcp.close()
+        return Err(err)
+    }
+    defer close_tls(stream)
+
+    assert_eq(stream.send("")?, 0)
+    println("TLS string send empty ok")
+
+    assert_eq(send_all_str(stream, "hello")?, 5)
+    recv_ack(stream)?
+
+    assert_eq(send_all_str(stream, "hello\0world")?, 11)
+    recv_ack(stream)?
+
+    assert_eq(send_all_str(stream, "\0payload")?, 8)
+    recv_ack(stream)?
+
+    assert_eq(send_all_str(stream, "a\0b\0c")?, 5)
+    recv_ack(stream)?
+
+    assert_eq(send_all_str(stream, "中\0文")?, 7)
+    recv_ack(stream)?
+    println("TLS string send embedded NUL cases ok")
+
+    // Bytes.to_str rejects NUL. Build the input independently from the
+    // receiver's byte vector by doubling a 24-byte string ten times.
+    let mut large_text = "ab\0cd\0ef\0gh\0ij\0kl\0mn\0op\0"
+    let mut rounds = 0
+    while rounds < 10 {
+        large_text = large_text + large_text
+        rounds += 1
+    }
+    assert_eq(byte_len(large_text), 24576)
+    assert_eq(send_all_str(stream, large_text)?, 24576)
+    recv_ack(stream)?
+    assert_eq(stream.send("")?, 0)
+    println("TLS string send multi-record NUL ok")
+
+    return Ok(void)
+}
+
+@io
+fn test_tls_string_send() -> void {
+    require(backend_available(), "TLS backend unavailable")
+
+    let ca = unsafe { keel_env_get("KEEL_ECO_TLS_CA") }
+    let cert = unsafe { keel_env_get("KEEL_ECO_TLS_CERT") }
+    let key = unsafe { keel_env_get("KEEL_ECO_TLS_KEY") }
+    require(ca != "" && cert != "" && key != "", "set all TLS fixture paths")
+
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch {
+        require(false, "bind TLS listener")
+        return
+    }
+    defer listener.close()
+    let mut tcp = TcpStream.connect("127.0.0.1", listener.port) catch {
+        require(false, "connect TLS transport")
+        return
+    }
+    let deadline = monotonic_now_ns() + 8000000000
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    let scope = TaskScope.new(manager, Deadline.at_ns(deadline))
+    defer scope.destroy()
+    let server_config = TlsServerConfig { cert_file: cert, key_file: key, deadline_ns: deadline }
+    match scope.spawn(move || {
+        match accept_tls(listener, server_config) {
+            Ok(_) => {},
+            Err(_) => { require(false, "TLS server string send exchange") },
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            tcp.close()
+            require(false, "spawn TLS server")
+        },
+    }
+    let config = TlsClientConfig { hostname: "localhost", ca_file: ca, deadline_ns: deadline }
+    match dial_tls(tcp, config) {
+        Ok(_) => {},
+        Err(_) => { require(false, "TLS client string send exchange") },
+    }
+    assert(scope.join().is_ok())
+    println("TLS string send suite passed")
+}
+
+fn main() -> i64 {
+    test_tls_string_send()
+    return 0
+}

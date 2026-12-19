@@ -64,6 +64,8 @@ class ProgressiveLintTests(CliTest):
             ("b", "0x7fff_ffff_ffff_ffff", True),
             ("b", "9_223_372_036_854_775_807", True),
             ("b", "9223372036854775806", False),
+            ("b", "0O777777777777777777776", False),
+            ("b", "0b" + "1" * 62 + "0", False),
             ("kib", "9007199254740992", True),
             ("mib", "8796093022208", True),
             ("gib", "8589934592", True),
@@ -203,6 +205,11 @@ class ProgressiveLintTests(CliTest):
             @expect(must_use, reason: "exercise unfulfilled expectations")
             fn main() -> i64 { return 0 }
         """)
+        card = json.loads(self.invoke("explain", "E0809"))
+        self.assertIn("Preview", card["invariant"])
+        self.assertIn("@deny", card["invariant"])
+        self.assertIn("experimental", card["wrong"])
+        self.assertIn("fix the lint", card["right"])
         raw = self.invoke("check", "--emit-sema-json", path, status=1)
         diagnostics = json.loads(raw)["diagnostics"]
         self.assertTrue(any(d["code"] == "E0809" and "unfulfilled" in d["message"] for d in diagnostics))
@@ -249,16 +256,24 @@ fn main() -> i64 {{
         args = ("lint", path, "--no-baseline", "--format=agent", "--perf-hints")
         for flags, status in [((), 0), (("--preset=strict",), 1)]:
             with self.subTest(flags=flags):
-                report = json.loads(self.invoke(*args, *flags, status=status))
-                self.assertEqual(report["errors"], [])
-                findings = [item for item in report["warnings"] if item["code"] == "KOV-PERF-001"]
+                *items, summary = map(json.loads, self.invoke(*args, *flags, status=status).splitlines())
+                self.assertEqual(summary["success"], status == 0)
+                findings = [item for item in items if item["code"] == "KOV-PERF-001"]
                 self.assertTrue(findings)
                 for item in findings:
                     self.assertTrue(item["ai_hint"])
-                    if status == 1:
-                        self.assertEqual(item["severity"], "error")
-                    else:
-                        self.assertNotIn("severity", item)
+                    self.assertEqual(item.get("sev"), None if status else "warn")
+
+    def test_check_policy_warning_identities(self):
+        self.source("ticket.kova", """
+            @must_use("keep the ticket")
+            fn ticket() -> i64 { return 1 }
+            pub fn exercise() { ticket() }
+        """)
+        target, = json.loads(self.invoke("check", "--format=json", "."))["targets"]
+        warning, = target["lints"]
+        self.assertEqual((warning["rule"], warning["code"]), ("must_use", "W0109"))
+        self.assertIn("unused value produced by `ticket`", warning["message"])
 
     def test_must_use_struct_and_named_underscore_result(self):
         path = self.source("must_use.kova", """
@@ -324,6 +339,57 @@ fn main() -> i64 {{
         self.assertEqual([item["finding_id"] for item in findings], [item["finding_id"] for item in entries])
         self.assertEqual([item["ack_status"] for item in findings], ["acked_baseline", "unacked"])
 
+    def test_split_baseline_requires_review_even_for_matching_ids(self):
+        path = self.source("split.kova", "pub fn f() -> i64 { let unused = 1; return 2 }")
+        finding, = self.warnings(path, code="W0102")
+        rules = ["W1107", "E0810", "E0712", "E1906", "E0815", "suspicious_float_bitcast_or_const_overflow"]
+        ledger = self.write("kova.baseline.json", json.dumps({
+            "schema_version": 2,
+            "entries": [{"id": finding["finding_id"] if i == 0 else str(i),
+                         "rule": rule, "rel_file": path.name, "status": "confirmed_ok"}
+                        for i, rule in enumerate(rules)],
+        }))
+        report = self.lint(path, "--update-baseline", "--show-acked")
+        self.assertEqual(report["warnings"][0]["ack_status"], "unacked")
+        entries = json.loads(ledger.read_text())["entries"]
+        self.assertCountEqual([entry["rule"] for entry in entries], rules)
+        self.assertTrue(all(entry["status"] == "needs_review" for entry in entries))
+
+    @staticmethod
+    def legacy_id(material):
+        digest = 1469598103934665603
+        for byte in material.encode():
+            digest = ((digest ^ byte) * 1099511628211) & ((1 << 48) - 1)
+        return f"{digest:012x}"
+
+    def test_id_only_split_baseline_requires_explicit_confirmation(self):
+        path = self.source("split.kova", """
+            @pure
+            @no_alloc
+            pub fn overflow() -> i8 { return builtin.lossy_to[i8](300) }
+            @pure
+            @no_alloc
+            pub fn fallback() -> i64 {
+                let value = Some(7)
+                return value ?? 0
+            }
+        """)
+        args = (path, "--ai-hints", "--show-acked")
+        findings = self.warnings(*args)
+        self.assertCountEqual([f["code"] for f in findings], ["W1107", "W1108"])
+        current = next(f["finding_id"] for f in findings if f["code"] == "W1107")
+        legacy = self.legacy_id("split.kova|unreachable_some_fallback|fallback|return value ?? 0")
+        ledger = self.write("kova.baseline.json", json.dumps({
+            "schema_version": 1, "entries": [{"id": current}, {"id": legacy}],
+        }))
+        warnings = self.warnings(*args, "--update-baseline", "--deny-warnings", status=1)
+        self.assertEqual([f["ack_status"] for f in warnings], ["unacked"] * 2)
+        entries = json.loads(ledger.read_text())["entries"]
+        self.assertEqual([e["status"] for e in entries], ["needs_review"] * 2)
+        self.invoke("lint", *args, "--ack-all", status=2)
+        self.lint(*args, "--ack-all", "--reason=reviewed both rules")
+        self.assertEqual([f["ack_status"] for f in self.warnings(*args)], ["acked_baseline"] * 2)
+
     def test_reads_legacy_baseline_and_prunes_only_active_clean_files(self):
         path = self.source("coverage.kova", """
             pub fn sample() -> void {
@@ -331,16 +397,13 @@ fn main() -> i64 {{
             }
         """)
         material = 'coverage.kova|unused_variables|sample|let obsolete = 1'
-        digest = 1469598103934665603
-        for byte in material.encode():
-            digest = ((digest ^ byte) * 1099511628211) & ((1 << 48) - 1)
         legacy = self.write("keel.baseline.json", json.dumps({
             "schema_version": 1,
             "entries": [{
-                "id": f"{digest:012x}", "rule": "unused_variables", "file": path.name,
+                "id": self.legacy_id(material), "rule": "unused_variables", "file": path.name,
                 "symbol": "sample", "reason": "legacy review",
             }, {
-                "id": "inactive", "rule": "silent_catch_swallow", "file": path.name,
+                "id": "inactive", "rule": "production_placeholder", "file": path.name,
                 "symbol": "sample", "reason": "leave inactive rules alone",
             }],
         }))
@@ -394,6 +457,82 @@ fn main() -> i64 {{
         self.assertEqual(self.lint(helper, "--changed")["checked"], 0)
         self.invoke("lint", "--since=nonexistent-lint-test-rev", status=2)
 
+    def test_default_catch_and_arena_warnings_and_scoped_allow(self):
+        path = self.source("defaults.kova", """
+            import std.mem.{ArenaMgr, ByteSize}
+
+            fn fallible() -> Result[void, i64] { return Err(1) }
+
+            @io
+            @allow(W1210, reason: "Scratch lives for one compiler phase")
+            pub fn phase() {
+                let scratch = ArenaMgr.create(ByteSize.b(9223372036854775807))
+                defer scratch.destroy()
+                fallible() catch {}
+            }
+
+            @io
+            pub fn unbounded() {
+                let arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
+                defer arena.destroy()
+            }
+
+            @io
+            pub fn unreleased() -> i64 {
+                let arena = ArenaMgr.create(ByteSize.b(4096))
+                return arena.used()
+            }
+        """)
+        report = self.lint(path)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual([(w["code"], w["line"], w["denied"]) for w in report["warnings"]],
+                         [("W1001", 10, False), ("W1210", 15, False), ("W0108", 21, False)])
+
+    def test_agent_denies_unbounded_arena_constructors(self):
+        path = self.source("arenas.kova", """
+            import std.mem.{ArenaMgr, ByteSize}
+
+            @io
+            pub fn budgets() {
+                let bounded = ArenaMgr.new(ByteSize.b(4096))
+                defer bounded.destroy()
+                let public_arena = ArenaMgr.new(ByteSize.b(9_223_372_036_854_775_807))
+                defer public_arena.destroy()
+                let legacy = ArenaMgr.create(ByteSize.b(9223372036854775807))
+                defer legacy.destroy()
+                if let Some(arena) = ArenaMgr.try_create(ByteSize.b(9223372036854775807)) {
+                    arena.destroy()
+                }
+                let hex_max = ArenaMgr.new(ByteSize.b(0x7FFFFFFFFFFFFFFF))
+                defer hex_max.destroy()
+                let grouped = ArenaMgr.new(ByteSize.b(9223372036_854775807))
+                defer grouped.destroy()
+                let octal = ArenaMgr.new(ByteSize.b(0o777777777777777777777))
+                defer octal.destroy()
+                let binary = ArenaMgr.new(ByteSize.b(0B1111111_11111111_11111111_11111111_11111111_11111111_11111111_11111111))
+                defer binary.destroy()
+                let hex_bounded = ArenaMgr.new(ByteSize.b(0X7fff_ffff_ffff_fffe))
+                defer hex_bounded.destroy()
+                let decimal_bounded = ArenaMgr.new(ByteSize.b(9223372036854775806))
+                defer decimal_bounded.destroy()
+                let named = ArenaMgr.unbounded()
+                defer named.destroy()
+                if let Some(checked) = ArenaMgr.try_unbounded() {
+                    checked.destroy()
+                }
+                let shared_limit = ArenaMgr.unbounded_budget()
+                let another = ArenaMgr.new(shared_limit)
+                defer another.destroy()
+                let _finite = ArenaMgr.scoped(ByteSize.b(4096), || -> i64 { return 1 })
+                let _unbounded = ArenaMgr.scoped(ByteSize.b(9223372036854775807), || -> i64 { return 1 })
+            }
+        """)
+        report = self.lint(path, "--preset=agent", "--no-baseline", status=1)
+        self.assertEqual(report["errors"], [])
+        warnings = [w for w in report["warnings"] if w["code"] == "W1210"]
+        self.assertEqual([w["line"] for w in warnings], [7, 9, 11, 14, 16, 18, 20, 26, 28, 31, 35])
+        self.assertTrue(all(w["denied"] for w in warnings))
+
     def test_agent_rules_and_safe_widening_fix(self):
         path = self.source("agent.kova", """
             import std.mem.{ByteSize, ArenaMgr}
@@ -445,8 +584,8 @@ fn main() -> i64 {{
                 let right = Channel.create(1)
                 defer left.destroy()
                 defer right.destroy()
-                let a = try left.recv()
-                let b = try right.recv()
+                let a = left.recv()?
+                let b = right.recv()?
                 return Ok(a + b)
             }
         """)
@@ -458,13 +597,19 @@ fn main() -> i64 {{
         broken = self.source("broken.kova", "fn broken() -> i64 { return missing }\n")
         valid = self.source("valid.kova", "fn main() -> i64 { let unused = 1; return 0 }\n")
         output = self.invoke("lint", "--format=agent", "--no-baseline", broken, valid, status=1)
-        report = json.loads(output)
+        *items, summary = map(json.loads, output.splitlines())
         self.assertLessEqual(len(output.encode()), 1024)
-        self.assertFalse(report["more"])
-        self.assertEqual([item["code"] for item in report["errors"]], ["E0201"])
-        self.assertEqual(report["errors"][0]["severity"], "error")
-        self.assertIn("W0102", [item["code"] for item in report["warnings"]])
-        self.assertTrue(all("id" in item for item in report["warnings"]))
+        self.assertEqual(summary["schema"], "kova.agent/1")
+        self.assertTrue(summary["complete"])
+        self.assertFalse(summary["success"])
+        self.assertFalse(summary["clean"])
+        self.assertEqual(summary["total_errors"], 1)
+        errors = [item for item in items if item.get("sev") != "warn"]
+        warnings = [item for item in items if item.get("sev") == "warn"]
+        self.assertEqual([item["code"] for item in errors], ["E0201"])
+        self.assertIn("W0102", [item["code"] for item in warnings])
+        self.assertEqual(summary["warning_count"], len(warnings))
+        self.assertTrue(all(item["id"] for item in warnings))
 
     def test_agent_output_is_paged_by_bytes(self):
         path = self.source("many.kova", "fn main() -> i64 {\n" + "".join(
@@ -474,14 +619,18 @@ fn main() -> i64 {{
         while True:
             output = self.invoke("lint", "--format=agent", f"--diagnostic-page={page}", path, "--no-baseline")
             self.assertLessEqual(len(output.encode()), 1024)
-            result = json.loads(output)
-            self.assertEqual(result["page"], page)
-            self.assertEqual(result["errors"], [])
-            findings.extend(result["warnings"])
-            if not result["more"]:
+            *items, summary = map(json.loads, output.splitlines())
+            self.assertEqual(summary["total_errors"], 0)
+            self.assertEqual(summary["warning_count"], 32)
+            self.assertTrue(summary["success"])
+            self.assertFalse(summary["clean"])
+            self.assertTrue(all(d["sev"] == "warn" for d in items))
+            findings.extend(items)
+            if summary["complete"]:
                 break
+            self.assertEqual(summary["next_page"], page + 1)
             page += 1
-            self.assertLess(page, 20)
+            self.assertLess(page, 40)
         self.assertEqual(len([item for item in findings if item["code"] == "W0102"]), 32)
         self.assertEqual(len({item["id"] for item in findings}), len(findings))
         self.assertGreater(page, 1)

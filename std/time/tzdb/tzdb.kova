@@ -18,6 +18,8 @@ const TZDB_MAX_TRANSITIONS: i64 = 65536
 const TZDB_MAX_TYPES: i64 = 256
 const TZDB_MAX_CHARS: i64 = 65536
 const TZDB_MAX_LEAPS: i64 = 1024
+const TZDB_MIN_UTC_OFFSET: i64 = -89999
+const TZDB_MAX_UTC_OFFSET: i64 = 93599
 
 pub enum TzdbErr {
     InvalidVersion,
@@ -160,7 +162,7 @@ fn tzdb_need(data: ByteString, offset: i64, count: i64) -> bool {
     return count <= data.len() - offset
 }
 
-fn read_u32_be(data: ByteString, offset: i64) -> Result[i64, TzdbErr] {
+fn tzdb_read_u32_be(data: ByteString, offset: i64) -> Result[i64, TzdbErr] {
     if !tzdb_need(data, offset, 4) {
         return Err(TzdbErr.MalformedTzif)
     }
@@ -171,15 +173,15 @@ fn read_u32_be(data: ByteString, offset: i64) -> Result[i64, TzdbErr] {
     return Ok(builtin.bitcast[i64](high | mid_high | mid_low | low))
 }
 
-fn read_i32_be(data: ByteString, offset: i64) -> Result[i64, TzdbErr] {
-    let bits = read_u32_be(data, offset)?
+fn tzdb_read_i32_be(data: ByteString, offset: i64) -> Result[i64, TzdbErr] {
+    let bits = tzdb_read_u32_be(data, offset)?
     if bits >= 2147483648 {
         return Ok(bits - 4294967296)
     }
     return Ok(bits)
 }
 
-fn read_i64_be(data: ByteString, offset: i64) -> Result[i64, TzdbErr] {
+fn tzdb_read_i64_be(data: ByteString, offset: i64) -> Result[i64, TzdbErr] {
     if !tzdb_need(data, offset, 8) {
         return Err(TzdbErr.MalformedTzif)
     }
@@ -214,12 +216,12 @@ fn tzif_header(data: ByteString, offset: i64) -> Result[TzifHeader, TzdbErr] {
     if version != 0 && version != 50 && version != 51 && version != 52 {
         return Err(TzdbErr.UnsupportedTzifVersion)
     }
-    let ttisgmtcnt = read_u32_be(data, offset + 20)?
-    let ttisstdcnt = read_u32_be(data, offset + 24)?
-    let leapcnt = read_u32_be(data, offset + 28)?
-    let timecnt = read_u32_be(data, offset + 32)?
-    let typecnt = read_u32_be(data, offset + 36)?
-    let charcnt = read_u32_be(data, offset + 40)?
+    let ttisgmtcnt = tzdb_read_u32_be(data, offset + 20)?
+    let ttisstdcnt = tzdb_read_u32_be(data, offset + 24)?
+    let leapcnt = tzdb_read_u32_be(data, offset + 28)?
+    let timecnt = tzdb_read_u32_be(data, offset + 32)?
+    let typecnt = tzdb_read_u32_be(data, offset + 36)?
+    let charcnt = tzdb_read_u32_be(data, offset + 40)?
     if typecnt <= 0 || typecnt > TZDB_MAX_TYPES ||
     timecnt > TZDB_MAX_TRANSITIONS || charcnt > TZDB_MAX_CHARS ||
     leapcnt > TZDB_MAX_LEAPS ||
@@ -292,30 +294,6 @@ struct LeapRecord {
     correction: i64,
 }
 
-fn leap_correction_at(leaps: []LeapRecord, instant: i64) -> Result[i64, TzdbErr] {
-    if leaps.is_empty() {
-        return Ok(0)
-    }
-    let first = leaps[0]
-    if instant < first.at_unix_secs {
-        if first.correction == 1 || first.correction == -1 {
-            return Ok(0)
-        }
-        return Err(TzdbErr.MalformedTzif)
-    }
-    let mut correction = 0
-    let mut index = 0
-    while index < leaps.len() {
-        let leap = leaps[index]
-        if leap.at_unix_secs > instant {
-            break
-        }
-        correction = leap.correction
-        index += 1
-    }
-    return Ok(correction)
-}
-
 fn parse_tzif_block(data: ByteString, block_start: i64, header: TzifHeader,
     wide: bool,
 ) -> Result[ParsedTzif, TzdbErr] {
@@ -344,7 +322,7 @@ fn read_tzif_block(data: ByteString, block_start: i64, header: TzifHeader, wide:
     let mut index = 0
     while index < transition_count {
         let at = times_start + index * time_size
-        let instant = if wide { read_i64_be(data, at)? } else { read_i32_be(data, at)? }
+        let instant = if wide { tzdb_read_i64_be(data, at)? } else { tzdb_read_i32_be(data, at)? }
         if !first && instant <= previous {
             return Err(TzdbErr.MalformedTzif)
         }
@@ -370,8 +348,8 @@ fn read_tzif_block(data: ByteString, block_start: i64, header: TzifHeader, wide:
     index = 0
     while index < header.typecnt {
         let record = types_start + index * 6
-        let utc_offset = read_i32_be(data, record)?
-        if utc_offset < -89999 || utc_offset > 93599 {
+        let utc_offset = tzdb_read_i32_be(data, record)?
+        if !valid_utc_offset(utc_offset) {
             return Err(TzdbErr.MalformedTzif)
         }
         let is_dst_byte = tzdb_byte(data, record + 4)
@@ -400,17 +378,17 @@ fn read_tzif_block(data: ByteString, block_start: i64, header: TzifHeader, wide:
     let mut previous_correction = 0
     while index < header.leapcnt {
         let at = leap_start + index * (time_size + 4)
-        let occurrence = if wide { read_i64_be(
+        let occurrence = if wide { tzdb_read_i64_be(
             data,
             at,
-        )? } else { read_i32_be(data, at)? }
+        )? } else { tzdb_read_i32_be(data, at)? }
         if occurrence < 0 {
             return Err(TzdbErr.MalformedTzif)
         }
         if !first && occurrence <= previous {
             return Err(TzdbErr.MalformedTzif)
         }
-        let correction = read_i32_be(data, at + time_size)?
+        let correction = tzdb_read_i32_be(data, at + time_size)?
         if first {
             if header.version != 52 && correction != 1 && correction != -1 {
                 return Err(TzdbErr.MalformedTzif)
@@ -453,17 +431,51 @@ fn read_tzif_block(data: ByteString, block_start: i64, header: TzifHeader, wide:
     }
     cursor += header.ttisgmtcnt
 
+    let leap_count = leaps.len()
+    let mut leap_index = 0
+    let mut leap_correction = 0
     index = 0
     while index < transition_count {
         let at = times_start + index * time_size
-        let instant = if wide { read_i64_be(data, at)? } else { read_i32_be(data, at)? }
-        let correction = leap_correction_at(leaps.as_slice(), instant)?
-        let Some(posix_instant) = instant.checked_sub(correction) else {
+        let instant = if wide { tzdb_read_i64_be(data, at)? } else { tzdb_read_i32_be(data, at)? }
+        if leap_count > 0 {
+            while leap_index < leap_count {
+                let leap = leaps.index_get(leap_index)
+                if leap.at_unix_secs > instant {
+                    break
+                }
+                leap_correction = leap.correction
+                leap_index += 1
+            }
+            if leap_index == 0 {
+                let first_leap = leaps.index_get(0)
+                if first_leap.correction != 1 && first_leap.correction != -1 {
+                    return Err(TzdbErr.MalformedTzif)
+                }
+            }
+        }
+        let Some(posix_instant) = instant.checked_sub(leap_correction) else {
             return Err(TzdbErr.TimeOverflow)
+        }
+        let type_index = tzdb_byte(data, indices_start + index)
+        if !transitions.is_empty() {
+            let last_index = transitions.len() - 1
+            let last = transitions.index_get(last_index)
+            if posix_instant < last.at_unix_secs {
+                return Err(TzdbErr.MalformedTzif)
+            }
+            if posix_instant == last.at_unix_secs {
+                transitions.index_set(last_index, Transition {
+                    at_unix_secs: posix_instant,
+                    type_index: type_index,
+                })
+                index += 1
+                continue
+            }
         }
         transitions.try_push(Transition {
             at_unix_secs: posix_instant,
-            type_index: tzdb_byte(data, indices_start + index),
+            type_index: type_index,
         }) catch { return Err(TzdbErr.OutOfMemory) }
         index += 1
     }
@@ -517,6 +529,17 @@ fn posix_char(text: String, index: i64) -> i64 {
 
 fn posix_error() -> TzdbErr {
     return TzdbErr.InvalidFooter
+}
+
+fn valid_utc_offset(offset: i64) -> bool {
+    return offset >= TZDB_MIN_UTC_OFFSET && offset <= TZDB_MAX_UTC_OFFSET
+}
+
+fn validate_posix_utc_offset(offset: i64) -> Result[i64, TzdbErr] {
+    if !valid_utc_offset(offset) {
+        return Err(posix_error())
+    }
+    return Ok(offset)
 }
 
 fn posix_letters_end(text: String, start: i64) -> i64 {
@@ -697,7 +720,7 @@ fn parse_posix_spec(text: String) -> Result[PosixSpec, TzdbErr] {
     let std_offset_west = parse_posix_hms(text, std_name.next)?
     let mut spec = empty_posix_spec()
     spec.present = true
-    spec.std_offset = -std_offset_west.value
+    spec.std_offset = validate_posix_utc_offset(-std_offset_west.value)?
     spec.std_abbreviation = std_name.value
     let mut index = std_offset_west.next
     if index == unsafe { keel_str_byte_len(text) } {
@@ -708,16 +731,16 @@ fn parse_posix_spec(text: String) -> Result[PosixSpec, TzdbErr] {
     spec.dst_abbreviation = dst_name.value
     index = dst_name.next
     if index == unsafe { keel_str_byte_len(text) } {
-        spec.dst_offset = spec.std_offset + 3600
+        spec.dst_offset = validate_posix_utc_offset(spec.std_offset + 3600)?
         return Ok(spec)
     }
     let next = posix_char(text, index)
     if next == 43 || next == 45 || (next >= 48 && next <= 57) {
         let dst_offset_west = parse_posix_hms(text, index)?
-        spec.dst_offset = -dst_offset_west.value
+        spec.dst_offset = validate_posix_utc_offset(-dst_offset_west.value)?
         index = dst_offset_west.next
     } else if next == 44 {
-        spec.dst_offset = spec.std_offset + 3600
+        spec.dst_offset = validate_posix_utc_offset(spec.std_offset + 3600)?
     } else {
         return Err(posix_error())
     }
@@ -1218,18 +1241,62 @@ fn model_digest(version: String, zones: []Zone, aliases: []String, mut targets: 
     return Ok(digest + "")
 }
 
-fn resolve_link_target(mut links: HashMap[String, String], alias: String) -> Option[String] {
-    let mut current = alias
-    let mut remaining = TZDB_MAX_LINKS
-    while remaining > 0 {
-        let Some(target) = links.get(current) else { return Some(current) }
-        current = target[0]
-        remaining -= 1
+fn validate_links(mut db: Tzdb) -> Result[void, TzdbErr] {
+    let link_count = db.link_aliases.len()
+    if link_count == 0 {
+        return Ok(void)
     }
-    if links.contains(current) {
-        return None
+    let mut states = Vec[i64].try_with_capacity(link_count) catch {
+        return Err(TzdbErr.OutOfMemory)
     }
-    return Some(current)
+    defer states.drop()
+    let mut index = 0
+    while index < link_count {
+        states.try_push(0) catch { return Err(TzdbErr.OutOfMemory) }
+        index += 1
+    }
+    let mut path = Vec[i64].try_with_capacity(link_count) catch {
+        return Err(TzdbErr.OutOfMemory)
+    }
+    defer path.drop()
+
+    let mut start = 0
+    while start < link_count {
+        if states.index_get(start) == 2 {
+            start += 1
+            continue
+        }
+        path.clear()
+        let mut current = start
+        while true {
+            let state = states.index_get(current)
+            if state == 2 {
+                break
+            }
+            if state == 1 {
+                return Err(TzdbErr.InvalidLink)
+            }
+            states.index_set(current, 1)
+            let Some(entry) = db.links.get_index(current) else {
+                return Err(TzdbErr.InvalidLink)
+            }
+            path.try_push(current) catch { return Err(TzdbErr.OutOfMemory) }
+            if db.by_name.contains(entry.value) {
+                break
+            }
+            let Some(next_index) = db.links.index_of(entry.value) else {
+                return Err(TzdbErr.InvalidLink)
+            }
+            current = next_index
+        }
+        let mut path_index = 0
+        while path_index < path.len() {
+            states.index_set(path.index_get(path_index), 2)
+            path_index += 1
+        }
+        start += 1
+    }
+    return Ok(void)
 }
 
 fn link_target_owned(mut links: HashMap[String, String], alias: String) -> Option[String] {
@@ -1375,37 +1442,11 @@ fn build_tzdb(
         if db.links.contains(link.alias) {
             return Err(TzdbErr.DuplicateLink)
         }
-        if !db.by_name.contains(link.target) && !db.links.contains(link.target) {
-            let mut later = index + 1
-            let mut found = false
-            while later < links_input.len() {
-                let candidate = links_input[later]
-                if candidate.alias == link.target {
-                    found = true
-                    break
-                }
-                later += 1
-            }
-            if !found {
-                return Err(TzdbErr.InvalidLink)
-            }
-        }
         db.link_aliases.try_push(link.alias + "") catch { return Err(TzdbErr.OutOfMemory) }
         let _ = db.links.insert(link.alias, link.target)
         index += 1
     }
-    index = 0
-    while index < db.link_aliases.len() {
-        let alias = db.link_aliases[index]
-        let Some(target) = resolve_link_target(
-            mut db.links,
-            alias,
-        ) else { return Err(TzdbErr.InvalidLink) }
-        if !db.by_name.contains(target) {
-            return Err(TzdbErr.InvalidLink)
-        }
-        index += 1
-    }
+    validate_links(mut db)?
     db.link_aliases.sort_by_no_suspend(less_string)
 
     db.source_digest = {
@@ -1651,9 +1692,13 @@ fn previous_transition_type(zone: ZoneView, transition_index: i64) -> Result[Off
     return zone_type_at(zone, previous.type_index)
 }
 
-fn transition_in_gap_window(mut offsets: Vec[i64], nominal_secs: i64,
-    transition_secs: i64,
-) -> bool {
+struct GapWindow {
+    found: bool,
+    lower: i64,
+    upper: i64,
+}
+
+fn gap_utc_window(offsets: []i64, nominal_secs: i64) -> GapWindow {
     let mut lower = 0
     let mut upper = 0
     let mut found = false
@@ -1678,18 +1723,36 @@ fn transition_in_gap_window(mut offsets: Vec[i64], nominal_secs: i64,
         }
         index += 1
     }
-    return found && transition_secs >= lower && transition_secs <= upper
+    return GapWindow { found: found, lower: lower, upper: upper }
 }
 
 fn transition_gap(zone: ZoneView, mut offsets: Vec[i64],
     nominal_secs: i64,
 ) -> Result[Option[GapInfo], TzdbErr] {
-    let mut index = 0
-    while index < zone.transition_count() {
+    let count = zone.transition_count()
+    if count == 0 {
+        return Ok(None)
+    }
+    let window = gap_utc_window(offsets.as_slice(), nominal_secs)
+    if !window.found {
+        return Ok(None)
+    }
+    let mut low = 0
+    let mut high = count
+    while low < high {
+        let middle = low + (high - low) / 2
+        let transition = zone.slot[0].transitions.index_get(middle)
+        if transition.at_unix_secs < window.lower {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    let mut index = low
+    while index < count {
         let transition = zone.slot[0].transitions.index_get(index)
-        if !transition_in_gap_window(mut offsets, nominal_secs, transition.at_unix_secs) {
-            index += 1
-            continue
+        if transition.at_unix_secs > window.upper {
+            break
         }
         let before = previous_transition_type(zone, index)?
         let after = zone_type_at(zone, transition.type_index)?

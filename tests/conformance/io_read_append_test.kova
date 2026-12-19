@@ -1,0 +1,314 @@
+package tests.conformance.io_read_append_test
+
+import std.bytes.{Bytes}
+import std.io.{Reader, IoErr, read_append}
+import std.mem.{ByteSize, ArenaMgr}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+extern "C" fn keel_coro_yield()
+
+struct DirectCheckReader {
+    expected_addr: usize,
+    expected_cap: i64,
+    remaining: i64,
+    seed: i64,
+    calls: i64,
+}
+
+impl Reader for DirectCheckReader {
+    fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        self.calls += 1
+        assert_msg(builtin.addr(dst.as_ptr()) == self.expected_addr, "read_append did not write directly into reserved dst storage")
+        assert_eq(dst.len(), self.expected_cap)
+        let count = if dst.len() < self.remaining { dst.len() } else { self.remaining }
+        let mut i = 0
+        while i < count {
+            dst[i] = builtin.lossy_to[u8]((self.seed + i) & 255)
+            i += 1
+        }
+        self.seed += count
+        self.remaining -= count
+        return Ok(builtin.lossy_to[usize](count))
+    }
+}
+
+struct ShortAndEofReader {
+    chunks_left: i64,
+    chunk_size: i64,
+    calls: i64,
+}
+
+impl Reader for ShortAndEofReader {
+    fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        self.calls += 1
+        if self.chunks_left <= 0 { return Ok(0) }
+        let count = if dst.len() < self.chunk_size { dst.len() } else { self.chunk_size }
+        let mut i = 0
+        while i < count {
+            dst[i] = builtin.lossy_to[u8](97 + i)
+            i += 1
+        }
+        self.chunks_left -= 1
+        return Ok(builtin.lossy_to[usize](count))
+    }
+}
+
+struct DirtyErrorReader {
+    calls: i64,
+}
+
+impl Reader for DirtyErrorReader {
+    fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        self.calls += 1
+        if dst.len() >= 2 {
+            dst[0] = 88
+            dst[1] = 89
+        }
+        return Err(IoErr.Canceled)
+    }
+}
+
+struct OverCountReader {
+    calls: i64,
+}
+
+impl Reader for OverCountReader {
+    fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        self.calls += 1
+        if dst.len() > 0 {
+            dst[0] = 90
+        }
+        return Ok(builtin.lossy_to[usize](dst.len() + 1))
+    }
+}
+
+struct CountingReader {
+    calls: i64,
+}
+
+impl Reader for CountingReader {
+    fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        self.calls += 1
+        if dst.len() > 0 {
+            dst[0] = 65
+            return Ok(1)
+        }
+        return Ok(0)
+    }
+}
+
+struct SuspendingReader {
+    expected_addr: usize,
+    calls: i64,
+}
+
+impl Reader for SuspendingReader {
+    fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        self.calls += 1
+        assert_msg(builtin.addr(dst.as_ptr()) == self.expected_addr, "suspending read target must point directly into dst")
+        assert_msg(dst.len() >= 6, "suspending read target too small")
+        dst[0] = 115
+        dst[1] = 117
+        unsafe { keel_coro_yield() }
+        assert_msg(builtin.addr(dst.as_ptr()) == self.expected_addr, "dst address changed across yield")
+        dst[2] = 115
+        dst[3] = 112
+        unsafe { keel_coro_yield() }
+        dst[4] = 101
+        dst[5] = 110
+        return Ok(6)
+    }
+}
+
+@test("read_append reads 1B, 64B, and 4096B directly into reserved Bytes without extra allocation")
+fn test_direct_read_sizes_and_zero_alloc() {
+    let mut dst = Bytes.with_capacity(8192)
+    defer dst.drop()
+    let prefix = "pre:"
+    dst.append_str(prefix) catch { assert_msg(false, "append prefix failed") }
+    assert_eq(dst.len(), 4)
+
+    let alloc_before = unsafe { keel_rt_audit_alloc_total() }
+
+    // 1B direct read
+    let mut r1 = DirectCheckReader {
+        expected_addr: builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](dst.len()),
+        expected_cap: 1,
+        remaining: 1,
+        seed: 10,
+        calls: 0,
+    }
+    let n1 = read_append(mut r1, mut dst, 1) catch { assert_msg(false, "1B read failed"); return }
+    assert_eq(builtin.lossy_to[i64](n1), 1)
+    assert_eq(r1.calls, 1)
+    assert_eq(dst.len(), 5)
+    assert_eq(dst.at(4) ?? 0, 10)
+
+    // 64B direct read
+    let mut r64 = DirectCheckReader {
+        expected_addr: builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](dst.len()),
+        expected_cap: 64,
+        remaining: 64,
+        seed: 20,
+        calls: 0,
+    }
+    let n64 = read_append(mut r64, mut dst, 64) catch { assert_msg(false, "64B read failed"); return }
+    assert_eq(builtin.lossy_to[i64](n64), 64)
+    assert_eq(r64.calls, 1)
+    assert_eq(dst.len(), 69)
+
+    // 4096B direct read (limit > 4096 still caps single read at 4096)
+    let mut r4096 = DirectCheckReader {
+        expected_addr: builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](dst.len()),
+        expected_cap: 4096,
+        remaining: 5000,
+        seed: 30,
+        calls: 0,
+    }
+    let n4096 = read_append(mut r4096, mut dst, 5000) catch { assert_msg(false, "4096B read failed"); return }
+    assert_eq(builtin.lossy_to[i64](n4096), 4096)
+    assert_eq(r4096.calls, 1)
+    assert_eq(dst.len(), 4165)
+
+    // Existing capacity: zero heap allocations during all three reads.
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, alloc_before)
+
+    // Verify prefix and payload integrity.
+    assert_msg(dst.starts_with(prefix.as_bytes()), "prefix corrupted")
+    let mut i = 0
+    while i < 64 {
+        assert_eq(dst.at(5 + i) ?? 0, builtin.lossy_to[u8]((20 + i) & 255))
+        i += 1
+    }
+    let mut j = 0
+    while j < 4096 {
+        assert_eq(dst.at(69 + j) ?? 0, builtin.lossy_to[u8]((30 + j) & 255))
+        j += 1
+    }
+}
+
+@test("read_append handles short read, EOF, zero limit, and negative limit")
+fn test_short_read_eof_and_limits() {
+    let mut dst = Bytes.with_capacity(64)
+    defer dst.drop()
+    dst.append_str("hi:") catch { assert_msg(false, "append prefix failed") }
+
+    let mut reader = ShortAndEofReader { chunks_left: 1, chunk_size: 4, calls: 0 }
+
+    // Negative limit must fail without calling reader.
+    assert(match read_append(mut reader, mut dst, -1) {
+        Err(IoErr.InvalidInput) => true,
+        _ => false,
+    })
+    assert_eq(reader.calls, 0)
+    assert_eq(dst.len(), 3)
+
+    // Zero limit must succeed with 0 without calling reader.
+    assert(match read_append(mut reader, mut dst, 0) {
+        Ok(0) => true,
+        _ => false,
+    })
+    assert_eq(reader.calls, 0)
+    assert_eq(dst.len(), 3)
+
+    // Short read: request 32 bytes, reader provides 4 bytes.
+    let expected = "hi:abcd"
+    let n = read_append(mut reader, mut dst, 32) catch { assert_msg(false, "short read failed"); return }
+    assert_eq(builtin.lossy_to[i64](n), 4)
+    assert_eq(reader.calls, 1)
+    assert_eq(dst.len(), 7)
+    assert_msg(dst.eq(expected.as_bytes()), "short read output mismatch")
+
+    // EOF: reader returns 0, length and content stay unchanged.
+    let eof = read_append(mut reader, mut dst, 32) catch { assert_msg(false, "EOF read failed"); return }
+    assert_eq(builtin.lossy_to[i64](eof), 0)
+    assert_eq(reader.calls, 2)
+    assert_eq(dst.len(), 7)
+    assert_msg(dst.eq(expected.as_bytes()), "EOF modified dst")
+}
+
+@test("read_append preserves prefix and hides reusable tail on error and malicious count")
+fn test_error_malicious_count_and_reusable_tail() {
+    let mut dst = Bytes.with_capacity(64)
+    defer dst.drop()
+    dst.append_str("prefixTAIL_SECRET") catch { assert_msg(false, "append failed") }
+    dst.set_len(6)
+    let prefix = "prefix"
+    assert_msg(dst.eq(prefix.as_bytes()), "truncate failed")
+
+    // Reader writes into spare tail then returns an error.
+    let mut err_reader = DirtyErrorReader { calls: 0 }
+    assert(match read_append(mut err_reader, mut dst, 16) {
+        Err(IoErr.Canceled) => true,
+        _ => false,
+    })
+    assert_eq(err_reader.calls, 1)
+    assert_eq(dst.len(), 6)
+    assert_msg(dst.eq(prefix.as_bytes()), "error altered prefix or exposed tail")
+
+    // Malicious reader reports count > capacity.
+    let mut bad_reader = OverCountReader { calls: 0 }
+    assert(match read_append(mut bad_reader, mut dst, 8) {
+        Err(IoErr.InvalidInput) => true,
+        _ => false,
+    })
+    assert_eq(bad_reader.calls, 1)
+    assert_eq(dst.len(), 6)
+    assert_msg(dst.eq(prefix.as_bytes()), "malicious count altered prefix or exposed tail")
+
+    // Subsequent valid short read publishes only its newly written bytes.
+    let mut ok_reader = ShortAndEofReader { chunks_left: 1, chunk_size: 2, calls: 0 }
+    let n = read_append(mut ok_reader, mut dst, 16) catch { assert_msg(false, "follow-up read failed"); return }
+    assert_eq(builtin.lossy_to[i64](n), 2)
+    assert_eq(dst.len(), 8)
+    let after = "prefixab"
+    assert_msg(dst.eq(after.as_bytes()), "follow-up read exposed stale tail")
+}
+
+@test("read_append returns OutOfMemory without calling reader and preserves prefix")
+fn test_oom_does_not_call_reader() {
+    let tiny = ArenaMgr.new(ByteSize.b(16))
+    defer tiny.destroy()
+    let mut empty_dst = Bytes.new_in(tiny)
+    defer empty_dst.drop()
+    let mut reader = CountingReader { calls: 0 }
+
+    assert(match read_append(mut reader, mut empty_dst, 32) {
+        Err(IoErr.OutOfMemory) => true,
+        _ => false,
+    })
+    assert_eq(reader.calls, 0)
+    assert_eq(empty_dst.len(), 0)
+
+    let small = ArenaMgr.new(ByteSize.b(256))
+    defer small.destroy()
+    let mut prefixed = Bytes.new_in(small)
+    defer prefixed.drop()
+    let keep = "keep"
+    prefixed.append_str(keep) catch { assert_msg(false, "append prefix in small arena failed") }
+
+    assert(match read_append(mut reader, mut prefixed, 4096) {
+        Err(IoErr.OutOfMemory) => true,
+        _ => false,
+    })
+    assert_eq(reader.calls, 0)
+    assert_eq(prefixed.len(), 4)
+    assert_msg(prefixed.eq(keep.as_bytes()), "OOM corrupted existing prefix")
+}
+
+@test("read_append keeps destination storage valid across suspending reader")
+fn test_suspending_reader() {
+    let mut dst = Bytes.with_capacity(64)
+    defer dst.drop()
+    dst.append_str("hdr:") catch { assert_msg(false, "append header failed") }
+
+    let expected_addr = builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](dst.len())
+    let mut reader = SuspendingReader { expected_addr: expected_addr, calls: 0 }
+
+    let n = read_append(mut reader, mut dst, 16) catch { assert_msg(false, "suspending read failed"); return }
+    assert_eq(builtin.lossy_to[i64](n), 6)
+    assert_eq(reader.calls, 1)
+    assert_eq(dst.len(), 10)
+    let expected = "hdr:suspen"
+    assert_msg(dst.eq(expected.as_bytes()), "suspending read payload mismatch")
+}

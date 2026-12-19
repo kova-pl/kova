@@ -1,0 +1,336 @@
+//! Targeted unit tests for RFC 1952 Gzip FHCRC logical `[start, end)` range validation.
+
+package tests.std_compress.gzip_header_range_test
+
+import std.bytes.{Bytes}
+import std.compress
+
+fn fail_bytes() -> Bytes {
+    assert_eq(0, 1)
+    return Bytes.new()
+}
+
+fn push_u8(mut b: Bytes, v: i64) -> void {
+    b.push_byte(builtin.lossy_to[u8](v & 255)) catch { assert_eq(0, 1) }
+}
+
+fn push_le16(mut b: Bytes, v: i64) -> void {
+    push_u8(mut b, v & 255)
+    push_u8(mut b, (v >> 8) & 255)
+}
+
+fn push_le32(mut b: Bytes, v: u32) -> void {
+    let val = builtin.to[i64](v)
+    push_u8(mut b, val & 255)
+    push_u8(mut b, (val >> 8) & 255)
+    push_u8(mut b, (val >> 16) & 255)
+    push_u8(mut b, (val >> 24) & 255)
+}
+
+fn append_header_prefix(
+    mut out: Bytes,
+    use_extra: bool,
+    use_name: bool,
+    use_comment: bool,
+    use_hcrc: bool,
+) -> void {
+    let mut flg = 0
+    if use_hcrc {
+        flg |= 2
+    }
+    if use_extra {
+        flg |= 4
+    }
+    if use_name {
+        flg |= 8
+    }
+    if use_comment {
+        flg |= 16
+    }
+    // 10-byte RFC 1952 fixed header: ID1, ID2, CM=8, FLG, MTIME(4), XFL, OS
+    push_u8(mut out, 0x1f)
+    push_u8(mut out, 0x8b)
+    push_u8(mut out, 8)
+    push_u8(mut out, flg)
+    push_u8(mut out, 0)
+    push_u8(mut out, 0)
+    push_u8(mut out, 0)
+    push_u8(mut out, 0)
+    push_u8(mut out, 0)
+    push_u8(mut out, 0xff)
+
+    // Each optional field adds >= 8 bytes so total header length is >= 18 bytes
+    // before FHCRC, ensuring truncation tests reach the FHCRC parser directly.
+    if use_extra {
+        push_le16(mut out, 6)
+        out.append_str("KV05EX") catch { assert_eq(0, 1) }
+    }
+    if use_name {
+        out.append_str("range-hdr.txt") catch { assert_eq(0, 1) }
+        push_u8(mut out, 0)
+    }
+    if use_comment {
+        out.append_str("fhcrc-range-check") catch { assert_eq(0, 1) }
+        push_u8(mut out, 0)
+    }
+}
+
+fn build_gzip_member(
+    payload: []u8,
+    use_extra: bool,
+    use_name: bool,
+    use_comment: bool,
+    use_hcrc: bool,
+    corrupt_hcrc: bool,
+) -> Bytes {
+    let mut out = Bytes.with_capacity(128)
+    append_header_prefix(mut out, use_extra, use_name, use_comment, use_hcrc)
+    if use_hcrc {
+        let hcrc = builtin.to[i64](crc32_ieee_bytes(out.as_slice(), 0, out.len())) & 0xffff
+        let wire_hcrc = if corrupt_hcrc { hcrc ^ 0x0001 } else { hcrc }
+        push_le16(mut out, wire_hcrc)
+    }
+    deflate_compress_into(mut out, payload, 0, payload.len()) catch { assert_eq(0, 1) }
+    let crc = crc32_ieee_bytes(payload, 0, payload.len())
+    let isize = builtin.lossy_to[u32](payload.len())
+    push_le32(mut out, crc)
+    push_le32(mut out, isize)
+    return out
+}
+
+fn compute_header_prefix_len(use_extra: bool, use_name: bool, use_comment: bool) -> i64 {
+    let mut hdr = Bytes.with_capacity(64)
+    defer hdr.drop()
+    append_header_prefix(mut hdr, use_extra, use_name, use_comment, true)
+    return hdr.len()
+}
+
+fn build_padded_buffer(prefix_len: i64, prefix_byte: i64, body: []u8, suffix: []u8) -> Bytes {
+    let mut buf = Bytes.with_capacity(prefix_len + body.len() + suffix.len())
+    let mut i = 0
+    while i < prefix_len {
+        push_u8(mut buf, prefix_byte)
+        i += 1
+    }
+    buf.append_bytes(body) catch { assert_eq(0, 1) }
+    buf.append_bytes(suffix) catch { assert_eq(0, 1) }
+    return buf
+}
+
+fn expect_ok_payload(input: []u8, start: i64, end: i64, expected: []u8) -> void {
+    let mut out = Bytes.new()
+    defer out.drop()
+    gzip_decompress_into(mut out, input, start, end, DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    assert(out.eq(expected))
+}
+
+fn expect_malformed(input: []u8, start: i64, end: i64) -> void {
+    let mut out = Bytes.new()
+    defer out.drop()
+    let res = gzip_decompress_into(mut out, input, start, end, DecompressLimits.default())
+    let ok = match res {
+        Err(CompressErr.Malformed) => true,
+        _ => false,
+    }
+    assert(ok)
+}
+
+fn expect_checksum_mismatch(input: []u8, start: i64, end: i64) -> void {
+    let mut out = Bytes.new()
+    defer out.drop()
+    let res = gzip_decompress_into(mut out, input, start, end, DecompressLimits.default())
+    let ok = match res {
+        Err(CompressErr.ChecksumMismatch) => true,
+        _ => false,
+    }
+    assert(ok)
+}
+
+fn verify_valid_fhcrc_in_range(use_extra: bool, use_name: bool, use_comment: bool) -> void {
+    let payload = Bytes.from_str("gzip-fhcrc-valid-range-payload") catch { fail_bytes() }
+    defer payload.drop()
+    let member = build_gzip_member(payload.as_slice(), use_extra, use_name, use_comment, true, false)
+    defer member.drop()
+
+    let suffix = Bytes.from_str("TRAILING-NOISE-BYTES") catch { fail_bytes() }
+    defer suffix.drop()
+
+    let prefix_len = 7
+    let mut buf = build_padded_buffer(prefix_len, 0xaa, member.as_slice(), suffix.as_slice())
+    defer buf.drop()
+    let start = prefix_len
+    let end = prefix_len + member.len()
+
+    expect_ok_payload(buf.as_slice(), start, end, payload.as_slice())
+
+    // Mutate bytes strictly outside [start, end) and verify decoding is unaffected.
+    buf.set(0, builtin.lossy_to[u8](0x1f)) catch { assert_eq(0, 1) }
+    buf.set(start - 1, builtin.lossy_to[u8](0x55)) catch { assert_eq(0, 1) }
+    buf.set(end, builtin.lossy_to[u8](0x00)) catch { assert_eq(0, 1) }
+    buf.set(end + 1, builtin.lossy_to[u8](0xff)) catch { assert_eq(0, 1) }
+    expect_ok_payload(buf.as_slice(), start, end, payload.as_slice())
+}
+
+fn verify_corrupt_fhcrc_in_range(use_extra: bool, use_name: bool, use_comment: bool) -> void {
+    let payload = Bytes.from_str("gzip-fhcrc-bad-checksum") catch { fail_bytes() }
+    defer payload.drop()
+    let member = build_gzip_member(payload.as_slice(), use_extra, use_name, use_comment, true, true)
+    defer member.drop()
+
+    let suffix = Bytes.from_str("OUT-OF-RANGE-SUFFIX") catch { fail_bytes() }
+    defer suffix.drop()
+
+    let prefix_len = 5
+    let mut buf = build_padded_buffer(prefix_len, 0x33, member.as_slice(), suffix.as_slice())
+    defer buf.drop()
+    let start = prefix_len
+    let end = prefix_len + member.len()
+
+    expect_checksum_mismatch(buf.as_slice(), start, end)
+
+    // Mutating bytes outside [start, end) must not alter ChecksumMismatch classification.
+    buf.set(start - 1, builtin.lossy_to[u8](0xee)) catch { assert_eq(0, 1) }
+    buf.set(end, builtin.lossy_to[u8](0x12)) catch { assert_eq(0, 1) }
+    buf.set(end + 1, builtin.lossy_to[u8](0x34)) catch { assert_eq(0, 1) }
+    expect_checksum_mismatch(buf.as_slice(), start, end)
+}
+
+fn verify_truncated_fhcrc_case(
+    use_extra: bool,
+    use_name: bool,
+    use_comment: bool,
+    fhcrc_bytes_in_range: i64,
+) -> void {
+    let payload = Bytes.from_str("gzip-fhcrc-truncated-boundary") catch { fail_bytes() }
+    defer payload.drop()
+
+    // Full valid gzip member whose bytes beyond `end` still exist in the backing buffer.
+    let valid_member = build_gzip_member(payload.as_slice(), use_extra, use_name, use_comment, true, false)
+    defer valid_member.drop()
+
+    let hdr_len = compute_header_prefix_len(use_extra, use_name, use_comment)
+    assert(hdr_len >= 18)
+
+    let prefix_len = 6
+    let empty_suffix = Bytes.new()
+    defer empty_suffix.drop()
+    let mut buf = build_padded_buffer(prefix_len, 0x77, valid_member.as_slice(), empty_suffix.as_slice())
+    defer buf.drop()
+
+    let start = prefix_len
+    let end = prefix_len + hdr_len + fhcrc_bytes_in_range
+    assert(end + 2 <= buf.len())
+
+    // Case 1: Backing bytes immediately after `end` are the valid remaining FHCRC + deflate + trailer.
+    expect_malformed(buf.as_slice(), start, end)
+
+    // Case 2: Flip the out-of-range FHCRC byte(s) so an out-of-range read would see a bad checksum.
+    // Result must still be Malformed (never ChecksumMismatch).
+    let fhcrc_pos = prefix_len + hdr_len
+    let orig_lo = buf.at(fhcrc_pos) ?? (builtin.lossy_to[u8](0))
+    let orig_hi = buf.at(fhcrc_pos + 1) ?? (builtin.lossy_to[u8](0))
+    if fhcrc_bytes_in_range == 0 {
+        buf.set(fhcrc_pos, builtin.lossy_to[u8](builtin.to[i64](orig_lo) ^ 0xff)) catch { assert_eq(0, 1) }
+        buf.set(fhcrc_pos + 1, builtin.lossy_to[u8](builtin.to[i64](orig_hi) ^ 0xff)) catch { assert_eq(0, 1) }
+    } else {
+        buf.set(fhcrc_pos + 1, builtin.lossy_to[u8](builtin.to[i64](orig_hi) ^ 0xff)) catch { assert_eq(0, 1) }
+    }
+    expect_malformed(buf.as_slice(), start, end)
+
+    // Case 3: Mutate prefix before `start` and overwrite suffix after `end` with 0x00 and 0xff.
+    buf.set(0, builtin.lossy_to[u8](0xff)) catch { assert_eq(0, 1) }
+    buf.set(start - 1, builtin.lossy_to[u8](0x00)) catch { assert_eq(0, 1) }
+    buf.set(end, builtin.lossy_to[u8](0x00)) catch { assert_eq(0, 1) }
+    buf.set(end + 1, builtin.lossy_to[u8](0x00)) catch { assert_eq(0, 1) }
+    expect_malformed(buf.as_slice(), start, end)
+
+    buf.set(end, builtin.lossy_to[u8](0xff)) catch { assert_eq(0, 1) }
+    buf.set(end + 1, builtin.lossy_to[u8](0xff)) catch { assert_eq(0, 1) }
+    expect_malformed(buf.as_slice(), start, end)
+}
+
+fn verify_multi_member_second_fhcrc_truncated() -> void {
+    let p1 = Bytes.from_str("first-member-ok") catch { fail_bytes() }
+    defer p1.drop()
+    let p2 = Bytes.from_str("second-member-truncated-fhcrc") catch { fail_bytes() }
+    defer p2.drop()
+
+    let m1 = build_gzip_member(p1.as_slice(), false, true, false, true, false)
+    defer m1.drop()
+    let m2 = build_gzip_member(p2.as_slice(), true, true, true, true, false)
+    defer m2.drop()
+
+    let m2_hdr_len = compute_header_prefix_len(true, true, true)
+    assert(m2_hdr_len >= 18)
+
+    let prefix_len = 4
+    let mut buf = Bytes.with_capacity(prefix_len + m1.len() + m2.len() + 8)
+    defer buf.drop()
+    let mut i = 0
+    while i < prefix_len {
+        push_u8(mut buf, 0x99)
+        i += 1
+    }
+    buf.append_bytes(m1.as_slice()) catch { assert_eq(0, 1) }
+    buf.append_bytes(m2.as_slice()) catch { assert_eq(0, 1) }
+
+    let start = prefix_len
+    let m2_fhcrc_pos = prefix_len + m1.len() + m2_hdr_len
+
+    // Truncate second member right before FHCRC (0 bytes left) and mid-FHCRC (1 byte left).
+    expect_malformed(buf.as_slice(), start, m2_fhcrc_pos)
+    expect_malformed(buf.as_slice(), start, m2_fhcrc_pos + 1)
+
+    // Corrupt out-of-range FHCRC byte on the second member; both truncated ranges remain Malformed.
+    let hi = buf.at(m2_fhcrc_pos + 1) ?? (builtin.lossy_to[u8](0))
+    buf.set(m2_fhcrc_pos + 1, builtin.lossy_to[u8](builtin.to[i64](hi) ^ 0xff)) catch { assert_eq(0, 1) }
+    expect_malformed(buf.as_slice(), start, m2_fhcrc_pos)
+    expect_malformed(buf.as_slice(), start, m2_fhcrc_pos + 1)
+}
+
+@test("gzip valid FHCRC decodes across optional headers and ignores out-of-range bytes")
+fn test_gzip_valid_fhcrc_with_explicit_range() -> void {
+    verify_valid_fhcrc_in_range(false, false, false)
+    verify_valid_fhcrc_in_range(true, false, false)
+    verify_valid_fhcrc_in_range(false, true, false)
+    verify_valid_fhcrc_in_range(false, false, true)
+    verify_valid_fhcrc_in_range(true, true, true)
+}
+
+@test("gzip corrupted FHCRC within declared range returns ChecksumMismatch")
+fn test_gzip_corrupt_fhcrc_with_explicit_range() -> void {
+    verify_corrupt_fhcrc_in_range(false, false, false)
+    verify_corrupt_fhcrc_in_range(true, false, false)
+    verify_corrupt_fhcrc_in_range(false, true, false)
+    verify_corrupt_fhcrc_in_range(false, false, true)
+    verify_corrupt_fhcrc_in_range(true, true, true)
+}
+
+@test("gzip truncated FHCRC returns Malformed regardless of out-of-range buffer bytes")
+fn test_gzip_truncated_fhcrc_bounds() -> void {
+    verify_truncated_fhcrc_case(true, false, false, 0)
+    verify_truncated_fhcrc_case(true, false, false, 1)
+    verify_truncated_fhcrc_case(false, true, false, 0)
+    verify_truncated_fhcrc_case(false, true, false, 1)
+    verify_truncated_fhcrc_case(false, false, true, 0)
+    verify_truncated_fhcrc_case(false, false, true, 1)
+    verify_truncated_fhcrc_case(true, true, true, 0)
+    verify_truncated_fhcrc_case(true, true, true, 1)
+}
+
+@test("gzip multi-member truncated FHCRC respects declared logical range")
+fn test_gzip_multi_member_truncated_fhcrc() -> void {
+    verify_multi_member_second_fhcrc_truncated()
+}
+
+fn main() -> i64 {
+    test_gzip_valid_fhcrc_with_explicit_range()
+    test_gzip_corrupt_fhcrc_with_explicit_range()
+    test_gzip_truncated_fhcrc_bounds()
+    test_gzip_multi_member_truncated_fhcrc()
+    println("PASS gzip FHCRC logical range validation")
+    return 0
+}

@@ -1,8 +1,10 @@
 package stage1.opt.input_discovery_index
 
-import std.bytes.{Bytes}
-import std.collections.{HashMap, HashSet, Vec}
-import std.crypto.{sha256_hex_bytes_buf}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import std.encoding.{ByteString}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
+import std.crypto.{sha256_hex_bytes}
 import std.fmt.{fmt_i64}
 import build_cas
 import std.text.scan.{byte_at, byte_len, byte_slice, ends_with, starts_with}
@@ -29,10 +31,10 @@ pub struct InputDirectoryEntry {
 
 pub struct InputDiscoveryBackend {
     // Append direct child names. Return false for a missing search directory.
-    pub list: fn(String, String, Vec[InputDirectoryEntry]) -> Result[bool, String],
+    pub list: fn(String, String, DomainVec[InputDirectoryEntry]) -> Result[bool, String],
     pub observe: fn(String, String) -> Result[InputFileStamp, String],
     // Read a confined regular file, returning a buffer owned by the caller.
-    pub read: fn(String, String, i64) -> Result[Bytes, String],
+    pub read: fn(String, String, i64) -> Result[DomainBytes, String],
 }
 
 pub struct InputDiscoveryOptions {
@@ -40,7 +42,7 @@ pub struct InputDiscoveryOptions {
     // opt out. now_ns uses the same clock as the file timestamps.
     pub metadata_reliable: bool = false,
     pub watcher_overflow: bool = false,
-    pub dirty_paths: Option[HashSet[String]] = None,
+    pub dirty_paths: Option[DomainSet[String]] = None,
     pub now_ns: i64,
     pub max_file_bytes: i64,
 }
@@ -53,10 +55,10 @@ struct IndexedInput {
 
 pub struct InputDiscoverySnapshot {
     root: String,
-    files: HashMap[String, IndexedInput],
-    directories: HashMap[String, String],
+    files: DomainMap[String, IndexedInput],
+    directories: DomainMap[String, String],
     verified_metadata: bool,
-    pub diagnostics: Vec[String],
+    pub diagnostics: DomainVec[String],
     pub digest: String,
     pub files_reused: i64,
     pub full_reads: i64,
@@ -79,7 +81,7 @@ impl InputDiscoverySnapshot {
     }
 }
 
-fn frame(data: Bytes, value: String) -> Result[void, String] {
+fn frame(data: DomainBytes, value: String) -> Result[void, String] {
     data.append_str(fmt_i64(byte_len(value)) + ":") catch { return Err("cannot encode input index") }
     data.append_str(value) catch { return Err("cannot encode input index") }
     return Ok(void)
@@ -127,8 +129,8 @@ fn candidate_source(name: String) -> bool {
         name == "mod.kova" || name == "kova.lock" || name == "kova.work"
 }
 
-fn collision(seen: HashMap[String, String], key: String, name: String,
-             directory: String, category: String, diagnostics: Vec[String]) {
+fn collision(seen: DomainMap[String, String], key: String, name: String,
+             directory: String, category: String, diagnostics: DomainVec[String]) {
     if let Some(prior) = seen.get(key) {
         diagnostics.push(category + " in " + directory + ": " + prior + " / " + name)
     } else {
@@ -137,18 +139,18 @@ fn collision(seen: HashMap[String, String], key: String, name: String,
 }
 
 fn discover_directory(backend: InputDiscoveryBackend, snapshot: InputDiscoverySnapshot,
-                      directory: String, files: Vec[String]) -> Result[String, String] {
-    let names = Vec[InputDirectoryEntry].new()
+                      directory: String, files: DomainVec[String]) -> Result[String, String] {
+    let names = DomainVec[InputDirectoryEntry].new()
     defer names.drop()
-    let present = try backend.list(snapshot.root, directory, names)
-    let listing = Bytes.from_str(if present { "kova.input-dir.v1" } else { "kova.input-dir.absent.v1" }) catch {
+    let present = backend.list(snapshot.root, directory, names)?
+    let listing = DomainBytes.from_str(if present { "kova.input-dir.v1" } else { "kova.input-dir.absent.v1" }) catch {
         return Err("cannot encode directory listing")
     }
     defer listing.drop()
     if present {
-        let normalized = HashMap[String, String].new()
+        let normalized = DomainMap[String, String].new()
         defer normalized.drop()
-        let folded = HashMap[String, String].new()
+        let folded = DomainMap[String, String].new()
         defer folded.drop()
         names.sort_by(|a: InputDirectoryEntry, b: InputDirectoryEntry| { return name_less(a.name, b.name) })
         let mut previous = ""
@@ -156,7 +158,7 @@ fn discover_directory(backend: InputDiscoveryBackend, snapshot: InputDiscoverySn
             let name = entry.name
             if !normal_component(name) || name == previous { return Err("invalid directory entry") }
             previous = name
-            try frame(listing, name)
+            frame(listing, name)?
             let canonical = nfc(name, default_nfc_limits()) catch { return Err("invalid Unicode input path") }
             collision(normalized, canonical, name, directory, "Unicode normalization collision", snapshot.diagnostics)
             collision(folded, to_lower(name), name, directory, "ASCII case collision", snapshot.diagnostics)
@@ -165,7 +167,7 @@ fn discover_directory(backend: InputDiscoveryBackend, snapshot: InputDiscoverySn
             }
         }
     }
-    return Ok(sha256_hex_bytes_buf(listing))
+    return Ok(sha256_hex_bytes(domain_byte_string(listing)))
 }
 
 pub fn input_stamp_equal(a: InputFileStamp, b: InputFileStamp) -> bool {
@@ -187,25 +189,25 @@ fn reusable(previous: IndexedInput, current: InputFileStamp, options: InputDisco
 }
 
 fn fill_snapshot(backend: InputDiscoveryBackend, previous: Option[InputDiscoverySnapshot],
-                 search_dirs: Vec[String], options: InputDiscoveryOptions,
+                 search_dirs: DomainVec[String], options: InputDiscoveryOptions,
                  mut output: InputDiscoverySnapshot) -> Result[InputDiscoverySnapshot, String] {
-    let files = Vec[String].new()
+    let files = DomainVec[String].new()
     defer files.drop()
-    let tree = Bytes.from_str("kova.input-tree.v1") catch { return Err("cannot encode input snapshot") }
+    let tree = DomainBytes.from_str("kova.input-tree.v1") catch { return Err("cannot encode input snapshot") }
     defer tree.drop()
     for directory in search_dirs {
         if (directory != "." && !confined_relative(directory)) || output.directories.contains(directory) {
             return Err("invalid or duplicate search directory")
         }
-        let digest = try discover_directory(backend, output, directory, files)
+        let digest = discover_directory(backend, output, directory, files)?
         let _saved = output.directories.insert(directory, digest)
-        try frame(tree, "directory")
-        try frame(tree, directory)
-        try frame(tree, digest)
+        frame(tree, "directory")?
+        frame(tree, directory)?
+        frame(tree, digest)?
     }
 
     for path in files {
-        let mut before = try backend.observe(output.root, path)
+        let mut before = backend.observe(output.root, path)?
         let mut hash = ""
         let mut checked_at = options.now_ns
         if let Some(old) = previous {
@@ -225,13 +227,13 @@ fn fill_snapshot(backend: InputDiscoveryBackend, previous: Option[InputDiscovery
                 if !confined_relative(before.target) || before.size < 0 || before.size > options.max_file_bytes {
                     return Err("invalid target or input exceeds size limit: " + path)
                 }
-                let data = try backend.read(output.root, before.target, options.max_file_bytes)
+                let data = backend.read(output.root, before.target, options.max_file_bytes)?
                 defer data.drop()
                 output.full_reads += 1
                 output.bytes_read += data.len()
-                let after = try backend.observe(output.root, path)
+                let after = backend.observe(output.root, path)?
                 if input_stamp_equal(before, after) && data.len() == after.size {
-                    hash = sha256_hex_bytes_buf(data)
+                    hash = sha256_hex_bytes(domain_byte_string(data))
                     break
                 }
                 before = after
@@ -241,25 +243,25 @@ fn fill_snapshot(backend: InputDiscoveryBackend, previous: Option[InputDiscovery
         }
         if before.size > options.max_file_bytes { return Err("input exceeds size limit: " + path) }
         let _saved = output.files.insert(path, IndexedInput { stamp: before, hash: hash, checked_at_ns: checked_at })
-        try frame(tree, "file")
-        try frame(tree, path)
-        try frame(tree, before.target)
-        try frame(tree, hash)
+        frame(tree, "file")?
+        frame(tree, path)?
+        frame(tree, before.target)?
+        frame(tree, hash)?
     }
 
-    output.digest = sha256_hex_bytes_buf(tree)
+    output.digest = sha256_hex_bytes(domain_byte_string(tree))
     return Ok(output)
 }
 
 // Publish a fresh index only after the complete scan succeeds. The previous
 // snapshot remains owned by its caller and deleted inputs disappear on success.
-pub fn discover_inputs(backend: InputDiscoveryBackend, root: String, search_dirs: Vec[String],
+pub fn discover_inputs(backend: InputDiscoveryBackend, root: String, search_dirs: DomainVec[String],
                        previous: Option[InputDiscoverySnapshot],
                        options: InputDiscoveryOptions) -> Result[InputDiscoverySnapshot, String] {
     if root == "" || options.max_file_bytes < 0 { return Err("invalid input discovery options") }
     let output = InputDiscoverySnapshot {
-        root: root, files: HashMap[String, IndexedInput].new(), directories: HashMap[String, String].new(),
-        diagnostics: Vec[String].new(), digest: "", files_reused: 0, full_reads: 0, bytes_read: 0,
+        root: root, files: DomainMap[String, IndexedInput].new(), directories: DomainMap[String, String].new(),
+        diagnostics: DomainVec[String].new(), digest: "", files_reused: 0, full_reads: 0, bytes_read: 0,
         verified_metadata: options.metadata_reliable,
     }
     let snapshot = fill_snapshot(backend, previous, search_dirs, options, output) catch error {
@@ -282,14 +284,14 @@ fn native_relative_target(root: String, absolute: String) -> Result[String, Stri
     return Ok(byte_slice(absolute, byte_len(prefix), byte_len(absolute)))
 }
 
-fn native_list(root: String, path: String, names: Vec[InputDirectoryEntry]) -> Result[bool, String] {
+fn native_list(root: String, path: String, names: DomainVec[InputDirectoryEntry]) -> Result[bool, String] {
     let absolute = unsafe { keel_rt_host_realpath(root + "/" + path) }
     if absolute == "" && unsafe { keel_rt_host_errno() } == 2 { return Ok(false) }
-    let _relative = try native_relative_target(root, absolute)
+    let _relative = native_relative_target(root, absolute)?
     let directory = unsafe { keel_rt_host_dir_open(absolute) }
     if directory == 0 { return Err("cannot open search directory: " + path) }
     defer { unsafe { keel_rt_host_dir_close(directory) } }
-    let mut storage = Bytes.try_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
+    let mut storage = DomainBytes.try_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
     defer storage.drop()
     let kind = unsafe { builtin.ptr_cast[*mut i64](storage.as_mut_ptr()) }
     while true {
@@ -304,14 +306,14 @@ fn native_list(root: String, path: String, names: Vec[InputDirectoryEntry]) -> R
     return Ok(true)
 }
 
-fn native_read(root: String, path: String, max_bytes: i64) -> Result[Bytes, String] {
+fn native_read(root: String, path: String, max_bytes: i64) -> Result[DomainBytes, String] {
     let fs = BuildCacheFs.open(root) catch { return Err("cannot open input root") }
     defer fs.destroy()
     let bytes = fs.read_bytes(path, max_bytes) catch { return Err("cannot read input: " + path) }
     return Ok(bytes)
 }
 
-extern "C" fn keel_host_lstat_raw(path: String, output: *mut HostInputStat) -> i32
+extern "C" fn keel_host_lstat_raw(path: String, output: *mut u8) -> i32
 
 @repr(.c)
 struct HostInputStat {
@@ -324,10 +326,10 @@ struct HostInputStat {
 }
 
 fn native_input_stat(path: String) -> Result[HostInputStat, String] {
-    let mut storage = Bytes.try_with_capacity(sizeof[HostInputStat]()) catch { return Err("cannot allocate input metadata buffer") }
+    let mut storage = DomainBytes.try_with_capacity(sizeof[HostInputStat]()) catch { return Err("cannot allocate input metadata buffer") }
     defer storage.drop()
     let p = unsafe { builtin.ptr_cast[*mut HostInputStat](storage.as_mut_ptr()) }
-    if unsafe { keel_host_lstat_raw(path, p) } != 0 { return Err("cannot stat input: " + path) }
+    if unsafe { keel_host_lstat_raw(path, storage.as_mut_ptr()) } != 0 { return Err("cannot stat input: " + path) }
     return Ok(unsafe { *p })
 }
 
@@ -349,22 +351,22 @@ fn darwin_file_stamp(file: HostInputStat, target: String) -> Result[InputFileSta
 
 @cfg(target_os: "macos", target_arch: "aarch64")
 pub fn input_native_file_stamp(path: String) -> Result[InputFileStamp, String] {
-    return darwin_file_stamp(try native_input_stat(path), path)
+    return darwin_file_stamp(native_input_stat(path)?, path)
 }
 
 @cfg(target_os: "macos", target_arch: "aarch64")
 fn darwin_observe(root: String, path: String) -> Result[InputFileStamp, String] {
     let absolute = root + "/" + path
-    let first = try native_input_stat(absolute)
-    let target = try native_relative_target(root, unsafe { keel_rt_host_realpath(absolute) })
-    let file = if target == path { first } else { try native_input_stat(root + "/" + target) }
-    let mut stamp = try darwin_file_stamp(file, target)
+    let first = native_input_stat(absolute)?
+    let target = native_relative_target(root, unsafe { keel_rt_host_realpath(absolute) })?
+    let file = if target == path { first } else { native_input_stat(root + "/" + target)? }
+    let mut stamp = darwin_file_stamp(file, target)?
     if (first.mode & 0xf000) == 0xa000 { stamp.link_ctime_ns = first.ctime_ns }
     return Ok(stamp)
 }
 
 @cfg(target_os: "macos", target_arch: "aarch64")
-pub fn discover_native_inputs(root: String, search_dirs: Vec[String], previous: Option[InputDiscoverySnapshot],
+pub fn discover_native_inputs(root: String, search_dirs: DomainVec[String], previous: Option[InputDiscoverySnapshot],
                               options: InputDiscoveryOptions) -> Result[InputDiscoverySnapshot, String] {
     let canonical = unsafe { keel_rt_host_realpath(root) }
     if canonical == "" { return Err("cannot resolve input root") }

@@ -6,8 +6,8 @@ import host_platform
 import driver_c_bindgen
 import build_cas
 import build_dag
-import std.bytes.{Bytes}
-import std.collections.{Vec}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
 import std.json.{JsonCursor, JsonDecodeErr}
 import std.text.{byte_at, byte_len, byte_slice, ends_with, find_byte_offset, starts_with}
 
@@ -43,7 +43,7 @@ pub fn hdd_json_string(text: String) -> String {
     return build_buf_as_str(out)
 }
 
-pub fn hdd_emit_c_header(records: Vec[CHeaderRecord], exports: Vec[CHeaderExport]) -> Result[String, String] {
+pub fn hdd_emit_c_header(records: DomainVec[CHeaderRecord], exports: DomainVec[CHeaderExport]) -> Result[String, String] {
     return driver_emit_c_header(records, exports)
 }
 
@@ -54,7 +54,7 @@ pub fn hdd_parse_c_header(source: String, file: String) -> Result[String, String
 pub fn hdd_write_interop_output(path: String, content: String) -> Result[void, String] {
     let fs = BuildCacheFs.open(host_path_dirname(path)) catch { return Err("cannot write " + path) }
     defer fs.destroy()
-    let mut bytes = Bytes.new()
+    let mut bytes = DomainBytes.new()
     defer bytes.drop()
     build_append_text(bytes, content)
     fs.write_bytes_atomic(host_path_basename(path), bytes) catch { return Err("cannot write " + path) }
@@ -68,9 +68,9 @@ pub fn hdd_run_probe_program(executable: String, args_start: i64, working_direct
 }
 
 pub struct HddWasmImport { resolved_path: String, is_lazy: bool, }
-pub struct HddWasmFile { path: String, kir_path: String, package_name: String, imports: Vec[HddWasmImport], }
+pub struct HddWasmFile { path: String, kir_path: String, package_name: String, imports: DomainVec[HddWasmImport], }
 pub struct HddWasmReference { file: String, name: String, target_name: String, }
-pub struct HddWasmSnapshot { files: Vec[HddWasmFile], references: Vec[HddWasmReference], }
+pub struct HddWasmSnapshot { files: DomainVec[HddWasmFile], references: DomainVec[HddWasmReference], }
 
 pub fn hdd_destroy_wasm_snapshot(snapshot: HddWasmSnapshot) {
     let files = snapshot.files
@@ -80,8 +80,8 @@ pub fn hdd_destroy_wasm_snapshot(snapshot: HddWasmSnapshot) {
     references.drop()
 }
 
-fn hdd_read_json_object(cursor: JsonCursor, seen: Vec[String]) -> Result[Option[String], JsonDecodeErr] {
-    let Some(key) = (try cursor.next_object_field()) else { return Ok(None) }
+fn hdd_read_json_object(cursor: JsonCursor, seen: DomainVec[String]) -> Result[Option[String], JsonDecodeErr] {
+    let Some(key) = (cursor.next_object_field()?) else { return Ok(None) }
     for prior in seen {
         if key == prior { return Err(JsonDecodeErr.InvalidSyntax) }
     }
@@ -93,15 +93,15 @@ fn hdd_skip_json(cursor: JsonCursor) -> Result[void, JsonDecodeErr] {
     cursor.skip_ws()
     let kind = cursor.peek_byte()
     if kind == 123 {
-        let keys = Vec[String].new()
+        let keys = DomainVec[String].new()
         defer keys.drop()
-        try cursor.expect_object_start()
-        while (try hdd_read_json_object(cursor, keys)).is_some() { try hdd_skip_json(cursor) }
+        cursor.expect_object_start()?
+        while (hdd_read_json_object(cursor, keys)?).is_some() { hdd_skip_json(cursor)? }
     } else if kind == 91 {
-        try cursor.expect_array_start()
-        while try cursor.next_array_elem() { try hdd_skip_json(cursor) }
+        cursor.expect_array_start()?
+        while cursor.next_array_elem()? { hdd_skip_json(cursor)? }
     } else {
-        try cursor.skip_value()
+        cursor.skip_value()?
     }
     return Ok(void)
 }
@@ -109,7 +109,7 @@ fn hdd_skip_json(cursor: JsonCursor) -> Result[void, JsonDecodeErr] {
 fn hdd_snapshot_text(cursor: JsonCursor) -> Result[String, JsonDecodeErr] {
     cursor.skip_ws()
     if cursor.peek_byte() == 34 { return cursor.read_string() }
-    try hdd_skip_json(cursor)
+    hdd_skip_json(cursor)?
     return Ok("")
 }
 
@@ -117,51 +117,51 @@ fn hdd_wasm_import(cursor: JsonCursor) -> Result[HddWasmImport, JsonDecodeErr] {
     let mut row = HddWasmImport { resolved_path: "", is_lazy: false }
     cursor.skip_ws()
     if cursor.peek_byte() != 123 {
-        try hdd_skip_json(cursor)
+        hdd_skip_json(cursor)?
         return Ok(row)
     }
-    let keys = Vec[String].new()
+    let keys = DomainVec[String].new()
     defer keys.drop()
-    try cursor.expect_object_start()
+    cursor.expect_object_start()?
     while true {
-        let Some(key) = (try hdd_read_json_object(cursor, keys)) else { break }
+        let Some(key) = (hdd_read_json_object(cursor, keys)?) else { break }
         if key == "resolved_path" {
-            row.resolved_path = try hdd_snapshot_text(cursor)
+            row.resolved_path = hdd_snapshot_text(cursor)?
         } else if key == "is_lazy" {
             cursor.skip_ws()
             let kind = cursor.peek_byte()
-            if kind == 116 || kind == 102 { row.is_lazy = try cursor.read_bool() }
-            else { try hdd_skip_json(cursor) }
-        } else { try hdd_skip_json(cursor) }
+            if kind == 116 || kind == 102 { row.is_lazy = cursor.read_bool()? }
+            else { hdd_skip_json(cursor)? }
+        } else { hdd_skip_json(cursor)? }
     }
     return Ok(row)
 }
 
-fn hdd_wasm_file(cursor: JsonCursor, imports: Vec[HddWasmImport]) -> Result[HddWasmFile, JsonDecodeErr] {
+fn hdd_wasm_file(cursor: JsonCursor, imports: DomainVec[HddWasmImport]) -> Result[HddWasmFile, JsonDecodeErr] {
     let mut row = HddWasmFile { path: "", kir_path: "", package_name: "", imports: imports }
     cursor.skip_ws()
     if cursor.peek_byte() != 123 {
-        try hdd_skip_json(cursor)
+        hdd_skip_json(cursor)?
         return Ok(row)
     }
-    let keys = Vec[String].new()
+    let keys = DomainVec[String].new()
     defer keys.drop()
-    try cursor.expect_object_start()
+    cursor.expect_object_start()?
     while true {
-        let Some(key) = (try hdd_read_json_object(cursor, keys)) else { break }
+        let Some(key) = (hdd_read_json_object(cursor, keys)?) else { break }
         if key == "path" {
-            row.path = try hdd_snapshot_text(cursor)
+            row.path = hdd_snapshot_text(cursor)?
         } else if key == "kir_path" {
-            row.kir_path = try hdd_snapshot_text(cursor)
+            row.kir_path = hdd_snapshot_text(cursor)?
         } else if key == "package" {
-            row.package_name = try hdd_snapshot_text(cursor)
+            row.package_name = hdd_snapshot_text(cursor)?
         } else if key == "import_decls" {
             cursor.skip_ws()
             if cursor.peek_byte() == 91 {
-                try cursor.expect_array_start()
-                while try cursor.next_array_elem() { imports.push(try hdd_wasm_import(cursor)) }
-            } else { try hdd_skip_json(cursor) }
-        } else { try hdd_skip_json(cursor) }
+                cursor.expect_array_start()?
+                while cursor.next_array_elem()? { imports.push(hdd_wasm_import(cursor)?) }
+            } else { hdd_skip_json(cursor)? }
+        } else { hdd_skip_json(cursor)? }
     }
     return Ok(row)
 }
@@ -170,18 +170,18 @@ fn hdd_wasm_reference(cursor: JsonCursor) -> Result[HddWasmReference, JsonDecode
     let mut row = HddWasmReference { file: "", name: "", target_name: "" }
     cursor.skip_ws()
     if cursor.peek_byte() != 123 {
-        try hdd_skip_json(cursor)
+        hdd_skip_json(cursor)?
         return Ok(row)
     }
-    let keys = Vec[String].new()
+    let keys = DomainVec[String].new()
     defer keys.drop()
-    try cursor.expect_object_start()
+    cursor.expect_object_start()?
     while true {
-        let Some(key) = (try hdd_read_json_object(cursor, keys)) else { break }
-        if key == "file" { row.file = try hdd_snapshot_text(cursor) }
-        else if key == "name" { row.name = try hdd_snapshot_text(cursor) }
-        else if key == "target_name" { row.target_name = try hdd_snapshot_text(cursor) }
-        else { try hdd_skip_json(cursor) }
+        let Some(key) = (hdd_read_json_object(cursor, keys)?) else { break }
+        if key == "file" { row.file = hdd_snapshot_text(cursor)? }
+        else if key == "name" { row.name = hdd_snapshot_text(cursor)? }
+        else if key == "target_name" { row.target_name = hdd_snapshot_text(cursor)? }
+        else { hdd_skip_json(cursor)? }
     }
     return Ok(row)
 }
@@ -189,22 +189,22 @@ fn hdd_wasm_reference(cursor: JsonCursor) -> Result[HddWasmReference, JsonDecode
 fn hdd_read_wasm_files(cursor: JsonCursor, snapshot: HddWasmSnapshot) -> Result[bool, JsonDecodeErr] {
     cursor.skip_ws()
     if cursor.peek_byte() != 123 {
-        try hdd_skip_json(cursor)
-        try cursor.expect_eof()
+        hdd_skip_json(cursor)?
+        cursor.expect_eof()?
         return Ok(false)
     }
-    let keys = Vec[String].new()
+    let keys = DomainVec[String].new()
     defer keys.drop()
-    try cursor.expect_object_start()
+    cursor.expect_object_start()?
     let mut found = false
     while true {
-        let Some(key) = (try hdd_read_json_object(cursor, keys)) else { break }
+        let Some(key) = (hdd_read_json_object(cursor, keys)?) else { break }
         cursor.skip_ws()
         if key == "files" && cursor.peek_byte() == 91 {
             found = true
-            try cursor.expect_array_start()
-            while try cursor.next_array_elem() {
-                let imports = Vec[HddWasmImport].new()
+            cursor.expect_array_start()?
+            while cursor.next_array_elem()? {
+                let imports = DomainVec[HddWasmImport].new()
                 let file = hdd_wasm_file(cursor, imports) catch error {
                     imports.drop()
                     return Err(error)
@@ -212,18 +212,18 @@ fn hdd_read_wasm_files(cursor: JsonCursor, snapshot: HddWasmSnapshot) -> Result[
                 snapshot.files.push(file)
             }
         } else if key == "references" && cursor.peek_byte() == 91 {
-            try cursor.expect_array_start()
-            while try cursor.next_array_elem() { snapshot.references.push(try hdd_wasm_reference(cursor)) }
-        } else { try hdd_skip_json(cursor) }
+            cursor.expect_array_start()?
+            while cursor.next_array_elem()? { snapshot.references.push(hdd_wasm_reference(cursor)?) }
+        } else { hdd_skip_json(cursor)? }
     }
-    try cursor.expect_eof()
+    cursor.expect_eof()?
     return Ok(found)
 }
 
 // On success the caller owns the vectors and closes them together.
 pub fn hdd_parse_stage1_wasm_files(text: String) -> Result[Option[HddWasmSnapshot], JsonDecodeErr] {
     if text == "" { return Ok(None) }
-    let snapshot = HddWasmSnapshot { files: Vec[HddWasmFile].new(), references: Vec[HddWasmReference].new() }
+    let snapshot = HddWasmSnapshot { files: DomainVec[HddWasmFile].new(), references: DomainVec[HddWasmReference].new() }
     let found = hdd_read_wasm_files(JsonCursor.create(text), snapshot) catch error {
         hdd_destroy_wasm_snapshot(snapshot)
         return Err(error)
@@ -252,7 +252,7 @@ pub fn hdd_severity_text(severity: HddSeverity) -> String {
     }
 }
 
-pub fn hdd_diagnostic_error_count(diagnostics: Vec[HddDiagnostic]) -> i64 {
+pub fn hdd_diagnostic_error_count(diagnostics: DomainVec[HddDiagnostic]) -> i64 {
     let mut count = 0
     for item in diagnostics {
         if item.severity == HddSeverity.Error { count += 1 }
@@ -262,8 +262,8 @@ pub fn hdd_diagnostic_error_count(diagnostics: Vec[HddDiagnostic]) -> i64 {
 
 struct HddLineCol { line: i64, column: i64, }
 
-fn hdd_line_starts(source: String) -> Vec[i64] {
-    let starts = Vec[i64].new()
+fn hdd_line_starts(source: String) -> DomainVec[i64] {
+    let starts = DomainVec[i64].new()
     starts.push(0)
     for i in 0..source.len() {
         if source[i] == 10 { starts.push(i + 1) }
@@ -271,7 +271,7 @@ fn hdd_line_starts(source: String) -> Vec[i64] {
     return starts
 }
 
-fn hdd_line_col(starts: Vec[i64], offset: u32) -> HddLineCol {
+fn hdd_line_col(starts: DomainVec[i64], offset: u32) -> HddLineCol {
     let position = builtin.to[i64](offset)
     let mut lo = 0
     let mut hi = starts.len()
@@ -288,7 +288,7 @@ fn hdd_push_text(out: i64, text: String, start: i64, end: i64) {
     for i in start..end { buf_push_byte(out, builtin.to[i64](text[i])) }
 }
 
-pub fn hdd_emit_diagnostics_human(path: String, source: String, diagnostics: Vec[HddDiagnostic]) -> String {
+pub fn hdd_emit_diagnostics_human(path: String, source: String, diagnostics: DomainVec[HddDiagnostic]) -> String {
     let starts = hdd_line_starts(source)
     defer starts.drop()
     let out = buf_new()
@@ -327,7 +327,7 @@ pub fn hdd_emit_diagnostics_human(path: String, source: String, diagnostics: Vec
     return build_buf_as_str(out)
 }
 
-pub fn hdd_emit_diagnostics_json(path: String, source: String, diagnostics: Vec[HddDiagnostic]) -> String {
+pub fn hdd_emit_diagnostics_json(path: String, source: String, diagnostics: DomainVec[HddDiagnostic]) -> String {
     let starts = hdd_line_starts(source)
     defer starts.drop()
     let out = buf_new()
@@ -375,11 +375,11 @@ struct HddSection {
 }
 
 struct HddObject {
-    bytes: Bytes,
+    bytes: DomainBytes,
     big_endian: bool,
     address_size: i64,
-    sections: Vec[HddSection],
-    symbols: Vec[HddSymbolTable],
+    sections: DomainVec[HddSection],
+    symbols: DomainVec[HddSymbolTable],
     build_id: String,
 }
 
@@ -390,11 +390,11 @@ struct HddSymbolTable {
     macho: bool,
 }
 
-fn hdd_byte(bytes: Bytes, offset: i64) -> i64 {
+fn hdd_byte(bytes: DomainBytes, offset: i64) -> i64 {
     return builtin.to[i64](bytes.at(offset) ?? 0)
 }
 
-fn hdd_load(bytes: Bytes, offset: i64, width: i64, big_endian: bool) -> u64 {
+fn hdd_load(bytes: DomainBytes, offset: i64, width: i64, big_endian: bool) -> u64 {
     let mut value: u64 = 0
     for i in 0..width {
         let at = if big_endian { i } else { width - i - 1 }
@@ -403,7 +403,7 @@ fn hdd_load(bytes: Bytes, offset: i64, width: i64, big_endian: bool) -> u64 {
     return value
 }
 
-fn hdd_cstr_end(bytes: Bytes, start: i64, limit: i64) -> i64 {
+fn hdd_cstr_end(bytes: DomainBytes, start: i64, limit: i64) -> i64 {
     let mut end = start
     while end < limit && hdd_byte(bytes, end) != 0 { end += 1 }
     return end
@@ -411,7 +411,7 @@ fn hdd_cstr_end(bytes: Bytes, start: i64, limit: i64) -> i64 {
 
 fn hdd_continuation(byte: i64) -> bool { return byte >= 128 && byte <= 191 }
 
-fn hdd_utf8_width(bytes: Bytes, start: i64, end: i64) -> i64 {
+fn hdd_utf8_width(bytes: DomainBytes, start: i64, end: i64) -> i64 {
     let first = hdd_byte(bytes, start)
     if first < 128 { return 1 }
     let width = if first >= 194 && first <= 223 { 2 }
@@ -430,7 +430,7 @@ fn hdd_utf8_width(bytes: Bytes, start: i64, end: i64) -> i64 {
     return if advance == width { width } else { -advance }
 }
 
-fn hdd_bytes_text(bytes: Bytes, mut start: i64, end: i64) -> String {
+fn hdd_bytes_text(bytes: DomainBytes, mut start: i64, end: i64) -> String {
     if start >= end { return "" }
     let out = buf_new()
     while start < end {
@@ -446,11 +446,11 @@ fn hdd_bytes_text(bytes: Bytes, mut start: i64, end: i64) -> String {
     return build_buf_as_str(out)
 }
 
-fn hdd_cstr(bytes: Bytes, start: i64, limit: i64) -> String {
+fn hdd_cstr(bytes: DomainBytes, start: i64, limit: i64) -> String {
     return hdd_bytes_text(bytes, start, hdd_cstr_end(bytes, start, limit))
 }
 
-fn hdd_hex(bytes: Bytes, start: i64, end: i64) -> String {
+fn hdd_hex(bytes: DomainBytes, start: i64, end: i64) -> String {
     let out = buf_new()
     for i in start..end {
         let byte = hdd_byte(bytes, i)

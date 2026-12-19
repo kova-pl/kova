@@ -1,0 +1,77 @@
+package tests.conformance.pir_transform_witness
+
+import stage1.storage.bytes.{DomainBytes, domain_byte_string, domain_hash_prefix, domain_hash_rows}
+import stage1.storage.vec.{DomainVec}
+import std.encoding.{hex_encode_bytes}
+import stage1.pir.pir_model.{
+    PirInst, PirModule, PirOperand, PirPod, PIR_LITERAL, PIR_NONE, PIR_SYMBOL, PIR_TYPE, PIR_VALUE, pir_empty_digest,
+}
+import stage1.pir.pir_bytes.{pir_append_word}
+import stage1.pir.pir_grammar.{PIR_CONST, PIR_RETURN}
+import stage1.pir.pir_publish.{pir_eval_closed_i64, pir_verify_and_publish_v2}
+
+@test
+fn valid_rewrite_with_changed_semantics_cannot_publish() {
+    let pir = PirModule.create() catch { assert(false); return }
+    defer pir.destroy()
+    let mut p = pir.pools()
+    p.content.append_str("i64fn()->i64main") catch { assert(false); return }
+    pir_append_word(mut p.content, 42, 8) catch { assert(false); return }
+    p.operands.push(PirOperand { kind: PIR_TYPE, type_id: PIR_NONE, lo: 0, hi: 3 })
+    p.operands.push(PirOperand { kind: PIR_TYPE, type_id: PIR_NONE, lo: 3, hi: 9 })
+    p.operands.push(PirOperand { kind: PIR_SYMBOL, type_id: 1, lo: 12, hi: 4 })
+    p.operands.push(PirOperand { kind: PIR_LITERAL, type_id: 0, lo: 16, hi: 8 })
+    p.operands.push(PirOperand { kind: PIR_VALUE, type_id: 0, lo: 0, hi: 0 })
+    p.insts.push(PirInst { opcode: PIR_CONST, flags: 0, result_id: 0, type_id: 0, op0: 3, op1: 0, op2: 0, span_id: PIR_NONE, scope_id: PIR_NONE })
+    p.insts.push(PirInst { opcode: PIR_RETURN, flags: 0, result_id: PIR_NONE, type_id: PIR_NONE, op0: 4, op1: 0, op2: 0, span_id: PIR_NONE, scope_id: PIR_NONE })
+    p.pods.push(PirPod { symbol_id: 2, signature_id: 1, insts_start: 0, insts_len: 2, spans_start: 0, spans_len: 0, edges_start: 0, edges_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: PIR_NONE, scope_id: PIR_NONE, effect_mask: 0, body_blake3: pir_empty_digest() })
+    pir.store_pools(p)
+    let expected = pir_eval_closed_i64(pir.read_pools()) catch { assert(false); return }
+    assert_eq(expected, 42)
+    p.content.set(16, 43) catch { assert(false); return }
+    assert_eq(pir_eval_closed_i64(pir.read_pools()) catch { -1 }, 43)
+    assert(pir_verify_and_publish_v2(pir, expected).is_err())
+    assert(!pir.is_publishable())
+    p.content.set(16, 42) catch { assert(false); return }
+    assert(pir_verify_and_publish_v2(pir, expected).is_ok())
+    assert(pir.is_publishable())
+
+    // Retain the alias obtained before publication. Calling pools() again
+    // would revoke publication and hide any missing coverage in the seal.
+    p.content.set(23, 1) catch { assert(false); return }
+    assert(!pir.is_publishable())
+    p.content.set(23, 0) catch { assert(false); return }
+    assert(!pir.is_publishable())
+    assert(pir_verify_and_publish_v2(pir, expected).is_ok())
+    p.insts.reverse()
+    assert(!pir.is_publishable())
+    p.insts.reverse()
+    assert(pir_verify_and_publish_v2(pir, expected).is_ok())
+    p.extra_u32_pool.push(0)
+    assert(!pir.is_publishable())
+}
+
+@test
+fn seal_chunks_cover_prefix_and_last_byte() {
+    let frame = DomainBytes.new()
+    let data = DomainBytes.try_with_capacity(16777217) catch { assert(false); return }
+    let rows = DomainVec[u32].with_capacity(8)
+    defer { frame.drop(); data.drop(); rows.drop() }
+    assert(domain_hash_rows(frame, rows, 4))
+    assert(domain_hash_prefix(frame, data, 0))
+    assert_eq(frame.len(), 0)
+    assert(!domain_hash_prefix(frame, frame, 0))
+    assert(!domain_hash_prefix(frame, data, -1))
+    assert(!domain_hash_prefix(frame, data, 4294967296))
+    rows.push(42)
+    assert(!domain_hash_rows(frame, rows, 8))
+    data.set_len(16777217)
+    data.set(16777216, 97) catch { assert(false); return }
+    assert(domain_hash_prefix(frame, data, 16777216))
+    let zero = "080acf35a507ac9849cfcba47dc2ad83e01b75663a516279c8b9d243b719643e"
+    assert(hex_encode_bytes(domain_byte_string(frame)) == zero)
+    frame.clear()
+    assert(domain_hash_prefix(frame, data, 16777217))
+    let a = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+    assert(hex_encode_bytes(domain_byte_string(frame)) == zero + a)
+}

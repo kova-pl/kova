@@ -156,9 +156,11 @@ class PerfHintsTest(CliTest):
         for page in range(1, 100):
             output = self.lint(source, *args, f"--diagnostic-page={page}")
             self.assertLessEqual(len(output.encode()), 1024)
-            report = json.loads(output)
-            warnings.extend(report["warnings"])
-            if not report["more"]:
+            *items, summary = map(json.loads, output.splitlines())
+            self.assertEqual(summary["schema"], "kova.agent/1")
+            self.assertEqual(summary["total_errors"], 0)
+            warnings.extend(items)
+            if summary["complete"]:
                 return warnings
         self.fail("lint pagination did not terminate")
 

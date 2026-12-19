@@ -7,7 +7,7 @@
 
 package runtime_diag_bundle_conformance
 
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.crypto.{sha256_hex}
 import std.json.{JsonCursor}
 
@@ -45,20 +45,20 @@ fn build_sample_bundle(redacted: bool, claim_sufficient: bool) -> IncidentBundle
     let snap_text = "{\"tasks\":[{\"id\":7,\"state\":\"blocked\"}]}"
     let diag_text = "{\"rule\":\"wait_chain_v1\",\"hypothesis\":\"upstream_channel_full\"}"
 
-    let mut req_feats = Vec[String].new()
+    let req_feats = DomainVec[String].create()
     req_feats.push("packed_blobs_v1")
     req_feats.push("external_artifact_refs_v1")
     req_feats.push("separated_diagnosis_claims_v1")
 
-    let mut epochs = Vec[String].new()
+    let epochs = DomainVec[String].create()
     epochs.push("epoch-v1")
 
-    let mut missing = Vec[String].new()
+    let missing = DomainVec[String].create()
     if redacted {
         missing.push("redacted_sensitive_headers")
     }
 
-    let mut comps = Vec[BundleComponentSpec].new()
+    let comps = DomainVec[BundleComponentSpec].create()
     let mut ev_spec = make_inline_component(
         "ev-0",
         ComponentKind.EventsChunk,
@@ -111,22 +111,22 @@ fn build_sample_bundle(redacted: bool, claim_sufficient: bool) -> IncidentBundle
         required: false,
         external_available: true,
         claim_basis: ClaimBasis.Observed,
-        fact_refs: Vec[String].new(),
+        fact_refs: DomainVec[String].create(),
         missing_reason: "",
     })
 
-    let mut blobs = Vec[PackedPayloadBlob].new()
+    let blobs = DomainVec[PackedPayloadBlob].create()
     blobs.push(PackedPayloadBlob { component_id: "ev-0", content: ev_text })
     blobs.push(PackedPayloadBlob { component_id: "snap-0", content: snap_text })
     blobs.push(PackedPayloadBlob { component_id: "diag-0", content: diag_text })
 
     let manifest = IncidentManifest {
         schema: incident_bundle_schema_v1(),
-        required_features: move req_feats,
+        required_features: req_feats,
         incident_id: "inc-rt-001",
         process_incarnation: "proc-boot-77",
         build_id: "build-abc123",
-        code_epochs: move epochs,
+        code_epochs: epochs,
         trigger_source: "long_wait",
         trigger_fingerprint: 424242,
         rule_version: 1,
@@ -139,7 +139,7 @@ fn build_sample_bundle(redacted: bool, claim_sufficient: bool) -> IncidentBundle
         capabilities_digest: sha256_hex("caps"),
         capture_plan_id: "plan-01",
         completeness: if redacted { "partial" } else { "complete" },
-        missing_reasons: move missing,
+        missing_reasons: missing,
         dropped_events: 0,
         dropped_intervals: 0,
         capture_work_units: 12,
@@ -149,9 +149,9 @@ fn build_sample_bundle(redacted: bool, claim_sufficient: bool) -> IncidentBundle
         projection_policy: "typed_safe_v1",
         replay_readiness: ReplayReadiness.ReplayCandidate,
         replay_material_sufficient: claim_sufficient,
-        components: move comps,
+        components: comps,
     }
-    return IncidentBundleContainer { manifest: move manifest, blobs: move blobs }
+    return IncidentBundleContainer { manifest: manifest, blobs: blobs }
 }
 
 struct BundleFixtureCase {
@@ -161,10 +161,10 @@ struct BundleFixtureCase {
     bundle_json: String,
 }
 
-fn decode_bundle_fixture_cases(raw: String) -> Option[Vec[BundleFixtureCase]] {
+fn decode_bundle_fixture_cases(raw: String) -> Option[DomainVec[BundleFixtureCase]] {
     let cur = JsonCursor.create(raw)
     cur.expect_object_start() catch { return None }
-    let mut list = Vec[BundleFixtureCase].new()
+    let list = DomainVec[BundleFixtureCase].create()
     while true {
         let key_opt = cur.next_object_field() catch {
             list.drop()
@@ -268,7 +268,11 @@ fn test_round_trip_bundle_preserves_identity_separates_diagnosis_from_observed_e
     assert_eq(report.observed_evidence_records, 3)
     assert_eq(report.diagnosis_records, 1)
 
-    let ev_raw = reader.read_trusted_component_payload("ev-0") ?? ""
+    let alias = reader
+    let ev_raw = alias.read_trusted_component_payload("ev-0") ?? ""
+    let charged = reader.validation_report()
+    defer charged.destroy()
+    assert_eq(charged.work_units_charged, report.work_units_charged + 1)
     check_true(bundle_contains_substring(ev_raw, "\"producer_id\":1"), "round-trip payload intact")
 
     // Observed evidence index MUST exclude `diag-0` (`model_hypothesis`) and paginate cleanly
@@ -346,9 +350,12 @@ fn test_malicious_logical_paths_oversized_inputs_reference_cycles_and_claim_basi
     check_true(over_reader.reject_reason_code() == "oversized_length", "oversized_length code")
 
     // Reference cycle / excessive depth rejection + diagnosis claiming `observed` quarantined
-    let mut cyc_bundle = build_sample_bundle(false, false)
-    let mut cycle = cyc_bundle.manifest.components.index_get(0)
-    cycle.fact_refs.push("diag-0")
+    let cyc_bundle = build_sample_bundle(false, false)
+    let mut c0 = cyc_bundle.manifest.components.index_get(0).clone_spec()
+    c0.fact_refs.push("diag-0")
+    cyc_bundle.manifest.components.index_get(0).destroy()
+    let mut comps = cyc_bundle.manifest.components
+    comps.index_set(0, c0)
     let cyc_json = encode_incident_bundle(cyc_bundle)
     cyc_bundle.destroy()
 
@@ -363,19 +370,27 @@ fn test_malicious_logical_paths_oversized_inputs_reference_cycles_and_claim_basi
 
 @test("partial bundle quarantines missing or mismatched components without synthesizing zero values")
 fn test_partial_bundle_quarantines_missing_or_mismatched_components_without_synthesizing_zero_values() {
-    let mut b = build_sample_bundle(false, false)
-    let mut missing = b.manifest.components.index_get(1)
-    let mut diagnostic = b.manifest.components.index_get(2)
-    let mut symbol = b.manifest.components.index_get(3)
-    missing.storage_mode = StorageMode.Missing
-    missing.declared_length = 0
-    missing.missing_reason = "snapshot_timeout"
-    diagnostic.claim_basis = ClaimBasis.Observed
-    symbol.build_id = "wrong-build-999"
+    let b = build_sample_bundle(false, false)
+    // Make snap-0 missing, diag-0 falsely claim `observed`, and sym-ext-0 have wrong build_id
+    let mut snap_missing = b.manifest.components.index_get(1).clone_spec()
+    snap_missing.storage_mode = StorageMode.Missing
+    snap_missing.declared_length = 0
+    snap_missing.missing_reason = "snapshot_timeout"
+    b.manifest.components.index_get(1).destroy()
 
-    b.manifest.components.index_set(1, missing)
-    b.manifest.components.index_set(2, diagnostic)
-    b.manifest.components.index_set(3, symbol)
+    let mut diag_bad = b.manifest.components.index_get(2).clone_spec()
+    diag_bad.claim_basis = ClaimBasis.Observed
+    b.manifest.components.index_get(2).destroy()
+
+    let mut sym_bad = b.manifest.components.index_get(3).clone_spec()
+    sym_bad.build_id = "wrong-build-999"
+    b.manifest.components.index_get(3).destroy()
+
+    let mut comps = b.manifest.components
+    comps.index_set(1, snap_missing)
+    comps.index_set(2, diag_bad)
+    comps.index_set(3, sym_bad)
+
     let encoded = encode_incident_bundle(b)
     b.destroy()
 
@@ -445,4 +460,313 @@ fn test_golden_and_adversarial_fixture_json_corpus_matches_expected_statuses_and
         r.destroy()
         i += 1
     }
+}
+
+fn add_graph_node(
+    comps: DomainVec[BundleComponentSpec],
+    blobs: DomainVec[PackedPayloadBlob],
+    id: String,
+    ref_a: String,
+    ref_b: String,
+) -> void {
+    let payload = "{\"node\":\"" + id + "\"}"
+    let mut spec = make_inline_component(
+        id,
+        ComponentKind.Snapshot,
+        "snapshots/" + id + ".json",
+        "build-abc123",
+        "epoch-v1",
+        payload,
+        1,
+        ClaimBasis.Observed,
+    )
+    if ref_a != "" {
+        spec.fact_refs.push(ref_a)
+    }
+    if ref_b != "" {
+        spec.fact_refs.push(ref_b)
+    }
+    comps.push(spec)
+    blobs.push(PackedPayloadBlob { component_id: id, content: payload })
+}
+
+fn encode_graph_bundle(
+    comps: DomainVec[BundleComponentSpec],
+    blobs: DomainVec[PackedPayloadBlob],
+) -> String {
+    let req_feats = DomainVec[String].create()
+    req_feats.push("packed_blobs_v1")
+    let epochs = DomainVec[String].create()
+    epochs.push("epoch-v1")
+    let missing = DomainVec[String].create()
+
+    let manifest = IncidentManifest {
+        schema: incident_bundle_schema_v1(),
+        required_features: req_feats,
+        incident_id: "inc-ref-graph",
+        process_incarnation: "proc-ref-graph",
+        build_id: "build-abc123",
+        code_epochs: epochs,
+        trigger_source: "long_wait",
+        trigger_fingerprint: 777,
+        rule_version: 1,
+        clock_domain: "monotonic_ns",
+        req_window_start_ns: 1000,
+        req_window_end_ns: 2000,
+        actual_window_start_ns: 1000,
+        actual_window_end_ns: 2000,
+        build_profile: "production",
+        capabilities_digest: sha256_hex("caps"),
+        capture_plan_id: "plan-ref-graph",
+        completeness: "complete",
+        missing_reasons: missing,
+        dropped_events: 0,
+        dropped_intervals: 0,
+        capture_work_units: 1,
+        captured_bytes: 256,
+        redaction_applied: false,
+        redacted_fields: 0,
+        projection_policy: "typed_safe_v1",
+        replay_readiness: ReplayReadiness.ReplayCandidate,
+        replay_material_sufficient: true,
+        components: comps,
+    }
+    let container = IncidentBundleContainer { manifest: manifest, blobs: blobs }
+    let encoded = encode_incident_bundle(container)
+    container.destroy()
+    return encoded
+}
+
+@test("shared subgraph matches tree validation and remains consistent across component permutations")
+fn test_shared_subgraph_matches_tree_validation_and_remains_consistent_across_component_permutations() {
+    // 1. Shared diamond DAG (depth 3): top_1, top_2 -> mid_a, mid_b -> leaf
+    let dag_comps = DomainVec[BundleComponentSpec].create()
+    let dag_blobs = DomainVec[PackedPayloadBlob].create()
+    add_graph_node(dag_comps, dag_blobs, "leaf", "", "")
+    add_graph_node(dag_comps, dag_blobs, "mid_a", "leaf", "")
+    add_graph_node(dag_comps, dag_blobs, "mid_b", "leaf", "")
+    add_graph_node(dag_comps, dag_blobs, "top_1", "mid_a", "mid_b")
+    add_graph_node(dag_comps, dag_blobs, "top_2", "mid_a", "mid_b")
+    let dag_json = encode_graph_bundle(dag_comps, dag_blobs)
+
+    // 2. Equivalent plain tree (depth 3, 5 components)
+    let tree_comps = DomainVec[BundleComponentSpec].create()
+    let tree_blobs = DomainVec[PackedPayloadBlob].create()
+    add_graph_node(tree_comps, tree_blobs, "leaf_a", "", "")
+    add_graph_node(tree_comps, tree_blobs, "leaf_b", "", "")
+    add_graph_node(tree_comps, tree_blobs, "mid_a", "leaf_a", "")
+    add_graph_node(tree_comps, tree_blobs, "mid_b", "leaf_b", "")
+    add_graph_node(tree_comps, tree_blobs, "root", "mid_a", "mid_b")
+    let tree_json = encode_graph_bundle(tree_comps, tree_blobs)
+
+    // 3. Reversed/permuted component order for the same shared DAG
+    let perm_comps = DomainVec[BundleComponentSpec].create()
+    let perm_blobs = DomainVec[PackedPayloadBlob].create()
+    add_graph_node(perm_comps, perm_blobs, "top_2", "mid_b", "mid_a")
+    add_graph_node(perm_comps, perm_blobs, "top_1", "mid_a", "mid_b")
+    add_graph_node(perm_comps, perm_blobs, "mid_b", "leaf", "")
+    add_graph_node(perm_comps, perm_blobs, "mid_a", "leaf", "")
+    add_graph_node(perm_comps, perm_blobs, "leaf", "", "")
+    let perm_json = encode_graph_bundle(perm_comps, perm_blobs)
+
+    let mut lim_exact = BundleReaderLimits.defaults()
+    lim_exact.max_reference_depth = 3
+
+    let dag_r = open_incident_bundle(dag_json, lim_exact)
+    defer dag_r.destroy()
+    let tree_r = open_incident_bundle(tree_json, lim_exact)
+    defer tree_r.destroy()
+    let perm_r = open_incident_bundle(perm_json, lim_exact)
+    defer perm_r.destroy()
+
+    check_true(dag_r.open_status() == BundleOpenStatus.Ok, "shared DAG ok at depth limit 3")
+    check_true(tree_r.open_status() == BundleOpenStatus.Ok, "plain tree ok at depth limit 3")
+    check_true(perm_r.open_status() == BundleOpenStatus.Ok, "permuted shared DAG ok at depth limit 3")
+
+    let dag_rep = dag_r.validation_report()
+    defer dag_rep.destroy()
+    let tree_rep = tree_r.validation_report()
+    defer tree_rep.destroy()
+    let perm_rep = perm_r.validation_report()
+    defer perm_rep.destroy()
+    assert_eq(dag_rep.trusted_count, 5)
+    assert_eq(tree_rep.trusted_count, 5)
+    assert_eq(perm_rep.trusted_count, 5)
+    assert_eq(dag_rep.untrusted_or_missing_count, 0)
+    assert_eq(perm_rep.untrusted_or_missing_count, 0)
+
+    // Same DAGs at depth limit 2 must all be rejected consistently.
+    let mut lim_tight = BundleReaderLimits.defaults()
+    lim_tight.max_reference_depth = 2
+
+    let dag_rej = open_incident_bundle(dag_json, lim_tight)
+    defer dag_rej.destroy()
+    let perm_rej = open_incident_bundle(perm_json, lim_tight)
+    defer perm_rej.destroy()
+    check_true(dag_rej.open_status() == BundleOpenStatus.Rejected, "shared DAG rejected at limit 2")
+    check_true(dag_rej.reject_reason_code() == "reference_depth_exceeded", "shared DAG reject code")
+    check_true(perm_rej.open_status() == BundleOpenStatus.Rejected, "permuted DAG rejected at limit 2")
+    check_true(perm_rej.reject_reason_code() == "reference_depth_exceeded", "permuted DAG reject code")
+
+    // Multi-layer diamond chain (7 layers x 2 nodes = 14 components, 2^6 paths from each top node)
+    let layered_comps = DomainVec[BundleComponentSpec].create()
+    let layered_blobs = DomainVec[PackedPayloadBlob].create()
+    add_graph_node(layered_comps, layered_blobs, "l0_a", "", "")
+    add_graph_node(layered_comps, layered_blobs, "l0_b", "", "")
+    add_graph_node(layered_comps, layered_blobs, "l1_a", "l0_a", "l0_b")
+    add_graph_node(layered_comps, layered_blobs, "l1_b", "l0_a", "l0_b")
+    add_graph_node(layered_comps, layered_blobs, "l2_a", "l1_a", "l1_b")
+    add_graph_node(layered_comps, layered_blobs, "l2_b", "l1_a", "l1_b")
+    add_graph_node(layered_comps, layered_blobs, "l3_a", "l2_a", "l2_b")
+    add_graph_node(layered_comps, layered_blobs, "l3_b", "l2_a", "l2_b")
+    add_graph_node(layered_comps, layered_blobs, "l4_a", "l3_a", "l3_b")
+    add_graph_node(layered_comps, layered_blobs, "l4_b", "l3_a", "l3_b")
+    add_graph_node(layered_comps, layered_blobs, "l5_a", "l4_a", "l4_b")
+    add_graph_node(layered_comps, layered_blobs, "l5_b", "l4_a", "l4_b")
+    add_graph_node(layered_comps, layered_blobs, "l6_a", "l5_a", "l5_b")
+    add_graph_node(layered_comps, layered_blobs, "l6_b", "l5_a", "l5_b")
+    let layered_json = encode_graph_bundle(layered_comps, layered_blobs)
+
+    let layered_r = open_incident_bundle(layered_json, BundleReaderLimits.defaults())
+    defer layered_r.destroy()
+    check_true(layered_r.open_status() == BundleOpenStatus.Ok, "7-layer shared diamond DAG ok")
+    let layered_rep = layered_r.validation_report()
+    defer layered_rep.destroy()
+    assert_eq(layered_rep.trusted_count, 14)
+}
+
+@test("reused subgraph depth enforces different entry depths regardless of component order")
+fn test_reused_subgraph_depth_enforces_different_entry_depths_regardless_of_order() {
+    // shared -> leaf (subtree depth 2)
+    // shallow_root -> shared (total depth 3)
+    // deep_root -> mid -> shared (total depth 4)
+    let comps_shallow_first = DomainVec[BundleComponentSpec].create()
+    let blobs_shallow_first = DomainVec[PackedPayloadBlob].create()
+    add_graph_node(comps_shallow_first, blobs_shallow_first, "leaf", "", "")
+    add_graph_node(comps_shallow_first, blobs_shallow_first, "shared", "leaf", "")
+    add_graph_node(comps_shallow_first, blobs_shallow_first, "shallow_root", "shared", "")
+    add_graph_node(comps_shallow_first, blobs_shallow_first, "mid", "shared", "")
+    add_graph_node(comps_shallow_first, blobs_shallow_first, "deep_root", "mid", "")
+    let json_shallow_first = encode_graph_bundle(comps_shallow_first, blobs_shallow_first)
+
+    let comps_deep_first = DomainVec[BundleComponentSpec].create()
+    let blobs_deep_first = DomainVec[PackedPayloadBlob].create()
+    add_graph_node(comps_deep_first, blobs_deep_first, "deep_root", "mid", "")
+    add_graph_node(comps_deep_first, blobs_deep_first, "mid", "shared", "")
+    add_graph_node(comps_deep_first, blobs_deep_first, "shallow_root", "shared", "")
+    add_graph_node(comps_deep_first, blobs_deep_first, "shared", "leaf", "")
+    add_graph_node(comps_deep_first, blobs_deep_first, "leaf", "", "")
+    let json_deep_first = encode_graph_bundle(comps_deep_first, blobs_deep_first)
+
+    // At max_reference_depth = 3: shallow_root fits (depth 3), but deep_root needs depth 4 -> reject both orders.
+    let mut lim3 = BundleReaderLimits.defaults()
+    lim3.max_reference_depth = 3
+
+    let r_sf_3 = open_incident_bundle(json_shallow_first, lim3)
+    defer r_sf_3.destroy()
+    check_true(r_sf_3.open_status() == BundleOpenStatus.Rejected, "shallow-first rejected at limit 3")
+    check_true(
+        r_sf_3.reject_reason_code() == "reference_depth_exceeded",
+        "shallow-first reject code",
+    )
+
+    let r_df_3 = open_incident_bundle(json_deep_first, lim3)
+    defer r_df_3.destroy()
+    check_true(r_df_3.open_status() == BundleOpenStatus.Rejected, "deep-first rejected at limit 3")
+    check_true(
+        r_df_3.reject_reason_code() == "reference_depth_exceeded",
+        "deep-first reject code",
+    )
+
+    // At max_reference_depth = 4: both orders must succeed.
+    let mut lim4 = BundleReaderLimits.defaults()
+    lim4.max_reference_depth = 4
+
+    let r_sf_4 = open_incident_bundle(json_shallow_first, lim4)
+    defer r_sf_4.destroy()
+    check_true(r_sf_4.open_status() == BundleOpenStatus.Ok, "shallow-first accepted at limit 4")
+
+    let r_df_4 = open_incident_bundle(json_deep_first, lim4)
+    defer r_df_4.destroy()
+    check_true(r_df_4.open_status() == BundleOpenStatus.Ok, "deep-first accepted at limit 4")
+}
+
+@test("reference error contracts and duplicate component id priority remain compatible")
+fn test_reference_error_contracts_and_duplicate_component_id_priority_remain_compatible() {
+    // 1. Root depth starts at 1: single leaf ok at limit 1, rejected at limit 0.
+    let leaf_comps = DomainVec[BundleComponentSpec].create()
+    let leaf_blobs = DomainVec[PackedPayloadBlob].create()
+    add_graph_node(leaf_comps, leaf_blobs, "only", "", "")
+    let leaf_json = encode_graph_bundle(leaf_comps, leaf_blobs)
+
+    let mut lim1 = BundleReaderLimits.defaults()
+    lim1.max_reference_depth = 1
+    let r_leaf_1 = open_incident_bundle(leaf_json, lim1)
+    defer r_leaf_1.destroy()
+    check_true(r_leaf_1.open_status() == BundleOpenStatus.Ok, "root leaf ok at limit 1")
+
+    let mut lim0 = BundleReaderLimits.defaults()
+    lim0.max_reference_depth = 0
+    let r_leaf_0 = open_incident_bundle(leaf_json, lim0)
+    defer r_leaf_0.destroy()
+    check_true(r_leaf_0.open_status() == BundleOpenStatus.Rejected, "root leaf rejected at limit 0")
+    check_true(
+        r_leaf_0.reject_reason_code() == "reference_depth_exceeded",
+        "limit 0 reject code",
+    )
+
+    // 2. Missing component reference rejected with reference_depth_exceeded.
+    let miss_comps = DomainVec[BundleComponentSpec].create()
+    let miss_blobs = DomainVec[PackedPayloadBlob].create()
+    add_graph_node(miss_comps, miss_blobs, "a", "does_not_exist", "")
+    let miss_json = encode_graph_bundle(miss_comps, miss_blobs)
+    let r_miss = open_incident_bundle(miss_json, BundleReaderLimits.defaults())
+    defer r_miss.destroy()
+    check_true(r_miss.open_status() == BundleOpenStatus.Rejected, "missing ref rejected")
+    check_true(
+        r_miss.reject_reason_code() == "reference_depth_exceeded",
+        "missing ref reject code",
+    )
+
+    // 3. Self-loop rejected with reference_depth_exceeded.
+    let self_comps = DomainVec[BundleComponentSpec].create()
+    let self_blobs = DomainVec[PackedPayloadBlob].create()
+    add_graph_node(self_comps, self_blobs, "loop", "loop", "")
+    let self_json = encode_graph_bundle(self_comps, self_blobs)
+    let r_self = open_incident_bundle(self_json, BundleReaderLimits.defaults())
+    defer r_self.destroy()
+    check_true(r_self.open_status() == BundleOpenStatus.Rejected, "self-loop rejected")
+    check_true(
+        r_self.reject_reason_code() == "reference_depth_exceeded",
+        "self-loop reject code",
+    )
+
+    // 4. Duplicate component ID before later reference error reports duplicate_component_id.
+    let dup_first_comps = DomainVec[BundleComponentSpec].create()
+    let dup_first_blobs = DomainVec[PackedPayloadBlob].create()
+    add_graph_node(dup_first_comps, dup_first_blobs, "a", "", "")
+    add_graph_node(dup_first_comps, dup_first_blobs, "a", "", "")
+    add_graph_node(dup_first_comps, dup_first_blobs, "c", "missing_ref", "")
+    let dup_first_json = encode_graph_bundle(dup_first_comps, dup_first_blobs)
+    let r_dup_first = open_incident_bundle(dup_first_json, BundleReaderLimits.defaults())
+    defer r_dup_first.destroy()
+    check_true(r_dup_first.open_status() == BundleOpenStatus.Rejected, "dup-first rejected")
+    check_true(
+        r_dup_first.reject_reason_code() == "duplicate_component_id",
+        "duplicate_component_id takes priority when encountered earlier",
+    )
+
+    // 5. Reference error on earlier component before later duplicate ID reports reference_depth_exceeded.
+    let ref_first_comps = DomainVec[BundleComponentSpec].create()
+    let ref_first_blobs = DomainVec[PackedPayloadBlob].create()
+    add_graph_node(ref_first_comps, ref_first_blobs, "a", "missing_ref", "")
+    add_graph_node(ref_first_comps, ref_first_blobs, "a", "", "")
+    let ref_first_json = encode_graph_bundle(ref_first_comps, ref_first_blobs)
+    let r_ref_first = open_incident_bundle(ref_first_json, BundleReaderLimits.defaults())
+    defer r_ref_first.destroy()
+    check_true(r_ref_first.open_status() == BundleOpenStatus.Rejected, "ref-first rejected")
+    check_true(
+        r_ref_first.reject_reason_code() == "reference_depth_exceeded",
+        "reference_depth_exceeded takes priority when encountered earlier",
+    )
 }

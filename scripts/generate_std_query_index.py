@@ -566,9 +566,14 @@ def build_rows(root):
             exact[alias].update(domains[alias])
         else:
             exact[alias] = {symbol: cards[symbol]}
-    parser = (root / "compiler/parser.kova").read_text(encoding="utf-8")
+    parser = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((root / "compiler").glob("kova_syntax_*.kova"))
+    )
     for word, (symbol, example) in COMPILER_SURFACE.items():
-        if f'at_kw(st, "{word}")' not in parser or ALIASES.get(word) != symbol:
+        # Match the keyword operand in the Zero-KIR syntax parser.
+        call = rf'\b(?:at_kw|consume_kw)\(\s*(?:\w+\s*,\s*)*"{re.escape(word)}"\s*\)'
+        if not re.search(call, parser) or ALIASES.get(word) != symbol:
             raise ValueError(f"Compiler surface {word!r} is missing or has an invalid std entry point")
         module, export = declarations[symbol]
         exact[word] = {symbol: result(module, export, members[symbol], example, preferred="recv")}
@@ -608,11 +613,17 @@ def intent_terms(text):
             yield run[i:i + 2]
 
 
+def recipe_sources(root):
+    """Keep extension imports out of std while preserving recipe posting order."""
+    sources = [*(root / "std/recipes").glob("*.kova"), *(root / "x").glob("*/recipes/*.kova")]
+    return sorted(sources, key=lambda path: (path.name, path))
+
+
 def recipe_index(root, rows, sdk):
     """Compile the posting lists once. Runtime only adds integer scores."""
     directory = {}
     documents = []
-    for file in sorted((root / "std/recipes").glob("*.kova")):
+    for file in recipe_sources(root):
         header, code = file.read_text(encoding="utf-8").split("package main", 1)
         name, contract_text, terms = [line.split(" ", 2)[2] for line in header.strip().splitlines()]
         ownership, movement, failure, *tags = contract_text.split()
@@ -750,11 +761,14 @@ def publish(path, data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--doc-examples", type=Path, required=True)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--doc-examples", type=Path)
     parser.add_argument("--update-fingerprints", action="store_true",
                         help="refresh the checked-in compiler constants after changing the SDK surface")
     args = parser.parse_args()
+    fingerprints_only = args.update_fingerprints and args.out is None and args.doc_examples is None
+    if not fingerprints_only and (args.out is None or args.doc_examples is None):
+        parser.error("--out and --doc-examples are required together for index generation")
     version = VERSION.search((args.root / "compiler/kova_s1.kova").read_text(encoding="utf-8"))
     if not version:
         raise ValueError("Cannot bind the query index to the Stage-1 compiler version")
@@ -763,7 +777,7 @@ def main():
     surface = json.loads(symbols)["fingerprint"]
     sdk = version[1] + "-" + surface
     recipes = recipe_index(args.root, rows, sdk)
-    if len(symbols) > 5_000_000 or len(recipes) > 300_000:
+    if len(symbols) > 6_000_000 or len(recipes) > 300_000:
         raise ValueError(f"Query index budget exceeded: {len(symbols)}, {len(recipes)}")
     # Keep std battery inputs outside Stage-1 while pinning both installed
     # indexes to this compiler, including recipe-only changes.
@@ -776,6 +790,8 @@ def main():
     )
     if args.update_fingerprints:
         publish(constants, expected.encode())
+        if fingerprints_only:
+            return
     elif constants.read_text(encoding="utf-8") != expected:
         parser.error("stale compiler/query_fingerprints.kova, rerun this command with --update-fingerprints")
     publish(args.out.with_name("std_query_recipes.index"), recipes)

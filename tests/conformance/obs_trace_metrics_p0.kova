@@ -10,7 +10,7 @@ import std.collections.{Vec}
 import std.mem.{ByteSize, ArenaMgr}
 import std.obs.{
     Counter, Gauge, Histogram, LogFields, Logger, LogLevel, MetricKind, MetricLabel,
-    MetricsRegistry, ObsErr, OtlpMetrics, OtlpMetricsExporter, OtlpPointData,
+    MetricsRegistry, ObsErr, OtlpMetricPoint, OtlpMetrics, OtlpMetricsExporter, OtlpPointData,
     dropped_logs, poll_log, set_log_manual_polling, with_log_fields,
 }
 import std.obs.trace.{format_traceparent, format_tracestate, parse_traceparent, parse_tracestate, span_id, trace_id}
@@ -165,17 +165,17 @@ fn assert_metric_series_limit() {
     let mut labels = Vec[MetricLabel].with_capacity(1)
     defer labels.drop()
     labels.push(MetricLabel.create("route", "first"))
-    let first = registry.counter("requests", "Requests", mut labels) catch { assert(false); return }
+    let first = registry.counter("requests", "Requests", labels) catch { assert(false); return }
     assert(labels.set(0, MetricLabel.create("route", "second")))
-    assert(registry.counter("requests", "Requests", mut labels).is_ok())
+    assert(registry.counter("requests", "Requests", labels).is_ok())
     assert(labels.set(0, MetricLabel.create("route", "third")))
-    match registry.counter("requests", "Requests", mut labels) {
+    match registry.counter("requests", "Requests", labels) {
         Err(ObsErr.SeriesLimitExceeded) => {},
         _ => assert(false),
     }
-    assert(registry.gauge("connections", "Connections", mut labels).is_ok())
+    assert(registry.gauge("connections", "Connections", labels).is_ok())
     assert(labels.set(0, MetricLabel.create("route", "first")))
-    let mut existing = registry.counter("requests_total", "Requests", mut labels) catch { assert(false); return }
+    let mut existing = registry.counter("requests_total", "Requests", labels) catch { assert(false); return }
     assert(existing.inc().is_ok())
     assert(first.value() == 1)
 }
@@ -189,7 +189,7 @@ fn assert_registry_counter_openmetrics() {
     let mut labels = Vec[MetricLabel].with_capacity(1)
     defer labels.drop()
     labels.push(MetricLabel.create("method", "GET"))
-    let mut counter = registry.counter("http_requests_total", "Requests", mut labels) catch { assert(false); return }
+    let mut counter = registry.counter("http_requests_total", "Requests", labels) catch { assert(false); return }
     assert(counter.add(7).is_ok())
     assert(counter.render_openmetrics() ==
         "# HELP http_requests Requests\n# TYPE http_requests counter\nhttp_requests_total{method=\"GET\"} 7\n# EOF\n")
@@ -209,38 +209,104 @@ fn observe_metrics(mut counter: Counter, mut gauge: Gauge, mut histogram: Histog
     }
 }
 
+fn check_response_histogram(move data: OtlpPointData) -> Result[void, ObsErr] {
+    let OtlpPointData.Histogram(hist) = move data else { return Err(ObsErr.ExportFailed) }
+    assert(hist.count == 480 && hist.sum == 5280 && hist.bounds.len() == 5)
+    assert(hist.bounds.index_get(0) == -3 && hist.bounds.index_get(4) == 30)
+    assert(hist.bucket_counts.len() == 6)
+    assert(hist.bucket_counts.index_get(0) == 160 && hist.bucket_counts.index_get(1) == 0)
+    assert(hist.bucket_counts.index_get(2) == 160 && hist.bucket_counts.index_get(3) == 0)
+    assert(hist.bucket_counts.index_get(4) == 0 && hist.bucket_counts.index_get(5) == 160)
+    return Ok(void)
+}
+
+fn check_large_histogram(move data: OtlpPointData) -> Result[void, ObsErr] {
+    let OtlpPointData.Histogram(large) = move data else { return Err(ObsErr.ExportFailed) }
+    assert(large.count == 1600 && large.sum == -199600)
+    assert(large.bounds.len() == 129 && large.bucket_counts.len() == 130)
+    assert(large.bounds.index_get(0) == -512 && large.bounds.index_get(64) == 0 && large.bounds.index_get(128) == 512)
+    let mut i = 0
+    while i < large.bucket_counts.len() {
+        let expected = if i == 0 || i == 64 {
+            400
+        } else if i == 1 || i == 65 || i == 128 || i == 129 {
+            200
+        } else {
+            0
+        }
+        assert(large.bucket_counts.index_get(i) == expected)
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn check_empty_histogram(move data: OtlpPointData) -> Result[void, ObsErr] {
+    let OtlpPointData.Histogram(empty_hist) = move data else { return Err(ObsErr.ExportFailed) }
+    assert(empty_hist.bounds.len() == 0 && empty_hist.bucket_counts.len() == 1)
+    assert(empty_hist.count == 3 && empty_hist.sum == 4 && empty_hist.bucket_counts.index_get(0) == 3)
+    return Ok(void)
+}
+
+fn check_atomic_histogram(move data: OtlpPointData) -> Result[void, ObsErr] {
+    let OtlpPointData.Histogram(atomic_hist) = move data else { return Err(ObsErr.ExportFailed) }
+    assert(atomic_hist.count == 2 && atomic_hist.sum == 9223372036854775790)
+    assert(atomic_hist.bucket_counts.len() == 4)
+    assert(atomic_hist.bucket_counts.index_get(0) == 1 && atomic_hist.bucket_counts.index_get(1) == 0)
+    assert(atomic_hist.bucket_counts.index_get(2) == 0 && atomic_hist.bucket_counts.index_get(3) == 1)
+    return Ok(void)
+}
+
+// Exporters borrow the registry snapshot. Consume a separate snapshot for
+// payload checks that destructure the owning histogram vectors.
 struct TestOtlpExporter {}
 
 impl OtlpMetricsExporter for TestOtlpExporter {
     fn export(self, payload: OtlpMetrics) -> Result[void, ObsErr] {
-        assert(payload.time_unix_nano > 0)
-        assert(payload.metrics.len() == 3)
-        let timestamp = payload.time_unix_nano
-        assert(payload.metrics.for_each_range(0, 1, |counter| {
-            assert(counter.kind == MetricKind.Counter && counter.name == "http_requests_total")
-            let points = counter.points.as_slice()
-            let OtlpPointData.Number(value) = points[1].data else { assert(false); return }
-            assert(points[1].start_time_unix_nano > 0 && points[1].start_time_unix_nano <= timestamp)
-            assert(value == 320 && points[1].labels.index_get(0).value == "POST")
-        }).is_ok())
-        assert(payload.metrics.for_each_range(2, 3, |metric| {
-            assert(metric.name == "response_size" && metric.kind == MetricKind.Histogram)
-            assert(metric.points.len() == 2)
-            let points = metric.points.as_slice()
-            for i in 0..points.len() {
-                let OtlpPointData.Histogram(hist) = points[i].data else { assert(false); return }
-                assert(points[i].labels.len() == 2)
-                assert(points[i].labels.index_get(0).key == "method" && points[i].labels.index_get(1).key == "route")
-                assert(hist.count == 480 && hist.sum == 5280 && hist.bounds.len() == 5)
-                assert(hist.bounds.index_get(0) == -3 && hist.bounds.index_get(4) == 30)
-                assert(hist.bucket_counts.len() == 6)
-                assert(hist.bucket_counts.index_get(0) == 160 && hist.bucket_counts.index_get(1) == 0)
-                assert(hist.bucket_counts.index_get(2) == 160 && hist.bucket_counts.index_get(3) == 0)
-                assert(hist.bucket_counts.index_get(4) == 0 && hist.bucket_counts.index_get(5) == 160)
-            }
-        }).is_ok())
+        assert(payload.time_unix_nano > 0 && payload.metrics.len() == 3)
         return Ok(void)
     }
+}
+
+fn check_snapshot(move payload: OtlpMetrics, large: bool) {
+    let time = payload.time_unix_nano
+    let mut metrics = move payload.metrics
+    assert(metrics.len() == 3)
+    metrics.reverse()
+    let mut index = 0
+    while let Some(move metric) = metrics.pop() {
+        let name = metric.name
+        let kind = metric.kind
+        let mut points = move metric.points
+        if large {
+            assert(kind == MetricKind.Histogram && points.len() == 1)
+            assert(name == ["large_latency", "overflow_only", "atomic_overflow"][index])
+        } else if index == 0 {
+            assert(kind == MetricKind.Counter && name == "http_requests_total" && points.len() == 2)
+        } else if index == 2 {
+            assert(kind == MetricKind.Histogram && name == "response_size" && points.len() == 2)
+        }
+        while let Some(move point) = points.pop() {
+            let OtlpMetricPoint { labels: move labels, data: move data, start_time_unix_nano: start } = move point
+            if large {
+                if index == 0 { assert(check_large_histogram(move data).is_ok()) }
+                else if index == 1 { assert(check_empty_histogram(move data).is_ok()) }
+                else { assert(check_atomic_histogram(move data).is_ok()) }
+            } else if index == 2 {
+                assert(labels.len() == 2)
+                assert(labels.index_get(0).key == "method" && labels.index_get(1).key == "route")
+                assert(check_response_histogram(move data).is_ok())
+            } else if index == 0 && points.len() == 1 {
+                assert(start > 0 && start <= time)
+                assert(labels.index_get(0).value == "POST")
+                let OtlpPointData.Number(value) = move data else { assert(false); return }
+                assert(value == 320)
+            }
+            labels.drop()
+        }
+        points.drop()
+        index += 1
+    }
+    metrics.drop()
 }
 
 @test("labeled series share updates and export coherent metric snapshots")
@@ -262,30 +328,30 @@ fn assert_registry() {
     for boundary in [-3, 0, 5, 9, 30] { bounds.push(boundary) }
 
     let help = "Requests\\route\nby method"
-    let Ok(get_counter) = registry.counter("http_requests", help, mut get) else { assert(false); return }
-    let Ok(post_counter) = registry.counter("http_requests_total", help, mut post) else { assert(false); return }
-    let Ok(get_gauge) = registry.gauge("net_active", "Active connections", mut get) else { assert(false); return }
-    let Ok(post_gauge) = registry.gauge("net_active", "Active connections", mut post) else { assert(false); return }
-    let Ok(get_hist) = registry.histogram("response_size", "Response bytes", mut get, mut bounds) else { assert(false); return }
-    let Ok(post_hist) = registry.histogram("response_size", "Response bytes", mut post, mut bounds) else { assert(false); return }
-    assert(registry.counter("http_requests", "Different help", mut get).is_err())
-    assert(registry.gauge("response_size_bucket", "Conflicting sample name", mut get).is_err())
+    let Ok(get_counter) = registry.counter("http_requests", help, get) else { assert(false); return }
+    let Ok(post_counter) = registry.counter("http_requests_total", help, post) else { assert(false); return }
+    let Ok(get_gauge) = registry.gauge("net_active", "Active connections", get) else { assert(false); return }
+    let Ok(post_gauge) = registry.gauge("net_active", "Active connections", post) else { assert(false); return }
+    let Ok(get_hist) = registry.histogram("response_size", "Response bytes", get, bounds) else { assert(false); return }
+    let Ok(post_hist) = registry.histogram("response_size", "Response bytes", post, bounds) else { assert(false); return }
+    assert(registry.counter("http_requests", "Different help", get).is_err())
+    assert(registry.gauge("response_size_bucket", "Conflicting sample name", get).is_err())
     bounds.push(30)
-    assert(registry.histogram("invalid_bounds", "Invalid bounds", mut get, mut bounds).is_err())
+    assert(registry.histogram("invalid_bounds", "Invalid bounds", get, bounds).is_err())
     let mut reordered = Vec[MetricLabel].new()
     defer reordered.drop()
     reordered.push(get.index_get(1))
     reordered.push(get.index_get(0))
-    let Ok(shared) = registry.counter("http_requests_total", help, mut reordered) else { assert(false); return }
+    let Ok(shared) = registry.counter("http_requests_total", help, reordered) else { assert(false); return }
     reordered.push(get.index_get(0))
-    assert(registry.counter("duplicate_labels", "", mut reordered).is_err())
+    assert(registry.counter("duplicate_labels", "", reordered).is_err())
 
     let manager = TaskMgr.isolated(4, 8)
     defer manager.destroy()
     let mut i = 0
     while i < 4 {
-        assert(manager.spawn(move || { with_test_arena(|| { observe_metrics(get_counter, get_gauge, get_hist) }) }).is_ok())
-        assert(manager.spawn(move || { with_test_arena(|| { observe_metrics(post_counter, post_gauge, post_hist) }) }).is_ok())
+        assert(manager.spawn(move || { observe_metrics(get_counter, get_gauge, get_hist) }).is_ok())
+        assert(manager.spawn(move || { observe_metrics(post_counter, post_gauge, post_hist) }).is_ok())
         i += 1
     }
     assert(manager.join(Deadline.none()))
@@ -305,6 +371,96 @@ fn assert_registry() {
     assert(contains(text, "response_size_bucket{method=\"POST\",route=\"/v2\",le=\"+Inf\"} 480\n"))
     assert(contains(text, "response_size_sum{method=\"POST\",route=\"/v2\"} 5280\n"))
     assert(contains(text, "response_size_count{method=\"POST\",route=\"/v2\"} 480\n"))
+    check_snapshot(registry.snapshot(), false)
+    assert(registry.export_otlp(TestOtlpExporter {}).is_ok())
+}
+
+fn observe_large_histogram(mut histogram: Histogram) -> void {
+    let mut i = 0
+    while i < 25 {
+        assert(histogram.observe(-1000).is_ok())
+        assert(histogram.observe(-512).is_ok())
+        assert(histogram.observe(-511).is_ok())
+        assert(histogram.observe(-1).is_ok())
+        assert(histogram.observe(0).is_ok())
+        assert(histogram.observe(1).is_ok())
+        assert(histogram.observe(512).is_ok())
+        assert(histogram.observe(513).is_ok())
+        i += 1
+    }
+}
+
+@test("histogram binary search handles large bounds, exact boundaries, negatives, overflow atomicity, and concurrency")
+fn test_histogram_binary_search() { with_test_arena(assert_histogram_binary_search) }
+
+fn assert_histogram_binary_search() {
+    let registry = MetricsRegistry.create()
+    defer registry.destroy()
+    let mut labels = Vec[MetricLabel].new()
+    defer labels.drop()
+    labels.push(MetricLabel.create("op", "scan"))
+
+    let mut large_bounds = Vec[i64].new()
+    defer large_bounds.drop()
+    let mut b = 0
+    while b < 129 {
+        large_bounds.push((b * 8) - 512)
+        b += 1
+    }
+    let Ok(large_hist) = registry.histogram("large_latency", "Large bucket histogram", labels, large_bounds) else {
+        assert(false)
+        return
+    }
+
+    let empty_bounds = Vec[i64].new()
+    defer empty_bounds.drop()
+    let Ok(mut empty_hist) = registry.histogram("overflow_only", "Overflow only histogram", labels, empty_bounds) else {
+        assert(false)
+        return
+    }
+    assert(empty_hist.observe(-5).is_ok())
+    assert(empty_hist.observe(0).is_ok())
+    assert(empty_hist.observe(9).is_ok())
+
+    let mut atomic_bounds = Vec[i64].new()
+    defer atomic_bounds.drop()
+    for boundary in [-10, 0, 10] { atomic_bounds.push(boundary) }
+    let Ok(mut atomic_hist) = registry.histogram("atomic_overflow", "Atomic overflow histogram", labels, atomic_bounds) else {
+        assert(false)
+        return
+    }
+    assert(atomic_hist.observe(9223372036854775800).is_ok())
+    match atomic_hist.observe(10) {
+        Err(ObsErr.Overflow) => {},
+        _ => assert(false),
+    }
+    assert(atomic_hist.count() == 1 && atomic_hist.sum() == 9223372036854775800)
+    assert(atomic_hist.observe(-10).is_ok())
+    assert(atomic_hist.count() == 2 && atomic_hist.sum() == 9223372036854775790)
+
+    let manager = TaskMgr.isolated(4, 8)
+    defer manager.destroy()
+    let mut worker = 0
+    while worker < 8 {
+        assert(manager.spawn(move || { observe_large_histogram(large_hist) }).is_ok())
+        worker += 1
+    }
+    assert(manager.join(Deadline.none()))
+    assert(large_hist.count() == 1600 && large_hist.sum() == -199600)
+
+    let text = registry.render_prometheus()
+    assert(contains(text, "large_latency_bucket{op=\"scan\",le=\"-512\"} 400\n"))
+    assert(contains(text, "large_latency_bucket{op=\"scan\",le=\"-504\"} 600\n"))
+    assert(contains(text, "large_latency_bucket{op=\"scan\",le=\"0\"} 1000\n"))
+    assert(contains(text, "large_latency_bucket{op=\"scan\",le=\"8\"} 1200\n"))
+    assert(contains(text, "large_latency_bucket{op=\"scan\",le=\"512\"} 1400\n"))
+    assert(contains(text, "large_latency_bucket{op=\"scan\",le=\"+Inf\"} 1600\n"))
+    assert(contains(text, "large_latency_sum{op=\"scan\"} -199600\n"))
+    assert(contains(text, "large_latency_count{op=\"scan\"} 1600\n"))
+    assert(contains(text, "overflow_only_bucket{op=\"scan\",le=\"+Inf\"} 3\n"))
+    assert(contains(text, "overflow_only_sum{op=\"scan\"} 4\n"))
+    assert(contains(text, "overflow_only_count{op=\"scan\"} 3\n"))
+    check_snapshot(registry.snapshot(), true)
     assert(registry.export_otlp(TestOtlpExporter {}).is_ok())
 }
 
@@ -435,19 +591,19 @@ fn assert_drained_trace_ids() {
     assert_msg(false, "expected drained JSON with anchor IDs and explicit field precedence")
 }
 
-@cfg(target_os: "macos")
-@test("stderr JSON includes canonical trace and span IDs from the anchor")
-fn test_drained_trace_ids_macos() { with_test_arena(assert_drained_trace_ids) }
+// Test discovery precedes target filtering. Keep the platform-specific
+// recorder probe behind the common entry point.
+@test("stderr JSON carries anchor IDs and Linux flight recorder accounts for drops")
+fn test_native_observation() { check_native_observation() }
 
-@cfg(target_os: "linux")
-@test("stderr JSON includes canonical trace and span IDs from the anchor")
-fn test_drained_trace_ids_linux() { with_test_arena(assert_drained_trace_ids) }
+@cfg(target_os: "macos")
+fn check_native_observation() { with_test_arena(assert_drained_trace_ids) }
 
 @cfg(target_os: "linux")
 extern "C" fn keel_obs_flight_check_drop_accounting() -> bool
 
 @cfg(target_os: "linux")
-@test("flight recorder retains newest events after wraparound and counts overwrites")
-fn test_flight_wraparound() {
+fn check_native_observation() {
+    with_test_arena(assert_drained_trace_ids)
     assert(unsafe { keel_obs_flight_check_drop_accounting() })
 }

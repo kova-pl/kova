@@ -1,0 +1,232 @@
+//! Regression tests for bounding HTTP/1.1 interim (1xx) responses per client exchange.
+
+package tests.http.r24_interim_response_test
+
+import std.bytes.{Bytes}
+import std.http.{HttpClientConn, HttpErr, HttpTimeouts, header_value}
+import std.io.{write_buffer}
+import std.net.{NetErr, TcpStream, tcp_listen_loopback}
+
+const INTERIM_100: String = "HTTP/1.1 100 Continue\r\n\r\n"
+const INTERIM_103: String = "HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload; as=style\r\n\r\n"
+const SWITCHING_101: String = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+
+fn test_timeouts() -> HttpTimeouts {
+    return HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
+}
+
+fn send_raw_text(mut stream: TcpStream, text: String) -> Result[void, HttpErr] {
+    let mut data = Bytes.from_str(text) catch { return Err(HttpErr.OutOfMemory) }
+    defer data.drop()
+    write_buffer(mut stream, mut data) catch { return Err(HttpErr.Incomplete) }
+    return Ok(void)
+}
+
+fn build_interim_sequence(count: i64, mixed: bool) -> String {
+    let cap = if count <= 0 { 16 } else { count * 72 }
+    let mut out = Bytes.with_capacity(cap)
+    defer out.drop()
+    let mut i = 0
+    while i < count {
+        let frame = if mixed && (i % 2 == 1) { INTERIM_103 } else { INTERIM_100 }
+        out.append_str(frame) catch { assert(false) }
+        i += 1
+    }
+    return out.to_str() catch { assert(false); return "" }
+}
+
+fn exchange_direct_200() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let client = HttpClientConn.connect_loopback(listener.port)?
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    defer peer.close()
+
+    send_raw_text(mut peer, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok")?
+    let resp = client.get("/direct")?
+    assert_eq(resp.status, 200)
+    assert_eq(resp.content_type, "text/plain")
+    assert_eq(resp.body_text()?, "ok")
+    return Ok(void)
+}
+
+fn exchange_single_100_then_200() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let client = HttpClientConn.connect_loopback(listener.port)?
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    defer peer.close()
+
+    send_raw_text(mut peer, INTERIM_100 + "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready")?
+    let resp = client.get("/one-100")?
+    assert_eq(resp.status, 200)
+    assert_eq(resp.body_text()?, "ready")
+    return Ok(void)
+}
+
+fn exchange_multiple_103_then_200() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let client = HttpClientConn.connect_loopback(listener.port)?
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    defer peer.close()
+
+    let payload = INTERIM_103 + INTERIM_103 + INTERIM_103 + "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhints"
+    send_raw_text(mut peer, payload)?
+    let resp = client.get("/multi-103")?
+    assert_eq(resp.status, 200)
+    assert_eq(resp.body_text()?, "hints")
+    return Ok(void)
+}
+
+fn exchange_exact_16_interims_then_200() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let client = HttpClientConn.connect_loopback(listener.port)?
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    defer peer.close()
+
+    let payload = build_interim_sequence(16, true) + "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nmax-16"
+    send_raw_text(mut peer, payload)?
+    let resp = client.get("/limit-16")?
+    assert_eq(resp.status, 200)
+    assert_eq(resp.body_text()?, "max-16")
+    return Ok(void)
+}
+
+fn exchange_17th_interim_malformed() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let client = HttpClientConn.connect_loopback(listener.port)?
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    defer peer.close()
+
+    let payload = build_interim_sequence(17, true) + "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nnever"
+    send_raw_text(mut peer, payload)?
+    let result = client.get("/limit-17")
+    assert_msg(match result {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    }, "17th interim response must fail with HttpErr.Malformed")
+    return Ok(void)
+}
+
+fn exchange_101_ends_head_read() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let client = HttpClientConn.connect_loopback(listener.port)?
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    defer peer.close()
+
+    // Trailing 200 ensures 101 terminates head reading instead of looping as an interim response.
+    send_raw_text(mut peer, SWITCHING_101 + "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nafter")?
+    let resp = client.get("/upgrade")?
+    assert_eq(resp.status, 101)
+    assert(header_value(resp.headers, "upgrade") == Some("websocket"))
+    assert_eq(resp.body.len(), 0)
+    return Ok(void)
+}
+
+fn exchange_keep_alive_counts_independently() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let client = HttpClientConn.connect_loopback(listener.port)?
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    defer peer.close()
+
+    let first_wire = build_interim_sequence(16, true) +
+        "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\nfirst"
+    send_raw_text(mut peer, first_wire)?
+    let first = client.get("/first")?
+    assert_eq(first.status, 200)
+    assert_eq(first.body_text()?, "first")
+
+    let second_wire = build_interim_sequence(16, true) +
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\nsecond"
+    send_raw_text(mut peer, second_wire)?
+    let second = client.get("/second")?
+    assert_eq(second.status, 200)
+    assert_eq(second.body_text()?, "second")
+    return Ok(void)
+}
+
+fn exchange_limit_error_prevents_reuse() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let client = HttpClientConn.connect_loopback(listener.port)?
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    defer peer.close()
+
+    let first_wire = build_interim_sequence(17, false) +
+        "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\nnever"
+    send_raw_text(mut peer, first_wire)?
+    let first = client.get("/overflow")
+    assert_msg(match first {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    }, "overflowing interim responses must return HttpErr.Malformed")
+
+    let _ = send_raw_text(mut peer, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    let second = client.get("/reuse-after-error")
+    assert_msg(match second {
+        Err(HttpErr.Network(NetErr.IoFailed)) => true,
+        _ => false,
+    }, "connection must be disconnected and unusable after interim limit error")
+    return Ok(void)
+}
+
+@test("HTTP client accepts direct 200 response")
+fn test_direct_200() {
+    assert_msg(exchange_direct_200().is_ok(), "direct 200 response")
+}
+
+@test("HTTP client accepts single 100 Continue before 200 response")
+fn test_single_100_then_200() {
+    assert_msg(exchange_single_100_then_200().is_ok(), "single 100 then 200")
+}
+
+@test("HTTP client accepts multiple 103 Early Hints before 200 response")
+fn test_multiple_103_then_200() {
+    assert_msg(exchange_multiple_103_then_200().is_ok(), "multiple 103 then 200")
+}
+
+@test("HTTP client accepts exactly 16 interim responses before 200 response")
+fn test_exact_16_interims_then_200() {
+    assert_msg(exchange_exact_16_interims_then_200().is_ok(), "16 interim responses then 200")
+}
+
+@test("HTTP client rejects 17th interim response with HttpErr.Malformed")
+fn test_17th_interim_malformed() {
+    assert_msg(exchange_17th_interim_malformed().is_ok(), "17th interim response rejected")
+}
+
+@test("HTTP client terminates response head read on 101 Switching Protocols")
+fn test_101_ends_head_read() {
+    assert_msg(exchange_101_ends_head_read().is_ok(), "101 ends response head read")
+}
+
+@test("HTTP client counts interim responses independently across keep-alive exchanges")
+fn test_keep_alive_counts_independently() {
+    assert_msg(exchange_keep_alive_counts_independently().is_ok(), "keep-alive independent interim count")
+}
+
+@test("HTTP client disconnects and rejects reuse after interim response limit error")
+fn test_limit_error_prevents_reuse() {
+    assert_msg(exchange_limit_error_prevents_reuse().is_ok(), "error path prevents connection reuse")
+}

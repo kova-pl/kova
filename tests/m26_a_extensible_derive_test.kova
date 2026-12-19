@@ -1,0 +1,134 @@
+//! M26-A Extensible @derive(AnyTraitInScope) & Typed Annotation Reflection Test
+//! Proves third-party / user-defined traits with default methods + `comptime for` +
+//! Kova's typed `@annotation(targets: [.field])` processor (`f.attr[Schema]()`)
+//! work with ZERO compiler hardcoding.
+
+import std.collections.{Vec}
+import std.meta
+
+// User-defined typed field annotation schema (100% pure Kova, compile-time checked!)
+@annotation(targets: [.field])
+pub struct tag {
+    pub label: Option[String] = None,
+    pub pii: bool = false,
+    pub weight: i64 = 0,
+}
+
+const EMPTY_TAG: tag = tag { label: None, pii: false, weight: 0 }
+
+// User-defined trait #1: completely unknown to the compiler!
+pub trait FieldSummary {
+    fn summary(self) -> String {
+        let mut out = meta.type_name[Self]() + "[" + f"{meta.field_count[Self]()}" + "]("
+        comptime for (idx, field) in meta.fields(comptime Self) {
+            comptime if idx > 0 {
+                out = out + ", "
+            }
+            comptime if field.is_optional {
+                out = out + field.name + ":Option[" + field.inner_type_name + "]?"
+            } else comptime if field.is_vec {
+                out = out + field.name + ":Vec[" + field.inner_type_name + "][]"
+            } else comptime if field.is_numeric {
+                out = out + field.name + ":" + field.type_name + "#"
+            } else comptime if field.is_string {
+                out = out + field.name + ":" + field.type_name + "$"
+            } else {
+                out = out + field.name + ":" + field.type_name
+            }
+        }
+        return out + ")"
+    }
+
+    fn string_field_values(self) -> String {
+        let mut out = ""
+        comptime for field in meta.fields(comptime Self) {
+            comptime if field.is_string {
+                if out != "" { out = out + "|" }
+                out = out + field.name + "=" + field.get(self)
+            }
+        }
+        return out
+    }
+}
+
+// User-defined trait #2: reads typed `@tag(...)` via `field.attr[tag]()`
+pub trait TagAudit {
+    fn tag_report(self) -> String {
+        let mut out = ""
+        comptime for field in meta.fields(comptime Self) {
+            comptime if field.has_attr("tag") {
+                let info = field.attr[tag]() ?? EMPTY_TAG
+                if out != "" { out = out + ";" }
+                out = out + field.name + "["
+                match info.label {
+                    Some(lbl) => { out = out + "label=" + lbl },
+                    None => { out = out + "label=none" },
+                }
+                if info.pii { out = out + ",pii" }
+                if info.weight > 0 { out = out + ",w=" + f"{info.weight}" }
+                out = out + "]"
+            }
+        }
+        return out
+    }
+
+    fn total_weight(self) -> i64 {
+        let mut sum: i64 = 0
+        comptime for field in meta.fields(comptime Self) {
+            comptime if field.has_attr("tag") {
+                let info = field.attr[tag]() ?? EMPTY_TAG
+                sum += info.weight
+            }
+        }
+        return sum
+    }
+}
+
+@derive(FieldSummary, TagAudit)
+struct Account {
+    @tag(label: "pk", weight: 10)
+    pub id: i64,
+    @tag(label: "login", pii: true, weight: 5)
+    pub username: String,
+    @tag(pii: true)
+    bio: Option[String],
+    pub active: bool,
+    pub roles: Vec[String],
+}
+
+fn run_checks() {
+    let mut roles = Vec[String].new()
+    roles.push("admin")
+    roles.push("ops")
+
+    let acc = Account {
+        id: 42,
+        username: "ada",
+        bio: Some("pioneer"),
+        active: true,
+        roles: move roles,
+    }
+
+    assert_eq(meta.type_name[Account](), "Account")
+    assert_eq(meta.field_count[Account](), 5)
+    assert_eq(
+        acc.summary(),
+        "Account[5](id:i64#, username:String$, bio:Option[String]?, active:bool, roles:Vec[String][])"
+    )
+    assert_eq(acc.string_field_values(), "username=ada")
+    assert_eq(
+        acc.tag_report(),
+        "id[label=pk,w=10];username[label=login,pii,w=5];bio[label=none,pii]"
+    )
+    assert_eq(acc.total_weight(), 15)
+}
+
+@test("M26-A extensible @derive(FieldSummary, TagAudit) with typed @annotation + std.meta")
+fn test_extensible_derive_and_meta() {
+    run_checks()
+}
+
+fn main() {
+    run_checks()
+    println("m26_a extensible derive ok")
+}

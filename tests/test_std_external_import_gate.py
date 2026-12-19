@@ -172,10 +172,6 @@ def check_import(compiler, consumer, distribution, package, symbol, env, *, rese
     depfile = entry.with_suffix(".d")
     entry.write_text(f"import {package}.{{{symbol}}}\nfn main() -> void {{}}\n", encoding="utf-8")
     command = [compiler, "build", entry, "--emit-obj", "-o", output, "--emit-depfile", depfile]
-    if package == "std.unicode.text":
-        # Avoid expensive debug code generation for the generated Unicode
-        # tables. The cold import still emits a native object and depfile.
-        command.append("-O2")
     if reserved:
         command.append("--format=json")
     try:
@@ -191,7 +187,7 @@ def check_import(compiler, consumer, distribution, package, symbol, env, *, rese
         message = f"cannot import internal module `{package}`"
         if result.returncode == 1:
             try:
-                [diagnostic] = json.loads(result.stdout)["diagnostics"]
+                [diagnostic] = json.loads(result.stdout)["targets"][0]["diagnostics"]
                 if (
                     diagnostic["code"] == "E0925"
                     and diagnostic["severity"] == "error"

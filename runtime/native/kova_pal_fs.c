@@ -73,8 +73,19 @@ int64_t keel_pal_fs_open_root(const char *path) {
 }
 int64_t keel_pal_fs_open_child(int64_t parent, const char *name, uint32_t mode) {
     int fd;
-    do { fd = openat((int)parent, name, flags(mode), 0600); } while (fd < 0 && errno == EINTR);
-    return fd < 0 ? -keel_pal_fs_errno() : fd;
+    int oflags = flags(mode);
+    /* macOS APFS/VFS can transiently return ENOENT when threads race on non-exclusive O_CREAT. */
+    int create_retries = ((mode & PAL_FS_CREATE) && !(mode & PAL_FS_EXCLUSIVE)) ? 2 : 0;
+    for (;;) {
+        fd = openat((int)parent, name, oflags, 0600);
+        if (fd >= 0) return fd;
+        if (errno == EINTR) continue;
+        if (errno == ENOENT && create_retries > 0) {
+            create_retries--;
+            continue;
+        }
+        return -keel_pal_fs_errno();
+    }
 }
 #if defined(__linux__)
 int64_t keel_pal_fs_open_beneath(int64_t root, const char *relative, uint32_t mode) {
@@ -225,7 +236,7 @@ static bool unsupported(DWORD error) {
            error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_LEVEL;
 }
 
-int64_t keel_pal_fs_open_root(const char *path) {
+static int64_t open_host_path(const char *path, DWORD access) {
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
     if (!n) return -KEEL_IO_INVALID_PATH;
     wchar_t *wide = malloc((size_t)n * sizeof(*wide));
@@ -234,11 +245,15 @@ int64_t keel_pal_fs_open_root(const char *path) {
         free(wide);
         return -KEEL_IO_INVALID_PATH;
     }
-    HANDLE file = CreateFileW(wide, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, DIR_SHARE, NULL,
+    HANDLE file = CreateFileW(wide, access, DIR_SHARE, NULL,
         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     DWORD error = GetLastError();
     free(wide);
     return file == INVALID_HANDLE_VALUE ? -win_error(error) : (int64_t)(intptr_t)file;
+}
+
+int64_t keel_pal_fs_open_root(const char *path) {
+    return open_host_path(path, FILE_TRAVERSE | FILE_READ_ATTRIBUTES);
 }
 
 static int64_t nt_child(int64_t parent, const char *name, uint32_t mode, ULONG disposition) {
@@ -287,7 +302,10 @@ int keel_pal_fs_mkdir(int64_t parent, const char *name) {
 }
 
 int keel_pal_fs_stat(int64_t fd, const char *name, keel_pal_fs_info *out) {
-    int64_t file = name ? nt_child(fd, name, PAL_FS_STAT, 1) : fd;
+    // As on POSIX, -1 selects a host pathname for lstat. Relative capability
+    // lookups still go through NtCreateFile with the supplied directory handle.
+    int64_t file = !name ? fd : fd == -1 ? open_host_path(name, FILE_READ_ATTRIBUTES)
+                                         : nt_child(fd, name, PAL_FS_STAT, 1);
     if (file < 0) return (int)-file;
     BY_HANDLE_FILE_INFORMATION info;
     BOOL ok = GetFileInformationByHandle(HANDLE_OF(file), &info);
@@ -350,19 +368,11 @@ int keel_pal_fs_rename(int64_t file, int64_t source, const char *from, int64_t p
 }
 
 int keel_pal_fs_sync(int64_t fd, int kind) {
-    if (kind < 2) return FlushFileBuffers(HANDLE_OF(fd)) ? 0 : keel_pal_fs_errno();
-
-    // Windows may deny or lack directory flush support at either step.
-    HANDLE dir = ReOpenFile(HANDLE_OF(fd), FILE_WRITE_DATA, DIR_SHARE, FILE_FLAG_BACKUP_SEMANTICS);
-    DWORD error;
-    if (dir == INVALID_HANDLE_VALUE) {
-        error = GetLastError();
-    } else {
-        error = FlushFileBuffers(dir) ? ERROR_SUCCESS : GetLastError();
-        CloseHandle(dir);
-    }
-    if (error == ERROR_ACCESS_DENIED || error == ERROR_INVALID_FUNCTION) return 0;
-    return error ? win_error(error) : 0;
+    HANDLE file = kind < 2 ? HANDLE_OF(fd) : ReOpenFile(HANDLE_OF(fd), FILE_WRITE_DATA, DIR_SHARE, FILE_FLAG_BACKUP_SEMANTICS);
+    if (file == INVALID_HANDLE_VALUE) return keel_pal_fs_errno();
+    int status = FlushFileBuffers(file) ? 0 : keel_pal_fs_errno();
+    if (kind >= 2) CloseHandle(file);
+    return status;
 }
 int keel_pal_fs_append_mode(int64_t fd, bool append) { (void)fd; (void)append; return 0; }
 int64_t keel_pal_fs_transfer(int64_t fd, int64_t offset, void *data, size_t size, int kind) {

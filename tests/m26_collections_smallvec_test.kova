@@ -1,0 +1,89 @@
+import std.collections.{ArrayVec, SmallVec}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn main() -> i64 {
+    let baseline_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let baseline_handles = unsafe { keel_rt_audit_live_handles() }
+    let baseline_allocs = unsafe { keel_rt_audit_alloc_total() }
+
+    // 1. Inline-only SmallVec: zero heap allocations below capacity N
+    let mut inline = SmallVec[i64, 4].new()
+    assert(inline.is_empty())
+    assert(inline.inline_capacity() == 4)
+    inline.push(1)
+    inline.push(2)
+    inline.push(3)
+    inline.push(4)
+    assert(!inline.spilled())
+    assert(inline.len() == 4)
+    assert(inline.pop() == Some(4))
+    assert(inline.pop() == Some(3))
+    assert(inline.insert(1, 99).is_ok())
+    assert(inline.as_slice()[0] == 1 && inline.as_slice()[1] == 99 && inline.as_slice()[2] == 2)
+    assert(inline.remove(1) == Some(99))
+    assert(unsafe { keel_rt_audit_alloc_total() } == baseline_allocs)
+    inline.clear()
+    assert(inline.is_empty())
+    inline.drop()
+
+    // 2. SmallVec inline -> heap spill -> growth -> shrink_to_inline -> drop
+    let mut spill = SmallVec[i64, 2].new()
+    spill.push(10)
+    spill.push(20)
+    assert(!spill.spilled())
+    spill.push(30)
+    assert(spill.spilled())
+    assert(spill.inline_len() == 0)
+    assert(spill.len() == 3)
+    assert(spill.as_slice()[0] == 10 && spill.as_slice()[1] == 20 && spill.as_slice()[2] == 30)
+    assert(spill.replace(1, 25).is_ok())
+    assert(spill.as_slice()[1] == 25)
+    assert(spill.pop() == Some(30))
+    assert(spill.shrink_to_inline())
+    assert(!spill.spilled())
+    assert(spill.len() == 2 && spill.as_slice()[0] == 10 && spill.as_slice()[1] == 25)
+    // Spill again and drop directly without clear() to verify Drop frees heap buffer
+    spill.push(40)
+    spill.push(50)
+    assert(spill.spilled())
+    let mut cloned = spill.clone()
+    assert(cloned.len() == 4 && cloned.as_slice()[3] == 50)
+    cloned.drop()
+    spill.drop()
+
+    // 3. ArrayVec fixed capacity, full rejection, and drop
+    let mut fixed = ArrayVec[i64, 3].new()
+    assert(fixed.is_empty() && fixed.capacity() == 3)
+    assert(fixed.push(1).is_ok())
+    assert(fixed.push(2).is_ok())
+    assert(fixed.push(3).is_ok())
+    assert(fixed.is_full())
+    let rejected = match fixed.push(4) {
+        Ok(_) => false,
+        Err(err) => err.value == 4,
+    }
+    assert(rejected)
+    assert(fixed.pop() == Some(3))
+    assert(fixed.swap(0, 1))
+    assert(fixed.as_slice()[0] == 2 && fixed.as_slice()[1] == 1)
+    fixed.clear()
+    assert(fixed.is_empty())
+    fixed.drop()
+
+    // 4. SmallVec with N = 0 spills on first push and shrinks back when empty
+    let mut zero_inline = SmallVec[i64, 0].new()
+    assert(zero_inline.inline_capacity() == 0)
+    zero_inline.push(7)
+    assert(zero_inline.spilled() && zero_inline.len() == 1)
+    assert(zero_inline.pop() == Some(7))
+    assert(zero_inline.shrink_to_inline() && !zero_inline.spilled())
+    zero_inline.drop()
+
+    assert(unsafe { keel_rt_audit_live_bytes() } == baseline_bytes)
+    assert(unsafe { keel_rt_audit_live_handles() } == baseline_handles)
+    println("M26 collections SmallVec/ArrayVec PASS")
+    return 0
+}

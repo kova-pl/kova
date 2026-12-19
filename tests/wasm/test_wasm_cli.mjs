@@ -11,16 +11,17 @@ import {gzipSync} from "node:zlib"
 const [target, ...compilers] = process.argv.slice(2)
 const fixtures = fileURLToPath(new URL("fixtures/", import.meta.url))
 const browserTarget = "wasm32-unknown-unknown"
+const wasiClock = "wasi:clocks/monotonic-clock@0.2.0"
 const decoder = new TextDecoder()
 const hash = bytes => createHash("sha256").update(bytes).digest("hex")
 const layeredGroups = {
   "layered-1": ["layered", "stage1ComptimeLoop", "genericHomes", "layeredCrypto", "projectSourceNamespace"],
-  "layered-2": ["externalBase", "trappedWaker", "layeredBuffer", "incompleteModularRuntime"],
+  "layered-2": ["externalBase", "trappedWaker", "engineTrappedWaker", "layeredBuffer", "incompleteModularRuntime"],
   "layered-3": ["nestedEagerImports", "selectiveImportedType", "entryResultLayouts"],
 }
 const layeredOriginalOrder = [
   "layered", "externalBase", "nestedEagerImports", "stage1ComptimeLoop",
-  "selectiveImportedType", "genericHomes", "entryResultLayouts", "trappedWaker",
+  "selectiveImportedType", "genericHomes", "entryResultLayouts", "trappedWaker", "engineTrappedWaker",
   "layeredBuffer", "layeredCrypto",
   "projectSourceNamespace", "incompleteModularRuntime",
 ]
@@ -51,6 +52,42 @@ function build(compiler, input, output, cwd, extra, env = {}) {
     .stderr.replaceAll("\r\n", "\n")
 }
 
+async function simulationCapabilities(compiler, work) {
+  const output = join(work, "sim_caps.wasm")
+  build(compiler, join(fixtures, "sim_caps.kova"), output, work,
+    [`--target=${target}`, "--wasm-chunks=single", "--verify-llvm"])
+  const module = await WebAssembly.compile(await readFile(output))
+  const wasi = target === "wasm32-wasip2"
+  assert.deepEqual(WebAssembly.Module.imports(module),
+    wasi ? [{module: wasiClock, name: "now", kind: "function"}] : [])
+  let calls = 0
+  const {exports} = await WebAssembly.instantiate(module, {
+    [wasiClock]: {now() { calls++; return 123456789n }},
+  })
+
+  // Zero the rt.debug.sim.Chaos record including the optional event sink.
+  const pointer = exports.keel_wasm_alloc_bytes(target.startsWith("wasm64-") ? 112n : 112)
+  const handle = BigInt(pointer)
+  assert.notEqual(handle, 0n)
+  const state = new DataView(exports.memory.buffer, Number(pointer), 112)
+  new Uint8Array(state.buffer, state.byteOffset, state.byteLength).fill(0)
+  state.setBigUint64(0, 42n, true)
+  state.setBigUint64(8, 14695981039346656037n, true)
+  assert.equal(exports.read_clock(handle), 1000001000n)
+  assert.equal(exports.read_clock(handle), 1000002000n)
+  assert.equal(BigInt.asUintN(64, exports.read_rng(handle)), 0xbdd732262feb6e95n)
+  assert.equal(BigInt.asUintN(64, exports.read_rng(handle)), 0x28efe333b266f103n)
+  assert.equal(state.getBigUint64(16, true), 2n, "clock dispatch count")
+  assert.equal(state.getBigUint64(8, true), 0x05479a2269fc2a02n, "four-event FNV transcript")
+  assert.equal(calls, 0)
+  if (wasi) {
+    assert.equal(exports.read_clock(0n), 123456789n)
+    assert.equal(calls, 1)
+  } else {
+    assert.throws(() => exports.read_clock(0n), WebAssembly.RuntimeError)
+  }
+}
+
 async function standalone(compiler, work, stage1) {
   const memory64 = target.startsWith("wasm64-")
   const word = memory64 ? BigInt : Number
@@ -64,19 +101,19 @@ async function standalone(compiler, work, stage1) {
   await writeFile(source, fixture)
   const output = join(work, "standalone.wasm")
   const flags = [`--target=${target}`, "--wasm-chunks=single"]
-  if (stage1) {
-    const clock = join(work, "observer_clock.o")
-    cli(compiler, ["build", join(fixtures, "observer_clock.kova"), `--target=${memory64 ? target : browserTarget}`,
-      "--freestanding-archive=standalone", "--emit-obj", "-o", clock], work)
-    flags.push(`--link-lib=${clock}`)
-  }
   build(compiler, source, output, work, flags)
 
   const bytes = await readFile(output)
   assert.ok(WebAssembly.validate(bytes))
   const module = await WebAssembly.compile(bytes)
-  assert.deepEqual(WebAssembly.Module.imports(module), [])
-  const {exports} = await WebAssembly.instantiate(module)
+  // Disabled observers cannot query the clock. A bare live call traps in the
+  // runtime, while WASI resolves it through the host.
+  const imports = stage1 && target === "wasm32-wasip2"
+    ? [{module: wasiClock, name: "now", kind: "function"}] : []
+  assert.deepEqual(WebAssembly.Module.imports(module), imports)
+  const {exports} = await WebAssembly.instantiate(module, {
+    [wasiClock]: {now() { assert.fail("unexpected observer clock call") }},
+  })
   assert.equal(exports.keel_fn_main(), 42n)
 
   const pointer = exports.keel_wasm_alloc_bytes(word(48))
@@ -91,6 +128,11 @@ async function standalone(compiler, work, stage1) {
   const backing = Number(german.getBigUint64(24, true))
   assert.equal(decoder.decode(memory.subarray(backing, backing + 24)), "abcdefghijklmnopqrstuvwx")
 
+  if (stage1) {
+    memory[address] = 0
+    assert.throws(() => exports.trap_through_helper(pointer), WebAssembly.RuntimeError)
+    assert.equal(memory[address], 43, "a callee trap drains its caller's ordinary defer")
+  }
   memory[address] = 0
   assert.throws(() => exports.trap_with_cleanup(pointer), WebAssembly.RuntimeError)
   assert.equal(memory[address], 42, "errdefer writes 41 before defer increments it")
@@ -940,6 +982,210 @@ fn main() -> i64 {
   assert.equal(rt.keel_wasm_step(), 0, "no ready wakers are stranded after the trap")
 }
 
+function makeEngineTrapChunk(depId, trapMessage) {
+  const uleb = number => {
+    const out = []
+    do {
+      const digit = number & 0x7f
+      number >>>= 7
+      out.push(digit | (number ? 0x80 : 0))
+    } while (number)
+    return out
+  }
+  const sleb = number => {
+    const out = []
+    let more = true
+    while (more) {
+      let byte = number & 0x7f
+      number >>= 7
+      if ((number === 0 && (byte & 0x40) === 0) || (number === -1 && (byte & 0x40) !== 0)) more = false
+      else byte |= 0x80
+      out.push(byte)
+    }
+    return out
+  }
+  const vec = entries => [...uleb(entries.length), ...entries.flat()]
+  const bytes = data => [...uleb(data.length), ...data]
+  const str = text => bytes([...new TextEncoder().encode(text)])
+  const sec = (kind, payload) => [kind, ...bytes(payload)]
+  const depBytes = [...new TextEncoder().encode(depId), 0]
+  const msgBytes = [...new TextEncoder().encode(trapMessage), 0]
+  const msgOffset = depBytes.length
+  const dataBytes = [...depBytes, ...msgBytes]
+  const memInfo = [Math.max(dataBytes.length, 64), 2, 1, 0].flatMap(uleb)
+  const types = [
+    [0x60, 1, 0x7f, 1, 0x7f],             // 0: (i32) -> i32
+    [0x60, 2, 0x7f, 0x7f, 0],             // 1: (i32, i32) -> ()
+    [0x60, 0, 1, 0x7f],                   // 2: () -> i32
+    [0x60, 1, 0x7f, 0],                   // 3: (i32) -> ()
+    [0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f], // 4: (i32, i32, i32) -> i32
+  ]
+  const imports = [
+    [...str("env"), ...str("memory"), 2, 0, 1],
+    [...str("env"), ...str("__indirect_function_table"), 1, 0x70, 0, 1],
+    [...str("env"), ...str("__memory_base"), 3, 0x7f, 0],
+    [...str("env"), ...str("__table_base"), 3, 0x7f, 0],
+    [...str("env"), ...str("keel_wasm_alloc_bytes"), 0, 0],   // func 0
+    [...str("env"), ...str("keel_wasm_run"), 0, 1],           // func 1
+    [...str("env"), ...str("keel_wasm_request_chunk"), 0, 0], // func 2
+    [...str("env"), ...str("keel_trap_with_kind"), 0, 1],     // func 3
+    [...str("env"), ...str("keel_async_test_decide"), 0, 0],  // func 4
+  ]
+  const bodies = [
+    // func 5: keel_wasm_slot_alloc() -> i32
+    [1, 1, 0x7f, 0x41, ...sleb(16), 0x10, 0, 0x22, 0, 0x45, 0x04, 0x40, 0x41, 0, 0x0f, 0x0b,
+     0x20, 0, 0x41, 0, 0x36, 2, 0, 0x20, 0, 0x0b],
+    // func 6: keel_wasm_result_kind() -> i32 (32 = i32)
+    [0, 0x41, ...sleb(32), 0x0b],
+    // func 7: keel_wasm_result_offset() -> i32 (8)
+    [0, 0x41, ...sleb(8), 0x0b],
+    // func 8: keel_wasm_result_size() -> i32 (4)
+    [0, 0x41, ...sleb(4), 0x0b],
+    // func 9: keel_wasm_start(slot)
+    [0, 0x23, 1, 0x20, 0, 0x10, 1, 0x0b],
+    // func 10: poll(slab, ctx, slot) -> i32
+    [1, 1, 0x7f,
+     0x23, 0, 0x10, 2, 0x04, 0x40, 0x41, 1, 0x0f, 0x0b,
+     0x20, 2, 0x10, 4, 0x21, 3,
+     0x20, 3, 0x41, 1, 0x46, 0x04, 0x40, 0x00, 0x0b,
+     0x20, 3, 0x41, 2, 0x46, 0x04, 0x40,
+     0x41, 8, 0x23, 0, 0x41, ...sleb(msgOffset), 0x6a, 0x10, 3, 0x00, 0x0b,
+     0x20, 2, 0x41, ...sleb(42), 0x36, 2, 8, 0x41, 0, 0x0b],
+  ]
+  return Uint8Array.of(
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...sec(0, [...str("dylink.0"), 2, 1, 0, 1, ...bytes(memInfo)]),
+    ...sec(1, vec(types)),
+    ...sec(2, vec(imports)),
+    ...sec(3, vec([[2], [2], [2], [2], [3], [4]])),
+    ...sec(7, vec([
+      [...str("keel_wasm_slot_alloc"), 0, 5],
+      [...str("keel_wasm_result_kind"), 0, 6],
+      [...str("keel_wasm_result_offset"), 0, 7],
+      [...str("keel_wasm_result_size"), 0, 8],
+      [...str("keel_wasm_start"), 0, 9],
+    ])),
+    ...sec(9, vec([[0, 0x23, 1, 0x0b, 1, 10]])),
+    ...sec(10, vec(bodies.map(bytes))),
+    ...sec(11, vec([[0, 0x23, 0, 0x0b, ...bytes(dataBytes)]])),
+  )
+}
+
+function makeEmptyDylinkChunk() {
+  const bytes = data => [data.length, ...data]
+  const str = text => bytes([...new TextEncoder().encode(text)])
+  const sec = (kind, payload) => [kind, ...bytes(payload)]
+  return Uint8Array.of(
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...sec(0, [...str("dylink.0"), 2, 1, 0, 1, ...bytes([0, 0, 0, 0])]),
+    ...sec(2, [4,
+      ...str("env"), ...str("memory"), 2, 0, 1,
+      ...str("env"), ...str("__indirect_function_table"), 1, 0x70, 0, 1,
+      ...str("env"), ...str("__memory_base"), 3, 0x7f, 0,
+      ...str("env"), ...str("__table_base"), 3, 0x7f, 0,
+    ]),
+  )
+}
+
+async function engineTrappedWaker(compiler, work) {
+  const source = join(work, "engine-waker.kova")
+  const output = join(work, "engine-waker-output")
+  await writeFile(source, "package engine_waker_app\nfn main() -> i64 { return 42 }\n")
+  build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered", "--wasm-debug"])
+  const bundle = await readBundle(output)
+  const coreId = logicalId(bundle, "keel_rt_core")
+  const debugId = Object.keys(bundle.modules).find(id => id.startsWith("keel:keel_rt_debug@"))
+  const entryId = "keel:engine_trap_entry@00"
+  const depId = "keel:engine_trap_dep@00"
+  const runtimeTrapMsg = "runtime trap after engine trap"
+  const entryBytes = makeEngineTrapChunk(depId, runtimeTrapMsg)
+  const depBytes = makeEmptyDylinkChunk()
+  assert.ok(WebAssembly.validate(entryBytes), "synthetic engine-trap entry chunk validates")
+  assert.ok(WebAssembly.validate(depBytes), "synthetic lazy dep chunk validates")
+
+  const map = {
+    entry: entryId,
+    imports: {...bundle.map.imports, [entryId]: "engine-entry.wasm", [depId]: "engine-dep.wasm"},
+    preload: {
+      ...bundle.map.preload,
+      [entryId]: [coreId, ...(debugId ? [debugId] : [])],
+      [depId]: [coreId],
+    },
+  }
+  const files = {...bundle.files, "engine-entry.wasm": entryBytes, "engine-dep.wasm": depBytes}
+
+  let releaseDep
+  const depGate = new Promise(resolve => { releaseDep = resolve })
+  const modes = [1, 0, 0, 1, 0, 2, 0]
+  let decideCalls = 0, rt, frame, name
+  const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
+  const loader = await createLoader(map, {
+    env: {
+      keel_async_test_decide() {
+        const mode = modes[decideCalls++] ?? 0
+        if (mode === 1) rt.keel_async_frame_push(frame, name, 16)
+        return mode
+      },
+    },
+    async fetch(file) {
+      if (file === "engine-dep.wasm") await depGate
+      return new Response(files[file], {headers: {"Content-Type": "application/wasm"}})
+    },
+  })
+
+  await loader.loadChunk(entryId)
+  rt = loader.ensureLoaded(coreId)
+  const debug = debugId ? loader.ensureLoaded(debugId) : rt
+  frame = rt.keel_wasm_alloc_bytes(16)
+  name = rt.keel_wasm_alloc_bytes(8)
+  const backtrace = rt.keel_wasm_alloc_bytes(128)
+  new Uint8Array(loader.memory.buffer, name >>> 0, 8).set(new TextEncoder().encode("orphan\0"))
+
+  // Two concurrent calls suspend on depId and wake in the same step batch:
+  // the first hits a native Wasm unreachable trap, the second succeeds.
+  const firstRun = loader.run(entryId)
+  const secondRun = loader.run(entryId)
+  await new Promise(resolve => setImmediate(resolve))
+  releaseDep()
+  const [first, second] = await Promise.allSettled([firstRun, secondRun])
+  assert.equal(decideCalls, 2)
+  assert.equal(first.status, "rejected", `first=${first.status}, second=${second.status}`)
+  assert.ok(first.reason instanceof WebAssembly.RuntimeError, first.reason)
+  assert.deepEqual(second, {status: "fulfilled", value: 42})
+  assert.equal(rt.keel_wasm_last_trap_kind(), -1, "native engine trap bypasses Kova wasm_trap")
+  assert.equal(rt.keel_wasm_last_trap_message(), 0, "native engine trap leaves no Kova trap message")
+  assert.equal(debug.keel_async_backtrace_format(backtrace, 128), 0, "async frame head recovered after engine trap")
+  assert.equal(rt.keel_wasm_ready_count(), 0)
+  assert.equal(rt.keel_wasm_step(), 0)
+
+  // Fresh call on the same instance after the waker engine trap succeeds.
+  assert.equal(await loader.run(entryId), 42)
+  assert.equal(decideCalls, 3)
+
+  // Synchronous native engine trap during keel_wasm_start also recovers cleanly.
+  await assert.rejects(loader.run(entryId), WebAssembly.RuntimeError)
+  assert.equal(decideCalls, 4)
+  assert.equal(rt.keel_wasm_last_trap_kind(), -1)
+  assert.equal(debug.keel_async_backtrace_format(backtrace, 128), 0)
+  assert.equal(await loader.run(entryId), 42)
+  assert.equal(decideCalls, 5)
+
+  // Subsequent ordinary Kova runtime trap preserves trap kind, message, and recovery.
+  await assert.rejects(loader.run(entryId), WebAssembly.RuntimeError)
+  assert.equal(decideCalls, 6)
+  assert.equal(rt.keel_wasm_last_trap_kind(), 8)
+  const message = rt.keel_wasm_last_trap_message() >>> 0
+  const bytes = new Uint8Array(loader.memory.buffer)
+  assert.equal(decoder.decode(bytes.subarray(message, bytes.indexOf(0, message))), runtimeTrapMsg)
+  assert.equal(debug.keel_async_backtrace_format(backtrace, 128), 0)
+  assert.equal(await loader.run(entryId), 42)
+  assert.equal(decideCalls, 7)
+
+  rt.keel_wasm_free_bytes(backtrace)
+  rt.keel_wasm_free_bytes(name)
+  rt.keel_wasm_free_bytes(frame)
+}
+
 async function layeredBuffer(compiler, work, stage1) {
   const source = join(work, "buffer-app.kova")
   const output = join(work, "buffer-bundle")
@@ -1075,6 +1321,9 @@ const LAYERED_SCENARIO_GROUPS = {
   trappedWaker: {
     run: (compiler, work, t, stage1) => trappedWaker(compiler, work, stage1),
   },
+  engineTrappedWaker: {
+    run: (compiler, work, t, stage1) => engineTrappedWaker(compiler, work, stage1),
+  },
   layeredBuffer: {
     run: (compiler, work, t, stage1) => layeredBuffer(compiler, work, stage1),
     title: "byte buffer runtime links through a separate chunk",
@@ -1130,6 +1379,7 @@ for (const compilerPath of compilers) {
         await runLayeredSelection(compiler, work, t, stage1)
       else {
         await standaloneBridge(compiler, work)
+        if (stage1) await t.test("standalone simulation capabilities", () => simulationCapabilities(compiler, work))
         await standalone(compiler, work, stage1)
         if (target === browserTarget) {
           await mutableIsland(compiler, work, stage1)

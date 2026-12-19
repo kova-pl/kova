@@ -54,7 +54,7 @@ def main():
         run(output, success=False, diagnostic="unfinished main")
         output.unlink()
         for flags in [("--release", "-O0"), ("--release",)]:
-            run(compiler, "build", source, *flags, "-o", output, success=False, diagnostic="E1906")
+            run(compiler, "build", source, *flags, "-o", output, success=False, diagnostic="E0242")
             assert not output.exists()
         source.write_text('fn main() -> i64 { let x = std.todo("inferred") }')
         run(compiler, "build", source, "-o", output)
@@ -67,7 +67,7 @@ def main():
         generic = 'fn unused[T](x: T) -> T { std.todo("unused") }\nfn main() -> i64 { return 0 }'
         source.write_text(generic)
         run(compiler, "check", source)
-        run(compiler, "build", source, "--release", "-o", output, success=False, diagnostic="E1906")
+        run(compiler, "build", source, "--release", "-o", output, success=False, diagnostic="E0242")
         source.write_text('@cfg(target_os: "inactive")\n' + generic)
         run(compiler, "build", source, "--release", "-o", output)
         (source.parent / "library.kova").write_text("package library\npub fn todo() -> i64 { return 0 }")

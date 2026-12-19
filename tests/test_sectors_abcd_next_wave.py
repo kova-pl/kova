@@ -60,7 +60,7 @@ class TestSectorsAbcdNextWave(unittest.TestCase):
         annotations = (ROOT / "compiler/annotations.kova").read_text()
         ann_eff = (ROOT / "compiler/annotation_effects.kova").read_text()
         hir = (ROOT / "compiler/lint/hir_pass.kova").read_text()
-        registry = (ROOT / "compiler/lint/registry.kova").read_text()
+        registry = (ROOT / "compiler/diagnostics/registry.kova").read_text()
 
         self.assertIn("const POLICY_EXPECT: i64 = 4", kinds)
         self.assertIn('"expect"', annotations)

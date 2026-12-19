@@ -49,9 +49,7 @@ def publish(artifact, source, manifest):
     if entry.exists():
         check(artifact)
         return
-    with tempfile.TemporaryDirectory(
-        dir=entry.parent, prefix=f".{entry.name}.{os.getpid()}.", ignore_cleanup_errors=(os.name == "nt")
-    ) as staging:
+    with tempfile.TemporaryDirectory(dir=entry.parent, prefix=f".{entry.name}.{os.getpid()}.") as staging:
         staging = Path(staging)
         staged = staging / artifact.name
         shutil.copy2(source, staged)

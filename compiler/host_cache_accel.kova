@@ -6,10 +6,11 @@ import runtime_abi
 import opt.input_discovery_index.{InputFileStamp, input_native_directory_stamp, input_native_file_stamp}
 import opt.sema_used_symbols_cutoff.{sema_exports_agree}
 import opt.std_kbm3_bundle.{StdKbm3Export, encode_std_kbm3}
-import std.bytes.{ByteString, Bytes}
-import std.collections.{HashMap, HashSet, Vec}
-import std.crypto.{blake3_hex_bytes_buf, sha256_hex_bytes_buf}
-import std.encoding.{hex_encode_bytes}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string, domain_sha256}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
+import std.crypto.{blake3_hex_bytes, sha256_hex_bytes}
+import std.encoding.{ByteString, hex_encode_bytes}
 import std.fmt.{Buf}
 
 extern "C" fn keel_rt_host_file_size(path: String) -> i64
@@ -21,45 +22,27 @@ const HCA_STD_LIMIT: i64 = 16777216
 
 pub fn hca_enabled(setting: String) -> bool { return setting != "0" }
 
-@cfg(target_os: "windows")
-extern "C" fn BCryptHash(algorithm: i64, secret: i64, secret_size: u32,
-    input: *mut u8, input_size: u32, output: *mut u8, output_size: u32) -> i32
-
-@cfg(target_os: "windows")
-fn hca_native_sha256(bytes: Bytes) -> Option[String] {
-    if bytes.len() > 4294967295 { return None }
-    let mut digest = Bytes.try_with_capacity(32) catch { return None }
+fn hca_native_sha256(input: DomainBytes) -> Option[String] {
+    let Some(digest) = domain_sha256(input) else { return None }
     defer digest.drop()
-    // BCRYPT_SHA256_ALG_HANDLE is a predefined Windows algorithm handle.
-    let status = unsafe { BCryptHash(0x41, 0, 0, bytes.as_mut_ptr(),
-        builtin.lossy_to[u32](bytes.len()), digest.as_mut_ptr(), 32) }
-    if status != 0 { return None }
-    digest.set_len(32)
-    return Some(hex_encode_bytes(ByteString.from_bytes(digest)))
+    return Some(hex_encode_bytes(domain_byte_string(digest)))
 }
 
-@cfg(target_os: "windows")
-fn hca_sha256(bytes: Bytes) -> String {
-    return hca_native_sha256(bytes) ?? { sha256_hex_bytes_buf(bytes) }
+fn hca_sha256(input: DomainBytes) -> String {
+    return hca_native_sha256(input) ?? { sha256_hex_bytes(domain_byte_string(input)) }
 }
-
-@cfg(target_os: "macos")
-fn hca_sha256(bytes: Bytes) -> String { return sha256_hex_bytes_buf(bytes) }
-
-@cfg(target_os: "linux")
-fn hca_sha256(bytes: Bytes) -> String { return sha256_hex_bytes_buf(bytes) }
 
 struct HcaInputSnapshot {
     enabled: bool,
-    stamps: HashMap[String, InputFileStamp],
-    digests: HashMap[String, String],
+    stamps: DomainMap[String, InputFileStamp],
+    digests: DomainMap[String, String],
 }
 
 impl HcaInputSnapshot {
     fn create(enabled: bool) -> HcaInputSnapshot {
         return HcaInputSnapshot {
-            enabled: enabled, stamps: HashMap[String, InputFileStamp].new(),
-            digests: HashMap[String, String].new(),
+            enabled: enabled, stamps: DomainMap[String, InputFileStamp].new(),
+            digests: DomainMap[String, String].new(),
         }
     }
 
@@ -72,7 +55,7 @@ impl HcaInputSnapshot {
 
     fn observe(self, path: String) -> Result[InputFileStamp, String] {
         if let Some(stamp) = self.stamps.get(path) { return Ok(stamp) }
-        let stamp = try hca_file_stamp(path)
+        let stamp = hca_file_stamp(path)?
         let _saved = self.stamps.insert(path, stamp)
         return Ok(stamp)
     }
@@ -80,7 +63,7 @@ impl HcaInputSnapshot {
     fn digest(self, path: String, read: fn(String) -> Result[String, String]) -> Result[String, String] {
         if !self.enabled { return read(path) }
         if let Some(digest) = self.digests.get(path) { return Ok(digest) }
-        let digest = try read(path)
+        let digest = read(path)?
         let _saved = self.digests.insert(path, digest)
         return Ok(digest)
     }
@@ -153,7 +136,7 @@ struct LinuxAarch64Stat {
 
 @cfg(target_os: "linux", target_arch: "x86_64")
 fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
-    let mut storage = Bytes.try_with_capacity(144) catch { return Err("cannot allocate input metadata buffer") }
+    let mut storage = DomainBytes.try_with_capacity(144) catch { return Err("cannot allocate input metadata buffer") }
     defer storage.drop()
     let p = storage.as_mut_ptr()
     if unsafe { stat(path, p) } != 0 { return Err("cannot stamp frontend input " + path) }
@@ -169,7 +152,7 @@ fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
 
 @cfg(target_os: "linux", target_arch: "aarch64")
 fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
-    let mut storage = Bytes.try_with_capacity(128) catch { return Err("cannot allocate input metadata buffer") }
+    let mut storage = DomainBytes.try_with_capacity(128) catch { return Err("cannot allocate input metadata buffer") }
     defer storage.drop()
     let p = storage.as_mut_ptr()
     if unsafe { stat(path, p) } != 0 { return Err("cannot stamp frontend input " + path) }
@@ -199,7 +182,7 @@ fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
     if path == "" || path.len() >= 32767 { return Err("cannot stamp input " + path) }
     // UTF-16 uses at most one code unit per byte of UTF-8, plus the terminator.
     let capacity = path.len() + 1
-    let mut wide = Bytes.try_with_capacity(capacity * 2) catch { return Err("cannot allocate input path") }
+    let mut wide = DomainBytes.try_with_capacity(capacity * 2) catch { return Err("cannot allocate input path") }
     defer wide.drop()
     let name = builtin.lossy_to[i64](builtin.addr(wide.as_mut_ptr()))
     if unsafe { MultiByteToWideChar(65001, 8, path, -1, name, builtin.lossy_to[i32](capacity)) } == 0 {
@@ -215,7 +198,7 @@ fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
 
 @cfg(target_os: "windows")
 fn hca_handle_stamp(file: i64, path: String) -> Result[InputFileStamp, String] {
-    let mut info = Bytes.try_with_capacity(40) catch { return Err("cannot allocate input metadata") }
+    let mut info = DomainBytes.try_with_capacity(40) catch { return Err("cannot allocate input metadata") }
     defer info.drop()
     let address = builtin.lossy_to[i64](builtin.addr(info.as_mut_ptr()))
     // FILE_BASIC_INFO includes change time, which detects a restored mtime.
@@ -253,8 +236,8 @@ fn hca_frame(mut out: Buf, value: String) {
 }
 
 fn hca_std_stamp(mut out: Buf, id: String, stamp: InputFileStamp) {
-    hca_frame(out, id)
-    hca_frame(out, stamp.target)
+    hca_frame(mut out, id)
+    hca_frame(mut out, stamp.target)
     out.append(f"{stamp.device}/{stamp.inode}/{stamp.size}/{stamp.mtime_ns}/{stamp.ctime_ns}\n")
 }
 
@@ -265,24 +248,24 @@ fn hca_std_lookup(fs: BuildCacheFs, stamp: String) -> String {
     if !build_digest_valid(digest) { return "" }
     let bytes = fs.read_bytes(hca_std_blob(digest), HCA_STD_LIMIT) catch { return "" }
     defer bytes.drop()
-    return if blake3_hex_bytes_buf(bytes) == digest { digest } else { "" }
+    return if blake3_hex_bytes(domain_byte_string(bytes)) == digest { digest } else { "" }
 }
 
-fn hca_std_store(fs: BuildCacheFs, stamp: String, inputs: Vec[StdKbm3Export]) -> Result[String, String] {
+fn hca_std_store(fs: BuildCacheFs, stamp: String, inputs: DomainVec[StdKbm3Export]) -> Result[String, String] {
     let bytes = encode_std_kbm3(HCA_STD_EPOCH, HCA_STD_TARGET,
         builtin.lossy_to[u32](inputs.len()), inputs) catch { return Err("cannot encode std input bundle") }
     defer bytes.drop()
     if bytes.len() > HCA_STD_LIMIT { return Err("std input bundle exceeds cache limit") }
-    let digest = blake3_hex_bytes_buf(bytes)
-    try fs.mkdir_all("cas")
-    try fs.mkdir_all("std-kbm3")
-    try fs.write_bytes_atomic(hca_std_blob(digest), bytes)
-    try fs.write_atomic("std-kbm3/" + stamp, digest)
+    let digest = blake3_hex_bytes(domain_byte_string(bytes))
+    fs.mkdir_all("cas")?
+    fs.mkdir_all("std-kbm3")?
+    fs.write_bytes_atomic(hca_std_blob(digest), bytes)?
+    fs.write_atomic("std-kbm3/" + stamp, digest)?
     return Ok(digest)
 }
 
 
 // Even an absent export may be semantically significant to a consumer.
-pub fn hca_exports_agree(previous: BuildBmeta, current: BuildBmeta, unused: HashSet[String]) -> bool {
+pub fn hca_exports_agree(previous: BuildBmeta, current: BuildBmeta, unused: DomainSet[String]) -> bool {
     return sema_exports_agree(previous, current, unused)
 }

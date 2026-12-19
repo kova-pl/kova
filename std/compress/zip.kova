@@ -13,6 +13,14 @@ const ZIP_LOCAL_SIG: u64 = 0x04034b50
 const ZIP_CENTRAL_SIG: u64 = 0x02014b50
 const ZIP_EOCD_SIG: u64 = 0x06054b50
 const ZIP_UTF8_FLAG: u64 = 0x0800
+const ZIP_DATA_DESCRIPTOR_FLAG: i64 = 0x0008
+// Security- and format-significant general purpose bit flags that must agree between
+// Local File Header and Central Directory:
+// bit 0 (encrypted), bit 3 (data descriptor), bit 6 (strong encryption),
+// bit 11 (UTF-8 encoding), bit 13 (masked local header).
+const ZIP_RECONCILE_FLAG_MASK: i64 = 0x2849
+const ZIP_HOST_OS_UNIX: i64 = 3
+const ZIP_HOST_OS_DARWIN: i64 = 19
 
 pub enum ZipMethod {
     Stored,
@@ -164,7 +172,7 @@ impl ZipWriter {
             // Unix regular file mode 0100644 (`0x81a4 << 16`)
             let ext_attr: u64 = 0x81a40000
             buf_put_le(mut self.out, ZIP_CENTRAL_SIG, 4)?
-            buf_put_le(mut self.out, (3 << 8) | ver, 2)? // version made by: Unix (3)
+            buf_put_le(mut self.out, (to_u64(3) << 8) | ver, 2)? // version made by: Unix (3)
             buf_put_le(mut self.out, ver, 2)?
             buf_put_le(mut self.out, ZIP_UTF8_FLAG, 2)?
             buf_put_le(mut self.out, to_u64(rec.method_code), 2)?
@@ -219,6 +227,34 @@ struct ZipCentralMeta {
     is_dir: bool,
 }
 
+struct ZipLocalSpan {
+    start: i64,
+    end: i64,
+}
+
+fn zip_local_span_less(left: ZipLocalSpan, right: ZipLocalSpan) -> bool {
+    if left.start != right.start {
+        return left.start < right.start
+    }
+    return left.end < right.end
+}
+
+fn zip_spans_overlap(mut spans: Vec[ZipLocalSpan], sorted: bool) -> bool {
+    if !sorted {
+        spans.sort_by(zip_local_span_less)
+    }
+    let mut i = 1
+    while i < spans.len() {
+        let prev = spans[i - 1]
+        let cur = spans[i]
+        if cur.start < prev.end {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
 fn zip_find_eocd(archive: []u8) -> Result[i64, CompressErr] {
     let total = archive.len()
     if total < 22 {
@@ -237,6 +273,15 @@ fn zip_find_eocd(archive: []u8) -> Result[i64, CompressErr] {
         pos -= 1
     }
     return Err(CompressErr.Malformed)
+}
+
+@no_alloc
+@pure
+fn zip64_checked_i64(value: u64) -> Result[i64, CompressErr] {
+    let Some(checked) = builtin.try_to[i64](value) else {
+        return Err(CompressErr.Unsupported)
+    }
+    return Ok(checked)
 }
 
 // Parses ZIP64 Extra Field `0x0001` when 32-bit fields hold `0xffffffff`.
@@ -262,23 +307,145 @@ fn zip_parse_zip64_extra(
             let fend = pos + data_size
             if uncomp_size == 4294967295 {
                 if fend - fpos < 8 { return Err(CompressErr.Malformed) }
-                uncomp_size = u64_to_i64(buf_read_le(archive, fpos, 8)?)
+                let raw_uncomp = buf_read_le(archive, fpos, 8)?
+                uncomp_size = zip64_checked_i64(raw_uncomp)?
                 fpos += 8
             }
             if comp_size == 4294967295 {
                 if fend - fpos < 8 { return Err(CompressErr.Malformed) }
-                comp_size = u64_to_i64(buf_read_le(archive, fpos, 8)?)
+                let raw_comp = buf_read_le(archive, fpos, 8)?
+                comp_size = zip64_checked_i64(raw_comp)?
                 fpos += 8
             }
             if local_offset == 4294967295 {
                 if fend - fpos < 8 { return Err(CompressErr.Malformed) }
-                local_offset = u64_to_i64(buf_read_le(archive, fpos, 8)?)
+                let raw_offset = buf_read_le(archive, fpos, 8)?
+                local_offset = zip64_checked_i64(raw_offset)?
             }
             return Ok((uncomp_size, comp_size, local_offset))
         }
         pos += data_size
     }
     return Ok((uncomp_size, comp_size, local_offset))
+}
+
+// Parses ZIP64 Extra Field `0x0001` in a Local File Header when 32-bit size fields hold `0xffffffff`.
+fn zip_parse_local_zip64_sizes(
+    archive: []u8,
+    extra_start: i64,
+    extra_len: i64,
+    mut uncomp_size: i64,
+    mut comp_size: i64,
+) -> Result[(i64, i64), CompressErr] {
+    let end = extra_start + extra_len
+    let mut pos = extra_start
+    while pos + 4 <= end {
+        let header_id = u64_to_i64(buf_read_le(archive, pos, 2)?)
+        let data_size = u64_to_i64(buf_read_le(archive, pos + 2, 2)?)
+        pos += 4
+        if data_size > end - pos {
+            return Err(CompressErr.Malformed)
+        }
+        if header_id == 1 {
+            let need_uncomp = uncomp_size == 4294967295
+            let need_comp = comp_size == 4294967295
+            if need_uncomp && need_comp {
+                if data_size < 16 { return Err(CompressErr.Malformed) }
+                let raw_uncomp = buf_read_le(archive, pos, 8)?
+                let raw_comp = buf_read_le(archive, pos + 8, 8)?
+                uncomp_size = zip64_checked_i64(raw_uncomp)?
+                comp_size = zip64_checked_i64(raw_comp)?
+            } else if data_size >= 16 {
+                // APPNOTE 4.5.3: LFH ZIP64 extra carries both uncompressed and compressed sizes.
+                let raw_uncomp = buf_read_le(archive, pos, 8)?
+                let raw_comp = buf_read_le(archive, pos + 8, 8)?
+                let z64_uncomp = zip64_checked_i64(raw_uncomp)?
+                let z64_comp = zip64_checked_i64(raw_comp)?
+                if need_uncomp {
+                    uncomp_size = z64_uncomp
+                } else if z64_uncomp != uncomp_size {
+                    return Err(CompressErr.Malformed)
+                }
+                if need_comp {
+                    comp_size = z64_comp
+                } else if z64_comp != comp_size {
+                    return Err(CompressErr.Malformed)
+                }
+            } else if need_uncomp {
+                if data_size < 8 { return Err(CompressErr.Malformed) }
+                let raw_uncomp = buf_read_le(archive, pos, 8)?
+                uncomp_size = zip64_checked_i64(raw_uncomp)?
+            } else if need_comp {
+                if data_size < 8 { return Err(CompressErr.Malformed) }
+                let raw_comp = buf_read_le(archive, pos, 8)?
+                comp_size = zip64_checked_i64(raw_comp)?
+            }
+            return Ok((uncomp_size, comp_size))
+        }
+        pos += data_size
+    }
+    return Ok((uncomp_size, comp_size))
+}
+
+// Reconciles a Local File Header against its Central Directory entry after span validation.
+fn zip_reconcile_local_header(archive: []u8, m: ZipCentralMeta) -> Result[void, CompressErr] {
+    let lflags = u64_to_i64(buf_read_le(archive, m.local_offset + 6, 2)?)
+    let lmethod = u64_to_i64(buf_read_le(archive, m.local_offset + 8, 2)?)
+    let lcrc = u64_to_u32(buf_read_le(archive, m.local_offset + 14, 4)?)
+    let mut lcomp_size = u64_to_i64(buf_read_le(archive, m.local_offset + 18, 4)?)
+    let mut luncomp_size = u64_to_i64(buf_read_le(archive, m.local_offset + 22, 4)?)
+    let lname_len = u64_to_i64(buf_read_le(archive, m.local_offset + 26, 2)?)
+    let lextra_len = u64_to_i64(buf_read_le(archive, m.local_offset + 28, 2)?)
+
+    if lmethod != m.method_code {
+        return Err(CompressErr.Malformed)
+    }
+    if (lflags & ZIP_RECONCILE_FLAG_MASK) != (m.flags & ZIP_RECONCILE_FLAG_MASK) {
+        return Err(CompressErr.Malformed)
+    }
+    if lname_len != m.name_len {
+        return Err(CompressErr.Malformed)
+    }
+    let lname_start = m.local_offset + 30
+    let mut k = 0
+    while k < m.name_len {
+        if archive[lname_start + k] != archive[m.name_start + k] {
+            return Err(CompressErr.Malformed)
+        }
+        k += 1
+    }
+
+    if luncomp_size == 4294967295 || lcomp_size == 4294967295 {
+        let z64 = zip_parse_local_zip64_sizes(
+            archive,
+            lname_start + lname_len,
+            lextra_len,
+            luncomp_size,
+            lcomp_size,
+        )?
+        let (z64_uncomp, z64_comp) = z64
+        luncomp_size = z64_uncomp
+        lcomp_size = z64_comp
+    }
+
+    if (m.flags & ZIP_DATA_DESCRIPTOR_FLAG) != 0 {
+        // Bit 3 permits zero placeholders in the Local File Header; non-zero values must match CD.
+        if lcrc != 0 && lcrc != m.crc {
+            return Err(CompressErr.Malformed)
+        }
+        if lcomp_size != 0 && lcomp_size != m.comp_size {
+            return Err(CompressErr.Malformed)
+        }
+        if luncomp_size != 0 && luncomp_size != m.uncomp_size {
+            return Err(CompressErr.Malformed)
+        }
+    } else {
+        if lcrc != m.crc || lcomp_size != m.comp_size || luncomp_size != m.uncomp_size {
+            return Err(CompressErr.Malformed)
+        }
+    }
+
+    return Ok(void)
 }
 
 @unique
@@ -347,8 +514,10 @@ impl ZipReader {
                 metas.drop()
                 return Err(CompressErr.Unsupported)
             }
-            // Reject Unix symlinks (`S_IFMT == 0o120000 == 0xa000` in upper 16 bits when host_os == 3 Unix)
-            if (ver_made >> 8) == 3 {
+            // Reject Unix/Darwin symlinks (`S_IFMT == 0o120000 == 0xa000` in upper 16 bits
+            // when host_os == 3 Unix or host_os == 19 OS X / Darwin).
+            let host_os = ver_made >> 8
+            if host_os == ZIP_HOST_OS_UNIX || host_os == ZIP_HOST_OS_DARWIN {
                 let unix_mode = (u64_to_i64(ext_attr) >> 16) & 0xf000
                 if unix_mode == 0xa000 {
                     metas.drop()
@@ -401,19 +570,16 @@ impl ZipReader {
         }
 
         // Layer-1 `42.zip` overlapping local-header bomb check:
-        // Verify every local header span `[local_offset, local_end)` lies strictly before `cd_offset`
+        // Verify every local header span `[local_offset, span_end)` lies strictly before `cd_offset`
         // AND no two Central Directory entries alias/overlap the same compressed byte range!
-        let mut spans_start = Vec[i64].try_with_capacity(total_entries) catch {
+        let mut spans = Vec[ZipLocalSpan].try_with_capacity(total_entries) catch {
             metas.drop()
             return Err(CompressErr.QuotaExceeded)
         }
-        defer spans_start.drop()
-        let mut spans_end = Vec[i64].try_with_capacity(total_entries) catch {
-            metas.drop()
-            return Err(CompressErr.QuotaExceeded)
-        }
-        defer spans_end.drop()
+        defer spans.drop()
 
+        let mut sorted = true
+        let mut prev_start = -1
         let mut i = 0
         while i < total_entries {
             let m = metas[i]
@@ -437,19 +603,28 @@ impl ZipReader {
                 return Err(CompressErr.Malformed)
             }
             let span_end = data_start + m.comp_size
-            // Check against previously seen spans for overlap (`42.zip` kernel reuse detection)
-            let mut j = 0
-            while j < spans_start.len() {
-                let s0 = spans_start[j]
-                let e0 = spans_end[j]
-                if m.local_offset < e0 && span_end > s0 {
-                    metas.drop()
-                    return Err(CompressErr.QuotaExceeded)
-                }
-                j += 1
+            if i > 0 && m.local_offset < prev_start {
+                sorted = false
             }
-            spans_start.push(m.local_offset)
-            spans_end.push(span_end)
+            prev_start = m.local_offset
+            spans.push(ZipLocalSpan {
+                start: m.local_offset,
+                end: span_end,
+            })
+            i += 1
+        }
+        if zip_spans_overlap(mut spans, sorted) {
+            metas.drop()
+            return Err(CompressErr.QuotaExceeded)
+        }
+
+        // Reconcile each Local File Header against its Central Directory metadata.
+        i = 0
+        while i < total_entries {
+            zip_reconcile_local_header(archive, metas[i]) catch err {
+                metas.drop()
+                return Err(err)
+            }
             i += 1
         }
 
@@ -474,8 +649,9 @@ impl ZipReader {
             let entry_meta = self.entries[self.cursor]
             self.cursor += 1
             if entry_meta.is_dir {
-                // Directory entries carry zero payload; skip to next regular file or validate empty
-                if entry_meta.uncomp_size != 0 {
+                // Directory entries must carry zero payload across final resolved sizes
+                // (including ZIP64) and empty-content CRC-32 (`0`).
+                if entry_meta.comp_size != 0 || entry_meta.uncomp_size != 0 || entry_meta.crc != 0 {
                     return Err(CompressErr.Malformed)
                 }
             } else {
@@ -629,6 +805,85 @@ fn zip_writer_finish_record_limit_test() -> void {
     match writer.finish() {
         Err(CompressErr.Unsupported) => {},
         Ok(move out) => { out.drop(); assert_eq(0, 1) },
+        _ => { assert_eq(0, 1) },
+    }
+}
+
+@test("ZIP local span validation handles sorted, unsorted, adjacent, and overlapping spans")
+fn zip_span_overlap_bounds_test() -> void {
+    let mut sorted_adj = Vec[ZipLocalSpan].new()
+    defer sorted_adj.drop()
+    sorted_adj.push(ZipLocalSpan { start: 0, end: 40 })
+    sorted_adj.push(ZipLocalSpan { start: 40, end: 80 })
+    sorted_adj.push(ZipLocalSpan { start: 80, end: 120 })
+    assert_eq(if zip_spans_overlap(mut sorted_adj, true) { 1 } else { 0 }, 0)
+
+    let mut sorted_ov = Vec[ZipLocalSpan].new()
+    defer sorted_ov.drop()
+    sorted_ov.push(ZipLocalSpan { start: 0, end: 41 })
+    sorted_ov.push(ZipLocalSpan { start: 40, end: 80 })
+    assert_eq(if zip_spans_overlap(mut sorted_ov, true) { 1 } else { 0 }, 1)
+
+    let mut unsorted_adj = Vec[ZipLocalSpan].new()
+    defer unsorted_adj.drop()
+    unsorted_adj.push(ZipLocalSpan { start: 80, end: 120 })
+    unsorted_adj.push(ZipLocalSpan { start: 0, end: 40 })
+    unsorted_adj.push(ZipLocalSpan { start: 40, end: 80 })
+    assert_eq(if zip_spans_overlap(mut unsorted_adj, false) { 1 } else { 0 }, 0)
+
+    let mut unsorted_ov = Vec[ZipLocalSpan].new()
+    defer unsorted_ov.drop()
+    unsorted_ov.push(ZipLocalSpan { start: 80, end: 120 })
+    unsorted_ov.push(ZipLocalSpan { start: 0, end: 41 })
+    unsorted_ov.push(ZipLocalSpan { start: 40, end: 80 })
+    assert_eq(if zip_spans_overlap(mut unsorted_ov, false) { 1 } else { 0 }, 1)
+}
+
+@test("ZIP64 extra rejects unrepresentable u64 fields and accepts i64 max")
+fn zip64_checked_conversion_test() -> void {
+    let mut valid_extra = buf_new_cap(32) catch { assert_eq(0, 1); return }
+    defer valid_extra.drop()
+    buf_put_le(mut valid_extra, 1, 2) catch { assert_eq(0, 1); return }
+    buf_put_le(mut valid_extra, 24, 2) catch { assert_eq(0, 1); return }
+    buf_put_le(mut valid_extra, 0x7fffffffffffffff, 8) catch { assert_eq(0, 1); return }
+    buf_put_le(mut valid_extra, 4294967296, 8) catch { assert_eq(0, 1); return }
+    buf_put_le(mut valid_extra, 0, 8) catch { assert_eq(0, 1); return }
+    match zip_parse_zip64_extra(valid_extra.as_slice(), 0, valid_extra.len(), 4294967295, 4294967295, 4294967295) {
+        Ok(vals) => {
+            let (u64_sz, c64_sz, off64) = vals
+            assert_eq(u64_sz, 9223372036854775807)
+            assert_eq(c64_sz, 4294967296)
+            assert_eq(off64, 0)
+        },
+        Err(_) => { assert_eq(0, 1) },
+    }
+
+    // Missing ZIP64 extra leaves classic max u32 fields unchanged.
+    match zip_parse_zip64_extra(valid_extra.as_slice(), 0, 0, 4294967295, 0, 0) {
+        Ok(vals) => {
+            let (u64_sz, c64_sz, off64) = vals
+            assert_eq(u64_sz, 4294967295)
+            assert_eq(c64_sz, 0)
+            assert_eq(off64, 0)
+        },
+        Err(_) => { assert_eq(0, 1) },
+    }
+
+    let mut bad_extra = buf_new_cap(16) catch { assert_eq(0, 1); return }
+    defer bad_extra.drop()
+    buf_put_le(mut bad_extra, 1, 2) catch { assert_eq(0, 1); return }
+    buf_put_le(mut bad_extra, 8, 2) catch { assert_eq(0, 1); return }
+    buf_put_le(mut bad_extra, 0x8000000000000000, 8) catch { assert_eq(0, 1); return }
+    match zip_parse_zip64_extra(bad_extra.as_slice(), 0, bad_extra.len(), 4294967295, 5, 0) {
+        Err(CompressErr.Unsupported) => {},
+        _ => { assert_eq(0, 1) },
+    }
+    match zip_parse_zip64_extra(bad_extra.as_slice(), 0, bad_extra.len(), 5, 4294967295, 0) {
+        Err(CompressErr.Unsupported) => {},
+        _ => { assert_eq(0, 1) },
+    }
+    match zip_parse_zip64_extra(bad_extra.as_slice(), 0, bad_extra.len(), 5, 5, 4294967295) {
+        Err(CompressErr.Unsupported) => {},
         _ => { assert_eq(0, 1) },
     }
 }

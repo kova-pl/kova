@@ -1,0 +1,263 @@
+package m32_chunk_pool_test
+
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{HashSet}
+import std.mem.audit.{audit_assert_zero_leaks, audit_reset, audit_set_enabled}
+import std.mem.pinned_buffer.{PinnedBuffer}
+import std.task.{TaskMgr}
+import std.time.{Deadline}
+import std.mem.ledger.{MemLedger, LedgerErr}
+import std.mem.{RetainPolicy}
+import std.mem.scope_arena.{ScopeArena, ArenaErr, ScopeRef}
+import std.mem.chunk_pool.{ChunkPool}
+
+fn transfers() -> Result[void, LedgerErr] {
+    let root = MemLedger.root("full", ByteSize.b(1024))?
+    let src = root.child("src", ByteSize.b(1024))?
+    let branch = root.child("branch", ByteSize.b(512))?
+    let dst = branch.child("dst", ByteSize.b(1024))?
+    let _ = src.try_charge(1024)?
+    assert(src.transfer_to(dst, 512))
+    assert_eq(root.used_bytes(), 1024)
+    assert_eq(branch.used_bytes(), 512)
+    assert(!src.transfer_to(dst, 1))
+    assert_eq(src.used_bytes(), 512)
+    assert_eq(dst.used_bytes(), 512)
+    assert_eq(dst.peak_bytes(), 512)
+    assert_eq(branch.used_bytes(), 512)
+    assert_eq(root.used_bytes(), 1024)
+    assert(dst.transfer_to(root, 512))
+    assert(root.transfer_to(src, 512))
+    assert(src.transfer_to(src, 1024))
+    assert_eq(root.used_bytes(), 1024)
+    let other = MemLedger.root("other", ByteSize.b(256))?
+    assert(!src.transfer_to(other, 257))
+    assert_eq(other.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 1024)
+    assert(src.transfer_to(other, 256))
+    assert_eq(root.used_bytes(), 768)
+    assert_eq(other.used_bytes(), 256)
+    assert(other.transfer_to(src, 256))
+    assert(!other.transfer_to(src, 1))
+    assert(!src.transfer_to(other, -1))
+    src.uncharge(1024)
+    assert_eq(root.used_bytes(), 0)
+    return Ok(void)
+}
+
+// Inspect the address word only. Never dereference the stale payload.
+fn address_word(item: ScopeRef[i64]) -> i64 {
+    let refs: [1]ScopeRef[i64] = [item]
+    return unsafe { ptr_load[i64](builtin.lossy_to[i64](builtin.addr(refs[..].as_ptr())), 0) }
+}
+
+// Force one exact class as the terminal chunk. Both allocations in the
+// second arena must be hits, including the first chunk.
+fn burst(payload: u64) -> Result[void, ArenaErr] {
+    ChunkPool.drain_all()
+    let initial: u64 = payload / 4
+    let first = ByteSize.b(initial)
+    let limit = ByteSize.b(initial + payload)
+    let mut a = ScopeArena.with_policy("a", first, limit, RetainPolicy.FirstChunkOnly)?
+    let block: [16384]u8 = [9; 16384]
+    for _ in 0..builtin.lossy_to[i64](initial / 16384) { let _ = a.alloc_slice_copy[u8](block[..])? }
+    let stale = a.alloc_pod[i64](7)?
+    a.reset()
+    assert(a.get[i64](stale).is_err())
+    drop(move a)
+    let idle = ChunkPool.stats()
+    assert_eq(idle.idle_bytes, builtin.lossy_to[i64](payload + initial) + 32)
+    assert_eq(idle.global_bytes, if payload == 1048576 { 1048592 } else { 0 })
+    let mut b = ScopeArena.with_bounds("b", first, limit)?
+    for _ in 0..builtin.lossy_to[i64](initial / 16384) { let _ = b.alloc_slice_copy[u8](block[..])? }
+    let current = b.alloc_pod[i64](42)?
+    assert_eq(address_word(stale), address_word(current))
+    assert(b.get[i64](stale).is_err())
+    assert(b.set[i64](stale, 0).is_err())
+    assert_eq(b.get[i64](current)?, 42)
+    assert_eq(b.upstream_alloc_count(), 0)
+    assert_eq(ChunkPool.stats().hits, idle.hits + 2)
+    assert_eq(ChunkPool.stats().idle_bytes, 0)
+    return Ok(void)
+}
+
+fn accounting() -> Result[void, LedgerErr] {
+    ChunkPool.drain_all()
+    let root = MemLedger.root("root", ByteSize.b(131104))?
+    let left = root.child("left", ByteSize.b(131104))?
+    let right = root.child("right", ByteSize.b(131104))?
+    let tiny = root.child("tiny", ByteSize.b(65551))?
+    let size = ByteSize.b(65536)
+    let a = ScopeArena.with_ledger("a", size, left.retain()) catch { assert(false); return Ok(void) }
+    assert_eq(left.used_bytes(), 65552)
+    drop(move a)
+    assert_eq(left.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 65552)
+    assert(ScopeArena.with_ledger("reject", size, tiny.retain()).is_err())
+    assert_eq(tiny.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 65552)
+    assert_eq(ChunkPool.stats().idle_bytes, 65552)
+
+    // No spare capacity at the shared root during this handoff.
+    let _ = root.try_charge(65552)?
+    let b = ScopeArena.with_ledger("b", size, right.retain()) catch { assert(false); return Ok(void) }
+    assert_eq(b.upstream_alloc_count(), 0)
+    assert_eq(right.used_bytes(), 65552)
+    assert_eq(root.used_bytes(), 131104)
+    root.uncharge(65552)
+    drop(move b)
+    assert_eq(root.used_bytes(), 65552)
+    // An otherwise rejected charge must reclaim the idle block and retry.
+    let _ = root.try_charge(131104)?
+    assert_eq(ChunkPool.stats().idle_bytes, 0)
+    root.uncharge(131104)
+    assert_eq(root.used_bytes(), 0)
+    return Ok(void)
+}
+
+// The root lifetime is independent of the originating arena, including
+// transfers to another tree and between charged and untracked storage.
+fn ownership() -> Result[void, LedgerErr] {
+    ChunkPool.drain_all()
+    let size = ByteSize.b(65536)
+    let first = MemLedger.root("one", ByteSize.b(100000))?
+    let second = MemLedger.root("two", ByteSize.b(100000))?
+    let seed = ScopeArena.new("seed", size) catch { assert(false); return Ok(void) }
+    drop(move seed)
+    let a = ScopeArena.with_ledger("a", size, first.retain()) catch { assert(false); return Ok(void) }
+    assert_eq(a.upstream_alloc_count(), 0)
+    drop(move a)
+    assert_eq(first.used_bytes(), 65552)
+    let b = ScopeArena.with_ledger("b", size, second.retain()) catch { assert(false); return Ok(void) }
+    assert_eq(b.upstream_alloc_count(), 0)
+    assert_eq(first.used_bytes(), 0)
+    drop(move b)
+    assert_eq(second.used_bytes(), 65552)
+    let c = ScopeArena.new("untracked", size) catch { assert(false); return Ok(void) }
+    assert_eq(c.upstream_alloc_count(), 0)
+    assert_eq(second.used_bytes(), 0)
+    drop(move c)
+    ChunkPool.drain_all()
+    return Ok(void)
+}
+
+fn hard_reset() -> Result[void, LedgerErr] {
+    ChunkPool.drain_all()
+    let root = MemLedger.root("hard", ByteSize.b(524288))?
+    let mut a = ScopeArena.with_ledger("a", ByteSize.b(327680), root.retain()) catch { assert(false); return Ok(void) }
+    let block: [16384]u8 = [0; 16384]
+    for _ in 0..5 { let _ = a.alloc_slice_copy[u8](block[..]) catch { assert(false); return Ok(void) } }
+    let idle = ScopeArena.named(65536, "idle") catch { assert(false); return Ok(void) }
+    drop(move idle)
+    assert_eq(ChunkPool.stats().tls_bytes, 65552)
+    let extra = root.hard_limit_bytes() - root.used_bytes()
+    let _ = root.try_charge(extra)?
+    a.reset()
+    assert_eq(a.retained_bytes(), 65536)
+    assert_eq(root.used_bytes(), 65552 + extra)
+    assert_eq(ChunkPool.stats().idle_bytes, 0)
+    root.uncharge(extra)
+    drop(move a)
+    ChunkPool.drain_all()
+    assert_eq(root.used_bytes(), 0)
+    return Ok(void)
+}
+
+// Hold all chunks live until the stack unwinds, then force admission overflow.
+fn fill_pool(size: ByteSize, count: i64) -> Result[void, ArenaErr] {
+    let a = ScopeArena.with_bounds("fill", size, size)?
+    if count > 1 { fill_pool(size, count - 1)? }
+    drop(move a)
+    assert(ChunkPool.stats().idle_bytes <= 67108864)
+    return Ok(void)
+}
+
+fn limits() -> Result[void, ArenaErr] {
+    ChunkPool.drain_all()
+    let before = ChunkPool.stats()
+    fill_pool(ByteSize.b(65535), 1)?
+    fill_pool(ByteSize.b(1048577), 1)?
+    assert_eq(ChunkPool.stats().idle_bytes, 0)
+    assert_eq(ChunkPool.stats().misses, before.misses)
+    fill_pool(ByteSize.b(65536), 260)?
+    let small = ChunkPool.stats()
+    assert_eq(small.tls_bytes, 2 * 65552)
+    assert(small.global_bytes <= 16777216)
+    fill_pool(ByteSize.b(262144), 100)?
+    let medium = ChunkPool.stats()
+    assert_eq(medium.tls_bytes, small.tls_bytes + 262160)
+    assert(medium.global_bytes - small.global_bytes <= 25165824)
+    fill_pool(ByteSize.b(1048576), 28)?
+    let large = ChunkPool.stats()
+    assert_eq(large.tls_bytes, medium.tls_bytes)
+    assert(large.global_bytes - medium.global_bytes <= 25165824)
+    assert_eq(large.global_bytes + large.tls_bytes, large.idle_bytes)
+    assert(large.upstream_frees > before.upstream_frees)
+    ChunkPool.drain_all()
+    assert_eq(ChunkPool.stats().idle_bytes, 0)
+    return Ok(void)
+}
+
+const GENERATIONS: i64 = 4100
+
+fn worker(output: i64) -> Result[void, ArenaErr] {
+    for round in 0..41 {
+        let mut a = ScopeArena.named(65536, "worker")?
+        for i in 0..100 {
+            let item = a.alloc_pod[i64](i)?
+            let refs: [1]ScopeRef[i64] = [item]
+            let addr = builtin.lossy_to[i64](builtin.addr(refs[..].as_ptr()))
+            let generation = unsafe { ptr_load[u64](addr, 1) }
+            unsafe { ptr_store[u64](output, round * 100 + i, generation) }
+            a.reset()
+            assert(a.get[i64](item).is_err())
+        }
+        drop(move a)
+        assert(ChunkPool.stats().idle_bytes <= 67108864)
+    }
+    return Ok(void)
+}
+
+fn churn(n: i64) -> void {
+    ChunkPool.drain_all()
+    let ids = PinnedBuffer[u64].zeroed(n * GENERATIONS)
+    let tasks = TaskMgr.isolated(n, n)
+    for i in 0..n {
+        let output = builtin.lossy_to[i64](ids.ptr_addr()) + i * GENERATIONS * 8
+        assert(tasks.spawn(move || { assert(worker(output).is_ok()) }).is_ok())
+    }
+    assert(tasks.join(Deadline.none()))
+    assert(tasks.destroy_checked().is_ok())
+    let after = ChunkPool.stats()
+    assert_eq(after.tls_bytes, 0)
+    assert(after.global_bytes > 0)
+    assert_eq(after.global_bytes, after.idle_bytes)
+    let mut seen = HashSet[u64].with_capacity(n * GENERATIONS)
+    for i in 0..(n * GENERATIONS) {
+        let id = ids.get(i) ?? 0
+        assert(id != 0)
+        assert(seen.insert(id))
+    }
+    ChunkPool.drain_all()
+    assert_eq(ChunkPool.stats().idle_bytes, 0)
+}
+
+fn main() -> i64 {
+    audit_set_enabled(true)
+    audit_reset()
+    assert(transfers().is_ok())
+    assert(accounting().is_ok())
+    assert(ownership().is_ok())
+    assert(hard_reset().is_ok())
+    assert(burst(262144).is_ok())
+    assert(burst(1048576).is_ok())
+    ChunkPool.drain_all()
+    assert_eq(ChunkPool.stats().idle_bytes, 0)
+    assert(limits().is_ok())
+    churn(1)
+    churn(2)
+    churn(4)
+    churn(8)
+    assert(audit_assert_zero_leaks().is_ok())
+    return 0
+}

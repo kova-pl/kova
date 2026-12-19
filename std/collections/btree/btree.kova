@@ -757,25 +757,36 @@ impl[K: BTreeKey, V] BTreeIndex[K, V] {
 
     fn collect_range(self, node_index: i64, start: K, end: K, include_end: bool,
                      mut output: Vec[BTreeEntryView[K, V]]) -> void {
+        if self.nodes.is_empty() {
+            return
+        }
         let node = self.node_at(node_index)
-        let mut index = 0
-        while index < node.keys.len() {
-            if !node.leaf {
+        let count = node.keys.len()
+        if count == 0 {
+            return
+        }
+        let start_index = btree_lower_bound[K](node.keys, start)
+        let mut index = start_index
+        while index < count {
+            let key = node.keys.index_get(index)
+            if !node.leaf && (index > start_index || key.compare(start) > 0) {
                 self.collect_range(node.children.index_get(index), start, end, include_end, mut output)
             }
-            let key = node.keys.index_get(index)
-            let after_start = key.compare(start) >= 0
-            let before_end = if include_end { key.compare(end) <= 0 } else { key.compare(end) < 0 }
-            if after_start && before_end {
-                output.push(BTreeEntryView[K, V] {
-                    key: key,
-                    value: node.values.index_get(index),
-                })
+            let cmp_end = key.compare(end)
+            if (include_end && cmp_end > 0) || (!include_end && cmp_end >= 0) {
+                return
+            }
+            output.push(BTreeEntryView[K, V] {
+                key: key,
+                value: node.values.index_get(index),
+            })
+            if include_end && cmp_end == 0 {
+                return
             }
             index += 1
         }
         if !node.leaf {
-            self.collect_range(node.children.index_get(node.keys.len()), start, end, include_end, mut output)
+            self.collect_range(node.children.index_get(count), start, end, include_end, mut output)
         }
     }
 
@@ -1125,7 +1136,7 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
         if capacity < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
         let Some(total) = builtin.try_to[usize](capacity) else { return Err(CollectionErrorKind.CapacityExceeded) }
         let mut out = BTreeMap[K, V].new()
-        try out.try_reserve_total(total)
+        out.try_reserve_total(total)?
         return Ok(out)
     }
 
@@ -1144,11 +1155,11 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
     }
 
     pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, CollectionErrorKind] {
-        let target = try checked_usize_to_i64(capacity)
+        let target = checked_usize_to_i64(capacity)?
         if target <= self.capacity() { return Ok(void) }
         // Each non-root node has at least three keys. Include the root
         // and a transient parent during a split.
-        try self.tree.nodes.try_reserve_total(capacity / 3 + 2)
+        self.tree.nodes.try_reserve_total(capacity / 3 + 2)?
         return self.storage.try_reserve_total(capacity)
     }
 
@@ -1652,52 +1663,9 @@ impl[T: BTreeKey] BTreeSet[T] {
     pub fn lower_bound(self, value: T) -> Option[T] { return self.first_ge(value) }
     pub fn upper_bound(self, value: T) -> Option[T] { return self.first_gt(value) }
 
-    fn build_sorted_range(mut self, index: i64, keys: []T,
-                          start: i64, count: i64, child_capacity: i64, is_root: bool) {
-        let mut node = new_btree_node[T, SlotKey](child_capacity == 0)
-        if child_capacity == 0 {
-            for offset in 0..count {
-                node.keys.push(keys[start + offset])
-                node.values.push(self.map.storage.insert(true))
-            }
-        } else {
-            let fitting_keys = count / (child_capacity + 1)
-            let key_count = if !is_root && fitting_keys < btree_min_keys() { btree_min_keys() } else { fitting_keys }
-            let children = key_count + 1
-            let child_size = (count - key_count) / children
-            let extra = (count - key_count) % children
-            let next_capacity = child_capacity / (btree_max_keys() + 1)
-            let mut cursor = start
-            for child in 0..children {
-                let size = child_size + (if child < extra { 1 } else { 0 })
-                let target = self.map.tree.allocate_node(next_capacity == 0)
-                self.build_sorted_range(target, keys, cursor, size, next_capacity, false)
-                node.children.push(target)
-                cursor += size
-                if child < key_count {
-                    node.keys.push(keys[cursor])
-                    node.values.push(self.map.storage.insert(true))
-                    cursor += 1
-                }
-            }
-        }
-        self.map.tree.store_node(index, node)
-    }
-
     fn from_sorted_keys(keys: []T) -> BTreeSet[T] {
-        let count = keys.len()
-        let mut set = BTreeSet[T].with_capacity(count)
-        if count == 0 { return set }
-        // A full subtree holds branching^height - 1 keys. Choose the
-        // smallest height that fits, then distribute keys across siblings.
-        let branching = btree_max_keys() + 1
-        let mut child_capacity = 0
-        while count / (child_capacity + 1) >= branching {
-            child_capacity = child_capacity * branching + btree_max_keys()
-        }
-        let root = set.map.tree.allocate_node(child_capacity == 0)
-        set.build_sorted_range(root, keys, 0, count, child_capacity, true)
-        set.map.tree.set_len(count)
+        let mut set = BTreeSet[T].with_capacity(keys.len())
+        for i in 0..keys.len() { let _ = set.insert(keys[i]) }
         return set
     }
 

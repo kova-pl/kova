@@ -10,8 +10,85 @@ fn bounded_writer_byte_sizes() {
     assert(writer.finish() == "猫")
     let mut zero = BoundedWriter.new(ByteSize.b(0))
     defer zero.close()
+    assert(match zero.write_str("") { Ok(_) => true, _ => false })
     assert(match zero.write_str("x") { Err(FmtErr.BufferFull) => true, _ => false })
+    assert_eq(zero.finish(), "")
     let mut large = BoundedWriter.new(ByteSize.b(18446744073709551615))
     defer large.close()
     assert(match large.write_str("x") { Ok(_) => true, _ => false })
+    assert_eq(large.finish(), "x")
+}
+
+@test("bounded writer handles repeated 1-byte writes to exact cap")
+fn bounded_writer_repeated_one_byte_writes() {
+    let mut writer = BoundedWriter.new(ByteSize.b(512))
+    defer writer.close()
+    let mut i = 0
+    while i < 512 {
+        assert(match writer.write_str("a") { Ok(_) => true, _ => false })
+        i += 1
+    }
+    assert(match writer.write_str("b") { Err(FmtErr.BufferFull) => true, _ => false })
+    assert(match writer.write_str("") { Ok(_) => true, _ => false })
+    let out = writer.finish()
+    let out_bytes = out.as_bytes()
+    assert_eq(out_bytes.len(), 512)
+    assert(out_bytes[0] == 97)
+    assert(out_bytes[511] == 97)
+}
+
+@test("bounded writer preserves utf-8 boundaries and survives overflow")
+fn bounded_writer_utf8_and_post_overflow_writes() {
+    let mut writer = BoundedWriter.new(ByteSize.b(5))
+    defer writer.close()
+    assert(match writer.write_str("猫") { Ok(_) => true, _ => false })
+    assert(match writer.write_str("狗") { Err(FmtErr.BufferFull) => true, _ => false })
+    assert_eq(writer.finish(), "猫")
+    assert(match writer.write_str("ab") { Ok(_) => true, _ => false })
+    assert_eq(writer.finish(), "猫ab")
+    assert(match writer.write_str("!") { Err(FmtErr.BufferFull) => true, _ => false })
+    assert_eq(writer.finish(), "猫ab")
+}
+
+@test("bounded writer preserves embedded nul length and snapshot")
+fn bounded_writer_embedded_nul() {
+    let mut writer = BoundedWriter.new(ByteSize.b(7))
+    defer writer.close()
+    assert(match writer.write_str("a\0b") { Ok(_) => true, _ => false })
+    assert(match writer.write_str("\0cd") { Ok(_) => true, _ => false })
+    assert(match writer.write_str("ef") { Err(FmtErr.BufferFull) => true, _ => false })
+    assert(match writer.write_str("!") { Ok(_) => true, _ => false })
+    assert(match writer.write_str("x") { Err(FmtErr.BufferFull) => true, _ => false })
+    let snap = writer.finish()
+    assert_eq(snap, "a\0b\0cd!")
+    assert_eq(snap.as_bytes().len(), 7)
+
+    let long_nul = "prefix\0中文雪\0suffix beyond inline cap!"
+    let expected_len = long_nul.as_bytes().len()
+    let mut long_writer = BoundedWriter.new(ByteSize.b(builtin.lossy_to[u64](expected_len)))
+    defer long_writer.close()
+    assert(match long_writer.write_str(long_nul) { Ok(_) => true, _ => false })
+    assert(match long_writer.write_str("x") { Err(FmtErr.BufferFull) => true, _ => false })
+    let long_snap = long_writer.finish()
+    assert_eq(long_snap, long_nul)
+    assert_eq(long_snap.as_bytes().len(), expected_len)
+}
+
+@test("bounded writer finish returns independent snapshot")
+fn bounded_writer_snapshot_independence() {
+    let mut writer = BoundedWriter.new(ByteSize.b(64))
+    assert(match writer.write_str("hello\0") { Ok(_) => true, _ => false })
+    let snap1 = writer.finish()
+    assert(match writer.write_str("world") { Ok(_) => true, _ => false })
+    let snap2 = writer.finish()
+    assert(match writer.write_str("!0123456789012345678901234567890123456789") { Ok(_) => true, _ => false })
+    let snap3 = writer.finish()
+    writer.close()
+
+    assert_eq(snap1, "hello\0")
+    assert_eq(snap1.as_bytes().len(), 6)
+    assert_eq(snap2, "hello\0world")
+    assert_eq(snap2.as_bytes().len(), 11)
+    assert_eq(snap3, "hello\0world!0123456789012345678901234567890123456789")
+    assert_eq(snap3.as_bytes().len(), 52)
 }

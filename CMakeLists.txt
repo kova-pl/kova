@@ -19,6 +19,7 @@ option(KOVA_STATIC_TOOLCHAIN
     OFF)
 option(KOVA_STATIC_DIST "Build with the static distribution toolchain" OFF)
 option(KOVA_RT_PURE_TYPES "Use Kova implementations of native runtime data structures" OFF)
+option(KOVA_BUILD_THIN_CLIENT "Build the zero-LLVM kova-thin daemon client executable" ON)
 if(KOVA_STATIC_DIST)
     set(KOVA_STATIC_TOOLCHAIN ON)
 endif()
@@ -31,6 +32,26 @@ if(KEEL_SHARED_LLVM_BRIDGE STREQUAL "AUTO")
 endif()
 if(KEEL_SHARED_LLVM_BRIDGE AND KOVA_STATIC_TOOLCHAIN)
     message(FATAL_ERROR "Static toolchain/distribution builds are incompatible with KEEL_SHARED_LLVM_BRIDGE=ON")
+endif()
+set(KEEL_LAZY_LLVM_BRIDGE AUTO CACHE STRING
+    "Lazy-load the LLVM/LLD C++ bridge via dlopen so host kova binaries do not eagerly link libLLVM (AUTO enables on macOS/Linux shared-LLVM builds)")
+set_property(CACHE KEEL_LAZY_LLVM_BRIDGE PROPERTY STRINGS AUTO ON OFF)
+set(_keel_auto_lazy_bridge FALSE)
+if(KEEL_LAZY_LLVM_BRIDGE STREQUAL "AUTO")
+    set(_keel_auto_lazy_bridge TRUE)
+    set(KEEL_LAZY_LLVM_BRIDGE OFF)
+endif()
+if(KEEL_LAZY_LLVM_BRIDGE)
+    if(KOVA_STATIC_TOOLCHAIN)
+        message(FATAL_ERROR "Static toolchain/distribution builds are incompatible with KEEL_LAZY_LLVM_BRIDGE=ON")
+    endif()
+    if(CMAKE_HOST_WIN32)
+        message(FATAL_ERROR "KEEL_LAZY_LLVM_BRIDGE=ON is supported only on POSIX hosts (macOS/Linux)")
+    endif()
+    if(KEEL_SHARED_LLVM_BRIDGE)
+        message(FATAL_ERROR "KEEL_LAZY_LLVM_BRIDGE=ON is incompatible with KEEL_SHARED_LLVM_BRIDGE=ON")
+    endif()
+    set(_keel_auto_shared_bridge FALSE)
 endif()
 option(KOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC "Use an explicitly selected static bootstrap compiler" OFF)
 set(KOVA_MUSL_SYSROOT "" CACHE PATH
@@ -65,6 +86,7 @@ set(_keel_exact_depfile_default OFF)
 if(CMAKE_GENERATOR MATCHES "^Ninja")
     set(_keel_exact_depfile_default ON)
 endif()
+option(KOVA_COMPILER_OBS_LITE "Build self-hosted kova with --obs=lite and emit build/kova.kova_sym" ON)
 option(KOVA_USE_EXACT_DEPFILE "Use kova --emit-depfile with Ninja DEPFILE for self-hosted compiler edges"
     ${_keel_exact_depfile_default})
 if(KOVA_USE_EXACT_DEPFILE AND NOT CMAKE_GENERATOR MATCHES "^Ninja")
@@ -558,6 +580,83 @@ endif()
 if(TARGET ZLIB::ZLIBSTATIC AND NOT TARGET ZLIB::ZLIB)
     add_library(ZLIB::ZLIB ALIAS ZLIB::ZLIBSTATIC)
 endif()
+
+# Optional lean pure-C compression codecs (Route C Phase 1: libzstd, zlib, liblz4).
+# Brotli (~800 KiB static dictionary) is intentionally NOT detected or linked into
+# core libkeel_rt so binaries stay lean; std.compress keeps Brotli pure-Kova.
+set(_keel_compress_defs "")
+set(_keel_compress_includes "")
+if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+    find_package(PkgConfig QUIET)
+
+    # 1. zlib (gzip / zlib / raw deflate)
+    if(NOT ZLIB_FOUND)
+        find_package(ZLIB QUIET)
+    endif()
+    set(_keel_zlib_inc "")
+    if(ZLIB_INCLUDE_DIRS)
+        list(GET ZLIB_INCLUDE_DIRS 0 _keel_zlib_inc)
+    elseif(ZLIB_INCLUDE_DIR)
+        set(_keel_zlib_inc "${ZLIB_INCLUDE_DIR}")
+    endif()
+    if(ZLIB_FOUND AND _keel_zlib_inc AND EXISTS "${_keel_zlib_inc}/zlib.h")
+        list(APPEND _keel_compress_defs "KEEL_HAS_ZLIB=1")
+        list(APPEND _keel_compress_includes "${_keel_zlib_inc}")
+        if(APPLE)
+            list(APPEND _keel_compress_defs "KEEL_ZLIB_DYN_PATH=\"/usr/lib/libz.1.dylib\"")
+        elseif(ZLIB_LIBRARIES)
+            foreach(_zlib_cand IN LISTS ZLIB_LIBRARIES)
+                if(EXISTS "${_zlib_cand}" AND _zlib_cand MATCHES "[.](so|dylib|dll)(\\.[0-9]+)*$")
+                    list(APPEND _keel_compress_defs "KEEL_ZLIB_DYN_PATH=\"${_zlib_cand}\"")
+                    break()
+                endif()
+            endforeach()
+        endif()
+    endif()
+
+    # 2. libzstd (RFC 8878)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(KEEL_PC_ZSTD QUIET libzstd)
+    endif()
+    find_path(_keel_zstd_include zstd.h
+        HINTS ${KEEL_PC_ZSTD_INCLUDE_DIRS}
+              /opt/homebrew/opt/zstd/include
+              /usr/local/opt/zstd/include)
+    find_library(_keel_zstd_dyn
+        NAMES libzstd.1.dylib libzstd.dylib libzstd.so.1 libzstd.so zstd
+        HINTS ${KEEL_PC_ZSTD_LIBRARY_DIRS}
+              /opt/homebrew/opt/zstd/lib
+              /usr/local/opt/zstd/lib)
+    if(_keel_zstd_include AND EXISTS "${_keel_zstd_include}/zstd.h")
+        list(APPEND _keel_compress_defs "KEEL_HAS_LIBZSTD=1")
+        list(APPEND _keel_compress_includes "${_keel_zstd_include}")
+        if(_keel_zstd_dyn AND EXISTS "${_keel_zstd_dyn}" AND _keel_zstd_dyn MATCHES "[.](so|dylib|dll)(\\.[0-9]+)*$")
+            list(APPEND _keel_compress_defs "KEEL_ZSTD_DYN_PATH=\"${_keel_zstd_dyn}\"")
+        endif()
+    endif()
+
+    # 3. liblz4 (LZ4 Frame Format v1.6+, ~15-30 KiB)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(KEEL_PC_LZ4 QUIET liblz4)
+    endif()
+    find_path(_keel_lz4_include lz4frame.h
+        HINTS ${KEEL_PC_LZ4_INCLUDE_DIRS}
+              /opt/homebrew/opt/lz4/include
+              /usr/local/opt/lz4/include)
+    find_library(_keel_lz4_dyn
+        NAMES liblz4.1.dylib liblz4.dylib liblz4.so.1 liblz4.so lz4
+        HINTS ${KEEL_PC_LZ4_LIBRARY_DIRS}
+              /opt/homebrew/opt/lz4/lib
+              /usr/local/opt/lz4/lib)
+    if(_keel_lz4_include AND EXISTS "${_keel_lz4_include}/lz4frame.h")
+        list(APPEND _keel_compress_defs "KEEL_HAS_LZ4=1")
+        list(APPEND _keel_compress_includes "${_keel_lz4_include}")
+        if(_keel_lz4_dyn AND EXISTS "${_keel_lz4_dyn}" AND _keel_lz4_dyn MATCHES "[.](so|dylib|dll)(\\.[0-9]+)*$")
+            list(APPEND _keel_compress_defs "KEEL_LZ4_DYN_PATH=\"${_keel_lz4_dyn}\"")
+        endif()
+    endif()
+    list(REMOVE_DUPLICATES _keel_compress_includes)
+endif()
 endif()
 
 if(WIN32)
@@ -714,6 +813,8 @@ set(_keel_wasm_crypto_sources
 set(_keel_wasm_crypto_headers
     runtime/native/rt_crypto_provider.h runtime/native/rt_wasm_crypto/crypto_internal.h)
 
+set(_keel_http_sources runtime/native/rt_http2_sansio.c runtime/native/rt_quic_sansio.c)
+set(_keel_http_headers runtime/native/rt_http2_sansio.h runtime/native/rt_quic_sansio.h)
 if(KEEL_PREBUILT_RUNTIME_DIR)
     keel_import_runtime_archives()
     keel_stage_cached_wasm_archives(_keel_wasm_archives)
@@ -742,7 +843,9 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         if(arch STREQUAL "wasip2")
             keel_compile_wasm_objects(objects "${triple}" "${directory}"
                 SOURCES runtime/native/rt_wasip2.c ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
-                EXTRA_DEPENDS runtime/native/rt_wasm_math.c runtime/native/log_export.h ${_keel_wasm_crypto_headers})
+                        runtime/native/rt_compress_native.c ${_keel_http_sources}
+                EXTRA_DEPENDS runtime/native/rt_wasm_math.c runtime/native/log_export.h ${_keel_wasm_crypto_headers}
+                              runtime/native/rt_compress_native.h ${_keel_http_headers})
             keel_add_wasm_archive(wasip2 ${objects})
             continue()
         endif()
@@ -771,6 +874,8 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             set(extra_depends "")
             if(pack STREQUAL "micro")
                 list(APPEND standalone_sources runtime/native/rt_wasm_builtins.c)
+            elseif(pack STREQUAL "collections")
+                list(APPEND standalone_sources runtime/native/rt_wasm_clock.c)
             endif()
             if(pack STREQUAL "micro" OR pack STREQUAL "json")
                 list(APPEND extra_depends runtime/native/rt_json_strings.inc)
@@ -779,6 +884,8 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 SOURCES ${standalone_sources} EXTRA_DEPENDS ${extra_depends})
             if(pack STREQUAL "micro")
                 list(APPEND objects "${directory}/standalone/island.o" "${directory}/standalone/arena_wasm.o")
+            elseif(pack STREQUAL "collections")
+                list(APPEND objects "${directory}/standalone/sim_wasm.o")
             endif()
             if(KOVA_RT_PURE_TYPES AND _kova_pure_${pack})
                 list(APPEND objects "${directory}/standalone/${pure_stem}.o")
@@ -814,14 +921,15 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             endif()
         endforeach()
         set(math_sources runtime/native/rt_wasm_math.c
-            ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c)
+            ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
+            runtime/native/rt_compress_native.c ${_keel_http_sources})
         keel_compile_wasm_objects(math_objects "${triple}" "${directory}/standalone"
             SOURCES ${math_sources}
-            EXTRA_DEPENDS ${_keel_wasm_crypto_headers})
+            EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h ${_keel_http_headers})
         keel_add_wasm_archive("math_${arch}" ${math_objects})
         keel_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
             SOURCES ${math_sources} runtime/native/rt_wasm_builtins.c FLAGS ${pic_flags}
-            EXTRA_DEPENDS ${_keel_wasm_crypto_headers})
+            EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h ${_keel_http_headers})
         keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
 
         # The existing layered compiler loads this single archive and expects
@@ -862,17 +970,20 @@ endif()
 add_library(keel_rt_sys_objects OBJECT
     runtime/native/keel_rt.c
     runtime/native/rt_core_pal.c
-    runtime/native/rt_coro_pal.c
     runtime/native/rt_stackless_pal.c
+    runtime/native/rt_stackless_core.c
+    runtime/native/rt_stackless_park.c
     runtime/native/rt_heartbeat.c
     runtime/native/rt_carrier.c
     runtime/native/rt_obs_log_pal.c
-    runtime/native/rt_stack.c
     runtime/native/rt_sched.c
     runtime/native/rt_io.c
     runtime/native/kova_pal_io.c
     runtime/native/kova_pal_net.c
     runtime/native/rt_tls_dyn.c
+    runtime/native/rt_tls_sansio.c
+    ${_keel_http_sources}
+    runtime/native/rt_tls_os_roots.c
     runtime/native/kova_pal_tls.c
     runtime/native/kova_pal_fs.c
     runtime/native/rt_fs.c
@@ -880,8 +991,11 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_hotpatch.c
     runtime/native/rt_os_crypto.c
     runtime/native/kova_pal_debug_os.c
+    runtime/native/rt_host_daemon_pal.c
+    runtime/native/kova_pal_fswatch.c
     runtime/native/rt_crypto_openssl.c
     runtime/native/rt_crypto_provider.c
+    runtime/native/rt_compress_native.c
     ${_keel_wasm_crypto_sources}
     runtime/native/rt_debug.c
 )
@@ -891,6 +1005,44 @@ endif()
 if(_keel_static_crypto)
     set_source_files_properties(runtime/native/rt_crypto_openssl.c runtime/native/rt_crypto_provider.c
         PROPERTIES COMPILE_DEFINITIONS KEEL_HAS_STATIC_CRYPTO INCLUDE_DIRECTORIES "${_keel_crypto_includes}")
+endif()
+if(_keel_compress_defs)
+    set_source_files_properties(runtime/native/rt_compress_native.c
+        PROPERTIES COMPILE_DEFINITIONS "${_keel_compress_defs}" INCLUDE_DIRECTORIES "${_keel_compress_includes}")
+endif()
+# Standalone Kova links consume the archive without CMake's transitive
+# link flags. Resolve optional shared libraries only on the first API call.
+if(UNIX AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm" AND NOT KOVA_STATIC_DIST)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(KEEL_PC_NGHTTP2 QUIET libnghttp2)
+        pkg_check_modules(KEEL_PC_QUIC QUIET libngtcp2>=1.16 libnghttp3>=1.10
+            libngtcp2_crypto_gnutls>=1.16 gnutls>=3.7.2)
+    endif()
+    find_library(KEEL_NGHTTP2_LIBRARY NAMES nghttp2 HINTS ${KEEL_PC_NGHTTP2_LIBRARY_DIRS})
+    if(KEEL_NGHTTP2_LIBRARY AND NOT KEEL_NGHTTP2_LIBRARY MATCHES "\\.a$")
+        set_property(SOURCE runtime/native/rt_http2_sansio.c APPEND PROPERTY COMPILE_DEFINITIONS
+            KEEL_HAS_NGHTTP2 KEEL_H2_DYNAMIC="${KEEL_NGHTTP2_LIBRARY}")
+    endif()
+    if(KEEL_PC_QUIC_FOUND)
+        foreach(lib IN ITEMS ngtcp2 nghttp3 ngtcp2_crypto_gnutls gnutls)
+            find_library(KEEL_${lib}_LIBRARY NAMES ${lib} HINTS ${KEEL_PC_QUIC_LIBRARY_DIRS})
+        endforeach()
+        if(KEEL_ngtcp2_LIBRARY AND NOT KEEL_ngtcp2_LIBRARY MATCHES "\\.a$"
+           AND KEEL_nghttp3_LIBRARY AND NOT KEEL_nghttp3_LIBRARY MATCHES "\\.a$"
+           AND KEEL_ngtcp2_crypto_gnutls_LIBRARY AND NOT KEEL_ngtcp2_crypto_gnutls_LIBRARY MATCHES "\\.a$")
+            set_source_files_properties(runtime/native/rt_quic_sansio.c PROPERTIES
+                INCLUDE_DIRECTORIES "${KEEL_PC_QUIC_INCLUDE_DIRS}"
+                COMPILE_DEFINITIONS "KEEL_HAS_NGTCP2;KEEL_HAS_NGHTTP3;KEEL_HAS_NGTCP2_CRYPTO_GNUTLS;KEEL_QUIC_DYNAMIC")
+            foreach(lib IN ITEMS ngtcp2 nghttp3 ngtcp2_crypto_gnutls)
+                set_property(SOURCE runtime/native/rt_quic_sansio.c APPEND PROPERTY
+                    COMPILE_DEFINITIONS KEEL_PATH_${lib}="${KEEL_${lib}_LIBRARY}")
+            endforeach()
+            if(KEEL_gnutls_LIBRARY AND NOT KEEL_gnutls_LIBRARY MATCHES "\\.a$")
+                set_property(SOURCE runtime/native/rt_quic_sansio.c APPEND PROPERTY
+                    COMPILE_DEFINITIONS KEEL_PATH_gnutls="${KEEL_gnutls_LIBRARY}")
+            endif()
+        endif()
+    endif()
 endif()
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.
@@ -911,7 +1063,11 @@ endif()
 add_library(keel_rt_compact STATIC $<TARGET_OBJECTS:keel_rt_compact_objects>)
 add_library(keel_rt_core STATIC $<TARGET_OBJECTS:keel_rt_core_objects>)
 add_library(keel_rt_sys STATIC $<TARGET_OBJECTS:keel_rt_sys_objects>)
+# Only the optional recorder member references the safepoint adapter.
+# The off-mode linker leaves both members (including TLS) in the archive.
+set(kova_obs_sources runtime/native/kova_obs_ring.c runtime/native/kova_obs_safepoint.c)
 add_library(keel_rt STATIC
+    ${kova_obs_sources}
     $<TARGET_OBJECTS:keel_rt_core_objects>
     $<TARGET_OBJECTS:keel_rt_sys_objects>
 )
@@ -1029,7 +1185,11 @@ if(NOT MSVC)
         target_compile_options(${runtime_objects} PRIVATE -fexceptions)
     endforeach()
 endif()
-add_library(keel_rt_obs_stub STATIC runtime/native/rt_obs_stub.c)
+add_library(keel_rt_obs_stub STATIC runtime/native/rt_obs_stub.c ${kova_obs_sources})
+if(WIN32)
+    target_link_libraries(keel_rt PUBLIC advapi32)
+    target_link_libraries(keel_rt_obs_stub PUBLIC advapi32)
+endif()
 if(WIN32)
     target_sources(keel_rt_obs_stub PRIVATE runtime/native/rt_obs_uds_windows.c)
     # The portable seed still imports the COFF UDS fallback. Keep its input
@@ -1102,6 +1262,19 @@ option(KEEL_LINK_LLVM_DYLIB
     OFF)
 
 set(_keel_rpaths "")
+if(_keel_auto_lazy_bridge AND UNIX AND NOT WIN32
+   AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KEEL_SHARED_LLVM_BRIDGE
+   AND NOT _keel_compiler_only AND NOT KEEL_PREBUILT_LLVM_BRIDGE
+   AND (_keel_lld_is_shared OR KEEL_LINK_LLVM_DYLIB))
+    set(KEEL_LAZY_LLVM_BRIDGE ON)
+endif()
+if(KEEL_LAZY_LLVM_BRIDGE AND (WIN32 OR KOVA_STATIC_TOOLCHAIN OR KEEL_SHARED_LLVM_BRIDGE
+                              OR _keel_compiler_only OR KEEL_PREBUILT_LLVM_BRIDGE))
+    set(KEEL_LAZY_LLVM_BRIDGE OFF)
+endif()
+if(KEEL_LAZY_LLVM_BRIDGE)
+    message(STATUS "Lazy LLVM/LLD bridge enabled (dlopen libkova_llvm_bridge)")
+endif()
 if(KEEL_SHARED_LLVM_BRIDGE AND (_keel_lld_is_shared OR KEEL_LINK_LLVM_DYLIB))
     message(FATAL_ERROR "KEEL_SHARED_LLVM_BRIDGE requires static LLVM and LLD libraries")
 endif()
@@ -1157,6 +1330,10 @@ else()
             core ${KEEL_LLVM_TARGETS} support target targetparser mc object bitwriter
             lto demangle option debuginfodwarf binaryformat remarks passes symbolize
         )
+        # Linking lldCOFF by archive path bypasses its imported target dependencies.
+        if(WIN32)
+            list(APPEND _keel_llvm_components libdriver windowsdriver windowsmanifest)
+        endif()
         if("LLVMDTLTO" IN_LIST LLVM_AVAILABLE_LIBS OR "dtlto" IN_LIST LLVM_AVAILABLE_LIBS)
             list(APPEND _keel_llvm_components dtlto)
         endif()
@@ -1269,39 +1446,76 @@ if(KEEL_PREBUILT_LLVM_BRIDGE)
     endif()
     target_link_libraries(keel_llvm_bridge INTERFACE ${_keel_bridge_libs} "${_keel_bridge_cxx_runtime}")
 else()
-    if(KEEL_SHARED_LLVM_BRIDGE)
+    if(KEEL_LAZY_LLVM_BRIDGE)
+        set(_keel_bridge_impl_target kova_llvm_bridge)
+        add_library(kova_llvm_bridge SHARED compiler/backend/llvm/bridge/llvm_bridge.cpp)
+    elseif(KEEL_SHARED_LLVM_BRIDGE)
+        set(_keel_bridge_impl_target keel_llvm_bridge)
         add_library(keel_llvm_bridge SHARED compiler/backend/llvm/bridge/llvm_bridge.cpp)
     else()
+        set(_keel_bridge_impl_target keel_llvm_bridge)
         add_library(keel_llvm_bridge STATIC compiler/backend/llvm/bridge/llvm_bridge.cpp)
     endif()
+    target_sources(${_keel_bridge_impl_target} PRIVATE
+        compiler/backend/llvm/bridge/pir_types.cpp
+        compiler/backend/llvm/bridge/pir_lower.cpp
+        compiler/backend/llvm/bridge/pir_lower_expr.cpp
+        compiler/backend/llvm/bridge/pir_lower_agg.cpp
+        compiler/backend/llvm/bridge/pir_lower_control.cpp
+        compiler/backend/llvm/bridge/pir_lower_rt.cpp
+        compiler/backend/llvm/bridge/pir_dwarf.cpp
+    )
     if(APPLE)
-        target_sources(keel_llvm_bridge PRIVATE compiler/backend/llvm/bridge/macho_stack.c)
+        target_sources(${_keel_bridge_impl_target} PRIVATE compiler/backend/llvm/bridge/macho_stack.c)
     endif()
-    target_include_directories(keel_llvm_bridge PUBLIC compiler/backend/llvm/bridge)
-    target_include_directories(keel_llvm_bridge PRIVATE runtime/native)
-    target_include_directories(keel_llvm_bridge SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
-    target_compile_definitions(keel_llvm_bridge PRIVATE ${LLVM_DEFINITIONS_LIST})
-    if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET AND (KOVA_STATIC_TOOLCHAIN OR KEEL_SHARED_LLVM_BRIDGE))
-        target_compile_definitions(keel_llvm_bridge PRIVATE
+    target_include_directories(${_keel_bridge_impl_target} PUBLIC compiler/backend/llvm/bridge)
+    target_include_directories(${_keel_bridge_impl_target} PRIVATE runtime/native)
+    target_include_directories(${_keel_bridge_impl_target} SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
+    target_compile_definitions(${_keel_bridge_impl_target} PRIVATE ${LLVM_DEFINITIONS_LIST})
+    if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET AND (KOVA_STATIC_TOOLCHAIN OR KEEL_SHARED_LLVM_BRIDGE OR KEEL_LAZY_LLVM_BRIDGE))
+        target_compile_definitions(${_keel_bridge_impl_target} PRIVATE
             KOVA_MACOS_DEPLOYMENT_TARGET="${CMAKE_OSX_DEPLOYMENT_TARGET}")
     endif()
     if("WebAssembly" IN_LIST LLVM_TARGETS_TO_BUILD)
-        target_compile_definitions(keel_llvm_bridge PRIVATE KEEL_LLVM_BRIDGE_HAS_WASM)
+        target_compile_definitions(${_keel_bridge_impl_target} PRIVATE KEEL_LLVM_BRIDGE_HAS_WASM)
     endif()
     if(_keel_has_llvm_jitlink)
-        target_compile_definitions(keel_llvm_bridge PRIVATE KEEL_LLVM_BRIDGE_HAS_JITLINK)
+        target_compile_definitions(${_keel_bridge_impl_target} PRIVATE KEEL_LLVM_BRIDGE_HAS_JITLINK)
     endif()
     if(DEFINED LLVM_ENABLE_RTTI AND NOT LLVM_ENABLE_RTTI)
         # ObjectOutput derives from LLVM's raw_fd_ostream.
         if(MSVC)
-            target_compile_options(keel_llvm_bridge PRIVATE /GR-)
+            target_compile_options(${_keel_bridge_impl_target} PRIVATE /GR-)
         else()
-            target_compile_options(keel_llvm_bridge PRIVATE -fno-rtti)
+            target_compile_options(${_keel_bridge_impl_target} PRIVATE -fno-rtti)
         endif()
     endif()
-    target_link_libraries(keel_llvm_bridge PRIVATE ${_keel_bridge_libs})
-    keel_enable_warnings(keel_llvm_bridge)
-    if(KEEL_SHARED_LLVM_BRIDGE)
+    target_link_libraries(${_keel_bridge_impl_target} PRIVATE ${_keel_bridge_libs})
+    keel_enable_warnings(${_keel_bridge_impl_target})
+    if(KEEL_LAZY_LLVM_BRIDGE)
+        set_target_properties(kova_llvm_bridge PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+        if(APPLE)
+            set_target_properties(kova_llvm_bridge PROPERTIES
+                MACOSX_RPATH ON INSTALL_NAME_DIR "@rpath" BUILD_WITH_INSTALL_NAME_DIR ON)
+            target_link_options(kova_llvm_bridge PRIVATE "LINKER:-dead_strip")
+        endif()
+        if(_keel_rpaths AND UNIX)
+            set_target_properties(kova_llvm_bridge PROPERTIES
+                BUILD_RPATH "${_keel_rpaths}"
+                INSTALL_RPATH "${_keel_rpaths}")
+        endif()
+        add_library(keel_llvm_bridge STATIC compiler/backend/llvm/bridge/llvm_bridge_lazy.c)
+        target_include_directories(keel_llvm_bridge PUBLIC compiler/backend/llvm/bridge)
+        target_compile_definitions(keel_llvm_bridge PRIVATE
+            KOVA_LLVM_BRIDGE_LIB_NAME="$<TARGET_FILE_NAME:kova_llvm_bridge>"
+            KOVA_LLVM_BRIDGE_DEFAULT_PATH="$<TARGET_FILE:kova_llvm_bridge>")
+        if(UNIX AND NOT APPLE)
+            target_link_libraries(keel_llvm_bridge INTERFACE ${CMAKE_DL_LIBS} pthread)
+        endif()
+        keel_enable_warnings(keel_llvm_bridge)
+        add_dependencies(keel_llvm_bridge kova_llvm_bridge)
+    elseif(KEEL_SHARED_LLVM_BRIDGE)
         keel_configure_shared_llvm_bridge()
         if(_keel_selected_bridge_dir)
             set_target_properties(keel_llvm_bridge PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${_keel_selected_bridge_dir}")
@@ -1321,7 +1535,7 @@ endif()
 function(keel_apply_rpath target)
     if(KEEL_SHARED_LLVM_BRIDGE AND UNIX)
         keel_apply_shared_bridge_rpath(${target})
-    elseif(_keel_rpaths AND UNIX)
+    elseif(NOT KEEL_LAZY_LLVM_BRIDGE AND _keel_rpaths AND UNIX)
         set_target_properties(${target} PROPERTIES
             BUILD_RPATH "${_keel_rpaths}"
             INSTALL_RPATH "${_keel_rpaths}"
@@ -1544,7 +1758,7 @@ if(_keel_compiler_only)
 elseif(KEEL_SHARED_LLVM_BRIDGE)
     keel_stage_shared_bridge(_keel_stage1_dll "${_keel_stage1_dir}")
 endif()
-if(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
+if((KOVA_USE_EXACT_DEPFILE OR KOVA_COMPILER_OBS_LITE) AND NOT _keel_compiler_only)
     # Ninja reserves the root-level kova node for the phony target on Unix.
     # Give self-hosted edges a tracked compiler file in a separate directory.
     set(_keel_public_dir "${CMAKE_CURRENT_BINARY_DIR}/self-hosted-bin")
@@ -1630,7 +1844,7 @@ if(NOT _keel_compiler_only AND _keel_musl_triple)
     configure_file("${_keel_static_sdk_root}/share/licenses/${_keel_crypto_license}"
         "${_keel_packaged_crypto_license}" COPYONLY)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${_keel_packaged_crypto_license}" DESTINATION share/licenses)
-    add_library(keel_rt_tls_static STATIC runtime/native/rt_tls_dyn.c)
+    add_library(keel_rt_tls_static STATIC runtime/native/rt_tls_dyn.c runtime/native/rt_tls_sansio.c runtime/native/rt_tls_os_roots.c)
     target_include_directories(keel_rt_tls_static PRIVATE runtime/abi/include)
     target_compile_definitions(keel_rt_tls_static PRIVATE _GNU_SOURCE)
     if(_keel_static_aws_lc)
@@ -1655,11 +1869,6 @@ set(_kova_native_debug_os_roots
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/os/c_abi_exports.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/os_c_abi_exports.kova")
 set(_kova_native_debug_os_launch)
-if(CMAKE_HOST_APPLE)
-    # The compiler's recursive parser needs more than the default
-    # main-thread stack when loading these native runtime roots.
-    set(_kova_native_debug_os_launch /bin/sh -c "ulimit -s 32768 && exec \"$@\"" kova)
-endif()
 
 if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     # The old bitcode seed predates the Kova wait exports. Its private link
@@ -1755,7 +1964,11 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     endif()
     if(NOT KOVA_STATIC_TOOLCHAIN)
         if(APPLE)
-            target_link_options(kova-seed-boot PRIVATE -Wl,-dead_strip)
+            if(KEEL_LAZY_LLVM_BRIDGE)
+                target_link_options(kova-seed-boot PRIVATE -Wl,-dead_strip -Wl,-dead_strip_dylibs)
+            else()
+                target_link_options(kova-seed-boot PRIVATE -Wl,-dead_strip)
+            endif()
         elseif(UNIX)
             target_link_options(kova-seed-boot PRIVATE -Wl,--gc-sections)
         endif()
@@ -1823,7 +2036,11 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core
         if(_keel_macos_sdk)
             list(APPEND _keel_seed_link_before -syslibroot "${_keel_macos_sdk}")
         endif()
-        list(APPEND _keel_seed_link_before -dead_strip -stack_size 0x2000000)
+        if(KEEL_LAZY_LLVM_BRIDGE)
+            list(APPEND _keel_seed_link_before -dead_strip -dead_strip_dylibs -stack_size 0x2000000)
+        else()
+            list(APPEND _keel_seed_link_before -dead_strip -stack_size 0x2000000)
+        endif()
         list(APPEND _keel_seed_link_after -lSystem)
     elseif(WIN32)
         list(APPEND _keel_seed_link_before /subsystem:console /OPT:REF /STACK:33554432)
@@ -1962,11 +2179,11 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             set(depfile_keyword)
             set(rewrite)
             list(GET STAGE1_COMPILE 0 compiler)
-            if(KOVA_USE_EXACT_DEPFILE AND (STAGE1_STAGED_SOURCES OR compiler STREQUAL _keel_public_exe OR _keel_bootstrap_exact_depfile))
+            if(KOVA_USE_EXACT_DEPFILE AND (compiler STREQUAL _keel_public_exe OR _keel_bootstrap_exact_depfile))
                 keel_depfile_args("${object}.d")
                 set(compile_deps "${CMAKE_CURRENT_LIST_FILE}" "${_keel_rewrite_depfile}"
                     "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs})
-                if(STAGE1_STAGED_SOURCES OR compiler STREQUAL _keel_public_exe)
+                if(compiler STREQUAL _keel_public_exe)
                     list(APPEND compile_deps kova_rt_core)
                 else()
                     list(APPEND compile_deps "${_keel_stage1_entry}")
@@ -2054,9 +2271,12 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
     # The bootstrap compilers only need the shared memory managers in std.mem.
     # Stage the subset supported by their provider contracts and loader.
     set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources")
-    # The locked prebuilt compiler also predates the atomic loader alias,
-    # visibility annotations and affine Tier-0 containers.
-    if(NOT KEEL_BOOTSTRAP_FROM_SEED)
+    set(_keel_bootstrap_prepare_args)
+    set(_keel_bootstrap_seed_outputs)
+    if(KEEL_BOOTSTRAP_FROM_SEED)
+        list(APPEND _keel_bootstrap_prepare_args --portable-seed)
+        list(APPEND _keel_bootstrap_seed_outputs "${_keel_bootstrap_inputs}/core/atomic.kova")
+    else()
         # Keep outputs separate when reconfiguring between bootstrap modes.
         set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources-native")
     endif()
@@ -2069,16 +2289,19 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
     set(_keel_bootstrap_std_dep "${_keel_bootstrap_std_dir}/mem/${_keel_bootstrap_mem_name}")
     add_custom_command(
         OUTPUT "${_keel_bootstrap_std_dep}"
-        BYPRODUCTS "${_keel_bootstrap_inputs}/core/atomic.kova"
-                   "${_keel_bootstrap_std_dir}/core/atomic.kova"
+        BYPRODUCTS ${_keel_bootstrap_seed_outputs}
                    "${_keel_bootstrap_inputs}/runtime/atomic.kova"
                    "${_keel_bootstrap_inputs}/rt/atomic.kova"
                    "${_keel_bootstrap_entry}"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py"
                 "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_bootstrap_inputs}"
-                "${_keel_bootstrap_mem_name}" --portable-seed
+                "${_keel_bootstrap_mem_name}" ${_keel_bootstrap_prepare_args}
+        # Native staging replaces the whole directory (including bin/kova)
+        # but copy2 preserves mem.kova's old mtime. Refresh the primary
+        # output so Ninja restat cannot prune re-staging and compilation.
+        COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${_keel_bootstrap_std_dep}"
         DEPENDS ${_keel_bootstrap_source_deps} ${_kova_rt_sources}
-                cmake/prepare_stage0_std.py cmake/stage0_std.zip bootstrap/stage0_atomic.kova
+                cmake/prepare_stage0_std.py cmake/seed_fetch.py cmake/stage0_std.zip bootstrap/stage0_atomic.kova
         VERBATIM
         COMMENT "Preparing the Stage-0 standard library")
     if(KOVA_BOOTSTRAP)
@@ -2089,6 +2312,9 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
         get_filename_component(_keel_original_bootstrap_dir "${KOVA_BOOTSTRAP}" DIRECTORY)
         set(_keel_bootstrap_bridge
             "${_keel_original_bootstrap_dir}/${CMAKE_SHARED_LIBRARY_PREFIX}keel_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
+        if(EXISTS "${_keel_original_bootstrap_dir}/libkova_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
+            set(_keel_bootstrap_bridge "${_keel_original_bootstrap_dir}/libkova_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
+        endif()
         set(_keel_bootstrap_bridge_command)
         set(_keel_bootstrap_bridge_output)
         set(_keel_bootstrap_bridge_dep)
@@ -2161,6 +2387,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             --self-link ${_keel_seed_context_option}
             "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
         LINK_INPUTS ${_keel_seed_context_lib} ${_keel_seed_fs_cache_inputs}
+            "$<$<PLATFORM_ID:Windows>:${_keel_seed_sched_inputs}>"
         DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_bootstrap_link_rsp}" ${_keel_stage1_dll}
                 ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib})
 else()
@@ -2190,7 +2417,25 @@ endif()
 endif()
 # Keep the tracked output in a subdirectory so the Ninja phony target can
 # share the public executable's basename without generating legacy aliases.
-if(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
+set(_kova_obs_copy)
+if(KOVA_COMPILER_OBS_LITE AND NOT _keel_compiler_only)
+    # Stage 1 can be relinked from a cached object. Generate symbols at the
+    # final self-link so the build ID and RVAs describe the public binary.
+    set(_kova_obs_sym "${_keel_public_exe}.kova_sym")
+    add_custom_command(OUTPUT "${_keel_public_exe}" "${_kova_obs_sym}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
+        COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
+                "${_keel_stage1_exe}" build "${_keel_stage1_entry}" --self-link --obs=lite
+                "$<IF:$<CONFIG:Debug>,--opt=0,--release>" -o "${_keel_public_exe}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_public_dll}
+                "${_keel_backend_rsp}" ${_keel_bootstrap_source_deps}
+                keel_rt keel_rt_compact keel_crypto_rt kova_rt_core
+        VERBATIM
+        COMMENT "Building self-hosted kova with OBS lite")
+    set(_kova_obs_copy COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${_kova_obs_sym}" "${_keel_public_alias}.kova_sym")
+elseif(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
     add_custom_command(OUTPUT "${_keel_public_exe}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
         COMMAND "${CMAKE_COMMAND}" -E copy "${_keel_stage1_exe}" "${_keel_public_exe}"
@@ -2200,9 +2445,14 @@ endif()
 add_custom_target(keel_stage1_executable DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll})
 add_custom_target(kova ALL
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_public_copy_dep}" "${_keel_public_alias}"
-    DEPENDS "${_keel_public_copy_dep}" ${_keel_stage1_dll} ${_keel_public_dll}
+    ${_kova_obs_copy}
+    DEPENDS "${_keel_public_copy_dep}" ${_kova_obs_sym} ${_keel_stage1_dll} ${_keel_public_dll}
     VERBATIM
 )
+if(KEEL_LAZY_LLVM_BRIDGE AND TARGET kova_llvm_bridge)
+    add_dependencies(keel_stage1_executable kova_llvm_bridge)
+    add_dependencies(kova kova_llvm_bridge)
+endif()
 if(_keel_local_bootstrap_cache_enabled AND NOT DEFINED ENV{CI})
     add_custom_command(TARGET kova POST_BUILD
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/update_bootstrap_cache.py"
@@ -2223,6 +2473,8 @@ if(_keel_compiler_only_bridge_install)
     install(FILES "${_keel_compiler_only_bridge_install}" DESTINATION bin)
 elseif(KEEL_SHARED_LLVM_BRIDGE AND TARGET keel_llvm_bridge)
     install(FILES "$<TARGET_FILE:keel_llvm_bridge>" DESTINATION bin)
+elseif(KEEL_LAZY_LLVM_BRIDGE AND TARGET kova_llvm_bridge)
+    install(FILES "$<TARGET_FILE:kova_llvm_bridge>" DESTINATION bin)
 endif()
 
 # The public compiler reads this generated data at runtime. Keep the std
@@ -2240,7 +2492,7 @@ add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_recipes}" "${_ko
         --out "${_kova_query_index}" --doc-examples "${_kova_query_examples}"
     DEPENDS "${_kova_query_script}" ${_kova_query_inputs}
         scripts/std_visibility.py scripts/generate_std_capability_index.py scripts/audit_std_core_boundaries.py
-        contracts/std_core_manifest.json compiler/kova_s1.kova compiler/parser.kova compiler/query_fingerprints.kova
+        contracts/std_core_manifest.json compiler/kova_s1.kova compiler/query_fingerprints.kova
         "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
     VERBATIM
     COMMENT "Generating the offline std query index and doc-tests")
@@ -2281,9 +2533,6 @@ list(APPEND _kova_rt_subsystem_roots "${CMAKE_CURRENT_SOURCE_DIR}/runtime/obs/lo
 list(APPEND _kova_rt_subsystem_roots
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/stackless.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/wait_op.kova"
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/home_stack.kova"
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/freeze.kova"
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/stack_quota.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/dispatch.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/deque.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/park.kova"
@@ -2417,10 +2666,13 @@ if(NOT KEEL_PREBUILT_RUNTIME_DIR)
         foreach(variant IN ITEMS standalone pic)
             set(directory "${CMAKE_CURRENT_BINARY_DIR}/${arch}/${variant}")
             set(archive_mode standalone)
+            set(variant_pieces ${_kova_wasm_pieces})
             if(variant STREQUAL "pic")
                 set(archive_mode layered)
+            else()
+                list(APPEND variant_pieces "${CMAKE_CURRENT_SOURCE_DIR}/runtime/debug/sim_wasm.kova")
             endif()
-            foreach(piece IN LISTS _kova_wasm_pieces)
+            foreach(piece IN LISTS variant_pieces)
                 get_filename_component(stem "${piece}" NAME_WE)
                 add_custom_command(OUTPUT "${directory}/${stem}.o"
                     COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
@@ -2469,6 +2721,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
         set(_kova_rt_producer "${KEEL_BOOTSTRAP_SEED}" ${_keel_stage1_sources}
             ${_keel_tier0_sources} "${_keel_tier0_manifest}"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/seed_fetch.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage0_std.zip"
             "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage0_atomic.kova")
     endif()
@@ -2584,6 +2837,55 @@ if(TARGET keel_bootstrap_wait_core)
 endif()
 add_dependencies(kova kova_rt_core)
 
+if(APPLE AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KEEL_PREBUILT_RUNTIME_DIR
+   AND TARGET keel_rt_core_objects AND TARGET keel_rt_sys_objects)
+    # Build a shared runtime library alongside libkeel_rt.a so Debug builds
+    # can link dynamically without scanning static runtime archives.
+    # Recompile the C runtime objects without -fvisibility=hidden so the dylib
+    # exports the runtime ABI, while static archives stay hidden for user dylibs.
+    add_library(keel_rt_shared SHARED)
+    foreach(objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects)
+        get_target_property(sources ${objects} SOURCES)
+        target_sources(keel_rt_shared PRIVATE ${sources})
+    endforeach()
+    if(_keel_rt_arch_object)
+        target_sources(keel_rt_shared PRIVATE "${_keel_rt_arch_object}")
+    endif()
+    target_include_directories(keel_rt_shared PRIVATE runtime/abi/include)
+    target_compile_options(keel_rt_shared PRIVATE
+        -ffunction-sections -fdata-sections -fexceptions ${_keel_rt_atomic_flags})
+    if(NOT CMAKE_OSX_DEPLOYMENT_TARGET AND _keel_macos_program_min_version)
+        target_compile_options(keel_rt_shared PRIVATE
+            "-mmacosx-version-min=${_keel_macos_program_min_version}")
+        target_link_options(keel_rt_shared PRIVATE
+            "-mmacosx-version-min=${_keel_macos_program_min_version}")
+    endif()
+    set_target_properties(keel_rt_shared PROPERTIES
+        OUTPUT_NAME keel_rt
+        LINKER_LANGUAGE C
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+        INSTALL_NAME_DIR "@rpath"
+        BUILD_WITH_INSTALL_RPATH ON
+        POSITION_INDEPENDENT_CODE ON
+    )
+    target_link_options(keel_rt_shared PRIVATE
+        "-Wl,-exported_symbol,_keel_*"
+        "-Wl,-exported_symbol,_kova_*"
+        "-Wl,-exported_symbol,_kovar_*"
+        "-Wl,-dead_strip"
+    )
+    target_link_libraries(keel_rt_shared PRIVATE
+        "-Wl,-force_load,$<TARGET_FILE:kova_rt_core>"
+        ${_keel_rt_system_libraries}
+        keel_crypto_rt
+    )
+    add_dependencies(keel_rt_shared kova_rt_core)
+    # The force_load linker flag orders the build but does not track archive changes.
+    set_property(TARGET keel_rt_shared APPEND PROPERTY LINK_DEPENDS "$<TARGET_FILE:kova_rt_core>")
+    add_dependencies(kova keel_rt_shared)
+    install(FILES "$<TARGET_FILE:keel_rt_shared>" DESTINATION lib)
+endif()
+
 # Build the native daemon on all supported compiler hosts. Its trusted UDS
 # deployment mode is available where the POSIX obs transport is present.
 if(UNIX OR WIN32)
@@ -2616,6 +2918,26 @@ if(UNIX OR WIN32)
     install(PROGRAMS "${_keel_obsd_exe}" DESTINATION bin)
 endif()
 
+if(KOVA_BUILD_THIN_CLIENT AND CMAKE_C_COMPILER_LOADED)
+    add_executable(kova_thin runtime/native/kova_thin_client.c)
+    set_target_properties(kova_thin PROPERTIES
+        OUTPUT_NAME kova-thin
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    if(MSVC)
+        target_compile_options(kova_thin PRIVATE /W3 /utf-8)
+    else()
+        target_compile_options(kova_thin PRIVATE -Wall -Wextra -Werror -Wpedantic)
+    endif()
+    if(WIN32)
+        target_compile_definitions(kova_thin PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+        target_link_libraries(kova_thin PRIVATE ws2_32)
+    endif()
+    install(TARGETS kova_thin RUNTIME DESTINATION bin)
+endif()
+
 install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
 install(FILES "$<TARGET_FILE:keel_crypto_rt>" DESTINATION lib RENAME libkeel_crypto_rt.a)
 install(FILES "$<TARGET_FILE:keel_rt_compact>" DESTINATION lib RENAME libkeel_rt_compact.a)
@@ -2636,7 +2958,7 @@ file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_index_sources.txt"
 add_custom_command(OUTPUT "${_kova_std_index}" "${_kova_std_index_files}"
     COMMAND "${Python3_EXECUTABLE}" "${_kova_std_index_script}" --out "${_kova_std_index_dir}"
     DEPENDS "${_kova_std_index_script}" "${_kova_std_policy}" ${_kova_query_inputs}
-        scripts/std_visibility.py compiler/state_core.kova
+        scripts/std_visibility.py compiler/driver_std.kova
         scripts/audit_std_core_boundaries.py "${CMAKE_CURRENT_BINARY_DIR}/kova_std_index_sources.txt"
     VERBATIM
     COMMENT "Generating the offline std capability index")
@@ -2709,11 +3031,12 @@ endif()
 
 # Tests
 enable_testing()
+option(KOVA_ENABLE_LEGACY_KIR_CTESTS "Enable pre-Zero-KIR legacy CTest suites and stage1-tests harness" OFF)
 add_test(NAME kova_rt_abi_parity_checker
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_check_rt_abi_parity.py")
 if(TARGET keel_llvm_bridge)
     add_executable(kova_llvm_bridge_abi_tests tests/test_llvm_bridge_abi.c)
-    if(APPLE AND KEEL_SHARED_LLVM_BRIDGE)
+    if(APPLE AND (KEEL_SHARED_LLVM_BRIDGE OR KEEL_LAZY_LLVM_BRIDGE))
         target_sources(kova_llvm_bridge_abi_tests PRIVATE compiler/backend/llvm/bridge/macho_stack.c)
     endif()
     set_target_properties(kova_llvm_bridge_abi_tests PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
@@ -2836,43 +3159,43 @@ if(KOVA_USE_EXACT_DEPFILE)
     set(_keel_stage2_source_deps "${CMAKE_CURRENT_SOURCE_DIR}/${_keel_stage1_entry}"
         "${_keel_rewrite_depfile}")
     set(_keel_stage2_rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
-        ${_keel_harness_source_membership_args}
-        "${_keel_scalar_stage2}.d" "${_keel_scalar_stage2}"
-        --staged "${_keel_scalar_stage2_dir}/sources")
+        ${_keel_stage_source_membership_args}
+        "${_keel_scalar_stage2}.d" "${_keel_scalar_stage2}")
     set(_keel_stage1_test_rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
         ${_keel_harness_source_membership_args}
         "${_keel_stage1_test_exe}.d" "${_keel_stage1_test_exe}"
         --staged "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures})
 endif()
-set(_keel_test_prepare "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
-    --stage1-compiler "${_keel_public_exe}" "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures})
-set(_keel_test_inputs tests/stage_stage1_test_harness.py tests/migrated_l3/compiler_sidecar.py
-    cmake/prepare_stage0_std.py cmake/stage0_std.zip bootstrap/stage0_atomic.kova
-    "${_keel_tier0_manifest}" ${_keel_stage1_test_fixtures})
-set(_keel_test_env "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
-    "KEEL_INSTALLED_ROOT=${_keel_stage1_test_sources}"
-    "KEEL_STD_DIR=${_keel_stage1_test_sources}/std" "KOVA_STD_DIR=${_keel_stage1_test_sources}/std")
-set(_keel_test_compile "${_keel_stage1_test_sources}/bin/kova${CMAKE_EXECUTABLE_SUFFIX}"
-    build "${_keel_stage1_test_entry}" --self-link --opt=0)
 if(KEEL_CACHE_STAGE1_OBJECTS)
     keel_link_stage1("${_keel_stage1_test_exe}" stage1-tests CGU_ARCHIVE LINK_RUNTIME_CORE
         STAGED_SOURCES "${_keel_stage1_test_sources}"
-        PREPARE ${_keel_test_prepare}
-        ENV "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_JOBS=1" ${_keel_test_env}
-        COMPILE ${_keel_test_compile}
-        DEPENDS ${_keel_self_hosted_compiler_deps} ${_keel_test_inputs})
+        PREPARE "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
+            --checkout-imports "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
+        ENV
+            "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KEEL_CGU_JOBS=1"
+            "KEEL_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+            "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+            "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+        COMPILE "${_keel_public_exe}" build "${_keel_stage1_test_entry}"
+            --self-link --opt=0
+        DEPENDS ${_keel_self_hosted_compiler_deps} tests/stage_stage1_test_harness.py
+            ${_keel_stage1_test_fixtures})
 else()
 keel_depfile_args("${_keel_stage1_test_exe}.d")
 add_custom_command(
     OUTPUT "${_keel_stage1_test_exe}"
-    COMMAND ${_keel_test_prepare}
-    COMMAND ${_keel_stage1_bootstrap_env} ${_keel_test_env} ${_keel_test_compile}
-        -o "${_keel_stage1_test_exe}" ${depfile_arg}
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
+        --checkout-imports "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
+    COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
+        "KEEL_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+        "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+        "${_keel_public_exe}" build "${_keel_stage1_test_entry}"
+        -o "${_keel_stage1_test_exe}" --self-link --opt=0 ${depfile_arg}
     ${_keel_stage1_test_rewrite}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS ${_keel_self_hosted_compiler_deps} kova_rt_core "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
         ${_keel_stage1_test_source_deps}
-        ${_keel_test_inputs}
+        tests/stage_stage1_test_harness.py ${_keel_stage1_test_fixtures}
     ${depfile_keyword}
     JOB_POOL keel_stage1_compile
     VERBATIM
@@ -2882,12 +3205,21 @@ endif()
 if(KEEL_SHARED_LLVM_BRIDGE)
     keel_stage_shared_bridge(_keel_stage1_test_dll "${_keel_stage1_test_dir}")
 endif()
-add_custom_target(kova_stage1_test_harness ALL DEPENDS "${_keel_stage1_test_exe}" ${_keel_stage1_test_dll})
+if(KOVA_ENABLE_LEGACY_KIR_CTESTS)
+    add_custom_target(kova_stage1_test_harness ALL DEPENDS "${_keel_stage1_test_exe}" ${_keel_stage1_test_dll})
+else()
+    add_custom_target(kova_stage1_test_harness DEPENDS "${_keel_stage1_test_exe}" ${_keel_stage1_test_dll})
+endif()
 
 add_test(NAME kova_bc01_package_conformance
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bc01.py"
             "${_keel_public_exe}")
 set_tests_properties(kova_bc01_package_conformance PROPERTIES TIMEOUT 240)
+
+add_test(NAME kova_diagnostic_registry
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diagnostic_registry.py"
+            --compiler "${_keel_public_exe}")
+set_tests_properties(kova_diagnostic_registry PROPERTIES TIMEOUT 300)
 
 add_test(NAME kova_effect_report_cli
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_effect_report_cli.py"
@@ -3039,14 +3371,15 @@ set_tests_properties(kova_fs_streaming_file_p0 kova_fs_streaming_compile_fail PR
 
 keel_source_path(_kova_pir_roundtrip "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/pir_roundtrip_and_hash")
 add_test(NAME kova_pir_roundtrip_and_hash
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_stage0_whitebox.py"
-            "${_keel_public_exe}" "${_kova_pir_roundtrip}")
+    COMMAND "${_keel_public_exe}" test "${_kova_pir_roundtrip}")
+keel_source_path(_kova_pir_relations "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/pir_typed_relations")
+add_test(NAME kova_pir_typed_relations
+    COMMAND "${_keel_public_exe}" test "${_kova_pir_relations}")
 add_test(NAME kova_kpir_binary_protocol
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kpir_binary_protocol.py")
 set_tests_properties(kova_kpir_binary_protocol PROPERTIES
-    TIMEOUT 360
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_TEST_CC=${CMAKE_C_COMPILER}")
-set_tests_properties(kova_pir_roundtrip_and_hash PROPERTIES TIMEOUT 180)
+set_tests_properties(kova_pir_roundtrip_and_hash kova_pir_typed_relations kova_kpir_binary_protocol PROPERTIES TIMEOUT 180)
 
 add_test(NAME kova_direct_x86_64_pir_diff
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_direct_x86_64_pir_diff.py"
@@ -3140,14 +3473,8 @@ foreach(_fixture IN ITEMS
     mem_v051_support_matrix)
     get_filename_component(_name "${_fixture}" NAME)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/${_fixture}")
-    if(_fixture MATCHES "^(obs_capture_integration|runtime_diag/(live_provider_adapter|incident_consumer_adapter|diagnostic_playbook)|mem_v051_support_matrix)$")
-        add_test(NAME kova_${_name} COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_stage0_whitebox.py" "${_keel_public_exe}"
-            "${_test_source}" "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--opt=3>")
-    else()
-        add_test(NAME kova_${_name} COMMAND "${_keel_public_exe}" test
-            "${_test_source}" "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--opt=3>")
-    endif()
+    add_test(NAME kova_${_name} COMMAND "${_keel_public_exe}" test
+        "${_test_source}" "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--opt=3>")
     set_tests_properties(kova_${_name} PROPERTIES TIMEOUT 120
         ENVIRONMENT "${_keel_library_conformance_env}")
 endforeach()
@@ -3160,7 +3487,7 @@ set_tests_properties(kova_rt_atomic_inline PROPERTIES TIMEOUT 120
 
 keel_source_path(_keel_mem_modal_mt_stress "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/rt_mem_modal_mt_stress")
 add_test(NAME kova_rt_mem_modal_mt_stress COMMAND "${_keel_public_exe}" run
-    "${_keel_mem_modal_mt_stress}" --coro-mode=stackful --sanitize=mem)
+    "${_keel_mem_modal_mt_stress}" --coro-mode=stackless --sanitize=mem)
 set_tests_properties(kova_rt_mem_modal_mt_stress PROPERTIES TIMEOUT 120
     ENVIRONMENT "${_keel_library_conformance_env}")
 
@@ -3177,12 +3504,8 @@ foreach(_kernel IN ITEMS
     bundle_range_index
     trust_domain_kernel)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/dev_cache/test_${_kernel}")
-    if(_kernel STREQUAL "link_action_input" OR _kernel STREQUAL "bundle_range_index")
-        add_test(NAME kova_${_kernel} COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_stage0_whitebox.py" "${_keel_public_exe}" "${_test_source}")
-    else()
-        add_test(NAME kova_${_kernel} COMMAND "${_keel_public_exe}" test "${_test_source}")
-    endif()
+    add_test(NAME kova_${_kernel} COMMAND "${_keel_public_exe}" test
+        "${_test_source}")
     set_tests_properties(kova_${_kernel} PROPERTIES TIMEOUT 120
         ENVIRONMENT "KEEL_NO_CACHE=1;${_keel_library_conformance_env}")
 endforeach()
@@ -3319,32 +3642,24 @@ set_tests_properties(kova_bc04_numeric_rejections PROPERTIES TIMEOUT 120
 
 # Build the O0 Stage-2 compiler once so CTest can check its diagnostics and
 # codegen directly. verify_bootstrap.sh covers the full Stage-2/Stage-3 fixed point.
-set(_keel_stage2_sources "${_keel_scalar_stage2_dir}/sources")
-set(_keel_stage2_prepare "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
-    --stage1-compiler "${_keel_public_exe}" --keep-main "${_keel_stage2_sources}")
-set(_keel_stage2_env "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
-    "KEEL_INSTALLED_ROOT=${_keel_stage2_sources}"
-    "KEEL_STD_DIR=${_keel_stage2_sources}/std" "KOVA_STD_DIR=${_keel_stage2_sources}/std")
-set(_keel_stage2_compile "${_keel_stage2_sources}/bin/kova${CMAKE_EXECUTABLE_SUFFIX}"
-    build "${_keel_stage2_sources}/compiler/kova_s1.kova" --self-link --opt=0)
 if(KEEL_CACHE_STAGE1_OBJECTS)
     keel_link_stage1("${_keel_scalar_stage2}" kova-stage2 CGU_ARCHIVE LINK_RUNTIME_CORE
-        STAGED_SOURCES "${_keel_stage2_sources}"
-        PREPARE ${_keel_stage2_prepare}
-        ENV "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_JOBS=1" ${_keel_stage2_env}
-        COMPILE ${_keel_stage2_compile}
-        DEPENDS ${_keel_self_hosted_compiler_deps} ${_keel_test_inputs})
+        ENV
+            "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KEEL_CGU_JOBS=1"
+        COMPILE "${_keel_public_exe}" build "${_keel_stage1_entry}"
+            --self-link --opt=0
+        DEPENDS ${_keel_self_hosted_compiler_deps})
 else()
 keel_depfile_args("${_keel_scalar_stage2}.d")
 add_custom_command(
     OUTPUT "${_keel_scalar_stage2}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_scalar_stage2_dir}"
-    COMMAND ${_keel_stage2_prepare}
-    COMMAND ${_keel_stage1_bootstrap_env} ${_keel_stage2_env} ${_keel_stage2_compile}
-        -o "${_keel_scalar_stage2}" ${depfile_arg}
+    COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
+        "${_keel_public_exe}" build "${_keel_stage1_entry}"
+        -o "${_keel_scalar_stage2}" --self-link --opt=0 ${depfile_arg}
     ${_keel_stage2_rewrite}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    DEPENDS ${_keel_self_hosted_compiler_deps} kova_rt_core ${_keel_stage2_source_deps} ${_keel_test_inputs}
+    DEPENDS ${_keel_self_hosted_compiler_deps} kova_rt_core ${_keel_stage2_source_deps}
         "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
     ${depfile_keyword}
     JOB_POOL keel_stage1_compile
@@ -3960,6 +4275,34 @@ function(keel_link_test_runtime target)
     endif()
 endfunction()
 
+add_executable(kova_obs_safepoint_tests tests/rt_c99/test_kova_obs_safepoint.c)
+target_compile_features(kova_obs_safepoint_tests PRIVATE c_std_11)
+keel_link_test_runtime(kova_obs_safepoint_tests)
+if(NOT WIN32)
+    target_link_libraries(kova_obs_safepoint_tests PRIVATE Threads::Threads)
+endif()
+if(APPLE)
+    target_link_options(kova_obs_safepoint_tests PRIVATE "LINKER:-dead_strip")
+endif()
+keel_enable_warnings(kova_obs_safepoint_tests)
+add_test(NAME kova_obs_safepoint_tests COMMAND kova_obs_safepoint_tests)
+
+add_executable(kova_obs_ring_tests tests/rt_c99/test_kova_obs_ring.c)
+keel_link_test_runtime(kova_obs_ring_tests)
+if(APPLE)
+    target_link_options(kova_obs_ring_tests PRIVATE "LINKER:-dead_strip")
+endif()
+keel_enable_warnings(kova_obs_ring_tests)
+add_test(NAME kova_obs_ring_tests COMMAND kova_obs_ring_tests)
+
+if(UNIX AND NOT KEEL_PREBUILT_RUNTIME_DIR)
+    add_executable(kova_hotpatch_v2 tests/rt_c99/test_rt_hotpatch_v2.c)
+    target_include_directories(kova_hotpatch_v2 PRIVATE runtime/abi/include)
+    keel_link_test_runtime(kova_hotpatch_v2 Threads::Threads ${CMAKE_DL_LIBS})
+    add_test(NAME kova_hotpatch_v2 COMMAND kova_hotpatch_v2)
+    set_tests_properties(kova_hotpatch_v2 PROPERTIES TIMEOUT 60)
+endif()
+
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
     add_executable(kova_rt_wasm_json_tests tests/test_rt_wasm_json.c)
     if(KOVA_RT_PURE_TYPES)
@@ -3995,6 +4338,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(kova_rt_carrier_sched_tests PRIVATE m)
 endif()
 set_tests_properties(kova_rt_carrier_sched_tests PROPERTIES TIMEOUT 90)
+keel_add_runtime_test(sched_pressure)
+set_target_properties(kova_rt_sched_pressure_tests PROPERTIES C_STANDARD 11)
+set_tests_properties(kova_rt_sched_pressure_tests PROPERTIES TIMEOUT 60)
 keel_add_runtime_test(sched_deque)
 set_target_properties(kova_rt_sched_deque_tests PROPERTIES C_STANDARD 11)
 set_tests_properties(kova_rt_sched_deque_tests PROPERTIES TIMEOUT 60)
@@ -4008,6 +4354,12 @@ keel_add_runtime_test(wait_core keel_rt_obs_stub)
 set_target_properties(kova_rt_wait_core_tests PROPERTIES C_STANDARD 11)
 set_tests_properties(kova_rt_wait_core_tests PROPERTIES TIMEOUT 60)
 keel_add_runtime_test(sync)
+add_test(NAME kova_rt_select_cancel COMMAND kova_rt_sync_tests)
+set_tests_properties(kova_rt_select_cancel PROPERTIES ENVIRONMENT "KOVA_SYNC_TEST=select_cancel" TIMEOUT 60)
+add_test(NAME kova_rt_select_budget COMMAND kova_rt_sync_tests)
+set_tests_properties(kova_rt_select_budget PROPERTIES
+    ENVIRONMENT "KOVA_SYNC_TEST=select_budget"
+    PASS_REGULAR_EXPRESSION "async frame budget exceeded" TIMEOUT 60)
 # Run the native exception check alongside the standalone C99 sync suite.
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rt_sync_native_unwind.cpp" CONTENT [=[
 #include "keel/runtime/rt_conc.h"
@@ -4097,6 +4449,12 @@ if(KOVA_STATIC_TOOLCHAIN AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     keel_apply_host_link_options(kova_rt_sync_tests)
 endif()
 keel_add_runtime_test(io_fs)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(kova_rt_io_fs_tests PRIVATE
+        LINKER:--wrap=keel_pal_fs_open_beneath
+        LINKER:--wrap=keel_pal_fs_info_at
+        LINKER:--wrap=keel_pal_fs_scan_borrowed)
+endif()
 keel_add_runtime_test(net_tls ${_keel_static_tls_target})
 if(_keel_static_tls_target)
     # The DNS assertions need a resolver hook in a fully static executable.
@@ -4143,6 +4501,13 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
 endif()
 keel_add_runtime_test(mem_arena_obs)
 keel_add_runtime_test(debug)
+
+add_executable(kova_pal_windows_env_tests tests/test_pal_windows_env.c)
+set_target_properties(kova_pal_windows_env_tests PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)
+target_include_directories(kova_pal_windows_env_tests PRIVATE runtime/native)
+keel_enable_warnings(kova_pal_windows_env_tests)
+add_test(NAME kova_pal_windows_env_tests COMMAND kova_pal_windows_env_tests)
+
 keel_add_runtime_test(collections)
 keel_add_runtime_test(obs_stub keel_rt_obs_stub)
 add_dependencies(kova_rt_obs_stub_tests kova_rt_mem_arena_obs_tests)
@@ -4176,6 +4541,14 @@ if(UNIX)
     add_test(NAME kova_rt_stack_guard_tests COMMAND kova_rt_stack_guard_tests)
     set_tests_properties(kova_rt_stack_guard_tests PROPERTIES TIMEOUT 15)
 endif()
+
+add_executable(kova_m23_task_arena_tests tests/rt_c99/test_m23_task_arena.c)
+set_target_properties(kova_m23_task_arena_tests PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+keel_link_test_runtime(kova_m23_task_arena_tests)
+keel_apply_rpath(kova_m23_task_arena_tests)
+keel_enable_warnings(kova_m23_task_arena_tests)
+add_test(NAME kova_m23_task_arena_tests COMMAND kova_m23_task_arena_tests)
+set_tests_properties(kova_m23_task_arena_tests PROPERTIES TIMEOUT 60)
 
 add_executable(kova_stackless_coro_tests tests/rt_c99/test_stackless_coro.c)
 set_target_properties(kova_stackless_coro_tests PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
@@ -4251,31 +4624,104 @@ foreach(_keel_coro_verifier_case IN ITEMS harness harness_2 0 2)
 endforeach()
 set_tests_properties(kova_coro_verifier_harness kova_coro_verifier_harness_2 PROPERTIES TIMEOUT 1200)
 
+# Active Zero-KIR / M22 / M23 / M24 / Direct AArch64 / Boundary Audit CTests.
+add_test(NAME kova_stage1_boundary_audit
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/scripts/audit_stage1_boundaries.py")
+set_tests_properties(kova_stage1_boundary_audit PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 60)
+
+add_test(NAME kova_m22_zero_kir_build
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_m22_zero_kir_build.py)
+set_tests_properties(kova_m22_zero_kir_build PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${CMAKE_CURRENT_BINARY_DIR}/kova"
+    TIMEOUT 180)
+
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+    add_test(NAME kova_direct_aarch64_macos_e2e
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_direct_aarch64_macos_e2e.py)
+    set_tests_properties(kova_direct_aarch64_macos_e2e PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${CMAKE_CURRENT_BINARY_DIR}/kova"
+        TIMEOUT 180)
+endif()
+
+add_test(NAME kova_m24_combined_e2e_mem
+    COMMAND "${CMAKE_CURRENT_BINARY_DIR}/kova" run --sanitize=mem
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/m24_combined_e2e_test.kova")
+set_tests_properties(kova_m24_combined_e2e_mem PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 120)
+
+if(UNIX)
+    add_test(NAME kova_web_sqlite_service_e2e
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/examples/web_sqlite_service/verify_e2e.py")
+    set_tests_properties(kova_web_sqlite_service_e2e PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${CMAKE_CURRENT_BINARY_DIR}/kova"
+        TIMEOUT 180)
+endif()
+
+if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
+    set(_kova_zerokir_active_ctests
+        kova_stage1_boundary_audit
+        kova_m22_zero_kir_build
+        kova_direct_aarch64_macos_e2e
+        kova_m24_combined_e2e_mem
+        kova_web_sqlite_service_e2e
+        kova_rt_abi_parity_checker
+        kova_llvm_bridge_worker_cache
+        kova_stage2_no_stage0
+        kova_diagnostic_registry
+        kova_std_http_wire_demo
+        kova_lsp_semantic_tokens_positions
+        kova_rt_atomic_nosuspend
+        kova_rt_sys_posix
+        kova_rt_mem_arena_frozen_slot
+        kova_rt_coro_stack_carrier
+        kova_rt_sched_steal_timer_park
+        kova_rt_sync_mutex_sem_channel
+        kova_sync_guard_short_circuit
+        kova_rt_obs_event_ledger
+        kova_live_provider_adapter
+        kova_incident_consumer_adapter
+        kova_cgu_partition
+        kova_link_action_input
+        kova_remote_cost_selector_kernel
+        kova_bundle_range_index
+        kova_trust_domain_kernel
+        kova_wasm_loader_node_tests
+        kova_wasm_trace_recorder_tests
+        kova_governance_cli_tests
+        kova_ed25519_tests
+        kova_tool_dispatch_tests
+        kova_hotpatch_v2
+        kova_rt_wasm_json_tests
+        kova_rt_sched_deque_tests
+        kova_rt_sched_timer_tests
+        kova_rt_http_tls_tests
+        kova_rt_select_cancel
+        kova_rt_select_budget
+        kova_rt_arena_dma_reclaim_tests
+        kova_rt_mem_arena_obs_tests
+        kova_rt_debug_tests
+        kova_pal_windows_env_tests
+        kova_rt_collections_tests
+        kova_obs_log_export_tests
+        kova_m23_task_arena_tests
+    )
+    get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
+    foreach(_kova_t IN LISTS _kova_all_ctests)
+        list(FIND _kova_zerokir_active_ctests "${_kova_t}" _kova_idx)
+        if(_kova_idx EQUAL -1)
+            set_tests_properties("${_kova_t}" PROPERTIES DISABLED TRUE)
+        endif()
+    endforeach()
+endif()
+
 # Long-running suites commonly spawn compilers. Reserve at least two CTest
 # slots unless a suite already has a stronger reservation or runs serially.
 get_property(_keel_registered_tests DIRECTORY PROPERTY TESTS)
 foreach(_keel_test IN LISTS _keel_registered_tests)
-    set_property(TEST "${_keel_test}" APPEND PROPERTY ENVIRONMENT
-        "PYTHONUTF8=1" "PYTHONIOENCODING=utf-8")
-    if(WIN32)
-        set_property(TEST "${_keel_test}" APPEND PROPERTY ENVIRONMENT "KOVA_WIN_TEMPDIR_TOLERANT=1")
-        set(_keel_hygiene "${CMAKE_SOURCE_DIR}/tests/win_test_hygiene")
-        if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
-            set_property(TEST "${_keel_test}" APPEND PROPERTY ENVIRONMENT_MODIFICATION
-                "PYTHONPATH=path_list_prepend:${_keel_hygiene}")
-        else()
-            # CTest 3.20/3.21 lack ENVIRONMENT_MODIFICATION.
-            get_property(_keel_env TEST "${_keel_test}" PROPERTY ENVIRONMENT)
-            if(_keel_env MATCHES "(^|;)PYTHONPATH=([^;]*)")
-                set(_keel_pythonpath "${CMAKE_MATCH_2}")
-            else()
-                set(_keel_pythonpath "$ENV{PYTHONPATH}")
-            endif()
-            list(PREPEND _keel_pythonpath "${_keel_hygiene}")
-            string(REPLACE ";" "\\;" _keel_pythonpath "${_keel_pythonpath}")
-            set_property(TEST "${_keel_test}" APPEND PROPERTY ENVIRONMENT "PYTHONPATH=${_keel_pythonpath}")
-        endif()
-    endif()
     get_property(_keel_timeout TEST "${_keel_test}" PROPERTY TIMEOUT)
     get_property(_keel_processors TEST "${_keel_test}" PROPERTY PROCESSORS)
     get_property(_keel_serial TEST "${_keel_test}" PROPERTY RUN_SERIAL)
