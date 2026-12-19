@@ -202,20 +202,15 @@ fn scope_align(address: i64, alignment: i64) -> i64 {
 fn scope_state_bump[T](st: *mut ScopeArenaState, bytes: i64, min_alignment: i64) -> Result[i64, ArenaErr] {
     unsafe {
         let cur = (*st).cur_ptr
-        let rem = (*st).end_ptr - cur
-        if alignof[T]() == 1 && min_alignment <= 1 {
-            if bytes > rem { return scope_state_bump_slow(st, bytes, 1) }
-            (*st).cur_ptr = cur + bytes
-            (*st).alloc_count += 1
-            return Ok(cur)
-        }
         let alignment = if alignof[T]() > min_alignment { alignof[T]() } else { min_alignment }
-        let address = (cur + alignment - 1) & (0 - alignment)
-        let pad = address - cur
-        if pad > rem || bytes > rem - pad {
+        let address = cur.wrapping_add(alignment - 1) & (0 - alignment)
+        // Both operands are nonnegative i64s. Compare their sum as unsigned
+        // so requests crossing the signed limit also take the slow path.
+        let next = address.wrapping_add(bytes)
+        if builtin.bitcast[u64](next) > builtin.bitcast[u64]((*st).end_ptr) {
             return scope_state_bump_slow(st, bytes, alignment)
         }
-        (*st).cur_ptr = address + bytes
+        (*st).cur_ptr = next
         (*st).alloc_count += 1
         return Ok(address)
     }
@@ -494,27 +489,31 @@ impl ScopeArena {
     }
 
     @inline(always)
+    @no_suspend
     pub fn alloc_pod[T: BitwiseCopy](mut self, value: T) -> Result[ScopeRef[T], ArenaErr] {
-        let address = scope_state_bump[T](self.state, sizeof[T](), 1)?
+        let st = self.state
+        let address = scope_state_bump[T](st, sizeof[T](), 1)?
+        let generation = unsafe { (*st).generation }
         unsafe { ptr_store[T](address, 0, value) }
-        return Ok(ScopeRef[T] { address: address, generation: unsafe { (*self.state).generation } })
+        return Ok(ScopeRef[T] { address: address, generation: generation })
     }
 
     @inline(always)
+    @no_suspend
     pub fn alloc_slice_copy[T: BitwiseCopy](mut self, src: []T) -> Result[ScopeSlice[T], ArenaErr] {
         let count = builtin.lossy_to[i64](src.len())
         let st = self.state
         let limit = unsafe { (*st).limit }
         if sizeof[T]() > 0 && count > limit / sizeof[T]() { return Err(ArenaErr.BudgetExceeded) }
         let bytes = count * sizeof[T]()
-        let address = scope_state_bump[T](self.state, bytes, 1)?
+        let address = scope_state_bump[T](st, bytes, 1)?
         if bytes > 0 {
             unsafe {
                 let _ = memcpy(ptr.from_addr[*mut u8](builtin.lossy_to[usize](address)),
                     ptr.from_addr[*const u8](builtin.addr(src.as_ptr())), builtin.lossy_to[usize](bytes))
             }
         }
-        let first = ScopeRef[T] { address: address, generation: unsafe { (*self.state).generation } }
+        let first = ScopeRef[T] { address: address, generation: unsafe { (*st).generation } }
         return Ok(ScopeSlice[T] { first: first, count: count })
     }
 
@@ -566,6 +565,7 @@ impl Drop for ScopeArena {
 
 impl ScopeArena {
     @inline(always)
+    @no_suspend
     pub fn get[T: BitwiseCopy](self, item: ScopeRef[T]) -> Result[T, ArenaErr] {
         if unsafe { (*self.state).generation } != item.generation { return Err(ArenaErr.StaleHandle) }
         return Ok(unsafe { ptr_load[T](item.address, 0) })
@@ -586,9 +586,28 @@ impl ScopeArena {
     }
 
     @inline(always)
+    @no_suspend
     pub fn get_at[T: BitwiseCopy](self, item: ScopeSlice[T], index: i64) -> Result[T, ArenaErr] {
         if unsafe { (*self.state).generation } != item.first.generation { return Err(ArenaErr.StaleHandle) }
-        if index < 0 || index >= item.count { return Err(ArenaErr.OutOfBounds) }
+        if builtin.bitcast[u64](index) >= builtin.bitcast[u64](item.count) { return Err(ArenaErr.OutOfBounds) }
         return Ok(unsafe { ptr_load[T](item.first.address, index) })
+    }
+
+    /// Copy a range with one generation check. No arena pointer escapes reset.
+    @inline(always)
+    @no_suspend
+    pub fn copy_to[T: BitwiseCopy](self, item: ScopeSlice[T], start: i64, dst: []mut T) -> Result[void, ArenaErr] {
+        if unsafe { (*self.state).generation } != item.first.generation { return Err(ArenaErr.StaleHandle) }
+        let count = builtin.lossy_to[i64](dst.len())
+        if start < 0 || start > item.count || count > item.count - start { return Err(ArenaErr.OutOfBounds) }
+        if count > 0 && sizeof[T]() > 0 {
+            // alloc_slice_copy already bounded the full byte length by the budget.
+            let address = item.first.address + start * sizeof[T]()
+            unsafe {
+                let _ = memcpy(ptr.from_addr[*mut u8](builtin.addr(dst.as_mut_ptr())),
+                    ptr.from_addr[*const u8](builtin.lossy_to[usize](address)), builtin.lossy_to[usize](count * sizeof[T]()))
+            }
+        }
+        return Ok(void)
     }
 }
