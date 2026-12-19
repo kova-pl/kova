@@ -1,0 +1,259 @@
+//! Regression tests for R27-04: AArch64 `adjust_sp` oversized stack adjustment
+//! truncation prevention and `emit_vtable_thunk` Direct 16 MiB frame limit guard.
+
+package compiler_opt_r27_arm64_stack_adjust_tests
+
+import stage1.direct_aarch64.arm64_abi.{adjust_sp}
+import stage1.direct_aarch64.arm64_isa.{CodeBuf}
+import stage1.direct_aarch64.arm64_lower.{direct_aarch64_lower_raw}
+import stage1.direct_common.direct_types.{DirectError, DirectLowerOptions, DirectTarget}
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_GLOBAL_VTABLE, CBPIR_NONE, CBPIR_OP_CONST,
+    CBPIR_OP_RETURN, CBPIR_TY_ARRAY, CBPIR_TY_I64, CBPIR_TY_U8, CBPIR_TY_VOID, CbpirBlock,
+    CbpirField, CbpirFuncDecl, CbpirGlobal, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
+}
+import stage1.storage.bytes.{DomainBytes}
+import std.fmt.{fmt_i64}
+
+fn le_u32(bytes: DomainBytes, off: i64) -> u32 {
+    let mut val: u32 = 0
+    for i in 0..4 {
+        let b = bytes.at(off + i) ?? 0
+        val = val | (builtin.to[u32](b) << builtin.truncate[u32](i * 8))
+    }
+    return val
+}
+
+// Decodes the AArch64 instruction sequence emitted by `adjust_sp` and returns
+// the net signed SP change (in bytes). Fails if any instruction writes a
+// register other than SP or scratch X16 (guaranteeing X0..X8 preservation).
+fn decode_adjust_sp_delta(bytes: DomainBytes) -> Result[i64, String] {
+    if (bytes.len() % 4) != 0 {
+        return Err("unaligned AArch64 instruction buffer")
+    }
+    let mut sp_delta: u64 = 0
+    let mut x16_val: u64 = 0
+    let count = bytes.len() / 4
+    for i in 0..count {
+        let inst = le_u32(bytes, i * 4)
+        if (inst & 0xff8003ff) == 0x910003ff {
+            // ADD SP, SP, #imm12{, LSL #12}
+            let imm12 = builtin.to[u64]((inst >> 10) & 0xfff)
+            let sh = ((inst >> 22) & 1) != 0
+            let delta = if sh { imm12 << 12 } else { imm12 }
+            sp_delta = sp_delta + delta
+        } else if (inst & 0xff8003ff) == 0xd10003ff {
+            // SUB SP, SP, #imm12{, LSL #12}
+            let imm12 = builtin.to[u64]((inst >> 10) & 0xfff)
+            let sh = ((inst >> 22) & 1) != 0
+            let delta = if sh { imm12 << 12 } else { imm12 }
+            sp_delta = sp_delta - delta
+        } else if (inst & 0xff800000) == 0xd2800000 {
+            // MOVZ Xd, #imm16, LSL #(hw*16)
+            let rd = inst & 31
+            if rd != 16 { return Err("MOVZ clobbered non-X16 reg " + fmt_i64(builtin.to[i64](rd))) }
+            let hw = builtin.to[u64]((inst >> 21) & 3)
+            let imm16 = builtin.to[u64]((inst >> 5) & 0xffff)
+            x16_val = imm16 << (hw * 16)
+        } else if (inst & 0xff800000) == 0x92800000 {
+            // MOVN Xd, #imm16, LSL #(hw*16)
+            let rd = inst & 31
+            if rd != 16 { return Err("MOVN clobbered non-X16 reg " + fmt_i64(builtin.to[i64](rd))) }
+            let hw = builtin.to[u64]((inst >> 21) & 3)
+            let imm16 = builtin.to[u64]((inst >> 5) & 0xffff)
+            x16_val = ~(imm16 << (hw * 16))
+        } else if (inst & 0xff800000) == 0xf2800000 {
+            // MOVK Xd, #imm16, LSL #(hw*16)
+            let rd = inst & 31
+            if rd != 16 { return Err("MOVK clobbered non-X16 reg " + fmt_i64(builtin.to[i64](rd))) }
+            let hw = builtin.to[u64]((inst >> 21) & 3)
+            let imm16 = builtin.to[u64]((inst >> 5) & 0xffff)
+            let shift = hw * 16
+            let mask = ~(builtin.to[u64](0xffff) << shift)
+            x16_val = (x16_val & mask) | (imm16 << shift)
+        } else if inst == 0x8b3063ff {
+            // ADD SP, SP, X16, UXTX #0 (`add_ext_sp(SP, SP, X16)`)
+            sp_delta = sp_delta + x16_val
+        } else {
+            return Err("unexpected instruction encoding in adjust_sp")
+        }
+    }
+    return Ok(builtin.bitcast[i64](sp_delta))
+}
+
+fn verify_adjust_sp_case(size: i64, expected_insts: i64) -> Result[void, String] {
+    let mut res_code = CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer res_code.destroy()
+    adjust_sp(res_code, size, true)
+    let res_delta = decode_adjust_sp_delta(res_code.buf)?
+    if expected_insts >= 0 {
+        assert_eq(res_code.buf.len() / 4, expected_insts)
+    }
+    assert_eq(res_delta, -size)
+
+    let mut rel_code = CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer rel_code.destroy()
+    adjust_sp(rel_code, size, false)
+    let rel_delta = decode_adjust_sp_delta(rel_code.buf)?
+    if expected_insts >= 0 {
+        assert_eq(rel_code.buf.len() / 4, expected_insts)
+    }
+    assert_eq(rel_delta, size)
+
+    // Net change of reserve followed by release must cancel out to 0.
+    assert_eq(res_delta + rel_delta, 0)
+    return Ok(void)
+}
+
+fn prim_type(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+fn array_type(elem_tid: u32, len_cid: u32) -> CbpirType {
+    return CbpirType {
+        kind: CBPIR_TY_ARRAY, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: elem_tid, second: len_cid,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+@test("adjust_sp preserves exact immediate encoding for small and boundary frames")
+fn test_adjust_sp_small_and_boundary() -> Result[void, String] {
+    // 0: no adjustment
+    verify_adjust_sp_case(0, 0)?
+    // 16: single unshifted immediate
+    verify_adjust_sp_case(16, 1)?
+    // 4080: maximum 16-byte-aligned low immediate
+    verify_adjust_sp_case(4080, 1)?
+    // 4096: single shifted immediate (imm12=1, lsl #12)
+    verify_adjust_sp_case(4096, 1)?
+    // 16,773,120: max shifted immediate (imm12=4095, lsl #12)
+    verify_adjust_sp_case(16773120, 1)?
+    // 16,777,200: max 16-byte-aligned 2-immediate frame (hi=4095, lo=4080)
+    verify_adjust_sp_case(16777200, 2)?
+
+    // Spot-check exact bit encodings for 16, 4096, and 16,773,120
+    let mut c = CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer c.destroy()
+    adjust_sp(c, 16, true)
+    assert_eq(le_u32(c.buf, 0), 0xd10043ff)    // sub sp, sp, #16
+    adjust_sp(c, 4096, true)
+    assert_eq(le_u32(c.buf, 4), 0xd14007ff)    // sub sp, sp, #1, lsl #12
+    adjust_sp(c, 16773120, false)
+    assert_eq(le_u32(c.buf, 8), 0x917fffff) // add sp, sp, #4095, lsl #12
+    return Ok(void)
+}
+
+@test("adjust_sp does not silently truncate or wrap adjustments >= 16 MiB")
+fn test_adjust_sp_oversized_no_truncation() -> Result[void, String] {
+    // 16,777,216 (4096 * 4096): must not wrap imm12 to 0
+    verify_adjust_sp_case(16777216, -1)?
+    // 16,777,232 (16 MiB + 16): must not silently adjust by 16
+    verify_adjust_sp_case(16777232, -1)?
+    // 33,554,432 (32 MiB): must not wrap higher bits to 0
+    verify_adjust_sp_case(33554432, -1)?
+    return Ok(void)
+}
+
+@test("emit_vtable_thunk returns Fallback when receiver frame exceeds 16 MiB direct limit")
+fn test_vtable_thunk_oversized_receiver_fallback() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID))?
+    let t_u8 = pool.intern_type("u8", prim_type(CBPIR_TY_U8))?
+    let t_i64 = pool.intern_type("i64", prim_type(CBPIR_TY_I64))?
+
+    // Receiver type [u8; 16,777,216] (16 MiB) -> thunk frame exceeds 16,777,200 bytes.
+    let c_len = pool.intern_const_scalar(16777216, CBPIR_CONST_INT, t_i64)?
+    let t_huge_recv = pool.intern_type("huge_recv", array_type(t_u8, c_len))?
+
+    let s_method = pool.intern_sym("huge_vtable_method")?
+    let s_self = pool.intern_sym("self")?
+    let s_vtable = pool.intern_sym("vtable_huge_recv")?
+
+    let p_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_self, type_id: t_huge_recv, align: 1, flags: 0 })
+
+    let c_ret = pool.intern_const_scalar(0, CBPIR_CONST_INT, t_i64)?
+    let insts_start = builtin.truncate[u32](pool.insts.len())
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_CONST, flags: 0, result_id: 0, type_id: t_i64,
+        op0: c_ret, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+        op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+
+    let blk_insts = pool.push_extra(0)?
+    let _ = pool.push_extra(1)?
+    let blocks_start = builtin.truncate[u32](pool.blocks.len())
+    pool.blocks.push(CbpirBlock {
+        insts_start: blk_insts, insts_len: 2, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY,
+    })
+
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_method, link_sym: s_method, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: p_start, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: blocks_start, blocks_len: 1, insts_start: insts_start, insts_len: 2,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+
+    // VTable global referencing method fn_id=0
+    let vt_extra = pool.push_extra(0)?
+    pool.globals.push(CbpirGlobal {
+        kind: CBPIR_GLOBAL_VTABLE, flags: 0, pad: 0, name_sym: s_vtable,
+        target_sym: CBPIR_NONE, type_id: CBPIR_NONE, extra_start: vt_extra, extra_len: 1,
+        context_id: 0,
+    })
+
+    let blob = pool.serialize(CBPIR_NONE, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+
+    // Verify both Darwin and Linux AArch64 targets return DirectError.Fallback cleanly.
+    let res_mac = direct_aarch64_lower_raw(addr, blob.len(), DirectLowerOptions {
+        target: DirectTarget.MacOsArm64, source_name: "vtable_huge.kova",
+        emit_entry: false, export_only: false, shard_fns: None,
+    })
+    match res_mac {
+        Ok(b) => {
+            b.drop()
+            return Err("expected DirectError.Fallback for oversized vtable thunk on MacOsArm64")
+        },
+        Err(e) => {
+            match e {
+                DirectError.Fallback(_) => {},
+                _ => { return Err("expected DirectError.Fallback on MacOsArm64, got " + e.message()) },
+            }
+        },
+    }
+
+    let res_elf = direct_aarch64_lower_raw(addr, blob.len(), DirectLowerOptions {
+        target: DirectTarget.LinuxAarch64, source_name: "vtable_huge.kova",
+        emit_entry: false, export_only: false, shard_fns: None,
+    })
+    match res_elf {
+        Ok(b) => {
+            b.drop()
+            return Err("expected DirectError.Fallback for oversized vtable thunk on LinuxAarch64")
+        },
+        Err(e) => {
+            match e {
+                DirectError.Fallback(_) => {},
+                _ => { return Err("expected DirectError.Fallback on LinuxAarch64, got " + e.message()) },
+            }
+        },
+    }
+    return Ok(void)
+}
