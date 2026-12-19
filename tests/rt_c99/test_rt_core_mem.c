@@ -675,6 +675,139 @@ static void test_shared_root_string(void) {
     for (size_t i = 0; i < ARRAY_COUNT(workers); ++i) { args[i] = (SharedStringWorker){keel_str_retain(shared), &start}; workers[i] = start_thread(clone_and_slice_string, &args[i]); }
     keel_str_release(shared); atomic_store_explicit(&start, 1, memory_order_release); join_threads(workers, ARRAY_COUNT(workers));
 }
+
+static void assert_scratch_untouched(const char scratch[24], char sentinel) {
+    for (size_t i = 0; i < 24; ++i) assert(scratch[i] == sentinel);
+}
+
+static void test_borrowed_string_slice_cstr_boundaries(void) {
+    static const char literal[] =
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_SUFFIX";
+    const size_t lit_len = sizeof(literal) - 1;
+    const keel_str_t static_full = keel_str_from_static(literal, lit_len);
+    assert(sizeof(keel_str_t) == 24 && KEEL_STR_INLINE_CAP == 23);
+    assert(keel_str_is_static(static_full) && keel_str_len(static_full) == lit_len);
+
+    /* Full-length view and terminated tail view must not copy. */
+    char scratch[24];
+    memset(scratch, 0x5a, sizeof(scratch));
+    assert(keel_str_value_cstr(&static_full, scratch) == literal);
+    assert(keel_str_value_address(&static_full) == literal);
+    assert_scratch_untouched(scratch, 0x5a);
+
+    bool ok = false;
+    keel_str_t static_same = keel_str_slice(static_full, 0, lit_len, &ok);
+    assert(ok && keel_str_is_static(static_same) && keel_str_data(&static_same) == (const uint8_t*)literal);
+    assert(keel_str_value_cstr(&static_same, scratch) == literal);
+    assert(keel_str_value_address(&static_same) == literal);
+
+    keel_str_t static_tail = keel_str_slice(static_full, 10, lit_len, &ok);
+    assert(ok && keel_str_is_static(static_tail) && keel_str_len(static_tail) == lit_len - 10);
+    assert(keel_str_data(&static_tail) == (const uint8_t*)(literal + 10));
+    assert(keel_str_value_cstr(&static_tail, scratch) == literal + 10);
+    assert(keel_str_value_address(&static_tail) == literal + 10);
+    assert_scratch_untouched(scratch, 0x5a);
+
+    /* 23-byte slice stays inline SSO and uses scratch[24]. */
+    keel_str_t slice23 = keel_str_slice(static_full, 2, 25, &ok);
+    assert(ok && keel_str_is_sso(slice23) && keel_str_len(slice23) == 23);
+    const char* cstr23 = keel_str_value_cstr(&slice23, scratch);
+    assert(cstr23 == scratch && strlen(cstr23) == 23 && strcmp(cstr23, "23456789abcdefghijklmno") == 0);
+
+    /* 24-byte non-tail STATIC slice shares storage, never mutates source or scratch[24]. */
+    keel_str_t slice24 = keel_str_slice(static_full, 0, 24, &ok);
+    assert(ok && keel_str_is_static(slice24) && !keel_str_is_sso(slice24));
+    assert(keel_str_len(slice24) == 24 && keel_str_data(&slice24) == (const uint8_t*)literal);
+    memset(scratch, 0x5a, sizeof(scratch));
+    const char* cstr24 = keel_str_value_cstr(&slice24, scratch);
+    const char* addr24 = keel_str_value_address(&slice24);
+    assert_scratch_untouched(scratch, 0x5a);
+    assert(cstr24 != scratch && cstr24 != literal && addr24 != literal);
+    assert(strlen(cstr24) == 24 && strcmp(cstr24, "0123456789abcdefghijklmn") == 0);
+    assert(strlen(addr24) == 24 && strcmp(addr24, "0123456789abcdefghijklmn") == 0);
+    assert(strstr(cstr24, "_SUFFIX") == NULL && strstr(addr24, "_SUFFIX") == NULL);
+    assert(literal[24] == 'o' && strcmp(literal,
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_SUFFIX") == 0);
+
+    /* Middle slice > 23 bytes excludes surrounding prefix and suffix. */
+    keel_str_t mid_static = keel_str_slice(static_full, 5, 33, &ok);
+    assert(ok && keel_str_is_static(mid_static) && keel_str_len(mid_static) == 28);
+    assert(keel_str_data(&mid_static) == (const uint8_t*)(literal + 5));
+    const char* mid_cstr = keel_str_value_cstr(&mid_static, scratch);
+    const char* mid_addr = keel_str_value_address(&mid_static);
+    assert(strlen(mid_cstr) == 28 && strcmp(mid_cstr, "56789abcdefghijklmnopqrstuvw") == 0);
+    assert(strlen(mid_addr) == 28 && strcmp(mid_addr, "56789abcdefghijklmnopqrstuvw") == 0);
+    assert(strstr(mid_cstr, "_SUFFIX") == NULL && strstr(mid_addr, "_SUFFIX") == NULL);
+
+    /* Nested large slices inherit the truncated termination boundary. */
+    keel_str_t outer_slice = keel_str_slice(static_full, 2, 46, &ok);
+    assert(ok && keel_str_is_static(outer_slice) && keel_str_len(outer_slice) == 44);
+    keel_str_t nested_tail = keel_str_slice(outer_slice, 4, 44, &ok);
+    assert(ok && keel_str_is_static(nested_tail) && keel_str_len(nested_tail) == 40);
+    assert(keel_str_data(&nested_tail) == (const uint8_t*)(literal + 6));
+    const char* nested_tail_cstr = keel_str_value_cstr(&nested_tail, scratch);
+    const char* nested_tail_addr = keel_str_value_address(&nested_tail);
+    assert(nested_tail_cstr != literal + 6 && nested_tail_addr != literal + 6);
+    assert(strlen(nested_tail_cstr) == 40 && strcmp(nested_tail_cstr, "6789abcdefghijklmnopqrstuvwxyzABCDEFGHIJ") == 0);
+    assert(strlen(nested_tail_addr) == 40 && strcmp(nested_tail_addr, "6789abcdefghijklmnopqrstuvwxyzABCDEFGHIJ") == 0);
+    assert(strstr(nested_tail_cstr, "_SUFFIX") == NULL && strstr(nested_tail_addr, "_SUFFIX") == NULL);
+
+    keel_str_t nested_mid = keel_str_slice(outer_slice, 4, 34, &ok);
+    assert(ok && keel_str_is_static(nested_mid) && keel_str_len(nested_mid) == 30);
+    const char* nested_mid_cstr = keel_str_value_cstr(&nested_mid, scratch);
+    const char* nested_mid_addr = keel_str_value_address(&nested_mid);
+    assert(strlen(nested_mid_cstr) == 30 && strcmp(nested_mid_cstr, "6789abcdefghijklmnopqrstuvwxyz") == 0);
+    assert(strlen(nested_mid_addr) == 30 && strcmp(nested_mid_addr, "6789abcdefghijklmnopqrstuvwxyz") == 0);
+
+    /* ISLAND source slice preserves owner_island, pointer sharing, and scoped arena lifetime. */
+    keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    assert(arena);
+    keel_mem_push(arena);
+
+    keel_str_t island_full = keel_str_from_utf8((const uint8_t*)literal, lit_len, &ok);
+    assert(ok && keel_str_is_island(island_full) && island_full.u.view.owner_island == arena);
+    const char* island_raw = (const char*)keel_str_data(&island_full);
+
+    /* Full and terminated tail views of an ISLAND string do not copy. */
+    assert(keel_str_value_cstr(&island_full, scratch) == island_raw);
+    assert(keel_str_value_address(&island_full) == island_raw);
+    keel_str_t island_tail = keel_str_slice(island_full, 12, lit_len, &ok);
+    assert(ok && keel_str_is_island(island_tail) && island_tail.u.view.owner_island == arena);
+    assert(keel_str_data(&island_tail) == (const uint8_t*)(island_raw + 12));
+    assert(keel_str_value_cstr(&island_tail, scratch) == island_raw + 12);
+    assert(keel_str_value_address(&island_tail) == island_raw + 12);
+
+    /* Non-tail ISLAND slice preserves owner and materializes across-call addresses in arena. */
+    keel_str_t island_mid = keel_str_slice(island_full, 4, 30, &ok);
+    assert(ok && keel_str_is_island(island_mid) && island_mid.u.view.owner_island == arena);
+    assert(keel_str_len(island_mid) == 26 && keel_str_data(&island_mid) == (const uint8_t*)(island_raw + 4));
+    memset(scratch, 0x5a, sizeof(scratch));
+    const char* island_cstr = keel_str_value_cstr(&island_mid, scratch);
+    const char* island_addr_first = keel_str_value_address(&island_mid);
+    assert_scratch_untouched(scratch, 0x5a);
+    assert(island_cstr != island_raw + 4 && island_addr_first != island_raw + 4);
+    assert(strlen(island_cstr) == 26 && strcmp(island_cstr, "456789abcdefghijklmnopqrst") == 0);
+    assert(strlen(island_addr_first) == 26 && strcmp(island_addr_first, "456789abcdefghijklmnopqrst") == 0);
+    assert(keel_chunk_validate((keel_managed_ref_t){(char*)island_addr_first, arena->generation}));
+
+    /* Second conversion must not invalidate the earlier address. */
+    keel_str_t island_nested = keel_str_slice(island_mid, 1, 26, &ok);
+    assert(ok && keel_str_is_island(island_nested) && island_nested.u.view.owner_island == arena);
+    const char* island_addr_second = keel_str_value_address(&island_nested);
+    assert(island_addr_second != island_raw + 5);
+    assert(strlen(island_addr_second) == 25 && strcmp(island_addr_second, "56789abcdefghijklmnopqrst") == 0);
+    assert(strcmp(island_addr_first, "456789abcdefghijklmnopqrst") == 0);
+    assert(strcmp(island_raw, literal) == 0);
+
+    /* Evacuating an unterminated ISLAND slice produces a terminated view. */
+    keel_str_t evacuated = keel_str_evacuate(island_mid, arena);
+    assert(keel_str_is_island(evacuated) && keel_str_len(evacuated) == 26);
+    assert(keel_str_value_cstr(&evacuated, scratch) == (const char*)keel_str_data(&evacuated));
+    assert(strcmp(keel_str_value_address(&evacuated), "456789abcdefghijklmnopqrst") == 0);
+
+    keel_mem_pop();
+    keel_chunk_mgr_dispose(arena);
+}
 typedef struct { int order[5]; int64_t times[5]; size_t count; } TimerLog;
 typedef struct TimerRecord { keel_manual_clock_t* clock; int marker; TimerLog* log; struct TimerRecord* chained; } TimerRecord;
 static void record_timer(void* arg) {
@@ -1404,7 +1537,7 @@ int main(void) {
         test_scoped_strings, test_json_string_runs, test_coroutine_scoped_arena_churn,
         test_scoped_string_scalar_helpers, test_scoped_byte_alignment, test_scoped_string_buffers,
         test_os_task_inherited_arena, test_migrating_context,
-        test_shared_root_string, test_manual_clock_and_audit, test_allocation_sites_and_audit_json,
+        test_shared_root_string, test_borrowed_string_slice_cstr_boundaries, test_manual_clock_and_audit, test_allocation_sites_and_audit_json,
         test_allocation_tracking_environment, test_tracking_only_domain_destroy, test_domain_resource_tracking, test_public_test_domain_frame_binding,
         test_deterministic_sim_replay, test_decision_log_canonical_hash, test_fuzz_replay_and_bench_percentiles,
         test_trap_isolation, test_nested_trap_isolation,
