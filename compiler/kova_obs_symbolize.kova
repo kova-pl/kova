@@ -1,6 +1,7 @@
 package kova_stage1
 
 import stage1.storage.bytes.{DomainBytes}
+import kova_obs_sidecar.{KovaObsSymLayout, kova_obs_sidecar_layout, kova_obs_rva_row}
 import kova_obs_core.{KovaObsIdentity, kova_obs_wire_identity}
 import std.mem.buffer.{buffer_slice}
 import kova_obs_symbol_store.{kova_obs_match}
@@ -11,7 +12,7 @@ pub struct KovaObsSymbolResult { pub status: String, pub loc: String = "", pub f
 
 // Borrows the immutable sidecar. Validate once, then use offsets directly.
 pub struct KovaObsSymbols {
-    data: DomainBytes, rvas: i64, functions: i64, files: i64, strings: i64,
+    data: DomainBytes, layout: KovaObsSymLayout,
 }
 
 // The validated symbol view retains the client buffer handle. No borrowed
@@ -30,50 +31,17 @@ fn kova_obs_index(data: DomainBytes, at: i64) -> i64 {
 }
 
 pub fn kova_obs_read_symbols(data: DomainBytes, key: KovaObsIdentity) -> Result[KovaObsSymbols, String] {
-    if data.len() < 80 || kova_obs_wire_word(data,0,8) != 0x31304d5953564f4b ||
-        kova_obs_wire_word(data,8,2) != 1 || kova_obs_wire_word(data,14,2) != 0 ||
-        kova_obs_wire_word(data,68,8) != 0 || kova_obs_wire_word(data,76,4) != 0 {
-        return Err("unsupported_format")
-    }
+    if data.len() < 80 { return Err("unsupported_format") }
     let address = unsafe { builtin.lossy_to[i64](builtin.addr(data.as_mut_ptr())) }
-    let [..header] = buffer_slice[u8](address,80)
-    let actual = kova_obs_wire_identity(header,10,16)?
+    let [..wire] = buffer_slice[u8](address,data.len())
+    let layout = kova_obs_sidecar_layout(wire) catch { return Err("unsupported_format") }
+    let actual = kova_obs_wire_identity(wire,10,16)?
     kova_obs_match(key,actual)?
-    if actual.machine > 4 { return Err("unsupported_module") }
-    let nl = kova_obs_index(data,48)
-    let nr = kova_obs_index(data,52)
-    let nf = kova_obs_index(data,56)
-    let np = kova_obs_index(data,60)
-    let size = kova_obs_index(data,64)
-    // All counts are u32, so even the largest products fit in i64.
-    let rvas = 80 + nl*20
-    let functions = rvas + nr*20
-    let files = functions + nf*8
-    let strings = files + np*8
-    if strings + size != data.len() { return Err("unsupported_format") }
-    let mut end = 0
-    for i in 0..(nl+nr) {
-        let mut at = 80 + 20*i
-        if i < nl {
-            if kova_obs_index(data,at+16) > nl { return Err("unsupported_format") }
-        } else {
-            let start = kova_obs_index(data,at)
-            if start < end { return Err("unsupported_format") }
-            end = kova_obs_index(data,at+4)
-            if end <= start { return Err("unsupported_format") }
-            at += 8
-        }
-        if kova_obs_index(data,at) >= np || kova_obs_index(data,at+4) >= nf { return Err("unsupported_format") }
-    }
-    for i in 0..(nf+np) {
-        let at = functions + i*8
-        if kova_obs_index(data,at) + kova_obs_index(data,at+4) > size { return Err("unsupported_format") }
-    }
-    return Ok(KovaObsSymbols { data: data, rvas: rvas, functions: functions, files: files, strings: strings })
+    return Ok(KovaObsSymbols { data: data, layout: layout })
 }
 
 fn kova_obs_symbol_string(v: KovaObsSymbols, at: i64) -> Result[String,String] {
-    let start = v.strings + kova_obs_index(v.data,at)
+    let start = v.layout.strings + kova_obs_index(v.data,at)
     let size = kova_obs_index(v.data,at+4)
     if size > 2048 { return Ok("[REDACTED]") }
     let bytes = v.data.slice_owned(start,start+size) catch { return Err("unsupported_format") }
@@ -107,10 +75,10 @@ pub fn kova_obs_location(path: String, name: String, line: u64, col: u64) -> Kov
 }
 
 fn kova_obs_symbol_row(v: KovaObsSymbols, at: i64, direct: bool) -> KovaObsSymbolResult {
-    let file = kova_obs_symbol_string(v,v.files+8*kova_obs_index(v.data,at)) catch reason {
+    let file = kova_obs_symbol_string(v,v.layout.files+8*kova_obs_index(v.data,at)) catch reason {
         return KovaObsSymbolResult { status: reason }
     }
-    let name = kova_obs_symbol_string(v,v.functions+8*kova_obs_index(v.data,at+4)) catch reason {
+    let name = kova_obs_symbol_string(v,v.layout.functions+8*kova_obs_index(v.data,at+4)) catch reason {
         return KovaObsSymbolResult { status: reason }
     }
     let col = if direct { kova_obs_wire_word(v.data,at+12,4) } else { 0 }
@@ -121,17 +89,12 @@ pub fn kova_obs_symbolize(v: KovaObsSymbols, loc_id: u32) -> KovaObsSymbolResult
     if loc_id == 0 { return KovaObsSymbolResult { status: "location_missing" } }
     if loc_id < 0x80000000 {
         let at = 80 + (builtin.to[i64](loc_id)-1)*20
-        if at < v.rvas { return kova_obs_symbol_row(v,at,true) }
+        if at < v.layout.rvas { return kova_obs_symbol_row(v,at,true) }
     } else {
-        let rva = builtin.to[i64](loc_id & 0x7fffffff)
-        let mut lo = 0
-        let mut hi = (v.functions-v.rvas)/20
-        while lo < hi {
-            let mid = (lo+hi)/2
-            let at = v.rvas + mid*20
-            if rva < kova_obs_index(v.data,at) { hi = mid }
-            else if rva >= kova_obs_index(v.data,at+4) { lo = mid+1 }
-            else { return kova_obs_symbol_row(v,at+8,false) }
+        let address = unsafe { builtin.lossy_to[i64](builtin.addr(v.data.as_mut_ptr())) }
+        let [..wire] = buffer_slice[u8](address,v.data.len())
+        if let Some(at) = kova_obs_rva_row(wire,v.layout,loc_id & 0x7fffffff) {
+            return kova_obs_symbol_row(v,at,false)
         }
     }
     return KovaObsSymbolResult { status: "address_unmapped" }

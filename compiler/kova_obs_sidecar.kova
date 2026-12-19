@@ -33,7 +33,12 @@ pub fn kova_obs_sym_drop(move doc: KovaObsSymDoc) {
 }
 pub struct KovaObsSymView {
     pub hdr: KovaObsSymHeader, pub data: Bytes, pub loc_count: i64, pub rva_count: i64,
-    rvas: i64, functions: i64, files: i64, strings: i64,
+    layout: KovaObsSymLayout,
+}
+// Offsets only. Both the owned decoder and the CLI validate the same wire layout.
+pub struct KovaObsSymLayout {
+    pub hdr: KovaObsSymHeader, pub loc_count: i64, pub rva_count: i64,
+    pub rvas: i64, pub functions: i64, pub files: i64, pub strings: i64,
 }
 pub struct KovaObsResolvedLoc {
     pub file: String, pub function: String, pub line: u32, pub col: u32, pub inline_parent_loc_id: u32,
@@ -153,13 +158,15 @@ pub fn kova_obs_sidecar_encode(mut doc: KovaObsSymDoc) -> Result[Bytes, String] 
         off += byte_len(name)
     }
     for name in names.as_slice() { b.append_str(name) catch { b.drop(); return Err("symbol write failed") } }
-    let invalid = b.len() != total || kova_obs_validate(b.as_slice()).is_err()
+    let invalid = b.len() != total || kova_obs_sidecar_layout(b.as_slice()).is_err()
     if invalid { b.drop(); return Err("invalid symbol document") }
     return Ok(move b)
 }
 
 pub fn kova_obs_sidecar_decode(data: []u8) -> Result[KovaObsSymView, String] {
-    let mut view = kova_obs_validate(data)?
+    let layout = kova_obs_sidecar_layout(data)?
+    let mut view = KovaObsSymView { hdr: layout.hdr, data: Bytes.new(), loc_count: layout.loc_count,
+        rva_count: layout.rva_count, layout: layout }
     view.data.append_bytes(data) catch { view.data.drop(); return Err("symbol allocation failed") }
     return Ok(move view)
 }
@@ -176,7 +183,7 @@ pub fn kova_obs_sidecar_header(data: []u8) -> Result[KovaObsSymHeader, String] {
     return Ok(h)
 }
 
-fn kova_obs_validate(data: []u8) -> Result[KovaObsSymView, String] {
+pub fn kova_obs_sidecar_layout(data: []u8) -> Result[KovaObsSymLayout, String] {
     let h = kova_obs_sidecar_header(data)?
     let nl = kova_obs_word(data, 48, 4)
     let nr = kova_obs_word(data, 52, 4)
@@ -207,7 +214,7 @@ fn kova_obs_validate(data: []u8) -> Result[KovaObsSymView, String] {
         let at = functions + i * 8
         if kova_obs_word(data, at, 4) + kova_obs_word(data, at + 4, 4) > size { return Err("invalid string span") }
     }
-    return Ok(KovaObsSymView { hdr: h, data: Bytes.new(), loc_count: nl, rva_count: nr,
+    return Ok(KovaObsSymLayout { hdr: h, loc_count: nl, rva_count: nr,
         rvas: rvas, functions: functions, files: files, strings: strings })
 }
 
@@ -222,8 +229,8 @@ fn kova_obs_name(d: []u8, strings: i64, at: i64) -> String {
 }
 fn kova_obs_resolve(mut v: KovaObsSymView, at: i64, loc: bool) -> KovaObsResolvedLoc {
     return KovaObsResolvedLoc {
-        file: kova_obs_name(v.data.as_slice(), v.strings, v.files + 8 * kova_obs_word(v.data.as_slice(), at, 4)),
-        function: kova_obs_name(v.data.as_slice(), v.strings, v.functions + 8 * kova_obs_word(v.data.as_slice(), at + 4, 4)),
+        file: kova_obs_name(v.data.as_slice(), v.layout.strings, v.layout.files + 8 * kova_obs_word(v.data.as_slice(), at, 4)),
+        function: kova_obs_name(v.data.as_slice(), v.layout.strings, v.layout.functions + 8 * kova_obs_word(v.data.as_slice(), at + 4, 4)),
         line: kova_obs_u32(v.data.as_slice(), at + 8), col: if loc { kova_obs_u32(v.data.as_slice(), at + 12) } else { 0 },
         inline_parent_loc_id: if loc { kova_obs_u32(v.data.as_slice(), at + 16) } else { 0 } }
 }
@@ -233,16 +240,20 @@ pub fn kova_obs_sidecar_lookup_loc(mut view: KovaObsSymView, loc_id: u32) -> Opt
     return Some(kova_obs_resolve(mut view, 80 + (i - 1) * 20, true))
 }
 pub fn kova_obs_sidecar_lookup_rva(mut view: KovaObsSymView, rva: u32) -> Option[KovaObsResolvedLoc] {
+    let Some(at) = kova_obs_rva_row(view.data.as_slice(), view.layout, rva) else { return None }
+    return Some(kova_obs_resolve(mut view, at, false))
+}
+pub fn kova_obs_rva_row(data: []u8, view: KovaObsSymLayout, rva: u32) -> Option[i64] {
     let mut lo = 0
     let mut hi = view.rva_count
     while lo < hi {
         let mid = (lo + hi) / 2
         let at = view.rvas + 20 * mid
-        let start = kova_obs_u32(view.data.as_slice(), at)
-        let end = kova_obs_u32(view.data.as_slice(), at + 4)
+        let start = kova_obs_u32(data, at)
+        let end = kova_obs_u32(data, at + 4)
         if rva < start { hi = mid }
         else if rva >= end { lo = mid + 1 }
-        else { return Some(kova_obs_resolve(mut view, at + 8, false)) }
+        else { return Some(at + 8) }
     }
     return None
 }
