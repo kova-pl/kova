@@ -80,6 +80,35 @@ pub fn json_parse_int(input: String, start: i64) -> Result[i64, JsonErr] {
 }
 
 @no_suspend
+fn json_legacy_string_err(code: i64) -> JsonErr {
+    if code == JSON_CURSOR_EOF || code == JSON_CURSOR_TRUNCATED {
+        return JsonErr.UnterminatedString
+    }
+    return JsonErr.UnexpectedChar
+}
+
+@no_suspend
+fn json_finish_legacy_value(view: JsonInput, end: i64, value: JsonVal) -> Result[JsonVal, JsonErr] {
+    if json_cursor_ws(view, end) < view.size {
+        return Err(JsonErr.UnexpectedChar)
+    }
+    return Ok(value)
+}
+
+@no_suspend
+fn json_parse_legacy_literal(view: JsonInput, start: i64, text: String, value: JsonVal) -> Result[JsonVal, JsonErr] {
+    let end = json_scan_literal(view, start, text)
+    if end < 0 {
+        return Err(if end == JSON_CURSOR_EOF {
+            JsonErr.UnexpectedEof
+        } else {
+            JsonErr.UnexpectedChar
+        })
+    }
+    return json_finish_legacy_value(view, end, value)
+}
+
+@no_suspend
 pub fn json_parse_string(input: String, start: i64) -> Result[String, JsonErr] {
     let n = unsafe { keel_str_byte_len(input) }
     let mut pos = json_skip_ws(input, start)
@@ -92,54 +121,38 @@ pub fn json_parse_string(input: String, start: i64) -> Result[String, JsonErr] {
     }
     let decoded = json_decode_string(JsonInput.open(input), input, pos)
     if decoded.end < 0 {
-        return Err(if decoded.end == JSON_CURSOR_EOF || decoded.end == JSON_CURSOR_TRUNCATED {
-            JsonErr.UnterminatedString
-        } else {
-            JsonErr.UnexpectedChar
-        })
+        return Err(json_legacy_string_err(decoded.end))
     }
     return Ok(decoded.value)
 }
 
 @no_suspend
 pub fn json_parse_value(input: String) -> Result[JsonVal, JsonErr] {
-    let n = unsafe { keel_str_byte_len(input) }
-    let pos = json_skip_ws(input, 0)
-    if pos >= n {
+    let view = JsonInput.open(input)
+    let pos = json_cursor_ws(view, 0)
+    if pos >= view.size {
         return Err(JsonErr.UnexpectedEof)
     }
-    let ch = unsafe { keel_str_byte_at(input, pos) }
+    let ch = view.byte(pos)
     if ch == 34 {
-        let s = json_parse_string(input, pos)?
-        return Ok(JsonVal.Str(s))
+        let decoded = json_decode_string(view, input, pos)
+        if decoded.end < 0 {
+            return Err(json_legacy_string_err(decoded.end))
+        }
+        return json_finish_legacy_value(view, decoded.end, JsonVal.Str(decoded.value))
     }
     if ch == 45 || is_digit(ch) {
         let parsed = json_parse_int_span(input, pos)?
-        if json_skip_ws(input, parsed.end) < n {
-            return Err(JsonErr.UnexpectedChar)
-        }
-        return Ok(JsonVal.Int(parsed.value))
+        return json_finish_legacy_value(view, parsed.end, JsonVal.Int(parsed.value))
     }
     if ch == 116 {
-        let tok = unsafe { keel_str_slice_cstr(input, pos, pos + 4) }
-        if unsafe { keel_str_eq_cstr(tok, "true") } == 1 {
-            return Ok(JsonVal.Bool(true))
-        }
-        return Err(JsonErr.UnexpectedChar)
+        return json_parse_legacy_literal(view, pos, "true", JsonVal.Bool(true))
     }
     if ch == 102 {
-        let tok = unsafe { keel_str_slice_cstr(input, pos, pos + 5) }
-        if unsafe { keel_str_eq_cstr(tok, "false") } == 1 {
-            return Ok(JsonVal.Bool(false))
-        }
-        return Err(JsonErr.UnexpectedChar)
+        return json_parse_legacy_literal(view, pos, "false", JsonVal.Bool(false))
     }
     if ch == 110 {
-        let tok = unsafe { keel_str_slice_cstr(input, pos, pos + 4) }
-        if unsafe { keel_str_eq_cstr(tok, "null") } == 1 {
-            return Ok(JsonVal.Null)
-        }
-        return Err(JsonErr.UnexpectedChar)
+        return json_parse_legacy_literal(view, pos, "null", JsonVal.Null)
     }
     return Err(JsonErr.UnexpectedChar)
 }

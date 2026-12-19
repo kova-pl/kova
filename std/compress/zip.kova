@@ -19,6 +19,8 @@ const ZIP_DATA_DESCRIPTOR_FLAG: i64 = 0x0008
 // bit 0 (encrypted), bit 3 (data descriptor), bit 6 (strong encryption),
 // bit 11 (UTF-8 encoding), bit 13 (masked local header).
 const ZIP_RECONCILE_FLAG_MASK: i64 = 0x2849
+const ZIP_HOST_OS_UNIX: i64 = 3
+const ZIP_HOST_OS_DARWIN: i64 = 19
 
 pub enum ZipMethod {
     Stored,
@@ -512,8 +514,10 @@ impl ZipReader {
                 metas.drop()
                 return Err(CompressErr.Unsupported)
             }
-            // Reject Unix symlinks (`S_IFMT == 0o120000 == 0xa000` in upper 16 bits when host_os == 3 Unix)
-            if (ver_made >> 8) == 3 {
+            // Reject Unix/Darwin symlinks (`S_IFMT == 0o120000 == 0xa000` in upper 16 bits
+            // when host_os == 3 Unix or host_os == 19 OS X / Darwin).
+            let host_os = ver_made >> 8
+            if host_os == ZIP_HOST_OS_UNIX || host_os == ZIP_HOST_OS_DARWIN {
                 let unix_mode = (u64_to_i64(ext_attr) >> 16) & 0xf000
                 if unix_mode == 0xa000 {
                     metas.drop()
@@ -645,8 +649,9 @@ impl ZipReader {
             let entry_meta = self.entries[self.cursor]
             self.cursor += 1
             if entry_meta.is_dir {
-                // Directory entries carry zero payload; skip to next regular file or validate empty
-                if entry_meta.uncomp_size != 0 {
+                // Directory entries must carry zero payload across final resolved sizes
+                // (including ZIP64) and empty-content CRC-32 (`0`).
+                if entry_meta.comp_size != 0 || entry_meta.uncomp_size != 0 || entry_meta.crc != 0 {
                     return Err(CompressErr.Malformed)
                 }
             } else {

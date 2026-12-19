@@ -1,0 +1,383 @@
+//! Regression tests for unified NUL-containing SSE id handling across
+//! full-body `sse_parse` and streaming `SseReader` (R24-04-C).
+
+package tests.http.r24_sse_id_test
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.http.{HttpClientConn, HttpErr, HttpResponse, HttpServer, HttpTimeouts, SseEvent, SseReader, sse_parse}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+
+const TEST_TIMEOUT: i64 = 12000000000
+
+fn test_timeouts() -> HttpTimeouts {
+    return HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
+}
+
+fn utf8_bom() -> String {
+    let mut out = Bytes.with_capacity(3)
+    defer out.drop()
+    out.push_byte(239) catch { assert(false) }
+    out.push_byte(187) catch { assert(false) }
+    out.push_byte(191) catch { assert(false) }
+    return out.to_str() catch { assert(false); return "" }
+}
+
+fn push_str(mut buf: Bytes, text: String) -> Result[void, HttpErr] {
+    buf.append_str(text) catch { return Err(HttpErr.OutOfMemory) }
+    return Ok(void)
+}
+
+fn push_u8(mut buf: Bytes, b: u8) -> Result[void, HttpErr] {
+    buf.push_byte(b) catch { return Err(HttpErr.OutOfMemory) }
+    return Ok(void)
+}
+
+fn write_nul_id_exact_budget_payload(mut buf: Bytes) -> Result[void, HttpErr] {
+    // "id: a\0b\ndata: ok\n\n" -> line 1 is 7 bytes (+1 = 8), line 2 is 8 bytes (+1 = 9), total = 17.
+    push_str(mut buf, "id: a")?
+    push_u8(mut buf, 0)?
+    push_str(mut buf, "b\ndata: ok\n\n")?
+    assert(buf.index_of_byte(0, 0) == Some(5))
+    return Ok(void)
+}
+
+fn serve_sse_case(move server: HttpServer, case_id: i64) -> Result[void, HttpErr] {
+    let conn = server.accept_conn()?
+    defer conn.close()
+    conn.set_timeouts(test_timeouts())
+    let Some(move _req) = conn.next_request()? else { return Err(HttpErr.Incomplete) }
+    let mut response = HttpResponse.sse("")
+    let mut writer = conn.begin_chunked(mut response, false)?
+
+    if case_id == 1 {
+        // Multi-chunk streaming parity: split across BOM, NUL id, CRLF, and standalone CR.
+        let mut c1 = Bytes.new()
+        defer c1.drop()
+        push_u8(mut c1, 239)?
+        push_u8(mut c1, 187)?
+        writer.write_chunk(c1.as_slice())?
+
+        let mut c2 = Bytes.new()
+        defer c2.drop()
+        push_u8(mut c2, 191)?
+        push_str(mut c2, "id: norm-1\ndata: one\n\nid: bad")?
+        writer.write_chunk(c2.as_slice())?
+
+        let mut c3 = Bytes.new()
+        defer c3.drop()
+        push_u8(mut c3, 0)?
+        push_str(mut c3, "id\r")?
+        assert(c3.index_of_byte(0, 0) == Some(0))
+        writer.write_chunk(c3.as_slice())?
+
+        let mut c4 = Bytes.new()
+        defer c4.drop()
+        push_str(mut c4, "\ndata: two\r\n\r\nid: keep\nid: drop")?
+        push_u8(mut c4, 0)?
+        push_str(mut c4, "me\ndata: three\n\nid: drop")?
+        push_u8(mut c4, 0)?
+        assert(c4.index_of_byte(0, 0) != None)
+        writer.write_chunk(c4.as_slice())?
+
+        let mut c5 = Bytes.new()
+        defer c5.drop()
+        push_str(mut c5, "me\nid: accepted\ndata: four\n\nid: old\nid:\ndata: five\n\nid: ghost")?
+        push_u8(mut c5, 0)?
+        push_str(mut c5, "only\n\nevent: note\rid: bad")?
+        push_u8(mut c5, 0)?
+        push_str(mut c5, "cr\rretry: 250\rdata: six\r\r")?
+        assert(c5.index_of_byte(0, 0) != None)
+        writer.write_chunk(c5.as_slice())?
+    } else if case_id == 2 {
+        // Leading UTF-8 BOM directly followed by a NUL-containing id line.
+        let mut buf = Bytes.new()
+        defer buf.drop()
+        push_u8(mut buf, 239)?
+        push_u8(mut buf, 187)?
+        push_u8(mut buf, 191)?
+        push_str(mut buf, "id: first")?
+        push_u8(mut buf, 0)?
+        push_str(mut buf, "bom\ndata: after-bom\n\n")?
+        assert(buf.index_of_byte(0, 0) == Some(12))
+        writer.write_chunk(buf.as_slice())?
+    } else if case_id == 3 {
+        // Exact budget payload with embedded NUL in id.
+        let mut buf = Bytes.new()
+        defer buf.drop()
+        write_nul_id_exact_budget_payload(mut buf)?
+        writer.write_chunk(buf.as_slice())?
+    } else if case_id == 4 {
+        // Invalid UTF-8 on a regular data line.
+        let mut buf = Bytes.new()
+        defer buf.drop()
+        push_str(mut buf, "data: ")?
+        push_u8(mut buf, 255)?
+        push_u8(mut buf, 254)?
+        push_str(mut buf, "\n\n")?
+        writer.write_chunk(buf.as_slice())?
+    } else if case_id == 5 {
+        // Invalid UTF-8 combined with NUL on an id line must still fail as Malformed.
+        let mut buf = Bytes.new()
+        defer buf.drop()
+        push_str(mut buf, "id: a")?
+        push_u8(mut buf, 0)?
+        push_u8(mut buf, 255)?
+        push_str(mut buf, "\ndata: ok\n\n")?
+        assert(buf.index_of_byte(0, 0) == Some(5))
+        writer.write_chunk(buf.as_slice())?
+    }
+
+    return writer.finish()
+}
+
+@test
+fn sse_parse_id_nul_rules() -> void {
+    // Ordinary id preserves existing behavior.
+    let normal = sse_parse("id: evt-42\ndata: hello\n\n")
+    assert_eq(normal.len(), 1)
+    assert_eq(normal.iter_get(0).id, "evt-42")
+    assert_eq(normal.iter_get(0).data, "hello")
+
+    // id containing NUL is ignored while other fields in the same event are kept.
+    let nul_with_data = sse_parse("event: ping\nid: bad\0id\nretry: 500\ndata: kept\n\n")
+    assert_eq(nul_with_data.len(), 1)
+    assert_eq(nul_with_data.iter_get(0).event, "ping")
+    assert_eq(nul_with_data.iter_get(0).id, "")
+    assert(nul_with_data.iter_get(0).retry_ms == Some(500))
+    assert_eq(nul_with_data.iter_get(0).data, "kept")
+
+    let nul_variants = sse_parse(
+        "id:\0\ndata: bare\n\n" +
+        "id: \0lead\ndata: lead\n\n" +
+        "id: trail\0\ndata: trail\n\n",
+    )
+    assert_eq(nul_variants.len(), 3)
+    assert_eq(nul_variants.iter_get(0).id, "")
+    assert_eq(nul_variants.iter_get(0).data, "bare")
+    assert_eq(nul_variants.iter_get(1).id, "")
+    assert_eq(nul_variants.iter_get(1).data, "lead")
+    assert_eq(nul_variants.iter_get(2).id, "")
+    assert_eq(nul_variants.iter_get(2).data, "trail")
+
+    // Valid id followed by NUL id retains the previous valid id.
+    let keep_prev = sse_parse("id: first\nid: drop\0me\ndata: body\n\n")
+    assert_eq(keep_prev.len(), 1)
+    assert_eq(keep_prev.iter_get(0).id, "first")
+    assert_eq(keep_prev.iter_get(0).data, "body")
+
+    // NUL id followed by valid id accepts the subsequent valid id.
+    let accept_next = sse_parse("id: drop\0me\nid: second\ndata: body\n\n")
+    assert_eq(accept_next.len(), 1)
+    assert_eq(accept_next.iter_get(0).id, "second")
+    assert_eq(accept_next.iter_get(0).data, "body")
+
+    // Legal empty id variants still clear the current id.
+    let clear_colon = sse_parse("id: first\nid:\ndata: cleared-colon\n\n")
+    assert_eq(clear_colon.len(), 1)
+    assert_eq(clear_colon.iter_get(0).id, "")
+    assert_eq(clear_colon.iter_get(0).data, "cleared-colon")
+
+    let clear_space = sse_parse("id: first\nid: \ndata: cleared-space\n\n")
+    assert_eq(clear_space.len(), 1)
+    assert_eq(clear_space.iter_get(0).id, "")
+    assert_eq(clear_space.iter_get(0).data, "cleared-space")
+
+    let clear_bare = sse_parse("id: first\nid\ndata: cleared-bare\n\n")
+    assert_eq(clear_bare.len(), 1)
+    assert_eq(clear_bare.iter_get(0).id, "")
+    assert_eq(clear_bare.iter_get(0).data, "cleared-bare")
+
+    // An event block containing only an ignored NUL id does not dispatch a spurious event.
+    assert_eq(sse_parse("id: only\0nul\n\n").len(), 0)
+    let after_ignored = sse_parse("id: only\0nul\n\ndata: real\n\n")
+    assert_eq(after_ignored.len(), 1)
+    assert_eq(after_ignored.iter_get(0).id, "")
+    assert_eq(after_ignored.iter_get(0).data, "real")
+
+    // Leading BOM and mixed CR/LF/CRLF line endings preserve existing semantics.
+    let bom = utf8_bom()
+    let bom_nul = sse_parse(bom + "id: first\0bom\rdata: mixed\r\n\r\n")
+    assert_eq(bom_nul.len(), 1)
+    assert_eq(bom_nul.iter_get(0).id, "")
+    assert_eq(bom_nul.iter_get(0).data, "mixed")
+
+    // Sender formatting contract remains unchanged.
+    assert_eq(SseEvent.data_only("ok").with_id("a\0b").format(), "id: ab\ndata: ok\n\n")
+}
+
+fn run_streaming_parity() -> Result[void, HttpErr] {
+    let server = HttpServer.bind_loopback()?
+    let port = server.port()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        assert_msg(serve_sse_case(move server, 1).is_ok(), "serve streaming parity")
+    }).is_ok())
+
+    let client = HttpClientConn.connect_loopback(port)?
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    let empty = Bytes.new()
+    let stream = client.request_stream(.Get, "/events", "", "", move empty)?
+    let mut reader = SseReader.create(stream.body, ByteSize.b(1024))?
+    defer reader.drop()
+
+    let full_raw = utf8_bom() +
+        "id: norm-1\ndata: one\n\n" +
+        "id: bad\0id\r\ndata: two\r\n\r\n" +
+        "id: keep\nid: drop\0me\ndata: three\n\n" +
+        "id: drop\0me\nid: accepted\ndata: four\n\n" +
+        "id: old\nid:\ndata: five\n\n" +
+        "id: ghost\0only\n\n" +
+        "event: note\rid: bad\0cr\rretry: 250\rdata: six\r\r"
+    let expected = sse_parse(full_raw)
+    assert_eq(expected.len(), 6)
+
+    let mut index = 0
+    while index < expected.len() {
+        let Some(got) = reader.next_event()? else { return Err(HttpErr.Incomplete) }
+        let want = expected.iter_get(index)
+        assert_eq(got.event, want.event)
+        assert_eq(got.id, want.id)
+        assert_eq(got.data, want.data)
+        assert(got.retry_ms == want.retry_ms)
+        index += 1
+    }
+    assert((reader.next_event()?) == None)
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)))
+    return Ok(void)
+}
+
+@test
+fn sse_reader_id_nul_parity_and_chunk_splits() -> void {
+    assert_msg(run_streaming_parity().is_ok(), "streaming SSE parity")
+}
+
+fn run_first_line_bom_nul_id() -> Result[void, HttpErr] {
+    let server = HttpServer.bind_loopback()?
+    let port = server.port()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        assert_msg(serve_sse_case(move server, 2).is_ok(), "serve BOM NUL id")
+    }).is_ok())
+
+    let client = HttpClientConn.connect_loopback(port)?
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    let empty = Bytes.new()
+    let stream = client.request_stream(.Get, "/events", "", "", move empty)?
+    let mut reader = SseReader.create(stream.body, ByteSize.b(1024))?
+    defer reader.drop()
+
+    let Some(evt) = reader.next_event()? else { return Err(HttpErr.Incomplete) }
+    assert_eq(evt.id, "")
+    assert_eq(evt.data, "after-bom")
+    assert((reader.next_event()?) == None)
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)))
+    return Ok(void)
+}
+
+@test
+fn sse_reader_first_line_bom_nul_id() -> void {
+    assert_msg(run_first_line_bom_nul_id().is_ok(), "streaming BOM NUL id")
+}
+
+fn run_raw_nul_wire_verification() -> Result[void, HttpErr] {
+    let server = HttpServer.bind_loopback()?
+    let port = server.port()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        assert_msg(serve_sse_case(move server, 3).is_ok(), "serve raw NUL check")
+    }).is_ok())
+
+    let client = HttpClientConn.connect_loopback(port)?
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    let empty = Bytes.new()
+    let mut stream = client.request_stream(.Get, "/events", "", "", move empty)?
+    let mut received = Bytes.new()
+    defer received.drop()
+    while true {
+        let count = stream.body.read_block(mut received, ByteSize.b(64))?
+        if count == 0 { break }
+    }
+    // Confirm the raw NUL byte actually crosses the HTTP stream unmodified.
+    assert_eq(received.len(), 18)
+    assert(received.at(5) == Some(0))
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)))
+    return Ok(void)
+}
+
+fn run_exact_budget_case(limit_bytes: u64, expect_ok: bool) -> Result[void, HttpErr] {
+    let server = HttpServer.bind_loopback()?
+    let port = server.port()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        assert_msg(serve_sse_case(move server, 3).is_ok(), "serve budget check")
+    }).is_ok())
+
+    let client = HttpClientConn.connect_loopback(port)?
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    let empty = Bytes.new()
+    let stream = client.request_stream(.Get, "/events", "", "", move empty)?
+    let mut reader = SseReader.create(stream.body, ByteSize.b(limit_bytes))?
+    defer reader.drop()
+
+    if expect_ok {
+        let Some(evt) = reader.next_event()? else { return Err(HttpErr.Incomplete) }
+        assert_eq(evt.id, "")
+        assert_eq(evt.data, "ok")
+        assert((reader.next_event()?) == None)
+    } else {
+        assert(match reader.next_event() {
+            Err(HttpErr.MessageTooLarge) => true,
+            _ => false,
+        })
+    }
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)))
+    return Ok(void)
+}
+
+@test
+fn sse_reader_exact_budget_and_nul_delivery() -> void {
+    assert_msg(run_raw_nul_wire_verification().is_ok(), "raw NUL delivery verification")
+    assert_msg(run_exact_budget_case(17, true).is_ok(), "exact budget succeeds")
+    assert_msg(run_exact_budget_case(16, false).is_ok(), "budget minus one rejects")
+}
+
+fn run_invalid_utf8_case(case_id: i64) -> Result[void, HttpErr] {
+    let server = HttpServer.bind_loopback()?
+    let port = server.port()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        assert_msg(serve_sse_case(move server, case_id).is_ok(), "serve invalid utf8")
+    }).is_ok())
+
+    let client = HttpClientConn.connect_loopback(port)?
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    let empty = Bytes.new()
+    let stream = client.request_stream(.Get, "/events", "", "", move empty)?
+    let mut reader = SseReader.create(stream.body, ByteSize.b(1024))?
+    defer reader.drop()
+
+    assert(match reader.next_event() {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    })
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)))
+    return Ok(void)
+}
+
+@test
+fn sse_reader_invalid_utf8_contract() -> void {
+    assert_msg(run_invalid_utf8_case(4).is_ok(), "invalid UTF-8 data rejected")
+    assert_msg(run_invalid_utf8_case(5).is_ok(), "invalid UTF-8 NUL id rejected")
+}

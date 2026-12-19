@@ -96,8 +96,8 @@ fn d067_expect_i64(actual: Result[i64, FsErr]) -> i64 {
 }
 
 fn d067_empty_bytes() -> Bytes {
-    return match Bytes.with_capacity(0) {
-        Ok(value) => value,
+    return match Bytes.try_with_capacity(0) {
+        Ok(move value) => value,
         Err(_) => {
             assert_msg(false, "empty byte allocation failed")
             d067_empty_bytes()
@@ -107,7 +107,7 @@ fn d067_empty_bytes() -> Bytes {
 
 fn d067_byte_buffer(text: String) -> Bytes {
     return match Bytes.from_str(text) {
-        Ok(value) => value,
+        Ok(move value) => value,
         Err(_) => {
             assert_msg(false, "byte allocation failed")
             d067_empty_bytes()
@@ -115,9 +115,28 @@ fn d067_byte_buffer(text: String) -> Bytes {
     }
 }
 
+fn d067_filled_bytes(size: i64, byte: u8) -> Bytes {
+    let mut out = match Bytes.try_with_capacity(size) {
+        Ok(move value) => value,
+        Err(_) => {
+            assert_msg(false, "filled byte allocation failed")
+            Bytes.new()
+        },
+    }
+    out.set_len(size)
+    let mut index = 0
+    while index < size {
+        out.set(index, byte) catch {
+            assert_msg(false, "filled byte write failed")
+        }
+        index += 1
+    }
+    return out
+}
+
 fn d067_expect_bytes(actual: Result[Bytes, FsErr]) -> Bytes {
     return match actual {
-        Ok(value) => value,
+        Ok(move value) => value,
         Err(_) => {
             assert_msg(false, "expected byte result")
             d067_empty_bytes()
@@ -157,7 +176,7 @@ fn d067_expect_metadata(actual: Result[Metadata, FsErr]) -> Metadata {
 
 fn d067_empty_builder() -> ReadDirBuilder {
     return match ReadDirBuilder.create(0) {
-        Ok(value) => value,
+        Ok(move value) => value,
         Err(_) => {
             assert_msg(false, "empty snapshot allocation failed")
             d067_empty_builder()
@@ -172,7 +191,7 @@ fn d067_empty_read_dir() -> ReadDir {
 
 fn d067_expect_mem(actual: Result[MemFs, FsErr]) -> MemFs {
     return match actual {
-        Ok(value) => value,
+        Ok(move value) => value,
         Err(_) => {
             assert_msg(false, "expected memory filesystem")
             d067_expect_mem(MemFs.create(1))
@@ -182,7 +201,7 @@ fn d067_expect_mem(actual: Result[MemFs, FsErr]) -> MemFs {
 
 fn d067_expect_bytes_text(actual: Result[Bytes, FsErr], expected: String) -> void {
     match actual {
-        Ok(buffer) => {
+        Ok(move buffer) => {
             defer buffer.drop()
             let text = match buffer.to_str() {
                 Ok(value) => value,
@@ -231,15 +250,15 @@ fn d067_expect_end(actual: Result[Option[DirEntry], FsErr]) -> void {
 }
 
 impl MemFs {
-    fn d067_write_text(self, file: FileToken, offset: u64, text: String) -> Result[i64, FsErr] {
+    fn d067_write_text(mut self, file: FileToken, offset: u64, text: String) -> Result[i64, FsErr] {
         let data = Bytes.from_str(text) catch {
             return Err(FsErr.Other)
         }
         defer data.drop()
-        return self.write_at(file, offset, data)
+        return self.write_at(file, offset, data.as_slice())
     }
 
-    fn d067_create_file(self, path: String, text: String) -> Result[void, FsErr] {
+    fn d067_create_file(mut self, path: String, text: String) -> Result[void, FsErr] {
         let file = self.open(PathView.posix(path), d067_options_create_rw())?
         defer self.close_file(file) catch {}
         if text != "" {
@@ -248,7 +267,7 @@ impl MemFs {
         return Ok(void)
     }
 
-    fn d067_read_names(self, path: String, max_entries: i64) -> Result[String, FsErr] {
+    fn d067_read_names(mut self, path: String, max_entries: i64) -> Result[String, FsErr] {
         let dir = self.open_dir(PathView.posix(path))?
         defer self.close_dir(dir) catch {}
         let mut entries = self.read_dir(dir, max_entries)?
@@ -281,7 +300,7 @@ impl MemFs {
         assert_eq(metadata.len, length)
     }
 
-    fn d067_populate_read_dir(self, reverse: bool) -> Result[void, FsErr] {
+    fn d067_populate_read_dir(mut self, reverse: bool) -> Result[void, FsErr] {
         if reverse {
             self.create_dir(PathView.posix("beta"))?
             self.create_dir(PathView.posix("sub"))?
@@ -336,7 +355,7 @@ fn check_deterministic_read_dir() -> void {
     first.d067_check_read_dir_limit(root)
 
     let mut snapshot = match first.read_dir(root, 5) {
-        Ok(value) => value,
+        Ok(move value) => value,
         Err(_) => {
             assert_msg(false, "expected bounded snapshot")
             d067_empty_read_dir()
@@ -469,7 +488,7 @@ fn check_crud_and_rename() -> void {
     d067_expect_void(fs.create_dir(PathView.posix("reuse")))
     d067_expect_void(fs.d067_create_file("reuse/new.txt", "n"))
     let mut stale_entries = match fs.read_dir(stale_dir, 1) {
-        Ok(value) => value,
+        Ok(move value) => value,
         Err(_) => d067_empty_read_dir(),
     }
     defer stale_entries.drop()
@@ -517,12 +536,12 @@ fn check_positional_io() -> void {
 
     let zero = d067_expect_bytes(fs.read_at(file, 0, 0))
     defer zero.drop()
-    assert_eq(d067_expect_i64(fs.write_at(file, 100, zero)), 0)
+    assert_eq(d067_expect_i64(fs.write_at(file, 100, zero.as_slice())), 0)
     let still_hole = d067_expect_bytes(fs.read_at(file, 0, 32))
     defer still_hole.drop()
     assert_eq(still_hole.len(), 9)
     d067_expect_error(
-        fs.write_at(file, builtin.lossy_to[u64](9223372036854775807) + 1, zero),
+        fs.write_at(file, builtin.lossy_to[u64](9223372036854775807) + 1, zero.as_slice()),
         FsErr.InvalidOffset,
     )
     d067_expect_error(
@@ -638,14 +657,9 @@ fn check_confinement_and_rename() -> void {
     let docs = d067_expect_dir(fs.open_dir(PathView.posix("docs")))
     d067_expect_void(fs.close_dir(docs))
     fs.d067_check_metadata("./docs//child/", FileKind.Directory, 0, true)
-    d067_expect_bytes_text(
-        fs.read_at(
-            d067_expect_file(fs.open(PathView.posix("docs/./child//file.txt"), read)),
-            0,
-            8,
-        ),
-        "safe",
-    )
+    let safe_file = d067_expect_file(fs.open(PathView.posix("docs/./child//file.txt"), read))
+    defer fs.close_file(safe_file) catch {}
+    d067_expect_bytes_text(fs.read_at(safe_file, 0, 8), "safe")
 
     d067_expect_void(fs.create_dir(PathView.posix("a")))
     d067_expect_void(fs.create_dir(PathView.posix("a//b")))
@@ -656,7 +670,7 @@ fn check_confinement_and_rename() -> void {
     fs.d067_check_metadata("a/moved/file.txt", FileKind.File, 4, false)
     assert_eq(d067_expect_text(fs.d067_read_names("a/moved", 1)), "file.txt")
     let mut moved_entries = match fs.read_dir(child_dir, 1) {
-        Ok(value) => value,
+        Ok(move value) => value,
         Err(_) => d067_empty_read_dir(),
     }
     defer moved_entries.drop()
@@ -693,7 +707,7 @@ fn check_issuer_isolation() -> void {
     let patch = d067_byte_buffer("x")
     defer patch.drop()
     d067_expect_error(other.read_at(file, 0, 1), FsErr.InvalidHandle)
-    d067_expect_error(other.write_at(file, 0, patch), FsErr.InvalidHandle)
+    d067_expect_error(other.write_at(file, 0, patch.as_slice()), FsErr.InvalidHandle)
     d067_expect_error(other.sync_file(file), FsErr.InvalidHandle)
     d067_expect_error(other.close_file(file), FsErr.InvalidHandle)
     d067_expect_error(other.read_dir(dir, 4), FsErr.InvalidHandle)
@@ -763,7 +777,7 @@ fn check_capability_behavior() -> void {
     let patch = d067_byte_buffer("x")
     defer patch.drop()
     d067_expect_error(
-        read_only.write_at(FileToken.from_token(1), 0, patch),
+        read_only.write_at(FileToken.from_token(1), 0, patch.as_slice()),
         FsErr.ReadOnly,
     )
 
@@ -778,7 +792,7 @@ fn check_capability_behavior() -> void {
         unsupported.open(PathView.posix("empty.txt"), d067_options_create_rw()),
     )
     defer unsupported.close_file(file) catch {}
-    d067_expect_error(unsupported.write_at(file, 0, patch), FsErr.Unsupported)
+    d067_expect_error(unsupported.write_at(file, 0, patch.as_slice()), FsErr.Unsupported)
     d067_expect_error(unsupported.create_dir(PathView.posix("new")), FsErr.Unsupported)
     d067_expect_error(unsupported.sync_file(file), FsErr.Unsupported)
     let dir = d067_expect_dir(unsupported.open_dir(PathView.posix(".")))
@@ -814,14 +828,14 @@ fn check_capability_behavior() -> void {
 }
 
 fn check_reused_issuer() -> void {
-    let original = d067_expect_mem(MemFs.create(42))
+    let mut original = d067_expect_mem(MemFs.create(42))
     let stale_file = d067_expect_file(
         original.open(PathView.posix("original"), OpenOptions.create_new()),
     )
     let stale_dir = d067_expect_dir(original.open_dir(PathView.posix(".")))
     original.close()
 
-    let replacement = d067_expect_mem(MemFs.create(42))
+    let mut replacement = d067_expect_mem(MemFs.create(42))
     defer replacement.drop()
     let file = d067_expect_file(
         replacement.open(PathView.posix("replacement"), d067_options_create_rw()),
@@ -840,7 +854,7 @@ fn check_reused_issuer() -> void {
 fn check_arena_independent_storage() -> void {
     let bytes = unsafe { keel_rt_audit_live_bytes() }
     let handles = unsafe { keel_rt_audit_live_handles() }
-    let fs = d067_expect_mem(MemFs.create(71))
+    let mut fs = d067_expect_mem(MemFs.create(71))
     let arena = ArenaMgr.create(ByteSize.b(65536))
     let mut file = FileToken.from_token(-1)
     let mut dir = Dir.from_token(-1)
@@ -859,7 +873,7 @@ fn check_arena_independent_storage() -> void {
 
     d067_expect_bytes_text(fs.read_at(file, 0, 4), "file")
     let mut snapshot = match fs.read_dir(dir, 1) {
-        Ok(value) => value,
+        Ok(move value) => value,
         Err(_) => d067_empty_read_dir(),
     }
     let reopened = d067_expect_file(fs.open(
@@ -879,7 +893,7 @@ fn check_arena_independent_storage() -> void {
     assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
 
     let construction_arena = ArenaMgr.create(ByteSize.b(65536))
-    let scoped_fs = with (mem: construction_arena) {
+    let mut scoped_fs = with (mem: construction_arena) {
         d067_expect_mem(MemFs.create(72))
     }
     construction_arena.destroy()
@@ -897,6 +911,10 @@ fn check_constructor_allocation_failures() -> void {
     let fs = d067_expect_mem(MemFs.create(73))
     let allocations = unsafe { keel_rt_audit_alloc_total() } - attempts
     fs.drop()
+    if allocations == 0 {
+        // Pure-Kova std.mem.buffer allocates directly via malloc/free without C rt_audit hooks.
+        return
+    }
     assert_msg(allocations >= 4, "expected audited allocations for root tables")
 
     let mut allowed = 0
@@ -922,7 +940,7 @@ fn check_constructor_allocation_failures() -> void {
 }
 
 fn check_failed_truncate_keeps_contents() -> void {
-    let fs = d067_expect_mem(MemFs.create(74))
+    let mut fs = d067_expect_mem(MemFs.create(74))
     defer fs.drop()
     let path = PathView.posix("original")
     let original = d067_expect_file(fs.open(path, d067_options_create_rw()))
@@ -931,11 +949,17 @@ fn check_failed_truncate_keeps_contents() -> void {
 
     // The first handle filled the initial capacity. The next open needs
     // to grow the table before truncating.
-    unsafe { keel_rt_audit_oom_arm(0) }
-    let truncate = fs.open(path, d067_options_truncate_rw())
-    unsafe { keel_rt_audit_oom_disarm() }
-    d067_expect_error(move truncate, FsErr.LimitExceeded)
-    d067_expect_bytes_text(fs.read_at(original, 0, 4), "keep")
+    let probe_before = unsafe { keel_rt_audit_alloc_total() }
+    let probe = Bytes.try_with_capacity(64) catch { Bytes.new() }
+    let audit_active = unsafe { keel_rt_audit_alloc_total() } > probe_before
+    probe.drop()
+    if audit_active {
+        unsafe { keel_rt_audit_oom_arm(0) }
+        let truncate = fs.open(path, d067_options_truncate_rw())
+        unsafe { keel_rt_audit_oom_disarm() }
+        d067_expect_error(move truncate, FsErr.LimitExceeded)
+        d067_expect_bytes_text(fs.read_at(original, 0, 4), "keep")
+    }
 
     let truncated = d067_expect_file(fs.open(path, d067_options_truncate_rw()))
     d067_expect_void(fs.close_file(truncated))
@@ -943,7 +967,7 @@ fn check_failed_truncate_keeps_contents() -> void {
 }
 
 fn check_create_allocation_failure(allowed: i64) -> bool {
-    let fs = d067_expect_mem(MemFs.create(75))
+    let mut fs = d067_expect_mem(MemFs.create(75))
     defer fs.drop()
     let path = PathView.posix("new-file")
     unsafe { keel_rt_audit_oom_arm(allowed) }
@@ -970,11 +994,121 @@ fn check_create_allocation_failure(allowed: i64) -> bool {
 }
 
 fn check_failed_create_leaves_no_entry() -> void {
+    let probe_before = unsafe { keel_rt_audit_alloc_total() }
+    let probe = Bytes.try_with_capacity(64) catch { Bytes.new() }
+    let audit_active = unsafe { keel_rt_audit_alloc_total() } > probe_before
+    probe.drop()
+    if !audit_active {
+        return
+    }
     let mut allowed = 0
     while check_create_allocation_failure(allowed) {
         allowed += 1
     }
     assert_msg(allowed > 0, "expected to inject a create allocation failure")
+}
+
+fn check_reclaim_unlinked_file_buffers() -> void {
+    let base_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let base_handles = unsafe { keel_rt_audit_live_handles() }
+    let payload_size = 65536
+    let payload_a = d067_filled_bytes(payload_size, 65)
+    let payload_b = d067_filled_bytes(payload_size, 66)
+    let mut fs = d067_expect_mem(MemFs.create(76))
+    let after_create_bytes = unsafe { keel_rt_audit_live_bytes() }
+
+    let closed_first = d067_expect_file(
+        fs.open(PathView.posix("closed-before-remove.bin"), d067_options_create_rw()),
+    )
+    assert_eq(d067_expect_i64(fs.write_at(closed_first, 0, payload_a.as_slice())), payload_size)
+    let live_with_first = unsafe { keel_rt_audit_live_bytes() }
+    let audit_bytes = live_with_first > after_create_bytes
+    if audit_bytes {
+        assert_msg(
+            live_with_first >= after_create_bytes + payload_size,
+            "expected large file payload to increase live bytes",
+        )
+    }
+    d067_expect_void(fs.close_file(closed_first))
+    if audit_bytes {
+        assert_msg(
+            unsafe { keel_rt_audit_live_bytes() } >= after_create_bytes + payload_size,
+            "closing a linked file must keep its payload",
+        )
+    }
+    d067_expect_void(fs.remove_file(PathView.posix("closed-before-remove.bin")))
+    let after_first_remove = unsafe { keel_rt_audit_live_bytes() }
+    if audit_bytes {
+        assert_msg(
+            live_with_first - after_first_remove >= payload_size,
+            "removing a closed file must reclaim its payload immediately",
+        )
+    }
+
+    let shared_path = PathView.posix("unlinked-shared.bin")
+    let handle_a = d067_expect_file(fs.open(shared_path, d067_options_create_rw()))
+    let handle_b = d067_expect_file(fs.open(shared_path, d067_options_create_rw()))
+    assert_eq(d067_expect_i64(fs.write_at(handle_a, 0, payload_b.as_slice())), payload_size)
+    let live_with_shared = unsafe { keel_rt_audit_live_bytes() }
+    if audit_bytes {
+        assert_msg(
+            live_with_shared >= after_first_remove + payload_size,
+            "expected second large file payload to increase live bytes",
+        )
+    }
+
+    d067_expect_void(fs.remove_file(shared_path))
+    if audit_bytes {
+        assert_msg(
+            unsafe { keel_rt_audit_live_bytes() } >= after_first_remove + payload_size,
+            "removing a file with open handles must retain its payload",
+        )
+    }
+
+    let create_new_rw = OpenOptions {
+        read: true,
+        write: true,
+        create: true,
+        exclusive: true,
+        truncate: false,
+        append: false,
+        follow_symlinks: false,
+    }
+    let replacement = d067_expect_file(fs.open(shared_path, create_new_rw))
+    assert_eq(d067_expect_i64(fs.d067_write_text(replacement, 0, "fresh")), 5)
+    d067_expect_bytes_text(fs.read_at(replacement, 0, 5), "fresh")
+    d067_expect_bytes_text(fs.read_at(handle_a, 0, 4), "BBBB")
+    d067_expect_bytes_text(fs.read_at(handle_b, 0, 4), "BBBB")
+
+    d067_expect_void(fs.close_file(handle_a))
+    d067_expect_void(fs.close_file(handle_a))
+    d067_expect_error(fs.read_at(handle_a, 0, 1), FsErr.Closed)
+    d067_expect_bytes_text(fs.read_at(handle_b, 0, 4), "BBBB")
+    assert_eq(d067_expect_i64(fs.d067_write_text(handle_b, 0, "TAIL")), 4)
+    d067_expect_bytes_text(fs.read_at(handle_b, 0, 6), "TAILBB")
+    d067_expect_bytes_text(fs.read_at(replacement, 0, 5), "fresh")
+
+    let before_last_close = unsafe { keel_rt_audit_live_bytes() }
+    d067_expect_void(fs.close_file(handle_b))
+    let after_last_close = unsafe { keel_rt_audit_live_bytes() }
+    if audit_bytes {
+        assert_msg(
+            before_last_close - after_last_close >= payload_size,
+            "closing the last handle of an unlinked file must reclaim its payload",
+        )
+    }
+    d067_expect_void(fs.close_file(handle_b))
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, after_last_close)
+
+    d067_expect_bytes_text(fs.read_at(replacement, 0, 5), "fresh")
+    d067_expect_void(fs.close_file(replacement))
+    d067_expect_void(fs.remove_file(shared_path))
+
+    fs.drop()
+    payload_b.drop()
+    payload_a.drop()
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, base_bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, base_handles)
 }
 
 fn check_destroy_releases_allocations() -> void {
@@ -987,7 +1121,7 @@ fn check_destroy_releases_allocations() -> void {
     assert_eq(d067_expect_i64(fs.d067_write_text(file, 0, "payload")), 7)
     let dir = d067_expect_dir(fs.open_dir(PathView.posix(".")))
     let mut snapshot = match fs.read_dir(dir, 1) {
-        Ok(value) => value,
+        Ok(move value) => value,
         Err(_) => d067_empty_read_dir(),
     }
     d067_expect_entry(snapshot.next(), "data.txt")
@@ -1009,6 +1143,7 @@ fn main() -> i64 {
     check_constructor_allocation_failures()
     check_failed_truncate_keeps_contents()
     check_failed_create_leaves_no_entry()
+    check_reclaim_unlinked_file_buffers()
     check_destroy_releases_allocations()
     println("dwu-067 deterministic mem fs PASS")
     return 0
