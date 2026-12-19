@@ -11,6 +11,14 @@ import swap_box
 
 extern "C" fn keel_mem_has_scoped_arena() -> bool
 
+// LockSlot frees its storage, but the native backend needs an explicit
+// collection drop to release the backing buffers before freeing the slot.
+fn destroy_vector[T](slot: LockSlot[Vec[T]]) -> void {
+    let items = slot.replace(Vec[T].new())
+    items.drop()
+    slot.destroy()
+}
+
 struct MapRecord[K, V] {
     key: K,
     value: V,
@@ -112,7 +120,7 @@ impl[K: HashKey, V] MapShard[K, V] {
             record: None, index: -1, bucket_revision: bucket.revision,
         }
         defer {
-            if let Some(collisions) = bucket.collisions { collisions.destroy() }
+            if let Some(collisions) = bucket.collisions { destroy_vector[MapRecord[K, V]](collisions) }
         }
         if bucket.first.key.equal(key) {
             observation.record = Some(bucket.first)
@@ -223,7 +231,7 @@ impl[K: HashKey, V] MapShard[K, V] {
             collisions.write[void](|mut items| { let _ = items.swap_remove(index - 1) })
         }
         if collisions.read[bool](|items| { return items.is_empty() }) {
-            collisions.destroy()
+            destroy_vector[MapRecord[K, V]](collisions)
             bucket.collisions = None
         }
         bucket.revision = stamp
@@ -271,11 +279,13 @@ impl[K: HashKey, V] MapShard[K, V] {
             let mut i = 0
             while i < table.len() {
                 if let Some(collisions) = table.iter_get(i).value.collisions {
-                    collisions.destroy()
+                    destroy_vector[MapRecord[K, V]](collisions)
                 }
                 i += 1
             }
         })
+        let table = self.buckets.replace(HashMap[i64, MapBucket[K, V]].new())
+        table.drop()
         self.buckets.destroy()
         self.sequence.destroy()
         self.gate.destroy()
@@ -432,6 +442,6 @@ impl[K: HashKey, V] ConcurrentMap[K, V] {
             self.shard_at(i).destroy()
             i += 1
         }
-        self.shards.destroy()
+        destroy_vector[MapShard[K, V]](self.shards)
     }
 }
