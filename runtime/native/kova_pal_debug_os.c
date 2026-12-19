@@ -680,6 +680,60 @@ static char** kova_rt_build_posix_env(const char* const overrides[], bool* ok) {
     }
     return edited;
 }
+typedef struct {
+    pid_t pid;
+    bool started;
+    bool exited;
+    bool reaped;
+} kova_rt_posix_child_t;
+
+static bool kova_rt_posix_child_owned(const kova_rt_posix_child_t* child) {
+    return child && child->started && !child->reaped && child->pid > 0;
+}
+
+static void kova_rt_posix_child_kill_if_owned(const kova_rt_posix_child_t* child) {
+    if (!kova_rt_posix_child_owned(child)) return;
+    while (kill(child->pid, SIGKILL) < 0 && errno == EINTR) {}
+}
+#else
+typedef struct {
+    HANDLE pipe;
+    const uint8_t* data;
+    size_t len;
+    volatile LONG stop;
+} kova_rt_win_stdin_ctx_t;
+
+static DWORD WINAPI kova_rt_win_stdin_writer_proc(LPVOID param) {
+    kova_rt_win_stdin_ctx_t* ctx = (kova_rt_win_stdin_ctx_t*)param;
+    size_t written_total = 0;
+    while (written_total < ctx->len && InterlockedCompareExchange(&ctx->stop, 0, 0) == 0) {
+        size_t rem = ctx->len - written_total;
+        DWORD chunk = rem > 4096 ? 4096 : (DWORD)rem;
+        DWORD wrote = 0;
+        if (!WriteFile(ctx->pipe, ctx->data + written_total, chunk, &wrote, NULL) || wrote == 0) {
+            break;
+        }
+        written_total += (size_t)wrote;
+    }
+    if (ctx->pipe != NULL) {
+        CloseHandle(ctx->pipe);
+        ctx->pipe = NULL;
+    }
+    return 0;
+}
+
+static void kova_rt_win_stdin_stop_and_join(HANDLE* writer_thread, kova_rt_win_stdin_ctx_t* ctx) {
+    if (!writer_thread || !*writer_thread) return;
+    InterlockedExchange(&ctx->stop, 1);
+    while (WaitForSingleObject(*writer_thread, 0) != WAIT_OBJECT_0) {
+        CancelSynchronousIo(*writer_thread);
+        if (WaitForSingleObject(*writer_thread, 10) == WAIT_OBJECT_0) {
+            break;
+        }
+    }
+    CloseHandle(*writer_thread);
+    *writer_thread = NULL;
+}
 #endif
 
 int32_t kova_rt_process_run_ext(
@@ -693,6 +747,7 @@ int32_t kova_rt_process_run_ext(
     if (!out_handle) return -2;
     *out_handle = 0;
     if (argc == 0 || max_bytes < 0 || timeout_ns < 0) return -2;
+    if (stdin_len > 0 && !stdin_data) return -2;
 
     const char** argv = NULL;
     const char** env_ops = NULL;
@@ -742,8 +797,9 @@ int32_t kova_rt_process_run_ext(
     SIZE_T attr_size = 0;
     bool attr_ready = false;
     bool started = false;
-    HANDLE stdin_thread = NULL;
-    win_stdin_writer_t stdin_writer_state = { NULL, stdin_data, stdin_len };
+    bool exited = false;
+    HANDLE writer_thread = NULL;
+    kova_rt_win_stdin_ctx_t stdin_ctx = { NULL, NULL, 0, 0 };
     wchar_t* line = malloc(32767 * sizeof(*line));
     wchar_t* program = process_widen(argv[0]);
     wchar_t* environment = env_ops ? child_environment(env_ops) : NULL;
@@ -816,6 +872,8 @@ int32_t kova_rt_process_run_ext(
                              EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
                              environment, cwd, &startup.StartupInfo, &info) != 0;
     if (!started) goto win_done;
+    uint64_t start_ms = GetTickCount64();
+    uint64_t timeout_ms = timeout_ns > 0 ? (uint64_t)((timeout_ns + 999999) / 1000000) : 0;
     CloseHandle(info.hThread);
     for (int i = 0; i < 3; ++i) {
         if (own_child_io[i] && child_io[i] != INVALID_HANDLE_VALUE) {
@@ -824,19 +882,30 @@ int32_t kova_rt_process_run_ext(
         }
     }
     if (stdin_writer) {
-        stdin_writer_state.writer = stdin_writer;
-        stdin_thread = CreateThread(NULL, 0, win_write_stdin, &stdin_writer_state, 0, NULL);
-        if (!stdin_thread) goto win_abort;
-        stdin_writer = NULL;
+        if (stdin_len == 0) {
+            CloseHandle(stdin_writer);
+            stdin_writer = NULL;
+        } else {
+            stdin_ctx.pipe = stdin_writer;
+            stdin_ctx.data = stdin_data;
+            stdin_ctx.len = stdin_len;
+            stdin_ctx.stop = 0;
+            writer_thread = CreateThread(NULL, 0, kova_rt_win_stdin_writer_proc, &stdin_ctx, 0, NULL);
+            if (!writer_thread) goto win_abort;
+            stdin_writer = NULL;
+        }
     }
-    uint64_t start_ms = GetTickCount64();
-    uint64_t timeout_ms = timeout_ns > 0 ? (uint64_t)((timeout_ns + 999999) / 1000000) : 0;
     uint8_t buf[8192];
-    bool exited = false;
     for (;;) {
         if (timeout_ms > 0 && !res->timed_out && (GetTickCount64() - start_ms) >= timeout_ms) {
             res->timed_out = 1;
-            TerminateProcess(info.hProcess, 1);
+            if (writer_thread) {
+                InterlockedExchange(&stdin_ctx.stop, 1);
+                CancelSynchronousIo(writer_thread);
+            }
+            if (!exited) {
+                TerminateProcess(info.hProcess, 1);
+            }
         }
         if (!exited) {
             DWORD wait_rc = WaitForSingleObject(info.hProcess, 0);
@@ -845,6 +914,10 @@ int32_t kova_rt_process_run_ext(
                 if (GetExitCodeProcess(info.hProcess, &code)) res->exit_code = (int64_t)code;
                 exited = true;
             }
+        }
+        if (exited && writer_thread && WaitForSingleObject(writer_thread, 0) == WAIT_OBJECT_0) {
+            CloseHandle(writer_thread);
+            writer_thread = NULL;
         }
         bool progress = false;
         int open_readers = 0;
@@ -872,12 +945,9 @@ win_abort:
     if (!exited) {
         TerminateProcess(info.hProcess, 1);
         WaitForSingleObject(info.hProcess, INFINITE);
+        exited = true;
     }
-    if (stdin_thread) {
-        WaitForSingleObject(stdin_thread, INFINITE);
-        CloseHandle(stdin_thread);
-        stdin_thread = NULL;
-    }
+    kova_rt_win_stdin_stop_and_join(&writer_thread, &stdin_ctx);
     CloseHandle(info.hProcess);
 win_done:
     if (attr_ready) DeleteProcThreadAttributeList(startup.lpAttributeList);
@@ -904,8 +974,7 @@ win_done:
     bool attrs_ready = false;
     char** edited_env = NULL;
     bool env_ok = true;
-    pid_t child = -1;
-    bool started = false;
+    kova_rt_posix_child_t child_state = { -1, false, false, false };
 
     if (stdin_pipe && !kova_rt_make_stdin_pipe(in_pipe)) goto posix_done;
     if (!stdout_inherit && !make_pipe(out_pipes[0], false)) goto posix_done;
@@ -971,10 +1040,10 @@ win_done:
     if (!env_ok) goto posix_done;
     if (env_ops && env_ops[0]) edited_env = env;
 
-    if (posix_spawnp(&child, argv[0], &actions, &attrs, (char* const*)argv, env) != 0) {
+    if (posix_spawnp(&child_state.pid, argv[0], &actions, &attrs, (char* const*)argv, env) != 0) {
         goto posix_done;
     }
-    started = true;
+    child_state.started = true;
 
     /* Close child pipe ends in parent immediately. */
     if (in_pipe[0] >= 0) { close(in_pipe[0]); in_pipe[0] = -1; }
@@ -994,34 +1063,42 @@ win_done:
     }
 
     size_t stdin_written = 0;
-    bool exited = false;
     uint8_t buf[8192];
 
     for (;;) {
         uint64_t now = deadline ? kova_rt_proc_now_ns() : 0;
         if (deadline && now >= deadline && !res->timed_out) {
             res->timed_out = 1;
-            while (kill(child, SIGKILL) < 0 && errno == EINTR) {}
+            kova_rt_posix_child_kill_if_owned(&child_state);
         }
 
-        if (!exited) {
+        if (kova_rt_posix_child_owned(&child_state)) {
             int wstatus = 0;
-            pid_t wrc = waitpid(child, &wstatus, WNOHANG);
-            if (wrc == child && (WIFEXITED(wstatus) || WIFSIGNALED(wstatus))) {
-                exited = true;
+            pid_t wrc = waitpid(child_state.pid, &wstatus, WNOHANG);
+            if (wrc == child_state.pid && (WIFEXITED(wstatus) || WIFSIGNALED(wstatus))) {
+                child_state.exited = true;
+                child_state.reaped = true;
                 res->signal_num = WIFSIGNALED(wstatus) ? WTERMSIG(wstatus) : 0;
                 res->exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
             } else if (wrc < 0 && errno != EINTR) {
-                if (errno == ECHILD) exited = true;
+                if (errno == ECHILD) {
+                    child_state.exited = true;
+                    child_state.reaped = true;
+                }
                 goto posix_done;
             }
         }
 
-        if (exited && out_pipes[0][0] < 0 && out_pipes[1][0] < 0) {
+        if (in_pipe[1] >= 0 && (child_state.exited || res->timed_out)) {
+            close(in_pipe[1]);
+            in_pipe[1] = -1;
+        }
+
+        if (child_state.exited && out_pipes[0][0] < 0 && out_pipes[1][0] < 0) {
             status_code = 0;
             break;
         }
-        if (res->timed_out && exited) {
+        if (res->timed_out && child_state.exited) {
             status_code = 0;
             break;
         }
@@ -1029,7 +1106,7 @@ win_done:
         struct pollfd pfds[3];
         int pmap[3]; /* 0 = stdout, 1 = stderr, 2 = stdin */
         nfds_t nfds = 0;
-        if (in_pipe[1] >= 0 && !exited && !res->timed_out) {
+        if (in_pipe[1] >= 0 && !child_state.exited && !res->timed_out) {
             pfds[nfds].fd = in_pipe[1];
             pfds[nfds].events = POLLOUT;
             pfds[nfds].revents = 0;
@@ -1111,10 +1188,15 @@ posix_done:
         if (out_pipes[i][0] >= 0) close(out_pipes[i][0]);
         if (out_pipes[i][1] >= 0) close(out_pipes[i][1]);
     }
-    if (started && status_code != 0) {
-        while (kill(child, SIGKILL) < 0 && errno == EINTR) {}
+    if (status_code != 0 && kova_rt_posix_child_owned(&child_state)) {
+        kova_rt_posix_child_kill_if_owned(&child_state);
         int wstatus = 0;
-        while (waitpid(child, &wstatus, 0) < 0 && errno == EINTR) {}
+        pid_t wrc = -1;
+        do {
+            wrc = waitpid(child_state.pid, &wstatus, 0);
+        } while (wrc < 0 && errno == EINTR);
+        child_state.exited = true;
+        child_state.reaped = true;
     }
 #endif
 
