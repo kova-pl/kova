@@ -2,7 +2,7 @@
 //! Exercises typed `@annotation(targets: [.field]) pub struct arg`, `meta.builder[T]()`,
 //! short/long/env/default/help/positional/bool/Option/int widths & errors.
 
-import std.cli.{arg, Args, CliArgs, CliErr, parse_args, parse_args_with_env, help_for}
+import std.cli.{arg, Args, CliArgs, CliErr, CommandErrKind, parse_args, parse_args_with_env, help_for}
 import std.text.{contains}
 
 @derive(Args)
@@ -21,6 +21,32 @@ struct ServerCli {
     pub max_conn: Option[u32],
     @arg(positional: true, help: "Target workspace directory")
     pub target: String,
+}
+
+@derive(Args)
+struct LimitsCli {
+    @arg(long: "limit", default: "0", help: "Unsigned 64-bit limit")
+    pub limit: u64,
+    @arg(long: "count", default: "0", help: "Pointer-sized count")
+    pub count: usize,
+    @arg(long: "opt-limit", help: "Optional unsigned 64-bit limit")
+    pub opt_limit: Option[u64],
+    @arg(long: "opt-count", help: "Optional pointer-sized count")
+    pub opt_count: Option[usize],
+    @arg(long: "offset", default: "0", help: "Signed 64-bit offset")
+    pub offset: i64,
+}
+
+fn expect_out_of_range(res: Result[LimitsCli, CliErr], expected_arg: String) {
+    match res {
+        Ok(_) => { assert(false) },
+        Err(CliErr.Parse(err)) => {
+            assert(err.kind == CommandErrKind.OutOfRange)
+            assert_eq(err.arg, expected_arg)
+            assert_eq(err.exit_code(), 2)
+        },
+        Err(CliErr.Help(_)) => { assert(false) },
+    }
 }
 
 @no_suspend
@@ -125,6 +151,49 @@ fn run_checks() {
             assert_eq(err.exit_code(), 2)
         },
     }
+
+    // 8. Negative unsigned values must be rejected with CommandErrKind.OutOfRange
+    //    (never wrapped), covering both `--opt=-1` and `--opt -1` forms as well as Option[T].
+    let argv_u64_eq: [1]String = ["--limit=-1"]
+    expect_out_of_range(LimitsCli.parse_from_with_env(argv_u64_eq[0..1], empty_env), "limit")
+
+    let argv_u64_sp: [2]String = ["--limit", "-1"]
+    expect_out_of_range(LimitsCli.parse_from_with_env(argv_u64_sp[0..2], empty_env), "limit")
+
+    let argv_usize_eq: [1]String = ["--count=-1"]
+    expect_out_of_range(LimitsCli.parse_from_with_env(argv_usize_eq[0..1], empty_env), "count")
+
+    let argv_usize_sp: [2]String = ["--count", "-1"]
+    expect_out_of_range(LimitsCli.parse_from_with_env(argv_usize_sp[0..2], empty_env), "count")
+
+    let argv_opt_u64_eq: [1]String = ["--opt-limit=-1"]
+    expect_out_of_range(LimitsCli.parse_from_with_env(argv_opt_u64_eq[0..1], empty_env), "opt_limit")
+
+    let argv_opt_u64_sp: [2]String = ["--opt-limit", "-1"]
+    expect_out_of_range(LimitsCli.parse_from_with_env(argv_opt_u64_sp[0..2], empty_env), "opt_limit")
+
+    let argv_opt_usize_eq: [1]String = ["--opt-count=-1"]
+    expect_out_of_range(LimitsCli.parse_from_with_env(argv_opt_usize_eq[0..1], empty_env), "opt_count")
+
+    let argv_opt_usize_sp: [2]String = ["--opt-count", "-1"]
+    expect_out_of_range(LimitsCli.parse_from_with_env(argv_opt_usize_sp[0..2], empty_env), "opt_count")
+
+    // 9. Boundary non-negative unsigned values, negative i64, and omitted Option[u64] -> None
+    let argv_zero: [4]String = ["--limit", "0", "--offset", "-1"]
+    let lim_zero = LimitsCli.parse_from_with_env(argv_zero[0..4], empty_env) catch { assert(false); return }
+    assert_eq(lim_zero.limit, 0)
+    assert_eq(lim_zero.count, 0)
+    assert(lim_zero.opt_limit == None)
+    assert(lim_zero.opt_count == None)
+    assert_eq(lim_zero.offset, -1)
+
+    let argv_max: [6]String = ["--limit=9223372036854775807", "--count", "42", "--opt-limit", "1024", "--opt-count=64"]
+    let lim_max = LimitsCli.parse_from_with_env(argv_max[0..6], empty_env) catch { assert(false); return }
+    assert_eq(lim_max.limit, 9223372036854775807)
+    assert_eq(lim_max.count, 42)
+    assert(lim_max.opt_limit == Some(1024))
+    assert(lim_max.opt_count == Some(64))
+    assert_eq(lim_max.offset, 0)
 }
 
 @test("M26-A @derive(Args) & parse_args[T] declarative CLI parsing on std.cli")
