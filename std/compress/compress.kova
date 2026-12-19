@@ -17,6 +17,7 @@ import lz4
 import brotli
 import tar
 import zip
+import std.bytes.{BytesErr}
 import std.bytes.bytesize.{ByteSize}
 
 import std.encoding
@@ -216,25 +217,14 @@ pub fn lz_compress(data: String) -> String {
     return output.finish()
 }
 
-fn lz_expand(history: String, distance: i64, count: i64) -> String {
-    let size = byte_len(history)
-    let mut pattern = byte_slice(history, size - distance, size - distance + compress_min(distance, count))
-    while byte_len(pattern) < count {
-        let needed = count - byte_len(pattern)
-        pattern = pattern + byte_slice(pattern, 0, compress_min(byte_len(pattern), needed))
-    }
-    return pattern
-}
-
 pub fn lz_decompress_bounded(blob: String, max_bytes: ByteSize) -> Result[String, CompressErr] {
     let Some(limit) = builtin.try_to[i64](max_bytes.as_bytes()) else { return Err(CompressErr.QuotaExceeded) }
     if !starts_with(blob, "LZ1") { return Err(CompressErr.Malformed) }
     let input = ByteString.from_str(blob)
-    let mut output = Buf.new()
+    let raw = blob.as_bytes()
+    let mut output = buf_new_cap(if limit < 256 { limit } else { 256 })?
     defer output.drop()
     let mut offset = 3
-    let mut expanded = 0
-    let mut history = ""
     while offset < input.len() {
         if input.len() - offset < 2 { return Err(CompressErr.Malformed) }
         let tag = wire_octet(input, offset)
@@ -243,22 +233,28 @@ pub fn lz_decompress_bounded(blob: String, max_bytes: ByteSize) -> Result[String
         let count = if tag < 128 { tag } else { tag - 128 + 4 }
         let wire_size = if tag < 128 { count } else { 2 }
         if wire_size > input.len() - offset { return Err(CompressErr.Malformed) }
-        if count > limit - expanded { return Err(CompressErr.QuotaExceeded) }
-        let mut chunk = ""
+        if count > limit - output.len() { return Err(CompressErr.QuotaExceeded) }
         if tag < 128 {
-            chunk = byte_slice(blob, offset, offset + count)
+            buf_append_range(mut output, raw, offset, count)?
         } else {
             let distance = wire_octet(input, offset)
-            if distance <= 0 || distance > byte_len(history) { return Err(CompressErr.Malformed) }
-            chunk = lz_expand(history, distance, count)
+            if distance <= 0 || distance > 255 || distance > output.len() {
+                return Err(CompressErr.Malformed)
+            }
+            buf_copy_match(mut output, count, distance)?
         }
-        compress_write(mut output, chunk)
-        let keep = compress_min(byte_len(history), 255 - count)
-        history = byte_slice(history, byte_len(history) - keep, byte_len(history)) + chunk
         offset += wire_size
-        expanded += count
     }
-    return Ok(output.finish())
+    if let Some(_nul_idx) = output.index_of_byte(to_u8(0), 0) {
+        return Err(CompressErr.InvalidText)
+    }
+    let text = output.to_str() catch err {
+        if err == BytesErr.InvalidText {
+            return Err(CompressErr.InvalidText)
+        }
+        return Err(CompressErr.QuotaExceeded)
+    }
+    return Ok(text)
 }
 
 pub fn tar_validate_entry_path(path: String) -> Result[String, CompressErr] {
