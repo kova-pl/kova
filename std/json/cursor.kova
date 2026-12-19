@@ -5,6 +5,7 @@ package std.json
 import std.internal.rt
 import builder
 import document
+import project
 
 pub enum JsonErr {
     UnexpectedEof,
@@ -185,6 +186,13 @@ fn json_cursor_ws(input: JsonInput, start: i64) -> i64 {
     }
     return pos
 }
+
+const JSON_F64_EXACT_INT: i64 = 9007199254740992
+const JSON_POW10: [23]f64 = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0,
+    1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14,
+    1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
 
 // Private cursor helpers return byte offsets or a negative status. Public
 // reads translate the status at the boundary.
@@ -646,22 +654,83 @@ impl JsonCursor {
     pub fn read_f64(self) -> Result[f64, JsonDecodeErr] {
         let start = self.value_start_offset()
         if start < 0 { return Err(json_cursor_error(start)) }
+        let input = self.state[0].input
+        let negative = input.byte(start) == 45
+        let mut pos = if negative { start + 1 } else { start }
+        let mut ch = input.byte(pos)
+        if !is_digit(ch) {
+            if negative { return Err(JsonDecodeErr.InvalidNumber) }
+            return Err(JsonDecodeErr.TypeMismatch)
+        }
+
+        let mut mantissa: i64 = 0
+        if ch == 48 {
+            pos += 1
+            ch = input.byte(pos)
+        } else {
+            while ch >= 48 && ch <= 57 {
+                if mantissa > JSON_F64_EXACT_INT / 10 { return self.read_exact_f64(start) }
+                mantissa = mantissa * 10 + ch - 48
+                pos += 1
+                ch = input.byte(pos)
+            }
+        }
+        let mut exponent: i64 = 0
+        if ch == 46 {
+            pos += 1
+            let first = pos
+            ch = input.byte(pos)
+            while ch >= 48 && ch <= 57 {
+                if mantissa > JSON_F64_EXACT_INT / 10 { return self.read_exact_f64(start) }
+                mantissa = mantissa * 10 + ch - 48
+                pos += 1
+                ch = input.byte(pos)
+            }
+            if pos == first { return Err(JsonDecodeErr.InvalidNumber) }
+            exponent = first - pos
+        }
+        if ch == 101 || ch == 69 {
+            pos += 1
+            ch = input.byte(pos)
+            let minus = ch == 45
+            if minus || ch == 43 {
+                pos += 1
+                ch = input.byte(pos)
+            }
+            if !is_digit(ch) { return Err(JsonDecodeErr.InvalidNumber) }
+            let mut power: i64 = 0
+            while ch >= 48 && ch <= 57 {
+                // Even a positive power can no longer offset the fraction.
+                if power > 22 - exponent { return self.read_exact_f64(start) }
+                power = power * 10 + ch - 48
+                pos += 1
+                ch = input.byte(pos)
+            }
+            exponent += if minus { -power } else { power }
+        }
+        if ch != 44 && ch != 93 && !json_value_delimiter(ch) {
+            return Err(JsonDecodeErr.InvalidNumber)
+        }
+
+        // Clinger's fast path. Both operands are exact through 2^53 and
+        // 10^22 respectively, so only the final operation rounds.
+        if mantissa > JSON_F64_EXACT_INT || exponent < -22 || exponent > 22 {
+            return self.read_exact_f64(start)
+        }
+        let value = builtin.lossy_to[f64](mantissa)
+        let scaled = if exponent < 0 { value / JSON_POW10[-exponent] } else { value * JSON_POW10[exponent] }
+        self.did_read(pos)
+        return Ok(if negative { -scaled } else { scaled })
+    }
+
+    // Validate the entire token before passing its borrowed bytes to the
+    // projection parser, which compares against exact binary64 midpoints.
+    @no_suspend
+    fn read_exact_f64(self, start: i64) -> Result[f64, JsonDecodeErr] {
         let number = self.scan_number_token(start)
         if number.end < 0 { return Err(json_cursor_error(number.end)) }
-        let buffer = unsafe { keel_buf_new() }
-        json_builder_require(buffer != 0, "out of memory decoding JSON number")
-        defer { unsafe { keel_buf_free(buffer) } }
-        let decimal = json_decimal_point()
-        let mut pos = start
-        while pos < number.end {
-            let ch = self.state[0].input.byte(pos)
-            unsafe {
-                if ch == 46 { keel_buf_push_str(buffer, decimal) } else { keel_buf_push_byte(buffer, ch) }
-            }
-            pos += 1
-        }
-        let value = unsafe { keel_json_parse_f64(keel_buf_as_str(buffer)) }
-        if (value - value) != 0.0 { return Err(JsonDecodeErr.InvalidNumber) }
+        let bytes = self.state[0].source.as_bytes()
+        let value = jp_parse_f64_slice(bytes[start..number.end]) catch { return Err(JsonDecodeErr.InvalidNumber) }
         self.did_read(number.end)
         return Ok(value)
     }
