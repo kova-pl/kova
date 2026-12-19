@@ -3,6 +3,8 @@
 package kova_stage1
 
 import host_uds
+import build_cas
+import kova_obs_sidecar.{KovaObsSymHeader}
 import obs_client
 import std.bytes.{Bytes}
 import runtime_abi
@@ -700,4 +702,99 @@ fn kova_obs_service(target: String) -> String {
     json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
     json.end_object()
     return json.finish()
+}
+
+// Newest first, one record per output path. Atomic replacement lets offline
+// readers consume the same JSON array returned by the kova_obs_symbols RPC.
+pub struct KovaObsSymbolIndexEntry {
+    pub build_id_kind: i64 = 0, pub build_id_hex: String = "", pub machine: i64 = 0,
+    pub exe_path: String = "", pub kova_sym_path: String = "", pub debug_path: String = "",
+}
+
+fn kova_obs_index_path() -> String {
+    let configured = unsafe { keel_env_get("KOVA_OBS_SYMBOL_INDEX") }
+    if configured != "" { return configured }
+    let root = build_cas_resolve_root("", unsafe { keel_rt_host_os() }).path
+    if root == "" { return "" }
+    return host_path_join(root, "daemon/kova_obs_symbols.json")
+}
+
+pub fn kova_obs_symbol_index() -> String {
+    let path = kova_obs_index_path()
+    if path == "" { return "[]" }
+    let fs = BuildCacheFs.open(host_path_dirname(path)) catch { return "[]" }
+    defer fs.destroy()
+    return fs.read_to_string(host_path_basename(path), 1048576) catch { return "[]" }
+}
+
+fn kova_obs_index_row(mut json: JsonBuilder, e: KovaObsSymbolIndexEntry) {
+    json.begin_object()
+    json.field_i64("build_id_kind", e.build_id_kind)
+    json.field_str("build_id_hex", e.build_id_hex)
+    json.field_i64("machine", e.machine)
+    json.field_str("exe_path", e.exe_path)
+    json.field_str("kova_sym_path", e.kova_sym_path)
+    json.field_str("debug_path", e.debug_path)
+    json.end_object()
+}
+
+fn kova_obs_prior_row(cursor: JsonCursor) -> Option[KovaObsSymbolIndexEntry] {
+    cursor.expect_object_start() catch { return None }
+    let mut e = KovaObsSymbolIndexEntry {}
+    while true {
+        let field = cursor.next_object_field() catch { return None }
+        let Some(key) = field else { break }
+        if key == "build_id_kind" { e.build_id_kind = cursor.read_i64() catch { return None } }
+        else if key == "machine" { e.machine = cursor.read_i64() catch { return None } }
+        else if key == "build_id_hex" { e.build_id_hex = cursor.read_string() catch { return None } }
+        else if key == "exe_path" { e.exe_path = cursor.read_string() catch { return None } }
+        else if key == "kova_sym_path" { e.kova_sym_path = cursor.read_string() catch { return None } }
+        else if key == "debug_path" { e.debug_path = cursor.read_string() catch { return None } }
+        else { return None }
+    }
+    return Some(e)
+}
+
+pub fn kova_obs_record_symbols(output: String, hdr: KovaObsSymHeader) {
+    let exe = unsafe { keel_rt_host_realpath(output) }
+    if exe == "" || str_starts_with(host_path_basename(host_path_dirname(exe)), "kova-m22-run-") { return }
+    let path = kova_obs_index_path()
+    if path == "" || path == output || path == output + ".kova_sym" { return }
+    let fs = build_cache_directory(host_path_dirname(path)) catch { return }
+    defer fs.destroy()
+    let name = host_path_basename(path)
+    if hdr.build_id_len == 0 && !fs.is_file(name) { return }
+    let lock = unsafe { keel_fs_os_cache_lock(fs.handle, name + ".lock", 1) }
+    if lock == 0 { return }
+    defer { unsafe { keel_rt_host_unlock_file(lock) } }
+    let old = fs.read_to_string(name, 1048576) catch { "[]" }
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_array()
+    if hdr.build_id_len > 0 {
+        let digits = "0123456789abcdef"
+        let mut id = ""
+        for i in 0..builtin.to[i64](hdr.build_id_len) {
+            let x = builtin.to[i64](hdr.build_id[i])
+            id = id + str_slice(digits, x / 16, x / 16 + 1) + str_slice(digits, x % 16, x % 16 + 1)
+        }
+        let mut debug = ""
+        for suffix in [".dSYM", ".debug", ".pdb"] {
+            if unsafe { keel_file_exists(exe + suffix) } != 0 { debug = exe + suffix; break }
+        }
+        kova_obs_index_row(mut json, KovaObsSymbolIndexEntry { build_id_kind: builtin.to[i64](hdr.build_id_kind),
+            build_id_hex: id, machine: builtin.to[i64](hdr.machine), exe_path: exe,
+            kova_sym_path: exe + ".kova_sym", debug_path: debug })
+    }
+    let cursor = JsonCursor.create(old)
+    if cursor.expect_array_start().is_ok() {
+        for i in 0..255 {
+            if !(cursor.next_array_elem() catch { false }) { break }
+            let Some(row) = kova_obs_prior_row(cursor) else { break }
+            if row.exe_path != exe { kova_obs_index_row(mut json, row) }
+        }
+    }
+    json.end_array()
+    let text = json.finish()
+    if str_len(text) <= 1048576 && text != old { fs.write_atomic(name, text) catch {} }
 }
