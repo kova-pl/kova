@@ -267,3 +267,152 @@ def test_r34_aarch64_enum_and_errunion_equality(tmp_path: Path) -> None:
     llvm_run = _build_and_run(tmp_path, "r34_eq", EQUALITY_SOURCE, "llvm", extra)
     assert "r34-aarch64-equality-ok" in direct_run.stdout
     assert direct_run.stdout == llvm_run.stdout
+
+
+CLEANUP_SOURCE = """package r34.aarch64_fmt_cleanup
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+enum FmtErr {
+    Boom(i64),
+}
+
+fn maybe_value(fail: bool, v: i64) -> Result[i64, FmtErr] {
+    if fail {
+        return Err(FmtErr.Boom(v))
+    }
+    return Ok(v)
+}
+
+fn fmt_try_single(fail: bool, v: i64) -> Result[String, FmtErr] {
+    let out = f"head-{maybe_value(fail, v)?}-tail"
+    return Ok(out)
+}
+
+fn fmt_try_nested(fail: bool, v: i64) -> Result[String, FmtErr] {
+    let out = f"outer({v}):{f"inner({maybe_value(fail, v)?})"}"
+    return Ok(out)
+}
+
+fn fmt_try_with_defers(fail: bool, v: i64, mut defer_hits: i64, mut errdefer_hits: i64) -> Result[String, FmtErr] {
+    defer {
+        defer_hits += 1
+    }
+    errdefer {
+        errdefer_hits += 1
+    }
+    let out = f"guarded:{maybe_value(fail, v)?}"
+    return Ok(out)
+}
+
+fn fmt_loop_early_exits() -> i64 {
+    let mut sum: i64 = 0
+    let mut i: i64 = 0
+    while i < 12 {
+        i += 1
+        let skipped = f"cont-{if i % 2 == 0 { continue } else { i }}"
+        assert_eq(skipped, f"cont-{i}")
+        let stopped = f"brk-{if i == 7 { break } else { i }}"
+        assert_eq(stopped, f"brk-{i}")
+        sum += i
+    }
+    return sum
+}
+
+fn fmt_nested_loop_boundary() -> String {
+    let out = f"sum={ { let mut acc: i64 = 0; let mut j: i64 = 0; while j < 10 { j += 1; if j == 5 { break }; acc += j }; acc } }"
+    return out
+}
+
+fn main() -> i64 {
+    let baseline = unsafe { keel_rt_audit_live_handles() }
+
+    // 1. Normal interpolation: exact output and no double-free or leak.
+    let mut i: i64 = 0
+    while i < 8 {
+        let s = f"item={i}, double={i * 2}, label=ok"
+        if i == 3 {
+            assert_eq(s, "item=3, double=6, label=ok")
+        }
+        i += 1
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+
+    // 2. TRY failure inside interpolation: live handles return to baseline.
+    let mut t: i64 = 0
+    while t < 16 {
+        let ok_res = fmt_try_single(false, t)
+        match ok_res {
+            Ok(text) => { assert_eq(text, f"head-{t}-tail") },
+            Err(_) => { assert_eq(1, 0) },
+        }
+        let err_res = fmt_try_single(true, t)
+        match err_res {
+            Ok(_) => { assert_eq(1, 0) },
+            Err(e) => { assert_eq(e, FmtErr.Boom(t)) },
+        }
+        t += 1
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+
+    // 3. Nested interpolation TRY failure: both buffers unwound cleanly.
+    let mut n: i64 = 0
+    while n < 16 {
+        let ok_nested = fmt_try_nested(false, n)
+        match ok_nested {
+            Ok(text) => { assert_eq(text, f"outer({n}):inner({n})") },
+            Err(_) => { assert_eq(1, 0) },
+        }
+        let err_nested = fmt_try_nested(true, n)
+        match err_nested {
+            Ok(_) => { assert_eq(1, 0) },
+            Err(e) => { assert_eq(e, FmtErr.Boom(n)) },
+        }
+        n += 1
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+
+    // 4. Loop continue/break inside interpolation and inner-loop boundary preservation.
+    let mut r: i64 = 0
+    while r < 8 {
+        assert_eq(fmt_loop_early_exits(), 9)
+        assert_eq(fmt_nested_loop_boundary(), "sum=10")
+        r += 1
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+
+    // 5. defer and errdefer still execute around format buffer unwinding.
+    let mut defer_hits: i64 = 0
+    let mut errdefer_hits: i64 = 0
+    let ok_d = fmt_try_with_defers(false, 42, mut defer_hits, mut errdefer_hits)
+    match ok_d {
+        Ok(text) => { assert_eq(text, "guarded:42") },
+        Err(_) => { assert_eq(1, 0) },
+    }
+    assert_eq(defer_hits, 1)
+    assert_eq(errdefer_hits, 0)
+
+    let err_d = fmt_try_with_defers(true, 99, mut defer_hits, mut errdefer_hits)
+    match err_d {
+        Ok(_) => { assert_eq(1, 0) },
+        Err(e) => { assert_eq(e, FmtErr.Boom(99)) },
+    }
+    assert_eq(defer_hits, 2)
+    assert_eq(errdefer_hits, 1)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+
+    println("r34-aarch64-fmt-cleanup-ok")
+    return 0
+}
+"""
+
+
+@pytest.mark.skipif(
+    not IS_NATIVE_AARCH64,
+    reason="requires native AArch64 (macOS or Linux)",
+)
+def test_r34_aarch64_format_buffer_cleanup(tmp_path: Path) -> None:
+    direct_run = _build_and_run(tmp_path, "r34_fmt_cleanup", CLEANUP_SOURCE, "direct-strict")
+    llvm_run = _build_and_run(tmp_path, "r34_fmt_cleanup", CLEANUP_SOURCE, "llvm")
+    assert "r34-aarch64-fmt-cleanup-ok" in direct_run.stdout
+    assert direct_run.stdout == llvm_run.stdout
