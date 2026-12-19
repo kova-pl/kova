@@ -370,3 +370,211 @@ fn test_callee_name_resolution_w0952_w0953_and_unresolved() {
     assert_msg(!hir_unres.diags.has_code("W0953"), "unresolved method must not be misread as unbounded()")
     assert_msg(hir_unres.diags.has_code("W0952"), "unresolved method must not be misread as reset() guard")
 }
+
+@test("7. non-ArenaMgr .default() does not false-positive W0953 and Vec.new() in loop triggers W0952")
+fn test_owner_qualified_callee_w0953_and_w0952() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: non-ArenaMgr instance method .default() and static CustomCfg.default() must NOT emit W0953
+    let src_other_default = "package demo.r35_other_default\n" +
+        "struct CustomArena { cap: i64 }\n" +
+        "impl CustomArena {\n" +
+        "    fn default(self) -> CustomArena { return self }\n" +
+        "}\n" +
+        "struct CustomCfg { cap: i64 }\n" +
+        "impl CustomCfg {\n" +
+        "    fn default() -> CustomCfg { return CustomCfg { cap: 64 } }\n" +
+        "}\n" +
+        "fn use_custom(a: CustomArena) -> i64 {\n" +
+        "    let b = a.default()\n" +
+        "    let c = CustomCfg.default()\n" +
+        "    let x = with (mem: b) { 1 }\n" +
+        "    let y = with (mem: c) { 2 }\n" +
+        "    return x + y\n" +
+        "}\n"
+    let hir_other = lower_source_to_hir(src_other_default, "r35_other_default.kova", 23, empty_exp, HirTargetLayout.host_default())
+    defer hir_other.destroy()
+    assert_no_hir_errors(hir_other, "r35_other_default")
+    assert_msg(!hir_other.diags.has_code("W0953"), "non-ArenaMgr .default() must not emit W0953")
+
+    // Case B: static Vec.new() inside with (mem: arena) loop must trigger W0952
+    let src_vec_new = "package demo.r35_vec_new_w0952\n" +
+        "struct FakeArena { cap: i64 }\n" +
+        "struct Vec { len: i64 }\n" +
+        "impl Vec {\n" +
+        "    fn new() -> Vec { return Vec { len: 0 } }\n" +
+        "}\n" +
+        "fn loop_vec_new(arena: FakeArena) -> i64 {\n" +
+        "    let mut total: i64 = 0\n" +
+        "    with (mem: arena) {\n" +
+        "        for i in 0..10 {\n" +
+        "            let v = Vec.new()\n" +
+        "            total += v.len + i\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return total\n" +
+        "}\n"
+    let hir_vec = lower_source_to_hir(src_vec_new, "r35_vec_new_w0952.kova", 24, empty_exp, HirTargetLayout.host_default())
+    defer hir_vec.destroy()
+    assert_no_hir_errors(hir_vec, "r35_vec_new_w0952")
+    assert_msg(hir_vec.diags.has_code("W0952"), "static Vec.new() in with (mem: ...) loop must emit W0952")
+}
+
+@test("8. non-local indirect callees, struct callable field s.cb(), and non-consuming builtins preserve once fn linearity")
+fn test_indirect_nonlocal_field_and_builtin_once_linearity() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: (make_runner(f))() consumes f -> no E0942; reusing f afterwards -> E0941
+    let src_make_ok = "package demo.r35_make_runner_ok\n" +
+        "fn make_runner(f: once fn() -> i64) -> once fn() -> i64 { return f }\n" +
+        "fn ok_call(f: once fn() -> i64) -> i64 {\n" +
+        "    return (make_runner(f))()\n" +
+        "}\n"
+    let hir_mk_ok = lower_source_to_hir(src_make_ok, "r35_make_runner_ok.kova", 25, empty_exp, HirTargetLayout.host_default())
+    defer hir_mk_ok.destroy()
+    assert_no_hir_errors(hir_mk_ok, "r35_make_runner_ok")
+    assert_msg(!hir_mk_ok.diags.has_code("E0942"), "(make_runner(f))() must mark f consumed")
+
+    let src_make_bad = "package demo.r35_make_runner_bad\n" +
+        "fn make_runner(f: once fn() -> i64) -> once fn() -> i64 { return f }\n" +
+        "fn bad_call(f: once fn() -> i64) -> i64 {\n" +
+        "    let a = (make_runner(f))()\n" +
+        "    let b = f()\n" +
+        "    return a + b\n" +
+        "}\n"
+    let hir_mk_bad = lower_source_to_hir(src_make_bad, "r35_make_runner_bad.kova", 26, empty_exp, HirTargetLayout.host_default())
+    defer hir_mk_bad.destroy()
+    assert_msg(hir_mk_bad.diags.has_code("E0941"), "expected E0941 when invoking f after (make_runner(f))()")
+
+    // Case B: s.cb() must NOT touch LocalId(0) even when param 0 is once fn
+    let src_field_cb = "package demo.r35_field_cb_ok\n" +
+        "struct Holder { cb: fn() -> i64 }\n" +
+        "fn call_field_then_once(f: once fn() -> i64, s: Holder) -> i64 {\n" +
+        "    let a = s.cb()\n" +
+        "    let b = f()\n" +
+        "    return a + b\n" +
+        "}\n"
+    let hir_fcb = lower_source_to_hir(src_field_cb, "r35_field_cb_ok.kova", 27, empty_exp, HirTargetLayout.host_default())
+    defer hir_fcb.destroy()
+    assert_no_hir_errors(hir_fcb, "r35_field_cb_ok")
+
+    // Case C: non-consuming builtin (builtin.addr) must NOT consume once fn
+    let src_builtin_ok = "package demo.r35_builtin_addr_ok\n" +
+        "fn check_addr_then_call(f: once fn() -> i64) -> i64 {\n" +
+        "    let _p = builtin.addr(f)\n" +
+        "    return f()\n" +
+        "}\n"
+    let hir_ba_ok = lower_source_to_hir(src_builtin_ok, "r35_builtin_addr_ok.kova", 28, empty_exp, HirTargetLayout.host_default())
+    defer hir_ba_ok.destroy()
+    assert_no_hir_errors(hir_ba_ok, "r35_builtin_addr_ok")
+
+    let src_builtin_drop = "package demo.r35_builtin_addr_unconsumed\n" +
+        "fn check_addr_unconsumed(f: once fn() -> i64) -> usize {\n" +
+        "    return builtin.addr(f)\n" +
+        "}\n"
+    let hir_ba_drop = lower_source_to_hir(src_builtin_drop, "r35_builtin_addr_unconsumed.kova", 29, empty_exp, HirTargetLayout.host_default())
+    defer hir_ba_drop.destroy()
+    assert_msg(hir_ba_drop.diags.has_code("E0942"), "builtin.addr(f) must not silence E0942 for unconsumed once fn")
+}
+
+@test("9. subslice overlap, const global index, dynamic index equivalence, and wrapped closure captures")
+fn test_subslice_const_idx_dynamic_idx_and_wrapped_closures() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: const IDX overlap (arr[IDX] vs arr[IDX] and arr[IDX] vs arr[0]) -> E0944; arr[IDX] vs arr[1] -> ok
+    let src_const_bad = "package demo.r35_const_idx_bad\n" +
+        "const IDX: i64 = 0\n" +
+        "fn swap(mut a: i64, mut b: i64) -> void { let t = a; a = b; b = t }\n" +
+        "fn bad() -> i64 {\n" +
+        "    let mut arr: [4]i64 = [1, 2, 3, 4]\n" +
+        "    swap(mut arr[IDX], mut arr[0])\n" +
+        "    return arr[0]\n" +
+        "}\n"
+    let hir_cb = lower_source_to_hir(src_const_bad, "r35_const_idx_bad.kova", 30, empty_exp, HirTargetLayout.host_default())
+    defer hir_cb.destroy()
+    assert_msg(hir_cb.diags.has_code("E0944"), "expected E0944 for swap(mut arr[IDX], mut arr[0])")
+
+    let src_const_ok = "package demo.r35_const_idx_ok\n" +
+        "const IDX: i64 = 0\n" +
+        "fn swap(mut a: i64, mut b: i64) -> void { let t = a; a = b; b = t }\n" +
+        "fn ok() -> i64 {\n" +
+        "    let mut arr: [4]i64 = [1, 2, 3, 4]\n" +
+        "    swap(mut arr[IDX], mut arr[1])\n" +
+        "    return arr[0]\n" +
+        "}\n"
+    let hir_co = lower_source_to_hir(src_const_ok, "r35_const_idx_ok.kova", 31, empty_exp, HirTargetLayout.host_default())
+    defer hir_co.destroy()
+    assert_no_hir_errors(hir_co, "r35_const_idx_ok")
+
+    // Case B: structurally equal dynamic index arr[i + 1] vs arr[i + 1] -> E0944
+    let src_dyn_bad = "package demo.r35_dyn_idx_bad\n" +
+        "fn swap(mut a: i64, mut b: i64) -> void { let t = a; a = b; b = t }\n" +
+        "fn bad(i: i64) -> i64 {\n" +
+        "    let mut arr: [4]i64 = [1, 2, 3, 4]\n" +
+        "    swap(mut arr[i + 1], mut arr[i + 1])\n" +
+        "    return arr[0]\n" +
+        "}\n"
+    let hir_db = lower_source_to_hir(src_dyn_bad, "r35_dyn_idx_bad.kova", 32, empty_exp, HirTargetLayout.host_default())
+    defer hir_db.destroy()
+    assert_msg(hir_db.diags.has_code("E0944"), "expected E0944 for swap(mut arr[i + 1], mut arr[i + 1])")
+
+    // Case C: overlapping subslices (arr[..] vs arr[0], arr[0..3] vs arr[2..4]) -> E0944; disjoint (arr[0..2] vs arr[2..4]) -> ok
+    let src_sub_full = "package demo.r35_sub_full\n" +
+        "fn take_both(mut s: []i64, mut x: i64) -> void { x += 1 }\n" +
+        "fn bad() -> i64 {\n" +
+        "    let mut arr: [4]i64 = [1, 2, 3, 4]\n" +
+        "    take_both(mut arr[..], mut arr[0])\n" +
+        "    return arr[0]\n" +
+        "}\n"
+    let hir_sf = lower_source_to_hir(src_sub_full, "r35_sub_full.kova", 33, empty_exp, HirTargetLayout.host_default())
+    defer hir_sf.destroy()
+    assert_msg(hir_sf.diags.has_code("E0944"), "expected E0944 for take_both(mut arr[..], mut arr[0])")
+
+    let src_sub_ov = "package demo.r35_sub_ov\n" +
+        "fn take_slices(mut a: []i64, mut b: []i64) -> void {}\n" +
+        "fn bad() -> i64 {\n" +
+        "    let mut arr: [4]i64 = [1, 2, 3, 4]\n" +
+        "    take_slices(mut arr[0..3], mut arr[2..4])\n" +
+        "    return arr[0]\n" +
+        "}\n"
+    let hir_so = lower_source_to_hir(src_sub_ov, "r35_sub_ov.kova", 34, empty_exp, HirTargetLayout.host_default())
+    defer hir_so.destroy()
+    assert_msg(hir_so.diags.has_code("E0944"), "expected E0944 for take_slices(mut arr[0..3], mut arr[2..4])")
+
+    let src_sub_ok = "package demo.r35_sub_ok\n" +
+        "fn take_slices(mut a: []i64, mut b: []i64) -> void {}\n" +
+        "fn ok() -> i64 {\n" +
+        "    let mut arr: [4]i64 = [1, 2, 3, 4]\n" +
+        "    take_slices(mut arr[0..2], mut arr[2..4])\n" +
+        "    return arr[0]\n" +
+        "}\n"
+    let hir_sok = lower_source_to_hir(src_sub_ok, "r35_sub_ok.kova", 35, empty_exp, HirTargetLayout.host_default())
+    defer hir_sok.destroy()
+    assert_no_hir_errors(hir_sok, "r35_sub_ok")
+
+    // Case D: block-wrapped and branch-wrapped closures capturing loaned root local -> E0944
+    let src_wrap_blk = "package demo.r35_wrap_blk\n" +
+        "struct Pair { a: i64, b: i64 }\n" +
+        "fn apply(mut x: i64, cb: fn() -> i64) -> i64 { x += cb(); return x }\n" +
+        "fn bad() -> i64 {\n" +
+        "    let mut s = Pair { a: 1, b: 2 }\n" +
+        "    return apply(mut s.a, { || -> i64 { return s.a } })\n" +
+        "}\n"
+    let hir_wb = lower_source_to_hir(src_wrap_blk, "r35_wrap_blk.kova", 36, empty_exp, HirTargetLayout.host_default())
+    defer hir_wb.destroy()
+    assert_msg(hir_wb.diags.has_code("E0944"), "expected E0944 for block-wrapped closure capturing loaned s")
+
+    let src_wrap_if = "package demo.r35_wrap_if\n" +
+        "struct Pair { a: i64, b: i64 }\n" +
+        "fn apply(mut x: i64, cb: fn() -> i64) -> i64 { x += cb(); return x }\n" +
+        "fn bad(cond: bool) -> i64 {\n" +
+        "    let mut s = Pair { a: 1, b: 2 }\n" +
+        "    return apply(mut s.a, if cond { || -> i64 { return s.a } } else { || -> i64 { return 0 } })\n" +
+        "}\n"
+    let hir_wi = lower_source_to_hir(src_wrap_if, "r35_wrap_if.kova", 37, empty_exp, HirTargetLayout.host_default())
+    defer hir_wi.destroy()
+    assert_msg(hir_wi.diags.has_code("E0944"), "expected E0944 for branch-wrapped closure capturing loaned s")
+}
