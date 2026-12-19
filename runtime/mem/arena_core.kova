@@ -361,24 +361,91 @@ struct Allocation {
 
 fn allocated(value: ManagedRef) -> Allocation { return Allocation { value: value, needs_gate: false } }
 
-fn grow(mgr: *mut Manager, entry: *mut ChunkRecord, start: i64, bytes: i64,
+const I64_MAX: i64 = 9223372036854775807
+const U32_MAX: usize = 4294967295
+const MAX_FIRST_OFFSET: usize = 65535
+
+fn usize_max() -> usize { return ~(0 as usize) }
+
+fn is_power_of_two(value: usize) -> bool {
+    return value != 0 && (value & (value - 1)) == 0
+}
+
+fn alignment_valid(alignment: usize) -> bool {
+    return is_power_of_two(alignment) && alignment <= SLOT_ALIGN
+}
+
+fn can_add_usize(a: usize, b: usize) -> bool {
+    return a <= usize_max() - b
+}
+
+fn can_align_to(value: usize, alignment: usize) -> bool {
+    return is_power_of_two(alignment) && value <= usize_max() - (alignment - 1)
+}
+
+fn aligned_size_fits(size: usize, alignment: usize) -> bool {
+    if !alignment_valid(alignment) { return false }
+    let raw: usize = if size == 0 { 1 } else { size }
+    if !can_align_to(raw, alignment) { return false }
+    let bytes = align_to(raw, alignment)
+    if !can_add_usize(bytes, START) { return false }
+    let with_header = bytes + START
+    if !can_align_to(with_header, CHUNK_BYTES) { return false }
+    let block = align_to(with_header, CHUNK_BYTES)
+    return block <= I64_MAX as usize
+}
+
+fn grow(mgr: *mut Manager, entry: *mut ChunkRecord, start: usize, bytes: usize,
         oversized: bool, shared: bool, locked: bool, caller_pc: u64) -> Allocation {
     unsafe {
         let hdr = at[Header]((*entry).base)
-        let logical = oversized || start > (*entry).logical_end as i64 - bytes
-        let charge = bytes + (if logical { START as i64 } else { start - (*hdr).used_bytes })
-        if charge > (*mgr).arena.budget_bytes - (*mgr).lease.stats.used_bytes { return allocated(empty_ref()) }
+        if (*hdr).used_bytes < START as i64 { return allocated(empty_ref()) }
+        let used = (*hdr).used_bytes as usize
+        let logical_end = (*entry).logical_end as usize
+        if start < used { return allocated(empty_ref()) }
+        let logical = oversized || bytes > logical_end || start > logical_end - bytes
+        let charge_extra = if logical { START } else { start - used }
+        if !can_add_usize(bytes, charge_extra) { return allocated(empty_ref()) }
+        let charge_usize = bytes + charge_extra
+        if charge_usize > I64_MAX as usize { return allocated(empty_ref()) }
+        let charge = charge_usize as i64
+        if (*mgr).lease.stats.used_bytes >= (*mgr).arena.budget_bytes ||
+            charge > (*mgr).arena.budget_bytes - (*mgr).lease.stats.used_bytes {
+            return allocated(empty_ref())
+        }
         if !oversized && logical {
-            let next = align_to(start as usize, SLOT_ALIGN)
-            if next as i64 <= CHUNK_BYTES as i64 - bytes {
-                set_logical_end(entry, (next + CHUNK_BYTES - START) as u32)
-                return allocated(bump(mgr, hdr, next as i64, bytes, charge))
+            if can_align_to(start, SLOT_ALIGN) {
+                let next = align_to(start, SLOT_ALIGN)
+                if bytes <= CHUNK_BYTES && next <= CHUNK_BYTES - bytes &&
+                    can_add_usize(next, CHUNK_BYTES - START) && next + (CHUNK_BYTES - START) <= U32_MAX {
+                    set_logical_end(entry, (next + CHUNK_BYTES - START) as u32)
+                    return allocated(bump(mgr, hdr, next as i64, bytes as i64, charge))
+                }
             }
         }
 
-        let remaining = if logical { CHUNK_BYTES - START } else { ((*entry).logical_end as i64 - start) as usize }
-        let phase: usize = if logical { 0 } else { start as usize % SLOT_ALIGN }
-        let block = if oversized { align_to(bytes as usize + START, CHUNK_BYTES) } else { CHUNK_BYTES }
+        let remaining = if logical { CHUNK_BYTES - START } else { logical_end - start }
+        let phase: usize = if logical { 0 } else { start % SLOT_ALIGN }
+        let payload = if logical { bytes } else { remaining }
+        if !can_add_usize(bytes, START) { return allocated(empty_ref()) }
+        let with_header = bytes + START
+        if oversized && !can_align_to(with_header, CHUNK_BYTES) { return allocated(empty_ref()) }
+        let block = if oversized { align_to(with_header, CHUNK_BYTES) } else { CHUNK_BYTES }
+        if block > I64_MAX as usize { return allocated(empty_ref()) }
+
+        // Verify physical layout capacity for header, phase, and payload before
+        // computing slack, acquiring a chunk, or mutating arena state.
+        if !can_add_usize(START, phase) { return allocated(empty_ref()) }
+        let base_start = START + phase
+        if base_start > MAX_FIRST_OFFSET || base_start > block ||
+            payload > block - base_start || bytes > block - base_start {
+            return allocated(empty_ref())
+        }
+        let slack = block - base_start - payload
+        if !can_add_usize(base_start, remaining) || base_start + remaining > U32_MAX {
+            return allocated(empty_ref())
+        }
+
         let mut next_chunk: usize = if oversized { 0 } else { take_cached_chunk(keel_mem_current_cache()) }
         if next_chunk == 0 {
             if !locked { return Allocation { value: empty_ref(), needs_gate: true } }
@@ -388,41 +455,56 @@ fn grow(mgr: *mut Manager, entry: *mut ChunkRecord, start: i64, bytes: i64,
         keel_perf_count(if oversized { 4 } else { 3 }, 1)
         bind_chunk(mgr, next_chunk, shared)
         let next = at[ChunkRecord](next_chunk)
-        let payload = if logical { bytes as usize } else { remaining }
-        let offset = observe_growth((*next).base, (*mgr).arena, block - START - phase - payload, caller_pc)
-        let physical_start = START + phase + offset
+        let mut offset = observe_growth((*next).base, (*mgr).arena, slack, caller_pc)
+        if offset > slack || !can_add_usize(base_start, offset) ||
+            base_start + offset > MAX_FIRST_OFFSET ||
+            !can_add_usize(base_start + offset, remaining) ||
+            base_start + offset + remaining > U32_MAX ||
+            !can_add_usize(base_start + offset, bytes) ||
+            base_start + offset + bytes > block {
+            offset = 0
+        }
+        let physical_start = base_start + offset
         set_logical_end(next, (physical_start + remaining) as u32)
         let next_hdr = at[Header]((*next).base)
         store[u16](builtin.addr(next_hdr) + HEADER_ARENA_FIRST_OFFSET_OFFSET, physical_start as u16)
-        return allocated(bump(mgr, next_hdr, physical_start as i64, bytes, charge))
+        return allocated(bump(mgr, next_hdr, physical_start as i64, bytes as i64, charge))
     }
 }
 
 fn allocate(mgr: *mut Manager, size: usize, alignment: usize, shared: bool, locked: bool, caller_pc: u64) -> Allocation {
     unsafe {
         if ((*mgr).island_flags & ISLAND_FROZEN) != 0 { return allocated(empty_ref()) }
+        if !aligned_size_fits(size, alignment) { return allocated(empty_ref()) }
         let entry = at[ChunkRecord]((*mgr).current)
         let hdr = at[Header]((*entry).base)
-        let used = (*hdr).used_bytes
-        let start = align_to(used as usize, alignment) as i64
-        let bytes = align_to(if size == 0 { 1 } else { size }, alignment) as i64
-        let oversized = size > LARGE_THRESHOLD
-        if oversized || start > (*entry).bump_limit as i64 - bytes {
+        if (*hdr).used_bytes < START as i64 { return allocated(empty_ref()) }
+        let used = (*hdr).used_bytes as usize
+        if !can_align_to(used, alignment) { return allocated(empty_ref()) }
+        let start = align_to(used, alignment)
+        let raw: usize = if size == 0 { 1 } else { size }
+        let bytes = align_to(raw, alignment)
+        let oversized = size > LARGE_THRESHOLD || bytes > CHUNK_BYTES - START
+        let bump_limit = (*entry).bump_limit as usize
+        if oversized || bytes > bump_limit || start > bump_limit - bytes {
             return grow(mgr, entry, start, bytes, oversized, shared, locked, caller_pc)
         }
-        let charge = bytes + start - used
-        if charge > (*mgr).arena.budget_bytes - (*mgr).lease.stats.used_bytes { return allocated(empty_ref()) }
-        return allocated(bump(mgr, hdr, start, bytes, charge))
+        let extra = start - used
+        if !can_add_usize(bytes, extra) { return allocated(empty_ref()) }
+        let charge_usize = bytes + extra
+        if charge_usize > I64_MAX as usize { return allocated(empty_ref()) }
+        let charge = charge_usize as i64
+        if (*mgr).lease.stats.used_bytes >= (*mgr).arena.budget_bytes ||
+            charge > (*mgr).arena.budget_bytes - (*mgr).lease.stats.used_bytes {
+            return allocated(empty_ref())
+        }
+        return allocated(bump(mgr, hdr, start as i64, bytes as i64, charge))
     }
-}
-
-fn size_valid(size: usize) -> bool {
-    return size <= 9223372036854710271
 }
 
 @export("keel_mem_alloc_from")
 fn alloc_from(manager: usize, size: usize, alignment: usize, caller_pc: u64) -> ManagedRef {
-    if manager == 0 || !size_valid(size) { return empty_ref() }
+    if manager == 0 || !aligned_size_fits(size, alignment) { return empty_ref() }
     let mgr = at[Manager](manager)
     let address = lease_addr(manager)
     let state = admit_manager(mgr)
@@ -442,7 +524,8 @@ fn alloc_from(manager: usize, size: usize, alignment: usize, caller_pc: u64) -> 
 fn padded_request(size: usize, alignment: usize) -> usize {
     let bytes: usize = if size == 0 { 8 } else { size }
     let padding = if alignment > BYTE_ALIGN { alignment - BYTE_ALIGN } else { 0 }
-    return bytes.wrapping_add(padding)
+    if !can_add_usize(bytes, padding) { return 0 }
+    return bytes + padding
 }
 
 @export("keel_mem_alloc_aligned_from")
@@ -451,19 +534,23 @@ fn alloc_aligned(manager: usize, size: usize, alignment: usize, caller_pc: u64) 
         unsafe { keel_trap("invalid scoped allocation alignment") }
     }
     let request = padded_request(size, alignment)
-    if request < size { return 0 }
+    if request == 0 { return 0 }
     let base = alloc_from(manager, request, BYTE_ALIGN, caller_pc).payload
     if base == 0 || alignment <= BYTE_ALIGN { return base }
-    return align_to(base, alignment)
+    return base + ((0 as usize).wrapping_sub(base) & (alignment - 1))
 }
 
 @export("keel_island_root_fits_budget")
 fn root_fits_budget(budget: i64, size: usize, alignment: usize) -> bool {
+    if (alignment & alignment.wrapping_sub(1)) != 0 { return false }
     let request = padded_request(size, alignment)
-    if request < size || !size_valid(request) { return false }
+    if request == 0 || !aligned_size_fits(request, BYTE_ALIGN) { return false }
     let rounded = align_to(request, BYTE_ALIGN)
     let grow = request > LARGE_THRESHOLD || rounded > CHUNK_BYTES - START
-    let charge = rounded + START + (if grow { START } else { 0 })
+    let extra = START + (if grow { START } else { 0 })
+    if !can_add_usize(rounded, extra) { return false }
+    let charge = rounded + extra
+    if charge > I64_MAX as usize { return false }
     return charge as i64 <= budget
 }
 
