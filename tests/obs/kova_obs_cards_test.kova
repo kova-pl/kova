@@ -1,4 +1,5 @@
 import stage1.kova_obs_cards.{
+    kova_obs_aggregate_slots_compile, kova_obs_aggregate_slots_ui, kova_obs_render_compile, kova_obs_render_ui,
     KovaObsLocEnrichment, KovaObsRawEvent, KovaObsEdge, kova_obs_envelope, kova_obs_incident, kova_obs_diff, kova_obs_memory,
     kova_obs_exemplar, kova_obs_render_incident, kova_obs_render_diff, kova_obs_render_memory,
     kova_obs_classify_memory_spike, kova_obs_aggregate_slots_incident, kova_obs_aggregate_slots_diff,
@@ -121,8 +122,8 @@ fn kova_obs_classifications() {
     assert(kova_obs_classify_memory_spike(false, 1, 1, 2, 1) == "unknown")
 }
 
-fn kova_obs_slot(kind: u16, task: u64, a: u32, b: u32) -> KovaObsRawEvent {
-    return KovaObsRawEvent { kind: kind, task_id: task, arg0: builtin.to[u64](a), arg1: b, site_id: 4, aux: 1 }
+fn kova_obs_slot(kind: u16, task: u64, a: u64, b: u64) -> KovaObsRawEvent {
+    return KovaObsRawEvent { kind: kind, task_id: task, arg0: a, arg1: b, site_id: 4, aux: 1 }
 }
 
 @test
@@ -206,4 +207,44 @@ fn kova_obs_enrichment_budget() {
     assert(contains(kova_obs_render_memory(kova_obs_memory(e,1),"json",0), "src/app.kova"))
     let fault = [kova_obs_slot(0x4001, 2, 0, 0)]
     assert(kova_obs_aggregate_slots_incident(e, fault[0..1]).trigger == "trap")
+}
+
+@test
+fn kova_obs_profile_cards() {
+    let mut e = kova_obs_envelope("token=PLAINTEXT", 100, 0)
+    e.enrichment = Some(KovaObsLocEnrichment { loc: "src/app.kova:7:1", fn_name: "render_frame" })
+    let mut slots = Vec[KovaObsRawEvent].new()
+    defer slots.drop()
+    for kind in [0x2001, 0x2002, 0x2003, 0x2006] {
+        slots.push(kova_obs_slot(builtin.lossy_to[u16](kind), 0, 0, 0))
+    }
+    assert(kova_obs_aggregate_slots_ui(e, slots.as_slice()).envelope.coverage == "partial")
+    assert(kova_obs_aggregate_slots_compile(e, slots.as_slice()).envelope.coverage == "partial")
+    slots.push(kova_obs_slot(0x6002, 0, 3, 5000000999))
+    slots.push(kova_obs_slot(0x6002, 0, 3, 1))
+    slots.push(kova_obs_slot(0x6003, 0, 10, 3))
+    for id in [2, 4, 1, 3] {
+        slots.push(kova_obs_slot(0x6004, 0, builtin.lossy_to[u64](id), builtin.lossy_to[u64](id*1000)))
+    }
+    for i in 0..100 {
+        slots.push(kova_obs_slot(0x7002, 0, 0, builtin.lossy_to[u64]((100-i)*1000)))
+    }
+    let c = kova_obs_aggregate_slots_compile(e, slots.as_slice())
+    assert(c.phase_ns[3] == 5000001000 && c.cache_hits == 10 && c.cache_misses == 3)
+    assert(c.count == 3 && c.slow_units[0].arg0 == 4 && c.slow_units[2].arg0 == 2)
+    let u = kova_obs_aggregate_slots_ui(e, slots.as_slice())
+    assert(u.frames == 100 && u.jank_frames == 100 && u.p50_frame_us == 50 && u.p99_frame_us == 99 && u.max_frame_us == 100)
+    assert(c.pressure.arena_borrows == 1 && c.pressure.pool_misses == 1 && u.pressure.arena_shrinks == 1 && u.pressure.bloat_retires == 1)
+    for format in ["json", "agent"] {
+        let a = kova_obs_render_compile(c, format, 0)
+        let b = kova_obs_render_ui(u, format, 0)
+        kova_obs_check(a, "compile_profile", format, 2048)
+        kova_obs_check(b, "ui_frame_health", format, 2048)
+        assert(contains(a, "render_frame") && contains(b, "render_frame"))
+        let small = kova_obs_render_compile(c, format, (byte_len(a)-1)/4)
+        let brief = kova_obs_render_ui(u, format, (byte_len(b)-1)/4)
+        for clipped in [small, brief] {
+            assert(contains(clipped, "\"loc\":") && !contains(clipped, "\"fn\":") && contains(clipped, "\"truncated\":true"))
+        }
+    }
 }

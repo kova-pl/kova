@@ -62,6 +62,47 @@ import std.process.{Cmd, env_get}
 import std.task.native.{WorkerScope, native_workers, work_cancel, work_next}
 import std.text.{copy_string, ends_with, starts_with}
 
+extern "C" fn kova_obs_emit(event_kind: u16, flags: u16, task_id: u32, loc_id: u32, arg0: u64, arg1: u64) -> void
+extern "C" fn kova_obs_mono_ns() -> u64
+extern "C" fn kova_obs_caller_rva() -> u32
+extern "C" fn kova_obs_ring_mapped_bytes() -> usize
+extern "C" fn kova_obs_ring_acquire_worker(id: u32) -> usize
+extern "C" fn kova_obs_ring_freeze(kind: u32, task: u64, out: usize) -> bool
+extern "C" fn kova_obs_ring_shutdown()
+
+// Only own the recording when explicitly configured and no host owns a ring.
+pub fn kova_obs_compiler_start() -> bool {
+    if (env_get("KOVA_OBS_RING_DIR") ?? { "" }) == "" { return false }
+    return unsafe { kova_obs_ring_mapped_bytes() == 0 && kova_obs_ring_acquire_worker(0) != 0 }
+}
+
+pub fn kova_obs_compiler_finish(owned: bool) {
+    if owned {
+        let _ = unsafe { kova_obs_ring_freeze(0x6002, 0, 0) }
+        unsafe { kova_obs_ring_shutdown() }
+    }
+}
+
+pub fn kova_obs_phase_begin(phase: u64, units: i64) -> u64 {
+    unsafe { kova_obs_emit(0x6001, 0, 0, kova_obs_caller_rva(), phase, builtin.lossy_to[u64](units)) }
+    return unsafe { kova_obs_mono_ns() }
+}
+
+pub fn kova_obs_phase_end(phase: u64, start: u64) {
+    let elapsed = unsafe { kova_obs_mono_ns() } - start
+    unsafe { kova_obs_emit(0x6002, 0, 0, kova_obs_caller_rva(), phase, elapsed) }
+}
+
+fn kova_obs_slow_unit(key: String, elapsed: u64) {
+    if elapsed > 5000000 {
+        unsafe { kova_obs_emit(0x6004, 0, 0, kova_obs_caller_rva(), query_hash_fnv64(key), elapsed) }
+    }
+}
+
+fn kova_obs_cache_stat(hits: i64, misses: i64) {
+    unsafe { kova_obs_emit(0x6003, 0, 0, 0, builtin.lossy_to[u64](hits), builtin.lossy_to[u64](misses)) }
+}
+
 extern "C" fn keel_llvm_bridge_jit_run_objects(
     object_paths: *mut usize,
     object_count: usize,
@@ -370,7 +411,9 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
 
 fn qbuild_emit_one_shard_scoped(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
-                                out_obj_path: String) -> Result[void, String] {
+                                out_obj_path: String, unit_key: String) -> Result[void, String] {
+    let cgu_start = unsafe { kova_obs_mono_ns() }
+    defer { kova_obs_slow_unit(unit_key, unsafe { kova_obs_mono_ns() } - cgu_start) }
     // Reclaim per-shard backend scratch (direct_aarch64 IR, bridge buffers, strings)
     // immediately after emitting the `.o` file so multi-shard packages never pile up in RAM.
     let shard_arena = ArenaMgr.unbounded()
@@ -471,7 +514,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
                     let scratch = unsafe { keel_make_temp_dir("kova-m22-o-") }
                     if str_eq(scratch, "") { handles.destroy(); return Err("cannot create temp dir for object") }
                     let tmp_obj = host_path_join(scratch, "cgu.o")
-                    let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj)
+                    let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj, key)
                     if let Err(emsg) = emitted {
                         unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
                         handles.destroy()
@@ -498,7 +541,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
         if str_eq(stored_path, "") {
             cas_misses += 1
             let fallback_path = host_path_join(cfg.fallback_obj_dir, key + ".o")
-            let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, fallback_path)
+            let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, fallback_path, key)
             if let Err(emsg) = emitted { handles.destroy(); return Err(emsg) }
             stored_path = fallback_path
         }
@@ -628,6 +671,8 @@ fn qbuild_compute_topo_order(db: QueryDb) -> Result[DomainVec[u32], String] {
 }
 
 fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Result[QbuildGraphInfo, String] {
+    let scan_start = kova_obs_phase_begin(1, 1)
+    defer kova_obs_phase_end(1, scan_start)
     let target_input = if str_eq(input, "") { "." } else { input }
     let roots = scan_discover_search_roots(target_input, compiler_exe)
     defer roots.destroy()
@@ -1292,6 +1337,8 @@ fn qbuild_merge_relocatable_obj(objects: DomainVec[String], output: String, targ
 
 fn qbuild_link_native(objects: DomainVec[String], output: String, kind: u32,
                       backend_opts: LilBackendOptions, roots: LilRoots, hot_reload: bool) -> Result[void, String] {
+    let link_start = kova_obs_phase_begin(6, objects.len())
+    defer kova_obs_phase_end(6, link_start)
     let parent = scan_path_dirname(output)
     if !str_eq(parent, "") && !str_eq(parent, ".") { let _ = qbuild_ensure_dir(parent) }
     if hot_reload {
@@ -1412,6 +1459,13 @@ struct QbuildShardTask {
     use_cas: bool,
 }
 
+// A worker owns one result slot per ticket. Publish timings on the driver
+// after joining so a parallel build needs only one compiler recording.
+struct KovaObsShardResult {
+    path: Option[Result[DomainBytes, BytesErr]],
+    elapsed_ns: u64,
+}
+
 struct QbuildShardWorkerRow {
     cfg: QbuildBackendConfig,
     tasks: DomainVec[QbuildShardTask],
@@ -1487,7 +1541,7 @@ fn qbuild_run_shard_worker(arg: *mut void) -> void {
     let row_addr = scope.context + scope.index * sizeof[QbuildShardWorkerRow]()
     let next = work_next()
     let cancel = work_cancel()
-    let slot_stride = sizeof[Option[Result[DomainBytes, BytesErr]]]()
+    let slot_stride = sizeof[KovaObsShardResult]()
     let mut row = unsafe { ptr_load[QbuildShardWorkerRow](row_addr, 0) }
     while true {
         let ticket = unsafe { next(scope.queue) }
@@ -1498,6 +1552,7 @@ fn qbuild_run_shard_worker(arg: *mut void) -> void {
             row.failed_ticket = ticket
             break
         }
+        let started = unsafe { kova_obs_mono_ns() }
         let status: Result[Option[Result[DomainBytes, BytesErr]], String] = with (mem: arena) {
             match qbuild_emit_and_publish_task(row.cfg, task) {
                 Ok(path) => Ok(Some(DomainBytes.owned_from_str(path))),
@@ -1507,9 +1562,11 @@ fn qbuild_run_shard_worker(arg: *mut void) -> void {
         match status {
             Ok(owned_path) => {
                 if owned_path.is_some() {
+                    let result = KovaObsShardResult { path: owned_path,
+                        elapsed_ns: unsafe { kova_obs_mono_ns() } - started }
                     unsafe {
-                        ptr_store[Option[Result[DomainBytes, BytesErr]]](
-                            row.out_paths_addr + task.out_slot * slot_stride, 0, owned_path)
+                        ptr_store[KovaObsShardResult](
+                            row.out_paths_addr + task.out_slot * slot_stride, 0, result)
                     }
                 }
                 arena.destroy()
@@ -1539,12 +1596,14 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
             let shard_arena = ArenaMgr.unbounded()
             let mut ok = false
             let mut res_raw = ""
+            let started = unsafe { kova_obs_mono_ns() }
             with (mem: shard_arena) {
                 match qbuild_emit_and_publish_task(cfg, task) {
                     Ok(p) => { ok = true; res_raw = p },
                     Err(e) => { ok = false; res_raw = e },
                 }
             }
+            kova_obs_slow_unit(task.key, unsafe { kova_obs_mono_ns() } - started)
             let detached = copy_string(res_raw)
             shard_arena.destroy()
             if !ok { return Err(detached) }
@@ -1555,19 +1614,19 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
     }
 
     let total_slots = all_paths.len()
-    let slot_stride = sizeof[Option[Result[DomainBytes, BytesErr]]]()
+    let slot_stride = sizeof[KovaObsShardResult]()
     let row_stride = sizeof[QbuildShardWorkerRow]()
     let mut allocator = SystemAllocator.create()
     let rows_lay = Layout { size: row_stride * workers, align: alignof[QbuildShardWorkerRow]() }
-    let paths_lay = Layout { size: slot_stride * total_slots, align: alignof[Option[Result[DomainBytes, BytesErr]]]() }
+    let paths_lay = Layout { size: slot_stride * total_slots, align: alignof[KovaObsShardResult]() }
     let rows_addr = allocator.alloc(rows_lay) catch { 0 }
     defer { if rows_addr != 0 { allocator.free(rows_addr, rows_lay) } }
     let paths_addr = if rows_addr != 0 { allocator.alloc(paths_lay) catch { 0 } } else { 0 }
     if paths_addr != 0 {
-        let none_slot: Option[Result[DomainBytes, BytesErr]] = None
+        let none_slot = KovaObsShardResult { path: None, elapsed_ns: 0 }
         let mut si: i64 = 0
         while si < total_slots {
-            unsafe { ptr_store[Option[Result[DomainBytes, BytesErr]]](paths_addr + si * slot_stride, 0, none_slot) }
+            unsafe { ptr_store[KovaObsShardResult](paths_addr + si * slot_stride, 0, none_slot) }
             si += 1
         }
     }
@@ -1575,8 +1634,8 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
         if paths_addr != 0 {
             let mut si: i64 = 0
             while si < total_slots {
-                let slot = unsafe { ptr_load[Option[Result[DomainBytes, BytesErr]]](paths_addr + si * slot_stride, 0) }
-                if let Some(entry) = slot {
+                let slot = unsafe { ptr_load[KovaObsShardResult](paths_addr + si * slot_stride, 0) }
+                if let Some(entry) = slot.path {
                     match entry { Ok(b) => { b.drop() }, Err(_) => {}, }
                 }
                 si += 1
@@ -1608,12 +1667,14 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
             let shard_arena = ArenaMgr.unbounded()
             let mut ok = false
             let mut res_raw = ""
+            let started = unsafe { kova_obs_mono_ns() }
             with (mem: shard_arena) {
                 match qbuild_emit_and_publish_task(cfg, task) {
                     Ok(p) => { ok = true; res_raw = p },
                     Err(e) => { ok = false; res_raw = e },
                 }
             }
+            kova_obs_slow_unit(task.key, unsafe { kova_obs_mono_ns() } - started)
             let detached = copy_string(res_raw)
             shard_arena.destroy()
             if !ok { return Err(detached) }
@@ -1654,8 +1715,9 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
     let mut ti: i64 = 0
     while ti < count {
         let out_slot = tasks.index_get(ti).out_slot
-        let slot = unsafe { ptr_load[Option[Result[DomainBytes, BytesErr]]](paths_addr + out_slot * slot_stride, 0) }
-        let path = if let Some(entry) = slot {
+        let slot = unsafe { ptr_load[KovaObsShardResult](paths_addr + out_slot * slot_stride, 0) }
+        kova_obs_slow_unit(tasks.index_get(ti).key, slot.elapsed_ns)
+        let path = if let Some(entry) = slot.path {
             match entry {
                 Ok(bytes) => bytes.to_str() catch { return Err("cannot read emitted shard object path") },
                 Err(_) => { return Err("cannot retain emitted shard object path") },
@@ -1902,6 +1964,8 @@ pub fn kova_query_build_eligible(plan: DriverCommandPlan) -> bool {
 
 @allow(W1210, reason: "Zero-KIR query build arena retires immediately after command completion")
 pub fn kova_query_build_dispatch(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
+    let recording = kova_obs_compiler_start()
+    defer kova_obs_compiler_finish(recording)
     let arena = ArenaMgr.unbounded()
     defer arena.destroy()
     return with (mem: arena) {
@@ -2036,6 +2100,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
             input, out_abs_early, compiler_exe, link_kind_early, cfg_early, libraries_str, libc_mode,
         )
         if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key_early, output_early) {
+            kova_obs_cache_stat(mf_hits, 0)
             if link_kind_early == 1 { kova_obs_cached_symbols(output_early, obs_mode, release_symbols) }
             if unsafe { keel_env_get("KOVA_ZERO_KIR_TRACE") } == "1" {
                 let _ = stage1_stderr(
@@ -2147,8 +2212,19 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         exec_opts.lower_ctx = cfg_addr
     }
 
-    let rep = execute_dag_incremental(db, exec_opts) catch err_msg { return qbuild_err(err_msg) }
+    let hir_start = kova_obs_phase_begin(3, db.pkgs.len())
+    let rep = execute_dag_incremental(db, exec_opts) catch err_msg {
+        kova_obs_phase_end(3, hir_start)
+        return qbuild_err(err_msg)
+    }
+    kova_obs_phase_end(3, hir_start)
     defer rep.destroy()
+    // Worker timings are already collected by the DAG. Publish on the bound driver thread.
+    for pkg in rep.pkgs {
+        let frontend = pkg.frontend_done_ns - pkg.frontend_start_ns
+        let backend = pkg.backend_done_ns - pkg.backend_start_ns
+        if frontend + backend > 0 { kova_obs_slow_unit(pkg.pkg_name, builtin.lossy_to[u64](frontend + backend)) }
+    }
     let check_json = plan.command == "check" && driver_option(plan, "--format") == Some("json")
     if rep.total_errors > 0 {
         if check_json { qbuild_check_json(db, rep, input); return 1 }
@@ -2226,6 +2302,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     }
     let total_hits = rep.cas_hits + extra_hits
     let total_misses = rep.cas_misses + extra_misses
+    kova_obs_cache_stat(total_hits, total_misses)
     if objects.len() == 0 { return qbuild_err("no object files produced by zero-KIR build") }
 
     let roots = host_llvm_default_roots()
