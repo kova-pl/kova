@@ -25,7 +25,8 @@ pub enum BytesErr {
 
 // Reserve the bytes_t ABI descriptor in the same allocation as the payload.
 // Native I/O borrows this prefix only for the call and may never resize it.
-const BYTES_PREFIX: i64 = 40
+// A private word after bytes_t tracks initialized storage beyond count.
+const BYTES_PREFIX: i64 = 48
 
 @lang("bytes")
 @unique
@@ -101,24 +102,66 @@ impl Bytes {
         return buffer_slice[u8](self.data, self.count)
     }
 
+    fn header(self) -> i64 {
+        if self.capacity() == 0 { return 0 }
+        return self.data - BYTES_PREFIX
+    }
+
+    // Writes through a raw pointer cannot be distinguished from untouched
+    // storage at set_len time. Initialize the exposed range before lending it.
+    fn initialize_to(self, end: i64) -> void {
+        if end <= self.count { return }
+        let initialized = unsafe { ptr_load[i64](self.data - 8, 0) }
+        let start = if initialized > self.count { initialized } else { self.count }
+        if end > start {
+            unsafe {
+                let _ = memset(self.data + start, 0, end - start)
+                ptr_store[i64](self.data - 8, 0, end)
+            }
+        }
+    }
+
     pub fn as_mut_ptr(mut self) -> *mut u8 {
+        self.initialize_to(self.capacity())
         let address = if self.capacity() == 0 { 0 } else { self.data }
         return unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](address)) }
     }
 
     /// Null for zero capacity. Native writers must publish progress via set_len.
     pub fn runtime_handle(self) -> i64 {
-        if self.capacity() == 0 { return 0 }
-        return self.data - BYTES_PREFIX
+        self.initialize_to(self.capacity())
+        return self.header()
     }
 
-    /// Storage is zeroed on growth. Truncation retains previously written bytes.
+    /// Preserve previously written bytes and zero newly exposed storage.
     pub fn set_len(mut self, length: i64) -> void {
         assert_msg(length >= 0 && length <= self.capacity(), "Bytes length exceeds capacity")
+        self.initialize_to(length)
+        self.publish_len(length)
+    }
+
+    fn publish_len(mut self, length: i64) -> void {
+        if length < self.count {
+            unsafe {
+                if self.count > ptr_load[i64](self.data - 8, 0) {
+                    ptr_store[i64](self.data - 8, 0, self.count)
+                }
+            }
+        }
         self.count = length
         if self.capacity() > 0 {
-            unsafe { ptr_store[usize](self.runtime_handle(), 1, builtin.lossy_to[usize](length)) }
+            unsafe { ptr_store[usize](self.header(), 1, builtin.lossy_to[usize](length)) }
         }
+    }
+
+    /// Unlike set_len, zero the entire extension, including truncated bytes.
+    pub fn resize(mut self, length: i64) -> Result[void, BytesErr] {
+        self.grow(length) catch kind { return Err(kind) }
+        if length > self.count {
+            unsafe { let _ = memset(self.data + self.count, 0, length - self.count) }
+        }
+        self.publish_len(length)
+        return Ok(void)
     }
 
     pub fn clear(mut self) -> void { self.set_len(0) }
@@ -143,7 +186,7 @@ impl Bytes {
         return self.grow(builtin.lossy_to[i64](capacity))
     }
 
-    // One allocation and O(capacity) work. No owner state changes on error.
+    // One allocation and O(initialized length) work. No owner state changes on error.
     fn grow(mut self, capacity: i64) -> Result[void, BytesErr] {
         if capacity < 0 { return Err(BytesErr.InvalidCapacity) }
         let cap = self.capacity()
@@ -151,18 +194,22 @@ impl Bytes {
         let limit = buffer_limit(1, 8) - BYTES_PREFIX
         if capacity > limit { return Err(BytesErr.CapacityExceeded) }
         let next = if cap <= limit / 2 && capacity < cap * 2 { cap * 2 } else { capacity }
-        let old = self.runtime_handle()
+        let old = self.header()
         let manager = buffer_manager(if cap == 0 { self.data } else { old }, self.tagged)
         let header = buffer_alloc(manager, next + BYTES_PREFIX, 8)
         if header == 0 { return Err(BytesErr.OutOfMemory) }
         let data = header + BYTES_PREFIX
-        buffer_copy(data, self.data, cap)
+        let retained = if cap == 0 { 0 } else { unsafe { ptr_load[i64](self.data - 8, 0) } }
+        let initialized = if retained > self.count { retained } else { self.count }
+        if initialized > 0 { buffer_copy(data, self.data, initialized) }
         unsafe {
-            let _ = memset(data + cap, 0, next - cap)
-            let _ = memset(header, 0, BYTES_PREFIX)
+            ptr_store[i64](data - 8, 0, initialized)
             ptr_store[usize](header, 0, builtin.lossy_to[usize](data))
             ptr_store[usize](header, 1, builtin.lossy_to[usize](self.count))
             ptr_store[usize](header, 2, builtin.lossy_to[usize](next))
+            // Native code borrows this descriptor regardless of the manager.
+            ptr_store[usize](header, 3, 0)
+            ptr_store[u8](header, 4 * sizeof[usize](), 0)
         }
         buffer_free(old, self.tagged, 8)
         self.data = data
@@ -173,7 +220,7 @@ impl Bytes {
     pub fn push_byte(mut self, byte: u8) -> Result[void, BytesErr] {
         self.try_reserve(1) catch kind { return Err(kind) }
         unsafe { ptr_store[u8](self.data, self.count, byte) }
-        self.set_len(self.count + 1)
+        self.publish_len(self.count + 1)
         return Ok(void)
     }
 
@@ -196,7 +243,7 @@ impl Bytes {
         self.try_reserve(builtin.lossy_to[usize](size)) catch kind { return Err(kind) }
         let src = if offset >= 0 && offset < self.count { self.data + offset } else { address }
         buffer_copy(self.data + self.count, src, size)
-        self.set_len(self.count + size)
+        self.publish_len(self.count + size)
         return Ok(void)
     }
 
@@ -261,14 +308,14 @@ impl Bytes {
 
     pub fn index_of_byte(self, byte: u8, start: i64) -> Option[i64] {
         if self.count == 0 { return None }
-        let index = unsafe { keel_bytes_index_of_byte(self.runtime_handle(), builtin.to[i64](byte), start) }
+        let index = unsafe { keel_bytes_index_of_byte(self.header(), builtin.to[i64](byte), start) }
         if index < 0 { return None }
         return Some(index)
     }
 
     pub fn to_str(self) -> Result[String, BytesErr] {
         if self.count == 0 { return Ok("") }
-        let snapshot = unsafe { keel_bytes_snapshot_text(self.runtime_handle()) }
+        let snapshot = unsafe { keel_bytes_snapshot_text(self.header()) }
         if snapshot.status == 0 {
             let words = snapshot.words[0..3]
             let address = unsafe { builtin.addr(words.as_ptr()) }
@@ -281,6 +328,6 @@ impl Bytes {
 
 impl Drop for Bytes {
     fn drop(move self) -> void {
-        buffer_destroy(if self.capacity() == 0 { self.data } else { self.runtime_handle() }, self.tagged, 8)
+        buffer_destroy(if self.capacity() == 0 { self.data } else { self.header() }, self.tagged, 8)
     }
 }
