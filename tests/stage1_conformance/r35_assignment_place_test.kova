@@ -1,0 +1,257 @@
+//! Conformance tests for projected assignment place mutability & mutable capture upgrade (R35 PR-04 / F5).
+package r35_assignment_place_tests
+
+import stage1.kova_hir_pool.{
+    HirTargetLayout, PkgExports,
+    HIR_NONE, hir_i64,
+}
+import stage1.kova_hir_model.{
+    TypedHir,
+    HIR_CAP_BORROW, HIR_CAP_BORROW_MUT,
+    HIR_INVOKE_SHARED, HIR_INVOKE_EXCLUSIVE,
+}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn assert_no_hir_errors(hir: TypedHir, label: String) {
+    if hir.error_count() > 0 {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            unsafe { keel_eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg) }
+            i += 1
+        }
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+    }
+}
+
+@test("1. immutable struct field and array index assignments report E0203")
+fn test_immutable_struct_field_and_array_index_rejected() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let bad_field_src = "package r35.immut_field\n" +
+        "struct Point { pub x: i64, pub y: i64 }\n" +
+        "fn bad() {\n" +
+        "    let p = Point { x: 1, y: 2 }\n" +
+        "    p.x = 3\n" +
+        "}\n"
+    let hir1 = lower_source_to_hir(bad_field_src, "immut_field.kova", 1, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_msg(hir1.diags.has_code("E0203"), "expected E0203 for assigning to immutable struct field")
+
+    let bad_arr_src = "package r35.immut_arr\n" +
+        "fn bad() {\n" +
+        "    let arr: [i64; 2] = [1, 2]\n" +
+        "    arr[0] = 9\n" +
+        "}\n"
+    let hir2 = lower_source_to_hir(bad_arr_src, "immut_arr.kova", 2, empty_exp, HirTargetLayout.host_default())
+    defer hir2.destroy()
+    assert_msg(hir2.diags.has_code("E0203"), "expected E0203 for assigning to immutable array element")
+}
+
+@test("2. nested s.items[0].value mutability and let mut writes")
+fn test_nested_projection_and_let_mut_writes() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let bad_nested_src = "package r35.nested_immut\n" +
+        "struct Item { pub value: i64 }\n" +
+        "struct Bag { pub items: [Item; 2] }\n" +
+        "fn bad() {\n" +
+        "    let s = Bag { items: [Item { value: 1 }, Item { value: 2 }] }\n" +
+        "    s.items[0].value = 42\n" +
+        "}\n"
+    let hir_bad = lower_source_to_hir(bad_nested_src, "nested_immut.kova", 3, empty_exp, HirTargetLayout.host_default())
+    defer hir_bad.destroy()
+    assert_msg(hir_bad.diags.has_code("E0203"), "expected E0203 for assigning to immutable s.items[0].value")
+
+    let ok_mut_src = "package r35.nested_mut\n" +
+        "struct Item { pub value: i64 }\n" +
+        "struct Bag { pub items: [Item; 2], pub count: i64 }\n" +
+        "fn ok() -> i64 {\n" +
+        "    let mut s = Bag { items: [Item { value: 1 }, Item { value: 2 }], count: 0 }\n" +
+        "    s.count = 1\n" +
+        "    s.items[0] = Item { value: 10 }\n" +
+        "    s.items[0].value = 42\n" +
+        "    let mut arr: [i64; 2] = [1, 2]\n" +
+        "    arr[1] = 7\n" +
+        "    return s.items[0].value + s.count + arr[1]\n" +
+        "}\n"
+    let hir_ok = lower_source_to_hir(ok_mut_src, "nested_mut.kova", 4, empty_exp, HirTargetLayout.host_default())
+    defer hir_ok.destroy()
+    assert_no_hir_errors(hir_ok, "nested_mut")
+}
+
+@test("3. read-only slice writes rejected with E0203 and mutable slice element writes succeed")
+fn test_slice_mutability_boundaries() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Even a `let mut` binding holding a read-only `[]i64` cannot write elements.
+    let bad_ro_slice_src = "package r35.ro_slice\n" +
+        "fn bad(s: []i64) {\n" +
+        "    let mut local_s: []i64 = s\n" +
+        "    local_s[0] = 5\n" +
+        "}\n"
+    let hir_bad = lower_source_to_hir(bad_ro_slice_src, "ro_slice.kova", 5, empty_exp, HirTargetLayout.host_default())
+    defer hir_bad.destroy()
+    assert_msg(hir_bad.diags.has_code("E0203"), "expected E0203 for writing into read-only slice")
+
+    // Mutable slice `[]mut T` allows element and nested field writes without rebinding the slice itself.
+    let ok_mut_slice_src = "package r35.mut_slice\n" +
+        "struct Item { pub value: i64 }\n" +
+        "struct Holder { pub items: []mut Item }\n" +
+        "fn ok(xs: []mut i64, h: Holder) -> i64 {\n" +
+        "    xs[0] = 11\n" +
+        "    h.items[0].value = 22\n" +
+        "    return xs[0] + h.items[0].value\n" +
+        "}\n"
+    let hir_ok = lower_source_to_hir(ok_mut_slice_src, "mut_slice.kova", 6, empty_exp, HirTargetLayout.host_default())
+    defer hir_ok.destroy()
+    assert_no_hir_errors(hir_ok, "mut_slice")
+}
+
+@test("4. shared/frozen refs denied and pointer field replacement vs write-through distinguished")
+fn test_ref_and_pointer_permission_boundaries() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let bad_shared_ref_src = "package r35.shared_ref\n" +
+        "struct Node { pub val: i64 }\n" +
+        "fn bad(r: ref Node) {\n" +
+        "    r.val = 1\n" +
+        "}\n"
+    let hir_sr = lower_source_to_hir(bad_shared_ref_src, "shared_ref.kova", 7, empty_exp, HirTargetLayout.host_default())
+    defer hir_sr.destroy()
+    assert_msg(hir_sr.diags.has_code("E0203"), "expected E0203 for writing through shared ref")
+
+    let bad_frozen_ref_src = "package r35.frozen_ref\n" +
+        "struct Node { pub val: i64 }\n" +
+        "fn bad(r: ref frozen Node) {\n" +
+        "    r.val = 1\n" +
+        "}\n"
+    let hir_fr = lower_source_to_hir(bad_frozen_ref_src, "frozen_ref.kova", 8, empty_exp, HirTargetLayout.host_default())
+    defer hir_fr.destroy()
+    assert_msg(hir_fr.diags.has_code("E0203"), "expected E0203 for writing through frozen ref")
+
+    // Replacing a `*mut` field on an immutable struct must be rejected with E0203.
+    let bad_replace_ptr_field_src = "package r35.replace_ptr_field\n" +
+        "struct Node { pub val: i64 }\n" +
+        "struct Holder { pub p: *mut Node }\n" +
+        "fn bad(h: Holder, other: *mut Node) {\n" +
+        "    h.p = other\n" +
+        "}\n"
+    let hir_rpf = lower_source_to_hir(bad_replace_ptr_field_src, "replace_ptr_field.kova", 9, empty_exp, HirTargetLayout.host_default())
+    defer hir_rpf.destroy()
+    assert_msg(hir_rpf.diags.has_code("E0203"), "expected E0203 when replacing pointer field on immutable struct")
+
+    // Writing through an immutable `*Node` pointer must be rejected even on a mutable struct.
+    let bad_const_ptr_write_src = "package r35.const_ptr_write\n" +
+        "struct Node { pub val: i64 }\n" +
+        "struct Holder { pub cp: *Node }\n" +
+        "fn bad(mut h: Holder) {\n" +
+        "    h.cp.val = 10\n" +
+        "}\n"
+    let hir_cpw = lower_source_to_hir(bad_const_ptr_write_src, "const_ptr_write.kova", 10, empty_exp, HirTargetLayout.host_default())
+    defer hir_cpw.destroy()
+    assert_msg(hir_cpw.diags.has_code("E0203"), "expected E0203 when writing through immutable pointer")
+
+    // Writing through `*mut Node` (auto-deref or explicit deref) and `ref mut Node` succeeds even when holder is immutable.
+    let ok_ptr_ref_src = "package r35.ptr_ref_ok\n" +
+        "struct Node { pub val: i64 }\n" +
+        "struct Holder { pub p: *mut Node }\n" +
+        "fn ok(h: Holder, mut mh: Holder, other: *mut Node, r: ref mut Node) {\n" +
+        "    h.p.val = 10\n" +
+        "    (*h.p).val = 11\n" +
+        "    mh.p = other\n" +
+        "    r.val = 12\n" +
+        "}\n"
+    let hir_ok = lower_source_to_hir(ok_ptr_ref_src, "ptr_ref_ok.kova", 11, empty_exp, HirTargetLayout.host_default())
+    defer hir_ok.destroy()
+    assert_no_hir_errors(hir_ok, "ptr_ref_ok")
+}
+
+@test("5. closure writing outer field/array upgrades capture to by_mut, EXCLUSIVE, !Send and triggers E0945 on spawn")
+fn test_closure_projected_mut_capture_and_spawn_e0945() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package r35.closure_cap\n" +
+        "struct Item { pub value: i64 }\n" +
+        "struct State { pub items: [Item; 2], pub count: i64 }\n" +
+        "fn test_caps() -> i64 {\n" +
+        "    let mut st = State { items: [Item { value: 1 }, Item { value: 2 }], count: 0 }\n" +
+        "    // Closure 0: read-only projection must remain SHARED & Send (by_mut == false)\n" +
+        "    let reader = || -> i64 { return st.items[0].value + st.count }\n" +
+        "    // Closure 1: field write must upgrade capture to by_mut=true, EXCLUSIVE, is_send=false\n" +
+        "    let mut field_writer = || { st.count = st.count + 1 }\n" +
+        "    // Closure 2: nested array/field write must upgrade capture and fail spawn with E0945\n" +
+        "    let mut nested_writer = || { st.items[0].value = 99 }\n" +
+        "    spawn(field_writer)\n" +
+        "    spawn(nested_writer)\n" +
+        "    return reader()\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "closure_cap.kova", 12, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+
+    assert_msg(hir.diags.has_code("E0945"), "expected E0945 when passing exclusive projected-mut closure to spawn")
+    assert_msg(hir.closures.len() >= 3, "expected 3 synthesized closures")
+
+    // Closure 0: read-only projection stays shared & Send
+    let c0 = hir.closures.index_get(0)
+    assert_eq(c0.capture_mode, HIR_CAP_BORROW)
+    assert_eq(c0.invoke_mode, HIR_INVOKE_SHARED)
+    assert(c0.is_send)
+    assert_msg(c0.capture_len >= 1, "reader should capture st")
+    let cap0 = hir.captures.index_get(hir_i64(c0.capture_start))
+    assert(!cap0.by_mut)
+
+    // Closure 1: field write -> by_mut=true, EXCLUSIVE, is_send=false
+    let c1 = hir.closures.index_get(1)
+    assert_eq(c1.capture_mode, HIR_CAP_BORROW_MUT)
+    assert_eq(c1.invoke_mode, HIR_INVOKE_EXCLUSIVE)
+    assert(!c1.is_send)
+    assert_msg(c1.capture_len >= 1, "field_writer should capture st")
+    let cap1 = hir.captures.index_get(hir_i64(c1.capture_start))
+    assert(cap1.by_mut)
+
+    // Closure 2: nested array/field write -> by_mut=true, EXCLUSIVE, is_send=false
+    let c2 = hir.closures.index_get(2)
+    assert_eq(c2.capture_mode, HIR_CAP_BORROW_MUT)
+    assert_eq(c2.invoke_mode, HIR_INVOKE_EXCLUSIVE)
+    assert(!c2.is_send)
+    assert_msg(c2.capture_len >= 1, "nested_writer should capture st")
+    let cap2 = hir.captures.index_get(hir_i64(c2.capture_start))
+    assert(cap2.by_mut)
+}
+
+@test("6. inner shadowed local write does not erroneously capture outer local by_mut")
+fn test_shadowed_local_write_does_not_capture_outer() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package r35.shadow_cap\n" +
+        "struct Counter { pub n: i64 }\n" +
+        "fn ok() {\n" +
+        "    let mut c = Counter { n: 0 }\n" +
+        "    let worker = || -> i64 {\n" +
+        "        let mut c = Counter { n: 10 }\n" +
+        "        c.n = 20\n" +
+        "        return c.n\n" +
+        "    }\n" +
+        "    spawn(worker)\n" +
+        "    let _ = c.n\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "shadow_cap.kova", 13, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+
+    assert_no_hir_errors(hir, "shadow_cap")
+    assert_msg(hir.closures.len() >= 1, "expected 1 synthesized closure")
+    let c0 = hir.closures.index_get(0)
+    assert_eq(c0.capture_len, 0)
+    assert_eq(c0.invoke_mode, HIR_INVOKE_SHARED)
+    assert(c0.is_send)
+}
