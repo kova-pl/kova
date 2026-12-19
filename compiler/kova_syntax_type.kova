@@ -96,30 +96,84 @@ pub fn parse_annotations(p: SyntaxParser) -> u32 {
 
 // ── Const Expression Fallback (when expr_hook is unset) ───────────────────────
 
+fn is_type_recovery_stop_token(p: SyntaxParser) -> bool {
+    let k = p.peek_kind()
+    if k == TOK_EOF || k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_RBRACE ||
+        k == TOK_LBRACE || k == TOK_COMMA || k == TOK_SEMI || k == TOK_EQ || k == TOK_AT {
+        return true
+    }
+    if k == TOK_IDENT && syntax_is_decl_sync_kw(p.peek_text()) {
+        return true
+    }
+    return false
+}
+
 fn parse_type_const_expr(p: SyntaxParser) -> u32 {
     if let Some(hook) = p.expr_hook {
         return hook(p, 1, false, false)
     }
     let start = p.pos()
-    let k = p.peek_kind()
-    if k == TOK_MINUS {
+    let minus_starts = DomainVec[i64].with_capacity(4)
+    defer minus_starts.destroy()
+    let mut entered: i64 = 0
+    let mut exceeded = false
+    while p.peek_kind() == TOK_MINUS {
+        if !exceeded {
+            if !p.enter_expr() {
+                exceeded = true
+            } else {
+                entered += 1
+                minus_starts.push(p.pos())
+            }
+        }
         p.advance()
-        let inner = parse_type_const_expr(p)
-        let op_id = p.arena.intern_str("-")
-        return p.arena.alloc_node(AST_EXPR_UNARY, AST_FLAG_NONE, p.span_from(start), syn_to_u32(TOK_MINUS), inner, op_id, 0)
     }
+    if exceeded {
+        while entered > 0 {
+            p.leave_expr()
+            entered -= 1
+        }
+        if p.peek_kind() == TOK_INT || (p.peek_kind() == TOK_IDENT && !syntax_is_decl_sync_kw(p.peek_text())) {
+            p.advance()
+        }
+        return p.arena.alloc_node(AST_ERROR_EXPR, AST_FLAG_NONE, p.span_from(start), 0, 0, 0, 0)
+    }
+    if !p.enter_expr() {
+        while entered > 0 {
+            p.leave_expr()
+            entered -= 1
+        }
+        if !is_type_recovery_stop_token(p) {
+            p.advance()
+        }
+        return p.arena.alloc_node(AST_ERROR_EXPR, AST_FLAG_NONE, p.span_from(start), 0, 0, 0, 0)
+    }
+    entered += 1
+    let atom_start = p.pos()
+    let k = p.peek_kind()
+    let mut value: u32 = AST_NONE
     if k == TOK_INT {
         let s = p.arena.intern_str(p.peek_text())
         p.advance()
-        return p.arena.alloc_node(AST_EXPR_INT, AST_FLAG_NONE, p.span_from(start), s, 0, 0, 0)
-    }
-    if k == TOK_IDENT {
+        value = p.arena.alloc_node(AST_EXPR_INT, AST_FLAG_NONE, p.span_from(atom_start), s, 0, 0, 0)
+    } else if k == TOK_IDENT {
         let s = p.arena.intern_str(p.peek_text())
         p.advance()
-        return p.arena.alloc_node(AST_EXPR_IDENT, AST_FLAG_NONE, p.span_from(start), s, 0, 0, 0)
+        value = p.arena.alloc_node(AST_EXPR_IDENT, AST_FLAG_NONE, p.span_from(atom_start), s, 0, 0, 0)
+    } else {
+        p.error_at(atom_start, "E0120", "expected a constant expression in type")
+        value = p.arena.alloc_node(AST_ERROR_EXPR, AST_FLAG_NONE, p.span_from(atom_start), 0, 0, 0, 0)
     }
-    p.error_at(start, "E0120", "expected a constant expression in type")
-    return p.arena.alloc_node(AST_ERROR_EXPR, AST_FLAG_NONE, p.span_from(start), 0, 0, 0, 0)
+    while minus_starts.len() > 0 {
+        let Some(m_start) = minus_starts.pop() else { break }
+        let op_id = p.arena.intern_str("-")
+        value = p.arena.alloc_node(AST_EXPR_UNARY, AST_FLAG_NONE, p.span_from(m_start), syn_to_u32(TOK_MINUS), value, op_id, 0)
+    }
+    while entered > 0 {
+        p.leave_expr()
+        entered -= 1
+    }
+    return value
 }
 
 // ── Lookahead Helpers ─────────────────────────────────────────────────────────
@@ -309,6 +363,9 @@ fn parse_type_arg_list(p: SyntaxParser) -> (u32, u32) {
 pub fn syn_parse_primary_type(p: SyntaxParser) -> u32 {
     let start = p.pos()
     if !p.enter_type() {
+        if !is_type_recovery_stop_token(p) {
+            p.advance()
+        }
         return p.arena.alloc_node(AST_ERROR_TYPE, AST_FLAG_NONE, p.span_from(start), 0, 0, 0, 0)
     }
     defer p.leave_type()
@@ -440,25 +497,40 @@ pub fn syn_parse_primary_type(p: SyntaxParser) -> u32 {
     return p.arena.alloc_node(AST_TYPE_NAMED, flags, p.span_from(start), name_id, args_start, args_len, 0)
 }
 
-pub fn syn_parse_type(p: SyntaxParser) -> u32 {
+fn parse_union_type(p: SyntaxParser) -> u32 {
     let start = p.pos()
     let first = syn_parse_primary_type(p)
-    let mut result = first
-    if p.peek_kind() == TOK_PIPE {
-        let members = DomainVec[u32].with_capacity(4)
-        defer members.destroy()
-        members.push(first)
-        while p.consume_kind(TOK_PIPE) {
-            members.push(syn_parse_primary_type(p))
+    if p.peek_kind() != TOK_PIPE {
+        return first
+    }
+    let members = DomainVec[u32].with_capacity(4)
+    defer members.destroy()
+    members.push(first)
+    while p.consume_kind(TOK_PIPE) {
+        let before = p.pos()
+        members.push(syn_parse_primary_type(p))
+        if p.pos() == before { break }
+    }
+    let m_len = syn_to_u32(members.len())
+    let m_start = p.arena.push_extra_vec(members)
+    return p.arena.alloc_node(AST_TYPE_UNION, AST_FLAG_NONE, p.span_from(start), m_start, m_len, 0, 0)
+}
+
+pub fn syn_parse_type(p: SyntaxParser) -> u32 {
+    let start = p.pos()
+    let result = parse_union_type(p)
+    if p.peek_kind() != TOK_BANG {
+        return result
+    }
+    let mut reported = false
+    while p.consume_kind(TOK_BANG) {
+        if !reported {
+            p.error_at(p.pos() - 1, "E0121", "legacy error-union syntax `T ! E` was removed; use `Result[T, E]`")
+            reported = true
         }
-        let m_len = syn_to_u32(members.len())
-        let m_start = p.arena.push_extra_vec(members)
-        result = p.arena.alloc_node(AST_TYPE_UNION, AST_FLAG_NONE, p.span_from(start), m_start, m_len, 0, 0)
+        let before = p.pos()
+        let _rhs = parse_union_type(p)
+        if p.pos() == before { break }
     }
-    if p.consume_kind(TOK_BANG) {
-        p.error_at(p.pos() - 1, "E0121", "legacy error-union syntax `T ! E` was removed; use `Result[T, E]`")
-        let _rhs = syn_parse_type(p)
-        return p.arena.alloc_node(AST_ERROR_TYPE, AST_FLAG_NONE, p.span_from(start), result, 0, 0, 0)
-    }
-    return result
+    return p.arena.alloc_node(AST_ERROR_TYPE, AST_FLAG_NONE, p.span_from(start), result, 0, 0, 0)
 }
