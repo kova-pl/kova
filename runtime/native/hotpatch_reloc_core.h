@@ -150,7 +150,7 @@ typedef struct keel_hp_sec_map {
 
 typedef struct keel_hp_stub_slot {
     uint32_t sym_idx;
-    int64_t addend;
+    uint64_t stub_target;
     uint64_t stub_offset;
     uint64_t got_offset;
     int has_stub;
@@ -270,6 +270,115 @@ static uint64_t keel_hp_lookup_export(
     for (i = 0; i < count; ++i) {
         if (strncmp(exports[i].name, name, 64) == 0) return exports[i].addr;
         if (name[0] == '_' && strncmp(exports[i].name, name + 1, 64) == 0) return exports[i].addr;
+    }
+    return 0;
+}
+
+static int32_t keel_hp_resolve_reloc_symbol(
+    const keel_hp_elf64_sym_t *sym,
+    uint16_t e_shnum,
+    const int32_t *sh_to_map,
+    const keel_hp_sec_map_t *sec_maps,
+    uint64_t remote_base,
+    const char *strtab,
+    size_t strtab_len,
+    const keel_hp_wire_export_t *exports,
+    uint32_t exp_count,
+    uint64_t *out_sym_addr,
+    char *err_buf,
+    size_t err_cap)
+{
+    if (sym->st_shndx == 0 /* SHN_UNDEF */) {
+        const char *nm = keel_hp_cstr_at(strtab, strtab_len, sym->st_name);
+        uint64_t addr = keel_hp_lookup_export(exports, exp_count, nm);
+        if (addr == 0) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "unresolved target symbol: %s", nm);
+            keel_hp_set_err(err_buf, err_cap, msg);
+            return 7;
+        }
+        *out_sym_addr = addr;
+        return 0;
+    }
+    if (sym->st_shndx == 0xFFF1u /* SHN_ABS */) {
+        *out_sym_addr = sym->st_value;
+        return 0;
+    }
+    if (sym->st_shndx < e_shnum && sh_to_map[sym->st_shndx] >= 0) {
+        *out_sym_addr = remote_base +
+                        sec_maps[sh_to_map[sym->st_shndx]].slab_offset +
+                        sym->st_value;
+        return 0;
+    }
+    keel_hp_set_err(err_buf, err_cap, "relocation references unmapped section");
+    return 7;
+}
+
+static uint64_t keel_hp_reloc_value_target(uint64_t sym_addr, int64_t addend) {
+    return sym_addr + (uint64_t)addend;
+}
+
+/*
+ * Logical execution target for an x86-64 4-byte PC-relative branch relocation
+ * (R_X86_64_PC32 / R_X86_64_PLT32). At patch site P, RIP after the 4-byte
+ * displacement is P + 4, so direct encoding (S + A - P) lands at S + A + 4.
+ */
+static uint64_t keel_hp_branch_logical_target(uint64_t sym_addr, int64_t addend) {
+    return sym_addr + (uint64_t)addend + 4u;
+}
+
+/*
+ * Encode a 4-byte PC-relative displacement at patch_addr (next RIP = patch_addr + 4)
+ * that transfers control directly to target_addr.
+ */
+static int64_t keel_hp_encode_rel32_to_target(uint64_t target_addr, uint64_t patch_addr) {
+    return (int64_t)(target_addr - (patch_addr + 4u));
+}
+
+static int32_t keel_hp_get_or_emit_jump_island(
+    keel_hp_stub_slot_t *stubs,
+    size_t *num_stubs,
+    uint64_t max_relocs,
+    uint8_t *slab_buf,
+    uint64_t *next_stub_off,
+    uint32_t sym_i,
+    uint64_t logical_target,
+    uint64_t *out_stub_off,
+    char *err_buf,
+    size_t err_cap)
+{
+    size_t si_k;
+    for (si_k = 0; si_k < *num_stubs; ++si_k) {
+        if (stubs[si_k].has_stub &&
+            stubs[si_k].stub_target == logical_target) {
+            *out_stub_off = stubs[si_k].stub_offset;
+            return 0;
+        }
+    }
+    if ((uint64_t)(*num_stubs) >= max_relocs) {
+        keel_hp_set_err(err_buf, err_cap, "jump island table exhausted");
+        return 6;
+    }
+    {
+        /* Synthesize 64-bit jump island: jmp qword ptr [rip + 0]; .quad logical_target */
+        uint64_t stub_off = *next_stub_off;
+        uint8_t *sp = slab_buf + (size_t)stub_off;
+        *next_stub_off += 16u;
+        sp[0] = 0xFF;
+        sp[1] = 0x25;
+        sp[2] = 0x00;
+        sp[3] = 0x00;
+        sp[4] = 0x00;
+        sp[5] = 0x00;
+        memcpy(sp + 6, &logical_target, 8);
+        sp[14] = 0x90;
+        sp[15] = 0x90;
+        stubs[*num_stubs].sym_idx = sym_i;
+        stubs[*num_stubs].stub_target = logical_target;
+        stubs[*num_stubs].stub_offset = stub_off;
+        stubs[*num_stubs].has_stub = 1;
+        (*num_stubs)++;
+        *out_stub_off = stub_off;
     }
     return 0;
 }
@@ -705,26 +814,15 @@ static int32_t keel_hp_relocate_object_uds(
                     keel_hp_elf64_sym_t sym;
                     keel_hp_read_sym(obj, sym_sh.sh_offset, sym_i, &sym);
                     uint64_t sym_addr = 0;
-                    if (sym.st_shndx == 0 /* SHN_UNDEF */) {
-                        const char *nm = keel_hp_cstr_at(strtab, strtab_len, sym.st_name);
-                        sym_addr = keel_hp_lookup_export(exports, exp_count, nm);
-                        if (sym_addr == 0) {
-                            char msg[256];
-                            snprintf(msg, sizeof(msg), "unresolved target symbol: %s", nm);
-                            keel_hp_set_err(err_buf, err_cap, msg);
-                            rc = 7;
+                    {
+                        int32_t sym_rc = keel_hp_resolve_reloc_symbol(
+                            &sym, eh.e_shnum, sh_to_map, sec_maps, rresp.remote_base,
+                            strtab, strtab_len, exports, exp_count,
+                            &sym_addr, err_buf, err_cap);
+                        if (sym_rc != 0) {
+                            rc = sym_rc;
                             goto cleanup;
                         }
-                    } else if (sym.st_shndx == 0xFFF1u /* SHN_ABS */) {
-                        sym_addr = sym.st_value;
-                    } else if (sym.st_shndx < eh.e_shnum && sh_to_map[sym.st_shndx] >= 0) {
-                        sym_addr = rresp.remote_base +
-                                   sec_maps[sh_to_map[sym.st_shndx]].slab_offset +
-                                   sym.st_value;
-                    } else {
-                        keel_hp_set_err(err_buf, err_cap, "relocation references unmapped section");
-                        rc = 7;
-                        goto cleanup;
                     }
 
                     uint64_t patch_off = tmap->slab_offset + rel.r_offset;
@@ -737,7 +835,7 @@ static int32_t keel_hp_relocate_object_uds(
                             rc = 6;
                             goto cleanup;
                         }
-                        uint64_t val = sym_addr + (uint64_t)rel.r_addend;
+                        uint64_t val = keel_hp_reloc_value_target(sym_addr, rel.r_addend);
                         memcpy(patch_ptr, &val, 8);
                     } else if (rtype == 2 /* R_X86_64_PC32 */ || rtype == 4 /* R_X86_64_PLT32 */) {
                         if (!keel_hp_range_in_bounds(rel.r_offset, 4u, tmap->size)) {
@@ -745,47 +843,18 @@ static int32_t keel_hp_relocate_object_uds(
                             rc = 6;
                             goto cleanup;
                         }
-                        int64_t delta = (int64_t)((sym_addr + (uint64_t)rel.r_addend) - P);
+                        uint64_t logical_target = keel_hp_branch_logical_target(sym_addr, rel.r_addend);
+                        int64_t delta = keel_hp_encode_rel32_to_target(logical_target, P);
                         if (!keel_hp_fits_i32(delta)) {
-                            /* Synthesize 64-bit jump island: jmp qword ptr [rip + 0]; .quad target */
-                            uint64_t abs_t = sym_addr + (uint64_t)rel.r_addend + 4u;
-                            size_t si_k;
                             uint64_t stub_off = 0;
-                            int found_stub = 0;
-                            for (si_k = 0; si_k < num_stubs; ++si_k) {
-                                if (stubs[si_k].has_stub &&
-                                    stubs[si_k].sym_idx == sym_i &&
-                                    stubs[si_k].addend == rel.r_addend) {
-                                    stub_off = stubs[si_k].stub_offset;
-                                    found_stub = 1;
-                                    break;
-                                }
+                            int32_t stub_rc = keel_hp_get_or_emit_jump_island(
+                                stubs, &num_stubs, max_relocs, slab_buf, &next_stub_off,
+                                sym_i, logical_target, &stub_off, err_buf, err_cap);
+                            if (stub_rc != 0) {
+                                rc = stub_rc;
+                                goto cleanup;
                             }
-                            if (!found_stub) {
-                                if ((uint64_t)num_stubs >= max_relocs) {
-                                    keel_hp_set_err(err_buf, err_cap, "jump island table exhausted");
-                                    rc = 6;
-                                    goto cleanup;
-                                }
-                                stub_off = next_stub_off;
-                                next_stub_off += 16u;
-                                uint8_t *sp = slab_buf + (size_t)stub_off;
-                                sp[0] = 0xFF;
-                                sp[1] = 0x25;
-                                sp[2] = 0x00;
-                                sp[3] = 0x00;
-                                sp[4] = 0x00;
-                                sp[5] = 0x00;
-                                memcpy(sp + 6, &abs_t, 8);
-                                sp[14] = 0x90;
-                                sp[15] = 0x90;
-                                stubs[num_stubs].sym_idx = sym_i;
-                                stubs[num_stubs].addend = rel.r_addend;
-                                stubs[num_stubs].stub_offset = stub_off;
-                                stubs[num_stubs].has_stub = 1;
-                                num_stubs++;
-                            }
-                            delta = (int64_t)(((rresp.remote_base + stub_off) + (uint64_t)rel.r_addend) - P);
+                            delta = keel_hp_encode_rel32_to_target(rresp.remote_base + stub_off, P);
                             if (!keel_hp_fits_i32(delta)) {
                                 keel_hp_set_err(err_buf, err_cap, "jump island displacement out of i32 range");
                                 rc = 7;
@@ -840,7 +909,7 @@ static int32_t keel_hp_relocate_object_uds(
                             rc = 6;
                             goto cleanup;
                         }
-                        uint64_t val = sym_addr + (uint64_t)rel.r_addend;
+                        uint64_t val = keel_hp_reloc_value_target(sym_addr, rel.r_addend);
                         if (val > 0xFFFFFFFFULL) {
                             keel_hp_set_err(err_buf, err_cap, "R_X86_64_32 overflow");
                             rc = 7;
@@ -854,7 +923,7 @@ static int32_t keel_hp_relocate_object_uds(
                             rc = 6;
                             goto cleanup;
                         }
-                        int64_t val = (int64_t)(sym_addr + (uint64_t)rel.r_addend);
+                        int64_t val = (int64_t)keel_hp_reloc_value_target(sym_addr, rel.r_addend);
                         if (!keel_hp_fits_i32(val)) {
                             keel_hp_set_err(err_buf, err_cap, "R_X86_64_32S overflow");
                             rc = 7;
@@ -868,7 +937,7 @@ static int32_t keel_hp_relocate_object_uds(
                             rc = 6;
                             goto cleanup;
                         }
-                        int64_t val = (int64_t)((sym_addr + (uint64_t)rel.r_addend) - P);
+                        int64_t val = (int64_t)(keel_hp_reloc_value_target(sym_addr, rel.r_addend) - P);
                         memcpy(patch_ptr, &val, 8);
                     } else {
                         keel_hp_set_err(err_buf, err_cap, "unsupported x86_64 relocation kind");
