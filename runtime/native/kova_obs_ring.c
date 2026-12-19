@@ -43,10 +43,11 @@ static atomic_flag kova_obs_registering = ATOMIC_FLAG_INIT;
 static uint32_t kova_obs_capacity, kova_obs_epoch = 1;
 static uint64_t kova_obs_incarnation;
 static kova_obs_ring_header_t kova_obs_template;
-static _Thread_local kova_obs_mapping_t *kova_obs_local;
-static _Thread_local uint32_t kova_obs_local_epoch;
+static _Thread_local struct {
+    kova_obs_mapping_t *mapping;
+    uint32_t epoch;
+} kova_obs_local;
 
-extern _Atomic(uint32_t (*)(uintptr_t)) kova_obs_resolve_pc;
 static uintptr_t kova_obs_image_base, kova_obs_exec_start, kova_obs_exec_end;
 
 static void kova_obs_text(uintptr_t base, uintptr_t start, uintptr_t size) {
@@ -199,6 +200,22 @@ uint32_t kova_obs_pc_to_loc_rva(uintptr_t pc) {
     return KOVA_OBS_LOC_RVA_TAG | (uint32_t)(pc - kova_obs_image_base);
 }
 
+// Only instrumented callers reference this archive member. Keep the return
+// address in the producer and resolve it against the immutable image bounds.
+#if defined(_MSC_VER)
+#include <intrin.h>
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+uint32_t kova_obs_caller_rva(void) {
+#if defined(_MSC_VER)
+    return kova_obs_pc_to_loc_rva((uintptr_t)_ReturnAddress());
+#else
+    return kova_obs_pc_to_loc_rva((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)));
+#endif
+}
+
 static uint64_t kova_obs_now(void) {
 #ifdef _WIN32
     LARGE_INTEGER ticks, freq;
@@ -329,7 +346,6 @@ bool kova_obs_ring_init(uint64_t incarnation, const uint8_t run_id[16]) {
     h->machine = KOVA_OBS_MACHINE_X86_64;
 #endif
     kova_obs_image();
-    atomic_store(&kova_obs_resolve_pc, kova_obs_pc_to_loc_rva);
     if (run_id)
         memcpy(h->run_id, run_id, sizeof(h->run_id));
     else {
@@ -405,11 +421,11 @@ static void (*const kova_obs_sink)(uintptr_t) = kova_obs_forward;
 const kova_obs_ring_header_t *kova_obs_ring_acquire_worker(uint32_t id) {
     while (atomic_flag_test_and_set(&kova_obs_registering)) {
     }
-    kova_obs_local = kova_obs_register(id);
-    kova_obs_local_epoch = kova_obs_epoch;
+    kova_obs_local.mapping = kova_obs_register(id);
+    kova_obs_local.epoch = kova_obs_epoch;
     atomic_flag_clear(&kova_obs_registering);
-    kova_obs_install(kova_obs_local ? (uintptr_t)&kova_obs_sink : 0, 0);
-    return kova_obs_local ? kova_obs_local->hdr : NULL;
+    kova_obs_install(kova_obs_local.mapping ? (uintptr_t)&kova_obs_sink : 0, 0);
+    return kova_obs_local.mapping ? kova_obs_local.mapping->hdr : NULL;
 }
 
 bool kova_obs_ring_is_frozen(void) {
@@ -452,8 +468,8 @@ static void kova_obs_write(kova_obs_mapping_t *m, kova_obs_record_t record) {
 }
 
 void kova_obs_emit(uint16_t kind, uint16_t flags, uint32_t task, uint32_t loc, uint64_t arg0, uint64_t arg1) {
-    kova_obs_mapping_t *m = kova_obs_local;
-    if (!m || kova_obs_local_epoch != kova_obs_epoch || kova_obs_ring_is_frozen())
+    kova_obs_mapping_t *m = kova_obs_local.mapping;
+    if (!m || kova_obs_local.epoch != kova_obs_epoch || kova_obs_ring_is_frozen())
         return;
     atomic_store(&m->writing, true);
     if (!kova_obs_ring_is_frozen())
@@ -506,8 +522,7 @@ static void kova_obs_close(bool reset) {
         kova_obs_unmap(m, reset || !(m->hdr->flags & KOVA_OBS_FLAG_FROZEN));
     }
     kova_obs_install(0, 0);
-    kova_obs_local = NULL;
-    atomic_store(&kova_obs_resolve_pc, NULL);
+    kova_obs_local.mapping = NULL;
     kova_obs_image_base = kova_obs_exec_start = kova_obs_exec_end = 0;
     kova_obs_capacity = 0;
     ++kova_obs_epoch;
