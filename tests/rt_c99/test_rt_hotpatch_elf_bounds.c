@@ -66,11 +66,12 @@ typedef struct mock_server {
     char sock_path[108];
 } mock_server_t;
 
-static void mock_server_start(
+static void mock_server_start_capture(
     mock_server_t *srv,
     uint64_t remote_base,
     uint64_t export_addr,
-    uint32_t expected_segs)
+    uint32_t expected_segs,
+    const char *capture_slab_path)
 {
     static int seq = 0;
     memset(srv, 0, sizeof(*srv));
@@ -135,7 +136,7 @@ static void mock_server_start(
         if (keel_hp_recv_all(cfd, &hdr, sizeof(hdr)) != 0) _exit(19);
         if (hdr.magic != KEEL_HP_MAGIC || hdr.opcode != KEEL_HP_OP_COMMIT_SLAB) _exit(20);
         if (keel_hp_recv_all(cfd, &cmeta, sizeof(cmeta)) != 0) _exit(21);
-        if (cmeta.num_segs != expected_segs) _exit(22);
+        if (expected_segs != 0u ? (cmeta.num_segs != expected_segs) : (cmeta.num_segs < 2u || cmeta.num_segs > 3u)) _exit(22);
 
         size_t seg_bytes = (size_t)cmeta.num_segs * sizeof(keel_hp_wire_seg_t);
         keel_hp_wire_seg_t segs[3];
@@ -147,6 +148,14 @@ static void mock_server_start(
         if (keel_hp_recv_all(cfd, slab, (size_t)rreq.total_bytes) != 0) {
             free(slab);
             _exit(26);
+        }
+        if (capture_slab_path) {
+            FILE *cfp = fopen(capture_slab_path, "wb");
+            if (!cfp || fwrite(slab, 1, (size_t)rreq.total_bytes, cfp) != (size_t)rreq.total_bytes ||
+                fclose(cfp) != 0) {
+                free(slab);
+                _exit(28);
+            }
         }
         free(slab);
 
@@ -167,6 +176,15 @@ static void mock_server_start(
 
     srv->listen_fd = lfd;
     srv->pid = pid;
+}
+
+static void mock_server_start(
+    mock_server_t *srv,
+    uint64_t remote_base,
+    uint64_t export_addr,
+    uint32_t expected_segs)
+{
+    mock_server_start_capture(srv, remote_base, export_addr, expected_segs, NULL);
 }
 
 static void mock_server_finish(mock_server_t *srv) {
@@ -578,13 +596,282 @@ static void test_malformed_bounds_and_layout(const char *obj_path) {
     buf_free(&elf);
 }
 
+static uint8_t *read_file_all(const char *path, size_t *out_len) {
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL);
+    assert(fseek(fp, 0, SEEK_END) == 0);
+    long fsz = ftell(fp);
+    assert(fsz > 0);
+    rewind(fp);
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+    assert(buf != NULL);
+    assert(fread(buf, 1, (size_t)fsz, fp) == (size_t)fsz);
+    assert(fclose(fp) == 0);
+    *out_len = (size_t)fsz;
+    return buf;
+}
+
+static int32_t read_i32_le(const uint8_t *p) {
+    int32_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static uint64_t read_u64_le(const uint8_t *p) {
+    uint64_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static void test_relocation_helper_semantics(void) {
+    const uint64_t sym = 0x300020000ULL;
+    const uint64_t patch_addr = 0x100000001ULL;
+    const uint64_t stub_addr = 0x100000040ULL;
+
+    /* Value target: S + A */
+    assert(keel_hp_reloc_value_target(sym, 0) == sym);
+    assert(keel_hp_reloc_value_target(sym, 16) == sym + 16u);
+    assert(keel_hp_reloc_value_target(sym, -8) == sym - 8u);
+
+    /* Branch logical target: S + A + 4 (x86-64 rel32 next IP is P + 4) */
+    assert(keel_hp_branch_logical_target(sym, -4) == sym);
+    assert(keel_hp_branch_logical_target(sym, 12) == sym + 16u);
+    assert(keel_hp_branch_logical_target(sym, -12) == sym - 8u);
+    assert(keel_hp_branch_logical_target(sym, 0) == sym + 4u);
+
+    /* Direct path: (P + 4) + delta == logical_target, matching ELF S + A - P */
+    {
+        const uint64_t near_sym = 0x100020000ULL;
+        const int64_t addends[4] = {-4, 12, -12, 0};
+        size_t i;
+        for (i = 0; i < 4; ++i) {
+            uint64_t logical = keel_hp_branch_logical_target(near_sym, addends[i]);
+            int64_t delta = keel_hp_encode_rel32_to_target(logical, patch_addr);
+            int64_t elf_formula = (int64_t)((near_sym + (uint64_t)addends[i]) - patch_addr);
+            assert(delta == elf_formula);
+            assert(keel_hp_fits_i32(delta));
+            assert((uint64_t)((int64_t)(patch_addr + 4u) + delta) == logical);
+        }
+    }
+
+    /* Jump-island path: branch at P always targets stub_addr regardless of addend */
+    {
+        int64_t stub_delta = keel_hp_encode_rel32_to_target(stub_addr, patch_addr);
+        assert(keel_hp_fits_i32(stub_delta));
+        assert((uint64_t)((int64_t)(patch_addr + 4u) + stub_delta) == stub_addr);
+    }
+}
+
+#if defined(__x86_64__)
+static int find_elf_section(
+    const uint8_t *elf,
+    size_t elf_len,
+    const char *name,
+    keel_hp_elf64_shdr_t *out_sh)
+{
+    keel_hp_elf64_ehdr_t eh;
+    keel_hp_elf64_shdr_t ss;
+    const char *shstr;
+    uint32_t i;
+    if (elf_len < sizeof(eh)) return 0;
+    memcpy(&eh, elf, sizeof(eh));
+    if (eh.e_shstrndx >= eh.e_shnum) return 0;
+    keel_hp_read_shdr(elf, eh.e_shoff, eh.e_shstrndx, &ss);
+    shstr = (const char *)(elf + (size_t)ss.sh_offset);
+    for (i = 0; i < eh.e_shnum; ++i) {
+        keel_hp_elf64_shdr_t sh;
+        keel_hp_read_shdr(elf, eh.e_shoff, i, &sh);
+        if (strcmp(keel_hp_cstr_at(shstr, (size_t)ss.sh_size, sh.sh_name), name) == 0) {
+            *out_sh = sh;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_toolchain_elf_branch_relocations(void) {
+    char asm_path[160], obj_path[160], ref_elf_path[160], near_slab_path[160], far_slab_path[160];
+    char cmd[1024];
+    int pid = (int)getpid();
+
+    snprintf(asm_path, sizeof(asm_path), "/tmp/kova_r28_reloc_%d.s", pid);
+    snprintf(obj_path, sizeof(obj_path), "/tmp/kova_r28_reloc_%d.o", pid);
+    snprintf(ref_elf_path, sizeof(ref_elf_path), "/tmp/kova_r28_reloc_%d.elf", pid);
+    snprintf(near_slab_path, sizeof(near_slab_path), "/tmp/kova_r28_near_%d.slab", pid);
+    snprintf(far_slab_path, sizeof(far_slab_path), "/tmp/kova_r28_far_%d.slab", pid);
+
+    /*
+     * Toolchain-generated ELF64 x86-64 object covering:
+     *   - Default branch (call host_helper, A = -4)
+     *   - Positive signed offset branch (call host_helper+16, A = +12)
+     *   - Negative signed offset branch (call host_helper-8, A = -12)
+     *   - Repeated positive offset branches (call & jmp host_helper+16)
+     *   - Repeated default branch (call host_helper)
+     *   - Standard GOTPCREL reference (mov rax, [rip + host_helper@GOTPCREL])
+     */
+    static const char asm_src[] =
+        ".text\n"
+        ".globl entry_fn\n"
+        ".type entry_fn, @function\n"
+        "entry_fn:\n"
+        "    call host_helper\n"           /* offset 0:  E8 <disp32 @ 1> */
+        "    call host_helper+16\n"        /* offset 5:  E8 <disp32 @ 6> */
+        "    call host_helper-8\n"         /* offset 10: E8 <disp32 @ 11> */
+        "    call host_helper+16\n"        /* offset 15: E8 <disp32 @ 16> */
+        "    call host_helper\n"           /* offset 20: E8 <disp32 @ 21> */
+        "    movq host_helper@GOTPCREL(%rip), %rax\n" /* offset 25: 48 8B 05 <disp32 @ 28> */
+        "    jmp host_helper+16\n"         /* offset 32: E9 <disp32 @ 33> */
+        ".size entry_fn, .-entry_fn\n";
+
+    write_file(asm_path, (const uint8_t *)asm_src, strlen(asm_src));
+
+    snprintf(cmd, sizeof(cmd), "cc -c '%s' -o '%s'", asm_path, obj_path);
+    assert(system(cmd) == 0);
+
+    /* Independent reference link using ld at fixed near addresses. */
+    const uint64_t near_base = 0x100000000ULL;
+    const uint64_t near_export = 0x100020000ULL;
+    snprintf(cmd, sizeof(cmd),
+             "ld -static -Ttext=0x100000000 --defsym=host_helper=0x100020000 -e entry_fn '%s' -o '%s'",
+             obj_path, ref_elf_path);
+    assert(system(cmd) == 0);
+
+    size_t ref_len = 0;
+    uint8_t *ref_elf = read_file_all(ref_elf_path, &ref_len);
+    keel_hp_elf64_shdr_t ref_text_sh;
+    assert(find_elf_section(ref_elf, ref_len, ".text", &ref_text_sh));
+    assert(ref_text_sh.sh_addr == near_base);
+    assert(ref_text_sh.sh_size >= 37u);
+    const uint8_t *ref_text = ref_elf + (size_t)ref_text_sh.sh_offset;
+
+    /* Verify expected instruction opcodes from toolchain output. */
+    assert(ref_text[0] == 0xE8);
+    assert(ref_text[5] == 0xE8);
+    assert(ref_text[10] == 0xE8);
+    assert(ref_text[15] == 0xE8);
+    assert(ref_text[20] == 0xE8);
+    assert(ref_text[25] == 0x48 && ref_text[26] == 0x8B && ref_text[27] == 0x05);
+    assert(ref_text[32] == 0xE9);
+
+    const uint64_t branch_disp_offs[6] = {1u, 6u, 11u, 16u, 21u, 33u};
+    const int64_t branch_sym_deltas[6] = {0, 16, -8, 16, 0, 16};
+
+    /* 1. Near-distance direct path: must match independent ld reference link byte-for-byte. */
+    {
+        mock_server_t srv;
+        mock_server_start_capture(&srv, near_base, near_export, 0u, near_slab_path);
+        uint64_t entry = 0, epoch = 0;
+        char err[256];
+        int32_t rc = keel_hp_relocate_object_uds(
+            obj_path, srv.sock_path, "entry_fn", 0, 0, &entry, &epoch, err, sizeof(err));
+        if (rc != 0) {
+            fprintf(stderr, "near toolchain ELF failed (%d): %s\n", rc, err);
+        }
+        assert(rc == 0);
+        assert(entry == near_base);
+        assert(epoch == 42u);
+        mock_server_finish(&srv);
+
+        size_t slab_len = 0;
+        uint8_t *slab = read_file_all(near_slab_path, &slab_len);
+        assert(slab_len >= 8192u);
+
+        size_t i;
+        for (i = 0; i < 6; ++i) {
+            uint64_t off = branch_disp_offs[i];
+            int32_t got_disp = read_i32_le(slab + off);
+            int32_t ref_disp = read_i32_le(ref_text + off);
+            assert(got_disp == ref_disp);
+            uint64_t effective = (uint64_t)((int64_t)(near_base + off + 4u) + (int64_t)got_disp);
+            uint64_t expected = (uint64_t)((int64_t)near_export + branch_sym_deltas[i]);
+            assert(effective == expected);
+        }
+
+        /* Verify GOT synthesis in RO segment for GOTPCREL instruction at offset 28. */
+        int32_t got_disp = read_i32_le(slab + 28u);
+        uint64_t got_addr = (uint64_t)((int64_t)(near_base + 28u + 4u) + (int64_t)got_disp);
+        assert(got_addr >= near_base + 4096u && got_addr + 8u <= near_base + slab_len);
+        assert(read_u64_le(slab + (size_t)(got_addr - near_base)) == near_export);
+        free(slab);
+    }
+
+    /* 2. Far-distance (> 2 GiB) jump-island path: every branch must land on its stub -> exact target. */
+    {
+        const uint64_t far_base = 0x100000000ULL;
+        const uint64_t far_export = 0x300020000ULL; /* > 2 GiB away */
+        mock_server_t srv;
+        mock_server_start_capture(&srv, far_base, far_export, 0u, far_slab_path);
+        uint64_t entry = 0, epoch = 0;
+        char err[256];
+        int32_t rc = keel_hp_relocate_object_uds(
+            obj_path, srv.sock_path, "entry_fn", 0, 0, &entry, &epoch, err, sizeof(err));
+        if (rc != 0) {
+            fprintf(stderr, "far toolchain ELF failed (%d): %s\n", rc, err);
+        }
+        assert(rc == 0);
+        assert(entry == far_base);
+        assert(epoch == 42u);
+        mock_server_finish(&srv);
+
+        size_t slab_len = 0;
+        uint8_t *slab = read_file_all(far_slab_path, &slab_len);
+        assert(slab_len >= 8192u);
+
+        uint64_t stub_addrs[6];
+        size_t i;
+        for (i = 0; i < 6; ++i) {
+            uint64_t off = branch_disp_offs[i];
+            int32_t disp = read_i32_le(slab + off);
+            uint64_t stub_addr = (uint64_t)((int64_t)(far_base + off + 4u) + (int64_t)disp);
+            assert(stub_addr >= far_base + 37u && stub_addr + 16u <= far_base + 4096u);
+            assert(((stub_addr - far_base) & 15u) == 0u);
+            const uint8_t *sp = slab + (size_t)(stub_addr - far_base);
+            assert(sp[0] == 0xFF && sp[1] == 0x25 &&
+                   sp[2] == 0x00 && sp[3] == 0x00 &&
+                   sp[4] == 0x00 && sp[5] == 0x00);
+            assert(sp[14] == 0x90 && sp[15] == 0x90);
+            uint64_t island_target = read_u64_le(sp + 6);
+            uint64_t expected = (uint64_t)((int64_t)far_export + branch_sym_deltas[i]);
+            assert(island_target == expected);
+            stub_addrs[i] = stub_addr;
+        }
+
+        /* Verify jump-island deduplication for repeated references and distinctness across offsets. */
+        assert(stub_addrs[0] == stub_addrs[4]); /* call host_helper reused */
+        assert(stub_addrs[1] == stub_addrs[3]); /* call host_helper+16 reused */
+        assert(stub_addrs[1] == stub_addrs[5]); /* jmp host_helper+16 reuses same stub */
+        assert(stub_addrs[0] != stub_addrs[1]); /* host_helper != host_helper+16 */
+        assert(stub_addrs[0] != stub_addrs[2]); /* host_helper != host_helper-8 */
+        assert(stub_addrs[1] != stub_addrs[2]); /* host_helper+16 != host_helper-8 */
+
+        /* Verify GOT synthesis in RO segment remains unchanged under > 2 GiB target. */
+        int32_t got_disp = read_i32_le(slab + 28u);
+        uint64_t got_addr = (uint64_t)((int64_t)(far_base + 28u + 4u) + (int64_t)got_disp);
+        assert(got_addr >= far_base + 4096u && got_addr + 8u <= far_base + slab_len);
+        assert(read_u64_le(slab + (size_t)(got_addr - far_base)) == far_export);
+        free(slab);
+    }
+
+    free(ref_elf);
+    unlink(asm_path);
+    unlink(obj_path);
+    unlink(ref_elf_path);
+    unlink(near_slab_path);
+    unlink(far_slab_path);
+}
+#endif
+
 int main(void) {
     char obj_path[128];
     snprintf(obj_path, sizeof(obj_path), "/tmp/kova_r12_elf_bounds_%d.o", (int)getpid());
 
     test_checked_helpers();
+    test_relocation_helper_semantics();
     test_valid_elf_and_zero_length_sections(obj_path);
     test_malformed_bounds_and_layout(obj_path);
+#if defined(__x86_64__)
+    test_toolchain_elf_branch_relocations();
+#endif
 
     unlink(obj_path);
     printf("PASS test_rt_hotpatch_elf_bounds\n");
