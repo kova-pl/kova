@@ -198,6 +198,13 @@ static void send_commit_frame(int fd, uint32_t payload_len, const v1_commit_meta
     if (extra_bytes && extra_len > 0) write_all(fd, extra_bytes, extra_len);
 }
 
+/* Darwin registers each FDE separately. Model one length-prefixed FDE
+ * with a nonzero CIE pointer, followed by the zero terminator from calloc. */
+static void fill_mock_fde(uint8_t *dst) {
+    const uint32_t frame[] = {12, 4, 0, 0};
+    memcpy(dst, frame, sizeof(frame));
+}
+
 static void test_valid_commit_with_unwind(uintptr_t *out_entry, uint32_t *out_slab_id) {
     int fd = dial_and_accept();
     size_t total_bytes = 2 * g_page;
@@ -206,8 +213,7 @@ static void test_valid_commit_with_unwind(uintptr_t *out_entry, uint32_t *out_sl
     uint8_t *image = calloc(1, total_bytes);
     assert(image != NULL);
     fill_return_imm(image, 11);
-    /* Write non-zero dummy bytes in the RO page where unwind metadata lives. */
-    memset(image + g_page + 64, 0x5a, 96);
+    fill_mock_fde(image + g_page + 64);
 
     keel_hp_seg_desc_t segs[2] = {
         {.page_offset = 0, .page_bytes = g_page, .prot_kind = KEEL_HP_PROT_RX, .pad = 0},
@@ -484,7 +490,7 @@ static void test_reconnect_and_commit_after_failures(uintptr_t prev_entry, uint3
     uint8_t *image = calloc(1, total_bytes);
     assert(image != NULL);
     fill_return_imm(image, 42);
-    memset(image + g_page, 0xa5, g_page);
+    fill_mock_fde(image + g_page);
 
     keel_hp_seg_desc_t segs[2] = {
         {.page_offset = 0, .page_bytes = g_page, .prot_kind = KEEL_HP_PROT_RX, .pad = 0},
