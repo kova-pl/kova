@@ -290,10 +290,20 @@ int32_t kova_pal_poll_wait(const intptr_t handles[3], const kova_pal_poll_change
 #include <sys/event.h>
 int32_t kova_pal_poll_kind(void) { return 2; }
 
-static int kqueue_change(int fd, struct kevent* ev) {
+enum {
+    KOVA_KQUEUE_MAX_FILTERS_PER_CHANGE = 2,
+    KOVA_KQUEUE_PENDING_CAP = 128,
+    KOVA_KQUEUE_MAX_CHANGE_BATCH = KOVA_KQUEUE_PENDING_CAP / KOVA_KQUEUE_MAX_FILTERS_PER_CHANGE,
+};
+
+static int kqueue_changes(int fd, const struct kevent* ev, int count) {
     int rc;
-    do { rc = kevent(fd, ev, 1, NULL, 0, NULL); } while (rc < 0 && errno == EINTR);
+    do { rc = kevent(fd, ev, count, NULL, 0, NULL); } while (rc < 0 && errno == EINTR);
     return rc;
+}
+
+static int kqueue_change(int fd, struct kevent* ev) {
+    return kqueue_changes(fd, ev, 1);
 }
 
 bool kova_pal_poll_open(intptr_t handles[3]) {
@@ -332,21 +342,27 @@ static int kqueue_filters(struct kevent* out, const kova_pal_poll_change* change
 
 int32_t kova_pal_poll_ctl(const intptr_t handles[3], intptr_t fd, uintptr_t generation,
                          uint32_t events, uint32_t enabled) {
-    struct kevent changes[2], receipts[2];
+    struct kevent changes[KOVA_KQUEUE_MAX_FILTERS_PER_CHANGE],
+                  receipts[KOVA_KQUEUE_MAX_FILTERS_PER_CHANGE];
     bool remove = events == 0;
     kova_pal_poll_change change = {fd, generation, remove ? enabled : events, enabled};
     int count = kqueue_filters(changes, &change, remove);
     if (remove) {
+        if (count == 0) return KEEL_IO_OK;
         struct timespec zero = {0};
         while (kevent((int)handles[0], changes, count, receipts, count, &zero) < 0 && errno == EINTR) {}
         return KEEL_IO_OK;
     }
-    return kqueue_change((int)handles[0], changes) == 0 ? KEEL_IO_OK : poll_error(errno);
+    if (count == 0) return KEEL_IO_OK;
+    return kqueue_changes((int)handles[0], changes, count) == 0 ? KEEL_IO_OK : poll_error(errno);
 }
 
 int32_t kova_pal_poll_wait(const intptr_t handles[3], const kova_pal_poll_change* changes,
                           int32_t count, kova_pal_poll_event* events, uint64_t ns) {
-    struct kevent pending[128], ready[256];
+    if (count < 0 || count > KOVA_KQUEUE_MAX_CHANGE_BATCH || (count > 0 && !changes)) {
+        return -1;
+    }
+    struct kevent pending[KOVA_KQUEUE_PENDING_CAP], ready[256];
     int n = 0, rc;
     for (int32_t i = 0; i < count; ++i) n += kqueue_filters(pending + n, changes + i, false);
     uint64_t interval = ns > UINT64_C(86400000000000) ? UINT64_C(86400000000000) : ns;
