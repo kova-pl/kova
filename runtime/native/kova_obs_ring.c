@@ -206,6 +206,10 @@ static uint64_t kova_obs_now(void) {
     QueryPerformanceCounter(&ticks);
     return ticks.QuadPart / freq.QuadPart * 1000000000ull +
            ticks.QuadPart % freq.QuadPart * 1000000000ull / freq.QuadPart;
+#elif defined(__APPLE__)
+    // Both the header origin and event deltas use the same monotonic
+    // nanosecond clock, without a timespec conversion per publication.
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
 #else
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts))
