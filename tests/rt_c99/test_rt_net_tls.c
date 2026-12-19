@@ -359,6 +359,117 @@ static void test_network(const char* bind_host, const char* peer_host, const cha
     keel_tcp_close(listener);
 }
 
+extern int32_t kova_tcp_step_recv_str_read(int64_t fd, int64_t max_bytes, const char** out_str);
+
+typedef struct {
+    int alloc_calls;
+} tcp_oom_arena_t;
+
+static void* tcp_oom_arena_alloc(void* state, int64_t size, int64_t align) {
+    (void)size;
+    (void)align;
+    ++((tcp_oom_arena_t*)state)->alloc_calls;
+    return NULL;
+}
+
+static void tcp_oom_arena_destroy(void* state) {
+    (void)state;
+}
+
+static int64_t tcp_oom_arena_used(void* state) {
+    (void)state;
+    return 0;
+}
+
+static void test_tcp_recv_string_oom(void) {
+    const int64_t listener = SOCKET_AT(0, keel_tcp_listen_loopback(0));
+    const int64_t port = keel_tcp_local_port(listener);
+    CHECK(0, port > 0);
+    const int64_t client = SOCKET_AT(0, keel_tcp_connect_loopback(port));
+    const int64_t server = SOCKET_AT(0, keel_tcp_accept(listener));
+
+    /* Invalid fd and non-positive max_bytes keep static empty-string semantics. */
+    const char* bad_fd = keel_tcp_recv_str(-1, 16);
+    CHECK(0, bad_fd != NULL && bad_fd[0] == '\0');
+    const char* zero_max = keel_tcp_recv_str(server, 0);
+    CHECK(0, zero_max != NULL && zero_max[0] == '\0');
+    const char* neg_max = keel_tcp_recv_str(server, -4);
+    CHECK(0, neg_max != NULL && neg_max[0] == '\0');
+
+    const char* step_out = NULL;
+    CHECK(0, kova_tcp_step_recv_str_read(-1, 16, &step_out) == 0);
+    CHECK(0, step_out != NULL && step_out[0] == '\0');
+    step_out = NULL;
+    CHECK(0, kova_tcp_step_recv_str_read(server, 0, &step_out) == 0);
+    CHECK(0, step_out != NULL && step_out[0] == '\0');
+    step_out = NULL;
+    CHECK(0, kova_tcp_step_recv_str_read(server, -4, &step_out) == 0);
+    CHECK(0, step_out != NULL && step_out[0] == '\0');
+
+    /* No readable data yet: step receive keeps -3 pending status. */
+    step_out = NULL;
+    CHECK(0, kova_tcp_step_recv_str_read(server, 16, &step_out) == -3);
+    CHECK(0, step_out != NULL && step_out[0] == '\0');
+
+    /* Normal TCP string receive via sync and step entrypoints. */
+    CHECK(0, keel_tcp_send_str(client, "hello-tcp") == 9);
+    const char* normal = keel_tcp_recv_str(server, 64);
+    CHECK(0, text_equals(normal, "hello-tcp"));
+    free((void*)normal);
+
+    CHECK(0, keel_tcp_send_str(client, "step-ok") == 7);
+    char peek_byte = 0;
+    CHECK(0, keel_tcp_recv_bytes(server, &peek_byte, 1, 1) == 1 && peek_byte == 's');
+    step_out = NULL;
+    CHECK(0, kova_tcp_step_recv_str_read(server, 64, &step_out) == 0);
+    CHECK(0, text_equals(step_out, "step-ok"));
+    free((void*)step_out);
+
+    /* Exhausted scoped arena triggers deterministic OOM before consuming queued bytes. */
+    const char* preserved = "preserve-me";
+    CHECK(0, keel_tcp_send_str(client, preserved) == (int64_t)strlen(preserved));
+
+    tcp_oom_arena_t oom = {0};
+    const int64_t arena_handle = keel_custom_mem_mgr_create(
+        &oom, tcp_oom_arena_alloc, tcp_oom_arena_destroy, tcp_oom_arena_used);
+    CHECK(0, arena_handle != 0);
+    keel_mem_push((void*)(uintptr_t)arena_handle);
+    CHECK(0, keel_mem_has_scoped_arena());
+
+    const char* sync_oom = keel_tcp_recv_str(server, 64);
+    CHECK(0, sync_oom != NULL && sync_oom[0] == '\0');
+    CHECK(0, oom.alloc_calls == 1);
+
+    step_out = NULL;
+    CHECK(0, kova_tcp_step_recv_str_read(server, 64, &step_out) == 0);
+    CHECK(0, step_out != NULL && step_out[0] == '\0');
+    CHECK(0, oom.alloc_calls == 2);
+
+    keel_mem_pop();
+    CHECK(0, !keel_mem_has_scoped_arena());
+    keel_custom_mem_mgr_destroy(arena_handle);
+
+    /* After restoring allocation, the unconsumed queued payload is still readable. */
+    const char* recovered = keel_tcp_recv_str(server, 64);
+    CHECK(0, text_equals(recovered, preserved));
+    free((void*)recovered);
+
+    /* Normal receive inside a valid scoped arena preserves arena ownership. */
+    keel_chunk_mgr_t* valid_arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    CHECK(0, valid_arena != NULL);
+    keel_mem_push(valid_arena);
+    CHECK(0, keel_tcp_send_str(client, "scoped-ok") == 9);
+    const char* scoped = keel_tcp_recv_str(server, 64);
+    CHECK(0, text_equals(scoped, "scoped-ok"));
+    CHECK(0, keel_chunk_validate((keel_managed_ref_t){(void*)scoped, valid_arena->generation}));
+    keel_mem_pop();
+    keel_chunk_mgr_dispose(valid_arena);
+
+    keel_tcp_close(server);
+    keel_tcp_close(client);
+    keel_tcp_close(listener);
+}
+
 static void test_dns(void) {
     const char* addresses = keel_net_resolve_host("localhost", 443);
     CHECK(259, addresses && (strstr(addresses, "127.0.0.1") || strstr(addresses, "::1")));
@@ -1201,6 +1312,7 @@ int main(void) {
     test_dns();
     test_network("0.0.0.0", "127.0.0.1", "localhost");
     test_network("::", "::1", "::1");
+    test_tcp_recv_string_oom();
     test_disabled();
     test_tls();
     puts("Bytes, public TCP/UDP, DNS, and dynamic TLS tests passed");
