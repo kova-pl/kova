@@ -43,6 +43,9 @@ void keel_vthread_close(int64_t manager);
 bool keel_vthread_report_cleanup_failure(int64_t manager, int64_t code);
 int64_t keel_vthread_destroy_checked(int64_t manager);
 void keel_vthread_destroy(int64_t manager);
+/* Internal non-suspending query: returns true only after manager retirement
+ * has drained and unlinked the handle from the registry. */
+bool keel_vthread_is_retired(int64_t manager);
 /* CPU callbacks use a separate bounded OS pool, borrow the caller's arena,
  * and complete before return. */
 typedef int64_t (*keel_cpu_entry_fn_t)(int64_t arg);

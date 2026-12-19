@@ -82,4 +82,47 @@ fn main() {
     assert(remote.join_all(Deadline.none()))
     assert_eq(remote.active_count(), 0)
     remote.destroy()
+
+    // Self-destruction from inside a local task is a no-op and must retain LimitState.
+    let local_self = LimitMgr.new(TaskMgr.local(2), 1)
+    assert(local_self.spawn(move || {
+        local_self.destroy()
+        assert_eq(local_self.active_count(), 1)
+        assert_eq(local_self.admitted_count(), 1)
+    }).is_ok())
+    assert(local_self.join_all(Deadline.none()))
+    assert_eq(local_self.active_count(), 0)
+    assert(local_self.spawn(move || {
+        assert_eq(local_self.active_count(), 1)
+    }).is_ok())
+    assert(local_self.join_all(Deadline.none()))
+    assert_eq(local_self.active_count(), 0)
+    assert_eq(local_self.admitted_count(), 2)
+    local_self.destroy()
+
+    // Self-destruction during active retirement (M_RETIRING) must not free LimitState early.
+    let local_retiring = LimitMgr.new(TaskMgr.local(2), 1)
+    assert(local_retiring.spawn(move || {
+        local_retiring.destroy()
+        assert_eq(local_retiring.active_count(), 1)
+        assert_eq(local_retiring.admitted_count(), 1)
+    }).is_ok())
+    local_retiring.destroy()
+
+    // Self-destruction from inside an isolated worker must retain LimitState until external destroy.
+    let remote_self = LimitMgr.new(TaskMgr.isolated(2, 4), 1)
+    assert(remote_self.spawn(move || {
+        remote_self.destroy()
+        assert_eq(remote_self.active_count(), 1)
+        assert_eq(remote_self.admitted_count(), 1)
+    }).is_ok())
+    assert(remote_self.join_all(Deadline.none()))
+    assert_eq(remote_self.active_count(), 0)
+    assert(remote_self.spawn(move || {
+        assert_eq(remote_self.active_count(), 1)
+    }).is_ok())
+    assert(remote_self.join_all(Deadline.none()))
+    assert_eq(remote_self.active_count(), 0)
+    assert_eq(remote_self.admitted_count(), 2)
+    remote_self.destroy()
 }
