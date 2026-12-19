@@ -217,7 +217,7 @@ pub fn kova_obs_daemon_dispatch(path: String, mut request: ObsFrame,
 
 // All offsets are little-endian. Validate the complete extent before reading
 // a table, so that a truncated field can never be mistaken for zero.
-pub fn kova_obs_word(data: DomainBytes, offset: i64, width: i64) -> u64 {
+pub fn kova_obs_wire_word(data: DomainBytes, offset: i64, width: i64) -> u64 {
     let mut value: u64 = 0
     for i in 0..width {
         let byte = data.at(offset + width - i - 1) ?? 0
@@ -242,14 +242,14 @@ pub struct KovaObsIdentity {
 
 pub fn kova_obs_identity(data: DomainBytes, pos: i64, id: i64) -> Result[KovaObsIdentity, String] {
     if data.len() < id+32 || pos < 0 || pos+4 > id { return Err("invalid_build_id") }
-    let kind = kova_obs_word(data,pos+2,1)
-    let size = builtin.lossy_to[i64](kova_obs_word(data,pos+3,1))
+    let kind = kova_obs_wire_word(data,pos+2,1)
+    let size = builtin.lossy_to[i64](kova_obs_wire_word(data,pos+3,1))
     if kind > 3 { return Err("unsupported_module") }
     if size > 32 || (kind == 0 && size != 0) { return Err("invalid_build_id") }
     for i in size..32 {
-        if kova_obs_word(data,id+i,1) != 0 { return Err("invalid_build_id") }
+        if kova_obs_wire_word(data,id+i,1) != 0 { return Err("invalid_build_id") }
     }
-    return Ok(KovaObsIdentity { machine: kova_obs_word(data,pos,2), kind: kind, id: kova_obs_hex(data,id,size) })
+    return Ok(KovaObsIdentity { machine: kova_obs_wire_word(data,pos,2), kind: kind, id: kova_obs_hex(data,id,size) })
 }
 
 pub struct KovaObsHeader {
@@ -260,24 +260,24 @@ pub struct KovaObsHeader {
 }
 
 pub fn kova_obs_header(data: DomainBytes) -> Result[KovaObsHeader, String] {
-    if data.len() < 128 || kova_obs_word(data,0,4) != 0x53424f4b || kova_obs_word(data,4,2) != 2 ||
-        kova_obs_word(data,6,2) != 128 || kova_obs_word(data,120,2) != 32 {
+    if data.len() < 128 || kova_obs_wire_word(data,0,4) != 0x53424f4b || kova_obs_wire_word(data,4,2) != 2 ||
+        kova_obs_wire_word(data,6,2) != 128 || kova_obs_wire_word(data,120,2) != 32 {
         return Err("incompatible .kobs recording: expected KOBS v2.0, 128-byte header and 32-byte slots")
     }
-    let capacity = kova_obs_word(data,108,4)
-    let rate = kova_obs_word(data,56,8)
+    let capacity = kova_obs_wire_word(data,108,4)
+    let rate = kova_obs_wire_word(data,56,8)
     if capacity < 2 || data.len() != 128 + builtin.lossy_to[i64](capacity)*32 || rate == 0 {
         return Err("invalid .kobs slot count, file size or clock rate")
     }
-    let seq = kova_obs_word(data,64,8)
+    let seq = kova_obs_wire_word(data,64,8)
     // One spare slot protects against a partially published write.
     let first = if seq >= capacity { seq - capacity + 1 } else { 0 }
-    return Ok(KovaObsHeader { identity: kova_obs_identity(data,8,24)?, registry_version: kova_obs_word(data,12,4),
-        text_rva: kova_obs_word(data,16,8), ticks_per_second: rate, next_seq: seq,
-        origin_ticks: kova_obs_word(data,72,8), origin_unix_ns: kova_obs_word(data,80,8),
-        run_id: kova_obs_hex(data,88,16), worker_id: kova_obs_word(data,104,4), slot_count: capacity,
-        dropped_events: kova_obs_word(data,112,8), clock_kind: kova_obs_word(data,122,2),
-        flags: kova_obs_word(data,124,4), first_seq: first })
+    return Ok(KovaObsHeader { identity: kova_obs_identity(data,8,24)?, registry_version: kova_obs_wire_word(data,12,4),
+        text_rva: kova_obs_wire_word(data,16,8), ticks_per_second: rate, next_seq: seq,
+        origin_ticks: kova_obs_wire_word(data,72,8), origin_unix_ns: kova_obs_wire_word(data,80,8),
+        run_id: kova_obs_hex(data,88,16), worker_id: kova_obs_wire_word(data,104,4), slot_count: capacity,
+        dropped_events: kova_obs_wire_word(data,112,8), clock_kind: kova_obs_wire_word(data,122,2),
+        flags: kova_obs_wire_word(data,124,4), first_seq: first })
 }
 
 pub struct KovaObsRecord {
@@ -291,15 +291,15 @@ pub fn kova_obs_decode(data: DomainBytes, mut events: Vec[KovaObsRecord]) -> Res
     let mut seq = h.first_seq
     while seq < h.next_seq {
         let at = 128 + builtin.lossy_to[i64](seq % h.slot_count)*32
-        let kind = builtin.lossy_to[u16](kova_obs_word(data,at+4,2))
-        let arg0 = kova_obs_word(data,at+16,8)
-        let delta = kova_obs_word(data,at,4)
+        let kind = builtin.lossy_to[u16](kova_obs_wire_word(data,at+4,2))
+        let arg0 = kova_obs_wire_word(data,at+16,8)
+        let delta = kova_obs_wire_word(data,at,4)
         if kind == 1 { epoch = arg0 }
         else if epoch > 18446744073709551615 - delta { return Err("invalid .kobs tick overflow") }
         events.push(KovaObsRecord { ticks: if kind == 1 { epoch } else { epoch + delta },
-            kind: kind, flags: builtin.lossy_to[u16](kova_obs_word(data,at+6,2)),
-            task_id: builtin.lossy_to[u32](kova_obs_word(data,at+8,4)),
-            loc_id: builtin.lossy_to[u32](kova_obs_word(data,at+12,4)), arg0: arg0, arg1: kova_obs_word(data,at+24,8) })
+            kind: kind, flags: builtin.lossy_to[u16](kova_obs_wire_word(data,at+6,2)),
+            task_id: builtin.lossy_to[u32](kova_obs_wire_word(data,at+8,4)),
+            loc_id: builtin.lossy_to[u32](kova_obs_wire_word(data,at+12,4)), arg0: arg0, arg1: kova_obs_wire_word(data,at+24,8) })
         seq += 1
     }
     return Ok(h)

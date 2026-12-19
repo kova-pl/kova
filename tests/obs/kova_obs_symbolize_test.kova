@@ -1,5 +1,8 @@
+import stage1.storage.bytes.{DomainBytes}
+import stage1.kova_obs_symbolize.{kova_obs_read_symbols, kova_obs_symbolize, kova_obs_location}
+import std.text.{byte_len, contains}
 import stage1.kova_obs_symbol_store.{KovaObsCandidate, kova_obs_candidates, kova_obs_match}
-import stage1.kova_obs_core.{KovaObsIdentity}
+import stage1.kova_obs_core.{KovaObsIdentity, KovaObsRecord, kova_obs_decode, kova_obs_header}
 import std.collections.{Vec}
 
 @test
@@ -26,4 +29,102 @@ fn kova_obs_precedence() {
         let Err(reason) = kova_obs_match(key,other) else { assert(false); return }
         assert(reason == "build_id_mismatch")
     }
+}
+
+fn kova_obs_write(data: DomainBytes, at: i64, width: i64, mut x: u64) {
+    for i in 0..width {
+        data.set(at+i,builtin.lossy_to[u8](x)) catch { assert(false); return }
+        x >>= 8
+    }
+}
+
+fn kova_obs_capture_fixture() -> DomainBytes {
+    let d = DomainBytes.new()
+    for _ in 0..256 { d.push_byte(0) catch { assert(false); return d } }
+    kova_obs_write(d,0,8,0x0080000253424f4b)
+    kova_obs_write(d,8,4,0x02010001)
+    kova_obs_write(d,12,4,2)
+    kova_obs_write(d,24,2,0x0201)
+    kova_obs_write(d,56,8,1000000000)
+    kova_obs_write(d,64,8,6)
+    kova_obs_write(d,72,8,10)
+    kova_obs_write(d,108,4,4)
+    kova_obs_write(d,112,8,3)
+    kova_obs_write(d,120,2,32)
+    // Sequence 3,4,5 occupies physical slots 3,0,1. Slot 2 is spare.
+    kova_obs_write(d,224,4,0xefffffff)
+    kova_obs_write(d,228,2,0x1003)
+    kova_obs_write(d,236,4,1)
+    kova_obs_write(d,132,2,1)
+    kova_obs_write(d,144,8,0x100000010)
+    kova_obs_write(d,160,4,5)
+    kova_obs_write(d,164,2,0x4001)
+    kova_obs_write(d,172,4,0x80000020)
+    kova_obs_write(d,184,8,0xffffffffffffffff)
+    return d
+}
+
+@test
+fn kova_obs_epoch() {
+    let data = kova_obs_capture_fixture()
+    defer data.drop()
+    let mut events = Vec[KovaObsRecord].new()
+    defer events.drop()
+    let Ok(h) = kova_obs_decode(data,mut events) else { assert(false); return }
+    assert(h.first_seq == 3 && events.len() == 3 && h.identity.id == "0102")
+    assert(events.index_get(0).ticks == 0xf0000009 && events.index_get(0).loc_id == 1)
+    assert(events.index_get(1).ticks == 0x100000010 && events.index_get(2).ticks == 0x100000015)
+    assert(events.index_get(2).loc_id == 0x80000020 && events.index_get(2).arg1 == 0xffffffffffffffff)
+    for at in [0,4,6,11,26,108,120] {
+        let saved = data.at(at) ?? 0
+        kova_obs_write(data,at,1,255)
+        assert(kova_obs_header(data).is_err())
+        kova_obs_write(data,at,1,builtin.to[u64](saved))
+    }
+    kova_obs_write(data,4,1,1)
+    assert(kova_obs_header(data).is_err())
+}
+
+fn kova_obs_sidecar_fixture() -> DomainBytes {
+    let d = DomainBytes.new()
+    for _ in 0..156 { d.push_byte(0) catch { assert(false); return d } }
+    kova_obs_write(d,0,8,0x31304d5953564f4b)
+    kova_obs_write(d,8,8,0x020100010001)
+    kova_obs_write(d,16,2,0x0201)
+    let file = "/home/example/src/main.kova"
+    let mut at = 48
+    for x in [1,2,1,1,4+byte_len(file),0,0,0, 0,0,42,7,0,
+        16,24,0,0,50, 32,40,0,0,60, 0,4,4,byte_len(file)] {
+        kova_obs_write(d,at,4,builtin.lossy_to[u64](x))
+        at += 4
+    }
+    d.append_str("work" + file) catch { assert(false); return d }
+    return d
+}
+
+@test
+fn kova_obs_lookup() {
+    let data = kova_obs_sidecar_fixture()
+    defer data.drop()
+    let key = KovaObsIdentity { machine: 1, kind: 1, id: "0102" }
+    let Ok(v) = kova_obs_read_symbols(data,key) else { assert(false); return }
+    assert(kova_obs_symbolize(v,0).status == "location_missing")
+    let direct = kova_obs_symbolize(v,1)
+    assert(direct.loc == "main.kova:42:7" && direct.fn_name == "work")
+    assert(kova_obs_symbolize(v,2).status == "address_unmapped")
+    assert(kova_obs_symbolize(v,0x80000017).loc == "main.kova:50")
+    assert(kova_obs_symbolize(v,0x80000018).status == "address_unmapped")
+    assert(kova_obs_symbolize(v,0x80000020).loc == "main.kova:60")
+    assert(kova_obs_symbolize(v,0x80000028).status == "address_unmapped")
+    kova_obs_write(data,120,4,23)
+    assert(kova_obs_read_symbols(data,key).is_err())
+    kova_obs_write(data,120,4,32)
+    kova_obs_write(data,18,1,1)
+    assert(kova_obs_read_symbols(data,key).is_err())
+    let safe = kova_obs_location("C:\\private\\app.kova","Api-Key:PLAINTEXT",4,0)
+    assert(safe.loc == "app.kova:4" && safe.fn_name == "[REDACTED]")
+    let mut long = ""
+    for _ in 0..80 { long = long + "界" }
+    let bounded = kova_obs_location(long,long,10,1)
+    assert(byte_len(bounded.loc) <= 160 && byte_len(bounded.fn_name) <= 96 && contains(bounded.loc,":10:1"))
 }
