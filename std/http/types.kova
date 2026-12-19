@@ -4,6 +4,7 @@ package std.http
 
 import std.bytes.{Bytes}
 import std.net
+import std.net.address.{Ipv6Addr}
 import std.tls
 import std.text
 import std.internal.rt
@@ -491,6 +492,40 @@ fn scan_content_length(address: i64, start: i64, end: i64) -> i64 {
     return length
 }
 
+fn valid_ipv_future(literal: String) -> bool {
+    let size = byte_len(literal)
+    if size < 4 {
+        return false
+    }
+    let first = http_byte(literal, 0)
+    if first != 118 && first != 86 {
+        return false
+    }
+    let mut i = 1
+    while i < size && http_hex_digit(http_byte(literal, i)) {
+        i += 1
+    }
+    if i == 1 || i >= size || http_byte(literal, i) != 46 {
+        return false
+    }
+    let suffix = http_slice(literal, i + 1, size)
+    return suffix != "" &&
+        http_strspn(suffix, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:") == byte_len(suffix)
+}
+
+fn valid_ip_literal(literal: String) -> bool {
+    if literal == "" {
+        return false
+    }
+    if valid_ipv_future(literal) {
+        return true
+    }
+    return match Ipv6Addr.parse(literal) {
+        Ok(addr) => !addr.has_zone(),
+        Err(_) => false,
+    }
+}
+
 fn valid_host(s: String) -> bool {
     let size = byte_len(s)
     if size == 0 {
@@ -500,9 +535,7 @@ fn valid_host(s: String) -> bool {
     if starts_with(s, "[") {
         let Some(bracket) = find_byte_offset(s, "]", 1) else { return false }
         let literal = http_slice(s, 1, bracket)
-        // A bracketed IP literal may contain IPv6 punctuation.
-        if literal == "" ||
-            http_strspn(literal, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:.-_~!$&'()*+,;=") != byte_len(literal) {
+        if !valid_ip_literal(literal) {
             return false
         }
         end = bracket + 1
