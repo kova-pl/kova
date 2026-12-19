@@ -16,7 +16,8 @@ import stage1.kova_syntax_arena.{
     AST_EXPR_MATCH, AST_EXPR_SELECT, AST_EXPR_WITH, AST_EXPR_NEW, AST_EXPR_FIELD_PROJ,
     AST_EXPR_TRY, AST_EXPR_IF, AST_EXPR_COMPTIME,
     AST_FLAG_MUT, AST_FLAG_ONCE, AST_FLAG_LAZY, AST_FLAG_ERRDEFER, AST_FLAG_BENCH,
-    lex_syntax_source,
+    MAX_TEMPLATE_DEPTH,
+    lex_syntax_source, syn_lex_source_scan_work,
 }
 import stage1.kova_syntax_decl.{parse_source, parse_syntax_tokens, parse_raw_token_handles}
 import std.testing.{TestDomain}
@@ -36,6 +37,14 @@ const T_IDENT: i64 = 1
 const T_INT: i64 = 2
 const T_LPAREN: i64 = 40
 const T_RPAREN: i64 = 41
+const T_STR: i64 = 3
+const T_TEMPLATE_START: i64 = 24
+const T_TEMPLATE_TEXT: i64 = 25
+const T_TEMPLATE_HOLE: i64 = 26
+const T_TEMPLATE_HOLE_END: i64 = 27
+const T_TEMPLATE_END: i64 = 28
+const T_PLUS: i64 = 43
+const T_EQ: i64 = 61
 const T_LBRACE: i64 = 123
 const T_RBRACE: i64 = 125
 
@@ -338,4 +347,296 @@ fn test_zero_leak_allocation_audit() {
         iter += 1
     }
     assert(domain.audit())
+}
+
+fn build_nested_template_src(depth: i64, inner_len: i64, comment: String) -> String {
+    let b = unsafe { keel_buf_new() }
+    let mut i: i64 = 0
+    while i < depth {
+        let _p = unsafe { keel_buf_push_str_r(b, "f\"{") }
+        i += 1
+    }
+    if comment != "" {
+        let _c = unsafe { keel_buf_push_str_r(b, comment) }
+        let _s = unsafe { keel_buf_push_str_r(b, " ") }
+    }
+    let _k = unsafe { keel_buf_push_str_r(b, "f\"") }
+    i = 0
+    while i < inner_len {
+        let _ch = unsafe { keel_buf_push_str_r(b, "a") }
+        i += 1
+    }
+    let _e = unsafe { keel_buf_push_str_r(b, "\"") }
+    i = 0
+    while i < depth {
+        let _q = unsafe { keel_buf_push_str_r(b, "}\"") }
+        i += 1
+    }
+    return unsafe { keel_buf_as_str(b) }
+}
+
+@test("5000-deep nested templates emit bounded E0830 diagnostics without stack overflow")
+fn test_5000_nested_templates_bounded_and_linear() {
+    let b = unsafe { keel_buf_new() }
+    let mut i: i64 = 0
+    while i < 5000 {
+        let _p = unsafe { keel_buf_push_str_r(b, "f\"{") }
+        i += 1
+    }
+    let _m = unsafe { keel_buf_push_str_r(b, "1") }
+    i = 0
+    while i < 5000 {
+        let _q = unsafe { keel_buf_push_str_r(b, "}\"") }
+        i += 1
+    }
+    let _tail = unsafe { keel_buf_push_str_r(b, "\nlet after = 1\n") }
+    let src = unsafe { keel_buf_as_str(b) }
+
+    let stream = lex_syntax_source(src, "deep_tpl_5000.kova", 40)
+    defer stream.destroy()
+    assert_msg(stream.lex_diagnostics.len() >= 1, "5000-deep template must report E0830")
+    assert_msg(stream.lex_diagnostics.len() <= 4, "5000-deep template must report finite diagnostics")
+    assert_msg(stream.lex_diagnostics.index_get(0).code == "E0830", "expected E0830 for template nesting overflow")
+
+    // Recovery after newline must cleanly lex `let after = 1` on line 2.
+    let n_toks = stream.len()
+    assert_msg(n_toks >= 5, "expected recovered tokens after deep template line")
+    assert_eq(stream.kinds.index_get(n_toks - 5), T_IDENT)
+    assert_msg(stream.texts.index_get(n_toks - 5) == "let", "expected recovered `let` token")
+    assert_eq(stream.lines.index_get(n_toks - 5), 2)
+    assert_eq(stream.cols.index_get(n_toks - 5), 1)
+    assert_eq(stream.kinds.index_get(n_toks - 1), T_EOF)
+
+    // Unwinding must not re-traverse remaining input per ancestor level.
+    let src_len = stream.offsets.index_get(n_toks - 1)
+    let work = syn_lex_source_scan_work(src, "deep_tpl_5000.kova", 40)
+    assert_msg(work <= src_len, "depth-overflow error unwind scan work must stay linear in input length")
+
+    // Ordinary parenthesis nesting inside an interpolation hole must NOT count toward MAX_TEMPLATE_DEPTH.
+    let bp = unsafe { keel_buf_new() }
+    let _p0 = unsafe { keel_buf_push_str_r(bp, "f\"{") }
+    let paren_depth = MAX_TEMPLATE_DEPTH + 32
+    i = 0
+    while i < paren_depth {
+        let _po = unsafe { keel_buf_push_str_r(bp, "(") }
+        i += 1
+    }
+    let _pm = unsafe { keel_buf_push_str_r(bp, "1") }
+    i = 0
+    while i < paren_depth {
+        let _pc = unsafe { keel_buf_push_str_r(bp, ")") }
+        i += 1
+    }
+    let _p1 = unsafe { keel_buf_push_str_r(bp, "}\"") }
+    let paren_stream = lex_syntax_source(unsafe { keel_buf_as_str(bp) }, "deep_hole_parens.kova", 41)
+    defer paren_stream.destroy()
+    assert_eq(paren_stream.lex_diagnostics.len(), 0)
+}
+
+@test("50-deep nested template with large inner text avoids ancestor rescanning")
+fn test_50_nested_templates_large_inner_text_linear_scan() {
+    let src_plain = build_nested_template_src(50, 4096, "")
+    let stream = lex_syntax_source(src_plain, "nested_50_plain.kova", 42)
+    defer stream.destroy()
+    assert_eq(stream.lex_diagnostics.len(), 0)
+    let mut starts: i64 = 0
+    let mut ends: i64 = 0
+    let mut i: i64 = 0
+    while i < stream.len() {
+        let k = stream.kinds.index_get(i)
+        if k == T_TEMPLATE_START { starts += 1 }
+        if k == T_TEMPLATE_END { ends += 1 }
+        i += 1
+    }
+    assert_eq(starts, 51)
+    assert_eq(ends, 51)
+
+    let work_plain = syn_lex_source_scan_work(src_plain, "nested_50_plain.kova", 42)
+    assert_eq(work_plain, 0)
+
+    // With a 12-byte multiline block comment inside the innermost hole, scan work
+    // must equal the comment length regardless of nesting depth (10 vs 50).
+    let comment = "/*\nline2\r\n*/"
+    let src_10 = build_nested_template_src(10, 4096, comment)
+    let src_50 = build_nested_template_src(50, 4096, comment)
+    let work_10 = syn_lex_source_scan_work(src_10, "nested_10_comment.kova", 43)
+    let work_50 = syn_lex_source_scan_work(src_50, "nested_50_comment.kova", 44)
+    assert_eq(work_10, 12)
+    assert_eq(work_50, 12)
+}
+
+@test("consecutive plain templates preserve exact token order and offsets")
+fn test_consecutive_plain_templates_token_order() {
+    let src = "let a = f\"hello\" + f\"world {x}\" + f\"!\""
+    let stream = lex_syntax_source(src, "consec_tpl.kova", 45)
+    defer stream.destroy()
+    assert_eq(stream.lex_diagnostics.len(), 0)
+    assert_eq(stream.len(), 19)
+
+    assert_eq(stream.kinds.index_get(0), T_IDENT)
+    assert_msg(stream.texts.index_get(0) == "let", "tok 0")
+    assert_eq(stream.kinds.index_get(1), T_IDENT)
+    assert_msg(stream.texts.index_get(1) == "a", "tok 1")
+    assert_eq(stream.kinds.index_get(2), T_EQ)
+
+    assert_eq(stream.kinds.index_get(3), T_TEMPLATE_START)
+    assert_msg(stream.texts.index_get(3) == "f", "tpl1 start")
+    assert_eq(stream.offsets.index_get(3), 8)
+    assert_eq(stream.kinds.index_get(4), T_TEMPLATE_TEXT)
+    assert_msg(stream.texts.index_get(4) == "hello", "tpl1 text")
+    assert_eq(stream.offsets.index_get(4), 10)
+    assert_eq(stream.kinds.index_get(5), T_TEMPLATE_END)
+    assert_eq(stream.offsets.index_get(5), 15)
+
+    assert_eq(stream.kinds.index_get(6), T_PLUS)
+
+    assert_eq(stream.kinds.index_get(7), T_TEMPLATE_START)
+    assert_eq(stream.offsets.index_get(7), 19)
+    assert_eq(stream.kinds.index_get(8), T_TEMPLATE_TEXT)
+    assert_msg(stream.texts.index_get(8) == "world ", "tpl2 text")
+    assert_eq(stream.kinds.index_get(9), T_TEMPLATE_HOLE)
+    assert_eq(stream.offsets.index_get(9), 27)
+    assert_eq(stream.kinds.index_get(10), T_IDENT)
+    assert_msg(stream.texts.index_get(10) == "x", "tpl2 hole ident")
+    assert_eq(stream.kinds.index_get(11), T_TEMPLATE_HOLE_END)
+    assert_eq(stream.offsets.index_get(11), 29)
+    assert_eq(stream.kinds.index_get(12), T_TEMPLATE_TEXT)
+    assert_msg(stream.texts.index_get(12) == "", "tpl2 tail text")
+    assert_eq(stream.kinds.index_get(13), T_TEMPLATE_END)
+    assert_eq(stream.offsets.index_get(13), 30)
+
+    assert_eq(stream.kinds.index_get(14), T_PLUS)
+
+    assert_eq(stream.kinds.index_get(15), T_TEMPLATE_START)
+    assert_eq(stream.offsets.index_get(15), 34)
+    assert_eq(stream.kinds.index_get(16), T_TEMPLATE_TEXT)
+    assert_msg(stream.texts.index_get(16) == "!", "tpl3 text")
+    assert_eq(stream.kinds.index_get(17), T_TEMPLATE_END)
+    assert_eq(stream.offsets.index_get(17), 37)
+    assert_eq(stream.kinds.index_get(18), T_EOF)
+    assert_eq(stream.offsets.index_get(18), 38)
+}
+
+@test("template escapes, format specifiers, nested braces, and nested strings keep exact positions")
+fn test_template_escapes_format_spec_and_nested_strings() {
+    let src = "f\"a{{b}}c\\\"d\\n{foo(\"}\", {1 + 2}):.2f}e\""
+    let stream = lex_syntax_source(src, "tpl_escapes.kova", 46)
+    defer stream.destroy()
+    assert_eq(stream.lex_diagnostics.len(), 0)
+    assert_eq(stream.len(), 17)
+
+    assert_eq(stream.kinds.index_get(0), T_TEMPLATE_START)
+    assert_eq(stream.lines.index_get(0), 1)
+    assert_eq(stream.cols.index_get(0), 2)
+    assert_eq(stream.offsets.index_get(0), 0)
+
+    assert_eq(stream.kinds.index_get(1), T_TEMPLATE_TEXT)
+    assert_msg(stream.texts.index_get(1) == "a{b}c\\\"d\\n", "escaped template text")
+    assert_eq(stream.cols.index_get(1), 3)
+    assert_eq(stream.offsets.index_get(1), 2)
+
+    assert_eq(stream.kinds.index_get(2), T_TEMPLATE_HOLE)
+    assert_eq(stream.cols.index_get(2), 15)
+    assert_eq(stream.offsets.index_get(2), 14)
+
+    assert_eq(stream.kinds.index_get(3), T_IDENT)
+    assert_msg(stream.texts.index_get(3) == "foo", "hole callee")
+    assert_eq(stream.kinds.index_get(5), T_STR)
+    assert_msg(stream.texts.index_get(5) == "}", "nested string with closing brace")
+    assert_eq(stream.kinds.index_get(7), T_LBRACE)
+    assert_eq(stream.kinds.index_get(11), T_RBRACE)
+
+    assert_eq(stream.kinds.index_get(13), T_TEMPLATE_HOLE_END)
+    assert_msg(stream.texts.index_get(13) == ".2f", "format specifier")
+    assert_eq(stream.cols.index_get(13), 37)
+    assert_eq(stream.offsets.index_get(13), 36)
+
+    assert_eq(stream.kinds.index_get(14), T_TEMPLATE_TEXT)
+    assert_msg(stream.texts.index_get(14) == "e", "trailing text")
+    assert_eq(stream.cols.index_get(14), 38)
+    assert_eq(stream.offsets.index_get(14), 37)
+
+    assert_eq(stream.kinds.index_get(15), T_TEMPLATE_END)
+    assert_eq(stream.cols.index_get(15), 39)
+    assert_eq(stream.offsets.index_get(15), 38)
+
+    assert_eq(stream.kinds.index_get(16), T_EOF)
+    assert_eq(stream.cols.index_get(16), 40)
+    assert_eq(stream.offsets.index_get(16), 39)
+}
+
+@test("interpolation with multiline CR/LF/CRLF block comment maintains exact line and column")
+fn test_template_multiline_block_comment_coords() {
+    let src = "f\"a {x /* l1\nl2\r\nl3\rl4 */ + y} b\"\nlet z = 1"
+    let stream = lex_syntax_source(src, "tpl_block_comment.kova", 47)
+    defer stream.destroy()
+    assert_eq(stream.lex_diagnostics.len(), 0)
+    assert_eq(stream.len(), 14)
+
+    assert_eq(stream.kinds.index_get(4), T_PLUS)
+    assert_eq(stream.lines.index_get(4), 4)
+    assert_eq(stream.cols.index_get(4), 7)
+    assert_eq(stream.offsets.index_get(4), 26)
+
+    assert_eq(stream.kinds.index_get(5), T_IDENT)
+    assert_msg(stream.texts.index_get(5) == "y", "ident after block comment")
+    assert_eq(stream.lines.index_get(5), 4)
+    assert_eq(stream.cols.index_get(5), 9)
+
+    assert_eq(stream.kinds.index_get(6), T_TEMPLATE_HOLE_END)
+    assert_eq(stream.lines.index_get(6), 4)
+    assert_eq(stream.cols.index_get(6), 10)
+    assert_eq(stream.offsets.index_get(6), 29)
+
+    assert_eq(stream.kinds.index_get(7), T_TEMPLATE_TEXT)
+    assert_msg(stream.texts.index_get(7) == " b", "text after hole")
+    assert_eq(stream.lines.index_get(7), 4)
+    assert_eq(stream.cols.index_get(7), 11)
+
+    assert_eq(stream.kinds.index_get(8), T_TEMPLATE_END)
+    assert_eq(stream.lines.index_get(8), 4)
+    assert_eq(stream.cols.index_get(8), 13)
+    assert_eq(stream.offsets.index_get(8), 32)
+
+    assert_eq(stream.kinds.index_get(9), T_IDENT)
+    assert_msg(stream.texts.index_get(9) == "let", "next line token")
+    assert_eq(stream.lines.index_get(9), 5)
+    assert_eq(stream.cols.index_get(9), 1)
+    assert_eq(stream.offsets.index_get(9), 34)
+}
+
+@test("unclosed interpolation hole terminates in finite linear work and reports E0830")
+fn test_unclosed_template_hole_finite_error_and_linear_unwind() {
+    let src1 = "f\"hello {x + 1\nlet ok = 42\n"
+    let s1 = lex_syntax_source(src1, "unclosed_hole.kova", 48)
+    defer s1.destroy()
+    assert_eq(s1.lex_diagnostics.len(), 1)
+    assert_msg(s1.lex_diagnostics.index_get(0).code == "E0830", "expected E0830 for unclosed hole")
+    let n1 = s1.len()
+    assert_eq(s1.kinds.index_get(n1 - 5), T_IDENT)
+    assert_msg(s1.texts.index_get(n1 - 5) == "let", "expected recovery on next line")
+    assert_eq(s1.lines.index_get(n1 - 5), 2)
+    assert_eq(s1.cols.index_get(n1 - 5), 1)
+
+    // Nested unclosed hole with large trailing text on same line must unwind linearly.
+    let b = unsafe { keel_buf_new() }
+    let mut i: i64 = 0
+    while i < 40 {
+        let _p = unsafe { keel_buf_push_str_r(b, "f\"{") }
+        i += 1
+    }
+    let _u = unsafe { keel_buf_push_str_r(b, "x + 1 ") }
+    i = 0
+    while i < 4096 {
+        let _ch = unsafe { keel_buf_push_str_r(b, "a") }
+        i += 1
+    }
+    let src2 = unsafe { keel_buf_as_str(b) }
+    let s2 = lex_syntax_source(src2, "unclosed_nested_hole.kova", 49)
+    defer s2.destroy()
+    assert_msg(s2.lex_diagnostics.len() >= 1, "expected diagnostic for nested unclosed hole")
+    assert_msg(s2.lex_diagnostics.index_get(0).code == "E0830", "expected E0830")
+    let src2_len = s2.offsets.index_get(s2.len() - 1)
+    let work2 = syn_lex_source_scan_work(src2, "unclosed_nested_hole.kova", 49)
+    assert_msg(work2 <= src2_len, "unclosed hole error unwind must not rescan remaining input per ancestor")
 }
