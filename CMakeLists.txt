@@ -86,6 +86,7 @@ set(_keel_exact_depfile_default OFF)
 if(CMAKE_GENERATOR MATCHES "^Ninja")
     set(_keel_exact_depfile_default ON)
 endif()
+option(KOVA_COMPILER_OBS_LITE "Build self-hosted kova with --obs=lite and emit build/kova.kova_sym" ON)
 option(KOVA_USE_EXACT_DEPFILE "Use kova --emit-depfile with Ninja DEPFILE for self-hosted compiler edges"
     ${_keel_exact_depfile_default})
 if(KOVA_USE_EXACT_DEPFILE AND NOT CMAKE_GENERATOR MATCHES "^Ninja")
@@ -1757,7 +1758,7 @@ if(_keel_compiler_only)
 elseif(KEEL_SHARED_LLVM_BRIDGE)
     keel_stage_shared_bridge(_keel_stage1_dll "${_keel_stage1_dir}")
 endif()
-if(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
+if((KOVA_USE_EXACT_DEPFILE OR KOVA_COMPILER_OBS_LITE) AND NOT _keel_compiler_only)
     # Ninja reserves the root-level kova node for the phony target on Unix.
     # Give self-hosted edges a tracked compiler file in a separate directory.
     set(_keel_public_dir "${CMAKE_CURRENT_BINARY_DIR}/self-hosted-bin")
@@ -2416,7 +2417,25 @@ endif()
 endif()
 # Keep the tracked output in a subdirectory so the Ninja phony target can
 # share the public executable's basename without generating legacy aliases.
-if(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
+set(_kova_obs_copy)
+if(KOVA_COMPILER_OBS_LITE AND NOT _keel_compiler_only)
+    # Stage 1 can be relinked from a cached object. Generate symbols at the
+    # final self-link so the build ID and RVAs describe the public binary.
+    set(_kova_obs_sym "${_keel_public_exe}.kova_sym")
+    add_custom_command(OUTPUT "${_keel_public_exe}" "${_kova_obs_sym}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
+        COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
+                "${_keel_stage1_exe}" build "${_keel_stage1_entry}" --self-link --obs=lite
+                "$<IF:$<CONFIG:Debug>,--opt=0,--release>" -o "${_keel_public_exe}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_public_dll}
+                "${_keel_backend_rsp}" ${_keel_bootstrap_source_deps}
+                keel_rt keel_rt_compact keel_crypto_rt kova_rt_core
+        VERBATIM
+        COMMENT "Building self-hosted kova with OBS lite")
+    set(_kova_obs_copy COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${_kova_obs_sym}" "${_keel_public_alias}.kova_sym")
+elseif(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
     add_custom_command(OUTPUT "${_keel_public_exe}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
         COMMAND "${CMAKE_COMMAND}" -E copy "${_keel_stage1_exe}" "${_keel_public_exe}"
@@ -2426,7 +2445,8 @@ endif()
 add_custom_target(keel_stage1_executable DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll})
 add_custom_target(kova ALL
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_public_copy_dep}" "${_keel_public_alias}"
-    DEPENDS "${_keel_public_copy_dep}" ${_keel_stage1_dll} ${_keel_public_dll}
+    ${_kova_obs_copy}
+    DEPENDS "${_keel_public_copy_dep}" ${_kova_obs_sym} ${_keel_stage1_dll} ${_keel_public_dll}
     VERBATIM
 )
 if(KEEL_LAZY_LLVM_BRIDGE AND TARGET kova_llvm_bridge)
