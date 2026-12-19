@@ -3,17 +3,43 @@
 package stage1.pir.pir_coro_destroy
 
 import stage1.pir.cbpir_format.{
-    CBPIR_NONE, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
-    CBPIR_OP_CAST, CBPIR_OP_NE, CBPIR_OP_PARAM,
+    CBPIR_CONST_INT, CBPIR_NONE, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
+    CBPIR_OP_CAST, CBPIR_OP_NE, CBPIR_OP_PARAM, CBPIR_OP_SWITCH,
     CbpirInternPool,
 }
 import stage1.pir.pir_coro_frame.{
-    CORO_HDR_FLAGS, CORO_HDR_FRAME_SIZE, CORO_HDR_PARENT, CTX_FLD_FRAME_HEAD,
+    CORO_HDR_FLAGS, CORO_HDR_FRAME_SIZE, CORO_HDR_PARENT, CORO_HDR_STATE, CTX_FLD_FRAME_HEAD,
     CoroAbiTypes, CoroRtFns, KEEL_CORO_HDR_CANCELLING, KEEL_CORO_HDR_COMPLETED,
-    KEEL_POLL_READY, PirCoroPlan, RawPodBuilder, cf_i64,
+    KEEL_CORO_STATE_DONE, KEEL_POLL_READY, PirCoroPlan, RawPodBuilder, cf_i64, cf_u32,
 }
 import stage1.pir.pir_coro_lower.{ActiveDefer, LoopTarget, ResumeLowerCtx, emit_drain_cleanups}
 import stage1.storage.vec.{DomainVec}
+
+// High-bit state space reserved exclusively for `$sl_destroy` cleanup suspend sites
+// so normal `$sl_resume` states (0, 1, 2, ...) and `KEEL_CORO_STATE_DONE` (0xffffffff)
+// can never be mistaken for an in-progress cleanup continuation.
+pub const CORO_DESTROY_RESUME_SITE_BASE: u32 = 0x80000001
+
+fn build_result_to_inst(pool: CbpirInternPool, plan: PirCoroPlan) -> DomainVec[u32] {
+    let orig_pod = pool.pods.index_get(cf_i64(plan.pod_idx))
+    let insts_len = cf_i64(orig_pod.insts_len)
+    let mut max_res = insts_len
+    for i in 0..insts_len {
+        let ins = pool.insts.index_get(cf_i64(orig_pod.insts_start) + i)
+        if ins.result_id != CBPIR_NONE && cf_i64(ins.result_id) >= max_res {
+            max_res = cf_i64(ins.result_id) + 1
+        }
+    }
+    let mut result_to_inst = DomainVec[u32].with_capacity(max_res + 1)
+    for _ in 0..max_res { result_to_inst.push(CBPIR_NONE) }
+    for i in 0..insts_len {
+        let ins = pool.insts.index_get(cf_i64(orig_pod.insts_start) + i)
+        if ins.result_id != CBPIR_NONE {
+            result_to_inst.index_set(cf_i64(ins.result_id), cf_u32(i))
+        }
+    }
+    return result_to_inst
+}
 
 pub fn coro_emit_sl_destroy(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                             plan: PirCoroPlan, sl_destroy_fn: u32,
@@ -28,22 +54,45 @@ pub fn coro_emit_sl_destroy(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRt
         let flg = b.load_field(fp, CORO_HDR_FLAGS, abi.t_u32)
         let c_comp = b.c_scalar(pool, KEEL_CORO_HDR_COMPLETED, abi.t_u32)?
         let is_done = b.emit(CBPIR_OP_NE, 0, abi.t_bool, b.emit(CBPIR_OP_BIT_AND, 0, abi.t_u32, flg, c_comp, 0), b.c_scalar(pool, 0, abi.t_u32)?, 0)
+        let dispatch_bb = b.new_block()
         let drain_bb = b.new_block()
-        b.branch(is_done, free_bb, drain_bb, abi.t_void)
+        b.branch(is_done, free_bb, dispatch_bb, abi.t_void)
+
         b.set_block(drain_bb)
         b.store_field(fp, CORO_HDR_FLAGS, abi.t_u32, abi.t_ptr_u32, b.emit(CBPIR_OP_BIT_OR, 0, abi.t_u32, flg, b.c_scalar(pool, KEEL_CORO_HDR_CANCELLING, abi.t_u32)?, 0), abi.t_void)
+        let result_to_inst = build_result_to_inst(pool, plan)
         let mut rctx = ResumeLowerCtx {
             orig_pod: pool.pods.index_get(cf_i64(plan.pod_idx)), fp: fp, p_ctx: p_ctx,
-            resume_sites: DomainVec[u32].with_capacity(1), resume_blks: DomainVec[u32].with_capacity(1),
-            next_site: 1, loops: DomainVec[LoopTarget].with_capacity(2),
+            resume_sites: DomainVec[u32].with_capacity(4), resume_blks: DomainVec[u32].with_capacity(4),
+            next_site: CORO_DESTROY_RESUME_SITE_BASE, loops: DomainVec[LoopTarget].with_capacity(2),
             active_defers: DomainVec[ActiveDefer].with_capacity(4),
-            result_to_inst: DomainVec[u32].with_capacity(1), cfg_blk_map: DomainVec[u32].with_capacity(1),
+            result_to_inst: result_to_inst, cfg_blk_map: DomainVec[u32].with_capacity(1),
             may_suspend_set: may_suspend_set, sl_init_map: sl_init_map,
         }
         defer rctx.destroy()
         emit_drain_cleanups(pool, abi, rt, plan, mut rctx, mut b, CBPIR_NONE)?
+        b.store_field(fp, CORO_HDR_STATE, abi.t_u32, abi.t_ptr_u32, b.c_scalar(pool, KEEL_CORO_STATE_DONE, abi.t_u32)?, abi.t_void)
         b.store_field(fp, CORO_HDR_FLAGS, abi.t_u32, abi.t_ptr_u32, b.emit(CBPIR_OP_BIT_OR, 0, abi.t_u32, b.load_field(fp, CORO_HDR_FLAGS, abi.t_u32), c_comp, 0), abi.t_void)
         b.jump(free_bb, abi.t_void)
+
+        b.set_block(dispatch_bb)
+        if rctx.resume_sites.len() > 0 {
+            let sw_es = cf_u32(pool.extra_u32.len())
+            let _ = pool.push_extra(drain_bb)?
+            for ri in 0..rctx.resume_sites.len() {
+                let site_id = rctx.resume_sites.index_get(ri)
+                if builtin.to[u64](site_id) >= KEEL_CORO_STATE_DONE {
+                    return Err("pir_coro_destroy: destroy cleanup resume site id overflow")
+                }
+                let _ = pool.push_extra(pool.intern_const_scalar(builtin.to[u64](site_id), CBPIR_CONST_INT, abi.t_u32)?)?
+                let _ = pool.push_extra(rctx.resume_blks.index_get(ri))?
+            }
+            let st_val = b.load_field(fp, CORO_HDR_STATE, abi.t_u32)
+            let _ = b.emit_void(CBPIR_OP_SWITCH, 0, abi.t_void, sw_es, cf_u32(1 + rctx.resume_sites.len() * 2), st_val)
+            b.mark_term()
+        } else {
+            b.jump(drain_bb, abi.t_void)
+        }
     } else { b.jump(free_bb, abi.t_void) }
 
     b.set_block(free_bb)
