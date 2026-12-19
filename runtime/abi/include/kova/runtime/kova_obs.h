@@ -44,6 +44,18 @@ enum {
     KOVA_OBS_EV_FAULT_TRAP = 0x4001,
     KOVA_OBS_EV_WATCHDOG_STALL = 0x4002,
     KOVA_OBS_EV_PROBE_HIT = 0x5001,
+    // Compiler phases: 1 scan, 2 parse, 3 hir, 4 mono, 5 codegen, 6 link, 7 daemon_req.
+    KOVA_OBS_EV_COMPILE_PHASE_BEGIN = 0x6001, // phase_id, unit_count
+    KOVA_OBS_EV_COMPILE_PHASE_END = 0x6002, // phase_id, elapsed_ns
+    KOVA_OBS_EV_COMPILE_CACHE_STAT = 0x6003, // hits, misses
+    KOVA_OBS_EV_COMPILE_SLOW_UNIT = 0x6004, // unit_hash_or_id, elapsed_ns
+    KOVA_OBS_EV_UI_FRAME_BEGIN = 0x7001, // frame_seq, budget_ns
+    KOVA_OBS_EV_UI_FRAME_END = 0x7002, // frame_seq, elapsed_ns, flags bit 0 = jank
+    KOVA_OBS_EV_UI_REACTIVE_FLUSH = 0x7003, // dirty_nodes, cascade_depth_or_ns
+    KOVA_OBS_EV_UI_SCROLL_FALLBACK = 0x7004, // fallback_reason, damage_rect_count
+    // Cache kinds: 1 paragraph, 2 atlas, 3 retained_paint.
+    KOVA_OBS_EV_UI_CACHE_PRESSURE = 0x7005, // cache_kind, evicted_or_misses
+    KOVA_OBS_EV_UI_FAST_REFRESH = 0x7006, // refresh_epoch, elapsed_ns
 };
 
 typedef enum {
@@ -160,6 +172,7 @@ void kova_obs_emit(uint16_t event_kind, uint16_t flags, uint32_t task_id, uint32
 bool kova_obs_ring_is_frozen(void);
 bool kova_obs_ring_freeze(uint32_t trigger_kind, uint64_t trigger_task_id, kova_obs_freeze_summary_t *out);
 // Read frozen files or quiescent workers only.
+bool kova_obs_ring_dump_to_file(const char *path);
 bool kova_obs_ring_decode_file(const char *path, kova_obs_decoded_snapshot_t *out);
 bool kova_obs_ring_read_worker_snapshot(uint32_t worker_id, kova_obs_decoded_snapshot_t *out);
 void kova_obs_ring_test_reset(void);
