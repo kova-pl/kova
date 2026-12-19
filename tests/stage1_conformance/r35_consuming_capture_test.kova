@@ -1,0 +1,400 @@
+//! Conformance tests for consuming closure capture inference and invoke mode
+//! classification (R35 PR-02):
+//! 1. Non-move closure capturing and invoking an outer `once fn` callback
+//!    (selective `by_move` promotion without promoting unrelated borrow captures)
+//! 2. Non-move closure capturing and moving out `@unique` (incl. read-then-move upgrade)
+//! 3. `move || { drop(u) }` and `move self` method consumption double-call rejection
+//! 4. `move || { take(u) }` where `take` takes a `move` parameter
+//! 5. Return, block-tail, `let`, struct, enum, and tuple aggregate consumption
+//! 6. Conditional branch consumption and nested closure boundaries
+//! 7. Read-only `move` capture of `@unique` remains repeatable (`HIR_INVOKE_SHARED`)
+package kova_hir_r35_consuming_capture_tests
+
+import stage1.kova_hir_pool.{
+    HirTargetLayout, PkgExports,
+    HIR_NONE, HIR_TSEMA_UNIQUE, HIR_FN_KIND_ONCE_FN,
+    hir_i64,
+}
+import stage1.kova_hir_model.{
+    TypedHir, HirCapture,
+    HIR_CAP_BORROW, HIR_CAP_MOVE,
+    HIR_INVOKE_SHARED, HIR_INVOKE_ONCE,
+}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn assert_no_hir_errors(hir: TypedHir, label: String) {
+    if hir.error_count() > 0 {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            unsafe { keel_eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg) }
+            i += 1
+        }
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+    }
+}
+
+fn find_capture_by_name(hir: TypedHir, closure_idx: i64, name: String) -> Option[HirCapture] {
+    let ci = hir.closures.index_get(closure_idx)
+    let mut i: i64 = 0
+    while i < hir_i64(ci.capture_len) {
+        let cap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
+        if hir.pool.sym_text(cap.name_sym) == name {
+            return Some(cap)
+        }
+        i += 1
+    }
+    return None
+}
+
+fn assert_consuming_once_closure(hir: TypedHir, closure_idx: i64, cap_name: String, label: String) {
+    assert_msg(closure_idx < hir.closures.len(), label + ": closure index out of bounds")
+    let ci = hir.closures.index_get(closure_idx)
+    assert_eq(ci.invoke_mode, HIR_INVOKE_ONCE)
+    assert_msg(ci.consumes_unique_capture, label + ": consumes_unique_capture must be true")
+
+    let cl_row = hir.pool.type_row(ci.closure_type_id)
+    assert_msg((cl_row.tag_bits & HIR_FN_KIND_ONCE_FN) != 0, label + ": closure type must carry HIR_FN_KIND_ONCE_FN")
+    let env_row = hir.pool.type_row(ci.env_struct_type_id)
+    assert_msg((env_row.sema_flags & HIR_TSEMA_UNIQUE) != 0, label + ": env struct must carry HIR_TSEMA_UNIQUE")
+
+    let lf = hir.funcs.index_get(hir_i64(ci.lifted_fn_id))
+    assert_msg(lf.param_len >= 1, label + ": lifted fn must have $env param")
+    let env_p = hir.params.index_get(hir_i64(lf.param_start))
+    assert_msg(env_p.is_move, label + ": lifted fn $env param must have is_move=true")
+
+    let Some(cap) = find_capture_by_name(hir, closure_idx, cap_name) else {
+        assert_msg(false, label + ": expected capture `" + cap_name + "`")
+        return
+    }
+    assert_msg(cap.is_unique, label + ": consumed linear capture must have is_unique=true")
+    assert_msg(cap.is_consumed, label + ": consumed linear capture must have is_consumed=true")
+    assert_msg(cap.by_move, label + ": consumed linear capture must have by_move=true")
+}
+
+// ── 1. Non-move closure capturing outer `once fn` callback ────────────────────
+
+@test("1. non-move closure invoking outer once fn promotes only consumed capture and classifies ONCE")
+fn test_non_move_once_callback_capture() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: double-call of non-move closure invoking outer `once fn` -> ONCE + E0941
+    let dbl_src = "package demo.r35_once_dbl\n" +
+        "fn bad_once_cap(cb: once fn() -> i64) -> i64 {\n" +
+        "    let f = || -> i64 { return cb() }\n" +
+        "    let a = f()\n" +
+        "    let b = f()\n" +
+        "    return a + b\n" +
+        "}\n"
+    let hir1 = lower_source_to_hir(dbl_src, "r35_once_dbl.kova", 1, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_consuming_once_closure(hir1, 0, "cb", "non_move_once_dbl")
+    assert_eq(hir1.closures.index_get(0).capture_mode, HIR_CAP_BORROW)
+    assert_msg(hir1.diags.has_code("E0941"), "expected E0941 for calling inferred once closure twice")
+
+    // Case B: mixed capture (`once fn` + ordinary `i64`) promotes ONLY `cb`, keeping `x` borrowed
+    let mix_src = "package demo.r35_once_mix\n" +
+        "fn ok_mixed(cb: once fn() -> i64) -> i64 {\n" +
+        "    let x: i64 = 10\n" +
+        "    let f = || -> i64 { return cb() + x }\n" +
+        "    return f() + x\n" +
+        "}\n"
+    let hir2 = lower_source_to_hir(mix_src, "r35_once_mix.kova", 2, empty_exp, HirTargetLayout.host_default())
+    defer hir2.destroy()
+    assert_no_hir_errors(hir2, "non_move_once_mix")
+    assert_consuming_once_closure(hir2, 0, "cb", "non_move_once_mix")
+    let Some(xcap) = find_capture_by_name(hir2, 0, "x") else {
+        assert_msg(false, "expected capture `x`")
+        return
+    }
+    assert_msg(!xcap.by_move, "ordinary borrowed capture `x` must not be promoted to by_move")
+    assert_msg(!xcap.is_consumed, "ordinary borrowed capture `x` must not be marked is_consumed")
+
+    // Case C: reusing outer `cb` after non-move closure consumes it -> E0941 via cap.by_move
+    let reuse_src = "package demo.r35_once_reuse\n" +
+        "fn bad_outer_reuse(cb: once fn() -> i64) -> i64 {\n" +
+        "    let f = || -> i64 { return cb() }\n" +
+        "    let a = f()\n" +
+        "    let b = cb()\n" +
+        "    return a + b\n" +
+        "}\n"
+    let hir3 = lower_source_to_hir(reuse_src, "r35_once_reuse.kova", 3, empty_exp, HirTargetLayout.host_default())
+    defer hir3.destroy()
+    assert_consuming_once_closure(hir3, 0, "cb", "non_move_once_reuse")
+    assert_msg(hir3.diags.has_code("E0941"), "expected E0941 when reusing outer once fn after closure consumes it")
+}
+
+// ── 2. Non-move closure capturing and moving out `@unique` ────────────────────
+
+@test("2. non-move closure moving out @unique upgrades existing capture and rejects double-call / outer reuse")
+fn test_non_move_unique_capture_consumption() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: read `u.id` first, then consume `u` via `take(u)` -> upgrades existing capture record
+    let upgrade_src = "package demo.r35_nonmove_u_upg\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn take(move r: Res) -> i64 { return r.id }\n" +
+        "fn bad_double_call() -> i64 {\n" +
+        "    let u = Res { id: 5 }\n" +
+        "    let f = || -> i64 {\n" +
+        "        let v = u.id\n" +
+        "        return take(u) + v\n" +
+        "    }\n" +
+        "    let a = f()\n" +
+        "    let b = f()\n" +
+        "    return a + b\n" +
+        "}\n"
+    let hir1 = lower_source_to_hir(upgrade_src, "r35_nonmove_u_upg.kova", 4, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_consuming_once_closure(hir1, 0, "u", "non_move_unique_upgrade")
+    assert_msg(hir1.diags.has_code("E0941"), "expected E0941 for calling consuming non-move closure twice")
+
+    // Case B: explicit `move u` in non-move closure consumes outer `u` -> outer read emits E0208
+    let outer_src = "package demo.r35_nonmove_u_outer\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn bad_outer_use() -> i64 {\n" +
+        "    let u = Res { id: 8 }\n" +
+        "    let f = || -> Res { return move u }\n" +
+        "    let out = f()\n" +
+        "    return out.id + u.id\n" +
+        "}\n"
+    let hir2 = lower_source_to_hir(outer_src, "r35_nonmove_u_outer.kova", 5, empty_exp, HirTargetLayout.host_default())
+    defer hir2.destroy()
+    assert_consuming_once_closure(hir2, 0, "u", "non_move_unique_outer")
+    assert_msg(hir2.diags.has_code("E0208"), "expected E0208 when reading outer @unique moved into closure")
+}
+
+// ── 3. `move || { drop(u) }` and `move self` repeated call ────────────────────
+
+@test("3. move closure with builtin drop(u) or move self method classifies ONCE and rejects repeat call")
+fn test_move_drop_and_move_self_repeat_call() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: builtin `drop(u)`
+    let drop_src = "package demo.r35_move_drop\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn bad_drop_twice() {\n" +
+        "    let u = Res { id: 1 }\n" +
+        "    let f = move || { drop(u) }\n" +
+        "    f()\n" +
+        "    f()\n" +
+        "}\n"
+    let hir1 = lower_source_to_hir(drop_src, "r35_move_drop.kova", 6, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_consuming_once_closure(hir1, 0, "u", "move_drop")
+    assert_eq(hir1.closures.index_get(0).capture_mode, HIR_CAP_MOVE)
+    assert_msg(hir1.diags.has_code("E0941"), "expected E0941 for calling move || { drop(u) } twice")
+
+    // Case B: `move self` method
+    let self_src = "package demo.r35_move_self\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "impl Res {\n" +
+        "    fn consume(move self) -> i64 { return self.id }\n" +
+        "}\n" +
+        "fn bad_self_twice() -> i64 {\n" +
+        "    let u = Res { id: 2 }\n" +
+        "    let f = move || -> i64 { return u.consume() }\n" +
+        "    return f() + f()\n" +
+        "}\n"
+    let hir2 = lower_source_to_hir(self_src, "r35_move_self.kova", 7, empty_exp, HirTargetLayout.host_default())
+    defer hir2.destroy()
+    assert_consuming_once_closure(hir2, 0, "u", "move_self")
+    assert_eq(hir2.closures.index_get(0).capture_mode, HIR_CAP_MOVE)
+    assert_msg(hir2.diags.has_code("E0941"), "expected E0941 for calling move self consuming closure twice")
+}
+
+// ── 4. `move || { take(u) }` where `take` takes a `move` parameter ────────────
+
+@test("4. move closure calling fn with move param classifies ONCE and rejects repeat call")
+fn test_move_param_call_repeat_rejected() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo.r35_move_param\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn take(move r: Res) -> i64 { return r.id }\n" +
+        "fn bad_take_twice() -> i64 {\n" +
+        "    let u = Res { id: 3 }\n" +
+        "    let f = move || -> i64 { return take(u) }\n" +
+        "    let a = f()\n" +
+        "    let b = f()\n" +
+        "    return a + b\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "r35_move_param.kova", 8, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_consuming_once_closure(hir, 0, "u", "move_param")
+    assert_eq(hir.closures.index_get(0).capture_mode, HIR_CAP_MOVE)
+    assert_msg(hir.diags.has_code("E0941"), "expected E0941 for calling move || { take(u) } twice")
+}
+
+// ── 5. Return, block tail, `let`, and aggregate construction consumption ──────
+
+@test("5. return, block tail, let, struct, enum, and tuple ownership transfers classify ONCE")
+fn test_return_tail_let_and_aggregate_consumption() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo.r35_aggregates\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "struct Wrap { res: Res }\n" +
+        "fn ok_all() -> i64 {\n" +
+        "    let u1 = Res { id: 1 }\n" +
+        "    let c_ret = move || -> Res { return u1 }\n" +
+        "    let r1 = c_ret()\n" +
+        "    let u2 = Res { id: 2 }\n" +
+        "    let c_tail = move || -> Res { u2 }\n" +
+        "    let r2 = c_tail()\n" +
+        "    let u3 = Res { id: 3 }\n" +
+        "    let c_let = move || -> i64 { let moved = u3; return moved.id }\n" +
+        "    let v3 = c_let()\n" +
+        "    let u4 = Res { id: 4 }\n" +
+        "    let c_struct = move || -> Wrap { return Wrap { res: u4 } }\n" +
+        "    let w4 = c_struct()\n" +
+        "    let u5 = Res { id: 5 }\n" +
+        "    let c_enum = move || -> Option[Res] { return Some(u5) }\n" +
+        "    let _o5 = c_enum()\n" +
+        "    let u6 = Res { id: 6 }\n" +
+        "    let c_tuple = move || -> (Res, i64) { return (u6, 9) }\n" +
+        "    let _t6 = c_tuple()\n" +
+        "    return r1.id + r2.id + v3 + w4.res.id\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "r35_aggregates.kova", 9, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "r35_aggregates")
+    assert_eq(hir.closures.len(), 6)
+    assert_consuming_once_closure(hir, 0, "u1", "return_consume")
+    assert_consuming_once_closure(hir, 1, "u2", "tail_consume")
+    assert_consuming_once_closure(hir, 2, "u3", "let_consume")
+    assert_consuming_once_closure(hir, 3, "u4", "struct_lit_consume")
+    assert_consuming_once_closure(hir, 4, "u5", "enum_ctor_consume")
+    assert_consuming_once_closure(hir, 5, "u6", "tuple_lit_consume")
+}
+
+// ── 6. Conditional branch & nested closure boundaries ─────────────────────────
+
+@test("6. conditional branch and nested move closure consume outer; nested read-only closure stays SHARED")
+fn test_conditional_and_nested_closure_boundaries() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: conditional branch consuming capture -> ONCE + E0941 on repeat call
+    let cond_src = "package demo.r35_cond\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn bad_cond(flag: bool) -> i64 {\n" +
+        "    let u = Res { id: 1 }\n" +
+        "    let f = move |b: bool| -> i64 {\n" +
+        "        if b { drop(u) }\n" +
+        "        return 0\n" +
+        "    }\n" +
+        "    return f(flag) + f(false)\n" +
+        "}\n"
+    let hir_cond = lower_source_to_hir(cond_src, "r35_cond.kova", 10, empty_exp, HirTargetLayout.host_default())
+    defer hir_cond.destroy()
+    assert_consuming_once_closure(hir_cond, 0, "u", "conditional_drop")
+    assert_msg(hir_cond.diags.has_code("E0941"), "expected E0941 for calling conditionally consuming closure twice")
+
+    // Case B: nested non-move read-only inner closure does NOT taint outer closure
+    let nested_read_src = "package demo.r35_nested_read\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn ok_nested_read() -> i64 {\n" +
+        "    let u = Res { id: 7 }\n" +
+        "    let outer = move || -> i64 {\n" +
+        "        let inner = || -> i64 { return u.id }\n" +
+        "        return inner()\n" +
+        "    }\n" +
+        "    return outer() + outer()\n" +
+        "}\n"
+    let hir_nr = lower_source_to_hir(nested_read_src, "r35_nested_read.kova", 11, empty_exp, HirTargetLayout.host_default())
+    defer hir_nr.destroy()
+    assert_no_hir_errors(hir_nr, "nested_readonly")
+    assert_eq(hir_nr.closures.len(), 2)
+    // Inner closure (idx 0): borrows `u`, SHARED
+    let inner_nr = hir_nr.closures.index_get(0)
+    assert_eq(inner_nr.invoke_mode, HIR_INVOKE_SHARED)
+    assert_msg(!inner_nr.consumes_unique_capture, "nested read-only inner closure must not consume")
+    let Some(in_cap) = find_capture_by_name(hir_nr, 0, "u") else {
+        assert_msg(false, "expected inner capture `u`")
+        return
+    }
+    assert_msg(!in_cap.by_move && !in_cap.is_consumed, "inner read-only capture must stay borrowed and unconsumed")
+    // Outer closure (idx 1): owns `u` by move, does NOT consume it -> SHARED
+    let outer_nr = hir_nr.closures.index_get(1)
+    assert_eq(outer_nr.capture_mode, HIR_CAP_MOVE)
+    assert_eq(outer_nr.invoke_mode, HIR_INVOKE_SHARED)
+    assert_msg(!outer_nr.consumes_unique_capture, "outer closure must not treat inner read as consumption")
+    let Some(out_cap) = find_capture_by_name(hir_nr, 1, "u") else {
+        assert_msg(false, "expected outer capture `u`")
+        return
+    }
+    assert_msg(out_cap.by_move && !out_cap.is_consumed, "outer capture must remain owned and unconsumed")
+
+    // Case C: nested `move` inner closure moves `u` out of outer -> inner SHARED, outer ONCE
+    let nested_move_src = "package demo.r35_nested_move\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn bad_nested_move() -> i64 {\n" +
+        "    let u = Res { id: 9 }\n" +
+        "    let outer = move || -> i64 {\n" +
+        "        let inner = move || -> i64 { return u.id }\n" +
+        "        return inner() + inner()\n" +
+        "    }\n" +
+        "    return outer() + outer()\n" +
+        "}\n"
+    let hir_nm = lower_source_to_hir(nested_move_src, "r35_nested_move.kova", 12, empty_exp, HirTargetLayout.host_default())
+    defer hir_nm.destroy()
+    assert_eq(hir_nm.closures.len(), 2)
+    let inner_nm = hir_nm.closures.index_get(0)
+    assert_eq(inner_nm.capture_mode, HIR_CAP_MOVE)
+    assert_eq(inner_nm.invoke_mode, HIR_INVOKE_SHARED)
+    assert_msg(!inner_nm.consumes_unique_capture, "inner read-only move closure must remain SHARED")
+    assert_consuming_once_closure(hir_nm, 1, "u", "outer_consumed_by_inner_move")
+    assert_msg(hir_nm.diags.has_code("E0941"), "expected E0941 for calling outer closure twice after inner move")
+}
+
+// ── 7. Read-only `move` capture remains repeatable ────────────────────────────
+
+@test("7. read-only move capture of @unique stays SHARED, Send, Sync and repeatable")
+fn test_readonly_move_capture_repeatable() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo.r35_readonly\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn ok_read() -> i64 {\n" +
+        "    let u = Res { id: 42 }\n" +
+        "    let r = move || -> i64 { return u.id }\n" +
+        "    return r() + r() + r()\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "r35_readonly.kova", 13, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "r35_readonly")
+    assert_eq(hir.closures.len(), 1)
+    let ci = hir.closures.index_get(0)
+    assert_eq(ci.capture_mode, HIR_CAP_MOVE)
+    assert_eq(ci.invoke_mode, HIR_INVOKE_SHARED)
+    assert_msg(!ci.consumes_unique_capture, "read-only move closure must not set consumes_unique_capture")
+    assert_msg(ci.is_send, "read-only move closure of Send @unique must remain Send")
+    assert_msg(ci.is_sync, "read-only move closure of Sync @unique must remain Sync")
+    let Some(cap) = find_capture_by_name(hir, 0, "u") else {
+        assert_msg(false, "expected capture `u`")
+        return
+    }
+    assert_msg(cap.by_move, "move closure capture must have by_move=true")
+    assert_msg(cap.is_unique, "capture of @unique must have is_unique=true")
+    assert_msg(!cap.is_consumed, "read-only capture must have is_consumed=false")
+}
