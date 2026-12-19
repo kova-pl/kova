@@ -32,7 +32,7 @@ _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2, "lock-f
 #define KOVA_OBS_MAX_WORKERS (KOVA_OBS_RING_MAX_TOTAL_BYTES / (128u * 1024u))
 typedef struct {
     atomic_bool writing;
-    uint64_t epoch_ticks;
+    uint64_t epoch_ticks, oldest_epoch;
     char path[4096];
     kova_obs_ring_header_t *hdr;
 } kova_obs_mapping_t;
@@ -393,7 +393,7 @@ static kova_obs_mapping_t *kova_obs_register(uint32_t id) {
     kova_obs_ring_header_t *h = m->hdr;
     *h = kova_obs_template;
     h->worker_id = id;
-    m->epoch_ticks = h->origin_ticks;
+    m->oldest_epoch = m->epoch_ticks = h->origin_ticks;
     atomic_init(&m->writing, false);
     if (!atomic_compare_exchange_strong(&kova_obs_state, &count, count + 1)) {
         kova_obs_unmap(m, true);
@@ -430,14 +430,43 @@ static void kova_obs_forward(uintptr_t address) {
 
 static void (*const kova_obs_sink)(uintptr_t) = kova_obs_forward;
 
-const kova_obs_ring_header_t *kova_obs_ring_acquire_worker(uint32_t id) {
+static char *kova_obs_exit_path;
+
+static void kova_obs_exit_dump(void) {
+    if (!kova_obs_exit_path)
+        return;
+    kova_obs_ring_dump_to_file(kova_obs_exit_path);
+#ifndef _WIN32
+    // Unlink without unmapping memory still in use by other threads.
+    uint32_t count = atomic_load(&kova_obs_state) & ~KOVA_OBS_FROZEN;
+    for (uint32_t i = 0; i < count; ++i)
+        if (!(kova_obs_workers[i].hdr->flags & KOVA_OBS_FLAG_FROZEN))
+            unlink(kova_obs_workers[i].path);
+#endif
+}
+
+static const kova_obs_ring_header_t *kova_obs_bind(uint32_t id, const char *path, bool automatic) {
     while (atomic_flag_test_and_set(&kova_obs_registering)) {
     }
+    if (path && *path && !kova_obs_exit_path) {
+        char *copy = malloc(strlen(path) + 1);
+        if (copy && !atexit(kova_obs_exit_dump))
+            kova_obs_exit_path = strcpy(copy, path);
+        else
+            free(copy);
+    }
+    if (automatic)
+        while (kova_obs_find(id))
+            ++id;
     kova_obs_local.mapping = kova_obs_register(id);
     kova_obs_local.epoch = atomic_load_explicit(&kova_obs_epoch, memory_order_acquire);
     atomic_flag_clear(&kova_obs_registering);
     kova_obs_install_safepoint(kova_obs_local.mapping ? (uintptr_t)&kova_obs_sink : 0, 0);
     return kova_obs_local.mapping ? kova_obs_local.mapping->hdr : NULL;
+}
+
+const kova_obs_ring_header_t *kova_obs_ring_acquire_worker(uint32_t id) {
+    return kova_obs_bind(id, getenv("KOVA_OBS_DUMP_ON_EXIT"), false);
 }
 
 bool kova_obs_ring_is_frozen(void) {
@@ -453,10 +482,16 @@ static uint64_t kova_obs_published(const kova_obs_ring_header_t *h) {
 #endif
 }
 
-static void kova_obs_append(kova_obs_ring_header_t *h, kova_obs_record_t record) {
+static void kova_obs_append(kova_obs_mapping_t *m, kova_obs_record_t record) {
+    kova_obs_ring_header_t *h = m->hdr;
     uint64_t seq = kova_obs_published(h);
     kova_obs_record_t *slots = (void *)(h + 1);
-    slots[seq % h->slot_count] = record;
+    kova_obs_record_t *dst = &slots[seq % h->slot_count];
+    // The spare slot is already outside the retained window. Remember
+    // its epoch before overwriting it so wrapped snapshots stay absolute.
+    if (seq >= h->slot_count && dst->event_kind == KOVA_OBS_EV_TIME_EPOCH)
+        m->oldest_epoch = dst->arg0;
+    *dst = record;
     if (seq >= h->slot_count - 1)
         h->dropped_events = seq - h->slot_count + 2;
 #ifdef _MSC_VER
@@ -469,21 +504,27 @@ static void kova_obs_append(kova_obs_ring_header_t *h, kova_obs_record_t record)
 static void kova_obs_write(kova_obs_mapping_t *m, kova_obs_record_t record) {
     uint64_t now = kova_obs_now();
     if (now - m->epoch_ticks >= 0xf0000000u) {
-        kova_obs_append(m->hdr, (kova_obs_record_t){.event_kind = KOVA_OBS_EV_TIME_EPOCH, .arg0 = now});
+        kova_obs_append(m, (kova_obs_record_t){.event_kind = KOVA_OBS_EV_TIME_EPOCH, .arg0 = now});
         m->epoch_ticks = now;
         // Never write a second slot across a concurrent freeze.
         if (record.event_kind != KOVA_OBS_EV_RING_FREEZE && kova_obs_ring_is_frozen())
             return;
     }
     record.delta_ticks = (uint32_t)(now - m->epoch_ticks);
-    kova_obs_append(m->hdr, record);
+    kova_obs_append(m, record);
 }
 
 void kova_obs_emit(uint16_t kind, uint16_t flags, uint32_t task, uint32_t loc, uint64_t arg0, uint64_t arg1) {
+    if (!kova_obs_ring_binding_live()) {
+        const char *path = getenv("KOVA_OBS_DUMP_ON_EXIT");
+        if (!path || !*path || !kova_obs_bind(0, path, true))
+            return;
+    }
     kova_obs_mapping_t *m = kova_obs_local.mapping;
-    if (!kova_obs_ring_binding_live() || kova_obs_ring_is_frozen())
+    if (kova_obs_ring_is_frozen())
         return;
-    atomic_store(&m->writing, true);
+    while (atomic_exchange(&m->writing, true)) {
+    }
     if (!kova_obs_ring_is_frozen())
         kova_obs_write(m, (kova_obs_record_t){0, kind, flags, task, loc, arg0, arg1});
     atomic_store(&m->writing, false);
@@ -504,9 +545,11 @@ bool kova_obs_ring_freeze(uint32_t kind, uint64_t task, kova_obs_freeze_summary_
         // Never wait for an interrupted worker or overwrite its spare slot.
         // Idle rings can include the trigger as a final lifecycle record.
         kova_obs_mapping_t *m = &kova_obs_workers[i];
-        if (!atomic_load(&m->writing))
+        if (!atomic_exchange(&m->writing, true)) {
             kova_obs_write(m, (kova_obs_record_t){.event_kind = KOVA_OBS_EV_RING_FREEZE,
                                                  .task_id = (uint32_t)task, .arg0 = kind, .arg1 = task});
+            atomic_store(&m->writing, false);
+        }
         uint64_t seq = kova_obs_published(h);
         uint64_t kept = kova_obs_retained(seq, h->slot_count);
         summary.retained += kept;
@@ -545,8 +588,144 @@ static void kova_obs_close(bool reset) {
     atomic_store(&kova_obs_state, 0);
 }
 
-void kova_obs_ring_shutdown(void) { kova_obs_close(false); }
+void kova_obs_ring_shutdown(void) {
+    if (kova_obs_exit_path)
+        kova_obs_ring_dump_to_file(kova_obs_exit_path);
+    kova_obs_close(false);
+}
 void kova_obs_ring_test_reset(void) { kova_obs_close(true); }
+
+typedef struct {
+    uint64_t ticks;
+    size_t order;
+    kova_obs_record_t record;
+} kova_obs_timed_record_t;
+
+static int kova_obs_compare(const void *left, const void *right) {
+    const kova_obs_timed_record_t *a = left, *b = right;
+    if (a->ticks != b->ticks)
+        return a->ticks < b->ticks ? -1 : 1;
+    return (a->order > b->order) - (a->order < b->order);
+}
+
+static bool kova_obs_save(const char *path, kova_obs_ring_header_t *h,
+                          kova_obs_timed_record_t *events, size_t count) {
+    char tmp[4096];
+#ifdef _WIN32
+    unsigned long pid = GetCurrentProcessId();
+#else
+    unsigned long pid = (unsigned long)getpid();
+#endif
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%lu", path, pid);
+    if (n < 0 || (size_t)n >= sizeof(tmp))
+        return false;
+#ifdef _WIN32
+    FILE *file = fopen(tmp, "wbx");
+#else
+    int fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return false;
+    FILE *file = fdopen(fd, "wb");
+    if (!file) {
+        close(fd);
+        unlink(tmp);
+    }
+#endif
+    if (!file)
+        return false;
+
+    // The Kova reader skips slot zero when next_seq == slot_count.
+    // Reserve it for the redundant origin, then rebase all workers together.
+    kova_obs_record_t marker = {.event_kind = KOVA_OBS_EV_TIME_EPOCH, .arg0 = h->origin_ticks};
+    bool ok = fwrite(h, sizeof(*h), 1, file) == 1 && fwrite(&marker, sizeof(marker), 1, file) == 1;
+    uint64_t epoch = h->origin_ticks;
+    uint32_t written = 1;
+    for (size_t i = 0; ok && i < count; ++i) {
+        uint64_t ticks = events[i].ticks;
+        kova_obs_record_t r = events[i].record;
+        if (ticks - epoch > UINT32_MAX) {
+            marker.arg0 = epoch = ticks;
+            ok = fwrite(&marker, sizeof(marker), 1, file) == 1;
+            ++written;
+        }
+        r.delta_ticks = (uint32_t)(ticks - epoch);
+        ok = ok && fwrite(&r, sizeof(r), 1, file) == 1;
+        ++written;
+    }
+    h->next_seq = h->slot_count = written;
+    ok = ok && !fseek(file, 0, SEEK_SET) && fwrite(h, sizeof(*h), 1, file) == 1;
+    if (fclose(file))
+        ok = false;
+#ifdef _WIN32
+    if (ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING))
+#else
+    if (ok && !rename(tmp, path))
+#endif
+        return true;
+    remove(tmp);
+    return false;
+}
+
+bool kova_obs_ring_dump_to_file(const char *path) {
+    uint32_t workers = atomic_load(&kova_obs_state) & ~KOVA_OBS_FROZEN;
+    if (!path || !*path || !workers)
+        return false;
+    kova_obs_ring_header_t h = kova_obs_template;
+    h.flags = KOVA_OBS_FLAG_FROZEN;
+    h.worker_id = UINT32_MAX; // Merged file, no live writer or spare slot.
+    kova_obs_timed_record_t *events = malloc(sizeof(*events) * workers * h.slot_count);
+    if (!events)
+        return false;
+    size_t count = 0;
+    for (uint32_t i = 0; i < workers; ++i) {
+        kova_obs_mapping_t *m = &kova_obs_workers[i];
+        while (atomic_exchange(&m->writing, true)) {
+        }
+        const kova_obs_record_t *slots = (const void *)(m->hdr + 1);
+        uint64_t end = kova_obs_published(m->hdr);
+        uint64_t start = end - kova_obs_retained(end, h.slot_count);
+        h.dropped_events += start;
+        uint64_t epoch = m->oldest_epoch;
+        if (start && slots[(start - 1) % h.slot_count].event_kind == KOVA_OBS_EV_TIME_EPOCH)
+            epoch = slots[(start - 1) % h.slot_count].arg0;
+        for (uint64_t j = start; j < end; ++j) {
+            kova_obs_record_t r = slots[j % h.slot_count];
+            if (r.event_kind == KOVA_OBS_EV_TIME_EPOCH) {
+                epoch = r.arg0;
+                continue;
+            }
+            events[count] = (kova_obs_timed_record_t){epoch + r.delta_ticks, count, r};
+            ++count;
+        }
+        atomic_store(&m->writing, false);
+    }
+    qsort(events, count, sizeof(*events), kova_obs_compare);
+    // Bound the suffix including any epoch markers needed for long captures.
+    size_t first = count;
+    uint32_t needed = 1;
+    uint64_t latest = h.origin_ticks;
+    while (first) {
+        uint64_t ticks = events[first - 1].ticks;
+        // Pack intervals backwards. Each group beyond the origin's
+        // delta range needs one marker, just as in the forward pass.
+        if (ticks - h.origin_ticks > UINT32_MAX &&
+            (latest == h.origin_ticks || latest - ticks > UINT32_MAX)) {
+            latest = ticks;
+            ++needed;
+        }
+        if (++needed > KOVA_OBS_RING_MAX_SLOTS)
+            break;
+        --first;
+    }
+    h.dropped_events += first;
+    bool ok = first < count && kova_obs_save(path, &h, events + first, count - first);
+    free(events);
+    return ok;
+}
+
+static bool kova_obs_merged(const kova_obs_ring_header_t *h) {
+    return h->worker_id == UINT32_MAX && h->next_seq == h->slot_count && h->slot_count >= 2;
+}
 
 static bool kova_obs_snapshot(const kova_obs_ring_header_t *h, FILE *file,
                               kova_obs_decoded_snapshot_t *out) {
@@ -554,7 +733,7 @@ static bool kova_obs_snapshot(const kova_obs_ring_header_t *h, FILE *file,
         return false;
     uint64_t seq = file ? h->next_seq : kova_obs_published(h);
     uint32_t cap = h->slot_count;
-    uint64_t kept = kova_obs_retained(seq, cap);
+    uint64_t kept = file && kova_obs_merged(h) ? seq : kova_obs_retained(seq, cap);
     size_t count = kept < out->capacity ? (size_t)kept : out->capacity;
     out->count = 0;
     // An interrupted writer can finish one spare slot. Derive both counters
@@ -563,7 +742,7 @@ static bool kova_obs_snapshot(const kova_obs_ring_header_t *h, FILE *file,
     memcpy(&out->header.origin_ticks, &h->origin_ticks,
            offsetof(kova_obs_ring_header_t, dropped_events) - offsetof(kova_obs_ring_header_t, origin_ticks));
     out->header.next_seq = seq;
-    out->header.dropped_events = seq - kept;
+    out->header.dropped_events = file ? h->dropped_events : seq - kept;
     out->header.slot_bytes = h->slot_bytes;
     out->header.clock_kind = h->clock_kind;
     out->header.flags = h->flags;
@@ -601,7 +780,8 @@ bool kova_obs_ring_decode_file(const char *path, kova_obs_decoded_snapshot_t *ou
               h.abi_major == KOVA_OBS_ABI_MAJOR && h.abi_minor == KOVA_OBS_ABI_MINOR &&
               h.header_bytes == sizeof(h) && h.slot_bytes == sizeof(kova_obs_record_t) &&
               h.registry_version == KOVA_OBS_REGISTRY_VERSION && h.build_id_len <= sizeof(h.build_id) &&
-              h.slot_count >= KOVA_OBS_RING_DEFAULT_SLOTS && h.slot_count <= KOVA_OBS_RING_MAX_SLOTS &&
+              (kova_obs_merged(&h) || h.slot_count >= KOVA_OBS_RING_DEFAULT_SLOTS) &&
+              h.slot_count <= KOVA_OBS_RING_MAX_SLOTS &&
               (h.flags & KOVA_OBS_FLAG_FROZEN) && !fseek(file, 0, SEEK_END) &&
               ftell(file) == (long)kova_obs_bytes(h.slot_count) && kova_obs_snapshot(&h, file, out);
     fclose(file);

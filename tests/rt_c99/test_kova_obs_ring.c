@@ -80,10 +80,79 @@ static void kova_obs_check_epoch(void) {
     assert(snap.slots[0].event_kind == KOVA_OBS_EV_TIME_EPOCH);
     assert(snap.slots[0].arg0 >= h->origin_ticks + 0xf0000000u);
     assert(snap.slots[1].event_kind == KOVA_OBS_EV_POLL_BEGIN && !snap.slots[1].delta_ticks);
+#ifndef _WIN32
+    // Force the epoch marker out of the ring and exceed the merged file limit.
+    for (unsigned id = 1; id <= 5; ++id) {
+        assert(kova_obs_ring_acquire_worker(id));
+        for (unsigned i = 0; i < 4100; ++i)
+            kova_obs_emit(KOVA_OBS_EV_COMPILE_SLOW_UNIT, 0, id, 0, i, 1);
+    }
+    char path[] = "/tmp/kova_obs_wrap_XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && !close(fd) && kova_obs_ring_dump_to_file(path));
+    assert(kova_obs_ring_decode_file(path, &snap) && snap.count == 2);
+    assert(snap.header.slot_count == KOVA_OBS_RING_MAX_SLOTS);
+    assert(snap.header.dropped_events >= 5 * 4100 - KOVA_OBS_RING_MAX_SLOTS);
+    assert(snap.slots[1].task_id == 5 && snap.slots[1].arg0 == 4099);
+    FILE *file = fopen(path, "rb");
+    assert(file && !fseek(file, sizeof(*h) + sizeof(kova_obs_record_t), SEEK_SET));
+    assert(fread(snap.slots, sizeof(*snap.slots), 1, file) == 1 && !fclose(file));
+    assert(snap.slots[0].event_kind == KOVA_OBS_EV_TIME_EPOCH && snap.slots[0].arg0 > h->origin_ticks);
+    assert(!remove(path));
+#endif
     kova_obs_ring_test_reset();
 }
 
 #ifndef _WIN32
+static void kova_obs_check_dump(void) {
+    char path[] = "/tmp/kova_obs_dump_XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && !close(fd));
+    unsetenv("KOVA_OBS_DUMP_ON_EXIT");
+    kova_obs_emit(KOVA_OBS_EV_UI_FRAME_BEGIN, 0, 0, 0, 1, 2);
+    assert(!kova_obs_ring_mapped_bytes() && !kova_obs_ring_dump_to_file(path));
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        assert(!setenv("KOVA_OBS_DUMP_ON_EXIT", path, 1));
+        kova_obs_emit(KOVA_OBS_EV_COMPILE_CACHE_STAT, 0, 0, 0, 123, UINT64_MAX);
+        exit(0);
+    }
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    kova_obs_decoded_snapshot_t snap = {.slots = kova_obs_slots, .capacity = 4096};
+    assert(kova_obs_ring_decode_file(path, &snap));
+    assert(snap.count == 2 && snap.header.next_seq == 2 && snap.header.slot_count == 2);
+    assert(snap.slots[0].event_kind == KOVA_OBS_EV_TIME_EPOCH);
+    assert(snap.slots[1].event_kind == 0x6003 && snap.slots[1].arg0 == 123 && snap.slots[1].arg1 == UINT64_MAX);
+
+    const uint16_t kinds[] = {
+        KOVA_OBS_EV_COMPILE_PHASE_BEGIN, KOVA_OBS_EV_UI_FRAME_BEGIN,
+        KOVA_OBS_EV_COMPILE_PHASE_END, KOVA_OBS_EV_UI_FRAME_END,
+        KOVA_OBS_EV_COMPILE_SLOW_UNIT, KOVA_OBS_EV_UI_REACTIVE_FLUSH,
+        KOVA_OBS_EV_UI_SCROLL_FALLBACK, KOVA_OBS_EV_UI_CACHE_PRESSURE, KOVA_OBS_EV_UI_FAST_REFRESH,
+    };
+    const kova_obs_ring_header_t *h = kova_obs_ring_acquire_worker(0);
+    assert(h && !kova_obs_ring_dump_to_file(NULL) && !kova_obs_ring_dump_to_file(""));
+    for (unsigned i = 0; i < sizeof(kinds) / sizeof(*kinds); ++i) {
+        assert(kova_obs_ring_acquire_worker(i % 2));
+        kova_obs_emit(kinds[i], i == 3, i, 42, i + 1, UINT64_MAX - i);
+    }
+    assert(kova_obs_ring_dump_to_file(path) && !kova_obs_ring_is_frozen());
+    assert(kova_obs_ring_decode_file(path, &snap));
+    assert(snap.count == 10 && snap.header.slot_count == 10 && snap.header.next_seq == 10);
+    assert(snap.header.flags == KOVA_OBS_FLAG_FROZEN && snap.header.origin_ticks == h->origin_ticks);
+    assert(!memcmp(snap.header.build_id, h->build_id, sizeof(h->build_id)));
+    for (unsigned i = 0; i < 9; ++i) {
+        kova_obs_record_t r = snap.slots[i + 1];
+        assert(r.delta_ticks >= snap.slots[i].delta_ticks && r.event_kind == kinds[i]);
+        assert(r.task_id == i && r.loc_id == 42 && r.flags == (i == 3));
+        assert(r.arg0 == i + 1 && r.arg1 == UINT64_MAX - i);
+    }
+    assert(!remove(path));
+    kova_obs_ring_test_reset();
+}
+
 static void kova_obs_check_abrupt_exit(void) {
     int channel[2];
     assert(pipe(channel) == 0);
@@ -128,6 +197,7 @@ int main(void) {
     _putenv_s("KOVA_OBS_RING_SLOTS", "");
 #else
     unsetenv("KOVA_OBS_RING_SLOTS");
+    kova_obs_check_dump();
     kova_obs_check_abrupt_exit();
 #endif
     kova_obs_check_epoch();
