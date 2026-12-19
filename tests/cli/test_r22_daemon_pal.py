@@ -22,6 +22,9 @@ def find_c_compiler() -> str | None:
 
 SPY_HARNESS = r"""
 #define _GNU_SOURCE
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -533,11 +536,16 @@ int main(int argc, char **argv) {
 
 INTEGRATION_HARNESS = r"""
 #define _GNU_SOURCE
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -793,8 +801,98 @@ static void test_real_spawn_signal_and_reap(void) {
     for (int i = 0; i < 3; ++i) close(kfds[i]);
 }
 
+static int write_all_fd(int fd, const char *buf, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(fd, buf, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        buf += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int parse_nonneg_fd(const char *s, int *out) {
+    if (!s || !*s) return -1;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v < 0 || v > INT_MAX) return -1;
+    *out = (int)v;
+    return 0;
+}
+
+static size_t probe_fd_with_bare_posix_spawn(const char *self_exe, int target_fd, char *out, size_t out_cap) {
+    int pfd[2] = {-1, -1};
+    assert(pipe(pfd) == 0);
+    assert(fcntl(pfd[0], F_SETFD, FD_CLOEXEC) == 0);
+    assert(fcntl(pfd[1], F_SETFD, FD_CLOEXEC) == 0);
+
+    posix_spawn_file_actions_t actions;
+    assert(posix_spawn_file_actions_init(&actions) == 0);
+    assert(posix_spawn_file_actions_adddup2(&actions, pfd[1], 1) == 0);
+
+    char fd_str[32];
+    int n = snprintf(fd_str, sizeof(fd_str), "%d", target_fd);
+    assert(n > 0 && (size_t)n < sizeof(fd_str));
+    char *argv[] = {(char *)self_exe, "--probe-fd", fd_str, "1", NULL};
+
+    pid_t pid = -1;
+    assert(posix_spawn(&pid, self_exe, &actions, NULL, argv, environ) == 0);
+    posix_spawn_file_actions_destroy(&actions);
+    close(pfd[1]);
+
+    size_t got = 0;
+    while (got + 1 < out_cap) {
+        ssize_t r = read(pfd[0], out + got, out_cap - 1 - got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    out[got] = '\0';
+    close(pfd[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    return got;
+}
+
+static void test_fd_probe_self_check(const char *self_exe, const char *tmpdir) {
+    char sentinel[512];
+    assert(snprintf(sentinel, sizeof(sentinel), "%s/probe_self_check.tmp", tmpdir) < (int)sizeof(sentinel));
+    int raw = open(sentinel, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    assert(raw >= 0);
+    int probe_fd = fcntl(raw, F_DUPFD, 10);
+    close(raw);
+    assert(probe_fd >= 10);
+
+    /* Without FD_CLOEXEC and without POSIX_SPAWN_CLOEXEC_DEFAULT, probe must report LEAKED. */
+    assert(fcntl(probe_fd, F_SETFD, 0) == 0);
+    char out[32] = {0};
+    size_t got = probe_fd_with_bare_posix_spawn(self_exe, probe_fd, out, sizeof(out));
+    assert(got == 6 && memcmp(out, "LEAKED", 6) == 0);
+
+    /* With FD_CLOEXEC set, probe must report ISOLATED and --probe-fd-ready must succeed. */
+    assert(fcntl(probe_fd, F_SETFD, FD_CLOEXEC) == 0);
+    memset(out, 0, sizeof(out));
+    got = probe_fd_with_bare_posix_spawn(self_exe, probe_fd, out, sizeof(out));
+    assert(got == 8 && memcmp(out, "ISOLATED", 8) == 0);
+
+    char fd_str[32];
+    int n = snprintf(fd_str, sizeof(fd_str), "%d", probe_fd);
+    assert(n > 0 && (size_t)n < sizeof(fd_str));
+    char *rargv[] = {(char *)self_exe, "--probe-fd-ready", fd_str, NULL};
+    int64_t rpid = kd_spawn_worker(self_exe, (uintptr_t)rargv, (uintptr_t)environ, NULL);
+    assert(rpid > 1);
+    assert(kova_pal_child_status(rpid, 1) == 0);
+
+    close(probe_fd);
+    unlink(sentinel);
+}
+
 #ifdef __APPLE__
-static void test_darwin_spawn_fd_isolation(const char *tmpdir) {
+static void test_darwin_spawn_fd_isolation(const char *self_exe, const char *tmpdir) {
     char sentinel[512];
     assert(snprintf(sentinel, sizeof(sentinel), "%s/non_cloexec.tmp", tmpdir) < (int)sizeof(sentinel));
     int raw = open(sentinel, O_RDWR | O_CREAT | O_TRUNC, 0600);
@@ -802,26 +900,30 @@ static void test_darwin_spawn_fd_isolation(const char *tmpdir) {
     int leaked_fd = fcntl(raw, F_DUPFD, 10);
     close(raw);
     assert(leaked_fd >= 10);
-    /* Explicitly clear FD_CLOEXEC so the fd would leak without POSIX_SPAWN_CLOEXEC_DEFAULT. */
+    /* Explicitly clear FD_CLOEXEC so the fd leaks without POSIX_SPAWN_CLOEXEC_DEFAULT. */
     assert(fcntl(leaked_fd, F_SETFD, 0) == 0);
 
+    char fd_str[32];
+    int fd_len = snprintf(fd_str, sizeof(fd_str), "%d", leaked_fd);
+    assert(fd_len > 0 && (size_t)fd_len < sizeof(fd_str));
+
+    /* 0. Positive control: bare posix_spawn without POSIX_SPAWN_CLOEXEC_DEFAULT leaks leaked_fd. */
+    char base_out[32] = {0};
+    size_t base_got = probe_fd_with_bare_posix_spawn(self_exe, leaked_fd, base_out, sizeof(base_out));
+    assert(base_got == 6 && memcmp(base_out, "LEAKED", 6) == 0);
+
     /* 1. Streaming child must not inherit leaked_fd. */
-    char script[128];
-    int slen = snprintf(
-        script,
-        sizeof(script),
-        "if (true <&%d) 2>/dev/null; then printf LEAKED; else printf ISOLATED; fi",
-        leaked_fd
-    );
-    assert(slen > 0 && (size_t)slen < sizeof(script));
-    char packed[256];
+    char packed[PATH_MAX + 128];
+    size_t exe_len = strlen(self_exe) + 1;
     size_t pos = 0;
-    memcpy(packed + pos, "/bin/sh", 8); pos += 8;
-    memcpy(packed + pos, "-c", 3); pos += 3;
-    memcpy(packed + pos, script, (size_t)slen + 1); pos += (size_t)slen + 1;
+    assert(exe_len + 11 + (size_t)fd_len + 1 + 2 <= sizeof(packed));
+    memcpy(packed + pos, self_exe, exe_len); pos += exe_len;
+    memcpy(packed + pos, "--probe-fd", 11); pos += 11;
+    memcpy(packed + pos, fd_str, (size_t)fd_len + 1); pos += (size_t)fd_len + 1;
+    memcpy(packed + pos, "1", 2); pos += 2;
 
     int sfds[3] = {-1, -1, -1};
-    int64_t spid = kova_pal_child_spawn(packed, pos, 3, sfds);
+    int64_t spid = kova_pal_child_spawn(packed, pos, 4, sfds);
     assert(spid > 1);
     close(sfds[0]);
     char sout[32] = {0};
@@ -832,18 +934,10 @@ static void test_darwin_spawn_fd_isolation(const char *tmpdir) {
     assert(kova_pal_child_status(spid, 1) == 0);
     assert(seof == 1 && sgot == 8 && memcmp(sout, "ISOLATED", 8) == 0);
 
-    /* 2. Daemon worker must not inherit leaked_fd, while fd 3 remains open. */
-    char wscript[128];
-    int wlen = snprintf(
-        wscript,
-        sizeof(wscript),
-        "if (true <&%d) 2>/dev/null; then printf LEAKED >&3; else printf ISOLATED >&3; fi",
-        leaked_fd
-    );
-    assert(wlen > 0 && (size_t)wlen < sizeof(wscript));
-    char *wargv[] = {"/bin/sh", "-c", wscript, NULL};
+    /* 2. Daemon worker (wfds != NULL) must not inherit leaked_fd, while fd 3 remains open. */
+    char *wargv[] = {(char *)self_exe, "--probe-fd", fd_str, "3", NULL};
     int wfds[3] = {-1, -1, -1};
-    int64_t wpid = kd_spawn_worker("/bin/sh", (uintptr_t)wargv, (uintptr_t)environ, wfds);
+    int64_t wpid = kd_spawn_worker(self_exe, (uintptr_t)wargv, (uintptr_t)environ, wfds);
     assert(wpid > 1);
     char wout[32] = {0};
     int weof = 0;
@@ -852,18 +946,54 @@ static void test_darwin_spawn_fd_isolation(const char *tmpdir) {
     assert(kova_pal_child_status(wpid, 1) == 0);
     assert(weof == 1 && wgot == 8 && memcmp(wout, "ISOLATED", 8) == 0);
 
+    /* 3. Daemon serve readiness (fds == NULL) must not inherit leaked_fd, while fd 3 readiness works. */
+    char *rargv[] = {(char *)self_exe, "--probe-fd-ready", fd_str, NULL};
+    int64_t rpid = kd_spawn_worker(self_exe, (uintptr_t)rargv, (uintptr_t)environ, NULL);
+    assert(rpid > 1);
+    assert(kova_pal_child_status(rpid, 1) == 0);
+
     close(leaked_fd);
     unlink(sentinel);
 }
 #endif
 
 int main(int argc, char **argv) {
+    if (argc == 4 && strcmp(argv[1], "--probe-fd") == 0) {
+        int target_fd = -1;
+        int report_fd = -1;
+        if (parse_nonneg_fd(argv[2], &target_fd) != 0 || parse_nonneg_fd(argv[3], &report_fd) != 0) {
+            return 2;
+        }
+        errno = 0;
+        int fl = fcntl(target_fd, F_GETFD);
+        if (fl >= 0) {
+            return write_all_fd(report_fd, "LEAKED", 6) == 0 ? 0 : 3;
+        }
+        if (errno == EBADF) {
+            return write_all_fd(report_fd, "ISOLATED", 8) == 0 ? 0 : 3;
+        }
+        return 2;
+    }
+    if (argc == 3 && strcmp(argv[1], "--probe-fd-ready") == 0) {
+        int target_fd = -1;
+        if (parse_nonneg_fd(argv[2], &target_fd) != 0) {
+            return 2;
+        }
+        errno = 0;
+        int fl = fcntl(target_fd, F_GETFD);
+        if (fl == -1 && errno == EBADF) {
+            return write_all_fd(3, "R", 1) == 0 ? 0 : 3;
+        }
+        return 1;
+    }
+
     assert(argc == 2);
     test_real_chunk_and_readlink(argv[1]);
     test_real_file_locks(argv[1]);
     test_real_spawn_signal_and_reap();
+    test_fd_probe_self_check(argv[0], argv[1]);
 #ifdef __APPLE__
-    test_darwin_spawn_fd_isolation(argv[1]);
+    test_darwin_spawn_fd_isolation(argv[0], argv[1]);
 #endif
     return 0;
 }
@@ -993,6 +1123,18 @@ class DaemonPalValidationTests(unittest.TestCase):
                 "-Werror",
                 "-DKD_BRIDGE_LOADER",
                 '-DKD_BRIDGE_NAME="libkova_llvm_bridge.so"',
+                str(PAL_SOURCE),
+            ]
+        )
+        self.run_cmd(
+            [
+                self.cc,
+                "-std=c11",
+                "-fsyntax-only",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-D_POSIX_C_SOURCE=200809L",
                 str(PAL_SOURCE),
             ]
         )

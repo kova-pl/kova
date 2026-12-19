@@ -1,5 +1,10 @@
 // POSIX primitives for the compiler coordinator. Policy lives in compiler/daemon_*.kova.
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #ifdef KD_BRIDGE_LOADER
@@ -60,6 +65,9 @@ void *kd_bridge_symbol(const char *name) {
 #include <unistd.h>
 #ifdef __APPLE__
 #include <libproc.h>
+#ifndef POSIX_SPAWN_CLOEXEC_DEFAULT
+#error "POSIX_SPAWN_CLOEXEC_DEFAULT must be defined on Apple platforms"
+#endif
 #endif
 
 static int kd_valid_io_size(int64_t size) {
