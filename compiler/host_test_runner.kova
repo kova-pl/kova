@@ -11,7 +11,7 @@ package kova_stage1
 import opt.persistent_test_host.{
     PersistentTestHost, TestHostError, TestRunSummary, encode_test_host_reply,
 }
-import build_cas.{build_blake3_bytes}
+import build_cas.{BuildCacheFs, build_blake3_bytes}
 import build_dag.{build_append_text, build_bytes, build_quote}
 import driver_stdio.{agent_capture_test_diagnostics}
 import runtime_abi
@@ -23,7 +23,6 @@ import std.text.{find_byte_offset, parse_i64, starts_with, ends_with, replace_al
 
 extern "C" fn keel_env_get(name: String) -> String
 extern "C" fn keel_read_file(path: String) -> String
-extern "C" fn keel_write_file(path: String, text: String) -> i64
 extern "C" fn keel_rt_host_realpath(path: String) -> String
 extern "C" fn keel_rt_host_file_stamp(path: String) -> i64
 extern "C" fn keel_rt_host_file_size(path: String) -> i64
@@ -229,8 +228,24 @@ fn host_test_mkdir(path: String) -> Result[void, String] {
 }
 
 fn host_test_read(path: String) -> String { return unsafe { keel_read_file(path) } }
+fn host_test_basename(path: String) -> String {
+    let mut index = path.len()
+    while index > 0 {
+        index -= 1
+        if host_test_text_at(path, index) == 47 {
+            return str_slice(path, index + 1, path.len())
+        }
+    }
+    return path
+}
+
 fn host_test_write(path: String, text: String) -> Result[void, String] {
-    if unsafe { keel_write_file(path, text) } != 0 { return Err("cannot write " + path) }
+    let name = host_test_basename(path)
+    if name == "" { return Err("cannot write " + path) }
+    let parent = host_test_parent(path)
+    let fs = BuildCacheFs.open(parent) catch { return Err("cannot open " + parent) }
+    defer fs.destroy()
+    fs.write_atomic(name, text) catch { return Err("cannot write " + path) }
     return Ok(void)
 }
 fn host_test_join(root: String, name: String) -> String {
