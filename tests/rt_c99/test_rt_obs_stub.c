@@ -1506,7 +1506,11 @@ static void resource_wait_edges(void) {
 #else
     CHECK(setenv("KEEL_CSPRNG_FAIL_TEST", "1", 1) == 0);
 #endif
+#if defined(KEEL_CSPRNG_FAULT_INJECTION) && KEEL_CSPRNG_FAULT_INJECTION
     exercise_resource_wait(RESOURCE_LOCK, false, false);
+#else
+    exercise_resource_wait(RESOURCE_LOCK, false, true);
+#endif
 #ifdef _WIN32
     CHECK(_putenv_s("KEEL_CSPRNG_FAIL_TEST", "") == 0);
 #else
