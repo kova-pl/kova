@@ -1,0 +1,265 @@
+//! Regression tests unifying legacy TAR entry path validation
+//! (`tar_validate_entry_path` / `tar_validate_entry_path_bytes`) with
+//! `validate_safe_archive_path_range` ASCII control byte rules (`0x00-0x1F`, `0x7F`).
+
+package tests.std_compress.r17_tar_entry_path_test
+
+import std.bytes.{Bytes}
+import std.compress
+import std.encoding.{ByteString, hex_decode}
+
+fn fail_bytes() -> Bytes {
+    assert_eq(0, 1)
+    return Bytes.new()
+}
+
+fn build_path_with_byte(prefix: String, mid: i64, suffix: String) -> Bytes {
+    let mut raw = Bytes.from_str(prefix) catch { fail_bytes() }
+    raw.push_byte(builtin.lossy_to[u8](mid)) catch { assert_eq(0, 1) }
+    raw.append_str(suffix) catch { assert_eq(0, 1) }
+    return raw
+}
+
+fn assert_ok_eq(res: Result[String, CompressErr], expected: String) -> void {
+    match res {
+        Ok(text) => {
+            assert_eq(if text == expected { 1 } else { 0 }, 1)
+        },
+        Err(_) => {
+            assert_eq(0, 1)
+        },
+    }
+}
+
+fn assert_unsafe_path(res: Result[String, CompressErr]) -> void {
+    match res {
+        Ok(_) => {
+            assert_eq(0, 1)
+        },
+        Err(CompressErr.UnsafePath) => {},
+        Err(_) => {
+            assert_eq(0, 1)
+        },
+    }
+}
+
+fn assert_invalid_text(res: Result[String, CompressErr]) -> void {
+    match res {
+        Ok(_) => {
+            assert_eq(0, 1)
+        },
+        Err(CompressErr.InvalidText) => {},
+        Err(_) => {
+            assert_eq(0, 1)
+        },
+    }
+}
+
+fn assert_control_byte_rejected_at(prefix: String, ctrl_byte: i64, suffix: String) -> void {
+    let raw = build_path_with_byte(prefix, ctrl_byte, suffix)
+    defer raw.drop()
+
+    // Byte entry point must reject with UnsafePath.
+    let bs = ByteString.from_slice(raw.as_slice())
+    assert_unsafe_path(tar_validate_entry_path_bytes(bs))
+
+    // Parity with modern archive path validator.
+    assert_unsafe_path(validate_safe_archive_path_range(raw.as_slice(), 0, raw.len(), false))
+
+    // String entry point must also reject every non-NUL ASCII control byte.
+    if ctrl_byte != 0 {
+        let s = raw.to_str() catch {
+            assert_eq(0, 1)
+            return
+        }
+        assert_unsafe_path(tar_validate_entry_path(s))
+        assert_unsafe_path(validate_safe_archive_path(s))
+    }
+}
+
+fn assert_printable_boundary_allowed(boundary_byte: i64) -> void {
+    let raw = build_path_with_byte("logs/a", boundary_byte, "b.txt")
+    defer raw.drop()
+    let expected = raw.to_str() catch {
+        assert_eq(0, 1)
+        return
+    }
+    let bs = ByteString.from_slice(raw.as_slice())
+    assert_ok_eq(tar_validate_entry_path_bytes(bs), expected)
+    assert_ok_eq(tar_validate_entry_path(expected), expected)
+    assert_ok_eq(validate_safe_archive_path_range(raw.as_slice(), 0, raw.len(), false), expected)
+}
+
+fn verify_control_categories_table() -> void {
+    // Table covering all ASCII control byte categories:
+    // - NUL (0x00)
+    // - C0 start / transmission controls: SOH (0x01), STX (0x02), EOT (0x04)
+    // - Device / editing controls: BEL (0x07), BS (0x08)
+    // - Whitespace controls: HT (0x09), LF (0x0A), VT (0x0B), FF (0x0C), CR (0x0D)
+    // - Shift / escape / separator controls: SO (0x0E), ESC (0x1B), FS (0x1C), US (0x1F)
+    // - DEL (0x7F)
+    let category_bytes: [16]i64 = [
+        0x00, 0x01, 0x02, 0x04,
+        0x07, 0x08,
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D,
+        0x0E, 0x1B, 0x1C, 0x1F,
+        0x7F,
+    ]
+
+    let mut idx = 0
+    while idx < 16 {
+        let b = category_bytes[idx]
+        // Leading, middle, and trailing positions within path segments.
+        assert_control_byte_rejected_at("", b, "file.txt")
+        assert_control_byte_rejected_at("dir/", b, "name.txt")
+        assert_control_byte_rejected_at("dir/file", b, ".txt")
+        assert_control_byte_rejected_at("dir/file.txt", b, "")
+        idx += 1
+    }
+}
+
+fn verify_all_c0_and_del_exhaustive() -> void {
+    // Exhaustively verify every byte in 0x00..=0x1F and 0x7F.
+    let mut b = 0
+    while b <= 31 {
+        assert_control_byte_rejected_at("logs/entry_", b, ".txt")
+        b += 1
+    }
+    assert_control_byte_rejected_at("logs/entry_", 127, ".txt")
+
+    // Adjacent printable ASCII boundaries (0x20 space, 0x21 '!', 0x7E '~') must pass.
+    let allowed_boundaries: [3]i64 = [0x20, 0x21, 0x7E]
+    let mut i = 0
+    while i < 3 {
+        assert_printable_boundary_allowed(allowed_boundaries[i])
+        i += 1
+    }
+}
+
+fn verify_backslash_colon_and_segment_invariants() -> void {
+    let unsafe_paths: [18]String = [
+        "",
+        "/",
+        "/etc/passwd",
+        "dir/",
+        "dir//file.txt",
+        ".",
+        "..",
+        "./file.txt",
+        "../escape.txt",
+        "dir/./file.txt",
+        "dir/../escape.txt",
+        "dir/.",
+        "dir/..",
+        "dir\\file.txt",
+        "\\abs\\path",
+        "C:/Windows/win.ini",
+        "drive:file.txt",
+        "dir/sub:name",
+    ]
+
+    let mut i = 0
+    while i < 18 {
+        let p = unsafe_paths[i]
+        assert_unsafe_path(tar_validate_entry_path(p))
+        assert_unsafe_path(tar_validate_entry_path_bytes(ByteString.from_str(p)))
+        i += 1
+    }
+}
+
+fn verify_valid_ascii_and_utf8_paths() -> void {
+    // Also exercises EOF sentinel (-1 from compress_byte at i == path.len()) across
+    // 1-byte, multi-segment, dot-prefixed, and UTF-8 paths.
+    let valid_paths: [10]String = [
+        "a",
+        "file.txt",
+        "dir/sub/file.txt",
+        ".gitignore",
+        "..hidden",
+        "dir/.../keep.txt",
+        "dir/file with spaces ~!.txt",
+        "logs/猫.json",
+        "文档/报告-2026.txt",
+        "café/naïve.md",
+    ]
+
+    let mut i = 0
+    while i < 10 {
+        let p = valid_paths[i]
+        assert_ok_eq(tar_validate_entry_path(p), p)
+        assert_ok_eq(tar_validate_entry_path_bytes(ByteString.from_str(p)), p)
+        assert_ok_eq(validate_safe_archive_path(p), p)
+        i += 1
+    }
+}
+
+fn verify_invalid_text_vs_unsafe_path_semantics() -> void {
+    // Pure invalid UTF-8 bytes (>= 0x80) without control/unsafe bytes -> InvalidText.
+    let invalid_utf8_hex: [4]String = [
+        "ff",
+        "8061",
+        "61ff62",
+        "61c32f62",
+    ]
+    let mut i = 0
+    while i < 4 {
+        let bs = hex_decode(invalid_utf8_hex[i]) catch {
+            assert_eq(0, 1)
+            return
+        }
+        assert_invalid_text(tar_validate_entry_path_bytes(bs))
+        i += 1
+    }
+
+    // Invalid UTF-8 combined with ASCII control byte or traversal -> UnsafePath.
+    let unsafe_and_invalid_hex: [4]String = [
+        "6100ff",
+        "610aff62",
+        "617fff62",
+        "2e2e2fff",
+    ]
+    let mut j = 0
+    while j < 4 {
+        let bs = hex_decode(unsafe_and_invalid_hex[j]) catch {
+            assert_eq(0, 1)
+            return
+        }
+        assert_unsafe_path(tar_validate_entry_path_bytes(bs))
+        j += 1
+    }
+}
+
+@test("legacy tar path rejects all ASCII control character categories on byte and string APIs")
+fn test_tar_entry_path_control_categories() -> void {
+    verify_control_categories_table()
+}
+
+@test("legacy tar path rejects exhaustive 0x00-0x1F and 0x7F while allowing adjacent printable ASCII")
+fn test_tar_entry_path_exhaustive_control_range() -> void {
+    verify_all_c0_and_del_exhaustive()
+}
+
+@test("legacy tar path preserves backslash, colon, empty, dot, and dot-dot rejection")
+fn test_tar_entry_path_invariants() -> void {
+    verify_backslash_colon_and_segment_invariants()
+}
+
+@test("legacy tar path accepts valid ASCII and UTF-8 paths without misclassifying EOF sentinel")
+fn test_tar_entry_path_valid_and_utf8() -> void {
+    verify_valid_ascii_and_utf8_paths()
+}
+
+@test("legacy tar path preserves InvalidText vs UnsafePath error semantics")
+fn test_tar_entry_path_invalid_text_semantics() -> void {
+    verify_invalid_text_vs_unsafe_path_semantics()
+}
+
+fn main() -> i64 {
+    verify_control_categories_table()
+    verify_all_c0_and_del_exhaustive()
+    verify_backslash_colon_and_segment_invariants()
+    verify_valid_ascii_and_utf8_paths()
+    verify_invalid_text_vs_unsafe_path_semantics()
+    println("PASS r17 legacy tar entry path control-byte tests")
+    return 0
+}
