@@ -103,6 +103,8 @@ typedef HANDLE thin_proc_t;
 
 #define KOVA_DAEMON_PROTOCOL_VERSION 1
 #define KOVA_DAEMON_MAX_FRAME_BYTES (64u * 1024u * 1024u)
+/* Maximum JSON container nesting depth, counting the root object as depth 1. */
+#define KOVA_JSON_MAX_DEPTH 64u
 #define KOVA_DAEMON_DEFAULT_IDLE_SECS 600LL
 #define KOVA_DAEMON_CONNECT_MS 200
 #define KOVA_DAEMON_SPAWN_WAIT_MS 2500
@@ -1511,22 +1513,87 @@ static bool json_parse_bool(JsonCur *c, bool *out) {
 
 static bool json_parse_i64(JsonCur *c, int64_t *out) {
     json_skip_ws(c);
-    if (c->p >= c->end) return false;
-    char *endptr = NULL;
-    errno = 0;
-    long long val = strtoll(c->p, &endptr, 10);
-    if (endptr == c->p || errno == ERANGE) return false;
-    c->p = endptr;
-    *out = (int64_t)val;
+    const char *p = c->p;
+    if (p >= c->end) return false;
+
+    bool neg = false;
+    if (*p == '-') {
+        neg = true;
+        p++;
+        if (p >= c->end) return false;
+    }
+
+    uint64_t acc = 0;
+    if (*p == '0') {
+        p++;
+        if (p < c->end && *p >= '0' && *p <= '9') return false;
+    } else if (*p >= '1' && *p <= '9') {
+        uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
+        while (p < c->end && *p >= '0' && *p <= '9') {
+            uint64_t digit = (uint64_t)(*p - '0');
+            if (acc > (limit - digit) / 10ULL) return false;
+            acc = acc * 10ULL + digit;
+            p++;
+        }
+    } else {
+        return false;
+    }
+
+    if (p < c->end && (*p == '.' || *p == 'e' || *p == 'E')) {
+        return false;
+    }
+
+    if (neg) {
+        if (acc == (uint64_t)INT64_MAX + 1ULL) {
+            *out = INT64_MIN;
+        } else {
+            *out = -(int64_t)acc;
+        }
+    } else {
+        *out = (int64_t)acc;
+    }
+    c->p = p;
     return true;
 }
 
-static bool json_skip_value(JsonCur *c) {
+static bool json_skip_number(JsonCur *c) {
+    const char *p = c->p;
+    if (p >= c->end) return false;
+    if (*p == '-') {
+        p++;
+        if (p >= c->end) return false;
+    }
+    if (*p == '0') {
+        p++;
+        if (p < c->end && *p >= '0' && *p <= '9') return false;
+    } else if (*p >= '1' && *p <= '9') {
+        p++;
+        while (p < c->end && *p >= '0' && *p <= '9') p++;
+    } else {
+        return false;
+    }
+    if (p < c->end && *p == '.') {
+        p++;
+        if (p >= c->end || *p < '0' || *p > '9') return false;
+        while (p < c->end && *p >= '0' && *p <= '9') p++;
+    }
+    if (p < c->end && (*p == 'e' || *p == 'E')) {
+        p++;
+        if (p < c->end && (*p == '+' || *p == '-')) p++;
+        if (p >= c->end || *p < '0' || *p > '9') return false;
+        while (p < c->end && *p >= '0' && *p <= '9') p++;
+    }
+    c->p = p;
+    return true;
+}
+
+static bool json_skip_value_depth(JsonCur *c, size_t depth) {
     json_skip_ws(c);
     if (c->p >= c->end) return false;
     char ch = *c->p;
     if (ch == '"') return json_parse_string(c, NULL);
     if (ch == '{') {
+        if (depth >= KOVA_JSON_MAX_DEPTH) return false;
         c->p++;
         json_skip_ws(c);
         if (c->p < c->end && *c->p == '}') {
@@ -1538,7 +1605,7 @@ static bool json_skip_value(JsonCur *c) {
             json_skip_ws(c);
             if (c->p >= c->end || *c->p != ':') return false;
             c->p++;
-            if (!json_skip_value(c)) return false;
+            if (!json_skip_value_depth(c, depth + 1)) return false;
             json_skip_ws(c);
             if (c->p >= c->end) return false;
             if (*c->p == ',') {
@@ -1553,6 +1620,7 @@ static bool json_skip_value(JsonCur *c) {
         }
     }
     if (ch == '[') {
+        if (depth >= KOVA_JSON_MAX_DEPTH) return false;
         c->p++;
         json_skip_ws(c);
         if (c->p < c->end && *c->p == ']') {
@@ -1560,7 +1628,7 @@ static bool json_skip_value(JsonCur *c) {
             return true;
         }
         for (;;) {
-            if (!json_skip_value(c)) return false;
+            if (!json_skip_value_depth(c, depth + 1)) return false;
             json_skip_ws(c);
             if (c->p >= c->end) return false;
             if (*c->p == ',') {
@@ -1577,11 +1645,7 @@ static bool json_skip_value(JsonCur *c) {
     if (c->end - c->p >= 4 && memcmp(c->p, "true", 4) == 0) { c->p += 4; return true; }
     if (c->end - c->p >= 5 && memcmp(c->p, "false", 5) == 0) { c->p += 5; return true; }
     if (c->end - c->p >= 4 && memcmp(c->p, "null", 4) == 0) { c->p += 4; return true; }
-    char *endptr = NULL;
-    (void)strtod(c->p, &endptr);
-    if (endptr == c->p) return false;
-    c->p = endptr;
-    return true;
+    return json_skip_number(c);
 }
 
 typedef struct {
@@ -1599,7 +1663,9 @@ static bool parse_exec_response(const char *raw, size_t len, DaemonExecResp *res
     buf_init(&resp->out);
     buf_init(&resp->err);
 
-    JsonCur c = { raw, raw + len };
+    const char *base = raw ? raw : "";
+    if (!raw) len = 0;
+    JsonCur c = { base, base + len };
     json_skip_ws(&c);
     if (c.p >= c.end || *c.p != '{') return false;
     c.p++;
@@ -1631,7 +1697,7 @@ static bool parse_exec_response(const char *raw, size_t len, DaemonExecResp *res
         } else if (strcmp(k, "stderr") == 0) {
             if (!json_parse_string(&c, &resp->err)) goto done;
         } else {
-            if (!json_skip_value(&c)) goto done;
+            if (!json_skip_value_depth(&c, 1)) goto done;
         }
 
         json_skip_ws(&c);
@@ -1656,12 +1722,18 @@ done:
 
 static bool parse_ok_response(const char *raw, size_t len, bool *ok_out) {
     *ok_out = false;
-    JsonCur c = { raw, raw + len };
+    const char *base = raw ? raw : "";
+    if (!raw) len = 0;
+    JsonCur c = { base, base + len };
     json_skip_ws(&c);
     if (c.p >= c.end || *c.p != '{') return false;
     c.p++;
     json_skip_ws(&c);
-    if (c.p < c.end && *c.p == '}') return true;
+    if (c.p < c.end && *c.p == '}') {
+        c.p++;
+        json_skip_ws(&c);
+        return c.p == c.end;
+    }
 
     ThinBuf key;
     buf_init(&key);
@@ -1674,12 +1746,17 @@ static bool parse_ok_response(const char *raw, size_t len, bool *ok_out) {
         if (key.data && strcmp(key.data, "ok") == 0) {
             if (!json_parse_bool(&c, ok_out)) goto done;
         } else {
-            if (!json_skip_value(&c)) goto done;
+            if (!json_skip_value_depth(&c, 1)) goto done;
         }
         json_skip_ws(&c);
         if (c.p >= c.end) goto done;
         if (*c.p == ',') { c.p++; continue; }
-        if (*c.p == '}') { parsed = true; break; }
+        if (*c.p == '}') {
+            c.p++;
+            json_skip_ws(&c);
+            parsed = (c.p == c.end);
+            break;
+        }
         goto done;
     }
 done:
@@ -2015,16 +2092,17 @@ static int handle_daemon_status_or_stop(const char *core_bin, int argc, char **a
 
         ThinBuf out;
         buf_init(&out);
+        bool ok = false;
         if (json_mode) {
-            buf_append_cstr(&out, "{\"ok\":true,\"running\":false,\"stopped\":true,\"socket\":");
-            buf_append_json_cstr(&out, sock_path);
-            buf_append_cstr(&out, "}\n");
+            ok = buf_append_cstr(&out, "{\"ok\":true,\"running\":false,\"stopped\":true,\"socket\":") &&
+                 buf_append_json_cstr(&out, sock_path) &&
+                 buf_append_cstr(&out, "}\n");
         } else {
-            buf_append_cstr(&out, "kova daemon stopped (");
-            buf_append_cstr(&out, sock_path);
-            buf_append_cstr(&out, ")\n");
+            ok = buf_append_cstr(&out, "kova daemon stopped (") &&
+                 buf_append_cstr(&out, sock_path) &&
+                 buf_append_cstr(&out, ")\n");
         }
-        bool w = write_all_fd(STDOUT_FILENO, out.data, out.len);
+        bool w = ok && write_all_fd(STDOUT_FILENO, out.data, out.len);
         buf_free(&out);
         return w ? 0 : 2;
     }
@@ -2036,16 +2114,17 @@ static int handle_daemon_status_or_stop(const char *core_bin, int argc, char **a
     if (daemon_rpc(sock_path, status_req, strlen(status_req), 300, 2000, &resp)) {
         ThinBuf out;
         buf_init(&out);
+        bool ok = false;
         if (json_mode) {
-            buf_append_mem(&out, resp.data, resp.len);
-            buf_append_char(&out, '\n');
+            ok = buf_append_mem(&out, resp.data ? resp.data : "", resp.len) &&
+                 buf_append_char(&out, '\n');
         } else {
-            buf_append_cstr(&out, "kova daemon running (");
-            buf_append_cstr(&out, sock_path);
-            buf_append_cstr(&out, ")\n");
+            ok = buf_append_cstr(&out, "kova daemon running (") &&
+                 buf_append_cstr(&out, sock_path) &&
+                 buf_append_cstr(&out, ")\n");
         }
         buf_free(&resp);
-        bool w = write_all_fd(STDOUT_FILENO, out.data, out.len);
+        bool w = ok && write_all_fd(STDOUT_FILENO, out.data, out.len);
         buf_free(&out);
         return w ? 0 : 2;
     }
@@ -2053,18 +2132,19 @@ static int handle_daemon_status_or_stop(const char *core_bin, int argc, char **a
 
     ThinBuf out;
     buf_init(&out);
+    bool ok = false;
     if (json_mode) {
-        buf_append_cstr(&out, "{\"ok\":true,\"running\":false,\"socket\":");
-        buf_append_json_cstr(&out, sock_path);
-        buf_append_cstr(&out, ",\"protocol_version\":1,\"compiler_digest\":");
-        buf_append_json_cstr(&out, digest);
-        buf_append_cstr(&out, ",\"sessions\":[]}\n");
+        ok = buf_append_cstr(&out, "{\"ok\":true,\"running\":false,\"socket\":") &&
+             buf_append_json_cstr(&out, sock_path) &&
+             buf_append_cstr(&out, ",\"protocol_version\":1,\"compiler_digest\":") &&
+             buf_append_json_cstr(&out, digest) &&
+             buf_append_cstr(&out, ",\"sessions\":[]}\n");
     } else {
-        buf_append_cstr(&out, "kova daemon stopped (");
-        buf_append_cstr(&out, sock_path);
-        buf_append_cstr(&out, ")\n");
+        ok = buf_append_cstr(&out, "kova daemon stopped (") &&
+             buf_append_cstr(&out, sock_path) &&
+             buf_append_cstr(&out, ")\n");
     }
-    bool w = write_all_fd(STDOUT_FILENO, out.data, out.len);
+    bool w = ok && write_all_fd(STDOUT_FILENO, out.data, out.len);
     buf_free(&out);
     return w ? 0 : 2;
 }
@@ -2084,6 +2164,74 @@ static void fallback_execv_core(const char *core_bin, char **fallback_argv) {
 static bool is_daemon_compile_cmd(const char *cmd) {
     return strcmp(cmd, "check") == 0 || strcmp(cmd, "build") == 0 ||
            strcmp(cmd, "run") == 0 || strcmp(cmd, "test") == 0;
+}
+
+typedef struct {
+    bool has_no_daemon;
+    bool has_watch;
+    bool has_watch_bounded;
+    bool has_stdin;
+} ThinClientRouteFlags;
+
+static bool is_watch_cycles_arg_value(const char *s) {
+    return s != NULL && s[0] != '\0' && s[0] != '-';
+}
+
+static void collect_client_route_args(int argc, char **argv,
+                                      char **daemon_argv, int *d_argc_out,
+                                      char **fallback_argv, int *f_argc_out,
+                                      ThinClientRouteFlags *flags) {
+    memset(flags, 0, sizeof(*flags));
+    int d_argc = 0;
+    int f_argc = 0;
+    if (daemon_argv) {
+        daemon_argv[d_argc++] = argv[0];
+        daemon_argv[d_argc++] = argv[1];
+    }
+    if (fallback_argv) {
+        fallback_argv[f_argc++] = argv[0];
+        fallback_argv[f_argc++] = argv[1];
+    }
+
+    bool after_delim = false;
+    for (int i = 2; i < argc; ++i) {
+        char *arg = argv[i];
+        if (!after_delim) {
+            if (strcmp(arg, "--") == 0) {
+                after_delim = true;
+            } else if (strcmp(arg, "--no-daemon") == 0) {
+                flags->has_no_daemon = true;
+                continue;
+            } else if (strcmp(arg, "--daemon") == 0) {
+                continue;
+            } else {
+                if (strcmp(arg, "--watch") == 0) {
+                    flags->has_watch = true;
+                } else if (strcmp(arg, "--watch-once") == 0) {
+                    flags->has_watch_bounded = true;
+                } else if (strncmp(arg, "--watch-cycles=", 15) == 0) {
+                    if (arg[15] != '\0') {
+                        flags->has_watch_bounded = true;
+                    }
+                } else if (strcmp(arg, "--watch-cycles") == 0) {
+                    if (i + 1 < argc && is_watch_cycles_arg_value(argv[i + 1])) {
+                        flags->has_watch_bounded = true;
+                        if (daemon_argv) daemon_argv[d_argc++] = arg;
+                        if (fallback_argv) fallback_argv[f_argc++] = arg;
+                        arg = argv[++i];
+                    }
+                } else if (strcmp(arg, "-") == 0 || strcmp(arg, "/dev/stdin") == 0) {
+                    flags->has_stdin = true;
+                }
+            }
+        }
+        if (daemon_argv) daemon_argv[d_argc++] = arg;
+        if (fallback_argv) fallback_argv[f_argc++] = arg;
+    }
+    if (daemon_argv) daemon_argv[d_argc] = NULL;
+    if (fallback_argv) fallback_argv[f_argc] = NULL;
+    if (d_argc_out) *d_argc_out = d_argc;
+    if (f_argc_out) *f_argc_out = f_argc;
 }
 
 int main(int argc, char **argv) {
@@ -2136,46 +2284,14 @@ int main(int argc, char **argv) {
 
     int d_argc = 0;
     int f_argc = 0;
-    daemon_argv[d_argc++] = argv[0];
-    daemon_argv[d_argc++] = argv[1];
-    fallback_argv[f_argc++] = argv[0];
-    fallback_argv[f_argc++] = argv[1];
-
-    bool after_delim = false;
-    bool has_no_daemon = false;
-    bool has_watch = false;
-    bool has_watch_bounded = false;
-    bool has_stdin = false;
-
-    for (int i = 2; i < argc; ++i) {
-        char *arg = argv[i];
-        if (!after_delim) {
-            if (strcmp(arg, "--") == 0) {
-                after_delim = true;
-            } else if (strcmp(arg, "--no-daemon") == 0) {
-                has_no_daemon = true;
-                continue;
-            } else if (strcmp(arg, "--daemon") == 0) {
-                continue;
-            } else {
-                if (strcmp(arg, "--watch") == 0) has_watch = true;
-                if (strcmp(arg, "--watch-once") == 0 || strncmp(arg, "--watch-cycles", 12) == 0) {
-                    has_watch_bounded = true;
-                }
-                if (strcmp(arg, "-") == 0 || strcmp(arg, "/dev/stdin") == 0) {
-                    has_stdin = true;
-                }
-            }
-        }
-        daemon_argv[d_argc++] = arg;
-        fallback_argv[f_argc++] = arg;
-    }
-    daemon_argv[d_argc] = NULL;
-    fallback_argv[f_argc] = NULL;
+    ThinClientRouteFlags route_flags;
+    collect_client_route_args(argc, argv, daemon_argv, &d_argc, fallback_argv, &f_argc, &route_flags);
 
     const char *env_daemon = getenv("KOVA_DAEMON");
     bool env_disabled = (env_daemon && strcmp(env_daemon, "0") == 0);
-    if (has_no_daemon || env_disabled || (has_watch && !has_watch_bounded) || has_stdin) {
+    if (route_flags.has_no_daemon || env_disabled ||
+        (route_flags.has_watch && !route_flags.has_watch_bounded) ||
+        route_flags.has_stdin) {
         free(daemon_argv);
         fallback_execv_core(core_bin, fallback_argv);
     }
