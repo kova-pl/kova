@@ -72,13 +72,29 @@ POSIX_MOCK_HARNESS_C = r"""
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include "keel/runtime/rt_host_os.h"
+#include <dirent.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <crt_externs.h>
+#include <libproc.h>
 #include <mach/mach.h>
+#include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
+#include <mach-o/loader.h>
 #elif defined(__linux__)
+#include "keel/runtime/rt_obs_stub.h"
+#include <link.h>
+#include <sys/auxv.h>
 #include <sys/random.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #endif
 
 /* Minimal runtime stubs for symbols referenced elsewhere in kova_pal_debug_os.c. */
@@ -548,9 +564,40 @@ static size_t pack_argv3(uint8_t* dst, const char* a0, const char* a1, const cha
     return off;
 }
 
+#if defined(_WIN32)
+static char* resolve_python_exe_utf8(int argc, char** argv) {
+    DWORD needed = GetEnvironmentVariableW(L"KOVA_TEST_PYTHON_EXE", NULL, 0);
+    if (needed > 0) {
+        wchar_t* wide = (wchar_t*)malloc((size_t)needed * sizeof(wchar_t));
+        assert(wide != NULL);
+        DWORD written = GetEnvironmentVariableW(L"KOVA_TEST_PYTHON_EXE", wide, needed);
+        assert(written > 0 && written < needed);
+        int utf8_len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, NULL, 0, NULL, NULL);
+        assert(utf8_len > 0);
+        char* utf8 = (char*)malloc((size_t)utf8_len);
+        assert(utf8 != NULL);
+        int converted = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, utf8, utf8_len, NULL, NULL);
+        assert(converted == utf8_len);
+        free(wide);
+        return utf8;
+    }
+    assert(argc >= 2);
+    size_t len = strlen(argv[1]) + 1;
+    char* copy = (char*)malloc(len);
+    assert(copy != NULL);
+    memcpy(copy, argv[1], len);
+    return copy;
+}
+#endif
+
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    char* py_owned = resolve_python_exe_utf8(argc, argv);
+    const char* py = py_owned;
+#else
     assert(argc >= 2);
     const char* py = argv[1];
+#endif
     uint8_t packed[4096];
 
     /* 1. Large stdin (>128 KiB) + concurrent stdout and stderr. */
@@ -673,6 +720,26 @@ int main(int argc, char** argv) {
         kova_rt_process_result_destroy(handle);
     }
 
+    /* 6. Extreme timeout_ns (INT64_MAX) does not overflow timeout conversion or prematurely time out. */
+    {
+        const char* script = "import sys; sys.stdout.write('max-timeout-ok')";
+        size_t plen = pack_argv3(packed, py, "-c", script);
+        int64_t handle = 0;
+        int32_t rc = kova_rt_process_run_ext(
+            packed, plen, 3, "", NULL, 0, 0,
+            0u, NULL, 0,
+            65536, INT64_MAX, &handle);
+        assert(rc == 0);
+        assert(handle != 0);
+        assert(kova_rt_process_result_exit_code(handle) == 0);
+        assert(kova_rt_process_result_timed_out(handle) == 0);
+        assert(kova_rt_process_result_len(handle, 0) == 14);
+        kova_rt_process_result_destroy(handle);
+    }
+
+#if defined(_WIN32)
+    free(py_owned);
+#endif
     printf("REAL_PROCESS_HARNESS_OK\n");
     return 0;
 }
@@ -682,12 +749,71 @@ int main(int argc, char** argv) {
 def _find_c_compiler() -> str | None:
     if os.environ.get("CC"):
         return os.environ["CC"]
-    candidates = ("cc", "clang", "gcc") if os.name != "nt" else ("clang", "gcc", "cl")
+    candidates = ("cc", "clang", "gcc") if os.name != "nt" else ("clang", "gcc", "cl", "clang-cl")
     for cand in candidates:
         found = shutil.which(cand)
         if found:
             return found
     return None
+
+
+def _build_real_process_compile_cmd(
+    cc: str,
+    src: Path,
+    exe: Path,
+    obj: Path,
+    *,
+    is_windows: bool | None = None,
+    platform: str | None = None,
+) -> list[str]:
+    win = (os.name == "nt") if is_windows is None else is_windows
+    plat = sys.platform if platform is None else platform
+    stem = Path(cc.replace("\\", "/")).stem.lower()
+    if win and stem in ("cl", "clang-cl"):
+        c11_flags = ["/std:c11", "/experimental:c11atomics"] if stem == "cl" else ["/clang:-std=c11"]
+        return [
+            cc,
+            "/nologo",
+            *c11_flags,
+            "/utf-8",
+            "/O2",
+            "/DWIN32_LEAN_AND_MEAN",
+            "/DNOMINMAX",
+            "/D_CRT_SECURE_NO_WARNINGS",
+            f"/I{RUNTIME_ABI_INC}",
+            f"/I{RUNTIME_NATIVE_INC}",
+            str(src),
+            f"/Fo:{obj}",
+            f"/Fe:{exe}",
+            "ws2_32.lib",
+            "psapi.lib",
+        ]
+    cmd = [
+        cc,
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        f"-I{RUNTIME_ABI_INC}",
+        f"-I{RUNTIME_NATIVE_INC}",
+        str(src),
+        "-o",
+        str(exe),
+    ]
+    if win:
+        cmd.extend([
+            "-DWIN32_LEAN_AND_MEAN",
+            "-DNOMINMAX",
+            "-D_CRT_SECURE_NO_WARNINGS",
+            "-lws2_32",
+            "-lpsapi",
+        ])
+    else:
+        cmd.append("-lpthread")
+        if plat.startswith("linux"):
+            cmd.append("-ldl")
+    return cmd
 
 
 class R36ProcessExtTests(unittest.TestCase):
@@ -702,6 +828,40 @@ class R36ProcessExtTests(unittest.TestCase):
         self.assertIn("kova_rt_posix_child_owned", text)
         self.assertIn("kova_rt_win_stdin_writer_proc", text)
         self.assertIn("kova_rt_win_stdin_stop_and_join", text)
+        self.assertIn("(((uint64_t)timeout_ns + UINT64_C(999999)) / UINT64_C(1000000))", text)
+
+    def test_windows_compiler_command_contract(self) -> None:
+        src = self.root / "real_process_harness.c"
+        exe = self.root / "real_process_harness.exe"
+        obj = self.root / "real_process_harness.obj"
+
+        cl_cmd = _build_real_process_compile_cmd(
+            r"C:\Program Files\MSVC\cl.exe", src, exe, obj, is_windows=True, platform="win32"
+        )
+        self.assertIn("/std:c11", cl_cmd)
+        self.assertIn("/experimental:c11atomics", cl_cmd)
+        self.assertIn("/utf-8", cl_cmd)
+        self.assertIn("/D_CRT_SECURE_NO_WARNINGS", cl_cmd)
+        self.assertIn(f"/Fo:{obj}", cl_cmd)
+        self.assertIn(f"/Fe:{exe}", cl_cmd)
+
+        clang_cl_cmd = _build_real_process_compile_cmd(
+            "clang-cl", src, exe, obj, is_windows=True, platform="win32"
+        )
+        self.assertIn("/clang:-std=c11", clang_cl_cmd)
+        self.assertNotIn("/experimental:c11atomics", clang_cl_cmd)
+        self.assertIn("/D_CRT_SECURE_NO_WARNINGS", clang_cl_cmd)
+        self.assertIn(f"/Fo:{obj}", clang_cl_cmd)
+
+        win_clang_cmd = _build_real_process_compile_cmd(
+            "clang.exe", src, exe, obj, is_windows=True, platform="win32"
+        )
+        self.assertIn("-std=c11", win_clang_cmd)
+        self.assertIn("-DWIN32_LEAN_AND_MEAN", win_clang_cmd)
+        self.assertIn("-DNOMINMAX", win_clang_cmd)
+        self.assertIn("-D_CRT_SECURE_NO_WARNINGS", win_clang_cmd)
+        self.assertIn("-lws2_32", win_clang_cmd)
+        self.assertIn("-lpsapi", win_clang_cmd)
 
     def test_posix_lifecycle_and_error_cleanup_with_mocked_syscalls(self) -> None:
         if os.name == "nt":
@@ -731,8 +891,8 @@ class R36ProcessExtTests(unittest.TestCase):
         if sys.platform.startswith("linux"):
             cmd.append("-ldl")
 
-        subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=30)
-        proc = subprocess.run([str(exe)], check=True, capture_output=True, text=True, timeout=15)
+        subprocess.run(cmd, cwd=self.root, check=True, capture_output=True, text=True, timeout=30)
+        proc = subprocess.run([str(exe)], cwd=self.root, check=True, capture_output=True, text=True, timeout=15)
         self.assertIn("POSIX_MOCK_HARNESS_OK", proc.stdout)
 
     def test_real_process_ext_concurrent_io_and_edge_cases(self) -> None:
@@ -742,44 +902,17 @@ class R36ProcessExtTests(unittest.TestCase):
 
         src = self.root / "real_process_harness.c"
         exe = self.root / ("real_process_harness.exe" if os.name == "nt" else "real_process_harness")
+        obj = self.root / "real_process_harness.obj"
         src.write_text(REAL_PROCESS_HARNESS_C, encoding="utf-8")
 
-        if os.name == "nt" and Path(cc).stem.lower() == "cl":
-            cmd = [
-                cc,
-                "/nologo",
-                "/O2",
-                f"/I{RUNTIME_ABI_INC}",
-                f"/I{RUNTIME_NATIVE_INC}",
-                str(src),
-                f"/Fe:{exe}",
-                "ws2_32.lib",
-                "psapi.lib",
-            ]
-        else:
-            cmd = [
-                cc,
-                "-std=c11",
-                "-O2",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                f"-I{RUNTIME_ABI_INC}",
-                f"-I{RUNTIME_NATIVE_INC}",
-                str(src),
-                "-o",
-                str(exe),
-            ]
-            if os.name == "nt":
-                cmd.extend(["-lws2_32", "-lpsapi"])
-            else:
-                cmd.append("-lpthread")
-                if sys.platform.startswith("linux"):
-                    cmd.append("-ldl")
-
-        subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=30)
+        cmd = _build_real_process_compile_cmd(cc, src, exe, obj)
+        subprocess.run(cmd, cwd=self.root, check=True, capture_output=True, text=True, timeout=30)
+        env = dict(os.environ)
+        env["KOVA_TEST_PYTHON_EXE"] = sys.executable
         proc = subprocess.run(
             [str(exe), sys.executable],
+            cwd=self.root,
+            env=env,
             check=True,
             capture_output=True,
             text=True,

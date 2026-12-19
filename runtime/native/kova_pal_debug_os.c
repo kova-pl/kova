@@ -873,7 +873,9 @@ int32_t kova_rt_process_run_ext(
                              environment, cwd, &startup.StartupInfo, &info) != 0;
     if (!started) goto win_done;
     uint64_t start_ms = GetTickCount64();
-    uint64_t timeout_ms = timeout_ns > 0 ? (uint64_t)((timeout_ns + 999999) / 1000000) : 0;
+    uint64_t timeout_ms = timeout_ns > 0
+        ? (((uint64_t)timeout_ns + UINT64_C(999999)) / UINT64_C(1000000))
+        : 0;
     CloseHandle(info.hThread);
     for (int i = 0; i < 3; ++i) {
         if (own_child_io[i] && child_io[i] != INVALID_HANDLE_VALUE) {
