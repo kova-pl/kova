@@ -16,10 +16,43 @@ import stage1.storage.vec.{DomainVec}
 
 pub struct AbiLeaf {
     pub off: i64, pub size: i64, pub fp: bool, pub boolean: bool, pub signed: bool,
+    pub standalone: bool,
+}
+
+pub struct AbiStackSlot {
+    pub size: i64, pub align: i64, pub width: i64,
 }
 
 pub fn gp_leaf(off: i64, size: i64) -> AbiLeaf {
-    return AbiLeaf { off: off, size: size, fp: false, boolean: false, signed: false }
+    return AbiLeaf {
+        off: off, size: size, fp: false, boolean: false, signed: false, standalone: false,
+    }
+}
+
+pub fn scalar_leaf(off: i64, size: i64, fp: bool, boolean: bool, signed: bool) -> AbiLeaf {
+    return AbiLeaf {
+        off: off, size: size, fp: fp, boolean: boolean, signed: signed, standalone: true,
+    }
+}
+
+// Computes stack slot size, alignment, and outgoing store width for an overflow
+// leaf. On Darwin arm64, standalone non-variadic narrow scalars (1 or 2 bytes)
+// are packed at their natural size and alignment, whereas split aggregate
+// leaves remain 4-byte aligned 4-byte slots to match LLVM FCA lowering.
+pub fn abi_stack_slot(a: AbiLeaf, mac: bool) -> AbiStackSlot {
+    if !a.fp && a.size == 16 {
+        return AbiStackSlot { size: 16, align: 16, width: 16 }
+    }
+    if mac {
+        if a.standalone && !a.fp && (a.size == 1 || a.size == 2) {
+            return AbiStackSlot { size: a.size, align: a.size, width: a.size }
+        }
+        if a.size <= 4 {
+            return AbiStackSlot { size: 4, align: 4, width: 4 }
+        }
+        return AbiStackSlot { size: 8, align: 8, width: 8 }
+    }
+    return AbiStackSlot { size: 8, align: 8, width: if a.size <= 4 { 4 } else { 8 } }
 }
 
 fn byte_leaves(out: DomainVec[AbiLeaf], off: i64, count: i64, limit: i64) {
@@ -29,13 +62,22 @@ fn byte_leaves(out: DomainVec[AbiLeaf], off: i64, count: i64, limit: i64) {
     }
 }
 
-fn flatten(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, off: i64, limit: i64) -> Result[void, DirectError] {
+fn flatten(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, off: i64, limit: i64,
+           in_aggregate: bool) -> Result[void, DirectError] {
     if out.len() >= limit { return Ok(void) }
     let l = cur.type_layout(tid)?
-    if l.is_void { out.push(gp_leaf(off, 1)); return Ok(void) }
+    if l.is_void {
+        out.push(AbiLeaf {
+            off: off, size: 1, fp: false, boolean: false, signed: false, standalone: !in_aggregate,
+        })
+        return Ok(void)
+    }
     let t = cur.type_row(tid)?
     if l.is_scalar {
-        out.push(AbiLeaf { off: off, size: l.size, fp: l.is_float, boolean: t.kind == CBPIR_TY_BOOL, signed: l.is_signed })
+        out.push(AbiLeaf {
+            off: off, size: l.size, fp: l.is_float, boolean: t.kind == CBPIR_TY_BOOL,
+            signed: l.is_signed, standalone: !in_aggregate,
+        })
     } else if l.is_text {
         out.push(gp_leaf(off, 8))
         out.push(gp_leaf(off + 8, 8))
@@ -60,7 +102,7 @@ fn flatten(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, off: i64, limit:
             let start = align_up(end, alignment)
             if custom { byte_leaves(out, off + end, start - end, limit) }
             if trap { out.push(gp_leaf(off + start, 8)) }
-            else { flatten(cur, out, f.type_id, off + start, limit)? }
+            else { flatten(cur, out, f.type_id, off + start, limit, true)? }
             end = start + (if trap { 8 } else { fl.size })
         }
     } else if t.kind == CBPIR_TY_ARRAY {
@@ -68,15 +110,19 @@ fn flatten(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, off: i64, limit:
         if el.size > 0 {
             for i in 0..(l.size / el.size) {
                 if out.len() >= limit { break }
-                flatten(cur, out, t.first, off + i * el.size, limit)?
+                flatten(cur, out, t.first, off + i * el.size, limit, true)?
             }
         }
     } else if t.kind == CBPIR_TY_OPT || t.kind == CBPIR_TY_RES {
         if !cur.nullable_opt(tid) {
-            out.push(AbiLeaf { off: off, size: 1, fp: false, boolean: true, signed: false })
+            out.push(AbiLeaf {
+                off: off, size: 1, fp: false, boolean: true, signed: false, standalone: false,
+            })
         }
-        flatten(cur, out, t.first, off + (cur.sum_offset(tid, false)?), limit)?
-        if t.kind == CBPIR_TY_RES { flatten(cur, out, t.second, off + (cur.sum_offset(tid, true)?), limit)? }
+        flatten(cur, out, t.first, off + (cur.sum_offset(tid, false)?), limit, true)?
+        if t.kind == CBPIR_TY_RES {
+            flatten(cur, out, t.second, off + (cur.sum_offset(tid, true)?), limit, true)?
+        }
     } else if t.kind == CBPIR_TY_ENUM || t.kind == CBPIR_TY_ERRUNION {
         let width = if t.kind == CBPIR_TY_ENUM { enum_tag_size(t.tag_bits) } else { 4 }
         out.push(gp_leaf(off, width))
@@ -117,7 +163,7 @@ pub fn indirect_c_struct(cur: CbpirCursor, tid: u32) -> Result[bool, DirectError
     if l.size <= 16 { return Ok(false) }
     let fields = DomainVec[AbiLeaf].new()
     defer fields.drop()
-    flatten(cur, fields, tid, 0, 5)?
+    flatten(cur, fields, tid, 0, 5, true)?
     return Ok(!homogeneous(fields, 0, l.size))
 }
 
@@ -132,7 +178,7 @@ pub fn abi_value(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, slot: i32,
         let size = sl.size
         let fields = DomainVec[AbiLeaf].new()
         defer fields.drop()
-        flatten(cur, fields, tid, off, 5)?
+        flatten(cur, fields, tid, off, 5, true)?
         if homogeneous(fields, off, size) {
             for i in 0..fields.len() { out.push(fields.index_get(i)) }
         } else if size <= 16 {
@@ -146,7 +192,7 @@ pub fn abi_value(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, slot: i32,
         } else { return Err(DirectError.Encode("unstaged indirect C aggregate")) }
     } else {
         // Seventeen leaves always force sret, regardless of the GP/FP split.
-        flatten(cur, out, tid, off, if result { 17 } else { 513 })?
+        flatten(cur, out, tid, off, if result { 17 } else { 513 }, false)?
     }
     if out.len() > 512 { return Err(DirectError.Fallback("huge flattened parameter leaf count")) }
     return Ok(void)
@@ -166,15 +212,16 @@ pub fn abi_stack(leaves: DomainVec[AbiLeaf], mac: bool, is_ret: bool) -> i64 {
                 gp += 2
             } else {
                 gp = 8
-                stack = align_up(stack, 16) + 16
+                let slot = abi_stack_slot(a, mac)
+                stack = align_up(stack, slot.align) + slot.size
             }
             continue
         }
         let reg = if a.fp { fp } else { gp }
         if a.fp { fp += 1 } else { gp += 1 }
         if reg >= 8 {
-            let size: i64 = if mac && a.size <= 4 { 4 } else { 8 }
-            stack = align_up(stack, size) + size
+            let slot = abi_stack_slot(a, mac)
+            stack = align_up(stack, slot.align) + slot.size
         }
     }
     return align_up(stack, 16)
@@ -230,7 +277,8 @@ pub fn abi_transfer(code: CodeBuf, leaves: DomainVec[AbiLeaf], mac: bool, incomi
                 }
             } else {
                 gp = 8
-                stack = align_up(stack, 16)
+                let slot = abi_stack_slot(a, mac)
+                stack = align_up(stack, slot.align)
                 if incoming {
                     code.ldr_uoff(X14, FP, 16 + stack, 8, false)
                     code.str_uoff(X14, SP, off, 8)
@@ -242,24 +290,24 @@ pub fn abi_transfer(code: CodeBuf, leaves: DomainVec[AbiLeaf], mac: bool, incomi
                     code.ldr_uoff(X14, SP, off + 8, 8, false)
                     code.str_uoff(X14, SP, stack + 8, 8)
                 }
-                stack += 16
+                stack += slot.size
             }
             continue
         }
         let reg = if a.fp { fp } else { gp }
         if a.fp { fp += 1 } else { gp += 1 }
         if reg >= 8 {
-            let size: i64 = if mac && a.size <= 4 { 4 } else { 8 }
-            stack = align_up(stack, size)
+            let slot = abi_stack_slot(a, mac)
+            stack = align_up(stack, slot.align)
             if incoming {
                 code.ldr_uoff(X14, FP, 16 + stack, a.size, false)
                 if a.boolean { code.and_imm1(X14, X14) }
                 code.str_uoff(X14, SP, off, a.size)
             } else {
                 code.ldr_uoff(X14, SP, off, a.size, a.signed)
-                code.str_uoff(X14, SP, stack, if a.size <= 4 { 4 } else { 8 })
+                code.str_uoff(X14, SP, stack, slot.width)
             }
-            stack += size
+            stack += slot.size
         } else if a.fp {
             let r = FReg { raw: builtin.truncate[u8](reg) }
             if incoming { code.str_fp_uoff(r, SP, off, a.size == 8) }

@@ -1,0 +1,397 @@
+//! Regression tests for R35 PR-05: Darwin ARM64 standalone narrow scalar
+//! stack argument packing vs. split aggregate field layout, Linux AAPCS64
+//! invariants, GP/FP counters, 128-bit alignment, HFA, sret, and external String.
+
+package compiler_opt_r35_arm64_darwin_abi_tests
+
+import stage1.direct_aarch64.arm64_abi.{
+    AbiLeaf, abi_stack, abi_stack_slot, abi_transfer, abi_value,
+}
+import stage1.direct_aarch64.arm64_isa.{CodeBuf}
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.pir.cbpir_format.{
+    CBPIR_NONE, CBPIR_TY_BOOL, CBPIR_TY_F32, CBPIR_TY_I8, CBPIR_TY_I16, CBPIR_TY_I64,
+    CBPIR_TY_I128, CBPIR_TY_STRING, CBPIR_TY_STRUCT, CBPIR_TY_U8, CBPIR_TY_U16, CbpirField,
+    CbpirInternPool, CbpirType,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+
+struct StackAccess {
+    off: i64,
+    width: i64,
+}
+
+fn le_u32(bytes: DomainBytes, off: i64) -> u32 {
+    let mut val: u32 = 0
+    for i in 0..4 {
+        let b = bytes.at(off + i) ?? 0
+        val = val | (builtin.to[u32](b) << builtin.truncate[u32](i * 8))
+    }
+    return val
+}
+
+// Decodes incoming stack-argument loads: `LDR{B,H,,} X14, [FP, #(16 + stack)]`
+// (rn == 29, rt == 14) and returns `(stack_offset, load_width)` in emission order.
+fn decode_incoming_stack_accesses(bytes: DomainBytes) -> Result[DomainVec[StackAccess], String] {
+    if (bytes.len() % 4) != 0 {
+        return Err("unaligned AArch64 instruction buffer")
+    }
+    let out = DomainVec[StackAccess].new()
+    let count = bytes.len() / 4
+    for i in 0..count {
+        let inst = le_u32(bytes, i * 4)
+        let op = inst & 0xffc00000
+        let rn = (inst >> 5) & 31
+        let rt = inst & 31
+        if rn != 29 || rt != 14 { continue }
+        let imm12 = builtin.to[i64]((inst >> 10) & 0xfff)
+        if op == 0x39400000 {
+            out.push(StackAccess { off: imm12 - 16, width: 1 })
+        } else if op == 0x79400000 {
+            out.push(StackAccess { off: imm12 * 2 - 16, width: 2 })
+        } else if op == 0xb9400000 {
+            out.push(StackAccess { off: imm12 * 4 - 16, width: 4 })
+        } else if op == 0xf9400000 {
+            out.push(StackAccess { off: imm12 * 8 - 16, width: 8 })
+        }
+    }
+    return Ok(out)
+}
+
+// Decodes outgoing stack-argument stores: `STR{B,H,,} X14, [SP, #stack]`
+// (rn == 31, rt == 14) and returns `(stack_offset, store_width)` in emission order.
+fn decode_outgoing_stack_accesses(bytes: DomainBytes) -> Result[DomainVec[StackAccess], String] {
+    if (bytes.len() % 4) != 0 {
+        return Err("unaligned AArch64 instruction buffer")
+    }
+    let out = DomainVec[StackAccess].new()
+    let count = bytes.len() / 4
+    for i in 0..count {
+        let inst = le_u32(bytes, i * 4)
+        let op = inst & 0xffc00000
+        let rn = (inst >> 5) & 31
+        let rt = inst & 31
+        if rn != 31 || rt != 14 { continue }
+        let imm12 = builtin.to[i64]((inst >> 10) & 0xfff)
+        if op == 0x39000000 {
+            out.push(StackAccess { off: imm12, width: 1 })
+        } else if op == 0x79000000 {
+            out.push(StackAccess { off: imm12 * 2, width: 2 })
+        } else if op == 0xb9000000 {
+            out.push(StackAccess { off: imm12 * 4, width: 4 })
+        } else if op == 0xf9000000 {
+            out.push(StackAccess { off: imm12 * 8, width: 8 })
+        }
+    }
+    return Ok(out)
+}
+
+fn prim_type(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+fn struct_type(name_sym: u32, extra_start: u32, extra_len: u32) -> CbpirType {
+    return CbpirType {
+        kind: CBPIR_TY_STRUCT, flags: 0, tag_bits: 0, align: 0, name_sym: name_sym,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: extra_start, extra_len: extra_len,
+    }
+}
+
+fn push_eight_gp_i64(cur: CbpirCursor, leaves: DomainVec[AbiLeaf], t_i64: u32) -> Result[void, String] {
+    for i in 0..8 {
+        abi_value(cur, leaves, t_i64, builtin.truncate[i32](i * 8), false, false) catch err {
+            return Err(err.message())
+        }
+    }
+    return Ok(void)
+}
+
+fn assert_accesses(actual: DomainVec[StackAccess], expected_offs: DomainVec[i64],
+                   expected_widths: DomainVec[i64], label: String) -> Result[void, String] {
+    if actual.len() != expected_offs.len() {
+        return Err(label + ": count mismatch: got " + fmt_i64(actual.len()) +
+            ", expected " + fmt_i64(expected_offs.len()))
+    }
+    for i in 0..actual.len() {
+        let got = actual.index_get(i)
+        let exp_off = expected_offs.index_get(i)
+        let exp_w = expected_widths.index_get(i)
+        if got.off != exp_off || got.width != exp_w {
+            return Err(label + " item " + fmt_i64(i) + ": got (off=" + fmt_i64(got.off) +
+                ", w=" + fmt_i64(got.width) + "), expected (off=" + fmt_i64(exp_off) +
+                ", w=" + fmt_i64(exp_w) + ")")
+        }
+    }
+    return Ok(void)
+}
+
+fn verify_transfer_layout(leaves: DomainVec[AbiLeaf], mac: bool, expected_stack: i64,
+                          expected_offs: DomainVec[i64],
+                          expected_in_widths: DomainVec[i64],
+                          expected_out_widths: DomainVec[i64],
+                          label: String) -> Result[void, String] {
+    let stack_bytes = abi_stack(leaves, mac, false)
+    assert_eq(stack_bytes, expected_stack)
+
+    let mut in_code = CodeBuf.with_capacity(256) catch err { return Err(err.message()) }
+    defer in_code.destroy()
+    abi_transfer(in_code, leaves, mac, true, 0, false)
+    let in_acc = decode_incoming_stack_accesses(in_code.buf)?
+    defer in_acc.drop()
+    assert_accesses(in_acc, expected_offs, expected_in_widths, label + " incoming")?
+
+    let mut out_code = CodeBuf.with_capacity(256) catch err { return Err(err.message()) }
+    defer out_code.destroy()
+    abi_transfer(out_code, leaves, mac, false, stack_bytes, false)
+    let out_acc = decode_outgoing_stack_accesses(out_code.buf)?
+    defer out_acc.drop()
+    assert_accesses(out_acc, expected_offs, expected_out_widths, label + " outgoing")?
+
+    return Ok(void)
+}
+
+@test("Darwin standalone narrow scalars pack at natural size and alignment (u8x4, u8/u16/u8, boolx2, i8/i16)")
+fn test_darwin_standalone_narrow_scalars() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_i64 = pool.intern_type("i64", prim_type(CBPIR_TY_I64))?
+    let t_u8 = pool.intern_type("u8", prim_type(CBPIR_TY_U8))?
+    let t_u16 = pool.intern_type("u16", prim_type(CBPIR_TY_U16))?
+    let t_bool = pool.intern_type("bool", prim_type(CBPIR_TY_BOOL))?
+    let t_i8 = pool.intern_type("i8", prim_type(CBPIR_TY_I8))?
+    let t_i16 = pool.intern_type("i16", prim_type(CBPIR_TY_I16))?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+
+    // Case 1: 8 GP args + u8, u8, u8, u8 -> offsets 0, 1, 2, 3 (width 1)
+    let l1 = DomainVec[AbiLeaf].new()
+    defer l1.drop()
+    push_eight_gp_i64(cur, l1, t_i64)?
+    for i in 0..4 {
+        abi_value(cur, l1, t_u8, builtin.truncate[i32](64 + i), false, false) catch err { return Err(err.message()) }
+    }
+    assert_eq(l1.index_get(8).standalone, true)
+    let slot_u8 = abi_stack_slot(l1.index_get(8), true)
+    assert_eq(slot_u8.size, 1)
+    assert_eq(slot_u8.align, 1)
+    assert_eq(slot_u8.width, 1)
+
+    let o1 = DomainVec[i64].new(); defer o1.drop()
+    let w1 = DomainVec[i64].new(); defer w1.drop()
+    o1.push(0); o1.push(1); o1.push(2); o1.push(3)
+    w1.push(1); w1.push(1); w1.push(1); w1.push(1)
+    verify_transfer_layout(l1, true, 16, o1, w1, w1, "darwin u8x4")?
+
+    // Case 2: 8 GP args + u8, u16, u8 -> offsets 0, 2, 4 (widths 1, 2, 1)
+    let l2 = DomainVec[AbiLeaf].new()
+    defer l2.drop()
+    push_eight_gp_i64(cur, l2, t_i64)?
+    abi_value(cur, l2, t_u8, 64, false, false) catch err { return Err(err.message()) }
+    abi_value(cur, l2, t_u16, 66, false, false) catch err { return Err(err.message()) }
+    abi_value(cur, l2, t_u8, 68, false, false) catch err { return Err(err.message()) }
+    let slot_u16 = abi_stack_slot(l2.index_get(9), true)
+    assert_eq(slot_u16.size, 2)
+    assert_eq(slot_u16.align, 2)
+    assert_eq(slot_u16.width, 2)
+
+    let o2 = DomainVec[i64].new(); defer o2.drop()
+    let w2 = DomainVec[i64].new(); defer w2.drop()
+    o2.push(0); o2.push(2); o2.push(4)
+    w2.push(1); w2.push(2); w2.push(1)
+    verify_transfer_layout(l2, true, 16, o2, w2, w2, "darwin u8/u16/u8")?
+
+    // Case 3: 8 GP args + bool, bool -> offsets 0, 1 (widths 1, 1)
+    let l3 = DomainVec[AbiLeaf].new()
+    defer l3.drop()
+    push_eight_gp_i64(cur, l3, t_i64)?
+    abi_value(cur, l3, t_bool, 64, false, false) catch err { return Err(err.message()) }
+    abi_value(cur, l3, t_bool, 65, false, false) catch err { return Err(err.message()) }
+
+    let o3 = DomainVec[i64].new(); defer o3.drop()
+    let w3 = DomainVec[i64].new(); defer w3.drop()
+    o3.push(0); o3.push(1)
+    w3.push(1); w3.push(1)
+    verify_transfer_layout(l3, true, 16, o3, w3, w3, "darwin boolx2")?
+
+    // Signed narrow scalars: 8 GP args + i8, i16 -> offsets 0, 2 (widths 1, 2)
+    let l4 = DomainVec[AbiLeaf].new()
+    defer l4.drop()
+    push_eight_gp_i64(cur, l4, t_i64)?
+    abi_value(cur, l4, t_i8, 64, false, false) catch err { return Err(err.message()) }
+    abi_value(cur, l4, t_i16, 66, false, false) catch err { return Err(err.message()) }
+
+    let o4 = DomainVec[i64].new(); defer o4.drop()
+    let w4 = DomainVec[i64].new(); defer w4.drop()
+    o4.push(0); o4.push(2)
+    w4.push(1); w4.push(2)
+    verify_transfer_layout(l4, true, 16, o4, w4, w4, "darwin i8/i16")?
+
+    return Ok(void)
+}
+
+@test("Darwin split aggregate fields ({u8,u8} and two internal Strings) preserve 4-byte slot layout")
+fn test_darwin_split_aggregates_and_internal_strings() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_i64 = pool.intern_type("i64", prim_type(CBPIR_TY_I64))?
+    let t_u8 = pool.intern_type("u8", prim_type(CBPIR_TY_U8))?
+    let t_str = pool.intern_type("String", prim_type(CBPIR_TY_STRING))?
+
+    let s_pair = pool.intern_sym("PairU8")?
+    let s_a = pool.intern_sym("a")?
+    let s_b = pool.intern_sym("b")?
+    let f_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_a, type_id: t_u8, align: 1, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_b, type_id: t_u8, align: 1, flags: 0 })
+    let t_pair = pool.intern_type("PairU8", struct_type(s_pair, f_start, 2))?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+
+    // Case 4: 8 GP args + {u8, u8} aggregate -> offsets 0, 4 (incoming width 1, outgoing width 4)
+    let l_pair = DomainVec[AbiLeaf].new()
+    defer l_pair.drop()
+    push_eight_gp_i64(cur, l_pair, t_i64)?
+    abi_value(cur, l_pair, t_pair, 64, false, false) catch err { return Err(err.message()) }
+    assert_eq(l_pair.len(), 10)
+    assert_eq(l_pair.index_get(8).standalone, false)
+    assert_eq(l_pair.index_get(9).standalone, false)
+
+    let o_pair = DomainVec[i64].new(); defer o_pair.drop()
+    let win_pair = DomainVec[i64].new(); defer win_pair.drop()
+    let wout_pair = DomainVec[i64].new(); defer wout_pair.drop()
+    o_pair.push(0); o_pair.push(4)
+    win_pair.push(1); win_pair.push(1)
+    wout_pair.push(4); wout_pair.push(4)
+    verify_transfer_layout(l_pair, true, 16, o_pair, win_pair, wout_pair, "darwin {u8,u8}")?
+
+    // Case 5: Two internal Strings -> 1st takes 7 GP regs, 2nd takes X7 + 6 stack leaves
+    // at offsets 0, 8, 12, 16, 20, 24 (trailing 4 bytes at 12, 16, 20, 24).
+    let l_str = DomainVec[AbiLeaf].new()
+    defer l_str.drop()
+    abi_value(cur, l_str, t_str, 0, false, false) catch err { return Err(err.message()) }
+    abi_value(cur, l_str, t_str, 24, false, false) catch err { return Err(err.message()) }
+    assert_eq(l_str.len(), 14)
+
+    let o_str = DomainVec[i64].new(); defer o_str.drop()
+    let win_str = DomainVec[i64].new(); defer win_str.drop()
+    let wout_str = DomainVec[i64].new(); defer wout_str.drop()
+    o_str.push(0); o_str.push(8); o_str.push(12); o_str.push(16); o_str.push(20); o_str.push(24)
+    win_str.push(8); win_str.push(4); win_str.push(1); win_str.push(1); win_str.push(1); win_str.push(1)
+    wout_str.push(8); wout_str.push(4); wout_str.push(4); wout_str.push(4); wout_str.push(4); wout_str.push(4)
+    verify_transfer_layout(l_str, true, 32, o_str, win_str, wout_str, "darwin two Strings")?
+
+    return Ok(void)
+}
+
+@test("Linux AAPCS64 layout, 128-bit align, GP/FP counters, HFA, sret, and external String stay intact")
+fn test_linux_and_abi_invariants() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_i64 = pool.intern_type("i64", prim_type(CBPIR_TY_I64))?
+    let t_u8 = pool.intern_type("u8", prim_type(CBPIR_TY_U8))?
+    let t_u16 = pool.intern_type("u16", prim_type(CBPIR_TY_U16))?
+    let t_f32 = pool.intern_type("f32", prim_type(CBPIR_TY_F32))?
+    let t_i128 = pool.intern_type("i128", prim_type(CBPIR_TY_I128))?
+    let t_str = pool.intern_type("String", prim_type(CBPIR_TY_STRING))?
+
+    let s_hfa = pool.intern_sym("Hfa2")?
+    let s_x = pool.intern_sym("x")?
+    let s_y = pool.intern_sym("y")?
+    let hfa_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_x, type_id: t_f32, align: 4, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_y, type_id: t_f32, align: 4, flags: 0 })
+    let t_hfa = pool.intern_type("Hfa2", struct_type(s_hfa, hfa_start, 2))?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+
+    // Linux AAPCS64: 8 GP args + u8, u16, u8 -> 8-byte slots at 0, 8, 16 (stack = 32)
+    let l_lin = DomainVec[AbiLeaf].new()
+    defer l_lin.drop()
+    push_eight_gp_i64(cur, l_lin, t_i64)?
+    abi_value(cur, l_lin, t_u8, 64, false, false) catch err { return Err(err.message()) }
+    abi_value(cur, l_lin, t_u16, 66, false, false) catch err { return Err(err.message()) }
+    abi_value(cur, l_lin, t_u8, 68, false, false) catch err { return Err(err.message()) }
+
+    let o_lin = DomainVec[i64].new(); defer o_lin.drop()
+    let win_lin = DomainVec[i64].new(); defer win_lin.drop()
+    let wout_lin = DomainVec[i64].new(); defer wout_lin.drop()
+    o_lin.push(0); o_lin.push(8); o_lin.push(16)
+    win_lin.push(1); win_lin.push(2); win_lin.push(1)
+    wout_lin.push(4); wout_lin.push(4); wout_lin.push(4)
+    verify_transfer_layout(l_lin, false, 32, o_lin, win_lin, wout_lin, "linux u8/u16/u8")?
+
+    // Darwin 128-bit alignment after narrow scalar: 8 GP + u8 + i128 -> u8 at 0, i128 at 16 & 24
+    let l_128 = DomainVec[AbiLeaf].new()
+    defer l_128.drop()
+    push_eight_gp_i64(cur, l_128, t_i64)?
+    abi_value(cur, l_128, t_u8, 64, false, false) catch err { return Err(err.message()) }
+    abi_value(cur, l_128, t_i128, 80, false, false) catch err { return Err(err.message()) }
+
+    let o_128 = DomainVec[i64].new(); defer o_128.drop()
+    let w_128 = DomainVec[i64].new(); defer w_128.drop()
+    o_128.push(0); o_128.push(16); o_128.push(24)
+    w_128.push(1); w_128.push(8); w_128.push(8)
+    verify_transfer_layout(l_128, true, 32, o_128, w_128, w_128, "darwin u8+i128")?
+
+    // GP/FP independent counters: 8 GP + 8 FP + u8 + f32 -> u8 at 0, f32 at 4
+    let l_mix = DomainVec[AbiLeaf].new()
+    defer l_mix.drop()
+    push_eight_gp_i64(cur, l_mix, t_i64)?
+    for i in 0..8 {
+        abi_value(cur, l_mix, t_f32, builtin.truncate[i32](64 + i * 4), false, false) catch err {
+            return Err(err.message())
+        }
+    }
+    abi_value(cur, l_mix, t_u8, 96, false, false) catch err { return Err(err.message()) }
+    abi_value(cur, l_mix, t_f32, 100, false, false) catch err { return Err(err.message()) }
+
+    let o_mix = DomainVec[i64].new(); defer o_mix.drop()
+    let w_mix = DomainVec[i64].new(); defer w_mix.drop()
+    o_mix.push(0); o_mix.push(4)
+    w_mix.push(1); w_mix.push(4)
+    verify_transfer_layout(l_mix, true, 16, o_mix, w_mix, w_mix, "darwin gp/fp mix")?
+
+    // External String continues to pass as a single 8-byte C string pointer
+    let l_ext_str = DomainVec[AbiLeaf].new()
+    defer l_ext_str.drop()
+    abi_value(cur, l_ext_str, t_str, 0, true, false) catch err { return Err(err.message()) }
+    assert_eq(l_ext_str.len(), 1)
+    assert_eq(l_ext_str.index_get(0).size, 8)
+    assert_eq(l_ext_str.index_get(0).fp, false)
+
+    // External HFA passes as homogeneous FP leaves
+    let l_hfa = DomainVec[AbiLeaf].new()
+    defer l_hfa.drop()
+    abi_value(cur, l_hfa, t_hfa, 0, true, false) catch err { return Err(err.message()) }
+    assert_eq(l_hfa.len(), 2)
+    assert_eq(l_hfa.index_get(0).fp, true)
+    assert_eq(l_hfa.index_get(0).size, 4)
+    assert_eq(l_hfa.index_get(1).fp, true)
+    assert_eq(l_hfa.index_get(1).size, 4)
+
+    // sret check: 9 GP leaves as return value still spill -> abi_stack != 0
+    let l_ret = DomainVec[AbiLeaf].new()
+    defer l_ret.drop()
+    push_eight_gp_i64(cur, l_ret, t_i64)?
+    abi_value(cur, l_ret, t_u8, 64, false, true) catch err { return Err(err.message()) }
+    assert_eq(abi_stack(l_ret, true, true), 16)
+    assert_eq(abi_stack(l_ret, false, true), 16)
+
+    return Ok(void)
+}
