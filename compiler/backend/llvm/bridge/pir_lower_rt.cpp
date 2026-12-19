@@ -731,6 +731,13 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
         }
     }
 
+    // The native arena audit bridge otherwise pulls the recorder into off
+    // builds. Keep argument evaluation intact, including any side effects.
+    if (config_.flag(KOVA_OBS_PIR_FLAG_OFF) && callee->getName() == "kova_obs_manager" &&
+        callee->isDeclaration() && callee->getReturnType()->isVoidTy() && call_args.size() == 5) {
+        out = {nullptr, CBPIR_NONE, 0};
+        return true;
+    }
     auto* call = builder_.CreateCall(callee, call_args);
     if (ret_abi.mode == CAbiPass::Sret) {
         llvm::Type* sty = types_.get_type(cf.ret_type, err);
