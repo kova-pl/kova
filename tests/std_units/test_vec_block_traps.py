@@ -14,7 +14,7 @@ COMPILER = os.environ.get("KOVA_BIN") or ROOT / "build/kova"
 class VecBlockTraps(unittest.TestCase):
     def test_invalid_block_operations(self):
         cases = [
-            ("v.reserve(-1)", "negative Vec reserve"),
+            ("v.reserve(builtin.lossy_to[usize](-1))", "Vec capacity exceeded"),
             ("v.reserve(9223372036854775807)", "Vec capacity exceeded"),
             ("v.extend_from_within(-1, 0)", "Vec copy start out of bounds"),
             ("v.extend_from_within(2, 0)", "Vec copy start out of bounds"),
