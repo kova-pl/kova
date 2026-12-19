@@ -497,12 +497,101 @@ fn check_slice_range_and_output_prefix() -> void {
     assert(is_malformed(lz4_decompress_into(mut out_trail, framed.as_slice(), start, end + 1, lim_ok)))
 }
 
+fn read_le32(data: []u8, pos: i64) -> u64 {
+    let b0 = builtin.to[u64](data[pos])
+    let b1 = builtin.to[u64](data[pos + 1]) << 8
+    let b2 = builtin.to[u64](data[pos + 2]) << 16
+    let b3 = builtin.to[u64](data[pos + 3]) << 24
+    return b0 | b1 | b2 | b3
+}
+
+fn first_block_header_offset(frame: []u8) -> i64 {
+    let flg = builtin.to[i64](frame[4])
+    let mut off = 6
+    if (flg & 0x08) != 0 {
+        off += 8
+    }
+    if (flg & 0x01) != 0 {
+        off += 4
+    }
+    return off + 1
+}
+
+fn build_repeated_bytes(byte_val: i64, count: i64) -> Bytes {
+    let mut out = Bytes.with_capacity(count)
+    let mut i = 0
+    while i < count {
+        push_u8(mut out, byte_val)
+        i += 1
+    }
+    return out
+}
+
+fn check_compressed_block_concat_and_truncation() -> void {
+    // Highly repetitive payloads guarantee compressed blocks (block header MSB == 0).
+    let rep1 = build_repeated_bytes(65, 256)
+    defer rep1.drop()
+    let rep2 = build_repeated_bytes(66, 256)
+    defer rep2.drop()
+
+    let c1 = lz4_compress_bytes(rep1.as_slice()) catch { fail_bytes() }
+    defer c1.drop()
+    let c2 = lz4_compress_bytes(rep2.as_slice()) catch { fail_bytes() }
+    defer c2.drop()
+
+    assert(c1.len() < rep1.len())
+    assert(c2.len() < rep2.len())
+
+    let bh1_off = first_block_header_offset(c1.as_slice())
+    let bh1 = read_le32(c1.as_slice(), bh1_off)
+    assert(bh1 > 0)
+    assert((bh1 & 0x80000000) == 0)
+
+    let bh2_off = first_block_header_offset(c2.as_slice())
+    let bh2 = read_le32(c2.as_slice(), bh2_off)
+    assert(bh2 > 0)
+    assert((bh2 & 0x80000000) == 0)
+
+    let mut concat = Bytes.with_capacity(c1.len() + c2.len())
+    defer concat.drop()
+    concat.append_bytes(c1.as_slice()) catch { assert_eq(0, 1) }
+    concat.append_bytes(c2.as_slice()) catch { assert_eq(0, 1) }
+
+    let mut expect = Bytes.with_capacity(rep1.len() + rep2.len())
+    defer expect.drop()
+    expect.append_bytes(rep1.as_slice()) catch { assert_eq(0, 1) }
+    expect.append_bytes(rep2.as_slice()) catch { assert_eq(0, 1) }
+
+    // Concatenated real compressed frames succeed at exact frame and output budgets.
+    let lim_ok = DecompressLimits.strict(ByteSize.b(512), 1024, ByteSize.b(65536)).with_entries(2)
+    let dec = lz4_decompress_bytes(concat.as_slice(), lim_ok) catch { fail_bytes() }
+    defer dec.drop()
+    assert(dec.eq(expect.as_slice()))
+
+    // Exceeding max_entries or cumulative output budget fails with QuotaExceeded.
+    let lim_one = DecompressLimits.strict(ByteSize.b(512), 1024, ByteSize.b(65536)).with_entries(1)
+    assert(is_quota_exceeded(lz4_decompress_bytes(concat.as_slice(), lim_one)))
+
+    let lim_511 = DecompressLimits.strict(ByteSize.b(511), 1024, ByteSize.b(65536)).with_entries(2)
+    assert(is_quota_exceeded(lz4_decompress_bytes(concat.as_slice(), lim_511)))
+
+    // Truncating inside the second frame's compressed block body fails with Malformed.
+    let second_block_data_start = c1.len() + bh2_off + 4
+    let second_block_size = builtin.bitcast[i64](bh2 & 0x7fffffff)
+    assert(second_block_size >= 2)
+    let trunc_mid_block = second_block_data_start + second_block_size - 1
+    assert(is_malformed(lz4_decompress_bytes(concat.as_slice()[0..trunc_mid_block], lim_ok)))
+    // Truncating right after the second frame's compressed block header (0 block bytes) -> Malformed.
+    assert(is_malformed(lz4_decompress_bytes(concat.as_slice()[0..second_block_data_start], lim_ok)))
+}
+
 fn verify_full_matrix() -> void {
     check_empty_frame_count_boundaries()
     check_later_frame_dict_and_budgets()
     check_skippable_interleaving()
     check_truncation_and_framing_errors()
     check_slice_range_and_output_prefix()
+    check_compressed_block_concat_and_truncation()
 }
 
 @test("LZ4 empty frame count boundaries (1, 2, 4096, 4097)")
@@ -528,6 +617,11 @@ fn r35_lz4_truncation_and_framing_errors_test() -> void {
 @test("LZ4 decompress_into respects non-zero start, logical end, and pre-existing output prefix")
 fn r35_lz4_slice_range_and_output_prefix_test() -> void {
     check_slice_range_and_output_prefix()
+}
+
+@test("LZ4 concatenated real compressed blocks enforce limits and reject block truncation")
+fn r35_lz4_compressed_block_concat_and_truncation_test() -> void {
+    check_compressed_block_concat_and_truncation()
 }
 
 @test("LZ4 native and pure paths enforce identical concatenated frame limits when COMPRESS_CAP_LZ4 is active")
