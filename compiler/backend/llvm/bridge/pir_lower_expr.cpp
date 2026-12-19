@@ -1761,7 +1761,10 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         if (!eval_val(fctx, targs[2].payload, index, err)) return false;
         llvm::Value* base_ptr = addr.v->getType()->isPointerTy()
             ? addr.v : builder_.CreateIntToPtr(addr.v, types_.ptr_type());
-        llvm::Value* widx = builder_.CreateIntCast(index.v, types_.word_type(), false);
+        llvm::Value* widx = builder_.CreateIntCast(
+            index.v,
+            types_.word_type(),
+            !types_.is_unsigned(index.type_id));
         const bool verified = (ins.flags & CBPIR_IF_VERIFIED) != 0u;
         llvm::Value* gep = verified ? builder_.CreateInBoundsGEP(elem_ty, base_ptr, {widx})
                                     : builder_.CreateGEP(elem_ty, base_ptr, {widx});
