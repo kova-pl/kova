@@ -291,22 +291,47 @@ pub fn coro_pool_uses_suspend_dyn_abi(pool: CbpirInternPool) -> bool {
     return true
 }
 
-pub fn coro_pool_uses_suspend_closure_abi(pool: CbpirInternPool) -> bool {
+pub struct CoroSplitAbiFacts {
+    pub uses_suspend_dyn_abi: bool,
+    pub uses_suspend_closure_abi: bool,
+    pub closure_abi_scans: i64,
+    pub closure_abi_insts_scanned: i64,
+}
+
+pub fn coro_pool_uses_suspend_closure_abi_counted(pool: CbpirInternPool) -> (bool, i64) {
     let mut saw_closure = false
+    let mut scanned: i64 = 0
     for ii in 0..pool.insts.len() {
+        scanned += 1
         let ins = pool.insts.index_get(ii)
         if ins.opcode == CBPIR_OP_CLOSURE {
             saw_closure = true
             let fid = cf_i64(ins.op0)
             if fid >= 0 && fid < pool.funcs.len() && (pool.funcs.index_get(fid).flags & CBPIR_FN_SL_ENTRY) != 0 {
-                return true
+                return (true, scanned)
             }
         }
     }
-    return !saw_closure
+    return (!saw_closure, scanned)
 }
 
-pub fn coro_inst_is_suspend_point(pool: CbpirInternPool, ins: CbpirInst, may_suspend_set: DomainVec[bool]) -> bool {
+pub fn coro_pool_uses_suspend_closure_abi(pool: CbpirInternPool) -> bool {
+    return coro_pool_uses_suspend_closure_abi_counted(pool).0
+}
+
+pub fn coro_collect_split_abi_facts(pool: CbpirInternPool) -> CoroSplitAbiFacts {
+    let clos = coro_pool_uses_suspend_closure_abi_counted(pool)
+    return CoroSplitAbiFacts {
+        uses_suspend_dyn_abi: coro_pool_uses_suspend_dyn_abi(pool),
+        uses_suspend_closure_abi: clos.0,
+        closure_abi_scans: 1,
+        closure_abi_insts_scanned: clos.1,
+    }
+}
+
+pub fn coro_inst_is_suspend_point_with_abi(pool: CbpirInternPool, ins: CbpirInst,
+                                           may_suspend_set: DomainVec[bool],
+                                           abi_facts: CoroSplitAbiFacts) -> bool {
     let op = ins.opcode
     if op == CBPIR_OP_SUSPEND_YIELD || op == CBPIR_OP_SUSPEND_SLEEP ||
        op == CBPIR_OP_SUSPEND_RECV || op == CBPIR_OP_SUSPEND_SEND ||
@@ -333,12 +358,27 @@ pub fn coro_inst_is_suspend_point(pool: CbpirInternPool, ins: CbpirInst, may_sus
         return false
     }
     if op == CBPIR_OP_DYN_CALL {
+        return (ins.flags & CBPIR_IF_DYN_SYNC) == 0 && abi_facts.uses_suspend_dyn_abi
+    }
+    if op == CBPIR_OP_INVOKE {
+        return (ins.flags & CBPIR_IF_DYN_SYNC) == 0 && abi_facts.uses_suspend_closure_abi
+    }
+    return false
+}
+
+pub fn coro_inst_is_suspend_point(pool: CbpirInternPool, ins: CbpirInst, may_suspend_set: DomainVec[bool]) -> bool {
+    let op = ins.opcode
+    if op == CBPIR_OP_DYN_CALL {
         return (ins.flags & CBPIR_IF_DYN_SYNC) == 0 && coro_pool_uses_suspend_dyn_abi(pool)
     }
     if op == CBPIR_OP_INVOKE {
         return (ins.flags & CBPIR_IF_DYN_SYNC) == 0 && coro_pool_uses_suspend_closure_abi(pool)
     }
-    return false
+    let dummy = CoroSplitAbiFacts {
+        uses_suspend_dyn_abi: false, uses_suspend_closure_abi: false,
+        closure_abi_scans: 0, closure_abi_insts_scanned: 0,
+    }
+    return coro_inst_is_suspend_point_with_abi(pool, ins, may_suspend_set, dummy)
 }
 
 // ---------------------------------------------------------------------------
@@ -385,6 +425,7 @@ pub struct PirCoroPlan {
     pub inst_cleanup_idx: DomainVec[u32],
     pub borrow_mut_params: DomainVec[CoroBorrowMutParam],
     pub borrow_mut_by_sym: DomainMap[u32, i64],
+    pub abi_facts: CoroSplitAbiFacts,
 }
 
 impl PirCoroPlan {
@@ -456,6 +497,13 @@ fn add_payload_slot(pool: CbpirInternPool, slots: DomainVec[CoroFrameSlot],
 pub fn coro_build_plan(pool: CbpirInternPool, abi: CoroAbiTypes,
                        fn_id: u32, pod_idx: u32,
                        may_suspend_set: DomainVec[bool]) -> Result[PirCoroPlan, String] {
+    return coro_build_plan_with_abi(pool, abi, fn_id, pod_idx, may_suspend_set, coro_collect_split_abi_facts(pool))
+}
+
+pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
+                                fn_id: u32, pod_idx: u32,
+                                may_suspend_set: DomainVec[bool],
+                                abi_facts: CoroSplitAbiFacts) -> Result[PirCoroPlan, String] {
     let fd = pool.funcs.index_get(cf_i64(fn_id))
     let pod = pool.pods.index_get(cf_i64(pod_idx))
     let fn_name = pool.sym_str(fd.name_sym)
@@ -736,7 +784,7 @@ pub fn coro_build_plan(pool: CbpirInternPool, abi: CoroAbiTypes,
             continue
         }
 
-        if coro_inst_is_suspend_point(pool, ins, may_suspend_set) {
+        if coro_inst_is_suspend_point_with_abi(pool, ins, may_suspend_set, abi_facts) {
             if !is_void_type(pool, ins.type_id) {
                 let cf = add_payload_slot(
                     pool, slots, field_rows, "$cout_" + fmt_i64(next_slot_seq),
@@ -891,6 +939,7 @@ pub fn coro_build_plan(pool: CbpirInternPool, abi: CoroAbiTypes,
         inst_cleanup_idx: inst_cleanup_idx,
         borrow_mut_params: borrow_mut_params,
         borrow_mut_by_sym: borrow_mut_by_sym,
+        abi_facts: abi_facts,
     })
 }
 
