@@ -1,0 +1,271 @@
+//! Conformance tests for HIR early-exit linearity (`once fn`), owned parameter
+//! drop-site metadata, and independent closure `Field.borrow` loan validation (R31 PR-01).
+//!
+//! Note: Assertions on `body.drop_len` / `hir.drops` verify HIR drop-site metadata,
+//! not runtime destructor execution.
+package kova_hir_r31_borrow_exit_tests
+
+import stage1.kova_hir_pool.{HirTargetLayout, PkgExports, HIR_NONE, hir_i64}
+import stage1.kova_hir_model.{TypedHir}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn assert_no_hir_errors(hir: TypedHir, label: String) {
+    if hir.error_count() > 0 {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            unsafe { keel_eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg) }
+            i += 1
+        }
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+    }
+}
+
+// ── 1. Early Return & Loop Exit `once fn` Linearity (E0942) ───────────────────
+
+@test("1. early return without consuming once fn emits E0942 even when normal path consumes it")
+fn test_early_return_unconsumed_once_emits_e0942() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: `once fn` parameter unconsumed on early return, consumed on normal path
+    let param_src = "package demo.r31_once_ret_param\n" +
+        "fn bad_early_ret_param(f: once fn() -> i64, early: bool) -> i64 {\n" +
+        "    if early {\n" +
+        "        return 0\n" +
+        "    }\n" +
+        "    return f()\n" +
+        "}\n"
+    let hir1 = lower_source_to_hir(param_src, "r31_once_ret_param.kova", 1, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_msg(hir1.diags.has_code("E0942"), "expected E0942 for unconsumed once fn param on early return")
+
+    // Case B: local `once fn` unconsumed on early return, consumed on normal path
+    let local_src = "package demo.r31_once_ret_local\n" +
+        "@unique\n" +
+        "struct Handle { fd: i64 }\n" +
+        "fn consume(h: Handle) -> i64 { return h.fd }\n" +
+        "fn bad_early_ret_local(early: bool) -> i64 {\n" +
+        "    let h = Handle { fd: 1 }\n" +
+        "    let f: once fn() -> i64 = move || -> i64 { return consume(move h) }\n" +
+        "    if early {\n" +
+        "        return 0\n" +
+        "    }\n" +
+        "    return f()\n" +
+        "}\n"
+    let hir2 = lower_source_to_hir(local_src, "r31_once_ret_local.kova", 2, empty_exp, HirTargetLayout.host_default())
+    defer hir2.destroy()
+    assert_msg(hir2.diags.has_code("E0942"), "expected E0942 for unconsumed local once fn on early return")
+}
+
+@test("2. loop-local once fn dropped via break or continue emits E0942; outer once consumed after loop passes")
+fn test_loop_once_break_continue_and_outer_once() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: loop-local `once fn` followed by `break` -> E0942
+    let break_src = "package demo.r31_once_break\n" +
+        "@unique\n" +
+        "struct Handle { fd: i64 }\n" +
+        "fn consume(h: Handle) -> i64 { return h.fd }\n" +
+        "fn bad_loop_break(n: i64) -> i64 {\n" +
+        "    let mut i: i64 = 0\n" +
+        "    while i < n {\n" +
+        "        let h = Handle { fd: i }\n" +
+        "        let f: once fn() -> i64 = move || -> i64 { return consume(move h) }\n" +
+        "        if i == 0 {\n" +
+        "            break\n" +
+        "        }\n" +
+        "        let _v = f()\n" +
+        "        i += 1\n" +
+        "    }\n" +
+        "    return 0\n" +
+        "}\n"
+    let hir_brk = lower_source_to_hir(break_src, "r31_once_break.kova", 3, empty_exp, HirTargetLayout.host_default())
+    defer hir_brk.destroy()
+    assert_msg(hir_brk.diags.has_code("E0942"), "expected E0942 when breaking out of loop with unconsumed loop-local once fn")
+
+    // Case B: loop-local `once fn` followed by `continue` -> E0942
+    let cont_src = "package demo.r31_once_cont\n" +
+        "@unique\n" +
+        "struct Handle { fd: i64 }\n" +
+        "fn consume(h: Handle) -> i64 { return h.fd }\n" +
+        "fn bad_loop_continue(n: i64) -> i64 {\n" +
+        "    let mut i: i64 = 0\n" +
+        "    while i < n {\n" +
+        "        let h = Handle { fd: i }\n" +
+        "        let f: once fn() -> i64 = move || -> i64 { return consume(move h) }\n" +
+        "        i += 1\n" +
+        "        if i == 1 {\n" +
+        "            continue\n" +
+        "        }\n" +
+        "        let _v = f()\n" +
+        "    }\n" +
+        "    return 0\n" +
+        "}\n"
+    let hir_cont = lower_source_to_hir(cont_src, "r31_once_cont.kova", 4, empty_exp, HirTargetLayout.host_default())
+    defer hir_cont.destroy()
+    assert_msg(hir_cont.diags.has_code("E0942"), "expected E0942 when continuing loop with unconsumed loop-local once fn")
+
+    // Case C: outer `once fn` (param and local) surviving break/continue and consumed after loop -> passes
+    let ok_outer_src = "package demo.r31_once_outer_ok\n" +
+        "@unique\n" +
+        "struct Handle { fd: i64 }\n" +
+        "fn consume(h: Handle) -> i64 { return h.fd }\n" +
+        "fn ok_outer_param(f: once fn() -> i64, n: i64) -> i64 {\n" +
+        "    let mut i: i64 = 0\n" +
+        "    while i < n {\n" +
+        "        i += 1\n" +
+        "        if i == 1 {\n" +
+        "            continue\n" +
+        "        }\n" +
+        "        if i == 2 {\n" +
+        "            break\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return f()\n" +
+        "}\n" +
+        "fn ok_outer_local(n: i64) -> i64 {\n" +
+        "    let h = Handle { fd: 7 }\n" +
+        "    let f: once fn() -> i64 = move || -> i64 { return consume(move h) }\n" +
+        "    let mut i: i64 = 0\n" +
+        "    while i < n {\n" +
+        "        i += 1\n" +
+        "        if i == 1 {\n" +
+        "            continue\n" +
+        "        }\n" +
+        "        if i == 2 {\n" +
+        "            break\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return f()\n" +
+        "}\n"
+    let hir_ok = lower_source_to_hir(ok_outer_src, "r31_once_outer_ok.kova", 5, empty_exp, HirTargetLayout.host_default())
+    defer hir_ok.destroy()
+    assert_no_hir_errors(hir_ok, "r31_once_outer_ok")
+}
+
+// ── 2. Owned `@unique` Parameter Drop-Site Metadata ───────────────────────────
+
+@test("3. owned @unique param records HIR drop metadata on early return without duplicating moved or explicit-return drops")
+fn test_unique_param_exit_drops_and_no_duplicates() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo.r31_param_drops\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn take_res(move r: Res) -> i64 {\n" +
+        "    return r.id\n" +
+        "}\n" +
+        "fn early_return_param(move r: Res, early: bool) -> i64 {\n" +
+        "    if early {\n" +
+        "        return 0\n" +
+        "    }\n" +
+        "    return take_res(r)\n" +
+        "}\n" +
+        "fn moved_param(move r: Res) -> i64 {\n" +
+        "    return take_res(r)\n" +
+        "}\n" +
+        "fn conditional_move_param(move r: Res, cond: bool) -> i64 {\n" +
+        "    if cond {\n" +
+        "        let _x = take_res(r)\n" +
+        "    }\n" +
+        "    return 0\n" +
+        "}\n" +
+        "fn outer_with_closure_param() -> i64 {\n" +
+        "    let cb = |inner_r: Res| -> i64 { return inner_r.id }\n" +
+        "    let r = Res { id: 9 }\n" +
+        "    return cb(move r)\n" +
+        "}\n"
+
+    let hir = lower_source_to_hir(src, "r31_param_drops.kova", 6, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "r31_param_drops")
+
+    // `early_return_param`: early return path keeps `r` alive (1 unconditional HIR drop site),
+    // while the normal path moves `r` into `take_res` (0 drop sites).
+    let er_fid = hir.find_func_by_name("early_return_param")
+    assert_msg(er_fid != HIR_NONE, "early_return_param must exist")
+    let er_body = hir.bodies.index_get(hir_i64(hir.funcs.index_get(hir_i64(er_fid)).body_id))
+    assert_eq(hir_i64(er_body.drop_len), 1)
+    let er_drop = hir.drops.index_get(hir_i64(er_body.drop_start))
+    assert_eq(hir.pool.sym_text(hir.locals.index_get(hir_i64(er_drop.local_id)).name_sym), "r")
+    assert(!er_drop.is_conditional)
+
+    // `moved_param`: `r` is moved before return -> 0 HIR drop sites.
+    let mp_fid = hir.find_func_by_name("moved_param")
+    assert_msg(mp_fid != HIR_NONE, "moved_param must exist")
+    let mp_body = hir.bodies.index_get(hir_i64(hir.funcs.index_get(hir_i64(mp_fid)).body_id))
+    assert_eq(hir_i64(mp_body.drop_len), 0)
+
+    // `take_res`: explicit `return r.id` emits exactly 1 HIR drop site (no duplicate at function end).
+    let tr_fid = hir.find_func_by_name("take_res")
+    assert_msg(tr_fid != HIR_NONE, "take_res must exist")
+    let tr_body = hir.bodies.index_get(hir_i64(hir.funcs.index_get(hir_i64(tr_fid)).body_id))
+    assert_eq(hir_i64(tr_body.drop_len), 1)
+
+    // `conditional_move_param`: `OWN_MAYBE_MOVED` preserves conditional HIR drop metadata.
+    let cm_fid = hir.find_func_by_name("conditional_move_param")
+    assert_msg(cm_fid != HIR_NONE, "conditional_move_param must exist")
+    let cm_body = hir.bodies.index_get(hir_i64(hir.funcs.index_get(hir_i64(cm_fid)).body_id))
+    assert_eq(hir_i64(cm_body.drop_len), 1)
+    assert(hir.drops.index_get(hir_i64(cm_body.drop_start)).is_conditional)
+
+    // `outer_with_closure_param`: closure param `inner_r` must not be dropped by the outer function.
+    let oc_fid = hir.find_func_by_name("outer_with_closure_param")
+    assert_msg(oc_fid != HIR_NONE, "outer_with_closure_param must exist")
+    let oc_body = hir.bodies.index_get(hir_i64(hir.funcs.index_get(hir_i64(oc_fid)).body_id))
+    assert_eq(hir_i64(oc_body.drop_len), 0)
+}
+
+// ── 3. Independent Closure `Field.borrow` Loan Validation (E0946) ─────────────
+
+@test("4. closure Field.borrow validates live loans (E0946 on mutation before read, pass after last read)")
+fn test_closure_field_borrow_live_loans() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: mutate owner inside closure while `Field.borrow` loan is still live -> E0946
+    let bad_src = "package demo.r31_closure_loan_bad\n" +
+        "@unique\n" +
+        "struct Key { id: i64 }\n" +
+        "struct Vault { key: Key }\n" +
+        "fn bad_closure_loan() -> i64 {\n" +
+        "    let cb = || -> i64 {\n" +
+        "        let mut v = Vault { key: Key { id: 1 } }\n" +
+        "        let k_proj = field(Vault.key)\n" +
+        "        let borrowed = k_proj.borrow(v)\n" +
+        "        v = Vault { key: Key { id: 2 } }\n" +
+        "        let _u = borrowed\n" +
+        "        return 0\n" +
+        "    }\n" +
+        "    return cb()\n" +
+        "}\n"
+    let bad_hir = lower_source_to_hir(bad_src, "r31_closure_loan_bad.kova", 7, empty_exp, HirTargetLayout.host_default())
+    defer bad_hir.destroy()
+    assert_msg(bad_hir.diags.has_code("E0946"), "expected E0946 for mutating owner inside closure while Field.borrow loan is live")
+
+    // Case B: mutate owner inside closure AFTER last read of `Field.borrow` -> passes without E0946
+    let ok_src = "package demo.r31_closure_loan_ok\n" +
+        "@unique\n" +
+        "struct Key { id: i64 }\n" +
+        "struct Vault { key: Key }\n" +
+        "fn ok_closure_loan() -> i64 {\n" +
+        "    let cb = || -> i64 {\n" +
+        "        let mut v = Vault { key: Key { id: 1 } }\n" +
+        "        let k_proj = field(Vault.key)\n" +
+        "        let borrowed = k_proj.borrow(v)\n" +
+        "        let _u = borrowed\n" +
+        "        v = Vault { key: Key { id: 2 } }\n" +
+        "        return 0\n" +
+        "    }\n" +
+        "    return cb()\n" +
+        "}\n"
+    let ok_hir = lower_source_to_hir(ok_src, "r31_closure_loan_ok.kova", 8, empty_exp, HirTargetLayout.host_default())
+    defer ok_hir.destroy()
+    assert_no_hir_errors(ok_hir, "r31_closure_loan_ok")
+}
