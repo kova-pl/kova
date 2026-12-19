@@ -923,9 +923,15 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         if (bind_tid == CBPIR_NONE) bind_tid = start_v.type_id;
         llvm::Type* idx_ty = start_v.v ? start_v.v->getType() : llvm::Type::getInt64Ty(ctx_);
         const bool is_unsigned = types_.is_unsigned(bind_tid);
+        const bool end_is_unsigned =
+            (end_v.type_id != CBPIR_NONE) ? types_.is_unsigned(end_v.type_id) : is_unsigned;
         llvm::Value* end_val = end_v.v;
         if (end_val && end_val->getType() != idx_ty && idx_ty->isIntegerTy() && end_val->getType()->isIntegerTy()) {
-            end_val = builder_.CreateIntCast(end_val, idx_ty, !is_unsigned);
+            const unsigned end_bits = end_val->getType()->getIntegerBitWidth();
+            const unsigned idx_bits = idx_ty->getIntegerBitWidth();
+            const bool sext_end =
+                (end_bits < idx_bits && !is_unsigned) ? !end_is_unsigned : !is_unsigned;
+            end_val = builder_.CreateIntCast(end_val, idx_ty, sext_end);
         }
         llvm::Value* slot = create_entry_alloca(fctx, idx_ty, 8, "for.idx");
         builder_.CreateAlignedStore(start_v.v, slot, llvm::Align(8));
