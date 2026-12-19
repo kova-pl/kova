@@ -234,7 +234,11 @@ fn emit_complete_and_return(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRt
     let mut is_err_val = b.c_scalar(pool, 0, abi.t_bool)?
     if !coro_is_void_ty(pool, plan.ret_type_id) && ret_val != CBPIR_NONE {
         let rk = pool.types.index_get(cf_i64(plan.ret_type_id)).kind
-        if rk == CBPIR_TY_RES || rk == CBPIR_TY_OPT {
+        if is_nullable_opt_ty(pool, plan.ret_type_id) {
+            let ptr_v = nullable_opt_ptr(pool, abi, b, plan.ret_type_id, ret_val)
+            let c_null = b.c_scalar(pool, 0, abi.t_ptr_void)?
+            is_err_val = b.emit(CBPIR_OP_EQ, 0, abi.t_bool, ptr_v, c_null, 0)
+        } else if rk == CBPIR_TY_RES || rk == CBPIR_TY_OPT {
             let tag = b.emit(CBPIR_OP_EXTRACT, 0, abi.t_bool, ret_val, 0, 0)
             let c0 = b.c_scalar(pool, 0, abi.t_bool)?
             is_err_val = b.emit(CBPIR_OP_EQ, 0, abi.t_bool, tag, c0, 0)
@@ -938,6 +942,13 @@ fn is_nullable_opt_ty(pool: CbpirInternPool, tid: u32) -> bool {
     return ik == CBPIR_TY_REF || ik == CBPIR_TY_DYN
 }
 
+fn nullable_opt_ptr(pool: CbpirInternPool, abi: CoroAbiTypes, b: RawPodBuilder,
+                    opt_tid: u32, val: u32) -> u32 {
+    let inner = pool.types.index_get(cf_i64(pool.types.index_get(cf_i64(opt_tid)).first))
+    if inner.kind == CBPIR_TY_DYN { return b.emit(CBPIR_OP_EXTRACT, 0, abi.t_ptr_void, val, 1, 0) }
+    return val
+}
+
 fn lower_match_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                          plan: PirCoroPlan, mut rctx: ResumeLowerCtx, mut b: RawPodBuilder,
                          li: i64, ins: CbpirInst) -> Result[u32, String] {
@@ -958,8 +969,7 @@ fn lower_match_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns
     } else if st_kind == CBPIR_TY_RES || (st_kind == CBPIR_TY_OPT && !nullable_opt) {
         tag_tid = abi.t_bool; tag_val = b.emit(CBPIR_OP_EXTRACT, 0, abi.t_bool, scrut, 0, 0)
     } else if nullable_opt {
-        let inner = pool.types.index_get(cf_i64(pool.types.index_get(cf_i64(scrut_tid)).first))
-        let ptr_v = if inner.kind == CBPIR_TY_DYN { b.emit(CBPIR_OP_EXTRACT, 0, abi.t_ptr_void, scrut, 1, 0) } else { scrut }
+        let ptr_v = nullable_opt_ptr(pool, abi, b, scrut_tid, scrut)
         tag_tid = abi.t_bool; tag_val = b.emit(CBPIR_OP_NE, 0, abi.t_bool, ptr_v, b.c_scalar(pool, 0, abi.t_ptr_void)?, 0)
     }
     let slot = plan.inst_slot_by_local.index_get(li)
@@ -1132,8 +1142,7 @@ fn lower_propagate_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroR
     let nullable_opt = is_opt && is_nullable_opt_ty(pool, val_tid)
     let slot = plan.inst_slot_by_local.index_get(li)
     let present = if nullable_opt {
-        let inner = pool.types.index_get(cf_i64(pool.types.index_get(cf_i64(val_tid)).first))
-        let ptr_v = if inner.kind == CBPIR_TY_DYN { b.emit(CBPIR_OP_EXTRACT, 0, abi.t_ptr_void, val, 1, 0) } else { val }
+        let ptr_v = nullable_opt_ptr(pool, abi, b, val_tid, val)
         b.emit(CBPIR_OP_NE, 0, abi.t_bool, ptr_v, b.c_scalar(pool, 0, abi.t_ptr_void)?, 0)
     } else { b.emit(CBPIR_OP_EXTRACT, 0, abi.t_bool, val, 0, 0) }
     let yes_bb = b.new_block(); let no_bb = b.new_block(); let end_bb = b.new_block()
