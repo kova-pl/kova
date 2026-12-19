@@ -1,8 +1,10 @@
 #include "pir_lower_internal.h"
 
+#include <llvm/ADT/ArrayRef.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
@@ -13,6 +15,7 @@
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
+#include <llvm/Support/Alignment.h>
 
 #include <algorithm>
 #include <bit>
@@ -106,6 +109,61 @@ llvm::AllocaInst* create_fn_entry_alloca(llvm::Function* fn, llvm::Type* ty, uin
     auto* al = eb.CreateAlloca(ty, nullptr, name);
     al->setAlignment(llvm::Align(std::max<uint64_t>(1u, align)));
     return al;
+}
+
+llvm::Align compute_aggregate_field_align(const llvm::DataLayout& dl,
+                                          llvm::Type* agg_ty,
+                                          llvm::Type* field_ty,
+                                          llvm::ArrayRef<llvm::Value*> gep_indices,
+                                          llvm::Align base_align) {
+    if (!agg_ty || !field_ty || !agg_ty->isSized() || !field_ty->isSized() || gep_indices.empty()) {
+        return llvm::Align(1);
+    }
+
+    llvm::Type* cur_ty = agg_ty;
+    for (size_t i = 0; i < gep_indices.size(); ++i) {
+        auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(gep_indices[i]);
+        if (!ci || ci->isNegative() || ci->getValue().getActiveBits() > 64u) {
+            return llvm::Align(1);
+        }
+        const uint64_t idx_val = ci->getZExtValue();
+        if (i == 0u) {
+            if (dl.getTypeAllocSize(cur_ty).isScalable()) {
+                return llvm::Align(1);
+            }
+            continue;
+        }
+        if (auto* st = llvm::dyn_cast<llvm::StructType>(cur_ty)) {
+            if (idx_val >= st->getNumElements()) {
+                return llvm::Align(1);
+            }
+            cur_ty = st->getElementType(static_cast<unsigned>(idx_val));
+        } else if (auto* at = llvm::dyn_cast<llvm::ArrayType>(cur_ty)) {
+            if (idx_val >= at->getNumElements()) {
+                return llvm::Align(1);
+            }
+            cur_ty = at->getElementType();
+        } else {
+            return llvm::Align(1);
+        }
+        if (!cur_ty || !cur_ty->isSized() || dl.getTypeAllocSize(cur_ty).isScalable()) {
+            return llvm::Align(1);
+        }
+    }
+
+    if (cur_ty != field_ty) {
+        return llvm::Align(1);
+    }
+
+    const int64_t byte_offset = dl.getIndexedOffsetInType(agg_ty, gep_indices);
+    if (byte_offset < 0) {
+        return llvm::Align(1);
+    }
+
+    const llvm::Align offset_guaranteed =
+        llvm::commonAlignment(base_align, static_cast<uint64_t>(byte_offset));
+    const llvm::Align field_abi_align = dl.getABITypeAlign(field_ty);
+    return std::min(offset_guaranteed, field_abi_align);
 }
 
 } // namespace
@@ -2021,10 +2079,9 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
                     idx.push_back(llvm::ConstantInt::get(i32_ty, k));
                 }
                 auto* gep = eb.CreateInBoundsGEP(ld->getType(), ld->getPointerOperand(), idx);
-                const uint64_t al = std::min<uint64_t>(
-                    ld->getAlign().value(),
-                    std::max<uint64_t>(1u, dl.getABITypeAlign(ev->getType()).value()));
-                auto* sub_ld = eb.CreateAlignedLoad(ev->getType(), gep, llvm::Align(std::max<uint64_t>(1u, al)));
+                const llvm::Align field_align = compute_aggregate_field_align(
+                    dl, ld->getType(), ev->getType(), idx, ld->getAlign());
+                auto* sub_ld = eb.CreateAlignedLoad(ev->getType(), gep, field_align);
                 ev->replaceAllUsesWith(sub_ld);
                 ev->eraseFromParent();
                 changed = true;
@@ -2098,10 +2155,9 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
                                 idx.push_back(llvm::ConstantInt::get(i32_ty, k));
                             }
                             auto* gep = sb.CreateInBoundsGEP(vty, dst, idx);
-                            const uint64_t eal = std::min<uint64_t>(
-                                st->getAlign().value(),
-                                std::max<uint64_t>(1u, dl.getABITypeAlign(elem->getType()).value()));
-                            emit_copy_val_to_ptr(sb, elem, gep, eal, tmp_dead);
+                            const llvm::Align field_align = compute_aggregate_field_align(
+                                dl, vty, elem->getType(), idx, st->getAlign());
+                            emit_copy_val_to_ptr(sb, elem, gep, field_align.value(), tmp_dead);
                         }
                         st->eraseFromParent();
                         changed = true;
