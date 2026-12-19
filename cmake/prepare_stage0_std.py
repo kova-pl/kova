@@ -371,6 +371,11 @@ def main():
         compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
         (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
 
+    for path in (args.destination / "std").rglob("*.kova"):
+        source = path.read_text(encoding="utf-8")
+        if "import core.atomic." in source:
+            path.write_text(source.replace("import core.atomic.", "import rt.atomic."), encoding="utf-8")
+
     # The compiler canonicalizes source paths to verify that bundled modules
     # belong to the selected distribution. Keep their sources inside it.
     shutil.copytree(args.source / "core", args.destination / "core")
@@ -379,7 +384,9 @@ def main():
     atomic_source = (args.source / "bootstrap" / "stage0_atomic.kova" if args.portable_seed
                      else args.source / "runtime" / "atomic.kova")
     atomic = atomic_source.read_text(encoding="utf-8")
-    (args.destination / "core" / "atomic.kova").write_text(atomic, encoding="utf-8")
+    core_atomic = args.destination / "core" / "atomic.kova"
+    if args.portable_seed:
+        core_atomic.write_text(atomic, encoding="utf-8")
     (staged_rt / "atomic.kova").write_text(
         atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
     )
