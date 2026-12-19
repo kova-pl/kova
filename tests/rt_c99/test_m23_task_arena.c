@@ -25,6 +25,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__) || defined(__APPLE__)
+#include <dirent.h>
+#endif
 
 extern size_t kova_sl_wait_state_size(void);
 extern void* keel_arena_create(int64_t capacity);
@@ -39,6 +42,7 @@ extern int32_t kova_offload_arm_async(void* pool, void* callback, void* arg, voi
 extern bool kova_offload_poll_async(void* job, int32_t* out_status, int64_t* out_result);
 extern void kova_offload_release_async(void* job);
 extern int64_t kova_tcp_step_accept(int64_t fd);
+extern int64_t kova_tcp_step_recv(int64_t fd, void* data, int32_t length, bool peek);
 
 static int load_atomic_int(const _Atomic int* value) {
     return atomic_load_explicit(value, memory_order_seq_cst);
@@ -1559,6 +1563,305 @@ static void test_vscope_record_error_null_and_zero_scope(void) {
     }
 
     keel_vthread_destroy(mgr);
+static int count_open_fds(void) {
+#if defined(__linux__)
+    const char* fd_dir = "/proc/self/fd";
+#elif defined(__APPLE__)
+    const char* fd_dir = "/dev/fd";
+#else
+    return -1;
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+    DIR* dir = opendir(fd_dir);
+    if (!dir) return -1;
+    int count = 0;
+    struct dirent* ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        count++;
+    }
+    closedir(dir);
+    return count;
+#endif
+}
+
+static bool wait_sync_notified(keel_task_ctx_t* ctx, uint64_t timeout_ns) {
+    keel_sl_sync_wait_t* sw = ctx->sync_wait;
+    uint64_t deadline = keel_monotonic_now_ns() + timeout_ns;
+    keel_os_mutex_lock(&sw->gate);
+    while (!sw->notified) {
+        if (keel_monotonic_now_ns() >= deadline) break;
+        (void)keel_os_cond_wait(&sw->cond, &sw->gate, deadline);
+    }
+    bool got = sw->notified;
+    keel_os_mutex_unlock(&sw->gate);
+    return got;
+}
+
+static int64_t try_accept_bounded(int64_t listener, uint64_t timeout_ns) {
+    uint64_t deadline = keel_monotonic_now_ns() + timeout_ns;
+    for (;;) {
+        int64_t peer = kova_tcp_step_accept(listener);
+        if (peer >= 0) return peer;
+        if (peer != -2 && peer != -3) return -1;
+        if (keel_monotonic_now_ns() >= deadline) return -1;
+        keel_wait_spin_yield();
+    }
+}
+
+static void require_peer_observes_close(int64_t peer, uint64_t timeout_ns, const char* label) {
+    uint64_t deadline = keel_monotonic_now_ns() + timeout_ns;
+    char probe = 0;
+    for (;;) {
+        int64_t n = kova_tcp_step_recv(peer, &probe, 1, false);
+        if (n == 0 || n == -1) return; /* EOF or RST: client socket was closed */
+        require(n == -2 || n == -3, "%s: unexpected peer recv result %" PRId64, label, n);
+        require(keel_monotonic_now_ns() < deadline,
+                "%s: timed out waiting for peer to observe client socket close (FD leak)", label);
+        keel_wait_spin_yield();
+    }
+}
+
+static void drain_listener_peers(int64_t listener, bool verify_closed) {
+    for (;;) {
+        int64_t peer = kova_tcp_step_accept(listener);
+        if (peer < 0) break;
+        if (verify_closed) {
+            require_peer_observes_close(peer, 500u * 1000u * 1000u, "drain_listener_peers");
+        }
+        keel_tcp_close(peer);
+    }
+}
+
+typedef struct {
+    int64_t port;
+    int64_t* out_fd;
+} connect_loopback_test_arg_t;
+
+static keel_coro_frame_hdr_t* connect_loopback_test_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    connect_loopback_test_arg_t* a = (connect_loopback_test_arg_t*)raw_arg;
+    return keel_sl_tcp_connect_loopback_init(ctx, a->port, a->out_fd);
+}
+
+static void test_tcp_connect_loopback_ownership_and_cancel(void) {
+    const uint64_t kTimeoutNs = 500u * 1000u * 1000u;
+    int64_t listener = keel_tcp_listen_loopback(0);
+    require(listener >= 0, "tcp_listen_loopback failed");
+    int64_t port = keel_tcp_local_port(listener);
+    require(port > 0, "tcp_local_port failed");
+
+    /* 1. Normal connect completes: delivered FD survives frame destroy and communicates. */
+    {
+        int64_t conn_fd = -1;
+        connect_loopback_test_arg_t arg = {.port = port, .out_fd = &conn_fd};
+        keel_sl_block_on_init(connect_loopback_test_init, &arg, NULL);
+        require(conn_fd >= 0, "normal stackless loopback connect failed");
+        int64_t peer = keel_tcp_accept(listener);
+        require(peer >= 0, "accept for normal loopback connect failed");
+
+        const char* ping = "PING-LB";
+        char buf[16] = {0};
+        require(keel_tcp_send_bytes(conn_fd, ping, 7) == 7, "client send failed");
+        require(keel_tcp_recv_bytes(peer, buf, 7, 0) == 7 && memcmp(buf, ping, 7) == 0,
+                "server recv mismatch: '%s'", buf);
+
+        const char* pong = "PONG-LB";
+        memset(buf, 0, sizeof(buf));
+        require(keel_tcp_send_bytes(peer, pong, 7) == 7, "server send failed");
+        require(keel_tcp_recv_bytes(conn_fd, buf, 7, 0) == 7 && memcmp(buf, pong, 7) == 0,
+                "client recv mismatch: '%s'", buf);
+
+        keel_tcp_close(peer);
+        keel_tcp_close(conn_fd);
+    }
+
+    /* Reactor is now warmed up; capture stable process FD baseline when supported. */
+    int baseline_fds = count_open_fds();
+
+    /* 2. Pending frame -> immediate keel_sl_trampoline_cancel (+ re-entrant cancel hook). */
+    int pending_direct_hits = 0;
+    for (int i = 0; i < 8; ++i) {
+        keel_task_ctx_t* ctx = create_wait_ctx();
+        keel_task_ctx_t* prev = keel_sl_swap_ctx(ctx);
+        int64_t out_fd = -99;
+        keel_coro_frame_hdr_t* frame = keel_sl_tcp_connect_loopback_init(ctx, port, &out_fd);
+        if (frame) {
+            pending_direct_hits++;
+            if (pending_direct_hits == 1 && ctx->park_cancel_fn) {
+                void (*cancel_fn)(void*) = ctx->park_cancel_fn;
+                void* cancel_arg = ctx->park_cancel_arg;
+                cancel_fn(cancel_arg);
+                cancel_fn(cancel_arg); /* must be idempotent */
+            }
+            require(keel_sl_trampoline_cancel(ctx) == KEEL_POLL_READY,
+                    "direct loopback cancel must complete immediately");
+            require(out_fd == -99, "canceled pending loopback connect must not deliver fd");
+            int64_t peer = try_accept_bounded(listener, 20u * 1000u * 1000u);
+            if (peer >= 0) {
+                require_peer_observes_close(peer, kTimeoutNs, "direct pending cancel");
+                keel_tcp_close(peer);
+            }
+        } else if (out_fd >= 0) {
+            keel_tcp_close(out_fd);
+            int64_t peer = try_accept_bounded(listener, kTimeoutNs);
+            if (peer >= 0) keel_tcp_close(peer);
+        }
+        keel_sl_swap_ctx(prev);
+        free_wait_ctx(ctx);
+    }
+    require(pending_direct_hits > 0, "must enter pending branch for direct cancel test");
+    drain_listener_peers(listener, true);
+    if (baseline_fds >= 0) {
+        int after = count_open_fds();
+        require(after == baseline_fds, "FD leak after direct cancel: baseline=%d after=%d",
+                baseline_fds, after);
+    }
+
+    /* 3. Reactor already notified, frame not yet resumed -> keel_sl_trampoline_cancel. */
+    int pending_notified_hits = 0;
+    for (int i = 0; i < 6; ++i) {
+        keel_task_ctx_t* ctx = create_wait_ctx();
+        keel_task_ctx_t* prev = keel_sl_swap_ctx(ctx);
+        int64_t out_fd = -99;
+        keel_coro_frame_hdr_t* frame = keel_sl_tcp_connect_loopback_init(ctx, port, &out_fd);
+        if (frame) {
+            pending_notified_hits++;
+            require(wait_sync_notified(ctx, kTimeoutNs),
+                    "reactor did not notify pending loopback connect before cancel");
+            require(keel_sl_trampoline_cancel(ctx) == KEEL_POLL_READY,
+                    "notified-before-resume cancel must complete");
+            require(out_fd == -99, "notified-before-resume cancel must not deliver fd");
+            int64_t peer = try_accept_bounded(listener, kTimeoutNs);
+            require(peer >= 0, "expected accepted peer for notified loopback connect");
+            require_peer_observes_close(peer, kTimeoutNs, "notified-before-resume cancel");
+            keel_tcp_close(peer);
+        } else if (out_fd >= 0) {
+            keel_tcp_close(out_fd);
+            int64_t peer = try_accept_bounded(listener, kTimeoutNs);
+            if (peer >= 0) keel_tcp_close(peer);
+        }
+        keel_sl_swap_ctx(prev);
+        free_wait_ctx(ctx);
+    }
+    require(pending_notified_hits > 0, "must enter pending branch for notified-before-resume cancel");
+    drain_listener_peers(listener, true);
+    if (baseline_fds >= 0) {
+        int after = count_open_fds();
+        require(after == baseline_fds, "FD leak after notified-before-resume cancel: baseline=%d after=%d",
+                baseline_fds, after);
+    }
+
+    /* 4a. Connection failure (ECONNREFUSED) closes socket once without double-close. */
+    {
+        int64_t dead_listener = keel_tcp_listen_loopback(0);
+        require(dead_listener >= 0, "dead listener create failed");
+        int64_t dead_port = keel_tcp_local_port(dead_listener);
+        require(dead_port > 0, "dead listener port failed");
+        keel_tcp_close(dead_listener);
+
+        for (int i = 0; i < 4; ++i) {
+            int64_t out_fd = -99;
+            connect_loopback_test_arg_t arg = {.port = dead_port, .out_fd = &out_fd};
+            keel_sl_block_on_init(connect_loopback_test_init, &arg, NULL);
+            require(out_fd == -1, "connect to closed port must fail with -1, got %" PRId64, out_fd);
+        }
+        require(keel_tcp_local_port(listener) == port, "sentinel listener FD corrupted after connect failure");
+        if (baseline_fds >= 0) {
+            int after = count_open_fds();
+            require(after == baseline_fds, "FD mismatch after connect failure: baseline=%d after=%d",
+                    baseline_fds, after);
+        }
+    }
+
+    /* 4b. Cancel-notification path (pre-canceled and in-flight cancel) closes once without double-close. */
+    for (int i = 0; i < 4; ++i) {
+        keel_task_ctx_t* ctx = create_wait_ctx();
+        keel_task_ctx_t* prev = keel_sl_swap_ctx(ctx);
+        if ((i & 1) == 0) {
+            keel_cancel_trigger(&ctx->task_cancel);
+        }
+        int64_t out_fd = -99;
+        keel_coro_frame_hdr_t* frame = keel_sl_tcp_connect_loopback_init(ctx, port, &out_fd);
+        if (frame) {
+            keel_cancel_trigger(&ctx->task_cancel);
+            require(wait_sync_notified(ctx, kTimeoutNs),
+                    "reactor did not notify canceled loopback connect");
+            require(keel_sl_trampoline_run(ctx) == KEEL_POLL_READY,
+                    "resuming canceled loopback connect must complete");
+        }
+        if (out_fd >= 0) {
+            keel_tcp_close(out_fd);
+        } else {
+            require(out_fd == -1, "canceled loopback connect expected -1, got %" PRId64, out_fd);
+        }
+        keel_sl_swap_ctx(prev);
+        free_wait_ctx(ctx);
+    }
+    drain_listener_peers(listener, true);
+    require(keel_tcp_local_port(listener) == port, "sentinel listener FD corrupted after cancel notification");
+    if (baseline_fds >= 0) {
+        int after = count_open_fds();
+        require(after == baseline_fds, "FD mismatch after cancel notification: baseline=%d after=%d",
+                baseline_fds, after);
+    }
+
+    /* 5. out == NULL reclaims undelivered FD on both immediate and async completion. */
+    int pending_null_out_hits = 0;
+    for (int i = 0; i < 8; ++i) {
+        keel_task_ctx_t* ctx = create_wait_ctx();
+        keel_task_ctx_t* prev = keel_sl_swap_ctx(ctx);
+        keel_coro_frame_hdr_t* frame = keel_sl_tcp_connect_loopback_init(ctx, port, NULL);
+        if (frame) {
+            pending_null_out_hits++;
+            require(wait_sync_notified(ctx, kTimeoutNs),
+                    "reactor did not notify out==NULL loopback connect");
+            require(keel_sl_trampoline_run(ctx) == KEEL_POLL_READY,
+                    "out==NULL loopback connect resume must complete");
+        }
+        int64_t peer = try_accept_bounded(listener, kTimeoutNs);
+        require(peer >= 0, "expected accepted peer for out==NULL loopback connect");
+        require_peer_observes_close(peer, kTimeoutNs, "out==NULL undelivered fd");
+        keel_tcp_close(peer);
+        keel_sl_swap_ctx(prev);
+        free_wait_ctx(ctx);
+    }
+    require(pending_null_out_hits > 0, "must enter pending branch for out==NULL test");
+    if (baseline_fds >= 0) {
+        int after = count_open_fds();
+        require(after == baseline_fds, "FD leak after out==NULL connect: baseline=%d after=%d",
+                baseline_fds, after);
+    }
+
+    /* 6. Borrowed sockets (e.g. SL_IO_TCP_ACCEPT) must NOT be closed on cancel. */
+    {
+        keel_task_ctx_t* ctx = create_wait_ctx();
+        keel_task_ctx_t* prev = keel_sl_swap_ctx(ctx);
+        int64_t acc_fd = -99;
+        keel_coro_frame_hdr_t* frame = keel_sl_tcp_accept_init(ctx, listener, &acc_fd);
+        require(frame != NULL, "idle listener accept must return pending frame");
+        require(keel_sl_trampoline_run(ctx) == KEEL_POLL_PENDING, "idle listener accept must park");
+        require(keel_sl_trampoline_cancel(ctx) == KEEL_POLL_READY, "accept cancel must complete");
+        keel_sl_swap_ctx(prev);
+        free_wait_ctx(ctx);
+
+        /* Verify listener is still open and accepts a new connection. */
+        int64_t conn_fd = -1;
+        connect_loopback_test_arg_t arg = {.port = port, .out_fd = &conn_fd};
+        keel_sl_block_on_init(connect_loopback_test_init, &arg, NULL);
+        require(conn_fd >= 0, "listener must remain usable after canceled accept");
+        int64_t peer = keel_tcp_accept(listener);
+        require(peer >= 0, "listener accept must still succeed after canceled accept");
+        keel_tcp_close(peer);
+        keel_tcp_close(conn_fd);
+    }
+    if (baseline_fds >= 0) {
+        int after = count_open_fds();
+        require(after == baseline_fds, "FD mismatch after borrowed-socket cancel: baseline=%d after=%d",
+                baseline_fds, after);
+    }
+
+    keel_tcp_close(listener);
 }
 
 int main(void) {
@@ -1573,6 +1876,7 @@ int main(void) {
     test_offload_and_vscope_stackless();
     test_offload_async_notify_and_cancel_lifecycle();
     test_tcp_connect_addr_detached_and_cancel_ownership();
+    test_tcp_connect_loopback_ownership_and_cancel();
     test_waitop_and_select_destroy_under_foreign_tls();
     test_singleflight_promoted_leader_cancel_and_reuse();
     test_trampoline_run_cancelling_destroy_no_uaf();
