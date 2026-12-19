@@ -33,6 +33,7 @@ import stage1.pir.cbpir_format.{
     CbpirType,
 }
 import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainSet}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64}
 
@@ -70,6 +71,11 @@ impl CbpirVerifyReport {
     pub fn destroy(self) -> void {
         self.errors.drop()
     }
+}
+
+pub struct CbpirVerifyValueIndexStats {
+    pub index_builds: i64,
+    pub extra_inst_decodes: i64,
 }
 
 fn ver_u32(v: i64) -> u32 {
@@ -152,22 +158,67 @@ fn ver_is_suspend_op(op: u16) -> bool {
         op == CBPIR_OP_SUSPEND_CHUNK || op == CBPIR_OP_SELECT_WAIT
 }
 
-fn ver_pod_has_value_id(blob: DomainBytes, p_insts_start: i64, p_insts_len: i64, ins_count: i64, val_id: u32) -> bool {
-    if val_id == CBPIR_NONE { return false }
-    if ver_i64(val_id) < p_insts_len { return true }
-    let mut k: i64 = 0
-    while k < p_insts_len {
-        let idx = p_insts_start + k
-        if idx < 0 || idx >= ins_count { return false }
-        let ins = cbpir_read_inst(blob, ver_u32(idx)) catch { return false }
-        if ins.result_id == val_id { return true }
-        k += 1
+struct VerPodValueIndex {
+    p_insts_start: i64,
+    p_insts_len: i64,
+    ins_count: i64,
+    built: bool,
+    sparse_ids: Option[DomainSet[u32]],
+    index_builds: i64,
+    extra_inst_decodes: i64,
+}
+
+impl VerPodValueIndex {
+    fn new(p_insts_start: i64, p_insts_len: i64, ins_count: i64) -> VerPodValueIndex {
+        return VerPodValueIndex {
+            p_insts_start: p_insts_start,
+            p_insts_len: p_insts_len,
+            ins_count: ins_count,
+            built: false,
+            sparse_ids: None,
+            index_builds: 0,
+            extra_inst_decodes: 0,
+        }
     }
-    return false
+
+    fn destroy(self) -> void {
+        if let Some(set) = self.sparse_ids {
+            set.drop()
+        }
+    }
+
+    fn ensure_built(mut self, blob: DomainBytes) -> void {
+        if self.built { return }
+        self.built = true
+        self.index_builds += 1
+        let set = DomainSet[u32].create()
+        let mut k: i64 = 0
+        while k < self.p_insts_len {
+            let idx = self.p_insts_start + k
+            if idx < 0 || idx >= self.ins_count { break }
+            self.extra_inst_decodes += 1
+            let ins = cbpir_read_inst(blob, ver_u32(idx)) catch { break }
+            if ins.result_id != CBPIR_NONE && ver_i64(ins.result_id) >= self.p_insts_len {
+                let _ = set.insert(ins.result_id)
+            }
+            k += 1
+        }
+        self.sparse_ids = Some(set)
+    }
+
+    fn has_value_id(mut self, blob: DomainBytes, val_id: u32) -> bool {
+        if val_id == CBPIR_NONE { return false }
+        if ver_i64(val_id) < self.p_insts_len { return true }
+        self.ensure_built(blob)
+        if let Some(set) = self.sparse_ids {
+            return set.contains(val_id)
+        }
+        return false
+    }
 }
 
 fn ver_verify_expr_stmt(blob: DomainBytes, mut rep: CbpirVerifyReport, op0: u32, op1: u32,
-                        ext_count: i64, p_insts_start: i64, p_insts_len: i64, ins_count: i64) -> CbpirVerifyReport {
+                        ext_count: i64, mut pod_val_idx: VerPodValueIndex) -> CbpirVerifyReport {
     let es = ver_i64(op0)
     let el = ver_i64(op1)
     if el == 0 {
@@ -196,7 +247,7 @@ fn ver_verify_expr_stmt(blob: DomainBytes, mut rep: CbpirVerifyReport, op0: u32,
             }
             if tag == CBPIR_XTAG_VALUE {
                 saw_value = true
-                if !ver_pod_has_value_id(blob, p_insts_start, p_insts_len, ins_count, payload) {
+                if !pod_val_idx.has_value_id(blob, payload) {
                     rep = ver_add_err(rep, "cbpir_verify: EXPR_STMT VALUE operand out of pod inst range")
                 }
             }
@@ -209,26 +260,27 @@ fn ver_verify_expr_stmt(blob: DomainBytes, mut rep: CbpirVerifyReport, op0: u32,
     return rep
 }
 
-pub fn cbpir_verify_detailed(blob: DomainBytes) -> CbpirVerifyReport {
+pub fn cbpir_verify_detailed_with_value_index_stats(blob: DomainBytes) -> (CbpirVerifyReport, CbpirVerifyValueIndexStats) {
     let mut rep = CbpirVerifyReport.empty()
+    let mut val_idx_stats = CbpirVerifyValueIndexStats { index_builds: 0, extra_inst_decodes: 0 }
     let hdr = cbpir_validate_blob(blob) catch err {
-        return ver_add_err(rep, err)
+        return (ver_add_err(rep, err), val_idx_stats)
     }
 
     // Read all 14 section directories once.
-    let sym_dir = cbpir_read_section_dir(blob, 1) catch err { return ver_add_err(rep, err) }
-    let ty_dir = cbpir_read_section_dir(blob, 2) catch err { return ver_add_err(rep, err) }
-    let fld_dir = cbpir_read_section_dir(blob, 3) catch err { return ver_add_err(rep, err) }
-    let var_dir = cbpir_read_section_dir(blob, 4) catch err { return ver_add_err(rep, err) }
-    let glb_dir = cbpir_read_section_dir(blob, 5) catch err { return ver_add_err(rep, err) }
-    let fn_dir = cbpir_read_section_dir(blob, 6) catch err { return ver_add_err(rep, err) }
-    let pod_dir = cbpir_read_section_dir(blob, 7) catch err { return ver_add_err(rep, err) }
-    let blk_dir = cbpir_read_section_dir(blob, 8) catch err { return ver_add_err(rep, err) }
-    let ins_dir = cbpir_read_section_dir(blob, 9) catch err { return ver_add_err(rep, err) }
-    let ext_dir = cbpir_read_section_dir(blob, 10) catch err { return ver_add_err(rep, err) }
-    let cst_dir = cbpir_read_section_dir(blob, 11) catch err { return ver_add_err(rep, err) }
-    let spn_dir = cbpir_read_section_dir(blob, 12) catch err { return ver_add_err(rep, err) }
-    let fil_dir = cbpir_read_section_dir(blob, 13) catch err { return ver_add_err(rep, err) }
+    let sym_dir = cbpir_read_section_dir(blob, 1) catch err { return (ver_add_err(rep, err), val_idx_stats) }
+    let ty_dir = cbpir_read_section_dir(blob, 2) catch err { return (ver_add_err(rep, err), val_idx_stats) }
+    let fld_dir = cbpir_read_section_dir(blob, 3) catch err { return (ver_add_err(rep, err), val_idx_stats) }
+    let var_dir = cbpir_read_section_dir(blob, 4) catch err { return (ver_add_err(rep, err), val_idx_stats) }
+    let glb_dir = cbpir_read_section_dir(blob, 5) catch err { return (ver_add_err(rep, err), val_idx_stats) }
+    let fn_dir = cbpir_read_section_dir(blob, 6) catch err { return (ver_add_err(rep, err), val_idx_stats) }
+    let pod_dir = cbpir_read_section_dir(blob, 7) catch err { return (ver_add_err(rep, err), val_idx_stats) }
+    let blk_dir = cbpir_read_section_dir(blob, 8) catch err { return (ver_add_err(rep, err), val_idx_stats) }
+    let ins_dir = cbpir_read_section_dir(blob, 9) catch err { return (ver_add_err(rep, err), val_idx_stats) }
+    let ext_dir = cbpir_read_section_dir(blob, 10) catch err { return (ver_add_err(rep, err), val_idx_stats) }
+    let cst_dir = cbpir_read_section_dir(blob, 11) catch err { return (ver_add_err(rep, err), val_idx_stats) }
+    let spn_dir = cbpir_read_section_dir(blob, 12) catch err { return (ver_add_err(rep, err), val_idx_stats) }
+    let fil_dir = cbpir_read_section_dir(blob, 13) catch err { return (ver_add_err(rep, err), val_idx_stats) }
 
     let sym_count = ver_u64_to_i64(sym_dir.count)
     let ty_count = ver_u64_to_i64(ty_dir.count)
@@ -573,6 +625,8 @@ pub fn cbpir_verify_detailed(blob: DomainBytes) -> CbpirVerifyReport {
         }
 
         // Validate every instruction in this pod.
+        let mut pod_val_idx = VerPodValueIndex.new(p_insts_start, p_insts_len, ins_count)
+        defer pod_val_idx.destroy()
         let mut ii: i64 = 0
         while ii < p_insts_len {
             let ins = cbpir_read_inst(blob, ver_u32(p_insts_start + ii)) catch err {
@@ -596,7 +650,7 @@ pub fn cbpir_verify_detailed(blob: DomainBytes) -> CbpirVerifyReport {
                     rep = ver_add_err(rep, "cbpir_verify: CONST op0 out of ConstTab bounds")
                 }
             } else if ins.opcode == CBPIR_OP_EXPR_STMT {
-                rep = ver_verify_expr_stmt(blob, rep, ins.op0, ins.op1, ext_count, p_insts_start, p_insts_len, ins_count)
+                rep = ver_verify_expr_stmt(blob, rep, ins.op0, ins.op1, ext_count, mut pod_val_idx)
             } else if ins.opcode == CBPIR_OP_DEFER {
                 if !owner_has_defer {
                     rep = ver_add_err(rep, "cbpir_verify: DEFER instruction in function without CBPIR_FN_HAS_DEFER")
@@ -720,10 +774,17 @@ pub fn cbpir_verify_detailed(blob: DomainBytes) -> CbpirVerifyReport {
             }
             ii += 1
         }
+        val_idx_stats.index_builds += pod_val_idx.index_builds
+        val_idx_stats.extra_inst_decodes += pod_val_idx.extra_inst_decodes
         pi += 1
     }
 
-    return rep
+    return (rep, val_idx_stats)
+}
+
+pub fn cbpir_verify_detailed(blob: DomainBytes) -> CbpirVerifyReport {
+    let pair = cbpir_verify_detailed_with_value_index_stats(blob)
+    return pair.0
 }
 
 pub fn cbpir_verify(blob: DomainBytes) -> Result[CbpirVerifyReport, String] {
