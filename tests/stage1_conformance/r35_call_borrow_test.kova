@@ -128,3 +128,160 @@ fn test_once_unconsumed_e0942_and_shared_fn_not_moved() {
     defer hir_shared.destroy()
     assert_no_hir_errors(hir_shared, "r35_shared_to_once")
 }
+
+// ── 2. Exclusive `mut` Call-Loan Overlap & Projection Checks (F8-A) ──────────
+
+@test("4. duplicate mut x and overlapping mut field projections are rejected; disjoint fields and Copy reads pass")
+fn test_mut_arg_overlap_and_disjoint_fields() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: swap(mut x, mut x) -> rejected (E0944)
+    let src_dup = "package demo.r35_mut_dup\n" +
+        "fn swap(mut a: i64, mut b: i64) -> void {\n" +
+        "    let t = a\n" +
+        "    a = b\n" +
+        "    b = t\n" +
+        "}\n" +
+        "fn bad_swap() -> i64 {\n" +
+        "    let mut x: i64 = 1\n" +
+        "    swap(mut x, mut x)\n" +
+        "    return x\n" +
+        "}\n"
+    let hir_dup = lower_source_to_hir(src_dup, "r35_mut_dup.kova", 10, empty_exp, HirTargetLayout.host_default())
+    defer hir_dup.destroy()
+    assert_msg(hir_dup.diags.has_code("E0944"), "expected E0944 for swap(mut x, mut x)")
+
+    // Case B: same field repeated mut s.a, mut s.a -> rejected (E0944)
+    let src_same_f = "package demo.r35_mut_same_field\n" +
+        "struct Pair { a: i64, b: i64 }\n" +
+        "fn swap(mut x: i64, mut y: i64) -> void {\n" +
+        "    let t = x\n" +
+        "    x = y\n" +
+        "    y = t\n" +
+        "}\n" +
+        "fn bad_same_field() -> i64 {\n" +
+        "    let mut s = Pair { a: 1, b: 2 }\n" +
+        "    swap(mut s.a, mut s.a)\n" +
+        "    return s.a\n" +
+        "}\n"
+    let hir_sf = lower_source_to_hir(src_same_f, "r35_mut_same_field.kova", 11, empty_exp, HirTargetLayout.host_default())
+    defer hir_sf.destroy()
+    assert_msg(hir_sf.diags.has_code("E0944"), "expected E0944 for swap(mut s.a, mut s.a)")
+
+    // Case C: whole struct + field mut s, mut s.a -> rejected (E0944)
+    let src_whole_f = "package demo.r35_mut_whole_field\n" +
+        "struct Pair { a: i64, b: i64 }\n" +
+        "fn touch(mut p: Pair, mut x: i64) -> void {\n" +
+        "    p.b = x\n" +
+        "}\n" +
+        "fn bad_whole_and_field() -> i64 {\n" +
+        "    let mut s = Pair { a: 1, b: 2 }\n" +
+        "    touch(mut s, mut s.a)\n" +
+        "    return s.b\n" +
+        "}\n"
+    let hir_wf = lower_source_to_hir(src_whole_f, "r35_mut_whole_field.kova", 12, empty_exp, HirTargetLayout.host_default())
+    defer hir_wf.destroy()
+    assert_msg(hir_wf.diags.has_code("E0944"), "expected E0944 for touch(mut s, mut s.a)")
+
+    // Case D: disjoint fields mut s.a, mut s.b + Copy read f(mut x, x) -> pass
+    let src_disjoint = "package demo.r35_mut_disjoint\n" +
+        "struct Pair { a: i64, b: i64 }\n" +
+        "fn swap(mut x: i64, mut y: i64) -> void {\n" +
+        "    let t = x\n" +
+        "    x = y\n" +
+        "    y = t\n" +
+        "}\n" +
+        "fn add_into(mut x: i64, delta: i64) -> void {\n" +
+        "    x += delta\n" +
+        "}\n" +
+        "fn ok_disjoint() -> i64 {\n" +
+        "    let mut s = Pair { a: 1, b: 2 }\n" +
+        "    swap(mut s.a, mut s.b)\n" +
+        "    add_into(mut s.a, s.a)\n" +
+        "    let mut v: i64 = 5\n" +
+        "    add_into(mut v, v)\n" +
+        "    return s.a + s.b + v\n" +
+        "}\n"
+    let hir_ok = lower_source_to_hir(src_disjoint, "r35_mut_disjoint.kova", 13, empty_exp, HirTargetLayout.host_default())
+    defer hir_ok.destroy()
+    assert_no_hir_errors(hir_ok, "r35_mut_disjoint")
+}
+
+@test("5. overlapping index projections, projection vs closure capture, and indirect call overlap are rejected")
+fn test_index_projection_closure_and_indirect_overlap() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: known-overlapping constant and same-local index projections -> rejected (E0944)
+    let src_idx_bad = "package demo.r35_idx_bad\n" +
+        "fn swap(mut a: i64, mut b: i64) -> void {\n" +
+        "    let t = a\n" +
+        "    a = b\n" +
+        "    b = t\n" +
+        "}\n" +
+        "fn bad_const_idx() -> i64 {\n" +
+        "    let mut arr: [4]i64 = [1, 2, 3, 4]\n" +
+        "    swap(mut arr[0], mut arr[0])\n" +
+        "    return arr[0]\n" +
+        "}\n"
+    let hir_idx1 = lower_source_to_hir(src_idx_bad, "r35_idx_bad.kova", 14, empty_exp, HirTargetLayout.host_default())
+    defer hir_idx1.destroy()
+    assert_msg(hir_idx1.diags.has_code("E0944"), "expected E0944 for swap(mut arr[0], mut arr[0])")
+
+    let src_idx_loc = "package demo.r35_idx_loc\n" +
+        "fn swap(mut a: i64, mut b: i64) -> void {\n" +
+        "    let t = a\n" +
+        "    a = b\n" +
+        "    b = t\n" +
+        "}\n" +
+        "fn bad_local_idx(i: i64) -> i64 {\n" +
+        "    let mut arr: [4]i64 = [1, 2, 3, 4]\n" +
+        "    swap(mut arr[i], mut arr[i])\n" +
+        "    return arr[0]\n" +
+        "}\n"
+    let hir_idx2 = lower_source_to_hir(src_idx_loc, "r35_idx_loc.kova", 15, empty_exp, HirTargetLayout.host_default())
+    defer hir_idx2.destroy()
+    assert_msg(hir_idx2.diags.has_code("E0944"), "expected E0944 for swap(mut arr[i], mut arr[i])")
+
+    // Case B: distinct constant indices mut arr[0], mut arr[1] -> pass
+    let src_idx_ok = "package demo.r35_idx_ok\n" +
+        "fn swap(mut a: i64, mut b: i64) -> void {\n" +
+        "    let t = a\n" +
+        "    a = b\n" +
+        "    b = t\n" +
+        "}\n" +
+        "fn ok_const_idx() -> i64 {\n" +
+        "    let mut arr: [4]i64 = [1, 2, 3, 4]\n" +
+        "    swap(mut arr[0], mut arr[1])\n" +
+        "    return arr[0] + arr[1]\n" +
+        "}\n"
+    let hir_idx_ok = lower_source_to_hir(src_idx_ok, "r35_idx_ok.kova", 16, empty_exp, HirTargetLayout.host_default())
+    defer hir_idx_ok.destroy()
+    assert_no_hir_errors(hir_idx_ok, "r35_idx_ok")
+
+    // Case C: mut projection overlapping with capturing closure -> rejected (E0944)
+    let src_proj_cb = "package demo.r35_proj_cb\n" +
+        "struct Pair { a: i64, b: i64 }\n" +
+        "fn apply(mut x: i64, cb: fn() -> i64) -> i64 {\n" +
+        "    x += cb()\n" +
+        "    return x\n" +
+        "}\n" +
+        "fn bad_proj_cb() -> i64 {\n" +
+        "    let mut s = Pair { a: 1, b: 2 }\n" +
+        "    return apply(mut s.a, || -> i64 { return s.a })\n" +
+        "}\n"
+    let hir_pcb = lower_source_to_hir(src_proj_cb, "r35_proj_cb.kova", 17, empty_exp, HirTargetLayout.host_default())
+    defer hir_pcb.destroy()
+    assert_msg(hir_pcb.diags.has_code("E0944"), "expected E0944 when mut projection overlaps capturing closure")
+
+    // Case D: indirect call overlapping mut args -> rejected (E0944)
+    let src_ind_mut = "package demo.r35_ind_mut\n" +
+        "fn bad_indirect_overlap(cb: fn(mut i64, mut i64) -> i64) -> i64 {\n" +
+        "    let mut x: i64 = 1\n" +
+        "    return cb(mut x, mut x)\n" +
+        "}\n"
+    let hir_ind = lower_source_to_hir(src_ind_mut, "r35_ind_mut.kova", 18, empty_exp, HirTargetLayout.host_default())
+    defer hir_ind.destroy()
+    assert_msg(hir_ind.diags.has_code("E0944"), "expected E0944 for indirect call with overlapping mut args")
+}
