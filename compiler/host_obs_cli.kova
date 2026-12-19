@@ -10,6 +10,7 @@ import build_dag
 import kova_obs_cards
 import kova_obs_core
 import driver_daemon
+import daemon_protocol
 import host_platform
 import host_frontend_cache
 import stage1.storage.bytes.{DomainBytes}
@@ -29,34 +30,13 @@ extern "C" fn keel_tcp_connect_addr(host: String, port: i64) -> i64
 extern "C" fn keel_rt_host_audit_write(path: String, record: String, length: i64) -> i32
 extern "C" fn keel_rt_host_unlink(path: String) -> i32
 
-// Keep the wire owner exclusively borrowed for this synchronous transfer.
-// The caller sets the initialized length before reading a reply.
-fn hoc_wire_receive(fd: i32, mut wire: Bytes, start: i64, end: i64, deadline: u64) -> bool {
-    if start < 0 || start > end || end > wire.len() { return false }
-    if start == end { return true }
-    let data = unsafe { ptr.from_addr[*mut u8](builtin.addr(wire.as_mut_ptr()) + builtin.lossy_to[usize](start)) }
-    return unsafe { keel_rt_host_unix_transfer(fd, data, end - start, 0, deadline) } == 0
-}
-
 fn hoc_unix_exchange(path: String, request: []u8) -> Option[Bytes] {
     if !obs_mtls_c_text(path) { return None }
-    let deadline = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 2000000000
+    let deadline = daemon_deadline_ms(2000)
     let fd = unsafe { keel_rt_host_unix_connect(path, deadline) }
     if fd < 0 { return None }
-    defer { let _closed = unsafe { keel_rt_host_close(fd) } }
-    // The shared transfer ABI takes a mutable pointer. In write mode the
-    // host reads the borrowed request synchronously and never retains it.
-    let sent = unsafe {
-        let data = ptr.from_addr[*mut u8](builtin.addr(request.as_ptr()))
-        keel_rt_host_unix_transfer(fd, data, request.len(), 1, deadline)
-    }
-    if sent != 0 { return None }
-    let mut reply = Bytes.try_with_capacity(32 + OBS_MAX_PAYLOAD) catch { return None }; reply.set_len(32)
-    if !hoc_wire_receive(fd, mut reply, 0, 32, deadline) { reply.drop(); return None }
-    let size = builtin.lossy_to[i64](obs_read_le(reply.as_slice(), 8, 4)); if size > OBS_MAX_PAYLOAD { reply.drop(); return None }; reply.set_len(32 + size)
-    if !hoc_wire_receive(fd, mut reply, 32, 32 + size, deadline) { reply.drop(); return None }
-    let Some(move frame) = obs_decode_frame(mut reply) else { reply.drop(); return None }; frame.payload.drop()
-    return Some(move reply)
+    defer host_uds_close(fd)
+    return kova_obs_transfer(fd, request, deadline)
 }
 
 struct HocConnectJob { host: String, port: i64, fd: i64, }
@@ -87,6 +67,7 @@ fn hoc_usage() {
     println("  memory [--arena <id>] [--capture <id>]")
     println("  Cards accept --max-tokens <n> and --capture file:<local 32-byte slot capture>")
     println("  overview | probe open | drill-down | causal-slice | probe close")
+    println("  Local discovery uses kova daemon and KOVA_OBS_RUNTIME_DIR/kova_obs_<pid>.sock")
     println("  Unix socket or https://host[:port][/instance] with --cert <pem> --key <pem> --ca <pem>")
     println("  --token <hex> --build-id <hex> (or KOVA_OBS_TARGET, KOVA_OBS_TOKEN, KOVA_OBS_BUILD_ID)")
     println("  probe open --plan <json> --idempotency-key <key> [--ttl 15s] [--audit <file>]")
@@ -345,29 +326,6 @@ fn kova_obs_env(name: String, legacy: String) -> String {
     return if value != "" { value } else { unsafe { keel_env_get(legacy) } }
 }
 
-fn kova_obs_local(exe: String) -> Result[String, String] {
-    let configured = unsafe { keel_env_get("KOVA_DAEMON_SOCK") }
-    if configured != "" && hoc_split(configured, 58) >= 0 { return Err("KOVA_DAEMON_SOCK requires a local socket path") }
-    let path = daemon_resolve_socket("", daemon_compiler_digest(daemon_compiler_executable(exe)))
-    if configured == "" {
-        let entries = DomainVec[HfcDirEntry].new()
-        defer entries.drop()
-        let directory = host_path_dirname(path)
-        let mut found = ""
-        if str_starts_with(host_path_basename(path), "kova-") && !str_starts_with(path, "/tmp/kova-d-") {
-            hfc_directory(directory, entries) catch { return Err("no local observability runtime found, specify --target") }
-            for entry in entries {
-                if !str_starts_with(entry.name, "kova-") || !ends_with(entry.name, ".sock") { continue }
-                if found != "" { return Err("multiple local daemon sockets found, specify --target") }
-                found = host_path_join(directory, entry.name)
-            }
-            if found != "" { return Ok(found) }
-        }
-    }
-    if host_file_stamp(path) == 0 { return Err("no local observability runtime found, specify --target") }
-    return Ok(path)
-}
-
 fn kova_obs_output(out: String) -> Result[i64, String] {
     if out == "" { return Err("capture or --max-tokens cannot fit the mandatory card envelope") }
     println(out)
@@ -474,14 +432,23 @@ fn kova_obs_print_slots(o: KovaObsOptions, e: KovaObsEnvelope, site: u32, slots:
 
 // Existing overview replies have no operation exemplars or manager records.
 // Never reinterpret legacy event args as durations, bytes, or occupancy.
-fn kova_obs_live(mut client: ObsClient, o: KovaObsOptions) -> Result[i64, String] {
+fn kova_obs_live(mut client: ObsClient, o: KovaObsOptions, routed: bool) -> Result[i64, String] {
     let Some(move owner) = obs_client_args(mut client, 0) else { return Err("cannot prepare overview") }
     let mut args = move owner
     defer args.drop()
+    if routed && !kova_obs_card_args(mut args, o) { return Err("invalid OBS card options or budget") }
     let Some(move frame) = obs_client_call(mut client, 2, mut args) else { return Err("cannot read runtime overview") }
     let mut reply = move frame
     defer reply.payload.drop()
     if reply.status != OBS_OK && reply.status != OBS_PARTIAL { return Err("runtime denied overview") }
+    if routed {
+        if reply.payload.len() > 2048 { return Err("oversized OBS card") }
+        let out = reply.payload.to_str() catch { return Err("invalid OBS card") }
+        let paths = Vec[String].new()
+        defer paths.drop()
+        if o.format != "text" && obs_json_redact(out, false, paths.as_slice()).is_none() { return Err("invalid OBS card JSON") }
+        return kova_obs_output(out)
+    }
     return kova_obs_output(kova_obs_live_card(mut reply, client.build_id, o)?)
 }
 
@@ -531,7 +498,12 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
         return kova_obs_file(options)
     }
     let configured = get("--target", kova_obs_env("KOVA_OBS_TARGET", "KEEL_OBS_TARGET"))
-    let target = if configured == "" { kova_obs_local(argv.index_get(0))? } else { configured }
+    if get("--target", "") == "" && str_starts_with(configured, "https://") {
+        return Err("remote observability requires explicit --target")
+    }
+    let discover = configured == ""
+    let socket = if discover { kova_obs_daemon_socket(argv.index_get(0))? } else { "" }
+    let target = if discover { kova_obs_local(socket)? } else { configured }
     if target == "" || hoc_split(target, 0) >= 0 { return Err("observability requires a Unix socket or HTTPS target") }
     let tls = str_starts_with(target, "https://"); let mut host = ""; let mut port: i64 = 443; let mut instance = ""
     let mut unix_path = ""; let mut audit_default = ""
@@ -565,6 +537,7 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
         unix_path = path; audit_default = path + ".audit"
     }
     let exchange: fn([]u8) -> Option[Bytes] = move |wire: []u8| -> Option[Bytes] {
+        if discover { return kova_obs_passthrough(socket, target, wire) }
         if !tls { return hoc_unix_exchange(unix_path, wire) }
         let address = unsafe { builtin.lossy_to[i64](builtin.addr(wire.as_ptr())) }
         let Some(request) = decode_obs_stub_header(address, wire.len()) else { return None }
@@ -637,7 +610,7 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     }
     let Some(move client_owner) = obs_client(mut auth, exchange, || -> u64 { return builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) }, audit) else { return Err("cannot initialize observability client") }
     let mut client = move client_owner; defer obs_client_destroy(move client)
-    if card { return kova_obs_live(mut client, options) }
+    if card { return kova_obs_live(mut client, options, discover || tls) }
     let checkpoint = audit_path + ".obs-" + str_slice(build_blake3_hex(target + "\n" + obs_hex(auth.as_slice(), 64)), 0, 32)
     if command == "overview" { return Ok(hoc_print(format, obs_client_overview(mut client, budget))) }
     if command == "open" {

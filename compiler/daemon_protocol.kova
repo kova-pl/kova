@@ -3,6 +3,8 @@
 package kova_stage1
 
 import host_uds
+import obs_client
+import std.bytes.{Bytes}
 import runtime_abi
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
@@ -652,4 +654,50 @@ pub fn daemon_decode_query_check_response(payload: String) -> Result[DaemonQuery
     cursor.expect_eof() catch { return Err("trailing bytes in query_check response") }
     ok = true
     return Ok(resp)
+}
+
+// Keep the wire owner exclusively borrowed for this synchronous transfer.
+// The caller sets the initialized length before reading a reply.
+fn kova_obs_wire_receive(fd: i32, mut wire: Bytes, start: i64, end: i64, deadline: u64) -> bool {
+    if start < 0 || start > end || end > wire.len() { return false }
+    if start == end { return true }
+    let data = unsafe { ptr.from_addr[*mut u8](builtin.addr(wire.as_mut_ptr()) + builtin.lossy_to[usize](start)) }
+    return unsafe { keel_rt_host_unix_transfer(fd, data, end - start, 0, deadline) } == 0
+}
+
+// After daemon authentication and service selection, carry exactly one
+// native KOBS request and response. No JSON conversion of OBS payloads.
+fn kova_obs_send(fd: i32, request: []u8, deadline: u64) -> bool {
+    // The shared transfer ABI takes a mutable pointer. In write mode the
+    // host reads the borrowed request synchronously and never retains it.
+    let sent = unsafe {
+        let data = ptr.from_addr[*mut u8](builtin.addr(request.as_ptr()))
+        keel_rt_host_unix_transfer(fd, data, request.len(), 1, deadline)
+    }
+    return sent == 0
+}
+
+fn kova_obs_transfer(fd: i32, request: []u8, deadline: u64) -> Option[Bytes] {
+    if !kova_obs_send(fd, request, deadline) { return None }
+    return kova_obs_receive(fd, deadline)
+}
+
+fn kova_obs_receive(fd: i32, deadline: u64) -> Option[Bytes] {
+    let mut reply = Bytes.try_with_capacity(32 + OBS_MAX_PAYLOAD) catch { return None }; reply.set_len(32)
+    if !kova_obs_wire_receive(fd, mut reply, 0, 32, deadline) { reply.drop(); return None }
+    let size = builtin.lossy_to[i64](obs_read_le(reply.as_slice(), 8, 4)); if size > OBS_MAX_PAYLOAD { reply.drop(); return None }; reply.set_len(32 + size)
+    if !kova_obs_wire_receive(fd, mut reply, 32, 32 + size, deadline) { reply.drop(); return None }
+    let Some(move frame) = obs_decode_frame(mut reply) else { reply.drop(); return None }; frame.payload.drop()
+    return Some(move reply)
+}
+
+fn kova_obs_service(target: String) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("op", "kova_obs_service")
+    json.field_str("target", target)
+    json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
+    json.end_object()
+    return json.finish()
 }

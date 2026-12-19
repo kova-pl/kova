@@ -3,6 +3,11 @@ package kova_stage1
 
 import build_cas
 import daemon_protocol
+import kova_obs_core
+import obs_client
+import obs_protocol.{ObsStubFrameHeader}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
 import daemon_worker
 import daemon_session
 import daemon_scheduler
@@ -197,6 +202,11 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
     defer daemon_request_destroy(req)
     if req.protocol_version != DAEMON_PROTOCOL_VERSION {
         let _ = daemon_send_frame(client_fd, daemon_encode_error_response("unsupported protocol_version"), daemon_deadline_ms(5000))
+        return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
+    }
+    if req.op == "kova_obs_service" {
+        let _served = kova_obs_serve(client_fd, sock_path, req.target)
+        last_activity_ms = daemon_now_ms()
         return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
     }
     if req.op == "ping" {
@@ -797,4 +807,105 @@ pub fn driver_daemon_try_query_check(argv: DomainVec[String], compiler: String,
         }
     }
     return Some(daemon_query_check_standalone(compiler_exe, cwd, entry_path, json_mode, out, err))
+}
+
+// A dev/run process registers by binding kova_obs_<pid>.sock in this
+// directory. The socket lifetime is the registration lifetime.
+fn kova_obs_directory(socket: String) -> String {
+    return daemon_env_get("KOVA_OBS_RUNTIME_DIR") ?? { host_path_dirname(socket) }
+}
+
+fn kova_obs_runtime_pid(name: String) -> i64 {
+    if !starts_with(name, "kova_obs_") || !ends_with(name, ".sock") || str_len(name) <= 14 { return 0 }
+    let Some(pid) = driver_unsigned(str_slice(name, 9, str_len(name)-5)) else { return 0 }
+    if pid == 0 || pid > 2147483647 || name != f"kova_obs_{pid}.sock" { return 0 }
+    return builtin.lossy_to[i64](pid)
+}
+
+fn kova_obs_runtime_exchange(path: String, frame: ObsFrame) -> Option[ObsFrame] {
+    let deadline = daemon_deadline_ms(if frame.opcode == 1 { 250 } else { 2000 })
+    let fd = unsafe { keel_rt_host_unix_connect(path, deadline) }
+    if fd < 0 { return None }
+    defer host_uds_close(fd)
+    if unsafe { kd_peer(fd) } == 0 { return None }
+    let header = ObsStubFrameHeader { opcode: frame.opcode, flags: frame.flags, request_id: frame.request_id, status: frame.status }
+    let Some(move wire) = obs_encode_payload(header, frame.payload.as_slice()) else { return None }
+    defer wire.drop()
+    let Some(move owner) = kova_obs_transfer(fd, wire.as_slice(), deadline) else { return None }
+    let mut raw = move owner
+    defer raw.drop()
+    return obs_decode_frame(mut raw)
+}
+
+fn kova_obs_registry(socket: String) -> Result[String, String] {
+    let dir = kova_obs_directory(socket)
+    let files = DomainVec[HfcDirEntry].new()
+    defer files.drop()
+    hfc_directory(dir, files) catch { return Err(KOVA_OBS_EMPTY) }
+    let mut entries = Vec[KovaObsRuntimeEntry].new()
+    defer entries.drop()
+    let until = daemon_now_ms() + 1500
+    for file in files {
+        let pid = kova_obs_runtime_pid(file.name)
+        if pid == 0 { continue }
+        let path = host_path_join(dir, file.name)
+        if path == socket || !kova_obs_local_path(path) { continue }
+        if daemon_now_ms() >= until { return Err("OBS discovery timed out, specify --target") }
+        let mut query = ObsFrame { opcode: 1, flags: 0, request_id: 1, status: OBS_OK, payload: Bytes.new() }
+        let Some(move manifest) = kova_obs_dispatch(path, mut query, 65536, kova_obs_runtime_exchange) else { continue }
+        defer manifest.payload.drop()
+        if manifest.status != OBS_OK || manifest.payload.len() != 256 { continue }
+        entries.push(KovaObsRuntimeEntry { pid: pid, socket_path: path, label: file.name,
+            build_id: obs_hex(manifest.payload.as_slice(), 32), workspace_root: "",
+            ring_dir: daemon_env_get("KOVA_OBS_RING_DIR") ?? { "" } })
+        if entries.len() > 8 { break }
+    }
+    return kova_obs_discover(mut entries)
+}
+
+fn kova_obs_serve(fd: i32, socket: String, target: String) -> bool {
+    if target == "" {
+        let result = kova_obs_registry(socket) catch error { error }
+        return daemon_send_frame(fd, result, daemon_deadline_ms(500))
+    }
+    if !kova_obs_local_path(target) || target == socket || kova_obs_runtime_pid(host_path_basename(target)) == 0 ||
+        host_path_dirname(target) != kova_obs_directory(socket) { return false }
+    let Some(move owner) = kova_obs_receive(fd, daemon_deadline_ms(500)) else { return false }
+    let mut raw = move owner
+    defer raw.drop()
+    let Some(move frame) = obs_decode_frame(mut raw) else { return false }
+    let mut request = move frame
+    defer request.payload.drop()
+    if request.flags != 0 { return false }
+    let Some(move received) = kova_obs_daemon_dispatch(target, mut request, kova_obs_runtime_exchange) else { return false }
+    let mut reply = move received
+    defer reply.payload.drop()
+    let Some(move wire) = obs_encode_frame(mut reply) else { return false }
+    defer wire.drop()
+    return kova_obs_send(fd, wire.as_slice(), daemon_deadline_ms(500))
+}
+
+fn kova_obs_daemon_socket(exe: String) -> Result[String, String] {
+    let compiler = daemon_compiler_executable(exe)
+    let path = daemon_resolve_socket("", daemon_compiler_digest(compiler))
+    if !kova_obs_local_path(path) { return Err("KOVA_DAEMON_SOCK requires a local socket path") }
+    if daemon_ping(path, 500).is_err() && daemon_spawn_detached(compiler, path, daemon_default_idle_secs()) < 0 {
+        return Err("cannot start local kova daemon")
+    }
+    return Ok(path)
+}
+
+fn kova_obs_local(socket: String) -> Result[String, String] {
+    let path = daemon_rpc(socket, kova_obs_service(""), 500, 3000)?
+    if !kova_obs_local_path(path) { return Err(path) }
+    return Ok(path)
+}
+
+fn kova_obs_passthrough(socket: String, path: String, wire: []u8) -> Option[Bytes] {
+    let fd = daemon_connect(socket, daemon_compiler_digest(daemon_compiler_executable("")), 500)
+    if fd < 0 { return None }
+    defer host_uds_close(fd)
+    let deadline = daemon_deadline_ms(3000)
+    if !daemon_send(fd, KD_REQUEST, kova_obs_service(path), deadline) { return None }
+    return kova_obs_transfer(fd, wire, deadline)
 }
