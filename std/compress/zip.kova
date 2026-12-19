@@ -13,6 +13,12 @@ const ZIP_LOCAL_SIG: u64 = 0x04034b50
 const ZIP_CENTRAL_SIG: u64 = 0x02014b50
 const ZIP_EOCD_SIG: u64 = 0x06054b50
 const ZIP_UTF8_FLAG: u64 = 0x0800
+const ZIP_DATA_DESCRIPTOR_FLAG: i64 = 0x0008
+// Security- and format-significant general purpose bit flags that must agree between
+// Local File Header and Central Directory:
+// bit 0 (encrypted), bit 3 (data descriptor), bit 6 (strong encryption),
+// bit 11 (UTF-8 encoding), bit 13 (masked local header).
+const ZIP_RECONCILE_FLAG_MASK: i64 = 0x2849
 
 pub enum ZipMethod {
     Stored,
@@ -321,6 +327,125 @@ fn zip_parse_zip64_extra(
     return Ok((uncomp_size, comp_size, local_offset))
 }
 
+// Parses ZIP64 Extra Field `0x0001` in a Local File Header when 32-bit size fields hold `0xffffffff`.
+fn zip_parse_local_zip64_sizes(
+    archive: []u8,
+    extra_start: i64,
+    extra_len: i64,
+    mut uncomp_size: i64,
+    mut comp_size: i64,
+) -> Result[(i64, i64), CompressErr] {
+    let end = extra_start + extra_len
+    let mut pos = extra_start
+    while pos + 4 <= end {
+        let header_id = u64_to_i64(buf_read_le(archive, pos, 2)?)
+        let data_size = u64_to_i64(buf_read_le(archive, pos + 2, 2)?)
+        pos += 4
+        if data_size > end - pos {
+            return Err(CompressErr.Malformed)
+        }
+        if header_id == 1 {
+            let need_uncomp = uncomp_size == 4294967295
+            let need_comp = comp_size == 4294967295
+            if need_uncomp && need_comp {
+                if data_size < 16 { return Err(CompressErr.Malformed) }
+                let raw_uncomp = buf_read_le(archive, pos, 8)?
+                let raw_comp = buf_read_le(archive, pos + 8, 8)?
+                uncomp_size = zip64_checked_i64(raw_uncomp)?
+                comp_size = zip64_checked_i64(raw_comp)?
+            } else if data_size >= 16 {
+                // APPNOTE 4.5.3: LFH ZIP64 extra carries both uncompressed and compressed sizes.
+                let raw_uncomp = buf_read_le(archive, pos, 8)?
+                let raw_comp = buf_read_le(archive, pos + 8, 8)?
+                let z64_uncomp = zip64_checked_i64(raw_uncomp)?
+                let z64_comp = zip64_checked_i64(raw_comp)?
+                if need_uncomp {
+                    uncomp_size = z64_uncomp
+                } else if z64_uncomp != uncomp_size {
+                    return Err(CompressErr.Malformed)
+                }
+                if need_comp {
+                    comp_size = z64_comp
+                } else if z64_comp != comp_size {
+                    return Err(CompressErr.Malformed)
+                }
+            } else if need_uncomp {
+                if data_size < 8 { return Err(CompressErr.Malformed) }
+                let raw_uncomp = buf_read_le(archive, pos, 8)?
+                uncomp_size = zip64_checked_i64(raw_uncomp)?
+            } else if need_comp {
+                if data_size < 8 { return Err(CompressErr.Malformed) }
+                let raw_comp = buf_read_le(archive, pos, 8)?
+                comp_size = zip64_checked_i64(raw_comp)?
+            }
+            return Ok((uncomp_size, comp_size))
+        }
+        pos += data_size
+    }
+    return Ok((uncomp_size, comp_size))
+}
+
+// Reconciles a Local File Header against its Central Directory entry after span validation.
+fn zip_reconcile_local_header(archive: []u8, m: ZipCentralMeta) -> Result[void, CompressErr] {
+    let lflags = u64_to_i64(buf_read_le(archive, m.local_offset + 6, 2)?)
+    let lmethod = u64_to_i64(buf_read_le(archive, m.local_offset + 8, 2)?)
+    let lcrc = u64_to_u32(buf_read_le(archive, m.local_offset + 14, 4)?)
+    let mut lcomp_size = u64_to_i64(buf_read_le(archive, m.local_offset + 18, 4)?)
+    let mut luncomp_size = u64_to_i64(buf_read_le(archive, m.local_offset + 22, 4)?)
+    let lname_len = u64_to_i64(buf_read_le(archive, m.local_offset + 26, 2)?)
+    let lextra_len = u64_to_i64(buf_read_le(archive, m.local_offset + 28, 2)?)
+
+    if lmethod != m.method_code {
+        return Err(CompressErr.Malformed)
+    }
+    if (lflags & ZIP_RECONCILE_FLAG_MASK) != (m.flags & ZIP_RECONCILE_FLAG_MASK) {
+        return Err(CompressErr.Malformed)
+    }
+    if lname_len != m.name_len {
+        return Err(CompressErr.Malformed)
+    }
+    let lname_start = m.local_offset + 30
+    let mut k = 0
+    while k < m.name_len {
+        if archive[lname_start + k] != archive[m.name_start + k] {
+            return Err(CompressErr.Malformed)
+        }
+        k += 1
+    }
+
+    if luncomp_size == 4294967295 || lcomp_size == 4294967295 {
+        let z64 = zip_parse_local_zip64_sizes(
+            archive,
+            lname_start + lname_len,
+            lextra_len,
+            luncomp_size,
+            lcomp_size,
+        )?
+        let (z64_uncomp, z64_comp) = z64
+        luncomp_size = z64_uncomp
+        lcomp_size = z64_comp
+    }
+
+    if (m.flags & ZIP_DATA_DESCRIPTOR_FLAG) != 0 {
+        // Bit 3 permits zero placeholders in the Local File Header; non-zero values must match CD.
+        if lcrc != 0 && lcrc != m.crc {
+            return Err(CompressErr.Malformed)
+        }
+        if lcomp_size != 0 && lcomp_size != m.comp_size {
+            return Err(CompressErr.Malformed)
+        }
+        if luncomp_size != 0 && luncomp_size != m.uncomp_size {
+            return Err(CompressErr.Malformed)
+        }
+    } else {
+        if lcrc != m.crc || lcomp_size != m.comp_size || luncomp_size != m.uncomp_size {
+            return Err(CompressErr.Malformed)
+        }
+    }
+
+    return Ok(void)
+}
+
 @unique
 pub struct ZipReader {
     archive: []u8,
@@ -487,6 +612,16 @@ impl ZipReader {
         if zip_spans_overlap(mut spans, sorted) {
             metas.drop()
             return Err(CompressErr.QuotaExceeded)
+        }
+
+        // Reconcile each Local File Header against its Central Directory metadata.
+        i = 0
+        while i < total_entries {
+            zip_reconcile_local_header(archive, metas[i]) catch err {
+                metas.drop()
+                return Err(err)
+            }
+            i += 1
         }
 
         return Ok(ZipReader {
