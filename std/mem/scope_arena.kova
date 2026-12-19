@@ -499,20 +499,21 @@ impl ScopeArena {
     }
 
     @inline(always)
+    @no_suspend
     pub fn alloc_slice_copy[T: BitwiseCopy](mut self, src: []T) -> Result[ScopeSlice[T], ArenaErr] {
         let count = builtin.lossy_to[i64](src.len())
         let st = self.state
         let limit = unsafe { (*st).limit }
         if sizeof[T]() > 0 && count > limit / sizeof[T]() { return Err(ArenaErr.BudgetExceeded) }
         let bytes = count * sizeof[T]()
-        let address = scope_state_bump[T](self.state, bytes, 1)?
+        let address = scope_state_bump[T](st, bytes, 1)?
         if bytes > 0 {
             unsafe {
                 let _ = memcpy(ptr.from_addr[*mut u8](builtin.lossy_to[usize](address)),
                     ptr.from_addr[*const u8](builtin.addr(src.as_ptr())), builtin.lossy_to[usize](bytes))
             }
         }
-        let first = ScopeRef[T] { address: address, generation: unsafe { (*self.state).generation } }
+        let first = ScopeRef[T] { address: address, generation: unsafe { (*st).generation } }
         return Ok(ScopeSlice[T] { first: first, count: count })
     }
 
@@ -585,9 +586,28 @@ impl ScopeArena {
     }
 
     @inline(always)
+    @no_suspend
     pub fn get_at[T: BitwiseCopy](self, item: ScopeSlice[T], index: i64) -> Result[T, ArenaErr] {
         if unsafe { (*self.state).generation } != item.first.generation { return Err(ArenaErr.StaleHandle) }
-        if index < 0 || index >= item.count { return Err(ArenaErr.OutOfBounds) }
+        if builtin.bitcast[u64](index) >= builtin.bitcast[u64](item.count) { return Err(ArenaErr.OutOfBounds) }
         return Ok(unsafe { ptr_load[T](item.first.address, index) })
+    }
+
+    /// Copy a range with one generation check. No arena pointer escapes reset.
+    @inline(always)
+    @no_suspend
+    pub fn copy_to[T: BitwiseCopy](self, item: ScopeSlice[T], start: i64, dst: []mut T) -> Result[void, ArenaErr] {
+        if unsafe { (*self.state).generation } != item.first.generation { return Err(ArenaErr.StaleHandle) }
+        let count = builtin.lossy_to[i64](dst.len())
+        if start < 0 || start > item.count || count > item.count - start { return Err(ArenaErr.OutOfBounds) }
+        if count > 0 && sizeof[T]() > 0 {
+            // alloc_slice_copy already bounded the full byte length by the budget.
+            let address = item.first.address + start * sizeof[T]()
+            unsafe {
+                let _ = memcpy(ptr.from_addr[*mut u8](builtin.addr(dst.as_mut_ptr())),
+                    ptr.from_addr[*const u8](builtin.lossy_to[usize](address)), builtin.lossy_to[usize](count * sizeof[T]()))
+            }
+        }
+        return Ok(void)
     }
 }
