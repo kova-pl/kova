@@ -1,0 +1,282 @@
+//! Regression tests for PriorityQueue.push reservation, FIFO ordering,
+//! refill, empty-queue behavior, retained capacity, and @unique move semantics.
+package main
+
+import std.collections.{CollectionErrorKind, PriorityItem, PriorityQueue, Vec, pq_next_sequence}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+@unique
+struct Tracked {
+    id: i64,
+    drops: usize,
+}
+
+impl Drop for Tracked {
+    @no_alloc
+    @no_suspend
+    fn drop(move self) -> void {
+        unsafe {
+            let slot = ptr.from_addr[*mut i64](self.drops + builtin.lossy_to[usize](self.id * sizeof[i64]()))
+            *slot = *slot + 1
+        }
+    }
+}
+
+fn assert_drained_eq(drained: Vec[PriorityItem[i64]], expected_prios: []i64, expected_vals: []i64) -> void {
+    assert_eq(drained.len(), expected_prios.len())
+    assert_eq(drained.len(), expected_vals.len())
+    for i in 0..drained.len() {
+        let item = drained.index_get(i)
+        assert_eq(item.priority, expected_prios[i])
+        assert_eq(item.value, expected_vals[i])
+    }
+}
+
+fn test_empty_and_growth_from_zero() -> void {
+    let mut min_q = PriorityQueue[i64].new()
+    assert(min_q.is_empty())
+    assert_eq(min_q.len(), 0)
+    assert_eq(min_q.capacity(), 0)
+    assert(min_q.peek().is_none())
+    assert(min_q.pop().is_none())
+    let empty_drained = min_q.drain_sorted()
+    assert_eq(empty_drained.len(), 0)
+    assert_eq(min_q.capacity(), 0)
+
+    match min_q.push_reserved(5, 50) {
+        Ok(_) => assert_msg(false, "push_reserved must fail on capacity-0 queue"),
+        Err(rejected) => {
+            assert_msg(
+                match rejected.kind { CollectionErrorKind.CapacityExceeded => true, _ => false },
+                "expected CapacityExceeded on capacity-0 push_reserved"
+            )
+            assert_eq(rejected.value.priority, 5)
+            assert_eq(rejected.value.value, 50)
+        },
+    }
+    assert(min_q.is_empty())
+    assert_eq(min_q.capacity(), 0)
+
+    min_q.push(30, 300)
+    min_q.push(10, 100)
+    min_q.push(20, 200)
+    assert_eq(min_q.len(), 3)
+    assert(min_q.capacity() >= 3)
+    let Some(min_top) = min_q.peek() else { assert_msg(false, "min_q peek missing"); return }
+    assert_eq(min_top.priority, 10)
+    assert_eq(min_top.value[0], 100)
+    let min_out = min_q.drain_sorted()
+    let min_prios: []i64 = [10, 20, 30]
+    let min_vals: []i64 = [100, 200, 300]
+    assert_drained_eq(min_out, min_prios, min_vals)
+    assert(min_q.is_empty())
+
+    let mut max_q = PriorityQueue[i64].create_max()
+    assert(max_q.is_empty())
+    assert_eq(max_q.capacity(), 0)
+    assert(max_q.peek().is_none())
+    max_q.push(10, 100)
+    max_q.push(30, 300)
+    max_q.push(20, 200)
+    let Some(max_top) = max_q.peek() else { assert_msg(false, "max_q peek missing"); return }
+    assert_eq(max_top.priority, 30)
+    assert_eq(max_top.value[0], 300)
+    let max_out = max_q.drain_sorted()
+    let max_prios: []i64 = [30, 20, 10]
+    let max_vals: []i64 = [300, 200, 100]
+    assert_drained_eq(max_out, max_prios, max_vals)
+    assert(max_q.is_empty())
+}
+
+fn test_equal_priority_fifo_min_and_max() -> void {
+    let mut min_q = PriorityQueue[i64].new()
+    min_q.push(5, 1)
+    min_q.push(2, 10)
+    min_q.push(5, 2)
+    min_q.push(8, 20)
+    min_q.push(2, 11)
+    min_q.push(5, 3)
+    min_q.push(2, 12)
+    min_q.push(8, 21)
+    min_q.push(5, 4)
+
+    let min_out = min_q.drain_sorted()
+    let min_prios: []i64 = [2, 2, 2, 5, 5, 5, 5, 8, 8]
+    let min_vals: []i64 = [10, 11, 12, 1, 2, 3, 4, 20, 21]
+    assert_drained_eq(min_out, min_prios, min_vals)
+
+    let mut max_q = PriorityQueue[i64].create_max()
+    max_q.push(5, 1)
+    max_q.push(2, 10)
+    max_q.push(5, 2)
+    max_q.push(8, 20)
+    max_q.push(2, 11)
+    max_q.push(5, 3)
+    max_q.push(2, 12)
+    max_q.push(8, 21)
+    max_q.push(5, 4)
+
+    let max_out = max_q.drain_sorted()
+    let max_prios: []i64 = [8, 8, 5, 5, 5, 5, 2, 2, 2]
+    let max_vals: []i64 = [20, 21, 1, 2, 3, 4, 10, 11, 12]
+    assert_drained_eq(max_out, max_prios, max_vals)
+}
+
+fn test_refill_and_retained_capacity() -> void {
+    let mut pq = PriorityQueue[i64].with_capacity(4)
+    assert_eq(pq.capacity(), 4)
+
+    // Pushing within reserved capacity must not trigger runtime audit allocations or grow backing.
+    let audit_before = unsafe { keel_rt_audit_alloc_total() }
+    pq.push(20, 1)
+    pq.push(10, 2)
+    pq.push(20, 3)
+    pq.push(30, 4)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, audit_before)
+    assert_eq(pq.len(), 4)
+    assert_eq(pq.capacity(), 4)
+
+    // 5th push triggers growth; capacity increases and all items stay ordered.
+    pq.push(10, 5)
+    assert_eq(pq.len(), 5)
+    let grown_cap = pq.capacity()
+    assert(grown_cap >= 8)
+
+    let first_out = pq.drain_sorted()
+    let first_prios: []i64 = [10, 10, 20, 20, 30]
+    let first_vals: []i64 = [2, 5, 1, 3, 4]
+    assert_drained_eq(first_out, first_prios, first_vals)
+    assert(pq.is_empty())
+    assert_eq(pq.capacity(), grown_cap)
+
+    // Refill after draining to empty: capacity is retained and FIFO sequence resets cleanly.
+    pq.push(7, 101)
+    pq.push(7, 102)
+    pq.push(3, 103)
+    pq.push(7, 104)
+    assert_eq(pq.capacity(), grown_cap)
+
+    let Some(first_pop) = pq.pop() else { assert_msg(false, "refill pop 1"); return }
+    assert_eq(first_pop.priority, 3)
+    assert_eq(first_pop.value, 103)
+    assert_eq(pq.capacity(), grown_cap)
+
+    pq.clear()
+    assert(pq.is_empty())
+    assert_eq(pq.capacity(), grown_cap)
+
+    pq.push(9, 201)
+    pq.push(9, 202)
+    let second_out = pq.drain_sorted()
+    let second_prios: []i64 = [9, 9]
+    let second_vals: []i64 = [201, 202]
+    assert_drained_eq(second_out, second_prios, second_vals)
+    assert_eq(pq.capacity(), grown_cap)
+}
+
+fn test_push_reserved_zero_growth_contract() -> void {
+    let mut pq = PriorityQueue[i64].with_capacity(3)
+    assert(pq.push_reserved(10, 1).is_ok())
+    assert(pq.push_reserved(5, 2).is_ok())
+    assert(pq.push_reserved(10, 3).is_ok())
+    assert_eq(pq.len(), 3)
+    assert_eq(pq.capacity(), 3)
+
+    match pq.push_reserved(1, 999) {
+        Ok(_) => assert_msg(false, "push_reserved must reject when full"),
+        Err(rejected) => {
+            assert_msg(
+                match rejected.kind { CollectionErrorKind.CapacityExceeded => true, _ => false },
+                "expected CapacityExceeded"
+            )
+            assert_eq(rejected.value.priority, 1)
+            assert_eq(rejected.value.value, 999)
+        },
+    }
+    assert_eq(pq.len(), 3)
+    assert_eq(pq.capacity(), 3)
+
+    let Some(popped) = pq.pop() else { assert_msg(false, "pop before push_reserved retry"); return }
+    assert_eq(popped.priority, 5)
+    assert_eq(popped.value, 2)
+    assert(pq.push_reserved(1, 999).is_ok())
+    assert_eq(pq.len(), 3)
+    assert_eq(pq.capacity(), 3)
+
+    let out = pq.drain_sorted()
+    let prios: []i64 = [1, 10, 10]
+    let vals: []i64 = [999, 1, 3]
+    assert_drained_eq(out, prios, vals)
+}
+
+fn test_unique_move_ownership_and_drop() -> void {
+    let drops: []mut i64 = [0, 0, 0, 0, 0, 0]
+    let drops_addr = builtin.addr(drops.as_ptr())
+    {
+        let mut pq = PriorityQueue[Tracked].with_capacity(2)
+        pq.push(10, Tracked { id: 0, drops: drops_addr })
+        pq.push(10, Tracked { id: 1, drops: drops_addr })
+        // Full capacity (2): push_reserved must return unconsumed @unique value.
+        {
+            let Err(move rejected) = pq.push_reserved(5, Tracked { id: 2, drops: drops_addr }) else {
+                assert_msg(false, "push_reserved should reject full Tracked queue")
+                return
+            }
+            assert_eq(rejected.value.priority, 5)
+            assert_eq(rejected.value.value.id, 2)
+            assert_eq(drops[2], 0)
+        }
+        assert_eq(drops[2], 1)
+        assert_eq(pq.len(), 2)
+        assert_eq(pq.capacity(), 2)
+
+        // Growing push preserves move semantics and FIFO ordering.
+        pq.push(10, Tracked { id: 3, drops: drops_addr })
+        pq.push(20, Tracked { id: 4, drops: drops_addr })
+        pq.push(5, Tracked { id: 5, drops: drops_addr })
+
+        let expected_ids: []i64 = [5, 0, 1, 3, 4]
+        let expected_prios: []i64 = [5, 10, 10, 10, 20]
+        for i in 0..5 {
+            let Some(move item) = pq.pop() else { assert_msg(false, "missing Tracked item"); return }
+            assert_eq(item.priority, expected_prios[i])
+            assert_eq(item.value.id, expected_ids[i])
+            assert_eq(drops[expected_ids[i]], 0)
+        }
+        assert(pq.is_empty())
+    }
+    for i in 0..6 {
+        assert_eq(drops[i], 1)
+    }
+}
+
+fn test_sequence_boundary() -> void {
+    let Ok(next0) = pq_next_sequence(0) else { assert_msg(false, "seq 0 failed"); return }
+    assert_eq(next0, 1)
+    let Ok(next_max) = pq_next_sequence(18446744073709551614) else {
+        assert_msg(false, "seq max-1 failed")
+        return
+    }
+    assert_eq(next_max, 18446744073709551615)
+    match pq_next_sequence(18446744073709551615) {
+        Ok(_) => assert_msg(false, "seq max must fail"),
+        Err(kind) => assert_msg(
+            match kind { CollectionErrorKind.SequenceExhausted => true, _ => false },
+            "expected SequenceExhausted"
+        ),
+    }
+}
+
+fn main() -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    test_empty_and_growth_from_zero()
+    test_equal_priority_fifo_min_and_max()
+    test_refill_and_retained_capacity()
+    test_push_reserved_zero_growth_contract()
+    test_unique_move_ownership_and_drop()
+    test_sequence_boundary()
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    println("r14_priority_push PASS")
+}
