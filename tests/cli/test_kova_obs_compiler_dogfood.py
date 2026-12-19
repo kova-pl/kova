@@ -97,5 +97,19 @@ class KovaObsCompilerDogfood(unittest.TestCase):
     def test_build(self):
         source, exe = self.root / "main.kova", self.root / "app"
         source.write_text('fn main() -> i64 { println("kova build ok"); return 0 }\n')
+        self.env.update(KOVA_OBS_RING_DIR=str(self.root), KOVA_NO_CACHE="1")
         self.kova("build", source, "-o", exe)
         self.assertEqual(subprocess.check_output([exe], timeout=240), b"kova build ok\n")
+        ring, = self.root.glob("kova_obs_*.kobs")
+        raw = self.kova("obs", "decode", ring, "--symbols=off", "--format=jsonl")
+        events = [json.loads(line) for line in raw.splitlines()]
+        anchors = [e for e in events if 0x6001 <= e["event_kind"] <= 0x6004]
+        self.assertLess(len(anchors), 30)
+        for kind in (0x6001, 0x6002):
+            phases = [e for e in anchors if e["event_kind"] == kind]
+            self.assertEqual([e["arg0"] for e in phases], [1, 3, 6])
+            self.assertTrue(all(e["arg1"] > 0 for e in phases))
+        self.assertEqual(sum(e["event_kind"] == 0x6003 for e in anchors), 1)
+        profile = json.loads(self.kova("obs", "decode", ring, "--symbols=off", "--card=auto", "--format=json"))
+        self.assertEqual(profile["kind"], "compile_profile")
+        self.assertGreater(profile["hir_us"], 0)

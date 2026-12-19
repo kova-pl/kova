@@ -64,20 +64,38 @@ import std.text.{copy_string, ends_with, starts_with}
 
 extern "C" fn kova_obs_emit(event_kind: u16, flags: u16, task_id: u32, loc_id: u32, arg0: u64, arg1: u64) -> void
 
+extern "C" fn kova_obs_caller_rva() -> u32
+extern "C" fn kova_obs_ring_mapped_bytes() -> usize
+extern "C" fn kova_obs_ring_acquire_worker(id: u32) -> usize
+extern "C" fn kova_obs_ring_freeze(kind: u32, task: u64, out: usize) -> bool
+extern "C" fn kova_obs_ring_shutdown()
+
+// Only own the recording when explicitly configured and no host owns a ring.
+pub fn kova_obs_compiler_start() -> bool {
+    if unsafe { keel_env_get("KOVA_OBS_RING_DIR") } == "" { return false }
+    return unsafe { kova_obs_ring_mapped_bytes() == 0 && kova_obs_ring_acquire_worker(0) != 0 }
+}
+
+pub fn kova_obs_compiler_finish(owned: bool) {
+    if owned {
+        let _ = unsafe { kova_obs_ring_freeze(0x6002, 0, 0) }
+        unsafe { kova_obs_ring_shutdown() }
+    }
+}
+
 fn kova_obs_phase_begin(phase: u64, units: i64) -> i64 {
-    unsafe { kova_obs_emit(0x6001, 0, 0, 0, phase, builtin.lossy_to[u64](units)) }
+    unsafe { kova_obs_emit(0x6001, 0, 0, kova_obs_caller_rva(), phase, builtin.lossy_to[u64](units)) }
     return unsafe { keel_monotonic_now_ns() }
 }
 
 fn kova_obs_phase_end(phase: u64, start: i64) {
     let elapsed = unsafe { keel_monotonic_now_ns() } - start
-    unsafe { kova_obs_emit(0x6002, 0, 0, 0, phase, builtin.lossy_to[u64](elapsed)) }
+    unsafe { kova_obs_emit(0x6002, 0, 0, kova_obs_caller_rva(), phase, builtin.lossy_to[u64](elapsed)) }
 }
 
-fn kova_obs_slow_unit(key: String, start: i64) {
-    let elapsed = unsafe { keel_monotonic_now_ns() } - start
+fn kova_obs_slow_unit(key: String, elapsed: i64) {
     if elapsed > 5000000 {
-        unsafe { kova_obs_emit(0x6004, 0, 0, 0, query_hash_fnv64(key), builtin.lossy_to[u64](elapsed)) }
+        unsafe { kova_obs_emit(0x6004, 0, 0, kova_obs_caller_rva(), query_hash_fnv64(key), builtin.lossy_to[u64](elapsed)) }
     }
 }
 
@@ -310,7 +328,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
                                 out_obj_path: String, unit_key: String) -> Result[void, String] {
     let cgu_start = unsafe { keel_monotonic_now_ns() }
-    defer kova_obs_slow_unit(unit_key, cgu_start)
+    defer { kova_obs_slow_unit(unit_key, unsafe { keel_monotonic_now_ns() } - cgu_start) }
     let direct_mode = qbuild_direct_mode(cfg)
     let legacy_spawn = str_eq(cfg.coro_mode, "stackless")
     let direct_trace = unsafe { keel_env_get("KOVA_DIRECT_TRACE") } == "1" || unsafe { keel_env_get("KOVA_CGU_TIMINGS") } == "1"
@@ -457,8 +475,6 @@ fn qbuild_resolve_cgu_options(cfg: QbuildBackendConfig, defined_fns: i64) -> (Cb
 
 fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: String,
                            cbpir_bytes: DomainBytes, is_entry_pkg: bool) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
-    let pkg_start = unsafe { keel_monotonic_now_ns() }
-    defer kova_obs_slow_unit(pkg_name, pkg_start)
     let hdr = cbpir_validate_blob(cbpir_bytes)?
     let is_entry = is_entry_pkg || hdr.entry_fn_id != CBPIR_NONE
 
@@ -1933,6 +1949,8 @@ pub fn kova_query_build_eligible(plan: DriverCommandPlan) -> bool {
 
 @allow(W1210, reason: "Zero-KIR query build arena retires immediately after command completion")
 pub fn kova_query_build_dispatch(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
+    let recording = kova_obs_compiler_start()
+    defer kova_obs_compiler_finish(recording)
     let arena = ArenaMgr.unbounded()
     defer arena.destroy()
     return with (mem: arena) {
@@ -2186,6 +2204,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     }
     kova_obs_phase_end(3, hir_start)
     defer rep.destroy()
+    // Worker timings are already collected by the DAG. Publish on the bound driver thread.
+    for pkg in rep.pkgs {
+        let frontend = pkg.frontend_done_ns - pkg.frontend_start_ns
+        let backend = pkg.backend_done_ns - pkg.backend_start_ns
+        kova_obs_slow_unit(pkg.pkg_name, frontend + backend)
+    }
     let check_json = plan.command == "check" && driver_option(plan, "--format") == Some("json")
     if rep.total_errors > 0 {
         if check_json { qbuild_check_json(db, rep, input); return 1 }
