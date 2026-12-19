@@ -57,6 +57,52 @@ class Win64Execution(unittest.TestCase):
         self.compare('fn main() -> i64 { println("Hello Windows") return 23 }',
                      23, b"Hello Windows\n", inspect=("Name: .rdata", "keel_println"))
 
+    def test_extern_string_preserved(self):
+        source = '''
+extern "C" fn keel_arena_alloc(mgr: i64, size: i64) -> u64
+extern "C" fn keel_str_value_copy(out: u64, data: String, len: i64, require_backing: u32)
+extern "C" fn strcmp(a: String, b: String) -> i32
+extern "C" fn strlen(s: String) -> i64
+
+fn make_str(src: String, len: i64, require_backing: u32) -> String {
+    let addr = unsafe { keel_arena_alloc(0, 24) }
+    unsafe { keel_str_value_copy(addr, src, len, require_backing) }
+    return unsafe { *ptr.from_addr[*const String](addr) }
+}
+
+fn echo_and_len(s: String, expected: String) -> i64 {
+    println(s)
+    if unsafe { strcmp(s, expected) } != 0 { return 100 }
+    return unsafe { strlen(s) }
+}
+
+fn main() -> i64 {
+    let short_s = make_str("short-sso", 9, 0)
+    let long_s = make_str("long-non-inline-string-0123456789", 33, 0)
+    let mut i: i64 = 0
+    while i < 2 {
+        if unsafe { strcmp(short_s, short_s) } != 0 { return 1 }
+        if unsafe { strcmp(long_s, long_s) } != 0 { return 2 }
+        i += 1
+    }
+    println(short_s)
+    if unsafe { strcmp(short_s, "short-sso") } != 0 { return 3 }
+    let short_len = echo_and_len(short_s, "short-sso")
+    println(long_s)
+    if unsafe { strcmp(long_s, "long-non-inline-string-0123456789") } != 0 { return 4 }
+    let long_len = echo_and_len(long_s, "long-non-inline-string-0123456789")
+    return short_len + long_len
+}
+'''
+        expected_out = (
+            b"short-sso\n"
+            b"short-sso\n"
+            b"long-non-inline-string-0123456789\n"
+            b"long-non-inline-string-0123456789\n"
+        )
+        self.compare(source, 42, expected_out,
+                     inspect=("keel_str_value_cstr", "keel_println"))
+
     def test_probe(self):
         self.compare("fn main() -> i64 { let a: [8192]u8 = [7;8192] "
                      "return builtin.to[i64](a[8191]) }", 7,

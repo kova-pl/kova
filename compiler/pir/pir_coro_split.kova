@@ -21,10 +21,10 @@ import stage1.pir.pir_coro_frame.{
     CORO_FLD_CLEANUP_MASK, CORO_FLD_OUT_PTR, CORO_HDR_DESTROY_FN, CORO_HDR_FLAGS,
     CORO_HDR_FN_NAME, CORO_HDR_FRAME_SIZE, CORO_HDR_PARENT, CORO_HDR_RESUME_FN,
     CORO_HDR_STATE, CORO_HDR_SUSPEND_PT, CTX_FLD_ACTIVE_FRAME, CTX_FLD_FRAME_HEAD,
-    CoroAbiTypes, PirCoroPlan, CoroRtFns, KEEL_CORO_HDR_HAS_DEFER, KEEL_CORO_HDR_PINNED,
-    RawPodBuilder, cf_i64, cf_u32, coro_build_plan, coro_declare_rt_fns,
-    coro_inst_is_suspend_point, coro_intern_abi_types, coro_intern_ptr_mut,
-    coro_is_void_ty,
+    CoroAbiTypes, CoroSplitAbiFacts, PirCoroPlan, CoroRtFns, KEEL_CORO_HDR_HAS_DEFER, KEEL_CORO_HDR_PINNED,
+    RawPodBuilder, cf_i64, cf_u32, coro_build_plan_with_abi, coro_collect_split_abi_facts,
+    coro_declare_rt_fns, coro_inst_is_suspend_point_with_abi, coro_intern_abi_types,
+    coro_intern_ptr_mut, coro_is_void_ty,
 }
 import stage1.pir.pir_coro_destroy.{coro_emit_sl_destroy}
 import stage1.pir.pir_coro_lower.{coro_emit_sl_resume}
@@ -257,7 +257,7 @@ fn emit_sync_wrapper(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     return Ok(void)
 }
 
-fn compute_may_suspend_fixed_point(pool: CbpirInternPool, orig_fn_count: i64) -> DomainVec[bool] {
+fn compute_may_suspend_fixed_point(pool: CbpirInternPool, orig_fn_count: i64, abi_facts: CoroSplitAbiFacts) -> DomainVec[bool] {
     let mut may_susp = DomainVec[bool].with_capacity(orig_fn_count + 1)
     for fi in 0..orig_fn_count {
         let fd = pool.funcs.index_get(fi)
@@ -269,7 +269,7 @@ fn compute_may_suspend_fixed_point(pool: CbpirInternPool, orig_fn_count: i64) ->
         if (fd.flags & CBPIR_FN_NO_SUSPEND) != 0 || fd.pod_index == CBPIR_NONE { continue }
         let pod = pool.pods.index_get(cf_i64(fd.pod_index))
         for ii in 0..cf_i64(pod.insts_len) {
-            if coro_inst_is_suspend_point(pool, pool.insts.index_get(cf_i64(pod.insts_start) + ii), may_susp) {
+            if coro_inst_is_suspend_point_with_abi(pool, pool.insts.index_get(cf_i64(pod.insts_start) + ii), may_susp, abi_facts) {
                 may_susp.index_set(fi, true); break
             }
         }
@@ -298,9 +298,20 @@ fn compute_may_suspend_fixed_point(pool: CbpirInternPool, orig_fn_count: i64) ->
 }
 
 pub fn pir_coro_split_pool(pool: CbpirInternPool, mod_flags: u32) -> Result[u32, String] {
-    if (mod_flags & CBPIR_MOD_CORO_SPLIT_DONE) != 0 { return Ok(mod_flags) }
+    let res = pir_coro_split_pool_with_abi_facts(pool, mod_flags)?
+    return Ok(res.0)
+}
+
+pub fn pir_coro_split_pool_with_abi_facts(pool: CbpirInternPool, mod_flags: u32) -> Result[(u32, CoroSplitAbiFacts), String] {
+    if (mod_flags & CBPIR_MOD_CORO_SPLIT_DONE) != 0 {
+        return Ok((mod_flags, CoroSplitAbiFacts {
+            uses_suspend_dyn_abi: false, uses_suspend_closure_abi: false,
+            closure_abi_scans: 0, closure_abi_insts_scanned: 0,
+        }))
+    }
+    let abi_facts = coro_collect_split_abi_facts(pool)
     let orig_fn_count = pool.funcs.len()
-    let may_susp = compute_may_suspend_fixed_point(pool, orig_fn_count); defer may_susp.drop()
+    let may_susp = compute_may_suspend_fixed_point(pool, orig_fn_count, abi_facts); defer may_susp.drop()
 
     let mut defined_coro_count: i64 = 0
     for fi in 0..orig_fn_count {
@@ -311,7 +322,7 @@ pub fn pir_coro_split_pool(pool: CbpirInternPool, mod_flags: u32) -> Result[u32,
             }
         }
     }
-    if defined_coro_count == 0 && (mod_flags & CBPIR_MOD_HAS_CORO) == 0 { return Ok(mod_flags) }
+    if defined_coro_count == 0 && (mod_flags & CBPIR_MOD_HAS_CORO) == 0 { return Ok((mod_flags, abi_facts)) }
 
     let abi = coro_intern_abi_types(pool)?
     let rt = coro_declare_rt_fns(pool, abi)?; defer rt.destroy()
@@ -372,7 +383,7 @@ pub fn pir_coro_split_pool(pool: CbpirInternPool, mod_flags: u32) -> Result[u32,
             continue
         }
         let fd = pool.funcs.index_get(fi)
-        let plan = coro_build_plan(pool, abi, cf_u32(fi), fd.pod_index, may_susp)?; defer plan.destroy()
+        let plan = coro_build_plan_with_abi(pool, abi, cf_u32(fi), fd.pod_index, may_susp, abi_facts)?; defer plan.destroy()
         emit_sl_init(pool, abi, rt, plan, sl_init_fn, sl_res, sl_destroy_map.index_get(fi))?
         if vinit_fn != CBPIR_NONE { emit_sl_vinit_forwarder(pool, abi, vinit_fn, sl_init_fn)? }
         let cinit_fn = sl_cinit_map.index_get(fi)
@@ -390,7 +401,7 @@ pub fn pir_coro_split_pool(pool: CbpirInternPool, mod_flags: u32) -> Result[u32,
             funcs_mut.index_set(fi, fd)
         }
     }
-    return Ok((mod_flags & ~CBPIR_MOD_HAS_CORO) | CBPIR_MOD_CORO_SPLIT_DONE)
+    return Ok(((mod_flags & ~CBPIR_MOD_HAS_CORO) | CBPIR_MOD_CORO_SPLIT_DONE, abi_facts))
 }
 
 pub fn pir_coro_split_blob(blob: DomainBytes) -> Result[DomainBytes, String] {

@@ -6,7 +6,7 @@ import stage1.opt.coff_x86_64_writer.{
 }
 import stage1.opt.elf64_direct_writer.{
     ELF_ALLOC, ELF_FUNC, ELF_OBJECT, ELF_WRITE, ElfError, ElfExtraSection,
-    ElfRelocation, ElfSymbol, R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32,
+    ElfRelocation, ElfSymbol, R_X86_64_32, R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32,
     binary_buffer, binary_le, binary_zeroes,
 }
 import stage1.storage.bytes.{DomainBytes}
@@ -179,4 +179,123 @@ fn coff_rejections() {
         Ok(b) => { b.drop(); assert_msg(false, "expected InvalidSymbol") },
         Err(e) => { assert_eq(e, ElfError.InvalidSymbol) },
     }
+}
+
+fn emit_single_text_reloc(kind: u32, addend: i64) -> Result[DomainBytes, ElfError] {
+    let text = binary_buffer(8)?
+    defer text.drop()
+    binary_zeroes(text, 8)?
+    let defs = DomainVec[ElfSymbol].new()
+    defer defs.drop()
+    let externs = DomainVec[String].new()
+    defer externs.drop()
+    externs.push("ext_target")
+    let relocs = DomainVec[ElfRelocation].new()
+    defer relocs.drop()
+    relocs.push(ElfRelocation { offset: 0, target: "ext_target", kind: kind, addend: addend })
+    let extras = DomainVec[ElfExtraSection].new()
+    defer extras.drop()
+    let unwinds = DomainVec[CoffUnwindFn].new()
+    defer unwinds.drop()
+    let result = build_coff_x86_64_relocatable(text, defs, externs, relocs, extras, unwinds)
+    // Caller input buffer must never be mutated on either success or failure.
+    assert_eq(read_le(text, 0, 8), 0)
+    return result
+}
+
+fn assert_text_reloc_ok(kind: u32, addend: i64, expected_coff_type: u16, width: i64, expected_inline: u64) {
+    let obj = emit_single_text_reloc(kind, addend) catch {
+        assert_msg(false, "expected valid COFF relocation addend")
+        return
+    }
+    defer obj.drop()
+    let text_hdr = 20
+    let text_raw = field(obj, text_hdr + 20, 4)
+    let text_rel = field(obj, text_hdr + 24, 4)
+    assert_eq(field(obj, text_hdr + 32, 2), 1)
+    assert_eq(field(obj, text_rel + 8, 2), builtin.to[i64](expected_coff_type))
+    assert_eq(read_le(obj, text_raw, width), expected_inline)
+}
+
+fn assert_text_reloc_invalid(kind: u32, addend: i64) {
+    let r = emit_single_text_reloc(kind, addend)
+    match r {
+        Ok(b) => { b.drop(); assert_msg(false, "expected InvalidRelocation") },
+        Err(e) => { assert_eq(e, ElfError.InvalidRelocation) },
+    }
+}
+
+@test("COFF x86_64 validates 32-bit REL32 and ADDR32NB inline relocation addends and preserves ADDR64")
+fn coff_relocation_addend_bounds() {
+    // PC32 boundaries: ELF addend in [-2147483652, 2147483643] -> inline addend = addend + 4 in i32.
+    assert_text_reloc_invalid(R_X86_64_PC32, -2147483653)
+    assert_text_reloc_ok(R_X86_64_PC32, -2147483652, IMAGE_REL_AMD64_REL32, 4, 0x80000000)
+    assert_text_reloc_ok(R_X86_64_PC32, -4, IMAGE_REL_AMD64_REL32, 4, 0x00000000)
+    assert_text_reloc_ok(R_X86_64_PC32, 2147483643, IMAGE_REL_AMD64_REL32, 4, 0x7fffffff)
+    assert_text_reloc_invalid(R_X86_64_PC32, 2147483644)
+    assert_text_reloc_invalid(R_X86_64_PC32, 9223372036854775807)
+
+    // PLT32 shares the exact same REL32 translation and bounds check.
+    assert_text_reloc_invalid(R_X86_64_PLT32, -2147483653)
+    assert_text_reloc_ok(R_X86_64_PLT32, -2147483652, IMAGE_REL_AMD64_REL32, 4, 0x80000000)
+    assert_text_reloc_ok(R_X86_64_PLT32, -4, IMAGE_REL_AMD64_REL32, 4, 0x00000000)
+    assert_text_reloc_ok(R_X86_64_PLT32, 2147483643, IMAGE_REL_AMD64_REL32, 4, 0x7fffffff)
+    assert_text_reloc_invalid(R_X86_64_PLT32, 2147483644)
+    assert_text_reloc_invalid(R_X86_64_PLT32, 9223372036854775807)
+
+    // R_X86_64_32 -> IMAGE_REL_AMD64_ADDR32NB uses unsigned 32-bit range [0, 4294967295].
+    assert_text_reloc_ok(R_X86_64_32, 0, IMAGE_REL_AMD64_ADDR32NB, 4, 0x00000000)
+    assert_text_reloc_ok(R_X86_64_32, 4294967295, IMAGE_REL_AMD64_ADDR32NB, 4, 0xffffffff)
+    assert_text_reloc_invalid(R_X86_64_32, 4294967296)
+    assert_text_reloc_invalid(R_X86_64_32, -1)
+
+    // R_X86_64_64 -> IMAGE_REL_AMD64_ADDR64 preserves full 64-bit i64 addends.
+    assert_text_reloc_ok(R_X86_64_64, 0x1122334455667788, IMAGE_REL_AMD64_ADDR64, 8, 0x1122334455667788)
+    assert_text_reloc_ok(R_X86_64_64, 9223372036854775807, IMAGE_REL_AMD64_ADDR64, 8, 0x7fffffffffffffff)
+    assert_text_reloc_ok(R_X86_64_64, -9223372036854775807 - 1, IMAGE_REL_AMD64_ADDR64, 8, 0x8000000000000000)
+    assert_text_reloc_ok(R_X86_64_64, -1, IMAGE_REL_AMD64_ADDR64, 8, 0xffffffffffffffff)
+}
+
+@test("COFF x86_64 enforces the same 32-bit relocation addend validation on extra sections")
+fn coff_extra_section_reloc_addend_rejection() {
+    let text = binary_buffer(8) catch { assert_msg(false, "alloc text"); return }
+    defer text.drop()
+    binary_zeroes(text, 8) catch { assert_msg(false, "zero text"); return }
+    let data = binary_buffer(8) catch { assert_msg(false, "alloc data"); return }
+    defer data.drop()
+    binary_zeroes(data, 8) catch { assert_msg(false, "zero data"); return }
+
+    let defs = DomainVec[ElfSymbol].new()
+    defer defs.drop()
+    let externs = DomainVec[String].new()
+    defer externs.drop()
+    externs.push("ext_target")
+    let text_relocs = DomainVec[ElfRelocation].new()
+    defer text_relocs.drop()
+    let data_relocs = DomainVec[ElfRelocation].new()
+    defer data_relocs.drop()
+    let extras = DomainVec[ElfExtraSection].new()
+    defer extras.drop()
+    let unwinds = DomainVec[CoffUnwindFn].new()
+    defer unwinds.drop()
+
+    // Extra section rejects out-of-range PC32 addend.
+    data_relocs.push(ElfRelocation { offset: 0, target: "ext_target", kind: R_X86_64_PC32, addend: 2147483644 })
+    extras.push(ElfExtraSection { name: ".data", flags: ELF_ALLOC | ELF_WRITE, alignment: 8, data: data, relocations: data_relocs })
+    let r1 = build_coff_x86_64_relocatable(text, defs, externs, text_relocs, extras, unwinds)
+    match r1 {
+        Ok(b) => { b.drop(); assert_msg(false, "expected InvalidRelocation for extra section PC32") },
+        Err(e) => { assert_eq(e, ElfError.InvalidRelocation) },
+    }
+    assert_eq(read_le(data, 0, 8), 0)
+
+    // Extra section rejects negative R_X86_64_32 addend.
+    data_relocs.clear()
+    data_relocs.push(ElfRelocation { offset: 0, target: "ext_target", kind: R_X86_64_32, addend: -1 })
+    let r2 = build_coff_x86_64_relocatable(text, defs, externs, text_relocs, extras, unwinds)
+    match r2 {
+        Ok(b) => { b.drop(); assert_msg(false, "expected InvalidRelocation for extra section ADDR32NB") },
+        Err(e) => { assert_eq(e, ElfError.InvalidRelocation) },
+    }
+    assert_eq(read_le(data, 0, 8), 0)
 }

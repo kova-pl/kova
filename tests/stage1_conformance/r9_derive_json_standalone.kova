@@ -1,0 +1,118 @@
+// Declaring `package std.json` without importing `std.json` prevents the query
+// scanner from auto-importing `std.json`, leaving `JsonBuilder`, `JsonCursor`,
+// and `JsonDecodeErr` out of scope so `@derive(Json)` enters the standalone
+// `hdrv_emit_json_standalone_str` path. In addition, `StandaloneCanary` has no
+// `decode_json` method, so compilation itself proves the builder path was not used.
+package std.json
+
+pub struct SecretString {
+    value: String,
+}
+
+impl SecretString {
+    pub fn create(value: String) -> SecretString {
+        return SecretString { value: value }
+    }
+
+    pub fn expose(self) -> String {
+        return self.value
+    }
+}
+
+pub struct StandaloneCanary {
+    pub raw: String,
+}
+
+impl StandaloneCanary {
+    pub fn to_json(self) -> String {
+        assert_msg(false, "standalone sensitive field serializer must not be called")
+        return "\"LEAKED\""
+    }
+}
+
+@derive(Json)
+pub enum StandaloneStatus {
+    @json(rename: "in\"progress\n1")
+    InProgress,
+    Done,
+}
+
+@derive(Json)
+pub struct StandaloneNested {
+    @json(rename: "n\\k")
+    pub note: String,
+}
+
+@derive(Json)
+pub struct StandaloneRecord {
+    @json(skip: true)
+    pub first_skipped: String,
+    @json(rename: "a\"b\\c\nd\x01")
+    pub text: String,
+    pub token: SecretString,
+    @sensitive
+    pub password: String,
+    @sensitive
+    pub canary: StandaloneCanary,
+    @json(skip_serializing: true)
+    pub middle_skipped: i64,
+    pub count: i64,
+    pub ok: bool,
+    pub nested: StandaloneNested,
+    pub status: StandaloneStatus,
+    @json(skip: true)
+    pub last_skipped: bool,
+}
+
+@derive(Json)
+pub struct AllSkippedStandalone {
+    @json(skip: true)
+    pub a: String,
+    @json(skip_serializing: true)
+    pub b: i64,
+}
+
+@derive(Json)
+pub struct PlainAndEmpty {
+    pub empty: String,
+    pub plain: String,
+    pub trailing_esc: String,
+}
+
+fn test_standalone_redaction_skip_and_escaping() -> void {
+    let rec = StandaloneRecord {
+        first_skipped: "should-not-appear",
+        text: "quote\"slash\\nl\ncr\rtab\tbs\x08ff\x0cnul\0soh\x01us\x1f",
+        token: SecretString.create("standalone-secret-token"),
+        password: "standalone-password",
+        canary: StandaloneCanary { raw: "standalone-canary-secret" },
+        middle_skipped: 12345,
+        count: 7,
+        ok: true,
+        nested: StandaloneNested { note: "hi\"there" },
+        status: StandaloneStatus.InProgress,
+        last_skipped: false,
+    }
+
+    let expected = "{\"a\\\"b\\\\c\\nd\\u0001\":\"quote\\\"slash\\\\nl\\ncr\\rtab\\tbs\\bff\\fnul\\u0000soh\\u0001us\\u001f\",\"token\":\"[REDACTED]\",\"password\":\"[REDACTED]\",\"canary\":\"[REDACTED]\",\"count\":7,\"ok\":true,\"nested\":{\"n\\\\k\":\"hi\\\"there\"},\"status\":\"in\\\"progress\\n1\"}"
+    assert_eq(rec.to_json(), expected)
+    assert_eq(rec.token.expose(), "standalone-secret-token")
+
+    // All-skipped struct produces exact "{}".
+    let empty_obj = AllSkippedStandalone { a: "x", b: 1 }
+    assert_eq(empty_obj.to_json(), "{}")
+
+    // Edge cases for standalone string escaper: empty, plain ASCII, trailing escape.
+    let edge = PlainAndEmpty {
+        empty: "",
+        plain: "hello world 123",
+        trailing_esc: "end\n",
+    }
+    assert_eq(edge.to_json(), "{\"empty\":\"\",\"plain\":\"hello world 123\",\"trailing_esc\":\"end\\n\"}")
+    assert_eq(StandaloneStatus.Done.to_json(), "\"Done\"")
+}
+
+fn main() -> void {
+    test_standalone_redaction_skip_and_escaping()
+    println("r9 derive json standalone ok")
+}

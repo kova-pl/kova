@@ -14,7 +14,9 @@
 package dev_cache
 
 import cas_singleflight
+import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
+import std.collections.{HashKey}
 
 pub const CAS_CAT_SHARED_PERSISTENT: i64 = 1
 pub const CAS_CAT_INDEX_JOURNAL: i64 = 2
@@ -112,9 +114,48 @@ pub struct CasSlidingGcResult {
     pub active_lease_count: i64
 }
 
+struct CasActionKey {
+    action_key_hi: i64
+    action_key_lo: i64
+}
+
+impl HashKey for CasActionKey {
+    @no_suspend
+    pub fn hash(self) -> i64 {
+        return self.action_key_hi.wrapping_mul(1099511628211) ^ self.action_key_lo
+    }
+
+    @no_suspend
+    pub fn equal(self, other: CasActionKey) -> bool {
+        return self.action_key_hi == other.action_key_hi &&
+            self.action_key_lo == other.action_key_lo
+    }
+}
+
+struct CasActiveLeaseIndex {
+    counts: DomainMap[CasActionKey, i64]
+    active_count: i64
+}
+
+struct CasDedupGroupState {
+    physical_bytes: i64
+    live_links: i64
+    protected_links: i64
+}
+
+struct CasGroupCharge {
+    physical_delta: i64
+    protected_delta: i64
+}
+
 pub fn cas_quota_audit_destroy(audit: CasQuotaAudit) {
     let categories = audit.categories
     categories.drop()
+}
+
+@no_suspend
+fn cas_lease_is_active(lease: CasWorktreeLease, now_epoch_ms: i64) -> bool {
+    return lease.deadline_epoch_ms <= 0 || now_epoch_ms < lease.deadline_epoch_ms
 }
 
 @no_suspend
@@ -123,16 +164,72 @@ fn cas_lease_covers(
     lease: CasWorktreeLease,
     now_epoch_ms: i64
 ) -> bool {
-    if lease.deadline_epoch_ms > 0 && now_epoch_ms >= lease.deadline_epoch_ms {
+    if !cas_lease_is_active(lease, now_epoch_ms) {
         return false
     }
     return object.action_key_hi == lease.action_key_hi &&
         object.action_key_lo == lease.action_key_lo
 }
 
+fn cas_build_active_lease_index(
+    leases: DomainVec[CasWorktreeLease],
+    now_epoch_ms: i64
+) -> CasActiveLeaseIndex {
+    let counts = DomainMap[CasActionKey, i64].with_capacity(leases.len())
+    let mut active_count: i64 = 0
+    let mut i: i64 = 0
+    while i < leases.len() {
+        let lease = leases.index_get(i)
+        if cas_lease_is_active(lease, now_epoch_ms) {
+            active_count += 1
+            let key = CasActionKey {
+                action_key_hi: lease.action_key_hi,
+                action_key_lo: lease.action_key_lo,
+            }
+            let prev = counts.get(key) ?? 0
+            let _ = counts.insert(key, prev + 1)
+        }
+        i += 1
+    }
+    return CasActiveLeaseIndex {
+        counts: counts,
+        active_count: active_count,
+    }
+}
+
+fn cas_active_lease_index_destroy(index: CasActiveLeaseIndex) {
+    let counts = index.counts
+    counts.drop()
+}
+
+fn cas_active_lease_index_count_for(
+    index: CasActiveLeaseIndex,
+    action_key_hi: i64,
+    action_key_lo: i64
+) -> i64 {
+    let key = CasActionKey {
+        action_key_hi: action_key_hi,
+        action_key_lo: action_key_lo,
+    }
+    return index.counts.get(key) ?? 0
+}
+
 @no_suspend
 pub fn cas_quota_has_pin(active_readers: i64, pin_reason: i64) -> bool {
     return active_readers > 0 || pin_reason != CAS_PIN_NONE
+}
+
+fn cas_entry_is_protected_indexed(
+    object: CasQuotaEntry,
+    lease_index: CasActiveLeaseIndex
+) -> bool {
+    if object.retired { return false }
+    if cas_quota_has_pin(object.active_lease_readers, object.pin_reason) {
+        return true
+    }
+    return cas_active_lease_index_count_for(
+        lease_index, object.action_key_hi, object.action_key_lo
+    ) > 0
 }
 
 @no_suspend
@@ -161,12 +258,88 @@ pub fn cas_active_lease_count(leases: DomainVec[CasWorktreeLease], now_epoch_ms:
     let mut i: i64 = 0
     while i < leases.len() {
         let lease = leases.index_get(i)
-        if lease.deadline_epoch_ms <= 0 || now_epoch_ms < lease.deadline_epoch_ms {
+        if cas_lease_is_active(lease, now_epoch_ms) {
             count += 1
         }
         i += 1
     }
     return count
+}
+
+// Account one live entry into the shared physical dedup-group index.
+// `dedup_group == 0` entries are charged independently; non-zero groups charge
+// physical bytes once and count as unreclaimable once as soon as any live link
+// in the group is protected.
+fn cas_account_entry_group(
+    groups: DomainMap[i64, CasDedupGroupState],
+    entry: CasQuotaEntry,
+    protected: bool
+) -> CasGroupCharge {
+    if entry.dedup_group == 0 {
+        return CasGroupCharge {
+            physical_delta: entry.physical_bytes,
+            protected_delta: if protected { entry.physical_bytes } else { 0 },
+        }
+    }
+    match groups.get(entry.dedup_group) {
+        Some(state) => {
+            let next_protected = state.protected_links + (if protected { 1 } else { 0 })
+            let protected_delta = if protected && state.protected_links == 0 {
+                state.physical_bytes
+            } else {
+                0
+            }
+            let _ = groups.insert(entry.dedup_group, CasDedupGroupState {
+                physical_bytes: state.physical_bytes,
+                live_links: state.live_links + 1,
+                protected_links: next_protected,
+            })
+            return CasGroupCharge {
+                physical_delta: 0,
+                protected_delta: protected_delta,
+            }
+        },
+        None => {
+            let _ = groups.insert(entry.dedup_group, CasDedupGroupState {
+                physical_bytes: entry.physical_bytes,
+                live_links: 1,
+                protected_links: if protected { 1 } else { 0 },
+            })
+            return CasGroupCharge {
+                physical_delta: entry.physical_bytes,
+                protected_delta: if protected { entry.physical_bytes } else { 0 },
+            }
+        },
+    }
+}
+
+// Decrement the live link count for an evicted entry and return the physical
+// bytes reclaimed (non-zero only for independent entries or the last live link
+// of a non-zero `dedup_group`).
+fn cas_release_entry_group(
+    groups: DomainMap[i64, CasDedupGroupState],
+    victim: CasQuotaEntry
+) -> i64 {
+    if victim.dedup_group == 0 {
+        return victim.physical_bytes
+    }
+    match groups.get(victim.dedup_group) {
+        Some(state) => {
+            let next_live = state.live_links - 1
+            let _ = groups.insert(victim.dedup_group, CasDedupGroupState {
+                physical_bytes: state.physical_bytes,
+                live_links: next_live,
+                protected_links: state.protected_links,
+            })
+            if next_live == 0 {
+                return state.physical_bytes
+            }
+            return 0
+        },
+        None => {
+            return 0
+        },
+    }
 }
 
 // Materialize published records into the quota/GC entry form. A record whose
@@ -178,21 +351,15 @@ pub fn cas_entries_from_published(
     now_epoch_ms: i64
 ) -> DomainVec[CasQuotaEntry] {
     let entries = DomainVec[CasQuotaEntry].new()
+    let lease_index = cas_build_active_lease_index(leases, now_epoch_ms)
+    defer cas_active_lease_index_destroy(lease_index)
     let mut i: i64 = 0
     while i < published.len() {
         let record = published.index_get(i)
-        let mut pin = CAS_PIN_NONE
-        let mut active_readers: i64 = 0
-        let mut k: i64 = 0
-        while k < leases.len() {
-            let lease = leases.index_get(k)
-            if lease.action_key_hi == record.digest_hi && lease.action_key_lo == record.digest_lo &&
-                (lease.deadline_epoch_ms <= 0 || now_epoch_ms < lease.deadline_epoch_ms) {
-                pin = CAS_PIN_ACTIVE_WORKTREE_LEASE
-                active_readers += 1
-            }
-            k += 1
-        }
+        let active_readers = cas_active_lease_index_count_for(
+            lease_index, record.digest_hi, record.digest_lo
+        )
+        let pin = if active_readers > 0 { CAS_PIN_ACTIVE_WORKTREE_LEASE } else { CAS_PIN_NONE }
         entries.push(CasQuotaEntry {
             object_id: record.action_key_hi,
             action_key_hi: record.digest_hi,
@@ -260,8 +427,10 @@ pub fn cas_audit_quota(
     min_free_space_bytes: i64
 ) -> CasQuotaAudit {
     let categories = DomainVec[CasCategoryBytes].new()
-    let seen_groups = DomainVec[i64].new()
-    defer seen_groups.drop()
+    let lease_index = cas_build_active_lease_index(leases, now_epoch_ms)
+    defer cas_active_lease_index_destroy(lease_index)
+    let groups = DomainMap[i64, CasDedupGroupState].new()
+    defer groups.drop()
     let mut logical: i64 = 0
     let mut physical: i64 = 0
     let mut pinned: i64 = 0
@@ -275,28 +444,16 @@ pub fn cas_audit_quota(
         if !entry.retired {
             logical += entry.logical_bytes
             files += 1
-            let protected = cas_entry_is_protected(entry, leases, now_epoch_ms)
-            let mut duplicate = false
-            if entry.dedup_group != 0 {
-                let mut k: i64 = 0
-                while k < seen_groups.len() {
-                    if seen_groups.index_get(k) == entry.dedup_group {
-                        duplicate = true
-                        break
-                    }
-                    k += 1
-                }
-                if !duplicate { seen_groups.push(entry.dedup_group) }
-            }
-            let physical_charge = if duplicate { 0 } else { entry.physical_bytes }
-            if !duplicate {
-                physical += physical_charge
-                if protected { pinned += physical_charge }
-                if entry.category_bit == CAS_CAT_SCRATCH { scratch += physical_charge }
-                if entry.category_bit == CAS_CAT_TOOLCHAIN_PIN { toolchain += physical_charge }
+            let protected = cas_entry_is_protected_indexed(entry, lease_index)
+            let charge = cas_account_entry_group(groups, entry, protected)
+            physical += charge.physical_delta
+            pinned += charge.protected_delta
+            if charge.physical_delta > 0 {
+                if entry.category_bit == CAS_CAT_SCRATCH { scratch += charge.physical_delta }
+                if entry.category_bit == CAS_CAT_TOOLCHAIN_PIN { toolchain += charge.physical_delta }
             }
             cas_category_charge(
-                categories, entry.category_bit, entry.logical_bytes, physical_charge, 1
+                categories, entry.category_bit, entry.logical_bytes, charge.physical_delta, 1
             )
         }
         i += 1
@@ -310,7 +467,7 @@ pub fn cas_audit_quota(
         scratch_peak_bytes: scratch,
         toolchain_pinned_bytes: toolchain,
         active_file_count: files,
-        active_lease_count: cas_active_lease_count(leases, now_epoch_ms),
+        active_lease_count: lease_index.active_count,
         prefetch_halted: over_soft || low_disk,
         categories: categories,
     }
@@ -351,6 +508,10 @@ pub fn cas_sliding_gc(
     dry_run: bool
 ) -> CasSlidingGcResult {
     let quota = if hard_quota_bytes > 0 { hard_quota_bytes } else { CAS_GC_DEFAULT_QUOTA_BYTES }
+    let lease_index = cas_build_active_lease_index(leases, now_epoch_ms)
+    defer cas_active_lease_index_destroy(lease_index)
+    let groups = DomainMap[i64, CasDedupGroupState].new()
+    defer groups.drop()
     let candidates = DomainVec[i64].new()
     defer candidates.drop()
     let mut total: i64 = 0
@@ -360,10 +521,12 @@ pub fn cas_sliding_gc(
     while i < entries.len() {
         let entry = entries.index_get(i)
         if !entry.retired {
-            total += entry.physical_bytes
-            if cas_entry_is_protected(entry, leases, now_epoch_ms) {
+            let protected = cas_entry_is_protected_indexed(entry, lease_index)
+            let charge = cas_account_entry_group(groups, entry, protected)
+            total += charge.physical_delta
+            protected_bytes += charge.protected_delta
+            if protected {
                 protected_entries += 1
-                protected_bytes += entry.physical_bytes
             } else {
                 candidates.push(i)
             }
@@ -398,8 +561,9 @@ pub fn cas_sliding_gc(
                 retired: true,
             })
         }
-        remaining -= victim.physical_bytes
-        evicted_bytes += victim.physical_bytes
+        let released = cas_release_entry_group(groups, victim)
+        remaining -= released
+        evicted_bytes += released
         evicted_count += 1
         k += 1
     }
@@ -419,7 +583,7 @@ pub fn cas_sliding_gc(
         evicted_bytes: evicted_bytes,
         protected_entries: protected_entries,
         protected_bytes: protected_bytes,
-        active_lease_count: cas_active_lease_count(leases, now_epoch_ms),
+        active_lease_count: lease_index.active_count,
     }
 }
 

@@ -1,0 +1,377 @@
+//! Conformance tests for `QueryDb` disk-refresh file identity validation and
+//! genuine BLAKE3 digest contract (R15-05).
+package kova_query_refresh_tests
+
+import stage1.kova_query_graph.{
+    QueryDb, QueryFileStat,
+    qdb_i64, query_stat_file, query_hash_fnv64, query_hash_blake3_hex,
+    query_stat_has_trusted_identity,
+}
+import std.process.{Cmd}
+
+extern "C" fn keel_make_temp_dir(prefix: String) -> String
+extern "C" fn keel_write_file(path: String, content: String) -> i64
+extern "C" fn keel_remove_file(path: String) -> i64
+extern "C" fn keel_remove_dir(path: String) -> i64
+
+fn run_cmd3(bin: String, a1: String, a2: String, a3: String) -> bool {
+    let cmd = Cmd.new(bin) catch { return false }
+    let res = cmd.arg(a1).arg(a2).arg(a3).output_checked() catch { return false }
+    res.drop()
+    return true
+}
+
+fn replace_preserving_mtime(target: String, staging: String, new_content: String) -> bool {
+    if unsafe { keel_write_file(staging, new_content) } != 0 { return false }
+    if !run_cmd3("touch", "-r", target, staging) { return false }
+    if !run_cmd3("mv", "-f", staging, target) { return false }
+    return true
+}
+
+// ── Test 1: Same-length replacement preserving mtime ──────────────────────────
+
+@test("1. Same-length content replacement preserving mtime refreshes and updates digests")
+fn test_same_length_replacement_preserving_mtime() {
+    let tmp = unsafe { keel_make_temp_dir("kova-qref-mtime-") }
+    assert_msg(tmp != "", "temp dir creation failed")
+    let path = tmp + "/mod.kova"
+    let staging = tmp + "/mod.kova.next"
+    defer {
+        let _f = unsafe { keel_remove_file(path) }
+        let _s = unsafe { keel_remove_file(staging) }
+        let _d = unsafe { keel_remove_dir(tmp) }
+    }
+
+    let v1 = "package qref.eq\npub fn answer() -> i64 { return 101 }\n"
+    let v2 = "package qref.eq\npub fn answer() -> i64 { return 202 }\n"
+    assert_eq(str_len(v1), str_len(v2))
+    assert_eq(unsafe { keel_write_file(path, v1) }, 0)
+
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let fid = db.register_file(path, v1, 0, -1)
+    let r0 = db.refresh_file_from_disk(fid) catch {
+        assert_msg(false, "initial refresh failed")
+        return
+    }
+    assert(!r0)
+    let before = db.files.index_get(qdb_i64(fid))
+    assert(before.has_identity)
+    assert_eq(str_len(before.blake3_hex), 64)
+    let rev_before = db.revision()
+
+    // Replace file with equal-length different bytes while preserving exact mtime.
+    assert_msg(replace_preserving_mtime(path, staging, v2), "replace_preserving_mtime failed")
+    let st_after = query_stat_file(path)
+    assert(st_after.exists)
+    assert_eq(st_after.size, before.size)
+    assert_eq(st_after.mtime_ns, before.mtime_ns)
+
+    let r1 = db.refresh_file_from_disk(fid) catch {
+        assert_msg(false, "refresh after replacement failed")
+        return
+    }
+    assert_msg(r1, "refresh_file_from_disk must detect same-length mtime-preserving replacement")
+
+    let after = db.files.index_get(qdb_i64(fid))
+    assert_eq(after.content, v2)
+    assert_eq(after.content_hash, query_hash_fnv64(v2))
+    assert_msg(after.content_hash != before.content_hash, "content_hash must change")
+    assert_eq(after.blake3_hex, query_hash_blake3_hex(v2))
+    assert_msg(after.blake3_hex != before.blake3_hex, "blake3_hex must change")
+    assert_eq(str_len(after.blake3_hex), 64)
+    assert_eq(db.revision(), rev_before + 1)
+    assert_eq(after.revision, rev_before + 1)
+    assert(after.has_identity)
+    assert_eq(after.inode, st_after.inode)
+}
+
+// ── Test 2: Inode changes while content stays identical ───────────────────────
+
+@test("2. Inode change with identical content updates identity without bumping revision")
+fn test_inode_change_same_content_preserves_revision() {
+    let tmp = unsafe { keel_make_temp_dir("kova-qref-ino-") }
+    assert_msg(tmp != "", "temp dir creation failed")
+    let path = tmp + "/same.kova"
+    let staging = tmp + "/same.kova.next"
+    defer {
+        let _f = unsafe { keel_remove_file(path) }
+        let _s = unsafe { keel_remove_file(staging) }
+        let _d = unsafe { keel_remove_dir(tmp) }
+    }
+
+    let v1 = "package qref.ino\npub fn keep() -> i64 { return 7 }\n"
+    assert_eq(unsafe { keel_write_file(path, v1) }, 0)
+
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let fid = db.register_file(path, v1, 0, -1)
+    let r0 = db.refresh_file_from_disk(fid) catch {
+        assert_msg(false, "initial refresh failed")
+        return
+    }
+    assert(!r0)
+    let before = db.files.index_get(qdb_i64(fid))
+    assert(before.has_identity)
+    let rev_before = db.revision()
+
+    // Atomic replacement with identical content produces a new inode.
+    assert_eq(unsafe { keel_write_file(staging, v1) }, 0)
+    assert_msg(run_cmd3("mv", "-f", staging, path), "mv replacement failed")
+    let st_after = query_stat_file(path)
+    assert(st_after.exists)
+    assert_msg(st_after.inode != before.inode, "expected new inode after atomic rename")
+
+    let r1 = db.refresh_file_from_disk(fid) catch {
+        assert_msg(false, "refresh after inode change failed")
+        return
+    }
+    assert(!r1)
+    assert_eq(db.revision(), rev_before)
+
+    let after = db.files.index_get(qdb_i64(fid))
+    assert_eq(after.revision, before.revision)
+    assert_eq(after.content_hash, before.content_hash)
+    assert_eq(after.blake3_hex, before.blake3_hex)
+    assert(after.has_identity)
+    assert_eq(after.inode, st_after.inode)
+    assert_eq(after.ctime_ns, st_after.ctime_ns)
+}
+
+// ── Test 3: Consecutive refreshes with identical content ──────────────────────
+
+@test("3. Consecutive refreshes on unchanged file return false")
+fn test_consecutive_refresh_unchanged_returns_false() {
+    let tmp = unsafe { keel_make_temp_dir("kova-qref-same-") }
+    assert_msg(tmp != "", "temp dir creation failed")
+    let path = tmp + "/steady.kova"
+    defer {
+        let _f = unsafe { keel_remove_file(path) }
+        let _d = unsafe { keel_remove_dir(tmp) }
+    }
+
+    let v1 = "package qref.steady\npub fn steady() -> i64 { return 42 }\n"
+    assert_eq(unsafe { keel_write_file(path, v1) }, 0)
+
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let fid = db.register_file(path, v1, 0, -1)
+    let rev0 = db.revision()
+
+    let r1 = db.refresh_file_from_disk(fid) catch { assert_msg(false, "refresh 1 failed"); return }
+    assert(!r1)
+    assert(db.files.index_get(qdb_i64(fid)).has_identity)
+
+    let r2 = db.refresh_file_from_disk(fid) catch { assert_msg(false, "refresh 2 failed"); return }
+    assert(!r2)
+
+    let r3 = db.refresh_file_from_disk(fid) catch { assert_msg(false, "refresh 3 failed"); return }
+    assert(!r3)
+    assert_eq(db.revision(), rev0)
+}
+
+// ── Test 4: Unknown initial identity conservatively verifies on first refresh ─
+
+@test("4. Unknown initial identity forces conservative verification on first refresh")
+fn test_unknown_initial_identity_verifies_conservatively() {
+    let tmp = unsafe { keel_make_temp_dir("kova-qref-init-") }
+    assert_msg(tmp != "", "temp dir creation failed")
+    let path = tmp + "/init.kova"
+    defer {
+        let _f = unsafe { keel_remove_file(path) }
+        let _d = unsafe { keel_remove_dir(tmp) }
+    }
+
+    let disk_v1 = "package qref.init\npub fn val() -> i64 { return 111 }\n"
+    let stale_v0 = "package qref.init\npub fn val() -> i64 { return 000 }\n"
+    assert_eq(str_len(disk_v1), str_len(stale_v0))
+    assert_eq(unsafe { keel_write_file(path, disk_v1) }, 0)
+
+    let st = query_stat_file(path)
+    assert(query_stat_has_trusted_identity(st))
+
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    // Even when caller supplies matching mtime_ns and size, register_file has no trusted identity.
+    let fid = db.register_file(path, stale_v0, st.mtime_ns, st.size)
+    assert(!db.files.index_get(qdb_i64(fid)).has_identity)
+
+    let changed = db.refresh_file_from_disk(fid) catch {
+        assert_msg(false, "first refresh failed")
+        return
+    }
+    assert_msg(changed, "first refresh with unknown identity must read disk and detect divergence")
+    let after = db.files.index_get(qdb_i64(fid))
+    assert_eq(after.content, disk_v1)
+    assert_eq(after.blake3_hex, query_hash_blake3_hex(disk_v1))
+    assert(after.has_identity)
+    assert_eq(after.inode, st.inode)
+}
+
+// ── Test 5: In-memory update clears prior disk identity ───────────────────────
+
+@test("5. In-memory update_file_text does not reuse stale disk identity")
+fn test_in_memory_update_clears_disk_identity() {
+    let tmp = unsafe { keel_make_temp_dir("kova-qref-mem-") }
+    assert_msg(tmp != "", "temp dir creation failed")
+    let path = tmp + "/mem.kova"
+    defer {
+        let _f = unsafe { keel_remove_file(path) }
+        let _d = unsafe { keel_remove_dir(tmp) }
+    }
+
+    let disk_v1 = "package qref.mem\npub fn mem() -> i64 { return 123 }\n"
+    let mem_v2 = "package qref.mem\npub fn mem() -> i64 { return 456 }\n"
+    assert_eq(str_len(disk_v1), str_len(mem_v2))
+    assert_eq(unsafe { keel_write_file(path, disk_v1) }, 0)
+
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let fid = db.register_file(path, disk_v1, 0, -1)
+    let r0 = db.refresh_file_from_disk(fid) catch { assert_msg(false, "initial refresh failed"); return }
+    assert(!r0)
+    let synced = db.files.index_get(qdb_i64(fid))
+    assert(synced.has_identity)
+
+    // In-memory edit passing the old disk mtime/size must invalidate the cached disk identity.
+    assert(db.update_file_text(fid, mem_v2, synced.mtime_ns, synced.size))
+    let edited = db.files.index_get(qdb_i64(fid))
+    assert(!edited.has_identity)
+    assert_eq(edited.inode, 0)
+    assert_eq(edited.ctime_ns, 0)
+    assert_eq(edited.blake3_hex, query_hash_blake3_hex(mem_v2))
+
+    // Refreshing from disk must not fast-path on stale disk metadata; it must restore disk_v1.
+    let r1 = db.refresh_file_from_disk(fid) catch { assert_msg(false, "disk resync failed"); return }
+    assert_msg(r1, "refresh after in-memory edit must detect disk divergence")
+    let resynced = db.files.index_get(qdb_i64(fid))
+    assert_eq(resynced.content, disk_v1)
+    assert_eq(resynced.blake3_hex, query_hash_blake3_hex(disk_v1))
+    assert(resynced.has_identity)
+}
+
+// ── Test 6: Known BLAKE3 test vectors & QueryFileStat defaults ────────────────
+
+@test("6. Known BLAKE3 test vectors and FileTextEntry blake3_hex contract")
+fn test_blake3_known_vectors() {
+    let empty_expected = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    let abc_expected = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+
+    let h_empty = query_hash_blake3_hex("")
+    let h_abc = query_hash_blake3_hex("abc")
+    assert_eq(str_len(h_empty), 64)
+    assert_eq(str_len(h_abc), 64)
+    assert_eq(h_empty, empty_expected)
+    assert_eq(h_abc, abc_expected)
+
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let fid = db.register_file("virtual/vec.kova", "", 0, 0)
+    let e0 = db.files.index_get(qdb_i64(fid))
+    assert_eq(str_len(e0.blake3_hex), 64)
+    assert_eq(e0.blake3_hex, empty_expected)
+    assert_eq(e0.content_hash, query_hash_fnv64(""))
+
+    assert(db.update_file_text(fid, "abc", 0, -1))
+    let e1 = db.files.index_get(qdb_i64(fid))
+    assert_eq(str_len(e1.blake3_hex), 64)
+    assert_eq(e1.blake3_hex, abc_expected)
+    assert_eq(e1.content_hash, query_hash_fnv64("abc"))
+
+    // Existing 3-field QueryFileStat literal construction remains compatible via defaults.
+    let compat = QueryFileStat { exists: false, size: 0, mtime_ns: 0 }
+    assert(!compat.exists)
+    assert(!compat.has_identity)
+    assert_eq(compat.device, 0)
+    assert_eq(compat.inode, 0)
+    assert_eq(compat.ctime_ns, 0)
+    assert_eq(compat.mode, 0)
+}
+
+// ── Test 7: Re-querying AST after disk change does not reuse stale AST ────────
+
+@test("7. Re-querying AST after mtime-preserving file replacement recomputes AST")
+fn test_ast_requery_after_disk_change() {
+    let tmp = unsafe { keel_make_temp_dir("kova-qref-ast-") }
+    assert_msg(tmp != "", "temp dir creation failed")
+    let path = tmp + "/ast_mod.kova"
+    let staging = tmp + "/ast_mod.kova.next"
+    defer {
+        let _f = unsafe { keel_remove_file(path) }
+        let _s = unsafe { keel_remove_file(staging) }
+        let _d = unsafe { keel_remove_dir(tmp) }
+    }
+
+    let v1 = "package qref.ast\npub fn compute() -> i64 { return 100 }\n"
+    let v2 = "package qref.ast\npub fn compute() -> i64 { return 999 }\n"
+    assert_eq(str_len(v1), str_len(v2))
+    assert_eq(unsafe { keel_write_file(path, v1) }, 0)
+
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let fid = db.register_file(path, v1, 0, -1)
+    let r0 = db.refresh_file_from_disk(fid) catch { assert_msg(false, "initial refresh failed"); return }
+    assert(!r0)
+
+    let ast1 = db.query_file_ast(fid)
+    assert_msg(ast1 != 0, "initial AST digest must be non-zero")
+    assert_eq(db.stats().ast_recomputes, 1)
+
+    assert_msg(replace_preserving_mtime(path, staging, v2), "replace_preserving_mtime failed")
+    let r1 = db.refresh_file_from_disk(fid) catch { assert_msg(false, "refresh after edit failed"); return }
+    assert(r1)
+
+    let ast2 = db.query_file_ast(fid)
+    assert_msg(ast2 != ast1, "AST digest must change after disk replacement")
+    assert_eq(db.stats().ast_recomputes, 2)
+}
+
+// ── Test 8: Symlink lstat identity is never bound to target content ───────────
+
+@test("8. Symlink target edits are not masked by unchanged symlink lstat identity")
+fn test_symlink_does_not_bind_lstat_identity() {
+    let tmp = unsafe { keel_make_temp_dir("kova-qref-sym-") }
+    assert_msg(tmp != "", "temp dir creation failed")
+    let target = tmp + "/target.kova"
+    let link = tmp + "/link.kova"
+    defer {
+        let _l = unsafe { keel_remove_file(link) }
+        let _t = unsafe { keel_remove_file(target) }
+        let _d = unsafe { keel_remove_dir(tmp) }
+    }
+
+    let v1 = "package qref.sym\npub fn sym_val() -> i64 { return 11 }\n"
+    let v2 = "package qref.sym\npub fn sym_val() -> i64 { return 22 }\n"
+    assert_eq(str_len(v1), str_len(v2))
+    assert_eq(unsafe { keel_write_file(target, v1) }, 0)
+    assert_msg(run_cmd3("ln", "-s", target, link), "ln -s failed")
+
+    let link_st = query_stat_file(link)
+    assert(link_st.exists)
+    assert(!link_st.has_identity)
+    assert(!query_stat_has_trusted_identity(link_st))
+
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let fid = db.register_file(link, v1, 0, -1)
+    let r0 = db.refresh_file_from_disk(fid) catch { assert_msg(false, "symlink refresh 0 failed"); return }
+    assert(!r0)
+    assert(!db.files.index_get(qdb_i64(fid)).has_identity)
+
+    // Mutate target directly; symlink's own lstat metadata does not change.
+    assert_eq(unsafe { keel_write_file(target, v2) }, 0)
+    let r1 = db.refresh_file_from_disk(fid) catch { assert_msg(false, "symlink refresh 1 failed"); return }
+    assert_msg(r1, "refresh through symlink must detect target content change")
+    let after = db.files.index_get(qdb_i64(fid))
+    assert_eq(after.content, v2)
+    assert_eq(after.blake3_hex, query_hash_blake3_hex(v2))
+    assert(!after.has_identity)
+}

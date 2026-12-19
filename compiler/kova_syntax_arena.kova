@@ -25,6 +25,7 @@ pub const MAX_EXPR_DEPTH: i64 = 256
 pub const MAX_TYPE_DEPTH: i64 = 128
 pub const MAX_STMT_DEPTH: i64 = 256
 pub const MAX_PAT_DEPTH: i64 = 128
+pub const MAX_TEMPLATE_DEPTH: i64 = 128
 
 // ── Error Recovery Node Kinds (1..9) ──────────────────────────────────────────
 
@@ -486,6 +487,13 @@ pub struct SynLexPos {
     col: i64,
 }
 
+struct SynLexStep {
+    end: i64,
+    line: i64,
+    col: i64,
+    scan_work: i64,
+}
+
 pub fn syn_pos_after(src: String, len: i64, start: i64, end: i64, line: i64, col: i64) -> SynLexPos {
     let mut cur_line = line
     let mut cur_col = col
@@ -643,13 +651,25 @@ pub fn syn_lex_char(stream: SyntaxTokenStream, file_id: u16, src: String, len: i
     return end
 }
 
-pub fn syn_lex_template_hole(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, start: i64, line: i64, col: i64) -> i64 {
+fn syn_lex_template_hole_step(
+    stream: SyntaxTokenStream,
+    file_id: u16,
+    src: String,
+    len: i64,
+    start: i64,
+    line: i64,
+    col: i64,
+    template_depth: i64,
+) -> SynLexStep {
     let delimiters = DomainVec[i64].with_capacity(8)
     defer delimiters.destroy()
     let mut depth: i64 = 0
     let first = stream.len()
+    let errors_before = stream.lex_diagnostics.len()
     let mut i = start
-    let mut loc = SynLexPos { line: line, col: col }
+    let mut cur_line = line
+    let mut cur_col = col
+    let mut scan_work: i64 = 0
     while syn_scan_at(src, len, i) >= 0 && !syn_is_newline(syn_scan_at(src, len, i)) {
         let byte = syn_scan_at(src, len, i)
         if depth == 0 && (byte == BYTE_RBRACE ||
@@ -669,9 +689,16 @@ pub fn syn_lex_template_hole(stream: SyntaxTokenStream, file_id: u16, src: Strin
                 spec = str_slice(src, spec_start, i)
             }
             if syn_scan_at(src, len, i) == BYTE_RBRACE {
-                stream.push(TOK_TEMPLATE_HOLE_END, spec, loc.line, loc.col + i - boundary, i)
-                return i + 1
+                let end_col = cur_col + i - boundary
+                stream.push(TOK_TEMPLATE_HOLE_END, spec, cur_line, end_col, i)
+                return SynLexStep {
+                    end: i + 1,
+                    line: cur_line,
+                    col: end_col + 1,
+                    scan_work: scan_work,
+                }
             }
+            cur_col += i - boundary
             break
         }
         if byte == TOK_LPAREN || byte == TOK_LBRACKET || byte == BYTE_LBRACE {
@@ -686,85 +713,178 @@ pub fn syn_lex_template_hole(stream: SyntaxTokenStream, file_id: u16, src: Strin
         } else if byte == TOK_RPAREN || byte == TOK_RBRACKET || byte == BYTE_RBRACE {
             if depth == 0 || delimiters.index_get(depth - 1) != byte {
                 stream.add_error(file_id, "E0831", "unbalanced delimiter in interpolation hole")
-                return i + 1
+                return SynLexStep {
+                    end: i + 1,
+                    line: cur_line,
+                    col: cur_col + 1,
+                    scan_work: scan_work,
+                }
             }
             depth -= 1
         } else if byte == BYTE_DQUOTE && syn_quoted_end(src, len, i) < 0 {
             break
         }
-        let end = syn_lex_token(stream, file_id, src, len, i, loc.line, loc.col)
-        loc = syn_pos_after(src, len, i, end, loc.line, loc.col)
-        i = end
+        let step = syn_lex_token_step(stream, file_id, src, len, i, cur_line, cur_col, template_depth)
+        i = step.end
+        cur_line = step.line
+        cur_col = step.col
+        scan_work += step.scan_work
     }
-    stream.add_error(file_id, "E0830", "unclosed interpolation hole")
-    return i
+    if stream.lex_diagnostics.len() == errors_before {
+        stream.add_error(file_id, "E0830", "unclosed interpolation hole")
+    }
+    return SynLexStep {
+        end: i,
+        line: cur_line,
+        col: cur_col,
+        scan_work: scan_work,
+    }
 }
 
-pub fn syn_lex_template(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, quote: i64, tag: String, line: i64, col: i64) -> i64 {
+pub fn syn_lex_template_hole(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, start: i64, line: i64, col: i64) -> i64 {
+    return syn_lex_template_hole_step(stream, file_id, src, len, start, line, col, 1).end
+}
+
+fn syn_lex_template_step(
+    stream: SyntaxTokenStream,
+    file_id: u16,
+    src: String,
+    len: i64,
+    quote: i64,
+    tag: String,
+    line: i64,
+    col: i64,
+    template_depth: i64,
+) -> SynLexStep {
+    if template_depth >= MAX_TEMPLATE_DEPTH {
+        stream.add_error(file_id, "E0830", "template nesting exceeds maximum depth")
+        let mut skip = quote + 1
+        while syn_scan_at(src, len, skip) >= 0 && !syn_is_newline(syn_scan_at(src, len, skip)) {
+            skip += 1
+        }
+        let skipped = skip - quote
+        return SynLexStep {
+            end: skip,
+            line: line,
+            col: col + skipped,
+            scan_work: skipped,
+        }
+    }
     stream.push(TOK_TEMPLATE_START, tag, line, col, quote - str_len(tag))
     let mut i = quote + 1
     let mut part = buf_new()
     let mut part_start = i
-    let mut loc = SynLexPos { line: line, col: col + 1 }
-    let mut part_loc = loc
+    let mut cur_line = line
+    let mut cur_col = col + 1
+    let mut part_line = cur_line
+    let mut part_col = cur_col
+    let mut scan_work: i64 = 0
     let errors_before = stream.lex_diagnostics.len()
     while syn_scan_at(src, len, i) >= 0 && !syn_is_newline(syn_scan_at(src, len, i)) {
         let byte = syn_scan_at(src, len, i)
         let next = syn_scan_at(src, len, i + 1)
-        let previous = i
         if byte == BYTE_DQUOTE {
-            stream.push(TOK_TEMPLATE_TEXT, buf_as_str(part), part_loc.line, part_loc.col, part_start)
-            stream.push(TOK_TEMPLATE_END, "", loc.line, loc.col, i)
-            return i + 1
+            stream.push(TOK_TEMPLATE_TEXT, buf_as_str(part), part_line, part_col, part_start)
+            stream.push(TOK_TEMPLATE_END, "", cur_line, cur_col, i)
+            return SynLexStep {
+                end: i + 1,
+                line: cur_line,
+                col: cur_col + 1,
+                scan_work: scan_work,
+            }
         } else if byte == BYTE_BACKSLASH && next >= 0 && !syn_is_newline(next) {
             buf_push_byte(part, byte)
             buf_push_byte(part, next)
             i += 2
+            cur_col += 2
         } else if (byte == BYTE_LBRACE || byte == BYTE_RBRACE) && byte == next {
             buf_push_byte(part, byte)
             i += 2
+            cur_col += 2
         } else if byte == BYTE_LBRACE {
-            stream.push(TOK_TEMPLATE_TEXT, buf_as_str(part), part_loc.line, part_loc.col, part_start)
-            stream.push(TOK_TEMPLATE_HOLE, "", loc.line, loc.col, i)
-            i = syn_lex_template_hole(stream, file_id, src, len, i + 1, loc.line, loc.col + 1)
+            stream.push(TOK_TEMPLATE_TEXT, buf_as_str(part), part_line, part_col, part_start)
+            stream.push(TOK_TEMPLATE_HOLE, "", cur_line, cur_col, i)
+            let hole = syn_lex_template_hole_step(
+                stream,
+                file_id,
+                src,
+                len,
+                i + 1,
+                cur_line,
+                cur_col + 1,
+                template_depth + 1,
+            )
+            i = hole.end
+            cur_line = hole.line
+            cur_col = hole.col
+            scan_work += hole.scan_work
             if stream.lex_diagnostics.len() != errors_before {
+                let skip_start = i
                 while syn_scan_at(src, len, i) >= 0 && !syn_is_newline(syn_scan_at(src, len, i)) {
                     i += 1
                 }
-                return i
+                let skipped = i - skip_start
+                return SynLexStep {
+                    end: i,
+                    line: cur_line,
+                    col: cur_col + skipped,
+                    scan_work: scan_work + skipped,
+                }
             }
             part = buf_new()
             part_start = i
-            part_loc = syn_pos_after(src, len, previous, i, loc.line, loc.col)
+            part_line = cur_line
+            part_col = cur_col
         } else if byte == BYTE_RBRACE {
             stream.add_error(file_id, "E0830", "stray `}` in template")
             i += 1
+            cur_col += 1
         } else {
             buf_push_byte(part, byte)
             i += 1
+            cur_col += 1
         }
-        loc = syn_pos_after(src, len, previous, i, loc.line, loc.col)
     }
     stream.add_error(file_id, "E0830", "unterminated template string")
-    return i
+    return SynLexStep {
+        end: i,
+        line: cur_line,
+        col: cur_col,
+        scan_work: scan_work,
+    }
 }
 
-pub fn syn_lex_token(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, start: i64, line: i64, col: i64) -> i64 {
+pub fn syn_lex_template(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, quote: i64, tag: String, line: i64, col: i64) -> i64 {
+    return syn_lex_template_step(stream, file_id, src, len, quote, tag, line, col, 0).end
+}
+
+fn syn_lex_token_step(
+    stream: SyntaxTokenStream,
+    file_id: u16,
+    src: String,
+    len: i64,
+    start: i64,
+    line: i64,
+    col: i64,
+    template_depth: i64,
+) -> SynLexStep {
     let c = syn_scan_at(src, len, start)
     let next = syn_scan_at(src, len, start + 1)
     let mut i = start + 1
     if c == BYTE_SPACE || c == BYTE_TAB {
-        return i
+        return SynLexStep { end: i, line: line, col: col + 1, scan_work: 0 }
     }
     if c == BYTE_SLASH && next == BYTE_SLASH {
         i += 1
         while syn_scan_at(src, len, i) >= 0 && !syn_is_newline(syn_scan_at(src, len, i)) {
             i += 1
         }
-        return i
+        return SynLexStep { end: i, line: line, col: col + (i - start), scan_work: 0 }
     }
     if c == BYTE_SLASH && next == BYTE_STAR {
-        return syn_lex_block_comment(stream, file_id, src, len, start)
+        let end = syn_lex_block_comment(stream, file_id, src, len, start)
+        let pos = syn_pos_after(src, len, start, end, line, col)
+        return SynLexStep { end: end, line: pos.line, col: pos.col, scan_work: end - start }
     }
     if syn_is_alpha(c) {
         while syn_is_alnum(syn_scan_at(src, len, i)) {
@@ -772,7 +892,7 @@ pub fn syn_lex_token(stream: SyntaxTokenStream, file_id: u16, src: String, len: 
         }
         let word = str_slice(src, start, i)
         if syn_scan_at(src, len, i) == BYTE_DQUOTE && str_eq(word, "f") {
-            return syn_lex_template(stream, file_id, src, len, i, word, line, col + i - start)
+            return syn_lex_template_step(stream, file_id, src, len, i, word, line, col + i - start, template_depth)
         }
         let mut kind = TOK_IDENT
         if str_eq(word, "orelse") {
@@ -789,12 +909,16 @@ pub fn syn_lex_token(stream: SyntaxTokenStream, file_id: u16, src: String, len: 
         let end = syn_quoted_end(src, len, start)
         if end < 0 {
             stream.add_error(file_id, "E0002", "unterminated string literal")
-            return -end
+            let stop = -end
+            return SynLexStep { end: stop, line: line, col: col + (stop - start), scan_work: 0 }
         }
         stream.push(TOK_STR, str_slice(src, start + 1, end), line, col, start)
-        return end + 1
+        let stop = end + 1
+        return SynLexStep { end: stop, line: line, col: col + (stop - start), scan_work: 0 }
     } else if c < BYTE_SPACE {
         stream.add_error(file_id, "E0001", "invalid source character")
+        let pos = syn_pos_after(src, len, start, i, line, col)
+        return SynLexStep { end: i, line: pos.line, col: pos.col, scan_work: i - start }
     } else {
         let compound = syn_compound_kind(c, next, syn_scan_at(src, len, start + 2))
         if compound != TOK_EOF {
@@ -805,17 +929,21 @@ pub fn syn_lex_token(stream: SyntaxTokenStream, file_id: u16, src: String, len: 
             stream.push(c, str_slice(src, start, i), line, col, start)
         }
     }
-    return i
+    return SynLexStep { end: i, line: line, col: col + (i - start), scan_work: 0 }
 }
 
-pub fn lex_syntax_source(src: String, file: String, file_id: u16) -> SyntaxTokenStream {
-    let stream = SyntaxTokenStream.new(file)
+pub fn syn_lex_token(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, start: i64, line: i64, col: i64) -> i64 {
+    return syn_lex_token_step(stream, file_id, src, len, start, line, col, 0).end
+}
+
+fn syn_lex_source_into(stream: SyntaxTokenStream, src: String, file_id: u16) -> i64 {
     let n = str_len(src)
     let mut i: i64 = 0
     let mut line: i64 = 1
     let mut col: i64 = 1
+    let mut scan_work: i64 = 0
     while i < n {
-        let mut start = i
+        let start = i
         let mut c = syn_scan_at(src, n, i)
         while c == BYTE_SPACE || c == BYTE_TAB {
             i += 1
@@ -824,7 +952,6 @@ pub fn lex_syntax_source(src: String, file: String, file_id: u16) -> SyntaxToken
         if i != start {
             col += i - start
             if i >= n { break }
-            start = i
         }
         if syn_is_newline(c) {
             i += 1
@@ -834,14 +961,27 @@ pub fn lex_syntax_source(src: String, file: String, file_id: u16) -> SyntaxToken
             line += 1
             col = 1
         } else {
-            i = syn_lex_token(stream, file_id, src, n, i, line, col)
-            let loc = syn_pos_after(src, n, start, i, line, col)
-            line = loc.line
-            col = loc.col
+            let step = syn_lex_token_step(stream, file_id, src, n, i, line, col, 0)
+            i = step.end
+            line = step.line
+            col = step.col
+            scan_work += step.scan_work
         }
     }
     stream.push(TOK_EOF, "", line, col, n)
+    return scan_work
+}
+
+pub fn lex_syntax_source(src: String, file: String, file_id: u16) -> SyntaxTokenStream {
+    let stream = SyntaxTokenStream.new(file)
+    let _work = syn_lex_source_into(stream, src, file_id)
     return stream
+}
+
+pub fn syn_lex_source_scan_work(src: String, file: String, file_id: u16) -> i64 {
+    let stream = SyntaxTokenStream.new(file)
+    defer stream.destroy()
+    return syn_lex_source_into(stream, src, file_id)
 }
 
 // ── Parser Cursor & Shared Syntax Tables ──────────────────────────────────────

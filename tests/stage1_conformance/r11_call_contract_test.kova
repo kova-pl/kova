@@ -1,0 +1,204 @@
+//! R11-01 conformance tests: HIR direct call arity and indirect call signature validation.
+//! Covers direct calls, local function pointers, closures, struct callable fields,
+//! callable return expressions, and valid generic/normal/closure/mut-arg calls.
+package r11_call_contract_tests
+
+import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
+import stage1.kova_hir_model.{TypedHir}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+import std.text.{contains}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn assert_no_hir_errors(hir: TypedHir, label: String) {
+    if hir.error_count() > 0 {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            unsafe { keel_eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg) }
+            i += 1
+        }
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+    }
+}
+
+fn assert_e0202_contains(src: String, file_name: String, file_id: u16, needle: String, label: String) {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_source_to_hir(src, file_name, file_id, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_msg(hir.diags.has_code("E0202"), label + ": expected E0202 diagnostic")
+    let msg = hir.diags.first_msg_for_code("E0202")
+    assert_msg(contains(msg, needle), label + ": expected E0202 message to contain `" + needle + "`, got: " + msg)
+}
+
+@test("1. direct call rejects too few, too many, and wrong-type arguments")
+fn test_direct_call_contracts() {
+    let base = "package demo.r11_direct\n" +
+        "fn add(a: i64, b: i64) -> i64 { return a + b }\n"
+
+    // Too few arguments: add(1)
+    assert_e0202_contains(
+        base + "fn bad_few() -> i64 { return add(1) }\n",
+        "r11_direct_few.kova", 1, "expects 2 arguments, got 1", "direct_too_few"
+    )
+
+    // Too many arguments: add(1, 2, "x")
+    assert_e0202_contains(
+        base + "fn bad_many() -> i64 { return add(1, 2, \"x\") }\n",
+        "r11_direct_many.kova", 2, "expects 2 arguments, got 3", "direct_too_many"
+    )
+
+    // Wrong argument type: add(1, "x")
+    assert_e0202_contains(
+        base + "fn bad_type() -> i64 { return add(1, \"x\") }\n",
+        "r11_direct_type.kova", 3, "argument 2 of `add` expects `i64`, got `String`", "direct_bad_type"
+    )
+}
+
+@test("2. local function pointer rejects too few, too many, and wrong-type arguments")
+fn test_local_fnptr_contracts() {
+    let base = "package demo.r11_fnptr\n" +
+        "fn add(a: i64, b: i64) -> i64 { return a + b }\n"
+
+    assert_e0202_contains(
+        base + "fn bad_few() -> i64 { let f: fn(i64, i64) -> i64 = add\n return f(1) }\n",
+        "r11_fnptr_few.kova", 4, "expects 2 arguments, got 1", "fnptr_too_few"
+    )
+
+    assert_e0202_contains(
+        base + "fn bad_many() -> i64 { let f: fn(i64, i64) -> i64 = add\n return f(1, 2, \"x\") }\n",
+        "r11_fnptr_many.kova", 5, "expects 2 arguments, got 3", "fnptr_too_many"
+    )
+
+    assert_e0202_contains(
+        base + "fn bad_type() -> i64 { let f: fn(i64, i64) -> i64 = add\n return f(1, \"x\") }\n",
+        "r11_fnptr_type.kova", 6, "argument 2 of callable `f` expects `i64`, got `String`", "fnptr_bad_type"
+    )
+}
+
+@test("3. closure rejects too few, too many, and wrong-type arguments")
+fn test_closure_contracts() {
+    let base = "package demo.r11_closure\n"
+
+    assert_e0202_contains(
+        base + "fn bad_few() -> i64 {\n" +
+            "    let base_v: i64 = 10\n" +
+            "    let c = |a: i64, b: i64| -> i64 { return base_v + a + b }\n" +
+            "    return c(1)\n" +
+            "}\n",
+        "r11_closure_few.kova", 7, "expects 2 arguments, got 1", "closure_too_few"
+    )
+
+    assert_e0202_contains(
+        base + "fn bad_many() -> i64 {\n" +
+            "    let base_v: i64 = 10\n" +
+            "    let c = |a: i64, b: i64| -> i64 { return base_v + a + b }\n" +
+            "    return c(1, 2, \"x\")\n" +
+            "}\n",
+        "r11_closure_many.kova", 8, "expects 2 arguments, got 3", "closure_too_many"
+    )
+
+    assert_e0202_contains(
+        base + "fn bad_type() -> i64 {\n" +
+            "    let base_v: i64 = 10\n" +
+            "    let c = |a: i64, b: i64| -> i64 { return base_v + a + b }\n" +
+            "    return c(1, \"x\")\n" +
+            "}\n",
+        "r11_closure_type.kova", 9, "argument 2 of callable `c` expects `i64`, got `String`", "closure_bad_type"
+    )
+}
+
+@test("4. struct callable field and callable return expression reject bad calls")
+fn test_field_and_return_callable_contracts() {
+    let field_base = "package demo.r11_field_cb\n" +
+        "struct Holder { cb: fn(i64, i64) -> i64 }\n" +
+        "fn add(a: i64, b: i64) -> i64 { return a + b }\n"
+
+    assert_e0202_contains(
+        field_base + "fn bad_field_few() -> i64 { let h = Holder { cb: add }\n return h.cb(1) }\n",
+        "r11_field_few.kova", 10, "expects 2 arguments, got 1", "field_cb_too_few"
+    )
+
+    assert_e0202_contains(
+        field_base + "fn bad_field_many() -> i64 { let h = Holder { cb: add }\n return h.cb(1, 2, 3) }\n",
+        "r11_field_many.kova", 11, "expects 2 arguments, got 3", "field_cb_too_many"
+    )
+
+    assert_e0202_contains(
+        field_base + "fn bad_field_type() -> i64 { let h = Holder { cb: add }\n return h.cb(1, \"x\") }\n",
+        "r11_field_type.kova", 12, "argument 2 of callable field `cb` expects `i64`, got `String`", "field_cb_bad_type"
+    )
+
+    let ret_base = "package demo.r11_ret_cb\n" +
+        "fn add(a: i64, b: i64) -> i64 { return a + b }\n" +
+        "fn get_adder() -> fn(i64, i64) -> i64 { return add }\n"
+
+    assert_e0202_contains(
+        ret_base + "fn bad_ret_few() -> i64 { return get_adder()(1) }\n",
+        "r11_ret_few.kova", 13, "expects 2 arguments, got 1", "ret_cb_too_few"
+    )
+
+    assert_e0202_contains(
+        ret_base + "fn bad_ret_many() -> i64 { return get_adder()(1, 2, \"x\") }\n",
+        "r11_ret_many.kova", 14, "expects 2 arguments, got 3", "ret_cb_too_many"
+    )
+
+    assert_e0202_contains(
+        ret_base + "fn bad_ret_type() -> i64 { return get_adder()(1, \"x\") }\n",
+        "r11_ret_type.kova", 15, "argument 2 of callable expression expects `i64`, got `String`", "ret_cb_bad_type"
+    )
+}
+
+@test("5. valid generic, normal, closure, callable field, return callable, and mut-arg calls pass")
+fn test_valid_call_contracts() {
+    let src = "package demo.r11_ok\n" +
+        "struct Holder { cb: fn(i64, i64) -> i64 }\n" +
+        "fn add(a: i64, b: i64) -> i64 { return a + b }\n" +
+        "fn get_adder() -> fn(i64, i64) -> i64 { return add }\n" +
+        "fn identity[T](v: T) -> T { return v }\n" +
+        "fn bump(mut x: i64, delta: i64) -> i64 {\n" +
+        "    x = x + delta\n" +
+        "    return x\n" +
+        "}\n" +
+        "pub fn run_all() -> i64 {\n" +
+        "    let a = add(1, 2)\n" +
+        "    let b = identity(a)\n" +
+        "    let c = identity[i64](b)\n" +
+        "    let fp: fn(i64, i64) -> i64 = add\n" +
+        "    let d = fp(c, 3)\n" +
+        "    let cl = |x: i64, y: i64| -> i64 { return x + y + d }\n" +
+        "    let e = cl(4, 5)\n" +
+        "    let h = Holder { cb: add }\n" +
+        "    let f = h.cb(e, 6)\n" +
+        "    let g = get_adder()(f, 7)\n" +
+        "    let mut acc: i64 = g\n" +
+        "    return bump(mut acc, 8)\n" +
+        "}\n"
+
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_source_to_hir(src, "r11_ok.kova", 16, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "r11_valid_calls")
+}
+
+@test("compare-exchange orders are optional only for the atomic intrinsics")
+fn test_atomic_default_orders() {
+    let base = "package demo.r11_atomic\n" +
+        "extern \"C\" fn __kova_atomic_cmpxchg_u64(a: usize, b: u64, c: u64, d: usize, s: u8, f: u8) -> bool\n" +
+        "extern \"C\" fn ordinary(a: usize, b: u64, c: u64, d: usize, s: u8, f: u8) -> bool\n"
+    let src = base +
+        "fn both() -> bool { return unsafe { __kova_atomic_cmpxchg_u64(1, 2, 3, 4) } }\n" +
+        "fn failure() -> bool { return unsafe { __kova_atomic_cmpxchg_u64(1, 2, 3, 4, 5) } }\n"
+    let exports = PkgExports.empty()
+    defer exports.destroy()
+    let hir = lower_source_to_hir(src, "orders.kova", 17, exports, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "default orders")
+    assert_e0202_contains(base + "fn bad() -> bool { return unsafe { ordinary(1, 2, 3, 4, 5) } }\n",
+        "ordinary.kova", 18, "expects 6 arguments, got 5", "ordinary extern")
+    assert_e0202_contains(base + "fn bad() -> bool { return unsafe { __kova_atomic_cmpxchg_u64(1, 2, 3) } }\n",
+        "missing.kova", 19, "expects 6 arguments, got 3", "missing output")
+}

@@ -1,0 +1,133 @@
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+import x.config.{SecretString}
+
+pub struct SecretCanary {
+    pub raw: String,
+}
+
+impl SecretCanary {
+    pub fn to_json(self) -> String {
+        assert_msg(false, "sensitive field serializer must not be called")
+        return "\"LEAKED\""
+    }
+
+    pub fn decode_json(cursor: JsonCursor) -> Result[SecretCanary, JsonDecodeErr] {
+        let value = cursor.read_string()?
+        return Ok(SecretCanary { raw: value })
+    }
+}
+
+@derive(Json)
+pub struct BuilderSecretDto {
+    @json(skip: true)
+    pub skipped_first: String = "default_skipped",
+    @json(rename: "user\"name\nkey")
+    pub label: String,
+    pub api_key: SecretString,
+    @sensitive
+    pub password: String,
+    @sensitive
+    pub canary: SecretCanary,
+    @json(skip_serializing: true)
+    pub write_only: i64 = 99,
+    pub backup_key: Option[SecretString],
+    pub count: i64,
+    pub active: bool,
+}
+
+@derive(Json)
+pub struct AllSkippedBuilder {
+    @json(skip: true)
+    pub a: i64 = 1,
+    @json(skip_serializing: true)
+    pub b: String = "hidden",
+}
+
+@derive(Json)
+@json(transparent: true)
+pub struct TransparentSecret {
+    pub inner: SecretString,
+}
+
+fn test_builder_redaction_and_escaping() -> void {
+    let dto = BuilderSecretDto {
+        skipped_first: "never_emitted",
+        label: "q\"b\\n\nr\rt\t\x08\x0c\x01\x1f",
+        api_key: SecretString.create("sk-live-secret-999"),
+        password: "super-secret-password",
+        canary: SecretCanary { raw: "canary-secret" },
+        write_only: 777,
+        backup_key: Some(SecretString.create("sk-backup-secret")),
+        count: 42,
+        active: true,
+    }
+
+    // Exercise builder-only encode_json directly to prove builder path was synthesized.
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    dto.encode_json(mut b)
+    let encoded_via_builder = b.finish()
+    let encoded = dto.to_json()
+    assert_eq(encoded_via_builder, encoded)
+
+    let expected = "{\"user\\\"name\\nkey\":\"q\\\"b\\\\n\\nr\\rt\\t\\b\\f\\u0001\\u001F\",\"api_key\":\"[REDACTED]\",\"password\":\"[REDACTED]\",\"canary\":\"[REDACTED]\",\"backup_key\":\"[REDACTED]\",\"count\":42,\"active\":true}"
+    assert_eq(encoded, expected)
+
+    // Verify none of the skipped fields or secret payloads leaked.
+    let dto_none = BuilderSecretDto {
+        skipped_first: "x",
+        label: "plain",
+        api_key: SecretString.create("secret-a"),
+        password: "secret-b",
+        canary: SecretCanary { raw: "secret-c" },
+        write_only: 5,
+        backup_key: None,
+        count: 0,
+        active: false,
+    }
+    let expected_none = "{\"user\\\"name\\nkey\":\"plain\",\"api_key\":\"[REDACTED]\",\"password\":\"[REDACTED]\",\"canary\":\"[REDACTED]\",\"backup_key\":null,\"count\":0,\"active\":false}"
+    assert_eq(dto_none.to_json(), expected_none)
+
+    // Verify decode_json / from_json_typed contract works with real SecretString.
+    let raw_in = "{\"user\\\"name\\nkey\":\"hello\\\"world\\\\ok\",\"api_key\":\"decoded-api\",\"password\":\"decoded-pw\",\"canary\":\"decoded-canary\",\"write_only\":123,\"backup_key\":\"decoded-backup\",\"count\":7,\"active\":true}"
+    let decoded = BuilderSecretDto.from_json_typed(raw_in) catch {
+        assert_msg(false, "BuilderSecretDto.from_json_typed failed")
+        return
+    }
+    assert_eq(decoded.skipped_first, "default_skipped")
+    assert_eq(decoded.label, "hello\"world\\ok")
+    assert_eq(decoded.api_key.expose(), "decoded-api")
+    assert_eq(decoded.password, "decoded-pw")
+    assert_eq(decoded.canary.raw, "decoded-canary")
+    assert_eq(decoded.write_only, 123)
+    match decoded.backup_key {
+        Some(k) => { assert_eq(k.expose(), "decoded-backup") },
+        None => { assert_msg(false, "expected Some(backup_key)") },
+    }
+    assert_eq(decoded.count, 7)
+    assert_eq(decoded.active, true)
+
+    // All-skipped struct produces "{}".
+    let empty = AllSkippedBuilder { a: 10, b: "secret" }
+    assert_eq(empty.to_json(), "{}")
+    let empty_dec = AllSkippedBuilder.from_json_typed("{}") catch {
+        assert_msg(false, "AllSkippedBuilder.from_json_typed failed")
+        return
+    }
+    assert_eq(empty_dec.a, 1)
+    assert_eq(empty_dec.b, "hidden")
+
+    // Transparent wrapper around SecretString redacts on encode and decodes cleanly.
+    let wrapped = TransparentSecret { inner: SecretString.create("top-secret") }
+    assert_eq(wrapped.to_json(), "\"[REDACTED]\"")
+    let unwrapped = TransparentSecret.from_json_typed("\"fresh-token\"") catch {
+        assert_msg(false, "TransparentSecret.from_json_typed failed")
+        return
+    }
+    assert_eq(unwrapped.inner.expose(), "fresh-token")
+}
+
+fn main() -> void {
+    test_builder_redaction_and_escaping()
+    println("r9 derive json builder ok")
+}

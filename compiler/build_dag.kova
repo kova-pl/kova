@@ -3,6 +3,7 @@ import build_dag_json
 import hir_facts.fact_wire
 import std.internal.rt
 import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import std.crypto.{blake3_hex, blake3_hex_bytes}
 // The shared runtime operation is also declared privately by std.json and in
@@ -11,23 +12,66 @@ import std.crypto.{blake3_hex, blake3_hex_bytes}
 // Helpers moved to stage1.build_dag_json.
 // Step IDs are insertion indices. Duplicate edges have set semantics, including
 // edges introduced by generated inputs. Plans contain sorted, parallel batches.
-pub struct BuildDag { pub names: DomainVec[String], pub dependencies: DomainVec[DomainVec[i64]] }
+const BUILD_DAG_DEPENDENCY_INDEX_THRESHOLD: i64 = 16
+
+pub struct BuildDag {
+    pub names: DomainVec[String],
+    pub dependencies: DomainVec[DomainVec[i64]],
+    pub dependency_sets: Option[DomainMap[i64, DomainSet[i64]]] = None,
+}
 pub struct BuildPlan { pub order: DomainVec[i64], pub batches: DomainVec[DomainVec[i64]] }
 
 pub fn build_dag_new() -> BuildDag {
-    return BuildDag { names: DomainVec[String].new(), dependencies: DomainVec[DomainVec[i64]].new() }
+    return BuildDag {
+        names: DomainVec[String].new(),
+        dependencies: DomainVec[DomainVec[i64]].new(),
+        dependency_sets: Some(DomainMap[i64, DomainSet[i64]].new()),
+    }
 }
 pub fn build_dag_destroy(dag: BuildDag) {
     let dependencies = dag.dependencies; let names = dag.names; let mut i = 0
     while i < dependencies.len() { dependencies.index_get(i).drop(); i += 1 }
     dependencies.drop(); names.drop()
+    if let Some(sets) = dag.dependency_sets {
+        let mut s = 0
+        while s < sets.iter_len() {
+            sets.iter_get(s).value.drop()
+            s += 1
+        }
+        sets.drop()
+    }
 }
 
-pub fn build_dag_add(dag: BuildDag, name: String) -> i64 { let id = dag.names.len(); dag.names.push(name); dag.dependencies.push(DomainVec[i64].new()); return id }
+pub fn build_dag_add(dag: BuildDag, name: String) -> i64 {
+    let id = dag.names.len()
+    dag.names.push(name)
+    dag.dependencies.push(DomainVec[i64].new())
+    return id
+}
 
 pub fn build_dag_depend(dag: BuildDag, consumer: i64, producer: i64) -> Result[void, String] {
     if consumer < 0 || consumer >= dag.names.len() || producer < 0 || producer >= dag.names.len() { return Err("invalid build dependency") }
-    let deps = dag.dependencies.index_get(consumer); let mut i = 0
+    let deps = dag.dependencies.index_get(consumer)
+    if let Some(sets) = dag.dependency_sets {
+        if let Some(existing) = sets.get(consumer) {
+            if !existing.insert(producer) { return Ok(void) }
+            deps.push(producer)
+            return Ok(void)
+        }
+        if deps.len() >= BUILD_DAG_DEPENDENCY_INDEX_THRESHOLD {
+            let indexed = DomainSet[i64].with_capacity(deps.len() + 1)
+            let mut i = 0
+            while i < deps.len() {
+                let _ = indexed.insert(deps.index_get(i))
+                i += 1
+            }
+            let _ = sets.insert(consumer, indexed)
+            if !indexed.insert(producer) { return Ok(void) }
+            deps.push(producer)
+            return Ok(void)
+        }
+    }
+    let mut i = 0
     while i < deps.len() {
         if deps.index_get(i) == producer { return Ok(void) }
         i += 1
@@ -122,6 +166,7 @@ pub struct BuildBmeta {
     pub symbols: DomainVec[BuildSymbol],
     // Legacy summaries must survive a binary round trip losslessly.
     pub payload: String,
+    pub symbols_sorted: bool = false,
 }
 pub struct BuildUsedSymbol { pub name: String, pub digest: String }
 pub struct BuildUsedSymbols { pub pkg: String, pub referenced: DomainVec[BuildUsedSymbol], pub negative: DomainVec[String] }
@@ -174,21 +219,28 @@ pub fn build_symbol(kind: i64, name: String, signature: String,
 }
 pub fn build_sort_symbols(symbols: DomainVec[BuildSymbol]) -> Result[DomainVec[BuildSymbol], String] {
     // Copy so normalization never mutates a caller's table.
-    let sorted = DomainVec[BuildSymbol].new(); let mut i = 0
-    while i < symbols.len() { let symbol = symbols.index_get(i)
+    let sorted = DomainVec[BuildSymbol].with_capacity(symbols.len())
+    let mut complete = false
+    defer { if !complete { sorted.drop() } }
+    let mut i = 0
+    while i < symbols.len() {
+        let symbol = symbols.index_get(i)
         if symbol.kind < 0 || symbol.kind > 7 || build_str_len(symbol.name) == 0 ||
             build_str_len(symbol.name) > 65535 || build_str_len(symbol.signature) > 65535 || !build_digest_valid(symbol.digest) {
             return Err("invalid bmeta symbol")
         }
-        sorted.push(symbol); let mut j = i
-        while j > 0 && build_less(sorted.index_get(j).name, sorted.index_get(j - 1).name) { let previous = sorted.index_get(j - 1); sorted.set(j - 1, sorted.index_get(j)); sorted.set(j, previous); j -= 1 }
+        sorted.push(symbol)
         i += 1
     }
+    sorted.sort_by(|a: BuildSymbol, b: BuildSymbol| { return build_less(a.name, b.name) })
     i = 1
     while i < sorted.len() {
-        if build_str_eq(sorted.index_get(i - 1).name, sorted.index_get(i).name) { return Err("duplicate bmeta symbol") }
+        if build_str_eq(sorted.index_get(i - 1).name, sorted.index_get(i).name) {
+            return Err("duplicate bmeta symbol")
+        }
         i += 1
     }
+    complete = true
     return Ok(sorted)
 }
 
@@ -203,7 +255,7 @@ pub fn build_bmeta(pkg: String, symbols: DomainVec[BuildSymbol], artifact: Strin
     }
     let semantic = build_blake3_bytes(data)
     return Ok(BuildBmeta { pkg: pkg, semantic: semantic, link: build_link_fingerprint(semantic, artifact),
-        symbols: sorted, payload: "" })
+        symbols: sorted, payload: "", symbols_sorted: true })
 }
 pub fn build_link_fingerprint(semantic: String, artifact: String) -> String {
     let data = build_hash_frame("keel.bmeta.link.v1"); defer data.drop(); build_frame(data, build_zero_digest(semantic)); build_frame(data, build_zero_digest(artifact))
@@ -233,25 +285,78 @@ pub fn build_bmeta_json(metadata: BuildBmeta) -> String { let symbols = DomainVe
 // Same three verdicts as the native two-level cutoff: 0=rebuild, 1=semantic
 // hit, 2=only unused exports changed. Missing usage must never imply Level 2.
 
+fn build_find_symbol_sorted(symbols: DomainVec[BuildSymbol], name: String) -> i64 {
+    let mut lo = 0
+    let mut hi = symbols.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let candidate = symbols.index_get(mid).name
+        if build_str_eq(candidate, name) { return mid }
+        if build_less(candidate, name) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return -1
+}
+
 pub fn build_early_cutoff(previous: BuildBmeta, current: BuildBmeta,
     used: BuildUsedSymbols, recorded: bool) -> i64 {
     if build_str_eq(current.pkg, "") { return 0 }
     if !build_str_eq(previous.semantic, "") && build_str_eq(previous.semantic, current.semantic) { return 1 }
     if !recorded || !build_str_eq(used.pkg, current.pkg) { return 0 }
+    if used.referenced.is_empty() && used.negative.is_empty() { return 2 }
+    if current.symbols.is_empty() {
+        return if used.referenced.is_empty() { 2 } else { 0 }
+    }
+    if current.symbols_sorted {
+        let mut i = 0
+        while i < used.referenced.len() {
+            let ref = used.referenced.index_get(i)
+            let found = build_find_symbol_sorted(current.symbols, ref.name)
+            if found < 0 || build_str_eq(ref.digest, "") { return 0 }
+            if !build_str_eq(current.symbols.index_get(found).digest, ref.digest) { return 0 }
+            i += 1
+        }
+        i = 0
+        while i < used.negative.len() {
+            if build_find_symbol_sorted(current.symbols, used.negative.index_get(i)) >= 0 { return 0 }
+            i += 1
+        }
+        return 2
+    }
+    let index = DomainMap[String, i64].with_capacity(current.symbols.len())
+    defer index.drop()
+    let mut s = 0
+    while s < current.symbols.len() {
+        let name = current.symbols.index_get(s).name
+        if !index.contains(name) {
+            let _ = index.insert(name, s)
+        }
+        s += 1
+    }
     let mut i = 0
-    while i < used.referenced.len() { let ref = used.referenced.index_get(i); let found = build_find_symbol(current, ref.name)
-        if found < 0 || build_str_eq(ref.digest, "") { return 0 }
+    while i < used.referenced.len() {
+        let ref = used.referenced.index_get(i)
+        if build_str_eq(ref.digest, "") { return 0 }
+        let Some(found) = index.get(ref.name) else { return 0 }
         if !build_str_eq(current.symbols.index_get(found).digest, ref.digest) { return 0 }
         i += 1
     }
     i = 0
     while i < used.negative.len() {
-        if build_find_symbol(current, used.negative.index_get(i)) >= 0 { return 0 }
+        if index.contains(used.negative.index_get(i)) { return 0 }
         i += 1
     }
     return 2
 }
-pub fn build_find_symbol(metadata: BuildBmeta, name: String) -> i64 { let mut i = 0
+
+pub fn build_find_symbol(metadata: BuildBmeta, name: String) -> i64 {
+    if metadata.symbols_sorted {
+        return build_find_symbol_sorted(metadata.symbols, name)
+    }
+    let mut i = 0
     while i < metadata.symbols.len() {
         if build_str_eq(metadata.symbols.index_get(i).name, name) { return i }
         i += 1
@@ -428,7 +533,7 @@ pub fn build_bmeta_encode(metadata: BuildBmeta) -> Result[DomainBytes, String] {
     defer symbols.drop()
     if build_str_len(metadata.pkg) > 65535 || !build_digest_valid(metadata.semantic) || !build_digest_valid(metadata.link) { return Err("invalid bmeta header") }
     let normalized = BuildBmeta { pkg: metadata.pkg, semantic: metadata.semantic, link: metadata.link,
-        symbols: symbols, payload: metadata.payload }
+        symbols: symbols, payload: metadata.payload, symbols_sorted: true }
     let mut payload = build_bmeta_json(normalized)
     if !build_str_eq(metadata.payload, "") { let canonical = build_canonical_json(metadata.payload)?
         let summary = build_json_raw(canonical, "summary")
@@ -486,14 +591,15 @@ pub fn build_bmeta_decode(bytes: DomainBytes) -> Result[BuildBmeta, String] {
     if version != "3" { return Err(BMETA_VERSION_ERROR) }
     if summary == "" {
         if canonical != build_bmeta_json(BuildBmeta { pkg: pkg, semantic: build_digest(bytes, 20),
-            link: build_digest(bytes, 52), symbols: symbols, payload: "" }) { return Err("bmeta symbol payload mismatch") }
+            link: build_digest(bytes, 52), symbols: symbols, payload: "", symbols_sorted: true }) { return Err("bmeta symbol payload mismatch") }
     } else {
         bmeta_validate_fact_section(summary, pkg, true)?
     }
     build_bmeta_validate_exports(summary, symbols)?
     complete = true
     return Ok(BuildBmeta { pkg: pkg, semantic: build_digest(bytes, 20), link: build_digest(bytes, 52),
-        symbols: symbols, payload: if build_str_starts_with(build_json_raw(canonical, "summary"), "{") { canonical } else { "" } })
+        symbols: symbols, payload: if build_str_starts_with(build_json_raw(canonical, "summary"), "{") { canonical } else { "" },
+        symbols_sorted: true })
 }
 // Prefix local text helpers because Stage-1's function namespace is shared with
 // imported packages (std.fs also exports path helpers).

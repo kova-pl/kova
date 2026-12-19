@@ -1,0 +1,175 @@
+//! R20 PR-03 regression test: reject oversized ALPN protocol lists before allocation.
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.tls.sansio.{
+    SansIoTlsErr,
+    encode_alpn_list,
+}
+
+fn repeat_ascii(byte: u8, count: i64) -> String {
+    let mut buf = Bytes.try_with_capacity(count) catch { return "" }
+    defer buf.drop()
+    let mut i: i64 = 0
+    while i < count {
+        buf.push_byte(byte) catch { return "" }
+        i += 1
+    }
+    let text = buf.to_str() catch { return "" }
+    return text
+}
+
+fn expect_invalid_argument(protos: []String) -> i64 {
+    match encode_alpn_list(protos) {
+        Ok(move wire) => {
+            wire.drop()
+            return 1
+        },
+        Err(err) => {
+            if err != SansIoTlsErr.InvalidArgument { return 2 }
+        },
+    }
+    return 0
+}
+
+fn test_empty_list() -> i64 {
+    let empty = Vec[String].new()
+    let wire = encode_alpn_list(empty.as_slice()) catch { return 1 }
+    defer wire.drop()
+    if wire.len() != 0 { return 2 }
+    return 0
+}
+
+fn test_empty_protocol_name() -> i64 {
+    let protos: [1]String = [""]
+    return expect_invalid_argument(protos[0..1])
+}
+
+fn test_single_h2() -> i64 {
+    let protos: [1]String = ["h2"]
+    let wire = encode_alpn_list(protos[0..1]) catch { return 1 }
+    defer wire.drop()
+    if wire.len() != 3 { return 2 }
+    if (wire.at(0) ?? 0) != 0x02 { return 3 }
+    if (wire.at(1) ?? 0) != 0x68 { return 4 }
+    if (wire.at(2) ?? 0) != 0x32 { return 5 }
+    return 0
+}
+
+fn test_single_255_byte_protocol() -> i64 {
+    let p255 = repeat_ascii(0x61, 255)
+    if p255.as_bytes().len() != 255 { return 1 }
+    let mut protos = Vec[String].new()
+    protos.push(p255)
+    let wire = encode_alpn_list(protos.as_slice()) catch { return 2 }
+    defer wire.drop()
+    if wire.len() != 256 { return 3 }
+    if (wire.at(0) ?? 0) != 0xff { return 4 }
+    if (wire.at(1) ?? 0) != 0x61 { return 5 }
+    if (wire.at(255) ?? 0) != 0x61 { return 6 }
+    return 0
+}
+
+fn test_single_256_byte_protocol() -> i64 {
+    let p256 = repeat_ascii(0x61, 256)
+    if p256.as_bytes().len() != 256 { return 1 }
+    let mut protos = Vec[String].new()
+    protos.push(p256)
+    return expect_invalid_argument(protos.as_slice())
+}
+
+fn test_exact_65535_bytes() -> i64 {
+    let p255 = repeat_ascii(0x61, 255)
+    let p254 = repeat_ascii(0x62, 254)
+    if p255.as_bytes().len() != 255 { return 1 }
+    if p254.as_bytes().len() != 254 { return 2 }
+
+    let mut protos = Vec[String].new()
+    let mut i: i64 = 0
+    while i < 255 {
+        protos.push(p255)
+        i += 1
+    }
+    protos.push(p254)
+
+    let wire = encode_alpn_list(protos.as_slice()) catch { return 3 }
+    defer wire.drop()
+    if wire.len() != 65535 { return 4 }
+    if (wire.at(0) ?? 0) != 255 { return 5 }
+    if (wire.at(1) ?? 0) != 0x61 { return 6 }
+    if (wire.at(65280) ?? 0) != 254 { return 7 }
+    if (wire.at(65281) ?? 0) != 0x62 { return 8 }
+    if (wire.at(65534) ?? 0) != 0x62 { return 9 }
+    return 0
+}
+
+fn test_oversized_65536_bytes() -> i64 {
+    let p255 = repeat_ascii(0x61, 255)
+    if p255.as_bytes().len() != 255 { return 1 }
+
+    let mut protos = Vec[String].new()
+    let mut i: i64 = 0
+    while i < 256 {
+        protos.push(p255)
+        i += 1
+    }
+    return expect_invalid_argument(protos.as_slice())
+}
+
+fn test_oversized_66048_bytes() -> i64 {
+    let p255 = repeat_ascii(0x61, 255)
+    if p255.as_bytes().len() != 255 { return 1 }
+
+    let mut protos = Vec[String].new()
+    let mut i: i64 = 0
+    while i < 258 {
+        protos.push(p255)
+        i += 1
+    }
+    return expect_invalid_argument(protos.as_slice())
+}
+
+fn main() -> i64 {
+    let r1 = test_empty_list()
+    if r1 != 0 {
+        println("FAIL test_empty_list")
+        return 10 + r1
+    }
+    let r2 = test_empty_protocol_name()
+    if r2 != 0 {
+        println("FAIL test_empty_protocol_name")
+        return 20 + r2
+    }
+    let r3 = test_single_h2()
+    if r3 != 0 {
+        println("FAIL test_single_h2")
+        return 30 + r3
+    }
+    let r4 = test_single_255_byte_protocol()
+    if r4 != 0 {
+        println("FAIL test_single_255_byte_protocol")
+        return 40 + r4
+    }
+    let r5 = test_single_256_byte_protocol()
+    if r5 != 0 {
+        println("FAIL test_single_256_byte_protocol")
+        return 50 + r5
+    }
+    let r6 = test_exact_65535_bytes()
+    if r6 != 0 {
+        println("FAIL test_exact_65535_bytes")
+        return 60 + r6
+    }
+    let r7 = test_oversized_65536_bytes()
+    if r7 != 0 {
+        println("FAIL test_oversized_65536_bytes")
+        return 70 + r7
+    }
+    let r8 = test_oversized_66048_bytes()
+    if r8 != 0 {
+        println("FAIL test_oversized_66048_bytes")
+        return 80 + r8
+    }
+    println("R20 ALPN bounds tests PASSED")
+    return 0
+}

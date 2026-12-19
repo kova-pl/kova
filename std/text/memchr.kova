@@ -10,6 +10,12 @@ package std.text
 const BYTE_ONES: u64 = 0x0101010101010101
 const BYTE_LOWS: u64 = 0x7f7f7f7f7f7f7f7f
 const BYTE_HIGHS: u64 = 0x8080808080808080
+const SHORT_NEEDLE_MAX: i64 = 8
+
+struct TwoWayFactor {
+    split: i64,
+    period: i64,
+}
 
 @no_alloc
 @no_suspend
@@ -188,6 +194,116 @@ pub fn memrchr(needle: u8, haystack: []u8) -> Option[i64] {
     return None
 }
 
+// Computes the maximal suffix of `needle[0..needle_size)` under either standard
+// or reversed unsigned byte order (Crochemore-Perrin 1991), returning the split
+// index and its period in O(M) time and O(1) extra space.
+@no_alloc
+@no_suspend
+fn two_way_maximal_suffix(needle_address: i64, needle_size: i64, reverse: bool) -> TwoWayFactor {
+    let mut ms: i64 = -1
+    let mut j: i64 = 0
+    let mut k: i64 = 1
+    let mut p: i64 = 1
+    while j + k < needle_size {
+        let a = mchr_byte(needle_address, j + k)
+        let b = mchr_byte(needle_address, ms + k)
+        let a_lt_b = if reverse { a > b } else { a < b }
+        let a_gt_b = if reverse { a < b } else { a > b }
+        if a_lt_b {
+            j += k
+            k = 1
+            p = j - ms
+        } else if a_gt_b {
+            ms = j
+            j = ms + 1
+            k = 1
+            p = 1
+        } else {
+            if k != p {
+                k += 1
+            } else {
+                j += p
+                k = 1
+            }
+        }
+    }
+    return TwoWayFactor { split: ms + 1, period: p }
+}
+
+@no_alloc
+@no_suspend
+fn two_way_bytes_equal(needle_address: i64, left: i64, right: i64, length: i64) -> bool {
+    let mut i: i64 = 0
+    while i < length {
+        if mchr_byte(needle_address, left + i) != mchr_byte(needle_address, right + i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Crochemore-Perrin Two-Way substring search: worst-case O(N + M) time and
+// O(1) extra space with no heap allocation.
+// Precondition: needle_size >= 2, start >= 0, start <= haystack_size - needle_size.
+@no_alloc
+@no_suspend
+fn two_way_find_from(haystack_address: i64, haystack_size: i64, needle_address: i64, needle_size: i64, start: i64) -> Option[i64] {
+    let fwd = two_way_maximal_suffix(needle_address, needle_size, false)
+    let rev = two_way_maximal_suffix(needle_address, needle_size, true)
+    let split = if fwd.split >= rev.split { fwd.split } else { rev.split }
+    let period = if fwd.split >= rev.split { fwd.period } else { rev.period }
+    let last_start = haystack_size - needle_size
+    let mut pos = start
+
+    if split < period && two_way_bytes_equal(needle_address, 0, period, split) {
+        let mut mem: i64 = 0
+        while pos <= last_start {
+            let mut i = if split > mem { split } else { mem }
+            while i < needle_size && mchr_byte(haystack_address, pos + i) == mchr_byte(needle_address, i) {
+                i += 1
+            }
+            if i < needle_size {
+                pos += i - split + 1
+                mem = 0
+            } else {
+                let mut j = split - 1
+                while j >= mem && mchr_byte(haystack_address, pos + j) == mchr_byte(needle_address, j) {
+                    j -= 1
+                }
+                if j < mem {
+                    return Some(pos)
+                }
+                pos += period
+                mem = needle_size - period
+            }
+        }
+        return None
+    }
+
+    let right_len = needle_size - split
+    let shift = (if split > right_len { split } else { right_len }) + 1
+    while pos <= last_start {
+        let mut i = split
+        while i < needle_size && mchr_byte(haystack_address, pos + i) == mchr_byte(needle_address, i) {
+            i += 1
+        }
+        if i < needle_size {
+            pos += i - split + 1
+        } else {
+            let mut j = split - 1
+            while j >= 0 && mchr_byte(haystack_address, pos + j) == mchr_byte(needle_address, j) {
+                j -= 1
+            }
+            if j < 0 {
+                return Some(pos)
+            }
+            pos += shift
+        }
+    }
+    return None
+}
+
 @no_alloc
 @no_suspend
 fn find_bytes_from(haystack_address: i64, haystack_size: i64, needle_address: i64, needle_size: i64, start: i64) -> Option[i64] {
@@ -197,21 +313,24 @@ fn find_bytes_from(haystack_address: i64, haystack_size: i64, needle_address: i6
     if needle_size == 0 { return Some(start) }
     let first = mchr_byte(needle_address, 0)
     if needle_size == 1 { return find_byte_from(first, haystack_address, haystack_size, start) }
-    let search_limit = last_start + 1
-    let last = mchr_byte(needle_address, needle_size - 1)
-    let mut cursor = start
-    while cursor <= last_start {
-        let Some(candidate) = find_byte_from(first, haystack_address, search_limit, cursor) else { return None }
-        if mchr_byte(haystack_address, candidate + needle_size - 1) == last {
-            let mut offset = 1
-            while offset < needle_size - 1 && mchr_byte(haystack_address, candidate + offset) == mchr_byte(needle_address, offset) {
-                offset += 1
+    if needle_size <= SHORT_NEEDLE_MAX {
+        let search_limit = last_start + 1
+        let last = mchr_byte(needle_address, needle_size - 1)
+        let mut cursor = start
+        while cursor <= last_start {
+            let Some(candidate) = find_byte_from(first, haystack_address, search_limit, cursor) else { return None }
+            if mchr_byte(haystack_address, candidate + needle_size - 1) == last {
+                let mut offset = 1
+                while offset < needle_size - 1 && mchr_byte(haystack_address, candidate + offset) == mchr_byte(needle_address, offset) {
+                    offset += 1
+                }
+                if offset == needle_size - 1 { return Some(candidate) }
             }
-            if offset == needle_size - 1 { return Some(candidate) }
+            cursor = candidate + 1
         }
-        cursor = candidate + 1
+        return None
     }
-    return None
+    return two_way_find_from(haystack_address, haystack_size, needle_address, needle_size, start)
 }
 
 @no_alloc

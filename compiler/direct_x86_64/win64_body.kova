@@ -48,6 +48,13 @@ import stage1.storage.vec.{
 }
 import std.fmt.{fmt_i64}
 
+// Text instruction homes separate the original 24-byte String/Bytes value,
+// the 24-byte keel_str_value_cstr scratch buffer, and the 8-byte converted
+// const char* pointer, padded to 64 bytes for 16-byte stack slot alignment.
+const WIN64_TEXT_SCRATCH_OFF: i64 = 24
+const WIN64_TEXT_CSTR_PTR_OFF: i64 = 48
+const WIN64_TEXT_HOME_BYTES: i64 = 64
+
 // Each instruction has a stable, aligned home. Evaluate arguments into their
 // homes before assigning registers so nested calls cannot overwrite them.
 struct Win64Slot {
@@ -190,16 +197,20 @@ fn emit_call(b: Win64Body, ins: CbpirInst, dst: Win64Slot) -> Result[void, Direc
             let v = args.index_get(i)
             if cur.is_text(v.tid) {
                 c.lea_mem(reg_rcx(), reg_rsp(), v.off)
-                c.lea_mem(reg_rdx(), reg_rsp(), v.off + 24)
+                c.lea_mem(reg_rdx(), reg_rsp(), v.off + WIN64_TEXT_SCRATCH_OFF)
                 c.call_sym(b.unit.intern_sym("keel_str_value_cstr"))
-                c.store_mem(reg_rax(), reg_rsp(), v.off, 8)
+                c.store_mem(reg_rax(), reg_rsp(), v.off + WIN64_TEXT_CSTR_PTR_OFF, 8)
             }
         }
     }
     if plan.has_sret { c.lea_mem(reg_rcx(), reg_rsp(), dst.off) }
     for i in 0..args.len() {
         let v = args.index_get(i)
-        transfer(c, plan.param_locs.index_get(i), v, false, (closure && i == 0) || (external && cur.is_text(v.tid)))?
+        let ext_text = external && cur.is_text(v.tid)
+        let arg = if ext_text {
+            Win64Slot { off: v.off + WIN64_TEXT_CSTR_PTR_OFF, tid: v.tid, size: 8, signed: false }
+        } else { v }
+        transfer(c, plan.param_locs.index_get(i), arg, false, (closure && i == 0) || ext_text)?
     }
     if invoke {
         c.load_mem(reg_r10(), reg_rsp(), callable.off, 8, false)
@@ -824,7 +835,7 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod) ->
         }
         let v = home(cur, ins.type_id, off)?
         homes.push(v)
-        off += if cur.is_text(v.tid) { 48 } else { align_up(v.size, 16) }
+        off += if cur.is_text(v.tid) { WIN64_TEXT_HOME_BYTES } else { align_up(v.size, 16) }
     }
     let failure = home(cur, f.ret_type, off)?
     off += align_up(failure.size, 16)

@@ -573,6 +573,278 @@ fn verify_zip_span_and_zip64_boundaries() -> void {
     }
 }
 
+
+fn assert_zip_open_err(archive: []u8, expected_kind: i64) -> void {
+    // expected_kind: 0 = Malformed, 1 = Unsupported
+    match ZipReader.open(archive, DecompressLimits.default()) {
+        Ok(move zr) => { zr.drop(); assert_eq(0, 1) },
+        Err(CompressErr.Malformed) => { assert_eq(expected_kind, 0) },
+        Err(CompressErr.Unsupported) => { assert_eq(expected_kind, 1) },
+        Err(_) => { assert_eq(0, 1) },
+    }
+}
+
+fn append_custom_local_entry(
+    mut out: Bytes,
+    flags: u64,
+    method: u64,
+    crc: u64,
+    comp_size: u64,
+    uncomp_size: u64,
+    name: String,
+    extra: []u8,
+    payload_str: String,
+) -> i64 {
+    let offset = out.len()
+    let name_bytes = name.as_bytes()
+    put_le_raw(mut out, 0x04034b50, 4)
+    put_le_raw(mut out, 20, 2)
+    put_le_raw(mut out, flags, 2)
+    put_le_raw(mut out, method, 2)
+    put_le_raw(mut out, 0, 4)
+    put_le_raw(mut out, crc, 4)
+    put_le_raw(mut out, comp_size, 4)
+    put_le_raw(mut out, uncomp_size, 4)
+    put_le_raw(mut out, builtin.lossy_to[u64](name_bytes.len()), 2)
+    put_le_raw(mut out, builtin.lossy_to[u64](extra.len()), 2)
+    out.append_str(name) catch { assert_eq(0, 1) }
+    if extra.len() > 0 {
+        out.append(extra) catch { assert_eq(0, 1) }
+    }
+    out.append_str(payload_str) catch { assert_eq(0, 1) }
+    return offset
+}
+
+fn verify_zip_local_central_reconciliation() -> void {
+    let empty_extra = Bytes.new()
+    defer empty_extra.drop()
+
+    let payload_hello = Bytes.from_str("hello") catch { fail_now() }
+    defer payload_hello.drop()
+    let crc_hello = crc32_ieee_bytes(payload_hello.as_slice(), 0, 5)
+    let bad_crc: u32 = crc_hello ^ 1
+
+    // 1. Filename mismatch (same length and different length) -> CompressErr.Malformed
+    let mut bad_name_same = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer bad_name_same.drop()
+    let (off_ns, crc_ns) = append_stored_local_entry(mut bad_name_same, "a.txt", "hello")
+    let cd_ns = bad_name_same.len()
+    append_stored_cd_entry(mut bad_name_same, "b.txt", crc_ns, 5, 5, builtin.lossy_to[u64](off_ns), empty_extra.as_slice())
+    append_zip_eocd(mut bad_name_same, 1, cd_ns, bad_name_same.len() - cd_ns)
+    assert_zip_open_err(bad_name_same.as_slice(), 0)
+
+    let mut bad_name_len = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer bad_name_len.drop()
+    let (off_nl, crc_nl) = append_stored_local_entry(mut bad_name_len, "a.txt", "hello")
+    let cd_nl = bad_name_len.len()
+    append_stored_cd_entry(mut bad_name_len, "ab.txt", crc_nl, 5, 5, builtin.lossy_to[u64](off_nl), empty_extra.as_slice())
+    append_zip_eocd(mut bad_name_len, 1, cd_nl, bad_name_len.len() - cd_nl)
+    assert_zip_open_err(bad_name_len.as_slice(), 0)
+
+    // 2. Compression method mismatch (LFH Deflate=8 vs CD Stored=0) -> CompressErr.Malformed
+    let mut bad_method = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer bad_method.drop()
+    let (off_m, crc_m) = append_stored_local_entry(mut bad_method, "a.txt", "hello")
+    bad_method.set(off_m + 8, builtin.lossy_to[u8](8)) catch {}
+    let cd_m = bad_method.len()
+    append_stored_cd_entry(mut bad_method, "a.txt", crc_m, 5, 5, builtin.lossy_to[u64](off_m), empty_extra.as_slice())
+    append_zip_eocd(mut bad_method, 1, cd_m, bad_method.len() - cd_m)
+    assert_zip_open_err(bad_method.as_slice(), 0)
+
+    // 3. Applicable flag mismatch (LFH UTF-8=0x0800 or Data Descriptor=0x0008 vs CD=0) -> Malformed
+    let mut bad_utf8_flag = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer bad_utf8_flag.drop()
+    let (off_uf, crc_uf) = append_stored_local_entry(mut bad_utf8_flag, "a.txt", "hello")
+    bad_utf8_flag.set(off_uf + 7, builtin.lossy_to[u8](0x08)) catch {}
+    let cd_uf = bad_utf8_flag.len()
+    append_stored_cd_entry(mut bad_utf8_flag, "a.txt", crc_uf, 5, 5, builtin.lossy_to[u64](off_uf), empty_extra.as_slice())
+    append_zip_eocd(mut bad_utf8_flag, 1, cd_uf, bad_utf8_flag.len() - cd_uf)
+    assert_zip_open_err(bad_utf8_flag.as_slice(), 0)
+
+    let mut bad_dd_flag = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer bad_dd_flag.drop()
+    let off_df = append_custom_local_entry(mut bad_dd_flag, 0x0008, 0, 0, 0, 0, "a.txt", empty_extra.as_slice(), "hello")
+    let cd_df = bad_dd_flag.len()
+    append_stored_cd_entry(mut bad_dd_flag, "a.txt", crc_hello, 5, 5, builtin.lossy_to[u64](off_df), empty_extra.as_slice())
+    append_zip_eocd(mut bad_dd_flag, 1, cd_df, bad_dd_flag.len() - cd_df)
+    assert_zip_open_err(bad_dd_flag.as_slice(), 0)
+
+    // Non-applicable compression hint bit (bit 1 = 0x0002) difference is tolerated.
+    let mut ok_hint_flag = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer ok_hint_flag.drop()
+    let (off_hf, crc_hf) = append_stored_local_entry(mut ok_hint_flag, "a.txt", "hello")
+    ok_hint_flag.set(off_hf + 6, builtin.lossy_to[u8](0x02)) catch {}
+    let cd_hf = ok_hint_flag.len()
+    append_stored_cd_entry(mut ok_hint_flag, "a.txt", crc_hf, 5, 5, builtin.lossy_to[u64](off_hf), empty_extra.as_slice())
+    append_zip_eocd(mut ok_hint_flag, 1, cd_hf, ok_hint_flag.len() - cd_hf)
+    let mut hf_reader = ZipReader.open(ok_hint_flag.as_slice(), DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer hf_reader.drop()
+    assert_next_zip_entry(mut hf_reader, "a.txt", "hello")
+
+    // 4. Normal entry CRC, compressed size, and uncompressed size mismatches -> Malformed
+    let mut bad_crc_zip = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer bad_crc_zip.drop()
+    let (off_crc, _crc_orig) = append_stored_local_entry(mut bad_crc_zip, "a.txt", "hello")
+    let cd_crc = bad_crc_zip.len()
+    append_stored_cd_entry(mut bad_crc_zip, "a.txt", bad_crc, 5, 5, builtin.lossy_to[u64](off_crc), empty_extra.as_slice())
+    append_zip_eocd(mut bad_crc_zip, 1, cd_crc, bad_crc_zip.len() - cd_crc)
+    assert_zip_open_err(bad_crc_zip.as_slice(), 0)
+
+    let mut bad_comp_zip = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer bad_comp_zip.drop()
+    let off_cs = append_custom_local_entry(mut bad_comp_zip, 0, 0, builtin.lossy_to[u64](crc_hello), 4, 5, "a.txt", empty_extra.as_slice(), "hello")
+    let cd_cs = bad_comp_zip.len()
+    append_stored_cd_entry(mut bad_comp_zip, "a.txt", crc_hello, 5, 5, builtin.lossy_to[u64](off_cs), empty_extra.as_slice())
+    append_zip_eocd(mut bad_comp_zip, 1, cd_cs, bad_comp_zip.len() - cd_cs)
+    assert_zip_open_err(bad_comp_zip.as_slice(), 0)
+
+    let mut bad_uncomp_zip = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer bad_uncomp_zip.drop()
+    let off_us = append_custom_local_entry(mut bad_uncomp_zip, 0, 0, builtin.lossy_to[u64](crc_hello), 5, 4, "a.txt", empty_extra.as_slice(), "hello")
+    let cd_us = bad_uncomp_zip.len()
+    append_stored_cd_entry(mut bad_uncomp_zip, "a.txt", crc_hello, 5, 5, builtin.lossy_to[u64](off_us), empty_extra.as_slice())
+    append_zip_eocd(mut bad_uncomp_zip, 1, cd_us, bad_uncomp_zip.len() - cd_us)
+    assert_zip_open_err(bad_uncomp_zip.as_slice(), 0)
+
+    // 5. Valid Data Descriptor entry (bit 3 in both LFH and CD, zero placeholders in LFH) succeeds.
+    let mut dd_zip = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer dd_zip.drop()
+    let off_dd = append_custom_local_entry(mut dd_zip, 0x0008, 0, 0, 0, 0, "stream.txt", empty_extra.as_slice(), "hello")
+    // Trailing 16-byte Data Descriptor
+    put_le_raw(mut dd_zip, 0x08074b50, 4)
+    put_le_raw(mut dd_zip, builtin.lossy_to[u64](crc_hello), 4)
+    put_le_raw(mut dd_zip, 5, 4)
+    put_le_raw(mut dd_zip, 5, 4)
+    let cd_dd = dd_zip.len()
+    append_stored_cd_entry(mut dd_zip, "stream.txt", crc_hello, 5, 5, builtin.lossy_to[u64](off_dd), empty_extra.as_slice())
+    // Patch CD flags (cd_dd + 8) to 0x0008 to match LFH
+    dd_zip.set(cd_dd + 8, builtin.lossy_to[u8](0x08)) catch {}
+    append_zip_eocd(mut dd_zip, 1, cd_dd, dd_zip.len() - cd_dd)
+
+    let mut dd_reader = ZipReader.open(dd_zip.as_slice(), DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer dd_reader.drop()
+    assert_next_zip_entry(mut dd_reader, "stream.txt", "hello")
+
+    // Data Descriptor entry with mismatched non-zero LFH CRC -> Malformed.
+    let mut dd_bad_crc = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer dd_bad_crc.drop()
+    let off_dbc = append_custom_local_entry(mut dd_bad_crc, 0x0008, 0, builtin.lossy_to[u64](bad_crc), 0, 0, "stream.txt", empty_extra.as_slice(), "hello")
+    let cd_dbc = dd_bad_crc.len()
+    append_stored_cd_entry(mut dd_bad_crc, "stream.txt", crc_hello, 5, 5, builtin.lossy_to[u64](off_dbc), empty_extra.as_slice())
+    dd_bad_crc.set(cd_dbc + 8, builtin.lossy_to[u8](0x08)) catch {}
+    append_zip_eocd(mut dd_bad_crc, 1, cd_dbc, dd_bad_crc.len() - cd_dbc)
+    assert_zip_open_err(dd_bad_crc.as_slice(), 0)
+
+    // 6. ZIP64 extra field reconciliation: valid LFH ZIP64 vs classic CD, valid CD ZIP64 vs classic LFH,
+    // mismatched LFH ZIP64 -> Malformed, unrepresentable LFH ZIP64 -> Unsupported.
+    let mut z64_ok_extra = Bytes.try_with_capacity(24) catch { fail_now() }
+    defer z64_ok_extra.drop()
+    put_le_raw(mut z64_ok_extra, 1, 2)
+    put_le_raw(mut z64_ok_extra, 16, 2)
+    put_le_raw(mut z64_ok_extra, 5, 8) // uncomp_size
+    put_le_raw(mut z64_ok_extra, 5, 8) // comp_size
+
+    let mut z64_lfh_zip = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer z64_lfh_zip.drop()
+    let off_zl = append_custom_local_entry(
+        mut z64_lfh_zip, 0, 0, builtin.lossy_to[u64](crc_hello), 4294967295, 4294967295,
+        "z64.txt", z64_ok_extra.as_slice(), "hello",
+    )
+    let cd_zl = z64_lfh_zip.len()
+    append_stored_cd_entry(mut z64_lfh_zip, "z64.txt", crc_hello, 5, 5, builtin.lossy_to[u64](off_zl), empty_extra.as_slice())
+    append_zip_eocd(mut z64_lfh_zip, 1, cd_zl, z64_lfh_zip.len() - cd_zl)
+    let mut zl_reader = ZipReader.open(z64_lfh_zip.as_slice(), DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer zl_reader.drop()
+    assert_next_zip_entry(mut zl_reader, "z64.txt", "hello")
+
+    let mut z64_cd_zip = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer z64_cd_zip.drop()
+    let (off_zc, crc_zc) = append_stored_local_entry(mut z64_cd_zip, "z64.txt", "hello")
+    let cd_zc = z64_cd_zip.len()
+    append_stored_cd_entry(
+        mut z64_cd_zip, "z64.txt", crc_zc, 4294967295, 4294967295,
+        builtin.lossy_to[u64](off_zc), z64_ok_extra.as_slice(),
+    )
+    append_zip_eocd(mut z64_cd_zip, 1, cd_zc, z64_cd_zip.len() - cd_zc)
+    let mut zc_reader = ZipReader.open(z64_cd_zip.as_slice(), DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer zc_reader.drop()
+    assert_next_zip_entry(mut zc_reader, "z64.txt", "hello")
+
+    let mut z64_mismatch_extra = Bytes.try_with_capacity(24) catch { fail_now() }
+    defer z64_mismatch_extra.drop()
+    put_le_raw(mut z64_mismatch_extra, 1, 2)
+    put_le_raw(mut z64_mismatch_extra, 16, 2)
+    put_le_raw(mut z64_mismatch_extra, 6, 8) // wrong uncomp_size
+    put_le_raw(mut z64_mismatch_extra, 5, 8)
+
+    let mut z64_bad_zip = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer z64_bad_zip.drop()
+    let off_zb = append_custom_local_entry(
+        mut z64_bad_zip, 0, 0, builtin.lossy_to[u64](crc_hello), 4294967295, 4294967295,
+        "z64.txt", z64_mismatch_extra.as_slice(), "hello",
+    )
+    let cd_zb = z64_bad_zip.len()
+    append_stored_cd_entry(mut z64_bad_zip, "z64.txt", crc_hello, 5, 5, builtin.lossy_to[u64](off_zb), empty_extra.as_slice())
+    append_zip_eocd(mut z64_bad_zip, 1, cd_zb, z64_bad_zip.len() - cd_zb)
+    assert_zip_open_err(z64_bad_zip.as_slice(), 0)
+
+    let mut z64_unrep_extra = Bytes.try_with_capacity(24) catch { fail_now() }
+    defer z64_unrep_extra.drop()
+    put_le_raw(mut z64_unrep_extra, 1, 2)
+    put_le_raw(mut z64_unrep_extra, 16, 2)
+    put_le_raw(mut z64_unrep_extra, 0x8000000000000000, 8)
+    put_le_raw(mut z64_unrep_extra, 5, 8)
+
+    let mut z64_unrep_zip = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer z64_unrep_zip.drop()
+    let off_zu = append_custom_local_entry(
+        mut z64_unrep_zip, 0, 0, builtin.lossy_to[u64](crc_hello), 4294967295, 4294967295,
+        "z64.txt", z64_unrep_extra.as_slice(), "hello",
+    )
+    let cd_zu = z64_unrep_zip.len()
+    append_stored_cd_entry(mut z64_unrep_zip, "z64.txt", crc_hello, 5, 5, builtin.lossy_to[u64](off_zu), empty_extra.as_slice())
+    append_zip_eocd(mut z64_unrep_zip, 1, cd_zu, z64_unrep_zip.len() - cd_zu)
+    assert_zip_open_err(z64_unrep_zip.as_slice(), 1)
+
+    // 7. Corrupted payload with matching LFH and CD headers still yields ChecksumMismatch on read.
+    let mut bad_payload_zip = Bytes.try_with_capacity(256) catch { fail_now() }
+    defer bad_payload_zip.drop()
+    let (off_bp, crc_bp) = append_stored_local_entry(mut bad_payload_zip, "a.txt", "hello")
+    // Flip first payload byte ('h' -> 'j') after 30-byte LFH + 5-byte name
+    bad_payload_zip.set(off_bp + 35, builtin.lossy_to[u8](106)) catch {}
+    let cd_bp = bad_payload_zip.len()
+    append_stored_cd_entry(mut bad_payload_zip, "a.txt", crc_bp, 5, 5, builtin.lossy_to[u64](off_bp), empty_extra.as_slice())
+    append_zip_eocd(mut bad_payload_zip, 1, cd_bp, bad_payload_zip.len() - cd_bp)
+    let mut bp_reader = ZipReader.open(bad_payload_zip.as_slice(), DecompressLimits.default()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer bp_reader.drop()
+    match bp_reader.next_entry(DecompressLimits.default()) {
+        Ok(move opt) => {
+            match move opt {
+                Some(move e) => { e.drop() },
+                None => {},
+            }
+            assert_eq(0, 1)
+        },
+        Err(CompressErr.ChecksumMismatch) => {},
+        Err(_) => { assert_eq(0, 1) },
+    }
+}
+
 @test("std.compress truncation and mutation fuzzing zero-panic gate")
 fn std_compress_truncation_and_mutation_fuzzing_zero_panic_gate() -> void {
     verify_truncation_and_mutation_fuzzing()
@@ -581,6 +853,11 @@ fn std_compress_truncation_and_mutation_fuzzing_zero_panic_gate() -> void {
 @test("std.compress ZIP span ordering, overlap, and ZIP64 checked bounds")
 fn std_compress_zip_span_and_zip64_boundaries() -> void {
     verify_zip_span_and_zip64_boundaries()
+}
+
+@test("std.compress ZIP local header and central directory reconciliation")
+fn std_compress_zip_local_central_reconciliation() -> void {
+    verify_zip_local_central_reconciliation()
 }
 
 fn main() -> i64 {
@@ -595,5 +872,8 @@ fn main() -> i64 {
 
     verify_zip_span_and_zip64_boundaries()
     println("PASS ZIP span ordering, overlap, and ZIP64 checked bounds")
+
+    verify_zip_local_central_reconciliation()
+    println("PASS ZIP local header and central directory reconciliation")
     return 0
 }

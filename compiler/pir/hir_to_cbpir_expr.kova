@@ -79,7 +79,7 @@ import stage1.pir.hir_to_cbpir_stmt.{
     h2c_lower_expr_with_expected, h2c_register_local_drop,
 }
 
-import stage1.pir.hir_to_cbpir_match.{h2c_lower_complex_match, h2c_lower_pat_arm_block, h2c_pat_is_complex}
+import stage1.pir.hir_to_cbpir_match.{h2c_lower_complex_if_let, h2c_lower_complex_match, h2c_lower_pat_arm_block, h2c_pat_is_complex}
 
 fn h2c_try_eval_const_i64(ctx: H2cCtx, expr_id: u32, depth: i64) -> Option[i64] {
     if depth > 12 || expr_id == HIR_NONE || hir_i64(expr_id) >= ctx.hir.exprs.len() { return None }
@@ -720,24 +720,31 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         }
         if is_let_form {
             let scrut_hir_ty = ctx.hir.exprs.index_get(hir_i64(e.data0)).type_id
-            let ar0 = h2c_emit_match_arm(mut ctx, pb, e.data3, scrut_hir_ty, then_blk, e.span)?
-            let arm0 = ar0.0
-            pb = ar0.1
-            let mut def_blk = else_blk
-            if def_blk == CBPIR_NONE {
-                def_blk = pb.reserve_block(0)
+            let scrut_cb_ty = h2c_map_ty(ctx, scrut_hir_ty)
+            if h2c_pat_is_complex(ctx, e.data3, scrut_cb_ty) {
+                let ril = h2c_lower_complex_if_let(mut ctx, pb, cond_id, scrut_hir_ty, scrut_cb_ty, e.data3, then_blk, else_blk, cb_ty, e.span)?
+                out_id = ril.0
+                pb = ril.1
+            } else {
+                let ar0 = h2c_emit_match_arm(mut ctx, pb, e.data3, scrut_hir_ty, then_blk, e.span)?
+                let arm0 = ar0.0
+                pb = ar0.1
+                let mut def_blk = else_blk
+                if def_blk == CBPIR_NONE {
+                    def_blk = pb.reserve_block(0)
+                }
+                let mstart1 = h2c_u32(ctx.pool.extra_u32.len())
+                let _ = ctx.pool.push_extra(0)?
+                let _ = ctx.pool.push_extra(0)?
+                let _ = ctx.pool.push_extra(CBPIR_NONE)?
+                let _ = ctx.pool.push_extra(0)?
+                let arm1 = pb.emit_stmt(CBPIR_OP_MATCH_ARM, 0, ctx.void_tid, def_blk, CBPIR_PAT_DEFAULT, mstart1, e.span)
+                let estart = h2c_u32(ctx.pool.extra_u32.len())
+                let _ = ctx.pool.push_extra(arm0)?
+                let _ = ctx.pool.push_extra(arm1)?
+                let mfl: u16 = if cb_ty != ctx.void_tid { CBPIR_IF_AUX_A } else { 0 }
+                out_id = pb.emit_val(CBPIR_OP_MATCH, mfl, cb_ty, cond_id, estart, 2, e.span)
             }
-            let mstart1 = h2c_u32(ctx.pool.extra_u32.len())
-            let _ = ctx.pool.push_extra(0)?
-            let _ = ctx.pool.push_extra(0)?
-            let _ = ctx.pool.push_extra(CBPIR_NONE)?
-            let _ = ctx.pool.push_extra(0)?
-            let arm1 = pb.emit_stmt(CBPIR_OP_MATCH_ARM, 0, ctx.void_tid, def_blk, CBPIR_PAT_DEFAULT, mstart1, e.span)
-            let estart = h2c_u32(ctx.pool.extra_u32.len())
-            let _ = ctx.pool.push_extra(arm0)?
-            let _ = ctx.pool.push_extra(arm1)?
-            let mfl: u16 = if cb_ty != ctx.void_tid { CBPIR_IF_AUX_A } else { 0 }
-            out_id = pb.emit_val(CBPIR_OP_MATCH, mfl, cb_ty, cond_id, estart, 2, e.span)
         } else if cb_ty == ctx.void_tid {
             out_id = pb.emit_stmt(CBPIR_OP_BRANCH, 0, ctx.void_tid, cond_id, then_blk, else_blk, e.span)
         } else {

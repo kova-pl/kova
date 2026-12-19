@@ -532,30 +532,8 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                         }
                         fty = hir_subst_type_list(hir, fty, f_targs)
                     }
-                    let frow = hir.pool.type_row(fty)
                     let callee_e = hir.alloc_expr(HIR_EXPR_FIELD, HIR_EFLAG_NONE, fty, field_node.span, recv_e, hir.pool.intern_sym(mname), hir_u32(fi_idx), 0)
-                    let cb_args = DomainVec[u32].with_capacity(a_len)
-                    defer cb_args.destroy()
-                    let mut ai0: i64 = 0
-                    while ai0 < a_len {
-                        let (arg_ast0, is_mut_arg0) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai0)))
-                        let p_exp0 = if ai0 < hir_i64(frow.extra_len) {
-                            hir.pool.extra_at(frow.extra_start + hir_u32(ai0))
-                        } else { HIR_NONE }
-                        let (ae0, next_st0) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast0, p_exp0)
-                        cur_st = next_st0
-                        if is_mut_arg0 {
-                            let mut ex0 = hir.exprs.index_get(hir_i64(ae0))
-                            ex0.flags = ex0.flags | HIR_EFLAG_MUT_ARG
-                            let mut es0 = hir.exprs
-                            es0.index_set(hir_i64(ae0), ex0)
-                        }
-                        cb_args.push(ae0)
-                        ai0 += 1
-                    }
-                    let as0 = hir.push_extra_vec(cb_args)
-                    let eid0 = hir.alloc_expr(HIR_EXPR_INDIRECT_CALL, HIR_EFLAG_NONE, frow.first, node.span, callee_e, as0, hir_u32(cb_args.len()), 0)
-                    return (eid0, cur_st)
+                    return check_indirect_call_expr(arena, stream_opt, hir, ctx, cur_st, node.span, "callable field `" + mname + "`", callee_e, fty, a_start, a_len, 0)
                 }
                 fi_idx += 1
             }
@@ -910,31 +888,10 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
 
             let mut cur_st = st
             if is_excl { cur_st.active_mut_callbacks.push(entry.local_id) }
-            let args_out = DomainVec[u32].with_capacity(a_len)
-            defer args_out.destroy()
-            let mut ai: i64 = 0
-            while ai < a_len {
-                let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
-                let p_exp = if hir.pool.is_callable(loc.type_id) && ai < hir_i64(lrow.extra_len) {
-                    hir.pool.extra_at(lrow.extra_start + hir_u32(ai))
-                } else { HIR_NONE }
-                let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
-                cur_st = next_st
-                if is_mut_arg {
-                    let mut ex = hir.exprs.index_get(hir_i64(ae))
-                    ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
-                    let mut es = hir.exprs
-                    es.index_set(hir_i64(ae), ex)
-                }
-                args_out.push(ae)
-                ai += 1
-            }
-            if is_excl { let _p = cur_st.active_mut_callbacks.pop() }
-            let ret_ty = if hir.pool.is_callable(loc.type_id) { lrow.first } else { HIR_TID_UNKNOWN }
-            let as_ = hir.push_extra_vec(args_out)
             let callee_e = hir.alloc_expr(HIR_EXPR_LOCAL, HIR_EFLAG_NONE, loc.type_id, callee_ast.span, entry.local_id, 0, 0, 0)
-            let eid = hir.alloc_expr(HIR_EXPR_INDIRECT_CALL, HIR_EFLAG_NONE, ret_ty, node.span, callee_e, as_, hir_u32(args_out.len()), entry.local_id)
-            return (eid, cur_st)
+            let (eid, mut next_st) = check_indirect_call_expr(arena, stream_opt, hir, ctx, cur_st, node.span, "callable `" + direct_name + "`", callee_e, loc.type_id, a_start, a_len, entry.local_id)
+            if is_excl { let _p = next_st.active_mut_callbacks.pop() }
+            return (eid, next_st)
         }
     }
 
@@ -958,23 +915,57 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
     }
 
     // 4. Fallback indirect call (e.g. `(get_fn())(x)`)
-    let (callee_e, mut cur_st) = st.invoke_check_expr(arena, stream_opt, hir, ctx, callee_ast_id, HIR_NONE)
+    let (callee_e, cur_st) = st.invoke_check_expr(arena, stream_opt, hir, ctx, callee_ast_id, HIR_NONE)
     let cty = hir.exprs.index_get(hir_i64(callee_e)).type_id
-    let crow = hir.pool.type_row(cty)
+    return check_indirect_call_expr(arena, stream_opt, hir, ctx, cur_st, node.span, "callable expression", callee_e, cty, a_start, a_len, HIR_NONE)
+}
+
+fn check_indirect_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
+                            ctx: HirResolveContext, mut st: FnCheckState, span: AstSpan,
+                            callee_label: String, callee_e: ExprId, callee_ty: TypeId,
+                            a_start: i64, a_len: i64, callee_local_id: u32) -> (ExprId, FnCheckState) {
+    let is_callable = hir.pool.is_callable(callee_ty)
+    let crow = hir.pool.type_row(callee_ty)
+    let expected_arity = if is_callable { hir_i64(crow.extra_len) } else { 0 }
+    if is_callable && a_len != expected_arity {
+        hir.diags.error("E0202", span,
+            callee_label + " expects " + hir_fmt_i64(expected_arity) +
+            (if expected_arity == 1 { " argument, got " } else { " arguments, got " }) +
+            hir_fmt_i64(a_len))
+    }
+
     let args_out = DomainVec[u32].with_capacity(a_len)
     defer args_out.destroy()
     let mut ai: i64 = 0
     while ai < a_len {
-        let (arg_ast, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
-        let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, HIR_NONE)
-        cur_st = next_st
+        let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
+        let p_exp = if is_callable && ai < expected_arity {
+            hir.pool.extra_at(crow.extra_start + hir_u32(ai))
+        } else { HIR_NONE }
+        let (ae, next_st) = st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
+        st = next_st
+        if is_mut_arg {
+            let mut ex = hir.exprs.index_get(hir_i64(ae))
+            ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
+            let mut es = hir.exprs
+            es.index_set(hir_i64(ae), ex)
+        }
+        if is_callable && p_exp != HIR_NONE {
+            let aty = hir.exprs.index_get(hir_i64(ae)).type_id
+            if !hir.pool.types_compatible(p_exp, aty) {
+                hir.diags.error("E0202", span,
+                    "argument " + hir_fmt_i64(ai + 1) + " of " + callee_label + " expects `" +
+                    hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
+            }
+        }
         args_out.push(ae)
         ai += 1
     }
-    let ret_ty = if hir.pool.is_callable(cty) { crow.first } else { HIR_TID_UNKNOWN }
+
+    let ret_ty = if is_callable { crow.first } else { HIR_TID_UNKNOWN }
     let as_ = hir.push_extra_vec(args_out)
-    let eid = hir.alloc_expr(HIR_EXPR_INDIRECT_CALL, HIR_EFLAG_NONE, ret_ty, node.span, callee_e, as_, hir_u32(args_out.len()), HIR_NONE)
-    return (eid, cur_st)
+    let eid = hir.alloc_expr(HIR_EXPR_INDIRECT_CALL, HIR_EFLAG_NONE, ret_ty, span, callee_e, as_, hir_u32(args_out.len()), callee_local_id)
+    return (eid, st)
 }
 
 fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
@@ -987,6 +978,22 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         hir.diags.warn("W0911", node.span,
             "call to deprecated function `" + direct_name + "`" +
             (if str_eq(fmeta.deprecated_msg, "") { "" } else { ": " + fmeta.deprecated_msg }))
+    }
+
+    let expected_arity = hir_i64(f.param_len)
+    let has_fixed_sig = hir_i64(f.param_start) + expected_arity <= hir.params.len()
+    // h2c_try_lower_atomic_call supplies omitted success and failure orders.
+    let default_orders = f.is_extern && expected_arity == 6 && (a_len == 4 || a_len == 5) && (
+        direct_name == "__kova_atomic_cmpxchg_u8" || direct_name == "__kova_atomic_cmpxchg_weak_u8" ||
+        direct_name == "__kova_atomic_cmpxchg_u16" || direct_name == "__kova_atomic_cmpxchg_weak_u16" ||
+        direct_name == "__kova_atomic_cmpxchg_u32" || direct_name == "__kova_atomic_cmpxchg_weak_u32" ||
+        direct_name == "__kova_atomic_cmpxchg_u64" || direct_name == "__kova_atomic_cmpxchg_weak_u64" ||
+        direct_name == "__kova_atomic_cmpxchg_usize" || direct_name == "__kova_atomic_cmpxchg_weak_usize")
+    if has_fixed_sig && a_len != expected_arity && !default_orders {
+        hir.diags.error("E0202", node.span,
+            "function `" + direct_name + "` expects " + hir_fmt_i64(expected_arity) +
+            (if expected_arity == 1 { " argument, got " } else { " arguments, got " }) +
+            hir_fmt_i64(a_len))
     }
 
     let expl_targs = DomainVec[u32].with_capacity(4)
@@ -1012,7 +1019,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     let mut ai: i64 = 0
     while ai < a_len {
         let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
-        let mut p_exp = if ai < hir_i64(f.param_len) {
+        let mut p_exp = if has_fixed_sig && ai < expected_arity {
             hir.params.index_get(hir_i64(f.param_start) + ai).type_id
         } else { HIR_NONE }
         p_exp = hir_subst_type_list(hir, p_exp, inferred_targs)

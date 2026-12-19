@@ -252,7 +252,8 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
     }
 
     // 5. Per-component structural, path-escape, quota, overflow, build/epoch, and digest verification.
-    let seen_ids = DomainVec[String].create()
+    let ref_graph = RefGraphValidator.create(m.components)
+    defer ref_graph.destroy()
     let mut total_payload_bytes: i64 = 0
     let mut total_records: i64 = 0
     let mut symbolization_ok = false
@@ -263,7 +264,6 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
     while i < m.components.len() {
         work += 3
         if work > limits.max_scan_work_units {
-            seen_ids.drop()
             container.destroy()
             findings.drop()
             entries.drop()
@@ -276,8 +276,7 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
         }
 
         let spec = m.components.index_get(i)
-        if byte_len(spec.component_id) == 0 || contains_str(seen_ids, spec.component_id) {
-            seen_ids.drop()
+        if byte_len(spec.component_id) == 0 || ref_graph.first_index_of(spec.component_id) != i {
             container.destroy()
             findings.drop()
             entries.drop()
@@ -288,10 +287,8 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
                 work,
             )
         }
-        seen_ids.push(spec.component_id)
 
         if !is_safe_logical_bundle_path(spec.logical_path) {
-            seen_ids.drop()
             container.destroy()
             findings.drop()
             entries.drop()
@@ -304,7 +301,6 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
         }
 
         if spec.declared_length < 0 || spec.declared_length > limits.max_component_bytes {
-            seen_ids.drop()
             container.destroy()
             findings.drop()
             entries.drop()
@@ -322,7 +318,6 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
             limits.max_total_payload_bytes,
         )
         if next_bytes == None {
-            seen_ids.drop()
             container.destroy()
             findings.drop()
             entries.drop()
@@ -341,7 +336,6 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
             MAX_SAFE_RECORD_COUNT,
         )
         if next_records == None {
-            seen_ids.drop()
             container.destroy()
             findings.drop()
             entries.drop()
@@ -354,8 +348,7 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
         }
         total_records = next_records ?? 0
 
-        if !check_ref_chain_depth(m.components, i, 1, limits.max_reference_depth) {
-            seen_ids.drop()
+        if !ref_graph.check_ref_chain_depth(m.components, i, limits.max_reference_depth) {
             container.destroy()
             findings.drop()
             entries.drop()
@@ -426,7 +419,6 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
                 detail: untrusted_reason,
             })
             if spec.required {
-                seen_ids.drop()
                 container.destroy()
                 findings.drop()
                 entries.drop()
@@ -474,7 +466,6 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
                     detail: "declared inline_packed component missing from blobs array",
                 })
                 if spec.required {
-                    seen_ids.drop()
                     container.destroy()
                     findings.drop()
                     entries.drop()
@@ -500,7 +491,6 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
                         detail: "packed blob byte length differs from declared_length",
                     })
                     if spec.required {
-                        seen_ids.drop()
                         container.destroy()
                         findings.drop()
                         entries.drop()
@@ -524,7 +514,6 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
                             detail: "packed blob SHA-256 digest mismatch",
                         })
                         if spec.required {
-                            seen_ids.drop()
                             container.destroy()
                             findings.drop()
                             entries.drop()
@@ -558,7 +547,6 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
         })
         i += 1
     }
-    seen_ids.drop()
 
     // Copy owned strings/lists needed by reader before destroying temporary manifest spec lists.
     let epochs_copy = DomainVec[String].with_capacity(m.code_epochs.len())

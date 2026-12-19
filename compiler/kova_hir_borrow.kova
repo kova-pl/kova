@@ -26,6 +26,16 @@ const OWN_ALIVE: u8 = 1
 const OWN_MOVED: u8 = 2
 const OWN_MAYBE_MOVED: u8 = 3
 
+struct LoopContext {
+    depth: i64,
+    header_block: i64,
+    exit_block: i64,
+    has_continue: bool,
+    continue_own: DomainVec[u8],
+    has_break: bool,
+    break_own: DomainVec[u8],
+}
+
 struct BorrowState {
     body_id: BodyId,
     local_start: u32,
@@ -33,6 +43,7 @@ struct BorrowState {
     own_states: DomainVec[u8],
     decl_loop_depth: DomainVec[i64],
     active_locals: DomainVec[LocalId],
+    loop_stack: DomainVec[LoopContext],
     loop_depth: i64,
     diverged: bool,
     // Arena loop growth lint (W0952) state
@@ -43,9 +54,9 @@ struct BorrowState {
     allow_arena_growth: bool,
     allow_unbounded_arena: bool,
     unbounded_arena_locals: DomainVec[u8],
-    // CFG + lifetime_flow tables
-    cfg_blocks: DomainVec[HirSourceBlock],
-    cfg_edges: DomainVec[i64],
+    // CFG + lifetime_flow tables (packed into contiguous HirSourceBlock CSR before check_live_loans)
+    cfg_edge_from: DomainVec[i64],
+    cfg_edge_to: DomainVec[i64],
     cfg_events: DomainVec[HirLifetimeEvent],
     cfg_loans: DomainVec[HirLoan],
     cur_cfg_block: i64,
@@ -65,12 +76,11 @@ impl BorrowState {
             unbounded_locals.push(0)
             i += 1
         }
-        let blks = DomainVec[HirSourceBlock].with_capacity(32)
-        let edges = DomainVec[i64].with_capacity(64)
+        let edge_from = DomainVec[i64].with_capacity(64)
+        let edge_to = DomainVec[i64].with_capacity(64)
         let events = DomainVec[HirLifetimeEvent].with_capacity(32)
         let loans = DomainVec[HirLoan].with_capacity(8)
         // Entry CFG block 0
-        blks.push(HirSourceBlock { successor_end: 0 })
         events.push(HirLifetimeEvent {})
         return BorrowState {
             body_id: body.body_id,
@@ -79,6 +89,7 @@ impl BorrowState {
             own_states: states,
             decl_loop_depth: ldepths,
             active_locals: DomainVec[LocalId].with_capacity(16),
+            loop_stack: DomainVec[LoopContext].with_capacity(4),
             loop_depth: 0,
             diverged: false,
             mem_with_depth: 0,
@@ -88,8 +99,8 @@ impl BorrowState {
             allow_arena_growth: false,
             allow_unbounded_arena: false,
             unbounded_arena_locals: unbounded_locals,
-            cfg_blocks: blks,
-            cfg_edges: edges,
+            cfg_edge_from: edge_from,
+            cfg_edge_to: edge_to,
             cfg_events: events,
             cfg_loans: loans,
             cur_cfg_block: 0,
@@ -101,8 +112,16 @@ impl BorrowState {
         self.decl_loop_depth.destroy()
         self.unbounded_arena_locals.destroy()
         self.active_locals.destroy()
-        self.cfg_blocks.destroy()
-        self.cfg_edges.destroy()
+        let mut li: i64 = 0
+        while li < self.loop_stack.len() {
+            let lctx = self.loop_stack.index_get(li)
+            lctx.continue_own.destroy()
+            lctx.break_own.destroy()
+            li += 1
+        }
+        self.loop_stack.destroy()
+        self.cfg_edge_from.destroy()
+        self.cfg_edge_to.destroy()
         self.cfg_events.destroy()
         self.cfg_loans.destroy()
     }
@@ -127,20 +146,115 @@ impl BorrowState {
         os.index_set(s, st)
     }
 
-    fn emit_cfg_event(mut self, ev: HirLifetimeEvent) -> i64 {
-        let prev = self.cur_cfg_block
-        let next = self.cfg_blocks.len()
-        // Link prev -> next in linear CFG order
-        self.cfg_edges.push(next)
-        let mut prev_blk = self.cfg_blocks.index_get(prev)
-        prev_blk.successor_end = self.cfg_edges.len()
-        let mut bs = self.cfg_blocks
-        bs.index_set(prev, prev_blk)
-        self.cfg_blocks.push(HirSourceBlock { successor_end: self.cfg_edges.len() })
+    fn new_cfg_block(self, ev: HirLifetimeEvent) -> i64 {
+        let next = self.cfg_events.len()
         self.cfg_events.push(ev)
+        return next
+    }
+
+    fn add_cfg_edge(self, from: i64, to: i64) -> void {
+        if from >= 0 && to >= 0 {
+            self.cfg_edge_from.push(from)
+            self.cfg_edge_to.push(to)
+        }
+    }
+
+    fn emit_cfg_event(mut self, ev: HirLifetimeEvent) -> i64 {
+        let next = self.new_cfg_block(ev)
+        if self.cur_cfg_block >= 0 {
+            self.add_cfg_edge(self.cur_cfg_block, next)
+        }
         self.cur_cfg_block = next
         return next
     }
+}
+
+fn build_packed_cfg(events: DomainVec[HirLifetimeEvent], edge_from: DomainVec[i64],
+                    edge_to: DomainVec[i64]) -> (DomainVec[HirSourceBlock], DomainVec[i64]) {
+    let n = events.len()
+    let m = edge_from.len()
+    let counts = DomainVec[i64].with_capacity(n)
+    defer counts.destroy()
+    let offsets = DomainVec[i64].with_capacity(n)
+    defer offsets.destroy()
+    let mut bi: i64 = 0
+    while bi < n {
+        counts.push(0)
+        bi += 1
+    }
+    let mut ei: i64 = 0
+    while ei < m {
+        let u = edge_from.index_get(ei)
+        let v = edge_to.index_get(ei)
+        if u >= 0 && u < n && v >= 0 && v < n {
+            let mut c = counts
+            c.index_set(u, counts.index_get(u) + 1)
+        }
+        ei += 1
+    }
+    let blocks = DomainVec[HirSourceBlock].with_capacity(n)
+    let mut running: i64 = 0
+    bi = 0
+    while bi < n {
+        offsets.push(running)
+        running += counts.index_get(bi)
+        blocks.push(HirSourceBlock { successor_end: running })
+        bi += 1
+    }
+    let edges = DomainVec[i64].with_capacity(running)
+    ei = 0
+    while ei < running {
+        edges.push(0)
+        ei += 1
+    }
+    ei = 0
+    while ei < m {
+        let u = edge_from.index_get(ei)
+        let v = edge_to.index_get(ei)
+        if u >= 0 && u < n && v >= 0 && v < n {
+            let pos = offsets.index_get(u)
+            let mut ed = edges
+            ed.index_set(pos, v)
+            let mut off = offsets
+            off.index_set(u, pos + 1)
+        }
+        ei += 1
+    }
+    return (blocks, edges)
+}
+
+fn bs_record_loop_break(bs: BorrowState) -> void {
+    if bs.loop_stack.len() == 0 { return }
+    let top = bs.loop_stack.len() - 1
+    let mut ctx = bs.loop_stack.index_get(top)
+    if bs.cur_cfg_block >= 0 {
+        bs.add_cfg_edge(bs.cur_cfg_block, ctx.exit_block)
+    }
+    if !ctx.has_break {
+        restore_own_states(ctx.break_own, bs.own_states)
+        ctx.has_break = true
+    } else {
+        join_own_states(ctx.break_own, bs.own_states)
+    }
+    let mut stack = bs.loop_stack
+    stack.index_set(top, ctx)
+}
+
+fn bs_record_loop_continue(bs: BorrowState) -> void {
+    if bs.loop_stack.len() == 0 { return }
+    let top = bs.loop_stack.len() - 1
+    let mut ctx = bs.loop_stack.index_get(top)
+    if bs.cur_cfg_block >= 0 {
+        bs.add_cfg_edge(bs.cur_cfg_block, ctx.header_block)
+    }
+    if !ctx.has_continue {
+        restore_own_states(ctx.continue_own, bs.own_states)
+        ctx.has_continue = true
+    } else {
+        join_own_states(ctx.continue_own, bs.own_states)
+    }
+    let mut stack = bs.loop_stack
+    stack.index_set(top, ctx)
 }
 
 fn is_once_fn_local(hir: TypedHir, lid: LocalId) -> bool {
@@ -359,6 +473,7 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
     if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
         bs = borrow_check_expr(hir, bs, e.data0, consume_value)
         if e.data1 != HIR_NONE {
+            let ok_blk = bs.cur_cfg_block
             let before = clone_own_states(bs.own_states)
             defer before.destroy()
             let prev_div = bs.diverged
@@ -370,8 +485,13 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
             if bs.diverged {
                 // Catch/orelse handler diverged (return/break); restore happy-path ownership!
                 restore_own_states(bs.own_states, before)
+                bs.cur_cfg_block = ok_blk
             } else {
                 join_own_states(bs.own_states, before)
+                let join_blk = bs.new_cfg_block(HirLifetimeEvent {})
+                if ok_blk >= 0 { bs.add_cfg_edge(ok_blk, join_blk) }
+                if bs.cur_cfg_block >= 0 { bs.add_cfg_edge(bs.cur_cfg_block, join_blk) }
+                bs.cur_cfg_block = join_blk
             }
             bs.diverged = prev_div
         }
@@ -622,30 +742,41 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
 
     if e.kind == HIR_EXPR_IF {
         bs = borrow_check_expr(hir, bs, e.data0, false)
+        let cond_blk = bs.cur_cfg_block
         let before = clone_own_states(bs.own_states)
         defer before.destroy()
         let prev_div = bs.diverged
         bs.diverged = false
         bs = borrow_check_block(hir, bs, e.data1)
         let then_div = bs.diverged
+        let then_end = bs.cur_cfg_block
         let after_then = clone_own_states(bs.own_states)
         defer after_then.destroy()
         restore_own_states(bs.own_states, before)
+        bs.cur_cfg_block = cond_blk
         bs.diverged = false
         let mut else_div = false
         if e.data2 != HIR_NONE {
             bs = borrow_check_expr(hir, bs, e.data2, consume_value)
             else_div = bs.diverged
         }
+        let else_end = bs.cur_cfg_block
         if then_div && else_div {
             bs.diverged = true
+            bs.cur_cfg_block = -1
         } else if then_div && !else_div {
+            bs.cur_cfg_block = else_end
             bs.diverged = prev_div
         } else if !then_div && else_div {
             restore_own_states(bs.own_states, after_then)
+            bs.cur_cfg_block = then_end
             bs.diverged = prev_div
         } else {
             join_own_states(bs.own_states, after_then)
+            let join_blk = bs.new_cfg_block(HirLifetimeEvent {})
+            if then_end >= 0 { bs.add_cfg_edge(then_end, join_blk) }
+            if else_end >= 0 { bs.add_cfg_edge(else_end, join_blk) }
+            bs.cur_cfg_block = join_blk
             bs.diverged = prev_div
         }
         return bs
@@ -656,6 +787,8 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
         let a_start = hir_i64(e.data1)
         let a_len = hir_i64(e.data2)
         if a_len > 0 {
+            let scrut_blk = bs.cur_cfg_block
+            let join_blk = bs.new_cfg_block(HirLifetimeEvent {})
             let before = clone_own_states(bs.own_states)
             defer before.destroy()
             let acc = clone_own_states(bs.own_states)
@@ -665,6 +798,7 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
             let mut i: i64 = 0
             while i < a_len {
                 restore_own_states(bs.own_states, before)
+                bs.cur_cfg_block = scrut_blk
                 bs.diverged = false
                 let guard_e = hir.extra_u32.index_get(a_start + i * 3 + 1)
                 let body_e = hir.extra_u32.index_get(a_start + i * 3 + 2)
@@ -673,6 +807,9 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
                 }
                 bs = borrow_check_expr(hir, bs, body_e, consume_value)
                 if !bs.diverged {
+                    if bs.cur_cfg_block >= 0 {
+                        bs.add_cfg_edge(bs.cur_cfg_block, join_blk)
+                    }
                     if live_arms == 0 {
                         restore_own_states(acc, bs.own_states)
                     } else {
@@ -684,8 +821,10 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
             }
             if live_arms == 0 {
                 bs.diverged = true
+                bs.cur_cfg_block = -1
             } else {
                 restore_own_states(bs.own_states, acc)
+                bs.cur_cfg_block = join_blk
                 bs.diverged = prev_div
             }
         }
@@ -799,12 +938,14 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             let lid = st.data2
             bs = borrow_check_expr(hir, bs, init_e, true)
             if st.data3 != HIR_NONE {
+                let ok_blk = bs.cur_cfg_block
                 let before_else = clone_own_states(bs.own_states)
                 defer before_else.destroy()
                 let prev_div = bs.diverged
                 bs.diverged = false
                 bs = borrow_check_block(hir, bs, st.data3)
                 restore_own_states(bs.own_states, before_else)
+                bs.cur_cfg_block = ok_blk
                 bs.diverged = prev_div
             }
             if lid != HIR_NONE {
@@ -876,17 +1017,54 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             bs.diverged = true
             returned = true
             break
-        } else if st.kind == HIR_STMT_BREAK || st.kind == HIR_STMT_CONTINUE {
+        } else if st.kind == HIR_STMT_BREAK {
             if bs.loop_depth > 0 {
                 emit_loop_drops(hir, bs, bs.loop_depth, st.span)
+                bs_record_loop_break(bs)
+            }
+            bs.diverged = true
+            returned = true
+            break
+        } else if st.kind == HIR_STMT_CONTINUE {
+            if bs.loop_depth > 0 {
+                emit_loop_drops(hir, bs, bs.loop_depth, st.span)
+                bs_record_loop_continue(bs)
             }
             bs.diverged = true
             returned = true
             break
         } else if st.kind == HIR_STMT_WHILE || st.kind == HIR_STMT_FOR {
-            bs = borrow_check_expr(hir, bs, st.data0, false)
-            let before_loop = clone_own_states(bs.own_states)
-            defer before_loop.destroy()
+            let is_while = st.kind == HIR_STMT_WHILE
+            // For `for` loops, evaluate range start (`data0`) and end (`data2`) ONCE before the loop header.
+            if !is_while {
+                bs = borrow_check_expr(hir, bs, st.data0, false)
+                if st.data2 != HIR_NONE {
+                    bs = borrow_check_expr(hir, bs, st.data2, false)
+                }
+            }
+            let entry_own = clone_own_states(bs.own_states)
+            defer entry_own.destroy()
+
+            let header_blk = bs.new_cfg_block(HirLifetimeEvent {})
+            let exit_blk = bs.new_cfg_block(HirLifetimeEvent {})
+            if bs.cur_cfg_block >= 0 {
+                bs.add_cfg_edge(bs.cur_cfg_block, header_blk)
+            }
+            bs.cur_cfg_block = header_blk
+
+            // For `while` loops, evaluate condition inside the loop header so it repeats every iteration.
+            if is_while {
+                bs = borrow_check_expr(hir, bs, st.data0, false)
+            }
+            let cond_end = bs.cur_cfg_block
+            let after_header = clone_own_states(bs.own_states)
+            defer after_header.destroy()
+
+            // Zero-trip / condition-false exit edge from loop header/condition to loop exit.
+            if cond_end >= 0 {
+                bs.add_cfg_edge(cond_end, exit_blk)
+            }
+
             let prev_div = bs.diverged
             bs.diverged = false
             let saved_al_depth = bs.arena_loop_mem_depth
@@ -898,18 +1076,84 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 bs.arena_loop_has_guard = false
             }
             bs.loop_depth += 1
+
+            // Bind loop-local induction / pattern variable at the loop's depth so it is not treated as outer.
+            if !is_while && st.data3 != HIR_NONE {
+                let bsl = bs.slot(st.data3)
+                if bsl >= 0 {
+                    bs.set_own(st.data3, OWN_ALIVE)
+                    let mut ld = bs.decl_loop_depth
+                    ld.index_set(bsl, bs.loop_depth)
+                    let _db = bs.emit_cfg_event(HirLifetimeEvent {
+                        binding: hir_i64(st.data3),
+                        defines: true,
+                        reads: false,
+                        invalidates: false,
+                    })
+                }
+            } else if is_while && st.data2 != HIR_NONE && hir_i64(st.data2) < hir.pats.len() {
+                let wp_lid = hir.pats.index_get(hir_i64(st.data2)).local_id
+                if wp_lid != HIR_NONE {
+                    let wsl = bs.slot(wp_lid)
+                    if wsl >= 0 {
+                        bs.set_own(wp_lid, OWN_ALIVE)
+                        let mut ld = bs.decl_loop_depth
+                        ld.index_set(wsl, bs.loop_depth)
+                        let _db = bs.emit_cfg_event(HirLifetimeEvent {
+                            binding: hir_i64(wp_lid),
+                            defines: true,
+                            reads: false,
+                            invalidates: false,
+                        })
+                    }
+                }
+            }
+
+            bs.loop_stack.push(LoopContext {
+                depth: bs.loop_depth,
+                header_block: header_blk,
+                exit_block: exit_blk,
+                has_continue: false,
+                continue_own: clone_own_states(after_header),
+                has_break: false,
+                break_own: clone_own_states(after_header),
+            })
+
             bs = borrow_check_block(hir, bs, st.data1)
             let body_div = bs.diverged
-            if !body_div {
-                // Check if any outer `@unique` local was moved on a continuing iteration without reinit!
+            let body_end = bs.cur_cfg_block
+            let body_end_own = clone_own_states(bs.own_states)
+            defer body_end_own.destroy()
+
+            let ctx = bs.loop_stack.index_get(bs.loop_stack.len() - 1)
+            let _ = bs.loop_stack.pop()
+            defer ctx.continue_own.destroy()
+            defer ctx.break_own.destroy()
+
+            // Normal backedge from body end to loop header when body does not diverge.
+            if !body_div && body_end >= 0 {
+                bs.add_cfg_edge(body_end, header_blk)
+            }
+
+            // Check if any outer `@unique` or `once fn` local was consumed on a reachable backedge without reinit.
+            let has_backedge = !body_div || ctx.has_continue
+            if has_backedge {
+                let backedge_own = clone_own_states(if !body_div { body_end_own } else { ctx.continue_own })
+                defer backedge_own.destroy()
+                if !body_div && ctx.has_continue {
+                    join_own_states(backedge_own, ctx.continue_own)
+                }
                 let mut si: i64 = 0
                 while si < bs.own_states.len() {
-                    if before_loop.index_get(si) == OWN_ALIVE &&
+                    if entry_own.index_get(si) == OWN_ALIVE &&
                        bs.decl_loop_depth.index_get(si) < bs.loop_depth &&
-                       (bs.own_states.index_get(si) == OWN_MOVED || bs.own_states.index_get(si) == OWN_MAYBE_MOVED) {
+                       (backedge_own.index_get(si) == OWN_MOVED || backedge_own.index_get(si) == OWN_MAYBE_MOVED) {
                         let lid = bs.local_start + hir_u32(si)
                         let loc = hir.locals.index_get(hir_i64(lid))
-                        if loc.is_unique {
+                        if is_once_fn_local(hir, lid) {
+                            hir.diags.error("E0941", st.span,
+                                "cannot invoke `once fn` closure `" + hir.pool.sym_text(loc.name_sym) + "` inside a loop (would be called again on next iteration)")
+                        } else if loc.is_unique {
                             hir.diags.error("E0208", st.span,
                                 "cannot move `@unique` value `" + hir.pool.sym_text(loc.name_sym) + "` inside a loop (would move on next iteration)")
                         }
@@ -917,6 +1161,21 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     si += 1
                 }
             }
+
+            // Join loop exit ownership across reachable exits: entry/zero-trip (`after_header`),
+            // normal body completion, continue-to-header exit, and explicit `break`.
+            restore_own_states(bs.own_states, after_header)
+            if !body_div {
+                join_own_states(bs.own_states, body_end_own)
+            }
+            if ctx.has_continue {
+                join_own_states(bs.own_states, ctx.continue_own)
+            }
+            if ctx.has_break {
+                join_own_states(bs.own_states, ctx.break_own)
+            }
+
+            bs.cur_cfg_block = exit_blk
             bs.loop_depth -= 1
             bs.diverged = prev_div
             let cur_al_depth = bs.arena_loop_mem_depth
@@ -987,10 +1246,15 @@ pub fn hir_run_borrow_pass(hir: TypedHir) -> TypedHir {
         emit_block_drops(hir, bs, param_locals, hir.funcs.index_get(hir_i64(body.fn_id)).span)
         param_locals.destroy()
 
-        // Run `hir_facts.lifetime_flow.check_live_loans` over the body CFG!
+        // Run `hir_facts.lifetime_flow.check_live_loans` over the packed CSR body CFG!
         if bs.cfg_loans.len() > 0 {
-            let lt_res = check_live_loans(bs.cfg_blocks, bs.cfg_edges, bs.cfg_events, bs.cfg_loans)
-            if lt_res.conflict >= 0 {
+            let (packed_blocks, packed_edges) = build_packed_cfg(bs.cfg_events, bs.cfg_edge_from, bs.cfg_edge_to)
+            defer packed_blocks.destroy()
+            defer packed_edges.destroy()
+            let lt_res = check_live_loans(packed_blocks, packed_edges, bs.cfg_events, bs.cfg_loans)
+            // A completed analysis has no conflict. Omitted negative defaults
+            // can read as zero across packages, which is the synthetic entry.
+            if !lt_res.complete && lt_res.conflict > 0 {
                 let conflict_ev = bs.cfg_events.index_get(lt_res.conflict)
                 let owner_name = if conflict_ev.binding >= 0 && conflict_ev.binding < hir.locals.len() {
                     hir.pool.sym_text(hir.locals.index_get(conflict_ev.binding).name_sym)
@@ -1002,7 +1266,7 @@ pub fn hir_run_borrow_pass(hir: TypedHir) -> TypedHir {
 
         body.drop_start = drop_start
         body.drop_len = hir_u32(hir.drops.len()) - drop_start
-        body.cfg_block_count = hir_u32(bs.cfg_blocks.len())
+        body.cfg_block_count = hir_u32(bs.cfg_events.len())
         let mut bodies_ref = hir.bodies
         bodies_ref.index_set(bi, body)
         bs.destroy()

@@ -5,17 +5,20 @@ package kova_stage1
 
 import stage1.opt.wasm32_direct_emitter.{
     WasmEnvironment, WasmFuncType, WasmFunction, WasmInstruction, WasmLocalGroup, WasmValueType,
-    emit_wasm32_module, write_sleb128, write_uleb128, write_wasm_instruction,
+    emit_wasm32_module, wasm_intern_type, write_sleb128, write_uleb128, write_wasm_instruction,
 }
 import stage1.pir.cbpir_format.{
-    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_MOD_HAS_CORO,
-    CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
-    CBPIR_OP_BIT_XOR, CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST,
-    CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_EQ, CBPIR_OP_FN_ADDR, CBPIR_OP_GE, CBPIR_OP_INVOKE,
-    CBPIR_OP_JUMP, CBPIR_OP_LOAD, CBPIR_OP_LT, CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_NOP,
-    CBPIR_OP_PARAM, CBPIR_OP_RETURN, CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_SIZEOF,
-    CBPIR_OP_STORE, CBPIR_OP_SUB, CBPIR_OP_SWITCH, CBPIR_OP_UNREACHABLE, CBPIR_TY_F32,
-    CBPIR_TY_F64, CBPIR_TY_I64, CBPIR_TY_U64, CBPIR_TY_VOID, CbpirInternPool, CbpirPod,
+    CBPIR_CONST_BOOL, CBPIR_CONST_CHAR, CBPIR_CONST_INT, CBPIR_FIELDF_BORROW_MUT_SELF,
+    CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET,
+    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_MOD_CORO_SPLIT_DONE,
+    CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND,
+    CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED,
+    CBPIR_OP_CAST, CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_EQ, CBPIR_OP_FN_ADDR, CBPIR_OP_GE,
+    CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_LOAD, CBPIR_OP_LT, CBPIR_OP_MUL, CBPIR_OP_NE,
+    CBPIR_OP_NOP, CBPIR_OP_PARAM, CBPIR_OP_RETURN, CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_SIZEOF,
+    CBPIR_OP_STORE, CBPIR_OP_SUB, CBPIR_OP_SWITCH, CBPIR_OP_UNREACHABLE, CBPIR_TY_BOOL,
+    CBPIR_TY_CHAR, CBPIR_TY_FNPTR, CBPIR_TY_I32, CBPIR_TY_ISIZE, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT,
+    CBPIR_TY_REF, CBPIR_TY_U32, CBPIR_TY_USIZE, CBPIR_TY_VOID, CbpirInternPool, CbpirPod,
     cbpir_decode_to_pool,
 }
 import stage1.storage.bytes.{DomainBytes}
@@ -30,14 +33,67 @@ pub fn direct_wasm32_object(_kir: String) -> Result[DomainBytes, String] {
 fn w32_i64(v: u32) -> i64 { return builtin.to[i64](v) }
 fn w32_u32(v: i64) -> u32 { return builtin.truncate[u32](builtin.bitcast[u64](v)) }
 
-fn cbpir_ty_to_wasm(pool: CbpirInternPool, tid: u32) -> Option[WasmValueType] {
-    if tid == CBPIR_NONE || w32_i64(tid) >= pool.types.len() { return None }
+fn cbpir_ty_to_supported_wasm(pool: CbpirInternPool, tid: u32) -> Result[Option[WasmValueType], String] {
+    if tid == CBPIR_NONE || w32_i64(tid) >= pool.types.len() {
+        return Err("direct_wasm32: missing or out-of-range type id")
+    }
     let k = pool.types.index_get(w32_i64(tid)).kind
-    if k == CBPIR_TY_VOID { return None }
-    if k == CBPIR_TY_I64 || k == CBPIR_TY_U64 { return Some(WasmValueType.I64) }
-    if k == CBPIR_TY_F32 { return Some(WasmValueType.F32) }
-    if k == CBPIR_TY_F64 { return Some(WasmValueType.F64) }
-    return Some(WasmValueType.I32)
+    if k == CBPIR_TY_VOID { return Ok(None) }
+    if k == CBPIR_TY_BOOL || k == CBPIR_TY_I32 || k == CBPIR_TY_U32 ||
+       k == CBPIR_TY_ISIZE || k == CBPIR_TY_USIZE || k == CBPIR_TY_CHAR ||
+       k == CBPIR_TY_PTR || k == CBPIR_TY_PTR_MUT || k == CBPIR_TY_REF || k == CBPIR_TY_FNPTR {
+        return Ok(Some(WasmValueType.I32))
+    }
+    return Err("direct_wasm32: unsupported value type width or ABI")
+}
+
+fn validate_i32_value_type(pool: CbpirInternPool, tid: u32) -> Result[void, String] {
+    let wt = cbpir_ty_to_supported_wasm(pool, tid)?
+    if wt.is_none() { return Err("direct_wasm32: unexpected void value type") }
+    return Ok(void)
+}
+
+fn cbpir_ty_is_unsigned(pool: CbpirInternPool, tid: u32) -> Result[bool, String] {
+    if tid == CBPIR_NONE || w32_i64(tid) >= pool.types.len() {
+        return Err("direct_wasm32: missing or out-of-range operand type")
+    }
+    let k = pool.types.index_get(w32_i64(tid)).kind
+    if k == CBPIR_TY_I32 || k == CBPIR_TY_ISIZE { return Ok(false) }
+    if k == CBPIR_TY_U32 || k == CBPIR_TY_USIZE || k == CBPIR_TY_BOOL || k == CBPIR_TY_CHAR ||
+       k == CBPIR_TY_PTR || k == CBPIR_TY_PTR_MUT || k == CBPIR_TY_REF || k == CBPIR_TY_FNPTR {
+        return Ok(true)
+    }
+    return Err("direct_wasm32: unsupported integer operand width or ABI")
+}
+
+fn check_val_id(vid: u32, insts_len: i64) -> Result[i64, String] {
+    if vid == CBPIR_NONE || w32_i64(vid) >= insts_len {
+        return Err("direct_wasm32: value id out of range")
+    }
+    return Ok(w32_i64(vid))
+}
+
+fn resolve_symbolic_callee(pool: CbpirInternPool, sym_id: u32,
+                           fn_to_wasm: DomainVec[i64]) -> Result[i64, String] {
+    if sym_id == CBPIR_NONE || w32_i64(sym_id) >= pool.syms.len() {
+        return Err("direct_wasm32: symbolic call SymId out of range")
+    }
+    let target = pool.sym_str(sym_id)
+    if target == "" {
+        return Err("direct_wasm32: empty symbolic call target")
+    }
+    for fi in 0..pool.funcs.len() {
+        let fd = pool.funcs.index_get(fi)
+        let lsym = if fd.link_sym != CBPIR_NONE { pool.sym_str(fd.link_sym) } else { "" }
+        let nsym = if fd.name_sym != CBPIR_NONE { pool.sym_str(fd.name_sym) } else { "" }
+        if lsym == target || nsym == target {
+            if fn_to_wasm.index_get(fi) < 0 {
+                return Err("direct_wasm32: symbolic call targets extern or imported function")
+            }
+            return Ok(fi)
+        }
+    }
+    return Err("direct_wasm32: unresolved symbolic call target")
 }
 
 fn emit_br_table(mut out: Bytes, targets: DomainVec[u32], default_depth: u32) -> Result[void, String] {
@@ -56,12 +112,18 @@ fn emit_wasm_op(mut out: Bytes, inst: WasmInstruction) -> Result[void, String] {
 }
 
 fn emit_pod_wasm_body(pool: CbpirInternPool, pod: CbpirPod, fn_to_wasm: DomainVec[i64],
-                      fn_to_slot: DomainVec[u32], param_count: i64,
-                      ret_ty: Option[WasmValueType]) -> Result[(Bytes, Vec[WasmLocalGroup]), String] {
+                      fn_to_slot: DomainVec[u32], mut extra_types: Vec[WasmFuncType],
+                      param_count: i64, ret_ty: Option[WasmValueType]) -> Result[(Bytes, Vec[WasmLocalGroup]), String] {
     let mut code = Bytes.new()
     let mut locals = Vec[WasmLocalGroup].new()
+    let insts_start = w32_i64(pod.insts_start)
     let insts_len = w32_i64(pod.insts_len)
+    let blocks_start = w32_i64(pod.blocks_start)
     let blocks_len = w32_i64(pod.blocks_len)
+
+    if insts_start + insts_len > pool.insts.len() || blocks_start + blocks_len > pool.blocks.len() {
+        return Err("direct_wasm32: pod slice out of pool bounds")
+    }
 
     // Reserve local 0..param_count-1 for params, param_count for CFG pc, and inst locals after.
     let pc_local = w32_u32(param_count)
@@ -76,6 +138,9 @@ fn emit_pod_wasm_body(pool: CbpirInternPool, pod: CbpirPod, fn_to_wasm: DomainVe
     //     ...
     //   end $dispatch
     if blocks_len > 0 {
+        if w32_i64(pod.entry_block) >= blocks_len {
+            return Err("direct_wasm32: entry_block out of range")
+        }
         emit_wasm_op(mut code, WasmInstruction.I32Const(builtin.truncate[i32](w32_i64(pod.entry_block))))?
         emit_wasm_op(mut code, WasmInstruction.LocalSet(pc_local))?
         emit_wasm_op(mut code, WasmInstruction.Loop)?
@@ -90,39 +155,80 @@ fn emit_pod_wasm_body(pool: CbpirInternPool, pod: CbpirPod, fn_to_wasm: DomainVe
 
         for bi in 0..blocks_len {
             emit_wasm_op(mut code, WasmInstruction.End)?
-            let blk = pool.blocks.index_get(w32_i64(pod.blocks_start) + bi)
+            let blk = pool.blocks.index_get(blocks_start + bi)
             let is_s = w32_i64(blk.insts_start)
             let is_l = w32_i64(blk.insts_len)
+            if is_s + is_l > pool.extra_u32.len() {
+                return Err("direct_wasm32: block insts out of ExtraU32Tab bounds")
+            }
             let loop_depth = w32_u32(blocks_len - 1 - bi)
             for ii in 0..is_l {
                 let il = pool.extra_u32.index_get(is_s + ii)
-                let ins = pool.insts.index_get(w32_i64(pod.insts_start) + w32_i64(il))
-                let dst = w32_u32(first_val_local + w32_i64(il))
+                let il_i = check_val_id(il, insts_len)?
+                let ins = pool.insts.index_get(insts_start + il_i)
+                let dst = w32_u32(first_val_local + il_i)
                 let op = ins.opcode
                 if op == CBPIR_OP_NOP { continue }
                 if op == CBPIR_OP_PARAM {
+                    if w32_i64(ins.op0) >= param_count {
+                        return Err("direct_wasm32: param index out of range")
+                    }
+                    validate_i32_value_type(pool, ins.type_id)?
                     emit_wasm_op(mut code, WasmInstruction.LocalGet(ins.op0))?
                     emit_wasm_op(mut code, WasmInstruction.LocalSet(dst))?
                 } else if op == CBPIR_OP_CONST {
+                    validate_i32_value_type(pool, ins.type_id)?
+                    if w32_i64(ins.op0) >= pool.consts.len() {
+                        return Err("direct_wasm32: const index out of range")
+                    }
                     let c = pool.consts.index_get(w32_i64(ins.op0))
+                    if c.len_or_hi != CBPIR_CONST_INT && c.len_or_hi != CBPIR_CONST_BOOL && c.len_or_hi != CBPIR_CONST_CHAR {
+                        return Err("direct_wasm32: unsupported non-integer constant kind")
+                    }
+                    validate_i32_value_type(pool, c.type_id)?
                     emit_wasm_op(mut code, WasmInstruction.I32Const(builtin.truncate[i32](builtin.bitcast[i64](c.bits_or_off))))?
                     emit_wasm_op(mut code, WasmInstruction.LocalSet(dst))?
                 } else if op == CBPIR_OP_FN_ADDR {
-                    let slot = if w32_i64(ins.op0) < fn_to_slot.len() { fn_to_slot.index_get(w32_i64(ins.op0)) } else { 0 }
+                    validate_i32_value_type(pool, ins.type_id)?
+                    if ins.op0 == CBPIR_NONE || w32_i64(ins.op0) >= fn_to_slot.len() {
+                        return Err("direct_wasm32: fn_addr FuncId out of range")
+                    }
+                    let slot = fn_to_slot.index_get(w32_i64(ins.op0))
+                    if slot == 0 {
+                        return Err("direct_wasm32: fn_addr targets extern or imported function")
+                    }
                     emit_wasm_op(mut code, WasmInstruction.I32Const(builtin.bitcast[i32](slot)))?
                     emit_wasm_op(mut code, WasmInstruction.LocalSet(dst))?
                 } else if op == CBPIR_OP_SIZEOF {
-                    emit_wasm_op(mut code, WasmInstruction.I32Const(64))?
+                    validate_i32_value_type(pool, ins.type_id)?
+                    validate_i32_value_type(pool, ins.op0)?
+                    let sz_bytes: i32 = if pool.types.index_get(w32_i64(ins.op0)).kind == CBPIR_TY_BOOL { 1 } else { 4 }
+                    emit_wasm_op(mut code, WasmInstruction.I32Const(sz_bytes))?
                     emit_wasm_op(mut code, WasmInstruction.LocalSet(dst))?
                 } else if op == CBPIR_OP_COPY || op == CBPIR_OP_CAST || op == CBPIR_OP_BITCAST {
-                    emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + w32_i64(ins.op0))))?
+                    let src_i = check_val_id(ins.op0, insts_len)?
+                    let src_ins = pool.insts.index_get(insts_start + src_i)
+                    validate_i32_value_type(pool, src_ins.type_id)?
+                    validate_i32_value_type(pool, ins.type_id)?
+                    emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + src_i)))?
                     emit_wasm_op(mut code, WasmInstruction.LocalSet(dst))?
                 } else if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL ||
                           op == CBPIR_OP_BIT_AND || op == CBPIR_OP_BIT_OR || op == CBPIR_OP_BIT_XOR ||
                           op == CBPIR_OP_SHL || op == CBPIR_OP_SHR || op == CBPIR_OP_EQ ||
                           op == CBPIR_OP_NE || op == CBPIR_OP_LT || op == CBPIR_OP_GE {
-                    emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + w32_i64(ins.op0))))?
-                    emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + w32_i64(ins.op1))))?
+                    if (ins.flags & CBPIR_IF_FP) != 0 {
+                        return Err("direct_wasm32: floating-point operation not supported")
+                    }
+                    let lhs_i = check_val_id(ins.op0, insts_len)?
+                    let rhs_i = check_val_id(ins.op1, insts_len)?
+                    let lhs_tid = pool.insts.index_get(insts_start + lhs_i).type_id
+                    let rhs_tid = pool.insts.index_get(insts_start + rhs_i).type_id
+                    validate_i32_value_type(pool, lhs_tid)?
+                    validate_i32_value_type(pool, rhs_tid)?
+                    validate_i32_value_type(pool, ins.type_id)?
+
+                    emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + lhs_i)))?
+                    emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + rhs_i)))?
                     let wop = if op == CBPIR_OP_ADD { WasmInstruction.I32Add }
                         else if op == CBPIR_OP_SUB { WasmInstruction.I32Sub }
                         else if op == CBPIR_OP_MUL { WasmInstruction.I32Mul }
@@ -130,66 +236,164 @@ fn emit_pod_wasm_body(pool: CbpirInternPool, pod: CbpirPod, fn_to_wasm: DomainVe
                         else if op == CBPIR_OP_BIT_OR { WasmInstruction.I32Or }
                         else if op == CBPIR_OP_BIT_XOR { WasmInstruction.I32Xor }
                         else if op == CBPIR_OP_SHL { WasmInstruction.I32Shl }
-                        else if op == CBPIR_OP_SHR { WasmInstruction.I32ShrU }
-                        else if op == CBPIR_OP_LT { WasmInstruction.I32LtS }
-                        else if op == CBPIR_OP_GE { WasmInstruction.I32GeS }
-                        else { WasmInstruction.I32Eq }
+                        else if op == CBPIR_OP_SHR {
+                            let lhs_uns = cbpir_ty_is_unsigned(pool, lhs_tid)?
+                            if lhs_uns { WasmInstruction.I32ShrU } else { WasmInstruction.I32ShrS }
+                        } else if op == CBPIR_OP_LT {
+                            let lhs_uns = cbpir_ty_is_unsigned(pool, lhs_tid)?
+                            let rhs_uns = cbpir_ty_is_unsigned(pool, rhs_tid)?
+                            if lhs_uns != rhs_uns {
+                                return Err("direct_wasm32: mismatched operand signedness in lt")
+                            }
+                            if lhs_uns { WasmInstruction.I32LtU } else { WasmInstruction.I32LtS }
+                        } else if op == CBPIR_OP_GE {
+                            let lhs_uns = cbpir_ty_is_unsigned(pool, lhs_tid)?
+                            let rhs_uns = cbpir_ty_is_unsigned(pool, rhs_tid)?
+                            if lhs_uns != rhs_uns {
+                                return Err("direct_wasm32: mismatched operand signedness in ge")
+                            }
+                            if lhs_uns { WasmInstruction.I32GeU } else { WasmInstruction.I32GeS }
+                        } else { WasmInstruction.I32Eq }
                     emit_wasm_op(mut code, wop)?
                     if op == CBPIR_OP_NE { emit_wasm_op(mut code, WasmInstruction.I32Eqz)? }
                     emit_wasm_op(mut code, WasmInstruction.LocalSet(dst))?
                 } else if op == CBPIR_OP_LOAD {
-                    emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + w32_i64(ins.op0))))?
+                    let ptr_i = check_val_id(ins.op0, insts_len)?
+                    validate_i32_value_type(pool, pool.insts.index_get(insts_start + ptr_i).type_id)?
+                    validate_i32_value_type(pool, ins.type_id)?
+                    emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + ptr_i)))?
                     emit_wasm_op(mut code, WasmInstruction.I32Load(2, 0))?
                     emit_wasm_op(mut code, WasmInstruction.LocalSet(dst))?
                 } else if op == CBPIR_OP_STORE {
-                    emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + w32_i64(ins.op0))))?
-                    emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + w32_i64(ins.op1))))?
+                    let ptr_i = check_val_id(ins.op0, insts_len)?
+                    let val_i = check_val_id(ins.op1, insts_len)?
+                    validate_i32_value_type(pool, pool.insts.index_get(insts_start + ptr_i).type_id)?
+                    validate_i32_value_type(pool, pool.insts.index_get(insts_start + val_i).type_id)?
+                    emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + ptr_i)))?
+                    emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + val_i)))?
                     emit_wasm_op(mut code, WasmInstruction.I32Store(2, 0))?
                 } else if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED {
-                    let cid = w32_i64(ins.op2)
-                    if cid >= 0 && cid < fn_to_wasm.len() && fn_to_wasm.index_get(cid) >= 0 {
-                        for ai in 0..w32_i64(ins.op1) {
-                            let av = pool.extra_u32.index_get(w32_i64(ins.op0) + ai)
-                            emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + w32_i64(av))))?
+                    let arg_start = w32_i64(ins.op0)
+                    let arg_count = w32_i64(ins.op1)
+                    if arg_start + arg_count > pool.extra_u32.len() {
+                        return Err("direct_wasm32: direct call args out of ExtraU32Tab bounds")
+                    }
+                    let cid = if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                        resolve_symbolic_callee(pool, ins.op2, fn_to_wasm)?
+                    } else {
+                        if ins.op2 == CBPIR_NONE || w32_i64(ins.op2) >= fn_to_wasm.len() {
+                            return Err("direct_wasm32: direct call FuncId out of range")
                         }
-                        emit_wasm_op(mut code, WasmInstruction.Call(w32_u32(fn_to_wasm.index_get(cid))))?
-                        if cbpir_ty_to_wasm(pool, ins.type_id).is_some() {
-                            emit_wasm_op(mut code, WasmInstruction.LocalSet(dst))?
+                        let raw_cid = w32_i64(ins.op2)
+                        if fn_to_wasm.index_get(raw_cid) < 0 {
+                            return Err("direct_wasm32: extern or imported direct call is not supported")
                         }
+                        raw_cid
+                    }
+                    let cfd = pool.funcs.index_get(cid)
+                    if arg_count != w32_i64(cfd.params_len) {
+                        return Err("direct_wasm32: direct call argument count mismatch")
+                    }
+                    let call_ret = cbpir_ty_to_supported_wasm(pool, ins.type_id)?
+                    let callee_ret = cbpir_ty_to_supported_wasm(pool, cfd.ret_type)?
+                    if call_ret.is_some() != callee_ret.is_some() {
+                        return Err("direct_wasm32: direct call return type mismatch")
+                    }
+                    for ai in 0..arg_count {
+                        let av = pool.extra_u32.index_get(arg_start + ai)
+                        let av_i = check_val_id(av, insts_len)?
+                        validate_i32_value_type(pool, pool.insts.index_get(insts_start + av_i).type_id)?
+                        emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + av_i)))?
+                    }
+                    emit_wasm_op(mut code, WasmInstruction.Call(w32_u32(fn_to_wasm.index_get(cid))))?
+                    if call_ret.is_some() {
+                        emit_wasm_op(mut code, WasmInstruction.LocalSet(dst))?
                     }
                 } else if op == CBPIR_OP_INVOKE {
-                    for ai in 0..w32_i64(ins.op1) {
-                        let av = pool.extra_u32.index_get(w32_i64(ins.op0) + ai)
+                    let arg_start = w32_i64(ins.op0)
+                    let arg_count = w32_i64(ins.op1)
+                    if arg_start + arg_count > pool.extra_u32.len() {
+                        return Err("direct_wasm32: invoke args out of ExtraU32Tab bounds")
+                    }
+                    let callee_i = check_val_id(ins.op2, insts_len)?
+                    validate_i32_value_type(pool, pool.insts.index_get(insts_start + callee_i).type_id)?
+
+                    let mut inv_params = Vec[WasmValueType].new()
+                    defer inv_params.drop()
+                    let mut inv_results = Vec[WasmValueType].new()
+                    defer inv_results.drop()
+                    for ai in 0..arg_count {
+                        let av = pool.extra_u32.index_get(arg_start + ai)
+                        let av_i = check_val_id(av, insts_len)?
+                        let arg_wt = cbpir_ty_to_supported_wasm(pool, pool.insts.index_get(insts_start + av_i).type_id)?
+                        let Some(wt) = arg_wt else {
+                            return Err("direct_wasm32: invoke argument cannot be void")
+                        }
+                        inv_params.push(wt)
+                    }
+                    let inv_ret = cbpir_ty_to_supported_wasm(pool, ins.type_id)?
+                    if let Some(rt) = inv_ret { inv_results.push(rt) }
+                    let sig_idx = wasm_intern_type(mut extra_types, inv_params.as_slice(), inv_results.as_slice())
+
+                    for ai in 0..arg_count {
+                        let av = pool.extra_u32.index_get(arg_start + ai)
                         emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + w32_i64(av))))?
                     }
-                    emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + w32_i64(ins.op2))))?
-                    emit_wasm_op(mut code, WasmInstruction.CallIndirect(0))?
-                    if cbpir_ty_to_wasm(pool, ins.type_id).is_some() {
+                    emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + callee_i)))?
+                    emit_wasm_op(mut code, WasmInstruction.CallIndirect(w32_u32(sig_idx)))?
+                    if inv_ret.is_some() {
                         emit_wasm_op(mut code, WasmInstruction.LocalSet(dst))?
                     }
                 } else if op == CBPIR_OP_JUMP {
+                    if ins.op0 == CBPIR_NONE || w32_i64(ins.op0) >= blocks_len {
+                        return Err("direct_wasm32: jump target block out of range")
+                    }
                     emit_wasm_op(mut code, WasmInstruction.I32Const(builtin.truncate[i32](w32_i64(ins.op0))))?
                     emit_wasm_op(mut code, WasmInstruction.LocalSet(pc_local))?
                     emit_wasm_op(mut code, WasmInstruction.Branch(loop_depth))?
                 } else if op == CBPIR_OP_BRANCH {
+                    let cond_i = check_val_id(ins.op0, insts_len)?
+                    validate_i32_value_type(pool, pool.insts.index_get(insts_start + cond_i).type_id)?
+                    if ins.op1 == CBPIR_NONE || w32_i64(ins.op1) >= blocks_len ||
+                       ins.op2 == CBPIR_NONE || w32_i64(ins.op2) >= blocks_len {
+                        return Err("direct_wasm32: branch target block out of range")
+                    }
                     emit_wasm_op(mut code, WasmInstruction.I32Const(builtin.truncate[i32](w32_i64(ins.op1))))?
                     emit_wasm_op(mut code, WasmInstruction.LocalSet(pc_local))?
-                    emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + w32_i64(ins.op0))))?
+                    emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + cond_i)))?
                     emit_wasm_op(mut code, WasmInstruction.BranchIf(loop_depth))?
                     emit_wasm_op(mut code, WasmInstruction.I32Const(builtin.truncate[i32](w32_i64(ins.op2))))?
                     emit_wasm_op(mut code, WasmInstruction.LocalSet(pc_local))?
                     emit_wasm_op(mut code, WasmInstruction.Branch(loop_depth))?
                 } else if op == CBPIR_OP_SWITCH {
                     // Dispatch via br_table over state selector into target pc_local!
-                    let def_blk = pool.extra_u32.index_get(w32_i64(ins.op0))
-                    let ncases = (w32_i64(ins.op1) - 1) / 2
+                    let sw_start = w32_i64(ins.op0)
+                    let sw_len = w32_i64(ins.op1)
+                    if sw_len < 1 || ((sw_len - 1) % 2) != 0 || sw_start + sw_len > pool.extra_u32.len() {
+                        return Err("direct_wasm32: malformed switch extra table")
+                    }
+                    let sel_i = check_val_id(ins.op2, insts_len)?
+                    validate_i32_value_type(pool, pool.insts.index_get(insts_start + sel_i).type_id)?
+                    let def_blk = pool.extra_u32.index_get(sw_start)
+                    if def_blk == CBPIR_NONE || w32_i64(def_blk) >= blocks_len {
+                        return Err("direct_wasm32: switch default block out of range")
+                    }
+                    let ncases = (sw_len - 1) / 2
                     for ci in 0..ncases {
-                        let cid = pool.extra_u32.index_get(w32_i64(ins.op0) + 1 + ci * 2)
-                        let tgt = pool.extra_u32.index_get(w32_i64(ins.op0) + 2 + ci * 2)
-                        let cv = builtin.truncate[i32](builtin.bitcast[i64](pool.consts.index_get(w32_i64(cid)).bits_or_off))
+                        let cid = pool.extra_u32.index_get(sw_start + 1 + ci * 2)
+                        let tgt = pool.extra_u32.index_get(sw_start + 2 + ci * 2)
+                        if w32_i64(cid) >= pool.consts.len() || tgt == CBPIR_NONE || w32_i64(tgt) >= blocks_len {
+                            return Err("direct_wasm32: switch case out of range")
+                        }
+                        let c = pool.consts.index_get(w32_i64(cid))
+                        if c.len_or_hi != CBPIR_CONST_INT && c.len_or_hi != CBPIR_CONST_BOOL && c.len_or_hi != CBPIR_CONST_CHAR {
+                            return Err("direct_wasm32: unsupported switch case constant kind")
+                        }
+                        validate_i32_value_type(pool, c.type_id)?
+                        let cv = builtin.truncate[i32](builtin.bitcast[i64](c.bits_or_off))
                         emit_wasm_op(mut code, WasmInstruction.I32Const(builtin.truncate[i32](w32_i64(tgt))))?
                         emit_wasm_op(mut code, WasmInstruction.LocalSet(pc_local))?
-                        emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + w32_i64(ins.op2))))?
+                        emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + sel_i)))?
                         emit_wasm_op(mut code, WasmInstruction.I32Const(cv))?
                         emit_wasm_op(mut code, WasmInstruction.I32Eq)?
                         emit_wasm_op(mut code, WasmInstruction.BranchIf(loop_depth))?
@@ -199,15 +403,21 @@ fn emit_pod_wasm_body(pool: CbpirInternPool, pod: CbpirPod, fn_to_wasm: DomainVe
                     emit_wasm_op(mut code, WasmInstruction.Branch(loop_depth))?
                 } else if op == CBPIR_OP_RETURN {
                     if ret_ty.is_some() {
-                        if ins.op0 != CBPIR_NONE {
-                            emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + w32_i64(ins.op0))))?
-                        } else {
-                            emit_wasm_op(mut code, WasmInstruction.I32Const(0))?
+                        let rv_i = check_val_id(ins.op0, insts_len)?
+                        validate_i32_value_type(pool, pool.insts.index_get(insts_start + rv_i).type_id)?
+                        emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + rv_i)))?
+                    } else if ins.op0 != CBPIR_NONE {
+                        let rv_i = check_val_id(ins.op0, insts_len)?
+                        let rv_wt = cbpir_ty_to_supported_wasm(pool, pool.insts.index_get(insts_start + rv_i).type_id)?
+                        if rv_wt.is_some() {
+                            return Err("direct_wasm32: non-void return value in void function")
                         }
                     }
                     emit_wasm_op(mut code, WasmInstruction.Return)?
                 } else if op == CBPIR_OP_UNREACHABLE {
                     code.push_byte(0x00) catch { return Err("direct_wasm32: oom unreachable") }
+                } else {
+                    return Err("direct_wasm32: unsupported CBPIR opcode")
                 }
             }
         }
@@ -249,24 +459,46 @@ pub fn direct_wasm32_object_from_cbpir(blob: DomainBytes) -> Result[DomainBytes,
     defer extra_types.drop()
     // Reserve type 0 for standard stackless resume/destroy indirect signature `(i32, i32) -> i32`.
     let mut step_p = Vec[WasmValueType].new()
+    defer step_p.drop()
     step_p.push(WasmValueType.I32); step_p.push(WasmValueType.I32)
     let mut step_r = Vec[WasmValueType].new()
+    defer step_r.drop()
     step_r.push(WasmValueType.I32)
-    extra_types.push(WasmFuncType { params: move step_p, results: move step_r })
+    let _step_sig = wasm_intern_type(mut extra_types, step_p.as_slice(), step_r.as_slice())
 
     for fi in 0..pool.funcs.len() {
         if fn_to_wasm.index_get(fi) < 0 { continue }
         let fd = pool.funcs.index_get(fi)
+        if (fd.flags & CBPIR_FN_DPS_SRET) != 0 ||
+           (fd.flags & CBPIR_FN_COMPACT_RESULT) != 0 ||
+           (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0 {
+            return Err("direct_wasm32: unsupported function ABI flags")
+        }
+        let pstart = w32_i64(fd.params_start)
+        let plen = w32_i64(fd.params_len)
+        if pstart + plen > pool.fields.len() {
+            return Err("direct_wasm32: function params out of FieldTab bounds")
+        }
+        for pi in 0..plen {
+            let pf = pool.fields.index_get(pstart + pi)
+            if (pf.flags & CBPIR_FIELDF_SCOPED_MUT) != 0 || (pf.flags & CBPIR_FIELDF_BORROW_MUT_SELF) != 0 {
+                return Err("direct_wasm32: unsupported parameter ABI flags")
+            }
+            validate_i32_value_type(pool, pf.type_id)?
+        }
+        let ret_ty = cbpir_ty_to_supported_wasm(pool, fd.ret_type)?
+        if w32_i64(fd.pod_index) >= pool.pods.len() {
+            return Err("direct_wasm32: pod_index out of range")
+        }
+
         let mut ename = pool.sym_str(fd.link_sym)
         if ename == "" { ename = pool.sym_str(fd.name_sym) }
+        let pod = pool.pods.index_get(w32_i64(fd.pod_index))
+        let (body_code, body_locals) = emit_pod_wasm_body(pool, pod, fn_to_wasm, fn_to_slot, mut extra_types, plen, ret_ty)?
         let mut params = Vec[WasmValueType].new()
-        let plen = w32_i64(fd.params_len)
         for _ in 0..plen { params.push(WasmValueType.I32) }
         let mut results = Vec[WasmValueType].new()
-        let ret_ty = cbpir_ty_to_wasm(pool, fd.ret_type)
-        if ret_ty.is_some() { results.push(WasmValueType.I32) }
-        let pod = pool.pods.index_get(w32_i64(fd.pod_index))
-        let (body_code, body_locals) = emit_pod_wasm_body(pool, pod, fn_to_wasm, fn_to_slot, plen, ret_ty)?
+        if let Some(rt) = ret_ty { results.push(rt) }
         wasm_fns.push(WasmFunction {
             export_name: ename,
             signature: WasmFuncType { params: move params, results: move results },

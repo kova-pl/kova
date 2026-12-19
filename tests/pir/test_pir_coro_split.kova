@@ -14,8 +14,9 @@ import stage1.pir.cbpir_format.{
     CBPIR_FN_SL_ENTRY, CBPIR_GLOBALF_SUSPEND_VTABLE, CBPIR_GLOBAL_VTABLE,
     CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
     CBPIR_OP_ADD, CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CONST, CBPIR_OP_DEFER,
-    CBPIR_OP_DYN_CALL, CBPIR_OP_FOR, CBPIR_OP_IF_EXPR, CBPIR_OP_INVOKE, CBPIR_OP_LET,
-    CBPIR_OP_LT, CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_YIELD,
+    CBPIR_OP_DYN_CALL, CBPIR_OP_FN_ADDR, CBPIR_OP_FOR, CBPIR_OP_IF_EXPR, CBPIR_OP_INVOKE,
+    CBPIR_OP_LET, CBPIR_OP_LOAD, CBPIR_OP_LT, CBPIR_OP_PARAM, CBPIR_OP_RETURN, CBPIR_OP_SET,
+    CBPIR_OP_SUB, CBPIR_OP_SUSPEND_YIELD,
     CBPIR_OP_SWITCH, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_WITH_MEM,
     CBPIR_TY_BOOL, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_I32, CBPIR_TY_I64,
     CBPIR_TY_PTR_MUT, CBPIR_TY_STRUCT, CBPIR_TY_VOID,
@@ -177,14 +178,16 @@ fn test_coro_split_loop_defer_and_verify() -> Result[void, String] {
     }
     assert_msg(saw_switch, "$sl_resume must emit CBPIR_OP_SWITCH state dispatcher")
 
-    // Verify direct_wasm32_object_from_cbpir emits valid Wasm32 binary (\0asm v1)!
-    let wasm = direct_wasm32_object_from_cbpir(split_blob)?
-    defer wasm.drop()
-    assert_msg(wasm.len() > 16, "wasm output non-empty")
-    assert_eq(wasm.at(0) ?? 0, 0x00)
-    assert_eq(wasm.at(1) ?? 0, 0x61)
-    assert_eq(wasm.at(2) ?? 0, 0x73)
-    assert_eq(wasm.at(3) ?? 0, 0x6d)
+    // Full runtime-backed split_blob uses i64, alloca, and extern runtime helpers,
+    // so direct_wasm32_object_from_cbpir must reject it explicitly instead of
+    // silently dropping instructions or truncating i64 to i32.
+    match direct_wasm32_object_from_cbpir(split_blob) {
+        Ok(wasm) => {
+            wasm.drop()
+            return Err("direct_wasm32 must reject split_blob with unsupported i64/alloca/extern runtime calls")
+        },
+        Err(_) => {},
+    }
     return Ok(void)
 }
 
@@ -315,5 +318,136 @@ fn test_verify_rejects_corrupt_post_split() -> Result[void, String] {
     let rep = cbpir_verify_detailed(corrupt)
     defer rep.destroy()
     assert_msg(!rep.ok, "corrupt post-split module with SUSPEND_YIELD must fail cbpir_verify")
+    return Ok(void)
+}
+
+fn read_wasm_uleb(bytes: DomainBytes, start: i64) -> (i64, i64) {
+    let mut off = start
+    let mut val: i64 = 0
+    let mut shift: i64 = 0
+    while off < bytes.len() && shift < 35 {
+        let b = builtin.to[i64](bytes.at(off) ?? 0)
+        off += 1
+        val = val | ((b & 127) << shift)
+        if b < 128 { return (val, off) }
+        shift += 7
+    }
+    return (-1, off)
+}
+
+@test("direct_wasm32_object_from_cbpir emits structurally valid wasm32 state machine")
+fn test_direct_wasm32_post_split_state_machine_sections() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i32 = pool.intern_type("i32", prim_ty(CBPIR_TY_I32))?
+    let t_ptr = pool.intern_type("*mut void", prim_ty(CBPIR_TY_PTR_MUT))?
+
+    let s_step = pool.intern_sym("step_fn")?
+    let s_driver = pool.intern_sym("driver")?
+    let s_ctx = pool.intern_sym("ctx")?
+    let s_frame = pool.intern_sym("frame")?
+
+    let p0_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_ctx, type_id: t_ptr, align: 4, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_frame, type_id: t_ptr, align: 4, flags: 0 })
+    let p1_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_ctx, type_id: t_ptr, align: 4, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_frame, type_id: t_ptr, align: 4, flags: 0 })
+
+    let c0 = pool.intern_const_scalar(0, CBPIR_CONST_INT, t_i32)?
+    let c11 = pool.intern_const_scalar(11, CBPIR_CONST_INT, t_i32)?
+    let c99 = pool.intern_const_scalar(99, CBPIR_CONST_INT, t_i32)?
+
+    // Pod 0: step_fn(ctx, frame) -> i32: load state from *frame; switch 0 -> 11, default -> 99
+    let sw_es = pool.push_extra(2)?; let _ = pool.push_extra(c0)?; let _ = pool.push_extra(1)?
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_PARAM, flags: 0, result_id: 0, type_id: t_ptr, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_LOAD, flags: 0, result_id: 1, type_id: t_i32, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SWITCH, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: sw_es, op1: 3, op2: 1, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 3, type_id: t_i32, op0: c11, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 3, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 5, type_id: t_i32, op0: c99, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 5, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+
+    let b0 = pool.push_extra(0)?; let _ = pool.push_extra(1)?; let _ = pool.push_extra(2)?
+    let b1 = pool.push_extra(3)?; let _ = pool.push_extra(4)?
+    let b2 = pool.push_extra(5)?; let _ = pool.push_extra(6)?
+    pool.blocks.push(CbpirBlock { insts_start: b0, insts_len: 3, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.blocks.push(CbpirBlock { insts_start: b1, insts_len: 2, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+    pool.blocks.push(CbpirBlock { insts_start: b2, insts_len: 2, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+
+    // Pod 1: driver(ctx, frame) -> i32: fn_addr(step_fn) -> invoke(ctx, frame)
+    let p1_is = builtin.truncate[u32](pool.insts.len())
+    let p1_bs = builtin.truncate[u32](pool.blocks.len())
+    let inv_es = pool.push_extra(0)?; let _ = pool.push_extra(1)?
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_PARAM, flags: 0, result_id: 0, type_id: t_ptr, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_PARAM, flags: 0, result_id: 1, type_id: t_ptr, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_FN_ADDR, flags: 0, result_id: 2, type_id: t_ptr, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_INVOKE, flags: 0, result_id: 3, type_id: t_i32, op0: inv_es, op1: 2, op2: 2, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 3, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let p1_b0 = pool.push_extra(0)?; let _ = pool.push_extra(1)?; let _ = pool.push_extra(2)?
+    let _ = pool.push_extra(3)?; let _ = pool.push_extra(4)?
+    pool.blocks.push(CbpirBlock { insts_start: p1_b0, insts_len: 5, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_step, link_sym: s_step, export_sym: CBPIR_NONE, ret_type: t_i32,
+        params_start: p0_start, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_SL_ENTRY, pod_index: 0, effect_mask: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_driver, link_sym: s_driver, export_sym: CBPIR_NONE, ret_type: t_i32,
+        params_start: p1_start, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 1, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 3, insts_start: 0, insts_len: 7,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 1, blocks_start: p1_bs, blocks_len: 1, insts_start: p1_is, insts_len: 5,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+
+    let blob = pool.serialize(CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let wasm = direct_wasm32_object_from_cbpir(blob)?
+    defer wasm.drop()
+
+    // Validate header + every section boundary and Type/Function/Element/Code counts.
+    let header = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+    for i in 0..8 { assert_eq(wasm.at(i) ?? 0, builtin.truncate[u8](header[i])) }
+    let mut off: i64 = 8
+    for sec in [1, 3, 4, 5, 7, 9, 10] {
+        assert_eq(wasm.at(off) ?? 0, builtin.truncate[u8](sec))
+        let (sz, body) = read_wasm_uleb(wasm, off + 1)
+        assert_msg(sz > 0, "wasm section non-empty")
+        if sec == 1 {
+            // Single interned stackless step signature `(i32, i32) -> i32` at type 0.
+            let (ty_count, tpos) = read_wasm_uleb(wasm, body)
+            assert_eq(ty_count, 1)
+            assert_eq(wasm.at(tpos) ?? 0, 0x60)
+            assert_eq(wasm.at(tpos + 1) ?? 0, 2)
+            assert_eq(wasm.at(tpos + 2) ?? 0, 0x7f)
+            assert_eq(wasm.at(tpos + 3) ?? 0, 0x7f)
+            assert_eq(wasm.at(tpos + 4) ?? 0, 1)
+            assert_eq(wasm.at(tpos + 5) ?? 0, 0x7f)
+        } else if sec == 3 {
+            let (fn_count, fpos) = read_wasm_uleb(wasm, body)
+            assert_eq(fn_count, 2)
+            assert_eq(wasm.at(fpos) ?? 0, 0)
+            assert_eq(wasm.at(fpos + 1) ?? 0, 0)
+        } else if sec == 9 {
+            let (el_count, _) = read_wasm_uleb(wasm, body)
+            assert_eq(el_count, 2)
+        } else if sec == 10 {
+            let (code_count, _) = read_wasm_uleb(wasm, body)
+            assert_eq(code_count, 2)
+        }
+        off = body + sz
+    }
+    assert_eq(off, wasm.len())
     return Ok(void)
 }

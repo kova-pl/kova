@@ -21,36 +21,61 @@ pub enum JsonVal {
 }
 
 
+struct JsonParsedInt {
+    value: i64,
+    end: i64,
+}
+
 @no_suspend
-pub fn json_parse_int(input: String, start: i64) -> Result[i64, JsonErr] {
-    let n = unsafe { keel_str_byte_len(input) }
-    let mut pos = json_skip_ws(input, start)
-    if pos >= n {
+fn json_parse_int_span(input: String, start: i64) -> Result[JsonParsedInt, JsonErr] {
+    if start < 0 {
+        return Err(JsonErr.InvalidNumber)
+    }
+    let view = JsonInput.open(input)
+    let token_start = json_cursor_ws(view, start)
+    if token_start >= view.size {
         return Err(JsonErr.UnexpectedEof)
     }
-    let mut sign = 1
-    let first = unsafe { keel_str_byte_at(input, pos) }
-    if first == 45 {
-        sign = -1
-        pos += 1
-    }
-    if pos >= n {
+    let negative = unsafe { ptr_load[u8](view.address, token_start) } == 45
+    let first = if negative { token_start + 1 } else { token_start }
+    if first >= view.size {
         return Err(JsonErr.InvalidNumber)
     }
-    let d0 = unsafe { keel_str_byte_at(input, pos) }
-    if !is_digit(d0) {
-        return Err(JsonErr.InvalidNumber)
-    }
-    let mut acc = 0
-    while pos < n {
-        let ch = unsafe { keel_str_byte_at(input, pos) }
-        if !is_digit(ch) {
+    let cutoff: u64 = 922337203685477580
+    let last: u64 = if negative { 8 } else { 7 }
+    let mut pos = first
+    let mut value: u64 = 0
+    let mut ch: i64 = -1
+    while pos < view.size {
+        ch = unsafe { builtin.to[i64](ptr_load[u8](view.address, pos)) }
+        if ch < 48 || ch > 57 {
             break
         }
-        acc = acc * 10 + (ch - 48)
+        if pos != first && value == 0 {
+            return Err(JsonErr.InvalidNumber)
+        }
+        let digit = builtin.bitcast[u64](ch - 48)
+        if value > cutoff || (value == cutoff && digit > last) {
+            return Err(JsonErr.InvalidNumber)
+        }
+        value = value * 10 + digit
         pos += 1
     }
-    return Ok(acc * sign)
+    if pos == first {
+        return Err(JsonErr.InvalidNumber)
+    }
+    if pos < view.size && !json_value_delimiter(ch) {
+        return Err(JsonErr.InvalidNumber)
+    }
+    let zero: u64 = 0
+    let bits = if negative { zero.wrapping_sub(value) } else { value }
+    return Ok(JsonParsedInt { value: builtin.bitcast[i64](bits), end: pos })
+}
+
+@no_suspend
+pub fn json_parse_int(input: String, start: i64) -> Result[i64, JsonErr] {
+    let parsed = json_parse_int_span(input, start)?
+    return Ok(parsed.value)
 }
 
 @no_suspend
@@ -88,8 +113,11 @@ pub fn json_parse_value(input: String) -> Result[JsonVal, JsonErr] {
         return Ok(JsonVal.Str(s))
     }
     if ch == 45 || is_digit(ch) {
-        let v = json_parse_int(input, pos)?
-        return Ok(JsonVal.Int(v))
+        let parsed = json_parse_int_span(input, pos)?
+        if json_skip_ws(input, parsed.end) < n {
+            return Err(JsonErr.UnexpectedChar)
+        }
+        return Ok(JsonVal.Int(parsed.value))
     }
     if ch == 116 {
         let tok = unsafe { keel_str_slice_cstr(input, pos, pos + 4) }

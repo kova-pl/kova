@@ -3,7 +3,8 @@
 package tests.conformance.obs_capture_session
 
 import stage1.obs_capture_session.{
-    CaptureSessionLimits, OpenSessionPlan, begin_arming, close_or_cancel_session,
+    CaptureSessionController, CaptureSessionLimits, OpenSessionPlan, begin_arming,
+    close_or_cancel_session,
     complete_in_flight_writers, confirm_worker_armed, finalize_arming_window,
     mark_collector_disconnected, on_candidate_event, open_capture_session, poll_session_envelope,
     session_state_name, terminal_reason_name, underlying_lease_state_name,
@@ -169,4 +170,152 @@ fn test_empty_result_disambiguates_unmatched_predicate_vs_budget_exhaustion_unsu
         "collector disconnect -> unavailable",
     )
     p_disc.session.destroy()
+}
+
+fn budget_plan(key: String, max_hits: i64, byte_budget: i64) -> OpenSessionPlan {
+    let mut plan = base_plan(key)
+    plan.max_hits = max_hits
+    plan.capture_byte_budget = byte_budget
+    return plan
+}
+
+fn open_armed_budget_session(
+    key: String,
+    max_hits: i64,
+    byte_budget: i64,
+) -> CaptureSessionController {
+    let limits = CaptureSessionLimits.default_v1()
+    let mut s = open_capture_session(None, budget_plan(key, max_hits, byte_budget), 1000, limits)
+    s = begin_arming(s)
+    s = confirm_worker_armed(s, 0)
+    s = confirm_worker_armed(s, 1)
+    s = finalize_arming_window(s)
+    assert_msg(session_state_name(s.state) == "Armed", "budget test session must be Armed")
+    return s
+}
+
+@test("capture byte budget tracks actual cumulative claimed bytes across mixed payload sizes")
+fn test_capture_byte_budget_tracks_actual_cumulative_claimed_bytes_across_mixed_payload_sizes() {
+    // 16000, 500 with budget 16384 -> second rejected
+    let mut s_over = open_armed_budget_session("inv-budget-over", 4, 16384)
+    s_over = on_candidate_event(s_over, 0, 1, 1010, true, 16000, 1, 1, false)
+    assert_eq(s_over.records.len(), 1)
+    assert_eq(s_over.claimed_payload_bytes, 16000)
+    assert_msg(session_state_name(s_over.state) == "Armed", "first 16000-byte claim stays Armed")
+
+    s_over = on_candidate_event(s_over, 1, 1, 1020, true, 500, 2, 2, true)
+    assert_eq(s_over.records.len(), 1)
+    assert_eq(s_over.claimed_payload_bytes, 16000)
+    assert_eq(s_over.in_flight_writers, 0)
+    assert_eq(s_over.failed_claims_charged, 1)
+    assert_msg(session_state_name(s_over.state) == "Closed", "over-budget without in-flight closes")
+    assert_msg(
+        terminal_reason_name(s_over.terminal_reason) == "budget_exhausted",
+        "second 500-byte payload exhausts 16384 budget",
+    )
+    s_over.destroy()
+
+    // 100, 9000 with budget 16384 -> both succeed; idempotent replay preserves cumulative total
+    let limits = CaptureSessionLimits.default_v1()
+    let mut s_mixed = open_armed_budget_session("inv-budget-mixed", 4, 16384)
+    s_mixed = on_candidate_event(s_mixed, 0, 1, 1010, true, 100, 1, 1, false)
+    s_mixed = on_candidate_event(s_mixed, 1, 1, 1020, true, 9000, 2, 2, false)
+    assert_eq(s_mixed.records.len(), 2)
+    assert_eq(s_mixed.claimed_payload_bytes, 9100)
+    assert_eq(s_mixed.failed_claims_charged, 0)
+    assert_msg(session_state_name(s_mixed.state) == "Armed", "100 + 9000 <= 16384 stays Armed")
+    s_mixed = open_capture_session(Some(s_mixed), budget_plan("inv-budget-mixed", 4, 16384), 1050, limits)
+    assert_eq(s_mixed.claimed_payload_bytes, 9100)
+    s_mixed.destroy()
+
+    // 16000, 384 with budget 16384 -> exact budget match succeeds
+    let mut s_exact = open_armed_budget_session("inv-budget-exact", 4, 16384)
+    s_exact = on_candidate_event(s_exact, 0, 1, 1010, true, 16000, 1, 1, false)
+    s_exact = on_candidate_event(s_exact, 1, 1, 1020, true, 384, 2, 2, false)
+    assert_eq(s_exact.records.len(), 2)
+    assert_eq(s_exact.claimed_payload_bytes, 16384)
+    assert_eq(s_exact.failed_claims_charged, 0)
+    assert_msg(session_state_name(s_exact.state) == "Armed", "exact 16000 + 384 succeeds")
+    s_exact.destroy()
+}
+
+@test("capture byte budget rejects negative and i64::MAX payloads, allows zero bytes, and drains with in-flight writers")
+fn test_capture_byte_budget_rejects_negative_and_i64_max_allows_zero_and_drains_in_flight() {
+    // -1 with budget 16384 -> no record, rejected
+    let mut s_neg = open_armed_budget_session("inv-budget-neg", 4, 16384)
+    s_neg = on_candidate_event(s_neg, 0, 1, 1010, true, -1, 1, 1, true)
+    assert_eq(s_neg.records.len(), 0)
+    assert_eq(s_neg.claimed_payload_bytes, 0)
+    assert_eq(s_neg.in_flight_writers, 0)
+    assert_eq(s_neg.failed_claims_charged, 1)
+    assert_msg(session_state_name(s_neg.state) == "Closed", "negative payload closes session")
+    assert_msg(
+        terminal_reason_name(s_neg.terminal_reason) == "failed",
+        "negative payload rejected as failed",
+    )
+    s_neg.destroy()
+
+    // 1, i64::MAX with budget 16384 -> rejected without arithmetic overflow
+    let mut s_max = open_armed_budget_session("inv-budget-max", 4, 16384)
+    s_max = on_candidate_event(s_max, 0, 1, 1010, true, 1, 1, 1, false)
+    assert_eq(s_max.records.len(), 1)
+    assert_eq(s_max.claimed_payload_bytes, 1)
+    s_max = on_candidate_event(s_max, 1, 1, 1020, true, 9223372036854775807, 2, 2, true)
+    assert_eq(s_max.records.len(), 1)
+    assert_eq(s_max.claimed_payload_bytes, 1)
+    assert_eq(s_max.in_flight_writers, 0)
+    assert_eq(s_max.failed_claims_charged, 1)
+    assert_msg(session_state_name(s_max.state) == "Closed", "i64::MAX payload rejected cleanly")
+    assert_msg(
+        terminal_reason_name(s_max.terminal_reason) == "budget_exhausted",
+        "i64::MAX payload exhausts budget without overflow",
+    )
+    s_max.destroy()
+
+    // 0, 0 with budget 16384 -> both succeed with cumulative claimed bytes = 0
+    let mut s_zero = open_armed_budget_session("inv-budget-zero", 4, 16384)
+    s_zero = on_candidate_event(s_zero, 0, 1, 1010, true, 0, 1, 1, false)
+    s_zero = on_candidate_event(s_zero, 1, 1, 1020, true, 0, 2, 2, false)
+    assert_eq(s_zero.records.len(), 2)
+    assert_eq(s_zero.claimed_payload_bytes, 0)
+    assert_eq(s_zero.failed_claims_charged, 0)
+    assert_msg(session_state_name(s_zero.state) == "Armed", "zero-byte records allowed")
+    s_zero.destroy()
+
+    // Existing in-flight writer followed by over-budget claim -> enters Draining without premature reclaim
+    let mut s_drain = open_armed_budget_session("inv-budget-drain", 4, 16384)
+    s_drain = on_candidate_event(s_drain, 0, 1, 1010, true, 16000, 1, 1, true)
+    assert_eq(s_drain.records.len(), 1)
+    assert_eq(s_drain.claimed_payload_bytes, 16000)
+    assert_eq(s_drain.in_flight_writers, 1)
+    assert_msg(session_state_name(s_drain.state) == "Armed", "in-flight first claim stays Armed")
+
+    s_drain = on_candidate_event(s_drain, 1, 1, 1020, true, 500, 2, 2, true)
+    assert_eq(s_drain.records.len(), 1)
+    assert_eq(s_drain.claimed_payload_bytes, 16000)
+    assert_eq(s_drain.in_flight_writers, 1)
+    assert_eq(s_drain.failed_claims_charged, 1)
+    assert_eq(s_drain.drain_units_charged, 1)
+    assert_msg(session_state_name(s_drain.state) == "Draining", "over-budget with in-flight enters Draining")
+    assert_msg(
+        terminal_reason_name(s_drain.terminal_reason) == "budget_exhausted",
+        "Draining preserves budget_exhausted reason",
+    )
+    assert_msg(s_drain.retirement_pending, "Draining keeps retirement_pending")
+    assert_msg(
+        underlying_lease_state_name(s_drain.lease_state) == "retired_waiting_quiescence",
+        "Draining does not reclaim lease early",
+    )
+    assert_msg(s_drain.reserved_pool_bytes > 0, "Draining retains reserved pool bytes")
+
+    s_drain = complete_in_flight_writers(s_drain)
+    assert_msg(session_state_name(s_drain.state) == "Closed", "quiescence transitions Draining -> Closed")
+    assert_msg(!s_drain.retirement_pending, "quiescence clears retirement_pending")
+    assert_msg(
+        underlying_lease_state_name(s_drain.lease_state) == "reclaimed",
+        "quiescence reclaims lease",
+    )
+    assert_eq(s_drain.reserved_pool_bytes, 0)
+    assert_eq(s_drain.claimed_payload_bytes, 16000)
+    s_drain.destroy()
 }

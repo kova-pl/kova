@@ -275,6 +275,27 @@ fn obs_interval_less(left: ObsEvent, right: ObsEvent) -> bool {
 fn obs_valid_peer(event: ObsEvent) -> bool {
     return event.entity != 0 && event.generation != 0 && event.peer != 0 && event.peer_generation != 0 && event.peer_generation <= 4294967295
 }
+struct ObsLockEndpoint {
+    event: ObsEvent,
+    index: i64,
+}
+struct ObsLockInterval {
+    start: ObsEvent,
+    start_index: i64,
+    end_index: i64,
+    end_time: u64,
+}
+fn obs_same_lock_interval(left: ObsEvent, right: ObsEvent) -> bool {
+    return left.peer == right.peer && left.peer_generation == right.peer_generation &&
+        left.entity == right.entity && left.generation == right.generation && left.interval == right.interval
+}
+fn obs_lock_endpoint_less(left: ObsLockEndpoint, right: ObsLockEndpoint) -> bool {
+    if !obs_same_lock_interval(left.event, right.event) {
+        return obs_interval_less(left.event, right.event)
+    }
+    if left.event.kind != right.event.kind { return left.event.kind < right.event.kind }
+    return left.index < right.index
+}
 
 // A duplicate endpoint makes an interval ambiguous. Matching timestamps alone
 // never prove a causal edge. I/O keys are token/generation; lock keys also
@@ -314,17 +335,20 @@ pub fn obs_slice(mut e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline
             let _mark = proved.set(i, true)
         }
     }
-    let mut io_order = Vec[ObsEvent].new(); let mut waits = Vec[ObsEvent].new(); let mut holds = Vec[ObsEvent].new()
+    let mut io_order = Vec[ObsEvent].new()
+    let mut lock_endpoints = Vec[ObsLockEndpoint].new()
     defer io_order.drop()
-    defer waits.drop()
-    defer holds.drop()
-    for event in events.as_slice() {
+    defer lock_endpoints.drop()
+    for i in 0..events.len() {
+        let event = events.index_get(i)
         if !obs_valid_peer(event) { continue }
         if event.kind == 262 { io_order.push(event) }
-        else if event.interval != 0 && event.kind == 260 { waits.push(event) }
-        else if event.interval != 0 && event.kind == 258 { holds.push(event) }
+        else if event.interval != 0 && event.kind >= 258 && event.kind <= 261 {
+            lock_endpoints.push(ObsLockEndpoint { event: event, index: i })
+        }
     }
-    io_order.sort_by(obs_resource_less); waits.sort_by(obs_interval_less); holds.sort_by(obs_interval_less)
+    io_order.sort_by(obs_resource_less)
+    lock_endpoints.sort_by(obs_lock_endpoint_less)
     for start in io_order.as_slice() {
         let i = obs_endpoint(events.as_slice(), start, 262, false)
         if i < 0 { continue }
@@ -336,27 +360,82 @@ pub fn obs_slice(mut e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline
             obs_event_json(start) + ",\"to\":" + obs_event_json(end) + "}")
         let _start = proved.set(i, true); let _end = proved.set(end_index, true)
     }
-    for wait in waits.as_slice() {
-        let i = obs_endpoint(events.as_slice(), wait, 260, true)
-        if wait.tag != tag || i < 0 { continue }
-        let end_index = obs_endpoint(events.as_slice(), wait, 261, true)
-        if end_index < 0 { continue }
-        let end = events.index_get(end_index)
-        if end.tag != tag || wait.time >= end.time { continue }
-        for hold in holds.as_slice() {
-            let j = obs_endpoint(events.as_slice(), hold, 258, true)
-            if j < 0 || hold.peer != wait.peer || hold.peer_generation != wait.peer_generation ||
-                (hold.entity == wait.entity && hold.generation == wait.generation) { continue }
-            let released_index = obs_endpoint(events.as_slice(), hold, 259, true)
-            if released_index < 0 { continue }
-            let released = events.index_get(released_index); let first = if wait.time > hold.time { wait.time } else { hold.time }
-            let last = if end.time < released.time { end.time } else { released.time }
-            if first >= last { continue }
-            if slice.edges.len() == 1024 { slice.envelope = obs_envelope(mut e, OBS_PARTIAL, "causal_edge_limit", 0, lease); return slice }
-            slice.edges.push(f"{{\"kind\":\"lock_overlap\",\"lock_id\":{wait.peer},\"lock_generation\":{wait.peer_generation},\"overlap_start_mono_ns\":{first},\"overlap_end_mono_ns\":{last},\"from\":" +
-                obs_event_json(hold) + ",\"to\":" + obs_event_json(wait) + "}")
-            let _a = proved.set(i, true); let _b = proved.set(end_index, true); let _c = proved.set(j, true); let _d = proved.set(released_index, true)
+    let mut resolved_waits = Vec[ObsLockInterval].new()
+    let mut resolved_holds = Vec[ObsLockInterval].new()
+    defer resolved_waits.drop()
+    defer resolved_holds.drop()
+    let mut ep_idx: i64 = 0
+    while ep_idx < lock_endpoints.len() {
+        let group_event = lock_endpoints.index_get(ep_idx).event
+        let mut hold_start_count: i64 = 0
+        let mut hold_start_index: i64 = -1
+        let mut hold_end_count: i64 = 0
+        let mut hold_end_index: i64 = -1
+        let mut wait_start_count: i64 = 0
+        let mut wait_start_index: i64 = -1
+        let mut wait_end_count: i64 = 0
+        let mut wait_end_index: i64 = -1
+        while ep_idx < lock_endpoints.len() && obs_same_lock_interval(lock_endpoints.index_get(ep_idx).event, group_event) {
+            let ep = lock_endpoints.index_get(ep_idx)
+            if ep.event.kind == 258 { hold_start_count += 1; hold_start_index = ep.index }
+            else if ep.event.kind == 259 { hold_end_count += 1; hold_end_index = ep.index }
+            else if ep.event.kind == 260 { wait_start_count += 1; wait_start_index = ep.index }
+            else if ep.event.kind == 261 { wait_end_count += 1; wait_end_index = ep.index }
+            ep_idx += 1
         }
+        if wait_start_count == 1 && wait_end_count == 1 {
+            let wait_start = events.index_get(wait_start_index)
+            let wait_end = events.index_get(wait_end_index)
+            if wait_start.tag == tag && wait_end.tag == tag && wait_start.time < wait_end.time {
+                resolved_waits.push(ObsLockInterval { start: wait_start, start_index: wait_start_index, end_index: wait_end_index, end_time: wait_end.time })
+            }
+        }
+        if hold_start_count == 1 && hold_end_count == 1 {
+            let hold_start = events.index_get(hold_start_index)
+            let hold_end = events.index_get(hold_end_index)
+            if hold_start.time < hold_end.time {
+                resolved_holds.push(ObsLockInterval { start: hold_start, start_index: hold_start_index, end_index: hold_end_index, end_time: hold_end.time })
+            }
+        }
+    }
+    let mut hold_group_start: i64 = 0
+    let mut wait_group_start: i64 = 0
+    while wait_group_start < resolved_waits.len() {
+        let group_wait = resolved_waits.index_get(wait_group_start).start
+        while hold_group_start < resolved_holds.len() && obs_resource_less(resolved_holds.index_get(hold_group_start).start, group_wait) {
+            hold_group_start += 1
+        }
+        let mut hold_group_end = hold_group_start
+        while hold_group_end < resolved_holds.len() &&
+            resolved_holds.index_get(hold_group_end).start.peer == group_wait.peer &&
+            resolved_holds.index_get(hold_group_end).start.peer_generation == group_wait.peer_generation {
+            hold_group_end += 1
+        }
+        let mut wait_group_end = wait_group_start + 1
+        while wait_group_end < resolved_waits.len() &&
+            resolved_waits.index_get(wait_group_end).start.peer == group_wait.peer &&
+            resolved_waits.index_get(wait_group_end).start.peer_generation == group_wait.peer_generation {
+            wait_group_end += 1
+        }
+        if hold_group_start < hold_group_end {
+            for wi in wait_group_start..wait_group_end {
+                let wait = resolved_waits.index_get(wi)
+                for hi in hold_group_start..hold_group_end {
+                    let hold = resolved_holds.index_get(hi)
+                    if hold.start.entity == wait.start.entity && hold.start.generation == wait.start.generation { continue }
+                    let first = if wait.start.time > hold.start.time { wait.start.time } else { hold.start.time }
+                    let last = if wait.end_time < hold.end_time { wait.end_time } else { hold.end_time }
+                    if first >= last { continue }
+                    if slice.edges.len() == 1024 { slice.envelope = obs_envelope(mut e, OBS_PARTIAL, "causal_edge_limit", 0, lease); return slice }
+                    slice.edges.push(f"{{\"kind\":\"lock_overlap\",\"lock_id\":{wait.start.peer},\"lock_generation\":{wait.start.peer_generation},\"overlap_start_mono_ns\":{first},\"overlap_end_mono_ns\":{last},\"from\":" +
+                        obs_event_json(hold.start) + ",\"to\":" + obs_event_json(wait.start) + "}")
+                    let _a = proved.set(wait.start_index, true); let _b = proved.set(wait.end_index, true)
+                    let _c = proved.set(hold.start_index, true); let _d = proved.set(hold.end_index, true)
+                }
+            }
+        }
+        wait_group_start = wait_group_end
+        hold_group_start = hold_group_end
     }
     for i in 0..events.len() {
         if proved.index_get(i) { continue }

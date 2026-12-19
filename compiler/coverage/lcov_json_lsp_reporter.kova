@@ -8,7 +8,8 @@ import region_contract
 import llvm23_instrprof_covmap
 import native_fast_counter_cache
 import stage1.storage.vec.{DomainVec}
-import std.text.{byte_at, byte_len, byte_slice}
+import std.json.{JsonBuilder}
+import std.text.{byte_at, byte_len, byte_slice, replace_all}
 
 pub const DIAG_UNCOVERED_FN: i64 = 1
 pub const DIAG_UNCOVERED_LINE: i64 = 2
@@ -238,16 +239,25 @@ pub fn cov_aggregate_file_coverage(
     }
 }
 
+fn cov_sanitize_lcov_field(text: String) -> String {
+    // Remove NUL before any other replacement materializes a C string.
+    let no_nul = replace_all(text, "\0", " ")
+    let no_crlf = replace_all(no_nul, "\r\n", " ")
+    let no_lf = replace_all(no_crlf, "\n", " ")
+    return replace_all(no_lf, "\r", " ")
+}
+
 // Export standard `LCOV` `.info` report matching `llvm-cov-23 export --format=lcov`.
 pub fn cov_export_lcov_info(test_name: String, summary: FileCoverageSummary) -> String {
-    let sf = summary.source_file
-    let mut out = f"TN:{test_name}\nSF:{sf}\n"
+    let tn = cov_sanitize_lcov_field(test_name)
+    let sf = cov_sanitize_lcov_field(summary.source_file)
+    let mut out = f"TN:{tn}\nSF:{sf}\n"
 
     let mut i: i64 = 0
     while i < summary.functions.len() {
         let f = summary.functions.index_get(i)
         let sl = f.start_line
-        let sym = f.template_symbol
+        let sym = cov_sanitize_lcov_field(f.template_symbol)
         out = f"{out}FN:{sl},{sym}\n"
         i = i + 1
     }
@@ -255,7 +265,7 @@ pub fn cov_export_lcov_info(test_name: String, summary: FileCoverageSummary) -> 
     while i < summary.functions.len() {
         let f = summary.functions.index_get(i)
         let hits = f.total_entry_hits
-        let sym = f.template_symbol
+        let sym = cov_sanitize_lcov_field(f.template_symbol)
         out = f"{out}FNDA:{hits},{sym}\n"
         i = i + 1
     }
@@ -355,33 +365,37 @@ pub fn cov_collect_lsp_diagnostics(summary: FileCoverageSummary) -> DomainVec[Ls
 
 // Export deterministic `keel.coverage.v1` JSON document for CI & Agent consumption.
 pub fn cov_export_json_v1(summary: FileCoverageSummary, diag_count: i64) -> String {
-    let sf = summary.source_file
-    let fnf = summary.fn_found
-    let fnh = summary.fn_hit
-    let fnbps = summary.fn_bps
-    let lf = summary.lines_found
-    let lh = summary.lines_hit
-    let lbps = summary.line_bps
-    let brf = summary.branches_found
-    let brh = summary.branches_hit
-    let brbps = summary.branch_bps
-
-    let mut fn_arr = "["
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema", "keel.coverage.v1")
+    json.field_str("source_file", summary.source_file)
+    json.field_i64("fn_found", summary.fn_found)
+    json.field_i64("fn_hit", summary.fn_hit)
+    json.field_i64("fn_bps", summary.fn_bps)
+    json.field_i64("lines_found", summary.lines_found)
+    json.field_i64("lines_hit", summary.lines_hit)
+    json.field_i64("line_bps", summary.line_bps)
+    json.field_i64("branches_found", summary.branches_found)
+    json.field_i64("branches_hit", summary.branches_hit)
+    json.field_i64("branch_bps", summary.branch_bps)
+    json.field_i64("diagnostics", diag_count)
+    json.begin_field_array("functions")
     let mut i: i64 = 0
     while i < summary.functions.len() {
         let f = summary.functions.index_get(i)
-        let sep = if i > 0 { "," } else { "" }
-        let sym = f.template_symbol
-        let sl = f.start_line
-        let hits = f.total_entry_hits
-        let inst_n = f.instantiation_count
-        let inst_cov = f.covered_instantiations
-        fn_arr = f"{fn_arr}{sep}{{\"symbol\":\"{sym}\",\"line\":{sl},\"hits\":{hits},\"instantiations\":{inst_n},\"covered_instantiations\":{inst_cov}}}"
+        json.begin_object()
+        json.field_str("symbol", f.template_symbol)
+        json.field_i64("line", f.start_line)
+        json.field_i64("hits", f.total_entry_hits)
+        json.field_i64("instantiations", f.instantiation_count)
+        json.field_i64("covered_instantiations", f.covered_instantiations)
+        json.end_object()
         i = i + 1
     }
-    fn_arr = f"{fn_arr}]"
-
-    return f"{{\"schema\":\"keel.coverage.v1\",\"source_file\":\"{sf}\",\"fn_found\":{fnf},\"fn_hit\":{fnh},\"fn_bps\":{fnbps},\"lines_found\":{lf},\"lines_hit\":{lh},\"line_bps\":{lbps},\"branches_found\":{brf},\"branches_hit\":{brh},\"branch_bps\":{brbps},\"diagnostics\":{diag_count},\"functions\":{fn_arr}}}"
+    json.end_array()
+    json.end_object()
+    return json.finish()
 }
 
 pub fn cov_evaluate_ci_gate(
