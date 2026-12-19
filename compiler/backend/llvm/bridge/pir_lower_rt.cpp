@@ -30,6 +30,34 @@ namespace keel::pir {
 
 using namespace keel::cbpir;
 
+namespace {
+
+constexpr uint32_t kMaxFpFmtPrecision = 18u;
+
+bool parse_fp_format_precision(std::string_view spec, uint32_t& out_precision) noexcept {
+    // Follows compiler/fmt.kova:fmt_valid_format_spec for floating-point precision:
+    // '.' followed by one or more ASCII digits in 0..18, terminated by 'f'.
+    if (spec.size() < 3u || spec.front() != '.' || spec.back() != 'f') {
+        return false;
+    }
+    uint32_t precision = 0u;
+    for (size_t i = 1u; i + 1u < spec.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(spec[i]);
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        const uint32_t digit = static_cast<uint32_t>(c - '0');
+        if (precision > (kMaxFpFmtPrecision - digit) / 10u) {
+            return false;
+        }
+        precision = precision * 10u + digit;
+    }
+    out_precision = precision;
+    return true;
+}
+
+} // namespace
+
 void PirLowerer::apply_runtime_fn_attrs(llvm::Function* fn, llvm::StringRef name) {
     if (!fn) return;
     const bool has_sret =
@@ -1332,13 +1360,29 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
                     auto* push_i64 = get_runtime_fn("keel_buf_push_i64", void_ty, {i64_ty, i64_ty});
                     create_coerced_call(push_i64, {buf, arg});
                 } else {
-                    const bool has_prec = !spec.empty() && spec[0] == '.';
+                    bool has_prec = false;
                     std::string fmt;
-                    if (is_fp) fmt = has_prec ? ("%" + spec) : "%.17g";
-                    else if (spec == "x") fmt = "%llx";
-                    else if (spec == "X") fmt = "%llX";
-                    else if (is_signed) fmt = "%lld";
-                    else fmt = "%llu";
+                    if (is_fp) {
+                        if (spec.empty() || spec == "?") {
+                            fmt = "%.17g";
+                        } else {
+                            uint32_t precision = 0u;
+                            if (!parse_fp_format_precision(spec, precision)) {
+                                err = "cbpir: invalid floating-point format specifier '" + spec + "'";
+                                return false;
+                            }
+                            has_prec = true;
+                            fmt = "%." + std::to_string(precision) + "f";
+                        }
+                    } else if (spec == "x") {
+                        fmt = "%llx";
+                    } else if (spec == "X") {
+                        fmt = "%llX";
+                    } else if (is_signed) {
+                        fmt = "%lld";
+                    } else {
+                        fmt = "%llu";
+                    }
                     auto* temp = create_entry_alloca(fctx, llvm::ArrayType::get(i8_ty, 384), 1, "fmt.tmp");
                     const char* fname = config_.is_wasm ? "snprintf" : "keel_format_snprintf";
                     auto* snp = get_runtime_fn(fname, i32_ty, {ptr_ty, word_ty, ptr_ty}, /*is_vararg=*/true);
