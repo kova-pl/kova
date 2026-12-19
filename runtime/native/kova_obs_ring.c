@@ -1,5 +1,9 @@
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
+#elif defined(__linux__)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #elif !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -41,6 +45,158 @@ static uint64_t kova_obs_incarnation;
 static kova_obs_ring_header_t kova_obs_template;
 static _Thread_local kova_obs_mapping_t *kova_obs_local;
 static _Thread_local uint32_t kova_obs_local_epoch;
+
+static uintptr_t kova_obs_image_base, kova_obs_exec_start, kova_obs_exec_end;
+
+static void kova_obs_text(uintptr_t base, uintptr_t start, uintptr_t size) {
+    if (start < base || !size || size > UINTPTR_MAX - start)
+        return;
+    kova_obs_image_base = base;
+    kova_obs_exec_start = start;
+    kova_obs_exec_end = start + size;
+    kova_obs_template.text_rva = start - base;
+}
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#if defined(__arm64e__)
+#include <ptrauth.h>
+#endif
+
+static void kova_obs_image(void) {
+    const struct mach_header_64 *mh = (const void *)_dyld_get_image_header(0);
+    if (!mh || mh->magic != MH_MAGIC_64)
+        return;
+    const uint8_t *p = (const void *)(mh + 1);
+    size_t left = mh->sizeofcmds;
+    for (uint32_t i = 0; i < mh->ncmds && left >= sizeof(struct load_command); ++i) {
+        const struct load_command *cmd = (const void *)p;
+        if (cmd->cmdsize < sizeof(*cmd) || cmd->cmdsize > left)
+            return;
+        if (cmd->cmd == LC_UUID && cmd->cmdsize >= sizeof(struct uuid_command)) {
+            const struct uuid_command *u = (const void *)p;
+            memcpy(kova_obs_template.build_id, u->uuid, sizeof(u->uuid));
+            kova_obs_template.build_id_len = sizeof(u->uuid);
+            kova_obs_template.build_id_kind = KOVA_OBS_BUILD_ID_MACHO;
+        } else if (cmd->cmd == LC_SEGMENT_64 && cmd->cmdsize >= sizeof(struct segment_command_64)) {
+            const struct segment_command_64 *seg = (const void *)p;
+            if (!strncmp(seg->segname, SEG_TEXT, sizeof(seg->segname)) && (seg->initprot & VM_PROT_EXECUTE)) {
+                uintptr_t base = seg->vmaddr + _dyld_get_image_vmaddr_slide(0);
+                kova_obs_text(base, base, seg->vmsize);
+            }
+        }
+        left -= cmd->cmdsize;
+        p += cmd->cmdsize;
+    }
+}
+#elif defined(__linux__)
+#include <link.h>
+
+static void kova_obs_notes(const uint8_t *p, size_t left) {
+    while (left >= sizeof(ElfW(Nhdr))) {
+        ElfW(Nhdr) note;
+        memcpy(&note, p, sizeof(note));
+        left -= sizeof(note);
+        p += sizeof(note);
+        uint64_t names = ((uint64_t)note.n_namesz + 3) & ~UINT64_C(3);
+        uint64_t desc = ((uint64_t)note.n_descsz + 3) & ~UINT64_C(3);
+        if (names + desc > left)
+            return;
+        if (note.n_type == NT_GNU_BUILD_ID && note.n_namesz == 4 && !memcmp(p, "GNU", 4) && note.n_descsz) {
+            size_t n = note.n_descsz > 32 ? 32 : note.n_descsz;
+            memcpy(kova_obs_template.build_id, p + names, n);
+            kova_obs_template.build_id_len = (uint8_t)n;
+            kova_obs_template.build_id_kind = KOVA_OBS_BUILD_ID_ELF;
+            return;
+        }
+        p += names + desc;
+        left -= names + desc;
+    }
+}
+
+static int kova_obs_main_phdr(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    (void)data;
+    if (info->dlpi_name && *info->dlpi_name)
+        return 0;
+    uintptr_t base = UINTPTR_MAX;
+    const ElfW(Phdr) *text = NULL;
+    for (unsigned i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr) *load = &info->dlpi_phdr[i];
+        if (load->p_type != PT_LOAD)
+            continue;
+        if (load->p_vaddr < base)
+            base = load->p_vaddr;
+        if ((load->p_flags & PF_X) && !text)
+            text = load;
+        // Only read notes backed by a readable mapping in the main image.
+        if (!(load->p_flags & PF_R) || kova_obs_template.build_id_len)
+            continue;
+        for (unsigned j = 0; j < info->dlpi_phnum; ++j) {
+            const ElfW(Phdr) *note = &info->dlpi_phdr[j];
+            if (note->p_type == PT_NOTE && note->p_vaddr >= load->p_vaddr &&
+                note->p_filesz <= load->p_memsz &&
+                note->p_vaddr - load->p_vaddr <= load->p_memsz - note->p_filesz)
+                kova_obs_notes((const void *)(info->dlpi_addr + note->p_vaddr), note->p_filesz);
+        }
+    }
+    if (text)
+        kova_obs_text(info->dlpi_addr + base, info->dlpi_addr + text->p_vaddr, text->p_memsz);
+    return 1;
+}
+
+static void kova_obs_image(void) {
+    dl_iterate_phdr(kova_obs_main_phdr, NULL);
+}
+#elif defined(_WIN32)
+static void kova_obs_image(void) {
+    const uint8_t *base = (const void *)GetModuleHandleA(NULL);
+    const IMAGE_DOS_HEADER *dos = (const void *)base;
+    if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0)
+        return;
+    const IMAGE_NT_HEADERS *nt = (const void *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR_MAGIC)
+        return;
+    DWORD size = nt->OptionalHeader.SizeOfImage;
+    const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+        if (!memcmp(sec->Name, ".text", 6) && (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) &&
+            sec->VirtualAddress < size && sec->Misc.VirtualSize <= size - sec->VirtualAddress)
+            kova_obs_text((uintptr_t)base, (uintptr_t)base + sec->VirtualAddress, sec->Misc.VirtualSize);
+    }
+    if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_DEBUG)
+        return;
+    IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+    if (!dir.VirtualAddress || dir.VirtualAddress >= size || dir.Size > size - dir.VirtualAddress)
+        return;
+    const IMAGE_DEBUG_DIRECTORY *debug = (const void *)(base + dir.VirtualAddress);
+    for (size_t i = 0; i < dir.Size / sizeof(*debug); ++i) {
+        DWORD rva = debug[i].AddressOfRawData;
+        if (debug[i].Type != IMAGE_DEBUG_TYPE_CODEVIEW || !rva || rva >= size ||
+            debug[i].SizeOfData < 24 || debug[i].SizeOfData > size - rva || memcmp(base + rva, "RSDS", 4))
+            continue;
+        // Canonical GUID field order followed by the original little-endian Age.
+        static const uint8_t order[] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
+        for (unsigned j = 0; j < 16; ++j)
+            kova_obs_template.build_id[j] = base[rva + 4 + order[j]];
+        memcpy(kova_obs_template.build_id + 16, base + rva + 20, 4);
+        kova_obs_template.build_id_len = 20;
+        kova_obs_template.build_id_kind = KOVA_OBS_BUILD_ID_PE_RSDS;
+        return;
+    }
+}
+#else
+static void kova_obs_image(void) {}
+#endif
+
+uint32_t kova_obs_pc_to_loc_rva(uintptr_t pc) {
+#if defined(__arm64e__)
+    pc = (uintptr_t)ptrauth_strip((void *)pc, ptrauth_key_function_pointer);
+#endif
+    if (pc < kova_obs_exec_start || pc >= kova_obs_exec_end || pc - kova_obs_image_base >= KOVA_OBS_LOC_RVA_TAG)
+        return 0;
+    return KOVA_OBS_LOC_RVA_TAG | (uint32_t)(pc - kova_obs_image_base);
+}
 
 static uint64_t kova_obs_now(void) {
 #ifdef _WIN32
@@ -162,6 +318,12 @@ bool kova_obs_ring_init(uint64_t incarnation, const uint8_t run_id[16]) {
     if (!clock_gettime(CLOCK_REALTIME, &ts))
         h->origin_unix_ns = (uint64_t)ts.tv_sec * 1000000000u + ts.tv_nsec;
 #endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    h->machine = KOVA_OBS_MACHINE_AARCH64;
+#elif defined(__x86_64__) || defined(_M_X64)
+    h->machine = KOVA_OBS_MACHINE_X86_64;
+#endif
+    kova_obs_image();
     if (run_id)
         memcpy(h->run_id, run_id, sizeof(h->run_id));
     else {
@@ -334,6 +496,7 @@ static void kova_obs_close(bool reset) {
     }
     kova_obs_install(0, 0);
     kova_obs_local = NULL;
+    kova_obs_image_base = kova_obs_exec_start = kova_obs_exec_end = 0;
     kova_obs_capacity = 0;
     ++kova_obs_epoch;
     atomic_store(&kova_obs_state, 0);

@@ -15,6 +15,38 @@
 #include <string.h>
 #include <stdio.h>
 
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+static void kova_obs_check_image(const kova_obs_ring_header_t *h) {
+    uintptr_t pc = (uintptr_t)&kova_obs_check_image;
+    assert(!kova_obs_pc_to_loc_rva(0) && !kova_obs_pc_to_loc_rva((uintptr_t)h));
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    assert(kova_obs_pc_to_loc_rva(pc) & KOVA_OBS_LOC_RVA_TAG);
+#endif
+#ifdef __APPLE__
+    const struct mach_header_64 *mh = (const void *)_dyld_get_image_header(0);
+    assert(h->build_id_kind == KOVA_OBS_BUILD_ID_MACHO && h->build_id_len == 16);
+    assert(memcmp(h->build_id, (uint8_t[16]){0}, 16));
+    assert(kova_obs_pc_to_loc_rva(pc) == (KOVA_OBS_LOC_RVA_TAG | (uint32_t)(pc - (uintptr_t)mh)));
+    const struct load_command *cmd = (const void *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; ++i) {
+        if (cmd->cmd == LC_UUID) {
+            const struct uuid_command *uuid = (const void *)cmd;
+            assert(!memcmp(uuid->uuid, h->build_id, 16));
+            return;
+        }
+        cmd = (const void *)((const uint8_t *)cmd + cmd->cmdsize);
+    }
+    assert(0 && "missing LC_UUID");
+#elif defined(__linux__)
+    assert(!h->build_id_len || (h->build_id_kind == KOVA_OBS_BUILD_ID_ELF && h->build_id_len <= 32));
+#elif defined(_WIN32)
+    assert(!h->build_id_len || (h->build_id_kind == KOVA_OBS_BUILD_ID_PE_RSDS && h->build_id_len == 20));
+#endif
+}
+
 static kova_obs_record_t kova_obs_slots[4096];
 
 static void kova_obs_check_file(const char *path) {
@@ -102,6 +134,7 @@ int main(void) {
     assert(kova_obs_ring_mapped_bytes() == 0);
     const kova_obs_ring_header_t *h = kova_obs_ring_acquire_worker(789);
     assert(h && h->slot_count == 4092 && !((uintptr_t)h % 64));
+    kova_obs_check_image(h);
     assert(kova_obs_ring_mapped_bytes() == 131072);
     assert(!memcmp(h->magic, "KOBS", 4) && h->abi_major == 2 && h->abi_minor == 0);
     assert(h->registry_version == 2 && h->header_bytes == 128 && h->slot_bytes == 32);
