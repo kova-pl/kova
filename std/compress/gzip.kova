@@ -190,10 +190,22 @@ pub fn gzip_decompress_into(
     if cm != 8 {
         return Err(CompressErr.Unsupported)
     }
-    // Native zlib collapses a bad FHCRC and a truncated header into Malformed.
-    // Keep the checksum-specific error for members with a header CRC.
-    if (flg & 2) == 0 && (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZLIB) != 0 {
-        return native_decompress_into(COMPRESS_CODEC_GZIP, mut out, input, start, end, limits)
+    if (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZLIB) != 0 {
+        let status = native_gzip_decompress_try_into(mut out, input, start, end, limits)?
+        if status == NATIVE_GZIP_OK {
+            return Ok(void)
+        }
+        if status == NATIVE_GZIP_INVALID {
+            // Native zlib collapses FHCRC, CRC32, ISIZE, and later-member errors
+            // into KEEL_COMPRESS_INVALID. Reclassify via the bounded pure-Kova
+            // path into an isolated buffer so caller `out` is never mutated.
+            let mut probe = Bytes.new()
+            defer probe.drop()
+            gzip_decompress_pure_into(mut probe, input, start, end, limits) catch err {
+                return Err(err)
+            }
+            return Err(CompressErr.Malformed)
+        }
     }
     return gzip_decompress_pure_into(mut out, input, start, end, limits)
 }

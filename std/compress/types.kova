@@ -1032,6 +1032,11 @@ extern "C" fn keel_rt_gzip_decompress(
     in_ptr: *const u8, in_len: usize, max_output_bytes: usize,
     out_ptr: *mut *mut u8, out_len: *mut usize,
 ) -> i32
+@no_suspend
+extern "C" fn keel_rt_gzip_decompress_limited(
+    in_ptr: *const u8, in_len: usize, max_output_bytes: usize, max_members: usize,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
 
 @no_suspend
 extern "C" fn keel_rt_zlib_compress(
@@ -1215,4 +1220,68 @@ fn native_decompress_into(
         return Err(CompressErr.QuotaExceeded)
     }
     return Err(CompressErr.Malformed)
+}
+
+const NATIVE_GZIP_OK: i32 = 0
+const NATIVE_GZIP_UNAVAILABLE: i32 = 1
+const NATIVE_GZIP_INVALID: i32 = 2
+
+@no_alloc
+@no_suspend
+@pure
+fn native_effective_max_members(limits: DecompressLimits) -> usize {
+    if limits.max_entries <= 0 {
+        return 0
+    }
+    return builtin.lossy_to[usize](limits.max_entries)
+}
+
+@no_suspend
+fn native_dispatch_gzip_decompress_limited(
+    in_ptr: *const u8,
+    in_len: usize,
+    max_out: usize,
+    max_members: usize,
+    p_addr: usize,
+    n_addr: usize,
+) -> i32 {
+    let p_out = unsafe { ptr.from_addr[*mut *mut u8](p_addr) }
+    let n_out = unsafe { ptr.from_addr[*mut usize](n_addr) }
+    return unsafe {
+        keel_rt_gzip_decompress_limited(in_ptr, in_len, max_out, max_members, p_out, n_out)
+    }
+}
+
+fn native_gzip_decompress_try_into(
+    mut out: Bytes,
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> Result[i32, CompressErr] {
+    let max_out = native_effective_max_output(end - start, limits)?
+    let max_members = native_effective_max_members(limits)
+    let mut p_slot: [1]*mut u8 = [unsafe { ptr.from_addr[*mut u8](0) }]
+    let mut n_slot: [1]usize = [0; 1]
+    let p_addr = builtin.addr(p_slot[0..1].as_ptr())
+    let n_addr = builtin.addr(n_slot[0..1].as_ptr())
+    let rc = native_dispatch_gzip_decompress_limited(
+        input[start..end].as_ptr(),
+        builtin.lossy_to[usize](end - start),
+        max_out,
+        max_members,
+        p_addr,
+        n_addr,
+    )
+    if rc == COMPRESS_NATIVE_OK {
+        native_copy_and_free(mut out, p_slot[0], n_slot[0])?
+        return Ok(NATIVE_GZIP_OK)
+    }
+    if rc == COMPRESS_NATIVE_LIMIT_EXCEEDED || rc == COMPRESS_NATIVE_SYSTEM {
+        return Err(CompressErr.QuotaExceeded)
+    }
+    if rc == COMPRESS_NATIVE_UNAVAILABLE {
+        return Ok(NATIVE_GZIP_UNAVAILABLE)
+    }
+    return Ok(NATIVE_GZIP_INVALID)
 }
