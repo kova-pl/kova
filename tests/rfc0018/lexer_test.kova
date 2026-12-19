@@ -40,6 +40,34 @@ const POSITION_BUDGET = comptime match compile_lexer[1](
     Ok(_) => "",
 }
 
+const NUL_CLASS_MATCH = comptime compile_lexer[1](
+    MatchPolicy.Longest,
+    [LexRule { pattern: "[\\0]", tag: 20 }],
+)
+
+const NON_NUL_CLASS_MATCH = comptime compile_lexer[1](
+    MatchPolicy.Longest,
+    [LexRule { pattern: "[^\\0]+", tag: 21 }],
+)
+
+const NUL_TO_TAB_RANGE_MATCH = comptime compile_lexer[1](
+    MatchPolicy.Longest,
+    [LexRule { pattern: "[\\0-\\t]", tag: 22 }],
+)
+
+const NUL_SINGLE_RANGE_MATCH = comptime compile_lexer[1](
+    MatchPolicy.Longest,
+    [LexRule { pattern: "[\\0-\\0]", tag: 23 }],
+)
+
+const REVERSED_NUL_RANGE = comptime match compile_lexer[1](
+    MatchPolicy.Longest,
+    [LexRule { pattern: "[\\t-\\0]", tag: 1 }],
+) {
+    Err(message) => message,
+    Ok(_) => "",
+}
+
 @test("first accept, maximal munch, priority ties and failed-token cursor")
 fn lexer_match_policies() -> void {
     let raw: [5]u8 = [105, 100, 57, 57, 33]
@@ -98,4 +126,82 @@ fn lexer_span_numbers() -> void {
     assert(scanner.parse_u64_span(LexSpan { tag: 1, start: 0, end: 21 }).is_none())
     assert(scanner.parse_u64_span(LexSpan { tag: 1, start: 2, end: 2 }).is_none())
     assert(scanner.parse_u64_span(LexSpan { tag: 1, start: 0, end: 22 }).is_none())
+}
+
+@test("character classes decode NUL escapes consistently in singles, negations and ranges")
+fn lexer_nul_escapes_in_character_classes() -> void {
+    let nul_and_zero: [2]u8 = [0, 48]
+    let mut nul_scan = ByteScanner { input: nul_and_zero[0..2], cursor: 0 }
+    match NUL_CLASS_MATCH.next(mut nul_scan) {
+        Ok(Some(span)) => {
+            assert_eq(builtin.lossy_to[i64](span.tag), 20)
+            assert_eq(builtin.lossy_to[i64](span.start), 0)
+            assert_eq(builtin.lossy_to[i64](span.end), 1)
+        },
+        _ => assert(false),
+    }
+    match NUL_CLASS_MATCH.next(mut nul_scan) {
+        Err(LexErr.NoMatch) => assert_eq(builtin.lossy_to[i64](nul_scan.cursor), 1),
+        _ => assert(false),
+    }
+
+    let non_nul_bytes: [4]u8 = [97, 48, 0, 98]
+    let mut non_nul_scan = ByteScanner { input: non_nul_bytes[0..4], cursor: 0 }
+    match NON_NUL_CLASS_MATCH.next(mut non_nul_scan) {
+        Ok(Some(span)) => {
+            assert_eq(builtin.lossy_to[i64](span.tag), 21)
+            assert_eq(builtin.lossy_to[i64](span.start), 0)
+            assert_eq(builtin.lossy_to[i64](span.end), 2)
+        },
+        _ => assert(false),
+    }
+    match NON_NUL_CLASS_MATCH.next(mut non_nul_scan) {
+        Err(LexErr.NoMatch) => assert_eq(builtin.lossy_to[i64](non_nul_scan.cursor), 2),
+        _ => assert(false),
+    }
+
+    let range_bytes: [12]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 48]
+    let mut range_scan = ByteScanner { input: range_bytes[0..12], cursor: 0 }
+    let mut expected_end: i64 = 1
+    while expected_end <= 10 {
+        match NUL_TO_TAB_RANGE_MATCH.next(mut range_scan) {
+            Ok(Some(span)) => {
+                assert_eq(builtin.lossy_to[i64](span.tag), 22)
+                assert_eq(builtin.lossy_to[i64](span.end), expected_end)
+            },
+            _ => assert(false),
+        }
+        expected_end += 1
+    }
+    match NUL_TO_TAB_RANGE_MATCH.next(mut range_scan) {
+        Err(LexErr.NoMatch) => assert_eq(builtin.lossy_to[i64](range_scan.cursor), 10),
+        _ => assert(false),
+    }
+    let mut ascii_zero_range_scan = ByteScanner { input: range_bytes[11..12], cursor: 0 }
+    match NUL_TO_TAB_RANGE_MATCH.next(mut ascii_zero_range_scan) {
+        Err(LexErr.NoMatch) => assert_eq(builtin.lossy_to[i64](ascii_zero_range_scan.cursor), 0),
+        _ => assert(false),
+    }
+
+    let single_range_bytes: [3]u8 = [0, 1, 48]
+    let mut single_scan = ByteScanner { input: single_range_bytes[0..3], cursor: 0 }
+    match NUL_SINGLE_RANGE_MATCH.next(mut single_scan) {
+        Ok(Some(span)) => {
+            assert_eq(builtin.lossy_to[i64](span.tag), 23)
+            assert_eq(builtin.lossy_to[i64](span.start), 0)
+            assert_eq(builtin.lossy_to[i64](span.end), 1)
+        },
+        _ => assert(false),
+    }
+    match NUL_SINGLE_RANGE_MATCH.next(mut single_scan) {
+        Err(LexErr.NoMatch) => assert_eq(builtin.lossy_to[i64](single_scan.cursor), 1),
+        _ => assert(false),
+    }
+    let mut single_zero_scan = ByteScanner { input: single_range_bytes[2..3], cursor: 0 }
+    match NUL_SINGLE_RANGE_MATCH.next(mut single_zero_scan) {
+        Err(LexErr.NoMatch) => assert_eq(builtin.lossy_to[i64](single_zero_scan.cursor), 0),
+        _ => assert(false),
+    }
+
+    assert(REVERSED_NUL_RANGE == "reversed character range in `[...]`")
 }
