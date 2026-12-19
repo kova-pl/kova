@@ -318,15 +318,17 @@ fn hoc_causal_slice(mut client: ObsClient, target: String, prefix: String, lease
         let bytes = hoc_hex(cursor, 16, false) catch { return denied }; bytes.drop()
         if !hoc_restore_slice(mut client, target, path, lease, tag, cursor) { return denied }
     }
+    // A CLI client serves exactly one request. Release the lease's local
+    // cache entries after checkpoint publication, before client teardown.
+    defer obs_client_clear(mut client, lease)
     let response = obs_client_causal_slice(mut client, lease, tag, budget, cursor)
     if response.status != OBS_OK && response.status != OBS_PARTIAL { return response }
     let next_path = prefix + ".cursor-" + response.cursor
     if response.cursor != "" {
-        // Paging places the updated slice last. Restore it even if publication fails.
+        // Paging places the updated slice last. Consume it once.
         let Some(move stored) = client.slices.pop() else { return denied }
         let mut current = move stored
         let saved = hoc_save_slice(mut client, target, next_path, mut current)
-        client.slices.push(move current)
         if !saved { return denied }
     }
     // Publish the next checkpoint before consuming this one. Failed admission
