@@ -2,7 +2,7 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
-#include <kova/runtime/kova_obs_ring.h>
+#include <kova/runtime/kova_obs.h>
 #include <kova/runtime/kova_obs_safepoint.h>
 #include <stdio.h>
 #ifdef _WIN32
@@ -76,7 +76,7 @@ static void kova_obs_check_leases(void) {
     kova_exec_flags_t *f = kova_exec_current_flags();
     assert(sizeof(*f) == 64 && _Alignof(kova_exec_flags_t) == 64);
     assert((uintptr_t)f % 64 == 0 && (void *)f == (void *)&f->pending);
-    kova_obs_slot_v1_t slot = {.site_id = 3, .task_id = 99, .arg0 = 41, .arg1 = 55, .aux = 7};
+    kova_obs_record_t slot = {.loc_id = 3, .task_id = 99, .arg0 = 41, .arg1 = 55, .flags = 7};
     kova_obs_probe_lease_t p = {.lease_id = 1,
                                 .site_mask = 8,
                                 .max_events = 5,
@@ -113,9 +113,9 @@ static void kova_obs_check_leases(void) {
     assert(kova_obs_probe_install(&p));
     assert(!kova_obs_probe_try_capture(&slot));
     slot.arg0 = 42;
-    slot.site_id = 64;
+    slot.loc_id = 64;
     assert(!kova_obs_probe_try_capture(&slot));
-    slot.site_id = 3;
+    slot.loc_id = 3;
     assert(kova_obs_probe_try_capture(&slot));
     assert(!kova_exec_peek(f) && !kova_obs_probe_try_capture(&slot));
     p.max_bytes = 1024;
@@ -128,13 +128,14 @@ static void kova_obs_check_leases(void) {
     kova_exec_request(f, other | KOVA_EXEC_OBS_FLUSH);
     kova_exec_safepoint_poll();
     assert(kova_exec_take(f) == other);
-    kova_obs_slot_v1_t slots[10];
+    kova_obs_record_t slots[10];
     kova_obs_decoded_snapshot_t snap = {.slots = slots, .capacity = 10};
     assert(kova_obs_ring_decode_file(kova_obs_ring_worker_path(17), &snap));
-    assert(snap.header.frozen_epoch && snap.header.trigger_kind == KOVA_EXEC_OBS_FLUSH);
-    assert(snap.count == 7);
-    for (unsigned i = 0; i < snap.count; ++i) {
-        assert(!slots[i].task_id && !slots[i].arg1 && !slots[i].aux);
+    assert(snap.header.flags & KOVA_OBS_FLAG_FROZEN);
+    assert(snap.count == 8 && slots[7].event_kind == KOVA_OBS_EV_RING_FREEZE && slots[7].arg0 == KOVA_EXEC_OBS_FLUSH);
+    for (unsigned i = 0; i < 7; ++i) {
+        assert(slots[i].event_kind == KOVA_OBS_EV_PROBE_HIT && slots[i].loc_id == 3);
+        assert(!slots[i].task_id && !slots[i].arg1 && !slots[i].flags);
         assert(slots[i].arg0 == (i < 5 ? 41u : 42u));
     }
     assert(!kova_obs_probe_install(&p));

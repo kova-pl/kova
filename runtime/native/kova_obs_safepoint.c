@@ -1,5 +1,5 @@
 #include <kova/runtime/kova_obs_safepoint.h>
-#include <kova/runtime/kova_obs_ring.h>
+#include <kova/runtime/kova_obs.h>
 
 extern uint64_t keel_monotonic_now_ns(void);
 extern void kova_obs_install(uintptr_t, uint32_t);
@@ -17,7 +17,7 @@ extern void kova_obs_install(uintptr_t, uint32_t);
 #endif
 
 _Thread_local kova_exec_flags_t kova_exec_worker_flags;
-static _Thread_local const kova_obs_worker_ring_hdr_t *kova_obs_bound;
+static _Thread_local const kova_obs_ring_header_t *kova_obs_bound;
 static _Thread_local kova_obs_probe_lease_t kova_obs_lease;
 static _Thread_local uint64_t kova_obs_window_start, kova_obs_window_count;
 static _Thread_local void (*kova_obs_forward_slot)(uintptr_t);
@@ -56,7 +56,7 @@ static bool kova_obs_live(uint64_t now, bool taken) {
     if (!kova_obs_lease.lease_id)
         return false;
     if (now < kova_obs_window_start || now >= kova_obs_lease.expires_mono_ns ||
-        atomic_load(&kova_obs_bound->frozen_epoch)) {
+        kova_obs_ring_is_frozen()) {
         // An exchange already consumed CONTROL on the cold path. Leave any
         // subsequent request, even a new CONTROL, for the next poll.
         if (taken)
@@ -70,9 +70,9 @@ static bool kova_obs_live(uint64_t now, bool taken) {
 
 KOVA_OBS_ENTRY bool kova_obs_probe_install(const kova_obs_probe_lease_t *p) {
     uint64_t now = kova_obs_mono_ns();
-    if (!kova_obs_bound || atomic_load(&kova_obs_bound->frozen_epoch) || kova_obs_live(now, false) ||
+    if (!kova_obs_bound || kova_obs_ring_is_frozen() || kova_obs_live(now, false) ||
         !p || !p->lease_id || !p->site_mask || !now || now >= p->expires_mono_ns ||
-        !p->max_events || p->max_bytes < sizeof(kova_obs_slot_v1_t) || !p->rate_limit_per_sec ||
+        !p->max_events || p->max_bytes < sizeof(kova_obs_record_t) || !p->rate_limit_per_sec ||
         (p->allowed_field_mask & ~UINT64_C(7)) || p->pred_count > KOVA_OBS_MAX_PRED)
         return false;
     for (uint32_t i = 0; i < p->pred_count; ++i) {
@@ -94,10 +94,10 @@ KOVA_OBS_ENTRY bool kova_obs_probe_revoke(uint64_t id) {
     return true;
 }
 
-KOVA_OBS_ENTRY bool kova_obs_probe_try_capture(const kova_obs_slot_v1_t *s) {
+KOVA_OBS_ENTRY bool kova_obs_probe_try_capture(const kova_obs_record_t *s) {
     uint64_t now = kova_obs_mono_ns();
     kova_obs_probe_lease_t *p = &kova_obs_lease;
-    if (!kova_obs_live(now, false) || !s || s->site_id >= 64 || !(p->site_mask & (UINT64_C(1) << s->site_id)))
+    if (!kova_obs_live(now, false) || !s || s->loc_id >= 64 || !(p->site_mask & (UINT64_C(1) << s->loc_id)))
         return false;
     if (now - kova_obs_window_start >= UINT64_C(1000000000)) {
         kova_obs_window_start = now;
@@ -113,7 +113,7 @@ KOVA_OBS_ENTRY bool kova_obs_probe_try_capture(const kova_obs_slot_v1_t *s) {
             return false;
     }
     uint64_t fields = p->allowed_field_mask;
-    kova_obs_emit_slot(s->site_id, s->kind, 0, fields & KOVA_OBS_FIELD_TASK ? s->task_id : 0,
+    kova_obs_emit(KOVA_OBS_EV_PROBE_HIT, 0, fields & KOVA_OBS_FIELD_TASK ? s->task_id : 0, s->loc_id,
                        fields & KOVA_OBS_FIELD_ARG0 ? s->arg0 : 0, fields & KOVA_OBS_FIELD_ARG1 ? s->arg1 : 0);
     ++kova_obs_window_count;
     p->max_bytes -= sizeof(*s);

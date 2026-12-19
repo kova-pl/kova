@@ -134,4 +134,31 @@ _Static_assert(_Alignof(kova_obs_record_t) == 8, "record alignment");
 _Static_assert(sizeof(kova_obs_ring_header_t) + KOVA_OBS_RING_DEFAULT_SLOTS * sizeof(kova_obs_record_t)
                    == 128u * 1024u, "default ring budget");
 
+typedef struct {
+    uint32_t epoch, workers, flush_errors;
+    uint64_t retained, dropped;
+} kova_obs_freeze_summary_t;
+
+// Caller supplies storage for the newest slots, returned oldest first.
+typedef struct {
+    kova_obs_record_t *slots;
+    size_t capacity, count;
+    kova_obs_ring_header_t header;
+} kova_obs_decoded_snapshot_t;
+
+// Init and shutdown require quiescent workers. Shutdown retains frozen files.
+// Bind each worker ID to a single writer before emitting. A failed bind unbinds.
+bool kova_obs_ring_init(uint64_t process_incarnation, const uint8_t run_id[16]);
+void kova_obs_ring_shutdown(void);
+const kova_obs_ring_header_t *kova_obs_ring_acquire_worker(uint32_t worker_id);
+size_t kova_obs_ring_mapped_bytes(void);
+const char *kova_obs_ring_worker_path(uint32_t worker_id);
+void kova_obs_emit(uint16_t event_kind, uint16_t flags, uint32_t task_id, uint32_t loc_id,
+                   uint64_t arg0, uint64_t arg1);
+bool kova_obs_ring_is_frozen(void);
+bool kova_obs_ring_freeze(uint32_t trigger_kind, uint64_t trigger_task_id, kova_obs_freeze_summary_t *out);
+// Read frozen files or quiescent workers only.
+bool kova_obs_ring_decode_file(const char *path, kova_obs_decoded_snapshot_t *out);
+bool kova_obs_ring_read_worker_snapshot(uint32_t worker_id, kova_obs_decoded_snapshot_t *out);
+void kova_obs_ring_test_reset(void);
 #endif

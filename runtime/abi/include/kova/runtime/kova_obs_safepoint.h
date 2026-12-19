@@ -45,13 +45,13 @@ typedef struct kova_obs_probe_lease {
     kova_obs_pred_t pred_vm[KOVA_OBS_MAX_PRED];
 } kova_obs_probe_lease_t;
 
-struct kova_obs_slot_v1;
+struct kova_obs_record;
 // One lease per bound worker. Site N uses bit N. Bytes include the whole slot.
-// Only site, kind and the runtime timestamp are unconditional metadata.
+// Only static loc_id, PROBE_HIT and the runtime timestamp are unconditional metadata.
 uint64_t kova_obs_mono_ns(void);
 bool kova_obs_probe_install(const kova_obs_probe_lease_t *lease);
 bool kova_obs_probe_revoke(uint64_t lease_id);
-bool kova_obs_probe_try_capture(const struct kova_obs_slot_v1 *slot);
+bool kova_obs_probe_try_capture(const struct kova_obs_record *slot);
 
 #ifdef __cplusplus
 }
