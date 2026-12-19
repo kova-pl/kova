@@ -1,0 +1,372 @@
+//! Conformance tests for PR-03 (R35):
+//! 1. Unified `once fn` argument consumption across direct, method, and indirect calls.
+//! 2. Exclusive `mut` call-loan overlap checks (locals, field/index projections, callbacks, indirect calls).
+//! 3. Safe callee name resolution (`DefId` vs `SymId`, builtins, trait methods, unresolved methods).
+package kova_hir_r35_call_borrow_tests
+
+import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
+import stage1.kova_hir_model.{TypedHir}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn assert_no_hir_errors(hir: TypedHir, label: String) {
+    if hir.error_count() > 0 {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            unsafe { keel_eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg) }
+            i += 1
+        }
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+    }
+}
+
+// ── 1. Unified `once fn` Call Argument Consumption (F4) ──────────────────────
+
+@test("1. once fn argument transferred once passes without E0942 across direct, method, and indirect calls")
+fn test_once_arg_transfer_once_passes() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo.r35_once_ok\n" +
+        "@unique\n" +
+        "struct Handle { fd: i64 }\n" +
+        "fn close_h(h: Handle) -> i64 { return h.fd }\n" +
+        "fn run_once(f: once fn() -> i64) -> i64 { return f() }\n" +
+        "struct Runner { bias: i64 }\n" +
+        "impl Runner {\n" +
+        "    fn exec(self, f: once fn() -> i64) -> i64 { return self.bias + f() }\n" +
+        "}\n" +
+        "fn forward_direct(f: once fn() -> i64) -> i64 {\n" +
+        "    return run_once(f)\n" +
+        "}\n" +
+        "fn forward_local_direct() -> i64 {\n" +
+        "    let h = Handle { fd: 42 }\n" +
+        "    let f: once fn() -> i64 = move || -> i64 { return close_h(move h) }\n" +
+        "    return run_once(f)\n" +
+        "}\n" +
+        "fn forward_method(r: Runner, f: once fn() -> i64) -> i64 {\n" +
+        "    return r.exec(f)\n" +
+        "}\n" +
+        "fn forward_indirect(dispatch: fn(once fn() -> i64) -> i64, f: once fn() -> i64) -> i64 {\n" +
+        "    return dispatch(f)\n" +
+        "}\n"
+
+    let hir = lower_source_to_hir(src, "r35_once_ok.kova", 1, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "r35_once_ok")
+    assert_msg(!hir.diags.has_code("E0942"), "transferred once fn must not emit E0942")
+}
+
+@test("2. once fn argument passed twice or invoked after transfer is rejected with E0941")
+fn test_once_arg_double_consume_rejected() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: pass once fn parameter twice (direct calls)
+    let src_twice = "package demo.r35_once_twice\n" +
+        "fn run_once(f: once fn() -> i64) -> i64 { return f() }\n" +
+        "fn bad_twice(f: once fn() -> i64) -> i64 {\n" +
+        "    let a = run_once(f)\n" +
+        "    let b = run_once(f)\n" +
+        "    return a + b\n" +
+        "}\n"
+    let hir1 = lower_source_to_hir(src_twice, "r35_once_twice.kova", 2, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_msg(hir1.diags.has_code("E0941"), "expected E0941 when passing once fn argument twice")
+
+    // Case B: pass once fn argument then invoke it
+    let src_after = "package demo.r35_once_after\n" +
+        "fn run_once(f: once fn() -> i64) -> i64 { return f() }\n" +
+        "fn bad_call_after_pass(f: once fn() -> i64) -> i64 {\n" +
+        "    let a = run_once(f)\n" +
+        "    let b = f()\n" +
+        "    return a + b\n" +
+        "}\n"
+    let hir2 = lower_source_to_hir(src_after, "r35_once_after.kova", 3, empty_exp, HirTargetLayout.host_default())
+    defer hir2.destroy()
+    assert_msg(hir2.diags.has_code("E0941"), "expected E0941 when invoking once fn after passing it")
+
+    // Case C: indirect call transfer then second call
+    let src_ind = "package demo.r35_once_ind_twice\n" +
+        "fn bad_indirect_twice(dispatch: fn(once fn() -> i64) -> i64, f: once fn() -> i64) -> i64 {\n" +
+        "    let a = dispatch(f)\n" +
+        "    let b = f()\n" +
+        "    return a + b\n" +
+        "}\n"
+    let hir3 = lower_source_to_hir(src_ind, "r35_once_ind_twice.kova", 4, empty_exp, HirTargetLayout.host_default())
+    defer hir3.destroy()
+    assert_msg(hir3.diags.has_code("E0941"), "expected E0941 when using once fn after indirect call transfer")
+}
+
+@test("3. unconsumed once fn emits E0942 while shared fn passed to once fn param remains reusable")
+fn test_once_unconsumed_e0942_and_shared_fn_not_moved() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Unconsumed local and param once fn -> E0942
+    let src_drop = "package demo.r35_once_unconsumed\n" +
+        "fn bad_unused(f: once fn() -> i64) -> i64 {\n" +
+        "    return 0\n" +
+        "}\n"
+    let hir_drop = lower_source_to_hir(src_drop, "r35_once_unconsumed.kova", 5, empty_exp, HirTargetLayout.host_default())
+    defer hir_drop.destroy()
+    assert_msg(hir_drop.diags.has_code("E0942"), "expected E0942 for uncalled and untransferred once fn")
+
+    // Shared repeatable fn passed to once fn param must NOT be marked moved
+    let src_shared = "package demo.r35_shared_to_once\n" +
+        "fn run_once(f: once fn() -> i64) -> i64 { return f() }\n" +
+        "fn ok_shared_reuse() -> i64 {\n" +
+        "    let g: fn() -> i64 = || -> i64 { return 7 }\n" +
+        "    let a = run_once(g)\n" +
+        "    let b = run_once(g)\n" +
+        "    return a + b + g()\n" +
+        "}\n"
+    let hir_shared = lower_source_to_hir(src_shared, "r35_shared_to_once.kova", 6, empty_exp, HirTargetLayout.host_default())
+    defer hir_shared.destroy()
+    assert_no_hir_errors(hir_shared, "r35_shared_to_once")
+}
+
+// ── 2. Exclusive `mut` Call-Loan Overlap & Projection Checks (F8-A) ──────────
+
+@test("4. duplicate mut x and overlapping mut field projections are rejected; disjoint fields and Copy reads pass")
+fn test_mut_arg_overlap_and_disjoint_fields() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: swap(mut x, mut x) -> rejected (E0944)
+    let src_dup = "package demo.r35_mut_dup\n" +
+        "fn swap(mut a: i64, mut b: i64) -> void {\n" +
+        "    let t = a\n" +
+        "    a = b\n" +
+        "    b = t\n" +
+        "}\n" +
+        "fn bad_swap() -> i64 {\n" +
+        "    let mut x: i64 = 1\n" +
+        "    swap(mut x, mut x)\n" +
+        "    return x\n" +
+        "}\n"
+    let hir_dup = lower_source_to_hir(src_dup, "r35_mut_dup.kova", 10, empty_exp, HirTargetLayout.host_default())
+    defer hir_dup.destroy()
+    assert_msg(hir_dup.diags.has_code("E0944"), "expected E0944 for swap(mut x, mut x)")
+
+    // Case B: same field repeated mut s.a, mut s.a -> rejected (E0944)
+    let src_same_f = "package demo.r35_mut_same_field\n" +
+        "struct Pair { a: i64, b: i64 }\n" +
+        "fn swap(mut x: i64, mut y: i64) -> void {\n" +
+        "    let t = x\n" +
+        "    x = y\n" +
+        "    y = t\n" +
+        "}\n" +
+        "fn bad_same_field() -> i64 {\n" +
+        "    let mut s = Pair { a: 1, b: 2 }\n" +
+        "    swap(mut s.a, mut s.a)\n" +
+        "    return s.a\n" +
+        "}\n"
+    let hir_sf = lower_source_to_hir(src_same_f, "r35_mut_same_field.kova", 11, empty_exp, HirTargetLayout.host_default())
+    defer hir_sf.destroy()
+    assert_msg(hir_sf.diags.has_code("E0944"), "expected E0944 for swap(mut s.a, mut s.a)")
+
+    // Case C: whole struct + field mut s, mut s.a -> rejected (E0944)
+    let src_whole_f = "package demo.r35_mut_whole_field\n" +
+        "struct Pair { a: i64, b: i64 }\n" +
+        "fn touch(mut p: Pair, mut x: i64) -> void {\n" +
+        "    p.b = x\n" +
+        "}\n" +
+        "fn bad_whole_and_field() -> i64 {\n" +
+        "    let mut s = Pair { a: 1, b: 2 }\n" +
+        "    touch(mut s, mut s.a)\n" +
+        "    return s.b\n" +
+        "}\n"
+    let hir_wf = lower_source_to_hir(src_whole_f, "r35_mut_whole_field.kova", 12, empty_exp, HirTargetLayout.host_default())
+    defer hir_wf.destroy()
+    assert_msg(hir_wf.diags.has_code("E0944"), "expected E0944 for touch(mut s, mut s.a)")
+
+    // Case D: disjoint fields mut s.a, mut s.b + Copy read f(mut x, x) -> pass
+    let src_disjoint = "package demo.r35_mut_disjoint\n" +
+        "struct Pair { a: i64, b: i64 }\n" +
+        "fn swap(mut x: i64, mut y: i64) -> void {\n" +
+        "    let t = x\n" +
+        "    x = y\n" +
+        "    y = t\n" +
+        "}\n" +
+        "fn add_into(mut x: i64, delta: i64) -> void {\n" +
+        "    x += delta\n" +
+        "}\n" +
+        "fn ok_disjoint() -> i64 {\n" +
+        "    let mut s = Pair { a: 1, b: 2 }\n" +
+        "    swap(mut s.a, mut s.b)\n" +
+        "    add_into(mut s.a, s.a)\n" +
+        "    let mut v: i64 = 5\n" +
+        "    add_into(mut v, v)\n" +
+        "    return s.a + s.b + v\n" +
+        "}\n"
+    let hir_ok = lower_source_to_hir(src_disjoint, "r35_mut_disjoint.kova", 13, empty_exp, HirTargetLayout.host_default())
+    defer hir_ok.destroy()
+    assert_no_hir_errors(hir_ok, "r35_mut_disjoint")
+}
+
+@test("5. overlapping index projections, projection vs closure capture, and indirect call overlap are rejected")
+fn test_index_projection_closure_and_indirect_overlap() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: known-overlapping constant and same-local index projections -> rejected (E0944)
+    let src_idx_bad = "package demo.r35_idx_bad\n" +
+        "fn swap(mut a: i64, mut b: i64) -> void {\n" +
+        "    let t = a\n" +
+        "    a = b\n" +
+        "    b = t\n" +
+        "}\n" +
+        "fn bad_const_idx() -> i64 {\n" +
+        "    let mut arr: [4]i64 = [1, 2, 3, 4]\n" +
+        "    swap(mut arr[0], mut arr[0])\n" +
+        "    return arr[0]\n" +
+        "}\n"
+    let hir_idx1 = lower_source_to_hir(src_idx_bad, "r35_idx_bad.kova", 14, empty_exp, HirTargetLayout.host_default())
+    defer hir_idx1.destroy()
+    assert_msg(hir_idx1.diags.has_code("E0944"), "expected E0944 for swap(mut arr[0], mut arr[0])")
+
+    let src_idx_loc = "package demo.r35_idx_loc\n" +
+        "fn swap(mut a: i64, mut b: i64) -> void {\n" +
+        "    let t = a\n" +
+        "    a = b\n" +
+        "    b = t\n" +
+        "}\n" +
+        "fn bad_local_idx(i: i64) -> i64 {\n" +
+        "    let mut arr: [4]i64 = [1, 2, 3, 4]\n" +
+        "    swap(mut arr[i], mut arr[i])\n" +
+        "    return arr[0]\n" +
+        "}\n"
+    let hir_idx2 = lower_source_to_hir(src_idx_loc, "r35_idx_loc.kova", 15, empty_exp, HirTargetLayout.host_default())
+    defer hir_idx2.destroy()
+    assert_msg(hir_idx2.diags.has_code("E0944"), "expected E0944 for swap(mut arr[i], mut arr[i])")
+
+    // Case B: distinct constant indices mut arr[0], mut arr[1] -> pass
+    let src_idx_ok = "package demo.r35_idx_ok\n" +
+        "fn swap(mut a: i64, mut b: i64) -> void {\n" +
+        "    let t = a\n" +
+        "    a = b\n" +
+        "    b = t\n" +
+        "}\n" +
+        "fn ok_const_idx() -> i64 {\n" +
+        "    let mut arr: [4]i64 = [1, 2, 3, 4]\n" +
+        "    swap(mut arr[0], mut arr[1])\n" +
+        "    return arr[0] + arr[1]\n" +
+        "}\n"
+    let hir_idx_ok = lower_source_to_hir(src_idx_ok, "r35_idx_ok.kova", 16, empty_exp, HirTargetLayout.host_default())
+    defer hir_idx_ok.destroy()
+    assert_no_hir_errors(hir_idx_ok, "r35_idx_ok")
+
+    // Case C: mut projection overlapping with capturing closure -> rejected (E0944)
+    let src_proj_cb = "package demo.r35_proj_cb\n" +
+        "struct Pair { a: i64, b: i64 }\n" +
+        "fn apply(mut x: i64, cb: fn() -> i64) -> i64 {\n" +
+        "    x += cb()\n" +
+        "    return x\n" +
+        "}\n" +
+        "fn bad_proj_cb() -> i64 {\n" +
+        "    let mut s = Pair { a: 1, b: 2 }\n" +
+        "    return apply(mut s.a, || -> i64 { return s.a })\n" +
+        "}\n"
+    let hir_pcb = lower_source_to_hir(src_proj_cb, "r35_proj_cb.kova", 17, empty_exp, HirTargetLayout.host_default())
+    defer hir_pcb.destroy()
+    assert_msg(hir_pcb.diags.has_code("E0944"), "expected E0944 when mut projection overlaps capturing closure")
+
+    // Case D: indirect call overlapping mut args -> rejected (E0944)
+    let src_ind_mut = "package demo.r35_ind_mut\n" +
+        "fn bad_indirect_overlap(cb: fn(mut i64, mut i64) -> i64) -> i64 {\n" +
+        "    let mut x: i64 = 1\n" +
+        "    return cb(mut x, mut x)\n" +
+        "}\n"
+    let hir_ind = lower_source_to_hir(src_ind_mut, "r35_ind_mut.kova", 18, empty_exp, HirTargetLayout.host_default())
+    defer hir_ind.destroy()
+    assert_msg(hir_ind.diags.has_code("E0944"), "expected E0944 for indirect call with overlapping mut args")
+}
+
+// ── 3. Safe Callee Name Resolution & DefId/SymId Separation (F8-B) ───────────
+
+@test("6. instance reset() preserves W0952 guard, static ArenaMgr.unbounded() preserves W0953, unresolved method does not crash")
+fn test_callee_name_resolution_w0952_w0953_and_unresolved() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: instance `arena.reset()` resolves through DefId -> suppresses W0952; without reset -> emits W0952
+    let src_reset_ok = "package demo.r35_w0952_reset\n" +
+        "struct FakeArena { cap: i64 }\n" +
+        "impl FakeArena {\n" +
+        "    fn reset(self) -> void {}\n" +
+        "}\n" +
+        "fn with_reset(arena: FakeArena) -> i64 {\n" +
+        "    let mut total: i64 = 0\n" +
+        "    with (mem: arena) {\n" +
+        "        for i in 0..10 {\n" +
+        "            let s = \"a\" + \"b\"\n" +
+        "            total += s.len() + i\n" +
+        "            arena.reset()\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return total\n" +
+        "}\n"
+    let hir_reset = lower_source_to_hir(src_reset_ok, "r35_w0952_reset.kova", 19, empty_exp, HirTargetLayout.host_default())
+    defer hir_reset.destroy()
+    assert_no_hir_errors(hir_reset, "r35_w0952_reset")
+    assert_msg(!hir_reset.diags.has_code("W0952"), "instance arena.reset() must suppress W0952")
+
+    let src_no_reset = "package demo.r35_w0952_warn\n" +
+        "struct FakeArena { cap: i64 }\n" +
+        "fn without_reset(arena: FakeArena) -> i64 {\n" +
+        "    let mut total: i64 = 0\n" +
+        "    with (mem: arena) {\n" +
+        "        for i in 0..10 {\n" +
+        "            let s = \"a\" + \"b\"\n" +
+        "            total += s.len() + i\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return total\n" +
+        "}\n"
+    let hir_warn = lower_source_to_hir(src_no_reset, "r35_w0952_warn.kova", 20, empty_exp, HirTargetLayout.host_default())
+    defer hir_warn.destroy()
+    assert_no_hir_errors(hir_warn, "r35_w0952_warn")
+    assert_msg(hir_warn.diags.has_code("W0952"), "allocating loop in with (mem: ...) without reset must emit W0952")
+
+    // Case B: static `ArenaMgr.unbounded()` passed into `with (mem: ...)` emits W0953
+    let src_w0953 = "package demo.r35_w0953_unbounded\n" +
+        "struct ArenaMgr { cap: i64 }\n" +
+        "impl ArenaMgr {\n" +
+        "    fn unbounded() -> ArenaMgr { return ArenaMgr { cap: 0 } }\n" +
+        "}\n" +
+        "fn use_unbounded() -> i64 {\n" +
+        "    let arena = ArenaMgr.unbounded()\n" +
+        "    let n = with (mem: arena) {\n" +
+        "        1\n" +
+        "    }\n" +
+        "    return n\n" +
+        "}\n"
+    let hir_w0953 = lower_source_to_hir(src_w0953, "r35_w0953_unbounded.kova", 21, empty_exp, HirTargetLayout.host_default())
+    defer hir_w0953.destroy()
+    assert_no_hir_errors(hir_w0953, "r35_w0953_unbounded")
+    assert_msg(hir_w0953.diags.has_code("W0953"), "static ArenaMgr.unbounded() in with (mem: ...) must emit W0953")
+
+    // Case C: unresolved method call degrades safely (no crash, no bogus symbol read suppressing W0952 or triggering W0953)
+    let src_unres = "package demo.r35_unresolved_method\n" +
+        "struct FakeArena { cap: i64 }\n" +
+        "fn call_unresolved(arena: FakeArena) -> i64 {\n" +
+        "    let mut total: i64 = 0\n" +
+        "    let x = arena.nonexistent_ctor()\n" +
+        "    with (mem: x) {\n" +
+        "        for i in 0..10 {\n" +
+        "            let s = \"a\" + \"b\"\n" +
+        "            total += s.len() + i\n" +
+        "            arena.nonexistent_method()\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return total\n" +
+        "}\n"
+    let hir_unres = lower_source_to_hir(src_unres, "r35_unresolved_method.kova", 22, empty_exp, HirTargetLayout.host_default())
+    defer hir_unres.destroy()
+    assert_msg(!hir_unres.diags.has_code("W0953"), "unresolved method must not be misread as unbounded()")
+    assert_msg(hir_unres.diags.has_code("W0952"), "unresolved method must not be misread as reset() guard")
+}
