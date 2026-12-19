@@ -627,5 +627,224 @@ pub fn main() -> i32 {{
         self.assertGreaterEqual(br_pct, 95.0, f"Branch coverage {br_pct:.2f}% < 95.0%: {uncov_details}")
 
 
+    def test_4_json_escaping_and_lcov_single_line_serialization(self) -> None:
+        def kova_str_lit(raw: str) -> str:
+            escaped = raw.replace("\\", "\\\\").replace('"', '\\"')
+            return f'"{escaped}"'
+
+        def expected_lcov_field(raw: str) -> str:
+            return raw.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\0", " ")
+
+        cases = [
+            (
+                "windows_path",
+                r"win\suite",
+                r"C:\Users\dev\kova\src\math_ops.kova",
+                r"win\fn_calc$i64",
+                r"win\fn_calc",
+                0,
+                True,
+            ),
+            (
+                "quoted_names",
+                'suite "quoted"',
+                'src/"quoted" dir/file\'s "name".kova',
+                'fn_"quoted"_sym',
+                'fn_"quoted"_sym',
+                1,
+                True,
+            ),
+            (
+                "control_chars",
+                "ctrl\t\b\f\x01\x1f_suite",
+                "src/ctrl_\x00\x01\b\f\n\r\t\x1f_file.kova",
+                "fn_ctrl_\x00\x01\b\f\t\x1f",
+                "fn_ctrl_\x00\x01\b\f\t\x1f",
+                2,
+                True,
+            ),
+            (
+                "unicode_names",
+                "测试套件_αβγ_🚀",
+                "src/模块/测试_αβγ_🚀.kova",
+                "计算_λ_函数",
+                "计算_λ_函数",
+                3,
+                False,
+            ),
+            (
+                "lcov_multiline_injection",
+                "suite\nend_of_record\r\nTN:injected",
+                "src/bad\nSF:evil.kova\r\nline2\rline3",
+                "fn_bad\nFNDA:999,fake\r\npart2\rpart3",
+                "fn_bad\nFNDA:999,fake\r\npart2\rpart3",
+                4,
+                True,
+            ),
+        ]
+
+        call_lines = []
+        for label, tn, sf, fn_sym, _exp_sym, diag_count, ensure_ascii in cases:
+            tn_lit = kova_str_lit(json.dumps(tn, ensure_ascii=ensure_ascii))
+            sf_lit = kova_str_lit(json.dumps(sf, ensure_ascii=ensure_ascii))
+            sym_lit = kova_str_lit(json.dumps(fn_sym, ensure_ascii=ensure_ascii))
+            call_lines.append(f'    emit_case("{label}", {tn_lit}, {sf_lit}, {sym_lit}, {diag_count})')
+
+        with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
+            td = Path(tmp)
+            pkg = td / "pkg"
+            pkg.mkdir()
+            for m in (REPO_ROOT / "compiler" / "coverage").glob("*.kova"):
+                shutil.copy2(m, pkg / m.name)
+
+            (pkg / "main.kova").write_text(
+                f"""package coverage
+import region_contract
+import llvm23_instrprof_covmap
+import native_fast_counter_cache
+import lcov_json_lsp_reporter
+import std.collections.{{Vec}}
+import std.json.{{JsonCursor}}
+
+fn decode_fixture(raw: String) -> String {{
+    let cur = JsonCursor.new(raw)
+    return cur.read_string() catch {{ return "" }}
+}}
+
+fn emit_case(label: String, tn_json: String, sf_json: String, sym_json: String, diag_count: i64) {{
+    let tn = decode_fixture(tn_json)
+    let sf = decode_fixture(sf_json)
+    let sym = decode_fixture(sym_json)
+
+    let p0 = cov_fn_begin(0, 1, 1, 7, 2)
+    let (p1, _t, _f) = cov_emit_if_else(p0, cov_counter_ref(0), 2, 8, 2, 13, 2, 14, 4, 6, true, 4, 12, 6, 6)
+    let plan = cov_finalize_fn_plan(p1)
+
+    let phys = Vec[i64].new()
+    phys.push(5)
+    phys.push(3)
+    let snap = cov_evaluate_fast_fn_snapshot(sym, plan, phys)
+    let snaps = Vec[FastFunctionSnapshot].new()
+    snaps.push(snap)
+    let sum = cov_aggregate_file_coverage(sf, snaps)
+    let lcov = cov_export_lcov_info(tn, sum)
+    let js = cov_export_json_v1(sum, diag_count)
+
+    println(f"===CASE:{{label}}:JSON===")
+    println(js)
+    println(f"===CASE:{{label}}:LCOV===")
+    println(lcov)
+    println(f"===CASE:{{label}}:END===")
+
+    cov_destroy_file_summary(sum)
+    cov_destroy_fast_snapshot(snaps.index_get(0))
+    snaps.drop()
+    phys.drop()
+    cov_destroy_fn_plan(plan)
+}}
+
+pub fn main() -> i32 {{
+{chr(10).join(call_lines)}
+    return 0
+}}
+""",
+                encoding="utf-8",
+            )
+
+            gen_bin = td / "serialization_check"
+            subprocess.run(
+                [str(KOVA_BIN), "build", str(pkg / "main.kova"), "-o", str(gen_bin)],
+                cwd=pkg,
+                env=self._env(),
+                check=True,
+            )
+            out = subprocess.run([str(gen_bin)], capture_output=True, text=True, check=True).stdout
+
+        valid_prefixes = (
+            "TN:",
+            "SF:",
+            "FN:",
+            "FNDA:",
+            "FNF:",
+            "FNH:",
+            "DA:",
+            "BRDA:",
+            "BRF:",
+            "BRH:",
+            "LF:",
+            "LH:",
+        )
+        for label, tn, sf, _fn_sym, exp_sym, diag_count, ensure_ascii in cases:
+            with self.subTest(case=label):
+                json_marker = f"===CASE:{label}:JSON===\n"
+                lcov_marker = f"\n===CASE:{label}:LCOV===\n"
+                end_marker = f"\n===CASE:{label}:END==="
+                json_text = out.split(json_marker, 1)[1].split(lcov_marker, 1)[0]
+                lcov_text = out.split(lcov_marker, 1)[1].split(end_marker, 1)[0]
+
+                parsed = json.loads(json_text)
+                self.assertEqual(parsed["schema"], "keel.coverage.v1")
+                self.assertEqual(parsed["source_file"], sf)
+
+                expected_int_fields = {
+                    "fn_found": 1,
+                    "fn_hit": 1,
+                    "fn_bps": 10000,
+                    "lines_found": 7,
+                    "lines_hit": 7,
+                    "line_bps": 10000,
+                    "branches_found": 2,
+                    "branches_hit": 2,
+                    "branch_bps": 10000,
+                    "diagnostics": diag_count,
+                }
+                for key, exp_val in expected_int_fields.items():
+                    val = parsed[key]
+                    self.assertIs(type(val), int, f"{label}.{key} must be JSON integer, got {type(val)}")
+                    self.assertEqual(val, exp_val)
+
+                self.assertIsInstance(parsed["functions"], list)
+                self.assertEqual(len(parsed["functions"]), 1)
+                fn_entry = parsed["functions"][0]
+                self.assertEqual(fn_entry["symbol"], exp_sym)
+                for key, exp_val in (
+                    ("line", 1),
+                    ("hits", 5),
+                    ("instantiations", 1),
+                    ("covered_instantiations", 1),
+                ):
+                    val = fn_entry[key]
+                    self.assertIs(type(val), int, f"{label}.functions[0].{key} must be JSON integer")
+                    self.assertEqual(val, exp_val)
+
+                if not ensure_ascii:
+                    self.assertIn(sf, json_text)
+                    self.assertIn(exp_sym, json_text)
+                    self.assertNotIn("\\u", json_text)
+
+                self.assertNotIn("\r", lcov_text)
+                self.assertNotIn("\0", lcov_text)
+                lcov_lines = [line for line in lcov_text.split("\n") if line != ""]
+                self.assertGreaterEqual(len(lcov_lines), 10)
+                self.assertEqual(lcov_lines[-1], "end_of_record")
+                for line in lcov_lines:
+                    self.assertTrue(
+                        line == "end_of_record" or line.startswith(valid_prefixes),
+                        f"unexpected LCOV record line in {label}: {line!r}",
+                    )
+
+                tn_lines = [line for line in lcov_lines if line.startswith("TN:")]
+                sf_lines = [line for line in lcov_lines if line.startswith("SF:")]
+                fn_lines = [line for line in lcov_lines if line.startswith("FN:")]
+                fnda_lines = [line for line in lcov_lines if line.startswith("FNDA:")]
+                eor_lines = [line for line in lcov_lines if line == "end_of_record"]
+
+                self.assertEqual(tn_lines, [f"TN:{expected_lcov_field(tn)}"])
+                self.assertEqual(sf_lines, [f"SF:{expected_lcov_field(sf)}"])
+                self.assertEqual(fn_lines, [f"FN:1,{expected_lcov_field(exp_sym)}"])
+                self.assertEqual(fnda_lines, [f"FNDA:5,{expected_lcov_field(exp_sym)}"])
+                self.assertEqual(eor_lines, ["end_of_record"])
+                self.assertEqual(fn_lines[0].split(",", 1)[1], fnda_lines[0].split(",", 1)[1])
+
 if __name__ == "__main__":
     unittest.main()
