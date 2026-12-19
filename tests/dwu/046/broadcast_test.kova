@@ -948,6 +948,82 @@ fn test_inherited_timeout() -> void {
     assert(group.join() == Err(SpawnErr.TimedOut))
 }
 
+fn test_stale_receiver_generation_isolation() -> void {
+    let channel = Broadcast[i64].create(4)
+    defer channel.destroy()
+
+    let original = channel.subscribe()
+    let stale = original
+    original.destroy()
+    require("destroyed receiver unsubscribes", channel.subscriber_count() == 0)
+
+    let reused = channel.subscribe()
+    defer reused.destroy()
+    require("reused receiver shares slot index", reused.index == stale.index)
+    require("reused receiver advances generation", reused.generation != stale.generation)
+    require("reused receiver is active", channel.subscriber_count() == 1)
+
+    require("stale receiver reports closed", stale.is_closed())
+    require("stale receiver reports not waiting", !stale.is_waiting())
+    require("reused receiver reports open", !reused.is_closed())
+
+    stale.close()
+    stale.close()
+    stale.destroy()
+    stale.destroy()
+    require("stale calls keep subscriber active", channel.subscriber_count() == 1)
+    require("reused receiver stays open", !reused.is_closed())
+
+    match channel.send(101) {
+        Ok(_) => {},
+        Err(_) => { require("stale isolation first send", false) },
+    }
+    match channel.send(102) {
+        Ok(_) => {},
+        Err(_) => { require("stale isolation second send", false) },
+    }
+    require_value("reused receiver gets first message", reused.try_recv(), 101)
+    require_value("reused receiver gets second message", reused.try_recv(), 102)
+
+    let received = Mutex[i64].create(-1)
+    defer received.destroy()
+    let manager = TaskMgr.isolated(2, 4)
+    defer manager.destroy()
+    let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 5000000000))
+    defer scope.destroy()
+    match scope.spawn(move || {
+        let value = match reused.recv_timeout(Duration.from_ms(2000)) {
+            Ok(item) => item,
+            Err(_) => -2,
+        }
+        received.set(value)
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("stale isolation waiter spawn", false) },
+    }
+
+    let wait_deadline = monotonic_now_ns() + 2000000000
+    while !reused.is_waiting() && monotonic_now_ns() < wait_deadline {}
+    require("reused receiver is parked", reused.is_waiting())
+    require("stale receiver does not observe wait", !stale.is_waiting())
+    require("stale receiver stays closed while waiting", stale.is_closed())
+
+    stale.close()
+    stale.destroy()
+    require("stale calls do not wake reused waiter", reused.is_waiting())
+    require("stale calls keep waiting count intact", channel.waiting_count() == 1)
+    require("stale calls keep subscriber count intact", channel.subscriber_count() == 1)
+
+    match channel.send(103) {
+        Ok(_) => {},
+        Err(_) => { require("stale isolation third send", false) },
+    }
+    require("stale isolation scope join", scope.join().is_ok())
+    require("reused waiter gets third message", received.get() == 103)
+    require("reused waiter clears waiting state", !reused.is_waiting())
+    require("subscriber count stays one", channel.subscriber_count() == 1)
+}
+
 fn main() -> i64 {
     let domain = TestDomain.create(46)
     defer domain.destroy()
@@ -971,6 +1047,7 @@ fn main() -> i64 {
     test_close_wakes_after_drain()
     test_concurrent_senders_and_receivers()
     test_generic_payload()
+    test_stale_receiver_generation_isolation()
     require("no live runtime resources", domain.audit())
     println("DWU 046 broadcast PASS")
     return 0
