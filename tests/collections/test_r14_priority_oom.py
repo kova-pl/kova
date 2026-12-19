@@ -115,12 +115,6 @@ void r14_inject_free(void *ptr) {
     free(ptr);
 }
 
-extern void keel_fn_main(void);
-
-int main(void) {
-    keel_fn_main();
-    return 0;
-}
 """
 
 
@@ -370,6 +364,8 @@ class PriorityQueueOomTests(unittest.TestCase):
         for name in ("malloc", "calloc", "realloc", "free"):
             redefine_flags.extend(["--redefine-sym", f"{prefix}{name}={prefix}r14_inject_{name}"])
         link_flags = ["-lpthread", "-lm", "-ldl"] if sys.platform.startswith("linux") else []
+        if sys.platform == "darwin":
+            link_flags.append("-Wl,-no_fixup_chains")
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
