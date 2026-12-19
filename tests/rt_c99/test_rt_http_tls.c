@@ -1478,18 +1478,20 @@ static void serve_https_send_test(void* arg) {
 }
 
 static void test_https_send_partial_write_refresh(const certs_t* certs, bool use_step) {
-    const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n";
+    const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\n\r\n";
     const size_t head_len = sizeof(head) - 1;
-    const size_t body_size = 1024 * 1024;
+    const size_t body_size = 4 * 1024 * 1024;
     const int64_t expected_total = (int64_t)(head_len + body_size);
-    const uint64_t idle_ns = 100 * 1000000ULL;
+    const uint64_t idle_ns = 450 * 1000000ULL;
     char* body = malloc(body_size);
     require(body != NULL, "allocate TLS partial-write body");
     memset(body, 't', body_size);
 
     peers_t peers = open_peers();
-    set_socket_buffer(peers.client, SO_SNDBUF, 4096);
-    set_socket_buffer(peers.server, SO_RCVBUF, 4096);
+    // Allow a full TLS record plus framing while keeping the 4 MiB send
+    // backpressured. Smaller windows can stall a single record on Darwin.
+    set_socket_buffer(peers.client, SO_SNDBUF, 32768);
+    set_socket_buffer(peers.server, SO_RCVBUF, 131072);
     const uint64_t deadline = keel_monotonic_now_ns() + 10 * second;
     https_send_server_t server = {
         .fd = &peers.server,
@@ -1498,7 +1500,7 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
         .expected_total = (size_t)expected_total,
         .read_chunk = 16384,
         .initial_delay_us = 0,
-        .step_delay_us = 10000,
+        .step_delay_us = 6000,
         .stall_only = false,
         .expected_head = head,
         .expected_head_len = head_len,
