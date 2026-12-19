@@ -63,7 +63,7 @@ import std.task.native.{WorkerScope, native_workers, work_cancel, work_next}
 import std.text.{copy_string, ends_with, starts_with}
 
 extern "C" fn kova_obs_emit(event_kind: u16, flags: u16, task_id: u32, loc_id: u32, arg0: u64, arg1: u64) -> void
-
+extern "C" fn kova_obs_mono_ns() -> u64
 extern "C" fn kova_obs_caller_rva() -> u32
 extern "C" fn kova_obs_ring_mapped_bytes() -> usize
 extern "C" fn kova_obs_ring_acquire_worker(id: u32) -> usize
@@ -72,7 +72,7 @@ extern "C" fn kova_obs_ring_shutdown()
 
 // Only own the recording when explicitly configured and no host owns a ring.
 pub fn kova_obs_compiler_start() -> bool {
-    if unsafe { keel_env_get("KOVA_OBS_RING_DIR") } == "" { return false }
+    if (env_get("KOVA_OBS_RING_DIR") ?? { "" }) == "" { return false }
     return unsafe { kova_obs_ring_mapped_bytes() == 0 && kova_obs_ring_acquire_worker(0) != 0 }
 }
 
@@ -83,19 +83,19 @@ pub fn kova_obs_compiler_finish(owned: bool) {
     }
 }
 
-fn kova_obs_phase_begin(phase: u64, units: i64) -> i64 {
+pub fn kova_obs_phase_begin(phase: u64, units: i64) -> u64 {
     unsafe { kova_obs_emit(0x6001, 0, 0, kova_obs_caller_rva(), phase, builtin.lossy_to[u64](units)) }
-    return unsafe { keel_monotonic_now_ns() }
+    return unsafe { kova_obs_mono_ns() }
 }
 
-fn kova_obs_phase_end(phase: u64, start: i64) {
-    let elapsed = unsafe { keel_monotonic_now_ns() } - start
-    unsafe { kova_obs_emit(0x6002, 0, 0, kova_obs_caller_rva(), phase, builtin.lossy_to[u64](elapsed)) }
+pub fn kova_obs_phase_end(phase: u64, start: u64) {
+    let elapsed = unsafe { kova_obs_mono_ns() } - start
+    unsafe { kova_obs_emit(0x6002, 0, 0, kova_obs_caller_rva(), phase, elapsed) }
 }
 
-fn kova_obs_slow_unit(key: String, elapsed: i64) {
+fn kova_obs_slow_unit(key: String, elapsed: u64) {
     if elapsed > 5000000 {
-        unsafe { kova_obs_emit(0x6004, 0, 0, kova_obs_caller_rva(), query_hash_fnv64(key), builtin.lossy_to[u64](elapsed)) }
+        unsafe { kova_obs_emit(0x6004, 0, 0, kova_obs_caller_rva(), query_hash_fnv64(key), elapsed) }
     }
 }
 
@@ -412,8 +412,8 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
 fn qbuild_emit_one_shard_scoped(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
                                 out_obj_path: String, unit_key: String) -> Result[void, String] {
-    let cgu_start = unsafe { keel_monotonic_now_ns() }
-    defer { kova_obs_slow_unit(unit_key, unsafe { keel_monotonic_now_ns() } - cgu_start) }
+    let cgu_start = unsafe { kova_obs_mono_ns() }
+    defer { kova_obs_slow_unit(unit_key, unsafe { kova_obs_mono_ns() } - cgu_start) }
     // Reclaim per-shard backend scratch (direct_aarch64 IR, bridge buffers, strings)
     // immediately after emitting the `.o` file so multi-shard packages never pile up in RAM.
     let shard_arena = ArenaMgr.unbounded()
@@ -1463,7 +1463,7 @@ struct QbuildShardTask {
 // after joining so a parallel build needs only one compiler recording.
 struct KovaObsShardResult {
     path: Option[Result[DomainBytes, BytesErr]],
-    elapsed_ns: i64,
+    elapsed_ns: u64,
 }
 
 struct QbuildShardWorkerRow {
@@ -1552,7 +1552,7 @@ fn qbuild_run_shard_worker(arg: *mut void) -> void {
             row.failed_ticket = ticket
             break
         }
-        let started = unsafe { keel_monotonic_now_ns() }
+        let started = unsafe { kova_obs_mono_ns() }
         let status: Result[Option[Result[DomainBytes, BytesErr]], String] = with (mem: arena) {
             match qbuild_emit_and_publish_task(row.cfg, task) {
                 Ok(path) => Ok(Some(DomainBytes.owned_from_str(path))),
@@ -1563,7 +1563,7 @@ fn qbuild_run_shard_worker(arg: *mut void) -> void {
             Ok(owned_path) => {
                 if owned_path.is_some() {
                     let result = KovaObsShardResult { path: owned_path,
-                        elapsed_ns: unsafe { keel_monotonic_now_ns() } - started }
+                        elapsed_ns: unsafe { kova_obs_mono_ns() } - started }
                     unsafe {
                         ptr_store[KovaObsShardResult](
                             row.out_paths_addr + task.out_slot * slot_stride, 0, result)
@@ -1596,14 +1596,14 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
             let shard_arena = ArenaMgr.unbounded()
             let mut ok = false
             let mut res_raw = ""
-            let started = unsafe { keel_monotonic_now_ns() }
+            let started = unsafe { kova_obs_mono_ns() }
             with (mem: shard_arena) {
                 match qbuild_emit_and_publish_task(cfg, task) {
                     Ok(p) => { ok = true; res_raw = p },
                     Err(e) => { ok = false; res_raw = e },
                 }
             }
-            kova_obs_slow_unit(task.key, unsafe { keel_monotonic_now_ns() } - started)
+            kova_obs_slow_unit(task.key, unsafe { kova_obs_mono_ns() } - started)
             let detached = copy_string(res_raw)
             shard_arena.destroy()
             if !ok { return Err(detached) }
@@ -1667,14 +1667,14 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
             let shard_arena = ArenaMgr.unbounded()
             let mut ok = false
             let mut res_raw = ""
-            let started = unsafe { keel_monotonic_now_ns() }
+            let started = unsafe { kova_obs_mono_ns() }
             with (mem: shard_arena) {
                 match qbuild_emit_and_publish_task(cfg, task) {
                     Ok(p) => { ok = true; res_raw = p },
                     Err(e) => { ok = false; res_raw = e },
                 }
             }
-            kova_obs_slow_unit(task.key, unsafe { keel_monotonic_now_ns() } - started)
+            kova_obs_slow_unit(task.key, unsafe { kova_obs_mono_ns() } - started)
             let detached = copy_string(res_raw)
             shard_arena.destroy()
             if !ok { return Err(detached) }
@@ -2223,7 +2223,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     for pkg in rep.pkgs {
         let frontend = pkg.frontend_done_ns - pkg.frontend_start_ns
         let backend = pkg.backend_done_ns - pkg.backend_start_ns
-        kova_obs_slow_unit(pkg.pkg_name, frontend + backend)
+        if frontend + backend > 0 { kova_obs_slow_unit(pkg.pkg_name, builtin.lossy_to[u64](frontend + backend)) }
     }
     let check_json = plan.command == "check" && driver_option(plan, "--format") == Some("json")
     if rep.total_errors > 0 {
