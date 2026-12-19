@@ -104,7 +104,7 @@ static void kova_obs_check_epoch(void) {
 }
 
 #ifndef _WIN32
-static void kova_obs_check_dump(void) {
+static void kova_obs_check_dump(const char *exe) {
     char path[] = "/tmp/kova_obs_dump_XXXXXX";
     int fd = mkstemp(path);
     assert(fd >= 0 && !close(fd));
@@ -115,8 +115,8 @@ static void kova_obs_check_dump(void) {
     assert(pid >= 0);
     if (!pid) {
         assert(!setenv("KOVA_OBS_DUMP_ON_EXIT", path, 1));
-        kova_obs_emit(KOVA_OBS_EV_COMPILE_CACHE_STAT, 0, 0, 0, 123, UINT64_MAX);
-        exit(0);
+        execlp(exe, exe, "--emit", (char *)NULL);
+        _exit(1);
     }
     int status;
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
@@ -189,7 +189,15 @@ static void kova_obs_check_abrupt_exit(void) {
 }
 #endif
 
-int main(void) {
+extern void kova_obs_emit_compile_cache_stat(uint64_t hits, uint64_t misses);
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--emit")) {
+        assert(!kova_obs_ring_mapped_bytes());
+        kova_obs_emit_compile_cache_stat(123, UINT64_MAX);
+        assert(kova_obs_ring_mapped_bytes());
+        return 0;
+    }
     assert(sizeof(kova_obs_ring_header_t) == 128);
     // Exact field offsets are checked by the public header in every build.
     assert(sizeof(kova_obs_record_t) == 32 && _Alignof(kova_obs_record_t) == 8);
@@ -197,7 +205,7 @@ int main(void) {
     _putenv_s("KOVA_OBS_RING_SLOTS", "");
 #else
     unsetenv("KOVA_OBS_RING_SLOTS");
-    kova_obs_check_dump();
+    kova_obs_check_dump(argv[0]);
     kova_obs_check_abrupt_exit();
 #endif
     kova_obs_check_epoch();

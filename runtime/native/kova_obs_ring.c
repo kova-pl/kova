@@ -430,6 +430,29 @@ static void kova_obs_forward(uintptr_t address) {
 
 static void (*const kova_obs_sink)(uintptr_t) = kova_obs_forward;
 
+// A CLI may start with a Kova producer before any explicit worker bind.
+// Install only a callback cell at startup. The first record goes through
+// the same lazy bind as a direct C emission and replaces this cell.
+static void kova_obs_first_record(uintptr_t address) {
+    kova_obs_record_t slot;
+    memcpy(&slot, (const void *)address, sizeof(slot));
+    kova_obs_emit(slot.event_kind, slot.flags, slot.task_id, slot.loc_id, slot.arg0, slot.arg1);
+}
+
+#ifdef _MSC_VER
+static void kova_obs_start(void);
+#pragma section(".CRT$XCU", read)
+__declspec(allocate(".CRT$XCU")) void (__cdecl *const kova_obs_initializer)(void) = kova_obs_start;
+#else
+__attribute__((constructor))
+#endif
+static void kova_obs_start(void) {
+    static void (*const first)(uintptr_t) = kova_obs_first_record;
+    const char *path = getenv("KOVA_OBS_DUMP_ON_EXIT");
+    if (path && *path)
+        kova_obs_install_safepoint((uintptr_t)&first, 0);
+}
+
 static char *kova_obs_exit_path;
 
 static void kova_obs_exit_dump(void) {
