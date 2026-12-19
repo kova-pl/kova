@@ -15,9 +15,19 @@ import stage1.storage.vec.{DomainVec}
 import kova_hir_derive.{hir_wire_kind, hir_wire_shape, hdrv_extract_quoted_args}
 import stage1.storage.map.{DomainMap}
 import std.text.{to_upper, replace_all}
-import kova_syntax_expr.{parse_expr}
+import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
 import kova_hir_check_call
 // ── Expression Checking (Pass 3 Core) ─────────────────────────────────────────
+
+fn hir_block_terminates(hir: TypedHir, blk_id: u32) -> bool {
+    if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return false }
+    let blk = hir.blocks.index_get(hir_i64(blk_id))
+    if blk.tail_expr != HIR_NONE || blk.stmt_len == 0 { return false }
+    let last_sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + hir_i64(blk.stmt_len) - 1)
+    if hir_i64(last_sid) >= hir.stmts.len() { return false }
+    let kind = hir.stmts.index_get(hir_i64(last_sid)).kind
+    return kind == HIR_STMT_RETURN || kind == HIR_STMT_BREAK || kind == HIR_STMT_CONTINUE
+}
 
 // Both meta.fields(comptime T) and meta.fields[T]() carry a type operand.
 pub fn hir_meta_call(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir,
@@ -474,7 +484,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                             if let Some(raw) = hir.attributes.get(d.prefix + "=expr") {
                                 let tokens = lex_syntax_source(raw, "<field-default>", node.span.file_id)
                                 defer tokens.destroy()
-                                let mut parser = SyntaxParser.from_stream(tokens, 0, node.span.file_id)
+                                let mut parser = syntax_parser_from_stream(tokens, 0, node.span.file_id)
                                 defer parser.destroy_state()
                                 defer parser.arena.destroy()
                                 parser.expr_hook = Some(parse_expr)
@@ -1391,20 +1401,22 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let (then_blk, then_ty, mut st_then) = cur_st.invoke_check_block(arena, stream_opt, hir, ctx, node.data2, expected)
         st_then.pop_scope()
         let mut else_id: u32 = HIR_NONE
+        let then_diverges = then_ty == HIR_TID_VOID && hir_block_terminates(hir, then_blk)
+        let else_expected = if hir.pool.is_error_or_unknown(then_ty) || then_diverges { expected } else { then_ty }
         let mut res_ty = if node.data3 == AST_NONE { HIR_TID_VOID } else { then_ty }
         let mut final_st = st_then
         if node.data3 != AST_NONE {
             let enode = arena.node(node.data3)
             if enode.kind == AST_BLOCK {
-                let (eb, ety, st_e) = st_then.invoke_check_block(arena, stream_opt, hir, ctx, node.data3, then_ty)
+                let (eb, ety, st_e) = st_then.invoke_check_block(arena, stream_opt, hir, ctx, node.data3, else_expected)
                 else_id = hir.alloc_expr(HIR_EXPR_BLOCK, HIR_EFLAG_NONE, ety, enode.span, eb, 0, 0, 0)
                 final_st = st_e
             } else {
-                let (ee, st_e) = check_expr(arena, stream_opt, hir, ctx, st_then, node.data3, then_ty)
+                let (ee, st_e) = check_expr(arena, stream_opt, hir, ctx, st_then, node.data3, else_expected)
                 else_id = ee
                 final_st = st_e
             }
-            if hir.pool.is_error_or_unknown(res_ty) {
+            if hir.pool.is_error_or_unknown(res_ty) || then_diverges {
                 res_ty = hir.exprs.index_get(hir_i64(else_id)).type_id
             }
         }

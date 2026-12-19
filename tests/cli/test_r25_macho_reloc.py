@@ -143,7 +143,7 @@ fn check_serialize_macho_addend(label: String, kind: ObjRelocKind, addend: i64, 
 }
 
 fn test_page21_addend_bounds() -> Result[void, String] {
-    let page21_flags: u64 = (1 << 24) | (2 << 25) | (1 << 27) | (3 << 28)
+    let page21_flags: u64 = builtin.bitcast[u64]((1 << 24) | (2 << 25) | (1 << 27) | (3 << 28))
     check_pair_err_addend("page21_-8388609", ObjRelocKind.Arm64Page21, -8388609)?
     check_pair_ok_addend("page21_-8388608", ObjRelocKind.Arm64Page21, page21_flags, -8388608, 0x00800000)?
     check_pair_ok_addend("page21_8388607", ObjRelocKind.Arm64Page21, page21_flags, 8388607, 0x007fffff)?
@@ -157,7 +157,7 @@ fn test_page21_addend_bounds() -> Result[void, String] {
 }
 
 fn test_pageoff12_addend_bounds() -> Result[void, String] {
-    let pageoff12_flags: u64 = (0 << 24) | (2 << 25) | (1 << 27) | (4 << 28)
+    let pageoff12_flags: u64 = builtin.bitcast[u64]((0 << 24) | (2 << 25) | (1 << 27) | (4 << 28))
     check_pair_err_addend("pageoff12_-8388609", ObjRelocKind.Arm64PageOff12, -8388609)?
     check_pair_ok_addend("pageoff12_-8388608", ObjRelocKind.Arm64PageOff12, pageoff12_flags, -8388608, 0x00800000)?
     check_pair_ok_addend("pageoff12_8388607", ObjRelocKind.Arm64PageOff12, pageoff12_flags, 8388607, 0x007fffff)?
@@ -186,10 +186,10 @@ fn test_symbol_index_bounds() -> Result[void, String] {
     }
     let add_info = read_u32_le(ok_out, 4)?
     let pri_info = read_u32_le(ok_out, 12)?
-    if add_info != (4 | (2 << 25) | (10 << 28)) {
+    if add_info != builtin.bitcast[u64](4 | (2 << 25) | (10 << 28)) {
         return Err("sym_max_page21: ADDEND info mismatch")
     }
-    let exp_pri: u64 = 0x00ffffff | (1 << 24) | (2 << 25) | (1 << 27) | (3 << 28)
+    let exp_pri: u64 = builtin.bitcast[u64](0x00ffffff | (1 << 24) | (2 << 25) | (1 << 27) | (3 << 28))
     if pri_info != exp_pri {
         return Err("sym_max_page21: primary info mismatch")
     }

@@ -46,10 +46,12 @@ def _build_and_run(
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     assert COMPILER.is_file(), f"Set KOVA_BIN to compiler binary: {COMPILER}"
-    src = tmp_path / f"{name}_{backend.replace('-', '_')}.kova"
-    exe = tmp_path / f"{name}_{backend.replace('-', '_')}{EXE}"
+    case_dir = tmp_path / f"{name}_{backend.replace('-', '_')}"
+    case_dir.mkdir(parents=True, exist_ok=True)
+    src = case_dir / f"{name}.kova"
+    exe = case_dir / f"{name}{EXE}"
     src.write_text(source_text, encoding="utf-8")
-    env = _make_env(tmp_path, extra_env)
+    env = _make_env(case_dir, extra_env)
 
     build = subprocess.run(
         [str(COMPILER), "build", f"--backend={backend}", str(src), "-o", str(exe)],

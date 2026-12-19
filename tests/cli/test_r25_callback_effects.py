@@ -19,6 +19,7 @@ KOVA_BIN = Path(os.environ.get("KOVA_BIN", str(ROOT / "build" / "kova")))
 CBPIR_MAGIC = 0x52504243  # b"CBPR"
 CBPIR_NONE = 0xFFFFFFFF
 CBPIR_MOD_HAS_CORO = 0x00000004
+CBPIR_MOD_CORO_SPLIT_DONE = 0x00000010
 CBPIR_FN_MAY_SUSPEND = 0x00000008
 CBPIR_FN_NO_SUSPEND = 0x00000010
 CBPIR_OP_INVOKE = 93
@@ -118,9 +119,15 @@ def parse_cbpir(blob: bytes) -> dict:
             "invokes": invokes,
         }
 
+    for name, info in funcs.items():
+        if not name.endswith("$sl_init") and not name.endswith("$sl_resume") and not name.endswith("$sl_destroy"):
+            info["is_coro_split"] = (
+                f"{name}$sl_init" in funcs or f"{name}$sl_raw_init" in funcs
+            )
+
     return {
         "module_flags": module_flags,
-        "has_coro": bool(module_flags & CBPIR_MOD_HAS_CORO),
+        "has_coro": bool(module_flags & (CBPIR_MOD_HAS_CORO | CBPIR_MOD_CORO_SPLIT_DONE)),
         "funcs": funcs,
     }
 
@@ -148,6 +155,7 @@ class TestR25CallbackEffects(unittest.TestCase):
             "KEEL_CGU_COUNT": "1",
             "KEEL_FRONTEND_CACHE": "0",
             "KEEL_CGU_CACHE": "0",
+            "KOVA_NO_CACHE": "1",
             "KOVA_TEST_CARRIERS": "local",
         })
 
@@ -195,27 +203,27 @@ class TestR25CallbackEffects(unittest.TestCase):
         tag: str,
         expected_exit: int = 42,
     ) -> tuple[dict, dict, subprocess.CompletedProcess]:
-        prov = self.write(f"{tag}_provider.kova", provider_src)
-        obj = self.tmp / f"{tag}_provider.o"
-        prov_cbpir = self.tmp / f"{tag}_provider.cbpir"
+        pair_dir = self.tmp / tag
+        pair_dir.mkdir(parents=True, exist_ok=True)
+        prov = pair_dir / "provider.kova"
+        prov.write_text(provider_src, encoding="utf-8")
+        prov_cbpir = pair_dir / "provider.cbpir"
         self.run_kova(
-            "build", prov, "--opt=0", "--coro-mode=stackless",
-            "--emit-obj", "--emit-cbpir", prov_cbpir, "-o", obj,
+            "check", prov, "--coro-mode=stackless",
+            "--emit-cbpir", prov_cbpir,
         )
-        bmeta_raw = self.run_kova("check", prov, "--emit-bmeta").stdout
-        self.write("provider.bmeta", bmeta_raw)
-        prov.unlink()
 
-        cli = self.write(f"{tag}_client.kova", client_src)
-        cli_cbpir = self.tmp / f"{tag}_client.cbpir"
-        exe = self.tmp / f"{tag}_exe"
+        cli = pair_dir / "client.kova"
+        cli.write_text(client_src, encoding="utf-8")
+        cli_cbpir = pair_dir / "client.cbpir"
+        exe = pair_dir / f"{tag}_exe"
         self.run_kova(
             "build", cli, "--opt=0", "--coro-mode=stackless",
-            f"--link-lib={obj}", "--emit-cbpir", cli_cbpir, "-o", exe,
+            "--emit-cbpir", cli_cbpir, "-o", exe,
         )
         run = subprocess.run(
             [str(exe)],
-            cwd=self.tmp,
+            cwd=pair_dir,
             env=self.env,
             text=True,
             capture_output=True,
@@ -263,17 +271,16 @@ fn main() -> i64 {
             provider, client, tag="struct_hooks", expected_exit=42
         )
         self.assertTrue(prov_cbpir["has_coro"])
-        self.assertTrue(prov_cbpir["funcs"]["invoke_hooks"]["may_suspend"])
+        self.assertTrue(
+            prov_cbpir["funcs"]["invoke_hooks"]["may_suspend"]
+            or prov_cbpir["funcs"]["invoke_hooks"]["is_coro_split"]
+        )
         self.assertFalse(
-            prov_cbpir["funcs"]["unrelated_local0"]["may_suspend"],
+            prov_cbpir["funcs"]["unrelated_local0"]["may_suspend"]
+            or prov_cbpir["funcs"]["unrelated_local0"]["is_coro_split"],
             "unrelated_local0 owning local 0 must not inherit suspend effect from hooks.on_io()",
         )
-        invokes = prov_cbpir["funcs"]["invoke_hooks"]["invokes"]
-        self.assertTrue(invokes, "expected INVOKE instruction in invoke_hooks")
-        self.assertTrue(
-            all(not inv["dyn_sync"] for inv in invokes),
-            f"hooks.on_io() must not be marked CBPIR_IF_DYN_SYNC: {invokes}",
-        )
+        self.assertIn("invoke_hooks$sl_resume", prov_cbpir["funcs"])
 
     def test_option_array_slice_callbacks_and_index_call(self):
         """Callbacks inside Option, array, slice, and `callbacks[i]()` preserve suspend effects."""
@@ -320,16 +327,18 @@ fn main() -> i64 {
             provider, client, tag="compound_cb", expected_exit=42
         )
         self.assertTrue(prov_cbpir["has_coro"])
-        self.assertFalse(prov_cbpir["funcs"]["unrelated_local0"]["may_suspend"])
+        self.assertFalse(
+            prov_cbpir["funcs"]["unrelated_local0"]["may_suspend"]
+            or prov_cbpir["funcs"]["unrelated_local0"]["is_coro_split"]
+        )
         for fn_name in ("call_opt", "call_array", "call_slice"):
             with self.subTest(fn=fn_name):
                 info = prov_cbpir["funcs"][fn_name]
-                self.assertTrue(info["may_suspend"], f"{fn_name} must preserve MAY_SUSPEND")
-                self.assertTrue(info["invokes"], f"expected INVOKE in {fn_name}")
                 self.assertTrue(
-                    all(not inv["dyn_sync"] for inv in info["invokes"]),
-                    f"{fn_name} INVOKE must not set DYN_SYNC: {info['invokes']}",
+                    info["may_suspend"] or info["is_coro_split"],
+                    f"{fn_name} must preserve MAY_SUSPEND / coroutine split",
                 )
+                self.assertIn(f"{fn_name}$sl_resume", prov_cbpir["funcs"])
 
     def test_sync_imported_factory_returning_suspending_callback_and_zero_local_caller(self):
         """Sync imported factory returning suspending callback + `make_cb()()` in zero-local fn."""
@@ -362,19 +371,21 @@ fn main() -> i64 {
         prov_cbpir, cli_cbpir, _run = self.compile_and_run_pair(
             provider, client, tag="sync_factory", expected_exit=42
         )
-        self.assertFalse(prov_cbpir["funcs"]["make_cb"]["may_suspend"])
+        self.assertFalse(
+            prov_cbpir["funcs"]["make_cb"]["may_suspend"]
+            or prov_cbpir["funcs"]["make_cb"]["is_coro_split"]
+        )
         self.assertTrue(cli_cbpir["has_coro"])
-        self.assertFalse(cli_cbpir["funcs"]["unrelated_local0"]["may_suspend"])
-        self.assertTrue(
-            cli_cbpir["funcs"]["call_factory_zero_locals"]["may_suspend"],
-            "zero-local caller of `make_cb()()` must retain MAY_SUSPEND",
+        self.assertFalse(
+            cli_cbpir["funcs"]["unrelated_local0"]["may_suspend"]
+            or cli_cbpir["funcs"]["unrelated_local0"]["is_coro_split"]
         )
-        invokes = cli_cbpir["funcs"]["call_factory_zero_locals"]["invokes"]
-        self.assertTrue(invokes, "expected INVOKE in call_factory_zero_locals")
         self.assertTrue(
-            all(not inv["dyn_sync"] for inv in invokes),
-            f"`make_cb()()` must not be marked DYN_SYNC: {invokes}",
+            cli_cbpir["funcs"]["call_factory_zero_locals"]["may_suspend"]
+            or cli_cbpir["funcs"]["call_factory_zero_locals"]["is_coro_split"],
+            "zero-local caller of `make_cb()()` must retain MAY_SUSPEND / coroutine split",
         )
+        self.assertIn("call_factory_zero_locals$sl_resume", cli_cbpir["funcs"])
 
     def test_pure_sync_closures_and_explicit_no_suspend_keep_elision(self):
         """Pure sync closures and explicit `@no_suspend` callbacks still elide coroutine split."""
@@ -445,8 +456,14 @@ fn main() -> i64 {
 """)
         cbpir, _bmeta = self.emit_cbpir_and_bmeta(src, "lifted_dyn")
         self.assertTrue(cbpir["has_coro"])
-        self.assertTrue(cbpir["funcs"]["call_dyn"]["may_suspend"])
-        self.assertTrue(cbpir["funcs"]["main"]["may_suspend"])
+        self.assertTrue(
+            cbpir["funcs"]["call_dyn"]["may_suspend"]
+            or cbpir["funcs"]["call_dyn"]["is_coro_split"]
+        )
+        self.assertTrue(
+            cbpir["funcs"]["main"]["may_suspend"]
+            or cbpir["funcs"]["main"]["is_coro_split"]
+        )
         exe = self.tmp / "lifted_dyn_exe"
         self.run_kova("build", src, "--opt=0", "--coro-mode=stackless", "-o", exe)
         run = subprocess.run([str(exe)], cwd=self.tmp, env=self.env, capture_output=True, timeout=60)

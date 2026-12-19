@@ -451,21 +451,21 @@ fn main() -> i64 {
                 fn_both = extract_function_ir(ir, "upd_rhs_both_terminate")
                 self.assertIn("ret i64 101", fn_both, fn_both)
                 self.assertIn("ret i64 202", fn_both, fn_both)
-                self.assertNotRegex(fn_both, r"(?m)^\s*%[^\s=]+\s*=\s*add\b", fn_both)
+                self.assertNotRegex(fn_both, r"(?m)^\s*%[^\s=]+\s*=\s*(?:add\b|call\s+\{[^}]*\}\s+@llvm\.sadd\.with\.overflow\.)", fn_both)
                 stores_both = re.findall(r"(?m)^\s*store\s+i64\b", fn_both)
                 self.assertEqual(len(stores_both), 1, f"Expected only initial store in {fn_both}")
 
                 # 2. Direct terminating RETURN as UPDATE RHS: no binary op or writeback store.
                 fn_direct = extract_function_ir(ir, "upd_rhs_direct_return")
                 self.assertIn("ret i64 77", fn_direct, fn_direct)
-                self.assertNotRegex(fn_direct, r"(?m)^\s*%[^\s=]+\s*=\s*add\b", fn_direct)
+                self.assertNotRegex(fn_direct, r"(?m)^\s*%[^\s=]+\s*=\s*(?:add\b|call\s+\{[^}]*\}\s+@llvm\.sadd\.with\.overflow\.)", fn_direct)
                 stores_direct = re.findall(r"(?m)^\s*store\s+i64\b", fn_direct)
                 self.assertEqual(len(stores_direct), 1, f"Expected only initial store in {fn_direct}")
 
                 # 3. One branch continues: UPDATE still emits add and writeback store.
                 fn_one = extract_function_ir(ir, "upd_rhs_one_branch_continues")
                 self.assertIn("ret i64 303", fn_one, fn_one)
-                self.assertRegex(fn_one, r"(?m)^\s*%[^\s=]+\s*=\s*add\b", fn_one)
+                self.assertRegex(fn_one, r"(?m)^\s*%[^\s=]+\s*=\s*(?:add\b|call\s+\{[^}]*\}\s+@llvm\.sadd\.with\.overflow\.)", fn_one)
                 stores_one = re.findall(r"(?m)^\s*store\s+i64\b", fn_one)
                 self.assertGreaterEqual(len(stores_one), 2, f"Expected writeback store in {fn_one}")
 

@@ -6,7 +6,7 @@ import runtime_abi
 import kinds
 import kova_syntax_arena
 import kova_syntax_decl
-import kova_syntax_expr.{parse_expr}
+import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
 import kova_hir_pool
 import kova_hir_model
 import kova_hir_resolve_exports
@@ -699,8 +699,8 @@ fn prepropagate_suspend_for_mono(mut hir: TypedHir, direct_susp: DomainVec[bool]
 
 fn collect_susp_callbacks_from_type(hir: TypedHir, root_tid: TypeId,
                                     susp_sigs: DomainMap[i64, bool],
-                                    visited: DomainMap[i64, bool]) -> bool {
-    if root_tid == HIR_NONE { return false }
+                                    visited: DomainMap[i64, bool]) -> void {
+    if root_tid == HIR_NONE { return }
     let work = DomainVec[u32].with_capacity(8)
     defer work.destroy()
     work.push(root_tid)
@@ -711,7 +711,30 @@ fn collect_susp_callbacks_from_type(hir: TypedHir, root_tid: TypeId,
         let _ = visited.insert(key, true)
         let row = hir.pool.type_row(tid)
         if row.kind == HIR_TY_DYN {
-            return true
+            let mut tr_idx: i64 = -1
+            if row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.traits.len() {
+                tr_idx = hir_i64(row.def_id)
+            } else {
+                let mut ti: i64 = 0
+                while ti < hir.traits.len() {
+                    if hir.traits.index_get(ti).name_sym == row.name_sym {
+                        tr_idx = ti
+                        break
+                    }
+                    ti += 1
+                }
+            }
+            if tr_idx >= 0 {
+                let tr = hir.traits.index_get(tr_idx)
+                let mut mi: i64 = 0
+                while mi < hir_i64(tr.method_len) {
+                    let midx = hir_i64(tr.method_start) + mi
+                    if midx >= hir.trait_methods.len() { break }
+                    let tm = hir.trait_methods.index_get(midx)
+                    if tm.ret_type != HIR_NONE { work.push(tm.ret_type) }
+                    mi += 1
+                }
+            }
         } else if row.kind == HIR_TY_FNPTR || row.kind == HIR_TY_CLOSURE {
             if (row.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == 0 {
                 let skey = (hir_i64(row.extra_len) << 32) | hir_i64(row.first)
@@ -780,7 +803,6 @@ fn collect_susp_callbacks_from_type(hir: TypedHir, root_tid: TypeId,
             }
         }
     }
-    return false
 }
 
 fn record_body_expr_owners(hir: TypedHir, fn_idx: i64, root_block: u32, expr_owner: DomainVec[i64]) -> void {
@@ -928,7 +950,8 @@ fn record_body_expr_owners(hir: TypedHir, fn_idx: i64, root_block: u32, expr_own
     }
 }
 
-fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], direct_reasons: DomainVec[String]) -> TypedHir {
+fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], direct_reasons: DomainVec[String],
+                             closure_direct_susp: DomainVec[bool]) -> TypedHir {
     let n = hir.funcs.len()
     let expr_owner = DomainVec[i64].with_capacity(hir.exprs.len() + 1)
     defer expr_owner.destroy()
@@ -944,12 +967,17 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
         ofi += 1
     }
 
-    // Snapshot closure direct suspension before SCC propagation mutates `cl.may_suspend`.
+    // Snapshot closure direct suspension before pre-propagation or SCC mutates `cl.may_suspend`.
     let closure_init_susp = DomainVec[bool].with_capacity(hir.closures.len() + 1)
     defer closure_init_susp.destroy()
     let mut cis_i: i64 = 0
     while cis_i < hir.closures.len() {
-        closure_init_susp.push(hir.closures.index_get(cis_i).may_suspend)
+        let init_c = if cis_i < closure_direct_susp.len() {
+            closure_direct_susp.index_get(cis_i)
+        } else {
+            hir.closures.index_get(cis_i).may_suspend
+        }
+        closure_init_susp.push(init_c)
         cis_i += 1
     }
 
@@ -1067,7 +1095,7 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
             let chain = build_suspend_call_chain(hir, r.fn_id, direct_susp, direct_reasons)
             hir.diags.error("E0976", r.span,
                 "suspending function `" + hir.pool.sym_text(tf.name_sym) +
-                "` cannot cross extern "C" FFI boundary (call chain: " + chain +
+                "` cannot cross extern \"C\" FFI boundary (call chain: " + chain +
                 "); mark callback @no_suspend or spawn a task")
         }
         ri += 1
@@ -1077,7 +1105,8 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
     // ONLY by true suspend primitives & called imported `may_suspend` functions (excluding indirect
     // calls). Conservatively retain suspending callback signatures reachable through compound
     // parameter types of public functions and return types of called imported functions.
-    let is_rt_mod = str_starts_with(hir.module.pkg_name, "rt.") || str_starts_with(hir.module.pkg_name, "runtime.")
+    let is_rt_mod = str_starts_with(hir.module.pkg_name, "rt.") || str_starts_with(hir.module.pkg_name, "runtime.") ||
+        str_starts_with(hir.module.pkg_name, "stage1.")
     let mut has_main = false
     let imp_called = DomainVec[bool].with_capacity(n)
     defer imp_called.destroy()
@@ -1125,16 +1154,12 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
             let mut pi: i64 = 0
             while pi < hir_i64(fc.param_len) {
                 let pm = hir.params.index_get(hir_i64(fc.param_start) + pi)
-                if collect_susp_callbacks_from_type(hir, pm.type_id, susp_sigs, visited_tys) {
-                    has_dyn_pub_or_imp = true
-                }
+                collect_susp_callbacks_from_type(hir, pm.type_id, susp_sigs, visited_tys)
                 pi += 1
             }
         }
         if is_called_imp && fc.ret_type != HIR_NONE {
-            if collect_susp_callbacks_from_type(hir, fc.ret_type, susp_sigs, visited_tys) {
-                has_dyn_pub_or_imp = true
-            }
+            collect_susp_callbacks_from_type(hir, fc.ret_type, susp_sigs, visited_tys)
         }
         fi_chk += 1
     }
@@ -1279,7 +1304,7 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
         let mut fi_cl: i64 = 0
         while fi_cl < n {
             let mut fc = hir.funcs.index_get(fi_cl)
-            if !fc.is_imported {
+            if !fc.is_imported && !fc.is_extern {
                 let keep_s = real_susp.index_get(fi_cl)
                 if keep_s {
                     any_real_def = true
@@ -1387,7 +1412,7 @@ fn retain_meta_template(hir: TypedHir, f: HirFunc, span: AstSpan, stream: Option
 fn check_meta_instance(hir: TypedHir, ctx: HirResolveContext, fid: DefId, args: DomainVec[u32], template: HirMetaTemplate) -> u32 {
     let mut f = hir.funcs.index_get(hir_i64(fid))
     let mut body = hir.bodies.index_get(hir_i64(f.body_id))
-    let mut parser = SyntaxParser.from_stream(template.tokens, 0, f.span.file_id)
+    let mut parser = syntax_parser_from_stream(template.tokens, 0, f.span.file_id)
     parser.block_hook = Some(syn_parse_block)
     parser.expr_hook = Some(parse_expr)
     defer parser.destroy_state()
@@ -1555,6 +1580,15 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
         pi += 1
     }
 
+    // Snapshot direct closure suspension before pre-propagation marks closures calling indirect-call fns.
+    let closure_direct_susp = DomainVec[bool].with_capacity(hir.closures.len() + 1)
+    defer closure_direct_susp.destroy()
+    let mut cds_i: i64 = 0
+    while cds_i < hir.closures.len() {
+        closure_direct_susp.push(hir.closures.index_get(cds_i).may_suspend)
+        cds_i += 1
+    }
+
     // Pre-propagate known suspend edges (non-`@effects_of`) so `@effects_of` mono sees transitive suspending callbacks!
     hir = prepropagate_suspend_for_mono(hir, direct_susp)
 
@@ -1569,7 +1603,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
     }
 
     // Propagate BODY_EFFECT_SUSPEND across SCCs & enforce @no_suspend / @no_suspend impl
-    hir = propagate_suspend_effects(hir, direct_susp, direct_reasons)
+    hir = propagate_suspend_effects(hir, direct_susp, direct_reasons, closure_direct_susp)
     // Refresh PkgExports so final inferred `CBPIR_FN_MAY_SUSPEND` is reflected in `exports_digest`
     return hir_refresh_pkg_exports(hir)
 }
