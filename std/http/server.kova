@@ -267,9 +267,10 @@ fn http_dispatch[H: HttpPeerHandler + Send + Sync](manager: TaskMgr, move reques
 }
 
 fn http_serve_exchange[H: HttpPeerHandler + Send + Sync](mut conn: HttpKeepAliveConn, manager: TaskMgr, handler: H) -> bool {
+    let limit = conn.socket.limits.body_bytes
+    if limit < 0 { return false }
     let readable = conn.wait_readable() catch { return false }
     if !readable { return false }
-    let limit = conn.socket.limits.body_bytes
     let budget = if limit > (9223372036854775807 - 262144) / 4 { 9223372036854775807 } else { limit * 4 + 262144 }
     let Some(arena) = ArenaMgr.try_create(ByteSize.b(builtin.lossy_to[u64](budget))) else { return false }
     defer arena.destroy()
@@ -357,6 +358,29 @@ fn http_serve_listener[H: HttpPeerHandler + Send + Sync](mut server: HttpServer,
     return http_serve_listener_fd(server.listener.fd, server.limits, tls, shutdown, manager, timeouts, handler)
 }
 
+fn http_collect_tracestate(headers: String) -> Option[String] {
+    let mut total = 0
+    let mut pos = 0
+    while let Some(member) = find_http_header(headers, "tracestate", pos) {
+        if total > 0 { total += 1 }
+        total += byte_len(member.value)
+        pos = member.next
+    }
+    if total == 0 { return Some("") }
+    let mut wire = Bytes.try_with_capacity(total) catch { return None }
+    defer wire.drop()
+    pos = 0
+    while let Some(member) = find_http_header(headers, "tracestate", pos) {
+        if !wire.is_empty() {
+            wire.push_byte(44) catch { return None }
+        }
+        wire.append_str(member.value) catch { return None }
+        pos = member.next
+    }
+    let assembled = wire.to_str() catch { return None }
+    return Some(assembled)
+}
+
 fn http_request_trace(headers: String) -> Option[HttpTraceContext] {
     let mut trace = ""
     let mut flags = "00"
@@ -366,13 +390,9 @@ fn http_request_trace(headers: String) -> Option[HttpTraceContext] {
             if parse_traceparent(field.value).is_ok() {
                 trace = http_slice(field.value, 3, 35)
                 flags = http_slice(field.value, 53, 55)
-                let mut wire = ""
-                let mut pos = 0
-                while let Some(member) = find_http_header(headers, "tracestate", pos) {
-                    wire = if wire == "" { member.value } else { wire + "," + member.value }
-                    pos = member.next
+                if let Some(wire) = http_collect_tracestate(headers) {
+                    state = (match parse_tracestate(wire) { Ok(value) => Some(value), Err(_) => None })
                 }
-                state = (match parse_tracestate(wire) { Ok(value) => Some(value), Err(_) => None })
             }
         }
     }
