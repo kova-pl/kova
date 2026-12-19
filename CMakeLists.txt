@@ -1063,6 +1063,7 @@ add_library(keel_rt_compact STATIC $<TARGET_OBJECTS:keel_rt_compact_objects>)
 add_library(keel_rt_core STATIC $<TARGET_OBJECTS:keel_rt_core_objects>)
 add_library(keel_rt_sys STATIC $<TARGET_OBJECTS:keel_rt_sys_objects>)
 add_library(keel_rt STATIC
+    runtime/native/kova_obs_ring.c
     $<TARGET_OBJECTS:keel_rt_core_objects>
     $<TARGET_OBJECTS:keel_rt_sys_objects>
 )
@@ -1180,7 +1181,11 @@ if(NOT MSVC)
         target_compile_options(${runtime_objects} PRIVATE -fexceptions)
     endforeach()
 endif()
-add_library(keel_rt_obs_stub STATIC runtime/native/rt_obs_stub.c)
+add_library(keel_rt_obs_stub STATIC runtime/native/rt_obs_stub.c runtime/native/kova_obs_ring.c)
+if(WIN32)
+    target_link_libraries(keel_rt PUBLIC advapi32)
+    target_link_libraries(keel_rt_obs_stub PUBLIC advapi32)
+endif()
 if(WIN32)
     target_sources(keel_rt_obs_stub PRIVATE runtime/native/rt_obs_uds_windows.c)
     # The portable seed still imports the COFF UDS fallback. Keep its input
@@ -3197,6 +3202,11 @@ add_test(NAME kova_effect_report_cli
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_effect_report_cli.py"
             "${_keel_public_exe}")
 set_tests_properties(kova_effect_report_cli PROPERTIES TIMEOUT 180)
+
+add_executable(kova_obs_ring_tests tests/rt_c99/test_kova_obs_ring.c)
+target_link_libraries(kova_obs_ring_tests PRIVATE keel_rt_obs_stub)
+keel_enable_warnings(kova_obs_ring_tests)
+add_test(NAME kova_obs_ring_tests COMMAND kova_obs_ring_tests)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(kova_flight_recorder_tests runtime/obs/tests/flight_recorder_test.c ${_keel_flight_objects})
