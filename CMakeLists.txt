@@ -1065,8 +1065,6 @@ add_library(keel_rt_sys STATIC $<TARGET_OBJECTS:keel_rt_sys_objects>)
 # Only the optional recorder member references the safepoint adapter.
 # The off-mode linker leaves both members (including TLS) in the archive.
 set(kova_obs_sources runtime/native/kova_obs_ring.c runtime/native/kova_obs_safepoint.c)
-set_property(SOURCE runtime/native/kova_obs_ring.c APPEND PROPERTY COMPILE_DEFINITIONS
-    kova_obs_install=kova_obs_install_safepoint)
 add_library(keel_rt STATIC
     ${kova_obs_sources}
     $<TARGET_OBJECTS:keel_rt_core_objects>

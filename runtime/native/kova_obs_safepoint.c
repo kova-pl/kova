@@ -20,7 +20,6 @@ _Thread_local kova_exec_flags_t kova_exec_worker_flags;
 static _Thread_local const kova_obs_ring_header_t *kova_obs_bound;
 static _Thread_local kova_obs_probe_lease_t kova_obs_lease;
 static _Thread_local uint64_t kova_obs_window_start, kova_obs_window_count;
-static _Thread_local void (*kova_obs_forward_slot)(uintptr_t);
 
 KOVA_OBS_ENTRY uint64_t kova_obs_mono_ns(void) {
     return keel_monotonic_now_ns();
@@ -31,20 +30,12 @@ static void kova_obs_disarm(void) {
     atomic_fetch_and_explicit(&kova_exec_worker_flags.pending, ~KOVA_EXEC_OBS_CONTROL, memory_order_acq_rel);
 }
 
-static void kova_obs_poll_slot(uintptr_t slot) {
-    kova_exec_safepoint_poll();
-    kova_obs_forward_slot(slot);
-}
-
-static void (*const kova_obs_poll_sink)(uintptr_t) = kova_obs_poll_slot;
-
 // Ring binding and shutdown both replace the producer's callback cell.
 // A lease must never follow a worker across a rebind.
 void kova_obs_install_safepoint(uintptr_t cell, uint32_t elevated) {
     kova_obs_disarm();
     kova_obs_bound = NULL;
-    kova_obs_forward_slot = cell ? *(void (*const *)(uintptr_t))cell : NULL;
-    kova_obs_install(cell ? (uintptr_t)&kova_obs_poll_sink : 0, elevated);
+    kova_obs_install(cell, elevated);
 }
 
 KOVA_OBS_ENTRY bool kova_exec_bind_worker(uint32_t worker_id) {

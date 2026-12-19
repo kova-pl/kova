@@ -8,6 +8,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <kova/runtime/kova_obs.h>
+#include <kova/runtime/kova_obs_safepoint.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -402,10 +403,11 @@ static kova_obs_mapping_t *kova_obs_register(uint32_t id) {
 
 // Keep the producer dependency in this optional archive member. The
 // producer itself never references the ring or pulls its TLS into off builds.
-extern void kova_obs_install(uintptr_t, uint32_t);
+extern void kova_obs_install_safepoint(uintptr_t, uint32_t);
 extern void keel_mem_warn_arena_bloat(uintptr_t, int64_t, int64_t);
 
 static void kova_obs_forward(uintptr_t address) {
+    kova_exec_safepoint_poll();
     kova_obs_record_t slot;
     memcpy(&slot, (const void *)address, sizeof(slot));
     // The always-linked arena runtime cannot depend on the optional recorder.
@@ -424,7 +426,7 @@ const kova_obs_ring_header_t *kova_obs_ring_acquire_worker(uint32_t id) {
     kova_obs_local.mapping = kova_obs_register(id);
     kova_obs_local.epoch = kova_obs_epoch;
     atomic_flag_clear(&kova_obs_registering);
-    kova_obs_install(kova_obs_local.mapping ? (uintptr_t)&kova_obs_sink : 0, 0);
+    kova_obs_install_safepoint(kova_obs_local.mapping ? (uintptr_t)&kova_obs_sink : 0, 0);
     return kova_obs_local.mapping ? kova_obs_local.mapping->hdr : NULL;
 }
 
@@ -521,7 +523,7 @@ static void kova_obs_close(bool reset) {
         kova_obs_mapping_t *m = &kova_obs_workers[i];
         kova_obs_unmap(m, reset || !(m->hdr->flags & KOVA_OBS_FLAG_FROZEN));
     }
-    kova_obs_install(0, 0);
+    kova_obs_install_safepoint(0, 0);
     kova_obs_local.mapping = NULL;
     kova_obs_image_base = kova_obs_exec_start = kova_obs_exec_end = 0;
     kova_obs_capacity = 0;
