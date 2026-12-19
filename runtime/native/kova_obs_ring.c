@@ -46,6 +46,7 @@ static kova_obs_ring_header_t kova_obs_template;
 static _Thread_local kova_obs_mapping_t *kova_obs_local;
 static _Thread_local uint32_t kova_obs_local_epoch;
 
+extern _Atomic(uint32_t (*)(uintptr_t)) kova_obs_resolve_pc;
 static uintptr_t kova_obs_image_base, kova_obs_exec_start, kova_obs_exec_end;
 
 static void kova_obs_text(uintptr_t base, uintptr_t start, uintptr_t size) {
@@ -324,6 +325,7 @@ bool kova_obs_ring_init(uint64_t incarnation, const uint8_t run_id[16]) {
     h->machine = KOVA_OBS_MACHINE_X86_64;
 #endif
     kova_obs_image();
+    atomic_store(&kova_obs_resolve_pc, kova_obs_pc_to_loc_rva);
     if (run_id)
         memcpy(h->run_id, run_id, sizeof(h->run_id));
     else {
@@ -496,6 +498,7 @@ static void kova_obs_close(bool reset) {
     }
     kova_obs_install(0, 0);
     kova_obs_local = NULL;
+    atomic_store(&kova_obs_resolve_pc, NULL);
     kova_obs_image_base = kova_obs_exec_start = kova_obs_exec_end = 0;
     kova_obs_capacity = 0;
     ++kova_obs_epoch;

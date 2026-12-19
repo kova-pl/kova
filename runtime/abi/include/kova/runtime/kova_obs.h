@@ -153,6 +153,7 @@ void kova_obs_ring_shutdown(void);
 const kova_obs_ring_header_t *kova_obs_ring_acquire_worker(uint32_t worker_id);
 size_t kova_obs_ring_mapped_bytes(void);
 const char *kova_obs_ring_worker_path(uint32_t worker_id);
+uint32_t kova_obs_caller_rva(void);
 uint32_t kova_obs_pc_to_loc_rva(uintptr_t pc);
 void kova_obs_emit(uint16_t event_kind, uint16_t flags, uint32_t task_id, uint32_t loc_id,
                    uint64_t arg0, uint64_t arg1);

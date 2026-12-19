@@ -23,6 +23,7 @@ static void kova_obs_check_image(const kova_obs_ring_header_t *h) {
     uintptr_t pc = (uintptr_t)&kova_obs_check_image;
     assert(!kova_obs_pc_to_loc_rva(0) && !kova_obs_pc_to_loc_rva((uintptr_t)h));
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    assert(kova_obs_caller_rva() & KOVA_OBS_LOC_RVA_TAG);
     assert(kova_obs_pc_to_loc_rva(pc) & KOVA_OBS_LOC_RVA_TAG);
 #endif
 #ifdef __APPLE__
