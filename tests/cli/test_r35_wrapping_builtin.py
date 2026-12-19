@@ -22,11 +22,14 @@ CBPIR_SEC_TYPETAB = 3
 CBPIR_SEC_FUNCDECLTAB = 7
 CBPIR_SEC_PODTAB = 8
 CBPIR_SEC_INSTTAB = 10
+CBPIR_SEC_SPAN_SCOPE = 13
 
+CBPIR_OP_CONST = 3
 CBPIR_OP_ADD = 7
 CBPIR_OP_SUB = 8
 CBPIR_OP_MUL = 9
 CBPIR_OP_CAST = 24
+CBPIR_OP_NEG = 40
 CBPIR_OP_INTOP = 45
 
 CBPIR_INTOP_WRAPPING_ADD = 4
@@ -118,6 +121,12 @@ def _parse_cbpir(blob: bytes) -> dict:
             }
         )
 
+    span_stride, span_off, span_cnt = sections[CBPIR_SEC_SPAN_SCOPE]
+    spans: list[dict[str, int]] = []
+    for i in range(span_cnt):
+        line, col, file_id = struct.unpack_from("<IHH", blob, span_off + i * span_stride)
+        spans.append({"line": line, "col": col, "file_id": file_id})
+
     pod_stride, pod_off, pod_cnt = sections[CBPIR_SEC_PODTAB]
     pods: list[dict[str, int]] = []
     for i in range(pod_cnt):
@@ -127,6 +136,8 @@ def _parse_cbpir(blob: bytes) -> dict:
                 "fn_id": vals[0],
                 "insts_start": vals[3],
                 "insts_len": vals[4],
+                "spans_start": vals[5],
+                "spans_len": vals[6],
             }
         )
 
@@ -139,21 +150,28 @@ def _parse_cbpir(blob: bytes) -> dict:
         pod_index = vals[9]
         name = symbols[name_sym] if name_sym < len(symbols) else ""
         fn_insts: list[dict[str, int]] = []
+        spans_start = 0
+        spans_len = 0
         if pod_index != CBPIR_NONE and pod_index < len(pods):
             pod = pods[pod_index]
             start = pod["insts_start"]
             fn_insts = insts[start : start + pod["insts_len"]]
+            spans_start = pod["spans_start"]
+            spans_len = pod["spans_len"]
         funcs[name] = {
             "name": name,
             "ret_type": ret_type,
             "pod_index": pod_index,
             "insts": fn_insts,
+            "spans_start": spans_start,
+            "spans_len": spans_len,
         }
 
     return {
         "version": version,
         "total_size": total_size,
         "type_kinds": type_kinds,
+        "spans": spans,
         "funcs": funcs,
     }
 
@@ -210,6 +228,8 @@ fn main() -> void {
     builtin.assert(sub_i8(i8_min, 1) == i8_min.wrapping_sub(1))
     builtin.assert(builtin.wrapping_mul(i8_max, 2) == -2)
     builtin.assert(mul_i8(i8_max, 2) == i8_max.wrapping_mul(2))
+    builtin.assert(builtin.wrapping_add(i8_min, -1) == i8_max)
+    builtin.assert(builtin.wrapping_add(i8_min, -1) == i8_min.wrapping_add(-1))
 
     let u8_zero: u8 = 0
     let u8_max: u8 = 255
@@ -245,6 +265,8 @@ fn main() -> void {
     builtin.assert(sub_u32(u32_zero, 1) == u32_zero.wrapping_sub(1))
     builtin.assert(builtin.wrapping_mul(i32_max, 2) == -2)
     builtin.assert(mul_i32(i32_max, 2) == i32_max.wrapping_mul(2))
+    builtin.assert(builtin.wrapping_add(i32_min, -1) == i32_max)
+    builtin.assert(builtin.wrapping_add(i32_min, -1) == i32_min.wrapping_add(-1))
     builtin.assert(builtin.wrapping_mul(u32_max, 2) == 4294967294)
     builtin.assert(mul_u32(u32_max, 2) == u32_max.wrapping_mul(2))
 
@@ -281,6 +303,10 @@ fn main() -> void {
     builtin.assert(mul_i128(i128_max, 2) == i128_max.wrapping_mul(2))
     builtin.assert(builtin.wrapping_mul(u128_max, 2) == u128_max - 1)
     builtin.assert(mul_u128(u128_max, 2) == u128_max.wrapping_mul(2))
+    let u128_low64_max: u128 = (u128_one << 64) - 1
+    builtin.assert(builtin.wrapping_add(u128_zero, 0xFFFFFFFFFFFFFFFF) == u128_low64_max)
+    builtin.assert(builtin.wrapping_add(u128_zero, 0xFFFFFFFFFFFFFFFF) == u128_zero.wrapping_add(0xFFFFFFFFFFFFFFFF))
+    builtin.assert(builtin.wrapping_add(u128_zero, 0x9e3779b97f4a7c15) == u128_zero.wrapping_add(0x9e3779b97f4a7c15))
 }
 """
 
@@ -324,11 +350,13 @@ pub fn w_mul_i8_dyn(x: i8, y: i8) -> i8 { return builtin.wrapping_mul(x, y) }
 pub fn w_add_i16_const(x: i16) -> i16 { return builtin.wrapping_add(x, 1) }
 pub fn w_sub_u16_const(x: u16) -> u16 { return builtin.wrapping_sub(x, 1) }
 pub fn w_mul_i32_const(x: i32) -> i32 { return builtin.wrapping_mul(x, 2) }
+pub fn w_add_i32_neg_const(x: i32) -> i32 { return builtin.wrapping_add(x, -1) }
 pub fn w_add_u32_dyn(x: u32, y: u32) -> u32 { return builtin.wrapping_add(x, y) }
 pub fn w_add_i64_const(x: i64) -> i64 { return builtin.wrapping_add(x, 1) }
 pub fn w_sub_u64_const(x: u64) -> u64 { return builtin.wrapping_sub(x, 1) }
 pub fn w_mul_i128_const(x: i128) -> i128 { return builtin.wrapping_mul(x, 2) }
 pub fn w_sub_u128_const(x: u128) -> u128 { return builtin.wrapping_sub(x, 1) }
+pub fn w_add_u128_hi64_const(x: u128) -> u128 { return builtin.wrapping_add(x, 0xFFFFFFFFFFFFFFFF) }
 
 pub fn regular_add_i8(x: i8, y: i8) -> i8 { return x + y }
 pub fn regular_sub_u8(x: u8, y: u8) -> u8 { return x - y }
@@ -382,7 +410,7 @@ package trap_add
 fn add_checked(a: i8, b: i8) -> i8 { return a + b }
 fn main() -> void {
     let r = add_checked(127, 1)
-    builtin.assert(r == 0)
+    builtin.assert(r == -128)
 }
 """,
             ),
@@ -393,7 +421,18 @@ package trap_sub
 fn sub_checked(a: u8, b: u8) -> u8 { return a - b }
 fn main() -> void {
     let r = sub_checked(0, 1)
-    builtin.assert(r == 0)
+    builtin.assert(r == 255)
+}
+""",
+            ),
+            (
+                "checked_sub_signed_trap",
+                """\
+package trap_sub_signed
+fn sub_checked(a: i8, b: i8) -> i8 { return a - b }
+fn main() -> void {
+    let r = sub_checked(-128, 1)
+    builtin.assert(r == 127)
 }
 """,
             ),
@@ -404,7 +443,18 @@ package trap_mul
 fn mul_checked(a: u8, b: u8) -> u8 { return a * b }
 fn main() -> void {
     let r = mul_checked(200, 2)
-    builtin.assert(r == 0)
+    builtin.assert(r == 144)
+}
+""",
+            ),
+            (
+                "checked_mul_signed_trap",
+                """\
+package trap_mul_signed
+fn mul_checked(a: i8, b: i8) -> i8 { return a * b }
+fn main() -> void {
+    let r = mul_checked(100, 2)
+    builtin.assert(r == -56)
 }
 """,
             ),
@@ -416,6 +466,11 @@ fn main() -> void {
                     res.returncode,
                     0,
                     f"expected {case_name} to trap with non-zero exit code",
+                )
+                self.assertIn(
+                    "arithmetic overflow",
+                    res.stderr,
+                    f"expected {case_name} stderr to report arithmetic overflow, got:\n{res.stderr}",
                 )
 
     def test_cbpir_emits_wrapping_intop_and_compatible_widths(self) -> None:
@@ -436,23 +491,26 @@ fn main() -> void {
             parsed = _parse_cbpir(cbpir_path.read_bytes())
 
         type_kinds = parsed["type_kinds"]
+        spans = parsed["spans"]
         funcs = parsed["funcs"]
 
         wrapping_specs = [
-            ("w_add_i8_const", CBPIR_INTOP_WRAPPING_ADD, CBPIR_TY_I8, False),
-            ("w_sub_u8_const", CBPIR_INTOP_WRAPPING_SUB, CBPIR_TY_U8, True),
-            ("w_mul_i8_dyn", CBPIR_INTOP_WRAPPING_MUL, CBPIR_TY_I8, False),
-            ("w_add_i16_const", CBPIR_INTOP_WRAPPING_ADD, CBPIR_TY_I16, False),
-            ("w_sub_u16_const", CBPIR_INTOP_WRAPPING_SUB, CBPIR_TY_U16, True),
-            ("w_mul_i32_const", CBPIR_INTOP_WRAPPING_MUL, CBPIR_TY_I32, False),
-            ("w_add_u32_dyn", CBPIR_INTOP_WRAPPING_ADD, CBPIR_TY_U32, True),
-            ("w_add_i64_const", CBPIR_INTOP_WRAPPING_ADD, CBPIR_TY_I64, False),
-            ("w_sub_u64_const", CBPIR_INTOP_WRAPPING_SUB, CBPIR_TY_U64, True),
-            ("w_mul_i128_const", CBPIR_INTOP_WRAPPING_MUL, CBPIR_TY_I128, False),
-            ("w_sub_u128_const", CBPIR_INTOP_WRAPPING_SUB, CBPIR_TY_U128, True),
+            ("w_add_i8_const", CBPIR_INTOP_WRAPPING_ADD, CBPIR_TY_I8, False, True),
+            ("w_sub_u8_const", CBPIR_INTOP_WRAPPING_SUB, CBPIR_TY_U8, True, True),
+            ("w_mul_i8_dyn", CBPIR_INTOP_WRAPPING_MUL, CBPIR_TY_I8, False, False),
+            ("w_add_i16_const", CBPIR_INTOP_WRAPPING_ADD, CBPIR_TY_I16, False, True),
+            ("w_sub_u16_const", CBPIR_INTOP_WRAPPING_SUB, CBPIR_TY_U16, True, True),
+            ("w_mul_i32_const", CBPIR_INTOP_WRAPPING_MUL, CBPIR_TY_I32, False, True),
+            ("w_add_i32_neg_const", CBPIR_INTOP_WRAPPING_ADD, CBPIR_TY_I32, False, True),
+            ("w_add_u32_dyn", CBPIR_INTOP_WRAPPING_ADD, CBPIR_TY_U32, True, False),
+            ("w_add_i64_const", CBPIR_INTOP_WRAPPING_ADD, CBPIR_TY_I64, False, True),
+            ("w_sub_u64_const", CBPIR_INTOP_WRAPPING_SUB, CBPIR_TY_U64, True, True),
+            ("w_mul_i128_const", CBPIR_INTOP_WRAPPING_MUL, CBPIR_TY_I128, False, True),
+            ("w_sub_u128_const", CBPIR_INTOP_WRAPPING_SUB, CBPIR_TY_U128, True, True),
+            ("w_add_u128_hi64_const", CBPIR_INTOP_WRAPPING_ADD, CBPIR_TY_U128, True, True),
         ]
 
-        for fn_name, expected_kind, expected_ty_kind, expected_uns in wrapping_specs:
+        for fn_name, expected_kind, expected_ty_kind, expected_uns, is_const_rhs in wrapping_specs:
             with self.subTest(func=fn_name):
                 fn = _find_func(funcs, fn_name)
                 insts = fn["insts"]
@@ -473,6 +531,22 @@ fn main() -> void {
                     f"{fn_name} should not lower wrapping builtin to plain ADD/SUB/MUL",
                 )
 
+                if is_const_rhs and expected_ty_kind != CBPIR_TY_I64:
+                    i64_const_or_cast = [
+                        ins
+                        for ins in insts
+                        if (
+                            ins["opcode"] == CBPIR_OP_CONST
+                            and type_kinds[ins["type_id"]] == CBPIR_TY_I64
+                        )
+                        or ins["opcode"] in (CBPIR_OP_CAST, CBPIR_OP_NEG)
+                    ]
+                    self.assertEqual(
+                        i64_const_or_cast,
+                        [],
+                        f"{fn_name} must emit target-typed CONST directly without i64 CONST/CAST/NEG intermediates",
+                    )
+
                 intops = [ins for ins in insts if ins["opcode"] == CBPIR_OP_INTOP]
                 self.assertEqual(
                     len(intops),
@@ -488,7 +562,22 @@ fn main() -> void {
                 )
                 self.assertEqual(bool(ins["flags"] & CBPIR_IF_UNSIGNED), expected_uns)
                 self.assertEqual(type_kinds[ins["type_id"]], expected_ty_kind)
-                self.assertNotEqual(ins["span_id"], 0, f"{fn_name} must preserve source span")
+                self.assertNotEqual(
+                    ins["span_id"],
+                    CBPIR_NONE,
+                    f"{fn_name} must not have missing CBPIR_NONE span_id",
+                )
+                self.assertLess(
+                    ins["span_id"],
+                    fn["spans_len"],
+                    f"{fn_name} span_id {ins['span_id']} out of pod spans range {fn['spans_len']}",
+                )
+                span_entry = spans[fn["spans_start"] + ins["span_id"]]
+                self.assertGreater(
+                    span_entry["line"],
+                    0,
+                    f"{fn_name} must preserve non-zero source line in SpanScopeTab",
+                )
 
                 # Verify both operands were reconciled to the same type as the INTOP result.
                 if ins["op0"] in val_types:
