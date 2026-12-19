@@ -51,6 +51,9 @@ static void check_stack(uint32_t id, const Stack* expected) {
 
 static const size_t chunk_start = 64;
 
+extern keel_managed_ref_t keel_mem_alloc_from(keel_chunk_mgr_t* mgr, size_t size, size_t alignment, uint64_t caller_pc);
+extern void* keel_mem_alloc_aligned_from(keel_chunk_mgr_t* mgr, size_t size, size_t alignment, uint64_t caller_pc);
+
 static size_t offset_in_chunk(void* ptr) {
     return (uintptr_t)ptr - (uintptr_t)keel_chunk_from_ptr(ptr);
 }
@@ -520,12 +523,187 @@ static void test_cancel_and_cleanup(void) {
     keel_island_release_frozen(island);
 }
 
+static void check_stats_unchanged(keel_chunk_mgr_t* mgr, keel_chunk_mgr_stats_t before,
+                                  uint64_t gen_before, const char* message) {
+    keel_chunk_mgr_stats_t after = keel_chunk_mgr_stats(mgr);
+    check(after.used_bytes == before.used_bytes &&
+              after.live_objects == before.live_objects &&
+              after.active_borrows == before.active_borrows &&
+              mgr->generation == gen_before,
+          message);
+}
+
+static void check_physical_range(keel_chunk_mgr_t* mgr, void* ptr, size_t size,
+                                 size_t expected_align, const char* message) {
+    check(ptr != NULL, message);
+    check(((uintptr_t)ptr % expected_align) == 0, message);
+    check(keel_chunk_validate((keel_managed_ref_t){ptr, mgr->generation}), message);
+    keel_chunk_hdr_t* hdr = keel_chunk_from_ptr(ptr);
+    check(hdr != NULL && hdr->mgr_id == mgr->mgr_id && hdr->generation == mgr->generation, message);
+    uintptr_t base = (uintptr_t)hdr;
+    uintptr_t start = (uintptr_t)ptr;
+    check(start >= base + (uintptr_t)hdr->arena_first_offset, message);
+    check((start - base) + size <= (size_t)hdr->used_bytes, message);
+    if (size > 0) {
+        unsigned char* bytes = (unsigned char*)ptr;
+        bytes[0] = 0xa5;
+        bytes[size - 1] = 0x5a;
+        check(bytes[0] == 0xa5 && bytes[size - 1] == 0x5a, message);
+    }
+}
+
+static keel_chunk_mgr_stats_t run_alignment_accounting_sequence(keel_mem_obs_mode_t mode) {
+    keel_mem_set_obs_mode(mode);
+    keel_chunk_mgr_t* mgr = keel_chunk_mgr_create(16 * KEEL_CHUNK_SIZE);
+    check(mgr != NULL, "create manager for alignment accounting consistency");
+    keel_managed_ref_t r0 = keel_chunk_mgr_alloc(mgr, 61440);
+    check_physical_range(mgr, r0.ptr, 61440, 64, "accounting sequence 61440 object");
+    keel_managed_ref_t r1 = keel_chunk_mgr_alloc(mgr, 61441);
+    check_physical_range(mgr, r1.ptr, 61441, 64, "accounting sequence 61441 object");
+    void* b0 = keel_chunk_mgr_alloc_bytes(mgr, 61440);
+    check_physical_range(mgr, b0, 61440, 16, "accounting sequence 61440 bytes");
+    void* a0 = keel_chunk_mgr_alloc_aligned(mgr, 61440, 4096);
+    check_physical_range(mgr, a0, 61440, 4096, "accounting sequence 61440 aligned 4096");
+    keel_managed_ref_t r2 = keel_chunk_mgr_alloc(mgr, KEEL_CHUNK_SIZE - chunk_start);
+    check_physical_range(mgr, r2.ptr, KEEL_CHUNK_SIZE - chunk_start, 64, "accounting sequence exact 1-page oversized");
+    keel_managed_ref_t r3 = keel_chunk_mgr_alloc(mgr, KEEL_CHUNK_SIZE - chunk_start + 1);
+    check_physical_range(mgr, r3.ptr, KEEL_CHUNK_SIZE - chunk_start + 1, 64, "accounting sequence 2-page oversized");
+    keel_chunk_mgr_stats_t stats = keel_chunk_mgr_stats(mgr);
+    keel_chunk_mgr_dispose(mgr);
+    return stats;
+}
+
+static void test_alignment_and_growth_bounds(void) {
+    const keel_mem_obs_mode_t modes[] = {KEEL_MEM_OBS_OFF, KEEL_MEM_CENSUS, KEEL_MEM_SAFE_RECLAIM};
+    const size_t threshold_sizes[] = {61439, 61440, 61441, 65471, 65472, 65473};
+    const size_t large_aligns[] = {128, 4096, 8192};
+    const size_t invalid_internal_aligns[] = {0, 3, 24, 48, 63, 65, 128, 4096, 65536, ((size_t)1 << 60)};
+    const size_t valid_internal_aligns[] = {1, 8, 16, 32, 64};
+    const size_t huge_sizes[] = {
+        SIZE_MAX,
+        SIZE_MAX - 63,
+        (size_t)INT64_MAX,
+        (size_t)INT64_MAX - KEEL_CHUNK_SIZE + 1,
+    };
+
+    for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); ++m) {
+        keel_mem_set_obs_mode(modes[m]);
+
+        /* Sufficient-budget matrix: ensures capacity logic is exercised rather than masked by budget. */
+        keel_chunk_mgr_t* mgr = keel_chunk_mgr_create(32 * KEEL_CHUNK_SIZE);
+        check(mgr != NULL, "create sufficient-budget manager for alignment and growth bounds");
+        const uint64_t gen = mgr->generation;
+
+        /* 61440 bytes with regular 64-byte alignment (initial chunk + growth chunk). */
+        keel_managed_ref_t reg_first = keel_chunk_mgr_alloc(mgr, 61440);
+        check_physical_range(mgr, reg_first.ptr, 61440, 64, "61440 regular 64-byte initial allocation");
+        check(offset_in_chunk(reg_first.ptr) == chunk_start, "initial 61440 starts at header end");
+        keel_managed_ref_t reg_second = keel_chunk_mgr_alloc(mgr, 61440);
+        check_physical_range(mgr, reg_second.ptr, 61440, 64, "61440 regular 64-byte growth allocation");
+
+        /* Threshold neighbors via normal object (64-byte) and byte (16-byte) entries. */
+        for (size_t i = 0; i < sizeof(threshold_sizes) / sizeof(threshold_sizes[0]); ++i) {
+            size_t sz = threshold_sizes[i];
+            keel_managed_ref_t obj = keel_chunk_mgr_alloc(mgr, sz);
+            check_physical_range(mgr, obj.ptr, sz, 64, "threshold neighbor object allocation");
+            void* raw = keel_chunk_mgr_alloc_bytes(mgr, sz);
+            check_physical_range(mgr, raw, sz, 16, "threshold neighbor byte allocation");
+        }
+
+        /* 61440 bytes with large alignment: internal entry rejects safely, public aligned entry succeeds. */
+        for (size_t i = 0; i < sizeof(large_aligns) / sizeof(large_aligns[0]); ++i) {
+            size_t align = large_aligns[i];
+            keel_chunk_mgr_stats_t before = keel_chunk_mgr_stats(mgr);
+            keel_managed_ref_t rejected = keel_mem_alloc_from(mgr, 61440, align, 0);
+            check(rejected.ptr == NULL && rejected.generation == 0,
+                  "internal alloc_from rejects unsupported large alignment");
+            check_stats_unchanged(mgr, before, gen, "rejected large alignment preserves manager state");
+
+            void* aligned_pub = keel_chunk_mgr_alloc_aligned(mgr, 61440, align);
+            check_physical_range(mgr, aligned_pub, 61440, align, "public alloc_aligned satisfies 61440 large alignment");
+
+            void* aligned_from = keel_mem_alloc_aligned_from(mgr, 61440, align, 0);
+            check_physical_range(mgr, aligned_from, 61440, align, "alloc_aligned_from satisfies 61440 large alignment");
+        }
+
+        /* Invalid alignments at internal entry must fail cleanly without corrupting state. */
+        for (size_t i = 0; i < sizeof(invalid_internal_aligns) / sizeof(invalid_internal_aligns[0]); ++i) {
+            keel_chunk_mgr_stats_t before = keel_chunk_mgr_stats(mgr);
+            keel_managed_ref_t bad = keel_mem_alloc_from(mgr, 61440, invalid_internal_aligns[i], 0);
+            check(bad.ptr == NULL && bad.generation == 0, "invalid internal alignment is rejected");
+            check_stats_unchanged(mgr, before, gen, "invalid internal alignment preserves manager state");
+        }
+
+        /* Valid small power-of-2 alignments at internal entry succeed and preserve bounds. */
+        for (size_t i = 0; i < sizeof(valid_internal_aligns) / sizeof(valid_internal_aligns[0]); ++i) {
+            size_t align = valid_internal_aligns[i];
+            keel_managed_ref_t ok = keel_mem_alloc_from(mgr, 61440, align, 0);
+            check_physical_range(mgr, ok.ptr, 61440, align, "supported internal power-of-2 alignment succeeds");
+        }
+
+        /* Huge / overflow requests across normal, byte, internal, and aligned entries must not wrap. */
+        for (size_t i = 0; i < sizeof(huge_sizes) / sizeof(huge_sizes[0]); ++i) {
+            size_t huge = huge_sizes[i];
+            keel_chunk_mgr_stats_t before = keel_chunk_mgr_stats(mgr);
+            check(keel_chunk_mgr_alloc(mgr, huge).ptr == NULL, "huge object allocation rejected");
+            check(keel_chunk_mgr_alloc_bytes(mgr, huge) == NULL, "huge byte allocation rejected");
+            check(keel_mem_alloc_from(mgr, huge, 64, 0).ptr == NULL, "huge internal allocation rejected");
+            check(keel_chunk_mgr_alloc_aligned(mgr, huge, 4096) == NULL, "huge aligned allocation rejected");
+            check_stats_unchanged(mgr, before, gen, "huge allocations preserve manager state");
+        }
+        {
+            keel_chunk_mgr_stats_t before = keel_chunk_mgr_stats(mgr);
+            check(keel_chunk_mgr_alloc_aligned(mgr, 61440, ((size_t)1 << 63)) == NULL,
+                  "overflowing aligned padding rejected");
+            check_stats_unchanged(mgr, before, gen, "overflowing aligned padding preserves manager state");
+            check(!keel_island_root_fits_budget(INT64_MAX, SIZE_MAX, 4096), "root_fits_budget rejects huge size");
+            check(!keel_island_root_fits_budget(INT64_MAX, 0, SIZE_MAX), "root_fits_budget rejects overflowing padding");
+            check(!keel_island_root_fits_budget(INT64_MAX, 64, 48), "root_fits_budget rejects non-power-of-two align");
+        }
+
+        /* Manager remains healthy for subsequent valid allocations. */
+        keel_chunk_mgr_stats_t pre_tail = keel_chunk_mgr_stats(mgr);
+        keel_managed_ref_t tail = keel_chunk_mgr_alloc(mgr, 64);
+        check_physical_range(mgr, tail.ptr, 64, 64, "manager remains usable after rejected requests");
+        check(keel_chunk_mgr_stats(mgr).live_objects == pre_tail.live_objects + 1,
+              "live_objects increments cleanly after rejected requests");
+        keel_chunk_mgr_dispose(mgr);
+
+        /* Insufficient-budget matrix: failures must leave accounting and existing chunks intact. */
+        keel_chunk_mgr_t* tight = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+        check(tight != NULL, "create tight-budget manager");
+        const uint64_t tight_gen = tight->generation;
+        keel_managed_ref_t seed = keel_chunk_mgr_alloc(tight, 61440);
+        check_physical_range(tight, seed.ptr, 61440, 64, "tight-budget initial 61440 succeeds");
+        keel_chunk_mgr_stats_t tight_before = keel_chunk_mgr_stats(tight);
+        check(keel_chunk_mgr_alloc(tight, 61440).ptr == NULL, "second 61440 fails on tight budget");
+        check(keel_mem_alloc_from(tight, 61440, 64, 0).ptr == NULL, "internal 61440 fails on tight budget");
+        check(keel_mem_alloc_from(tight, 61440, 8192, 0).ptr == NULL, "internal large-align fails on tight budget");
+        check(keel_chunk_mgr_alloc_aligned(tight, 61440, 4096) == NULL, "public aligned 61440 fails on tight budget");
+        check_stats_unchanged(tight, tight_before, tight_gen, "tight-budget rejections preserve stats");
+        keel_managed_ref_t small_fit = keel_chunk_mgr_alloc(tight, 64);
+        check_physical_range(tight, small_fit.ptr, 64, 64, "remaining tight budget still serves small alloc");
+        keel_chunk_mgr_dispose(tight);
+    }
+
+    /* Logical budget accounting stays identical across observation modes. */
+    keel_chunk_mgr_stats_t off_stats = run_alignment_accounting_sequence(KEEL_MEM_OBS_OFF);
+    keel_chunk_mgr_stats_t census_stats = run_alignment_accounting_sequence(KEEL_MEM_CENSUS);
+    keel_chunk_mgr_stats_t safe_stats = run_alignment_accounting_sequence(KEEL_MEM_SAFE_RECLAIM);
+    check(off_stats.used_bytes == census_stats.used_bytes &&
+              off_stats.live_objects == census_stats.live_objects &&
+              off_stats.used_bytes == safe_stats.used_bytes &&
+              off_stats.live_objects == safe_stats.live_objects,
+          "logical budget accounting matches across observation modes");
+}
+
 int main(void) {
     test_reclaim_levels();
     test_cancel_and_cleanup();
     test_growth_and_lifetime();
     test_allocation_start();
     test_budget();
+    test_alignment_and_growth_bounds();
 
     const int64_t budget = 192 * KEEL_CHUNK_SIZE;
     keel_chunk_mgr_t* baseline = keel_chunk_mgr_create(budget);
