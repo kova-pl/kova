@@ -2,8 +2,9 @@ package compiler_opt_aarch64_tests
 
 import stage1.opt.aarch64_direct_emitter.{
     Aarch64Error, Aarch64Format, CORE_DEBUG_LITE, LLVM_RELEASE_PLUGIN, LiteSdkRoute,
-    emit_aarch64_call_object, encode_aapcs64_call, lite_sdk_route,
+    aarch64_stack_word, emit_aarch64_call_object, encode_aapcs64_call, lite_sdk_route,
 }
+import stage1.opt.elf64_direct_writer.{ElfError, binary_buffer, binary_le}
 import stage1.storage.bytes.{DomainBytes}
 
 fn word(bytes: DomainBytes, offset: i64, width: i64) -> i64 {
@@ -118,4 +119,81 @@ fn lite_sdk_split() {
     assert_eq(lite_sdk_route(false, true, false), LiteSdkRoute.InstallReleasePlugin)
     assert_eq(lite_sdk_route(true, false, true), LiteSdkRoute.LoadReleasePlugin)
     assert_eq(lite_sdk_route(false, true, true), LiteSdkRoute.LoadReleasePlugin)
+}
+
+fn check_invalid_stack_word(text: DomainBytes, expected: DomainBytes, load: bool, reg: i64, slot: i64) {
+    let before_len = text.len()
+    match aarch64_stack_word(text, load, reg, slot) {
+        Err(ElfError.TooLarge) => {},
+        Err(_) => assert_msg(false, "unexpected stack word error"),
+        Ok(_) => assert_msg(false, "accepted invalid stack word"),
+    }
+    assert_eq(text.len(), before_len)
+    assert_msg(text.eq(expected), "invalid stack word modified output buffer")
+}
+
+@test("AArch64 stack word encodes valid load and store register and slot bounds")
+fn aarch64_stack_word_valid_bounds() {
+    let text = binary_buffer(24) catch {
+        assert_msg(false, "allocate stack word buffer")
+        return
+    }
+    defer text.drop()
+
+    aarch64_stack_word(text, true, 0, 0) catch { assert_msg(false, "load reg 0 slot 0"); return }
+    assert_eq(text.len(), 4)
+    assert_eq(word(text, 0, 4), 0xf94003e0)
+
+    aarch64_stack_word(text, true, 31, 0) catch { assert_msg(false, "load reg 31 slot 0"); return }
+    assert_eq(text.len(), 8)
+    assert_eq(word(text, 4, 4), 0xf94003ff)
+
+    aarch64_stack_word(text, true, 9, 509) catch { assert_msg(false, "load reg 9 slot 509"); return }
+    assert_eq(text.len(), 12)
+    assert_eq(word(text, 8, 4), 0xf947f7e9)
+
+    aarch64_stack_word(text, false, 0, 0) catch { assert_msg(false, "store reg 0 slot 0"); return }
+    assert_eq(text.len(), 16)
+    assert_eq(word(text, 12, 4), 0xf90003e0)
+
+    aarch64_stack_word(text, false, 31, 0) catch { assert_msg(false, "store reg 31 slot 0"); return }
+    assert_eq(text.len(), 20)
+    assert_eq(word(text, 16, 4), 0xf90003ff)
+
+    aarch64_stack_word(text, false, 9, 509) catch { assert_msg(false, "store reg 9 slot 509"); return }
+    assert_eq(text.len(), 24)
+    assert_eq(word(text, 20, 4), 0xf907f7e9)
+}
+
+@test("AArch64 stack word rejects out-of-range registers and slots without mutating output")
+fn aarch64_stack_word_rejects_invalid_inputs() {
+    let text = binary_buffer(8) catch {
+        assert_msg(false, "allocate text buffer")
+        return
+    }
+    defer text.drop()
+    binary_le(text, 0x11223344, 4) catch {
+        assert_msg(false, "seed text buffer")
+        return
+    }
+    let expected = binary_buffer(8) catch {
+        assert_msg(false, "allocate expected buffer")
+        return
+    }
+    defer expected.drop()
+    binary_le(expected, 0x11223344, 4) catch {
+        assert_msg(false, "seed expected buffer")
+        return
+    }
+
+    for reg in [-1, 32, 4096] {
+        check_invalid_stack_word(text, expected, true, reg, 0)
+        check_invalid_stack_word(text, expected, false, reg, 0)
+    }
+    for slot in [-1, 510] {
+        check_invalid_stack_word(text, expected, true, 0, slot)
+        check_invalid_stack_word(text, expected, false, 0, slot)
+    }
+    assert_eq(text.len(), 4)
+    assert_eq(word(text, 0, 4), 0x11223344)
 }
