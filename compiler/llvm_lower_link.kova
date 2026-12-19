@@ -2,6 +2,7 @@
 package kova_stage1
 
 import runtime_abi
+import kova_obs_sidecar
 import build_cas
 import build_dag
 import std.process.{Cmd}
@@ -666,6 +667,7 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
         if bundled_win != "" { args.push("/libpath:" + bundled_win) }
     } else if format == "linux" {
         if enable_icf { args.push("--icf=safe") }
+        if options.release_symbols || (!shared && options.obs_mode != "off") { args.push("--build-id=sha1") }
         if static_sysroot != "" {
             let rcrt = host_path_join(static_sysroot, "rcrt1.o")
             let static_pie = !options.self_link && lil_file_exists(rcrt)
@@ -680,7 +682,6 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
             args.push("--gc-sections")
             args.push("-z")
             args.push(if options.self_link { "stack-size=33554432" } else { "stack-size=8388608" })
-            if options.release_symbols { args.push("--build-id=sha1") }
             let start_crt = if static_pie { rcrt } else { host_path_join(static_sysroot, "crt1.o") }
             args.push(start_crt)
             args.push(host_path_join(static_sysroot, "crti.o"))
@@ -698,7 +699,6 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
                 if crt != "" { args.push(crt) }
             }
             args.push("--gc-sections")
-            if options.release_symbols { args.push("--build-id=sha1") }
             let crti = lil_linux_library(target, roots, "crti.o")
             if crti != "" { args.push(crti) }
             if shared {
@@ -828,6 +828,23 @@ pub fn lil_object_scratch(prefix: String, options: LilBackendOptions) -> String 
     return lil_normal_path(unsafe { keel_make_temp_dir(prefix) })
 }
 
+// Materialize after cache restoration as well as fresh links. Optional
+// diagnostics must never turn a successful executable link into a failure.
+pub fn kova_obs_emit_symbols(output: String, mode: String) {
+    let path = output + ".kova_sym"
+    if mode == "off" {
+        let _ = unsafe { keel_remove_file(path) }
+        return
+    }
+    let mut doc = kova_obs_extract_exe_sym_doc(output, unsafe { keel_rt_host_realpath(".") }) catch { return }
+    defer kova_obs_sym_drop(move doc)
+    let mut data = kova_obs_sidecar_encode(mut doc) catch { return }
+    defer data.drop()
+    let fs = BuildCacheFs.open(host_path_dirname(path)) catch { return }
+    defer fs.destroy()
+    let _ = unsafe { keel_fs_os_write_bytes_atomic(fs.handle, host_path_basename(path), data.runtime_handle()) }
+}
+
 pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
                     objects: DomainVec[String], storage: DomainVec[DomainBytes]) -> Result[void, String] {
     let args = DomainVec[String].new()
@@ -870,9 +887,11 @@ pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: Str
                     discard_object_paths: !options.retain_debug_object && objects.len() == 1 &&
                         str_starts_with(host_path_basename(host_path_dirname(objects.index_get(0))), "keel-lil-"),
                 }
-                return link(request, |arguments: DomainVec[String]| {
+                link(request, |arguments: DomainVec[String]| {
                     return lil_bridge_link(cgu, kind, output, arguments, storage)
-                })
+                })?
+                kova_obs_emit_symbols(output, options.obs_mode)
+                return Ok(void)
             }
         }
     }
@@ -880,6 +899,7 @@ pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: Str
         if archive_debug_map { unsafe { keel_remove_file(options.keep_object) } }
         return Err(message)
     }
+    if kind == 1 { kova_obs_emit_symbols(output, options.obs_mode) }
     if retain_archive && !archive_debug_map {
         lil_archive(cgu, options.keep_object, objects, storage)?
     }
@@ -1026,6 +1046,7 @@ pub fn lil_link_single_object(object: String, output: String, options: LilBacken
     objects.push(object)
     lil_native_inputs(args, objects, options, cgu.target, host_llvm_default_roots(), false, output)?
     lil_bridge_link(cgu, 1, output, args, storage)?
+    kova_obs_emit_symbols(output, options.obs_mode)
     if options.release_symbols { lil_write_release_sidecar(output)? }
     return Ok(void)
 }

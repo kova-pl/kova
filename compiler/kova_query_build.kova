@@ -1042,6 +1042,7 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
     buf_push_str(b, "\nshared=" + (if cfg.shared { "1" } else { "0" }))
     buf_push_str(b, "\nself=" + (if cfg.self_link { "1" } else { "0" }))
     buf_push_str(b, "\nexp=" + (if cfg.export_only { "1" } else { "0" }))
+    buf_push_str(b, "\nobs_mode=" + cfg.obs_mode)
     buf_push_str(b, "\nrsym=" + (if cfg.release_symbols { "1" } else { "0" }))
     buf_push_str(b, "\ncoro=" + cfg.coro_mode + "\nbackend=" + qbuild_direct_tag(cfg))
     buf_push_str(b, "\nlibs=" + libraries_str + "\nlibc=" + libc_mode)
@@ -1324,6 +1325,7 @@ fn qbuild_link_native(objects: DomainVec[String], output: String, kind: u32,
             } else if arg != "-dead_strip" { args.push(arg) }
         }
         if hps_run("/usr/bin/ld", "", args, env) != 0 { return Err("hot reload native link failed") }
+        if kind == 1 { kova_obs_emit_symbols(output, backend_opts.obs_mode) }
         return Ok(void)
     }
     let storage = DomainVec[DomainBytes].new()
@@ -2034,6 +2036,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
             input, out_abs_early, compiler_exe, link_kind_early, cfg_early, libraries_str, libc_mode,
         )
         if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key_early, output_early) {
+            if link_kind_early == 1 && obs_mode != "off" && !query_stat_file(output_early + ".kova_sym").exists {
+                kova_obs_emit_symbols(output_early, obs_mode)
+            }
             if unsafe { keel_env_get("KOVA_ZERO_KIR_TRACE") } == "1" {
                 let _ = stage1_stderr(
                     "[zero-kir] cmd=build pkgs=" + i64_text(mf_pkgs) +
@@ -2242,7 +2247,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         let run_dir = unsafe { keel_make_temp_dir("kova-m22-run-") }
         if str_eq(run_dir, "") { return qbuild_err("cannot create scratch dir for run") }
         let exe_path = host_path_join(run_dir, "program" + unsafe { host_executable_suffix() })
-        defer { let _ = unsafe { keel_remove_file(exe_path) }; let _ = unsafe { keel_remove_dir(run_dir) } }
+        defer { let _sym = unsafe { keel_remove_file(exe_path + ".kova_sym") }; let _ = unsafe { keel_remove_file(exe_path) }; let _ = unsafe { keel_remove_dir(run_dir) } }
         qbuild_link_native(objects, exe_path, 1, backend_opts, roots, hot_reload) catch lerr { return qbuild_err(lerr) }
         qbuild_emit_trace(if is_test_cmd { "test" } else { "run" }, "native", rep, total_hits, total_misses)
         if sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
@@ -2278,6 +2283,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     if rep.recomputed_pkgs == 0 && total_misses == 0 && !str_eq(link_fp, "") &&
        str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") &&
        qbuild_link_matches_cached(cas_root, output, out_abs, link_fp) {
+        if link_kind == 1 && obs_mode != "off" && !query_stat_file(output + ".kova_sym").exists {
+            kova_obs_emit_symbols(output, obs_mode)
+        }
         if !str_eq(noop_mf_key, "") {
             qbuild_write_noop_manifest(cas_root, noop_mf_key, output, db, graph, rep.total_pkgs, total_hits)
         }
