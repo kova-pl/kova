@@ -1927,7 +1927,6 @@ fn compare_fields(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, tid: u3
                 compare_fields(cur, unit, fctx, t.second, a + e, b + e, unequal)?
             }
         } else if t.kind == CBPIR_TY_ENUM {
-            // The bridge compares the first payload of a non-unit variant.
             for i in 0..a64_u32_i64(t.extra_len) {
                 let v = cur.variant_row(a64_u32_i64(t.extra_start) + i)?
                 if v.params_len == 0 { continue }
@@ -1935,8 +1934,32 @@ fn compare_fields(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, tid: u3
                 fctx.code.mov_imm64(X1, a64_u32_i64(v.tag))
                 fctx.code.cmp_reg(X0, X1, true)
                 fctx.code.b_cond_label(Cond.Ne, next)
-                let f = cur.field_row(a64_u32_i64(v.params_start))?
-                compare_fields(cur, unit, fctx, f.type_id, a + width, b + width, unequal)?
+                let mut pos = enum_tag_size(t.tag_bits)
+                for j in 0..a64_u32_i64(v.params_len) {
+                    let f = cur.field_row(a64_u32_i64(v.params_start) + j)?
+                    let fl = cur.type_layout(f.type_id)?
+                    if pos + fl.size > l.size {
+                        return Err(DirectError.Fallback("enum payload overflow"))
+                    }
+                    compare_fields(cur, unit, fctx, f.type_id, a + pos, b + pos, unequal)?
+                    pos += variant_stride(fl.size)
+                }
+                fctx.code.b_label(end)
+                fctx.code.bind_label(next)
+            }
+        } else if t.kind == CBPIR_TY_ERRUNION {
+            for i in 0..a64_u32_i64(t.extra_len) {
+                let member_tid = cur.extra_at(a64_u32_i64(t.extra_start) + i)?
+                let ml = cur.type_layout(member_tid)?
+                if ml.size + 4 > l.size {
+                    return Err(DirectError.Fallback("error member too large"))
+                }
+                if ml.is_void { continue }
+                let next = fctx.code.new_label()
+                fctx.code.mov_imm64(X1, i)
+                fctx.code.cmp_reg(X0, X1, true)
+                fctx.code.b_cond_label(Cond.Ne, next)
+                compare_fields(cur, unit, fctx, member_tid, a + 4, b + 4, unequal)?
                 fctx.code.b_label(end)
                 fctx.code.bind_label(next)
             }
