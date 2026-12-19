@@ -2,7 +2,8 @@ package kova_stage1
 
 import obs_agent_stream.{obs_agent_quote, obs_secret_key}
 import std.collections.{Vec}
-import std.text.{byte_at, byte_len, byte_slice, contains}
+import std.bytes.{Bytes}
+import std.text.{byte_at, byte_len, contains}
 
 pub struct KovaObsEnvelope {
     pub capture: String, pub window_us: u64, pub coverage: String, pub lost: u64,
@@ -20,13 +21,16 @@ pub fn kova_obs_envelope(capture: String, window_us: u64, lost: u64) -> KovaObsE
 // Bound work before escaping untrusted labels.
 fn kova_obs_quote(value: String) -> String {
     if byte_len(value) > 2048 { return "\"[REDACTED]\"" }
-    let mut key = ""
-    let alphabet = "abcdefghijklmnopqrstuvwxyz"
+    let mut normalized = Bytes.try_with_capacity(byte_len(value)) catch { return "\"[REDACTED]\"" }
+    defer normalized.drop()
     for i in 0..byte_len(value) {
         let ch = byte_at(value, i)
-        if ch >= 65 && ch <= 90 { key += byte_slice(alphabet, ch - 65, ch - 64) }
-        else if ch >= 97 && ch <= 122 { key += byte_slice(value, i, i + 1) }
+        let lower = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+        if lower >= 97 && lower <= 122 {
+            normalized.push_byte(builtin.lossy_to[u8](lower)) catch { return "\"[REDACTED]\"" }
+        }
     }
+    let key = normalized.to_str() catch { return "\"[REDACTED]\"" }
     if obs_secret_key(key) { return "\"[REDACTED]\"" }
     for marker in ["password","passwd","secret","token","apikey","privatekey","authorization","cookie","credentials","bearer"] {
         if contains(key, marker) { return "\"[REDACTED]\"" }
@@ -51,8 +55,8 @@ fn kova_obs_render(e: KovaObsEnvelope, kind: String, p: KovaObsParts, format: St
     let mut steps = ""
     for step in e.next {
         if step != "" {
-            if steps != "" { steps += "," }
-            steps += kova_obs_quote(step)
+            if steps != "" { steps = steps + "," }
+            steps = steps + kova_obs_quote(step)
         }
     }
     if format == "text" {
@@ -68,14 +72,14 @@ fn kova_obs_render(e: KovaObsEnvelope, kind: String, p: KovaObsParts, format: St
     let head = f"{{\"v\":1,\"kind\":\"{kind}\",\"capture\":{capture},\"coverage\":\"{coverage}\",\"lost\":{e.lost},\"confidence\":\"{confidence}\""
     for level in 0..7 {
         let mut out = head
-        if level < 6 { out += f",\"window_us\":{e.window_us}" }
-        if level < 5 { out += p.core }
-        if level < 2 && p.extra != "" { out += p.extra }
-        else if level < 4 { out += p.detail }
-        if level < 3 { out += p.nested }
-        if level < 5 { out += f",\"evidence\":[{evidence}]" }
-        if level == 0 { out += f",\"next\":[{steps}]" }
-        out += if level > 0 || e.truncated { ",\"truncated\":true}" } else { ",\"truncated\":false}" }
+        if level < 6 { out = out + f",\"window_us\":{e.window_us}" }
+        if level < 5 { out = out + p.core }
+        if level < 2 && p.extra != "" { out = out + p.extra }
+        else if level < 4 { out = out + p.detail }
+        if level < 3 { out = out + p.nested }
+        if level < 5 { out = out + f",\"evidence\":[{evidence}]" }
+        if level == 0 { out = out + f",\"next\":[{steps}]" }
+        out = out + (if level > 0 || e.truncated { ",\"truncated\":true}" } else { ",\"truncated\":false}" })
         if byte_len(out) <= target { return out }
     }
     return ""
@@ -105,8 +109,8 @@ pub fn kova_obs_render_incident(c: KovaObsIncidentCard, format: String, tokens: 
         if i >= c.count { break }
         let edge = c.chain[i]
         let relation = kova_obs_quote(edge.relation)
-        if i > 0 { chain += "," }
-        chain += f"{{\"from\":{edge.from},\"relation\":{relation},\"to\":{edge.to}}}"
+        if i > 0 { chain = chain + "," }
+        chain = chain + f"{{\"from\":{edge.from},\"relation\":{relation},\"to\":{edge.to}}}"
         if i == 0 { first = chain }
     }
     let r = c.repro
@@ -159,11 +163,11 @@ pub fn kova_obs_render_diff(c: KovaObsDiffLatencyCard, format: String, tokens: i
     let blocked = kova_obs_pair(a.blocked, b.blocked)
     let other = kova_obs_pair(a.other, b.other)
     let mut nested = ""
-    if c.wait != "" { nested += ",\"wait\":" + kova_obs_quote(c.wait) }
-    if c.waker != "" { nested += ",\"waker\":" + kova_obs_quote(c.waker) }
-    if c.has_carrier_occupancy_evidence && c.culprit != "" { nested += ",\"culprit\":" + kova_obs_quote(c.culprit) }
+    if c.wait != "" { nested = nested + ",\"wait\":" + kova_obs_quote(c.wait) }
+    if c.waker != "" { nested = nested + ",\"waker\":" + kova_obs_quote(c.waker) }
+    if c.has_carrier_occupancy_evidence && c.culprit != "" { nested = nested + ",\"culprit\":" + kova_obs_quote(c.culprit) }
     if c.arena != 0 || c.pool_miss_us != 0 {
-        nested += f",\"arena\":{{\"id\":{c.arena},\"pool_miss_us\":{c.pool_miss_us},\"nested\":true}}"
+        nested = nested + f",\"arena\":{{\"id\":{c.arena},\"pool_miss_us\":{c.pool_miss_us},\"nested\":true}}"
     }
     let parts = KovaObsParts {
         core: f",\"operation\":{op},\"samples\":{c.samples},\"p50_us\":{a.total},\"p99_us\":{b.total}",
