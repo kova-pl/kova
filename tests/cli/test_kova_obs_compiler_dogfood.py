@@ -94,6 +94,25 @@ class KovaObsCompilerDogfood(unittest.TestCase):
                 out = self.kova("obs", "decode", self.capture, "--card=" + card, "--format=json")
                 self.assertEqual(json.loads(out)["kind"], expected)
 
+    def test_live_compiler_profile(self):
+        symbols = KOVA_BIN.with_suffix(".kova_sym")
+        self.assertGreater(symbols.stat().st_size, 0)
+        source = Path(__file__).resolve().parents[1] / "serde/api_test.kova"
+        self.env.update(KOVA_LOCAL_CACHE_DIR=str(self.root / "local"),
+                        KOVA_OBS_DUMP_ON_EXIT=str(self.capture))
+        self.kova("build", source, "-o", self.root / "serde", "--global-cache-dir", self.root / "cache")
+        del self.env["KOVA_OBS_DUMP_ON_EXIT"]
+        out = self.kova("obs", "decode", self.capture, "--symbols", symbols,
+                        "--card=compile", "--format=agent")
+        self.assertLess(len(out), 2048)
+        profile = json.loads(out)
+        self.assertEqual(profile["kind"], "compile_profile")
+        self.assertFalse(profile["truncated"])
+        for phase in ("scan_us", "hir_us", "link_us"):
+            self.assertGreater(profile[phase], 0)
+        self.assertGreater(profile["cache_hits"] + profile["cache_misses"], 0)
+        self.assertIn("kova_query_build.kova", profile["loc"])
+
     def test_build(self):
         source, exe = self.root / "main.kova", self.root / "app"
         source.write_text('fn main() -> i64 { println("kova build ok"); return 0 }\n')
