@@ -1,0 +1,149 @@
+//! Conformance tests for PR-04: rejecting explicit initialization of private fields
+//! in imported struct literals (E0212) across two independent packages via `PkgExports`.
+package kova_r23_private_literal_tests
+
+import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
+import stage1.kova_hir_model.{TypedHir}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn assert_no_hir_errors(hir: TypedHir, label: String) {
+    if hir.error_count() > 0 {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            unsafe { keel_eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg) }
+            i += 1
+        }
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+    }
+}
+
+fn upstream_package_source() -> String {
+    return "package upstream.r23_model\n" +
+        "pub struct SecretBox {\n" +
+        "    pub open_val: i64,\n" +
+        "    secret_val: i64,\n" +
+        "}\n" +
+        "pub struct SecretWrap[T] {\n" +
+        "    pub tag: i64,\n" +
+        "    inner: T,\n" +
+        "}\n" +
+        "pub struct PubPair {\n" +
+        "    pub x: i64,\n" +
+        "    pub y: i64,\n" +
+        "}\n" +
+        "pub struct WithDefault {\n" +
+        "    pub open_val: i64,\n" +
+        "    pub port: i64 = 8080,\n" +
+        "    hidden_flag: i64 = 7,\n" +
+        "}\n" +
+        "pub fn make_secret(open_val: i64, secret_val: i64) -> SecretBox {\n" +
+        "    return SecretBox { open_val: open_val, secret_val: secret_val }\n" +
+        "}\n" +
+        "pub fn make_secret_shorthand(open_val: i64, secret_val: i64) -> SecretBox {\n" +
+        "    return SecretBox { open_val, secret_val }\n" +
+        "}\n" +
+        "pub fn make_wrap_i64(tag: i64, inner: i64) -> SecretWrap[i64] {\n" +
+        "    return SecretWrap[i64] { tag: tag, inner: inner }\n" +
+        "}\n"
+}
+
+@test("same-package private init, cross-package pub struct, public constructor, and defaults pass")
+fn test_r23_private_literal_positive_cases() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Same-package private field initialization (explicit, shorthand, generic) must pass.
+    let up_hir = lower_source_to_hir(upstream_package_source(), "upstream_r23.kova", 1, empty_exp, HirTargetLayout.host_default())
+    defer up_hir.destroy()
+    assert_no_hir_errors(up_hir, "upstream_same_pkg")
+
+    // Cross-package all-pub struct, public constructor, and omitted default fields must pass.
+    let ok_src = "package downstream.r23_ok\n" +
+        "fn use_valid() -> i64 {\n" +
+        "    let x: i64 = 10\n" +
+        "    let y: i64 = 20\n" +
+        "    let p1 = PubPair { x: 1, y: 2 }\n" +
+        "    let p2 = PubPair { x, y }\n" +
+        "    let s = make_secret(3, 4)\n" +
+        "    let w = make_wrap_i64(5, 6)\n" +
+        "    let d = WithDefault { open_val: 9 }\n" +
+        "    return p1.x + p2.y + s.open_val + w.tag + d.open_val + d.port\n" +
+        "}\n"
+    let ok_hir = lower_source_to_hir(ok_src, "downstream_r23_ok.kova", 2, up_hir.exports, HirTargetLayout.host_default())
+    defer ok_hir.destroy()
+    assert_no_hir_errors(ok_hir, "downstream_valid")
+}
+
+@test("cross-package explicit, shorthand, and generic private field init report E0212")
+fn test_r23_private_literal_rejects_foreign_private_fields() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let up_hir = lower_source_to_hir(upstream_package_source(), "upstream_r23_neg.kova", 10, empty_exp, HirTargetLayout.host_default())
+    defer up_hir.destroy()
+    assert_no_hir_errors(up_hir, "upstream_neg")
+
+    // 1. Explicit named private field initialization.
+    let explicit_src = "package downstream.r23_explicit\n" +
+        "fn bad_explicit() -> SecretBox {\n" +
+        "    return SecretBox { open_val: 1, secret_val: 2 }\n" +
+        "}\n"
+    let explicit_hir = lower_source_to_hir(explicit_src, "r23_explicit.kova", 11, up_hir.exports, HirTargetLayout.host_default())
+    defer explicit_hir.destroy()
+    assert_msg(explicit_hir.diags.has_code("E0212"), "expected E0212 for explicit private field init")
+    assert_eq(explicit_hir.diags.count_code("E0212"), 1)
+
+    // 2. Shorthand private field initialization.
+    let shorthand_src = "package downstream.r23_shorthand\n" +
+        "fn bad_shorthand() -> SecretBox {\n" +
+        "    let open_val: i64 = 1\n" +
+        "    let secret_val: i64 = 2\n" +
+        "    return SecretBox { open_val, secret_val }\n" +
+        "}\n"
+    let shorthand_hir = lower_source_to_hir(shorthand_src, "r23_shorthand.kova", 12, up_hir.exports, HirTargetLayout.host_default())
+    defer shorthand_hir.destroy()
+    assert_msg(shorthand_hir.diags.has_code("E0212"), "expected E0212 for shorthand private field init")
+    assert_eq(shorthand_hir.diags.count_code("E0212"), 1)
+
+    // 3. Generic struct private field initialization (type substitution stays intact).
+    let generic_src = "package downstream.r23_generic\n" +
+        "fn bad_generic() -> SecretWrap[i64] {\n" +
+        "    return SecretWrap[i64] { tag: 1, inner: 42 }\n" +
+        "}\n"
+    let generic_hir = lower_source_to_hir(generic_src, "r23_generic.kova", 13, up_hir.exports, HirTargetLayout.host_default())
+    defer generic_hir.destroy()
+    assert_msg(generic_hir.diags.has_code("E0212"), "expected E0212 for generic private field init")
+    assert_eq(generic_hir.diags.count_code("E0212"), 1)
+    assert_msg(!generic_hir.diags.has_code("E0202"), "generic field type substitution must not emit E0202")
+
+    // 4. Explicit initialization of a private defaulted field must still report E0212.
+    let priv_default_src = "package downstream.r23_priv_default\n" +
+        "fn bad_priv_default() -> WithDefault {\n" +
+        "    return WithDefault { open_val: 1, hidden_flag: 9 }\n" +
+        "}\n"
+    let priv_default_hir = lower_source_to_hir(priv_default_src, "r23_priv_default.kova", 14, up_hir.exports, HirTargetLayout.host_default())
+    defer priv_default_hir.destroy()
+    assert_msg(priv_default_hir.diags.has_code("E0212"), "expected E0212 for explicit init of private defaulted field")
+    assert_eq(priv_default_hir.diags.count_code("E0212"), 1)
+}
+
+@test("unknown field on imported struct continues to report E0204")
+fn test_r23_private_literal_preserves_unknown_field_e0204() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let up_hir = lower_source_to_hir(upstream_package_source(), "upstream_r23_unknown.kova", 20, empty_exp, HirTargetLayout.host_default())
+    defer up_hir.destroy()
+    assert_no_hir_errors(up_hir, "upstream_unknown")
+
+    let unknown_src = "package downstream.r23_unknown\n" +
+        "fn bad_unknown() -> SecretBox {\n" +
+        "    return SecretBox { open_val: 1, nonexistent: 2 }\n" +
+        "}\n"
+    let unknown_hir = lower_source_to_hir(unknown_src, "r23_unknown.kova", 21, up_hir.exports, HirTargetLayout.host_default())
+    defer unknown_hir.destroy()
+    assert_msg(unknown_hir.diags.has_code("E0204"), "expected E0204 for unknown field")
+    assert_msg(!unknown_hir.diags.has_code("E0212"), "unknown field must not emit E0212")
+}
