@@ -126,8 +126,24 @@ int kd_output(int fd, const char *buf, int64_t size) {
     }
     return 1;
 }
+static int open_lock_fd(const char *path, int flags, mode_t perm) {
+    int fd;
+    do {
+        fd = (flags & O_CREAT) ? open(path, flags, perm) : open(path, flags);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
 static int lock_file(const char *path, int mode) {
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int fd;
+    if (mode & LOCK_SH) {
+        fd = open_lock_fd(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
+        if (fd < 0 && errno == ENOENT) {
+            fd = open_lock_fd(path, O_RDONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        }
+    } else {
+        fd = open_lock_fd(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    }
     if (fd < 0) return -1;
     while (flock(fd, mode)) {
         if (errno == EINTR) continue;
@@ -243,7 +259,11 @@ static int64_t spawn_group(const char *path, uintptr_t argv, uintptr_t env, int 
     sigaddset(&defaults, SIGINT);
     sigaddset(&defaults, SIGTERM);
     if (streaming) sigaddset(&defaults, SIGPIPE);
-    if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF) ||
+    short spawn_flags = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF;
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+    spawn_flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+    if (posix_spawnattr_setflags(&attr, spawn_flags) ||
         posix_spawnattr_setsigdefault(&attr, &defaults) ||
         posix_spawnattr_setpgroup(&attr, 0)) goto done;
     for (int i = 0; i < n; ++i) {
