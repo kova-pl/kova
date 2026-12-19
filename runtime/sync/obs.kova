@@ -6,35 +6,35 @@ extern "C" fn keel_obs_flight_comutex(lock: usize, task: u64, event: i32)
 extern "C" fn keel_obs_flight_lock_wait(lock: usize, waiter: u64, site: u32, owner: *mut u64) -> bool
 
 @cfg(target_os: "linux")
-pub fn sync_lock_tracking() -> bool { return unsafe { keel_obs_flight_lock_tracking() } }
+fn flight_lock_tracking() -> bool { return unsafe { keel_obs_flight_lock_tracking() } }
 
 @cfg(target_os: "macos")
-pub fn sync_lock_tracking() -> bool { return false }
+fn flight_lock_tracking() -> bool { return false }
 
 @cfg(target_os: "windows")
-pub fn sync_lock_tracking() -> bool { return false }
+fn flight_lock_tracking() -> bool { return false }
 
 @cfg(target_os: "unknown")
-pub fn sync_lock_tracking() -> bool { return false }
+fn flight_lock_tracking() -> bool { return false }
 
 @cfg(target_os: "linux")
-pub fn sync_comutex_event(lock: usize, task: u64, event: i32) {
+fn flight_comutex_event(lock: usize, task: u64, event: i32) {
     unsafe { keel_obs_flight_comutex(lock, task, event) }
 }
 
 @cfg(target_os: "macos")
-pub fn sync_comutex_event(_lock: usize, _task: u64, _event: i32) {}
+fn flight_comutex_event(_lock: usize, _task: u64, _event: i32) {}
 
 @cfg(target_os: "windows")
-pub fn sync_comutex_event(_lock: usize, _task: u64, _event: i32) {}
+fn flight_comutex_event(_lock: usize, _task: u64, _event: i32) {}
 
 @cfg(target_os: "unknown")
-pub fn sync_comutex_event(_lock: usize, _task: u64, _event: i32) {}
+fn flight_comutex_event(_lock: usize, _task: u64, _event: i32) {}
 
 @cfg(target_os: "linux")
 pub fn sync_holder_snapshot(lock: usize, waiter: u64, site: u32, initial: u64) -> i32 {
     let mut owner = initial
-    if sync_lock_tracking() {
+    if flight_lock_tracking() {
         if !unsafe { keel_obs_flight_lock_wait(lock, waiter, site, builtin.stack_addr(owner)) } { return -1 }
     }
     return if owner != 0 && owner == waiter { 1 } else { 0 }
@@ -53,6 +53,27 @@ pub fn sync_holder_snapshot(_lock: usize, waiter: u64, _site: u32, owner: u64) -
 @cfg(target_os: "unknown")
 pub fn sync_holder_snapshot(_lock: usize, waiter: u64, _site: u32, owner: u64) -> i32 {
     return if owner != 0 && owner == waiter { 1 } else { 0 }
+}
+
+pub const KOVA_OBS_EV_LOCK_CONTENDED: u16 = 0x1009
+pub const KOVA_OBS_EV_LOCK_ACQUIRE: u16 = 0x100a
+pub const KOVA_OBS_EV_LOCK_RELEASE: u16 = 0x100b
+
+extern "C" fn kova_obs_lock_edge(kind: u16, task: u32, loc: u32, lock: usize, gen: u64)
+
+pub fn kova_obs_lock(kind: u16, task: u64, loc: u32, lock: usize, gen: u64) {
+    unsafe { kova_obs_lock_edge(kind, kova_obs_task_id(task), loc, lock, gen) }
+}
+
+pub fn sync_lock_tracking() -> bool { return kova_obs_enabled() || flight_lock_tracking() }
+
+pub fn sync_comutex_event(lock: usize, task: u64, event: i32) {
+    if flight_lock_tracking() { flight_comutex_event(lock, task, event) }
+    if !kova_obs_enabled() { return }
+    // RETIRE only removes a flight-recorder wait edge.
+    if event == 0 { kova_obs_lock(KOVA_OBS_EV_LOCK_ACQUIRE, task, 0, lock, 0) }
+    if event == 1 { kova_obs_lock(KOVA_OBS_EV_LOCK_CONTENDED, task, 0, lock, 0) }
+    if event == 3 { kova_obs_lock(KOVA_OBS_EV_LOCK_RELEASE, kova_obs_owner(), 0, lock, 0) }
 }
 
 // These C ABI entries have one TLS owner in the arena_core archive member.
