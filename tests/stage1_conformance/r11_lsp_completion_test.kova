@@ -1,0 +1,523 @@
+//! Conformance & complexity tests for PR-05 (R11-10):
+//! Indexed function scope ranges and direct import sets during LSP completion filtering.
+package r11_lsp_completion_tests
+
+import stage1.driver_lsp_query.{
+    LspQueryEngine, LspQuerySnapshot, LspQuerySymbol, LspQueryImportEdge,
+    LspQueryCompletionItem,
+}
+import stage1.driver_lsp_query_nav.{
+    lsp_query_completions, lsp_query_completions_from_snapshot,
+    lsp_query_completions_from_snapshot_ops,
+}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import std.mem.{ByteSize, ArenaMgr}
+import std.text.{byte_len, find_byte_offset}
+import std.fmt.{fmt_i64}
+
+extern "C" fn keel_eprintln(s: String)
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn find_completion(items: DomainVec[LspQueryCompletionItem], label: String) -> i64 {
+    let mut i: i64 = 0
+    while i < items.len() {
+        if items.index_get(i).label == label { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn has_completion(items: DomainVec[LspQueryCompletionItem], label: String) -> bool {
+    return find_completion(items, label) >= 0
+}
+
+fn completion_detail(items: DomainVec[LspQueryCompletionItem], label: String) -> String {
+    let idx = find_completion(items, label)
+    if idx < 0 { return "" }
+    return items.index_get(idx).detail
+}
+
+fn assert_completions_equal(expected: DomainVec[LspQueryCompletionItem],
+                            actual: DomainVec[LspQueryCompletionItem]) -> void {
+    assert_eq(actual.len(), expected.len())
+    let mut i: i64 = 0
+    while i < expected.len() {
+        let e = expected.index_get(i)
+        let a = actual.index_get(i)
+        assert_eq(a.label, e.label)
+        assert_eq(a.kind, e.kind)
+        assert_eq(a.detail, e.detail)
+        assert_eq(a.documentation, e.documentation)
+        i += 1
+    }
+}
+
+fn make_sym(file: String, offset: i64, span_start: i64, span_end: i64,
+            name: String, kind: String, owner: String, signature: String,
+            ty: String, doc: String, is_pub: bool) -> LspQuerySymbol {
+    return LspQuerySymbol {
+        file: file,
+        offset: offset,
+        length: byte_len(name),
+        span_start: span_start,
+        span_end: span_end,
+        name: name,
+        kind: kind,
+        owner: owner,
+        signature: signature,
+        receiver: false,
+        ty: ty,
+        doc: doc,
+        is_pub: is_pub,
+    }
+}
+
+// ── Pre-Index Reference Baseline (Exact Linear Scan Semantics) ───────────────
+
+fn ref_completion_kind(sym: LspQuerySymbol) -> i64 {
+    if sym.kind == "fn" { return if sym.owner == "" { 3 } else { 2 } }
+    if sym.kind == "struct" { return 22 }
+    if sym.kind == "enum" { return 13 }
+    if sym.kind == "trait" { return 8 }
+    if sym.kind == "field" { return 5 }
+    if sym.kind == "variant" { return 20 }
+    if sym.kind == "const" { return 21 }
+    return 6
+}
+
+fn ref_add_completion(out: DomainVec[LspQueryCompletionItem], seen: DomainMap[String, bool],
+                      label: String, kind: i64, detail: String, doc: String) -> void {
+    if label == "" || seen.contains(label) { return }
+    let _old = seen.insert(label, true)
+    out.push(LspQueryCompletionItem { label: label, kind: kind, detail: detail, documentation: doc })
+}
+
+fn ref_direct_import_edge_ops(snap: LspQuerySnapshot, source: String, target: String,
+                              ops_box: DomainVec[i64]) -> bool {
+    let mut i: i64 = 0
+    while i < snap.imports.len() {
+        let _ok = ops_box.set(0, ops_box.index_get(0) + 1)
+        let e = snap.imports.index_get(i)
+        if e.source == source && e.target == target { return true }
+        i += 1
+    }
+    return false
+}
+
+fn ref_local_in_scope_ops(snap: LspQuerySnapshot, sym: LspQuerySymbol, cursor: i64,
+                          ops_box: DomainVec[i64]) -> bool {
+    if sym.offset >= cursor { return false }
+    let mut i: i64 = 0
+    while i < snap.symbols.len() {
+        let _ok = ops_box.set(0, ops_box.index_get(0) + 1)
+        let cand = snap.symbols.index_get(i)
+        if cand.file == sym.file && cand.kind == "fn" {
+            let fn_key = if cand.owner == "" { cand.name } else { cand.owner + "." + cand.name }
+            if sym.owner == fn_key {
+                return sym.offset >= cand.span_start && cursor <= cand.span_end + 1
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
+fn baseline_normal_completions_ops(snap: LspQuerySnapshot, path: String, source: String,
+                                   cursor: i64, out: DomainVec[LspQueryCompletionItem]) -> i64 {
+    if cursor < 0 { return 0 }
+    let src_len = byte_len(source)
+    let clamped = if cursor > src_len { src_len } else { cursor }
+
+    let seen = DomainMap[String, bool].with_capacity(64)
+    defer seen.destroy()
+
+    let ops_box = DomainVec[i64].with_capacity(1)
+    defer ops_box.destroy()
+    ops_box.push(0)
+
+    // 1. In-scope locals & params (reverse order so shadowing wins)
+    let mut i = snap.symbols.len()
+    while i > 0 {
+        i -= 1
+        let _ok = ops_box.set(0, ops_box.index_get(0) + 1)
+        let s = snap.symbols.index_get(i)
+        if s.file == path && (s.kind == "local" || s.kind == "param") &&
+            ref_local_in_scope_ops(snap, s, clamped, ops_box) {
+            ref_add_completion(out, seen, s.name, ref_completion_kind(s), s.ty, s.doc)
+        }
+    }
+
+    // 2. Top-level declarations in this file and directly imported files
+    i = 0
+    while i < snap.symbols.len() {
+        let _ok = ops_box.set(0, ops_box.index_get(0) + 1)
+        let s = snap.symbols.index_get(i)
+        if s.owner == "" && s.kind != "local" && s.kind != "param" && s.kind != "impl" &&
+            (s.file == path || (s.is_pub && ref_direct_import_edge_ops(snap, path, s.file, ops_box))) {
+            ref_add_completion(out, seen, s.name, ref_completion_kind(s), s.signature, s.doc)
+        }
+        i += 1
+    }
+
+    // 3. Language keywords & primitive types
+    let keywords: [54]String = [
+        "as", "assert", "assert_msg", "bench", "break", "catch", "comptime", "const", "context", "continue",
+        "defer", "dyn", "else", "enum", "extern", "false", "fn", "for", "fuzz", "if", "impl", "import", "in",
+        "let", "match", "move", "mut", "package", "pub", "ref", "return", "select", "struct", "test", "trait", "true",
+        "try", "type", "unsafe", "while", "with", "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+        "f32", "f64", "String", "void",
+    ]
+    let mut ki: i64 = 0
+    while ki < 54 {
+        ref_add_completion(out, seen, keywords[ki], 14, "", "")
+        ki += 1
+    }
+    return ops_box.index_get(0)
+}
+
+fn build_synthetic_snapshot(total_symbols: i64, main_path: String) -> LspQuerySnapshot {
+    let snap = LspQuerySnapshot.empty()
+    let fn_count = total_symbols / 10
+    let direct_files = fn_count / 2
+    let indirect_files = fn_count / 2
+
+    // Direct import edges from main_path and unrelated edges from another file
+    let mut ei: i64 = 0
+    while ei < direct_files {
+        snap.imports.push(LspQueryImportEdge {
+            source: main_path,
+            target: "/__synth__/direct_" + fmt_i64(ei) + ".kova",
+        })
+        ei += 1
+    }
+    let mut ui: i64 = 0
+    while ui < indirect_files {
+        snap.imports.push(LspQueryImportEdge {
+            source: "/__synth__/direct_0.kova",
+            target: "/__synth__/indirect_" + fmt_i64(ui) + ".kova",
+        })
+        ui += 1
+    }
+
+    // Active target function covering [0, 500]
+    snap.symbols.push(make_sym(
+        main_path, 3, 0, 500, "target_fn", "fn", "", "fn target_fn() -> i64", "i64", "", true,
+    ))
+    // Shadowed local inside target_fn (later offset 60 with type String must win over offset 20 i64)
+    snap.symbols.push(make_sym(
+        main_path, 20, 20, 30, "shadowed", "local", "target_fn", "shadowed: i64", "i64", "", false,
+    ))
+    snap.symbols.push(make_sym(
+        main_path, 60, 60, 75, "shadowed", "local", "target_fn", "shadowed: String", "String", "", false,
+    ))
+
+    // Add background functions, locals, direct/indirect top-level symbols up to total_symbols
+    let mut fi: i64 = 0
+    while fi < fn_count && snap.symbols.len() < total_symbols {
+        let base_off = 1000 + fi * 100
+        let fname = "bg_fn_" + fmt_i64(fi)
+        snap.symbols.push(make_sym(
+            main_path, base_off, base_off, base_off + 80, fname, "fn", "", "fn " + fname + "()", "void", "", false,
+        ))
+        if snap.symbols.len() < total_symbols {
+            snap.symbols.push(make_sym(
+                main_path, base_off + 10, base_off + 10, base_off + 20,
+                "bg_local_" + fmt_i64(fi), "local", fname, "bg_local: i64", "i64", "", false,
+            ))
+        }
+        if snap.symbols.len() < total_symbols {
+            snap.symbols.push(make_sym(
+                main_path, 40 + (fi % 50), 40 + (fi % 50), 45 + (fi % 50),
+                "active_loc_" + fmt_i64(fi), "local", "target_fn", "active_loc: i64", "i64", "", false,
+            ))
+        }
+        if snap.symbols.len() < total_symbols {
+            let dfile = "/__synth__/direct_" + fmt_i64(fi % direct_files) + ".kova"
+            snap.symbols.push(make_sym(
+                dfile, 10, 0, 40, "dir_pub_" + fmt_i64(fi), "fn", "", "pub fn dir_pub()", "void", "", true,
+            ))
+        }
+        if snap.symbols.len() < total_symbols {
+            let dfile = "/__synth__/direct_" + fmt_i64(fi % direct_files) + ".kova"
+            snap.symbols.push(make_sym(
+                dfile, 50, 45, 80, "dir_priv_" + fmt_i64(fi), "fn", "", "fn dir_priv()", "void", "", false,
+            ))
+        }
+        if snap.symbols.len() < total_symbols {
+            let ifile = "/__synth__/indirect_" + fmt_i64(fi % indirect_files) + ".kova"
+            snap.symbols.push(make_sym(
+                ifile, 10, 0, 40, "ind_pub_" + fmt_i64(fi), "fn", "", "pub fn ind_pub()", "void", "", true,
+            ))
+        }
+        fi += 1
+    }
+
+    // Pad remaining slots with current-file locals in target_fn and direct-imported pub symbols
+    let mut pad: i64 = 0
+    while snap.symbols.len() < total_symbols {
+        if pad % 2 == 0 {
+            let off = 10 + (pad % 90)
+            snap.symbols.push(make_sym(
+                main_path, off, off, off + 5,
+                "pad_loc_" + fmt_i64(pad), "local", "target_fn", "pad_loc: i64", "i64", "", false,
+            ))
+        } else {
+            let dfile = "/__synth__/direct_" + fmt_i64(pad % direct_files) + ".kova"
+            snap.symbols.push(make_sym(
+                dfile, 100 + pad, 100 + pad, 120 + pad,
+                "pad_pub_" + fmt_i64(pad), "const", "", "pub const pad_pub: i64", "i64", "", true,
+            ))
+        }
+        pad += 1
+    }
+    return snap
+}
+
+// ── Test 1: Same-Function Shadowing, Cross-Function Isolation & Edge Cases ───
+
+@test("1. Same-function local shadowing, cross-function isolation, duplicate fn keys, and span boundaries")
+fn test_local_shadowing_isolation_and_boundaries() {
+    let path = "/__r11_comp__/scopes.kova"
+    let src = "fn alpha() -> i64 { let x: i64 = 1; let x: String = \"hi\"; let late: i64 = 2; return 0 }\n" +
+        "fn beta() -> i64 { let x: bool = true; let beta_only: i64 = 3; return 0 }\n"
+
+    let snap = LspQuerySnapshot.empty()
+    defer snap.destroy()
+
+    // Duplicate `alpha` key: first span [0, 80] must win over second span [500, 600]
+    snap.symbols.push(make_sym(path, 3, 0, 80, "alpha", "fn", "", "fn alpha() -> i64", "i64", "", false))
+    snap.symbols.push(make_sym(path, 503, 500, 600, "alpha", "fn", "", "fn alpha() -> i64", "i64", "", false))
+    snap.symbols.push(make_sym(path, 24, 20, 34, "x", "local", "alpha", "x: i64", "i64", "", false))
+    snap.symbols.push(make_sym(path, 40, 36, 56, "x", "local", "alpha", "x: String", "String", "", false))
+    snap.symbols.push(make_sym(path, 62, 58, 75, "late", "local", "alpha", "late: i64", "i64", "", false))
+
+    // Separate function `beta` spanning [88, 160]
+    snap.symbols.push(make_sym(path, 91, 88, 160, "beta", "fn", "", "fn beta() -> i64", "i64", "", false))
+    snap.symbols.push(make_sym(path, 111, 107, 125, "x", "local", "beta", "x: bool", "bool", "", false))
+    snap.symbols.push(make_sym(path, 131, 127, 148, "beta_only", "local", "beta", "beta_only: i64", "i64", "", false))
+
+    // Orphan local whose owner has no matching `fn` symbol: recovery strategy keeps it when offset < cursor
+    snap.symbols.push(make_sym(path, 10, 10, 15, "recovered_local", "local", "missing_fn", "recovered_local: i64", "i64", "", false))
+
+    // Cursor inside `alpha` at offset 58: later `x: String` shadows `x: i64`; `late` (offset 62) is excluded; `beta_only` excluded
+    let items_alpha = lsp_query_completions_from_snapshot(snap, path, src, 58)
+    defer items_alpha.destroy()
+    assert_msg(has_completion(items_alpha, "x"), "shadowed local `x` must be present in alpha")
+    assert_eq(completion_detail(items_alpha, "x"), "String")
+    assert_msg(!has_completion(items_alpha, "late"), "local declared after cursor must be excluded (sym.offset < cursor)")
+    assert_msg(!has_completion(items_alpha, "beta_only"), "beta's local must not leak into alpha")
+    assert_msg(has_completion(items_alpha, "recovered_local"), "missing fn span must keep recovery fallback")
+
+    // Half-typed boundary tolerance: cursor == span_end + 1 (81) still in scope for `alpha`
+    let items_edge = lsp_query_completions_from_snapshot(snap, path, src, 81)
+    defer items_edge.destroy()
+    assert_msg(has_completion(items_edge, "late"), "cursor == span_end + 1 must preserve half-typed tolerance")
+
+    // Cursor == span_end + 2 (82) is outside `alpha`'s span
+    let items_past = lsp_query_completions_from_snapshot(snap, path, src, 82)
+    defer items_past.destroy()
+    assert_msg(!has_completion(items_past, "late"), "cursor > span_end + 1 must be outside alpha's span")
+
+    // Cursor inside `beta` at offset 150: `x` resolves to `bool`, `beta_only` visible, `late` from alpha hidden
+    let items_beta = lsp_query_completions_from_snapshot(snap, path, src, 150)
+    defer items_beta.destroy()
+    assert_eq(completion_detail(items_beta, "x"), "bool")
+    assert_msg(has_completion(items_beta, "beta_only"), "beta_only must be visible inside beta")
+    assert_msg(!has_completion(items_beta, "late"), "alpha's local `late` must not leak into beta")
+}
+
+// ── Test 2: Same-Named Methods on Different Types ────────────────────────────
+
+@test("2. Same-named methods on different types isolate locals via owner.name key")
+fn test_same_named_methods_across_types() {
+    let engine = LspQueryEngine.new()
+    defer engine.destroy()
+
+    let path = "/__r11_comp__/methods.kova"
+    let src = "package demo.methods\n" +
+        "pub struct Alpha { pub a: i64 }\n" +
+        "pub struct Beta { pub b: i64 }\n" +
+        "impl Alpha {\n" +
+        "    pub fn run(self) -> i64 {\n" +
+        "        let alpha_only: i64 = self.a\n" +
+        "        return alpha_only\n" +
+        "    }\n" +
+        "}\n" +
+        "impl Beta {\n" +
+        "    pub fn run(self) -> i64 {\n" +
+        "        let beta_only: i64 = self.b\n" +
+        "        return beta_only\n" +
+        "    }\n" +
+        "}\n"
+
+    engine.did_open(path, "file://" + path, 1, src)
+
+    let alpha_cursor = find_byte_offset(src, "return alpha_only", 0) ?? { -1 }
+    assert_msg(alpha_cursor > 0, "find cursor in Alpha.run")
+    let alpha_items = lsp_query_completions(engine, path, alpha_cursor)
+    defer alpha_items.destroy()
+    assert_msg(has_completion(alpha_items, "alpha_only"), "Alpha.run must see alpha_only")
+    assert_msg(!has_completion(alpha_items, "beta_only"), "Alpha.run must not see Beta.run's beta_only")
+
+    let beta_cursor = find_byte_offset(src, "return beta_only", 0) ?? { -1 }
+    assert_msg(beta_cursor > 0, "find cursor in Beta.run")
+    let beta_items = lsp_query_completions(engine, path, beta_cursor)
+    defer beta_items.destroy()
+    assert_msg(has_completion(beta_items, "beta_only"), "Beta.run must see beta_only")
+    assert_msg(!has_completion(beta_items, "alpha_only"), "Beta.run must not see Alpha.run's alpha_only")
+}
+
+// ── Test 3: Half-Typed `pt.` Member Completion Recovery ──────────────────────
+
+@test("3. Half-typed pt. member completion recovery shares function scope index")
+fn test_half_typed_member_completion_recovery() {
+    let engine = LspQueryEngine.new()
+    defer engine.destroy()
+
+    let path = "/__r11_comp__/member_recovery.kova"
+    let src = "package demo.member_recovery\n" +
+        "pub struct Point {\n" +
+        "    pub x: i64,\n" +
+        "    pub y: i64,\n" +
+        "}\n" +
+        "impl Point {\n" +
+        "    pub fn norm(self) -> i64 { return self.x + self.y }\n" +
+        "}\n" +
+        "pub struct Other {\n" +
+        "    pub z: i64,\n" +
+        "}\n" +
+        "pub fn earlier_fn(pt: Other) -> i64 {\n" +
+        "    return pt.z\n" +
+        "}\n" +
+        "pub fn caller(pt: Point) -> i64 {\n" +
+        "    let partial = pt.\n" +
+        "    return 0\n" +
+        "}\n"
+
+    engine.did_open(path, "file://" + path, 1, src)
+
+    let dot_off = (find_byte_offset(src, "let partial = pt.", 0) ?? { -1 }) + byte_len("let partial = pt.")
+    assert_msg(dot_off > 0, "find half-typed pt. offset")
+    let dot_items = lsp_query_completions(engine, path, dot_off)
+    defer dot_items.destroy()
+
+    assert_msg(has_completion(dot_items, "x"), "half-typed pt. must suggest Point.x")
+    assert_msg(has_completion(dot_items, "y"), "half-typed pt. must suggest Point.y")
+    assert_msg(has_completion(dot_items, "norm"), "half-typed pt. must suggest Point.norm method")
+    assert_msg(!has_completion(dot_items, "z"), "earlier_fn's pt: Other must not pollute caller's pt.")
+    assert_msg(!has_completion(dot_items, "fn"), "member completion must not suggest keywords")
+}
+
+// ── Test 4: Top-Level Visibility (Current, Direct Import, Indirect, Private) ─
+
+@test("4. Current file pub+priv, direct import pub visible, indirect and private symbols hidden")
+fn test_top_level_visibility_and_direct_imports() {
+    let engine = LspQueryEngine.new()
+    defer engine.destroy()
+
+    let indirect_path = "/__r11_comp__/indirect.kova"
+    let indirect_src = "package demo.indirect\n" +
+        "pub fn indirect_pub() -> i64 { return 1 }\n" +
+        "fn indirect_priv() -> i64 { return 2 }\n"
+
+    let direct_path = "/__r11_comp__/direct.kova"
+    let direct_src = "package demo.direct\n" +
+        "import demo.indirect\n" +
+        "pub fn direct_pub() -> i64 { return indirect_pub() }\n" +
+        "fn direct_priv() -> i64 { return 3 }\n"
+
+    let main_path = "/__r11_comp__/main.kova"
+    let main_src = "package demo.main\n" +
+        "import demo.direct\n" +
+        "fn local_priv() -> i64 { return 4 }\n" +
+        "pub fn local_pub() -> i64 {\n" +
+        "    let cur: i64 = direct_pub()\n" +
+        "    return cur\n" +
+        "}\n"
+
+    engine.did_open(indirect_path, "file://" + indirect_path, 1, indirect_src)
+    engine.did_open(direct_path, "file://" + direct_path, 1, direct_src)
+    engine.did_open(main_path, "file://" + main_path, 1, main_src)
+
+    let cursor = find_byte_offset(main_src, "return cur", 0) ?? { -1 }
+    assert_msg(cursor > 0, "find cursor in main.kova")
+    let items = lsp_query_completions(engine, main_path, cursor)
+    defer items.destroy()
+
+    assert_msg(has_completion(items, "local_pub"), "current file pub fn must be visible")
+    assert_msg(has_completion(items, "local_priv"), "current file private fn must be visible")
+    assert_msg(has_completion(items, "direct_pub"), "directly imported pub fn must be visible")
+    assert_msg(!has_completion(items, "direct_priv"), "directly imported private fn must be hidden")
+    assert_msg(!has_completion(items, "indirect_pub"), "indirectly imported pub fn must be hidden")
+    assert_msg(!has_completion(items, "indirect_priv"), "indirectly imported private fn must be hidden")
+}
+
+// ── Test 5: Synthetic Snapshots 1000 / 2000 / 4000 / 8000 Parity & O(S+E) ───
+
+@test("5. Synthetic 1000/2000/4000/8000 snapshots match unindexed baseline with O(S+E) filter ops and 0 leaks")
+fn test_synthetic_snapshots_parity_and_linear_scaling() {
+    let baseline_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let baseline_handles = unsafe { keel_rt_audit_live_handles() }
+
+    let scratch = ArenaMgr.create(ByteSize.b(33554432))
+    with (mem: scratch) {
+        let main_path = "/__synth__/main.kova"
+        let source = "fn target_fn() -> i64 {\n    let shadowed: i64 = 1\n    let shadowed: String = \"ok\"\n    return 0\n}\n"
+        let cursor: i64 = 84
+
+        let sizes: [4]i64 = [1000, 2000, 4000, 8000]
+        let mut ops_1000: i64 = 0
+        let mut ops_8000: i64 = 0
+
+        let mut si: i64 = 0
+        while si < 4 {
+            let n = sizes[si]
+            let snap = build_synthetic_snapshot(n, main_path)
+
+            let base_out = DomainVec[LspQueryCompletionItem].with_capacity(64)
+            let idx_out = DomainVec[LspQueryCompletionItem].with_capacity(64)
+
+            let base_ops = baseline_normal_completions_ops(snap, main_path, source, cursor, base_out)
+            let idx_ops = lsp_query_completions_from_snapshot_ops(snap, main_path, source, cursor, idx_out)
+
+            assert_completions_equal(base_out, idx_out)
+            assert_eq(completion_detail(idx_out, "shadowed"), "String")
+
+            let work_size = snap.symbols.len() + snap.imports.len()
+            assert_msg(idx_ops <= work_size * 5,
+                "indexed filter ops must stay O(S+E): idx_ops=" + fmt_i64(idx_ops) +
+                " work_size=" + fmt_i64(work_size))
+            assert_msg(idx_ops * 20 < base_ops,
+                "indexed filter ops must dramatically beat quadratic baseline: idx_ops=" +
+                fmt_i64(idx_ops) + " base_ops=" + fmt_i64(base_ops))
+
+            unsafe {
+                keel_eprintln("[R11-05 BENCH] S=" + fmt_i64(snap.symbols.len()) +
+                    " E=" + fmt_i64(snap.imports.len()) +
+                    " baseline_ops=" + fmt_i64(base_ops) +
+                    " indexed_ops=" + fmt_i64(idx_ops))
+            }
+
+            if n == 1000 { ops_1000 = idx_ops }
+            if n == 8000 { ops_8000 = idx_ops }
+
+            base_out.destroy()
+            idx_out.destroy()
+            snap.destroy()
+            si += 1
+        }
+
+        // 8x input size should yield ~8x ops (linear), well below 10x (quadratic would be ~64x).
+        assert_msg(ops_1000 > 0 && ops_8000 <= ops_1000 * 10,
+            "expected linear O(S+E) growth from 1000 to 8000: ops_1000=" + fmt_i64(ops_1000) +
+            " ops_8000=" + fmt_i64(ops_8000))
+    }
+    scratch.destroy()
+
+    let after_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let after_handles = unsafe { keel_rt_audit_live_handles() }
+    assert_eq(after_bytes, baseline_bytes)
+    assert_eq(after_handles, baseline_handles)
+}
