@@ -1,0 +1,99 @@
+// Native worker bridge. The sink synchronously copies the borrowed slot.
+// Install once per worker and detach before destroying its callback cell.
+package rt.obs.kova_obs_emit
+
+@repr(.c)
+pub struct KovaObsSlotV1 {
+    pub mono_ns: u64,
+    pub task_id: u64,
+    pub arg0: u64,
+    pub arg1: u32,
+    pub site_id: u16,
+    pub kind: u8,
+    pub aux: u8,
+}
+
+pub const KOVA_OBS_SITE_TASK_SPAWN: u16 = 10
+pub const KOVA_OBS_SITE_TASK_PARK: u16 = 11
+pub const KOVA_OBS_SITE_TASK_YIELD: u16 = 12
+pub const KOVA_OBS_SITE_TASK_SUSPEND: u16 = 13
+pub const KOVA_OBS_SITE_TASK_RESUME: u16 = 14
+pub const KOVA_OBS_SITE_TASK_STACKFUL_FALLBACK: u16 = 15
+pub const KOVA_OBS_SITE_TASK_COMPLETE: u16 = 16
+pub const KOVA_OBS_SITE_ISOLATE_FAULT: u16 = 17
+pub const KOVA_OBS_SITE_ISOLATE_DECISION: u16 = 18
+pub const KOVA_OBS_SITE_SCOPE_CANCEL: u16 = 19
+pub const KOVA_OBS_SITE_SCOPE_CANCEL_DELIVER: u16 = 20
+pub const KOVA_OBS_SITE_TASK_UNPARK: u16 = 29
+pub const KOVA_OBS_SITE_TASK_DRAIN_WAIT: u16 = 30
+pub const KOVA_OBS_SITE_ARENA_CHUNK_BORROW: u16 = 31
+pub const KOVA_OBS_SITE_CHUNK_POOL_MISS: u16 = 32
+pub const KOVA_OBS_SITE_ARENA_ADAPTIVE_SHRINK: u16 = 33
+pub const KOVA_OBS_SITE_ARENA_RELEASE_OS: u16 = 34
+pub const KOVA_OBS_SITE_LEDGER_QUOTA_CROSS: u16 = 35
+pub const KOVA_OBS_SITE_ARENA_BLOAT_RETIRE: u16 = 36
+
+pub const KOVA_OBS_KIND_EVENT: u8 = 0
+pub const KOVA_OBS_KIND_BEGIN: u8 = 1
+pub const KOVA_OBS_KIND_END: u8 = 2
+pub const KOVA_OBS_AUX_OVERFLOW: u8 = 128
+pub const KOVA_OBS_AUX_SOFT: u8 = 1
+pub const KOVA_OBS_AUX_HARD: u8 = 2
+pub const KOVA_OBS_SLOW_POLL_NS: u64 = 50000
+
+type KovaObsSink = extern "C" fn(usize)
+extern "C" fn keel_monotonic_now_ns() -> u64
+extern "C" fn keel_carrier_current_owner_id() -> u64
+
+@thread_local
+let mut kova_obs_sink: usize = 0
+@thread_local
+let mut kova_obs_elevated: u32 = 0
+
+@export("kova_obs_install")
+pub fn kova_obs_install(cell: usize, elevated: u32) {
+    kova_obs_sink = cell
+    kova_obs_elevated = elevated
+}
+
+@export("kova_obs_active")
+pub fn kova_obs_active() -> bool { return kova_obs_sink != 0 }
+
+fn kova_obs_write(ns: u64, task: u64, arg: u64, value: u32, site: u16, kind: u8, aux: u8) {
+    let mut slot = KovaObsSlotV1 {
+        mono_ns: ns, task_id: task, arg0: arg, arg1: value, site_id: site, kind: kind, aux: aux,
+    }
+    unsafe {
+        let sink = *ptr.from_addr[*const KovaObsSink](kova_obs_sink)
+        sink(builtin.addr(builtin.stack_addr(slot)))
+    }
+}
+
+@export("kova_obs_transition")
+pub fn kova_obs_transition(task: u64, arg: u64, gen: u32, site: u16, kind: u8, aux: u8) {
+    if !kova_obs_active() { return }
+    kova_obs_write(unsafe { keel_monotonic_now_ns() }, task, arg, gen, site, kind, aux)
+}
+
+@export("kova_obs_poll")
+pub fn kova_obs_poll(task: u64, start: u64, end: u64) {
+    if !kova_obs_active() || end < start { return }
+    if end - start <= KOVA_OBS_SLOW_POLL_NS && kova_obs_elevated == 0 { return }
+    kova_obs_write(start, task, 0, 0, KOVA_OBS_SITE_TASK_RESUME, KOVA_OBS_KIND_BEGIN, 0)
+    kova_obs_write(end, task, 0, 0, KOVA_OBS_SITE_TASK_SUSPEND, KOVA_OBS_KIND_END, 0)
+}
+
+// Both identities come from process-wide non-recycling incarnations.
+// Reserve zero for absent owners. Drop unrepresentable identities instead
+// of silently aliasing an earlier incarnation after 32-bit exhaustion.
+fn kova_obs_handle(id: u64) -> u32 { return builtin.lossy_to[u32](id) }
+
+@export("kova_obs_manager")
+pub fn kova_obs_manager(site: u16, arena: u64, ledger: u64, bytes: u64, reason: u8) {
+    if !kova_obs_active() || arena > 4294967295 || ledger > 4294967295 { return }
+    let pair = (kova_obs_handle(arena) as u64 << 32) | (kova_obs_handle(ledger) as u64)
+    let overflow = bytes > 4294967295
+    let count: u32 = if overflow { 4294967295 } else { builtin.lossy_to[u32](bytes) }
+    let aux = if overflow { reason | KOVA_OBS_AUX_OVERFLOW } else { reason }
+    kova_obs_transition(unsafe { keel_carrier_current_owner_id() }, pair, count, site, KOVA_OBS_KIND_EVENT, aux)
+}
