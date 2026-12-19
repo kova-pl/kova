@@ -25,11 +25,17 @@ def strip_stage0_lang_annotations(text):
     return re.sub(r'(?m)^[ \t]*@(?:lang\("[^"\n]*"\)|trusted_sync)[ \t]*\n', "", text)
 
 
+def strip_stage0_policy_annotations(text):
+    # The published v0.5.0 seed does not know these policy rules. Stage-1
+    # continues to read the original annotations and enforce the rules.
+    return re.sub(r'(?m)^[^\n]*(?:W1210|W1001)[^\n]*\n?', "", text)
+
+
 def strip_visibility_annotations(text):
     # The portable seed predates these visibility annotations. The current
     # compiler reads the original standard library and enforces them there.
     text = strip_stage0_lang_annotations(text)
-    return re.sub(r'(?m)^[ \t]*@(?:doc\(hidden\)|internal|experimental\(reason: "[^"\n]*"\))[ \t]*\n', "", text)
+    return strip_stage0_policy_annotations(re.sub(r'(?m)^[ \t]*@(?:doc\(hidden\)|internal|experimental\(reason: "[^"\n]*"\))[ \t]*\n', "", text))
 
 
 def lower_drop_calls(text):
@@ -164,7 +170,7 @@ def seed_compiler_source(name, text):
     text = seed_domain_storage(seed_project_storage(text))
     # These lint policies postdate the portable seed. Stage-1 checks the
     # annotations in the original compiler sources.
-    text = re.sub(r'(?m)^[ \t]*@allow\(W(?:1001|1210), reason: "[^"\n]*"\)\n', "", text)
+    text = strip_stage0_policy_annotations(text)
     text = lower_drop_calls(text).replace("Bytes.try_with_capacity(", "Bytes.owned_with_capacity(")
     # The pinned Stage-0 memory module takes integer arena budgets.
     text = re.sub(r"(ArenaMgr\.(?:create|try_create)\()ByteSize\.b\((\w+)\)\)", r"\1\2)", text)
@@ -235,6 +241,14 @@ def seed_compiler_source(name, text):
             "lkp_to_pir.kova": "Bytes.create() catch { return Err(PirError.OutOfMemory) }",
             "pir_printer.kova": "Bytes.create() catch { return Err(PirError.OutOfMemory) }",
             "pir_model.kova": "Bytes.owned_with_capacity(0) catch { return Err(PirError.OutOfMemory) }",
+            'kova_hir_pool.kova': 'Bytes.owned_with_capacity(0) catch { assert_msg(false, \"out of memory\"); unreachable() }',
+            'arm64_hotpatch.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
+            'driver_daemon.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
+            'host_hotpatch_uds.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
+            'dev_hotpatch_diff.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
+            'kova_obs_sidecar.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
+            'kova_query_dag.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
+            'kova_query_graph.kova': 'Bytes.owned_with_capacity(0) catch { unreachable() }',
         }[name]
         text = text.replace("Bytes.new()", constructor)
     # Legacy lookups return values directly instead of one-element slices.
@@ -315,7 +329,7 @@ def main():
                 stage_std_source(path, destination)
             elif path.suffix == ".kova":
                 destination.write_text(
-                    strip_stage0_lang_annotations(path.read_text(encoding="utf-8")),
+                    strip_stage0_policy_annotations(strip_stage0_lang_annotations(path.read_text(encoding="utf-8"))),
                     encoding="utf-8",
                 )
             else:
@@ -372,6 +386,9 @@ def main():
     link_source(staged_rt, args.destination / "rt")
     compiler = args.destination / "compiler"
     shutil.copytree(args.source / "compiler", compiler)
+    for path in compiler.rglob("*.kova"):
+        source = path.read_text(encoding="utf-8")
+        path.write_text(strip_stage0_policy_annotations(source), encoding="utf-8")
     if args.portable_seed:
         storage = compiler / "storage" / "bytes.kova"
         seal = args.destination / "std" / "collections" / "compiler_seal.kova"
@@ -392,31 +409,33 @@ def main():
         # `with` expression after evacuate. Compute this digest in the caller's
         # arena for Stage-0. Stage-1 retains the scratch arena of the original.
         digest = compiler / "bmeta_emit.kova"
-        source = digest.read_text(encoding="utf-8")
-        digest.write_text(source.replace(
-            "    let scratch = ArenaMgr.unbounded()\n"
-            "    defer scratch.destroy()\n"
-            "    return with (mem: scratch) {\n"
-            "        scratch.evacuate(bmeta_merge_root_digest(input_scope, root, root_digest, deps))\n"
-            "    }",
-            "    return bmeta_merge_root_digest(input_scope, root, root_digest, deps)",
-        ), encoding="utf-8")
+        if digest.exists():
+            source = digest.read_text(encoding="utf-8")
+            digest.write_text(source.replace(
+                "    let scratch = ArenaMgr.unbounded()\n"
+                "    defer scratch.destroy()\n"
+                "    return with (mem: scratch) {\n"
+                "        scratch.evacuate(bmeta_merge_root_digest(input_scope, root, root_digest, deps))\n"
+                "    }",
+                "    return bmeta_merge_root_digest(input_scope, root, root_digest, deps)",
+            ), encoding="utf-8")
         # As with the digest above, Stage-0 misattributes the evacuated result.
         # Parse into the declaration arena when building with the portable seed.
         contracts = compiler / "hir_contracts.kova"
-        source = contracts.read_text(encoding="utf-8")
-        original = (
-            "    let checked = with (mem: fn_hir_arena) {\n"
-            "        let value = hir_contract_parse(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, hir_contract_capture(), first, end, name)\n"
-            "        fn_hir_arena.evacuate(value)\n"
-            "    }"
-        )
-        if source.count(original) != 1:
-            raise ValueError("expected one hir contract arena expression")
-        contracts.write_text(source.replace(
-            original,
-            "    let checked = hir_contract_parse(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, hir_contract_capture(), first, end, name)",
-        ), encoding="utf-8")
+        if contracts.exists():
+            source = contracts.read_text(encoding="utf-8")
+            original = (
+                "    let checked = with (mem: fn_hir_arena) {\n"
+                "        let value = hir_contract_parse(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, hir_contract_capture(), first, end, name)\n"
+                "        fn_hir_arena.evacuate(value)\n"
+                "    }"
+            )
+            if source.count(original) != 1:
+                raise ValueError("expected one hir contract arena expression")
+            contracts.write_text(source.replace(
+                original,
+                "    let checked = hir_contract_parse(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, hir_contract_capture(), first, end, name)",
+            ), encoding="utf-8")
     link_source(compiler, args.destination / "stage1")
 
 
