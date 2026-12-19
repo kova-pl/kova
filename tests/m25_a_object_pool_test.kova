@@ -3,6 +3,7 @@
 package m25_a_object_pool_test
 
 import std.collections.{Vec}
+import std.err.{isolate}
 import std.ffi.{out_i64}
 import std.fmt.{fmt_i64}
 import std.io.{println}
@@ -291,11 +292,224 @@ fn run_lookup_microbench() -> void {
     println("m25_a_object_pool microbench (204800 lookups): raw_ns=" + fmt_i64(raw_ns) + " pool_ns=" + fmt_i64(pool_ns))
 }
 
+fn test_try_insert_with_trap_rollback_and_retirement() -> void {
+    let mut drops = out_i64()
+    let mut order = out_i64()
+    let mut seen_raw = out_i64()
+    let drops_ptr = drops.as_mut_ptr()
+    let order_ptr = order.as_mut_ptr()
+    let seen_ptr = seen_raw.as_mut_ptr()
+
+    {
+        let mut pool = ObjectPool[DropNode].bounded("test.unwind.bounded", 1) catch {
+            assert(false)
+            ObjectPool[DropNode].new()
+        }
+        assert_eq(pool.max_capacity(), 1)
+
+        // Keep `pool` outside the synchronous trap boundary so recovery operates
+        // on the exact same live pool instance.
+        let pool_addr = unsafe { builtin.addr(builtin.stack_addr(pool)) }
+
+        // 1) Trap after reserving a fresh slot: slot must recycle without dropping uninitialized T.
+        let fresh_trap = isolate(|| -> void {
+            unsafe {
+                let target = ptr.from_addr[*mut ObjectPool[DropNode]](pool_addr)
+                let _ = (*target).try_insert_with(|h: PoolHandle[DropNode]| -> DropNode {
+                    unsafe { *seen_ptr = builtin.bitcast[i64](h.to_raw()) }
+                    assert_msg(false, "try_insert_with fresh slot trap")
+                    return DropNode { id: 99, self_handle: h, drop_count: drops_ptr, drop_order: order_ptr }
+                })
+            }
+        })
+        let Err(fresh_failure) = fresh_trap else {
+            assert_msg(false, "expected fresh-slot constructor trap to fail isolate")
+            return
+        }
+        assert_msg(fresh_failure.message == "try_insert_with fresh slot trap", "unexpected trap message")
+        assert_eq(pool.len(), 0)
+        assert(pool.is_empty())
+        assert_eq(pool.retired_slots(), 0)
+        assert_eq(load_counter(drops_ptr), 0)
+
+        let leaked_fresh = PoolHandle[DropNode].from_raw(builtin.bitcast[u64](load_counter(seen_ptr)))
+        assert(!leaked_fresh.is_null())
+        assert_eq(leaked_fresh.slot_index(), 0)
+        assert_eq(leaked_fresh.generation, 1)
+        assert(!pool.contains(leaked_fresh))
+        let fresh_removed = match pool.validate(leaked_fresh) {
+            Err(PoolError.AlreadyRemoved) => true,
+            _ => false,
+        }
+        assert(fresh_removed)
+
+        // 2) Re-inserting into the same max_capacity=1 pool must succeed (never PoolFull),
+        //    and the leaked handle must not match the newly published element.
+        let h_live = pool.try_insert_with(|h: PoolHandle[DropNode]| -> DropNode {
+            DropNode { id: 1, self_handle: h, drop_count: drops_ptr, drop_order: order_ptr }
+        }) catch {
+            assert_msg(false, "re-insert after fresh-slot trap must not return PoolFull")
+            PoolHandle[DropNode].null()
+        }
+        assert_eq(pool.len(), 1)
+        assert_eq(h_live.slot_index(), leaked_fresh.slot_index())
+        assert_eq(h_live.generation, leaked_fresh.generation + 1)
+        assert(h_live.ne(leaked_fresh))
+        assert(pool.contains(h_live))
+        assert(!pool.contains(leaked_fresh))
+        let fresh_stale = match pool.validate(leaked_fresh) {
+            Err(PoolError.StaleHandle) => true,
+            _ => false,
+        }
+        assert(fresh_stale)
+        let same_live_self = pool.with_ref[bool](h_live, |n: DropNode| {
+            n.self_handle.eq(h_live) && n.id == 1
+        }) catch { false }
+        assert(same_live_self)
+
+        // Reservation failure on full pool must return PoolFull without rollback side effects.
+        let full_err = match pool.try_insert_with(|h: PoolHandle[DropNode]| -> DropNode {
+            assert_msg(false, "callback must not run when pool is full")
+            DropNode { id: 98, self_handle: h, drop_count: drops_ptr, drop_order: order_ptr }
+        }) {
+            Err(PoolError.PoolFull) => true,
+            _ => false,
+        }
+        assert(full_err)
+        assert_eq(pool.len(), 1)
+        assert(pool.contains(h_live))
+
+        // Delete live slot to place it onto the freelist (generation becomes 3).
+        assert(pool.delete(h_live).is_ok())
+        assert_eq(pool.len(), 0)
+        assert_eq(load_counter(drops_ptr), 1)
+        assert_eq(load_counter(order_ptr), 1)
+
+        // 3) Trap after reserving a slot from the freelist: must recycle and invalidate temp handle.
+        let free_trap = isolate(|| -> void {
+            unsafe {
+                let target = ptr.from_addr[*mut ObjectPool[DropNode]](pool_addr)
+                let _ = (*target).try_insert_with(|h: PoolHandle[DropNode]| -> DropNode {
+                    unsafe { *seen_ptr = builtin.bitcast[i64](h.to_raw()) }
+                    assert_msg(false, "try_insert_with freelist slot trap")
+                    return DropNode { id: 97, self_handle: h, drop_count: drops_ptr, drop_order: order_ptr }
+                })
+            }
+        })
+        let Err(free_failure) = free_trap else {
+            assert_msg(false, "expected freelist constructor trap to fail isolate")
+            return
+        }
+        assert_msg(free_failure.message == "try_insert_with freelist slot trap", "unexpected trap message")
+        assert_eq(pool.len(), 0)
+        assert_eq(pool.retired_slots(), 0)
+        assert_eq(load_counter(drops_ptr), 1)
+
+        let leaked_free = PoolHandle[DropNode].from_raw(builtin.bitcast[u64](load_counter(seen_ptr)))
+        assert_eq(leaked_free.slot_index(), 0)
+        assert_eq(leaked_free.generation, 3)
+        assert(!pool.contains(leaked_free))
+
+        // Re-insert into the same pool must succeed with generation 4.
+        let h_after_free = pool.try_insert_with(|h: PoolHandle[DropNode]| -> DropNode {
+            DropNode { id: 2, self_handle: h, drop_count: drops_ptr, drop_order: order_ptr }
+        }) catch {
+            assert_msg(false, "re-insert after freelist trap must succeed")
+            PoolHandle[DropNode].null()
+        }
+        assert_eq(pool.len(), 1)
+        assert_eq(h_after_free.slot_index(), 0)
+        assert_eq(h_after_free.generation, 4)
+        assert(h_after_free.ne(leaked_free))
+        assert(pool.contains(h_after_free))
+        assert(!pool.contains(leaked_fresh))
+        assert(!pool.contains(leaked_free))
+        let free_stale = match pool.validate(leaked_free) {
+            Err(PoolError.StaleHandle) => true,
+            _ => false,
+        }
+        assert(free_stale)
+        let same_after_self = pool.with_ref[bool](h_after_free, |n: DropNode| {
+            n.self_handle.eq(h_after_free) && n.id == 2
+        }) catch { false }
+        assert(same_after_self)
+
+        assert(pool.delete(h_after_free).is_ok())
+        assert_eq(pool.len(), 0)
+        assert_eq(load_counter(drops_ptr), 2)
+        assert_eq(load_counter(order_ptr), 12)
+    }
+    assert_eq(load_counter(drops_ptr), 2)
+
+    // 4) Generation exhaustion on rollback must permanently retire the slot (never wrap to 0).
+    let mut seen_max_raw = out_i64()
+    let seen_max_ptr = seen_max_raw.as_mut_ptr()
+    let mut retire_pool = ObjectPool[i64].bounded("test.unwind.retire", 2) catch {
+        assert(false)
+        ObjectPool[i64].new()
+    }
+    let h_seed = retire_pool.insert(11)
+    let Some(h_penult) = retire_pool.__set_slot_gen_for_test(h_seed, 4294967294) else {
+        assert(false)
+        return
+    }
+    let Some(seed_val) = retire_pool.remove(h_penult) else {
+        assert(false)
+        return
+    }
+    assert_eq(seed_val, 11)
+    assert_eq(retire_pool.len(), 0)
+    assert_eq(retire_pool.retired_slots(), 0)
+
+    let retire_addr = unsafe { builtin.addr(builtin.stack_addr(retire_pool)) }
+    let max_trap = isolate(|| -> void {
+        unsafe {
+            let target = ptr.from_addr[*mut ObjectPool[i64]](retire_addr)
+            let _ = (*target).try_insert_with(|h: PoolHandle[i64]| -> i64 {
+                unsafe { *seen_max_ptr = builtin.bitcast[i64](h.to_raw()) }
+                assert_msg(false, "try_insert_with max gen trap")
+                return 0
+            })
+        }
+    })
+    let Err(max_failure) = max_trap else {
+        assert_msg(false, "expected max-generation constructor trap to fail isolate")
+        return
+    }
+    assert_msg(max_failure.message == "try_insert_with max gen trap", "unexpected trap message")
+    assert_eq(retire_pool.len(), 0)
+    assert_eq(retire_pool.retired_slots(), 1)
+
+    let leaked_max = PoolHandle[i64].from_raw(builtin.bitcast[u64](load_counter(seen_max_ptr)))
+    assert_eq(leaked_max.slot_index(), 0)
+    assert_eq(leaked_max.generation, 4294967295)
+    assert(!retire_pool.contains(leaked_max))
+
+    // Next insert must allocate slot 1 (gen 1) and never reuse retired slot 0.
+    let h_next = retire_pool.try_insert_with(|_h: PoolHandle[i64]| -> i64 { 777 }) catch {
+        assert_msg(false, "insert into remaining fresh slot after retirement must succeed")
+        PoolHandle[i64].null()
+    }
+    assert_eq(h_next.slot_index(), 1)
+    assert_eq(h_next.generation, 1)
+    assert(!h_next.is_null())
+    assert_eq(retire_pool.len(), 1)
+    assert_eq(retire_pool.get_copy(h_next) catch { -1 }, 777)
+
+    // With slot 0 retired and slot 1 occupied, the max_capacity=2 pool is now full.
+    let retired_full = match retire_pool.try_insert_with(|_h: PoolHandle[i64]| -> i64 { 888 }) {
+        Err(PoolError.PoolFull) => true,
+        _ => false,
+    }
+    assert(retired_full)
+}
+
 fn main() -> i64 {
     test_handle_layout_and_null()
     test_basic_crud_and_stale_rejection()
     test_budget_and_generation_wrap_safety()
     test_insert_with_for_each_drain_and_drop_counts()
+    test_try_insert_with_trap_rollback_and_retirement()
     run_lookup_microbench()
     println("m25_a_object_pool_test PASS")
     return 0
