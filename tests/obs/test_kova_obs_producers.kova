@@ -7,14 +7,16 @@ import std.mem.scope_arena.{ScopeArena}
 import std.mem.chunk_pool.{ChunkPool}
 
 @repr(.c)
-struct KovaObsSlotV1 {
-    mono_ns: u64, task_id: u64, arg0: u64, arg1: u32, site_id: u16, kind: u8, aux: u8,
+struct KovaObsRecord {
+    delta_ticks: u32, event_kind: u16, flags: u16,
+    task_id: u32, loc_id: u32, arg0: u64, arg1: u64,
 }
 
 type KovaObsCallback = extern "C" fn(usize)
 extern "C" fn kova_obs_install(cell: usize, elevated: u32)
-extern "C" fn kova_obs_poll(task: u64, start: u64, end: u64)
-extern "C" fn kova_obs_manager(site: u16, arena: u64, ledger: u64, bytes: u64, reason: u8)
+extern "C" fn kova_obs_wait_edge(task: u32, arg: u64, gen: u64, waking: bool, reason: u8)
+extern "C" fn kova_obs_poll(task: u32, start: u64, end: u64)
+extern "C" fn kova_obs_manager(kind: u16, arena: u64, ledger: u64, bytes: u64, reason: u8)
 extern "C" fn keel_carrier_current_owner_id() -> u64
 
 @thread_local
@@ -25,29 +27,29 @@ let mut kova_obs_count: i64 = 0
 fn kova_obs_record(slot: usize) {
     assert(kova_obs_count < 64)
     unsafe {
-        let value = *ptr.from_addr[*const KovaObsSlotV1](slot)
-        *ptr.from_addr[*mut KovaObsSlotV1](kova_obs_buffer + kova_obs_count as usize * 32) = value
+        let value = *ptr.from_addr[*const KovaObsRecord](slot)
+        *ptr.from_addr[*mut KovaObsRecord](kova_obs_buffer + kova_obs_count as usize * 32) = value
     }
     kova_obs_count += 1
 }
 
-fn kova_obs_at(index: i64) -> KovaObsSlotV1 {
+fn kova_obs_at(index: i64) -> KovaObsRecord {
     assert(index >= 0 && index < kova_obs_count)
-    return unsafe { *ptr.from_addr[*const KovaObsSlotV1](kova_obs_buffer + index as usize * 32) }
+    return unsafe { *ptr.from_addr[*const KovaObsRecord](kova_obs_buffer + index as usize * 32) }
 }
 
-fn kova_obs_find(site: u16) -> KovaObsSlotV1 {
+fn kova_obs_find(kind: u16) -> KovaObsRecord {
     for i in 0..kova_obs_count {
         let slot = kova_obs_at(i)
-        if slot.site_id == site { return slot }
+        if slot.event_kind == kind { return slot }
     }
-    assert_msg(false, "missing producer site")
+    assert_msg(false, "missing producer event")
     return kova_obs_at(0)
 }
 
-@test("slot layout, byte saturation and strict poll filter")
+@test("record layout, full-width bytes and strict poll filter")
 fn kova_obs_contract() {
-    assert_eq(sizeof[KovaObsSlotV1](), 32)
+    assert_eq(sizeof[KovaObsRecord](), 32)
     let mut buffer: [256]u64 = [0; 256]
     let mut callback: KovaObsCallback = |slot: usize| { kova_obs_record(slot) }
     kova_obs_buffer = unsafe { builtin.addr(builtin.stack_addr(buffer)) }
@@ -62,28 +64,29 @@ fn kova_obs_contract() {
     assert_eq(kova_obs_count, 0)
     unsafe { kova_obs_poll(7, 1, 50002) }
     assert_eq(kova_obs_count, 2)
-    assert_eq(kova_obs_at(0).mono_ns, 1)
-    assert_eq(kova_obs_at(0).kind, 1)
-    assert_eq(kova_obs_at(1).mono_ns, 50002)
-    assert_eq(kova_obs_at(1).kind, 2)
+    assert_eq(kova_obs_at(0).event_kind, 0x1001)
+    assert_eq(kova_obs_at(1).event_kind, 0x1002)
     assert_eq(kova_obs_at(1).task_id, 7)
     assert_eq(kova_obs_at(1).arg0, 50001)
     assert_eq(kova_obs_at(0).arg1, kova_obs_at(1).arg1)
     unsafe {
         kova_obs_install(cell, 1)
         kova_obs_poll(8, 10, 11)
-        kova_obs_manager(31, 13, 17, 4294967295, 0)
-        kova_obs_manager(35, 13, 17, 4294967296, 2)
-        kova_obs_manager(31, 4294967309, 17, 1, 0)
+        kova_obs_manager(0x2001, 13, 17, 4294967295, 0)
+        kova_obs_manager(0x2005, 13, 17, 4294967296, 2)
+        kova_obs_manager(0x2001, 4294967309, 17, 1, 0)
     }
     assert_eq(kova_obs_count, 6)
-    assert_eq(kova_obs_at(4).aux, 0)
+    assert_eq(kova_obs_at(4).flags, 0)
     let slot = kova_obs_at(5)
-    assert_eq(slot.site_id, 35)
-    assert_eq(slot.task_id, unsafe { keel_carrier_current_owner_id() })
+    assert_eq(slot.task_id as u64, unsafe { keel_carrier_current_owner_id() })
+    assert_eq(slot.event_kind, 0x2005)
     assert_eq(slot.arg0, 55834574865)
-    assert_eq(slot.arg1, 4294967295)
-    assert_eq(slot.aux, 130)
+    assert_eq(slot.arg1, 4294967296)
+    assert_eq(slot.flags, 2)
+    unsafe { kova_obs_wait_edge(7, 1, 4294967297, false, 3) }
+    assert_eq(kova_obs_at(6).arg1, 4294967297)
+    assert_eq(kova_obs_at(6).loc_id, 0)
 }
 
 @test("successful bumps and first chunk reset are silent, cold paths retain ownership")
@@ -110,27 +113,25 @@ fn kova_obs_arena() {
     assert_eq(kova_obs_count, 2)
     let miss = kova_obs_at(0)
     let borrow = kova_obs_at(1)
-    assert_eq(miss.site_id, 32)
-    assert_eq(borrow.site_id, 31)
-    assert_eq(miss.kind, 32)
-    assert_eq(borrow.kind, 31)
+    assert_eq(miss.event_kind, 0x2002)
+    assert_eq(borrow.event_kind, 0x2001)
     assert_eq(miss.arg0, borrow.arg0)
     assert_eq(miss.arg1, 262160)
     assert_eq(borrow.arg1, 262160)
-    assert_eq(borrow.aux, 0)
-    assert(borrow.mono_ns >= miss.mono_ns && miss.mono_ns > 0)
-    assert_eq(borrow.task_id, unsafe { keel_carrier_current_owner_id() })
+    assert_eq(borrow.flags, 0)
+    assert(borrow.delta_ticks == 0 && miss.delta_ticks == 0)
+    assert_eq(borrow.task_id as u64, unsafe { keel_carrier_current_owner_id() })
     assert(borrow.arg0 >> 32 != 0)
     let id = borrow.arg0 & 4294967295
     assert(id != 0)
     for _ in 0..9 { arena.reset() }
-    let shrink = kova_obs_find(33)
+    let shrink = kova_obs_find(0x2003)
     assert_eq(shrink.arg0, borrow.arg0)
     assert_eq(shrink.arg1, 262144)
     ChunkPool.drain_all()
-    let release = kova_obs_find(34)
-    assert_eq(shrink.kind, 33)
-    assert_eq(release.kind, 34)
+    let release = kova_obs_find(0x2004)
+    assert_eq(shrink.event_kind, 0x2003)
+    assert_eq(release.event_kind, 0x2004)
     assert_eq(release.arg0, shrink.arg0)
     assert_eq(release.arg1, 262160)
     assert_eq(kova_obs_count, 4)
@@ -159,17 +160,16 @@ fn kova_obs_quota_edges() {
     assert_eq(kova_obs_count, 4)
     for i in 0..4 {
         let slot = kova_obs_at(i)
-        assert_eq(slot.site_id, 35)
-        assert_eq(slot.kind, 35)
+        assert_eq(slot.event_kind, 0x2005)
         assert(slot.arg0 > 0 && slot.arg0 <= 4294967295)
         assert_eq(slot.arg0, kova_obs_at(0).arg0)
     }
-    assert_eq(kova_obs_at(0).aux, 1)
+    assert_eq(kova_obs_at(0).flags, 1)
     assert_eq(kova_obs_at(1).arg1, 800)
-    assert_eq(kova_obs_at(2).aux, 2)
+    assert_eq(kova_obs_at(2).flags, 2)
     assert_eq(kova_obs_at(2).arg1, 1000)
-    assert_eq(kova_obs_at(3).aux, 130)
-    assert_eq(kova_obs_at(3).arg1, 4294967295)
+    assert_eq(kova_obs_at(3).flags, 2)
+    assert_eq(kova_obs_at(3).arg1, 4294967296)
 }
 
 type KovaObsEntry = extern "C" fn(usize) -> usize
@@ -219,19 +219,19 @@ fn kova_obs_wake_chain() {
         assert(keel_sl_sched_wait_idle(sched, 0) == 1)
         keel_sl_sched_destroy(sched)
     }
-    let park = kova_obs_find(11)
-    let wake = kova_obs_find(29)
+    let park = kova_obs_find(0x1003)
+    let wake = kova_obs_find(0x1004)
     assert(park.arg0 != 0 && park.arg1 != 0 && park.task_id != 0)
-    assert_eq(park.kind, 3)
-    assert_eq(park.aux, 2)
-    assert_eq(wake.kind, 4)
+    assert_eq(park.event_kind, 0x1003)
+    assert_eq(park.flags, 2)
+    assert_eq(wake.event_kind, 0x1004)
     assert_eq(wake.task_id, park.task_id)
     assert_eq(wake.arg1, park.arg1)
     assert_eq(wake.arg0, unsafe { keel_carrier_current_owner_id() })
-    assert(wake.arg0 != park.task_id && wake.mono_ns >= park.mono_ns)
+    assert(wake.arg0 != park.task_id as u64)
     let mut wakes: i64 = 0
     for i in 0..kova_obs_count {
-        if kova_obs_at(i).site_id == 29 { wakes += 1 }
+        if kova_obs_at(i).event_kind == 0x1004 { wakes += 1 }
     }
     assert_eq(wakes, 1)
 }
@@ -321,23 +321,18 @@ fn kova_obs_cancel_chain() {
     kova_obs_buffer = probe.cancels
     let root = kova_obs_at(0)
     let child = kova_obs_at(1)
-    assert_eq(root.site_id, 19)
-    assert_eq(root.arg0, child.task_id)
-    assert_eq(child.site_id, 20)
-    assert_eq(child.arg0, root.task_id)
+    assert_eq(root.arg0, child.task_id as u64)
+    assert_eq(child.arg0, root.task_id as u64)
     assert(child.task_id != root.task_id && child.task_id != 0)
     assert_eq(child.arg1, root.arg1)
-    assert_eq(begin.site_id, 30)
-    assert_eq(end.site_id, 30)
-    assert_eq(root.kind, 5)
-    assert_eq(child.kind, 6)
-    assert_eq(begin.kind, 7)
-    assert_eq(end.kind, 8)
+    assert_eq(root.event_kind, 0x1005)
+    assert_eq(child.event_kind, 0x1006)
+    assert_eq(begin.event_kind, 0x1007)
+    assert_eq(end.event_kind, 0x1008)
     assert_eq(begin.task_id, root.task_id)
     assert_eq(end.task_id, root.task_id)
     assert(begin.arg0 != 0 && begin.arg0 == end.arg0)
     assert(begin.arg1 != 0 && begin.arg1 == end.arg1)
-    assert(begin.mono_ns <= root.mono_ns && root.mono_ns <= child.mono_ns && child.mono_ns <= end.mono_ns)
 }
 
 // KOVA_ARENA_WARN_KB=1 exercises the diagnostic. With warnings off only
@@ -356,14 +351,13 @@ fn kova_obs_retirement() {
     unsafe { kova_obs_install(builtin.addr(builtin.stack_addr(callback)), 0) }
     defer { unsafe { kova_obs_install(0, 0) } }
     drop(move arena)
-    let release = kova_obs_find(34)
+    let release = kova_obs_find(0x2004)
     assert_eq(release.arg1, 4112)
     assert(release.arg0 >> 32 != 0 && (release.arg0 & 4294967295) != 0)
     if threshold > 0 && threshold <= 2048 {
         assert_eq(kova_obs_count, 2)
         let diagnostic = kova_obs_at(0)
-        assert_eq(diagnostic.site_id, 36)
-        assert_eq(diagnostic.kind, 36)
+        assert_eq(diagnostic.event_kind, 0x2006)
         assert_eq(diagnostic.arg0, release.arg0)
         assert_eq(diagnostic.arg1, 2048)
     } else {

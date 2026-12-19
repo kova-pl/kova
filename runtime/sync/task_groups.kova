@@ -25,7 +25,7 @@ struct TaskGroup {
     ws: usize, local: usize, cancel: usize, active: usize, limit: usize,
     detached: bool, sticky: bool, closing: bool, canceled: bool, failed_fast: bool, has_failure: bool, failure_oom: bool,
     first_status: i32, first_failure: i64, last_failure: i64, manager: i64, pending: usize,
-    kova_obs_parent: u64, kova_obs_gen: u32, kova_obs_sub: [7]usize,
+    kova_obs_parent: u64, kova_obs_gen: u64, kova_obs_sub: [7]usize,
 }
 
 @repr(.c)
@@ -131,10 +131,10 @@ fn group_create(ws: usize, local: usize, parent: usize, deadline: i64, detached:
     // A repeated trigger cannot fire a detached subscription twice.
     if kova_obs_enabled() {
         write[u64](group + KOVA_OBS_PARENT, kova_obs_owner())
-        write[u32](group + KOVA_OBS_GEN, kova_obs_generation())
+        write[u64](group + KOVA_OBS_GEN, kova_obs_generation())
         let sub = group + KOVA_OBS_SUB
         let notify: NotifyCancel = |g: usize| {
-            kova_obs_cancel(read[u64](g + KOVA_OBS_PARENT), kova_obs_owner(), read[u32](g + KOVA_OBS_GEN), false, 1)
+            kova_obs_cancel(read[u64](g + KOVA_OBS_PARENT), kova_obs_owner(), read[u64](g + KOVA_OBS_GEN), false, 1)
         }
         write[NotifyCancel](sub + 32, notify)
         let _ = kova_cancel_attach(sub, cancel, 0, read[usize](sub + 32), group)
@@ -185,7 +185,7 @@ fn child_exited(child: usize, stage: i32) {
 fn kova_obs_child_cancel(group: usize, task: u64) {
     let parent = read[u64](group + KOVA_OBS_PARENT)
     if parent != 0 && kova_obs_enabled() {
-        kova_obs_cancel(task, parent, read[u32](group + KOVA_OBS_GEN), true, 2)
+        kova_obs_cancel(task, parent, read[u64](group + KOVA_OBS_GEN), true, 2)
     }
 }
 
@@ -359,7 +359,7 @@ fn group_close(group: usize) -> bool {
     return resolved
 }
 
-fn kova_obs_begin_drain(group: usize, reason: i32) -> u32 {
+fn kova_obs_begin_drain(group: usize, reason: i32) -> u64 {
     if !kova_obs_enabled() { return 0 }
     source_lock(group)
     let pending = read[usize](group + GROUP_ACTIVE) != 0
@@ -684,7 +684,7 @@ fn vscope_spawn_stackless(scope: i64, init_fn: usize, arg: usize, out: usize) ->
 fn kova_obs_arm_drain(group: usize, state: usize, limits: WaitLimits, op: usize, ctx: usize,
                       register: WaitRegister, deadline: usize) -> i32 {
     let gen = kova_obs_begin_drain(group, if limits.uninterruptible { 1 } else { 0 })
-    write[u32](state + WAITER_OBSERVER, gen)
+    write[u64](state + WAITER_OBSERVER, gen)
     let status = wait_arm_stackless(state, limits, op, ctx, register, deadline)
     if status != WAIT_PENDING { kova_obs_drain(group, gen, false, status) }
     return status
@@ -739,7 +739,7 @@ fn vscope_join_complete_stackless(scope: i64, status: i32, phase: i32, op: usize
     let group = builtin.lossy_to[usize](scope)
     let cancel = read[usize](group + GROUP_CANCEL)
     let deadline = kova_cancel_deadline(cancel)
-    kova_obs_drain(group, read[u32](state + WAITER_OBSERVER), false, status)
+    kova_obs_drain(group, read[u64](state + WAITER_OBSERVER), false, status)
     let expired = phase == 2 || status == WAIT_TIMED_OUT ||
         (deadline > 0 && unsafe { keel_monotonic_now_ns() } >= (deadline as u64))
     if phase == 0 && (status == WAIT_TIMED_OUT || status == WAIT_CANCELED) {
