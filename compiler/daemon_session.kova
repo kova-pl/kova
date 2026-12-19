@@ -50,6 +50,20 @@ fn root_index(roots: DomainVec[WatchRoot], path: String) -> i64 {
     return -1
 }
 
+fn session_index(sessions: DomainVec[DaemonDevSession], id: String) -> i64 {
+    let mut i: i64 = 0
+    while i < sessions.len() {
+        if sessions.index_get(i).session_id == id { return i }
+        i += 1
+    }
+    return -1
+}
+
+pub fn daemon_session_is_attached(sessions: DomainVec[DaemonDevSession], id: String) -> bool {
+    let i = session_index(sessions, id)
+    return i >= 0 && sessions.index_get(i).fd >= 0
+}
+
 fn release_root(roots: DomainVec[WatchRoot], path: String) {
     let i = root_index(roots, path)
     if i < 0 { return }
@@ -61,10 +75,46 @@ fn release_root(roots: DomainVec[WatchRoot], path: String) {
     let _ = roots.pop()
 }
 
+fn remove_session(watches: WatchSet, sessions: DomainVec[DaemonDevSession], id: String, allow_attached: bool) -> bool {
+    let i = session_index(sessions, id)
+    if i < 0 { return false }
+    let s = sessions.index_get(i)
+    if !allow_attached && s.fd >= 0 { return false }
+    if s.fd >= 0 {
+        for path in s.watch_paths { release_root(watches.roots, path) }
+        host_uds_close(s.fd)
+    }
+    if watches.history.len() == 16 {
+        let mut j: i64 = 1
+        while j < 16 {
+            watches.history.set(j - 1, watches.history.index_get(j))
+            j += 1
+        }
+        let _ = watches.history.pop()
+    }
+    watches.history.push(s.session_id)
+    daemon_dev_session_destroy(s)
+    sessions.set(i, sessions.index_get(sessions.len() - 1))
+    let _ = sessions.pop()
+    return true
+}
+
 pub fn daemon_register_session(arena: ArenaMgr, watches: WatchSet, sessions: DomainVec[DaemonDevSession],
                                req: DaemonRequest, next_id: i64, fd: i32) -> (String, i64) {
-    let counter = if req.session_id == "" { next_id + 1 } else { next_id }
-    let id = if req.session_id == "" { "dev-" + i64_text(counter) } else { req.session_id }
+    let mut counter = next_id
+    let mut id = req.session_id
+    if id == "" {
+        while true {
+            counter += 1
+            let candidate = "dev-" + i64_text(counter)
+            if session_index(sessions, candidate) < 0 {
+                id = candidate
+                break
+            }
+        }
+    } else if daemon_session_is_attached(sessions, id) {
+        return ("", next_id)
+    }
     let mut session = daemon_copy_session_to_arena(arena, id, req)
     session.fd = fd
     let roots = watches.roots
@@ -89,7 +139,7 @@ pub fn daemon_register_session(arena: ArenaMgr, watches: WatchSet, sessions: Dom
                 release_root(roots, session.watch_paths.index_get(added))
             }
             daemon_dev_session_destroy(session)
-            return ("", counter)
+            return ("", next_id)
         }
     }
     let _ = daemon_unregister_session(watches, sessions, id)
@@ -98,31 +148,11 @@ pub fn daemon_register_session(arena: ArenaMgr, watches: WatchSet, sessions: Dom
 }
 
 pub fn daemon_unregister_session(watches: WatchSet, sessions: DomainVec[DaemonDevSession], id: String) -> bool {
-    let mut i: i64 = 0
-    while i < sessions.len() {
-        let s = sessions.index_get(i)
-        if s.session_id == id {
-            if s.fd >= 0 {
-                for path in s.watch_paths { release_root(watches.roots, path) }
-                host_uds_close(s.fd)
-            }
-            if watches.history.len() == 16 {
-                let mut j: i64 = 1
-                while j < 16 {
-                    watches.history.set(j - 1, watches.history.index_get(j))
-                    j += 1
-                }
-                let _ = watches.history.pop()
-            }
-            watches.history.push(s.session_id)
-            daemon_dev_session_destroy(s)
-            sessions.set(i, sessions.index_get(sessions.len() - 1))
-            let _ = sessions.pop()
-            return true
-        }
-        i += 1
-    }
-    return false
+    return remove_session(watches, sessions, id, false)
+}
+
+pub fn daemon_close_session(watches: WatchSet, sessions: DomainVec[DaemonDevSession], id: String) -> bool {
+    return remove_session(watches, sessions, id, true)
 }
 
 pub fn session_interest(watches: WatchSet, sessions: DomainVec[DaemonDevSession]) {
@@ -156,20 +186,25 @@ pub fn session_service(watches: WatchSet, sessions: DomainVec[DaemonDevSession])
         let mut closed = unsafe { kd_ready(session.slot) } != 0
         if !closed {
             for path in session.watch_paths {
-                let root = watches.roots.index_get(root_index(watches.roots, path))
+                let idx = root_index(watches.roots, path)
+                if idx < 0 {
+                    closed = true
+                    break
+                }
+                let root = watches.roots.index_get(idx)
                 if unsafe { kd_ready(root.slot) } != 0 {
                     closed = !daemon_send(session.fd, KD_EVENT, path, daemon_deadline_ms(100))
                     break
                 }
             }
         }
-        if closed { let _ = daemon_unregister_session(watches, sessions, session.session_id) }
+        if closed { let _ = daemon_close_session(watches, sessions, session.session_id) }
     }
 }
 
 pub fn session_close(watches: WatchSet, sessions: DomainVec[DaemonDevSession]) {
     while !sessions.is_empty() {
-        let _ = daemon_unregister_session(watches, sessions, sessions.index_get(0).session_id)
+        let _ = daemon_close_session(watches, sessions, sessions.index_get(0).session_id)
     }
     sessions.drop()
     watches.roots.drop()
