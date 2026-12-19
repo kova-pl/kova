@@ -113,3 +113,17 @@ class KovaObsCompilerDogfood(unittest.TestCase):
         profile = json.loads(self.kova("obs", "decode", ring, "--symbols=off", "--card=auto", "--format=json"))
         self.assertEqual(profile["kind"], "compile_profile")
         self.assertGreater(profile["hir_us"], 0)
+
+    def test_daemon_request(self):
+        self.env.update(KOVA_OBS_RING_DIR=str(self.root), KOVA_DAEMON_SOCK=str(self.root / "daemon.sock"))
+        try:
+            self.kova("daemon", "start")
+            self.kova("daemon", "status", "--json")
+        finally:
+            self.kova("daemon", "stop")
+        ring, = self.root.glob("kova_obs_*.kobs")
+        raw = self.kova("obs", "decode", ring, "--symbols=off", "--format=jsonl")
+        events = [json.loads(line) for line in raw.splitlines()]
+        pairs = [e["event_kind"] for e in events if e["arg0"] == 7 and e["event_kind"] in (0x6001, 0x6002)]
+        self.assertTrue(pairs)
+        self.assertEqual(pairs, [0x6001, 0x6002] * (len(pairs) // 2))
