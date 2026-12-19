@@ -3203,11 +3203,6 @@ add_test(NAME kova_effect_report_cli
             "${_keel_public_exe}")
 set_tests_properties(kova_effect_report_cli PROPERTIES TIMEOUT 180)
 
-add_executable(kova_obs_ring_tests tests/rt_c99/test_kova_obs_ring.c)
-target_link_libraries(kova_obs_ring_tests PRIVATE keel_rt_obs_stub)
-keel_enable_warnings(kova_obs_ring_tests)
-add_test(NAME kova_obs_ring_tests COMMAND kova_obs_ring_tests)
-
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(kova_flight_recorder_tests runtime/obs/tests/flight_recorder_test.c ${_keel_flight_objects})
     set_target_properties(kova_flight_recorder_tests PROPERTIES C_STANDARD 11)
@@ -4256,6 +4251,14 @@ function(keel_link_test_runtime target)
         target_link_libraries(${target} PRIVATE ${ARGN} keel_rt kova_rt_core ${ARGN} keel_rt)
     endif()
 endfunction()
+
+add_executable(kova_obs_ring_tests tests/rt_c99/test_kova_obs_ring.c)
+keel_link_test_runtime(kova_obs_ring_tests)
+if(APPLE)
+    target_link_options(kova_obs_ring_tests PRIVATE "LINKER:-dead_strip")
+endif()
+keel_enable_warnings(kova_obs_ring_tests)
+add_test(NAME kova_obs_ring_tests COMMAND kova_obs_ring_tests)
 
 if(UNIX AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     add_executable(kova_hotpatch_v2 tests/rt_c99/test_rt_hotpatch_v2.c)

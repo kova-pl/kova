@@ -197,12 +197,26 @@ static kova_obs_worker_ring_hdr_t *kova_obs_register(uint32_t id) {
     return h;
 }
 
+// Keep the producer dependency in this optional archive member. The
+// producer itself never references the ring or pulls its TLS into off builds.
+extern void kova_obs_install(uintptr_t, uint32_t);
+
+static void kova_obs_forward(uintptr_t address) {
+    kova_obs_slot_v1_t slot;
+    memcpy(&slot, (const void *)address, sizeof(slot));
+    // The C writer stamps publication time. Poll end carries elapsed ns.
+    kova_obs_emit_slot(slot.site_id, slot.kind, slot.aux, slot.task_id, slot.arg0, slot.arg1);
+}
+
+static void (*const kova_obs_sink)(uintptr_t) = kova_obs_forward;
+
 const kova_obs_worker_ring_hdr_t *kova_obs_ring_acquire_worker(uint32_t id) {
     while (atomic_flag_test_and_set(&kova_obs_registering)) {
     }
     kova_obs_local = kova_obs_register(id);
     kova_obs_local_epoch = kova_obs_epoch;
     atomic_flag_clear(&kova_obs_registering);
+    kova_obs_install(kova_obs_local ? (uintptr_t)&kova_obs_sink : 0, 0);
     return kova_obs_local;
 }
 
@@ -262,6 +276,7 @@ static void kova_obs_close(bool reset) {
         kova_obs_mapping_t *m = &kova_obs_workers[i];
         kova_obs_unmap(m, reset || !atomic_load(&m->hdr->frozen_epoch));
     }
+    kova_obs_install(0, 0);
     kova_obs_local = NULL;
     kova_obs_capacity = 0;
     ++kova_obs_epoch;
