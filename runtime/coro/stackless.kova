@@ -1,6 +1,7 @@
 // Stackless tasks carry their ready, wait and timer links in the task record.
 package rt.sync.stackless
 
+import rt.sync.obs.{kova_obs_finish_poll, kova_obs_park, kova_obs_unpark}
 import rt.atomic.{atomic_load_i64, atomic_fetch_add_i64_ordered}
 
 const MAX_SIZE: usize = 18446744073709551615
@@ -64,6 +65,8 @@ const T_TIMER_ARMED: usize = 189
 const T_WAIT_ARMED: usize = 190
 const T_DESTROYING: usize = 191
 const T_WAIT_LINKED: usize = 192
+// Alignment padding between the linked flag and the pin. Protected by S_GATE.
+const KOVA_OBS_WAIT_GEN: usize = 196
 const T_PIN: usize = 200
 const T_BYTES: usize = 208
 
@@ -295,13 +298,19 @@ fn sl_detach_parked_locked(sched: usize, task: usize) {
     sl_wait_unlink(sched, task)
 }
 
-fn sl_wake_locked(sched: usize, task: usize) {
+fn kova_obs_ready(sched: usize, task: usize, reason: u8) {
+    sl_ready_push(sched, task)
+    let id = sl_read[u64](sl_read[usize](task, T_ENVELOPE), 0)
+    kova_obs_unpark(id, sl_read[u32](task, KOVA_OBS_WAIT_GEN), reason)
+}
+
+fn sl_wake_locked(sched: usize, task: usize, reason: u8) {
     sl_detach_parked_locked(sched, task)
     if sl_read[bool](task, T_DESTROYING) { return }
     let state = sl_read[i32](task, T_STATE)
     if state == RUNNING { sl_write[bool](task, T_REARM, true) }
     if state == PARKED {
-        sl_ready_push(sched, task)
+        kova_obs_ready(sched, task, reason)
         sl_signal(sched)
     }
 }
@@ -312,14 +321,14 @@ fn sl_wait_wake(task: usize, status: i32) {
     sl_lock(sched)
     if status != 0 { sl_write[i64](task, T_STATUS, status as i64) }
     sl_write[bool](task, T_WAIT_ARMED, false)
-    sl_wake_locked(sched, task)
+    sl_wake_locked(sched, task, 1)
     sl_unlock(sched)
 }
 
 fn sl_promote_due_locked(sched: usize, task: usize) {
     sl_wait_unlink(sched, task)
     if !sl_read[bool](task, T_DESTROYING) && sl_read[i32](task, T_STATE) == PARKED {
-        sl_ready_push(sched, task)
+        kova_obs_ready(sched, task, 2)
         if sl_read[usize](task, T_PIN) != 0 { sl_signal(sched) }
     }
 }
@@ -377,6 +386,7 @@ fn sl_run(task: usize) {
     sl_set_thread_status(sl_read[i64](task, T_STATUS))
     let started = unsafe { keel_monotonic_now_ns() }
     let mut heartbeat: [5]u64 = [0; 5]
+    let mut kova_obs_id: u64 = 0
     let done = unsafe {
         let snapshot = builtin.addr(builtin.stack_addr(heartbeat))
         kova_sl_heartbeat_enter(started, kova_sl_task_frame_head(task), snapshot)
@@ -393,6 +403,7 @@ fn sl_run(task: usize) {
             }
             completed = handle == 0 || keel_sl_coro_step(handle) == 0
         }
+        kova_obs_id = kova_obs_finish_poll(started)
         kova_sl_heartbeat_leave(snapshot)
         keel_carrier_warn_stall(started)
         if completed && !is_m23 { sl_drop_handle(task) }
@@ -408,6 +419,7 @@ fn sl_run(task: usize) {
 
     sl_lock(sched)
     let park_kind = unsafe { kova_sl_task_park_kind(task) }
+    let mut kova_obs_reason = park_kind
     let park_deadline = unsafe { kova_sl_task_park_deadline(task) }
     if sl_read[bool](task, T_REARM) {
         sl_write[bool](task, T_REARM, false)
@@ -430,14 +442,27 @@ fn sl_run(task: usize) {
             unsafe { kova_timer_insert(sl_read[usize](sched, S_TIMERS), task, park_deadline) }
         }
     } else if sl_read[bool](task, T_WAIT_ARMED) || sl_read[bool](task, T_WAIT_LINKED) {
+        kova_obs_reason = 3
         sl_write[i32](task, T_STATE, PARKED)
     } else if sl_read[bool](task, T_TIMER_ARMED) {
+        kova_obs_reason = 2
         sl_write[bool](task, T_TIMER_ARMED, false)
         sl_write[i32](task, T_STATE, PARKED)
         unsafe { kova_timer_insert(sl_read[usize](sched, S_TIMERS), task, sl_read[u64](task, T_DEADLINE)) }
     } else {
         sl_detach_parked_locked(sched, task)
         sl_ready_push(sched, task)
+    }
+    if sl_read[i32](task, T_STATE) == PARKED {
+        let gen = sl_read[u32](task, KOVA_OBS_WAIT_GEN).wrapping_add(1)
+        sl_write[u32](task, KOVA_OBS_WAIT_GEN, gen)
+        if kova_obs_id != 0 {
+            let channel = sl_read[u64](task, T_WAIT_CHANNEL)
+            let obj = if sl_read[bool](task, T_WAIT_ARMED) && channel != 0 { channel }
+                else if kova_obs_reason == 2 { task as u64 }
+                else { sl_read[u64](task, T_WAIT_OP) }
+            kova_obs_park(kova_obs_id, obj, gen, builtin.lossy_to[u8](kova_obs_reason))
+        }
     }
     sl_signal(sched)
     sl_unlock(sched)
@@ -829,7 +854,7 @@ fn sl_timer_complete(task: usize) {
     if task == 0 { return }
     let sched = sl_read[usize](task, T_SCHED)
     sl_lock(sched)
-    sl_wake_locked(sched, task)
+    sl_wake_locked(sched, task, 3)
     sl_unlock(sched)
 }
 

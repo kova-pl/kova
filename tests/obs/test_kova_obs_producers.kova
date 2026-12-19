@@ -1,0 +1,372 @@
+package tests.obs.kova_obs_producers
+
+import std.bytes.bytesize.{ByteSize}
+import std.mem.audit.{audit_arena_threshold_bytes}
+import std.mem.ledger.{MemLedger}
+import std.mem.scope_arena.{ScopeArena}
+import std.mem.chunk_pool.{ChunkPool}
+
+@repr(.c)
+struct KovaObsSlotV1 {
+    mono_ns: u64, task_id: u64, arg0: u64, arg1: u32, site_id: u16, kind: u8, aux: u8,
+}
+
+type KovaObsCallback = extern "C" fn(usize)
+extern "C" fn kova_obs_install(cell: usize, elevated: u32)
+extern "C" fn kova_obs_poll(task: u64, start: u64, end: u64)
+extern "C" fn kova_obs_manager(site: u16, arena: u64, ledger: u64, bytes: u64, reason: u8)
+extern "C" fn keel_carrier_current_owner_id() -> u64
+
+@thread_local
+let mut kova_obs_buffer: usize = 0
+@thread_local
+let mut kova_obs_count: i64 = 0
+
+fn kova_obs_record(slot: usize) {
+    assert(kova_obs_count < 64)
+    unsafe {
+        let value = *ptr.from_addr[*const KovaObsSlotV1](slot)
+        *ptr.from_addr[*mut KovaObsSlotV1](kova_obs_buffer + kova_obs_count as usize * 32) = value
+    }
+    kova_obs_count += 1
+}
+
+fn kova_obs_at(index: i64) -> KovaObsSlotV1 {
+    assert(index >= 0 && index < kova_obs_count)
+    return unsafe { *ptr.from_addr[*const KovaObsSlotV1](kova_obs_buffer + index as usize * 32) }
+}
+
+fn kova_obs_find(site: u16) -> KovaObsSlotV1 {
+    for i in 0..kova_obs_count {
+        let slot = kova_obs_at(i)
+        if slot.site_id == site { return slot }
+    }
+    assert_msg(false, "missing producer site")
+    return kova_obs_at(0)
+}
+
+@test("slot layout, byte saturation and strict poll filter")
+fn kova_obs_contract() {
+    assert_eq(sizeof[KovaObsSlotV1](), 32)
+    let mut buffer: [256]u64 = [0; 256]
+    let mut callback: KovaObsCallback = |slot: usize| { kova_obs_record(slot) }
+    kova_obs_buffer = unsafe { builtin.addr(builtin.stack_addr(buffer)) }
+    kova_obs_count = 0
+    let cell = unsafe { builtin.addr(builtin.stack_addr(callback)) }
+    unsafe { kova_obs_install(cell, 0) }
+    defer { unsafe { kova_obs_install(0, 0) } }
+    unsafe {
+        kova_obs_poll(7, 1, 2)
+        kova_obs_poll(7, 1, 50001)
+    }
+    assert_eq(kova_obs_count, 0)
+    unsafe { kova_obs_poll(7, 1, 50002) }
+    assert_eq(kova_obs_count, 2)
+    assert_eq(kova_obs_at(0).mono_ns, 1)
+    assert_eq(kova_obs_at(0).kind, 1)
+    assert_eq(kova_obs_at(1).mono_ns, 50002)
+    assert_eq(kova_obs_at(1).kind, 2)
+    assert_eq(kova_obs_at(1).task_id, 7)
+    assert_eq(kova_obs_at(1).arg0, 50001)
+    assert_eq(kova_obs_at(0).arg1, kova_obs_at(1).arg1)
+    unsafe {
+        kova_obs_install(cell, 1)
+        kova_obs_poll(8, 10, 11)
+        kova_obs_manager(31, 13, 17, 4294967295, 0)
+        kova_obs_manager(35, 13, 17, 4294967296, 2)
+        kova_obs_manager(31, 4294967309, 17, 1, 0)
+    }
+    assert_eq(kova_obs_count, 6)
+    assert_eq(kova_obs_at(4).aux, 0)
+    let slot = kova_obs_at(5)
+    assert_eq(slot.site_id, 35)
+    assert_eq(slot.task_id, unsafe { keel_carrier_current_owner_id() })
+    assert_eq(slot.arg0, 55834574865)
+    assert_eq(slot.arg1, 4294967295)
+    assert_eq(slot.aux, 130)
+}
+
+@test("successful bumps and first chunk reset are silent, cold paths retain ownership")
+fn kova_obs_arena() {
+    ChunkPool.drain_all()
+    let ledger = MemLedger.root("chunks", ByteSize.b(1048576)) catch { assert(false); return }
+    let mut arena = ScopeArena.with_ledger("test", ByteSize.b(327680), ledger.retain()) catch { assert(false); return }
+    let mut buffer: [256]u64 = [0; 256]
+    let mut callback: KovaObsCallback = |slot: usize| { kova_obs_record(slot) }
+    kova_obs_buffer = unsafe { builtin.addr(builtin.stack_addr(buffer)) }
+    kova_obs_count = 0
+    unsafe { kova_obs_install(builtin.addr(builtin.stack_addr(callback)), 0) }
+    defer { unsafe { kova_obs_install(0, 0) } }
+    for i in 0..32 {
+        assert(arena.alloc_pod[i64](i).is_ok())
+        assert(arena.alloc[u8](1).is_ok())
+        arena.reset()
+    }
+    assert_eq(kova_obs_count, 0)
+    let block: [16384]u8 = [0; 16384]
+    for _ in 0..4 { assert(arena.alloc_slice_copy[u8](block[..]).is_ok()) }
+    assert_eq(kova_obs_count, 0)
+    assert(arena.alloc_pod[i64](42).is_ok())
+    assert_eq(kova_obs_count, 2)
+    let miss = kova_obs_at(0)
+    let borrow = kova_obs_at(1)
+    assert_eq(miss.site_id, 32)
+    assert_eq(borrow.site_id, 31)
+    assert_eq(miss.kind, 32)
+    assert_eq(borrow.kind, 31)
+    assert_eq(miss.arg0, borrow.arg0)
+    assert_eq(miss.arg1, 262160)
+    assert_eq(borrow.arg1, 262160)
+    assert_eq(borrow.aux, 0)
+    assert(borrow.mono_ns >= miss.mono_ns && miss.mono_ns > 0)
+    assert_eq(borrow.task_id, unsafe { keel_carrier_current_owner_id() })
+    assert(borrow.arg0 >> 32 != 0)
+    let id = borrow.arg0 & 4294967295
+    assert(id != 0)
+    for _ in 0..9 { arena.reset() }
+    let shrink = kova_obs_find(33)
+    assert_eq(shrink.arg0 & 4294967295, id)
+    assert_eq(shrink.arg1, 262144)
+    ChunkPool.drain_all()
+    let release = kova_obs_find(34)
+    assert_eq(shrink.kind, 33)
+    assert_eq(release.kind, 34)
+    assert_eq(release.arg0, shrink.arg0)
+    assert_eq(release.arg1, 262160)
+    assert_eq(kova_obs_count, 4)
+}
+
+@test("soft hysteresis, exact hard limit and rejected oversized charge")
+fn kova_obs_quota_edges() {
+    ChunkPool.drain_all()
+    let ledger = MemLedger.root_with_soft("quota", ByteSize.b(800), ByteSize.b(1000)) catch { assert(false); return }
+    let mut buffer: [256]u64 = [0; 256]
+    let mut callback: KovaObsCallback = |slot: usize| { kova_obs_record(slot) }
+    kova_obs_buffer = unsafe { builtin.addr(builtin.stack_addr(buffer)) }
+    kova_obs_count = 0
+    unsafe { kova_obs_install(builtin.addr(builtin.stack_addr(callback)), 0) }
+    defer { unsafe { kova_obs_install(0, 0) } }
+    assert(ledger.try_charge(800).is_ok())
+    ledger.uncharge(1)
+    assert(ledger.try_charge(2).is_ok())
+    assert_eq(kova_obs_count, 1)
+    ledger.uncharge(201)
+    assert(ledger.try_charge(200).is_ok())
+    assert(ledger.try_charge(200).is_ok())
+    assert(ledger.try_charge(1).is_err())
+    ledger.uncharge(1000)
+    assert(ledger.try_charge(4294967296).is_err())
+    assert_eq(kova_obs_count, 4)
+    for i in 0..4 {
+        let slot = kova_obs_at(i)
+        assert_eq(slot.site_id, 35)
+        assert_eq(slot.kind, 35)
+        assert(slot.arg0 > 0 && slot.arg0 <= 4294967295)
+        assert_eq(slot.arg0, kova_obs_at(0).arg0)
+    }
+    assert_eq(kova_obs_at(0).aux, 1)
+    assert_eq(kova_obs_at(1).arg1, 800)
+    assert_eq(kova_obs_at(2).aux, 2)
+    assert_eq(kova_obs_at(2).arg1, 1000)
+    assert_eq(kova_obs_at(3).aux, 130)
+    assert_eq(kova_obs_at(3).arg1, 4294967295)
+}
+
+type KovaObsEntry = extern "C" fn(usize) -> usize
+extern "C" fn keel_sl_sched_create_local(limit: usize) -> usize
+extern "C" fn keel_sl_sched_spawn(sched: usize, entry: KovaObsEntry, arg: usize) -> i32
+extern "C" fn keel_sl_sleep_arm(ns: i64) -> i32
+extern "C" fn keel_sl_sched_wait_idle(sched: usize, deadline: i64) -> i32
+extern "C" fn keel_sl_sched_destroy(sched: usize)
+extern "C" fn kova_sl_local_step(sched: usize) -> i32
+extern "C" fn kova_sl_tls() -> usize
+extern "C" fn kova_sl_wait_wake(task: usize, status: i32)
+
+@test("only the first parked to ready transition records the waker")
+fn kova_obs_wake_chain() {
+    let mut buffer: [256]u64 = [0; 256]
+    let mut callback: KovaObsCallback = |slot: usize| { kova_obs_record(slot) }
+    kova_obs_buffer = unsafe { builtin.addr(builtin.stack_addr(buffer)) }
+    kova_obs_count = 0
+    unsafe { kova_obs_install(builtin.addr(builtin.stack_addr(callback)), 0) }
+    defer { unsafe { kova_obs_install(0, 0) } }
+
+    // LLVM coroutine ABI prefix (resume, destroy), followed by the task.
+    let mut frame: [3]usize = [0; 3]
+    let resume: KovaObsCallback = |raw: usize| {
+        unsafe {
+            let task = ptr.from_addr[*mut usize](raw + 16)
+            if *task == 0 {
+                *task = *ptr.from_addr[*const usize](kova_sl_tls())
+                assert(keel_sl_sleep_arm(5000000000) == 0)
+            } else {
+                *ptr.from_addr[*mut usize](raw) = 0
+            }
+        }
+    }
+    let entry: KovaObsEntry = |arg: usize| { return arg }
+    unsafe {
+        let raw = builtin.addr(builtin.stack_addr(frame))
+        *ptr.from_addr[*mut KovaObsCallback](raw) = resume
+        let sched = keel_sl_sched_create_local(1)
+        assert(sched != 0)
+        assert(keel_sl_sched_spawn(sched, entry, raw) == 0)
+        assert(kova_sl_local_step(sched) == 1)
+        let task = *ptr.from_addr[*const usize](raw + 16)
+        assert(task != 0)
+        kova_sl_wait_wake(task, 0)
+        kova_sl_wait_wake(task, 0)
+        assert(keel_sl_sched_wait_idle(sched, 0) == 1)
+        keel_sl_sched_destroy(sched)
+    }
+    let park = kova_obs_find(11)
+    let wake = kova_obs_find(29)
+    assert(park.arg0 != 0 && park.arg1 != 0 && park.task_id != 0)
+    assert_eq(park.kind, 3)
+    assert_eq(park.aux, 2)
+    assert_eq(wake.kind, 4)
+    assert_eq(wake.task_id, park.task_id)
+    assert_eq(wake.arg1, park.arg1)
+    assert_eq(wake.arg0, unsafe { keel_carrier_current_owner_id() })
+    assert(wake.arg0 != park.task_id && wake.mono_ns >= park.mono_ns)
+    let mut wakes: i64 = 0
+    for i in 0..kova_obs_count {
+        if kova_obs_at(i).site_id == 29 { wakes += 1 }
+    }
+    assert_eq(wakes, 1)
+}
+
+type KovaObsChild = extern "C" fn(usize, usize, usize) -> i32
+extern "C" fn keel_local_sched_create(limit: usize) -> usize
+extern "C" fn keel_local_sched_spawn(sched: usize, entry: KovaObsCallback, arg: usize) -> i32
+extern "C" fn keel_local_sched_wait_idle(sched: usize, deadline: u64) -> bool
+extern "C" fn keel_local_sched_destroy(sched: usize)
+extern "C" fn keel_vscope_create_local(sched: usize, parent: usize, deadline: i64) -> usize
+extern "C" fn keel_vscope_spawn(scope: usize, entry: KovaObsChild, arg: usize) -> i32
+extern "C" fn keel_vscope_cancel(scope: usize)
+extern "C" fn keel_vthread_scope_join_error(scope: usize) -> i64
+extern "C" fn keel_cold_err_free(err: i64)
+extern "C" fn keel_vscope_destroy(scope: usize)
+extern "C" fn keel_task_is_canceled() -> bool
+
+
+// Stackful tasks can have distinct OS threads. The owner is suspended
+// throughout the child's run, so the two captures need no synchronization.
+@repr(.c)
+struct KovaObsGroupProbe {
+    sched: usize, scope: usize, cell: usize, drains: usize, cancels: usize,
+}
+
+fn kova_obs_parent(raw: usize) {
+    let child: KovaObsChild = |_cancel: usize, arg: usize, _out: usize| {
+        unsafe {
+            let probe = *ptr.from_addr[*const KovaObsGroupProbe](arg)
+            let saved = kova_obs_buffer
+            let count = kova_obs_count
+            kova_obs_buffer = probe.cancels
+            kova_obs_count = 0
+            kova_obs_install(probe.cell, 0)
+            keel_vscope_cancel(probe.scope)
+            keel_vscope_cancel(probe.scope)
+            assert(keel_task_is_canceled())
+            assert_eq(kova_obs_count, 2)
+            kova_obs_install(0, 0)
+            kova_obs_buffer = saved
+            kova_obs_count = count
+            if saved == probe.drains { kova_obs_install(probe.cell, 0) }
+        }
+        return -1
+    }
+    unsafe {
+        let probe = ptr.from_addr[*mut KovaObsGroupProbe](raw)
+        kova_obs_buffer = (*probe).drains
+        kova_obs_count = 0
+        kova_obs_install((*probe).cell, 0)
+        let scope = keel_vscope_create_local((*probe).sched, 0, 0)
+        (*probe).scope = scope
+        assert(scope != 0)
+        assert(keel_vscope_spawn(scope, child, raw) == 0)
+        let err = keel_vthread_scope_join_error(scope)
+        assert(err != 0)
+        keel_cold_err_free(err)
+        keel_vscope_destroy(scope)
+        assert_eq(kova_obs_count, 2)
+        kova_obs_install(0, 0)
+        kova_obs_buffer = 0
+    }
+}
+
+@test("group cancellation is delivered once and the parent waits for its child")
+fn kova_obs_cancel_chain() {
+    let mut drains: [256]u64 = [0; 256]
+    let mut cancels: [256]u64 = [0; 256]
+    let mut callback: KovaObsCallback = |slot: usize| { kova_obs_record(slot) }
+    let entry: KovaObsCallback = |arg: usize| { kova_obs_parent(arg) }
+    let mut probe = unsafe { KovaObsGroupProbe {
+        sched: keel_local_sched_create(2), scope: 0,
+        cell: builtin.addr(builtin.stack_addr(callback)),
+        drains: builtin.addr(builtin.stack_addr(drains)),
+        cancels: builtin.addr(builtin.stack_addr(cancels)),
+    } }
+    unsafe {
+        assert(probe.sched != 0)
+        assert(keel_local_sched_spawn(probe.sched, entry, builtin.addr(builtin.stack_addr(probe))) == 0)
+        assert(keel_local_sched_wait_idle(probe.sched, 0))
+        keel_local_sched_destroy(probe.sched)
+    }
+    kova_obs_count = 2
+    kova_obs_buffer = probe.drains
+    let begin = kova_obs_at(0)
+    let end = kova_obs_at(1)
+    kova_obs_buffer = probe.cancels
+    let root = kova_obs_at(0)
+    let child = kova_obs_at(1)
+    assert_eq(root.site_id, 19)
+    assert_eq(root.arg0, child.task_id)
+    assert_eq(child.site_id, 20)
+    assert_eq(child.arg0, root.task_id)
+    assert(child.task_id != root.task_id && child.task_id != 0)
+    assert_eq(child.arg1, root.arg1)
+    assert_eq(begin.site_id, 30)
+    assert_eq(end.site_id, 30)
+    assert_eq(root.kind, 5)
+    assert_eq(child.kind, 6)
+    assert_eq(begin.kind, 7)
+    assert_eq(end.kind, 8)
+    assert_eq(begin.task_id, root.task_id)
+    assert_eq(end.task_id, root.task_id)
+    assert(begin.arg0 != 0 && begin.arg0 == end.arg0)
+    assert(begin.arg1 != 0 && begin.arg1 == end.arg1)
+    assert(begin.mono_ns <= root.mono_ns && root.mono_ns <= child.mono_ns && child.mono_ns <= end.mono_ns)
+}
+
+// KOVA_ARENA_WARN_KB=1 exercises the diagnostic. With warnings off only
+// the non-pool backing release should be recorded.
+@test("retirement follows the configured bloat threshold")
+fn kova_obs_retirement() {
+    let ledger = MemLedger.root("retire", ByteSize.b(8192)) catch { assert(false); return }
+    let mut arena = ScopeArena.with_ledger("retire", ByteSize.b(4096), ledger.retain()) catch { assert(false); return }
+    let block: [2048]u8 = [0; 2048]
+    assert(arena.alloc_slice_copy[u8](block[..]).is_ok())
+    let threshold = audit_arena_threshold_bytes()
+    let mut buffer: [256]u64 = [0; 256]
+    let mut callback: KovaObsCallback = |slot: usize| { kova_obs_record(slot) }
+    kova_obs_buffer = unsafe { builtin.addr(builtin.stack_addr(buffer)) }
+    kova_obs_count = 0
+    unsafe { kova_obs_install(builtin.addr(builtin.stack_addr(callback)), 0) }
+    defer { unsafe { kova_obs_install(0, 0) } }
+    drop(move arena)
+    let release = kova_obs_find(34)
+    assert_eq(release.arg1, 4112)
+    assert(release.arg0 >> 32 != 0 && (release.arg0 & 4294967295) != 0)
+    if threshold > 0 && threshold <= 2048 {
+        assert_eq(kova_obs_count, 2)
+        let diagnostic = kova_obs_at(0)
+        assert_eq(diagnostic.site_id, 36)
+        assert_eq(diagnostic.kind, 36)
+        assert_eq(diagnostic.arg0, release.arg0)
+        assert_eq(diagnostic.arg1, 2048)
+    } else {
+        assert_eq(kova_obs_count, 1)
+    }
+}

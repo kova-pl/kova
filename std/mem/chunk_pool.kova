@@ -3,7 +3,8 @@
 package std.mem
 
 import std.mem.{__drain_scope_pool}
-import std.mem.ledger.{
+import std.mem.audit.{kova_obs_memory}
+import std.mem.ledger.{kova_obs_ledger_id,
     __free_ledger_sized, __ledger_raw_release, __ledger_raw_retain_addr,
     __ledger_raw_root, __ledger_raw_transfer, __ledger_take_idle,
 }
@@ -58,7 +59,11 @@ fn pool_class(bytes: i64) -> i64 {
 @no_suspend
 fn pool_publish(cls: i64, addr: i64, root: i64) -> void {
     let dispose: PoolDispose = |owner: i64, address: i64, bytes: i64| {
+        // The idle block belongs to the pool until disposal. Its last word
+        // survives eviction, migration and failed ownership transfers.
+        let arena = unsafe { ptr_load[u64](address + bytes - 8, 0) }
         __free_ledger_sized(owner, address, bytes)
+        kova_obs_memory(34, arena, kova_obs_ledger_id(owner), bytes, 0)
         __ledger_raw_release(owner)
     }
     unsafe { keel_scope_pool_release(cls, addr, root, dispose) }
@@ -67,11 +72,14 @@ fn pool_publish(cls: i64, addr: i64, root: i64) -> void {
 // Zero is a cache miss. Budget rejection preserves the original ownership.
 @internal
 @no_suspend
-pub fn __pool_acquire(ledger: i64, bytes: i64) -> Result[i64, bool] {
+pub fn __pool_acquire(arena: u64, ledger: i64, bytes: i64) -> Result[i64, bool] {
     let cls = pool_class(bytes)
     if cls < 0 { return Ok(0) }
     let addr = unsafe { keel_scope_pool_acquire(cls) }
-    if addr == 0 { return Ok(0) }
+    if addr == 0 {
+        kova_obs_memory(32, arena, kova_obs_ledger_id(ledger), bytes, 0)
+        return Ok(0)
+    }
     let root = unsafe { ptr_load[i64](addr, 1) }
     if !__ledger_take_idle(root, ledger, bytes) {
         pool_publish(cls, addr, root)
@@ -83,16 +91,19 @@ pub fn __pool_acquire(ledger: i64, bytes: i64) -> Result[i64, bool] {
 
 @internal
 @no_suspend
-pub fn __pool_release(ledger: i64, addr: i64, bytes: i64, hard: bool) -> void {
+pub fn __pool_release(arena: u64, ledger: i64, addr: i64, bytes: i64, hard: bool) -> void {
     let cls = pool_class(bytes)
     if hard || cls < 0 {
         __free_ledger_sized(ledger, addr, bytes)
+        kova_obs_memory(34, arena, kova_obs_ledger_id(ledger), bytes, 0)
         return
     }
     let root = __ledger_raw_root(ledger)
     if !__ledger_raw_transfer(ledger, root, bytes) {
         __free_ledger_sized(ledger, addr, bytes)
+        kova_obs_memory(34, arena, kova_obs_ledger_id(ledger), bytes, 0)
         return
     }
+    unsafe { ptr_store[u64](addr + bytes - 8, 0, arena) }
     pool_publish(cls, addr, __ledger_raw_retain_addr(root))
 }
