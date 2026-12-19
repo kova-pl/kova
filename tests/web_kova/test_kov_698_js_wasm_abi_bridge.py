@@ -201,6 +201,24 @@ process.stdout.write(JSON.stringify({{
         self.assertTrue(res["okDetached"])
         self.assertEqual(res["guestCopied"], [11, 22, 33, 44])
 
+    def test_throwing_disposer_releases_retired_revision(self) -> None:
+        bridge_url = json.dumps((ROOT / "runtime/wasm/loader/kova-wasm-abi-bridge.mjs").as_uri())
+        js = f"""
+import assert from "node:assert/strict";
+import {{ RevisionFencedBridge }} from {bridge_url};
+const bridge = new RevisionFencedBridge();
+const released = [];
+bridge.handles.insertOwned("old", () => released.push("old"));
+const pending = bridge.runSuspendableCall(bridge.currentRevision, null, async handles => {{
+  handles.insertOwned("call", () => {{ throw new Error("dispose failed"); }});
+  bridge.bumpRevision();
+  throw new Error("kernel failed");
+}});
+await assert.rejects(pending, /dispose failed/);
+assert.deepEqual(released, ["old"]);
+"""
+        subprocess.run(["node", "--input-type=module", "-e", js], check=True)
+
     def test_revision_and_concurrent_call_ownership_isolation(self) -> None:
         bridge_url = json.dumps((ROOT / "runtime/wasm/loader/kova-wasm-abi-bridge.mjs").as_uri())
         js = f"""

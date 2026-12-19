@@ -265,15 +265,14 @@ export class RevisionFencedBridge {
     const callHandles = new GenerationHandleTable(this.instanceId);
     const callToken = Symbol("suspendable_call");
 
-    const cleanupCall = () => {
-      callHandles.disposeAll();
+    // A throwing disposer must not pin the retired revision or trigger fallback.
+    const releaseOwner = () => {
       if (!ownerScope) return;
       ownerScope.activeCalls.delete(callToken);
+      if (ownerScope.activeCalls.size !== 0) return;
       if (ownerScope.revision !== this.currentRevision) {
-        if (ownerScope.activeCalls.size === 0) {
-          this._disposeRevisionScope(ownerScope);
-        }
-      } else if (ownerScope.activeCalls.size === 0 && ownerScope.succeededCalls === 0) {
+        this._disposeRevisionScope(ownerScope);
+      } else if (ownerScope.succeededCalls === 0) {
         ownerScope.handles.disposeAll();
       }
     };
@@ -290,77 +289,39 @@ export class RevisionFencedBridge {
       return Ok(val);
     };
 
-    if (abortSignal?.aborted) {
-      cleanupCall();
-      return Err("cancelled_before_start");
-    }
-
-    if (ownerScope) {
-      ownerScope.activeCalls.add(callToken);
-    }
-
-    let settled = false;
+    ownerScope?.activeCalls.add(callToken);
+    let committed = false;
     try {
-      const val = await loaderOrKernelFn(callHandles);
-      if (abortSignal?.aborted) {
-        settled = true;
-        cleanupCall();
-        return Err("cancelled_during_load");
-      }
-      if (expectedRevision !== this.currentRevision) {
-        settled = true;
-        cleanupCall();
-        return Err("stale_revision_suppressed");
-      }
-      settled = true;
-      return commitSuccess(val);
-    } catch (err) {
-      if (abortSignal?.aborted) {
-        settled = true;
-        cleanupCall();
-        return Err("cancelled_during_load");
-      }
-      if (fallbackConfig) {
+      if (abortSignal?.aborted) return Err("cancelled_before_start");
+      let val;
+      try {
+        val = await loaderOrKernelFn(callHandles);
+      } catch (err) {
+        if (abortSignal?.aborted) return Err("cancelled_during_load");
+        if (!fallbackConfig) throw err;
         if (!fallbackConfig.verifiedSemanticEquivalent) {
-          settled = true;
-          cleanupCall();
           throw new KovaTrapError("unverified_js_fallback_forbidden");
         }
-        try {
-          const fbVal = await fallbackConfig.runJsFallback(callHandles);
-          if (abortSignal?.aborted) {
-            settled = true;
-            cleanupCall();
-            return Err("cancelled_during_load");
-          }
-          if (expectedRevision !== this.currentRevision) {
-            settled = true;
-            cleanupCall();
-            return Err("stale_revision_suppressed");
-          }
-          settled = true;
-          return commitSuccess(fbVal);
-        } catch (fbErr) {
-          settled = true;
-          cleanupCall();
-          if (abortSignal?.aborted) {
-            return Err("cancelled_during_load");
-          }
-          if (fbErr instanceof WebAssembly.RuntimeError) {
-            throw new KovaTrapError("wasm_unreachable_trap", fbErr.message);
-          }
-          throw fbErr;
-        }
+        val = await fallbackConfig.runJsFallback(callHandles);
       }
-      settled = true;
-      cleanupCall();
+      if (abortSignal?.aborted) return Err("cancelled_during_load");
+      if (expectedRevision !== this.currentRevision) return Err("stale_revision_suppressed");
+      const result = commitSuccess(val);
+      committed = true;
+      return result;
+    } catch (err) {
+      if (abortSignal?.aborted) return Err("cancelled_during_load");
       if (err instanceof WebAssembly.RuntimeError) {
         throw new KovaTrapError("wasm_unreachable_trap", err.message);
       }
       throw err;
     } finally {
-      if (!settled && ownerScope) {
-        ownerScope.activeCalls.delete(callToken);
+      if (!committed) {
+        try {
+          callHandles.disposeAll();
+        } finally {
+          releaseOwner();
+        }
       }
     }
   }
