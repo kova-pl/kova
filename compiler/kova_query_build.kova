@@ -62,6 +62,29 @@ import std.process.{Cmd, env_get}
 import std.task.native.{WorkerScope, native_workers, work_cancel, work_next}
 import std.text.{copy_string, ends_with, starts_with}
 
+extern "C" fn kova_obs_emit(event_kind: u16, flags: u16, task_id: u32, loc_id: u32, arg0: u64, arg1: u64) -> void
+
+fn kova_obs_phase_begin(phase: u64, units: i64) -> i64 {
+    unsafe { kova_obs_emit(0x6001, 0, 0, 0, phase, builtin.lossy_to[u64](units)) }
+    return unsafe { keel_monotonic_now_ns() }
+}
+
+fn kova_obs_phase_end(phase: u64, start: i64) {
+    let elapsed = unsafe { keel_monotonic_now_ns() } - start
+    unsafe { kova_obs_emit(0x6002, 0, 0, 0, phase, builtin.lossy_to[u64](elapsed)) }
+}
+
+fn kova_obs_slow_unit(key: String, start: i64) {
+    let elapsed = unsafe { keel_monotonic_now_ns() } - start
+    if elapsed > 5000000 {
+        unsafe { kova_obs_emit(0x6004, 0, 0, 0, query_hash_fnv64(key), builtin.lossy_to[u64](elapsed)) }
+    }
+}
+
+fn kova_obs_cache_stat(hits: i64, misses: i64) {
+    unsafe { kova_obs_emit(0x6003, 0, 0, 0, builtin.lossy_to[u64](hits), builtin.lossy_to[u64](misses)) }
+}
+
 extern "C" fn keel_llvm_bridge_jit_run_objects(
     object_paths: *mut usize,
     object_count: usize,
@@ -285,7 +308,9 @@ pub fn qbuild_publish_patch(previous: HotSnapshot, blob: DomainBytes, slots: Dom
 
 fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
-                                out_obj_path: String) -> Result[void, String] {
+                                out_obj_path: String, unit_key: String) -> Result[void, String] {
+    let cgu_start = unsafe { keel_monotonic_now_ns() }
+    defer kova_obs_slow_unit(unit_key, cgu_start)
     let direct_mode = qbuild_direct_mode(cfg)
     let legacy_spawn = str_eq(cfg.coro_mode, "stackless")
     let direct_trace = unsafe { keel_env_get("KOVA_DIRECT_TRACE") } == "1" || unsafe { keel_env_get("KOVA_CGU_TIMINGS") } == "1"
@@ -370,14 +395,14 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
 
 fn qbuild_emit_one_shard_scoped(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
-                                out_obj_path: String) -> Result[void, String] {
+                                out_obj_path: String, unit_key: String) -> Result[void, String] {
     // Reclaim per-shard backend scratch (direct_aarch64 IR, bridge buffers, strings)
     // immediately after emitting the `.o` file so multi-shard packages never pile up in RAM.
     let shard_arena = ArenaMgr.unbounded()
     let mut ok = true
     let mut err_raw = ""
     with (mem: shard_arena) {
-        match qbuild_emit_one_shard_object(cfg, pkg_name, blob, is_entry, defines_vtables, shard_fns, out_obj_path) {
+        match qbuild_emit_one_shard_object(cfg, pkg_name, blob, is_entry, defines_vtables, shard_fns, out_obj_path, unit_key) {
             Ok(_) => { ok = true },
             Err(e) => { ok = false; err_raw = e },
         }
@@ -432,6 +457,8 @@ fn qbuild_resolve_cgu_options(cfg: QbuildBackendConfig, defined_fns: i64) -> (Cb
 
 fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: String,
                            cbpir_bytes: DomainBytes, is_entry_pkg: bool) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
+    let pkg_start = unsafe { keel_monotonic_now_ns() }
+    defer kova_obs_slow_unit(pkg_name, pkg_start)
     let hdr = cbpir_validate_blob(cbpir_bytes)?
     let is_entry = is_entry_pkg || hdr.entry_fn_id != CBPIR_NONE
 
@@ -471,7 +498,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
                     let scratch = unsafe { keel_make_temp_dir("kova-m22-o-") }
                     if str_eq(scratch, "") { handles.destroy(); return Err("cannot create temp dir for object") }
                     let tmp_obj = host_path_join(scratch, "cgu.o")
-                    let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj)
+                    let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj, key)
                     if let Err(emsg) = emitted {
                         unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
                         handles.destroy()
@@ -498,7 +525,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
         if str_eq(stored_path, "") {
             cas_misses += 1
             let fallback_path = host_path_join(cfg.fallback_obj_dir, key + ".o")
-            let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, fallback_path)
+            let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, fallback_path, key)
             if let Err(emsg) = emitted { handles.destroy(); return Err(emsg) }
             stored_path = fallback_path
         }
@@ -628,6 +655,8 @@ fn qbuild_compute_topo_order(db: QueryDb) -> Result[DomainVec[u32], String] {
 }
 
 fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Result[QbuildGraphInfo, String] {
+    let scan_start = kova_obs_phase_begin(1, 1)
+    defer kova_obs_phase_end(1, scan_start)
     let target_input = if str_eq(input, "") { "." } else { input }
     let roots = scan_discover_search_roots(target_input, compiler_exe)
     defer roots.destroy()
@@ -1292,6 +1321,8 @@ fn qbuild_merge_relocatable_obj(objects: DomainVec[String], output: String, targ
 
 fn qbuild_link_native(objects: DomainVec[String], output: String, kind: u32,
                       backend_opts: LilBackendOptions, roots: LilRoots, hot_reload: bool) -> Result[void, String] {
+    let link_start = kova_obs_phase_begin(6, objects.len())
+    defer kova_obs_phase_end(6, link_start)
     let parent = scan_path_dirname(output)
     if !str_eq(parent, "") && !str_eq(parent, ".") { let _ = qbuild_ensure_dir(parent) }
     if hot_reload {
@@ -1457,7 +1488,7 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask)
             let scratch = unsafe { keel_make_temp_dir("kova-m22-o-") }
             if str_eq(scratch, "") { return Err("cannot create temp dir for object") }
             let tmp_obj = host_path_join(scratch, "cgu.o")
-            let emitted = qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, tmp_obj)
+            let emitted = qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, tmp_obj, task.key)
             if let Err(emsg) = emitted {
                 unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
                 return Err(emsg)
@@ -1478,7 +1509,7 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask)
         }
     }
     let fallback_path = host_path_join(cfg.fallback_obj_dir, task.key + ".o")
-    qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, fallback_path)?
+    qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, fallback_path, task.key)?
     return Ok(fallback_path)
 }
 
@@ -2036,6 +2067,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
             input, out_abs_early, compiler_exe, link_kind_early, cfg_early, libraries_str, libc_mode,
         )
         if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key_early, output_early) {
+            kova_obs_cache_stat(mf_hits, 0)
             if link_kind_early == 1 { kova_obs_cached_symbols(output_early, obs_mode, release_symbols) }
             if unsafe { keel_env_get("KOVA_ZERO_KIR_TRACE") } == "1" {
                 let _ = stage1_stderr(
@@ -2147,7 +2179,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         exec_opts.lower_ctx = cfg_addr
     }
 
-    let rep = execute_dag_incremental(db, exec_opts) catch err_msg { return qbuild_err(err_msg) }
+    let hir_start = kova_obs_phase_begin(3, db.pkgs.len())
+    let rep = execute_dag_incremental(db, exec_opts) catch err_msg {
+        kova_obs_phase_end(3, hir_start)
+        return qbuild_err(err_msg)
+    }
+    kova_obs_phase_end(3, hir_start)
     defer rep.destroy()
     let check_json = plan.command == "check" && driver_option(plan, "--format") == Some("json")
     if rep.total_errors > 0 {
@@ -2226,6 +2263,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     }
     let total_hits = rep.cas_hits + extra_hits
     let total_misses = rep.cas_misses + extra_misses
+    kova_obs_cache_stat(total_hits, total_misses)
     if objects.len() == 0 { return qbuild_err("no object files produced by zero-KIR build") }
 
     let roots = host_llvm_default_roots()
