@@ -11,6 +11,8 @@ import kova_obs_cards
 import kova_obs_core
 import kova_obs_symbol_store
 import kova_obs_symbolize
+import host_debug_format
+import host_debug_symbolize
 import driver_daemon
 import daemon_protocol
 import host_platform
@@ -756,11 +758,13 @@ pub fn host_obs_cli(argv: DomainVec[String]) -> Option[i64] {
 }
 
 struct KovaObsLookup {
+    native: Option[HddObject] = None, base: u64 = 0,
     table: Option[KovaObsSymbols] = None, owner: Option[DomainBytes] = None,
     reason: String = "debug_info_missing",
 }
 
 fn kova_obs_close_lookup(source: KovaObsLookup) {
+    if let Some(image) = source.native { hdd_destroy_object(image) }
     if let Some(bytes) = source.owner { bytes.drop() }
 }
 
@@ -783,9 +787,18 @@ fn kova_obs_lookup(key: KovaObsIdentity, path: String, symbols: String, stores: 
         if host_os() == "windows" { ";" } else { ":" },text)
     let mut reason = "debug_info_missing"
     for candidate in paths.as_slice() {
-        if candidate.native { continue }
-        let real = hps_real(candidate.path)
+        let real = hdd_regular_path(candidate.path)
         if real == "" { continue }
+        if candidate.native {
+            if key.kind == 3 { reason = "unsupported_format"; continue }
+            let image = hdd_read_object(real) catch { reason = "unsupported_format"; continue }
+            let base = kova_obs_native_base(image,key) catch error {
+                hdd_destroy_object(image)
+                reason = error
+                continue
+            }
+            return Ok(KovaObsLookup { native: Some(image), base: base })
+        }
         let bytes = hfc_read_bytes(real,268435456) catch { continue }
         let table = kova_obs_read_symbols(bytes,key) catch error {
             bytes.drop()
@@ -802,6 +815,17 @@ fn kova_obs_lookup(key: KovaObsIdentity, path: String, symbols: String, stores: 
 fn kova_obs_resolve_id(source: KovaObsLookup, id: u32) -> KovaObsSymbolResult {
     if id == 0 { return KovaObsSymbolResult { status: "location_missing" } }
     if let Some(table) = source.table { return kova_obs_symbolize(table,id) }
+    if let Some(image) = source.native {
+        if id < 0x80000000 { return KovaObsSymbolResult { status: "debug_info_missing" } }
+        let rva = builtin.to[u64](id & 0x7fffffff)
+        if source.base > 18446744073709551615-rva { return KovaObsSymbolResult { status: "address_unmapped" } }
+        let chain = DomainVec[HddInlineFrame].new()
+        defer chain.drop()
+        hdd_symbolize(image,source.base+rva,chain) catch { return KovaObsSymbolResult { status: "debug_info_missing" } }
+        if chain.len() == 0 { return KovaObsSymbolResult { status: "address_unmapped" } }
+        let frame = chain.index_get(0)
+        return kova_obs_location(frame.file,frame.function_name,frame.line,frame.column)
+    }
     return KovaObsSymbolResult { status: source.reason }
 }
 
@@ -853,4 +877,43 @@ fn kova_obs_offline(command: String, path: String, format: String, symbols: Stri
         seq += 1
     }
     return Ok(0)
+}
+
+// The runtime tags offsets from the lowest ELF PT_LOAD or Mach-O __TEXT.
+// DWARF uses link-time addresses. Read the base from the same verified
+// object that is retained for lookup, without reopening it by path.
+fn kova_obs_native_base(image: HddObject, key: KovaObsIdentity) -> Result[u64,String] {
+    let data = image.bytes
+    if image.big_endian || image.address_size != 8 { return Err("unsupported_module") }
+    let elf = kova_obs_wire_word(data,0,4) == 0x464c457f
+    let cpu = if elf { kova_obs_wire_word(data,18,2) } else { kova_obs_wire_word(data,4,4) }
+    let machine: u64 = if cpu == (if elf { 183 } else { 0x0100000c }) { 1 }
+        else if cpu == (if elf { 62 } else { 0x01000007 }) { 2 } else { 0 }
+    if machine == 0 { return Err("unsupported_module") }
+    kova_obs_match(key,KovaObsIdentity { machine: machine, kind: if elf { 1 } else { 2 }, id: image.build_id })?
+    if elf {
+        let offset = builtin.lossy_to[i64](kova_obs_wire_word(data,32,8))
+        let stride = builtin.lossy_to[i64](kova_obs_wire_word(data,54,2))
+        let count = builtin.lossy_to[i64](kova_obs_wire_word(data,56,2))
+        if offset < 0 || stride < 56 || offset > data.len()-stride*count { return Err("unsupported_format") }
+        let mut base: u64 = 18446744073709551615
+        for i in 0..count {
+            let at = offset+i*stride
+            if kova_obs_wire_word(data,at,4) != 1 { continue }
+            let address = kova_obs_wire_word(data,at+16,8)
+            if address < base { base = address }
+        }
+        if base != 18446744073709551615 { return Ok(base) }
+    } else {
+        // hdd_read_object validated the complete load command list.
+        let mut at = 32
+        let count = builtin.lossy_to[i64](kova_obs_wire_word(data,16,4))
+        for _ in 0..count {
+            let size = builtin.lossy_to[i64](kova_obs_wire_word(data,at+4,4))
+            if size >= 72 && kova_obs_wire_word(data,at,4) == 0x19 &&
+                kova_obs_wire_word(data,at+8,7) == 0x545845545f5f { return Ok(kova_obs_wire_word(data,at+24,8)) }
+            at += size
+        }
+    }
+    return Err("unsupported_module")
 }
