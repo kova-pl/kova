@@ -89,6 +89,7 @@ extern "C" fn keel_monotonic_now_ns() -> u64
 extern "C" fn keel_current_frame() -> usize
 extern "C" fn keel_mem_ledger_retain_current() -> usize
 extern "C" fn keel_mem_ledger_release(ledger: usize)
+extern "C" fn keel_exec_owner_id(task: usize) -> u64
 extern "C" fn keel_task_cancel_exec(task: usize)
 extern "C" fn keel_task_current_exec() -> usize
 extern "C" fn keel_task_ambient_cancel() -> usize
@@ -181,10 +182,10 @@ fn child_exited(child: usize, stage: i32) {
     group_release(state.group)
 }
 
-fn kova_obs_child_cancel(group: usize) {
+fn kova_obs_child_cancel(group: usize, task: u64) {
     let parent = read[u64](group + KOVA_OBS_PARENT)
     if parent != 0 && kova_obs_enabled() {
-        kova_obs_cancel(kova_obs_owner(), parent, read[u32](group + KOVA_OBS_GEN), true, 2)
+        kova_obs_cancel(task, parent, read[u32](group + KOVA_OBS_GEN), true, 2)
     }
 }
 
@@ -207,18 +208,28 @@ fn run_group_child(child: usize) {
     } else {
         write[usize](frame + FRAME_LEDGER, state.ledger)
     }
+    let entry = read[GroupTask](child + 8)
     if sticky {
-        let callback: NotifyCancel = |task: usize| { unsafe { keel_task_cancel_exec(task) } }
+        // The entry has been consumed. Retain the exec address in its word
+        // until detach has synchronized with any in-flight notification.
+        write[usize](child + 8, unsafe { keel_task_current_exec() })
+        let callback: NotifyCancel = |address: usize| {
+            let task = read[usize](address + 8)
+            let owner = read[usize](address)
+            if task != 0 && read[u64](owner + KOVA_OBS_PARENT) != 0 {
+                kova_obs_child_cancel(owner, unsafe { keel_exec_owner_id(task) })
+            }
+            unsafe { keel_task_cancel_exec(task) }
+        }
         let sub = child + CHILD_SUBSCRIPTION
         write[NotifyCancel](sub + 32, callback)
-        let _attached = kova_cancel_attach(sub, cancel, 0, read[usize](sub + 32), unsafe { keel_task_current_exec() })
+        let _attached = kova_cancel_attach(sub, cancel, 0, read[usize](sub + 32), child)
     }
     let mut result: i64 = 0
-    let entry = read[GroupTask](child + 8)
     let status = unsafe { entry(cancel, state.arg, builtin.addr(builtin.stack_addr(result))) }
     if sticky { kova_cancel_detach(child + CHILD_SUBSCRIPTION) }
-    if status < 0 && kova_cancel_is_canceled(read[usize](group + GROUP_CANCEL)) {
-        kova_obs_child_cancel(group)
+    if !sticky && status < 0 && kova_cancel_is_canceled(read[usize](group + GROUP_CANCEL)) {
+        kova_obs_child_cancel(group, kova_obs_owner())
     }
     if status != 0 && !detached {
         source_lock(group)
@@ -599,7 +610,7 @@ fn vscope_finish_sl_child(group: usize, status: i32) {
     if group == 0 { return }
     let detached = read[bool](group + GROUP_DETACHED)
     if status < 0 && kova_cancel_is_canceled(read[usize](group + GROUP_CANCEL)) {
-        kova_obs_child_cancel(group)
+        kova_obs_child_cancel(group, kova_obs_owner())
     }
     if status != 0 && !detached {
         let cancel = read[usize](group + GROUP_CANCEL)
