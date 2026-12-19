@@ -45,6 +45,9 @@ const COFF_HEADER_SIZE: i64 = 20
 const COFF_SECTION_HEADER_SIZE: i64 = 40
 const COFF_RELOC_SIZE: i64 = 10
 const COFF_SYMBOL_SIZE: i64 = 18
+const COFF_REL32_MIN_ELF_ADDEND: i64 = -2147483652
+const COFF_REL32_MAX_ELF_ADDEND: i64 = 2147483643
+const COFF_ADDR32NB_MAX_ADDEND: i64 = 4294967295
 
 pub struct CoffUnwindFn {
     pub begin_offset: i64,
@@ -193,6 +196,10 @@ fn coff_append_section_aux(symtab: DomainBytes, sec_len: i64, reloc_count: i64) 
     return Ok(void)
 }
 
+fn coff_addr32nb_addend_valid(addend: i64) -> bool {
+    return addend >= 0 && addend <= COFF_ADDR32NB_MAX_ADDEND
+}
+
 fn coff_translate_relocs(
     elf_relocs: DomainVec[ElfRelocation],
     sec_size: i64,
@@ -204,6 +211,10 @@ fn coff_translate_relocs(
         let target = coff_map_section_name(rel.target)
         if rel.kind == R_X86_64_PC32 || rel.kind == R_X86_64_PLT32 {
             if rel.offset < 0 || rel.offset > sec_size - 4 { return Err(ElfError.InvalidRelocation) }
+            if rel.addend < COFF_REL32_MIN_ELF_ADDEND ||
+               rel.addend > COFF_REL32_MAX_ELF_ADDEND {
+                return Err(ElfError.InvalidRelocation)
+            }
             // ELF PC32/PLT32 stores addend relative to reloc site (-4 for next IP);
             // COFF IMAGE_REL_AMD64_REL32 is already relative to (reloc site + 4),
             // with any non-zero displacement stored inline in the 4-byte field.
@@ -226,6 +237,10 @@ fn coff_translate_relocs(
             })
         } else if rel.kind == R_X86_64_32 {
             if rel.offset < 0 || rel.offset > sec_size - 4 { return Err(ElfError.InvalidRelocation) }
+            // R_X86_64_32 maps to unsigned 32-bit IMAGE_REL_AMD64_ADDR32NB ([0, 0xffffffff]).
+            if !coff_addr32nb_addend_valid(rel.addend) {
+                return Err(ElfError.InvalidRelocation)
+            }
             out_relocs.push(CoffRelocEntry {
                 offset: rel.offset,
                 target: target,
@@ -437,6 +452,13 @@ fn encode_coff_ex(
                 pdata_buf.drop()
                 pdata_relocs.drop()
                 return Err(ElfError.InvalidSymbol)
+            }
+            if !coff_addr32nb_addend_valid(ufn.begin_offset) ||
+                !coff_addr32nb_addend_valid(ufn.end_offset) ||
+                !coff_addr32nb_addend_valid(ufn.xdata_offset) {
+                pdata_buf.drop()
+                pdata_relocs.drop()
+                return Err(ElfError.InvalidRelocation)
             }
             let entry_off = pdata_buf.len()
             binary_zeroes(pdata_buf, 12) catch error {
