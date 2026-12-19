@@ -165,7 +165,8 @@ enum {
     KEEL_LLVM_BRIDGE_PIR_FLAG_BENCH_PROFILE   = 1u << 7,
     KEEL_LLVM_BRIDGE_PIR_FLAG_LEGACY_SPAWN    = 1u << 8,
     KEEL_LLVM_BRIDGE_PIR_FLAG_COMPACT_WASM    = 1u << 9,
-    KEEL_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES = 1u << 10
+    KEEL_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES = 1u << 10,
+    KOVA_OBS_PIR_FLAG_OFF                     = 1u << 11
 };
 
 typedef struct keel_llvm_bridge_pir_options {
