@@ -24,13 +24,13 @@ import stage1.kova_hir_model.{
     HIR_STMT_EXPR, HIR_STMT_FOR, HIR_STMT_LET, HIR_STMT_RETURN, HIR_STMT_WHILE,
 }
 import stage1.kova_hir_pool.{
-    HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
+    HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
     HIR_TY_DYN, HIR_TY_FNPTR, HIR_TY_OPT, HIR_TY_RES, HIR_TY_STRUCT, HIR_TY_TUPLE,
     TypeId, hir_fmt_i64, hir_i64,
 }
 import stage1.kova_syntax_arena.{AST_FLAG_INCLUSIVE, AST_FLAG_LET_FORM, AstSpan}
 import stage1.pir.cbpir_format.{
-    CbpirBlock, CbpirType,
+    CbpirBlock, CbpirType, CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_WEAK_ODR,
     CBPIR_BLKF_DEFERRED, CBPIR_BLKF_ENTRY, CBPIR_BLKF_LOOP,
     CBPIR_CONST_BOOL, CBPIR_CONST_CHAR, CBPIR_CONST_F32, CBPIR_CONST_F64,
     CBPIR_CONST_INT,
@@ -60,7 +60,7 @@ import stage1.pir.cbpir_format.{
 import stage1.pir.hir_to_cbpir_agg.{
     H2C_TOK_AMP, H2C_TOK_BANG, H2C_TOK_EQ, H2C_TOK_MINUS, H2C_TOK_STAR, H2C_TOK_TILDE,
     H2cCtx, PodBuilder,
-    h2c_bin_opcode, h2c_canonical_fn_name, h2c_find_proj_id,
+    h2c_commit_pod, h2c_bin_opcode, h2c_canonical_fn_name, h2c_find_proj_id,
     h2c_get_or_emit_sl_sync_thunk, h2c_get_or_emit_sl_vinit_decl, h2c_i64,
     h2c_is_affine_cbpir_ty, h2c_local_sym, h2c_map_ty,
     h2c_maybe_coerce_dyn, h2c_numeric_flags, h2c_parse_char_code, h2c_parse_f64_bits,
@@ -202,6 +202,77 @@ fn h2c_fn_sig_uses_suspend_abi(ctx: H2cCtx, dst_hir_ty: TypeId) -> bool {
     return !has_main && has_pub_match
 }
 
+pub fn h2c_mut_arg_ptr_type(mut ctx: H2cCtx, ty: u32) -> Result[u32, String] {
+    return ctx.pool.intern_type("$h2c.ptr_mut." + hir_fmt_i64(h2c_i64(ty)), CbpirType {
+        kind: CBPIR_TY_PTR_MUT, flags: 0, tag_bits: 0, align: 8,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE, first: ty,
+        second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    })
+}
+
+// A value callback can bind a function with mutable parameters. As for a
+// direct call without `mut`, give that function a private copy to modify.
+fn h2c_value_callback(mut ctx: H2cCtx, e: HirExpr, dst: TypeId) -> Result[u32, String] {
+    let sig = ctx.hir.pool.type_row(dst)
+    if sig.kind != HIR_TY_FNPTR || hir_i64(e.data0) >= ctx.fn_map.len() { return Ok(CBPIR_NONE) }
+    let target = ctx.fn_map.index_get(hir_i64(e.data0))
+    if target == CBPIR_NONE { return Ok(CBPIR_NONE) }
+    let orig = ctx.pool.funcs.index_get(h2c_i64(target))
+    if orig.params_len != sig.extra_len { return Ok(CBPIR_NONE) }
+    let copies = DomainVec[bool].with_capacity(h2c_i64(orig.params_len))
+    defer copies.drop()
+    let mut suffix = ""
+    for i in 0..h2c_i64(orig.params_len) {
+        let p = ctx.pool.fields.index_get(h2c_i64(orig.params_start) + i)
+        let ty = ctx.hir.pool.type_row(ctx.hir.pool.extra_at(sig.extra_start + h2c_u32(i)))
+        let copy = (p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0 &&
+            !(ty.kind == HIR_TY_REF && ty.tag_bits == HIR_REF_SCOPED_MUT)
+        if copy { suffix = suffix + "$copy" + hir_fmt_i64(i) }
+        copies.push(copy)
+    }
+    if suffix == "" { return Ok(CBPIR_NONE) }
+    let link = ctx.pool.intern_sym(ctx.pool.sym_str(orig.link_sym) + suffix)?
+    for i in 0..ctx.pool.funcs.len() {
+        if ctx.pool.funcs.index_get(i).link_sym == link { return Ok(h2c_u32(i)) }
+    }
+    let fid = h2c_u32(ctx.pool.funcs.len())
+    let body = PodBuilder.create(fid)
+    defer body.destroy()
+    let bid = body.reserve_block(CBPIR_BLKF_ENTRY)
+    let mut thunk = orig
+    thunk.name_sym = ctx.pool.intern_sym(ctx.pool.sym_str(orig.name_sym) + suffix)?
+    thunk.link_sym = link
+    thunk.export_sym = CBPIR_NONE
+    thunk.pod_index = CBPIR_NONE
+    thunk.flags = CBPIR_FN_WEAK_ODR | (orig.flags & CBPIR_FN_NO_SUSPEND)
+    thunk.params_start = h2c_u32(ctx.pool.fields.len())
+    let start = h2c_u32(ctx.pool.extra_u32.len())
+    for i in 0..copies.len() {
+        let mut p = ctx.pool.fields.index_get(h2c_i64(orig.params_start) + i)
+        p.name_sym = ctx.pool.intern_sym("$arg" + hir_fmt_i64(i))?
+        let mut arg = body.emit_val(CBPIR_OP_VAR, 0, p.type_id, p.name_sym, 0, 0, e.span)
+        if copies.index_get(i) {
+            p.flags = p.flags ^ CBPIR_FIELDF_SCOPED_MUT
+            let ptr_ty = h2c_mut_arg_ptr_type(mut ctx, p.type_id)?
+            arg = body.emit_val(CBPIR_OP_ALLOCA, CBPIR_IF_AUX_A, ptr_ty, arg, 0, 0, e.span)
+        }
+        ctx.pool.fields.try_push(p) catch { return Err("callback parameter allocation failed") }
+        let _ = ctx.pool.push_extra(arg)?
+    }
+    ctx.pool.funcs.try_push(thunk) catch { return Err("callback declaration allocation failed") }
+    let call = body.emit_val(CBPIR_OP_CALL_RESOLVED, 0, orig.ret_type, start, orig.params_len, target, e.span)
+    let ret = body.emit_stmt(CBPIR_OP_RETURN, 0, ctx.void_tid, if orig.ret_type == ctx.void_tid { CBPIR_NONE } else { call }, 0, 0, e.span)
+    let insts = h2c_u32(ctx.pool.extra_u32.len())
+    let _ = ctx.pool.push_extra(call)?
+    let _ = ctx.pool.push_extra(ret)?
+    body.patch_block(bid, CbpirBlock {
+        insts_start: insts, insts_len: 2, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY,
+    })
+    h2c_commit_pod(mut ctx, body, e.span)?
+    return Ok(fid)
+}
+
 pub fn h2c_lower_expr_with_expected(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
                                 dst_hir_ty: TypeId) -> Result[(u32, PodBuilder), String] {
     if ctx.uses_suspend_closures && expr_id != HIR_NONE && hir_i64(expr_id) < ctx.hir.exprs.len() && h2c_is_suspend_fn_type(ctx.hir, dst_hir_ty) && h2c_fn_sig_uses_suspend_abi(ctx, dst_hir_ty) {
@@ -240,6 +311,16 @@ pub fn h2c_lower_expr_with_expected(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id
                 let env_ptr = pb.emit_val(CBPIR_OP_EXTRACT, 0, ptr_void_ty, src_val, 1, 0, e.span)
                 let cl = pb.emit_val(CBPIR_OP_CLOSURE, 0, h2c_map_ty(ctx, dst_hir_ty), thunk_fn, env_ptr, thunk_sym, e.span)
                 return Ok((cl, pb))
+            }
+        }
+    }
+    if dst_hir_ty != HIR_NONE && expr_id != HIR_NONE {
+        let e = ctx.hir.exprs.index_get(hir_i64(expr_id))
+        if e.kind == HIR_EXPR_FN_REF {
+            let adapter = h2c_value_callback(mut ctx, e, dst_hir_ty)?
+            if adapter != CBPIR_NONE {
+                let sym = ctx.pool.funcs.index_get(h2c_i64(adapter)).name_sym
+                return Ok((pb.emit_val(CBPIR_OP_FN_ADDR, 0, h2c_map_ty(ctx, dst_hir_ty), adapter, sym, 0, e.span), pb))
             }
         }
     }

@@ -18,9 +18,15 @@ import host_driver_tools
 import host_frontend_cache
 import host_platform
 import host_platform_services
+import host_project_build
 import kova_query_build
+import kova_query_scan
 import llvm_ir_lower
+import llvm_lower_cgu
+import llvm_lower_link
 import runtime_abi
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.text.{domain_split}
 import stage1.storage.vec.{DomainVec}
 
 fn stage1_cli_error(message: String) {
@@ -35,8 +41,210 @@ fn stage1_format_available() -> i64 {
     return 1
 }
 
+fn stage1_option_lines(plan: DriverCommandPlan, name: String) -> String {
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < plan.options.len() {
+        let opt = plan.options.index_get(i)
+        if opt.name == name && opt.value != "" {
+            out = out + opt.value + "\n"
+        }
+        i += 1
+    }
+    return out
+}
+
+fn stage1_should_use_project_build(plan: DriverCommandPlan) -> bool {
+    if plan.command != "build" && plan.command != "run" && plan.command != "test" { return false }
+    if plan.inputs.len() > 1 { return false }
+    let target_input = if plan.inputs.is_empty() { "." } else { plan.inputs.index_get(0) }
+    if standard_input_path(target_input) || !scan_dir_exists(target_input) { return false }
+    if plan.action == "help" { return plan.command == "build" }
+    if driver_has_option(plan, "--workspace") || driver_has_option(plan, "-p") ||
+       driver_has_option(plan, "--package") || driver_has_option(plan, "--eject-build") {
+        return true
+    }
+    let proj_root = scan_find_project_root(target_input)
+    if str_eq(proj_root, "") { return false }
+    if let Ok(src) = hpb_build_source(proj_root) {
+        return src.is_some()
+    }
+    return false
+}
+
+fn stage1_build_child_plan(plan: DriverCommandPlan, command: String, source: String,
+                           output: String, link_args: String, lib_kind: i64,
+                           target_override: String) -> DriverCommandPlan {
+    let mut child = driver_plan_new(plan.args_start)
+    child.command = command
+    child.action = "compile"
+    child.inputs.push(source)
+    if output != "" {
+        child.output = output
+        child.output_specified = true
+    } else if plan.output_specified {
+        child.output = plan.output
+        child.output_specified = true
+    }
+    child.opt_level = plan.opt_level
+    child.json_diagnostics = plan.json_diagnostics
+    child.syntax_only = plan.syntax_only
+    let mut has_target = false
+    let mut has_shared = false
+    let mut has_emit_obj = false
+    let mut i: i64 = 0
+    while i < plan.options.len() {
+        let opt = plan.options.index_get(i)
+        i += 1
+        if opt.name == "-o" || opt.name == "--link-lib" || opt.name == "-D" ||
+           opt.name == "--workspace" || opt.name == "-p" || opt.name == "--package" ||
+           opt.name == "--eject-build" || opt.name == "--help" || opt.name == "-h" {
+            continue
+        }
+        if opt.name == "--target" && target_override != "" { continue }
+        if opt.name == "--target" { has_target = true }
+        if opt.name == "--shared" { has_shared = true }
+        if opt.name == "--emit-obj" { has_emit_obj = true }
+        child.options.push(opt)
+    }
+    if target_override != "" && !has_target {
+        child.options.push(DriverOption { name: "--target", value: target_override })
+    }
+    if lib_kind == 2 && !has_shared {
+        child.options.push(DriverOption { name: "--shared", value: "true" })
+    } else if lib_kind == 1 && !has_emit_obj {
+        child.options.push(DriverOption { name: "--emit-obj", value: "true" })
+    }
+    if link_args != "" && lib_kind != 1 {
+        let lines = domain_split(link_args, "\n")
+        defer lines.drop()
+        let mut li: i64 = 0
+        while li < lines.len() {
+            let arg = lines.index_get(li)
+            li += 1
+            if arg != "" {
+                child.options.push(DriverOption { name: "--link-lib", value: arg })
+            }
+        }
+    }
+    let mut pi: i64 = 0
+    while pi < plan.program_args.len() {
+        child.program_args.push(plan.program_args.index_get(pi))
+        pi += 1
+    }
+    return child
+}
+
+fn stage1_archive_static_lib(obj_path: String, link_args: String, output: String,
+                             target: String, libc_mode: String) -> Result[void, String] {
+    let parent = host_path_dirname(output)
+    if parent != "" && parent != "." { hpb_mkdir(parent)? }
+    let objects = DomainVec[String].new()
+    defer objects.drop()
+    objects.push(obj_path)
+    let storage = DomainVec[DomainBytes].new()
+    defer lil_free_storage(storage)
+    let opts = LilBackendOptions {
+        target: target, opt_level: 0, libraries: link_args, libc_mode: libc_mode,
+    }
+    let cgu = lil_cgu_open(opts, true, storage)?
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    let backend = lil_backend_create(host_llvm_default_roots(), LilHooks {})
+    defer lil_backend_destroy(backend)
+    return lil_link_objects(backend, cgu, 0, output, opts, objects, storage)
+}
+
+fn stage1_run_project_target(plan: DriverCommandPlan, command: String, source: String,
+                             output: String, link_args: String, lib_kind: i64,
+                             target_override: String) -> i64 {
+    if command == "build" && lib_kind == 1 && output != "" {
+        let obj_tmp = output + ".o"
+        let child = stage1_build_child_plan(plan, "build", source, obj_tmp, "", 1, target_override)
+        defer driver_plan_destroy(child)
+        let st = kova_query_build_dispatch(child, "")
+        if st != 0 { return st }
+        let libc_mode = driver_option(plan, "--libc") ?? { "" }
+        let eff_target = if target_override != "" { target_override } else { driver_option(plan, "--target") ?? { "" } }
+        let res = stage1_archive_static_lib(obj_tmp, link_args, output, eff_target, libc_mode)
+        let _rm = unsafe { keel_remove_file(obj_tmp) }
+        res catch err {
+            stage1_cli_error(err)
+            return DRIVER_FAILURE
+        }
+        return 0
+    }
+    let child = stage1_build_child_plan(plan, command, source, output, link_args, lib_kind, target_override)
+    defer driver_plan_destroy(child)
+    return kova_query_build_dispatch(child, "")
+}
+
+fn stage1_dispatch_project_build(plan: DriverCommandPlan) -> i64 {
+    let input = if plan.inputs.is_empty() { "" } else { plan.inputs.index_get(0) }
+    let target = driver_option(plan, "--target") ?? { "" }
+    let system_libs: i64 = if driver_has_option(plan, "--system-libs") { 1 } else { 0 }
+    let eject: i64 = if driver_has_option(plan, "--eject-build") { 1 } else { 0 }
+    let help: i64 = if plan.action == "help" { 1 } else { 0 }
+    let definitions = stage1_option_lines(plan, "-D")
+    let user_libraries = stage1_option_lines(plan, "--link-lib")
+    let global_cache = driver_option(plan, "--global-cache-dir") ?? { "" }
+    let libc_mode = driver_option(plan, "--libc") ?? { "" }
+    let scope = HpbWorkspaceScope {
+        libc_mode: libc_mode,
+        all: driver_has_option(plan, "--workspace"),
+        packages: stage1_option_lines(plan, "-p") + stage1_option_lines(plan, "--package"),
+    }
+    let compile = |source: String, handle: i64, step_target: String, _testing: i64| -> String {
+        let out_path = host_project_output(handle)
+        if out_path == "" { return "" }
+        let lib_kind = host_project_library_output(handle)
+        let link_args = host_native_link_args(handle)
+        let st = stage1_run_project_target(plan, "build", source, out_path, link_args, lib_kind, step_target)
+        if st != 0 { return "" }
+        return "built-file:" + out_path
+    }
+    let project = host_resolve_project_with_compiler(
+        input, plan.command, target, system_libs, eject, help, definitions, scope, compile
+    ) catch err {
+        if help != 0 { return 0 }
+        stage1_cli_error(err)
+        return DRIVER_FAILURE
+    }
+    defer host_close_project(project)
+    let count = host_project_input_count(project)
+    if count == 0 { return 0 }
+    let testing_flag: i64 = if plan.command == "test" { 1 } else { 0 }
+    let mut index: i64 = 0
+    while index < count {
+        let source = host_project_input(project, index)
+        if source == "" { return DRIVER_FAILURE }
+        let lib_kind = if plan.command == "build" { host_project_library_output(project) } else { 0 }
+        let archive_flag: i64 = if lib_kind == 1 { 1 } else { 0 }
+        let shared_flag = lib_kind == 2 || driver_has_option(plan, "--shared")
+        let prep = host_prepare_native_link(
+            project, index, target, testing_flag, user_libraries, global_cache,
+            archive_flag, shared_flag, false, ""
+        )
+        if prep != 0 { return prep }
+        let link_args = host_native_link_args(project)
+        let resolved_output = if plan.command == "build" {
+            if plan.output_specified { plan.output } else { host_project_output(project) }
+        } else { "" }
+        let st = stage1_run_project_target(plan, plan.command, source, resolved_output, link_args, lib_kind, target)
+        if st != 0 { return st }
+        if plan.command == "build" {
+            let fin = host_finish_project_build(project, index, resolved_output)
+            if fin != 0 { return fin }
+        }
+        index += 1
+    }
+    return 0
+}
+
 pub fn stage1_dispatch_compiler(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i64 {
     unsafe { keel_rt_set_env("KEEL_DEBUG_POLY_OPT0", "0") }
+    if stage1_should_use_project_build(plan) {
+        return stage1_dispatch_project_build(plan)
+    }
     if kova_query_build_eligible(plan) {
         return kova_query_build_dispatch(plan, "")
     }

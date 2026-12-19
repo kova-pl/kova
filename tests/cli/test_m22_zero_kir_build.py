@@ -243,6 +243,67 @@ class M22ZeroKirBuildTests(unittest.TestCase):
         )
         self.assertEqual(run.returncode, 33, run.stdout + run.stderr)
 
+    def test_project_extension_siblings_do_not_create_import_cycles(self):
+        proj = self.root / "extensions"
+        ui = proj / "x" / "ui"
+        ui.mkdir(parents=True)
+        (proj / "mod.kova").write_text('Mod { name: "extensions", paths: ["x"] }\n')
+        (ui / "foo.kova").write_text(
+            "package x.ui.foo\nimport x.ui.core.{value}\npub fn answer() -> i64 { return value() }\n"
+        )
+        (ui / "core.kova").write_text(
+            "package x.ui\npub fn value() -> i64 { return bias() }\n"
+        )
+        (ui / "extra.kova").write_text("package x.ui\nfn bias() -> i64 { return 42 }\n")
+        (ui / "controls.kova").write_text(
+            "package x.ui\nimport x.ui.panel.{panel}\npub fn control() -> i64 { return panel() }\n"
+        )
+        (ui / "panel.kova").write_text(
+            "package x.ui.panel\nimport x.ui.{value}\npub fn panel() -> i64 { return value() }\n"
+        )
+        (ui / "unused.kova").write_text(
+            "package x.ui.unused\nimport main\nfn unused() -> i64 { return missing() }\n"
+        )
+        env = _clean_env(self.cache)
+        for module, name in (("x.ui.foo", "answer"), ("x.ui", "value")):
+            (proj / "main.kova").write_text(
+                f"package main\nimport {module}.{{{name}}}\nfn main() -> i64 {{ return {name}() - 42 }}\n"
+            )
+            for command in ("check", "run"):
+                with self.subTest(module=module, command=command):
+                    result = subprocess.run(
+                        [str(KOVA), command, "main.kova"], cwd=proj, env=env,
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_mod_build_script_selects_executable_and_test(self):
+        proj = self.root / "scripted"
+        (proj / "cmd").mkdir(parents=True)
+        (proj / "mod.kova").write_text(
+            'import std.build.{Build}\n'
+            'Mod { name: "scripted", version: "0.1.0", paths: ["cmd", "mod.kova"] }\n'
+            'pub fn build(mut b: Build) -> void {\n'
+            '    let tool = b.add_exe("tool", b.path("cmd/tool.kova"))\n'
+            '    b.install_artifact(tool)\n'
+            '    let tests = b.add_test("checks", b.path("cmd/checks.kova"))\n'
+            '}\n'
+        )
+        (proj / "cmd/tool.kova").write_text("package tool\nfn main() -> i64 { return 42 }\n")
+        (proj / "cmd/checks.kova").write_text(
+            'package checks\n@test("project target")\nfn test_selected() { assert(true) }\n'
+        )
+        env = _clean_env(self.cache)
+        output = self.root / ("tool.exe" if os.name == "nt" else "tool")
+        for args in (["build", ".", "-o", str(output)], ["test", "."]):
+            result = subprocess.run(
+                [str(KOVA), *args], cwd=proj, env=env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("[zero-kir]", result.stderr)
+        self.assertIn("[PASS] test_selected", result.stdout + result.stderr)
+        self.assertEqual(subprocess.run([str(output)], cwd=proj, timeout=10).returncode, 42)
+
     def test_cyclic_import_rejected_with_e0152(self):
         proj = self.root / "cyclic"
         (proj / "src").mkdir(parents=True)
