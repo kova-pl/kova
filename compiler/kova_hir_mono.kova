@@ -212,11 +212,11 @@ pub fn hir_type_has_param(hir: TypedHir, tid: TypeId) -> bool {
 }
 
 pub fn hir_unify_generic_param(hir: TypedHir, pat_ty: TypeId, arg_ty: TypeId, inferred_targs: DomainVec[u32]) {
-    if pat_ty == HIR_NONE || arg_ty == HIR_NONE || arg_ty == HIR_TID_UNKNOWN { return }
+    if pat_ty == HIR_NONE || arg_ty == HIR_NONE || arg_ty == HIR_TID_UNKNOWN || arg_ty == HIR_TID_ERROR { return }
     let pr = hir.pool.type_row(pat_ty)
     let ar = hir.pool.type_row(arg_ty)
     if pr.kind == HIR_TY_PARAM {
-        if ar.kind == HIR_TY_UNKNOWN { return }
+        if ar.kind == HIR_TY_UNKNOWN || ar.kind == HIR_TY_ERROR { return }
         let tp_idx = hir_i64(pr.first)
         if tp_idx >= 0 && tp_idx < inferred_targs.len() {
             let cur = inferred_targs.index_get(tp_idx)
@@ -227,14 +227,20 @@ pub fn hir_unify_generic_param(hir: TypedHir, pat_ty: TypeId, arg_ty: TypeId, in
         }
         return
     }
-    if pr.kind == HIR_TY_SLICE || pr.kind == HIR_TY_SLICE_MUT || pr.kind == HIR_TY_ARRAY || pr.kind == HIR_TY_MAYBE_UNINIT ||
+    if pr.kind == HIR_TY_SLICE {
+        if ar.kind == HIR_TY_SLICE || ar.kind == HIR_TY_SLICE_MUT || ar.kind == HIR_TY_ARRAY {
+            hir_unify_generic_param(hir, pr.first, ar.first, inferred_targs)
+        }
+        return
+    }
+    if pr.kind == HIR_TY_SLICE_MUT || pr.kind == HIR_TY_ARRAY || pr.kind == HIR_TY_MAYBE_UNINIT ||
        pr.kind == HIR_TY_OPT || pr.kind == HIR_TY_PTR || pr.kind == HIR_TY_PTR_MUT || pr.kind == HIR_TY_REF {
         if ar.kind == pr.kind {
             hir_unify_generic_param(hir, pr.first, ar.first, inferred_targs)
         }
         return
     }
-    if pr.kind == HIR_TY_RES && ar.kind == HIR_TY_RES {
+    if (pr.kind == HIR_TY_RES || pr.kind == HIR_TY_FIELD_PROJ) && ar.kind == pr.kind {
         hir_unify_generic_param(hir, pr.first, ar.first, inferred_targs)
         hir_unify_generic_param(hir, pr.second, ar.second, inferred_targs)
         return
@@ -251,10 +257,21 @@ pub fn hir_unify_generic_param(hir: TypedHir, pat_ty: TypeId, arg_ty: TypeId, in
         }
         return
     }
-    if (pr.kind == HIR_TY_STRUCT || pr.kind == HIR_TY_ENUM || pr.kind == HIR_TY_TUPLE) && ar.kind == pr.kind {
-        let n = if pr.extra_len < ar.extra_len { hir_i64(pr.extra_len) } else { hir_i64(ar.extra_len) }
+    if (pr.kind == HIR_TY_STRUCT || pr.kind == HIR_TY_ENUM) && ar.kind == pr.kind {
+        if pr.def_id == HIR_NONE || pr.def_id != ar.def_id { return }
+        if pr.extra_len == 0 || pr.extra_len != ar.extra_len { return }
         let mut i: i64 = 0
-        while i < n {
+        while i < hir_i64(pr.extra_len) {
+            hir_unify_generic_param(hir, hir.pool.extra_at(pr.extra_start + hir_u32(i)),
+                hir.pool.extra_at(ar.extra_start + hir_u32(i)), inferred_targs)
+            i += 1
+        }
+        return
+    }
+    if (pr.kind == HIR_TY_TUPLE || pr.kind == HIR_TY_ERRUNION) && ar.kind == pr.kind {
+        if pr.extra_len != ar.extra_len { return }
+        let mut i: i64 = 0
+        while i < hir_i64(pr.extra_len) {
             hir_unify_generic_param(hir, hir.pool.extra_at(pr.extra_start + hir_u32(i)),
                 hir.pool.extra_at(ar.extra_start + hir_u32(i)), inferred_targs)
             i += 1
@@ -458,10 +475,24 @@ fn mono_remap_local(mctx: MonoCloneCtx, lid: LocalId) -> LocalId {
     return lid
 }
 
+fn mono_subst_type(hir: TypedHir, mctx: MonoCloneCtx, tid: TypeId) -> TypeId {
+    if tid == HIR_NONE { return tid }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_CLOSURE {
+        if let Some(mapped_cl) = mctx.closure_map.get(hir_i64(r.second)) {
+            if hir_i64(mapped_cl) < hir.closures.len() {
+                return hir.closures.index_get(hir_i64(mapped_cl)).closure_type_id
+            }
+        }
+        return tid
+    }
+    return hir_subst_type_list(hir, tid, mctx.targs)
+}
+
 fn mono_clone_pat(hir: TypedHir, mctx: MonoCloneCtx, pat_id: PatId) -> PatId {
     if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return pat_id }
     let p = hir.pats.index_get(hir_i64(pat_id))
-    let nty = hir_subst_type_list(hir, p.type_id, mctx.targs)
+    let nty = mono_subst_type(hir, mctx, p.type_id)
     let nlid = mono_remap_local(mctx, p.local_id)
     let mut d0 = p.data0
     let mut d1 = p.data1
@@ -522,7 +553,7 @@ fn mono_clone_expr_list(hir: TypedHir, mctx: MonoCloneCtx, start: i64, len: i64)
 fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return expr_id }
     let e = hir.exprs.index_get(hir_i64(expr_id))
-    let mut nty = hir_subst_type_list(hir, e.type_id, mctx.targs)
+    let mut nty = mono_subst_type(hir, mctx, e.type_id)
     let mut nflags = e.flags
     let mut d0 = e.data0
     let mut d1 = e.data1
@@ -760,7 +791,11 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
         return new_eid
     } else if e.kind == HIR_EXPR_CLOSURE && hir_i64(e.data0) < hir.closures.len() {
         if let Some(existing_cl) = mctx.closure_map.get(hir_i64(e.data0)) {
+            let existing_ci = hir.closures.index_get(hir_i64(existing_cl))
             d0 = existing_cl
+            d2 = existing_ci.env_struct_type_id
+            d3 = existing_ci.lifted_fn_id
+            nty = existing_ci.closure_type_id
         } else {
         let orig_cl = hir.closures.index_get(hir_i64(e.data0))
         let orig_lf = hir.funcs.index_get(hir_i64(orig_cl.lifted_fn_id))
@@ -864,12 +899,14 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
             body_id: HIR_NONE,
             span: orig_lf.span,
         })
+        let src_cl_ty = if orig_cl.closure_type_id != HIR_NONE { orig_cl.closure_type_id } else { e.type_id }
+        let new_cl_ty = hir_subst_closure_type(hir, src_cl_ty, new_cl_id, mctx.targs, orig_cl.is_send, orig_cl.is_sync)
         hir.closures.push(HirClosureInfo {
             closure_id: new_cl_id,
             owner_fn_id: mctx.spec_fn_id,
             lifted_fn_id: new_lf_id,
             env_struct_type_id: new_env_tid,
-            closure_type_id: nty,
+            closure_type_id: new_cl_ty,
             capture_mode: orig_cl.capture_mode,
             invoke_mode: orig_cl.invoke_mode,
             suspend_mode: orig_cl.suspend_mode,
@@ -884,6 +921,9 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
         })
         let _ = mctx.closure_map.insert(hir_i64(e.data0), new_cl_id)
         d0 = new_cl_id
+        d2 = new_env_tid
+        d3 = new_lf_id
+        nty = new_cl_ty
         }
         if e.data1 != HIR_NONE { d1 = mono_clone_expr(hir, mctx, e.data1) }
     }
@@ -894,17 +934,18 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
 fn mono_clone_stmt(hir: TypedHir, mctx: MonoCloneCtx, stmt_id: StmtId) -> StmtId {
     if stmt_id == HIR_NONE || hir_i64(stmt_id) >= hir.stmts.len() { return stmt_id }
     let s = hir.stmts.index_get(hir_i64(stmt_id))
-    let nty = hir_subst_type_list(hir, s.type_id, mctx.targs)
+    let mut nty = mono_subst_type(hir, mctx, s.type_id)
     let mut d0 = s.data0
     let mut d1 = s.data1
     let mut d2 = s.data2
     let mut d3 = s.data3
 
     if s.kind == HIR_STMT_LET {
-        d0 = mono_clone_pat(hir, mctx, s.data0)
         d1 = mono_clone_expr(hir, mctx, s.data1)
+        d0 = mono_clone_pat(hir, mctx, s.data0)
         d2 = mono_remap_local(mctx, s.data2)
         if s.data3 != HIR_NONE { d3 = mono_clone_block(hir, mctx, s.data3) }
+        nty = mono_subst_type(hir, mctx, s.type_id)
     } else if s.kind == HIR_STMT_ASSIGN {
         d1 = mono_clone_expr(hir, mctx, s.data1)
         d2 = mono_clone_expr(hir, mctx, s.data2)
@@ -1441,6 +1482,12 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
                             if let Some(nlid) = local_map.get(hir_i64(olid)) {
                                 let mut nl = hir.locals.index_get(hir_i64(nlid))
                                 nl.closure_id = mapped_cl
+                                if hir_i64(mapped_cl) < hir.closures.len() &&
+                                   hir.pool.type_row(oloc.type_id).kind == HIR_TY_CLOSURE {
+                                    let mapped_cty = hir.closures.index_get(hir_i64(mapped_cl)).closure_type_id
+                                    nl.type_id = mapped_cty
+                                    nl.is_unique = hir.pool.is_unique(mapped_cty)
+                                }
                                 let mut ls_ref = hir.locals
                                 ls_ref.index_set(hir_i64(nlid), nl)
                             }
