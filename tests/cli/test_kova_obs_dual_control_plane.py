@@ -92,6 +92,19 @@ class KovaObsDualControlPlane(unittest.TestCase):
         output = subprocess.check_output([KOVA_OBS_BIN.with_name("kova-obsd"), "--version"], timeout=240)
         self.assertIn(b"kova-obsd", output)
 
+    def test_kova_obs_run_registration(self):
+        with tempfile.TemporaryDirectory(prefix="kova_obs_", dir="/tmp") as directory:
+            root = Path(directory)
+            src = root / "kova_obs_child.kova"
+            src.write_text('import std.process.{env_get}\n'
+                           'fn main() { println(env_get("KOVA_OBS_RUNTIME_DIR") ?? { "" }) }\n',
+                           encoding="utf-8")
+            env = dict(os.environ, KOVA_DAEMON="0", KOVA_DAEMON_SOCK=str(root / "dev.sock"))
+            env.pop("KOVA_OBS_RUNTIME_DIR", None)
+            result = subprocess.run([KOVA_OBS_BIN, "run", src], capture_output=True, timeout=240, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+            self.assertEqual(result.stdout.strip(), os.fsencode(directory))
+
     def test_kova_obs_local(self):
         with tempfile.TemporaryDirectory(prefix="kova_obs_", dir="/tmp") as directory:
             root = Path(directory)

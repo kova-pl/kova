@@ -622,6 +622,10 @@ fn daemon_build_client_argv(argv: DomainVec[String]) -> Option[DomainVec[String]
 // Returns Some(exit_code) when executed via daemon (or strict failure), or None to fall back locally.
 pub fn driver_daemon_try_exec(argv: DomainVec[String], compiler: String,
                               out: fn(String) -> bool, err: fn(String) -> bool) -> Option[i64] {
+    if argv.len() >= 2 && argv.index_get(1) == "run" && daemon_env_get("KOVA_OBS_RUNTIME_DIR").is_none() {
+        let digest = daemon_compiler_digest(daemon_compiler_executable(compiler))
+        kova_obs_prepare_registration(daemon_resolve_socket("", digest))
+    }
     let Some(req_argv) = daemon_build_client_argv(argv) else { return None }
     defer req_argv.drop()
     let strict = (daemon_env_get("KOVA_DAEMON_STRICT") ?? { "" }) == "1"
@@ -730,6 +734,7 @@ fn daemon_decode_dev_register_session_id(payload: String, fallback: String) -> O
 
 pub fn driver_daemon_attach(exe: String, socket: String, id: String, workspace: String,
                             target: String, hotpatch: String, roots: DomainVec[String]) -> i32 {
+    kova_obs_prepare_registration(socket)
     let digest = daemon_compiler_digest(exe)
     let mut fd = daemon_connect(socket, digest, 1000)
     if fd < 0 && daemon_spawn_detached(exe, socket, daemon_default_idle_secs()) >= 0 {
@@ -813,6 +818,16 @@ pub fn driver_daemon_try_query_check(argv: DomainVec[String], compiler: String,
 // directory. The socket lifetime is the registration lifetime.
 fn kova_obs_directory(socket: String) -> String {
     return daemon_env_get("KOVA_OBS_RUNTIME_DIR") ?? { host_path_dirname(socket) }
+}
+
+// Set before the run worker snapshots its environment and before dev spawns
+// its child. An OBS-enabled listener binds in this directory using its own PID.
+fn kova_obs_prepare_registration(socket: String) {
+    if host_os() == "windows" || !kova_obs_local_path(socket) { return }
+    let dir = kova_obs_directory(socket)
+    if kova_obs_local_path(dir) && hps_create_directory(dir) {
+        let _published = daemon_env_write("KOVA_OBS_RUNTIME_DIR", Some(dir))
+    }
 }
 
 fn kova_obs_runtime_pid(name: String) -> i64 {
