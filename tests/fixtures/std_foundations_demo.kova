@@ -113,10 +113,50 @@ fn test_uuid() -> void {
     assert_eq(random_v4.version(), 4)
     assert_eq(random_v4.variant(), 2)
     let mut rng = Rng.seeded(7)
-    let _ = Uuid.v4_with_rng(rng)
+    let (first_rng_v4, next_rng) = Uuid.v4_with_rng(rng)
+    assert_eq(first_rng_v4.version(), 4)
+    assert_eq(first_rng_v4.variant(), 2)
+    let (second_rng_v4, _) = Uuid.v4_with_rng(next_rng)
+    assert_eq(second_rng_v4.version(), 4)
+    assert_eq(second_rng_v4.variant(), 2)
+    require("v4_with_rng advances state", !first_rng_v4.eq(second_rng_v4))
     let from_words = Uuid.v4_from_u64s(0xffffffffffffffff, 0)
     assert_eq(from_words.version(), 4)
     assert_eq(from_words.variant(), 2)
+
+    // Fixed input bytes and boundary checks for batched UUID v4 assembly.
+    let mut v4_pattern = Bytes.with_capacity(16)
+    defer v4_pattern.drop()
+    let mut v4_idx = 0
+    while v4_idx < 16 {
+        v4_pattern.push_byte(builtin.truncate[u8](v4_idx * 17)) catch {
+            assert_msg(false, "v4 pattern exceeded capacity")
+        }
+        v4_idx += 1
+    }
+    let v4_from_pattern = Uuid.v4_from_bytes(v4_pattern.as_slice()) catch { Uuid.nil() }
+    require("v4 fixed bytes layout", v4_from_pattern.to_string() == "00112233-4455-4677-8899-aabbccddeeff")
+    assert_eq(v4_from_pattern.version(), 4)
+    assert_eq(v4_from_pattern.variant(), 2)
+
+    let mut v4_zeros = Bytes.with_capacity(16)
+    defer v4_zeros.drop()
+    let mut v4_ones = Bytes.with_capacity(16)
+    defer v4_ones.drop()
+    let mut fill_idx = 0
+    while fill_idx < 16 {
+        v4_zeros.push_byte(0) catch { assert_msg(false, "v4 zeros exceeded capacity") }
+        v4_ones.push_byte(255) catch { assert_msg(false, "v4 ones exceeded capacity") }
+        fill_idx += 1
+    }
+    let v4_zero_uuid = Uuid.v4_from_bytes(v4_zeros.as_slice()) catch { Uuid.nil() }
+    require("v4 all-zero bytes", v4_zero_uuid.to_string() == "00000000-0000-4000-8000-000000000000")
+    assert_eq(v4_zero_uuid.version(), 4)
+    assert_eq(v4_zero_uuid.variant(), 2)
+    let v4_ff_uuid = Uuid.v4_from_bytes(v4_ones.as_slice()) catch { Uuid.nil() }
+    require("v4 all-0xff bytes", v4_ff_uuid.to_string() == "ffffffff-ffff-4fff-bfff-ffffffffffff")
+    assert_eq(v4_ff_uuid.version(), 4)
+    assert_eq(v4_ff_uuid.variant(), 2)
 
     let known = Uuid.v7_at(1469918176385, 0xabc, 0x123456789abcdef)
     require("v7 layout", known.to_string() == "01563df3-6481-7abc-8123-456789abcdef")
@@ -128,12 +168,82 @@ fn test_uuid() -> void {
         Some(_) => false,
         None => true,
     })
+
+    // Fixed input bytes and boundary checks for batched UUID v7 assembly.
+    let mut v7_pattern = Bytes.with_capacity(10)
+    defer v7_pattern.drop()
+    v7_pattern.push_byte(0xfa) catch { assert_msg(false, "v7 pattern exceeded capacity") }
+    v7_pattern.push_byte(0xbc) catch { assert_msg(false, "v7 pattern exceeded capacity") }
+    v7_pattern.push_byte(0xc1) catch { assert_msg(false, "v7 pattern exceeded capacity") }
+    v7_pattern.push_byte(0x23) catch { assert_msg(false, "v7 pattern exceeded capacity") }
+    v7_pattern.push_byte(0x45) catch { assert_msg(false, "v7 pattern exceeded capacity") }
+    v7_pattern.push_byte(0x67) catch { assert_msg(false, "v7 pattern exceeded capacity") }
+    v7_pattern.push_byte(0x89) catch { assert_msg(false, "v7 pattern exceeded capacity") }
+    v7_pattern.push_byte(0xab) catch { assert_msg(false, "v7 pattern exceeded capacity") }
+    v7_pattern.push_byte(0xcd) catch { assert_msg(false, "v7 pattern exceeded capacity") }
+    v7_pattern.push_byte(0xef) catch { assert_msg(false, "v7 pattern exceeded capacity") }
+    let v7_from_pattern = Uuid.v7_at_bytes(1469918176385, v7_pattern.as_slice()) catch { Uuid.nil() }
+    require("v7 fixed bytes layout", v7_from_pattern.eq(known))
+    assert_eq(v7_from_pattern.version(), 7)
+    assert_eq(v7_from_pattern.variant(), 2)
+    assert_eq(v7_from_pattern.timestamp_ms() ?? -1, 1469918176385)
+
+    let mut v7_zeros = Bytes.with_capacity(10)
+    defer v7_zeros.drop()
+    let mut v7_ones = Bytes.with_capacity(10)
+    defer v7_ones.drop()
+    let mut v7_fill = 0
+    while v7_fill < 10 {
+        v7_zeros.push_byte(0) catch { assert_msg(false, "v7 zeros exceeded capacity") }
+        v7_ones.push_byte(255) catch { assert_msg(false, "v7 ones exceeded capacity") }
+        v7_fill += 1
+    }
+    let v7_zero_uuid = Uuid.v7_at_bytes(0, v7_zeros.as_slice()) catch { Uuid.nil() }
+    require("v7 all-zero bytes", v7_zero_uuid.to_string() == "00000000-0000-7000-8000-000000000000")
+    assert_eq(v7_zero_uuid.version(), 7)
+    assert_eq(v7_zero_uuid.variant(), 2)
+    assert_eq(v7_zero_uuid.timestamp_ms() ?? -1, 0)
+    let v7_ff_uuid = Uuid.v7_at_bytes(281474976710655, v7_ones.as_slice()) catch { Uuid.nil() }
+    require("v7 all-0xff bytes", v7_ff_uuid.to_string() == "ffffffff-ffff-7fff-bfff-ffffffffffff")
+    assert_eq(v7_ff_uuid.version(), 7)
+    assert_eq(v7_ff_uuid.variant(), 2)
+    assert_eq(v7_ff_uuid.timestamp_ms() ?? -1, 281474976710655)
+
+    require("v4_from_bytes rejects wrong length", match Uuid.v4_from_bytes(v7_zeros.as_slice()) {
+        Err(UuidErr.InvalidLength) => true,
+        _ => false,
+    })
+    require("v7_at_bytes rejects wrong length", match Uuid.v7_at_bytes(1469918176385, v4_zeros.as_slice()) {
+        Err(UuidErr.InvalidLength) => true,
+        _ => false,
+    })
+
     let later = Uuid.v7_at(1469918176386, 0, 0)
     require("v7 ordering", known.cmp(later) == -1 && later.cmp(known) == 1)
     let generated_v7 = Uuid.v7() catch { Uuid.nil() }
     assert_eq(generated_v7.version(), 7)
     assert_eq(generated_v7.variant(), 2)
     require("generated v7 timestamp", (generated_v7.timestamp_ms() ?? 0) > 1600000000000)
+
+    // Repeated generation checks for v4 and v7 version, variant, and v7 timestamp consistency.
+    let mut round = 0
+    while round < 32 {
+        let next_v4 = Uuid.v4() catch { Uuid.nil() }
+        assert_eq(next_v4.version(), 4)
+        assert_eq(next_v4.variant(), 2)
+        require("repeated v4 non-v7 timestamp", match next_v4.timestamp_ms() {
+            Some(_) => false,
+            None => true,
+        })
+        let next_v7 = Uuid.v7() catch { Uuid.nil() }
+        assert_eq(next_v7.version(), 7)
+        assert_eq(next_v7.variant(), 2)
+        let next_ts = next_v7.timestamp_ms() ?? -1
+        require("repeated v7 timestamp valid", next_ts > 1600000000000)
+        let reparsed_v7 = Uuid.parse(next_v7.to_string()) catch { Uuid.nil() }
+        assert_eq(reparsed_v7.timestamp_ms() ?? -2, next_ts)
+        round += 1
+    }
 
     let canonical = known.to_string()
     let simple = known.to_simple()
