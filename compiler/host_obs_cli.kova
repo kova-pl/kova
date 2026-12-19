@@ -69,6 +69,7 @@ fn hoc_usage() {
     println("usage: kova obs <command> [--target <endpoint>] [--format text|agent|json] [--json]")
     println("  inspect <file.kobs> [--format text|json]")
     println("  decode <file.kobs> [--format text|jsonl]")
+    println("  decode and inspect accept --card=auto|incident|memory|diff|compile|ui [--format agent|json|text]")
     println("  verify <file.kobs> --symbols <file.kova_sym>")
     println("  Decode and file cards accept --symbols auto|off|file:<path> and repeatable --symbol-store <dir>")
     println("  incident [--capture <id>]")
@@ -391,7 +392,29 @@ fn kova_obs_window_us(ticks: u64, rate: u64) -> Result[u64,String] {
     return Ok(seconds*1000000 + remainder*1000000/rate)
 }
 
-fn kova_obs_file(o: KovaObsOptions, symbols: String, stores: []String) -> Result[i64, String] {
+fn kova_obs_auto_card(mut events: Vec[KovaObsRecord]) -> String {
+    let mut ui = false
+    let mut incident = false
+    let mut memory = false
+    let mut latency = false
+    for event in events.as_slice() {
+        let domain = kova_obs_event_domain(event.kind)
+        if domain == "compile" { return "compile" }
+        if domain == "ui" { ui = true }
+        if domain == "memory" { memory = true }
+        if event.kind == KOVA_OBS_LATENCY { latency = true }
+        if event.kind == 0x4001 || event.kind == 0x4002 || event.kind == 0x2005 ||
+            (event.kind >= 0x1003 && event.kind <= 0x1008) { incident = true }
+    }
+    if ui { return "ui" }
+    if incident { return "incident" }
+    if memory { return "memory" }
+    if latency { return "diff" }
+    return "incident"
+}
+
+fn kova_obs_file(options: KovaObsOptions, symbols: String, stores: []String) -> Result[i64, String] {
+    let mut o = options
     let path = str_slice(o.capture, 5, str_len(o.capture))
     let owner = hfc_read_bytes(hps_real(path),4194304) catch { return Err("cannot read local OBS capture") }
     defer owner.drop()
@@ -405,6 +428,7 @@ fn kova_obs_file(o: KovaObsOptions, symbols: String, stores: []String) -> Result
     let mut events = Vec[KovaObsRecord].new()
     defer events.drop()
     let h = kova_obs_decode(data,mut events)?
+    if o.command == "auto" { o.command = kova_obs_auto_card(mut events) }
     let source = kova_obs_lookup(h.identity,path,symbols,stores)?
     defer kova_obs_close_lookup(source)
     let mut slots = Vec[KovaObsRawEvent].new()
@@ -423,7 +447,10 @@ fn kova_obs_file(o: KovaObsOptions, symbols: String, stores: []String) -> Result
         end = event.ticks
         let kind = event.kind
         let task = builtin.to[u64](event.task_id)
-        if o.command == "memory" {
+        if o.command == "compile" || o.command == "ui" {
+            slots.push(KovaObsRawEvent { task_id: task, site_id: event.loc_id, kind: kind,
+                arg0: event.arg0, arg1: event.arg1, aux: event.flags })
+        } else if o.command == "memory" {
             if kind < 0x2001 || kind > 0x2006 { continue }
             // Manager payload is (arena << 32 | ledger, bytes). A trim
             // returns capacity to the pool, not to the operating system.
@@ -440,7 +467,11 @@ fn kova_obs_file(o: KovaObsOptions, symbols: String, stores: []String) -> Result
         } else if o.command == "diff" {
             if kind != KOVA_OBS_LATENCY { continue }
             if numeric <= 4294967295 && builtin.to[u64](event.loc_id) != numeric { continue }
-            if seen && site != event.loc_id { return Err("multiple operations, specify a numeric --operation site") }
+            if seen && site != event.loc_id {
+                if options.operation == "" { continue }
+                return Err("multiple operations, specify a numeric --operation site")
+            }
+            if !seen && o.operation == "" { o.operation = f"{event.loc_id}" }
             site = event.loc_id
             seen = true
             // POLL_END carries elapsed nanoseconds and a sequence number.
@@ -462,6 +493,20 @@ fn kova_obs_file(o: KovaObsOptions, symbols: String, stores: []String) -> Result
 
 fn kova_obs_print_card(o: KovaObsOptions, mut e: KovaObsEnvelope, build: String, source: KovaObsLookup,
     site: u32, slots: []KovaObsRawEvent) -> bool {
+    if o.command == "compile" || o.command == "ui" {
+        let out = if o.command == "compile" {
+            let mut card = kova_obs_aggregate_slots_compile(e,slots)
+            card.envelope.enrichment = kova_obs_enrichment(source,card.site)
+            kova_obs_render_compile(card,o.format,o.tokens)
+        } else {
+            let mut card = kova_obs_aggregate_slots_ui(e,slots)
+            card.envelope.enrichment = kova_obs_enrichment(source,card.site)
+            kova_obs_render_ui(card,o.format,o.tokens)
+        }
+        if out == "" { return false }
+        println(out)
+        return true
+    }
     if o.command == "incident" {
         let mut card = kova_obs_aggregate_slots_incident(e,slots)
         card.repro.build = build
@@ -539,10 +584,12 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
         }
         if arg == "--help" { hoc_usage(); return Ok(0) }
         let equals = hoc_split(arg, 61); let key = if equals < 0 { arg } else { str_slice(arg, 0, equals) }
-        let symbol_option = (command == "decode" || command == "verify" || card) && key == "--symbols"
-        let store_option = (command == "decode" || card) && key == "--symbol-store"
-        if offline && !symbol_option && !store_option && key != "--format" { return Err("invalid offline observability option " + key) }
-        let specific = symbol_option || store_option || (card && key == "--capture") || (command == "diff" && key == "--operation") || (command == "memory" && key == "--arena")
+        let file_card = command == "decode" || command == "inspect"
+        let card_option = file_card && key == "--card"
+        let symbol_option = (offline || card) && key == "--symbols"
+        let store_option = (file_card || card) && key == "--symbol-store"
+        if offline && !card_option && !symbol_option && !store_option && key != "--format" { return Err("invalid offline observability option " + key) }
+        let specific = card_option || symbol_option || store_option || (card && key == "--capture") || (command == "diff" && key == "--operation") || (command == "memory" && key == "--arena")
         if !specific && key != "--format" && key != "--target" && key != "--token" && key != "--build-id" && key != "--audit" && key != "--lease" && key != "--max-tokens" && key != "--entity" && key != "--request-tag" && key != "--plan" && key != "--ttl" && key != "--idempotency-key" && key != "--cert" && key != "--key" && key != "--ca" && key != "--cursor" { return Err("invalid observability option " + key) }
         for prior in keys { if prior == key { return Err("duplicate " + key) } }
         let value = if equals >= 0 { str_slice(arg, equals + 1, str_len(arg)) } else {
@@ -569,6 +616,17 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     let format = get("--format", "text")
     if offline {
         if recording == "" { return Err("expected a .kobs recording") }
+        let selected = get("--card", "")
+        if selected != "" {
+            if selected != "auto" && selected != "incident" && selected != "memory" && selected != "diff" &&
+                selected != "compile" && selected != "ui" { return Err("invalid --card") }
+            if format != "agent" && format != "json" && format != "text" { return Err("expected --format agent|json|text") }
+            let options = KovaObsOptions { command: selected, format: format, tokens: 0,
+                capture: "file:" + recording, operation: "", arena: 0 }
+            let status = kova_obs_file(options,symbols,stores.as_slice())?
+            return Ok(status)
+        }
+        if command == "inspect" && (stores.len() > 0 || get("--symbols","") != "") { return Err("inspect symbols require --card") }
         if command == "decode" {
             if format != "text" && format != "jsonl" { return Err("expected --format text|jsonl") }
         } else if format != "text" && format != "json" { return Err("expected --format text|json") }
