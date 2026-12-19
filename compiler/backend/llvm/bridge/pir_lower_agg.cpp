@@ -1430,13 +1430,25 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         if (!eval_val(fctx, targs[1].payload, count, err)) return false;
         uint64_t width = std::max<uint64_t>(1u, el.size);
         auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
-        if (!count.v->getType()->isIntegerTy()) {
+        if (!count.v || !count.v->getType()->isIntegerTy()) {
             err = "cbpir: TYPED_ALLOC requires an integer count";
             return false;
         }
-        auto* n = builder_.CreateSExtOrTrunc(count.v, i64_ty);
-        emit_trap_if(fctx, builder_.CreateICmpUGT(n, llvm::ConstantInt::get(i64_ty, INT64_MAX / width)),
-                     2, "typed allocation size out of range");
+        const unsigned count_bits = count.v->getType()->getIntegerBitWidth();
+        const unsigned cmp_bits = std::max<unsigned>(64u, count_bits);
+        llvm::Type* cmp_ty = llvm::Type::getIntNTy(ctx_, cmp_bits);
+        const bool is_unsigned = types_.is_unsigned(count.type_id);
+        llvm::Value* count_cmp = extend_index_to_width(builder_, count.v, is_unsigned, cmp_ty);
+        const uint64_t max_count = static_cast<uint64_t>(INT64_MAX) / width;
+        llvm::Value* max_count_val = llvm::ConstantInt::get(
+            ctx_, llvm::APInt(cmp_bits, max_count, false));
+        llvm::Value* out_of_range = builder_.CreateICmpUGT(count_cmp, max_count_val);
+        if (!is_unsigned) {
+            llvm::Value* is_neg = builder_.CreateICmpSLT(count_cmp, llvm::ConstantInt::get(cmp_ty, 0));
+            out_of_range = builder_.CreateOr(is_neg, out_of_range);
+        }
+        emit_trap_if(fctx, out_of_range, 2, "typed allocation size out of range");
+        llvm::Value* n = (cmp_bits > 64u) ? builder_.CreateTrunc(count_cmp, i64_ty) : count_cmp;
         auto* size = builder_.CreateMul(n, llvm::ConstantInt::get(i64_ty, width), "", true, true);
         llvm::Value* ptr = nullptr;
         if (!emit_arena_alloc(fctx, llvm::ConstantPointerNull::get(types_.ptr_type()), size, el.align, ptr)) {
