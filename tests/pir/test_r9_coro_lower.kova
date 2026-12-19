@@ -1,0 +1,606 @@
+//! Regression & complexity tests for PR-09 (R9-10a, R9-10b, R9-10d, R9-10e):
+//! - R9-10a: Nullable `Option[&T]` and `Option[dyn Trait]` return semantics in `emit_complete_and_return`
+//!   (plus tagged `Option[i64]` / `Result[i64, i64]` and `errdefer` behavior), verified through real LLVM lowering.
+//! - R9-10b: Range `for` loop with a suspending end expression spills `start_v` into `idx_f` before
+//!   evaluating `end_v` (single evaluation, original order, valid SSA dominance verified by LLVM).
+//! - R9-10d: Session-scoped closure ABI fact hoisting (single pool scan instead of per-INVOKE full scans,
+//!   preserving default no-closure behavior and strict cross-module isolation).
+//! - R9-10e: Linear `O(B + I)` `RawPodBuilder.finalize` preserving `emit_expr` separation, original
+//!   instruction IDs, entry block, relative order, and deterministic repeatability.
+
+package pir_r9_coro_lower_tests
+
+import stage1.llvm_ir_lower.{LilLowerOptions, LilTarget, lil_lower_pir_blob_to_ll}
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FN_HAS_DEFER, CBPIR_FN_MAY_SUSPEND,
+    CBPIR_FN_SL_ENTRY, CBPIR_IF_AUX_A, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
+    CBPIR_OP_ADD, CBPIR_OP_CALL, CBPIR_OP_CLOSURE, CBPIR_OP_CONST, CBPIR_OP_DEFER,
+    CBPIR_OP_EQ, CBPIR_OP_EXTRACT, CBPIR_OP_FOR, CBPIR_OP_INVOKE, CBPIR_OP_LET,
+    CBPIR_OP_NOP, CBPIR_OP_RETURN, CBPIR_OP_STORE, CBPIR_OP_SUSPEND_YIELD,
+    CBPIR_OP_UPDATE, CBPIR_OP_VAR,
+    CBPIR_TY_BOOL, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_I64, CBPIR_TY_OPT,
+    CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_VOID,
+    CBPIR_UPD_ADD, CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST,
+    CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE,
+    CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool,
+    CbpirPod, CbpirType, cbpir_read_block, cbpir_read_extra_u32, cbpir_read_func,
+    cbpir_read_inst, cbpir_read_pod, cbpir_read_section_dir, cbpir_read_sym_str,
+}
+import stage1.pir.cbpir_verify.{cbpir_verify}
+import stage1.pir.pir_coro_frame.{RawPodBuilder, cf_i64, cf_u32}
+import stage1.pir.pir_coro_split.{pir_coro_split_blob, pir_coro_split_pool_with_abi_facts}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.target_abi.{lil_c_native_data_layout}
+import std.text.{contains}
+
+fn prim_ty(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    }
+}
+
+fn unary_ty(kind: u8, inner: u32) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: inner, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    }
+}
+
+fn binary_ty(kind: u8, first: u32, second: u32) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: first, second: second, extra_start: 0, extra_len: 0,
+    }
+}
+
+fn find_fn_by_name(blob: DomainBytes, want: String) -> i64 {
+    let fdir = cbpir_read_section_dir(blob, 6) catch { return -1 }
+    let n = builtin.bitcast[i64](fdir.count)
+    for i in 0..n {
+        let fd = cbpir_read_func(blob, cf_u32(i)) catch { continue }
+        let nm = cbpir_read_sym_str(blob, fd.name_sym) catch { "" }
+        if nm == want { return i }
+    }
+    return -1
+}
+
+fn verify_with_llvm(blob: DomainBytes) -> Result[String, String] {
+    let triple = "x86_64-unknown-linux-gnu"
+    let opts = LilLowerOptions {
+        target: LilTarget { kind: 1, triple: triple, data_layout: lil_c_native_data_layout(triple) },
+        entry: false, line_tables: false, optimized: false, split_dwarf_name: "",
+    }
+    let lowered = lil_lower_pir_blob_to_ll(blob, opts)
+    if lowered.diagnostic != "" {
+        return Err("llvm verification failed: " + lowered.diagnostic)
+    }
+    return Ok(lowered.ll)
+}
+
+fn build_ret_errdefer_coro_blob(fn_name: String, ret_kind: i64) -> Result[DomainBytes, String] {
+    // ret_kind: 0 => Option[&i64], 1 => Option[dyn Work], 2 => Option[i64], 3 => Result[i64, i64]
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
+    let t_ref_i64 = pool.intern_type("&i64", unary_ty(CBPIR_TY_REF, t_i64))?
+    let t_dyn = pool.intern_type("dyn.Work", prim_ty(CBPIR_TY_DYN))?
+
+    let t_ret = if ret_kind == 0 {
+        pool.intern_type("Option[&i64]", unary_ty(CBPIR_TY_OPT, t_ref_i64))?
+    } else if ret_kind == 1 {
+        pool.intern_type("Option[dyn.Work]", unary_ty(CBPIR_TY_OPT, t_dyn))?
+    } else if ret_kind == 2 {
+        pool.intern_type("Option[i64]", unary_ty(CBPIR_TY_OPT, t_i64))?
+    } else {
+        pool.intern_type("Result[i64,i64]", binary_ty(CBPIR_TY_RES, t_i64, t_i64))?
+    }
+
+    let s_fn = pool.intern_sym(fn_name)?
+    let s_val = pool.intern_sym("val")?
+    let s_err_cnt = pool.intern_sym("err_cnt")?
+
+    let pstart = cf_u32(pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_val, type_id: t_ret, align: 8, flags: 0 })
+
+    let c0 = pool.intern_const_scalar(0, CBPIR_CONST_INT, t_i64)?
+    let c1 = pool.intern_const_scalar(1, CBPIR_CONST_INT, t_i64)?
+
+    // Body:
+    //   let mut err_cnt: i64 = 0
+    //   errdefer { err_cnt += 1 }
+    //   suspend_yield()
+    //   return val
+    let upd_es = pool.push_extra(CBPIR_XTAG_SYM)?; let _ = pool.push_extra(s_err_cnt)?
+    let _ = pool.push_extra(CBPIR_XTAG_VALUE)?; let _ = pool.push_extra(5)?
+
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 0, type_id: t_i64, op0: c0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_LET, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: s_err_cnt, op1: 0, op2: t_i64, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_DEFER, flags: CBPIR_IF_AUX_A, result_id: CBPIR_NONE, type_id: t_void, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_YIELD, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 4, type_id: t_ret, op0: s_val, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 5, type_id: t_i64, op0: c1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_UPDATE, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: upd_es, op1: 4, op2: CBPIR_UPD_ADD, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 4, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+
+    let b0_es = pool.push_extra(1)?; let _ = pool.push_extra(2)?; let _ = pool.push_extra(3)?; let _ = pool.push_extra(7)?
+    let b1_es = pool.push_extra(6)?
+    pool.blocks.push(CbpirBlock { insts_start: b0_es, insts_len: 4, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.blocks.push(CbpirBlock { insts_start: b1_es, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_ret,
+        params_start: pstart, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_MAY_SUSPEND | CBPIR_FN_HAS_DEFER, pod_index: 0, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 2, insts_start: 0, insts_len: 8,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+
+    return pool.serialize(CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_NONE, false)
+}
+
+@test("R9-10a: emit_complete_and_return preserves nullable Option[&T] / Option[dyn] and tagged Option/Result under LLVM verify")
+fn test_r9_10a_nullable_and_tagged_option_returns() -> Result[void, String] {
+    // 1. Option[&i64]: must compare pointer == null directly (no EXTRACT field 0 bool) and pass LLVM verify.
+    let raw_ref = build_ret_errdefer_coro_blob("ret_opt_ref", 0)?
+    defer raw_ref.drop()
+    let split_ref = pir_coro_split_blob(raw_ref)?
+    defer split_ref.drop()
+    let rep_ref = cbpir_verify(split_ref)?
+    rep_ref.destroy()
+
+    let f_ref_res = find_fn_by_name(split_ref, "ret_opt_ref$sl_resume")
+    assert_msg(f_ref_res >= 0, "ret_opt_ref$sl_resume must exist")
+    let ref_fd = cbpir_read_func(split_ref, cf_u32(f_ref_res))?
+    let ref_pod = cbpir_read_pod(split_ref, ref_fd.pod_index)?
+    let mut ref_saw_extract = false
+    let mut ref_saw_eq = false
+    for ii in 0..cf_i64(ref_pod.insts_len) {
+        let ins = cbpir_read_inst(split_ref, ref_pod.insts_start + cf_u32(ii))?
+        if ins.opcode == CBPIR_OP_EXTRACT { ref_saw_extract = true }
+        if ins.opcode == CBPIR_OP_EQ { ref_saw_eq = true }
+    }
+    assert_msg(!ref_saw_extract, "Option[&i64] return must NOT extract struct tag field")
+    assert_msg(ref_saw_eq, "Option[&i64] return must emit null-pointer equality check for errdefer")
+    let ll_ref = verify_with_llvm(split_ref)?
+    assert_msg(contains(ll_ref, "icmp eq ptr"), "LLVM IR for Option[&i64] return must contain null ptr comparison")
+
+    // 2. Option[dyn Work]: must extract vtable ptr (field 1) and compare == null, passing LLVM verify.
+    let raw_dyn = build_ret_errdefer_coro_blob("ret_opt_dyn", 1)?
+    defer raw_dyn.drop()
+    let split_dyn = pir_coro_split_blob(raw_dyn)?
+    defer split_dyn.drop()
+    let rep_dyn = cbpir_verify(split_dyn)?
+    rep_dyn.destroy()
+
+    let f_dyn_res = find_fn_by_name(split_dyn, "ret_opt_dyn$sl_resume")
+    assert_msg(f_dyn_res >= 0, "ret_opt_dyn$sl_resume must exist")
+    let dyn_fd = cbpir_read_func(split_dyn, cf_u32(f_dyn_res))?
+    let dyn_pod = cbpir_read_pod(split_dyn, dyn_fd.pod_index)?
+    let mut dyn_saw_extract_vtable = false
+    let mut dyn_saw_extract_tag0 = false
+    let mut dyn_saw_eq = false
+    for ii in 0..cf_i64(dyn_pod.insts_len) {
+        let ins = cbpir_read_inst(split_dyn, dyn_pod.insts_start + cf_u32(ii))?
+        if ins.opcode == CBPIR_OP_EXTRACT && ins.op1 == 1 { dyn_saw_extract_vtable = true }
+        if ins.opcode == CBPIR_OP_EXTRACT && ins.op1 == 0 { dyn_saw_extract_tag0 = true }
+        if ins.opcode == CBPIR_OP_EQ { dyn_saw_eq = true }
+    }
+    assert_msg(dyn_saw_extract_vtable, "Option[dyn] return must extract vtable pointer (field 1)")
+    assert_msg(!dyn_saw_extract_tag0, "Option[dyn] return must NOT extract tag field 0")
+    assert_msg(dyn_saw_eq, "Option[dyn] return must emit null vtable pointer equality check for errdefer")
+    let ll_dyn = verify_with_llvm(split_dyn)?
+    assert_msg(contains(ll_dyn, "extractvalue") && contains(ll_dyn, "icmp eq ptr"),
+        "LLVM IR for Option[dyn] return must extract vtable ptr and compare against null")
+
+    // 3. Tagged Option[i64] and Result[i64, i64]: must keep tag field 0 extraction and pass LLVM verify.
+    let raw_opt = build_ret_errdefer_coro_blob("ret_opt_i64", 2)?
+    defer raw_opt.drop()
+    let split_opt = pir_coro_split_blob(raw_opt)?
+    defer split_opt.drop()
+    let rep_opt = cbpir_verify(split_opt)?
+    rep_opt.destroy()
+    let f_opt_res = find_fn_by_name(split_opt, "ret_opt_i64$sl_resume")
+    let opt_fd = cbpir_read_func(split_opt, cf_u32(f_opt_res))?
+    let opt_pod = cbpir_read_pod(split_opt, opt_fd.pod_index)?
+    let mut opt_saw_tag0 = false
+    for ii in 0..cf_i64(opt_pod.insts_len) {
+        let ins = cbpir_read_inst(split_opt, opt_pod.insts_start + cf_u32(ii))?
+        if ins.opcode == CBPIR_OP_EXTRACT && ins.op1 == 0 { opt_saw_tag0 = true }
+    }
+    assert_msg(opt_saw_tag0, "tagged Option[i64] must keep tag field 0 extraction")
+    let _ll_opt = verify_with_llvm(split_opt)?
+
+    let raw_res = build_ret_errdefer_coro_blob("ret_res_i64", 3)?
+    defer raw_res.drop()
+    let split_res = pir_coro_split_blob(raw_res)?
+    defer split_res.drop()
+    let rep_res = cbpir_verify(split_res)?
+    rep_res.destroy()
+    let f_res_res = find_fn_by_name(split_res, "ret_res_i64$sl_resume")
+    let res_fd = cbpir_read_func(split_res, cf_u32(f_res_res))?
+    let res_pod = cbpir_read_pod(split_res, res_fd.pod_index)?
+    let mut res_saw_tag0 = false
+    for ii in 0..cf_i64(res_pod.insts_len) {
+        let ins = cbpir_read_inst(split_res, res_pod.insts_start + cf_u32(ii))?
+        if ins.opcode == CBPIR_OP_EXTRACT && ins.op1 == 0 { res_saw_tag0 = true }
+    }
+    assert_msg(res_saw_tag0, "Result[i64, i64] must keep tag field 0 extraction")
+    let _ll_res = verify_with_llvm(split_res)?
+    return Ok(void)
+}
+
+@test("R9-10b: range loop with suspending end spills start bound before suspend and passes LLVM dominance verify")
+fn test_r9_10b_for_range_suspending_end_spills_start() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
+    let t_bool = pool.intern_type("bool", prim_ty(CBPIR_TY_BOOL))?
+
+    let s_start = pool.intern_sym("start_once")?
+    let s_end = pool.intern_sym("end_suspend")?
+    let s_driver = pool.intern_sym("range_suspend_end")?
+    let s_acc = pool.intern_sym("acc")?
+    let s_i = pool.intern_sym("i")?
+
+    let c0 = pool.intern_const_scalar(0, CBPIR_CONST_INT, t_i64)?
+    let c2 = pool.intern_const_scalar(2, CBPIR_CONST_INT, t_i64)?
+    let c5 = pool.intern_const_scalar(5, CBPIR_CONST_INT, t_i64)?
+    let c_inc = pool.intern_const_scalar(0, CBPIR_CONST_INT, t_bool)?
+
+    // Fn 0: start_once() -> i64 { return 2 } (sync)
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 0, type_id: t_i64, op0: c2, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let p0_b0 = pool.push_extra(1)?
+    pool.blocks.push(CbpirBlock { insts_start: p0_b0, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+
+    // Fn 1: end_suspend() -> i64 { suspend_yield(); return 5 } (may_suspend)
+    let p1_is = cf_u32(pool.insts.len())
+    let p1_bs = cf_u32(pool.blocks.len())
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_YIELD, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 1, type_id: t_i64, op0: c5, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let p1_b0 = pool.push_extra(0)?; let _ = pool.push_extra(2)?
+    pool.blocks.push(CbpirBlock { insts_start: p1_b0, insts_len: 2, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+
+    // Fn 2: range_suspend_end() -> i64 {
+    //   let mut acc: i64 = 0
+    //   for i in start_once()..end_suspend() { acc += i }
+    //   return acc
+    // }
+    let p2_is = cf_u32(pool.insts.len())
+    let p2_bs = cf_u32(pool.blocks.len())
+    let for_es = pool.push_extra(CBPIR_XTAG_VALUE)?; let _ = pool.push_extra(2)?
+    let _ = pool.push_extra(CBPIR_XTAG_VALUE)?; let _ = pool.push_extra(3)?
+    let _ = pool.push_extra(CBPIR_XTAG_CONST)?; let _ = pool.push_extra(c_inc)?
+    let _ = pool.push_extra(CBPIR_XTAG_BINDING)?; let _ = pool.push_extra(s_i)?; let _ = pool.push_extra(t_i64)?
+    let _ = pool.push_extra(CBPIR_XTAG_BLOCK)?; let _ = pool.push_extra(1)?
+
+    let upd_es = pool.push_extra(CBPIR_XTAG_SYM)?; let _ = pool.push_extra(s_acc)?
+    let _ = pool.push_extra(CBPIR_XTAG_VALUE)?; let _ = pool.push_extra(7)?
+
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 0, type_id: t_i64, op0: c0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_LET, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: s_acc, op1: 0, op2: t_i64, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CALL, flags: 0, result_id: 2, type_id: t_i64, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CALL, flags: 0, result_id: 3, type_id: t_i64, op0: 0, op1: 0, op2: 1, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_FOR, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: for_es, op1: 11, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 5, type_id: t_i64, op0: s_acc, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 5, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 7, type_id: t_i64, op0: s_i, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_UPDATE, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: upd_es, op1: 4, op2: CBPIR_UPD_ADD, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+
+    let p2_b0 = pool.push_extra(1)?; let _ = pool.push_extra(4)?; let _ = pool.push_extra(6)?
+    let p2_b1 = pool.push_extra(8)?
+    pool.blocks.push(CbpirBlock { insts_start: p2_b0, insts_len: 3, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.blocks.push(CbpirBlock { insts_start: p2_b1, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_start, link_sym: s_start, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_end, link_sym: s_end, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_MAY_SUSPEND, pod_index: 1, effect_mask: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_driver, link_sym: s_driver, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_MAY_SUSPEND, pod_index: 2, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 2,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 1, blocks_start: p1_bs, blocks_len: 1, insts_start: p1_is, insts_len: 3,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 2, blocks_start: p2_bs, blocks_len: 2, insts_start: p2_is, insts_len: 9,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+
+    let pre = pool.serialize(CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_NONE, false)?
+    defer pre.drop()
+    let split = pir_coro_split_blob(pre)?
+    defer split.drop()
+    let rep = cbpir_verify(split)?
+    rep.destroy()
+
+    let f_start = find_fn_by_name(split, "start_once")
+    let f_end_init = find_fn_by_name(split, "end_suspend$sl_init")
+    let f_drv_res = find_fn_by_name(split, "range_suspend_end$sl_resume")
+    assert_msg(f_start >= 0 && f_end_init >= 0 && f_drv_res >= 0, "lowered functions must exist")
+
+    // Verify start_once is called exactly once and its result is stored to frame BEFORE end_suspend$sl_init.
+    let drv_fd = cbpir_read_func(split, cf_u32(f_drv_res))?
+    let drv_pod = cbpir_read_pod(split, drv_fd.pod_index)?
+    let mut start_calls: i64 = 0
+    let mut start_call_blk: i64 = -1
+    let mut start_res_id: u32 = CBPIR_NONE
+    let mut start_store_blk: i64 = -1
+    let mut end_init_blk: i64 = -1
+    for bi in 0..cf_i64(drv_pod.blocks_len) {
+        let blk = cbpir_read_block(split, drv_pod.blocks_start + cf_u32(bi))?
+        for ii in 0..cf_i64(blk.insts_len) {
+            let local_id = cbpir_read_extra_u32(split, blk.insts_start + cf_u32(ii))?
+            let ins = cbpir_read_inst(split, drv_pod.insts_start + local_id)?
+            if ins.opcode == CBPIR_OP_CALL && cf_i64(ins.op2) == f_start {
+                start_calls += 1
+                start_call_blk = bi
+                start_res_id = ins.result_id
+            } else if ins.opcode == CBPIR_OP_STORE && start_res_id != CBPIR_NONE && ins.op1 == start_res_id {
+                start_store_blk = bi
+            } else if ins.opcode == CBPIR_OP_CALL && cf_i64(ins.op2) == f_end_init {
+                end_init_blk = bi
+            }
+        }
+    }
+    assert_eq(start_calls, 1)
+    assert_msg(start_call_blk >= 0 && start_store_blk == start_call_blk,
+        "start_v must be spilled into idx_f in the same block before end_v suspends")
+    assert_msg(end_init_blk == start_call_blk, "end_suspend$sl_init must be launched after start_v is spilled")
+
+    // Real LLVM verification confirms no non-dominating cross-suspend SSA use exists!
+    let _ll = verify_with_llvm(split)?
+    return Ok(void)
+}
+
+fn build_closure_abi_pool(mode: i64, invoke_count: i64, pad_nops: i64) -> Result[(CbpirInternPool, i64), String] {
+    // mode: 0 => sync closure present (uses_suspend_closure_abi == false)
+    //       1 => suspend SL_ENTRY closure present (uses_suspend_closure_abi == true)
+    //       2 => no closures at all (default uses_suspend_closure_abi == true)
+    let pool = CbpirInternPool.create()?
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
+    let t_clos = pool.intern_type("clos.i64", prim_ty(CBPIR_TY_CLOSURE))?
+
+    let s_target = pool.intern_sym("clos_target")?
+    let s_main = pool.intern_sym("invoke_many")?
+    let s_cb = pool.intern_sym("cb")?
+    let s_x = pool.intern_sym("x")?
+
+    let c0 = pool.intern_const_scalar(0, CBPIR_CONST_INT, t_i64)?
+    let p_main = cf_u32(pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_cb, type_id: t_clos, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_x, type_id: t_i64, align: 8, flags: 0 })
+
+    // Fn 0: closure target (sync or SL_ENTRY)
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 0, type_id: t_i64, op0: c0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let f0_b0 = pool.push_extra(1)?
+    pool.blocks.push(CbpirBlock { insts_start: f0_b0, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+
+    // Fn 1: invoke_many(cb, x) with pad_nops + invoke_count non-sync INVOKEs
+    let f1_is = cf_u32(pool.insts.len())
+    let f1_bs = cf_u32(pool.blocks.len())
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_clos, op0: s_cb, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 1, type_id: t_i64, op0: s_x, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let mut next_id: u32 = 2
+    let mut b1_list_len: u32 = 0
+
+    for _ in 0..pad_nops {
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_NOP, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        next_id += 1
+    }
+    if mode == 0 || mode == 1 {
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_CLOSURE, flags: 0, result_id: next_id, type_id: t_clos, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        next_id += 1
+    }
+    let inv_arg_es = pool.push_extra(1)?
+    let b1_list_start: u32 = cf_u32(pool.extra_u32.len())
+    for _ in 0..invoke_count {
+        let iid = next_id
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_INVOKE, flags: 0, result_id: iid, type_id: t_i64, op0: inv_arg_es, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        let _ = pool.push_extra(iid)?
+        b1_list_len += 1
+        next_id += 1
+    }
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_YIELD, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let _ = pool.push_extra(next_id)?
+    b1_list_len += 1
+    next_id += 1
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let _ = pool.push_extra(next_id)?
+    b1_list_len += 1
+    next_id += 1
+
+    pool.blocks.push(CbpirBlock { insts_start: b1_list_start, insts_len: b1_list_len, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+
+    let target_flags = if mode == 1 { CBPIR_FN_SL_ENTRY } else { 0 }
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_target, link_sym: s_target, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: target_flags, pod_index: 0, effect_mask: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_main, link_sym: s_main, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: p_main, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_MAY_SUSPEND, pod_index: 1, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 2,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 1, blocks_start: f1_bs, blocks_len: 1, insts_start: f1_is, insts_len: next_id,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    let orig_insts = pool.insts.len()
+    return Ok((pool, orig_insts))
+}
+
+@test("R9-10d: closure ABI detection scans pool once per split session and isolates distinct modules")
+fn test_r9_10d_closure_abi_session_hoisting() -> Result[void, String] {
+    // Module A: sync closure + 32 non-sync INVOKEs + 400 padding insts.
+    // Without hoisting, suspend propagation + frame plan + resume lowering would scan ~3 * 32 * 436 > 40,000 insts.
+    let ma = build_closure_abi_pool(0, 32, 400)?
+    let pool_a = ma.0; let orig_a = ma.1
+    defer pool_a.destroy()
+    let res_a = pir_coro_split_pool_with_abi_facts(pool_a, CBPIR_MOD_HAS_CORO)?
+    let facts_a = res_a.1
+    assert_msg(!facts_a.uses_suspend_closure_abi, "sync closure module must detect uses_suspend_closure_abi == false")
+    assert_eq(facts_a.closure_abi_scans, 1)
+    assert_msg(facts_a.closure_abi_insts_scanned <= orig_a,
+        "session must perform at most one full pool scan across all INVOKEs")
+
+    // Module B: suspend SL_ENTRY closure (must NOT reuse Module A's false fact).
+    let mb = build_closure_abi_pool(1, 8, 128)?
+    let pool_b = mb.0; let orig_b = mb.1
+    defer pool_b.destroy()
+    let res_b = pir_coro_split_pool_with_abi_facts(pool_b, CBPIR_MOD_HAS_CORO)?
+    let facts_b = res_b.1
+    assert_msg(facts_b.uses_suspend_closure_abi, "SL_ENTRY closure module must detect uses_suspend_closure_abi == true")
+    assert_eq(facts_b.closure_abi_scans, 1)
+    assert_msg(facts_b.closure_abi_insts_scanned <= orig_b, "single scan bound for suspend closure module")
+
+    // Module C: no closures at all (must preserve default true semantics).
+    let mc = build_closure_abi_pool(2, 4, 64)?
+    let pool_c = mc.0; let orig_c = mc.1
+    defer pool_c.destroy()
+    let res_c = pir_coro_split_pool_with_abi_facts(pool_c, CBPIR_MOD_HAS_CORO)?
+    let facts_c = res_c.1
+    assert_msg(facts_c.uses_suspend_closure_abi, "no-closure module must preserve default suspend closure ABI == true")
+    assert_eq(facts_c.closure_abi_scans, 1)
+    assert_eq(facts_c.closure_abi_insts_scanned, orig_c)
+    return Ok(void)
+}
+
+fn run_finalize_scale(num_blocks: i64, insts_per_block: i64) -> Result[(i64, DomainBytes), String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
+    let s_fn = pool.intern_sym("multi_blk_fn")?
+    let c1 = pool.intern_const_scalar(1, CBPIR_CONST_INT, t_i64)?
+
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_void,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: CBPIR_NONE, effect_mask: 0,
+    })
+
+    let mut b = RawPodBuilder.create()
+    defer b.destroy()
+    for _ in 1..num_blocks {
+        let _ = b.new_block()
+    }
+    // Emit interleaved instructions across blocks plus unattached `emit_expr` values.
+    let mut expr_ids_count: i64 = 0
+    for step in 0..insts_per_block {
+        for bi in 0..num_blocks {
+            b.set_block(cf_u32(bi))
+            if step == 0 {
+                let _expr = b.emit_expr(CBPIR_OP_CONST, 0, t_i64, c1, 0, 0)
+                expr_ids_count += 1
+            }
+            let _attached = b.emit(CBPIR_OP_ADD, 0, t_i64, cf_u32(step), cf_u32(bi), 0)
+        }
+    }
+
+    let fin = b.finalize_with_ops(pool, 0, CBPIR_NONE)?
+    let pod_idx = fin.0
+    let ops = fin.1
+    let pod = pool.pods.index_get(cf_i64(pod_idx))
+    assert_eq(cf_i64(pod.blocks_len), num_blocks)
+    assert_eq(cf_i64(pod.entry_block), 0)
+    assert_eq(cf_i64(pod.insts_len), num_blocks * insts_per_block + expr_ids_count)
+
+    // Verify entry block flag, exact attached count (excluding emit_expr), and preserved relative order!
+    for bi in 0..num_blocks {
+        let blk = pool.blocks.index_get(cf_i64(pod.blocks_start) + bi)
+        if bi == 0 {
+            assert_msg((blk.flags & CBPIR_BLKF_ENTRY) != 0, "block 0 must carry CBPIR_BLKF_ENTRY")
+        } else {
+            assert_eq(blk.flags, 0)
+        }
+        assert_eq(cf_i64(blk.insts_len), insts_per_block)
+        for step in 0..insts_per_block {
+            let lid = pool.extra_u32.index_get(cf_i64(blk.insts_start) + step)
+            let ins = pool.insts.index_get(cf_i64(pod.insts_start) + cf_i64(lid))
+            assert_eq(ins.opcode, CBPIR_OP_ADD)
+            assert_eq(cf_i64(ins.op0), step)
+            assert_eq(cf_i64(ins.op1), bi)
+            assert_eq(ins.result_id, lid)
+        }
+    }
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    return Ok((ops, blob))
+}
+
+@test("R9-10e: RawPodBuilder.finalize is O(B+I) and deterministic across repeated runs")
+fn test_r9_10e_finalize_linear_complexity_and_stability() -> Result[void, String] {
+    // Scale 1: B = 64, I = 512 (B * I = 32,768)
+    let r1 = run_finalize_scale(64, 8)?
+    let ops_small = r1.0; let blob_small_1 = r1.1
+    defer blob_small_1.drop()
+    assert_msg(ops_small <= 8 * (64 + 512), "small finalize ops must stay linear O(B+I)")
+
+    // Scale 2: B = 256, I = 2048 (4x B and 4x I; quadratic B * I = 524,288 would be 16x!)
+    let r2 = run_finalize_scale(256, 8)?
+    let ops_large = r2.0; let blob_large = r2.1
+    defer blob_large.drop()
+    assert_msg(ops_large <= 8 * (256 + 2048), "large finalize ops must stay linear O(B+I)")
+    assert_msg(ops_large < ops_small * 5, "4x scale in B and I must grow ~4x (linear), not ~16x (quadratic)")
+
+    // Determinism check: repeating the exact same build must produce identical bytes (blocks & insts).
+    let r1_repeat = run_finalize_scale(64, 8)?
+    let ops_repeat = r1_repeat.0; let blob_small_2 = r1_repeat.1
+    defer blob_small_2.drop()
+    assert_eq(ops_repeat, ops_small)
+    assert_eq(blob_small_2.len(), blob_small_1.len())
+    for i in 0..blob_small_1.len() {
+        assert_eq(blob_small_2.at(i) ?? 0, blob_small_1.at(i) ?? 0)
+    }
+
+    // Repeated pir_coro_split_blob on identical input must also be byte-for-byte deterministic.
+    let raw = build_ret_errdefer_coro_blob("det_coro", 0)?
+    defer raw.drop()
+    let split1 = pir_coro_split_blob(raw)?
+    defer split1.drop()
+    let split2 = pir_coro_split_blob(raw)?
+    defer split2.drop()
+    assert_eq(split2.len(), split1.len())
+    for i in 0..split1.len() {
+        assert_eq(split2.at(i) ?? 0, split1.at(i) ?? 0)
+    }
+    return Ok(void)
+}
