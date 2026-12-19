@@ -283,6 +283,15 @@ int64_t c_ext_str_and_narrow(
     return gp * 100000000LL + ok * 10000000LL
         + (int64_t)s0 * 100000LL + (int64_t)s1 * 10LL + (b0 ? 1LL : 0LL);
 }
+
+int64_t c_narrow_enum(
+    int64_t a0, int64_t a1, int64_t a2, int64_t a3,
+    int64_t a4, int64_t a5, int64_t a6, int64_t a7,
+    uint8_t e0, uint8_t e1, uint8_t e2
+) {
+    int64_t gp = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+    return gp * 1000000LL + (int64_t)e0 * 10000LL + (int64_t)e1 * 100LL + (int64_t)e2;
+}
 """
         kova_caller = """
 extern "C" fn c_u8x4(
@@ -310,6 +319,14 @@ extern "C" fn c_ext_str_and_narrow(
     s0: u8, s1: u16, b0: bool,
 ) -> i64
 
+@repr(.u8)
+enum ByteTag { First, Second, Third }
+
+extern "C" fn c_narrow_enum(
+    a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64,
+    e0: ByteTag, e1: ByteTag, e2: ByteTag,
+) -> i64
+
 fn main() {
     unsafe {
         print_i64(c_u8x4(1, 2, 3, 4, 5, 6, 7, 8, 11, 22, 33, 44))
@@ -318,6 +335,7 @@ fn main() {
         print_i64(c_bool2(1, 2, 3, 4, 5, 6, 7, 8, false, true))
         print_i64(c_signed_narrow(1, 2, 3, 4, 5, 6, 7, 8, -5, -300, 12))
         print_i64(c_ext_str_and_narrow(1, 2, 3, 4, 5, 6, 7, "extern-c-ok", 42, 1234, true))
+        print_i64(c_narrow_enum(1, 2, 3, 4, 5, 6, 7, 8, ByteTag.Second, ByteTag.Third, ByteTag.Second))
     }
 }
 """
@@ -328,6 +346,7 @@ fn main() {
             str(36 * 100 + 1),
             str(36 * 1000000 + (-5) * 10000 + (-300) * 10 + 12),
             str(28 * 100000000 + 10000000 + 42 * 100000 + 1234 * 10 + 1),
+            str(36 * 1000000 + 1 * 10000 + 2 * 100 + 1),
         ]) + "\n"
 
         with tempfile.TemporaryDirectory(prefix="r35-dir-to-c-") as td:

@@ -29,9 +29,9 @@ pub fn gp_leaf(off: i64, size: i64) -> AbiLeaf {
     }
 }
 
-pub fn scalar_leaf(off: i64, size: i64, fp: bool, boolean: bool, signed: bool) -> AbiLeaf {
+pub fn scalar_leaf(off: i64, size: i64, fp: bool, boolean: bool, signed: bool, standalone: bool) -> AbiLeaf {
     return AbiLeaf {
-        off: off, size: size, fp: fp, boolean: boolean, signed: signed, standalone: true,
+        off: off, size: size, fp: fp, boolean: boolean, signed: signed, standalone: standalone,
     }
 }
 
@@ -67,17 +67,12 @@ fn flatten(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, off: i64, limit:
     if out.len() >= limit { return Ok(void) }
     let l = cur.type_layout(tid)?
     if l.is_void {
-        out.push(AbiLeaf {
-            off: off, size: 1, fp: false, boolean: false, signed: false, standalone: !in_aggregate,
-        })
+        out.push(scalar_leaf(off, 1, false, false, false, !in_aggregate))
         return Ok(void)
     }
     let t = cur.type_row(tid)?
     if l.is_scalar {
-        out.push(AbiLeaf {
-            off: off, size: l.size, fp: l.is_float, boolean: t.kind == CBPIR_TY_BOOL,
-            signed: l.is_signed, standalone: !in_aggregate,
-        })
+        out.push(scalar_leaf(off, l.size, l.is_float, t.kind == CBPIR_TY_BOOL, l.is_signed, !in_aggregate))
     } else if l.is_text {
         out.push(gp_leaf(off, 8))
         out.push(gp_leaf(off + 8, 8))
@@ -115,9 +110,7 @@ fn flatten(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, off: i64, limit:
         }
     } else if t.kind == CBPIR_TY_OPT || t.kind == CBPIR_TY_RES {
         if !cur.nullable_opt(tid) {
-            out.push(AbiLeaf {
-                off: off, size: 1, fp: false, boolean: true, signed: false, standalone: false,
-            })
+            out.push(scalar_leaf(off, 1, false, true, false, false))
         }
         flatten(cur, out, t.first, off + (cur.sum_offset(tid, false)?), limit, true)?
         if t.kind == CBPIR_TY_RES {
@@ -190,6 +183,13 @@ pub fn abi_value(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, slot: i32,
                 if size > 8 { out.push(gp_leaf(off + 8, 8)) }
             }
         } else { return Err(DirectError.Encode("unstaged indirect C aggregate")) }
+    } else if external && (cur.type_row(tid)?).kind == CBPIR_TY_ENUM {
+        let et = cur.type_row(tid)?
+        if (cur.union_capacity(et, 0)?) == 0 {
+            out.push(scalar_leaf(off, enum_tag_size(et.tag_bits), false, false, false, true))
+        } else {
+            flatten(cur, out, tid, off, if result { 17 } else { 513 }, false)?
+        }
     } else {
         // Seventeen leaves always force sret, regardless of the GP/FP split.
         flatten(cur, out, tid, off, if result { 17 } else { 513 }, false)?
