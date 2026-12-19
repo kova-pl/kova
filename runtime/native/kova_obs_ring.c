@@ -564,3 +564,15 @@ bool kova_obs_ring_decode_file(const char *path, kova_obs_decoded_snapshot_t *ou
     fclose(file);
     return ok;
 }
+
+// llvm_lower_link still forces these two archive roots in recording builds.
+// Keep only private references to v2 entry points until the compiler switches
+// its -u list. Neither name provides a callable v1 API.
+#if defined(__GNUC__)
+#pragma GCC visibility push(hidden)
+#endif
+void (*const kova_obs_emit_slot)(uint16_t, uint16_t, uint32_t, uint32_t, uint64_t, uint64_t) = kova_obs_emit;
+uint32_t (*const kova_obs_slot_expand_v1)(uintptr_t) = kova_obs_pc_to_loc_rva;
+#if defined(__GNUC__)
+#pragma GCC visibility pop
+#endif
