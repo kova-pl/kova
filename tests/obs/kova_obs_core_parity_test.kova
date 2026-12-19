@@ -1,0 +1,128 @@
+import stage1.kova_obs_core.{
+    KovaObsOptions, KovaObsRuntimeEntry, kova_obs_card_args, kova_obs_daemon_dispatch, kova_obs_discover,
+}
+import stage1.obs_server.{kova_obs_server_dispatch}
+import stage1.obs_client.{ObsFrame, OBS_OK, OBS_BAD_REQUEST}
+import stage1.obs_agent_stream.{obs_json_redact}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{byte_len, contains}
+
+fn kova_obs_fixture(path: String, request: ObsFrame) -> Option[ObsFrame] {
+    assert(path == "/runtime.sock")
+    assert(request.opcode == 2 && request.payload.len() == 64)
+    let mut payload = Bytes.try_with_capacity(24) catch { return None }
+    for _ in 0..24 { payload.push_byte(0) catch { return None } }
+    return Some(ObsFrame { opcode: request.opcode, flags: 0, status: OBS_OK,
+        request_id: request.request_id, payload: move payload })
+}
+
+fn kova_obs_compare(command: String, kind: String, format: String, tokens: i64) {
+    let mut args = Bytes.new()
+    for _ in 0..64 { args.push_byte(0) catch { assert(false); return } }
+    let options = KovaObsOptions { command: command, format: format, tokens: tokens,
+        capture: "live", arena: 42, operation: if command == "diff" { "Api-Key:PLAINTEXT" } else { "" } }
+    assert(kova_obs_card_args(mut args, options))
+    let mut request = ObsFrame { opcode: 2, flags: 0, request_id: 7, status: OBS_OK, payload: move args }
+    defer request.payload.drop()
+    let Some(move dev) = kova_obs_daemon_dispatch("/runtime.sock", mut request, kova_obs_fixture) else { assert(false); return }
+    defer dev.payload.drop()
+    let Some(move prod) = kova_obs_server_dispatch("/runtime.sock", mut request, 65536, kova_obs_fixture) else { assert(false); return }
+    defer prod.payload.drop()
+    assert(dev.status == OBS_OK && prod.status == OBS_OK && dev.request_id == prod.request_id)
+    let a = dev.payload.to_str() catch { assert(false); return }
+    let b = prod.payload.to_str() catch { assert(false); return }
+    assert(a == b && byte_len(a) <= 2048 && byte_len(a) <= tokens*4)
+    assert(contains(a, "\"v\":1") && contains(a, "\"kind\":\"" + kind + "\""))
+    assert(!contains(a, "PLAINTEXT"))
+    if command == "diff" && tokens > 512 { assert(contains(a, "[REDACTED]")) }
+    let paths = Vec[String].new()
+    defer paths.drop()
+    assert(!obs_json_redact(a, false, paths.as_slice()).is_none())
+}
+
+@test
+fn kova_obs_card_parity() {
+    for format in ["agent", "json"] {
+        for tokens in [1200, 40] {
+            kova_obs_compare("incident", "incident", format, tokens)
+            kova_obs_compare("diff", "diff_latency", format, tokens)
+            kova_obs_compare("memory", "memory_spike", format, tokens)
+        }
+    }
+}
+
+@test
+fn kova_obs_session_parity() {
+    for op in [3, 4, 5, 6, 7] {
+        let mut request = ObsFrame { opcode: op, flags: 0, request_id: 9, status: OBS_OK, payload: Bytes.new() }
+        defer request.payload.drop()
+        let Some(move dev) = kova_obs_daemon_dispatch("/runtime.sock", mut request, kova_obs_fixture) else { assert(false); return }
+        defer dev.payload.drop()
+        let Some(move prod) = kova_obs_server_dispatch("/runtime.sock", mut request, 65536, kova_obs_fixture) else { assert(false); return }
+        defer prod.payload.drop()
+        assert(dev.status == OBS_BAD_REQUEST && dev.status == prod.status)
+    }
+}
+
+fn kova_obs_entry(path: String) -> KovaObsRuntimeEntry {
+    return KovaObsRuntimeEntry { pid: 1, socket_path: path, ring_dir: "", build_id: "", workspace_root: "", label: "" }
+}
+
+@test
+fn kova_obs_discovery() {
+    let mut entries = Vec[KovaObsRuntimeEntry].new()
+    defer entries.drop()
+    let Err(empty) = kova_obs_discover(mut entries) else { assert(false); return }
+    assert(contains(empty, "no local"))
+    entries.push(kova_obs_entry("/one.sock"))
+    let Ok(path) = kova_obs_discover(mut entries) else { assert(false); return }
+    assert(path == "/one.sock")
+    entries.push(kova_obs_entry("/two.sock"))
+    let Err(pair) = kova_obs_discover(mut entries) else { assert(false); return }
+    assert(contains(pair, "/one.sock") && contains(pair, "/two.sock"))
+    for i in 0..32 { entries.push(kova_obs_entry(f"/more{i}.sock")) }
+    let Err(many) = kova_obs_discover(mut entries) else { assert(false); return }
+    assert(!contains(many, "more6.sock") && contains(many, "..."))
+    let mut remote = Vec[KovaObsRuntimeEntry].new()
+    defer remote.drop()
+    remote.push(kova_obs_entry("https://production.invalid"))
+    assert(kova_obs_discover(mut remote).is_err())
+}
+
+fn kova_obs_lease_fixture(path: String, request: ObsFrame) -> Option[ObsFrame] {
+    assert(request.opcode == 3 || request.opcode == 6)
+    let mut payload = Bytes.new()
+    if request.opcode == 3 {
+        for i in 0..16 { payload.push_byte(if i == 0 || i == 8 { 1 } else { 0 }) catch { return None } }
+    }
+    return Some(ObsFrame { opcode: request.opcode, flags: 0, status: OBS_OK,
+        request_id: request.request_id, payload: move payload })
+}
+
+@test
+fn kova_obs_probe_limits() {
+    for op in [3, 6] {
+        let mut args = Bytes.new()
+        let size = if op == 3 { 112 } else { 72 }
+        for i in 0..size {
+            let bit: u8 = if i == 64 || i == 82 || i == 88 || i == 92 { 1 } else { 0 }
+            args.push_byte(bit) catch { assert(false); return }
+        }
+        let mut request = ObsFrame { opcode: op, flags: 0, request_id: 8, status: OBS_OK, payload: move args }
+        defer request.payload.drop()
+        for valid in [true, false] {
+            if !valid {
+                if op == 3 { request.payload.set(87, 1) catch { assert(false); return } }
+                else { request.payload.set(64, 0) catch { assert(false); return } }
+            }
+            let Some(move dev) = kova_obs_daemon_dispatch("/runtime.sock", mut request, kova_obs_lease_fixture) else { assert(false); return }
+            defer dev.payload.drop()
+            let Some(move prod) = kova_obs_server_dispatch("/runtime.sock", mut request, 65536, kova_obs_lease_fixture) else { assert(false); return }
+            defer prod.payload.drop()
+            assert(dev.status == prod.status && dev.status == (if valid { OBS_OK } else { OBS_BAD_REQUEST }))
+            assert(dev.payload.len() == prod.payload.len())
+            for i in 0..dev.payload.len() { assert(dev.payload.as_slice()[i] == prod.payload.as_slice()[i]) }
+        }
+    }
+}
