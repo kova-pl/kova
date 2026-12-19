@@ -223,6 +223,24 @@ fn build_packed_cfg(events: DomainVec[HirLifetimeEvent], edge_from: DomainVec[i6
     return (blocks, edges)
 }
 
+fn validate_live_loans(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
+    if bs.cfg_loans.len() == 0 { return }
+    let (packed_blocks, packed_edges) = build_packed_cfg(bs.cfg_events, bs.cfg_edge_from, bs.cfg_edge_to)
+    defer packed_blocks.destroy()
+    defer packed_edges.destroy()
+    let lt_res = check_live_loans(packed_blocks, packed_edges, bs.cfg_events, bs.cfg_loans)
+    // A completed analysis has no conflict. Omitted negative defaults
+    // can read as zero across packages, which is the synthetic entry.
+    if !lt_res.complete && lt_res.conflict > 0 {
+        let conflict_ev = bs.cfg_events.index_get(lt_res.conflict)
+        let owner_name = if conflict_ev.binding >= 0 && conflict_ev.binding < hir.locals.len() {
+            hir.pool.sym_text(hir.locals.index_get(conflict_ev.binding).name_sym)
+        } else { "value" }
+        hir.diags.error("E0946", span,
+            "cannot mutate or move `" + owner_name + "` while an active borrow loan is still live")
+    }
+}
+
 fn bs_record_loop_break(bs: BorrowState) -> void {
     if bs.loop_stack.len() == 0 { return }
     let top = bs.loop_stack.len() - 1
@@ -578,6 +596,7 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
             i += 1
         }
         inner = borrow_check_expr(hir, inner, e.data1, true)
+        validate_live_loans(hir, inner, e.span)
         inner.destroy()
         return bs
     }
@@ -844,31 +863,34 @@ fn find_closure_id_for_expr_b(hir: TypedHir, expr_id: ExprId) -> u32 {
 
 // ── Statement & Block Borrow/Drop/TLS Checking ────────────────────────────────
 
+fn emit_local_exit(hir: TypedHir, bs: BorrowState, lid: LocalId, span: AstSpan, is_err: bool) -> void {
+    let loc = hir.locals.index_get(hir_i64(lid))
+    let st = bs.get_own(lid)
+    if is_once_fn_local(hir, lid) {
+        if st == OWN_ALIVE || st == OWN_MAYBE_MOVED {
+            hir.diags.error("E0942", loc.span,
+                "`once fn` closure `" + hir.pool.sym_text(loc.name_sym) +
+                "` dropped without being invoked")
+        }
+    }
+    if loc.is_unique && (st == OWN_ALIVE || st == OWN_MAYBE_MOVED) {
+        hir.drops.push(HirDropSite {
+            body_id: bs.body_id,
+            local_id: lid,
+            type_id: loc.type_id,
+            is_errdefer: is_err,
+            is_conditional: st == OWN_MAYBE_MOVED,
+            span: span,
+        })
+    }
+}
+
 fn emit_block_drops(hir: TypedHir, bs: BorrowState, declared: DomainVec[LocalId], span: AstSpan) -> void {
     // Drop in reverse declaration order!
     let mut i = declared.len()
     while i > 0 {
         i -= 1
-        let lid = declared.index_get(i)
-        let loc = hir.locals.index_get(hir_i64(lid))
-        let st = bs.get_own(lid)
-        if is_once_fn_local(hir, lid) {
-            if st == OWN_ALIVE || st == OWN_MAYBE_MOVED {
-                hir.diags.error("E0942", loc.span,
-                    "`once fn` closure `" + hir.pool.sym_text(loc.name_sym) +
-                    "` dropped without being invoked")
-            }
-        }
-        if loc.is_unique && (st == OWN_ALIVE || st == OWN_MAYBE_MOVED) {
-            hir.drops.push(HirDropSite {
-                body_id: bs.body_id,
-                local_id: lid,
-                type_id: loc.type_id,
-                is_errdefer: false,
-                is_conditional: st == OWN_MAYBE_MOVED,
-                span: span,
-            })
-        }
+        emit_local_exit(hir, bs, declared.index_get(i), span, false)
     }
 }
 
@@ -876,19 +898,7 @@ fn emit_scope_drops_from(hir: TypedHir, bs: BorrowState, start_idx: i64, span: A
     let mut i = bs.active_locals.len()
     while i > start_idx {
         i -= 1
-        let lid = bs.active_locals.index_get(i)
-        let loc = hir.locals.index_get(hir_i64(lid))
-        let st = bs.get_own(lid)
-        if loc.is_unique && (st == OWN_ALIVE || st == OWN_MAYBE_MOVED) {
-            hir.drops.push(HirDropSite {
-                body_id: bs.body_id,
-                local_id: lid,
-                type_id: loc.type_id,
-                is_errdefer: is_err,
-                is_conditional: st == OWN_MAYBE_MOVED,
-                span: span,
-            })
-        }
+        emit_local_exit(hir, bs, bs.active_locals.index_get(i), span, is_err)
     }
 }
 
@@ -901,18 +911,7 @@ fn emit_loop_drops(hir: TypedHir, bs: BorrowState, target_loop_depth: i64, span:
         if sl < 0 || bs.decl_loop_depth.index_get(sl) < target_loop_depth {
             break
         }
-        let loc = hir.locals.index_get(hir_i64(lid))
-        let st = bs.get_own(lid)
-        if loc.is_unique && (st == OWN_ALIVE || st == OWN_MAYBE_MOVED) {
-            hir.drops.push(HirDropSite {
-                body_id: bs.body_id,
-                local_id: lid,
-                type_id: loc.type_id,
-                is_errdefer: false,
-                is_conditional: st == OWN_MAYBE_MOVED,
-                span: span,
-            })
-        }
+        emit_local_exit(hir, bs, lid, span, false)
     }
 }
 
@@ -1227,42 +1226,39 @@ pub fn hir_run_borrow_pass(hir: TypedHir) -> TypedHir {
     let mut bi: i64 = 0
     while bi < hir.bodies.len() {
         let mut body = hir.bodies.index_get(bi)
+        let f = hir.funcs.index_get(hir_i64(body.fn_id))
         let drop_start = hir_u32(hir.drops.len())
         let mut bs = BorrowState.new(hir, body)
         bs.allow_arena_growth = body.allow_arena_growth
         bs.allow_unbounded_arena = body.allow_unbounded_arena
 
+        // Track only the current function's parameters (by `param.local_id`, excluding nested closure params)
+        // so owned parameters and `once fn` params participate in early returns as well as fallthrough exits.
+        let param_locals = DomainVec[LocalId].with_capacity(hir_i64(f.param_len) + 4)
+        let mut pi: i64 = 0
+        while pi < hir_i64(f.param_len) {
+            let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
+            if pm.local_id != HIR_NONE && bs.slot(pm.local_id) >= 0 {
+                let loc = hir.locals.index_get(hir_i64(pm.local_id))
+                if is_once_fn_local(hir, pm.local_id) || (loc.is_unique && (pm.is_move || !pm.is_mut)) {
+                    param_locals.push(pm.local_id)
+                    bs.active_locals.push(pm.local_id)
+                }
+            }
+            pi += 1
+        }
+
         bs = borrow_check_block(hir, bs, body.root_block)
 
         // Check parameter linearity (`once fn` params dropped without invocation) & param `@unique` drops
-        let param_locals = DomainVec[LocalId].with_capacity(8)
-        let mut li: i64 = 0
-        while li < hir_i64(body.local_len) {
-            let lid = body.local_start + hir_u32(li)
-            let loc = hir.locals.index_get(hir_i64(lid))
-            if loc.is_param { param_locals.push(lid) }
-            li += 1
+        // only on non-diverging fallthrough; explicit `return` already ran `emit_scope_drops_from`.
+        if !bs.diverged {
+            emit_block_drops(hir, bs, param_locals, f.span)
         }
-        emit_block_drops(hir, bs, param_locals, hir.funcs.index_get(hir_i64(body.fn_id)).span)
         param_locals.destroy()
 
         // Run `hir_facts.lifetime_flow.check_live_loans` over the packed CSR body CFG!
-        if bs.cfg_loans.len() > 0 {
-            let (packed_blocks, packed_edges) = build_packed_cfg(bs.cfg_events, bs.cfg_edge_from, bs.cfg_edge_to)
-            defer packed_blocks.destroy()
-            defer packed_edges.destroy()
-            let lt_res = check_live_loans(packed_blocks, packed_edges, bs.cfg_events, bs.cfg_loans)
-            // A completed analysis has no conflict. Omitted negative defaults
-            // can read as zero across packages, which is the synthetic entry.
-            if !lt_res.complete && lt_res.conflict > 0 {
-                let conflict_ev = bs.cfg_events.index_get(lt_res.conflict)
-                let owner_name = if conflict_ev.binding >= 0 && conflict_ev.binding < hir.locals.len() {
-                    hir.pool.sym_text(hir.locals.index_get(conflict_ev.binding).name_sym)
-                } else { "value" }
-                hir.diags.error("E0946", hir.funcs.index_get(hir_i64(body.fn_id)).span,
-                    "cannot mutate or move `" + owner_name + "` while an active borrow loan is still live")
-            }
-        }
+        validate_live_loans(hir, bs, f.span)
 
         body.drop_start = drop_start
         body.drop_len = hir_u32(hir.drops.len()) - drop_start
