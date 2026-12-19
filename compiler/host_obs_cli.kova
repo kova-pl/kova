@@ -338,25 +338,16 @@ fn kova_obs_output(out: String) -> Result[i64, String] {
     return Ok(0)
 }
 
-fn kova_obs_slot_word(data: DomainBytes, offset: i64, width: i64) -> u64 {
-    let mut value: u64 = 0
-    for i in 0..width {
-        let byte = data.at(offset + width - i - 1) ?? 0
-        value = (value << 8) | builtin.to[u64](byte)
-    }
-    return value
-}
-
 // KOVOBS01 has two cache lines of metadata followed by circular slots.
 // Match kova_obs_snapshot: exclude the slot an interrupted writer could finish.
 fn kova_obs_frozen_memory(o: KovaObsOptions, data: DomainBytes) -> Result[i64, String] {
     if o.command != "memory" { return Err("frozen rings require obs memory") }
-    if data.len() < 128 || kova_obs_slot_word(data, 8, 4) != 1 || kova_obs_slot_word(data, 80, 4) == 0 {
+    if data.len() < 128 || kova_obs_wire_word(data, 8, 4) != 1 || kova_obs_wire_word(data, 80, 4) == 0 {
         return Err("expected frozen OBS v1 header")
     }
-    let capacity = kova_obs_slot_word(data, 56, 4)
-    let seq = kova_obs_slot_word(data, 96, 8)
-    let published = kova_obs_slot_word(data, 64, 8)
+    let capacity = kova_obs_wire_word(data, 56, 4)
+    let seq = kova_obs_wire_word(data, 96, 8)
+    let published = kova_obs_wire_word(data, 64, 8)
     if capacity < 4096 || capacity > 16384 || data.len() != 128 + builtin.lossy_to[i64](capacity)*32 ||
        seq > published || published - seq > 1 { return Err("invalid OBS ring window") }
     let kept = if seq < capacity { seq } else { capacity - 1 }
@@ -367,66 +358,122 @@ fn kova_obs_frozen_memory(o: KovaObsOptions, data: DomainBytes) -> Result[i64, S
     let mut end: u64 = 0
     for i in 0..builtin.lossy_to[i64](kept) {
         let at = 128 + builtin.lossy_to[i64]((lost + builtin.lossy_to[u64](i)) % capacity)*32
-        let ns = kova_obs_slot_word(data, at, 8)
+        let ns = kova_obs_wire_word(data, at, 8)
         if i == 0 { start = ns }
         if ns < end { return Err("unordered OBS slots") }
         end = ns
-        let kind = kova_obs_slot_word(data, at+30, 1)
+        let kind = kova_obs_wire_word(data, at+30, 1)
         if kind < 31 || kind > 34 { continue }
-        if kova_obs_slot_word(data, at+28, 2) != kind || kova_obs_slot_word(data, at+31, 1) >= 128 {
+        if kova_obs_wire_word(data, at+28, 2) != kind || kova_obs_wire_word(data, at+31, 1) >= 128 {
             return Err("invalid or overflowing OBS manager slot")
         }
         let normalized = if kind == 31 { KOVA_OBS_BORROW } else if kind == 32 { KOVA_OBS_POOL_MISS }
             else if kind == 33 { KOVA_OBS_POOL_TRIM } else { KOVA_OBS_RELEASE }
         // arg0 packs (arena << 32) | ledger. arg1 is the byte count.
-        slots.push(KovaObsRawEvent { mono_ns: ns, task_id: kova_obs_slot_word(data, at+8, 8),
-            arg0: builtin.lossy_to[u32](kova_obs_slot_word(data, at+24, 4)),
-            arg1: builtin.lossy_to[u32](kova_obs_slot_word(data, at+16, 4)),
-            site_id: builtin.lossy_to[u32](kova_obs_slot_word(data, at+20, 4)), kind: normalized, aux: 0 })
+        slots.push(KovaObsRawEvent { task_id: kova_obs_wire_word(data, at+8, 8),
+            arg0: kova_obs_wire_word(data, at+24, 4),
+            arg1: builtin.lossy_to[u32](kova_obs_wire_word(data, at+16, 4)),
+            site_id: builtin.lossy_to[u32](kova_obs_wire_word(data, at+20, 4)), kind: normalized, aux: 0 })
     }
     let e = kova_obs_envelope(f"ring-{end}", (end-start)/1000, lost)
     if !kova_obs_print_slots(o, e, 0, slots.as_slice()) { return Err("--max-tokens cannot fit the mandatory card envelope") }
     return Ok(0)
 }
 
-// Headerless file: captures are local little-endian normalized slot windows.
-// A decimal operation selects a site. A named operation labels a prefiltered
-// single-site capture and cannot silently combine different operations.
-fn kova_obs_file(o: KovaObsOptions) -> Result[i64, String] {
+// Convert the retained interval without overflowing on long runs.
+fn kova_obs_window_us(ticks: u64, rate: u64) -> Result[u64,String] {
+    let seconds = ticks/rate
+    let remainder = ticks%rate
+    if seconds > 18446744073708 || remainder > 18446744073709 { return Err("invalid .kobs clock range") }
+    return Ok(seconds*1000000 + remainder*1000000/rate)
+}
+
+fn kova_obs_file(o: KovaObsOptions, symbols: String, stores: []String) -> Result[i64, String] {
     let path = str_slice(o.capture, 5, str_len(o.capture))
-    let data = hfc_read_bytes(hps_real(path), 1048576) catch { return Err("cannot read local OBS capture") }
+    let data = hfc_read_bytes(hps_real(path),4194304) catch { return Err("cannot read local OBS capture") }
     defer data.drop()
-    if data.len() >= 8 && kova_obs_slot_word(data, 0, 8) == 0x313053424f564f4b {
-        return kova_obs_frozen_memory(o, data)
+    // Only the explicitly named legacy .ring adapter accepts KOVOBS01.
+    if ends_with(path,".ring") && data.len() >= 8 && kova_obs_wire_word(data,0,8) == 0x313053424f564f4b {
+        if str_starts_with(symbols,"file:") { return Err("build_id_missing") }
+        return kova_obs_frozen_memory(o,data)
     }
-    if data.len() == 0 || data.len() % 32 != 0 { return Err("expected complete 32-byte OBS slots") }
+    let mut events = Vec[KovaObsRecord].new()
+    defer events.drop()
+    let h = kova_obs_decode(data,mut events)?
+    let source = kova_obs_lookup(h.identity,path,symbols,stores)?
+    defer kova_obs_close_lookup(source)
     let mut slots = Vec[KovaObsRawEvent].new()
     defer slots.drop()
     let mut start: u64 = 0
     let mut end: u64 = 0
     let mut site: u32 = 0
     let mut seen = false
-    let numeric = hoc_number(o.operation, 4294967295) catch { 4294967296 }
-    for i in 0..(data.len()/32) {
-        let at = i*32
-        let s = KovaObsRawEvent { mono_ns: kova_obs_slot_word(data, at, 8), task_id: kova_obs_slot_word(data, at+8, 8),
-            arg0: builtin.lossy_to[u32](kova_obs_slot_word(data, at+16, 4)), arg1: builtin.lossy_to[u32](kova_obs_slot_word(data, at+20, 4)),
-            site_id: builtin.lossy_to[u32](kova_obs_slot_word(data, at+24, 4)), kind: builtin.lossy_to[u16](kova_obs_slot_word(data, at+28, 2)),
-            aux: builtin.lossy_to[u16](kova_obs_slot_word(data, at+30, 2)) }
-        if i == 0 { start = s.mono_ns }
-        if s.mono_ns < end { return Err("unordered OBS slots") }
-        end = s.mono_ns
-        if o.command == "diff" && s.kind == KOVA_OBS_LATENCY {
-            if seen && s.site_id != site && numeric > 4294967295 { return Err("multiple operations, specify a numeric --operation site") }
-            site = s.site_id
+    let numeric = hoc_number(o.operation,4294967295) catch { 4294967296 }
+    let mut arena = o.arena
+    let mut sum: u64 = 0
+    for i in 0..events.len() {
+        let event = events.index_get(i)
+        if i == 0 { start = event.ticks }
+        if event.ticks < end { return Err("unordered .kobs ticks") }
+        end = event.ticks
+        let kind = event.kind
+        let task = builtin.to[u64](event.task_id)
+        if o.command == "memory" {
+            if kind < 0x2001 || kind > 0x2006 { continue }
+            // Manager payload is (arena << 32 | ledger, bytes). A trim
+            // returns capacity to the pool, not to the operating system.
+            let owner = event.arg0 >> 32
+            if !seen && arena == 0 { arena = owner }
+            if owner != arena { continue }
             seen = true
+            if site == 0 { site = event.loc_id }
+            if event.arg1 > 9223372036854775807 - sum { return Err("overflowing .kobs memory totals") }
+            sum += event.arg1
+            slots.push(KovaObsRawEvent { task_id: task, site_id: builtin.lossy_to[u32](owner),
+                kind: if kind == KOVA_OBS_SHRINK { KOVA_OBS_POOL_TRIM } else { kind },
+                arg0: event.arg1, arg1: builtin.lossy_to[u32](event.arg0), aux: 0 })
+        } else if o.command == "diff" {
+            if kind != KOVA_OBS_LATENCY { continue }
+            if numeric <= 4294967295 && builtin.to[u64](event.loc_id) != numeric { continue }
+            if seen && site != event.loc_id { return Err("multiple operations, specify a numeric --operation site") }
+            site = event.loc_id
+            seen = true
+            // POLL_END carries elapsed nanoseconds and a sequence number.
+            slots.push(KovaObsRawEvent { task_id: task, site_id: site, kind: kind,
+                arg0: event.arg0/1000, arg1: 0, aux: 0 })
+        } else if (kind >= 0x1003 && kind <= 0x1008) || kind == 0x4001 || kind == 0x4002 || kind == 0x2005 {
+            // Edge arg1 is a generation, never a blocked duration.
+            slots.push(KovaObsRawEvent { task_id: task, site_id: event.loc_id, kind: kind,
+                arg0: event.arg0, arg1: 0, aux: 0 })
         }
-        slots.push(s)
     }
-    let e = kova_obs_envelope(f"slots-{end}", (end-start)/1000, 0)
-    if numeric <= 4294967295 { site = builtin.lossy_to[u32](numeric) }
-    if !kova_obs_print_slots(o, e, site, slots.as_slice()) { return Err("--max-tokens cannot fit the mandatory card envelope") }
+    let window = kova_obs_window_us(end-start,h.ticks_per_second)?
+    let mut e = kova_obs_envelope(f"{h.run_id}-{h.worker_id}-{h.next_seq}",window,h.dropped_events)
+    if !kova_obs_print_card(o,mut e,h.identity.id,source,site,slots.as_slice()) {
+        return Err("--max-tokens cannot fit the mandatory card envelope")
+    }
     return Ok(0)
+}
+
+fn kova_obs_print_card(o: KovaObsOptions, mut e: KovaObsEnvelope, build: String, source: KovaObsLookup,
+    site: u32, slots: []KovaObsRawEvent) -> bool {
+    if o.command == "incident" {
+        let mut card = kova_obs_aggregate_slots_incident(e,slots)
+        card.repro.build = build
+        card.envelope.enrichment = kova_obs_enrichment(source,card.site)
+        let out = kova_obs_render_incident(card,o.format,o.tokens)
+        if out == "" { return false }
+        println(out)
+        return true
+    }
+    e.enrichment = kova_obs_enrichment(source,site)
+    return kova_obs_print_slots(o,e,site,slots)
+}
+
+fn kova_obs_enrichment(source: KovaObsLookup, site: u32) -> Option[KovaObsLocEnrichment] {
+    let result = kova_obs_resolve_id(source,site)
+    if result.status != "resolved" { return None }
+    return Some(KovaObsLocEnrichment { loc: result.loc, fn_name: result.fn_name })
 }
 
 fn kova_obs_print_slots(o: KovaObsOptions, e: KovaObsEnvelope, site: u32, slots: []KovaObsRawEvent) -> bool {
@@ -529,8 +576,10 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
         capture: get("--capture", "live"), arena: hoc_number(get("--arena", "0"), 18446744073709551615)? }
     if card && str_starts_with(options.capture, "file:") {
         if get("--target", "") != "" { return Err("local file capture cannot use --target") }
-        return kova_obs_file(options)
+        let status = kova_obs_file(options,symbols,stores.as_slice())?
+        return Ok(status)
     }
+    if stores.len() > 0 || str_starts_with(symbols,"file:") { return Err("offline symbols require --capture file:<file.kobs>") }
     let configured = get("--target", kova_obs_env("KOVA_OBS_TARGET", "KEEL_OBS_TARGET"))
     if get("--target", "") == "" && str_starts_with(configured, "https://") {
         return Err("remote observability requires explicit --target")
