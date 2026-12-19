@@ -271,10 +271,10 @@ pub fn kova_obs_render_memory(c: KovaObsMemorySpikeCard, format: String, tokens:
     return kova_obs_render(c.envelope, "memory_spike", parts, format, tokens)
 }
 
-// Normalized, chronological 32-byte descriptors. These are not the legacy
+// Normalized, chronological descriptors. These are not the legacy
 // wire's 64-byte events. IDs and durations are numeric, never payloads.
 pub struct KovaObsRawEvent {
-    pub task_id: u64, pub arg0: u64, pub arg1: u32,
+    pub task_id: u64, pub arg0: u64, pub arg1: u64,
     pub site_id: u32, pub kind: u16, pub aux: u16,
 }
 
@@ -330,7 +330,7 @@ pub fn kova_obs_aggregate_slots_incident(e: KovaObsEnvelope, slots: []KovaObsRaw
         peer = s.arg0
         card.chain[card.count] = KovaObsEdge { from: s.task_id, relation: relation, to: peer }
         card.count += 1
-        card.blocked_us += builtin.to[u64](s.arg1)
+        card.blocked_us += s.arg1
     }
     if card.count == 0 { kova_obs_missing(mut card.envelope) }
     return card
@@ -349,10 +349,10 @@ pub fn kova_obs_aggregate_slots_diff(e: KovaObsEnvelope, operation: String, site
         if s.site_id != site { continue }
         if s.kind == KOVA_OBS_PARK {
             let prior = pending.remove(s.task_id) ?? 0
-            let _old = pending.insert(s.task_id, prior + builtin.to[i64](s.arg1))
+            let _old = pending.insert(s.task_id, prior + builtin.lossy_to[i64](s.arg1))
         } else if s.kind == KOVA_OBS_LATENCY {
             let blocked = pending.remove(s.task_id) ?? 0
-            samples.push(kova_obs_exemplar(builtin.lossy_to[i64](s.arg0), builtin.to[i64](s.arg1), builtin.to[i64](s.aux), blocked))
+            samples.push(kova_obs_exemplar(builtin.lossy_to[i64](s.arg0), builtin.lossy_to[i64](s.arg1), builtin.to[i64](s.aux), blocked))
         }
     }
     let n = samples.len()
@@ -378,7 +378,7 @@ pub fn kova_obs_aggregate_slots_memory(e: KovaObsEnvelope, arena: u64, slots: []
     for s in slots {
         let amount = builtin.lossy_to[i64](s.arg0)
         if s.kind == KOVA_OBS_RSS {
-            c.rss_delta_b += amount - builtin.to[i64](s.arg1)
+            c.rss_delta_b += amount - builtin.lossy_to[i64](s.arg1)
             continue
         }
         if (s.kind < KOVA_OBS_BORROW || s.kind > 0x2006) && (s.kind < KOVA_OBS_REQUEST_END || s.kind > KOVA_OBS_POOL_TRIM) { continue }
@@ -389,7 +389,7 @@ pub fn kova_obs_aggregate_slots_memory(e: KovaObsEnvelope, arena: u64, slots: []
             if shrunk { c.shrink_reborrow_cycles += 1; shrunk = false }
             c.borrow_count += 1
             c.borrow_b += amount
-            c.ledger = builtin.to[u64](s.arg1)
+            c.ledger = s.arg1
             c.subtree = builtin.to[u64](s.aux)
             let prior = outstanding.remove(s.task_id) ?? 0
             let _old = outstanding.insert(s.task_id, prior + amount)
@@ -418,4 +418,148 @@ pub fn kova_obs_aggregate_slots_memory(e: KovaObsEnvelope, arena: u64, slots: []
     c.retained_delta_b = c.borrow_b - c.release_b
     c.classification = kova_obs_classify_memory_spike(released, completed, c.retained_delta_b, c.shrink_reborrow_cycles, growth)
     return c
+}
+
+pub struct KovaObsPressure {
+    pub arena_borrows: i64, pub pool_misses: i64, pub arena_shrinks: i64, pub bloat_retires: i64,
+}
+
+fn kova_obs_pressure(slots: []KovaObsRawEvent) -> KovaObsPressure {
+    let mut p = KovaObsPressure { arena_borrows: 0, pool_misses: 0, arena_shrinks: 0, bloat_retires: 0 }
+    for s in slots {
+        if s.kind == KOVA_OBS_BORROW { p.arena_borrows += 1 }
+        if s.kind == KOVA_OBS_POOL_MISS { p.pool_misses += 1 }
+        if s.kind == KOVA_OBS_SHRINK { p.arena_shrinks += 1 }
+        if s.kind == 0x2006 { p.bloat_retires += 1 }
+    }
+    return p
+}
+
+fn kova_obs_pressure_json(p: KovaObsPressure) -> String {
+    return f",\"arena_borrows\":{p.arena_borrows},\"pool_misses\":{p.pool_misses},\"arena_shrinks\":{p.arena_shrinks},\"bloat_retires\":{p.bloat_retires}"
+}
+
+pub struct KovaObsCompileCard {
+    pub envelope: KovaObsEnvelope, pub site: u32, pub pressure: KovaObsPressure,
+    pub phase_ns: [8]u64, pub cache_hits: u64, pub cache_misses: u64,
+    pub slow_units: [3]KovaObsRawEvent, pub count: i64,
+}
+
+pub fn kova_obs_aggregate_slots_compile(e: KovaObsEnvelope, slots: []KovaObsRawEvent) -> KovaObsCompileCard {
+    let empty = KovaObsRawEvent { task_id: 0, site_id: 0, kind: 0, aux: 0, arg0: 0, arg1: 0 }
+    let mut c = KovaObsCompileCard { envelope: e, site: 0, pressure: kova_obs_pressure(slots),
+        phase_ns: [0; 8], cache_hits: 0, cache_misses: 0, slow_units: [empty; 3], count: 0 }
+    let mut matched = false
+    let mut longest: u64 = 0
+    for s in slots {
+        if s.kind < 0x6001 || s.kind > 0x6004 { continue }
+        matched = true
+        if c.site == 0 { c.site = s.site_id }
+        if s.kind == 0x6002 && s.arg0 >= 1 && s.arg0 <= 7 {
+            let phase = builtin.lossy_to[i64](s.arg0)
+            c.phase_ns[phase] += s.arg1
+            if s.site_id != 0 && s.arg1 > longest { longest = s.arg1; c.site = s.site_id }
+        } else if s.kind == 0x6003 {
+            c.cache_hits += s.arg0
+            c.cache_misses += s.arg1
+        } else if s.kind == 0x6004 {
+            let mut pos = 0
+            while pos < c.count && c.slow_units[pos].arg1 >= s.arg1 { pos += 1 }
+            if pos == 3 { continue }
+            if c.count < 3 { c.count += 1 }
+            let mut j = c.count - 1
+            while j > pos { c.slow_units[j] = c.slow_units[j-1]; j -= 1 }
+            c.slow_units[pos] = s
+        }
+    }
+    // Prefer an actionable unit over the enclosing phase.
+    for i in 0..c.count {
+        if c.slow_units[i].site_id != 0 { c.site = c.slow_units[i].site_id; break }
+    }
+    if !matched { kova_obs_missing(mut c.envelope) }
+    return c
+}
+
+pub fn kova_obs_render_compile(c: KovaObsCompileCard, format: String, tokens: i64) -> String {
+    let mut units = ""
+    for i in 0..c.count {
+        let u = c.slow_units[i]
+        if i > 0 { units = units + "," }
+        units = units + f"{{\"id\":{u.arg0},\"us\":{u.arg1/1000}}}"
+    }
+    let p = c.phase_ns
+    let parts = KovaObsParts {
+        core: f",\"site\":{c.site},\"cache_hits\":{c.cache_hits},\"cache_misses\":{c.cache_misses}",
+        detail: f",\"scan_us\":{p[1]/1000},\"parse_us\":{p[2]/1000},\"hir_us\":{p[3]/1000},\"mono_us\":{p[4]/1000}," +
+            f"\"codegen_us\":{p[5]/1000},\"link_us\":{p[6]/1000},\"daemon_us\":{p[7]/1000}" + kova_obs_pressure_json(c.pressure),
+        extra: "", nested: f",\"slow_units\":[{units}]",
+        title: f"site={c.site} cache hits={c.cache_hits} misses={c.cache_misses}",
+        summary: f"scan={p[1]/1000}us parse={p[2]/1000}us hir={p[3]/1000}us mono={p[4]/1000}us",
+        metrics: f"codegen={p[5]/1000}us link={p[6]/1000}us daemon={p[7]/1000}us",
+        context: f"slow_units=[{units}] pool_misses={c.pressure.pool_misses}" }
+    return kova_obs_render(c.envelope, "compile_profile", parts, format, tokens)
+}
+
+pub struct KovaObsUiCard {
+    pub envelope: KovaObsEnvelope, pub site: u32, pub pressure: KovaObsPressure,
+    pub frames: i64, pub jank_frames: i64, pub p50_frame_us: u64, pub p99_frame_us: u64, pub max_frame_us: u64,
+    pub reactive_flushes: i64, pub max_dirty_nodes: u64, pub max_cascade_depth: u64,
+    pub scroll_fallbacks: i64, pub cache_pressure_events: i64, pub fast_refreshes: i64, pub max_refresh_us: u64,
+}
+
+fn kova_obs_duration_less(a: u64, b: u64) -> bool { return a < b }
+
+pub fn kova_obs_aggregate_slots_ui(e: KovaObsEnvelope, slots: []KovaObsRawEvent) -> KovaObsUiCard {
+    let mut c = KovaObsUiCard { envelope: e, site: 0, pressure: kova_obs_pressure(slots),
+        frames: 0, jank_frames: 0, p50_frame_us: 0, p99_frame_us: 0, max_frame_us: 0,
+        reactive_flushes: 0, max_dirty_nodes: 0, max_cascade_depth: 0, scroll_fallbacks: 0,
+        cache_pressure_events: 0, fast_refreshes: 0, max_refresh_us: 0 }
+    let mut samples = Vec[u64].new()
+    defer samples.drop()
+    let mut longest: u64 = 0
+    let mut matched = false
+    for s in slots {
+        if s.kind < 0x7001 || s.kind > 0x7006 { continue }
+        matched = true
+        if c.site == 0 { c.site = s.site_id }
+        if s.kind == 0x7002 {
+            samples.push(s.arg1/1000)
+            if (s.aux & 1) != 0 { c.jank_frames += 1 }
+            if s.site_id != 0 && s.arg1 > longest { longest = s.arg1; c.site = s.site_id }
+        } else if s.kind == 0x7003 {
+            c.reactive_flushes += 1
+            if s.arg0 > c.max_dirty_nodes { c.max_dirty_nodes = s.arg0 }
+            if s.arg1 > c.max_cascade_depth { c.max_cascade_depth = s.arg1 }
+        } else if s.kind == 0x7004 { c.scroll_fallbacks += 1 }
+        else if s.kind == 0x7005 { c.cache_pressure_events += 1 }
+        else if s.kind == 0x7006 {
+            c.fast_refreshes += 1
+            if s.arg1/1000 > c.max_refresh_us { c.max_refresh_us = s.arg1/1000 }
+        }
+    }
+    let n = samples.len()
+    if n > 0 {
+        samples.sort_by(kova_obs_duration_less)
+        c.frames = n
+        c.p50_frame_us = samples.index_get((n-1)/2)
+        c.p99_frame_us = samples.index_get(n-1-n/100)
+        c.max_frame_us = samples.index_get(n-1)
+    }
+    if !matched { kova_obs_missing(mut c.envelope) }
+    return c
+}
+
+pub fn kova_obs_render_ui(c: KovaObsUiCard, format: String, tokens: i64) -> String {
+    let parts = KovaObsParts {
+        core: f",\"site\":{c.site},\"frames\":{c.frames},\"jank_frames\":{c.jank_frames}",
+        detail: f",\"p50_frame_us\":{c.p50_frame_us},\"p99_frame_us\":{c.p99_frame_us},\"max_frame_us\":{c.max_frame_us}," +
+            f"\"reactive_flushes\":{c.reactive_flushes},\"max_dirty_nodes\":{c.max_dirty_nodes},\"max_cascade_depth\":{c.max_cascade_depth}," +
+            f"\"scroll_fallbacks\":{c.scroll_fallbacks},\"cache_pressure_events\":{c.cache_pressure_events}," +
+            f"\"fast_refreshes\":{c.fast_refreshes},\"max_refresh_us\":{c.max_refresh_us}",
+        extra: "", nested: kova_obs_pressure_json(c.pressure),
+        title: f"site={c.site} frames={c.frames} jank={c.jank_frames}",
+        summary: f"p50={c.p50_frame_us}us p99={c.p99_frame_us}us max={c.max_frame_us}us",
+        metrics: f"flushes={c.reactive_flushes} dirty={c.max_dirty_nodes} depth={c.max_cascade_depth}",
+        context: f"fallbacks={c.scroll_fallbacks} pressure={c.cache_pressure_events} refreshes={c.fast_refreshes} max={c.max_refresh_us}us" }
+    return kova_obs_render(c.envelope, "ui_frame_health", parts, format, tokens)
 }
