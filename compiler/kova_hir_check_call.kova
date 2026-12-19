@@ -355,7 +355,9 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 return (eid, cur_st)
             }
             if meth_targs_ast != AST_NONE {
+                let mt_start = recv_targs.len()
                 hir_collect_expr_type_args(arena, stream_opt, hir, ctx, st, meth_targs_ast, recv_targs)
+                validate_explicit_call_targs(arena, hir, meth_targs_ast, recv_targs, mt_start, node.span)
             }
             if method_fid != HIR_NONE {
                 return check_resolved_method_call(arena, stream_opt, hir, ctx, st, node, mname, method_fid, HIR_NONE, false, recv_targs, a_start, a_len)
@@ -507,7 +509,9 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             }
         }
         if meth_targs_ast != AST_NONE {
+            let mt_start = m_targs.len()
             hir_collect_expr_type_args(arena, stream_opt, hir, ctx, cur_st, meth_targs_ast, m_targs)
+            validate_explicit_call_targs(arena, hir, meth_targs_ast, m_targs, mt_start, node.span)
         }
 
         if method_fid != HIR_NONE {
@@ -891,10 +895,87 @@ fn receiver_expr_is_mutable(hir: TypedHir, eid: ExprId) -> bool {
     return true
 }
 
+fn hir_type_has_error(hir: TypedHir, tid: TypeId) -> bool {
+    if tid == HIR_NONE { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_ERROR { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT ||
+       r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_REF ||
+       r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_type_has_error(hir, r.first)
+    }
+    if r.kind == HIR_TY_RES || r.kind == HIR_TY_FIELD_PROJ {
+        return hir_type_has_error(hir, r.first) || hir_type_has_error(hir, r.second)
+    }
+    if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM || r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_has_error(hir, hir.pool.extra_at(r.extra_start + hir_u32(i))) { return true }
+            i += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
+        if hir_type_has_error(hir, r.first) { return true }
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_has_error(hir, hir.pool.extra_at(r.extra_start + hir_u32(i))) { return true }
+            i += 1
+        }
+        return false
+    }
+    return false
+}
+
+fn validate_explicit_call_targs(arena: AstArena, hir: TypedHir, targs_ast: u32,
+                                targs: DomainVec[u32], start_idx: i64, span: AstSpan) -> void {
+    if targs_ast == AST_NONE { return }
+    let tn = arena.node(targs_ast)
+    let ts = if tn.kind == AST_EXPR_INDEX { hir_i64(tn.data1) } else { 0 }
+    let tl = if tn.kind == AST_EXPR_INDEX { hir_i64(tn.data2) } else { 0 }
+    let mut i: i64 = start_idx
+    while i < targs.len() {
+        let tid = targs.index_get(i)
+        if tid == HIR_TID_UNKNOWN {
+            let arg_off = i - start_idx
+            let mut label = ""
+            if arg_off >= 0 && arg_off < tl {
+                let an = arena.node(arena.extra_at(hir_u32(ts + arg_off)))
+                if an.kind == AST_EXPR_IDENT {
+                    label = arena.str_at(an.data0)
+                }
+            }
+            if !str_eq(label, "") {
+                hir.diags.error("E0201", span, "unresolved type `" + label + "`")
+            } else {
+                hir.diags.error("E0201", span, "unresolved type argument")
+            }
+            let mut t_ref = targs
+            t_ref.index_set(i, HIR_TID_ERROR)
+        }
+        i += 1
+    }
+}
+
 fn caller_is_generic_template(hir: TypedHir, st: FnCheckState) -> bool {
-    if st.tparams.len() > 0 { return true }
     if st.fn_def_id != HIR_NONE && hir_i64(st.fn_def_id) < hir.funcs.len() {
-        return hir.funcs.index_get(hir_i64(st.fn_def_id)).is_generic
+        if hir.funcs.index_get(hir_i64(st.fn_def_id)).is_generic {
+            return true
+        }
+    }
+    let mut i: i64 = 0
+    while i < st.tparams.iter_len() {
+        let entry = st.tparams.iter_get(i)
+        let tid = entry.value
+        if tid != HIR_NONE && !hir.pool.is_error_or_unknown(tid) {
+            let tr = hir.pool.type_row(tid)
+            if !(tr.kind == HIR_TY_PARAM && str_starts_with(hir.pool.sym_text(tr.name_sym), "$const$")) {
+                if hir_type_has_param(hir, tid) {
+                    return true
+                }
+            }
+        }
+        i += 1
     }
     return false
 }
@@ -909,18 +990,23 @@ fn finalize_generic_call_mono(hir: TypedHir, cur_st: FnCheckState, eid: ExprId,
 
     let mut all_resolved = true
     let mut all_concrete = true
+    let mut has_error_targ = false
     let mut ti: i64 = 0
     while ti < targs.len() {
         let tid = targs.index_get(ti)
-        if tid == HIR_NONE || tid == HIR_TID_ERROR || tid == HIR_TID_UNKNOWN {
+        if tid == HIR_TID_ERROR || hir_type_has_error(hir, tid) {
+            has_error_targ = true
             all_resolved = false
             all_concrete = false
-            break
-        }
-        let tr = hir.pool.type_row(tid)
-        if !(tr.kind == HIR_TY_PARAM && str_starts_with(hir.pool.sym_text(tr.name_sym), "$const$")) {
-            if hir_type_has_param(hir, tid) {
-                all_concrete = false
+        } else if tid == HIR_NONE || tid == HIR_TID_UNKNOWN {
+            all_resolved = false
+            all_concrete = false
+        } else {
+            let tr = hir.pool.type_row(tid)
+            if !(tr.kind == HIR_TY_PARAM && str_starts_with(hir.pool.sym_text(tr.name_sym), "$const$")) {
+                if hir_type_has_param(hir, tid) {
+                    all_concrete = false
+                }
             }
         }
         ti += 1
@@ -934,7 +1020,7 @@ fn finalize_generic_call_mono(hir: TypedHir, cur_st: FnCheckState, eid: ExprId,
     if needs_mono {
         if all_concrete || (in_generic && all_resolved) {
             hir_record_effect_mono_call(hir, eid, callee_fid, cur_st.fn_def_id, targs, cb_susp_mask)
-        } else if !in_generic && !had_arg_error {
+        } else if !in_generic && !had_arg_error && !has_error_targ {
             let kind_str = if is_method { "generic method `" } else { "generic function `" }
             hir.diags.error("E0202", span,
                 "cannot infer type arguments for " + kind_str + callee_label + "`; specify explicit type arguments")
@@ -971,7 +1057,8 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         }
     }
 
-    let mut had_arg_error = false
+    let mut had_arg_error = recv_e != HIR_NONE && hir_i64(recv_e) < hir.exprs.len() &&
+        hir.pool.is_error_or_unknown(hir.exprs.index_get(hir_i64(recv_e)).type_id)
     if has_fixed_sig && a_len != expected_arity {
         hir.diags.error("E0202", node.span,
             "method `" + mname + "` expects " + hir_fmt_i64(expected_arity) +
@@ -1079,6 +1166,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     defer expl_targs.destroy()
     if explicit_targs_ast != AST_NONE {
         hir_collect_expr_type_args(arena, stream_opt, hir, ctx, st, explicit_targs_ast, expl_targs)
+        validate_explicit_call_targs(arena, hir, explicit_targs_ast, expl_targs, 0, node.span)
     }
 
     let mut cur_st = st

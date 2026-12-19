@@ -11,7 +11,7 @@ import stage1.kova_hir_pool.{
     HirTargetLayout, PkgExports,
     HIR_NONE, HIR_TID_I64, HIR_TID_STRING, HIR_TID_BOOL,
     HIR_TY_STRUCT, HIR_TY_ENUM, HIR_TY_FIELD_PROJ, HIR_TY_ERRUNION, HIR_TY_CLOSURE,
-    HIR_TY_SLICE, HIR_FN_KIND_SHARED,
+    HIR_TY_SLICE, HIR_TY_OPT, HIR_TY_TUPLE, HIR_TY_FNPTR, HIR_FN_KIND_SHARED,
     hir_i64, hir_u32,
 }
 import stage1.kova_hir_model.{
@@ -569,4 +569,282 @@ fn test_r35_unresolved_concrete_vs_generic_caller() {
     assert_msg(find_spec_func(ok_hir, "relay_slice$m$i64") != HIR_NONE, "expected relay_slice$m$i64")
     assert_msg(find_spec_func(ok_hir, "relay_lit$m$i64") != HIR_NONE, "expected relay_lit$m$i64")
     assert_msg(find_spec_func(ok_hir, "count_elems$m$i64") != HIR_NONE, "expected transitive count_elems$m$i64")
+}
+
+// ── 10. P0 Regression: Generic Caller Slice Fallback & Multi-Param Option Slice ──
+
+@test("R35-07: generic caller empty slice does not pollute callee param; relay[A, U] infers U for [None, Some(u)]")
+fn test_r35_generic_caller_slice_no_param_pollution() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // (a) Generic caller with count_elems([]) instantiated with String must NOT bind T = String
+    let empty_slice_src = "package demo.r35_empty_slice_gen\n" +
+        "fn count_elems[T](xs: []T) -> i64 { return xs.len() }\n" +
+        "fn caller[A](a: A) -> i64 { return count_elems([]) }\n" +
+        "fn main() -> i64 { return caller[String](\"hi\") }\n"
+    let empty_hir = lower_source_to_hir(empty_slice_src, "r35_empty_slice_gen.kova", 3508, empty_exp, HirTargetLayout.host_default())
+    defer empty_hir.destroy()
+
+    assert_msg(empty_hir.diags.has_code("E0202"),
+        "instantiating caller[String] with count_elems([]) must emit E0202")
+    assert_msg(find_spec_func(empty_hir, "count_elems$m$String") == HIR_NONE,
+        "count_elems([]) must not be polluted with unrelated caller type arg String")
+
+    // (b) Multi-param generic relay[A, U] calling take_opts([None, Some(u)]) must specialize for U (i64), not A (String)
+    let opt_slice_src = "package demo.r35_opt_slice_gen\n" +
+        "fn take_opts[T](xs: []Option[T]) -> i64 { return xs.len() }\n" +
+        "fn relay[A, U](a: A, u: U) -> i64 { return take_opts([None, Some(u)]) }\n" +
+        "fn main() -> i64 {\n" +
+        "    let x = relay[String, i64](\"s\", 42)\n" +
+        "    let y = take_opts([None, Some(42)])\n" +
+        "    return x + y\n" +
+        "}\n"
+    let opt_hir = lower_source_to_hir(opt_slice_src, "r35_opt_slice_gen.kova", 3509, empty_exp, HirTargetLayout.host_default())
+    defer opt_hir.destroy()
+    assert_no_hir_errors(opt_hir, "r35_opt_slice_gen")
+
+    assert_msg(find_spec_func(opt_hir, "take_opts$m$i64") != HIR_NONE,
+        "expected take_opts$m$i64 specialization from relay[String, i64]")
+    assert_msg(find_spec_func(opt_hir, "take_opts$m$String") == HIR_NONE,
+        "take_opts must not be mis-specialized with slot-0 caller param A=String")
+
+    // (c) Heterogeneous array literal [1, "bad"] must emit E0202
+    let hetero_src = "package demo.r35_hetero_arr\n" +
+        "fn count_elems[T](xs: []T) -> i64 { return xs.len() }\n" +
+        "fn main() -> i64 { return count_elems([1, \"bad\"]) }\n"
+    let hetero_hir = lower_source_to_hir(hetero_src, "r35_hetero_arr.kova", 3510, empty_exp, HirTargetLayout.host_default())
+    defer hetero_hir.destroy()
+    assert_msg(hetero_hir.diags.has_code("E0202"),
+        "heterogeneous array literal [1, \"bad\"] must emit E0202 element mismatch")
+}
+
+// ── 11. P0 Regression: Instantiated Deferred Template & Meta Reflection Instance ──
+
+@test("R35-08: concrete instantiation of unresolved deferred template and meta instance emit E0202")
+fn test_r35_deferred_template_instantiation_and_meta_e0202() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // (a) Calling deferred_template[i64]() must emit E0202 and not add a dangling edge to generic phantom
+    let inst_src = "package demo.r35_deferred_inst\n" +
+        "fn phantom[T]() -> i64 { return 0 }\n" +
+        "fn deferred_template[U]() -> i64 { return phantom() }\n" +
+        "fn main() -> i64 { return deferred_template[i64]() }\n"
+    let inst_hir = lower_source_to_hir(inst_src, "r35_deferred_inst.kova", 3511, empty_exp, HirTargetLayout.host_default())
+    defer inst_hir.destroy()
+
+    assert_msg(inst_hir.diags.has_code("E0202"),
+        "instantiating deferred_template[i64]() containing unresolved phantom() must emit E0202")
+    assert_msg(contains(inst_hir.diags.first_msg_for_code("E0202"), "cannot infer type arguments"),
+        "expected cannot-infer diagnostic on unresolved transitive generic call")
+
+    let phantom_fid = inst_hir.find_func_by_name("phantom")
+    let spec_def = find_spec_func(inst_hir, "deferred_template$m$i64")
+    assert_msg(phantom_fid != HIR_NONE && spec_def != HIR_NONE, "expected phantom and deferred_template$m$i64")
+    let mut ei: i64 = 0
+    while ei < inst_hir.call_edges.len() {
+        let edge = inst_hir.call_edges.index_get(ei)
+        assert_msg(!(edge.caller_fn_id == spec_def && edge.callee_fn_id == phantom_fid),
+            "concrete specialization must not record a dangling call edge to unspecialized generic template")
+        ei += 1
+    }
+
+    // (b) Concrete reflection template instance with unresolved call must emit E0202
+    let meta_src = "package demo.r35_meta_unresolved\n" +
+        "struct Item { x: i64 }\n" +
+        "fn phantom[T]() -> i64 { return 0 }\n" +
+        "fn reflect_bad[T]() -> i64 {\n" +
+        "    let _n = meta.type_name[T]()\n" +
+        "    return phantom()\n" +
+        "}\n" +
+        "fn main() -> i64 { return reflect_bad[Item]() }\n"
+    let meta_hir = lower_source_to_hir(meta_src, "r35_meta_unresolved.kova", 3512, empty_exp, HirTargetLayout.host_default())
+    defer meta_hir.destroy()
+
+    assert_msg(meta_hir.diags.has_code("E0202"),
+        "concrete meta reflection instance with unresolved phantom() must emit E0202")
+    assert_msg(contains(meta_hir.diags.first_msg_for_code("E0202"), "cannot infer type arguments"),
+        "expected cannot-infer diagnostic inside concrete meta instance")
+}
+
+// ── 12. P1 Regression: Higher-Order Closure Passing, Compound & Nested Closures ──
+
+@test("R35-09: transitive higher-order closure mono, compound closure locals, and nested closure cloning")
+fn test_r35_higher_order_compound_and_nested_closures() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // (a) Higher-order generic apply[F] called from outer[T] with closures of identical signature
+    //     capturing different types (i64 vs String) must produce two distinct apply specializations
+    let ho_src = "package demo.r35_ho_closure\n" +
+        "fn apply[F](f: F) -> i64 { return 1 }\n" +
+        "fn outer[T](seed: T, x: T) -> i64 {\n" +
+        "    let f = || -> i64 {\n" +
+        "        let _s = seed\n" +
+        "        return 1\n" +
+        "    }\n" +
+        "    let opt_f = Some(f)\n" +
+        "    let pair_f = (f, x)\n" +
+        "    let _ = opt_f\n" +
+        "    let _ = pair_f\n" +
+        "    return apply(f)\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    let a = outer[i64](1, 2)\n" +
+        "    let b = outer[String](\"k\", \"v\")\n" +
+        "    return a + b\n" +
+        "}\n"
+    let ho_hir = lower_source_to_hir(ho_src, "r35_ho_closure.kova", 3513, empty_exp, HirTargetLayout.host_default())
+    defer ho_hir.destroy()
+    assert_no_hir_errors(ho_hir, "r35_ho_closure")
+
+    // Count distinct concrete specializations of `apply`
+    let mut apply_specs: i64 = 0
+    let mut first_apply_name = ""
+    let mut second_apply_name = ""
+    let mut fi: i64 = 0
+    while fi < ho_hir.funcs.len() {
+        let f = ho_hir.funcs.index_get(fi)
+        let fname = ho_hir.pool.sym_text(f.name_sym)
+        if !f.is_generic && contains(fname, "apply$m$") {
+            if apply_specs == 0 { first_apply_name = fname }
+            else if apply_specs == 1 { second_apply_name = fname }
+            apply_specs += 1
+        }
+        fi += 1
+    }
+    assert_eq(apply_specs, 2)
+    assert_msg(!str_eq(first_apply_name, second_apply_name),
+        "distinct specialized closures passed to apply[F] must have distinct spec_names")
+    assert_msg(contains(first_apply_name, "$cl_") && contains(second_apply_name, "$cl_"),
+        "closure-parameterized spec_name must encode closure identity")
+
+    // Verify compound closure locals (opt_f: Option[Closure], pair_f: (Closure, T)) in outer$m$i64
+    // have concrete types with specialized closure_id (not template closure_id)
+    let outer_gen = ho_hir.find_func_by_name("outer")
+    let outer_i64 = find_spec_func(ho_hir, "outer$m$i64")
+    assert_msg(outer_gen != HIR_NONE && outer_i64 != HIR_NONE, "expected outer and outer$m$i64")
+    let gen_body = ho_hir.bodies.index_get(hir_i64(ho_hir.funcs.index_get(hir_i64(outer_gen)).body_id))
+    let spec_body = ho_hir.bodies.index_get(hir_i64(ho_hir.funcs.index_get(hir_i64(outer_i64)).body_id))
+
+    let mut orig_cl_id: u32 = HIR_NONE
+    let mut gli: i64 = 0
+    while gli < hir_i64(gen_body.local_len) {
+        let loc = ho_hir.locals.index_get(hir_i64(gen_body.local_start) + gli)
+        if loc.closure_id != HIR_NONE { orig_cl_id = loc.closure_id }
+        gli += 1
+    }
+    assert_msg(orig_cl_id != HIR_NONE, "expected template closure local in outer")
+
+    let mut checked_opt = false
+    let mut checked_pair = false
+    let mut sli: i64 = 0
+    while sli < hir_i64(spec_body.local_len) {
+        let loc = ho_hir.locals.index_get(hir_i64(spec_body.local_start) + sli)
+        let lname = ho_hir.pool.sym_text(loc.name_sym)
+        assert_msg(!hir_type_has_param(ho_hir, loc.type_id),
+            "specialized local `" + lname + "` must not retain type parameters")
+        if str_eq(lname, "opt_f") {
+            let r = ho_hir.pool.type_row(loc.type_id)
+            assert_msg(r.kind == HIR_TY_OPT, "opt_f must have Option type")
+            let inner = ho_hir.pool.type_row(r.first)
+            assert_msg(inner.kind == HIR_TY_CLOSURE && inner.second != orig_cl_id,
+                "opt_f inner closure must carry specialized closure_id, not template id")
+            checked_opt = true
+        }
+        if str_eq(lname, "pair_f") {
+            let r = ho_hir.pool.type_row(loc.type_id)
+            assert_msg(r.kind == HIR_TY_TUPLE && r.extra_len == 2, "pair_f must have 2-tuple type")
+            let first = ho_hir.pool.type_row(ho_hir.pool.extra_at(r.extra_start))
+            assert_msg(first.kind == HIR_TY_CLOSURE && first.second != orig_cl_id,
+                "pair_f.0 closure must carry specialized closure_id, not template id")
+            checked_pair = true
+        }
+        sli += 1
+    }
+    assert_msg(checked_opt && checked_pair, "expected both opt_f and pair_f locals in outer$m$i64")
+
+    // (b) Nested closure returning an inner closure: outer closure's return type must point to
+    //     the specialized inner closure_id (bottom-up cloning)
+    let nested_src = "package demo.r35_nested_cl\n" +
+        "fn make_adder[T](seed: T) -> i64 {\n" +
+        "    let outer_cl = |a: T| {\n" +
+        "        let _s = seed\n" +
+        "        return |b: T| -> T { return b }\n" +
+        "    }\n" +
+        "    let _ = outer_cl\n" +
+        "    return 0\n" +
+        "}\n" +
+        "fn main() -> i64 { return make_adder[i64](10) }\n"
+    let nested_hir = lower_source_to_hir(nested_src, "r35_nested_cl.kova", 3514, empty_exp, HirTargetLayout.host_default())
+    defer nested_hir.destroy()
+    assert_no_hir_errors(nested_hir, "r35_nested_cl")
+
+    let spec_mk = find_spec_func(nested_hir, "make_adder$m$i64")
+    assert_msg(spec_mk != HIR_NONE, "expected make_adder$m$i64")
+    let mk_body = nested_hir.bodies.index_get(hir_i64(nested_hir.funcs.index_get(hir_i64(spec_mk)).body_id))
+    let mut found_outer_cl = false
+    let mut mli: i64 = 0
+    while mli < hir_i64(mk_body.local_len) {
+        let loc = nested_hir.locals.index_get(hir_i64(mk_body.local_start) + mli)
+        if str_eq(nested_hir.pool.sym_text(loc.name_sym), "outer_cl") {
+            assert_msg(!hir_type_has_param(nested_hir, loc.type_id),
+                "nested outer_cl type must be fully concrete")
+            let orow = nested_hir.pool.type_row(loc.type_id)
+            assert_msg(orow.kind == HIR_TY_CLOSURE, "outer_cl must have HIR_TY_CLOSURE type")
+            let ret_row = nested_hir.pool.type_row(orow.first)
+            assert_msg(ret_row.kind == HIR_TY_CLOSURE, "outer_cl return type must be inner HIR_TY_CLOSURE")
+            let inner_ci = nested_hir.closures.index_get(hir_i64(ret_row.second))
+            assert_eq(hir_i64(inner_ci.owner_fn_id), hir_i64(spec_mk))
+            found_outer_cl = true
+        }
+        mli += 1
+    }
+    assert_msg(found_outer_cl, "expected outer_cl local in make_adder$m$i64")
+}
+
+// ── 13. P2 Regression: Invalid Explicit Type Args Dedup & FnPtr Arity Guard ──
+
+@test("R35-10: invalid explicit type args do not emit duplicate cannot-infer and fnptr arity mismatch is rejected")
+fn test_r35_bad_explicit_targ_dedup_and_fnptr_arity() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let bad_targ_src = "package demo.r35_bad_targ\n" +
+        "struct Helper { id: i64 }\n" +
+        "impl Helper {\n" +
+        "    fn tag[T](self) -> i64 { return self.id }\n" +
+        "}\n" +
+        "fn phantom[T]() -> i64 { return 0 }\n" +
+        "fn main() -> i64 {\n" +
+        "    let h = Helper { id: 1 }\n" +
+        "    let a = phantom[BadType]()\n" +
+        "    let b = h.tag[BadType]()\n" +
+        "    return a + b\n" +
+        "}\n"
+    let bad_hir = lower_source_to_hir(bad_targ_src, "r35_bad_targ.kova", 3515, empty_exp, HirTargetLayout.host_default())
+    defer bad_hir.destroy()
+
+    assert_msg(bad_hir.diags.has_code("E0201"), "expected E0201 unresolved type for BadType")
+    let mut di: i64 = 0
+    while di < bad_hir.diags.items.len() {
+        let d = bad_hir.diags.items.index_get(di)
+        assert_msg(!contains(d.msg, "cannot infer type arguments"),
+            "must not emit duplicate cannot-infer diagnostic after explicit BadType error: " + d.msg)
+        di += 1
+    }
+
+    // Unit check: hir_unify_generic_param must reject mismatched fnptr arity
+    let t0 = bad_hir.pool.intern_type_param("T", 0)
+    let p1 = DomainVec[u32].with_capacity(1); p1.push(t0)
+    let p2 = DomainVec[u32].with_capacity(2); p2.push(HIR_TID_I64); p2.push(HIR_TID_STRING)
+    let fn_pat = bad_hir.pool.intern_fn_type(HIR_FN_KIND_SHARED, p1, t0)
+    let fn_arg = bad_hir.pool.intern_fn_type(HIR_FN_KIND_SHARED, p2, HIR_TID_I64)
+    p1.destroy(); p2.destroy()
+
+    let inf = DomainVec[u32].with_capacity(1); inf.push(HIR_NONE)
+    hir_unify_generic_param(bad_hir, fn_pat, fn_arg, inf)
+    assert_eq(hir_i64(inf.index_get(0)), hir_i64(HIR_NONE))
+    inf.destroy()
 }
