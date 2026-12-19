@@ -534,7 +534,7 @@ fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, out: DomainVec
         // Emit body parameters & locals
         if f.body_id != HIR_NONE && hir_i64(f.body_id) < hir.bodies.len() {
             let body = hir.bodies.index_get(hir_i64(f.body_id))
-            let fn_owner_key = if str_eq(owner, "") { fname } else { owner + "." + fname }
+            let fn_owner_key = lspq_fn_scope_key(owner, fname)
             let mut li: i64 = 0
             while li < hir_i64(body.local_len) {
                 let loc = hir.locals.index_get(hir_i64(body.local_start) + li)
@@ -1016,44 +1016,67 @@ fn lspq_add_completion(out: DomainVec[LspQueryCompletionItem], seen: DomainMap[S
     out.push(LspQueryCompletionItem { label: label, kind: kind, detail: detail, documentation: doc })
 }
 
-fn lspq_direct_import_edge(snap: LspQuerySnapshot, source: String, target: String) -> bool {
-    let mut i: i64 = 0
-    while i < snap.imports.len() {
-        let e = snap.imports.index_get(i)
-        if str_eq(e.source, source) && str_eq(e.target, target) { return true }
-        i += 1
-    }
-    return false
+fn lspq_fn_scope_key(owner: String, name: String) -> String {
+    return if str_eq(owner, "") { name } else { owner + "." + name }
 }
 
-fn lspq_local_in_scope(snap: LspQuerySnapshot, sym: LspQuerySymbol, cursor: i64) -> bool {
-    if sym.offset >= cursor { return false }
-    // Check enclosing function span covers cursor (or unfinished block in half-typed file!)
+fn lspq_build_fn_scope_index(snap: LspQuerySnapshot, path: String,
+                             fn_index: DomainMap[String, i64]) -> i64 {
+    let mut ops: i64 = 0
     let mut i: i64 = 0
     while i < snap.symbols.len() {
+        ops += 1
         let cand = snap.symbols.index_get(i)
-        if str_eq(cand.file, sym.file) && str_eq(cand.kind, "fn") {
-            let fn_key = if str_eq(cand.owner, "") { cand.name } else { cand.owner + "." + cand.name }
-            if str_eq(sym.owner, fn_key) {
-                return sym.offset >= cand.span_start && cursor <= cand.span_end + 1
+        if str_eq(cand.file, path) && str_eq(cand.kind, "fn") {
+            let fn_key = lspq_fn_scope_key(cand.owner, cand.name)
+            // Preserve first-match semantics of the original linear scan on duplicate keys.
+            if !fn_index.contains(fn_key) {
+                let _old = fn_index.insert(fn_key, i)
             }
         }
         i += 1
     }
+    return ops
+}
+
+fn lspq_build_direct_import_index(snap: LspQuerySnapshot, source: String,
+                                  direct_imports: DomainMap[String, bool]) -> i64 {
+    let mut ops: i64 = 0
+    let mut i: i64 = 0
+    while i < snap.imports.len() {
+        ops += 1
+        let e = snap.imports.index_get(i)
+        if str_eq(e.source, source) && !direct_imports.contains(e.target) {
+            let _old = direct_imports.insert(e.target, true)
+        }
+        i += 1
+    }
+    return ops
+}
+
+fn lspq_local_in_scope_indexed(snap: LspQuerySnapshot, fn_index: DomainMap[String, i64],
+                               sym: LspQuerySymbol, cursor: i64) -> bool {
+    if sym.offset >= cursor { return false }
+    // Check enclosing function span covers cursor (or unfinished block in half-typed file!)
+    if let Some(fn_idx) = fn_index.get(sym.owner) {
+        let cand = snap.symbols.index_get(fn_idx)
+        return sym.offset >= cand.span_start && cursor <= cand.span_end + 1
+    }
     return true
 }
 
-pub fn lsp_query_completions(engine: LspQueryEngine, path: String, cursor: i64) -> DomainVec[LspQueryCompletionItem] {
-    let out = DomainVec[LspQueryCompletionItem].with_capacity(32)
-    if cursor < 0 { return out }
-    let snap = lsp_query_build_snapshot(engine, path)
-    defer snap.destroy()
-    let source = engine.file_text(path)
+fn lspq_completions_from_snapshot_core(snap: LspQuerySnapshot, path: String, source: String,
+                                       cursor: i64, out: DomainVec[LspQueryCompletionItem]) -> i64 {
+    if cursor < 0 { return 0 }
     let src_len = byte_len(source)
     let clamped = if cursor > src_len { src_len } else { cursor }
 
     let seen = DomainMap[String, bool].with_capacity(64)
     defer seen.destroy()
+
+    let fn_index = DomainMap[String, i64].with_capacity(32)
+    defer fn_index.destroy()
+    let mut ops = lspq_build_fn_scope_index(snap, path, fn_index)
 
     let mut at = clamped
     while at > 0 && lspq_is_ident_char(byte_at(source, at - 1)) { at -= 1 }
@@ -1078,10 +1101,12 @@ pub fn lsp_query_completions(engine: LspQueryEngine, path: String, cursor: i64) 
                 let mut i = snap.symbols.len()
                 while i > 0 {
                     i -= 1
+                    ops += 1
                     let s = snap.symbols.index_get(i)
                     if str_eq(s.file, path) && str_eq(s.name, ident) {
                         if str_eq(s.kind, "local") || str_eq(s.kind, "param") {
-                            if lspq_local_in_scope(snap, s, clamped) && !str_eq(s.ty, "") {
+                            ops += 1
+                            if lspq_local_in_scope_indexed(snap, fn_index, s, clamped) && !str_eq(s.ty, "") {
                                 base = lspq_member_base(s.ty)
                                 break
                             }
@@ -1096,6 +1121,7 @@ pub fn lsp_query_completions(engine: LspQueryEngine, path: String, cursor: i64) 
         if !str_eq(base, "") {
             let mut i: i64 = 0
             while i < snap.symbols.len() {
+                ops += 1
                 let s = snap.symbols.index_get(i)
                 if (str_eq(s.kind, "field") || str_eq(s.kind, "fn") || str_eq(s.kind, "variant")) &&
                     str_eq(lspq_member_base(s.owner), base) && (str_eq(s.file, path) || s.is_pub) {
@@ -1104,27 +1130,41 @@ pub fn lsp_query_completions(engine: LspQueryEngine, path: String, cursor: i64) 
                 i += 1
             }
         }
-        return out
+        return ops
     }
 
     // 1. In-scope locals & params (reverse order so shadowing wins)
     let mut i = snap.symbols.len()
     while i > 0 {
         i -= 1
+        ops += 1
         let s = snap.symbols.index_get(i)
-        if str_eq(s.file, path) && (str_eq(s.kind, "local") || str_eq(s.kind, "param")) &&
-            lspq_local_in_scope(snap, s, clamped) {
-            lspq_add_completion(out, seen, s.name, lspq_completion_kind(s), s.ty, s.doc)
+        if str_eq(s.file, path) && (str_eq(s.kind, "local") || str_eq(s.kind, "param")) {
+            ops += 1
+            if lspq_local_in_scope_indexed(snap, fn_index, s, clamped) {
+                lspq_add_completion(out, seen, s.name, lspq_completion_kind(s), s.ty, s.doc)
+            }
         }
     }
 
     // 2. Top-level declarations in this file and directly imported files
+    let direct_imports = DomainMap[String, bool].with_capacity(16)
+    defer direct_imports.destroy()
+    ops += lspq_build_direct_import_index(snap, path, direct_imports)
+
     i = 0
     while i < snap.symbols.len() {
+        ops += 1
         let s = snap.symbols.index_get(i)
-        if str_eq(s.owner, "") && !str_eq(s.kind, "local") && !str_eq(s.kind, "param") && !str_eq(s.kind, "impl") &&
-            (str_eq(s.file, path) || (s.is_pub && lspq_direct_import_edge(snap, path, s.file))) {
-            lspq_add_completion(out, seen, s.name, lspq_completion_kind(s), s.signature, s.doc)
+        if str_eq(s.owner, "") && !str_eq(s.kind, "local") && !str_eq(s.kind, "param") && !str_eq(s.kind, "impl") {
+            let mut visible = str_eq(s.file, path)
+            if !visible && s.is_pub {
+                ops += 1
+                visible = direct_imports.contains(s.file)
+            }
+            if visible {
+                lspq_add_completion(out, seen, s.name, lspq_completion_kind(s), s.signature, s.doc)
+            }
         }
         i += 1
     }
@@ -1142,5 +1182,27 @@ pub fn lsp_query_completions(engine: LspQueryEngine, path: String, cursor: i64) 
         lspq_add_completion(out, seen, keywords[ki], 14, "", "")
         ki += 1
     }
+    return ops
+}
+
+pub fn lsp_query_completions_from_snapshot_ops(snap: LspQuerySnapshot, path: String, source: String,
+                                               cursor: i64, out: DomainVec[LspQueryCompletionItem]) -> i64 {
+    return lspq_completions_from_snapshot_core(snap, path, source, cursor, out)
+}
+
+pub fn lsp_query_completions_from_snapshot(snap: LspQuerySnapshot, path: String, source: String,
+                                           cursor: i64) -> DomainVec[LspQueryCompletionItem] {
+    let out = DomainVec[LspQueryCompletionItem].with_capacity(32)
+    let _ops = lspq_completions_from_snapshot_core(snap, path, source, cursor, out)
+    return out
+}
+
+pub fn lsp_query_completions(engine: LspQueryEngine, path: String, cursor: i64) -> DomainVec[LspQueryCompletionItem] {
+    let out = DomainVec[LspQueryCompletionItem].with_capacity(32)
+    if cursor < 0 { return out }
+    let snap = lsp_query_build_snapshot(engine, path)
+    defer snap.destroy()
+    let source = engine.file_text(path)
+    let _ops = lspq_completions_from_snapshot_core(snap, path, source, cursor, out)
     return out
 }
