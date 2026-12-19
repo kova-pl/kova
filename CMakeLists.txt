@@ -946,6 +946,12 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
 endif()
 add_custom_target(keel_rt_wasm DEPENDS ${_keel_wasm_archives})
 
+# Embedded LLD links generated executables directly, without the compiler
+# driver's builtins archive. Generate inline atomics for the Linux arm64
+# runtime archives that those executables consume.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(_keel_rt_atomic_flags -mno-outline-atomics)
+endif()
 if(KEEL_PREBUILT_RUNTIME_DIR)
     set(_keel_runtime_link_scope INTERFACE)
     if(KEEL_NATIVE_SANITIZER_TESTS OR KEEL_RUNTIME_SANITIZER)
@@ -1143,12 +1149,6 @@ endif()
 foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt)
     target_include_directories(${runtime_archive} PUBLIC runtime/abi/include)
 endforeach()
-# Embedded LLD links generated executables directly, without the compiler
-# driver's builtins archive. Generate inline atomics for the Linux arm64
-# runtime archives that those executables consume.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    set(_keel_rt_atomic_flags -mno-outline-atomics)
-endif()
 foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects)
     target_include_directories(${runtime_objects} PRIVATE runtime/abi/include)
     set_target_properties(${runtime_objects} PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -4522,6 +4522,7 @@ set_target_properties(kova_rt_os_crypto_prod_tests PROPERTIES
 keel_link_test_runtime(kova_rt_os_crypto_prod_tests)
 keel_enable_warnings(kova_rt_os_crypto_prod_tests)
 add_test(NAME kova_rt_os_crypto_prod_tests COMMAND kova_rt_os_crypto_prod_tests)
+add_dependencies(kova_rt_os_crypto_tests kova_rt_os_crypto_prod_tests)
 keel_add_runtime_test(core_mem)
 keel_add_runtime_test(arena_dma_reclaim)
 add_dependencies(kova_rt_arena_dma_reclaim_tests kova_rt_io_fs_tests)
@@ -4746,6 +4747,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_pal_windows_env_tests
         kova_rt_collections_tests
         kova_obs_log_export_tests
+        kova_rt_os_crypto_tests
+        kova_rt_os_crypto_prod_tests
+        kova_rt_obs_stub_tests
         kova_m23_task_arena_tests
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
