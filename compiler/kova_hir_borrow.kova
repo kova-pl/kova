@@ -724,20 +724,34 @@ fn bs_note_arena_guard(mut bs: BorrowState) -> BorrowState {
     return bs
 }
 
+fn hir_resolved_callee_name(hir: TypedHir, e: HirExpr) -> String {
+    if e.kind != HIR_EXPR_CALL && e.kind != HIR_EXPR_METHOD_CALL { return "" }
+    if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+        if e.data3 == HIR_NONE { return "" }
+        return hir.pool.sym_text(e.data3)
+    }
+    if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+        if e.data3 == HIR_NONE || hir_i64(e.data3) >= hir.trait_methods.len() { return "" }
+        return hir.pool.sym_text(hir.trait_methods.index_get(hir_i64(e.data3)).name_sym)
+    }
+    if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.funcs.len() { return "" }
+    return hir.pool.sym_text(hir.funcs.index_get(hir_i64(e.data0)).name_sym)
+}
+
 fn hir_expr_is_unbounded_arena_call(hir: TypedHir, expr_id: ExprId) -> bool {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return false }
     let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind != HIR_EXPR_CALL && e.kind != HIR_EXPR_METHOD_CALL { return false }
+    let fname = hir_resolved_callee_name(hir, e)
+    if str_eq(fname, "") { return false }
     if e.kind == HIR_EXPR_METHOD_CALL {
-        let mname = hir.pool.sym_text(e.data0)
-        return str_eq(mname, "unbounded") || str_eq(mname, "default") ||
-            hir_str_ends_with(mname, ".unbounded") || hir_str_ends_with(mname, ".default")
-    }
-    if e.kind == HIR_EXPR_CALL && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
-        let fname = hir.pool.sym_text(hir.funcs.index_get(hir_i64(e.data0)).name_sym)
         return str_eq(fname, "ArenaMgr.unbounded") || str_eq(fname, "ArenaMgr.default") ||
-            hir_str_ends_with(fname, ".ArenaMgr.unbounded") || hir_str_ends_with(fname, ".ArenaMgr.default")
+            hir_str_ends_with(fname, ".ArenaMgr.unbounded") || hir_str_ends_with(fname, ".ArenaMgr.default") ||
+            str_eq(fname, "unbounded") || str_eq(fname, "default") ||
+            hir_str_ends_with(fname, ".unbounded") || hir_str_ends_with(fname, ".default")
     }
-    return false
+    return str_eq(fname, "ArenaMgr.unbounded") || str_eq(fname, "ArenaMgr.default") ||
+        hir_str_ends_with(fname, ".ArenaMgr.unbounded") || hir_str_ends_with(fname, ".ArenaMgr.default")
 }
 
 // ── Borrow / Move-Flow Expression Walker ──────────────────────────────────────
@@ -993,17 +1007,13 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         let a_start = hir_i64(e.data1)
         let a_len = hir_i64(e.data2)
-        let callee_name = if e.kind == HIR_EXPR_METHOD_CALL {
-            hir.pool.sym_text(e.data0)
-        } else if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
-            hir.pool.sym_text(hir.funcs.index_get(hir_i64(e.data0)).name_sym)
-        } else {
-            ""
-        }
-        if hir_is_arena_guard_call(callee_name) {
-            bs = bs_note_arena_guard(bs)
-        } else if hir_is_arena_alloc_call(callee_name) {
-            bs = bs_note_arena_alloc(bs)
+        let callee_name = hir_resolved_callee_name(hir, e)
+        if !str_eq(callee_name, "") {
+            if hir_is_arena_guard_call(callee_name) {
+                bs = bs_note_arena_guard(bs)
+            } else if hir_is_arena_alloc_call(callee_name) {
+                bs = bs_note_arena_alloc(bs)
+            }
         }
         check_call_exclusive_loans(hir, e, a_start, a_len)
         let mut i: i64 = 0

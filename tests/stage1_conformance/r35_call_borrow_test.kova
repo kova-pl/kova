@@ -285,3 +285,88 @@ fn test_index_projection_closure_and_indirect_overlap() {
     defer hir_ind.destroy()
     assert_msg(hir_ind.diags.has_code("E0944"), "expected E0944 for indirect call with overlapping mut args")
 }
+
+// ── 3. Safe Callee Name Resolution & DefId/SymId Separation (F8-B) ───────────
+
+@test("6. instance reset() preserves W0952 guard, static ArenaMgr.unbounded() preserves W0953, unresolved method does not crash")
+fn test_callee_name_resolution_w0952_w0953_and_unresolved() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: instance `arena.reset()` resolves through DefId -> suppresses W0952; without reset -> emits W0952
+    let src_reset_ok = "package demo.r35_w0952_reset\n" +
+        "struct FakeArena { cap: i64 }\n" +
+        "impl FakeArena {\n" +
+        "    fn reset(self) -> void {}\n" +
+        "}\n" +
+        "fn with_reset(arena: FakeArena) -> i64 {\n" +
+        "    let mut total: i64 = 0\n" +
+        "    with (mem: arena) {\n" +
+        "        for i in 0..10 {\n" +
+        "            let s = \"a\" + \"b\"\n" +
+        "            total += s.len() + i\n" +
+        "            arena.reset()\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return total\n" +
+        "}\n"
+    let hir_reset = lower_source_to_hir(src_reset_ok, "r35_w0952_reset.kova", 19, empty_exp, HirTargetLayout.host_default())
+    defer hir_reset.destroy()
+    assert_no_hir_errors(hir_reset, "r35_w0952_reset")
+    assert_msg(!hir_reset.diags.has_code("W0952"), "instance arena.reset() must suppress W0952")
+
+    let src_no_reset = "package demo.r35_w0952_warn\n" +
+        "struct FakeArena { cap: i64 }\n" +
+        "fn without_reset(arena: FakeArena) -> i64 {\n" +
+        "    let mut total: i64 = 0\n" +
+        "    with (mem: arena) {\n" +
+        "        for i in 0..10 {\n" +
+        "            let s = \"a\" + \"b\"\n" +
+        "            total += s.len() + i\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return total\n" +
+        "}\n"
+    let hir_warn = lower_source_to_hir(src_no_reset, "r35_w0952_warn.kova", 20, empty_exp, HirTargetLayout.host_default())
+    defer hir_warn.destroy()
+    assert_no_hir_errors(hir_warn, "r35_w0952_warn")
+    assert_msg(hir_warn.diags.has_code("W0952"), "allocating loop in with (mem: ...) without reset must emit W0952")
+
+    // Case B: static `ArenaMgr.unbounded()` passed into `with (mem: ...)` emits W0953
+    let src_w0953 = "package demo.r35_w0953_unbounded\n" +
+        "struct ArenaMgr { cap: i64 }\n" +
+        "impl ArenaMgr {\n" +
+        "    fn unbounded() -> ArenaMgr { return ArenaMgr { cap: 0 } }\n" +
+        "}\n" +
+        "fn use_unbounded() -> i64 {\n" +
+        "    let arena = ArenaMgr.unbounded()\n" +
+        "    let n = with (mem: arena) {\n" +
+        "        1\n" +
+        "    }\n" +
+        "    return n\n" +
+        "}\n"
+    let hir_w0953 = lower_source_to_hir(src_w0953, "r35_w0953_unbounded.kova", 21, empty_exp, HirTargetLayout.host_default())
+    defer hir_w0953.destroy()
+    assert_no_hir_errors(hir_w0953, "r35_w0953_unbounded")
+    assert_msg(hir_w0953.diags.has_code("W0953"), "static ArenaMgr.unbounded() in with (mem: ...) must emit W0953")
+
+    // Case C: unresolved method call degrades safely (no crash, no bogus symbol read suppressing W0952 or triggering W0953)
+    let src_unres = "package demo.r35_unresolved_method\n" +
+        "struct FakeArena { cap: i64 }\n" +
+        "fn call_unresolved(arena: FakeArena) -> i64 {\n" +
+        "    let mut total: i64 = 0\n" +
+        "    let x = arena.nonexistent_ctor()\n" +
+        "    with (mem: x) {\n" +
+        "        for i in 0..10 {\n" +
+        "            let s = \"a\" + \"b\"\n" +
+        "            total += s.len() + i\n" +
+        "            arena.nonexistent_method()\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return total\n" +
+        "}\n"
+    let hir_unres = lower_source_to_hir(src_unres, "r35_unresolved_method.kova", 22, empty_exp, HirTargetLayout.host_default())
+    defer hir_unres.destroy()
+    assert_msg(!hir_unres.diags.has_code("W0953"), "unresolved method must not be misread as unbounded()")
+    assert_msg(hir_unres.diags.has_code("W0952"), "unresolved method must not be misread as reset() guard")
+}
