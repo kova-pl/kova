@@ -109,6 +109,8 @@ void keel_tls_sansio_ctx_destroy(keel_tls_sansio_ctx_t* ctx);
 
 /* Create a Sans-IO TLS session bound to `ctx` (retains `ctx`).
  * For client sessions, `sni_hostname` sets SNI and hostname/IP verification when verify_peer != 0.
+ * Client `sni_len` is bounded to 255 bytes (RFC 6066 SNI HostName / RFC 1035 DNS
+ * presentation limit, covering IPv4/IPv6 text literals) and must not contain NUL bytes.
  * For server sessions, `sni_hostname` is ignored (pass NULL, 0). */
 keel_tls_sansio_session_t* keel_tls_sansio_session_create(
     keel_tls_sansio_ctx_t* ctx,
@@ -132,6 +134,11 @@ int64_t keel_tls_sansio_drain_ciphertext(
     uint8_t* out, size_t cap);
 
 /* Advance the TLS handshake state machine.
+ * Handshake completion is published exclusively when this function returns
+ * KEEL_TLS_SANSIO_COMPLETE (0) after all configured peer verification checks succeed.
+ * Callers must drive step_handshake() (pumping ciphertext via drain/feed) to
+ * KEEL_TLS_SANSIO_COMPLETE before non-empty read_plaintext(), write_plaintext(),
+ * or shutdown() calls.
  * Returns:
  *   KEEL_TLS_SANSIO_COMPLETE (0)   - handshake complete
  *   KEEL_TLS_SANSIO_WANT_READ (1)  - drain pending ciphertext (if any), then feed more peer ciphertext
@@ -140,6 +147,10 @@ int64_t keel_tls_sansio_drain_ciphertext(
 int32_t keel_tls_sansio_step_handshake(keel_tls_sansio_session_t* session);
 
 /* Decrypt and read application plaintext from fed ciphertext.
+ * Non-empty reads (cap > 0) require handshake completion published by
+ * keel_tls_sansio_step_handshake(); calling before completion returns
+ * KEEL_TLS_SANSIO_ERR_STATE (and sets *out_status) without failing the session.
+ * Zero-length reads (cap == 0) on a non-failed session return 0 with KEEL_TLS_SANSIO_OK.
  * Returns:
  *   > 0 : plaintext bytes written to `out` (*out_status = KEEL_TLS_SANSIO_OK)
  *   0   : no plaintext available; inspect *out_status:
@@ -147,23 +158,29 @@ int32_t keel_tls_sansio_step_handshake(keel_tls_sansio_session_t* session);
  *           KEEL_TLS_SANSIO_WANT_READ  (need more peer ciphertext)
  *           KEEL_TLS_SANSIO_WANT_WRITE (need to drain ciphertext)
  *           KEEL_TLS_SANSIO_EOF        (peer sent clean close_notify)
- *   < 0 : fatal error (*out_status set to same negative error code) */
+ *   < 0 : fatal or state error (*out_status set to same negative error code) */
 int64_t keel_tls_sansio_read_plaintext(
     keel_tls_sansio_session_t* session,
     uint8_t* out, size_t cap,
     int32_t* out_status);
 
 /* Encrypt application plaintext into outgoing ciphertext (retrieve via drain_ciphertext).
+ * Non-empty writes (len > 0) require handshake completion published by
+ * keel_tls_sansio_step_handshake(); calling before completion returns
+ * KEEL_TLS_SANSIO_ERR_STATE (and sets *out_status) without failing the session.
+ * Zero-length writes (len == 0) on a non-failed session return 0 with KEEL_TLS_SANSIO_OK.
  * Returns:
  *   > 0 : plaintext bytes consumed (*out_status = KEEL_TLS_SANSIO_OK)
  *   0   : zero bytes consumed; inspect *out_status (OK if len == 0, WANT_READ, or WANT_WRITE)
- *   < 0 : fatal error (*out_status set to same negative error code) */
+ *   < 0 : fatal or state error (*out_status set to same negative error code) */
 int64_t keel_tls_sansio_write_plaintext(
     keel_tls_sansio_session_t* session,
     const uint8_t* data, size_t len,
     int32_t* out_status);
 
 /* Initiate or advance clean TLS close_notify shutdown.
+ * Requires handshake completion published by keel_tls_sansio_step_handshake();
+ * calling before completion returns KEEL_TLS_SANSIO_ERR_STATE without failing the session.
  * Returns:
  *   KEEL_TLS_SANSIO_COMPLETE (0)   - bidirectional close_notify complete
  *   KEEL_TLS_SANSIO_WANT_READ (1)  - drain close_notify and feed peer's close_notify
@@ -171,7 +188,8 @@ int64_t keel_tls_sansio_write_plaintext(
  *   < 0                            - error */
 int32_t keel_tls_sansio_shutdown(keel_tls_sansio_session_t* session);
 
-/* Returns 1 if handshake is complete, 0 if in progress, or < 0 if session is NULL. */
+/* Returns 1 if keel_tls_sansio_step_handshake() has published handshake completion,
+ * 0 otherwise, or < 0 if session is NULL. */
 int32_t keel_tls_sansio_is_handshake_complete(const keel_tls_sansio_session_t* session);
 
 /* Returns KEEL_TLS_SANSIO_VER_1_2 (0x0303), KEEL_TLS_SANSIO_VER_1_3 (0x0304),

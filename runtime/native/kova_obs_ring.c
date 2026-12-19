@@ -17,6 +17,7 @@
 #include <windows.h>
 #include <sddl.h>
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -241,7 +242,71 @@ static size_t kova_obs_bytes(uint32_t capacity) {
     return sizeof(kova_obs_ring_header_t) + capacity * sizeof(kova_obs_record_t);
 }
 
+#ifdef __linux__
+typedef enum {
+    KOVA_OBS_RESERVE_OK = 0,
+    KOVA_OBS_RESERVE_NO_SPACE,
+    KOVA_OBS_RESERVE_UNSUPPORTED,
+    KOVA_OBS_RESERVE_IO_ERROR,
+} kova_obs_reserve_status_t;
+
+static kova_obs_reserve_status_t kova_obs_classify_reserve_errno(int err) {
+    switch (err) {
+    case ENOSPC:
+    case EDQUOT:
+    case EFBIG:
+    case ENOMEM:
+        return KOVA_OBS_RESERVE_NO_SPACE;
+    case EOPNOTSUPP:
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+    case ENOTSUP:
+#endif
+    case ENOSYS:
+        return KOVA_OBS_RESERVE_UNSUPPORTED;
+    default:
+        return KOVA_OBS_RESERVE_IO_ERROR;
+    }
+}
+
+static kova_obs_reserve_status_t kova_obs_zero_fill_linux(int fd, size_t bytes) {
+    static const uint8_t zeros[4096];
+    size_t offset = 0;
+    while (offset < bytes) {
+        size_t chunk = bytes - offset;
+        if (chunk > sizeof(zeros))
+            chunk = sizeof(zeros);
+        ssize_t written;
+        do {
+            written = pwrite(fd, zeros, chunk, (off_t)offset);
+        } while (written < 0 && errno == EINTR);
+        if (written < 0)
+            return kova_obs_classify_reserve_errno(errno);
+        if (written == 0)
+            return KOVA_OBS_RESERVE_IO_ERROR;
+        offset += (size_t)written;
+    }
+    return KOVA_OBS_RESERVE_OK;
+}
+
+static kova_obs_reserve_status_t kova_obs_reserve_linux(int fd, size_t bytes) {
+    if (!bytes || (off_t)bytes <= 0 || (size_t)(off_t)bytes != bytes)
+        return KOVA_OBS_RESERVE_IO_ERROR;
+    int rc;
+    do {
+        rc = fallocate(fd, 0, 0, (off_t)bytes);
+    } while (rc < 0 && errno == EINTR);
+    if (rc == 0)
+        return KOVA_OBS_RESERVE_OK;
+    kova_obs_reserve_status_t status = kova_obs_classify_reserve_errno(errno);
+    if (status == KOVA_OBS_RESERVE_UNSUPPORTED)
+        return kova_obs_zero_fill_linux(fd, bytes);
+    return status;
+}
+#endif
+
 static bool kova_obs_map(kova_obs_mapping_t *m, uint32_t id, size_t bytes) {
+    m->hdr = NULL;
+    m->path[0] = '\0';
     const char *dir = getenv("KOVA_OBS_RING_DIR");
 #ifdef _WIN32
     char tmp[MAX_PATH + 1];
@@ -264,8 +329,10 @@ static bool kova_obs_map(kova_obs_mapping_t *m, uint32_t id, size_t bytes) {
 #endif
     int n = snprintf(m->path, sizeof(m->path), "%s/kova_obs_%lu_%llu_%u_%u.kobs", dir, pid,
                      (unsigned long long)kova_obs_incarnation, kova_obs_epoch, id);
-    if (n < 0 || (size_t)n >= sizeof(m->path))
+    if (n < 0 || (size_t)n >= sizeof(m->path)) {
+        m->path[0] = '\0';
         return false;
+    }
 #ifdef _WIN32
     PSECURITY_DESCRIPTOR sd;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorA("D:P(A;;GA;;;OW)", SDDL_REVISION_1, &sd, NULL))
@@ -286,16 +353,26 @@ static bool kova_obs_map(kova_obs_mapping_t *m, uint32_t id, size_t bytes) {
         DeleteFileA(m->path);
 #else
     int fd = open(m->path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0)
+    if (fd < 0) {
+        m->path[0] = '\0';
         return false;
-    if (ftruncate(fd, (off_t)bytes) == 0) {
+    }
+    bool reserved = false;
+#ifdef __linux__
+    reserved = kova_obs_reserve_linux(fd, bytes) == KOVA_OBS_RESERVE_OK;
+#else
+    reserved = ftruncate(fd, (off_t)bytes) == 0;
+#endif
+    if (reserved) {
         void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (p != MAP_FAILED)
             m->hdr = p;
     }
     close(fd);
-    if (!m->hdr)
+    if (!m->hdr) {
         unlink(m->path);
+        m->path[0] = '\0';
+    }
 #endif
     return m->hdr != NULL;
 }
