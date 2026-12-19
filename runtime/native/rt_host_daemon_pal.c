@@ -47,6 +47,7 @@ void *kd_bridge_symbol(const char *name) {
 #elif !defined(_WIN32)
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -60,6 +61,23 @@ void *kd_bridge_symbol(const char *name) {
 #ifdef __APPLE__
 #include <libproc.h>
 #endif
+
+static int kd_valid_io_size(int64_t size) {
+    return size >= 0 && (uint64_t)size <= (uint64_t)SIZE_MAX &&
+           (uint64_t)size <= (uint64_t)SSIZE_MAX;
+}
+
+static int kd_valid_pid(int64_t pid, pid_t *out) {
+    if (pid <= 1) return 0;
+    if (sizeof(pid_t) < sizeof(int64_t)) {
+        uint64_t max_pid = ((uint64_t)1 << (sizeof(pid_t) * CHAR_BIT - 1)) - 1;
+        if ((uint64_t)pid > max_pid) return 0;
+    }
+    pid_t narrowed = (pid_t)pid;
+    if (narrowed <= 1 || (int64_t)narrowed != pid) return 0;
+    if (out) *out = narrowed;
+    return 1;
+}
 
 int kova_pal_host_posix(void) { return 1; }
 
@@ -92,7 +110,11 @@ fail:
 }
 
 int64_t kd_chunk(int fd, void *buf, int64_t size) {
-    return recv(fd, buf, (size_t)size, MSG_DONTWAIT);
+    if (!kd_valid_io_size(size) || (size > 0 && !buf)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return (int64_t)recv(fd, buf, (size_t)size, MSG_DONTWAIT);
 }
 int kd_output(int fd, const char *buf, int64_t size) {
     while (size > 0) {
@@ -130,7 +152,11 @@ int kova_pal_symlink(const char *target, const char *path) {
     return symlink(target, path);
 }
 int64_t kova_pal_readlink(const char *path, void *buf, int64_t size) {
-    return readlink(path, buf, (size_t)size);
+    if (!path || !kd_valid_io_size(size) || (size > 0 && !buf)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return (int64_t)readlink(path, buf, (size_t)size);
 }
 
 int kd_peer(int fd) {
@@ -184,10 +210,10 @@ int64_t kd_rss_bytes(int64_t pid) {
 }
 
 void kd_kill_pgroup(int64_t pid, int sig) {
-    if (pid > 1) {
-        kill(-(pid_t)pid, sig);
-        if (sig == SIGKILL) while (waitpid((pid_t)pid, NULL, 0) < 0 && errno == EINTR) {}
-    }
+    pid_t target;
+    if (!kd_valid_pid(pid, &target)) return;
+    kill(-target, sig);
+    if (sig == SIGKILL) while (waitpid(target, NULL, 0) < 0 && errno == EINTR) {}
 }
 
 int kd_ready_fd(int fd) {
@@ -285,14 +311,23 @@ int64_t kd_spawn_worker(const char *path, uintptr_t argv, uintptr_t env, int *fd
 
 // The packed arguments are owned by the caller until posix_spawn returns.
 int64_t kova_pal_child_spawn(char *args, size_t size, size_t argc, int *fds) {
-    if (!argc || argc > size || args[size - 1] || argc >= SIZE_MAX / sizeof(char *)) return -1;
+    if (!args || !fds || !size || !argc || argc > size || args[size - 1] ||
+        argc >= SIZE_MAX / sizeof(char *)) {
+        errno = EINVAL;
+        return -1;
+    }
     char **argv = calloc(argc + 1, sizeof *argv);
     if (!argv) return -1;
     size_t pos = 0;
     for (size_t i = 0; i < argc; ++i) {
-        if (pos >= size) { free(argv); return -1; }
+        if (pos >= size) { free(argv); errno = EINVAL; return -1; }
         argv[i] = args + pos;
         pos += strlen(argv[i]) + 1;
+    }
+    if (pos != size || !argv[0][0]) {
+        free(argv);
+        errno = EINVAL;
+        return -1;
     }
     extern char **environ;
     int64_t pid = spawn_group(argv[0], (uintptr_t)argv, (uintptr_t)environ, fds, 1);
@@ -301,16 +336,24 @@ int64_t kova_pal_child_spawn(char *args, size_t size, size_t argc, int *fds) {
 }
 
 int kova_pal_child_signal(int64_t pid, int group) {
-    if (pid <= 1) return -1;
-    return kill(group ? -(pid_t)pid : (pid_t)pid, SIGKILL);
+    pid_t target;
+    if (!kd_valid_pid(pid, &target)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return kill(group ? -target : target, SIGKILL);
 }
 
 // -2 running, -1 error, otherwise shell-compatible exit status.
 int kova_pal_child_status(int64_t pid, int block) {
-    if (pid <= 1) return -1;
+    pid_t target;
+    if (!kd_valid_pid(pid, &target)) {
+        errno = EINVAL;
+        return -1;
+    }
     int status;
     pid_t rc;
-    do { rc = waitpid((pid_t)pid, &status, block ? 0 : WNOHANG); }
+    do { rc = waitpid(target, &status, block ? 0 : WNOHANG); }
     while (rc < 0 && errno == EINTR);
     if (!rc) return -2;
     if (rc < 0) return -1;
