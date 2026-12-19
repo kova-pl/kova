@@ -74,6 +74,75 @@ fn sse_strip_leading_bom(text: String) -> String {
     return text
 }
 
+fn sse_bytes_has_leading_bom(address: i64, size: i64) -> bool {
+    return size >= 3 &&
+        scan_byte(address, 0) == 239 &&
+        scan_byte(address, 1) == 187 &&
+        scan_byte(address, 2) == 191
+}
+
+fn sse_bytes_valid_utf8(address: i64, start: i64, end: i64) -> bool {
+    let mut index = start
+    while index < end {
+        let first = scan_byte(address, index)
+        if first < 128 {
+            index += 1
+            continue
+        }
+        if first < 194 || first > 244 {
+            return false
+        }
+        let width = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+        if index + width > end {
+            return false
+        }
+        let mut code = first & (127 >> width)
+        let mut offset = 1
+        while offset < width {
+            let next = scan_byte(address, index + offset)
+            if next < 128 || next > 191 {
+                return false
+            }
+            code = code * 64 + next - 128
+            offset += 1
+        }
+        if (width == 3 && code < 2048) || (width == 4 && code < 65536) ||
+            (code >= 55296 && code <= 57343) || code > 1114111 {
+            return false
+        }
+        index += width
+    }
+    return true
+}
+
+fn sse_bytes_is_nul_id(address: i64, start: i64, end: i64) -> bool {
+    if start >= end || scan_byte(address, start) == 58 {
+        return false
+    }
+    let mut colon = start + 1
+    while colon < end && scan_byte(address, colon) != 58 {
+        colon += 1
+    }
+    if colon - start != 2 || scan_byte(address, start) != 105 || scan_byte(address, start + 1) != 100 {
+        return false
+    }
+    if colon >= end {
+        return false
+    }
+    let mut val_start = colon + 1
+    if val_start < end && scan_byte(address, val_start) == 32 {
+        val_start += 1
+    }
+    let mut index = val_start
+    while index < end {
+        if scan_byte(address, index) == 0 {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
+
 fn sse_append_bytes(mut out: Bytes, slice: []u8) -> void {
     out.append(slice) catch { assert_msg(false, "sse buffer allocation failed") }
 }
@@ -281,6 +350,24 @@ impl SseReader {
         defer pending.drop()
         let mut remaining = self.max_event_bytes
         while self.read_line(mut line, remaining)? {
+            let line_len = line.len()
+            if line_len > 0 {
+                let address = http_bytes_address(line.as_slice())
+                let content_start = if self.first_line && sse_bytes_has_leading_bom(address, line_len) {
+                    3
+                } else {
+                    0
+                }
+                if sse_bytes_is_nul_id(address, content_start, line_len) {
+                    if !sse_bytes_valid_utf8(address, content_start, line_len) {
+                        return Err(HttpErr.Malformed)
+                    }
+                    self.first_line = false
+                    if line_len >= remaining { return Err(HttpErr.MessageTooLarge) }
+                    remaining -= line_len + 1
+                    continue
+                }
+            }
             let mut text = line.to_str() catch { return Err(HttpErr.Malformed) }
             if self.first_line {
                 self.first_line = false
@@ -290,8 +377,8 @@ impl SseReader {
                 if pending.has_fields { return Ok(Some(pending.take_event())) }
                 remaining = self.max_event_bytes
             } else {
-                if line.len() >= remaining { return Err(HttpErr.MessageTooLarge) }
-                remaining -= line.len() + 1
+                if line_len >= remaining { return Err(HttpErr.MessageTooLarge) }
+                remaining -= line_len + 1
                 pending.field(text)
             }
         }
@@ -337,6 +424,17 @@ fn sse_span_eq(raw: String, start: i64, end: i64, expected: String) -> bool {
         i += 1
     }
     return true
+}
+
+fn sse_span_has_nul(raw: String, start: i64, end: i64) -> bool {
+    let mut index = start
+    while index < end {
+        if http_byte(raw, index) == 0 {
+            return true
+        }
+        index += 1
+    }
+    return false
 }
 
 @unique
@@ -414,6 +512,9 @@ impl SseFields {
         } else if sse_span_eq(raw, start, colon, "event") {
             self.event = if val_start < end { http_slice(raw, val_start, end) } else { "" }
         } else if sse_span_eq(raw, start, colon, "id") {
+            if sse_span_has_nul(raw, val_start, end) {
+                return
+            }
             self.id = if val_start < end { http_slice(raw, val_start, end) } else { "" }
         } else if sse_span_eq(raw, start, colon, "retry") {
             let Some(retry) = sse_parse_retry_span(raw, val_start, end) else { return }
