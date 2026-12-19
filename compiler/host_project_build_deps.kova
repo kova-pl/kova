@@ -834,17 +834,16 @@ fn hpb_compile_prerequisite(project: HpbProject, script: HpbScript, id: i64) -> 
     view.loaded = DomainVec[String].new()
     view.modules = DomainVec[HpbOverlay].new()
     view.children = DomainVec[i64].new()
+    view.active = DomainVec[i64].new()
+    view.active.push(0)
+    view.link_args = DomainVec[String].new()
     let loaded = view.loaded
     let modules = view.modules
     let children = view.children
-    defer { loaded.drop(); modules.drop(); children.drop() }
+    let active = view.active
+    let link_args = view.link_args
+    defer { loaded.drop(); modules.drop(); children.drop(); active.drop(); link_args.drop() }
     hpb_script_modules(view, script, step)?
-    let handle = hpb_store(view)?
-    defer { unsafe { free(handle) } }
-    let testing = step.kind == "test"
-    let artifact = compile(source, handle, step.target, if testing { 1 } else { 0 })
-    if artifact == "" { return Err("failed to compile build prerequisite " + step.name) }
-
     let output = host_path_join(hpb_script_generated(project, script)?, step.output)
     hpb_mkdir(host_path_dirname(output))?
     let mut link = hpb_new_link()
@@ -855,6 +854,20 @@ fn hpb_compile_prerequisite(project: HpbProject, script: HpbScript, id: i64) -> 
     hpb_native_dependencies(view, step.target, hpb_cache(project, "")?, link)?
     let archive = step.kind == "lib" && !step.shared
     let args = hpb_link_text(link, "", archive)?
+    view.output = output
+    view.library_output = if archive { 1 } else if step.shared { 2 } else { 0 }
+    view.link_args.push(args)
+    let handle = hpb_store(view)?
+    defer { unsafe { free(handle) } }
+    let testing = step.kind == "test"
+    let artifact = compile(source, handle, step.target, if testing { 1 } else { 0 })
+    if artifact == "" { return Err("failed to compile build prerequisite " + step.name) }
+    if build_text_starts(artifact, "built-file:") {
+        let built_path = str_slice(artifact, 11, artifact.len())
+        if !hpb_is_file(built_path) { return Err("failed to link build prerequisite " + step.name) }
+        return Ok(void)
+    }
+
     let opt = if step.optimize == "release_small" { 4 }
         else if step.optimize == "release_fast" || step.optimize == "release_safe" { 3 } else { 0 }
     if !build_text_starts(artifact, "cbpir-file:") {
