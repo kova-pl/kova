@@ -46,6 +46,7 @@ struct MemNode {
     kind: FileKind,
     parent_index: i64,
     data: Bytes,
+    open_handles: i64,
     removed: bool,
 }
 
@@ -210,6 +211,7 @@ fn mem_new_node(name: String, kind: FileKind, parent_index: i64) -> Result[MemNo
         kind: kind,
         parent_index: parent_index,
         data: move data,
+        open_handles: 0,
         removed: false,
     })
 }
@@ -430,7 +432,10 @@ impl MemFs {
             writable: options.write,
             closed: false,
         })
-        return FileToken.from_token(self.generation * MEM_HANDLE_STRIDE + self.file_handles.len())
+        let token = self.generation * MEM_HANDLE_STRIDE + self.file_handles.len()
+        let mut node = self.nodes.as_mut_slice()[node_index..node_index + 1]
+        node[0].open_handles += 1
+        return FileToken.from_token(token)
     }
 
     fn add_dir_handle(mut self, node_index: i64) -> Result[Dir, FsErr] {
@@ -603,6 +608,10 @@ impl MemFs {
             return Err(FsErr.NotAFile)
         }
         node[0].removed = true
+        if node[0].open_handles == 0 {
+            let empty = Bytes.new()
+            node[0].data = move empty
+        }
         return Ok(void)
     }
 
@@ -718,10 +727,28 @@ impl MemFs {
         return Ok(size)
     }
 
+    fn close_file_slot(mut self, slot: i64) -> Option[i64] {
+        let mut handles = self.file_handles.as_mut_slice()
+        if handles[slot].closed {
+            return None
+        }
+        handles[slot].closed = true
+        return Some(handles[slot].node_index)
+    }
+
     fn mem_close_file(mut self, file: FileToken) -> Result[void, FsErr] {
         let slot = self.file_slot_any(file)?
-        let mut handles = self.file_handles.as_mut_slice()
-        handles[slot].closed = true
+        let Some(node_index) = self.close_file_slot(slot) else {
+            return Ok(void)
+        }
+        let mut node = self.nodes.as_mut_slice()[node_index..node_index + 1]
+        if node[0].open_handles > 0 {
+            node[0].open_handles -= 1
+        }
+        if node[0].removed && node[0].open_handles == 0 {
+            let empty = Bytes.new()
+            node[0].data = move empty
+        }
         return Ok(void)
     }
 

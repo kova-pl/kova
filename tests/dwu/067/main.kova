@@ -115,6 +115,25 @@ fn d067_byte_buffer(text: String) -> Bytes {
     }
 }
 
+fn d067_filled_bytes(size: i64, byte: u8) -> Bytes {
+    let mut out = match Bytes.try_with_capacity(size) {
+        Ok(move value) => value,
+        Err(_) => {
+            assert_msg(false, "filled byte allocation failed")
+            Bytes.new()
+        },
+    }
+    out.set_len(size)
+    let mut index = 0
+    while index < size {
+        out.set(index, byte) catch {
+            assert_msg(false, "filled byte write failed")
+        }
+        index += 1
+    }
+    return out
+}
+
 fn d067_expect_bytes(actual: Result[Bytes, FsErr]) -> Bytes {
     return match actual {
         Ok(value) => value,
@@ -977,6 +996,87 @@ fn check_failed_create_leaves_no_entry() -> void {
     assert_msg(allowed > 0, "expected to inject a create allocation failure")
 }
 
+fn check_reclaim_unlinked_file_buffers() -> void {
+    let base_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let base_handles = unsafe { keel_rt_audit_live_handles() }
+    let payload_size = 65536
+    let payload_a = d067_filled_bytes(payload_size, 65)
+    let payload_b = d067_filled_bytes(payload_size, 66)
+    let mut fs = d067_expect_mem(MemFs.create(76))
+    let after_create_bytes = unsafe { keel_rt_audit_live_bytes() }
+
+    let closed_first = d067_expect_file(
+        fs.open(PathView.posix("closed-before-remove.bin"), d067_options_create_rw()),
+    )
+    assert_eq(d067_expect_i64(fs.write_at(closed_first, 0, payload_a)), payload_size)
+    let live_with_first = unsafe { keel_rt_audit_live_bytes() }
+    assert_msg(
+        live_with_first >= after_create_bytes + payload_size,
+        "expected large file payload to increase live bytes",
+    )
+    d067_expect_void(fs.close_file(closed_first))
+    assert_msg(
+        unsafe { keel_rt_audit_live_bytes() } >= after_create_bytes + payload_size,
+        "closing a linked file must keep its payload",
+    )
+    d067_expect_void(fs.remove_file(PathView.posix("closed-before-remove.bin")))
+    let after_first_remove = unsafe { keel_rt_audit_live_bytes() }
+    assert_msg(
+        live_with_first - after_first_remove >= payload_size,
+        "removing a closed file must reclaim its payload immediately",
+    )
+
+    let shared_path = PathView.posix("unlinked-shared.bin")
+    let handle_a = d067_expect_file(fs.open(shared_path, d067_options_create_rw()))
+    let handle_b = d067_expect_file(fs.open(shared_path, d067_options_create_rw()))
+    assert_eq(d067_expect_i64(fs.write_at(handle_a, 0, payload_b)), payload_size)
+    let live_with_shared = unsafe { keel_rt_audit_live_bytes() }
+    assert_msg(
+        live_with_shared >= after_first_remove + payload_size,
+        "expected second large file payload to increase live bytes",
+    )
+
+    d067_expect_void(fs.remove_file(shared_path))
+    assert_msg(
+        unsafe { keel_rt_audit_live_bytes() } >= after_first_remove + payload_size,
+        "removing a file with open handles must retain its payload",
+    )
+
+    let replacement = d067_expect_file(fs.open(shared_path, OpenOptions.create_new()))
+    assert_eq(d067_expect_i64(fs.d067_write_text(replacement, 0, "fresh")), 5)
+    d067_expect_bytes_text(fs.read_at(replacement, 0, 5), "fresh")
+    d067_expect_bytes_text(fs.read_at(handle_a, 0, 4), "BBBB")
+    d067_expect_bytes_text(fs.read_at(handle_b, 0, 4), "BBBB")
+
+    d067_expect_void(fs.close_file(handle_a))
+    d067_expect_void(fs.close_file(handle_a))
+    d067_expect_error(fs.read_at(handle_a, 0, 1), FsErr.Closed)
+    d067_expect_bytes_text(fs.read_at(handle_b, 0, 4), "BBBB")
+    assert_eq(d067_expect_i64(fs.d067_write_text(handle_b, 0, "TAIL")), 4)
+    d067_expect_bytes_text(fs.read_at(handle_b, 0, 6), "TAILBB")
+    d067_expect_bytes_text(fs.read_at(replacement, 0, 5), "fresh")
+
+    let before_last_close = unsafe { keel_rt_audit_live_bytes() }
+    d067_expect_void(fs.close_file(handle_b))
+    let after_last_close = unsafe { keel_rt_audit_live_bytes() }
+    assert_msg(
+        before_last_close - after_last_close >= payload_size,
+        "closing the last handle of an unlinked file must reclaim its payload",
+    )
+    d067_expect_void(fs.close_file(handle_b))
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, after_last_close)
+
+    d067_expect_bytes_text(fs.read_at(replacement, 0, 5), "fresh")
+    d067_expect_void(fs.close_file(replacement))
+    d067_expect_void(fs.remove_file(shared_path))
+
+    fs.drop()
+    payload_b.drop()
+    payload_a.drop()
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, base_bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, base_handles)
+}
+
 fn check_destroy_releases_allocations() -> void {
     let bytes = unsafe { keel_rt_audit_live_bytes() }
     let handles = unsafe { keel_rt_audit_live_handles() }
@@ -1009,6 +1109,7 @@ fn main() -> i64 {
     check_constructor_allocation_failures()
     check_failed_truncate_keeps_contents()
     check_failed_create_leaves_no_entry()
+    check_reclaim_unlinked_file_buffers()
     check_destroy_releases_allocations()
     println("dwu-067 deterministic mem fs PASS")
     return 0
