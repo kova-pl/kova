@@ -238,6 +238,10 @@ static bool frame_equals(const char* raw, const char* expected) {
 int64_t keel_test_http_frame_length(int64_t handle, int64_t limit, int32_t mode);
 int64_t kova_http_step_scan_next(int64_t handle, int32_t header, int64_t limit,
                                  int64_t* out_fd, uint32_t* out_events, uint64_t* out_deadline);
+int64_t kova_http_step_send_parts(int64_t handle, const void* head, int64_t head_size,
+                                  const void* body, int64_t body_size,
+                                  int64_t* sent_inout, int64_t* out_fd,
+                                  uint32_t* out_events, uint64_t* out_deadline);
 
 static const char* receive_frame(int64_t wire, int64_t limit, int32_t mode) {
     const int64_t count = keel_test_http_frame_length(wire, limit, mode);
@@ -1355,6 +1359,323 @@ static void test_https(const certs_t* certs, const char* host, const char* ca, b
     close_peers(&peers);
 }
 
+typedef struct {
+#ifdef _WIN32
+    HANDLE event;
+#else
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    bool signaled;
+#endif
+} tls_send_gate_t;
+
+static void tls_send_gate_init(tls_send_gate_t* gate) {
+#ifdef _WIN32
+    gate->event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    require(gate->event != NULL, "create TLS send test gate");
+#else
+    gate->signaled = false;
+    require(pthread_mutex_init(&gate->mutex, NULL) == 0, "init TLS send test mutex");
+    require(pthread_cond_init(&gate->cond, NULL) == 0, "init TLS send test cond");
+#endif
+}
+
+static void tls_send_gate_signal(tls_send_gate_t* gate) {
+#ifdef _WIN32
+    require(SetEvent(gate->event) != 0, "signal TLS send test gate");
+#else
+    pthread_mutex_lock(&gate->mutex);
+    gate->signaled = true;
+    pthread_cond_signal(&gate->cond);
+    pthread_mutex_unlock(&gate->mutex);
+#endif
+}
+
+static void tls_send_gate_wait(tls_send_gate_t* gate) {
+#ifdef _WIN32
+    require(WaitForSingleObject(gate->event, INFINITE) == WAIT_OBJECT_0, "wait TLS send test gate");
+#else
+    pthread_mutex_lock(&gate->mutex);
+    while (!gate->signaled) {
+        require(pthread_cond_wait(&gate->cond, &gate->mutex) == 0, "wait TLS send test cond");
+    }
+    pthread_mutex_unlock(&gate->mutex);
+#endif
+}
+
+static void tls_send_gate_destroy(tls_send_gate_t* gate) {
+#ifdef _WIN32
+    CloseHandle(gate->event);
+#else
+    pthread_cond_destroy(&gate->cond);
+    pthread_mutex_destroy(&gate->mutex);
+#endif
+}
+
+static void set_socket_buffer(int64_t fd, int option, int size) {
+#ifdef _WIN32
+    require(setsockopt((SOCKET)fd, SOL_SOCKET, option, (const char*)&size, sizeof(size)) == 0,
+            "configure TLS test socket buffer");
+#else
+    require(setsockopt((int)fd, SOL_SOCKET, option, &size, sizeof(size)) == 0,
+            "configure TLS test socket buffer");
+#endif
+}
+
+typedef struct {
+    int64_t* fd;
+    const certs_t* certs;
+    uint64_t deadline;
+    size_t expected_total;
+    size_t read_chunk;
+    long initial_delay_us;
+    long step_delay_us;
+    bool stall_only;
+    const char* expected_head;
+    size_t expected_head_len;
+    char expected_fill;
+    tls_send_gate_t* release_gate;
+} https_send_server_t;
+
+static void serve_https_send_test(void* arg) {
+    const https_send_server_t* server = arg;
+    const int64_t tls = keel_tls_accept_fd(*server->fd, server->certs->cert, server->certs->key, server->deadline);
+    require(tls > 0, "TLS send test server handshake");
+    *server->fd = -1;
+
+    if (server->stall_only) {
+        tls_send_gate_wait(server->release_gate);
+        (void)keel_tls_close(tls, 1);
+        return;
+    }
+
+    if (server->initial_delay_us > 0) {
+        sleep_us(server->initial_delay_us);
+    }
+
+    char* chunk = malloc(server->read_chunk);
+    require(chunk != NULL, "allocate TLS send test receive buffer");
+    size_t received = 0;
+    while (received < server->expected_total) {
+        size_t want = server->expected_total - received;
+        if (want > server->read_chunk) want = server->read_chunk;
+        const int64_t count = keel_tls_read(tls, chunk, (int64_t)want, server->deadline);
+        require(count > 0, "read TLS partial-write payload");
+        for (int64_t i = 0; i < count; ++i) {
+            const size_t pos = received + (size_t)i;
+            const char expected = pos < server->expected_head_len
+                                      ? server->expected_head[pos]
+                                      : server->expected_fill;
+            require(chunk[i] == expected, "TLS partial-write payload byte matches");
+        }
+        received += (size_t)count;
+        if (received < server->expected_total && server->step_delay_us > 0) {
+            sleep_us(server->step_delay_us);
+        }
+    }
+    free(chunk);
+    (void)keel_tls_close(tls, server->deadline);
+}
+
+static void test_https_send_partial_write_refresh(const certs_t* certs, bool use_step) {
+    const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n";
+    const size_t head_len = sizeof(head) - 1;
+    const size_t body_size = 1024 * 1024;
+    const int64_t expected_total = (int64_t)(head_len + body_size);
+    const uint64_t idle_ns = 100 * 1000000ULL;
+    char* body = malloc(body_size);
+    require(body != NULL, "allocate TLS partial-write body");
+    memset(body, 't', body_size);
+
+    peers_t peers = open_peers();
+    set_socket_buffer(peers.client, SO_SNDBUF, 4096);
+    set_socket_buffer(peers.server, SO_RCVBUF, 4096);
+    const uint64_t deadline = keel_monotonic_now_ns() + 10 * second;
+    https_send_server_t server = {
+        .fd = &peers.server,
+        .certs = certs,
+        .deadline = deadline,
+        .expected_total = (size_t)expected_total,
+        .read_chunk = 16384,
+        .initial_delay_us = 0,
+        .step_delay_us = 10000,
+        .stall_only = false,
+        .expected_head = head,
+        .expected_head_len = head_len,
+        .expected_fill = 't',
+        .release_gate = NULL,
+    };
+    worker_t worker;
+    start_worker(&worker, serve_https_send_test, &server);
+
+    const int64_t tls = keel_tls_connect_fd(peers.client, "localhost", certs->ca, deadline);
+    require(tls > 0, "verified TLS client handshake for partial-write refresh test");
+    const int64_t wire = open_wire(&peers.client, tls);
+    keel_http_wire_timeouts(wire, second, idle_ns);
+
+    const uint64_t start_ns = keel_monotonic_now_ns();
+    int64_t sent = 0;
+    if (use_step) {
+        int64_t step_sent = 0;
+        int64_t out_fd = -1;
+        uint32_t out_events = 0;
+        uint64_t out_deadline = 0;
+        sent = kova_http_step_send_parts(wire, head, (int64_t)head_len, body, (int64_t)body_size,
+                                         &step_sent, &out_fd, &out_events, &out_deadline);
+    } else {
+        sent = keel_http_wire_send_parts(wire, head, (int64_t)head_len, body, (int64_t)body_size);
+    }
+    const uint64_t elapsed_ns = keel_monotonic_now_ns() - start_ns;
+    require(sent == expected_total, "TLS partial writes refresh idle deadline and send full payload");
+    require(elapsed_ns > 2 * idle_ns, "TLS partial-write transfer exceeded 2x idle timeout");
+
+    join_worker(&worker);
+    keel_http_wire_destroy(wire);
+    close_peers(&peers);
+    free(body);
+}
+
+static void test_https_send_stalled_timeout(const certs_t* certs) {
+    const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\n\r\n";
+    const size_t head_len = sizeof(head) - 1;
+    const size_t body_size = 2 * 1024 * 1024;
+    const uint64_t idle_ns = 80 * 1000000ULL;
+    char* body = malloc(body_size);
+    require(body != NULL, "allocate TLS stalled-send body");
+    memset(body, 's', body_size);
+
+    tls_send_gate_t release_gate;
+    tls_send_gate_init(&release_gate);
+    peers_t peers = open_peers();
+    set_socket_buffer(peers.client, SO_SNDBUF, 4096);
+    set_socket_buffer(peers.server, SO_RCVBUF, 4096);
+    const uint64_t deadline = keel_monotonic_now_ns() + 10 * second;
+    https_send_server_t server = {
+        .fd = &peers.server,
+        .certs = certs,
+        .deadline = deadline,
+        .expected_total = 0,
+        .read_chunk = 0,
+        .initial_delay_us = 0,
+        .step_delay_us = 0,
+        .stall_only = true,
+        .expected_head = NULL,
+        .expected_head_len = 0,
+        .expected_fill = 0,
+        .release_gate = &release_gate,
+    };
+    worker_t worker;
+    start_worker(&worker, serve_https_send_test, &server);
+
+    const int64_t tls = keel_tls_connect_fd(peers.client, "localhost", certs->ca, deadline);
+    require(tls > 0, "verified TLS client handshake for stalled-send timeout test");
+    const int64_t wire = open_wire(&peers.client, tls);
+    keel_http_wire_timeouts(wire, second, idle_ns);
+
+    const int64_t sent = keel_http_wire_send_parts(wire, head, (int64_t)head_len,
+                                                   body, (int64_t)body_size);
+    require(sent == KEEL_HTTP_TIMED_OUT, "stalled TLS send returns KEEL_HTTP_TIMED_OUT");
+
+    tls_send_gate_signal(&release_gate);
+    keel_http_wire_destroy(wire);
+    join_worker(&worker);
+    tls_send_gate_destroy(&release_gate);
+    close_peers(&peers);
+    free(body);
+}
+
+static void test_https_send_idle_disabled(const certs_t* certs) {
+    const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 524288\r\n\r\n";
+    const size_t head_len = sizeof(head) - 1;
+    const size_t body_size = 512 * 1024;
+    const int64_t expected_total = (int64_t)(head_len + body_size);
+    char* body = malloc(body_size);
+    require(body != NULL, "allocate TLS idle-disabled body");
+    memset(body, 'z', body_size);
+
+    peers_t peers = open_peers();
+    set_socket_buffer(peers.client, SO_SNDBUF, 4096);
+    set_socket_buffer(peers.server, SO_RCVBUF, 4096);
+    const uint64_t deadline = keel_monotonic_now_ns() + 10 * second;
+    https_send_server_t server = {
+        .fd = &peers.server,
+        .certs = certs,
+        .deadline = deadline,
+        .expected_total = (size_t)expected_total,
+        .read_chunk = 32768,
+        .initial_delay_us = 200000,
+        .step_delay_us = 0,
+        .stall_only = false,
+        .expected_head = head,
+        .expected_head_len = head_len,
+        .expected_fill = 'z',
+        .release_gate = NULL,
+    };
+    worker_t worker;
+    start_worker(&worker, serve_https_send_test, &server);
+
+    const int64_t tls = keel_tls_connect_fd(peers.client, "localhost", certs->ca, deadline);
+    require(tls > 0, "verified TLS client handshake for idle-disabled test");
+    const int64_t wire = open_wire(&peers.client, tls);
+    keel_http_wire_timeouts(wire, second, 0);
+
+    const int64_t sent = keel_http_wire_send_parts(wire, head, (int64_t)head_len,
+                                                   body, (int64_t)body_size);
+    require(sent == expected_total, "TLS send with idle_ns == 0 completes without idle timeout");
+
+    join_worker(&worker);
+    keel_http_wire_destroy(wire);
+    close_peers(&peers);
+    free(body);
+}
+
+static void test_https_send_empty_parts(const certs_t* certs) {
+    const char expected[] = "bodyhead";
+    peers_t peers = open_peers();
+    const uint64_t deadline = keel_monotonic_now_ns() + 5 * second;
+    https_send_server_t server = {
+        .fd = &peers.server,
+        .certs = certs,
+        .deadline = deadline,
+        .expected_total = sizeof(expected) - 1,
+        .read_chunk = 32,
+        .initial_delay_us = 0,
+        .step_delay_us = 0,
+        .stall_only = false,
+        .expected_head = expected,
+        .expected_head_len = sizeof(expected) - 1,
+        .expected_fill = 0,
+        .release_gate = NULL,
+    };
+    worker_t worker;
+    start_worker(&worker, serve_https_send_test, &server);
+
+    const int64_t tls = keel_tls_connect_fd(peers.client, "localhost", certs->ca, deadline);
+    require(tls > 0, "verified TLS client handshake for empty-parts test");
+    const int64_t wire = open_wire(&peers.client, tls);
+    keel_http_wire_timeouts(wire, second, second);
+
+    int64_t step_sent = 0;
+    int64_t out_fd = -1;
+    uint32_t out_events = 0;
+    uint64_t out_deadline = 0;
+    require(keel_http_wire_send_parts(wire, NULL, 0, NULL, 0) == 0,
+            "TLS send with null empty head and body returns 0");
+    require(keel_http_wire_send_parts(wire, "", 0, "", 0) == 0,
+            "TLS send with empty head and body returns 0");
+    require(kova_http_step_send_parts(wire, NULL, 0, NULL, 0,
+                                      &step_sent, &out_fd, &out_events, &out_deadline) == 0,
+            "TLS step send with empty head and body returns 0");
+    require(keel_http_wire_send_parts(wire, NULL, 0, "body", 4) == 4,
+            "TLS send with empty head returns body length");
+    require(keel_http_wire_send_parts(wire, "head", 4, NULL, 0) == 4,
+            "TLS send with empty body returns head length");
+
+    join_worker(&worker);
+    keel_http_wire_destroy(wire);
+    close_peers(&peers);
+}
+
 static void test_relative_tls_paths(void) {
     const certs_t relative = { .ca = "ca.pem", .cert = "server.pem", .key = "server.key" };
     char original[PATH_CAPACITY];
@@ -1665,6 +1986,11 @@ int main(void) {
         test_https(&certs, "localhost", certs.ca, true);
         test_https(&certs, "localhost", certs.other, false);
         test_https(&certs, "wrong.localhost", certs.ca, false);
+        test_https_send_partial_write_refresh(&certs, false);
+        test_https_send_partial_write_refresh(&certs, true);
+        test_https_send_stalled_timeout(&certs);
+        test_https_send_idle_disabled(&certs);
+        test_https_send_empty_parts(&certs);
         test_https_close_delimited(&certs, true);
         test_https_close_delimited(&certs, false);
         test_idle_https_shutdown(&certs);
