@@ -1049,6 +1049,7 @@ pub struct QuerySearchRoots {
     pub runtime_dir: String,
     pub compiler_dir: String,
     pub x_dir: String,
+    pub x_dirs: DomainVec[String],
     pub has_allow_unsafe: bool,
     pub allow_unsafe_ffi: bool,
     pub allow_unsafe_mem: bool,
@@ -1057,6 +1058,7 @@ pub struct QuerySearchRoots {
 impl QuerySearchRoots {
     pub fn destroy(self) -> void {
         self.source_dirs.destroy()
+        self.x_dirs.destroy()
     }
 }
 
@@ -1221,18 +1223,24 @@ pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) ->
         compiler_dir = scan_path_join(project_root, "compiler")
     }
 
-    // Discover `x/` extension root (for `x.*` imports)
-    let mut x_dir = ""
+    // Discover `x/` extension roots (for `x.*` imports). Prefer the project's
+    // `mod.kova` root (`<project_root>/x`) before compiler/toolchain `x/` roots
+    // while retaining fallback to toolchain `x/` packages.
+    let x_dirs = DomainVec[String].with_capacity(4)
+    if !str_eq(project_root, "") && scan_dir_exists(scan_path_join(project_root, "x")) {
+        scan_push_unique_dir(x_dirs, scan_path_join(project_root, "x"))
+    }
     // A standalone invocation may use a separately staged std directory.
     if !str_eq(env_src_root, "") && scan_dir_exists(scan_path_join(env_src_root, "x")) {
-        x_dir = scan_path_join(env_src_root, "x")
-    } else if !str_eq(repo_root, "") && scan_dir_exists(scan_path_join(repo_root, "x")) {
-        x_dir = scan_path_join(repo_root, "x")
-    } else if !str_eq(exe_parent, "") && scan_dir_exists(scan_path_join(exe_parent, "x")) {
-        x_dir = scan_path_join(exe_parent, "x")
-    } else if !str_eq(project_root, "") && scan_dir_exists(scan_path_join(project_root, "x")) {
-        x_dir = scan_path_join(project_root, "x")
+        scan_push_unique_dir(x_dirs, scan_path_join(env_src_root, "x"))
     }
+    if !str_eq(repo_root, "") && scan_dir_exists(scan_path_join(repo_root, "x")) {
+        scan_push_unique_dir(x_dirs, scan_path_join(repo_root, "x"))
+    }
+    if !str_eq(exe_parent, "") && scan_dir_exists(scan_path_join(exe_parent, "x")) {
+        scan_push_unique_dir(x_dirs, scan_path_join(exe_parent, "x"))
+    }
+    let x_dir = if x_dirs.len() > 0 { x_dirs.index_get(0) } else { "" }
 
     return QuerySearchRoots {
         project_root: project_root,
@@ -1245,13 +1253,14 @@ pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) ->
         runtime_dir: runtime_dir,
         compiler_dir: compiler_dir,
         x_dir: x_dir,
+        x_dirs: x_dirs,
         has_allow_unsafe: has_allow_unsafe,
         allow_unsafe_ffi: allow_unsafe_ffi,
         allow_unsafe_mem: allow_unsafe_mem,
     }
 }
 
-fn scan_collect_dir_kova_files(dir: String, include_tests: bool, out_files: DomainVec[String]) -> bool {
+fn scan_collect_dir_kova_files(dir: String, expected: String, include_tests: bool, out_files: DomainVec[String]) -> bool {
     let names = DomainVec[String].with_capacity(8)
     defer names.destroy()
     if !scan_list_dir_names(dir, names) { return false }
@@ -1264,11 +1273,37 @@ fn scan_collect_dir_kova_files(dir: String, include_tests: bool, out_files: Doma
         if !include_tests && scan_ends_with(nm, "_test.kova") { continue }
         let fp = scan_path_join(dir, nm)
         if scan_file_exists(fp) {
+            if expected != "" {
+                let header = scan_package_header(unsafe { keel_read_file(fp) }, false)
+                let matches = header.pkg_name == expected
+                header.destroy()
+                if !matches { continue }
+            }
             if !vec_contains_str(out_files, fp) { out_files.push(fp) }
             found = true
         }
     }
     return found
+}
+
+// A file can extend its parent package using a child module that imports
+// the parent itself. Such a file needs an explicit file import. Including
+// it implicitly while discovering the parent would introduce a back edge.
+fn scan_is_child_extension(dir: String, pkg: String, source: String) -> bool {
+    if !scan_starts_with(pkg, "x.") { return false }
+    let header = scan_package_imports(source)
+    defer header.destroy()
+    let prefix = pkg + "."
+    for imp in header.imports {
+        if !scan_starts_with(imp, prefix) { continue }
+        let rel = scan_dots_to_slashes(str_slice(imp, str_len(prefix), str_len(imp)))
+        let path = scan_path_join(dir, rel + ".kova")
+        if !scan_file_exists(path) { continue }
+        let child = scan_package_imports(unsafe { keel_read_file(path) })
+        defer child.destroy()
+        if child.pkg_name == imp && vec_contains_str(child.imports, pkg) { return true }
+    }
+    return false
 }
 
 pub fn scan_collect_pkg_siblings(file_path: String, pkg_name: String, include_tests: bool,
@@ -1292,14 +1327,14 @@ pub fn scan_collect_pkg_siblings(file_path: String, pkg_name: String, include_te
         let shdr = scan_package_header(scontent, false)
         let same_pkg = str_eq(shdr.pkg_name, pkg_name)
         shdr.destroy()
-        if same_pkg {
+        if same_pkg && !scan_is_child_extension(dir, pkg_name, scontent) {
             out_files.push(spath)
         }
     }
 }
 
-fn scan_try_resolve_under_base(base: String, rel: String, leaf: String,
-                               include_tests: bool, out_files: DomainVec[String]) -> bool {
+fn scan_try_resolve_under_base_exact(base: String, expected: String, rel: String, leaf: String,
+                                     include_tests: bool, out_files: DomainVec[String]) -> bool {
     if str_eq(base, "") { return false }
     let c1 = scan_path_join(base, rel + ".kova")
     if scan_file_exists(c1) {
@@ -1313,9 +1348,17 @@ fn scan_try_resolve_under_base(base: String, rel: String, leaf: String,
         return true
     }
     if scan_dir_exists(dir_cand) {
-        if scan_collect_dir_kova_files(dir_cand, include_tests, out_files) {
+        if scan_collect_dir_kova_files(dir_cand, expected, include_tests, out_files) {
             return true
         }
+    }
+    return false
+}
+
+fn scan_try_resolve_under_base(base: String, rel: String, leaf: String,
+                               include_tests: bool, out_files: DomainVec[String]) -> bool {
+    if scan_try_resolve_under_base_exact(base, "", rel, leaf, include_tests, out_files) {
+        return true
     }
     if !str_eq(leaf, rel) {
         let c3 = scan_path_join(base, leaf + ".kova")
@@ -1330,7 +1373,7 @@ fn scan_try_resolve_under_base(base: String, rel: String, leaf: String,
             return true
         }
         if scan_dir_exists(leaf_dir) {
-            if scan_collect_dir_kova_files(leaf_dir, include_tests, out_files) {
+            if scan_collect_dir_kova_files(leaf_dir, "", include_tests, out_files) {
                 return true
             }
         }
@@ -1402,13 +1445,22 @@ pub fn scan_resolve_import_files_from(imp: String, cur_dir: String, roots: Query
         }
         return false
     }
-    if scan_starts_with(imp, "x.") && !str_eq(roots.x_dir, "") {
+    if scan_starts_with(imp, "x.") && (roots.x_dirs.len() > 0 || !str_eq(roots.x_dir, "")) {
         let mut cur = str_slice(imp, 2, str_len(imp))
         while !str_eq(cur, "") {
             let rel = scan_dots_to_slashes(cur)
             let leaf = scan_pkg_leaf_name(cur)
-            if scan_try_resolve_under_base(roots.x_dir, rel, leaf, include_tests, out_files) {
-                return true
+            let mut xi: i64 = 0
+            while xi < roots.x_dirs.len() {
+                if scan_try_resolve_under_base_exact(roots.x_dirs.index_get(xi), "x." + cur, rel, leaf, include_tests, out_files) {
+                    return true
+                }
+                xi += 1
+            }
+            if roots.x_dirs.len() == 0 && !str_eq(roots.x_dir, "") {
+                if scan_try_resolve_under_base_exact(roots.x_dir, "x." + cur, rel, leaf, include_tests, out_files) {
+                    return true
+                }
             }
             let n = str_len(cur)
             let mut last_dot: i64 = -1

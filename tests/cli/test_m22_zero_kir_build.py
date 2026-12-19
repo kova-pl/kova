@@ -243,6 +243,38 @@ class M22ZeroKirBuildTests(unittest.TestCase):
         )
         self.assertEqual(run.returncode, 33, run.stdout + run.stderr)
 
+    def test_project_extension_siblings_do_not_create_import_cycles(self):
+        proj = self.root / "extensions"
+        ui = proj / "x" / "ui"
+        ui.mkdir(parents=True)
+        (proj / "mod.kova").write_text('Mod { name: "extensions", paths: ["x"] }\n')
+        (proj / "main.kova").write_text(
+            "package main\nimport x.ui.foo.{answer}\nfn main() -> i64 { return answer() - 42 }\n"
+        )
+        (ui / "foo.kova").write_text(
+            "package x.ui.foo\nimport x.ui.core.{value}\npub fn answer() -> i64 { return value() }\n"
+        )
+        (ui / "core.kova").write_text(
+            "package x.ui\npub fn value() -> i64 { return bias() }\n"
+        )
+        (ui / "extra.kova").write_text("package x.ui\nfn bias() -> i64 { return 42 }\n")
+        (ui / "controls.kova").write_text(
+            "package x.ui\nimport x.ui.panel.{panel}\npub fn control() -> i64 { return panel() }\n"
+        )
+        (ui / "panel.kova").write_text(
+            "package x.ui.panel\nimport x.ui.{value}\npub fn panel() -> i64 { return value() }\n"
+        )
+        (ui / "unused.kova").write_text(
+            "package x.ui.unused\nimport main\nfn unused() -> i64 { return missing() }\n"
+        )
+        env = _clean_env(self.cache)
+        for command in ("check", "run"):
+            result = subprocess.run(
+                [str(KOVA), command, "main.kova"], cwd=proj, env=env,
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_cyclic_import_rejected_with_e0152(self):
         proj = self.root / "cyclic"
         (proj / "src").mkdir(parents=True)
