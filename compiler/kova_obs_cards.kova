@@ -213,6 +213,7 @@ pub fn kova_obs_render_diff(c: KovaObsDiffLatencyCard, format: String, tokens: i
 
 pub struct KovaObsMemorySpikeCard {
     pub envelope: KovaObsEnvelope, pub rss_delta_b: i64, pub arena: u64, pub ledger: u64, pub subtree: u64,
+    pub borrow_count: i64, pub shrink_count: i64, pub shrink_b: i64,
     pub borrow_b: i64, pub release_b: i64, pub retained_delta_b: i64,
     pub pool_misses: i64, pub shrink_reborrow_cycles: i64, pub classification: String,
 }
@@ -228,6 +229,7 @@ pub fn kova_obs_classify_memory_spike(request_released: bool, completed_lifetime
 
 pub fn kova_obs_memory(e: KovaObsEnvelope, arena: u64) -> KovaObsMemorySpikeCard {
     return KovaObsMemorySpikeCard { envelope: e, rss_delta_b: 0, arena: arena, ledger: 0, subtree: 0,
+        borrow_count: 0, shrink_count: 0, shrink_b: 0,
         borrow_b: 0, release_b: 0, retained_delta_b: 0, pool_misses: 0, shrink_reborrow_cycles: 0, classification: "unknown" }
 }
 
@@ -235,7 +237,7 @@ pub fn kova_obs_render_memory(c: KovaObsMemorySpikeCard, format: String, tokens:
     let label = kova_obs_quote(c.classification)
     let parts = KovaObsParts {
         core: f",\"classification\":{label},\"arena\":{c.arena},\"rss_delta_b\":{c.rss_delta_b},\"retained_delta_b\":{c.retained_delta_b}",
-        detail: f",\"ledger\":{c.ledger},\"subtree\":{c.subtree},\"borrow_b\":{c.borrow_b},\"release_b\":{c.release_b},\"pool_misses\":{c.pool_misses},\"shrink_reborrow_cycles\":{c.shrink_reborrow_cycles}",
+        detail: f",\"ledger\":{c.ledger},\"subtree\":{c.subtree},\"borrow_count\":{c.borrow_count},\"shrink_count\":{c.shrink_count},\"shrink_b\":{c.shrink_b},\"borrow_b\":{c.borrow_b},\"release_b\":{c.release_b},\"pool_misses\":{c.pool_misses},\"shrink_reborrow_cycles\":{c.shrink_reborrow_cycles}",
         extra: "", nested: "", title: f"arena={c.arena} ledger={c.ledger} subtree={c.subtree}",
         summary: f"RSS delta={c.rss_delta_b}B retained delta={c.retained_delta_b}B",
         metrics: f"borrow={c.borrow_b}B release={c.release_b}B",
@@ -265,6 +267,9 @@ pub const KOVA_OBS_SHRINK: u16 = 9
 pub const KOVA_OBS_RSS: u16 = 10
 pub const KOVA_OBS_REQUEST_END: u16 = 11
 pub const KOVA_OBS_GROWTH_WINDOW: u16 = 12
+// Native trim records describe capacity returned to the pool. Only a
+// subsequent OS release frees backing bytes (including chunk headers).
+pub const KOVA_OBS_POOL_TRIM: u16 = 13
 
 fn kova_obs_missing(mut e: KovaObsEnvelope) {
     e.coverage = "partial"
@@ -340,20 +345,26 @@ pub fn kova_obs_aggregate_slots_memory(e: KovaObsEnvelope, arena: u64, slots: []
             c.rss_delta_b += amount - builtin.to[i64](s.arg1)
             continue
         }
-        if s.kind < KOVA_OBS_BORROW || s.kind > KOVA_OBS_GROWTH_WINDOW { continue }
+        if s.kind < KOVA_OBS_BORROW || s.kind > KOVA_OBS_POOL_TRIM { continue }
         if !matched && arena == 0 { c.arena = builtin.to[u64](s.site_id) }
         if builtin.to[u64](s.site_id) != c.arena { continue }
         matched = true
         if s.kind == KOVA_OBS_BORROW {
             if shrunk { c.shrink_reborrow_cycles += 1; shrunk = false }
+            c.borrow_count += 1
             c.borrow_b += amount
             c.ledger = builtin.to[u64](s.arg1)
             c.subtree = builtin.to[u64](s.aux)
             let prior = outstanding.remove(s.task_id) ?? 0
             let _old = outstanding.insert(s.task_id, prior + amount)
-        } else if s.kind == KOVA_OBS_RELEASE || s.kind == KOVA_OBS_SHRINK {
+        } else if s.kind == KOVA_OBS_RELEASE || s.kind == KOVA_OBS_SHRINK || s.kind == KOVA_OBS_POOL_TRIM {
+            if s.kind != KOVA_OBS_RELEASE {
+                shrunk = true
+                c.shrink_count += 1
+                c.shrink_b += amount
+                if s.kind == KOVA_OBS_POOL_TRIM { continue }
+            }
             c.release_b += amount
-            if s.kind == KOVA_OBS_SHRINK { shrunk = true }
             let prior = outstanding.remove(s.task_id) ?? 0
             if prior > amount {
                 let _old = outstanding.insert(s.task_id, prior - amount)
