@@ -1,0 +1,488 @@
+//! Regression tests for AArch64 slot cache equivalence with real narrow integer loads
+//! (R27-03a, R27-03c).
+
+package compiler_opt_r27_arm64_slot_cache_tests
+
+import stage1.direct_aarch64.arm64_isa.{
+    CodeBuf, Reg, SP, X0, X9, X10, X11, X12, X13, X16, X17,
+}
+import stage1.direct_aarch64.arm64_regalloc.{Operand, RegAlloc, is_pool_gp}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+
+fn le_word(bytes: DomainBytes, off: i64, width: i64) -> u64 {
+    let mut val: u64 = 0
+    for i in 0..width {
+        let b = bytes.at(off + i) ?? 0
+        val = val | (builtin.to[u64](b) << builtin.bitcast[u64](i * 8))
+    }
+    return val
+}
+
+fn expected_ldr_sp(rt: Reg, byte_off: i64, width: i64, is_signed: bool) -> u64 {
+    let imm12: u32 = builtin.truncate[u32](byte_off / width) << 10
+    let op: u32 = if width == 8 { 0xf9400000 }
+        else if width == 4 { if is_signed { 0xb9800000 } else { 0xb9400000 } }
+        else if width == 2 { if is_signed { 0x79800000 } else { 0x79400000 } }
+        else { if is_signed { 0x39800000 } else { 0x39400000 } }
+    let inst: u32 = op | imm12 | (SP.code() << 5) | rt.code()
+    return builtin.to[u64](inst)
+}
+
+// Execute a straight-line sequence of SP-relative AArch64 unsigned-offset load/store
+// instructions emitted into `code[start_pos..end_pos]` against `regs` (32x64-bit) and
+// `mem` (byte-addressed stack frame).
+fn exec_sp_mem_ops(
+    code: CodeBuf,
+    start_pos: i64,
+    end_pos: i64,
+    regs: DomainVec[i64],
+    mem: DomainVec[i64],
+) -> Result[void, String] {
+    let mut r = regs
+    let mut m = mem
+    let mut pos = start_pos
+    while pos < end_pos {
+        let word = le_word(code.buf, pos, 4)
+        let op = word & 0xffc00000
+        let rt = builtin.bitcast[i64](word & 0x1f)
+        let rn = (word >> 5) & 0x1f
+        let imm12 = builtin.bitcast[i64]((word >> 10) & 0xfff)
+        if rn != 31 {
+            return Err("expected SP-relative load/store instruction")
+        }
+        if op == 0x39000000 {
+            // STRB Wt, [SP, #imm12]
+            let v = builtin.bitcast[u64](r.index_get(rt))
+            m.index_set(imm12, builtin.bitcast[i64](v & 0xff))
+        } else if op == 0x79000000 {
+            // STRH Wt, [SP, #imm12*2]
+            let v = builtin.bitcast[u64](r.index_get(rt))
+            let off = imm12 * 2
+            m.index_set(off, builtin.bitcast[i64](v & 0xff))
+            m.index_set(off + 1, builtin.bitcast[i64]((v >> 8) & 0xff))
+        } else if op == 0xb9000000 {
+            // STR Wt, [SP, #imm12*4]
+            let v = builtin.bitcast[u64](r.index_get(rt))
+            let off = imm12 * 4
+            for i in 0..4 {
+                m.index_set(off + i, builtin.bitcast[i64]((v >> builtin.bitcast[u64](i * 8)) & 0xff))
+            }
+        } else if op == 0xf9000000 {
+            // STR Xt, [SP, #imm12*8]
+            let v = builtin.bitcast[u64](r.index_get(rt))
+            let off = imm12 * 8
+            for i in 0..8 {
+                m.index_set(off + i, builtin.bitcast[i64]((v >> builtin.bitcast[u64](i * 8)) & 0xff))
+            }
+        } else if op == 0x39400000 {
+            // LDRB Wt, [SP, #imm12] (zero-extend 8 -> 64)
+            let b = builtin.bitcast[u64](m.index_get(imm12)) & 0xff
+            r.index_set(rt, builtin.bitcast[i64](b))
+        } else if op == 0x39800000 {
+            // LDRSB Xt, [SP, #imm12] (sign-extend 8 -> 64)
+            let b = builtin.bitcast[u64](m.index_get(imm12)) & 0xff
+            let ext = if (b & 0x80) != 0 { b | 0xffffffffffffff00 } else { b }
+            r.index_set(rt, builtin.bitcast[i64](ext))
+        } else if op == 0x79400000 {
+            // LDRH Wt, [SP, #imm12*2] (zero-extend 16 -> 64)
+            let off = imm12 * 2
+            let b0 = builtin.bitcast[u64](m.index_get(off)) & 0xff
+            let b1 = builtin.bitcast[u64](m.index_get(off + 1)) & 0xff
+            r.index_set(rt, builtin.bitcast[i64](b0 | (b1 << 8)))
+        } else if op == 0x79800000 {
+            // LDRSH Xt, [SP, #imm12*2] (sign-extend 16 -> 64)
+            let off = imm12 * 2
+            let b0 = builtin.bitcast[u64](m.index_get(off)) & 0xff
+            let b1 = builtin.bitcast[u64](m.index_get(off + 1)) & 0xff
+            let h = b0 | (b1 << 8)
+            let ext = if (h & 0x8000) != 0 { h | 0xffffffffffff0000 } else { h }
+            r.index_set(rt, builtin.bitcast[i64](ext))
+        } else if op == 0xb9400000 {
+            // LDR Wt, [SP, #imm12*4] (zero-extend 32 -> 64)
+            let off = imm12 * 4
+            let mut w: u64 = 0
+            for i in 0..4 {
+                let bi = builtin.bitcast[u64](m.index_get(off + i)) & 0xff
+                w = w | (bi << builtin.bitcast[u64](i * 8))
+            }
+            r.index_set(rt, builtin.bitcast[i64](w))
+        } else if op == 0xb9800000 {
+            // LDRSW Xt, [SP, #imm12*4] (sign-extend 32 -> 64)
+            let off = imm12 * 4
+            let mut w: u64 = 0
+            for i in 0..4 {
+                let bi = builtin.bitcast[u64](m.index_get(off + i)) & 0xff
+                w = w | (bi << builtin.bitcast[u64](i * 8))
+            }
+            let ext = if (w & 0x80000000) != 0 { w | 0xffffffff00000000 } else { w }
+            r.index_set(rt, builtin.bitcast[i64](ext))
+        } else if op == 0xf9400000 {
+            // LDR Xt, [SP, #imm12*8]
+            let off = imm12 * 8
+            let mut v: u64 = 0
+            for i in 0..8 {
+                let bi = builtin.bitcast[u64](m.index_get(off + i)) & 0xff
+                v = v | (bi << builtin.bitcast[u64](i * 8))
+            }
+            r.index_set(rt, builtin.bitcast[i64](v))
+        } else {
+            return Err("unexpected AArch64 opcode in slot cache sequence")
+        }
+        pos += 4
+    }
+    return Ok(void)
+}
+
+fn new_zero_vec(n: i64) -> DomainVec[i64] {
+    let v = DomainVec[i64].new()
+    for _ in 0..n { v.push(0) }
+    return v
+}
+
+@test("i8(-1) in X9 copied via Operand.Slot and reloaded as u8 yields 255")
+fn test_i8_neg1_slot_copy_read_as_u8() -> Result[void, String] {
+    let mut code = CodeBuf.with_capacity(128) catch err { return Err(err.message()) }
+    defer code.destroy()
+    let mut ra = RegAlloc.new()
+    defer ra.destroy()
+
+    let slot_a = ra.alloc_slot(1, 1)
+    let slot_b = ra.alloc_slot(1, 1)
+
+    let p_start = code.pos()
+    ra.store_op_to_slot(code, Operand.Reg(X9, 1, true), slot_a, 1, false)
+    // Direct narrow admission attempt must also be rejected and leave cache invalid.
+    ra.record_slot_cache(slot_a, X9, 1, true)
+    ra.store_op_to_slot(code, Operand.Slot(slot_a, 1, true, false), slot_b, 1, false)
+
+    let p_load = code.pos()
+    let loaded = ra.materialize_gp(code, Operand.Slot(slot_b, 1, false, false), X10)
+    assert_msg(loaded.eq(X10), "u8 reload after i8 slot copy must emit real ldrb into scratch")
+    assert_eq(code.pos() - p_load, 4)
+    assert_eq(le_word(code.buf, p_load, 4), expected_ldr_sp(X10, builtin.to[i64](slot_b), 1, false))
+
+    let mut regs = new_zero_vec(32)
+    defer regs.drop()
+    let mem = new_zero_vec(64)
+    defer mem.drop()
+    regs.index_set(9, -1)
+    exec_sp_mem_ops(code, p_start, code.pos(), regs, mem)?
+    assert_eq(regs.index_get(10), 255)
+    assert_eq(regs.index_get(9), -1)
+    return Ok(void)
+}
+
+@test("narrow unsigned stores truncate upper bits on reload (1B/2B/4B)")
+fn test_narrow_unsigned_truncation_on_reload() -> Result[void, String] {
+    let mut code = CodeBuf.with_capacity(256) catch err { return Err(err.message()) }
+    defer code.destroy()
+    let mut ra = RegAlloc.new()
+    defer ra.destroy()
+
+    // 1-byte: 0x1FF -> 255
+    let s1 = ra.alloc_slot(1, 1)
+    let p1_start = code.pos()
+    ra.store_op_to_slot(code, Operand.Reg(X9, 1, false), s1, 1, false)
+    let p1_load = code.pos()
+    let r1 = ra.materialize_gp(code, Operand.Slot(s1, 1, false, false), X10)
+    assert_msg(r1.eq(X10), "1-byte reload must not reuse un-normalized X9")
+    assert_eq(code.pos() - p1_load, 4)
+    assert_eq(le_word(code.buf, p1_load, 4), expected_ldr_sp(X10, builtin.to[i64](s1), 1, false))
+
+    let mut regs1 = new_zero_vec(32)
+    defer regs1.drop()
+    let mem1 = new_zero_vec(64)
+    defer mem1.drop()
+    regs1.index_set(9, 0x1ff)
+    exec_sp_mem_ops(code, p1_start, code.pos(), regs1, mem1)?
+    assert_eq(regs1.index_get(10), 255)
+    assert_eq(regs1.index_get(9), 0x1ff)
+
+    // 2-byte: 0x10001 -> 1
+    let s2 = ra.alloc_slot(2, 2)
+    let p2_start = code.pos()
+    ra.store_op_to_slot(code, Operand.Reg(X9, 2, false), s2, 2, false)
+    let p2_load = code.pos()
+    let r2 = ra.materialize_gp(code, Operand.Slot(s2, 2, false, false), X10)
+    assert_msg(r2.eq(X10), "2-byte reload must not reuse un-normalized X9")
+    assert_eq(code.pos() - p2_load, 4)
+    assert_eq(le_word(code.buf, p2_load, 4), expected_ldr_sp(X10, builtin.to[i64](s2), 2, false))
+
+    let mut regs2 = new_zero_vec(32)
+    defer regs2.drop()
+    let mem2 = new_zero_vec(64)
+    defer mem2.drop()
+    regs2.index_set(9, 0x10001)
+    exec_sp_mem_ops(code, p2_start, code.pos(), regs2, mem2)?
+    assert_eq(regs2.index_get(10), 1)
+    assert_eq(regs2.index_get(9), 0x10001)
+
+    // 4-byte: 0x100000001 -> 1
+    let s4 = ra.alloc_slot(4, 4)
+    let p4_start = code.pos()
+    ra.store_op_to_slot(code, Operand.Reg(X9, 4, false), s4, 4, false)
+    let p4_load = code.pos()
+    let r4 = ra.materialize_gp(code, Operand.Slot(s4, 4, false, false), X10)
+    assert_msg(r4.eq(X10), "4-byte reload must not reuse un-normalized X9")
+    assert_eq(code.pos() - p4_load, 4)
+    assert_eq(le_word(code.buf, p4_load, 4), expected_ldr_sp(X10, builtin.to[i64](s4), 4, false))
+
+    let mut regs4 = new_zero_vec(32)
+    defer regs4.drop()
+    let mem4 = new_zero_vec(64)
+    defer mem4.drop()
+    regs4.index_set(9, 0x100000001)
+    exec_sp_mem_ops(code, p4_start, code.pos(), regs4, mem4)?
+    assert_eq(regs4.index_get(10), 1)
+    assert_eq(regs4.index_get(9), 0x100000001)
+    return Ok(void)
+}
+
+@test("signed i8/i16/i32 values with MSB=1 sign-extend via real ldrsb/ldrsh/ldrsw")
+fn test_narrow_signed_msb_sign_extension() -> Result[void, String] {
+    let mut code = CodeBuf.with_capacity(256) catch err { return Err(err.message()) }
+    defer code.destroy()
+    let mut ra = RegAlloc.new()
+    defer ra.destroy()
+
+    // i8: 0x80 -> -128
+    let s1 = ra.alloc_slot(1, 1)
+    let p1_start = code.pos()
+    ra.store_op_to_slot(code, Operand.Reg(X9, 1, true), s1, 1, false)
+    let p1_load = code.pos()
+    let r1 = ra.materialize_gp(code, Operand.Slot(s1, 1, true, false), X10)
+    assert_msg(r1.eq(X10), "i8 reload must emit ldrsb")
+    assert_eq(le_word(code.buf, p1_load, 4), expected_ldr_sp(X10, builtin.to[i64](s1), 1, true))
+
+    let mut regs1 = new_zero_vec(32)
+    defer regs1.drop()
+    let mem1 = new_zero_vec(64)
+    defer mem1.drop()
+    regs1.index_set(9, 0x80)
+    exec_sp_mem_ops(code, p1_start, code.pos(), regs1, mem1)?
+    assert_eq(regs1.index_get(10), -128)
+
+    // i16: 0x8000 -> -32768
+    let s2 = ra.alloc_slot(2, 2)
+    let p2_start = code.pos()
+    ra.store_op_to_slot(code, Operand.Reg(X9, 2, true), s2, 2, false)
+    let p2_load = code.pos()
+    let r2 = ra.materialize_gp(code, Operand.Slot(s2, 2, true, false), X10)
+    assert_msg(r2.eq(X10), "i16 reload must emit ldrsh")
+    assert_eq(le_word(code.buf, p2_load, 4), expected_ldr_sp(X10, builtin.to[i64](s2), 2, true))
+
+    let mut regs2 = new_zero_vec(32)
+    defer regs2.drop()
+    let mem2 = new_zero_vec(64)
+    defer mem2.drop()
+    regs2.index_set(9, 0x8000)
+    exec_sp_mem_ops(code, p2_start, code.pos(), regs2, mem2)?
+    assert_eq(regs2.index_get(10), -32768)
+
+    // i32: 0x80000000 -> -2147483648
+    let s4 = ra.alloc_slot(4, 4)
+    let p4_start = code.pos()
+    ra.store_op_to_slot(code, Operand.Reg(X9, 4, true), s4, 4, false)
+    let p4_load = code.pos()
+    let r4 = ra.materialize_gp(code, Operand.Slot(s4, 4, true, false), X10)
+    assert_msg(r4.eq(X10), "i32 reload must emit ldrsw")
+    assert_eq(le_word(code.buf, p4_load, 4), expected_ldr_sp(X10, builtin.to[i64](s4), 4, true))
+
+    let mut regs4 = new_zero_vec(32)
+    defer regs4.drop()
+    let mem4 = new_zero_vec(64)
+    defer mem4.drop()
+    regs4.index_set(9, 0x80000000)
+    exec_sp_mem_ops(code, p4_start, code.pos(), regs4, mem4)?
+    assert_eq(regs4.index_get(10), -2147483648)
+    return Ok(void)
+}
+
+@test("mismatched source and destination widths invalidate cache instead of reusing register")
+fn test_mismatched_source_and_target_widths() -> Result[void, String] {
+    let mut code = CodeBuf.with_capacity(256) catch err { return Err(err.message()) }
+    defer code.destroy()
+    let mut ra = RegAlloc.new()
+    defer ra.destroy()
+
+    let slot_8 = ra.alloc_slot(8, 8)
+    let slot_4 = ra.alloc_slot(4, 4)
+    let slot_8b = ra.alloc_slot(8, 8)
+    let slot_8c = ra.alloc_slot(8, 8)
+
+    // Populate valid 8-byte cache in X9, then copy 8B slot -> 4B slot.
+    ra.store_op_to_slot(code, Operand.Reg(X9, 8, true), slot_8, 8, false)
+    ra.store_op_to_slot(code, Operand.Slot(slot_8, 8, true, false), slot_4, 4, false)
+
+    let p1 = code.pos()
+    let r1 = ra.materialize_gp(code, Operand.Slot(slot_4, 4, true, false), X10)
+    assert_msg(r1.eq(X10), "8B->4B slot copy must not reuse 8B cache")
+    assert_eq(code.pos() - p1, 4)
+    assert_eq(le_word(code.buf, p1, 4), expected_ldr_sp(X10, builtin.to[i64](slot_4), 4, true))
+
+    // Copy narrow 4B slot -> 8B slot must not cache the source register or signedness.
+    ra.store_op_to_slot(code, Operand.Slot(slot_4, 4, true, false), slot_8b, 8, false)
+    let p2 = code.pos()
+    let r2 = ra.materialize_gp(code, Operand.Slot(slot_8b, 8, true, false), X11)
+    assert_msg(r2.eq(X11), "4B->8B slot copy must not cache mismatched source width")
+    assert_eq(code.pos() - p2, 4)
+    assert_eq(le_word(code.buf, p2, 4), expected_ldr_sp(X11, builtin.to[i64](slot_8b), 8, true))
+
+    // Storing a 4-byte Operand.Reg into an 8-byte slot must not cache X9 as 8-byte.
+    ra.store_op_to_slot(code, Operand.Reg(X9, 4, true), slot_8c, 8, false)
+    let p3 = code.pos()
+    let r3 = ra.materialize_gp(code, Operand.Slot(slot_8c, 8, true, false), X12)
+    assert_msg(r3.eq(X12), "4B reg -> 8B slot store must not cache mismatched width")
+    assert_eq(code.pos() - p3, 4)
+    assert_eq(le_word(code.buf, p3, 4), expected_ldr_sp(X12, builtin.to[i64](slot_8c), 8, true))
+    return Ok(void)
+}
+
+@test("X16 and X17 sources never create valid slot cache entries")
+fn test_x16_x17_excluded_from_slot_cache() -> Result[void, String] {
+    let mut code = CodeBuf.with_capacity(256) catch err { return Err(err.message()) }
+    defer code.destroy()
+    let mut ra = RegAlloc.new()
+    defer ra.destroy()
+
+    let slot_16 = ra.alloc_slot(8, 8)
+    let slot_17 = ra.alloc_slot(8, 8)
+
+    ra.store_op_to_slot(code, Operand.Reg(X16, 8, false), slot_16, 8, false)
+    let p1 = code.pos()
+    let r1 = ra.materialize_gp(code, Operand.Slot(slot_16, 8, false, false), X10)
+    assert_msg(r1.eq(X10), "X16 source must not be cached")
+    assert_eq(code.pos() - p1, 4)
+    assert_eq(le_word(code.buf, p1, 4), expected_ldr_sp(X10, builtin.to[i64](slot_16), 8, false))
+
+    ra.store_op_to_slot(code, Operand.Reg(X17, 8, true), slot_17, 8, false)
+    let p2 = code.pos()
+    let r2 = ra.materialize_gp(code, Operand.Slot(slot_17, 8, true, false), X11)
+    assert_msg(r2.eq(X11), "X17 source must not be cached")
+    assert_eq(code.pos() - p2, 4)
+    assert_eq(le_word(code.buf, p2, 4), expected_ldr_sp(X11, builtin.to[i64](slot_17), 8, true))
+
+    // Also verify finish_gp_result spill path excludes X16 and narrow widths.
+    let g0 = ra.alloc_gp()
+    let g1 = ra.alloc_gp()
+    let g2 = ra.alloc_gp()
+    let g3 = ra.alloc_gp()
+    let g4 = ra.alloc_gp()
+    assert_msg(
+        g0.is_some() && g1.is_some() && g2.is_some() && g3.is_some() && g4.is_some(),
+        "exhaust all 5 pool GP registers",
+    )
+
+    let spilled_x16 = ra.finish_gp_result(code, X16, 8, false)
+    let p3 = code.pos()
+    let r3 = ra.materialize_gp(code, spilled_x16, X16)
+    assert_msg(r3.eq(X16), "spilled X16 must reload via ldr")
+    assert_eq(code.pos() - p3, 4)
+
+    let spilled_u8 = ra.finish_gp_result(code, X0, 1, false)
+    let p4 = code.pos()
+    let r4 = ra.materialize_gp(code, spilled_u8, X16)
+    assert_msg(r4.eq(X16), "spilled narrow X0 result must reload via ldrb")
+    assert_eq(code.pos() - p4, 4)
+
+    ra.free_gp(X9)
+    ra.free_gp(X10)
+    ra.free_gp(X11)
+    ra.free_gp(X12)
+    ra.free_gp(X13)
+    return Ok(void)
+}
+
+@test("valid 8-byte same-slot reads preserve cache optimization and signedness")
+fn test_8byte_slot_cache_hit_and_signedness() -> Result[void, String] {
+    let mut code = CodeBuf.with_capacity(256) catch err { return Err(err.message()) }
+    defer code.destroy()
+    let mut ra = RegAlloc.new()
+    defer ra.destroy()
+
+    let slot_a = ra.alloc_slot(8, 8)
+    let slot_b = ra.alloc_slot(8, 8)
+
+    ra.store_op_to_slot(code, Operand.Reg(X9, 8, true), slot_a, 8, false)
+
+    // Matching (slot, width=8, signed=true) hits cache with 0 bytes emitted.
+    let p_hit1 = code.pos()
+    let r_hit1 = ra.materialize_gp(code, Operand.Slot(slot_a, 8, true, false), X16)
+    assert_msg(r_hit1.eq(X9), "8-byte matching slot read should hit X9 cache")
+    assert_eq(code.pos(), p_hit1)
+
+    // 8-byte Operand.Slot copy preserves src_signed=true (must not force false).
+    let p_copy = code.pos()
+    ra.store_op_to_slot(code, Operand.Slot(slot_a, 8, true, false), slot_b, 8, false)
+    assert_eq(code.pos() - p_copy, 4) // single `str x9, [sp, #slot_b]` using cached X9
+
+    let p_hit2 = code.pos()
+    let r_hit2 = ra.materialize_gp(code, Operand.Slot(slot_b, 8, true, false), X16)
+    assert_msg(r_hit2.eq(X9), "8-byte slot copy should preserve signed=true cache hit")
+    assert_eq(code.pos(), p_hit2)
+
+    // Signedness mismatch on the same 8-byte slot must miss and emit real `ldr`.
+    let p_miss_sign = code.pos()
+    let r_miss_sign = ra.materialize_gp(code, Operand.Slot(slot_b, 8, false, false), X16)
+    assert_msg(r_miss_sign.eq(X16), "signedness mismatch must miss cache")
+    assert_eq(code.pos() - p_miss_sign, 4)
+    assert_eq(le_word(code.buf, p_miss_sign, 4), expected_ldr_sp(X16, builtin.to[i64](slot_b), 8, false))
+    return Ok(void)
+}
+
+@test("multi-round GP pool allocation and release preserves all 5 pool registers")
+fn test_multi_round_gp_pool_alloc_and_release() -> Result[void, String] {
+    let mut code = CodeBuf.with_capacity(256) catch err { return Err(err.message()) }
+    defer code.destroy()
+    let mut ra = RegAlloc.new()
+    defer ra.destroy()
+
+    let slot_narrow = ra.alloc_slot(1, 1)
+    let slot_wide = ra.alloc_slot(8, 8)
+    let expected_mask: u32 = (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13)
+
+    for _ in 0..3 {
+        let mut mask: u32 = 0
+        let regs = DomainVec[i64].new()
+        for _ in 0..5 {
+            match ra.alloc_gp() {
+                Some(r) => {
+                    assert_msg(is_pool_gp(r), "allocated reg must be in X9..X13 pool")
+                    mask = mask | (1 << r.code())
+                    regs.push(builtin.to[i64](r.raw))
+                },
+                None => {
+                    regs.drop()
+                    return Err("expected 5 GP pool registers to be allocatable")
+                },
+            }
+        }
+        assert_eq(mask, expected_mask)
+        assert_msg(ra.alloc_gp().is_none(), "6th alloc_gp must return None when pool is full")
+
+        // Exercise narrow and 8-byte slot stores while all 5 pool regs are live.
+        ra.store_op_to_slot(code, Operand.Reg(X9, 1, true), slot_narrow, 1, false)
+        ra.store_op_to_slot(code, Operand.Reg(X10, 8, false), slot_wide, 8, false)
+        let _ = ra.finish_gp_result(code, X0, 2, true)
+        let _ = ra.finish_gp_result(code, X0, 8, false)
+
+        // Release all 5 pool regs via release_op.
+        for i in 0..5 {
+            let raw = builtin.truncate[u8](regs.index_get(i))
+            ra.release_op(Operand.Reg(Reg { raw: raw }, 8, false))
+        }
+        regs.drop()
+    }
+
+    // Final verification: all 5 pool registers remain allocatable after 3 rounds.
+    let mut final_mask: u32 = 0
+    for _ in 0..5 {
+        match ra.alloc_gp() {
+            Some(r) => { final_mask = final_mask | (1 << r.code()) },
+            None => { return Err("pool GP leak detected across alloc/release rounds") },
+        }
+    }
+    assert_eq(final_mask, expected_mask)
+    return Ok(void)
+}
