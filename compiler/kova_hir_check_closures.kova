@@ -795,10 +795,70 @@ fn hir_is_once_fn_local(hir: TypedHir, lid: LocalId) -> bool {
     return hir.pool.is_callable(loc.type_id) && (tr.tag_bits & HIR_FN_KIND_ONCE_FN) != 0
 }
 
+fn hir_is_once_fn_type(hir: TypedHir, ty: TypeId) -> bool {
+    if ty == HIR_NONE { return false }
+    return hir.pool.is_callable(ty) && (hir.pool.type_row(ty).tag_bits & HIR_FN_KIND_ONCE_FN) != 0
+}
+
 fn hir_is_linear_local(hir: TypedHir, lid: LocalId) -> bool {
     if lid == HIR_NONE || hir_i64(lid) >= hir.locals.len() { return false }
     let loc = hir.locals.index_get(hir_i64(lid))
     return loc.is_unique || hir_is_once_fn_local(hir, lid)
+}
+
+fn hir_pat_binds_linear(hir: TypedHir, pat_id: PatId) -> bool {
+    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return false }
+    let p = hir.pats.index_get(hir_i64(pat_id))
+    if p.kind == HIR_PAT_BIND {
+        if p.local_id != HIR_NONE && (hir_is_linear_local(hir, p.local_id) || hir.pool.is_unique(p.type_id)) {
+            return true
+        }
+        return false
+    }
+    if p.kind == HIR_PAT_VARIANT {
+        let sub_len = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < sub_len {
+            let sub_pid = hir.extra_u32.index_get(hir_i64(p.data1) + i)
+            if hir_pat_binds_linear(hir, sub_pid) { return true }
+            i += 1
+        }
+        return false
+    }
+    if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_OR {
+        let len = hir_i64(p.data1)
+        let mut i: i64 = 0
+        while i < len {
+            let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i)
+            if hir_pat_binds_linear(hir, sub_pid) { return true }
+            i += 1
+        }
+        return false
+    }
+    if p.kind == HIR_PAT_SLICE {
+        if p.local_id != HIR_NONE && (hir_is_linear_local(hir, p.local_id) || hir.pool.is_unique(p.type_id)) {
+            return true
+        }
+        let len = hir_i64(p.data1)
+        let mut i: i64 = 0
+        while i < len {
+            let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i)
+            if hir_pat_binds_linear(hir, sub_pid) { return true }
+            i += 1
+        }
+        return false
+    }
+    if p.kind == HIR_PAT_STRUCT {
+        let pair_cnt = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < pair_cnt {
+            let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i * 2 + 1)
+            if hir_pat_binds_linear(hir, sub_pid) { return true }
+            i += 1
+        }
+        return false
+    }
+    return false
 }
 
 fn mark_frame_capture_consumed(hir: TypedHir, mut frame: ClosureCaptureFrame, lid: LocalId) -> ClosureCaptureFrame {
@@ -844,14 +904,30 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
     }
 
     if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
-        frame = analyze_closure_body_expr(hir, frame, e.data0, consume_value)
+        let consumes_rhs = consume_value || hir.pool.is_unique(e.type_id)
+        let consumes_lhs = consumes_rhs || (e.kind == HIR_EXPR_CATCH && e.data2 != HIR_NONE && hir_is_linear_local(hir, e.data2))
+        frame = analyze_closure_body_expr(hir, frame, e.data0, consumes_lhs)
         if e.data1 != HIR_NONE {
-            frame = analyze_closure_body_expr(hir, frame, e.data1, consume_value)
+            frame = analyze_closure_body_expr(hir, frame, e.data1, consumes_rhs)
         }
         return frame
     }
 
-    if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_NEW {
+    if e.kind == HIR_EXPR_NEW {
+        return analyze_closure_body_expr(hir, frame, e.data0, true)
+    }
+
+    if e.kind == HIR_EXPR_TRY {
+        let mut consumes_inner = consume_value
+        if !consumes_inner && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+            if hir.pool.is_unique(hir.exprs.index_get(hir_i64(e.data0)).type_id) {
+                consumes_inner = true
+            }
+        }
+        return analyze_closure_body_expr(hir, frame, e.data0, consumes_inner)
+    }
+
+    if e.kind == HIR_EXPR_CAST {
         return analyze_closure_body_expr(hir, frame, e.data0, consume_value)
     }
 
@@ -861,7 +937,10 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
     }
 
     if e.kind == HIR_EXPR_INDEX {
-        frame = analyze_closure_body_expr(hir, frame, e.data0, false)
+        let is_unique_elem_move = (e.flags & HIR_EFLAG_SUBSLICE) == 0 &&
+            (consume_value || (e.flags & HIR_EFLAG_MOVE) != 0) &&
+            hir.pool.is_unique(e.type_id)
+        frame = analyze_closure_body_expr(hir, frame, e.data0, is_unique_elem_move)
         if e.data1 != HIR_NONE {
             frame = analyze_closure_body_expr(hir, frame, e.data1, false)
         }
@@ -932,7 +1011,10 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         let a_start = hir_i64(e.data1)
         let a_len = hir_i64(e.data2)
-        let has_callee = e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len()
+        let is_builtin = (e.flags & HIR_EFLAG_BUILTIN) != 0
+        let is_trait_call = (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0
+        let has_trait_method = is_trait_call && e.data3 != HIR_NONE && hir_i64(e.data3) < hir.trait_methods.len()
+        let has_callee = !is_trait_call && !is_builtin && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len()
         let mut i: i64 = 0
         while i < a_len {
             let ae_id = hir.extra_u32.index_get(a_start + i)
@@ -941,13 +1023,31 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
                 let is_mut = (ae.flags & HIR_EFLAG_MUT_ARG) != 0
                 let is_explicit_move = (ae.flags & HIR_EFLAG_MOVE) != 0
                 let mut param_is_move = false
-                if (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE && i == 0 &&
-                   str_eq(hir.pool.sym_text(e.data3), "drop") {
-                    param_is_move = true
+                if is_builtin {
+                    if e.data3 != HIR_NONE && i == 0 {
+                        let bname = hir.pool.sym_text(e.data3)
+                        if str_eq(bname, "drop") || str_eq(bname, "$spawn") || str_eq(bname, "builtin.forget") {
+                            param_is_move = true
+                        }
+                    }
+                } else if has_trait_method {
+                    let tm = hir.trait_methods.index_get(hir_i64(e.data3))
+                    if i < hir_i64(tm.param_len) {
+                        let pm = hir.params.index_get(hir_i64(tm.param_start) + i)
+                        if pm.is_move || hir_is_once_fn_type(hir, pm.type_id) {
+                            param_is_move = true
+                        }
+                    }
+                    if i == 0 && str_eq(hir.pool.sym_text(tm.name_sym), "drop") {
+                        param_is_move = true
+                    }
                 } else if has_callee {
                     let cfn = hir.funcs.index_get(hir_i64(e.data0))
                     if i < hir_i64(cfn.param_len) {
-                        param_is_move = hir.params.index_get(hir_i64(cfn.param_start) + i).is_move
+                        let pm = hir.params.index_get(hir_i64(cfn.param_start) + i)
+                        if pm.is_move || hir_is_once_fn_type(hir, pm.type_id) {
+                            param_is_move = true
+                        }
                     }
                     let cname = hir.pool.sym_text(cfn.name_sym)
                     if i == 0 && (str_eq(cname, "drop") || str_starts_with(cname, "drop$m$") || hir_str_contains(cname, ".drop$m$")) {
@@ -962,20 +1062,28 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
     }
 
     if e.kind == HIR_EXPR_INDIRECT_CALL {
+        let mut callee_ty: TypeId = HIR_NONE
         if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
             let ce = hir.exprs.index_get(hir_i64(e.data0))
+            callee_ty = ce.type_id
             if ce.kind == HIR_EXPR_LOCAL {
                 if hir_is_once_fn_local(hir, ce.data0) {
                     frame = mark_frame_capture_consumed(hir, frame, ce.data0)
                 }
             } else {
-                let ce_is_once = hir.pool.is_callable(ce.type_id) &&
-                    (hir.pool.type_row(ce.type_id).tag_bits & HIR_FN_KIND_ONCE_FN) != 0
+                let ce_is_once = hir_is_once_fn_type(hir, ce.type_id)
                 frame = analyze_closure_body_expr(hir, frame, e.data0, ce_is_once)
             }
-        } else if e.data3 != HIR_NONE && hir_is_once_fn_local(hir, e.data3) {
-            frame = mark_frame_capture_consumed(hir, frame, e.data3)
+        } else if e.data3 != HIR_NONE {
+            if hir_i64(e.data3) < hir.locals.len() {
+                callee_ty = hir.locals.index_get(hir_i64(e.data3)).type_id
+            }
+            if hir_is_once_fn_local(hir, e.data3) {
+                frame = mark_frame_capture_consumed(hir, frame, e.data3)
+            }
         }
+        let callee_is_callable = callee_ty != HIR_NONE && hir.pool.is_callable(callee_ty)
+        let crow = if callee_is_callable { hir.pool.type_row(callee_ty) } else { hir.pool.type_row(HIR_TID_VOID) }
         let a_start = hir_i64(e.data1)
         let a_len = hir_i64(e.data2)
         let mut i: i64 = 0
@@ -983,7 +1091,16 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
             let ae_id = hir.extra_u32.index_get(a_start + i)
             if ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
                 let ae = hir.exprs.index_get(hir_i64(ae_id))
-                frame = analyze_closure_body_expr(hir, frame, ae_id, (ae.flags & HIR_EFLAG_MOVE) != 0)
+                let is_mut = (ae.flags & HIR_EFLAG_MUT_ARG) != 0
+                let is_explicit_move = (ae.flags & HIR_EFLAG_MOVE) != 0
+                let mut param_is_once = false
+                if callee_is_callable && i < hir_i64(crow.extra_len) {
+                    let pty = hir.pool.extra_at(crow.extra_start + hir_u32(i))
+                    if hir_is_once_fn_type(hir, pty) {
+                        param_is_once = true
+                    }
+                }
+                frame = analyze_closure_body_expr(hir, frame, ae_id, !is_mut && (is_explicit_move || param_is_once))
             }
             i += 1
         }
@@ -1002,7 +1119,8 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
     }
 
     if e.kind == HIR_EXPR_IF {
-        frame = analyze_closure_body_expr(hir, frame, e.data0, false)
+        let consumes_scrut = (e.flags & AST_FLAG_LET_FORM) != 0 && hir_pat_binds_linear(hir, e.data3)
+        frame = analyze_closure_body_expr(hir, frame, e.data0, consumes_scrut)
         frame = analyze_closure_body_block(hir, frame, e.data1)
         if e.data2 != HIR_NONE {
             frame = analyze_closure_body_expr(hir, frame, e.data2, consume_value)
@@ -1011,10 +1129,20 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
     }
 
     if e.kind == HIR_EXPR_MATCH {
-        frame = analyze_closure_body_expr(hir, frame, e.data0, false)
         let a_start = hir_i64(e.data1)
         let a_len = hir_i64(e.data2)
+        let mut consumes_scrut = false
         let mut i: i64 = 0
+        while i < a_len {
+            let pat_id = hir.extra_u32.index_get(a_start + i * 3)
+            if hir_pat_binds_linear(hir, pat_id) {
+                consumes_scrut = true
+                break
+            }
+            i += 1
+        }
+        frame = analyze_closure_body_expr(hir, frame, e.data0, consumes_scrut)
+        i = 0
         while i < a_len {
             let guard_e = hir.extra_u32.index_get(a_start + i * 3 + 1)
             let body_e = hir.extra_u32.index_get(a_start + i * 3 + 2)
@@ -1055,7 +1183,8 @@ fn analyze_closure_body_block(hir: TypedHir, mut frame: ClosureCaptureFrame, blo
                     frame = analyze_closure_body_expr(hir, frame, st.data0, true)
                 }
             } else if st.kind == HIR_STMT_WHILE {
-                frame = analyze_closure_body_expr(hir, frame, st.data0, false)
+                let consumes_scrut = (st.flags & AST_FLAG_LET_FORM) != 0 && hir_pat_binds_linear(hir, st.data2)
+                frame = analyze_closure_body_expr(hir, frame, st.data0, consumes_scrut)
                 frame = analyze_closure_body_block(hir, frame, st.data1)
             } else if st.kind == HIR_STMT_FOR {
                 frame = analyze_closure_body_expr(hir, frame, st.data0, false)

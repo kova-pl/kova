@@ -398,3 +398,276 @@ fn test_readonly_move_capture_repeatable() {
     assert_msg(cap.is_unique, "capture of @unique must have is_unique=true")
     assert_msg(!cap.is_consumed, "read-only capture must have is_consumed=false")
 }
+
+// ── 8. Pattern destructuring (`match`, `if let`, `while let`) ────────────────
+
+@test("8. match and if let destructuring Option[@unique] classifies ONCE while wildcard match stays SHARED")
+fn test_pattern_destructuring_consumption() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: `match opt { Some(r) => take(r), None => 0 }` -> ONCE + E0941
+    let match_src = "package demo.r35_match_bind\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn take(move r: Res) -> i64 { return r.id }\n" +
+        "fn bad_match(opt: Option[Res]) -> i64 {\n" +
+        "    let f = || -> i64 {\n" +
+        "        return match opt {\n" +
+        "            Some(r) => take(r),\n" +
+        "            None => 0,\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return f() + f()\n" +
+        "}\n"
+    let hir1 = lower_source_to_hir(match_src, "r35_match_bind.kova", 14, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_consuming_once_closure(hir1, 0, "opt", "match_bind_consume")
+    assert_msg(hir1.diags.has_code("E0941"), "expected E0941 for calling match-consuming closure twice")
+
+    // Case B: `if let Some(r) = opt { return r.id }` -> ONCE + E0941
+    let if_let_src = "package demo.r35_if_let_bind\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn bad_if_let(opt: Option[Res]) -> i64 {\n" +
+        "    let f = || -> i64 {\n" +
+        "        if let Some(r) = opt {\n" +
+        "            return r.id\n" +
+        "        }\n" +
+        "        return 0\n" +
+        "    }\n" +
+        "    return f() + f()\n" +
+        "}\n"
+    let hir2 = lower_source_to_hir(if_let_src, "r35_if_let_bind.kova", 15, empty_exp, HirTargetLayout.host_default())
+    defer hir2.destroy()
+    assert_consuming_once_closure(hir2, 0, "opt", "if_let_bind_consume")
+    assert_msg(hir2.diags.has_code("E0941"), "expected E0941 for calling if-let-consuming closure twice")
+
+    // Case C: `while let Some(r) = opt { return r.id }` -> ONCE + E0941
+    let while_let_src = "package demo.r35_while_let_bind\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn bad_while_let(opt: Option[Res]) -> i64 {\n" +
+        "    let f = || -> i64 {\n" +
+        "        while let Some(r) = opt {\n" +
+        "            return r.id\n" +
+        "        }\n" +
+        "        return 0\n" +
+        "    }\n" +
+        "    return f() + f()\n" +
+        "}\n"
+    let hir3 = lower_source_to_hir(while_let_src, "r35_while_let_bind.kova", 16, empty_exp, HirTargetLayout.host_default())
+    defer hir3.destroy()
+    assert_consuming_once_closure(hir3, 0, "opt", "while_let_bind_consume")
+    assert_msg(hir3.diags.has_code("E0941"), "expected E0941 for calling while-let-consuming closure twice")
+
+    // Case D: wildcard tag check `match opt { Some(_) => 1, None => 0 }` stays SHARED and repeatable
+    let wild_src = "package demo.r35_match_wild\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn ok_wildcard(opt: Option[Res]) -> i64 {\n" +
+        "    let f = move || -> i64 {\n" +
+        "        return match opt {\n" +
+        "            Some(_) => 1,\n" +
+        "            None => 0,\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return f() + f()\n" +
+        "}\n"
+    let hir4 = lower_source_to_hir(wild_src, "r35_match_wild.kova", 17, empty_exp, HirTargetLayout.host_default())
+    defer hir4.destroy()
+    assert_no_hir_errors(hir4, "match_wildcard_readonly")
+    let ci4 = hir4.closures.index_get(0)
+    assert_eq(ci4.invoke_mode, HIR_INVOKE_SHARED)
+    assert_msg(!ci4.consumes_unique_capture, "wildcard match must not mark consumes_unique_capture")
+    let Some(cap4) = find_capture_by_name(hir4, 0, "opt") else {
+        assert_msg(false, "expected capture `opt`")
+        return
+    }
+    assert_msg(!cap4.is_consumed, "wildcard match must keep capture unconsumed")
+}
+
+// ── 9. Trait method calls (`dyn Trait`, generic `T: Trait`, static trait) ────
+
+@test("9. dyn Trait and generic T: Trait instance and static move param calls classify ONCE")
+fn test_trait_method_move_consumption() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: `dyn Sink` instance method with `move` param
+    let dyn_src = "package demo.r35_trait_dyn\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "trait Sink {\n" +
+        "    fn send(self, move r: Res) -> i64\n" +
+        "}\n" +
+        "fn bad_dyn(s: dyn Sink) -> i64 {\n" +
+        "    let u = Res { id: 11 }\n" +
+        "    let f = move || -> i64 { return s.send(u) }\n" +
+        "    return f() + f()\n" +
+        "}\n"
+    let hir1 = lower_source_to_hir(dyn_src, "r35_trait_dyn.kova", 18, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_consuming_once_closure(hir1, 0, "u", "dyn_trait_move_param")
+    assert_msg(hir1.diags.has_code("E0941"), "expected E0941 for calling dyn trait consuming closure twice")
+
+    // Case B: generic `T: Sink` instance method with `move` param
+    let gen_src = "package demo.r35_trait_gen\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "trait Sink {\n" +
+        "    fn send(self, move r: Res) -> i64\n" +
+        "}\n" +
+        "fn bad_gen[T: Sink](s: T) -> i64 {\n" +
+        "    let u = Res { id: 12 }\n" +
+        "    let f = move || -> i64 { return s.send(u) }\n" +
+        "    return f() + f()\n" +
+        "}\n"
+    let hir2 = lower_source_to_hir(gen_src, "r35_trait_gen.kova", 19, empty_exp, HirTargetLayout.host_default())
+    defer hir2.destroy()
+    assert_consuming_once_closure(hir2, 0, "u", "generic_trait_move_param")
+    assert_msg(hir2.diags.has_code("E0941"), "expected E0941 for calling generic trait consuming closure twice")
+
+    // Case C: static trait method `T.consume(u)` with `move` param
+    let static_src = "package demo.r35_trait_static\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "trait StaticSink {\n" +
+        "    fn consume(move r: Res) -> i64\n" +
+        "}\n" +
+        "fn bad_static[T: StaticSink]() -> i64 {\n" +
+        "    let u = Res { id: 13 }\n" +
+        "    let f = move || -> i64 { return T.consume(u) }\n" +
+        "    return f() + f()\n" +
+        "}\n"
+    let hir3 = lower_source_to_hir(static_src, "r35_trait_static.kova", 20, empty_exp, HirTargetLayout.host_default())
+    defer hir3.destroy()
+    assert_consuming_once_closure(hir3, 0, "u", "static_trait_move_param")
+    assert_msg(hir3.diags.has_code("E0941"), "expected E0941 for calling static trait consuming closure twice")
+}
+
+// ── 10. `once fn` param passing, indirect runner, `spawn`, `builtin.forget` ──
+
+@test("10. passing captured once fn to once-fn param, indirect runner, spawn, and builtin.forget classify ONCE")
+fn test_once_fn_arg_spawn_and_forget_consumption() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: direct call `run_once(cb)` where param is `once fn() -> i64` without `move` keyword
+    let direct_src = "package demo.r35_once_param\n" +
+        "fn run_once(cb: once fn() -> i64) -> i64 { return cb() }\n" +
+        "fn bad_pass_once(cb: once fn() -> i64) -> i64 {\n" +
+        "    let f = || -> i64 { return run_once(cb) }\n" +
+        "    return f() + f()\n" +
+        "}\n"
+    let hir1 = lower_source_to_hir(direct_src, "r35_once_param.kova", 21, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_consuming_once_closure(hir1, 0, "cb", "direct_once_param")
+    assert_msg(hir1.diags.has_code("E0941"), "expected E0941 for calling closure forwarding once fn twice")
+
+    // Case B: indirect call `runner(cb)` where `runner: fn(once fn() -> i64) -> i64`
+    let indirect_src = "package demo.r35_once_indirect\n" +
+        "fn bad_indirect(runner: fn(once fn() -> i64) -> i64, cb: once fn() -> i64) -> i64 {\n" +
+        "    let f = || -> i64 { return runner(cb) }\n" +
+        "    return f() + f()\n" +
+        "}\n"
+    let hir2 = lower_source_to_hir(indirect_src, "r35_once_indirect.kova", 22, empty_exp, HirTargetLayout.host_default())
+    defer hir2.destroy()
+    assert_consuming_once_closure(hir2, 0, "cb", "indirect_once_param")
+    assert_msg(hir2.diags.has_code("E0941"), "expected E0941 for calling closure forwarding once fn via fn ptr twice")
+
+    // Case C: builtin `spawn(cb)`
+    let spawn_src = "package demo.r35_once_spawn\n" +
+        "fn bad_spawn(cb: once fn() -> i64) {\n" +
+        "    let f = || { spawn(cb) }\n" +
+        "    f()\n" +
+        "    f()\n" +
+        "}\n"
+    let hir3 = lower_source_to_hir(spawn_src, "r35_once_spawn.kova", 23, empty_exp, HirTargetLayout.host_default())
+    defer hir3.destroy()
+    assert_consuming_once_closure(hir3, 0, "cb", "builtin_spawn_once")
+    assert_msg(hir3.diags.has_code("E0941"), "expected E0941 for calling closure spawning once fn twice")
+
+    // Case D: `builtin.forget(u)`
+    let forget_src = "package demo.r35_builtin_forget\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn bad_forget() {\n" +
+        "    let u = Res { id: 14 }\n" +
+        "    let f = move || { builtin.forget(u) }\n" +
+        "    f()\n" +
+        "    f()\n" +
+        "}\n"
+    let hir4 = lower_source_to_hir(forget_src, "r35_builtin_forget.kova", 24, empty_exp, HirTargetLayout.host_default())
+    defer hir4.destroy()
+    assert_consuming_once_closure(hir4, 0, "u", "builtin_forget_unique")
+    assert_msg(hir4.diags.has_code("E0941"), "expected E0941 for calling closure calling builtin.forget twice")
+}
+
+// ── 11. Unwrap (`?`, `??`), `new`, and fixed-array element move ──────────────
+
+@test("11. try unwrap, orelse, new boxing, and fixed-array element move classify ONCE")
+fn test_unwrap_box_and_index_consumption() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: `(opt?).id` unwraps `Option[Res]` even inside non-consuming field read
+    let opt_try_src = "package demo.r35_opt_try\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn bad_opt_try(opt: Option[Res]) -> Option[i64] {\n" +
+        "    let f = || -> Option[i64] { return Some((opt?).id) }\n" +
+        "    let _a = f()\n" +
+        "    return f()\n" +
+        "}\n"
+    let hir1 = lower_source_to_hir(opt_try_src, "r35_opt_try.kova", 25, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_consuming_once_closure(hir1, 0, "opt", "opt_try_field")
+    assert_msg(hir1.diags.has_code("E0941"), "expected E0941 for calling opt? consuming closure twice")
+
+    // Case B: `res?;` where `res: Result[i64, Res]` returns `@unique` error on early exit
+    let res_try_src = "package demo.r35_res_try\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn bad_res_try(res: Result[i64, Res]) -> Result[i64, Res] {\n" +
+        "    let f = || -> Result[i64, Res] {\n" +
+        "        res?;\n" +
+        "        return Ok(1)\n" +
+        "    }\n" +
+        "    let _a = f()\n" +
+        "    return f()\n" +
+        "}\n"
+    let hir2 = lower_source_to_hir(res_try_src, "r35_res_try.kova", 26, empty_exp, HirTargetLayout.host_default())
+    defer hir2.destroy()
+    assert_consuming_once_closure(hir2, 0, "res", "res_try_stmt")
+    assert_msg(hir2.diags.has_code("E0941"), "expected E0941 for calling res? consuming closure twice")
+
+    // Case C: `(new u).id` moves `u` into boxed storage even when only `.id` is read
+    let new_src = "package demo.r35_new_box\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn bad_new() -> i64 {\n" +
+        "    let u = Res { id: 15 }\n" +
+        "    let f = move || -> i64 { return (new u).id }\n" +
+        "    return f() + f()\n" +
+        "}\n"
+    let hir3 = lower_source_to_hir(new_src, "r35_new_box.kova", 27, empty_exp, HirTargetLayout.host_default())
+    defer hir3.destroy()
+    assert_consuming_once_closure(hir3, 0, "u", "new_box_field")
+    assert_msg(hir3.diags.has_code("E0941"), "expected E0941 for calling (new u).id closure twice")
+
+    // Case D: `(opt ?? fallback).id` moves both `opt` and `fallback`
+    let orelse_src = "package demo.r35_orelse_field\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn bad_orelse(opt: Option[Res]) -> i64 {\n" +
+        "    let fallback = Res { id: 16 }\n" +
+        "    let f = move || -> i64 { return (opt ?? fallback).id }\n" +
+        "    return f() + f()\n" +
+        "}\n"
+    let hir4 = lower_source_to_hir(orelse_src, "r35_orelse_field.kova", 28, empty_exp, HirTargetLayout.host_default())
+    defer hir4.destroy()
+    assert_consuming_once_closure(hir4, 0, "opt", "orelse_opt_consume")
+    assert_consuming_once_closure(hir4, 0, "fallback", "orelse_fallback_consume")
+    assert_msg(hir4.diags.has_code("E0941"), "expected E0941 for calling orelse consuming closure twice")
+}
