@@ -1,6 +1,7 @@
 package tests.obs.kova_obs_producers
 
 import std.bytes.bytesize.{ByteSize}
+import std.mem.audit.{audit_arena_threshold_bytes}
 import std.mem.ledger.{MemLedger}
 import std.mem.scope_arena.{ScopeArena}
 import std.mem.chunk_pool.{ChunkPool}
@@ -337,4 +338,35 @@ fn kova_obs_cancel_chain() {
     assert(begin.arg0 != 0 && begin.arg0 == end.arg0)
     assert(begin.arg1 != 0 && begin.arg1 == end.arg1)
     assert(begin.mono_ns <= root.mono_ns && root.mono_ns <= child.mono_ns && child.mono_ns <= end.mono_ns)
+}
+
+// KOVA_ARENA_WARN_KB=1 exercises the diagnostic. With warnings off only
+// the non-pool backing release should be recorded.
+@test("retirement follows the configured bloat threshold")
+fn kova_obs_retirement() {
+    let ledger = MemLedger.root("retire", ByteSize.b(8192)) catch { assert(false); return }
+    let mut arena = ScopeArena.with_ledger("retire", ByteSize.b(4096), ledger.retain()) catch { assert(false); return }
+    let block: [2048]u8 = [0; 2048]
+    assert(arena.alloc_slice_copy[u8](block[..]).is_ok())
+    let threshold = audit_arena_threshold_bytes()
+    let mut buffer: [256]u64 = [0; 256]
+    let mut callback: KovaObsCallback = |slot: usize| { kova_obs_record(slot) }
+    kova_obs_buffer = unsafe { builtin.addr(builtin.stack_addr(buffer)) }
+    kova_obs_count = 0
+    unsafe { kova_obs_install(builtin.addr(builtin.stack_addr(callback)), 0) }
+    defer { unsafe { kova_obs_install(0, 0) } }
+    drop(move arena)
+    let release = kova_obs_find(34)
+    assert_eq(release.arg1, 4112)
+    assert(release.arg0 >> 32 != 0 && (release.arg0 & 4294967295) != 0)
+    if threshold > 0 && threshold <= 2048 {
+        assert_eq(kova_obs_count, 2)
+        let diagnostic = kova_obs_at(0)
+        assert_eq(diagnostic.site_id, 36)
+        assert_eq(diagnostic.kind, 36)
+        assert_eq(diagnostic.arg0, release.arg0)
+        assert_eq(diagnostic.arg1, 2048)
+    } else {
+        assert_eq(kova_obs_count, 1)
+    }
 }
