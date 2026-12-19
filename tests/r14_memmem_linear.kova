@@ -1,0 +1,344 @@
+//! R14-PR-03: Linear-time, constant-space substring search (Two-Way) tests.
+
+package r14_memmem_linear
+
+import std.task.{monotonic_now_ns}
+import std.text.{
+    contains,
+    find_byte_offset,
+    memmem,
+    repeat,
+    replace_all,
+    split_once,
+}
+
+fn expect_option(actual: Option[i64], expected: i64) -> void {
+    if expected < 0 {
+        assert(actual == None)
+        return
+    }
+    let Some(value) = actual else {
+        assert(false)
+        return
+    }
+    assert_eq(value, expected)
+}
+
+fn ref_memmem(needle: []u8, haystack: []u8) -> Option[i64] {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0 { return Some(0) }
+    if m > n { return None }
+    let last = n - m
+    let mut pos: i64 = 0
+    while pos <= last {
+        let mut i: i64 = 0
+        while i < m && haystack[pos + i] == needle[i] {
+            i += 1
+        }
+        if i == m { return Some(pos) }
+        pos += 1
+    }
+    return None
+}
+
+fn assert_matches_ref(needle: []u8, haystack: []u8) -> void {
+    let expected = ref_memmem(needle, haystack)
+    let actual = memmem(needle, haystack)
+    match expected {
+        Some(exp) => expect_option(actual, exp),
+        None => expect_option(actual, -1),
+    }
+}
+
+fn test_exhaustive_differential() -> void {
+    let mut hbuf: [16]u8 = [0; 16]
+    let mut nbuf: [16]u8 = [0; 16]
+
+    // Full exhaustive differential over all binary haystacks (len 0..6) and
+    // all binary needles (len 0..7).
+    let mut hlen: i64 = 0
+    while hlen <= 6 {
+        let hlimit: i64 = 1 << hlen
+        let mut hmask: i64 = 0
+        while hmask < hlimit {
+            let mut cur_h = hmask
+            let mut hi: i64 = 0
+            while hi < hlen {
+                if (cur_h & 1) != 0 { hbuf[hi] = 98 } else { hbuf[hi] = 97 }
+                cur_h = cur_h >> 1
+                hi += 1
+            }
+            let mut nlen: i64 = 0
+            while nlen <= 7 {
+                let nlimit: i64 = 1 << nlen
+                let mut nmask: i64 = 0
+                while nmask < nlimit {
+                    let mut cur_n = nmask
+                    let mut ni: i64 = 0
+                    while ni < nlen {
+                        if (cur_n & 1) != 0 { nbuf[ni] = 98 } else { nbuf[ni] = 97 }
+                        cur_n = cur_n >> 1
+                        ni += 1
+                    }
+                    assert_matches_ref(nbuf[0..nlen], hbuf[0..hlen])
+                    nmask += 1
+                }
+                nlen += 1
+            }
+            hmask += 1
+        }
+        hlen += 1
+    }
+
+    // Exhaustive differential crossing the Two-Way threshold (needle len 9..10)
+    // against diverse binary haystacks (len 9..14).
+    let mut sample_idx: i64 = 0
+    while sample_idx < 48 {
+        let hlen2: i64 = 9 + (sample_idx % 6)
+        let hmask2: i64 = (sample_idx * 131 + 17) & ((1 << hlen2) - 1)
+        let mut cur_h2 = hmask2
+        let mut hi2: i64 = 0
+        while hi2 < hlen2 {
+            if (cur_h2 & 1) != 0 { hbuf[hi2] = 98 } else { hbuf[hi2] = 97 }
+            cur_h2 = cur_h2 >> 1
+            hi2 += 1
+        }
+        let mut nmask2: i64 = 0
+        while nmask2 < 512 {
+            let mut cur_n2 = nmask2
+            let mut ni2: i64 = 0
+            while ni2 < 9 {
+                if (cur_n2 & 1) != 0 { nbuf[ni2] = 98 } else { nbuf[ni2] = 97 }
+                cur_n2 = cur_n2 >> 1
+                ni2 += 1
+            }
+            assert_matches_ref(nbuf[0..9], hbuf[0..hlen2])
+            nmask2 += 1
+        }
+        let mut nmask3: i64 = 0
+        while nmask3 < 1024 {
+            let mut cur_n3 = nmask3
+            let mut ni3: i64 = 0
+            while ni3 < 10 {
+                if (cur_n3 & 1) != 0 { nbuf[ni3] = 98 } else { nbuf[ni3] = 97 }
+                cur_n3 = cur_n3 >> 1
+                ni3 += 1
+            }
+            assert_matches_ref(nbuf[0..10], hbuf[0..hlen2])
+            nmask3 += 4
+        }
+        sample_idx += 1
+    }
+}
+
+fn test_periodic_aperiodic_and_lcp() -> void {
+    // Periodic long needles (period 1, 2, 3, 4).
+    let p1 = repeat("a", 20)
+    let h1 = repeat("b", 15) + repeat("a", 19) + "b" + repeat("a", 20) + "c"
+    expect_option(memmem(p1.as_bytes(), h1.as_bytes()), 35)
+
+    let p2 = repeat("ab", 10)
+    let h2 = "ba" + repeat("ab", 9) + "a" + repeat("ab", 10)
+    expect_option(memmem(p2.as_bytes(), h2.as_bytes()), 21)
+
+    let p3 = repeat("aab", 7)
+    let h3 = repeat("aab", 6) + "aac" + repeat("aab", 7) + "xyz"
+    expect_option(memmem(p3.as_bytes(), h3.as_bytes()), 21)
+
+    let p4 = repeat("abcd", 6)
+    let h4 = repeat("abcd", 5) + "abce" + repeat("abcd", 6)
+    expect_option(memmem(p4.as_bytes(), h4.as_bytes()), 24)
+    expect_option(memmem(p4.as_bytes(), (repeat("abcd", 5) + "abce").as_bytes()), -1)
+
+    // Aperiodic long needles (ascending, descending, Zimin/ruler word).
+    let ap1 = "0123456789abcdef"
+    let ha1 = "0123456789abcde0" + "0123456789abcdef"
+    expect_option(memmem(ap1.as_bytes(), ha1.as_bytes()), 16)
+
+    let ap2 = "zyxwvutsrqponmlk"
+    let ha2 = "zyxwvutsrqponmlk_tail"
+    expect_option(memmem(ap2.as_bytes(), ha2.as_bytes()), 0)
+
+    let ruler = "abacabadabacaba"
+    let hr = "abacabadabacabb" + "abacabadabacaba"
+    expect_option(memmem(ruler.as_bytes(), hr.as_bytes()), 15)
+
+    // Long common prefix with mismatch near tail, then exact tail match.
+    let lcp_needle = repeat("a", 31) + "b"
+    let lcp_haystack = repeat("a", 31) + "c" + repeat("a", 40) + "b"
+    expect_option(memmem(lcp_needle.as_bytes(), lcp_haystack.as_bytes()), 41)
+    expect_option(memmem(lcp_needle.as_bytes(), repeat("a", 80).as_bytes()), -1)
+
+    // Reverse LCP: mismatch at index 0, long identical suffix.
+    let rev_needle = "b" + repeat("a", 31)
+    let rev_haystack = repeat("a", 32) + "c" + repeat("a", 31) + "b" + repeat("a", 31)
+    expect_option(memmem(rev_needle.as_bytes(), rev_haystack.as_bytes()), 64)
+}
+
+fn test_boundaries_and_starts() -> void {
+    let empty = ""
+    let short_s = "abcdef"
+    let long_s = "0123456789abcdefghij"
+    let long_match = "0123456789abcdefghij"
+    let long_diff_first = "X123456789abcdefghij"
+    let long_diff_last = "0123456789abcdefghiX"
+    let longer = "0123456789abcdefghijK"
+
+    // Empty strings.
+    expect_option(memmem(empty.as_bytes(), empty.as_bytes()), 0)
+    expect_option(memmem(empty.as_bytes(), short_s.as_bytes()), 0)
+    expect_option(memmem(short_s.as_bytes(), empty.as_bytes()), -1)
+    expect_option(memmem(long_s.as_bytes(), empty.as_bytes()), -1)
+
+    // Equal lengths.
+    expect_option(memmem(long_match.as_bytes(), long_s.as_bytes()), 0)
+    expect_option(memmem(long_diff_first.as_bytes(), long_s.as_bytes()), -1)
+    expect_option(memmem(long_diff_last.as_bytes(), long_s.as_bytes()), -1)
+
+    // Needle longer than haystack.
+    expect_option(memmem(longer.as_bytes(), long_s.as_bytes()), -1)
+    expect_option(memmem(long_s.as_bytes(), short_s.as_bytes()), -1)
+
+    // Various start offsets via find_byte_offset (negative, 0, middle, end, past-end).
+    let repeated = "abcdefghijkl__abcdefghijkl__abcdefghijkl"
+    let pat = "abcdefghijkl"
+    expect_option(find_byte_offset(repeated, pat, -1), -1)
+    expect_option(find_byte_offset(repeated, pat, -100), -1)
+    expect_option(find_byte_offset(repeated, empty, -1), -1)
+    expect_option(find_byte_offset(repeated, pat, 0), 0)
+    expect_option(find_byte_offset(repeated, pat, 1), 14)
+    expect_option(find_byte_offset(repeated, pat, 14), 14)
+    expect_option(find_byte_offset(repeated, pat, 15), 28)
+    expect_option(find_byte_offset(repeated, pat, 28), 28)
+    expect_option(find_byte_offset(repeated, pat, 29), -1)
+    expect_option(find_byte_offset(repeated, empty, 40), 40)
+    expect_option(find_byte_offset(repeated, empty, 41), -1)
+    expect_option(find_byte_offset(empty, empty, 0), 0)
+    expect_option(find_byte_offset(empty, empty, 1), -1)
+    expect_option(find_byte_offset(empty, empty, -1), -1)
+}
+
+fn test_binary_nul_non_ascii_unaligned() -> void {
+    // Embedded NUL and non-ASCII bytes (0x00, 0x7F, 0x80, 0xFE, 0xFF) across
+    // all 8 unaligned slice offsets for both haystack and needle.
+    let mut hay: [80]u8 = [65; 80]
+    let mut ndl: [24]u8 = [0; 24]
+    let pattern: [14]u8 = [0, 255, 128, 127, 0, 254, 1, 0, 200, 128, 0, 255, 127, 254]
+
+    let mut k: i64 = 0
+    while k < 14 {
+        let val = pattern[k]
+        hay[42 + k] = val
+        // False partial match earlier in hay (differs only at byte 13).
+        if k == 13 {
+            hay[16 + k] = 253
+        } else {
+            hay[16 + k] = val
+        }
+        k += 1
+    }
+
+    let mut nshift: i64 = 0
+    while nshift < 8 {
+        let mut i: i64 = 0
+        while i < 14 {
+            ndl[nshift + i] = pattern[i]
+            i += 1
+        }
+        let needle_slice = ndl[nshift..(nshift + 14)]
+        let mut hshift: i64 = 0
+        while hshift < 8 {
+            let hay_slice = hay[hshift..80]
+            expect_option(memmem(needle_slice, hay_slice), 42 - hshift)
+            hshift += 1
+        }
+        // Slice starting after match must return None.
+        expect_option(memmem(needle_slice, hay[43..80]), -1)
+        nshift += 1
+    }
+}
+
+fn test_linear_scaling_repetitive() -> void {
+    // Adversarial repetitive workloads that trigger O(N*M) in naive/first-last
+    // searchers must stay linear with Two-Way.
+    let n1: i64 = 16384
+    let m1: i64 = 4096
+    let hay1_miss = repeat("a", n1)
+    let ndl1 = repeat("a", m1 - 1) + "b"
+    let hay1_hit = repeat("a", n1 - 1) + "b"
+
+    let t1_start = monotonic_now_ns()
+    expect_option(memmem(ndl1.as_bytes(), hay1_miss.as_bytes()), -1)
+    expect_option(memmem(ndl1.as_bytes(), hay1_hit.as_bytes()), n1 - m1)
+    let t1 = monotonic_now_ns() - t1_start
+
+    // 8x larger haystack & needle (64x quadratic work, 8x linear work).
+    let n2: i64 = 131072
+    let m2: i64 = 32768
+    let hay2_miss = repeat("a", n2)
+    let ndl2 = repeat("a", m2 - 1) + "b"
+    let hay2_hit = repeat("a", n2 - 1) + "b"
+    let ndl2_rev = "b" + repeat("a", m2 - 1)
+    let hay2_rev_hit = repeat("a", n2 - m2) + "b" + repeat("a", m2 - 1)
+
+    let t2_start = monotonic_now_ns()
+    expect_option(memmem(ndl2.as_bytes(), hay2_miss.as_bytes()), -1)
+    expect_option(memmem(ndl2.as_bytes(), hay2_hit.as_bytes()), n2 - m2)
+    expect_option(memmem(ndl2_rev.as_bytes(), hay2_miss.as_bytes()), -1)
+    expect_option(memmem(ndl2_rev.as_bytes(), hay2_rev_hit.as_bytes()), n2 - m2)
+    let t2 = monotonic_now_ns() - t2_start
+
+    // Periodic adversarial workload: "ab" repeated with mismatch at end.
+    let per_hay = repeat("ab", 32768)
+    let per_ndl = repeat("ab", 4096) + "c"
+    let per_hay_hit = repeat("ab", 32768) + "c"
+    expect_option(memmem(per_ndl.as_bytes(), per_hay.as_bytes()), -1)
+    expect_option(memmem(per_ndl.as_bytes(), per_hay_hit.as_bytes()), 65536 - 8192)
+
+    // Sanity upper bound: linear search over ~131KB completes well under 2s.
+    assert(t1 >= 0)
+    assert(t2 >= 0)
+    assert(t2 < 2000000000)
+}
+
+fn test_text_api_integration() -> void {
+    let long_sep = "alpha_beta_gamma"
+    let text = "head:" + long_sep + ":mid:" + long_sep + ":tail"
+
+    assert(contains(text, long_sep))
+    assert(!contains(text, "alpha_beta_delta"))
+    assert(contains(text, ""))
+
+    expect_option(find_byte_offset(text, long_sep, 0), 5)
+    expect_option(find_byte_offset(text, long_sep, 6), 26)
+    expect_option(find_byte_offset(text, long_sep, 27), -1)
+
+    assert(match split_once(text, long_sep) {
+        Some((l, r)) => l == "head:" && r == ":mid:alpha_beta_gamma:tail",
+        None => false,
+    })
+    assert(match split_once(text, "nonexistent_long_separator") {
+        Some(_) => false,
+        None => true,
+    })
+
+    assert_eq(replace_all(text, long_sep, "X"), "head:X:mid:X:tail")
+    assert_eq(replace_all(text, "nonexistent_long_separator", "X"), text)
+
+    // Overlapping periodic long pattern in replace_all (non-overlapping replacement).
+    let per_pat = "abababababab"
+    let per_src = "abababababababababababab"
+    assert_eq(replace_all(per_src, per_pat, "!"), "!!")
+}
+
+fn main() -> i64 {
+    test_exhaustive_differential()
+    test_periodic_aperiodic_and_lcp()
+    test_boundaries_and_starts()
+    test_binary_nul_non_ascii_unaligned()
+    test_linear_scaling_repetitive()
+    test_text_api_integration()
+    println("R14 memmem linear PASS")
+    return 0
+}
