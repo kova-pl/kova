@@ -68,6 +68,9 @@ class KovaObsFreezeCard(unittest.TestCase):
             self.assertTrue(any(build_id))
             macho = platform.system() == "Darwin"
             if macho:
+                audit = Path(__file__).resolve().parents[2] / "std/mem/audit.kova"
+                line = next(i for i, text in enumerate(audit.read_text().splitlines(), 1)
+                            if text.startswith("pub fn kova_obs_memory("))
                 self.assertEqual((data[10], data[11]), (2, 16))
                 output = subprocess.check_output(["dwarfdump", "--uuid", exe], text=True, timeout=240)
                 self.assertEqual(build_id, uuid.UUID(output.split()[1]).bytes)
@@ -101,7 +104,7 @@ class KovaObsFreezeCard(unittest.TestCase):
                 self.assertEqual(event["status"], "resolved")
                 self.assertIn(marker.decode(), event["fn"])
                 if macho:
-                    self.assertRegex(event["loc"], r"audit[.]kova:[1-9][0-9]*$")
+                    self.assertTrue(event["loc"].endswith(f"audit.kova:{line}"), event)
             memory = ["memory", "--capture", f"file:{ring}", "--symbols", f"file:{sym}"]
             for fmt in ("agent", "json"):
                 output = obs(*memory, "--format", fmt)
