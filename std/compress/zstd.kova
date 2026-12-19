@@ -171,6 +171,73 @@ fn zstd_decompress_pure_into(
     return Ok(void)
 }
 
+// Pre-validates all concatenated Zstandard and skippable frames in `[start, end)`
+// before invoking native libzstd so frame count, window, dictionary, and cumulative
+// known content-size quotas match `zstd_decompress_pure_into` without extra output buffers.
+fn zstd_validate_native_frames(
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    let mut cur = ZstdCursor.open(input, start, end)
+    let mut frames_seen = 0
+    let mut known_out_bytes = 0
+    while cur.pos < cur.end {
+        let magic = cur.uint(4)?
+        if magic == ZSTD_MAGIC {
+            frames_seen += 1
+            if limits.max_entries > 0 && frames_seen > limits.max_entries {
+                return Err(CompressErr.QuotaExceeded)
+            }
+            let rem_budget = if limits.max_output_bytes >= 0 {
+                limits.max_output_bytes - known_out_bytes
+            } else {
+                limits.max_output_bytes
+            }
+            let (c2, hdr) = zstd_parse_frame_header(cur, limits, rem_budget)?
+            cur = c2
+            if limits.max_output_bytes >= 0 && hdr.content_size >= 0 {
+                known_out_bytes += hdr.content_size
+            }
+            let block_limit = if hdr.window < ZSTD_MAX_BLOCK_SIZE { hdr.window } else { ZSTD_MAX_BLOCK_SIZE }
+            let mut last_block = false
+            while !last_block {
+                let bhdr_u64 = cur.uint(3)?
+                let bhdr = u64_to_i64(bhdr_u64)
+                last_block = (bhdr & 1) != 0
+                let kind = (bhdr >> 1) & 3
+                let bsize = bhdr >> 3
+                if kind == 3 || bsize > ZSTD_MAX_BLOCK_SIZE {
+                    return Err(CompressErr.Malformed)
+                }
+                if kind == 2 {
+                    let _ = cur.take(bsize)?
+                } else if kind == 0 {
+                    if bsize > block_limit {
+                        return Err(CompressErr.Malformed)
+                    }
+                    let _ = cur.take(bsize)?
+                } else {
+                    if bsize > block_limit {
+                        return Err(CompressErr.Malformed)
+                    }
+                    let _ = cur.take(1)?
+                }
+            }
+            if hdr.has_checksum {
+                let _ = cur.uint(4)?
+            }
+        } else if (magic & 0xfffffff0) == 0x184d2a50 {
+            let skip_u64 = cur.uint(4)?
+            let _pos = cur.take(u64_to_i64(skip_u64))?
+        } else {
+            return Err(CompressErr.Malformed)
+        }
+    }
+    return Ok(void)
+}
+
 pub fn zstd_decompress_into(
     mut out: Bytes,
     input: []u8,
@@ -181,15 +248,8 @@ pub fn zstd_decompress_into(
     if start < 0 || end <= start || end > input.len() {
         return Err(CompressErr.Malformed)
     }
-    // Pre-validate first frame header for window/dictionary/content-size quotas before native decode.
-    if end - start >= 5 {
-        let mut probe = ZstdCursor.open(input, start, end)
-        let magic = probe.uint(4)?
-        if magic == ZSTD_MAGIC {
-            let _ = zstd_parse_frame_header(probe, limits, limits.max_output_bytes)?
-        }
-    }
     if (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZSTD) != 0 {
+        zstd_validate_native_frames(input, start, end, limits)?
         return native_decompress_into(COMPRESS_CODEC_ZSTD, mut out, input, start, end, limits)
     }
     return zstd_decompress_pure_into(mut out, input, start, end, limits)
