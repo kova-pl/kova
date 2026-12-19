@@ -77,23 +77,49 @@ pub fn serialize_arm64_object(target: DirectTarget, unit: ObjUnit, source: Strin
 // ---------------------------------------------------------------------------
 pub struct MachOArm64Emitter {}
 
-fn macho_reloc_pair(rel: ObjRelocEntry, macho_sym_idx: u32, out: DomainBytes) -> Result[i64, DirectError] {
-    let mut written: i64 = 0
-    if rel.addend != 0 && match rel.kind { ObjRelocKind.Arm64Page21 => true, ObjRelocKind.Arm64PageOff12 => true, _ => false } {
-        // ARM64_RELOC_ADDEND (type=10, r_extern=0, r_length=2, r_pcrel=0, r_symbolnum=signed24 addend)
-        let add24 = builtin.to[u64](i64_to_u32(rel.addend) & 0x00ffffff)
-        let info = add24 | (2 << 25) | (10 << 28)
-        put_le(out, builtin.bitcast[u64](rel.offset), 4)?
-        put_le(out, info, 4)?
-        written += 1
+const MACHO_RELOC_ADDEND_MIN: i64 = -8388608
+const MACHO_RELOC_ADDEND_MAX: i64 = 8388607
+const MACHO_RELOC_SYM_MAX: u32 = 0x00ffffff
+
+fn macho_sym_idx24(sym_idx: u32) -> Result[u64, DirectError] {
+    if sym_idx > MACHO_RELOC_SYM_MAX {
+        return Err(DirectError.Encode("Mach-O relocation symbol index out of 24-bit range"))
     }
-    let sym24 = builtin.to[u64](macho_sym_idx & 0x00ffffff)
+    return Ok(builtin.to[u64](sym_idx))
+}
+
+fn macho_addend_s24(addend: i64) -> Result[u64, DirectError] {
+    if addend < MACHO_RELOC_ADDEND_MIN || addend > MACHO_RELOC_ADDEND_MAX {
+        return Err(DirectError.Encode("Mach-O relocation addend out of signed 24-bit range"))
+    }
+    return Ok(builtin.to[u64](i64_to_u32(addend) & 0x00ffffff))
+}
+
+pub fn macho_reloc_pair(rel: ObjRelocEntry, macho_sym_idx: u32, out: DomainBytes) -> Result[i64, DirectError] {
+    let sym24 = macho_sym_idx24(macho_sym_idx)?
     let info: u64 = match rel.kind {
         ObjRelocKind.Arm64Branch26 => sym24 | (1 << 24) | (2 << 25) | (1 << 27) | (2 << 28),
         ObjRelocKind.Arm64Page21 => sym24 | (1 << 24) | (2 << 25) | (1 << 27) | (3 << 28),
         ObjRelocKind.Arm64PageOff12 => sym24 | (0 << 24) | (2 << 25) | (1 << 27) | (4 << 28),
         ObjRelocKind.Abs64 => sym24 | (0 << 24) | (3 << 25) | (1 << 27) | (0 << 28),
         _ => { return Err(DirectError.Encode("non-aarch64 reloc kind in MachOArm64Emitter")) },
+    }
+    let needs_addend = rel.addend != 0 && match rel.kind {
+        ObjRelocKind.Arm64Page21 => true,
+        ObjRelocKind.Arm64PageOff12 => true,
+        _ => false,
+    }
+    let mut add_info: u64 = 0
+    if needs_addend {
+        // ARM64_RELOC_ADDEND (type=10, r_extern=0, r_length=2, r_pcrel=0, r_symbolnum=signed24 addend)
+        let add24 = macho_addend_s24(rel.addend)?
+        add_info = add24 | (2 << 25) | (10 << 28)
+    }
+    let mut written: i64 = 0
+    if needs_addend {
+        put_le(out, builtin.bitcast[u64](rel.offset), 4)?
+        put_le(out, add_info, 4)?
+        written += 1
     }
     put_le(out, builtin.bitcast[u64](rel.offset), 4)?
     put_le(out, info, 4)?
@@ -115,6 +141,13 @@ fn add_section(sections: DomainVec[MachSection], segment: String, name: String) 
     return Ok(section)
 }
 
+pub fn macho_compact_unwind_reloc(offset: i64, macho_sym_idx: u32, out: DomainBytes) -> Result[void, DirectError] {
+    let sym24 = macho_sym_idx24(macho_sym_idx)?
+    put_le(out, builtin.bitcast[u64](offset), 4)?
+    put_le(out, 0x0e000000 | sym24, 4)? // external UNSIGNED, 8 bytes
+    return Ok(void)
+}
+
 fn compact_unwind(unit: ObjUnit, sections: DomainVec[MachSection], symbols: DomainVec[u32]) -> Result[void, DirectError] {
     if unit.unwind_infos.len() == 0 { return Ok(void) }
     let sec = add_section(sections, "__LD", "__compact_unwind")?
@@ -127,8 +160,7 @@ fn compact_unwind(unit: ObjUnit, sections: DomainVec[MachSection], symbols: Doma
         // Mach-O relocation records are ordered by descending address.
         let j = unit.unwind_infos.len() - 1 - i
         let sym = symbols.index_get(u32_to_i64(unit.unwind_infos.index_get(j).func_sym_id))
-        put_le(sec.relocs, builtin.bitcast[u64](32 * j), 4)?
-        put_le(sec.relocs, 0x0e000000 | builtin.to[u64](sym), 4)? // external UNSIGNED, 8 bytes
+        macho_compact_unwind_reloc(32 * j, sym, sec.relocs)?
     }
     return Ok(void)
 }
