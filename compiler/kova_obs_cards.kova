@@ -1,0 +1,206 @@
+package kova_stage1
+
+import obs_agent_stream.{obs_agent_quote, obs_secret_key}
+import std.text.{byte_at, byte_len, byte_slice, contains}
+
+pub struct KovaObsEnvelope {
+    pub capture: String, pub window_us: u64, pub coverage: String, pub lost: u64,
+    pub confidence: String, pub evidence: String, pub next: [2]String, pub truncated: bool,
+}
+
+pub fn kova_obs_envelope(capture: String, window_us: u64, lost: u64) -> KovaObsEnvelope {
+    return KovaObsEnvelope { capture: capture, window_us: window_us, lost: lost,
+        coverage: if lost == 0 { "complete" } else { "partial" },
+        confidence: if lost == 0 { "high" } else { "low" },
+        evidence: "slots", next: ["", ""], truncated: false }
+}
+
+// Match embedded keys too, including mixed case and separator variants.
+// Bound work before escaping untrusted labels.
+fn kova_obs_quote(value: String) -> String {
+    if byte_len(value) > 2048 { return "\"[REDACTED]\"" }
+    let mut key = ""
+    let alphabet = "abcdefghijklmnopqrstuvwxyz"
+    for i in 0..byte_len(value) {
+        let ch = byte_at(value, i)
+        if ch >= 65 && ch <= 90 { key += byte_slice(alphabet, ch - 65, ch - 64) }
+        else if ch >= 97 && ch <= 122 { key += byte_slice(value, i, i + 1) }
+    }
+    if obs_secret_key(key) { return "\"[REDACTED]\"" }
+    for marker in ["password","passwd","secret","token","apikey","privatekey","authorization","cookie","credentials","bearer"] {
+        if contains(key, marker) { return "\"[REDACTED]\"" }
+    }
+    return obs_agent_quote(value)
+}
+
+// Each part is a complete member group. Removing a group never cuts UTF-8
+// or JSON escapes. Empty output signals an impossible mandatory budget.
+struct KovaObsParts {
+    core: String, detail: String, extra: String, nested: String,
+    title: String, summary: String, metrics: String, context: String,
+}
+
+fn kova_obs_render(e: KovaObsEnvelope, kind: String, p: KovaObsParts, format: String, tokens: i64) -> String {
+    let limit = if tokens > 0 && tokens < 512 { tokens * 4 } else { 2048 }
+    let target = if limit < 1536 { limit } else { 1536 }
+    let capture = kova_obs_quote(e.capture)
+    let coverage = if e.coverage == "complete" || e.coverage == "sampled" { e.coverage } else { "partial" }
+    let confidence = if e.confidence == "high" || e.confidence == "medium" { e.confidence } else { "low" }
+    let evidence = kova_obs_quote(e.evidence)
+    let mut steps = ""
+    for step in e.next {
+        if step != "" {
+            if steps != "" { steps += "," }
+            steps += kova_obs_quote(step)
+        }
+    }
+    if format == "text" {
+        let head = f"{kind}  capture={capture}  window={e.window_us}us\n{coverage}  lost={e.lost}  confidence={confidence}"
+        let body = head + "\n" + p.title + "\n" + p.summary + "\n" + p.metrics + "\n" + p.context
+        let full = body + f"\nevidence={evidence}  next=[{steps}]  truncated={e.truncated}"
+        if byte_len(full) <= target { return full }
+        let brief = head + "\n" + p.title + "\n" + p.summary + "\ntruncated=true"
+        if byte_len(brief) <= target { return brief }
+        let minimal = f"{kind}\ncapture={capture}\n{coverage} lost={e.lost}\nconfidence={confidence}\ntruncated=true"
+        return if byte_len(minimal) <= target { minimal } else { "" }
+    }
+    let head = f"{{\"v\":1,\"kind\":\"{kind}\",\"capture\":{capture},\"coverage\":\"{coverage}\",\"lost\":{e.lost},\"confidence\":\"{confidence}\""
+    for level in 0..7 {
+        let mut out = head
+        if level < 6 { out += f",\"window_us\":{e.window_us}" }
+        if level < 5 { out += p.core }
+        if level < 2 && p.extra != "" { out += p.extra }
+        else if level < 4 { out += p.detail }
+        if level < 3 { out += p.nested }
+        if level < 5 { out += f",\"evidence\":[{evidence}]" }
+        if level == 0 { out += f",\"next\":[{steps}]" }
+        out += if level > 0 || e.truncated { ",\"truncated\":true}" } else { ",\"truncated\":false}" }
+        if byte_len(out) <= target { return out }
+    }
+    return ""
+}
+
+pub struct KovaObsEdge { pub from: u64, pub relation: String, pub to: u64, }
+pub struct KovaObsRepro { pub build: String, pub workers: u32, pub site: u32, pub workload_class: String, }
+pub struct KovaObsIncidentCard {
+    pub envelope: KovaObsEnvelope, pub trigger: String, pub root: String, pub site: u32,
+    pub chain: [4]KovaObsEdge, pub count: i64, pub blocked_us: u64, pub repro: KovaObsRepro,
+}
+
+pub fn kova_obs_incident(e: KovaObsEnvelope, trigger: String, root: String, site: u32) -> KovaObsIncidentCard {
+    let edge = KovaObsEdge { from: 0, relation: "", to: 0 }
+    let reason = if trigger == "trap" || trigger == "watchdog_stall" || trigger == "hard_quota" || trigger == "cancel_drain" { trigger } else { "manual" }
+    return KovaObsIncidentCard { envelope: e, trigger: reason, root: root, site: site,
+        chain: [edge; 4], count: 0, blocked_us: 0,
+        repro: KovaObsRepro { build: "", workers: 0, site: site, workload_class: "unknown" } }
+}
+
+pub fn kova_obs_render_incident(c: KovaObsIncidentCard, format: String, tokens: i64) -> String {
+    let root = kova_obs_quote(c.root)
+    let trigger = kova_obs_quote(c.trigger)
+    let mut chain = ""
+    let mut first = ""
+    for i in 0..4 {
+        if i >= c.count { break }
+        let edge = c.chain[i]
+        let relation = kova_obs_quote(edge.relation)
+        if i > 0 { chain += "," }
+        chain += f"{{\"from\":{edge.from},\"relation\":{relation},\"to\":{edge.to}}}"
+        if i == 0 { first = chain }
+    }
+    let r = c.repro
+    let build = kova_obs_quote(r.build)
+    let workload = if r.workload_class == "cpu" || r.workload_class == "io" || r.workload_class == "mixed" { r.workload_class } else { "unknown" }
+    let nested = f",\"repro\":{{\"build\":{build},\"workers\":{r.workers},\"site\":{r.site},\"workload_class\":\"{workload}\"}}"
+    let parts = KovaObsParts {
+        core: f",\"trigger\":{trigger},\"root\":{root},\"site\":{c.site},\"blocked_us\":{c.blocked_us}",
+        detail: f",\"chain\":[{first}]", extra: f",\"chain\":[{chain}]", nested: nested,
+        title: f"trigger={trigger} root={root}", summary: f"site={c.site} blocked={c.blocked_us}us",
+        metrics: f"chain=[{chain}]", context: f"build={build} workers={r.workers} workload={workload}" }
+    return kova_obs_render(c.envelope, "incident", parts, format, tokens)
+}
+
+pub struct KovaObsExemplar {
+    pub total: i64, pub cpu: i64, pub runnable: i64, pub blocked: i64, pub other: i64,
+}
+
+pub fn kova_obs_exemplar(total: i64, cpu: i64, runnable: i64, blocked: i64) -> KovaObsExemplar {
+    let t = if total < 0 { 0 } else { total }
+    let a = if cpu < 0 { 0 } else if cpu > t { t } else { cpu }
+    let b = if runnable < 0 { 0 } else if runnable > t-a { t-a } else { runnable }
+    let c = if blocked < 0 { 0 } else if blocked > t-a-b { t-a-b } else { blocked }
+    return KovaObsExemplar { total: t, cpu: a, runnable: b, blocked: c, other: t-a-b-c }
+}
+
+pub struct KovaObsDiffLatencyCard {
+    pub envelope: KovaObsEnvelope, pub operation: String, pub samples: i64,
+    pub p50: KovaObsExemplar, pub p99: KovaObsExemplar,
+    pub wait: String, pub waker: String, pub culprit: String,
+    pub has_carrier_occupancy_evidence: bool, pub arena: u64, pub pool_miss_us: u64,
+}
+
+pub fn kova_obs_diff(e: KovaObsEnvelope, operation: String, samples: i64, p50: KovaObsExemplar, p99: KovaObsExemplar) -> KovaObsDiffLatencyCard {
+    return KovaObsDiffLatencyCard { envelope: e, operation: operation, samples: samples, p50: p50, p99: p99,
+        wait: "", waker: "", culprit: "", has_carrier_occupancy_evidence: false, arena: 0, pool_miss_us: 0 }
+}
+
+fn kova_obs_pair(a: i64, b: i64) -> String {
+    let delta = b - a
+    return f"[{a},{b},{delta}]"
+}
+
+pub fn kova_obs_render_diff(c: KovaObsDiffLatencyCard, format: String, tokens: i64) -> String {
+    let op = kova_obs_quote(c.operation)
+    let a = kova_obs_exemplar(c.p50.total, c.p50.cpu, c.p50.runnable, c.p50.blocked)
+    let b = kova_obs_exemplar(c.p99.total, c.p99.cpu, c.p99.runnable, c.p99.blocked)
+    let cpu = kova_obs_pair(a.cpu, b.cpu)
+    let runnable = kova_obs_pair(a.runnable, b.runnable)
+    let blocked = kova_obs_pair(a.blocked, b.blocked)
+    let other = kova_obs_pair(a.other, b.other)
+    let mut nested = ""
+    if c.wait != "" { nested += ",\"wait\":" + kova_obs_quote(c.wait) }
+    if c.waker != "" { nested += ",\"waker\":" + kova_obs_quote(c.waker) }
+    if c.has_carrier_occupancy_evidence && c.culprit != "" { nested += ",\"culprit\":" + kova_obs_quote(c.culprit) }
+    if c.arena != 0 || c.pool_miss_us != 0 {
+        nested += f",\"arena\":{{\"id\":{c.arena},\"pool_miss_us\":{c.pool_miss_us},\"nested\":true}}"
+    }
+    let parts = KovaObsParts {
+        core: f",\"operation\":{op},\"samples\":{c.samples},\"p50_us\":{a.total},\"p99_us\":{b.total}",
+        detail: f",\"cpu\":{cpu},\"runnable\":{runnable},\"blocked\":{blocked},\"other\":{other}",
+        extra: "", nested: nested, title: f"operation={op} samples={c.samples}",
+        summary: f"p50={a.total}us p99={b.total}us", metrics: f"cpu={cpu} runnable={runnable}",
+        context: f"blocked={blocked} other={other}" + nested }
+    return kova_obs_render(c.envelope, "diff_latency", parts, format, tokens)
+}
+
+pub struct KovaObsMemorySpikeCard {
+    pub envelope: KovaObsEnvelope, pub rss_delta_b: i64, pub arena: u64, pub ledger: u64, pub subtree: u64,
+    pub borrow_b: i64, pub release_b: i64, pub retained_delta_b: i64,
+    pub pool_misses: i64, pub shrink_reborrow_cycles: i64, pub classification: String,
+}
+
+pub fn kova_obs_classify_memory_spike(request_released: bool, completed_lifetimes: i64,
+    retained_delta_b: i64, shrink_reborrow_cycles: i64, unexplained_growth_windows: i64) -> String {
+    if shrink_reborrow_cycles >= 3 { return "adaptive_thrash_suspected" }
+    if retained_delta_b > 0 && unexplained_growth_windows >= 2 { return "suspected_leak" }
+    if retained_delta_b > 0 && completed_lifetimes >= 2 { return "persistent_retention" }
+    if request_released { return "request_spike" }
+    return "unknown"
+}
+
+pub fn kova_obs_memory(e: KovaObsEnvelope, arena: u64) -> KovaObsMemorySpikeCard {
+    return KovaObsMemorySpikeCard { envelope: e, rss_delta_b: 0, arena: arena, ledger: 0, subtree: 0,
+        borrow_b: 0, release_b: 0, retained_delta_b: 0, pool_misses: 0, shrink_reborrow_cycles: 0, classification: "unknown" }
+}
+
+pub fn kova_obs_render_memory(c: KovaObsMemorySpikeCard, format: String, tokens: i64) -> String {
+    let label = kova_obs_quote(c.classification)
+    let parts = KovaObsParts {
+        core: f",\"classification\":{label},\"arena\":{c.arena},\"rss_delta_b\":{c.rss_delta_b},\"retained_delta_b\":{c.retained_delta_b}",
+        detail: f",\"ledger\":{c.ledger},\"subtree\":{c.subtree},\"borrow_b\":{c.borrow_b},\"release_b\":{c.release_b},\"pool_misses\":{c.pool_misses},\"shrink_reborrow_cycles\":{c.shrink_reborrow_cycles}",
+        extra: "", nested: "", title: f"arena={c.arena} ledger={c.ledger} subtree={c.subtree}",
+        summary: f"RSS delta={c.rss_delta_b}B retained delta={c.retained_delta_b}B",
+        metrics: f"borrow={c.borrow_b}B release={c.release_b}B",
+        context: f"{label} misses={c.pool_misses} cycles={c.shrink_reborrow_cycles}" }
+    return kova_obs_render(c.envelope, "memory_spike", parts, format, tokens)
+}
