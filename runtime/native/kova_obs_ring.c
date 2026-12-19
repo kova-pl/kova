@@ -383,10 +383,15 @@ static kova_obs_mapping_t *kova_obs_register(uint32_t id) {
 // Keep the producer dependency in this optional archive member. The
 // producer itself never references the ring or pulls its TLS into off builds.
 extern void kova_obs_install(uintptr_t, uint32_t);
+extern void keel_mem_warn_arena_bloat(uintptr_t, int64_t, int64_t);
 
 static void kova_obs_forward(uintptr_t address) {
     kova_obs_record_t slot;
     memcpy(&slot, (const void *)address, sizeof(slot));
+    // The always-linked arena runtime cannot depend on the optional recorder.
+    // Resolve its retirement site here, only when forwarding to a live ring.
+    if (slot.event_kind == KOVA_OBS_EV_ARENA_BLOAT_RETIRE && !slot.loc_id)
+        slot.loc_id = kova_obs_pc_to_loc_rva((uintptr_t)keel_mem_warn_arena_bloat);
     // The C writer stamps publication time. Poll end carries elapsed ns.
     kova_obs_emit(slot.event_kind, slot.flags, slot.task_id, slot.loc_id, slot.arg0, slot.arg1);
 }
