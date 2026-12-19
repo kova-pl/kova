@@ -36,6 +36,43 @@ static void kova_obs_check_file(const char *path) {
     assert((uint64_t)rec.fields[0] == UINT64_MAX && rec.fields[1] == UINT32_MAX);
 }
 
+#ifndef _WIN32
+static void kova_obs_check_abrupt_exit(void) {
+    int channel[2];
+    assert(pipe(channel) == 0);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        close(channel[0]);
+        assert(kova_obs_ring_acquire_worker(7));
+        const char *path = kova_obs_ring_worker_path(7);
+        size_t len = strlen(path) + 1;
+        assert(write(channel[1], path, len) == (ssize_t)len);
+        for (unsigned i = 0; i < 4096; ++i)
+            kova_obs_emit_slot(KOVA_OBS_SITE_TASK_PARK, KOVA_OBS_KIND_PARK, 0, i, 0, 0);
+        assert(kova_obs_ring_freeze(1, 7, NULL));
+        _exit(0); // No shutdown, unmap or stdio cleanup.
+    }
+    close(channel[1]);
+    char path[4096];
+    ssize_t len = read(channel[0], path, sizeof(path));
+    close(channel[0]);
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    assert(len > 0 && !path[len - 1]);
+    // Simulate an in-flight writer touching the spare slot after the cut.
+    FILE *file = fopen(path, "r+b");
+    assert(file && !fseek(file, sizeof(kova_obs_worker_ring_hdr_t), SEEK_SET));
+    kova_obs_slot_v1_t torn = {.task_id = UINT64_MAX};
+    assert(fwrite(&torn, sizeof(torn) / 2, 1, file) == 1);
+    assert(!fclose(file));
+    kova_obs_decoded_snapshot_t snap = {.slots = kova_obs_slots, .capacity = 4096};
+    assert(kova_obs_ring_decode_file(path, &snap));
+    assert(snap.count == 4095 && snap.slots[0].task_id == 1 && snap.slots[4094].task_id == 4095);
+    assert(!remove(path));
+}
+#endif
+
 int main(void) {
     const unsigned sites[] = {KOVA_OBS_SITE_TASK_UNPARK,           KOVA_OBS_SITE_TASK_DRAIN_WAIT,
                               KOVA_OBS_SITE_ARENA_CHUNK_BORROW,    KOVA_OBS_SITE_CHUNK_POOL_MISS,
@@ -50,6 +87,7 @@ int main(void) {
     _putenv_s("KOVA_OBS_RING_SLOTS", "");
 #else
     unsetenv("KOVA_OBS_RING_SLOTS");
+    kova_obs_check_abrupt_exit();
 #endif
     uint8_t build[32] = {77};
     assert(kova_obs_ring_init(42, build));
