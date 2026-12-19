@@ -328,7 +328,47 @@ fn check_decoder_size_updates() -> Result[void, HpackErr] {
     let following = decoder.decode(block_from_hex("82"))?
     assert_eq(following.len(), 1)
     destroy_decoded_headers(following)
+
+    let single_update = decoder.decode(block_from_hex("3fe10182"))?
+    assert_eq(single_update.len(), 1)
+    assert_eq(decoder.max_table_size(), 256)
+    destroy_decoded_headers(single_update)
+
+    let second_pair = decoder.decode(block_from_hex("203fe11f82"))?
+    assert_eq(second_pair.len(), 1)
+    assert_eq(decoder.max_table_size(), 4096)
+    destroy_decoded_headers(second_pair)
+
+    let update_only_pair = decoder.decode(block_from_hex("203fe101"))?
+    assert_eq(update_only_pair.len(), 0)
+    assert_eq(decoder.max_table_size(), 256)
+    destroy_decoded_headers(update_only_pair)
     decoder.drop()
+
+    let too_many_updates: []String = [
+        "202020",
+        "203fe1013fe11f82",
+        "20303fe1013fe11f",
+        "208220",
+    ]
+    for wire in too_many_updates {
+        reject_block(4096, wire, HpackErr.InvalidTableSizeUpdate, "invalid table size update sequence")
+    }
+    reject_block(256, "203fe11f82", HpackErr.TableSizeExceedsLimit, "second size update above limit")
+
+    let mut limited = HpackDecoder.create_with_header_list_limit(ByteSize.b(4096), ByteSize.b(42))
+    let exact_with_updates = limited.decode(block_from_hex("203fe11f82"))?
+    assert_eq(exact_with_updates.len(), 1)
+    assert_eq(limited.max_table_size(), 4096)
+    destroy_decoded_headers(exact_with_updates)
+    match limited.decode(block_from_hex("203fe1012082")) {
+        Err(error) => assert_eq(error == HpackErr.InvalidTableSizeUpdate, true),
+        Ok(move headers) => {
+            destroy_decoded_headers(headers)
+            assert_eq(0, 1)
+        },
+    }
+    limited.drop()
     return Ok(void)
 }
 
