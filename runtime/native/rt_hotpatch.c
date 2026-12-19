@@ -827,46 +827,62 @@ static int hp_handle_client_msg(keel_dev_ctx_t *ctx) {
         } meta;
         keel_hp_seg_desc_t segs[KEEL_HP_MAX_SEGS];
         int entry_exec_ok = 0;
+        int eh_frame_ok = 0;
         struct {
             uint32_t status;
             uint32_t pad;
             uint64_t active_epoch;
         } ack;
 
-        if (keel_hp_recv_all(ctx->client_fd, &meta, sizeof(meta)) < 0 || meta.num_segs == 0 ||
+        if (hdr.payload_len < sizeof(meta) ||
+            keel_hp_recv_all(ctx->client_fd, &meta, sizeof(meta)) < 0 || meta.num_segs == 0 ||
             meta.num_segs > KEEL_HP_MAX_SEGS ||
-            keel_hp_recv_all(ctx->client_fd, segs, meta.num_segs * sizeof(keel_hp_seg_desc_t)) < 0)
+            meta.num_segs > (UINT32_MAX - sizeof(meta)) / sizeof(keel_hp_seg_desc_t) ||
+            (meta.eh_frame_addr == 0) != (meta.eh_frame_size == 0))
+            return hp_drop_client_and_rollback(ctx);
+        size_t segs_bytes = (size_t)meta.num_segs * sizeof(keel_hp_seg_desc_t);
+        size_t prefix_bytes = sizeof(meta) + segs_bytes;
+        if ((uint64_t)hdr.payload_len < (uint64_t)prefix_bytes ||
+            keel_hp_recv_all(ctx->client_fd, segs, segs_bytes) < 0)
             return hp_drop_client_and_rollback(ctx);
         keel_hp_slab_t *slab = hp_find_slab(ctx, meta.slab_id);
-        struct hp_slot *target = hp_slot(ctx, meta.slot_index, true);
-        if (!slab || slab->committed || meta.slab_id != ctx->in_flight_slab_id || !target ||
+        if (!slab || slab->committed || meta.slab_id != ctx->in_flight_slab_id ||
             (ctx->direct_slot && meta.slot_index != ctx->direct_index) ||
-            mprotect(slab->base, slab->total_bytes, PROT_READ | PROT_WRITE) != 0 ||
-            keel_hp_recv_all(ctx->client_fd, slab->base, slab->total_bytes) < 0)
+            (uint64_t)slab->total_bytes > (uint64_t)UINT32_MAX - (uint64_t)prefix_bytes ||
+            (uint64_t)hdr.payload_len != (uint64_t)prefix_bytes + (uint64_t)slab->total_bytes)
             return hp_drop_client_and_rollback(ctx);
+        eh_frame_ok = (meta.eh_frame_addr == 0 && meta.eh_frame_size == 0);
         for (uint32_t i = 0; i < meta.num_segs; ++i) {
-            int prot;
-            char *seg_ptr;
             uint64_t seg_base;
             if (segs[i].page_offset % ctx->page_size || segs[i].page_bytes % ctx->page_size ||
                 segs[i].page_offset > slab->total_bytes || segs[i].page_bytes == 0 ||
                 segs[i].page_bytes > slab->total_bytes - segs[i].page_offset)
                 return hp_drop_client_and_rollback(ctx);
+            seg_base = (uint64_t)(uintptr_t)((char *)slab->base + segs[i].page_offset);
+            if (segs[i].prot_kind == KEEL_HP_PROT_RX && meta.entry_addr >= seg_base &&
+                meta.entry_addr - seg_base < segs[i].page_bytes)
+                entry_exec_ok = 1;
+            if (meta.eh_frame_size != 0 && meta.eh_frame_addr >= seg_base &&
+                meta.eh_frame_addr - seg_base < segs[i].page_bytes &&
+                meta.eh_frame_size <= segs[i].page_bytes - (meta.eh_frame_addr - seg_base))
+                eh_frame_ok = 1;
+        }
+        if (!entry_exec_ok || !eh_frame_ok) return hp_drop_client_and_rollback(ctx);
+        struct hp_slot *target = hp_slot(ctx, meta.slot_index, true);
+        if (!target || mprotect(slab->base, slab->total_bytes, PROT_READ | PROT_WRITE) != 0 ||
+            keel_hp_recv_all(ctx->client_fd, slab->base, slab->total_bytes) < 0)
+            return hp_drop_client_and_rollback(ctx);
+        for (uint32_t i = 0; i < meta.num_segs; ++i) {
             /* Strict W^X: never combine PROT_WRITE and PROT_EXEC. */
-            prot = (segs[i].prot_kind == KEEL_HP_PROT_RW)   ? (PROT_READ | PROT_WRITE)
-                   : (segs[i].prot_kind == KEEL_HP_PROT_RX) ? (PROT_READ | PROT_EXEC)
-                                                            : PROT_READ;
-            seg_ptr = (char *)slab->base + segs[i].page_offset;
+            int prot = (segs[i].prot_kind == KEEL_HP_PROT_RW)   ? (PROT_READ | PROT_WRITE)
+                       : (segs[i].prot_kind == KEEL_HP_PROT_RX) ? (PROT_READ | PROT_EXEC)
+                                                                : PROT_READ;
+            char *seg_ptr = (char *)slab->base + segs[i].page_offset;
             if (mprotect(seg_ptr, (size_t)segs[i].page_bytes, prot) != 0)
                 return hp_drop_client_and_rollback(ctx);
-            seg_base = (uint64_t)(uintptr_t)seg_ptr;
-            if (segs[i].prot_kind == KEEL_HP_PROT_RX) {
+            if (segs[i].prot_kind == KEEL_HP_PROT_RX)
                 __builtin___clear_cache(seg_ptr, seg_ptr + segs[i].page_bytes);
-                if (meta.entry_addr >= seg_base && meta.entry_addr < seg_base + segs[i].page_bytes)
-                    entry_exec_ok = 1;
-            }
         }
-        if (!entry_exec_ok) return hp_drop_client_and_rollback(ctx);
         slab->eh_frame_addr = (uintptr_t)meta.eh_frame_addr;
         slab->eh_frame_size = (size_t)meta.eh_frame_size;
         hp_toggle_eh_frame(slab->eh_frame_addr, slab->eh_frame_size, 1);
