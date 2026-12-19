@@ -500,15 +500,23 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let mut has_int = false
                 let mut int_val: i64 = 0
                 let mut str_sym: SymId = HIR_NONE
-                if let Some(folded) = hir_eval_const_int(arena, ctx, decl.data2) {
+                let mut is_invalid_const = false
+                let eval_res = hir_eval_const_int_checked(arena, ctx, decl.data2)
+                if eval_res.status == HIR_CONST_EVAL_OK {
                     has_int = true
-                    int_val = folded
-                    let _oldc = ctx.const_ints.insert(gname, folded)
+                    int_val = eval_res.value
+                    let _oldc = ctx.const_ints.insert(gname, eval_res.value)
+                } else if eval_res.status == HIR_CONST_EVAL_INVALID {
+                    is_invalid_const = true
+                    hir.diags.error("E0202", eval_res.span, eval_res.message)
                 } else if decl.data2 != AST_NONE && arena.node(decl.data2).kind == AST_EXPR_STR {
                     str_sym = hir.pool.intern_sym(hir_strip_quotes(arena.str_at(arena.node(decl.data2).data0)))
                     if decl.data1 == AST_NONE { gty = HIR_TID_STRING }
                 }
                 let def_id = hir_u32(hir.globals.len())
+                if is_invalid_const {
+                    let _old_inv = ctx.invalid_consts.insert(def_id, 1)
+                }
                 let gkind: u8 = if ann.is_tls { CBPIR_GLOBAL_TLS } else { 0 }
                 if ann.is_tls {
                     hir.module.module_flags = hir.module.module_flags | CBPIR_MOD_HAS_TLS
@@ -611,7 +619,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let gname = if pat.kind == AST_PAT_BIND { arena.str_at(pat.data0) } else { "" }
                 if let Some(gid) = ctx.global_by_name.get(gname) {
                     let mut g = hir.globals.index_get(hir_i64(gid))
-                    if g.is_const && !g.has_const_int && g.const_str_sym == HIR_NONE && !g.is_tls && decl.data2 != AST_NONE {
+                    let is_invalid_const = if let Some(_) = ctx.invalid_consts.get(gid) { true } else { false }
+                    if g.is_const && !g.has_const_int && !is_invalid_const && g.const_str_sym == HIR_NONE && !g.is_tls && decl.data2 != AST_NONE {
                         if decl.data1 != AST_NONE {
                             let ctmap = DomainMap[String, u32].with_capacity(2)
                             g.type_id = hir_resolve_ast_type(arena, stream_opt, hir, ctx, ctmap, HIR_NONE, decl.data1)

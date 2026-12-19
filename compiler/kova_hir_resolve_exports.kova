@@ -37,6 +37,7 @@ pub struct HirResolveContext {
     pub trait_by_name: DomainMap[String, u32],
     pub import_aliases: DomainMap[String, String],
     pub const_ints: DomainMap[String, i64],
+    pub invalid_consts: DomainMap[u32, u32],
     pub decl_metas: DomainVec[HirFrontendDeclMeta],
     pub pending_bodies: DomainVec[HirPendingBody],
     pub target: HirTargetLayout,
@@ -52,6 +53,7 @@ impl HirResolveContext {
             trait_by_name: DomainMap[String, u32].with_capacity(16),
             import_aliases: DomainMap[String, String].with_capacity(16),
             const_ints: DomainMap[String, i64].with_capacity(16),
+            invalid_consts: DomainMap[u32, u32].with_capacity(8),
             decl_metas: DomainVec[HirFrontendDeclMeta].with_capacity(32),
             pending_bodies: DomainVec[HirPendingBody].with_capacity(32),
             target: target,
@@ -66,6 +68,7 @@ impl HirResolveContext {
         self.trait_by_name.destroy()
         self.import_aliases.destroy()
         self.const_ints.destroy()
+        self.invalid_consts.destroy()
         self.decl_metas.destroy()
         self.pending_bodies.destroy()
     }
@@ -603,51 +606,324 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
 
 // ── Comptime Const Evaluation ─────────────────────────────────────────────────
 
+pub const HIR_CONST_EVAL_OK: u8 = 0
+pub const HIR_CONST_EVAL_UNFOLDABLE: u8 = 1
+pub const HIR_CONST_EVAL_INVALID: u8 = 2
+
+pub const HIR_CONST_EVAL_MAX_DEPTH: i64 = 256
+pub const HIR_CONST_EVAL_MAX_STEPS: i64 = 4096
+
+const HIR_CONST_I64_MAX: i64 = 9223372036854775807
+const HIR_CONST_I64_MIN: i64 = -9223372036854775807 - 1
+
+const HIR_CONST_FRAME_EVAL: u8 = 0
+const HIR_CONST_FRAME_UNARY: u8 = 1
+const HIR_CONST_FRAME_BINARY: u8 = 2
+
+pub struct HirConstEvalResult {
+    pub status: u8,
+    pub value: i64,
+    pub span: AstSpan,
+    pub message: String,
+}
+
+struct HirConstEvalFrame {
+    kind: u8,
+    node_id: u32,
+    op: i64,
+    depth: i64,
+}
+
+fn hir_const_eval_zero_span() -> AstSpan {
+    return AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 }
+}
+
+fn hir_const_eval_ok(value: i64) -> HirConstEvalResult {
+    return HirConstEvalResult {
+        status: HIR_CONST_EVAL_OK,
+        value: value,
+        span: hir_const_eval_zero_span(),
+        message: "",
+    }
+}
+
+fn hir_const_eval_unfoldable() -> HirConstEvalResult {
+    return HirConstEvalResult {
+        status: HIR_CONST_EVAL_UNFOLDABLE,
+        value: 0,
+        span: hir_const_eval_zero_span(),
+        message: "",
+    }
+}
+
+fn hir_const_eval_invalid(span: AstSpan, message: String) -> HirConstEvalResult {
+    return HirConstEvalResult {
+        status: HIR_CONST_EVAL_INVALID,
+        value: 0,
+        span: span,
+        message: message,
+    }
+}
+
+fn hir_checked_neg_i64(v: i64) -> Option[i64] {
+    if v == HIR_CONST_I64_MIN { return None }
+    return Some(-v)
+}
+
+fn hir_checked_add_i64(lhs: i64, rhs: i64) -> Option[i64] {
+    if rhs > 0 && lhs > HIR_CONST_I64_MAX - rhs { return None }
+    if rhs < 0 && lhs < HIR_CONST_I64_MIN - rhs { return None }
+    return Some(lhs + rhs)
+}
+
+fn hir_checked_sub_i64(lhs: i64, rhs: i64) -> Option[i64] {
+    if rhs < 0 && lhs > HIR_CONST_I64_MAX + rhs { return None }
+    if rhs > 0 && lhs < HIR_CONST_I64_MIN + rhs { return None }
+    return Some(lhs - rhs)
+}
+
+fn hir_checked_mul_i64(lhs: i64, rhs: i64) -> Option[i64] {
+    if lhs == 0 || rhs == 0 { return Some(0) }
+    if lhs == HIR_CONST_I64_MIN {
+        if rhs == 1 { return Some(HIR_CONST_I64_MIN) }
+        return None
+    }
+    if rhs == HIR_CONST_I64_MIN {
+        if lhs == 1 { return Some(HIR_CONST_I64_MIN) }
+        return None
+    }
+    if lhs > 0 && rhs > 0 {
+        if lhs > HIR_CONST_I64_MAX / rhs { return None }
+    } else if lhs > 0 && rhs < 0 {
+        if rhs < HIR_CONST_I64_MIN / lhs { return None }
+    } else if lhs < 0 && rhs > 0 {
+        if lhs < HIR_CONST_I64_MIN / rhs { return None }
+    } else {
+        if lhs < HIR_CONST_I64_MAX / rhs { return None }
+    }
+    return Some(lhs * rhs)
+}
+
+fn hir_const_is_supported_unary_op(op: i64) -> bool {
+    return op == TOK_MINUS || op == TOK_TILDE || op == TOK_BANG
+}
+
+fn hir_const_is_supported_binary_op(op: i64) -> bool {
+    return op == TOK_PLUS || op == TOK_MINUS || op == TOK_STAR ||
+           op == 47 || op == 37 ||
+           op == TOK_SHL || op == TOK_SHR ||
+           op == TOK_AMP || op == TOK_PIPE || op == 94 ||
+           op == TOK_EQEQ || op == TOK_NE ||
+           op == 60 || op == 62 || op == TOK_LE || op == TOK_GE
+}
+
+pub fn hir_eval_const_int_checked(arena: AstArena, ctx: HirResolveContext, node_id: u32) -> HirConstEvalResult {
+    if node_id == AST_NONE { return hir_const_eval_unfoldable() }
+    let frames = DomainVec[HirConstEvalFrame].with_capacity(16)
+    defer frames.destroy()
+    let values = DomainVec[i64].with_capacity(16)
+    defer values.destroy()
+    frames.push(HirConstEvalFrame {
+        kind: HIR_CONST_FRAME_EVAL,
+        node_id: node_id,
+        op: 0,
+        depth: 0,
+    })
+    let mut steps: i64 = 0
+    while !frames.is_empty() {
+        let Some(frame) = frames.pop() else { break }
+        if frame.kind == HIR_CONST_FRAME_EVAL {
+            if frame.node_id == AST_NONE { return hir_const_eval_unfoldable() }
+            let node = arena.node(frame.node_id)
+            steps += 1
+            if steps > HIR_CONST_EVAL_MAX_STEPS {
+                return hir_const_eval_invalid(node.span, "constant expression exceeds maximum evaluation steps")
+            }
+            if node.kind == AST_EXPR_INT {
+                if let Some(v) = hir_parse_int_literal(arena.str_at(node.data0)) {
+                    values.push(v)
+                    continue
+                }
+                return hir_const_eval_unfoldable()
+            }
+            if node.kind == AST_EXPR_BOOL {
+                values.push(if node.flags != 0 { 1 } else { 0 })
+                continue
+            }
+            if node.kind == AST_EXPR_IDENT {
+                let name = arena.str_at(node.data0)
+                if let Some(v) = ctx.const_ints.get(name) {
+                    values.push(v)
+                    continue
+                }
+                return hir_const_eval_unfoldable()
+            }
+            if node.kind == AST_EXPR_GROUP || node.kind == AST_EXPR_COMPTIME {
+                if frame.depth >= HIR_CONST_EVAL_MAX_DEPTH {
+                    return hir_const_eval_invalid(node.span, "constant expression exceeds maximum evaluation depth")
+                }
+                frames.push(HirConstEvalFrame {
+                    kind: HIR_CONST_FRAME_EVAL,
+                    node_id: node.data0,
+                    op: 0,
+                    depth: frame.depth + 1,
+                })
+                continue
+            }
+            if node.kind == AST_EXPR_UNARY {
+                let op = hir_i64(node.data0)
+                if !hir_const_is_supported_unary_op(op) { return hir_const_eval_unfoldable() }
+                if frame.depth >= HIR_CONST_EVAL_MAX_DEPTH {
+                    return hir_const_eval_invalid(node.span, "constant expression exceeds maximum evaluation depth")
+                }
+                frames.push(HirConstEvalFrame {
+                    kind: HIR_CONST_FRAME_UNARY,
+                    node_id: frame.node_id,
+                    op: op,
+                    depth: frame.depth,
+                })
+                frames.push(HirConstEvalFrame {
+                    kind: HIR_CONST_FRAME_EVAL,
+                    node_id: node.data1,
+                    op: 0,
+                    depth: frame.depth + 1,
+                })
+                continue
+            }
+            if node.kind == AST_EXPR_BINARY {
+                let op = hir_i64(node.data0)
+                if !hir_const_is_supported_binary_op(op) { return hir_const_eval_unfoldable() }
+                if frame.depth >= HIR_CONST_EVAL_MAX_DEPTH {
+                    return hir_const_eval_invalid(node.span, "constant expression exceeds maximum evaluation depth")
+                }
+                frames.push(HirConstEvalFrame {
+                    kind: HIR_CONST_FRAME_BINARY,
+                    node_id: frame.node_id,
+                    op: op,
+                    depth: frame.depth,
+                })
+                frames.push(HirConstEvalFrame {
+                    kind: HIR_CONST_FRAME_EVAL,
+                    node_id: node.data2,
+                    op: 0,
+                    depth: frame.depth + 1,
+                })
+                frames.push(HirConstEvalFrame {
+                    kind: HIR_CONST_FRAME_EVAL,
+                    node_id: node.data1,
+                    op: 0,
+                    depth: frame.depth + 1,
+                })
+                continue
+            }
+            return hir_const_eval_unfoldable()
+        }
+        if frame.kind == HIR_CONST_FRAME_UNARY {
+            let Some(v) = values.pop() else { return hir_const_eval_unfoldable() }
+            let span = arena.node(frame.node_id).span
+            if frame.op == TOK_MINUS {
+                let Some(neg) = hir_checked_neg_i64(v) else {
+                    return hir_const_eval_invalid(span, "integer overflow in constant negation")
+                }
+                values.push(neg)
+                continue
+            }
+            if frame.op == TOK_TILDE {
+                values.push(~v)
+                continue
+            }
+            if frame.op == TOK_BANG {
+                values.push(if v == 0 { 1 } else { 0 })
+                continue
+            }
+            return hir_const_eval_unfoldable()
+        }
+        if frame.kind == HIR_CONST_FRAME_BINARY {
+            let Some(rhs) = values.pop() else { return hir_const_eval_unfoldable() }
+            let Some(lhs) = values.pop() else { return hir_const_eval_unfoldable() }
+            let span = arena.node(frame.node_id).span
+            let op = frame.op
+            if op == TOK_PLUS {
+                let Some(res) = hir_checked_add_i64(lhs, rhs) else {
+                    return hir_const_eval_invalid(span, "integer overflow in constant addition")
+                }
+                values.push(res)
+                continue
+            }
+            if op == TOK_MINUS {
+                let Some(res) = hir_checked_sub_i64(lhs, rhs) else {
+                    return hir_const_eval_invalid(span, "integer overflow in constant subtraction")
+                }
+                values.push(res)
+                continue
+            }
+            if op == TOK_STAR {
+                let Some(res) = hir_checked_mul_i64(lhs, rhs) else {
+                    return hir_const_eval_invalid(span, "integer overflow in constant multiplication")
+                }
+                values.push(res)
+                continue
+            }
+            if op == 47 { // '/'
+                if rhs == 0 {
+                    return hir_const_eval_invalid(span, "division by zero in constant expression")
+                }
+                if lhs == HIR_CONST_I64_MIN && rhs == -1 {
+                    return hir_const_eval_invalid(span, "integer overflow in constant division")
+                }
+                values.push(lhs / rhs)
+                continue
+            }
+            if op == 37 { // '%'
+                if rhs == 0 {
+                    return hir_const_eval_invalid(span, "remainder by zero in constant expression")
+                }
+                if lhs == HIR_CONST_I64_MIN && rhs == -1 {
+                    values.push(0)
+                    continue
+                }
+                values.push(lhs % rhs)
+                continue
+            }
+            if op == TOK_SHL {
+                if rhs < 0 || rhs >= 64 {
+                    return hir_const_eval_invalid(span, "shift count out of range in constant expression")
+                }
+                values.push(lhs << rhs)
+                continue
+            }
+            if op == TOK_SHR {
+                if rhs < 0 || rhs >= 64 {
+                    return hir_const_eval_invalid(span, "shift count out of range in constant expression")
+                }
+                values.push(lhs >> rhs)
+                continue
+            }
+            if op == TOK_AMP { values.push(lhs & rhs); continue }
+            if op == TOK_PIPE { values.push(lhs | rhs); continue }
+            if op == 94 { values.push(lhs ^ rhs); continue } // '^'
+            if op == TOK_EQEQ { values.push(if lhs == rhs { 1 } else { 0 }); continue }
+            if op == TOK_NE { values.push(if lhs != rhs { 1 } else { 0 }); continue }
+            if op == 60 { values.push(if lhs < rhs { 1 } else { 0 }); continue }
+            if op == 62 { values.push(if lhs > rhs { 1 } else { 0 }); continue }
+            if op == TOK_LE { values.push(if lhs <= rhs { 1 } else { 0 }); continue }
+            if op == TOK_GE { values.push(if lhs >= rhs { 1 } else { 0 }); continue }
+            return hir_const_eval_unfoldable()
+        }
+        return hir_const_eval_unfoldable()
+    }
+    if values.len() == 1 {
+        if let Some(v) = values.pop() {
+            return hir_const_eval_ok(v)
+        }
+    }
+    return hir_const_eval_unfoldable()
+}
+
 pub fn hir_eval_const_int(arena: AstArena, ctx: HirResolveContext, node_id: u32) -> Option[i64] {
-    if node_id == AST_NONE { return None }
-    let node = arena.node(node_id)
-    if node.kind == AST_EXPR_INT {
-        return hir_parse_int_literal(arena.str_at(node.data0))
-    }
-    if node.kind == AST_EXPR_BOOL {
-        return Some(if node.flags != 0 { 1 } else { 0 })
-    }
-    if node.kind == AST_EXPR_GROUP || node.kind == AST_EXPR_COMPTIME {
-        return hir_eval_const_int(arena, ctx, node.data0)
-    }
-    if node.kind == AST_EXPR_IDENT {
-        let name = arena.str_at(node.data0)
-        return ctx.const_ints.get(name)
-    }
-    if node.kind == AST_EXPR_UNARY {
-        let op = hir_i64(node.data0)
-        let Some(v) = hir_eval_const_int(arena, ctx, node.data1) else { return None }
-        if op == TOK_MINUS { return Some(-v) }
-        if op == TOK_TILDE { return Some(~v) }
-        if op == TOK_BANG { return Some(if v == 0 { 1 } else { 0 }) }
-        return None
-    }
-    if node.kind == AST_EXPR_BINARY {
-        let op = hir_i64(node.data0)
-        let Some(lhs) = hir_eval_const_int(arena, ctx, node.data1) else { return None }
-        let Some(rhs) = hir_eval_const_int(arena, ctx, node.data2) else { return None }
-        if op == TOK_PLUS { return Some(lhs + rhs) }
-        if op == TOK_MINUS { return Some(lhs - rhs) }
-        if op == TOK_STAR { return Some(lhs * rhs) }
-        if op == 47 && rhs != 0 { return Some(lhs / rhs) } // '/'
-        if op == 37 && rhs != 0 { return Some(lhs % rhs) } // '%'
-        if op == TOK_SHL { return Some(lhs << rhs) }
-        if op == TOK_SHR { return Some(lhs >> rhs) }
-        if op == TOK_AMP { return Some(lhs & rhs) }
-        if op == TOK_PIPE { return Some(lhs | rhs) }
-        if op == 94 { return Some(lhs ^ rhs) } // '^'
-        if op == TOK_EQEQ { return Some(if lhs == rhs { 1 } else { 0 }) }
-        if op == TOK_NE { return Some(if lhs != rhs { 1 } else { 0 }) }
-        if op == 60 { return Some(if lhs < rhs { 1 } else { 0 }) }
-        if op == 62 { return Some(if lhs > rhs { 1 } else { 0 }) }
-        if op == TOK_LE { return Some(if lhs <= rhs { 1 } else { 0 }) }
-        if op == TOK_GE { return Some(if lhs >= rhs { 1 } else { 0 }) }
-        return None
+    let res = hir_eval_const_int_checked(arena, ctx, node_id)
+    if res.status == HIR_CONST_EVAL_OK {
+        return Some(res.value)
     }
     return None
 }
@@ -936,8 +1212,15 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
                 let a_id = arena.extra_at(hir_u32(arg_start + i))
                 let an = arena.node(a_id)
                 if an.kind == AST_TYPE_CONST_ARG {
-                    let cv = hir_eval_const_int(arena, ctx, an.data0) ?? 0
-                    args.push(hir_u32(cv))
+                    let ce = hir_eval_const_int_checked(arena, ctx, an.data0)
+                    if ce.status == HIR_CONST_EVAL_OK {
+                        args.push(hir_u32(ce.value))
+                    } else if ce.status == HIR_CONST_EVAL_INVALID {
+                        hir.diags.error("E0202", ce.span, ce.message)
+                        args.push(0)
+                    } else {
+                        args.push(0)
+                    }
                 } else if an.kind == AST_TYPE_ASSOC_BIND {
                     args.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tparams, self_ty, an.data1))
                 } else {
@@ -977,7 +1260,13 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
                 }
             }
         }
-        let len_val = hir_eval_const_int(arena, ctx, node.data1) ?? 0
+        let len_res = hir_eval_const_int_checked(arena, ctx, node.data1)
+        let mut len_val: i64 = 0
+        if len_res.status == HIR_CONST_EVAL_OK {
+            len_val = len_res.value
+        } else if len_res.status == HIR_CONST_EVAL_INVALID {
+            hir.diags.error("E0202", len_res.span, len_res.message)
+        }
         let count: u32 = if len_val < 0 { 0 } else { hir_u32(len_val) }
         return hir.pool.intern_array(elem, count)
     }
