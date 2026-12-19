@@ -560,7 +560,7 @@ fn lz4_decompress_pure_into(
             if has_content_size {
                 let cs_u64 = cur.uint(8)?
                 let rem_budget = limits.max_output_bytes - (out.len() - out_origin)
-                if rem_budget >= 0 && cs_u64 > to_u64(rem_budget) {
+                if limits.max_output_bytes < 0 || rem_budget < 0 || cs_u64 > to_u64(rem_budget) {
                     return Err(CompressErr.QuotaExceeded)
                 }
                 declared_size = u64_to_i64(cs_u64)
@@ -638,19 +638,14 @@ fn lz4_decompress_pure_into(
     return Ok(void)
 }
 
-pub fn lz4_decompress_into(
-    mut out: Bytes,
+fn lz4_precheck_first_data_frame(
     input: []u8,
     start: i64,
     end: i64,
     limits: DecompressLimits,
 ) -> Result[void, CompressErr] {
-    if start < 0 || end <= start || end > input.len() {
-        return Err(CompressErr.Malformed)
-    }
-    // Pre-validate first LZ4 frame header for window & dictionary limits before native decode.
-    if end - start >= 7 {
-        let mut probe = Lz4Cursor.open(input, start, end)
+    let mut probe = Lz4Cursor.open(input, start, end)
+    while probe.pos < probe.end {
         let magic = probe.uint(4)?
         if magic == LZ4_FRAME_MAGIC {
             let flg = u64_to_i64(probe.uint(1)?)
@@ -667,9 +662,11 @@ pub fn lz4_decompress_into(
             limits.check_window(ByteSize.b(LZ4_HISTORY_WINDOW_BYTES))?
             if has_content_size {
                 let cs_u64 = probe.uint(8)?
-                if limits.max_output_bytes >= 0 && cs_u64 > to_u64(limits.max_output_bytes) {
+                if limits.max_output_bytes < 0 || cs_u64 > to_u64(limits.max_output_bytes) {
                     return Err(CompressErr.QuotaExceeded)
                 }
+            } else if limits.max_output_bytes < 0 {
+                return Err(CompressErr.QuotaExceeded)
             }
             if has_dict_id {
                 let dict_id = probe.uint(4)?
@@ -677,8 +674,34 @@ pub fn lz4_decompress_into(
                     return Err(CompressErr.Unsupported)
                 }
             }
+            return Ok(void)
+        } else if (magic & 0xfffffff0) == 0x184d2a50 {
+            let skip_u64 = probe.uint(4)?
+            let _p = probe.take(u64_to_i64(skip_u64))?
+        } else {
+            return Err(CompressErr.Malformed)
         }
     }
+    if limits.max_output_bytes < 0 {
+        return Err(CompressErr.QuotaExceeded)
+    }
+    return Ok(void)
+}
+
+pub fn lz4_decompress_into(
+    mut out: Bytes,
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    if start < 0 || end <= start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    // Pre-validate the first standard LZ4 data frame after any skippable prefixes
+    // so native and pure-Kova paths enforce identical header, window, declared-size,
+    // and dictionary policies before decoding.
+    lz4_precheck_first_data_frame(input, start, end, limits)?
     if (native_compress_caps() & COMPRESS_CAP_LZ4) != 0 {
         return native_decompress_into(COMPRESS_CODEC_LZ4, mut out, input, start, end, limits)
     }
