@@ -4,7 +4,7 @@ package dev_cache
 
 import stage1.dev_cache.cas_gc_quota
 import stage1.dev_cache.cas_singleflight
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 
 fn make_entry(
     object_id: i64,
@@ -31,16 +31,42 @@ fn make_entry(
     }
 }
 
+fn make_grouped_entry(
+    object_id: i64,
+    action_hi: i64,
+    action_lo: i64,
+    bytes: i64,
+    dedup_group: i64,
+    access: i64,
+    category: i64,
+    pin: i64
+) -> CasQuotaEntry {
+    return CasQuotaEntry {
+        object_id: object_id,
+        action_key_hi: action_hi,
+        action_key_lo: action_lo,
+        category_bit: category,
+        logical_bytes: bytes,
+        physical_bytes: bytes,
+        dedup_group: dedup_group,
+        last_access_epoch: access,
+        recompute_cost_ms: object_id,
+        active_lease_readers: 0,
+        pin_reason: pin,
+        retired: false,
+    }
+}
+
 @test("w3_sliding_gc_evicts_oldest_unleased_and_preserves_active_worktree")
 fn w3_sliding_gc_evicts_oldest_unleased_and_preserves_active_worktree() {
-    let entries = Vec[CasQuotaEntry].new()
+    let entries = DomainVec[CasQuotaEntry].new()
     defer entries.drop()
     entries.push(make_entry(1, 101, 201, 100, 10, CAS_CAT_SCRATCH, CAS_PIN_NONE))
     entries.push(make_entry(2, 102, 202, 100, 20, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
     entries.push(make_entry(3, 103, 203, 100, 30, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_ACTIVE_WORKTREE_LEASE))
     entries.push(make_entry(4, 104, 204, 100, 40, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
     entries.push(make_entry(5, 105, 205, 100, 50, CAS_CAT_INDEX_JOURNAL, CAS_PIN_NONE))
-    let leases = Vec[CasWorktreeLease].new()
+    let leases = DomainVec[CasWorktreeLease].new()
     defer leases.drop()
     leases.push(CasWorktreeLease {
         lease_id: 9001, action_key_hi: 104, action_key_lo: 204, deadline_epoch_ms: 0,
@@ -54,11 +80,19 @@ fn w3_sliding_gc_evicts_oldest_unleased_and_preserves_active_worktree() {
     assert_eq(plan.bytes_before, 500)
     assert_eq(plan.bytes_after, 200)
     assert_eq(plan.evicted_count, 3)
+    assert_eq(plan.evicted_bytes, 300)
+    assert_eq(plan.bytes_before - plan.bytes_after, plan.evicted_bytes)
     assert_eq(plan.active_lease_count, 1)
     assert_eq(plan.protected_entries, 2)
+    assert_eq(plan.protected_bytes, 200)
+    assert_msg(!entries.index_get(0).retired, "dry_run must not mutate retired flags")
 
     let live = cas_sliding_gc(entries, leases, 250, 100, false)
     assert_eq(live.status, CAS_GC_OK)
+    assert_eq(live.bytes_before, plan.bytes_before)
+    assert_eq(live.bytes_after, plan.bytes_after)
+    assert_eq(live.evicted_count, plan.evicted_count)
+    assert_eq(live.evicted_bytes, plan.evicted_bytes)
     assert_msg(!entries.index_get(2).retired, "pinned active worktree survives")
     assert_msg(!entries.index_get(3).retired, "action-key lease root survives")
     assert_msg(entries.index_get(0).retired, "oldest scratch evicts first")
@@ -68,51 +102,46 @@ fn w3_sliding_gc_evicts_oldest_unleased_and_preserves_active_worktree() {
 
 @test("w3_sliding_gc_reports_active_lease_floor_when_budget_is_impossible")
 fn w3_sliding_gc_reports_active_lease_floor_when_budget_is_impossible() {
-    let entries = Vec[CasQuotaEntry].new()
+    let entries = DomainVec[CasQuotaEntry].new()
     defer entries.drop()
     entries.push(make_entry(1, 11, 21, 100, 1, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_ACTIVE_WORKTREE_LEASE))
     entries.push(make_entry(2, 12, 22, 100, 2, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_VISIBLE_AC_ROOT))
-    let leases = Vec[CasWorktreeLease].new()
+    let leases = DomainVec[CasWorktreeLease].new()
     defer leases.drop()
     let result = cas_sliding_gc(entries, leases, 50, 10, false)
     assert_eq(result.status, CAS_GC_BUDGET_EXCEEDED_ACTIVE_LEASES)
     assert_eq(result.evicted_count, 0)
+    assert_eq(result.evicted_bytes, 0)
     assert_eq(result.protected_entries, 2)
+    assert_eq(result.protected_bytes, 200)
+    assert_eq(result.bytes_before, 200)
     assert_eq(result.bytes_after, 200)
 }
 
 @test("w3_quota_audit_dedups_inode_links_and_reports_all_categories")
 fn w3_quota_audit_dedups_inode_links_and_reports_all_categories() {
-    let entries = Vec[CasQuotaEntry].new()
+    let entries = DomainVec[CasQuotaEntry].new()
     defer entries.drop()
-    let base = make_entry(1, 1, 1, 100, 1, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE)
-    entries.push(CasQuotaEntry {
-        object_id: base.object_id, action_key_hi: base.action_key_hi, action_key_lo: base.action_key_lo,
-        category_bit: base.category_bit, logical_bytes: base.logical_bytes, physical_bytes: base.physical_bytes,
-        dedup_group: 77, last_access_epoch: 1, recompute_cost_ms: 1,
-        active_lease_readers: 0, pin_reason: CAS_PIN_NONE, retired: false,
-    })
-    let linked = make_entry(2, 2, 2, 100, 2, CAS_CAT_INDEX_JOURNAL, CAS_PIN_ACTIVE_WORKTREE_LEASE)
-    entries.push(CasQuotaEntry {
-        object_id: linked.object_id, action_key_hi: linked.action_key_hi, action_key_lo: linked.action_key_lo,
-        category_bit: linked.category_bit, logical_bytes: linked.logical_bytes, physical_bytes: linked.physical_bytes,
-        dedup_group: 77, last_access_epoch: 2, recompute_cost_ms: 2,
-        active_lease_readers: 0, pin_reason: linked.pin_reason, retired: false,
-    })
+    entries.push(make_grouped_entry(1, 1, 1, 100, 77, 1, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    entries.push(make_grouped_entry(2, 2, 2, 100, 77, 2, CAS_CAT_INDEX_JOURNAL, CAS_PIN_ACTIVE_WORKTREE_LEASE))
     entries.push(make_entry(3, 3, 3, 40, 3, CAS_CAT_SCRATCH, CAS_PIN_NONE))
     entries.push(make_entry(4, 4, 4, 20, 4, CAS_CAT_PREFETCH_UNPACK, CAS_PIN_NONE))
     entries.push(make_entry(5, 5, 5, 30, 5, CAS_CAT_RUNTIME_OLD_CODE, CAS_PIN_NONE))
     entries.push(make_entry(6, 6, 6, 10, 6, CAS_CAT_TOOLCHAIN_PIN, CAS_PIN_TOOLCHAIN_RELEASE))
-    let leases = Vec[CasWorktreeLease].new()
+    let leases = DomainVec[CasWorktreeLease].new()
     defer leases.drop()
     leases.push(CasWorktreeLease { lease_id: 8, action_key_hi: 2, action_key_lo: 2, deadline_epoch_ms: 0 })
     let audit = cas_audit_quota(entries, leases, 10, 150, 1000000, 0)
     defer cas_quota_audit_destroy(audit)
     assert_eq(audit.logical_total_bytes, 300)
     assert_eq(audit.physical_dedup_bytes, 200)
-    assert_eq(audit.unreclaimable_pinned_bytes, 10)
+    // Contract update (R11-05): dedup_group 77 has a protected link (entry 2),
+    // so its 100 B physical inode is unreclaimable regardless of entry order
+    // (100 B shared inode + 10 B toolchain pin = 110 B, previously 10 B).
+    assert_eq(audit.unreclaimable_pinned_bytes, 110)
     assert_eq(audit.scratch_peak_bytes, 40)
     assert_eq(audit.toolchain_pinned_bytes, 10)
+    assert_eq(audit.active_file_count, 6)
     assert_eq(audit.active_lease_count, 1)
     assert_msg(audit.prefetch_halted, "soft budget halts prefetch")
     assert_eq(audit.categories.len(), 6)
@@ -125,7 +154,7 @@ fn w3_crashed_lease_recovery_and_singleflight_roots() {
     assert_eq(cas_lease_recovery_action(true, 1, 1, 5000, 5000), CAS_LEASE_RECOVER)
     assert_eq(cas_lease_recovery_action(true, 2, 1, 5000, 100), CAS_LEASE_RECOVER)
 
-    let table = Vec[SingleflightSlot].new()
+    let table = DomainVec[SingleflightSlot].new()
     defer table.drop()
     let claimed = cas_singleflight_acquire(table, 11, 22, 2001, 1, 100, 5000, true, false)
     assert_eq(claimed.role, SF_ROLE_LEADER_CLAIMED)
@@ -137,4 +166,345 @@ fn w3_crashed_lease_recovery_and_singleflight_roots() {
     assert_eq(roots.index_get(0).action_key_hi, 11)
     assert_eq(roots.index_get(0).action_key_lo, 22)
     assert_eq(roots.index_get(0).lease_id, 2001)
+}
+
+@test("w3_shared_dedup_group_under_quota_charges_physical_once_with_zero_eviction")
+fn w3_shared_dedup_group_under_quota_charges_physical_once_with_zero_eviction() {
+    let entries = DomainVec[CasQuotaEntry].new()
+    defer entries.drop()
+    entries.push(make_grouped_entry(1, 10, 1, 50, 501, 10, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    entries.push(make_grouped_entry(2, 10, 2, 50, 501, 20, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    entries.push(make_grouped_entry(3, 10, 3, 50, 501, 30, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    let leases = DomainVec[CasWorktreeLease].new()
+    defer leases.drop()
+
+    let audit = cas_audit_quota(entries, leases, 100, 100, 0, 0)
+    defer cas_quota_audit_destroy(audit)
+    assert_eq(audit.logical_total_bytes, 150)
+    assert_eq(audit.physical_dedup_bytes, 50)
+    assert_eq(audit.active_file_count, 3)
+
+    let plan = cas_sliding_gc(entries, leases, 100, 100, true)
+    assert_eq(plan.status, CAS_GC_DRY_RUN)
+    assert_eq(plan.bytes_before, 50)
+    assert_eq(plan.bytes_after, 50)
+    assert_eq(plan.evicted_count, 0)
+    assert_eq(plan.evicted_bytes, 0)
+
+    let live = cas_sliding_gc(entries, leases, 100, 100, false)
+    assert_eq(live.status, CAS_GC_OK)
+    assert_eq(live.bytes_before, 50)
+    assert_eq(live.bytes_after, 50)
+    assert_eq(live.evicted_count, 0)
+    assert_eq(live.evicted_bytes, 0)
+    assert_msg(!entries.index_get(0).retired, "no link evicted when physical bytes fit quota")
+    assert_msg(!entries.index_get(1).retired, "second link remains live")
+    assert_msg(!entries.index_get(2).retired, "third link remains live")
+}
+
+@test("w3_shared_dedup_group_releases_physical_bytes_only_on_last_live_link")
+fn w3_shared_dedup_group_releases_physical_bytes_only_on_last_live_link() {
+    let entries = DomainVec[CasQuotaEntry].new()
+    defer entries.drop()
+    entries.push(make_grouped_entry(1, 20, 1, 50, 601, 10, CAS_CAT_SCRATCH, CAS_PIN_NONE))
+    entries.push(make_grouped_entry(2, 20, 2, 50, 601, 20, CAS_CAT_SCRATCH, CAS_PIN_NONE))
+    entries.push(make_grouped_entry(3, 20, 3, 50, 601, 30, CAS_CAT_SCRATCH, CAS_PIN_NONE))
+    entries.push(make_entry(4, 20, 4, 50, 40, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    let leases = DomainVec[CasWorktreeLease].new()
+    defer leases.drop()
+
+    // Dry-run and live execution must agree: all 3 links in group 601 must be
+    // retired to reclaim the 50 B inode and bring total from 100 B to 50 B <= 60 B.
+    let plan = cas_sliding_gc(entries, leases, 60, 100, true)
+    assert_eq(plan.status, CAS_GC_DRY_RUN)
+    assert_eq(plan.bytes_before, 100)
+    assert_eq(plan.bytes_after, 50)
+    assert_eq(plan.evicted_count, 3)
+    assert_eq(plan.evicted_bytes, 50)
+    assert_msg(!entries.index_get(0).retired, "dry_run preserves original retired flags")
+
+    // Retiring links one by one: physical bytes do not drop until the last link retires.
+    let mut first = entries.index_get(0)
+    first.retired = true
+    entries.set(0, first)
+    let audit1 = cas_audit_quota(entries, leases, 100, 0, 0, 0)
+    defer cas_quota_audit_destroy(audit1)
+    assert_eq(audit1.physical_dedup_bytes, 100)
+    assert_eq(audit1.logical_total_bytes, 150)
+
+    let mut second = entries.index_get(1)
+    second.retired = true
+    entries.set(1, second)
+    let audit2 = cas_audit_quota(entries, leases, 100, 0, 0, 0)
+    defer cas_quota_audit_destroy(audit2)
+    assert_eq(audit2.physical_dedup_bytes, 100)
+    assert_eq(audit2.logical_total_bytes, 100)
+
+    // Now only link 3 remains in group 601; evicting it releases the full 50 B inode.
+    let live = cas_sliding_gc(entries, leases, 60, 100, false)
+    assert_eq(live.status, CAS_GC_OK)
+    assert_eq(live.bytes_before, 100)
+    assert_eq(live.bytes_after, 50)
+    assert_eq(live.evicted_count, 1)
+    assert_eq(live.evicted_bytes, 50)
+    assert_msg(entries.index_get(2).retired, "final link of group 601 evicted")
+    assert_msg(!entries.index_get(3).retired, "newer independent entry preserved")
+
+    // When a group retains a pinned link, evicting unpinned links frees 0 physical bytes.
+    let mixed = DomainVec[CasQuotaEntry].new()
+    defer mixed.drop()
+    mixed.push(make_grouped_entry(11, 30, 1, 50, 602, 10, CAS_CAT_SCRATCH, CAS_PIN_NONE))
+    mixed.push(make_grouped_entry(12, 30, 2, 50, 602, 20, CAS_CAT_SCRATCH, CAS_PIN_NONE))
+    mixed.push(make_grouped_entry(13, 30, 3, 50, 602, 30, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_ACTIVE_WORKTREE_LEASE))
+    let mixed_gc = cas_sliding_gc(mixed, leases, 10, 100, false)
+    assert_eq(mixed_gc.status, CAS_GC_BUDGET_EXCEEDED_ACTIVE_LEASES)
+    assert_eq(mixed_gc.bytes_before, 50)
+    assert_eq(mixed_gc.bytes_after, 50)
+    assert_eq(mixed_gc.evicted_count, 2)
+    assert_eq(mixed_gc.evicted_bytes, 0)
+    assert_eq(mixed_gc.protected_entries, 1)
+    assert_eq(mixed_gc.protected_bytes, 50)
+    assert_msg(mixed.index_get(0).retired, "unpinned link 1 retired")
+    assert_msg(mixed.index_get(1).retired, "unpinned link 2 retired")
+    assert_msg(!mixed.index_get(2).retired, "pinned link keeps inode alive")
+}
+
+@test("w3_mixed_protection_group_is_order_independent_in_audit_and_gc")
+fn w3_mixed_protection_group_is_order_independent_in_audit_and_gc() {
+    let leases = DomainVec[CasWorktreeLease].new()
+    defer leases.drop()
+
+    let order_a = DomainVec[CasQuotaEntry].new()
+    defer order_a.drop()
+    order_a.push(make_grouped_entry(1, 41, 1, 120, 701, 10, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    order_a.push(make_grouped_entry(2, 41, 2, 120, 701, 20, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_VISIBLE_AC_ROOT))
+    order_a.push(make_grouped_entry(3, 41, 3, 120, 701, 30, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_ACTIVE_WORKTREE_LEASE))
+
+    let order_b = DomainVec[CasQuotaEntry].new()
+    defer order_b.drop()
+    order_b.push(make_grouped_entry(3, 41, 3, 120, 701, 30, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_ACTIVE_WORKTREE_LEASE))
+    order_b.push(make_grouped_entry(1, 41, 1, 120, 701, 10, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    order_b.push(make_grouped_entry(2, 41, 2, 120, 701, 20, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_VISIBLE_AC_ROOT))
+
+    let audit_a = cas_audit_quota(order_a, leases, 100, 0, 0, 0)
+    defer cas_quota_audit_destroy(audit_a)
+    let audit_b = cas_audit_quota(order_b, leases, 100, 0, 0, 0)
+    defer cas_quota_audit_destroy(audit_b)
+    assert_eq(audit_a.physical_dedup_bytes, 120)
+    assert_eq(audit_b.physical_dedup_bytes, 120)
+    assert_eq(audit_a.unreclaimable_pinned_bytes, 120)
+    assert_eq(audit_b.unreclaimable_pinned_bytes, 120)
+
+    let gc_a = cas_sliding_gc(order_a, leases, 50, 100, true)
+    let gc_b = cas_sliding_gc(order_b, leases, 50, 100, true)
+    assert_eq(gc_a.bytes_before, 120)
+    assert_eq(gc_b.bytes_before, 120)
+    assert_eq(gc_a.protected_bytes, 120)
+    assert_eq(gc_b.protected_bytes, 120)
+    assert_eq(gc_a.protected_entries, 2)
+    assert_eq(gc_b.protected_entries, 2)
+    assert_eq(gc_a.evicted_bytes, 0)
+    assert_eq(gc_b.evicted_bytes, 0)
+}
+
+@test("w3_same_access_epoch_preserves_deterministic_rank_order")
+fn w3_same_access_epoch_preserves_deterministic_rank_order() {
+    let entries = DomainVec[CasQuotaEntry].new()
+    defer entries.drop()
+    // All share last_access_epoch = 50 across distinct groups.
+    // Expected eviction rank:
+    // 1. object 10 (SCRATCH, cost 20)
+    // 2. object 11 (PREFETCH_UNPACK, cost 5)
+    // 3. object 12 (SHARED_PERSISTENT, cost 5, 40 B)
+    // 4. object 13 (SHARED_PERSISTENT, cost 5, 40 B, higher object_id)
+    // 5. object 14 (INDEX_JOURNAL, cost 1)
+    entries.push(CasQuotaEntry {
+        object_id: 14, action_key_hi: 1, action_key_lo: 14, category_bit: CAS_CAT_INDEX_JOURNAL,
+        logical_bytes: 40, physical_bytes: 40, dedup_group: 805, last_access_epoch: 50,
+        recompute_cost_ms: 1, active_lease_readers: 0, pin_reason: CAS_PIN_NONE, retired: false,
+    })
+    entries.push(CasQuotaEntry {
+        object_id: 13, action_key_hi: 1, action_key_lo: 13, category_bit: CAS_CAT_SHARED_PERSISTENT,
+        logical_bytes: 40, physical_bytes: 40, dedup_group: 804, last_access_epoch: 50,
+        recompute_cost_ms: 5, active_lease_readers: 0, pin_reason: CAS_PIN_NONE, retired: false,
+    })
+    entries.push(CasQuotaEntry {
+        object_id: 11, action_key_hi: 1, action_key_lo: 11, category_bit: CAS_CAT_PREFETCH_UNPACK,
+        logical_bytes: 40, physical_bytes: 40, dedup_group: 802, last_access_epoch: 50,
+        recompute_cost_ms: 5, active_lease_readers: 0, pin_reason: CAS_PIN_NONE, retired: false,
+    })
+    entries.push(CasQuotaEntry {
+        object_id: 12, action_key_hi: 1, action_key_lo: 12, category_bit: CAS_CAT_SHARED_PERSISTENT,
+        logical_bytes: 40, physical_bytes: 40, dedup_group: 803, last_access_epoch: 50,
+        recompute_cost_ms: 5, active_lease_readers: 0, pin_reason: CAS_PIN_NONE, retired: false,
+    })
+    entries.push(CasQuotaEntry {
+        object_id: 10, action_key_hi: 1, action_key_lo: 10, category_bit: CAS_CAT_SCRATCH,
+        logical_bytes: 40, physical_bytes: 40, dedup_group: 801, last_access_epoch: 50,
+        recompute_cost_ms: 20, active_lease_readers: 0, pin_reason: CAS_PIN_NONE, retired: false,
+    })
+    let leases = DomainVec[CasWorktreeLease].new()
+    defer leases.drop()
+
+    // Total = 200 B, quota = 80 B -> must evict exactly 3 entries: objects 10, 11, 12.
+    let res = cas_sliding_gc(entries, leases, 80, 100, false)
+    assert_eq(res.status, CAS_GC_OK)
+    assert_eq(res.bytes_before, 200)
+    assert_eq(res.bytes_after, 80)
+    assert_eq(res.evicted_count, 3)
+    assert_eq(res.evicted_bytes, 120)
+    assert_msg(entries.index_get(4).retired, "object 10 (SCRATCH) evicts first")
+    assert_msg(entries.index_get(2).retired, "object 11 (PREFETCH_UNPACK) evicts second")
+    assert_msg(entries.index_get(3).retired, "object 12 (lower object_id tie-break) evicts third")
+    assert_msg(!entries.index_get(1).retired, "object 13 survives tie-break")
+    assert_msg(!entries.index_get(0).retired, "object 14 (INDEX_JOURNAL) survives")
+}
+
+@test("w3_expired_leases_and_exact_action_key_matching")
+fn w3_expired_leases_and_exact_action_key_matching() {
+    let entries = DomainVec[CasQuotaEntry].new()
+    defer entries.drop()
+    // Same action_key_hi (42), distinct action_key_lo (1 vs 2), plus swapped pair (1,2) vs (2,1).
+    entries.push(make_entry(1, 42, 1, 50, 10, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    entries.push(make_entry(2, 42, 2, 50, 20, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    entries.push(make_entry(3, 1, 2, 50, 30, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    entries.push(make_entry(4, 2, 1, 50, 40, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    entries.push(make_entry(5, 99, 99, 50, 50, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+
+    let leases = DomainVec[CasWorktreeLease].new()
+    defer leases.drop()
+    leases.push(CasWorktreeLease { lease_id: 1, action_key_hi: 42, action_key_lo: 1, deadline_epoch_ms: 500 })
+    leases.push(CasWorktreeLease { lease_id: 2, action_key_hi: 1, action_key_lo: 2, deadline_epoch_ms: 0 })
+    // Expired at exact boundary now == deadline (100) and before now (50).
+    leases.push(CasWorktreeLease { lease_id: 3, action_key_hi: 99, action_key_lo: 99, deadline_epoch_ms: 100 })
+    leases.push(CasWorktreeLease { lease_id: 4, action_key_hi: 42, action_key_lo: 2, deadline_epoch_ms: 50 })
+
+    let audit = cas_audit_quota(entries, leases, 100, 0, 0, 0)
+    defer cas_quota_audit_destroy(audit)
+    assert_eq(audit.active_lease_count, 2)
+    assert_eq(audit.unreclaimable_pinned_bytes, 100)
+
+    let res = cas_sliding_gc(entries, leases, 100, 100, false)
+    assert_eq(res.status, CAS_GC_OK)
+    assert_eq(res.bytes_before, 250)
+    assert_eq(res.bytes_after, 100)
+    assert_eq(res.evicted_count, 3)
+    assert_eq(res.evicted_bytes, 150)
+    assert_eq(res.protected_entries, 2)
+    assert_eq(res.protected_bytes, 100)
+    assert_eq(res.active_lease_count, 2)
+    assert_msg(!entries.index_get(0).retired, "(42, 1) protected by active lease")
+    assert_msg(entries.index_get(1).retired, "(42, 2) must not match (42, 1) and expired lease does not protect")
+    assert_msg(!entries.index_get(2).retired, "(1, 2) protected by non-expiring lease")
+    assert_msg(entries.index_get(3).retired, "(2, 1) must not collide with (1, 2)")
+    assert_msg(entries.index_get(4).retired, "(99, 99) expired lease at boundary does not protect")
+}
+
+@test("w3_dedup_group_zero_entries_are_charged_independently")
+fn w3_dedup_group_zero_entries_are_charged_independently() {
+    let entries = DomainVec[CasQuotaEntry].new()
+    defer entries.drop()
+    entries.push(make_entry(1, 70, 1, 50, 10, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    entries.push(make_entry(2, 70, 2, 50, 20, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    entries.push(make_entry(3, 70, 3, 50, 30, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    let leases = DomainVec[CasWorktreeLease].new()
+    defer leases.drop()
+
+    let audit = cas_audit_quota(entries, leases, 100, 0, 0, 0)
+    defer cas_quota_audit_destroy(audit)
+    assert_eq(audit.physical_dedup_bytes, 150)
+    assert_eq(audit.logical_total_bytes, 150)
+
+    let res = cas_sliding_gc(entries, leases, 100, 100, false)
+    assert_eq(res.status, CAS_GC_OK)
+    assert_eq(res.bytes_before, 150)
+    assert_eq(res.bytes_after, 100)
+    assert_eq(res.evicted_count, 1)
+    assert_eq(res.evicted_bytes, 50)
+    assert_msg(entries.index_get(0).retired, "oldest dedup_group=0 entry evicted")
+    assert_msg(!entries.index_get(1).retired, "remaining independent entries stay live")
+    assert_msg(!entries.index_get(2).retired, "newest independent entry stays live")
+}
+
+fn verify_scale_case(count: i64) {
+    let entries = DomainVec[CasQuotaEntry].new()
+    defer entries.drop()
+    let leases = DomainVec[CasWorktreeLease].new()
+    defer leases.drop()
+
+    let group_count = count / 2
+    let active_leases = count / 4
+    let mut i: i64 = 0
+    while i < count {
+        let group_id = (i / 2) + 1
+        entries.push(make_grouped_entry(
+            i + 1,
+            group_id,
+            i,
+            16,
+            group_id,
+            i + 1,
+            CAS_CAT_SHARED_PERSISTENT,
+            CAS_PIN_NONE
+        ))
+        i += 1
+    }
+
+    // Protect the newest `active_leases` distinct groups via one active lease each,
+    // plus add expired leases that must not protect older groups.
+    let mut j: i64 = 0
+    while j < active_leases {
+        let protected_idx = count - 1 - (j * 2)
+        let group_id = (protected_idx / 2) + 1
+        leases.push(CasWorktreeLease {
+            lease_id: j + 1,
+            action_key_hi: group_id,
+            action_key_lo: protected_idx,
+            deadline_epoch_ms: 1000,
+        })
+        if j < active_leases / 2 {
+            leases.push(CasWorktreeLease {
+                lease_id: 100000 + j,
+                action_key_hi: j + 1,
+                action_key_lo: j * 2,
+                deadline_epoch_ms: 100,
+            })
+        }
+        j += 1
+    }
+
+    let expected_physical = group_count * 16
+    let expected_protected_bytes = active_leases * 16
+    let audit = cas_audit_quota(entries, leases, 100, 0, 0, 0)
+    defer cas_quota_audit_destroy(audit)
+    assert_eq(audit.active_file_count, count)
+    assert_eq(audit.logical_total_bytes, count * 16)
+    assert_eq(audit.physical_dedup_bytes, expected_physical)
+    assert_eq(audit.unreclaimable_pinned_bytes, expected_protected_bytes)
+    assert_eq(audit.active_lease_count, active_leases)
+
+    let target_quota = expected_protected_bytes + 16 * 16
+    let plan = cas_sliding_gc(entries, leases, target_quota, 100, true)
+    assert_eq(plan.status, CAS_GC_DRY_RUN)
+    assert_eq(plan.bytes_before, expected_physical)
+    assert_eq(plan.bytes_after, target_quota)
+    assert_eq(plan.bytes_before - plan.bytes_after, plan.evicted_bytes)
+    assert_eq(plan.protected_entries, active_leases)
+    assert_eq(plan.protected_bytes, expected_protected_bytes)
+    assert_eq(plan.active_lease_count, active_leases)
+
+    let live = cas_sliding_gc(entries, leases, target_quota, 100, false)
+    assert_eq(live.status, CAS_GC_OK)
+    assert_eq(live.bytes_before, plan.bytes_before)
+    assert_eq(live.bytes_after, plan.bytes_after)
+    assert_eq(live.evicted_count, plan.evicted_count)
+    assert_eq(live.evicted_bytes, plan.evicted_bytes)
+    assert_eq(live.bytes_before - live.bytes_after, live.evicted_bytes)
+}
+
+@test("w3_large_scale_dedup_and_lease_indexing_stays_linearithmic")
+fn w3_large_scale_dedup_and_lease_indexing_stays_linearithmic() {
+    verify_scale_case(4096)
+    verify_scale_case(8192)
+    verify_scale_case(16384)
 }
