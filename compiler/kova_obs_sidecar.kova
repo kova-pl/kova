@@ -103,8 +103,12 @@ pub fn kova_obs_sidecar_encode(mut doc: KovaObsSymDoc) -> Result[Bytes, String] 
     if !kova_obs_valid_header(h) { return Err("invalid symbol header") }
     let mut rows = Vec[KovaObsSymRva].new()
     defer rows.drop()
-    for r in doc.rvas.as_slice() { rows.push(r) }
-    rows.sort_by(kova_obs_less)
+    let mut sorted = true
+    for r in doc.rvas.as_slice() {
+        if rows.len() > 0 && rows[rows.len() - 1].rva_start > r.rva_start { sorted = false }
+        rows.push(r)
+    }
+    if !sorted { rows.sort_by(kova_obs_less) }
     let mut count = 0
     for j in 0..rows.len() {
         let r = rows[j]
@@ -505,6 +509,7 @@ fn kova_obs_pe(d: []u8, mut rows: Vec[KovaObsNative]) -> Result[KovaObsSymHeader
 
 // Existing std.fs binary I/O ABI. Importing std.fs itself brings in
 // asynchronous temporary-file destructors unsupported by Stage 0.
+extern "C" fn keel_rt_host_file_size(path: String) -> i64
 extern "C" fn keel_fs_os_open(root: String) -> i64
 extern "C" fn keel_fs_os_destroy(fs: i64)
 extern "C" fn keel_osfs_read_at_bytes(fs: i64, path: String, path_len: usize, offset: u64,
@@ -518,18 +523,17 @@ fn kova_obs_read_image(path: String) -> Result[Bytes, String] {
     let mut count = Bytes.try_with_capacity(8) catch { return Err("cannot allocate read count") }
     defer count.drop()
     let n = unsafe { builtin.ptr_cast[*mut usize](count.as_mut_ptr()) }
-    let mut capacity = 65536
-    while capacity <= 2147483648 {
-        let mut data = Bytes.try_with_capacity(capacity) catch { return Err("cannot allocate image") }
-        let status = unsafe { keel_osfs_read_at_bytes(fs, name, builtin.lossy_to[usize](byte_len(name)), 0,
-            data.as_mut_ptr(), builtin.lossy_to[usize](capacity), n) }
-        if status != 0 { data.drop(); return Err("cannot read image") }
-        let size = builtin.lossy_to[i64](unsafe { *n })
-        if size < capacity { data.set_len(size); return Ok(move data) }
+    let size = unsafe { keel_rt_host_file_size(path) }
+    if size <= 0 || size >= 2147483648 { return Err("invalid image size") }
+    let mut data = Bytes.try_with_capacity(size) catch { return Err("cannot allocate image") }
+    let status = unsafe { keel_osfs_read_at_bytes(fs, name, builtin.lossy_to[usize](byte_len(name)), 0,
+        data.as_mut_ptr(), builtin.lossy_to[usize](size), n) }
+    if status != 0 || unsafe { *n } != builtin.lossy_to[usize](size) {
         data.drop()
-        capacity *= 2
+        return Err("cannot read complete image")
     }
-    return Err("image too large")
+    data.set_len(size)
+    return Ok(move data)
 }
 
 pub fn kova_obs_extract_exe_sym_doc(exe_path: String, workspace_root: String) -> Result[KovaObsSymDoc, String] {
