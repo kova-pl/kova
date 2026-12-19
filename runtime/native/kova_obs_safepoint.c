@@ -3,6 +3,7 @@
 
 extern uint64_t keel_monotonic_now_ns(void);
 extern void kova_obs_install(uintptr_t, uint32_t);
+extern bool kova_obs_ring_binding_live(const kova_obs_worker_ring_hdr_t *hdr);
 
 // Keep the controller entry points alongside the rooted recorder on GC links.
 #if defined(__APPLE__)
@@ -31,9 +32,33 @@ static void kova_obs_disarm(void) {
     atomic_fetch_and_explicit(&kova_exec_worker_flags.pending, ~KOVA_EXEC_OBS_CONTROL, memory_order_acq_rel);
 }
 
+static void kova_obs_invalidate_binding(bool taken) {
+    if (taken)
+        kova_obs_lease.lease_id = 0;
+    else
+        kova_obs_disarm();
+    kova_obs_bound = NULL;
+    kova_obs_forward_slot = NULL;
+    kova_obs_install(0, 0);
+}
+
+static bool kova_obs_binding_live(bool taken) {
+    if (!kova_obs_bound)
+        return false;
+    if (!kova_obs_ring_binding_live(kova_obs_bound)) {
+        kova_obs_invalidate_binding(taken);
+        return false;
+    }
+    return true;
+}
+
 static void kova_obs_poll_slot(uintptr_t slot) {
     kova_exec_safepoint_poll();
-    kova_obs_forward_slot(slot);
+    if (kova_obs_bound && !kova_obs_ring_binding_live(kova_obs_bound))
+        kova_obs_invalidate_binding(false);
+    void (*forward)(uintptr_t) = kova_obs_forward_slot;
+    if (forward)
+        forward(slot);
 }
 
 static void (*const kova_obs_poll_sink)(uintptr_t) = kova_obs_poll_slot;
@@ -53,6 +78,8 @@ KOVA_OBS_ENTRY bool kova_exec_bind_worker(uint32_t worker_id) {
 }
 
 static bool kova_obs_live(uint64_t now, bool taken) {
+    if (!kova_obs_binding_live(taken))
+        return false;
     if (!kova_obs_lease.lease_id)
         return false;
     if (now < kova_obs_window_start || now >= kova_obs_lease.expires_mono_ns ||
@@ -70,7 +97,7 @@ static bool kova_obs_live(uint64_t now, bool taken) {
 
 KOVA_OBS_ENTRY bool kova_obs_probe_install(const kova_obs_probe_lease_t *p) {
     uint64_t now = kova_obs_mono_ns();
-    if (!kova_obs_bound || atomic_load(&kova_obs_bound->frozen_epoch) || kova_obs_live(now, false) ||
+    if (!kova_obs_binding_live(false) || atomic_load(&kova_obs_bound->frozen_epoch) || kova_obs_live(now, false) ||
         !p || !p->lease_id || !p->site_mask || !now || now >= p->expires_mono_ns ||
         !p->max_events || p->max_bytes < sizeof(kova_obs_slot_v1_t) || !p->rate_limit_per_sec ||
         (p->allowed_field_mask & ~UINT64_C(7)) || p->pred_count > KOVA_OBS_MAX_PRED)
@@ -88,7 +115,7 @@ KOVA_OBS_ENTRY bool kova_obs_probe_install(const kova_obs_probe_lease_t *p) {
 }
 
 KOVA_OBS_ENTRY bool kova_obs_probe_revoke(uint64_t id) {
-    if (!id || kova_obs_lease.lease_id != id)
+    if (!kova_obs_binding_live(false) || !id || kova_obs_lease.lease_id != id)
         return false;
     kova_obs_disarm();
     return true;

@@ -31,7 +31,8 @@ static kova_obs_mapping_t kova_obs_workers[KOVA_OBS_MAX_WORKERS];
 // The high bit seals registration. The low bits publish initialized mappings.
 static _Atomic(uint32_t) kova_obs_state;
 static atomic_flag kova_obs_registering = ATOMIC_FLAG_INIT;
-static uint32_t kova_obs_capacity, kova_obs_epoch = 1;
+static uint32_t kova_obs_capacity;
+static _Atomic(uint32_t) kova_obs_epoch = 1;
 static uint64_t kova_obs_incarnation;
 static uint8_t kova_obs_build[32];
 static _Thread_local kova_obs_worker_ring_hdr_t *kova_obs_local;
@@ -77,8 +78,9 @@ static bool kova_obs_map(kova_obs_mapping_t *m, uint32_t id, size_t bytes) {
 #endif
     unsigned long pid = (unsigned long)getpid();
 #endif
+    uint32_t epoch = atomic_load_explicit(&kova_obs_epoch, memory_order_relaxed);
     int n = snprintf(m->path, sizeof(m->path), "%s/kova_obs_%lu_%llu_%u_%u.ring", dir, pid,
-                     (unsigned long long)kova_obs_incarnation, kova_obs_epoch, id);
+                     (unsigned long long)kova_obs_incarnation, epoch, id);
     if (n < 0 || (size_t)n >= sizeof(m->path))
         return false;
 #ifdef _WIN32
@@ -214,16 +216,24 @@ const kova_obs_worker_ring_hdr_t *kova_obs_ring_acquire_worker(uint32_t id) {
     while (atomic_flag_test_and_set(&kova_obs_registering)) {
     }
     kova_obs_local = kova_obs_register(id);
-    kova_obs_local_epoch = kova_obs_epoch;
+    kova_obs_local_epoch = kova_obs_local ? atomic_load_explicit(&kova_obs_epoch, memory_order_acquire) : 0;
     atomic_flag_clear(&kova_obs_registering);
     kova_obs_install(kova_obs_local ? (uintptr_t)&kova_obs_sink : 0, 0);
     return kova_obs_local;
 }
 
+bool kova_obs_ring_binding_live(const kova_obs_worker_ring_hdr_t *hdr) {
+    if (!hdr)
+        return false;
+    uint32_t epoch = atomic_load_explicit(&kova_obs_epoch, memory_order_acquire);
+    return kova_obs_local == hdr && kova_obs_local_epoch == epoch;
+}
+
 void kova_obs_emit_slot(uint16_t site, uint8_t kind, uint8_t aux, uint64_t task, uint64_t arg0,
                         uint32_t arg1) {
     kova_obs_worker_ring_hdr_t *h = kova_obs_local;
-    if (kova_obs_local_epoch != kova_obs_epoch || !h || atomic_load(&kova_obs_state) & KOVA_OBS_FROZEN)
+    if (kova_obs_local_epoch != atomic_load_explicit(&kova_obs_epoch, memory_order_acquire) || !h ||
+        atomic_load(&kova_obs_state) & KOVA_OBS_FROZEN)
         return;
     uint64_t seq = atomic_load_explicit(&h->publish_seq, memory_order_relaxed);
     kova_obs_slot_v1_t *slots = (void *)(h + 1);
@@ -241,7 +251,8 @@ bool kova_obs_ring_freeze(uint32_t kind, uint64_t task, kova_obs_freeze_summary_
     uint32_t count = atomic_fetch_or(&kova_obs_state, KOVA_OBS_FROZEN);
     if (count & KOVA_OBS_FROZEN)
         return false;
-    kova_obs_freeze_summary_t summary = {.epoch = kova_obs_epoch, .workers = count};
+    uint32_t epoch = atomic_load_explicit(&kova_obs_epoch, memory_order_acquire);
+    kova_obs_freeze_summary_t summary = {.epoch = epoch, .workers = count};
     for (uint32_t i = 0; i < count; ++i) {
         kova_obs_worker_ring_hdr_t *h = kova_obs_workers[i].hdr;
         // An interrupted writer can finish at most one more slot. It lies
@@ -253,7 +264,7 @@ bool kova_obs_ring_freeze(uint32_t kind, uint64_t task, kova_obs_freeze_summary_
         h->trigger_task_id = task;
         summary.retained += kept;
         summary.dropped += seq - kept;
-        atomic_store_explicit(&h->frozen_epoch, kova_obs_epoch, memory_order_release);
+        atomic_store_explicit(&h->frozen_epoch, epoch, memory_order_release);
     }
     for (uint32_t i = 0; i < count; ++i) {
         kova_obs_worker_ring_hdr_t *h = kova_obs_workers[i].hdr;
@@ -278,8 +289,12 @@ static void kova_obs_close(bool reset) {
     }
     kova_obs_install(0, 0);
     kova_obs_local = NULL;
+    kova_obs_local_epoch = 0;
     kova_obs_capacity = 0;
-    ++kova_obs_epoch;
+    uint32_t next_epoch = atomic_load_explicit(&kova_obs_epoch, memory_order_relaxed) + 1;
+    if (!next_epoch)
+        next_epoch = 1;
+    atomic_store_explicit(&kova_obs_epoch, next_epoch, memory_order_release);
     atomic_store(&kova_obs_state, 0);
 }
 
