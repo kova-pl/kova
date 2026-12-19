@@ -303,16 +303,92 @@ fn bs_record_loop_continue(bs: BorrowState) -> void {
     stack.index_set(top, ctx)
 }
 
+fn is_once_fn_type(hir: TypedHir, tid: TypeId) -> bool {
+    if tid == HIR_NONE { return false }
+    let tr = hir.pool.type_row(tid)
+    return hir.pool.is_callable(tid) && (tr.tag_bits & HIR_FN_KIND_ONCE_FN) != 0
+}
+
 fn is_once_fn_local(hir: TypedHir, lid: LocalId) -> bool {
-    if lid == HIR_NONE { return false }
+    if lid == HIR_NONE || hir_i64(lid) >= hir.locals.len() { return false }
     let loc = hir.locals.index_get(hir_i64(lid))
-    if loc.closure_id != HIR_NONE {
+    if loc.closure_id != HIR_NONE && hir_i64(loc.closure_id) < hir.closures.len() {
         if hir.closures.index_get(hir_i64(loc.closure_id)).invoke_mode == HIR_INVOKE_ONCE {
             return true
         }
     }
-    let tr = hir.pool.type_row(loc.type_id)
-    return hir.pool.is_callable(loc.type_id) && (tr.tag_bits & HIR_FN_KIND_ONCE_FN) != 0
+    return is_once_fn_type(hir, loc.type_id)
+}
+
+fn is_once_fn_expr(hir: TypedHir, expr_id: ExprId) -> bool {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind == HIR_EXPR_LOCAL {
+        return is_once_fn_local(hir, e.data0) || is_once_fn_type(hir, e.type_id)
+    }
+    if e.kind == HIR_EXPR_CLOSURE && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.closures.len() {
+        if hir.closures.index_get(hir_i64(e.data0)).invoke_mode == HIR_INVOKE_ONCE {
+            return true
+        }
+    }
+    return is_once_fn_type(hir, e.type_id)
+}
+
+fn call_arg_should_consume(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae_id: ExprId) -> bool {
+    if ae_id == HIR_NONE || hir_i64(ae_id) >= hir.exprs.len() { return false }
+    let ae = hir.exprs.index_get(hir_i64(ae_id))
+    let is_mut = (ae.flags & HIR_EFLAG_MUT_ARG) != 0
+    if is_mut { return false }
+    let is_explicit_move = (ae.flags & HIR_EFLAG_MOVE) != 0
+    let mut param_is_move = false
+    let mut param_ty: TypeId = HIR_NONE
+    if call_e.kind == HIR_EXPR_CALL || call_e.kind == HIR_EXPR_METHOD_CALL {
+        if (call_e.flags & HIR_EFLAG_BUILTIN) != 0 {
+            if call_e.data3 != HIR_NONE && arg_idx == 0 && str_eq(hir.pool.sym_text(call_e.data3), "drop") {
+                param_is_move = true
+            }
+        } else if (call_e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+            if call_e.data3 != HIR_NONE && hir_i64(call_e.data3) < hir.trait_methods.len() {
+                let tm = hir.trait_methods.index_get(hir_i64(call_e.data3))
+                if arg_idx < hir_i64(tm.param_len) && hir_i64(tm.param_start) + arg_idx < hir.params.len() {
+                    let pm = hir.params.index_get(hir_i64(tm.param_start) + arg_idx)
+                    param_is_move = pm.is_move
+                    param_ty = pm.type_id
+                }
+            }
+        } else if call_e.data0 != HIR_NONE && hir_i64(call_e.data0) < hir.funcs.len() {
+            let cfn = hir.funcs.index_get(hir_i64(call_e.data0))
+            if arg_idx < hir_i64(cfn.param_len) && hir_i64(cfn.param_start) + arg_idx < hir.params.len() {
+                let pm = hir.params.index_get(hir_i64(cfn.param_start) + arg_idx)
+                param_is_move = pm.is_move
+                param_ty = pm.type_id
+            }
+            let cname = hir.pool.sym_text(cfn.name_sym)
+            if arg_idx == 0 && (str_eq(cname, "drop") || starts_with(cname, "drop$m$") || contains(cname, ".drop$m$")) {
+                param_is_move = true
+            }
+        }
+    } else if call_e.kind == HIR_EXPR_INDIRECT_CALL {
+        if call_e.data0 != HIR_NONE && hir_i64(call_e.data0) < hir.exprs.len() {
+            let cty = hir.exprs.index_get(hir_i64(call_e.data0)).type_id
+            if hir.pool.is_callable(cty) {
+                let crow = hir.pool.type_row(cty)
+                if arg_idx < hir_i64(crow.extra_len) {
+                    param_ty = hir.pool.extra_at(crow.extra_start + hir_u32(arg_idx))
+                }
+            }
+        }
+    }
+    if is_explicit_move || param_is_move {
+        return true
+    }
+    if param_ty != HIR_NONE {
+        let pk = hir.pool.type_row(param_ty).kind
+        if pk == HIR_TY_REF || pk == HIR_TY_PTR || pk == HIR_TY_PTR_MUT {
+            return false
+        }
+    }
+    return is_once_fn_expr(hir, ae_id)
 }
 
 fn closure_captures_local(hir: TypedHir, closure_id: u32, target_lid: LocalId) -> (bool, bool, bool) {
@@ -742,28 +818,11 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
                 i += 1
             }
         }
-        let has_callee = e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len()
         i = 0
         while i < a_len {
             let ae_id = hir.extra_u32.index_get(a_start + i)
-            let ae = hir.exprs.index_get(hir_i64(ae_id))
-            let is_mut = (ae.flags & HIR_EFLAG_MUT_ARG) != 0
-            let is_explicit_move = (ae.flags & HIR_EFLAG_MOVE) != 0
-            let mut param_is_move = false
-            if (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE && i == 0 &&
-               str_eq(hir.pool.sym_text(e.data3), "drop") {
-                param_is_move = true
-            } else if has_callee {
-                let cfn = hir.funcs.index_get(hir_i64(e.data0))
-                if i < hir_i64(cfn.param_len) {
-                    param_is_move = hir.params.index_get(hir_i64(cfn.param_start) + i).is_move
-                }
-                let cname = hir.pool.sym_text(cfn.name_sym)
-                if i == 0 && (str_eq(cname, "drop") || starts_with(cname, "drop$m$") || contains(cname, ".drop$m$")) {
-                    param_is_move = true
-                }
-            }
-            bs = borrow_check_expr(hir, bs, ae_id, !is_mut && (is_explicit_move || param_is_move))
+            let consume = call_arg_should_consume(hir, e, i, ae_id)
+            bs = borrow_check_expr(hir, bs, ae_id, consume)
             i += 1
         }
         return bs
@@ -781,8 +840,8 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
         let mut i: i64 = 0
         while i < a_len {
             let ae_id = hir.extra_u32.index_get(a_start + i)
-            let ae = hir.exprs.index_get(hir_i64(ae_id))
-            bs = borrow_check_expr(hir, bs, ae_id, (ae.flags & HIR_EFLAG_MOVE) != 0)
+            let consume = call_arg_should_consume(hir, e, i, ae_id)
+            bs = borrow_check_expr(hir, bs, ae_id, consume)
             i += 1
         }
         return bs

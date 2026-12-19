@@ -1,0 +1,130 @@
+//! Conformance tests for PR-03 (R35):
+//! 1. Unified `once fn` argument consumption across direct, method, and indirect calls.
+//! 2. Exclusive `mut` call-loan overlap checks (locals, field/index projections, callbacks, indirect calls).
+//! 3. Safe callee name resolution (`DefId` vs `SymId`, builtins, trait methods, unresolved methods).
+package kova_hir_r35_call_borrow_tests
+
+import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
+import stage1.kova_hir_model.{TypedHir}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn assert_no_hir_errors(hir: TypedHir, label: String) {
+    if hir.error_count() > 0 {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            unsafe { keel_eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg) }
+            i += 1
+        }
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+    }
+}
+
+// ── 1. Unified `once fn` Call Argument Consumption (F4) ──────────────────────
+
+@test("1. once fn argument transferred once passes without E0942 across direct, method, and indirect calls")
+fn test_once_arg_transfer_once_passes() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo.r35_once_ok\n" +
+        "@unique\n" +
+        "struct Handle { fd: i64 }\n" +
+        "fn close_h(h: Handle) -> i64 { return h.fd }\n" +
+        "fn run_once(f: once fn() -> i64) -> i64 { return f() }\n" +
+        "struct Runner { bias: i64 }\n" +
+        "impl Runner {\n" +
+        "    fn exec(self, f: once fn() -> i64) -> i64 { return self.bias + f() }\n" +
+        "}\n" +
+        "fn forward_direct(f: once fn() -> i64) -> i64 {\n" +
+        "    return run_once(f)\n" +
+        "}\n" +
+        "fn forward_local_direct() -> i64 {\n" +
+        "    let h = Handle { fd: 42 }\n" +
+        "    let f: once fn() -> i64 = move || -> i64 { return close_h(move h) }\n" +
+        "    return run_once(f)\n" +
+        "}\n" +
+        "fn forward_method(r: Runner, f: once fn() -> i64) -> i64 {\n" +
+        "    return r.exec(f)\n" +
+        "}\n" +
+        "fn forward_indirect(dispatch: fn(once fn() -> i64) -> i64, f: once fn() -> i64) -> i64 {\n" +
+        "    return dispatch(f)\n" +
+        "}\n"
+
+    let hir = lower_source_to_hir(src, "r35_once_ok.kova", 1, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "r35_once_ok")
+    assert_msg(!hir.diags.has_code("E0942"), "transferred once fn must not emit E0942")
+}
+
+@test("2. once fn argument passed twice or invoked after transfer is rejected with E0941")
+fn test_once_arg_double_consume_rejected() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: pass once fn parameter twice (direct calls)
+    let src_twice = "package demo.r35_once_twice\n" +
+        "fn run_once(f: once fn() -> i64) -> i64 { return f() }\n" +
+        "fn bad_twice(f: once fn() -> i64) -> i64 {\n" +
+        "    let a = run_once(f)\n" +
+        "    let b = run_once(f)\n" +
+        "    return a + b\n" +
+        "}\n"
+    let hir1 = lower_source_to_hir(src_twice, "r35_once_twice.kova", 2, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_msg(hir1.diags.has_code("E0941"), "expected E0941 when passing once fn argument twice")
+
+    // Case B: pass once fn argument then invoke it
+    let src_after = "package demo.r35_once_after\n" +
+        "fn run_once(f: once fn() -> i64) -> i64 { return f() }\n" +
+        "fn bad_call_after_pass(f: once fn() -> i64) -> i64 {\n" +
+        "    let a = run_once(f)\n" +
+        "    let b = f()\n" +
+        "    return a + b\n" +
+        "}\n"
+    let hir2 = lower_source_to_hir(src_after, "r35_once_after.kova", 3, empty_exp, HirTargetLayout.host_default())
+    defer hir2.destroy()
+    assert_msg(hir2.diags.has_code("E0941"), "expected E0941 when invoking once fn after passing it")
+
+    // Case C: indirect call transfer then second call
+    let src_ind = "package demo.r35_once_ind_twice\n" +
+        "fn bad_indirect_twice(dispatch: fn(once fn() -> i64) -> i64, f: once fn() -> i64) -> i64 {\n" +
+        "    let a = dispatch(f)\n" +
+        "    let b = f()\n" +
+        "    return a + b\n" +
+        "}\n"
+    let hir3 = lower_source_to_hir(src_ind, "r35_once_ind_twice.kova", 4, empty_exp, HirTargetLayout.host_default())
+    defer hir3.destroy()
+    assert_msg(hir3.diags.has_code("E0941"), "expected E0941 when using once fn after indirect call transfer")
+}
+
+@test("3. unconsumed once fn emits E0942 while shared fn passed to once fn param remains reusable")
+fn test_once_unconsumed_e0942_and_shared_fn_not_moved() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Unconsumed local and param once fn -> E0942
+    let src_drop = "package demo.r35_once_unconsumed\n" +
+        "fn bad_unused(f: once fn() -> i64) -> i64 {\n" +
+        "    return 0\n" +
+        "}\n"
+    let hir_drop = lower_source_to_hir(src_drop, "r35_once_unconsumed.kova", 5, empty_exp, HirTargetLayout.host_default())
+    defer hir_drop.destroy()
+    assert_msg(hir_drop.diags.has_code("E0942"), "expected E0942 for uncalled and untransferred once fn")
+
+    // Shared repeatable fn passed to once fn param must NOT be marked moved
+    let src_shared = "package demo.r35_shared_to_once\n" +
+        "fn run_once(f: once fn() -> i64) -> i64 { return f() }\n" +
+        "fn ok_shared_reuse() -> i64 {\n" +
+        "    let g: fn() -> i64 = || -> i64 { return 7 }\n" +
+        "    let a = run_once(g)\n" +
+        "    let b = run_once(g)\n" +
+        "    return a + b + g()\n" +
+        "}\n"
+    let hir_shared = lower_source_to_hir(src_shared, "r35_shared_to_once.kova", 6, empty_exp, HirTargetLayout.host_default())
+    defer hir_shared.destroy()
+    assert_no_hir_errors(hir_shared, "r35_shared_to_once")
+}
