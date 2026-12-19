@@ -8,6 +8,7 @@ import host_uds
 import build_cas
 import build_dag
 import kova_obs_cards
+import kova_obs_core
 import driver_daemon
 import host_platform
 import host_frontend_cache
@@ -367,10 +368,6 @@ fn kova_obs_local(exe: String) -> Result[String, String] {
     return Ok(path)
 }
 
-struct KovaObsOptions {
-    command: String, format: String, tokens: i64, operation: String, arena: u64, capture: String,
-}
-
 fn kova_obs_output(out: String) -> Result[i64, String] {
     if out == "" { return Err("capture or --max-tokens cannot fit the mandatory card envelope") }
     println(out)
@@ -469,13 +466,7 @@ fn kova_obs_file(o: KovaObsOptions) -> Result[i64, String] {
 }
 
 fn kova_obs_print_slots(o: KovaObsOptions, e: KovaObsEnvelope, site: u32, slots: []KovaObsRawEvent) -> bool {
-    let out = if o.command == "incident" {
-        kova_obs_render_incident(kova_obs_aggregate_slots_incident(e, slots), o.format, o.tokens)
-    } else if o.command == "memory" {
-        kova_obs_render_memory(kova_obs_aggregate_slots_memory(e, o.arena, slots), o.format, o.tokens)
-    } else {
-        kova_obs_render_diff(kova_obs_aggregate_slots_diff(e, o.operation, site, slots), o.format, o.tokens)
-    }
+    let out = kova_obs_slots(o, e, site, slots)
     if out == "" { return false }
     println(out)
     return true
@@ -491,38 +482,7 @@ fn kova_obs_live(mut client: ObsClient, o: KovaObsOptions) -> Result[i64, String
     let mut reply = move frame
     defer reply.payload.drop()
     if reply.status != OBS_OK && reply.status != OBS_PARTIAL { return Err("runtime denied overview") }
-    let mut e = kova_obs_envelope("live", 0, 0)
-    let mut root = "unknown"
-    let mut site: u32 = 0
-    let mut workers: u32 = 0
-    if reply.payload.len() == 24 && reply.status == OBS_OK {
-        workers = builtin.lossy_to[u32](obs_read_le(reply.payload.as_slice(), 20, 4))
-    } else {
-        let Some(move evidence) = obs_decode_evidence(mut reply.payload, client.build_id) else { return Err("invalid runtime evidence") }
-        defer evidence.entities.drop()
-        defer evidence.events.drop()
-        defer evidence.shards.drop()
-        e = kova_obs_envelope(f"{evidence.end}", (evidence.end-evidence.start)/1000, evidence.dropped)
-        workers = builtin.lossy_to[u32](evidence.shards.len())
-        if evidence.entities.len() > 0 {
-            let entity = evidence.entities.index_get(0)
-            root = f"task:{entity.id}:{entity.generation}"
-            site = builtin.lossy_to[u32](entity.site)
-        }
-    }
-    if o.capture != "live" && o.capture != e.capture { return Err("capture unavailable in current overview") }
-    e.coverage = "partial"
-    e.confidence = "low"
-    e.evidence = "overview_only"
-    if o.command == "incident" {
-        let mut card = kova_obs_incident(e, "manual", root, site)
-        card.repro.workers = workers
-        card.repro.build = client.build_id
-        return kova_obs_output(kova_obs_render_incident(card, o.format, o.tokens))
-    }
-    if o.command == "memory" { return kova_obs_output(kova_obs_render_memory(kova_obs_memory(e, o.arena), o.format, o.tokens)) }
-    let empty = kova_obs_exemplar(0, 0, 0, 0)
-    return kova_obs_output(kova_obs_render_diff(kova_obs_diff(e, o.operation, 0, empty, empty), o.format, o.tokens))
+    return kova_obs_output(kova_obs_live_card(mut reply, client.build_id, o)?)
 }
 
 fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
