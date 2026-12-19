@@ -596,6 +596,7 @@ static void test_malformed_bounds_and_layout(const char *obj_path) {
     buf_free(&elf);
 }
 
+#if defined(__linux__) && defined(__x86_64__)
 static uint8_t *read_file_all(const char *path, size_t *out_len) {
     FILE *fp = fopen(path, "rb");
     assert(fp != NULL);
@@ -622,6 +623,7 @@ static uint64_t read_u64_le(const uint8_t *p) {
     memcpy(&v, p, sizeof(v));
     return v;
 }
+#endif
 
 static void test_relocation_helper_semantics(void) {
     const uint64_t sym = 0x300020000ULL;
@@ -662,7 +664,7 @@ static void test_relocation_helper_semantics(void) {
     }
 }
 
-#if defined(__x86_64__)
+#if defined(__linux__) && defined(__x86_64__)
 static int find_elf_section(
     const uint8_t *elf,
     size_t elf_len,
@@ -869,7 +871,7 @@ int main(void) {
     test_relocation_helper_semantics();
     test_valid_elf_and_zero_length_sections(obj_path);
     test_malformed_bounds_and_layout(obj_path);
-#if defined(__x86_64__)
+#if defined(__linux__) && defined(__x86_64__)
     test_toolchain_elf_branch_relocations();
 #endif
 
