@@ -208,6 +208,7 @@ typedef struct {
     const char* default_ca_dirs;
     int32_t minimum_version;
     bool server;
+    bool explicit_default_trust;
 } tls_settings_t;
 
 typedef struct {
@@ -548,6 +549,9 @@ static bool tls_load_ca_dir(X509_STORE* store, const char* dir, size_t length) {
 }
 
 static void tls_default_trust_paths(tls_settings_t* settings) {
+    settings->default_ca_file = NULL;
+    settings->default_ca_dirs = NULL;
+    settings->explicit_default_trust = false;
     if (settings->server || settings->ca_file) return;
 #if defined(KEEL_TLS_STATIC_AWS_LC) && defined(__linux__)
     const bool privileged = getauxval(AT_SECURE) != 0;
@@ -558,29 +562,51 @@ static void tls_default_trust_paths(tls_settings_t* settings) {
 #else
     const bool privileged = TLS_CALL(OPENSSL_issetugid)() != 0;
 #endif
-    const char* file = privileged ? NULL : getenv(TLS_CALL(X509_get_default_cert_file_env)());
-    const char* dirs = privileged ? NULL : getenv(TLS_CALL(X509_get_default_cert_dir_env)());
-    settings->default_ca_file = file ? file : TLS_CALL(X509_get_default_cert_file)();
-    settings->default_ca_dirs = dirs ? dirs : TLS_CALL(X509_get_default_cert_dir)();
+    const char* file_env = privileged ? NULL : TLS_CALL(X509_get_default_cert_file_env)();
+    const char* dirs_env = privileged ? NULL : TLS_CALL(X509_get_default_cert_dir_env)();
+    const char* file = file_env ? getenv(file_env) : NULL;
+    const char* dirs = dirs_env ? getenv(dirs_env) : NULL;
+    /* An explicit trust boundary must not be broadened by default or platform roots. */
+    if (file || dirs) {
+        settings->explicit_default_trust = true;
+        settings->default_ca_file = (file && file[0]) ? file : NULL;
+        settings->default_ca_dirs = (dirs && dirs[0]) ? dirs : NULL;
+        return;
+    }
+    const char* default_file = TLS_CALL(X509_get_default_cert_file)();
+    const char* default_dirs = TLS_CALL(X509_get_default_cert_dir)();
+    settings->default_ca_file = (default_file && default_file[0]) ? default_file : NULL;
+    settings->default_ca_dirs = (default_dirs && default_dirs[0]) ? default_dirs : NULL;
 }
 
 static bool tls_trust(SSL_CTX* ctx, const tls_settings_t* settings) {
     if (settings->ca_file) {
-        return TLS_CALL(SSL_CTX_load_verify_locations)(ctx, settings->ca_file, NULL) == 1;
+        return settings->ca_file[0] &&
+               TLS_CALL(SSL_CTX_load_verify_locations)(ctx, settings->ca_file, NULL) == 1;
     }
-    bool loaded = TLS_CALL(SSL_CTX_load_verify_locations)(ctx, settings->default_ca_file, NULL) == 1;
+    bool loaded = false;
+    if (settings->default_ca_file && settings->default_ca_file[0]) {
+        loaded = TLS_CALL(SSL_CTX_load_verify_locations)(ctx, settings->default_ca_file, NULL) == 1;
+    }
     const char* dirs = settings->default_ca_dirs;
-    X509_STORE* store = TLS_CALL(SSL_CTX_get_cert_store)(ctx);
-    for (const char* end; *dirs; dirs = end + 1) {
-        end = strchr(dirs, TLS_CA_DIR_SEPARATOR);
-        if (tls_load_ca_dir(store, dirs, end ? (size_t)(end - dirs) : strlen(dirs))) loaded = true;
-        if (!end) break;
+    if (dirs && dirs[0]) {
+        X509_STORE* store = TLS_CALL(SSL_CTX_get_cert_store)(ctx);
+        if (store) {
+            for (const char* end; *dirs; dirs = end + 1) {
+                end = strchr(dirs, TLS_CA_DIR_SEPARATOR);
+                size_t length = end ? (size_t)(end - dirs) : strlen(dirs);
+                if (length && tls_load_ca_dir(store, dirs, length)) loaded = true;
+                if (!end) break;
+            }
+        }
     }
+    if (!settings->explicit_default_trust) {
 #if defined(__APPLE__)
-    if (TLS_CALL(SSL_CTX_load_verify_locations)(ctx, "/etc/ssl/cert.pem", NULL) == 1) loaded = true;
+        if (TLS_CALL(SSL_CTX_load_verify_locations)(ctx, "/etc/ssl/cert.pem", NULL) == 1) loaded = true;
 #elif defined(_WIN32)
-    if (tls_windows_roots(ctx)) loaded = true;
+        if (tls_windows_roots(ctx)) loaded = true;
 #endif
+    }
     return loaded;
 }
 
@@ -990,6 +1016,7 @@ static bool tls_same_text(const char* left, const char* right) {
 
 static bool tls_same_settings(const tls_settings_t* left, const tls_settings_t* right) {
     return left->server == right->server && left->minimum_version == right->minimum_version &&
+        left->explicit_default_trust == right->explicit_default_trust &&
         tls_same_text(left->hostname, right->hostname) && tls_same_text(left->ca_file, right->ca_file) &&
         tls_same_text(left->cert_file, right->cert_file) && tls_same_text(left->key_file, right->key_file) &&
         tls_same_text(left->default_ca_file, right->default_ca_file) &&
