@@ -33,9 +33,22 @@ pub const KOVA_OBS_SITE_ARENA_RELEASE_OS: u16 = 34
 pub const KOVA_OBS_SITE_LEDGER_QUOTA_CROSS: u16 = 35
 pub const KOVA_OBS_SITE_ARENA_BLOAT_RETIRE: u16 = 36
 
-pub const KOVA_OBS_KIND_EVENT: u8 = 0
-pub const KOVA_OBS_KIND_BEGIN: u8 = 1
-pub const KOVA_OBS_KIND_END: u8 = 2
+pub const KOVA_OBS_KIND_POLL_BEGIN: u8 = 1
+pub const KOVA_OBS_KIND_POLL_END: u8 = 2
+pub const KOVA_OBS_KIND_PARK: u8 = 3
+pub const KOVA_OBS_KIND_UNPARK: u8 = 4
+pub const KOVA_OBS_KIND_CANCEL_ROOT: u8 = 5
+pub const KOVA_OBS_KIND_CANCEL_CASCADE: u8 = 6
+pub const KOVA_OBS_KIND_DRAIN_WAIT_BEGIN: u8 = 7
+pub const KOVA_OBS_KIND_DRAIN_WAIT_END: u8 = 8
+pub const KOVA_OBS_KIND_ARENA_CHUNK_BORROW: u8 = 31
+pub const KOVA_OBS_KIND_CHUNK_POOL_MISS: u8 = 32
+pub const KOVA_OBS_KIND_ARENA_ADAPTIVE_SHRINK: u8 = 33
+pub const KOVA_OBS_KIND_ARENA_RELEASE_OS: u8 = 34
+pub const KOVA_OBS_KIND_LEDGER_QUOTA_CROSS: u8 = 35
+pub const KOVA_OBS_KIND_ARENA_BLOAT_RETIRE: u8 = 36
+
+pub const KOVA_OBS_AUX_NONE: u8 = 0
 pub const KOVA_OBS_AUX_OVERFLOW: u8 = 128
 pub const KOVA_OBS_AUX_SOFT: u8 = 1
 pub const KOVA_OBS_AUX_HARD: u8 = 2
@@ -47,6 +60,8 @@ extern "C" fn keel_carrier_current_owner_id() -> u64
 
 @thread_local
 let mut kova_obs_sink: usize = 0
+@thread_local
+let mut kova_obs_poll_seq: u32 = 0
 @thread_local
 let mut kova_obs_elevated: u32 = 0
 
@@ -69,18 +84,39 @@ fn kova_obs_write(ns: u64, task: u64, arg: u64, value: u32, site: u16, kind: u8,
     }
 }
 
-@export("kova_obs_transition")
-pub fn kova_obs_transition(task: u64, arg: u64, gen: u32, site: u16, kind: u8, aux: u8) {
+fn kova_obs_transition(task: u64, arg: u64, gen: u32, site: u16, kind: u8, aux: u8) {
     if !kova_obs_active() { return }
     kova_obs_write(unsafe { keel_monotonic_now_ns() }, task, arg, gen, site, kind, aux)
+}
+
+@export("kova_obs_wait_edge")
+pub fn kova_obs_wait_edge(task: u64, arg: u64, gen: u32, waking: bool, reason: u8) {
+    let site = if waking { KOVA_OBS_SITE_TASK_UNPARK } else { KOVA_OBS_SITE_TASK_PARK }
+    let kind = if waking { KOVA_OBS_KIND_UNPARK } else { KOVA_OBS_KIND_PARK }
+    kova_obs_transition(task, arg, gen, site, kind, reason)
+}
+
+@export("kova_obs_cancel_edge")
+pub fn kova_obs_cancel_edge(task: u64, parent: u64, gen: u32, cascade: bool, cause: u8) {
+    let site = if cascade { KOVA_OBS_SITE_SCOPE_CANCEL_DELIVER } else { KOVA_OBS_SITE_SCOPE_CANCEL }
+    let kind = if cascade { KOVA_OBS_KIND_CANCEL_CASCADE } else { KOVA_OBS_KIND_CANCEL_ROOT }
+    kova_obs_transition(task, parent, gen, site, kind, cause)
+}
+
+@export("kova_obs_drain_edge")
+pub fn kova_obs_drain_edge(task: u64, group: u64, gen: u32, begin: bool, reason: u8) {
+    let kind = if begin { KOVA_OBS_KIND_DRAIN_WAIT_BEGIN } else { KOVA_OBS_KIND_DRAIN_WAIT_END }
+    kova_obs_transition(task, group, gen, KOVA_OBS_SITE_TASK_DRAIN_WAIT, kind, reason)
 }
 
 @export("kova_obs_poll")
 pub fn kova_obs_poll(task: u64, start: u64, end: u64) {
     if !kova_obs_active() || end < start { return }
     if end - start <= KOVA_OBS_SLOW_POLL_NS && kova_obs_elevated == 0 { return }
-    kova_obs_write(start, task, 0, 0, KOVA_OBS_SITE_TASK_RESUME, KOVA_OBS_KIND_BEGIN, 0)
-    kova_obs_write(end, task, 0, 0, KOVA_OBS_SITE_TASK_SUSPEND, KOVA_OBS_KIND_END, 0)
+    kova_obs_poll_seq = kova_obs_poll_seq.wrapping_add(1)
+    let seq = kova_obs_poll_seq
+    kova_obs_write(start, task, 0, seq, KOVA_OBS_SITE_TASK_RESUME, KOVA_OBS_KIND_POLL_BEGIN, KOVA_OBS_AUX_NONE)
+    kova_obs_write(end, task, end - start, seq, KOVA_OBS_SITE_TASK_SUSPEND, KOVA_OBS_KIND_POLL_END, KOVA_OBS_AUX_NONE)
 }
 
 // Both identities come from process-wide non-recycling incarnations.
@@ -91,9 +127,11 @@ fn kova_obs_handle(id: u64) -> u32 { return builtin.lossy_to[u32](id) }
 @export("kova_obs_manager")
 pub fn kova_obs_manager(site: u16, arena: u64, ledger: u64, bytes: u64, reason: u8) {
     if !kova_obs_active() || arena > 4294967295 || ledger > 4294967295 { return }
+    // Manager kinds 31..36 share their site numbers in the ring ABI.
+    if site < KOVA_OBS_SITE_ARENA_CHUNK_BORROW || site > KOVA_OBS_SITE_ARENA_BLOAT_RETIRE { return }
     let pair = (kova_obs_handle(arena) as u64 << 32) | (kova_obs_handle(ledger) as u64)
     let overflow = bytes > 4294967295
     let count: u32 = if overflow { 4294967295 } else { builtin.lossy_to[u32](bytes) }
     let aux = if overflow { reason | KOVA_OBS_AUX_OVERFLOW } else { reason }
-    kova_obs_transition(unsafe { keel_carrier_current_owner_id() }, pair, count, site, KOVA_OBS_KIND_EVENT, aux)
+    kova_obs_transition(unsafe { keel_carrier_current_owner_id() }, pair, count, site, builtin.lossy_to[u8](site), aux)
 }
