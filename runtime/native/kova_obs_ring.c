@@ -1,9 +1,14 @@
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
+#elif defined(__linux__)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #elif !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
 #endif
-#include <kova/runtime/kova_obs_ring.h>
+#include <kova/runtime/kova_obs.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,13 +23,17 @@
 #endif
 
 _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2, "lock-free ring counters required");
-_Static_assert(sizeof(keel_obs_event_rec_t) == 64, "expanded event ABI");
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "KOBS requires little-endian stores"
+#endif
 
 #define KOVA_OBS_FROZEN (1u << 31)
-#define KOVA_OBS_MAX_WORKERS (KOVA_OBS_RING_MAX_TOTAL_BYTES / (KOVA_OBS_RING_DEFAULT_SLOTS * 32u))
+#define KOVA_OBS_MAX_WORKERS (KOVA_OBS_RING_MAX_TOTAL_BYTES / (128u * 1024u))
 typedef struct {
+    atomic_bool writing;
+    uint64_t epoch_ticks;
     char path[4096];
-    kova_obs_worker_ring_hdr_t *hdr;
+    kova_obs_ring_header_t *hdr;
 } kova_obs_mapping_t;
 
 static kova_obs_mapping_t kova_obs_workers[KOVA_OBS_MAX_WORKERS];
@@ -33,9 +42,162 @@ static _Atomic(uint32_t) kova_obs_state;
 static atomic_flag kova_obs_registering = ATOMIC_FLAG_INIT;
 static uint32_t kova_obs_capacity, kova_obs_epoch = 1;
 static uint64_t kova_obs_incarnation;
-static uint8_t kova_obs_build[32];
-static _Thread_local kova_obs_worker_ring_hdr_t *kova_obs_local;
+static kova_obs_ring_header_t kova_obs_template;
+static _Thread_local kova_obs_mapping_t *kova_obs_local;
 static _Thread_local uint32_t kova_obs_local_epoch;
+
+extern _Atomic(uint32_t (*)(uintptr_t)) kova_obs_resolve_pc;
+static uintptr_t kova_obs_image_base, kova_obs_exec_start, kova_obs_exec_end;
+
+static void kova_obs_text(uintptr_t base, uintptr_t start, uintptr_t size) {
+    if (start < base || !size || size > UINTPTR_MAX - start)
+        return;
+    kova_obs_image_base = base;
+    kova_obs_exec_start = start;
+    kova_obs_exec_end = start + size;
+    kova_obs_template.text_rva = start - base;
+}
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#if defined(__arm64e__)
+#include <ptrauth.h>
+#endif
+
+static void kova_obs_image(void) {
+    const struct mach_header_64 *mh = (const void *)_dyld_get_image_header(0);
+    if (!mh || mh->magic != MH_MAGIC_64)
+        return;
+    const uint8_t *p = (const void *)(mh + 1);
+    size_t left = mh->sizeofcmds;
+    for (uint32_t i = 0; i < mh->ncmds && left >= sizeof(struct load_command); ++i) {
+        const struct load_command *cmd = (const void *)p;
+        if (cmd->cmdsize < sizeof(*cmd) || cmd->cmdsize > left)
+            return;
+        if (cmd->cmd == LC_UUID && cmd->cmdsize >= sizeof(struct uuid_command)) {
+            const struct uuid_command *u = (const void *)p;
+            memcpy(kova_obs_template.build_id, u->uuid, sizeof(u->uuid));
+            kova_obs_template.build_id_len = sizeof(u->uuid);
+            kova_obs_template.build_id_kind = KOVA_OBS_BUILD_ID_MACHO;
+        } else if (cmd->cmd == LC_SEGMENT_64 && cmd->cmdsize >= sizeof(struct segment_command_64)) {
+            const struct segment_command_64 *seg = (const void *)p;
+            if (!strncmp(seg->segname, SEG_TEXT, sizeof(seg->segname)) && (seg->initprot & VM_PROT_EXECUTE)) {
+                uintptr_t base = seg->vmaddr + _dyld_get_image_vmaddr_slide(0);
+                kova_obs_text(base, base, seg->vmsize);
+            }
+        }
+        left -= cmd->cmdsize;
+        p += cmd->cmdsize;
+    }
+}
+#elif defined(__linux__)
+#include <link.h>
+
+static void kova_obs_notes(const uint8_t *p, size_t left) {
+    while (left >= sizeof(ElfW(Nhdr))) {
+        ElfW(Nhdr) note;
+        memcpy(&note, p, sizeof(note));
+        left -= sizeof(note);
+        p += sizeof(note);
+        uint64_t names = ((uint64_t)note.n_namesz + 3) & ~UINT64_C(3);
+        uint64_t desc = ((uint64_t)note.n_descsz + 3) & ~UINT64_C(3);
+        if (names + desc > left)
+            return;
+        if (note.n_type == NT_GNU_BUILD_ID && note.n_namesz == 4 && !memcmp(p, "GNU", 4) && note.n_descsz) {
+            size_t n = note.n_descsz > 32 ? 32 : note.n_descsz;
+            memcpy(kova_obs_template.build_id, p + names, n);
+            kova_obs_template.build_id_len = (uint8_t)n;
+            kova_obs_template.build_id_kind = KOVA_OBS_BUILD_ID_ELF;
+            return;
+        }
+        p += names + desc;
+        left -= names + desc;
+    }
+}
+
+static int kova_obs_main_phdr(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    (void)data;
+    if (info->dlpi_name && *info->dlpi_name)
+        return 0;
+    uintptr_t base = UINTPTR_MAX;
+    const ElfW(Phdr) *text = NULL;
+    for (unsigned i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr) *load = &info->dlpi_phdr[i];
+        if (load->p_type != PT_LOAD)
+            continue;
+        if (load->p_vaddr < base)
+            base = load->p_vaddr;
+        if ((load->p_flags & PF_X) && !text)
+            text = load;
+        // Only read notes backed by a readable mapping in the main image.
+        if (!(load->p_flags & PF_R) || kova_obs_template.build_id_len)
+            continue;
+        for (unsigned j = 0; j < info->dlpi_phnum; ++j) {
+            const ElfW(Phdr) *note = &info->dlpi_phdr[j];
+            if (note->p_type == PT_NOTE && note->p_vaddr >= load->p_vaddr &&
+                note->p_filesz <= load->p_memsz &&
+                note->p_vaddr - load->p_vaddr <= load->p_memsz - note->p_filesz)
+                kova_obs_notes((const void *)(info->dlpi_addr + note->p_vaddr), note->p_filesz);
+        }
+    }
+    if (text)
+        kova_obs_text(info->dlpi_addr + base, info->dlpi_addr + text->p_vaddr, text->p_memsz);
+    return 1;
+}
+
+static void kova_obs_image(void) {
+    dl_iterate_phdr(kova_obs_main_phdr, NULL);
+}
+#elif defined(_WIN32)
+static void kova_obs_image(void) {
+    const uint8_t *base = (const void *)GetModuleHandleA(NULL);
+    const IMAGE_DOS_HEADER *dos = (const void *)base;
+    if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0)
+        return;
+    const IMAGE_NT_HEADERS *nt = (const void *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR_MAGIC)
+        return;
+    DWORD size = nt->OptionalHeader.SizeOfImage;
+    const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+        if (!memcmp(sec->Name, ".text", 6) && (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) &&
+            sec->VirtualAddress < size && sec->Misc.VirtualSize <= size - sec->VirtualAddress)
+            kova_obs_text((uintptr_t)base, (uintptr_t)base + sec->VirtualAddress, sec->Misc.VirtualSize);
+    }
+    if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_DEBUG)
+        return;
+    IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+    if (!dir.VirtualAddress || dir.VirtualAddress >= size || dir.Size > size - dir.VirtualAddress)
+        return;
+    const IMAGE_DEBUG_DIRECTORY *debug = (const void *)(base + dir.VirtualAddress);
+    for (size_t i = 0; i < dir.Size / sizeof(*debug); ++i) {
+        DWORD rva = debug[i].AddressOfRawData;
+        if (debug[i].Type != IMAGE_DEBUG_TYPE_CODEVIEW || !rva || rva >= size ||
+            debug[i].SizeOfData < 24 || debug[i].SizeOfData > size - rva || memcmp(base + rva, "RSDS", 4))
+            continue;
+        // Canonical GUID field order followed by the original little-endian Age.
+        static const uint8_t order[] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
+        for (unsigned j = 0; j < 16; ++j)
+            kova_obs_template.build_id[j] = base[rva + 4 + order[j]];
+        memcpy(kova_obs_template.build_id + 16, base + rva + 20, 4);
+        kova_obs_template.build_id_len = 20;
+        kova_obs_template.build_id_kind = KOVA_OBS_BUILD_ID_PE_RSDS;
+        return;
+    }
+}
+#else
+static void kova_obs_image(void) {}
+#endif
+
+uint32_t kova_obs_pc_to_loc_rva(uintptr_t pc) {
+#if defined(__arm64e__)
+    pc = (uintptr_t)ptrauth_strip((void *)pc, ptrauth_key_function_pointer);
+#endif
+    if (pc < kova_obs_exec_start || pc >= kova_obs_exec_end || pc - kova_obs_image_base >= KOVA_OBS_LOC_RVA_TAG)
+        return 0;
+    return KOVA_OBS_LOC_RVA_TAG | (uint32_t)(pc - kova_obs_image_base);
+}
 
 static uint64_t kova_obs_now(void) {
 #ifdef _WIN32
@@ -53,7 +215,7 @@ static uint64_t kova_obs_now(void) {
 }
 
 static size_t kova_obs_bytes(uint32_t capacity) {
-    return sizeof(kova_obs_worker_ring_hdr_t) + capacity * sizeof(kova_obs_slot_v1_t);
+    return sizeof(kova_obs_ring_header_t) + capacity * sizeof(kova_obs_record_t);
 }
 
 static bool kova_obs_map(kova_obs_mapping_t *m, uint32_t id, size_t bytes) {
@@ -77,7 +239,7 @@ static bool kova_obs_map(kova_obs_mapping_t *m, uint32_t id, size_t bytes) {
 #endif
     unsigned long pid = (unsigned long)getpid();
 #endif
-    int n = snprintf(m->path, sizeof(m->path), "%s/kova_obs_%lu_%llu_%u_%u.ring", dir, pid,
+    int n = snprintf(m->path, sizeof(m->path), "%s/kova_obs_%lu_%llu_%u_%u.kobs", dir, pid,
                      (unsigned long long)kova_obs_incarnation, kova_obs_epoch, id);
     if (n < 0 || (size_t)n >= sizeof(m->path))
         return false;
@@ -121,14 +283,14 @@ static void kova_obs_unmap(kova_obs_mapping_t *m, bool discard) {
     if (discard)
         DeleteFileA(m->path);
 #else
-    munmap(m->hdr, kova_obs_bytes(m->hdr->slot_capacity));
+    munmap(m->hdr, kova_obs_bytes(m->hdr->slot_count));
     if (discard)
         unlink(m->path);
 #endif
     m->hdr = NULL;
 }
 
-bool kova_obs_ring_init(uint64_t incarnation, const uint8_t build[32]) {
+bool kova_obs_ring_init(uint64_t incarnation, const uint8_t run_id[16]) {
     if (atomic_load(&kova_obs_state) || kova_obs_capacity)
         return false;
     const char *s = getenv("KOVA_OBS_RING_SLOTS");
@@ -140,10 +302,36 @@ bool kova_obs_ring_init(uint64_t incarnation, const uint8_t build[32]) {
             return false;
     }
     kova_obs_incarnation = incarnation;
-    if (build)
-        memcpy(kova_obs_build, build, 32);
-    else
-        memset(kova_obs_build, 0, 32);
+    kova_obs_ring_header_t *h = &kova_obs_template;
+    *h = (kova_obs_ring_header_t){
+        .magic = KOVA_OBS_RING_MAGIC, .abi_major = KOVA_OBS_ABI_MAJOR, .abi_minor = KOVA_OBS_ABI_MINOR,
+        .header_bytes = sizeof(*h), .registry_version = KOVA_OBS_REGISTRY_VERSION,
+        .ticks_per_second = 1000000000, .origin_ticks = kova_obs_now(),
+        .slot_count = (uint32_t)count, .slot_bytes = sizeof(kova_obs_record_t),
+        .clock_kind = KOVA_OBS_CLOCK_MONOTONIC_NS,
+    };
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    h->origin_unix_ns = ((((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull) * 100;
+#else
+    struct timespec ts;
+    if (!clock_gettime(CLOCK_REALTIME, &ts))
+        h->origin_unix_ns = (uint64_t)ts.tv_sec * 1000000000u + ts.tv_nsec;
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    h->machine = KOVA_OBS_MACHINE_AARCH64;
+#elif defined(__x86_64__) || defined(_M_X64)
+    h->machine = KOVA_OBS_MACHINE_X86_64;
+#endif
+    kova_obs_image();
+    atomic_store(&kova_obs_resolve_pc, kova_obs_pc_to_loc_rva);
+    if (run_id)
+        memcpy(h->run_id, run_id, sizeof(h->run_id));
+    else {
+        memcpy(h->run_id, &incarnation, 8);
+        memcpy(h->run_id + 8, &h->origin_unix_ns, 8);
+    }
     kova_obs_capacity = (uint32_t)count;
     return true;
 }
@@ -165,7 +353,7 @@ const char *kova_obs_ring_worker_path(uint32_t id) {
     return m ? m->path : NULL;
 }
 
-static kova_obs_worker_ring_hdr_t *kova_obs_register(uint32_t id) {
+static kova_obs_mapping_t *kova_obs_register(uint32_t id) {
     uint32_t count = atomic_load(&kova_obs_state);
     if (count & KOVA_OBS_FROZEN)
         return NULL;
@@ -173,28 +361,23 @@ static kova_obs_worker_ring_hdr_t *kova_obs_register(uint32_t id) {
         return NULL;
     kova_obs_mapping_t *m = kova_obs_find(id);
     if (m)
-        return m->hdr;
+        return m;
     size_t bytes = kova_obs_bytes(kova_obs_capacity);
     if (count >= KOVA_OBS_RING_MAX_TOTAL_BYTES / bytes)
         return NULL;
     m = &kova_obs_workers[count];
     if (!kova_obs_map(m, id, bytes))
         return NULL;
-    kova_obs_worker_ring_hdr_t *h = m->hdr;
-    memcpy(h->magic, KOVA_OBS_RING_MAGIC, 8);
-    h->version = KOVA_OBS_RING_VERSION;
+    kova_obs_ring_header_t *h = m->hdr;
+    *h = kova_obs_template;
     h->worker_id = id;
-    h->process_incarnation = kova_obs_incarnation;
-    memcpy(h->build_id, kova_obs_build, 32);
-    h->slot_capacity = kova_obs_capacity;
-    atomic_init(&h->publish_seq, 0);
-    atomic_init(&h->dropped, 0);
-    atomic_init(&h->frozen_epoch, 0);
+    m->epoch_ticks = h->origin_ticks;
+    atomic_init(&m->writing, false);
     if (!atomic_compare_exchange_strong(&kova_obs_state, &count, count + 1)) {
         kova_obs_unmap(m, true);
         return NULL;
     }
-    return h;
+    return m;
 }
 
 // Keep the producer dependency in this optional archive member. The
@@ -202,35 +385,71 @@ static kova_obs_worker_ring_hdr_t *kova_obs_register(uint32_t id) {
 extern void kova_obs_install(uintptr_t, uint32_t);
 
 static void kova_obs_forward(uintptr_t address) {
-    kova_obs_slot_v1_t slot;
+    kova_obs_record_t slot;
     memcpy(&slot, (const void *)address, sizeof(slot));
     // The C writer stamps publication time. Poll end carries elapsed ns.
-    kova_obs_emit_slot(slot.site_id, slot.kind, slot.aux, slot.task_id, slot.arg0, slot.arg1);
+    kova_obs_emit(slot.event_kind, slot.flags, slot.task_id, slot.loc_id, slot.arg0, slot.arg1);
 }
 
 static void (*const kova_obs_sink)(uintptr_t) = kova_obs_forward;
 
-const kova_obs_worker_ring_hdr_t *kova_obs_ring_acquire_worker(uint32_t id) {
+const kova_obs_ring_header_t *kova_obs_ring_acquire_worker(uint32_t id) {
     while (atomic_flag_test_and_set(&kova_obs_registering)) {
     }
     kova_obs_local = kova_obs_register(id);
     kova_obs_local_epoch = kova_obs_epoch;
     atomic_flag_clear(&kova_obs_registering);
     kova_obs_install(kova_obs_local ? (uintptr_t)&kova_obs_sink : 0, 0);
-    return kova_obs_local;
+    return kova_obs_local ? kova_obs_local->hdr : NULL;
 }
 
-void kova_obs_emit_slot(uint16_t site, uint8_t kind, uint8_t aux, uint64_t task, uint64_t arg0,
-                        uint32_t arg1) {
-    kova_obs_worker_ring_hdr_t *h = kova_obs_local;
-    if (kova_obs_local_epoch != kova_obs_epoch || !h || atomic_load(&kova_obs_state) & KOVA_OBS_FROZEN)
+bool kova_obs_ring_is_frozen(void) {
+    return (atomic_load(&kova_obs_state) & KOVA_OBS_FROZEN) != 0;
+}
+
+// Use native atomic accesses without placing atomic types in the file ABI.
+static uint64_t kova_obs_published(const kova_obs_ring_header_t *h) {
+#ifdef _MSC_VER
+    return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&h->next_seq, 0, 0);
+#else
+    return __atomic_load_n(&h->next_seq, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static void kova_obs_append(kova_obs_ring_header_t *h, kova_obs_record_t record) {
+    uint64_t seq = kova_obs_published(h);
+    kova_obs_record_t *slots = (void *)(h + 1);
+    slots[seq % h->slot_count] = record;
+    if (seq >= h->slot_count - 1)
+        h->dropped_events = seq - h->slot_count + 2;
+#ifdef _MSC_VER
+    InterlockedExchange64((volatile LONG64 *)&h->next_seq, (LONG64)(seq + 1));
+#else
+    __atomic_store_n(&h->next_seq, seq + 1, __ATOMIC_RELEASE);
+#endif
+}
+
+static void kova_obs_write(kova_obs_mapping_t *m, kova_obs_record_t record) {
+    uint64_t now = kova_obs_now();
+    if (now - m->epoch_ticks >= 0xf0000000u) {
+        kova_obs_append(m->hdr, (kova_obs_record_t){.event_kind = KOVA_OBS_EV_TIME_EPOCH, .arg0 = now});
+        m->epoch_ticks = now;
+        // Never write a second slot across a concurrent freeze.
+        if (record.event_kind != KOVA_OBS_EV_RING_FREEZE && kova_obs_ring_is_frozen())
+            return;
+    }
+    record.delta_ticks = (uint32_t)(now - m->epoch_ticks);
+    kova_obs_append(m->hdr, record);
+}
+
+void kova_obs_emit(uint16_t kind, uint16_t flags, uint32_t task, uint32_t loc, uint64_t arg0, uint64_t arg1) {
+    kova_obs_mapping_t *m = kova_obs_local;
+    if (!m || kova_obs_local_epoch != kova_obs_epoch || kova_obs_ring_is_frozen())
         return;
-    uint64_t seq = atomic_load_explicit(&h->publish_seq, memory_order_relaxed);
-    kova_obs_slot_v1_t *slots = (void *)(h + 1);
-    slots[seq % h->slot_capacity] = (kova_obs_slot_v1_t){kova_obs_now(), task, arg0, arg1, site, kind, aux};
-    if (seq >= h->slot_capacity - 1)
-        atomic_store_explicit(&h->dropped, seq - h->slot_capacity + 2, memory_order_relaxed);
-    atomic_store_explicit(&h->publish_seq, seq + 1, memory_order_release);
+    atomic_store(&m->writing, true);
+    if (!kova_obs_ring_is_frozen())
+        kova_obs_write(m, (kova_obs_record_t){0, kind, flags, task, loc, arg0, arg1});
+    atomic_store(&m->writing, false);
 }
 
 static uint64_t kova_obs_retained(uint64_t seq, uint32_t capacity) {
@@ -243,25 +462,26 @@ bool kova_obs_ring_freeze(uint32_t kind, uint64_t task, kova_obs_freeze_summary_
         return false;
     kova_obs_freeze_summary_t summary = {.epoch = kova_obs_epoch, .workers = count};
     for (uint32_t i = 0; i < count; ++i) {
-        kova_obs_worker_ring_hdr_t *h = kova_obs_workers[i].hdr;
-        // An interrupted writer can finish at most one more slot. It lies
-        // outside this capacity-1 window. Never wait for that writer.
-        uint64_t seq = atomic_load_explicit(&h->publish_seq, memory_order_acquire);
-        uint64_t kept = kova_obs_retained(seq, h->slot_capacity);
-        h->frozen_seq = seq;
-        h->trigger_kind = kind;
-        h->trigger_task_id = task;
+        kova_obs_ring_header_t *h = kova_obs_workers[i].hdr;
+        // Never wait for an interrupted worker or overwrite its spare slot.
+        // Idle rings can include the trigger as a final lifecycle record.
+        kova_obs_mapping_t *m = &kova_obs_workers[i];
+        if (!atomic_load(&m->writing))
+            kova_obs_write(m, (kova_obs_record_t){.event_kind = KOVA_OBS_EV_RING_FREEZE,
+                                                 .task_id = (uint32_t)task, .arg0 = kind, .arg1 = task});
+        uint64_t seq = kova_obs_published(h);
+        uint64_t kept = kova_obs_retained(seq, h->slot_count);
         summary.retained += kept;
         summary.dropped += seq - kept;
-        atomic_store_explicit(&h->frozen_epoch, kova_obs_epoch, memory_order_release);
+        h->flags = KOVA_OBS_FLAG_FROZEN;
     }
     for (uint32_t i = 0; i < count; ++i) {
-        kova_obs_worker_ring_hdr_t *h = kova_obs_workers[i].hdr;
+        kova_obs_ring_header_t *h = kova_obs_workers[i].hdr;
 #ifdef _WIN32
         if (!FlushViewOfFile(h, 0))
             ++summary.flush_errors;
 #else
-        if (msync(h, kova_obs_bytes(h->slot_capacity), MS_SYNC))
+        if (msync(h, kova_obs_bytes(h->slot_count), MS_SYNC))
             ++summary.flush_errors;
 #endif
     }
@@ -274,10 +494,12 @@ static void kova_obs_close(bool reset) {
     uint32_t count = atomic_load(&kova_obs_state) & ~KOVA_OBS_FROZEN;
     for (uint32_t i = 0; i < count; ++i) {
         kova_obs_mapping_t *m = &kova_obs_workers[i];
-        kova_obs_unmap(m, reset || !atomic_load(&m->hdr->frozen_epoch));
+        kova_obs_unmap(m, reset || !(m->hdr->flags & KOVA_OBS_FLAG_FROZEN));
     }
     kova_obs_install(0, 0);
     kova_obs_local = NULL;
+    atomic_store(&kova_obs_resolve_pc, NULL);
+    kova_obs_image_base = kova_obs_exec_start = kova_obs_exec_end = 0;
     kova_obs_capacity = 0;
     ++kova_obs_epoch;
     atomic_store(&kova_obs_state, 0);
@@ -286,51 +508,37 @@ static void kova_obs_close(bool reset) {
 void kova_obs_ring_shutdown(void) { kova_obs_close(false); }
 void kova_obs_ring_test_reset(void) { kova_obs_close(true); }
 
-void kova_obs_slot_expand_v1(const kova_obs_slot_v1_t *s, const kova_obs_worker_ring_hdr_t *h,
-                             keel_obs_event_rec_t *out, uint32_t *mask) {
-    *out = (keel_obs_event_rec_t){.mono_ns = s->mono_ns,
-                                  .entity_id = s->task_id,
-                                  .site_id = s->site_id,
-                                  .worker_id = h->worker_id,
-                                  .event_kind = s->kind,
-                                  .flags = s->aux};
-    memcpy(&out->fields[0], &s->arg0, sizeof(s->arg0));
-    out->fields[1] = s->arg1;
-    if (mask)
-        *mask =
-            KOVA_OBS_UNAVAILABLE_REQUEST_TAG | KOVA_OBS_UNAVAILABLE_GENERATION | KOVA_OBS_UNAVAILABLE_FIELD2;
-}
-
-static bool kova_obs_snapshot(const kova_obs_worker_ring_hdr_t *h, FILE *file,
+static bool kova_obs_snapshot(const kova_obs_ring_header_t *h, FILE *file,
                               kova_obs_decoded_snapshot_t *out) {
     if (!out || (out->capacity && !out->slots))
         return false;
-    uint32_t frozen = atomic_load_explicit(&h->frozen_epoch, memory_order_acquire);
-    uint64_t seq = frozen ? h->frozen_seq : atomic_load_explicit(&h->publish_seq, memory_order_acquire);
-    uint32_t cap = h->slot_capacity;
+    uint64_t seq = file ? h->next_seq : kova_obs_published(h);
+    uint32_t cap = h->slot_count;
     uint64_t kept = kova_obs_retained(seq, cap);
     size_t count = kept < out->capacity ? (size_t)kept : out->capacity;
     out->count = 0;
-    // Copy immutable metadata only. Live counters may still advance once.
-    memcpy(&out->header, h, offsetof(kova_obs_worker_ring_hdr_t, publish_seq));
-    atomic_init(&out->header.publish_seq, seq);
-    atomic_init(&out->header.dropped, seq - kept);
-    atomic_init(&out->header.frozen_epoch, frozen);
-    out->header.trigger_kind = frozen ? h->trigger_kind : 0;
-    out->header.trigger_task_id = frozen ? h->trigger_task_id : 0;
-    out->header.frozen_seq = frozen ? seq : 0;
+    // An interrupted writer can finish one spare slot. Derive both counters
+    // from one publication and avoid reading a concurrently updated counter.
+    memcpy(&out->header, h, offsetof(kova_obs_ring_header_t, next_seq));
+    memcpy(&out->header.origin_ticks, &h->origin_ticks,
+           offsetof(kova_obs_ring_header_t, dropped_events) - offsetof(kova_obs_ring_header_t, origin_ticks));
+    out->header.next_seq = seq;
+    out->header.dropped_events = seq - kept;
+    out->header.slot_bytes = h->slot_bytes;
+    out->header.clock_kind = h->clock_kind;
+    out->header.flags = h->flags;
     size_t start = (seq - count) % cap;
     while (out->count < count) {
         size_t n = count - out->count;
         if (n > cap - start)
             n = cap - start;
-        kova_obs_slot_v1_t *dst = out->slots + out->count;
+        kova_obs_record_t *dst = out->slots + out->count;
         if (file) {
             if (fseek(file, (long)(sizeof(*h) + start * sizeof(*dst)), SEEK_SET) ||
                 fread(dst, sizeof(*dst), n, file) != n)
                 return false;
         } else {
-            const kova_obs_slot_v1_t *slots = (const void *)(h + 1);
+            const kova_obs_record_t *slots = (const void *)(h + 1);
             memcpy(dst, slots + start, n * sizeof(*dst));
         }
         out->count += n;
@@ -348,12 +556,26 @@ bool kova_obs_ring_decode_file(const char *path, kova_obs_decoded_snapshot_t *ou
     FILE *file = path ? fopen(path, "rb") : NULL;
     if (!file)
         return false;
-    kova_obs_worker_ring_hdr_t h;
-    bool ok = fread(&h, sizeof(h), 1, file) == 1 && !memcmp(h.magic, KOVA_OBS_RING_MAGIC, 8) &&
-              h.version == KOVA_OBS_RING_VERSION && h.slot_capacity >= KOVA_OBS_RING_DEFAULT_SLOTS &&
-              h.slot_capacity <= KOVA_OBS_RING_MAX_SLOTS && atomic_load(&h.frozen_epoch) &&
-              h.frozen_seq <= atomic_load(&h.publish_seq) && !fseek(file, 0, SEEK_END) &&
-              ftell(file) == (long)kova_obs_bytes(h.slot_capacity) && kova_obs_snapshot(&h, file, out);
+    kova_obs_ring_header_t h;
+    bool ok = fread(&h, sizeof(h), 1, file) == 1 && !memcmp(h.magic, KOVA_OBS_RING_MAGIC, 4) &&
+              h.abi_major == KOVA_OBS_ABI_MAJOR && h.abi_minor == KOVA_OBS_ABI_MINOR &&
+              h.header_bytes == sizeof(h) && h.slot_bytes == sizeof(kova_obs_record_t) &&
+              h.registry_version == KOVA_OBS_REGISTRY_VERSION && h.build_id_len <= sizeof(h.build_id) &&
+              h.slot_count >= KOVA_OBS_RING_DEFAULT_SLOTS && h.slot_count <= KOVA_OBS_RING_MAX_SLOTS &&
+              (h.flags & KOVA_OBS_FLAG_FROZEN) && !fseek(file, 0, SEEK_END) &&
+              ftell(file) == (long)kova_obs_bytes(h.slot_count) && kova_obs_snapshot(&h, file, out);
     fclose(file);
     return ok;
 }
+
+// llvm_lower_link still forces these two archive roots in recording builds.
+// Keep only private references to v2 entry points until the compiler switches
+// its -u list. Neither name provides a callable v1 API.
+#if defined(__GNUC__)
+#pragma GCC visibility push(hidden)
+#endif
+void (*const kova_obs_emit_slot)(uint16_t, uint16_t, uint32_t, uint32_t, uint64_t, uint64_t) = kova_obs_emit;
+uint32_t (*const kova_obs_slot_expand_v1)(uintptr_t) = kova_obs_pc_to_loc_rva;
+#if defined(__GNUC__)
+#pragma GCC visibility pop
+#endif

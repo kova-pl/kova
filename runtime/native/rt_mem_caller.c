@@ -1,4 +1,5 @@
 #include "keel/runtime/rt_mem.h"
+#include <stdatomic.h>
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -6,6 +7,20 @@
 #else
 #define CALLER_PC ((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)))
 #endif
+
+// Set only at quiescent recorder init/shutdown. This direction of dependency
+// keeps the optional recorder archive member out of off-mode binaries.
+_Atomic(uint32_t (*)(uintptr_t)) kova_obs_resolve_pc;
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+uint32_t kova_obs_caller_rva(void) {
+    uint32_t (*resolve)(uintptr_t) = atomic_load(&kova_obs_resolve_pc);
+    return resolve ? resolve(CALLER_PC) : 0;
+}
 
 extern keel_managed_ref_t keel_mem_alloc_from(keel_chunk_mgr_t*, size_t, size_t, uint64_t);
 extern void* keel_mem_alloc_aligned_from(keel_chunk_mgr_t*, size_t, size_t, uint64_t);

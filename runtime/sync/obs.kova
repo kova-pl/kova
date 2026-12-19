@@ -6,35 +6,35 @@ extern "C" fn keel_obs_flight_comutex(lock: usize, task: u64, event: i32)
 extern "C" fn keel_obs_flight_lock_wait(lock: usize, waiter: u64, site: u32, owner: *mut u64) -> bool
 
 @cfg(target_os: "linux")
-pub fn sync_lock_tracking() -> bool { return unsafe { keel_obs_flight_lock_tracking() } }
+fn flight_lock_tracking() -> bool { return unsafe { keel_obs_flight_lock_tracking() } }
 
 @cfg(target_os: "macos")
-pub fn sync_lock_tracking() -> bool { return false }
+fn flight_lock_tracking() -> bool { return false }
 
 @cfg(target_os: "windows")
-pub fn sync_lock_tracking() -> bool { return false }
+fn flight_lock_tracking() -> bool { return false }
 
 @cfg(target_os: "unknown")
-pub fn sync_lock_tracking() -> bool { return false }
+fn flight_lock_tracking() -> bool { return false }
 
 @cfg(target_os: "linux")
-pub fn sync_comutex_event(lock: usize, task: u64, event: i32) {
+fn flight_comutex_event(lock: usize, task: u64, event: i32) {
     unsafe { keel_obs_flight_comutex(lock, task, event) }
 }
 
 @cfg(target_os: "macos")
-pub fn sync_comutex_event(_lock: usize, _task: u64, _event: i32) {}
+fn flight_comutex_event(_lock: usize, _task: u64, _event: i32) {}
 
 @cfg(target_os: "windows")
-pub fn sync_comutex_event(_lock: usize, _task: u64, _event: i32) {}
+fn flight_comutex_event(_lock: usize, _task: u64, _event: i32) {}
 
 @cfg(target_os: "unknown")
-pub fn sync_comutex_event(_lock: usize, _task: u64, _event: i32) {}
+fn flight_comutex_event(_lock: usize, _task: u64, _event: i32) {}
 
 @cfg(target_os: "linux")
 pub fn sync_holder_snapshot(lock: usize, waiter: u64, site: u32, initial: u64) -> i32 {
     let mut owner = initial
-    if sync_lock_tracking() {
+    if flight_lock_tracking() {
         if !unsafe { keel_obs_flight_lock_wait(lock, waiter, site, builtin.stack_addr(owner)) } { return -1 }
     }
     return if owner != 0 && owner == waiter { 1 } else { 0 }
@@ -55,46 +55,70 @@ pub fn sync_holder_snapshot(_lock: usize, waiter: u64, _site: u32, owner: u64) -
     return if owner != 0 && owner == waiter { 1 } else { 0 }
 }
 
+pub const KOVA_OBS_EV_LOCK_CONTENDED: u16 = 0x1009
+pub const KOVA_OBS_EV_LOCK_ACQUIRE: u16 = 0x100a
+pub const KOVA_OBS_EV_LOCK_RELEASE: u16 = 0x100b
+
+extern "C" fn kova_obs_lock_edge(kind: u16, task: u32, loc: u32, lock: usize, gen: u64)
+
+pub fn kova_obs_lock(kind: u16, task: u64, loc: u32, lock: usize, gen: u64) {
+    unsafe { kova_obs_lock_edge(kind, kova_obs_task_id(task), loc, lock, gen) }
+}
+
+pub fn sync_lock_tracking() -> bool { return kova_obs_enabled() || flight_lock_tracking() }
+
+pub fn sync_comutex_event(lock: usize, task: u64, event: i32) {
+    if flight_lock_tracking() { flight_comutex_event(lock, task, event) }
+    if !kova_obs_enabled() { return }
+    // RETIRE only removes a flight-recorder wait edge.
+    if event == 0 { kova_obs_lock(KOVA_OBS_EV_LOCK_ACQUIRE, task, 0, lock, 0) }
+    if event == 1 { kova_obs_lock(KOVA_OBS_EV_LOCK_CONTENDED, task, 0, lock, 0) }
+    if event == 3 { kova_obs_lock(KOVA_OBS_EV_LOCK_RELEASE, kova_obs_owner(), 0, lock, 0) }
+}
+
 // These C ABI entries have one TLS owner in the arena_core archive member.
 // They are independent of the Linux flight recorder above.
 extern "C" fn kova_obs_active() -> bool
-extern "C" fn kova_obs_wait_edge(task: u64, arg: u64, gen: u32, waking: bool, reason: u8)
-extern "C" fn kova_obs_cancel_edge(task: u64, parent: u64, gen: u32, cascade: bool, cause: u8)
-extern "C" fn kova_obs_drain_edge(task: u64, group: u64, gen: u32, begin: bool, reason: u8)
-extern "C" fn kova_obs_poll(task: u64, start: u64, end: u64)
+extern "C" fn kova_obs_wait_edge(task: u32, arg: u64, gen: u64, waking: bool, reason: u8)
+extern "C" fn kova_obs_cancel_edge(task: u32, parent: u64, gen: u64, cascade: bool, cause: u8)
+extern "C" fn kova_obs_drain_edge(task: u32, group: u64, gen: u64, begin: bool, reason: u8)
+extern "C" fn kova_obs_poll(task: u32, start: u64, end: u64)
 extern "C" fn keel_carrier_current_owner_id() -> u64
 extern "C" fn keel_resource_next_incarnation() -> u64
 extern "C" fn keel_monotonic_now_ns() -> u64
 
 pub fn kova_obs_enabled() -> bool { return unsafe { kova_obs_active() } }
 pub fn kova_obs_owner() -> u64 { return unsafe { keel_carrier_current_owner_id() } }
-pub fn kova_obs_generation() -> u32 {
-    let id = unsafe { keel_resource_next_incarnation() }
+pub fn kova_obs_generation() -> u64 { return unsafe { keel_resource_next_incarnation() } }
+
+// A carrier lease is wider than the recording ABI. Never alias a reused ID.
+pub fn kova_obs_task_id(id: u64) -> u32 {
+    if id > 4294967295 { return 0 }
     return builtin.lossy_to[u32](id)
 }
 
-pub fn kova_obs_finish_poll(start: u64) -> u64 {
+pub fn kova_obs_finish_poll(start: u64) -> u32 {
     if !kova_obs_enabled() { return 0 }
     let end = unsafe { keel_monotonic_now_ns() }
-    let task = kova_obs_owner()
+    let task = kova_obs_task_id(kova_obs_owner())
     unsafe { kova_obs_poll(task, start, end) }
     return task
 }
 
-pub fn kova_obs_park(task: u64, obj: u64, gen: u32, reason: u8) {
+pub fn kova_obs_park(task: u32, obj: u64, gen: u64, reason: u8) {
     unsafe { kova_obs_wait_edge(task, obj, gen, false, reason) }
 }
 
-pub fn kova_obs_unpark(task: u64, gen: u32, reason: u8) {
+pub fn kova_obs_unpark(task: u32, gen: u64, reason: u8) {
     if task == 0 || !kova_obs_enabled() { return }
     unsafe { kova_obs_wait_edge(task, kova_obs_owner(), gen, true, reason) }
 }
 
-pub fn kova_obs_cancel(task: u64, parent: u64, gen: u32, cascade: bool, cause: u8) {
-    unsafe { kova_obs_cancel_edge(task, parent, gen, cascade, cause) }
+pub fn kova_obs_cancel(task: u64, parent: u64, gen: u64, cascade: bool, cause: u8) {
+    unsafe { kova_obs_cancel_edge(kova_obs_task_id(task), parent, gen, cascade, cause) }
 }
 
-pub fn kova_obs_drain(group: usize, gen: u32, begin: bool, reason: i32) {
+pub fn kova_obs_drain(group: usize, gen: u64, begin: bool, reason: i32) {
     if gen == 0 { return }
-    unsafe { kova_obs_drain_edge(kova_obs_owner(), group as u64, gen, begin, builtin.lossy_to[u8](reason)) }
+    unsafe { kova_obs_drain_edge(kova_obs_task_id(kova_obs_owner()), group as u64, gen, begin, builtin.lossy_to[u8](reason)) }
 }
