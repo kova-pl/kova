@@ -919,6 +919,44 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let target_node = arena.node(node.data0)
         let f_start = hir_i64(node.data1)
         let f_len = hir_i64(node.data2)
+        // Enum.Variant { ... } uses the same ordered payload as a tuple constructor.
+        if target_node.kind == AST_EXPR_FIELD && arena.node(target_node.data0).kind == AST_EXPR_IDENT {
+            let owner = arena.str_at(arena.node(target_node.data0).data0)
+            let variant = arena.str_at(target_node.data1)
+            if let Some(did) = ctx.type_by_name.get(owner) {
+                let td = hir.types.index_get(hir_i64(did))
+                if td.kind == HIR_TY_ENUM {
+                    for vi in 0..hir_i64(td.variant_len) {
+                        let v = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                        if hir.pool.sym_text(v.name_sym) != variant || !v.is_struct_payload || v.payload_len != node.data2 { continue }
+                        let args = DomainVec[u32].with_capacity(f_len)
+                        defer args.destroy()
+                        let mut next = st
+                        for k in 0..f_len {
+                            let key = hir_attr_prefix(hir, td, variant) + "=payload." + hir_fmt_i64(k)
+                            let name = hir.attributes.get(key) ?? { "" }
+                            for j in 0..f_len {
+                                let field = arena.node(arena.extra_at(hir_u32(f_start + j)))
+                                if field.kind != AST_EXPR_STRUCT_FIELD || field.flags != 0 || arena.str_at(field.data0) != name { continue }
+                                let ty = hir.extra_u32.index_get(hir_i64(v.payload_start) + k)
+                                let (value, after) = check_expr(arena, stream_opt, hir, ctx, next, field.data1, ty)
+                                next = after
+                                if !hir.pool.types_compatible(ty, hir.exprs.index_get(hir_i64(value)).type_id) {
+                                    hir.diags.error("E0202", field.span, "enum payload type mismatch")
+                                }
+                                args.push(value)
+                                break
+                            }
+                        }
+                        if args.len() != f_len { break }
+                        let payload = if f_len == 1 { args.index_get(0) } else { hir.push_extra_vec(args) }
+                        return (hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, td.type_id, node.span, v.name_sym, payload, v.payload_len, 0), next)
+                    }
+                    hir.diags.error("E0202", node.span, "invalid named enum payload for " + variant)
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, td.type_id, node.span, 0, 0, 0, 0), st)
+                }
+            }
+        }
         let mut sname = ""
         let mut targs_node_id: u32 = AST_NONE
         if target_node.kind == AST_EXPR_IDENT {
