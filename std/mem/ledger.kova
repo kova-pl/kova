@@ -13,10 +13,12 @@
 //!   `+64` live `used_bytes`, `+72` monotonic `peak_bytes`,
 //!   `+80` `reclaim_calls`, `+88` `reclaimed_bytes`,
 //!   `+96` `hard_rejects`, `+104` `soft_hits`,
-//!   `+112` atomic reentrancy guard (`reclaiming_gate`), `+120` padding.
+//!   `+112` atomic reentrancy guard (`reclaiming_gate`), `+120` observation identity and quota latches.
 
 package std.mem
 
+import std.internal.rt.{keel_resource_next_incarnation}
+import std.mem.audit.{kova_obs_memory}
 import core.atomic.{atomic_cmpxchg_u64_raw, atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
 import std.bytes.bytesize.{ByteSize}
 import std.mem.{__alloc_state, __drain_scope_pool, __free_sized}
@@ -62,7 +64,9 @@ const OFF_RECLAIMED_BYTES: i64 = 88
 const OFF_HARD_REJECTS: i64 = 96
 const OFF_SOFT_HITS: i64 = 104
 const OFF_RECLAIMING: i64 = 112
-const OFF_PAD: i64 = 120
+const KOVA_OBS_LEDGER_WORD: i64 = 120
+const KOVA_OBS_SOFT: u64 = 1
+const KOVA_OBS_HARD: u64 = 2
 
 pub enum PressureLevel {
     Normal,
@@ -281,10 +285,50 @@ fn ledger_tree_pressure(ctrl: i64) -> PressureLevel {
     return worst
 }
 
+@internal
+@no_alloc
+@no_suspend
+pub fn kova_obs_ledger_id(ctrl: i64) -> u64 {
+    if ctrl == 0 { return 0 }
+    return atomic_load_u64(ledger_slot(ctrl, KOVA_OBS_LEDGER_WORD), .Relaxed) >> 2
+}
+
+// One notification per pressure episode, shared by all charging threads.
+// A successful charge is observable only after all ancestors accepted it.
+@inline(never)
+@no_alloc
+@no_suspend
+fn kova_obs_quota(ctrl: i64, usage: i64, bit: u64) {
+    let word = ledger_slot(ctrl, KOVA_OBS_LEDGER_WORD)
+    while true {
+        let old = atomic_load_u64(word, .Relaxed)
+        if (old & bit) != 0 { return }
+        if atomic_cmpxchg_u64_raw(word, old, old | bit, 0) {
+            kova_obs_memory(35, 0, old >> 2, usage, builtin.lossy_to[u8](bit))
+            return
+        }
+    }
+}
+
+@inline(never)
+@no_alloc
+@no_suspend
+fn kova_obs_rearm(ctrl: i64, usage: i64) {
+    let word = ledger_slot(ctrl, KOVA_OBS_LEDGER_WORD)
+    let soft = ledger_i64(ctrl, OFF_SOFT)
+    // Rearm soft after falling below 7/8 of the watermark.
+    let mask: u64 = if usage < soft - soft / 8 { 3 } else { 2 }
+    while true {
+        let old = atomic_load_u64(word, .Relaxed)
+        if (old & mask) == 0 { return }
+        if atomic_cmpxchg_u64_raw(word, old, old - (old & mask), 0) { return }
+    }
+}
+
 @inline(always)
 @no_alloc
 @no_suspend
-fn ledger_update_peak_and_soft(ctrl: i64, observed_used: i64) -> void {
+fn ledger_update_peak_and_soft(ctrl: i64, observed_used: i64, bytes: i64) -> void {
     let peak_addr = ledger_slot(ctrl, OFF_PEAK)
     let target = builtin.lossy_to[u64](observed_used)
     let mut peak = atomic_load_u64(peak_addr, .Relaxed)
@@ -294,7 +338,14 @@ fn ledger_update_peak_and_soft(ctrl: i64, observed_used: i64) -> void {
         }
         peak = atomic_load_u64(peak_addr, .Relaxed)
     }
-    if observed_used > ledger_i64(ctrl, OFF_SOFT) {
+    let soft = ledger_i64(ctrl, OFF_SOFT)
+    if observed_used >= soft {
+        if observed_used - bytes < soft { kova_obs_quota(ctrl, observed_used, KOVA_OBS_SOFT) }
+        if observed_used == ledger_i64(ctrl, OFF_HARD) {
+            kova_obs_quota(ctrl, observed_used, KOVA_OBS_HARD)
+        }
+    }
+    if observed_used > soft {
         let _ = atomic_fetch_add_u64(ledger_slot(ctrl, OFF_SOFT_HITS), 1)
     }
 }
@@ -326,7 +377,10 @@ fn ledger_node_try_add(ctrl: i64, bytes: i64) -> i64 {
 @no_suspend
 fn ledger_node_sub(ctrl: i64, bytes: i64) -> void {
     let used_addr = ledger_slot(ctrl, OFF_USED)
-    let _ = atomic_fetch_add_u64(used_addr, ledger_two_comp_neg(bytes))
+    let before = atomic_fetch_add_u64(used_addr, ledger_two_comp_neg(bytes))
+    if (atomic_load_u64(ledger_slot(ctrl, KOVA_OBS_LEDGER_WORD), .Relaxed) & 3) != 0 {
+        kova_obs_rearm(ctrl, builtin.lossy_to[i64](before) - bytes)
+    }
 }
 
 // Fast lock-free upward charge. Returns 0 when every node below the exclusive stop
@@ -350,7 +404,7 @@ fn ledger_tree_charge_fast(ctrl: i64, bytes: i64, stop: i64) -> i64 {
             return failed
         }
     }
-    ledger_update_peak_and_soft(ctrl, next_used)
+    ledger_update_peak_and_soft(ctrl, next_used, bytes)
     return 0
 }
 
@@ -469,9 +523,11 @@ fn ledger_tree_charge_slow(leaf: i64, bytes: i64, stop: i64) -> bool {
             return true
         }
         let _ = atomic_fetch_add_u64(ledger_slot(retry_failed, OFF_HARD_REJECTS), 1)
+        kova_obs_quota(retry_failed, ledger_node_used(retry_failed).checked_add(bytes) ?? LEDGER_MAX_I64, KOVA_OBS_HARD)
         return false
     }
     let _ = atomic_fetch_add_u64(ledger_slot(first_failed, OFF_HARD_REJECTS), 1)
+    kova_obs_quota(first_failed, ledger_node_used(first_failed).checked_add(bytes) ?? LEDGER_MAX_I64, KOVA_OBS_HARD)
     return false
 }
 
@@ -543,10 +599,9 @@ pub fn __ledger_raw_uncharge(ctrl: i64, bytes: i64) -> void {
     if ctrl == 0 || bytes <= 0 {
         return
     }
-    let neg = ledger_two_comp_neg(bytes)
     let mut cur = ctrl
     while cur != 0 {
-        let _ = atomic_fetch_add_u64(ledger_slot(cur, OFF_USED), neg)
+        ledger_node_sub(cur, bytes)
         cur = ledger_i64(cur, OFF_PARENT)
     }
 }
@@ -591,7 +646,9 @@ fn ledger_alloc_ctrl(parent_ctrl: i64, soft: i64, hard: i64, quantum: i64) -> Re
     atomic_store_u64(ledger_slot(ctrl, OFF_HARD_REJECTS), 0, .Relaxed)
     atomic_store_u64(ledger_slot(ctrl, OFF_SOFT_HITS), 0, .Relaxed)
     atomic_store_u64(ledger_slot(ctrl, OFF_RECLAIMING), 0, .Relaxed)
-    ledger_store_i64(ctrl, OFF_PAD, 0)
+    let id = unsafe { keel_resource_next_incarnation() }
+    let identity: u64 = if id > 4294967295 { 4294967296 } else { id }
+    atomic_store_u64(ledger_slot(ctrl, KOVA_OBS_LEDGER_WORD), identity << 2, .Relaxed)
     return Ok(ctrl)
 }
 
