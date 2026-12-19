@@ -115,3 +115,29 @@ class KovaObsSymEmit(unittest.TestCase):
             sym.mkdir()
             kova_obs_run(*args)
             self.assertTrue(exe.is_file())
+
+    def test_kova_obs_object_lines(self):
+        with tempfile.TemporaryDirectory(prefix="kova_obs_", dir="/tmp") as tmp:
+            root = Path(tmp).resolve()
+            src = root / "kova_obs_main.kova"
+            src.write_text(KOVA_OBS_SOURCE)
+            exe = root / "kova_obs_debug"
+            env = dict(os.environ, KOVA_DAEMON="0",
+                       KOVA_OBS_SYMBOL_INDEX=str(root / "kova_obs_index.json"))
+            subprocess.run([KOVA_OBS_BIN, "build", "--opt=0", "--backend=llvm", src, "-o", exe],
+                           env=env, check=True, timeout=240)
+            _, rva = kova_obs_macho(exe)
+            data = exe.with_suffix(".kova_sym").read_bytes()
+            self.assertNotIn(os.fsencode(root), data)
+            nl, nr, nf, np, _ = struct.unpack_from("<5I", data, 48)
+            rows = 80 + nl * 20
+            files = rows + nr * 20 + nf * 8
+            strings = files + np * 8
+            for i in range(nr):
+                start, _, file_idx, _, line = struct.unpack_from("<5I", data, rows + 20 * i)
+                if start == rva:
+                    self.assertGreater(line, 0)
+                    off, length = struct.unpack_from("<II", data, files + file_idx * 8)
+                    self.assertEqual(data[strings + off:strings + off + length], src.name.encode())
+                    return
+            self.fail("missing debug marker")

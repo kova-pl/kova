@@ -3,8 +3,8 @@ package kova_stage1
 
 import std.bytes.{Bytes}
 import runtime_abi.{host_path_dirname, host_path_basename}
-import std.collections.{Vec}
-import std.text.{byte_at, byte_len, byte_slice, replace_all, starts_with}
+import std.collections.{HashMap, Vec}
+import std.text.{byte_at, byte_len, byte_slice, replace_all, ends_with, starts_with}
 
 pub struct KovaObsSymHeader {
     pub machine: u16 = 0, pub build_id_kind: u8 = 0, pub build_id_len: u8 = 0,
@@ -241,7 +241,7 @@ pub fn kova_obs_sidecar_lookup_rva(mut view: KovaObsSymView, rva: u32) -> Option
 // Collect final addresses first. The next distinct start bounds symbols
 // lacking a size (nlist, COFF), but never extend past the text section.
 struct KovaObsNative {
-    start: i64, end: i64, name: String, ordinal: i64,
+    start: i64, end: i64, name: String, ordinal: i64, source: KovaObsLine = KovaObsLine {},
 }
 fn kova_obs_native_less(a: KovaObsNative, b: KovaObsNative) -> bool {
     return a.start < b.start || (a.start == b.start && a.ordinal < b.ordinal)
@@ -261,10 +261,11 @@ fn kova_obs_identity(d: []u8, at: i64, n: i64, kind: u8, machine: u16) -> KovaOb
     for i in 0..n { h.build_id[i] = d[at + i] }
     return h
 }
-fn kova_obs_mach(d: []u8, mut rows: Vec[KovaObsNative]) -> Result[KovaObsSymHeader, String] {
+fn kova_obs_mach(d: []u8, mut rows: Vec[KovaObsNative], object: bool) -> Result[KovaObsSymHeader, String] {
     let cpu = kova_obs_word(d, 4, 4)
     let machine: u16 = if cpu == 0x0100000c { 1 } else if cpu == 0x01000007 { 2 } else { 0 }
     let mut h = KovaObsSymHeader { machine: machine }
+    let mut lines = KovaObsLineSections {}
     let mut at = 32
     let limit = at + kova_obs_word(d, 20, 4)
     let mut base = 0
@@ -281,13 +282,18 @@ fn kova_obs_mach(d: []u8, mut rows: Vec[KovaObsNative]) -> Result[KovaObsSymHead
         if n < 8 || at + n > limit { return Err("bad load command") }
         if cmd == 0x1b && n == 24 {
             h = kova_obs_identity(d, at + 8, 16, 2, machine)
-        } else if cmd == 0x19 && n >= 72 && kova_obs_cstr(d, at + 8, at + 24) == "__TEXT" {
-            base = kova_obs_word(d, at + 24, 8)
+        } else if cmd == 0x19 && n >= 72 {
+            if kova_obs_cstr(d, at + 8, at + 24) == "__TEXT" { base = kova_obs_word(d, at + 24, 8) }
             let sections = kova_obs_word(d, at + 64, 4)
             if sections * 80 > n - 72 { return Err("bad section count") }
             for j in 0..sections {
                 let s = at + 72 + j * 80
-                if kova_obs_cstr(d, s, s + 16) == "__text" {
+                let section = kova_obs_cstr(d, s, s + 16)
+                let off = kova_obs_word(d, s + 48, 4)
+                if section == "__debug_line" { lines.start = off; lines.size = kova_obs_word(d, s + 40, 8) }
+                if section == "__debug_line_str" { lines.strings = off }
+                if section == "__debug_str" { lines.debug_strings = off }
+                if section == "__text" && kova_obs_cstr(d, s + 16, s + 32) == "__TEXT" {
                     text = kova_obs_word(d, s + 32, 8)
                     let size = kova_obs_word(d, s + 40, 8)
                     if base < 0 || text < base || size < 0 || size > d.len() || text > 9223372036854775807 - size { return Err("bad text section") }
@@ -303,13 +309,41 @@ fn kova_obs_mach(d: []u8, mut rows: Vec[KovaObsNative]) -> Result[KovaObsSymHead
         at += n
     }
     if table + 16 * count > d.len() || stop > d.len() { return Err("short nlist") }
+    let mut objects = Vec[String].new()
+    defer objects.drop()
     for i in 0..count {
         let s = table + 16 * i
+        if !object && d[s + 4] == 0x66 {
+            let path = kova_obs_cstr(d, strings + kova_obs_word(d, s, 4), stop)
+            if ends_with(path, ".o") { objects.push(path) }
+        }
         let address = kova_obs_word(d, s + 8, 8)
         if (d[s + 4] & 0xee) != 14 || address < text || address >= end { continue }
         let mut name = kova_obs_cstr(d, strings + kova_obs_word(d, s, 4), stop)
         if starts_with(name, "_") { name = byte_slice(name, 1, byte_len(name)) }
         if name != "" { rows.push(KovaObsNative { start: address - base, end: end - base, name: name, ordinal: i }) }
+    }
+    kova_obs_apply_lines(d, lines, base, mut rows)
+    if objects.len() > 0 {
+        // N_OSO debug-map entries refer to relocatable objects. Match
+        // linkage names, never use the object address as a final RVA.
+        let mut sources = HashMap[String, KovaObsLine].new()
+        defer sources.drop()
+        for path in objects.as_slice() {
+            let image = kova_obs_read_image(path) catch { continue }
+            defer image.drop()
+            if kova_obs_word(image.as_slice(), 0, 4) != 0xfeedfacf || kova_obs_word(image.as_slice(), 12, 4) != 1 { continue }
+            let mut local = Vec[KovaObsNative].new()
+            defer local.drop()
+            let _ = kova_obs_mach(image.as_slice(), mut local, true) catch { continue }
+            for sym in local.as_slice() {
+                if sym.source.line > 0 { let _ = sources.insert(sym.name, sym.source) }
+            }
+        }
+        for i in 0..rows.len() {
+            let mut row = rows[i]
+            if sources.contains(row.name) { row.source = sources.index_get(row.name); rows[i] = row }
+        }
     }
     return Ok(h)
 }
@@ -349,11 +383,20 @@ fn kova_obs_elf(d: []u8, mut rows: Vec[KovaObsNative]) -> Result[KovaObsSymHeade
         if typ == 4 && h.build_id_len == 0 { h = kova_obs_note(d, kova_obs_word(d, p + 8, 8), kova_obs_word(d, p + 32, 8), machine) }
     }
     if base == 9223372036854775807 { base = 0 }
+    let mut lines = KovaObsLineSections {}
+    let names_idx = kova_obs_word(d, 62, 2)
+    let names = if names_idx < ns { kova_obs_word(d, sh + names_idx * 64 + 24, 8) } else { 0 }
     for i in 0..ns {
         let s = sh + i * 64
         let typ = kova_obs_word(d, s + 4, 4)
         let off = kova_obs_word(d, s + 24, 8)
         let size = kova_obs_word(d, s + 32, 8)
+        if typ == 1 && names > 0 && names < d.len() && off >= 0 && off < d.len() {
+            let name = kova_obs_cstr(d, names + kova_obs_word(d, s, 4), d.len())
+            if name == ".debug_line" { lines.start = off; lines.size = size }
+            if name == ".debug_line_str" { lines.strings = off }
+            if name == ".debug_str" { lines.debug_strings = off }
+        }
         if typ == 7 && h.build_id_len == 0 { h = kova_obs_note(d, off, size, machine) }
         if typ != 2 && typ != 11 { continue }
         let link = kova_obs_word(d, s + 40, 4)
@@ -378,6 +421,7 @@ fn kova_obs_elf(d: []u8, mut rows: Vec[KovaObsNative]) -> Result[KovaObsSymHeade
             if name != "" { rows.push(KovaObsNative { start: addr - base, end: addr - base + n, name: name, ordinal: rows.len() }) }
         }
     }
+    kova_obs_apply_lines(d, lines, base, mut rows)
     return Ok(h)
 }
 
@@ -495,7 +539,7 @@ pub fn kova_obs_extract_exe_sym_doc(exe_path: String, workspace_root: String) ->
     let mut rows = Vec[KovaObsNative].new()
     defer rows.drop()
     let magic = kova_obs_word(d, 0, 4)
-    let hdr = if magic == 0xfeedfacf { kova_obs_mach(d, mut rows)? }
+    let hdr = if magic == 0xfeedfacf { kova_obs_mach(d, mut rows, false)? }
         else if magic == 0x464c457f { kova_obs_elf(d, mut rows)? }
         else if (magic & 65535) == 0x5a4d { kova_obs_pe(d, mut rows)? }
         else { return Err("unknown executable format") }
@@ -503,6 +547,8 @@ pub fn kova_obs_extract_exe_sym_doc(exe_path: String, workspace_root: String) ->
     let mut doc = kova_obs_sym_doc()
     doc.hdr = hdr
     doc.files.push("")
+    let mut paths = HashMap[String, u32].new()
+    defer paths.drop()
     let mut i = 0
     while i < rows.len() {
         let r = rows[i]
@@ -510,9 +556,184 @@ pub fn kova_obs_extract_exe_sym_doc(exe_path: String, workspace_root: String) ->
         while i < rows.len() && rows[i].start == r.start { i += 1 }
         let end = if i < rows.len() && rows[i].start < r.end { rows[i].start } else { r.end }
         if end <= r.start || end > 4294967295 { continue }
+        let mut file_idx: u32 = 0
+        if r.source.file != "" {
+            if !paths.contains(r.source.file) {
+                let _ = paths.insert(r.source.file, builtin.lossy_to[u32](doc.files.len()))
+                doc.files.push(kova_obs_sidecar_sanitize_path(r.source.file, workspace_root))
+            }
+            file_idx = paths.index_get(r.source.file)
+        }
         doc.rvas.push(KovaObsSymRva { rva_start: builtin.lossy_to[u32](r.start), rva_end: builtin.lossy_to[u32](end),
-            fn_idx: builtin.lossy_to[u32](doc.functions.len()), file_idx: 0, line: 0 })
+            fn_idx: builtin.lossy_to[u32](doc.functions.len()), file_idx: file_idx, line: r.source.line })
         doc.functions.push(kova_obs_sidecar_sanitize_path(r.name, workspace_root))
     }
     return Ok(move doc)
+}
+
+// Interpret DWARF line programs once per image, retaining only function
+// entry rows. No DIE walk or external symbolizer on the post-link path.
+struct KovaObsLineSections {
+    start: i64 = 0, size: i64 = 0, strings: i64 = 0, debug_strings: i64 = 0,
+}
+struct KovaObsLine {
+    file: String = "", line: u32 = 0,
+}
+struct KovaObsCursor {
+    at: i64, end: i64,
+}
+fn kova_obs_take(d: []u8, mut c: KovaObsCursor, width: i64) -> Result[i64, String] {
+    if width < 1 || width > 8 || c.at > c.end - width { return Err("short line program") }
+    let value = kova_obs_word(d, c.at, width)
+    c.at += width
+    return Ok(value)
+}
+fn kova_obs_leb(d: []u8, mut c: KovaObsCursor, signed: bool) -> Result[i64, String] {
+    let mut value = 0
+    let mut scale = 1
+    for i in 0..5 {
+        let ch = kova_obs_take(d, mut c, 1)?
+        value += (ch & 127) * scale
+        scale *= 128
+        if ch < 128 { return Ok(if signed && ch >= 64 { value - scale } else { value }) }
+    }
+    return Err("oversized line operand")
+}
+fn kova_obs_line_string(d: []u8, mut c: KovaObsCursor) -> Result[String, String] {
+    let s = kova_obs_cstr(d, c.at, c.end)
+    c.at += byte_len(s)
+    if c.at >= c.end || d[c.at] != 0 { return Err("invalid line string") }
+    c.at += 1
+    return Ok(s)
+}
+fn kova_obs_line_names(d: []u8, mut c: KovaObsCursor, sections: KovaObsLineSections,
+                       version: i64, mut files: Vec[String]) -> Result[void, String] {
+    if version < 5 {
+        files.push("")
+        while kova_obs_line_string(d, mut c)? != "" {}
+        while true {
+            let name = kova_obs_line_string(d, mut c)?
+            if name == "" { break }
+            files.push(name)
+            for i in 0..3 { let _ = kova_obs_leb(d, mut c, false)? }
+        }
+        return Ok(void)
+    }
+    // DWARF5 directory and file entries each declare their own forms.
+    for table in 0..2 {
+        let fields = kova_obs_take(d, mut c, 1)?
+        if fields > 16 { return Err("too many line fields") }
+        let mut forms: [16]i64 = [0; 16]
+        let mut path = -1
+        for i in 0..fields {
+            if kova_obs_leb(d, mut c, false)? == 1 { path = i }
+            forms[i] = kova_obs_leb(d, mut c, false)?
+        }
+        let count = kova_obs_leb(d, mut c, false)?
+        if count > c.end - c.at || (fields == 0 && count > 0) { return Err("invalid line table") }
+        for j in 0..count {
+            let mut name = ""
+            for i in 0..fields {
+                let form = forms[i]
+                if form == 8 {
+                    let value = kova_obs_line_string(d, mut c)?
+                    if i == path { name = value }
+                } else if form == 31 || form == 14 {
+                    let off = kova_obs_take(d, mut c, 4)?
+                    let base = if form == 31 { sections.strings } else { sections.debug_strings }
+                    if i == path && base > 0 { name = kova_obs_cstr(d, base + off, d.len()) }
+                } else if form == 15 {
+                    let _ = kova_obs_leb(d, mut c, false)?
+                } else {
+                    let width = if form == 11 { 1 } else if form == 5 { 2 } else if form == 6 { 4 }
+                        else if form == 7 { 8 } else if form == 30 { 16 } else { 0 }
+                    if width == 0 || width > c.end - c.at { return Err("unsupported line form") }
+                    c.at += width
+                }
+            }
+            if table == 1 { files.push(name) }
+        }
+    }
+    return Ok(void)
+}
+fn kova_obs_line_unit(d: []u8, sections: KovaObsLineSections, mut c: KovaObsCursor,
+                      mut targets: HashMap[i64, KovaObsLine]) -> Result[void, String] {
+    let version = kova_obs_take(d, mut c, 2)?
+    if version < 2 || version > 5 { return Err("unsupported line version") }
+    if version == 5 { let _ = kova_obs_take(d, mut c, 2)? }
+    let size = kova_obs_take(d, mut c, 4)?
+    let program = c.at + size
+    if program > c.end { return Err("short line header") }
+    let step = kova_obs_take(d, mut c, 1)?
+    if version >= 4 && kova_obs_take(d, mut c, 1)? != 1 { return Err("unsupported operation count") }
+    let _stmt = kova_obs_take(d, mut c, 1)?
+    let raw = kova_obs_take(d, mut c, 1)?
+    let bias = if raw >= 128 { raw - 256 } else { raw }
+    let span = kova_obs_take(d, mut c, 1)?
+    let first = kova_obs_take(d, mut c, 1)?
+    let lengths = c.at
+    if first < 1 || span == 0 || lengths + first - 1 > program { return Err("invalid line opcodes") }
+    let mut names = KovaObsCursor { at: lengths + first - 1, end: program }
+    let mut files = Vec[String].new()
+    defer files.drop()
+    kova_obs_line_names(d, mut names, sections, version, mut files)?
+    c.at = program
+    let mut address = 0
+    let mut line = 1
+    let mut file = 1
+    while c.at < c.end {
+        let op = kova_obs_take(d, mut c, 1)?
+        if op == 0 {
+            let n = kova_obs_leb(d, mut c, false)?
+            if n < 1 || n > c.end - c.at { return Err("bad extended opcode") }
+            let sub = d[c.at]
+            if sub == 1 { address = 0; line = 1; file = 1 }
+            if sub == 2 && (n == 5 || n == 9) { address = kova_obs_word(d, c.at + 1, n - 1) }
+            c.at += n
+            continue
+        }
+        if address < 0 || address > 0x00ffffffffffffff { return Err("invalid line address") }
+        if op >= first {
+            let adjusted = op - first
+            address += step * (adjusted / span)
+            line += bias + adjusted % span
+        } else if op != 1 {
+            if op == 2 { address += step * kova_obs_leb(d, mut c, false)? }
+            else if op == 3 { line += kova_obs_leb(d, mut c, true)? }
+            else if op == 4 { file = kova_obs_leb(d, mut c, false)? }
+            else if op == 8 { address += step * ((255 - first) / span) }
+            else if op == 9 { address += kova_obs_take(d, mut c, 2)? }
+            else {
+                let args = builtin.to[i64](d[lengths + op - 1])
+                for i in 0..args { let _ = kova_obs_leb(d, mut c, false)? }
+            }
+            continue
+        }
+        if line > 0 && line <= 4294967295 && file < files.len() && targets.contains(address) {
+            let _ = targets.insert(address, KovaObsLine { file: files[file], line: builtin.lossy_to[u32](line) })
+        }
+    }
+    return Ok(void)
+}
+
+fn kova_obs_apply_lines(d: []u8, sections: KovaObsLineSections, base: i64, mut rows: Vec[KovaObsNative]) {
+    if sections.size < 4 || sections.start < 0 || sections.start > d.len() - sections.size { return }
+    let mut targets = HashMap[i64, KovaObsLine].new()
+    defer targets.drop()
+    for r in rows.as_slice() { let _ = targets.insert(base + r.start, KovaObsLine {}) }
+    let mut at = sections.start
+    let end = at + sections.size
+    while at <= end - 4 {
+        let n = kova_obs_word(d, at, 4)
+        at += 4
+        if n == 0 || n > end - at { break }
+        let mut c = KovaObsCursor { at: at, end: at + n }
+        kova_obs_line_unit(d, sections, mut c, mut targets) catch {}
+        at += n
+    }
+    for i in 0..rows.len() {
+        let mut row = rows[i]
+        row.source = targets.index_get(base + row.start)
+        rows[i] = row
+    }
 }
