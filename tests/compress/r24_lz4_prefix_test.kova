@@ -1,0 +1,290 @@
+//! R24-06-A regression tests: validate the first standard LZ4 data frame after
+//! one or more skippable frame prefixes consistently across native and pure-Kova paths.
+
+package tests.compress.r24_lz4_prefix_test
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.compress
+
+extern "C" fn keel_rt_compress_caps() -> u32
+extern "C" fn keel_rt_set_env(name: String, value: String) -> void
+
+const ERR_MALFORMED: i64 = 1
+const ERR_UNSUPPORTED: i64 = 2
+const ERR_QUOTA_EXCEEDED: i64 = 4
+
+fn fail_bytes() -> Bytes {
+    assert_eq(0, 1)
+    return Bytes.new()
+}
+
+fn push_u8(mut out: Bytes, v: i64) -> void {
+    out.push_byte(builtin.lossy_to[u8](v & 255)) catch { assert_eq(0, 1) }
+}
+
+fn push_le32_u64(mut out: Bytes, v: u64) -> void {
+    let mut i = 0
+    while i < 4 {
+        let shift = builtin.bitcast[u64](i * 8)
+        out.push_byte(builtin.lossy_to[u8]((v >> shift) & 255)) catch { assert_eq(0, 1) }
+        i += 1
+    }
+}
+
+fn push_le64_u64(mut out: Bytes, v: u64) -> void {
+    let mut i = 0
+    while i < 8 {
+        let shift = builtin.bitcast[u64](i * 8)
+        out.push_byte(builtin.lossy_to[u8]((v >> shift) & 255)) catch { assert_eq(0, 1) }
+        i += 1
+    }
+}
+
+fn append_skippable_frame(mut out: Bytes, variant: i64, payload: []u8) -> void {
+    let magic: u64 = 0x184d2a50 | builtin.bitcast[u64](variant & 15)
+    push_le32_u64(mut out, magic)
+    push_le32_u64(mut out, builtin.bitcast[u64](payload.len()))
+    if payload.len() > 0 {
+        out.append_bytes(payload) catch { assert_eq(0, 1) }
+    }
+}
+
+fn build_custom_lz4_frame(
+    payload: []u8,
+    declared_size: u64,
+    with_content_size: bool,
+    dict_id: u64,
+    with_dict_id: bool,
+) -> Bytes {
+    let mut frame = Bytes.with_capacity(payload.len() + 64)
+    // Standard LZ4 Frame Magic 0x184D2204
+    push_le32_u64(mut frame, 0x184d2204)
+
+    let desc_start = frame.len()
+    // Version=01 (0x40) | B.Indep=1 (0x20) | C.Checksum=1 (0x04)
+    let mut flg = 0x64
+    if with_content_size {
+        flg |= 0x08
+    }
+    if with_dict_id {
+        flg |= 0x01
+    }
+    push_u8(mut frame, flg)
+    // BD = 0x40: BlockMaxSize = 4 (64 KiB)
+    push_u8(mut frame, 0x40)
+    if with_content_size {
+        push_le64_u64(mut frame, declared_size)
+    }
+    if with_dict_id {
+        push_le32_u64(mut frame, dict_id)
+    }
+    let hc = (xxh32_bytes(frame.as_slice(), desc_start, frame.len(), 0) >> 8) & 0xff
+    frame.push_byte(builtin.lossy_to[u8](hc)) catch { assert_eq(0, 1) }
+
+    if payload.len() > 0 {
+        let raw_hdr = builtin.bitcast[u64](payload.len()) | 0x80000000
+        push_le32_u64(mut frame, raw_hdr)
+        frame.append_bytes(payload) catch { assert_eq(0, 1) }
+    }
+    // EndMark + Content XXH32 checksum
+    push_le32_u64(mut frame, 0)
+    let content_xxh = xxh32_bytes(payload, 0, payload.len(), 0)
+    push_le32_u64(mut frame, builtin.to[u64](content_xxh))
+    return frame
+}
+
+fn expect_ok_slice(
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+    expected: []u8,
+) -> void {
+    let mut out = Bytes.new()
+    defer out.drop()
+    lz4_decompress_into(mut out, input, start, end, limits) catch {
+        assert_eq(0, 1)
+        return
+    }
+    assert(out.eq(expected))
+}
+
+fn expect_err_kind(
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+    expected_kind: i64,
+) -> void {
+    let mut out = Bytes.new()
+    defer out.drop()
+    let got = match lz4_decompress_into(mut out, input, start, end, limits) {
+        Ok(_) => 0,
+        Err(CompressErr.Malformed) => ERR_MALFORMED,
+        Err(CompressErr.Unsupported) => ERR_UNSUPPORTED,
+        Err(CompressErr.QuotaExceeded) => ERR_QUOTA_EXCEEDED,
+        Err(_) => -1,
+    }
+    assert_eq(got, expected_kind)
+}
+
+fn verify_prefix_and_policy_matrix() -> void {
+    let limits_ok = DecompressLimits.default()
+    let payload = Bytes.from_str("kova-r24-lz4-skippable-prefix-payload-0123456789") catch { fail_bytes() }
+    defer payload.drop()
+
+    let plain_frame = lz4_compress_bytes(payload.as_slice()) catch { fail_bytes() }
+    defer plain_frame.drop()
+
+    // 1. Plain LZ4 data frame without prefix decodes normally.
+    expect_ok_slice(plain_frame.as_slice(), 0, plain_frame.len(), limits_ok, payload.as_slice())
+
+    // 2. Single valid empty skippable prefix yields the exact same output as unprefixed.
+    let empty_skip: []u8 = []
+    let mut one_empty_prefix = Bytes.with_capacity(plain_frame.len() + 16)
+    defer one_empty_prefix.drop()
+    append_skippable_frame(mut one_empty_prefix, 0, empty_skip)
+    one_empty_prefix.append_bytes(plain_frame.as_slice()) catch { assert_eq(0, 1) }
+    expect_ok_slice(one_empty_prefix.as_slice(), 0, one_empty_prefix.len(), limits_ok, payload.as_slice())
+
+    // 3. Non-empty skippable prefix is skipped properly.
+    let meta1 = Bytes.from_str("skip-meta-header-v1") catch { fail_bytes() }
+    defer meta1.drop()
+    let mut one_nonempty_prefix = Bytes.with_capacity(plain_frame.len() + 64)
+    defer one_nonempty_prefix.drop()
+    append_skippable_frame(mut one_nonempty_prefix, 5, meta1.as_slice())
+    one_nonempty_prefix.append_bytes(plain_frame.as_slice()) catch { assert_eq(0, 1) }
+    expect_ok_slice(one_nonempty_prefix.as_slice(), 0, one_nonempty_prefix.len(), limits_ok, payload.as_slice())
+
+    // 4. Multiple consecutive valid skippable prefixes (empty + non-empty + variant 15).
+    let meta2: []u8 = [0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff]
+    let mut multi_prefix = Bytes.with_capacity(plain_frame.len() + 96)
+    defer multi_prefix.drop()
+    append_skippable_frame(mut multi_prefix, 0, empty_skip)
+    append_skippable_frame(mut multi_prefix, 3, meta1.as_slice())
+    append_skippable_frame(mut multi_prefix, 15, meta2)
+    multi_prefix.append_bytes(plain_frame.as_slice()) catch { assert_eq(0, 1) }
+    expect_ok_slice(multi_prefix.as_slice(), 0, multi_prefix.len(), limits_ok, payload.as_slice())
+
+    // 5. Truncated skippable prefix header or payload returns Malformed.
+    // 5a. Truncated 6-byte prefix header (4-byte magic + only 2 bytes of size).
+    let trunc_hdr: []u8 = [0x50, 0x2a, 0x4d, 0x18, 0x04, 0x00]
+    expect_err_kind(trunc_hdr, 0, trunc_hdr.len(), limits_ok, ERR_MALFORMED)
+
+    // 5b. Skippable frame declares 16 bytes of payload, only 5 present.
+    let mut trunc_body = Bytes.with_capacity(16)
+    defer trunc_body.drop()
+    push_le32_u64(mut trunc_body, 0x184d2a52)
+    push_le32_u64(mut trunc_body, 16)
+    trunc_body.append_str("short") catch { assert_eq(0, 1) }
+    expect_err_kind(trunc_body.as_slice(), 0, trunc_body.len(), limits_ok, ERR_MALFORMED)
+
+    // 5c. Valid first skippable prefix followed by truncated second prefix.
+    let mut second_trunc = Bytes.with_capacity(32)
+    defer second_trunc.drop()
+    append_skippable_frame(mut second_trunc, 1, meta2)
+    push_le32_u64(mut second_trunc, 0x184d2a59)
+    push_le32_u64(mut second_trunc, 8)
+    push_u8(mut second_trunc, 0xaa)
+    expect_err_kind(second_trunc.as_slice(), 0, second_trunc.len(), limits_ok, ERR_MALFORMED)
+
+    // 6. First data frame window exceeds configured limit -> QuotaExceeded (with and without prefix).
+    let small_window = DecompressLimits.strict(ByteSize.b(4096), 1024, ByteSize.b(65535))
+    expect_err_kind(plain_frame.as_slice(), 0, plain_frame.len(), small_window, ERR_QUOTA_EXCEEDED)
+    expect_err_kind(one_nonempty_prefix.as_slice(), 0, one_nonempty_prefix.len(), small_window, ERR_QUOTA_EXCEEDED)
+    expect_err_kind(multi_prefix.as_slice(), 0, multi_prefix.len(), small_window, ERR_QUOTA_EXCEEDED)
+
+    // 7. First data frame declared content size exceeds configured limit -> QuotaExceeded.
+    let small_out = DecompressLimits.strict(ByteSize.b(16), 1024, ByteSize.b(65536))
+    let big_declared = build_custom_lz4_frame(payload.as_slice(), 1048576, true, 0, false)
+    defer big_declared.drop()
+    let mut prefixed_big_declared = Bytes.with_capacity(big_declared.len() + 64)
+    defer prefixed_big_declared.drop()
+    append_skippable_frame(mut prefixed_big_declared, 4, meta1.as_slice())
+    append_skippable_frame(mut prefixed_big_declared, 7, meta2)
+    prefixed_big_declared.append_bytes(big_declared.as_slice()) catch { assert_eq(0, 1) }
+    expect_err_kind(big_declared.as_slice(), 0, big_declared.len(), small_out, ERR_QUOTA_EXCEEDED)
+    expect_err_kind(prefixed_big_declared.as_slice(), 0, prefixed_big_declared.len(), small_out, ERR_QUOTA_EXCEEDED)
+
+    // 7b. Negative max_output_bytes is rejected with QuotaExceeded (never treated as unlimited).
+    let neg_out = DecompressLimits {
+        max_output_bytes: -1,
+        max_expansion_ratio: 1024,
+        max_window_bytes: 16777216,
+        max_entries: 4096,
+    }
+    expect_err_kind(one_nonempty_prefix.as_slice(), 0, one_nonempty_prefix.len(), neg_out, ERR_QUOTA_EXCEEDED)
+    let no_size_frame = build_custom_lz4_frame(payload.as_slice(), 0, false, 0, false)
+    defer no_size_frame.drop()
+    let mut prefixed_no_size = Bytes.with_capacity(no_size_frame.len() + 32)
+    defer prefixed_no_size.drop()
+    append_skippable_frame(mut prefixed_no_size, 2, meta2)
+    prefixed_no_size.append_bytes(no_size_frame.as_slice()) catch { assert_eq(0, 1) }
+    expect_err_kind(prefixed_no_size.as_slice(), 0, prefixed_no_size.len(), neg_out, ERR_QUOTA_EXCEEDED)
+
+    // 8. Unsupported non-zero dictionary ID after skippable prefixes -> Unsupported.
+    let dict_frame = build_custom_lz4_frame(
+        payload.as_slice(),
+        builtin.bitcast[u64](payload.len()),
+        true,
+        0x12345678,
+        true,
+    )
+    defer dict_frame.drop()
+    let mut prefixed_dict = Bytes.with_capacity(dict_frame.len() + 64)
+    defer prefixed_dict.drop()
+    append_skippable_frame(mut prefixed_dict, 6, meta1.as_slice())
+    append_skippable_frame(mut prefixed_dict, 11, empty_skip)
+    prefixed_dict.append_bytes(dict_frame.as_slice()) catch { assert_eq(0, 1) }
+    expect_err_kind(dict_frame.as_slice(), 0, dict_frame.len(), limits_ok, ERR_UNSUPPORTED)
+    expect_err_kind(prefixed_dict.as_slice(), 0, prefixed_dict.len(), limits_ok, ERR_UNSUPPORTED)
+
+    // 9. Non-zero start and bounded end strictly respect [start, end).
+    let mut padded = Bytes.with_capacity(multi_prefix.len() + 32)
+    defer padded.drop()
+    padded.append_str("LEAD-JUNK!") catch { assert_eq(0, 1) }
+    let range_start = padded.len()
+    padded.append_bytes(multi_prefix.as_slice()) catch { assert_eq(0, 1) }
+    let range_end = padded.len()
+    padded.append_str("TRAIL-JUNK!") catch { assert_eq(0, 1) }
+
+    expect_ok_slice(padded.as_slice(), range_start, range_end, limits_ok, payload.as_slice())
+    expect_err_kind(padded.as_slice(), range_start, range_end, small_window, ERR_QUOTA_EXCEEDED)
+
+    // Bounding `end` inside the skippable prefix must fail with Malformed even though
+    // extra bytes exist in the backing slice after `end`.
+    let mut bounded_trunc = Bytes.with_capacity(64)
+    defer bounded_trunc.drop()
+    bounded_trunc.append_str("PREFIX:") catch { assert_eq(0, 1) }
+    let bstart = bounded_trunc.len()
+    append_skippable_frame(mut bounded_trunc, 8, meta1.as_slice())
+    let full_skip_end = bounded_trunc.len()
+    bounded_trunc.append_bytes(plain_frame.as_slice()) catch { assert_eq(0, 1) }
+    // Cut 3 bytes before the skippable payload finishes.
+    expect_err_kind(bounded_trunc.as_slice(), bstart, full_skip_end - 3, limits_ok, ERR_MALFORMED)
+}
+
+@test("R24-06-A LZ4 validates the first data frame after skippable prefixes")
+fn test_r24_lz4_skippable_prefix_policy() -> void {
+    verify_prefix_and_policy_matrix()
+}
+
+@test("R24-06-A LZ4 native and pure modes enforce identical prefix and first-frame policies")
+fn test_r24_lz4_native_pure_policy_parity() -> void {
+    let had_native = (unsafe(ffi) { keel_rt_compress_caps() } & 4) != 0
+    verify_prefix_and_policy_matrix()
+    if had_native {
+        unsafe(ffi) { keel_rt_set_env("KEEL_COMPRESS_DISABLE_NATIVE", "1") }
+        assert_eq(unsafe(ffi) { keel_rt_compress_caps() } & 4, 0)
+        verify_prefix_and_policy_matrix()
+        unsafe(ffi) { keel_rt_set_env("KEEL_COMPRESS_DISABLE_NATIVE", "0") }
+        assert_eq(unsafe(ffi) { keel_rt_compress_caps() } & 4, 4)
+    }
+}
+
+fn main() -> i64 {
+    verify_prefix_and_policy_matrix()
+    println("PASS R24-06-A LZ4 skippable prefix & first data frame policy validation")
+    return 0
+}
