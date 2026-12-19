@@ -4,6 +4,7 @@ package std.collections
 
 import std.contracts.collections.{spec_slice_range_valid}
 
+import std.mem.{BitwiseCopy}
 import std.mem.buffer
 
 // The initialized prefix owns its elements until removal, clear, or drop.
@@ -636,6 +637,43 @@ impl[T] Vec[T] {
             assert_msg(false, "Vec index out of bounds")
         }
         return self.read(index)
+    }
+}
+
+// Stage1 does not enforce imported impl bounds at every call site. Reflect
+// the element type to prevent accidental duplication of owning values.
+struct VecCopySlot[T] { value: T }
+
+impl[T: BitwiseCopy] Vec[T] {
+    @inline(always)
+    @no_suspend
+    fn require_copy_scalar(self) -> void {
+        comptime for slot in meta.fields(comptime VecCopySlot[T]) {
+            comptime if !slot.is_numeric && !slot.is_bool {
+                assert_msg(false, "Vec block copy requires numeric or boolean elements")
+            }
+        }
+    }
+
+    /// Append numeric or boolean elements in one block. Rebase a borrowed
+    /// subslice if growth moves it.
+    @no_suspend
+    pub fn extend_from_slice(mut self, src: []T) -> void {
+        self.require_copy_scalar()
+        let n = src.len()
+        if n == 0 { return }
+        let stride = contiguous_stride[T]()
+        let used = self.count * stride
+        let mut source = unsafe { builtin.lossy_to[i64](builtin.addr(src.as_ptr())) }
+        if n > self.capacity() - self.count {
+            let old = self.data
+            self.grow_slow(n)
+            if source >= old && source < old + used {
+                source = self.data + (source - old)
+            }
+        }
+        buffer_copy(self.data + used, source, n * stride)
+        self.count += n
     }
 }
 
