@@ -98,6 +98,7 @@ fn main() -> i64 {
         fetch_fixture_dir(fs, "digest")
         test_fetch_validation(); test_fetch_unc_cache_path(); test_fetch_digest(root + "/digest"); test_fetch_sealing(root, fs); test_fetch_manifest(); test_fetch_locks(root, fs); test_fetch_cache_roots(root)
         test_fetch_paths(root, fs); test_fetch_symlinks(root, fs); test_fetch_git(root, fs); test_fetch_cache_git(root, fs)
+        test_fetch_checkout_failures(root, fs)
         test_fetch_cache_parent_resolution(root, fs)
     }
     println("build fetch conformance PASS"); return 0
@@ -494,4 +495,66 @@ fn test_fetch_cache_git(root: String, fs: BuildCacheFs) {
     let opted = fetch_must(load_dependency_sources(app)); defer loaded_dependency_sources_destroy(opted)
     let expected = root + "/cache-parent/home/.cache/kova/p/"
     assert_msg(build_text_starts(opted.sources.index_get(0).root, expected), "offline opt-in uses platform cache root without remote")
+}
+
+fn test_fetch_checkout_failures(root: String, fs: BuildCacheFs) {
+    let handle = unsafe { keel_fs_os_open(root) }; defer { unsafe { keel_fs_os_destroy(handle) } }
+    let chmod_cleanup = Vec[String].new(); defer chmod_cleanup.drop()
+    fetch_fixture_dir(fs, "checkout-fail/app")
+    defer {
+        chmod_cleanup.clear(); chmod_cleanup.push("-R"); chmod_cleanup.push("u+w"); chmod_cleanup.push(root + "/checkout-fail")
+        fetch_fixture_command("chmod", chmod_cleanup)
+        fetch_remove_tree(root, fs, handle, "checkout-fail", 0)
+    }
+    fetch_fixture_dir(fs, "checkout-fail/readonly-cache")
+    fetch_fixture_dir(fs, "checkout-fail/git-fail-cache")
+    fetch_fixture_dir(fs, "checkout-fail/meta-fail-cache")
+    fetch_fixture_dir(fs, "checkout-fail/meta-bin")
+    let repo = root + "/repo"
+    let v1_rev = fetch_fixture_git_revision(repo, "v1")
+    let placeholder_hash = "blake3-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let app = root + "/checkout-fail/app"
+    let online = FetchOptions { update: false, offline: false }
+    let old_kova = fetch_test_env("KOVA_CACHE_DIR", "")
+    defer { let _old = fetch_test_env("KOVA_CACHE_DIR", old_kova) }
+
+    // Cache root open/creation failure when cache path is a regular file.
+    fetch_write(fs, "checkout-fail/app/mod.kova", fetch_fixture_git_manifest(v1_rev, placeholder_hash))
+    fetch_write(fs, "checkout-fail/cache-file", "not a cache directory")
+    let _file_cache = fetch_test_env("KOVA_CACHE_DIR", root + "/checkout-fail/cache-file")
+    fetch_bad(fetch_dependencies(app, online), "cannot create Git cache")
+    assert_msg(!fs.exists("checkout-fail/app/kova.lock"), "cache root open failure does not publish lock")
+    assert_msg(fetch_fixture_read(fs, "checkout-fail/cache-file") == "not a cache directory", "cache file remains intact")
+
+    // Staging directory creation failure in a read-only cache root.
+    let readonly_cache = root + "/checkout-fail/readonly-cache"
+    let args = Vec[String].new(); defer args.drop()
+    args.push("0555"); args.push(readonly_cache); fetch_fixture_command("chmod", args)
+    let _ro_cache = fetch_test_env("KOVA_CACHE_DIR", readonly_cache)
+    fetch_bad(fetch_dependencies(app, online), "cannot create fetch staging directory")
+    assert_msg(unsafe { keel_fs_os_read_dir(handle, "checkout-fail/readonly-cache") } == "", "staging failure leaves cache root empty")
+    args.clear(); args.push("0755"); args.push(readonly_cache); fetch_fixture_command("chmod", args)
+
+    // Git checkout failure removes staging via the single reused cache handle before fs.destroy().
+    let missing_rev = "0000000000000000000000000000000000000000"
+    fetch_write(fs, "checkout-fail/app/mod.kova", fetch_fixture_git_manifest(missing_rev, placeholder_hash))
+    let _git_cache = fetch_test_env("KOVA_CACHE_DIR", root + "/checkout-fail/git-fail-cache")
+    fetch_bad(fetch_dependencies(app, online), "Git command failed")
+    assert_msg(unsafe { keel_fs_os_read_dir(handle, "checkout-fail/git-fail-cache") } == "", "failed Git checkout removes staging directory")
+    assert_msg(!fs.exists("checkout-fail/app/kova.lock"), "failed Git checkout does not publish lock")
+
+    // Git metadata cleanup failure reports an error and does not publish the package.
+    fetch_write(fs, "checkout-fail/app/mod.kova", fetch_fixture_git_manifest(v1_rev, placeholder_hash))
+    let real_path = env_or("PATH", "")
+    let old_real_path = fetch_test_env("KOVA_TEST_REAL_PATH", real_path)
+    defer { let _old = fetch_test_env("KOVA_TEST_REAL_PATH", old_real_path) }
+    fetch_write(fs, "checkout-fail/meta-bin/git",
+        "#!/bin/sh\nPATH=\"$KOVA_TEST_REAL_PATH\" git \"$@\"\nstatus=$?\nif [ \"$status\" -eq 0 ]; then\n  dir=\"\"\n  prev=\"\"\n  is_checkout=0\n  for arg in \"$@\"; do\n    if [ \"$prev\" = \"-C\" ]; then dir=\"$arg\"; fi\n    if [ \"$arg\" = \"checkout\" ]; then is_checkout=1; fi\n    prev=\"$arg\"\n  done\n  if [ \"$is_checkout\" -eq 1 ] && [ -n \"$dir\" ] && [ -d \"$dir/.git\" ]; then\n    chmod 0555 \"$dir/.git\"\n  fi\nfi\nexit \"$status\"\n")
+    args.clear(); args.push("0755"); args.push(root + "/checkout-fail/meta-bin/git"); fetch_fixture_command("chmod", args)
+    let old_path = fetch_test_env("PATH", root + "/checkout-fail/meta-bin:" + real_path)
+    defer { let _old = fetch_test_env("PATH", old_path) }
+    let _meta_cache = fetch_test_env("KOVA_CACHE_DIR", root + "/checkout-fail/meta-fail-cache")
+    fetch_bad(fetch_dependencies(app, online), "cannot remove Git metadata")
+    assert_msg(!fs.exists("checkout-fail/app/kova.lock"), "Git metadata cleanup failure does not publish lock")
+    assert_msg(!fs.exists("checkout-fail/meta-fail-cache/p"), "Git metadata cleanup failure does not publish package")
 }
