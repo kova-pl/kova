@@ -421,6 +421,26 @@ fn expand_select(a: AstArena, hir: TypedHir, node: AstNode) -> u32 {
     return select_block(a, span, stmts, dispatch)
 }
 
+// A parenthesized literal expression such as (4.0 / 3.0) can acquire
+// its precision from the other operand, just like a single float literal.
+fn hir_float_literals(hir: TypedHir, id: ExprId) -> bool {
+    let e = hir.exprs.index_get(hir_i64(id))
+    if e.kind == HIR_EXPR_FLOAT { return true }
+    return e.kind == HIR_EXPR_BINARY && hir.pool.is_float(e.type_id) &&
+        hir_float_literals(hir, e.data1) && hir_float_literals(hir, e.data2)
+}
+
+fn hir_set_literal_precision(hir: TypedHir, id: ExprId, ty: TypeId) {
+    let mut e = hir.exprs.index_get(hir_i64(id))
+    if e.kind == HIR_EXPR_BINARY {
+        hir_set_literal_precision(hir, e.data1, ty)
+        hir_set_literal_precision(hir, e.data2, ty)
+    }
+    e.type_id = ty
+    let mut exprs = hir.exprs
+    exprs.index_set(hir_i64(id), e)
+}
+
 pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
               ctx: HirResolveContext, st_in: FnCheckState, node_id: u32, expected: TypeId) -> (ExprId, FnCheckState) {
     let mut st = st_in
@@ -796,6 +816,15 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             let mut es = hir.exprs
             es.index_set(hir_i64(rhs), rex)
             rty = lty
+        }
+        if lty != rty && hir.pool.is_float(lty) && hir.pool.is_float(rty) {
+            if hir_float_literals(hir, lhs) {
+                hir_set_literal_precision(hir, lhs, rty)
+                lty = rty
+            } else if hir_float_literals(hir, rhs) {
+                hir_set_literal_precision(hir, rhs, lty)
+                rty = lty
+            }
         }
         let is_cmp = op == TOK_EQEQ || op == TOK_NE || op == 60 || op == 62 || op == TOK_LE || op == TOK_GE
         let is_log = op == TOK_ANDAND || op == TOK_OROR
