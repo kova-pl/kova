@@ -30,6 +30,42 @@ namespace keel::pir {
 
 using namespace keel::cbpir;
 
+namespace {
+
+bool resolve_cbpir_strtab_span(const char* strtab, size_t strtab_len,
+                               uint64_t off, uint32_t len, bool require_nul,
+                               std::string_view& out) noexcept {
+    const uint64_t table_len = static_cast<uint64_t>(strtab_len);
+    const uint64_t span_len = static_cast<uint64_t>(len);
+    if (require_nul) {
+        if (off >= table_len || span_len >= table_len - off || !strtab) {
+            return false;
+        }
+        const size_t base = static_cast<size_t>(off);
+        const size_t n = static_cast<size_t>(span_len);
+        if (strtab[base + n] != '\0') {
+            return false;
+        }
+        out = std::string_view(strtab + base, n);
+        return true;
+    }
+    if (off > table_len || span_len > table_len - off) {
+        return false;
+    }
+    if (span_len == 0u) {
+        out = std::string_view{};
+        return true;
+    }
+    if (!strtab) {
+        return false;
+    }
+    out = std::string_view(strtab + static_cast<size_t>(off),
+                           static_cast<size_t>(span_len));
+    return true;
+}
+
+} // namespace
+
 bool PirLowerer::coerce_val(FnCtx& fctx, const PirVal& in, uint32_t dst_type_id,
                             PirVal& out, std::string& err) {
     // Convert raw C-string pointers (e.g., $isolate.native_trap.message) to %keel.text when needed.
@@ -1343,21 +1379,27 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         const auto& c = view_.consts[ins.op0];
         uint32_t tid = (ins.type_id != CBPIR_NONE) ? ins.type_id : c.type_id;
         if (types_.is_text(tid)) {
-            if (c.bits_or_off + c.len_or_hi > view_.strtab_len) {
+            std::string_view raw;
+            if (!resolve_cbpir_strtab_span(view_.strtab, view_.strtab_len,
+                                           c.bits_or_off, c.len_or_hi,
+                                           /*require_nul=*/false, raw)) {
                 err = "cbpir: string constant out of strtab bounds";
                 return false;
             }
-            std::string_view raw(view_.strtab + c.bits_or_off, c.len_or_hi);
             record_ssa({make_keel_text_constant(raw), tid, 0});
             return true;
         }
         if (const auto* ctr = types_.raw_type(tid);
             ctr && (ctr->kind == CBPIR_TY_PTR || ctr->kind == CBPIR_TY_PTR_MUT)) {
             const auto* pte = types_.raw_type(ctr->first);
-            if (pte && pte->kind == CBPIR_TY_U8 && c.len_or_hi > 0u &&
-                c.bits_or_off + c.len_or_hi < view_.strtab_len &&
-                view_.strtab[c.bits_or_off + c.len_or_hi] == '\0') {
-                std::string_view raw(view_.strtab + c.bits_or_off, c.len_or_hi);
+            if (pte && pte->kind == CBPIR_TY_U8 && c.len_or_hi > 0u) {
+                std::string_view raw;
+                if (!resolve_cbpir_strtab_span(view_.strtab, view_.strtab_len,
+                                               c.bits_or_off, c.len_or_hi,
+                                               /*require_nul=*/true, raw)) {
+                    err = "cbpir: c-string constant out of strtab bounds or missing NUL terminator";
+                    return false;
+                }
                 record_ssa({get_c_string_global(raw), tid, 0});
                 return true;
             }
@@ -1719,7 +1761,10 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         if (!eval_val(fctx, targs[2].payload, index, err)) return false;
         llvm::Value* base_ptr = addr.v->getType()->isPointerTy()
             ? addr.v : builder_.CreateIntToPtr(addr.v, types_.ptr_type());
-        llvm::Value* widx = builder_.CreateIntCast(index.v, types_.word_type(), false);
+        llvm::Value* widx = builder_.CreateIntCast(
+            index.v,
+            types_.word_type(),
+            !types_.is_unsigned(index.type_id));
         const bool verified = (ins.flags & CBPIR_IF_VERIFIED) != 0u;
         llvm::Value* gep = verified ? builder_.CreateInBoundsGEP(elem_ty, base_ptr, {widx})
                                     : builder_.CreateGEP(elem_ty, base_ptr, {widx});

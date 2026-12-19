@@ -6,7 +6,7 @@ import stage1.direct_common.direct_cbpir.{
     CbpirCursor, direct_fn_uses_large_agg_abi, direct_is_large_kova_agg, enum_tag_size,
 }
 import stage1.direct_common.direct_types.{DirectAbi, DirectError, align_up, i64_to_u32, u32_to_i64}
-import stage1.direct_aarch64.arm64_isa.{CodeBuf, FP, FReg, Reg, SP, X14}
+import stage1.direct_aarch64.arm64_isa.{CodeBuf, FP, FReg, Reg, SP, X14, X16}
 import stage1.pir.cbpir_format.{
     CBPIR_FN_COMPACT_RESULT, CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY,
     CBPIR_NONE, CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION,
@@ -180,9 +180,23 @@ pub fn abi_stack(leaves: DomainVec[AbiLeaf], mac: bool, is_ret: bool) -> i64 {
     return align_up(stack, 16)
 }
 
+// Adjusts SP by `size` bytes (`reserve = true` subtracts, `false` adds).
+// Adjustments up to 16,777,215 bytes (hi <= 4095) use 1-2 immediate ADD/SUB
+// instructions with zero scratch registers. Larger adjustments materialize the
+// signed delta in scratch register X16 (preserving X0..X8 and callee-saved
+// registers) and apply `add_ext_sp`.
 pub fn adjust_sp(code: CodeBuf, size: i64, reserve: bool) {
-    let hi = i64_to_u32(size / 4096)
-    let lo = i64_to_u32(size % 4096)
+    if size <= 0 { return }
+    let hi_i64 = size / 4096
+    let lo_i64 = size % 4096
+    if hi_i64 > 4095 {
+        let delta = if reserve { -size } else { size }
+        code.mov_imm64(X16, delta)
+        code.add_ext_sp(SP, SP, X16)
+        return
+    }
+    let hi = i64_to_u32(hi_i64)
+    let lo = i64_to_u32(lo_i64)
     if reserve {
         if hi > 0 { code.sub_imm(SP, SP, hi, true, true) }
         if lo > 0 { code.sub_imm(SP, SP, lo, false, true) }

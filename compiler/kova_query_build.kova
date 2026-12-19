@@ -2222,7 +2222,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     if need_objects && !no_cache && !str_eq(cas_root, "") {
         if let Ok(cas) = build_cas_open(cas_root) { build_cas_close(cas) }
     }
-    let need_artifacts = need_objects || !str_eq(emit_cbpir_path, "")
+    let emit_llvm = driver_has_option(plan, "--emit-llvm")
+    let need_artifacts = need_objects || !str_eq(emit_cbpir_path, "") || emit_llvm
     let cfg = QbuildBackendConfig {
         obs_mode: obs_mode, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
@@ -2256,9 +2257,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     exec_opts.emit_artifacts = need_artifacts
     exec_opts.entry_pkg_id = qdb_i64(graph.entry_pkg_id)
     exec_opts.cache_dir = if inspect || metadata || ends_with(input, ".bmeta") { "" } else { qdb_cache_dir }
-    // Reachability needs every package blob. Read and verify cache hits
-    // on the DAG workers instead of reopening them serially at link time.
-    exec_opts.lazy_bpir = !whole_program_prune && str_eq(emit_cbpir_path, "")
+    // Any artifact-producing build needs verified BPIR blobs. Eagerly hydrate
+    // and validate cache hits on DAG workers so corrupt .bpir files fall back
+    // to cold recompilation instead of failing late during object collection,
+    // while keeping lazy BPIR hydration for pure check commands.
+    exec_opts.lazy_bpir = !need_artifacts
     if need_objects && !whole_program_prune {
         exec_opts.has_lower_cb = true
         exec_opts.lower_cb = qbuild_lower_pkg_cb
@@ -2330,6 +2333,27 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         qbuild_write_file_bytes(emit_cbpir_path, entry_art.cbpir_bytes) catch werr { return qbuild_err(werr) }
     }
     if plan.command == "check" {
+        if emit_llvm {
+            let entry_art = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
+            if !entry_art.has_artifact { return qbuild_err("missing CBPIR artifact for --emit-llvm") }
+            let ll_target = LilTarget {
+                kind: if is_wasm_target { 2 } else { 1 },
+                triple: target_triple,
+                data_layout: "",
+            }
+            let ll_res = lil_lower_pir_blob_to_ll(entry_art.cbpir_bytes, LilLowerOptions {
+                target: ll_target,
+                entry: !shared && !export_only,
+                line_tables: false,
+                optimized: opt_level > 0,
+                size_level: opt_level,
+                split_dwarf_name: "",
+                export_only: export_only,
+                package_object: false,
+            })
+            if ll_res.diagnostic != "" { return qbuild_err(ll_res.diagnostic) }
+            println(ll_res.ll)
+        }
         if inspect || metadata {
             let pid = qdb_i64(graph.entry_pkg_id)
             let he = db.pkg_hirs.index_get(pid)

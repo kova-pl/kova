@@ -39,7 +39,7 @@ pub struct LocalSlot {
     pub name_sym: u32, pub slot_off: i32, pub type_id: u32, pub size: i64,
     pub is_float: bool, pub is_signed: bool, pub is_ptr_indirect: bool,
 }
-pub struct CleanupEntry { pub defer_block: u32, pub is_errdefer: bool }
+pub struct CleanupEntry { pub defer_block: u32, pub is_errdefer: bool, pub fmt_buf_slot: Option[i32] }
 pub struct LoopLabels { pub cleanup_depth: i64, pub cont_lbl: u32, pub break_lbl: u32 }
 pub struct PhiIncoming {
     pub pred_blk: u32, pub succ_blk: u32, pub phi_slot: i32, pub val_id: u32,
@@ -846,12 +846,24 @@ pub fn emit_slice_len_op(cur: CbpirCursor, mut fctx: FnLowerCtx,
     return Ok(EvalVal { op: fctx.ra.finish_gp_result(fctx.code, dst, 8, false), type_id: res_tid })
 }
 
+fn normalize_int_width_into(code: CodeBuf, dst: Reg, src: Reg, width: i64, is_signed: bool) {
+    if width == 1 { if is_signed { code.sxtb(dst, src) } else { code.uxtb(dst, src) } }
+    else if width == 2 { if is_signed { code.sxth(dst, src) } else { code.uxth(dst, src) } }
+    else if width == 4 { if is_signed { code.sxtw(dst, src) } else { code.uxtw(dst, src) } }
+}
+
 pub fn emit_ptr_indexed_place(cur: CbpirCursor, mut fctx: FnLowerCtx,
                               base_v: EvalVal, idx_v: EvalVal,
                               elem_tid: u32) -> Result[PlaceAddr, DirectError] {
     let el = cur.type_layout(elem_tid)?
+    let idx_l = cur.type_layout(idx_v.type_id)?
     let br = fctx.ra.materialize_gp(fctx.code, base_v.op, X16)
-    let ir = fctx.ra.materialize_gp(fctx.code, idx_v.op, X3)
+    let mut ir = fctx.ra.materialize_gp(fctx.code, idx_v.op, X8)
+    if idx_l.size == 1 || idx_l.size == 2 || idx_l.size == 4 {
+        fctx.ra.clobber_gp(X8)
+        normalize_int_width_into(fctx.code, X8, ir, idx_l.size, idx_l.is_signed)
+        ir = X8
+    }
     let addr_r = fctx.ra.alloc_gp() ?? X16
     fctx.ra.clobber_gp(addr_r)
     if el.size == 1 { fctx.code.add_reg(addr_r, br, ir, true) } else {

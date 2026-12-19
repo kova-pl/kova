@@ -15,6 +15,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_ADD, CBPIR_OP_ALLOCA, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
     CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_FN_ADDR,
     CBPIR_OP_LOAD, CBPIR_OP_NE, CBPIR_OP_PARAM, CBPIR_OP_SIZEOF, CBPIR_OP_STORE,
+    CBPIR_OP_UNREACHABLE,
     CbpirField, CbpirFuncDecl, CbpirInternPool, cbpir_decode_to_pool,
 }
 import stage1.pir.pir_coro_frame.{
@@ -23,7 +24,7 @@ import stage1.pir.pir_coro_frame.{
     CORO_HDR_STATE, CORO_HDR_SUSPEND_PT, CTX_FLD_ACTIVE_FRAME, CTX_FLD_FRAME_HEAD,
     CoroAbiTypes, CoroSplitAbiFacts, PirCoroPlan, CoroRtFns, KEEL_CORO_HDR_HAS_DEFER, KEEL_CORO_HDR_PINNED,
     RawPodBuilder, cf_i64, cf_u32, coro_build_plan_with_abi, coro_collect_split_abi_facts,
-    coro_declare_rt_fns, coro_inst_is_suspend_point_with_abi, coro_intern_abi_types,
+    coro_declare_extern, coro_declare_rt_fns, coro_inst_is_suspend_point_with_abi, coro_intern_abi_types,
     coro_intern_ptr_mut, coro_is_void_ty,
 }
 import stage1.pir.pir_coro_destroy.{coro_emit_sl_destroy}
@@ -128,9 +129,34 @@ fn declare_sl_step(pool: CbpirInternPool, abi: CoroAbiTypes, orig_fd: CbpirFuncD
     return Ok(fid)
 }
 
+fn declare_fatal_trap_fn(pool: CbpirInternPool, abi: CoroAbiTypes) -> Result[u32, String] {
+    let p1 = DomainVec[u32].with_capacity(1)
+    defer p1.drop()
+    p1.push(abi.t_ptr_u8)
+    return coro_declare_extern(pool, "keel_rt_fatal_trap", p1, abi.t_void)
+}
+
+fn emit_alloc_fail_trap(pool: CbpirInternPool, abi: CoroAbiTypes, b: RawPodBuilder,
+                        fatal_trap_fn: u32, msg: String) -> Result[void, String] {
+    let trap_fd = pool.funcs.index_get(cf_i64(fatal_trap_fn))
+    let msg_tid = if trap_fd.params_len > 0 {
+        pool.fields.index_get(cf_i64(trap_fd.params_start)).type_id
+    } else {
+        abi.t_ptr_u8
+    }
+    let msg_val = b.c_cstr(pool, msg, msg_tid)?
+    let targs = DomainVec[u32].with_capacity(1)
+    defer targs.drop()
+    targs.push(msg_val)
+    let _ = b.call_fn(pool, fatal_trap_fn, targs, abi.t_void, true)?
+    let _ = b.emit_void(CBPIR_OP_UNREACHABLE, 0, abi.t_void, 0, 0, 0)
+    b.mark_term()
+    return Ok(void)
+}
+
 fn emit_sl_init(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                 plan: PirCoroPlan, sl_init_fn: u32, sl_resume_fn: u32,
-                sl_destroy_fn: u32) -> Result[void, String] {
+                sl_destroy_fn: u32, fatal_trap_fn: u32) -> Result[void, String] {
     let orig_fd = pool.funcs.index_get(cf_i64(plan.fn_id))
     let fn_name = pool.sym_str(orig_fd.name_sym)
     let plen = cf_i64(orig_fd.params_len)
@@ -154,12 +180,20 @@ fn emit_sl_init(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     let raw = if alloc_ret_tid != abi.t_ptr_void {
         b.emit(CBPIR_OP_CAST, 0, abi.t_ptr_void, raw_call, 0, 0)
     } else { raw_call }
+
+    let c_null = b.c_scalar(pool, 0, abi.t_ptr_void)?
+    let alloc_ok_bb = b.new_block(); let alloc_fail_bb = b.new_block()
+    b.branch(b.emit(CBPIR_OP_NE, 0, abi.t_bool, raw, c_null, 0), alloc_ok_bb, alloc_fail_bb, abi.t_void)
+
+    b.set_block(alloc_fail_bb)
+    emit_alloc_fail_trap(pool, abi, b, fatal_trap_fn, "coroutine frame allocation failed")?
+
+    b.set_block(alloc_ok_bb)
     let fp = b.emit(CBPIR_OP_BITCAST, 0, plan.frame_ptr_type_id, raw, 0, 0)
 
     b.store_field(fp, CORO_HDR_RESUME_FN, abi.t_ptr_void, abi.t_ptr_ptr_void, b.emit(CBPIR_OP_FN_ADDR, 0, abi.t_ptr_void, sl_resume_fn, CBPIR_NONE, 0), abi.t_void)
     b.store_field(fp, CORO_HDR_DESTROY_FN, abi.t_ptr_void, abi.t_ptr_ptr_void, b.emit(CBPIR_OP_FN_ADDR, 0, abi.t_ptr_void, sl_destroy_fn, CBPIR_NONE, 0), abi.t_void)
 
-    let c_null = b.c_scalar(pool, 0, abi.t_ptr_void)?
     let link_bb = b.new_block(); let null_bb = b.new_block(); let rest_bb = b.new_block()
     b.branch(b.emit(CBPIR_OP_NE, 0, abi.t_bool, p_ctx, c_null, 0), link_bb, null_bb, abi.t_void)
 
@@ -205,7 +239,7 @@ fn emit_sl_init(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
 }
 
 fn emit_sync_wrapper(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
-                     plan: PirCoroPlan, sl_init_fn: u32) -> Result[void, String] {
+                     plan: PirCoroPlan, sl_init_fn: u32, fatal_trap_fn: u32) -> Result[void, String] {
     let orig_fd = pool.funcs.index_get(cf_i64(plan.fn_id))
     let plen = cf_i64(orig_fd.params_len)
     let ret_void = coro_is_void_ty(pool, plan.ret_type_id)
@@ -220,6 +254,14 @@ fn emit_sync_wrapper(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     let ctx_ptr = if ctx_ret_tid != abi.t_ptr_void {
         b.emit(CBPIR_OP_CAST, 0, abi.t_ptr_void, ctx_call, 0, 0)
     } else { ctx_call }
+
+    let ctx_ok_bb = b.new_block(); let ctx_fail_bb = b.new_block()
+    b.branch(b.emit(CBPIR_OP_NE, 0, abi.t_bool, ctx_ptr, c_null, 0), ctx_ok_bb, ctx_fail_bb, abi.t_void)
+
+    b.set_block(ctx_fail_bb)
+    emit_alloc_fail_trap(pool, abi, b, fatal_trap_fn, "coroutine sync context allocation failed")?
+
+    b.set_block(ctx_ok_bb)
     let out_slot = if ret_void { CBPIR_NONE } else { b.emit(CBPIR_OP_ALLOCA, 0, plan.ret_ptr_type_id, 0, 0, 0) }
     let out_void = if ret_void { c_null } else { b.emit(CBPIR_OP_BITCAST, 0, abi.t_ptr_void, out_slot, 0, 0) }
     let init_args = DomainVec[u32].with_capacity(plen + 2); defer init_args.drop()
@@ -234,15 +276,16 @@ fn emit_sync_wrapper(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     init_args.push(out_void)
     let frame = b.call_fn(pool, sl_init_fn, init_args, abi.t_ptr_void, false)?
 
-    let run_bb = b.new_block(); let ret_bb = b.new_block()
-    b.branch(b.emit(CBPIR_OP_NE, 0, abi.t_bool, frame, c_null, 0), run_bb, ret_bb, abi.t_void)
+    let run_bb = b.new_block(); let init_fail_bb = b.new_block()
+    b.branch(b.emit(CBPIR_OP_NE, 0, abi.t_bool, frame, c_null, 0), run_bb, init_fail_bb, abi.t_void)
+
+    b.set_block(init_fail_bb)
+    emit_alloc_fail_trap(pool, abi, b, fatal_trap_fn, "coroutine frame initialization failed")?
+
     b.set_block(run_bb)
     let bargs = DomainVec[u32].with_capacity(2); defer bargs.drop()
     bargs.push(ctx_ptr); bargs.push(frame)
     let _ = b.call_fn(pool, rt.fn_block_on, bargs, abi.t_void, true)?
-    b.jump(ret_bb, abi.t_void)
-
-    b.set_block(ret_bb)
     let fargs = DomainVec[u32].with_capacity(1); defer fargs.drop()
     fargs.push(ctx_ptr)
     let _ = b.call_fn(pool, rt.fn_ctx_free, fargs, abi.t_void, true)?
@@ -326,6 +369,7 @@ pub fn pir_coro_split_pool_with_abi_facts(pool: CbpirInternPool, mod_flags: u32)
 
     let abi = coro_intern_abi_types(pool)?
     let rt = coro_declare_rt_fns(pool, abi)?; defer rt.destroy()
+    let fatal_trap_fn = declare_fatal_trap_fn(pool, abi)?
     let sl_init_map = DomainVec[u32].with_capacity(orig_fn_count + 1); defer sl_init_map.drop()
     let sl_vinit_map = DomainVec[u32].with_capacity(orig_fn_count + 1); defer sl_vinit_map.drop()
     let sl_cinit_map = DomainVec[u32].with_capacity(orig_fn_count + 1); defer sl_cinit_map.drop()
@@ -384,13 +428,13 @@ pub fn pir_coro_split_pool_with_abi_facts(pool: CbpirInternPool, mod_flags: u32)
         }
         let fd = pool.funcs.index_get(fi)
         let plan = coro_build_plan_with_abi(pool, abi, cf_u32(fi), fd.pod_index, may_susp, abi_facts)?; defer plan.destroy()
-        emit_sl_init(pool, abi, rt, plan, sl_init_fn, sl_res, sl_destroy_map.index_get(fi))?
+        emit_sl_init(pool, abi, rt, plan, sl_init_fn, sl_res, sl_destroy_map.index_get(fi), fatal_trap_fn)?
         if vinit_fn != CBPIR_NONE { emit_sl_vinit_forwarder(pool, abi, vinit_fn, sl_init_fn)? }
         let cinit_fn = sl_cinit_map.index_get(fi)
         if cinit_fn != CBPIR_NONE { emit_sl_vinit_forwarder(pool, abi, cinit_fn, sl_init_fn)? }
         coro_emit_sl_resume(pool, abi, rt, plan, sl_res, may_susp, sl_init_map)?
         coro_emit_sl_destroy(pool, abi, rt, plan, sl_destroy_map.index_get(fi), may_susp, sl_init_map)?
-        emit_sync_wrapper(pool, abi, rt, plan, sl_init_fn)?
+        emit_sync_wrapper(pool, abi, rt, plan, sl_init_fn, fatal_trap_fn)?
     }
 
     let mut funcs_mut = pool.funcs

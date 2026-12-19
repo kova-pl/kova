@@ -37,6 +37,10 @@ pub const IMAGE_SCN_MEM_EXECUTE: u64 = 0x20000000
 pub const IMAGE_SCN_MEM_READ: u64 = 0x40000000
 pub const IMAGE_SCN_MEM_WRITE: u64 = 0x80000000
 
+pub const COFF_U32_MAX: i64 = 4294967295
+pub const COFF_MAX_SECTIONS: i64 = 65279
+pub const COFF_RELOC_OVERFLOW_THRESHOLD: i64 = 65535
+
 const IMAGE_SYM_CLASS_EXTERNAL: u64 = 2
 const IMAGE_SYM_CLASS_STATIC: u64 = 3
 const IMAGE_SYM_DTYPE_FUNCTION: u64 = 0x20
@@ -69,6 +73,26 @@ pub struct CoffSymbolDef {
     pub is_local: bool,
 }
 
+pub struct CoffSectionLayoutInput {
+    pub raw_size: i64,
+    pub reloc_count: i64,
+}
+
+pub struct CoffSectionLayout {
+    pub raw_size: u64,
+    pub raw_offset: u64,
+    pub reloc_offset: u64,
+    pub reloc_overflow: bool,
+    pub reloc_header_count: u64,
+    pub reloc_overflow_count: u64,
+}
+
+pub struct CoffObjectLayout {
+    pub symtab_offset: u64,
+    pub num_symbols: u64,
+    pub strtab_len: u64,
+}
+
 struct CoffRelocEntry {
     offset: i64,
     target: String,
@@ -86,6 +110,117 @@ struct CoffSection {
     reloc_offset: i64,
 }
 
+pub fn coff_checked_u32(value: i64) -> Result[u64, ElfError] {
+    if value < 0 || value > COFF_U32_MAX {
+        return Err(ElfError.TooLarge)
+    }
+    return Ok(builtin.lossy_to[u64](value))
+}
+
+pub fn coff_checked_u32_u64(value: u64) -> Result[u64, ElfError] {
+    if value > builtin.lossy_to[u64](COFF_U32_MAX) {
+        return Err(ElfError.TooLarge)
+    }
+    return Ok(value)
+}
+
+pub fn coff_overflow_reloc_count(reloc_count: i64) -> Result[u64, ElfError] {
+    if reloc_count < 0 || reloc_count >= COFF_U32_MAX {
+        return Err(ElfError.TooLarge)
+    }
+    return Ok(builtin.lossy_to[u64](reloc_count + 1))
+}
+
+pub fn coff_align4_u32(offset: i64) -> Result[i64, ElfError] {
+    if offset < 0 || offset > COFF_U32_MAX {
+        return Err(ElfError.TooLarge)
+    }
+    let pad = (4 - offset % 4) % 4
+    if pad > COFF_U32_MAX - offset {
+        return Err(ElfError.TooLarge)
+    }
+    return Ok(offset + pad)
+}
+
+pub fn coff_validate_reloc_offset(offset: i64, sec_size: i64, width: i64) -> Result[u64, ElfError] {
+    if width <= 0 || sec_size < width || offset < 0 || offset > sec_size - width {
+        return Err(ElfError.InvalidRelocation)
+    }
+    return coff_checked_u32(offset)
+}
+
+pub fn coff_compute_object_layout(
+    section_inputs: DomainVec[CoffSectionLayoutInput],
+    num_symbols: i64,
+    strtab_len: i64,
+    out_sections: DomainVec[CoffSectionLayout],
+) -> Result[CoffObjectLayout, ElfError] {
+    out_sections.clear()
+    let num_sections = section_inputs.len()
+    if num_sections < 0 || num_sections > COFF_MAX_SECTIONS {
+        return Err(ElfError.TooLarge)
+    }
+    let sym_count_u32 = coff_checked_u32(num_symbols)?
+    let strtab_len_u32 = coff_checked_u32(strtab_len)?
+
+    let mut cursor: i64 = COFF_HEADER_SIZE + num_sections * COFF_SECTION_HEADER_SIZE
+    let _hdr_ok = coff_checked_u32(cursor)?
+
+    let mut i = 0
+    while i < num_sections {
+        let spec = section_inputs.index_get(i)
+        let raw_size_u32 = coff_checked_u32(spec.raw_size)?
+        let _reloc_count_u32 = coff_checked_u32(spec.reloc_count)?
+
+        let mut raw_off: u64 = 0
+        if spec.raw_size > 0 {
+            cursor = coff_align4_u32(cursor)?
+            raw_off = coff_checked_u32(cursor)?
+            if spec.raw_size > COFF_U32_MAX - cursor {
+                return Err(ElfError.TooLarge)
+            }
+            cursor += spec.raw_size
+        }
+
+        let mut rel_off: u64 = 0
+        let overflow = spec.reloc_count >= COFF_RELOC_OVERFLOW_THRESHOLD
+        let mut rel_hdr_count: u64 = builtin.lossy_to[u64](spec.reloc_count)
+        let mut rel_ovfl_count: u64 = 0
+        if spec.reloc_count > 0 {
+            cursor = coff_align4_u32(cursor)?
+            rel_off = coff_checked_u32(cursor)?
+            let mut total_entries = spec.reloc_count
+            if overflow {
+                rel_hdr_count = 0xFFFF
+                rel_ovfl_count = coff_overflow_reloc_count(spec.reloc_count)?
+                total_entries = spec.reloc_count + 1
+            }
+            if total_entries > (COFF_U32_MAX - cursor) / COFF_RELOC_SIZE {
+                return Err(ElfError.TooLarge)
+            }
+            cursor += total_entries * COFF_RELOC_SIZE
+        }
+
+        out_sections.push(CoffSectionLayout {
+            raw_size: raw_size_u32,
+            raw_offset: raw_off,
+            reloc_offset: rel_off,
+            reloc_overflow: overflow,
+            reloc_header_count: rel_hdr_count,
+            reloc_overflow_count: rel_ovfl_count,
+        })
+        i += 1
+    }
+
+    cursor = coff_align4_u32(cursor)?
+    let symtab_off_u32 = coff_checked_u32(cursor)?
+    return Ok(CoffObjectLayout {
+        symtab_offset: symtab_off_u32,
+        num_symbols: sym_count_u32,
+        strtab_len: strtab_len_u32,
+    })
+}
+
 fn coff_map_section_name(name: String) -> String {
     if name == ".rodata" { return ".rdata" }
     return name
@@ -99,8 +234,9 @@ fn coff_align_flag(alignment: i64) -> u64 {
 }
 
 fn coff_append_string(strtab: DomainBytes, name: String) -> Result[u64, ElfError] {
-    if strtab.len() > 4294967295 - name.len() - 1 { return Err(ElfError.TooLarge) }
-    let offset = builtin.lossy_to[u64](strtab.len())
+    if name.len() < 0 || name.len() >= COFF_U32_MAX { return Err(ElfError.TooLarge) }
+    if strtab.len() < 0 || strtab.len() > COFF_U32_MAX - name.len() - 1 { return Err(ElfError.TooLarge) }
+    let offset = coff_checked_u32(strtab.len())?
     binary_cstring(strtab, name)?
     return Ok(offset)
 }
@@ -176,10 +312,11 @@ fn coff_append_symbol(
 ) -> Result[u64, ElfError] {
     let idx = builtin.lossy_to[u64](symtab.len() / COFF_SYMBOL_SIZE)
     if idx >= 4294967294 { return Err(ElfError.TooLarge) }
+    let value_u32 = coff_checked_u32_u64(value)?
     let at = symtab.len()
     binary_zeroes(symtab, COFF_SYMBOL_SIZE)?
     coff_write_name_field(symtab, at, name, strtab, false)?
-    binary_patch_le(symtab, at + 8, value, 4)
+    binary_patch_le(symtab, at + 8, value_u32, 4)
     binary_patch_le(symtab, at + 12, section_number, 2)
     binary_patch_le(symtab, at + 14, sym_type, 2)
     binary_patch_le(symtab, at + 16, storage_class, 1)
@@ -188,10 +325,16 @@ fn coff_append_symbol(
 }
 
 fn coff_append_section_aux(symtab: DomainBytes, sec_len: i64, reloc_count: i64) -> Result[void, ElfError] {
+    let sec_len_u32 = coff_checked_u32(sec_len)?
+    let _reloc_count_u32 = coff_checked_u32(reloc_count)?
     let at = symtab.len()
     binary_zeroes(symtab, COFF_SYMBOL_SIZE)?
-    binary_patch_le(symtab, at, builtin.lossy_to[u64](sec_len), 4)
-    let clamped_relocs: u64 = if reloc_count > 65535 { 65535 } else { builtin.lossy_to[u64](reloc_count) }
+    binary_patch_le(symtab, at, sec_len_u32, 4)
+    let clamped_relocs: u64 = if reloc_count > COFF_RELOC_OVERFLOW_THRESHOLD {
+        builtin.lossy_to[u64](COFF_RELOC_OVERFLOW_THRESHOLD)
+    } else {
+        builtin.lossy_to[u64](reloc_count)
+    }
     binary_patch_le(symtab, at + 4, clamped_relocs, 2)
     return Ok(void)
 }
@@ -210,14 +353,14 @@ fn coff_translate_relocs(
         let rel = elf_relocs.index_get(i)
         let target = coff_map_section_name(rel.target)
         if rel.kind == R_X86_64_PC32 || rel.kind == R_X86_64_PLT32 {
-            if rel.offset < 0 || rel.offset > sec_size - 4 { return Err(ElfError.InvalidRelocation) }
+            let _off_u32 = coff_validate_reloc_offset(rel.offset, sec_size, 4)?
             if rel.addend < COFF_REL32_MIN_ELF_ADDEND ||
                rel.addend > COFF_REL32_MAX_ELF_ADDEND {
                 return Err(ElfError.InvalidRelocation)
             }
             // ELF PC32/PLT32 stores addend relative to reloc site (-4 for next IP);
             // COFF IMAGE_REL_AMD64_REL32 is already relative to (reloc site + 4),
-            // with any non-zero displacement stored inline in the 4-byte field.
+            // with the displacement stored inline in the 4-byte field.
             let inline_disp = rel.addend + 4
             out_relocs.push(CoffRelocEntry {
                 offset: rel.offset,
@@ -227,7 +370,7 @@ fn coff_translate_relocs(
                 inline_addend: inline_disp,
             })
         } else if rel.kind == R_X86_64_64 {
-            if rel.offset < 0 || rel.offset > sec_size - 8 { return Err(ElfError.InvalidRelocation) }
+            let _off_u32 = coff_validate_reloc_offset(rel.offset, sec_size, 8)?
             out_relocs.push(CoffRelocEntry {
                 offset: rel.offset,
                 target: target,
@@ -236,7 +379,7 @@ fn coff_translate_relocs(
                 inline_addend: rel.addend,
             })
         } else if rel.kind == R_X86_64_32 {
-            if rel.offset < 0 || rel.offset > sec_size - 4 { return Err(ElfError.InvalidRelocation) }
+            let _off_u32 = coff_validate_reloc_offset(rel.offset, sec_size, 4)?
             // R_X86_64_32 maps to unsigned 32-bit IMAGE_REL_AMD64_ADDR32NB ([0, 0xffffffff]).
             if !coff_addr32nb_addend_valid(rel.addend) {
                 return Err(ElfError.InvalidRelocation)
@@ -429,6 +572,7 @@ fn encode_coff_ex(
     // Optional Windows x64 SEH unwind sections (.xdata + .pdata)
     if unwind_records.len() > 0 {
         if xdata_bytes.len() == 0 { return Err(ElfError.InvalidSection) }
+        if unwind_records.len() > COFF_U32_MAX / 12 { return Err(ElfError.TooLarge) }
         let xdata_buf = coff_copy_buffer(xdata_bytes)?
         let xdata_relocs = DomainVec[CoffRelocEntry].new()
         let xdata_num = sections.len() + 1
@@ -501,18 +645,17 @@ fn encode_coff_ex(
         })
     }
 
-    if sections.len() > 65279 { return Err(ElfError.TooLarge) }
+    if sections.len() > COFF_MAX_SECTIONS { return Err(ElfError.TooLarge) }
 
-    // Apply inline COFF addends to our copied section buffers before serialization.
+    // Apply inline COFF addends (including zero addends) to our copied section
+    // buffers before serialization so stale placeholder bytes are always overwritten.
     i = 0
     while i < sections.len() {
         let sec = sections.index_get(i)
         let mut ri = 0
         while ri < sec.relocs.len() {
             let rel = sec.relocs.index_get(ri)
-            if rel.inline_addend != 0 {
-                binary_patch_le(sec.data, rel.offset, builtin.bitcast[u64](rel.inline_addend), rel.inline_width)
-            }
+            binary_patch_le(sec.data, rel.offset, builtin.bitcast[u64](rel.inline_addend), rel.inline_width)
             ri += 1
         }
         i += 1
@@ -552,13 +695,14 @@ fn encode_coff_ex(
             def.offset > sec.data.len() || def.size > sec.data.len() - def.offset {
             return Err(ElfError.InvalidSymbol)
         }
+        let def_offset_u32 = coff_checked_u32(def.offset)?
         let stype = if def.kind == ELF_FUNC { IMAGE_SYM_DTYPE_FUNCTION } else { 0 }
         let sclass = if def.is_local { IMAGE_SYM_CLASS_STATIC } else { IMAGE_SYM_CLASS_EXTERNAL }
         let sym_idx = coff_append_symbol(
             symtab,
             strtab,
             def.name,
-            builtin.lossy_to[u64](def.offset),
+            def_offset_u32,
             builtin.lossy_to[u64](sec_num),
             stype,
             sclass,
@@ -600,33 +744,42 @@ fn encode_coff_ex(
         i += 1
     }
 
-    // Serialize section raw data and relocations, recording offsets.
-    let raw_offsets = DomainVec[i64].new()
-    defer raw_offsets.drop()
-    let reloc_offsets = DomainVec[i64].new()
-    defer reloc_offsets.drop()
-    let reloc_overflows = DomainVec[bool].new()
-    defer reloc_overflows.drop()
-
+    // Validate and compute all 32-bit COFF layout fields before emitting section payloads.
+    let layout_inputs = DomainVec[CoffSectionLayoutInput].new()
+    defer layout_inputs.drop()
     i = 0
     while i < sections.len() {
         let sec = sections.index_get(i)
-        let mut raw_off: i64 = 0
+        layout_inputs.push(CoffSectionLayoutInput {
+            raw_size: sec.data.len(),
+            reloc_count: sec.relocs.len(),
+        })
+        i += 1
+    }
+    let num_symbols = symtab.len() / COFF_SYMBOL_SIZE
+    let section_layouts = DomainVec[CoffSectionLayout].new()
+    defer section_layouts.drop()
+    let obj_layout = coff_compute_object_layout(layout_inputs, num_symbols, strtab.len(), section_layouts)?
+
+    // Serialize section raw data and relocations according to validated layout.
+    i = 0
+    while i < sections.len() {
+        let sec = sections.index_get(i)
+        let sl = section_layouts.index_get(i)
         if sec.data.len() > 0 {
             binary_zeroes(out, (4 - out.len() % 4) % 4)?
-            raw_off = out.len()
+            let actual_raw_off = coff_checked_u32(out.len())?
+            assert_msg(actual_raw_off == sl.raw_offset, "COFF raw offset layout mismatch")
             out.append_bytes(sec.data) catch { return Err(ElfError.OutOfMemory) }
         }
-        raw_offsets.push(raw_off)
 
-        let mut rel_off: i64 = 0
-        let overflow = sec.relocs.len() >= 65535
         if sec.relocs.len() > 0 {
             binary_zeroes(out, (4 - out.len() % 4) % 4)?
-            rel_off = out.len()
-            if overflow {
+            let actual_rel_off = coff_checked_u32(out.len())?
+            assert_msg(actual_rel_off == sl.reloc_offset, "COFF relocation offset layout mismatch")
+            if sl.reloc_overflow {
                 // First relocation entry holds total count (including itself) in VirtualAddress.
-                binary_le(out, builtin.lossy_to[u64](sec.relocs.len() + 1), 4)?
+                binary_le(out, sl.reloc_overflow_count, 4)?
                 binary_le(out, 0, 4)?
                 binary_le(out, 0, 2)?
             }
@@ -636,31 +789,31 @@ fn encode_coff_ex(
                 let Some(sym_idx) = sym_indices.get(rel.target) else {
                     return Err(ElfError.UnknownTarget)
                 }
-                binary_le(out, builtin.lossy_to[u64](rel.offset), 4)?
-                binary_le(out, sym_idx, 4)?
+                let rel_off_u32 = coff_checked_u32(rel.offset)?
+                let sym_idx_u32 = coff_checked_u32_u64(sym_idx)?
+                binary_le(out, rel_off_u32, 4)?
+                binary_le(out, sym_idx_u32, 4)?
                 binary_le(out, builtin.to[u64](rel.coff_type), 2)?
                 ri += 1
             }
         }
-        reloc_offsets.push(rel_off)
-        reloc_overflows.push(overflow)
         i += 1
     }
 
     // Align and append symbol table + string table.
     binary_zeroes(out, (4 - out.len() % 4) % 4)?
-    let symtab_off = out.len()
-    let num_symbols = symtab.len() / COFF_SYMBOL_SIZE
+    let actual_symtab_off = coff_checked_u32(out.len())?
+    assert_msg(actual_symtab_off == obj_layout.symtab_offset, "COFF symtab offset layout mismatch")
     out.append_bytes(symtab) catch { return Err(ElfError.OutOfMemory) }
-    binary_patch_le(strtab, 0, builtin.lossy_to[u64](strtab.len()), 4)
+    binary_patch_le(strtab, 0, obj_layout.strtab_len, 4)
     out.append_bytes(strtab) catch { return Err(ElfError.OutOfMemory) }
 
     // Patch IMAGE_FILE_HEADER (20 bytes).
     binary_patch_le(out, 0, IMAGE_FILE_MACHINE_AMD64, 2)
     binary_patch_le(out, 2, builtin.lossy_to[u64](sections.len()), 2)
     binary_patch_le(out, 4, 0, 4) // TimeDateStamp = 0 (/Brepro deterministic)
-    binary_patch_le(out, 8, builtin.lossy_to[u64](symtab_off), 4)
-    binary_patch_le(out, 12, builtin.lossy_to[u64](num_symbols), 4)
+    binary_patch_le(out, 8, obj_layout.symtab_offset, 4)
+    binary_patch_le(out, 12, obj_layout.num_symbols, 4)
     binary_patch_le(out, 16, 0, 2) // SizeOfOptionalHeader = 0
     binary_patch_le(out, 18, 0, 2) // Characteristics = 0
 
@@ -668,18 +821,17 @@ fn encode_coff_ex(
     i = 0
     while i < sections.len() {
         let sec = sections.index_get(i)
+        let sl = section_layouts.index_get(i)
         let hdr = COFF_HEADER_SIZE + i * COFF_SECTION_HEADER_SIZE
         binary_patch_le(out, hdr + 8, 0, 4) // VirtualSize = 0
         binary_patch_le(out, hdr + 12, 0, 4) // VirtualAddress = 0
-        binary_patch_le(out, hdr + 16, builtin.lossy_to[u64](sec.data.len()), 4)
-        binary_patch_le(out, hdr + 20, builtin.lossy_to[u64](raw_offsets.index_get(i)), 4)
-        binary_patch_le(out, hdr + 24, builtin.lossy_to[u64](reloc_offsets.index_get(i)), 4)
+        binary_patch_le(out, hdr + 16, sl.raw_size, 4)
+        binary_patch_le(out, hdr + 20, sl.raw_offset, 4)
+        binary_patch_le(out, hdr + 24, sl.reloc_offset, 4)
         binary_patch_le(out, hdr + 28, 0, 4) // PointerToLinenumbers = 0
-        let overflow = reloc_overflows.index_get(i)
-        let rel_count: u64 = if overflow { 0xFFFF } else { builtin.lossy_to[u64](sec.relocs.len()) }
-        binary_patch_le(out, hdr + 32, rel_count, 2)
+        binary_patch_le(out, hdr + 32, sl.reloc_header_count, 2)
         binary_patch_le(out, hdr + 34, 0, 2) // NumberOfLinenumbers = 0
-        let chars = if overflow { sec.characteristics | IMAGE_SCN_LNK_NRELOC_OVFL } else { sec.characteristics }
+        let chars = if sl.reloc_overflow { sec.characteristics | IMAGE_SCN_LNK_NRELOC_OVFL } else { sec.characteristics }
         binary_patch_le(out, hdr + 36, chars, 4)
         i += 1
     }

@@ -25,7 +25,8 @@ import stage1.kova_hir_model.{
 }
 import stage1.kova_hir_pool.{
     HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
-    HIR_TY_DYN, HIR_TY_FNPTR, HIR_TY_OPT, HIR_TY_RES, HIR_TY_STRUCT, HIR_TY_TUPLE,
+    HIR_TY_ARRAY, HIR_TY_CLOSURE, HIR_TY_DYN, HIR_TY_ENUM, HIR_TY_FNPTR, HIR_TY_OPT, HIR_TY_PTR, HIR_TY_PTR_MUT,
+    HIR_TY_RES, HIR_TY_SLICE, HIR_TY_SLICE_MUT, HIR_TY_STRUCT, HIR_TY_TUPLE,
     TypeId, hir_fmt_i64, hir_i64,
 }
 import stage1.kova_syntax_arena.{AST_FLAG_INCLUSIVE, AST_FLAG_LET_FORM, AstSpan}
@@ -147,11 +148,73 @@ pub fn h2c_lower_closure_impl(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
     return Ok((out_id, pb))
 }
 
+fn h2c_type_contains_suspend_sig(ctx: H2cCtx, tid: TypeId, want_p: u32, want_r: TypeId, depth: i64) -> bool {
+    if depth > 6 || tid == HIR_NONE { return false }
+    let r = ctx.hir.pool.type_row(tid)
+    if (r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE) &&
+       (r.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == 0 {
+        return r.extra_len == want_p && r.first == want_r
+    }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_SLICE ||
+       r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_REF {
+        return h2c_type_contains_suspend_sig(ctx, r.first, want_p, want_r, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return h2c_type_contains_suspend_sig(ctx, r.first, want_p, want_r, depth + 1) ||
+               h2c_type_contains_suspend_sig(ctx, r.second, want_p, want_r, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        let mut ti: i64 = 0
+        while ti < hir_i64(r.extra_len) {
+            if h2c_type_contains_suspend_sig(ctx, ctx.hir.pool.extra_at(r.extra_start + h2c_u32(ti)), want_p, want_r, depth + 1) {
+                return true
+            }
+            ti += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_STRUCT && r.def_id != HIR_NONE && hir_i64(r.def_id) < ctx.hir.types.len() {
+        let td = ctx.hir.types.index_get(hir_i64(r.def_id))
+        let mut fi: i64 = 0
+        while fi < hir_i64(td.field_len) {
+            let fty = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi).type_id
+            if h2c_type_contains_suspend_sig(ctx, fty, want_p, want_r, depth + 1) { return true }
+            fi += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_ENUM && r.def_id != HIR_NONE && hir_i64(r.def_id) < ctx.hir.types.len() {
+        let td = ctx.hir.types.index_get(hir_i64(r.def_id))
+        let mut vi: i64 = 0
+        while vi < hir_i64(td.variant_len) {
+            let v = ctx.hir.variants.index_get(hir_i64(td.variant_start) + vi)
+            let mut pi: i64 = 0
+            while pi < hir_i64(v.payload_len) {
+                let pty = ctx.hir.extra_u32.index_get(hir_i64(v.payload_start) + pi)
+                if h2c_type_contains_suspend_sig(ctx, pty, want_p, want_r, depth + 1) { return true }
+                pi += 1
+            }
+            vi += 1
+        }
+        return false
+    }
+    return false
+}
+
 fn h2c_fn_sig_uses_suspend_abi(ctx: H2cCtx, dst_hir_ty: TypeId) -> bool {
     if !ctx.uses_suspend_closures { return false }
     let dr = ctx.hir.pool.type_row(dst_hir_ty)
     let want_p = dr.extra_len
     let want_r = dr.first
+    let mut ci: i64 = 0
+    while ci < ctx.hir.closures.len() {
+        let cl = ctx.hir.closures.index_get(ci)
+        if cl.may_suspend && cl.closure_type_id != HIR_NONE {
+            let cr = ctx.hir.pool.type_row(cl.closure_type_id)
+            if cr.extra_len == want_p && cr.first == want_r { return true }
+        }
+        ci += 1
+    }
     let mut ei: i64 = 0
     while ei < ctx.hir.exprs.len() {
         let ex = ctx.hir.exprs.index_get(ei)
@@ -159,6 +222,13 @@ fn h2c_fn_sig_uses_suspend_abi(ctx: H2cCtx, dst_hir_ty: TypeId) -> bool {
            ex.data0 != HIR_NONE && hir_i64(ex.data0) < ctx.hir.exprs.len() {
             let cr = ctx.hir.pool.type_row(ctx.hir.exprs.index_get(hir_i64(ex.data0)).type_id)
             if cr.extra_len == want_p && cr.first == want_r { return true }
+        }
+        if ex.kind == HIR_EXPR_FN_REF && ex.data0 != HIR_NONE && hir_i64(ex.data0) < ctx.fn_map.len() {
+            let cb_fid = ctx.fn_map.index_get(hir_i64(ex.data0))
+            if (ctx.pool.funcs.index_get(h2c_i64(cb_fid)).flags & CBPIR_FN_MAY_SUSPEND) != 0 {
+                let hf = ctx.hir.funcs.index_get(hir_i64(ex.data0))
+                if hf.param_len == want_p && hf.ret_type == want_r { return true }
+            }
         }
         ei += 1
     }
@@ -189,12 +259,16 @@ fn h2c_fn_sig_uses_suspend_abi(ctx: H2cCtx, dst_hir_ty: TypeId) -> bool {
         if chk_pub || chk_imp {
             let mut pi: i64 = 0
             while pi < hir_i64(f.param_len) {
-                let pr = ctx.hir.pool.type_row(ctx.hir.params.index_get(hir_i64(f.param_start) + pi).type_id)
-                if pr.kind == HIR_TY_FNPTR && pr.extra_len == want_p && pr.first == want_r {
+                let pty = ctx.hir.params.index_get(hir_i64(f.param_start) + pi).type_id
+                if h2c_type_contains_suspend_sig(ctx, pty, want_p, want_r, 0) {
                     if chk_imp { return true }
                     has_pub_match = true
                 }
                 pi += 1
+            }
+            if h2c_type_contains_suspend_sig(ctx, f.ret_type, want_p, want_r, 0) {
+                if chk_imp { return true }
+                has_pub_match = true
             }
         }
         fi += 1
