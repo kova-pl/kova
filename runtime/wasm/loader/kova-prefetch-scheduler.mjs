@@ -191,7 +191,8 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
   let peakTotalConcurrency = 0;
   let peakPrefetchConcurrency = 0;
   let usedPrefetchGzipBytes = 0;
-  const prefetchedPartitions = new Set();
+  const completedPrefetchPartitions = new Set();
+  const activePrefetchReservations = new Map(); // partitionId -> Set<symbol>
   const demandWaitQueue = [];
   const prefetchWaitQueue = [];
   const routeAbortControllers = new Map(); // routeEpoch -> Set<AbortController>
@@ -681,9 +682,21 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
       return { admitted: false, reason: "deferred_until_lcp_settled" };
     }
 
+    const partitionGzipBytes = (pid) => Number(manifest.partitions[pid]?.gzip_bytes || 0);
     const closure = topologicalClosure(partitionId);
-    const unprefetched = closure.filter((pid) => !instanceCache.has(pid) && !prefetchedPartitions.has(pid));
-    const deltaGzip = unprefetched.reduce((sum, pid) => sum + Number(manifest.partitions[pid]?.gzip_bytes || 0), 0);
+    const newlyReserved = [];
+    const sharedReserved = [];
+    for (const pid of closure) {
+      if (instanceCache.has(pid) || completedPrefetchPartitions.has(pid)) {
+        continue;
+      }
+      if (activePrefetchReservations.has(pid)) {
+        sharedReserved.push(pid);
+      } else {
+        newlyReserved.push(pid);
+      }
+    }
+    const deltaGzip = newlyReserved.reduce((sum, pid) => sum + partitionGzipBytes(pid), 0);
 
     if (usedPrefetchGzipBytes + deltaGzip > budget.maxPrefetchGzipBytes) {
       telemetry.prefetchRejected.push({
@@ -695,9 +708,38 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
       return { admitted: false, reason: "prefetch_byte_budget_exceeded" };
     }
 
+    const reservationToken = Symbol(`prefetch:${routeEpoch}:${partitionId}`);
+    const heldPartitions = new Set();
     usedPrefetchGzipBytes += deltaGzip;
-    for (const pid of unprefetched) prefetchedPartitions.add(pid);
+    for (const pid of newlyReserved) {
+      activePrefetchReservations.set(pid, new Set([reservationToken]));
+      heldPartitions.add(pid);
+    }
+    for (const pid of sharedReserved) {
+      activePrefetchReservations.get(pid).add(reservationToken);
+      heldPartitions.add(pid);
+    }
     telemetry.prefetchAdmitted.push({ partitionId, trigger, deltaGzip, totalPrefetchGzip: usedPrefetchGzipBytes });
+
+    const completeReservation = (pid) => {
+      if (!heldPartitions.has(pid)) return;
+      heldPartitions.delete(pid);
+      if (!completedPrefetchPartitions.has(pid)) {
+        completedPrefetchPartitions.add(pid);
+        activePrefetchReservations.delete(pid);
+      }
+    };
+
+    const releaseReservation = (pid) => {
+      if (completedPrefetchPartitions.has(pid)) return;
+      const holders = activePrefetchReservations.get(pid);
+      if (!holders) return;
+      holders.delete(reservationToken);
+      if (holders.size === 0) {
+        activePrefetchReservations.delete(pid);
+        usedPrefetchGzipBytes = Math.max(0, usedPrefetchGzipBytes - partitionGzipBytes(pid));
+      }
+    };
 
     const ctrl = new AbortController();
     if (!routeAbortControllers.has(routeEpoch)) {
@@ -711,6 +753,7 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
           return { admitted: false, reason: "aborted_by_route_change" };
         }
         await fetchAndCompileArtifact(pid, { isPrefetch: true, signal: ctrl.signal });
+        completeReservation(pid);
       }
       if (ctrl.signal.aborted) {
         return { admitted: false, reason: "aborted_by_route_change" };
@@ -723,6 +766,10 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
       throw err;
     } finally {
       routeAbortControllers.get(routeEpoch)?.delete(ctrl);
+      for (const pid of heldPartitions) {
+        releaseReservation(pid);
+      }
+      heldPartitions.clear();
     }
   }
 
