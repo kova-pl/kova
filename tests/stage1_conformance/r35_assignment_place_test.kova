@@ -27,6 +27,28 @@ fn assert_no_hir_errors(hir: TypedHir, label: String) {
     }
 }
 
+fn assert_exact_errors(hir: TypedHir, expected_count: i64, expected_code: String, label: String) {
+    if hir.error_count() != expected_count {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            unsafe { keel_eprintln("HIR DIAG [" + label + "] " + d.code + ": " + d.msg) }
+            i += 1
+        }
+    }
+    assert_eq(hir.error_count(), expected_count)
+    let mut matched: i64 = 0
+    let mut i: i64 = 0
+    while i < hir.diags.items.len() {
+        let d = hir.diags.items.index_get(i)
+        if d.code == expected_code {
+            matched += 1
+        }
+        i += 1
+    }
+    assert_eq(matched, expected_count)
+}
+
 @test("1. immutable struct field and array index assignments report E0203")
 fn test_immutable_struct_field_and_array_index_rejected() {
     let empty_exp = PkgExports.empty()
@@ -197,7 +219,7 @@ fn test_closure_projected_mut_capture_and_spawn_e0945() {
     let hir = lower_source_to_hir(src, "closure_cap.kova", 12, empty_exp, HirTargetLayout.host_default())
     defer hir.destroy()
 
-    assert_msg(hir.diags.has_code("E0945"), "expected E0945 when passing exclusive projected-mut closure to spawn")
+    assert_exact_errors(hir, 2, "E0945", "closure_cap_spawn")
     assert_msg(hir.closures.len() >= 3, "expected 3 synthesized closures")
 
     // Closure 0: read-only projection stays shared & Send
@@ -254,4 +276,107 @@ fn test_shadowed_local_write_does_not_capture_outer() {
     assert_eq(c0.capture_len, 0)
     assert_eq(c0.invoke_mode, HIR_INVOKE_SHARED)
     assert(c0.is_send)
+}
+
+@test("7. shared/frozen refs block nested []mut, ref mut, subslice, and frozen *mut writes while ref mut allows them")
+fn test_shared_and_frozen_ref_nested_mut_projection_boundaries() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Shared ref to Holder must NOT gain write access to inner []mut, subslice, or ref mut fields.
+    let bad_shared_nested_src = "package r35.shared_nested\n" +
+        "struct Item { pub value: i64 }\n" +
+        "struct Holder { pub items: []mut Item, pub target: ref mut Item }\n" +
+        "fn bad(r: ref Holder) {\n" +
+        "    r.items[0].value = 1\n" +
+        "    r.items[0..1][0].value = 2\n" +
+        "    r.target.value = 3\n" +
+        "    *r.target = Item { value: 4 }\n" +
+        "}\n"
+    let hir_sn = lower_source_to_hir(bad_shared_nested_src, "shared_nested.kova", 14, empty_exp, HirTargetLayout.host_default())
+    defer hir_sn.destroy()
+    assert_exact_errors(hir_sn, 4, "E0203", "shared_nested")
+
+    // Frozen ref must block inner []mut, subslice, ref mut, AND *mut (both nested field and direct ref frozen *mut).
+    let bad_frozen_nested_src = "package r35.frozen_nested\n" +
+        "struct Item { pub value: i64 }\n" +
+        "struct Node { pub val: i64 }\n" +
+        "struct Holder { pub items: []mut Item, pub target: ref mut Item, pub p: *mut Node }\n" +
+        "fn bad(f: ref frozen Holder, fp: ref frozen *mut Node) {\n" +
+        "    f.items[0].value = 1\n" +
+        "    f.items[0..1][0].value = 2\n" +
+        "    f.target.value = 3\n" +
+        "    *f.target = Item { value: 4 }\n" +
+        "    f.p.val = 5\n" +
+        "    fp.val = 6\n" +
+        "}\n"
+    let hir_fn = lower_source_to_hir(bad_frozen_nested_src, "frozen_nested.kova", 15, empty_exp, HirTargetLayout.host_default())
+    defer hir_fn.destroy()
+    assert_exact_errors(hir_fn, 6, "E0203", "frozen_nested")
+
+    // Positive: ref mut Holder and immutable value binding Holder still allow inner mutable projection writes.
+    let ok_ref_mut_nested_src = "package r35.ref_mut_nested_ok\n" +
+        "struct Item { pub value: i64 }\n" +
+        "struct Node { pub val: i64 }\n" +
+        "struct Holder { pub items: []mut Item, pub target: ref mut Item, pub p: *mut Node }\n" +
+        "fn ok(rm: ref mut Holder, h: Holder) {\n" +
+        "    rm.items[0].value = 1\n" +
+        "    rm.items[0..1][0].value = 2\n" +
+        "    rm.target.value = 3\n" +
+        "    *rm.target = Item { value: 4 }\n" +
+        "    rm.p.val = 5\n" +
+        "    h.items[0].value = 6\n" +
+        "    h.target.value = 7\n" +
+        "    h.p.val = 8\n" +
+        "}\n"
+    let hir_ok = lower_source_to_hir(ok_ref_mut_nested_src, "ref_mut_nested_ok.kova", 16, empty_exp, HirTargetLayout.host_default())
+    defer hir_ok.destroy()
+    assert_no_hir_errors(hir_ok, "ref_mut_nested_ok")
+}
+
+@test("8. explicit deref (*s)[0], (*rr).val, **rr match implicit auto-deref E0203 boundaries")
+fn test_explicit_deref_parity_with_auto_deref() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let bad_deref_slice_src = "package r35.deref_slice\n" +
+        "fn bad(s1: ref []mut i64, s2: ref frozen []mut i64, s3: *[]mut i64) {\n" +
+        "    (*s1)[0] = 1\n" +
+        "    (*s2)[0] = 2\n" +
+        "    (*s3)[0] = 3\n" +
+        "}\n"
+    let hir_ds = lower_source_to_hir(bad_deref_slice_src, "deref_slice.kova", 17, empty_exp, HirTargetLayout.host_default())
+    defer hir_ds.destroy()
+    assert_exact_errors(hir_ds, 3, "E0203", "deref_slice")
+
+    let bad_deref_ref_src = "package r35.deref_ref\n" +
+        "struct Node { pub val: i64 }\n" +
+        "fn bad(rr1: ref ref mut Node, rr2: ref frozen ref mut Node, pr: *ref mut Node) {\n" +
+        "    (*rr1).val = 1\n" +
+        "    **rr1 = Node { val: 2 }\n" +
+        "    (*rr2).val = 3\n" +
+        "    **rr2 = Node { val: 4 }\n" +
+        "    (*pr).val = 5\n" +
+        "}\n"
+    let hir_dr = lower_source_to_hir(bad_deref_ref_src, "deref_ref.kova", 18, empty_exp, HirTargetLayout.host_default())
+    defer hir_dr.destroy()
+    assert_exact_errors(hir_dr, 5, "E0203", "deref_ref")
+}
+
+@test("9. @effects_of callback escape checked for index and deref assignments (E0973)")
+fn test_effects_of_escape_via_index_and_deref_assign() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let bad_eff_assign_src = "package r35.eff_assign\n" +
+        "struct Store { pub cbs: []mut fn(i64) -> i64 }\n" +
+        "@effects_of(cb)\n" +
+        "fn bad(cb: fn(i64) -> i64, mut arr: [fn(i64) -> i64; 1], s: Store, slot: *mut fn(i64) -> i64) {\n" +
+        "    arr[0] = cb\n" +
+        "    s.cbs[0] = cb\n" +
+        "    *slot = cb\n" +
+        "}\n"
+    let hir_eff = lower_source_to_hir(bad_eff_assign_src, "eff_assign.kova", 19, empty_exp, HirTargetLayout.host_default())
+    defer hir_eff.destroy()
+    assert_exact_errors(hir_eff, 3, "E0973", "eff_assign")
 }
