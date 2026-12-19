@@ -38,6 +38,8 @@ def program(ty):
     for name, op in zip(("add", "sub", "mul", "div", "rem", "shl", "shr"),
                         ("+", "-", "*", "/", "%", "<<", ">>")):
         functions.append(f"fn {name}(a: {ty}, b: {ty}) -> {ty} {{ return a {op} b }}")
+    if signed:
+        functions.append(f"fn neg(a: {ty}) -> {ty} {{ return -a }}")
 
     # Literal operands exercise the immediate folder where available. Construct
     # 128-bit limits from limbs because the scalar literal payload is 64 bits.
@@ -51,6 +53,8 @@ def program(ty):
     if signed:
         cases["div(lo, -1)"] = ("ArithmeticOverflow", "signed division overflow")
         cases["mul(lo, -1)"] = OVERFLOW
+        cases["neg(lo)"] = OVERFLOW
+        cases[f"-({literals['lo']})"] = OVERFLOW
     if bits == 128:
         cases["mul(one << 64, one << 64)"] = OVERFLOW
         cases["mul(one << 96, one << 96)"] = OVERFLOW
@@ -89,6 +93,11 @@ fn main() {{
             "    assert(mul(lo, one) == lo)",
             "    assert(mul(-2, -3) == 6)",
             "    assert(div(-6, -1) == 6)",
+            "    assert(neg(lo + one) == hi)",
+            "    assert(neg(-one) == one)",
+            "    assert(neg(zero) == zero)",
+            "    assert(neg(one) == -one)",
+            "    assert(neg(hi) == lo + one)",
         ])
     if bits == 128:
         functions.extend([
@@ -121,8 +130,8 @@ fn main() {{
     return "\n".join(functions), cases
 
 
-@unittest.skipUnless(platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64"),
-                     "requires native Apple Silicon")
+@unittest.skipUnless(platform.system() in ("Darwin", "Linux") and platform.machine() in ("arm64", "aarch64"),
+                     "requires native AArch64")
 class DebugTraps(unittest.TestCase):
     def test_arithmetic(self):
         with tempfile.TemporaryDirectory(prefix="arm64-traps-") as temp:
