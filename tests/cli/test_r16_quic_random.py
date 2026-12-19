@@ -585,7 +585,7 @@ class QuicRandomFailureTests(unittest.TestCase):
             )
         )
         cc = _c_compiler()
-        extra_link = ["-lpthread"]
+        extra_link = ["-Wl,-dead_strip", "-lpthread"]
         if sys.platform != "darwin":
             extra_link = ["-Wl,--no-as-needed", "-ldl", "-lpthread"]
 
