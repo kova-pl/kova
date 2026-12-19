@@ -3,7 +3,7 @@ package kova_stage1
 
 import runtime_abi
 import kova_obs_sidecar
-import daemon_protocol.{kova_obs_record_symbols}
+import daemon_protocol.{kova_obs_record_symbols, kova_obs_index_path}
 import build_cas
 import build_dag
 import std.process.{Cmd}
@@ -835,7 +835,7 @@ pub fn kova_obs_emit_symbols(output: String, mode: String) {
     let path = output + ".kova_sym"
     if mode == "off" {
         let _ = unsafe { keel_remove_file(path) }
-        kova_obs_record_symbols(output, KovaObsSymHeader {})
+        kova_obs_record_symbols(output, KovaObsSymHeader {}, "")
         return
     }
     let mut doc = kova_obs_extract_exe_sym_doc(output, unsafe { keel_rt_host_realpath(".") }) catch { return }
@@ -845,8 +845,33 @@ pub fn kova_obs_emit_symbols(output: String, mode: String) {
     let fs = BuildCacheFs.open(host_path_dirname(path)) catch { return }
     defer fs.destroy()
     if unsafe { keel_fs_os_write_bytes_atomic(fs.handle, host_path_basename(path), data.runtime_handle()) } == 0 {
-        kova_obs_record_symbols(output, doc.hdr)
+        kova_obs_record_symbols(output, doc.hdr, if doc.hdr.build_id_kind == 3 { ".pdb" } else { "" })
     }
+}
+
+// Reuse the original header after stripping, when the executable no
+// longer has the symbols needed to regenerate a complete table.
+fn kova_obs_index_header(output: String, debug_suffix: String) {
+    let fs = BuildCacheFs.open(host_path_dirname(output)) catch { return }
+    defer fs.destroy()
+    let bytes = fs.read_range(host_path_basename(output) + ".kova_sym", 0, 80) catch { return }
+    defer bytes.drop()
+    let mut data: [80]u8 = [0; 80]
+    for i in 0..80 { data[i] = bytes.at(i) ?? 0 }
+    let hdr = kova_obs_sidecar_header(data[..]) catch { return }
+    kova_obs_record_symbols(output, hdr, debug_suffix)
+}
+
+pub fn kova_obs_cached_symbols(output: String, mode: String, release_symbols: bool) {
+    if mode == "off" { return }
+    if !lil_file_exists(output + ".kova_sym") {
+        kova_obs_emit_symbols(output, mode)
+        if !release_symbols { return }
+    } else if lil_file_exists(kova_obs_index_path()) { return }
+    let os = unsafe { keel_rt_host_os() }
+    let suffix = if os == "windows" { ".pdb" } else if !release_symbols { "" }
+        else if os == "macos" { ".dSYM" } else { ".debug" }
+    kova_obs_index_header(output, suffix)
 }
 
 pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
@@ -991,13 +1016,17 @@ pub fn lil_write_release_sidecar(executable: String) -> Result[void, String] {
         let dsymutil = lil_symbol_tool("dsymutil", "")
         let strip = lil_symbol_tool("llvm-strip", "strip")
         lil_symbol_command(dsymutil, [executable, "-o", executable + ".dSYM"])?
-        return lil_symbol_command(strip, ["-S", executable, ""])
+        lil_symbol_command(strip, ["-S", executable, ""])?
+        kova_obs_index_header(executable, ".dSYM")
+        return Ok(void)
     }
     if os == "linux" {
         let objcopy = lil_symbol_tool("llvm-objcopy", "objcopy")
         let sidecar = executable + ".debug"
         lil_symbol_command(objcopy, ["--only-keep-debug", executable, sidecar])?
-        return lil_symbol_command(objcopy, ["--strip-debug", "--add-gnu-debuglink=" + sidecar, executable])
+        lil_symbol_command(objcopy, ["--strip-debug", "--add-gnu-debuglink=" + sidecar, executable])?
+        kova_obs_index_header(executable, ".debug")
+        return Ok(void)
     }
     return Err("release line-table sidecars require a Mach-O or ELF executable")
 }

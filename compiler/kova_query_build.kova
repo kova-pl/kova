@@ -882,7 +882,7 @@ fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: Lil
                            direct_tag: String, objects: DomainVec[String]) -> String {
     let b = buf_new()
     defer { unsafe { keel_buf_free(b) } }
-    buf_push_str(b, "kova-m22-link-v1\n" + output_abs + "\nkind=" + i64_text(builtin.to[i64](link_kind)))
+    buf_push_str(b, "kova-m22-link-v2\n" + output_abs + "\nkind=" + i64_text(builtin.to[i64](link_kind)))
     buf_push_str(b, "\ntarget=" + backend_opts.target + "\nopt=" + i64_text(backend_opts.opt_level))
     buf_push_str(b, "\nobs_mode=" + backend_opts.obs_mode)
     buf_push_str(b, "\nsan=" + i64_text(builtin.to[i64](backend_opts.sanitizer)))
@@ -2036,9 +2036,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
             input, out_abs_early, compiler_exe, link_kind_early, cfg_early, libraries_str, libc_mode,
         )
         if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key_early, output_early) {
-            if link_kind_early == 1 && obs_mode != "off" && !query_stat_file(output_early + ".kova_sym").exists {
-                kova_obs_emit_symbols(output_early, obs_mode)
-            }
+            if link_kind_early == 1 { kova_obs_cached_symbols(output_early, obs_mode, release_symbols) }
             if unsafe { keel_env_get("KOVA_ZERO_KIR_TRACE") } == "1" {
                 let _ = stage1_stderr(
                     "[zero-kir] cmd=build pkgs=" + i64_text(mf_pkgs) +
@@ -2283,9 +2281,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     if rep.recomputed_pkgs == 0 && total_misses == 0 && !str_eq(link_fp, "") &&
        str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") &&
        qbuild_link_matches_cached(cas_root, output, out_abs, link_fp) {
-        if link_kind == 1 && obs_mode != "off" && !query_stat_file(output + ".kova_sym").exists {
-            kova_obs_emit_symbols(output, obs_mode)
-        }
+        if link_kind == 1 { kova_obs_cached_symbols(output, obs_mode, release_symbols) }
         if !str_eq(noop_mf_key, "") {
             qbuild_write_noop_manifest(cas_root, noop_mf_key, output, db, graph, rep.total_pkgs, total_hits)
         }
@@ -2315,6 +2311,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         if !str_eq(link_fp, "") { qbuild_write_link_cache(cas_root, output, out_abs, link_fp) }
     } else {
         qbuild_link_native(objects, output, link_kind, backend_opts, roots, hot_reload) catch lerr { return qbuild_err(lerr) }
+        if lil_native_sidecar_requested(backend_opts, link_kind) && host_os() != "windows" {
+            lil_write_release_sidecar(output) catch lerr { return qbuild_err(lerr) }
+        }
         if !str_eq(link_fp, "") { qbuild_write_link_cache(cas_root, output, out_abs, link_fp) }
     }
     if !str_eq(noop_mf_key, "") {

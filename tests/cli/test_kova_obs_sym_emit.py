@@ -58,7 +58,7 @@ class KovaObsSymEmit(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr[-2000:])
                 return result.stdout
 
-            args = ("build", "--opt=2", src, "-o", exe)
+            args = ("build", "-O2", src, "-o", exe)
             kova_obs_run(*args)
             uuid, rva = kova_obs_macho(exe)
             data = sym.read_bytes()
@@ -81,6 +81,9 @@ class KovaObsSymEmit(unittest.TestCase):
             finally:
                 kova_obs_run("daemon", "stop")
 
+            index.unlink()
+            kova_obs_run(*args)
+            self.assertEqual(json.loads(index.read_text()), entries)
             sym.unlink()
             kova_obs_run(*args)
             self.assertEqual(sym.read_bytes(), data)
@@ -115,6 +118,11 @@ class KovaObsSymEmit(unittest.TestCase):
             sym.mkdir()
             kova_obs_run(*args)
             self.assertTrue(exe.is_file())
+            sym.rmdir()
+            kova_obs_run("build", "-O3", "--release-symbols=line-tables", src, "-o", exe)
+            self.assertTrue(exe.with_suffix(".dSYM").is_dir())
+            self.assertEqual(json.loads(index.read_text())[0]["debug_path"], str(exe) + ".dSYM")
+            self.assertIn(b"kova_obs_marker", sym.read_bytes())
 
     def test_kova_obs_object_lines(self):
         with tempfile.TemporaryDirectory(prefix="kova_obs_", dir="/tmp") as tmp:
