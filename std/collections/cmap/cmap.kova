@@ -164,11 +164,7 @@ impl[K: HashKey, V] MapShard[K, V] {
         }
 
         if index < 0 && next.is_none() { return true }
-        let Some(stamp) = self.sequence.index_get(0).checked_add(1) else {
-            assert_msg(false, "ConcurrentMap revision overflow")
-            return false
-        }
-        let _ = self.sequence.set(0, stamp)
+        let Some(stamp) = self.next_revision_locked() else { return false }
         if let Some(value) = next {
             let mut record = MapRecord[K, V] { key: key, value: value, revision: stamp }
             if let Some(old) = seen.record { record.key = old.key }
@@ -198,25 +194,52 @@ impl[K: HashKey, V] MapShard[K, V] {
             bucket.revision = stamp
             let _ = self.buckets.insert(hash, bucket)
         } else if index >= 0 {
-            let Some(mut bucket) = current else { return false }
-            let Some(collisions) = bucket.collisions else {
-                let _ = self.buckets.remove(hash)
-                return true
-            }
-            if index == 0 {
-                let Some(record) = collisions.pop() else { return false }
-                bucket.first = record
-            } else {
-                let _ = collisions.swap_remove(index - 1)
-            }
-            if collisions.is_empty() {
-                collisions.drop()
-                bucket.collisions = None
-            }
-            bucket.revision = stamp
-            let _ = self.buckets.insert(hash, bucket)
+            let Some(bucket) = current else { return false }
+            return self.remove_index_locked(hash, bucket, index, stamp)
         }
         return true
+    }
+
+    fn next_revision_locked(self) -> Option[i64] {
+        let Some(stamp) = self.sequence.index_get(0).checked_add(1) else {
+            assert_msg(false, "ConcurrentMap revision overflow")
+            return None
+        }
+        let _ = self.sequence.set(0, stamp)
+        return Some(stamp)
+    }
+
+    fn remove_index_locked(self, hash: i64, current: MapBucket[K, V], index: i64, stamp: i64) -> bool {
+        let mut bucket = current
+        let Some(collisions) = bucket.collisions else {
+            let _ = self.buckets.remove(hash)
+            return true
+        }
+        if index == 0 {
+            let Some(record) = collisions.pop() else { return false }
+            bucket.first = record
+        } else {
+            let _ = collisions.swap_remove(index - 1)
+        }
+        if collisions.is_empty() {
+            collisions.drop()
+            bucket.collisions = None
+        }
+        bucket.revision = stamp
+        let _ = self.buckets.insert(hash, bucket)
+        return true
+    }
+
+    // Retain-only removal by exact snapshot revision. Runs under the shard gate
+    // without calling user equality or copying the collision bucket.
+    fn remove_revision(self, hash: i64, revision: i64) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let Some(bucket) = self.buckets.get(hash) else { return false }
+        let index = bucket.index_of_revision(revision)
+        if index < 0 { return false }
+        let Some(stamp) = self.next_revision_locked() else { return false }
+        return self.remove_index_locked(hash, bucket, index, stamp)
     }
 
     fn snapshot(self) -> Vec[MapRecord[K, V]] {
@@ -393,11 +416,7 @@ impl[K: HashKey, V] ConcurrentMap[K, V] {
             let record = records.index_get(i)
             if !keep(record.key, record.value) {
                 let hash = self.hash(record.key)
-                let mut seen = shard.observe(hash, record.key)
-                while seen.revision() == record.revision {
-                    if shard.commit(hash, record.key, seen, None) { break }
-                    seen = shard.observe(hash, record.key)
-                }
+                let _ = shard.remove_revision(hash, record.revision)
             }
             i += 1
         }
