@@ -353,9 +353,24 @@ fn read_chunk_size(address: i64, start: i64, end: i64, available: i64) -> Result
 }
 
 fn http_check_trailers(address: i64, start: i64, size: i64) -> Result[void, HttpErr] {
+    let budget_end = start + max_head_bytes()
     let mut pos = start
     while true {
-        let end = chunk_line(address, pos, size)?
+        let remaining = budget_end - pos
+        if remaining < 2 && pos < size {
+            let first = scan_byte(address, pos)
+            if first == 10 { return Err(HttpErr.Malformed) }
+            if first != 13 { return Err(HttpErr.MessageTooLarge) }
+        }
+        let line_limit = if remaining < 2 { pos + 2 } else { budget_end }
+        let scan_end = if size < line_limit { size } else { line_limit }
+        let end = scan_line(address, pos, pos, scan_end)
+        if end == -1 { return Err(HttpErr.Malformed) }
+        if end == -3 { return Err(HttpErr.MessageTooLarge) }
+        if end < 0 {
+            if size >= line_limit { return Err(HttpErr.MessageTooLarge) }
+            return Err(HttpErr.Incomplete)
+        }
         if end == pos {
             if end + 2 != size { return Err(HttpErr.TrailingData) }
             return Ok(void)
