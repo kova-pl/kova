@@ -223,11 +223,19 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
         next_session_num = next_num
         last_activity_ms = daemon_now_ms()
         if sid == "" {
-            let _ = daemon_send_frame(client_fd, daemon_encode_error_response("cannot watch dev roots"), daemon_deadline_ms(500))
+            let reason = if req.session_id != "" && daemon_session_is_attached(sessions, req.session_id) {
+                "session already attached"
+            } else {
+                "cannot watch dev roots"
+            }
+            let _ = daemon_send_frame(client_fd, daemon_encode_error_response(reason), daemon_deadline_ms(500))
         } else {
             let resp = daemon_encode_dev_session_response(sid, false, sessions.len())
-            retained = fd >= 0
-            let _ = daemon_send(client_fd, if retained { KD_ACK } else { KD_RESPONSE_END }, resp, daemon_deadline_ms(500))
+            let sent = daemon_send(client_fd, if fd >= 0 { KD_ACK } else { KD_RESPONSE_END }, resp, daemon_deadline_ms(500))
+            if fd >= 0 {
+                retained = true
+                if !sent { let _ = daemon_close_session(watches, sessions, sid) }
+            }
         }
         return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
     }

@@ -880,6 +880,150 @@ class KovaDaemonTests(unittest.TestCase):
         self.assertGreater(q5["total_errors"], 0)
         self.assertTrue(q5["diagnostics"])
 
+    def test_r11_attached_session_protected_from_replacement_and_unregister(self):
+        sock = self._sock("r11-own.sock")
+        env = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock))
+        start = subprocess.check_output(
+            [KOVA, "daemon", "start", "--socket", str(sock), "--idle-secs", "30", "--json"],
+            cwd=self.root, env=env, timeout=20,
+        )
+        digest = json.loads(start)["compiler_digest"].encode()
+        watch_dir = self.root / "watch_a"
+        other_dir = self.root / "watch_b"
+        watch_dir.mkdir()
+        other_dir.mkdir()
+
+        def attach(session_id: str, watch_paths: list[str]):
+            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(conn.close)
+            conn.settimeout(5)
+            conn.connect(str(sock))
+            conn.sendall(struct.pack("<IBBH", len(digest), 2, 1, 1) + digest)
+            n, version, tag, stream = struct.unpack("<IBBH", conn.recv(8, socket.MSG_WAITALL))
+            hello_ack = conn.recv(n, socket.MSG_WAITALL)
+            self.assertEqual((version, tag, stream), (2, 2, 1), hello_ack)
+            req = json.dumps({
+                "protocol_version": 2,
+                "op": "dev_attach",
+                "session_id": session_id,
+                "workspace_root": str(watch_dir.resolve()),
+                "watch_paths": watch_paths,
+            }).encode()
+            conn.sendall(struct.pack("<IBBH", len(req), 2, 3, 1) + req)
+            n, version, tag, stream = struct.unpack("<IBBH", conn.recv(8, socket.MSG_WAITALL))
+            body = json.loads(conn.recv(n, socket.MSG_WAITALL))
+            self.assertEqual((version, stream), (2, 1), body)
+            return conn, tag, body
+
+        def expect_event(conn: socket.socket, expected_path: Path):
+            n, version, tag, stream = struct.unpack("<IBBH", conn.recv(8, socket.MSG_WAITALL))
+            self.assertEqual((version, tag, stream), (2, 6, 1))
+            self.assertEqual(conn.recv(n, socket.MSG_WAITALL).decode(), str(expected_path.resolve()))
+
+        def wait_status(predicate):
+            deadline = time.monotonic() + 5.0
+            last = None
+            while time.monotonic() < deadline:
+                last = _uds_rpc(sock, {"op": "status", "protocol_version": 2})
+                if predicate(last):
+                    return last
+                time.sleep(0.05)
+            self.fail(f"daemon status did not satisfy predicate: {last}")
+
+        # 1. Session A attaches with explicit ID "dev-1".
+        conn_a, tag_a, body_a = attach("dev-1", [str(watch_dir.resolve())])
+        self.assertEqual(tag_a, 2, body_a)
+        self.assertTrue(body_a["ok"], body_a)
+        self.assertEqual(body_a["session_id"], "dev-1")
+        self.assertEqual(_uds_rpc(sock, {"op": "status", "protocol_version": 2})["watch_roots"], 1)
+
+        # 2. Client B attempts dev_register with the same ID -> rejected; A still receives events.
+        reg_conflict = _uds_rpc(sock, {
+            "op": "dev_register",
+            "protocol_version": 2,
+            "session_id": "dev-1",
+            "workspace_root": str(other_dir.resolve()),
+            "watch_paths": [str(other_dir.resolve())],
+        })
+        self.assertFalse(reg_conflict["ok"], reg_conflict)
+        (watch_dir / "after_register.kova").write_text("package a1\n")
+        expect_event(conn_a, watch_dir)
+
+        # 3. Client B attempts dev_attach with the same ID -> rejected before allocating new watch.
+        conn_b, tag_b, body_b = attach("dev-1", [str(other_dir.resolve())])
+        self.assertEqual(tag_b, 8, body_b)
+        self.assertFalse(body_b["ok"], body_b)
+        conn_b.close()
+        self.assertEqual(_uds_rpc(sock, {"op": "status", "protocol_version": 2})["watch_roots"], 1)
+        (watch_dir / "after_attach.kova").write_text("package a2\n")
+        expect_event(conn_a, watch_dir)
+
+        # 4. Client B requests dev_unregister for A -> refused; A remains attached and receives events.
+        unreg_a = _uds_rpc(sock, {"op": "dev_unregister", "protocol_version": 2, "session_id": "dev-1"})
+        self.assertFalse(unreg_a["removed"], unreg_a)
+        self.assertEqual(_uds_rpc(sock, {"op": "status", "protocol_version": 2})["watch_roots"], 1)
+        (watch_dir / "after_unregister.kova").write_text("package a3\n")
+        expect_event(conn_a, watch_dir)
+
+        # 5. Auto-assigned ID skips occupied "dev-1", and plain dev_register can still unregister via RPC.
+        auto_reg = _uds_rpc(sock, {
+            "op": "dev_register",
+            "protocol_version": 2,
+            "session_id": "",
+            "workspace_root": str(other_dir.resolve()),
+            "watch_paths": [str(other_dir.resolve())],
+        })
+        self.assertTrue(auto_reg["ok"], auto_reg)
+        self.assertEqual(auto_reg["session_id"], "dev-2")
+        unreg_plain = _uds_rpc(sock, {"op": "dev_unregister", "protocol_version": 2, "session_id": "dev-2"})
+        self.assertTrue(unreg_plain["ok"], unreg_plain)
+        self.assertTrue(unreg_plain["removed"], unreg_plain)
+        self.assertEqual(unreg_plain["active_sessions"], 1)
+
+        # 6. Failed attach sharing watch_dir rolls back its watch refcount cleanly.
+        conn_fail, tag_fail, body_fail = attach(
+            "r11-rollback", [str(watch_dir.resolve()), str(self.root / "nonexistent_watch_dir")]
+        )
+        self.assertEqual(tag_fail, 8, body_fail)
+        self.assertFalse(body_fail["ok"], body_fail)
+        conn_fail.close()
+        self.assertEqual(_uds_rpc(sock, {"op": "status", "protocol_version": 2})["watch_roots"], 1)
+        (watch_dir / "after_rollback.kova").write_text("package a4\n")
+        expect_event(conn_a, watch_dir)
+
+        # 7. After A disconnects and is reclaimed, the same ID can be reused.
+        conn_a.close()
+        wait_status(lambda s: s["watch_roots"] == 0 and s["sessions"] == [])
+        conn_c, tag_c, body_c = attach("dev-1", [str(watch_dir.resolve())])
+        self.assertEqual(tag_c, 2, body_c)
+        self.assertTrue(body_c["ok"], body_c)
+        self.assertEqual(body_c["session_id"], "dev-1")
+        (watch_dir / "after_reattach.kova").write_text("package a5\n")
+        expect_event(conn_c, watch_dir)
+        conn_c.close()
+        wait_status(lambda s: s["watch_roots"] == 0 and s["sessions"] == [])
+
+    def test_r11_session_service_missing_root_guard(self):
+        src = (ROOT / "compiler" / "daemon_session.kova").read_text(encoding="utf-8")
+        svc_start = src.index("pub fn session_service(")
+        close_start = src.index("pub fn session_close(")
+        status_start = src.index("pub fn session_status(")
+        svc_body = src[svc_start:close_start]
+        close_body = src[close_start:status_start]
+
+        # Must check root_index before indexing watches.roots and reclaim via internal close.
+        self.assertNotIn("watches.roots.index_get(root_index(", svc_body)
+        idx_pos = svc_body.index("root_index(watches.roots, path)")
+        guard_pos = svc_body.index("if idx < 0", idx_pos)
+        get_pos = svc_body.index("watches.roots.index_get(idx)", guard_pos)
+        self.assertLess(idx_pos, guard_pos)
+        self.assertLess(guard_pos, get_pos)
+        self.assertIn("closed = true", svc_body[guard_pos:get_pos])
+        self.assertIn("daemon_close_session(", svc_body)
+        self.assertNotIn("daemon_unregister_session(", svc_body)
+        self.assertIn("daemon_close_session(", close_body)
+        self.assertNotIn("daemon_unregister_session(", close_body)
+
 
 if __name__ == "__main__":
     unittest.main()
