@@ -41,6 +41,10 @@ struct BorrowState {
     local_start: u32,
     local_len: u32,
     own_states: DomainVec[u8],
+    // Field slots follow local slots so branches and loops snapshot both.
+    field_starts: DomainVec[i64],
+    field_names: DomainVec[SymId],
+    field_owners: DomainVec[i64],
     decl_loop_depth: DomainVec[i64],
     active_locals: DomainVec[LocalId],
     loop_stack: DomainVec[LoopContext],
@@ -76,6 +80,23 @@ impl BorrowState {
             unbounded_locals.push(0)
             i += 1
         }
+        let starts = DomainVec[i64].with_capacity(count + 1)
+        let names = DomainVec[SymId].new()
+        let owners = DomainVec[i64].new()
+        for li in 0..count {
+            starts.push(names.len())
+            let local = hir.locals.index_get(hir_i64(body.local_start) + li)
+            if !local.is_unique { continue }
+            let did = hir_base_type_def_id(hir, local.type_id)
+            if did == HIR_NONE { continue }
+            let td = hir.types.index_get(hir_i64(did))
+            for fi in 0..hir_i64(td.field_len) {
+                names.push(hir.fields.index_get(hir_i64(td.field_start) + fi).name_sym)
+                owners.push(li)
+                states.push(if local.is_param { OWN_ALIVE } else { OWN_UNINIT })
+            }
+        }
+        starts.push(names.len())
         let edge_from = DomainVec[i64].with_capacity(64)
         let edge_to = DomainVec[i64].with_capacity(64)
         let events = DomainVec[HirLifetimeEvent].with_capacity(32)
@@ -87,6 +108,7 @@ impl BorrowState {
             local_start: body.local_start,
             local_len: body.local_len,
             own_states: states,
+            field_starts: starts, field_names: names, field_owners: owners,
             decl_loop_depth: ldepths,
             active_locals: DomainVec[LocalId].with_capacity(16),
             loop_stack: DomainVec[LoopContext].with_capacity(4),
@@ -109,6 +131,9 @@ impl BorrowState {
 
     fn destroy(self) -> void {
         self.own_states.destroy()
+        self.field_starts.destroy()
+        self.field_names.destroy()
+        self.field_owners.destroy()
         self.decl_loop_depth.destroy()
         self.unbounded_arena_locals.destroy()
         self.active_locals.destroy()
@@ -144,6 +169,9 @@ impl BorrowState {
         if s < 0 { return }
         let mut os = self.own_states
         os.index_set(s, st)
+        for i in self.field_starts.index_get(s)..self.field_starts.index_get(s + 1) {
+            os.index_set(hir_i64(self.local_len) + i, st)
+        }
     }
 
     fn new_cfg_block(self, ev: HirLifetimeEvent) -> i64 {
@@ -403,7 +431,10 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
     let s = bs.slot(lid)
     if s < 0 { return bs }
     let loc = hir.locals.index_get(hir_i64(lid))
-    let cur = bs.get_own(lid)
+    let mut cur = bs.get_own(lid)
+    for i in bs.field_starts.index_get(s)..bs.field_starts.index_get(s + 1) {
+        if bs.own_states.index_get(hir_i64(bs.local_len) + i) >= OWN_MOVED { cur = OWN_MAYBE_MOVED }
+    }
     let is_once = is_once_fn_local(hir, lid)
 
     if (loc.is_unique || is_once) && (cur == OWN_MOVED || cur == OWN_MAYBE_MOVED) {
@@ -506,6 +537,33 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
     if e.kind == HIR_EXPR_FIELD {
         // Field projection `s.f` borrows `s` unless consuming a `@unique` field (e.g. `routed.response.body.drop()`).
         let is_unique_field_move = consume_value && hir.pool.is_unique(e.type_id)
+        let base = hir.exprs.index_get(hir_i64(e.data0))
+        if base.kind == HIR_EXPR_LOCAL {
+            let slot = bs.slot(base.data0)
+            if slot >= 0 {
+                for i in bs.field_starts.index_get(slot)..bs.field_starts.index_get(slot + 1) {
+                    if bs.field_names.index_get(i) != e.data1 { continue }
+                    let index = hir_i64(bs.local_len) + i
+                    if bs.own_states.index_get(index) >= OWN_MOVED {
+                        hir.diags.error("E0208", e.span, "use of moved field `" + hir.pool.sym_text(e.data1) + "`")
+                    }
+                    if is_unique_field_move {
+                        let mut states = bs.own_states
+                        states.index_set(index, OWN_MOVED)
+                        // Disarm the aggregate cleanup when ownership leaves it.
+                        let mut moved = base
+                        moved.flags = moved.flags | HIR_EFLAG_MOVE
+                        let mut exprs = hir.exprs
+                        exprs.index_set(hir_i64(e.data0), moved)
+                    }
+                    let _ = bs.emit_cfg_event(HirLifetimeEvent {
+                        binding: hir_i64(base.data0), defines: false, reads: !is_unique_field_move,
+                        invalidates: is_unique_field_move,
+                    })
+                    return bs
+                }
+            }
+        }
         return borrow_check_expr(hir, bs, e.data0, is_unique_field_move)
     }
 
@@ -999,6 +1057,18 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     bs.set_own(lid, OWN_ALIVE)
                 }
             } else {
+                if lhs.kind == HIR_EXPR_FIELD && hir_i64(st.data0) == TOK_EQ {
+                    let base = hir.exprs.index_get(hir_i64(lhs.data0))
+                    let slot = if base.kind == HIR_EXPR_LOCAL { bs.slot(base.data0) } else { -1 }
+                    if slot >= 0 && bs.get_own(base.data0) == OWN_ALIVE {
+                        for fi in bs.field_starts.index_get(slot)..bs.field_starts.index_get(slot + 1) {
+                            if bs.field_names.index_get(fi) == lhs.data1 {
+                                let mut states = bs.own_states
+                                states.index_set(hir_i64(bs.local_len) + fi, OWN_ALIVE)
+                            }
+                        }
+                    }
+                }
                 bs = borrow_check_expr(hir, bs, lhs_e, false)
             }
         } else if st.kind == HIR_STMT_EXPR {
@@ -1145,10 +1215,13 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 }
                 let mut si: i64 = 0
                 while si < bs.own_states.len() {
+                    let owner = if si < hir_i64(bs.local_len) { si } else {
+                        bs.field_owners.index_get(si - hir_i64(bs.local_len))
+                    }
                     if entry_own.index_get(si) == OWN_ALIVE &&
-                       bs.decl_loop_depth.index_get(si) < bs.loop_depth &&
+                       bs.decl_loop_depth.index_get(owner) < bs.loop_depth &&
                        (backedge_own.index_get(si) == OWN_MOVED || backedge_own.index_get(si) == OWN_MAYBE_MOVED) {
-                        let lid = bs.local_start + hir_u32(si)
+                        let lid = bs.local_start + hir_u32(owner)
                         let loc = hir.locals.index_get(hir_i64(lid))
                         if is_once_fn_local(hir, lid) {
                             hir.diags.error("E0941", st.span,
