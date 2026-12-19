@@ -1,0 +1,370 @@
+//! R20 PR-04: linear-time non-overlapping Aho-Corasick matching regression,
+//! differential verification against a naive reference, and pathological
+//! long-prefix performance matrix.
+
+package r20_ac_nonoverlap
+
+import std.collections.{Vec}
+import std.text.{AcErr, AcMatch, AhoCorasick, byte_slice, repeat}
+
+fn naive_starts_with(text_bytes: []u8, pos: i64, pat_bytes: []u8) -> bool {
+    let plen = pat_bytes.len()
+    if pos + plen > text_bytes.len() {
+        return false
+    }
+    let mut i = 0
+    while i < plen {
+        if text_bytes[pos + i] != pat_bytes[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn naive_find_all(patterns: []String, text: String) -> Vec[AcMatch] {
+    let text_bytes = text.as_bytes()
+    let tlen = text_bytes.len()
+    let pcount = patterns.len()
+    let mut out = Vec[AcMatch].new()
+    let mut pos = 0
+    while pos < tlen {
+        let mut found = false
+        let mut best_pid = 0
+        let mut best_start = 0
+        let mut best_end = 0
+        let mut s = pos
+        while s < tlen && !found {
+            let mut pid = 0
+            while pid < pcount {
+                let pat = patterns[pid]
+                let pat_bytes = pat.as_bytes()
+                if naive_starts_with(text_bytes, s, pat_bytes) {
+                    found = true
+                    best_pid = pid
+                    best_start = s
+                    best_end = s + pat_bytes.len()
+                    break
+                }
+                pid += 1
+            }
+            s += 1
+        }
+        if !found {
+            break
+        }
+        out.push(AcMatch {
+            pattern_id: best_pid,
+            start: best_start,
+            end: best_end,
+        })
+        pos = best_end
+    }
+    return out
+}
+
+fn naive_replace_all(patterns: []String, text: String, replacements: []String) -> String {
+    let matches = naive_find_all(patterns, text)
+    defer matches.drop()
+    let mut out = ""
+    let mut pos = 0
+    let mut i = 0
+    while i < matches.len() {
+        let m = matches[i]
+        if m.start > pos {
+            out = out + byte_slice(text, pos, m.start)
+        }
+        if m.pattern_id >= 0 && m.pattern_id < replacements.len() {
+            out = out + replacements[m.pattern_id]
+        } else {
+            out = out + byte_slice(text, m.start, m.end)
+        }
+        pos = m.end
+        i += 1
+    }
+    if pos < text.len() {
+        out = out + byte_slice(text, pos, text.len())
+    }
+    return out
+}
+
+fn assert_matches_eq(actual: []AcMatch, expected: []AcMatch) -> void {
+    assert_eq(actual.len(), expected.len())
+    let mut i = 0
+    while i < actual.len() {
+        assert_eq(actual[i].pattern_id, expected[i].pattern_id)
+        assert_eq(actual[i].start, expected[i].start)
+        assert_eq(actual[i].end, expected[i].end)
+        i += 1
+    }
+}
+
+fn check_against_naive(patterns: []String, text: String, replacements: []String) -> void {
+    let ac = AhoCorasick.build(patterns) catch { assert(false); return }
+    defer ac.drop()
+
+    let actual = ac.find_all(text)
+    defer actual.drop()
+    let expected = naive_find_all(patterns, text)
+    defer expected.drop()
+    assert_matches_eq(actual.as_slice(), expected.as_slice())
+
+    let actual_rep = ac.replace_all(text, replacements)
+    let expected_rep = naive_replace_all(patterns, text, replacements)
+    assert_eq(actual_rep, expected_rep)
+}
+
+fn test_required_cases() -> void {
+    // 1. ["a", "ab"] on "ab" -> selects "a"
+    let p1: [2]String = ["a", "ab"]
+    let r1: [2]String = ["X", "Y"]
+    let ac1 = AhoCorasick.build(p1[..]) catch { assert(false); return }
+    defer ac1.drop()
+    let m1 = ac1.find_all("ab")
+    defer m1.drop()
+    assert_eq(m1.len(), 1)
+    assert_eq(m1[0].pattern_id, 0)
+    assert_eq(m1[0].start, 0)
+    assert_eq(m1[0].end, 1)
+    assert_eq(ac1.replace_all("ab", r1[..]), "Xb")
+
+    // 2. ["ab", "a"] on "ab" -> selects "ab"
+    let p2: [2]String = ["ab", "a"]
+    let ac2 = AhoCorasick.build(p2[..]) catch { assert(false); return }
+    defer ac2.drop()
+    let m2 = ac2.find_all("ab")
+    defer m2.drop()
+    assert_eq(m2.len(), 1)
+    assert_eq(m2[0].pattern_id, 0)
+    assert_eq(m2[0].start, 0)
+    assert_eq(m2[0].end, 2)
+    assert_eq(ac2.replace_all("ab", r1[..]), "X")
+
+    // 3. ["abcd", "bc"] on "abcd" -> selects "abcd"
+    let p3: [2]String = ["abcd", "bc"]
+    let ac3 = AhoCorasick.build(p3[..]) catch { assert(false); return }
+    defer ac3.drop()
+    let m3 = ac3.find_all("abcd")
+    defer m3.drop()
+    assert_eq(m3.len(), 1)
+    assert_eq(m3[0].pattern_id, 0)
+    assert_eq(m3[0].start, 0)
+    assert_eq(m3[0].end, 4)
+    assert_eq(ac3.replace_all("abcd", r1[..]), "X")
+
+    // 4. ["abcd", "bc"] on "abcx" -> selects "bc"
+    let m4 = ac3.find_all("abcx")
+    defer m4.drop()
+    assert_eq(m4.len(), 1)
+    assert_eq(m4[0].pattern_id, 1)
+    assert_eq(m4[0].start, 1)
+    assert_eq(m4[0].end, 3)
+    assert_eq(ac3.replace_all("abcx", r1[..]), "aYx")
+
+    // 5. ["foo", "foo"] on "foo" -> selects ID 0
+    let p5: [2]String = ["foo", "foo"]
+    let ac5 = AhoCorasick.build(p5[..]) catch { assert(false); return }
+    defer ac5.drop()
+    let m5 = ac5.find_all("foo")
+    defer m5.drop()
+    assert_eq(m5.len(), 1)
+    assert_eq(m5[0].pattern_id, 0)
+    assert_eq(m5[0].start, 0)
+    assert_eq(m5[0].end, 3)
+    assert_eq(ac5.replace_all("foo", r1[..]), "X")
+
+    // 6. ["a", "aaab"] on "aaaa" -> 4 non-overlapping short matches
+    let p6: [2]String = ["a", "aaab"]
+    let ac6 = AhoCorasick.build(p6[..]) catch { assert(false); return }
+    defer ac6.drop()
+    let m6 = ac6.find_all("aaaa")
+    defer m6.drop()
+    assert_eq(m6.len(), 4)
+    let mut i = 0
+    while i < 4 {
+        assert_eq(m6[i].pattern_id, 0)
+        assert_eq(m6[i].start, i)
+        assert_eq(m6[i].end, i + 1)
+        i += 1
+    }
+    assert_eq(ac6.replace_all("aaaa", r1[..]), "XXXX")
+}
+
+fn test_invariants_and_limits() -> void {
+    // Missing replacement preserves original text.
+    let pats: [3]String = ["cat", "dog", "fox"]
+    let short_repls: [1]String = ["CAT"]
+    let ac = AhoCorasick.build(pats[..]) catch { assert(false); return }
+    defer ac.drop()
+    assert_eq(ac.replace_all("cat dog fox", short_repls[..]), "CAT dog fox")
+
+    // find_overlapping semantics & order remain unchanged.
+    let ov_pats: [4]String = ["he", "she", "his", "hers"]
+    let ov_ac = AhoCorasick.build(ov_pats[..]) catch { assert(false); return }
+    defer ov_ac.drop()
+    let ov = ov_ac.find_overlapping("ushers")
+    defer ov.drop()
+    assert_eq(ov.len(), 3)
+    assert_eq(ov[0].pattern_id, 1)
+    assert_eq(ov[0].start, 1)
+    assert_eq(ov[0].end, 4)
+    assert_eq(ov[1].pattern_id, 0)
+    assert_eq(ov[1].start, 2)
+    assert_eq(ov[1].end, 4)
+    assert_eq(ov[2].pattern_id, 3)
+    assert_eq(ov[2].start, 2)
+    assert_eq(ov[2].end, 6)
+
+    // Existing pattern limits remain enforced.
+    let s_4097 = repeat("a", 4097)
+    let too_long: [1]String = [s_4097]
+    assert(match AhoCorasick.build(too_long[..]) {
+        Err(AcErr.PatternTooLong) => true,
+        _ => false,
+    })
+
+    let mut too_many = Vec[String].new()
+    defer too_many.drop()
+    let mut i = 0
+    while i < 1025 {
+        too_many.push("a")
+        i += 1
+    }
+    assert(match AhoCorasick.build(too_many.as_slice()) {
+        Err(AcErr.TooManyPatterns) => true,
+        _ => false,
+    })
+
+    let chunk4k = repeat("a", 4000)
+    let too_big: [5]String = [chunk4k, chunk4k, chunk4k, chunk4k, chunk4k]
+    assert(match AhoCorasick.build(too_big[..]) {
+        Err(AcErr.TotalBytesTooLarge) => true,
+        _ => false,
+    })
+}
+
+fn test_differential_against_naive() -> void {
+    let p1: [5]String = ["ab", "a", "abc", "bc", "c"]
+    let r1: [5]String = ["[0]", "[1]", "[2]", "[3]", "[4]"]
+    let r1_partial: [2]String = ["[0]", "[1]"]
+    let texts1: [8]String = [
+        "",
+        "a",
+        "ab",
+        "abc",
+        "abcaabbc",
+        "zzabcbczz",
+        "aaaaabbbbcccc",
+        "cbaabcbabca",
+    ]
+    let mut i = 0
+    while i < 8 {
+        check_against_naive(p1[..], texts1[i], r1[..])
+        check_against_naive(p1[..], texts1[i], r1_partial[..])
+        i += 1
+    }
+
+    let p2: [6]String = ["aaaa", "aa", "aab", "ab", "aa", "b"]
+    let r2: [6]String = ["A4", "A2", "AAB", "AB", "DUP", "B"]
+    let texts2: [6]String = [
+        "aaaaa",
+        "aaabaaab",
+        "baaabaab",
+        "ababab",
+        "xaaayaaabz",
+        "bbbb",
+    ]
+    i = 0
+    while i < 6 {
+        check_against_naive(p2[..], texts2[i], r2[..])
+        i += 1
+    }
+
+    let p3: [4]String = ["abcd", "bcde", "cd", "bc"]
+    let r3: [4]String = ["<0>", "<1>", "<2>", "<3>"]
+    let texts3: [6]String = [
+        "abcdef",
+        "xbcde",
+        "abcxbcde",
+        "cdbcabcd",
+        "abcdeabcd",
+        "bcd",
+    ]
+    i = 0
+    while i < 6 {
+        check_against_naive(p3[..], texts3[i], r3[..])
+        i += 1
+    }
+}
+
+fn test_chunk_boundary_crossing() -> void {
+    // Verify a match starting just before the 16,384-byte chunk boundary and
+    // ending past it is selected identically without overlap or duplication.
+    let pats: [2]String = ["xyz12345", "123"]
+    let repls: [2]String = ["LONG", "SHORT"]
+    let ac = AhoCorasick.build(pats[..]) catch { assert(false); return }
+    defer ac.drop()
+
+    let prefix = repeat("p", 16381)
+    let suffix = repeat("q", 2000)
+    let text = prefix + "xyz12345" + suffix
+    let matches = ac.find_all(text)
+    defer matches.drop()
+    assert_eq(matches.len(), 1)
+    assert_eq(matches[0].pattern_id, 0)
+    assert_eq(matches[0].start, 16381)
+    assert_eq(matches[0].end, 16389)
+
+    let replaced = ac.replace_all(text, repls[..])
+    assert_eq(replaced, prefix + "LONG" + suffix)
+}
+
+fn verify_long_prefix_case(text_len: i64, long_pat_len: i64) -> void {
+    let long_pat = repeat("a", long_pat_len - 1) + "b"
+    let pats: [2]String = ["a", long_pat]
+    let repls: [2]String = ["x", "Y"]
+    let ac = AhoCorasick.build(pats[..]) catch { assert(false); return }
+    defer ac.drop()
+
+    let text = repeat("a", text_len)
+    let matches = ac.find_all(text)
+    defer matches.drop()
+    assert_eq(matches.len(), text_len)
+    let mut i = 0
+    while i < text_len {
+        assert_eq(matches[i].pattern_id, 0)
+        assert_eq(matches[i].start, i)
+        assert_eq(matches[i].end, i + 1)
+        i += 1
+    }
+    let replaced = ac.replace_all(text, repls[..])
+    assert_eq(replaced, repeat("x", text_len))
+}
+
+fn test_perf_matrix() -> void {
+    // Matrix 1: patterns = ["a", "a" * 4095 + "b"], N = 1024..16384
+    let ns: [5]i64 = [1024, 2048, 4096, 8192, 16384]
+    let mut i = 0
+    while i < 5 {
+        verify_long_prefix_case(ns[i], 4096)
+        i += 1
+    }
+
+    // Matrix 2: fixed N = 16384, longest pattern length = 64, 256, 1024, 4096
+    let ls: [4]i64 = [64, 256, 1024, 4096]
+    i = 0
+    while i < 4 {
+        verify_long_prefix_case(16384, ls[i])
+        i += 1
+    }
+}
+
+fn main() -> i64 {
+    test_required_cases()
+    test_invariants_and_limits()
+    test_differential_against_naive()
+    test_chunk_boundary_crossing()
+    test_perf_matrix()
+    println("R20 PR-04 AhoCorasick non-overlapping PASS")
+    return 0
+}
