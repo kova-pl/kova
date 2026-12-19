@@ -1,12 +1,13 @@
 package kova_stage1
 
+import stage1.storage.bytes.{DomainBytes}
 import obs_client
 import obs_protocol.{obs_stub_codes_valid}
 import obs_agent_stream.{obs_agent_quote}
 import kova_obs_cards
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.text.{byte_len, byte_at, starts_with, contains}
+import std.text.{byte_len, byte_at, starts_with, contains, byte_slice}
 
 pub struct KovaObsRuntimeEntry {
     pub pid: i64, pub socket_path: String, pub ring_dir: String,
@@ -212,4 +213,116 @@ pub fn kova_obs_daemon_dispatch(path: String, mut request: ObsFrame,
     return kova_obs_dispatch(path, mut request, 65536, |probe: KovaObsProbe| -> bool {
         return kova_obs_local_path(probe.instance)
     }, exchange)
+}
+
+// All offsets are little-endian. Validate the complete extent before reading
+// a table, so that a truncated field can never be mistaken for zero.
+pub fn kova_obs_word(data: DomainBytes, offset: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    for i in 0..width {
+        let byte = data.at(offset + width - i - 1) ?? 0
+        value = (value << 8) | builtin.to[u64](byte)
+    }
+    return value
+}
+
+pub fn kova_obs_hex(data: DomainBytes, offset: i64, size: i64) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = ""
+    for i in 0..size {
+        let n = builtin.to[i64](data.at(offset+i) ?? 0)
+        out = out + byte_slice(digits, n/16, n/16+1) + byte_slice(digits, n%16, n%16+1)
+    }
+    return out
+}
+
+pub struct KovaObsIdentity {
+    pub machine: u64, pub kind: u64, pub id: String,
+}
+
+pub fn kova_obs_identity(data: DomainBytes, pos: i64, id: i64) -> Result[KovaObsIdentity, String] {
+    if data.len() < id+32 || pos < 0 || pos+4 > id { return Err("invalid_build_id") }
+    let kind = kova_obs_word(data,pos+2,1)
+    let size = builtin.lossy_to[i64](kova_obs_word(data,pos+3,1))
+    if kind > 3 { return Err("unsupported_module") }
+    if size > 32 || (kind == 0 && size != 0) { return Err("invalid_build_id") }
+    for i in size..32 {
+        if kova_obs_word(data,id+i,1) != 0 { return Err("invalid_build_id") }
+    }
+    return Ok(KovaObsIdentity { machine: kova_obs_word(data,pos,2), kind: kind, id: kova_obs_hex(data,id,size) })
+}
+
+pub struct KovaObsHeader {
+    pub identity: KovaObsIdentity, pub registry_version: u64, pub text_rva: u64,
+    pub ticks_per_second: u64, pub next_seq: u64, pub origin_ticks: u64, pub origin_unix_ns: u64,
+    pub run_id: String, pub worker_id: u64, pub slot_count: u64, pub dropped_events: u64,
+    pub clock_kind: u64, pub flags: u64, pub first_seq: u64,
+}
+
+pub fn kova_obs_header(data: DomainBytes) -> Result[KovaObsHeader, String] {
+    if data.len() < 128 || kova_obs_word(data,0,4) != 0x53424f4b || kova_obs_word(data,4,2) != 2 ||
+        kova_obs_word(data,6,2) != 128 || kova_obs_word(data,120,2) != 32 {
+        return Err("incompatible .kobs recording: expected KOBS v2.0, 128-byte header and 32-byte slots")
+    }
+    let capacity = kova_obs_word(data,108,4)
+    let rate = kova_obs_word(data,56,8)
+    if capacity < 2 || data.len() != 128 + builtin.lossy_to[i64](capacity)*32 || rate == 0 {
+        return Err("invalid .kobs slot count, file size or clock rate")
+    }
+    let seq = kova_obs_word(data,64,8)
+    // One spare slot protects against a partially published write.
+    let first = if seq >= capacity { seq - capacity + 1 } else { 0 }
+    return Ok(KovaObsHeader { identity: kova_obs_identity(data,8,24)?, registry_version: kova_obs_word(data,12,4),
+        text_rva: kova_obs_word(data,16,8), ticks_per_second: rate, next_seq: seq,
+        origin_ticks: kova_obs_word(data,72,8), origin_unix_ns: kova_obs_word(data,80,8),
+        run_id: kova_obs_hex(data,88,16), worker_id: kova_obs_word(data,104,4), slot_count: capacity,
+        dropped_events: kova_obs_word(data,112,8), clock_kind: kova_obs_word(data,122,2),
+        flags: kova_obs_word(data,124,4), first_seq: first })
+}
+
+pub struct KovaObsRecord {
+    pub ticks: u64, pub kind: u16, pub flags: u16, pub task_id: u32,
+    pub loc_id: u32, pub arg0: u64, pub arg1: u64,
+}
+
+pub fn kova_obs_decode(data: DomainBytes, mut events: Vec[KovaObsRecord]) -> Result[KovaObsHeader, String] {
+    let h = kova_obs_header(data)?
+    let mut epoch = h.origin_ticks
+    let mut seq = h.first_seq
+    while seq < h.next_seq {
+        let at = 128 + builtin.lossy_to[i64](seq % h.slot_count)*32
+        let kind = builtin.lossy_to[u16](kova_obs_word(data,at+4,2))
+        let arg0 = kova_obs_word(data,at+16,8)
+        let delta = kova_obs_word(data,at,4)
+        if kind == 1 { epoch = arg0 }
+        else if epoch > 18446744073709551615 - delta { return Err("invalid .kobs tick overflow") }
+        events.push(KovaObsRecord { ticks: if kind == 1 { epoch } else { epoch + delta },
+            kind: kind, flags: builtin.lossy_to[u16](kova_obs_word(data,at+6,2)),
+            task_id: builtin.lossy_to[u32](kova_obs_word(data,at+8,4)),
+            loc_id: builtin.lossy_to[u32](kova_obs_word(data,at+12,4)), arg0: arg0, arg1: kova_obs_word(data,at+24,8) })
+        seq += 1
+    }
+    return Ok(h)
+}
+
+pub fn kova_obs_event_name(kind: u16) -> String {
+    if kind == 1 { return "time_epoch" }
+    if kind == 2 { return "ring_freeze" }
+    if kind >= 0x1001 && kind <= 0x100b {
+        let names = ["poll_begin","poll_end","park","unpark","cancel_root","cancel_cascade",
+            "drain_wait_begin","drain_wait_end","lock_contended","lock_acquire","lock_release"]
+        return names[builtin.to[i64](kind)-0x1001]
+    }
+    if kind >= 0x2001 && kind <= 0x2006 {
+        let names = ["arena_chunk_borrow","chunk_pool_miss","adaptive_shrink","release_os","ledger_quota_cross","arena_bloat_retire"]
+        return names[builtin.to[i64](kind)-0x2001]
+    }
+    if kind >= 0x3001 && kind <= 0x3004 {
+        let names = ["io_submit","io_complete","io_cancel","io_orphan_cqe"]
+        return names[builtin.to[i64](kind)-0x3001]
+    }
+    if kind == 0x4001 { return "fault_trap" }
+    if kind == 0x4002 { return "watchdog_stall" }
+    if kind == 0x5001 { return "probe_hit" }
+    return "unknown"
 }
