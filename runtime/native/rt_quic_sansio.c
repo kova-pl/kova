@@ -9,6 +9,7 @@ typedef keel_quic_conn_t Q;
 #if defined(KEEL_HAS_NGTCP2) && defined(KEEL_HAS_NGHTTP3) &&                   \
     defined(KEEL_HAS_NGTCP2_CRYPTO_GNUTLS) && !defined(__wasm__)
 #define NATIVE_QUIC
+#include "rt_crypto_provider.h"
 #include <gnutls/crypto.h>
 #include <nghttp3/nghttp3.h>
 #include <ngtcp2/ngtcp2_crypto.h>
@@ -413,22 +414,41 @@ static ngtcp2_conn *get_conn(ngtcp2_crypto_conn_ref *r) {
   Q *q = r->user_data;
   return q->transport;
 }
+static int fill_random(gnutls_rnd_level_t level, uint8_t *p, size_t n) {
+  if (!n) {
+    return 0;
+  }
+  if (!p) {
+    return -1;
+  }
+  if (L gnutls_rnd(level, p, n) == 0) {
+    return 0;
+  }
+  if (keel_crypto_random_bytes(p, n) == 0) {
+    return 0;
+  }
+  memset(p, 0, n);
+  return -1;
+}
 static void random_bytes(uint8_t *p, size_t n, const ngtcp2_rand_ctx *ctx) {
-  (void)ctx;
-  if (L gnutls_rnd(GNUTLS_RND_NONCE, p, n)) {
-    memset(p, 0, n);
+  Q *q = ctx ? (Q *)ctx->native_handle : NULL;
+  if (fill_random(GNUTLS_RND_NONCE, p, n) != 0 && q) {
+    q->failed = 1;
   }
 }
 static int new_id(ngtcp2_conn *t, ngtcp2_cid *cid, uint8_t *token, size_t n,
                   void *u) {
   (void)t;
-  (void)u;
+  Q *q = u;
   cid->datalen = n;
-  return (L gnutls_rnd(GNUTLS_RND_RANDOM, cid->data, n) ||
-          L gnutls_rnd(GNUTLS_RND_RANDOM, token,
-                       NGTCP2_STATELESS_RESET_TOKENLEN))
-             ? NGTCP2_ERR_CALLBACK_FAILURE
-             : 0;
+  if (fill_random(GNUTLS_RND_RANDOM, cid->data, n) ||
+      fill_random(GNUTLS_RND_RANDOM, token, NGTCP2_STATELESS_RESET_TOKENLEN)) {
+    if (q) {
+      q->failed = 1;
+    }
+    return NGTCP2_ERR_CALLBACK_FAILURE;
+  }
+  return 0;
 }
 static int handshake(ngtcp2_conn *t, void *u) {
   Q *q = u;
@@ -478,6 +498,7 @@ static int start(Q *q, const ngtcp2_pkt_hd *initial) {
   settings.initial_ts = q->now;
   settings.max_tx_udp_payload_size = 1200;
   settings.no_pmtud = 1;
+  settings.rand_ctx.native_handle = q;
   ngtcp2_transport_params params;
   L ngtcp2_transport_params_default(&params);
   params.initial_max_stream_data_bidi_local =
@@ -489,7 +510,7 @@ static int start(Q *q, const ngtcp2_pkt_hd *initial) {
   params.max_idle_timeout = 30 * NGTCP2_SECONDS;
   params.disable_active_migration = 1;
   ngtcp2_cid src = {.datalen = 16}, dst = {.datalen = 16};
-  if (L gnutls_rnd(GNUTLS_RND_RANDOM, src.data, 16)) {
+  if (fill_random(GNUTLS_RND_RANDOM, src.data, 16)) {
     return -1;
   }
   if (initial) {
@@ -497,13 +518,15 @@ static int start(Q *q, const ngtcp2_pkt_hd *initial) {
     params.original_dcid_present = 1;
     if (L ngtcp2_conn_server_new(&q->transport, &initial->scid, &src, &q->path,
                                  NGTCP2_PROTO_VER_V1, &cb, &settings, &params,
-                                 NULL, q)) {
+                                 NULL, q) ||
+        q->failed) {
       return -1;
     }
-  } else if (L gnutls_rnd(GNUTLS_RND_RANDOM, dst.data, 16) ||
+  } else if (fill_random(GNUTLS_RND_RANDOM, dst.data, 16) ||
              L ngtcp2_conn_client_new(&q->transport, &dst, &src, &q->path,
                                       NGTCP2_PROTO_VER_V1, &cb, &settings,
-                                      &params, NULL, q)) {
+                                      &params, NULL, q) ||
+             q->failed) {
     return -1;
   }
   L ngtcp2_conn_set_tls_native_handle(q->transport, q->tls);
@@ -667,7 +690,8 @@ int32_t keel_rt_quic_feed_datagram(Q *q, const uint8_t *p, size_t n,
       return fail(q);
     }
   }
-  if (L ngtcp2_conn_read_pkt(q->transport, &q->path, NULL, p, n, now)) {
+  if (L ngtcp2_conn_read_pkt(q->transport, &q->path, NULL, p, n, now) ||
+      q->failed) {
     return fail(q);
   }
   return 0;
@@ -689,6 +713,7 @@ int64_t keel_rt_quic_drain_datagram(Q *q, uint8_t *out, size_t cap,
       return 0;
     }
     if (start(q, NULL)) {
+      memset(out, 0, 1200);
       return fail(q);
     }
   }
@@ -701,7 +726,8 @@ int64_t keel_rt_quic_drain_datagram(Q *q, uint8_t *out, size_t cap,
     L ngtcp2_ccerr_set_application_error(&e, q->code, NULL, 0);
     ngtcp2_ssize n = L ngtcp2_conn_write_connection_close(
         q->transport, NULL, NULL, out, 1200, &e, now);
-    if (n < 0) {
+    if (n < 0 || q->failed) {
+      memset(out, 0, 1200);
       return fail(q);
     }
     if (n) {
@@ -725,13 +751,15 @@ int64_t keel_rt_quic_drain_datagram(Q *q, uint8_t *out, size_t cap,
   ngtcp2_ssize n = L ngtcp2_conn_writev_stream(
       q->transport, NULL, NULL, out, 1200, &sent,
       fin ? NGTCP2_WRITE_STREAM_FLAG_FIN : 0, id, tv, count, now);
-  if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
+  if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED && !q->failed) {
     L nghttp3_conn_block_stream(q->http, id);
     n = L ngtcp2_conn_writev_stream(q->transport, NULL, NULL, out, 1200, &sent,
                                     0, -1, NULL, 0, now);
   }
-  if (n < 0 || (sent >= 0 &&
-                L nghttp3_conn_add_write_offset(q->http, id, (size_t)sent))) {
+  if (q->failed || n < 0 ||
+      (sent >= 0 &&
+       L nghttp3_conn_add_write_offset(q->http, id, (size_t)sent))) {
+    memset(out, 0, 1200);
     return fail(q);
   }
   if (n > 0) {
@@ -765,9 +793,11 @@ int32_t keel_rt_quic_handle_expiry(Q *q, int64_t now) {
   if (tick(q, now)) {
     return KEEL_QUIC_INVALID;
   }
-  return q->transport && L ngtcp2_conn_handle_expiry(q->transport, now)
-             ? fail(q)
-             : 0;
+  if (q->transport &&
+      (L ngtcp2_conn_handle_expiry(q->transport, now) || q->failed)) {
+    return fail(q);
+  }
+  return q->failed ? fail(q) : 0;
 #else
   return KEEL_QUIC_UNAVAILABLE;
 #endif
@@ -781,10 +811,13 @@ int64_t keel_rt_quic_open_stream(Q *q) {
     return KEEL_QUIC_INVALID;
   }
   int64_t id;
-  if (!q->ready || L ngtcp2_conn_open_bidi_stream(q->transport, &id, NULL)) {
+  if (!q->ready) {
     return KEEL_QUIC_AGAIN;
   }
-  if (!request(q, id, 1))
+  if (L ngtcp2_conn_open_bidi_stream(q->transport, &id, NULL)) {
+    return q->failed ? fail(q) : KEEL_QUIC_AGAIN;
+  }
+  if (q->failed || !request(q, id, 1))
     return fail(q);
   return id;
 #else
