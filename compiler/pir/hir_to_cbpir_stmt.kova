@@ -1025,6 +1025,9 @@ pub fn h2c_emit_match_arm(mut ctx: H2cCtx, mut pb: PodBuilder, pat_id: u32, scru
                 bind_tys.push(h2c_map_ty(ctx, p.type_id))
             }
         } else if p.kind == HIR_PAT_LIT {
+            if h2c_map_ty(ctx, scrut_hir_ty) == ctx.str_tid {
+                return Err("flat match arm cannot lower string literal pattern")
+            }
             pat_kind = CBPIR_PAT_INT
             let raw = ctx.hir.pool.sym_text(p.data1)
             if raw == "true" { pat_tag = 1 }
@@ -1073,10 +1076,20 @@ pub fn h2c_emit_match_arm(mut ctx: H2cCtx, mut pb: PodBuilder, pat_id: u32, scru
             while si < sub_len {
                 let sub_pid = ctx.hir.extra_u32.index_get(hir_i64(p.data1) + si)
                 let sp = ctx.hir.pats.index_get(hir_i64(sub_pid))
-                if sp.kind == HIR_PAT_BIND && sp.local_id != HIR_NONE {
-                    let sr = h2c_local_sym(mut ctx, pb, sp.local_id)?
-                    pb = sr.1
-                    bind_syms.push(sr.0)
+                if sp.kind == HIR_PAT_BIND {
+                    if sp.local_id != HIR_NONE {
+                        let sr = h2c_local_sym(mut ctx, pb, sp.local_id)?
+                        pb = sr.1
+                        bind_syms.push(sr.0)
+                        bind_tys.push(h2c_map_ty(ctx, sp.type_id))
+                    } else {
+                        let wsym = ctx.pool.intern_sym("_")?
+                        bind_syms.push(wsym)
+                        bind_tys.push(h2c_map_ty(ctx, sp.type_id))
+                    }
+                } else if sp.kind == HIR_PAT_WILDCARD {
+                    let wsym = ctx.pool.intern_sym("_")?
+                    bind_syms.push(wsym)
                     bind_tys.push(h2c_map_ty(ctx, sp.type_id))
                 } else if sp.kind == HIR_PAT_TUPLE {
                     let tup_ty = h2c_map_ty(ctx, sp.type_id)
@@ -1096,13 +1109,13 @@ pub fn h2c_emit_match_arm(mut ctx: H2cCtx, mut pb: PodBuilder, pat_id: u32, scru
                             pb = esr.1
                             let lsid = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, esr.0, ev, ety, span)
                             pre_stmts.push(lsid)
+                        } else if ep.kind != HIR_PAT_WILDCARD && ep.kind != HIR_PAT_BIND {
+                            return Err("flat match arm cannot lower nested complex tuple subpattern kind " + hir_fmt_i64(builtin.to[i64](ep.kind)))
                         }
                         ti += 1
                     }
                 } else {
-                    let wsym = ctx.pool.intern_sym("_")?
-                    bind_syms.push(wsym)
-                    bind_tys.push(h2c_map_ty(ctx, sp.type_id))
+                    return Err("flat match arm cannot lower complex variant subpattern kind " + hir_fmt_i64(builtin.to[i64](sp.kind)))
                 }
                 si += 1
             }
@@ -1128,6 +1141,8 @@ pub fn h2c_emit_match_arm(mut ctx: H2cCtx, mut pb: PodBuilder, pat_id: u32, scru
                     flags: old_blk.flags,
                 })
             }
+        } else {
+            return Err("flat match arm cannot lower complex pattern kind " + hir_fmt_i64(builtin.to[i64](p.kind)))
         }
     }
 
