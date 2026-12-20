@@ -44,16 +44,37 @@ def measure_bytes(payload: bytes) -> dict[str, int | None]:
 
 
 class _FnCodegen:
-    def __init__(self, fn_ast: dict[str, Any], enum_names: set[str], local_types: dict[str, str]) -> None:
+    def __init__(
+        self,
+        fn_ast: dict[str, Any],
+        enum_names: set[str],
+        local_types: dict[str, str],
+        struct_fields: dict[str, dict[str, str]] | None = None,
+        fn_return_types: dict[str, str] | None = None,
+        enum_variant_types: dict[str, str] | None = None,
+    ) -> None:
         self.fn_ast = fn_ast
         self.enum_names = enum_names
         self.local_types = dict(local_types)
+        self.struct_fields = struct_fields or {}
+        self.fn_return_types = fn_return_types or {}
+        self.enum_variant_types = enum_variant_types or {}
         self.temp_counter = 0
+        self.uses_vec_set = False
+        self.uses_vec_at = False
         self.has_cleanups = any(s["stmt"] in ("defer", "errdefer") for s in fn_ast["body"])
 
     def fresh_tmp(self) -> str:
         self.temp_counter += 1
         return f"__t{self.temp_counter}"
+
+    @staticmethod
+    def _vec_elem_type(container_ty: str) -> str:
+        if container_ty.startswith("[]"):
+            return container_ty[2:]
+        if container_ty.startswith("Vec[") and container_ty.endswith("]"):
+            return container_ty[4:-1]
+        return "unknown"
 
     def infer_type(self, expr: dict[str, Any]) -> str:
         ek = expr["expr"]
@@ -67,15 +88,166 @@ class _FnCodegen:
             return "String"
         if ek == "var":
             return self.local_types.get(expr["name"], "unknown")
-        if ek == "unary":
+        if ek in ("unary", "move"):
             return self.infer_type(expr["operand"])
         if ek == "binary":
             if expr["op"] in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
                 return "bool"
-            return self.infer_type(expr["left"])
+            lty = self.infer_type(expr["left"])
+            return lty if lty != "unknown" else self.infer_type(expr["right"])
         if ek == "struct_lit":
             return expr["type_name"]
+        if ek == "field":
+            recv_ty = self.infer_type(expr["operand"])
+            return self.struct_fields.get(recv_ty, {}).get(expr["field"], "unknown")
+        if ek == "index":
+            return self._vec_elem_type(self.infer_type(expr["operand"]))
+        if ek == "closure":
+            p_sig = ",".join(cp["type"] for cp in expr["params"])
+            return f"fn({p_sig})->{expr['return_type']}"
+        if ek == "call":
+            if expr["callee"]["expr"] == "var":
+                cname = expr["callee"]["name"]
+                if cname == "vec_new" and expr["args"]:
+                    elem_ty = self.infer_type(expr["args"][0])
+                    if elem_ty != "unknown":
+                        return f"Vec[{elem_ty}]"
+                if cname in self.fn_return_types:
+                    return self.fn_return_types[cname]
+                callee_ty = self.local_types.get(cname, "")
+                if callee_ty.startswith("fn(") and "->" in callee_ty:
+                    return callee_ty.split("->", 1)[1]
+                return "unknown"
+            return "unknown"
+        if ek == "method_call":
+            m = expr["method"]
+            if m in ("utf8_len", "len"):
+                return "i64"
+            if m == "utf8_slice":
+                return "String"
+            if m == "get":
+                return self._vec_elem_type(self.infer_type(expr["receiver"]))
+            return "unknown"
         return "unknown"
+
+    def _emit_place_container(self, expr: dict[str, Any], pre_lines: list[str], indent: str) -> str:
+        ek = expr["expr"]
+        if ek == "var":
+            vname = expr["name"]
+            if vname == "None" or vname in self.enum_names:
+                raise EsmCompileError("KC2_0002", self.fn_ast["name"], f"Cannot assign through non-place {vname}")
+            tmp = self.fresh_tmp()
+            pre_lines.append(f"{indent}const {tmp} = {vname};")
+            return tmp
+        if ek == "field":
+            if expr["operand"]["expr"] == "var" and expr["operand"]["name"] in self.enum_names:
+                raise EsmCompileError("KC2_0002", self.fn_ast["name"], "Cannot assign through enum variant")
+            base = self._emit_place_container(expr["operand"], pre_lines, indent)
+            tmp = self.fresh_tmp()
+            pre_lines.append(f"{indent}const {tmp} = {base}.{expr['field']};")
+            return tmp
+        if ek == "index":
+            if self.infer_type(expr["operand"]) == "String":
+                raise EsmCompileError("KC2_0002", self.fn_ast["name"], "Cannot index-assign into immutable String")
+            arr = self._emit_place_container(expr["operand"], pre_lines, indent)
+            idx_code = self.emit_expr(expr["index"], pre_lines, indent)
+            idx_tmp = self.fresh_tmp()
+            pre_lines.append(f"{indent}const {idx_tmp} = {idx_code};")
+            elem_tmp = self.fresh_tmp()
+            self.uses_vec_at = True
+            pre_lines.append(f"{indent}const {elem_tmp} = __kvVecAt({arr}, {idx_tmp});")
+            return elem_tmp
+        if ek in ("call", "method_call"):
+            recv_code = self.emit_expr(expr, pre_lines, indent)
+            tmp = self.fresh_tmp()
+            pre_lines.append(f"{indent}const {tmp} = {recv_code};")
+            return tmp
+        raise EsmCompileError("KC2_0002", self.fn_ast["name"], f"Cannot lower assignment receiver {ek}")
+
+    def _emit_compound_rhs(self, op: str, cur_expr: str, rhs_expr: str, lhs_ty: str, rhs_ty: str) -> str:
+        eff_ty = lhs_ty if lhs_ty != "unknown" else rhs_ty
+        if eff_ty == "i64":
+            helper = {
+                "+=": "i64Add",
+                "-=": "i64Sub",
+                "*=": "i64Mul",
+                "/=": "i64Div",
+                "%=": "i64Rem",
+            }[op]
+            return f"__kv.{helper}({cur_expr}, {rhs_expr})"
+        if eff_ty == "f64":
+            return f"({cur_expr} {op[0]} {rhs_expr})"
+        if eff_ty == "u64":
+            if op == "+=":
+                return f"__kv.u64Add({cur_expr}, {rhs_expr})"
+            if op == "-=":
+                return f"__kv.u64Sub({cur_expr}, {rhs_expr})"
+            raise EsmCompileError("KC2_0002", self.fn_ast["name"], f"Unsupported compound assignment {op} for type u64")
+        raise EsmCompileError("KC2_0002", self.fn_ast["name"], f"Unsupported compound assignment {op} for type {eff_ty}")
+
+    def _emit_assign(self, st: dict[str, Any], out: list[str], indent: str) -> None:
+        op = st["op"]
+        if op not in ("=", "+=", "-=", "*=", "/=", "%="):
+            raise EsmCompileError("KC2_0002", self.fn_ast["name"], f"Unsupported assignment operator {op}")
+        tgt = st["target"]
+        tk = tgt["expr"]
+        lhs_ty = self.infer_type(tgt)
+        rhs_ty = self.infer_type(st["value"])
+        pre: list[str] = []
+
+        if tk == "var":
+            vname = tgt["name"]
+            if vname == "None" or vname in self.enum_names:
+                raise EsmCompileError("KC2_0002", self.fn_ast["name"], f"Invalid assignment target {vname}")
+            rhs_code = self.emit_expr(st["value"], pre, indent)
+            out.extend(pre)
+            if op == "=":
+                out.append(f"{indent}{vname} = __kv.mvsClone({rhs_code});")
+            else:
+                rhs_tmp = self.fresh_tmp()
+                out.append(f"{indent}const {rhs_tmp} = {rhs_code};")
+                combined = self._emit_compound_rhs(op, vname, rhs_tmp, lhs_ty, rhs_ty)
+                out.append(f"{indent}{vname} = {combined};")
+            return
+
+        if tk == "field":
+            if tgt["operand"]["expr"] == "var" and tgt["operand"]["name"] in self.enum_names:
+                raise EsmCompileError("KC2_0002", self.fn_ast["name"], "Cannot assign to enum variant")
+            base = self._emit_place_container(tgt["operand"], pre, indent)
+            field = tgt["field"]
+            rhs_code = self.emit_expr(st["value"], pre, indent)
+            out.extend(pre)
+            if op == "=":
+                out.append(f"{indent}{base}.{field} = __kv.mvsClone({rhs_code});")
+            else:
+                rhs_tmp = self.fresh_tmp()
+                out.append(f"{indent}const {rhs_tmp} = {rhs_code};")
+                combined = self._emit_compound_rhs(op, f"{base}.{field}", rhs_tmp, lhs_ty, rhs_ty)
+                out.append(f"{indent}{base}.{field} = {combined};")
+            return
+
+        if tk == "index":
+            if self.infer_type(tgt["operand"]) == "String":
+                raise EsmCompileError("KC2_0002", self.fn_ast["name"], "Cannot index-assign into immutable String")
+            arr = self._emit_place_container(tgt["operand"], pre, indent)
+            idx_code = self.emit_expr(tgt["index"], pre, indent)
+            idx_tmp = self.fresh_tmp()
+            pre.append(f"{indent}const {idx_tmp} = {idx_code};")
+            rhs_code = self.emit_expr(st["value"], pre, indent)
+            out.extend(pre)
+            rhs_tmp = self.fresh_tmp()
+            out.append(f"{indent}const {rhs_tmp} = {rhs_code};")
+            self.uses_vec_set = True
+            if op == "=":
+                out.append(f"{indent}__kvVecSet({arr}, {idx_tmp}, {rhs_tmp});")
+            else:
+                cur_tmp = self.fresh_tmp()
+                out.append(f"{indent}const {cur_tmp} = __kv.vecGet({arr}, {idx_tmp});")
+                combined = self._emit_compound_rhs(op, cur_tmp, rhs_tmp, lhs_ty, rhs_ty)
+                out.append(f"{indent}__kvVecSet({arr}, {idx_tmp}, {combined});")
+            return
+
+        raise EsmCompileError("KC2_0002", self.fn_ast["name"], f"Unsupported assignment target {tk}")
 
     def emit_expr(self, expr: dict[str, Any], pre_lines: list[str], indent: str) -> str:
         ek = expr["expr"]
@@ -251,18 +423,7 @@ class _FnCodegen:
                 out.append(f"{indent}  {cname}({', '.join(arg_exprs)});")
                 out.append(f"{indent}}} }});")
             elif sk == "assign":
-                pre_a: list[str] = []
-                rhs = self.emit_expr(st["value"], pre_a, indent)
-                out.extend(pre_a)
-                tgt = st["target"]
-                lhs = tgt["name"] if tgt["expr"] == "var" else f"{tgt['operand']['name']}.{tgt['field']}"
-                op = st["op"]
-                if op == "+=" and self.local_types.get(lhs, "i64") == "i64":
-                    out.append(f"{indent}{lhs} = __kv.i64Add({lhs}, {rhs});")
-                elif op == "-=" and self.local_types.get(lhs, "i64") == "i64":
-                    out.append(f"{indent}{lhs} = __kv.i64Sub({lhs}, {rhs});")
-                else:
-                    out.append(f"{indent}{lhs} = __kv.mvsClone({rhs});")
+                self._emit_assign(st, out, indent)
             elif sk == "expr":
                 pre_e: list[str] = []
                 ec = self.emit_expr(st["expr"], pre_e, indent)
@@ -323,9 +484,13 @@ class _FnCodegen:
                         out.append(f"{indent}{'{' if idx == 0 else '} else {'}")
                     else:
                         out.append(f'{indent}{kw} ({stmp}.$tag === {json.dumps(arm["pattern"])}) {{')
+                    saved_types = dict(self.local_types)
                     if arm["binding"]:
                         out.append(f"{indent}  const {arm['binding']} = __kv.mvsClone({stmp}.val);")
+                        if arm["pattern"] in self.enum_variant_types:
+                            self.local_types[arm["binding"]] = self.enum_variant_types[arm["pattern"]]
                     out.extend(self.emit_block(arm["body"], indent + "  "))
+                    self.local_types = saved_types
                 out.append(f"{indent}}}")
         return out
 
@@ -358,6 +523,16 @@ def compile_kova_to_esm(
 
     mod_ast = analysis["modules"][logical_module_name]
     enum_names = {e["name"] for e in mod_ast["enums"]}
+    struct_fields = {
+        s["name"]: {f["name"]: f["type"] for f in s["fields"]}
+        for s in mod_ast["structs"]
+    }
+    fn_return_types = {f["name"]: f["return_type"] for f in mod_ast["functions"]}
+    enum_variant_types: dict[str, str] = {}
+    for e in mod_ast["enums"]:
+        for v in e["variants"]:
+            if v.get("payload_type"):
+                enum_variant_types[v["name"]] = v["payload_type"]
 
     lines = [
         f"// Generated by Kova Web C2 TypedHIR->ESM compiler (module: {logical_module_name})",
@@ -369,38 +544,74 @@ def compile_kova_to_esm(
     lines.append("")
 
     exported_fns: list[str] = []
+    fn_lines: list[str] = []
+    needs_vec_at = False
+    needs_vec_set = False
     for fn_ast in mod_ast["functions"]:
         p_types = {p["name"]: p["type"] for p in fn_ast["params"]}
-        cg = _FnCodegen(fn_ast, enum_names, p_types)
+        cg = _FnCodegen(
+            fn_ast,
+            enum_names,
+            p_types,
+            struct_fields=struct_fields,
+            fn_return_types=fn_return_types,
+            enum_variant_types=enum_variant_types,
+        )
         export_kw = "export " if fn_ast["is_pub"] else ""
         if fn_ast["is_pub"]:
             exported_fns.append(fn_ast["name"])
         # Clone incoming MVS struct/vec args at function boundary
         param_sig = ", ".join(p["name"] for p in fn_ast["params"])
-        lines.append(f"{export_kw}function {fn_ast['name']}({param_sig}) {{")
+        fn_lines.append(f"{export_kw}function {fn_ast['name']}({param_sig}) {{")
         for p in fn_ast["params"]:
             if not p["is_mut"] and p["type"] not in ("i64", "i32", "u64", "u32", "f64", "bool", "String"):
-                lines.append(f"  {p['name']} = __kv.mvsClone({p['name']});")
+                fn_lines.append(f"  {p['name']} = __kv.mvsClone({p['name']});")
             elif p["is_mut"]:
-                lines.append(f"  {p['name']} = __kv.mvsClone({p['name']});")
+                fn_lines.append(f"  {p['name']} = __kv.mvsClone({p['name']});")
         if cg.has_cleanups:
-            lines.append("  const __cleanups = [];")
-            lines.append('  let __outcome = "normal";')
-            lines.append("  try {")
-            lines.extend(cg.emit_block(fn_ast["body"], "    "))
-            lines.append("  } catch (__err) {")
-            lines.append('    __outcome = "err";')
-            lines.append("    throw __err;")
-            lines.append("  } finally {")
-            lines.append("    for (let __i = __cleanups.length - 1; __i >= 0; __i--) {")
-            lines.append("      const __c = __cleanups[__i];")
-            lines.append('      if ((__outcome === "normal" && __c.onNormal) || (__outcome === "err" && __c.onErr)) __c.run();')
-            lines.append("    }")
-            lines.append("  }")
+            fn_lines.append("  const __cleanups = [];")
+            fn_lines.append('  let __outcome = "normal";')
+            fn_lines.append("  try {")
+            fn_lines.extend(cg.emit_block(fn_ast["body"], "    "))
+            fn_lines.append("  } catch (__err) {")
+            fn_lines.append('    __outcome = "err";')
+            fn_lines.append("    throw __err;")
+            fn_lines.append("  } finally {")
+            fn_lines.append("    for (let __i = __cleanups.length - 1; __i >= 0; __i--) {")
+            fn_lines.append("      const __c = __cleanups[__i];")
+            fn_lines.append('      if ((__outcome === "normal" && __c.onNormal) || (__outcome === "err" && __c.onErr)) __c.run();')
+            fn_lines.append("    }")
+            fn_lines.append("  }")
         else:
-            lines.extend(cg.emit_block(fn_ast["body"], "  "))
-        lines.append("}")
-        lines.append("")
+            fn_lines.extend(cg.emit_block(fn_ast["body"], "  "))
+        fn_lines.append("}")
+        fn_lines.append("")
+        needs_vec_at = needs_vec_at or cg.uses_vec_at
+        needs_vec_set = needs_vec_set or cg.uses_vec_set
+
+    if needs_vec_at:
+        lines.extend([
+            "function __kvVecAt(vec, idxBig) {",
+            "  const __i = Number(idxBig);",
+            "  if (!Array.isArray(vec) || !Number.isSafeInteger(__i) || __i < 0 || __i >= vec.length) {",
+            '    __kv.trap("index_out_of_bounds");',
+            "  }",
+            "  return vec[__i];",
+            "}",
+            "",
+        ])
+    if needs_vec_set:
+        lines.extend([
+            "function __kvVecSet(vec, idxBig, val) {",
+            "  const __i = Number(idxBig);",
+            "  if (!Array.isArray(vec) || !Number.isSafeInteger(__i) || __i < 0 || __i >= vec.length) {",
+            '    __kv.trap("index_out_of_bounds");',
+            "  }",
+            "  vec[__i] = __kv.mvsClone(val);",
+            "}",
+            "",
+        ])
+    lines.extend(fn_lines)
 
     # Explicit side-effect-free module init boundary for bundler/browser tree-shaking
     lines.append("export function __kova_module_entry() { return true; }")
@@ -473,6 +684,7 @@ def verify_c3_host_and_async_contracts(
     suspend_fns = {
         name for name, anns in ann_by_fn.items() if "may_suspend" in anns or "async_fn" in anns
     } | {"sleep_ms", "fetch_text", "load_lazy_chunk", "sha256_hex"}
+    alloc_fns = set(suspend_fns) | {"vec_new", "Ok", "Err", "Some"}
 
     def expr_effects(ex: dict[str, Any]) -> tuple[bool, bool]:
         ek = ex["expr"]
@@ -489,7 +701,7 @@ def verify_c3_host_and_async_contracts(
         if ek == "call":
             cname = ex["callee"]["name"] if ex["callee"]["expr"] == "var" else ""
             susp = cname in suspend_fns
-            alloc = cname in ("vec_new", "Ok", "Err", "Some") or susp
+            alloc = cname in alloc_fns or susp
             for a in ex["args"]:
                 sa, aa = expr_effects(a)
                 susp = susp or sa
@@ -527,8 +739,10 @@ def verify_c3_host_and_async_contracts(
                 s, a = expr_effects(st["value"])
                 susp, alloc = susp or s, alloc or a
             elif sk == "assign":
-                s, a = expr_effects(st["value"])
-                susp, alloc = susp or s, alloc or a
+                st_s, st_a = expr_effects(st["target"])
+                sv, av = expr_effects(st["value"])
+                susp = susp or st_s or sv
+                alloc = alloc or st_a or av
             elif sk == "if":
                 sc, ac = expr_effects(st["cond"])
                 st1, at1 = block_effects(st["then"])
@@ -540,15 +754,26 @@ def verify_c3_host_and_async_contracts(
                 sb, ab = block_effects(st["body"])
                 susp = susp or sc or sb
                 alloc = alloc or ac or ab
+            elif sk == "match":
+                sm, am = expr_effects(st["scrutinee"])
+                susp = susp or sm
+                alloc = alloc or am
+                for arm in st["arms"]:
+                    sa, aa = block_effects(arm["body"])
+                    susp = susp or sa
+                    alloc = alloc or aa
         return susp, alloc
 
     changed = True
     while changed:
         changed = False
         for fn_ast in mod["functions"]:
-            s, _ = block_effects(fn_ast["body"])
+            s, a = block_effects(fn_ast["body"])
             if s and fn_ast["name"] not in suspend_fns:
                 suspend_fns.add(fn_ast["name"])
+                changed = True
+            if (a or s) and fn_ast["name"] not in alloc_fns:
+                alloc_fns.add(fn_ast["name"])
                 changed = True
 
     verified = []
@@ -556,9 +781,10 @@ def verify_c3_host_and_async_contracts(
         fname = fn_ast["name"]
         anns = ann_by_fn.get(fname, set())
         susp, alloc = block_effects(fn_ast["body"])
+        alloc = alloc or susp
         if "no_suspend" in anns and susp:
             raise EsmCompileError("KC3_0001", fname, "@no_suspend violated by transitive suspend/Promise call")
-        if "no_alloc" in anns and (alloc or susp):
+        if "no_alloc" in anns and alloc:
             raise EsmCompileError("KC3_0002", fname, "@no_alloc violated by heap/Promise allocation")
         if "temp_ro_across_await" in anns and susp:
             raise EsmCompileError("KC3_0003", fname, "TempRo borrow held across suspend boundary")

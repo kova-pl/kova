@@ -247,5 +247,232 @@ process.stdout.write(JSON.stringify({
         self.assertEqual(ctx.exception.code, "KC2_0001")
 
 
+    def test_compound_assignments_nested_fields_index_lvalues_and_eval_order(self) -> None:
+        compound_kova = """
+        package web.compound
+
+        pub struct Inner {
+            pub count: i64,
+            pub ratio: f64,
+        }
+
+        pub struct Outer {
+            pub inner: Inner,
+            pub weight: f64,
+        }
+
+        pub fn f64_compound_ops(start: f64) -> f64 {
+            let mut x: f64 = start
+            x += 2.5
+            x -= 0.5
+            x *= 2.0
+            x /= 4.0
+            x %= 2.0
+            return x
+        }
+
+        pub fn i64_compound_ops(start: i64) -> i64 {
+            let mut x: i64 = start
+            x += 10
+            x -= 2
+            x *= 3
+            x /= 4
+            x %= 5
+            return x
+        }
+
+        pub fn i64_mul_overflow(a: i64, b: i64) -> i64 {
+            let mut x: i64 = a
+            x *= b
+            return x
+        }
+
+        pub fn i64_div_zero(a: i64, b: i64) -> i64 {
+            let mut x: i64 = a
+            x /= b
+            return x
+        }
+
+        pub fn nested_field_compound(o: Outer) -> Outer {
+            let mut cur: Outer = o
+            cur.weight += 1.25
+            cur.inner.count += 7
+            cur.inner.count *= 2
+            cur.inner.ratio += 0.5
+            cur.inner.ratio *= 3.0
+            return cur
+        }
+
+        pub fn index_lvalue_ops() -> Vec[i64] {
+            let mut v: Vec[i64] = vec_new(10, 20, 30)
+            v[0] = 5
+            v[1] += 7
+            v[2] *= 2
+            return v
+        }
+
+        pub fn index_f64_and_nested_struct() -> f64 {
+            let mut vf: Vec[f64] = vec_new(1.5, 2.5)
+            vf[0] += 3.5
+            let mut items: Vec[Inner] = vec_new(Inner { count: 4, ratio: 1.25 })
+            items[0].count += 6
+            items[0].ratio += 0.75
+            return vf[0] + items[0].ratio
+        }
+
+        pub fn index_oob_write(idx: i64) -> i64 {
+            let mut v: Vec[i64] = vec_new(1, 2)
+            v[idx] = 9
+            return v[0]
+        }
+
+        pub fn lvalue_eval_order_once() -> i64 {
+            let mut trace: i64 = 0
+            let mut v: Vec[i64] = vec_new(100, 200)
+            let pick_vec = || -> Vec[i64] {
+                trace = trace * 10 + 1
+                return v
+            }
+            let pick_idx = || -> i64 {
+                trace = trace * 10 + 2
+                return 1
+            }
+            let pick_rhs = || -> i64 {
+                trace = trace * 10 + 3
+                return 45
+            }
+            pick_vec()[pick_idx()] += pick_rhs()
+            return trace * 1000 + v[1]
+        }
+        """
+        compiled = c2.compile_kova_to_esm(
+            "web/compound.kova",
+            compound_kova,
+            runtime_import_specifier="./esm_runtime.mjs",
+        )
+        self.assertIn("function __kvVecSet(", compiled["esm_source"])
+        self.assertIn("function __kvVecAt(", compiled["esm_source"])
+
+        with tempfile.TemporaryDirectory(prefix="kova-c2-compound-", ignore_cleanup_errors=True) as tmp:
+            tdir = pathlib.Path(tmp)
+            shutil.copyfile(ROOT / "runtime/web/esm_runtime.mjs", tdir / "esm_runtime.mjs")
+            (tdir / "compound.mjs").write_text(compiled["esm_source"], encoding="utf-8")
+
+            driver = """
+import * as m from "./compound.mjs";
+
+const fRes = m.f64_compound_ops(3.0);
+const iRes = m.i64_compound_ops(4n).toString();
+
+let mulOverflowTrap = null;
+try { m.i64_mul_overflow((1n << 62n), 4n); } catch (e) { mulOverflowTrap = e.trapCode; }
+
+let divZeroTrap = null;
+try { m.i64_div_zero(10n, 0n); } catch (e) { divZeroTrap = e.trapCode; }
+
+const origOuter = { inner: { count: 3n, ratio: 1.0 }, weight: 2.0 };
+const nextOuter = m.nested_field_compound(origOuter);
+
+const vecRes = m.index_lvalue_ops().map((x) => x.toString());
+const nestedIdxRes = m.index_f64_and_nested_struct();
+
+let oobTrap = null;
+try { m.index_oob_write(5n); } catch (e) { oobTrap = e.trapCode; }
+
+const evalOrder = m.lvalue_eval_order_once().toString();
+
+process.stdout.write(JSON.stringify({
+  fRes,
+  iRes,
+  mulOverflowTrap,
+  divZeroTrap,
+  origCount: origOuter.inner.count.toString(),
+  origWeight: origOuter.weight,
+  nextCount: nextOuter.inner.count.toString(),
+  nextRatio: nextOuter.inner.ratio,
+  nextWeight: nextOuter.weight,
+  vecRes,
+  nestedIdxRes,
+  oobTrap,
+  evalOrder
+}));
+"""
+            (tdir / "run_compound.mjs").write_text(driver, encoding="utf-8")
+            proc = subprocess.run(["node", str(tdir / "run_compound.mjs")], check=True, capture_output=True, text=True)
+            res = json.loads(proc.stdout)
+
+            # f64: (((3.0 + 2.5) - 0.5) * 2.0) / 4.0 % 2.0 = (5.0 * 2.0) / 4.0 % 2.0 = 2.5 % 2.0 = 0.5
+            self.assertAlmostEqual(res["fRes"], 0.5)
+            # i64: (((4 + 10) - 2) * 3) / 4 % 5 = (12 * 3) / 4 % 5 = 9 % 5 = 4
+            self.assertEqual(res["iRes"], "4")
+            self.assertEqual(res["mulOverflowTrap"], "integer_overflow")
+            self.assertEqual(res["divZeroTrap"], "divide_by_zero")
+            # MVS isolation + nested field compound updates
+            self.assertEqual(res["origCount"], "3")
+            self.assertAlmostEqual(res["origWeight"], 2.0)
+            self.assertEqual(res["nextCount"], "20")
+            self.assertAlmostEqual(res["nextRatio"], 4.5)
+            self.assertAlmostEqual(res["nextWeight"], 3.25)
+            # Vector index writes & nested struct-in-vec
+            self.assertEqual(res["vecRes"], ["5", "27", "60"])
+            self.assertAlmostEqual(res["nestedIdxRes"], 7.0)
+            self.assertEqual(res["oobTrap"], "index_out_of_bounds")
+            # Strict receiver(1) -> index(2) -> rhs(3) once each, and v[1] = 200 + 45 = 245
+            self.assertEqual(res["evalOrder"], "123245")
+
+        # Fail-closed diagnostics for unsupported compound assignment and invalid lvalues
+        bad_str_compound = """
+        package web.bad
+        pub fn bad_str() -> String {
+            let mut s: String = "a"
+            s += "b"
+            return s
+        }
+        """
+        with self.assertRaises(c2.EsmCompileError) as ctx_str:
+            c2.compile_kova_to_esm("web/bad_str.kova", bad_str_compound)
+        self.assertEqual(ctx_str.exception.code, "KC2_0002")
+
+        bad_str_idx = """
+        package web.bad
+        pub fn bad_idx() -> String {
+            let mut s: String = "abc"
+            s[0] = "z"
+            return s
+        }
+        """
+        with self.assertRaises(c2.EsmCompileError) as ctx_idx:
+            c2.compile_kova_to_esm("web/bad_idx.kova", bad_str_idx)
+        self.assertEqual(ctx_idx.exception.code, "KC2_0002")
+
+        bad_call_target = """
+        package web.bad
+        fn get_n() -> i64 { return 1 }
+        pub fn bad_target() -> i64 {
+            get_n() = 2
+            return 0
+        }
+        """
+        with self.assertRaises(c2.EsmCompileError) as ctx_tgt:
+            c2.compile_kova_to_esm("web/bad_tgt.kova", bad_call_target)
+        self.assertEqual(ctx_tgt.exception.code, "KC2_0002")
+
+        # Direct AST check: unsupported compound operator never silently degrades to overwrite
+        fake_fn = {
+            "name": "bad_op_fn",
+            "body": [
+                {
+                    "stmt": "assign",
+                    "op": "^=",
+                    "target": {"expr": "var", "name": "x"},
+                    "value": {"expr": "int", "value": 1},
+                }
+            ],
+        }
+        cg = c2._FnCodegen(fake_fn, set(), {"x": "i64"})
+        with self.assertRaises(c2.EsmCompileError) as ctx_op:
+            cg.emit_block(fake_fn["body"], "  ")
+        self.assertEqual(ctx_op.exception.code, "KC2_0002")
+
 if __name__ == "__main__":
     unittest.main()

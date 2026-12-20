@@ -22,7 +22,7 @@ TOKEN_SPEC = [
     ("WS", r"\s+"),
     ("ARROW", r"->"),
     ("FAT_ARROW", r"=>"),
-    ("OP2", r"==|!=|<=|>=|&&|\|\||\+=|-="),
+    ("OP2", r"==|!=|<=|>=|&&|\|\||\+=|-=|\*=|/=|%="),
     ("STR", r'"(?:\\.|[^"\\])*"'),
     ("FLOAT", r"\d+\.\d+"),
     ("INT", r"\d+"),
@@ -305,7 +305,7 @@ class Parser:
             return self.parse_match_stmt()
 
         lhs = self.parse_expr()
-        if self.peek().text in ("=", "+=", "-="):
+        if self.peek().text in ("=", "+=", "-=", "*=", "/=", "%="):
             op = self.eat().text
             rhs = self.parse_expr()
             return {"stmt": "assign", "op": op, "target": lhs, "value": rhs, "line": t.line}
@@ -659,8 +659,22 @@ def lower_function_to_hir_cfg_facts(
                 )
                 blocks[cur_blk]["ops"].append({"op": "register_cleanup", "kind": sk, "symbol": hook_sym})
             elif sk == "assign":
+                tgt = st["target"]
+                if st["op"] != "=":
+                    scan_expr(tgt, cur_blk, ln)
+                else:
+                    def _scan_target_subexprs(node: dict[str, Any]) -> None:
+                        nk = node["expr"]
+                        if nk == "index":
+                            _scan_target_subexprs(node["operand"])
+                            scan_expr(node["index"], cur_blk, ln)
+                        elif nk == "field":
+                            _scan_target_subexprs(node["operand"])
+                        elif nk != "var":
+                            scan_expr(node, cur_blk, ln)
+                    _scan_target_subexprs(tgt)
                 scan_expr(st["value"], cur_blk, ln)
-                root, path = _extract_place_path(st["target"])
+                root, path = _extract_place_path(tgt)
                 if root and path in ([], ):
                     moved_subplaces.discard(root)
                 blocks[cur_blk]["ops"].append({"op": "assign", "target_root": root, "path": path})
