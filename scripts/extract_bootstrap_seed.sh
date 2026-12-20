@@ -369,7 +369,7 @@ root = sys.argv[1].encode()
 # sinks use the uint16_t/uint8_t scalar contract from kova_obs.h and the
 # matching pure-Kova export. They are deliberately kept separate from the
 # target-independent package declarations resolved by llvm-link.
-runtime_aggregate_abi = {"keel_bytes_snapshot_text", "keel_str_copy_snapshot"}
+runtime_aggregate_abi = {"keel_bytes_snapshot_text", "keel_str_copy_snapshot", "kova_core_build_id"}
 runtime_observation_scalars = {"kova_obs_emit", "kova_obs_manager"}
 for name in sys.argv[2:]:
     if root in Path(name).read_bytes():
