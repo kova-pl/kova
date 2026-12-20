@@ -1,0 +1,243 @@
+//! Process-local flat-byte CAS mirror for daemon query artifacts.
+package kova_stage1
+
+import build_cas.{BuildCas, build_cas_get}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import runtime_abi.{i64_text}
+import std.crypto.{sha256_hex}
+import std.process.{env_get}
+import std.text.{copy_string}
+
+struct FlatCasEntry {
+    key: String,
+    blob: DomainBytes,
+    last_used: i64,
+}
+
+struct FlatCasCounters {
+    bytes_used: i64,
+    bytes_limit: i64,
+    hits: i64,
+    misses: i64,
+    puts: i64,
+    evictions: i64,
+    stamp: i64,
+}
+
+// All storage is explicit and owned by the daemon workspace container. The
+// public global API below remains a compatibility surface for callers that do
+// not own a daemon store.
+pub struct FlatCasStore {
+    slots: DomainVec[FlatCasEntry],
+    counters: DomainVec[FlatCasCounters],
+}
+
+pub struct FlatCasStats {
+    pub entries: i64,
+    pub bytes_used: i64,
+    pub bytes_limit: i64,
+    pub hits: i64,
+    pub misses: i64,
+    pub puts: i64,
+    pub evictions: i64,
+}
+
+fn flat_cas_parse_mb(text: String) -> i64 {
+    if text == "" { return 128 }
+    let mut value: i64 = 0
+    let mut i: i64 = 0
+    while i < text.len() {
+        let c = str_at(text, i)
+        if c < 48 || c > 57 { return 0 }
+        value = value * 10 + builtin.to[i64](c - 48)
+        if value > 1048576 { return 0 }
+        i += 1
+    }
+    return value
+}
+
+fn flat_cas_limit() -> i64 {
+    let raw = env_get("KOVA_DAEMON_MEM_CAS_MB") ?? { "128" }
+    return flat_cas_parse_mb(raw) * 1048576
+}
+
+pub fn flat_cas_new() -> FlatCasStore {
+    let slots = DomainVec[FlatCasEntry].new()
+    let counters = DomainVec[FlatCasCounters].with_capacity(1)
+    counters.push(FlatCasCounters { bytes_used: 0, bytes_limit: flat_cas_limit(),
+        hits: 0, misses: 0, puts: 0, evictions: 0, stamp: 0 })
+    return FlatCasStore { slots: slots, counters: counters }
+}
+
+fn flat_cas_counters(store: FlatCasStore) -> FlatCasCounters {
+    return store.counters.index_get(0)
+}
+
+fn flat_cas_set_counters(store: FlatCasStore, counts: FlatCasCounters) {
+    let mut counters = store.counters
+    counters.index_set(0, counts)
+}
+
+fn flat_cas_find(store: FlatCasStore, key: String) -> i64 {
+    let mut i: i64 = 0
+    while i < store.slots.len() {
+        if store.slots.index_get(i).key == key { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn flat_cas_oldest(store: FlatCasStore) -> i64 {
+    if store.slots.is_empty() { return -1 }
+    let mut oldest: i64 = 0
+    let mut i: i64 = 1
+    while i < store.slots.len() {
+        if store.slots.index_get(i).last_used < store.slots.index_get(oldest).last_used {
+            oldest = i
+        }
+        i += 1
+    }
+    return oldest
+}
+
+fn flat_cas_evict_one(store: FlatCasStore) -> bool {
+    let index = flat_cas_oldest(store)
+    if index < 0 { return false }
+    let mut slots = store.slots
+    let Some(move victim) = slots.remove(index) else { return false }
+    let mut counts = flat_cas_counters(store)
+    counts.bytes_used -= victim.blob.len()
+    counts.evictions += 1
+    flat_cas_set_counters(store, counts)
+    victim.blob.drop()
+    return true
+}
+
+pub fn flat_cas_key(kind: String, pkg_content_hash: String, dep_hashes: String,
+                    target: String, flags: String) -> String {
+    let canonical = i64_text(kind.len()) + ":" + kind +
+        i64_text(pkg_content_hash.len()) + ":" + pkg_content_hash +
+        i64_text(dep_hashes.len()) + ":" + dep_hashes +
+        i64_text(target.len()) + ":" + target +
+        i64_text(flags.len()) + ":" + flags
+    return sha256_hex(canonical)
+}
+
+pub fn flat_cas_store_get(store: FlatCasStore, key: String) -> Option[DomainBytes] {
+    let index = flat_cas_find(store, key)
+    let mut counts = flat_cas_counters(store)
+    if index < 0 {
+        counts.misses += 1
+        flat_cas_set_counters(store, counts)
+        return None
+    }
+    let mut entry = store.slots.index_get(index)
+    let cloned = entry.blob.slice_owned(0, entry.blob.len()) catch {
+        counts.misses += 1
+        flat_cas_set_counters(store, counts)
+        return None
+    }
+    counts.stamp += 1
+    entry.last_used = counts.stamp
+    let mut slots = store.slots
+    slots.index_set(index, entry)
+    counts.hits += 1
+    flat_cas_set_counters(store, counts)
+    return Some(cloned)
+}
+
+pub fn flat_cas_store_put(store: FlatCasStore, key: String, blob: DomainBytes) -> bool {
+    let mut counts = flat_cas_counters(store)
+    counts.puts += 1
+    if counts.bytes_limit <= 0 || blob.len() > counts.bytes_limit / 4 {
+        flat_cas_set_counters(store, counts)
+        return false
+    }
+    let copy = blob.slice_owned(0, blob.len()) catch {
+        flat_cas_set_counters(store, counts)
+        return false
+    }
+    let size = copy.len()
+    let existing = flat_cas_find(store, key)
+    if existing >= 0 {
+        let mut old = store.slots.index_get(existing)
+        let old_size = old.blob.len()
+        let old_key = old.key
+        counts.bytes_used -= old_size
+        old.blob.drop()
+        counts.stamp += 1
+        let updated = FlatCasEntry { key: old_key, blob: copy, last_used: counts.stamp }
+        counts.bytes_used += size
+        let mut slots = store.slots
+        slots.index_set(existing, updated)
+        flat_cas_set_counters(store, counts)
+        return true
+    }
+    while counts.bytes_used + size > counts.bytes_limit {
+        flat_cas_set_counters(store, counts)
+        if !flat_cas_evict_one(store) {
+            copy.drop()
+            return false
+        }
+        counts = flat_cas_counters(store)
+    }
+    counts.stamp += 1
+    let mut slots = store.slots
+    slots.push(FlatCasEntry { key: copy_string(key), blob: copy, last_used: counts.stamp })
+    counts.bytes_used += size
+    flat_cas_set_counters(store, counts)
+    return true
+}
+
+pub fn flat_cas_store_stats(store: FlatCasStore) -> FlatCasStats {
+    let counts = flat_cas_counters(store)
+    return FlatCasStats { entries: store.slots.len(), bytes_used: counts.bytes_used,
+        bytes_limit: counts.bytes_limit, hits: counts.hits, misses: counts.misses,
+        puts: counts.puts, evictions: counts.evictions }
+}
+
+pub fn flat_cas_store_clear(store: FlatCasStore) {
+    let mut slots = store.slots
+    let mut i: i64 = 0
+    while i < slots.len() {
+        let entry = slots.index_get(i)
+        entry.blob.drop()
+        i += 1
+    }
+    slots.clear()
+    let mut counts = flat_cas_counters(store)
+    counts.bytes_used = 0
+    flat_cas_set_counters(store, counts)
+}
+
+// Compatibility wrappers. Daemon query paths use FlatCasStore so ownership is
+// explicit and survives workspace dehydration without a mutable module global.
+pub fn flat_cas_global_get(key: String) -> Option[DomainBytes] {
+    let _ = key
+    return None
+}
+
+pub fn flat_cas_global_put(key: String, blob: DomainBytes) -> bool {
+    let _ = key
+    let _ = blob
+    return false
+}
+
+pub fn flat_cas_global_stats() -> FlatCasStats {
+    return FlatCasStats { entries: 0, bytes_used: 0, bytes_limit: flat_cas_limit(),
+        hits: 0, misses: 0, puts: 0, evictions: 0 }
+}
+
+pub fn flat_cas_global_clear() {
+}
+
+pub fn flat_cas_read_or_load_disk(disk_cache: BuildCas, key: String,
+                                  disk_digest: String) -> Option[DomainBytes] {
+    let _ = key
+    let loaded = build_cas_get(disk_cache, disk_digest) catch { return None }
+    let Some(move bytes) = loaded else { return None }
+    let result = bytes.slice_owned(0, bytes.len()) catch { bytes.drop(); return None }
+    bytes.drop()
+    return Some(result)
+}
