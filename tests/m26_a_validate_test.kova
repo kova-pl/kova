@@ -509,7 +509,44 @@ fn run_optional_vec_checks() {
         opt_labels: Some(move ok_labels),
     }
     assert(match ok_payload.validate() { Ok(_) => true, Err(_) => false })
+
+    // Perturb the heap allocator freelist between borrowed validations so any
+    // accidental drop of ok_payload's Option[Vec[T]] buffers is immediately exposed.
+    let mut churn_a = Vec[String].new()
+    churn_a.push("churn_0")
+    churn_a.push("churn_1")
+    churn_a.push("churn_2")
+    churn_a.push("churn_3")
+    let mut churn_b = Vec[String].new()
+    churn_b.push("overwrite_x")
+    churn_b.push("overwrite_y")
+    let mut churn_tags = Vec[Tag].new()
+    churn_tags.push(Tag { name: "decoy001" })
+    churn_tags.push(Tag { name: "decoy002" })
+    assert_eq(churn_a.len(), 4)
+    assert_eq(churn_b.len(), 2)
+    assert_eq(churn_tags.len(), 2)
+
     assert(match validate_struct_fields[OptionalVecPayload](ok_payload) { Ok(_) => true, Err(_) => false })
+
+    // Confirm original Option[Vec[T]] buffers remain intact after both borrowed checks.
+    match ok_payload.tags {
+        Some(t) => {
+            assert_eq(t.len(), 1)
+            assert_eq(t.index_get(0).name, "kova2026")
+            builtin.forget(move t)
+        },
+        None => { assert(false) },
+    }
+    match ok_payload.opt_labels {
+        Some(ls) => {
+            assert_eq(ls.len(), 2)
+            assert_eq(ls.index_get(0), "alpha")
+            assert_eq(ls.index_get(1), "beta")
+            builtin.forget(move ls)
+        },
+        None => { assert(false) },
+    }
 
     // 3. Some with empty Vec triggers non_empty and min_len (no nested child errors).
     let empty_tags = Vec[Tag].new()
@@ -589,22 +626,29 @@ fn assert_exact_float_bound_errors(move errs: ValidationErrors) {
 }
 
 fn run_exact_float_boundary_checks() {
-    // 1. Largest f64 strictly below 2^63 (2^63 - 1024) passes max: i64::MAX,
-    //    and -2^63 + 1024 passes min: -(2^63 - 1).
+    // Construct exact IEEE-754 bit patterns so Stage-1 decimal literal rounding
+    // cannot mask the 1-ULP boundary between 2^63 - 1024 and exact 2^63.
+    let max_below_2p63 = builtin.bitcast[f64](0x43dfffffffffffff)
+    let exact_pos_2p63 = builtin.bitcast[f64](0x43e0000000000000)
+    let exact_neg_2p63 = -exact_pos_2p63
+    let runtime_i64_max_f64 = builtin.lossy_to[f64](9223372036854775807)
+
+    // 1. Largest f64 strictly below 2^63 (0x43dfffffffffffff = 2^63 - 1024) passes max: i64::MAX,
+    //    and -(2^63 - 1024) passes min: -(2^63 - 1).
     let ok_exact = ExactFloatBoundsPayload {
-        max_i64: 9223372036854774784.0,
-        min_near_i64_min: -9223372036854774784.0,
-        opt_max_i64: Some(9223372036854774784.0),
+        max_i64: max_below_2p63,
+        min_near_i64_min: -max_below_2p63,
+        opt_max_i64: Some(max_below_2p63),
     }
     assert(match ok_exact.validate() { Ok(_) => true, Err(_) => false })
     assert(match validate_struct_fields[ExactFloatBoundsPayload](ok_exact) { Ok(_) => true, Err(_) => false })
 
-    // 2. 2^63 (9223372036854775808.0) must be rejected by max: 9223372036854775807,
-    //    and -2^63 (-9223372036854775808.0) must be rejected by min: -9223372036854775807.
+    // 2. Exact 2^63 (0x43e0000000000000) must be rejected by max: 9223372036854775807,
+    //    and exact -2^63 (0xc3e0000000000000) must be rejected by min: -9223372036854775807.
     let bad_exact = ExactFloatBoundsPayload {
-        max_i64: 9223372036854775808.0,
-        min_near_i64_min: -9223372036854775808.0,
-        opt_max_i64: Some(9223372036854775808.0),
+        max_i64: exact_pos_2p63,
+        min_near_i64_min: exact_neg_2p63,
+        opt_max_i64: Some(exact_pos_2p63),
     }
     match bad_exact.validate() {
         Ok(_) => { assert(false) },
@@ -615,7 +659,32 @@ fn run_exact_float_boundary_checks() {
         Err(move errs) => { assert_exact_float_bound_errors(move errs) },
     }
 
-    // 3. Fractional values just outside integer bounds and infinities are also rejected.
+    // 3. Runtime i64::MAX rounded up to exact 2^63 via lossy_to[f64] must also be rejected
+    //    by max: 9223372036854775807, while exact 2^63 still satisfies min: 0 without fptosi UB.
+    let bad_runtime_rounded = ExactFloatBoundsPayload {
+        max_i64: runtime_i64_max_f64,
+        min_near_i64_min: exact_neg_2p63,
+        opt_max_i64: Some(runtime_i64_max_f64),
+    }
+    match bad_runtime_rounded.validate() {
+        Ok(_) => { assert(false) },
+        Err(move errs) => { assert_exact_float_bound_errors(move errs) },
+    }
+    match validate_struct_fields[ExactFloatBoundsPayload](bad_runtime_rounded) {
+        Ok(_) => { assert(false) },
+        Err(move errs) => { assert_exact_float_bound_errors(move errs) },
+    }
+    let ok_min_2p63 = FloatBoundsPayload {
+        min_only: exact_pos_2p63,
+        max_only: 100.0,
+        ranged: 0.0,
+        unbounded: exact_pos_2p63,
+        opt_f64: Some(5.0),
+        small_f32: 0.0,
+    }
+    assert(match ok_min_2p63.validate() { Ok(_) => true, Err(_) => false })
+
+    // 4. Fractional values just outside integer bounds and infinities are also rejected.
     let pos_inf: f64 = 1.0 / 0.0
     let neg_inf: f64 = -1.0 / 0.0
     let frac_bad = FloatBoundsPayload {
