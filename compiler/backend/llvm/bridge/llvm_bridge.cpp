@@ -166,6 +166,20 @@ Status fail(Error* error, Status status, llvm::StringRef message) noexcept {
     return status;
 }
 
+Status fail_diagnostic(Error* error, Status status, llvm::StringRef diagnostics) noexcept {
+    const auto error_marker = diagnostics.find("error:");
+    if (error_marker != llvm::StringRef::npos) {
+        size_t start = error_marker;
+        while (start > 0 && diagnostics[start - 1] != '\n')
+            --start;
+        size_t end = diagnostics.find('\n', error_marker);
+        if (end == llvm::StringRef::npos)
+            end = diagnostics.size();
+        return fail(error, status, diagnostics.slice(start, end));
+    }
+    return fail(error, status, diagnostics);
+}
+
 template <typename Call>
 Status call_bridge(Error* error, Call call) noexcept {
     if (error)
@@ -484,7 +498,7 @@ Status run_worker(const WorkerFiles& files, llvm::StringRef operation,
                                 ? result - worker_status_base : fallback;
     const auto message = llvm::MemoryBuffer::getFile(diagnostic);
     if (message && (*message)->getBufferSize())
-        return fail(error, reported, (*message)->getBuffer());
+        return fail_diagnostic(error, reported, (*message)->getBuffer());
     return fail(error, reported, "LLVM bridge worker failed (exit " + std::to_string(result) + ")" +
                                  (launch_error.empty() ? "" : ": " + launch_error));
 }
@@ -1372,13 +1386,17 @@ Status keel_llvm_bridge_write_archive(const char* output_path, const char* const
         if (!nonempty(output_path) || !member_paths || !member_count)
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "archive requires an output path and members");
         std::vector<llvm::NewArchiveMember> members;
+        std::vector<std::string> member_names;
         members.reserve(member_count);
+        member_names.reserve(member_count);
         for (size_t i = 0; i < member_count; ++i) {
             if (!nonempty(member_paths[i]))
                 return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "archive member paths must be nonempty");
             auto member = llvm::NewArchiveMember::getFile(member_paths[i], /*Deterministic=*/true);
             if (!member)
                 return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, llvm::toString(member.takeError()));
+            member_names.push_back("kova-member-" + std::to_string(i) + ".o");
+            member->MemberName = member_names.back();
             members.push_back(std::move(*member));
         }
         if (auto failure = llvm::writeArchive(output_path, members, llvm::SymtabWritingMode::NormalSymtab,

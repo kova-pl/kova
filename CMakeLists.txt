@@ -827,7 +827,7 @@ if(KOVA_RT_PURE_TYPES)
     set_property(SOURCE runtime/native/rt_types_legacy.c APPEND PROPERTY COMPILE_DEFINITIONS
         ${_kova_legacy_json_definitions})
 endif()
-if(NOT KEEL_PREBUILT_RUNTIME_DIR AND NOT _keel_compiler_only)
+if(NOT _keel_compiler_only)
     set(_kova_cold_roots
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_view.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_records.kova"
@@ -2724,6 +2724,8 @@ if(KOVA_RT_PURE_TYPES)
 endif()
 string(APPEND _kova_rt_inputs "native-core=kova\n")
 string(APPEND _kova_rt_inputs "native-obs=separate-archive-with-crc\n")
+file(SHA256 "${CMAKE_CURRENT_LIST_FILE}" _kova_rt_recipe_digest)
+string(APPEND _kova_rt_inputs "runtime-core-recipe=${_kova_rt_recipe_digest}\n")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_kova_rt_sources})
 foreach(source IN LISTS _kova_rt_sources)
     file(RELATIVE_PATH relative "${CMAKE_CURRENT_SOURCE_DIR}" "${source}")
@@ -2860,9 +2862,11 @@ else()
         string(REPLACE "/" "_" piece_name "${piece_name}")
         string(REGEX REPLACE "\\.(kova|keel)$" "" piece_name "${piece_name}")
         # Test the native wait hinge at -O0 in single-config Debug builds.
-        set(runtime_opt --release)
+        # Keep runtime archive members position independent because the public
+        # compiler can link them into --shared outputs on ELF and Mach-O.
+        set(runtime_opt --shared --release)
         if(piece_name STREQUAL "sync_wait_core_exports" OR piece_name STREQUAL "sync_c_abi_exports")
-            set(runtime_opt ${_kova_rt_sync_opt})
+            set(runtime_opt --shared ${_kova_rt_sync_opt})
         endif()
         set(runtime_target_args ${_kova_rt_target_args})
         set(runtime_launch)

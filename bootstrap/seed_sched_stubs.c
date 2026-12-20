@@ -145,6 +145,41 @@ int32_t kova_sl_arm_rwlock(void* rw, size_t mode, void* cancel, int64_t deadline
     (void)out_deadline;
     abort();
 }
+size_t kova_sl_wait_state_size(void) { return 0; }
+int32_t kova_sl_arm_completion(void* owner, void* cancel, int64_t deadline,
+                               void* op, void* ctx, void* state, uint64_t* out_deadline) {
+    (void)owner; (void)cancel; (void)deadline; (void)op; (void)ctx; (void)state; (void)out_deadline;
+    abort();
+}
+int32_t kova_sl_arm_oneshot(void* ch, int64_t* out_slot, void* cancel, int64_t deadline,
+                            void* op, void* ctx, void* state, uint64_t* out_deadline) {
+    (void)ch; (void)out_slot; (void)cancel; (void)deadline; (void)op; (void)ctx; (void)state; (void)out_deadline;
+    abort();
+}
+int32_t kova_sl_arm_watch(const void* ch, uint64_t* cursor, int64_t* out_slot,
+                          void* cancel, int64_t deadline, void* op, void* ctx,
+                          void* state, uint64_t* out_deadline) {
+    (void)ch; (void)cursor; (void)out_slot; (void)cancel; (void)deadline;
+    (void)op; (void)ctx; (void)state; (void)out_deadline;
+    abort();
+}
+int32_t kova_sl_arm_broadcast(const void* ch, uint64_t* cursor, int64_t* out_slot,
+                              uint64_t* skipped, void* cancel, int64_t deadline,
+                              void* op, void* ctx, void* state, uint64_t* out_deadline) {
+    (void)ch; (void)cursor; (void)out_slot; (void)skipped; (void)cancel; (void)deadline;
+    (void)op; (void)ctx; (void)state; (void)out_deadline;
+    abort();
+}
+int32_t kova_sl_arm_mpmc_chan(void* ch, int64_t value, int64_t* out_slot,
+                              bool send, bool reserve, void* cancel, int64_t deadline,
+                              void* op, void* ctx, void* state, uint64_t* out_deadline) {
+    (void)ch; (void)value; (void)out_slot; (void)send; (void)reserve; (void)cancel;
+    (void)deadline; (void)op; (void)ctx; (void)state; (void)out_deadline;
+    abort();
+}
+int32_t kova_sl_mutex_try_step(void* lock) { (void)lock; abort(); }
+int32_t kova_sl_rwlock_try_read_step(void* lock) { (void)lock; abort(); }
+int32_t kova_sl_rwlock_try_write_step(void* lock) { (void)lock; abort(); }
 int32_t kova_sl_wait_finish_stackless(void* state, void* op, bool timed_out, bool canceled) {
     (void)state; (void)op; (void)timed_out; (void)canceled;
     abort();
