@@ -320,6 +320,23 @@ if (( ${#PACKAGE_LL[@]} == 0 || ${#RUNTIME_PACKAGE_LL[@]} == 0 )); then
     exit 1
 fi
 package_offset=${#PACKAGE_LL[@]}
+python3 - "$SEED_LL_DIR" "$RUNTIME_LL_DIR" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+
+main_dir, runtime_dir = map(Path, sys.argv[1:])
+defined = set()
+definition = re.compile(r"^define .*@([\"A-Za-z0-9_.$-]+)\(", re.MULTILINE)
+for module in main_dir.glob("*.ll"):
+    defined.update(definition.findall(module.read_text(encoding="utf-8")))
+for module in runtime_dir.glob("*.ll"):
+    if defined.intersection(definition.findall(module.read_text(encoding="utf-8"))):
+        module.unlink()
+PYTHON
+shopt -s nullglob
+RUNTIME_PACKAGE_LL=("$RUNTIME_LL_DIR"/*.ll)
+shopt -u nullglob
 runtime_index=0
 for package_ll in "${RUNTIME_PACKAGE_LL[@]}"; do
     mv "$package_ll" "$SEED_LL_DIR/pkg_$(printf '%04d' "$((package_offset + runtime_index))").ll"
