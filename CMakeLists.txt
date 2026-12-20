@@ -589,14 +589,29 @@ set(_keel_compress_includes "")
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
     find_package(PkgConfig QUIET)
     set(_keel_compress_cross FALSE)
-    if(KOVA_STATIC_TOOLCHAIN AND KOVA_MUSL_SYSROOT)
+    if(KOVA_STATIC_TOOLCHAIN OR CMAKE_CROSSCOMPILING OR CMAKE_SYSROOT)
         set(_keel_compress_cross TRUE)
-        set(_keel_compress_include_paths
-            "${KOVA_MUSL_SYSROOT}/include"
-            "${KOVA_MUSL_SYSROOT}/usr/include")
-        set(_keel_compress_library_paths
-            "${KOVA_MUSL_SYSROOT}/lib"
-            "${KOVA_MUSL_SYSROOT}/usr/lib")
+        if(KOVA_MUSL_SYSROOT)
+            list(APPEND _keel_compress_include_paths
+                "${KOVA_MUSL_SYSROOT}/include"
+                "${KOVA_MUSL_SYSROOT}/usr/include")
+            list(APPEND _keel_compress_library_paths
+                "${KOVA_MUSL_SYSROOT}/lib"
+                "${KOVA_MUSL_SYSROOT}/usr/lib")
+        elseif(CMAKE_SYSROOT)
+            list(APPEND _keel_compress_include_paths
+                "${CMAKE_SYSROOT}/include"
+                "${CMAKE_SYSROOT}/usr/include")
+            list(APPEND _keel_compress_library_paths
+                "${CMAKE_SYSROOT}/lib"
+                "${CMAKE_SYSROOT}/usr/lib")
+        endif()
+        if(LLVM_ROOT)
+            list(APPEND _keel_compress_include_paths "${LLVM_ROOT}/include")
+            list(APPEND _keel_compress_library_paths "${LLVM_ROOT}/lib")
+        endif()
+        list(FILTER _keel_compress_include_paths EXCLUDE REGEX "^/usr(/|$)|^/usr/local(/|$)")
+        list(FILTER _keel_compress_library_paths EXCLUDE REGEX "^/usr(/|$)|^/usr/local(/|$)")
         # CMake retains find_* results in the cache. A configure that previously
         # ran on the host can therefore bypass NO_DEFAULT_PATH and leak a host
         # header or shared object into this cross-compiled source.
