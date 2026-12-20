@@ -61,29 +61,43 @@ fn kova_compiler_path() -> String {
     return "kova"
 }
 
+fn temp_root_dir() -> String {
+    if let Some(dir) = env_get("TMPDIR") {
+        if dir != "" { return dir }
+    }
+    if let Some(dir) = env_get("TEMP") {
+        if dir != "" { return dir }
+    }
+    return "."
+}
+
 fn run_check_snippet(tag: String, source: String) -> (bool, String) {
-    let fs = OsFs.open("/tmp") catch {
-        assert_msg(false, "failed to open /tmp")
+    let tmp_root = temp_root_dir()
+    let fs = OsFs.open(tmp_root) catch {
+        assert_msg(false, "failed to open temp root: " + tmp_root)
         return (false, "")
     }
-    let filename = f"kova_r37_b_f2_{current_pid()}_{tag}.kova"
-    let full_path = "/tmp/" + filename
-    fs.write_all(filename, source) catch {
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch {
+        assert_msg(false, "failed to create isolated temp dir")
+        return (false, "")
+    }
+    defer { let _ = fs.remove_all(dir) }
+    let rel_path = f"{dir}/kova_r37_b_f2_{current_pid()}_{tag}.kova"
+    let full_path = f"{tmp_root}/{rel_path}"
+    fs.write_all(rel_path, source) catch {
         assert_msg(false, "failed to write temp fixture: " + tag)
         return (false, "")
     }
     let cmd = Cmd.new(kova_compiler_path()) catch {
-        let _ = fs.remove_all(filename)
         assert_msg(false, "failed to construct kova Cmd")
         return (false, "")
     }
     let out = cmd.arg("check").arg(full_path).output() catch {
-        let _ = fs.remove_all(filename)
         assert_msg(false, "failed to execute kova check for " + tag)
         return (false, "")
     }
     defer out.drop()
-    let _ = fs.remove_all(filename)
     let ok = out.success()
     let stdout_text = out.stdout_str() catch { "" }
     let stderr_text = out.stderr_str() catch { "" }
@@ -157,6 +171,20 @@ fn late_drop_option_rejects_copy_with_e0208() -> void {
 }
 
 @test
+fn late_drop_option_implicit_copy_rejects_with_e0208() -> void {
+    let src = "struct Inner { id: i64 }\n" +
+        "fn dup(move x: Option[Inner]) -> void {\n" +
+        "    let a = x\n" +
+        "    let b = x\n" +
+        "    let _ = a\n" +
+        "    let _ = b\n" +
+        "}\n" +
+        "impl Drop for Inner { fn drop(move self) -> void {} }\n" +
+        "fn main() -> void { dup(Some(Inner { id: 1 })) }\n"
+    assert_check_e0208("option_implicit", src)
+}
+
+@test
 fn late_drop_tuple_rejects_copy_with_e0208() -> void {
     let src = "struct Inner { id: i64 }\n" +
         "fn dup(move x: (Inner, i64)) -> void {\n" +
@@ -210,6 +238,20 @@ fn late_drop_result_rejects_copy_with_e0208() -> void {
 }
 
 @test
+fn late_drop_errunion_rejects_copy_with_e0208() -> void {
+    let src = "struct Inner { id: i64 }\n" +
+        "fn dup(move x: Inner | i64) -> void {\n" +
+        "    let a = x\n" +
+        "    let b = x\n" +
+        "    let _ = a\n" +
+        "    let _ = b\n" +
+        "}\n" +
+        "impl Drop for Inner { fn drop(move self) -> void {} }\n" +
+        "fn main() -> void {}\n"
+    assert_check_e0208("errunion", src)
+}
+
+@test
 fn late_drop_generic_wrapper_rejects_copy_with_e0208() -> void {
     let src = "struct Inner { id: i64 }\n" +
         "struct Wrapper[T] { inner: T }\n" +
@@ -229,10 +271,10 @@ fn late_drop_nested_composite_rejects_copy_with_e0208() -> void {
     let src = "struct Inner { id: i64 }\n" +
         "struct Wrapper[T] { inner: T }\n" +
         "fn dup(move x: Option[Wrapper[(Inner, i64)]]) -> void {\n" +
-        "    let a = move x\n" +
-        "    let b = move x\n" +
-        "    let _ = move a\n" +
-        "    let _ = move b\n" +
+        "    let a = x\n" +
+        "    let b = x\n" +
+        "    let _ = a\n" +
+        "    let _ = b\n" +
         "}\n" +
         "impl Drop for Inner { fn drop(move self) -> void {} }\n" +
         "fn main() -> void { dup(Some(Wrapper[(Inner, i64)] { inner: (Inner { id: 1 }, 9) })) }\n"
