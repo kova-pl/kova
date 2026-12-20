@@ -129,6 +129,22 @@ void keel_sl_record_stackful_fallback(void) { abort(); }
 
 void kova_sl_wait_wake(void* task, int32_t status) { (void)task; (void)status; abort(); }
 void kova_sl_note_suspend(void) { abort(); }
+int32_t kova_sl_arm_comutex(void* mutex, void* cancel, int64_t deadline,
+                            void* op, void* ctx, void* state, uint64_t* out_deadline) {
+    (void)mutex; (void)cancel; (void)deadline; (void)op; (void)ctx; (void)state; (void)out_deadline;
+    abort();
+}
+int32_t kova_sl_arm_semaphore(void* sem, void* cancel, int64_t deadline,
+                              void* op, void* ctx, void* state, uint64_t* out_deadline) {
+    (void)sem; (void)cancel; (void)deadline; (void)op; (void)ctx; (void)state; (void)out_deadline;
+    abort();
+}
+int32_t kova_sl_arm_rwlock(void* rw, size_t mode, void* cancel, int64_t deadline,
+                           void* op, void* ctx, void* state, uint64_t* out_deadline) {
+    (void)rw; (void)mode; (void)cancel; (void)deadline; (void)op; (void)ctx; (void)state;
+    (void)out_deadline;
+    abort();
+}
 int32_t kova_sl_wait_finish_stackless(void* state, void* op, bool timed_out, bool canceled) {
     (void)state; (void)op; (void)timed_out; (void)canceled;
     abort();
