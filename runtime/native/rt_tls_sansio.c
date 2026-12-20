@@ -354,7 +354,13 @@ static int sansio_no_password(char* buf, int size, int rwflag, void* u) {
     return 0;
 }
 
-#if defined(KEEL_TLS_STATIC_OPENSSL) || defined(KEEL_TLS_STATIC_AWS_LC)
+#if defined(KEEL_TLS_KOVA_SANSIO)
+extern bool keel_tls_sansio_validate_alpn(const uint8_t* wire, size_t len);
+#define sansio_validate_alpn keel_tls_sansio_validate_alpn
+extern int32_t keel_tls_sansio_state_after_backend(int32_t backend_result,
+                                                   bool handshake_done, bool failed);
+#define sansio_state_after_backend keel_tls_sansio_state_after_backend
+#else
 static bool sansio_validate_alpn(const uint8_t* wire, size_t len) {
     if (len == 0) return true;
     if (!wire || len > UINT16_MAX) return false;
@@ -365,15 +371,12 @@ static bool sansio_validate_alpn(const uint8_t* wire, size_t len) {
     }
     return true;
 }
-#else
-extern bool keel_tls_sansio_validate_alpn(const uint8_t* wire, size_t len);
-#define sansio_validate_alpn keel_tls_sansio_validate_alpn
-extern int32_t keel_tls_sansio_state_after_backend(int32_t backend_result,
-                                                   bool handshake_done, bool failed);
-#define sansio_state_after_backend keel_tls_sansio_state_after_backend
-#endif
-#if defined(KEEL_TLS_STATIC_OPENSSL) || defined(KEEL_TLS_STATIC_AWS_LC)
-#define sansio_state_after_backend(result, done, failed) (result)
+static int32_t sansio_state_after_backend(int32_t backend_result,
+                                          bool handshake_done, bool failed) {
+    (void)handshake_done;
+    (void)failed;
+    return backend_result;
+}
 #endif
 
 static int sansio_alpn_select_cb(SSL* ssl, const unsigned char** out, unsigned char* outlen,
