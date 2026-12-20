@@ -1,5 +1,14 @@
 import std.bytes.bytesize.{ByteSize}
-import std.fmt.{BoundedWriter, FormatWriter, FmtErr}
+import std.fmt.{BoundedWriter, FormatWriter, FmtErr, format_to}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn bounded_writer_scoped_snapshot() -> String {
+    let mut writer = BoundedWriter.new(ByteSize.b(32))
+    assert(match format_to(writer, "scoped\0") { Ok(_) => true, _ => false })
+    assert(match writer.write_str("drop-ok") { Ok(_) => true, _ => false })
+    return writer.finish()
+}
 
 @test("bounded writer enforces byte sizes")
 fn bounded_writer_byte_sizes() {
@@ -76,19 +85,89 @@ fn bounded_writer_embedded_nul() {
 
 @test("bounded writer finish returns independent snapshot")
 fn bounded_writer_snapshot_independence() {
-    let mut writer = BoundedWriter.new(ByteSize.b(64))
-    assert(match writer.write_str("hello\0") { Ok(_) => true, _ => false })
-    let snap1 = writer.finish()
-    assert(match writer.write_str("world") { Ok(_) => true, _ => false })
-    let snap2 = writer.finish()
-    assert(match writer.write_str("!0123456789012345678901234567890123456789") { Ok(_) => true, _ => false })
-    let snap3 = writer.finish()
-    writer.close()
+    let baseline = unsafe { keel_rt_audit_live_handles() }
+    let mut snap1 = ""
+    let mut snap2 = ""
+    let mut snap3 = ""
+    {
+        let mut writer = BoundedWriter.new(ByteSize.b(64))
+        assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline + 1)
+        assert(match writer.write_str("hello\0") { Ok(_) => true, _ => false })
+        snap1 = writer.finish()
+        assert(match writer.write_str("world") { Ok(_) => true, _ => false })
+        snap2 = writer.finish()
+        assert(match writer.write_str("!0123456789012345678901234567890123456789") { Ok(_) => true, _ => false })
+        snap3 = writer.finish()
+        writer.close()
+        assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+    }
 
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
     assert_eq(snap1, "hello\0")
     assert_eq(snap1.as_bytes().len(), 6)
     assert_eq(snap2, "hello\0world")
     assert_eq(snap2.as_bytes().len(), 11)
     assert_eq(snap3, "hello\0world!0123456789012345678901234567890123456789")
     assert_eq(snap3.as_bytes().len(), 52)
+}
+
+@test("bounded writer releases handle automatically on scope exit")
+fn bounded_writer_scope_auto_drop() {
+    let baseline = unsafe { keel_rt_audit_live_handles() }
+    let mut dropped_snap = ""
+    {
+        let mut writer = BoundedWriter.new(ByteSize.b(48))
+        assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline + 1)
+        assert(match writer.write_str("prefix\0") { Ok(_) => true, _ => false })
+        assert(match writer.write_str("tail-012345678901234567890123456789") { Ok(_) => true, _ => false })
+        dropped_snap = writer.finish()
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+    assert_eq(dropped_snap, "prefix\0tail-012345678901234567890123456789")
+    assert_eq(dropped_snap.as_bytes().len(), 42)
+
+    let scoped = bounded_writer_scoped_snapshot()
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+    assert_eq(scoped, "scoped\0drop-ok")
+    assert_eq(scoped.as_bytes().len(), 14)
+
+    let mut i = 0
+    while i < 16 {
+        let mut temp = BoundedWriter.new(ByteSize.b(8))
+        assert(match temp.write_str("猫") { Ok(_) => true, _ => false })
+        assert_eq(temp.finish(), "猫")
+        i += 1
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+}
+
+@test("bounded writer explicit close releases handle once and preserves snapshot")
+fn bounded_writer_explicit_close_and_defer() {
+    let baseline = unsafe { keel_rt_audit_live_handles() }
+    let mut before_close = ""
+    {
+        let mut writer = BoundedWriter.new(ByteSize.b(64))
+        assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline + 1)
+        assert(match writer.write_str("explicit\0") { Ok(_) => true, _ => false })
+        assert(match writer.write_str("close-payload-01234567890123456789") { Ok(_) => true, _ => false })
+        before_close = writer.finish()
+        writer.close()
+        assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+    assert_eq(before_close, "explicit\0close-payload-01234567890123456789")
+    assert_eq(before_close.as_bytes().len(), 43)
+
+    let mut deferred_snap = ""
+    {
+        let mut deferred = BoundedWriter.new(ByteSize.b(16))
+        defer deferred.close()
+        assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline + 1)
+        assert(match deferred.write_str("猫") { Ok(_) => true, _ => false })
+        assert(match deferred.write_str("-ok") { Ok(_) => true, _ => false })
+        deferred_snap = deferred.finish()
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, baseline)
+    assert_eq(deferred_snap, "猫-ok")
+    assert_eq(deferred_snap.as_bytes().len(), 6)
 }
