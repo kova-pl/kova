@@ -426,20 +426,40 @@ fn bs_note_arena_guard(mut bs: BorrowState) -> BorrowState {
     return bs
 }
 
+fn hir_resolved_fn_qualified_name(hir: TypedHir, fid: u32) -> String {
+    if fid == HIR_NONE || hir_i64(fid) >= hir.funcs.len() { return "" }
+    let f = hir.funcs.index_get(hir_i64(fid))
+    let fname = hir.pool.sym_text(f.name_sym)
+    if f.owner_type_id != HIR_NONE && !contains(fname, ".") {
+        let oname = hir.pool.sym_text(hir.pool.type_row(f.owner_type_id).name_sym)
+        if !str_eq(oname, "") { return oname + "." + fname }
+    }
+    return fname
+}
+
+fn hir_call_callee_name(hir: TypedHir, e: HirExpr) -> String {
+    if e.kind == HIR_EXPR_METHOD_CALL {
+        if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+            if e.data3 != HIR_NONE && hir_i64(e.data3) < hir.trait_methods.len() {
+                return hir.pool.sym_text(hir.trait_methods.index_get(hir_i64(e.data3)).name_sym)
+            }
+            return ""
+        }
+        return hir_resolved_fn_qualified_name(hir, e.data0)
+    }
+    if e.kind == HIR_EXPR_CALL {
+        return hir_resolved_fn_qualified_name(hir, e.data0)
+    }
+    return ""
+}
+
 fn hir_expr_is_unbounded_arena_call(hir: TypedHir, expr_id: ExprId) -> bool {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return false }
     let e = hir.exprs.index_get(hir_i64(expr_id))
-    if e.kind == HIR_EXPR_METHOD_CALL {
-        let mname = hir.pool.sym_text(e.data0)
-        return str_eq(mname, "unbounded") || str_eq(mname, "default") ||
-            hir_str_ends_with(mname, ".unbounded") || hir_str_ends_with(mname, ".default")
-    }
-    if e.kind == HIR_EXPR_CALL && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
-        let fname = hir.pool.sym_text(hir.funcs.index_get(hir_i64(e.data0)).name_sym)
-        return str_eq(fname, "ArenaMgr.unbounded") || str_eq(fname, "ArenaMgr.default") ||
-            hir_str_ends_with(fname, ".ArenaMgr.unbounded") || hir_str_ends_with(fname, ".ArenaMgr.default")
-    }
-    return false
+    if e.kind != HIR_EXPR_CALL && e.kind != HIR_EXPR_METHOD_CALL { return false }
+    let cname = hir_call_callee_name(hir, e)
+    return str_eq(cname, "ArenaMgr.unbounded") || str_eq(cname, "ArenaMgr.default") ||
+        hir_str_ends_with(cname, ".ArenaMgr.unbounded") || hir_str_ends_with(cname, ".ArenaMgr.default")
 }
 
 // ── Borrow / Move-Flow Expression Walker ──────────────────────────────────────
@@ -568,9 +588,10 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
                     if is_unique_field_move {
                         let mut states = bs.own_states
                         states.index_set(index, OWN_MOVED)
-                        // Disarm the aggregate cleanup when ownership leaves it.
+                        // Record the moved field index (1-based) so PIR clears only this field's drop flag.
                         let mut moved = base
                         moved.flags = moved.flags | HIR_EFLAG_MOVE
+                        moved.data1 = hir_u32(i - bs.field_starts.index_get(slot) + 1)
                         let mut exprs = hir.exprs
                         exprs.index_set(hir_i64(e.data0), moved)
                     }
@@ -695,13 +716,7 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         let a_start = hir_i64(e.data1)
         let a_len = hir_i64(e.data2)
-        let callee_name = if e.kind == HIR_EXPR_METHOD_CALL {
-            hir.pool.sym_text(e.data0)
-        } else if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
-            hir.pool.sym_text(hir.funcs.index_get(hir_i64(e.data0)).name_sym)
-        } else {
-            ""
-        }
+        let callee_name = hir_call_callee_name(hir, e)
         if hir_is_arena_guard_call(callee_name) {
             bs = bs_note_arena_guard(bs)
         } else if hir_is_arena_alloc_call(callee_name) {
@@ -982,6 +997,8 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
     defer declared.destroy()
     let block_defers = DomainVec[ExprId].with_capacity(4)
     defer block_defers.destroy()
+    let block_defer_is_err = DomainVec[bool].with_capacity(4)
+    defer block_defer_is_err.destroy()
     let active_mark = bs.active_locals.len()
 
     let mut returned = false
@@ -1262,6 +1279,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             }
         } else if st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
             block_defers.push(st.data0)
+            block_defer_is_err.push(st.kind == HIR_STMT_ERRDEFER)
         }
         i += 1
     }
@@ -1279,10 +1297,14 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
     while di > 0 {
         di -= 1
         let defer_e = block_defers.index_get(di)
-        let saved_defer = clone_own_states(bs.own_states)
-        bs = borrow_check_expr(hir, bs, defer_e, false)
-        restore_own_states(bs.own_states, saved_defer)
-        saved_defer.destroy()
+        if block_defer_is_err.index_get(di) {
+            let before_errdefer = clone_own_states(bs.own_states)
+            bs = borrow_check_expr(hir, bs, defer_e, false)
+            join_own_states(bs.own_states, before_errdefer)
+            before_errdefer.destroy()
+        } else {
+            bs = borrow_check_expr(hir, bs, defer_e, false)
+        }
     }
     if !returned {
         emit_block_drops(hir, bs, declared, blk.span)

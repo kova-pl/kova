@@ -1,0 +1,260 @@
+//! R37-B PR-02 regression tests:
+//! - Recursive composite drops for Option, Result, enum, tuple, array, and generic struct
+//! - Conditional old-value drop before overwrite assignment (incl. self-assign safety)
+//! - Field-level drop flags on partial unique field move
+//! - Reverse-order defer ownership propagation (double `defer drop(u)` -> E0208)
+//! - Resolved method name decoding for ArenaMgr W0952/W0953 without false positives
+package r37_b_f3_f4_f8_ownership_arena
+
+import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+
+let mut g_drop_count: i64 = 0
+let mut g_drop_sum: i64 = 0
+let mut g_last_dropped: i64 = 0
+
+fn reset_drop_log() -> void {
+    g_drop_count = 0
+    g_drop_sum = 0
+    g_last_dropped = 0
+}
+
+@unique
+struct File {
+    fd: i64,
+}
+
+impl Drop for File {
+    fn drop(self) -> void {
+        g_drop_count += 1
+        g_drop_sum += self.fd
+        g_last_dropped = self.fd
+    }
+}
+
+@unique
+struct ErrFile {
+    code: i64,
+}
+
+impl Drop for ErrFile {
+    fn drop(self) -> void {
+        g_drop_count += 1
+        g_drop_sum += self.code
+        g_last_dropped = self.code
+    }
+}
+
+enum Resource {
+    Empty,
+    Single(File),
+    Tagged(i64, File),
+}
+
+struct Wrapper[T] {
+    inner: T,
+}
+
+struct Pair {
+    f1: File,
+    f2: File,
+}
+
+@test("composite Option, Result, enum, tuple, array, and generic Wrapper[File] drop payloads once")
+fn test_composite_unique_drops() {
+    // 1. Option[File]
+    reset_drop_log()
+    {
+        let a: Option[File] = Some(File { fd: 11 })
+        let b: Option[File] = None
+        let _ = b
+        let _ = a
+    }
+    assert_eq(g_drop_count, 1)
+    assert_eq(g_drop_sum, 11)
+
+    // 2. Result[File, ErrFile]
+    reset_drop_log()
+    {
+        let r_ok: Result[File, ErrFile] = Ok(File { fd: 21 })
+        let r_err: Result[File, ErrFile] = Err(ErrFile { code: 22 })
+        let _ = r_ok
+        let _ = r_err
+    }
+    assert_eq(g_drop_count, 2)
+    assert_eq(g_drop_sum, 43)
+
+    // 3. Custom enum with unique payloads
+    reset_drop_log()
+    {
+        let e0 = Resource.Empty
+        let e1 = Resource.Single(File { fd: 31 })
+        let e2 = Resource.Tagged(99, File { fd: 32 })
+        let _ = e0
+        let _ = e1
+        let _ = e2
+    }
+    assert_eq(g_drop_count, 2)
+    assert_eq(g_drop_sum, 63)
+
+    // 4. Tuple with unique elements
+    reset_drop_log()
+    {
+        let tup: (File, i64, File) = (File { fd: 41 }, 7, File { fd: 42 })
+        let _ = tup
+    }
+    assert_eq(g_drop_count, 2)
+    assert_eq(g_drop_sum, 83)
+
+    // 5. Fixed-size array of unique elements
+    reset_drop_log()
+    {
+        let arr: [2]File = [File { fd: 51 }, File { fd: 52 }]
+        let _ = arr
+    }
+    assert_eq(g_drop_count, 2)
+    assert_eq(g_drop_sum, 103)
+
+    // 6. Generic struct Wrapper[File]
+    reset_drop_log()
+    {
+        let w = Wrapper[File] { inner: File { fd: 61 } }
+        let _ = w
+    }
+    assert_eq(g_drop_count, 1)
+    assert_eq(g_drop_sum, 61)
+}
+
+@test("overwrite assignment drops old unique value before storing new value without double-drop on self-assign")
+fn test_overwrite_assignment_drops_old_value() {
+    reset_drop_log()
+    {
+        let mut x = File { fd: 100 }
+        assert_eq(g_drop_count, 0)
+        x = File { fd: 200 }
+        // Old value (100) must already be dropped before x leaves scope.
+        assert_eq(g_drop_count, 1)
+        assert_eq(g_last_dropped, 100)
+        // Self-assignment must not drop x prematurely or double-drop it.
+        x = x
+        assert_eq(g_drop_count, 1)
+        assert_eq(x.fd, 200)
+    }
+    assert_eq(g_drop_count, 2)
+    assert_eq(g_drop_sum, 300)
+    assert_eq(g_last_dropped, 200)
+}
+
+@test("partial field move drops remaining live unique field once without double-dropping moved field")
+fn test_partial_field_move_drops_remaining_field() {
+    reset_drop_log()
+    {
+        let p = Pair { f1: File { fd: 71 }, f2: File { fd: 72 } }
+        {
+            let moved = p.f1
+            assert_eq(moved.fd, 71)
+        }
+        // Only moved f1 should have been dropped when the inner block ended.
+        assert_eq(g_drop_count, 1)
+        assert_eq(g_last_dropped, 71)
+    }
+    // Outer block exit must drop remaining p.f2 (72) and must not double-drop p.f1.
+    assert_eq(g_drop_count, 2)
+    assert_eq(g_drop_sum, 143)
+    assert_eq(g_last_dropped, 72)
+}
+
+@test("reverse-order multiple defer drop(u) diagnoses E0208 on second move")
+fn test_double_defer_drop_diagnoses_e0208() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let bad_drop_src = "package demo.r37_double_defer_drop\n" +
+        "@unique\n" +
+        "struct Handle { fd: i64 }\n" +
+        "fn bad() -> void {\n" +
+        "    let u = Handle { fd: 1 }\n" +
+        "    defer drop(u)\n" +
+        "    defer drop(u)\n" +
+        "}\n"
+    let hir_bad_drop = lower_source_to_hir(bad_drop_src, "r37_double_defer_drop.kova", 1, empty_exp, HirTargetLayout.host_default())
+    defer hir_bad_drop.destroy()
+    assert_msg(hir_bad_drop.diags.has_code("E0208"), "expected E0208 when two `defer drop(u)` statements move the same @unique local")
+
+    let bad_src = "package demo.r37_double_defer\n" +
+        "@unique\n" +
+        "struct Handle { fd: i64 }\n" +
+        "fn consume(h: Handle) -> void { let _ = h.fd }\n" +
+        "fn bad() -> void {\n" +
+        "    let u = Handle { fd: 1 }\n" +
+        "    defer consume(move u)\n" +
+        "    defer consume(move u)\n" +
+        "}\n"
+    let hir_bad = lower_source_to_hir(bad_src, "r37_double_defer.kova", 5, empty_exp, HirTargetLayout.host_default())
+    defer hir_bad.destroy()
+    assert_msg(hir_bad.diags.has_code("E0208"), "expected E0208 when two defers move the same @unique local")
+
+    let ok_src = "package demo.r37_single_defer\n" +
+        "@unique\n" +
+        "struct Handle { fd: i64 }\n" +
+        "fn consume(h: Handle) -> void { let _ = h.fd }\n" +
+        "fn ok() -> void {\n" +
+        "    let u = Handle { fd: 1 }\n" +
+        "    defer consume(move u)\n" +
+        "}\n"
+    let hir_ok = lower_source_to_hir(ok_src, "r37_single_defer.kova", 2, empty_exp, HirTargetLayout.host_default())
+    defer hir_ok.destroy()
+    assert_msg(!hir_ok.diags.has_code("E0208"), "single defer move must not emit E0208")
+}
+
+@test("resolved ArenaMgr.unbounded() and ArenaMgr.default() trigger W0953/W0952 without false positives on user types")
+fn test_arena_method_resolution_w0952_w0953() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let unbounded_src = "package demo.r37_arena_unbounded\n" +
+        "struct ArenaMgr { cap: i64 }\n" +
+        "impl ArenaMgr {\n" +
+        "    pub fn unbounded() -> ArenaMgr { return ArenaMgr { cap: 0 } }\n" +
+        "    pub fn default() -> ArenaMgr { return ArenaMgr { cap: 0 } }\n" +
+        "    pub fn reset(self) -> void {}\n" +
+        "}\n" +
+        "fn use_unbounded() -> i64 {\n" +
+        "    let a = ArenaMgr.unbounded()\n" +
+        "    with (mem: a) {\n" +
+        "        for i in 0..4 {\n" +
+        "            let s = \"a\" + \"b\"\n" +
+        "            let _ = s\n" +
+        "            let _ = i\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return 0\n" +
+        "}\n" +
+        "fn use_default() -> i64 {\n" +
+        "    let d = ArenaMgr.default()\n" +
+        "    with (mem: d) {\n" +
+        "        return 1\n" +
+        "    }\n" +
+        "    return 0\n" +
+        "}\n"
+    let hir_arena = lower_source_to_hir(unbounded_src, "r37_arena_unbounded.kova", 3, empty_exp, HirTargetLayout.host_default())
+    defer hir_arena.destroy()
+    assert_msg(hir_arena.diags.has_code("W0953"), "expected W0953 for ArenaMgr.unbounded() / ArenaMgr.default()")
+    assert_msg(hir_arena.diags.has_code("W0952"), "expected W0952 for unguarded loop alloc inside with (mem: ...)")
+
+    let non_arena_src = "package demo.r37_non_arena\n" +
+        "struct MyConfig { cap: i64 }\n" +
+        "impl MyConfig {\n" +
+        "    pub fn unbounded() -> MyConfig { return MyConfig { cap: 0 } }\n" +
+        "    pub fn default() -> MyConfig { return MyConfig { cap: 0 } }\n" +
+        "}\n" +
+        "fn use_custom() -> i64 {\n" +
+        "    let c1 = MyConfig.unbounded()\n" +
+        "    let c2 = MyConfig.default()\n" +
+        "    with (mem: c1) { let _ = c2 }\n" +
+        "    return 0\n" +
+        "}\n"
+    let hir_custom = lower_source_to_hir(non_arena_src, "r37_non_arena.kova", 4, empty_exp, HirTargetLayout.host_default())
+    defer hir_custom.destroy()
+    assert_msg(!hir_custom.diags.has_code("W0953"), "ordinary user type methods named unbounded()/default() must not trigger W0953")
+}
