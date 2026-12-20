@@ -952,6 +952,9 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
             if (!types_.get_layout(v.type_id, vl, err)) return false;
             llvm::Value* p = create_coerced_call(malloc_fn, {llvm::ConstantInt::get(types_.word_type(), std::max<uint64_t>(1u, vl.size))});
             if (!p->getType()->isPointerTy()) p = builder_.CreateIntToPtr(p, types_.ptr_type());
+            auto* is_null = builder_.CreateICmpEQ(
+                p, llvm::ConstantPointerNull::get(types_.ptr_type()), "box.alloc.null");
+            emit_trap_if(fctx, is_null, 0, "box allocation out of memory");
             if (v.v) builder_.CreateAlignedStore(v.v, p, llvm::Align(1));
             record_ssa({builder_.CreatePtrToInt(p, i64_ty), ins.type_id, 0});
             return true;
@@ -969,6 +972,9 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
             if (boxed) {
                 llvm::Value* p = create_coerced_call(malloc_fn, {llvm::ConstantInt::get(types_.word_type(), std::max<uint64_t>(1u, tl.size))});
                 if (!p->getType()->isPointerTy()) p = builder_.CreateIntToPtr(p, types_.ptr_type());
+                auto* is_null = builder_.CreateICmpEQ(
+                    p, llvm::ConstantPointerNull::get(types_.ptr_type()), "chan.pack.null");
+                emit_trap_if(fctx, is_null, 0, "channel pack allocation out of memory");
                 builder_.CreateAlignedStore(val.v, p, llvm::Align(1));
                 record_ssa({builder_.CreatePtrToInt(p, i64_ty), ins.type_id, 0});
             } else if (val.v->getType()->isPointerTy()) {
