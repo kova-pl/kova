@@ -1643,8 +1643,65 @@ static void test_short_tasks_cross_worker_reschedule(void) {
     DRAINED_DESTROY(ws, ws, total_tasks);
 }
 
+extern bool keel_obs_task_request_get(int64_t address);
+extern int64_t keel_obs_task_request_push(int64_t address);
+extern int64_t keel_task_log_fields_push(int64_t address, int64_t count);
+extern int64_t keel_task_log_fields_count(void);
+extern void keel_task_log_fields_read(int64_t address, int64_t count);
+
+static void test_null_task_local_and_scope_handles(void) {
+    const int64_t key = keel_task_local_create();
+    keel_str_t out = {0};
+
+    /* Null input/output addresses and zero bindings must fail safely without dereferencing 0. */
+    CHECK(keel_task_local_push(key, 0) == 0);
+    CHECK(keel_task_local_push(1, 0) == 0);
+    CHECK(keel_task_local_push(5, 0) == 0);
+    CHECK(keel_obs_task_request_push(0) == 0);
+    CHECK(!keel_task_local_get(key, 0));
+    CHECK(!keel_task_local_get(key, (int64_t)(uintptr_t)&out));
+    CHECK(!keel_obs_task_request_get(0));
+    keel_task_local_pop(0);
+
+    /* With a valid binding active, zero-address get and zero-binding pop must not disturb it. */
+    keel_str_t value = {0};
+    keel_str_value_copy(&value, (const uint8_t*)"val", 3, 0);
+    const int64_t binding = keel_task_local_push(key, (int64_t)(uintptr_t)&value);
+    CHECK(binding != 0);
+    CHECK(!keel_task_local_get(key, 0));
+    keel_task_local_pop(0);
+    CHECK(keel_task_local_get(key, (int64_t)(uintptr_t)&out));
+    CHECK(keel_str_len(out) == 3 && memcmp(keel_str_data(&out), "val", 3) == 0);
+    keel_task_local_pop(binding);
+    CHECK(!keel_task_local_get(key, (int64_t)(uintptr_t)&out));
+
+    /* Task-local log fields: null address with positive count fails; null read is a no-op. */
+    CHECK(keel_task_log_fields_push(0, 1) == 0);
+    CHECK(keel_task_log_fields_count() == 0);
+    keel_task_log_fields_read(0, 0);
+    keel_task_log_fields_read(0, 1);
+
+    /* Empty log field snapshot (count == 0, address == 0) remains valid and poppable. */
+    const int64_t empty_fields = keel_task_log_fields_push(0, 0);
+    CHECK(empty_fields != 0);
+    CHECK(keel_task_log_fields_count() == 0);
+    keel_task_log_fields_read(0, 0);
+    keel_task_local_pop(empty_fields);
+
+    /* Null task scope group handles return failure sentinels without touching offsets. */
+    keel_task_scope_group_init(NULL, NULL, 0);
+    CHECK(keel_task_scope_spawn(NULL, NULL, NULL) == -1);
+    CHECK(keel_task_scope_join_all(NULL) == -1);
+    size_t winner_idx = 77u;
+    int64_t winner_val = 99;
+    CHECK(keel_task_scope_race(NULL, NULL, NULL) == -1);
+    CHECK(keel_task_scope_race(NULL, &winner_idx, &winner_val) == -1);
+    CHECK(winner_idx == 77u && winner_val == 99);
+}
+
 int main(void) {
     void (*const tests[])(void) = {
+        test_null_task_local_and_scope_handles,
         test_carrier_thread_obs_note_wait, test_short_tasks_cross_worker_reschedule,
         test_carrier_scope_reuse,
         test_task_scope_cold_error_release,
