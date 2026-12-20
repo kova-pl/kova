@@ -9,11 +9,12 @@ import driver_check
 import host_project_build
 import runtime_abi
 import stage1.storage.vec.{DomainVec}
+import std.collections.{Vec}
 import std.json.{JsonCursor, JsonDecodeErr, JsonBuilder}
-import stage1.storage.text.{domain_split}
+import std.text.{split_vec}
 import std.text.{copy_string, starts_with, ends_with, contains, trim, to_lower, find_byte_offset, replace_all}
 import std.text.{lines as text_lines}
-import stage1.storage.command.{domain_command}
+
 import std.process.{Cmd, env_get}
 import std.internal.rt.{keel_buf_free}
 
@@ -40,7 +41,7 @@ pub fn driver_doc_paths(inputs: DomainVec[String], html: bool,
 }
 
 pub fn driver_scan_doc_tests(source: String, file: String) -> DomainVec[DriverDocTest] {
-    let lines = DomainVec[DriverDocLine].new(); defer lines.drop(); let _mask = driver_doc_scan(source, lines)
+    let lines = DomainVec[DriverDocLine].new(); defer lines.destroy(); let _mask = driver_doc_scan(source, lines)
     let tests = DomainVec[DriverDocTest].new(); let mut ticks = 0; let mut start = 0; let mut previous = 0
     let mut mode = "run"; let mut supported = false; let mut code = ""; let mut code_lines = 0; let mut i = 0
     while i <= lines.len() {
@@ -63,7 +64,7 @@ pub fn driver_scan_doc_tests(source: String, file: String) -> DomainVec[DriverDo
             while p < str_len(info) { let ch = str_at(info, p); p += 1
                 buf_push_byte(normalized, if ch == 44 || driver_doc_space(ch) { 32 } else { ch })
             }
-            let parts = domain_split(buf_as_str(normalized), " "); defer parts.drop(); let mut language = false; p = 0
+            let parts = split_vec(buf_as_str(normalized), " "); defer parts.destroy(); let mut language = false; p = 0
             while p < parts.len() { let part = parts.index_get(p); p += 1
                 if part == "" { continue }
                 if part == "ignore" { mode = "ignore" }
@@ -86,10 +87,10 @@ pub fn driver_prepare_doc_test(code: String) -> String {
             if str_slice(mask, next, next + 4) == "main" && !driver_doc_ident(str_at(mask, next + 4)) { return code }
         }; i += 1
     }
-    let lines = domain_split(code, "\n")
-    let masked = domain_split(mask, "\n")
-    defer lines.drop()
-    defer masked.drop()
+    let lines = split_vec(code, "\n")
+    let masked = split_vec(mask, "\n")
+    defer lines.destroy()
+    defer masked.destroy()
     let mut declarations = ""
     let mut body = ""
     let mut annotations = ""
@@ -203,8 +204,8 @@ fn driver_doc_run_snippet(test: DriverDocTest, relative: String, fs: i64, root: 
     snippet: String, compiler: String) -> Result[DriverDocTestResult, String] {
     if unsafe { keel_fs_os_write_atomic(fs, relative, snippet) } != 0 { return Err("cannot write doc-test snippet") }
     defer { let _removed = unsafe { keel_fs_os_remove(fs, relative) } }
-    let arguments = DomainVec[String].new()
-    defer arguments.drop()
+    let mut arguments = Vec[String].new()
+    defer arguments.destroy()
     let path = host_path_join(root, relative)
     let verb = if test.mode == "run" { "run" } else { "check" }
     let shell = driver_doc_process_shell()
@@ -224,7 +225,7 @@ fn driver_doc_run_snippet(test: DriverDocTest, relative: String, fs: i64, root: 
         arguments.push(path)
     }
     let command = Cmd.new(if shell == "" { compiler } else { shell }) catch { return Err("cannot start doc-test compiler") }
-    let result = domain_command(command, arguments).timeout(Duration.from_ms(60000)).output() catch { return Err("cannot start doc-test compiler") }
+    let result = command.args(arguments).timeout(Duration.from_ms(60000)).output() catch { return Err("cannot start doc-test compiler") }
     defer result.drop()
     if result.timed_out || result.signaled { return Err("doc-test compiler timed out or terminated by signal") }
     let stdout = result.stdout_str() catch { "" }

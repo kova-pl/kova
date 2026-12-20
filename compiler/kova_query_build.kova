@@ -50,7 +50,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_MOD_HAS_TLS, CBPIR_MOD_HAS_CORO, cbpir_read_sym_str,
     cbpir_read_func, cbpir_read_section_dir, cbpir_validate_blob,
 }
-import stage1.storage.text.{domain_split}
+import std.text.{split_vec}
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
@@ -58,7 +58,7 @@ import std.alloc.{Layout, SystemAllocator}
 import std.bytes.{BytesErr}
 import std.crypto.{blake3_hex, blake3_hex_bytes}
 import std.mem.{ArenaMgr}
-import stage1.storage.command.{domain_command}
+
 import std.process.{Cmd, env_get}
 import std.task.native.{WorkerScope, native_workers, work_cancel, work_next}
 import std.text.{copy_string, ends_with, starts_with}
@@ -1452,15 +1452,15 @@ fn qbuild_merge_relocatable_obj(objects: DomainVec[String], output: String, targ
     defer env.drop()
     let mut ld_prog = if is_wasm { "/usr/bin/env" } else if is_mac { "/usr/bin/ld" } else { "" }
     if !is_wasm && !is_mac && host_os() != "windows" {
-        let dirs = domain_split(unsafe { keel_env_get("PATH") }, ":")
-        defer dirs.drop()
-        for dir in dirs {
+        let dirs = split_vec(unsafe { keel_env_get("PATH") }, ":")
+        defer dirs.destroy()
+        for dir in dirs.as_slice() {
             let base = if dir == "" { "." } else { dir }
             let candidate = host_path_join(base, "ld")
             if scan_file_exists(candidate) { ld_prog = candidate; break }
         }
         if ld_prog == "" {
-            for dir in dirs {
+            for dir in dirs.as_slice() {
                 let base = if dir == "" { "." } else { dir }
                 let candidate = host_path_join(base, "ld.lld")
                 if scan_file_exists(candidate) { ld_prog = candidate; break }
@@ -1471,10 +1471,10 @@ fn qbuild_merge_relocatable_obj(objects: DomainVec[String], output: String, targ
     }
     if win_wasm {
         // hps_run takes an executable path. Windows has no /usr/bin/env.
-        let dirs = domain_split(unsafe { keel_env_get("PATH") }, ";")
-        defer dirs.drop()
+        let dirs = split_vec(unsafe { keel_env_get("PATH") }, ";")
+        defer dirs.destroy()
         ld_prog = ""
-        for dir in dirs {
+        for dir in dirs.as_slice() {
             if dir == "" { continue }
             let candidate = host_path_join(dir, "wasm-ld.exe")
             if scan_file_exists(candidate) { ld_prog = candidate; break }
@@ -2612,7 +2612,14 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
             let child = if graph.project_root == "" { cmd } else { cmd.cwd(graph.project_root) }
             let track = driver_option(plan, "--track-alloc") ?? { "" }
             let configured = if track == "" { child } else { child.env("KOVA_TRACK_ALLOC", track) }
-            let result = domain_command(configured, plan.program_args).max_output_bytes(9223372036854775807).output() catch {
+            let mut process_args = Vec[String].new()
+            defer process_args.destroy()
+            let mut process_arg_index = 0
+            while process_arg_index < plan.program_args.len() {
+                process_args.push(plan.program_args.index_get(process_arg_index))
+                process_arg_index += 1
+            }
+            let result = configured.args(process_args).max_output_bytes(9223372036854775807).output() catch {
                 return qbuild_err("cannot capture test output")
             }
             defer result.drop()
