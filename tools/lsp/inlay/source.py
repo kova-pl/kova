@@ -78,15 +78,14 @@ LINE_END = re.compile(r"[\r\n]")
 FORMAT_SPEC = re.compile(r'[^}"]*')
 
 
-def block_comment_end(source, start, end=None):
+def block_comment_end(source, start):
     """Scan a (possibly nested) /* ... */ block comment to its closing edge."""
-    limit = len(source) if end is None else end
     depth = 1
-    for edge in BLOCK_COMMENT_EDGE.finditer(source, start, limit):
+    for edge in BLOCK_COMMENT_EDGE.finditer(source, start):
         depth += 1 if edge.group() == "/*" else -1
         if depth == 0:
             return edge.end()
-    return limit
+    return len(source)
 
 
 def template_end(source, start):
@@ -123,7 +122,10 @@ def template_end(source, start):
             stack.pop()
         match = TOKEN.match(source, index, end)
         if match.lastgroup == "comment" and match.group() == "/*":
-            index = block_comment_end(source, match.end(), end)
+            index = block_comment_end(source, match.end())
+            if index > end:
+                newline = LINE_END.search(source, index)
+                end = newline.start() if newline else len(source)
             continue
         if match.lastgroup == "template":
             stack.append("template")

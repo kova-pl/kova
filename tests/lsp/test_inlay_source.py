@@ -247,6 +247,112 @@ class InlaySourceBlockCommentsTest(unittest.TestCase):
             ],
         )
 
+    def test_multiline_nested_block_comment_inside_template_interpolation(self):
+        # Stage-1 conformance case: nested multiline block comment in a template hole.
+        stage1 = '  f"{x /* } : \" /* nested */\r\n*/ ?? y:x}" z'
+        stage1_tokens = Tokens(stage1)
+        self.assertEqual(
+            [(t.kind, t.text) for t in stage1_tokens.items],
+            [
+                ("literal", 'f"{x /* } : \" /* nested */\r\n*/ ?? y:x}"'),
+                ("word", "z"),
+            ],
+        )
+
+        # Multiline block comment inside a template call argument must not leak
+        # `var` rewrites, corrupt delimiter pairs, break parameter inlay hints,
+        # or skew UTF-16 coordinates on following lines.
+        text = (
+            'fn add(left: String, right: i64) -> i64 {\n'
+            '    return right\n'
+            '}\n'
+            'fn main() -> i64 {\n'
+            '    var total = add(f"{1 /* 中文😀\n'
+            '        var leaked = 0; ( \'\n'
+            '    */}", b_val)\n'
+            '    return total\n'
+            '}\n'
+        )
+        tokens = Tokens(text)
+        rewritten = tokens.declaration_source(text)
+        self.assertIn("let total = add(", rewritten)
+        self.assertIn("var leaked = 0", rewritten)
+        self.assertNotIn("let leaked = 0", rewritten)
+
+        entry = "main.kova"
+        add_def_offset = len(text[:text.index("add(")].encode("utf-8"))
+        total_offset = len(text[:text.index("total =")].encode("utf-8"))
+        call_offset = len(text[:text.rindex("add(")].encode("utf-8"))
+        report = {
+            "files": [{"path": entry}],
+            "symbols": [
+                {
+                    "file": entry,
+                    "offset": add_def_offset,
+                    "kind": "fn",
+                    "name": "add",
+                    "signature": "fn add(left: String, right: i64) -> i64",
+                },
+                {
+                    "file": entry,
+                    "offset": total_offset,
+                    "kind": "local",
+                    "name": "total",
+                    "type": "i64",
+                },
+            ],
+            "references": [
+                {
+                    "file": entry,
+                    "offset": call_offset,
+                    "name": "add",
+                    "target_kind": "fn",
+                    "target_file": entry,
+                    "target_offset": add_def_offset,
+                    "target_name": "add",
+                    "type": "fn(String, i64) -> i64",
+                }
+            ],
+        }
+        hints = Analysis(tokens, report, [], Options(skipLiterals=False)).run()
+        self.assertEqual(
+            [(h.kind, h.label, h.tooltip) for h in hints],
+            [
+                (1, ": i64", "Inferred type: i64"),
+                (2, "left:", "Parameter left: String of add"),
+                (2, "right:", "Parameter right: i64 of add"),
+            ],
+        )
+
+        source = Source(text)
+        self.assertEqual(
+            [source.point(h.offset) for h in hints],
+            [
+                (4, 13),  # right after `total`
+                (4, 20),  # right before `f"{1 ...`
+                (6, 10),  # right before `b_val`
+            ],
+        )
+
+    def test_unterminated_block_comment_inside_template_interpolation_consumes_to_eof(self):
+        text = (
+            'let s = f"{1 /* unterminated\n'
+            'var leaked = 0\n'
+            'fn never(a: i64) { ( }\n'
+        )
+        tokens = Tokens(text)
+        self.assertEqual(
+            [(t.kind, t.text) for t in tokens.items],
+            [
+                ("word", "let"),
+                ("word", "s"),
+                ("punct", "="),
+                ("literal", 'f"{1 /* unterminated\nvar leaked = 0\nfn never(a: i64) { ( }\n'),
+            ],
+        )
+        self.assertEqual(tokens.declaration_source(text), text)
+        self.assertEqual(tokens.pairs, {})
+
 
 if __name__ == "__main__":
     unittest.main()
