@@ -305,14 +305,15 @@ uint8_t *keel_host_sha256(const uint8_t *data, uint32_t length, uint8_t *output)
     uint32_t h[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
                      0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
     uint64_t bit_length = (uint64_t)length * 8u;
-    uint32_t blocks = (length + 9u + 63u) / 64u;
-    for (uint32_t block = 0; block < blocks; ++block) {
+    uint64_t blocks = ((uint64_t)length + 9u + 63u) / 64u;
+    for (uint64_t block = 0; block < blocks; ++block) {
         uint8_t chunk[64] = {0};
-        uint32_t offset = block * 64u;
-        uint32_t remaining = length > offset ? length - offset : 0;
-        uint32_t copied = remaining > 64u ? 64u : remaining;
+        uint64_t offset = block * 64u;
+        uint64_t remaining = (uint64_t)length > offset ? (uint64_t)length - offset : 0;
+        uint64_t copied = remaining > 64u ? 64u : remaining;
         if (copied) memcpy(chunk, data + offset, copied);
-        if (copied < 64u) chunk[copied] = 0x80u;
+        if ((uint64_t)length >= offset && (uint64_t)length - offset < 64u)
+            chunk[(uint64_t)length - offset] = 0x80u;
         if (block + 1u == blocks) {
             for (uint32_t i = 0; i < 8u; ++i) chunk[56u + i] = (uint8_t)(bit_length >> (56u - 8u * i));
         }
