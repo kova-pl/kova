@@ -22,12 +22,13 @@ TOKEN_SPEC = [
     ("WS", r"\s+"),
     ("ARROW", r"->"),
     ("FAT_ARROW", r"=>"),
-    ("OP2", r"==|!=|<=|>=|&&|\|\||\+=|-=|\*=|/=|%="),
+    ("OP3", r"<<=|>>="),
+    ("OP2", r"==|!=|<=|>=|&&|\|\||\+=|-=|\*=|/=|%=|\^=|&=|\|="),
     ("STR", r'"(?:\\.|[^"\\])*"'),
     ("FLOAT", r"\d+\.\d+"),
     ("INT", r"\d+"),
     ("IDENT", r"[A-Za-z_][A-Za-z0-9_]*"),
-    ("SYM", r"[{}()\[\],:;.<>=+\-*/%!&|?]"),
+    ("SYM", r"[{}()\[\],:;.<>=+\-*/%!&|^?]"),
 ]
 MASTER_RE = re.compile("|".join(f"(?P<{k}>{v})" for k, v in TOKEN_SPEC))
 
@@ -305,7 +306,7 @@ class Parser:
             return self.parse_match_stmt()
 
         lhs = self.parse_expr()
-        if self.peek().text in ("=", "+=", "-=", "*=", "/=", "%="):
+        if self.peek().text in ("=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="):
             op = self.eat().text
             rhs = self.parse_expr()
             return {"stmt": "assign", "op": op, "target": lhs, "value": rhs, "line": t.line}
@@ -543,10 +544,26 @@ def lower_function_to_hir_cfg_facts(
         blocks.append({"id": bid, "label": label, "scope": scope_ord, "ops": [], "term": None, "succs": []})
         return bid
 
-    def check_place_readable(root: str, sub: list[str], line: int) -> None:
+    def check_prefixes_not_moved(root: str, sub: list[str], line: int, include_full: bool = True) -> None:
         full_key = root + "".join(sub)
-        if root in moved_subplaces or full_key in moved_subplaces:
+        if root in moved_subplaces:
             diagnostics.append({"code": "KFCT0002", "line": line, "place": full_key, "reason": "use_after_move"})
+            return
+        prefix = root
+        limit = len(sub) if include_full else max(0, len(sub) - 1)
+        for seg in sub[:limit]:
+            prefix += seg
+            if prefix in moved_subplaces:
+                diagnostics.append({"code": "KFCT0002", "line": line, "place": full_key, "reason": "use_after_move"})
+                return
+
+    def clear_moved_place(key: str) -> None:
+        to_remove = [mp for mp in moved_subplaces if mp == key or mp.startswith(key + ".")]
+        for mp in to_remove:
+            moved_subplaces.discard(mp)
+
+    def check_place_readable(root: str, sub: list[str], line: int) -> None:
+        check_prefixes_not_moved(root, sub, line, include_full=True)
         # If reading whole struct when a field was partially moved:
         if not sub:
             for mp in moved_subplaces:
@@ -560,7 +577,9 @@ def lower_function_to_hir_cfg_facts(
         ek = expr["expr"]
         if ek == "var":
             name = expr["name"]
-            if outer_locals is not None and name in locals_table and name not in outer_locals:
+            if outer_locals is not None and name in outer_locals:
+                return
+            if outer_locals is not None and name in locals_table:
                 if name not in closure_captures:
                     closure_captures.append(name)
             if name in locals_table:
@@ -570,10 +589,20 @@ def lower_function_to_hir_cfg_facts(
         elif ek in ("field", "index"):
             root, path = _extract_place_path(expr)
             if root and root in locals_table:
+                if outer_locals is not None and root not in outer_locals:
+                    if root not in closure_captures:
+                        closure_captures.append(root)
                 check_place_readable(root, path, line)
                 place_projections.append({"root": root, "path": path, "transfer": "ReadProjection", "partial": True})
-            if ek == "index":
-                scan_expr(expr["index"], cur_blk, line, outer_locals)
+                cur_node = expr
+                while cur_node["expr"] in ("field", "index"):
+                    if cur_node["expr"] == "index":
+                        scan_expr(cur_node["index"], cur_blk, line, outer_locals)
+                    cur_node = cur_node["operand"]
+            else:
+                scan_expr(expr["operand"], cur_blk, line, outer_locals)
+                if ek == "index":
+                    scan_expr(expr["index"], cur_blk, line, outer_locals)
         elif ek == "move":
             root, path = _extract_place_path(expr["operand"])
             if root:
@@ -604,7 +633,11 @@ def lower_function_to_hir_cfg_facts(
             callee = expr["callee"]
             if callee["expr"] == "var":
                 cname = callee["name"]
-                if cname not in locals_table and cname not in ("Ok", "Err", "Some", "None") and cname not in known_symbols and f"{pkg}.{cname}" not in known_symbols:
+                is_c_local = outer_locals is not None and cname in outer_locals
+                if not is_c_local and cname in locals_table and outer_locals is not None:
+                    if cname not in closure_captures:
+                        closure_captures.append(cname)
+                if not is_c_local and cname not in locals_table and cname not in ("Ok", "Err", "Some", "None") and cname not in known_symbols and f"{pkg}.{cname}" not in known_symbols:
                     negative_lookups.add(f"{pkg}.{cname}")
             else:
                 coverage = "UnknownConservative"
@@ -619,12 +652,73 @@ def lower_function_to_hir_cfg_facts(
             for f in expr["fields"]:
                 scan_expr(f["value"], cur_blk, line, outer_locals)
         elif ek == "closure":
-            c_param_names = {cp["name"] for cp in expr["params"]}
-            for st in expr["body"]:
-                if st["stmt"] == "return" and st["value"] is not None:
-                    scan_expr(st["value"], cur_blk, line, c_param_names)
-                elif st["stmt"] == "expr":
-                    scan_expr(st["expr"], cur_blk, line, c_param_names)
+            c_locals = (set(outer_locals) if outer_locals is not None else set()) | {
+                cp["name"] for cp in expr["params"]
+            }
+            scan_closure_stmts(expr["body"], cur_blk, line, c_locals)
+
+    def scan_assign(st: dict[str, Any], cur_blk: int, ln: int, outer_locals: set[str] | None = None) -> None:
+        tgt = st["target"]
+        tk = tgt["expr"]
+        if st["op"] != "=" or tk == "index":
+            scan_expr(tgt, cur_blk, ln, outer_locals)
+            scan_expr(st["value"], cur_blk, ln, outer_locals)
+        elif tk == "var":
+            scan_expr(st["value"], cur_blk, ln, outer_locals)
+            root = tgt["name"]
+            if outer_locals is not None and root in locals_table and root not in outer_locals:
+                if root not in closure_captures:
+                    closure_captures.append(root)
+            if outer_locals is None:
+                clear_moved_place(root)
+        elif tk == "field":
+            root, path = _extract_place_path(tgt)
+            if root and root in locals_table:
+                if outer_locals is not None and root not in outer_locals:
+                    if root not in closure_captures:
+                        closure_captures.append(root)
+                check_prefixes_not_moved(root, path, ln, include_full=False)
+                cur_node = tgt
+                while cur_node["expr"] in ("field", "index"):
+                    if cur_node["expr"] == "index":
+                        scan_expr(cur_node["index"], cur_blk, ln, outer_locals)
+                    cur_node = cur_node["operand"]
+            else:
+                scan_expr(tgt["operand"], cur_blk, ln, outer_locals)
+            scan_expr(st["value"], cur_blk, ln, outer_locals)
+            if outer_locals is None and root and "[]" not in path:
+                clear_moved_place(root + "".join(path))
+        else:
+            scan_expr(tgt, cur_blk, ln, outer_locals)
+            scan_expr(st["value"], cur_blk, ln, outer_locals)
+
+    def scan_closure_stmts(c_stmts: list[dict[str, Any]], cur_blk: int, fallback_line: int, c_locals: set[str]) -> None:
+        for cst in c_stmts:
+            csk = cst["stmt"]
+            cln = cst.get("line", fallback_line)
+            if csk == "let":
+                scan_expr(cst["value"], cur_blk, cln, c_locals)
+                c_locals.add(cst["name"])
+            elif csk == "assign":
+                scan_assign(cst, cur_blk, cln, c_locals)
+            elif csk in ("expr", "defer", "errdefer"):
+                scan_expr(cst["expr"], cur_blk, cln, c_locals)
+            elif csk in ("return", "trap") and cst.get("value") is not None:
+                scan_expr(cst["value"], cur_blk, cln, c_locals)
+            elif csk == "if":
+                scan_expr(cst["cond"], cur_blk, cln, c_locals)
+                scan_closure_stmts(cst["then"], cur_blk, cln, set(c_locals))
+                scan_closure_stmts(cst["else"], cur_blk, cln, set(c_locals))
+            elif csk == "while":
+                scan_expr(cst["cond"], cur_blk, cln, c_locals)
+                scan_closure_stmts(cst["body"], cur_blk, cln, set(c_locals))
+            elif csk == "match":
+                scan_expr(cst["scrutinee"], cur_blk, cln, c_locals)
+                for arm in cst["arms"]:
+                    arm_locals = set(c_locals)
+                    if arm["binding"]:
+                        arm_locals.add(arm["binding"])
+                    scan_closure_stmts(arm["body"], cur_blk, cln, arm_locals)
 
     def lower_stmts(stmts: list[dict[str, Any]], cur_blk: int, scope_ord: int) -> int | None:
         nonlocal scope_counter, decl_counter, has_diamond_merge
@@ -659,24 +753,8 @@ def lower_function_to_hir_cfg_facts(
                 )
                 blocks[cur_blk]["ops"].append({"op": "register_cleanup", "kind": sk, "symbol": hook_sym})
             elif sk == "assign":
-                tgt = st["target"]
-                if st["op"] != "=":
-                    scan_expr(tgt, cur_blk, ln)
-                else:
-                    def _scan_target_subexprs(node: dict[str, Any]) -> None:
-                        nk = node["expr"]
-                        if nk == "index":
-                            _scan_target_subexprs(node["operand"])
-                            scan_expr(node["index"], cur_blk, ln)
-                        elif nk == "field":
-                            _scan_target_subexprs(node["operand"])
-                        elif nk != "var":
-                            scan_expr(node, cur_blk, ln)
-                    _scan_target_subexprs(tgt)
-                scan_expr(st["value"], cur_blk, ln)
-                root, path = _extract_place_path(tgt)
-                if root and path in ([], ):
-                    moved_subplaces.discard(root)
+                scan_assign(st, cur_blk, ln, None)
+                root, path = _extract_place_path(st["target"])
                 blocks[cur_blk]["ops"].append({"op": "assign", "target_root": root, "path": path})
             elif sk == "expr":
                 scan_expr(st["expr"], cur_blk, ln)

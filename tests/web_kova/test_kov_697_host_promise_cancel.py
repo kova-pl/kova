@@ -296,5 +296,146 @@ process.stdout.write(JSON.stringify({{
         report = c3.verify_c3_host_and_async_contracts(pure_match, "browser_main")
         self.assertEqual(report["functions"], [{"fn": "pure_dispatch", "may_suspend": False, "allocates": False}])
 
+    def test_closure_iife_indirect_enum_alloc_and_inline_annotations(self) -> None:
+        # 1) Local closure calling sleep_ms must trigger @no_suspend / @no_alloc / @temp_ro_across_await
+        for ann, expected_code in (
+            ("@no_suspend", "KC3_0001"),
+            ("@no_alloc", "KC3_0002"),
+            ("@temp_ro_across_await", "KC3_0003"),
+        ):
+            local_closure_src = f"""
+            package web.c3
+            fn helper_thunk() -> i64 {{
+                let th = || -> i64 {{
+                    let _x = sleep_ms(5)
+                    return 1
+                }}
+                return th()
+            }}
+            {ann}
+            pub fn caller() -> i64 {{
+                return helper_thunk()
+            }}
+            """
+            with self.assertRaises(c3.EsmCompileError) as ctx:
+                c3.verify_c3_host_and_async_contracts(local_closure_src, "browser_main")
+            self.assertEqual(ctx.exception.code, expected_code)
+
+        # 2) IIFE calling sleep_ms must trigger @no_suspend / @no_alloc / @temp_ro_across_await
+        for ann, expected_code in (
+            ("@no_suspend", "KC3_0001"),
+            ("@no_alloc", "KC3_0002"),
+            ("@temp_ro_across_await", "KC3_0003"),
+        ):
+            iife_src = f"""
+            package web.c3
+            {ann}
+            pub fn caller() -> i64 {{
+                return (|| -> i64 {{
+                    let _x = sleep_ms(5)
+                    return 1
+                }})()
+            }}
+            """
+            with self.assertRaises(c3.EsmCompileError) as ctx:
+                c3.verify_c3_host_and_async_contracts(iife_src, "browser_main")
+            self.assertEqual(ctx.exception.code, expected_code)
+
+        # 3) Indirect call via function parameter fails closed for @no_suspend and @no_alloc
+        for ann, expected_code in (("@no_suspend", "KC3_0001"), ("@no_alloc", "KC3_0002")):
+            indirect_src = f"""
+            package web.c3
+            {ann}
+            pub fn run_cb(cb: fn() -> i64) -> i64 {{
+                return cb()
+            }}
+            """
+            with self.assertRaises(c3.EsmCompileError) as ctx:
+                c3.verify_c3_host_and_async_contracts(indirect_src, "browser_main")
+            self.assertEqual(ctx.exception.code, expected_code)
+
+        # 4) Custom enum construction (payload & unit) and allocating methods violate @no_alloc
+        alloc_cases = [
+            (
+                "enum_payload",
+                """
+                package web.c3
+                pub enum Msg { Data(i64), Empty }
+                @no_alloc
+                pub fn make_msg(x: i64) -> Msg {
+                    return Msg.Data(x)
+                }
+                """,
+            ),
+            (
+                "enum_unit",
+                """
+                package web.c3
+                pub enum Msg { Data(i64), Empty }
+                @no_alloc
+                pub fn make_empty() -> Msg {
+                    return Msg.Empty
+                }
+                """,
+            ),
+            (
+                "vec_push",
+                """
+                package web.c3
+                @no_alloc
+                pub fn push_item(mut v: Vec[i64], x: i64) -> i64 {
+                    v.push(x)
+                    return x
+                }
+                """,
+            ),
+            (
+                "utf8_slice",
+                """
+                package web.c3
+                @no_alloc
+                pub fn slice_str(s: String) -> String {
+                    return s.utf8_slice(0, 1)
+                }
+                """,
+            ),
+            (
+                "vec_get",
+                """
+                package web.c3
+                @no_alloc
+                pub fn get_item(v: Vec[i64]) -> i64 {
+                    return v.get(0)
+                }
+                """,
+            ),
+        ]
+        for label, src_case in alloc_cases:
+            with self.assertRaises(c3.EsmCompileError, msg=f"Case {label} must reject @no_alloc") as ctx:
+                c3.verify_c3_host_and_async_contracts(src_case, "browser_main")
+            self.assertEqual(ctx.exception.code, "KC3_0002", f"Case {label} expected KC3_0002")
+
+        # 5) Same-line annotations preserve function signature and enforce contracts
+        inline_bad = """
+        package web.c3
+        @no_suspend pub fn inline_bad() -> i64 {
+            let _x = sleep_ms(1)
+            return 1
+        }
+        """
+        with self.assertRaises(c3.EsmCompileError) as ctx_ib:
+            c3.verify_c3_host_and_async_contracts(inline_bad, "browser_main")
+        self.assertEqual(ctx_ib.exception.code, "KC3_0001")
+
+        inline_ok = """
+        package web.c3
+        @no_suspend @no_alloc pub fn inline_pure(x: i64) -> i64 {
+            return x + 1
+        }
+        """
+        rep = c3.verify_c3_host_and_async_contracts(inline_ok, "browser_main")
+        self.assertEqual(rep["functions"], [{"fn": "inline_pure", "may_suspend": False, "allocates": False}])
+
+
 if __name__ == "__main__":
     unittest.main()

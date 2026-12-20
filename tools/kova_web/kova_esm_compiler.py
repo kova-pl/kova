@@ -51,14 +51,17 @@ class _FnCodegen:
         local_types: dict[str, str],
         struct_fields: dict[str, dict[str, str]] | None = None,
         fn_return_types: dict[str, str] | None = None,
-        enum_variant_types: dict[str, str] | None = None,
+        enum_variants_by_enum: dict[str, dict[str, str]] | None = None,
     ) -> None:
         self.fn_ast = fn_ast
         self.enum_names = enum_names
         self.local_types = dict(local_types)
+        self.mutable_locals: set[str] = {
+            p["name"] for p in fn_ast.get("params", []) if p.get("is_mut")
+        }
         self.struct_fields = struct_fields or {}
         self.fn_return_types = fn_return_types or {}
-        self.enum_variant_types = enum_variant_types or {}
+        self.enum_variants_by_enum = enum_variants_by_enum or {}
         self.temp_counter = 0
         self.uses_vec_set = False
         self.uses_vec_at = False
@@ -67,6 +70,44 @@ class _FnCodegen:
     def fresh_tmp(self) -> str:
         self.temp_counter += 1
         return f"__t{self.temp_counter}"
+
+    @staticmethod
+    def _split_generic_args(arg_str: str) -> list[str]:
+        parts: list[str] = []
+        depth = 0
+        start = 0
+        for idx, ch in enumerate(arg_str):
+            if ch in "[(<":
+                depth += 1
+            elif ch in "])>":
+                depth = max(0, depth - 1)
+            elif ch == "," and depth == 0:
+                parts.append(arg_str[start:idx].strip())
+                start = idx + 1
+        tail = arg_str[start:].strip()
+        if tail:
+            parts.append(tail)
+        return parts
+
+    def _resolve_match_payload_type(self, scrut_ty: str, pattern: str) -> str:
+        if scrut_ty.startswith("Result[") and scrut_ty.endswith("]"):
+            args = self._split_generic_args(scrut_ty[7:-1])
+            if pattern == "Ok" and len(args) >= 1:
+                return args[0]
+            if pattern == "Err" and len(args) >= 2:
+                return args[1]
+            return "unknown"
+        if scrut_ty.startswith("Option[") and scrut_ty.endswith("]"):
+            if pattern == "Some":
+                return scrut_ty[7:-1].strip()
+            return "unknown"
+        if scrut_ty in self.enum_variants_by_enum:
+            return self.enum_variants_by_enum[scrut_ty].get(pattern, "unknown")
+        if scrut_ty == "unknown":
+            matches = [vmap[pattern] for vmap in self.enum_variants_by_enum.values() if pattern in vmap]
+            if len(matches) == 1:
+                return matches[0]
+        return "unknown"
 
     @staticmethod
     def _vec_elem_type(container_ty: str) -> str:
@@ -90,6 +131,13 @@ class _FnCodegen:
             return self.local_types.get(expr["name"], "unknown")
         if ek in ("unary", "move"):
             return self.infer_type(expr["operand"])
+        if ek == "try":
+            op_ty = self.infer_type(expr["operand"])
+            if op_ty.startswith("Result[") and op_ty.endswith("]"):
+                args = self._split_generic_args(op_ty[7:-1])
+                if args:
+                    return args[0]
+            return "unknown"
         if ek == "binary":
             if expr["op"] in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
                 return "bool"
@@ -98,6 +146,8 @@ class _FnCodegen:
         if ek == "struct_lit":
             return expr["type_name"]
         if ek == "field":
+            if expr["operand"]["expr"] == "var" and expr["operand"]["name"] in self.enum_names:
+                return expr["operand"]["name"]
             recv_ty = self.infer_type(expr["operand"])
             return self.struct_fields.get(recv_ty, {}).get(expr["field"], "unknown")
         if ek == "index":
@@ -112,6 +162,12 @@ class _FnCodegen:
                     elem_ty = self.infer_type(expr["args"][0])
                     if elem_ty != "unknown":
                         return f"Vec[{elem_ty}]"
+                if cname == "Ok" and expr["args"]:
+                    return f"Result[{self.infer_type(expr['args'][0])},unknown]"
+                if cname == "Err" and expr["args"]:
+                    return f"Result[unknown,{self.infer_type(expr['args'][0])}]"
+                if cname == "Some" and expr["args"]:
+                    return f"Option[{self.infer_type(expr['args'][0])}]"
                 if cname in self.fn_return_types:
                     return self.fn_return_types[cname]
                 callee_ty = self.local_types.get(cname, "")
@@ -120,6 +176,8 @@ class _FnCodegen:
                 return "unknown"
             return "unknown"
         if ek == "method_call":
+            if expr["receiver"]["expr"] == "var" and expr["receiver"]["name"] in self.enum_names:
+                return expr["receiver"]["name"]
             m = expr["method"]
             if m in ("utf8_len", "len"):
                 return "i64"
@@ -129,6 +187,30 @@ class _FnCodegen:
                 return self._vec_elem_type(self.infer_type(expr["receiver"]))
             return "unknown"
         return "unknown"
+
+    def _validate_mutable_place(self, tgt: dict[str, Any]) -> str:
+        ek = tgt["expr"]
+        if ek == "var":
+            vname = tgt["name"]
+            if vname == "None" or vname in self.enum_names:
+                raise EsmCompileError("KC2_0002", self.fn_ast["name"], f"Invalid assignment target {vname}")
+            if vname not in self.mutable_locals:
+                raise EsmCompileError("KC2_0002", self.fn_ast["name"], f"Cannot assign to immutable binding {vname}")
+            return vname
+        if ek == "field":
+            if tgt["operand"]["expr"] == "var" and tgt["operand"]["name"] in self.enum_names:
+                raise EsmCompileError("KC2_0002", self.fn_ast["name"], "Cannot assign to enum variant")
+            return self._validate_mutable_place(tgt["operand"])
+        if ek == "index":
+            container_ty = self.infer_type(tgt["operand"])
+            if not (container_ty.startswith("Vec[") and container_ty.endswith("]")):
+                raise EsmCompileError(
+                    "KC2_0002",
+                    self.fn_ast["name"],
+                    f"Cannot index-assign into non-Vec container of type {container_ty}",
+                )
+            return self._validate_mutable_place(tgt["operand"])
+        raise EsmCompileError("KC2_0002", self.fn_ast["name"], f"Cannot assign through non-place expression {ek}")
 
     def _emit_place_container(self, expr: dict[str, Any], pre_lines: list[str], indent: str) -> str:
         ek = expr["expr"]
@@ -147,8 +229,13 @@ class _FnCodegen:
             pre_lines.append(f"{indent}const {tmp} = {base}.{expr['field']};")
             return tmp
         if ek == "index":
-            if self.infer_type(expr["operand"]) == "String":
-                raise EsmCompileError("KC2_0002", self.fn_ast["name"], "Cannot index-assign into immutable String")
+            container_ty = self.infer_type(expr["operand"])
+            if not (container_ty.startswith("Vec[") and container_ty.endswith("]")):
+                raise EsmCompileError(
+                    "KC2_0002",
+                    self.fn_ast["name"],
+                    f"Cannot index-assign into non-Vec container of type {container_ty}",
+                )
             arr = self._emit_place_container(expr["operand"], pre_lines, indent)
             idx_code = self.emit_expr(expr["index"], pre_lines, indent)
             idx_tmp = self.fresh_tmp()
@@ -157,11 +244,6 @@ class _FnCodegen:
             self.uses_vec_at = True
             pre_lines.append(f"{indent}const {elem_tmp} = __kvVecAt({arr}, {idx_tmp});")
             return elem_tmp
-        if ek in ("call", "method_call"):
-            recv_code = self.emit_expr(expr, pre_lines, indent)
-            tmp = self.fresh_tmp()
-            pre_lines.append(f"{indent}const {tmp} = {recv_code};")
-            return tmp
         raise EsmCompileError("KC2_0002", self.fn_ast["name"], f"Cannot lower assignment receiver {ek}")
 
     def _emit_compound_rhs(self, op: str, cur_expr: str, rhs_expr: str, lhs_ty: str, rhs_ty: str) -> str:
@@ -191,48 +273,56 @@ class _FnCodegen:
             raise EsmCompileError("KC2_0002", self.fn_ast["name"], f"Unsupported assignment operator {op}")
         tgt = st["target"]
         tk = tgt["expr"]
+        self._validate_mutable_place(tgt)
         lhs_ty = self.infer_type(tgt)
         rhs_ty = self.infer_type(st["value"])
         pre: list[str] = []
 
         if tk == "var":
             vname = tgt["name"]
-            if vname == "None" or vname in self.enum_names:
-                raise EsmCompileError("KC2_0002", self.fn_ast["name"], f"Invalid assignment target {vname}")
-            rhs_code = self.emit_expr(st["value"], pre, indent)
-            out.extend(pre)
             if op == "=":
+                rhs_code = self.emit_expr(st["value"], pre, indent)
+                out.extend(pre)
                 out.append(f"{indent}{vname} = __kv.mvsClone({rhs_code});")
             else:
+                cur_tmp = self.fresh_tmp()
+                pre.append(f"{indent}const {cur_tmp} = {vname};")
+                rhs_code = self.emit_expr(st["value"], pre, indent)
+                out.extend(pre)
                 rhs_tmp = self.fresh_tmp()
                 out.append(f"{indent}const {rhs_tmp} = {rhs_code};")
-                combined = self._emit_compound_rhs(op, vname, rhs_tmp, lhs_ty, rhs_ty)
+                combined = self._emit_compound_rhs(op, cur_tmp, rhs_tmp, lhs_ty, rhs_ty)
                 out.append(f"{indent}{vname} = {combined};")
             return
 
         if tk == "field":
-            if tgt["operand"]["expr"] == "var" and tgt["operand"]["name"] in self.enum_names:
-                raise EsmCompileError("KC2_0002", self.fn_ast["name"], "Cannot assign to enum variant")
             base = self._emit_place_container(tgt["operand"], pre, indent)
             field = tgt["field"]
-            rhs_code = self.emit_expr(st["value"], pre, indent)
-            out.extend(pre)
             if op == "=":
+                rhs_code = self.emit_expr(st["value"], pre, indent)
+                out.extend(pre)
                 out.append(f"{indent}{base}.{field} = __kv.mvsClone({rhs_code});")
             else:
+                cur_tmp = self.fresh_tmp()
+                pre.append(f"{indent}const {cur_tmp} = {base}.{field};")
+                rhs_code = self.emit_expr(st["value"], pre, indent)
+                out.extend(pre)
                 rhs_tmp = self.fresh_tmp()
                 out.append(f"{indent}const {rhs_tmp} = {rhs_code};")
-                combined = self._emit_compound_rhs(op, f"{base}.{field}", rhs_tmp, lhs_ty, rhs_ty)
+                combined = self._emit_compound_rhs(op, cur_tmp, rhs_tmp, lhs_ty, rhs_ty)
                 out.append(f"{indent}{base}.{field} = {combined};")
             return
 
         if tk == "index":
-            if self.infer_type(tgt["operand"]) == "String":
-                raise EsmCompileError("KC2_0002", self.fn_ast["name"], "Cannot index-assign into immutable String")
             arr = self._emit_place_container(tgt["operand"], pre, indent)
             idx_code = self.emit_expr(tgt["index"], pre, indent)
             idx_tmp = self.fresh_tmp()
             pre.append(f"{indent}const {idx_tmp} = {idx_code};")
+            cur_tmp = ""
+            if op != "=":
+                self.uses_vec_at = True
+                cur_tmp = self.fresh_tmp()
+                pre.append(f"{indent}const {cur_tmp} = __kvVecAt({arr}, {idx_tmp});")
             rhs_code = self.emit_expr(st["value"], pre, indent)
             out.extend(pre)
             rhs_tmp = self.fresh_tmp()
@@ -241,8 +331,6 @@ class _FnCodegen:
             if op == "=":
                 out.append(f"{indent}__kvVecSet({arr}, {idx_tmp}, {rhs_tmp});")
             else:
-                cur_tmp = self.fresh_tmp()
-                out.append(f"{indent}const {cur_tmp} = __kv.vecGet({arr}, {idx_tmp});")
                 combined = self._emit_compound_rhs(op, cur_tmp, rhs_tmp, lhs_ty, rhs_ty)
                 out.append(f"{indent}__kvVecSet({arr}, {idx_tmp}, {combined});")
             return
@@ -385,10 +473,13 @@ class _FnCodegen:
         if ek == "closure":
             p_names = [cp["name"] for cp in expr["params"]]
             saved_types = dict(self.local_types)
+            saved_muts = set(self.mutable_locals)
             for cp in expr["params"]:
                 self.local_types[cp["name"]] = cp["type"]
+                self.mutable_locals.discard(cp["name"])
             body_lines = self.emit_block(expr["body"], indent + "  ")
             self.local_types = saved_types
+            self.mutable_locals = saved_muts
             # Value-capture snapshot at closure creation site for MVS fidelity
             inner_fn = f"(({', '.join(p_names)}) => {{\n" + "\n".join(body_lines) + f"\n{indent}}})"
             return inner_fn
@@ -404,6 +495,10 @@ class _FnCodegen:
                 out.extend(pre)
                 ty = st["ann_type"] or self.infer_type(st["value"])
                 self.local_types[st["name"]] = ty
+                if st["is_mut"]:
+                    self.mutable_locals.add(st["name"])
+                else:
+                    self.mutable_locals.discard(st["name"])
                 kw = "let" if st["is_mut"] else "const"
                 rhs = val_code if st["value"]["expr"] == "closure" else f"__kv.mvsClone({val_code})"
                 out.append(f"{indent}{kw} {st['name']} = {rhs};")
@@ -455,10 +550,18 @@ class _FnCodegen:
                 cc = self.emit_expr(st["cond"], pre_c, indent)
                 out.extend(pre_c)
                 out.append(f"{indent}if ({cc}) {{")
+                saved_types = dict(self.local_types)
+                saved_muts = set(self.mutable_locals)
                 out.extend(self.emit_block(st["then"], indent + "  "))
+                self.local_types = saved_types
+                self.mutable_locals = saved_muts
                 if st["else"]:
                     out.append(f"{indent}}} else {{")
+                    saved_types = dict(self.local_types)
+                    saved_muts = set(self.mutable_locals)
                     out.extend(self.emit_block(st["else"], indent + "  "))
+                    self.local_types = saved_types
+                    self.mutable_locals = saved_muts
                 out.append(f"{indent}}}")
             elif sk == "while":
                 out.append(f"{indent}while (true) {{")
@@ -466,7 +569,11 @@ class _FnCodegen:
                 wc = self.emit_expr(st["cond"], pre_w, indent + "  ")
                 out.extend(pre_w)
                 out.append(f"{indent}  if (!({wc})) break;")
+                saved_types = dict(self.local_types)
+                saved_muts = set(self.mutable_locals)
                 out.extend(self.emit_block(st["body"], indent + "  "))
+                self.local_types = saved_types
+                self.mutable_locals = saved_muts
                 out.append(f"{indent}}}")
             elif sk == "break":
                 out.append(f"{indent}break;")
@@ -474,6 +581,7 @@ class _FnCodegen:
                 out.append(f"{indent}continue;")
             elif sk == "match":
                 pre_m: list[str] = []
+                scrut_ty = self.infer_type(st["scrutinee"])
                 sc = self.emit_expr(st["scrutinee"], pre_m, indent)
                 out.extend(pre_m)
                 stmp = self.fresh_tmp()
@@ -485,12 +593,15 @@ class _FnCodegen:
                     else:
                         out.append(f'{indent}{kw} ({stmp}.$tag === {json.dumps(arm["pattern"])}) {{')
                     saved_types = dict(self.local_types)
+                    saved_muts = set(self.mutable_locals)
                     if arm["binding"]:
-                        out.append(f"{indent}  const {arm['binding']} = __kv.mvsClone({stmp}.val);")
-                        if arm["pattern"] in self.enum_variant_types:
-                            self.local_types[arm["binding"]] = self.enum_variant_types[arm["pattern"]]
+                        payload_prop = "err" if arm["pattern"] == "Err" else "val"
+                        out.append(f"{indent}  const {arm['binding']} = __kv.mvsClone({stmp}.{payload_prop});")
+                        self.local_types[arm["binding"]] = self._resolve_match_payload_type(scrut_ty, arm["pattern"])
+                        self.mutable_locals.discard(arm["binding"])
                     out.extend(self.emit_block(arm["body"], indent + "  "))
                     self.local_types = saved_types
+                    self.mutable_locals = saved_muts
                 out.append(f"{indent}}}")
         return out
 
@@ -503,11 +614,14 @@ def compile_kova_to_esm(
 ) -> dict[str, Any]:
     engine = hir_facts.FactQueryEngine(ir_schema_version=1)
     ext_syms = set((external_imports or {}).keys())
-    analysis = engine.analyze_sources(
-        {logical_module_name: kova_source},
-        extra_world_symbols=ext_syms,
-        mode="clean",
-    )
+    try:
+        analysis = engine.analyze_sources(
+            {logical_module_name: kova_source},
+            extra_world_symbols=ext_syms,
+            mode="clean",
+        )
+    except SyntaxError as exc:
+        raise EsmCompileError("KC2_0001", logical_module_name, f"Syntax error: {exc}") from exc
 
     # Gate 1: Every function in the module must pass KOV-324 CoveredExact & zero fact diagnostics!
     for fn_summary in analysis["functions"]:
@@ -528,11 +642,13 @@ def compile_kova_to_esm(
         for s in mod_ast["structs"]
     }
     fn_return_types = {f["name"]: f["return_type"] for f in mod_ast["functions"]}
-    enum_variant_types: dict[str, str] = {}
+    enum_variants_by_enum: dict[str, dict[str, str]] = {}
     for e in mod_ast["enums"]:
+        vmap: dict[str, str] = {}
         for v in e["variants"]:
             if v.get("payload_type"):
-                enum_variant_types[v["name"]] = v["payload_type"]
+                vmap[v["name"]] = v["payload_type"]
+        enum_variants_by_enum[e["name"]] = vmap
 
     lines = [
         f"// Generated by Kova Web C2 TypedHIR->ESM compiler (module: {logical_module_name})",
@@ -555,7 +671,7 @@ def compile_kova_to_esm(
             p_types,
             struct_fields=struct_fields,
             fn_return_types=fn_return_types,
-            enum_variant_types=enum_variant_types,
+            enum_variants_by_enum=enum_variants_by_enum,
         )
         export_kw = "export " if fn_ast["is_pub"] else ""
         if fn_ast["is_pub"]:
@@ -643,24 +759,35 @@ def compile_kova_to_esm(
 SUPPORTED_WEB_CAPS = {"web.fetch", "web.abort", "web.timer", "web.encoding", "web.crypto", "web.random"}
 
 
+_ANN_PREFIX_RE = re.compile(r"^@([A-Za-z_][A-Za-z0-9_]*)(?:\([^)]*\))?\s*")
+
+
 def _extract_fn_annotations_and_strip(kova_source: str) -> tuple[str, dict[str, set[str]]]:
     ann_by_fn: dict[str, set[str]] = {}
     pending: set[str] = set()
     cleaned_lines: list[str] = []
     for line in kova_source.splitlines():
         stripped = line.strip()
-        if stripped.startswith("@"):
-            for m in re.finditer(r"@([A-Za-z_][A-Za-z0-9_]*)", stripped):
-                pending.add(m.group(1))
+        rest = stripped
+        found_ann = False
+        while True:
+            m_ann = _ANN_PREFIX_RE.match(rest)
+            if not m_ann:
+                break
+            found_ann = True
+            pending.add(m_ann.group(1))
+            rest = rest[m_ann.end():]
+        if found_ann and not rest:
             cleaned_lines.append("")
             continue
-        m_fn = re.match(r"^(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)", stripped)
+        effective = rest if found_ann else stripped
+        m_fn = re.match(r"^(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)", effective)
         if m_fn:
             ann_by_fn[m_fn.group(1)] = set(pending)
             pending.clear()
-        elif stripped and not stripped.startswith("//"):
+        elif effective and not effective.startswith("//"):
             pending.clear()
-        cleaned_lines.append(line)
+        cleaned_lines.append(rest if found_ann else line)
     return "\n".join(cleaned_lines), ann_by_fn
 
 
@@ -669,7 +796,10 @@ def verify_c3_host_and_async_contracts(
     target_env: str = "browser_main",
 ) -> dict[str, Any]:
     cleaned_source, ann_by_fn = _extract_fn_annotations_and_strip(kova_source)
-    mod = hir_facts.Parser(hir_facts.tokenize_kova(cleaned_source)).parse_module()
+    try:
+        mod = hir_facts.Parser(hir_facts.tokenize_kova(cleaned_source)).parse_module()
+    except SyntaxError as exc:
+        raise EsmCompileError("KC2_0001", target_env, f"Syntax error: {exc}") from exc
 
     for imp in mod["imports"]:
         if imp.startswith("posix") or imp in ("std.fs", "std.process", "std.net.tcp", "std.os"):
@@ -681,94 +811,208 @@ def verify_c3_host_and_async_contracts(
         if imp.startswith("web.") and imp != "web.dom" and imp not in SUPPORTED_WEB_CAPS:
             raise EsmCompileError("KC3_0005", imp, f"Unknown Web host capability {imp}")
 
+    enum_names = {e["name"] for e in mod["enums"]}
+    module_fn_names = {f["name"] for f in mod["functions"]}
     suspend_fns = {
         name for name, anns in ann_by_fn.items() if "may_suspend" in anns or "async_fn" in anns
     } | {"sleep_ms", "fetch_text", "load_lazy_chunk", "sha256_hex"}
     alloc_fns = set(suspend_fns) | {"vec_new", "Ok", "Err", "Some"}
 
-    def expr_effects(ex: dict[str, Any]) -> tuple[bool, bool]:
+    def closure_body_effects(
+        closure_ex: dict[str, Any],
+        local_vars: set[str],
+        local_closure_suspend: dict[str, bool],
+        local_closure_alloc: dict[str, bool],
+    ) -> tuple[bool, bool]:
+        c_vars = set(local_vars) | {cp["name"] for cp in closure_ex["params"]}
+        c_susp = {k: v for k, v in local_closure_suspend.items() if k not in {cp["name"] for cp in closure_ex["params"]}}
+        c_alloc = {k: v for k, v in local_closure_alloc.items() if k not in {cp["name"] for cp in closure_ex["params"]}}
+        return block_effects(closure_ex["body"], c_vars, c_susp, c_alloc)
+
+    def expr_effects(
+        ex: dict[str, Any],
+        local_vars: set[str],
+        local_closure_suspend: dict[str, bool],
+        local_closure_alloc: dict[str, bool],
+    ) -> tuple[bool, bool]:
         ek = ex["expr"]
         if ek in ("int", "float", "bool", "var", "str"):
             return False, False
         if ek == "struct_lit":
             s_any, a_any = False, True
             for f in ex["fields"]:
-                s, _ = expr_effects(f["value"])
+                s, _ = expr_effects(f["value"], local_vars, local_closure_suspend, local_closure_alloc)
                 s_any = s_any or s
             return s_any, a_any
         if ek == "closure":
+            # Creating a closure allocates; its body is analyzed for soundness when bound/invoked.
+            closure_body_effects(ex, local_vars, local_closure_suspend, local_closure_alloc)
             return False, True
         if ek == "call":
-            cname = ex["callee"]["name"] if ex["callee"]["expr"] == "var" else ""
-            susp = cname in suspend_fns
-            alloc = cname in alloc_fns or susp
+            callee = ex["callee"]
+            cs_eval, ca_eval = expr_effects(callee, local_vars, local_closure_suspend, local_closure_alloc)
+            susp = cs_eval
+            alloc = ca_eval
+            if callee["expr"] == "closure":
+                bs, ba = closure_body_effects(callee, local_vars, local_closure_suspend, local_closure_alloc)
+                susp = susp or bs
+                alloc = alloc or ba or True
+            elif callee["expr"] == "var":
+                cname = callee["name"]
+                if cname in local_closure_suspend:
+                    cs = local_closure_suspend[cname]
+                    ca = local_closure_alloc.get(cname, False)
+                    susp = susp or cs
+                    alloc = alloc or ca or cs
+                elif cname in local_vars:
+                    # Indirect call through function parameter or unknown local -> fail-closed
+                    susp = True
+                    alloc = True
+                elif cname in suspend_fns:
+                    susp = True
+                    alloc = True
+                elif cname in alloc_fns:
+                    alloc = True
+                elif cname in module_fn_names:
+                    pass
+                else:
+                    # Unknown external callable -> fail-closed
+                    susp = True
+                    alloc = True
+            else:
+                # Indirect call on expression result (e.g. get_cb()()) -> fail-closed
+                susp = True
+                alloc = True
             for a in ex["args"]:
-                sa, aa = expr_effects(a)
+                sa, aa = expr_effects(a, local_vars, local_closure_suspend, local_closure_alloc)
                 susp = susp or sa
                 alloc = alloc or aa
-            return susp, alloc
+            return susp, alloc or susp
         if ek in ("binary", "unary", "move", "try", "field", "index", "method_call"):
             children = []
+            s_acc, a_acc = False, False
             if ek == "binary":
                 children = [ex["left"], ex["right"]]
-            elif ek in ("unary", "move", "try", "field"):
+            elif ek in ("unary", "move", "try"):
                 children = [ex["operand"]]
+            elif ek == "field":
+                children = [ex["operand"]]
+                if ex["operand"]["expr"] == "var" and ex["operand"]["name"] in enum_names:
+                    a_acc = True
             elif ek == "index":
                 children = [ex["operand"], ex["index"]]
             elif ek == "method_call":
                 children = [ex["receiver"], *ex["args"]]
-            s_acc, a_acc = False, False
+                if ex["receiver"]["expr"] == "var" and ex["receiver"]["name"] in enum_names:
+                    a_acc = True
+                if ex["method"] in ("push", "utf8_slice", "get"):
+                    a_acc = True
             for c in children:
-                sc, ac = expr_effects(c)
+                sc, ac = expr_effects(c, local_vars, local_closure_suspend, local_closure_alloc)
                 s_acc = s_acc or sc
                 a_acc = a_acc or ac
             return s_acc, a_acc
         return False, False
 
-    def block_effects(stmts: list[dict[str, Any]]) -> tuple[bool, bool]:
+    def _merge_branch_closures(
+        outer_susp: dict[str, bool],
+        outer_alloc: dict[str, bool],
+        branch_susp: dict[str, bool],
+        branch_alloc: dict[str, bool],
+    ) -> None:
+        for k in list(outer_susp.keys()):
+            if k not in branch_susp:
+                outer_susp.pop(k, None)
+                outer_alloc.pop(k, None)
+            else:
+                outer_susp[k] = outer_susp[k] or branch_susp[k]
+                outer_alloc[k] = outer_alloc.get(k, False) or branch_alloc.get(k, False)
+
+    def block_effects(
+        stmts: list[dict[str, Any]],
+        local_vars: set[str],
+        local_closure_suspend: dict[str, bool],
+        local_closure_alloc: dict[str, bool],
+    ) -> tuple[bool, bool]:
         susp, alloc = False, False
         for st in stmts:
             sk = st["stmt"]
             if sk == "let":
-                s, a = expr_effects(st["value"])
+                s, a = expr_effects(st["value"], local_vars, local_closure_suspend, local_closure_alloc)
                 susp, alloc = susp or s, alloc or a
+                vname = st["name"]
+                local_vars.add(vname)
+                if st["value"]["expr"] == "closure":
+                    cs, ca = closure_body_effects(st["value"], local_vars, local_closure_suspend, local_closure_alloc)
+                    local_closure_suspend[vname] = cs
+                    local_closure_alloc[vname] = ca
+                else:
+                    local_closure_suspend.pop(vname, None)
+                    local_closure_alloc.pop(vname, None)
             elif sk in ("expr", "defer", "errdefer"):
-                s, a = expr_effects(st["expr"])
+                s, a = expr_effects(st["expr"], local_vars, local_closure_suspend, local_closure_alloc)
                 susp, alloc = susp or s, alloc or a or (sk in ("defer", "errdefer"))
             elif sk in ("return", "trap") and st.get("value") is not None:
-                s, a = expr_effects(st["value"])
+                s, a = expr_effects(st["value"], local_vars, local_closure_suspend, local_closure_alloc)
                 susp, alloc = susp or s, alloc or a
             elif sk == "assign":
-                st_s, st_a = expr_effects(st["target"])
-                sv, av = expr_effects(st["value"])
+                st_s, st_a = expr_effects(st["target"], local_vars, local_closure_suspend, local_closure_alloc)
+                sv, av = expr_effects(st["value"], local_vars, local_closure_suspend, local_closure_alloc)
                 susp = susp or st_s or sv
                 alloc = alloc or st_a or av
+                if st["target"]["expr"] == "var":
+                    vname = st["target"]["name"]
+                    if st["value"]["expr"] == "closure":
+                        cs, ca = closure_body_effects(st["value"], local_vars, local_closure_suspend, local_closure_alloc)
+                        local_closure_suspend[vname] = cs
+                        local_closure_alloc[vname] = ca
+                    else:
+                        local_closure_suspend.pop(vname, None)
+                        local_closure_alloc.pop(vname, None)
             elif sk == "if":
-                sc, ac = expr_effects(st["cond"])
-                st1, at1 = block_effects(st["then"])
-                st2, at2 = block_effects(st["else"])
+                sc, ac = expr_effects(st["cond"], local_vars, local_closure_suspend, local_closure_alloc)
+                t_vars, t_susp, t_alloc = set(local_vars), dict(local_closure_suspend), dict(local_closure_alloc)
+                e_vars, e_susp, e_alloc = set(local_vars), dict(local_closure_suspend), dict(local_closure_alloc)
+                st1, at1 = block_effects(st["then"], t_vars, t_susp, t_alloc)
+                st2, at2 = block_effects(st["else"], e_vars, e_susp, e_alloc)
+                _merge_branch_closures(local_closure_suspend, local_closure_alloc, t_susp, t_alloc)
+                _merge_branch_closures(local_closure_suspend, local_closure_alloc, e_susp, e_alloc)
                 susp = susp or sc or st1 or st2
                 alloc = alloc or ac or at1 or at2
             elif sk == "while":
-                sc, ac = expr_effects(st["cond"])
-                sb, ab = block_effects(st["body"])
+                sc, ac = expr_effects(st["cond"], local_vars, local_closure_suspend, local_closure_alloc)
+                b_vars, b_susp, b_alloc = set(local_vars), dict(local_closure_suspend), dict(local_closure_alloc)
+                sb, ab = block_effects(st["body"], b_vars, b_susp, b_alloc)
+                _merge_branch_closures(local_closure_suspend, local_closure_alloc, b_susp, b_alloc)
                 susp = susp or sc or sb
                 alloc = alloc or ac or ab
             elif sk == "match":
-                sm, am = expr_effects(st["scrutinee"])
+                sm, am = expr_effects(st["scrutinee"], local_vars, local_closure_suspend, local_closure_alloc)
                 susp = susp or sm
                 alloc = alloc or am
                 for arm in st["arms"]:
-                    sa, aa = block_effects(arm["body"])
+                    a_vars = set(local_vars)
+                    a_susp = dict(local_closure_suspend)
+                    a_alloc = dict(local_closure_alloc)
+                    if arm["binding"]:
+                        a_vars.add(arm["binding"])
+                        a_susp.pop(arm["binding"], None)
+                        a_alloc.pop(arm["binding"], None)
+                    sa, aa = block_effects(arm["body"], a_vars, a_susp, a_alloc)
+                    _merge_branch_closures(local_closure_suspend, local_closure_alloc, a_susp, a_alloc)
                     susp = susp or sa
                     alloc = alloc or aa
         return susp, alloc
+
+    def fn_effects(fn_ast: dict[str, Any]) -> tuple[bool, bool]:
+        init_vars = {p["name"] for p in fn_ast["params"]}
+        return block_effects(fn_ast["body"], init_vars, {}, {})
 
     changed = True
     while changed:
         changed = False
         for fn_ast in mod["functions"]:
-            s, a = block_effects(fn_ast["body"])
+            s, a = fn_effects(fn_ast)
             if s and fn_ast["name"] not in suspend_fns:
                 suspend_fns.add(fn_ast["name"])
                 changed = True
@@ -780,7 +1024,7 @@ def verify_c3_host_and_async_contracts(
     for fn_ast in mod["functions"]:
         fname = fn_ast["name"]
         anns = ann_by_fn.get(fname, set())
-        susp, alloc = block_effects(fn_ast["body"])
+        susp, alloc = fn_effects(fn_ast)
         alloc = alloc or susp
         if "no_suspend" in anns and susp:
             raise EsmCompileError("KC3_0001", fname, "@no_suspend violated by transitive suspend/Promise call")
