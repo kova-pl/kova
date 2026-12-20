@@ -1297,3 +1297,9 @@ int32_t keel_tls_close(int64_t handle, uint64_t deadline) {
 int32_t keel_tls_close_graceful(int64_t handle, uint64_t deadline) {
     return tls_close(handle, deadline, true);
 }
+
+void* kova_http_send_state_cell(void);
+void* kova_http_send_state_cell(void) {
+    static _Atomic uintptr_t cell;
+    return &cell;
+}
