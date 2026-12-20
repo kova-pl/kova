@@ -368,6 +368,12 @@ static bool sansio_validate_alpn(const uint8_t* wire, size_t len) {
 #else
 extern bool keel_tls_sansio_validate_alpn(const uint8_t* wire, size_t len);
 #define sansio_validate_alpn keel_tls_sansio_validate_alpn
+extern int32_t keel_tls_sansio_state_after_backend(int32_t backend_result,
+                                                   bool handshake_done, bool failed);
+#define sansio_state_after_backend keel_tls_sansio_state_after_backend
+#endif
+#if defined(KEEL_TLS_STATIC_OPENSSL) || defined(KEEL_TLS_STATIC_AWS_LC)
+#define sansio_state_after_backend(result, done, failed) (result)
 #endif
 
 static int sansio_alpn_select_cb(SSL* ssl, const unsigned char** out, unsigned char* outlen,
@@ -984,7 +990,7 @@ int32_t keel_tls_sansio_step_handshake(keel_tls_sansio_session_t* session) {
             }
         }
         session->handshake_done = true;
-        return KEEL_TLS_SANSIO_COMPLETE;
+        return sansio_state_after_backend(KEEL_TLS_SANSIO_COMPLETE, true, false);
     }
 
     int err = S_CALL(SSL_get_error)(session->ssl, ret);
@@ -992,14 +998,14 @@ int32_t keel_tls_sansio_step_handshake(keel_tls_sansio_session_t* session) {
     if (err == SSL_ERROR_WANT_READ) return KEEL_TLS_SANSIO_WANT_READ;
     if (err == SSL_ERROR_WANT_WRITE) return KEEL_TLS_SANSIO_WANT_WRITE;
 #else
-    if (err == S_SSL_ERROR_WANT_READ) return KEEL_TLS_SANSIO_WANT_READ;
-    if (err == S_SSL_ERROR_WANT_WRITE) return KEEL_TLS_SANSIO_WANT_WRITE;
+    if (err == S_SSL_ERROR_WANT_READ) return sansio_state_after_backend(KEEL_TLS_SANSIO_WANT_READ, false, false);
+    if (err == S_SSL_ERROR_WANT_WRITE) return sansio_state_after_backend(KEEL_TLS_SANSIO_WANT_WRITE, false, false);
 #endif
     session->failed = true;
     int32_t status = sansio_verify_failed(session)
         ? KEEL_TLS_SANSIO_ERR_VERIFY : KEEL_TLS_SANSIO_ERR_HANDSHAKE;
     S_CALL(ERR_clear_error)();
-    return status;
+    return sansio_state_after_backend(status, false, true);
 }
 
 int64_t keel_tls_sansio_read_plaintext(
