@@ -68,8 +68,9 @@ list(JOIN _kova_query_inputs "\n" _kova_std_index_sources)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_index_sources.txt"
     CONTENT "@_kova_std_index_sources@\n" @ONLY)
 add_custom_command(OUTPUT "${_kova_std_index}" "${_kova_std_index_files}"
-    COMMAND "${Python3_EXECUTABLE}" "${_kova_std_index_script}" --out "${_kova_std_index_dir}"
-    DEPENDS "${_kova_std_index_script}" "${_kova_std_policy}" ${_kova_query_inputs}
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_BIN=${_keel_stage1_exe}"
+        "${Python3_EXECUTABLE}" "${_kova_std_index_script}" --out "${_kova_std_index_dir}"
+    DEPENDS "${_keel_stage1_exe}" "${_kova_std_index_script}" "${_kova_std_policy}" ${_kova_query_inputs}
         scripts/std_visibility.py compiler/driver_std.kova
         scripts/audit_std_core_boundaries.py "${CMAKE_CURRENT_BINARY_DIR}/kova_std_index_sources.txt"
     VERBATIM

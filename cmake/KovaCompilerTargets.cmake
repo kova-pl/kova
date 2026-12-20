@@ -71,9 +71,11 @@ list(JOIN _kova_query_inputs "\n" _kova_query_sources)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
     CONTENT "@_kova_query_sources@\n" @ONLY)
 add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}"
-    COMMAND "${Python3_EXECUTABLE}" -B "${_kova_query_script}"
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_BIN=${_keel_stage1_exe}"
+        "${Python3_EXECUTABLE}" -B "${_kova_query_script}"
         --out "${_kova_query_index}" --doc-examples "${_kova_query_examples}"
-    DEPENDS "${_kova_query_script}" ${_kova_query_inputs}
+        --update-fingerprints
+    DEPENDS "${_keel_stage1_exe}" "${_kova_query_script}" ${_kova_query_inputs}
         scripts/std_visibility.py scripts/generate_std_capability_index.py scripts/audit_std_core_boundaries.py
         contracts/std_core_manifest.json compiler/kova_s1.kova compiler/query_fingerprints.kova
         "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
