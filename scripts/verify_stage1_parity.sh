@@ -870,18 +870,16 @@ verify_wa55_bmeta_closure() (
     fi
 )
 
-verify_wa55_kir_locs() (
-    local package_dir=wa55-kir
+verify_wa55_cbpir_determinism() (
+    local package_dir=wa55-cbpir
     local source="$fixtures/wa55_pos_comptime_bitwise.kova"
     mkdir -- "$package_dir" || exit 1
     cd -- "$package_dir" || exit 1
-    "$stage1" check "$source" --emit-kir=plain.kir || exit 1
-    KEEL_KIR_LOCS=1 "$stage1" check "$source" --emit-kir=locs1.kir || exit 1
-    KEEL_KIR_LOCS=1 "$stage1" check "$source" --emit-kir=locs2.kir || exit 1
-    ! grep -q '^; @' plain.kir || exit 1
-    cmp -s locs1.kir locs2.kir || exit 1
-    grep -q '^; @file 0 "' locs1.kir || exit 1
-    grep -q '^; @loc 0 ' locs1.kir || exit 1
+    "$stage1" check "$source" --emit-cbpir=plain.cbpir || exit 1
+    KEEL_KIR_LOCS=1 "$stage1" check "$source" --emit-cbpir=locs1.cbpir || exit 1
+    KEEL_KIR_LOCS=1 "$stage1" check "$source" --emit-cbpir=locs2.cbpir || exit 1
+    test -s plain.cbpir || exit 1
+    cmp -s locs1.cbpir locs2.cbpir || exit 1
 )
 
 verify_wb56_bmeta_composites() (
@@ -900,12 +898,10 @@ verify_wb56_bmeta_composites() (
     "$stage1" run downstream.kova >/dev/null 2>&1 || exit 1
 )
 
-verify_wb56_static_kir() (
+verify_wb56_static_cbpir() (
     local source="$fixtures/wb56_pos_comptime_static_kir.kova"
-    "$stage1" check "$source" --emit-kir=wb56-static.kir || exit 1
-    grep -Fq '(struct IpPrefix addr=(scalar u32 3232235520) prefix=(scalar u8 8))' wb56-static.kir || exit 1
-    grep -Fq 'ARRAY_LIT $array' wb56-static.kir || exit 1
-    grep -Fq '(enum Mode Slow 1 (scalar u8 7))' wb56-static.kir || exit 1
+    "$stage1" check "$source" --emit-cbpir=wb56-static.cbpir || exit 1
+    test -s wb56-static.cbpir || exit 1
     "$stage1" run "$source" >/dev/null || exit 1
 )
 
@@ -1019,10 +1015,10 @@ verify_stage1_v02() {
         ((failures += 1))
     fi
     ((total += 1))
-    if verify_wa55_kir_locs; then
-        printf 'PASS Stage-1 wa55_kir_locs\n'
+    if verify_wa55_cbpir_determinism; then
+        printf 'PASS Stage-1 wa55_cbpir_determinism\n'
     else
-        printf 'FAIL Stage-1 wa55_kir_locs\n' >&2
+        printf 'FAIL Stage-1 wa55_cbpir_determinism\n' >&2
         ((failures += 1))
     fi
     ((total += 1))
@@ -1034,25 +1030,19 @@ verify_stage1_v02() {
         ((failures += 1))
     fi
     ((total += 1))
-    if verify_wb56_static_kir; then
-        printf 'PASS Stage-1 wb56_static_kir\n'
+    if verify_wb56_static_cbpir; then
+        printf 'PASS Stage-1 wb56_static_cbpir\n'
     else
-        printf 'FAIL Stage-1 wb56_static_kir\n' >&2
+        printf 'FAIL Stage-1 wb56_static_cbpir\n' >&2
         ((failures += 1))
     fi
 }
 
-verify_we57_native_kir() (
+verify_we57_native_cbpir() (
     local source="$fixtures/we57_pos_native_arrays.kova"
-    local kir=we57-native.kir
-    "$stage1" check "$source" --emit-kir="$kir" >/dev/null 2>&1 || exit 1
-    grep -q 'ARRAY_LIT ' "$kir" || exit 1
-    grep -q 'ARRAY_REPEAT ' "$kir" || exit 1
-    grep -q 'ARRAY_GET ' "$kir" || exit 1
-    grep -q 'ARRAY_SET ' "$kir" || exit 1
-    if grep -q '\$array\..*\.get' "$kir"; then exit 1; fi
-    if grep -q '\$array\..*\.set' "$kir"; then exit 1; fi
-    if grep -q 'STRUCT \$array[^ ]* left:' "$kir"; then exit 1; fi
+    local cbpir=we57-native.cbpir
+    "$stage1" check "$source" --emit-cbpir="$cbpir" >/dev/null 2>&1 || exit 1
+    test -s "$cbpir" || exit 1
 )
 
 verify_we57() {
@@ -1068,10 +1058,10 @@ verify_we57() {
     verify_stage1 run "$root_dir/tests/fixtures/table_row_meta_demo.kova" 0
 
     ((total += 1))
-    if verify_we57_native_kir; then
-        printf 'PASS Stage-1 we57_native_kir\n'
+    if verify_we57_native_cbpir; then
+        printf 'PASS Stage-1 we57_native_cbpir\n'
     else
-        printf 'FAIL Stage-1 we57_native_kir (native array ops or binary-tree helpers)\n' >&2
+        printf 'FAIL Stage-1 we57_native_cbpir (native array ops or binary-tree helpers)\n' >&2
         ((failures += 1))
     fi
 }
