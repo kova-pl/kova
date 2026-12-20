@@ -241,7 +241,7 @@ import std.sync
 
 @io
 pub fn main() -> i64 {
-    let channel = Channel.create(1)
+    let channel = Channel[i64].create(1)
     channel.destroy()
     return 0
 }
