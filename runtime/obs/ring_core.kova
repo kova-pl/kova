@@ -1,0 +1,73 @@
+// Deterministic observation-ring state. Mapping, clocks, and file I/O stay in the PAL.
+package rt.obs.ring_core
+
+pub const RECORD_BYTES: u32 = 32
+pub const HEADER_BYTES: u32 = 128
+pub const DEFAULT_SLOTS: u32 = 4092
+pub const MAX_SLOTS: u32 = 16384
+pub const FLAG_FROZEN: u32 = 1
+pub const EVENT_TIME_EPOCH: u16 = 1
+
+@repr(.c)
+pub struct Record {
+    pub delta_ticks: u32,
+    pub event_kind: u16,
+    pub flags: u16,
+    pub task_id: u32,
+    pub loc_id: u32,
+    pub arg0: u64,
+    pub arg1: u64,
+}
+
+@repr(.c)
+pub struct Cursor {
+    pub next_seq: u64,
+    pub origin_ticks: u64,
+    pub dropped_events: u64,
+    pub slot_count: u32,
+    pub frozen: bool,
+}
+
+@repr(.c)
+pub struct FreezeSummary {
+    pub retained: u64,
+    pub dropped: u64,
+    pub accepted: bool,
+}
+
+pub fn valid_slot_count(count: u32) -> bool {
+    return count >= 2 && count <= MAX_SLOTS && (count & (count - 1)) == 0
+}
+
+pub fn retained(next_seq: u64, slot_count: u32) -> u64 {
+    let capacity = slot_count as u64
+    return if next_seq < capacity { next_seq } else { capacity - 1 }
+}
+
+pub fn dropped(next_seq: u64, slot_count: u32) -> u64 {
+    let kept = retained(next_seq, slot_count)
+    return next_seq - kept
+}
+
+pub fn slot_index(sequence: u64, slot_count: u32) -> u32 {
+    return builtin.truncate[u32](sequence % (slot_count as u64))
+}
+
+pub fn delta_ticks(ticks: u64, epoch: u64) -> u32 {
+    let delta = if ticks >= epoch { ticks - epoch } else { 0 }
+    return if delta > 0xffffffff { 0xffffffff } else { delta as u32 }
+}
+
+pub fn should_rebase(ticks: u64, epoch: u64) -> bool {
+    return ticks >= epoch && ticks - epoch > 0xffffffff
+}
+
+pub fn freeze(cursor: Cursor, kind: u16, task: u32) -> FreezeSummary {
+    let has_capacity = valid_slot_count(cursor.slot_count)
+    let accepted = has_capacity && !cursor.frozen && kind != EVENT_TIME_EPOCH && task != 0xffffffff
+    return FreezeSummary {
+        retained: retained(cursor.next_seq, cursor.slot_count),
+        dropped: dropped(cursor.next_seq, cursor.slot_count),
+        accepted: accepted,
+    }
+}
