@@ -1499,8 +1499,10 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
     const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\n\r\n";
     const size_t head_len = sizeof(head) - 1;
     const size_t body_size = 2 * 1024 * 1024;
+    // Leave scheduling slack around Darwin's small-buffer TLS backpressure
+    // while keeping the paced transfer longer than twice the idle window.
     const int64_t expected_total = (int64_t)(head_len + body_size);
-    const uint64_t idle_ns = 600 * 1000000ULL;
+    const uint64_t idle_ns = 1000 * 1000000ULL;
     char* body = malloc(body_size);
     require(body != NULL, "allocate TLS partial-write body");
     memset(body, 't', body_size);
@@ -1518,7 +1520,7 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
         .expected_total = (size_t)expected_total,
         .read_chunk = 16384,
         .initial_delay_us = 0,
-        .step_delay_us = 12000,
+        .step_delay_us = 20000,
         .stall_only = false,
         .expected_head = head,
         .expected_head_len = head_len,
