@@ -1,0 +1,476 @@
+# Keep the tracked output in a subdirectory so the Ninja phony target can
+# share the public executable's basename without generating legacy aliases.
+set(_kova_obs_copy)
+if(KOVA_COMPILER_OBS_LITE AND NOT _keel_compiler_only)
+    # Stage 1 can be relinked from a cached object. Generate symbols at the
+    # final self-link so the build ID and RVAs describe the public binary.
+    set(_kova_obs_sym "${_keel_public_exe}.kova_sym")
+    add_custom_command(OUTPUT "${_keel_public_exe}" "${_kova_obs_sym}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
+        COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
+                "${_keel_stage1_exe}" build "${_keel_stage1_entry}" --self-link --obs=lite
+                "$<IF:$<CONFIG:Debug>,--opt=0,--release>" -o "${_keel_public_exe}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_public_dll}
+                "${_keel_backend_rsp}" ${_keel_bootstrap_source_deps}
+                keel_rt keel_rt_compact keel_crypto_rt kova_rt_core
+        VERBATIM
+        COMMENT "Building self-hosted kova with OBS lite")
+    set(_kova_obs_copy COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${_kova_obs_sym}" "${_keel_public_alias}.kova_sym")
+elseif(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
+    add_custom_command(OUTPUT "${_keel_public_exe}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_keel_stage1_exe}" "${_keel_public_exe}"
+        DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_public_dll}
+        VERBATIM)
+endif()
+add_custom_target(keel_stage1_executable DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll})
+add_custom_target(kova ALL
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_public_copy_dep}" "${_keel_public_alias}"
+    ${_kova_obs_copy}
+    DEPENDS "${_keel_public_copy_dep}" ${_kova_obs_sym} ${_keel_stage1_dll} ${_keel_public_dll}
+    VERBATIM
+)
+if(KEEL_LAZY_LLVM_BRIDGE AND TARGET kova_llvm_bridge)
+    add_dependencies(keel_stage1_executable kova_llvm_bridge)
+    add_dependencies(kova kova_llvm_bridge)
+endif()
+if(_keel_local_bootstrap_cache_enabled AND NOT DEFINED ENV{CI})
+    add_custom_command(TARGET kova POST_BUILD
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/update_bootstrap_cache.py"
+                --source "${_keel_public_alias}" --dest "${_keel_local_bootstrap_cache_file}"
+                --source-root "${CMAKE_CURRENT_SOURCE_DIR}"
+        VERBATIM)
+endif()
+if(TARGET keel_stage_compiler_only_shared_bridge)
+    add_dependencies(kova keel_stage_compiler_only_shared_bridge)
+endif()
+if(KEEL_PREBUILT_STAGE1_COMPILER)
+    add_custom_target(keel_stage1_backend DEPENDS "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs})
+    add_dependencies(keel_stage1_backend keel_rt keel_rt_compact keel_crypto_rt keel_rt_obs_stub keel_rt_wasm)
+    add_dependencies(kova keel_stage1_backend)
+endif()
+install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
+if(_keel_compiler_only_bridge_install)
+    install(FILES "${_keel_compiler_only_bridge_install}" DESTINATION bin)
+elseif(KEEL_SHARED_LLVM_BRIDGE AND TARGET keel_llvm_bridge)
+    install(FILES "$<TARGET_FILE:keel_llvm_bridge>" DESTINATION bin)
+elseif(KEEL_LAZY_LLVM_BRIDGE AND TARGET kova_llvm_bridge)
+    install(FILES "$<TARGET_FILE:kova_llvm_bridge>" DESTINATION bin)
+endif()
+
+# The public compiler reads this generated data at runtime. Keep the std
+# battery inputs on the packaging target, outside the Stage-1 compile edge.
+set(_kova_query_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_std_query_index.py")
+set(_kova_query_index "${CMAKE_CURRENT_BINARY_DIR}/index/std_query.index")
+set(_kova_query_recipes "${CMAKE_CURRENT_BINARY_DIR}/index/std_query_recipes.index")
+set(_kova_query_examples "${CMAKE_CURRENT_BINARY_DIR}/index/std_query_examples.kova")
+set(_kova_query_inputs ${_keel_std_sources} ${_keel_extension_sources})
+list(JOIN _kova_query_inputs "\n" _kova_query_sources)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
+    CONTENT "@_kova_query_sources@\n" @ONLY)
+add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}"
+    COMMAND "${Python3_EXECUTABLE}" -B "${_kova_query_script}"
+        --out "${_kova_query_index}" --doc-examples "${_kova_query_examples}"
+    DEPENDS "${_kova_query_script}" ${_kova_query_inputs}
+        scripts/std_visibility.py scripts/generate_std_capability_index.py scripts/audit_std_core_boundaries.py
+        contracts/std_core_manifest.json compiler/kova_s1.kova compiler/query_fingerprints.kova
+        "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
+    VERBATIM
+    COMMENT "Generating the offline std query index and doc-tests")
+add_custom_target(std-query-index DEPENDS "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}")
+add_dependencies(kova std-query-index)
+install(FILES "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}" DESTINATION index)
+
+# The prebuilt compiler and response file provide the inputs for the same
+# Stage-1 rules above without configuring the native toolchain.
+if(_keel_compiler_only)
+    return()
+endif()
+
+# Bootstrap DAG: native C archives + bridge -> seed helper / Stage-0 -> the
+# compiler for Kova runtime objects -> kova_rt_core -> public kova.
+# The native toolchain does a final Stage-1 link using the Kova archive. Stage-2/3 and user
+# programs find the same archive beside keel_rt.
+# A cached Stage-1/runtime supplies only the upstream inputs to the same DAG.
+# Native subsystem export roots compile their imported Kova implementation
+# into kova_rt_core. Observation has a separate native archive.
+set(_keel_obs_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/obs/c_abi_exports.kova")
+file(GLOB _kova_rt_subsystem_candidates CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*/c_abi_exports.kova")
+list(REMOVE_ITEM _kova_rt_subsystem_candidates "${_keel_obs_exports}")
+set(_kova_rt_subsystem_roots)
+foreach(piece IN LISTS _kova_rt_subsystem_candidates)
+    string(REGEX REPLACE "\\.(kova|keel)$" "" stem "${piece}")
+    keel_source_path(selected "${stem}")
+    list(APPEND _kova_rt_subsystem_roots "${selected}")
+endforeach()
+list(APPEND _kova_rt_subsystem_roots ${_kova_native_debug_os_roots}
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/cache_c_abi_exports.kova")
+list(REMOVE_DUPLICATES _kova_rt_subsystem_roots)
+list(APPEND _kova_rt_subsystem_roots ${_kova_native_core_roots})
+list(APPEND _kova_rt_subsystem_roots ${_kova_native_err_roots})
+list(APPEND _kova_rt_subsystem_roots "${CMAKE_CURRENT_SOURCE_DIR}/runtime/obs/log_exports.kova")
+# Keep the generated application entry reference in its own archive member.
+list(APPEND _kova_rt_subsystem_roots
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/tls/tls_sansio.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/stackless.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/wait_op.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/dispatch.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/deque.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/park.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/timer.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/manager.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/os_scheduler.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/select_abi.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/resource_abi.kova")
+if(KOVA_RT_PURE_TYPES)
+    list(APPEND _kova_rt_subsystem_roots
+        "${_kova_native_retry_counter}" "${_kova_pure_collections}" "${_kova_pure_bytes}" "${_kova_pure_json}")
+endif()
+keel_source_path(_kova_rt_wait_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sync/wait_core_exports")
+keel_source_path(_kova_rt_island_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/island")
+keel_source_path(_kova_rt_wasm_arena "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/arena_wasm")
+list(APPEND _kova_rt_subsystem_roots "${_kova_rt_island_exports}")
+keel_source_path(_kova_rt_arena_core "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/arena_core")
+keel_source_path(_kova_rt_arena_island "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/arena_island")
+list(APPEND _kova_rt_subsystem_roots "${_kova_rt_arena_core}" "${_kova_rt_arena_island}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/system_allocator.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/perf_counters.kova")
+# The intermediate compiler linked with the seed FS stubs can only read
+# files. Track all inputs for both observation and core objects in that case.
+set(_kova_rt_exact_depfile ${KOVA_USE_EXACT_DEPFILE})
+if(_keel_seed_fs_cache_inputs AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
+    set(_kova_rt_exact_depfile OFF)
+endif()
+# Exact depfiles name only the current import closure. Put a deterministic
+# source-membership hash in each edge's command line so additions and removals
+# invalidate it without relying on filesystem timestamp resolution.
+set(_kova_rt_source_membership_args)
+if(_kova_rt_exact_depfile)
+    keel_source_membership_hash(_kova_rt_source_membership_hash
+        ${_kova_rt_sources} ${_keel_shared_core_sources})
+    set(_kova_rt_source_membership_args
+        --membership-hash "${_kova_rt_source_membership_hash}")
+endif()
+set(_kova_rt_root "${CMAKE_CURRENT_SOURCE_DIR}/runtime")
+set(_kova_rt_sync_opt --release)
+if(NOT CMAKE_CONFIGURATION_TYPES AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(_kova_rt_sync_opt --opt=0)
+endif()
+set(_kova_rt_target_args)
+if(_keel_musl_triple)
+    list(APPEND _kova_rt_target_args "--target=${_keel_musl_triple}")
+elseif(APPLE)
+    set(_kova_rt_macos_min "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    if(NOT _kova_rt_macos_min)
+        set(_kova_rt_macos_min "14.0")
+    endif()
+    if(KOVA_RT_PURE_TYPES)
+        # Kova reads the second component for cfg unless it is a recognized
+        # vendor. LLVM reads the versioned macOS component for deployment.
+        list(APPEND _kova_rt_target_args "--target=${CMAKE_SYSTEM_PROCESSOR}-macos-macosx${_kova_rt_macos_min}")
+    else()
+        list(APPEND _kova_rt_target_args "--target=${CMAKE_SYSTEM_PROCESSOR}-apple-macosx${_kova_rt_macos_min}")
+    endif()
+endif()
+# The standalone observation archive needs its Kova objects even when the
+# native core archive comes from the cache.
+set(_keel_obs_roots "${_keel_obs_exports}")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    foreach(stem IN ITEMS flight_recorder flight_watchdog)
+        list(APPEND _keel_obs_roots "${CMAKE_CURRENT_SOURCE_DIR}/runtime/obs/${stem}.kova")
+        list(APPEND _keel_flight_objects "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/obs_${stem}${CMAKE_C_OUTPUT_EXTENSION}")
+    endforeach()
+endif()
+foreach(source IN LISTS _keel_obs_roots)
+    get_filename_component(stem "${source}" NAME_WE)
+    set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/obs_${stem}${CMAKE_C_OUTPUT_EXTENSION}")
+    set(source_deps ${_kova_rt_sources} ${_keel_shared_core_sources})
+    set(rewrite)
+    set(depfile_arg)
+    set(depfile_keyword)
+    if(_kova_rt_exact_depfile)
+        set(source_deps "${source}" "${_keel_rewrite_depfile}")
+        set(rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
+            ${_kova_rt_source_membership_args} "${object}.d" "${object}")
+        keel_depfile_args("${object}.d")
+    endif()
+    add_custom_command(OUTPUT "${object}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
+        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_runtime_compiler}" build "${source}"
+            --emit-obj --export-only --release ${_kova_rt_target_args} -o "${object}" ${depfile_arg}
+        ${rewrite}
+        DEPENDS "${_keel_runtime_compiler}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
+            ${_keel_stage1_dll} ${source_deps}
+        ${depfile_keyword}
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMENT "Compiling native Kova observation object ${stem}"
+        VERBATIM)
+    set_source_files_properties("${object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+    # Imported observation archives already contain these objects. Linux
+    # still needs the standalone flight objects for the core and its tests.
+    if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+        target_sources(keel_rt_obs_stub PRIVATE "${object}")
+    endif()
+endforeach()
+# Use relative paths and content digests so this stamp survives a checkout
+# move and detects file additions, edits, and removals before using an archive.
+set(_kova_rt_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/kova_rt_core.inputs")
+set(_kova_rt_inputs
+    "${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}/${CMAKE_BUILD_TYPE}/${_kova_rt_sync_opt}/${_kova_rt_target_args}\n${KEEL_RUNTIME_CORE_PRODUCER_KEY}\n")
+if(KOVA_RT_PURE_TYPES)
+    set(_kova_rt_types_cache_option "KOVA_RT_PURE_TYPES=ON")
+    string(APPEND _kova_rt_inputs "${_kova_rt_types_cache_option}\n")
+endif()
+string(APPEND _kova_rt_inputs "native-core=kova\n")
+string(APPEND _kova_rt_inputs "native-obs=separate-archive-with-crc\n")
+file(SHA256 "${CMAKE_CURRENT_LIST_FILE}" _kova_rt_recipe_digest)
+string(APPEND _kova_rt_inputs "runtime-core-recipe=${_kova_rt_recipe_digest}\n")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_kova_rt_sources})
+foreach(source IN LISTS _kova_rt_sources)
+    file(RELATIVE_PATH relative "${CMAKE_CURRENT_SOURCE_DIR}" "${source}")
+    file(SHA256 "${source}" digest)
+    string(APPEND _kova_rt_inputs "${digest} ${relative}\n")
+endforeach()
+file(CONFIGURE OUTPUT "${_kova_rt_source_manifest}" CONTENT "@_kova_rt_inputs@" @ONLY NEWLINE_STYLE UNIX)
+
+# The seed and Stage-1 link native archives. Compile the freestanding Wasm
+# packs after Stage-1 exists so the packs do not feed back into bootstrap.
+if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+    set(_kova_wasm_pieces "${_kova_rt_island_exports}"
+        "${_kova_rt_wasm_arena}" ${_kova_wasm_err_roots})
+    if(KOVA_RT_PURE_TYPES)
+        list(APPEND _kova_wasm_pieces "${_kova_pure_micro}" "${_kova_pure_collections}"
+             "${_kova_pure_bytes}" "${_kova_pure_json}")
+    endif()
+    foreach(arch IN ITEMS wasm32 wasm64)
+        if(NOT KEEL_HAS_RUNTIME_${arch})
+            continue()
+        endif()
+        foreach(variant IN ITEMS standalone pic)
+            set(directory "${CMAKE_CURRENT_BINARY_DIR}/${arch}/${variant}")
+            set(archive_mode standalone)
+            set(variant_pieces ${_kova_wasm_pieces})
+            if(variant STREQUAL "pic")
+                set(archive_mode layered)
+            else()
+                list(APPEND variant_pieces "${CMAKE_CURRENT_SOURCE_DIR}/runtime/debug/sim_wasm.kova")
+            endif()
+            foreach(piece IN LISTS variant_pieces)
+                get_filename_component(stem "${piece}" NAME_WE)
+                add_custom_command(OUTPUT "${directory}/${stem}.o"
+                    COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
+                    COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build "${piece}"
+                        "--target=${arch}-unknown-unknown" --opt=z "--freestanding-archive=${archive_mode}"
+                        --emit-obj -o "${directory}/${stem}.o"
+                    DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_stage1_dll}
+                        "${piece}" ${_kova_rt_sources} "${_kova_rt_source_manifest}"
+                    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                    VERBATIM)
+            endforeach()
+        endforeach()
+    endforeach()
+endif()
+add_dependencies(kova keel_rt_wasm)
+
+set(_kova_rt_cached FALSE)
+if(KEEL_PREBUILT_RUNTIME_CORE_DIR AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(_kova_rt_cached_archive "${KEEL_PREBUILT_RUNTIME_CORE_DIR}/libkova_rt_core.a")
+    set(_kova_rt_cached_inputs "${KEEL_PREBUILT_RUNTIME_CORE_DIR}/kova_rt_core.inputs")
+    if(EXISTS "${_kova_rt_cached_archive}" AND EXISTS "${_kova_rt_cached_inputs}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_kova_rt_cached_inputs}")
+        file(SHA256 "${_kova_rt_cached_inputs}" _kova_rt_expected_inputs)
+        file(SHA256 "${_kova_rt_source_manifest}" _kova_rt_current_inputs)
+        if(_kova_rt_current_inputs STREQUAL _kova_rt_expected_inputs)
+            set(_kova_rt_cached TRUE)
+        endif()
+    endif()
+elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm-bridge_cache_key)
+    # The C PAL and its ABI headers are inputs to the Kova objects even
+    # though the native archive keeps their object files separately.
+    file(GLOB_RECURSE _kova_rt_cache_sources CONFIGURE_DEPENDS
+        "${_kova_rt_root}/*.c" "${_kova_rt_root}/*.h" "${_kova_rt_root}/*.inc"
+        "${_kova_rt_root}/*.def" "${_kova_rt_root}/*.S" "${_kova_rt_root}/*.ll")
+    if(KEEL_PREBUILT_STAGE1_COMPILER)
+        set(_kova_rt_producer_kind prebuilt-binary)
+        set(_kova_rt_producer "${KEEL_PREBUILT_STAGE1_COMPILER}")
+    elseif(_keel_restored_stage1_object)
+        set(_kova_rt_producer_kind restored-object)
+        set(_kova_rt_producer "${_keel_restored_stage1_object}")
+    elseif(KEEL_BOOTSTRAP_FROM_SEED AND NOT KOVA_BOOTSTRAP)
+        # The local producer is content-addressed by its portable seed,
+        # compiler inputs and native link recipe. A user-supplied Stage-0
+        # may load additional inputs that this build cannot fingerprint.
+        set(_kova_rt_producer_kind portable-seed)
+        set(_kova_rt_producer "${KEEL_BOOTSTRAP_SEED}" ${_keel_stage1_sources}
+            ${_keel_tier0_sources} "${_keel_tier0_manifest}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/seed_fetch.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage0_std.zip"
+            "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage0_atomic.kova")
+    endif()
+    if(_kova_rt_producer AND "$ENV{KOVA_LLVM_BRIDGE_WORKER_EXE}" STREQUAL "")
+        # Verify local static SDK inputs again on publication. The shared
+        # bridge verifies its own inputs when published.
+        if(NOT KEEL_SHARED_LLVM_BRIDGE)
+            list(APPEND _kova_rt_producer ${_keel_bridge_sdk_inputs})
+        endif()
+        keel_toolchain_cache(runtime-core libkova_rt_core.a C
+            INPUTS ${_kova_rt_cache_sources} ${_kova_rt_sources}
+                ${_kova_rt_producer} ${KEEL_PREBUILT_LLVM_BRIDGE} "${CMAKE_CURRENT_LIST_FILE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/boot_from_bc.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_wait_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_udp_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_carrier_wait_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_causal_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_cold_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_mem_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_cancel_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_sched_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_io_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_fs_cache_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_debug_os_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_core_compat.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_sim_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_flight_compat.c"
+                ${_keel_seed_context_source}
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py"
+            OPTIONS "${PROJECT_VERSION}" "${_kova_rt_producer_kind}" "${_keel_llvm-bridge_cache_key}"
+                "${KEEL_CACHE_STAGE1_OBJECTS}" "${KOVA_BOOTSTRAP_CGU_COUNT}"
+                ${_kova_rt_types_cache_option}
+                ${_kova_rt_sync_opt} ${_kova_rt_target_args})
+        if(_keel_runtime-core_cache_hit)
+            set(_kova_rt_cached TRUE)
+            set(_kova_rt_cached_archive "${_keel_runtime-core_cache_artifact}")
+        endif()
+    endif()
+endif()
+if(_kova_rt_cached)
+    message(STATUS "Using cached Kova runtime archive")
+    set(_kova_rt_archive "${CMAKE_CURRENT_BINARY_DIR}/libkova_rt_core.a")
+    keel_stage_cached_file("${_kova_rt_cached_archive}" "${_kova_rt_archive}" ${_keel_runtime-core_cache_manifest})
+    add_custom_target(keel_restore_kova_rt_core DEPENDS "${_kova_rt_archive}")
+    add_library(kova_rt_core STATIC IMPORTED GLOBAL)
+    set_target_properties(kova_rt_core PROPERTIES IMPORTED_LOCATION "${_kova_rt_archive}")
+    add_dependencies(kova_rt_core keel_restore_kova_rt_core)
+    install(FILES "${_kova_rt_archive}" DESTINATION lib)
+else()
+    set(_kova_rt_objects)
+    foreach(piece IN ITEMS "${_kova_rt_wait_exports}" ${_kova_rt_subsystem_roots})
+        file(RELATIVE_PATH piece_name "${_kova_rt_root}" "${piece}")
+        string(REPLACE "/" "_" piece_name "${piece_name}")
+        string(REGEX REPLACE "\\.(kova|keel)$" "" piece_name "${piece_name}")
+        # Test the native wait hinge at -O0 in single-config Debug builds.
+        # Keep runtime archive members position independent because the public
+        # compiler can link them into --shared outputs on ELF and Mach-O.
+        set(runtime_opt --shared --release)
+        if(piece_name STREQUAL "sync_wait_core_exports" OR piece_name STREQUAL "sync_c_abi_exports")
+            set(runtime_opt --shared ${_kova_rt_sync_opt})
+        endif()
+        set(runtime_target_args ${_kova_rt_target_args})
+        set(runtime_launch)
+        if(piece IN_LIST _kova_native_debug_os_roots)
+            set(runtime_launch ${_kova_native_debug_os_launch})
+        endif()
+        # These roots use Kova's target_os predicates. Keep the OS component
+        # visible to Kova and the versioned deployment component visible to LLVM.
+        if(APPLE AND NOT KOVA_RT_PURE_TYPES AND
+           (piece_name STREQUAL "err_task_causal" OR piece_name STREQUAL "sync_c_abi_exports" OR
+            piece_name STREQUAL "coro_c_abi_exports" OR piece_name STREQUAL "coro_stackless" OR
+            piece_name STREQUAL "sched_select_abi" OR piece_name STREQUAL "sched_resource_abi" OR
+            piece_name STREQUAL "fs_c_abi_exports" OR piece_name STREQUAL "host_cache_c_abi_exports" OR
+            piece_name STREQUAL "net_c_abi_exports" OR piece_name STREQUAL "http_c_abi_exports"))
+            list(TRANSFORM runtime_target_args REPLACE "-apple-macosx" "-macos-macosx")
+        endif()
+        set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")
+        set(source_deps ${_kova_rt_sources} "${_kova_rt_source_manifest}" "${_keel_runtime-core_cache_manifest}")
+        set(rewrite)
+        set(depfile_arg)
+        set(depfile_keyword)
+        if(_kova_rt_exact_depfile)
+            set(source_deps "${piece}" "${_keel_rewrite_depfile}" "${_keel_runtime-core_cache_manifest}")
+            set(rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
+                ${_kova_rt_source_membership_args} "${object}.d" "${object}")
+            keel_depfile_args("${object}.d")
+        endif()
+        add_custom_command(OUTPUT "${object}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
+            COMMAND ${_keel_stage1_bootstrap_env} ${runtime_launch} "${_keel_runtime_compiler}" build "${piece}"
+                    --emit-obj --export-only ${runtime_opt} ${runtime_target_args} -o "${object}" ${depfile_arg}
+            ${rewrite}
+            DEPENDS "${_keel_runtime_compiler}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
+                ${_keel_stage1_dll} ${source_deps}
+            ${depfile_keyword}
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            COMMENT "Compiling Kova runtime object ${piece_name}"
+            VERBATIM)
+        list(APPEND _kova_rt_objects "${object}")
+    endforeach()
+    set_source_files_properties(${_kova_rt_objects} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+    add_library(kova_rt_core STATIC ${_kova_rt_objects} ${_keel_flight_objects})
+    set_target_properties(kova_rt_core PROPERTIES LINKER_LANGUAGE C PREFIX "lib" SUFFIX ".a")
+    if(_keel_runtime-core_cache_artifact)
+        keel_publish_toolchain_cache(kova_rt_core runtime-core)
+    endif()
+    install(TARGETS kova_rt_core ARCHIVE DESTINATION lib)
+endif()
+if(TARGET keel_bootstrap_wait_core)
+    # The relink reuses the object produced by the legacy bootstrap compiler.
+    keel_link_stage1("${_keel_stage1_exe}" kova OPTIMIZED BOOTSTRAP_OBJECT LINK_RUNTIME_CORE
+        RELINK_OBJECT "${_keel_stage1_dir}/kova.o"
+        LINK_INPUTS ${_keel_seed_context_lib})
+endif()
+add_dependencies(kova kova_rt_core)
+
+if(APPLE AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KEEL_PREBUILT_RUNTIME_DIR
+   AND TARGET keel_rt_core_objects AND TARGET keel_rt_sys_objects)
+    # Build a shared runtime library alongside libkeel_rt.a so Debug builds
+    # can link dynamically without scanning static runtime archives.
+    # Recompile the C runtime objects without -fvisibility=hidden so the dylib
+    # exports the runtime ABI, while static archives stay hidden for user dylibs.
+    add_library(keel_rt_shared SHARED)
+    foreach(objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects)
+        get_target_property(sources ${objects} SOURCES)
+        target_sources(keel_rt_shared PRIVATE ${sources})
+    endforeach()
+    if(_keel_rt_arch_object)
+        target_sources(keel_rt_shared PRIVATE "${_keel_rt_arch_object}")
+    endif()
+    target_include_directories(keel_rt_shared PRIVATE runtime/abi/include)
+    target_compile_options(keel_rt_shared PRIVATE
+        -ffunction-sections -fdata-sections -fexceptions ${_keel_rt_atomic_flags})
+    if(NOT CMAKE_OSX_DEPLOYMENT_TARGET AND _keel_macos_program_min_version)
+        target_compile_options(keel_rt_shared PRIVATE
+            "-mmacosx-version-min=${_keel_macos_program_min_version}")
+        target_link_options(keel_rt_shared PRIVATE
+            "-mmacosx-version-min=${_keel_macos_program_min_version}")
+    endif()
+    set_target_properties(keel_rt_shared PROPERTIES
+        OUTPUT_NAME keel_rt
+        LINKER_LANGUAGE C
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+        INSTALL_NAME_DIR "@rpath"
+        BUILD_WITH_INSTALL_RPATH ON
+        POSITION_INDEPENDENT_CODE ON
+    )
+    target_link_options(keel_rt_shared PRIVATE
+        "-Wl,-exported_symbol,_keel_*"
+        "-Wl,-exported_symbol,_kova_*"
+        "-Wl,-exported_symbol,_kovar_*"
+        "-Wl,-dead_strip"
+    )
+    target_link_libraries(keel_rt_shared PRIVATE
+        "-Wl,-force_load,$<TARGET_FILE:kova_rt_core>"
+        ${_keel_rt_system_libraries}
+        keel_crypto_rt
+    )
+    add_dependencies(keel_rt_shared kova_rt_core)
+    # The force_load linker flag orders the build but does not track archive changes.
+    set_property(TARGET keel_rt_shared APPEND PROPERTY LINK_DEPENDS "$<TARGET_FILE:kova_rt_core>")
+    add_dependencies(kova keel_rt_shared)
+    install(FILES "$<TARGET_FILE:keel_rt_shared>" DESTINATION lib)
+endif()
+
