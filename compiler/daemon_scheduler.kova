@@ -13,7 +13,7 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.json.{JsonBuilder}
 import std.mem.{ArenaMgr}
-import std.text.{contains, copy_string, ends_with, starts_with}
+import std.text.{copy_string, ends_with, replace_all, starts_with}
 
 extern "C" fn keel_rt_host_rss_bytes() -> u64
 
@@ -74,28 +74,26 @@ fn scheduler_release(pool: Scheduler, i: i64, response: String) {
     let _ = pool.jobs.pop()
 }
 
+fn scheduler_rewrite_response(response: String, from_root: String, to_root: String) -> String {
+    let decoded = daemon_decode_exec_response(response) catch { return response }
+    let stdout = replace_all(decoded.stdout, from_root, to_root)
+    let stderr = replace_all(decoded.stderr, from_root, to_root)
+    let error = replace_all(decoded.error, from_root, to_root)
+    return daemon_encode_exec_response(decoded.exit_code, stdout, stderr, decoded.elapsed_us)
+}
+
 // Followers keep their own request so path-sensitive output or an error
 // can be produced in their own workspace. A negative pid marks a follower.
 fn scheduler_finish(pool: Scheduler, i: i64, response: String) {
     let job = pool.jobs.index_get(i)
     if job.key != "" {
-        let result = daemon_decode_exec_response(response)
-        let share = if let Ok(resp) = result {
-            resp.ok && resp.exit_code == 0 && !contains(resp.stdout, job.workspace) &&
-            !contains(resp.stderr, job.workspace)
-        } else { false }
         let mut j = pool.jobs.len()
         while j > i + 1 {
             j -= 1
             let mut other = pool.jobs.index_get(j)
             if other.pid != -1 || other.key != job.key { continue }
-            if share {
-                scheduler_release(pool, j, response)
-            } else {
-                other.pid = 0
-                other.key = ""
-                pool.jobs.set(j, other)
-            }
+            let forwarded = scheduler_rewrite_response(response, job.workspace, other.workspace)
+            scheduler_release(pool, j, forwarded)
         }
     }
     scheduler_release(pool, i, response)
@@ -274,6 +272,21 @@ fn scheduler_stream(pool: Scheduler, j: i64, fd: i32, kind: u8, drain: bool) -> 
         let deadline = daemon_deadline_ms(500)
         if !daemon_send_header(job.client, kind, n, deadline) ||
            !host_uds_transfer(job.client, buf, 0, n, true, deadline) { return false }
+        let chunk = buf.to_str_raw() catch { "" }
+        if chunk != "" && job.key != "" {
+            for other in pool.jobs {
+                if other.key != job.key || other.pid != -1 || other.client < 0 { continue }
+                let forwarded = replace_all(chunk, job.workspace, other.workspace)
+                let forwarded_bytes = DomainBytes.owned_from_str(forwarded) catch { continue }
+                let forwarded_len = forwarded_bytes.len()
+                let sent = daemon_send_header(other.client, kind, forwarded_len, deadline) &&
+                    host_uds_transfer(other.client, forwarded_bytes, 0, forwarded_len, true, deadline)
+                forwarded_bytes.drop()
+                if !sent {
+                    host_uds_close(other.client)
+                }
+            }
+        }
         if !drain { break }
     }
     return true
@@ -285,18 +298,18 @@ pub fn scheduler_service(pool: Scheduler) {
         i -= 1
         let mut job = pool.jobs.index_get(i)
         // A client can only CANCEL or disconnect after submitting its request.
-        if job.client >= 0 && unsafe { kd_ready(job.slot) } == 0 { continue }
+        if job.client < 0 || unsafe { kd_ready(job.slot) } == 0 { continue }
         if job.pid == -1 {
             scheduler_release(pool, i, "")
             continue
         }
-        let mut refs: i64 = 0
-        if job.key != "" {
+        let mut followers: i64 = 0
+        if job.pid != -1 && job.key != "" {
             for other in pool.jobs {
-                if other.key == job.key && other.pid == -1 { refs += 1 }
+                if other.key == job.key && other.pid == -1 && other.client >= 0 { followers += 1 }
             }
         }
-        if refs > 0 {
+        if job.pid >= 0 && followers > 0 {
             host_uds_close(job.client)
             job.client = -1
             pool.jobs.set(i, job)
