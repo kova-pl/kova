@@ -69,7 +69,7 @@ fn transfer(mut from: H2Session, mut to: H2Session) -> Result[void, H2Err] {
         assert(consumed == wire.len())
         i = i + 1
     }
-    return Err(H2Err.Limit)
+    return Err(H2Err.Limit(0))
 }
 
 fn exchange() -> Result[void, H2Err] {
@@ -124,7 +124,7 @@ fn exchange() -> Result[void, H2Err] {
     client.submit_data(id, empty.as_bytes(), true)?
     transfer(mut client, mut server)?
     match server.poll_event(1) {
-        Err(H2Err.Limit) => {},
+        Err(H2Err.Limit(needed)) => { assert(needed > 1) },
         _ => assert(false),
     }
     let mut fields = 0
@@ -172,6 +172,154 @@ fn http2_sansio() -> void {
         _ => assert(false),
     }
     exchange() catch { assert(false) }
+}
+
+fn transfer_chunked(mut from: H2Session, mut to: H2Session, cap: i64) -> Result[void, H2Err] {
+    let mut i = 0
+    while i < 4096 {
+        let wire = from.drain_bytes(cap)?
+        if wire.is_empty() { return Ok(void) }
+        let consumed = to.feed_bytes(wire.as_slice())?
+        assert(consumed == wire.len())
+        i = i + 1
+    }
+    return Err(H2Err.Limit(0))
+}
+
+fn h2_large_event_limit_exchange() -> Result[void, H2Err] {
+    let config = H2Config.new(32, 65535, 16384)?
+    if h2_backend_name() == "none" { return Ok(void) }
+    assert(h2_backend_name() == "nghttp2")
+    let mut client = config.client()?
+    let mut server = config.server()?
+    transfer_chunked(mut client, mut server, 64)?
+    transfer_chunked(mut server, mut client, 64)?
+    transfer_chunked(mut client, mut server, 64)?
+
+    let mut req = request_headers()
+    repeated_pair(mut req, "x-large-h2", 97, 20000)
+    pair(mut req, "x-after-h2", "tail-ok")
+    let mut expected_large = Bytes.new()
+    repeated_pair(mut expected_large, "x-large-h2", 97, 20000)
+    let mut expected_after = Bytes.new()
+    pair(mut expected_after, "x-after-h2", "tail-ok")
+
+    let id = client.submit_request(req.as_slice(), false)?
+    assert(id == 1)
+    let body = "after-large-h2"
+    client.submit_data(id, body.as_bytes(), true)?
+    transfer_chunked(mut client, mut server, 1024)?
+
+    // Drain the 4 standard pseudo-headers first.
+    let mut pseudo = 0
+    while pseudo < 4 {
+        let ev = server.poll_event(256)?
+        assert(ev.kind == H2EventKind.Headers && ev.stream_id == id && !ev.payload.is_empty())
+        pseudo = pseudo + 1
+    }
+
+    // Next head event is the >16 KiB header (20012 bytes).
+    // Undersized polls must preserve the head event and report exact required length.
+    let mut needed: i64 = 0
+    match server.poll_event(64) {
+        Err(H2Err.Limit(n)) => { needed = n },
+        _ => assert(false),
+    }
+    assert(needed == expected_large.len() && needed > 16384)
+    match server.poll_event(16384) {
+        Err(H2Err.Limit(n)) => { assert(n == needed) },
+        _ => assert(false),
+    }
+
+    // Single exact resize must succeed and return the intact head event.
+    let large_ev = server.poll_event(needed)?
+    assert(large_ev.kind == H2EventKind.Headers && large_ev.stream_id == id)
+    assert(large_ev.payload.len() == expected_large.len() && large_ev.payload.eq(expected_large.as_slice()))
+
+    // Subsequent queued events must continue draining in order.
+    let after_ev = server.poll_event(256)?
+    assert(after_ev.kind == H2EventKind.Headers && after_ev.stream_id == id)
+    assert(after_ev.payload.eq(expected_after.as_slice()))
+
+    let hdr_end = server.poll_event(64)?
+    assert(hdr_end.kind == H2EventKind.Headers && hdr_end.stream_id == id && hdr_end.payload.is_empty())
+
+    let mut received = Bytes.new()
+    let mut ended = false
+    while !ended {
+        let ev = server.poll_event(256)?
+        assert(ev.kind == H2EventKind.Data && ev.stream_id == id)
+        received.append(ev.payload.as_slice()) catch { return Err(H2Err.System) }
+        ended = ev.detail == 1
+    }
+    let text = received.to_str() catch { return Err(H2Err.Invalid) }
+    assert(text == body)
+    return Ok(void)
+}
+
+fn h2_tx_buf_reclaim_exchange() -> Result[void, H2Err] {
+    let config = H2Config.new(32, 65535, 16384)?
+    if h2_backend_name() == "none" { return Ok(void) }
+    assert(h2_backend_name() == "nghttp2")
+    let mut client = config.client()?
+    let mut server = config.server()?
+    transfer_chunked(mut client, mut server, 64)?
+    transfer_chunked(mut server, mut client, 64)?
+    transfer_chunked(mut client, mut server, 64)?
+
+    // Build ~48 KiB of headers so the single HPACK-encoded send buffer exceeds 16 KiB.
+    let mut req = request_headers()
+    repeated_pair(mut req, "x-big-a", 97, 24000)
+    repeated_pair(mut req, "x-big-b", 98, 24000)
+    let id = client.submit_request(req.as_slice(), false)?
+    assert(id == 1)
+
+    // Drain 1 byte so the remaining >16 KiB wire block spills into tx_buf.
+    let first_byte = client.drain_bytes(1)?
+    assert(first_byte.len() == 1)
+    assert(server.feed_bytes(first_byte.as_slice())? == 1)
+
+    // Construct a payload of 16 MiB - 16 KiB (16760832 bytes).
+    let mut chunk = Bytes.try_with_capacity(4096) catch { return Err(H2Err.System) }
+    let mut ci = 0
+    while ci < 4096 {
+        chunk.push_byte(120) catch { return Err(H2Err.System) }
+        ci = ci + 1
+    }
+    let mut near_budget = Bytes.try_with_capacity(16760832) catch { return Err(H2Err.System) }
+    let mut bi = 0
+    while bi < 4092 {
+        near_budget.append(chunk.as_slice()) catch { return Err(H2Err.System) }
+        bi = bi + 1
+    }
+    assert(near_budget.len() == 16760832)
+
+    // While the >16 KiB tx_buf is occupied, used + near_budget exceeds the 16 MiB budget.
+    match client.submit_data(id, near_budget.as_slice(), false) {
+        Err(H2Err.Limit(_)) => {},
+        _ => assert(false),
+    }
+
+    // Draining tx_buf to completion must free tx_buf and deduct its capacity from used.
+    transfer_chunked(mut client, mut server, 4096)?
+
+    // After reclamation, the same near-budget submission must fit within the 16 MiB budget.
+    client.submit_data(id, near_budget.as_slice(), true)?
+
+    // Verify subsequent draining still works cleanly after tx_buf reclamation.
+    let next_wire = client.drain_bytes(64)?
+    assert(!next_wire.is_empty())
+    return Ok(void)
+}
+
+@test
+fn http2_sansio_large_event_limit() -> void {
+    h2_large_event_limit_exchange() catch { assert(false) }
+}
+
+@test
+fn http2_sansio_tx_buf_reclaim() -> void {
+    h2_tx_buf_reclaim_exchange() catch { assert(false) }
 }
 
 // Same test-only trust chain as tests/tls/m27_tls_sansio_test.kova.
