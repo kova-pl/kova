@@ -125,6 +125,14 @@ int32_t kova_select_finish_stackless(void* state, void* op, size_t* winner_out,
     abort();
 }
 
+int32_t keel_once_begin_stackless(void* once, void* cancel, int64_t deadline,
+                                  void* op, void* ctx, void* state,
+                                  uint64_t* out_deadline) {
+    (void)once; (void)cancel; (void)deadline; (void)op; (void)ctx;
+    (void)state; (void)out_deadline;
+    abort();
+}
+
 keel_sl_sched_t* keel_sl_sched_create(size_t workers, size_t limit) {
     (void)workers; (void)limit;
     abort();
