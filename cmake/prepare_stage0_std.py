@@ -38,6 +38,19 @@ def strip_visibility_annotations(text):
     return strip_stage0_policy_annotations(re.sub(r'(?m)^[ \t]*@(?:doc\(hidden\)|internal|experimental\(reason: "[^"\n]*"\))[ \t]*\n', "", text))
 
 
+def rewrite_stage0_cfg_predicates(text):
+    # The published Stage-0 seed recognizes target_os and target_arch. Keep
+    # current source semantics while lowering the target_family spelling.
+    for old, new in (
+        ('target_family: "wasm"', 'target_arch: "wasm32"'),
+        ('target_family: "native"', 'not(target_arch: "wasm32")'),
+        ('target_family: "unix"', 'not(target_os: "windows")'),
+        ('"target_family"', '"target_" + "family"'),
+    ):
+        text = text.replace(old, new)
+    return text
+
+
 def lower_drop_calls(text):
     # Preserve source fragments the compiler emits for the next stage.
     return re.sub(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|\.drop\(\)',
@@ -48,7 +61,7 @@ def seed_std_source(text):
     # Keep generic parameters and bounds on the seed's inherent impl.
     text = re.sub(r"(?m)^(impl(?:\[[^\n]*?\])?) Drop for ", r"\1 ", text)
     text = re.sub(r"(?m)^([ \t]*)(?:pub )?fn drop\(move self\)", r"\1pub fn destroy(move self)", text)
-    return lower_drop_calls(strip_visibility_annotations(text))
+    return lower_drop_calls(strip_visibility_annotations(rewrite_stage0_cfg_predicates(text)))
 
 
 # Only the portable compiler lacks the NoDrop bound. Match the declaration
@@ -329,7 +342,9 @@ def main():
                 stage_std_source(path, destination)
             elif path.suffix == ".kova":
                 destination.write_text(
-                    strip_stage0_policy_annotations(strip_stage0_lang_annotations(path.read_text(encoding="utf-8"))),
+                    rewrite_stage0_cfg_predicates(
+                        strip_stage0_policy_annotations(strip_stage0_lang_annotations(path.read_text(encoding="utf-8")))
+                    ),
                     encoding="utf-8",
                 )
             else:
@@ -375,12 +390,18 @@ def main():
         source = path.read_text(encoding="utf-8")
         if "import core.atomic." in source:
             path.write_text(source.replace("import core.atomic.", "import rt.atomic."), encoding="utf-8")
+    for path in (args.destination / "std").rglob("*.kova"):
+        source = path.read_text(encoding="utf-8")
+        path.write_text(rewrite_stage0_cfg_predicates(source), encoding="utf-8")
 
     # The compiler canonicalizes source paths to verify that bundled modules
     # belong to the selected distribution. Keep their sources inside it.
     shutil.copytree(args.source / "core", args.destination / "core")
     staged_rt = args.destination / "runtime"
     shutil.copytree(args.source / "runtime", staged_rt)
+    for path in staged_rt.rglob("*.kova"):
+        source = path.read_text(encoding="utf-8")
+        path.write_text(rewrite_stage0_cfg_predicates(source), encoding="utf-8")
     atomic_source = (args.source / "bootstrap" / "stage0_atomic.kova" if args.portable_seed
                      else args.source / "runtime" / "atomic.kova")
     atomic = atomic_source.read_text(encoding="utf-8")
@@ -443,6 +464,9 @@ def main():
                 original,
                 "    let checked = hir_contract_parse(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, hir_contract_capture(), first, end, name)",
             ), encoding="utf-8")
+    for path in compiler.rglob("*.kova"):
+        source = path.read_text(encoding="utf-8")
+        path.write_text(rewrite_stage0_cfg_predicates(source), encoding="utf-8")
     link_source(compiler, args.destination / "stage1")
 
 
