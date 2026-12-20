@@ -30,6 +30,7 @@ pub struct QueryDb {
     pub files: DomainVec[FileTextEntry],
     pub file_by_path: DomainMap[String, u32],
     pub asts: DomainVec[FileAstEntry],
+    ast_pin_counts: DomainVec[i64],
     pub pkgs: DomainVec[PkgRecord],
     pub pkg_by_name: DomainMap[String, u32],
     pub pkg_exports: DomainVec[PkgExportsEntry],
@@ -55,6 +56,7 @@ impl QueryDb {
             files: DomainVec[FileTextEntry].with_capacity(32),
             file_by_path: DomainMap[String, u32].with_capacity(32),
             asts: DomainVec[FileAstEntry].with_capacity(32),
+            ast_pin_counts: DomainVec[i64].with_capacity(32),
             pkgs: DomainVec[PkgRecord].with_capacity(16),
             pkg_by_name: DomainMap[String, u32].with_capacity(16),
             pkg_exports: DomainVec[PkgExportsEntry].with_capacity(16),
@@ -104,6 +106,7 @@ impl QueryDb {
         self.files.destroy()
         self.file_by_path.destroy()
         self.asts.destroy()
+        self.ast_pin_counts.destroy()
         self.pkgs.destroy()
         self.pkg_by_name.destroy()
         self.pkg_exports.destroy()
@@ -203,6 +206,7 @@ impl QueryDb {
             arena: AstArena.new(builtin.truncate[u16](qdb_i64(fid))),
             meta: QueryMeta.empty(),
         })
+        self.ast_pin_counts.push(0)
         // Destroy placeholder arena immediately so empty slot holds zero allocations
         let mut ast_slot = self.asts.index_get(qdb_i64(fid))
         ast_slot.arena.destroy()
@@ -663,7 +667,22 @@ impl QueryDb {
         defer ast_digests.destroy()
         let deps = DomainVec[QueryDep].with_capacity(rec.file_ids.len() + rec.dep_pkg_ids.len())
 
+        // Pin all ASTs for this package across collection and HIR lowering so
+        // LRU eviction during `query_file_ast` cannot free an `AstArena` still
+        // borrowed by `asts`.
+        let pinned_fids = DomainVec[u32].with_capacity(rec.file_ids.len())
+        defer pinned_fids.destroy()
+        defer self.release_pinned_file_asts(pinned_fids)
+
         let mut fi: i64 = 0
+        while fi < rec.file_ids.len() {
+            let fid = rec.file_ids.index_get(fi)
+            self.pin_file_ast(fid)
+            pinned_fids.push(fid)
+            fi += 1
+        }
+
+        fi = 0
         while fi < rec.file_ids.len() {
             let fid = rec.file_ids.index_get(fi)
             let ad = self.query_file_ast(fid)
@@ -693,6 +712,7 @@ impl QueryDb {
         }
 
         let hir = lower_ast_to_hir(asts, merged_deps, self.config().target)
+        self.release_pinned_file_asts(pinned_fids)
         let hir_digest = query_compute_hir_digest(hir, ast_digests)
         let exp_clone = query_clone_pkg_exports(hir.exports)
         let new_exp_digest = exp_clone.exports_digest
@@ -1068,15 +1088,49 @@ impl QueryDb {
         return n
     }
 
+    fn is_ast_pinned(self, idx: i64) -> bool {
+        if idx < 0 || idx >= self.ast_pin_counts.len() { return false }
+        return self.ast_pin_counts.index_get(idx) > 0
+    }
+
+    fn pin_file_ast(self, file_id: u32) -> void {
+        let idx = qdb_i64(file_id)
+        if idx < 0 || idx >= self.ast_pin_counts.len() { return }
+        let cur = self.ast_pin_counts.index_get(idx)
+        let mut pm = self.ast_pin_counts
+        pm.index_set(idx, cur + 1)
+    }
+
+    fn unpin_file_ast(self, file_id: u32) -> void {
+        let idx = qdb_i64(file_id)
+        if idx < 0 || idx >= self.ast_pin_counts.len() { return }
+        let cur = self.ast_pin_counts.index_get(idx)
+        if cur > 0 {
+            let mut pm = self.ast_pin_counts
+            pm.index_set(idx, cur - 1)
+        }
+    }
+
+    fn release_pinned_file_asts(self, pinned_fids: DomainVec[u32]) -> void {
+        let mut i: i64 = 0
+        while i < pinned_fids.len() {
+            self.unpin_file_ast(pinned_fids.index_get(i))
+            i += 1
+        }
+        pinned_fids.clear()
+    }
+
     fn evict_oldest_ast(self) -> bool {
         let mut best: i64 = -1
         let mut best_tick: u64 = 18446744073709551615
         let mut i: i64 = 0
         while i < self.asts.len() {
-            let e = self.asts.index_get(i)
-            if e.has_arena && e.meta.last_access < best_tick {
-                best_tick = e.meta.last_access
-                best = i
+            if !self.is_ast_pinned(i) {
+                let e = self.asts.index_get(i)
+                if e.has_arena && e.meta.last_access < best_tick {
+                    best_tick = e.meta.last_access
+                    best = i
+                }
             }
             i += 1
         }
