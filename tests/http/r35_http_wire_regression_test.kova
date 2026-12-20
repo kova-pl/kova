@@ -202,6 +202,7 @@ fn check_leading_empty_line_returns_malformed() -> Result[void, HttpErr] {
     let mut listener1 = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
     defer listener1.close()
     let mut client1 = tcp_connect_loopback(listener1.port) catch error { return Err(HttpErr.Network(error)) }
+    defer client1.close()
     let peer1 = listener1.accept() catch error { return Err(HttpErr.Network(error)) }
 
     let conn1 = HttpKeepAliveConn.from_stream(peer1)
@@ -239,6 +240,7 @@ fn check_leading_empty_line_returns_malformed() -> Result[void, HttpErr] {
     defer client3.close()
     client3.set_timeouts(test_timeouts())
     let mut peer3 = listener3.accept() catch error { return Err(HttpErr.Network(error)) }
+    defer peer3.close()
     send_raw_text(mut peer3, "\r\n")?
     peer3.close()
 
@@ -267,6 +269,96 @@ fn check_leading_empty_line_returns_malformed() -> Result[void, HttpErr] {
     return Ok(void)
 }
 
+
+fn check_interim_100_continue_handling() -> Result[void, HttpErr] {
+    // 1. 100 Continue -> drain body to EOF -> 200 OK keeps connection alive for next request.
+    let mut listener1 = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener1.close()
+    let mut client1 = tcp_connect_loopback(listener1.port) catch error { return Err(HttpErr.Network(error)) }
+    defer client1.close()
+    let peer1 = listener1.accept() catch error { return Err(HttpErr.Network(error)) }
+
+    let conn1 = HttpKeepAliveConn.from_stream(peer1)
+    conn1.set_timeouts(test_timeouts())
+    send_raw_text(mut client1,
+        "POST /continue-ok HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n")?
+
+    let Some(mut req1) = conn1.next_request_stream()? else { return Err(HttpErr.Incomplete) }
+    assert_eq(req1.method, "POST")
+    assert_eq(req1.path, "/continue-ok")
+
+    let mut cont1 = HttpResponse.binary(HttpStatus.custom(100), "", Bytes.new())
+    conn1.respond(mut cont1, true)?
+
+    // Client receives 100 Continue (without Connection: close) and then sends the body + next request.
+    let raw_cont1 = client1.recv_bounded(ByteSize.b(4096)) catch { return Err(HttpErr.Incomplete) }
+    let parsed_cont1 = parse_http_response(raw_cont1)?
+    assert_eq(parsed_cont1.status, 100)
+    assert_msg(header_value(parsed_cont1.headers, "connection") != Some("close"),
+        "100 Continue must not send Connection: close")
+
+    send_raw_text(mut client1,
+        "hello" +
+        "GET /after-continue HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?
+
+    let mut body1 = Bytes.new()
+    defer body1.drop()
+    while true {
+        let n = req1.body.read_block(mut body1, ByteSize.b(16))?
+        if n == 0 { break }
+    }
+    assert_eq(body1.to_str() catch { return Err(HttpErr.Malformed) }, "hello")
+
+    let mut ok1 = HttpResponse.ok("uploaded")
+    conn1.respond(mut ok1, true)?
+
+    let Some(req2) = conn1.next_request_stream()? else { return Err(HttpErr.Incomplete) }
+    assert_eq(req2.method, "GET")
+    assert_eq(req2.path, "/after-continue")
+    let mut ok2 = HttpResponse.ok("reused")
+    conn1.respond(mut ok2, false)?
+
+    // 2. 100 Continue -> unread body -> early 401 must still force Connection: close and disconnect.
+    let mut listener2 = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener2.close()
+    let mut client2 = tcp_connect_loopback(listener2.port) catch error { return Err(HttpErr.Network(error)) }
+    defer client2.close()
+    let peer2 = listener2.accept() catch error { return Err(HttpErr.Network(error)) }
+
+    let conn2 = HttpKeepAliveConn.from_stream(peer2)
+    conn2.set_timeouts(test_timeouts())
+    send_raw_text(mut client2,
+        "POST /continue-deny HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n")?
+
+    let Some(_req3) = conn2.next_request_stream()? else { return Err(HttpErr.Incomplete) }
+    let mut cont2 = HttpResponse.binary(HttpStatus.custom(100), "", Bytes.new())
+    conn2.respond(mut cont2, true)?
+
+    let raw_cont2 = client2.recv_bounded(ByteSize.b(4096)) catch { return Err(HttpErr.Incomplete) }
+    let parsed_cont2 = parse_http_response(raw_cont2)?
+    assert_eq(parsed_cont2.status, 100)
+
+    send_raw_text(mut client2,
+        "hello" +
+        "GET /never-after-100 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+
+    let mut denied2 = HttpResponse.unauthorized("denied-after-100")
+    conn2.respond(mut denied2, true)?
+
+    let next2 = conn2.next_request_stream()?
+    assert_msg(match next2 {
+        None => true,
+        Some(_) => false,
+    }, "early 401 after 100 Continue on unread body must close connection")
+
+    let parsed_denied2 = parse_http_response(recv_until_eof(client2)?)?
+    assert_eq(parsed_denied2.status, 401)
+    assert_eq(parsed_denied2.body_text()?, "denied-after-100")
+    assert_msg(header_value(parsed_denied2.headers, "connection") == Some("close"),
+        "early 401 after 100 Continue on unread body must send Connection: close")
+    return Ok(void)
+}
+
 @test("early 401 on unread request body closes keep-alive before second request")
 fn early_401_closes_keep_alive_on_unread_body() {
     assert_msg(check_early_401_closes_keep_alive_on_unread_body().is_ok(),
@@ -289,4 +381,10 @@ fn stream_body_eof_gate_and_reuse() {
 fn leading_empty_line_returns_malformed() {
     assert_msg(check_leading_empty_line_returns_malformed().is_ok(),
         "leading empty line returns Malformed")
+}
+
+@test("100 Continue preserves connection until final response and enforces body completion")
+fn interim_100_continue_handling() {
+    assert_msg(check_interim_100_continue_handling().is_ok(),
+        "100 Continue interim response handling")
 }

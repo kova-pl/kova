@@ -97,6 +97,10 @@ const HTTP_FLAG_KEEP_ALIVE: i64 = 1
 const HTTP_FLAG_HEAD_ONLY: i64 = 2
 const HTTP_FLAG_BODY_INCOMPLETE: i64 = 4
 
+fn is_interim_response(status: i64) -> bool {
+    return status >= 100 && status < 200 && status != 101
+}
+
 struct HttpSocketTag {}
 
 struct HttpSocket {
@@ -171,6 +175,7 @@ impl HttpSocket {
     }
 
     fn finish_response(self, keep: bool, status: i64) -> void {
+        if is_interim_response(status) { return }
         if !keep {
             self.disconnect()
         } else if self.managed && (status >= 200 || status == 101) {
@@ -257,7 +262,7 @@ impl HttpBodyReader {
     fn open(socket: HttpSocket, length: i64, chunked: bool, close_delimited: bool,
         close_after: bool) -> Result[HttpBodyReader, HttpErr] {
         if socket.limits.body_bytes < 0 || length > socket.limits.body_bytes { return Err(HttpErr.MessageTooLarge) }
-        socket.set_body_incomplete(length > 0 || chunked)
+        socket.set_body_incomplete(length > 0 || chunked || close_delimited)
         return Ok(HttpBodyReader {
             socket: socket, remaining: length, budget: socket.limits.body_bytes,
             chunked: chunked, chunk_end: false, close_delimited: close_delimited,
@@ -550,7 +555,12 @@ impl HttpKeepAliveConn {
         let flags = self.socket.request_flags()
         if flags < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         let body_incomplete = (flags & HTTP_FLAG_BODY_INCOMPLETE) != 0
-        let keep = keep_alive && !body_incomplete && (flags & HTTP_FLAG_KEEP_ALIVE) != 0 && self.socket.can_keep_alive()
+        let interim = is_interim_response(response.status)
+        let keep = if interim {
+            keep_alive && (flags & HTTP_FLAG_KEEP_ALIVE) != 0
+        } else {
+            keep_alive && !body_incomplete && (flags & HTTP_FLAG_KEEP_ALIVE) != 0 && self.socket.can_keep_alive()
+        }
         let head = format_response_head(mut response, keep, allow, false, self.socket.limits.body_bytes)?
         let size = if (flags & HTTP_FLAG_HEAD_ONLY) != 0 { 0 } else { response.body.len() }
         self.socket.send_spans(head, http_bytes_address(response.body.as_slice()), size)?
