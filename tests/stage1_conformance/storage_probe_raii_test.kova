@@ -1,0 +1,41 @@
+package kova_stage1.storage_probe_raii
+
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, ByteSize}
+import std.mem.scope_arena.{ScopeArena, ArenaErr}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+@unique
+struct ProbeItem { value: i64 }
+
+@no_suspend
+fn fill_in_pass_arena(pass_arena: ArenaMgr) -> Result[i64, String] {
+    let mut items = Vec[ProbeItem].new_in(pass_arena)
+    items.push(ProbeItem { value: 41 })
+    items.push(ProbeItem { value: 1 })
+    assert(items.len() == 2)
+    return Ok(items.index_get(0).value + items.index_get(1).value)
+}
+
+fn scope_arena_result() -> Result[void, String] {
+    return ScopeArena.scoped[Result[void, String]](4096, || -> Result[void, String] {
+        let mut values = Vec[ProbeItem].new()
+        values.push(ProbeItem { value: 9 })
+        assert(values.index_get(0).value == 9)
+        return Ok(void)
+    })
+}
+
+@test("Vec unique items use pass_arena and ScopeArena RAII")
+fn storage_probe_raii() -> Result[void, String] {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    let pass_arena = ArenaMgr.new(ByteSize.b(4096))
+    let sum = fill_in_pass_arena(pass_arena) catch { pass_arena.destroy(); return Err("fill") }
+    pass_arena.destroy()
+    assert(sum == 42)
+    scope_arena_result()?
+    let after = unsafe { keel_rt_audit_live_handles() }
+    assert(after == before)
+    return Ok(void)
+}
