@@ -55,13 +55,14 @@ impl[T: LocalValue] Local[T] {
     /// Named slots occupy the negative range and cannot overlap runtime slots.
     pub fn named(key: String) -> Local[T] {
         assert_msg(byte_len(key) > 0, "task-local key must not be empty")
-        let mut hash: u64 = 14695981039346656037
+        let domain = "kova.local.v1:" + key
+        let mut hash: i64 = 0
         let mut index = 0
-        while index < byte_len(key) {
-            hash = (hash ^ builtin.lossy_to[u64](byte_at(key, index))) * 1099511628211
+        while index < byte_len(domain) {
+            hash = (hash ^ byte_at(domain, index)).wrapping_mul(1099511628211)
             index += 1
         }
-        let id = -1025 - builtin.lossy_to[i64](hash & 4611686018427387903)
+        let id = -1025 - (hash & 4611686018427387903)
         return Local[T] { id: id }
     }
 
@@ -104,9 +105,14 @@ impl[T: LocalValue] Local[T] {
     /// Shadows this slot for the duration of body. A child spawned by body
     /// inherits the binding even if it begins running after body returns.
     pub fn with[R](self, value: T, body: fn() -> R) -> R {
-        let binding = self.__push(value)
+        let encoded = value.encode_local()
+        let address = __alloc_state(sizeof[String]())
+        assert_msg(address != 0, "cannot allocate task-local binding storage")
+        unsafe { ptr_store[String](address, 0, encoded) }
+        let binding = unsafe { keel_task_local_push(self.id, address) }
+        __free_state(address)
         let result: Result[R, i64] = Ok(body())
-        self.__pop(binding)
+        unsafe { keel_task_local_pop(binding) }
         return result catch {
             assert_msg(false, "invalid task-local body result")
             body()
