@@ -1432,6 +1432,7 @@ typedef struct {
     size_t read_chunk;
     long initial_delay_us;
     long step_delay_us;
+    size_t sleep_every_reads;
     bool stall_only;
     const char* expected_head;
     size_t expected_head_len;
@@ -1465,6 +1466,7 @@ static void serve_https_send_test(void* arg) {
     if (!chunk) server->server_error_status = 2;
     require(chunk != NULL, "allocate TLS send test receive buffer");
     size_t received = 0;
+    size_t reads_since_sleep = 0;
     while (received < server->expected_total) {
         size_t want = server->expected_total - received;
         if (want > server->read_chunk) want = server->read_chunk;
@@ -1485,8 +1487,12 @@ static void serve_https_send_test(void* arg) {
         }
         received += (size_t)count;
         server->server_bytes_read = received;
-        if (received < server->expected_total && server->step_delay_us > 0) {
+        reads_since_sleep++;
+        if (received < server->expected_total && server->step_delay_us > 0 &&
+            (server->sleep_every_reads == 0 ||
+             reads_since_sleep >= server->sleep_every_reads)) {
             sleep_us(server->step_delay_us);
+            reads_since_sleep = 0;
         }
     }
     free(chunk);
@@ -1547,9 +1553,9 @@ static void require_https_send(bool condition, const char* message, bool use_ste
 }
 
 static void test_https_send_partial_write_refresh(const certs_t* certs, bool use_step) {
-    const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\n\r\n";
+    const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\n\r\n";
     const size_t head_len = sizeof(head) - 1;
-    const size_t body_size = 2 * 1024 * 1024;
+    const size_t body_size = 4 * 1024 * 1024;
     // Leave scheduling slack around Darwin's small-buffer TLS backpressure
     // while keeping the paced transfer longer than twice the idle window.
     const int64_t expected_total = (int64_t)(head_len + body_size);
@@ -1574,7 +1580,8 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
         // record, which couples the reader to the writer's backpressure.
         .read_chunk = 8192,
         .initial_delay_us = 0,
-        .step_delay_us = 12000,
+        .step_delay_us = 80000,
+        .sleep_every_reads = 16,
         .stall_only = false,
         .expected_head = head,
         .expected_head_len = head_len,

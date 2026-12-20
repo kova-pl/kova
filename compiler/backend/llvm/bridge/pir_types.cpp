@@ -802,12 +802,17 @@ bool PirTypeCache::is_dps_sret_eligible(uint32_t fn_id, std::string& err) {
     if (fn_id >= view_.func_count) return false;
     const auto& f = view_.funcs[fn_id];
     if ((f.flags & cbpir::CBPIR_FN_DPS_SRET) != 0u) return true;
-    if (!config_.optimized || config_.has_shard || config_.shared() || config_.package_object() ||
-        config_.is_wasm || config_.is_windows) {
+    if (!config_.optimized || config_.has_shard || config_.shared() ||
+        (!config_.is_windows && config_.package_object()) ||
+        config_.is_wasm) {
         return false;
     }
-    if ((f.flags & (cbpir::CBPIR_FN_EXTERN | cbpir::CBPIR_FN_IMPORTED | cbpir::CBPIR_FN_PACKAGE_ABI |
-                    cbpir::CBPIR_FN_MAY_SUSPEND | cbpir::CBPIR_FN_COMPACT_RESULT)) != 0u) {
+    uint32_t disallowed_flags = cbpir::CBPIR_FN_EXTERN | cbpir::CBPIR_FN_MAY_SUSPEND |
+                                cbpir::CBPIR_FN_COMPACT_RESULT;
+    if (!config_.is_windows) {
+        disallowed_flags |= cbpir::CBPIR_FN_IMPORTED | cbpir::CBPIR_FN_PACKAGE_ABI;
+    }
+    if ((f.flags & disallowed_flags) != 0u) {
         return false;
     }
     if (f.export_sym != cbpir::CBPIR_NONE) return false;

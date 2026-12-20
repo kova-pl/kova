@@ -2190,6 +2190,69 @@ static void test_pir_opt_attributes(const char *directory)
     free(blob);
 }
 
+/* Windows package objects use the same sret convention for large aggregate
+ * returns as their importing CGUs. This covers generic storage methods such as
+ * DomainVec.index_get when T is a compiler HIR row. */
+static void test_pir_windows_package_aggregate_sret(const char *directory)
+{
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, "win_package_abi");
+    uint32_t t_i64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"),
+                             TB_NONE, TB_NONE, 0, 0);
+    uint32_t fields = cb_field(&b, cb_sym(&b, "a"), t_i64, 8, 0);
+    cb_field(&b, cb_sym(&b, "b"), t_i64, 8, 0);
+    cb_field(&b, cb_sym(&b, "c"), t_i64, 8, 0);
+    uint32_t t_big = cb_type(&b, 23 /*STRUCT*/, 2 /*STRUCT_C*/, 0, 8,
+                             cb_sym(&b, "WinPackageRow"), TB_NONE, TB_NONE,
+                             fields, 3);
+    uint32_t fn = cb_func(&b, "load_row", "keel_fn_win_package_row", t_big,
+                          0, 0, (1u << 7) /*CBPIR_FN_PACKAGE_ABI*/, TB_NONE);
+    uint32_t c1 = cb_const_int(&b, 1, t_i64);
+    uint32_t c2 = cb_const_int(&b, 2, t_i64);
+    uint32_t c3 = cb_const_int(&b, 3, t_i64);
+    uint32_t start = b.inst_count;
+    cb_inst(&b, 3 /*CONST*/, 0, 0, t_i64, c1, 0, 0, TB_NONE);
+    cb_inst(&b, 3 /*CONST*/, 0, 1, t_i64, c2, 0, 0, TB_NONE);
+    cb_inst(&b, 3 /*CONST*/, 0, 2, t_i64, c3, 0, 0, TB_NONE);
+    uint32_t agg = cb_extra(&b, 0);
+    cb_extra(&b, 1);
+    cb_extra(&b, 2);
+    cb_inst(&b, 15 /*AGGREGATE*/, 0, 3, t_big, agg, 3, 0, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 3, 0, 0, TB_NONE);
+    uint32_t block = cb_block(&b, start, 5, 1);
+    b.funcs[fn].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn, block, 1, start, 5,
+                                             0, 0, 0, 0, TB_NONE, 0, 0};
+
+    size_t blob_size = 0;
+    uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &blob_size);
+    const keel_llvm_bridge_cgu_options options = {
+        {KEEL_LLVM_BRIDGE_NATIVE, "x86_64-pc-windows-msvc"}, 2, 1, NULL
+    };
+    keel_llvm_bridge_cgu *cgu = NULL;
+    keel_llvm_bridge_status created = keel_llvm_bridge_cgu_create(&options, &cgu, &error);
+    if (created == KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET) {
+        free(blob);
+        return;
+    }
+    check_status(created, KEEL_LLVM_BRIDGE_OK, __LINE__);
+    const keel_llvm_bridge_pir_options pir_opts = {
+        2, KEEL_LLVM_BRIDGE_PIR_FLAG_PACKAGE_OBJECT,
+        KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "win_package_abi.pir"
+    };
+    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, blob_size, &pir_opts, &error),
+           KEEL_LLVM_BRIDGE_OK);
+    char ir_path[4096];
+    make_path(ir_path, sizeof(ir_path), directory, "pir_win_package_abi.ll");
+    STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
+    CHECK(file_contains(ir_path, "define void @keel_fn_win_package_row(ptr sret(%struct.WinPackageRow)",
+                        strlen("define void @keel_fn_win_package_row(ptr sret(%struct.WinPackageRow)")));
+    CHECK(remove(ir_path) == 0);
+    keel_llvm_bridge_cgu_destroy(cgu);
+    free(blob);
+}
+
 int main(int argc, char **argv)
 {
     const keel_llvm_bridge_target split_targets[] = {
@@ -2267,5 +2330,6 @@ int main(int argc, char **argv)
     test_pir_malformed_rejection();
     test_pir_const_strtab_bounds(directory);
     test_pir_opt_attributes(directory);
+    test_pir_windows_package_aggregate_sret(directory);
     return 0;
 }

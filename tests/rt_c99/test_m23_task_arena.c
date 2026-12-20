@@ -396,7 +396,7 @@ static int32_t sync_worker_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx
     case 1: {
         require(f->wait_st == KEEL_WAIT_OK, "semaphore acquire failed: %d", f->wait_st);
         int cur = atomic_fetch_add(f->arg.active_in_sem, 1) + 1;
-        int prev_max = atomic_load(f->arg.max_in_sem);
+        int prev_max = load_atomic_int(f->arg.max_in_sem);
         while (cur > prev_max && !atomic_compare_exchange_weak(f->arg.max_in_sem, &prev_max, cur)) {}
         h->state = 2;
         if (keel_sl_comutex_lock_init(ctx, f->arg.mutex, NULL, 0, &f->wait_st))
@@ -967,10 +967,12 @@ typedef struct {
 
 static void offload_probe_notify_cb(void* arg, int32_t status) {
     offload_notify_probe_t* p = (offload_notify_probe_t*)arg;
-    require(atomic_load(&p->magic) == 0x5A5A1234u, "notify_ctx poisoned before callback");
+    const int magic_before = load_atomic_int(&p->magic);
+    require(magic_before == 0x5A5A1234u, "notify_ctx poisoned before callback");
     atomic_store(&p->entered, 1);
     if (p->hold_ns > 0) spin_brief_ns(p->hold_ns);
-    require(atomic_load(&p->magic) == 0x5A5A1234u, "notify_ctx freed/poisoned during callback");
+    const int magic_during = load_atomic_int(&p->magic);
+    require(magic_during == 0x5A5A1234u, "notify_ctx freed/poisoned during callback");
     atomic_store(&p->last_status, status);
     atomic_store(&p->finished, 1);
 }
@@ -989,7 +991,7 @@ typedef struct {
 static int64_t offload_gated_worker(void* arg) {
     offload_gate_t* g = (offload_gate_t*)arg;
     atomic_store(&g->started, 1);
-    while (atomic_load(&g->allow_finish) == 0) {
+    while (load_atomic_int(&g->allow_finish) == 0) {
         keel_wait_spin_yield();
     }
     atomic_store(&g->exited, 1);
@@ -1024,11 +1026,13 @@ static void test_offload_async_notify_and_cancel_lifecycle(void) {
             keel_wait_spin_yield();
         }
         kova_offload_release_async(job);
-        require(atomic_load(&probe->finished) == 1,
+        const int callback_finished = load_atomic_int(&probe->finished);
+        require(callback_finished == 1,
                 "release_async returned before notify_cb finished (iter %d)", i);
-        require(atomic_load(&probe->last_status) == 0 && st == 0 && res == 42,
+        const int callback_status = load_atomic_int(&probe->last_status);
+        require(callback_status == 0 && st == 0 && res == 42,
                 "unexpected fast job outcome: cb=%d st=%d res=%" PRId64,
-                atomic_load(&probe->last_status), st, res);
+                callback_status, st, res);
         atomic_store(&probe->magic, 0xDEADBEEFu);
         free(probe);
     }
@@ -1047,7 +1051,7 @@ static void test_offload_async_notify_and_cancel_lifecycle(void) {
                                    NULL, true, offload_probe_notify_cb, &probe_a, &job_a) == 0 &&
                 job_a != NULL,
             "arm gated job_a failed");
-    while (atomic_load(&gate_a.started) == 0) {
+    while (load_atomic_int(&gate_a.started) == 0) {
         keel_wait_spin_yield();
     }
 
@@ -1072,10 +1076,12 @@ static void test_offload_async_notify_and_cancel_lifecycle(void) {
         keel_wait_spin_yield();
     }
     kova_offload_release_async(job_b);
-    require(st_b == 4 && atomic_load(&probe_b.finished) == 1 &&
-                atomic_load(&probe_b.last_status) == 4,
-            "queued cancel job_b status mismatch: st=%d cb=%d", st_b, atomic_load(&probe_b.last_status));
-    require(atomic_load(&ran_b) == 0, "queued canceled job_b must not run");
+    const int callback_b_finished = load_atomic_int(&probe_b.finished);
+    const int callback_b_status = load_atomic_int(&probe_b.last_status);
+    require(st_b == 4 && callback_b_finished == 1 && callback_b_status == 4,
+            "queued cancel job_b status mismatch: st=%d cb=%d", st_b, callback_b_status);
+    const int ran_b_count = load_atomic_int(&ran_b);
+    require(ran_b_count == 0, "queued canceled job_b must not run");
 
     /* Job C: QUEUED and released directly. */
     _Atomic int ran_c = 0;
@@ -1088,16 +1094,22 @@ static void test_offload_async_notify_and_cancel_lifecycle(void) {
                 job_c != NULL,
             "arm queued job_c failed");
     kova_offload_release_async(job_c);
-    require(atomic_load(&ran_c) == 0 && atomic_load(&probe_c.entered) == 0,
+    const int ran_c_count = load_atomic_int(&ran_c);
+    const int callback_c_entered = load_atomic_int(&probe_c.entered);
+    require(ran_c_count == 0 && callback_c_entered == 0,
             "released queued job_c must not run or notify");
 
     /* Job A: release while RUNNING -> detached without blocking; pool_destroy drains it. */
     kova_offload_release_async(job_a);
-    require(atomic_load(&gate_a.exited) == 0 && atomic_load(&probe_a.entered) == 0,
+    const int gate_a_exited_before = load_atomic_int(&gate_a.exited);
+    const int callback_a_entered = load_atomic_int(&probe_a.entered);
+    require(gate_a_exited_before == 0 && callback_a_entered == 0,
             "detached RUNNING job_a must not block release or invoke notify");
     atomic_store(&gate_a.allow_finish, 1);
     keel_offload_pool_destroy(pool);
-    require(atomic_load(&gate_a.exited) == 1 && atomic_load(&probe_a.entered) == 0,
+    const int gate_a_exited_after = load_atomic_int(&gate_a.exited);
+    const int callback_a_entered_after = load_atomic_int(&probe_a.entered);
+    require(gate_a_exited_after == 1 && callback_a_entered_after == 0,
             "detached RUNNING job_a must finish cleanly on pool shutdown without notify");
 }
 
