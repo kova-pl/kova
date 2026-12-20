@@ -11,7 +11,7 @@ import std.collections.{HashMap, HashSet, Vec}
 
 // Modal, island and context-key parsing and checks.
 fn check_arena_collection(st: CompilerState, pos: i64, ty: i64) {
-    if read_state_cell(st.arena_context) != 0 && frontend_collection_type(st, ty) &&
+    if st_slot(st, ST_ARENA_CONTEXT) != 0 && frontend_collection_type(st, ty) &&
         (frontend_hir_type_facts(st, ty) & HIR_MODAL_ERROR) != 0 {
         report_error_at(st, pos, "E0907", "AnyError cannot be stored in an arena-backed collection")
     }
@@ -69,7 +69,7 @@ fn set_modal_projection(st: CompilerState, pos: i64, ty: i64, view: i64, continu
     set_last_ty(st, adapted)
     if continues && adapted == ty && view != HIR_REF_NONE && view != HIR_REF_MUT &&
         managed_ref_kind(st, ty) == HIR_REF_NONE && modal_contains_writable(st, ty) {
-        write_state_cell(st.projection_view, view)
+        st_set_slot(st, ST_PROJECTION_VIEW, view)
     }
 }
 
@@ -78,7 +78,7 @@ fn set_modal_binding_type(st: CompilerState, pos: i64, binding: i64) {
     set_last_ty(st, ty)
     if managed_ref_kind(st, ty) == HIR_REF_NONE && modal_binding_downgraded(st, binding) &&
         modal_contains_writable(st, ty) {
-        write_state_cell(st.projection_view, HIR_REF_TEMP_RO)
+        st_set_slot(st, ST_PROJECTION_VIEW, HIR_REF_TEMP_RO)
     }
 }
 
@@ -120,25 +120,25 @@ fn remember_island_value(st: CompilerState, value: String, origin: i64) {
 }
 
 fn record_island_value(st: CompilerState, value: String, origin: i64) {
-    let _value = svec_push(st.island_values, value)
-    let _origin = ivec_push(st.island_origins, origin)
+    let _value = svec_push(st_slot(st, ST_ISLAND_VALUES), value)
+    let _origin = ivec_push(st_slot(st, ST_ISLAND_ORIGINS), origin)
 }
 
 fn island_value_origin(st: CompilerState, ty: i64, value: String) -> i64 {
-    let frame = read_state_cell(st.island_frame)
+    let frame = st_slot(st, ST_ISLAND_FRAME)
     if frame == 0 || (ty != TY_STRING && ty < first_aggregate_type()) { return 0 }
     let facts = frontend_hir_type_facts(st, ty)
     let closure = aggregate_kind(st, ty) == AGG_CLOSURE
     if !closure && (facts & (HIR_MODAL_BUFFER | HIR_MODAL_WRITABLE | HIR_MODAL_RAW_REF)) == 0 { return 0 }
     let binding = operand_binding(st, value, true)
-    if binding >= 0 { return ivec_get(st.var_island_origins, binding) }
+    if binding >= 0 { return ivec_get(st_slot(st, ST_VAR_ISLAND_ORIGINS), binding) }
     if str_starts_with(value, "(str ") || str_starts_with(value, "(wrap none ") { return 0 }
     let mut origin = 0
-    let mut i = svec_len(st.island_values)
+    let mut i = svec_len(st_slot(st, ST_ISLAND_VALUES))
     while i > 0 {
         i -= 1
-        let known = svec_get(st.island_values, i)
-        let recorded = ivec_get(st.island_origins, i)
+        let known = svec_get(st_slot(st, ST_ISLAND_VALUES), i)
+        let recorded = ivec_get(st_slot(st, ST_ISLAND_ORIGINS), i)
         if str_eq(value, known) { return recorded }
         if contains_expression(value, known) {
             origin = merge_island_origins(origin, recorded)
@@ -146,7 +146,7 @@ fn island_value_origin(st: CompilerState, ty: i64, value: String) -> i64 {
     }
     i = 0
     while i < var_count(st) {
-        let recorded = ivec_get(st.var_island_origins, i)
+        let recorded = ivec_get(st_slot(st, ST_VAR_ISLAND_ORIGINS), i)
         if recorded != 0 && contains_expression(value, var_kir_value(st, i)) {
             let local_ty = var_type(st, i)
             let local_facts = frontend_hir_type_facts(st, local_ty)
@@ -157,7 +157,7 @@ fn island_value_origin(st: CompilerState, ty: i64, value: String) -> i64 {
         }
         i += 1
     }
-    let memory = read_state_cell(st.island_memory)
+    let memory = st_slot(st, ST_ISLAND_MEMORY)
     if memory != 0 && (str_starts_with(value, "(bin ++ ") || str_starts_with(value, "(new ") ||
         str_starts_with(value, "(call ")) {
         origin = merge_island_origins(origin, memory)
@@ -173,7 +173,7 @@ fn check_island_store(st: CompilerState, pos: i64, source: i64, destination: i64
 }
 
 fn check_island_method_storage(st: CompilerState, pos: i64, owner: i64, operands: i64, receiver: bool) {
-    if read_state_cell(st.island_frame) == 0 { return }
+    if st_slot(st, ST_ISLAND_FRAME) == 0 { return }
     let name = token_text(st, pos)
     let values = ivec_get(operands, 0)
     let types = ivec_get(operands, 2)
@@ -203,8 +203,8 @@ fn check_island_method_storage(st: CompilerState, pos: i64, owner: i64, operands
 // mention a reference (containers keep their storage behind a handle). This
 // separates an outer receiver from one created inside the same arena block.
 fn expression_arena_depth(st: CompilerState, value: String) -> i64 {
-    let values: i64 = read_state_cell(st.placed_refs)
-    let depths: i64 = read_state_cell(st.placement_depths)
+    let values: i64 = st_slot(st, ST_PLACED_REFS)
+    let depths: i64 = st_slot(st, ST_PLACEMENT_DEPTHS)
     let mut depth: i64 = 0
     let mut i: i64 = 0
     while i < svec_len(values) {
@@ -216,7 +216,7 @@ fn expression_arena_depth(st: CompilerState, value: String) -> i64 {
     }
     i = 0
     while i < var_count(st) {
-        let origin: i64 = ivec_get(st.var_arena_depths, i)
+        let origin: i64 = ivec_get(st_slot(st, ST_VAR_ARENA_DEPTHS), i)
         if origin > depth && contains_expression(value, var_kir_value(st, i)) {
             depth = origin
         }
@@ -242,8 +242,8 @@ fn emit_manager_ffi_externs(st: CompilerState) {
 }
 
 fn propagate_may_suspend(st: CompilerState) {
-    let roots = st.suspend_roots
-    let edges = st.suspend_edges
+    let roots = st_slot(st, ST_SUSPEND_ROOTS)
+    let edges = st_suspend_edges(st)
     if ivec_len(roots) == 0 || edges.is_empty() { return }
     let callers = HashMap[i64, i64].new()
     let previous = Vec[i64].with_capacity(edges.len())
@@ -276,9 +276,9 @@ fn propagate_may_suspend(st: CompilerState) {
 fn check_with_err_suspension(st: CompilerState) {
     propagate_may_suspend(st)
     let mut i: i64 = 0
-    while i < st.suspend_sites.len() {
-        let site = st.suspend_sites.index_get(i)
-        if contains_number(st.suspend_roots, site.callee) {
+    while i < st_suspend_sites(st).len() {
+        let site = st_suspend_sites(st).index_get(i)
+        if contains_number(st_slot(st, ST_SUSPEND_ROOTS), site.callee) {
             report_error_at(st, site.pos, "E0220",
                 "legacy `with (err: ...)` body cannot call suspendable function `" + site.name + "`")
         }

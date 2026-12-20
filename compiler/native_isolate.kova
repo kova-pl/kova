@@ -23,14 +23,14 @@ fn typed_trap_kir_symbol() -> String {
 
 fn isolate_symbol_length(st: CompilerState, pos: i64) -> i64 {
     let name = token_text(st, pos)
-    if str_eq(name, "std") && ivec_get(st.tok_kinds, pos + 1) == TOK_DOT &&
-        str_eq(token_text(st, pos + 2), "err") && ivec_get(st.tok_kinds, pos + 3) == TOK_DOT &&
+    if str_eq(name, "std") && ivec_get(st_slot(st, ST_TOK_KINDS), pos + 1) == TOK_DOT &&
+        str_eq(token_text(st, pos + 2), "err") && ivec_get(st_slot(st, ST_TOK_KINDS), pos + 3) == TOK_DOT &&
         str_eq(token_text(st, pos + 4), "isolate") { return 5 }
     if str_eq(name, "isolate") { return 1 }
     let mut i = 0
-    while i < svec_len(st.isolate_alias_names) {
-        if str_eq(name, svec_get(st.isolate_alias_names, i)) &&
-            token_package(st, pos) == ivec_get(st.isolate_alias_modules, i) { return 1 }
+    while i < svec_len(st_slot(st, ST_ISOLATE_ALIAS_NAMES)) {
+        if str_eq(name, svec_get(st_slot(st, ST_ISOLATE_ALIAS_NAMES), i)) &&
+            token_package(st, pos) == ivec_get(st_slot(st, ST_ISOLATE_ALIAS_MODULES), i) { return 1 }
         i += 1
     }
     return 0
@@ -39,7 +39,7 @@ fn isolate_symbol_length(st: CompilerState, pos: i64) -> i64 {
 fn isolate_call_prefix(st: CompilerState, pos: i64) -> i64 {
     if str_eq(token_text(st, pos - 1), "fn") { return 0 }
     let length = isolate_symbol_length(st, pos)
-    let suffix = ivec_get(st.tok_kinds, pos + length)
+    let suffix = ivec_get(st_slot(st, ST_TOK_KINDS), pos + length)
     if suffix == TOK_LPAREN || suffix == TOK_LBRACKET { return length }
     return 0
 }
@@ -56,9 +56,9 @@ fn resolve_isolate_symbol(st: CompilerState, pos: i64, name: String) -> i64 {
 fn install_trap_types(st: CompilerState, starts: i64) {
     if lookup_aggregate(st, "TrapInfo") >= 0 { return }
     let mut pos = 0
-    let end = ivec_len(st.tok_kinds)
+    let end = ivec_len(st_slot(st, ST_TOK_KINDS))
     while pos < end {
-        if ivec_get(st.tok_kinds, pos) == TOK_IDENT &&
+        if ivec_get(st_slot(st, ST_TOK_KINDS), pos) == TOK_IDENT &&
             (isolate_call_prefix(st, pos) > 0 || str_eq(token_text(st, pos), "TrapInfo")) {
             // The compiler and standard library share this public layout. The
             // fallback supplies it when compiling against the legacy std.err.
@@ -165,7 +165,7 @@ fn isolate_trap_info(st: CompilerState, ty: i64, trap: String, copy_message: boo
 }
 
 fn emit_isolate_runtime(st: CompilerState) {
-    let trap_ty = read_state_cell(st.isolate_trap_ty)
+    let trap_ty = st_slot(st, ST_ISOLATE_TRAP_TY)
     if trap_ty < 0 { return }
     let pcs = type_component(st, trap_ty, lookup_member(st, trap_ty, "pcs"))
     let layout = buf_new()
@@ -220,7 +220,7 @@ fn emit_isolate_entry(st: CompilerState, entry: String, env_type: String, body_t
         buf_push_str(code, "))")
     }
     buf_push_str(code, "\nRET (int 0)\nENDFN")
-    let _entry = svec_push(st.closure_functions, buf_as_str(code))
+    let _entry = svec_push(st_slot(st, ST_CLOSURE_FUNCTIONS), buf_as_str(code))
 }
 
 fn parse_isolate(st: CompilerState, pos: i64) -> String {
@@ -250,7 +250,7 @@ fn parse_isolate(st: CompilerState, pos: i64) -> String {
         return "(void)"
     }
     check_no_alloc(st, pos, "retain the message from a recovered trap")
-    let expected = read_state_cell(st.expected_expr_ty)
+    let expected = st_slot(st, ST_EXPECTED_EXPR_TY)
     let trap_ty = lookup_aggregate(st, "TrapInfo")
     let signature = if explicit >= 0 {
         function_type(st, pos, ivec_new(), explicit, 0)
@@ -259,10 +259,10 @@ fn parse_isolate(st: CompilerState, pos: i64) -> String {
     } else {
         -1
     }
-    write_state_cell(st.expected_expr_ty, signature)
+    st_set_slot(st, ST_EXPECTED_EXPR_TY, signature)
     let body = if closure { parse_closure_with_policy(st, false, true, false) } else { parse_expected(st, signature) }
     let body_ty = get_last_ty(st)
-    write_state_cell(st.expected_expr_ty, expected)
+    st_set_slot(st, ST_EXPECTED_EXPR_TY, expected)
     let _comma = consume_kind(st, TOK_COMMA)
     let _close = expect_kind(st, TOK_RPAREN, "`)` after the isolated callback")
     let body_signature = if aggregate_kind(st, body_ty) == AGG_CLOSURE { type_component(st, body_ty, 0) } else { body_ty }
@@ -282,7 +282,7 @@ fn parse_isolate(st: CompilerState, pos: i64) -> String {
         return "(void)"
     }
     check_indirect_call_effects(st, pos, "isolated callback", body, function_effects(st, body_signature))
-    write_state_cell(st.isolate_trap_ty, trap_ty)
+    st_set_slot(st, ST_ISOLATE_TRAP_TY, trap_ty)
     let result_ty = result_type(st, pos, output_ty, trap_ty)
     let result_kir = ty_to_kir(st, result_ty)
     let output_slot = if output_ty == TY_VOID { "" } else { ty_to_kir(st, option_type(st, pos, output_ty)) }
@@ -309,7 +309,7 @@ fn parse_isolate(st: CompilerState, pos: i64) -> String {
     buf_push_str(declaration, " body:")
     buf_push_str(declaration, body_kir)
     buf_push_str(declaration, " out:i64")
-    let _struct = svec_push(st.closure_structs, buf_as_str(declaration))
+    let _struct = svec_push(st_slot(st, ST_CLOSURE_STRUCTS), buf_as_str(declaration))
     emit_isolate_entry(st, entry, env_type, body_ty, output_ty, output_slot)
     let output_storage = if output_ty == TY_VOID { "(int 0)" } else {
         let name = buf_new()

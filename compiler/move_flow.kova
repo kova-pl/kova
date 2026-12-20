@@ -26,16 +26,16 @@ fn move_flow_start(st: CompilerState) {
     let _condition_join: i64 = ivec_push(graph, -1)
     let _true_exit: i64 = ivec_push(graph, -1)
     let _false_exit: i64 = ivec_push(graph, -1)
-    let _lint_bindings = ivec_push(graph, if st.hir_lint_findings.is_some() { ivec_new() } else { 0 })
-    let _lint_initializers = ivec_push(graph, if st.hir_lint_findings.is_some() { ivec_new() } else { 0 })
+    let _lint_bindings = ivec_push(graph, if st_hir_lint_findings(st).is_some() { ivec_new() } else { 0 })
+    let _lint_initializers = ivec_push(graph, if st_hir_lint_findings(st).is_some() { ivec_new() } else { 0 })
     let _has_cleanup: i64 = ivec_push(graph, 0)
     let _drops = ivec_push(graph, ivec_new())
-    write_state_cell(st.move_flow, graph)
-    write_state_cell(st.placed_refs, svec_new())
-    write_state_cell(st.placement_depths, ivec_new())
-    write_state_cell(st.placement_origins, ivec_new())
-    write_state_cell(st.parameter_count, 0)
-    st.bind_locals.clear()
+    st_set_slot(st, ST_MOVE_FLOW, graph)
+    st_set_slot(st, ST_PLACED_REFS, svec_new())
+    st_set_slot(st, ST_PLACEMENT_DEPTHS, ivec_new())
+    st_set_slot(st, ST_PLACEMENT_ORIGINS, ivec_new())
+    st_set_slot(st, ST_PARAMETER_COUNT, 0)
+    st_bind_locals(st).clear()
     flow_select(st, flow_label(st))
 }
 
@@ -64,18 +64,18 @@ fn flow_edge(graph: i64, from: i64, to: i64) {
 }
 
 fn flow_current(st: CompilerState) -> i64 {
-    return ivec_get(read_state_cell(st.move_flow), 3)
+    return ivec_get(st_slot(st, ST_MOVE_FLOW), 3)
 }
 
 fn flow_select(st: CompilerState, node: i64) {
-    let graph: i64 = read_state_cell(st.move_flow)
+    let graph: i64 = st_slot(st, ST_MOVE_FLOW)
     if graph != 0 {
         ivec_set(graph, 3, node)
     }
 }
 
 fn flow_label(st: CompilerState) -> i64 {
-    let graph: i64 = read_state_cell(st.move_flow)
+    let graph: i64 = st_slot(st, ST_MOVE_FLOW)
     if graph == 0 {
         return -1
     }
@@ -83,7 +83,7 @@ fn flow_label(st: CompilerState) -> i64 {
 }
 
 fn flow_link(st: CompilerState, from: i64, to: i64) {
-    let graph: i64 = read_state_cell(st.move_flow)
+    let graph: i64 = st_slot(st, ST_MOVE_FLOW)
     if graph != 0 {
         flow_edge(graph, from, to)
     }
@@ -95,7 +95,7 @@ fn flow_step(st: CompilerState, target: i64) {
 }
 
 fn flow_split(st: CompilerState, condition: String) -> i64 {
-    let graph: i64 = read_state_cell(st.move_flow)
+    let graph: i64 = st_slot(st, ST_MOVE_FLOW)
     if graph != 0 && flow_current(st) == ivec_get(graph, 11) &&
         !str_eq(condition, "") && str_eq(condition, svec_get(ivec_get(graph, 10), 0)) {
         flow_select(st, ivec_get(graph, 12))
@@ -104,7 +104,7 @@ fn flow_split(st: CompilerState, condition: String) -> i64 {
     let start: i64 = flow_current(st)
     let yes: i64 = flow_label(st)
     let no: i64 = flow_label(st)
-    let known = if st.hir_lint_findings.is_some() { lint_guard_truth(condition) }
+    let known = if st_hir_lint_findings(st).is_some() { lint_guard_truth(condition) }
         else if condition == "(bool 0)" { 0 } else if condition == "(bool 1)" { 1 } else { -1 }
     if known != 0 {
         flow_link(st, start, yes)
@@ -125,7 +125,7 @@ fn flow_join(st: CompilerState, other: i64) {
 fn flow_boolean_result(st: CompilerState, condition: String, yes: i64, no: i64) {
     flow_select(st, yes)
     flow_join(st, no)
-    let graph: i64 = read_state_cell(st.move_flow)
+    let graph: i64 = st_slot(st, ST_MOVE_FLOW)
     if graph != 0 {
         svec_set(ivec_get(graph, 10), 0, condition)
         ivec_set(graph, 11, flow_current(st))
@@ -154,7 +154,7 @@ fn literal_match_key(scrutinee: String) -> String {
 }
 
 fn flow_match_start(st: CompilerState, scrutinee: String) -> i64 {
-    if read_state_cell(st.move_flow) == 0 {
+    if st_slot(st, ST_MOVE_FLOW) == 0 {
         return 0
     }
     let match_graph: i64 = ivec_new()
@@ -243,7 +243,7 @@ const FLOW_OP_DROP_REPLACE: i64 = 17
 // Track each generated flag separately. A field move disarms only its own
 // cleanup, even though the whole binding becomes unavailable for reads.
 fn flow_register_drop(st: CompilerState, pos: i64, plan: i64, slot: i64, methods: i64) {
-    let graph = read_state_cell(st.move_flow)
+    let graph = st_slot(st, ST_MOVE_FLOW)
     if graph == 0 {
         for i in 0..ivec_len(methods) { check_drop_effect(st, pos, ivec_get(methods, i), current_suspend_scope(st), err_boundary_active(st)) }
         return
@@ -261,7 +261,7 @@ fn flow_register_drop(st: CompilerState, pos: i64, plan: i64, slot: i64, methods
 }
 
 fn flow_update_drop(st: CompilerState, plan: i64, slot: i64, replace: bool) {
-    let graph = read_state_cell(st.move_flow)
+    let graph = st_slot(st, ST_MOVE_FLOW)
     if graph == 0 { return }
     let drops = ivec_get(graph, 17)
     for i in 0..ivec_len(drops) {
@@ -279,13 +279,13 @@ fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
 }
 
 fn flow_binding_event_with_ownership(st: CompilerState, id: i64, op: i64, pos: i64, owns_value: bool, receiver: bool) {
-    let graph: i64 = read_state_cell(st.move_flow)
+    let graph: i64 = st_slot(st, ST_MOVE_FLOW)
     if graph == 0 || id < 0 {
         return
     }
     // Source token positions distinguish shadowing bindings after parser
     // scopes have released or reused their variable table slots.
-    let binding: i64 = ivec_get(st.var_positions, id)
+    let binding: i64 = ivec_get(st_slot(st, ST_VAR_POSITIONS), id)
     let mut operation: i64 = op
     if op == 2 {
         let pin = active_island_pin(st, id)
@@ -336,7 +336,7 @@ fn report_live_sync_guard(st: CompilerState, binding: i64, pos: i64, callee: Str
 }
 
 fn flow_check_sync_guard(st: CompilerState, binding: i64, pos: i64, callee: String) {
-    let graph: i64 = read_state_cell(st.move_flow)
+    let graph: i64 = st_slot(st, ST_MOVE_FLOW)
     if graph == 0 {
         report_live_sync_guard(st, binding, pos, callee)
         return
@@ -409,7 +409,7 @@ fn operand_binding(st: CompilerState, operand: String, allow_field: bool) -> i64
 }
 
 fn check_string_write(st: CompilerState, binding: i64, pos: i64) {
-    let mut loan = read_state_cell(st.string_loans)
+    let mut loan = st_slot(st, ST_STRING_LOANS)
     while loan != 0 {
         if ivec_get(loan, 1) == binding {
             let message = if ivec_get(loan, 2) == -1 { "cannot move or modify a String borrowed by as_bytes()" }
@@ -451,7 +451,7 @@ fn explicit_move(st: CompilerState, pos: i64) -> bool {
         return false
     }
     let mut start: i64 = pos
-    while ivec_get(st.tok_kinds, start) == 40 {
+    while ivec_get(st_slot(st, ST_TOK_KINDS), start) == 40 {
         start += 1
     }
     return str_eq(token_text(st, start), "move")
@@ -465,14 +465,14 @@ fn flow_observe_tag(st: CompilerState, pos: i64, value: String, ty: i64) {
 }
 
 fn flow_value_use(st: CompilerState, pos: i64, value: String, ty: i64, use: i64) {
-    if read_state_cell(st.guard_depth) > 0 && (use == 2 || (use == 9 && type_is_unique(st, ty))) {
+    if st_slot(st, ST_GUARD_DEPTH) > 0 && (use == 2 || (use == 9 && type_is_unique(st, ty))) {
         report_error_at(st, pos, "E0845", "match guard cannot consume a borrowed value")
         return
     }
     if explicit_move(st, pos) {
         return
     }
-    let copy_budget = read_state_cell(st.max_copy_budget)
+    let copy_budget = st_slot(st, ST_MAX_COPY_BUDGET)
     if copy_budget >= 0 && use == 8 && ty >= first_aggregate_type() && linear_obligation(st, ty) == 0 {
         let est_bytes = estimate_static_type_bytes(st, ty, 0)
         if est_bytes > copy_budget {
@@ -504,7 +504,7 @@ fn flow_exit_bindings(st: CompilerState, base: i64, pos: i64) {
 }
 
 fn flow_enter_loop(st: CompilerState, head: i64, exit: i64) -> i64 {
-    let graph: i64 = read_state_cell(st.move_flow)
+    let graph: i64 = st_slot(st, ST_MOVE_FLOW)
     if graph == 0 {
         return 0
     }
@@ -519,7 +519,7 @@ fn flow_enter_loop(st: CompilerState, head: i64, exit: i64) -> i64 {
 }
 
 fn flow_leave_loop(st: CompilerState, previous: i64) {
-    let graph: i64 = read_state_cell(st.move_flow)
+    let graph: i64 = st_slot(st, ST_MOVE_FLOW)
     if graph != 0 {
         let loop: i64 = ivec_get(graph, 4)
         flow_link(st, flow_current(st), ivec_get(loop, 0))
@@ -529,7 +529,7 @@ fn flow_leave_loop(st: CompilerState, previous: i64) {
 }
 
 fn flow_loop_jump(st: CompilerState, breaking: bool) {
-    let graph: i64 = read_state_cell(st.move_flow)
+    let graph: i64 = st_slot(st, ST_MOVE_FLOW)
     let loop: i64 = ivec_get(graph, 4)
     if loop == 0 {
         return
@@ -545,7 +545,7 @@ fn flow_loop_jump(st: CompilerState, breaking: bool) {
 }
 
 fn flow_defer_count(st: CompilerState) -> i64 {
-    return ivec_get(read_state_cell(st.move_flow), 6)
+    return ivec_get(st_slot(st, ST_MOVE_FLOW), 6)
 }
 
 fn flow_capture_read(graph: i64, id: i64, binding: i64) {
@@ -574,7 +574,7 @@ fn flow_defer_reads(graph: i64, binding: i64) -> bool {
 // A defer body is a detached region of this function's graph. Exits invoke
 // these regions in reverse registration order, with their own incoming state.
 fn flow_defer_start(st: CompilerState) -> i64 {
-    let graph: i64 = read_state_cell(st.move_flow)
+    let graph: i64 = st_slot(st, ST_MOVE_FLOW)
     if graph == 0 {
         return 0
     }
@@ -599,7 +599,7 @@ fn flow_defer_finish(st: CompilerState, cleanup: i64) {
     if cleanup == 0 {
         return
     }
-    let graph: i64 = read_state_cell(st.move_flow)
+    let graph: i64 = st_slot(st, ST_MOVE_FLOW)
     let exit: i64 = flow_label(st)
     flow_step(st, exit)
     ivec_set(cleanup, 1, exit)
@@ -615,7 +615,7 @@ fn flow_defer_finish(st: CompilerState, cleanup: i64) {
         ivec_set(cleanups, count, cleanup)
     }
     ivec_set(graph, 6, count + 1)
-    if st.collect_bmeta_cleanup { ivec_set(graph, 16, 1) }
+    if st_flag(st, ST_COLLECT_BMETA_CLEANUP) { ivec_set(graph, 16, 1) }
 }
 
 fn flow_defer_is_error_only(cleanup: i64) -> bool {
@@ -623,14 +623,14 @@ fn flow_defer_is_error_only(cleanup: i64) -> bool {
 }
 
 fn flow_capture_assignment(st: CompilerState, id: i64) {
-    let graph = read_state_cell(st.move_flow)
+    let graph = st_slot(st, ST_MOVE_FLOW)
     if graph != 0 && id >= 0 {
-        flow_capture_read(graph, id, ivec_get(st.var_positions, id))
+        flow_capture_read(graph, id, ivec_get(st_slot(st, ST_VAR_POSITIONS), id))
     }
 }
 
 fn flow_run_defers_for(st: CompilerState, base: i64, reason: i64) {
-    let graph = read_state_cell(st.move_flow)
+    let graph = st_slot(st, ST_MOVE_FLOW)
     let cleanups = ivec_get(graph, 5)
     if reason == HIR_EXIT_TRAP && ivec_get(graph, 7) != 0 {
         flow_note_cleanup_gap(st, -1)
@@ -643,7 +643,7 @@ fn flow_run_defers_for(st: CompilerState, base: i64, reason: i64) {
         if !on_error || reason != HIR_EXIT_NORMAL {
             let op = if on_error && reason == FLOW_EXIT_UNKNOWN { 12 } else { 5 }
             let node = flow_node(graph, op, cleanup, -1)
-            if st.collect_bmeta_cleanup {
+            if st_flag(st, ST_COLLECT_BMETA_CLEANUP) {
                 let _reason = ivec_push(ivec_get(ivec_get(graph, 0), node), reason)
             }
             flow_step(st, node)
@@ -658,7 +658,7 @@ fn flow_run_defers(st: CompilerState, base: i64) {
 fn flow_scope_exit_for(st: CompilerState, base: i64, reason: i64) {
     if flow_defer_count(st) > base {
         flow_run_defers_for(st, base, reason)
-        ivec_set(read_state_cell(st.move_flow), 6, base)
+        ivec_set(st_slot(st, ST_MOVE_FLOW), 6, base)
     }
 }
 
@@ -678,7 +678,7 @@ struct MoveAnalysis {
 fn report_move_failure(st: CompilerState, analysis: MoveAnalysis, pos: i64, code: String, message: String) {
     if !contains_number(analysis.reported, pos) {
         let _reported: i64 = ivec_push(analysis.reported, pos)
-        let suffix = if analysis.binding >= 0 && ivec_get(st.tok_kinds, analysis.binding) == 1 {
+        let suffix = if analysis.binding >= 0 && ivec_get(st_slot(st, ST_TOK_KINDS), analysis.binding) == 1 {
             " `" + token_text(st, analysis.binding) + "`"
         } else { "" }
         report_error_at(st, pos, code, message + suffix)
@@ -741,7 +741,7 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
             let target = ivec_get(node, 1)
             let leaves = op == 6 && target == analysis.binding
             let replaces = op == FLOW_OP_DROP_REPLACE && target == analysis.drop
-            if moved == 0 && (leaves || replaces || (op == FLOW_OP_CLEANUP_GAP && read_state_cell(st.unwind_defers) != 0)) {
+            if moved == 0 && (leaves || replaces || (op == FLOW_OP_CLEANUP_GAP && st_slot(st, ST_UNWIND_DEFERS) != 0)) {
                 let _live = ivec_push(analysis.reported, pos)
             }
             if leaves || (op == FLOW_OP_DROP_DISARM && target == analysis.drop) { states = 2 }
@@ -829,8 +829,8 @@ fn check_move_binding(st: CompilerState, graph: i64, binding: i64, obligation: i
     if ivec_len(analysis.reported) == 0 {
         // Only ordinary local flags guard inline drops. Unwind callbacks
         // own their cleanup separately and must remain intact.
-        if read_state_cell(st.unwind_defers) == 0 {
-            st.disarmed_drop_flags.push(svec_get(ivec_get(drop, 1), ivec_get(drop, 2) + 1))
+        if st_slot(st, ST_UNWIND_DEFERS) == 0 {
+            st_disarmed_drop_flags(st).push(svec_get(ivec_get(drop, 1), ivec_get(drop, 2) + 1))
         }
         return
     }
@@ -843,18 +843,18 @@ fn check_move_binding(st: CompilerState, graph: i64, binding: i64, obligation: i
 // The move graph records actual source exits. It does not model unwind from
 // a potentially suspending call, so a live cleanup there leaves a gap.
 fn flow_note_cleanup_gap(st: CompilerState, pos: i64) {
-    let graph = read_state_cell(st.move_flow)
+    let graph = st_slot(st, ST_MOVE_FLOW)
     if graph == 0 { return }
-    let unwind = read_state_cell(st.unwind_defers) != 0 && ivec_len(ivec_get(graph, 17)) > 0
-    if !unwind && (!st.collect_bmeta_cleanup || (flow_defer_count(st) == 0 && ivec_get(graph, 7) == 0)) { return }
+    let unwind = st_slot(st, ST_UNWIND_DEFERS) != 0 && ivec_len(ivec_get(graph, 17)) > 0
+    if !unwind && (!st_flag(st, ST_COLLECT_BMETA_CLEANUP) || (flow_defer_count(st) == 0 && ivec_get(graph, 7) == 0)) { return }
     flow_step(st, flow_node(graph, FLOW_OP_CLEANUP_GAP, -1, pos))
 }
 
 // Project the source CFG into the common cleanup query before the frontend
 // discards it. Detached defer bodies are reachable through cleanup calls.
 fn flow_publish_cleanup_facts(st: CompilerState, graph: i64) {
-    let scope = read_state_cell(st.effect_scope)
-    if scope == 0 || ivec_get(graph, 16) == 0 || read_state_cell(st.suppress_diagnostics) != 0 { return }
+    let scope = st_slot(st, ST_EFFECT_SCOPE)
+    if scope == 0 || ivec_get(graph, 16) == 0 || st_slot(st, ST_SUPPRESS_DIAGNOSTICS) != 0 { return }
     let nodes = ivec_get(graph, 0)
     let edges = ivec_get(graph, 1)
     let cfg = hir_cfg_new()
@@ -879,14 +879,14 @@ fn flow_publish_cleanup_facts(st: CompilerState, graph: i64) {
             edge = ivec_get(edges, edge)
         }
     }
-    let mut effect = st.effect_nodes.index_get(scope - 1)
+    let mut effect = st_effect_nodes(st).index_get(scope - 1)
     effect.cleanup_edges = hir_query_cleanup_edges(cfg)
-    let _stored = st.effect_nodes.set(scope - 1, effect)
+    let _stored = st_effect_nodes(st).set(scope - 1, effect)
     hir_cfg_destroy(cfg)
 }
 
 fn move_flow_finish(st: CompilerState) {
-    let graph: i64 = read_state_cell(st.move_flow)
+    let graph: i64 = st_slot(st, ST_MOVE_FLOW)
     let moved: i64 = ivec_get(graph, 2)
     let mut i: i64 = 0
     while i < ivec_len(moved) {
@@ -900,5 +900,5 @@ fn move_flow_finish(st: CompilerState) {
     }
     flow_publish_cleanup_facts(st, graph)
     hir_lint_finish_flow(st, graph)
-    write_state_cell(st.move_flow, 0)
+    st_set_slot(st, ST_MOVE_FLOW, 0)
 }

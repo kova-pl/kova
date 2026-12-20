@@ -44,8 +44,8 @@ fn serial_perf(lint_mode: bool) -> SerialPerf {
     }
 }
 
-fn serial_origin_key(scope: StateCell, position: i64) -> String {
-    return f"{read_state_cell(scope)}:{position}"
+fn serial_origin_key(scope: i64, position: i64) -> String {
+    return f"{scope}:{position}"
 }
 
 fn serial_place_origin(st: CompilerState, perf: SerialPerf, value: String) -> SerialOrigin {
@@ -53,17 +53,17 @@ fn serial_place_origin(st: CompilerState, perf: SerialPerf, value: String) -> Se
     // other than a named place or projection leave provenance unknown.
     let binding = operand_binding(st, value, true)
     if binding < 0 || var_mutable(st, binding) { return SerialOrigin {} }
-    let position = ivec_get(st.var_positions, binding)
-    let origin = perf.origins.get(serial_origin_key(st.suspend_scope, position)) ??
+    let position = ivec_get(st_slot(st, ST_VAR_POSITIONS), binding)
+    let origin = perf.origins.get(serial_origin_key(st_slot(st, ST_SUSPEND_SCOPE), position)) ??
         SerialOrigin { root: position }
     return if perf.released.contains(origin.root) { SerialOrigin { root: origin.root } } else { origin }
 }
 
 fn serial_observe_call(st: CompilerState, pos: i64, callee: i64, operands: i64, expression: String) {
-    let Some(perf) = st.serial_perf else { return }
+    let Some(perf) = st_serial_perf(st) else { return }
     let active = read_state_cell(perf.active)
-    if active < 0 || callee < 0 || read_state_cell(st.return_ty) == -2 { return }
-    let declaration = ivec_get(st.fn_positions, callee)
+    if active < 0 || callee < 0 || st_slot(st, ST_RETURN_TY) == -2 { return }
+    let declaration = ivec_get(st_slot(st, ST_FN_POSITIONS), callee)
     if !bundled_effect_declaration(st, declaration) { return }
     let method = token_text(st, declaration)
     let instance = has_receiver(st, callee)
@@ -106,7 +106,7 @@ fn serial_observe_call(st: CompilerState, pos: i64, callee: i64, operands: i64, 
 }
 
 fn serial_observe_try(st: CompilerState, operand: String, result: String) {
-    let Some(perf) = st.serial_perf else { return }
+    let Some(perf) = st_serial_perf(st) else { return }
     let active = read_state_cell(perf.active)
     if active < 0 { return }
     let mut call = perf.calls.index_get(active)
@@ -117,16 +117,16 @@ fn serial_observe_try(st: CompilerState, operand: String, result: String) {
 }
 
 fn serial_observe_value(st: CompilerState, value: String, binding: i64) {
-    let Some(perf) = st.serial_perf else { return }
+    let Some(perf) = st_serial_perf(st) else { return }
     let active = read_state_cell(perf.active)
     if active < 0 { return }
     let mut call = perf.calls.index_get(active)
     if binding >= 0 && !var_mutable(st, binding) {
-        let root = ivec_get(st.var_positions, binding)
+        let root = ivec_get(st_slot(st, ST_VAR_POSITIONS), binding)
         call.output = root
         let origin = if call.fresh && call.expression == value { SerialOrigin { root: root, fresh: true } }
             else { serial_place_origin(st, perf, value) }
-        let _prior = perf.origins.insert(serial_origin_key(st.suspend_scope, root),
+        let _prior = perf.origins.insert(serial_origin_key(st_slot(st, ST_SUSPEND_SCOPE), root),
             if origin.root < 0 { SerialOrigin { root: root } } else { origin })
     }
     // A candidate must be the entire expression. Hidden calls, catch
@@ -136,9 +136,9 @@ fn serial_observe_value(st: CompilerState, value: String, binding: i64) {
 }
 
 fn serial_parse_stmt(st: CompilerState, allow_tail: bool, previous: SerialHirCall) -> (String, SerialHirCall) {
-    let Some(perf) = st.serial_perf else { return (parse_stmt(st, allow_tail), SerialHirCall {}) }
+    let Some(perf) = st_serial_perf(st) else { return (parse_stmt(st, allow_tail), SerialHirCall {}) }
     let parent = read_state_cell(perf.active)
-    if bundled_effect_declaration(st, cur_pos(st)) || read_state_cell(st.suppress_diagnostics) != 0 {
+    if bundled_effect_declaration(st, cur_pos(st)) || st_slot(st, ST_SUPPRESS_DIAGNOSTICS) != 0 {
         write_state_cell(perf.active, -1)
         let value = parse_stmt(st, allow_tail)
         write_state_cell(perf.active, parent)
@@ -158,19 +158,19 @@ fn serial_parse_stmt(st: CompilerState, allow_tail: bool, previous: SerialHirCal
 }
 
 fn serial_suspend_diagnostics(st: CompilerState) {
-    let Some(perf) = st.serial_perf else { return }
+    let Some(perf) = st_serial_perf(st) else { return }
     let emitted = HashMap[i64, bool].new()
     defer emitted.drop()
     for pair in perf.pairs {
         let first = pair.first
         let pos = pair.second.pos
-        if emitted.get(pos).is_some() || !contains_number(st.suspend_roots, first.callee) ||
-            !contains_number(st.suspend_roots, pair.second.callee) { continue }
+        if emitted.get(pos).is_some() || !contains_number(st_slot(st, ST_SUSPEND_ROOTS), first.callee) ||
+            !contains_number(st_slot(st, ST_SUSPEND_ROOTS), pair.second.callee) { continue }
         let _prior = emitted.insert(pos, true)
         let code = if perf.lint_mode { "W1212" } else { "KOV-PERF-004" }
-        let file = svec_get(st.tok_files, pos)
+        let file = svec_get(st_slot(st, ST_TOK_FILES), pos)
         let line = token_line(st, pos)
-        let col = ivec_get(st.tok_cols, pos)
+        let col = ivec_get(st_slot(st, ST_TOK_COLS), pos)
         let message = f"accidental_serial_suspend: independent suspension follows line {token_line(st, first.pos)}. Consider std.task.par."
         if !perf.lint_mode || lint_should_emit(st, "accidental_serial_suspend", file, line, col, message) {
             save_diagnostic(st, "warning", code, file, line, col, str_len(token_text(st, pos)), message)

@@ -41,20 +41,20 @@ fn pir_effect_diagnostic(effects: u64) -> String {
 
 fn stage1_pir_contracts(st: CompilerState) -> Vec[PirEffectContract] {
     let contracts = Vec[PirEffectContract].new()
-    for id in 0..svec_len(st.fn_names) {
-        let flags = ivec_get(st.fn_flags, id)
-        let node = ivec_get(st.fn_effect_nodes, id)
+    for id in 0..svec_len(st_slot(st, ST_FN_NAMES)) {
+        let flags = ivec_get(st_slot(st, ST_FN_FLAGS), id)
+        let node = ivec_get(st_slot(st, ST_FN_EFFECT_NODES), id)
         // Source contract checking assumes unannotated FFI can suspend. PIR
         // suspension follows the lowered calls and explicit KIR annotations.
-        let symbol = kir_function_name(st, svec_get(st.fn_names, id))
+        let symbol = kir_function_name(st, svec_get(st_slot(st, ST_FN_NAMES), id))
         let declared_roots = if node > 0 {
             // PIR has its own effect encoding. Translate I/O at the boundary.
-            let mask = st.effect_nodes.index_get(node - 1).mask
+            let mask = st_effect_nodes(st).index_get(node - 1).mask
             let io = if (mask & BODY_EFFECT_IO) != 0 { PIR_EFFECT_IO } else { 0 }
             builtin.bitcast[u64](mask & ~BODY_EFFECT_IO) & ~PIR_EFFECT_SUSPEND | io
         } else { 0 }
         let roots = declared_roots | (if is_suspend_primitive(symbol) { PIR_EFFECT_SUSPEND } else { 0 })
-        let pos = ivec_get(st.fn_positions, id)
+        let pos = ivec_get(st_slot(st, ST_FN_POSITIONS), id)
         let forbidden = if pos >= 0 && !bundled_effect_declaration(st, pos) {
             builtin.bitcast[u64](effect_mask(flags)) & (PIR_EFFECT_ALLOC | PIR_EFFECT_SUSPEND)
         } else { 0 }
@@ -86,11 +86,11 @@ fn stage1_pir_check_context(st: CompilerState) -> PirCheckContext {
         if is_view_struct(st, ty) { views.push(aggregate_name(st, ty)) }
     }
     let sources = Vec[PirCheckSource].new()
-    for mapping in st.kir_source_paths {
+    for mapping in st_kir_source_paths(st) {
         sources.push(PirCheckSource { display: mapping.key, kir_path: mapping.value })
     }
     return PirCheckContext {
-        disarmed_drop_flags: st.disarmed_drop_flags, views: views, sources: sources, contracts: stage1_pir_contracts(st), frontend_bodies: st.hir_frontend_bodies,
+        disarmed_drop_flags: st_disarmed_drop_flags(st), views: views, sources: sources, contracts: stage1_pir_contracts(st), frontend_bodies: st_hir_frontend_bodies(st),
     }
 }
 
@@ -113,12 +113,12 @@ fn stage1_build_pir_source(st: CompilerState, mut source: LkpBodySource, fallbac
             contracts.drop()
         }
     }
-    stage_mem_mark(st.trace_memory, "kir_verify_borrow_parse_scratch")
-    defer stage_mem_mark(st.trace_memory, "kir_verify_borrow_walk_scratch")
+    stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "kir_verify_borrow_parse_scratch")
+    defer stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "kir_verify_borrow_walk_scratch")
     let views = HashSet[String].create()
     defer views.drop()
     for name in inputs.views { let _view = views.insert(name) }
-    let reads: Option[Vec[KpirDeclarationRead]] = if let Some(capture) = st.kpir_read_capture { Some(capture.rows) } else { None }
+    let reads: Option[Vec[KpirDeclarationRead]] = if let Some(capture) = st_kpir_read_capture(st) { Some(capture.rows) } else { None }
     let disarmed = HashSet[String].create()
     defer disarmed.drop()
     if !inputs.disarmed_drop_flags.is_empty() {
@@ -126,7 +126,7 @@ fn stage1_build_pir_source(st: CompilerState, mut source: LkpBodySource, fallbac
         source.disarmed_drop_flags = Some(disarmed)
     }
     let (pir, verification) = try lkp_pir_build_source_with_mode(source, fallback, views, inputs.contracts, reads, mode)
-    if st.trace_memory {
+    if st_flag(st, ST_TRACE_MEMORY) {
         if source.frontend_body_count(false) > 0 { stage_mem_mark(true, "frontend_typed_hir_to_pir") }
         if source.frontend_body_count(true) > 0 {
             stage_mem_mark(true, "frontend_typed_hir_without_kir")
@@ -168,7 +168,7 @@ fn stage1_open_pir_source(st: CompilerState, text: String, forms: Option[Vec[Str
 
 fn stage1_open_pir(st: CompilerState, text: String, forms: Option[Vec[String]], fallback: String,
                    facts: Option[PirCheckContext], mode: PirBuildMode) -> Result[PirModule, String] {
-    let frontend = if let Some(check) = facts { check.frontend_bodies } else { st.hir_frontend_bodies }
+    let frontend = if let Some(check) = facts { check.frontend_bodies } else { st_hir_frontend_bodies(st) }
     return lkp_with_frontend_body_source[PirModule](text, forms, frontend, |source: LkpBodySource| -> Result[PirModule, String] {
         return stage1_build_pir_source(st, source, fallback, facts, mode)
     })

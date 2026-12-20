@@ -243,19 +243,19 @@ fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_re
 
 fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_result_only: bool,
                    build_timings: Option[HostBuildTimings], check: Option[KirCheckOutput]) -> String {
-    defer stage_mem_mark(st.trace_memory, "compile_program_to_kir")
+    defer stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "compile_program_to_kir")
     if let Some(output) = check {
-        if output.retain { st.kir_check_lines = Some(output.body) }
-        write_state_cell(st.kir_buf, 0)
+        if output.retain { st_set_kir_check_lines(st, Some(output.body)) }
+        st_set_slot(st, ST_KIR_BUF, 0)
         if timings != 0 { ivec_set(timings, 15, 1) }
     }
     // Materialization keeps source anchors for verification and diagnostics.
-    write_state_cell(st.emit_kir_locs, 1)
-    if read_state_cell(st.structured_output) != 0 && read_state_cell(st.check_only) == 0 {
+    st_set_slot(st, ST_EMIT_KIR_LOCS, 1)
+    if st_slot(st, ST_STRUCTURED_OUTPUT) != 0 && st_slot(st, ST_CHECK_ONLY) == 0 {
         // The line sink has no buffer handle. Nested expression captures
         // still have handles and attach their facts with the enclosing form.
-        write_state_cell(st.snapshot_body_buffer,
-            if check == None { read_state_cell(st.kir_buf) } else { -1 })
+        st_set_slot(st, ST_SNAPSHOT_BODY_BUFFER,
+            if check == None { st_slot(st, ST_KIR_BUF) } else { -1 })
     }
     collect_lazy_imports(st)
     index_package_imports(st)
@@ -266,10 +266,10 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     register_builtin(st, "print_bool", 3, 2, -1)
     register_builtin(st, "print_f64", 3, 4, -1)
     install_drop_prelude(st, starts)
-    let declarations: i64 = st.declarations
+    let declarations: i64 = st_slot(st, ST_DECLARATIONS)
     let tests: i64 = ivec_new()
     let mut i: i64 = 0
-    write_state_cell(st.annotation_name_pass, 1)
+    st_set_slot(st, ST_ANNOTATION_NAME_PASS, 1)
     while i < ivec_len(starts) {
         collect_aggregate_names(st, ivec_get(starts, i))
         i += 1
@@ -277,10 +277,10 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     if error_count(st) != 0 {
         return ""
     }
-    write_state_cell(st.drop_trait, lookup_trait(st, package_symbol("std.prelude", "Drop")))
+    st_set_slot(st, ST_DROP_TRAIT, lookup_trait(st, package_symbol("std.prelude", "Drop")))
     install_trap_types(st, starts)
     enable_unwind_defers(st)
-    write_state_cell(st.annotation_name_pass, 0)
+    st_set_slot(st, ST_ANNOTATION_NAME_PASS, 0)
     validate_package_annotations(st)
     install_format_traits(st, starts)
     i = 0
@@ -306,11 +306,11 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     if error_count(st) != 0 {
         return ""
     }
-    write_state_cell(st.drop_template, lookup_function_template(st, package_symbol("std.prelude", "drop")))
+    st_set_slot(st, ST_DROP_TEMPLATE, lookup_function_template(st, package_symbol("std.prelude", "drop")))
     validate_selective_package_imports(st)
     check_generic_definitions(st)
     validate_pending_struct_defaults(st)
-    stage_mem_mark(st.trace_memory, "parse_declarations")
+    stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "parse_declarations")
     if error_count(st) != 0 {
         return ""
     }
@@ -322,7 +322,7 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     validate_schema_applications(st)
     generate_recipes(st)
     process_trait_impls(st, false)
-    stage_mem_mark(st.trace_memory, "prepare_declarations")
+    stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "prepare_declarations")
     if error_count(st) != 0 {
         return ""
     }
@@ -343,12 +343,12 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
         i += 1
     }
     validate_pending_arena_escapes(st)
-    stage_mem_mark(st.trace_memory, "emit_declaration")
+    stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "emit_declaration")
     if error_count(st) == 0 {
         validate_body_effects(st)
         validate_thread_local_effects(st)
     }
-    stage_mem_mark(st.trace_memory, "validate_body_effects")
+    stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "validate_body_effects")
     if error_count(st) != 0 {
         return ""
     }
@@ -364,14 +364,14 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     process_trait_impls(st, true)
     emit_dyn_vtables(st)
     i = 0
-    while i < svec_len(st.closure_functions) {
-        if let Some(pos) = st.closure_function_positions.get(i) { emit_kir_location(st, pos) }
-        emit_line(st, svec_get(st.closure_functions, i))
+    while i < svec_len(st_slot(st, ST_CLOSURE_FUNCTIONS)) {
+        if let Some(pos) = st_closure_function_positions(st).get(i) { emit_kir_location(st, pos) }
+        emit_line(st, svec_get(st_slot(st, ST_CLOSURE_FUNCTIONS), i))
         i += 1
     }
     emit_value_equality_functions(st)
     check_with_err_suspension(st)
-    if st.hir_lint_findings.is_some() { lint_blocking_calls(st) }
+    if st_hir_lint_findings(st).is_some() { lint_blocking_calls(st) }
     if error_count(st) == 0 { serial_suspend_diagnostics(st) }
     emit_manager_ffi_externs(st)
     emit_isolate_runtime(st)
@@ -381,29 +381,29 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     emit_fixed_array_accessors(st)
     emit_fixed_array_writers(st)
     let program = if let Some(output) = check {
-        if output.retain { st.kir_check_lines = Some(output.header) }
+        if output.retain { st_set_kir_check_lines(st, Some(output.header)) }
         ""
     } else {
-        let body = buf_as_str(read_state_cell(st.kir_buf))
-        write_state_cell(st.kir_buf, buf_new())
+        let body = buf_as_str(st_slot(st, ST_KIR_BUF))
+        st_set_slot(st, ST_KIR_BUF, buf_new())
         body
     }
-    if read_state_cell(st.snapshot_body_buffer) > 0 {
-        write_state_cell(st.snapshot_body_buffer, read_state_cell(st.kir_buf))
+    if st_slot(st, ST_SNAPSHOT_BODY_BUFFER) > 0 {
+        st_set_slot(st, ST_SNAPSHOT_BODY_BUFFER, st_slot(st, ST_KIR_BUF))
     }
     emit_line(st, "KIR 2")
     emit_aggregate_declarations(st)
     emit_thread_local_declarations(st)
-    if read_state_cell(st.island_header_used) != 0 {
+    if st_slot(st, ST_ISLAND_HEADER_USED) != 0 {
         emit_line(st, "STRUCT_C $island.header [ mode:i32 owner:u64 manager:i64 ]")
     }
-    if read_state_cell(st.island_evacuation_used) != 0 && lookup_fn(st, "keel_mem_current") < 0 {
+    if st_slot(st, ST_ISLAND_EVACUATION_USED) != 0 && lookup_fn(st, "keel_mem_current") < 0 {
         emit_line(st, "EXT keel_mem_current ptr_mut:void")
     }
     emit_dyn_contracts(st)
     i = 0
-    while i < svec_len(st.closure_structs) {
-        emit_line(st, svec_get(st.closure_structs, i))
+    while i < svec_len(st_slot(st, ST_CLOSURE_STRUCTS)) {
+        emit_line(st, svec_get(st_slot(st, ST_CLOSURE_STRUCTS), i))
         i += 1
     }
     // Header helpers can precede the first user function. Give synthetic
@@ -413,15 +413,15 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     emit_select_runtime(st)
     // The program's finalized forms were already recorded before the header.
     if error_count(st) != 0 { return "" }
-    write_state_cell(st.snapshot_body_complete, 1)
+    st_set_slot(st, ST_SNAPSHOT_BODY_COMPLETE, 1)
     if let Some(_) = check {
         if timings != 0 { timing_mark(build_timings, timings, 5) }
         return "checked"
     }
-    buf_push_str(read_state_cell(st.kir_buf), program)
+    buf_push_str(st_slot(st, ST_KIR_BUF), program)
     if timings != 0 { timing_mark(build_timings, timings, 5) }
-    let kir = buf_as_str(read_state_cell(st.kir_buf))
-    return if check_result_only { kir } else { kir_deduplicate_locations(kir, st.trace_memory) }
+    let kir = buf_as_str(st_slot(st, ST_KIR_BUF))
+    return if check_result_only { kir } else { kir_deduplicate_locations(kir, st_flag(st, ST_TRACE_MEMORY)) }
 }
 
 // ── CLI Driver ────────────────────────────────────────────────────────────────
@@ -571,8 +571,8 @@ fn wasm_package_contracts(st: CompilerState) -> String {
     let seen = sym_index_new()
     let out = buf_new()
     let mut i = 0
-    while i < svec_len(st.module_packages) {
-        let name = svec_get(st.module_packages, i)
+    while i < svec_len(st_slot(st, ST_MODULE_PACKAGES)) {
+        let name = svec_get(st_slot(st, ST_MODULE_PACKAGES), i)
         if !str_eq(name, "") && !str_starts_with(name, "std.") && sym_index_find(seen, name) < 0 {
             sym_index_insert(seen, name, i)
             let metadata = canonical_bmeta_with(st, i, 0, false)
@@ -606,7 +606,7 @@ fn stage1_c_alignment(st: CompilerState, subject: i64) -> i64 {
 
 fn stage1_emit_c_header(st: CompilerState, kir: String, output: String) -> Result[void, String] {
     return lkp_with_body_source[void](kir, None, |source: LkpBodySource| -> Result[void, String] {
-        let pir = try stage1_verify_pir_source(st, source, svec_get(st.snapshot_files, 0), None)
+        let pir = try stage1_verify_pir_source(st, source, svec_get(st_slot(st, ST_SNAPSHOT_FILES), 0), None)
         defer pir.destroy()
         return stage1_write_c_header(st, source.declarations(), pir, output)
     })
@@ -632,7 +632,7 @@ fn stage1_write_c_header(st: CompilerState, declarations: LkpModule, pir: PirMod
     let seen = sym_index_new()
     let record_types = ivec_new()
     let mut ty = first_aggregate_type()
-    while ty < first_aggregate_type() + ivec_len(st.aggregates) {
+    while ty < first_aggregate_type() + ivec_len(st_slot(st, ST_AGGREGATES)) {
         if aggregate_kind(st, ty) == AGG_C_STRUCT {
             if c_records.contains(aggregate_name(st, ty)) {
                 let _added = ivec_push(record_types, ty)
@@ -667,8 +667,8 @@ fn stage1_write_c_header(st: CompilerState, declarations: LkpModule, pir: PirMod
         }
         records.push(CHeaderRecord { name: aggregate_name(st, ty), fields: fields, repr_c: true })
     }
-    for i in 0..ivec_len(st.declarations) {
-        let declaration = ivec_get(st.declarations, i)
+    for i in 0..ivec_len(st_slot(st, ST_DECLARATIONS)) {
+        let declaration = ivec_get(st_slot(st, ST_DECLARATIONS), i)
         let id = ivec_get(declaration, 0)
         let annotation = function_annotation(st, id, "export")
         if annotation == 0 { continue }
@@ -717,12 +717,12 @@ fn stage1_replay_progressive_lints(st: CompilerState, file: String, output: Vec[
 
 fn stage1_progressive_lints(st: CompilerState, output: Vec[DriverToolDiagnostic], cache: Option[DriverLintSourceCache]) {
     let mut index = 0
-    while index < svec_len(st.snapshot_files) {
-        let file = svec_get(st.snapshot_files, index)
+    while index < svec_len(st_slot(st, ST_SNAPSHOT_FILES)) {
+        let file = svec_get(st_slot(st, ST_SNAPSHOT_FILES), index)
         if let Some(shared) = cache {
             // Snapshot paths are relative to the entry directory. Independent
             // packages can both contain a file named e.g. "main.kova".
-            let absolute = driver_graph_path(host_path_dirname(st.lint_entry), file)
+            let absolute = driver_graph_path(host_path_dirname(st_lint_entry(st)), file)
             let key = driver_lint_key_part(absolute)
             if shared.files.get(key).is_none() {
                 let arena = shared.arena
@@ -745,7 +745,7 @@ fn stage1_lint_snapshot(st: CompilerState, path: String) -> String {
     let progressive = Vec[DriverToolDiagnostic].new()
     defer progressive.drop()
     stage1_progressive_lints(st, progressive, None)
-    let perf = if read_state_cell(st.perf_lint_sites) != 0 && error_count(st) == 0 {
+    let perf = if st_slot(st, ST_PERF_LINT_SITES) != 0 && error_count(st) == 0 {
         let sites = Vec[DriverToolDiagnostic].new()
         defer sites.drop()
         stage1_perf_copy_lints(st, path, sites)
@@ -759,12 +759,12 @@ fn stage1_lint_snapshot(st: CompilerState, path: String) -> String {
 // loaded siblings. Path-only embedders still receive one call per input.
 fn stage1_lint_package(st: CompilerState, path: String, shared: DriverLintSourceCache) -> i64 {
     let directory = host_path_dirname(path)
-    let owner = svec_get(st.module_packages, 0)
+    let owner = svec_get(st_slot(st, ST_MODULE_PACKAGES), 0)
     let targets = sym_index_new()
-    for i in 0..svec_len(st.snapshot_files) {
-        let record = ivec_get(st.snapshot_file_records, i)
+    for i in 0..svec_len(st_slot(st, ST_SNAPSHOT_FILES)) {
+        let record = ivec_get(st_slot(st, ST_SNAPSHOT_FILE_RECORDS), i)
         if svec_get(ivec_get(record, 0), 1) != owner { continue }
-        let file = svec_get(st.snapshot_files, i)
+        let file = svec_get(st_slot(st, ST_SNAPSHOT_FILES), i)
         let member = driver_graph_path(directory, file)
         if host_path_dirname(member) != directory || !driver_source_file(member) { continue }
         shared.members.push(member)
@@ -777,7 +777,7 @@ fn stage1_lint_context(st: CompilerState, path: String, output: DriverLintAnalys
     hir_modal_check_trap_decisions(st)
     let findings = output.findings
     let body = snapshot_body_facts(st, false)
-    let perf = read_state_cell(st.perf_lint_sites) != 0 && error_count(st) == 0
+    let perf = st_slot(st, ST_PERF_LINT_SITES) != 0 && error_count(st) == 0
     if perf { stage1_perf_copy_lints(st, path, findings) }
     stage1_progressive_lints(st, findings, output.source_cache)
     hir_lint_collect(st, findings)
@@ -805,26 +805,27 @@ fn stage1_analyze_project(entry_path: String, project: i64, overlay_handle: i64,
     let want_lints = include_lints % 2 != 0
     let is_check_only = (include_lints / 2) % 2 != 0
     let mut st: CompilerState = st_new(false)
-    write_state_cell(st.check_only, flag(is_check_only))
-    write_state_cell(st.structured_output, flag(!is_check_only || want_lints))
-    write_state_cell(st.json_diagnostics, 1)
-    write_state_cell(st.overlay_handle, overlay_handle)
-    write_state_cell(st.snapshot_schema, 2)
+    defer st_free(st)
+    st_set_slot(st, ST_CHECK_ONLY, flag(is_check_only))
+    st_set_slot(st, ST_STRUCTURED_OUTPUT, flag(!is_check_only || want_lints))
+    st_set_slot(st, ST_JSON_DIAGNOSTICS, 1)
+    st_set_slot(st, ST_OVERLAY_HANDLE, overlay_handle)
+    st_set_slot(st, ST_SNAPSHOT_SCHEMA, 2)
     if want_lints { st = hir_lint_enable(st) }
     if include_lints == 5 || include_lints == 13 {
-        st.lint_package_unit = true
-        st.lint_entry = entry_path
-        st.serial_perf = Some(serial_perf(true))
+        st_set_flag(st, ST_LINT_PACKAGE_UNIT, true)
+        st_set_lint_entry(st, entry_path)
+        st_set_serial_perf(st, Some(serial_perf(true)))
     }
-    if include_lints == 13 { write_state_cell(st.perf_lint_sites, ivec_new()) }
+    if include_lints == 13 { st_set_slot(st, ST_PERF_LINT_SITES, ivec_new()) }
     // Backend snapshots use the same loader source identities as the compiled KIR.
-    write_state_cell(st.emit_kir_locs, flag(include_kir_paths || want_lints && st.lint_package_unit))
+    st_set_slot(st, ST_EMIT_KIR_LOCS, flag(include_kir_paths || want_lints && st_flag(st, ST_LINT_PACKAGE_UNIT)))
     let starts: i64 = ivec_new()
     if load_program(st, entry_path, starts, project) {
         if let Some(output) = lint_output {
             if let Some(shared) = output.source_cache {
-                if svec_len(st.module_packages) > 0 {
-                    st.lint_target_files = stage1_lint_package(st, entry_path, shared)
+                if svec_len(st_slot(st, ST_MODULE_PACKAGES)) > 0 {
+                    st_set_slot(st, ST_LINT_TARGET_FILES, stage1_lint_package(st, entry_path, shared))
                 }
             }
         }

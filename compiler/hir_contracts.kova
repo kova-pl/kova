@@ -14,7 +14,7 @@ import std.mem.{ByteSize, ArenaMgr, __current_arena}
 fn hir_contract_legacy(st: CompilerState, entry: i64) -> bool {
     let first = ivec_get(entry, 1)
     return ivec_get(entry, 2) == first + 3 && token_text(st, first) == "expr" &&
-        ivec_get(st.tok_kinds, first + 1) == TOK_COLON && ivec_get(st.tok_kinds, first + 2) == TOK_STR
+        ivec_get(st_slot(st, ST_TOK_KINDS), first + 1) == TOK_COLON && ivec_get(st_slot(st, ST_TOK_KINDS), first + 2) == TOK_STR
 }
 
 fn hir_contract_syntax(st: CompilerState, entry: i64) -> bool {
@@ -25,7 +25,7 @@ fn hir_contract_syntax(st: CompilerState, entry: i64) -> bool {
         return false
     }
     for pos in first..end {
-        let kind = ivec_get(st.tok_kinds, pos)
+        let kind = ivec_get(st_slot(st, ST_TOK_KINDS), pos)
         let word = if kind == TOK_IDENT { token_text(st, pos) } else { "" }
         if kind == TOK_LBRACE || kind == TOK_RBRACE || kind == TOK_SEMI || kind == TOK_AT ||
             kind == TOK_EQ || kind == TOK_PLUS_EQ || kind == TOK_MINUS_EQ ||
@@ -47,7 +47,7 @@ fn hir_contract_check_call(st: CompilerState, pos: i64, id: i64) {
         report_error_at(st, pos, "E0988", "contract requires a resolved function")
         return
     }
-    let flags = ivec_get(st.fn_flags, id)
+    let flags = ivec_get(st_slot(st, ST_FN_FLAGS), id)
     if is_extern_c(flags) || !has_decl_flag(flags, 32) || !has_decl_flag(flags, 128) ||
         has_decl_flag(flags, DECL_IO) || has_decl_flag(flags, DECL_EFFECTS_OF) {
         report_error_at(st, pos, "E0988", "contract can only call stateless @pure @no_suspend functions")
@@ -55,7 +55,7 @@ fn hir_contract_check_call(st: CompilerState, pos: i64, id: i64) {
     }
     let params = fn_param_types(st, id)
     for i in 0..ivec_len(params) {
-        if ivec_get(ivec_get(st.fn_param_mut, id), i) != 0 || ivec_get(ivec_get(st.fn_moves, id), i) != 0 {
+        if ivec_get(ivec_get(st_slot(st, ST_FN_PARAM_MUT), id), i) != 0 || ivec_get(ivec_get(st_slot(st, ST_FN_MOVES), id), i) != 0 {
             report_error_at(st, pos, "E0988", "contract calls cannot mutate or consume arguments")
             return
         }
@@ -95,23 +95,25 @@ fn hir_contract_expression(st: CompilerState, entry: i64, return_type: i64) -> S
     }
     defer fn_hir_arena.destroy()
     let declaration_arena = __current_arena()
-    let mut parsing = st
-    parsing.contract_declaration_arena = Some(declaration_arena)
-    let previous = read_state_cell(st.contract_context)
-    let previous_result = read_state_cell(st.contract_result_binding)
-    let flow = read_state_cell(st.move_flow)
-    let effects = read_state_cell(st.effect_scope)
+    let previous_decl_arena = st_contract_declaration_arena(st)
+    let parsing = st
+    st_set_contract_declaration_arena(parsing, Some(declaration_arena))
+    defer st_set_contract_declaration_arena(st, previous_decl_arena)
+    let previous = st_slot(st, ST_CONTRACT_CONTEXT)
+    let previous_result = st_slot(st, ST_CONTRACT_RESULT_BINDING)
+    let flow = st_slot(st, ST_MOVE_FLOW)
+    let effects = st_slot(st, ST_EFFECT_SCOPE)
     let old_exit = block_exits(st)
     let previous_ty = get_last_ty(st)
-    write_state_cell(st.move_flow, 0)
-    write_state_cell(st.effect_scope, 0)
-    write_state_cell(st.contract_context, if name == "ensures" { 2 } else { 1 })
-    write_state_cell(st.contract_result_binding, if result { vars } else { -1 })
+    st_set_slot(st, ST_MOVE_FLOW, 0)
+    st_set_slot(st, ST_EFFECT_SCOPE, 0)
+    st_set_slot(st, ST_CONTRACT_CONTEXT, if name == "ensures" { 2 } else { 1 })
+    st_set_slot(st, ST_CONTRACT_RESULT_BINDING, if result { vars } else { -1 })
     defer {
-        write_state_cell(st.contract_context, previous)
-        write_state_cell(st.contract_result_binding, previous_result)
-        write_state_cell(st.move_flow, flow)
-        write_state_cell(st.effect_scope, effects)
+        st_set_slot(st, ST_CONTRACT_CONTEXT, previous)
+        st_set_slot(st, ST_CONTRACT_RESULT_BINDING, previous_result)
+        st_set_slot(st, ST_MOVE_FLOW, flow)
+        st_set_slot(st, ST_EFFECT_SCOPE, effects)
         set_block_exit(st, old_exit)
         set_last_ty(st, previous_ty)
         restore_vars(st, vars)
@@ -124,22 +126,30 @@ fn hir_contract_expression(st: CompilerState, entry: i64, return_type: i64) -> S
         let value = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)
         fn_hir_arena.evacuate(value)
     }
-    if checked != "" && read_state_cell(st.analysis_site_index) != 0 {
-        let _saved = st.checked_contracts.insert(pos, checked)
+    if checked != "" && st_slot(st, ST_ANALYSIS_SITE_INDEX) != 0 {
+        let _saved = st_checked_contracts(st).insert(pos, checked)
     }
     return checked
 }
 
 fn hir_contract_parse(mut st: CompilerState, capture: HirFrontendCapture, first: i64,
                       end: i64, name: String) -> String {
-    st.hir_frontend_capture = Some(capture)
-    st.numeric_nodes = ivec_new()
-    st.kir_inline_location_files = 0
-    let previous_inline = read_state_cell(st.inline_mode)
+    let previous_capture = st_hir_frontend_capture(st)
+    let previous_numeric_nodes = st_slot(st, ST_NUMERIC_NODES)
+    let previous_inline_loc_files = st_slot(st, ST_KIR_INLINE_LOCATION_FILES)
+    st_set_hir_frontend_capture(st, Some(capture))
+    st_set_slot(st, ST_NUMERIC_NODES, ivec_new())
+    st_set_slot(st, ST_KIR_INLINE_LOCATION_FILES, 0)
+    defer {
+        st_set_hir_frontend_capture(st, previous_capture)
+        st_set_slot(st, ST_NUMERIC_NODES, previous_numeric_nodes)
+        st_set_slot(st, ST_KIR_INLINE_LOCATION_FILES, previous_inline_loc_files)
+    }
+    let previous_inline = st_slot(st, ST_INLINE_MODE)
     let previous_buffer = begin_capture(st)
-    write_state_cell(st.inline_mode, 1)
-    defer write_state_cell(st.inline_mode, previous_inline)
-    defer write_state_cell(st.kir_buf, previous_buffer)
+    st_set_slot(st, ST_INLINE_MODE, 1)
+    defer st_set_slot(st, ST_INLINE_MODE, previous_inline)
+    defer st_set_slot(st, ST_KIR_BUF, previous_buffer)
     set_pos(st, first)
     let before = error_count(st)
     let value = parse_expected(st, TY_BOOL)
@@ -153,7 +163,7 @@ fn hir_contract_parse(mut st: CompilerState, capture: HirFrontendCapture, first:
         report_error_at(st, first, "E0891", "unsupported expression in @" + name + " contract")
         return ""
     }
-    let prelude = buf_as_str(read_state_cell(st.kir_buf))
+    let prelude = buf_as_str(st_slot(st, ST_KIR_BUF))
     return if prelude == "" { value } else { kir_block(prelude, value) }
 }
 
@@ -179,13 +189,13 @@ fn hir_contracts_check(st: CompilerState, subject: i64, return_type: i64, statem
 }
 
 fn parse_contract_old(st: CompilerState, pos: i64) -> String {
-    if read_state_cell(st.contract_context) != 2 {
+    if st_slot(st, ST_CONTRACT_CONTEXT) != 2 {
         report_error_at(st, pos, "E0891", "`old(...)` requires an ensures clause and cannot be nested")
     }
-    let saved = read_state_cell(st.contract_context)
-    write_state_cell(st.contract_context, 1)
+    let saved = st_slot(st, ST_CONTRACT_CONTEXT)
+    st_set_slot(st, ST_CONTRACT_CONTEXT, 1)
     let value = parse_expected(st, -1)
-    write_state_cell(st.contract_context, saved)
+    st_set_slot(st, ST_CONTRACT_CONTEXT, saved)
     let _close = expect_kind(st, TOK_RPAREN, "`)` after old expression")
     return hir_frontend_unary(st, "(old " + value + ")", get_last_ty(st), "old", value)
 }

@@ -12,24 +12,24 @@ import std_import_hints
 // Import collection and lazy import resolution.
 fn collect_lazy_imports(st: CompilerState) {
     let mut index = 0
-    while index < ivec_len(st.lazy_import_positions) {
-        let start = ivec_get(st.lazy_import_positions, index)
+    while index < ivec_len(st_slot(st, ST_LAZY_IMPORT_POSITIONS)) {
+        let start = ivec_get(st_slot(st, ST_LAZY_IMPORT_POSITIONS), index)
         index += 1
         let module = token_package(st, start)
-        if module < 0 || !str_eq(svec_get(st.tok_files, start),
-            svec_get(st.tok_files, ivec_get(st.module_starts, module))) { continue }
+        if module < 0 || !str_eq(svec_get(st_slot(st, ST_TOK_FILES), start),
+            svec_get(st_slot(st, ST_TOK_FILES), ivec_get(st_slot(st, ST_MODULE_STARTS), module))) { continue }
         let mut at = start + 1
         let mut leaf = token_text(st, at)
         let mut path = leaf
         at += 1
-        while ivec_get(st.tok_kinds, at) == 46 && ivec_get(st.tok_kinds, at + 1) == 1 {
+        while ivec_get(st_slot(st, ST_TOK_KINDS), at) == 46 && ivec_get(st_slot(st, ST_TOK_KINDS), at + 1) == 1 {
             leaf = token_text(st, at + 1)
             path = path + "." + leaf
             at += 2
         }
-        if ivec_get(st.tok_kinds, at) == 46 && ivec_get(st.tok_kinds, at + 1) == 123 {
+        if ivec_get(st_slot(st, ST_TOK_KINDS), at) == 46 && ivec_get(st_slot(st, ST_TOK_KINDS), at + 1) == 123 {
             at += 2
-            while ivec_get(st.tok_kinds, at) == 1 {
+            while ivec_get(st_slot(st, ST_TOK_KINDS), at) == 1 {
                 let item = token_text(st, at)
                 let mut binding = item
                 at += 1
@@ -37,13 +37,13 @@ fn collect_lazy_imports(st: CompilerState) {
                     binding = token_text(st, at + 1)
                     at += 2
                 }
-                st.lazy_imports.push(LazyImport { module: module, path: path, binding: binding, item: item })
-                if ivec_get(st.tok_kinds, at) != 44 { break }
+                st_lazy_imports(st).push(LazyImport { module: module, path: path, binding: binding, item: item })
+                if ivec_get(st_slot(st, ST_TOK_KINDS), at) != 44 { break }
                 at += 1
             }
         } else {
             if str_eq(token_text(st, at), "as") { leaf = token_text(st, at + 1) }
-            st.lazy_imports.push(LazyImport { module: module, path: path, binding: leaf, item: "" })
+            st_lazy_imports(st).push(LazyImport { module: module, path: path, binding: leaf, item: "" })
         }
     }
 }
@@ -62,14 +62,14 @@ fn lazy_import_call_name(path: String, item: String) -> String {
 // declarations and bindings, which can change during semantic analysis.
 fn explicit_import_binding(st: CompilerState, module: i64, root: String) -> String {
     if module < 0 { return "" }
-    let mut index = ivec_get(st.explicit_import_indexes, module)
+    let mut index = ivec_get(st_slot(st, ST_EXPLICIT_IMPORT_INDEXES), module)
     if index == 0 { index = index_explicit_imports(st, module) }
     if index < 0 { return "" }
     let imported = sym_index_find(index, root)
     if imported < 0 { return "" }
     if lookup_var(st, root) >= 0 { return "" }
     let local = lookup_fn(st, root)
-    if local >= 0 && same_package(st, module, token_package(st, ivec_get(st.fn_positions, local))) {
+    if local >= 0 && same_package(st, module, token_package(st, ivec_get(st_slot(st, ST_FN_POSITIONS), local))) {
         return ""
     }
     let template = lookup_function_template(st, root)
@@ -81,19 +81,19 @@ fn explicit_import_binding(st: CompilerState, module: i64, root: String) -> Stri
         token_package(st, ivec_get(aggregate_entry(st, aggregate), 0))) { return "" }
     let alias = lookup_type_alias(st, root)
     if alias != 0 && same_package(st, module, token_package(st, ivec_get(alias, 0))) { return "" }
-    return svec_get(st.explicit_import_names, imported)
+    return svec_get(st_slot(st, ST_EXPLICIT_IMPORT_NAMES), imported)
 }
 
 fn index_explicit_imports(st: CompilerState, module: i64) -> i64 {
     let index = sym_index_new()
-    let mut end = ivec_len(st.tok_kinds)
-    if module + 1 < ivec_len(st.module_starts) {
-        end = ivec_get(st.module_starts, module + 1)
+    let mut end = ivec_len(st_slot(st, ST_TOK_KINDS))
+    if module + 1 < ivec_len(st_slot(st, ST_MODULE_STARTS)) {
+        end = ivec_get(st_slot(st, ST_MODULE_STARTS), module + 1)
     }
-    let mut at = ivec_get(st.module_starts, module)
+    let mut at = ivec_get(st_slot(st, ST_MODULE_STARTS), module)
     let mut depth = 0
     while at < end {
-        let kind = ivec_get(st.tok_kinds, at)
+        let kind = ivec_get(st_slot(st, ST_TOK_KINDS), at)
         if kind == TOK_LBRACE {
             depth += 1
         } else if kind == TOK_RBRACE {
@@ -105,7 +105,7 @@ fn index_explicit_imports(st: CompilerState, module: i64) -> i64 {
     }
     // Zero is unindexed, -1 is a module without explicit item bindings.
     let cached = if ivec_get(index, 1) == 0 { -1 } else { index }
-    let indexes = st.explicit_import_indexes
+    let indexes = st_slot(st, ST_EXPLICIT_IMPORT_INDEXES)
     let mut count = ivec_len(indexes)
     while count <= module {
         let _slot = ivec_push(indexes, 0)
@@ -116,21 +116,21 @@ fn index_explicit_imports(st: CompilerState, module: i64) -> i64 {
 }
 
 fn index_import_items(st: CompilerState, index: i64, at: i64, end: i64) {
-    if at >= end || ivec_get(st.tok_kinds, at) != TOK_IDENT { return }
+    if at >= end || ivec_get(st_slot(st, ST_TOK_KINDS), at) != TOK_IDENT { return }
     let mut at = at
     let mut path = token_text(st, at)
     at += 1
-    while at + 1 < end && ivec_get(st.tok_kinds, at) == TOK_DOT &&
-        ivec_get(st.tok_kinds, at + 1) == TOK_IDENT {
+    while at + 1 < end && ivec_get(st_slot(st, ST_TOK_KINDS), at) == TOK_DOT &&
+        ivec_get(st_slot(st, ST_TOK_KINDS), at + 1) == TOK_IDENT {
         path = path + "." + token_text(st, at + 1)
         at += 2
     }
-    if at + 1 >= end || ivec_get(st.tok_kinds, at) != TOK_DOT ||
-        ivec_get(st.tok_kinds, at + 1) != TOK_LBRACE {
+    if at + 1 >= end || ivec_get(st_slot(st, ST_TOK_KINDS), at) != TOK_DOT ||
+        ivec_get(st_slot(st, ST_TOK_KINDS), at + 1) != TOK_LBRACE {
         return
     }
     at += 2
-    while at < end && ivec_get(st.tok_kinds, at) == TOK_IDENT {
+    while at < end && ivec_get(st_slot(st, ST_TOK_KINDS), at) == TOK_IDENT {
         let item = token_text(st, at)
         at += 1
         let mut binding = item
@@ -139,15 +139,15 @@ fn index_import_items(st: CompilerState, index: i64, at: i64, end: i64) {
             binding = token_text(st, at + 1)
             at += 2
         }
-        let imported = svec_push(st.explicit_import_names, lazy_import_call_name(path, item))
+        let imported = svec_push(st_slot(st, ST_EXPLICIT_IMPORT_NAMES), lazy_import_call_name(path, item))
         sym_index_insert(index, binding, imported)
-        if at >= end || ivec_get(st.tok_kinds, at) != TOK_COMMA { break }
+        if at >= end || ivec_get(st_slot(st, ST_TOK_KINDS), at) != TOK_COMMA { break }
         at += 1
     }
 }
 
 fn is_lazy_import_call(st: CompilerState, pos: i64, declaration: i64, name: String, receiver: i64) -> bool {
-    if st.lazy_imports.len() == 0 || declaration < 0 { return false }
+    if st_lazy_imports(st).len() == 0 || declaration < 0 { return false }
     let module = token_package(st, pos)
     let owner = package_name(st, declaration)
     if str_eq(owner, package_name(st, pos)) { return false }
@@ -158,8 +158,8 @@ fn is_lazy_import_call(st: CompilerState, pos: i64, declaration: i64, name: Stri
         type_name = aggregate_base_name(st, receiver)
     }
     let mut i = 0
-    while i < st.lazy_imports.len() {
-        let record = st.lazy_imports.index_get(i)
+    while i < st_lazy_imports(st).len() {
+        let record = st_lazy_imports(st).index_get(i)
         if record.module == module && str_eq(record.path, owner) &&
             (str_eq(record.item, "") || str_eq(record.item, name) || str_eq(record.item, type_name)) {
             return true
@@ -183,9 +183,9 @@ fn extern_abi(st: CompilerState) -> i64 {
 }
 
 fn qualified_package(st: CompilerState, module: i64) -> bool {
-    return module >= 0 && (module == read_state_cell(st.drop_module) ||
-        (ivec_get(st.qualified_packages, 1) != 0 &&
-            sym_index_find(st.qualified_packages, svec_get(st.module_packages, module)) >= 0))
+    return module >= 0 && (module == st_slot(st, ST_DROP_MODULE) ||
+        (ivec_get(st_slot(st, ST_QUALIFIED_PACKAGES), 1) != 0 &&
+            sym_index_find(st_slot(st, ST_QUALIFIED_PACKAGES), svec_get(st_slot(st, ST_MODULE_PACKAGES), module)) >= 0))
 }
 
 fn package_symbol(owner: String, name: String) -> String {
@@ -195,9 +195,9 @@ fn package_symbol(owner: String, name: String) -> String {
 // Unqualified metadata shares the legacy public namespace. Give only
 // its private layouts a package identity outside the importable symbols.
 fn metadata_layout_name(st: CompilerState, pos: i64, name: String) -> String {
-    if ivec_get(st.bmeta_private_layouts, 1) != 0 && metadata_declaration(st, pos) {
+    if ivec_get(st_slot(st, ST_BMETA_PRIVATE_LAYOUTS), 1) != 0 && metadata_declaration(st, pos) {
         let key = package_symbol(package_name(st, pos), name)
-        if sym_index_find(st.bmeta_private_layouts, key) >= 0 { return "$private." + key }
+        if sym_index_find(st_slot(st, ST_BMETA_PRIVATE_LAYOUTS), key) >= 0 { return "$private." + key }
     }
     return name
 }
@@ -214,11 +214,11 @@ fn package_import_key(module: i64, name: String) -> String {
 
 fn index_package_imports(st: CompilerState) {
     let mut i = 0
-    while i < st.package_imports.len() {
-        let import = st.package_imports.index_get(i)
+    while i < st_package_imports(st).len() {
+        let import = st_package_imports(st).index_get(i)
         let key = package_import_key(import.module, import.binding)
-        if sym_index_find(st.package_import_index, key) < 0 {
-            sym_index_insert(st.package_import_index, key, i)
+        if sym_index_find(st_slot(st, ST_PACKAGE_IMPORT_INDEX), key) < 0 {
+            sym_index_insert(st_slot(st, ST_PACKAGE_IMPORT_INDEX), key, i)
         } else if qualified_package(st, import.module) {
             report_error_at(st, import.position, "E0152",
                 "duplicate import binding `" + import.binding + "`; use `as` to choose a distinct alias")
@@ -232,11 +232,11 @@ fn check_package_import_shadow(st: CompilerState, pos: i64) {
     if !qualified_package(st, module) { return }
     let name = token_text(st, pos)
     let mut sibling = 0
-    while sibling < ivec_len(st.module_starts) {
+    while sibling < ivec_len(st_slot(st, ST_MODULE_STARTS)) {
         if same_package(st, module, sibling) {
-            let index = sym_index_find(st.package_import_index, package_import_key(sibling, name))
+            let index = sym_index_find(st_slot(st, ST_PACKAGE_IMPORT_INDEX), package_import_key(sibling, name))
             if index >= 0 {
-                let import = st.package_imports.index_get(index)
+                let import = st_package_imports(st).index_get(index)
                 report_error_at(st, import.position, "E0152",
                     "import binding `" + name + "` conflicts with a same-package declaration; use `as` to rename the import")
             }
@@ -259,7 +259,7 @@ fn package_type_position(st: CompilerState, name: String) -> i64 {
 
 fn package_function_position(st: CompilerState, name: String) -> i64 {
     let function = lookup_fn(st, name)
-    if function >= 0 { return ivec_get(st.fn_positions, function) }
+    if function >= 0 { return ivec_get(st_slot(st, ST_FN_POSITIONS), function) }
     let template = lookup_function_template(st, name)
     if template != 0 { return ivec_get(template, 0) }
     let source = comptime_function_source(st, name)
@@ -288,9 +288,9 @@ fn package_member_name(st: CompilerState, owner: String, member: String, type_on
 // identified by this file's import, leaving subsequent dots to type/value lookup.
 fn resolve_package_binding(st: CompilerState, pos: i64, name: String, type_only: bool) -> String {
     let module = token_package(st, pos)
-    let index = sym_index_find(st.package_import_index, package_import_key(module, name))
+    let index = sym_index_find(st_slot(st, ST_PACKAGE_IMPORT_INDEX), package_import_key(module, name))
     if index < 0 { return "" }
-    let import = st.package_imports.index_get(index)
+    let import = st_package_imports(st).index_get(index)
     if import.item != "" && import_variant_dot(import.item) < 0 {
         return package_member_name(st, import.owner, import.item, true)
     }
@@ -303,9 +303,9 @@ fn resolve_package_binding(st: CompilerState, pos: i64, name: String, type_only:
 fn legacy_package_call_binding(st: CompilerState, module: i64, root: String) -> String {
     if module < 0 || peek_kind(st) != TOK_DOT || peek_kind_at(st, 1) != TOK_IDENT ||
         lookup_var(st, root) >= 0 { return "" }
-    let index = sym_index_find(st.package_import_index, package_import_key(module, root))
+    let index = sym_index_find(st_slot(st, ST_PACKAGE_IMPORT_INDEX), package_import_key(module, root))
     if index < 0 { return "" }
-    let binding = st.package_imports.index_get(index)
+    let binding = st_package_imports(st).index_get(index)
     if binding.item != "" { return "" }
     let name = token_text(st, cur_pos(st) + 1)
     let member = package_member_name(st, binding.owner, name, false)
@@ -317,9 +317,9 @@ fn legacy_package_call_binding(st: CompilerState, module: i64, root: String) -> 
 
 // An explicit namespace owns its members even if lookup of one fails.
 fn std_todo_call(st: CompilerState, pos: i64) -> bool {
-    return ivec_get(st.tok_kinds, pos + 1) == TOK_DOT && token_text(st, pos + 2) == "todo" &&
-        ivec_get(st.tok_kinds, pos + 3) == TOK_LPAREN &&
-        sym_index_find(st.package_import_index, package_import_key(token_package(st, pos), "std")) < 0
+    return ivec_get(st_slot(st, ST_TOK_KINDS), pos + 1) == TOK_DOT && token_text(st, pos + 2) == "todo" &&
+        ivec_get(st_slot(st, ST_TOK_KINDS), pos + 3) == TOK_LPAREN &&
+        sym_index_find(st_slot(st, ST_PACKAGE_IMPORT_INDEX), package_import_key(token_package(st, pos), "std")) < 0
 }
 
 fn primary_import_binding(st: CompilerState, pos: i64, module: i64, name: String, strict: bool) -> String {
@@ -335,14 +335,14 @@ fn primary_import_binding(st: CompilerState, pos: i64, module: i64, name: String
 }
 
 fn primary_import_variant(st: CompilerState, module: i64, name: String) -> i64 {
-    let binding = sym_index_find(st.package_import_index, package_import_key(module, name))
-    if binding >= 0 && import_variant_dot(st.package_imports.index_get(binding).item) >= 0 { return binding }
+    let binding = sym_index_find(st_slot(st, ST_PACKAGE_IMPORT_INDEX), package_import_key(module, name))
+    if binding >= 0 && import_variant_dot(st_package_imports(st).index_get(binding).item) >= 0 { return binding }
     return -1
 }
 
 fn prelude_name(st: CompilerState, name: String, type_only: bool) -> String {
     if name == "Drop" && builtin_drop_trait(st) >= 0 ||
-        (!type_only && name == "drop" && read_state_cell(st.drop_template) != 0) {
+        (!type_only && name == "drop" && st_slot(st, ST_DROP_TEMPLATE) != 0) {
         return package_symbol("std.prelude", name)
     }
     return name
@@ -365,8 +365,8 @@ fn metadata_package_visible(st: CompilerState, pos: i64, owner: String) -> bool 
     if owner == package_name(st, pos) { return true }
     let module = token_package(st, pos)
     let mut i = 0
-    while i < st.package_imports.len() {
-        let binding = st.package_imports.index_get(i)
+    while i < st_package_imports(st).len() {
+        let binding = st_package_imports(st).index_get(i)
         if binding.module == module && binding.owner == owner { return true }
         i += 1
     }
@@ -380,7 +380,7 @@ fn resolve_metadata_value_name(st: CompilerState, pos: i64, name: String) -> Str
     let mut at = cur_pos(st)
     let mut end = at
     let mut result = ""
-    while ivec_get(st.tok_kinds, at) == TOK_DOT && ivec_get(st.tok_kinds, at + 1) == TOK_IDENT {
+    while ivec_get(st_slot(st, ST_TOK_KINDS), at) == TOK_DOT && ivec_get(st_slot(st, ST_TOK_KINDS), at + 1) == TOK_IDENT {
         let member = token_text(st, at + 1)
         if metadata_package_visible(st, pos, owner) {
             let candidate = package_member_name(st, owner, member, false)
@@ -444,7 +444,7 @@ fn internal_import_symbol(st: CompilerState, import: PackageImport, item: String
     let name = package_member_name(st, import.owner, item, false)
     let fn_id = lookup_fn(st, name)
     if fn_id >= 0 {
-        return check_internal_access(st, import.position, ivec_get(st.fn_positions, fn_id), ivec_get(st.fn_flags, fn_id))
+        return check_internal_access(st, import.position, ivec_get(st_slot(st, ST_FN_POSITIONS), fn_id), ivec_get(st_slot(st, ST_FN_FLAGS), fn_id))
     }
     let function = lookup_function_template(st, name)
     if function != 0 {
@@ -469,8 +469,8 @@ fn internal_import_symbol(st: CompilerState, import: PackageImport, item: String
 
 fn validate_selective_package_imports(st: CompilerState) {
     let mut i = 0
-    while i < st.package_imports.len() {
-        let import = st.package_imports.index_get(i)
+    while i < st_package_imports(st).len() {
+        let import = st_package_imports(st).index_get(i)
         i += 1
         if import.item == "" { continue }
         let dot = import_variant_dot(import.item)
