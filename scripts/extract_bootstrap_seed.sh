@@ -275,13 +275,57 @@ if ! (cd "$ROOT_DIR" && \
 fi
 cp "$BUILD_DIR/stage2.cbpir" "$STAGED_CBPIR"
 cmp "$BUILD_DIR/stage2.cbpir" "$STAGED_CBPIR"
+RUNTIME_ENTRY="$WORK_DIR/seed_runtime_entry.kova"
+RUNTIME_LL_DIR="$WORK_DIR/runtime_ll"
+mkdir -p "$RUNTIME_LL_DIR"
+python3 - "$ROOT_DIR" "$RUNTIME_ENTRY" <<'PYTHON'
+from pathlib import Path
+import sys
+
+root, output = map(Path, sys.argv[1:])
+packages = []
+for directory in (root / "runtime", root / "core"):
+    for source in sorted(directory.rglob("*.kova")):
+        for line in source.read_text(encoding="utf-8").splitlines()[:20]:
+            if line.startswith("package "):
+                package = line.split()[1]
+                if package not in packages:
+                    packages.append(package)
+                break
+output.write_text(
+    "package kova_seed_runtime\n" +
+    "".join(f"import {package}\n" for package in packages) +
+    "\nfn main() {}\n",
+    encoding="utf-8",
+)
+PYTHON
+if ! (cd "$ROOT_DIR" && \
+    KOVA_EMIT_LLVM_DIR="$RUNTIME_LL_DIR" \
+    KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1 \
+    KOVA_STD_DIR="$ROOT_DIR/std" \
+    KEEL_STD_DIR="$ROOT_DIR/std" \
+    KEEL_SOURCE_ROOT="$ROOT_DIR" \
+    "$BUILD_DIR/kova-stage2" check "$RUNTIME_ENTRY" \
+        --opt=0 --obs=off --self-link --emit-llvm \
+    > "$WORK_DIR/runtime-emit.log" 2>&1); then
+    tail -n 80 "$WORK_DIR/runtime-emit.log"
+    exit 1
+fi
 shopt -s nullglob
 PACKAGE_LL=("$SEED_LL_DIR"/*.ll)
+RUNTIME_PACKAGE_LL=("$RUNTIME_LL_DIR"/*.ll)
 shopt -u nullglob
-if (( ${#PACKAGE_LL[@]} == 0 )); then
+if (( ${#PACKAGE_LL[@]} == 0 || ${#RUNTIME_PACKAGE_LL[@]} == 0 )); then
     echo "error: compiler emitted no package LLVM modules" >&2
     exit 1
 fi
+package_offset=${#PACKAGE_LL[@]}
+runtime_index=0
+for package_ll in "${RUNTIME_PACKAGE_LL[@]}"; do
+    mv "$package_ll" "$SEED_LL_DIR/pkg_$(printf '%04d' "$((package_offset + runtime_index))").ll"
+    runtime_index=$((runtime_index + 1))
+done
+PACKAGE_LL=("$SEED_LL_DIR"/*.ll)
 NEUTRALIZED_LL=()
 for package_ll in "${PACKAGE_LL[@]}"; do
     neutralized="$WORK_DIR/neutralized_$(basename "$package_ll")"
