@@ -127,7 +127,21 @@ verify_stage1() {
     local skip_status=${6:-} compiler_flag=${7:-}
     local diagnostic_text=${8:-} marked_diagnostics=${9:-false}
     local label="${source#"$root_dir"/}" status=0 failed=0 primary
-    local command_line=("$stage1" "$command" "$source")
+    local run_source=$source
+    # Direct package-app fixtures must be checked alone. Kova resolves sibling
+    # files in a package directory, so running one negative fixture in the
+    # source tree merges all of the other package-app fixtures into the same
+    # compilation unit and hides the intended diagnostic.
+    if [[ $source == "$fixtures"/*.kova ]] && grep -Eq '^[[:space:]]*package[[:space:]]+app([[:space:]]|$)' "$source"; then
+        local isolated_dir="$work_dir/isolated"
+        mkdir -p -- "$isolated_dir"
+        run_source="$isolated_dir/${source##*/}"
+        cp -- "$source" "$run_source"
+        if [[ -f ${source%.kova}.stdout ]]; then
+            cp -- "${source%.kova}.stdout" "${run_source%.kova}.stdout"
+        fi
+    fi
+    local command_line=("$stage1" "$command" "$run_source")
     if [[ -n $compiler_flag ]]; then
         label="$label ($compiler_flag)"
         command_line+=("$compiler_flag")
