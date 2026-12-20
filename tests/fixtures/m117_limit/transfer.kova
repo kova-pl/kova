@@ -125,4 +125,58 @@ fn main() {
     assert_eq(remote_self.active_count(), 0)
     assert_eq(remote_self.admitted_count(), 2)
     remote_self.destroy()
+
+    // Self-destruction from inside an isolated worker during active retirement (M_RETIRING)
+    // must not free LimitState early.
+    let remote_retiring = LimitMgr.new(TaskMgr.isolated(2, 4), 1)
+    assert(remote_retiring.spawn(move || {
+        remote_retiring.destroy()
+        assert_eq(remote_retiring.active_count(), 1)
+        assert_eq(remote_retiring.admitted_count(), 1)
+    }).is_ok())
+    remote_retiring.destroy()
+    // Duplicate destroy after retirement must be a no-op (no double-free).
+    remote_retiring.destroy()
+
+    // Foreign-thread destroy on a local-backed LimitMgr is rejected before owner destroy,
+    // and must not double-free LimitState after owner destroy.
+    let foreign_src = TaskMgr.isolated(1, 1)
+    let foreign_local = LimitMgr.new(TaskMgr.local(2), 1)
+    assert(foreign_local.spawn(move || {
+        assert_eq(foreign_local.active_count(), 1)
+    }).is_ok())
+    assert(scope[void](foreign_src, Deadline.none(), |children| {
+        assert(children.spawn(move || {
+            foreign_local.destroy()
+        }).is_ok())
+    }).is_ok())
+    assert_eq(foreign_local.active_count(), 1)
+    assert(foreign_local.join_all(Deadline.none()))
+    assert_eq(foreign_local.active_count(), 0)
+    foreign_local.destroy()
+    // Duplicate destroy on owner thread and foreign thread after retirement must not double-free.
+    foreign_local.destroy()
+    assert(scope[void](foreign_src, Deadline.none(), |children| {
+        assert(children.spawn(move || {
+            foreign_local.destroy()
+        }).is_ok())
+    }).is_ok())
+    foreign_src.destroy()
+
+    // Concurrent destroy calls on an isolated LimitMgr must free LimitState at most once.
+    let racers = TaskMgr.isolated(2, 2)
+    let raced = LimitMgr.new(TaskMgr.isolated(1, 2), 1)
+    assert(raced.spawn(move || {
+        assert_eq(raced.active_count(), 1)
+    }).is_ok())
+    assert(scope[void](racers, Deadline.none(), |children| {
+        assert(children.spawn(move || {
+            raced.destroy()
+        }).is_ok())
+        assert(children.spawn(move || {
+            raced.destroy()
+        }).is_ok())
+    }).is_ok())
+    raced.destroy()
+    racers.destroy()
 }
