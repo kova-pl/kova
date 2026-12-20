@@ -725,7 +725,7 @@ def compute_keys(root: Path, os_name: str, arch: str, build_type: str) -> dict:
         "runtime_cache_key": runtime_key,
         "native_bridge_key": bridge_key,
         "compiler_action_key": f"kova-compiler-v1-{platform}-{compiler_key[:24]}",
-        "runtime_action_key": f"kova-runtime-v1-{platform}-{runtime_key[:24]}",
+        "runtime_action_key": f"kova-runtime-v2-{platform}-{runtime_key[:24]}",
         "bridge_action_key": f"kova-bridge-v1-{platform}-{bridge_key[:24]}",
         # v2 snapshots contain compiler data only. Embedded workers live outside the CAS.
         "cas_action_key": f"{cas_prefix}{compiler_key[:16]}-{runtime_key[:16]}-{bridge_key[:16]}",

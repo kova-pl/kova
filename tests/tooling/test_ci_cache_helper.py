@@ -349,7 +349,7 @@ lazy import std . bytes . { Bytes as Buffer }
         )
         self.assertEqual(
             keys["runtime_action_key"],
-            "kova-runtime-v1-macos-aarch64-Release-"
+            "kova-runtime-v2-macos-aarch64-Release-"
             + keys["runtime_cache_key"][:24],
         )
         self.assertEqual(
