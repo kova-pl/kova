@@ -433,20 +433,87 @@ pub fn h2c_emit_set_bool_sym(mut ctx: H2cCtx, mut pb: PodBuilder, sym: u32, val:
     return Ok((sid, pb))
 }
 
+fn h2c_field_df_count_key(lid: u32) -> i64 {
+    return (hir_i64(lid) + 1) << 32
+}
+
+fn h2c_field_df_key(lid: u32, fi: i64) -> i64 {
+    return ((hir_i64(lid) + 1) << 32) | (fi + 1)
+}
+
+fn h2c_spans_equal(a: AstSpan, b: AstSpan) -> bool {
+    return a.file_id == b.file_id && a.line == b.line && a.col == b.col &&
+        a.tok_start == b.tok_start && a.tok_end == b.tok_end
+}
+
+fn h2c_find_partial_move_field_idx(ctx: H2cCtx, lid: u32, span: AstSpan) -> i64 {
+    let mut ei: i64 = 0
+    while ei < ctx.hir.exprs.len() {
+        let fe = ctx.hir.exprs.index_get(ei)
+        if fe.kind == HIR_EXPR_FIELD && fe.data0 != HIR_NONE && hir_i64(fe.data0) < ctx.hir.exprs.len() &&
+           ctx.hir.pool.is_unique(fe.type_id) {
+            let base = ctx.hir.exprs.index_get(hir_i64(fe.data0))
+            if base.kind == HIR_EXPR_LOCAL && base.data0 == lid &&
+               (base.flags & HIR_EFLAG_MOVE) != 0 && h2c_spans_equal(base.span, span) {
+                let btrow = ctx.hir.pool.type_row(base.type_id)
+                if btrow.kind == HIR_TY_STRUCT {
+                    let fi = h2c_field_idx_in_def(ctx, btrow.def_id, fe.data1)
+                    if fi >= 0 { return fi }
+                }
+            }
+        }
+        ei += 1
+    }
+    return -1
+}
+
 pub fn h2c_emit_move_var(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u32,
                      cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
     if lid != HIR_NONE {
-        if let Some(df_sym) = pb.drop_flag_syms.get(hir_i64(lid)) {
+        let syms_to_clear = DomainVec[u32].with_capacity(4)
+        defer syms_to_clear.drop()
+        if let Some(fcnt_u32) = pb.drop_flag_syms.get(h2c_field_df_count_key(lid)) {
+            let pfi = h2c_find_partial_move_field_idx(ctx, lid, span)
+            if pfi >= 0 {
+                if let Some(fdf_sym) = pb.drop_flag_syms.get(h2c_field_df_key(lid, pfi)) {
+                    syms_to_clear.push(fdf_sym)
+                }
+            } else {
+                if let Some(wdf_sym) = pb.drop_flag_syms.get(hir_i64(lid)) {
+                    syms_to_clear.push(wdf_sym)
+                }
+                let mut fi: i64 = 0
+                while fi < hir_i64(fcnt_u32) {
+                    if let Some(fdf_sym) = pb.drop_flag_syms.get(h2c_field_df_key(lid, fi)) {
+                        syms_to_clear.push(fdf_sym)
+                    }
+                    fi += 1
+                }
+            }
+        } else if let Some(df_sym) = pb.drop_flag_syms.get(hir_i64(lid)) {
+            syms_to_clear.push(df_sym)
+        }
+        if syms_to_clear.len() > 0 {
             let mbid = pb.reserve_block(0)
-            let sr = h2c_emit_set_bool_sym(mut ctx, pb, df_sym, false, span)?
-            let set_id = sr.0
-            pb = sr.1
+            let set_ids = DomainVec[u32].with_capacity(syms_to_clear.len())
+            defer set_ids.drop()
+            let mut si: i64 = 0
+            while si < syms_to_clear.len() {
+                let sr = h2c_emit_set_bool_sym(mut ctx, pb, syms_to_clear.index_get(si), false, span)?
+                set_ids.push(sr.0)
+                pb = sr.1
+                si += 1
+            }
             let v_inst = pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, lsym, 0, 0, span)
             let mstart = h2c_u32(ctx.pool.extra_u32.len())
-            let _ = ctx.pool.push_extra(set_id)?
+            si = 0
+            while si < set_ids.len() {
+                let _ = ctx.pool.push_extra(set_ids.index_get(si))?
+                si += 1
+            }
             pb.patch_block(mbid, CbpirBlock {
                 insts_start: mstart,
-                insts_len: 1,
+                insts_len: h2c_u32(set_ids.len()),
                 tail_inst: v_inst,
                 cleanups_start: 0,
                 cleanups_len: 0,
@@ -504,25 +571,8 @@ pub fn h2c_find_drop_fn(ctx: H2cCtx, hir_ty: u32) -> u32 {
     return compat_hit
 }
 
-pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u32,
-                           hir_ty: u32, cb_ty: u32, span: AstSpan,
-                           stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[PodBuilder, String] {
-    if lid == HIR_NONE || !ctx.hir.pool.is_unique(hir_ty) { return Ok(pb) }
-    if let Some(_) = pb.drop_flag_syms.get(hir_i64(lid)) { return Ok(pb) }
-    let drop_insts = DomainVec[u32].with_capacity(4)
-    defer drop_insts.drop()
-    let lval = pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, lsym, 0, 0, span)
-    pb = h2c_emit_drop_insts(mut ctx, pb, lval, hir_ty, drop_insts, span, 0)?
-    if drop_insts.len() == 0 { return Ok(pb) }
-
-    let df_sym = ctx.pool.intern_sym("$df_" + hir_fmt_i64(hir_i64(lid)))?
-    let t_cid = ctx.pool.intern_const_scalar(1, CBPIR_CONST_BOOL, ctx.bool_tid)?
-    let t_val = pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, t_cid, 0, 0, span)
-    let df_let = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, df_sym, t_val, ctx.bool_tid, span)
-    stmt_insts.push(df_let)
-    pb.drop_flag_syms.insert(hir_i64(lid), df_sym)
-
-    pb.has_defer = true
+fn h2c_emit_guarded_drop_branch(mut ctx: H2cCtx, mut pb: PodBuilder, df_sym: u32,
+                                drop_insts: DomainVec[u32], span: AstSpan) -> Result[(u32, PodBuilder), String] {
     let then_blk = pb.reserve_block(0)
     let sr = h2c_emit_set_bool_sym(mut ctx, pb, df_sym, false, span)?
     let set_false = sr.0
@@ -542,10 +592,27 @@ pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, ls
         cleanups_len: 0,
         flags: 0,
     })
-
-    let dbid = pb.reserve_block(CBPIR_BLKF_DEFERRED)
     let df_var = pb.emit_val(CBPIR_OP_VAR, 0, ctx.bool_tid, df_sym, 0, 0, span)
     let br_stmt = pb.emit_stmt(CBPIR_OP_BRANCH, 0, ctx.void_tid, df_var, then_blk, CBPIR_NONE, span)
+    return Ok((br_stmt, pb))
+}
+
+fn h2c_emit_guarded_local_defer(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32,
+                                drop_insts: DomainVec[u32], span: AstSpan,
+                                stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[PodBuilder, String] {
+    if drop_insts.len() == 0 { return Ok(pb) }
+    let df_sym = ctx.pool.intern_sym("$df_" + hir_fmt_i64(hir_i64(lid)))?
+    let t_cid = ctx.pool.intern_const_scalar(1, CBPIR_CONST_BOOL, ctx.bool_tid)?
+    let t_val = pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, t_cid, 0, 0, span)
+    let df_let = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, df_sym, t_val, ctx.bool_tid, span)
+    stmt_insts.push(df_let)
+    pb.drop_flag_syms.insert(hir_i64(lid), df_sym)
+
+    pb.has_defer = true
+    let br = h2c_emit_guarded_drop_branch(mut ctx, pb, df_sym, drop_insts, span)?
+    let br_stmt = br.0
+    pb = br.1
+    let dbid = pb.reserve_block(CBPIR_BLKF_DEFERRED)
     let dstart = h2c_u32(ctx.pool.extra_u32.len())
     let _ = ctx.pool.push_extra(br_stmt)?
     pb.patch_block(dbid, CbpirBlock {
@@ -560,6 +627,91 @@ pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, ls
     stmt_insts.push(dsid)
     block_cleanups.push(dbid)
     return Ok(pb)
+}
+
+fn h2c_register_struct_field_drops(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u32,
+                                   hir_ty: u32, cb_ty: u32, span: AstSpan,
+                                   stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[(bool, PodBuilder), String] {
+    let trow = ctx.hir.pool.type_row(hir_ty)
+    if trow.kind != HIR_TY_STRUCT || trow.def_id == HIR_NONE || hir_i64(trow.def_id) >= ctx.hir.types.len() {
+        return Ok((false, pb))
+    }
+    let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
+    let targs = DomainVec[u32].with_capacity(hir_i64(trow.extra_len))
+    defer targs.drop()
+    let mut tai: i64 = 0
+    while tai < hir_i64(trow.extra_len) {
+        targs.push(ctx.hir.pool.extra_at(trow.extra_start + h2c_u32(tai)))
+        tai += 1
+    }
+    let branch_stmts = DomainVec[u32].with_capacity(hir_i64(td.field_len))
+    defer branch_stmts.drop()
+    let mut fi: i64 = hir_i64(td.field_len)
+    while fi > 0 {
+        fi -= 1
+        let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+        let ftid = if trow.extra_len > 0 { hir_subst_type_list(ctx.hir, fd.type_id, targs) } else { fd.type_id }
+        if ctx.hir.pool.is_unique(ftid) {
+            let fname = ctx.hir.pool.sym_text(fd.name_sym)
+            let fsym = ctx.pool.intern_sym(fname)?
+            let fcb_ty = h2c_map_ty(ctx, ftid)
+            let lval = pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, lsym, 0, 0, span)
+            let fval = pb.emit_val(CBPIR_OP_FIELD, 0, fcb_ty, lval, h2c_u32(fi), fsym, span)
+            let fdrops = DomainVec[u32].with_capacity(4)
+            defer fdrops.drop()
+            pb = h2c_emit_drop_insts(mut ctx, pb, fval, ftid, fdrops, span, 1)?
+            if fdrops.len() > 0 {
+                let fdf_sym = ctx.pool.intern_sym("$df_" + hir_fmt_i64(hir_i64(lid)) + "_f" + hir_fmt_i64(fi))?
+                let t_cid = ctx.pool.intern_const_scalar(1, CBPIR_CONST_BOOL, ctx.bool_tid)?
+                let t_val = pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, t_cid, 0, 0, span)
+                stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, fdf_sym, t_val, ctx.bool_tid, span))
+                pb.drop_flag_syms.insert(h2c_field_df_key(lid, fi), fdf_sym)
+                let br = h2c_emit_guarded_drop_branch(mut ctx, pb, fdf_sym, fdrops, span)?
+                branch_stmts.push(br.0)
+                pb = br.1
+            }
+        }
+    }
+    if branch_stmts.len() == 0 {
+        return Ok((false, pb))
+    }
+    pb.drop_flag_syms.insert(h2c_field_df_count_key(lid), td.field_len)
+    pb.has_defer = true
+    let dbid = pb.reserve_block(CBPIR_BLKF_DEFERRED)
+    let dstart = h2c_u32(ctx.pool.extra_u32.len())
+    let mut bi: i64 = 0
+    while bi < branch_stmts.len() {
+        let _ = ctx.pool.push_extra(branch_stmts.index_get(bi))?
+        bi += 1
+    }
+    pb.patch_block(dbid, CbpirBlock {
+        insts_start: dstart,
+        insts_len: h2c_u32(branch_stmts.len()),
+        tail_inst: CBPIR_NONE,
+        cleanups_start: 0,
+        cleanups_len: 0,
+        flags: CBPIR_BLKF_DEFERRED,
+    })
+    stmt_insts.push(pb.emit_stmt(CBPIR_OP_DEFER, 0, ctx.void_tid, dbid, 0, 0, span))
+    block_cleanups.push(dbid)
+    return Ok((true, pb))
+}
+
+pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u32,
+                           hir_ty: u32, cb_ty: u32, span: AstSpan,
+                           stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[PodBuilder, String] {
+    if lid == HIR_NONE || !ctx.hir.pool.is_unique(hir_ty) { return Ok(pb) }
+    if let Some(_) = pb.drop_flag_syms.get(hir_i64(lid)) { return Ok(pb) }
+    if let Some(_) = pb.drop_flag_syms.get(h2c_field_df_count_key(lid)) { return Ok(pb) }
+    if h2c_find_drop_fn(ctx, hir_ty) == CBPIR_NONE && ctx.hir.pool.type_row(hir_ty).kind == HIR_TY_STRUCT {
+        let rsf = h2c_register_struct_field_drops(mut ctx, pb, lid, lsym, hir_ty, cb_ty, span, stmt_insts, block_cleanups)?
+        return Ok(rsf.1)
+    }
+    let drop_insts = DomainVec[u32].with_capacity(4)
+    defer drop_insts.drop()
+    let lval = pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, lsym, 0, 0, span)
+    pb = h2c_emit_drop_insts(mut ctx, pb, lval, hir_ty, drop_insts, span, 0)?
+    return h2c_emit_guarded_local_defer(mut ctx, pb, lid, drop_insts, span, stmt_insts, block_cleanups)
 }
 
 
@@ -598,10 +750,28 @@ fn h2c_emit_drop_match_arm(mut ctx: H2cCtx, mut pb: PodBuilder, pat_kind: u32, p
 }
 
 fn h2c_emit_container_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hir_ty: u32,
-                                 out_insts: DomainVec[u32], span: AstSpan, depth: i64,
-                                 skip_field_mask: u64) -> Result[PodBuilder, String] {
+                                 out_insts: DomainVec[u32], span: AstSpan, depth: i64) -> Result[PodBuilder, String] {
     if depth > 16 || !ctx.hir.pool.is_unique(hir_ty) { return Ok(pb) }
     let trow = ctx.hir.pool.type_row(hir_ty)
+    let multi_use = trow.kind == HIR_TY_STRUCT || trow.kind == HIR_TY_TUPLE ||
+        (trow.kind == HIR_TY_ARRAY && hir_i64(trow.second) <= 16)
+    if multi_use && h2c_i64(val_id) < pb.insts.len() && pb.insts.index_get(h2c_i64(val_id)).opcode != CBPIR_OP_VAR {
+        let tmp_sym = ctx.pool.intern_sym(f"$drop_val_{pb.insts.len()}_{depth}")?
+        let cb_ty = h2c_map_ty(ctx, hir_ty)
+        let tmp_var = pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, tmp_sym, 0, 0, span)
+        let sub_insts = DomainVec[u32].with_capacity(4)
+        defer sub_insts.drop()
+        pb = h2c_emit_container_drop_insts(mut ctx, pb, tmp_var, hir_ty, sub_insts, span, depth)?
+        if sub_insts.len() > 0 {
+            out_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, tmp_sym, val_id, cb_ty, span))
+            let mut si: i64 = 0
+            while si < sub_insts.len() {
+                out_insts.push(sub_insts.index_get(si))
+                si += 1
+            }
+        }
+        return Ok(pb)
+    }
     if trow.kind == HIR_TY_STRUCT && trow.def_id != HIR_NONE && hir_i64(trow.def_id) < ctx.hir.types.len() {
         let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
         let targs = DomainVec[u32].with_capacity(hir_i64(trow.extra_len))
@@ -614,10 +784,6 @@ fn h2c_emit_container_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u3
         let mut fi: i64 = hir_i64(td.field_len)
         while fi > 0 {
             fi -= 1
-            let bit_one: u64 = 1
-            if fi < 64 && (skip_field_mask & (bit_one << builtin.bitcast[u64](fi))) != 0 {
-                continue
-            }
             let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
             let ftid = if trow.extra_len > 0 { hir_subst_type_list(ctx.hir, fd.type_id, targs) } else { fd.type_id }
             if ctx.hir.pool.is_unique(ftid) {
@@ -884,7 +1050,7 @@ pub fn h2c_emit_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hir
         out_insts.push(pb.emit_stmt(CBPIR_OP_EXPR_STMT, 0, ctx.void_tid, xstart, 2, 0, span))
         return Ok(pb)
     }
-    return h2c_emit_container_drop_insts(mut ctx, pb, val_id, hir_ty, out_insts, span, depth, 0)
+    return h2c_emit_container_drop_insts(mut ctx, pb, val_id, hir_ty, out_insts, span, depth)
 }
 
 fn h2c_find_hir_func_for_cb(ctx: H2cCtx, cb_fn_id: u32) -> i64 {
@@ -927,166 +1093,6 @@ fn h2c_field_idx_in_def(ctx: H2cCtx, def_id: u32, fname_sym: u32) -> i64 {
     return -1
 }
 
-fn h2c_scan_expr_self_consume(ctx: H2cCtx, eid: u32, self_lid: u32, def_id: u32, depth: i64) -> (bool, u64) {
-    if depth > 32 || eid == HIR_NONE || hir_i64(eid) >= ctx.hir.exprs.len() {
-        return (false, 0)
-    }
-    let e = ctx.hir.exprs.index_get(hir_i64(eid))
-    if e.kind == HIR_EXPR_LOCAL {
-        if e.data0 == self_lid && (e.flags & HIR_EFLAG_MOVE) != 0 {
-            return (true, 0)
-        }
-        return (false, 0)
-    }
-    if e.kind == HIR_EXPR_FIELD {
-        if (e.flags & HIR_EFLAG_MOVE) != 0 && e.data0 != HIR_NONE && hir_i64(e.data0) < ctx.hir.exprs.len() {
-            let base = ctx.hir.exprs.index_get(hir_i64(e.data0))
-            if base.kind == HIR_EXPR_LOCAL && base.data0 == self_lid {
-                let fi = h2c_field_idx_in_def(ctx, def_id, e.data1)
-                if fi >= 0 && fi < 64 {
-                    let bit_one: u64 = 1
-                    return (false, bit_one << builtin.bitcast[u64](fi))
-                }
-            }
-        }
-        return h2c_scan_expr_self_consume(ctx, e.data0, self_lid, def_id, depth + 1)
-    }
-    let mut whole = false
-    let mut mask: u64 = 0
-    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
-        let astart = hir_i64(e.data1)
-        let alen = hir_i64(e.data2)
-        let is_builtin = e.kind == HIR_EXPR_CALL && (e.flags & HIR_EFLAG_BUILTIN) != 0
-        let bname = if is_builtin && e.data3 != HIR_NONE { ctx.hir.pool.sym_text(e.data3) } else { "" }
-        let has_callee = !is_builtin && e.data0 != HIR_NONE && hir_i64(e.data0) < ctx.hir.funcs.len()
-        let mut ai: i64 = 0
-        while ai < alen {
-            let ae_id = ctx.hir.extra_u32.index_get(astart + ai)
-            if ae_id != HIR_NONE && hir_i64(ae_id) < ctx.hir.exprs.len() {
-                let ae = ctx.hir.exprs.index_get(hir_i64(ae_id))
-                let mut consumes = false
-                if is_builtin && ai == 0 && (bname == "drop" || bname == "builtin.drop_in_place" || bname == "builtin.forget") {
-                    consumes = true
-                } else if has_callee {
-                    let cfn = ctx.hir.funcs.index_get(hir_i64(e.data0))
-                    if ai < hir_i64(cfn.param_len) && ctx.hir.params.index_get(hir_i64(cfn.param_start) + ai).is_move {
-                        consumes = true
-                    }
-                    let cname = ctx.hir.pool.sym_text(cfn.name_sym)
-                    if ai == 0 && (cname == "drop" || starts_with(cname, "drop$m$") || contains(cname, ".drop$m$")) {
-                        consumes = true
-                    }
-                }
-                if consumes && (ae.flags & HIR_EFLAG_MUT_ARG) == 0 {
-                    if ae.kind == HIR_EXPR_LOCAL && ae.data0 == self_lid {
-                        whole = true
-                    } else if ae.kind == HIR_EXPR_FIELD && ae.data0 != HIR_NONE && hir_i64(ae.data0) < ctx.hir.exprs.len() {
-                        let base = ctx.hir.exprs.index_get(hir_i64(ae.data0))
-                        if base.kind == HIR_EXPR_LOCAL && base.data0 == self_lid {
-                            let fi = h2c_field_idx_in_def(ctx, def_id, ae.data1)
-                            if fi >= 0 && fi < 64 {
-                                let bit_one: u64 = 1
-                                mask = mask | (bit_one << builtin.bitcast[u64](fi))
-                            }
-                        }
-                    }
-                }
-                let r = h2c_scan_expr_self_consume(ctx, ae_id, self_lid, def_id, depth + 1)
-                if r.0 { whole = true }
-                mask = mask | r.1
-            }
-            ai += 1
-        }
-        return (whole, mask)
-    }
-    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_WITH {
-        return h2c_scan_block_self_consume(ctx, e.data0, self_lid, def_id, depth + 1)
-    }
-    if e.kind == HIR_EXPR_IF {
-        let rc = h2c_scan_expr_self_consume(ctx, e.data0, self_lid, def_id, depth + 1)
-        let rt = h2c_scan_block_self_consume(ctx, e.data1, self_lid, def_id, depth + 1)
-        let re = h2c_scan_block_self_consume(ctx, e.data2, self_lid, def_id, depth + 1)
-        return (rc.0 || rt.0 || re.0, rc.1 | rt.1 | re.1)
-    }
-    if e.kind == HIR_EXPR_BINARY || e.kind == HIR_EXPR_INDEX {
-        let r0 = h2c_scan_expr_self_consume(ctx, e.data0, self_lid, def_id, depth + 1)
-        let r1 = h2c_scan_expr_self_consume(ctx, e.data1, self_lid, def_id, depth + 1)
-        return (r0.0 || r1.0, r0.1 | r1.1)
-    }
-    if e.kind == HIR_EXPR_UNARY || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
-        let r0 = h2c_scan_expr_self_consume(ctx, e.data0, self_lid, def_id, depth + 1)
-        if e.kind == HIR_EXPR_CATCH && e.data1 != HIR_NONE && hir_i64(e.data1) < ctx.hir.blocks.len() {
-            let r1 = h2c_scan_block_self_consume(ctx, e.data1, self_lid, def_id, depth + 1)
-            return (r0.0 || r1.0, r0.1 | r1.1)
-        }
-        if e.kind == HIR_EXPR_ORELSE {
-            let r1 = h2c_scan_expr_self_consume(ctx, e.data1, self_lid, def_id, depth + 1)
-            return (r0.0 || r1.0, r0.1 | r1.1)
-        }
-        return r0
-    }
-    return (false, 0)
-}
-
-fn h2c_scan_block_self_consume(ctx: H2cCtx, blk_id: u32, self_lid: u32, def_id: u32, depth: i64) -> (bool, u64) {
-    if depth > 32 || blk_id == HIR_NONE || hir_i64(blk_id) >= ctx.hir.blocks.len() {
-        return (false, 0)
-    }
-    let blk = ctx.hir.blocks.index_get(hir_i64(blk_id))
-    let mut whole = false
-    let mut mask: u64 = 0
-    let mut si: i64 = 0
-    while si < hir_i64(blk.stmt_len) {
-        let sid = ctx.hir.extra_u32.index_get(hir_i64(blk.stmt_start) + si)
-        if sid != HIR_NONE && hir_i64(sid) < ctx.hir.stmts.len() {
-            let st = ctx.hir.stmts.index_get(hir_i64(sid))
-            if st.kind == HIR_STMT_LET {
-                if st.data0 != HIR_NONE && hir_i64(st.data0) < ctx.hir.pats.len() &&
-                   ctx.hir.pats.index_get(hir_i64(st.data0)).kind == HIR_PAT_STRUCT &&
-                   st.data1 != HIR_NONE && hir_i64(st.data1) < ctx.hir.exprs.len() {
-                    let init_e = ctx.hir.exprs.index_get(hir_i64(st.data1))
-                    if init_e.kind == HIR_EXPR_LOCAL && init_e.data0 == self_lid {
-                        whole = true
-                    }
-                }
-                let r1 = h2c_scan_expr_self_consume(ctx, st.data1, self_lid, def_id, depth + 1)
-                if r1.0 { whole = true }
-                mask = mask | r1.1
-                if st.data3 != HIR_NONE && hir_i64(st.data3) < ctx.hir.blocks.len() {
-                    let r3 = h2c_scan_block_self_consume(ctx, st.data3, self_lid, def_id, depth + 1)
-                    if r3.0 { whole = true }
-                    mask = mask | r3.1
-                }
-            } else if st.kind == HIR_STMT_ASSIGN {
-                let r1 = h2c_scan_expr_self_consume(ctx, st.data1, self_lid, def_id, depth + 1)
-                let r2 = h2c_scan_expr_self_consume(ctx, st.data2, self_lid, def_id, depth + 1)
-                if r1.0 || r2.0 { whole = true }
-                mask = mask | r1.1 | r2.1
-            } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN || st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
-                if st.kind == HIR_STMT_RETURN && st.data0 != HIR_NONE && hir_i64(st.data0) < ctx.hir.exprs.len() {
-                    let re = ctx.hir.exprs.index_get(hir_i64(st.data0))
-                    if re.kind == HIR_EXPR_LOCAL && re.data0 == self_lid {
-                        whole = true
-                    }
-                }
-                let r0 = h2c_scan_expr_self_consume(ctx, st.data0, self_lid, def_id, depth + 1)
-                if r0.0 { whole = true }
-                mask = mask | r0.1
-            } else if st.kind == HIR_STMT_WHILE || st.kind == HIR_STMT_FOR {
-                let r0 = h2c_scan_expr_self_consume(ctx, st.data0, self_lid, def_id, depth + 1)
-                let r1 = h2c_scan_block_self_consume(ctx, st.data1, self_lid, def_id, depth + 1)
-                if r0.0 || r1.0 { whole = true }
-                mask = mask | r0.1 | r1.1
-            }
-        }
-        si += 1
-    }
-    let rt = h2c_scan_expr_self_consume(ctx, blk.tail_expr, self_lid, def_id, depth + 1)
-    if rt.0 { whole = true }
-    mask = mask | rt.1
-    return (whole, mask)
-}
-
 pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                   stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[PodBuilder, String] {
     if stmt_id == HIR_NONE || hir_i64(stmt_id) >= ctx.hir.stmts.len() {
@@ -1124,6 +1130,16 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                 let tmp_sym = ctx.pool.intern_sym("$destr_" + hir_fmt_i64(hir_i64(stmt_id)))?
                 let tmp_let = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, tmp_sym, init_id, bind_ty, st.span)
                 stmt_insts.push(tmp_let)
+                let strow = ctx.hir.pool.type_row(st.type_id)
+                let has_td = strow.kind == HIR_TY_STRUCT && strow.def_id != HIR_NONE && hir_i64(strow.def_id) < ctx.hir.types.len()
+                let total_fields = if has_td { hir_i64(ctx.hir.types.index_get(hir_i64(strow.def_id)).field_len) } else { 0 }
+                let bound_fields = DomainVec[bool].with_capacity(total_fields)
+                defer bound_fields.drop()
+                let mut bfi: i64 = 0
+                while bfi < total_fields {
+                    bound_fields.push(false)
+                    bfi += 1
+                }
                 let pstart = hir_i64(prow.data0)
                 let pair_cnt = builtin.to[i64](prow.flags)
                 let mut fi: i64 = 0
@@ -1135,6 +1151,10 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                         let fname = ctx.hir.pool.sym_text(fname_sym_hir)
                         let fsym = ctx.pool.intern_sym(fname)?
                         let fidx = h2c_resolve_struct_field_idx(ctx, bind_ty, fname)
+                        if fidx != CBPIR_NONE && h2c_i64(fidx) >= 0 && h2c_i64(fidx) < total_fields {
+                            let mut bf_mut = bound_fields
+                            bf_mut.index_set(h2c_i64(fidx), true)
+                        }
                         let sub_ty = h2c_map_ty(ctx, sub_p.type_id)
                         let tmp_ref = pb.emit_val(CBPIR_OP_VAR, 0, bind_ty, tmp_sym, 0, 0, st.span)
                         let fval = pb.emit_val(CBPIR_OP_FIELD, 0, sub_ty, tmp_ref, fidx, fsym, st.span)
@@ -1145,6 +1165,32 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                         pb = h2c_register_local_drop(mut ctx, pb, sub_p.local_id, ssr.0, sub_p.type_id, sub_ty, st.span, stmt_insts, block_cleanups)?
                     }
                     fi += 1
+                }
+                if has_td {
+                    let td = ctx.hir.types.index_get(hir_i64(strow.def_id))
+                    let targs = DomainVec[u32].with_capacity(hir_i64(strow.extra_len))
+                    defer targs.drop()
+                    let mut tai: i64 = 0
+                    while tai < hir_i64(strow.extra_len) {
+                        targs.push(ctx.hir.pool.extra_at(strow.extra_start + h2c_u32(tai)))
+                        tai += 1
+                    }
+                    let mut dfi: i64 = total_fields
+                    while dfi > 0 {
+                        dfi -= 1
+                        if !bound_fields.index_get(dfi) {
+                            let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + dfi)
+                            let ftid = if strow.extra_len > 0 { hir_subst_type_list(ctx.hir, fd.type_id, targs) } else { fd.type_id }
+                            if ctx.hir.pool.is_unique(ftid) {
+                                let fname = ctx.hir.pool.sym_text(fd.name_sym)
+                                let fsym = ctx.pool.intern_sym(fname)?
+                                let fcb_ty = h2c_map_ty(ctx, ftid)
+                                let tmp_ref = pb.emit_val(CBPIR_OP_VAR, 0, bind_ty, tmp_sym, 0, 0, st.span)
+                                let fval = pb.emit_val(CBPIR_OP_FIELD, 0, fcb_ty, tmp_ref, h2c_u32(dfi), fsym, st.span)
+                                pb = h2c_emit_drop_insts(mut ctx, pb, fval, ftid, stmt_insts, st.span, 0)?
+                            }
+                        }
+                    }
                 }
                 return Ok(pb)
             }
@@ -1169,6 +1215,24 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                     }
                     ti += 1
                 }
+                let ttrow = ctx.hir.pool.type_row(st.type_id)
+                let mut dti: i64 = plen
+                while dti > 0 {
+                    dti -= 1
+                    let sub_p = ctx.hir.pats.index_get(hir_i64(ctx.hir.extra_u32.index_get(pstart + dti)))
+                    if !(sub_p.kind == HIR_PAT_BIND && sub_p.local_id != HIR_NONE) {
+                        let mut etid = sub_p.type_id
+                        if (etid == HIR_NONE || etid == HIR_TID_VOID) && ttrow.kind == HIR_TY_TUPLE && dti < hir_i64(ttrow.extra_len) {
+                            etid = ctx.hir.pool.extra_at(ttrow.extra_start + h2c_u32(dti))
+                        }
+                        if etid != HIR_NONE && ctx.hir.pool.is_unique(etid) {
+                            let ecb_ty = h2c_map_ty(ctx, etid)
+                            let tmp_ref = pb.emit_val(CBPIR_OP_VAR, 0, bind_ty, tmp_sym, 0, 0, st.span)
+                            let ext_v = pb.emit_val(CBPIR_OP_EXTRACT, 0, ecb_ty, tmp_ref, h2c_u32(dti), 0, st.span)
+                            pb = h2c_emit_drop_insts(mut ctx, pb, ext_v, etid, stmt_insts, st.span, 0)?
+                        }
+                    }
+                }
                 return Ok(pb)
             }
             // Handle `let Some(x) = init else { ... }` / `let Ok(v) = init else { ... }`
@@ -1178,6 +1242,37 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                 let re_blk = h2c_lower_block(mut ctx, pb, st.data3, 0)?
                 let else_blk = re_blk.0
                 pb = re_blk.1
+                if ctx.hir.pool.is_unique(st.type_id) {
+                    let init_tmp_sym = ctx.pool.intern_sym(f"$let_else_init_{stmt_id}_{pb.insts.len()}")?
+                    stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, init_tmp_sym, init_id, bind_ty, st.span))
+                    init_id = pb.emit_val(CBPIR_OP_VAR, 0, bind_ty, init_tmp_sym, 0, 0, st.span)
+                    let drop_else_insts = DomainVec[u32].with_capacity(4)
+                    defer drop_else_insts.drop()
+                    let drop_ref = pb.emit_val(CBPIR_OP_VAR, 0, bind_ty, init_tmp_sym, 0, 0, st.span)
+                    pb = h2c_emit_drop_insts(mut ctx, pb, drop_ref, st.type_id, drop_else_insts, st.span, 0)?
+                    if drop_else_insts.len() > 0 && h2c_i64(else_blk) < pb.blocks.len() {
+                        let old_eb = pb.blocks.index_get(h2c_i64(else_blk))
+                        let new_estart = h2c_u32(ctx.pool.extra_u32.len())
+                        let mut dei: i64 = 0
+                        while dei < drop_else_insts.len() {
+                            let _ = ctx.pool.push_extra(drop_else_insts.index_get(dei))?
+                            dei += 1
+                        }
+                        let mut oei: i64 = 0
+                        while oei < h2c_i64(old_eb.insts_len) {
+                            let _ = ctx.pool.push_extra(ctx.pool.extra_u32.index_get(h2c_i64(old_eb.insts_start) + oei))?
+                            oei += 1
+                        }
+                        pb.patch_block(else_blk, CbpirBlock {
+                            insts_start: new_estart,
+                            insts_len: h2c_u32(drop_else_insts.len() + h2c_i64(old_eb.insts_len)),
+                            tail_inst: old_eb.tail_inst,
+                            cleanups_start: old_eb.cleanups_start,
+                            cleanups_len: old_eb.cleanups_len,
+                            flags: old_eb.flags,
+                        })
+                    }
+                }
                 if sub_len >= 1 {
                     let sub_p = ctx.hir.pats.index_get(hir_i64(ctx.hir.extra_u32.index_get(hir_i64(prow.data1))))
                     if sub_p.kind == HIR_PAT_BIND && sub_p.local_id != HIR_NONE {
@@ -1260,6 +1355,24 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                             }
                             ti += 1
                         }
+                        let subtrow = ctx.hir.pool.type_row(sub_p.type_id)
+                        let mut dti: i64 = tplen
+                        while dti > 0 {
+                            dti -= 1
+                            let ep = ctx.hir.pats.index_get(hir_i64(ctx.hir.extra_u32.index_get(tpstart + dti)))
+                            if !(ep.kind == HIR_PAT_BIND && ep.local_id != HIR_NONE) {
+                                let mut etid = ep.type_id
+                                if (etid == HIR_NONE || etid == HIR_TID_VOID) && subtrow.kind == HIR_TY_TUPLE && dti < hir_i64(subtrow.extra_len) {
+                                    etid = ctx.hir.pool.extra_at(subtrow.extra_start + h2c_u32(dti))
+                                }
+                                if etid != HIR_NONE && ctx.hir.pool.is_unique(etid) {
+                                    let ety = h2c_map_ty(ctx, etid)
+                                    let ext_ref = pb.emit_val(CBPIR_OP_VAR, 0, out_cb_ty, tmp_sym, 0, 0, st.span)
+                                    let ext_v = pb.emit_val(CBPIR_OP_EXTRACT, 0, ety, ext_ref, h2c_u32(dti), 0, st.span)
+                                    pb = h2c_emit_drop_insts(mut ctx, pb, ext_v, etid, stmt_insts, st.span, 0)?
+                                }
+                            }
+                        }
                         return Ok(pb)
                     }
                 }
@@ -1281,6 +1394,19 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                 let _ = vname
                 return Ok(pb)
             }
+        }
+        let is_wildcard = st.data2 == HIR_NONE ||
+            (st.data0 != HIR_NONE && hir_i64(st.data0) < ctx.hir.pats.len() &&
+             ctx.hir.pats.index_get(hir_i64(st.data0)).kind == HIR_PAT_WILDCARD)
+        if is_wildcard {
+            let tmp_sym = ctx.pool.intern_sym(f"$drop_tmp_{stmt_id}_{pb.insts.len()}")?
+            let sid = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, tmp_sym, init_id, bind_ty, st.span)
+            stmt_insts.push(sid)
+            if ctx.hir.pool.is_unique(st.type_id) {
+                let tmp_val = pb.emit_val(CBPIR_OP_VAR, 0, bind_ty, tmp_sym, 0, 0, st.span)
+                pb = h2c_emit_drop_insts(mut ctx, pb, tmp_val, st.type_id, stmt_insts, st.span, 0)?
+            }
+            return Ok(pb)
         }
         let sr = h2c_local_sym(mut ctx, pb, st.data2)?
         let lsym = sr.0
@@ -1311,56 +1437,181 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             pb = r_lhs.1
         }
         if op == H2C_TOK_EQ {
-            let mut has_df = false
-            let mut df_sym: u32 = CBPIR_NONE
+            let lhs_cb_ty = h2c_map_ty(ctx, lhs_row.type_id)
+            let mut reactivate_df: u32 = CBPIR_NONE
+            let mut reactivate_field_lid: u32 = HIR_NONE
+            let mut reactivate_field_cnt: i64 = 0
             if lhs_row.kind == HIR_EXPR_LOCAL && lhs_row.data0 != HIR_NONE {
-                if let Some(existing_df) = pb.drop_flag_syms.get(hir_i64(lhs_row.data0)) {
-                    has_df = true
-                    df_sym = existing_df
-                }
-            }
-            if has_df {
-                // Evaluate RHS first so failure/trap leaves the old local intact and cleanable,
-                // and self-moves (`x = move x`) clear `df_sym` before the old-value drop check.
-                let lhs_cb_ty = h2c_map_ty(ctx, lhs_row.type_id)
-                let rhs_sym = ctx.pool.intern_sym(f"$assign_rhs_{stmt_id}_{pb.insts.len()}")?
-                stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, rhs_sym, rhs_id, lhs_cb_ty, st.span))
-                rhs_id = pb.emit_val(CBPIR_OP_VAR, 0, lhs_cb_ty, rhs_sym, 0, 0, st.span)
+                let lid = lhs_row.data0
+                if let Some(fcnt_u32) = pb.drop_flag_syms.get(h2c_field_df_count_key(lid)) {
+                    let rhs_sym = ctx.pool.intern_sym(f"$assign_rhs_{stmt_id}_{pb.insts.len()}")?
+                    stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, rhs_sym, rhs_id, lhs_cb_ty, st.span))
+                    rhs_id = pb.emit_val(CBPIR_OP_VAR, 0, lhs_cb_ty, rhs_sym, 0, 0, st.span)
 
-                let mut is_self_assign = false
-                if st.data2 != HIR_NONE && hir_i64(st.data2) < ctx.hir.exprs.len() {
-                    let rhs_row = ctx.hir.exprs.index_get(hir_i64(st.data2))
-                    if rhs_row.kind == HIR_EXPR_LOCAL && rhs_row.data0 == lhs_row.data0 {
-                        is_self_assign = true
+                    let mut is_self_assign = false
+                    if st.data2 != HIR_NONE && hir_i64(st.data2) < ctx.hir.exprs.len() {
+                        let rhs_row = ctx.hir.exprs.index_get(hir_i64(st.data2))
+                        if rhs_row.kind == HIR_EXPR_LOCAL && rhs_row.data0 == lid {
+                            is_self_assign = true
+                        }
+                    }
+                    if !is_self_assign {
+                        let trow = ctx.hir.pool.type_row(lhs_row.type_id)
+                        if trow.kind == HIR_TY_STRUCT && trow.def_id != HIR_NONE && hir_i64(trow.def_id) < ctx.hir.types.len() {
+                            let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
+                            let targs = DomainVec[u32].with_capacity(hir_i64(trow.extra_len))
+                            defer targs.drop()
+                            let mut tai: i64 = 0
+                            while tai < hir_i64(trow.extra_len) {
+                                targs.push(ctx.hir.pool.extra_at(trow.extra_start + h2c_u32(tai)))
+                                tai += 1
+                            }
+                            let mut fi: i64 = hir_i64(td.field_len)
+                            while fi > 0 {
+                                fi -= 1
+                                if let Some(fdf_sym) = pb.drop_flag_syms.get(h2c_field_df_key(lid, fi)) {
+                                    let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+                                    let ftid = if trow.extra_len > 0 { hir_subst_type_list(ctx.hir, fd.type_id, targs) } else { fd.type_id }
+                                    let fname = ctx.hir.pool.sym_text(fd.name_sym)
+                                    let fsym = ctx.pool.intern_sym(fname)?
+                                    let fcb_ty = h2c_map_ty(ctx, ftid)
+                                    let old_val = pb.emit_val(CBPIR_OP_VAR, 0, lhs_cb_ty, place_val, 0, 0, st.span)
+                                    let fval = pb.emit_val(CBPIR_OP_FIELD, 0, fcb_ty, old_val, h2c_u32(fi), fsym, st.span)
+                                    let old_drops = DomainVec[u32].with_capacity(4)
+                                    defer old_drops.drop()
+                                    pb = h2c_emit_drop_insts(mut ctx, pb, fval, ftid, old_drops, st.span, 1)?
+                                    if old_drops.len() > 0 {
+                                        let br = h2c_emit_guarded_drop_branch(mut ctx, pb, fdf_sym, old_drops, st.span)?
+                                        stmt_insts.push(br.0)
+                                        pb = br.1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    reactivate_field_lid = lid
+                    reactivate_field_cnt = hir_i64(fcnt_u32)
+                } else if let Some(existing_df) = pb.drop_flag_syms.get(hir_i64(lid)) {
+                    // Evaluate RHS first so failure/trap leaves the old local intact and cleanable,
+                    // and self-moves (`x = move x`) clear `df_sym` before the old-value drop check.
+                    let rhs_sym = ctx.pool.intern_sym(f"$assign_rhs_{stmt_id}_{pb.insts.len()}")?
+                    stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, rhs_sym, rhs_id, lhs_cb_ty, st.span))
+                    rhs_id = pb.emit_val(CBPIR_OP_VAR, 0, lhs_cb_ty, rhs_sym, 0, 0, st.span)
+
+                    let mut is_self_assign = false
+                    if st.data2 != HIR_NONE && hir_i64(st.data2) < ctx.hir.exprs.len() {
+                        let rhs_row = ctx.hir.exprs.index_get(hir_i64(st.data2))
+                        if rhs_row.kind == HIR_EXPR_LOCAL && rhs_row.data0 == lid {
+                            is_self_assign = true
+                        }
+                    }
+                    if !is_self_assign {
+                        let old_drops = DomainVec[u32].with_capacity(4)
+                        defer old_drops.drop()
+                        let old_val = pb.emit_val(CBPIR_OP_VAR, 0, lhs_cb_ty, place_val, 0, 0, st.span)
+                        pb = h2c_emit_drop_insts(mut ctx, pb, old_val, lhs_row.type_id, old_drops, st.span, 0)?
+                        if old_drops.len() > 0 {
+                            let br = h2c_emit_guarded_drop_branch(mut ctx, pb, existing_df, old_drops, st.span)?
+                            stmt_insts.push(br.0)
+                            pb = br.1
+                        }
+                    }
+                    reactivate_df = existing_df
+                }
+            } else if lhs_row.kind == HIR_EXPR_FIELD && ctx.hir.pool.is_unique(lhs_row.type_id) &&
+                      lhs_row.data0 != HIR_NONE && hir_i64(lhs_row.data0) < ctx.hir.exprs.len() {
+                let base_row = ctx.hir.exprs.index_get(hir_i64(lhs_row.data0))
+                let mut fdf_sym: u32 = CBPIR_NONE
+                let mut base_lid: u32 = HIR_NONE
+                let mut fidx_i64: i64 = -1
+                if base_row.kind == HIR_EXPR_LOCAL && base_row.data0 != HIR_NONE {
+                    base_lid = base_row.data0
+                    let btrow = ctx.hir.pool.type_row(base_row.type_id)
+                    if btrow.kind == HIR_TY_STRUCT {
+                        fidx_i64 = h2c_field_idx_in_def(ctx, btrow.def_id, lhs_row.data1)
+                        if fidx_i64 >= 0 {
+                            if let Some(existing_fdf) = pb.drop_flag_syms.get(h2c_field_df_key(base_lid, fidx_i64)) {
+                                fdf_sym = existing_fdf
+                            }
+                        }
                     }
                 }
-                if !is_self_assign {
+                if fdf_sym != CBPIR_NONE {
+                    let rhs_sym = ctx.pool.intern_sym(f"$assign_rhs_{stmt_id}_{pb.insts.len()}")?
+                    stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, rhs_sym, rhs_id, lhs_cb_ty, st.span))
+                    rhs_id = pb.emit_val(CBPIR_OP_VAR, 0, lhs_cb_ty, rhs_sym, 0, 0, st.span)
+
+                    let mut is_self_field = false
+                    if st.data2 != HIR_NONE && hir_i64(st.data2) < ctx.hir.exprs.len() {
+                        let rhs_row = ctx.hir.exprs.index_get(hir_i64(st.data2))
+                        if rhs_row.kind == HIR_EXPR_FIELD && rhs_row.data1 == lhs_row.data1 &&
+                           rhs_row.data0 != HIR_NONE && hir_i64(rhs_row.data0) < ctx.hir.exprs.len() {
+                            let rbase = ctx.hir.exprs.index_get(hir_i64(rhs_row.data0))
+                            if rbase.kind == HIR_EXPR_LOCAL && rbase.data0 == base_lid {
+                                is_self_field = true
+                            }
+                        }
+                    }
+                    if !is_self_field {
+                        let bsr = h2c_local_sym(mut ctx, pb, base_lid)?
+                        let base_sym = bsr.0
+                        pb = bsr.1
+                        let base_cb_ty = h2c_map_ty(ctx, base_row.type_id)
+                        let base_var = pb.emit_val(CBPIR_OP_VAR, 0, base_cb_ty, base_sym, 0, 0, st.span)
+                        let fname = ctx.hir.pool.sym_text(lhs_row.data1)
+                        let fsym = ctx.pool.intern_sym(fname)?
+                        let old_fval = pb.emit_val(CBPIR_OP_FIELD, 0, lhs_cb_ty, base_var, h2c_u32(fidx_i64), fsym, st.span)
+                        let old_drops = DomainVec[u32].with_capacity(4)
+                        defer old_drops.drop()
+                        pb = h2c_emit_drop_insts(mut ctx, pb, old_fval, lhs_row.type_id, old_drops, st.span, 0)?
+                        if old_drops.len() > 0 {
+                            let br = h2c_emit_guarded_drop_branch(mut ctx, pb, fdf_sym, old_drops, st.span)?
+                            stmt_insts.push(br.0)
+                            pb = br.1
+                        }
+                    }
+                    reactivate_df = fdf_sym
+                } else {
+                    let rhs_sym = ctx.pool.intern_sym(f"$assign_rhs_{stmt_id}_{pb.insts.len()}")?
+                    stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, rhs_sym, rhs_id, lhs_cb_ty, st.span))
+                    rhs_id = pb.emit_val(CBPIR_OP_VAR, 0, lhs_cb_ty, rhs_sym, 0, 0, st.span)
                     let old_drops = DomainVec[u32].with_capacity(4)
                     defer old_drops.drop()
-                    let old_val = pb.emit_val(CBPIR_OP_VAR, 0, lhs_cb_ty, place_val, 0, 0, st.span)
-                    pb = h2c_emit_drop_insts(mut ctx, pb, old_val, lhs_row.type_id, old_drops, st.span, 0)?
+                    pb = h2c_emit_drop_insts(mut ctx, pb, place_val, lhs_row.type_id, old_drops, st.span, 0)?
                     if old_drops.len() > 0 {
-                        let then_blk = pb.reserve_block(0)
-                        let sr_f = h2c_emit_set_bool_sym(mut ctx, pb, df_sym, false, st.span)?
-                        let set_false = sr_f.0
-                        pb = sr_f.1
-                        let tstart = h2c_u32(ctx.pool.extra_u32.len())
-                        let _ = ctx.pool.push_extra(set_false)?
-                        let mut di: i64 = 0
-                        while di < old_drops.len() {
-                            let _ = ctx.pool.push_extra(old_drops.index_get(di))?
-                            di += 1
+                        if base_lid != HIR_NONE {
+                            if let Some(whole_df) = pb.drop_flag_syms.get(hir_i64(base_lid)) {
+                                let then_blk = pb.reserve_block(0)
+                                let tstart = h2c_u32(ctx.pool.extra_u32.len())
+                                let mut di: i64 = 0
+                                while di < old_drops.len() {
+                                    let _ = ctx.pool.push_extra(old_drops.index_get(di))?
+                                    di += 1
+                                }
+                                pb.patch_block(then_blk, CbpirBlock {
+                                    insts_start: tstart,
+                                    insts_len: h2c_u32(old_drops.len()),
+                                    tail_inst: CBPIR_NONE,
+                                    cleanups_start: 0,
+                                    cleanups_len: 0,
+                                    flags: 0,
+                                })
+                                let df_var = pb.emit_val(CBPIR_OP_VAR, 0, ctx.bool_tid, whole_df, 0, 0, st.span)
+                                stmt_insts.push(pb.emit_stmt(CBPIR_OP_BRANCH, 0, ctx.void_tid, df_var, then_blk, CBPIR_NONE, st.span))
+                            } else {
+                                let mut di: i64 = 0
+                                while di < old_drops.len() {
+                                    stmt_insts.push(old_drops.index_get(di))
+                                    di += 1
+                                }
+                            }
+                        } else {
+                            let mut di: i64 = 0
+                            while di < old_drops.len() {
+                                stmt_insts.push(old_drops.index_get(di))
+                                di += 1
+                            }
                         }
-                        pb.patch_block(then_blk, CbpirBlock {
-                            insts_start: tstart,
-                            insts_len: h2c_u32(1 + old_drops.len()),
-                            tail_inst: CBPIR_NONE,
-                            cleanups_start: 0,
-                            cleanups_len: 0,
-                            flags: 0,
-                        })
-                        let df_var = pb.emit_val(CBPIR_OP_VAR, 0, ctx.bool_tid, df_sym, 0, 0, st.span)
-                        stmt_insts.push(pb.emit_stmt(CBPIR_OP_BRANCH, 0, ctx.void_tid, df_var, then_blk, CBPIR_NONE, st.span))
                     }
                 }
             }
@@ -1371,10 +1622,20 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             let _ = ctx.pool.push_extra(rhs_id)?
             let sid = pb.emit_stmt(CBPIR_OP_SET, 0, ctx.void_tid, estart, 4, 0, st.span)
             stmt_insts.push(sid)
-            if has_df {
-                let sr_t = h2c_emit_set_bool_sym(mut ctx, pb, df_sym, true, st.span)?
+            if reactivate_df != CBPIR_NONE {
+                let sr_t = h2c_emit_set_bool_sym(mut ctx, pb, reactivate_df, true, st.span)?
                 stmt_insts.push(sr_t.0)
                 pb = sr_t.1
+            } else if reactivate_field_lid != HIR_NONE {
+                let mut fi: i64 = 0
+                while fi < reactivate_field_cnt {
+                    if let Some(fdf_sym) = pb.drop_flag_syms.get(h2c_field_df_key(reactivate_field_lid, fi)) {
+                        let sr_t = h2c_emit_set_bool_sym(mut ctx, pb, fdf_sym, true, st.span)?
+                        stmt_insts.push(sr_t.0)
+                        pb = sr_t.1
+                    }
+                    fi += 1
+                }
             }
         } else {
             let estart = h2c_u32(ctx.pool.extra_u32.len())
@@ -1394,6 +1655,17 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
         let re = pb.invoke_lower_expr(mut ctx, st.data0)?
         let val_id = re.0
         pb = re.1
+        let expr_hir_ty = if st.data0 != HIR_NONE && hir_i64(st.data0) < ctx.hir.exprs.len() {
+            ctx.hir.exprs.index_get(hir_i64(st.data0)).type_id
+        } else { HIR_NONE }
+        if expr_hir_ty != HIR_NONE && ctx.hir.pool.is_unique(expr_hir_ty) {
+            let expr_cb_ty = h2c_map_ty(ctx, expr_hir_ty)
+            let tmp_sym = ctx.pool.intern_sym(f"$drop_expr_{stmt_id}_{pb.insts.len()}")?
+            stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, tmp_sym, val_id, expr_cb_ty, st.span))
+            let tmp_val = pb.emit_val(CBPIR_OP_VAR, 0, expr_cb_ty, tmp_sym, 0, 0, st.span)
+            pb = h2c_emit_drop_insts(mut ctx, pb, tmp_val, expr_hir_ty, stmt_insts, st.span, 0)?
+            return Ok(pb)
+        }
         let estart = h2c_u32(ctx.pool.extra_u32.len())
         let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
         let _ = ctx.pool.push_extra(val_id)?
@@ -1648,43 +1920,50 @@ pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bfl
 
     if (bflags & CBPIR_BLKF_ENTRY) != 0 {
         let hir_fn_idx = h2c_find_hir_func_for_cb(ctx, pb.fn_id)
-        if h2c_is_drop_method_func(ctx, hir_fn_idx) {
+        if hir_fn_idx >= 0 && hir_fn_idx < ctx.hir.funcs.len() {
             let hf = ctx.hir.funcs.index_get(hir_fn_idx)
-            let pm0 = ctx.hir.params.index_get(hir_i64(hf.param_start))
-            if pm0.local_id != HIR_NONE && ctx.hir.pool.is_unique(pm0.type_id) {
-                let srow = ctx.hir.pool.type_row(pm0.type_id)
-                let sdef = if srow.kind == HIR_TY_STRUCT { srow.def_id } else { HIR_NONE }
-                let usage = h2c_scan_block_self_consume(ctx, hir_blk_id, pm0.local_id, sdef, 0)
-                if !usage.0 {
+            let is_drop_fn = h2c_is_drop_method_func(ctx, hir_fn_idx)
+            if is_drop_fn {
+                let pm0 = ctx.hir.params.index_get(hir_i64(hf.param_start))
+                if pm0.local_id != HIR_NONE && ctx.hir.pool.is_unique(pm0.type_id) {
                     let sr_self = h2c_local_sym(mut ctx, pb, pm0.local_id)?
                     let self_sym = sr_self.0
                     pb = sr_self.1
                     let self_cb_ty = h2c_map_ty(ctx, pm0.type_id)
-                    let self_val = pb.emit_val(CBPIR_OP_VAR, 0, self_cb_ty, self_sym, 0, 0, blk.span)
-                    let self_drops = DomainVec[u32].with_capacity(4)
-                    defer self_drops.drop()
-                    pb = h2c_emit_container_drop_insts(mut ctx, pb, self_val, pm0.type_id, self_drops, blk.span, 0, usage.1)?
-                    if self_drops.len() > 0 {
-                        pb.has_defer = true
-                        let dbid = pb.reserve_block(CBPIR_BLKF_DEFERRED)
-                        let dstart = h2c_u32(ctx.pool.extra_u32.len())
-                        let mut di: i64 = 0
-                        while di < self_drops.len() {
-                            let _ = ctx.pool.push_extra(self_drops.index_get(di))?
-                            di += 1
+                    let srow = ctx.hir.pool.type_row(pm0.type_id)
+                    if srow.kind == HIR_TY_STRUCT {
+                        let rsf = h2c_register_struct_field_drops(
+                            mut ctx, pb, pm0.local_id, self_sym, pm0.type_id, self_cb_ty,
+                            blk.span, stmt_insts, block_cleanups,
+                        )?
+                        pb = rsf.1
+                    } else {
+                        let self_val = pb.emit_val(CBPIR_OP_VAR, 0, self_cb_ty, self_sym, 0, 0, blk.span)
+                        let self_drops = DomainVec[u32].with_capacity(4)
+                        defer self_drops.drop()
+                        pb = h2c_emit_container_drop_insts(mut ctx, pb, self_val, pm0.type_id, self_drops, blk.span, 0)?
+                        if self_drops.len() > 0 {
+                            pb = h2c_emit_guarded_local_defer(
+                                mut ctx, pb, pm0.local_id, self_drops, blk.span, stmt_insts, block_cleanups,
+                            )?
                         }
-                        pb.patch_block(dbid, CbpirBlock {
-                            insts_start: dstart,
-                            insts_len: h2c_u32(self_drops.len()),
-                            tail_inst: CBPIR_NONE,
-                            cleanups_start: 0,
-                            cleanups_len: 0,
-                            flags: CBPIR_BLKF_DEFERRED,
-                        })
-                        stmt_insts.push(pb.emit_stmt(CBPIR_OP_DEFER, 0, ctx.void_tid, dbid, 0, 0, blk.span))
-                        block_cleanups.push(dbid)
                     }
                 }
+            }
+            let mut pi: i64 = if is_drop_fn { 1 } else { 0 }
+            while pi < hir_i64(hf.param_len) {
+                let pm = ctx.hir.params.index_get(hir_i64(hf.param_start) + pi)
+                if pm.is_move && pm.local_id != HIR_NONE && ctx.hir.pool.is_unique(pm.type_id) {
+                    let sr_pm = h2c_local_sym(mut ctx, pb, pm.local_id)?
+                    let pm_sym = sr_pm.0
+                    pb = sr_pm.1
+                    let pm_cb_ty = h2c_map_ty(ctx, pm.type_id)
+                    pb = h2c_register_local_drop(
+                        mut ctx, pb, pm.local_id, pm_sym, pm.type_id, pm_cb_ty,
+                        blk.span, stmt_insts, block_cleanups,
+                    )?
+                }
+                pi += 1
             }
         }
     }
@@ -1711,6 +1990,13 @@ pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bfl
                 pb = dr.1
                 let sid = pb.emit_stmt(CBPIR_OP_RETURN, 0, ctx.void_tid, tail_inst, 0, 0, te_row.span)
                 stmt_insts.push(sid)
+                tail_inst = CBPIR_NONE
+            } else if te_row.type_id != HIR_NONE && ctx.hir.pool.is_unique(te_row.type_id) {
+                let te_cb_ty = h2c_map_ty(ctx, te_row.type_id)
+                let tmp_sym = ctx.pool.intern_sym(f"$drop_tail_{hir_blk_id}_{pb.insts.len()}")?
+                stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, tmp_sym, tail_inst, te_cb_ty, te_row.span))
+                let tmp_val = pb.emit_val(CBPIR_OP_VAR, 0, te_cb_ty, tmp_sym, 0, 0, te_row.span)
+                pb = h2c_emit_drop_insts(mut ctx, pb, tmp_val, te_row.type_id, stmt_insts, te_row.span, 0)?
                 tail_inst = CBPIR_NONE
             } else {
                 let xstart = h2c_u32(ctx.pool.extra_u32.len())

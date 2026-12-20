@@ -475,3 +475,59 @@ fn main() {
     let b = CustomPartial { first: Ticket { n: 3 }, second: Ticket { n: 4 } }
 }
 """, [3, 20, 4, 10, 2, 1])
+
+    def test_large_array_reverse_drop_order(self):
+        self.assert_drops("""
+fn main() {
+    let arr: [18]Ticket = [
+        Ticket { n: 1 }, Ticket { n: 2 }, Ticket { n: 3 },
+        Ticket { n: 4 }, Ticket { n: 5 }, Ticket { n: 6 },
+        Ticket { n: 7 }, Ticket { n: 8 }, Ticket { n: 9 },
+        Ticket { n: 10 }, Ticket { n: 11 }, Ticket { n: 12 },
+        Ticket { n: 13 }, Ticket { n: 14 }, Ticket { n: 15 },
+        Ticket { n: 16 }, Ticket { n: 17 }, Ticket { n: 18 },
+    ]
+}
+""", range(18, 0, -1))
+
+    def test_custom_drop_conditional_field_consume_and_early_return(self):
+        self.assert_drops("""
+@unique
+struct CustomCond { flag: bool, early: bool, first: Ticket, second: Ticket }
+impl Drop for CustomCond {
+    fn drop(move self) -> void {
+        if self.early {
+            println("30")
+            return
+        }
+        if self.flag {
+            self.first.drop()
+            println("10")
+        } else {
+            self.second.drop()
+            println("20")
+        }
+    }
+}
+fn run(flag: bool, early: bool, a: i64, b: i64) {
+    let c = CustomCond { flag: flag, early: early, first: Ticket { n: a }, second: Ticket { n: b } }
+}
+fn main() {
+    run(true, false, 1, 2)
+    run(false, false, 3, 4)
+    run(false, true, 5, 6)
+}
+""", [1, 10, 2, 4, 20, 3, 30, 6, 5])
+
+    def test_partial_move_then_whole_and_field_overwrite(self):
+        self.assert_drops("""
+fn main() {
+    let mut p = Pair { first: Ticket { n: 1 }, second: Ticket { n: 2 } }
+    let x = move p.first
+    x.drop()
+    p = Pair { first: Ticket { n: 3 }, second: Ticket { n: 4 } }
+    let y = move p.second
+    y.drop()
+    p.second = Ticket { n: 5 }
+}
+""", [1, 2, 4, 5, 3])
