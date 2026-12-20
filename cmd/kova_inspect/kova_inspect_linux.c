@@ -188,7 +188,8 @@ int main(int argc, char** argv) {
             carrier_active[c] = atomic_load_explicit(&hdr->carriers[c].active_state, memory_order_acquire);
         }
 
-        uint64_t s2 = atomic_load_explicit(&hdr->seqlock, memory_order_acquire);
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t s2 = atomic_load_explicit(&hdr->seqlock, memory_order_relaxed);
         if (s1 == s2) {
             seqlock_ok = true;
             break;
