@@ -503,9 +503,14 @@ bool PirLowerer::predeclare_functions(std::string& err) {
     if (view_.header->entry_fn_id != CBPIR_NONE) enqueue_fn(view_.header->entry_fn_id);
     for (uint32_t i = 0; i < view_.func_count; ++i) {
         const auto& fd = view_.funcs[i];
-        // Executable reachability starts at the entry function. Declarations
-        // and public bodies enter through the call, address, closure, TLS, or
-        // vtable graph below.
+        // Executable reachability starts at the entry function. Package
+        // objects retain their public roots for downstream package linking.
+        // Other declarations and bodies enter through the call, address,
+        // closure, TLS, or vtable graph below.
+        if (config_.package_object() &&
+            (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0u) {
+            enqueue_fn(i);
+        }
         if (fd.tls_dtor_fn != CBPIR_NONE) enqueue_fn(fd.tls_dtor_fn);
     }
     for (uint32_t gi = 0; gi < view_.global_count; ++gi) {
