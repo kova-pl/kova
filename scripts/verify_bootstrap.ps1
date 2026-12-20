@@ -42,10 +42,10 @@ function Assert-FixedPoint {
 }
 
 function Build-Stage {
-    param([string] $Compiler, [string] $Kir)
+    param([string] $Compiler, [string] $Cbpir)
 
     $report = Invoke-CheckedNative $Compiler @('build', $compilerSource, '-o', $linkOutput,
-        "--emit-kir=$Kir", "--keep-obj=$linkArchive", $optFlag, '--self-link', '--timings', '--format=json')
+        "--emit-cbpir=$Cbpir", "--keep-obj=$linkArchive", $optFlag, '--self-link', '--timings', '--format=json')
     $timings = @($report | Where-Object { $_ -match '^\{' } | ConvertFrom-Json |
         Where-Object { $null -ne $_.cgu_total })
     if ($timings.Count -ne 1) {
@@ -97,10 +97,11 @@ try {
     $alias = Join-Path $BuildDir 'stage1-bin/kova.exe'
     $stage2 = Join-Path $BuildDir 'kova-stage2.exe'
     $stage3 = Join-Path $BuildDir 'kova-stage3.exe'
-    $kir2 = Join-Path $BuildDir 'stage2.kir'
-    $kir3 = Join-Path $BuildDir 'stage3.kir'
-    $archive2 = Join-Path $BuildDir 'stage2.a'
-    $archive3 = Join-Path $BuildDir 'stage3.a'
+    $cbpir2 = Join-Path $BuildDir 'stage2.cbpir'
+    $cbpir3 = Join-Path $BuildDir 'stage3.cbpir'
+    $archiveExtension = if ($IsWindows) { '.lib' } else { '.a' }
+    $archive2 = Join-Path $BuildDir ("stage2$archiveExtension")
+    $archive3 = Join-Path $BuildDir ("stage3$archiveExtension")
     $compilerSource = Join-Path $rootDir 'compiler/kova_s1.kova'
     $hello = Join-Path $rootDir 'examples/hello.kova'
 
@@ -187,17 +188,18 @@ try {
         Assert-Hello $stage1 $hello
 
         Write-Host '[3/5] public kova (Stage-1) -> kova-stage2'
-        Build-Stage $stage1 $kir2
+        Build-Stage $stage1 $cbpir2
         Move-Item -LiteralPath $linkOutput -Destination $stage2 -Force
         Move-Item -LiteralPath $linkArchive -Destination $archive2 -Force
 
         Write-Host '[4/5] kova-stage2 -> kova-stage3'
-        Build-Stage $stage2 $kir3
+        Build-Stage $stage2 $cbpir3
         Move-Item -LiteralPath $linkOutput -Destination $stage3 -Force
+        Move-Item -LiteralPath $linkArchive -Destination $archive3 -Force
         Assert-Hello $stage3 $hello
 
         Write-Host '[5/5] Fixed-point SHA-256 and byte comparison'
-        Assert-FixedPoint $kir2 $kir3
+        Assert-FixedPoint $cbpir2 $cbpir3
         Assert-FixedPoint $archive2 $archive3
         Assert-FixedPoint $stage2 $stage3
     }
@@ -221,7 +223,7 @@ try {
         }
     }
 
-    Write-Host 'Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, object archives, and executables are byte-identical'
+    Write-Host 'Bootstrap fixed point verified: Stage-2 and Stage-3 CBPIR, object archives, and executables are byte-identical'
 }
 finally {
     $buildLock.Dispose()
