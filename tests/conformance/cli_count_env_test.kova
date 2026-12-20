@@ -1,0 +1,225 @@
+import std.cli
+import std.collections.{Vec}
+import std.mem.{ByteSize, ArenaMgr}
+
+@no_suspend
+fn env_none(key: String) -> Option[String] {
+    return None
+}
+
+@no_suspend
+fn env_zero(key: String) -> Option[String] {
+    if key == "VERBOSE" { return Some("0") }
+    return None
+}
+
+@no_suspend
+fn env_three(key: String) -> Option[String] {
+    if key == "VERBOSE" { return Some("3") }
+    return None
+}
+
+@no_suspend
+fn env_neg(key: String) -> Option[String] {
+    if key == "VERBOSE" { return Some("-1") }
+    return None
+}
+
+@no_suspend
+fn env_bad(key: String) -> Option[String] {
+    if key == "VERBOSE" { return Some("abc") }
+    return None
+}
+
+@no_suspend
+fn env_empty(key: String) -> Option[String] {
+    if key == "VERBOSE" { return Some("") }
+    return None
+}
+
+fn parse_ok(command: Command, raw_args: []String) -> Matches {
+    match command.parse_slice(raw_args) {
+        Ok(ParseResult.Matched(matches)) => { return matches },
+        _ => { assert(false) },
+    }
+    return parse_ok(command, raw_args)
+}
+
+fn parse_ok_with_env(command: Command, raw_args: []String, env: CliEnvLookup) -> Matches {
+    let args = Vec[String].new()
+    defer args.drop()
+    for arg in raw_args { args.push(arg) }
+    match command.parse_with_env(args, env) {
+        Ok(ParseResult.Matched(matches)) => { return matches },
+        _ => { assert(false) },
+    }
+    return parse_ok_with_env(command, raw_args, env)
+}
+
+fn expect_err(command: Command, raw_args: []String, kind: CommandErrKind, arg: String) {
+    match command.parse_slice(raw_args) {
+        Err(error) => {
+            assert_eq(error.kind, kind)
+            assert_eq(error.arg, arg)
+        },
+        _ => { assert(false) },
+    }
+}
+
+fn expect_err_with_env(command: Command, raw_args: []String, env: CliEnvLookup,
+    kind: CommandErrKind, arg: String,
+) {
+    let args = Vec[String].new()
+    defer args.drop()
+    for item in raw_args { args.push(item) }
+    match command.parse_with_env(args, env) {
+        Err(error) => {
+            assert_eq(error.kind, kind)
+            assert_eq(error.arg, arg)
+        },
+        _ => { assert(false) },
+    }
+}
+
+fn exercise_count_env_zero_preserves_source_and_blocks_default() {
+    let command = Command.new("tool")
+    .opt(Opt.count("verbose").short("v").env("VERBOSE").default_val("2"))
+
+    // Explicit VERBOSE=0 must record Env source and not fall through to default_val("2").
+    let zero = parse_ok_with_env(command, [], env_zero)
+    assert_eq(zero.get_count("verbose"), 0)
+    assert(!zero.has_flag("verbose"))
+    assert_eq(zero.value_source("verbose"), Some(ValueSource.Env))
+    let Some(slot) = zero.slot(0) else { assert(false); return }
+    assert_eq(slot.occurrences(), 0)
+    assert_eq(slot.source, Some(ValueSource.Env))
+
+    // Unset VERBOSE falls through to default_val("2").
+    let defaulted = parse_ok_with_env(command, [], env_none)
+    assert_eq(defaulted.get_count("verbose"), 2)
+    assert(defaulted.has_flag("verbose"))
+    assert_eq(defaulted.value_source("verbose"), Some(ValueSource.Default))
+
+    // Positive VERBOSE=3 sets count 3 with Env source.
+    let positive = parse_ok_with_env(command, [], env_three)
+    assert_eq(positive.get_count("verbose"), 3)
+    assert(positive.has_flag("verbose"))
+    assert_eq(positive.value_source("verbose"), Some(ValueSource.Env))
+
+    // Explicit VERBOSE=0 satisfies a required count option.
+    let required = Command.new("tool")
+    .opt(Opt.count("verbose").short("v").env("VERBOSE").required())
+    let req_zero = parse_ok_with_env(required, [], env_zero)
+    assert_eq(req_zero.get_count("verbose"), 0)
+    assert_eq(req_zero.value_source("verbose"), Some(ValueSource.Env))
+    expect_err_with_env(required, [], env_none, CommandErrKind.MissingRequiredOpt, "--verbose")
+
+    // Default zero also records Default source.
+    let default_zero = Command.new("tool")
+    .opt(Opt.count("verbose").short("v").env("VERBOSE").default_val("0"))
+    let dz = parse_ok_with_env(default_zero, [], env_none)
+    assert_eq(dz.get_count("verbose"), 0)
+    assert_eq(dz.value_source("verbose"), Some(ValueSource.Default))
+}
+
+fn exercise_count_env_errors() {
+    let command = Command.new("tool")
+    .opt(Opt.count("verbose").short("v").env("VERBOSE").default_val("2"))
+
+    expect_err_with_env(command, [], env_neg, CommandErrKind.InvalidInt, "--verbose")
+    expect_err_with_env(command, [], env_bad, CommandErrKind.InvalidInt, "--verbose")
+    expect_err_with_env(command, [], env_empty, CommandErrKind.InvalidInt, "--verbose")
+}
+
+fn exercise_count_cli_flags_and_precedence() {
+    let command = Command.new("tool")
+    .opt(Opt.count("verbose").short("v").env("VERBOSE").default_val("2"))
+
+    // Bare --verbose and clustered -vvv keep existing counting behavior.
+    let single = parse_ok_with_env(command, ["--verbose"], env_none)
+    assert_eq(single.get_count("verbose"), 1)
+    assert_eq(single.value_source("verbose"), Some(ValueSource.Cli))
+
+    let double = parse_ok_with_env(command, ["--verbose", "--verbose"], env_none)
+    assert_eq(double.get_count("verbose"), 2)
+    assert_eq(double.value_source("verbose"), Some(ValueSource.Cli))
+
+    let triple = parse_ok_with_env(command, ["-vvv"], env_none)
+    assert_eq(triple.get_count("verbose"), 3)
+    assert_eq(triple.value_source("verbose"), Some(ValueSource.Cli))
+
+    // CLI takes precedence over env (including zero and invalid env values).
+    let cli_over_zero = parse_ok_with_env(command, ["-v"], env_zero)
+    assert_eq(cli_over_zero.get_count("verbose"), 1)
+    assert_eq(cli_over_zero.value_source("verbose"), Some(ValueSource.Cli))
+
+    let cli_over_bad = parse_ok_with_env(command, ["-vvv"], env_bad)
+    assert_eq(cli_over_bad.get_count("verbose"), 3)
+    assert_eq(cli_over_bad.value_source("verbose"), Some(ValueSource.Cli))
+
+    let cli_over_neg = parse_ok_with_env(command, ["--verbose"], env_neg)
+    assert_eq(cli_over_neg.get_count("verbose"), 1)
+    assert_eq(cli_over_neg.value_source("verbose"), Some(ValueSource.Cli))
+
+    // Count option still rejects attached values on CLI.
+    expect_err(command, ["--verbose=1"], CommandErrKind.UnexpectedValue, "--verbose")
+}
+
+fn exercise_count_subcommand_env_zero() {
+    let global_cmd = Command.new("tool")
+    .global_opt(Opt.count("verbose").short("v").env("VERBOSE").default_val("2"))
+    .subcommand(Command.new("run"))
+
+    let global_zero = parse_ok_with_env(global_cmd, ["run"], env_zero)
+    assert_eq(global_zero.get_count("verbose"), 0)
+    assert_eq(global_zero.value_source("verbose"), Some(ValueSource.Env))
+
+    let local_child = Command.new("run")
+    .opt(Opt.count("verbose").short("v").env("VERBOSE").default_val("2"))
+    let root = Command.new("tool").subcommand(local_child)
+    let child_zero = parse_ok_with_env(root, ["run"], env_zero)
+    assert_eq(child_zero.get_count("verbose"), 0)
+    assert_eq(child_zero.value_source("verbose"), Some(ValueSource.Env))
+    let Some(sub) = child_zero.subcommand_matches() else { assert(false); return }
+    assert_eq(sub.get_count("verbose"), 0)
+    assert_eq(sub.value_source("verbose"), Some(ValueSource.Env))
+}
+
+fn exercise_negated_bool_rejects_attached_value() {
+    let command = Command.new("tool")
+    .opt(Opt.bool_negatable("color"))
+
+    let on = parse_ok(command, ["--color"])
+    assert_eq(on.get_bool("color"), Some(true))
+    assert_eq(on.value_source("color"), Some(ValueSource.Cli))
+
+    let explicit_false = parse_ok(command, ["--color=false"])
+    assert_eq(explicit_false.get_bool("color"), Some(false))
+    assert_eq(explicit_false.value_source("color"), Some(ValueSource.Cli))
+
+    let negated = parse_ok(command, ["--no-color"])
+    assert_eq(negated.get_bool("color"), Some(false))
+    assert_eq(negated.value_source("color"), Some(ValueSource.Cli))
+
+    expect_err(command, ["--no-color=false"], CommandErrKind.UnexpectedValue, "--no-color")
+    expect_err(command, ["--no-color=true"], CommandErrKind.UnexpectedValue, "--no-color")
+    expect_err(command, ["--no-color=bogus"], CommandErrKind.UnexpectedValue, "--no-color")
+    expect_err(command, ["--no-color="], CommandErrKind.UnexpectedValue, "--no-color")
+}
+
+fn main() {
+    let arena = ArenaMgr.create(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) {
+        exercise_count_env_zero_preserves_source_and_blocks_default()
+        exercise_count_env_errors()
+        exercise_count_cli_flags_and_precedence()
+        exercise_count_subcommand_env_zero()
+        exercise_negated_bool_rejects_attached_value()
+    }
+}
+
+@test("count env zero preservation and negated flag value rejection")
+fn cli_count_env_and_negated_flag_tests() -> void {
+    main()
+}
