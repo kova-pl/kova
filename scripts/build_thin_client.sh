@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_BIN="${1:-${ROOT_DIR}/build/kova-thin}"
 SRC_FILE="${ROOT_DIR}/runtime/native/kova_thin_client.c"
+KOVA_THIN_SOURCE="${ROOT_DIR}/runtime/thin/client.kova"
 
 CC_BIN="${CC:-cc}"
 UNAME_S="$(uname -s 2>/dev/null || echo unknown)"
@@ -19,6 +20,10 @@ case "${UNAME_S}" in
 esac
 
 mkdir -p "$(dirname "${OUT_BIN}")"
+
+if [[ -n "${KOVA_BIN:-}" && -x "${KOVA_BIN}" ]]; then
+    "${KOVA_BIN}" check "${KOVA_THIN_SOURCE}"
+fi
 
 "${CC_BIN}" -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic \
     "${SRC_FILE}" -o "${OUT_BIN}" ${LINK_ARGS[@]+"${LINK_ARGS[@]}"}
