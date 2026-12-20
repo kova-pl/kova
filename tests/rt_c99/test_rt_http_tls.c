@@ -1435,11 +1435,13 @@ typedef struct {
     size_t expected_head_len;
     char expected_fill;
     tls_send_gate_t* release_gate;
+    volatile int server_error_status;
 } https_send_server_t;
 
 static void serve_https_send_test(void* arg) {
-    const https_send_server_t* server = arg;
+    https_send_server_t* server = arg;
     const int64_t tls = keel_tls_accept_fd(*server->fd, server->certs->cert, server->certs->key, server->deadline);
+    if (tls <= 0) server->server_error_status = 1;
     require(tls > 0, "TLS send test server handshake");
     *server->fd = -1;
 
@@ -1454,18 +1456,21 @@ static void serve_https_send_test(void* arg) {
     }
 
     char* chunk = malloc(server->read_chunk);
+    if (!chunk) server->server_error_status = 2;
     require(chunk != NULL, "allocate TLS send test receive buffer");
     size_t received = 0;
     while (received < server->expected_total) {
         size_t want = server->expected_total - received;
         if (want > server->read_chunk) want = server->read_chunk;
         const int64_t count = keel_tls_read(tls, chunk, (int64_t)want, server->deadline);
+        if (count <= 0) server->server_error_status = 3;
         require(count > 0, "read TLS partial-write payload");
         for (int64_t i = 0; i < count; ++i) {
             const size_t pos = received + (size_t)i;
             const char expected = pos < server->expected_head_len
                                       ? server->expected_head[pos]
                                       : server->expected_fill;
+            if (chunk[i] != expected) server->server_error_status = 4;
             require(chunk[i] == expected, "TLS partial-write payload byte matches");
         }
         received += (size_t)count;
@@ -1475,6 +1480,19 @@ static void serve_https_send_test(void* arg) {
     }
     free(chunk);
     (void)keel_tls_close(tls, server->deadline);
+}
+
+static void require_https_send(bool condition, const char* message, bool use_step,
+                               int64_t sent, int64_t expected_total, uint64_t elapsed_ns,
+                               const https_send_server_t* server) {
+    if (condition) return;
+    fprintf(stderr,
+            "FAIL: %s (use_step=%s sent=%lld expected_total=%lld elapsed_ns=%llu "
+            "server_error_status=%d)\n",
+            message, use_step ? "true" : "false", (long long)sent,
+            (long long)expected_total, (unsigned long long)elapsed_ns,
+            server->server_error_status);
+    exit(EXIT_FAILURE);
 }
 
 static void test_https_send_partial_write_refresh(const certs_t* certs, bool use_step) {
@@ -1506,6 +1524,7 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
         .expected_head_len = head_len,
         .expected_fill = 't',
         .release_gate = NULL,
+        .server_error_status = 0,
     };
     worker_t worker;
     start_worker(&worker, serve_https_send_test, &server);
@@ -1528,8 +1547,12 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
         sent = keel_http_wire_send_parts(wire, head, (int64_t)head_len, body, (int64_t)body_size);
     }
     const uint64_t elapsed_ns = keel_monotonic_now_ns() - start_ns;
-    require(sent == expected_total, "TLS partial writes refresh idle deadline and send full payload");
-    require(elapsed_ns > 2 * idle_ns, "TLS partial-write transfer exceeded 2x idle timeout");
+    require_https_send(sent == expected_total,
+                       "TLS partial writes refresh idle deadline and send full payload",
+                       use_step, sent, expected_total, elapsed_ns, &server);
+    require_https_send(elapsed_ns > 2 * idle_ns,
+                       "TLS partial-write transfer exceeded 2x idle timeout",
+                       use_step, sent, expected_total, elapsed_ns, &server);
 
     join_worker(&worker);
     keel_http_wire_destroy(wire);
