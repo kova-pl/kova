@@ -118,8 +118,8 @@ try:
                 f"seed_tag=bootstrap-v{version}-{commit}\n"
                 "seed_url_template=https://github.com/kova-pl/kova/releases/download/{tag}/{filename}\n"
                 "release_status=publish verified seed assets before removing tracked seeds\n"
-                f"cbpir_file={seed_name}\n"
-                "cbpir_format=cbpir-v1\n"
+                f"seed_file={seed_name}\n"
+                "seed_format=cbpir-v1\n"
                 f"bitcode_file={bitcode_name}\n"
                 "bitcode_format=llvm-bc-portable-native64\n"
                 f"bitcode_bytes={len(bc_data)}\n"
@@ -127,8 +127,8 @@ try:
                 f"compiler_version={version}\n"
                 f"base_commit={commit}\n"
                 "stage1_entry=compiler/kova_s1.kova\n"
-                f"cbpir_bytes={len(data)}\n"
-                f"cbpir_sha256={digest}\n"
+                f"seed_bytes={len(data)}\n"
+                f"seed_sha256={digest}\n"
                 "llvm_major=23\n",
                 encoding="utf-8",
             )
@@ -247,6 +247,8 @@ WORK_DIR="$(mktemp -d "$BUILD_DIR/seed-blind.XXXXXXXX")"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 STAGED_CBPIR="$WORK_DIR/stage1_seed.cbpir"
 STAGED_BC="$WORK_DIR/stage1_seed.bc"
+SEED_LL_DIR="$WORK_DIR/seed_ll"
+mkdir -p "$SEED_LL_DIR"
 
 LLVM_DIR_CFG="$(sed -n 's/^LLVM_DIR:[^=]*=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
 LLVM_OPT="${LLVM_DIR_CFG:+$LLVM_DIR_CFG/../../../bin/opt}"
@@ -254,12 +256,41 @@ if [[ ! -x "$LLVM_OPT" ]]; then
     LLVM_OPT="$(command -v opt)"
 fi
 LLVM_DIS="$(dirname "$LLVM_OPT")/llvm-dis"
-(cd "$ROOT_DIR" && "$BUILD_DIR/kova-stage2" check compiler/kova_s1.kova --opt=0 \
-    --emit-llvm) > "$WORK_DIR/stage1.ll"
+LLVM_LINK="$(dirname "$LLVM_OPT")/llvm-link"
+if [[ ! -x "$LLVM_LINK" || ! -x "$LLVM_DIS" ]]; then
+    echo "error: llvm-link and llvm-dis are required beside $LLVM_OPT" >&2
+    exit 1
+fi
+if ! (cd "$ROOT_DIR" && \
+    KOVA_EMIT_LLVM_DIR="$SEED_LL_DIR" \
+    KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1 \
+    KOVA_STD_DIR="$ROOT_DIR/std" \
+    KEEL_STD_DIR="$ROOT_DIR/std" \
+    KEEL_SOURCE_ROOT="$ROOT_DIR" \
+    "$BUILD_DIR/kova-stage2" check compiler/kova_s1.kova \
+        --opt=0 --obs=off --self-link --emit-cbpir="$STAGED_CBPIR" --emit-llvm \
+    > "$WORK_DIR/stage1-emit.log" 2>&1); then
+    tail -n 80 "$WORK_DIR/stage1-emit.log"
+    exit 1
+fi
 cp "$BUILD_DIR/stage2.cbpir" "$STAGED_CBPIR"
 cmp "$BUILD_DIR/stage2.cbpir" "$STAGED_CBPIR"
-neutralize_bootstrap_seed_ir "$WORK_DIR/stage1.ll" |
-    "$LLVM_OPT" -passes='function(mem2reg,simplifycfg),strip-dead-prototypes' -strip-debug -o "$STAGED_BC"
+shopt -s nullglob
+PACKAGE_LL=("$SEED_LL_DIR"/*.ll)
+shopt -u nullglob
+if (( ${#PACKAGE_LL[@]} == 0 )); then
+    echo "error: compiler emitted no package LLVM modules" >&2
+    exit 1
+fi
+NEUTRALIZED_LL=()
+for package_ll in "${PACKAGE_LL[@]}"; do
+    neutralized="$WORK_DIR/neutralized_$(basename "$package_ll")"
+    neutralize_bootstrap_seed_ir "$package_ll" > "$neutralized"
+    NEUTRALIZED_LL+=("$neutralized")
+done
+"$LLVM_LINK" "${NEUTRALIZED_LL[@]}" -o "$WORK_DIR/linked.bc"
+"$LLVM_OPT" -passes='function(mem2reg,simplifycfg),strip-dead-prototypes' -strip-debug \
+    "$WORK_DIR/linked.bc" -o "$STAGED_BC"
 "$LLVM_DIS" -o "$WORK_DIR/portable.ll" < "$STAGED_BC"
 python3 - "$ROOT_DIR" "$STAGED_CBPIR" "$WORK_DIR/portable.ll" <<'PYTHON'
 from pathlib import Path
@@ -278,6 +309,8 @@ with Path(sys.argv[3]).open(encoding="utf-8") as portable:
             sys.exit(f"error: seed retains a target directive: {line}")
         if re.match(r'^!\d+ = !\{i32 \d+, !"keel\.abi\.fingerprint", ', line):
             sys.exit(f"error: seed retains a native ABI marker: {line}")
+        if re.match(r'^declare .*@keel_fn_', line):
+            sys.exit(f"error: seed retains an undefined Kova function: {line}")
         if line.startswith("declare ") and "@llvm." not in line:
             signature = line.split(" #", 1)[0]
             # C bool carries one bit on all seed hosts. Other extensions
@@ -332,7 +365,11 @@ CC="$CC_BIN" CXX="$CXX_BIN" cmake -S "$ROOT_DIR" -B "$BLIND_BUILD" \
     -DCMAKE_BUILD_TYPE=Release \
     -DKEEL_BOOTSTRAP_FROM_SEED=ON \
     -DKEEL_BOOTSTRAP_SEED="$STAGED_BC" \
-    -DKOVA_BOOTSTRAP_SEED_MANIFEST="$STAGED_MANIFEST"
+    -DKOVA_BOOTSTRAP_SEED_MANIFEST="$STAGED_MANIFEST" \
+    -DKEEL_PREBUILT_STAGE1_COMPILER= \
+    -DKOVA_AUTO_BOOTSTRAP_CACHE=OFF \
+    -DKEEL_CACHE_STAGE1_OBJECTS=OFF \
+    -DKOVA_COMPILER_OBS_LITE=OFF
 
 echo "[4/5] Verifying the blind Stage-2 == Stage-3 fixed point..."
 bash "$ROOT_DIR/scripts/verify_bootstrap.sh" "$BLIND_BUILD"
