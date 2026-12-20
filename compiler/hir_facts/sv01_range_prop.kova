@@ -1,0 +1,799 @@
+//! SV-01 Range & Interval Fact Propagation Core (pure Kova, zero C/C++).
+//!
+//! Provides a sound, panic-free closed integer interval abstract domain `[lo, hi]`
+//! with lattice operations (join, meet, widen), overflow-safe arithmetic transfer
+//! functions (`proved_no_overflow`), bounds-check discharge (`proved_in_bounds`),
+//! branch/contract condition refinement, and `RangeEnv` propagation over typed
+//! `ContractExprNode` trees.
+
+package stage1.hir_facts
+
+import stage1.hir_facts.fact_contract.{StableLocalIdentity}
+import stage1.hir_facts.sv01_proof_contract.{
+    ArithmeticOpKind, ContractExprKind, ContractExprNode, IntInterval, IntWidthKind,
+    ProofDischargeKind, ProofStatus, ProofWitness, ProvedInBoundsFact, ProvedNoOverflowFact,
+    StableProofSiteId, int_width_bits,
+}
+import std.collections.{Vec}
+
+pub const SV01_I64_MAX: i64 = 9223372036854775807
+pub const SV01_I64_MIN: i64 = -9223372036854775807 - 1
+
+/// Result of abstract interval arithmetic for a single binary operation.
+pub struct IntervalArithResult {
+    pub interval: IntInterval,
+    pub proved_no_overflow: bool,
+    pub non_zero_divisor: bool,
+    pub valid_shift: bool,
+}
+
+/// Variable -> IntInterval environment for intra-procedural CFG / contract propagation.
+pub struct RangeEnv {
+    pub names: Vec[String],
+    pub intervals: Vec[IntInterval],
+}
+
+@pure
+@no_suspend
+pub fn interval_bottom() -> IntInterval {
+    return IntInterval { lo: 1, hi: 0, is_bottom: true, is_top: false }
+}
+
+@pure
+@no_suspend
+pub fn interval_top() -> IntInterval {
+    return IntInterval { lo: SV01_I64_MIN, hi: SV01_I64_MAX, is_bottom: false, is_top: true }
+}
+
+@pure
+@no_suspend
+pub fn interval_const(v: i64) -> IntInterval {
+    return IntInterval { lo: v, hi: v, is_bottom: false, is_top: false }
+}
+
+@pure
+@no_suspend
+pub fn interval_range(lo: i64, hi: i64) -> IntInterval {
+    if lo > hi {
+        return interval_bottom()
+    }
+    return IntInterval { lo: lo, hi: hi, is_bottom: false, is_top: false }
+}
+
+@pure
+@no_suspend
+pub fn width_min_i64(width: IntWidthKind) -> i64 {
+    return match width {
+        .I8 => -128,
+        .I16 => -32768,
+        .I32 => -2147483648,
+        .I64 => SV01_I64_MIN,
+        .U8 => 0,
+        .U16 => 0,
+        .U32 => 0,
+        .U64 => 0,
+    }
+}
+
+@pure
+@no_suspend
+pub fn width_max_i64(width: IntWidthKind) -> i64 {
+    return match width {
+        .I8 => 127,
+        .I16 => 32767,
+        .I32 => 2147483647,
+        .I64 => SV01_I64_MAX,
+        .U8 => 255,
+        .U16 => 65535,
+        .U32 => 4294967295,
+        // Conservative upper bound representable in signed i64.
+        .U64 => SV01_I64_MAX,
+    }
+}
+
+@pure
+@no_suspend
+pub fn interval_for_width(width: IntWidthKind) -> IntInterval {
+    if let IntWidthKind.U64 = width {
+        return interval_top()
+    }
+    return interval_range(width_min_i64(width), width_max_i64(width))
+}
+
+@pure
+@no_suspend
+pub fn interval_eq(a: IntInterval, b: IntInterval) -> bool {
+    if a.is_bottom && b.is_bottom { return true }
+    if a.is_bottom != b.is_bottom { return false }
+    if a.is_top && b.is_top { return true }
+    if a.is_top != b.is_top { return false }
+    return a.lo == b.lo && a.hi == b.hi
+}
+
+@pure
+@no_suspend
+pub fn interval_contains(iv: IntInterval, v: i64) -> bool {
+    if iv.is_bottom { return false }
+    if iv.is_top { return true }
+    return v >= iv.lo && v <= iv.hi
+}
+
+@pure
+@no_suspend
+pub fn interval_subset_of(sub: IntInterval, sup: IntInterval) -> bool {
+    if sub.is_bottom { return true }
+    if sup.is_top { return true }
+    if sub.is_top || sup.is_bottom { return false }
+    return sub.lo >= sup.lo && sub.hi <= sup.hi
+}
+
+@pure
+@no_suspend
+pub fn interval_fits_width(iv: IntInterval, width: IntWidthKind) -> bool {
+    if iv.is_bottom { return true }
+    if iv.is_top { return false }
+    return iv.lo >= width_min_i64(width) && iv.hi <= width_max_i64(width)
+}
+
+@pure
+@no_suspend
+fn min_i64(a: i64, b: i64) -> i64 {
+    return if a < b { a } else { b }
+}
+
+@pure
+@no_suspend
+fn max_i64(a: i64, b: i64) -> i64 {
+    return if a > b { a } else { b }
+}
+
+/// Sound upper bound (hull) at CFG merge points.
+@pure
+@no_suspend
+pub fn interval_join(a: IntInterval, b: IntInterval) -> IntInterval {
+    if a.is_bottom { return b }
+    if b.is_bottom { return a }
+    if a.is_top || b.is_top { return interval_top() }
+    return interval_range(min_i64(a.lo, b.lo), max_i64(a.hi, b.hi))
+}
+
+/// Sound intersection for branch/contract condition refinement.
+@pure
+@no_suspend
+pub fn interval_meet(a: IntInterval, b: IntInterval) -> IntInterval {
+    if a.is_bottom || b.is_bottom { return interval_bottom() }
+    if a.is_top { return b }
+    if b.is_top { return a }
+    return interval_range(max_i64(a.lo, b.lo), min_i64(a.hi, b.hi))
+}
+
+/// Standard interval widening operator ensuring finite fixpoint convergence on loops.
+@pure
+@no_suspend
+pub fn interval_widen(prev: IntInterval, next: IntInterval) -> IntInterval {
+    if prev.is_bottom { return next }
+    if next.is_bottom { return prev }
+    if prev.is_top || next.is_top { return interval_top() }
+    let lo_drops = next.lo < prev.lo
+    let hi_grows = next.hi > prev.hi
+    if lo_drops && hi_grows {
+        return interval_top()
+    }
+    let new_lo = if lo_drops { SV01_I64_MIN } else { prev.lo }
+    let new_hi = if hi_grows { SV01_I64_MAX } else { prev.hi }
+    if new_lo == SV01_I64_MIN && new_hi == SV01_I64_MAX {
+        return interval_top()
+    }
+    return interval_range(new_lo, new_hi)
+}
+
+@pure
+@no_suspend
+pub fn checked_add_i64(a: i64, b: i64) -> Option[i64] {
+    if b > 0 && a > SV01_I64_MAX - b { return None }
+    if b < 0 && a < SV01_I64_MIN - b { return None }
+    return Some(a + b)
+}
+
+@pure
+@no_suspend
+pub fn checked_sub_i64(a: i64, b: i64) -> Option[i64] {
+    if b < 0 && a > SV01_I64_MAX + b { return None }
+    if b > 0 && a < SV01_I64_MIN + b { return None }
+    return Some(a - b)
+}
+
+@pure
+@no_suspend
+pub fn checked_mul_i64(a: i64, b: i64) -> Option[i64] {
+    if a == 0 || b == 0 { return Some(0) }
+    if a == -1 && b == SV01_I64_MIN { return None }
+    if b == -1 && a == SV01_I64_MIN { return None }
+    if a > 0 {
+        if b > 0 {
+            if a > SV01_I64_MAX / b { return None }
+        } else {
+            if b < SV01_I64_MIN / a { return None }
+        }
+    } else {
+        if b > 0 {
+            if a < SV01_I64_MIN / b { return None }
+        } else {
+            if a < SV01_I64_MAX / b { return None }
+        }
+    }
+    return Some(a * b)
+}
+
+/// Abstract addition transfer function with exact `proved_no_overflow` discharge.
+@pure
+@no_suspend
+pub fn propagate_add(lhs: IntInterval, rhs: IntInterval, width: IntWidthKind) -> IntervalArithResult {
+    if lhs.is_bottom || rhs.is_bottom {
+        return IntervalArithResult {
+            interval: interval_bottom(),
+            proved_no_overflow: true,
+            non_zero_divisor: true,
+            valid_shift: true,
+        }
+    }
+    if lhs.is_top || rhs.is_top {
+        return IntervalArithResult {
+            interval: interval_top(),
+            proved_no_overflow: false,
+            non_zero_divisor: true,
+            valid_shift: true,
+        }
+    }
+    let lo_opt = checked_add_i64(lhs.lo, rhs.lo)
+    let hi_opt = checked_add_i64(lhs.hi, rhs.hi)
+    if let Some(lo) = lo_opt {
+        if let Some(hi) = hi_opt {
+            let res = interval_range(lo, hi)
+            let safe = interval_fits_width(res, width)
+            return IntervalArithResult {
+                interval: if safe { res } else { interval_for_width(width) },
+                proved_no_overflow: safe,
+                non_zero_divisor: true,
+                valid_shift: true,
+            }
+        }
+    }
+    return IntervalArithResult {
+        interval: interval_for_width(width),
+        proved_no_overflow: false,
+        non_zero_divisor: true,
+        valid_shift: true,
+    }
+}
+
+/// Abstract subtraction transfer function with exact `proved_no_overflow` discharge.
+@pure
+@no_suspend
+pub fn propagate_sub(lhs: IntInterval, rhs: IntInterval, width: IntWidthKind) -> IntervalArithResult {
+    if lhs.is_bottom || rhs.is_bottom {
+        return IntervalArithResult {
+            interval: interval_bottom(),
+            proved_no_overflow: true,
+            non_zero_divisor: true,
+            valid_shift: true,
+        }
+    }
+    if lhs.is_top || rhs.is_top {
+        return IntervalArithResult {
+            interval: interval_top(),
+            proved_no_overflow: false,
+            non_zero_divisor: true,
+            valid_shift: true,
+        }
+    }
+    let lo_opt = checked_sub_i64(lhs.lo, rhs.hi)
+    let hi_opt = checked_sub_i64(lhs.hi, rhs.lo)
+    if let Some(lo) = lo_opt {
+        if let Some(hi) = hi_opt {
+            let res = interval_range(lo, hi)
+            let safe = interval_fits_width(res, width)
+            return IntervalArithResult {
+                interval: if safe { res } else { interval_for_width(width) },
+                proved_no_overflow: safe,
+                non_zero_divisor: true,
+                valid_shift: true,
+            }
+        }
+    }
+    return IntervalArithResult {
+        interval: interval_for_width(width),
+        proved_no_overflow: false,
+        non_zero_divisor: true,
+        valid_shift: true,
+    }
+}
+
+/// Abstract multiplication transfer function over all 4 endpoint products.
+@pure
+@no_suspend
+pub fn propagate_mul(lhs: IntInterval, rhs: IntInterval, width: IntWidthKind) -> IntervalArithResult {
+    if lhs.is_bottom || rhs.is_bottom {
+        return IntervalArithResult {
+            interval: interval_bottom(),
+            proved_no_overflow: true,
+            non_zero_divisor: true,
+            valid_shift: true,
+        }
+    }
+    if lhs.is_top || rhs.is_top {
+        return IntervalArithResult {
+            interval: interval_top(),
+            proved_no_overflow: false,
+            non_zero_divisor: true,
+            valid_shift: true,
+        }
+    }
+    let p1 = checked_mul_i64(lhs.lo, rhs.lo) ?? {
+        return IntervalArithResult {
+            interval: interval_for_width(width),
+            proved_no_overflow: false,
+            non_zero_divisor: true,
+            valid_shift: true,
+        }
+    }
+    let p2 = checked_mul_i64(lhs.lo, rhs.hi) ?? {
+        return IntervalArithResult {
+            interval: interval_for_width(width),
+            proved_no_overflow: false,
+            non_zero_divisor: true,
+            valid_shift: true,
+        }
+    }
+    let p3 = checked_mul_i64(lhs.hi, rhs.lo) ?? {
+        return IntervalArithResult {
+            interval: interval_for_width(width),
+            proved_no_overflow: false,
+            non_zero_divisor: true,
+            valid_shift: true,
+        }
+    }
+    let p4 = checked_mul_i64(lhs.hi, rhs.hi) ?? {
+        return IntervalArithResult {
+            interval: interval_for_width(width),
+            proved_no_overflow: false,
+            non_zero_divisor: true,
+            valid_shift: true,
+        }
+    }
+    let lo = min_i64(min_i64(p1, p2), min_i64(p3, p4))
+    let hi = max_i64(max_i64(p1, p2), max_i64(p3, p4))
+    let res = interval_range(lo, hi)
+    let safe = interval_fits_width(res, width)
+    return IntervalArithResult {
+        interval: if safe { res } else { interval_for_width(width) },
+        proved_no_overflow: safe,
+        non_zero_divisor: true,
+        valid_shift: true,
+    }
+}
+
+/// Abstract division transfer function: proves both divisor != 0 and no `MIN / -1` overflow.
+@pure
+@no_suspend
+pub fn propagate_div(lhs: IntInterval, rhs: IntInterval, width: IntWidthKind) -> IntervalArithResult {
+    if lhs.is_bottom || rhs.is_bottom {
+        return IntervalArithResult {
+            interval: interval_bottom(),
+            proved_no_overflow: true,
+            non_zero_divisor: true,
+            valid_shift: true,
+        }
+    }
+    if rhs.is_top || interval_contains(rhs, 0) {
+        return IntervalArithResult {
+            interval: interval_for_width(width),
+            proved_no_overflow: false,
+            non_zero_divisor: false,
+            valid_shift: true,
+        }
+    }
+    if lhs.is_top {
+        return IntervalArithResult {
+            interval: interval_top(),
+            proved_no_overflow: false,
+            non_zero_divisor: true,
+            valid_shift: true,
+        }
+    }
+    let wmin = width_min_i64(width)
+    let may_hit_min_neg1 = interval_contains(lhs, wmin) && wmin < 0 && interval_contains(rhs, -1)
+    if may_hit_min_neg1 {
+        return IntervalArithResult {
+            interval: interval_for_width(width),
+            proved_no_overflow: false,
+            non_zero_divisor: true,
+            valid_shift: true,
+        }
+    }
+    let q1 = lhs.lo / rhs.lo
+    let q2 = lhs.lo / rhs.hi
+    let q3 = lhs.hi / rhs.lo
+    let q4 = lhs.hi / rhs.hi
+    let lo = min_i64(min_i64(q1, q2), min_i64(q3, q4))
+    let hi = max_i64(max_i64(q1, q2), max_i64(q3, q4))
+    let res = interval_range(lo, hi)
+    let safe = interval_fits_width(res, width)
+    return IntervalArithResult {
+        interval: if safe { res } else { interval_for_width(width) },
+        proved_no_overflow: safe,
+        non_zero_divisor: true,
+        valid_shift: true,
+    }
+}
+
+/// Abstract shift-right transfer function: checks `0 <= rhs < bitwidth`.
+@pure
+@no_suspend
+pub fn propagate_shr(lhs: IntInterval, rhs: IntInterval, width: IntWidthKind) -> IntervalArithResult {
+    if lhs.is_bottom || rhs.is_bottom {
+        return IntervalArithResult {
+            interval: interval_bottom(),
+            proved_no_overflow: true,
+            non_zero_divisor: true,
+            valid_shift: true,
+        }
+    }
+    let bits = int_width_bits(width)
+    let valid_shift = !rhs.is_top && rhs.lo >= 0 && rhs.hi < bits
+    if !valid_shift || lhs.is_top {
+        return IntervalArithResult {
+            interval: interval_for_width(width),
+            proved_no_overflow: false,
+            non_zero_divisor: true,
+            valid_shift: valid_shift,
+        }
+    }
+    // For non-negative lhs, shifting right monotonically shrinks toward 0.
+    if lhs.lo >= 0 {
+        let lo = lhs.lo >> rhs.hi
+        let hi = lhs.hi >> rhs.lo
+        let res = interval_range(lo, hi)
+        return IntervalArithResult {
+            interval: res,
+            proved_no_overflow: interval_fits_width(res, width),
+            non_zero_divisor: true,
+            valid_shift: true,
+        }
+    }
+    return IntervalArithResult {
+        interval: interval_for_width(width),
+        proved_no_overflow: true,
+        non_zero_divisor: true,
+        valid_shift: true,
+    }
+}
+
+/// Refines an interval under a comparison `x <op> bound` (or its negation when `branch_true == false`).
+@pure
+@no_suspend
+pub fn refine_cmp_const(iv: IntInterval, cmp_kind: ContractExprKind, bound: i64, branch_true: bool) -> IntInterval {
+    if iv.is_bottom { return iv }
+    let eff = if branch_true {
+        cmp_kind
+    } else {
+        match cmp_kind {
+            .CmpEq => ContractExprKind.CmpNe,
+            .CmpNe => ContractExprKind.CmpEq,
+            .CmpLt => ContractExprKind.CmpGe,
+            .CmpLe => ContractExprKind.CmpGt,
+            .CmpGt => ContractExprKind.CmpLe,
+            .CmpGe => ContractExprKind.CmpLt,
+            _ => cmp_kind,
+        }
+    }
+    return match eff {
+        .CmpEq => interval_meet(iv, interval_const(bound)),
+        .CmpLt => {
+            if bound == SV01_I64_MIN { return interval_bottom() }
+            interval_meet(iv, interval_range(SV01_I64_MIN, bound - 1))
+        },
+        .CmpLe => interval_meet(iv, interval_range(SV01_I64_MIN, bound)),
+        .CmpGt => {
+            if bound == SV01_I64_MAX { return interval_bottom() }
+            interval_meet(iv, interval_range(bound + 1, SV01_I64_MAX))
+        },
+        .CmpGe => interval_meet(iv, interval_range(bound, SV01_I64_MAX)),
+        .CmpNe => {
+            if !iv.is_top && iv.lo == bound && iv.hi == bound {
+                return interval_bottom()
+            }
+            if !iv.is_top && iv.lo == bound && bound < SV01_I64_MAX {
+                return interval_range(bound + 1, iv.hi)
+            }
+            if !iv.is_top && iv.hi == bound && bound > SV01_I64_MIN {
+                return interval_range(iv.lo, bound - 1)
+            }
+            iv
+        },
+        _ => iv,
+    }
+}
+
+/// Refines `lhs` given `lhs <op> rhs` where `rhs` has a known interval.
+@pure
+@no_suspend
+pub fn refine_cmp_interval(lhs: IntInterval, rhs: IntInterval, cmp_kind: ContractExprKind, branch_true: bool) -> IntInterval {
+    if lhs.is_bottom || rhs.is_bottom { return interval_bottom() }
+    if rhs.is_top { return lhs }
+    let eff = if branch_true {
+        cmp_kind
+    } else {
+        match cmp_kind {
+            .CmpEq => ContractExprKind.CmpNe,
+            .CmpNe => ContractExprKind.CmpEq,
+            .CmpLt => ContractExprKind.CmpGe,
+            .CmpLe => ContractExprKind.CmpGt,
+            .CmpGt => ContractExprKind.CmpLe,
+            .CmpGe => ContractExprKind.CmpLt,
+            _ => cmp_kind,
+        }
+    }
+    return match eff {
+        .CmpEq => interval_meet(lhs, rhs),
+        .CmpLt => refine_cmp_const(lhs, ContractExprKind.CmpLt, rhs.hi, true),
+        .CmpLe => refine_cmp_const(lhs, ContractExprKind.CmpLe, rhs.hi, true),
+        .CmpGt => refine_cmp_const(lhs, ContractExprKind.CmpGt, rhs.lo, true),
+        .CmpGe => refine_cmp_const(lhs, ContractExprKind.CmpGe, rhs.lo, true),
+        _ => lhs,
+    }
+}
+
+/// Sound bounds-check discharge (`proved_in_bounds`):
+/// Proves `0 <= index < length` either via concrete interval separation (`index.hi < length.lo`)
+/// or via a symbolic strict-less-than witness (`index.lo >= 0 && symbolic_strict_lt && length.lo >= 0`).
+@pure
+@no_suspend
+pub fn prove_index_in_bounds(index: IntInterval, length: IntInterval, symbolic_strict_lt: bool) -> bool {
+    if index.is_bottom || length.is_bottom { return false }
+    if index.is_top { return false }
+    if index.lo < 0 { return false }
+    if symbolic_strict_lt {
+        return !length.is_top && length.lo >= 0
+    }
+    if length.is_top { return false }
+    return index.hi < length.lo
+}
+
+/// Constructs a proof-carrying `ProvedNoOverflowFact` from interval propagation.
+pub fn build_no_overflow_fact(site_id: StableProofSiteId, op: ArithmeticOpKind, width: IntWidthKind,
+                              lhs: IntInterval, rhs: IntInterval, proof_digest_hex: String) -> ProvedNoOverflowFact {
+    let arith = match op {
+        .Add => propagate_add(lhs, rhs, width),
+        .Sub => propagate_sub(lhs, rhs, width),
+        .Mul => propagate_mul(lhs, rhs, width),
+        .Div => propagate_div(lhs, rhs, width),
+        .Shr => propagate_shr(lhs, rhs, width),
+        _ => IntervalArithResult {
+            interval: interval_top(),
+            proved_no_overflow: false,
+            non_zero_divisor: false,
+            valid_shift: false,
+        },
+    }
+    let proved = arith.proved_no_overflow && arith.non_zero_divisor && arith.valid_shift
+    let witness = if proved {
+        ProofWitness {
+            status: ProofStatus.Proved,
+            discharge_kind: ProofDischargeKind.IntervalAbstractDomain,
+            proof_digest_hex: proof_digest_hex,
+            solver_steps: 1,
+            is_sound_for_codegen: true,
+        }
+    } else {
+        ProofWitness {
+            status: ProofStatus.UnknownConservative,
+            discharge_kind: ProofDischargeKind.UnprovedConservative,
+            proof_digest_hex: "",
+            solver_steps: 0,
+            is_sound_for_codegen: false,
+        }
+    }
+    return ProvedNoOverflowFact {
+        site_id: site_id,
+        op: op,
+        width: width,
+        lhs_interval: lhs,
+        rhs_interval: rhs,
+        result_interval: arith.interval,
+        proved_no_overflow: proved,
+        witness: witness,
+    }
+}
+
+/// Constructs a proof-carrying `ProvedInBoundsFact` from interval propagation.
+pub fn build_in_bounds_fact(site_id: StableProofSiteId, buffer_root: StableLocalIdentity,
+                            index: IntInterval, length: IntInterval,
+                            symbolic_strict_lt: bool, proof_digest_hex: String) -> ProvedInBoundsFact {
+    let proved = prove_index_in_bounds(index, length, symbolic_strict_lt)
+    let witness = if proved {
+        ProofWitness {
+            status: ProofStatus.Proved,
+            discharge_kind: ProofDischargeKind.IntervalAbstractDomain,
+            proof_digest_hex: proof_digest_hex,
+            solver_steps: 1,
+            is_sound_for_codegen: true,
+        }
+    } else {
+        ProofWitness {
+            status: ProofStatus.UnknownConservative,
+            discharge_kind: ProofDischargeKind.UnprovedConservative,
+            proof_digest_hex: "",
+            solver_steps: 0,
+            is_sound_for_codegen: false,
+        }
+    }
+    return ProvedInBoundsFact {
+        site_id: site_id,
+        buffer_root: buffer_root,
+        index_interval: index,
+        length_interval: length,
+        proved_in_bounds: proved,
+        witness: witness,
+    }
+}
+
+pub fn range_env_new() -> RangeEnv {
+    return RangeEnv {
+        names: Vec[String].new(),
+        intervals: Vec[IntInterval].new(),
+    }
+}
+
+pub fn range_env_drop(move env: RangeEnv) {
+    let _consumed = move env
+}
+
+pub fn range_env_set(env: RangeEnv, name: String, iv: IntInterval) {
+    let mut i = 0
+    while i < env.names.len() {
+        if env.names.index_get(i) == name {
+            let _u = env.intervals.set(i, iv)
+            return
+        }
+        i += 1
+    }
+    env.names.push(name)
+    env.intervals.push(iv)
+}
+
+pub fn range_env_get(env: RangeEnv, name: String) -> IntInterval {
+    let mut i = 0
+    while i < env.names.len() {
+        if env.names.index_get(i) == name {
+            return env.intervals.index_get(i)
+        }
+        i += 1
+    }
+    return interval_top()
+}
+
+pub fn range_env_join(a: RangeEnv, b: RangeEnv) -> RangeEnv {
+    let out = range_env_new()
+    let mut i = 0
+    while i < a.names.len() {
+        let name = a.names.index_get(i)
+        let merged = interval_join(a.intervals.index_get(i), range_env_get(b, name))
+        range_env_set(out, name, merged)
+        i += 1
+    }
+    let mut j = 0
+    while j < b.names.len() {
+        let name = b.names.index_get(j)
+        let merged = interval_join(range_env_get(a, name), b.intervals.index_get(j))
+        range_env_set(out, name, merged)
+        j += 1
+    }
+    return out
+}
+
+pub fn range_env_widen(prev: RangeEnv, next: RangeEnv) -> RangeEnv {
+    let out = range_env_new()
+    let mut i = 0
+    while i < prev.names.len() {
+        let name = prev.names.index_get(i)
+        let widened = interval_widen(prev.intervals.index_get(i), range_env_get(next, name))
+        range_env_set(out, name, widened)
+        i += 1
+    }
+    let mut j = 0
+    while j < next.names.len() {
+        let name = next.names.index_get(j)
+        let widened = interval_widen(range_env_get(prev, name), next.intervals.index_get(j))
+        range_env_set(out, name, widened)
+        j += 1
+    }
+    return out
+}
+
+/// Evaluates a `ContractExprNode` arithmetic expression over `RangeEnv`.
+pub fn range_env_eval_expr(env: RangeEnv, exprs: Vec[ContractExprNode], expr_idx: i64, width: IntWidthKind) -> IntInterval {
+    if expr_idx < 0 || expr_idx >= exprs.len() {
+        return interval_top()
+    }
+    let node = exprs.index_get(expr_idx)
+    return match node.kind {
+        .IntLit => interval_const(node.int_val),
+        .VarRef => range_env_get(env, node.name),
+        .BinAdd => propagate_add(
+            range_env_eval_expr(env, exprs, node.lhs, width),
+            range_env_eval_expr(env, exprs, node.rhs, width),
+            width,
+        ).interval,
+        .BinSub => propagate_sub(
+            range_env_eval_expr(env, exprs, node.lhs, width),
+            range_env_eval_expr(env, exprs, node.rhs, width),
+            width,
+        ).interval,
+        .BinMul => propagate_mul(
+            range_env_eval_expr(env, exprs, node.lhs, width),
+            range_env_eval_expr(env, exprs, node.rhs, width),
+            width,
+        ).interval,
+        _ => interval_top(),
+    }
+}
+
+fn flip_cmp_kind(kind: ContractExprKind) -> ContractExprKind {
+    return match kind {
+        .CmpLt => ContractExprKind.CmpGt,
+        .CmpLe => ContractExprKind.CmpGe,
+        .CmpGt => ContractExprKind.CmpLt,
+        .CmpGe => ContractExprKind.CmpLe,
+        _ => kind,
+    }
+}
+
+/// Extracts interval refinements from a `@requires` / `@invariant` boolean expression
+/// (conjunctions and comparisons between variables and constants/variables) into `env`.
+pub fn range_env_apply_contract_expr(env: RangeEnv, exprs: Vec[ContractExprNode], expr_idx: i64) {
+    if expr_idx < 0 || expr_idx >= exprs.len() { return }
+    let node = exprs.index_get(expr_idx)
+    if let ContractExprKind.LogicAnd = node.kind {
+        range_env_apply_contract_expr(env, exprs, node.lhs)
+        range_env_apply_contract_expr(env, exprs, node.rhs)
+        return
+    }
+    let is_cmp = match node.kind {
+        .CmpEq => true,
+        .CmpNe => true,
+        .CmpLt => true,
+        .CmpLe => true,
+        .CmpGt => true,
+        .CmpGe => true,
+        _ => false,
+    }
+    if !is_cmp { return }
+    if node.lhs < 0 || node.lhs >= exprs.len() || node.rhs < 0 || node.rhs >= exprs.len() { return }
+    let left = exprs.index_get(node.lhs)
+    let right = exprs.index_get(node.rhs)
+    if let ContractExprKind.VarRef = left.kind {
+        if let ContractExprKind.IntLit = right.kind {
+            let refined = refine_cmp_const(range_env_get(env, left.name), node.kind, right.int_val, true)
+            range_env_set(env, left.name, refined)
+            return
+        }
+        if let ContractExprKind.VarRef = right.kind {
+            let refined = refine_cmp_interval(
+                range_env_get(env, left.name),
+                range_env_get(env, right.name),
+                node.kind,
+                true,
+            )
+            range_env_set(env, left.name, refined)
+            return
+        }
+    }
+    if let ContractExprKind.IntLit = left.kind {
+        if let ContractExprKind.VarRef = right.kind {
+            let flipped = flip_cmp_kind(node.kind)
+            let refined = refine_cmp_const(range_env_get(env, right.name), flipped, left.int_val, true)
+            range_env_set(env, right.name, refined)
+        }
+    }
+}

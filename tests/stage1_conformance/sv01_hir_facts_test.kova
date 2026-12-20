@@ -1,0 +1,630 @@
+//! SV-01 Formal Verification Foundation unit tests (KOV-1621 ADR).
+//! Verifies proof-carrying contract IR validation, interval abstract-domain
+//! propagation (`proved_no_overflow`, `proved_in_bounds`), fail-closed
+//! `HirProofFlags` arbitration, and canonical BLAKE3-authenticated fact-table
+//! serialization/deserialization.
+
+package kova_stage1_test
+
+import stage1.hir_facts.fact_contract.{
+    FactCoverageStatus, StableItemIdentity, StableLocalIdentity,
+}
+import stage1.hir_facts.sv01_proof_contract.{
+    ArithmeticOpKind, ContractClauseIr, ContractClauseKind, ContractExprKind, ContractExprNode,
+    FunctionContractIr, HirProofFlags, IntWidthKind, ProofStatus, StableProofSiteId, Sv01DiagCode,
+    PROOF_FLAG_IN_BOUNDS, PROOF_FLAG_NO_OVERFLOW, SV01_PROOF_FACT_SCHEMA_V1,
+    SV01_PROOF_WIRE_FORMAT_V1,
+    proof_flag_grant, validate_contract_clause, validate_function_contract,
+}
+import stage1.hir_facts.sv01_range_prop.{
+    SV01_I64_MAX, SV01_I64_MIN,
+    build_in_bounds_fact, build_no_overflow_fact, interval_bottom, interval_const,
+    interval_contains, interval_eq, interval_for_width, interval_join, interval_meet,
+    interval_range, interval_subset_of, interval_top, interval_widen,
+    propagate_add, propagate_div, propagate_mul, propagate_shr, propagate_sub,
+    prove_index_in_bounds, range_env_apply_contract_expr, range_env_drop, range_env_eval_expr,
+    range_env_get, range_env_join, range_env_new, range_env_set, range_env_widen,
+    refine_cmp_const, refine_cmp_interval,
+}
+import stage1.hir_facts.sv01_fact_table.{
+    count_proved_bounds_sites, count_proved_overflow_sites, parse_proof_fact_table_header,
+    proof_fact_table_add_bounds, proof_fact_table_add_contract, proof_fact_table_add_overflow,
+    proof_fact_table_digest, proof_fact_table_drop, proof_fact_table_new,
+    query_function_contract, query_proved_in_bounds, query_proved_no_overflow,
+    query_site_proof_flags, serialize_proof_fact_table,
+}
+import std.collections.{Vec}
+import std.crypto.{blake3_hex}
+import std.fmt.{fmt_i64}
+
+fn sample_item(name: String) -> StableItemIdentity {
+    return StableItemIdentity {
+        package_path: "std.collections",
+        item_kind: "fn",
+        canonical_name: name,
+        signature_digest_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ir_schema_version: 1,
+    }
+}
+
+fn sample_site(ordinal: u32, ir_kind: String) -> StableProofSiteId {
+    return StableProofSiteId {
+        owner_item_key: "std.collections/fn/slice_get",
+        scope_ordinal: 0,
+        site_ordinal: ordinal,
+        ir_kind: ir_kind,
+    }
+}
+
+fn sample_local(name: String) -> StableLocalIdentity {
+    return StableLocalIdentity {
+        owner_item_key: "std.collections/fn/slice_get",
+        scope_ordinal: 0,
+        decl_ordinal: 0,
+        debug_name: name,
+    }
+}
+
+fn is_diag_ok(d: Sv01DiagCode) -> bool {
+    return match d { .Ok => true, _ => false }
+}
+
+@test("SV-01 contract IR validation enforces KOV-1621 clause rules")
+fn test_sv01_contract_ir_validation() {
+    let exprs = Vec[ContractExprNode].new()
+    exprs.push(ContractExprNode { kind: ContractExprKind.BoolLit, bool_val: true })
+
+    let valid_req = ContractClauseIr {
+        clause_id: 1,
+        kind: ContractClauseKind.Requires,
+        root_expr: 0,
+        source_text: "x >= 0",
+        is_pure: true,
+    }
+    assert(is_diag_ok(validate_contract_clause(valid_req, exprs.len())))
+
+    let valid_ens = ContractClauseIr {
+        clause_id: 2,
+        kind: ContractClauseKind.Ensures,
+        root_expr: 0,
+        source_text: "result >= old(x)",
+        uses_result: true,
+        uses_old: true,
+        is_pure: true,
+    }
+    assert(is_diag_ok(validate_contract_clause(valid_ens, exprs.len())))
+
+    let valid_inv = ContractClauseIr {
+        clause_id: 3,
+        kind: ContractClauseKind.Invariant,
+        root_expr: 0,
+        source_text: "len <= cap",
+        is_pure: true,
+    }
+    assert(is_diag_ok(validate_contract_clause(valid_inv, exprs.len())))
+
+    let bad_result_in_req = ContractClauseIr {
+        clause_id: 4,
+        kind: ContractClauseKind.Requires,
+        root_expr: 0,
+        source_text: "result > 0",
+        uses_result: true,
+        is_pure: true,
+    }
+    match validate_contract_clause(bad_result_in_req, exprs.len()) {
+        .ResultOutsideEnsures => {},
+        _ => assert(false),
+    }
+
+    let bad_old_in_inv = ContractClauseIr {
+        clause_id: 5,
+        kind: ContractClauseKind.Invariant,
+        root_expr: 0,
+        source_text: "old(x) == x",
+        uses_old: true,
+        is_pure: true,
+    }
+    match validate_contract_clause(bad_old_in_inv, exprs.len()) {
+        .OldOutsideEnsures => {},
+        _ => assert(false),
+    }
+
+    let bad_impure = ContractClauseIr {
+        clause_id: 6,
+        kind: ContractClauseKind.Requires,
+        root_expr: 0,
+        source_text: "read_io() > 0",
+        is_pure: false,
+    }
+    match validate_contract_clause(bad_impure, exprs.len()) {
+        .ImpureContractExpr => {},
+        _ => assert(false),
+    }
+
+    let bad_loop = ContractClauseIr {
+        clause_id: 7,
+        kind: ContractClauseKind.LoopInvariant,
+        root_expr: 0,
+        source_text: "i <= n",
+        loop_ordinal: -1,
+        is_pure: true,
+    }
+    match validate_contract_clause(bad_loop, exprs.len()) {
+        .LoopClauseMissingTarget => {},
+        _ => assert(false),
+    }
+
+    let clauses = Vec[ContractClauseIr].new()
+    clauses.push(valid_req)
+    clauses.push(valid_ens)
+    let fn_contract = FunctionContractIr {
+        item: sample_item("slice_get"),
+        clauses: clauses,
+        exprs: exprs,
+        is_trusted: false,
+        trusted_reason: "",
+    }
+    assert(is_diag_ok(validate_function_contract(fn_contract)))
+
+    let bad_trusted = FunctionContractIr {
+        item: sample_item("unsafe_op"),
+        clauses: clauses,
+        exprs: exprs,
+        is_trusted: true,
+        trusted_reason: "",
+    }
+    match validate_function_contract(bad_trusted) {
+        .TrustedWithoutReason => {},
+        _ => assert(false),
+    }
+}
+
+@test("SV-01 interval lattice and overflow-safe arithmetic propagation")
+fn test_sv01_interval_arithmetic_and_overflow() {
+    let a = interval_range(0, 100)
+    let b = interval_range(1, 27)
+    let add_i8 = propagate_add(a, b, IntWidthKind.I8)
+    assert(add_i8.proved_no_overflow)
+    assert(interval_eq(add_i8.interval, interval_range(1, 127)))
+
+    // 100 + 28 = 128 overflows i8 (max 127)
+    let add_i8_ov = propagate_add(a, interval_range(1, 28), IntWidthKind.I8)
+    assert(!add_i8_ov.proved_no_overflow)
+
+    // Unsigned subtraction underflow check: [0, 10] - [1, 5] can be negative -> not proved_no_overflow for u32
+    let sub_u32_uf = propagate_sub(interval_range(0, 10), interval_range(1, 5), IntWidthKind.U32)
+    assert(!sub_u32_uf.proved_no_overflow)
+    let sub_u32_ok = propagate_sub(interval_range(10, 20), interval_range(1, 5), IntWidthKind.U32)
+    assert(sub_u32_ok.proved_no_overflow)
+    assert(interval_eq(sub_u32_ok.interval, interval_range(5, 19)))
+
+    // Multiplication overflow check in i16
+    let mul_ok = propagate_mul(interval_range(-100, 100), interval_range(-100, 100), IntWidthKind.I16)
+    assert(mul_ok.proved_no_overflow)
+    assert(interval_eq(mul_ok.interval, interval_range(-10000, 10000)))
+
+    let mul_ov = propagate_mul(interval_range(0, 200), interval_range(0, 200), IntWidthKind.I16)
+    assert(!mul_ov.proved_no_overflow)
+
+    // Division: divisor containing 0 must fail; MIN / -1 must fail; clean range passes
+    let div_zero = propagate_div(interval_range(10, 20), interval_range(-1, 1), IntWidthKind.I64)
+    assert(!div_zero.proved_no_overflow)
+    assert(!div_zero.non_zero_divisor)
+
+    let div_min = propagate_div(interval_const(SV01_I64_MIN), interval_const(-1), IntWidthKind.I64)
+    assert(!div_min.proved_no_overflow)
+    assert(div_min.non_zero_divisor)
+
+    let div_ok = propagate_div(interval_range(10, 100), interval_range(2, 5), IntWidthKind.I64)
+    assert(div_ok.proved_no_overflow)
+    assert(div_ok.non_zero_divisor)
+    assert(interval_eq(div_ok.interval, interval_range(2, 50)))
+
+    // Right shift: 0 <= shift < 64 passes; shift == 64 fails
+    let shr_ok = propagate_shr(interval_range(16, 64), interval_range(1, 2), IntWidthKind.I64)
+    assert(shr_ok.proved_no_overflow)
+    assert(shr_ok.valid_shift)
+    assert(interval_eq(shr_ok.interval, interval_range(4, 32)))
+
+    let shr_bad = propagate_shr(interval_range(16, 64), interval_range(0, 64), IntWidthKind.I64)
+    assert(!shr_bad.valid_shift)
+    assert(!shr_bad.proved_no_overflow)
+
+    // Lattice join, meet, widen, subset
+    let joined = interval_join(interval_range(0, 5), interval_range(10, 20))
+    assert(interval_eq(joined, interval_range(0, 20)))
+    assert(interval_subset_of(interval_range(2, 8), joined))
+    assert(interval_contains(joined, 15))
+    assert(interval_eq(interval_meet(interval_range(0, 10), interval_range(5, 20)), interval_range(5, 10)))
+    assert(interval_meet(interval_range(0, 3), interval_range(5, 8)).is_bottom)
+
+    let widened = interval_widen(interval_range(0, 1), interval_range(0, 2))
+    assert(!widened.is_top)
+    assert(widened.lo == 0 && widened.hi == SV01_I64_MAX)
+    assert(interval_eq(interval_for_width(IntWidthKind.U8), interval_range(0, 255)))
+}
+
+@test("SV-01 contract refinement, RangeEnv propagation, and bounds discharge")
+fn test_sv01_contract_refinement_and_bounds() {
+    // Build contract AST: (i >= 0) && (i < 64)
+    let exprs = Vec[ContractExprNode].new()
+    exprs.push(ContractExprNode { kind: ContractExprKind.VarRef, name: "i" })       // 0
+    exprs.push(ContractExprNode { kind: ContractExprKind.IntLit, int_val: 0 })      // 1
+    exprs.push(ContractExprNode { kind: ContractExprKind.CmpGe, lhs: 0, rhs: 1 })   // 2: i >= 0
+    exprs.push(ContractExprNode { kind: ContractExprKind.IntLit, int_val: 64 })     // 3
+    exprs.push(ContractExprNode { kind: ContractExprKind.CmpLt, lhs: 0, rhs: 3 })   // 4: i < 64
+    exprs.push(ContractExprNode { kind: ContractExprKind.LogicAnd, lhs: 2, rhs: 4 }) // 5: i >= 0 && i < 64
+    exprs.push(ContractExprNode { kind: ContractExprKind.IntLit, int_val: 1 })      // 6
+    exprs.push(ContractExprNode { kind: ContractExprKind.BinAdd, lhs: 0, rhs: 6 })  // 7: i + 1
+
+    let env = range_env_new()
+    defer range_env_drop(move env)
+    range_env_apply_contract_expr(env, exprs, 5)
+    let i_iv = range_env_get(env, "i")
+    assert(interval_eq(i_iv, interval_range(0, 63)))
+
+    // Evaluate i + 1 in env -> [1, 64]
+    let next_iv = range_env_eval_expr(env, exprs, 7, IntWidthKind.I64)
+    assert(interval_eq(next_iv, interval_range(1, 64)))
+
+    // Bounds proof: i in [0, 63], len in [64, 128] -> proved_in_bounds
+    assert(prove_index_in_bounds(i_iv, interval_range(64, 128), false))
+    // Off-by-one len [63, 128] -> NOT proved_in_bounds (i could equal 63 == len)
+    assert(!prove_index_in_bounds(i_iv, interval_range(63, 128), false))
+    // Symbolic witness i < len with len >= 0 and i >= 0 -> proved_in_bounds
+    assert(prove_index_in_bounds(i_iv, interval_range(0, 1024), true))
+    // Unknown index -> conservative false
+    assert(!prove_index_in_bounds(interval_top(), interval_range(64, 128), true))
+
+    // Branch refinement false-branch test: !(x < 10) => x >= 10
+    let refined_false = refine_cmp_const(interval_range(0, 20), ContractExprKind.CmpLt, 10, false)
+    assert(interval_eq(refined_false, interval_range(10, 20)))
+
+    // Relational interval refinement: idx < len where len in [0, 16] => idx <= 15
+    let rel = refine_cmp_interval(interval_range(0, 100), interval_range(0, 16), ContractExprKind.CmpLt, true)
+    assert(interval_eq(rel, interval_range(0, 15)))
+
+    // Environment join across CFG diamond
+    let env_b = range_env_new()
+    defer range_env_drop(move env_b)
+    range_env_set(env_b, "i", interval_range(32, 99))
+    let env_merged = range_env_join(env, env_b)
+    defer range_env_drop(move env_merged)
+    assert(interval_eq(range_env_get(env_merged, "i"), interval_range(0, 99)))
+
+    let env_wide = range_env_widen(env, env_b)
+    defer range_env_drop(move env_wide)
+    assert(range_env_get(env_wide, "i").lo == 0)
+    assert(range_env_get(env_wide, "i").hi == SV01_I64_MAX)
+}
+
+@test("SV-01 fact table queries, fail-closed flags, and canonical BLAKE3 wire round-trip")
+fn test_sv01_fact_table_and_wire_serialization() {
+    let table = proof_fact_table_new("x86_64-unknown-linux-gnu")
+    defer proof_fact_table_drop(move table)
+
+    let exprs = Vec[ContractExprNode].new()
+    exprs.push(ContractExprNode { kind: ContractExprKind.BoolLit, bool_val: true })
+    let clauses = Vec[ContractClauseIr].new()
+    clauses.push(ContractClauseIr {
+        clause_id: 1,
+        kind: ContractClauseKind.Requires,
+        root_expr: 0,
+        source_text: "idx < len",
+        is_pure: true,
+        status: ProofStatus.Proved,
+    })
+    let item = sample_item("slice_get")
+    let contract = FunctionContractIr {
+        item: item,
+        clauses: clauses,
+        exprs: exprs,
+    }
+    assert(is_diag_ok(proof_fact_table_add_contract(table, contract)))
+
+    let site_arith = sample_site(1, "binop_add")
+    let ov_fact = build_no_overflow_fact(
+        site_arith,
+        ArithmeticOpKind.Add,
+        IntWidthKind.I64,
+        interval_range(0, 1000),
+        interval_range(0, 1000),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    assert(ov_fact.proved_no_overflow)
+    assert(ov_fact.witness.is_sound_for_codegen)
+    assert(is_diag_ok(proof_fact_table_add_overflow(table, ov_fact)))
+
+    let site_idx = sample_site(2, "slice_index")
+    let bd_fact = build_in_bounds_fact(
+        site_idx,
+        sample_local("buf"),
+        interval_range(0, 15),
+        interval_range(16, 64),
+        false,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    )
+    assert(bd_fact.proved_in_bounds)
+    assert(bd_fact.witness.is_sound_for_codegen)
+    assert(is_diag_ok(proof_fact_table_add_bounds(table, bd_fact)))
+
+    // Query back stored facts & counts
+    assert(query_function_contract(table, item).is_some())
+    assert(query_proved_no_overflow(table, site_arith).is_some())
+    assert(query_proved_in_bounds(table, site_idx).is_some())
+    assert_eq(count_proved_overflow_sites(table), 1)
+    assert_eq(count_proved_bounds_sites(table), 1)
+
+    // Fail-closed HirProofFlags arbitration
+    let flags_arith = query_site_proof_flags(table, site_arith)
+    assert(flags_arith.proved_no_overflow)
+    assert(!flags_arith.proved_in_bounds)
+    assert(proof_flag_grant(flags_arith, PROOF_FLAG_NO_OVERFLOW) catch { false })
+    match proof_flag_grant(flags_arith, PROOF_FLAG_IN_BOUNDS) {
+        Err(Sv01DiagCode.UnknownConservative) => {},
+        _ => assert(false),
+    }
+
+    let flags_missing = query_site_proof_flags(table, sample_site(99, "unknown_site"))
+    match proof_flag_grant(flags_missing, PROOF_FLAG_NO_OVERFLOW) {
+        Err(Sv01DiagCode.UnknownConservative) => {},
+        _ => assert(false),
+    }
+
+    // Deterministic canonical wire serialization + BLAKE3 verification
+    let wire1 = serialize_proof_fact_table(table)
+    let wire2 = serialize_proof_fact_table(table)
+    assert_eq(wire1, wire2)
+    let digest = proof_fact_table_digest(table)
+    assert_eq(digest.len(), 64)
+
+    match parse_proof_fact_table_header(wire1) {
+        Ok(hdr) => {
+            assert_eq(hdr.format, SV01_PROOF_WIRE_FORMAT_V1)
+            assert_eq(hdr.schema_version, builtin.to[i64](SV01_PROOF_FACT_SCHEMA_V1))
+            assert_eq(hdr.target_triple, "x86_64-unknown-linux-gnu")
+            assert_eq(hdr.digest_hex, digest)
+            assert_eq(hdr.contract_count, 1)
+            assert_eq(hdr.overflow_count, 1)
+            assert_eq(hdr.bounds_count, 1)
+        },
+        Err(_) => assert(false),
+    }
+
+    // Tamper detection: mutating target_triple invalidates BLAKE3 digest
+    let tampered = "[\"kova.sv01.proof_facts.v1\",1,\"aarch64-unknown-linux-gnu\",\"" +
+        digest + "\",1,1,1,{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[]}]"
+    match parse_proof_fact_table_header(tampered) {
+        Err(Sv01DiagCode.WireDigestMismatch) => {},
+        _ => assert(false),
+    }
+
+    // Schema mismatch detection
+    let bad_schema = "[\"kova.sv01.proof_facts.v99\",99,\"x86_64-unknown-linux-gnu\",\"" +
+        digest + "\",0,0,0,{}]"
+    match parse_proof_fact_table_header(bad_schema) {
+        Err(Sv01DiagCode.WireSchemaMismatch) => {},
+        _ => assert(false),
+    }
+}
+
+@test("SV-01 wire parser rejects header count mismatch, negative counts, and unexpected payload while accepting valid empty table")
+fn test_header_count_mismatch() {
+    let empty_table = proof_fact_table_new("x86_64-unknown-linux-gnu")
+    defer proof_fact_table_drop(move empty_table)
+
+    // Positive case: valid empty table round-trips cleanly with zero counts
+    let valid_empty_wire = serialize_proof_fact_table(empty_table)
+    let empty_digest = proof_fact_table_digest(empty_table)
+    match parse_proof_fact_table_header(valid_empty_wire) {
+        Ok(hdr) => {
+            assert_eq(hdr.format, SV01_PROOF_WIRE_FORMAT_V1)
+            assert_eq(hdr.schema_version, builtin.to[i64](SV01_PROOF_FACT_SCHEMA_V1))
+            assert_eq(hdr.target_triple, "x86_64-unknown-linux-gnu")
+            assert_eq(hdr.digest_hex, empty_digest)
+            assert_eq(hdr.contract_count, 0)
+            assert_eq(hdr.overflow_count, 0)
+            assert_eq(hdr.bounds_count, 0)
+        },
+        Err(_) => assert(false),
+    }
+
+    // Negative case 1: empty payload with valid digest, but mutated overflow_count=1 must be rejected
+    let mismatched_overflow = "[\"kova.sv01.proof_facts.v1\",1,\"x86_64-unknown-linux-gnu\",\"" +
+        empty_digest + "\",0,1,0,{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[]}]"
+    match parse_proof_fact_table_header(mismatched_overflow) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.WireMalformed) => {},
+        Err(_) => assert(false),
+    }
+
+    // Negative case 2: negative header count must be rejected
+    let negative_count = "[\"kova.sv01.proof_facts.v1\",1,\"x86_64-unknown-linux-gnu\",\"" +
+        empty_digest + "\",-1,0,0,{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[]}]"
+    match parse_proof_fact_table_header(negative_count) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.WireMalformed) => {},
+        Err(_) => assert(false),
+    }
+
+    // Negative case 3: unexpected payload structure (extra field) with valid digest must be rejected
+    let extra_payload = "{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[],\"extra\":[]}"
+    let extra_digest = blake3_hex(SV01_PROOF_WIRE_FORMAT_V1 + "\n1\nx86_64-unknown-linux-gnu\n" + extra_payload)
+    let bad_extra_wire = "[\"kova.sv01.proof_facts.v1\",1,\"x86_64-unknown-linux-gnu\",\"" +
+        extra_digest + "\",0,0,0," + extra_payload + "]"
+    match parse_proof_fact_table_header(bad_extra_wire) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.WireMalformed) => {},
+        Err(_) => assert(false),
+    }
+
+    // Negative case 4: non-array field in payload with valid digest must be rejected
+    let non_array_payload = "{\"contracts\":{},\"overflow_facts\":[],\"bounds_facts\":[]}"
+    let non_array_digest = blake3_hex(SV01_PROOF_WIRE_FORMAT_V1 + "\n1\nx86_64-unknown-linux-gnu\n" + non_array_payload)
+    let bad_non_array_wire = "[\"kova.sv01.proof_facts.v1\",1,\"x86_64-unknown-linux-gnu\",\"" +
+        non_array_digest + "\",0,0,0," + non_array_payload + "]"
+    match parse_proof_fact_table_header(bad_non_array_wire) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.WireMalformed) => {},
+        Err(_) => assert(false),
+    }
+}
+
+@test("SV-01 proof_flag_grant rejects negative and undefined required masks while allowing zero")
+fn test_negative_required_mask() {
+    let empty_table = proof_fact_table_new("x86_64-unknown-linux-gnu")
+    defer proof_fact_table_drop(move empty_table)
+
+    let flags_missing = query_site_proof_flags(empty_table, sample_site(404, "missing_site"))
+    // Only required_mask == 0 passes unconditionally
+    assert(proof_flag_grant(flags_missing, 0) catch { false })
+
+    // Negative required_mask on missing site must be rejected
+    match proof_flag_grant(flags_missing, -1) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.UnknownConservative) => {},
+        Err(_) => assert(false),
+    }
+    match proof_flag_grant(flags_missing, -16) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.UnknownConservative) => {},
+        Err(_) => assert(false),
+    }
+
+    // Undefined bits on missing site must be rejected
+    match proof_flag_grant(flags_missing, 32) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.UnknownConservative) => {},
+        Err(_) => assert(false),
+    }
+
+    // Negative and undefined bits must also be rejected even on a fully CoveredExact site
+    let flags_full = HirProofFlags {
+        coverage: FactCoverageStatus.CoveredExact,
+        known_mask: 31,
+        proved_mask: 31,
+        proved_no_overflow: true,
+        proved_in_bounds: true,
+    }
+    assert(proof_flag_grant(flags_full, 0) catch { false })
+    assert(proof_flag_grant(flags_full, PROOF_FLAG_NO_OVERFLOW | PROOF_FLAG_IN_BOUNDS) catch { false })
+
+    match proof_flag_grant(flags_full, -1) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.UnknownConservative) => {},
+        Err(_) => assert(false),
+    }
+    match proof_flag_grant(flags_full, 32) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.UnknownConservative) => {},
+        Err(_) => assert(false),
+    }
+    match proof_flag_grant(flags_full, PROOF_FLAG_NO_OVERFLOW | 64) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.UnknownConservative) => {},
+        Err(_) => assert(false),
+    }
+}
+
+fn make_signed_wire(contracts_cnt: i64, overflow_cnt: i64, bounds_cnt: i64, payload: String) -> String {
+    let digest = blake3_hex(SV01_PROOF_WIRE_FORMAT_V1 + "\n1\nx86_64-unknown-linux-gnu\n" + payload)
+    return "[\"kova.sv01.proof_facts.v1\",1,\"x86_64-unknown-linux-gnu\",\"" +
+        digest + "\"," + fmt_i64(contracts_cnt) + "," + fmt_i64(overflow_cnt) + "," +
+        fmt_i64(bounds_cnt) + "," + payload + "]"
+}
+
+fn assert_wire_malformed(contracts_cnt: i64, overflow_cnt: i64, bounds_cnt: i64, payload: String) {
+    let wire = make_signed_wire(contracts_cnt, overflow_cnt, bounds_cnt, payload)
+    match parse_proof_fact_table_header(wire) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.WireMalformed) => {},
+        Err(_) => assert(false),
+    }
+}
+
+@test("SV-01 wire parser strictly validates contracts, overflow_facts, and bounds_facts element schemas")
+fn test_payload_element_schema_validation() {
+    // 1. Exact reviewer R2 reproduction: valid BLAKE3 digest with [null] in contracts + counts 1,0,0
+    let null_contract_wire = make_signed_wire(
+        1, 0, 0,
+        "{\"contracts\":[null],\"overflow_facts\":[],\"bounds_facts\":[]}",
+    )
+    match parse_proof_fact_table_header(null_contract_wire) {
+        Ok(_) => assert(false),
+        Err(Sv01DiagCode.WireMalformed) => {},
+        Err(_) => assert(false),
+    }
+
+    // 2. contracts negative cases: non-objects, missing field, wrong type, unknown field, bad clause
+    assert_wire_malformed(1, 0, 0, "{\"contracts\":[42],\"overflow_facts\":[],\"bounds_facts\":[]}")
+    assert_wire_malformed(1, 0, 0, "{\"contracts\":[\"bad\"],\"overflow_facts\":[],\"bounds_facts\":[]}")
+    assert_wire_malformed(1, 0, 0, "{\"contracts\":[[]],\"overflow_facts\":[],\"bounds_facts\":[]}")
+    assert_wire_malformed(
+        1, 0, 0,
+        "{\"contracts\":[{\"package\":\"p\",\"name\":\"f\",\"sig\":\"aa\",\"trusted\":false}],\"overflow_facts\":[],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        1, 0, 0,
+        "{\"contracts\":[{\"package\":\"p\",\"name\":\"f\",\"sig\":\"aa\",\"trusted\":\"false\",\"clauses\":[]}],\"overflow_facts\":[],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        1, 0, 0,
+        "{\"contracts\":[{\"package\":\"p\",\"name\":\"f\",\"sig\":\"aa\",\"trusted\":false,\"clauses\":[],\"extra\":1}],\"overflow_facts\":[],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        1, 0, 0,
+        "{\"contracts\":[{\"package\":\"p\",\"name\":\"f\",\"sig\":\"aa\",\"trusted\":false,\"trusted\":true,\"clauses\":[]}],\"overflow_facts\":[],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        1, 0, 0,
+        "{\"contracts\":[{\"package\":\"p\",\"name\":\"f\",\"sig\":\"aa\",\"trusted\":false,\"clauses\":[null]}],\"overflow_facts\":[],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        1, 0, 0,
+        "{\"contracts\":[{\"package\":\"p\",\"name\":\"f\",\"sig\":\"aa\",\"trusted\":false,\"clauses\":[{\"id\":1,\"kind\":\"bogus\",\"loop_ordinal\":-1,\"status\":\"proved\",\"source\":\"x\"}]}],\"overflow_facts\":[],\"bounds_facts\":[]}",
+    )
+
+    // 3. overflow_facts negative cases: null, non-object, missing field, wrong type, bad interval, unknown field
+    assert_wire_malformed(0, 1, 0, "{\"contracts\":[],\"overflow_facts\":[null],\"bounds_facts\":[]}")
+    assert_wire_malformed(0, 1, 0, "{\"contracts\":[],\"overflow_facts\":[true],\"bounds_facts\":[]}")
+    assert_wire_malformed(
+        0, 1, 0,
+        "{\"contracts\":[],\"overflow_facts\":[{\"site\":\"s\",\"op\":\"add\",\"width\":\"i64\",\"lhs\":{\"kind\":\"top\"},\"rhs\":{\"kind\":\"top\"},\"result\":{\"kind\":\"top\"},\"proved_no_overflow\":true,\"discharge\":\"interval_abstract_domain\"}],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        0, 1, 0,
+        "{\"contracts\":[],\"overflow_facts\":[{\"site\":\"s\",\"op\":\"add\",\"width\":\"i64\",\"lhs\":{\"kind\":\"top\"},\"rhs\":{\"kind\":\"top\"},\"result\":{\"kind\":\"top\"},\"proved_no_overflow\":\"true\",\"discharge\":\"interval_abstract_domain\",\"sound_for_codegen\":true}],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        0, 1, 0,
+        "{\"contracts\":[],\"overflow_facts\":[{\"site\":\"s\",\"op\":\"pow\",\"width\":\"i64\",\"lhs\":{\"kind\":\"top\"},\"rhs\":{\"kind\":\"top\"},\"result\":{\"kind\":\"top\"},\"proved_no_overflow\":true,\"discharge\":\"interval_abstract_domain\",\"sound_for_codegen\":true}],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        0, 1, 0,
+        "{\"contracts\":[],\"overflow_facts\":[{\"site\":\"s\",\"op\":\"add\",\"width\":\"i64\",\"lhs\":{\"kind\":\"range\",\"lo\":10,\"hi\":5},\"rhs\":{\"kind\":\"top\"},\"result\":{\"kind\":\"top\"},\"proved_no_overflow\":true,\"discharge\":\"interval_abstract_domain\",\"sound_for_codegen\":true}],\"bounds_facts\":[]}",
+    )
+    assert_wire_malformed(
+        0, 1, 0,
+        "{\"contracts\":[],\"overflow_facts\":[{\"site\":\"s\",\"op\":\"add\",\"width\":\"i64\",\"lhs\":{\"kind\":\"top\"},\"rhs\":{\"kind\":\"top\"},\"result\":{\"kind\":\"top\"},\"proved_no_overflow\":true,\"discharge\":\"interval_abstract_domain\",\"sound_for_codegen\":true,\"extra\":0}],\"bounds_facts\":[]}",
+    )
+
+    // 4. bounds_facts negative cases: null, non-object, missing field, wrong type, bad interval, unknown field
+    assert_wire_malformed(0, 0, 1, "{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[null]}")
+    assert_wire_malformed(0, 0, 1, "{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[123]}")
+    assert_wire_malformed(
+        0, 0, 1,
+        "{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[{\"site\":\"s\",\"index\":{\"kind\":\"range\",\"lo\":0,\"hi\":3},\"length\":{\"kind\":\"range\",\"lo\":4,\"hi\":8},\"proved_in_bounds\":true,\"discharge\":\"interval_abstract_domain\",\"sound_for_codegen\":true}]}",
+    )
+    assert_wire_malformed(
+        0, 0, 1,
+        "{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[{\"site\":\"s\",\"root\":\"r\",\"index\":{\"kind\":\"range\",\"lo\":0,\"hi\":3},\"length\":{\"kind\":\"top\",\"lo\":0},\"proved_in_bounds\":true,\"discharge\":\"interval_abstract_domain\",\"sound_for_codegen\":true}]}",
+    )
+    assert_wire_malformed(
+        0, 0, 1,
+        "{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[{\"site\":\"s\",\"root\":\"r\",\"index\":{\"kind\":\"range\",\"lo\":0,\"hi\":3},\"length\":{\"kind\":\"range\",\"lo\":4,\"hi\":8},\"proved_in_bounds\":1,\"discharge\":\"interval_abstract_domain\",\"sound_for_codegen\":true}]}",
+    )
+    assert_wire_malformed(
+        0, 0, 1,
+        "{\"contracts\":[],\"overflow_facts\":[],\"bounds_facts\":[{\"site\":\"s\",\"root\":\"r\",\"index\":{\"kind\":\"range\",\"lo\":0,\"hi\":3},\"length\":{\"kind\":\"range\",\"lo\":4,\"hi\":8},\"proved_in_bounds\":true,\"discharge\":\"interval_abstract_domain\",\"sound_for_codegen\":true,\"unknown\":false}]}",
+    )
+}
