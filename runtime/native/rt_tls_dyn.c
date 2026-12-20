@@ -1238,6 +1238,10 @@ int64_t keel_tls_write(int64_t handle, const char* data, int64_t length, uint64_
     return tls_transfer(handle, NULL, data, length, deadline, true);
 }
 
+int64_t keel_tls_write_step(int64_t handle, const char* data, int64_t length, uint64_t deadline) {
+    return tls_transfer(handle, NULL, data, length, deadline, false);
+}
+
 int64_t keel_tls_read(int64_t handle, char* data, int64_t length, uint64_t deadline) {
     return tls_transfer(handle, data, NULL, length, deadline, true);
 }
