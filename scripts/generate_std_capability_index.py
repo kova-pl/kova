@@ -35,9 +35,13 @@ def _compiler(root):
 def _frontend_document(root, path):
     result = subprocess.run(
         [_compiler(root), "check", str(path), "--emit-sema-json"],
-        cwd=root, check=True, capture_output=True, text=True,
+        cwd=root, capture_output=True, text=True,
     )
-    return json.loads(result.stdout)
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        detail = result.stderr.strip() or f"compiler exited with status {result.returncode}"
+        raise RuntimeError(f"compiler frontend did not emit semantic JSON for {path}: {detail}") from error
 
 
 def _symbol_text(symbol):
@@ -101,9 +105,10 @@ def _source_signatures(source, package, frontend_symbols):
         if kind_index + 1 >= len(tokens) or tokens[kind_index][0] not in {"fn", "const", "struct", "enum", "trait", "type"}:
             index += 1
             continue
+        kind = tokens[kind_index][0]
         name = tokens[kind_index + 1][0]
         qualified = f"{package}.{name}"
-        if qualified not in frontend_symbols or "extern" in masked[max(0, start - 32):start]:
+        if (qualified not in frontend_symbols and kind == "fn") or kind_index != index + 1:
             index += 1
             continue
         end = tokens[kind_index + 2][1] if kind_index + 2 < len(tokens) else len(source)
@@ -123,7 +128,8 @@ def _source_signatures(source, package, frontend_symbols):
         text = " ".join(source[start:cursor].split())
         if owner and brace_depth:
             text = f"{owner}.{text.removeprefix('pub fn ')}"
-        if text and "@internal" not in masked[max(0, start - 256):start]:
+        previous = masked[max(0, start - 256):start].rstrip()
+        if text and not previous.endswith(("@internal", "@doc(hidden)")):
             signatures.add(text)
         index = kind_index + 2
     return signatures
@@ -144,6 +150,8 @@ def signatures_in_module(entry, sources, modules):
         for name in imports:
             if name.startswith(("std.", "x.")) and name in modules:
                 pending.append(modules[name])
+            elif "." not in name:
+                pending.extend((path.parent / name / f"{name}.kova", path.parent / f"{name}.kova"))
     return signatures
 
 
@@ -152,8 +160,9 @@ def scan_std(root, policies, files=None):
     paths = (path for tree in ("std", "x") for path in (root / tree).rglob("*.kova"))
     for source_path in sorted(paths):
         relative = source_path.relative_to(root)
+        top_level = ".".join(relative.with_suffix("").parts[:2])
         package = (files or {}).get(relative.as_posix())
-        if package not in policies or package.startswith("std.private"):
+        if top_level not in policies or not package or PRIVATE_NAMESPACE.search(package):
             continue
         document = _frontend_document(root, source_path)
         frontend_symbols = _frontend_symbols(document)
