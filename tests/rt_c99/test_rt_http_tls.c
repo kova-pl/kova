@@ -1520,9 +1520,12 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
         .certs = certs,
         .deadline = deadline,
         .expected_total = (size_t)expected_total,
-        .read_chunk = 16384,
+        // Keep each receive request within one TLS application record. OpenSSL
+        // can otherwise wait for the next record after returning a partial
+        // record, which couples the reader to the writer's backpressure.
+        .read_chunk = 8192,
         .initial_delay_us = 0,
-        .step_delay_us = 20000,
+        .step_delay_us = 12000,
         .stall_only = false,
         .expected_head = head,
         .expected_head_len = head_len,
