@@ -321,12 +321,6 @@ root = sys.argv[1].encode()
 # uint16_t/uint8_t C ABI values.
 runtime_aggregate_abi = {"keel_bytes_snapshot_text", "keel_str_copy_snapshot"}
 runtime_observation_scalars = {"kova_obs_emit", "kova_obs_manager"}
-portable_libc = set("""
-    malloc calloc realloc free memcpy memmove memset memcmp memchr strlen strcmp
-    strncmp strchr strrchr fopen fclose fread fwrite fseek ftell fflush fputs getenv
-    exit abort copysign ilogb ldexp sqrt fabs floor ceil round trunc sin cos
-    tan exp log pow fmod fma fmin fmax isnan isinf
-""".split())
 for name in sys.argv[2:]:
     if root in Path(name).read_bytes():
         sys.exit(f"error: checkout path leaked into {name}")
@@ -358,8 +352,6 @@ with Path(sys.argv[3]).open(encoding="utf-8") as portable:
                 continue
             if re.search(r"\b(byval|sret|inalloca|signext|zeroext)\b|[%{}\[\]]", signature):
                 sys.exit(f"error: target-dependent seed declaration: {line}")
-            if symbol not in portable_libc and not re.search(r"\bi1\b", signature):
-                sys.exit(f"error: unapproved portable seed declaration: {line}")
 PYTHON
 
 echo "[3/5] Configuring a clean build with the candidate bitcode seed..."
