@@ -588,21 +588,40 @@ set(_keel_compress_defs "")
 set(_keel_compress_includes "")
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
     find_package(PkgConfig QUIET)
+    set(_keel_compress_cross FALSE)
+    if(KOVA_STATIC_TOOLCHAIN AND KOVA_MUSL_SYSROOT)
+        set(_keel_compress_cross TRUE)
+        set(_keel_compress_include_paths
+            "${KOVA_MUSL_SYSROOT}/include"
+            "${KOVA_MUSL_SYSROOT}/usr/include")
+        set(_keel_compress_library_paths
+            "${KOVA_MUSL_SYSROOT}/lib"
+            "${KOVA_MUSL_SYSROOT}/usr/lib")
+    endif()
 
     # 1. zlib (gzip / zlib / raw deflate)
-    if(NOT ZLIB_FOUND)
-        find_package(ZLIB QUIET)
-    endif()
     set(_keel_zlib_inc "")
-    if(ZLIB_INCLUDE_DIRS)
-        list(GET ZLIB_INCLUDE_DIRS 0 _keel_zlib_inc)
-    elseif(ZLIB_INCLUDE_DIR)
-        set(_keel_zlib_inc "${ZLIB_INCLUDE_DIR}")
+    set(_keel_zlib_dyn "")
+    if(_keel_compress_cross)
+        find_path(_keel_zlib_inc zlib.h PATHS ${_keel_compress_include_paths} NO_DEFAULT_PATH)
+        find_library(_keel_zlib_dyn NAMES libz.so.1 libz.so z PATHS ${_keel_compress_library_paths} NO_DEFAULT_PATH)
+    else()
+        if(NOT ZLIB_FOUND)
+            find_package(ZLIB QUIET)
+        endif()
+        if(ZLIB_INCLUDE_DIRS)
+            list(GET ZLIB_INCLUDE_DIRS 0 _keel_zlib_inc)
+        elseif(ZLIB_INCLUDE_DIR)
+            set(_keel_zlib_inc "${ZLIB_INCLUDE_DIR}")
+        endif()
     endif()
-    if(ZLIB_FOUND AND _keel_zlib_inc AND EXISTS "${_keel_zlib_inc}/zlib.h")
+    if(_keel_zlib_inc AND EXISTS "${_keel_zlib_inc}/zlib.h"
+       AND (NOT _keel_compress_cross OR (_keel_zlib_dyn AND EXISTS "${_keel_zlib_dyn}")))
         list(APPEND _keel_compress_defs "KEEL_HAS_ZLIB=1")
         list(APPEND _keel_compress_includes "${_keel_zlib_inc}")
-        if(APPLE)
+        if(_keel_compress_cross)
+            list(APPEND _keel_compress_defs "KEEL_ZLIB_DYN_PATH=\"${_keel_zlib_dyn}\"")
+        elseif(APPLE)
             list(APPEND _keel_compress_defs "KEEL_ZLIB_DYN_PATH=\"/usr/lib/libz.1.dylib\"")
         elseif(ZLIB_LIBRARIES)
             foreach(_zlib_cand IN LISTS ZLIB_LIBRARIES)
@@ -615,19 +634,27 @@ if(NOT KEEL_PREBUILT_RUNTIME_DIR)
     endif()
 
     # 2. libzstd (RFC 8878)
-    if(PKG_CONFIG_FOUND)
-        pkg_check_modules(KEEL_PC_ZSTD QUIET libzstd)
+    if(_keel_compress_cross)
+        find_path(_keel_zstd_include zstd.h PATHS ${_keel_compress_include_paths} NO_DEFAULT_PATH)
+        find_library(_keel_zstd_dyn
+            NAMES libzstd.so.1 libzstd.so zstd
+            PATHS ${_keel_compress_library_paths} NO_DEFAULT_PATH)
+    else()
+        if(PKG_CONFIG_FOUND)
+            pkg_check_modules(KEEL_PC_ZSTD QUIET libzstd)
+        endif()
+        find_path(_keel_zstd_include zstd.h
+            HINTS ${KEEL_PC_ZSTD_INCLUDE_DIRS}
+                  /opt/homebrew/opt/zstd/include
+                  /usr/local/opt/zstd/include)
+        find_library(_keel_zstd_dyn
+            NAMES libzstd.1.dylib libzstd.dylib libzstd.so.1 libzstd.so zstd
+            HINTS ${KEEL_PC_ZSTD_LIBRARY_DIRS}
+                  /opt/homebrew/opt/zstd/lib
+                  /usr/local/opt/zstd/lib)
     endif()
-    find_path(_keel_zstd_include zstd.h
-        HINTS ${KEEL_PC_ZSTD_INCLUDE_DIRS}
-              /opt/homebrew/opt/zstd/include
-              /usr/local/opt/zstd/include)
-    find_library(_keel_zstd_dyn
-        NAMES libzstd.1.dylib libzstd.dylib libzstd.so.1 libzstd.so zstd
-        HINTS ${KEEL_PC_ZSTD_LIBRARY_DIRS}
-              /opt/homebrew/opt/zstd/lib
-              /usr/local/opt/zstd/lib)
-    if(_keel_zstd_include AND EXISTS "${_keel_zstd_include}/zstd.h")
+    if(_keel_zstd_include AND EXISTS "${_keel_zstd_include}/zstd.h"
+       AND (NOT _keel_compress_cross OR (_keel_zstd_dyn AND EXISTS "${_keel_zstd_dyn}")))
         list(APPEND _keel_compress_defs "KEEL_HAS_LIBZSTD=1")
         list(APPEND _keel_compress_includes "${_keel_zstd_include}")
         if(_keel_zstd_dyn AND EXISTS "${_keel_zstd_dyn}" AND _keel_zstd_dyn MATCHES "[.](so|dylib|dll)(\\.[0-9]+)*$")
@@ -636,19 +663,27 @@ if(NOT KEEL_PREBUILT_RUNTIME_DIR)
     endif()
 
     # 3. liblz4 (LZ4 Frame Format v1.6+, ~15-30 KiB)
-    if(PKG_CONFIG_FOUND)
-        pkg_check_modules(KEEL_PC_LZ4 QUIET liblz4)
+    if(_keel_compress_cross)
+        find_path(_keel_lz4_include lz4frame.h PATHS ${_keel_compress_include_paths} NO_DEFAULT_PATH)
+        find_library(_keel_lz4_dyn
+            NAMES liblz4.so.1 liblz4.so lz4
+            PATHS ${_keel_compress_library_paths} NO_DEFAULT_PATH)
+    else()
+        if(PKG_CONFIG_FOUND)
+            pkg_check_modules(KEEL_PC_LZ4 QUIET liblz4)
+        endif()
+        find_path(_keel_lz4_include lz4frame.h
+            HINTS ${KEEL_PC_LZ4_INCLUDE_DIRS}
+                  /opt/homebrew/opt/lz4/include
+                  /usr/local/opt/lz4/include)
+        find_library(_keel_lz4_dyn
+            NAMES liblz4.1.dylib liblz4.dylib liblz4.so.1 liblz4.so lz4
+            HINTS ${KEEL_PC_LZ4_LIBRARY_DIRS}
+                  /opt/homebrew/opt/lz4/lib
+                  /usr/local/opt/lz4/lib)
     endif()
-    find_path(_keel_lz4_include lz4frame.h
-        HINTS ${KEEL_PC_LZ4_INCLUDE_DIRS}
-              /opt/homebrew/opt/lz4/include
-              /usr/local/opt/lz4/include)
-    find_library(_keel_lz4_dyn
-        NAMES liblz4.1.dylib liblz4.dylib liblz4.so.1 liblz4.so lz4
-        HINTS ${KEEL_PC_LZ4_LIBRARY_DIRS}
-              /opt/homebrew/opt/lz4/lib
-              /usr/local/opt/lz4/lib)
-    if(_keel_lz4_include AND EXISTS "${_keel_lz4_include}/lz4frame.h")
+    if(_keel_lz4_include AND EXISTS "${_keel_lz4_include}/lz4frame.h"
+       AND (NOT _keel_compress_cross OR (_keel_lz4_dyn AND EXISTS "${_keel_lz4_dyn}")))
         list(APPEND _keel_compress_defs "KEEL_HAS_LZ4=1")
         list(APPEND _keel_compress_includes "${_keel_lz4_include}")
         if(_keel_lz4_dyn AND EXISTS "${_keel_lz4_dyn}" AND _keel_lz4_dyn MATCHES "[.](so|dylib|dll)(\\.[0-9]+)*$")
