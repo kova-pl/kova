@@ -2860,9 +2860,11 @@ else()
         string(REPLACE "/" "_" piece_name "${piece_name}")
         string(REGEX REPLACE "\\.(kova|keel)$" "" piece_name "${piece_name}")
         # Test the native wait hinge at -O0 in single-config Debug builds.
-        set(runtime_opt --release)
+        # Keep runtime archive members position independent because the public
+        # compiler can link them into --shared outputs on ELF and Mach-O.
+        set(runtime_opt --shared --release)
         if(piece_name STREQUAL "sync_wait_core_exports" OR piece_name STREQUAL "sync_c_abi_exports")
-            set(runtime_opt ${_kova_rt_sync_opt})
+            set(runtime_opt --shared ${_kova_rt_sync_opt})
         endif()
         set(runtime_target_args ${_kova_rt_target_args})
         set(runtime_launch)

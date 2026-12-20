@@ -166,6 +166,20 @@ Status fail(Error* error, Status status, llvm::StringRef message) noexcept {
     return status;
 }
 
+Status fail_diagnostic(Error* error, Status status, llvm::StringRef diagnostics) noexcept {
+    const auto error_marker = diagnostics.find("error:");
+    if (error_marker != llvm::StringRef::npos) {
+        size_t start = error_marker;
+        while (start > 0 && diagnostics[start - 1] != '\n')
+            --start;
+        size_t end = diagnostics.find('\n', error_marker);
+        if (end == llvm::StringRef::npos)
+            end = diagnostics.size();
+        return fail(error, status, diagnostics.slice(start, end));
+    }
+    return fail(error, status, diagnostics);
+}
+
 template <typename Call>
 Status call_bridge(Error* error, Call call) noexcept {
     if (error)
@@ -484,7 +498,7 @@ Status run_worker(const WorkerFiles& files, llvm::StringRef operation,
                                 ? result - worker_status_base : fallback;
     const auto message = llvm::MemoryBuffer::getFile(diagnostic);
     if (message && (*message)->getBufferSize())
-        return fail(error, reported, (*message)->getBuffer());
+        return fail_diagnostic(error, reported, (*message)->getBuffer());
     return fail(error, reported, "LLVM bridge worker failed (exit " + std::to_string(result) + ")" +
                                  (launch_error.empty() ? "" : ": " + launch_error));
 }
