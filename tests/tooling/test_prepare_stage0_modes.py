@@ -38,6 +38,8 @@ class BootstrapSourceModesTest(unittest.TestCase):
             for name in ("std/bytes/bytes.kova", "std/collections/vec.kova"):
                 self.assertIn("Drop for", (native / name).read_text())
                 self.assertNotIn("Drop for", (seed / name).read_text())
+            task_source = (seed / "std/task/task.kova").read_text()
+            self.assertNotIn("@callback_send", task_source)
             with zipfile.ZipFile(ROOT / "cmake/stage0_std.zip") as archive:
                 legacy_vec = archive.read("std/collections/vec.kova").decode()
             self.assertNotEqual(legacy_vec, (native / "std/collections/vec.kova").read_text())
