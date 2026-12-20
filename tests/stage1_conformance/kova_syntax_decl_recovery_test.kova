@@ -1,0 +1,227 @@
+//! Conformance tests for declaration error recovery in `kova_syntax_decl`:
+//! preserving closing `}` for `impl`/`trait` member recovery while keeping
+//! top-level declaration recovery and valid syntax unchanged.
+package kova_syntax_decl_recovery_tests
+
+import stage1.kova_syntax_arena.{
+    AstArena,
+    AST_FILE, AST_ERROR_DECL,
+    AST_FN_DECL, AST_STRUCT_DECL, AST_TRAIT_DECL, AST_IMPL_DECL, AST_TYPE_ALIAS,
+    syn_to_i64, syn_to_u32,
+}
+import stage1.kova_syntax_decl.{parse_source}
+
+fn top_level_count(arena: AstArena) -> i64 {
+    let root = arena.node(arena.root)
+    assert_eq(root.kind, AST_FILE)
+    return syn_to_i64(root.data2)
+}
+
+fn top_level_at(arena: AstArena, idx: i64) -> u32 {
+    let root = arena.node(arena.root)
+    assert_eq(root.kind, AST_FILE)
+    return arena.extra_at(root.data1 + syn_to_u32(idx))
+}
+
+fn impl_member_count(arena: AstArena, impl_id: u32) -> i64 {
+    let node = arena.node(impl_id)
+    assert_eq(node.kind, AST_IMPL_DECL)
+    return syn_to_i64(arena.extra_at(node.data0 + 5))
+}
+
+fn impl_member_at(arena: AstArena, impl_id: u32, idx: i64) -> u32 {
+    let node = arena.node(impl_id)
+    assert_eq(node.kind, AST_IMPL_DECL)
+    let m_start = arena.extra_at(node.data0 + 4)
+    return arena.extra_at(m_start + syn_to_u32(idx))
+}
+
+fn trait_member_count(arena: AstArena, trait_id: u32) -> i64 {
+    let node = arena.node(trait_id)
+    assert_eq(node.kind, AST_TRAIT_DECL)
+    return syn_to_i64(arena.extra_at(node.data1 + 5))
+}
+
+fn trait_member_at(arena: AstArena, trait_id: u32, idx: i64) -> u32 {
+    let node = arena.node(trait_id)
+    assert_eq(node.kind, AST_TRAIT_DECL)
+    let m_start = arena.extra_at(node.data1 + 4)
+    return arena.extra_at(m_start + syn_to_u32(idx))
+}
+
+@test("invalid impl member preserves closing brace and subsequent top-level decls")
+fn test_invalid_impl_member_preserves_closing_brace_and_top_level_decls() {
+    let src = "impl Foo {\n    bogus_member 123\n}\nfn after_impl() -> i64 { return 1 }\nstruct AfterStruct { x: i64 }\ntrait AfterTrait {\n    fn ping(self) -> i64\n}\n"
+    let arena = parse_source(src, "invalid_impl_member.kova", 1)
+    defer arena.destroy()
+
+    assert_eq(arena.error_count(), 1)
+    assert_eq(arena.diagnostics.index_get(0).code, "E0101")
+    assert_eq(top_level_count(arena), 4)
+
+    let d0 = top_level_at(arena, 0)
+    assert_eq(arena.node(d0).kind, AST_IMPL_DECL)
+    assert_eq(impl_member_count(arena, d0), 1)
+    assert_eq(arena.node(impl_member_at(arena, d0, 0)).kind, AST_ERROR_DECL)
+
+    let d1 = top_level_at(arena, 1)
+    assert_eq(arena.node(d1).kind, AST_FN_DECL)
+    assert_eq(arena.str_at(arena.node(d1).data0), "after_impl")
+
+    let d2 = top_level_at(arena, 2)
+    assert_eq(arena.node(d2).kind, AST_STRUCT_DECL)
+    assert_eq(arena.str_at(arena.node(d2).data0), "AfterStruct")
+
+    let d3 = top_level_at(arena, 3)
+    assert_eq(arena.node(d3).kind, AST_TRAIT_DECL)
+    assert_eq(arena.str_at(arena.node(d3).data0), "AfterTrait")
+    assert_eq(trait_member_count(arena, d3), 1)
+    assert_eq(arena.node(trait_member_at(arena, d3, 0)).kind, AST_FN_DECL)
+}
+
+@test("invalid trait member preserves closing brace and subsequent top-level decls")
+fn test_invalid_trait_member_preserves_closing_brace_and_top_level_decls() {
+    let src = "trait Broken {\n    not_a_member + 42\n}\nfn after_trait() -> i64 { return 2 }\nstruct AfterTraitStruct { y: i64 }\ntrait FollowTrait {\n    type Item\n}\n"
+    let arena = parse_source(src, "invalid_trait_member.kova", 2)
+    defer arena.destroy()
+
+    assert_eq(arena.error_count(), 1)
+    assert_eq(arena.diagnostics.index_get(0).code, "E0101")
+    assert_eq(top_level_count(arena), 4)
+
+    let d0 = top_level_at(arena, 0)
+    assert_eq(arena.node(d0).kind, AST_TRAIT_DECL)
+    assert_eq(arena.str_at(arena.node(d0).data0), "Broken")
+    assert_eq(trait_member_count(arena, d0), 1)
+    assert_eq(arena.node(trait_member_at(arena, d0, 0)).kind, AST_ERROR_DECL)
+
+    let d1 = top_level_at(arena, 1)
+    assert_eq(arena.node(d1).kind, AST_FN_DECL)
+    assert_eq(arena.str_at(arena.node(d1).data0), "after_trait")
+
+    let d2 = top_level_at(arena, 2)
+    assert_eq(arena.node(d2).kind, AST_STRUCT_DECL)
+    assert_eq(arena.str_at(arena.node(d2).data0), "AfterTraitStruct")
+
+    let d3 = top_level_at(arena, 3)
+    assert_eq(arena.node(d3).kind, AST_TRAIT_DECL)
+    assert_eq(arena.str_at(arena.node(d3).data0), "FollowTrait")
+    assert_eq(trait_member_count(arena, d3), 1)
+    assert_eq(arena.node(trait_member_at(arena, d3, 0)).kind, AST_TYPE_ALIAS)
+}
+
+@test("mixed invalid and valid members plus dangling pub preserve outer closing brace")
+fn test_mixed_members_and_dangling_pub_preserve_closing_brace() {
+    let src_impl = "impl Mixed {\n    bad_head 99\n    fn ok(self) -> i64 { return 7 }\n    pub\n}\nfn top_after_mixed() -> i64 { return 8 }\n"
+    let a1 = parse_source(src_impl, "mixed_impl.kova", 3)
+    defer a1.destroy()
+
+    assert_eq(a1.error_count(), 2)
+    assert_eq(top_level_count(a1), 2)
+    let impl_id = top_level_at(a1, 0)
+    assert_eq(a1.node(impl_id).kind, AST_IMPL_DECL)
+    assert_eq(impl_member_count(a1, impl_id), 3)
+    assert_eq(a1.node(impl_member_at(a1, impl_id, 0)).kind, AST_ERROR_DECL)
+    assert_eq(a1.node(impl_member_at(a1, impl_id, 1)).kind, AST_FN_DECL)
+    assert_eq(a1.str_at(a1.node(impl_member_at(a1, impl_id, 1)).data0), "ok")
+    assert_eq(a1.node(impl_member_at(a1, impl_id, 2)).kind, AST_ERROR_DECL)
+
+    let fn1 = top_level_at(a1, 1)
+    assert_eq(a1.node(fn1).kind, AST_FN_DECL)
+    assert_eq(a1.str_at(a1.node(fn1).data0), "top_after_mixed")
+
+    let src_trait = "trait MixedTrait {\n    bogus { a; b; }\n    fn valid_sig(self) -> i64\n}\nfn top_after_mixed_trait() -> i64 { return 9 }\n"
+    let a2 = parse_source(src_trait, "mixed_trait.kova", 4)
+    defer a2.destroy()
+
+    assert_eq(a2.error_count(), 1)
+    assert_eq(top_level_count(a2), 2)
+    let trait_id = top_level_at(a2, 0)
+    assert_eq(a2.node(trait_id).kind, AST_TRAIT_DECL)
+    assert_eq(trait_member_count(a2, trait_id), 2)
+    assert_eq(a2.node(trait_member_at(a2, trait_id, 0)).kind, AST_ERROR_DECL)
+    assert_eq(a2.node(trait_member_at(a2, trait_id, 1)).kind, AST_FN_DECL)
+    assert_eq(a2.str_at(a2.node(trait_member_at(a2, trait_id, 1)).data0), "valid_sig")
+
+    let fn2 = top_level_at(a2, 1)
+    assert_eq(a2.node(fn2).kind, AST_FN_DECL)
+    assert_eq(a2.str_at(a2.node(fn2).data0), "top_after_mixed_trait")
+}
+
+@test("top-level-only keywords inside impl and trait recover without infinite loop")
+fn test_top_level_only_keywords_inside_impl_and_trait_recover() {
+    let src = "impl Holder {\n    struct Nested { a: i64 }\n}\ntrait Container {\n    enum NestedEnum { A, B }\n}\nfn top_after_nested_keywords() -> i64 { return 3 }\n"
+    let arena = parse_source(src, "nested_keywords.kova", 5)
+    defer arena.destroy()
+
+    assert_eq(arena.error_count(), 2)
+    assert_eq(top_level_count(arena), 3)
+
+    let d0 = top_level_at(arena, 0)
+    assert_eq(arena.node(d0).kind, AST_IMPL_DECL)
+    assert_eq(impl_member_count(arena, d0), 1)
+    assert_eq(arena.node(impl_member_at(arena, d0, 0)).kind, AST_ERROR_DECL)
+
+    let d1 = top_level_at(arena, 1)
+    assert_eq(arena.node(d1).kind, AST_TRAIT_DECL)
+    assert_eq(trait_member_count(arena, d1), 1)
+    assert_eq(arena.node(trait_member_at(arena, d1, 0)).kind, AST_ERROR_DECL)
+
+    let d2 = top_level_at(arena, 2)
+    assert_eq(arena.node(d2).kind, AST_FN_DECL)
+    assert_eq(arena.str_at(arena.node(d2).data0), "top_after_nested_keywords")
+}
+
+@test("top-level declaration recovery preserves stray rbrace, semi, and block skipping")
+fn test_top_level_recovery_preserves_existing_sync_behavior() {
+    let src = "}\nfn after_stray_rbrace() -> i64 { return 1 }\nbroken_top_decl 123;\nfn after_semi_recovery() -> i64 { return 2 }\nbroken_block_decl { x; y; }\nfn after_block_recovery() -> i64 { return 3 }\n"
+    let arena = parse_source(src, "top_level_recovery.kova", 6)
+    defer arena.destroy()
+
+    assert_eq(arena.error_count(), 3)
+    assert_eq(top_level_count(arena), 6)
+    assert_eq(arena.node(top_level_at(arena, 0)).kind, AST_ERROR_DECL)
+    assert_eq(arena.node(top_level_at(arena, 1)).kind, AST_FN_DECL)
+    assert_eq(arena.str_at(arena.node(top_level_at(arena, 1)).data0), "after_stray_rbrace")
+    assert_eq(arena.node(top_level_at(arena, 2)).kind, AST_ERROR_DECL)
+    assert_eq(arena.node(top_level_at(arena, 3)).kind, AST_FN_DECL)
+    assert_eq(arena.str_at(arena.node(top_level_at(arena, 3)).data0), "after_semi_recovery")
+    assert_eq(arena.node(top_level_at(arena, 4)).kind, AST_ERROR_DECL)
+    assert_eq(arena.node(top_level_at(arena, 5)).kind, AST_FN_DECL)
+    assert_eq(arena.str_at(arena.node(top_level_at(arena, 5)).data0), "after_block_recovery")
+}
+
+@test("valid impl and trait syntax AST and diagnostics remain unchanged")
+fn test_valid_impl_and_trait_unchanged() {
+    let src = "trait Greeter {\n    type Out\n    fn greet(self) -> Self.Out\n}\nstruct Bot {\n    id: i64,\n}\nimpl Greeter for Bot {\n    type Out = i64\n    fn greet(self) -> i64 { return self.id }\n}\nimpl Bot {\n    pub fn make(id: i64) -> Bot { return Bot { id: id } }\n}\nfn entry() -> i64 { return 0 }\n"
+    let arena = parse_source(src, "valid_impl_trait.kova", 7)
+    defer arena.destroy()
+
+    assert_eq(arena.error_count(), 0)
+    assert_eq(arena.count_kind(AST_ERROR_DECL), 0)
+    assert_eq(top_level_count(arena), 5)
+
+    let tr = top_level_at(arena, 0)
+    assert_eq(arena.node(tr).kind, AST_TRAIT_DECL)
+    assert_eq(trait_member_count(arena, tr), 2)
+    assert_eq(arena.node(trait_member_at(arena, tr, 0)).kind, AST_TYPE_ALIAS)
+    assert_eq(arena.node(trait_member_at(arena, tr, 1)).kind, AST_FN_DECL)
+
+    let st = top_level_at(arena, 1)
+    assert_eq(arena.node(st).kind, AST_STRUCT_DECL)
+
+    let im1 = top_level_at(arena, 2)
+    assert_eq(arena.node(im1).kind, AST_IMPL_DECL)
+    assert_eq(impl_member_count(arena, im1), 2)
+    assert_eq(arena.node(impl_member_at(arena, im1, 0)).kind, AST_TYPE_ALIAS)
+    assert_eq(arena.node(impl_member_at(arena, im1, 1)).kind, AST_FN_DECL)
+
+    let im2 = top_level_at(arena, 3)
+    assert_eq(arena.node(im2).kind, AST_IMPL_DECL)
+    assert_eq(impl_member_count(arena, im2), 1)
+    assert_eq(arena.node(impl_member_at(arena, im2, 0)).kind, AST_FN_DECL)
+
+    let en = top_level_at(arena, 4)
+    assert_eq(arena.node(en).kind, AST_FN_DECL)
+    assert_eq(arena.str_at(arena.node(en).data0), "entry")
+}
