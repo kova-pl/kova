@@ -3,8 +3,12 @@
 //! impl lookup, while preserving `dyn Trait` dispatch and unknown/error propagation.
 
 import std.fs.{OsFs}
+import std.mem.{
+    AnyBitPatternProof, Be64, BitwiseCopyProof, NoPaddingProof,
+    any_bit_pattern_proof, bitwise_copy_proof, no_padding_proof,
+}
 import std.process.{Cmd, current_pid, env_get}
-import std.text.scan.{contains}
+import std.text.scan.{byte_len, byte_slice, contains, ends_with}
 
 trait Step {
     fn step(self, x: i64) -> i64
@@ -17,6 +21,16 @@ struct Adder {
 impl Step for Adder {
     fn step(self, x: i64) -> i64 {
         return x + self.delta
+    }
+}
+
+struct Wrapper[T] {
+    inner: T,
+}
+
+impl[T: Step] Step for Wrapper[T] {
+    fn step(self, x: i64) -> i64 {
+        return self.inner.step(x)
     }
 }
 
@@ -64,29 +78,56 @@ fn kova_compiler_path() -> String {
     return "kova"
 }
 
+fn trim_trailing_sep(path: String) -> String {
+    let mut cur = path
+    while byte_len(cur) > 1 && (ends_with(cur, "/") || ends_with(cur, "\\")) {
+        cur = byte_slice(cur, 0, byte_len(cur) - 1)
+    }
+    return cur
+}
+
+fn temp_root_dir() -> String {
+    if let Some(dir) = env_get("TMPDIR") {
+        if dir != "" { return trim_trailing_sep(dir) }
+    }
+    if let Some(dir) = env_get("TEMP") {
+        if dir != "" { return trim_trailing_sep(dir) }
+    }
+    if let Some(dir) = env_get("TMP") {
+        if dir != "" { return trim_trailing_sep(dir) }
+    }
+    return "/tmp"
+}
+
 fn run_check_snippet(tag: String, source: String) -> (bool, String) {
-    let fs = OsFs.open("/tmp") catch {
-        assert_msg(false, "failed to open /tmp")
+    let tmp_root = temp_root_dir()
+    let fs = OsFs.open(tmp_root) catch {
+        assert_msg(false, "failed to open temp root: " + tmp_root)
         return (false, "")
     }
-    let filename = f"kova_r37_b_f5_{current_pid()}_{tag}.kova"
-    let full_path = "/tmp/" + filename
-    fs.write_all(filename, source) catch {
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch {
+        assert_msg(false, "failed to create temp dir for: " + tag)
+        return (false, "")
+    }
+    defer {
+        let _ = fs.remove_all(dir)
+    }
+    let rel_path = f"{dir}/kova_r37_b_f5_{current_pid()}_{tag}.kova"
+    let full_path = f"{tmp_root}/{rel_path}"
+    fs.write_all(rel_path, source) catch {
         assert_msg(false, "failed to write temp fixture: " + tag)
         return (false, "")
     }
     let cmd = Cmd.new(kova_compiler_path()) catch {
-        let _ = fs.remove_all(filename)
         assert_msg(false, "failed to construct kova Cmd")
         return (false, "")
     }
     let out = cmd.arg("check").arg(full_path).output() catch {
-        let _ = fs.remove_all(filename)
         assert_msg(false, "failed to execute kova check for " + tag)
         return (false, "")
     }
     defer out.drop()
-    let _ = fs.remove_all(filename)
     let ok = out.success()
     let stdout_text = out.stdout_str() catch { "" }
     let stderr_text = out.stderr_str() catch { "" }
@@ -107,6 +148,9 @@ fn valid_trait_bound_calls_and_dyn_dispatch_succeed() -> void {
     assert_eq(apply_step(adder, 10), 15)
     assert_eq(forward_step(Adder { delta: 2 }, 8), 10)
 
+    let wrapped = Wrapper[Adder] { inner: Adder { delta: 6 } }
+    assert_eq(apply_step(wrapped, 4), 10)
+
     let runner = Runner {}
     assert_eq(runner.run_step(Adder { delta: 3 }, 7), 10)
     assert_eq(Runner.run_static(Adder { delta: 4 }, 6), 10)
@@ -116,6 +160,13 @@ fn valid_trait_bound_calls_and_dyn_dispatch_succeed() -> void {
 
     let erased: dyn Step = Adder { delta: 7 }
     assert_eq(dispatch_dyn_step(erased, 5), 12)
+
+    let _: BitwiseCopyProof[u8] = bitwise_copy_proof[u8]()
+    let _: BitwiseCopyProof[[4]u8] = bitwise_copy_proof[[4]u8]()
+    let _: BitwiseCopyProof[(u8, i64)] = bitwise_copy_proof[(u8, i64)]()
+    let _: BitwiseCopyProof[Option[i64]] = bitwise_copy_proof[Option[i64]]()
+    let _: AnyBitPatternProof[u64] = any_bit_pattern_proof[u64]()
+    let _: NoPaddingProof[Be64] = no_padding_proof[Be64]()
 }
 
 @test
@@ -137,6 +188,114 @@ fn main() -> i64 {
     return apply_step(NoStep { val: 1 }, 10)
 }
 """, "Step", "NoStep")
+}
+
+@test
+fn conditional_generic_and_specialized_impl_reject_unsatisfied_type_arg() -> void {
+    assert_check_missing_trait("conditional_impl_missing", """
+trait Step {
+    fn step(self, x: i64) -> i64
+}
+
+struct NoStep {}
+
+struct Wrapper[T] {
+    inner: T,
+}
+
+impl[T: Step] Step for Wrapper[T] {
+    fn step(self, x: i64) -> i64 {
+        return self.inner.step(x)
+    }
+}
+
+fn apply_step[T: Step](op: T, x: i64) -> i64 {
+    return op.step(x)
+}
+
+fn main() -> i64 {
+    let w = Wrapper[NoStep] { inner: NoStep {} }
+    return apply_step(w, 10)
+}
+""", "Step", "Wrapper")
+
+    assert_check_missing_trait("specialized_impl_mismatch", """
+trait Step {
+    fn step(self, x: i64) -> i64
+}
+
+struct Adder {
+    delta: i64,
+}
+
+struct NoStep {}
+
+struct Wrapper[T] {
+    inner: T,
+}
+
+impl Step for Wrapper[Adder] {
+    fn step(self, x: i64) -> i64 {
+        return x + self.inner.delta
+    }
+}
+
+fn apply_step[T: Step](op: T, x: i64) -> i64 {
+    return op.step(x)
+}
+
+fn main() -> i64 {
+    let w = Wrapper[NoStep] { inner: NoStep {} }
+    return apply_step(w, 10)
+}
+""", "Step", "Wrapper")
+}
+
+@test
+fn layout_witness_bounds_reject_invalid_builtin_and_compound_types() -> void {
+    assert_check_missing_trait("witness_string_not_bitwise_copy", """
+import std.mem.{bitwise_copy_proof}
+
+fn main() -> i64 {
+    let _ = bitwise_copy_proof[String]()
+    return 0
+}
+""", "BitwiseCopy", "String")
+
+    assert_check_missing_trait("witness_bool_not_any_bit_pattern", """
+import std.mem.{any_bit_pattern_proof}
+
+fn main() -> i64 {
+    let _ = any_bit_pattern_proof[bool]()
+    return 0
+}
+""", "AnyBitPattern", "bool")
+
+    assert_check_missing_trait("witness_array_missing_local_derive", """
+import std.mem.{bitwise_copy_proof}
+
+struct MissingWitness {
+    x: i64,
+}
+
+fn main() -> i64 {
+    let _ = bitwise_copy_proof[[2]MissingWitness]()
+    return 0
+}
+""", "BitwiseCopy", "MissingWitness")
+
+    assert_check_missing_trait("witness_tuple_missing_local_derive", """
+import std.mem.{bitwise_copy_proof}
+
+struct MissingWitness {
+    x: i64,
+}
+
+fn main() -> i64 {
+    let _ = bitwise_copy_proof[(MissingWitness, i64)]()
+    return 0
+}
+""", "BitwiseCopy", "MissingWitness")
 }
 
 @test
@@ -262,6 +421,8 @@ fn main() -> i64 {
     assert_msg(!ok, "expected E0913 failure for unbounded_param_forward, but check succeeded")
     assert_msg(contains(output, "E0913"), "expected E0913 in output for unbounded_param_forward, got: " + output)
     assert_msg(contains(output, "Step"), "expected trait `Step` in output for unbounded_param_forward, got: " + output)
+    assert_msg(contains(output, "`U`"), "expected readable type param `U` in output, got: " + output)
+    assert_msg(!contains(output, "T$0$U"), "did not expect internal pool key T$0$U in output, got: " + output)
 }
 
 @test
