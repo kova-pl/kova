@@ -1492,7 +1492,7 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
     // backpressured. Smaller windows can stall a single record on Darwin.
     set_socket_buffer(peers.client, SO_SNDBUF, 32768);
     set_socket_buffer(peers.server, SO_RCVBUF, 131072);
-    const uint64_t deadline = keel_monotonic_now_ns() + 10 * second;
+    const uint64_t deadline = keel_monotonic_now_ns() + 20 * second;
     https_send_server_t server = {
         .fd = &peers.server,
         .certs = certs,

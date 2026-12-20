@@ -199,6 +199,7 @@ if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
         OPT_FLAG="--opt=0"
     fi
     static_tc="$(sed -n 's/^KOVA_STATIC_TOOLCHAIN:BOOL=//p' "$BUILD_DIR/CMakeCache.txt")"
+    obs_lite="$(sed -n 's/^KOVA_COMPILER_OBS_LITE:BOOL=//p' "$BUILD_DIR/CMakeCache.txt")"
     musl_root="$(sed -n 's/^KOVA_MUSL_SYSROOT:PATH=//p' "$BUILD_DIR/CMakeCache.txt")"
     cgu_count="$(sed -n 's/^KOVA_BOOTSTRAP_CGU_COUNT:STRING=//p' "$BUILD_DIR/CMakeCache.txt")"
 fi
@@ -214,7 +215,11 @@ seed_publication "$ROOT_DIR/bootstrap" -- python3 "$ROOT_DIR/scripts/fetch_boots
 
 echo "[1/5] Build public kova (Stage-1)"
 seed_publication "$ROOT_DIR/bootstrap" -- cmake --build "$BUILD_DIR" --target kova
-cmp "$BUILD_DIR/kova" "$BUILD_DIR/stage1-bin/kova"
+if [[ "${obs_lite:-}" == "ON" && -f "$BUILD_DIR/self-hosted-bin/kova" ]]; then
+    cmp "$BUILD_DIR/kova" "$BUILD_DIR/self-hosted-bin/kova"
+else
+    cmp "$BUILD_DIR/kova" "$BUILD_DIR/stage1-bin/kova"
+fi
 
 WORK_DIR="$(mktemp -d "$BUILD_DIR/bootstrap.XXXXXXXX")"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
