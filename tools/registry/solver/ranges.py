@@ -139,8 +139,25 @@ class Comparator:
 class RequirementClause:
     comparators: tuple[Comparator, ...]
 
+    def _allows_prerelease(self, candidate: SemVer) -> bool:
+        candidate_core = (candidate.major, candidate.minor, candidate.patch)
+        return any(
+            comparator.explicit_prerelease
+            and (
+                comparator.version.major,
+                comparator.version.minor,
+                comparator.version.patch,
+            )
+            == candidate_core
+            for comparator in self.comparators
+        )
+
     def matches(self, candidate: SemVer) -> bool:
-        return all(comparator.matches(candidate) for comparator in self.comparators)
+        if not all(comparator.matches(candidate) for comparator in self.comparators):
+            return False
+        if candidate.prerelease and not self._allows_prerelease(candidate):
+            return False
+        return True
 
 
 @dataclass(frozen=True, slots=True)
