@@ -28,7 +28,7 @@ def strip_stage0_lang_annotations(text):
 def strip_stage0_policy_annotations(text):
     # The published v0.5.0 seed does not know these policy rules. Stage-1
     # continues to read the original annotations and enforce the rules.
-    return re.sub(r'(?m)^[^\n]*(?:W1210|W1001)[^\n]*\n?', "", text)
+    return re.sub(r'(?m)^[ \t]*@(?:allow|warn|deny)\([^)\n]*W(?:1001|1210)[^)\n]*\)[ \t]*\n?', "", text)
 
 
 def strip_visibility_annotations(text):
