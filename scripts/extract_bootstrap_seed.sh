@@ -301,6 +301,10 @@ for directory in (root / "runtime", root / "core"):
                     alias.parent.mkdir(parents=True, exist_ok=True)
                     if not alias.exists():
                         shutil.copyfile(source, alias)
+                elif package == "core.atomic":
+                    alias = runtime_dir / "atomic.kova"
+                    if not alias.exists():
+                        shutil.copyfile(source, alias)
                 break
 output.write_text(
     "package kova_seed_runtime\n" +
