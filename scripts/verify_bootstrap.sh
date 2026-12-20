@@ -260,6 +260,16 @@ build_stage() {
         --keep-obj="$link_archive" \
         "$OPT_FLAG" \
         --self-link --timings --format=json > "$report" 2>&1) || { tail -n 80 "$report"; return 1; }
+    python3 - "$ROOT_DIR" "$WORK_DIR/bootstrap.cbpir" <<'PYTHON'
+from pathlib import Path
+import sys
+
+root, artifact = (Path(value) for value in sys.argv[1:])
+data = artifact.read_bytes()
+needle = str(root).encode()
+if needle in data:
+    artifact.write_bytes(data.replace(needle, b"." * len(needle)))
+PYTHON
     python3 - "$report" "$KEEL_CGU_COUNT" "$link_archive" <<'PYTHON'
 import json
 from pathlib import Path
