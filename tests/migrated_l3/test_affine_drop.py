@@ -408,3 +408,70 @@ fn f() {
         messages = [d["message"] for d in report["diagnostics"] if d["code"] == "E0203"]
         for owner in ("items", "counter"):
             self.assertTrue(any("let mut " + owner in msg for msg in messages), report)
+
+    def test_local_overwrite_self_move_and_reinit(self):
+        self.assert_drops("""
+fn main() {
+    let mut t = Ticket { n: 1 }
+    t = Ticket { n: 2 }
+    t = move t
+    let u = Ticket { n: 3 }
+    t = move u
+    let moved = move t
+    moved.drop()
+    t = Ticket { n: 4 }
+}
+""", [1, 2, 3, 4])
+
+    def test_local_overwrite_preserves_old_value_on_rhs_failure(self):
+        self.assert_drops("""
+fn fail_ticket() -> Result[Ticket, i64] { return Err(1) }
+fn attempt() -> Result[i64, i64] {
+    let mut t = Ticket { n: 1 }
+    t = fail_ticket()?
+    return Ok(0)
+}
+fn main() {
+    let r = attempt() catch { 0 }
+    assert(r == 0)
+    println("0")
+}
+""", [1, 0])
+
+    def test_nested_struct_enum_option_result_and_array_variants(self):
+        self.assert_drops("""
+struct Outer { top: Ticket, inner: Pair, tail: Ticket }
+enum Event { Empty, Data(Pair, Ticket) }
+fn main() {
+    let outer = Outer {
+        top: Ticket { n: 1 },
+        inner: Pair { first: Ticket { n: 2 }, second: Ticket { n: 3 } },
+        tail: Ticket { n: 4 },
+    }
+    let inactive_ev = Event.Empty
+    let active_ev = Event.Data(Pair { first: Ticket { n: 5 }, second: Ticket { n: 6 } }, Ticket { n: 7 })
+    let arr: [2]Ticket = [Ticket { n: 8 }, Ticket { n: 9 }]
+    let opt_none: Option[Ticket] = None
+    let opt_some: Option[Ticket] = Some(Ticket { n: 10 })
+    let res_ok: Result[Ticket, Pair] = Ok(Ticket { n: 11 })
+    let res_err: Result[Ticket, Pair] = Err(Pair { first: Ticket { n: 12 }, second: Ticket { n: 13 } })
+}
+""", range(13, 0, -1))
+
+    def test_custom_drop_continues_dropping_still_owned_fields(self):
+        self.assert_drops("""
+@unique
+struct CustomOuter { first: Ticket, second: Ticket }
+impl Drop for CustomOuter {
+    fn drop(move self) -> void { println("10") }
+}
+@unique
+struct CustomPartial { first: Ticket, second: Ticket }
+impl Drop for CustomPartial {
+    fn drop(move self) -> void { self.first.drop(); println("20") }
+}
+fn main() {
+    let a = CustomOuter { first: Ticket { n: 1 }, second: Ticket { n: 2 } }
+    let b = CustomPartial { first: Ticket { n: 3 }, second: Ticket { n: 4 } }
+}
+""", [3, 20, 4, 10, 2, 1])
