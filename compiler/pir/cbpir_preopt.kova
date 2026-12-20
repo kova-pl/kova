@@ -11,11 +11,10 @@ import stage1.pir.cbpir_format.{
     CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_IF_UNSIGNED,
     CBPIR_NONE,
     CBPIR_OP_ADD, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR,
-    CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_INTOP,
+    CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CONST, CBPIR_OP_COPY,
     CBPIR_OP_EQ, CBPIR_OP_FMT_SPEC, CBPIR_OP_GE, CBPIR_OP_GT, CBPIR_OP_LE, CBPIR_OP_LT,
     CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_NOT, CBPIR_OP_STR_CONCAT,
-    CBPIR_OP_SUB, CBPIR_OP_UNREACHABLE, CBPIR_OP_WRAP, CBPIR_OP_EXTRACT,
-    CBPIR_INTOP_CHECKED_ADD,
+    CBPIR_OP_SUB, CBPIR_OP_UNREACHABLE, CBPIR_OP_WRAP,
     CBPIR_TY_BOOL, CBPIR_TY_I64, CBPIR_TY_U64,
     CBPIR_OP_SLICE_LEN, CBPIR_OP_VAR, CBPIR_TY_ARRAY, CBPIR_WRAP_ERR, CBPIR_XTAG_VALUE,
 }
@@ -95,110 +94,6 @@ fn pre_resolve_local_inst(result_to_local: DomainVec[u32], before: i64, ref_id: 
     return -1
 }
 
-fn pre_bridge_semantic_skeleton(pool: CbpirInternPool, pod: CbpirPod) -> Result[void, String] {
-    let pstart = pre_i64(pod.insts_start)
-    let plen = pre_i64(pod.insts_len)
-    let mut i: i64 = 0
-    while i < plen {
-        let mut add = pool.insts.index_get(pstart + i)
-        if add.opcode != CBPIR_OP_ADD || add.result_id == CBPIR_NONE ||
-           !pre_is_word64_int_type(pool, add.type_id) {
-            i += 1
-            continue
-        }
-        let mut ext_i: i64 = -1
-        let mut sum_i: i64 = -1
-        let mut j: i64 = 0
-        while j < i {
-            let candidate = pool.insts.index_get(pstart + j)
-            if candidate.result_id == add.op0 && candidate.opcode == CBPIR_OP_EXTRACT && candidate.op1 == 1 {
-                ext_i = j
-                break
-            }
-            j += 1
-        }
-        if ext_i < 0 {
-            i += 1
-            continue
-        }
-        let ext = pool.insts.index_get(pstart + ext_i)
-        j = 0
-        while j < ext_i {
-            let candidate = pool.insts.index_get(pstart + j)
-            if candidate.result_id == ext.op0 && candidate.opcode == CBPIR_OP_INTOP &&
-               candidate.op2 == CBPIR_INTOP_CHECKED_ADD {
-                sum_i = j
-                break
-            }
-            j += 1
-        }
-        if sum_i < 0 || add.op1 == CBPIR_NONE {
-            i += 1
-            continue
-        }
-        let sum = pool.insts.index_get(pstart + sum_i)
-        if sum.op1 == CBPIR_NONE || pre_i64(sum.type_id) >= pool.types.len() {
-            i += 1
-            continue
-        }
-        let sum_ty = pool.types.index_get(pre_i64(sum.type_id))
-        if sum_ty.kind != 25 || sum_ty.first == CBPIR_NONE ||
-           !pre_is_word64_int_type(pool, sum_ty.first) || ext.type_id != sum_ty.first {
-            i += 1
-            continue
-        }
-        let mut source_is_int = false
-        j = 0
-        while j < sum_i {
-            let source = pool.insts.index_get(pstart + j)
-            if source.result_id == sum.op0 {
-                source_is_int = source.opcode == CBPIR_OP_CONST && pre_is_word64_int_type(pool, source.type_id)
-                break
-            }
-            j += 1
-        }
-        if !source_is_int {
-            i += 1
-            continue
-        }
-        let mut base_i: i64 = -1
-        let mut off_i: i64 = -1
-        j = 0
-        while j < i {
-            let candidate = pool.insts.index_get(pstart + j)
-            if candidate.result_id == sum.op1 && candidate.opcode == CBPIR_OP_CONST { base_i = j }
-            if candidate.result_id == add.op1 && candidate.opcode == CBPIR_OP_CONST { off_i = j }
-            j += 1
-        }
-        if base_i < 0 || off_i < 0 {
-            i += 1
-            continue
-        }
-        let base_ins = pool.insts.index_get(pstart + base_i)
-        let off_ins = pool.insts.index_get(pstart + off_i)
-        if base_ins.opcode != CBPIR_OP_CONST || off_ins.opcode != CBPIR_OP_CONST ||
-           pre_i64(base_ins.op0) >= pool.consts.len() || pre_i64(off_ins.op0) >= pool.consts.len() {
-            i += 1
-            continue
-        }
-        let base = pool.consts.index_get(pre_i64(base_ins.op0)).bits_or_off
-        let off = pool.consts.index_get(pre_i64(off_ins.op0)).bits_or_off
-        let combined = pool.intern_const_scalar(base.wrapping_add(off), CBPIR_CONST_INT, add.type_id)?
-        // Keep the checked INTOP intact so its validity result retains the
-        // original overflow boundary. Recompute the payload from its input and
-        // the combined offset, matching the LLVM bridge fold.
-        add.op0 = sum.op0
-        let mut off_ref = off_ins
-        off_ref.op0 = combined
-        let mut oref = pool.insts
-        let _ = oref.set(pstart + off_i, off_ref)
-        let mut iref = pool.insts
-        let _ = iref.set(pstart + i, add)
-        i += 1
-    }
-    return Ok(void)
-}
-
 fn pre_fold_pod(pool: CbpirInternPool, pod: CbpirPod) -> Result[(bool, bool), String] {
     let pstart = pre_i64(pod.insts_start)
     let plen = pre_i64(pod.insts_len)
@@ -238,8 +133,6 @@ fn pre_fold_pod(pool: CbpirInternPool, pod: CbpirPod) -> Result[(bool, bool), St
     let mut ends_in_err_wrap = false
     let mut calls_trap_uncond = false
     let pod_fn_id = pod.fn_id
-
-    pre_bridge_semantic_skeleton(pool, pod)?
 
     i = 0
     while i < plen {
