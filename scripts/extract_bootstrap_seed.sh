@@ -277,12 +277,14 @@ cp "$BUILD_DIR/stage2.cbpir" "$STAGED_CBPIR"
 cmp "$BUILD_DIR/stage2.cbpir" "$STAGED_CBPIR"
 RUNTIME_ENTRY="$WORK_DIR/seed_runtime_entry.kova"
 RUNTIME_LL_DIR="$WORK_DIR/runtime_ll"
+RUNTIME_SOURCE_DIR="$WORK_DIR/runtime_sources"
 mkdir -p "$RUNTIME_LL_DIR"
-python3 - "$ROOT_DIR" "$RUNTIME_ENTRY" <<'PYTHON'
+python3 - "$ROOT_DIR" "$RUNTIME_ENTRY" "$RUNTIME_SOURCE_DIR" <<'PYTHON'
 from pathlib import Path
+import shutil
 import sys
 
-root, output = map(Path, sys.argv[1:])
+root, output, runtime_dir = map(Path, sys.argv[1:])
 packages = []
 for directory in (root / "runtime", root / "core"):
     for source in sorted(directory.rglob("*.kova")):
@@ -293,6 +295,12 @@ for directory in (root / "runtime", root / "core"):
                 package = line.split()[1]
                 if package not in packages:
                     packages.append(package)
+                if package.startswith("rt."):
+                    alias = runtime_dir / Path(*package[3:].split("."))
+                    alias = alias.with_suffix(".kova")
+                    alias.parent.mkdir(parents=True, exist_ok=True)
+                    if not alias.exists():
+                        shutil.copyfile(source, alias)
                 break
 output.write_text(
     "package kova_seed_runtime\n" +
@@ -304,6 +312,7 @@ PYTHON
 if ! (cd "$ROOT_DIR" && \
     KOVA_EMIT_LLVM_DIR="$RUNTIME_LL_DIR" \
     KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1 \
+    KOVA_RUNTIME_DIR="$RUNTIME_SOURCE_DIR" \
     KOVA_STD_DIR="$ROOT_DIR/std" \
     KEEL_STD_DIR="$ROOT_DIR/std" \
     KEEL_SOURCE_ROOT="$ROOT_DIR" \
