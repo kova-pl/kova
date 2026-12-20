@@ -1386,13 +1386,17 @@ Status keel_llvm_bridge_write_archive(const char* output_path, const char* const
         if (!nonempty(output_path) || !member_paths || !member_count)
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "archive requires an output path and members");
         std::vector<llvm::NewArchiveMember> members;
+        std::vector<std::string> member_names;
         members.reserve(member_count);
+        member_names.reserve(member_count);
         for (size_t i = 0; i < member_count; ++i) {
             if (!nonempty(member_paths[i]))
                 return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "archive member paths must be nonempty");
             auto member = llvm::NewArchiveMember::getFile(member_paths[i], /*Deterministic=*/true);
             if (!member)
                 return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, llvm::toString(member.takeError()));
+            member_names.push_back("kova-member-" + std::to_string(i) + ".o");
+            member->MemberName = member_names.back();
             members.push_back(std::move(*member));
         }
         if (auto failure = llvm::writeArchive(output_path, members, llvm::SymtabWritingMode::NormalSymtab,
