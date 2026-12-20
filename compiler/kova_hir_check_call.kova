@@ -923,6 +923,41 @@ fn hir_type_has_error(hir: TypedHir, tid: TypeId) -> bool {
             i += 1
         }
         return false
+fn bound_trait_display_name(hir: TypedHir, b: HirTypeParamBound) -> String {
+    if b.trait_sym != HIR_NONE {
+        let s = hir.pool.sym_text(b.trait_sym)
+        if !str_eq(s, "") { return s }
+    }
+    if b.trait_id != HIR_NONE && hir_i64(b.trait_id) < hir.traits.len() {
+        return hir.pool.sym_text(hir.traits.index_get(hir_i64(b.trait_id)).name_sym)
+    }
+    return "<trait>"
+}
+
+fn resolve_impl_trait_id(hir: TypedHir, ctx: HirResolveContext, trait_sym: SymId) -> DefId {
+    if trait_sym == HIR_NONE { return HIR_NONE }
+    let raw_name = hir.pool.sym_text(trait_sym)
+    if str_eq(raw_name, "") { return HIR_NONE }
+    let mut lookup = raw_name
+    if let Some(mapped) = ctx.import_aliases.get(raw_name) {
+        lookup = mapped
+    }
+    let mut tr_id = ctx.trait_by_name.get(lookup) ?? HIR_NONE
+    if tr_id == HIR_NONE {
+        tr_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
+    }
+    return tr_id
+}
+
+fn caller_param_has_trait_bound(hir: TypedHir, caller_fn_id: DefId, param_idx: u32, trait_id: DefId) -> bool {
+    if caller_fn_id == HIR_NONE || trait_id == HIR_NONE { return false }
+    let mut bi: i64 = 0
+    while bi < hir.type_param_bounds.len() {
+        let b = hir.type_param_bounds.index_get(bi)
+        if b.owner_fn_id == caller_fn_id && b.param_idx == param_idx && b.trait_id == trait_id {
+            return true
+        }
+        bi += 1
     }
     return false
 }
@@ -1030,6 +1065,91 @@ fn finalize_generic_call_mono(hir: TypedHir, cur_st: FnCheckState, eid: ExprId,
     if f.effects_of_param_mask != 0 {
         hir_record_effect_mono_call(hir, eid, callee_fid, cur_st.fn_def_id, targs, cb_susp_mask)
     }
+fn type_satisfies_trait_bound(hir: TypedHir, ctx: HirResolveContext, actual_ty: TypeId, trait_id: DefId) -> bool {
+    if trait_id == HIR_NONE || hir_i64(trait_id) >= hir.traits.len() { return true }
+    let arow = hir.pool.type_row(actual_ty)
+
+    // Preserve `dyn Trait` dynamic dispatch path: `dyn T` satisfies bound `T`.
+    if arow.kind == HIR_TY_DYN {
+        let dyn_tr_id = if arow.def_id != HIR_NONE {
+            arow.def_id
+        } else {
+            ctx.trait_by_name.get(hir.pool.sym_text(arow.name_sym)) ?? HIR_NONE
+        }
+        return dyn_tr_id == trait_id
+    }
+
+    // Match the canonical `target_type_id` stored by `HirImplDef`.
+    let mut target_def_id: DefId = HIR_NONE
+    let mut target_owner_tid: TypeId = actual_ty
+    if (arow.kind == HIR_TY_STRUCT || arow.kind == HIR_TY_ENUM) && arow.def_id != HIR_NONE {
+        target_def_id = arow.def_id
+        if hir_i64(target_def_id) < hir.types.len() {
+            target_owner_tid = hir.types.index_get(hir_i64(target_def_id)).type_id
+        }
+    }
+
+    let mut imi: i64 = 0
+    while imi < hir.impls.len() {
+        let im = hir.impls.index_get(imi)
+        if im.trait_sym != HIR_NONE {
+            let im_trait_id = resolve_impl_trait_id(hir, ctx, im.trait_sym)
+            if im_trait_id == trait_id && (im.target_type_id == target_owner_tid || im.target_type_id == actual_ty) {
+                return true
+            }
+        }
+        imi += 1
+    }
+
+    // Imported traits with non-local (imported or primitive) target types may be
+    // satisfied by upstream package impls that are not hydrated into `hir.impls`.
+    let tr = hir.traits.index_get(hir_i64(trait_id))
+    if tr.is_imported {
+        let target_is_local = target_def_id != HIR_NONE && hir_i64(target_def_id) < hir.types.len() &&
+            !hir.types.index_get(hir_i64(target_def_id)).is_imported
+        if !target_is_local {
+            return true
+        }
+    }
+    return false
+}
+
+fn check_call_trait_bounds(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
+                           callee_fid: DefId, callee_name: String,
+                           inferred_targs: DomainVec[u32], span: AstSpan) -> bool {
+    let mut all_ok = true
+    let mut bi: i64 = 0
+    while bi < hir.type_param_bounds.len() {
+        let b = hir.type_param_bounds.index_get(bi)
+        if b.owner_fn_id == callee_fid && b.trait_id != HIR_NONE {
+            let pidx = hir_i64(b.param_idx)
+            if pidx >= 0 && pidx < inferred_targs.len() {
+                let actual_ty = inferred_targs.index_get(pidx)
+                if !hir.pool.is_error_or_unknown(actual_ty) {
+                    let arow = hir.pool.type_row(actual_ty)
+                    if arow.kind == HIR_TY_PARAM {
+                        if !caller_param_has_trait_bound(hir, caller_fn_id, arow.first, b.trait_id) {
+                            let tname = bound_trait_display_name(hir, b)
+                            let pname = hir.pool.canonical_type_key(actual_ty)
+                            hir.diags.error("E0913", span,
+                                "type parameter `" + pname + "` does not satisfy trait bound `" +
+                                tname + "` required by `" + callee_name + "`")
+                            all_ok = false
+                        }
+                    } else if !type_satisfies_trait_bound(hir, ctx, actual_ty, b.trait_id) {
+                        let tname = bound_trait_display_name(hir, b)
+                        let aname = hir.pool.canonical_type_key(actual_ty)
+                        hir.diags.error("E0210", span,
+                            "type `" + aname + "` does not implement trait `" +
+                            tname + "` required by `" + callee_name + "`")
+                        all_ok = false
+                    }
+                }
+            }
+        }
+        bi += 1
+    }
+    return all_ok
 }
 
 fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
@@ -1115,6 +1235,10 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         }
         args_out.push(ae)
         ai += 1
+    }
+
+    if mf.is_generic && !check_call_trait_bounds(hir, ctx, cur_st.fn_def_id, method_fid, mname, targs, node.span) {
+        return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
     }
 
     if mf.effects_of_param_mask != 0 {
@@ -1229,6 +1353,10 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         }
         args_out.push(ae)
         ai += 1
+    }
+
+    if f.is_generic && !check_call_trait_bounds(hir, ctx, cur_st.fn_def_id, fid, direct_name, inferred_targs, node.span) {
+        return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
     }
 
     if f.effects_of_param_mask != 0 {
