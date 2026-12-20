@@ -518,7 +518,7 @@ def check_wasm_layout_and_execution(compiler, probe, work):
         output = work / (name + ".wasm")
         kir = work / (name + ".kir")
         llvm[target] = checked(compiler, "build", source, "-O2", "--emit-llvm",
-                               "--verify-llvm", f"--target={target}", f"--emit-kir={kir}",
+                               "--verify-llvm", f"--target={target}", f"--emit-cbpir={kir}",
                                "-o", output)
         assert output.read_bytes().startswith(b"\0asm"), output
         artifacts[target] = output

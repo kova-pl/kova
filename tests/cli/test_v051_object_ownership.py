@@ -80,7 +80,7 @@ class ObjectOwnership(unittest.TestCase):
         t.invoke(dyn.KOVA, "build", t.provider, "--emit-obj", "-o", obj)
         t.metadata.write_text(t.invoke(dyn.KOVA, "check", t.provider, "--emit-bmeta").stdout)
         t.provider.unlink()
-        t.native([], f"--link-lib={obj}", f"--link-lib={host}", f"--emit-kir={kir}")
+        t.native([], f"--link-lib={obj}", f"--link-lib={host}", f"--emit-cbpir={kir}")
         lines = kir.read_text().splitlines()
         self.assertIn("IMPORT answer i64", lines)
         self.assertIn("EXT extra i64", lines)

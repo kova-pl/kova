@@ -89,7 +89,7 @@ env = {{**os.environ, "KEEL_INSTALLED_ROOT": str(source),
 # Exercise the materialized KIR path used by bootstrap builds. The check
 # still resolves the full Stage-1 import graph and verifies the emitted KIR.
 kir = Path(__file__).with_suffix(".kir")
-result = subprocess.run([{str(compiler)!r}, "check", sys.argv[2], "--emit-kir", str(kir)], env=env)
+result = subprocess.run([{str(compiler)!r}, "check", sys.argv[2], "--emit-cbpir", str(kir)], env=env)
 if result.returncode < 0:
     sys.exit(f"bootstrap compiler check terminated by {{signal.Signals(-result.returncode).name}}")
 if result.returncode:

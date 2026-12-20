@@ -434,7 +434,7 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
     def build(source, checksum, *, reference=False):
         build_env = {**env, "KEEL_FRONTEND_CACHE": "0"} if reference else env
         result = run([compiler, "build", source, "-o", exe, "--timings", "--format=json",
-                      f"--emit-kir={kir}"], work, build_env)
+                      f"--emit-cbpir={kir}"], work, build_env)
         run([exe], work, build_env, expect=checksum)
         for line in result.stdout.splitlines():
             data = json.loads(line)
@@ -619,7 +619,7 @@ def test_check_without_text_kir(work, env):
     assert timings["kir_materialization_skipped"] is True, timings
 
     kir = work / "checked.kir"
-    with_kir = [f"--emit-kir={kir}"]
+    with_kir = [f"--emit-cbpir={kir}"]
     materialized = run([*command, *with_kir], work, env)
     timings = check_timings(materialized)
     assert timings["kir_materialization_skipped"] is False, timings
@@ -665,7 +665,7 @@ def test_check_diagnostic_parity(work, env):
     for fixture, code in fixtures.items():
         command = [compiler, "check", tests / fixture, "--json"]
         checked = run(command, work, env, expect=1)
-        materialized = run([*command, f"--emit-kir={work / 'negative.kir'}"], work, env, expect=1)
+        materialized = run([*command, f"--emit-cbpir={work / 'negative.kir'}"], work, env, expect=1)
         diagnostics = json.loads(checked.stdout)["targets"][0]["diagnostics"]
         assert [d["code"] for d in diagnostics] == [d["code"] for d in json.loads(materialized.stdout)["targets"][0]["diagnostics"]], fixture
         assert any(item["severity"] == "error" and item["code"] == code for item in diagnostics), diagnostics

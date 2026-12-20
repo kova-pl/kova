@@ -172,7 +172,7 @@ def public(compiler, work, opt):
     checked = run(compiler, "check", source, *flags, "--timings",
                   "--format=json", expected=1, env=env)
     materialized = run(compiler, "check", source, *flags, "--timings",
-                       "--format=json", f"--emit-kir={work / 'borrow.kir'}", expected=1, env=env)
+                       "--format=json", f"--emit-cbpir={work / 'borrow.kir'}", expected=1, env=env)
     diagnostic, timing = map(json.loads, checked.stdout.splitlines())
     assert diagnostic["diagnostics"][0]["code"] == "E0912", diagnostic
     materialized_diagnostic = json.loads(materialized.stdout.splitlines()[0])

@@ -261,7 +261,7 @@ fn main() {
         kir = self.root / "captures.kir"
         output = self.root / ("captures.exe" if os.name == "nt" else "captures")
         result = subprocess.run(
-            [KOVA, "build", source, "--opt=0", f"--emit-kir={kir}", "-o", output],
+            [KOVA, "build", source, "--opt=0", f"--emit-cbpir={kir}", "-o", output],
             cwd=self.root, env=self.env, timeout=120, capture_output=True, text=True,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -535,12 +535,12 @@ pub fn main() -> i32 {{
                 runner.write_text(_convert_test_to_main(coverage_fixture(tf)), encoding="utf-8")
                 kir_p = sdir / "raw.kir"
                 subprocess.run(
-                    [str(KOVA_BIN), "build", "--release-symbols=line-tables", f"--emit-kir={kir_p}", str(runner), "-o", str(sdir / "u")],
+                    [str(KOVA_BIN), "build", "--release-symbols=line-tables", f"--emit-cbpir={kir_p}", str(runner), "-o", str(sdir / "u")],
                     cwd=sdir,
                     env=env,
                     check=True,
                 )
-                self.assertTrue(kir_p.is_file(), f"--emit-kir produced no KIR for {tf.name}")
+                self.assertTrue(kir_p.is_file(), f"--emit-cbpir produced no KIR for {tf.name}")
                 snapshots.append((sdir, instrument_kir_text(kir_p.read_text(encoding="utf-8"), target_modules, reg, "main")))
 
             total_probes = len(reg.id_to_key)

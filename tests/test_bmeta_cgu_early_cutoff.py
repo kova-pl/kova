@@ -220,7 +220,7 @@ pub fn answer() -> i64 {
 
         def build(**overrides):
             result = self.run_command(COMPILER, "build", ".", "--opt=0", "-o", self.output,
-                                      "--timings", "--format=json", f"--emit-kir={kir}",
+                                      "--timings", "--format=json", f"--emit-cbpir={kir}",
                                       env={**env, **overrides})
             timings = json.loads(result.stdout.splitlines()[-1])
             symbols = re.findall(r"\$closure\.\d+", kir.read_text(encoding="utf-8"))
@@ -321,7 +321,7 @@ pub fn value() -> i64 {
         self.assertEqual(self.counts(self.build(**options)), (2, 1))
         self.run_program(10)
         kir = self.work / "located.kir"
-        self.run_command(COMPILER, "build", ".", "--opt=0", "-o", self.output, f"--emit-kir={kir}",
+        self.run_command(COMPILER, "build", ".", "--opt=0", "-o", self.output, f"--emit-cbpir={kir}",
                          env={**self.env, **options})
         self.assertRegex(kir.read_text(encoding="utf-8"), r"; @loc \d+ 4 \d+\nFN \$closure\.\d+ ")
 
@@ -338,7 +338,7 @@ fn main() -> i64 {
 }
 """)
         kir = self.work / "specialized.kir"
-        self.run_command(COMPILER, "build", ".", "--opt=0", "-o", self.output, f"--emit-kir={kir}",
+        self.run_command(COMPILER, "build", ".", "--opt=0", "-o", self.output, f"--emit-cbpir={kir}",
                          env={**self.env, "KEEL_KIR_LOCS": "3"})
         locations = re.findall(r"; @loc (\d+ 2 \d+)\nFN \$closure\.\d+ ", kir.read_text(encoding="utf-8"))
         self.assertEqual(len(locations), 2)

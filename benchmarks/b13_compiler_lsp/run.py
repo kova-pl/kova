@@ -620,7 +620,7 @@ def compile_stage1_once(
         str(source),
         "-o",
         str(executable),
-        f"--emit-kir={kir}",
+        f"--emit-cbpir={kir}",
         f"--keep-obj={object_file}",
         "--release",
         "--self-link",

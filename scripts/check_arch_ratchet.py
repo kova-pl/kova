@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SCAN_ROOTS = ("compiler", "scripts", "tools")
 FORBIDDEN = ("--emit-kir", "CBPIR_MOD_CLEANUP_PUSH_COMPAT")
+FORBIDDEN_PATHS = ("experiments/compiler-rewrite", "kova/x/ui", "x/ui/")
 KEEL_ENV = "keel_env_get(\"KEEL_"
 
 
@@ -38,9 +39,11 @@ def main() -> int:
                     violations.append(f"{path.relative_to(ROOT)}:{line_number}: {token}")
             if path.parts[-2:] and path.parts[0] == "compiler" and KEEL_ENV in line:
                 violations.append(f"{path.relative_to(ROOT)}:{line_number}: KEEL_ environment fallback")
-    for path in (ROOT / "experiments/compiler-rewrite", ROOT / "x/ui"):
-        if path.exists():
-            violations.append(f"tracked path remains: {path.relative_to(ROOT)}")
+    result = subprocess.run(["git", "ls-files"], cwd=ROOT, check=True,
+                            capture_output=True, text=True)
+    for name in result.stdout.splitlines():
+        if any(token in name for token in FORBIDDEN_PATHS):
+            violations.append(f"tracked path remains: {name}")
     if violations:
         print("architecture ratchet failed:", file=sys.stderr)
         print("\n".join(violations), file=sys.stderr)

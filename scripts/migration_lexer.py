@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Conservative v0.4.2 Keel syntax migration without a compiler dependency.
-Usage: migrate_v042_syntax.py {check,apply,report} [FILE_OR_DIRECTORY ...]
+Usage: migration_lexer.py {check,apply,report} [FILE_OR_DIRECTORY ...]
 The equivalent --check/--apply/--report spellings are accepted. `--report` may
 be combined with `--check` to emit deterministic JSON without writing, while
 retaining check exit semantics. A positional mode word and an incompatible
