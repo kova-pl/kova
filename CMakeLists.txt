@@ -2334,6 +2334,17 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP OR (_keel_compiler_only AND NOT KOVA_BOOTSTRAP
     keel_enable_warnings(keel_seed_context_compat)
     set(_keel_seed_context_lib "$<TARGET_FILE:keel_seed_context_compat>")
     set(_keel_seed_context_option "--link-lib=${_keel_seed_context_lib}")
+
+    set(_keel_seed_rt_core_source "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_rt_core_compat.c")
+    add_library(keel_seed_rt_core_compat STATIC "${_keel_seed_rt_core_source}")
+    set_target_properties(keel_seed_rt_core_compat PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    target_compile_options(keel_seed_rt_core_compat PRIVATE ${_keel_rt_atomic_flags})
+    if(MSVC)
+        target_compile_options(keel_seed_rt_core_compat PRIVATE /experimental:c11atomics)
+    endif()
+    keel_enable_warnings(keel_seed_rt_core_compat)
+    set(_keel_seed_rt_core_lib "$<TARGET_FILE:keel_seed_rt_core_compat>")
+    set(_keel_seed_rt_core_option "--link-lib=${_keel_seed_rt_core_lib}")
 endif()
 set(_keel_bootstrap_std_dir "${CMAKE_CURRENT_SOURCE_DIR}/std")
 set(_keel_bootstrap_source_root "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -2445,9 +2456,9 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
                 --opt=2 --
                 ${_keel_seed_link_before} "${_keel_seed_obj}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
                 ${_keel_seed_mem_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs}
-                "${_keel_seed_context_lib}"
+                "${_keel_seed_context_lib}" "${_keel_seed_rt_core_lib}"
                 "@${_keel_bootstrap_link_rsp}" "${_keel_seed_link_after}"
-        DEPENDS kova-seed-boot "${_keel_seed_context_lib}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
+        DEPENDS kova-seed-boot "${_keel_seed_context_lib}" "${_keel_seed_rt_core_lib}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
                 ${_keel_seed_mem_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs}
                 "${KEEL_BOOTSTRAP_SEED}" "${KOVA_BOOTSTRAP_SEED_MANIFEST}" "${_kova_seed_fetcher}"
                 "${_keel_bootstrap_link_rsp}" ${_keel_seed_dll}
@@ -2469,9 +2480,9 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             "$<$<CONFIG:Debug>:KEEL_CGU_JOBS=1>"
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
         COMPILE ${_keel_stage1_bootstrap_command} build "${_keel_bootstrap_entry}"
-            --self-link ${_keel_seed_context_option}
+            --self-link ${_keel_seed_context_option} ${_keel_seed_rt_core_option}
             "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
-        LINK_INPUTS ${_keel_seed_context_lib} ${_keel_seed_fs_cache_inputs}
+        LINK_INPUTS ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib} ${_keel_seed_fs_cache_inputs}
             "$<$<PLATFORM_ID:Windows>:${_keel_seed_sched_inputs}>"
         DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_bootstrap_link_rsp}" ${_keel_stage1_dll}
                 ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib})
@@ -2487,13 +2498,13 @@ add_custom_command(
             ${_keel_stage1_bootstrap_command}
             build "${_keel_bootstrap_entry}"
             -o "${_keel_stage1_exe}"
-            --self-link ${_keel_seed_context_option}
+            --self-link ${_keel_seed_context_option} ${_keel_seed_rt_core_option}
             "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
             ${_keel_bootstrap_depfile_arg}
     ${_keel_bootstrap_rewrite}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS ${_keel_stage1_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
-            ${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll} ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib}
+            ${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll} ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib}
     ${_keel_bootstrap_depfile_keyword}
     VERBATIM
     COMMENT "${_keel_stage1_bootstrap_message}"
@@ -2922,7 +2933,7 @@ if(TARGET keel_bootstrap_wait_core)
     # The relink reuses the object produced by the legacy bootstrap compiler.
     keel_link_stage1("${_keel_stage1_exe}" kova OPTIMIZED BOOTSTRAP_OBJECT LINK_RUNTIME_CORE
         RELINK_OBJECT "${_keel_stage1_dir}/kova.o"
-        LINK_INPUTS ${_keel_seed_context_lib})
+        LINK_INPUTS)
 endif()
 add_dependencies(kova kova_rt_core)
 

@@ -242,6 +242,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
         suffix = ".exe" if os.name == "nt" else ""
         archive = "libkova_rt_core.a"
         seed_context = "keel_seed_context_compat"
+        seed_rt_core = "keel_seed_rt_core_compat"
         stage1_target = f"stage1-bin/kova{suffix}"
         bootstrap_target = f"stage1-bin/kova-bootstrap{suffix}"
         for cache_objects in ("ON", "OFF"):
@@ -261,11 +262,13 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 ).stdout
                 self.assertNotIn(archive, bootstrap)
                 self.assertIn(seed_context, bootstrap.splitlines()[-1])
+                self.assertIn(seed_rt_core, bootstrap.splitlines()[-1])
                 stage1 = self.command(
                     "ninja", "-C", build, "-t", "commands", stage1_target,
                 ).stdout
                 self.assertIn(archive, stage1.splitlines()[-1])
-                self.assertIn(seed_context, stage1.splitlines()[-1])
+                self.assertNotIn(seed_context, stage1.splitlines()[-1])
+                self.assertNotIn(seed_rt_core, stage1.splitlines()[-1])
                 for output in ("stage1-test-harness/stage1-tests", "scalar-diagnostics/kova-stage2"):
                     with self.subTest(output=output):
                         target = output + suffix
