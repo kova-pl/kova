@@ -182,7 +182,7 @@ portable_libc = set("""
     exit abort copysign ilogb ldexp sqrt fabs floor ceil round trunc sin cos
     tan exp log pow fmod fma fmin fmax isnan isinf
 """.split())
-owned_symbol = re.compile(r"(?:keel|rt)_[A-Za-z0-9_]+")
+owned_symbol = re.compile(r"(?:keel|kova|rt)_[A-Za-z0-9_]+")
 rejected = {}
 with Path(sys.argv[1]).open(encoding="utf-8") as seed:
     for line_number, line in enumerate(seed, 1):
@@ -387,7 +387,7 @@ with Path(sys.argv[3]).open(encoding="utf-8") as portable:
         if line.startswith("declare ") and "@llvm." not in line:
             symbol_match = re.search(r"@([A-Za-z0-9_]+)\(", line)
             symbol = symbol_match[1] if symbol_match else ""
-            if symbol in runtime_aggregate_abi or symbol in runtime_observation_scalars:
+            if owned_symbol.fullmatch(symbol):
                 continue
             signature = line.split(" #", 1)[0]
             # C bool carries one bit on all seed hosts. Other extensions
