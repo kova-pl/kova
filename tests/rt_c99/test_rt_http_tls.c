@@ -35,9 +35,11 @@
 #include <windows.h>
 #else
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -1437,6 +1439,9 @@ typedef struct {
     tls_send_gate_t* release_gate;
     volatile int server_error_status;
     volatile size_t server_bytes_read;
+    volatile size_t server_read_calls;
+    volatile uint64_t server_last_read_ns;
+    volatile uint64_t server_first_read_ns;
 } https_send_server_t;
 
 static void serve_https_send_test(void* arg) {
@@ -1464,6 +1469,10 @@ static void serve_https_send_test(void* arg) {
         size_t want = server->expected_total - received;
         if (want > server->read_chunk) want = server->read_chunk;
         const int64_t count = keel_tls_read(tls, chunk, (int64_t)want, server->deadline);
+        server->server_read_calls++;
+        const uint64_t read_ns = keel_monotonic_now_ns();
+        if (!server->server_first_read_ns) server->server_first_read_ns = read_ns;
+        server->server_last_read_ns = read_ns;
         if (count <= 0) server->server_error_status = 3;
         require(count > 0, "read TLS partial-write payload");
         for (int64_t i = 0; i < count; ++i) {
@@ -1486,14 +1495,54 @@ static void serve_https_send_test(void* arg) {
 
 static void require_https_send(bool condition, const char* message, bool use_step,
                                int64_t sent, int64_t expected_total, uint64_t elapsed_ns,
-                               const https_send_server_t* server) {
+                               const https_send_server_t* server, int64_t raw_client_fd,
+                               uint64_t start_ns) {
     if (condition) return;
     fprintf(stderr,
             "FAIL: %s (use_step=%s sent=%lld expected_total=%lld elapsed_ns=%llu "
-            "server_error_status=%d server_bytes_read=%zu)\n",
+            "server_error_status=%d server_bytes_read=%zu server_read_calls=%zu "
+            "first_read_offset_ms=%.3f last_read_offset_ms=%.3f now_offset_ms=%.3f)\n",
             message, use_step ? "true" : "false", (long long)sent,
             (long long)expected_total, (unsigned long long)elapsed_ns,
-            server->server_error_status, server->server_bytes_read);
+            server->server_error_status, server->server_bytes_read, server->server_read_calls,
+            server->server_first_read_ns
+                ? (double)(server->server_first_read_ns - start_ns) / 1000000.0
+                : -1.0,
+            server->server_last_read_ns
+                ? (double)(server->server_last_read_ns - start_ns) / 1000000.0
+                : -1.0,
+            (double)(keel_monotonic_now_ns() - start_ns) / 1000000.0);
+#ifndef _WIN32
+    int sndbuf = 0;
+    int rcvbuf = 0;
+    int sndlowat = 0;
+    int so_error = 0;
+    socklen_t option_len = sizeof(int);
+    const int sndbuf_status = getsockopt((int)raw_client_fd, SOL_SOCKET, SO_SNDBUF,
+                                         &sndbuf, &option_len);
+    option_len = sizeof(int);
+    const int rcvbuf_status = getsockopt((int)raw_client_fd, SOL_SOCKET, SO_RCVBUF,
+                                         &rcvbuf, &option_len);
+    option_len = sizeof(int);
+    const int sndlowat_status = getsockopt((int)raw_client_fd, SOL_SOCKET, SO_SNDLOWAT,
+                                           &sndlowat, &option_len);
+    option_len = sizeof(int);
+    const int so_error_status = getsockopt((int)raw_client_fd, SOL_SOCKET, SO_ERROR,
+                                           &so_error, &option_len);
+    struct pollfd pfd = {.fd = (int)raw_client_fd, .events = POLLIN | POLLOUT, .revents = 0};
+    const int poll_status = poll(&pfd, 1, 0);
+    int fionread = -1;
+    int fionread_status = -1;
+#ifdef FIONREAD
+    fionread_status = ioctl((int)raw_client_fd, FIONREAD, &fionread);
+#endif
+    fprintf(stderr,
+            "TLS failure socket (fd=%lld sndbuf=%d/%d rcvbuf=%d/%d sndlowat=%d/%d "
+            "so_error=%d/%d poll=%d revents=0x%x fionread=%d/%d)\n",
+            (long long)raw_client_fd, sndbuf, sndbuf_status, rcvbuf, rcvbuf_status,
+            sndlowat, sndlowat_status, so_error, so_error_status, poll_status,
+            pfd.revents, fionread, fionread_status);
+#endif
     exit(EXIT_FAILURE);
 }
 
@@ -1533,12 +1582,16 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
         .release_gate = NULL,
         .server_error_status = 0,
         .server_bytes_read = 0,
+        .server_read_calls = 0,
+        .server_last_read_ns = 0,
+        .server_first_read_ns = 0,
     };
     worker_t worker;
     start_worker(&worker, serve_https_send_test, &server);
 
     const int64_t tls = keel_tls_connect_fd(peers.client, "localhost", certs->ca, deadline);
     require(tls > 0, "verified TLS client handshake for partial-write refresh test");
+    const int64_t raw_client_fd = peers.client;
     const int64_t wire = open_wire(&peers.client, tls);
     keel_http_wire_timeouts(wire, second, idle_ns);
 
@@ -1557,10 +1610,10 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
     const uint64_t elapsed_ns = keel_monotonic_now_ns() - start_ns;
     require_https_send(sent == expected_total,
                        "TLS partial writes refresh idle deadline and send full payload",
-                       use_step, sent, expected_total, elapsed_ns, &server);
+                       use_step, sent, expected_total, elapsed_ns, &server, raw_client_fd, start_ns);
     require_https_send(elapsed_ns > 2 * idle_ns,
                        "TLS partial-write transfer exceeded 2x idle timeout",
-                       use_step, sent, expected_total, elapsed_ns, &server);
+                       use_step, sent, expected_total, elapsed_ns, &server, raw_client_fd, start_ns);
 
     join_worker(&worker);
     keel_http_wire_destroy(wire);
