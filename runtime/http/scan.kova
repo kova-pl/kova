@@ -25,7 +25,6 @@ const READ_PENDING: i64 = -8
 const WRITE_PENDING: i64 = -9
 const SCAN_NEXT_HEADER: i32 = 1
 const SCAN_NEXT_CLOSE_DELIMITED: i32 = 2
-const EXCHANGE_NS: u64 = 15000000000
 const RATE_GRACE_NS: u64 = 200000000
 const MIN_READ_BYTES_PER_SEC: u64 = 4096
 
@@ -141,13 +140,31 @@ fn fill_wire(wire: usize, limit: usize, deadline: u64, first: bool) -> i64 {
     return count
 }
 
+fn scan_first_wait(state: Wire, now: u64) -> u64 {
+    return earlier_deadline(state.scan_deadline, deadline_from(now, state.idle_ns))
+}
+
+fn scan_init_wait(mut state: Wire, now: u64) -> Wire {
+    state.scan_deadline = if state.received { 0 } else { deadline_from(now, state.header_ns) }
+    state.scan_progress_deadline = 0
+    state.scan_consumed_bytes = 0
+    state.scan_first_byte = 0
+    return state
+}
+
+fn scan_finish_first_byte(mut state: Wire, track: bool) -> Wire {
+    state.scan_first_byte = unsafe { keel_monotonic_now_ns() }
+    if state.received { state.scan_deadline = deadline_from(state.scan_first_byte, state.header_ns) }
+    state.scan_progress_deadline = if track { 1 } else { 0 }
+    return state
+}
+
 fn frame_deadline(state: Wire, header_deadline: u64) -> u64 {
     let mut deadline = earlier_deadline(header_deadline, deadline_after(state.idle_ns))
-    if state.scan_progress_deadline != 0 {
+    if state.scan_progress_deadline != 0 && state.scan_first_byte != 0 {
         let bytes = state.scan_consumed_bytes.saturating_add(builtin.lossy_to[u64](state.end - state.start))
         let rate_ns = bytes.saturating_mul(1000000000) / MIN_READ_BYTES_PER_SEC
         let budget = if rate_ns < RATE_GRACE_NS { RATE_GRACE_NS } else { rate_ns }
-        deadline = earlier_deadline(deadline, state.scan_progress_deadline)
         deadline = earlier_deadline(deadline, deadline_from(state.scan_first_byte, budget))
     }
     return deadline
@@ -186,12 +203,9 @@ pub fn scan_begin(handle: i64, track_progress: i32, limit: i64) -> i64 {
     if limit <= 0 { return frame_error(wire, HTTP_TOO_LARGE) as i64 }
 
     let now = unsafe { keel_monotonic_now_ns() }
-    state.scan_deadline = if state.received { 0 } else { deadline_from(now, state.header_ns) }
-    state.scan_progress_deadline = if track_progress != 0 { deadline_from(now, EXCHANGE_NS) } else { 0 }
-    state.scan_consumed_bytes = 0
+    state = scan_init_wait(state, now)
     http_write[Wire](wire, state)
-    let first_wait = earlier_deadline(earlier_deadline(state.scan_deadline, deadline_from(now, state.idle_ns)),
-                                     state.scan_progress_deadline)
+    let first_wait = scan_first_wait(state, now)
     if state.peer != 0 {
         let status = first_read_ready(state, first_wait)
         if status <= 0 {
@@ -208,8 +222,7 @@ pub fn scan_begin(handle: i64, track_progress: i32, limit: i64) -> i64 {
         }
         state = http_read[Wire](wire)
     }
-    state.scan_first_byte = unsafe { keel_monotonic_now_ns() }
-    if state.received { state.scan_deadline = deadline_from(state.scan_first_byte, state.header_ns) }
+    state = scan_finish_first_byte(state, track_progress != 0)
     http_write[Wire](wire, state)
     return builtin.lossy_to[i64](state.end - state.start)
 }
@@ -311,14 +324,10 @@ pub fn http_step_scan_begin(handle: i64, track_progress: i32, limit: i64,
     let is_retry = (track_progress & 2) != 0
     let track = (track_progress & 1) != 0
     if !is_retry {
-        state.scan_deadline = if state.received { 0 } else { deadline_from(now, state.header_ns) }
-        state.scan_progress_deadline = if track { deadline_from(now, EXCHANGE_NS) } else { 0 }
-        state.scan_consumed_bytes = 0
-        state.scan_first_byte = 0
+        state = scan_init_wait(state, now)
         http_write[Wire](wire, state)
     }
-    let first_wait = earlier_deadline(earlier_deadline(state.scan_deadline, deadline_from(now, state.idle_ns)),
-                                     state.scan_progress_deadline)
+    let first_wait = scan_first_wait(state, now)
     if state.start == state.end {
         let count = fill_wire(wire, builtin.lossy_to[usize](limit), first_wait, true)
         if count == READ_PENDING || count == WRITE_PENDING {
@@ -335,8 +344,7 @@ pub fn http_step_scan_begin(handle: i64, track_progress: i32, limit: i64,
         }
         state = http_read[Wire](wire)
     }
-    state.scan_first_byte = unsafe { keel_monotonic_now_ns() }
-    if state.received { state.scan_deadline = deadline_from(state.scan_first_byte, state.header_ns) }
+    state = scan_finish_first_byte(state, track)
     http_write[Wire](wire, state)
     return builtin.lossy_to[i64](state.end - state.start)
 }
