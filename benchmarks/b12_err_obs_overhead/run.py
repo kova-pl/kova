@@ -272,7 +272,6 @@ def environment(work):
         "GOMEMLIMIT": "off",
         "GOMAXPROCS": str(os.cpu_count() or 1),
         "GODEBUG": "",
-        "KOVA_STD_DIR": str(ROOT / "std"),
     }
 
 
@@ -347,10 +346,11 @@ def percent_delta(profile, baseline):
 
 
 def build_error_programs(kova, work, env):
-    # The benchmark source is kept in the current Kova syntax. Copy it directly
-    # so the legacy v0.42 migration cannot rewrite or reject modern syntax.
+    # Stage the legacy fixture with the same migration used by the Windows benchmarks.
     keel_source = work / "main.kova"
     shutil.copyfile(SUITE_PATH / "err_path/main.kova", keel_source)
+    command([sys.executable, ROOT / "scripts/migrate_v05_wave.py", "--write", keel_source],
+            env=env, cwd=work)
     binaries = {
         "keel-o3": work / "err-keel-o3",
         "rust-release": work / "err-rust-release",

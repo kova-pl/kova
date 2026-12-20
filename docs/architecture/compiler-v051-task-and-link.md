@@ -34,7 +34,4 @@
 [跨进程 KPIR](compiler-v051-kpir-replay.md)默认关闭。恢复后仍检查当前语义。缓存命中数只表示对应层的复用，不能从对象命中推断跳过类型检查。[基准说明](compiler-v051-bench.md)列出采样口径和阈值。
 
 ```bash
-bash experiments/compiler-rewrite/accept-runtime.sh
-uv run --no-project --with pytest bash experiments/compiler-rewrite/accept-m789.sh
-uv run --no-project --with pytest bash experiments/compiler-rewrite/accept-m10.sh
 ```

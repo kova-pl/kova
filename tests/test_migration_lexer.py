@@ -7,8 +7,8 @@ import sys
 import tempfile
 import unittest
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / 'scripts/migrate_v042_syntax.py'
-SPEC = importlib.util.spec_from_file_location('migrate_v042_syntax', SCRIPT)
+SCRIPT = ROOT / 'scripts/migration_lexer.py'
+SPEC = importlib.util.spec_from_file_location('migration_lexer', SCRIPT)
 MIGRATION = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = MIGRATION
 SPEC.loader.exec_module(MIGRATION)
