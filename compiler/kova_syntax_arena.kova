@@ -334,6 +334,7 @@ pub struct SyntaxTokenStream {
     pub lines: DomainVec[i64],
     pub cols: DomainVec[i64],
     pub offsets: DomainVec[i64],
+    pub lengths: DomainVec[i64],
     pub lex_diagnostics: DomainVec[AstDiagnostic],
     pub file: String,
 }
@@ -346,6 +347,7 @@ impl SyntaxTokenStream {
             lines: DomainVec[i64].with_capacity(64),
             cols: DomainVec[i64].with_capacity(64),
             offsets: DomainVec[i64].with_capacity(64),
+            lengths: DomainVec[i64].with_capacity(64),
             lex_diagnostics: DomainVec[AstDiagnostic].new(),
             file: file,
         }
@@ -357,6 +359,7 @@ impl SyntaxTokenStream {
         self.lines.destroy()
         self.cols.destroy()
         self.offsets.destroy()
+        self.lengths.destroy()
         self.lex_diagnostics.destroy()
     }
 
@@ -365,18 +368,31 @@ impl SyntaxTokenStream {
     }
 
     pub fn push(self, kind: i64, text: String, line: i64, col: i64, offset: i64) -> void {
+        self.push_with_len(kind, text, line, col, offset, str_len(text))
+    }
+
+    pub fn push_with_len(self, kind: i64, text: String, line: i64, col: i64, offset: i64, length: i64) -> void {
         self.kinds.push(kind)
         self.texts.push(text)
         self.lines.push(line)
         self.cols.push(col)
         self.offsets.push(offset)
+        self.lengths.push(if length < 0 { 0 } else { length })
     }
 
-    pub fn add_error(self, file_id: u16, code: String, msg: String) -> void {
+    pub fn add_error(self, file_id: u16, code: String, msg: String, line: i64, col: i64) -> void {
         let pos = syn_to_u32(self.kinds.len())
+        let diag_line: u32 = if line > 0 { syn_to_u32(line) } else { 0 }
+        let diag_col: u16 = if col > 0 && col <= 65535 { builtin.lossy_to[u16](col) } else if col > 65535 { 65535 } else { 0 }
         self.lex_diagnostics.push(AstDiagnostic {
             code: code,
-            span: AstSpan { tok_start: pos, tok_end: pos, file_id: file_id },
+            span: AstSpan {
+                tok_start: pos,
+                tok_end: pos,
+                file_id: file_id,
+                col: diag_col,
+                line: diag_line,
+            },
             msg: msg,
         })
     }
@@ -449,13 +465,14 @@ pub fn syn_utf8_value(src: String, len: i64, start: i64, width: i64) -> i64 {
 
 const BYTE_DEL: i64 = 127
 
-pub fn syn_invalid_char_end(src: String, len: i64, start: i64) -> i64 {
-    let byte = syn_scan_at(src, len, start)
-    let width = syn_utf8_width(byte)
-    if width > 1 && start + width <= len && syn_utf8_value(src, len, start, width) >= 0 {
-        return start + width
+fn syn_invalid_char_width(src: String, len: i64, start: i64, byte: i64) -> i64 {
+    if byte >= UTF8_ASCII_LIMIT {
+        let width = syn_utf8_width(byte)
+        if width > 1 && start + width <= len && syn_utf8_value(src, len, start, width) >= 0 {
+            return width
+        }
     }
-    return start + 1
+    return 1
 }
 
 pub fn syn_compound_kind(first: i64, second: i64, third: i64) -> i64 {
@@ -556,7 +573,7 @@ fn syn_multiline_quoted_end(src: String, len: i64, start: i64) -> i64 {
     return -i
 }
 
-pub fn syn_lex_block_comment(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, start: i64) -> i64 {
+fn syn_lex_block_comment_at(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, start: i64, line: i64, col: i64) -> i64 {
     let mut depth: i64 = 1
     let mut i = start + 2
     while i < len {
@@ -573,8 +590,12 @@ pub fn syn_lex_block_comment(stream: SyntaxTokenStream, file_id: u16, src: Strin
             i += 1
         }
     }
-    stream.add_error(file_id, "E0001", "unterminated block comment")
+    stream.add_error(file_id, "E0001", "unterminated block comment", line, col)
     return i
+}
+
+pub fn syn_lex_block_comment(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, start: i64) -> i64 {
+    return syn_lex_block_comment_at(stream, file_id, src, len, start, 1, 1)
 }
 
 pub fn syn_scan_digits(src: String, len: i64, start: i64, out: i64) -> i64 {
@@ -607,7 +628,7 @@ pub fn syn_lex_number(stream: SyntaxTokenStream, file_id: u16, src: String, len:
         let suffix = syn_scan_at(src, len, end)
         if suffix != BYTE_DOT && suffix != BYTE_LOWER_E && suffix != BYTE_UPPER_E &&
             !syn_span_has_byte(src, len, start, end, BYTE_UNDERSCORE) {
-            stream.push(TOK_INT, str_slice(src, start, end), line, col, start)
+            stream.push_with_len(TOK_INT, str_slice(src, start, end), line, col, start, end - start)
             return end
         }
     }
@@ -620,7 +641,7 @@ pub fn syn_lex_number(stream: SyntaxTokenStream, file_id: u16, src: String, len:
             if b != BYTE_UNDERSCORE { buf_push_byte(number, b) }
             i += 1
         }
-        stream.push(TOK_INT, buf_as_str(number), line, col, start)
+        stream.push_with_len(TOK_INT, buf_as_str(number), line, col, start, i - start)
         return i
     }
     let mut i = syn_scan_digits(src, len, start, number)
@@ -640,11 +661,11 @@ pub fn syn_lex_number(stream: SyntaxTokenStream, file_id: u16, src: String, len:
             i += 1
         }
         if !syn_is_digit(syn_scan_at(src, len, i)) {
-            stream.add_error(file_id, "E0001", "expected exponent digits")
+            stream.add_error(file_id, "E0001", "expected exponent digits", line, col + (i - start))
         }
         i = syn_scan_digits(src, len, i, number)
     }
-    stream.push(kind, buf_as_str(number), line, col, start)
+    stream.push_with_len(kind, buf_as_str(number), line, col, start, i - start)
     return i
 }
 
@@ -663,10 +684,10 @@ pub fn syn_lex_char(stream: SyntaxTokenStream, file_id: u16, src: String, len: i
         }
     }
     if value >= 0 && syn_scan_at(src, len, end) == BYTE_QUOTE {
-        stream.push(TOK_CHAR, i64_text(value), line, col, start)
+        stream.push_with_len(TOK_CHAR, i64_text(value), line, col, start, end + 1 - start)
         return end + 1
     }
-    stream.add_error(file_id, "E0003", "expected a single character or a valid escape in character literal")
+    stream.add_error(file_id, "E0003", "expected a single character or a valid escape in character literal", line, col)
     end = start + 1
     while syn_scan_at(src, len, end) >= 0 && !syn_is_newline(syn_scan_at(src, len, end)) {
         if syn_scan_at(src, len, end) == BYTE_QUOTE { return end + 1 }
@@ -700,7 +721,7 @@ fn syn_lex_template_hole_step(
             (byte == BYTE_COLON && syn_scan_at(src, len, i + 1) != BYTE_COLON)) {
             let boundary = i
             if first == stream.len() {
-                stream.add_error(file_id, "E0831", "empty interpolation hole")
+                stream.add_error(file_id, "E0831", "empty interpolation hole", cur_line, cur_col)
             }
             let mut spec = ""
             if byte == TOK_COLON {
@@ -714,7 +735,7 @@ fn syn_lex_template_hole_step(
             }
             if syn_scan_at(src, len, i) == BYTE_RBRACE {
                 let end_col = cur_col + i - boundary
-                stream.push(TOK_TEMPLATE_HOLE_END, spec, cur_line, end_col, i)
+                stream.push_with_len(TOK_TEMPLATE_HOLE_END, spec, cur_line, end_col, i, 1)
                 return SynLexStep {
                     end: i + 1,
                     line: cur_line,
@@ -736,7 +757,7 @@ fn syn_lex_template_hole_step(
             depth += 1
         } else if byte == TOK_RPAREN || byte == TOK_RBRACKET || byte == BYTE_RBRACE {
             if depth == 0 || delimiters.index_get(depth - 1) != byte {
-                stream.add_error(file_id, "E0831", "unbalanced delimiter in interpolation hole")
+                stream.add_error(file_id, "E0831", "unbalanced delimiter in interpolation hole", cur_line, cur_col)
                 return SynLexStep {
                     end: i + 1,
                     line: cur_line,
@@ -755,7 +776,7 @@ fn syn_lex_template_hole_step(
         scan_work += step.scan_work
     }
     if stream.lex_diagnostics.len() == errors_before {
-        stream.add_error(file_id, "E0830", "unclosed interpolation hole")
+        stream.add_error(file_id, "E0830", "unclosed interpolation hole", cur_line, cur_col)
     }
     return SynLexStep {
         end: i,
@@ -781,7 +802,7 @@ fn syn_lex_template_step(
     template_depth: i64,
 ) -> SynLexStep {
     if template_depth >= MAX_TEMPLATE_DEPTH {
-        stream.add_error(file_id, "E0830", "template nesting exceeds maximum depth")
+        stream.add_error(file_id, "E0830", "template nesting exceeds maximum depth", line, col)
         let mut skip = quote + 1
         while syn_scan_at(src, len, skip) >= 0 && !syn_is_newline(syn_scan_at(src, len, skip)) {
             skip += 1
@@ -794,7 +815,8 @@ fn syn_lex_template_step(
             scan_work: skipped,
         }
     }
-    stream.push(TOK_TEMPLATE_START, tag, line, col, quote - str_len(tag))
+    let tpl_start = quote - str_len(tag)
+    stream.push_with_len(TOK_TEMPLATE_START, tag, line, col, tpl_start, quote + 1 - tpl_start)
     let mut i = quote + 1
     let mut part = buf_new()
     let mut part_start = i
@@ -803,13 +825,12 @@ fn syn_lex_template_step(
     let mut part_line = cur_line
     let mut part_col = cur_col
     let mut scan_work: i64 = 0
-    let errors_before = stream.lex_diagnostics.len()
     while syn_scan_at(src, len, i) >= 0 && !syn_is_newline(syn_scan_at(src, len, i)) {
         let byte = syn_scan_at(src, len, i)
         let next = syn_scan_at(src, len, i + 1)
         if byte == BYTE_DQUOTE {
-            stream.push(TOK_TEMPLATE_TEXT, buf_as_str(part), part_line, part_col, part_start)
-            stream.push(TOK_TEMPLATE_END, "", cur_line, cur_col, i)
+            stream.push_with_len(TOK_TEMPLATE_TEXT, buf_as_str(part), part_line, part_col, part_start, i - part_start)
+            stream.push_with_len(TOK_TEMPLATE_END, "", cur_line, cur_col, i, 1)
             return SynLexStep {
                 end: i + 1,
                 line: cur_line,
@@ -826,8 +847,9 @@ fn syn_lex_template_step(
             i += 2
             cur_col += 2
         } else if byte == BYTE_LBRACE {
-            stream.push(TOK_TEMPLATE_TEXT, buf_as_str(part), part_line, part_col, part_start)
-            stream.push(TOK_TEMPLATE_HOLE, "", cur_line, cur_col, i)
+            stream.push_with_len(TOK_TEMPLATE_TEXT, buf_as_str(part), part_line, part_col, part_start, i - part_start)
+            stream.push_with_len(TOK_TEMPLATE_HOLE, "", cur_line, cur_col, i, 1)
+            let hole_errors_before = stream.lex_diagnostics.len()
             let hole = syn_lex_template_hole_step(
                 stream,
                 file_id,
@@ -842,7 +864,7 @@ fn syn_lex_template_step(
             cur_line = hole.line
             cur_col = hole.col
             scan_work += hole.scan_work
-            if stream.lex_diagnostics.len() != errors_before {
+            if stream.lex_diagnostics.len() != hole_errors_before {
                 let skip_start = i
                 while syn_scan_at(src, len, i) >= 0 && !syn_is_newline(syn_scan_at(src, len, i)) {
                     i += 1
@@ -860,7 +882,7 @@ fn syn_lex_template_step(
             part_line = cur_line
             part_col = cur_col
         } else if byte == BYTE_RBRACE {
-            stream.add_error(file_id, "E0830", "stray `}` in template")
+            stream.add_error(file_id, "E0830", "stray `}` in template", cur_line, cur_col)
             i += 1
             cur_col += 1
         } else {
@@ -869,7 +891,7 @@ fn syn_lex_template_step(
             cur_col += 1
         }
     }
-    stream.add_error(file_id, "E0830", "unterminated template string")
+    stream.add_error(file_id, "E0830", "unterminated template string", cur_line, cur_col)
     return SynLexStep {
         end: i,
         line: cur_line,
@@ -906,7 +928,7 @@ fn syn_lex_token_step(
         return SynLexStep { end: i, line: line, col: col + (i - start), scan_work: 0 }
     }
     if c == BYTE_SLASH && next == BYTE_STAR {
-        let end = syn_lex_block_comment(stream, file_id, src, len, start)
+        let end = syn_lex_block_comment_at(stream, file_id, src, len, start, line, col)
         let pos = syn_pos_after(src, len, start, end, line, col)
         return SynLexStep { end: end, line: pos.line, col: pos.col, scan_work: end - start }
     }
@@ -924,7 +946,7 @@ fn syn_lex_token_step(
         } else if str_eq(word, "catch") {
             kind = TOK_CATCH
         }
-        stream.push(kind, word, line, col, start)
+        stream.push_with_len(kind, word, line, col, start, i - start)
     } else if syn_is_digit(c) {
         i = syn_lex_number(stream, file_id, src, len, start, line, col)
     } else if c == BYTE_QUOTE {
@@ -934,37 +956,38 @@ fn syn_lex_token_step(
             syn_scan_at(src, len, start + 2) == BYTE_DQUOTE {
             let end = syn_multiline_quoted_end(src, len, start)
             if end < 0 {
-                stream.add_error(file_id, "E0002", "unterminated string literal")
+                stream.add_error(file_id, "E0002", "unterminated string literal", line, col)
                 let stop = -end
                 return SynLexStep { end: stop, line: line, col: col + (stop - start), scan_work: 0 }
             }
-            stream.push(TOK_STR, str_slice(src, start + 3, end), line, col, start)
+            stream.push_with_len(TOK_STR, str_slice(src, start + 3, end), line, col, start, end + 3 - start)
             let stop = end + 3
             let pos = syn_pos_after(src, len, start, stop, line, col)
             return SynLexStep { end: stop, line: pos.line, col: pos.col, scan_work: 0 }
         }
         let end = syn_quoted_end(src, len, start)
         if end < 0 {
-            stream.add_error(file_id, "E0002", "unterminated string literal")
+            stream.add_error(file_id, "E0002", "unterminated string literal", line, col)
             let stop = -end
             return SynLexStep { end: stop, line: line, col: col + (stop - start), scan_work: 0 }
         }
-        stream.push(TOK_STR, str_slice(src, start + 1, end), line, col, start)
+        stream.push_with_len(TOK_STR, str_slice(src, start + 1, end), line, col, start, end + 1 - start)
         let stop = end + 1
         return SynLexStep { end: stop, line: line, col: col + (stop - start), scan_work: 0 }
     } else if c < BYTE_SPACE || c == BYTE_DEL || c >= UTF8_ASCII_LIMIT {
-        let end = syn_invalid_char_end(src, len, start)
-        stream.add_error(file_id, "E0001", "invalid source character")
-        let pos = syn_pos_after(src, len, start, end, line, col)
-        return SynLexStep { end: end, line: pos.line, col: pos.col, scan_work: end - start }
+        let width = syn_invalid_char_width(src, len, start, c)
+        i = start + width
+        stream.add_error(file_id, "E0001", "invalid source character", line, col)
+        let pos = syn_pos_after(src, len, start, i, line, col)
+        return SynLexStep { end: i, line: pos.line, col: pos.col, scan_work: width }
     } else {
         let compound = syn_compound_kind(c, next, syn_scan_at(src, len, start + 2))
         if compound != TOK_EOF {
             i += 1
             if compound == TOK_SHL_EQ || compound == TOK_SHR_EQ { i += 1 }
-            stream.push(compound, str_slice(src, start, i), line, col, start)
+            stream.push_with_len(compound, str_slice(src, start, i), line, col, start, i - start)
         } else {
-            stream.push(c, str_slice(src, start, i), line, col, start)
+            stream.push_with_len(c, str_slice(src, start, i), line, col, start, i - start)
         }
     }
     return SynLexStep { end: i, line: line, col: col + (i - start), scan_work: 0 }
@@ -1006,7 +1029,7 @@ fn syn_lex_source_into(stream: SyntaxTokenStream, src: String, file_id: u16) -> 
             scan_work += step.scan_work
         }
     }
-    stream.push(TOK_EOF, "", line, col, n)
+    stream.push_with_len(TOK_EOF, "", line, col, n, 0)
     return scan_work
 }
 
@@ -1218,7 +1241,7 @@ impl SyntaxParser {
     }
 
     pub fn error_span(self, start: i64, end: i64, code: String, msg: String) -> void {
-        self.arena.add_diag(code, ast_span(start, end, self.file_id), msg)
+        self.arena.add_diag(code, self.source_span(start, end, start), msg)
     }
 
     pub fn expect_kind(self, kind: i64, expected: String) -> bool {

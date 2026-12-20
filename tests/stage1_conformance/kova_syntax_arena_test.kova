@@ -3,7 +3,7 @@
 package kova_syntax_tests
 
 import stage1.kova_syntax_arena.{
-    AstArena, AstNode, AstSpan, AstDiagnostic, SyntaxTokenStream,
+    AstArena, AstNode, AstSpan, AstDiagnostic, SyntaxTokenStream, SyntaxParser,
     AST_NONE,
     AST_ERROR_EXPR, AST_ERROR_STMT, AST_ERROR_DECL, AST_ERROR_TYPE, AST_ERROR_PAT,
     AST_FILE, AST_PACKAGE_DECL, AST_IMPORT_DECL, AST_ANNOTATION,
@@ -25,6 +25,7 @@ import std.testing.{TestDomain}
 extern "C" fn keel_file_exists(path: String) -> i64
 extern "C" fn keel_read_file(path: String) -> String
 extern "C" fn keel_buf_new() -> i64
+extern "C" fn keel_buf_push_byte_r(h: i64, ch: i64) -> i64
 extern "C" fn keel_buf_push_str_r(h: i64, s: String) -> i64
 extern "C" fn keel_buf_as_str(h: i64) -> String
 extern "C" fn keel_ivec_new() -> i64
@@ -38,6 +39,7 @@ const T_INT: i64 = 2
 const T_LPAREN: i64 = 40
 const T_RPAREN: i64 = 41
 const T_STR: i64 = 3
+const T_CHAR: i64 = 5
 const T_TEMPLATE_START: i64 = 24
 const T_TEMPLATE_TEXT: i64 = 25
 const T_TEMPLATE_HOLE: i64 = 26
@@ -639,4 +641,179 @@ fn test_unclosed_template_hole_finite_error_and_linear_unwind() {
     let src2_len = s2.offsets.index_get(s2.len() - 1)
     let work2 = syn_lex_source_scan_work(src2, "unclosed_nested_hole.kova", 49)
     assert_msg(work2 <= src2_len, "unclosed hole error unwind must not rescan remaining input per ancestor")
+}
+
+@test("ordinary lexer rejects DEL, BOM, bare UTF-8 scalars, and invalid UTF-8 without emitting raw byte tokens")
+fn test_utf8_and_del_ordinary_lexer_boundaries() {
+    // 1. DEL (0x7f) reports E0001 once at exact 1-based line/col and emits no raw byte token.
+    let b_del = unsafe { keel_buf_new() }
+    let _d0 = unsafe { keel_buf_push_str_r(b_del, "let a = ") }
+    let _d1 = unsafe { keel_buf_push_byte_r(b_del, 127) }
+    let _d2 = unsafe { keel_buf_push_str_r(b_del, " 1") }
+    let s_del = lex_syntax_source(unsafe { keel_buf_as_str(b_del) }, "del_char.kova", 50)
+    defer s_del.destroy()
+    assert_eq(s_del.lex_diagnostics.len(), 1)
+    assert_msg(s_del.lex_diagnostics.index_get(0).code == "E0001", "expected E0001 for DEL")
+    assert_eq(builtin.to[i64](s_del.lex_diagnostics.index_get(0).span.line), 1)
+    assert_eq(builtin.to[i64](s_del.lex_diagnostics.index_get(0).span.col), 9)
+    assert_eq(s_del.len(), 5)
+    assert_eq(s_del.kinds.index_get(3), T_INT)
+    assert_msg(s_del.texts.index_get(3) == "1", "token after DEL")
+    assert_eq(s_del.offsets.index_get(3), 10)
+    assert_eq(s_del.lengths.index_get(3), 1)
+    assert_eq(s_del.kinds.index_get(4), T_EOF)
+    assert_eq(s_del.offsets.index_get(4), 11)
+
+    // 2. UTF-8 BOM (0xEF 0xBB 0xBF) is consumed as one full 3-byte scalar with a single E0001 diagnostic.
+    let b_bom = unsafe { keel_buf_new() }
+    let _m0 = unsafe { keel_buf_push_byte_r(b_bom, 239) }
+    let _m1 = unsafe { keel_buf_push_byte_r(b_bom, 187) }
+    let _m2 = unsafe { keel_buf_push_byte_r(b_bom, 191) }
+    let _m3 = unsafe { keel_buf_push_str_r(b_bom, "let x = 1") }
+    let s_bom = lex_syntax_source(unsafe { keel_buf_as_str(b_bom) }, "bom_prefix.kova", 51)
+    defer s_bom.destroy()
+    assert_eq(s_bom.lex_diagnostics.len(), 1)
+    assert_msg(s_bom.lex_diagnostics.index_get(0).code == "E0001", "expected single E0001 for BOM")
+    assert_eq(builtin.to[i64](s_bom.lex_diagnostics.index_get(0).span.line), 1)
+    assert_eq(builtin.to[i64](s_bom.lex_diagnostics.index_get(0).span.col), 1)
+    assert_eq(s_bom.len(), 5)
+    assert_eq(s_bom.kinds.index_get(0), T_IDENT)
+    assert_msg(s_bom.texts.index_get(0) == "let", "first token after BOM")
+    assert_eq(s_bom.offsets.index_get(0), 3)
+    assert_eq(s_bom.cols.index_get(0), 4)
+    assert_eq(s_bom.lengths.index_get(0), 3)
+    assert_eq(s_bom.kinds.index_get(4), T_EOF)
+    assert_eq(s_bom.offsets.index_get(4), 12)
+
+    // 3. Bare 4-byte UTF-8 scalar `🚀` is consumed as one scalar with a single E0001 diagnostic.
+    let s_emoji = lex_syntax_source("let a = 1\n  🚀 + 2", "bare_emoji.kova", 52)
+    defer s_emoji.destroy()
+    assert_eq(s_emoji.lex_diagnostics.len(), 1)
+    assert_msg(s_emoji.lex_diagnostics.index_get(0).code == "E0001", "expected single E0001 for bare emoji")
+    assert_eq(builtin.to[i64](s_emoji.lex_diagnostics.index_get(0).span.line), 2)
+    assert_eq(builtin.to[i64](s_emoji.lex_diagnostics.index_get(0).span.col), 3)
+    assert_eq(s_emoji.len(), 7)
+    assert_eq(s_emoji.kinds.index_get(4), T_PLUS)
+    assert_eq(s_emoji.lines.index_get(4), 2)
+    assert_eq(s_emoji.cols.index_get(4), 8)
+    assert_eq(s_emoji.offsets.index_get(4), 17)
+    assert_eq(s_emoji.lengths.index_get(4), 1)
+    assert_eq(s_emoji.kinds.index_get(6), T_EOF)
+    assert_eq(s_emoji.offsets.index_get(6), 20)
+
+    // 4. Invalid UTF-8 bytes fall back to 1-byte consumption each without emitting raw byte tokens.
+    let b_bad = unsafe { keel_buf_new() }
+    let _x0 = unsafe { keel_buf_push_byte_r(b_bad, 128) }
+    let _x1 = unsafe { keel_buf_push_byte_r(b_bad, 240) }
+    let _x2 = unsafe { keel_buf_push_byte_r(b_bad, 159) }
+    let _x3 = unsafe { keel_buf_push_str_r(b_bad, "ok") }
+    let s_bad = lex_syntax_source(unsafe { keel_buf_as_str(b_bad) }, "bad_utf8.kova", 53)
+    defer s_bad.destroy()
+    assert_eq(s_bad.lex_diagnostics.len(), 3)
+    assert_eq(builtin.to[i64](s_bad.lex_diagnostics.index_get(0).span.line), 1)
+    assert_eq(builtin.to[i64](s_bad.lex_diagnostics.index_get(0).span.col), 1)
+    assert_eq(builtin.to[i64](s_bad.lex_diagnostics.index_get(1).span.col), 2)
+    assert_eq(builtin.to[i64](s_bad.lex_diagnostics.index_get(2).span.col), 3)
+    assert_eq(s_bad.len(), 2)
+    assert_eq(s_bad.kinds.index_get(0), T_IDENT)
+    assert_msg(s_bad.texts.index_get(0) == "ok", "ident after invalid UTF-8 bytes")
+    assert_eq(s_bad.offsets.index_get(0), 3)
+    assert_eq(s_bad.lengths.index_get(0), 2)
+    assert_eq(s_bad.kinds.index_get(1), T_EOF)
+    assert_eq(s_bad.offsets.index_get(1), 5)
+}
+
+@test("token source lengths preserve raw byte spans for UTF-8 literals, underscores, and stray-brace templates")
+fn test_source_token_lengths_and_stray_brace_template() {
+    // 1. String literal `"🚀"` has 4-byte text but 6-byte source span.
+    let s_str = lex_syntax_source("\"🚀\"", "str_emoji.kova", 54)
+    defer s_str.destroy()
+    assert_eq(s_str.lex_diagnostics.len(), 0)
+    assert_eq(s_str.len(), 2)
+    assert_eq(s_str.kinds.index_get(0), T_STR)
+    assert_msg(s_str.texts.index_get(0) == "🚀", "string text")
+    assert_eq(s_str.offsets.index_get(0), 0)
+    assert_eq(s_str.lengths.index_get(0), 6)
+    assert_eq(s_str.kinds.index_get(1), T_EOF)
+    assert_eq(s_str.offsets.index_get(1), 6)
+    assert_eq(s_str.lengths.index_get(1), 0)
+
+    // 2. Char literal `'é'` has normalized decimal codepoint text `"233"` but 4-byte source span.
+    let s_chr = lex_syntax_source("'é'", "char_utf8.kova", 55)
+    defer s_chr.destroy()
+    assert_eq(s_chr.lex_diagnostics.len(), 0)
+    assert_eq(s_chr.len(), 2)
+    assert_eq(s_chr.kinds.index_get(0), T_CHAR)
+    assert_msg(s_chr.texts.index_get(0) == "233", "char codepoint text")
+    assert_eq(s_chr.offsets.index_get(0), 0)
+    assert_eq(s_chr.lengths.index_get(0), 4)
+    assert_eq(s_chr.kinds.index_get(1), T_EOF)
+    assert_eq(s_chr.offsets.index_get(1), 4)
+
+    // 3. Underscore integer `1_000` has normalized text `"1000"` but 5-byte source span.
+    let s_num = lex_syntax_source("1_000", "num_under.kova", 56)
+    defer s_num.destroy()
+    assert_eq(s_num.lex_diagnostics.len(), 0)
+    assert_eq(s_num.len(), 2)
+    assert_eq(s_num.kinds.index_get(0), T_INT)
+    assert_msg(s_num.texts.index_get(0) == "1000", "normalized integer text")
+    assert_eq(s_num.offsets.index_get(0), 0)
+    assert_eq(s_num.lengths.index_get(0), 5)
+    assert_eq(s_num.kinds.index_get(1), T_EOF)
+    assert_eq(s_num.offsets.index_get(1), 5)
+
+    // 4. Template `f"} {x}"` reports stray `}` at line 1 col 3 and preserves balanced template tokens + source lengths.
+    let s_tpl = lex_syntax_source("f\"} {x}\"", "stray_rbrace_tpl.kova", 57)
+    defer s_tpl.destroy()
+    assert_eq(s_tpl.lex_diagnostics.len(), 1)
+    assert_msg(s_tpl.lex_diagnostics.index_get(0).code == "E0830", "expected E0830 for stray `}`")
+    assert_eq(builtin.to[i64](s_tpl.lex_diagnostics.index_get(0).span.line), 1)
+    assert_eq(builtin.to[i64](s_tpl.lex_diagnostics.index_get(0).span.col), 3)
+    assert_eq(s_tpl.len(), 8)
+    assert_eq(s_tpl.kinds.index_get(0), T_TEMPLATE_START)
+    assert_eq(s_tpl.offsets.index_get(0), 0)
+    assert_eq(s_tpl.lengths.index_get(0), 2)
+    assert_eq(s_tpl.kinds.index_get(1), T_TEMPLATE_TEXT)
+    assert_msg(s_tpl.texts.index_get(1) == " ", "stray brace omitted from template text")
+    assert_eq(s_tpl.offsets.index_get(1), 2)
+    assert_eq(s_tpl.lengths.index_get(1), 2)
+    assert_eq(s_tpl.kinds.index_get(2), T_TEMPLATE_HOLE)
+    assert_eq(s_tpl.offsets.index_get(2), 4)
+    assert_eq(s_tpl.lengths.index_get(2), 1)
+    assert_eq(s_tpl.kinds.index_get(3), T_IDENT)
+    assert_msg(s_tpl.texts.index_get(3) == "x", "hole ident")
+    assert_eq(s_tpl.offsets.index_get(3), 5)
+    assert_eq(s_tpl.lengths.index_get(3), 1)
+    assert_eq(s_tpl.kinds.index_get(4), T_TEMPLATE_HOLE_END)
+    assert_eq(s_tpl.offsets.index_get(4), 6)
+    assert_eq(s_tpl.lengths.index_get(4), 1)
+    assert_eq(s_tpl.kinds.index_get(5), T_TEMPLATE_TEXT)
+    assert_eq(s_tpl.offsets.index_get(5), 7)
+    assert_eq(s_tpl.lengths.index_get(5), 0)
+    assert_eq(s_tpl.kinds.index_get(6), T_TEMPLATE_END)
+    assert_eq(s_tpl.offsets.index_get(6), 7)
+    assert_eq(s_tpl.lengths.index_get(6), 1)
+    assert_eq(s_tpl.kinds.index_get(7), T_EOF)
+    assert_eq(s_tpl.offsets.index_get(7), 8)
+    assert_eq(s_tpl.lengths.index_get(7), 0)
+}
+
+@test("lex diagnostics and SyntaxParser.error_span preserve 1-based non-zero line and column")
+fn test_nonzero_line_col_diagnostics() {
+    let s_comment = lex_syntax_source("let a = 1\n    /* unterminated", "unterm_comment.kova", 58)
+    defer s_comment.destroy()
+    assert_eq(s_comment.lex_diagnostics.len(), 1)
+    assert_eq(builtin.to[i64](s_comment.lex_diagnostics.index_get(0).span.line), 2)
+    assert_eq(builtin.to[i64](s_comment.lex_diagnostics.index_get(0).span.col), 5)
+
+    let s_span = lex_syntax_source("let a = 1\n    foo bar", "err_span.kova", 59)
+    defer s_span.destroy()
+    let p = SyntaxParser.from_stream(s_span, 0, 59)
+    defer p.destroy_state()
+    defer p.arena.destroy()
+    p.error_span(4, 6, "E0101", "synthetic span error")
+    assert_eq(p.arena.error_count(), 1)
+    let d = p.arena.diagnostics.index_get(0)
+    assert_eq(builtin.to[i64](d.span.line), 2)
+    assert_eq(builtin.to[i64](d.span.col), 5)
 }
