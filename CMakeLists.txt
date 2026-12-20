@@ -2336,7 +2336,7 @@ set(_keel_bootstrap_std_dir "${CMAKE_CURRENT_SOURCE_DIR}/std")
 set(_keel_bootstrap_source_root "${CMAKE_CURRENT_SOURCE_DIR}")
 set(_keel_bootstrap_entry "${_keel_stage1_entry}")
 set(_keel_bootstrap_std_dep)
-if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
+if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$" AND NOT (KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_GREATER_EQUAL "0.5.0"))
     # The bootstrap compilers only need the shared memory managers in std.mem.
     # Stage the subset supported by their provider contracts and loader.
     set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources")
