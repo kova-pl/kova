@@ -174,7 +174,7 @@ if(_keel_bridge_sdk_inputs)
         set(_keel_bridge_cache_mode FINGERPRINT_ONLY)
     endif()
     keel_toolchain_cache(llvm-bridge "${_keel_bridge_filename}" CXX ${_keel_bridge_cache_mode}
-        INPUTS ${_keel_bridge_sources} ${_keel_bridge_sdk_inputs} "${CMAKE_CURRENT_LIST_FILE}"
+        INPUTS ${_keel_bridge_sources} ${_keel_bridge_sdk_inputs} "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
             ${KEEL_PREBUILT_LLVM_BRIDGE}
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/KeelSharedLlvmBridge.cmake"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/keel_llvm_bridge.exports"

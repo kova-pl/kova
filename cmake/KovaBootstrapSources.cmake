@@ -412,7 +412,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         # linker inputs to exist when Stage-1 itself is already available.
         set_property(TARGET kova-seed-boot PROPERTY EXCLUDE_FROM_ALL TRUE)
         set(_keel_backend_link_deps keel_llvm_bridge keel_rt ${_keel_static_tls_target}
-            "${CMAKE_CURRENT_BINARY_DIR}/CMakeCache.txt" "${CMAKE_CURRENT_LIST_FILE}")
+            "${CMAKE_CURRENT_BINARY_DIR}/CMakeCache.txt" "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt")
         if(TARGET keel_rt_obs_uds)
             list(APPEND _keel_backend_link_deps keel_rt_obs_uds)
         endif()
@@ -528,7 +528,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
         endif()
     endif()
     set(_keel_stage1_compile_deps ${_keel_bootstrap_source_deps} ${_kova_rt_sources}
-        "${CMAKE_CURRENT_LIST_FILE}")
+        "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt")
     set(_keel_ci_cache_helper "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py")
 
     function(keel_link_stage1 output name)
@@ -603,7 +603,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             list(GET STAGE1_COMPILE 0 compiler)
             if(KOVA_USE_EXACT_DEPFILE AND (compiler STREQUAL _keel_public_exe OR _keel_bootstrap_exact_depfile))
                 keel_depfile_args("${object}.d")
-                set(compile_deps "${CMAKE_CURRENT_LIST_FILE}" "${_keel_rewrite_depfile}"
+                set(compile_deps "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt" "${_keel_rewrite_depfile}"
                     "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs})
                 if(compiler STREQUAL _keel_public_exe)
                     list(APPEND compile_deps kova_rt_core)
@@ -817,7 +817,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             "KEEL_BACKEND_RSP=${_keel_bootstrap_link_rsp}"
             "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
             "$<$<CONFIG:Debug>:KEEL_CGU_JOBS=1>"
-            "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
+            ${_keel_seed_worker_env}
         COMPILE ${_keel_stage1_bootstrap_command} build "${_keel_bootstrap_entry}"
             --self-link ${_keel_seed_context_option}
             "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"

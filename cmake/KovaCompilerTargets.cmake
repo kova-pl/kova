@@ -228,7 +228,7 @@ if(KOVA_RT_PURE_TYPES)
 endif()
 string(APPEND _kova_rt_inputs "native-core=kova\n")
 string(APPEND _kova_rt_inputs "native-obs=separate-archive-with-crc\n")
-file(SHA256 "${CMAKE_CURRENT_LIST_FILE}" _kova_rt_recipe_digest)
+file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt" _kova_rt_recipe_digest)
 string(APPEND _kova_rt_inputs "runtime-core-recipe=${_kova_rt_recipe_digest}\n")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_kova_rt_sources})
 foreach(source IN LISTS _kova_rt_sources)
@@ -321,7 +321,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
         endif()
         keel_toolchain_cache(runtime-core libkova_rt_core.a C
             INPUTS ${_kova_rt_cache_sources} ${_kova_rt_sources}
-                ${_kova_rt_producer} ${KEEL_PREBUILT_LLVM_BRIDGE} "${CMAKE_CURRENT_LIST_FILE}"
+                ${_kova_rt_producer} ${KEEL_PREBUILT_LLVM_BRIDGE} "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/boot_from_bc.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_wait_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_udp_stubs.c"
