@@ -53,7 +53,7 @@ import stage1.pir.cbpir_format.{
 import stage1.storage.text.{domain_split}
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import stage1.storage.map.{DomainMap}
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.alloc.{Layout, SystemAllocator}
 import std.bytes.{BytesErr}
 import std.crypto.{blake3_hex, blake3_hex_bytes}
@@ -121,11 +121,11 @@ struct QbuildBackendConfig {
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
 }
 
-struct QbuildDiscoveredPkg { pkg_name: String, file_ids: Vec[u32], imports: Vec[String], }
+struct QbuildDiscoveredPkg { pkg_name: String, file_ids: DomainVec[u32], imports: DomainVec[String], }
 
 struct QbuildGraphInfo {
     entry_file: String, entry_pkg_id: u32, project_root: String,
-    topo_order: Vec[u32], user_pkg_ids: Vec[u32],
+    topo_order: DomainVec[u32], user_pkg_ids: DomainVec[u32],
     has_allow_unsafe: bool, allow_unsafe_ffi: bool, allow_unsafe_mem: bool,
 }
 
@@ -133,7 +133,7 @@ impl QbuildGraphInfo {
     fn destroy(self) -> void { self.topo_order.destroy(); self.user_pkg_ids.destroy() }
 }
 
-fn qbuild_destroy_discovered(pkgs: Vec[QbuildDiscoveredPkg]) -> void {
+fn qbuild_destroy_discovered(pkgs: DomainVec[QbuildDiscoveredPkg]) -> void {
     let mut i: i64 = 0
     while i < pkgs.len() { let p = pkgs.index_get(i); p.file_ids.destroy(); p.imports.destroy(); i += 1 }
     pkgs.destroy()
@@ -254,9 +254,9 @@ fn qbuild_mono_fn_cache_key(cfg: QbuildBackendConfig, digest: String, is_entry: 
 
 // Retain shard zero for entry points and vtables. A sibling that calls an
 // already owned specialization needs only its declaration in the local CGU.
-fn qbuild_batch_monos(blob: DomainBytes, shards: Vec[CbpirCguShard],
+fn qbuild_batch_monos(blob: DomainBytes, shards: DomainVec[CbpirCguShard],
                       owners: DomainMap[String, bool]) -> Result[bool, String] {
-    let ids = Vec[u32].new()
+    let ids = DomainVec[u32].new()
     let mut changed = false
     for sh in shards {
         let mut keep: i64 = 0
@@ -307,7 +307,7 @@ fn qbuild_cached_object_valid(path: String, want_split_dwarf: bool) -> bool {
     return true
 }
 
-pub fn qbuild_patch_object(blob: DomainBytes, shard_fns: Vec[u32]) -> Result[ObjUnit, String] {
+pub fn qbuild_patch_object(blob: DomainBytes, shard_fns: DomainVec[u32]) -> Result[ObjUnit, String] {
     let unit = emit_patch_impl_only(lil_bytes_addr(blob), blob.len(), shard_fns) catch e { return Err(e.message()) }
     return Ok(unit)
 }
@@ -318,7 +318,7 @@ pub fn qbuild_publish_patch(previous: HotSnapshot, blob: DomainBytes, slots: Dom
                             socket: String, cookie: DomainBytes, transaction: u64) -> Result[u64, String] {
     let next = hotpatch_snapshot(blob)?
     defer next.drop()
-    let dirty: Vec[u32] = match hotpatch_diff(previous, next) {
+    let dirty: DomainVec[u32] = match hotpatch_diff(previous, next) {
         HotDecision.MUST_RESTART(reason) => { return Err(reason) },
         HotDecision.NO_OP => { return Ok(0) },
         HotDecision.HOT_PATCH(ids) => ids,
@@ -327,7 +327,7 @@ pub fn qbuild_publish_patch(previous: HotSnapshot, blob: DomainBytes, slots: Dom
     hotpatch_expand_helpers(next, slots, dirty)?
     let unit = qbuild_patch_object(blob, dirty)?
     defer unit.destroy()
-    let updates = Vec[HpUpdate].new()
+    let updates = DomainVec[HpUpdate].new()
     defer updates.drop()
     for i in 0..dirty.len() {
         let f = next.functions.index_get(qdb_i64(dirty.index_get(i)))
@@ -345,7 +345,7 @@ pub fn qbuild_publish_patch(previous: HotSnapshot, blob: DomainBytes, slots: Dom
 }
 
 fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
-                                defines_vtables: bool, shard_fns: Option[Vec[u32]],
+                                defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
                                 out_obj_path: String) -> Result[void, String] {
     let want_split_dwarf = qbuild_want_split_dwarf(cfg)
     let direct_mode = qbuild_direct_mode(cfg)
@@ -396,7 +396,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
             }
         }
     }
-    let storage = Vec[DomainBytes].new()
+    let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let mut backend_opts = LilBackendOptions {
         target: cfg.target_triple, opt_level: cfg.opt_level, sanitizer: cfg.sanitizer,
@@ -435,7 +435,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
 }
 
 fn qbuild_emit_one_shard_scoped(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
-                                defines_vtables: bool, shard_fns: Option[Vec[u32]],
+                                defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
                                 out_obj_path: String, unit_key: String) -> Result[void, String] {
     let cgu_start = unsafe { kova_obs_mono_ns() }
     defer { kova_obs_slow_unit(unit_key, unsafe { kova_obs_mono_ns() } - cgu_start) }
@@ -499,7 +499,7 @@ fn qbuild_resolve_cgu_options(cfg: QbuildBackendConfig, defined_fns: i64) -> (Cb
 }
 
 fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: String,
-                           cbpir_bytes: DomainBytes, is_entry_pkg: bool) -> Result[(Vec[CguObjectHandle], i64, i64), String] {
+                           cbpir_bytes: DomainBytes, is_entry_pkg: bool) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
     let hdr = cbpir_validate_blob(cbpir_bytes)?
     let is_entry = is_entry_pkg || hdr.entry_fn_id != CBPIR_NONE
 
@@ -513,7 +513,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
         let _ = qbuild_batch_monos(cbpir_bytes, shards, owners)?
     }
 
-    let handles = Vec[CguObjectHandle].with_capacity(shards.len())
+    let handles = DomainVec[CguObjectHandle].with_capacity(shards.len())
     let mut cas_hits: i64 = 0
     let mut cas_misses: i64 = 0
     let use_cas = !cfg.no_cache && !str_eq(cfg.cache_root, "")
@@ -522,7 +522,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
     while si < shards.len() {
         let sh = shards.index_get(si)
         let key = qbuild_shard_cache_key(cfg, pkg_name, digest, sh.shard_id, shards.len(), is_entry)
-        let shard_fns: Option[Vec[u32]] = if cfg.hot_reload || shards.len() > 1 { Some(sh.fn_ids) } else { None }
+        let shard_fns: Option[DomainVec[u32]] = if cfg.hot_reload || shards.len() > 1 { Some(sh.fn_ids) } else { None }
         let mut stored_path = ""
 
         if use_cas {
@@ -604,7 +604,7 @@ fn qbuild_lower_pkg_cb(ctx: i64, in_ptr: *const DagBackendLowerInput, out_ptr: *
     let lower_arena = ArenaMgr.unbounded()
     let mut ok = false
     let mut err_raw = ""
-    let mut tmp_handles = Vec[CguObjectHandle].new()
+    let mut tmp_handles = DomainVec[CguObjectHandle].new()
     tmp_handles.destroy()
     let mut hits: i64 = 0
     let mut misses: i64 = 0
@@ -625,7 +625,7 @@ fn qbuild_lower_pkg_cb(ctx: i64, in_ptr: *const DagBackendLowerInput, out_ptr: *
     // Evacuate surviving CGU handles & error string to outer worker arena before destroying `lower_arena`
     if ok {
         out.cgu_handles.destroy()
-        let evac = Vec[CguObjectHandle].with_capacity(tmp_handles.len())
+        let evac = DomainVec[CguObjectHandle].with_capacity(tmp_handles.len())
         let mut ci: i64 = 0
         while ci < tmp_handles.len() {
             let h = tmp_handles.index_get(ci)
@@ -662,11 +662,11 @@ fn qbuild_register_file_from_disk(db: QueryDb, path: String) -> Result[(u32, Str
     return Ok((fid, content))
 }
 
-fn qbuild_compute_topo_order(db: QueryDb) -> Result[Vec[u32], String] {
+fn qbuild_compute_topo_order(db: QueryDb) -> Result[DomainVec[u32], String] {
     let n = db.pkgs.len()
-    let in_deg = Vec[i64].with_capacity(n)
+    let in_deg = DomainVec[i64].with_capacity(n)
     defer in_deg.destroy()
-    let ready = Vec[u32].with_capacity(n)
+    let ready = DomainVec[u32].with_capacity(n)
     defer ready.destroy()
     let mut i: i64 = 0
     while i < n {
@@ -677,7 +677,7 @@ fn qbuild_compute_topo_order(db: QueryDb) -> Result[Vec[u32], String] {
     }
     qscan_sort_u32_vec(ready)
     let mut idm = in_deg
-    let topo = Vec[u32].with_capacity(n)
+    let topo = DomainVec[u32].with_capacity(n)
     let mut head: i64 = 0
     while head < ready.len() {
         let pid = ready.index_get(head)
@@ -696,7 +696,7 @@ fn qbuild_compute_topo_order(db: QueryDb) -> Result[Vec[u32], String] {
     }
     if topo.len() == n { return Ok(topo) }
     topo.destroy()
-    let active = Vec[bool].with_capacity(n)
+    let active = DomainVec[bool].with_capacity(n)
     defer active.destroy()
     i = 0
     while i < n { active.push(in_deg.index_get(i) > 0); i += 1 }
@@ -730,7 +730,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
         match sysroot_hydrate_query_db(db, bundle) { Ok(_) => {}, Err(_) => {} }
     }
 
-    let queue = Vec[String].with_capacity(16); defer queue.destroy()
+    let queue = DomainVec[String].with_capacity(16); defer queue.destroy()
     let visited = DomainMap[String, bool].with_capacity(16); defer visited.destroy()
     let scanned_pkg_dirs = DomainMap[String, bool].with_capacity(16); defer scanned_pkg_dirs.destroy()
     let import_file_map = DomainMap[String, String].with_capacity(16); defer import_file_map.destroy()
@@ -738,7 +738,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
     let std_prune_enabled = !str_eq(roots.std_dir, "") && unsafe { keel_env_get("KOVA_STD_PRUNE") } != "0"
     let std_demand = StdDemandState.new(roots.std_dir, include_tests); defer std_demand.destroy()
     queue.push(entry_abs); let _ = visited.insert(entry_abs, true)
-    let discovered = Vec[QbuildDiscoveredPkg].with_capacity(8); defer qbuild_destroy_discovered(discovered)
+    let discovered = DomainVec[QbuildDiscoveredPkg].with_capacity(8); defer qbuild_destroy_discovered(discovered)
     let disc_by_name = DomainMap[String, i64].with_capacity(8); defer disc_by_name.destroy()
 
     let mut entry_pkg_name = ""
@@ -756,7 +756,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
         if !ends_with(cur_path, ".bmeta") && !str_eq(hdr.pkg_name, "") {
             let cur_dir_sib = scan_path_dirname(cur_path)
             if std_prune_enabled && starts_with(pname, "std.") {
-                let sibs = Vec[String].with_capacity(8)
+                let sibs = DomainVec[String].with_capacity(8)
                 defer sibs.destroy()
                 if q_head == 1 {
                     std_demand.request_full(cur_dir_sib, pname, sibs)
@@ -773,7 +773,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
                 let dir_key = copy_string(cur_dir_sib + "\n" + pname)
                 if !scanned_pkg_dirs.contains(dir_key) {
                     let _ = scanned_pkg_dirs.insert(dir_key, true)
-                    let sibs = Vec[String].with_capacity(8)
+                    let sibs = DomainVec[String].with_capacity(8)
                     defer sibs.destroy()
                     scan_collect_pkg_siblings(cur_path, pname, include_tests, sibs)
                     let mut si: i64 = 0
@@ -789,7 +789,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
         let d_idx = if let Some(ex) = disc_by_name.get(pname) { ex } else {
             let idx = discovered.len()
             discovered.push(QbuildDiscoveredPkg {
-                pkg_name: pname, file_ids: Vec[u32].with_capacity(4), imports: Vec[String].with_capacity(8),
+                pkg_name: pname, file_ids: DomainVec[u32].with_capacity(4), imports: DomainVec[String].with_capacity(8),
             })
             let _ = disc_by_name.insert(pname, idx)
             idx
@@ -804,7 +804,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
             ii += 1
             if !vec_contains_str(drec.imports, imp) { drec.imports.push(imp) }
             let imp_key = copy_string(pname + "\n" + imp)
-            let resolved_files = Vec[String].with_capacity(4)
+            let resolved_files = DomainVec[String].with_capacity(4)
             defer resolved_files.destroy()
             let cur_dir = scan_path_dirname(cur_path)
             let same_package = scan_resolve_same_package_import(imp, cur_dir, pname, include_tests, resolved_files)
@@ -835,7 +835,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
                             // Same-package sibling import inside `std.*`: handled soundly
                             // by intra-package demand closure (`on_file_active`).
                         } else {
-                            let demanded = Vec[String].with_capacity(4)
+                            let demanded = DomainVec[String].with_capacity(4)
                             defer demanded.destroy()
                             if spec.is_selective && spec.symbols.len() > 0 {
                                 std_demand.request_symbols(target_dir, target_pkg, spec.symbols, demanded)
@@ -880,7 +880,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
         hdr.destroy()
     }
 
-    let order = Vec[i64].with_capacity(discovered.len())
+    let order = DomainVec[i64].with_capacity(discovered.len())
     defer order.destroy()
     let mut i: i64 = 0
     while i < discovered.len() { order.push(i); i += 1 }
@@ -898,10 +898,10 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
         i += 1
     }
 
-    let empty_deps = Vec[u32].new(); defer empty_deps.destroy()
+    let empty_deps = DomainVec[u32].new(); defer empty_deps.destroy()
     let alias_to_pid = DomainMap[String, u32].with_capacity(discovered.len() + 8); defer alias_to_pid.destroy()
     let alias_ambig = DomainMap[String, bool].with_capacity(8); defer alias_ambig.destroy()
-    let user_pkg_ids = Vec[u32].with_capacity(discovered.len())
+    let user_pkg_ids = DomainVec[u32].with_capacity(discovered.len())
 
     i = 0
     while i < discovered.len() {
@@ -916,7 +916,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
     while i < discovered.len() {
         let dp = discovered.index_get(order.index_get(i))
         let my_pid = db.pkg_by_name.get(dp.pkg_name) ?? { 0 }
-        let dep_pids = Vec[u32].with_capacity(dp.imports.len())
+        let dep_pids = DomainVec[u32].with_capacity(dp.imports.len())
         let mut k: i64 = 0
         while k < dp.imports.len() {
             let imp = dp.imports.index_get(k); k += 1
@@ -954,8 +954,8 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
 
 // ── Native Link & Debug ORC JITLink Execution ─────────────────────────────────
 
-fn qbuild_cstr_table(items: Vec[String], allow_empty: bool,
-                     storage: Vec[DomainBytes]) -> Result[DomainBytes, String] {
+fn qbuild_cstr_table(items: DomainVec[String], allow_empty: bool,
+                     storage: DomainVec[DomainBytes]) -> Result[DomainBytes, String] {
     let table = lil_bytes((if items.len() == 0 { 1 } else { items.len() }) * sizeof[usize]())?
     storage.push(table)
     let address = lil_bytes_addr(table)
@@ -980,17 +980,17 @@ fn qbuild_find_jit_runtime_dylib(roots: LilRoots) -> String {
     return if scan_file_exists(sibling) { sibling } else { "" }
 }
 
-fn qbuild_try_jit_run(objects: Vec[String], roots: LilRoots, entry_file: String,
-                      program_args: Vec[String]) -> Option[i64] {
+fn qbuild_try_jit_run(objects: DomainVec[String], roots: LilRoots, entry_file: String,
+                      program_args: DomainVec[String]) -> Option[i64] {
     let os = unsafe { keel_rt_host_os() }
     if os != "macos" && os != "darwin" && os != "linux" { return None }
     if unsafe { keel_env_get("KOVA_JIT_RUN") } == "0" || unsafe { keel_env_get("KOVA_JIT_RUN") } == "0" { return None }
     let dylib = qbuild_find_jit_runtime_dylib(roots)
     if str_eq(dylib, "") { return None }
 
-    let storage = Vec[DomainBytes].new()
+    let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
-    let argv = Vec[String].with_capacity(program_args.len() + 1)
+    let argv = DomainVec[String].with_capacity(program_args.len() + 1)
     defer argv.destroy()
     argv.push(if !str_eq(entry_file, "") { entry_file } else { "program" })
     let mut i: i64 = 0
@@ -1038,7 +1038,7 @@ pub fn qbuild_link_content_digest_text(content: String) -> String {
     return blake3_hex(content)
 }
 
-pub fn qbuild_link_identity_from_digests(content_digests: Vec[String], target: String,
+pub fn qbuild_link_identity_from_digests(content_digests: DomainVec[String], target: String,
                                          codegen_mode: String, coro_mode: String, direct_backend: String,
                                          link_flags: String, tool_version: String) -> String {
     let b = buf_new()
@@ -1059,8 +1059,8 @@ pub fn qbuild_link_identity_from_digests(content_digests: Vec[String], target: S
 }
 
 fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: LilBackendOptions,
-                           direct_tag: String, cfg: QbuildBackendConfig, objects: Vec[String]) -> String {
-    let digests = Vec[String].with_capacity(objects.len())
+                           direct_tag: String, cfg: QbuildBackendConfig, objects: DomainVec[String]) -> String {
+    let digests = DomainVec[String].with_capacity(objects.len())
     defer digests.drop()
     let mut i: i64 = 0
     while i < objects.len() {
@@ -1323,17 +1323,17 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
 
     let dir_seen = DomainMap[String, bool].with_capacity(32)
     defer dir_seen.destroy()
-    let dir_paths = Vec[String].with_capacity(32)
+    let dir_paths = DomainVec[String].with_capacity(32)
     defer dir_paths.destroy()
     let file_seen = DomainMap[String, bool].with_capacity(db.files.len() + 4)
     defer file_seen.destroy()
-    let file_paths = Vec[String].with_capacity(db.files.len() + 4)
+    let file_paths = DomainVec[String].with_capacity(db.files.len() + 4)
     defer file_paths.destroy()
-    let file_sizes = Vec[i64].with_capacity(db.files.len() + 4)
+    let file_sizes = DomainVec[i64].with_capacity(db.files.len() + 4)
     defer file_sizes.destroy()
-    let file_mtimes = Vec[i64].with_capacity(db.files.len() + 4)
+    let file_mtimes = DomainVec[i64].with_capacity(db.files.len() + 4)
     defer file_mtimes.destroy()
-    let file_hashes = Vec[u64].with_capacity(db.files.len() + 4)
+    let file_hashes = DomainVec[u64].with_capacity(db.files.len() + 4)
     defer file_hashes.destroy()
 
     let mut i: i64 = 0
@@ -1382,9 +1382,9 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
     if !qnoop_put_u64(bytes, builtin.bitcast[u64](total_hits)) { return }
 
     // Filter to existing dirs so stat checks are deterministic
-    let valid_dirs = Vec[String].with_capacity(dir_paths.len())
+    let valid_dirs = DomainVec[String].with_capacity(dir_paths.len())
     defer valid_dirs.destroy()
-    let valid_dmts = Vec[i64].with_capacity(dir_paths.len())
+    let valid_dmts = DomainVec[i64].with_capacity(dir_paths.len())
     defer valid_dmts.destroy()
     i = 0
     while i < dir_paths.len() {
@@ -1423,11 +1423,11 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
     fs.write_bytes_atomic(qbuild_noop_manifest_rel(mf_key), bytes) catch {}
 }
 
-fn qbuild_merge_relocatable_obj(objects: Vec[String], output: String, target_triple: String) -> Result[void, String] {
+fn qbuild_merge_relocatable_obj(objects: DomainVec[String], output: String, target_triple: String) -> Result[void, String] {
     let parent = scan_path_dirname(output)
     if !str_eq(parent, "") && !str_eq(parent, ".") { let _ = qbuild_ensure_dir(parent) }
     let is_wasm = str_starts_with(target_triple, "wasm")
-    let args = Vec[String].with_capacity(objects.len() + 8)
+    let args = DomainVec[String].with_capacity(objects.len() + 8)
     defer args.destroy()
     let win_wasm = is_wasm && host_os() == "windows"
     if is_wasm && !win_wasm { args.push("wasm-ld") }
@@ -1448,7 +1448,7 @@ fn qbuild_merge_relocatable_obj(objects: Vec[String], output: String, target_tri
         args.push(objects.index_get(i))
         i += 1
     }
-    let env = Vec[HpsEnvironment].new()
+    let env = DomainVec[HpsEnvironment].new()
     defer env.drop()
     let mut ld_prog = if is_wasm { "/usr/bin/env" } else if is_mac { "/usr/bin/ld" } else { "" }
     if !is_wasm && !is_mac && host_os() != "windows" {
@@ -1488,7 +1488,7 @@ fn qbuild_merge_relocatable_obj(objects: Vec[String], output: String, target_tri
     return Ok(void)
 }
 
-fn qbuild_link_native(objects: Vec[String], output: String, kind: u32,
+fn qbuild_link_native(objects: DomainVec[String], output: String, kind: u32,
                       backend_opts: LilBackendOptions, roots: LilRoots, hot_reload: bool) -> Result[void, String] {
     let link_start = kova_obs_phase_begin(6, objects.len())
     defer kova_obs_phase_end(6, link_start)
@@ -1496,9 +1496,9 @@ fn qbuild_link_native(objects: Vec[String], output: String, kind: u32,
     if !str_eq(parent, "") && !str_eq(parent, ".") { let _ = qbuild_ensure_dir(parent) }
     if hot_reload {
         if kind == 0 { return qbuild_merge_relocatable_obj(objects, output, backend_opts.target) }
-        let args = Vec[String].new()
+        let args = DomainVec[String].new()
         defer args.drop()
-        let env = Vec[HpsEnvironment].new()
+        let env = DomainVec[HpsEnvironment].new()
         defer env.drop()
         args.push("-arch"); args.push("arm64")
         args.push("-platform_version"); args.push("macos"); args.push("11.0"); args.push("11.0")
@@ -1515,7 +1515,7 @@ fn qbuild_link_native(objects: Vec[String], output: String, kind: u32,
         }
         // Address-taken runtime functions use ADRP+ADD, which requires a
         // definition in this image. Keep the same library ordering as lil.
-        let inputs = Vec[String].new()
+        let inputs = DomainVec[String].new()
         defer inputs.drop()
         lil_native_inputs(inputs, objects, backend_opts, target, native_roots, false, output)?
         for arg in inputs {
@@ -1528,7 +1528,7 @@ fn qbuild_link_native(objects: Vec[String], output: String, kind: u32,
         if kind == 1 { kova_obs_emit_symbols(output, backend_opts.obs_mode) }
         return Ok(void)
     }
-    let storage = Vec[DomainBytes].new()
+    let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let cgu = lil_cgu_open(backend_opts, true, storage)?
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
@@ -1606,7 +1606,7 @@ struct QbuildShardTask {
     defines_vtables: bool,
     mono: bool,
     use_shard_filter: bool,
-    fn_ids: Vec[u32],
+    fn_ids: DomainVec[u32],
     weight: i64,
     key: String,
     use_cas: bool,
@@ -1621,14 +1621,14 @@ struct KovaObsShardResult {
 
 struct QbuildShardWorkerRow {
     cfg: QbuildBackendConfig,
-    tasks: Vec[QbuildShardTask],
+    tasks: DomainVec[QbuildShardTask],
     out_paths_addr: i64,
     completed: i64,
     failed_ticket: i64,
     error: Option[Result[DomainBytes, BytesErr]],
 }
 
-fn qbuild_sort_shard_tasks_lpt(mut tasks: Vec[QbuildShardTask]) -> void {
+fn qbuild_sort_shard_tasks_lpt(mut tasks: DomainVec[QbuildShardTask]) -> void {
     let n = tasks.len()
     let mut i: i64 = 1
     while i < n {
@@ -1651,7 +1651,7 @@ fn qbuild_sort_shard_tasks_lpt(mut tasks: Vec[QbuildShardTask]) -> void {
 }
 
 fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask) -> Result[String, String] {
-    let shard_fns: Option[Vec[u32]] = if task.use_shard_filter { Some(task.fn_ids) } else { None }
+    let shard_fns: Option[DomainVec[u32]] = if task.use_shard_filter { Some(task.fn_ids) } else { None }
     if task.use_cas {
         let rel = qbuild_cas_rel_obj(task.key, task.mono)
         let full_obj = host_path_join(cfg.cache_root, rel)
@@ -1751,8 +1751,8 @@ fn qbuild_run_shard_worker(arg: *mut void) -> void {
     unsafe { ptr_store[QbuildShardWorkerRow](row_addr, 0, row) }
 }
 
-fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: Vec[QbuildShardTask],
-                                    mut all_paths: Vec[String]) -> Result[void, String] {
+fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[QbuildShardTask],
+                                    mut all_paths: DomainVec[String]) -> Result[void, String] {
     let count = tasks.len()
     if count == 0 { return Ok(void) }
     let workers = qbuild_worker_count(count)
@@ -1898,8 +1898,8 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: Vec[QbuildS
 
 fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: QbuildBackendConfig,
                                  qdb_cache_dir: String, is_test_cmd: bool,
-                                 out_objects: Vec[String]) -> Result[(i64, i64), String] {
-    let pkgs = Vec[QbuildPrunedPkg].with_capacity(graph.topo_order.len())
+                                 out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
+    let pkgs = DomainVec[QbuildPrunedPkg].with_capacity(graph.topo_order.len())
     defer {
         let mut pi: i64 = 0
         while pi < pkgs.len() {
@@ -1909,9 +1909,9 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         }
         pkgs.destroy()
     }
-    let blobs = Vec[DomainBytes].with_capacity(graph.topo_order.len())
+    let blobs = DomainVec[DomainBytes].with_capacity(graph.topo_order.len())
     defer blobs.drop()
-    let is_entries = Vec[bool].with_capacity(graph.topo_order.len())
+    let is_entries = DomainVec[bool].with_capacity(graph.topo_order.len())
     defer is_entries.drop()
 
     let mut i: i64 = 0
@@ -1958,9 +1958,9 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
     }
 
     let use_cas = !cfg.no_cache && !str_eq(cfg.cache_root, "")
-    let mut all_paths = Vec[String].with_capacity(pkgs.len() * 2 + 8)
+    let mut all_paths = DomainVec[String].with_capacity(pkgs.len() * 2 + 8)
     defer all_paths.destroy()
-    let mut miss_tasks = Vec[QbuildShardTask].with_capacity(pkgs.len() * 2 + 8)
+    let mut miss_tasks = DomainVec[QbuildShardTask].with_capacity(pkgs.len() * 2 + 8)
     defer {
         let mut ti: i64 = 0
         while ti < miss_tasks.len() {
@@ -2056,8 +2056,8 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
 
 fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecReport,
                               cfg: QbuildBackendConfig, qdb_cache_dir: String,
-                              out_objects: Vec[String]) -> Result[(i64, i64), String] {
-    let dispatch = Vec[DispatchSymbol].new()
+                              out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
+    let dispatch = DomainVec[DispatchSymbol].new()
     defer dispatch.drop()
     let mut extra_hits: i64 = 0
     let mut extra_misses: i64 = 0
@@ -2194,7 +2194,7 @@ fn qbuild_wire_input(target: String) -> Result[String, String] {
     defer roots.destroy()
     let pkg = if directory { roots.mod_name } else { target }
     for dir in roots.source_dirs {
-        let names = Vec[String].new()
+        let names = DomainVec[String].new()
         defer names.destroy()
         if !scan_list_dir_names(dir, names) { continue }
         for name in names {
@@ -2210,7 +2210,7 @@ fn qbuild_wire_input(target: String) -> Result[String, String] {
 }
 
 fn qbuild_wire_json(hir: TypedHir, pkg: String) -> String {
-    let ids = Vec[u32].new()
+    let ids = DomainVec[u32].new()
     defer ids.destroy()
     for td in hir.types {
         if !td.is_imported && td.is_pub && (td.kind == HIR_TY_STRUCT || td.kind == HIR_TY_ENUM) { ids.push(td.def_id) }
@@ -2366,7 +2366,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     } else { unsafe { keel_make_temp_dir("kova-m22-fb-") } }
     defer {
         if !str_eq(fallback_obj_dir, "") {
-            let names = Vec[String].new()
+            let names = DomainVec[String].new()
             if scan_list_dir_names(fallback_obj_dir, names) {
                 let mut ni: i64 = 0
                 while ni < names.len() {
@@ -2574,7 +2574,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         return 0
     }
 
-    let objects = Vec[String].with_capacity(graph.user_pkg_ids.len() + 2); defer objects.destroy()
+    let objects = DomainVec[String].with_capacity(graph.user_pkg_ids.len() + 2); defer objects.destroy()
     let (extra_hits, extra_misses) = if whole_program_prune {
         qbuild_collect_pruned_objects(db, graph, cfg, qdb_cache_dir, is_test_cmd, objects) catch cerr { return qbuild_err(cerr) }
     } else {
