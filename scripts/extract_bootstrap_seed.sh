@@ -184,6 +184,7 @@ portable_libc = set("""
 """.split())
 runtime_aggregate_abi = {"keel_bytes_snapshot_text", "keel_str_copy_snapshot"}
 runtime_observation_scalars = {"kova_obs_emit", "kova_obs_manager"}
+owned_runtime = re.compile(r"(?:keel|kova|rt|kovar|kd)_[A-Za-z0-9_]+$")
 rejected = {}
 with Path(sys.argv[1]).open(encoding="utf-8") as seed:
     for line_number, line in enumerate(seed, 1):
@@ -340,6 +341,8 @@ with Path(sys.argv[3]).open(encoding="utf-8") as portable:
         if line.startswith("declare ") and "@llvm." not in line:
             symbol_match = re.search(r"@([A-Za-z0-9_]+)\(", line)
             symbol = symbol_match[1] if symbol_match else ""
+            if symbol not in portable_libc and not owned_runtime.fullmatch(symbol):
+                sys.exit(f"error: non-portable seed extern in portable.ll: {symbol}")
             signature = line.split(" #", 1)[0]
             # C bool carries one bit on all seed hosts. Other extensions
             # and by-value aggregates can depend on the original C ABI.
