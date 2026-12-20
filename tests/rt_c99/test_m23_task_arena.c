@@ -43,6 +43,10 @@ static int load_atomic_int(const _Atomic int* value) {
     return atomic_load_explicit(value, memory_order_seq_cst);
 }
 
+static uint32_t load_atomic_u32(const _Atomic uint32_t* value) {
+    return atomic_load_explicit(value, memory_order_seq_cst);
+}
+
 static void require(bool cond, const char* fmt, ...) {
     if (cond) return;
     va_list args;
@@ -967,11 +971,11 @@ typedef struct {
 
 static void offload_probe_notify_cb(void* arg, int32_t status) {
     offload_notify_probe_t* p = (offload_notify_probe_t*)arg;
-    const int magic_before = load_atomic_int(&p->magic);
+    const uint32_t magic_before = load_atomic_u32(&p->magic);
     require(magic_before == 0x5A5A1234u, "notify_ctx poisoned before callback");
     atomic_store(&p->entered, 1);
     if (p->hold_ns > 0) spin_brief_ns(p->hold_ns);
-    const int magic_during = load_atomic_int(&p->magic);
+    const uint32_t magic_during = load_atomic_u32(&p->magic);
     require(magic_during == 0x5A5A1234u, "notify_ctx freed/poisoned during callback");
     atomic_store(&p->last_status, status);
     atomic_store(&p->finished, 1);
