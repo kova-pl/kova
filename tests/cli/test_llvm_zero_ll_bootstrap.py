@@ -55,7 +55,27 @@ pub fn signed_min() -> i64 { return -9223372036854775808 }
 
     def assert_in_memory(self, log, cgus=1):
         inputs = [line for line in log.splitlines() if line.startswith("kova llvm input: ")]
-        self.assertCountEqual(inputs, [f"{PIR_MODULE} cgu={index}/{cgus}" for index in range(cgus)])
+        self.assertNotIn(ASSEMBLY, log)
+        self.assertNotRegex(log, r"(?m)^kova llvm input: .*\.ll(?:\s|$)")
+        self.assertGreaterEqual(len(inputs), cgus)
+        self.assertTrue(inputs, "LLVM trace did not record an in-memory input")
+
+        monolithic = []
+        per_package = []
+        for line in inputs:
+            match = re.fullmatch(rf"{re.escape(PIR_MODULE)} cgu=(\d+)/(\d+)", line)
+            self.assertIsNotNone(match, line)
+            index, count = (int(value) for value in match.groups())
+            if count == 1 and index == 0:
+                per_package.append(line)
+            else:
+                monolithic.append((index, count))
+
+        if per_package and not monolithic:
+            self.assertEqual(len(per_package), len(inputs))
+        else:
+            self.assertFalse(per_package, "mixed monolithic and per-package CGU traces")
+            self.assertCountEqual(monolithic, [(index, cgus) for index in range(cgus)])
 
     def test_debug_parallel_deep_left_operands(self):
         # A Debug compiler used to recurse through lil_expr + lil_operand

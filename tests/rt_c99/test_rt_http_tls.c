@@ -1436,6 +1436,7 @@ typedef struct {
     char expected_fill;
     tls_send_gate_t* release_gate;
     volatile int server_error_status;
+    volatile size_t server_bytes_read;
 } https_send_server_t;
 
 static void serve_https_send_test(void* arg) {
@@ -1474,6 +1475,7 @@ static void serve_https_send_test(void* arg) {
             require(chunk[i] == expected, "TLS partial-write payload byte matches");
         }
         received += (size_t)count;
+        server->server_bytes_read = received;
         if (received < server->expected_total && server->step_delay_us > 0) {
             sleep_us(server->step_delay_us);
         }
@@ -1488,10 +1490,10 @@ static void require_https_send(bool condition, const char* message, bool use_ste
     if (condition) return;
     fprintf(stderr,
             "FAIL: %s (use_step=%s sent=%lld expected_total=%lld elapsed_ns=%llu "
-            "server_error_status=%d)\n",
+            "server_error_status=%d server_bytes_read=%zu)\n",
             message, use_step ? "true" : "false", (long long)sent,
             (long long)expected_total, (unsigned long long)elapsed_ns,
-            server->server_error_status);
+            server->server_error_status, server->server_bytes_read);
     exit(EXIT_FAILURE);
 }
 
@@ -1508,9 +1510,9 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
     memset(body, 't', body_size);
 
     peers_t peers = open_peers();
-    // Allow a full TLS record plus framing while keeping the 4 MiB send
-    // backpressured. Smaller windows can stall a single record on Darwin.
-    set_socket_buffer(peers.client, SO_SNDBUF, 32768);
+    // Linux doubles SO_SNDBUF, while Darwin keeps the requested size. Use the
+    // same effective lower bound on both platforms for TLS record framing.
+    set_socket_buffer(peers.client, SO_SNDBUF, 65536);
     set_socket_buffer(peers.server, SO_RCVBUF, 131072);
     const uint64_t deadline = keel_monotonic_now_ns() + 30 * second;
     https_send_server_t server = {
@@ -1527,6 +1529,7 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
         .expected_fill = 't',
         .release_gate = NULL,
         .server_error_status = 0,
+        .server_bytes_read = 0,
     };
     worker_t worker;
     start_worker(&worker, serve_https_send_test, &server);

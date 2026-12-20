@@ -1395,7 +1395,7 @@ Status keel_llvm_bridge_write_archive(const char* output_path, const char* const
             auto member = llvm::NewArchiveMember::getFile(member_paths[i], /*Deterministic=*/true);
             if (!member)
                 return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, llvm::toString(member.takeError()));
-            member_names.push_back("kova-member-" + std::to_string(i) + ".o");
+            member_names.push_back("m" + std::to_string(i) + ".o");
             member->MemberName = member_names.back();
             members.push_back(std::move(*member));
         }
