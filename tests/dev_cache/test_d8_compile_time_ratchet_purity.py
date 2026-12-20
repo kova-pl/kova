@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.stage_smoke_sources import stage_smoke_std
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
@@ -30,6 +32,7 @@ class TestD8RatchetAndPurity(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov922_keel_") as tmp:
             pkg_dir = Path(tmp)
+            env["KOVA_STD_DIR"] = str(stage_smoke_std(pkg_dir / "stage0"))
             shutil.copytree(REPO_ROOT / "compiler/storage", pkg_dir / "stage1" / "storage")
             for mod in ("wire_canonical.kova", "ratchet_enforcer.kova"):
                 shutil.copy2(REPO_ROOT / "compiler/dev_cache" / mod, pkg_dir / mod)

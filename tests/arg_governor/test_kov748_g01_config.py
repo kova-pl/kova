@@ -11,6 +11,8 @@ import tempfile
 import tomllib
 import unittest
 
+from tests.stage_smoke_sources import stage_smoke_std
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
@@ -28,6 +30,7 @@ class TestKov748G01Config(unittest.TestCase):
 
         EXEC_TMP_ROOT.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
+            std_dir = stage_smoke_std(Path(tmp) / "stage0")
             pkg = Path(tmp) / "arg_governor"
             pkg.mkdir()
             shutil.copytree(REPO_ROOT / "compiler/storage", pkg / "stage1" / "storage")
@@ -38,6 +41,7 @@ class TestKov748G01Config(unittest.TestCase):
             test_source = test_source.replace("Vec[", "DomainVec[")
             (pkg / "test_kov748_g01_config.kova").write_text(test_source, encoding="utf-8")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
+            env["KOVA_STD_DIR"] = str(std_dir)
             r = subprocess.run(
                 [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov748_g01_config.kova")],
                 cwd=pkg,
