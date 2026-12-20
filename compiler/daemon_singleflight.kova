@@ -7,7 +7,7 @@ import host_platform
 import runtime_abi
 import stage1.storage.vec.{DomainVec}
 import std.crypto.{sha256_hex}
-import std.text.{starts_with}
+import std.text.{contains, replace_all, starts_with}
 
 pub struct FlightStats {
     pub hits: i64,
@@ -27,6 +27,8 @@ fn flight_normalize(root: String, value: String) -> String {
     if root != "" {
         let relative = flight_relative(root, value)
         if relative != "" { return relative }
+        let prefix = root + "/"
+        if contains(value, prefix) { return replace_all(value, prefix, "") }
     }
     return value
 }
@@ -38,10 +40,23 @@ fn flight_manifest(root: String, name: String) -> String {
 
 fn flight_append_files(parts: DomainVec[String], root: String, files: DomainVec[String]) -> bool {
     if root == "" || files.is_empty() { return false }
+    let relative_files = DomainVec[String].new()
+    defer relative_files.drop()
     for file in files {
         let relative = flight_relative(root, file)
         if relative == "" { return false }
-        let source = driver_tool_read(file) catch { return false }
+        relative_files.push(relative)
+    }
+    relative_files.sort_by(|a: String, b: String| {
+        let mut i: i64 = 0
+        while i < str_len(a) && i < str_len(b) {
+            if str_at(a, i) != str_at(b, i) { return str_at(a, i) < str_at(b, i) }
+            i += 1
+        }
+        return str_len(a) < str_len(b)
+    })
+    for relative in relative_files {
+        let source = driver_tool_read(host_path_join(root, relative)) catch { return false }
         parts.push(relative)
         parts.push(sha256_hex(source))
     }
@@ -71,7 +86,8 @@ pub fn flight_key(req: DaemonRequest, path: String) -> String {
     if req.argv.len() < 2 || req.argv.index_get(1) != "check" || path == "" { return "" }
     let inputs = DomainVec[String].new()
     defer inputs.drop()
-    inputs.push(path)
+    let project_root = driver_find_project_root(path)
+    inputs.push(if project_root == "" { path } else { project_root })
     let sources = driver_discover_sources(inputs) catch { return "" }
     defer driver_sources_destroy(sources)
     let root = sources.project_root
