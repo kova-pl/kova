@@ -394,6 +394,8 @@ with Path(sys.argv[3]).open(encoding="utf-8") as portable:
             # and by-value aggregates can depend on the original C ABI.
             signature = re.sub(r"\bzeroext i1\b", "i1", signature)
             signature = re.sub(r"\bi1(?: noundef)? zeroext\b", "i1", signature)
+            signature = re.sub(r"\bzeroext (i(?:8|16))\b", r"\1", signature)
+            signature = re.sub(r"\b(i(?:8|16))(?: noundef)? zeroext\b", r"\1", signature)
             if re.search(r"\b(byval|sret|inalloca|signext|zeroext)\b|[%{}\[\]]", signature):
                 sys.exit(f"error: target-dependent seed declaration: {line}")
 PYTHON
