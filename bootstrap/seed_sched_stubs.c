@@ -125,6 +125,45 @@ int32_t keel_sl_sched_wait_idle(keel_sl_sched_t* sched, int64_t deadline) {
 void keel_sl_record_stackful_fallback(void) { abort(); }
 
 void kova_sl_wait_wake(void* task, int32_t status) { (void)task; (void)status; abort(); }
+void kova_sl_note_suspend(void) { abort(); }
+int32_t kova_sl_wait_finish_stackless(void* state, void* op, bool timed_out, bool canceled) {
+    (void)state; (void)op; (void)timed_out; (void)canceled;
+    abort();
+}
+int32_t kova_sl_wait_abort_stackless(void* state, void* op) {
+    (void)state; (void)op;
+    abort();
+}
+void kova_sl_rwlock_republish_exclusive(void* rw) { (void)rw; abort(); }
+int32_t keel_singleflight_finish_stackless(void* call_addr, int32_t status,
+                                           void** token_out, int64_t* value_out,
+                                           bool* shared_out) {
+    (void)call_addr; (void)status; (void)token_out; (void)value_out; (void)shared_out;
+    abort();
+}
+void keel_singleflight_commit(void* token, void* flight, int64_t value, bool success) {
+    (void)token; (void)flight; (void)value; (void)success;
+    abort();
+}
+int32_t kova_vscope_join_arm_stackless(int64_t scope, void* op, void* ctx, void* state,
+                                       uint64_t* out_deadline, int32_t* out_phase,
+                                       int32_t* out_result) {
+    (void)scope; (void)op; (void)ctx; (void)state;
+    (void)out_deadline; (void)out_phase; (void)out_result;
+    abort();
+}
+int32_t kova_vscope_join_complete_stackless(int64_t scope, int32_t status, int32_t phase,
+                                            void* op, void* ctx, void* state,
+                                            uint64_t* out_deadline, int32_t* out_phase,
+                                            int32_t* out_result) {
+    (void)scope; (void)status; (void)phase; (void)op; (void)ctx; (void)state;
+    (void)out_deadline; (void)out_phase; (void)out_result;
+    abort();
+}
+int32_t kova_http_shutdown_wait_finish(void* stop, int32_t status) {
+    (void)stop; (void)status;
+    abort();
+}
 void kova_sl_read_stats(keel_sl_sched_t* sched, keel_sl_stats_t* stats, bool global) {
     (void)global;
     if (sched) abort();
