@@ -2072,8 +2072,22 @@ int main(void) {
         test_https(&certs, "localhost", certs.ca, true);
         test_https(&certs, "localhost", certs.other, false);
         test_https(&certs, "wrong.localhost", certs.ca, false);
+#ifdef _WIN32
+        require(_putenv_s("KOVA_TLS_DEBUG_TIMEOUT", "1") == 0,
+                "enable TLS timeout diagnostics");
+#else
+        require(setenv("KOVA_TLS_DEBUG_TIMEOUT", "1", 1) == 0,
+                "enable TLS timeout diagnostics");
+#endif
         test_https_send_partial_write_refresh(&certs, false);
         test_https_send_partial_write_refresh(&certs, true);
+#ifdef _WIN32
+        require(_putenv_s("KOVA_TLS_DEBUG_TIMEOUT", "") == 0,
+                "disable TLS timeout diagnostics");
+#else
+        require(unsetenv("KOVA_TLS_DEBUG_TIMEOUT") == 0,
+                "disable TLS timeout diagnostics");
+#endif
         test_https_send_stalled_timeout(&certs);
         test_https_send_idle_disabled(&certs);
         test_https_send_empty_parts(&certs);
