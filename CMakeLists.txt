@@ -264,7 +264,7 @@ if(NOT _kova_seed_result STREQUAL "0")
     message(FATAL_ERROR "Bootstrap seed resolution failed: ${_kova_seed_error}")
 endif()
 string(JSON _kova_seed_bitcode GET "${_kova_seed_paths}" bitcode)
-string(JSON _kova_seed_kir GET "${_kova_seed_paths}" kir)
+string(JSON _kova_seed_cbpir GET "${_kova_seed_paths}" cbpir)
 if(KEEL_BOOTSTRAP_SEED STREQUAL _kova_seed_default)
     # Keep the cache entry unchanged so subsequent configurations re-resolve it.
     set(KEEL_BOOTSTRAP_SEED "${_kova_seed_bitcode}")
@@ -3081,7 +3081,7 @@ install(FILES runtime/atomic.kova DESTINATION core)
 install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.kova")
 install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.kova" PATTERN "*.def")
 install(DIRECTORY runtime/abi/include/keel/runtime DESTINATION include/keel)
-install(FILES "${_kova_seed_bitcode}" "${_kova_seed_kir}"
+install(FILES "${_kova_seed_bitcode}" "${_kova_seed_cbpir}"
     "${_kova_seed_manifest}" DESTINATION bootstrap)
 
 # Several test fixtures use the native SDK's C++ compiler.
