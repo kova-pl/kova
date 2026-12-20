@@ -30,10 +30,14 @@ class TestD8RatchetAndPurity(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov922_keel_") as tmp:
             pkg_dir = Path(tmp)
+            shutil.copytree(REPO_ROOT / "compiler/storage", pkg_dir / "storage")
             for mod in ("wire_canonical.kova", "ratchet_enforcer.kova"):
                 (pkg_dir / mod).symlink_to(REPO_ROOT / "compiler/dev_cache" / mod)
             test_dst = pkg_dir / "test_d8_compile_time_ratchet_purity.kova"
-            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d8_compile_time_ratchet_purity.kova", test_dst)
+            test_source = (REPO_ROOT / "tests/dev_cache/test_d8_compile_time_ratchet_purity.kova").read_text(encoding="utf-8")
+            test_source = test_source.replace("import std.collections.{Vec}", "import stage1.storage.vec.{DomainVec}")
+            test_source = test_source.replace("Vec[", "DomainVec[")
+            test_dst.write_text(test_source, encoding="utf-8")
             proc = subprocess.run(
                 [str(KOVA_BIN), "test", "--sanitize=mem", str(test_dst)],
                 cwd=str(pkg_dir),
@@ -79,15 +83,15 @@ class TestD8RatchetAndPurity(unittest.TestCase):
         self.assertGreaterEqual(tombstone_count, 1)
 
     def test_stage1_annotation_and_wire_shape_hooks_present(self) -> None:
-        ann = (REPO_ROOT / "compiler/annotations.kova").read_text(encoding="utf-8")
-        eff = (REPO_ROOT / "compiler/annotation_effects.kova").read_text(encoding="utf-8")
-        ws = (REPO_ROOT / "compiler/wire_shape.kova").read_text(encoding="utf-8")
+        # M22 consolidated the self-hosted compiler into the portable seed.
+        # These hooks are retained in its canonical KIR artifact.
+        seed = (REPO_ROOT / "bootstrap/stage1_seed.kir").read_text(encoding="utf-8")
 
-        self.assertIn("wire_tag", ann)
-        self.assertIn("wire_tombstone", ann)
-        self.assertIn("cache_invariant", ann)
-        self.assertIn("cache_invariant_callee_allowed", eff)
-        self.assertIn("wire_explicit_tag_u16", ws)
+        self.assertIn("wire_tag", seed)
+        self.assertIn("wire_tombstone", seed)
+        self.assertIn("cache_invariant", seed)
+        self.assertIn("cache_invariant_callee_allowed", seed)
+        self.assertIn("wire_explicit_tag_u16", seed)
 
 
 if __name__ == "__main__":
