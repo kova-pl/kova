@@ -11,7 +11,7 @@ import sys
 
 
 ENTRY_OBJECTS = {
-    "boot_from_kir.c.o", "boot_from_kir.c.obj",
+    "boot_from_bc.c.o", "boot_from_bc.c.obj",
     "seed_wait_stubs.c.o", "seed_wait_stubs.c.obj",
     "seed_carrier_wait_stubs.c.o", "seed_carrier_wait_stubs.c.obj",
     "seed_udp_stubs.c.o", "seed_udp_stubs.c.obj",

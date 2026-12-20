@@ -2019,7 +2019,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             target_compile_options(keel_bootstrap_wait_core PRIVATE /experimental:c11atomics)
         endif()
     endif()
-    add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
+    add_executable(kova-seed-boot bootstrap/boot_from_bc.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
         ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
         ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs} ${_keel_seed_io_inputs}
         ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs})
@@ -2838,7 +2838,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
         keel_toolchain_cache(runtime-core libkova_rt_core.a C
             INPUTS ${_kova_rt_cache_sources} ${_kova_rt_sources}
                 ${_kova_rt_producer} ${KEEL_PREBUILT_LLVM_BRIDGE} "${CMAKE_CURRENT_LIST_FILE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/boot_from_kir.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/boot_from_bc.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_wait_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_udp_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_carrier_wait_stubs.c"
