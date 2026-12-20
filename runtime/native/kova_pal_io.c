@@ -332,7 +332,7 @@ static int kqueue_filters(struct kevent* out, const kova_pal_poll_change* change
     for (uint32_t bit = KEEL_REACTOR_READ; bit <= KEEL_REACTOR_WRITE; bit <<= 1) {
         if (!(change->events & bit)) continue;
         unsigned flags = remove ? EV_DELETE | EV_RECEIPT :
-            (change->enabled & bit ? EV_ENABLE : EV_ADD | EV_DISPATCH);
+            (change->enabled & bit ? EV_ADD | EV_ENABLE | EV_DISPATCH : EV_ADD | EV_DISPATCH);
         EV_SET(&out[count], (uintptr_t)change->fd,
             bit == KEEL_REACTOR_READ ? EVFILT_READ : EVFILT_WRITE, flags, 0, 0, (void*)change->generation);
         ++count;
