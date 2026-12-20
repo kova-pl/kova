@@ -7,7 +7,7 @@ import host_platform
 import runtime_abi
 import stage1.storage.vec.{DomainVec}
 import std.crypto.{sha256_hex}
-import std.text.{contains, replace_all, starts_with}
+import std.text.{contains, ends_with, replace_all, starts_with}
 
 pub struct FlightStats {
     pub hits: i64,
@@ -89,10 +89,29 @@ pub fn flight_key(req: DaemonRequest, path: String) -> String {
     defer inputs.drop()
     let project_root = driver_find_project_root(path)
     inputs.push(if project_root == "" { path } else { project_root })
-    let sources = driver_discover_sources(inputs) catch { return "" }
+    let sources = driver_discover_sources(inputs) catch {
+        // A directory fallback has no content to hash. Disabling coalescing
+        // keeps distinct unreadable or undiscovered graphs from colliding.
+        if !ends_with(path, ".kova") { return "" }
+        let source = driver_tool_read(path) catch { return "" }
+        let parts = DomainVec[String].new()
+        defer parts.drop()
+        parts.push("daemon-singleflight-fallback")
+        parts.push(req.compiler_digest)
+        parts.push(host_os())
+        parts.push(host_arch())
+        parts.push(flight_normalize(path, path))
+        parts.push(sha256_hex(source))
+        flight_append_args(parts, req, path)
+        flight_append_env(parts, req, path)
+        let mut material = ""
+        for part in parts { material += i64_text(str_len(part)) + ":" + part + "\n" }
+        return sha256_hex(material)
+    }
     defer driver_sources_destroy(sources)
-    let root = sources.project_root
-    if root == "" { return "" }
+    let root = if sources.project_root != "" { sources.project_root } else {
+        if ends_with(path, ".kova") { host_path_dirname(path) } else { path }
+    }
     let parts = DomainVec[String].new()
     defer parts.drop()
     parts.push("daemon-singleflight-v2")
