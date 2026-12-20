@@ -356,15 +356,19 @@ PYTHON
 
 echo "[3/5] Configuring a clean build with the candidate bitcode seed..."
 STAGED_MANIFEST="$WORK_DIR/SEED_MANIFEST.txt"
-python3 - "$ROOT_DIR/bootstrap/SEED_MANIFEST.txt" "$STAGED_BC" "$STAGED_MANIFEST" <<'PYTHON'
+COMPILER_VER="$($BUILD_DIR/kova --version | awk '{print $2}')"
+python3 - "$ROOT_DIR/bootstrap/SEED_MANIFEST.txt" "$STAGED_BC" "$STAGED_MANIFEST" "$COMPILER_VER" <<'PYTHON'
 import hashlib
 from pathlib import Path
 import sys
 
-manifest, bitcode, output = map(Path, sys.argv[1:])
+manifest, bitcode, output = map(Path, sys.argv[1:4])
+compiler_version = sys.argv[4]
 data = bitcode.read_bytes()
 replacements = {"bitcode_bytes": str(len(data)),
-                "bitcode_sha256": hashlib.sha256(data).hexdigest()}
+                "bitcode_sha256": hashlib.sha256(data).hexdigest(),
+                "compiler_version": compiler_version,
+                "stage1_entry": "compiler/kova_s1.kova"}
 lines = []
 for line in manifest.read_text(encoding="utf-8").splitlines():
     key, sep, _ = line.partition("=")
