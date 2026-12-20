@@ -182,7 +182,8 @@ portable_libc = set("""
     exit abort copysign ilogb ldexp sqrt fabs floor ceil round trunc sin cos
     tan exp log pow fmod fma fmin fmax isnan isinf
 """.split())
-owned_symbol = re.compile(r"(?:keel|kova|rt)_[A-Za-z0-9_]+")
+runtime_aggregate_abi = {"keel_bytes_snapshot_text", "keel_str_copy_snapshot"}
+runtime_observation_scalars = {"kova_obs_emit", "kova_obs_manager"}
 rejected = {}
 with Path(sys.argv[1]).open(encoding="utf-8") as seed:
     for line_number, line in enumerate(seed, 1):
@@ -190,7 +191,9 @@ with Path(sys.argv[1]).open(encoding="utf-8") as seed:
         if not fields or fields[0] != "EXT":
             continue
         symbol = fields[1] if len(fields) > 1 else "<missing symbol>"
-        if symbol not in portable_libc and not owned_symbol.fullmatch(symbol):
+        if symbol in runtime_aggregate_abi or symbol in runtime_observation_scalars:
+            continue
+        if symbol not in portable_libc and "bool" not in fields[2:]:
             rejected.setdefault(symbol, line_number)
 
 if rejected:
@@ -275,92 +278,27 @@ if ! (cd "$ROOT_DIR" && \
 fi
 cp "$BUILD_DIR/stage2.cbpir" "$STAGED_CBPIR"
 cmp "$BUILD_DIR/stage2.cbpir" "$STAGED_CBPIR"
-RUNTIME_ENTRY="$WORK_DIR/seed_runtime_entry.kova"
-RUNTIME_LL_DIR="$WORK_DIR/runtime_ll"
-RUNTIME_SOURCE_DIR="$WORK_DIR/runtime_sources"
-mkdir -p "$RUNTIME_LL_DIR"
-python3 - "$ROOT_DIR" "$RUNTIME_ENTRY" "$RUNTIME_SOURCE_DIR" <<'PYTHON'
-from pathlib import Path
-import shutil
-import sys
-
-root, output, runtime_dir = map(Path, sys.argv[1:])
-packages = []
-for directory in (root / "runtime", root / "core"):
-    for source in sorted(directory.rglob("*.kova")):
-        if source.name.endswith("_wasm.kova") or source.name == "reactor_windows.kova":
-            continue
-        for line in source.read_text(encoding="utf-8").splitlines()[:20]:
-            if line.startswith("package "):
-                package = line.split()[1]
-                if package not in packages:
-                    packages.append(package)
-                if package.startswith("rt."):
-                    alias = runtime_dir / Path(*package[3:].split("."))
-                    alias = alias.with_suffix(".kova")
-                    alias.parent.mkdir(parents=True, exist_ok=True)
-                    if not alias.exists():
-                        shutil.copyfile(source, alias)
-                elif package == "core.atomic":
-                    alias = runtime_dir / "atomic.kova"
-                    if not alias.exists():
-                        shutil.copyfile(source, alias)
-                break
-output.write_text(
-    "package kova_seed_runtime\n" +
-    "".join(f"import {package}\n" for package in packages) +
-    "\nfn main() {}\n",
-    encoding="utf-8",
-)
-PYTHON
-if ! (cd "$ROOT_DIR" && \
-    KOVA_EMIT_LLVM_DIR="$RUNTIME_LL_DIR" \
-    KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1 \
-    KOVA_RUNTIME_DIR="$RUNTIME_SOURCE_DIR" \
-    KOVA_STD_DIR="$ROOT_DIR/std" \
-    KEEL_STD_DIR="$ROOT_DIR/std" \
-    KEEL_SOURCE_ROOT="$ROOT_DIR" \
-    "$BUILD_DIR/kova-stage2" check "$RUNTIME_ENTRY" \
-        --opt=0 --obs=off --self-link --emit-llvm \
-    > "$WORK_DIR/runtime-emit.log" 2>&1); then
-    tail -n 80 "$WORK_DIR/runtime-emit.log"
-    exit 1
-fi
 shopt -s nullglob
 PACKAGE_LL=("$SEED_LL_DIR"/*.ll)
-RUNTIME_PACKAGE_LL=("$RUNTIME_LL_DIR"/*.ll)
 shopt -u nullglob
-if (( ${#PACKAGE_LL[@]} == 0 || ${#RUNTIME_PACKAGE_LL[@]} == 0 )); then
+if (( ${#PACKAGE_LL[@]} == 0 )); then
     echo "error: compiler emitted no package LLVM modules" >&2
     exit 1
 fi
-package_offset=${#PACKAGE_LL[@]}
-python3 - "$SEED_LL_DIR" "$RUNTIME_LL_DIR" <<'PYTHON'
+# rt.sync.wait_core_exports intentionally collides with the private C stubs
+# linked by bootstrap/seed_wait_stubs.c. Keep its nine native exports out of
+# the portable seed and let the undefined keel_fn_ audit catch any dependency.
+python3 - "$SEED_LL_DIR" <<'PYTHON'
 from pathlib import Path
-import re
 import sys
 
-main_dir, runtime_dir = map(Path, sys.argv[1:])
-defined = set()
-definition = re.compile(r"^define .*@([\"A-Za-z0-9_.$-]+)\(", re.MULTILINE)
-for module in main_dir.glob("*.ll"):
-    defined.update(definition.findall(module.read_text(encoding="utf-8")))
-for module in runtime_dir.glob("*.ll"):
-    module_defined = definition.findall(module.read_text(encoding="utf-8"))
-    if defined.intersection(module_defined):
+for module in Path(sys.argv[1]).glob("*.ll"):
+    if "@keel_wait_core_init(" in module.read_text(encoding="utf-8"):
         module.unlink()
-    else:
-        defined.update(module_defined)
 PYTHON
 shopt -s nullglob
-RUNTIME_PACKAGE_LL=("$RUNTIME_LL_DIR"/*.ll)
-shopt -u nullglob
-runtime_index=0
-for package_ll in "${RUNTIME_PACKAGE_LL[@]}"; do
-    mv "$package_ll" "$SEED_LL_DIR/pkg_$(printf '%04d' "$((package_offset + runtime_index))").ll"
-    runtime_index=$((runtime_index + 1))
-done
 PACKAGE_LL=("$SEED_LL_DIR"/*.ll)
+shopt -u nullglob
 NEUTRALIZED_LL=()
 for package_ll in "${PACKAGE_LL[@]}"; do
     neutralized="$WORK_DIR/neutralized_$(basename "$package_ll")"
@@ -377,14 +315,18 @@ import re
 import sys
 
 root = sys.argv[1].encode()
-# These declarations are runtime ABI boundaries. The snapshot functions use
-# the aggregate-return contract declared by rt_types.h, and the observation
-# sinks use the uint16_t/uint8_t scalar contract from kova_obs.h and the
-# matching pure-Kova export. They are deliberately kept separate from the
-# target-independent package declarations resolved by llvm-link.
-runtime_aggregate_abi = {"keel_bytes_snapshot_text", "keel_str_copy_snapshot", "kova_core_build_id"}
+# These declarations are the only non-portable runtime ABI boundaries retained
+# by the portable seed. Snapshot functions return the 32-byte snapshot aggregate
+# through sret on every supported 64-bit target. Observation sinks use scalar
+# uint16_t/uint8_t C ABI values.
+runtime_aggregate_abi = {"keel_bytes_snapshot_text", "keel_str_copy_snapshot"}
 runtime_observation_scalars = {"kova_obs_emit", "kova_obs_manager"}
-owned_symbol = re.compile(r"(?:keel|kova|rt)_[A-Za-z0-9_]+")
+portable_libc = set("""
+    malloc calloc realloc free memcpy memmove memset memcmp memchr strlen strcmp
+    strncmp strchr strrchr fopen fclose fread fwrite fseek ftell fflush fputs getenv
+    exit abort copysign ilogb ldexp sqrt fabs floor ceil round trunc sin cos
+    tan exp log pow fmod fma fmin fmax isnan isinf
+""".split())
 for name in sys.argv[2:]:
     if root in Path(name).read_bytes():
         sys.exit(f"error: checkout path leaked into {name}")
@@ -401,17 +343,23 @@ with Path(sys.argv[3]).open(encoding="utf-8") as portable:
         if line.startswith("declare ") and "@llvm." not in line:
             symbol_match = re.search(r"@([A-Za-z0-9_]+)\(", line)
             symbol = symbol_match[1] if symbol_match else ""
-            if owned_symbol.fullmatch(symbol):
-                continue
             signature = line.split(" #", 1)[0]
             # C bool carries one bit on all seed hosts. Other extensions
             # and by-value aggregates can depend on the original C ABI.
             signature = re.sub(r"\bzeroext i1\b", "i1", signature)
             signature = re.sub(r"\bi1(?: noundef)? zeroext\b", "i1", signature)
-            signature = re.sub(r"\bzeroext (i(?:8|16))\b", r"\1", signature)
-            signature = re.sub(r"\b(i(?:8|16))(?: noundef)? zeroext\b", r"\1", signature)
+            if symbol in runtime_aggregate_abi:
+                if "sret(%struct.BytesTextSnapshot)" not in signature:
+                    sys.exit(f"error: invalid snapshot aggregate declaration: {line}")
+                continue
+            if symbol in runtime_observation_scalars:
+                if not re.search(r"\bi(?:8|16)\b", signature):
+                    sys.exit(f"error: invalid observation scalar declaration: {line}")
+                continue
             if re.search(r"\b(byval|sret|inalloca|signext|zeroext)\b|[%{}\[\]]", signature):
                 sys.exit(f"error: target-dependent seed declaration: {line}")
+            if symbol not in portable_libc and not re.search(r"\bi1\b", signature):
+                sys.exit(f"error: unapproved portable seed declaration: {line}")
 PYTHON
 
 echo "[3/5] Configuring a clean build with the candidate bitcode seed..."
