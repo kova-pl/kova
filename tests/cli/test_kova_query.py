@@ -1,6 +1,8 @@
 """Exercise the generated index, native lookup, and the published examples."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -245,7 +248,12 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
         self.assertNotIn(b"std.obs.counter:", data)
         self.assertNotIn(b"std.obs.Counter", symbols)
         self.assertNotIn(b"e:std.obs.counter", symbols)
-        self.assertIn(len(index["records"]), range(12, 19))
+        recipe_records = [r for r in index["records"] if r[0].get("kind") == "recipe"]
+        diag_records = [r for r in index["records"] if r[0].get("kind") == "diagnostic"]
+        self.assertIn(len(recipe_records), range(12, 19))
+        self.assertGreaterEqual(len(diag_records), 200)
+        self.assertIn("x:e0925", index["directory"])
+        self.assertIn("x:kov-perf-001", index["directory"])
 
     def test_directory_keys_and_same_version_fingerprint(self):
         for key in ['e:é', 'e:"quote', 'e:back\\slash', 'e:control\n']:
@@ -338,7 +346,7 @@ class KovaQueryTests(unittest.TestCase):
         self.assertEqual(envelope["suggestions"], [])
         self.assertEqual(envelope["version"], json.loads(find_file(INDEX_NAME).read_bytes())["version"])
         row, = envelope["results"]
-        self.assertEqual(set(row), {"symbol", "kind", "module", "scope", "stability", "file", "line", "card"})
+        self.assertEqual(set(row) - {"cost"}, {"symbol", "kind", "module", "scope", "stability", "file", "line", "card"})
         self.assertEqual(row["stability"], "stable")
         card = row["card"]
         self.assertEqual(set(card), {"import", "constructor", "cleanup", "members", "example", "fields", "total_members"})
@@ -505,6 +513,97 @@ class KovaQueryTests(unittest.TestCase):
         print(f"Recall@2={recall:.4f} MRR@2={mrr:.4f}")
         self.assertGreaterEqual(recall, 0.95)
         self.assertGreaterEqual(mrr, 0.90)
+
+
+    def test_v2_structured_cost_metadata(self):
+        # Structured cost metadata is a backward-compatible schema_version: 2 extension.
+        layout = self.query_json("std.alloc.Layout")
+        self.assertEqual(layout["schema_version"], 2)
+        row = layout["results"][0]
+        self.assertEqual(row["cost"]["alloc"], "no_alloc")
+        self.assertEqual(row["cost"]["suspend"], "no_suspend")
+        self.assertIn("pure", row["cost"]["effects"])
+        self.assertEqual(row["cost"]["complexity"], "O(1)")
+        backoff = self.query_json("x.resilience.backoff_delay_ms")["results"][0]
+        self.assertEqual(backoff["cost"]["alloc"], "no_alloc")
+        self.assertEqual(backoff["cost"]["complexity"], "O(min(attempt, 63))")
+        recipe = self.query_json("--recipe", "io.read_exact")
+        self.assertEqual(recipe["schema_version"], 2)
+        self.assertEqual(recipe["results"][0]["cost"]["alloc"], "no_alloc")
+        agent = self.run_query("std.alloc.Layout", "--format=agent").stdout.decode()
+        self.assertIn("cost=alloc:no_alloc", agent)
+        self.assertIn("complexity:O(1)", agent)
+
+    def test_cost_complexity_with_pipes_round_trips_in_all_formats(self):
+        symbol = "std.math.gcd_i64"
+        cost = {
+            "alloc": "no_alloc",
+            "suspend": "no_suspend",
+            "effects": ["pure"],
+            "complexity": "O(log(min(|a|,|b|)))",
+        }
+        for schema, flags in ((2, ()), (3, ("--schema=3",))):
+            with self.subTest(schema=schema):
+                answer = self.query_json(symbol, *flags)
+                self.assertEqual(answer["schema_version"], schema)
+                self.assertEqual(answer["results"][0]["symbol"], symbol)
+                self.assertEqual(answer["results"][0]["cost"], cost)
+        agent = self.run_query(symbol, "--format=agent").stdout.decode().splitlines()
+        self.assertIn("cost=alloc:no_alloc,suspend:no_suspend,effects:pure,"
+                      "complexity:O(log(min(|a|,|b|)))", agent)
+
+    def test_error_code_and_bilingual_symptom_retrieval(self):
+        for flag_args, expected_code in (
+            (("--error", "E0925"), "E0925"),
+            (("--error", "e0712"), "E0712"),
+            (("--error", "borrow_escape"), "E0712"),
+            (("--error", "KOV-PERF-001"), "KOV-PERF-001"),
+            (("--error", "W0101"), "W0101"),
+            (("E0925",), "E0925"),
+            (("E0712",), "E0712"),
+            (("KOV-PERF-001",), "KOV-PERF-001"),
+        ):
+            with self.subTest(args=flag_args):
+                ans = self.query_json(*flag_args)
+                self.assertEqual(ans["schema_version"], 2)
+                self.assertEqual(ans["layer"], "l2")
+                row = ans["results"][0]
+                self.assertEqual(row["kind"], "diagnostic")
+                self.assertEqual(row["code"], expected_code)
+                self.assertTrue(row["invariant"] and row["wrong"] and row["right"])
+        # Bilingual EN/ZH symptom retrieval via --problem / --intent
+        symptom_cases = (
+            ("E0925", "私有内部导入 std.internal"),
+            ("E0925", "internal private import boundary"),
+            ("E0712", "借用逃逸 视图生命周期"),
+            ("E0712", "borrow escape view lifetime"),
+            ("E0121", "legacy error union syntax"),
+            ("E0725", "废弃 挂起 注解 may_suspend"),
+            ("KOV-PERF-001", "大参数拷贝 热路径性能"),
+        )
+        for expected_code, prompt in symptom_cases:
+            with self.subTest(prompt=prompt):
+                results = self.query_json("--problem", prompt)["results"]
+                codes = [r.get("code") for r in results[:2]]
+                self.assertIn(expected_code, codes, f"{prompt} -> {codes}")
+
+    def test_bilingual_and_error_p95_latency(self):
+        queries = (
+            ("--intent", "零拷贝内存写入器"),
+            ("--intent", "retry with backoff"),
+            ("--problem", "借用逃逸 视图生命周期"),
+            ("--error", "E0925"),
+            ("std.alloc.Layout",),
+        )
+        in_proc_ms = []
+        for args in queries:
+            for _ in range(5):
+                result = self.run_query(*args, "--json", "--timings")
+                self.assertRegex(result.stderr, rb"^lookup-ns=[1-9]\d*\r?\n$")
+                in_proc_ms.append(int(result.stderr.split(b"=")[1]) / 1_000_000.0)
+        in_proc_ms.sort()
+        p95 = in_proc_ms[int(0.95 * (len(in_proc_ms) - 1))]
+        self.assertLess(p95, 30.0, f"in-process P95 {p95:.3f}ms exceeded 30ms")
 
     def test_external_recipes(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -867,6 +966,34 @@ class KovaQueryTests(unittest.TestCase):
     def compiler_env():
         return dict(os.environ, KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std"),
                     KEEL_INSTALLED_ROOT=str(ROOT))
+
+    def test_index_publication_rejects_a_nonexistent_example_method(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "compiler").mkdir()
+            shutil.copy(ROOT / "compiler/kova_s1.kova", root / "compiler/kova_s1.kova")
+            rows = {"d:std.collections": [{"symbol": "std.collections.Vec", "module": "std.collections",
+                                          "kind": "struct", "stability": "stable"}]}
+            examples = {("import std.collections.{Vec}",
+                         "let v = Vec[i64].new(); defer v.drop(); v.missing_query_example()")}
+            argv = ["generate_std_query_index.py", "--root", str(root)]
+            out = root / "index"
+            errors = io.StringIO()
+            verify = generator.verify_doc_examples
+            with patch.object(generator, "build_rows", return_value=(rows, examples)), \
+                    patch.object(generator, "verify_doc_examples",
+                                 side_effect=lambda _, compiler, data: verify(ROOT, compiler, data)):
+                with patch.object(sys, "argv", [*argv, "--update-fingerprints"]):
+                    generator.main()
+                with patch.object(sys, "argv", [*argv, "--out", str(out / INDEX_NAME),
+                                               "--doc-examples", str(out / EXAMPLES_NAME),
+                                               "--compiler", str(BIN)]), redirect_stderr(errors):
+                    with self.assertRaises(SystemExit) as failed:
+                        generator.main()
+            self.assertEqual(failed.exception.code, 2)
+            self.assertIn("E0201", errors.getvalue())
+            self.assertIn("missing_query_example", errors.getvalue())
+            self.assertFalse(out.exists())
 
     def test_published_examples_pass_native_doc_runner(self):
         # The native runner checks each module in a separate compiler process.
