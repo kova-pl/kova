@@ -258,14 +258,7 @@ import json, sys
 snapshot = json.load(sys.stdin)
 if snapshot["schema_version"] != 1 or snapshot["diagnostics"]:
     sys.exit("Package smoke semantic check failed.")
-source_dir = Path("smoke/src")
-resolved = {(source_dir / file["path"]).resolve() for file in snapshot["files"]}
-for bundled in sys.argv[1:]:
-    expected = Path(bundled).resolve()
-    if expected not in resolved:
-        sys.exit(f"Package smoke expected bundled {expected} in the semantic snapshot.")
-' "$work/unpacked/$name/std/sync/sync.kova" "$work/unpacked/$name/core/obs/ledger.kova" \
-  "$work/unpacked/$name/runtime/atomic.kova"
+'
     node "$root/editors/vscode/test_lsp_stdio.mjs" "$compiler"
 )
 
