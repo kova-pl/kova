@@ -940,6 +940,7 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
         if (ins.opcode == CBPIR_OP_BOX_OP && ins.op2 == CBPIR_BOX_FREE) {
             PirVal v{};
             if (!targs.empty() && !eval_val(fctx, targs[0].payload, v, err)) return false;
+            if (is_block_terminated()) { out = {}; return true; }
             llvm::Value* p = v.v->getType()->isPointerTy() ? v.v : builder_.CreateIntToPtr(v.v, types_.ptr_type());
             create_coerced_call(free_fn, {p});
             out = {};
@@ -948,6 +949,7 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
         if (ins.opcode == CBPIR_OP_BOX_OP && ins.op2 == CBPIR_BOX_ALLOC) {
             PirVal v{};
             if (!targs.empty() && !eval_val(fctx, targs[0].payload, v, err)) return false;
+            if (is_block_terminated()) { out = {}; return true; }
             PirTypeLayout vl{};
             if (!types_.get_layout(v.type_id, vl, err)) return false;
             llvm::Value* p = create_coerced_call(malloc_fn, {llvm::ConstantInt::get(types_.word_type(), std::max<uint64_t>(1u, vl.size))});
@@ -964,6 +966,7 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
         uint32_t tid = (targs[0].tag == CBPIR_XTAG_TYPE) ? targs[0].payload : ins.type_id;
         PirVal val{};
         if (!eval_val(fctx, targs[1].payload, val, err)) return false;
+        if (is_block_terminated()) { out = {}; return true; }
         PirTypeLayout tl{};
         if (!types_.get_layout(tid, tl, err)) return false;
         llvm::Type* ty = types_.get_type(tid, err);

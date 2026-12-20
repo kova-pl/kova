@@ -11,11 +11,6 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
 
-LLVM_MODES = (
-    ("--backend=llvm", "--verify-llvm", "--opt=0"),
-    ("--backend=llvm", "--verify-llvm", "--opt=2"),
-)
-
 
 def extract_function_ir(ir: str, fn_suffix: str) -> str:
     pattern = rf'(?ms)^define [^\n]*@[^\n(]*{re.escape(fn_suffix)}"?\([^\n]*\n(.*?)^\}}'
@@ -51,6 +46,9 @@ import stage1.pir.pir_coro_frame.{
 }
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_live_bytes() -> i64
 
 fn prim_ty(kind: u8) -> CbpirType {
     return CbpirType {
@@ -295,7 +293,17 @@ fn run_plan_case(fn_name: String, base_defers: i64, extra_kind: i64, mixed: bool
 }
 
 fn expect_overflow(name: String, extra_kind: i64) -> Result[void, String] {
+    let handles_before = unsafe { keel_rt_audit_live_handles() }
+    let bytes_before = unsafe { keel_rt_audit_live_bytes() }
     let res = run_plan_case(name, CORO_MAX_CLEANUP_SITES, extra_kind, false)
+    let handles_after = unsafe { keel_rt_audit_live_handles() }
+    let bytes_after = unsafe { keel_rt_audit_live_bytes() }
+    if handles_after != handles_before {
+        return Err("overflow leaked handles for " + name + ": before=" + fmt_i64(handles_before) + " after=" + fmt_i64(handles_after))
+    }
+    if bytes_after != bytes_before {
+        return Err("overflow leaked bytes for " + name + ": before=" + fmt_i64(bytes_before) + " after=" + fmt_i64(bytes_after))
+    }
     if let Ok(cnt) = res {
         return Err("expected overflow error for " + name + ", got Ok(" + fmt_i64(cnt) + ")")
     }
@@ -347,11 +355,11 @@ ALLOC_OOM_CBPIR_DRIVER = """\
 package r37_alloc_oom_cbpir_driver
 
 import stage1.pir.cbpir_format.{
-    CBPIR_BLKF_ENTRY, CBPIR_BOX_ALLOC, CBPIR_CHAN_PACK, CBPIR_NONE, CBPIR_OP_BOX_OP,
-    CBPIR_OP_CHANNEL_OP, CBPIR_OP_RETURN, CBPIR_OP_VAR, CBPIR_TYF_STRUCT_C,
-    CBPIR_TY_I64, CBPIR_TY_STRUCT, CBPIR_TY_VOID, CBPIR_XTAG_TYPE, CBPIR_XTAG_VALUE,
-    CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod,
-    CbpirType,
+    CBPIR_BLKF_ENTRY, CBPIR_BOX_ALLOC, CBPIR_BOX_FREE, CBPIR_CHAN_PACK, CBPIR_NONE,
+    CBPIR_OP_BOX_OP, CBPIR_OP_CHANNEL_OP, CBPIR_OP_IF_EXPR, CBPIR_OP_RETURN,
+    CBPIR_OP_VAR, CBPIR_TYF_STRUCT_C, CBPIR_TY_BOOL, CBPIR_TY_I64, CBPIR_TY_STRUCT,
+    CBPIR_TY_VOID, CBPIR_XTAG_TYPE, CBPIR_XTAG_VALUE, CbpirBlock, CbpirField,
+    CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
 }
 import stage1.pir.cbpir_verify.{cbpir_verify}
 import stage1.llvm_ir_lower.{LilLowerOptions, LilTarget, lil_lower_pir_blob_to_ll}
@@ -369,6 +377,7 @@ fn build_and_lower() -> Result[String, String] {
     defer pool.destroy()
 
     let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_bool = pool.intern_type("bool", prim_ty(CBPIR_TY_BOOL))?
     let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
 
     // 16-byte struct (> 8 bytes) so CBPIR_CHAN_PACK takes the boxed malloc path.
@@ -385,11 +394,15 @@ fn build_and_lower() -> Result[String, String] {
         extra_start: pair_fstart, extra_len: 2,
     })?
 
+    let s_cond = pool.intern_sym("cond")?
     let s_x = pool.intern_sym("x")?
     let s_p = pool.intern_sym("p")?
     let s_fn_box = pool.intern_sym("r37_box_alloc_i64")?
     let s_fn_chan_boxed = pool.intern_sym("r37_chan_pack_boxed")?
     let s_fn_chan_inline = pool.intern_sym("r37_chan_pack_unboxed")?
+    let s_fn_box_div = pool.intern_sym("r37_box_alloc_diverging")?
+    let s_fn_chan_div = pool.intern_sym("r37_chan_pack_diverging")?
+    let s_fn_free_div = pool.intern_sym("r37_box_free_diverging")?
 
     // ------------------------------------------------------------------
     // Function 0: r37_box_alloc_i64(x: i64) -> i64
@@ -515,6 +528,210 @@ fn build_and_lower() -> Result[String, String] {
         decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
     })
 
+    // ------------------------------------------------------------------
+    // Function 3: r37_box_alloc_diverging(cond: bool, x: i64) -> i64
+    //   CBPIR_BOX_ALLOC whose operand is a both-branch-returning IF_EXPR.
+    // ------------------------------------------------------------------
+    let p3_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_cond, type_id: t_bool, align: 1, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_x, type_id: t_i64, align: 8, flags: 0 })
+    let box_div_es = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(4)?
+
+    let f3_inst_start = builtin.truncate[u32](pool.insts.len())
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_bool,
+        op0: s_cond, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_VAR, flags: 0, result_id: 1, type_id: t_i64,
+        op0: s_x, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+        op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+        op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_IF_EXPR, flags: 0, result_id: 4, type_id: t_i64,
+        op0: 0, op1: 1, op2: 2, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_BOX_OP, flags: 0, result_id: 5, type_id: t_i64,
+        op0: box_div_es, op1: 2, op2: CBPIR_BOX_ALLOC, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+        op0: 5, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    let f3_blk_start = builtin.truncate[u32](pool.blocks.len())
+    let f3_b0 = pool.push_extra(6)?
+    let f3_b1 = pool.push_extra(2)?
+    let f3_b2 = pool.push_extra(3)?
+    pool.blocks.push(CbpirBlock {
+        insts_start: f3_b0, insts_len: 1, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY,
+    })
+    pool.blocks.push(CbpirBlock {
+        insts_start: f3_b1, insts_len: 1, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: 0,
+    })
+    pool.blocks.push(CbpirBlock {
+        insts_start: f3_b2, insts_len: 1, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn_box_div, link_sym: s_fn_box_div, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: p3_start, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 3, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 3, blocks_start: f3_blk_start, blocks_len: 3,
+        insts_start: f3_inst_start, insts_len: 7,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+    })
+
+    // ------------------------------------------------------------------
+    // Function 4: r37_chan_pack_diverging(cond: bool, x: i64) -> i64
+    //   Boxed CBPIR_CHAN_PACK whose operand is a both-branch-returning IF_EXPR.
+    // ------------------------------------------------------------------
+    let p4_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_cond, type_id: t_bool, align: 1, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_x, type_id: t_i64, align: 8, flags: 0 })
+    let chan_div_es = pool.push_extra(CBPIR_XTAG_TYPE)?
+    let _ = pool.push_extra(t_pair)?
+    let _ = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(4)?
+
+    let f4_inst_start = builtin.truncate[u32](pool.insts.len())
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_bool,
+        op0: s_cond, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_VAR, flags: 0, result_id: 1, type_id: t_i64,
+        op0: s_x, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+        op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+        op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_IF_EXPR, flags: 0, result_id: 4, type_id: t_pair,
+        op0: 0, op1: 1, op2: 2, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_CHANNEL_OP, flags: 0, result_id: 5, type_id: t_i64,
+        op0: chan_div_es, op1: 4, op2: CBPIR_CHAN_PACK, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+        op0: 5, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    let f4_blk_start = builtin.truncate[u32](pool.blocks.len())
+    let f4_b0 = pool.push_extra(6)?
+    let f4_b1 = pool.push_extra(2)?
+    let f4_b2 = pool.push_extra(3)?
+    pool.blocks.push(CbpirBlock {
+        insts_start: f4_b0, insts_len: 1, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY,
+    })
+    pool.blocks.push(CbpirBlock {
+        insts_start: f4_b1, insts_len: 1, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: 0,
+    })
+    pool.blocks.push(CbpirBlock {
+        insts_start: f4_b2, insts_len: 1, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn_chan_div, link_sym: s_fn_chan_div, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: p4_start, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 4, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 4, blocks_start: f4_blk_start, blocks_len: 3,
+        insts_start: f4_inst_start, insts_len: 7,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+    })
+
+    // ------------------------------------------------------------------
+    // Function 5: r37_box_free_diverging(cond: bool, x: i64) -> i64
+    //   CBPIR_BOX_FREE whose operand is a both-branch-returning IF_EXPR.
+    // ------------------------------------------------------------------
+    let p5_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_cond, type_id: t_bool, align: 1, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_x, type_id: t_i64, align: 8, flags: 0 })
+    let free_div_es = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(4)?
+
+    let f5_inst_start = builtin.truncate[u32](pool.insts.len())
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_bool,
+        op0: s_cond, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_VAR, flags: 0, result_id: 1, type_id: t_i64,
+        op0: s_x, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+        op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+        op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_IF_EXPR, flags: 0, result_id: 4, type_id: t_i64,
+        op0: 0, op1: 1, op2: 2, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_BOX_OP, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+        op0: free_div_es, op1: 2, op2: CBPIR_BOX_FREE, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+        op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    let f5_blk_start = builtin.truncate[u32](pool.blocks.len())
+    let f5_b0 = pool.push_extra(5)?
+    let _ = pool.push_extra(6)?
+    let f5_b1 = pool.push_extra(2)?
+    let f5_b2 = pool.push_extra(3)?
+    pool.blocks.push(CbpirBlock {
+        insts_start: f5_b0, insts_len: 2, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY,
+    })
+    pool.blocks.push(CbpirBlock {
+        insts_start: f5_b1, insts_len: 1, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: 0,
+    })
+    pool.blocks.push(CbpirBlock {
+        insts_start: f5_b2, insts_len: 1, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn_free_div, link_sym: s_fn_free_div, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: p5_start, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 5, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 5, blocks_start: f5_blk_start, blocks_len: 3,
+        insts_start: f5_inst_start, insts_len: 7,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+    })
+
     let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
     defer blob.drop()
 
@@ -537,7 +754,7 @@ fn build_and_lower() -> Result[String, String] {
         return Err("O2 lowering/verifier failed: " + res_o2.diagnostic)
     }
 
-    return Ok(res_o0.ll)
+    return Ok(res_o0.ll + "\\n=== O2_IR ===\\n" + res_o2.ll)
 }
 
 fn main() -> i64 {
@@ -558,15 +775,15 @@ package r37_coro_defer_{defer_count}
 
 extern "C" fn keel_coro_yield()
 
-fn run_coro() -> i64 {{
-    let mut acc: i64 = 0
+fn run_coro(mut acc: i64) {{
 {defers}
     unsafe {{ keel_coro_yield() }}
-    return acc
 }}
 
 fn main() -> i64 {{
-    let _ = run_coro()
+    let mut acc: i64 = 0
+    run_coro(mut acc)
+    assert_eq(acc, {defer_count})
     return 0
 }}
 """
@@ -635,21 +852,21 @@ class CoroSafetyTests(unittest.TestCase):
 
     def _assert_malloc_null_trap_ir(self, fn_ir: str, fn_label: str) -> None:
         malloc_match = re.search(
-            r"(?m)^\s*(%[^\s=]+)\s*=\s*(?:tail\s+)?call\s+(?:noalias\s+)?ptr\s+@malloc\(",
+            r"(?m)^\s*(%[^\s=]+)\s*=\s*(?:tail\s+)?call\b[^\n]*\bptr\s+@malloc\(",
             fn_ir,
         )
         self.assertIsNotNone(malloc_match, f"Expected @malloc call in {fn_label}:\n{fn_ir}")
         ptr_reg = malloc_match.group(1)
 
         icmp_match = re.search(
-            rf"(?m)^\s*(%[^\s=]+)\s*=\s*icmp\s+eq\s+ptr\s+{re.escape(ptr_reg)},\s*null\b",
+            rf"(?m)^\s*(%[^\s=]+)\s*=\s*icmp\s+(eq|ne)\s+ptr\s+{re.escape(ptr_reg)},\s*null\b",
             fn_ir,
         )
         self.assertIsNotNone(
             icmp_match,
             f"Expected null check on {ptr_reg} in {fn_label}:\n{fn_ir}",
         )
-        cond_reg = icmp_match.group(1)
+        cond_reg, pred = icmp_match.group(1), icmp_match.group(2)
 
         br_match = re.search(
             rf"(?m)^\s*br\s+i1\s+{re.escape(cond_reg)},\s*label\s+%([^,\s]+),\s*label\s+%([^,\s]+)",
@@ -659,7 +876,10 @@ class CoroSafetyTests(unittest.TestCase):
             br_match,
             f"Expected conditional branch on {cond_reg} in {fn_label}:\n{fn_ir}",
         )
-        trap_label, ok_label = br_match.group(1), br_match.group(2)
+        if pred == "eq":
+            trap_label, ok_label = br_match.group(1), br_match.group(2)
+        else:
+            ok_label, trap_label = br_match.group(1), br_match.group(2)
 
         # Ensure ptrtoint / store do not happen before the null branch.
         before_br = fn_ir[: br_match.start()]
@@ -678,7 +898,7 @@ class CoroSafetyTests(unittest.TestCase):
         trap_body = extract_block_ir(fn_ir, trap_label)
         self.assertRegex(
             trap_body,
-            r"call\s+void\s+@keel_trap_with_kind\(\s*i32\s+(?:noundef\s+)?0,",
+            r"(?:tail\s+)?call\s+void\s+@keel_trap_with_kind\(\s*i32\s+(?:noundef\s+)?0,",
             f"Expected keel_trap_with_kind OOM call in trap block of {fn_label}:\n{trap_body}",
         )
         self.assertIn("unreachable", trap_body, f"Expected unreachable in trap block of {fn_label}:\n{trap_body}")
@@ -710,7 +930,8 @@ class CoroSafetyTests(unittest.TestCase):
 
     def test_coro_64_vs_65_defers_e2e_compile(self):
         flags = ("--backend=llvm", "--verify-llvm", "--opt=0", "--coro-mode=stackless")
-        self._build_ok(_make_coro_defer_source(64), flags, name="coro_64_defers")
+        exe64 = self._build_ok(_make_coro_defer_source(64), flags, name="coro_64_defers")
+        self._run_exe(exe64)
 
         res65, _ = self._run_build(_make_coro_defer_source(65), flags, name="coro_65_defers")
         self.assertNotEqual(
@@ -726,24 +947,38 @@ class CoroSafetyTests(unittest.TestCase):
         )
 
     def test_box_alloc_and_boxed_chan_pack_oom_trap_ir_and_verifier(self):
-        for flags in LLVM_MODES:
-            with self.subTest(flags=flags):
-                exe = self._build_ok(
-                    ALLOC_OOM_CBPIR_DRIVER,
-                    (*flags, "--self-link"),
-                    name="alloc_oom_driver",
-                )
-                ir = self._run_exe(exe)
+        exe = self._build_ok(
+            ALLOC_OOM_CBPIR_DRIVER,
+            ("--backend=llvm", "--verify-llvm", "--opt=0", "--self-link"),
+            name="alloc_oom_driver",
+        )
+        out = self._run_exe(exe)
+        parts = out.split("\n=== O2_IR ===\n")
+        self.assertEqual(len(parts), 2, f"Expected O0 and O2 IR separated by === O2_IR ===, got:\n{out[:500]}")
+        ir_o0, ir_o2 = parts[0], parts[1]
 
+        for opt_label, ir in (("O0", ir_o0), ("O2", ir_o2)):
+            with self.subTest(opt=opt_label):
                 fn_box = extract_function_ir(ir, "r37_box_alloc_i64")
-                self._assert_malloc_null_trap_ir(fn_box, "r37_box_alloc_i64")
+                self._assert_malloc_null_trap_ir(fn_box, f"r37_box_alloc_i64 ({opt_label})")
 
                 fn_chan_boxed = extract_function_ir(ir, "r37_chan_pack_boxed")
-                self._assert_malloc_null_trap_ir(fn_chan_boxed, "r37_chan_pack_boxed")
+                self._assert_malloc_null_trap_ir(fn_chan_boxed, f"r37_chan_pack_boxed ({opt_label})")
 
                 fn_chan_unboxed = extract_function_ir(ir, "r37_chan_pack_unboxed")
                 self.assertNotIn("@malloc", fn_chan_unboxed, fn_chan_unboxed)
                 self.assertNotIn("@keel_trap_with_kind", fn_chan_unboxed, fn_chan_unboxed)
+
+                fn_box_div = extract_function_ir(ir, "r37_box_alloc_diverging")
+                self.assertNotIn("@malloc", fn_box_div, fn_box_div)
+                self.assertNotIn("@keel_trap_with_kind", fn_box_div, fn_box_div)
+
+                fn_chan_div = extract_function_ir(ir, "r37_chan_pack_diverging")
+                self.assertNotIn("@malloc", fn_chan_div, fn_chan_div)
+                self.assertNotIn("@keel_trap_with_kind", fn_chan_div, fn_chan_div)
+
+                fn_free_div = extract_function_ir(ir, "r37_box_free_diverging")
+                self.assertNotIn("@free", fn_free_div, fn_free_div)
 
 
 if __name__ == "__main__":
