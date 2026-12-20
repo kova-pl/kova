@@ -1422,7 +1422,7 @@ Status keel_llvm_bridge_link_native(const keel_llvm_bridge_link_options* options
         std::vector<std::string> args{
             "ld64.lld", "-arch", triple.isAArch64() ? "arm64" : triple.getArchName().str(),
             "-platform_version", "macos", version.getAsString(), version.getAsString(),
-            "-arch_errors_fatal", shared ? "-dylib" : "-execute", "-o", linker_path(options->output_path)};
+            "-arch_errors_fatal", "-reproducible", shared ? "-dylib" : "-execute", "-o", linker_path(options->output_path)};
 #elif defined(_WIN32)
         if (!triple.isAArch64() && triple.getArch() != llvm::Triple::x86_64)
             return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "unsupported COFF host architecture");
