@@ -107,10 +107,10 @@ def verify_unused(
                                   f"fn {unused}() -> bool {{ return true }}"), encoding="utf-8")
     patched = directory / "patched.kir"
     clean = directory / "clean.kir"
-    _, phases, log = build(compiler, workspace, output, env, f"--emit-kir={patched}")
+    _, phases, log = build(compiler, workspace, output, env, f"--emit-cbpir={patched}")
     if phases["frontend_patch_hits"] != 1 or PROJECTION_HIT not in log:
         raise SystemExit("expected unused-signature cutoff\n" + log)
-    build(compiler, workspace, output, {**env, "KEEL_FRONTEND_CACHE": "0"}, f"--emit-kir={clean}")
+    build(compiler, workspace, output, {**env, "KEEL_FRONTEND_CACHE": "0"}, f"--emit-cbpir={clean}")
     if patched.read_bytes() != clean.read_bytes():
         raise SystemExit("projected frontend KIR differs from a full rebuild")
 

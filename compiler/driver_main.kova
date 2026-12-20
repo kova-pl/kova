@@ -56,11 +56,8 @@ fn driver_env_set(saved: DomainVec[DriverSavedEnv], name: String, value: String)
     return Ok(void)
 }
 
-// Keep legacy native consumers in sync while the public environment moves to KOVA_*.
-// Both names are saved so library calls restore the caller's environment exactly.
 fn driver_env_set_compat(saved: DomainVec[DriverSavedEnv], suffix: String, value: String) -> Result[void, String] {
     driver_env_set(saved, "KOVA_" + suffix, value)?
-    driver_env_set(saved, "KEEL_" + suffix, value)?
     return Ok(void)
 }
 
@@ -72,10 +69,10 @@ fn driver_env_restore(saved: DomainVec[DriverSavedEnv]) {
 
 fn driver_prepare_environment(mut plan: DriverCommandPlan, saved: DomainVec[DriverSavedEnv]) -> Result[DriverCommandPlan, String] {
     for suffix in ["KIR_LOCS", "SANITIZE_MEM", "SIM_ENABLED", "SIM_SHRINK", "SANITIZE_QUARANTINE", "SIM_SEED", "TRACK_ALLOC"] {
-        let value = match driver_env_get("KOVA_" + suffix) { Some(text) => Some(text), None => driver_env_get("KEEL_" + suffix) }
+        let value = driver_env_get("KOVA_" + suffix)
         if value.is_some() { driver_env_set_compat(saved, suffix, value ?? { "" })? }
     }
-    let mut mode = driver_option(plan, "--coro-mode") ?? { driver_env_get("KOVA_CORO_MODE") ?? { driver_env_get("KEEL_CORO_MODE") ?? { "auto" } } }
+    let mut mode = driver_option(plan, "--coro-mode") ?? { driver_env_get("KOVA_CORO_MODE") ?? { "auto" } }
     if mode != "stackful" && mode != "stackless" { mode = "auto" }
     if !driver_has_option(plan, "--coro-mode") { plan.options.push(DriverOption { name: "--coro-mode", value: mode }) }
     driver_env_set_compat(saved, "CORO_MODE", mode)?
@@ -87,7 +84,7 @@ fn driver_prepare_environment(mut plan: DriverCommandPlan, saved: DomainVec[Driv
         driver_env_set_compat(saved, "WASM_BRIDGE", if bridge == "none" { "cli:none" } else { "cli:full" })?
     }
     if ((target == "wasm32-unknown-unknown" || target == "wasm64-unknown-unknown" ||
-        target == "wasm32-wasip2" || target == "wasm32-unknown-wasip2") && (driver_has_option(plan, "--emit-kir") || chunks == "layered")) ||
+        target == "wasm32-wasip2" || target == "wasm32-unknown-wasip2") && (driver_has_option(plan, "--emit-cbpir") || chunks == "layered")) ||
         ((driver_option(plan, "--backend") == Some("direct") || driver_option(plan, "--backend") == Some("direct-strict")) && (plan.command == "build" || plan.command == "run" || plan.command == "test") && !starts_with(target, "wasm")) ||
         driver_has_option(plan, "--wasm-trace") || driver_option(plan, "--release-symbols") == Some("line-tables") ||
         driver_has_option(plan, "--verify-perf-lock") || driver_has_option(plan, "--obs-anchors") || driver_has_option(plan, "--probe") {
@@ -134,8 +131,8 @@ pub struct DriverServices {
     version: String,
     compiler: String,
     compile: fn(DriverCommandPlan, i64, i64) -> i64,
-    // Dispatch host tools and external keel-<tool> plugins using compiler,
-    // KOVA_TOOL_PATH (KEEL_TOOL_PATH fallback) and PATH. Owns their grammar, streams and child status;
+    // Dispatch host tools and external kova-<tool> plugins using compiler,
+    // KOVA_TOOL_PATH and PATH. Owns their grammar, streams and child status;
     // program_args contains the exact operands following the command.
     special: fn(DriverCommandPlan) -> i64,
     format: fn(String) -> String,
@@ -187,14 +184,14 @@ pub fn driver_usage() -> String {
         "  sysroot {build|verify|path} [--std-dir <dir>] [-o <path>] [--strict] [--json]\n" +
         "  dev <entry.kova|project> [--watch <dir>] [--hotpatch-sock <path>] [--restart] [--once] [--cycles <N>] [--json] [--socket <path>]\n" +
         "  lsp\n" +
-        "  <tool> [args...] (kova-<tool> beside compiler, in KOVA_TOOL_PATH (KEEL_TOOL_PATH fallback), or PATH)\n" +
+        "  <tool> [args...] (kova-<tool> beside compiler, in KOVA_TOOL_PATH, or PATH)\n" +
         "  help, --help, -h, --version\n" +
         "Sources: .kova; projects: mod.kova.\n" +
         "Optimization: -O0 (default), -O2, -O3, -Os, -Oz, --opt=0/2/3/s/z; --release defaults to -O3.\n" +
-        "Compiler options: --target=<triple>, --backend=llvm|direct (default llvm), --coro-mode=auto|stackful|stackless (KOVA_CORO_MODE, then KEEL_CORO_MODE fallback),\n" +
+        "Compiler options: --target=<triple>, --backend=llvm|direct (default llvm), --coro-mode=auto|stackful|stackless (KOVA_CORO_MODE),\n" +
         "  --global-cache-dir <dir>, -Dname[=value], --link-lib=<lib>, --system-libs, --eject-build,\n" +
         "  --dump-ast, --dump-ir, --emit-llvm, --emit-bmeta, --emit-sema-json, --emit-mgr-graph[=format],\n" +
-        "  --emit-kir <path>, --emit-cbpir <path>, --keep-obj <path>, --emit-analysis <path>, --analysis-filter <filter>,\n" +
+        "  --emit-cbpir <path>, --keep-obj <path>, --emit-analysis <path>, --analysis-filter <filter>,\n" +
         "  --timings, --time-report, --verify-llvm, --json, --format=json.\n" +
         "Build options: --emit-obj [--export-only], --emit-depfile <path>, --shared, --emit-c-header <path>,\n" +
         "  --release-symbols=none|line-tables, --timings-chrome <path>,\n" +
@@ -437,11 +434,11 @@ fn driver_bindgen(plan: DriverCommandPlan, services: DriverServices) -> i64 {
 // even when their special callback only implements built-in tools.
 fn driver_external_available(command: String, compiler: String) -> bool {
     let suffix = unsafe { host_executable_suffix() }
-    for prefix in ["kova-", "keel-"] {
+    for prefix in ["kova-"] {
         let name = prefix + command
         let beside = host_path_join(host_path_dirname(replace_all(compiler, "\\", "/")), name)
         if compiler != "" && canonical_file(compiler) != "" && (canonical_file(beside + suffix) != "" || canonical_file(beside) != "") { return true }
-        for key in ["KOVA_TOOL_PATH", "KEEL_TOOL_PATH", "PATH"] {
+        for key in ["KOVA_TOOL_PATH", "PATH"] {
             let value = driver_env_get(key) ?? { "" }
             if value == "" { continue }
             let separator = if suffix == ".exe" { ";" } else { ":" }
@@ -588,14 +585,6 @@ pub fn driver_main_with_compiler(argv: DomainVec[String], services: DriverServic
     if diagnostic_sink != "" || driver_env_get(AGENT_TEST_DIAGNOSTICS_ENV).is_some() {
         // A compiler invoked by a test must not inherit that test's sink.
         driver_env_set(saved, AGENT_TEST_DIAGNOSTICS_ENV, diagnostic_sink) catch error {
-            return driver_main_error(plan, services, error, DRIVER_USAGE)
-        }
-    }
-    // Host tool dispatch still reads the legacy variable. Mirror the preferred
-    // path for the duration of this call, including built-in host commands.
-    let tool_path = driver_env_get("KOVA_TOOL_PATH")
-    if plan.action != "help" && plan.action != "version" && tool_path.is_some() {
-        driver_env_set(saved, "KEEL_TOOL_PATH", tool_path ?? { "" }) catch error {
             return driver_main_error(plan, services, error, DRIVER_USAGE)
         }
     }
