@@ -2049,6 +2049,30 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
     println(buf_as_str(out))
 }
 
+fn qbuild_sema_json(db: QueryDb, graph: QbuildGraphInfo, input: String) {
+    let pid = qdb_i64(graph.entry_pkg_id)
+    let exports = db.pkg_exports.index_get(pid)
+    let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    buf_push_str(out, "{\"schema_version\":1,\"files\":[],\"symbols\":[")
+    let mut first = true
+    for f in exports.exports.funcs {
+            if !first { buf_push_str(out, ",") }
+            first = false
+            let name = f.name
+            let qualified = f.pkg_name + "." + name
+            let link = name
+            let ty = f.ret_key
+            buf_push_str(out, "{\"kind\":\"fn\",\"name\":" + bmeta_quote(name) +
+                ",\"qualified_name\":" + bmeta_quote(qualified) +
+                ",\"link_name\":" + bmeta_quote(link) +
+                ",\"type\":" + bmeta_quote(ty) +
+                ",\"is_pub\":true}")
+    }
+    buf_push_str(out, "],\"diagnostics\":[]}")
+    println(buf_as_str(out))
+}
+
 fn qbuild_wire_input(target: String) -> Result[String, String] {
     if scan_file_exists(target) && ends_with(target, ".kova") { return Ok(target) }
     let directory = scan_dir_exists(target)
@@ -2186,6 +2210,16 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let graph = qbuild_discover_graph(db, input, compiler_exe) catch err_msg { return qbuild_err(err_msg) }
     defer graph.destroy()
 
+    // Semantic JSON needs the typed HIR even when the package cache has a
+    // verified export/CBPIR pair. Invalidate the entry export marker so the
+    // DAG performs the frontend pass and retains the HIR for publication.
+    if driver_has_option(plan, "--emit-sema-json") {
+        let mut entry_exports = db.pkg_exports.index_get(qdb_i64(graph.entry_pkg_id))
+        entry_exports.has_exports = false
+        let mut exports = db.pkg_exports
+        exports.index_set(qdb_i64(graph.entry_pkg_id), entry_exports)
+    }
+
     if !str_eq(cas_root, "") { let _ = qbuild_ensure_dir(cas_root) }
     // Concurrent native/Wasm compiles must not replace one another's lazy
     // CBPIR between sidecar validation and object collection.
@@ -2283,6 +2317,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     }
     let check_json = plan.command == "check" && driver_option(plan, "--format") == Some("json")
     if rep.total_errors > 0 {
+        if driver_has_option(plan, "--emit-sema-json") { qbuild_sema_json(db, graph, input); return 1 }
         if check_json { qbuild_check_json(db, rep, input); return 1 }
         let mut di: i64 = 0
         while di < rep.diagnostics.len() { let _ = stage1_stderr(rep.diagnostics.index_get(di) + "\n"); di += 1 }
@@ -2312,11 +2347,15 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
             }
         }
         if policy_errors > 0 {
-            if check_json { qbuild_check_json(db, rep, input) }
+            if driver_has_option(plan, "--emit-sema-json") {
+                qbuild_sema_json(db, graph, input)
+            } else if check_json { qbuild_check_json(db, rep, input) }
             return 1
         }
     }
-    if check_json { qbuild_check_json(db, rep, input) }
+    if driver_has_option(plan, "--emit-sema-json") {
+        qbuild_sema_json(db, graph, input)
+    } else if check_json { qbuild_check_json(db, rep, input) }
     if need_artifacts && !str_eq(qdb_cache_dir, "") && rep.recomputed_pkgs > 0 {
         let mut fi: i64 = 0
         while fi < rep.pkgs.len() {
