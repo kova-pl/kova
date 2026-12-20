@@ -597,6 +597,16 @@ if(NOT KEEL_PREBUILT_RUNTIME_DIR)
         set(_keel_compress_library_paths
             "${KOVA_MUSL_SYSROOT}/lib"
             "${KOVA_MUSL_SYSROOT}/usr/lib")
+        # CMake retains find_* results in the cache. A configure that previously
+        # ran on the host can therefore bypass NO_DEFAULT_PATH and leak a host
+        # header or shared object into this cross-compiled source.
+        foreach(_keel_compress_probe IN ITEMS
+                _keel_zlib_inc _keel_zlib_dyn
+                _keel_zstd_include _keel_zstd_dyn
+                _keel_lz4_include _keel_lz4_dyn)
+            unset(${_keel_compress_probe} CACHE)
+            unset(${_keel_compress_probe})
+        endforeach()
     endif()
 
     # 1. zlib (gzip / zlib / raw deflate)
