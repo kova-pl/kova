@@ -1391,6 +1391,9 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
         CbpirInst bin = ins;
         bin.opcode = bin_op;
         bin.type_id = pl.type_id;
+        if (bin.opcode == CBPIR_OP_ADD && types_.is_text(pl.type_id)) {
+            bin.opcode = CBPIR_OP_STR_CONCAT;
+        }
         PirVal updated{};
         if (!emit_binary(fctx, bin, lhs, rhs, updated, err)) return false;
         auto* st = builder_.CreateAlignedStore(updated.v, pl.ptr, llvm::Align(pl.align));

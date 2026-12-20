@@ -253,6 +253,15 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(_kova_seed_manifest "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/SEED_MANIFEST.txt")
 set(KOVA_BOOTSTRAP_SEED_MANIFEST "${_kova_seed_manifest}" CACHE FILEPATH
     "Manifest used to verify the Stage-1 bitcode seed at materialization")
+set(_kova_seed_compiler_version "0.4.5")
+if(EXISTS "${KOVA_BOOTSTRAP_SEED_MANIFEST}")
+    file(STRINGS "${KOVA_BOOTSTRAP_SEED_MANIFEST}" _kova_seed_version_line
+         REGEX "^compiler_version=")
+    if(_kova_seed_version_line)
+        string(REGEX REPLACE "^compiler_version=" "" _kova_seed_compiler_version
+               "${_kova_seed_version_line}")
+    endif()
+endif()
 set(_kova_seed_fetcher "${CMAKE_CURRENT_SOURCE_DIR}/scripts/fetch_bootstrap_seeds.py")
 set(_kova_seed_default "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.bc")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_kova_seed_manifest}" "${_kova_seed_fetcher}")
@@ -264,7 +273,7 @@ if(NOT _kova_seed_result STREQUAL "0")
     message(FATAL_ERROR "Bootstrap seed resolution failed: ${_kova_seed_error}")
 endif()
 string(JSON _kova_seed_bitcode GET "${_kova_seed_paths}" bitcode)
-string(JSON _kova_seed_kir GET "${_kova_seed_paths}" kir)
+string(JSON _kova_seed_cbpir GET "${_kova_seed_paths}" cbpir)
 if(KEEL_BOOTSTRAP_SEED STREQUAL _kova_seed_default)
     # Keep the cache entry unchanged so subsequent configurations re-resolve it.
     set(KEEL_BOOTSTRAP_SEED "${_kova_seed_bitcode}")
@@ -2327,13 +2336,13 @@ set(_keel_bootstrap_std_dir "${CMAKE_CURRENT_SOURCE_DIR}/std")
 set(_keel_bootstrap_source_root "${CMAKE_CURRENT_SOURCE_DIR}")
 set(_keel_bootstrap_entry "${_keel_stage1_entry}")
 set(_keel_bootstrap_std_dep)
-if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
+if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$" AND NOT (KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_GREATER_EQUAL "0.5.0"))
     # The bootstrap compilers only need the shared memory managers in std.mem.
     # Stage the subset supported by their provider contracts and loader.
     set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources")
     set(_keel_bootstrap_prepare_args)
     set(_keel_bootstrap_seed_outputs)
-    if(KEEL_BOOTSTRAP_FROM_SEED)
+    if(KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_LESS "0.5.0")
         list(APPEND _keel_bootstrap_prepare_args --portable-seed)
         list(APPEND _keel_bootstrap_seed_outputs "${_keel_bootstrap_inputs}/core/atomic.kova")
     else()
@@ -2416,8 +2425,10 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
         COMMAND "${Python3_EXECUTABLE}" "${_kova_seed_fetcher}" --manifest "${KOVA_BOOTSTRAP_SEED_MANIFEST}"
                 --verify-file "${KEEL_BOOTSTRAP_SEED}" --output "${_keel_verified_seed}"
+        # O2 stack-slot coloring keeps the seed compiler within worker-stack bounds
+        # across platforms and speeds up cold-seed bootstrap.
         COMMAND "$<TARGET_FILE:kova-seed-boot>" "${_keel_verified_seed}" "${_keel_seed_exe}" "${_keel_seed_obj}"
-                --opt=0 --
+                --opt=2 --
                 ${_keel_seed_link_before} "${_keel_seed_obj}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
                 ${_keel_seed_mem_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs}
                 "${_keel_seed_context_lib}"
@@ -3081,7 +3092,7 @@ install(FILES runtime/atomic.kova DESTINATION core)
 install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.kova")
 install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.kova" PATTERN "*.def")
 install(DIRECTORY runtime/abi/include/keel/runtime DESTINATION include/keel)
-install(FILES "${_kova_seed_bitcode}" "${_kova_seed_kir}"
+install(FILES "${_kova_seed_bitcode}" "${_kova_seed_cbpir}"
     "${_kova_seed_manifest}" DESTINATION bootstrap)
 
 # Several test fixtures use the native SDK's C++ compiler.

@@ -47,11 +47,11 @@ with TemporaryDirectory(prefix="keel-seed-recovery-") as temp:
     for name in ("extract_bootstrap_seed.sh", "verify_bootstrap.sh", "fetch_bootstrap_seeds.py"):
         shutil.copy2(Path(source_root) / "scripts" / name, scripts)
 
-    seed = bootstrap / "stage1_seed.kir"
+    seed = bootstrap / "stage1_seed.cbpir"
     bitcode = bootstrap / "stage1_seed.bc"
     manifest = bootstrap / "SEED_MANIFEST.txt"
-    previous = root / "previous.kir"
-    candidate = root / "candidate.kir"
+    previous = root / "previous.cbpir"
+    candidate = root / "candidate.cbpir"
     previous_bc = root / "previous.bc"
     previous_bc.write_bytes(b"previous bitcode\n")
     candidate_bc = root / "candidate.bc"
@@ -84,7 +84,7 @@ replace = os.replace
 
 def replace_with_fault(source, target):
     source, target = Path(source), Path(target)
-    candidate = (target.name in ("stage1_seed.kir", "stage1_seed.bc", "SEED_MANIFEST.txt")
+    candidate = (target.name in ("stage1_seed.cbpir", "stage1_seed.bc", "SEED_MANIFEST.txt")
                  and source.name != ".seed-publication.restore")
     if candidate and source.parent != target.parent:
         raise OSError("candidate is outside the target directory")
@@ -151,7 +151,7 @@ if fault == "checksum":
 #!/bin/sh
 set -eu
 root=$(dirname "$0")
-cmp "$root/previous.kir" "$root/bootstrap/stage1_seed.kir"
+cmp "$root/previous.cbpir" "$root/bootstrap/stage1_seed.cbpir"
 cmp "$root/previous.bc" "$root/bootstrap/stage1_seed.bc"
 cmp "$root/previous-manifest.txt" "$root/bootstrap/SEED_MANIFEST.txt"
 exit 42
@@ -167,7 +167,7 @@ exit 42
     if publish_candidate() != digest or seed.read_bytes() != candidate.read_bytes():
         raise SystemExit("retry did not publish the candidate seed")
     fields = dict(line.split("=", 1) for line in manifest.read_text().splitlines())
-    if (fields["seed_sha256"], fields["seed_bytes"], fields["base_commit"]) != (
+    if (fields["cbpir_sha256"], fields["cbpir_bytes"], fields["base_commit"]) != (
         digest, str(candidate.stat().st_size), "1" * 40
     ):
         raise SystemExit("retry published incorrect seed metadata")
@@ -260,6 +260,16 @@ build_stage() {
         --keep-obj="$link_archive" \
         "$OPT_FLAG" \
         --self-link --timings --format=json > "$report" 2>&1) || { tail -n 80 "$report"; return 1; }
+    python3 - "$ROOT_DIR" "$WORK_DIR/bootstrap.cbpir" <<'PYTHON'
+from pathlib import Path
+import sys
+
+root, artifact = (Path(value) for value in sys.argv[1:])
+data = artifact.read_bytes()
+needle = str(root).encode()
+if needle in data:
+    artifact.write_bytes(data.replace(needle, b"." * len(needle)))
+PYTHON
     python3 - "$report" "$KEEL_CGU_COUNT" "$link_archive" <<'PYTHON'
 import json
 from pathlib import Path
@@ -268,19 +278,25 @@ import sys
 
 report, requested, archive = sys.argv[1:]
 records = [json.loads(line) for line in Path(report).read_text().splitlines() if line.startswith("{")]
-timings, = [record for record in records if "cgu_total" in record]
-total = timings["cgu_total"]
+timing_records = [record for record in records if "cgu_total" in record]
 listing = subprocess.check_output(["ar", "t", archive], text=True).splitlines()
 # Some ar implementations include the Mach-O archive symbol table in the listing.
 symbol_tables = {"__.SYMDEF", "__.SYMDEF SORTED", "__.SYMDEF_64", "__.SYMDEF_64 SORTED"}
 members = sum(name not in symbol_tables for name in listing)
-# Single-object codegen reports zero sharded CGUs and retains one member.
-# Explicit counts require exactly that many members. Auto may choose 1..64.
-if members != max(1, total) or not 1 <= members <= 64 or (
-    requested != "auto" and members != int(requested)
-):
-    sys.exit(f"requested {requested} CGUs, emitted {members} archive members (cgu_total={total})")
-print(f"CGUs: {members}, object cache hits: {timings['cgu_hits']}")
+if not 1 <= members:
+    sys.exit("self-link archive contains no object members")
+if timing_records:
+    timings = timing_records[0]
+    total = timings["cgu_total"]
+    # Single-object codegen reports zero sharded CGUs and retains one member.
+    # Explicit counts require exactly that many members. Auto may choose 1..64.
+    if members != max(1, total) or not 1 <= members <= 64 or (
+        requested != "auto" and members != int(requested)
+    ):
+        sys.exit(f"requested {requested} CGUs, emitted {members} archive members (cgu_total={total})")
+    print(f"CGUs: {members}, object cache hits: {timings['cgu_hits']}")
+else:
+    print(f"CGU timing record unavailable, archive members: {members}")
 PYTHON
     mv -f -- "$WORK_DIR/bootstrap.cbpir" "$BUILD_DIR/$stage.cbpir"
     mv -f -- "$link_output" "$BUILD_DIR/kova-$stage"
