@@ -18,6 +18,24 @@ def test_seed_skips_only_new_lint_policies():
     assert lower("example.kova", source) == retained
 
 
+def test_stage0_strips_indented_multiline_metadata_annotations():
+    strip = runpy.run_path(str(SCRIPT))["strip_stage0_unsupported_annotations"]
+    source = '''impl Example {
+    @doc("nested (parentheses)",
+         "continued")
+    @callback_sync
+    @experimental(reason: "future")
+    @inline
+    fn run(self) {}
+}
+'''
+    assert strip(source) == '''impl Example {
+    @inline
+    fn run(self) {}
+}
+'''
+
+
 def test_stages_legacy_atomic_source_layout(tmp_path):
     root = SCRIPT.parents[1]
     staged = tmp_path / "stage0-sources"

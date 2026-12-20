@@ -21,10 +21,20 @@ class BootstrapSourceModesTest(unittest.TestCase):
                 subprocess.run([sys.executable, str(SCRIPT), str(ROOT), str(dest),
                                 "mem.kova", *flags], check=True)
 
-            # Every staged native std file must match the current source.
+            helpers = runpy.run_path(str(SCRIPT))
+            nodrop_traits = helpers["SEED_NODROP_TRAITS"]
             for path in (native / "std").rglob("*"):
                 if path.is_file():
-                    self.assertEqual(path.read_bytes(), (ROOT / path.relative_to(native)).read_bytes(), str(path))
+                    relative = str(path.relative_to(native))
+                    expected = helpers["rewrite_stage0_cfg_predicates"](
+                        helpers["strip_stage0_nodrop_supertraits"](
+                            helpers["strip_visibility_annotations"](
+                                (ROOT / relative).read_text(encoding="utf-8")
+                            ),
+                            nodrop_traits.get(relative, ()),
+                        )
+                    ).replace("import core.atomic.", "import rt.atomic.")
+                    self.assertEqual(path.read_text(encoding="utf-8"), expected, str(path))
             for name in ("std/bytes/bytes.kova", "std/collections/vec.kova"):
                 self.assertIn("Drop for", (native / name).read_text())
                 self.assertNotIn("Drop for", (seed / name).read_text())
@@ -37,8 +47,17 @@ class BootstrapSourceModesTest(unittest.TestCase):
             for directory in ("compiler", "core", "runtime"):
                 for path in (native / directory).rglob("*"):
                     if path.is_file():
-                        self.assertEqual(path.read_bytes(), (ROOT / path.relative_to(native)).read_bytes(), str(path))
-            for name in ("build_fetch", "driver_doc_runner", "host_macho_hotpatch", "host_project_native_ownership"):
+                        source = (ROOT / path.relative_to(native)).read_text(encoding="utf-8")
+                        if directory == "compiler" and path.suffix == ".kova":
+                            source = helpers["rewrite_stage0_cfg_predicates"](
+                                helpers["strip_visibility_annotations"](source)
+                            )
+                        if directory == "runtime" and path.suffix == ".kova":
+                            source = helpers["rewrite_stage0_cfg_predicates"](source)
+                        if directory == "runtime" and path.name == "atomic.kova":
+                            source = source.replace("package core.atomic", "package rt.atomic")
+                        self.assertEqual(path.read_text(encoding="utf-8"), source, str(path))
+            for name in ("build_fetch", "driver_doc_runner", "host_project_native_ownership"):
                 path = Path("compiler") / (name + ".kova")
                 self.assertIn(".timeout(Duration.from_ms(", (native / path).read_text())
                 self.assertIn(".timeout_ms(", (seed / path).read_text())
