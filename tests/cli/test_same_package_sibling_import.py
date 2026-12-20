@@ -13,7 +13,7 @@ class SamePackageSiblingImportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "mod.kova").write_text(
-                'name: "demo"\nentry: "main.kova"\n', encoding="utf-8")
+                'Mod {name: "demo", version: "0.1.0"}\n', encoding="utf-8")
             (root / "resource.kova").write_text(
                 "package demo\npub fn sibling_value() -> i64 { return 7 }\n", encoding="utf-8")
             (root / "x" / "ui").mkdir(parents=True)
