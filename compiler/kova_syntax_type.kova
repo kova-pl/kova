@@ -178,25 +178,130 @@ fn parse_type_const_expr(p: SyntaxParser) -> u32 {
 
 // ── Lookahead Helpers ─────────────────────────────────────────────────────────
 
-fn array_type_has_semi(p: SyntaxParser) -> bool {
-    let mut offset: i64 = 0
-    let mut depth: i64 = 0
-    while true {
-        let k = p.peek_kind_at(offset)
-        if k == TOK_EOF { return false }
-        if k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE {
-            depth += 1
-        } else if k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_RBRACE {
-            if depth == 0 {
+fn is_array_lookahead_decl_sync_kw_at(p: SyntaxParser, idx: i64) -> bool {
+    if p.token_kind_at(idx) != TOK_IDENT { return false }
+    let text = p.token_text_at(idx)
+    if !syntax_is_decl_sync_kw(text) { return false }
+    if str_eq(text, "fn") {
+        return p.token_kind_at(idx + 1) != TOK_LPAREN
+    }
+    if str_eq(text, "extern") {
+        if p.token_kind_at(idx + 1) == TOK_STR {
+            let mut next = idx + 2
+            if p.token_kind_at(next) == TOK_IDENT &&
+                (str_eq(p.token_text_at(next), "mut") || str_eq(p.token_text_at(next), "once")) {
+                next += 1
+            }
+            if p.token_kind_at(next) == TOK_IDENT && str_eq(p.token_text_at(next), "fn") &&
+                p.token_kind_at(next + 1) == TOK_LPAREN {
                 return false
             }
-            depth -= 1
-        } else if depth == 0 && k == TOK_SEMI {
-            return true
         }
-        offset += 1
+        return true
     }
-    return false
+    if str_eq(text, "const") {
+        return idx <= 0 || p.token_kind_at(idx - 1) != TOK_STAR
+    }
+    return true
+}
+
+fn array_semi_cache_lookup(semi_cache: DomainVec[i64], target_pos: i64) -> i64 {
+    if semi_cache.len() < 4 { return -1 }
+    let c_start = semi_cache.index_get(0)
+    let c_end = semi_cache.index_get(1)
+    if target_pos < c_start || target_pos >= c_end { return -1 }
+    let count = (semi_cache.len() - 2) / 2
+    let mut lo: i64 = 0
+    let mut hi: i64 = count - 1
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2
+        let key = semi_cache.index_get(2 + mid * 2)
+        if key == target_pos {
+            return semi_cache.index_get(2 + mid * 2 + 1)
+        }
+        if key < target_pos {
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return -1
+}
+
+fn array_type_has_semi_cached(p: SyntaxParser, semi_cache: DomainVec[i64]) -> bool {
+    let start_pos = p.pos()
+    let cached = array_semi_cache_lookup(semi_cache, start_pos)
+    if cached >= 0 {
+        return cached != 0
+    }
+
+    semi_cache.clear()
+    semi_cache.push(start_pos)
+    semi_cache.push(start_pos)
+    semi_cache.push(start_pos)
+    semi_cache.push(0)
+
+    let delim_stack = DomainVec[i64].with_capacity(16)
+    defer delim_stack.destroy()
+    let entry_stack = DomainVec[i64].with_capacity(16)
+    defer entry_stack.destroy()
+    delim_stack.push(TOK_RBRACKET)
+    entry_stack.push(3)
+
+    let mut brace_depth: i64 = 0
+    let mut cur = start_pos
+    while delim_stack.len() > 0 {
+        let k = p.token_kind_at(cur)
+        if k == TOK_EOF { break }
+        if brace_depth == 0 && is_array_lookahead_decl_sync_kw_at(p, cur) {
+            break
+        }
+        if k == TOK_LBRACKET {
+            let slot = semi_cache.len() + 1
+            semi_cache.push(cur + 1)
+            semi_cache.push(0)
+            delim_stack.push(TOK_RBRACKET)
+            entry_stack.push(slot)
+        } else if k == TOK_LPAREN {
+            delim_stack.push(TOK_RPAREN)
+            entry_stack.push(-1)
+        } else if k == TOK_LBRACE {
+            delim_stack.push(TOK_RBRACE)
+            entry_stack.push(-1)
+            brace_depth += 1
+        } else if k == TOK_RBRACKET || k == TOK_RPAREN || k == TOK_RBRACE {
+            let Some(expected) = delim_stack.pop() else { break }
+            let _slot = entry_stack.pop()
+            if expected != k {
+                break
+            }
+            if k == TOK_RBRACE && brace_depth > 0 {
+                brace_depth -= 1
+            }
+            if delim_stack.len() == 0 {
+                cur += 1
+                break
+            }
+        } else if k == TOK_SEMI {
+            let top_slot = entry_stack.index_get(entry_stack.len() - 1)
+            if top_slot >= 0 {
+                let _ok = semi_cache.set(top_slot, 1)
+                if delim_stack.len() == 1 {
+                    cur += 1
+                    break
+                }
+            }
+        }
+        cur += 1
+    }
+    let _ok = semi_cache.set(1, cur)
+    return semi_cache.index_get(3) != 0
+}
+
+fn array_type_has_semi(p: SyntaxParser) -> bool {
+    let semi_cache = DomainVec[i64].new()
+    defer semi_cache.destroy()
+    return array_type_has_semi_cached(p, semi_cache)
 }
 
 fn is_fn_type_modifier_start(p: SyntaxParser) -> bool {
@@ -277,7 +382,7 @@ pub fn parse_type_params(p: SyntaxParser) -> u32 {
 
 // ── Function Types (`@no_suspend mut fn(mut i64, String) -> Result[T, E]`) ───
 
-fn parse_fn_type(p: SyntaxParser, start: i64, ann_list: u32) -> u32 {
+fn parse_fn_type_cached(p: SyntaxParser, start: i64, ann_list: u32, semi_cache: DomainVec[i64]) -> u32 {
     let mut flags: u16 = AST_FLAG_NONE
     let mut abi_id: u32 = AST_NONE
     if p.consume_kw("extern") {
@@ -307,7 +412,7 @@ fn parse_fn_type(p: SyntaxParser, start: i64, ann_list: u32) -> u32 {
     while !p.at_eof() && p.peek_kind() != TOK_RPAREN {
         let ps = p.pos()
         let is_mut = p.consume_kw("mut")
-        let pty = syn_parse_type(p)
+        let pty = parse_type_cached(p, semi_cache)
         let pflags: u16 = if is_mut { AST_FLAG_MUT } else { AST_FLAG_NONE }
         params.push(p.arena.alloc_node(AST_TYPE_FN_PARAM, pflags, p.span_from(ps), pty, 0, 0, 0))
         if !p.consume_kind(TOK_COMMA) { break }
@@ -315,7 +420,7 @@ fn parse_fn_type(p: SyntaxParser, start: i64, ann_list: u32) -> u32 {
     let _close = p.expect_kind(TOK_RPAREN, "`)` after function-type parameters")
     let mut ret_ty: u32 = AST_NONE
     if p.consume_kind(TOK_ARROW) {
-        ret_ty = syn_parse_type(p)
+        ret_ty = parse_type_cached(p, semi_cache)
     }
     let p_len = syn_to_u32(params.len())
     let p_start = if p_len > 0 { p.arena.push_extra_vec(params) } else { 0 }
@@ -332,7 +437,7 @@ fn parse_fn_type(p: SyntaxParser, start: i64, ann_list: u32) -> u32 {
 
 // ── Type Arguments (`[T, U, Item = i64, 16]`) ─────────────────────────────────
 
-fn parse_type_arg_list(p: SyntaxParser) -> (u32, u32) {
+fn parse_type_arg_list_cached(p: SyntaxParser, semi_cache: DomainVec[i64]) -> (u32, u32) {
     let args = DomainVec[u32].with_capacity(4)
     defer args.destroy()
     while !p.at_eof() && p.peek_kind() != TOK_RBRACKET {
@@ -344,10 +449,10 @@ fn parse_type_arg_list(p: SyntaxParser) -> (u32, u32) {
             let assoc_name = p.arena.intern_str(p.peek_text())
             p.advance()
             p.advance()
-            let rhs = syn_parse_type(p)
+            let rhs = parse_type_cached(p, semi_cache)
             args.push(p.arena.alloc_node(AST_TYPE_ASSOC_BIND, AST_FLAG_NONE, p.span_from(astart), assoc_name, rhs, 0, 0))
         } else {
-            let ty = syn_parse_type(p)
+            let ty = parse_type_cached(p, semi_cache)
             args.push(ty)
         }
         if !p.consume_kind(TOK_COMMA) { break }
@@ -360,7 +465,7 @@ fn parse_type_arg_list(p: SyntaxParser) -> (u32, u32) {
 
 // ── Primary & Union Types ─────────────────────────────────────────────────────
 
-pub fn syn_parse_primary_type(p: SyntaxParser) -> u32 {
+fn parse_primary_type_cached(p: SyntaxParser, semi_cache: DomainVec[i64]) -> u32 {
     let start = p.pos()
     if !p.enter_type() {
         if !is_type_recovery_stop_token(p) {
@@ -378,7 +483,7 @@ pub fn syn_parse_primary_type(p: SyntaxParser) -> u32 {
         } else if p.consume_kw("const") {
             flags = AST_FLAG_CONST
         }
-        let inner = syn_parse_primary_type(p)
+        let inner = parse_primary_type_cached(p, semi_cache)
         return p.arena.alloc_node(AST_TYPE_PTR, flags, p.span_from(start), inner, 0, 0, 0)
     }
 
@@ -387,11 +492,11 @@ pub fn syn_parse_primary_type(p: SyntaxParser) -> u32 {
         if p.consume_kind(TOK_RBRACKET) {
             let is_mut = p.consume_kw("mut")
             let flags: u16 = if is_mut { AST_FLAG_MUT } else { AST_FLAG_NONE }
-            let elem = syn_parse_primary_type(p)
+            let elem = parse_primary_type_cached(p, semi_cache)
             return p.arena.alloc_node(AST_TYPE_SLICE, flags, p.span_from(start), elem, 0, 0, 0)
         }
-        if array_type_has_semi(p) {
-            let elem = syn_parse_type(p)
+        if array_type_has_semi_cached(p, semi_cache) {
+            let elem = parse_type_cached(p, semi_cache)
             let _semi = p.expect_kind(TOK_SEMI, "`;` before array length")
             let len_expr = parse_type_const_expr(p)
             let _close = p.expect_kind(TOK_RBRACKET, "`]` after array length")
@@ -400,7 +505,7 @@ pub fn syn_parse_primary_type(p: SyntaxParser) -> u32 {
         // Legacy prefix array `[N]T`
         let len_expr = parse_type_const_expr(p)
         let _close = p.expect_kind(TOK_RBRACKET, "`]` after array length")
-        let elem = syn_parse_primary_type(p)
+        let elem = parse_primary_type_cached(p, semi_cache)
         return p.arena.alloc_node(AST_TYPE_ARRAY, 1, p.span_from(start), elem, len_expr, 0, 0)
     }
 
@@ -409,13 +514,13 @@ pub fn syn_parse_primary_type(p: SyntaxParser) -> u32 {
         if p.consume_kind(TOK_RPAREN) {
             return p.arena.alloc_node(AST_TYPE_TUPLE, AST_FLAG_NONE, p.span_from(start), 0, 0, 0, 0)
         }
-        let first = syn_parse_type(p)
+        let first = parse_type_cached(p, semi_cache)
         if p.consume_kind(TOK_COMMA) {
             let items = DomainVec[u32].with_capacity(4)
             defer items.destroy()
             items.push(first)
             while !p.at_eof() && p.peek_kind() != TOK_RPAREN {
-                items.push(syn_parse_type(p))
+                items.push(parse_type_cached(p, semi_cache))
                 if !p.consume_kind(TOK_COMMA) { break }
             }
             let _close = p.expect_kind(TOK_RPAREN, "`)` after tuple type")
@@ -435,26 +540,26 @@ pub fn syn_parse_primary_type(p: SyntaxParser) -> u32 {
         } else if p.consume_kw("frozen") {
             flags = AST_FLAG_FROZEN
         }
-        let inner = syn_parse_primary_type(p)
+        let inner = parse_primary_type_cached(p, semi_cache)
         return p.arena.alloc_node(AST_TYPE_REF, flags, p.span_from(start), inner, 0, 0, 0)
     }
 
     // Function types: `@no_suspend fn(...)`, `extern "C" fn(...)`, `mut fn(...)`, `once fn(...)`, `fn(...)`
     if is_fn_type_modifier_start(p) {
         let ann_list = if p.peek_kind() == TOK_AT { parse_annotations(p) } else { AST_NONE }
-        return parse_fn_type(p, start, ann_list)
+        return parse_fn_type_cached(p, start, ann_list, semi_cache)
     }
 
     // Trait object: `dyn Trait[...]`
     if p.consume_kw("dyn") {
-        let inner = syn_parse_primary_type(p)
+        let inner = parse_primary_type_cached(p, semi_cache)
         return p.arena.alloc_node(AST_TYPE_DYN, AST_FLAG_NONE, p.span_from(start), inner, 0, 0, 0)
     }
 
     // Legacy `own T` prefix
     if p.at_kw("own") && p.peek_kind_at(1) == TOK_IDENT {
         p.advance()
-        return syn_parse_primary_type(p)
+        return parse_primary_type_cached(p, semi_cache)
     }
 
     // Named / qualified / `Field[Root, Leaf]` type
@@ -468,9 +573,9 @@ pub fn syn_parse_primary_type(p: SyntaxParser) -> u32 {
     // Special syntax node for `Field[Root, Leaf]`
     if str_eq(name, "Field") && p.peek_kind() == TOK_LBRACKET {
         p.advance()
-        let root_ty = syn_parse_type(p)
+        let root_ty = parse_type_cached(p, semi_cache)
         let _comma = p.expect_kind(TOK_COMMA, "`,` before Field leaf type")
-        let leaf_ty = syn_parse_type(p)
+        let leaf_ty = parse_type_cached(p, semi_cache)
         let _close = p.expect_kind(TOK_RBRACKET, "`]` after Field type arguments")
         return p.arena.alloc_node(AST_TYPE_FIELD_PROJ, AST_FLAG_NONE, p.span_from(start), root_ty, leaf_ty, 0, 0)
     }
@@ -490,16 +595,22 @@ pub fn syn_parse_primary_type(p: SyntaxParser) -> u32 {
     let mut flags: u16 = AST_FLAG_NONE
     if p.consume_kind(TOK_LBRACKET) {
         flags = 1
-        let (s, l) = parse_type_arg_list(p)
+        let (s, l) = parse_type_arg_list_cached(p, semi_cache)
         args_start = s
         args_len = l
     }
     return p.arena.alloc_node(AST_TYPE_NAMED, flags, p.span_from(start), name_id, args_start, args_len, 0)
 }
 
-fn parse_union_type(p: SyntaxParser) -> u32 {
+pub fn syn_parse_primary_type(p: SyntaxParser) -> u32 {
+    let semi_cache = DomainVec[i64].new()
+    defer semi_cache.destroy()
+    return parse_primary_type_cached(p, semi_cache)
+}
+
+fn parse_union_type_cached(p: SyntaxParser, semi_cache: DomainVec[i64]) -> u32 {
     let start = p.pos()
-    let first = syn_parse_primary_type(p)
+    let first = parse_primary_type_cached(p, semi_cache)
     if p.peek_kind() != TOK_PIPE {
         return first
     }
@@ -508,7 +619,7 @@ fn parse_union_type(p: SyntaxParser) -> u32 {
     members.push(first)
     while p.consume_kind(TOK_PIPE) {
         let before = p.pos()
-        members.push(syn_parse_primary_type(p))
+        members.push(parse_primary_type_cached(p, semi_cache))
         if p.pos() == before { break }
     }
     let m_len = syn_to_u32(members.len())
@@ -516,9 +627,9 @@ fn parse_union_type(p: SyntaxParser) -> u32 {
     return p.arena.alloc_node(AST_TYPE_UNION, AST_FLAG_NONE, p.span_from(start), m_start, m_len, 0, 0)
 }
 
-pub fn syn_parse_type(p: SyntaxParser) -> u32 {
+fn parse_type_cached(p: SyntaxParser, semi_cache: DomainVec[i64]) -> u32 {
     let start = p.pos()
-    let result = parse_union_type(p)
+    let result = parse_union_type_cached(p, semi_cache)
     if p.peek_kind() != TOK_BANG {
         return result
     }
@@ -529,8 +640,14 @@ pub fn syn_parse_type(p: SyntaxParser) -> u32 {
             reported = true
         }
         let before = p.pos()
-        let _rhs = parse_union_type(p)
+        let _rhs = parse_union_type_cached(p, semi_cache)
         if p.pos() == before { break }
     }
     return p.arena.alloc_node(AST_ERROR_TYPE, AST_FLAG_NONE, p.span_from(start), result, 0, 0, 0)
+}
+
+pub fn syn_parse_type(p: SyntaxParser) -> u32 {
+    let semi_cache = DomainVec[i64].new()
+    defer semi_cache.destroy()
+    return parse_type_cached(p, semi_cache)
 }
