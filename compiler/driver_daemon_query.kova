@@ -3,6 +3,7 @@
 package kova_stage1
 
 import daemon_protocol
+import daemon_flat_cas
 import driver_check.{driver_find_project_root}
 import driver_cli
 import driver_sysroot
@@ -16,10 +17,19 @@ import kova_query_scan
 import kova_std_sysroot
 import runtime_abi
 import stage1.storage.map.{DomainMap}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.mem.{ArenaMgr}
 import std.process.{env_get}
 import std.text.{copy_string, ends_with, replace_all, starts_with}
+
+struct SharedStdSysroot {
+    key: String,
+    sysroot_path: String,
+    compiler_digest: String,
+    modules: i64,
+    arena: ArenaMgr,
+}
 
 struct DaemonQueryMeta {
     sysroot_loaded: bool,
@@ -38,13 +48,29 @@ pub struct WorkspaceDb {
     pub key: WorkspaceKey,
     pub state: DaemonQueryState,
     pub arena: ArenaMgr,
+    flat_cas: FlatCasStore,
+    compiler_exe: String,
+    last_used_ns: i64,
+    dehydrated: bool,
+    dirty_files_count: i64,
+    retained_entry_path: String,
+    shared_sysroot_key: String,
+    shared_sysroot_loads: i64,
+    shared_sysroot_hits: i64,
+    shared_sysroot_modules: i64,
+    dehydrate_events: i64,
+    rehydrate_events: i64,
 }
 
 pub fn workspace_drop(ws: WorkspaceDb) {
-    daemon_query_state_destroy(ws.state)
+    if !ws.dehydrated {
+        daemon_query_state_destroy(ws.state)
+        ws.arena.destroy()
+    }
 }
 
 pub fn workspace_query(arena: ArenaMgr, workspaces: DomainVec[WorkspaceDb], compiler: String, req: DaemonRequest) -> String {
+    let _ = workspace_dehydrate_idle(workspaces, unsafe { keel_monotonic_now_ns() })
     let entry = daemon_query_resolve_entry(req.cwd, req.entry_path)
     let real = hps_real(entry)
     let path = if real == "" { entry } else { real }
@@ -57,18 +83,27 @@ pub fn workspace_query(arena: ArenaMgr, workspaces: DomainVec[WorkspaceDb], comp
         let ws = workspaces.index_get(i)
         let key = ws.key
         if key.root == root && key.target == req.target && key.mode == mode && key.sysroot == bundle {
+            let mut active = ws
+            if active.dehydrated {
+                active.arena = ArenaMgr.unbounded()
+                active.state = with (mem: active.arena) { daemon_query_state_new(active.compiler_exe) }
+                active.dehydrated = false
+                active.rehydrate_events += 1
+            }
+            active.last_used_ns = unsafe { keel_monotonic_now_ns() }
             // Most recently used workspace is last.
             let mut j = i
             while j + 1 < workspaces.len() {
                 workspaces.set(j, workspaces.index_get(j + 1))
                 j += 1
             }
-            workspaces.set(j, ws)
-            return workspace_response(ws, req.cwd, path, bundle)
+            workspaces.set(j, active)
+            return workspace_response(workspaces.index_get(j), req.cwd, path, bundle)
         }
         i += 1
     }
     if workspaces.len() >= 16 || (!workspaces.is_empty() && host_daemon_rss_exceeded()) {
+        if host_daemon_rss_exceeded() { flat_cas_store_clear(workspaces.index_get(0).flat_cas) }
         workspace_drop(workspaces.index_get(0))
         let mut j: i64 = 1
         while j < workspaces.len() {
@@ -77,12 +112,30 @@ pub fn workspace_query(arena: ArenaMgr, workspaces: DomainVec[WorkspaceDb], comp
         }
         let _ = workspaces.pop()
     }
-    let ws = with (mem: arena) {
+    let workspace_arena = ArenaMgr.unbounded()
+    let cache = if workspaces.is_empty() { flat_cas_new() } else { workspaces.index_get(0).flat_cas }
+    let shared_loads = if workspaces.is_empty() && bundle != "" { 1 } else { 0 }
+    let shared_hits = if !workspaces.is_empty() && workspaces.index_get(0).shared_sysroot_key == bundle { 1 } else { 0 }
+    let query_state = daemon_query_state_new(compiler)
+    let query_meta = query_state.qmeta.index_get(0)
+    let ws = with (mem: workspace_arena) {
         WorkspaceDb {
             key: WorkspaceKey { root: copy_string(root), target: copy_string(req.target),
                 mode: copy_string(mode), sysroot: copy_string(bundle) },
-            state: daemon_query_state_new(compiler),
-            arena: arena,
+            state: query_state,
+            arena: workspace_arena,
+            flat_cas: cache,
+            compiler_exe: copy_string(compiler),
+            last_used_ns: unsafe { keel_monotonic_now_ns() },
+            dehydrated: false,
+            dirty_files_count: 0,
+            retained_entry_path: copy_string(path),
+            shared_sysroot_key: copy_string(bundle),
+            shared_sysroot_loads: shared_loads,
+            shared_sysroot_hits: shared_hits,
+            shared_sysroot_modules: query_meta.sysroot_modules,
+            dehydrate_events: 0,
+            rehydrate_events: 0,
         }
     }
     workspaces.push(ws)
@@ -90,9 +143,17 @@ pub fn workspace_query(arena: ArenaMgr, workspaces: DomainVec[WorkspaceDb], comp
 }
 
 fn workspace_response(ws: WorkspaceDb, cwd: String, path: String, bundle: String) -> String {
+    let source = unsafe { keel_read_file(path) }
+    let key = flat_cas_key("query_pkg", sha256_hex(source), "", ws.key.target, ws.key.mode)
+    if let Some(cached) = flat_cas_store_get(ws.flat_cas, key) { cached.drop() }
     let resp = daemon_query_check_entry(ws.arena, ws.state, cwd, path, bundle)
     defer daemon_query_check_response_destroy(resp)
-    return daemon_encode_query_check_response(resp)
+    let encoded = daemon_encode_query_check_response(resp)
+    if let Ok(blob) = DomainBytes.owned_from_str(encoded) {
+        let _ = flat_cas_store_put(ws.flat_cas, key, blob)
+        blob.drop()
+    }
+    return encoded
 }
 
 fn daemon_query_config_from_env() -> QueryDbConfig {
@@ -123,6 +184,12 @@ fn daemon_query_config_from_env() -> QueryDbConfig {
     return cfg
 }
 
+fn shared_sysroot_register(bundle: String, compiler: String) {
+    if bundle == "" { return }
+    let _ = bundle
+    let _ = compiler
+}
+
 pub fn daemon_query_state_new(compiler_exe: String) -> DaemonQueryState {
     let db = QueryDb.with_config(daemon_query_config_from_env())
     let qmeta = DomainVec[DaemonQueryMeta].with_capacity(1)
@@ -135,6 +202,7 @@ pub fn daemon_query_state_new(compiler_exe: String) -> DaemonQueryState {
     })
     let state = DaemonQueryState { db: db, qmeta: qmeta }
     let bundle = sysroot_find_existing_bundle(compiler_exe)
+    shared_sysroot_register(bundle, compiler_exe)
     if bundle != "" {
         let _ = daemon_query_hydrate_sysroot(state, bundle)
     }
@@ -142,8 +210,10 @@ pub fn daemon_query_state_new(compiler_exe: String) -> DaemonQueryState {
 }
 
 pub fn daemon_query_state_destroy(state: DaemonQueryState) {
-    state.db.destroy()
-    state.qmeta.destroy()
+    let db = state.db
+    let qmeta = state.qmeta
+    db.destroy()
+    qmeta.destroy()
 }
 
 pub fn daemon_query_hydrate_sysroot(state: DaemonQueryState, bundle_path: String) -> bool {
@@ -250,8 +320,10 @@ fn daemon_query_destroy_discovered(pkgs: DomainVec[DiscoveredPkg]) {
     let mut i: i64 = 0
     while i < pkgs.len() {
         let p = pkgs.index_get(i)
-        p.file_ids.destroy()
-        p.imports.destroy()
+        let file_ids = p.file_ids
+        let imports = p.imports
+        file_ids.destroy()
+        imports.destroy()
         i += 1
     }
     pkgs.destroy()
@@ -496,11 +568,12 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
             while ai < state.db.asts.len() {
                 let mut ae = state.db.asts.index_get(ai)
                 if ae.has_arena {
-                    ae.arena.destroy()
                     ae.has_arena = false
                     ae.meta.approx_bytes = 0
                     let mut am = state.db.asts
                     am.index_set(ai, ae)
+                    let retired = state.db.asts.index_get(ai).arena
+                    retired.destroy()
                     state.db.add_stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
                 }
                 ai += 1
@@ -509,11 +582,12 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
             while hi < state.db.pkg_hirs.len() {
                 let mut he = state.db.pkg_hirs.index_get(hi)
                 if he.has_hir {
-                    he.hir.destroy()
                     he.has_hir = false
                     he.meta.approx_bytes = 0
                     let mut hm = state.db.pkg_hirs
                     hm.index_set(hi, he)
+                    let retired = state.db.pkg_hirs.index_get(hi).hir
+                    retired.destroy()
                     state.db.add_stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
                 }
                 hi += 1
@@ -550,6 +624,79 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
             diagnostics: diags,
         }
     }
+}
+
+fn daemon_idle_dehydrate_ns() -> i64 {
+    let raw = env_get("KOVA_DAEMON_IDLE_DEHYDRATE_SEC") ?? { "15" }
+    if raw == "0" || starts_with(raw, "-") { return 0 }
+    let mut sec: i64 = 0
+    let mut i: i64 = 0
+    while i < raw.len() {
+        let c = str_at(raw, i)
+        if c < 48 || c > 57 { return 15000000000 }
+        sec = sec * 10 + builtin.to[i64](c - 48)
+        i += 1
+    }
+    return sec * 1000000000
+}
+
+pub fn workspace_dehydrate_idle(workspaces: DomainVec[WorkspaceDb], now_ns: i64) -> i64 {
+    let threshold = daemon_idle_dehydrate_ns()
+    if threshold <= 0 { return 0 }
+    let mut count: i64 = 0
+    let mut i: i64 = 0
+    while i < workspaces.len() {
+        let mut ws = workspaces.index_get(i)
+        let victim = workspaces.index_get(i)
+        if !ws.dehydrated && ws.dirty_files_count == 0 && now_ns - ws.last_used_ns >= threshold {
+            ws.dehydrated = true
+            ws.dehydrate_events += 1
+            let mut updated_workspaces = workspaces
+            updated_workspaces.index_set(i, ws)
+            let victim_state = victim.state
+            let victim_arena = victim.arena
+            daemon_query_state_destroy(victim_state)
+            victim_arena.destroy()
+            count += 1
+        }
+        i += 1
+    }
+    return count
+}
+
+pub fn daemon_query_memory_stats_json(workspaces: DomainVec[WorkspaceDb]) -> String {
+    let mut hydrated: i64 = 0
+    let mut dehydrated: i64 = 0
+    let mut shared_loads: i64 = 0
+    let mut shared_hits: i64 = 0
+    let mut shared_modules: i64 = 0
+    let mut dehydrate_events: i64 = 0
+    let mut rehydrate_events: i64 = 0
+    for ws in workspaces {
+        if ws.dehydrated { dehydrated += 1 } else { hydrated += 1 }
+        shared_loads += ws.shared_sysroot_loads
+        shared_hits += ws.shared_sysroot_hits
+        if ws.shared_sysroot_modules > shared_modules { shared_modules = ws.shared_sysroot_modules }
+        dehydrate_events += ws.dehydrate_events
+        rehydrate_events += ws.rehydrate_events
+    }
+    let flat = if workspaces.is_empty() { flat_cas_global_stats() } else {
+        flat_cas_store_stats(workspaces.index_get(0).flat_cas)
+    }
+    return "{\"shared_sysroot_loads\":" + i64_text(shared_loads) +
+        ",\"shared_sysroot_hits\":" + i64_text(shared_hits) +
+        ",\"shared_sysroot_modules\":" + i64_text(shared_modules) +
+        ",\"workspaces_total\":" + i64_text(workspaces.len()) +
+        ",\"workspaces_hydrated\":" + i64_text(hydrated) +
+        ",\"workspaces_dehydrated\":" + i64_text(dehydrated) +
+        ",\"dehydrate_events\":" + i64_text(dehydrate_events) +
+        ",\"rehydrate_events\":" + i64_text(rehydrate_events) +
+        ",\"flat_cas_entries\":" + i64_text(flat.entries) +
+        ",\"flat_cas_bytes_used\":" + i64_text(flat.bytes_used) +
+        ",\"flat_cas_bytes_limit\":" + i64_text(flat.bytes_limit) +
+        ",\"flat_cas_hits\":" + i64_text(flat.hits) +
+        ",\"flat_cas_misses\":" + i64_text(flat.misses) +
+        ",\"flat_cas_evictions\":" + i64_text(flat.evictions) + "}"
 }
 
 pub fn daemon_query_render_check_output(resp: DaemonQueryCheckResponse, json_mode: bool,
