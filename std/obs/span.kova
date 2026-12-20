@@ -41,6 +41,18 @@ pub struct SpanContext {
 }
 
 @unique
+pub struct SpanGuard {
+    name: String,
+    trace: String,
+    span: String,
+    parent: String,
+    start_ns: i64,
+    fields: Vec[SpanField],
+    trace_binding: i64,
+    span_binding: i64,
+}
+
+@unique
 pub struct SpanRecord {
     pub name: String,
     pub trace_id: String,
@@ -171,6 +183,83 @@ impl SpanEvent {
 pub trait SpanCollector {
     fn collect(self, move record: SpanRecord) -> void
     fn event(self, move event: SpanEvent) -> void
+}
+
+@unique
+pub struct CollectedSpanGuard[C: SpanCollector] {
+    collector: C,
+    name: String,
+    trace: String,
+    span: String,
+    parent: String,
+    start_ns: i64,
+    fields: Vec[SpanField],
+    trace_binding: i64,
+    span_binding: i64,
+}
+
+impl Drop for SpanGuard {
+    fn drop(move self) -> void {
+        let SpanGuard {
+            name: move name, trace: move trace, span: move span, parent: move parent,
+            start_ns: start_ns, fields: move fields,
+            trace_binding: trace_binding, span_binding: span_binding,
+        } = move self
+        Local[String].__pop(span_binding)
+        Local[String].__pop(trace_binding)
+        let duration_ns = monotonic_now_ns() - start_ns
+        let record = SpanRecord {
+            name: move name, trace_id: move trace, span_id: move span,
+            parent_span_id: move parent, start_ns: start_ns,
+            duration_ns: if duration_ns < 0 { 0 } else { duration_ns },
+            fields: move fields,
+        }
+        emit_to_active_collector(move record)
+    }
+}
+
+impl SpanGuard {
+    pub fn trace_id(self) -> String { return self.trace + "" }
+    pub fn span_id(self) -> String { return self.span + "" }
+    pub fn parent_span_id(self) -> String { return self.parent + "" }
+
+    pub fn event(self, name: String, fields: []SpanField) -> void {
+        span_event(name, fields)
+    }
+}
+
+impl[C: SpanCollector] Drop for CollectedSpanGuard[C] {
+    fn drop(move self) -> void {
+        let CollectedSpanGuard[C] {
+            collector: move collector, name: move name, trace: move trace,
+            span: move span, parent: move parent, start_ns: start_ns,
+            fields: move fields, trace_binding: trace_binding, span_binding: span_binding,
+        } = move self
+        Local[String].__pop(span_binding)
+        Local[String].__pop(trace_binding)
+        let duration_ns = monotonic_now_ns() - start_ns
+        let record = SpanRecord {
+            name: move name, trace_id: move trace, span_id: move span,
+            parent_span_id: move parent, start_ns: start_ns,
+            duration_ns: if duration_ns < 0 { 0 } else { duration_ns },
+            fields: move fields,
+        }
+        collector.collect(move record)
+    }
+}
+
+impl[C: SpanCollector] CollectedSpanGuard[C] {
+    pub fn trace_id(self) -> String { return self.trace + "" }
+    pub fn span_id(self) -> String { return self.span + "" }
+    pub fn parent_span_id(self) -> String { return self.parent + "" }
+
+    pub fn event(self, name: String, fields: []SpanField) -> void {
+        let event = SpanEvent {
+            name: name, trace_id: self.trace + "", span_id: self.span + "",
+            timestamp_ns: monotonic_now_ns(), fields: copy_fields(fields),
+        }
+        self.collector.event(move event)
+    }
 }
 
 pub struct StderrSpanCollector {}
@@ -567,60 +656,49 @@ fn copy_fields(fields: []SpanField) -> Vec[SpanField] {
     return copied
 }
 
+pub fn enter_span(name: String, fields: []SpanField) -> SpanGuard {
+    let owned_fields = copy_fields(fields)
+    let existing_trace = current_trace_id()
+    let trace = if existing_trace != "" { existing_trace } else { new_trace_id() }
+    let parent = current_span_id()
+    let span = new_span_id()
+    let start_ns = monotonic_now_ns()
+    let trace_binding = trace_id().__push(trace + "")
+    let span_binding = span_id().__push(span + "")
+    return SpanGuard {
+        name: name, trace: trace, span: span, parent: parent, start_ns: start_ns,
+        fields: move owned_fields, trace_binding: trace_binding, span_binding: span_binding,
+    }
+}
+
+pub fn enter_span_with[C: SpanCollector](collector: C, name: String, fields: []SpanField) -> CollectedSpanGuard[C] {
+    let owned_fields = copy_fields(fields)
+    let existing_trace = current_trace_id()
+    let trace = if existing_trace != "" { existing_trace } else { new_trace_id() }
+    let parent = current_span_id()
+    let span = new_span_id()
+    let start_ns = monotonic_now_ns()
+    let trace_binding = trace_id().__push(trace + "")
+    let span_binding = span_id().__push(span + "")
+    return CollectedSpanGuard[C] {
+        collector: move collector, name: name, trace: trace, span: span,
+        parent: parent, start_ns: start_ns, fields: move owned_fields,
+        trace_binding: trace_binding, span_binding: span_binding,
+    }
+}
+
 /// Runs `body` inside a structured span, inheriting ambient `trace_id` and setting
 /// `parent_span_id` to the active span, restoring outer bindings on exit and emitting
 /// the completed `SpanRecord` to the active task-local collector.
 pub fn in_span[T](name: String, fields: []SpanField, body: fn() -> T) -> T {
-    let owned_fields = copy_fields(fields)
-    let existing_trace = current_trace_id()
-    let trace = if existing_trace != "" { existing_trace } else { new_trace_id() }
-    let parent = current_span_id()
-    let span = new_span_id()
-    let start_ns = monotonic_now_ns()
-    let result = trace_id().with(trace, || {
-        return span_id().with(span, || {
-            return body()
-        })
-    })
-    let duration_ns = monotonic_now_ns() - start_ns
-    let record = SpanRecord {
-        name: name,
-        trace_id: trace,
-        span_id: span,
-        parent_span_id: parent,
-        start_ns: start_ns,
-        duration_ns: if duration_ns < 0 { 0 } else { duration_ns },
-        fields: move owned_fields,
-    }
-    emit_to_active_collector(move record)
-    return result
+    let guard = enter_span(name, fields)
+    return body()
 }
 
 /// Runs `body` inside a structured span and emits the completed `SpanRecord` to `collector`.
 pub fn in_span_with[T, C: SpanCollector](collector: C, name: String, fields: []SpanField, body: fn() -> T) -> T {
-    let owned_fields = copy_fields(fields)
-    let existing_trace = current_trace_id()
-    let trace = if existing_trace != "" { existing_trace } else { new_trace_id() }
-    let parent = current_span_id()
-    let span = new_span_id()
-    let start_ns = monotonic_now_ns()
-    let result = trace_id().with(trace, || {
-        return span_id().with(span, || {
-            return body()
-        })
-    })
-    let duration_ns = monotonic_now_ns() - start_ns
-    let record = SpanRecord {
-        name: name,
-        trace_id: trace,
-        span_id: span,
-        parent_span_id: parent,
-        start_ns: start_ns,
-        duration_ns: if duration_ns < 0 { 0 } else { duration_ns },
-        fields: move owned_fields,
-    }
-    collector.collect(move record)
-    return result
+    let guard = enter_span_with[C](move collector, name, fields)
+    return body()
 }
 
 /// Emits a structured span event attached to the active trace and span context.
