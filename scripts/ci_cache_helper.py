@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Iterable
 
@@ -1610,14 +1611,89 @@ def cache_stats_root(command: list[str]) -> str:
     return str(Path(os.environ.get("TMPDIR") or "/tmp") / "kova-cache")
 
 
+_ARCHIVE_MAGIC = b"!<arch>\n"
+_ARCHIVE_SPECIAL_MEMBERS = {b"/", b"/SYM64/", b"__.SYMDEF", b"__.SYMDEF SORTED"}
+
+
+def _archive_member_name(header: bytes) -> bytes:
+    return header[:16].rstrip(b" ")
+
+
+def _archive_member_payload(member: bytes, header: bytes) -> bytes:
+    size = int(header[48:58].strip() or b"0")
+    payload = member[60:60 + size]
+    name = _archive_member_name(header)
+    if name.startswith(b"#1/"):
+        name_size = int(name[3:] or b"0")
+        return payload[name_size:]
+    return payload
+
+
+def _archive_member_is_special(member: bytes, header: bytes) -> bool:
+    name = _archive_member_name(header)
+    if name.startswith(b"#1/"):
+        name_size = int(name[3:] or b"0")
+        size = int(header[48:58].strip() or b"0")
+        name = member[60:60 + min(name_size, size)].rstrip(b"\0")
+    return name in _ARCHIVE_SPECIAL_MEMBERS
+
+
+def _strip_nested_archives(path: Path) -> bool:
+    data = path.read_bytes()
+    if not data.startswith(_ARCHIVE_MAGIC):
+        return False
+
+    members: list[bytes] = []
+    nested = False
+    offset = len(_ARCHIVE_MAGIC)
+    while offset < len(data):
+        if offset + 60 > len(data):
+            raise CacheError(f"truncated archive member in {path}")
+        header = data[offset:offset + 60]
+        if header[58:60] != b"`\n":
+            raise CacheError(f"invalid archive member header in {path}")
+        size = int(header[48:58].strip() or b"0")
+        end = offset + 60 + size
+        if end > len(data):
+            raise CacheError(f"truncated archive member payload in {path}")
+        member = data[offset:end]
+        payload = _archive_member_payload(member, header)
+        if not _archive_member_is_special(member, header) and payload.startswith(_ARCHIVE_MAGIC):
+            nested = True
+        else:
+            members.append(member)
+        offset = end + (size & 1)
+    if not nested:
+        return False
+
+    rewritten = _ARCHIVE_MAGIC + b"".join(
+        member + (b"\n" if len(member) % 2 else b"")
+        for member in members
+        if not _archive_member_is_special(member, member[:60])
+    )
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
+        temporary = Path(stream.name)
+        stream.write(rewritten)
+        stream.flush()
+        os.fsync(stream.fileno())
+    try:
+        os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return True
+
+
 def command_cache_stats(args: argparse.Namespace) -> int:
     command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
     if not command:
         raise CacheError("cache-stats requires a build command")
     if (link_input := args.bootstrap_link_input) is not None:
-        with Path(link_input).open("rb") as stream:
-            archive = stream.read(8) == b"!<arch>\n"
+        link_path = Path(link_input)
+        archive = link_path.read_bytes().startswith(_ARCHIVE_MAGIC)
         if archive:
+            if _strip_nested_archives(link_path):
+                print("Stripped nested archives from Stage-1 link input", flush=True)
             index = command.index(link_input)
             if sys.platform == "darwin":
                 flags = ["-force_load", link_input]

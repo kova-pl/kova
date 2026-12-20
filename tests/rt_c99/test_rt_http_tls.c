@@ -688,7 +688,7 @@ static void send_body_trickle(void* arg) {
     char bytes[1024];
     memset(bytes, 0, sizeof(bytes));
     for (int i = 0; i < trickle->rounds; ++i) {
-        sleep_us(20000);
+        if (i > 0 || trickle->size <= 1) sleep_us(20000);
         if (keel_tcp_send_bytes(trickle->fd, bytes, trickle->size) != trickle->size) return;
     }
 #ifdef _WIN32
