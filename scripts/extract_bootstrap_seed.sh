@@ -371,6 +371,7 @@ root = sys.argv[1].encode()
 # target-independent package declarations resolved by llvm-link.
 runtime_aggregate_abi = {"keel_bytes_snapshot_text", "keel_str_copy_snapshot", "kova_core_build_id"}
 runtime_observation_scalars = {"kova_obs_emit", "kova_obs_manager"}
+owned_symbol = re.compile(r"(?:keel|kova|rt)_[A-Za-z0-9_]+")
 for name in sys.argv[2:]:
     if root in Path(name).read_bytes():
         sys.exit(f"error: checkout path leaked into {name}")
