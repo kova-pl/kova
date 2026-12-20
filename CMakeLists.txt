@@ -827,7 +827,7 @@ if(KOVA_RT_PURE_TYPES)
     set_property(SOURCE runtime/native/rt_types_legacy.c APPEND PROPERTY COMPILE_DEFINITIONS
         ${_kova_legacy_json_definitions})
 endif()
-if(NOT KEEL_PREBUILT_RUNTIME_DIR AND NOT _keel_compiler_only)
+if(NOT _keel_compiler_only)
     set(_kova_cold_roots
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_view.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_records.kova"
