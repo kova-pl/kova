@@ -108,6 +108,9 @@ int64_t keel_atomic_i64_fetch_add(keel_atomic_i64_t* cell, int64_t delta, keel_m
  * from the native archives until Stage-1 produces the Kova scheduler. */
 bool kova_sl_runs_here(keel_sl_sched_t* sched) { (void)sched; return false; }
 
+void kova_sl_park_link_task(void* task) { (void)task; abort(); }
+void kova_sl_park_unlink_task(void* task) { (void)task; abort(); }
+
 keel_sl_sched_t* keel_sl_sched_create(size_t workers, size_t limit) {
     (void)workers; (void)limit;
     abort();

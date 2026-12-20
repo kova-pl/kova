@@ -4544,6 +4544,7 @@ if(_keel_static_tls_target)
     target_link_options(kova_rt_net_tls_tests PRIVATE LINKER:--wrap=getaddrinfo)
 endif()
 keel_add_runtime_test(http_tls)
+set_tests_properties(kova_rt_http_tls_tests PROPERTIES RUN_SERIAL TRUE)
 # Share std.http's frame scanner with the native transport test harness.
 set(_keel_http_frame_object "${CMAKE_CURRENT_BINARY_DIR}/http_frame${CMAKE_C_OUTPUT_EXTENSION}")
 set(_keel_http_frame_library "${CMAKE_CURRENT_BINARY_DIR}/http_frame${CMAKE_SHARED_LIBRARY_SUFFIX}")
