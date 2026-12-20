@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 
 import support  # noqa: F401
+from tools.registry.index_format import SemVer
 from tools.registry.solver import (
     InvalidRequestError,
     parse_requirement,
@@ -174,6 +175,14 @@ class RequirementMatchingTests(unittest.TestCase):
             ("^1.0.0-alpha.1", "1.0.1-alpha.1", False),
             ("^1.0.0-alpha.1", "1.1.0-alpha.1", False),
             ("^1.0.0-alpha.1", "2.0.0-alpha.1", False),
+            ("^0.2.3-alpha.1", "0.2.3-beta.1", True),
+            ("^0.2.3-alpha.1", "0.2.3", True),
+            ("^0.2.3-alpha.1", "0.2.4", True),
+            ("^0.2.3-alpha.1", "0.2.4-alpha.1", False),
+            ("^0.2.3-alpha.1", "0.3.0-alpha.1", False),
+            ("^0.0.0-alpha.1", "0.0.0-alpha.2", True),
+            ("^0.0.0-alpha.1", "0.0.0", True),
+            ("^0.0.0-alpha.1", "0.0.1-alpha.1", False),
             ("~1.2.0-alpha.1", "1.2.0-beta.1", True),
             ("~1.2.0-alpha.1", "1.2.0", True),
             ("~1.2.0-alpha.1", "1.2.9", True),
@@ -197,6 +206,32 @@ class RequirementMatchingTests(unittest.TestCase):
                     requirement_matches(requirement, version),
                     expected,
                 )
+
+    def test_exclusive_upper_bound_rejects_boundary_prereleases(self) -> None:
+        vectors = (
+            ("^1.0.0,<2.0.0-rc.2", "2.0.0-rc.1", False),
+            ("^1.0.0,=2.0.0-alpha.1", "2.0.0-alpha.1", False),
+            ("~1.2.0,<1.3.0-rc.2", "1.3.0-rc.1", False),
+            ("1.2,<1.3.0-rc.2", "1.3.0-rc.1", False),
+            ("=1.2,<1.3.0-rc.2", "1.3.0-rc.1", False),
+            ("<=1.2,<1.3.0-rc.2", "1.3.0-rc.1", False),
+            ("<2,>=2.0.0-alpha.1", "2.0.0-alpha.1", False),
+            ("<1.2,>=1.2.0-alpha.1", "1.2.0-alpha.1", False),
+            ("^0.2.3,<0.3.0-alpha.5", "0.3.0-alpha.1", False),
+            ("^0.0.3,<0.0.4-alpha.5", "0.0.4-alpha.1", False),
+            ("^1.0.0,>=1.5.0-rc.1,<1.5.0", "1.5.0-rc.2", True),
+        )
+        for requirement, version, expected in vectors:
+            with self.subTest(requirement=requirement, version=version):
+                self.assertEqual(
+                    requirement_matches(requirement, version),
+                    expected,
+                )
+
+        caret_comparator = parse_requirement("^1.0.0").clauses[0].comparators[0]
+        self.assertFalse(caret_comparator.matches(SemVer.parse("2.0.0-alpha.1")))
+        tilde_comparator = parse_requirement("~1.2.0").clauses[0].comparators[0]
+        self.assertFalse(tilde_comparator.matches(SemVer.parse("1.3.0-alpha.1")))
 
     def test_or_clauses_gate_prereleases_independently(self) -> None:
         vectors = (
