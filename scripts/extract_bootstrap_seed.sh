@@ -214,6 +214,7 @@ import sys
 
 ir = Path(sys.argv[1]).read_text(encoding="utf-8")
 ir = re.sub(r"^target (datalayout|triple) = [^\n]*\n", "", ir, flags=re.M)
+ir = re.sub(r'^[ \t]*(?:tail )?call void asm sideeffect "(?:yield|pause)", ""\(\)[^\n]*\n', "", ir, flags=re.M)
 abi_marker = re.search(r'^(!\d+) = !\{i32 \d+, !"keel\.abi\.fingerprint", [^\n]*\n', ir, re.M)
 if abi_marker:
     marker = abi_marker[1]
@@ -271,7 +272,7 @@ if ! (cd "$ROOT_DIR" && \
     KEEL_STD_DIR="$ROOT_DIR/std" \
     KEEL_SOURCE_ROOT="$ROOT_DIR" \
     "$BUILD_DIR/kova-stage2" check compiler/kova_s1.kova \
-        --opt=0 --obs=off --self-link --emit-cbpir="$STAGED_CBPIR" --emit-llvm \
+        --opt=2 --obs=off --self-link --emit-cbpir="$STAGED_CBPIR" --emit-llvm \
     > "$WORK_DIR/stage1-emit.log" 2>&1); then
     tail -n 80 "$WORK_DIR/stage1-emit.log"
     exit 1
@@ -306,8 +307,8 @@ for package_ll in "${PACKAGE_LL[@]}"; do
     NEUTRALIZED_LL+=("$neutralized")
 done
 "$LLVM_LINK" "${NEUTRALIZED_LL[@]}" -o "$WORK_DIR/linked.bc"
-"$LLVM_OPT" -passes='function(mem2reg,simplifycfg),strip-dead-prototypes' -strip-debug \
-    "$WORK_DIR/linked.bc" -o "$STAGED_BC"
+"$LLVM_OPT" -passes='internalize,globaldce,strip-dead-prototypes' \
+    -internalize-public-api-list=main -strip-debug "$WORK_DIR/linked.bc" -o "$STAGED_BC"
 "$LLVM_DIS" -o "$WORK_DIR/portable.ll" < "$STAGED_BC"
 python3 - "$ROOT_DIR" "$STAGED_CBPIR" "$WORK_DIR/portable.ll" <<'PYTHON'
 from pathlib import Path
@@ -328,6 +329,8 @@ for name in sys.argv[2:]:
 # hosts. The compiler/runtime boundary of this module uses scalars and pointers.
 with Path(sys.argv[3]).open(encoding="utf-8") as portable:
     for line in portable:
+        if "asm sideeffect" in line:
+            sys.exit(f"error: seed retains target-specific inline asm: {line}")
         if line.startswith(("target triple ", "target datalayout ")):
             sys.exit(f"error: seed retains a target directive: {line}")
         if re.match(r'^!\d+ = !\{i32 \d+, !"keel\.abi\.fingerprint", ', line):

@@ -2311,7 +2311,6 @@ if(KEEL_PREBUILT_STAGE1_COMPILER)
     keel_stage_cached_file("${KEEL_PREBUILT_STAGE1_COMPILER}" "${_keel_stage1_exe}")
 else()
 set(_keel_stage1_debug_opt --opt=0)
-set(_keel_stage1_release_opt --release)
 if(NOT KEEL_BOOTSTRAP_BACKEND_RSP OR (_keel_compiler_only AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$"))
     # The compiler-only path gets the backend and runtime from its response
     # file. Build only the private compatibility archive for the staged code.
@@ -2417,7 +2416,6 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         # The portable seed emits suspension attributes after debug metadata.
         # O2 omits that metadata until the current compiler takes over.
         set(_keel_stage1_debug_opt --opt=2)
-        set(_keel_stage1_release_opt --opt=2)
     endif()
     set(_keel_seed_obj "${_keel_seed_dir}/seed.o")
     set(_keel_verified_seed "${_keel_seed_dir}/verified-seed.bc")
@@ -2458,7 +2456,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
         COMPILE ${_keel_stage1_bootstrap_command} build "${_keel_bootstrap_entry}"
             --self-link ${_keel_seed_context_option}
-            "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:${_keel_stage1_release_opt}>"
+            "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
         LINK_INPUTS ${_keel_seed_context_lib} ${_keel_seed_fs_cache_inputs}
             "$<$<PLATFORM_ID:Windows>:${_keel_seed_sched_inputs}>"
         DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_bootstrap_link_rsp}" ${_keel_stage1_dll}
@@ -2476,7 +2474,7 @@ add_custom_command(
             build "${_keel_bootstrap_entry}"
             -o "${_keel_stage1_exe}"
             --self-link ${_keel_seed_context_option}
-            "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:${_keel_stage1_release_opt}>"
+            "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
             ${_keel_bootstrap_depfile_arg}
     ${_keel_bootstrap_rewrite}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"

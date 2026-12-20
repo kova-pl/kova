@@ -38,8 +38,6 @@ int main(int argc, char **argv) {
     keel_llvm_bridge_status status = keel_llvm_bridge_cgu_create(&compile, &cgu, &error);
     if (status == KEEL_LLVM_BRIDGE_OK)
         status = keel_llvm_bridge_cgu_load_portable_bitcode(cgu, argv[1], &error);
-    if (status == KEEL_LLVM_BRIDGE_OK && level > 0)
-        status = keel_llvm_bridge_cgu_optimize(cgu, level, &error);
     if (status == KEEL_LLVM_BRIDGE_OK)
         status = keel_llvm_bridge_cgu_emit_object(cgu, argv[3], NULL, &error);
     keel_llvm_bridge_cgu_destroy(cgu);
