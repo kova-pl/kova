@@ -2373,25 +2373,57 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     }
     if plan.command == "check" {
         if emit_llvm {
-            let entry_art = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
-            if !entry_art.has_artifact { return qbuild_err("missing CBPIR artifact for --emit-llvm") }
             let ll_target = LilTarget {
                 kind: if is_wasm_target { 2 } else { 1 },
                 triple: target_triple,
                 data_layout: "",
             }
-            let ll_res = lil_lower_pir_blob_to_ll(entry_art.cbpir_bytes, LilLowerOptions {
-                target: ll_target,
-                entry: !shared && !export_only,
-                line_tables: false,
-                optimized: opt_level > 0,
-                size_level: opt_level,
-                split_dwarf_name: "",
-                export_only: export_only,
-                package_object: false,
-            })
-            if ll_res.diagnostic != "" { return qbuild_err(ll_res.diagnostic) }
-            println(ll_res.ll)
+            let emit_llvm_dir = unsafe { keel_env_get("KOVA_EMIT_LLVM_DIR") }
+            if emit_llvm_dir == "" {
+                let entry_art = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
+                if !entry_art.has_artifact { return qbuild_err("missing CBPIR artifact for --emit-llvm") }
+                let ll_res = lil_lower_pir_blob_to_ll(entry_art.cbpir_bytes, LilLowerOptions {
+                    target: ll_target,
+                    entry: !shared && !export_only,
+                    line_tables: false,
+                    optimized: opt_level > 0,
+                    size_level: opt_level,
+                    split_dwarf_name: "",
+                    export_only: export_only,
+                    package_object: false,
+                })
+                if ll_res.diagnostic != "" { return qbuild_err(ll_res.diagnostic) }
+                println(ll_res.ll)
+            } else {
+                if !qbuild_ensure_dir(emit_llvm_dir) { return qbuild_err("cannot create LLVM emission directory") }
+                let mut package_index: i64 = 0
+                let mut ti: i64 = 0
+                while ti < graph.topo_order.len() {
+                    let pid = graph.topo_order.index_get(ti)
+                    ti += 1
+                    if !vec_contains_u32(graph.user_pkg_ids, pid) || qbuild_is_sysroot_pkg(db, pid) { continue }
+                    let package_art = db.pkg_artifacts.index_get(qdb_i64(pid))
+                    if !package_art.has_artifact { return qbuild_err("missing CBPIR artifact for package LLVM emission") }
+                    let ll_res = lil_lower_pir_blob_to_ll(package_art.cbpir_bytes, LilLowerOptions {
+                        target: ll_target,
+                        entry: pid == graph.entry_pkg_id,
+                        line_tables: false,
+                        optimized: opt_level > 0,
+                        size_level: opt_level,
+                        split_dwarf_name: "",
+                        export_only: export_only,
+                        package_object: pid != graph.entry_pkg_id,
+                    })
+                    if ll_res.diagnostic != "" { return qbuild_err(ll_res.diagnostic) }
+                    let index_text = i64_text(package_index)
+                    let padded_index = if package_index < 10 { "000" + index_text } else if package_index < 100 { "00" + index_text } else if package_index < 1000 { "0" + index_text } else { index_text }
+                    let output_path = host_path_join(emit_llvm_dir, "pkg_" + padded_index + ".ll")
+                    let output_bytes = DomainBytes.from_str(ll_res.ll) catch { return qbuild_err("cannot allocate LLVM package output") }
+                    qbuild_write_file_bytes(output_path, output_bytes) catch werr { output_bytes.drop(); return qbuild_err(werr) }
+                    output_bytes.drop()
+                    package_index += 1
+                }
+            }
         }
         if inspect || metadata {
             let pid = qdb_i64(graph.entry_pkg_id)
