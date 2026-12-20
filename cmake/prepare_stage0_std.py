@@ -32,12 +32,61 @@ def strip_stage0_policy_annotations(text):
 
 
 def strip_stage0_unsupported_annotations(text):
-    # These annotations are introduced after the v0.5.0 seed. Restrict the
-    # match to complete leading lines so annotation-like text in strings and
-    # comments remains unchanged. The argument form allows nested parentheses
-    # used by current annotation payloads.
-    annotation = r'(?m)^[ \t]*@(?:experimental|internal|scoped)(?:\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\))?[ \t]*\n'
-    return re.sub(annotation, "", text)
+    # These annotations are introduced after the v0.5.0 seed. They may be
+    # indented inside an impl and their arguments may span lines or contain
+    # balanced parentheses, so a line-oriented regular expression is unsafe.
+    unsupported = {"doc", "callback_sync", "experimental", "internal", "scoped"}
+    leading = re.compile(r"(?m)^[ \t]*@([A-Za-z_]\w*)")
+    removals = []
+    search_from = 0
+    while match := leading.search(text, search_from):
+        if match.group(1) not in unsupported:
+            search_from = match.end()
+            continue
+
+        end = text.find("\n", match.end())
+        if end == -1:
+            end = len(text)
+        cursor = match.end()
+        while cursor < end and text[cursor].isspace():
+            cursor += 1
+        if cursor < end and text[cursor] == "(":
+            depth = 0
+            in_string = False
+            escaped = False
+            cursor = text.find("(", match.end())
+            while cursor < len(text):
+                char = text[cursor]
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == '"':
+                        in_string = False
+                elif char == '"':
+                    in_string = True
+                elif char == "(":
+                    depth += 1
+                elif char == ")":
+                    depth -= 1
+                    if depth == 0:
+                        cursor += 1
+                        break
+                cursor += 1
+            end = text.find("\n", cursor)
+            if end == -1:
+                end = len(text)
+        else:
+            end = text.find("\n", match.end())
+            if end == -1:
+                end = len(text)
+        removals.append((match.start(), end + (end < len(text))))
+        search_from = end + (end < len(text))
+
+    for start, end in reversed(removals):
+        text = text[:start] + text[end:]
+    return text
 
 
 def strip_stage0_nodrop_supertraits(text, allowed_traits=()):
