@@ -1,79 +1,23 @@
-"""Generate the offline std capability summary and per-import signatures."""
+"""Generate the std capability index from compiler frontend JSON."""
 
 import argparse
 from collections import defaultdict
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 
 from std_visibility import PRIVATE_STD, check_compiler_policy
 from audit_std_core_boundaries import keel_imports, mask_keel_source
-
 
 LEVEL_ZERO_LIMIT = 550
 SUMMARY_FILE = "std_capability_index.json"
 FILE_LIST = "std_capability_files.txt"
 PUBLIC_STABILITIES = {"Stable", "Beta"}
-PACKAGE = r"(?:std|x)(?:\.[A-Za-z_]\w*)+"
-PACKAGE_LINE = re.compile(rf"(?m)^package\s+({PACKAGE})[ \t]*$")
-# Apply only to masked source so comments and string literals cannot opt in.
+PACKAGE = re.compile(r"(?:std|x)(?:\.[A-Za-z_]\w*)+")
 EXPERIMENTAL_PACKAGE = re.compile(r"@experimental\s*\([^)]*\)\s*(?:@\w+(?:\([^)]*\))?\s*)*package\b")
 PRIVATE_NAMESPACE = PRIVATE_STD
-DECLARATION = re.compile(
-    r"\b(?:pub\s+(?:extern\s+)?(fn|const|struct|enum|trait|type)\s+([A-Za-z_]\w*)"
-    r"|impl\b)|[{}]"
-)
-IMPL_NAME = re.compile(r"impl\s*(?:\[[^\]]*\]\s*)?([A-Za-z_]\w*)")
-HIDDEN_ATTRIBUTE = re.compile(r"(?:@internal\b|@doc\(\s*hidden\s*\))(?:\s*@\w+(?:\([^\n]*\))?)*\s*$")
-
-
-def signature_end(masked, declaration, kind):
-    # Parentheses and square brackets can contain multiline parameter lists
-    # and higher-order types. The outer body or initializer ends a signature.
-    depth = 0
-    for index in range(declaration.end(), len(masked)):
-        char = masked[index]
-        if char in "([":
-            depth += 1
-        elif char in ")]":
-            depth -= 1
-        elif depth == 0:
-            if char in "{};" or (char == "=" and kind == "const"):
-                return index
-            if char == "\n" and (kind != "fn" or ")" in masked[declaration.end():index]):
-                return index
-    return len(masked)
-
-
-def public_signatures(source, masked):
-    scope = []
-    pending = None
-    offset = 0
-    signatures = set()
-    while match := DECLARATION.search(masked, offset):
-        offset = match.end()
-        if match[0] == "impl" and not scope:
-            owner = IMPL_NAME.match(masked, match.start())
-            if owner:
-                pending = owner[1]
-        elif match[0] == "{":
-            scope.append(pending)
-            pending = None
-        elif match[0] == "}":
-            if scope:
-                scope.pop()
-        elif match[1] and (not scope or (len(scope) == 1 and scope[0] and match[1] == "fn")):
-            end = signature_end(masked, match, match[1])
-            offset = end
-            if HIDDEN_ATTRIBUTE.search(masked[max(0, match.start() - 256):match.start()]):
-                continue
-            signature = " ".join(source[match.start():end].split())
-            if PRIVATE_NAMESPACE.search(signature) or re.search(r'\bextern\s+"[cC]"', signature) or not signature:
-                continue
-            if scope:
-                signature = f"{scope[0]}.{signature.removeprefix('pub fn ')}"
-            signatures.add(signature)
-    return signatures
 
 
 def import_paths(path):
@@ -84,27 +28,105 @@ def import_paths(path):
     yield key
 
 
-def scan_std(root, policies, files=None):
-    sources = {}
-    modules = {}
-    for path in sorted(p for tree in ("std", "x") for p in (root / tree).rglob("*.kova")):
-        relative = path.relative_to(root)
-        top_level = ".".join(relative.with_suffix("").parts[:2])
-        if top_level not in policies:
+def _compiler(root):
+    return os.environ.get("KOVA_BIN") or "kova"
+
+
+def _frontend_document(root, path):
+    result = subprocess.run(
+        [_compiler(root), "check", str(path), "--emit-sema-json"],
+        cwd=root, check=True, capture_output=True, text=True,
+    )
+    return json.loads(result.stdout)
+
+
+def _symbol_text(symbol):
+    if isinstance(symbol, str):
+        return symbol.strip()
+    if not isinstance(symbol, dict):
+        return ""
+    for key in ("signature", "declaration", "text"):
+        value = symbol.get(key)
+        if isinstance(value, str) and value.strip():
+            return " ".join(value.split())
+    return ""
+
+
+def _frontend_symbols(document):
+    return {row["qualified_name"] for row in document.get("symbols", [])
+            if row.get("is_pub") and row.get("qualified_name")}
+
+
+def _tokens(masked):
+    tokens = []
+    index = 0
+    while index < len(masked):
+        if masked[index].isalpha() or masked[index] == "_":
+            end = index + 1
+            while end < len(masked) and (masked[end].isalnum() or masked[end] == "_"):
+                end += 1
+            tokens.append((masked[index:end], index, end))
+            index = end
+        else:
+            if masked[index] in "{};=":
+                tokens.append((masked[index], index, index + 1))
+            index += 1
+    return tokens
+
+
+def _source_signatures(source, package, frontend_symbols):
+    masked = mask_keel_source(source)
+    tokens = _tokens(masked)
+    signatures = set()
+    owner = None
+    brace_depth = 0
+    index = 0
+    while index < len(tokens):
+        token, start, _ = tokens[index]
+        if token == "{":
+            brace_depth += 1
+        elif token == "}":
+            brace_depth = max(0, brace_depth - 1)
+            if brace_depth == 0:
+                owner = None
+        if token == "impl" and brace_depth == 0 and index + 1 < len(tokens):
+            candidate = tokens[index + 1][0]
+            owner = candidate
+        if token != "pub":
+            index += 1
             continue
-        source = path.read_text(encoding="utf-8")
-        masked = mask_keel_source(source)
-        declared = PACKAGE_LINE.search(masked)
-        if not declared or (files is not None and files.get(relative.as_posix()) != declared[1]) or PRIVATE_NAMESPACE.search(declared[1]):
+        kind_index = index + 1
+        if kind_index < len(tokens) and tokens[kind_index][0] == "extern":
+            kind_index += 1
+        if kind_index + 1 >= len(tokens) or tokens[kind_index][0] not in {"fn", "const", "struct", "enum", "trait", "type"}:
+            index += 1
             continue
-        if EXPERIMENTAL_PACKAGE.search(masked):
-            policies[top_level] = "Beta"
-        sources[relative] = (declared[1], public_signatures(source, masked), keel_imports(source))
-        for module in import_paths(relative):
-            # Nested entries have precedence over a sibling flat file.
-            if module not in modules or len(relative.parts) > len(modules[module].parts):
-                modules[module] = relative
-    return sources, modules
+        name = tokens[kind_index + 1][0]
+        qualified = f"{package}.{name}"
+        if qualified not in frontend_symbols or "extern" in masked[max(0, start - 32):start]:
+            index += 1
+            continue
+        end = tokens[kind_index + 2][1] if kind_index + 2 < len(tokens) else len(source)
+        depth = 0
+        cursor = end
+        while cursor < len(masked):
+            char = masked[cursor]
+            if char in "([":
+                depth += 1
+            elif char in ")]":
+                depth = max(0, depth - 1)
+            elif depth == 0 and char in "{;=":
+                break
+            elif depth == 0 and char == "\n" and masked[start:cursor].count(")"):
+                break
+            cursor += 1
+        text = " ".join(source[start:cursor].split())
+        if owner and brace_depth:
+            text = f"{owner}.{text.removeprefix('pub fn ')}"
+        if text and "@internal" not in masked[max(0, start - 256):start]:
+            signatures.add(text)
+        index = kind_index + 2
+    return signatures
 
 
 def signatures_in_module(entry, sources, modules):
@@ -120,57 +142,60 @@ def signatures_in_module(entry, sources, modules):
         _, exports, imports = sources[path]
         signatures.update(exports)
         for name in imports:
-            if name.startswith(("std.", "x.")):
-                if name in modules:
-                    pending.append(modules[name])
-            elif "." not in name:
-                pending.extend((path.parent / name / f"{name}.kova", path.parent / f"{name}.kova"))
+            if name.startswith(("std.", "x.")) and name in modules:
+                pending.append(modules[name])
     return signatures
+
+
+def scan_std(root, policies, files=None):
+    sources, modules = {}, {}
+    paths = (path for tree in ("std", "x") for path in (root / tree).rglob("*.kova"))
+    for source_path in sorted(paths):
+        relative = source_path.relative_to(root)
+        package = (files or {}).get(relative.as_posix())
+        if package not in policies or package.startswith("std.private"):
+            continue
+        document = _frontend_document(root, source_path)
+        frontend_symbols = _frontend_symbols(document)
+        sources[relative] = (
+            package, _source_signatures(source_path.read_text(encoding="utf-8"), package, frontend_symbols),
+            keel_imports(source_path.read_text(encoding="utf-8")),
+        )
+        for module in import_paths(relative):
+            if module not in modules or len(relative.parts) > len(modules[module].parts):
+                modules[module] = relative
+    return sources, modules
 
 
 def generate(root, destination):
     check_compiler_policy()
     manifest = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
     policies = {}
-    for package, row in manifest["packages"].items():
-        if not re.fullmatch(PACKAGE, package) or PRIVATE_NAMESPACE.search(package):
-            continue
-        stability = row.get("stability", "Stable" if row["tier"] == "TIER1_FREEZE" else "Beta")
+    for name, row in manifest["packages"].items():
+        stability = row.get("stability", "Stable" if row.get("tier") == "TIER1_FREEZE" else "Beta")
         if stability in PUBLIC_STABILITIES:
-            policies[package] = stability
-
+            policies[name] = stability
     sources, modules = scan_std(root, policies, manifest.get("query_files", {}))
-    groups = defaultdict(list)
-    slices = {}
+    groups, slices = defaultdict(list), {}
     for module, entry in sorted(modules.items()):
         signatures = signatures_in_module(entry, sources, modules)
         if signatures:
             slices[module] = "\n".join(sorted(signatures)) + "\n"
-            if module.startswith("x."):
-                continue
-            groups[".".join(module.split(".")[:2])].append(module)
-
-    # The summary shares the std. prefix. Use an actual import path for
-    # packages that ship submodules without a top-level entry.
+            if module.startswith("std."):
+                groups[module.split(".")[1]].append(module)
     level_zero = {"Stable": [], "Beta": []}
     for package, candidates in sorted(groups.items()):
         primary = min(candidates, key=lambda name: (name.count("."), name))
-        level_zero[policies[package]].append(primary.removeprefix("std."))
+        level_zero[policies[f"std.{package}"]].append(primary.removeprefix("std."))
     summary = json.dumps({"prefix": "std.", **level_zero}, separators=(",", ":")) + "\n"
-    # All summary text is ASCII. The byte count bounds byte-based tokenizers,
-    # including the least favorable case of one token per byte.
     if len(summary.encode("ascii")) > LEVEL_ZERO_LIMIT:
         raise ValueError("std capability summary exceeds its 550-token budget")
-
     destination.mkdir(parents=True, exist_ok=True)
     signature_dir = destination / "std"
     signature_dir.mkdir(exist_ok=True)
     expected = {f"{module}.txt": text for module, text in slices.items()}
     for name, text in expected.items():
         (signature_dir / name).write_text(text, encoding="utf-8", newline="\n")
-    for path in signature_dir.glob("*.txt"):
-        if path.name not in expected:
-            path.unlink()
     (destination / SUMMARY_FILE).write_text(summary, encoding="ascii", newline="\n")
     (destination / FILE_LIST).write_text(
         SUMMARY_FILE + "\n" + "".join(f"std/{name}\n" for name in sorted(expected)),
