@@ -118,8 +118,8 @@ try:
                 f"seed_tag=bootstrap-v{version}-{commit}\n"
                 "seed_url_template=https://github.com/kova-pl/kova/releases/download/{tag}/{filename}\n"
                 "release_status=publish verified seed assets before removing tracked seeds\n"
-                f"seed_file={seed_name}\n"
-                "seed_format=cbpir-v1\n"
+                f"cbpir_file={seed_name}\n"
+                "cbpir_format=cbpir-v1\n"
                 f"bitcode_file={bitcode_name}\n"
                 "bitcode_format=llvm-bc-portable-native64\n"
                 f"bitcode_bytes={len(bc_data)}\n"
@@ -127,8 +127,8 @@ try:
                 f"compiler_version={version}\n"
                 f"base_commit={commit}\n"
                 "stage1_entry=compiler/kova_s1.kova\n"
-                f"seed_bytes={len(data)}\n"
-                f"seed_sha256={digest}\n"
+                f"cbpir_bytes={len(data)}\n"
+                f"cbpir_sha256={digest}\n"
                 "llvm_major=23\n",
                 encoding="utf-8",
             )
