@@ -125,10 +125,20 @@ class DaemonSchedulerSingleflightTests(unittest.TestCase):
                                   env=env, text=True, capture_output=True, timeout=180)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            builds = list(pool.map(build, projects))
+            futures = [pool.submit(build, project) for project in projects]
+            deadline = time.monotonic() + 30
+            observed_active = False
+            while time.monotonic() < deadline:
+                scheduler = self.status()
+                observed_active = observed_active or scheduler["heavy_active"] >= 1
+                if observed_active:
+                    break
+                time.sleep(0.1)
+            check = subprocess.run([KOVA, "check", str(projects[0])], cwd=projects[0], env=env,
+                                   text=True, capture_output=True, timeout=120)
+            builds = [future.result(timeout=180) for future in futures]
+        self.assertTrue(observed_active, self.status())
         self.assertTrue(all(result.returncode == 0 for result in builds), builds)
-        check = subprocess.run([KOVA, "check", str(projects[0])], cwd=projects[0], env=env,
-                               text=True, capture_output=True, timeout=120)
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
         scheduler = self.status()
         self.assertEqual(scheduler["heavy_limit"], 1)
