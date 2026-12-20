@@ -135,7 +135,8 @@ def test_no_drop_downgrade_is_limited_to_portable_sdk_declarations(tmp_path):
     for path, names in contracts.items():
         source = root / path
         original = source.read_text()
-        assert (modern / path).read_text() == original
+        assert "NoDrop" not in (modern / path).read_text()
+        assert "@experimental" not in (modern / path).read_text()
         dest = tmp_path / path
         dest.parent.mkdir(parents=True, exist_ok=True)
         stage(source, dest)
