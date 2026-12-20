@@ -1,0 +1,226 @@
+import std.bytes.{Bytes}
+import std.cli.{ProgressBar, Prompt, PromptErr}
+import std.text.{byte_len, ends_with, starts_with}
+
+extern "C" fn pipe(fds: *mut i32) -> i32
+extern "C" fn write(fd: i32, buffer: *const u8, count: usize) -> i64
+extern "C" fn close(fd: i32) -> i32
+extern "C" fn dup(fd: i32) -> i32
+extern "C" fn dup2(oldfd: i32, newfd: i32) -> i32
+
+const I64_MAX: i64 = 9223372036854775807
+const I64_MIN: i64 = -9223372036854775807 - 1
+
+fn make_pipe_with_bytes(mut data: Bytes) -> i32 {
+    let mut fd_buf = Bytes.try_with_capacity(8) catch {
+        assert_msg(false, "failed to allocate pipe fd buffer")
+        return -1
+    }
+    defer fd_buf.drop()
+    fd_buf.set_len(8)
+    let raw_ptr = fd_buf.as_mut_ptr()
+    let fds_ptr = unsafe { ptr.from_addr[*mut i32](builtin.addr(raw_ptr)) }
+    let rc = unsafe { pipe(fds_ptr) }
+    assert_eq(rc, 0)
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(raw_ptr)) }
+    let read_fd = unsafe { ptr_load[i32](addr, 0) }
+    let write_fd = unsafe { ptr_load[i32](addr, 1) }
+
+    let total = data.len()
+    if total > 0 {
+        let base_addr = unsafe { builtin.addr(data.as_mut_ptr()) }
+        let mut written: i64 = 0
+        while written < total {
+            let chunk_ptr = unsafe {
+                ptr.from_addr[*const u8](base_addr + builtin.lossy_to[usize](written))
+            }
+            let n = unsafe { write(write_fd, chunk_ptr, builtin.lossy_to[usize](total - written)) }
+            assert_msg(n > 0, "pipe write failed")
+            written += n
+        }
+    }
+    let _ = unsafe { close(write_fd) }
+    return read_fd
+}
+
+fn make_pipe_with_str(text: String) -> i32 {
+    let mut data = Bytes.from_str(text) catch {
+        assert_msg(false, "failed to build pipe input bytes")
+        return -1
+    }
+    defer data.drop()
+    return make_pipe_with_bytes(mut data)
+}
+
+@test("prompt reads consecutive lines without overread")
+fn test_prompt_consecutive_lines_no_overread() -> void {
+    let read_fd = make_pipe_with_str("Alice\nBob\n")
+    defer { let _ = unsafe { close(read_fd) } }
+
+    let first = Prompt.read_line_from_fd(read_fd, 64) catch {
+        assert_msg(false, "first prompt line failed")
+        return
+    }
+    let second = Prompt.read_line_from_fd(read_fd, 64) catch {
+        assert_msg(false, "second prompt line failed")
+        return
+    }
+    let eof = Prompt.read_line_from_fd(read_fd, 64) catch {
+        assert_msg(false, "eof prompt line failed")
+        return
+    }
+    assert_eq(first, "Alice")
+    assert_eq(second, "Bob")
+    assert_eq(eof, "")
+}
+
+@test("prompt stdin input reads consecutive lines via fd 0")
+fn test_prompt_stdin_input_consecutive() -> void {
+    let read_fd = make_pipe_with_str("Alice\nBob\n")
+    let saved_stdin = unsafe { dup(0) }
+    assert_msg(saved_stdin >= 0, "dup(0) failed")
+    assert_msg(unsafe { dup2(read_fd, 0) } >= 0, "dup2(read_fd, 0) failed")
+    let _ = unsafe { close(read_fd) }
+
+    let first = Prompt.input("First name?", "default1")
+    let second = Prompt.input("Second name?", "default2")
+
+    let _ = unsafe { dup2(saved_stdin, 0) }
+    let _ = unsafe { close(saved_stdin) }
+
+    assert_eq(first, "Alice")
+    assert_eq(second, "Bob")
+}
+
+@test("prompt handles CRLF, empty line, and EOF without newline")
+fn test_prompt_crlf_empty_and_eof() -> void {
+    let read_fd = make_pipe_with_str("  Alice  \r\n\nBob")
+    defer { let _ = unsafe { close(read_fd) } }
+
+    let first = Prompt.read_line_from_fd(read_fd, 64) catch {
+        assert_msg(false, "first line failed")
+        return
+    }
+    let second = Prompt.read_line_from_fd(read_fd, 64) catch {
+        assert_msg(false, "empty line failed")
+        return
+    }
+    let third = Prompt.read_line_from_fd(read_fd, 64) catch {
+        assert_msg(false, "eof-terminated line failed")
+        return
+    }
+    assert_eq(first, "Alice")
+    assert_eq(second, "")
+    assert_eq(third, "Bob")
+}
+
+@test("prompt preserves multi-byte UTF-8 characters")
+fn test_prompt_multibyte_utf8() -> void {
+    let read_fd = make_pipe_with_str("你好世界\n🚀 café\n")
+    defer { let _ = unsafe { close(read_fd) } }
+
+    let first = Prompt.read_line_from_fd(read_fd, 64) catch {
+        assert_msg(false, "utf8 first line failed")
+        return
+    }
+    let second = Prompt.read_line_from_fd(read_fd, 64) catch {
+        assert_msg(false, "utf8 second line failed")
+        return
+    }
+    assert_eq(first, "你好世界")
+    assert_eq(second, "🚀 café")
+}
+
+@test("prompt drains overlong line to newline and keeps next prompt clean")
+fn test_prompt_drains_overlong_line() -> void {
+    let read_fd = make_pipe_with_str("abcdefghij\nBob\nabcd\nNext\n")
+    defer { let _ = unsafe { close(read_fd) } }
+
+    let too_long = match Prompt.read_line_from_fd(read_fd, 4) {
+        Err(PromptErr.LineTooLong) => true,
+        _ => false,
+    }
+    assert_msg(too_long, "expected PromptErr.LineTooLong")
+
+    let next_after_overflow = Prompt.read_line_from_fd(read_fd, 4) catch {
+        assert_msg(false, "line after overflow should succeed")
+        return
+    }
+    assert_eq(next_after_overflow, "Bob")
+
+    let exact_fit = Prompt.read_line_from_fd(read_fd, 4) catch {
+        assert_msg(false, "exact-fit line should succeed")
+        return
+    }
+    assert_eq(exact_fit, "abcd")
+
+    let trailing = Prompt.read_line_from_fd(read_fd, 4) catch {
+        assert_msg(false, "line after exact-fit should succeed")
+        return
+    }
+    assert_eq(trailing, "Next")
+}
+
+@test("prompt returns InvalidUtf8 instead of swallowing invalid bytes as empty")
+fn test_prompt_invalid_utf8_returns_error() -> void {
+    let mut raw = Bytes.try_with_capacity(16) catch {
+        assert_msg(false, "alloc failed")
+        return
+    }
+    defer raw.drop()
+    raw.push_byte(255) catch { assert_msg(false, "push 0xff failed") }
+    raw.push_byte(254) catch { assert_msg(false, "push 0xfe failed") }
+    raw.push_byte(10) catch { assert_msg(false, "push newline failed") }
+    raw.append_str("OkLine\n") catch { assert_msg(false, "append OkLine failed") }
+
+    let read_fd = make_pipe_with_bytes(mut raw)
+    defer { let _ = unsafe { close(read_fd) } }
+
+    let got_invalid_utf8 = match Prompt.read_line_from_fd(read_fd, 64) {
+        Err(PromptErr.InvalidUtf8) => true,
+        _ => false,
+    }
+    assert_msg(got_invalid_utf8, "expected PromptErr.InvalidUtf8 for invalid UTF-8 bytes")
+
+    let next = Prompt.read_line_from_fd(read_fd, 64) catch {
+        assert_msg(false, "next valid line after invalid UTF-8 failed")
+        return
+    }
+    assert_eq(next, "OkLine")
+}
+
+@test("progress bar preserves total <= 0 and normal rendering")
+fn test_progress_bar_normal_and_non_positive_total() -> void {
+    assert_eq(ProgressBar.render(5, 10, 10), "[#####-----] 50%")
+    assert_eq(ProgressBar.render(0, 10, 4), "[----] 0%")
+    assert_eq(ProgressBar.render(10, 10, 4), "[####] 100%")
+    assert_eq(ProgressBar.render(3, 0, 4), "[----] 0%")
+    assert_eq(ProgressBar.render(3, -5, 4), "[----] 0%")
+    assert_eq(ProgressBar.render(3, I64_MIN, 4), "[----] 0%")
+    assert_eq(ProgressBar.render(-5, 10, 4), "[----] 0%")
+    assert_eq(ProgressBar.render(I64_MIN, 10, 4), "[----] 0%")
+    assert_eq(ProgressBar.render(15, 10, 4), "[####] 100%")
+    assert_eq(ProgressBar.render(5, 10, 0), "[-] 50%")
+    assert_eq(ProgressBar.render(5, 10, -10), "[-] 50%")
+    assert_eq(ProgressBar.render(5, 10, I64_MIN), "[-] 50%")
+}
+
+@test("progress bar avoids overflow on huge current, total, and width")
+fn test_progress_bar_extreme_values_no_overflow() -> void {
+    assert_eq(ProgressBar.render(I64_MAX, I64_MAX, 10), "[##########] 100%")
+    assert_eq(ProgressBar.render(I64_MAX - 1, I64_MAX, 10), "[#########-] 99%")
+    assert_eq(ProgressBar.render(I64_MAX / 2, I64_MAX, 10), "[####------] 49%")
+    assert_eq(ProgressBar.render(4611686018427387904, I64_MAX, 10), "[#####-----] 50%")
+    assert_eq(ProgressBar.render(I64_MAX, 10, 4), "[####] 100%")
+    assert_eq(ProgressBar.render(5000000000000000000, 9000000000000000000, 10), "[#####-----] 55%")
+
+    let huge_width_half = ProgressBar.render(5, 10, I64_MAX)
+    assert_msg(starts_with(huge_width_half, "[#"), "huge width 50% should start with [#")
+    assert_msg(ends_with(huge_width_half, "] 50%"), "huge width 50% should end with ] 50%")
+    assert_eq(byte_len(huge_width_half), 1030)
+
+    let huge_all = ProgressBar.render(I64_MAX, I64_MAX, I64_MAX)
+    assert_msg(starts_with(huge_all, "[#"), "huge all 100% should start with [#")
+    assert_msg(ends_with(huge_all, "] 100%"), "huge all 100% should end with ] 100%")
+    assert_eq(byte_len(huge_all), 1031)
+}

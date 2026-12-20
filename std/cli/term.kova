@@ -2,13 +2,16 @@
 
 package std.cli
 
-import std.bytes.{Bytes}
+import std.bytes.{Bytes, BytesErr}
 import std.fmt
 import std.internal.rt
 import std.internal.terminal.{color_enabled}
 import std.text
 
 extern "C" fn read(fd: i32, buffer: *mut u8, count: usize) -> i64
+
+const PROMPT_MAX_LINE_BYTES: i64 = 4096
+const PROGRESS_MAX_WIDTH: i64 = 1024
 
 fn ansi_escape() -> String {
     let buffer = unsafe { keel_buf_new() }
@@ -40,29 +43,69 @@ impl Ansi {
     pub fn cyan(text: String) -> String { return Ansi.styled(text, "36", false) }
 }
 
-fn prompt_stdin_line() -> String {
-    let mut buffer = Bytes.try_with_capacity(1024) catch { return "" }
-    let handle = buffer.runtime_handle()
-    let data = unsafe { keel_bytes_data(handle) }
-    let count = unsafe { read(0, data, 1024) }
-    if count <= 0 {
-        buffer.drop()
-        return ""
+pub enum PromptErr {
+    InvalidUtf8,
+    LineTooLong,
+    IoError,
+    OutOfMemory,
+}
+
+fn prompt_err_message(err: PromptErr) -> String {
+    return match err {
+        PromptErr.InvalidUtf8 => "prompt input error: invalid UTF-8 sequence",
+        PromptErr.LineTooLong => "prompt input error: line exceeds maximum length",
+        PromptErr.IoError => "prompt input error: failed reading input",
+        PromptErr.OutOfMemory => "prompt input error: out of memory",
     }
-    buffer.set_len(count)
-    let mut end = count
-    let mut index = 0
-    while index < count {
-        if unsafe { keel_bytes_at(handle, index) } == 10 {
-            end = index
+}
+
+fn read_prompt_line_from_fd(fd: i32, max_bytes: i64) -> Result[String, PromptErr] {
+    let limit = if max_bytes < 0 { 0 } else { max_bytes }
+    let initial_cap = if limit < 64 { limit } else { 64 }
+    let mut buffer = Bytes.try_with_capacity(initial_cap) catch {
+        return Err(PromptErr.OutOfMemory)
+    }
+    defer buffer.drop()
+    let mut scratch = Bytes.try_with_capacity(1) catch {
+        return Err(PromptErr.OutOfMemory)
+    }
+    defer scratch.drop()
+    scratch.set_len(1)
+    let byte_ptr = scratch.as_mut_ptr()
+
+    let mut overflowed = false
+    while true {
+        let count = unsafe { read(fd, byte_ptr, 1) }
+        if count < 0 {
+            return Err(PromptErr.IoError)
+        }
+        if count == 0 {
             break
         }
-        index += 1
+        let ch = scratch.at(0) ?? 0
+        if ch == 10 {
+            break
+        }
+        if overflowed {
+            continue
+        }
+        if buffer.len() >= limit {
+            overflowed = true
+            continue
+        }
+        buffer.push_byte(ch) catch {
+            return Err(PromptErr.OutOfMemory)
+        }
     }
-    buffer.set_len(end)
-    let raw = buffer.to_str() catch { "" }
-    buffer.drop()
-    return trim(raw)
+
+    if overflowed {
+        return Err(PromptErr.LineTooLong)
+    }
+    return match buffer.to_str() {
+        Ok(text) => Ok(trim(text)),
+        Err(BytesErr.InvalidText) => Err(PromptErr.InvalidUtf8),
+        Err(_) => Err(PromptErr.OutOfMemory),
+    }
 }
 
 pub struct Prompt {}
@@ -91,23 +134,32 @@ impl Prompt {
         return Some(number - 1)
     }
 
-    pub fn confirm(question: String, default_yes: bool) -> bool {
-        println(question)
-        return Prompt.parse_confirm_answer(prompt_stdin_line(), default_yes)
+    pub fn read_line_from_fd(fd: i32, max_bytes: i64) -> Result[String, PromptErr] {
+        return read_prompt_line_from_fd(fd, max_bytes)
     }
 
-    pub fn input(question: String, default_val: String) -> String {
+    pub fn try_read_line() -> Result[String, PromptErr] {
+        return read_prompt_line_from_fd(0, PROMPT_MAX_LINE_BYTES)
+    }
+
+    pub fn try_confirm(question: String, default_yes: bool) -> Result[bool, PromptErr] {
         println(question)
-        let line = prompt_stdin_line()
+        let line = Prompt.try_read_line() catch err { return Err(err) }
+        return Ok(Prompt.parse_confirm_answer(line, default_yes))
+    }
+
+    pub fn try_input(question: String, default_val: String) -> Result[String, PromptErr] {
+        println(question)
+        let line = Prompt.try_read_line() catch err { return Err(err) }
         if line == "" {
-            return default_val
+            return Ok(default_val)
         }
-        return line
+        return Ok(line)
     }
 
-    pub fn select_one(question: String, items: []String) -> Option[String] {
+    pub fn try_select_one(question: String, items: []String) -> Result[Option[String], PromptErr] {
         if items.len() == 0 {
-            return None
+            return Ok(None)
         }
         println(question)
         let mut index = 0
@@ -115,46 +167,121 @@ impl Prompt {
             println("  " + fmt_i64(index + 1) + ". " + items[index])
             index += 1
         }
-        let answer = Prompt.parse_select_answer(prompt_stdin_line(), items.len())
+        let line = Prompt.try_read_line() catch err { return Err(err) }
+        let answer = Prompt.parse_select_answer(line, items.len())
         return match answer {
-            Some(choice) => Some(items[choice]),
-            None => None,
+            Some(choice) => Ok(Some(items[choice])),
+            None => Ok(None),
         }
     }
+
+    pub fn confirm(question: String, default_yes: bool) -> bool {
+        return match Prompt.try_confirm(question, default_yes) {
+            Ok(value) => value,
+            Err(err) => {
+                eprintln(prompt_err_message(err))
+                default_yes
+            },
+        }
+    }
+
+    pub fn input(question: String, default_val: String) -> String {
+        return match Prompt.try_input(question, default_val) {
+            Ok(value) => value,
+            Err(err) => {
+                eprintln(prompt_err_message(err))
+                default_val
+            },
+        }
+    }
+
+    pub fn select_one(question: String, items: []String) -> Option[String] {
+        return match Prompt.try_select_one(question, items) {
+            Ok(value) => value,
+            Err(err) => {
+                eprintln(prompt_err_message(err))
+                None
+            },
+        }
+    }
+}
+
+fn mul_div_floor_u63(a: i64, b: i64, c: i64) -> i64 {
+    let mut bit: i64 = 1
+    while bit <= b / 2 {
+        bit = bit * 2
+    }
+    let mut q: i64 = 0
+    let mut r: i64 = 0
+    while bit > 0 {
+        if r >= c - r {
+            q = q * 2 + 1
+            r = r - (c - r)
+        } else {
+            q = q * 2
+            r = r + r
+        }
+        if (b & bit) != 0 {
+            if r >= c - a {
+                q = q + 1
+                r = r - (c - a)
+            } else {
+                r = r + a
+            }
+        }
+        bit = bit / 2
+    }
+    return q
+}
+
+fn scale_progress(current: i64, total: i64, scale: i64) -> i64 {
+    if total <= 0 || current <= 0 || scale <= 0 {
+        return 0
+    }
+    if current >= total {
+        return scale
+    }
+    let scaled = mul_div_floor_u63(current, scale, total)
+    if scaled < 0 {
+        return 0
+    }
+    if scaled > scale {
+        return scale
+    }
+    return scaled
 }
 
 pub struct ProgressBar {}
 
 impl ProgressBar {
     pub fn render(current: i64, total: i64, width: i64) -> String {
-        let size = if width < 1 { 1 } else { width }
-        let mut filled = 0
-        if total > 0 {
-            filled = current * size / total
-            if filled < 0 {
-                filled = 0
-            }
-            if filled > size {
-                filled = size
-            }
+        let size = if width < 1 {
+            1
+        } else if width > PROGRESS_MAX_WIDTH {
+            PROGRESS_MAX_WIDTH
+        } else {
+            width
         }
-        let mut bar = ""
+        let filled = scale_progress(current, total, size)
+        let mut bar_buf = Bytes.try_with_capacity(size) catch {
+            let mut fallback = ""
+            let mut idx = 0
+            while idx < size {
+                fallback = fallback + if idx < filled { "#" } else { "-" }
+                idx += 1
+            }
+            let percent = scale_progress(current, total, 100)
+            return "[" + fallback + "] " + fmt_i64(percent) + "%"
+        }
+        defer bar_buf.drop()
         let mut index = 0
         while index < size {
-            if index < filled {
-                bar = bar + "#"
-            } else {
-                bar = bar + "-"
-            }
+            let ch: u8 = if index < filled { 35 } else { 45 }
+            bar_buf.push_byte(ch) catch { break }
             index += 1
         }
-        let mut percent = if total > 0 { current * 100 / total } else { 0 }
-        if percent < 0 {
-            percent = 0
-        }
-        if percent > 100 {
-            percent = 100
-        }
+        let bar = bar_buf.to_str() catch { "" }
+        let percent = scale_progress(current, total, 100)
         return "[" + bar + "] " + fmt_i64(percent) + "%"
     }
 
