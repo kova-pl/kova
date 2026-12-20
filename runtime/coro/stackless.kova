@@ -68,7 +68,9 @@ const T_WAIT_LINKED: usize = 192
 // Alignment padding between the linked flag and the pin. Protected by S_GATE.
 const KOVA_OBS_WAIT_GEN: usize = 196
 const T_PIN: usize = 200
-const T_BYTES: usize = 208
+const T_REACTOR_TIMER: usize = 208
+const T_REACTOR_TIMER_SLOT: usize = 216
+const T_BYTES: usize = 224
 
 @repr(.c)
 struct SlStats {
@@ -370,6 +372,18 @@ fn sl_bind(task: usize) {
     }
 }
 
+fn sl_drain_reactor_timer(task: usize) {
+    let handle = sl_read[usize](task, T_REACTOR_TIMER)
+    let slot = sl_read[usize](task, T_REACTOR_TIMER_SLOT)
+    if handle == 0 { return }
+    sl_write[usize](task, T_REACTOR_TIMER, 0)
+    sl_write[usize](task, T_REACTOR_TIMER_SLOT, 0)
+    if slot != 0 && sl_read[usize](slot, 0) == handle {
+        sl_write[usize](slot, 0, 0)
+    }
+    unsafe { keel_reactor_timer_release(handle) }
+}
+
 fn sl_drop_handle(task: usize) {
     let handle = sl_read[usize](task, T_HANDLE)
     if handle != 0 {
@@ -406,7 +420,10 @@ fn sl_run(task: usize) {
         kova_obs_id = kova_obs_finish_poll(started)
         kova_sl_heartbeat_leave(snapshot)
         keel_carrier_warn_stall(started)
-        if completed && !is_m23 { sl_drop_handle(task) }
+        if completed {
+            sl_drain_reactor_timer(task)
+            if !is_m23 { sl_drop_handle(task) }
+        }
         kova_sl_unbind_ctx(task)
         completed
     }
@@ -535,6 +552,7 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
                 sl_read[usize](task, T_WAIT_OP), sl_read[usize](task, T_WAIT_NODE))
         }
         kova_sl_wait_drain(task)
+        sl_drain_reactor_timer(task)
         let previous = sl_current()
         sl_bind(task)
         kova_sl_task_cancel_m23(task)
@@ -860,19 +878,26 @@ fn sl_timer_complete(task: usize) {
 
 @export("keel_sl_reactor_sleep_arm")
 fn sl_reactor_arm(reactor: i64, ns: i64, cancel: i64, timer: usize) -> i32 {
+    if timer == 0 { return IO_OTHER }
     sl_write[usize](timer, 0, 0)
     if ns < 0 { return IO_OTHER }
     if unsafe { keel_task_is_canceled() } { return IO_CANCELED }
     let task = sl_current()
     let sched: usize = if task == 0 { 0 } else { sl_read[usize](task, T_SCHED) }
     if task != 0 {
+        sl_drain_reactor_timer(task)
         sl_lock(sched)
         sl_wait_link(sched, task)
         sl_unlock(sched)
     }
     let notify: SlTimerCallback = |task: usize, _status: i32| { sl_timer_complete(task) }
     let result = unsafe { keel_reactor_sleep_async(reactor, builtin.lossy_to[u64](ns), cancel, notify, task, timer) }
-    if sl_read[usize](timer, 0) != 0 {
+    let handle = sl_read[usize](timer, 0)
+    if handle != 0 {
+        if task != 0 {
+            sl_write[usize](task, T_REACTOR_TIMER, handle)
+            sl_write[usize](task, T_REACTOR_TIMER_SLOT, timer)
+        }
         sl_suspend()
         return PENDING
     }
@@ -886,13 +911,20 @@ fn sl_reactor_arm(reactor: i64, ns: i64, cancel: i64, timer: usize) -> i32 {
 
 @export("keel_sl_reactor_sleep_poll")
 fn sl_reactor_poll(timer: usize) -> i32 {
+    if timer == 0 { return IO_OTHER }
     let handle = sl_read[usize](timer, 0)
+    if handle == 0 { return IO_OTHER }
     let mut status: i32 = 0
     unsafe {
         if !keel_reactor_timer_poll(handle, builtin.addr(builtin.stack_addr(status))) { return PENDING }
         keel_reactor_timer_release(handle)
     }
     sl_write[usize](timer, 0, 0)
+    let task = sl_current()
+    if task != 0 && sl_read[usize](task, T_REACTOR_TIMER) == handle {
+        sl_write[usize](task, T_REACTOR_TIMER, 0)
+        sl_write[usize](task, T_REACTOR_TIMER_SLOT, 0)
+    }
     return status
 }
 

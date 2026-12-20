@@ -539,6 +539,141 @@ static void test_scheduler_destroy_drains_ready_and_timer_tasks(void) {
 typedef struct {
     keel_sl_resume_fn_t resume;
     keel_sl_destroy_fn_t destroy;
+    keel_reactor_t* reactor;
+    keel_cancel_state_t* token;
+    int64_t ns;
+    bool release_on_destroy;
+    keel_reactor_timer_t* timer;
+    keel_atomic_i64_t* armed;
+    keel_atomic_i64_t* destroyed;
+} immediate_destroy_sleep_coro;
+
+static void immediate_destroy_sleep_resume(void* handle) {
+    immediate_destroy_sleep_coro* task = handle;
+    const int32_t status = task->timer
+        ? keel_sl_reactor_sleep_poll(&task->timer)
+        : keel_sl_reactor_sleep_arm((intptr_t)task->reactor, task->ns,
+                                    (intptr_t)task->token, &task->timer);
+    if (status == KEEL_SL_PENDING) {
+        if (task->armed != NULL) {
+            keel_atomic_i64_fetch_add(task->armed, 1, KEEL_MEM_RELEASE);
+        }
+        return;
+    }
+    task->resume = NULL;
+}
+
+static void immediate_destroy_sleep_destroy(void* handle) {
+    immediate_destroy_sleep_coro* task = handle;
+    if (task->release_on_destroy) {
+        require(task->timer == NULL,
+                "scheduler destroy must clear pending reactor timer slot before coro destroy");
+        keel_reactor_timer_release(task->timer);
+    }
+    keel_atomic_i64_fetch_add(task->destroyed, 1, KEEL_MEM_RELEASE);
+    free(task);
+}
+
+static immediate_destroy_sleep_coro* make_immediate_destroy_sleep_coro(
+    keel_reactor_t* reactor, keel_cancel_state_t* token, int64_t ns,
+    bool release_on_destroy, keel_atomic_i64_t* armed, keel_atomic_i64_t* destroyed) {
+    immediate_destroy_sleep_coro* task = malloc(sizeof(*task));
+    require(task != NULL, "immediate destroy sleep coroutine allocation failed");
+    *task = (immediate_destroy_sleep_coro){
+        immediate_destroy_sleep_resume,
+        immediate_destroy_sleep_destroy,
+        reactor,
+        token,
+        ns,
+        release_on_destroy,
+        NULL,
+        armed,
+        destroyed,
+    };
+    return task;
+}
+
+static void test_scheduler_destroy_drains_reactor_sleep_immediately(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    keel_reactor_t* reactor = keel_reactor_create();
+    require(reactor != NULL, "reactor creation failed");
+
+    for (int iter = 0; iter < 64; ++iter) {
+        keel_cancel_state_t token;
+        keel_cancel_init(&token, NULL, 0);
+        keel_atomic_i64_t armed = {0};
+        keel_atomic_i64_t destroyed = {0};
+
+        /* Local scheduler: park both no-release and release-in-destroy coroutines,
+         * then destroy the scheduler immediately before reactor cancellation. */
+        keel_sl_sched_t* local = keel_sl_sched_create_local(0);
+        require(local != NULL, "local scheduler creation failed");
+        immediate_destroy_sleep_coro* t0 = make_immediate_destroy_sleep_coro(
+            reactor, &token, INT64_C(5000000000), false, &armed, &destroyed);
+        immediate_destroy_sleep_coro* t1 = make_immediate_destroy_sleep_coro(
+            reactor, &token, INT64_C(5000000000), true, &armed, &destroyed);
+        immediate_destroy_sleep_coro* t2 = make_immediate_destroy_sleep_coro(
+            reactor, NULL, INT64_C(100000), false, &armed, &destroyed);
+        require(keel_sl_sched_spawn(local, coro_entry, t0) == KEEL_SPAWN_OK &&
+                    keel_sl_sched_spawn(local, coro_entry, t1) == KEEL_SPAWN_OK &&
+                    keel_sl_sched_spawn(local, coro_entry, t2) == KEEL_SPAWN_OK,
+                "local immediate-destroy sleep spawn failed");
+        /* Step just enough for all three tasks to arm their reactor sleeps, then
+         * destroy immediately while timers are pending or racing completion. */
+        for (int step = 0; step < 3; ++step) {
+            (void)kova_sl_local_step(local);
+        }
+        keel_sl_sched_destroy(local);
+        keel_cancel_trigger(&token);
+        require(keel_atomic_i64_load(&destroyed, KEEL_MEM_ACQUIRE) == 3,
+                "local immediate destroy must destroy all started sleepers");
+
+        /* Multi-worker scheduler: race immediate destroy against short & long
+         * reactor sleeps without waiting for idle. */
+        keel_cancel_state_t mt_token;
+        keel_cancel_init(&mt_token, NULL, 0);
+        keel_atomic_i64_t mt_armed = {0};
+        keel_atomic_i64_t mt_destroyed[4] = {{0}, {0}, {0}, {0}};
+        immediate_destroy_sleep_coro* mt_tasks[4] = {NULL, NULL, NULL, NULL};
+        keel_sl_sched_t* sched = keel_sl_sched_create(2, 0);
+        require(sched != NULL, "multi-worker scheduler creation failed");
+        for (int j = 0; j < 4; ++j) {
+            const int64_t ns = (j % 2 == 0) ? INT64_C(1) : INT64_C(5000000000);
+            const bool release_in_destroy = (j >= 2);
+            mt_tasks[j] = make_immediate_destroy_sleep_coro(
+                reactor, (j % 2 == 1) ? &mt_token : NULL, ns, release_in_destroy,
+                &mt_armed, &mt_destroyed[j]);
+            require(keel_sl_sched_spawn(sched, coro_entry, mt_tasks[j]) == KEEL_SPAWN_OK,
+                    "multi-worker immediate-destroy sleep spawn failed");
+        }
+        if ((iter & 1) == 1) {
+            const uint64_t spin_limit = keel_monotonic_now_ns() + UINT64_C(5000000);
+            while (keel_atomic_i64_load(&mt_armed, KEEL_MEM_ACQUIRE) < 2 &&
+                   keel_monotonic_now_ns() < spin_limit) {
+                /* Wait briefly so workers arm sleeps before destroy. */
+            }
+        }
+        keel_sl_sched_destroy(sched);
+        keel_cancel_trigger(&mt_token);
+        for (int j = 0; j < 4; ++j) {
+            const int64_t count = keel_atomic_i64_load(&mt_destroyed[j], KEEL_MEM_ACQUIRE);
+            require(count == 0 || count == 1,
+                    "multi-worker task destroyed unexpected count: %" PRId64, count);
+            if (count == 0) free(mt_tasks[j]);
+        }
+    }
+
+    keel_reactor_destroy(reactor);
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active,
+            "immediate reactor-sleep destroy must restore the global active counter");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "immediate reactor-sleep destroy must release all frame slabs");
+}
+
+typedef struct {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
     keel_mpmc_chan_t* channel;
     int64_t received;
     int* destroyed;
@@ -1990,6 +2125,7 @@ int main(int argc, char** argv) {
     test_buffered_close_drains_and_wakes();
     test_scheduler_destroy_releases_parked_task();
     test_scheduler_destroy_drains_ready_and_timer_tasks();
+    test_scheduler_destroy_drains_reactor_sleep_immediately();
     test_scheduler_destroy_cancels_channel_wait();
     test_m23_wait_deadline_shutdown_local();
     test_m23_wait_deadline_shutdown_multiworker();
