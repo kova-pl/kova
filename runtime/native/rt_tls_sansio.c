@@ -354,6 +354,7 @@ static int sansio_no_password(char* buf, int size, int rwflag, void* u) {
     return 0;
 }
 
+#if defined(KEEL_TLS_STATIC_OPENSSL) || defined(KEEL_TLS_STATIC_AWS_LC)
 static bool sansio_validate_alpn(const uint8_t* wire, size_t len) {
     if (len == 0) return true;
     if (!wire || len > UINT16_MAX) return false;
@@ -364,6 +365,10 @@ static bool sansio_validate_alpn(const uint8_t* wire, size_t len) {
     }
     return true;
 }
+#else
+extern bool keel_tls_sansio_validate_alpn(const uint8_t* wire, size_t len);
+#define sansio_validate_alpn keel_tls_sansio_validate_alpn
+#endif
 
 static int sansio_alpn_select_cb(SSL* ssl, const unsigned char** out, unsigned char* outlen,
                                  const unsigned char* in, unsigned int inlen, void* arg) {
