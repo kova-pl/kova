@@ -39,6 +39,10 @@ extern bool kova_offload_poll_async(void* job, int32_t* out_status, int64_t* out
 extern void kova_offload_release_async(void* job);
 extern int64_t kova_tcp_step_accept(int64_t fd);
 
+static int load_atomic_int(const _Atomic int* value) {
+    return atomic_load_explicit(value, memory_order_seq_cst);
+}
+
 static void require(bool cond, const char* fmt, ...) {
     if (cond) return;
     va_list args;
@@ -355,8 +359,8 @@ static void test_task_ctx_migration_4_workers(void) {
                 "spawn migrate task %d failed", i);
     }
     require(keel_sl_sched_wait_idle(sched, 0) == 1, "4-worker sched did not drain");
-    require(atomic_load(&completed) == 32, "expected 32 completed, got %d", atomic_load(&completed));
-    require(atomic_load(&errors) == 0, "expected 0 migration errors, got %d", atomic_load(&errors));
+    require(load_atomic_int(&completed) == 32, "expected 32 completed, got %d", load_atomic_int(&completed));
+    require(load_atomic_int(&errors) == 0, "expected 0 migration errors, got %d", load_atomic_int(&errors));
     require(keel_mem_scoped_arena() == NULL, "main thread must have zero leaked scoped arena");
     keel_sl_sched_destroy(sched);
 }
@@ -454,9 +458,9 @@ static void test_comutex_and_semaphore(void) {
         require(keel_sl_sched_spawn_frame(sched, sync_worker_init, &arg, NULL) == 0, "spawn sync_worker");
     }
     require(keel_sl_sched_wait_idle(sched, 0) == 1, "sync sched drain");
-    require(atomic_load(&completed) == 8, "all 8 workers done");
+    require(load_atomic_int(&completed) == 8, "all 8 workers done");
     require(protected_counter == 8 * 4 * 2, "comutex mutual exclusion mismatch: %d", protected_counter);
-    require(atomic_load(&max_in_sem) <= 2, "semaphore permit bound violated: %d", atomic_load(&max_in_sem));
+    require(load_atomic_int(&max_in_sem) <= 2, "semaphore permit bound violated: %d", load_atomic_int(&max_in_sem));
     keel_sl_sched_destroy(sched);
 }
 
@@ -559,10 +563,10 @@ static void test_once_and_singleflight(void) {
         require(keel_sl_sched_spawn_frame(sched, once_sf_init, &arg, NULL) == 0, "spawn once_sf");
     }
     require(keel_sl_sched_wait_idle(sched, 0) == 1, "once_sf sched drain");
-    require(atomic_load(&completed) == 8, "all 8 once_sf done");
-    require(atomic_load(&once_leaders) == 1, "exactly 1 once leader expected, got %d", atomic_load(&once_leaders));
-    require(atomic_load(&sf_leaders) == 1, "exactly 1 singleflight leader expected, got %d", atomic_load(&sf_leaders));
-    require(atomic_load(&sf_shared_hits) == 7, "expected 7 singleflight shared hits, got %d", atomic_load(&sf_shared_hits));
+    require(load_atomic_int(&completed) == 8, "all 8 once_sf done");
+    require(load_atomic_int(&once_leaders) == 1, "exactly 1 once leader expected, got %d", load_atomic_int(&once_leaders));
+    require(load_atomic_int(&sf_leaders) == 1, "exactly 1 singleflight leader expected, got %d", load_atomic_int(&sf_leaders));
+    require(load_atomic_int(&sf_shared_hits) == 7, "expected 7 singleflight shared hits, got %d", load_atomic_int(&sf_shared_hits));
     keel_sl_sched_destroy(sched);
 }
 
