@@ -183,13 +183,6 @@ portable_libc = set("""
     tan exp log pow fmod fma fmin fmax isnan isinf
 """.split())
 owned_symbol = re.compile(r"(?:keel|rt)_[A-Za-z0-9_]+")
-# These declarations are runtime ABI boundaries. The snapshot functions use
-# the aggregate-return contract declared by rt_types.h, and the observation
-# sinks use the uint16_t/uint8_t scalar contract from kova_obs.h and the
-# matching pure-Kova export. They are deliberately kept separate from the
-# target-independent package declarations resolved by llvm-link.
-runtime_aggregate_abi = {"keel_bytes_snapshot_text", "keel_str_copy_snapshot"}
-runtime_observation_scalars = {"kova_obs_emit", "kova_obs_manager"}
 rejected = {}
 with Path(sys.argv[1]).open(encoding="utf-8") as seed:
     for line_number, line in enumerate(seed, 1):
@@ -305,6 +298,13 @@ import re
 import sys
 
 root = sys.argv[1].encode()
+# These declarations are runtime ABI boundaries. The snapshot functions use
+# the aggregate-return contract declared by rt_types.h, and the observation
+# sinks use the uint16_t/uint8_t scalar contract from kova_obs.h and the
+# matching pure-Kova export. They are deliberately kept separate from the
+# target-independent package declarations resolved by llvm-link.
+runtime_aggregate_abi = {"keel_bytes_snapshot_text", "keel_str_copy_snapshot"}
+runtime_observation_scalars = {"kova_obs_emit", "kova_obs_manager"}
 for name in sys.argv[2:]:
     if root in Path(name).read_bytes():
         sys.exit(f"error: checkout path leaked into {name}")
