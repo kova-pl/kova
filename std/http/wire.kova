@@ -93,6 +93,10 @@ fn http_io_error(error: HttpErr) -> IoErr {
     }
 }
 
+const HTTP_FLAG_KEEP_ALIVE: i64 = 1
+const HTTP_FLAG_HEAD_ONLY: i64 = 2
+const HTTP_FLAG_BODY_INCOMPLETE: i64 = 4
+
 struct HttpSocketTag {}
 
 struct HttpSocket {
@@ -137,8 +141,25 @@ impl HttpSocket {
     }
 
     fn set_request(self, keep_alive: bool, head_only: bool) -> void {
-        let flags = (if keep_alive { 1 } else { 0 }) + (if head_only { 2 } else { 0 })
+        let existing = self.request_flags()
+        let body_incomplete = existing >= 0 && (existing & HTTP_FLAG_BODY_INCOMPLETE) != 0
+        let flags = (if keep_alive { HTTP_FLAG_KEEP_ALIVE } else { 0 }) +
+            (if head_only { HTTP_FLAG_HEAD_ONLY } else { 0 }) +
+            (if body_incomplete { HTTP_FLAG_BODY_INCOMPLETE } else { 0 })
         unsafe { keel_http_wire_set_flags(self.handle.raw(), flags) }
+    }
+
+    fn set_body_incomplete(self, incomplete: bool) -> void {
+        let existing = self.request_flags()
+        if existing < 0 { return }
+        let base = existing & (HTTP_FLAG_KEEP_ALIVE | HTTP_FLAG_HEAD_ONLY)
+        let flags = if incomplete { base | HTTP_FLAG_BODY_INCOMPLETE } else { base }
+        unsafe { keel_http_wire_set_flags(self.handle.raw(), flags) }
+    }
+
+    fn has_incomplete_body(self) -> bool {
+        let flags = self.request_flags()
+        return flags >= 0 && (flags & HTTP_FLAG_BODY_INCOMPLETE) != 0
     }
 
     fn admit(self) -> bool {
@@ -183,7 +204,10 @@ impl HttpSocket {
             if end < 0 { return Err(http_wire_error(end)) }
             let previous = pos
             pos = end + 2
-            if end == previous { break }
+            if end == previous {
+                if previous == 0 { return Err(HttpErr.Malformed) }
+                break
+            }
         }
         let mut head_bytes = Bytes.try_with_capacity(pos) catch { return Err(HttpErr.OutOfMemory) }
         defer head_bytes.drop()
@@ -233,6 +257,7 @@ impl HttpBodyReader {
     fn open(socket: HttpSocket, length: i64, chunked: bool, close_delimited: bool,
         close_after: bool) -> Result[HttpBodyReader, HttpErr] {
         if socket.limits.body_bytes < 0 || length > socket.limits.body_bytes { return Err(HttpErr.MessageTooLarge) }
+        socket.set_body_incomplete(length > 0 || chunked)
         return Ok(HttpBodyReader {
             socket: socket, remaining: length, budget: socket.limits.body_bytes,
             chunked: chunked, chunk_end: false, close_delimited: close_delimited,
@@ -242,6 +267,7 @@ impl HttpBodyReader {
 
     fn finish(mut self) -> i64 {
         self.done = true
+        self.socket.set_body_incomplete(false)
         if self.close_after { self.socket.disconnect() }
         return 0
     }
@@ -458,13 +484,17 @@ impl HttpKeepAliveConn {
 
     fn open_request(self) -> Result[Option[HttpIncomingRequest], HttpErr] {
         if self.socket.handle.raw() == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
+        if self.socket.has_incomplete_body() {
+            self.socket.disconnect()
+            return Err(HttpErr.Malformed)
+        }
         let Some(head) = self.socket.receive_head(true)? else {
             self.socket.disconnect()
             return Ok(None)
         }
         let line = parse_request_line(head)?
-        let body = HttpBodyReader.open(self.socket, request_length(head.fields), head.fields.chunked, false, false)?
         self.socket.set_request(!head.fields.close_connection, line.method == "HEAD")
+        let body = HttpBodyReader.open(self.socket, request_length(head.fields), head.fields.chunked, false, false)?
         return Ok(Some(HttpIncomingRequest {
             method: line.method, path: line.target.path, query: line.target.query, headers: head.headers, body: body,
         }))
@@ -519,9 +549,10 @@ impl HttpKeepAliveConn {
     fn send_response(self, mut response: HttpResponse, allow: String, keep_alive: bool) -> Result[void, HttpErr] {
         let flags = self.socket.request_flags()
         if flags < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
-        let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
+        let body_incomplete = (flags & HTTP_FLAG_BODY_INCOMPLETE) != 0
+        let keep = keep_alive && !body_incomplete && (flags & HTTP_FLAG_KEEP_ALIVE) != 0 && self.socket.can_keep_alive()
         let head = format_response_head(mut response, keep, allow, false, self.socket.limits.body_bytes)?
-        let size = if (flags & 2) != 0 { 0 } else { response.body.len() }
+        let size = if (flags & HTTP_FLAG_HEAD_ONLY) != 0 { 0 } else { response.body.len() }
         self.socket.send_spans(head, http_bytes_address(response.body.as_slice()), size)?
         self.socket.finish_response(keep, response.status)
         return Ok(void)
@@ -539,10 +570,11 @@ impl HttpKeepAliveConn {
         if response.status < 200 || response.body.len() != 0 { return Err(HttpErr.Malformed) }
         let flags = self.socket.request_flags()
         if flags < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
-        let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
+        let body_incomplete = (flags & HTTP_FLAG_BODY_INCOMPLETE) != 0
+        let keep = keep_alive && !body_incomplete && (flags & HTTP_FLAG_KEEP_ALIVE) != 0 && self.socket.can_keep_alive()
         let head = format_response_head(mut response, keep, "", true, self.socket.limits.body_bytes)?
         self.socket.send_text(head)?
-        return Ok(HttpBodyWriter.open(self.socket, keep, (flags & 2) != 0, response.status))
+        return Ok(HttpBodyWriter.open(self.socket, keep, (flags & HTTP_FLAG_HEAD_ONLY) != 0, response.status))
     }
 
     pub fn respond_chunked(self, status: HttpStatus, content_type: String, chunks: []String, keep_alive: bool) -> Result[void, HttpErr] {

@@ -1,0 +1,292 @@
+//! Regression tests for HTTP/1.1 incomplete request body keep-alive closure
+//! and single leading CRLF start-line validation in `std.http.wire` and
+//! `rt.http.wire`.
+
+package tests.http.r35_http_wire_regression_test
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.http.{HttpClientConn, HttpErr, HttpKeepAliveConn, HttpResponse, HttpStatus, HttpTimeouts,
+    header_value, parse_http_response}
+import std.io.{write_buffer}
+import std.net.{TcpStream, tcp_connect_loopback, tcp_listen_loopback}
+import std.text.{byte_len}
+
+fn test_timeouts() -> HttpTimeouts {
+    return HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
+}
+
+fn send_raw_text(mut stream: TcpStream, text: String) -> Result[void, HttpErr] {
+    let mut data = Bytes.from_str(text) catch { return Err(HttpErr.OutOfMemory) }
+    defer data.drop()
+    write_buffer(mut stream, mut data) catch { return Err(HttpErr.Incomplete) }
+    return Ok(void)
+}
+
+fn recv_until_eof(stream: TcpStream) -> Result[String, HttpErr] {
+    let mut out = Bytes.new()
+    defer out.drop()
+    while true {
+        let chunk = stream.recv_bounded(ByteSize.b(4096)) catch { return Err(HttpErr.Incomplete) }
+        if byte_len(chunk) == 0 {
+            break
+        }
+        out.append_str(chunk) catch { return Err(HttpErr.OutOfMemory) }
+    }
+    return Ok(out.to_str() catch { return Err(HttpErr.Malformed) })
+}
+
+fn check_early_401_closes_keep_alive_on_unread_body() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let mut client = tcp_connect_loopback(listener.port) catch error { return Err(HttpErr.Network(error)) }
+    defer client.close()
+    let peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+
+    let conn = HttpKeepAliveConn.from_stream(peer)
+    conn.set_timeouts(test_timeouts())
+
+    // Pipeline a POST with an unread Content-Length body followed by a second request.
+    let first_req = "POST /protected HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\nConnection: keep-alive\r\n\r\n0123456789"
+    let second_req = "GET /after-401 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+    send_raw_text(mut client, first_req + second_req)?
+
+    let Some(incoming) = conn.next_request_stream()? else { return Err(HttpErr.Incomplete) }
+    assert_eq(incoming.method, "POST")
+    assert_eq(incoming.path, "/protected")
+
+    // Early-return 401 without consuming incoming.body, even with keep_alive = true.
+    let mut denied = HttpResponse.unauthorized("denied")
+    conn.respond(mut denied, true)?
+
+    // Server connection must now be closed and refuse to parse a second request.
+    let next = conn.next_request_stream()?
+    assert_msg(match next {
+        None => true,
+        Some(_) => false,
+    }, "second request must not be accepted after early 401 on unread body")
+
+    // Client must receive 401 with Connection: close and then EOF.
+    let raw_resp = recv_until_eof(client)?
+    let parsed = parse_http_response(raw_resp)?
+    assert_eq(parsed.status, 401)
+    assert_eq(parsed.body_text()?, "denied")
+    assert_msg(header_value(parsed.headers, "connection") == Some("close"),
+        "early 401 on unread body must force Connection: close")
+    return Ok(void)
+}
+
+fn check_partial_body_and_chunked_early_401_close() -> Result[void, HttpErr] {
+    // 1. Partially consumed Content-Length body must still force Connection: close.
+    let mut listener1 = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener1.close()
+    let mut client1 = tcp_connect_loopback(listener1.port) catch error { return Err(HttpErr.Network(error)) }
+    defer client1.close()
+    let peer1 = listener1.accept() catch error { return Err(HttpErr.Network(error)) }
+
+    let conn1 = HttpKeepAliveConn.from_stream(peer1)
+    conn1.set_timeouts(test_timeouts())
+    send_raw_text(mut client1,
+        "POST /partial HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\nabcdef" +
+        "GET /never HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+
+    let Some(mut req1) = conn1.next_request_stream()? else { return Err(HttpErr.Incomplete) }
+    let mut partial = Bytes.new()
+    defer partial.drop()
+    let read_n = req1.body.read_block(mut partial, ByteSize.b(2))?
+    assert_eq(read_n, 2)
+    assert_eq(partial.to_str() catch { return Err(HttpErr.Malformed) }, "ab")
+
+    let mut resp1 = HttpResponse.unauthorized("partial")
+    conn1.respond(mut resp1, true)?
+    let next1 = conn1.next_request_stream()?
+    assert_msg(match next1 {
+        None => true,
+        Some(_) => false,
+    }, "partially consumed body must close connection before second request")
+
+    let parsed1 = parse_http_response(recv_until_eof(client1)?)?
+    assert_eq(parsed1.status, 401)
+    assert_msg(header_value(parsed1.headers, "connection") == Some("close"),
+        "partially consumed body must send Connection: close")
+
+    // 2. begin_chunked on unread chunked request body must also force Connection: close.
+    let mut listener2 = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener2.close()
+    let mut client2 = tcp_connect_loopback(listener2.port) catch error { return Err(HttpErr.Network(error)) }
+    defer client2.close()
+    let peer2 = listener2.accept() catch error { return Err(HttpErr.Network(error)) }
+
+    let conn2 = HttpKeepAliveConn.from_stream(peer2)
+    conn2.set_timeouts(test_timeouts())
+    send_raw_text(mut client2,
+        "POST /chunked HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\n\r\n" +
+        "GET /never2 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+
+    let Some(_req2) = conn2.next_request_stream()? else { return Err(HttpErr.Incomplete) }
+    let mut resp2 = HttpResponse.binary(HttpStatus.unauthorized(), "text/plain", Bytes.new())
+    let mut writer = conn2.begin_chunked(mut resp2, true)?
+    let mut chunk = Bytes.from_str("nope") catch { return Err(HttpErr.OutOfMemory) }
+    defer chunk.drop()
+    writer.write_chunk(chunk.as_slice())?
+    writer.finish()?
+
+    let next2 = conn2.next_request_stream()?
+    assert_msg(match next2 {
+        None => true,
+        Some(_) => false,
+    }, "begin_chunked on unread chunked body must close connection")
+
+    let parsed2 = parse_http_response(recv_until_eof(client2)?)?
+    assert_eq(parsed2.status, 401)
+    assert_eq(parsed2.body_text()?, "nope")
+    assert_msg(header_value(parsed2.headers, "connection") == Some("close"),
+        "begin_chunked on unread body must send Connection: close")
+    return Ok(void)
+}
+
+fn check_stream_body_eof_gate_and_reuse() -> Result[void, HttpErr] {
+    // 1. Advancing to next_request_stream without draining body to EOF fails with Malformed.
+    let mut listener1 = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener1.close()
+    let mut client1 = tcp_connect_loopback(listener1.port) catch error { return Err(HttpErr.Network(error)) }
+    defer client1.close()
+    let peer1 = listener1.accept() catch error { return Err(HttpErr.Network(error)) }
+
+    let conn1 = HttpKeepAliveConn.from_stream(peer1)
+    conn1.set_timeouts(test_timeouts())
+    send_raw_text(mut client1,
+        "POST /unread HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" +
+        "GET /second HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+    let Some(_req1) = conn1.next_request_stream()? else { return Err(HttpErr.Incomplete) }
+    let premature = conn1.next_request_stream()
+    assert_msg(match premature {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    }, "next_request_stream before consuming body to EOF must fail with HttpErr.Malformed")
+
+    // 2. Draining a chunked body to EOF allows keep-alive reuse for the next request.
+    let mut listener2 = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener2.close()
+    let mut client2 = tcp_connect_loopback(listener2.port) catch error { return Err(HttpErr.Network(error)) }
+    defer client2.close()
+    let peer2 = listener2.accept() catch error { return Err(HttpErr.Network(error)) }
+
+    let conn2 = HttpKeepAliveConn.from_stream(peer2)
+    conn2.set_timeouts(test_timeouts())
+    send_raw_text(mut client2,
+        "POST /one HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\n\r\n" +
+        "GET /two HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?
+
+    let Some(mut first) = conn2.next_request_stream()? else { return Err(HttpErr.Incomplete) }
+    let mut body = Bytes.new()
+    defer body.drop()
+    while true {
+        let n = first.body.read_block(mut body, ByteSize.b(16))?
+        if n == 0 { break }
+    }
+    assert_eq(body.to_str() catch { return Err(HttpErr.Malformed) }, "hello")
+    let mut ok1 = HttpResponse.ok("first")
+    conn2.respond(mut ok1, true)?
+
+    let Some(second) = conn2.next_request_stream()? else { return Err(HttpErr.Incomplete) }
+    assert_eq(second.method, "GET")
+    assert_eq(second.path, "/two")
+    let mut ok2 = HttpResponse.ok("second")
+    conn2.respond(mut ok2, true)?
+    return Ok(void)
+}
+
+fn check_leading_empty_line_returns_malformed() -> Result[void, HttpErr] {
+    // 1. Server request head starting with a single CRLF (then EOF) must return Malformed, not Incomplete.
+    let mut listener1 = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener1.close()
+    let mut client1 = tcp_connect_loopback(listener1.port) catch error { return Err(HttpErr.Network(error)) }
+    let peer1 = listener1.accept() catch error { return Err(HttpErr.Network(error)) }
+
+    let conn1 = HttpKeepAliveConn.from_stream(peer1)
+    conn1.set_timeouts(test_timeouts())
+    send_raw_text(mut client1, "\r\n")?
+    client1.close()
+
+    let res1 = conn1.next_request_stream()
+    assert_msg(match res1 {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    }, "single leading CRLF before request line must return HttpErr.Malformed")
+
+    // 2. Leading CRLF before an otherwise valid request line must also return Malformed.
+    let mut listener2 = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener2.close()
+    let mut client2 = tcp_connect_loopback(listener2.port) catch error { return Err(HttpErr.Network(error)) }
+    defer client2.close()
+    let peer2 = listener2.accept() catch error { return Err(HttpErr.Network(error)) }
+
+    let conn2 = HttpKeepAliveConn.from_stream(peer2)
+    conn2.set_timeouts(test_timeouts())
+    send_raw_text(mut client2, "\r\nGET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+
+    let res2 = conn2.next_request_stream()
+    assert_msg(match res2 {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    }, "leading CRLF before valid request line must return HttpErr.Malformed")
+
+    // 3. Client response head starting with a single CRLF must return Malformed, not Incomplete.
+    let mut listener3 = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener3.close()
+    let client3 = HttpClientConn.connect_loopback(listener3.port)?
+    defer client3.close()
+    client3.set_timeouts(test_timeouts())
+    let mut peer3 = listener3.accept() catch error { return Err(HttpErr.Network(error)) }
+    send_raw_text(mut peer3, "\r\n")?
+    peer3.close()
+
+    let res3 = client3.get("/leading-crlf")
+    assert_msg(match res3 {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    }, "single leading CRLF before response status line must return HttpErr.Malformed")
+
+    // 4. Normal header-terminating empty line still succeeds.
+    let mut listener4 = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener4.close()
+    let mut client4 = tcp_connect_loopback(listener4.port) catch error { return Err(HttpErr.Network(error)) }
+    defer client4.close()
+    let peer4 = listener4.accept() catch error { return Err(HttpErr.Network(error)) }
+
+    let conn4 = HttpKeepAliveConn.from_stream(peer4)
+    conn4.set_timeouts(test_timeouts())
+    send_raw_text(mut client4, "GET /normal HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?
+
+    let Some(normal) = conn4.next_request_stream()? else { return Err(HttpErr.Incomplete) }
+    assert_eq(normal.method, "GET")
+    assert_eq(normal.path, "/normal")
+    let mut ok = HttpResponse.ok("ok")
+    conn4.respond(mut ok, false)?
+    return Ok(void)
+}
+
+@test("early 401 on unread request body closes keep-alive before second request")
+fn early_401_closes_keep_alive_on_unread_body() {
+    assert_msg(check_early_401_closes_keep_alive_on_unread_body().is_ok(),
+        "early 401 keep-alive closure regression")
+}
+
+@test("partial body and chunked response on unread body force connection close")
+fn partial_body_and_chunked_early_401_close() {
+    assert_msg(check_partial_body_and_chunked_early_401_close().is_ok(),
+        "partial body and begin_chunked closure regression")
+}
+
+@test("next_request_stream requires body EOF before advancing and allows reuse after EOF")
+fn stream_body_eof_gate_and_reuse() {
+    assert_msg(check_stream_body_eof_gate_and_reuse().is_ok(),
+        "next_request_stream EOF gate and keep-alive reuse")
+}
+
+@test("single leading CRLF at start line returns HttpErr.Malformed")
+fn leading_empty_line_returns_malformed() {
+    assert_msg(check_leading_empty_line_returns_malformed().is_ok(),
+        "leading empty line returns Malformed")
+}
