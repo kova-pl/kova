@@ -225,3 +225,117 @@ fn test_valid_impl_and_trait_unchanged() {
     assert_eq(arena.node(en).kind, AST_FN_DECL)
     assert_eq(arena.str_at(arena.node(en).data0), "entry")
 }
+
+@test("incomplete fn members inside impl and trait preserve closing brace and top-level decls")
+fn test_incomplete_fn_members_preserve_closing_brace_and_top_level_decls() {
+    let src_bare = "impl Foo {\n    fn\n}\nfn after_bare_fn() -> i64 { return 1 }\nstruct AfterBareFn { a: i64 }\n"
+    let a1 = parse_source(src_bare, "incomplete_fn_bare.kova", 8)
+    defer a1.destroy()
+
+    assert_eq(a1.error_count(), 3)
+    assert_eq(top_level_count(a1), 3)
+    let im1 = top_level_at(a1, 0)
+    assert_eq(a1.node(im1).kind, AST_IMPL_DECL)
+    assert_eq(impl_member_count(a1, im1), 1)
+    assert_eq(a1.node(impl_member_at(a1, im1, 0)).kind, AST_FN_DECL)
+    assert_eq(a1.node(top_level_at(a1, 1)).kind, AST_FN_DECL)
+    assert_eq(a1.str_at(a1.node(top_level_at(a1, 1)).data0), "after_bare_fn")
+    assert_eq(a1.node(top_level_at(a1, 2)).kind, AST_STRUCT_DECL)
+    assert_eq(a1.str_at(a1.node(top_level_at(a1, 2)).data0), "AfterBareFn")
+
+    let src_named = "impl Foo {\n    fn bar\n}\nfn after_named_fn() -> i64 { return 2 }\n"
+    let a2 = parse_source(src_named, "incomplete_fn_named.kova", 9)
+    defer a2.destroy()
+
+    assert_eq(a2.error_count(), 2)
+    assert_eq(top_level_count(a2), 2)
+    let im2 = top_level_at(a2, 0)
+    assert_eq(a2.node(im2).kind, AST_IMPL_DECL)
+    assert_eq(impl_member_count(a2, im2), 1)
+    assert_eq(a2.node(impl_member_at(a2, im2, 0)).kind, AST_FN_DECL)
+    assert_eq(a2.str_at(a2.node(impl_member_at(a2, im2, 0)).data0), "bar")
+    assert_eq(a2.node(top_level_at(a2, 1)).kind, AST_FN_DECL)
+    assert_eq(a2.str_at(a2.node(top_level_at(a2, 1)).data0), "after_named_fn")
+
+    let src_lparen = "impl Foo {\n    fn bar(\n}\nfn after_open_paren_fn() -> i64 { return 3 }\n"
+    let a3 = parse_source(src_lparen, "incomplete_fn_lparen.kova", 10)
+    defer a3.destroy()
+
+    assert_eq(a3.error_count(), 2)
+    assert_eq(top_level_count(a3), 2)
+    let im3 = top_level_at(a3, 0)
+    assert_eq(a3.node(im3).kind, AST_IMPL_DECL)
+    assert_eq(impl_member_count(a3, im3), 1)
+    assert_eq(a3.node(impl_member_at(a3, im3, 0)).kind, AST_FN_DECL)
+    assert_eq(a3.str_at(a3.node(impl_member_at(a3, im3, 0)).data0), "bar")
+    assert_eq(a3.node(top_level_at(a3, 1)).kind, AST_FN_DECL)
+    assert_eq(a3.str_at(a3.node(top_level_at(a3, 1)).data0), "after_open_paren_fn")
+
+    let src_param = "trait T {\n    fn bar(x\n}\nfn after_trait_incomplete_param() -> i64 { return 4 }\ntrait FollowAfterParam {\n    fn ok(self) -> i64\n}\n"
+    let a4 = parse_source(src_param, "incomplete_fn_param.kova", 11)
+    defer a4.destroy()
+
+    assert_eq(a4.error_count(), 2)
+    assert_eq(top_level_count(a4), 3)
+    let tr4 = top_level_at(a4, 0)
+    assert_eq(a4.node(tr4).kind, AST_TRAIT_DECL)
+    assert_eq(a4.str_at(a4.node(tr4).data0), "T")
+    assert_eq(trait_member_count(a4, tr4), 1)
+    assert_eq(a4.node(trait_member_at(a4, tr4, 0)).kind, AST_FN_DECL)
+    assert_eq(a4.str_at(a4.node(trait_member_at(a4, tr4, 0)).data0), "bar")
+    assert_eq(a4.node(top_level_at(a4, 1)).kind, AST_FN_DECL)
+    assert_eq(a4.str_at(a4.node(top_level_at(a4, 1)).data0), "after_trait_incomplete_param")
+    let tr5 = top_level_at(a4, 2)
+    assert_eq(a4.node(tr5).kind, AST_TRAIT_DECL)
+    assert_eq(a4.str_at(a4.node(tr5).data0), "FollowAfterParam")
+    assert_eq(trait_member_count(a4, tr5), 1)
+    assert_eq(a4.node(trait_member_at(a4, tr5, 0)).kind, AST_FN_DECL)
+    assert_eq(a4.str_at(a4.node(trait_member_at(a4, tr5, 0)).data0), "ok")
+}
+
+@test("brace-led invalid impl and trait members skip balanced block without consuming outer brace")
+fn test_brace_led_invalid_members_preserve_outer_brace_and_siblings() {
+    let src_impl = "impl BraceImpl {\n    { let x = 1; }\n    fn ok(self) -> i64 { return 2 }\n}\nfn after_brace_impl() -> i64 { return 3 }\nstruct AfterBraceStruct { v: i64 }\n"
+    let a1 = parse_source(src_impl, "brace_led_impl.kova", 12)
+    defer a1.destroy()
+
+    assert_eq(a1.error_count(), 1)
+    assert_eq(a1.diagnostics.index_get(0).code, "E0101")
+    assert_eq(top_level_count(a1), 3)
+
+    let im1 = top_level_at(a1, 0)
+    assert_eq(a1.node(im1).kind, AST_IMPL_DECL)
+    assert_eq(impl_member_count(a1, im1), 2)
+    assert_eq(a1.node(impl_member_at(a1, im1, 0)).kind, AST_ERROR_DECL)
+    assert_eq(a1.node(impl_member_at(a1, im1, 1)).kind, AST_FN_DECL)
+    assert_eq(a1.str_at(a1.node(impl_member_at(a1, im1, 1)).data0), "ok")
+
+    assert_eq(a1.node(top_level_at(a1, 1)).kind, AST_FN_DECL)
+    assert_eq(a1.str_at(a1.node(top_level_at(a1, 1)).data0), "after_brace_impl")
+    assert_eq(a1.node(top_level_at(a1, 2)).kind, AST_STRUCT_DECL)
+    assert_eq(a1.str_at(a1.node(top_level_at(a1, 2)).data0), "AfterBraceStruct")
+
+    let src_trait = "trait BraceTrait {\n    { { 123 } }\n    fn keep(self) -> i64\n}\nfn after_brace_trait() -> i64 { return 4 }\ntrait AfterBraceTrait {\n    type Out\n}\n"
+    let a2 = parse_source(src_trait, "brace_led_trait.kova", 13)
+    defer a2.destroy()
+
+    assert_eq(a2.error_count(), 1)
+    assert_eq(a2.diagnostics.index_get(0).code, "E0101")
+    assert_eq(top_level_count(a2), 3)
+
+    let tr1 = top_level_at(a2, 0)
+    assert_eq(a2.node(tr1).kind, AST_TRAIT_DECL)
+    assert_eq(a2.str_at(a2.node(tr1).data0), "BraceTrait")
+    assert_eq(trait_member_count(a2, tr1), 2)
+    assert_eq(a2.node(trait_member_at(a2, tr1, 0)).kind, AST_ERROR_DECL)
+    assert_eq(a2.node(trait_member_at(a2, tr1, 1)).kind, AST_FN_DECL)
+    assert_eq(a2.str_at(a2.node(trait_member_at(a2, tr1, 1)).data0), "keep")
+
+    assert_eq(a2.node(top_level_at(a2, 1)).kind, AST_FN_DECL)
+    assert_eq(a2.str_at(a2.node(top_level_at(a2, 1)).data0), "after_brace_trait")
+    let tr2 = top_level_at(a2, 2)
+    assert_eq(a2.node(tr2).kind, AST_TRAIT_DECL)
+    assert_eq(a2.str_at(a2.node(tr2).data0), "AfterBraceTrait")
+    assert_eq(trait_member_count(a2, tr2), 1)
+    assert_eq(a2.node(trait_member_at(a2, tr2, 0)).kind, AST_TYPE_ALIAS)
+}
