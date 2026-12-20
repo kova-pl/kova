@@ -3,6 +3,7 @@
  * These entry points belong exclusively to the private bootstrap link. */
 #include "kova_pal_fs.h"
 #include "keel/runtime/rt_core.h"
+#include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_mem.h"
@@ -25,6 +26,11 @@ struct keel_osfs_root {
     keel_osfs_t view;
     int64_t fd;
 };
+
+keel_io_err_t keel_path_validate(keel_path_view_t pv) {
+    if (!pv.ptr || pv.len == 0 || memchr(pv.ptr, 0, pv.len)) return KEEL_IO_INVALID_PATH;
+    return KEEL_IO_OK;
+}
 
 static void seed_close(int64_t fd) {
 #if defined(_WIN32)
