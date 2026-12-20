@@ -5,7 +5,18 @@ import runpy
 import subprocess
 import sys
 
-import pytest
+try:
+    import pytest
+except ModuleNotFoundError:
+    class _PytestMark:
+        @staticmethod
+        def parametrize(*args, **kwargs):
+            return lambda function: function
+
+    class _PytestCompat:
+        mark = _PytestMark()
+
+    pytest = _PytestCompat()
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "cmake" / "prepare_stage0_std.py"
