@@ -467,6 +467,21 @@ def main():
         # The endian value types use layout witness derives introduced after the seed.
         compatible = compatible.replace("import endian\n", "")
         compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
+        compatible += """
+
+// The current buffer facade uses this B0 slice constructor. The archived
+// portable memory module predates the exported helper, so retain the same
+// descriptor-based implementation in the staged seed module.
+@no_alloc
+@no_suspend
+pub fn __buffer_slice[T](data: i64, count: i64) -> []mut T {
+    let base = if count == 0 { 0 } else { data }
+    let words: [2]usize = [builtin.lossy_to[usize](base), builtin.lossy_to[usize](count)]
+    let header = words[0..2]
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(header.as_ptr())) }
+    return unsafe { ptr_load[[]mut T](address, 0) }
+}
+"""
         (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
 
     for path in (args.destination / "std").rglob("*.kova"):
