@@ -3134,6 +3134,8 @@ enable_testing()
 option(KOVA_ENABLE_LEGACY_KIR_CTESTS "Enable pre-Zero-KIR legacy CTest suites and stage1-tests harness" OFF)
 add_test(NAME kova_rt_abi_parity_checker
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_check_rt_abi_parity.py")
+add_test(NAME kova_coff_comdat_scope
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_coff_comdat_scope.py")
 if(TARGET keel_llvm_bridge)
     add_executable(kova_llvm_bridge_abi_tests tests/test_llvm_bridge_abi.c)
     if(APPLE AND (KEEL_SHARED_LLVM_BRIDGE OR KEEL_LAZY_LLVM_BRIDGE))

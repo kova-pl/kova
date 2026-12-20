@@ -674,6 +674,7 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         }
         llvm::GlobalValue::LinkageTypes linkage = llvm::GlobalValue::ExternalLinkage;
         llvm::GlobalValue::VisibilityTypes vis = llvm::GlobalValue::DefaultVisibility;
+        const bool runtime_package = view_.sym_str(view_.header->pkg_name_sym).starts_with("rt.");
         if (defined) {
             if (config_.export_only()) {
                 if (config_.package_object()) {
@@ -690,7 +691,7 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                     linkage = llvm::GlobalValue::WeakODRLinkage;
                     vis = llvm::GlobalValue::HiddenVisibility;
                 }
-            } else if (config_.has_shard && mod_.getTargetTriple().isOSBinFormatCOFF() &&
+            } else if (runtime_package && config_.has_shard && mod_.getTargetTriple().isOSBinFormatCOFF() &&
                        logical_name != "main" &&
                        logical_name != "keel_vthread_entry" &&
                        logical_name != "keel_vthread_entry$sl_init" &&
@@ -1097,8 +1098,9 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
             wrapper = nullptr;
         }
     }
+    const bool runtime_package = view_.sym_str(view_.header->pkg_name_sym).starts_with("rt.");
     const bool coff_comdat_wrapper = mod_.getTargetTriple().isOSBinFormatCOFF() &&
-        (config_.has_shard || (config_.export_only() && config_.package_object()));
+        (runtime_package || (config_.export_only() && config_.package_object()));
     const auto exp_linkage = (coff_comdat_wrapper ||
                               (config_.export_only() && config_.package_object()))
         ? llvm::GlobalValue::WeakODRLinkage
