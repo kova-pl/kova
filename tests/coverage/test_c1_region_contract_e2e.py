@@ -33,7 +33,7 @@ class TestC1RegionContract(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg_dir = Path(tmp) / "coverage"
             pkg_dir.mkdir()
-            shutil.copytree(REPO_ROOT / "compiler" / "storage", pkg_dir / "storage")
+            shutil.copytree(REPO_ROOT / "compiler" / "storage", pkg_dir / "stage1" / "storage")
             shutil.copy2(REPO_ROOT / "compiler" / "coverage" / "region_contract.kova", pkg_dir / "region_contract.kova")
             test_source = (REPO_ROOT / "tests" / "coverage" / "test_c1_region_contract.kova").read_text(encoding="utf-8")
             test_source = test_source.replace("import std.collections.{Vec}", "import stage1.storage.vec.{DomainVec}")

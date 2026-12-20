@@ -30,9 +30,9 @@ class TestD8RatchetAndPurity(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov922_keel_") as tmp:
             pkg_dir = Path(tmp)
-            shutil.copytree(REPO_ROOT / "compiler/storage", pkg_dir / "storage")
+            shutil.copytree(REPO_ROOT / "compiler/storage", pkg_dir / "stage1" / "storage")
             for mod in ("wire_canonical.kova", "ratchet_enforcer.kova"):
-                (pkg_dir / mod).symlink_to(REPO_ROOT / "compiler/dev_cache" / mod)
+                shutil.copy2(REPO_ROOT / "compiler/dev_cache" / mod, pkg_dir / mod)
             test_dst = pkg_dir / "test_d8_compile_time_ratchet_purity.kova"
             test_source = (REPO_ROOT / "tests/dev_cache/test_d8_compile_time_ratchet_purity.kova").read_text(encoding="utf-8")
             test_source = test_source.replace("import std.collections.{Vec}", "import stage1.storage.vec.{DomainVec}")

@@ -30,7 +30,7 @@ class TestKov748G01Config(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "arg_governor"
             pkg.mkdir()
-            shutil.copytree(REPO_ROOT / "compiler/storage", pkg / "storage")
+            shutil.copytree(REPO_ROOT / "compiler/storage", pkg / "stage1" / "storage")
             for name in ("g00_baseline_contract.kova", "g01_config_policy.kova"):
                 shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
             test_source = (REPO_ROOT / "tests/arg_governor/test_kov748_g01_config.kova").read_text(encoding="utf-8")
