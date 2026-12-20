@@ -4742,7 +4742,10 @@ add_test(NAME kova_m24_combined_e2e_mem
 set_tests_properties(kova_m24_combined_e2e_mem PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 120)
 
-if(UNIX)
+# The static Linux runtime is compiled against the musl sysroot. The E2E
+# helper links the host SQLite library, which is a glibc build on the nightly
+# runners, so registering it would mix incompatible libc ABIs.
+if(UNIX AND NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND KOVA_STATIC_TOOLCHAIN))
     add_test(NAME kova_web_sqlite_service_e2e
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/examples/web_sqlite_service/verify_e2e.py")
     set_tests_properties(kova_web_sqlite_service_e2e PROPERTIES
