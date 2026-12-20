@@ -206,6 +206,7 @@ fn h2_large_event_limit_exchange() -> Result[void, H2Err] {
 
     let id = client.submit_request(req.as_slice(), false)?
     assert(id == 1)
+    transfer_chunked(mut client, mut server, 1024)?
     let body = "after-large-h2"
     client.submit_data(id, body.as_bytes(), true)?
     transfer_chunked(mut client, mut server, 1024)?
@@ -279,20 +280,22 @@ fn h2_tx_buf_reclaim_exchange() -> Result[void, H2Err] {
     assert(first_byte.len() == 1)
     assert(server.feed_bytes(first_byte.as_slice())? == 1)
 
-    // Construct a payload of 16 MiB - 16 KiB (16760832 bytes).
+    // Construct a payload of 16 MiB - 4 KiB (16773120 bytes) so the >16 KiB
+    // tx_buf exceeds the remaining budget with >12 KiB of margin, and any
+    // unreclaimed or secondary spillover buffer would also exceed the budget.
     let mut chunk = Bytes.try_with_capacity(4096) catch { return Err(H2Err.System) }
     let mut ci = 0
     while ci < 4096 {
         chunk.push_byte(120) catch { return Err(H2Err.System) }
         ci = ci + 1
     }
-    let mut near_budget = Bytes.try_with_capacity(16760832) catch { return Err(H2Err.System) }
+    let mut near_budget = Bytes.try_with_capacity(16773120) catch { return Err(H2Err.System) }
     let mut bi = 0
-    while bi < 4092 {
+    while bi < 4095 {
         near_budget.append(chunk.as_slice()) catch { return Err(H2Err.System) }
         bi = bi + 1
     }
-    assert(near_budget.len() == 16760832)
+    assert(near_budget.len() == 16773120)
 
     // While the >16 KiB tx_buf is occupied, used + near_budget exceeds the 16 MiB budget.
     match client.submit_data(id, near_budget.as_slice(), false) {
@@ -300,14 +303,16 @@ fn h2_tx_buf_reclaim_exchange() -> Result[void, H2Err] {
         _ => assert(false),
     }
 
-    // Draining tx_buf to completion must free tx_buf and deduct its capacity from used.
-    transfer_chunked(mut client, mut server, 4096)?
+    // Draining with a 64 KiB buffer (> max frame size) empties and frees tx_buf
+    // without triggering secondary spillover on subsequent CONTINUATION frames.
+    transfer_chunked(mut client, mut server, 65536)?
 
     // After reclamation, the same near-budget submission must fit within the 16 MiB budget.
     client.submit_data(id, near_budget.as_slice(), true)?
 
-    // Verify subsequent draining still works cleanly after tx_buf reclamation.
-    let next_wire = client.drain_bytes(64)?
+    // Verify subsequent draining still works cleanly after tx_buf reclamation
+    // without requiring extra tx_buf budget.
+    let next_wire = client.drain_bytes(65536)?
     assert(!next_wire.is_empty())
     return Ok(void)
 }
