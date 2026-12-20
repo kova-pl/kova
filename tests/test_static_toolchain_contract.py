@@ -450,7 +450,7 @@ class GenBackendRspStaticTests(unittest.TestCase):
         link_txt = self.build / "CMakeFiles" / "kova-seed-boot.dir" / "link.txt"
         link_txt.write_text(
             f"/usr/bin/clang -static -Wl,-z,stack-size=8388608 -nostdlib++ "
-            f"CMakeFiles/kova-seed-boot.dir/bootstrap/boot_from_kir.c.o "
+            f"CMakeFiles/kova-seed-boot.dir/bootstrap/boot_from_bc.c.o "
             f"-o kova-seed-boot libkeel_llvm_bridge.a libkeel_rt.a "
             f"{self.sdk_lib}/liblldELF.a {self.sdk_lib}/libLLVMCore.a {extra}\n",
             encoding="utf-8",
