@@ -9,6 +9,13 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdlib.h>
+
+void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
+    (void)kind;
+    (void)msg;
+    abort();
+}
 
 static unsigned recorder_lock_attempts;
 static atomic_bool fatal_guard_contended;
