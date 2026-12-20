@@ -530,4 +530,3 @@ foreach(runtime_archive IN ITEMS keel_rt_sys keel_rt)
         target_compile_options(${runtime_archive} INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/EHsc->")
     endif()
 endforeach()
-

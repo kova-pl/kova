@@ -545,4 +545,3 @@ add_test(NAME kova_bc04_migration COMMAND "${Python3_EXECUTABLE}"
     --compiler "${_keel_public_exe}")
 set_tests_properties(kova_bc04_migration PROPERTIES TIMEOUT 150
     ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
-

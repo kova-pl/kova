@@ -461,4 +461,3 @@ elseif(_keel_lld_is_shared)
 else()
     message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION} (static) + LLD (${LLD_DIR})")
 endif()
-

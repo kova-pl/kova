@@ -46,5 +46,3 @@ function(keel_apply_host_link_options target)
         target_link_libraries(${target} PRIVATE ${archives})
     endif()
 endfunction()
-
-

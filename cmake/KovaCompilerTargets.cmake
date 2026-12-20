@@ -473,4 +473,3 @@ if(APPLE AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KEEL_PREBUILT_RUNTIME_DIR
     add_dependencies(kova keel_rt_shared)
     install(FILES "$<TARGET_FILE:keel_rt_shared>" DESTINATION lib)
 endif()
-

@@ -135,4 +135,3 @@ install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.kova" P
 install(DIRECTORY runtime/abi/include/keel/runtime DESTINATION include/keel)
 install(FILES "${_kova_seed_bitcode}" "${_kova_seed_cbpir}"
     "${_kova_seed_manifest}" DESTINATION bootstrap)
-
