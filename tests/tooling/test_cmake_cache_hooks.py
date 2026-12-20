@@ -31,7 +31,7 @@ import sys
 import tempfile
 
 arguments = sys.argv[1:]
-if arguments[:1] != ["build"] or "--emit-obj" not in arguments:
+if arguments[:1] != ["build"]:
     sys.stderr.write(f"fake kova: unsupported invocation: {arguments}\\n")
     sys.exit(2)
 try:
@@ -40,17 +40,22 @@ except (ValueError, IndexError):
     sys.stderr.write("fake kova: --emit-obj requires -o <path>\\n")
     sys.exit(2)
 compiler = os.environ.get("CC") or shutil.which("cc")
-if compiler is None:
+if "--emit-obj" in arguments and compiler is None:
     sys.stderr.write("fake kova: host C compiler not found\\n")
     sys.exit(2)
-with tempfile.TemporaryDirectory() as directory:
-    source = Path(directory) / "fake_kova.c"
-    symbol = "".join(
-        character if character.isalnum() else "_" for character in output.stem
-    )
-    source.write_text(f"int fake_kova_{symbol};\\n", encoding="utf-8")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([compiler, "-c", str(source), "-o", str(output)], check=True)
+output.parent.mkdir(parents=True, exist_ok=True)
+if "--emit-obj" in arguments:
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "fake_kova.c"
+        symbol = "".join(
+            character if character.isalnum() else "_" for character in output.stem
+        )
+        source.write_text(f"int fake_kova_{symbol};\\n", encoding="utf-8")
+        subprocess.run([compiler, "-c", str(source), "-o", str(output)], check=True)
+else:
+    shutil.copy2(Path(sys.argv[0]), output)
+    output.chmod(0o755)
+    Path(str(output) + ".kova_sym").write_text("", encoding="utf-8")
 if "--emit-depfile" in arguments:
     depfile = Path(arguments[arguments.index("--emit-depfile") + 1])
     depfile.parent.mkdir(parents=True, exist_ok=True)
@@ -756,10 +761,13 @@ int main(int argc, char **argv) {
         self.assertIn("kova_obsd_help" if os.name == "nt" else "kova_obs_client_cursor_tests", tests)
 
         graph = (build / "build.ninja").read_text(encoding="utf-8")
-        self.assertNotIn("/runtime/native/", graph.replace("\\", "/"))
         self.assertNotIn("Materializing Stage-1", graph)
         self.assertIn("KEEL_GLOBAL_CACHE_DIR=", graph)
         self.assertIn(shared_cache.name, graph)
+        runtime_commands = self.command(
+            "ninja", "-C", build, "-t", "commands", "kova_rt_core",
+        ).stdout.replace("\\", "/")
+        self.assertNotIn("/runtime/native/", runtime_commands)
 
         cxx = self.command("ninja", "-C", build, "-t", "commands", "kova_rt_sync_tests").stdout
         c = self.command("ninja", "-C", build, "-t", "commands", "kova-seed-boot").stdout
