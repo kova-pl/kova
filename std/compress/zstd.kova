@@ -68,7 +68,7 @@ fn zstd_parse_frame_header(
     }))
 }
 
-pub fn zstd_decompress_into(
+fn zstd_decompress_pure_into(
     mut out: Bytes,
     input: []u8,
     start: i64,
@@ -171,6 +171,90 @@ pub fn zstd_decompress_into(
     return Ok(void)
 }
 
+// Pre-validates all concatenated Zstandard and skippable frames in `[start, end)`
+// before invoking native libzstd so frame count, window, dictionary, and cumulative
+// known content-size quotas match `zstd_decompress_pure_into` without extra output buffers.
+fn zstd_validate_native_frames(
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    let mut cur = ZstdCursor.open(input, start, end)
+    let mut frames_seen = 0
+    let mut known_out_bytes = 0
+    while cur.pos < cur.end {
+        let magic = cur.uint(4)?
+        if magic == ZSTD_MAGIC {
+            frames_seen += 1
+            if limits.max_entries > 0 && frames_seen > limits.max_entries {
+                return Err(CompressErr.QuotaExceeded)
+            }
+            let rem_budget = if limits.max_output_bytes >= 0 {
+                limits.max_output_bytes - known_out_bytes
+            } else {
+                limits.max_output_bytes
+            }
+            let (c2, hdr) = zstd_parse_frame_header(cur, limits, rem_budget)?
+            cur = c2
+            if limits.max_output_bytes >= 0 && hdr.content_size >= 0 {
+                known_out_bytes += hdr.content_size
+            }
+            let block_limit = if hdr.window < ZSTD_MAX_BLOCK_SIZE { hdr.window } else { ZSTD_MAX_BLOCK_SIZE }
+            let mut last_block = false
+            while !last_block {
+                let bhdr_u64 = cur.uint(3)?
+                let bhdr = u64_to_i64(bhdr_u64)
+                last_block = (bhdr & 1) != 0
+                let kind = (bhdr >> 1) & 3
+                let bsize = bhdr >> 3
+                if kind == 3 || bsize > ZSTD_MAX_BLOCK_SIZE {
+                    return Err(CompressErr.Malformed)
+                }
+                if kind == 2 {
+                    let _ = cur.take(bsize)?
+                } else if kind == 0 {
+                    if bsize > block_limit {
+                        return Err(CompressErr.Malformed)
+                    }
+                    let _ = cur.take(bsize)?
+                } else {
+                    if bsize > block_limit {
+                        return Err(CompressErr.Malformed)
+                    }
+                    let _ = cur.take(1)?
+                }
+            }
+            if hdr.has_checksum {
+                let _ = cur.uint(4)?
+            }
+        } else if (magic & 0xfffffff0) == 0x184d2a50 {
+            let skip_u64 = cur.uint(4)?
+            let _pos = cur.take(u64_to_i64(skip_u64))?
+        } else {
+            return Err(CompressErr.Malformed)
+        }
+    }
+    return Ok(void)
+}
+
+pub fn zstd_decompress_into(
+    mut out: Bytes,
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    if start < 0 || end <= start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    if (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZSTD) != 0 {
+        zstd_validate_native_frames(input, start, end, limits)?
+        return native_decompress_into(COMPRESS_CODEC_ZSTD, mut out, input, start, end, limits)
+    }
+    return zstd_decompress_pure_into(mut out, input, start, end, limits)
+}
+
 pub fn zstd_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
     let mut out = buf_new_cap(64)?
     zstd_decompress_into(mut out, input, 0, input.len(), limits) catch err {
@@ -189,12 +273,10 @@ fn zstd_rle_run_len(input: []u8, start: i64, end: i64) -> i64 {
     return stop - start
 }
 
-pub fn zstd_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
-    if start < 0 || end < start || end > input.len() {
+fn zstd_write_frame_content_size(mut out: Bytes, size: i64) -> Result[void, CompressErr] {
+    if size < 0 {
         return Err(CompressErr.Malformed)
     }
-    let size = end - start
-    buf_put_le(mut out, ZSTD_MAGIC, 4)?
     // Single_Segment_Flag = 1 (0x20) + Content_Checksum_flag = 1 (0x04)
     if size <= 255 {
         buf_push_i64(mut out, 0x24)?
@@ -202,10 +284,23 @@ pub fn zstd_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> 
     } else if size <= 65791 {
         buf_push_i64(mut out, 0x64)?
         buf_put_le(mut out, to_u64(size - 256), 2)?
-    } else {
+    } else if size <= 4294967295 {
         buf_push_i64(mut out, 0xa4)?
         buf_put_le(mut out, to_u64(size), 4)?
+    } else {
+        buf_push_i64(mut out, 0xe4)?
+        buf_put_le(mut out, to_u64(size), 8)?
     }
+    return Ok(void)
+}
+
+fn zstd_compress_pure_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
+    if start < 0 || end < start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    let size = end - start
+    buf_put_le(mut out, ZSTD_MAGIC, 4)?
+    zstd_write_frame_content_size(mut out, size)?
 
     if size == 0 {
         // Last_Block = 1, Block_Type = 0 (Raw), Block_Size = 0
@@ -245,6 +340,16 @@ pub fn zstd_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> 
     let checksum32 = u64_to_u32(xxh64_bytes(input, start, end, 0))
     buf_put_le(mut out, u32_to_u64(checksum32), 4)?
     return Ok(void)
+}
+
+pub fn zstd_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
+    if start < 0 || end < start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    if (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZSTD) != 0 {
+        return native_compress_into(COMPRESS_CODEC_ZSTD, mut out, input, start, end, 3)
+    }
+    return zstd_compress_pure_into(mut out, input, start, end)
 }
 
 pub fn zstd_compress_bytes(input: []u8) -> Result[Bytes, CompressErr] {
@@ -380,4 +485,60 @@ fn zstd_literal_quota_test() -> void {
         _ => { assert_eq(0, 1) },
     }
     assert_eq(out.len(), 16384)
+}
+
+@test("Zstd frame content size header selects 1, 2, 4, and 8 byte widths")
+fn zstd_frame_content_size_header_test() -> void {
+    let mut out = Bytes.new()
+    defer out.drop()
+
+    zstd_write_frame_content_size(mut out, 0) catch { assert_eq(0, 1); return }
+    let expect_0: []u8 = [0x24, 0x00]
+    assert_eq(if out.eq(expect_0) { 1 } else { 0 }, 1)
+
+    out.clear()
+    zstd_write_frame_content_size(mut out, 255) catch { assert_eq(0, 1); return }
+    let expect_255: []u8 = [0x24, 0xff]
+    assert_eq(if out.eq(expect_255) { 1 } else { 0 }, 1)
+
+    out.clear()
+    zstd_write_frame_content_size(mut out, 256) catch { assert_eq(0, 1); return }
+    let expect_256: []u8 = [0x64, 0x00, 0x00]
+    assert_eq(if out.eq(expect_256) { 1 } else { 0 }, 1)
+
+    out.clear()
+    zstd_write_frame_content_size(mut out, 514) catch { assert_eq(0, 1); return }
+    let expect_514: []u8 = [0x64, 0x02, 0x01]
+    assert_eq(if out.eq(expect_514) { 1 } else { 0 }, 1)
+
+    out.clear()
+    zstd_write_frame_content_size(mut out, 65791) catch { assert_eq(0, 1); return }
+    let expect_65791: []u8 = [0x64, 0xff, 0xff]
+    assert_eq(if out.eq(expect_65791) { 1 } else { 0 }, 1)
+
+    out.clear()
+    zstd_write_frame_content_size(mut out, 65792) catch { assert_eq(0, 1); return }
+    let expect_65792: []u8 = [0xa4, 0x00, 0x01, 0x01, 0x00]
+    assert_eq(if out.eq(expect_65792) { 1 } else { 0 }, 1)
+
+    out.clear()
+    zstd_write_frame_content_size(mut out, 4294967295) catch { assert_eq(0, 1); return }
+    let expect_u32_max: []u8 = [0xa4, 0xff, 0xff, 0xff, 0xff]
+    assert_eq(if out.eq(expect_u32_max) { 1 } else { 0 }, 1)
+
+    out.clear()
+    zstd_write_frame_content_size(mut out, 4294967296) catch { assert_eq(0, 1); return }
+    let expect_u32_overflow: []u8 = [0xe4, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]
+    assert_eq(if out.eq(expect_u32_overflow) { 1 } else { 0 }, 1)
+
+    out.clear()
+    zstd_write_frame_content_size(mut out, 72623859790382856) catch { assert_eq(0, 1); return }
+    let expect_u64_le: []u8 = [0xe4, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]
+    assert_eq(if out.eq(expect_u64_le) { 1 } else { 0 }, 1)
+
+    out.clear()
+    match zstd_write_frame_content_size(mut out, -1) {
+        Err(CompressErr.Malformed) => {},
+        _ => { assert_eq(0, 1) },
+    }
 }

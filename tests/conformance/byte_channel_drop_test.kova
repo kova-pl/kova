@@ -1,0 +1,247 @@
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{__alloc_state, __free_state}
+import std.sync.byte_channel.{ByteBoundedChannel, ByteChanErr, HOLD_REASON_BYTE_QUOTA_FULL}
+
+struct DropCounter {
+    addr: i64,
+}
+
+impl DropCounter {
+    fn new() -> DropCounter {
+        let addr = __alloc_state(sizeof[i64]() * 2)
+        assert(addr != 0)
+        unsafe {
+            ptr_store[i64](addr, 0, 0)
+            ptr_store[i64](addr, 1, 0)
+        }
+        return DropCounter { addr: addr }
+    }
+
+    fn record(self, id: i64) {
+        let count = unsafe { ptr_load[i64](self.addr, 0) }
+        let sum = unsafe { ptr_load[i64](self.addr, 1) }
+        unsafe {
+            ptr_store[i64](self.addr, 0, count + 1)
+            ptr_store[i64](self.addr, 1, sum + id)
+        }
+    }
+
+    fn count(self) -> i64 {
+        return unsafe { ptr_load[i64](self.addr, 0) }
+    }
+
+    fn sum(self) -> i64 {
+        return unsafe { ptr_load[i64](self.addr, 1) }
+    }
+
+    fn destroy(self) {
+        __free_state(self.addr)
+    }
+}
+
+@unique
+struct TrackedPayload {
+    id: i64,
+    counter: DropCounter,
+}
+
+impl Drop for TrackedPayload {
+    fn drop(move self) -> void {
+        self.counter.record(self.id)
+    }
+}
+
+@test("byte channel drops remaining queued payloads on destroy")
+fn channel_drops_remaining_payloads() {
+    let counter = DropCounter.new()
+    defer counter.destroy()
+    let channel = ByteBoundedChannel[TrackedPayload].new(64)
+
+    assert(channel.try_send(ByteSize.b(8), TrackedPayload { id: 10, counter: counter }).is_ok())
+    assert(channel.send_sized(ByteSize.b(8), TrackedPayload { id: 20, counter: counter }).is_ok())
+    let Ok(move reservation) = channel.try_reserve_bytes(ByteSize.b(8)) else {
+        assert(false)
+        channel.destroy()
+        return
+    }
+    assert(channel.send(move reservation, TrackedPayload { id: 30, counter: counter }).is_ok())
+    assert(counter.count() == 0)
+
+    channel.destroy()
+    assert(counter.count() == 3)
+    assert(counter.sum() == 60)
+}
+
+@test("byte channel full drain transfers ownership without double drop")
+fn channel_full_drain_drops_once() {
+    let counter = DropCounter.new()
+    defer counter.destroy()
+    let channel = ByteBoundedChannel[TrackedPayload].new(64)
+
+    assert(channel.try_send(ByteSize.b(8), TrackedPayload { id: 1, counter: counter }).is_ok())
+    assert(channel.try_send(ByteSize.b(8), TrackedPayload { id: 2, counter: counter }).is_ok())
+    assert(channel.try_send(ByteSize.b(8), TrackedPayload { id: 3, counter: counter }).is_ok())
+    assert(counter.count() == 0)
+
+    let Ok(move first) = channel.try_recv() else {
+        assert(false)
+        channel.destroy()
+        return
+    }
+    assert(first.id == 1)
+    assert(counter.count() == 0)
+    drop(move first)
+    assert(counter.count() == 1)
+
+    let Ok(move second) = channel.recv() else {
+        assert(false)
+        channel.destroy()
+        return
+    }
+    assert(second.id == 2)
+    drop(move second)
+    assert(counter.count() == 2)
+
+    let Ok(move third) = channel.try_recv() else {
+        assert(false)
+        channel.destroy()
+        return
+    }
+    assert(third.id == 3)
+    drop(move third)
+    assert(counter.count() == 3)
+
+    channel.destroy()
+    assert(counter.count() == 3)
+    assert(counter.sum() == 6)
+}
+
+@test("byte channel partial drain drops only remaining payloads on destroy")
+fn channel_partial_drain_drops_remaining() {
+    let counter = DropCounter.new()
+    defer counter.destroy()
+    let channel = ByteBoundedChannel[TrackedPayload].new(64)
+
+    assert(channel.try_send(ByteSize.b(8), TrackedPayload { id: 5, counter: counter }).is_ok())
+    assert(channel.try_send(ByteSize.b(8), TrackedPayload { id: 10, counter: counter }).is_ok())
+    assert(channel.try_send(ByteSize.b(8), TrackedPayload { id: 15, counter: counter }).is_ok())
+    assert(channel.try_send(ByteSize.b(8), TrackedPayload { id: 20, counter: counter }).is_ok())
+
+    let Ok(move first) = channel.try_recv() else {
+        assert(false)
+        channel.destroy()
+        return
+    }
+    assert(first.id == 5)
+    drop(move first)
+
+    let Ok(move second) = channel.try_recv() else {
+        assert(false)
+        channel.destroy()
+        return
+    }
+    assert(second.id == 10)
+    drop(move second)
+
+    assert(counter.count() == 2)
+    assert(counter.sum() == 15)
+
+    channel.destroy()
+    assert(counter.count() == 4)
+    assert(counter.sum() == 50)
+}
+
+@test("byte channel close preserves queued payloads for drain and drops leftovers on destroy")
+fn channel_close_then_drain_and_destroy() {
+    let counter = DropCounter.new()
+    defer counter.destroy()
+    let channel = ByteBoundedChannel[TrackedPayload].new(64)
+
+    assert(channel.try_send(ByteSize.b(8), TrackedPayload { id: 7, counter: counter }).is_ok())
+    assert(channel.try_send(ByteSize.b(8), TrackedPayload { id: 11, counter: counter }).is_ok())
+    assert(channel.try_send(ByteSize.b(8), TrackedPayload { id: 13, counter: counter }).is_ok())
+
+    channel.close()
+    assert(counter.count() == 0)
+
+    let Ok(move drained) = channel.try_recv() else {
+        assert(false)
+        channel.destroy()
+        return
+    }
+    assert(drained.id == 7)
+    drop(move drained)
+    assert(counter.count() == 1)
+    assert(counter.sum() == 7)
+
+    assert(match channel.try_send(ByteSize.b(8), TrackedPayload { id: 100, counter: counter }) {
+        Err(ByteChanErr.Closed) => true,
+        _ => false,
+    })
+    assert(counter.count() == 2)
+    assert(counter.sum() == 107)
+
+    channel.destroy()
+    assert(counter.count() == 4)
+    assert(counter.sum() == 131)
+}
+
+@test("byte channel reservation release and failed sends drop payloads once")
+fn channel_reservation_and_error_paths() {
+    let counter = DropCounter.new()
+    defer counter.destroy()
+    let channel = ByteBoundedChannel[TrackedPayload].new(16)
+    let foreign = ByteBoundedChannel[TrackedPayload].new(16)
+
+    // Unfilled reservation released without sending must not invoke T's destructor.
+    let Ok(move unused) = channel.try_reserve_bytes(ByteSize.b(8)) else {
+        assert(false)
+        foreign.destroy()
+        channel.destroy()
+        return
+    }
+    assert(unused.release().is_ok())
+    assert(counter.count() == 0)
+
+    // Over-quota send rejects and drops the unsent payload once.
+    assert(match channel.try_send(ByteSize.b(32), TrackedPayload { id: 8, counter: counter }) {
+        Err(ByteChanErr.OverByteQuota(reason)) => reason == HOLD_REASON_BYTE_QUOTA_FULL,
+        _ => false,
+    })
+    assert(counter.count() == 1)
+    assert(counter.sum() == 8)
+
+    // Foreign reservation rejects and drops the unsent payload once.
+    let Ok(move foreign_res) = foreign.try_reserve_bytes(ByteSize.b(8)) else {
+        assert(false)
+        foreign.destroy()
+        channel.destroy()
+        return
+    }
+    assert(match channel.try_send_reserved(move foreign_res, TrackedPayload { id: 5, counter: counter }) {
+        Err(ByteChanErr.InvalidReservation) => true,
+        _ => false,
+    })
+    assert(counter.count() == 2)
+    assert(counter.sum() == 13)
+
+    // Reservation held across close rejects send, frees the unfilled node, and drops payload once.
+    let Ok(move closed_res) = channel.try_reserve_bytes(ByteSize.b(8)) else {
+        assert(false)
+        foreign.destroy()
+        channel.destroy()
+        return
+    }
+    channel.close()
+    assert(match channel.try_send_reserved(move closed_res, TrackedPayload { id: 42, counter: counter }) {
+        Err(ByteChanErr.Closed) => true,
+        _ => false,
+    })
+    assert(counter.count() == 3)
+    assert(counter.sum() == 55)
+
+    foreign.destroy()
+    channel.destroy()
+    assert(counter.count() == 3)
+    assert(counter.sum() == 55)
+}

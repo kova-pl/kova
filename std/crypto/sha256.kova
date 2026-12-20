@@ -1,9 +1,12 @@
 //! Shared hash primitives and SHA-256 for consumers of immutable bytes.
 package std.crypto
 
+import std.bytes.{Bytes}
 import std.encoding.{ByteString}
 import std.internal.rt
 import random
+
+extern "C" fn keel_rt_crypto_sha256(input: *const u8, len: usize, output: *mut u8) -> i32
 
 struct HashWords {
     a: u32,
@@ -317,10 +320,89 @@ fn hash_hex(words: HashWords, little: bool) -> String {
     return unsafe { keel_buf_as_str(buffer) } + ""
 }
 
+fn digest_bytes_to_hex(move digest: Bytes) -> String {
+    defer digest.drop()
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut i = 0
+    while i < digest.len() {
+        let byte = builtin.to[i64](digest.at(i) ?? 0)
+        unsafe {
+            keel_buf_push_byte(buffer, digest_hex_digit(byte >> 4))
+            keel_buf_push_byte(buffer, digest_hex_digit(byte & 15))
+        }
+        i += 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } + ""
+}
+
+fn hash_words_to_bytes(words: HashWords) -> Result[Bytes, CryptoErr] {
+    let block = hash_block(words, zero_hash_words())
+    let mut out = crypto_buffer(32)?
+    let mut i = 0
+    while i < 32 {
+        let shift = builtin.truncate[u32]((3 - i % 4) * 8)
+        let byte = builtin.truncate[u8](block.word(i / 4) >> shift)
+        out.push_byte(byte) catch {
+            out.drop()
+            return Err(CryptoErr.System)
+        }
+        i += 1
+    }
+    return Ok(out)
+}
+
+fn sha256_native_raw(ptr_in: *const u8, length: i64) -> Result[Bytes, i32] {
+    if length < 0 { return Err(-1) }
+    let mut out = Bytes.try_with_capacity(32) catch { return Err(-2) }
+    let status = unsafe {
+        keel_rt_crypto_sha256(ptr_in, builtin.lossy_to[usize](length), out.as_mut_ptr())
+    }
+    if status == 0 {
+        out.set_len(32)
+        return Ok(out)
+    }
+    out.drop()
+    return Err(status)
+}
+
+pub fn sha256_bytes(input: []u8) -> Result[Bytes, CryptoErr] {
+    match sha256_native_raw(input.as_ptr(), input.len()) {
+        Ok(move digest) => { return Ok(digest) },
+        Err(status) => {
+            if status != -3 { return Err(crypto_err(status)) }
+        },
+    }
+    return hash_words_to_bytes(sha256_finish(hash_iv(), ByteString.from_slice(input), 0))
+}
+
+pub fn sha256_hex_slice(input: []u8) -> String {
+    match sha256_native_raw(input.as_ptr(), input.len()) {
+        Ok(move digest) => { return digest_bytes_to_hex(move digest) },
+        Err(_) => {},
+    }
+    return hash_hex(sha256_finish(hash_iv(), ByteString.from_slice(input), 0), false)
+}
+
 pub fn sha256_hex(input: String) -> String {
-    return sha256_hex_bytes(ByteString.from_str(input))
+    let raw = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](string_base(input))) }
+    match sha256_native_raw(raw, input.len()) {
+        Ok(move digest) => { return digest_bytes_to_hex(move digest) },
+        Err(_) => {},
+    }
+    return hash_hex(sha256_finish(hash_iv(), ByteString.from_str(input), 0), false)
 }
 
 pub fn sha256_hex_bytes(input: ByteString) -> String {
+    match input.to_bytes() {
+        Ok(move buf) => {
+            defer buf.drop()
+            match sha256_native_raw(buf.as_slice().as_ptr(), buf.len()) {
+                Ok(move digest) => { return digest_bytes_to_hex(move digest) },
+                Err(_) => {},
+            }
+        },
+        Err(_) => {},
+    }
     return hash_hex(sha256_finish(hash_iv(), input, 0), false)
 }

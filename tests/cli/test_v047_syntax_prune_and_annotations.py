@@ -12,9 +12,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 PUBLIC = {
-    "allow", "annotation", "cfg", "deny", "deprecated", "derive", "expect", "export",
-    "hot", "io", "json", "must_use", "no_alloc", "no_suspend", "pure",
-    "repr", "test", "unique",
+    "allow", "annotation", "callback_send", "callback_sync", "cfg", "deny", "deprecated", "derive", "effects_of", "error", "expect", "export",
+    "from", "hot", "io", "json", "must_use", "no_alloc", "no_suspend", "pure",
+    "repr", "scoped", "sql", "test", "thread_bound", "unique",
 }
 
 
@@ -66,13 +66,21 @@ class SyntaxPruneAndAnnotationsTests(unittest.TestCase):
 
     def test_public_annotation_inventory_and_external_boundary(self):
         registry = (ROOT / "compiler/annotations.kova").read_text(encoding="utf-8")
-        inventory = re.search(
-            r"const PUBLIC_ANNOTATIONS: \[(\d+)\]String = \[(.*?)\]",
+        kernel_inventory = re.search(
+            r"const KERNEL_ANNOTATIONS: \[(\d+)\]String = \[(.*?)\]",
             registry, re.S,
         )
-        self.assertIsNotNone(inventory)
-        names = re.findall(r'"(\w+)"', inventory[2])
-        self.assertEqual(len(names), int(inventory[1]))
+        lib_inventory = re.search(
+            r"const LIBRARY_DERIVE_ANNOTATIONS: \[(\d+)\]String = \[(.*?)\]",
+            registry, re.S,
+        )
+        self.assertIsNotNone(kernel_inventory)
+        self.assertIsNotNone(lib_inventory)
+        kernel_names = re.findall(r'"(\w+)"', kernel_inventory[2])
+        lib_names = re.findall(r'"(\w+)"', lib_inventory[2])
+        self.assertEqual(len(kernel_names), int(kernel_inventory[1]))
+        self.assertEqual(len(lib_names), int(lib_inventory[1]))
+        names = kernel_names + lib_names
         self.assertEqual(len(names), len(PUBLIC))
         self.assertEqual(set(names), PUBLIC)
 
@@ -196,7 +204,7 @@ fn invoke(callback: fn(mut i64) -> i64) -> i64 {
     let mut value: i64 = 1
     return callback(mut value)
 }
-fn f() -> i64 { return invoke(next) }
+fn main() -> i64 { return invoke(next) }
 """
         entries = [json.loads(line) for line in self.check(source, mode="--format=agent").splitlines()]
         mismatch, = [item for item in entries if item.get("code")]

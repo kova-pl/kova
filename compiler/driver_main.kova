@@ -5,7 +5,7 @@ import host_platform_services
 
 import driver_inspect
 import driver_cli
-import driver_diag_agent
+import driver_diag_run
 import driver_check
 import driver_fmt_lint
 import driver_link_args
@@ -13,16 +13,20 @@ import driver_doc
 import driver_std.{driver_std_cli}
 import driver_query.{QUERY_USAGE, driver_query_cli}
 import driver_c_bindgen
+import driver_daemon
+import driver_dev
 import driver_lsp
+import driver_sysroot
 import dev_cache.feature_gate.{dev_cache_mode_name}
 import dev_cache.pipeline_bridge.{pipeline_parse_cli_plan}
 import runtime_abi
 import driver_stdio.{AGENT_TEST_DIAGNOSTICS_ENV, driver_missing_external_tool}
-import std.bytes.{Bytes}
-import std.collections.{Vec}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
 import std.json.{JsonBuilder}
 import std.process.{env_get}
-import std.text.{split_vec, replace_all, starts_with}
+import stage1.storage.text.{domain_split}
+import std.text.{replace_all, starts_with}
 
 extern "C" fn keel_rt_host_setenv(name: String, value: String) -> i32
 extern "C" fn keel_rt_host_unsetenv(name: String) -> i32
@@ -30,7 +34,7 @@ extern "C" fn keel_rt_host_getenv(name: String, found: *mut i64) -> String
 
 fn driver_env_get(name: String) -> Option[String] {
     if host_os() != "windows" { return env_get(name) }
-    let mut slot = Bytes.try_with_capacity(8) catch { return None }
+    let mut slot = DomainBytes.try_with_capacity(8) catch { return None }
     defer slot.drop()
     let found = unsafe { builtin.ptr_cast[*mut i64](slot.as_mut_ptr()) }
     let value = unsafe { keel_rt_host_getenv(name, found) }
@@ -46,7 +50,7 @@ fn driver_env_write(name: String, value: Option[String]) -> bool {
 
 struct DriverSavedEnv { name: String, value: Option[String], }
 
-fn driver_env_set(saved: Vec[DriverSavedEnv], name: String, value: String) -> Result[void, String] {
+fn driver_env_set(saved: DomainVec[DriverSavedEnv], name: String, value: String) -> Result[void, String] {
     saved.push(DriverSavedEnv { name: name, value: driver_env_get(name) })
     if !driver_env_write(name, Some(value)) { return Err("cannot set " + name) }
     return Ok(void)
@@ -54,43 +58,44 @@ fn driver_env_set(saved: Vec[DriverSavedEnv], name: String, value: String) -> Re
 
 // Keep legacy native consumers in sync while the public environment moves to KOVA_*.
 // Both names are saved so library calls restore the caller's environment exactly.
-fn driver_env_set_compat(saved: Vec[DriverSavedEnv], suffix: String, value: String) -> Result[void, String] {
-    try driver_env_set(saved, "KOVA_" + suffix, value)
-    try driver_env_set(saved, "KEEL_" + suffix, value)
+fn driver_env_set_compat(saved: DomainVec[DriverSavedEnv], suffix: String, value: String) -> Result[void, String] {
+    driver_env_set(saved, "KOVA_" + suffix, value)?
+    driver_env_set(saved, "KEEL_" + suffix, value)?
     return Ok(void)
 }
 
-fn driver_env_restore(saved: Vec[DriverSavedEnv]) {
+fn driver_env_restore(saved: DomainVec[DriverSavedEnv]) {
     let mut i = saved.len()
     while i > 0 { i -= 1; let entry = saved.index_get(i); let _restored = driver_env_write(entry.name, entry.value) }
     saved.drop()
 }
 
-fn driver_prepare_environment(mut plan: DriverCommandPlan, saved: Vec[DriverSavedEnv]) -> Result[DriverCommandPlan, String] {
+fn driver_prepare_environment(mut plan: DriverCommandPlan, saved: DomainVec[DriverSavedEnv]) -> Result[DriverCommandPlan, String] {
     for suffix in ["KIR_LOCS", "SANITIZE_MEM", "SIM_ENABLED", "SIM_SHRINK", "SANITIZE_QUARANTINE", "SIM_SEED", "TRACK_ALLOC"] {
         let value = match driver_env_get("KOVA_" + suffix) { Some(text) => Some(text), None => driver_env_get("KEEL_" + suffix) }
-        if value.is_some() { try driver_env_set_compat(saved, suffix, value ?? { "" }) }
+        if value.is_some() { driver_env_set_compat(saved, suffix, value ?? { "" })? }
     }
     let mut mode = driver_option(plan, "--coro-mode") ?? { driver_env_get("KOVA_CORO_MODE") ?? { driver_env_get("KEEL_CORO_MODE") ?? { "auto" } } }
     if mode != "stackful" && mode != "stackless" { mode = "auto" }
     if !driver_has_option(plan, "--coro-mode") { plan.options.push(DriverOption { name: "--coro-mode", value: mode }) }
-    try driver_env_set_compat(saved, "CORO_MODE", mode)
+    driver_env_set_compat(saved, "CORO_MODE", mode)?
     let target = driver_option(plan, "--target") ?? { "" }
     let chunks = driver_option(plan, "--wasm-chunks") ?? { "single" }
     if target == "wasm32-unknown-unknown" || target == "wasm64-unknown-unknown" ||
        target == "wasm32-wasip2" || target == "wasm32-unknown-wasip2" {
         let bridge = driver_option(plan, "--wasm-bridge") ?? { "full" }
-        try driver_env_set_compat(saved, "WASM_BRIDGE", if bridge == "none" { "cli:none" } else { "cli:full" })
+        driver_env_set_compat(saved, "WASM_BRIDGE", if bridge == "none" { "cli:none" } else { "cli:full" })?
     }
     if ((target == "wasm32-unknown-unknown" || target == "wasm64-unknown-unknown" ||
         target == "wasm32-wasip2" || target == "wasm32-unknown-wasip2") && (driver_has_option(plan, "--emit-kir") || chunks == "layered")) ||
         ((driver_option(plan, "--backend") == Some("direct") || driver_option(plan, "--backend") == Some("direct-strict")) && (plan.command == "build" || plan.command == "run" || plan.command == "test") && !starts_with(target, "wasm")) ||
         driver_has_option(plan, "--wasm-trace") || driver_option(plan, "--release-symbols") == Some("line-tables") ||
         driver_has_option(plan, "--verify-perf-lock") || driver_has_option(plan, "--obs-anchors") || driver_has_option(plan, "--probe") {
-        try driver_env_set_compat(saved, "KIR_LOCS", "1")
+        driver_env_set_compat(saved, "KIR_LOCS", "1")?
     }
+    driver_env_set(saved, "KOVA_OBS_MODE", driver_option(plan, "--obs") ?? { "lite" })?
     let sanitize = driver_option(plan, "--sanitize") ?? { "" }
-    if sanitize == "mem" || sanitize == "mem,quarantine" { try driver_env_set_compat(saved, "SANITIZE_MEM", "1") }
+    if sanitize == "mem" || sanitize == "mem,quarantine" { driver_env_set_compat(saved, "SANITIZE_MEM", "1")? }
     let dev_mode = driver_option(plan, "--compiler-dev") ?? { "" }
     let env_dev_mode = driver_env_get("KOVA_COMPILER_DEV") ?? { "" }
     let dev_quota = driver_option(plan, "--dev-cache-max-bytes") ?? { "" }
@@ -101,22 +106,22 @@ fn driver_prepare_environment(mut plan: DriverCommandPlan, saved: Vec[DriverSave
             if size > 9223372036854775807 { return Err("invalid dev cache byte quota") }
             builtin.bitcast[i64](size)
         }
-        let cache_plan = try pipeline_parse_cli_plan(true, plan.command, "", false, dev_mode, env_dev_mode, quota, 0, false)
+        let cache_plan = pipeline_parse_cli_plan(true, plan.command, "", false, dev_mode, env_dev_mode, quota, 0, false)?
         let effective_mode = dev_cache_mode_name(cache_plan.config.runtime_mode)
         if effective_mode != env_dev_mode && (dev_mode != "" || env_dev_mode != "") {
-            try driver_env_set(saved, "KOVA_COMPILER_DEV", effective_mode)
+            driver_env_set(saved, "KOVA_COMPILER_DEV", effective_mode)?
         }
-        if dev_quota != "" { try driver_env_set(saved, "KOVA_DEV_CACHE_MAX_BYTES", dev_quota) }
+        if dev_quota != "" { driver_env_set(saved, "KOVA_DEV_CACHE_MAX_BYTES", dev_quota)? }
     }
-    if driver_has_option(plan, "--update-wire-ratchet") { try driver_env_set(saved, "KOVA_UPDATE_WIRE_RATCHET", "1") }
+    if driver_has_option(plan, "--update-wire-ratchet") { driver_env_set(saved, "KOVA_UPDATE_WIRE_RATCHET", "1")? }
     if plan.command == "test" {
-        if driver_has_option(plan, "--sim") { try driver_env_set_compat(saved, "SIM_ENABLED", "1") }
-        if driver_has_option(plan, "--shrink") { try driver_env_set_compat(saved, "SIM_SHRINK", "1") }
-        if sanitize == "mem,quarantine" { try driver_env_set_compat(saved, "SANITIZE_QUARANTINE", "1") }
+        if driver_has_option(plan, "--sim") { driver_env_set_compat(saved, "SIM_ENABLED", "1")? }
+        if driver_has_option(plan, "--shrink") { driver_env_set_compat(saved, "SIM_SHRINK", "1")? }
+        if sanitize == "mem,quarantine" { driver_env_set_compat(saved, "SANITIZE_QUARANTINE", "1")? }
         let seed = driver_option(plan, "--seed")
-        if seed.is_some() { try driver_env_set_compat(saved, "SIM_SEED", seed ?? { "" }) }
+        if seed.is_some() { driver_env_set_compat(saved, "SIM_SEED", seed ?? { "" })? }
         let track = driver_option(plan, "--track-alloc")
-        if track.is_some() { try driver_env_set_compat(saved, "TRACK_ALLOC", track ?? { "" }) }
+        if track.is_some() { driver_env_set_compat(saved, "TRACK_ALLOC", track ?? { "" })? }
     }
     return Ok(plan)
 }
@@ -124,7 +129,7 @@ fn driver_prepare_environment(mut plan: DriverCommandPlan, saved: Vec[DriverSave
 // The frontend owns semantic state and C ABI extraction. The entry point owns
 // routing, output and report lifetimes; it never reparses source or shells out
 // to a second driver. Streams are borrowed and write receives exact bytes.
-pub struct DriverCInterface { records: Vec[CHeaderRecord], exports: Vec[CHeaderExport], }
+pub struct DriverCInterface { records: DomainVec[CHeaderRecord], exports: DomainVec[CHeaderExport], }
 pub struct DriverServices {
     version: String,
     compiler: String,
@@ -139,12 +144,12 @@ pub struct DriverServices {
     read: fn() -> Result[Option[String], String],
     out: fn(String) -> bool,
     err: fn(String) -> bool,
-    query: fn(String, String, Vec[LspDocument]) -> Result[String, String],
+    query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String],
 }
 pub struct DriverExecutable {
     compile: fn(DriverCommandPlan) -> i64,
     analyze_overlay: fn(String, String, bool, Option[DriverLintAnalysisOutput]) -> Result[String, String],
-    fetch: fn(Vec[String], fn(String) -> bool, fn(String) -> bool) -> i64,
+    fetch: fn(DomainVec[String], fn(String) -> bool, fn(String) -> bool) -> i64,
     lsp: fn() -> i64,
 }
 
@@ -178,6 +183,9 @@ pub fn driver_usage() -> String {
         "  profile <fixture> [--metric <metric>] --json\n" +
         "  debug decode <packet> --symbols <dir> [--json]\n" +
         "  obs {overview|probe open|drill-down|causal-slice|probe close} --target <socket>\n" +
+        "  daemon {start|stop|status|serve|query-check} [--socket <path>] [--idle-secs <N>] [--json]\n" +
+        "  sysroot {build|verify|path} [--std-dir <dir>] [-o <path>] [--strict] [--json]\n" +
+        "  dev <entry.kova|project> [--watch <dir>] [--hotpatch-sock <path>] [--restart] [--once] [--cycles <N>] [--json] [--socket <path>]\n" +
         "  lsp\n" +
         "  <tool> [args...] (kova-<tool> beside compiler, in KOVA_TOOL_PATH (KEEL_TOOL_PATH fallback), or PATH)\n" +
         "  help, --help, -h, --version\n" +
@@ -186,11 +194,11 @@ pub fn driver_usage() -> String {
         "Compiler options: --target=<triple>, --backend=llvm|direct (default llvm), --coro-mode=auto|stackful|stackless (KOVA_CORO_MODE, then KEEL_CORO_MODE fallback),\n" +
         "  --global-cache-dir <dir>, -Dname[=value], --link-lib=<lib>, --system-libs, --eject-build,\n" +
         "  --dump-ast, --dump-ir, --emit-llvm, --emit-bmeta, --emit-sema-json, --emit-mgr-graph[=format],\n" +
-        "  --emit-kir <path>, --keep-obj <path>, --emit-analysis <path>, --analysis-filter <filter>,\n" +
+        "  --emit-kir <path>, --emit-cbpir <path>, --keep-obj <path>, --emit-analysis <path>, --analysis-filter <filter>,\n" +
         "  --timings, --time-report, --verify-llvm, --json, --format=json.\n" +
         "Build options: --emit-obj [--export-only], --emit-depfile <path>, --shared, --emit-c-header <path>,\n" +
         "  --release-symbols=none|line-tables, --timings-chrome <path>,\n" +
-        "  --hotpatch, --hotpatch-sock=<path>, --obs-anchors=explicit, --verify-perf-lock,\n" +
+        "  --obs=off|lite|train (default lite), --hotpatch, --hotpatch-sock=<path>, --obs-anchors=explicit, --verify-perf-lock,\n" +
         "  --wasm-chunks=single|layered, --wasm-bridge=full|none, --wasm-debug, --wasm-trace,\n" +
         "  --wasm-split-plan=<path>, --apply-plan, --dry-run, --wasm-static-manifest=<path>, --wasm-base-url=<url>.\n" +
         "Freestanding Wasm archives: --freestanding-archive[=standalone|layered].\n" +
@@ -198,7 +206,7 @@ pub fn driver_usage() -> String {
         "Run/test options: --probe <spec> (requires -O0), --sanitize=mem (test also accepts mem,quarantine).\n" +
         "Workspace options for build, run and test: --workspace or -p <package|glob> (--package).\n" +
         "Test options: --batch, --sim, --shrink, --track-alloc=<category>, --compiler <kova> (with --doc).\n" +
-        "Check options: --all-targets, --watch, --watch-once, --watch-cycles=N, --ci-governance [--base-ref <ref>],\n" +
+        "Check options: --all-targets, --watch, --watch-once, --watch-cycles=N, --ci-governance (alias --ci) [--base-ref <ref>],\n" +
         "  --governance-base=<ref>, --governance-evidence=<path>, --analysis-worker (standalone).\n" +
         "Lint options: --fix, --ai-hints, --strict-ai, --baseline <path>, --no-baseline,\n" +
         "  --ack <id>, --ack-all, --reason <text>, --update-baseline, --show-acked.\n" +
@@ -207,6 +215,9 @@ pub fn driver_usage() -> String {
 
 fn driver_scoped_usage(command: String) -> String {
     if command == "query" { return QUERY_USAGE }
+    if command == "daemon" { return driver_daemon_usage() }
+    if command == "sysroot" { return driver_sysroot_usage() }
+    if command == "dev" { return driver_dev_usage() }
     let native = "  --link-lib=<lib>              Link a native library (repeatable)\n" +
         "  --link-search=<dir>           Add a native library search directory\n" +
         "  --system-libs                 Allow system libraries in package builds\n"
@@ -241,6 +252,7 @@ fn driver_scoped_usage(command: String) -> String {
             "  --sim --seed=N --shrink       Configure simulation and shrinking\n" +
             "  --track-alloc=all|chunk|island|iobuf|cold_err|heap|pin\n" +
             "                                Select a runtime allocation category\n" +
+            "  --obs=off|lite|train          Select flight recorder mode (default lite)\n" +
             "  --sanitize=mem|mem,quarantine Enable memory sanitization\n" + native +
             "  --json | --format=agent       Select report format\n" +
             "\nExamples\n  kova test tests/main_test.kova\n" +
@@ -258,7 +270,7 @@ fn driver_main_error(plan: DriverCommandPlan, services: DriverServices, message:
     if plan.json_diagnostics {
         let mut json = JsonBuilder.create(); defer json.close()
         json.begin_object(); json.begin_field_array("diagnostics")
-        driver_json_diagnostic(json, "E0000", message, -1); json.end_array(); json.end_object()
+        driver_json_diagnostic(mut json, "E0000", message, -1); json.end_array(); json.end_object()
         return driver_write(json.finish() + "\n", services.out, status)
     }
     return driver_write("kova: error[E0000]: " + message + "\n", services.err, status)
@@ -270,7 +282,7 @@ fn driver_usage_errors(plan: DriverCommandPlan, services: DriverServices) -> i64
         let mut json = JsonBuilder.create(); defer json.close()
         json.begin_object(); json.begin_field_array("diagnostics")
         while i < plan.diagnostics.len() { let item = plan.diagnostics.index_get(i); i += 1
-            driver_json_diagnostic(json, item.code, item.message, item.argument)
+            driver_json_diagnostic(mut json, item.code, item.message, item.argument)
         }
         json.end_array(); json.end_object(); return driver_write(json.finish() + "\n", services.out, DRIVER_USAGE)
     }
@@ -282,7 +294,7 @@ fn driver_usage_errors(plan: DriverCommandPlan, services: DriverServices) -> i64
 }
 
 fn driver_tool_output(plan: DriverCommandPlan, services: DriverServices, status: i64,
-    output: String, diagnostics: Vec[DriverToolDiagnostic]) -> i64 {
+    output: String, diagnostics: DomainVec[DriverToolDiagnostic]) -> i64 {
     if plan.json_diagnostics {
         let mut json = JsonBuilder.create(); defer json.close()
         json.begin_object(); json.field_str("output", output); json.begin_field_array("diagnostics")
@@ -340,7 +352,7 @@ fn driver_lint(plan: DriverCommandPlan, services: DriverServices,
         preset: driver_option(plan, "--preset") ?? "",
         changed: driver_has_option(plan, "--changed"),
         since: driver_option(plan, "--since") ?? "",
-        page: builtin.lossy_to[i64](driver_unsigned(driver_option(plan, "--diagnostic-page") ?? "1") ?? 1),
+        page: builtin.lossy_to[i64](driver_unsigned(driver_option(plan, "--diagnostic-page") ?? "0") ?? 1),
     }
     let profile = driver_option(plan, "--profile") ?? { "" }
     let manifest = driver_option(plan, "--obs-manifest") ?? { "" }
@@ -355,6 +367,9 @@ fn driver_lint(plan: DriverCommandPlan, services: DriverServices,
         return analyze(path, source, perf_hints, Some(output))
     })
     defer driver_lint_run_destroy(report)
+    if driver_option(plan, "--format") == Some("agent") {
+        return driver_write(driver_lint_agent(report, options), services.out, report.status)
+    }
     if report.status == DRIVER_USAGE {
         for error in report.errors {
             if !services.err("error: " + error.message + "\n") { return DRIVER_USAGE }
@@ -367,9 +382,6 @@ fn driver_lint(plan: DriverCommandPlan, services: DriverServices,
         if starts_with(attribution, "error: ") { return driver_write(attribution, services.err, DRIVER_FAILURE) }
         let output = if plan.json_diagnostics { attribution } else { driver_lint_text_report(report, options) + attribution }
         return driver_write(output, services.out, report.status)
-    }
-    if driver_option(plan, "--format") == Some("agent") {
-        return driver_write(driver_lint_agent(report, options), services.out, report.status)
     }
     if plan.json_diagnostics { return driver_write(driver_lint_json(report, options), services.out, report.status) }
     return driver_write(driver_lint_text_report(report, options), services.out, report.status)
@@ -433,7 +445,7 @@ fn driver_external_available(command: String, compiler: String) -> bool {
             let value = driver_env_get(key) ?? { "" }
             if value == "" { continue }
             let separator = if suffix == ".exe" { ";" } else { ":" }
-            let paths = split_vec(if key != "PATH" { replace_all(value, ";", separator) } else { value }, separator)
+            let paths = domain_split(if key != "PATH" { replace_all(value, ";", separator) } else { value }, separator)
             defer paths.drop()
             for directory in paths {
                 let candidate = host_path_join(if directory == "" { "." } else { directory }, name)
@@ -446,19 +458,108 @@ fn driver_external_available(command: String, compiler: String) -> bool {
 
 // argv includes argv[0]. All callbacks and their backing state are borrowed.
 // This library entry can be embedded without a second process-global main.
-pub fn driver_main(argv: Vec[String], services: DriverServices) -> i64 {
+pub fn driver_main(argv: DomainVec[String], services: DriverServices) -> i64 {
     return driver_main_with_compiler(argv, services, None)
 }
 
-pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
+fn driver_extract_emit_cbpir(argv: DomainVec[String]) -> Result[(DomainVec[String], Option[String]), String] {
+    let clean = DomainVec[String].with_capacity(argv.len())
+    let mut emit_cbpir: Option[String] = None
+    let mut after_sep = false
+    let mut i: i64 = 0
+    while i < argv.len() {
+        let arg = argv.index_get(i)
+        if i >= 2 && !after_sep && arg == "--" {
+            after_sep = true
+            clean.push(arg)
+            i += 1
+            continue
+        }
+        if i >= 2 && !after_sep && arg == "--emit-cbpir" {
+            if i + 1 >= argv.len() || starts_with(argv.index_get(i + 1), "-") {
+                clean.drop()
+                return Err("missing value for --emit-cbpir")
+            }
+            let val = argv.index_get(i + 1)
+            if val == "" || find_byte_offset(val, "\n", 0).is_some() || find_byte_offset(val, "\r", 0).is_some() {
+                clean.drop()
+                return Err("invalid value for --emit-cbpir")
+            }
+            emit_cbpir = Some(val)
+            i += 2
+            continue
+        }
+        if i >= 2 && !after_sep && starts_with(arg, "--emit-cbpir=") {
+            let val = str_slice(arg, 13, str_len(arg))
+            if val == "" || find_byte_offset(val, "\n", 0).is_some() || find_byte_offset(val, "\r", 0).is_some() {
+                clean.drop()
+                return Err("invalid value for --emit-cbpir")
+            }
+            emit_cbpir = Some(val)
+            i += 1
+            continue
+        }
+        clean.push(arg)
+        i += 1
+    }
+    return Ok((clean, emit_cbpir))
+}
+
+pub fn driver_main_with_compiler(argv: DomainVec[String], services: DriverServices,
     executable: Option[DriverExecutable]) -> i64 {
+    if executable.is_some() && argv.len() >= 2 && (argv.index_get(1) == "daemon" || argv.index_get(1) == "__worker") {
+        return driver_daemon_cli(argv, services.compiler, services.out, services.err,
+            |req_argv: DomainVec[String], compiler_exe: String| {
+                let mut req_services = services
+                req_services.compiler = compiler_exe
+                return driver_main_with_compiler(req_argv, req_services, executable)
+            },
+            || {
+                let mut plan = driver_plan_new(0)
+                defer driver_plan_destroy(plan)
+                plan.command = "__daemon_prewarm"
+                plan.action = "host"
+                let _ = services.special(plan)
+            },
+            || {
+                let mut plan = driver_plan_new(0)
+                defer driver_plan_destroy(plan)
+                plan.command = "__daemon_reset_request"
+                plan.action = "host"
+                let _ = services.special(plan)
+            })
+    }
+    if executable.is_some() && argv.len() >= 2 && argv.index_get(1) == "dev" {
+        return driver_dev_cli(argv, services.compiler, services.out, services.err)
+    }
+    if executable.is_some() && argv.len() >= 2 && argv.index_get(1) == "sysroot" {
+        return driver_sysroot_cli(argv, services.compiler, services.out, services.err)
+    }
+    if executable.is_some() && !driver_daemon_in_server() {
+        if let Some(status) = driver_daemon_try_query_check(argv, services.compiler, services.out, services.err) {
+            return status
+        }
+    }
+    if executable.is_some() && !driver_daemon_in_server() {
+        if let Some(status) = driver_daemon_try_exec(argv, services.compiler, services.out, services.err) {
+            return status
+        }
+    }
     if executable.is_some() && argv.len() >= 2 && argv.index_get(1) == "std" {
         return driver_std_cli(argv, services.out, services.err)
     }
     if argv.len() >= 2 && argv.index_get(1) == "query" {
         return driver_query_cli(argv, services.version, services.out, services.err)
     }
-    let mut plan = driver_parse_cli(argv); defer driver_plan_destroy(plan)
+    let (parse_argv, emit_cbpir_opt) = driver_extract_emit_cbpir(argv) catch error {
+        return driver_write("kova: error[CLI0001]: " + error + "\n", services.err, DRIVER_USAGE)
+    }
+    defer parse_argv.drop()
+    let mut plan = driver_parse_cli(parse_argv); defer driver_plan_destroy(plan)
+    if let Some(cbpir_path) = emit_cbpir_opt {
+        plan.options.push(DriverOption { name: "--emit-cbpir", value: cbpir_path })
+        plan.args_start = plan.args_start + (argv.len() - parse_argv.len())
+    }
     let agent = driver_option(plan, "--format") == Some("agent")
     if executable.is_some() && !agent {
         let result = driver_doc_cli(argv, services.compiler, services.analyze,
@@ -482,7 +583,7 @@ pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
     if executable.is_some() && plan.command == "resources" && plan.action == "host" {
         return host_resources_cli(plan.program_args, services.out, services.err)
     }
-    let saved = Vec[DriverSavedEnv].new(); defer driver_env_restore(saved)
+    let saved = DomainVec[DriverSavedEnv].new(); defer driver_env_restore(saved)
     let diagnostic_sink = driver_option(plan, "--internal-agent-test-diagnostics") ?? ""
     if diagnostic_sink != "" || driver_env_get(AGENT_TEST_DIAGNOSTICS_ENV).is_some() {
         // A compiler invoked by a test must not inherit that test's sink.
@@ -557,7 +658,7 @@ pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
     }
     if plan.command == "test" && driver_has_option(plan, "--doc") && !driver_has_option(plan, "--json") {
         let report = driver_test_doc_paths(plan.inputs, driver_option(plan, "--compiler") ?? { services.compiler })
-        let diagnostics = Vec[DriverToolDiagnostic].new(); defer diagnostics.drop()
+        let diagnostics = DomainVec[DriverToolDiagnostic].new(); defer diagnostics.drop()
         return driver_tool_output(plan, services, report.status, report.output, diagnostics)
     }
     if driver_compile_command(plan.command) {

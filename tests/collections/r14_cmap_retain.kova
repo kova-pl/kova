@@ -1,0 +1,397 @@
+package cmap_retain
+
+import std.collections.{HashKey, Vec}
+import std.collections.cmap.{ConcurrentMap}
+import std.sync.{Completion}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+const ZERO_ADDR: usize = 0
+
+pub struct CollisionKey {
+    id: i64,
+    equal_counter: usize,
+}
+
+impl HashKey for CollisionKey {
+    @no_suspend
+    pub fn hash(self) -> i64 { return 0 }
+
+    @no_suspend
+    pub fn equal(self, other: CollisionKey) -> bool {
+        if self.equal_counter != ZERO_ADDR {
+            let _ = bump_counter(self.equal_counter)
+        } else if other.equal_counter != ZERO_ADDR {
+            let _ = bump_counter(other.equal_counter)
+        }
+        return self.id == other.id
+    }
+}
+
+fn ckey(id: i64) -> CollisionKey {
+    return CollisionKey { id: id, equal_counter: ZERO_ADDR }
+}
+
+fn counted_ckey(id: i64, counter_addr: usize) -> CollisionKey {
+    return CollisionKey { id: id, equal_counter: counter_addr }
+}
+
+@no_suspend
+fn bump_counter(addr: usize) -> i64 {
+    unsafe {
+        let slot = ptr.from_addr[*mut i64](addr)
+        let next = *slot + 1
+        *slot = next
+        return next
+    }
+}
+
+@no_suspend
+fn store_i64(addr: usize, value: i64) -> void {
+    unsafe {
+        let slot = ptr.from_addr[*mut i64](addr)
+        *slot = value
+    }
+}
+
+@no_suspend
+fn bump_slot(base: usize, index: i64) -> i64 {
+    unsafe {
+        let offset = builtin.lossy_to[usize](index * 8)
+        let slot = ptr.from_addr[*mut i64](base + offset)
+        let next = *slot + 1
+        *slot = next
+        return next
+    }
+}
+
+fn test_remove_all_500_colliding_keys() -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    {
+        let n = 500
+        let map = ConcurrentMap[CollisionKey, i64].with_shards(1)
+        let mut seen = Vec[i64].with_capacity(n)
+        for i in 0..n {
+            assert(map.insert(ckey(i), i * 10).is_none())
+            seen.push(0)
+        }
+        let calls: []mut i64 = [0]
+        let calls_addr = builtin.addr(calls.as_ptr())
+        let seen_addr = builtin.addr(seen.as_mut_slice().as_ptr())
+
+        map.retain(move |key: CollisionKey, value: i64| -> bool {
+            assert_eq(value, key.id * 10)
+            let _ = bump_counter(calls_addr)
+            let _ = bump_slot(seen_addr, key.id)
+            return false
+        })
+
+        assert_eq(calls[0], n)
+        let seen_slice = seen.as_slice()
+        for i in 0..n {
+            assert_eq(seen_slice[i], 1)
+            assert(map.get_cloned(ckey(i)).is_none())
+        }
+        map.destroy()
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+}
+
+fn test_partial_retain_colliding_keys() -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    {
+        let n = 128
+        let map = ConcurrentMap[CollisionKey, i64].with_shards(1)
+        for i in 0..n {
+            assert(map.insert(ckey(i), i + 1000).is_none())
+        }
+
+        map.retain(|key: CollisionKey, _value: i64| -> bool {
+            return key.id % 3 == 0
+        })
+        for i in 0..n {
+            if i % 3 == 0 {
+                assert_eq(map.get_cloned(ckey(i)) ?? -1, i + 1000)
+            } else {
+                assert(map.get_cloned(ckey(i)).is_none())
+            }
+        }
+
+        // Drain the collision vector down to a single head entry.
+        map.retain(|key: CollisionKey, _value: i64| -> bool {
+            return key.id == 0
+        })
+        assert_eq(map.get_cloned(ckey(0)) ?? -1, 1000)
+        for i in 1..n {
+            assert(map.get_cloned(ckey(i)).is_none())
+        }
+
+        // Remove the last head entry so the bucket itself is removed.
+        map.retain(|_key: CollisionKey, _value: i64| -> bool {
+            return false
+        })
+        assert(map.get_cloned(ckey(0)).is_none())
+        map.destroy()
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+}
+
+fn test_predicate_replaces_current_key() -> void {
+    let map = ConcurrentMap[CollisionKey, i64].with_shards(1)
+    defer map.destroy()
+    assert(map.insert(ckey(1), 10).is_none())
+    assert(map.insert(ckey(2), 20).is_none())
+    assert(map.insert(ckey(3), 30).is_none())
+    assert(map.insert(ckey(4), 40).is_none())
+
+    let calls: []mut i64 = [0]
+    let calls_addr = builtin.addr(calls.as_ptr())
+    map.retain(move |key: CollisionKey, value: i64| -> bool {
+        let _ = bump_counter(calls_addr)
+        if key.id == 1 || key.id == 3 {
+            let prev = map.insert(key, value + 100)
+            assert_eq(prev ?? -1, value)
+            return false
+        }
+        return key.id == 4
+    })
+
+    assert_eq(calls[0], 4)
+    assert_eq(map.get_cloned(ckey(1)) ?? -1, 110)
+    assert(map.get_cloned(ckey(2)).is_none())
+    assert_eq(map.get_cloned(ckey(3)) ?? -1, 130)
+    assert_eq(map.get_cloned(ckey(4)) ?? -1, 40)
+}
+
+fn test_predicate_removes_and_reinserts_current_key() -> void {
+    let map = ConcurrentMap[CollisionKey, i64].with_shards(1)
+    defer map.destroy()
+    assert(map.insert(ckey(1), 10).is_none())
+    assert(map.insert(ckey(2), 20).is_none())
+    assert(map.insert(ckey(3), 30).is_none())
+
+    let calls: []mut i64 = [0]
+    let calls_addr = builtin.addr(calls.as_ptr())
+    map.retain(move |key: CollisionKey, value: i64| -> bool {
+        let _ = bump_counter(calls_addr)
+        if key.id == 1 || key.id == 2 {
+            assert_eq(map.remove(key) ?? -1, value)
+            assert(map.insert(key, value).is_none())
+            return false
+        }
+        return false
+    })
+
+    assert_eq(calls[0], 3)
+    assert_eq(map.get_cloned(ckey(1)) ?? -1, 10)
+    assert_eq(map.get_cloned(ckey(2)) ?? -1, 20)
+    assert(map.get_cloned(ckey(3)).is_none())
+}
+
+fn test_removing_other_colliding_key_relocates_record() -> void {
+    // Subcase A: Removing head and collision entries inside the predicate
+    // relocates live records via tail promotion and swap_remove.
+    {
+        let map = ConcurrentMap[CollisionKey, i64].with_shards(1)
+        defer map.destroy()
+        assert(map.insert(ckey(1), 10).is_none())
+        assert(map.insert(ckey(2), 20).is_none())
+        assert(map.insert(ckey(3), 30).is_none())
+        assert(map.insert(ckey(4), 40).is_none())
+        assert(map.insert(ckey(5), 50).is_none())
+
+        map.retain(move |key: CollisionKey, _value: i64| -> bool {
+            if key.id == 2 {
+                let _ = map.remove(ckey(1))
+                return false
+            }
+            if key.id == 4 {
+                let _ = map.remove(ckey(3))
+                return false
+            }
+            return key.id == 5
+        })
+
+        assert(map.get_cloned(ckey(1)).is_none())
+        assert(map.get_cloned(ckey(2)).is_none())
+        assert(map.get_cloned(ckey(3)).is_none())
+        assert(map.get_cloned(ckey(4)).is_none())
+        assert_eq(map.get_cloned(ckey(5)) ?? -1, 50)
+    }
+
+    // Subcase B: Removing the head promotes the current collision record into
+    // bucket.first right before retain deletes that exact revision.
+    {
+        let map = ConcurrentMap[CollisionKey, i64].with_shards(1)
+        defer map.destroy()
+        assert(map.insert(ckey(1), 10).is_none())
+        assert(map.insert(ckey(2), 20).is_none())
+
+        map.retain(move |key: CollisionKey, _value: i64| -> bool {
+            if key.id == 2 {
+                let _ = map.remove(ckey(1))
+                return false
+            }
+            return true
+        })
+
+        assert(map.get_cloned(ckey(1)).is_none())
+        assert(map.get_cloned(ckey(2)).is_none())
+    }
+}
+
+fn test_zero_collision_bucket_allocs_during_retain_removal() -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    {
+        let n = 500
+        let equal_calls: []mut i64 = [0]
+        let equal_addr = builtin.addr(equal_calls.as_ptr())
+        let map = ConcurrentMap[CollisionKey, i64].with_shards(1)
+        for i in 0..n {
+            assert(map.insert(counted_ckey(i, equal_addr), i).is_none())
+        }
+
+        // Reset counters after setup so only retain is measured.
+        equal_calls[0] = 0
+        let pred_calls: []mut i64 = [0]
+        let first_keep_allocs: []mut i64 = [-1]
+        let pred_addr = builtin.addr(pred_calls.as_ptr())
+        let first_alloc_addr = builtin.addr(first_keep_allocs.as_ptr())
+
+        map.retain(move |_key: CollisionKey, _value: i64| -> bool {
+            if bump_counter(pred_addr) == 1 {
+                store_i64(first_alloc_addr, unsafe { keel_rt_audit_alloc_total() })
+            }
+            return false
+        })
+
+        let allocs_after = unsafe { keel_rt_audit_alloc_total() }
+        assert_eq(pred_calls[0], n)
+        assert_msg(first_keep_allocs[0] >= 0, "retain predicate must run at least once")
+        let removal_phase_allocs = allocs_after - first_keep_allocs[0]
+        assert_msg(
+            removal_phase_allocs == 0,
+            "retain removal phase must not allocate or copy collision buckets",
+        )
+        assert_msg(
+            equal_calls[0] == 0,
+            "retain must remove by revision without calling HashKey.equal",
+        )
+        for i in 0..n {
+            assert(map.get_cloned(ckey(i)).is_none())
+        }
+        map.destroy()
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+}
+
+fn test_concurrent_replace_and_retain_interleaving() -> void {
+    // Subcase A: Synchronized interleaving where concurrent replace, remove+reinsert,
+    // and new insert occur while retain is paused outside the shard lock.
+    {
+        let map = ConcurrentMap[CollisionKey, i64].with_shards(1)
+        defer map.destroy()
+        assert(map.insert(ckey(1), 10).is_none())
+        assert(map.insert(ckey(2), 20).is_none())
+        assert(map.insert(ckey(3), 30).is_none())
+        assert(map.insert(ckey(4), 40).is_none())
+
+        let entered = Completion.create()
+        defer entered.destroy()
+        let resume = Completion.create()
+        defer resume.destroy()
+        let tasks = TaskMgr.isolated(2, 4)
+        defer tasks.destroy()
+
+        let until = monotonic_now_ns() + 10000000000
+        let spawned = tasks.spawn(move || {
+            map.retain(move |key: CollisionKey, _value: i64| -> bool {
+                if key.id == 2 {
+                    entered.complete()
+                    assert(match resume.wait_until(Deadline.at_ns(until)) { Ok(_) => true, Err(_) => false })
+                }
+                return false
+            })
+        })
+        assert(match spawned { Ok(_) => true, Err(_) => false })
+        assert(match entered.wait_until(Deadline.at_ns(until)) { Ok(_) => true, Err(_) => false })
+
+        assert_eq(map.insert(ckey(2), 200) ?? -1, 20)
+        assert_eq(map.remove(ckey(3)) ?? -1, 30)
+        assert(map.insert(ckey(3), 300).is_none())
+        assert(map.insert(ckey(5), 500).is_none())
+
+        resume.complete()
+        assert(tasks.join(Deadline.at_ns(until)))
+
+        assert(map.get_cloned(ckey(1)).is_none())
+        assert_eq(map.get_cloned(ckey(2)) ?? -1, 200)
+        assert_eq(map.get_cloned(ckey(3)) ?? -1, 300)
+        assert(map.get_cloned(ckey(4)).is_none())
+        assert_eq(map.get_cloned(ckey(5)) ?? -1, 500)
+    }
+
+    // Subcase B: Contended interleaving of concurrent replacements and retain.
+    {
+        let n = 64
+        let rounds = 20
+        let map = ConcurrentMap[CollisionKey, i64].with_shards(1)
+        defer map.destroy()
+        for i in 0..n {
+            assert(map.insert(ckey(i), 1).is_none())
+        }
+
+        let tasks = TaskMgr.isolated(2, 4)
+        defer tasks.destroy()
+        let until = monotonic_now_ns() + 10000000000
+
+        let spawned = tasks.spawn(move || {
+            let mut round = 0
+            while round < rounds {
+                let mut i = 0
+                while i < n {
+                    let _ = map.insert(ckey(i), 2 + round)
+                    i += 2
+                }
+                round += 1
+            }
+        })
+        assert(match spawned { Ok(_) => true, Err(_) => false })
+
+        let mut pass = 0
+        while pass < 8 {
+            map.retain(|_key: CollisionKey, value: i64| -> bool {
+                return value != 1
+            })
+            pass += 1
+        }
+        assert(tasks.join(Deadline.at_ns(until)))
+
+        map.retain(|_key: CollisionKey, value: i64| -> bool {
+            return value != 1
+        })
+
+        for i in 0..n {
+            if i % 2 == 0 {
+                assert_eq(map.get_cloned(ckey(i)) ?? -1, 1 + rounds)
+            } else {
+                assert(map.get_cloned(ckey(i)).is_none())
+            }
+        }
+    }
+}
+
+fn main() -> i64 {
+    test_remove_all_500_colliding_keys()
+    test_partial_retain_colliding_keys()
+    test_predicate_replaces_current_key()
+    test_predicate_removes_and_reinserts_current_key()
+    test_removing_other_colliding_key_relocates_record()
+    test_zero_collision_bucket_allocs_during_retain_removal()
+    test_concurrent_replace_and_retain_interleaving()
+    println("r14_cmap_retain PASS")
+    return 0
+}

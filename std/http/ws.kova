@@ -3,7 +3,7 @@
 package std.http
 
 import std.bytes.{Bytes}
-import std.encoding.{ByteString, base64_encode_bytes}
+import std.encoding.{ByteString, base64_decode, base64_encode_bytes}
 import std.text
 import std.internal.rt
 import types
@@ -112,7 +112,7 @@ fn sha1_pad(input: ByteString) -> Result[Bytes, HttpErr] {
 }
 
 fn sha1_digest(input: ByteString) -> Result[Bytes, HttpErr] {
-    let mut padded = try sha1_pad(input)
+    let mut padded = sha1_pad(input)?
     defer padded.drop()
     let mut state = Sha1State {
         a: 0x67452301, b: 0xefcdab89, c: 0x98badcfe, d: 0x10325476, e: 0xc3d2e1f0,
@@ -142,12 +142,22 @@ fn sha1_digest(input: ByteString) -> Result[Bytes, HttpErr] {
 }
 
 pub fn ws_accept_key(sec_websocket_key: String) -> Result[String, HttpErr] {
-    if sec_websocket_key == "" || !is_field_value(sec_websocket_key) {
+    if !is_field_value(sec_websocket_key) {
         return Err(HttpErr.Malformed)
     }
-    let message = sec_websocket_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-    let digest = try sha1_digest(ByteString.from_str(message))
-    let encoded = base64_encode_bytes(ByteString.from_bytes(move digest))
+    let key = trim_ows(sec_websocket_key)
+    if byte_len(key) != 24 {
+        return Err(HttpErr.Malformed)
+    }
+    let decoded = base64_decode(key) catch {
+        return Err(HttpErr.Malformed)
+    }
+    if decoded.len() != 16 {
+        return Err(HttpErr.Malformed)
+    }
+    let message = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    let digest = sha1_digest(ByteString.from_str(message))?
+    let encoded = base64_encode_bytes(ByteString.from_owned_bytes(move digest))
     return Ok(encoded)
 }
 
@@ -343,7 +353,7 @@ pub fn ws_encode_frame(mut frame: WsFrame) -> Result[Bytes, WsErr] {
             return Err(WsErr.ControlFrameTooLarge)
         }
         if frame.opcode == WsOpcode.Close {
-            try ws_validate_close_payload(mut frame.payload)
+            ws_validate_close_payload(mut frame.payload)?
         }
     }
 

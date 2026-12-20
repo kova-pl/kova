@@ -1,0 +1,115 @@
+// A deliberately flat format. Lines are key=tagged-value followed by LF.
+// Strings cannot contain a newline. Tags distinguish empty text from null.
+import std.serde.{Encoder, Decoder, Event}
+import std.text.{parse_i64, parse_u64, parse_f64}
+
+fn valid_part(s: String, key: bool) -> bool {
+    let mut i: i64 = 0
+    while i < s.len() {
+        if s[i] == 10 || (key && s[i] == 61) { return false }
+        i += 1
+    }
+    return !key || s.len() > 0
+}
+
+pub struct KvWriter { pub output: String, pub active: bool }
+
+impl KvWriter {
+    pub fn new() -> KvWriter { return KvWriter { output: "", active: false } }
+}
+
+impl Encoder for KvWriter {
+    type Err = String
+    pub fn emit(mut self, event: Event) -> Result[void, String] {
+        match event {
+            Event.BeginStruct(_) => {
+                if self.active { return Err("nested record") }
+                self.active = true
+            },
+            Event.EndStruct => { self.active = false },
+            Event.Field(k) => {
+                if !valid_part(k, true) { return Err("invalid key") }
+                self.output = self.output + k + "="
+            },
+            Event.Text(s) => {
+                if !valid_part(s, false) { return Err("multiline text") }
+                self.output = self.output + "s" + s + "\n"
+            },
+            Event.Integer(n) => { self.output = self.output + "i" + n + "\n" },
+            Event.Float(x) => { self.output = self.output + f"f{x}\n" },
+            Event.Boolean(b) => { self.output = self.output + (if b { "T\n" } else { "F\n" }) },
+            Event.Present => {},
+            Event.Null => { self.output = self.output + "-\n" },
+            _ => { return Err("unsupported value") },
+        }
+        return Ok(void)
+    }
+}
+
+pub struct KvReader { raw: String, pos: []mut i64 }
+
+impl KvReader {
+    fn until(self, delimiter: i64) -> Result[String, String] {
+        let start = self.pos[0]
+        let mut i = start
+        while i < self.raw.len() {
+            if builtin.to[i64](self.raw[i]) == delimiter {
+                self.pos[0] = i + 1
+                return Ok(self.raw[start..i])
+            }
+            if self.raw[i] == 10 { return Err("missing key separator") }
+            i += 1
+        }
+        return Err("unterminated line")
+    }
+
+    fn tagged(self, tag: i64) -> Result[String, String] {
+        if self.raw.len() == 0 || builtin.to[i64](self.raw[0]) != tag { return Err("wrong tag") }
+        self.pos[0] = self.raw.len()
+        return Ok(self.raw[1..self.raw.len()])
+    }
+}
+
+impl Decoder for KvReader {
+    type Err = String
+    pub fn open(raw: String) -> KvReader { return KvReader { raw: raw, pos: [0] } }
+    pub fn reopen(self, raw: String) -> KvReader { return KvReader.open(raw) }
+    pub fn begin_map(self) -> Result[void, String] { return Ok(void) }
+    pub fn next_field(self) -> Result[Option[String], String] {
+        if self.pos[0] == self.raw.len() { return Ok(None) }
+        let key = self.until(61)?
+        if key.len() == 0 { return Err("empty key") }
+        return Ok(Some(key))
+    }
+    pub fn begin_seq(self) -> Result[void, String] { return Err("no sequences") }
+    pub fn next_element(self) -> Result[bool, String] { return Err("no sequences") }
+    pub fn take_value(self) -> Result[String, String] { return self.until(10) }
+    pub fn skip_value(self) -> Result[void, String] { let _raw = self.take_value()?; return Ok(void) }
+    pub fn take_null(self) -> Result[bool, String] {
+        if self.raw != "-" { return Ok(false) }
+        self.pos[0] = 1
+        return Ok(true)
+    }
+    pub fn integer(self) -> Result[i64, String] {
+        let Some(n) = parse_i64(self.tagged(105)?) else { return Err("invalid integer") }
+        return Ok(n)
+    }
+    pub fn unsigned(self) -> Result[u64, String] {
+        let Some(n) = parse_u64(self.tagged(105)?) else { return Err("invalid unsigned") }
+        return Ok(n)
+    }
+    pub fn float_value(self) -> Result[f64, String] {
+        let Some(n) = parse_f64(self.tagged(102)?) else { return Err("invalid float") }
+        return Ok(n)
+    }
+    pub fn boolean(self) -> Result[bool, String] {
+        if self.raw != "T" && self.raw != "F" { return Err("invalid boolean") }
+        self.pos[0] = 1
+        return Ok(self.raw == "T")
+    }
+    pub fn text(self) -> Result[String, String] { return self.tagged(115) }
+    pub fn finish(self) -> Result[void, String] {
+        if self.pos[0] != self.raw.len() { return Err("trailing data") }
+        return Ok(void)
+    }
+}

@@ -135,22 +135,8 @@ static inline void keel_wait_gate_unlock(keel_wait_gate_t* gate) {
 #define KEEL_THREAD_LOCAL _Thread_local
 #endif
 
-/* Copying a live stack slice is incompatible with fiber-backed coroutines and
- * with sanitizer fiber bookkeeping. Both paths keep the feature compiled but
- * permanently disabled, with zero added latency on the hot path. */
-#if defined(_WIN32)
+/* M23 Track 4: stackful fiber-switching and stack freezing are deleted. */
 #define KEEL_CORO_FREEZE_SUPPORTED 0
-#elif defined(__SANITIZE_ADDRESS__)
-#define KEEL_CORO_FREEZE_SUPPORTED 0
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define KEEL_CORO_FREEZE_SUPPORTED 0
-#else
-#define KEEL_CORO_FREEZE_SUPPORTED 1
-#endif
-#else
-#define KEEL_CORO_FREEZE_SUPPORTED 1
-#endif
 
 typedef void (*keel_os_thread_fn_t)(void* arg);
 bool keel_os_mutex_init(keel_os_mutex_t* mutex);
@@ -168,6 +154,10 @@ void keel_os_cond_broadcast(keel_os_cond_t* cond);
 bool keel_os_cond_wait(keel_os_cond_t* cond, keel_os_mutex_t* mutex, uint64_t deadline_ns);
 bool keel_os_thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg);
 bool keel_os_worker_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg);
+/* Non-suspending CPU batches only. Refuse nested admission on a worker.
+ * Run refused entries inline with the same bound, including OS failure. */
+bool keel_os_bounded_worker_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg);
+void keel_os_worker_inline(keel_os_thread_fn_t fn, void* arg);
 void keel_os_thread_join(keel_os_thread_t thread);
 void keel_os_thread_detach(keel_os_thread_t thread);
 keel_os_thread_id_t keel_os_thread_id(void);
@@ -188,6 +178,7 @@ typedef struct keel_context_frame {
     keel_chunk_mgr_t* mem_mgr;
     struct keel_cancel_state* cancel_state;
     uint64_t deadline_ns;
+    uintptr_t mem_ledger;
 } keel_context_frame_t;
 
 /* The old push ABI has no caller-provided storage. Reserve its original
@@ -547,6 +538,7 @@ typedef struct {
      * outside the carrier gate. */
     void (*deadline_add)(void* owner, keel_wake_target_t* target, uint64_t deadline_ns);
     void (*deadline_remove)(void* owner, keel_wake_target_t* target);
+    void (*parked)(void* owner); /* Before releasing the carrier gate to wakers. */
 } keel_exec_scheduler_ops_t;
 
 /* Coalesce ready work from a batch of native reactor notifications. End the
@@ -565,6 +557,7 @@ void keel_exec_recycle(keel_exec_rec_t* rec, keel_exec_cache_t* cache);
 size_t keel_exec_cache_clear(keel_exec_cache_t* cache);
 /* Spawn path for freeze mode: no stack is acquired until the first dispatch. */
 keel_exec_rec_t* keel_exec_create_deferred(keel_coro_fn_t fn, void* arg, keel_stack_pool_t* pool);
+uint64_t keel_exec_owner_id(keel_exec_rec_t* rec);
 void keel_exec_attach(keel_exec_rec_t* rec, void* owner, const keel_exec_scheduler_ops_t* ops);
 /* Tier 3 bindings. `home` is the owning worker or local scheduler; the flag
  * distinguishes a worker home from the local scheduler home. */
@@ -595,6 +588,10 @@ keel_exec_rec_t* keel_exec_from_legacy_coro(keel_coro_t* coro);
 /* Returns true when the task has terminated, granting permission to dispose.
  * On a nonterminal return another worker may already have acquired the stack. */
 void keel_carrier_warn_stall(uint64_t started_ns);
+void keel_carrier_set_dispatch_context(keel_exec_rec_t* rec, void* worker, void* obs_task, void* obs_running);
+void* keel_carrier_dispatch_worker(void);
+void* keel_carrier_dispatch_obs_task(void);
+void* keel_carrier_dispatch_obs_running(void);
 bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler);
 keel_exec_rec_t* keel_exec_create_thread(keel_coro_fn_t fn, void* arg);
 void keel_exec_run_thread(keel_exec_rec_t* rec);

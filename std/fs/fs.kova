@@ -4,10 +4,12 @@ package std.fs
 
 import std.bytes.bytesize.{ByteSize}
 import std.bytes.{Bytes}
+import std.collections.{Vec}
 import std.fs.capability.{DirEntry, FileKind, FsErr, Metadata, OpenOptions, ReadDir, ReadDirBuilder}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
-import std.io.{BufReader, BufWriter, IoErr, Reader, Writer, io_copy, read_append}
+import std.internal.fd.{park_retry}
+import std.io.{BufReader, IoErr, Reader, Writer, Seek, SeekFrom, ReaderAt, WriterAt, seek_position, io_buffered_flush, io_buffered_write, io_copy, read_append}
 
 @cfg(target_family: "native")
 extern "C" fn keel_fs_os_open(root: String) -> i64
@@ -26,8 +28,19 @@ extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
 @cfg(target_family: "native")
 extern "C" fn keel_fs_os_is_dir(fs: i64, path: String) -> i64
 @cfg(target_family: "native")
+@no_suspend
 extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
 @cfg(target_family: "native")
+@no_suspend
+extern "C" fn kova_rt_fs_os_remove_all(fs: i64, path: String) -> i64
+@cfg(target_family: "native")
+extern "C" fn keel_fs_os_rename(fs: i64, from: String, to: String) -> i64
+@cfg(target_family: "native")
+extern "C" fn kova_rt_fs_os_chmod(fs: i64, path: String, mode: u32) -> i64
+@cfg(target_family: "native")
+extern "C" fn kova_rt_fs_os_mtime_ns(fs: i64, path: String, out_ns: *mut i64) -> i64
+@cfg(target_family: "native")
+@no_suspend
 extern "C" fn keel_fs_os_destroy(fs: i64) -> void
 @cfg(target_family: "native")
 extern "C" fn keel_fs_os_last_err() -> i64
@@ -57,6 +70,12 @@ extern "C" fn keel_fs_stream_dir_kind(snapshot: i64, index: i64) -> i64
 extern "C" fn keel_fs_stream_dir_destroy(snapshot: i64) -> void
 @cfg(target_family: "native")
 extern "C" fn keel_fs_stream_close(file: i64) -> i64
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn keel_fs_stream_drop(file: i64) -> void
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn keel_fs_stream_write_cleanup(file: i64, bytes: i64) -> i64
 
 @cfg(target_family: "native")
 fn fs_error(status: i64) -> FsErr {
@@ -90,6 +109,78 @@ struct OsFsTag {}
 
 @cfg(target_family: "native")
 struct FileTag {}
+
+pub struct WalkEntry {
+    pub path: String,
+    pub kind: FileKind,
+}
+
+impl WalkEntry {
+    pub fn is_file(self) -> bool {
+        return match self.kind { FileKind.File => true, _ => false }
+    }
+
+    pub fn is_dir(self) -> bool {
+        return match self.kind { FileKind.Directory => true, _ => false }
+    }
+
+    pub fn is_symlink(self) -> bool {
+        return match self.kind { FileKind.Symlink => true, _ => false }
+    }
+}
+
+fn str_less_than(a: String, b: String) -> bool {
+    let ab = a.as_bytes()
+    let bb = b.as_bytes()
+    let limit = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let mut i = 0
+    while i < limit {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+        i += 1
+    }
+    return ab.len() < bb.len()
+}
+
+fn sort_dir_entries(mut entries: Vec[DirEntry]) -> void {
+    let n = entries.len()
+    let mut gap = n / 2
+    while gap > 0 {
+        let mut i = gap
+        while i < n {
+            let mut j = i
+            while j >= gap && str_less_than(entries[j].name, entries[j - gap].name) {
+                let _ = entries.swap(j, j - gap)
+                j -= gap
+            }
+            i += 1
+        }
+        gap = gap / 2
+    }
+}
+
+fn normalize_walk_prefix(path: String) -> String {
+    let bytes = path.as_bytes()
+    let mut start = 0
+    let mut end = bytes.len()
+    while end > start && bytes[end - 1] == 47 {
+        end -= 1
+    }
+    while start + 1 < end && bytes[start] == 46 && bytes[start + 1] == 47 {
+        start += 2
+        while start < end && bytes[start] == 47 {
+            start += 1
+        }
+    }
+    if start >= end {
+        return ""
+    }
+    if end - start == 1 && bytes[start] == 46 {
+        return ""
+    }
+    return byte_slice_raw(path, start, end)
+}
 
 @cfg(target_family: "native")
 pub struct OsFs {
@@ -151,7 +242,13 @@ impl OsFs {
     // Preserves every byte, including embedded NUL bytes.
     pub fn write_bytes_atomic(self, path: String, mut data: Bytes) -> Result[void, FsErr] {
         if has_nul(path) { return Err(FsErr.InvalidPath) }
-        return fs_result(unsafe { keel_fs_os_write_bytes_atomic(self.handle.raw(), path, data.runtime_handle()) })
+        // rt.collections.bytes.Bytes is repr(C). Provide an empty stack
+        // descriptor when data has zero capacity without mutating data.
+        let empty: [5]usize = [0, 0, 0, 0, 0]
+        let words = empty[..]
+        let raw = data.runtime_handle()
+        let bytes_handle = if raw != 0 { raw } else { builtin.lossy_to[i64](builtin.addr(words.as_ptr())) }
+        return fs_result(unsafe { keel_fs_os_write_bytes_atomic(self.handle.raw(), path, bytes_handle) })
     }
 
     pub fn read_to_string(self, path: String, max_bytes: ByteSize) -> Result[String, FsErr] {
@@ -215,6 +312,83 @@ impl OsFs {
         return fs_result(unsafe { keel_fs_os_remove(self.handle.raw(), path) })
     }
 
+    /// Recursively remove a file or non-empty directory strictly within this OsFs root.
+    /// Never follows symlinks (a symlink entry itself is unlinked without traversing its target).
+    pub fn remove_all(self, path: String) -> Result[void, FsErr] {
+        if !self.valid_relative(path) { return Err(FsErr.InvalidPath) }
+        return fs_result(unsafe { kova_rt_fs_os_remove_all(self.handle.raw(), path) })
+    }
+
+    /// Rename a file or directory within this OsFs root.
+    pub fn rename(self, from: String, to: String) -> Result[void, FsErr] {
+        if !self.valid_relative(from) || !self.valid_relative(to) { return Err(FsErr.InvalidPath) }
+        return fs_result(unsafe { keel_fs_os_rename(self.handle.raw(), from, to) })
+    }
+
+    /// Update permission bits on a file or directory within this OsFs root without following symlinks.
+    pub fn chmod(self, path: String, mode: u32) -> Result[void, FsErr] {
+        if !self.valid_relative(path) { return Err(FsErr.InvalidPath) }
+        return fs_result(unsafe { kova_rt_fs_os_chmod(self.handle.raw(), path, mode) })
+    }
+
+    /// Return the modification timestamp in nanoseconds since the Unix epoch.
+    pub fn mtime_ns(self, path: String) -> Result[i64, FsErr] {
+        if !self.valid_relative(path) { return Err(FsErr.InvalidPath) }
+        let out: []mut i64 = [0]
+        let status = unsafe {
+            kova_rt_fs_os_mtime_ns(self.handle.raw(), path, ptr.from_addr[*mut i64](builtin.addr(out.as_ptr())))
+        }
+        if status != 0 { return Err(fs_error(status)) }
+        return Ok(out[0])
+    }
+
+    /// Deterministically walk a directory tree under this OsFs root in lexicographic pre-order.
+    /// Yields paths relative to the OsFs root and never follows symlinks.
+    pub fn walk_dir(self, path: String) -> Result[Vec[WalkEntry], FsErr] {
+        if !self.valid_relative(path) { return Err(FsErr.InvalidPath) }
+        let prefix = normalize_walk_prefix(path)
+        let start_dir = if prefix == "" { "." } else { prefix }
+        let mut results = Vec[WalkEntry].new()
+        self.walk_dir_into(start_dir, prefix, mut results) catch err {
+            results.drop()
+            return Err(err)
+        }
+        return Ok(move results)
+    }
+
+    fn walk_dir_into(self, dir_path: String, prefix: String, mut out: Vec[WalkEntry]) -> Result[void, FsErr] {
+        let dir = File.open(self, dir_path, OpenOptions.read_only())?
+        let mut reader = dir.readdir(1048576) catch err {
+            dir.drop()
+            return Err(err)
+        }
+        dir.drop()
+        let mut entries = Vec[DirEntry].new()
+        defer entries.drop()
+        while true {
+            let next_item = reader.next() catch err {
+                reader.drop()
+                return Err(err)
+            }
+            let Some(entry) = next_item else { break }
+            entries.push(entry)
+        }
+        reader.drop()
+        sort_dir_entries(mut entries)
+        let mut index = 0
+        while index < entries.len() {
+            let entry = entries[index]
+            let rel = if prefix == "" { entry.name } else { prefix + "/" + entry.name }
+            out.push(WalkEntry { path: rel, kind: entry.kind })
+            let is_sub_dir = match entry.kind { FileKind.Directory => true, _ => false }
+            if is_sub_dir {
+                self.walk_dir_into(rel, rel, mut out)?
+            }
+            index += 1
+        }
+        return Ok(void)
+    }
+
     pub fn exists(self, path: String) -> bool {
         if !self.valid_relative(path) { return false }
         return unsafe { keel_fs_os_exists(self.handle.raw(), path) } != 0
@@ -232,7 +406,7 @@ impl OsFs {
 
     pub fn copy(self, src_path: String, dst_path: String, max_bytes: ByteSize) -> Result[void, FsErr] {
         if has_nul(dst_path) { return Err(FsErr.InvalidPath) }
-        let mut data = try self.read_bytes(src_path, max_bytes)
+        let mut data = self.read_bytes(src_path, max_bytes)?
         defer data.drop()
         return self.write_bytes_atomic(dst_path, mut data)
     }
@@ -318,8 +492,12 @@ impl File {
         // Match the maximum single native transfer size.
         let capacity = file_read_capacity(max)
         let mut buffer = Bytes.try_with_capacity(capacity) catch { return Err(FsErr.Other) }
+        let empty: [5]usize = [0, 0, 0, 0, 0]
+        let words = empty[..]
+        let raw = buffer.runtime_handle()
+        let bytes_handle = if raw != 0 { raw } else { builtin.lossy_to[i64](builtin.addr(words.as_ptr())) }
         let count = unsafe {
-            keel_fs_stream_read(self.handle.raw(), offset, capacity, buffer.runtime_handle())
+            keel_fs_stream_read(self.handle.raw(), offset, capacity, bytes_handle)
         }
         if count < 0 {
             buffer.drop()
@@ -333,7 +511,7 @@ impl File {
     pub fn read_into(self, mut dst: Bytes, max_bytes: ByteSize) -> Result[i64, IoErr] {
         let Some(max) = builtin.try_to[i64](max_bytes.as_bytes()) else { return Err(IoErr.InvalidInput) }
         let mut view = FileIoView { handle: self.handle }
-        return Ok(builtin.lossy_to[i64](try read_append(mut view, mut dst, max)))
+        return Ok(builtin.lossy_to[i64](read_append(mut view, mut dst, max)?))
     }
 
     // Writes at the current cursor, or at EOF when opened with append.
@@ -355,7 +533,11 @@ impl File {
     }
 
     fn write_offset(self, offset: i64, mut data: Bytes) -> Result[i64, FsErr] {
-        let count = unsafe { keel_fs_stream_write(self.handle.raw(), offset, data.runtime_handle()) }
+        let empty: [5]usize = [0, 0, 0, 0, 0]
+        let words = empty[..]
+        let raw = data.runtime_handle()
+        let bytes_handle = if raw != 0 { raw } else { builtin.lossy_to[i64](builtin.addr(words.as_ptr())) }
+        let count = unsafe { keel_fs_stream_write(self.handle.raw(), offset, bytes_handle) }
         if count < 0 { return Err(fs_error(-count)) }
         return Ok(count)
     }
@@ -415,9 +597,11 @@ impl File {
 
 @cfg(target_family: "native")
 impl Drop for File {
-    /// Close the file, discarding any OS error.
+    /// Close inline, discarding any OS error. This may block the OS thread.
+    /// Use close() to offload the system call and receive errors.
     fn drop(move self) -> void {
-        (move self).close() catch {}
+        let File { handle: handle } = move self
+        unsafe { keel_fs_stream_drop(handle.raw()) }
     }
 }
 
@@ -465,7 +649,7 @@ pub struct FileIoView {
 }
 
 @cfg(target_family: "native")
-fn file_transfer(handle: i64, address: usize, size: i64, writing: bool) -> Result[usize, IoErr] {
+fn file_transfer(handle: i64, offset: i64, address: usize, size: i64, writing: bool) -> Result[usize, IoErr] {
     if size == 0 { return Ok(0) }
     // rt.collections.bytes.Bytes is repr(C). stream_transfer only
     // borrows data, length and capacity until its blocking job completes.
@@ -475,8 +659,8 @@ fn file_transfer(handle: i64, address: usize, size: i64, writing: bool) -> Resul
     let words = header[..]
     let buffer = builtin.lossy_to[i64](builtin.addr(words.as_ptr()))
     let count = unsafe {
-        if writing { keel_fs_stream_write(handle, -1, buffer) }
-        else { keel_fs_stream_read(handle, -1, size, buffer) }
+        if writing { keel_fs_stream_write(handle, offset, buffer) }
+        else { keel_fs_stream_read(handle, offset, size, buffer) }
     }
     if count < 0 { return Err(file_io_error(fs_error(-count))) }
     return Ok(builtin.lossy_to[usize](count))
@@ -485,14 +669,14 @@ fn file_transfer(handle: i64, address: usize, size: i64, writing: bool) -> Resul
 @cfg(target_family: "native")
 impl Reader for FileIoView {
     pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
-        return file_transfer(self.handle.raw(), builtin.addr(dst.as_ptr()), dst.len(), false)
+        return file_transfer(self.handle.raw(), -1, builtin.addr(dst.as_ptr()), dst.len(), false)
     }
 }
 
 @cfg(target_family: "native")
 impl Writer for FileIoView {
     pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
-        return file_transfer(self.handle.raw(), builtin.addr(src.as_ptr()), src.len(), true)
+        return file_transfer(self.handle.raw(), -1, builtin.addr(src.as_ptr()), src.len(), true)
     }
 
     pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
@@ -548,35 +732,68 @@ impl Reader for BufFileReader {
     }
 }
 
-/// Owns a File and its BufWriter buffer. Drop flushes best-effort and closes
-/// the file; into_inner returns both the File and the explicit flush result.
+// Only used by Drop, which cannot offload a write to a different task.
+@cfg(target_family: "native")
+struct CleanupWriter {
+    handle: OpaqueHandle[FileTag],
+}
+
+@cfg(target_family: "native")
+impl Writer for CleanupWriter {
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        let n = builtin.lossy_to[usize](src.len())
+        // Borrow the same stack descriptor as file_transfer for this call.
+        let header: [5]usize = [builtin.addr(src.as_ptr()), n, n, 0, 0]
+        let words = header[..]
+        let buffer = builtin.lossy_to[i64](builtin.addr(words.as_ptr()))
+        let count = unsafe { keel_fs_stream_write_cleanup(self.handle.raw(), buffer) }
+        if count < 0 { return Err(file_io_error(fs_error(-count))) }
+        return Ok(builtin.lossy_to[usize](count))
+    }
+
+    pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
+}
+
+/// Owns a file and its buffer. Drop flushes best-effort and closes inline,
+/// which may block the OS thread. Use into_inner() followed by close() for
+/// offloaded operations and explicit error handling.
 @cfg(target_family: "native")
 @unique
 pub struct BufFileWriter {
     file: File,
-    buffered: BufWriter[FileIoView],
+    buffer: Bytes,
+    capacity: i64,
 }
 
 @cfg(target_family: "native")
 impl BufFileWriter {
     pub fn new(move file: File, capacity: i64) -> BufFileWriter {
-        let buffered = BufWriter[FileIoView].create(FileIoView { handle: file.handle }, capacity)
-        return BufFileWriter { file: move file, buffered: move buffered }
+        let limit = if capacity <= 0 { 1 } else { capacity }
+        return BufFileWriter { file: move file, buffer: Bytes.with_capacity(limit), capacity: limit }
     }
 
     @doc(hidden)
     pub fn create(move file: File, capacity: i64) -> BufFileWriter { return BufFileWriter.new(move file, capacity) }
 
-    pub fn buffered(self) -> i64 { return self.buffered.buffered() }
-    pub fn write_str(mut self, text: String) -> Result[i64, IoErr] { return self.buffered.write_str(text) }
-    pub fn write_byte(mut self, byte: u8) -> Result[void, IoErr] { return self.buffered.write_byte(byte) }
+    pub fn buffered(self) -> i64 { return self.buffer.len() }
+
+    pub fn write_str(mut self, text: String) -> Result[i64, IoErr] {
+        return Ok(builtin.lossy_to[i64](self.write(text.as_bytes())?))
+    }
+
+    pub fn write_byte(mut self, byte: u8) -> Result[void, IoErr] {
+        if self.buffer.len() >= self.capacity { self.flush()? }
+        self.buffer.push_byte(byte) catch { return Err(IoErr.Other) }
+        return Ok(void)
+    }
 
     /// Flush and free the buffer on both success and failure, returning the file
     /// owner in either case. The caller must consume it even when flush failed.
     pub fn into_inner(move self) -> (File, Result[void, IoErr]) {
-        let BufFileWriter { file: move file, buffered: move buffered } = move self
-        let mut writer = move buffered
-        let result = writer.finish()
+        let mut writer = move self
+        let result = writer.flush()
+        let BufFileWriter { file: move file, buffer: move buffer, .. } = move writer
+        buffer.drop()
         return (move file, move result)
     }
 }
@@ -584,16 +801,26 @@ impl BufFileWriter {
 @cfg(target_family: "native")
 impl Drop for BufFileWriter {
     fn drop(move self) -> void {
-        let (move file, result) = (move self).into_inner()
-        result catch {}
+        let BufFileWriter { file: move file, buffer: move pending, .. } = move self
+        let mut sink = CleanupWriter { handle: file.handle }
+        let mut buffer = move pending
+        io_buffered_flush(mut sink, mut buffer) catch {}
+        buffer.drop()
         file.drop()
     }
 }
 
 @cfg(target_family: "native")
 impl Writer for BufFileWriter {
-    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] { return self.buffered.write(src) }
-    pub fn flush(mut self) -> Result[void, IoErr] { return self.buffered.flush() }
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        let mut sink = FileIoView { handle: self.file.handle }
+        return io_buffered_write(mut sink, mut self.buffer, self.capacity, src)
+    }
+
+    pub fn flush(mut self) -> Result[void, IoErr] {
+        let mut sink = FileIoView { handle: self.file.handle }
+        return io_buffered_flush(mut sink, mut self.buffer)
+    }
 }
 
 /// Transfer both File owners, copy using the ordinary io_copy algorithm, then
@@ -674,7 +901,7 @@ pub struct ScopedTempFile {
 @cfg(target_family: "native")
 impl ScopedTempFile {
     pub fn new(root: String) -> Result[ScopedTempFile, FsErr] {
-        let fs = try OsFs.open(root)
+        let fs = OsFs.open(root)?
         let directory = fs.temp_dir() catch error {
             fs.destroy()
             return Err(error)
@@ -730,7 +957,6 @@ fn has_nul(path: String) -> bool {
 }
 
 /// Open the containing directory so both absolute and relative names work.
-@cfg(target_family: "native")
 fn file_target(path: String) -> Result[(OsFs, String), FsErr] {
     if has_nul(path) || path == "" { return Err(FsErr.InvalidPath) }
     let bytes = path.as_bytes()
@@ -738,26 +964,200 @@ fn file_target(path: String) -> Result[(OsFs, String), FsErr] {
     while split > 0 && bytes[split - 1] != 47 && bytes[split - 1] != 92 { split -= 1 }
     if split == bytes.len() { return Err(FsErr.InvalidPath) }
     let root = if split == 0 { "." } else { byte_slice_raw(path, 0, split) }
-    let fs = try OsFs.open(root)
+    let fs = OsFs.open(root)?
     return Ok((fs, byte_slice_raw(path, split, path.len())))
 }
 
 /// Read a text file. Use OsFs.read_to_string when a smaller bound is required.
-@cfg(target_family: "native")
 pub fn read_to_string(path: String) -> Result[String, FsErr] {
-    let (fs, name) = try file_target(path)
+    let (fs, name) = file_target(path)?
     defer fs.destroy()
     return fs.read_to_string(name, ByteSize.b(9223372036854775807))
 }
 
-@cfg(target_family: "native")
 pub fn write_bytes(path: String, data: []u8) -> Result[void, FsErr] {
-    let (fs, name) = try file_target(path)
+    let (fs, name) = file_target(path)?
     defer fs.destroy()
     return fs.write_slice(name, data)
 }
 
-@cfg(target_family: "native")
 pub fn write_string(path: String, text: String) -> Result[void, FsErr] {
     return write_bytes(path, text.as_bytes())
+}
+
+// Host path operations use ambient filesystem permissions, never an OsFs root.
+extern "C" fn keel_cap_require(bit: u64) -> bool
+extern "C" fn kova_pal_flock(path: String, shared: i32) -> i32
+@no_suspend
+extern "C" fn kova_pal_unlock(fd: i32)
+
+@experimental(reason: "Advisory POSIX locks")
+@unique
+pub struct FileLock { fd: i32 }
+
+impl FileLock {
+    pub fn unlock(move self) { self.drop() }
+}
+
+impl Drop for FileLock {
+    fn drop(move self) { unsafe { kova_pal_unlock(self.fd) } }
+}
+
+fn lock_attempt(path: String, shared: i32) -> Result[Option[FileLock], FsErr] {
+    if path == "" || has_nul(path) { return Err(FsErr.InvalidPath) }
+    if !unsafe { keel_cap_require(2) } { return Err(FsErr.PermissionDenied) }
+    let fd = unsafe { kova_pal_flock(path, shared) }
+    if fd == -3 { return Err(FsErr.Unsupported) }
+    if fd == -2 { return Ok(None) }
+    if fd < 0 { return Err(FsErr.Other) }
+    return Ok(Some(FileLock { fd: fd }))
+}
+
+/// None means another holder conflicts. The lock file remains after unlock.
+@experimental(reason: "Advisory POSIX locks")
+pub fn try_lock_exclusive(path: String) -> Result[Option[FileLock], FsErr] {
+    return lock_attempt(path, 0)
+}
+
+@experimental(reason: "Advisory POSIX locks")
+pub fn lock_shared(path: String) -> Result[FileLock, FsErr] {
+    while true {
+        if let Some(move lock) = lock_attempt(path, 1)? { return Ok(lock) }
+        // flock has no readiness event. Park the task between nonblocking tries.
+        let rc = park_retry()
+        if rc != 0 { return Err(FsErr.Other) }
+    }
+}
+
+extern "C" fn kova_pal_symlink(target: String, path: String) -> i32
+extern "C" fn kova_pal_readlink(path: String, data: *mut u8, capacity: i64) -> i64
+extern "C" fn keel_rt_host_realpath(path: String) -> String
+
+@experimental(reason: "Host path operations")
+pub fn symlink(target: String, path: String) -> Result[void, FsErr] {
+    if target == "" || path == "" || has_nul(target) || has_nul(path) { return Err(FsErr.InvalidPath) }
+    if !unsafe { keel_cap_require(2) } { return Err(FsErr.PermissionDenied) }
+    let rc = unsafe { kova_pal_symlink(target, path) }
+    if rc == -3 { return Err(FsErr.Unsupported) }
+    if rc != 0 { return Err(FsErr.Other) }
+    return Ok(void)
+}
+
+@experimental(reason: "Host path operations")
+pub fn read_link(path: String) -> Result[String, FsErr] {
+    if path == "" || has_nul(path) { return Err(FsErr.InvalidPath) }
+    if !unsafe { keel_cap_require(1) } { return Err(FsErr.PermissionDenied) }
+    let mut data = Bytes.with_capacity(256)
+    defer data.drop()
+    while true {
+        let capacity = data.capacity()
+        let n = unsafe { kova_pal_readlink(path, data.as_mut_ptr(), capacity) }
+        if n == -3 { return Err(FsErr.Unsupported) }
+        if n < 0 { return Err(FsErr.Other) }
+        if n < capacity {
+            data.set_len(n)
+            return Ok(data.to_str() catch { return Err(FsErr.InvalidData) })
+        }
+        if capacity >= 1048576 { return Err(FsErr.LimitExceeded) }
+        data.try_reserve_total(builtin.lossy_to[usize](capacity * 2)) catch { return Err(FsErr.Other) }
+    }
+}
+
+@experimental(reason: "Host path operations")
+pub fn canonicalize(path: String) -> Result[String, FsErr] {
+    if path == "" || has_nul(path) { return Err(FsErr.InvalidPath) }
+    if !unsafe { keel_cap_require(1) } { return Err(FsErr.PermissionDenied) }
+    let resolved = unsafe { keel_rt_host_realpath(path) }
+    if resolved == "" { return Err(FsErr.Other) }
+    return Ok(resolved)
+}
+
+/// A private directory under root. Closing or dropping recursively removes
+/// its contents safely within the capability root without following symlinks.
+@cfg(target_family: "native")
+@experimental(reason: "Scoped temporary directories")
+@unique
+pub struct ScopedTempDir {
+    fs: OsFs,
+    name: String,
+}
+
+@cfg(target_family: "native")
+impl ScopedTempDir {
+    pub fn new(root: String) -> Result[ScopedTempDir, FsErr] {
+        let fs = OsFs.open(root)?
+        let name = fs.temp_dir() catch e {
+            fs.destroy()
+            return Err(e)
+        }
+        return Ok(ScopedTempDir { fs: fs, name: name })
+    }
+
+    pub fn path(self) -> String { return path_join(self.fs.root, self.name) }
+
+    pub fn close(move self) -> Result[void, FsErr] {
+        let ScopedTempDir { fs, name } = move self
+        defer fs.destroy()
+        return fs.remove_all(name)
+    }
+}
+
+@cfg(target_family: "native")
+impl File {
+    fn regular_size(self) -> Result[i64, IoErr] {
+        let size = unsafe { keel_fs_stream_metadata(self.handle.raw()) }
+        if size == -1 { return Err(IoErr.InvalidInput) }
+        if size < 0 { return Err(file_io_error(fs_error(-size))) }
+        return Ok(size)
+    }
+
+    fn check_transfer(self, offset: i64, length: i64) -> Result[void, IoErr] {
+        if offset < 0 || offset.checked_add(length).is_none() { return Err(IoErr.InvalidInput) }
+        if offset > self.regular_size()? { return Err(IoErr.InvalidInput) }
+        return Ok(void)
+    }
+}
+
+@cfg(target_family: "native")
+impl Seek for File {
+    pub fn seek(mut self, pos: SeekFrom) -> Result[i64, IoErr] {
+        let end = self.regular_size()?
+        // runtime/fs/stream.kova open_stream returns a live @repr(.c) Stream
+        // beginning with fd: i64, cursor: u64. The PAL uses positional I/O,
+        // so lseek on fd would not affect sequential reads or cleanup writes.
+        // Exclusive File access keeps this cursor stable across validation.
+        let stream = self.handle.raw()
+        let cursor = unsafe { ptr_load[u64](stream, 1) }
+        let Some(current) = builtin.try_to[i64](cursor) else { return Err(IoErr.InvalidInput) }
+        let next = seek_position(pos, current, end)?
+        unsafe { ptr_store[u64](stream, 1, builtin.lossy_to[u64](next)) }
+        return Ok(next)
+    }
+}
+
+@cfg(target_family: "native")
+impl ReaderAt for File {
+    pub fn read_at(self, offset: i64, buf: []mut u8) -> Result[i64, IoErr] {
+        self.check_transfer(offset, buf.len())?
+        let n = file_transfer(self.handle.raw(), offset, builtin.addr(buf.as_ptr()), buf.len(), false)?
+        return Ok(builtin.lossy_to[i64](n))
+    }
+}
+
+@cfg(target_family: "native")
+impl Drop for ScopedTempDir {
+    fn drop(move self) {
+        let ScopedTempDir { fs, name } = move self
+        let _ = unsafe { kova_rt_fs_os_remove_all(fs.handle.raw(), name) }
+        fs.destroy()
+    }
+}
+
+@cfg(target_family: "native")
+impl WriterAt for File {
+    pub fn write_at(mut self, offset: i64, data: []u8) -> Result[i64, IoErr] {
+        self.check_transfer(offset, data.len())?
+        let n = file_transfer(self.handle.raw(), offset, builtin.addr(data.as_ptr()), data.len(), true)?
+        return Ok(builtin.lossy_to[i64](n))
+    }
 }

@@ -1,8 +1,10 @@
 // Structured and detached groups share admission and drain accounting.
 package rt.sync.task_groups
 
-import rt.sync.blocking.{WaitApply, WaitRegister, NotifyCancel, empty_waiter, initialize_waiter,
-                         register_waiter, wait_blocking, wait_resource, keel_task_is_canceled,
+import rt.sync.obs.{kova_obs_enabled, kova_obs_owner, kova_obs_generation, kova_obs_cancel, kova_obs_drain}
+import rt.sync.blocking.{WAITER_OBSERVER, WaitApply, WaitRegister, NotifyCancel, empty_waiter, initialize_waiter,
+                         register_waiter, wait_blocking, wait_resource, wait_arm_stackless,
+                         wait_limits, keel_task_is_canceled,
                          keel_carrier_may_freeze, keel_coro_pin_freeze, keel_coro_unpin_freeze}
 import rt.sync.cancel_layout.{kova_cancel_deadline}
 import rt.sync.cancel_owner.{kova_cancel_create_owned, kova_cancel_owner_release}
@@ -22,11 +24,12 @@ struct TaskGroup {
     drain: WaitSource,
     ws: usize, local: usize, cancel: usize, active: usize, limit: usize,
     detached: bool, sticky: bool, closing: bool, canceled: bool, failed_fast: bool, has_failure: bool, failure_oom: bool,
-    first_status: i32, first_failure: i64, last_failure: i64,
+    first_status: i32, first_failure: i64, last_failure: i64, manager: i64, pending: usize,
+    kova_obs_parent: u64, kova_obs_gen: u64, kova_obs_sub: [7]usize,
 }
 
 @repr(.c)
-struct GroupChild { group: usize, entry: usize, arg: usize, subscription: [7]usize }
+struct GroupChild { group: usize, entry: usize, arg: usize, subscription: [7]usize, explicit: bool, ledger: usize }
 
 @repr(.c)
 struct TaskScopeGuard {
@@ -48,6 +51,12 @@ const GROUP_FAILURE_OOM: usize = 86
 const GROUP_FIRST_STATUS: usize = 88
 const GROUP_FIRST_FAILURE: usize = 96
 const GROUP_LAST_FAILURE: usize = 104
+const GROUP_MANAGER: usize = 112
+const GROUP_PENDING: usize = 120
+
+const KOVA_OBS_PARENT: usize = 128
+const KOVA_OBS_GEN: usize = 136
+const KOVA_OBS_SUB: usize = 144
 
 const CHILD_SUBSCRIPTION: usize = 24
 const CANCEL_OWNER: usize = 152
@@ -58,6 +67,7 @@ const FRAME_DOMAIN: usize = 8
 const FRAME_MEMORY: usize = 16
 const FRAME_CANCEL: usize = 24
 const FRAME_DEADLINE: usize = 32
+const FRAME_LEDGER: usize = 40
 
 const SPAWN_OK: i32 = 0
 const SPAWN_OVERLOADED: i32 = 1
@@ -65,15 +75,21 @@ const SPAWN_SHUTTING_DOWN: i32 = 2
 const SPAWN_TIMED_OUT: i32 = 3
 const SPAWN_CANCELED: i32 = 4
 const JOIN_TIMED_OUT: i32 = -2
+const JOIN_UNRESOLVED: i32 = -3
 const SWITCH_AFTER_RETURN: i32 = 1
 const CLEANUP_NORMAL: i32 = 0
 const CLEANUP_TASK_SCOPE: i32 = 3
 
+extern "C" fn keel_vthread_spawn_native(manager: i64, run: GroupEntry, arg: usize) -> i64
+extern "C" fn kova_vthread_prepare_native(manager: i64, run: GroupEntry, arg: usize, reservation: usize) -> i32
 extern "C" fn calloc(count: usize, bytes: usize) -> usize
 extern "C" fn free(address: usize)
 extern "C" fn abort()
 extern "C" fn keel_monotonic_now_ns() -> u64
 extern "C" fn keel_current_frame() -> usize
+extern "C" fn keel_mem_ledger_retain_current() -> usize
+extern "C" fn keel_mem_ledger_release(ledger: usize)
+extern "C" fn keel_exec_owner_id(task: usize) -> u64
 extern "C" fn keel_task_cancel_exec(task: usize)
 extern "C" fn keel_task_current_exec() -> usize
 extern "C" fn keel_task_ambient_cancel() -> usize
@@ -89,8 +105,8 @@ extern "C" fn keel_cold_err_link_cause(error: i64, cause: i64)
 extern "C" fn keel_cold_err_group(head: i64) -> i64
 extern "C" fn keel_cold_err_free(error: i64)
 
-fn group_create(ws: usize, local: usize, parent: usize, deadline: i64, detached: bool, sticky: bool, limit: usize) -> usize {
-    if ws == 0 && local == 0 { return 0 }
+fn group_create(ws: usize, local: usize, parent: usize, deadline: i64, detached: bool, sticky: bool, limit: usize, manager: i64) -> usize {
+    if manager == 0 && ws == 0 && local == 0 { return 0 }
     let group = unsafe { calloc(1, sizeof[TaskGroup]() as usize) }
     if group == 0 { return 0 }
     let gate = unsafe { keel_os_mutex_create() }
@@ -104,16 +120,43 @@ fn group_create(ws: usize, local: usize, parent: usize, deadline: i64, detached:
         return 0
     }
     write[*mut void](group, gate)
+    write[i64](group + GROUP_MANAGER, manager)
     write[usize](group + GROUP_WS, ws)
     write[usize](group + GROUP_LOCAL, local)
     write[usize](group + GROUP_CANCEL, cancel)
     write[usize](group + GROUP_LIMIT, limit)
     write[bool](group + GROUP_DETACHED, detached)
     write[bool](group + GROUP_STICKY, sticky)
+    // Attach first so the registry delivers the root before child callbacks.
+    // A repeated trigger cannot fire a detached subscription twice.
+    if kova_obs_enabled() {
+        write[u64](group + KOVA_OBS_PARENT, kova_obs_owner())
+        write[u64](group + KOVA_OBS_GEN, kova_obs_generation())
+        let sub = group + KOVA_OBS_SUB
+        let notify: NotifyCancel = |g: usize| {
+            kova_obs_cancel(read[u64](g + KOVA_OBS_PARENT), kova_obs_owner(), read[u64](g + KOVA_OBS_GEN), false, 1)
+        }
+        write[NotifyCancel](sub + 32, notify)
+        let _ = kova_cancel_attach(sub, cancel, 0, read[usize](sub + 32), group)
+    }
     return group
 }
 
+fn group_release_failures(group: usize) {
+    let mut error = read[i64](group + GROUP_FIRST_FAILURE)
+    write[i64](group + GROUP_FIRST_FAILURE, 0)
+    write[i64](group + GROUP_LAST_FAILURE, 0)
+    write[bool](group + GROUP_FAILURE_OOM, false)
+    while error != 0 && error != KOVA_COLD_OOM {
+        let next = unsafe { keel_cold_err_next_cause(error) }
+        unsafe { keel_cold_err_free(error) }
+        error = next
+    }
+}
+
 fn group_destroy(group: usize) {
+    if read[u64](group + KOVA_OBS_PARENT) != 0 { kova_cancel_detach(group + KOVA_OBS_SUB) }
+    group_release_failures(group)
     unsafe { keel_os_mutex_delete(read[*mut void](group)) }
     kova_cancel_owner_release(read[usize](read[usize](group + GROUP_CANCEL) + CANCEL_OWNER))
     unsafe { free(group) }
@@ -127,11 +170,23 @@ fn group_release(group: usize) {
     else { source_unlock(group) }
 }
 
+fn capture_group_ledger(group: usize) -> usize {
+    return if read[bool](group + GROUP_DETACHED) { 0 } else { unsafe { keel_mem_ledger_retain_current() } }
+}
+
 fn child_exited(child: usize, stage: i32) {
     if stage != SWITCH_AFTER_RETURN { unsafe { abort() } }
-    let group = read[usize](child)
+    let state = read[GroupChild](child)
+    if state.ledger != 0 { unsafe { keel_mem_ledger_release(state.ledger) } }
     unsafe { free(child) }
-    group_release(group)
+    group_release(state.group)
+}
+
+fn kova_obs_child_cancel(group: usize, task: u64) {
+    let parent = read[u64](group + KOVA_OBS_PARENT)
+    if parent != 0 && kova_obs_enabled() {
+        kova_obs_cancel(task, parent, read[u64](group + KOVA_OBS_GEN), true, 2)
+    }
 }
 
 fn run_group_child(child: usize) {
@@ -142,23 +197,40 @@ fn run_group_child(child: usize) {
     let deadline = kova_cancel_deadline(cancel)
     let detached = read[bool](group + GROUP_DETACHED)
     let sticky = read[bool](group + GROUP_STICKY)
+    let prev_ledger = read[usize](frame + FRAME_LEDGER)
     write[usize](frame + FRAME_CANCEL, cancel)
     write[u64](frame + FRAME_DEADLINE, if deadline > 0 { deadline as u64 } else { 0 })
     if detached {
-        // The adopter's scoped allocator and domain can end before this task.
+        // The adopter's scoped allocator, domain, and ledger can end before this task.
         write[usize](frame + FRAME_MEMORY, 0)
         write[usize](frame + FRAME_DOMAIN, 0)
+        write[usize](frame + FRAME_LEDGER, 0)
+    } else {
+        write[usize](frame + FRAME_LEDGER, state.ledger)
     }
+    let entry = read[GroupTask](child + 8)
     if sticky {
-        let callback: NotifyCancel = |task: usize| { unsafe { keel_task_cancel_exec(task) } }
+        // The entry has been consumed. Retain the exec address in its word
+        // until detach has synchronized with any in-flight notification.
+        write[usize](child + 8, unsafe { keel_task_current_exec() })
+        let callback: NotifyCancel = |address: usize| {
+            let task = read[usize](address + 8)
+            let owner = read[usize](address)
+            if task != 0 && read[u64](owner + KOVA_OBS_PARENT) != 0 {
+                kova_obs_child_cancel(owner, unsafe { keel_exec_owner_id(task) })
+            }
+            unsafe { keel_task_cancel_exec(task) }
+        }
         let sub = child + CHILD_SUBSCRIPTION
         write[NotifyCancel](sub + 32, callback)
-        let _attached = kova_cancel_attach(sub, cancel, 0, read[usize](sub + 32), unsafe { keel_task_current_exec() })
+        let _attached = kova_cancel_attach(sub, cancel, 0, read[usize](sub + 32), child)
     }
     let mut result: i64 = 0
-    let entry = read[GroupTask](child + 8)
     let status = unsafe { entry(cancel, state.arg, builtin.addr(builtin.stack_addr(result))) }
     if sticky { kova_cancel_detach(child + CHILD_SUBSCRIPTION) }
+    if !sticky && status < 0 && kova_cancel_is_canceled(read[usize](group + GROUP_CANCEL)) {
+        kova_obs_child_cancel(group, kova_obs_owner())
+    }
     if status != 0 && !detached {
         source_lock(group)
         let fail_fast = status > 0 && read[i32](group + GROUP_FIRST_STATUS) == 0
@@ -172,13 +244,14 @@ fn run_group_child(child: usize) {
     }
     write[usize](frame + FRAME_CANCEL, 0)
     write[u64](frame + FRAME_DEADLINE, 0)
+    write[usize](frame + FRAME_LEDGER, prev_ledger)
 
     // The observer drops the last ownership on the scheduler's stack.
     let observer: GroupObserver = |arg: usize, stage: i32| { child_exited(arg, stage) }
     unsafe { keel_carrier_set_switch_observer(observer, child) }
 }
 
-fn group_spawn(group: usize, entry: usize, arg: usize) -> i32 {
+fn admit_group_child(group: usize, explicit: bool) -> i32 {
     if group == 0 { return SPAWN_SHUTTING_DOWN }
     source_lock(group)
     let cancel = read[usize](group + GROUP_CANCEL)
@@ -202,17 +275,71 @@ fn group_spawn(group: usize, entry: usize, arg: usize) -> i32 {
         return SPAWN_OVERLOADED
     }
     write[usize](group + GROUP_ACTIVE, active + 1)
+    if explicit { write[usize](group + GROUP_PENDING, read[usize](group + GROUP_PENDING) + 1) }
     source_unlock(group)
 
+    return SPAWN_OK
+}
+
+// An unpublished child already counts towards drain. Only abort or the
+// scheduler's final switch observer may release that reference.
+fn resolve_reservation(group: usize) {
+    source_lock(group)
+    write[usize](group + GROUP_PENDING, read[usize](group + GROUP_PENDING) - 1)
+    source_unlock(group)
+}
+
+@export("kova_vscope_resolve_child")
+fn resolve_group_child(child: usize) {
+    let state = read[GroupChild](child)
+    if state.explicit { resolve_reservation(state.group) }
+}
+
+@export("kova_vscope_abort_child")
+fn abort_group_child(child: usize) {
+    resolve_group_child(child)
+    let state = read[GroupChild](child)
+    if state.ledger != 0 { unsafe { keel_mem_ledger_release(state.ledger) } }
+    unsafe { free(child) }
+    group_release(state.group)
+}
+
+@export("kova_vscope_prepare_child")
+fn prepare_group_child(group: usize, entry: usize, arg: usize, reservation: usize, child_out: usize, explicit: bool) -> i32 {
+    let admitted = admit_group_child(group, explicit)
+    if admitted != SPAWN_OK { return admitted }
+    let child = unsafe { calloc(1, sizeof[GroupChild]() as usize) }
+    if child == 0 {
+        if explicit { resolve_reservation(group) }
+        group_release(group)
+        return SPAWN_OVERLOADED
+    }
+    let ledger = capture_group_ledger(group)
+    write[GroupChild](child, GroupChild { group: group, entry: entry, arg: arg, subscription: [0; 7], explicit: explicit, ledger: ledger })
+    let run: GroupEntry = |address: usize| { run_group_child(address) }
+    let manager = read[i64](group + GROUP_MANAGER)
+    let status = unsafe { kova_vthread_prepare_native(manager, run, child, reservation) }
+    if status == SPAWN_OK { write[usize](child_out, child) }
+    else { abort_group_child(child) }
+    return status
+}
+
+fn group_spawn(group: usize, entry: usize, arg: usize) -> i32 {
+    let admitted = admit_group_child(group, false)
+    if admitted != SPAWN_OK { return admitted }
     let child: usize = if entry == 0 { 0 } else { unsafe { calloc(1, sizeof[GroupChild]() as usize) } }
     let mut status = SPAWN_OVERLOADED
     if child != 0 {
-        write[GroupChild](child, GroupChild { group: group, entry: entry, arg: arg, subscription: [0; 7] })
+        let ledger = capture_group_ledger(group)
+        write[GroupChild](child, GroupChild { group: group, entry: entry, arg: arg, subscription: [0; 7], explicit: false, ledger: ledger })
         let run: GroupEntry = |address: usize| { run_group_child(address) }
         let ws = read[usize](group + GROUP_WS)
-        status = if ws != 0 { unsafe { keel_ws_sched_spawn(ws, run, child) } }
+        let manager = read[i64](group + GROUP_MANAGER)
+        status = if manager != 0 { builtin.lossy_to[i32](unsafe { keel_vthread_spawn_native(manager, run, child) }) }
+                 else if ws != 0 { unsafe { keel_ws_sched_spawn(ws, run, child) } }
                  else { unsafe { keel_local_sched_spawn(read[usize](group + GROUP_LOCAL), run, child) } }
         if status == SPAWN_OK { return status }
+        if ledger != 0 { unsafe { keel_mem_ledger_release(ledger) } }
         unsafe { free(child) }
     }
     group_release(group)
@@ -224,10 +351,23 @@ fn group_drained(waiter: usize) -> i32 {
     return if read[usize](group + GROUP_ACTIVE) == 0 { WAIT_READY } else { WAIT_PENDING }
 }
 
-fn group_close(group: usize) {
+fn group_close(group: usize) -> bool {
     source_lock(group)
     write[bool](group + GROUP_CLOSING, true)
+    let resolved = read[usize](group + GROUP_PENDING) == 0
     source_unlock(group)
+    return resolved
+}
+
+fn kova_obs_begin_drain(group: usize, reason: i32) -> u64 {
+    if !kova_obs_enabled() { return 0 }
+    source_lock(group)
+    let pending = read[usize](group + GROUP_ACTIVE) != 0
+    source_unlock(group)
+    if !pending { return 0 }
+    let gen = kova_obs_generation()
+    kova_obs_drain(group, gen, true, reason)
+    return gen
 }
 
 fn group_wait(group: usize) {
@@ -238,12 +378,21 @@ fn group_wait(group: usize) {
     initialize_waiter(waiter, group, group, apply, 0, NO_ARM)
     let limits = WaitLimits { deadline: 0, deadline_arm: 0, cancel: 0, cancel_arm: 0, task: 0,
         uninterruptible: true, arms: 0, count: 0 }
-    if wait_blocking(waiter, limits, register, false, 0) != WAIT_READY { unsafe { abort() } }
+    let gen = kova_obs_begin_drain(group, 1)
+    let status = wait_blocking(waiter, limits, register, false, 0)
+    kova_obs_drain(group, gen, false, status)
+    if status != WAIT_READY { unsafe { abort() } }
 }
 
 fn create_scope(ws: usize, local: usize, parent: usize, deadline: i64) -> usize {
     let inherited = if parent == 0 { unsafe { keel_task_ambient_cancel() } } else { parent }
-    return group_create(ws, local, inherited, deadline, false, true, 0)
+    return group_create(ws, local, inherited, deadline, false, true, 0, 0)
+}
+
+// A managed scope stores an ID, never a borrowed scheduler pointer.
+@export("kova_vscope_create_managed")
+fn create_scope_managed(manager: i64, deadline: i64) -> usize {
+    return group_create(0, 0, unsafe { keel_task_ambient_cancel() }, deadline, false, true, 0, manager)
 }
 
 @export("keel_vscope_create_ws")
@@ -287,13 +436,28 @@ fn scope_record_error(scope: usize, error: i64, fail_fast: bool) {
     if cancel { scope_cancel_native(scope) }
 }
 
+// Close and sample under the same lock used by admission and child_exited.
+// A true result is stable. It says nothing about success or cancellation,
+// which are reported by join after the final switch observer has run.
+@export("keel_vthread_scope_poll")
+fn scope_poll(scope: usize) -> bool {
+    if scope == 0 { return false }
+    source_lock(scope)
+    write[bool](scope + GROUP_CLOSING, true)
+    let drained = read[usize](scope + GROUP_ACTIVE) == 0
+    source_unlock(scope)
+    return drained
+}
+
 @export("keel_vscope_join")
 fn scope_join_native(scope: usize) -> i32 {
-    group_close(scope)
+    if !group_close(scope) { return JOIN_UNRESOLVED }
     let cancel = read[usize](scope + GROUP_CANCEL)
     let apply: WaitApply = |arg: usize| { return group_drained(arg) }
     let deadline = kova_cancel_deadline(cancel)
+    let gen = kova_obs_begin_drain(scope, 0)
     let status = wait_resource(scope, scope, apply, 0, 0, deadline)
+    kova_obs_drain(scope, gen, false, status)
     // A drained scope may report READY even when joined after expiry.
     // Snapshot before the uninterruptible drain so cleanup cannot change it.
     let expired = status == WAIT_TIMED_OUT ||
@@ -313,6 +477,7 @@ fn scope_join_native(scope: usize) -> i32 {
 @export("keel_vthread_scope_join_error")
 fn scope_join_error(scope: usize) -> i64 {
     let status = scope_join_native(scope)
+    if status == JOIN_UNRESOLVED { return unsafe { keel_cold_err_new("TASK_PERMIT", "unresolved scope permit", 0) } }
     source_lock(scope)
     let first = read[i64](scope + GROUP_FIRST_FAILURE)
     let last = read[i64](scope + GROUP_LAST_FAILURE)
@@ -337,22 +502,18 @@ fn scope_join_error(scope: usize) -> i64 {
 @export("keel_vscope_destroy")
 fn scope_destroy_native(scope: usize) {
     if scope == 0 { return }
-    group_close(scope)
+    if !group_close(scope) { assert_msg(false, "resolve TaskScope permits before destruction"); unsafe { abort() } }
     scope_cancel_native(scope)
     group_wait(scope)
-    let mut error = read[i64](scope + GROUP_FIRST_FAILURE)
-    while error != 0 {
-        let next = unsafe { keel_cold_err_next_cause(error) }
-        unsafe { keel_cold_err_free(error) }
-        error = next
-    }
     group_destroy(scope)
 }
 
 fn guard_cleanup(guard: usize, reason: i32) {
     let scope = read[usize](guard + SCOPE_GUARD_SCOPE)
     if reason != CLEANUP_NORMAL { scope_cancel_native(scope) }
-    write[i32](guard + SCOPE_GUARD_STATUS, scope_join_native(scope))
+    let joined = scope_join_native(scope)
+    if joined == JOIN_UNRESOLVED { assert_msg(false, "resolve TaskScope permits before scope exit"); unsafe { abort() } }
+    write[i32](guard + SCOPE_GUARD_STATUS, joined)
     group_destroy(scope)
     write[usize](guard + SCOPE_GUARD_SCOPE, 0)
     if read[bool](guard + SCOPE_GUARD_PINNED) { unsafe { keel_coro_unpin_freeze() } }
@@ -394,16 +555,16 @@ fn guard_leave(guard: usize, reason: i32) -> i32 {
 }
 
 @export("keel_vsupervisor_create_ws")
-fn create_supervisor_ws(sched: usize, limit: usize) -> usize { return group_create(sched, 0, 0, 0, true, false, limit) }
+fn create_supervisor_ws(sched: usize, limit: usize) -> usize { return group_create(sched, 0, 0, 0, true, false, limit, 0) }
 
 @export("keel_vsupervisor_create_local")
-fn create_supervisor_local(sched: usize, limit: usize) -> usize { return group_create(0, sched, 0, 0, true, false, limit) }
+fn create_supervisor_local(sched: usize, limit: usize) -> usize { return group_create(0, sched, 0, 0, true, false, limit, 0) }
 
 @export("keel_vsupervisor_adopt")
 fn supervisor_adopt(group: usize, entry: usize, arg: usize) -> i32 { return group_spawn(group, entry, arg) }
 
 @export("keel_vsupervisor_stop")
-fn supervisor_stop(group: usize) { group_close(group); scope_cancel_native(group) }
+fn supervisor_stop(group: usize) { let _ = group_close(group); scope_cancel_native(group) }
 
 @export("keel_vsupervisor_drain")
 fn supervisor_drain(group: usize) { supervisor_stop(group); group_wait(group) }
@@ -413,4 +574,227 @@ fn supervisor_destroy(group: usize) {
     if group == 0 { return }
     supervisor_drain(group)
     group_destroy(group)
+}
+
+extern "C" fn keel_vthread_spawn_stackless_frame(manager: i64, init_fn: usize, arg: usize, out: usize) -> i32
+extern "C" fn kova_sl_scope_child_init_addr() -> usize
+extern "C" fn kova_sl_scope_trampoline_init_addr() -> usize
+
+@repr(.c)
+struct SlScopeChild {
+    group: usize,
+    init_fn: usize,
+    arg: usize,
+    out: usize,
+    ledger: usize,
+}
+
+@export("kova_vscope_child_context")
+fn vscope_child_context(group: usize, out_cancel: usize, out_deadline: usize, out_detached: usize) {
+    if group == 0 { return }
+    let cancel = read[usize](group + GROUP_CANCEL)
+    let deadline = kova_cancel_deadline(cancel)
+    let detached = read[bool](group + GROUP_DETACHED)
+    if out_cancel != 0 { write[usize](out_cancel, cancel) }
+    if out_deadline != 0 { write[u64](out_deadline, if deadline > 0 { deadline as u64 } else { 0 }) }
+    if out_detached != 0 { write[bool](out_detached, detached) }
+}
+
+@export("kova_vscope_release_stackless_child")
+fn vscope_release_sl_child(group: usize) {
+    if group != 0 { group_release(group) }
+}
+
+@export("kova_vscope_finish_stackless_child")
+fn vscope_finish_sl_child(group: usize, status: i32) {
+    if group == 0 { return }
+    let detached = read[bool](group + GROUP_DETACHED)
+    if status < 0 && kova_cancel_is_canceled(read[usize](group + GROUP_CANCEL)) {
+        kova_obs_child_cancel(group, kova_obs_owner())
+    }
+    if status != 0 && !detached {
+        let cancel = read[usize](group + GROUP_CANCEL)
+        source_lock(group)
+        let fail_fast = status > 0 && read[i32](group + GROUP_FIRST_STATUS) == 0
+        if fail_fast {
+            write[i32](group + GROUP_FIRST_STATUS, status)
+            write[bool](group + GROUP_CLOSING, true)
+        }
+        if status < 0 { write[bool](group + GROUP_CANCELED, true) }
+        source_unlock(group)
+        if fail_fast { kova_cancel_trigger(cancel, 0) }
+    }
+    group_release(group)
+}
+
+@export("keel_vscope_spawn_stackless_trampoline")
+fn vscope_spawn_stackless_trampoline(scope: i64, init_fn: usize, arg: usize) -> i32 {
+    let group = builtin.lossy_to[usize](scope)
+    let admitted = admit_group_child(group, false)
+    if admitted != SPAWN_OK { return admitted }
+    let manager = read[i64](group + GROUP_MANAGER)
+    if init_fn == 0 || manager == 0 {
+        group_release(group)
+        return SPAWN_SHUTTING_DOWN
+    }
+    let child = unsafe { calloc(1, sizeof[SlScopeChild]() as usize) }
+    if child == 0 {
+        group_release(group)
+        return SPAWN_OVERLOADED
+    }
+    let ledger = capture_group_ledger(group)
+    write[SlScopeChild](child, SlScopeChild { group: group, init_fn: init_fn, arg: arg, out: 0, ledger: ledger })
+    let status = unsafe { keel_vthread_spawn_stackless_frame(manager, kova_sl_scope_trampoline_init_addr(), child, 0) }
+    if status != SPAWN_OK {
+        if ledger != 0 { unsafe { keel_mem_ledger_release(ledger) } }
+        unsafe { free(child) }
+        group_release(group)
+    }
+    return status
+}
+
+@export("keel_vscope_spawn_stackless")
+fn vscope_spawn_stackless(scope: i64, init_fn: usize, arg: usize, out: usize) -> i32 {
+    let group = builtin.lossy_to[usize](scope)
+    let admitted = admit_group_child(group, false)
+    if admitted != SPAWN_OK { return admitted }
+    let manager = read[i64](group + GROUP_MANAGER)
+    if init_fn == 0 || manager == 0 {
+        group_release(group)
+        return SPAWN_SHUTTING_DOWN
+    }
+    let child = unsafe { calloc(1, sizeof[SlScopeChild]() as usize) }
+    if child == 0 {
+        group_release(group)
+        return SPAWN_OVERLOADED
+    }
+    let ledger = capture_group_ledger(group)
+    write[SlScopeChild](child, SlScopeChild { group: group, init_fn: init_fn, arg: arg, out: out, ledger: ledger })
+    let status = unsafe { keel_vthread_spawn_stackless_frame(manager, kova_sl_scope_child_init_addr(), child, out) }
+    if status != SPAWN_OK {
+        if ledger != 0 { unsafe { keel_mem_ledger_release(ledger) } }
+        unsafe { free(child) }
+        group_release(group)
+    }
+    return status
+}
+
+fn vscope_join_code(group: usize, cancel: usize, expired: bool) -> i32 {
+    let first = read[i32](group + GROUP_FIRST_STATUS)
+    if first != 0 { return first }
+    if read[bool](group + GROUP_HAS_FAILURE) { return 1 }
+    if expired { return JOIN_TIMED_OUT }
+    if read[bool](group + GROUP_CANCELED) || kova_cancel_is_canceled(cancel) { return -1 }
+    return 0
+}
+
+fn vscope_join_arm_drain(group: usize, op: usize, ctx: usize, state: usize,
+                         out_deadline: usize, out_phase: usize, drain_phase: i32) -> i32 {
+    let apply: WaitApply = |arg: usize| { return group_drained(arg) }
+    let register: WaitRegister = |arg: usize| { register_waiter(arg) }
+    initialize_waiter(state, group, group, apply, 0, NO_ARM)
+    let unint = WaitLimits { deadline: 0, deadline_arm: 0, cancel: 0, cancel_arm: 0, task: 0,
+        uninterruptible: true, arms: 0, count: 0 }
+    if out_phase != 0 { write[i32](out_phase, drain_phase) }
+    let drain_st = kova_obs_arm_drain(group, state, unint, op, ctx, register, out_deadline)
+    if drain_st == WAIT_PENDING { return WAIT_PENDING }
+    if drain_st != WAIT_READY { unsafe { abort() } }
+    return WAIT_READY
+}
+
+// Returns WAIT_PENDING (0) when parked on op, or WAIT_READY (1) when complete (writing join code to *out_result).
+// The observer word belongs to this waiter until completion, even on migration.
+fn kova_obs_arm_drain(group: usize, state: usize, limits: WaitLimits, op: usize, ctx: usize,
+                      register: WaitRegister, deadline: usize) -> i32 {
+    let gen = kova_obs_begin_drain(group, if limits.uninterruptible { 1 } else { 0 })
+    write[u64](state + WAITER_OBSERVER, gen)
+    let status = wait_arm_stackless(state, limits, op, ctx, register, deadline)
+    if status != WAIT_PENDING { kova_obs_drain(group, gen, false, status) }
+    return status
+}
+
+@export("kova_vscope_join_arm_stackless")
+fn vscope_join_arm_stackless(scope: i64, op: usize, ctx: usize, state: usize,
+                             out_deadline: usize, out_phase: usize, out_result: usize) -> i32 {
+    let group = builtin.lossy_to[usize](scope)
+    if group == 0 {
+        if out_result != 0 { write[i32](out_result, -1) }
+        return WAIT_READY
+    }
+    if !group_close(group) {
+        if out_result != 0 { write[i32](out_result, JOIN_UNRESOLVED) }
+        return WAIT_READY
+    }
+    let cancel = read[usize](group + GROUP_CANCEL)
+    let deadline = kova_cancel_deadline(cancel)
+    let apply: WaitApply = |arg: usize| { return group_drained(arg) }
+    initialize_waiter(state, group, group, apply, 0, NO_ARM)
+    let limits = wait_limits(0, deadline)
+    let register: WaitRegister = |arg: usize| { register_waiter(arg) }
+    if out_phase != 0 { write[i32](out_phase, 0) }
+    let st = kova_obs_arm_drain(group, state, limits, op, ctx, register, out_deadline)
+    if st == WAIT_PENDING { return WAIT_PENDING }
+    let expired = st == WAIT_TIMED_OUT ||
+        (deadline > 0 && unsafe { keel_monotonic_now_ns() } >= (deadline as u64))
+    if st == WAIT_TIMED_OUT || st == WAIT_CANCELED {
+        kova_cancel_trigger(cancel, 0)
+        let drain_phase: i32 = if expired { 2 } else { 1 }
+        if vscope_join_arm_drain(group, op, ctx, state, out_deadline, out_phase, drain_phase) == WAIT_PENDING {
+            return WAIT_PENDING
+        }
+    } else if st != WAIT_READY {
+        unsafe { abort() }
+    }
+    if out_result != 0 { write[i32](out_result, vscope_join_code(group, cancel, expired)) }
+    return WAIT_READY
+}
+
+@export("kova_vscope_join_complete_stackless")
+fn vscope_join_complete_stackless(scope: i64, status: i32, phase: i32, op: usize, ctx: usize,
+                                  state: usize, out_deadline: usize, out_phase: usize,
+                                  out_result: usize) -> i32 {
+    let group = builtin.lossy_to[usize](scope)
+    if group == 0 {
+        if out_result != 0 { write[i32](out_result, -1) }
+        return WAIT_READY
+    }
+    let cancel = read[usize](group + GROUP_CANCEL)
+    let deadline = kova_cancel_deadline(cancel)
+    kova_obs_drain(group, read[u64](state + WAITER_OBSERVER), false, status)
+    let expired = if phase == 0 {
+        status == WAIT_TIMED_OUT ||
+            (deadline > 0 && unsafe { keel_monotonic_now_ns() } >= (deadline as u64))
+    } else {
+        phase == 2
+    }
+    if phase == 0 {
+        if status == WAIT_TIMED_OUT || status == WAIT_CANCELED {
+            kova_cancel_trigger(cancel, 0)
+            let drain_phase: i32 = if expired { 2 } else { 1 }
+            if vscope_join_arm_drain(group, op, ctx, state, out_deadline, out_phase, drain_phase) == WAIT_PENDING {
+                return WAIT_PENDING
+            }
+        } else if status != WAIT_READY {
+            unsafe { abort() }
+        }
+    } else if status != WAIT_READY {
+        if vscope_join_arm_drain(group, op, ctx, state, out_deadline, out_phase, phase) == WAIT_PENDING {
+            return WAIT_PENDING
+        }
+    }
+    if out_result != 0 { write[i32](out_result, vscope_join_code(group, cancel, expired)) }
+    return WAIT_READY
+}
+
+@export("kova_vsupervisor_drain_arm_stackless")
+fn vsupervisor_drain_arm_stackless(supervisor: i64, op: usize, ctx: usize, state: usize) -> i32 {
+    let group = builtin.lossy_to[usize](supervisor)
+    if group == 0 { return WAIT_READY }
+    supervisor_stop(group)
+    let apply: WaitApply = |arg: usize| { return group_drained(arg) }
+    let register: WaitRegister = |arg: usize| { register_waiter(arg) }
+    initialize_waiter(state, group, group, apply, 0, NO_ARM)
+    let limits = WaitLimits { deadline: 0, deadline_arm: 0, cancel: 0, cancel_arm: 0, task: 0,
+        uninterruptible: true, arms: 0, count: 0 }
+    return wait_arm_stackless(state, limits, op, ctx, register, 0)
 }

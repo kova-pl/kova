@@ -6,9 +6,38 @@
 #endif
 #if !defined(__wasm__)
 #include "carrier_heartbeat.h"
+#include "kova_pal_debug_os.h"
+#include <errno.h>
+#include <inttypes.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 
 extern keel_async_slab_t* kova_sl_current_slab(void);
+
+/* Read the process setting once. No scheduler locks or extra frame fields.
+ * The active leaf may belong to a nested child, so emit its header and
+ * suspension point separately from the LLVM handle that is being stepped.
+ * One stdio call keeps each record intact across concurrent carriers. */
+static inline bool frame_trace_enabled(void) {
+    static _Atomic int enabled;
+    int state = atomic_load_explicit(&enabled, memory_order_relaxed);
+    if (!state) {
+        const char* value = getenv("KOVA_FRAME_TRACE");
+        state = value && value[0] == '1' && value[1] == '\0' ? 1 : -1;
+        atomic_store_explicit(&enabled, state, memory_order_relaxed);
+    }
+    return state > 0;
+}
+
+static void frame_trace(const char* event, const void* handle) {
+    int saved = errno;
+    keel_async_frame_hdr_t** slot = keel_async_frame_slot();
+    const keel_async_frame_hdr_t* leaf = slot ? *slot : NULL;
+    fprintf(stderr, "kova-frame event=%s handle=0x%" PRIxPTR " header=0x%" PRIxPTR
+            " pc=%" PRIu32 " tid=%" PRIu64 "\n", event, (uintptr_t)handle, (uintptr_t)leaf,
+            leaf ? leaf->suspend_point : 0, kova_pal_debug_thread_id());
+    errno = saved;
+}
 #endif
 
 #if defined(__wasm__)
@@ -29,11 +58,18 @@ KEEL_WASM_ABI void* keel_async_frame_alloc(size_t bytes) {
     const size_t minimum = bytes ? bytes : 1;
     void* frame;
 #if !defined(__wasm__)
-    keel_async_slab_t* slab = kova_sl_current_slab();
-    if (slab) frame = keel_async_slab_alloc(slab, bytes);
-    else
+    keel_task_ctx_t* ctx = keel_sl_current_ctx();
+    if (ctx) {
+        uint32_t flags = 0;
+        frame = keel_task_frame_alloc(ctx, bytes, &flags);
+    } else {
+        keel_async_slab_t* slab = kova_sl_current_slab();
+        if (slab) frame = keel_async_slab_alloc(slab, bytes);
+        else frame = malloc(minimum);
+    }
+#else
+    frame = malloc(minimum);
 #endif
-        frame = malloc(minimum);
 #if !defined(KEEL_WASM_MINIMAL)
     if (frame) keel_perf_record_frame_size(minimum);
 #endif
@@ -45,6 +81,11 @@ KEEL_WASM_ABI void keel_async_frame_free(void* ptr, size_t bytes) {
 #if defined(__wasm__)
     (void)bytes;
 #else
+    keel_task_ctx_t* ctx = keel_sl_current_ctx();
+    if (ctx) {
+        keel_task_frame_free(ctx, ptr, bytes, 0);
+        return;
+    }
     keel_async_slab_t* slab = kova_sl_current_slab();
     if (slab) {
         keel_async_slab_free(slab, ptr, bytes);
@@ -53,6 +94,105 @@ KEEL_WASM_ABI void keel_async_frame_free(void* ptr, size_t bytes) {
 #endif
     free(ptr);
 }
+
+#if defined(__wasm__)
+KEEL_WASM_ABI void* keel_task_frame_alloc(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_flags) {
+    const bool want_heap = !ctx || (out_flags && (*out_flags & KEEL_CORO_HDR_HEAP_FALLBACK) != 0);
+    if (want_heap) {
+        if (out_flags) *out_flags |= KEEL_CORO_HDR_HEAP_FALLBACK;
+        return malloc(bytes ? bytes : 1);
+    }
+    if (out_flags) *out_flags &= ~KEEL_CORO_HDR_HEAP_FALLBACK;
+    if (ctx->arena.limit == 0 && ctx->arena.current == NULL) {
+        ctx->arena.limit = KEEL_ASYNC_FRAME_LIMIT;
+    }
+    return keel_async_slab_alloc(&ctx->arena, bytes);
+}
+
+KEEL_WASM_ABI void keel_task_frame_free(keel_task_ctx_t* ctx, void* frame, size_t bytes, uint32_t flags) {
+    if (!frame) return;
+    if (!ctx || (flags & KEEL_CORO_HDR_HEAP_FALLBACK) != 0) {
+        free(frame);
+        return;
+    }
+    keel_async_slab_free(&ctx->arena, frame, bytes);
+}
+
+KEEL_WASM_ABI void keel_coro_frame_link(keel_task_ctx_t* ctx, keel_coro_frame_hdr_t* frame,
+                                        keel_coro_resume_fn_t resume_fn, keel_coro_destroy_fn_t destroy_fn,
+                                        const char* fn_name, uint32_t frame_size, uint32_t flags) {
+    if (!frame) return;
+    frame->resume_fn = resume_fn;
+    frame->destroy_fn = destroy_fn;
+    frame->async_hdr.parent = ctx ? ctx->frame_head : NULL;
+    frame->async_hdr.fn_name = fn_name ? fn_name : "?";
+    frame->async_hdr.suspend_point = 0;
+    frame->async_hdr.frame_size = frame_size;
+    frame->state = 0;
+    frame->flags = flags;
+    if (ctx) {
+        ctx->active_frame = frame;
+        ctx->frame_head = &frame->async_hdr;
+    }
+}
+
+static inline keel_coro_frame_hdr_t* wasm_frame_parent(const keel_coro_frame_hdr_t* f) {
+    keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
+    return parent_hdr
+        ? (keel_coro_frame_hdr_t*)((char*)parent_hdr - offsetof(keel_coro_frame_hdr_t, async_hdr))
+        : NULL;
+}
+
+KEEL_WASM_ABI int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
+    if (!ctx) return KEEL_POLL_READY;
+    while (ctx->active_frame != NULL) {
+        keel_coro_frame_hdr_t* f = ctx->active_frame;
+        ctx->frame_head = &f->async_hdr;
+        const bool cancelling = (f->flags & KEEL_CORO_HDR_CANCELLING) != 0u;
+        keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
+        keel_coro_frame_hdr_t* parent = wasm_frame_parent(f);
+
+        if (cancelling) {
+            int32_t dst = f->destroy_fn ? f->destroy_fn(f, ctx) : KEEL_POLL_READY;
+            if (dst == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
+            if (dst == KEEL_POLL_TAILCALL) continue;
+        } else {
+            int32_t st = f->resume_fn ? f->resume_fn(f, ctx) : KEEL_POLL_READY;
+            if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
+            if (st == KEEL_POLL_TAILCALL) continue;
+            parent_hdr = f->async_hdr.parent;
+            parent = wasm_frame_parent(f);
+            if (f->destroy_fn) {
+                int32_t dst = f->destroy_fn(f, ctx);
+                if (dst == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
+                if (dst == KEEL_POLL_TAILCALL) continue;
+            }
+        }
+        ctx->active_frame = parent;
+        ctx->frame_head = parent_hdr;
+    }
+    return KEEL_POLL_READY;
+}
+
+KEEL_WASM_ABI int32_t keel_sl_trampoline_cancel(keel_task_ctx_t* ctx) {
+    if (!ctx) return KEEL_POLL_READY;
+    while (ctx->active_frame != NULL) {
+        keel_coro_frame_hdr_t* f = ctx->active_frame;
+        ctx->frame_head = &f->async_hdr;
+        f->flags |= KEEL_CORO_HDR_CANCELLING;
+        keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
+        keel_coro_frame_hdr_t* parent = parent_hdr
+            ? (keel_coro_frame_hdr_t*)((char*)parent_hdr - offsetof(keel_coro_frame_hdr_t, async_hdr))
+            : NULL;
+        int32_t st = f->destroy_fn ? f->destroy_fn(f, ctx) : KEEL_POLL_READY;
+        if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
+        if (st == KEEL_POLL_TAILCALL) continue;
+        ctx->active_frame = parent;
+        ctx->frame_head = parent_hdr;
+    }
+    return KEEL_POLL_READY;
+}
+#endif
 
 #if defined(KEEL_WASM_MINIMAL)
 /* A standalone link can replace the stubs with the debug pack. Shared
@@ -120,15 +260,28 @@ KEEL_WASM_ABI int32_t keel_sl_coro_step(void* handle) {
     void** words = (void**)handle;
     keel_sl_resume_fn_t resume = (keel_sl_resume_fn_t)words[0];
     if (!resume) return 0;
+#if !defined(__wasm__)
+    const bool trace = frame_trace_enabled();
+    if (trace) frame_trace("enter", handle);
+#endif
     resume(handle);
-    return words[0] != NULL;
+    const int32_t pending = words[0] != NULL;
+#if !defined(__wasm__)
+    if (trace) frame_trace(pending ? "pending" : "complete", handle);
+#endif
+    return pending;
 }
 
 KEEL_WASM_ABI void keel_sl_coro_destroy(void* handle) {
     if (!handle) return;
     void** words = (void**)handle;
     keel_sl_destroy_fn_t destroy = (keel_sl_destroy_fn_t)words[1];
-    if (destroy) destroy(handle);
+    if (!destroy) return;
+#if !defined(__wasm__)
+    if (words[0]) kova_sl_check_pending_destroy();
+    if (frame_trace_enabled()) frame_trace("destroy", handle);
+#endif
+    destroy(handle);
 }
 
 #if defined(__wasm__) && !defined(KEEL_WASM_MINIMAL)

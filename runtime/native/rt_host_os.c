@@ -20,6 +20,7 @@
 #else
 #include <pthread.h>
 #include <spawn.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -208,6 +209,28 @@ int64_t kova_pal_host_wait(intptr_t child) {
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
 #endif
+}
+
+bool kova_pal_host_reaped(intptr_t child) {
+#if defined(_WIN32)
+    if (WaitForSingleObject((HANDLE)child, 0) == WAIT_TIMEOUT) return false;
+    CloseHandle((HANDLE)child);
+    return true;
+#else
+    int status;
+    pid_t rc;
+    do { rc = waitpid((pid_t)child, &status, WNOHANG); } while (rc < 0 && errno == EINTR);
+    return rc != 0;
+#endif
+}
+
+void kova_pal_host_stop(intptr_t child, bool force) {
+#if defined(_WIN32)
+    TerminateProcess((HANDLE)child, 1);
+#else
+    kill((pid_t)child, force ? SIGKILL : SIGTERM);
+#endif
+    if (force) kova_pal_host_wait(child);
 }
 
 #if !defined(_WIN32)

@@ -1,0 +1,439 @@
+//! Regression and differential tests for bounded CLI spelling suggestions (max edit distance 2).
+
+import std.cli
+import std.collections.{Vec}
+import std.mem.{ByteSize, ArenaMgr}
+import std.text.{byte_at, byte_len, contains}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " + label)
+    }
+    assert_msg(passed, label)
+}
+
+fn parse_err(cmd: Command, args: []String, kind: CommandErrKind, label: String) -> Option[CommandError] {
+    return match cmd.parse_slice(args) {
+        Err(error) => {
+            require(label + " kind", error.kind == kind)
+            return Some(error)
+        },
+        Ok(_) => {
+            require(label + " expected error", false)
+            return None
+        },
+    }
+}
+
+fn repeat_str(unit: String, count: i64) -> String {
+    let mut out = ""
+    let mut chunk = unit
+    let mut remaining = count
+    while remaining > 0 {
+        if remaining % 2 == 1 {
+            out = out + chunk
+        }
+        remaining = remaining / 2
+        if remaining > 0 {
+            chunk = chunk + chunk
+        }
+    }
+    return out
+}
+
+fn full_edit_distance(a: String, b: String) -> i64 {
+    let left = byte_len(a)
+    let right = byte_len(b)
+    let mut prev = Vec[i64].new()
+    let mut col = 0
+    while col <= right {
+        prev.push(col + 0)
+        col += 1
+    }
+    let mut row = 1
+    while row <= left {
+        let mut curr = Vec[i64].new()
+        curr.push(row + 0)
+        let left_byte = byte_at(a, row - 1)
+        col = 1
+        while col <= right {
+            let right_byte = byte_at(b, col - 1)
+            let cost = if left_byte == right_byte { 0 } else { 1 }
+            let mut best = (prev.as_slice()[col]) + 1
+            let ins = (curr.as_slice()[col - 1]) + 1
+            let rep = (prev.as_slice()[col - 1]) + cost
+            if ins < best {
+                best = ins
+            }
+            if rep < best {
+                best = rep
+            }
+            curr.push(best)
+            col += 1
+        }
+        prev.drop()
+        prev = move curr
+        row += 1
+    }
+    let distance = prev.as_slice()[right]
+    prev.drop()
+    return distance
+}
+
+fn ref_suggest(candidates: []String, input: String) -> Option[String] {
+    let mut best = ""
+    let mut best_distance = 3
+    let mut index = 0
+    while index < candidates.len() {
+        let candidate = candidates[index]
+        let distance = full_edit_distance(input, candidate)
+        if distance < best_distance {
+            best_distance = distance
+            best = candidate
+        }
+        index += 1
+    }
+    if best_distance <= 2 && best != "" {
+        return Some(best)
+    }
+    return None
+}
+
+fn test_edit_operations() -> void {
+    let cmd = Command.new("app")
+        .opt(Opt.int("port").help("Listen port"))
+        .opt(Opt.str("config").help("Config path"))
+        .subcommand(Command.new("serve").about("Start server"))
+        .subcommand(Command.new("deploy").about("Deploy build"))
+
+    // Insertion (distance 1 & 2)
+    match parse_err(cmd, ["--ports"], CommandErrKind.UnknownFlag, "flag insert 1") {
+        Some(error) => {
+            require("flag insert 1 suggestion", error.suggestion == Some("--port"))
+            require("flag insert 1 message", error.message == "unknown option '--ports'")
+            require("flag insert 1 arg", error.arg == "--ports")
+            require("flag insert 1 usage", contains(error.render_pretty(), "Usage: app"))
+            require("flag insert 1 pretty", contains(error.render_pretty(), "did you mean '--port'?"))
+            require("flag insert 1 exit code", error.exit_code() == 2)
+        },
+        None => {},
+    }
+    match parse_err(cmd, ["--portxx"], CommandErrKind.UnknownFlag, "flag insert 2") {
+        Some(error) => { require("flag insert 2 suggestion", error.suggestion == Some("--port")) },
+        None => {},
+    }
+
+    // Deletion (distance 1 & 2)
+    match parse_err(cmd, ["--por"], CommandErrKind.UnknownFlag, "flag delete 1") {
+        Some(error) => { require("flag delete 1 suggestion", error.suggestion == Some("--port")) },
+        None => {},
+    }
+    match parse_err(cmd, ["--po"], CommandErrKind.UnknownFlag, "flag delete 2") {
+        Some(error) => { require("flag delete 2 suggestion", error.suggestion == Some("--port")) },
+        None => {},
+    }
+
+    // Substitution (distance 1 & 2)
+    match parse_err(cmd, ["--part"], CommandErrKind.UnknownFlag, "flag sub 1") {
+        Some(error) => { require("flag sub 1 suggestion", error.suggestion == Some("--port")) },
+        None => {},
+    }
+    match parse_err(cmd, ["--prot"], CommandErrKind.UnknownFlag, "flag sub 2") {
+        Some(error) => { require("flag sub 2 suggestion", error.suggestion == Some("--port")) },
+        None => {},
+    }
+
+    // Subcommand insert, delete, substitute
+    match parse_err(cmd, ["serves"], CommandErrKind.UnknownSubcommand, "sub insert 1") {
+        Some(error) => {
+            require("sub insert 1 suggestion", error.suggestion == Some("serve"))
+            require("sub insert 1 message", error.message == "unknown subcommand 'serves'")
+            require("sub insert 1 arg", error.arg == "serves")
+            require("sub insert 1 usage", contains(error.render_pretty(), "Usage: app"))
+            require("sub insert 1 pretty", contains(error.render_pretty(), "did you mean 'serve'?"))
+            require("sub insert 1 exit code", error.exit_code() == 2)
+        },
+        None => {},
+    }
+    match parse_err(cmd, ["serv"], CommandErrKind.UnknownSubcommand, "sub delete 1") {
+        Some(error) => { require("sub delete 1 suggestion", error.suggestion == Some("serve")) },
+        None => {},
+    }
+    match parse_err(cmd, ["serb"], CommandErrKind.UnknownSubcommand, "sub mixed 2") {
+        Some(error) => { require("sub mixed 2 suggestion", error.suggestion == Some("serve")) },
+        None => {},
+    }
+    match parse_err(cmd, ["deploi"], CommandErrKind.UnknownSubcommand, "sub sub 1") {
+        Some(error) => { require("sub sub 1 suggestion", error.suggestion == Some("deploy")) },
+        None => {},
+    }
+}
+
+fn test_distance_2_and_3_boundaries() -> void {
+    let cmd = Command.new("app")
+        .opt(Opt.str("format").help("Output format"))
+        .subcommand(Command.new("build").about("Build target"))
+
+    // Distance 2 -> suggested
+    match parse_err(cmd, ["--forxxt"], CommandErrKind.UnknownFlag, "flag dist 2 sub") {
+        Some(error) => { require("flag dist 2 sub", error.suggestion == Some("--format")) },
+        None => {},
+    }
+    match parse_err(cmd, ["--format12"], CommandErrKind.UnknownFlag, "flag dist 2 ins") {
+        Some(error) => { require("flag dist 2 ins", error.suggestion == Some("--format")) },
+        None => {},
+    }
+    match parse_err(cmd, ["--form"], CommandErrKind.UnknownFlag, "flag dist 2 del") {
+        Some(error) => { require("flag dist 2 del", error.suggestion == Some("--format")) },
+        None => {},
+    }
+    match parse_err(cmd, ["buxxd"], CommandErrKind.UnknownSubcommand, "sub dist 2 sub") {
+        Some(error) => { require("sub dist 2 sub", error.suggestion == Some("build")) },
+        None => {},
+    }
+    match parse_err(cmd, ["bui"], CommandErrKind.UnknownSubcommand, "sub dist 2 del") {
+        Some(error) => { require("sub dist 2 del", error.suggestion == Some("build")) },
+        None => {},
+    }
+    match parse_err(cmd, ["buildxy"], CommandErrKind.UnknownSubcommand, "sub dist 2 ins") {
+        Some(error) => { require("sub dist 2 ins", error.suggestion == Some("build")) },
+        None => {},
+    }
+
+    // Distance 3 -> None
+    match parse_err(cmd, ["--fxxxat"], CommandErrKind.UnknownFlag, "flag dist 3 sub") {
+        Some(error) => { require("flag dist 3 sub none", error.suggestion == None) },
+        None => {},
+    }
+    match parse_err(cmd, ["--format123"], CommandErrKind.UnknownFlag, "flag dist 3 ins") {
+        Some(error) => { require("flag dist 3 ins none", error.suggestion == None) },
+        None => {},
+    }
+    match parse_err(cmd, ["--for"], CommandErrKind.UnknownFlag, "flag dist 3 del") {
+        Some(error) => { require("flag dist 3 del none", error.suggestion == None) },
+        None => {},
+    }
+    match parse_err(cmd, ["bxxxd"], CommandErrKind.UnknownSubcommand, "sub dist 3 sub") {
+        Some(error) => { require("sub dist 3 sub none", error.suggestion == None) },
+        None => {},
+    }
+    match parse_err(cmd, ["bu"], CommandErrKind.UnknownSubcommand, "sub dist 3 del") {
+        Some(error) => { require("sub dist 3 del none", error.suggestion == None) },
+        None => {},
+    }
+    match parse_err(cmd, ["buildxyz"], CommandErrKind.UnknownSubcommand, "sub dist 3 ins") {
+        Some(error) => { require("sub dist 3 ins none", error.suggestion == None) },
+        None => {},
+    }
+}
+
+fn test_tie_breaking_stability() -> void {
+    // Subcommands are scanned in registration order: earlier candidate wins on equal distance.
+    let sub_a = Command.new("app")
+        .subcommand(Command.new("cat"))
+        .subcommand(Command.new("car"))
+    match parse_err(sub_a, ["cab"], CommandErrKind.UnknownSubcommand, "sub tie 1 forward") {
+        Some(error) => { require("sub tie 1 forward picks cat", error.suggestion == Some("cat")) },
+        None => {},
+    }
+
+    let sub_b = Command.new("app")
+        .subcommand(Command.new("car"))
+        .subcommand(Command.new("cat"))
+    match parse_err(sub_b, ["cab"], CommandErrKind.UnknownSubcommand, "sub tie 1 reverse") {
+        Some(error) => { require("sub tie 1 reverse picks car", error.suggestion == Some("car")) },
+        None => {},
+    }
+
+    let sub_d2 = Command.new("app")
+        .subcommand(Command.new("abcd"))
+        .subcommand(Command.new("abef"))
+    match parse_err(sub_d2, ["abxy"], CommandErrKind.UnknownSubcommand, "sub tie 2") {
+        Some(error) => { require("sub tie 2 picks abcd", error.suggestion == Some("abcd")) },
+        None => {},
+    }
+
+    // Flags are collected from field_count - 1 down to 0: later-registered option is checked first.
+    let flag_a = Command.new("app")
+        .opt(Opt.flag("foo"))
+        .opt(Opt.flag("for"))
+    match parse_err(flag_a, ["--fox"], CommandErrKind.UnknownFlag, "flag tie a") {
+        Some(error) => { require("flag tie a picks --for", error.suggestion == Some("--for")) },
+        None => {},
+    }
+
+    let flag_b = Command.new("app")
+        .opt(Opt.flag("for"))
+        .opt(Opt.flag("foo"))
+    match parse_err(flag_b, ["--fox"], CommandErrKind.UnknownFlag, "flag tie b") {
+        Some(error) => { require("flag tie b picks --foo", error.suggestion == Some("--foo")) },
+        None => {},
+    }
+}
+
+fn test_non_ascii_byte_semantics() -> void {
+    let latin_cmd = Command.new("app")
+        .subcommand(Command.new("café"))
+
+    // "café" (C3 A9) vs "cafè" (C3 A8) -> 1 byte edit
+    match parse_err(latin_cmd, ["cafè"], CommandErrKind.UnknownSubcommand, "utf8 1 byte") {
+        Some(error) => { require("utf8 1 byte suggests café", error.suggestion == Some("café")) },
+        None => {},
+    }
+    // "café" (5B) vs "cafe" (4B) -> 2 byte edits
+    match parse_err(latin_cmd, ["cafe"], CommandErrKind.UnknownSubcommand, "utf8 2 byte replace+del") {
+        Some(error) => { require("utf8 2 byte cafe suggests café", error.suggestion == Some("café")) },
+        None => {},
+    }
+    // "café" (5B) vs "caf" (3B) -> 2 byte edits
+    match parse_err(latin_cmd, ["caf"], CommandErrKind.UnknownSubcommand, "utf8 2 byte del") {
+        Some(error) => { require("utf8 2 byte caf suggests café", error.suggestion == Some("café")) },
+        None => {},
+    }
+    // "café" (5B) vs "ca" (2B) -> 3 byte edits -> None
+    match parse_err(latin_cmd, ["ca"], CommandErrKind.UnknownSubcommand, "utf8 3 byte del") {
+        Some(error) => { require("utf8 3 byte ca none", error.suggestion == None) },
+        None => {},
+    }
+
+    let cjk_cmd = Command.new("app")
+        .subcommand(Command.new("中"))
+
+    // "中" (E4 B8 AD) vs "丰" (E4 B8 B0) -> 1 byte edit
+    match parse_err(cjk_cmd, ["丰"], CommandErrKind.UnknownSubcommand, "cjk 1 byte") {
+        Some(error) => { require("cjk 1 byte suggests 中", error.suggestion == Some("中")) },
+        None => {},
+    }
+    // "中" (E4 B8 AD) vs "文" (E6 96 87) -> 3 byte edits (1 char, 3 bytes) -> None
+    match parse_err(cjk_cmd, ["文"], CommandErrKind.UnknownSubcommand, "cjk 3 byte") {
+        Some(error) => { require("cjk 3 byte none", error.suggestion == None) },
+        None => {},
+    }
+}
+
+fn test_100kb_unknown_flag_fast_reject() -> void {
+    let cmd = Command.new("app")
+        .opt(Opt.int("port").help("Listen port"))
+        .opt(Opt.str("config").help("Config path"))
+        .opt(Opt.flag("verbose").short("v").help("Verbose"))
+
+    let payload = repeat_str("a", 102400)
+    let long_flag = "--" + payload
+    require("100kb flag byte len", byte_len(long_flag) == 102402)
+
+    match parse_err(cmd, [long_flag], CommandErrKind.UnknownFlag, "100kb unknown flag") {
+        Some(error) => {
+            require("100kb flag suggestion none", error.suggestion == None)
+            require("100kb flag arg preserved", error.arg == long_flag)
+            require("100kb flag usage preserved", contains(error.render_pretty(), "Usage: app"))
+            require("100kb flag exit code", error.exit_code() == 2)
+        },
+        None => {},
+    }
+}
+
+fn test_similar_length_early_stop() -> void {
+    let cand = repeat_str("a", 4096)
+    let cmd = Command.new("app")
+        .subcommand(Command.new(cand))
+
+    let diff_same_len = repeat_str("b", 4096)
+    let diff_plus_1 = repeat_str("b", 4097)
+    let diff_plus_2 = repeat_str("b", 4098)
+
+    match parse_err(cmd, [diff_same_len], CommandErrKind.UnknownSubcommand, "early stop len diff 0") {
+        Some(error) => { require("early stop len diff 0 none", error.suggestion == None) },
+        None => {},
+    }
+    match parse_err(cmd, [diff_plus_1], CommandErrKind.UnknownSubcommand, "early stop len diff 1") {
+        Some(error) => { require("early stop len diff 1 none", error.suggestion == None) },
+        None => {},
+    }
+    match parse_err(cmd, [diff_plus_2], CommandErrKind.UnknownSubcommand, "early stop len diff 2") {
+        Some(error) => { require("early stop len diff 2 none", error.suggestion == None) },
+        None => {},
+    }
+
+    // Long string with exactly 2 edits must still match within the band.
+    let near_match = "xx" + repeat_str("a", 4094)
+    match parse_err(cmd, [near_match], CommandErrKind.UnknownSubcommand, "long string dist 2") {
+        Some(error) => { require("long string dist 2 matches", error.suggestion == Some(cand)) },
+        None => {},
+    }
+}
+
+fn test_differential_against_full_dp() -> void {
+    let corpus: []String = [
+        "a", "b", "ab", "ba", "abc", "abd", "axc", "abcd", "abce", "abxyz",
+        "port", "prot", "p0rt", "ports", "sort", "sport", "serve", "serb",
+        "serv", "srve", "café", "cafè", "cafe", "中", "丰", "文"
+    ]
+
+    let mut i = 0
+    while i < corpus.len() {
+        let cand = corpus[i]
+        let single_cmd = Command.new("app").subcommand(Command.new(cand))
+        let mut j = 0
+        while j < corpus.len() {
+            let query = corpus[j]
+            if query != cand {
+                let expected = if full_edit_distance(query, cand) <= 2 { Some(cand) } else { None }
+                match parse_err(single_cmd, [query], CommandErrKind.UnknownSubcommand, "pair diff") {
+                    Some(error) => {
+                        require("pair diff " + cand + " vs " + query, error.suggestion == expected)
+                    },
+                    None => {},
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    // Multi-candidate differential check (including ties and distance > 2).
+    let multi_cands: []String = [
+        "add", "app", "arc", "arm", "cat", "car", "port", "post", "serve", "start"
+    ]
+    let mut multi_cmd = Command.new("app")
+    let mut k = 0
+    while k < multi_cands.len() {
+        multi_cmd = multi_cmd.subcommand(Command.new(multi_cands[k]))
+        k += 1
+    }
+
+    let queries: []String = [
+        "ad", "ap", "ar", "ax", "cab", "cap", "cart", "por", "prot", "pots",
+        "serb", "serv", "strat", "stxrt", "zzzzz", "x", "ab", "abcd", "armx",
+        "adds", "apps", "arcs", "ports", "posts", "serves", "starts", "café", "中"
+    ]
+    let mut q = 0
+    while q < queries.len() {
+        let query = queries[q]
+        let expected = ref_suggest(multi_cands, query)
+        match parse_err(multi_cmd, [query], CommandErrKind.UnknownSubcommand, "multi diff") {
+            Some(error) => {
+                require("multi diff " + query, error.suggestion == expected)
+            },
+            None => {},
+        }
+        q += 1
+    }
+}
+
+fn run_tests() -> i64 {
+    test_edit_operations()
+    test_distance_2_and_3_boundaries()
+    test_tie_breaking_stability()
+    test_non_ascii_byte_semantics()
+    test_100kb_unknown_flag_fast_reject()
+    test_similar_length_early_stop()
+    test_differential_against_full_dp()
+    println("r14 bounded suggestions PASS")
+    return 0
+}
+
+fn main() -> i64 {
+    let arena = ArenaMgr.create(ByteSize.b(16 * 1024 * 1024))
+    defer arena.destroy()
+    return with (mem: arena) { run_tests() }
+}

@@ -2,7 +2,8 @@ package tests.workspace.manifest
 
 import std.text.{contains, starts_with}
 import std.sys.workspace.{BuildOptionValue, ModKovaManifest, parse_mod_kova, mod_kova_manifest_destroy,
-    inherit_workspace_dependency, manifest_dependency_destroy, build_manifest_destroy, workspace_manifest_destroy}
+    inherit_workspace_dependency, manifest_dependency_destroy, manifest_reader, manifest_reader_destroy,
+    manifest_pos, manifest_at, manifest_word, manifest_node, manifest_value, manifest_require, parse_manifest, build_manifest_destroy}
 
 fn parse(source: String) -> ModKovaManifest {
     return parse_mod_kova(source) catch error {
@@ -14,7 +15,7 @@ fn parse(source: String) -> ModKovaManifest {
 fn reject(source: String, expected: String) {
     match parse_mod_kova(source) {
         Ok(move document) => {
-            mod_kova_manifest_destroy(document)
+            mod_kova_manifest_destroy(move document)
             assert_msg(false, "unexpectedly accepted: " + source)
         },
         Err(error) => {
@@ -34,7 +35,7 @@ fn test_hybrid_manifest() {
         "pub const mod_info: Mod = .{ name: \"repo\", version: \"0.2.0\", publish: false, deps: .{http: .workspace} }\n" +
         "pub fn build(mut b: Build) -> void { /* } */ let x = b.path(\"src/{file}.kova\") }"
     )
-    defer mod_kova_manifest_destroy(document)
+    defer mod_kova_manifest_destroy(move document)
     let Some(package) = document.package else { assert_msg(false, "missing root package"); return }
     let Some(workspace) = document.workspace else { assert_msg(false, "missing workspace"); return }
 
@@ -77,21 +78,14 @@ fn test_dependency_inheritance() {
         "options: .{flag: true, mode: .fast}}}, build_deps: .{base: .workspace}, " +
         "dev_deps: .{base: .{workspace: true, options: .{flag: \"wrong\"}}}}"
     )
-    let ModKovaManifest { package: move pkg, workspace: move ws, .. } = move document
-    let Some(move member) = pkg else { assert_msg(false, "missing package"); return }
-    let mut package = move member
-    defer build_manifest_destroy(package)
-    let Some(move root) = ws else { assert_msg(false, "missing workspace"); return }
-    let mut workspace = move root
-    defer workspace_manifest_destroy(workspace)
-    let Some(move dep) = package.deps.remove(0) else { assert(false); return }
-    let mut reference = move dep
-    defer manifest_dependency_destroy(reference)
-    let result = inherit_workspace_dependency(mut reference, mut workspace) catch error {
+    defer mod_kova_manifest_destroy(move document)
+    let Some(package) = document.package else { assert_msg(false, "missing package"); return }
+    let Some(workspace) = document.workspace else { assert_msg(false, "missing workspace"); return }
+    let result = inherit_workspace_dependency(package.deps.as_slice()[0..1], workspace.deps.as_slice()) catch error {
         assert_msg(false, error)
         return
     }
-    defer manifest_dependency_destroy(result)
+    defer manifest_dependency_destroy(move result)
     assert_eq(result.alias, "lib")
     assert_eq(result.package, "library")
     assert_eq(result.path, "crates/lib")
@@ -99,12 +93,9 @@ fn test_dependency_inheritance() {
     assert_eq(result.options.len(), 3)
     assert_eq(result.options.index_get(0).value, BuildOptionValue.Bool(true))
     assert_eq(workspace.deps.as_slice()[0].options.index_get(0).value, BuildOptionValue.Bool(false))
-    let Some(move dev) = package.dev_deps.remove(0) else { assert(false); return }
-    let mut conflict = move dev
-    defer manifest_dependency_destroy(conflict)
-    match inherit_workspace_dependency(mut conflict, mut workspace) {
+    match inherit_workspace_dependency(package.dev_deps.as_slice()[0..1], workspace.deps.as_slice()) {
         Ok(move resolved) => {
-            manifest_dependency_destroy(resolved)
+            manifest_dependency_destroy(move resolved)
             assert_msg(false, "workspace option kind conflict was accepted")
         },
         Err(error) => { assert_msg(contains(error, "type conflicts"), error) },
@@ -130,4 +121,51 @@ fn test_stability_settings() {
     reject(base + "[capabilities]\nfs = true\nfs = false", "duplicate")
     reject(base + "[capabilities]\nunknown = true", "unknown capability")
     reject(base + "[capabilities]\nnet = [false]", "string literal")
+}
+
+@test("manifest cursor follows nested comments and can rewind independently")
+fn test_reader_cursor() {
+    let mut reader = manifest_reader("mod /* a /* b */ c */ next", "test")
+    let mut other = manifest_reader("other", "test")
+    defer manifest_reader_destroy(move reader)
+    defer manifest_reader_destroy(move other)
+    assert_eq(reader.position, 0)
+    let first = manifest_word(mut reader) catch error { assert_msg(false, error); return }
+    assert_eq(first, "mod")
+    let saved = manifest_pos(mut reader)
+    assert_eq(saved, 3)
+    let second = manifest_word(mut reader) catch error { assert_msg(false, error); return }
+    assert_eq(second, "next")
+    assert_eq(manifest_at(mut reader, 0), -1)
+    reader.position = saved
+    let again = manifest_word(mut reader) catch error { assert_msg(false, error); return }
+    assert_eq(again, "next")
+    assert_eq(manifest_pos(mut other), 0)
+}
+
+@test("reader snapshots retain independent edges through growth and release")
+fn test_reader_snapshot() {
+    let mut reader = manifest_reader("{parent: [{field: 1}, {field: 2}]}", "test")
+    let root = manifest_value(mut reader, 0) catch error { assert_msg(false, error); return }
+    let snapshot = manifest_require(mut reader, root, 0, "record") catch error { assert_msg(false, error); return }
+    let child = snapshot.children.index_get(0)
+    for i in 0..512 {
+        let _ = manifest_node(mut reader, 3, "0", i)
+    }
+    let list = manifest_require(mut reader, child, 1, "array") catch error { assert_msg(false, error); return }
+    manifest_reader_destroy(move reader)
+    assert_eq(snapshot.keys.index_get(0), "parent")
+    assert_eq(snapshot.children.index_get(0), child)
+    assert_eq(list.children.len(), 2)
+    assert_msg(list.children.index_get(0) != list.children.index_get(1), "ordered child identities")
+}
+
+@test("package extraction owns nested dependencies after the workspace retires")
+fn test_package_transfer() {
+    let source = "Workspace {members: [\"a\"]} Mod {name: \"app\", deps: .{local: .{path: \"a\", options: .{count: 2}}}}"
+    let package = parse_manifest(source) catch error { assert_msg(false, error); return }
+    defer build_manifest_destroy(move package)
+    assert_eq(package.deps.len(), 1)
+    assert_eq(package.deps.as_slice()[0].path, "a")
+    assert_eq(package.deps.as_slice()[0].options.index_get(0).name, "count")
 }

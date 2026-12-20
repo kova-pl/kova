@@ -1,7 +1,5 @@
 #include "../runtime/native/rt_sched_deque.h"
-#include "../runtime/native/rt_sched_home.h"
 #include "../runtime/native/rt_sched_park.h"
-#include "../runtime/native/rt_stack_quota.h"
 #include "../runtime/native/rt_stackless_internal.h"
 #include "../runtime/native/rt_causal_internal.h"
 #include "../runtime/native/rt_task_local_internal.h"
@@ -9,54 +7,6 @@
 #include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include <stdlib.h>
-
-/* Bootstrap compiler tasks use dedicated stacks until the Kova runtime links. */
-bool kova_home_stack_enabled(void) { return false; }
-
-size_t kova_freeze_stack(kova_frozen_stack_t* image, keel_stack_t* stack,
-                         keel_machine_ctx_t* machine, size_t redzone) {
-    (void)image; (void)stack; (void)machine; (void)redzone;
-    return 0;
-}
-
-size_t kova_thaw_stack(kova_frozen_stack_t* image, keel_stack_t* stack) {
-    (void)image; (void)stack;
-    return 0;
-}
-
-int32_t kova_home_stack_prepare(kova_home_stack_t* state, keel_exec_rec_t* rec,
-                               keel_stack_pool_t* pool, void* home, bool worker_home) {
-    (void)state; (void)rec; (void)pool; (void)home; (void)worker_home;
-    abort();
-}
-
-bool kova_home_stack_return(kova_home_stack_t* state, keel_exec_rec_t* rec,
-                           keel_stack_pool_t* pool, bool was_shared) {
-    (void)state; (void)rec; (void)pool; (void)was_shared;
-    abort();
-}
-
-/* Keep bootstrap pool accounting and use a single mapping per acquisition. */
-keel_stack_t* kova_stack_quota_acquire(keel_stack_quota_t* quota, keel_os_mutex_t* gate, size_t capacity) {
-    (void)capacity;
-    keel_stack_t* stack = kova_stack_os_create(1);
-    if (stack) {
-        keel_os_mutex_lock(gate);
-        ++quota->stats.live_stacks;
-        ++quota->stats.total_allocated;
-        keel_os_mutex_unlock(gate);
-    }
-    return stack;
-}
-
-void kova_stack_quota_release(keel_stack_quota_t* quota, keel_os_mutex_t* gate, keel_stack_t* stack,
-                             bool cache, size_t capacity, size_t watermark) {
-    (void)cache; (void)capacity; (void)watermark;
-    keel_os_mutex_lock(gate);
-    --quota->stats.live_stacks;
-    keel_os_mutex_unlock(gate);
-    kova_stack_os_destroy(stack);
-}
 
 /* The bootstrap compiler can fall back to the scheduler injection queue
  * before it has compiled the Kova runtime archive. */
@@ -156,11 +106,7 @@ int64_t keel_atomic_i64_fetch_add(keel_atomic_i64_t* cell, int64_t delta, keel_m
 
 /* The portable compiler uses stackful tasks. Resolve stackless references
  * from the native archives until Stage-1 produces the Kova scheduler. */
-keel_async_slab_t* kova_sl_current_slab(void) { return NULL; }
-keel_async_frame_hdr_t** keel_async_frame_slot(void) { return NULL; }
-keel_task_causal_slot_t* keel_stackless_causal_slot(void) { return NULL; }
-keel_task_local_t** keel_stackless_task_local_slot(void) { return NULL; }
-uint64_t* keel_stackless_owner_id_slot(void) { return NULL; }
+bool kova_sl_runs_here(keel_sl_sched_t* sched) { (void)sched; return false; }
 
 keel_sl_sched_t* keel_sl_sched_create(size_t workers, size_t limit) {
     (void)workers; (void)limit;
@@ -205,3 +151,19 @@ int64_t keel_vthread_scope_join(int64_t handle) {
 }
 
 void keel_vthread_scope_destroy(int64_t handle) { keel_vscope_destroy((keel_vscope_t*)(intptr_t)handle); }
+
+#ifdef _WIN32
+/* The intermediate compiler includes the daemon but only builds runtime
+ * objects. Avoid pulling rt_stackless_park and its not-yet-built Kova hooks
+ * into this link. The public compiler is relinked with the full runtime. */
+keel_coro_frame_hdr_t* keel_sl_tcp_accept_init(keel_task_ctx_t* ctx, int64_t fd, int64_t* out) {
+    abort();
+}
+keel_coro_frame_hdr_t* keel_sl_tcp_send_bytes_init(keel_task_ctx_t* ctx, int64_t fd,
+                                                   const void* data, int64_t length, int64_t* out) {
+    abort();
+}
+keel_coro_frame_hdr_t* keel_sl_vscope_join_i64_init(keel_task_ctx_t* ctx, int64_t scope, int64_t* out) {
+    abort();
+}
+#endif

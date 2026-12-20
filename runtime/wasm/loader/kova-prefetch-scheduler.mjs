@@ -191,7 +191,8 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
   let peakTotalConcurrency = 0;
   let peakPrefetchConcurrency = 0;
   let usedPrefetchGzipBytes = 0;
-  const prefetchedPartitions = new Set();
+  const completedPrefetchPartitions = new Set();
+  const activePrefetchReservations = new Map(); // partitionId -> Set<symbol>
   const demandWaitQueue = [];
   const prefetchWaitQueue = [];
   const routeAbortControllers = new Map(); // routeEpoch -> Set<AbortController>
@@ -212,7 +213,56 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
     errors: [],
   };
 
-  function acquireSlot(isPrefetch, signal) {
+  function drainWaitQueues() {
+    // Always drain foreground demand queue before background speculative prefetches!
+    while (demandWaitQueue.length > 0 && activeTotalFetches < budget.maxConcurrentLoads) {
+      const next = demandWaitQueue.shift();
+      if (next.cancelled || next.settled) continue;
+      next.settled = true;
+      next.cleanupAbort?.();
+      activeTotalFetches += 1;
+      peakTotalConcurrency = Math.max(peakTotalConcurrency, activeTotalFetches);
+      next.resolve({ isPrefetch: false, released: false });
+    }
+    while (
+      prefetchWaitQueue.length > 0 &&
+      activeTotalFetches < budget.maxConcurrentLoads &&
+      activePrefetchFetches < budget.maxPrefetchConcurrency
+    ) {
+      const next = prefetchWaitQueue.shift();
+      if (next.cancelled || next.settled) continue;
+      next.settled = true;
+      next.cleanupAbort?.();
+      activeTotalFetches += 1;
+      activePrefetchFetches += 1;
+      peakTotalConcurrency = Math.max(peakTotalConcurrency, activeTotalFetches);
+      peakPrefetchConcurrency = Math.max(peakPrefetchConcurrency, activePrefetchFetches);
+      next.resolve({ isPrefetch: true, released: false });
+    }
+  }
+
+  function promoteWaitEntry(entry) {
+    if (!entry || entry.settled || entry.cancelled || !entry.isPrefetch) {
+      return false;
+    }
+    const idx = prefetchWaitQueue.indexOf(entry);
+    if (idx !== -1) {
+      prefetchWaitQueue.splice(idx, 1);
+    }
+    entry.isPrefetch = false;
+    if (activeTotalFetches < budget.maxConcurrentLoads) {
+      entry.settled = true;
+      entry.cleanupAbort?.();
+      activeTotalFetches += 1;
+      peakTotalConcurrency = Math.max(peakTotalConcurrency, activeTotalFetches);
+      entry.resolve({ isPrefetch: false, released: false });
+      return true;
+    }
+    demandWaitQueue.push(entry);
+    return true;
+  }
+
+  function acquireSlot(isPrefetch, signal, onWaitEntry = null) {
     const canRunNow = () => {
       if (activeTotalFetches >= budget.maxConcurrentLoads) return false;
       if (isPrefetch && activePrefetchFetches >= budget.maxPrefetchConcurrency) return false;
@@ -223,58 +273,53 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
       if (isPrefetch) activePrefetchFetches += 1;
       peakTotalConcurrency = Math.max(peakTotalConcurrency, activeTotalFetches);
       peakPrefetchConcurrency = Math.max(peakPrefetchConcurrency, activePrefetchFetches);
-      return Promise.resolve();
+      return Promise.resolve({ isPrefetch, released: false });
     }
     return new Promise((resolve, reject) => {
-      const entry = { isPrefetch, resolve, reject, cancelled: false };
+      if (signal?.aborted) {
+        reject(new KovaPrefetchLoadError("KW_P2_ROUTE_PREFETCH_ABORTED", "queue", "aborted while queued"));
+        return;
+      }
+      const entry = {
+        isPrefetch,
+        resolve,
+        reject,
+        cancelled: false,
+        settled: false,
+        cleanupAbort: null,
+      };
       if (signal) {
-        if (signal.aborted) {
+        const onQueueAbort = () => {
+          if (entry.settled || entry.cancelled) return;
+          entry.cancelled = true;
+          entry.settled = true;
+          const q = entry.isPrefetch ? prefetchWaitQueue : demandWaitQueue;
+          const idx = q.indexOf(entry);
+          if (idx !== -1) q.splice(idx, 1);
           reject(new KovaPrefetchLoadError("KW_P2_ROUTE_PREFETCH_ABORTED", "queue", "aborted while queued"));
-          return;
-        }
-        signal.addEventListener(
-          "abort",
-          () => {
-            entry.cancelled = true;
-            reject(new KovaPrefetchLoadError("KW_P2_ROUTE_PREFETCH_ABORTED", "queue", "aborted while queued"));
-          },
-          { once: true }
-        );
+        };
+        signal.addEventListener("abort", onQueueAbort, { once: true });
+        entry.cleanupAbort = () => signal.removeEventListener("abort", onQueueAbort);
       }
       if (isPrefetch) {
         prefetchWaitQueue.push(entry);
       } else {
         demandWaitQueue.push(entry);
       }
+      if (typeof onWaitEntry === "function") {
+        onWaitEntry(entry);
+      }
     });
   }
 
-  function releaseSlot(isPrefetch) {
+  function releaseSlot(slot) {
+    if (!slot || slot.released) return;
+    slot.released = true;
     activeTotalFetches = Math.max(0, activeTotalFetches - 1);
-    if (isPrefetch) {
+    if (slot.isPrefetch) {
       activePrefetchFetches = Math.max(0, activePrefetchFetches - 1);
     }
-    // Always drain foreground demand queue before background speculative prefetches!
-    while (demandWaitQueue.length > 0 && activeTotalFetches < budget.maxConcurrentLoads) {
-      const next = demandWaitQueue.shift();
-      if (next.cancelled) continue;
-      activeTotalFetches += 1;
-      peakTotalConcurrency = Math.max(peakTotalConcurrency, activeTotalFetches);
-      next.resolve();
-    }
-    while (
-      prefetchWaitQueue.length > 0 &&
-      activeTotalFetches < budget.maxConcurrentLoads &&
-      activePrefetchFetches < budget.maxPrefetchConcurrency
-    ) {
-      const next = prefetchWaitQueue.shift();
-      if (next.cancelled) continue;
-      activeTotalFetches += 1;
-      activePrefetchFetches += 1;
-      peakTotalConcurrency = Math.max(peakTotalConcurrency, activeTotalFetches);
-      peakPrefetchConcurrency = Math.max(peakPrefetchConcurrency, activePrefetchFetches);
-      next.resolve();
-    }
+    drainWaitQueues();
   }
 
   function topologicalClosure(targetId) {
@@ -326,25 +371,33 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
       return { ...SHARED_COMPILED_CACHE.get(cacheKey), fetchMs: 0, compileMs: 0, fromCache: true };
     }
 
-    // If a foreground demand arrives while a prefetch singleflight is running, join it if not aborted
-    if (!isPrefetch && SHARED_SINGLEFLIGHT_COMPILE.has(cacheKey)) {
-      const existing = SHARED_SINGLEFLIGHT_COMPILE.get(cacheKey);
-      if (!existing.signal?.aborted) {
-        existing.promotedToDemand = true;
-        telemetry.coalescedSingleflightHits += 1;
-        return existing.promise;
-      }
-    }
+    // If a foreground demand arrives while a prefetch singleflight is running or queued,
+    // join and promote it if not aborted.
     if (SHARED_SINGLEFLIGHT_COMPILE.has(cacheKey)) {
       const existing = SHARED_SINGLEFLIGHT_COMPILE.get(cacheKey);
       if (!existing.signal?.aborted) {
+        if (!isPrefetch) {
+          existing.promoteToDemand();
+        }
         telemetry.coalescedSingleflightHits += 1;
         return existing.promise;
       }
     }
 
     const controller = signal ? new AbortController() : null;
-    const flightRecord = { signal: controller?.signal, promotedToDemand: !isPrefetch, promise: null };
+    const flightRecord = {
+      signal: controller?.signal,
+      promotedToDemand: !isPrefetch,
+      waitEntry: null,
+      promise: null,
+      promoteToDemand() {
+        if (this.promotedToDemand) return;
+        this.promotedToDemand = true;
+        if (this.waitEntry) {
+          promoteWaitEntry(this.waitEntry);
+        }
+      },
+    };
     const onAbort = () => {
       if (!flightRecord.promotedToDemand) controller.abort();
     };
@@ -357,10 +410,14 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
         attempt += 1;
         const effectiveSignal = controller?.signal ?? null;
         const speculativeSlot = isPrefetch && !flightRecord.promotedToDemand;
-        await acquireSlot(speculativeSlot, effectiveSignal);
+        let slot = null;
         let fetchMs = 0;
         let compileMs = 0;
         try {
+          slot = await acquireSlot(speculativeSlot, effectiveSignal, (entry) => {
+            flightRecord.waitEntry = entry;
+          });
+          flightRecord.waitEntry = null;
           if (effectiveSignal?.aborted) {
             throw new KovaPrefetchLoadError("KW_P2_ROUTE_PREFETCH_ABORTED", partitionId, "aborted before fetch");
           }
@@ -440,13 +497,16 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
           SHARED_COMPILED_CACHE.set(cacheKey, compiledArtifact);
           return { ...compiledArtifact, fetchMs, compileMs, fromCache: false };
         } catch (err) {
+          flightRecord.waitEntry = null;
           if (err?.name === "AbortError" || err?.code === "KW_P2_ROUTE_PREFETCH_ABORTED") {
             telemetry.abortedPrefetches += 1;
             throw new KovaPrefetchLoadError("KW_P2_ROUTE_PREFETCH_ABORTED", partitionId, err.message || "aborted");
           }
           throw err;
         } finally {
-          releaseSlot(speculativeSlot);
+          if (slot) {
+            releaseSlot(slot);
+          }
         }
       }
       throw new KovaPrefetchLoadError("KW_P2_LOAD_EXHAUSTED", partitionId, "exhausted retry budget");
@@ -622,9 +682,21 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
       return { admitted: false, reason: "deferred_until_lcp_settled" };
     }
 
+    const partitionGzipBytes = (pid) => Number(manifest.partitions[pid]?.gzip_bytes || 0);
     const closure = topologicalClosure(partitionId);
-    const unprefetched = closure.filter((pid) => !instanceCache.has(pid) && !prefetchedPartitions.has(pid));
-    const deltaGzip = unprefetched.reduce((sum, pid) => sum + Number(manifest.partitions[pid]?.gzip_bytes || 0), 0);
+    const newlyReserved = [];
+    const sharedReserved = [];
+    for (const pid of closure) {
+      if (instanceCache.has(pid) || completedPrefetchPartitions.has(pid)) {
+        continue;
+      }
+      if (activePrefetchReservations.has(pid)) {
+        sharedReserved.push(pid);
+      } else {
+        newlyReserved.push(pid);
+      }
+    }
+    const deltaGzip = newlyReserved.reduce((sum, pid) => sum + partitionGzipBytes(pid), 0);
 
     if (usedPrefetchGzipBytes + deltaGzip > budget.maxPrefetchGzipBytes) {
       telemetry.prefetchRejected.push({
@@ -636,9 +708,38 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
       return { admitted: false, reason: "prefetch_byte_budget_exceeded" };
     }
 
+    const reservationToken = Symbol(`prefetch:${routeEpoch}:${partitionId}`);
+    const heldPartitions = new Set();
     usedPrefetchGzipBytes += deltaGzip;
-    for (const pid of unprefetched) prefetchedPartitions.add(pid);
+    for (const pid of newlyReserved) {
+      activePrefetchReservations.set(pid, new Set([reservationToken]));
+      heldPartitions.add(pid);
+    }
+    for (const pid of sharedReserved) {
+      activePrefetchReservations.get(pid).add(reservationToken);
+      heldPartitions.add(pid);
+    }
     telemetry.prefetchAdmitted.push({ partitionId, trigger, deltaGzip, totalPrefetchGzip: usedPrefetchGzipBytes });
+
+    const completeReservation = (pid) => {
+      if (!heldPartitions.has(pid)) return;
+      heldPartitions.delete(pid);
+      if (!completedPrefetchPartitions.has(pid)) {
+        completedPrefetchPartitions.add(pid);
+        activePrefetchReservations.delete(pid);
+      }
+    };
+
+    const releaseReservation = (pid) => {
+      if (completedPrefetchPartitions.has(pid)) return;
+      const holders = activePrefetchReservations.get(pid);
+      if (!holders) return;
+      holders.delete(reservationToken);
+      if (holders.size === 0) {
+        activePrefetchReservations.delete(pid);
+        usedPrefetchGzipBytes = Math.max(0, usedPrefetchGzipBytes - partitionGzipBytes(pid));
+      }
+    };
 
     const ctrl = new AbortController();
     if (!routeAbortControllers.has(routeEpoch)) {
@@ -652,6 +753,7 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
           return { admitted: false, reason: "aborted_by_route_change" };
         }
         await fetchAndCompileArtifact(pid, { isPrefetch: true, signal: ctrl.signal });
+        completeReservation(pid);
       }
       if (ctrl.signal.aborted) {
         return { admitted: false, reason: "aborted_by_route_change" };
@@ -664,6 +766,10 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
       throw err;
     } finally {
       routeAbortControllers.get(routeEpoch)?.delete(ctrl);
+      for (const pid of heldPartitions) {
+        releaseReservation(pid);
+      }
+      heldPartitions.clear();
     }
   }
 

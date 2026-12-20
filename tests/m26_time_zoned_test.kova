@@ -1,0 +1,205 @@
+//! M26-B1 zoned time tests: TimeSpan, ZonedDateTime, RFC 3339, and IANA/DST Tzdb.
+
+package m26_time_zoned_test
+
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
+import std.encoding.{ByteString}
+import std.fs.{OsFs}
+import std.time.{TimeSpan, ZonedDateTime, ZonedErr}
+import std.time.civil.{Timestamp}
+import std.time.tzdb.{Tzdb, TzifInput, ZoneLink, compile_tzdb}
+
+fn load_fixture(fs: OsFs, mut inputs: Vec[TzifInput], zone: String, path: String) -> void {
+    let bytes = fs.read_bytes(path, ByteSize.b(1048576)) catch {
+        assert(false)
+        return
+    }
+    defer bytes.drop()
+    let data = ByteString.from_slice(bytes.as_slice())
+    inputs.push(TzifInput { zone: zone, data: data })
+}
+
+fn build_test_tzdb() -> Result[Tzdb, String] {
+    let fs = OsFs.open(".") catch { return Err("failed to open fs") }
+    let mut inputs = Vec[TzifInput].with_capacity(4)
+    defer inputs.drop()
+    load_fixture(fs, mut inputs, "UTC", "tests/dwu/010/fixtures/UTC.tzif")
+    load_fixture(fs, mut inputs, "America/New_York", "tests/dwu/010/fixtures/America_New_York.tzif")
+    load_fixture(fs, mut inputs, "Europe/Berlin", "tests/dwu/010/fixtures/Europe_Berlin.tzif")
+    load_fixture(fs, mut inputs, "Australia/Lord_Howe", "tests/dwu/010/fixtures/Australia_Lord_Howe.tzif")
+
+    let mut links = Vec[ZoneLink].with_capacity(2)
+    defer links.drop()
+    links.push(ZoneLink { alias: "US/Eastern", target: "America/New_York" })
+    links.push(ZoneLink { alias: "Etc/UTC", target: "UTC" })
+
+    let db = compile_tzdb("2026e-rearguard", mut inputs, mut links) catch {
+        return Err("failed to compile tzdb")
+    }
+    return Ok(move db)
+}
+
+fn test_rfc3339_roundtrip_and_validation() -> void {
+    let z = ZonedDateTime.parse_rfc3339("2026-07-15T12:34:56Z") catch { assert(false); return }
+    assert_eq(z.year(), 2026)
+    assert_eq(z.month(), 7)
+    assert_eq(z.day(), 15)
+    assert_eq(z.hour(), 12)
+    assert_eq(z.minute(), 34)
+    assert_eq(z.second(), 56)
+    assert_eq(z.nanosecond(), 0)
+    assert_eq(z.offset_seconds(), 0)
+    assert_eq(z.zone_name, "UTC")
+    assert_eq(z.format_rfc3339(), "2026-07-15T12:34:56Z")
+
+    let plus8 = ZonedDateTime.parse_rfc3339("2026-07-15T20:34:56.123450000+08:00") catch { assert(false); return }
+    assert_eq(plus8.offset_seconds(), 28800)
+    assert_eq(plus8.zone_name, "+08:00")
+    assert_eq(plus8.nanosecond(), 123450000)
+    assert_eq(plus8.format_rfc3339(), "2026-07-15T20:34:56.12345+08:00")
+    assert_eq(plus8.timestamp.epoch_s(), z.timestamp.epoch_s())
+
+    let minus5 = ZonedDateTime.parse_rfc3339("2026-01-15T07:30:00.5-05:00") catch { assert(false); return }
+    assert_eq(minus5.offset_seconds(), -18000)
+    assert_eq(minus5.zone_name, "-05:00")
+    assert_eq(minus5.nanosecond(), 500000000)
+    assert_eq(minus5.format_rfc3339(), "2026-01-15T07:30:00.5-05:00")
+
+    // Lowercase 't'/'z' and explicit '+00:00' normalize cleanly to UTC.
+    let lower_z = ZonedDateTime.parse_rfc3339("2026-07-15t12:34:56z") catch { assert(false); return }
+    assert_eq(lower_z.zone_name, "UTC")
+    assert_eq(lower_z.format_rfc3339(), "2026-07-15T12:34:56Z")
+    let plus0 = ZonedDateTime.parse_rfc3339("2026-07-15T12:34:56+00:00") catch { assert(false); return }
+    assert_eq(plus0.zone_name, "UTC")
+    assert_eq(plus0.format_rfc3339(), "2026-07-15T12:34:56Z")
+
+    // Valid leap day (divisible by 4 and 400).
+    let leap2024 = ZonedDateTime.parse_rfc3339("2024-02-29T23:59:59Z") catch { assert(false); return }
+    assert_eq(leap2024.format_rfc3339(), "2024-02-29T23:59:59Z")
+    let leap2000 = ZonedDateTime.parse_rfc3339("2000-02-29T00:00:00Z") catch { assert(false); return }
+    assert_eq(leap2000.format_rfc3339(), "2000-02-29T00:00:00Z")
+
+    // Invalid dates, times, offsets, and syntax must be rejected.
+    assert(match ZonedDateTime.parse_rfc3339("2023-02-29T00:00:00Z") { Err(ZonedErr.InvalidDate) => true, _ => false })
+    assert(match ZonedDateTime.parse_rfc3339("1900-02-29T00:00:00Z") { Err(ZonedErr.InvalidDate) => true, _ => false })
+    assert(match ZonedDateTime.parse_rfc3339("2026-04-31T00:00:00Z") { Err(ZonedErr.InvalidDate) => true, _ => false })
+    assert(match ZonedDateTime.parse_rfc3339("2026-13-01T00:00:00Z") { Err(ZonedErr.InvalidDate) => true, _ => false })
+    assert(match ZonedDateTime.parse_rfc3339("2026-01-01T24:00:00Z") { Err(ZonedErr.InvalidTime) => true, _ => false })
+    assert(match ZonedDateTime.parse_rfc3339("2026-01-01T00:60:00Z") { Err(ZonedErr.InvalidTime) => true, _ => false })
+    assert(match ZonedDateTime.parse_rfc3339("2026-01-01T00:00:00+24:00") { Err(ZonedErr.InvalidOffset) => true, _ => false })
+    assert(match ZonedDateTime.parse_rfc3339("2026-01-01T00:00:00-00:00") { Err(ZonedErr.UnknownOffset) => true, _ => false })
+    assert(match ZonedDateTime.parse_rfc3339("2026-01-01T00:00:00.") { Err(ZonedErr.InvalidSyntax) => true, _ => false })
+    assert(match ZonedDateTime.parse_rfc3339("not-a-timestamp") { Err(ZonedErr.InvalidSyntax) => true, _ => false })
+}
+
+fn test_timespan_and_arithmetic() -> void {
+    assert_eq(TimeSpan.days(2).total_seconds(), 172800)
+    assert_eq(TimeSpan.hours(3).total_seconds(), 10800)
+    assert_eq(TimeSpan.minutes(45).total_seconds(), 2700)
+    assert_eq(TimeSpan.seconds(30).total_seconds(), 30)
+    assert_eq(TimeSpan.new(1, 2, 3, 4, 0).total_seconds(), 93784)
+    assert_eq(TimeSpan.new(1, 2, 3, 4, 0).negate().total_seconds(), -93784)
+
+    let epoch = ZonedDateTime.utc(Timestamp.from_secs(0))
+    assert_eq(epoch.format_rfc3339(), "1970-01-01T00:00:00Z")
+
+    let plus_span = epoch.add_span(TimeSpan.new(1, 2, 3, 4, 250000000))
+    assert_eq(plus_span.format_rfc3339(), "1970-01-02T02:03:04.25Z")
+    assert_eq(plus_span.diff_seconds(epoch), 93784)
+    assert_eq(epoch.diff_seconds(plus_span), -93784)
+
+    // Negative nanosecond borrow across second boundary.
+    let sub_nano = plus_span.add_span(TimeSpan.nanos(-500000000))
+    assert_eq(sub_nano.format_rfc3339(), "1970-01-02T02:03:03.75Z")
+    // Subsecond difference of 0.5s truncates toward zero.
+    assert_eq(plus_span.diff_seconds(sub_nano), 0)
+    assert_eq(sub_nano.diff_seconds(plus_span), 0)
+
+    // checked_add_seconds normal and overflow.
+    let next_hour = epoch.checked_add_seconds(3600) catch { assert(false); return }
+    assert_eq(next_hour.format_rfc3339(), "1970-01-01T01:00:00Z")
+    let max_ts = ZonedDateTime.utc(Timestamp.from_secs(9223372036854775800))
+    assert(match max_ts.checked_add_seconds(100) { Err(ZonedErr.Overflow) => true, _ => false })
+
+    // start_of_day preserves offset and zone_name.
+    let local = ZonedDateTime.parse_rfc3339("2026-07-15T20:34:56.789+08:00") catch { assert(false); return }
+    let sod = local.start_of_day()
+    assert_eq(sod.format_rfc3339(), "2026-07-15T00:00:00+08:00")
+    assert_eq(sod.zone_name, "+08:00")
+    assert_eq(local.diff_seconds(sod), 20 * 3600 + 34 * 60 + 56)
+}
+
+fn test_tzdb_dst_and_conversions() -> void {
+    let mut db = build_test_tzdb() catch { assert(false); return }
+    defer db.drop()
+
+    // Winter in New York (EST, UTC-5) vs Berlin (CET, UTC+1) vs Lord Howe (LHDT, UTC+11).
+    let winter_utc = ZonedDateTime.parse_rfc3339("2026-01-15T12:00:00Z") catch { assert(false); return }
+    let ny_winter = winter_utc.in_timezone(mut db, "America/New_York") catch { assert(false); return }
+    assert_eq(ny_winter.zone_name, "America/New_York")
+    assert_eq(ny_winter.offset_seconds(), -18000)
+    assert_eq(ny_winter.format_rfc3339(), "2026-01-15T07:00:00-05:00")
+    assert_eq(ny_winter.diff_seconds(winter_utc), 0)
+
+    // Link alias resolves cleanly.
+    let ny_alias = winter_utc.in_timezone(mut db, "US/Eastern") catch { assert(false); return }
+    assert_eq(ny_alias.zone_name, "America/New_York")
+    assert_eq(ny_alias.format_rfc3339(), "2026-01-15T07:00:00-05:00")
+
+    let berlin_winter = ny_winter.in_timezone(mut db, "Europe/Berlin") catch { assert(false); return }
+    assert_eq(berlin_winter.offset_seconds(), 3600)
+    assert_eq(berlin_winter.format_rfc3339(), "2026-01-15T13:00:00+01:00")
+
+    let lh_summer = winter_utc.in_timezone(mut db, "Australia/Lord_Howe") catch { assert(false); return }
+    assert_eq(lh_summer.offset_seconds(), 39600)
+    assert_eq(lh_summer.format_rfc3339(), "2026-01-15T23:00:00+11:00")
+
+    // Summer in Northern Hemisphere: NY EDT (-04:00), Berlin CEST (+02:00), Lord Howe standard (+10:30).
+    let summer_utc = ZonedDateTime.parse_rfc3339("2026-07-15T12:00:00Z") catch { assert(false); return }
+    let ny_summer = ZonedDateTime.from_timestamp(summer_utc.timestamp, mut db, "America/New_York") catch { assert(false); return }
+    assert_eq(ny_summer.offset_seconds(), -14400)
+    assert_eq(ny_summer.format_rfc3339(), "2026-07-15T08:00:00-04:00")
+
+    let berlin_summer = summer_utc.in_timezone(mut db, "Europe/Berlin") catch { assert(false); return }
+    assert_eq(berlin_summer.offset_seconds(), 7200)
+    assert_eq(berlin_summer.format_rfc3339(), "2026-07-15T14:00:00+02:00")
+
+    let lh_winter = summer_utc.in_timezone(mut db, "Australia/Lord_Howe") catch { assert(false); return }
+    assert_eq(lh_winter.offset_seconds(), 37800)
+    assert_eq(lh_winter.format_rfc3339(), "2026-07-15T22:30:00+10:30")
+
+    // Spring-forward DST transition in America/New_York: 2026-03-08 06:59:59Z -> 07:00:00Z.
+    let pre_spring = ZonedDateTime.parse_rfc3339("2026-03-08T06:59:59Z") catch { assert(false); return }
+    let ny_pre = pre_spring.in_timezone(mut db, "America/New_York") catch { assert(false); return }
+    assert_eq(ny_pre.format_rfc3339(), "2026-03-08T01:59:59-05:00")
+    let ny_post = ny_pre.add_span_in_tz(TimeSpan.seconds(1), mut db) catch { assert(false); return }
+    assert_eq(ny_post.format_rfc3339(), "2026-03-08T03:00:00-04:00")
+    assert_eq(ny_post.diff_seconds(ny_pre), 1)
+
+    // Fall-back DST transition in America/New_York: 2026-11-01 05:59:59Z -> 06:00:00Z.
+    let pre_fall = ZonedDateTime.parse_rfc3339("2026-11-01T05:59:59Z") catch { assert(false); return }
+    let ny_fall_pre = pre_fall.in_timezone(mut db, "America/New_York") catch { assert(false); return }
+    assert_eq(ny_fall_pre.format_rfc3339(), "2026-11-01T01:59:59-04:00")
+    let ny_fall_post = ny_fall_pre.add_span_in_tz(TimeSpan.seconds(1), mut db) catch { assert(false); return }
+    assert_eq(ny_fall_post.format_rfc3339(), "2026-11-01T01:00:00-05:00")
+    assert_eq(ny_fall_post.diff_seconds(ny_fall_pre), 1)
+
+    // start_of_day_in_tz on DST transition day resolves cleanly to EST midnight (-05:00).
+    let sod_dst = ny_post.start_of_day_in_tz(mut db) catch { assert(false); return }
+    assert_eq(sod_dst.format_rfc3339(), "2026-03-08T00:00:00-05:00")
+
+    // Unknown zone returns ZonedErr.UnknownZone.
+    assert(match winter_utc.in_timezone(mut db, "Mars/Olympus_Mons") {
+        Err(ZonedErr.UnknownZone) => true,
+        _ => false,
+    })
+}
+
+fn main() -> i64 {
+    test_rfc3339_roundtrip_and_validation()
+    test_timespan_and_arithmetic()
+    test_tzdb_dst_and_conversions()
+    println("M26 time zoned + TimeSpan + RFC3339 + DST PASS")
+    return 0
+}

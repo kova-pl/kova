@@ -545,7 +545,7 @@ pub fn csv_scan_fields(input: []u8, scratch: []mut u8, opts: CsvReadOptions,
     let mut reader = CsvReader.create(opts)
     let mut records = 0
     while true {
-        let tok = try reader.next_token(input, scratch)
+        let tok = reader.next_token(input, scratch)?
         match tok.kind {
             .Field => {
                 let slice: []u8 = if tok.from_scratch {
@@ -1114,7 +1114,7 @@ pub fn csv_encode_rows[T](rows: []T, opts: CsvWriteOptions) -> Result[String, Cs
     if opts.include_header {
         let mut col_idx = 0
         comptime for field in meta.serialize_shape[T]() {
-            comptime if field.skipped == 0 {
+            comptime if !field.skipped {
                 if field.wire_name != "" {
                     if col_idx > 0 { out = out + sep }
                     out = out + csv_escape_field(field.wire_name, opts)
@@ -1130,7 +1130,7 @@ pub fn csv_encode_rows[T](rows: []T, opts: CsvWriteOptions) -> Result[String, Cs
         let raw_json = config_encode_wire[T](rows[r])
         let mut col_idx = 0
         comptime for field in meta.serialize_shape[T]() {
-            comptime if field.skipped == 0 {
+            comptime if !field.skipped {
                 if field.wire_name != "" {
                     let cell = csv_json_field_cell(raw_json, field.wire_name) catch {
                         return Err(csv_err(CsvErrKind.InvalidRowJson, 0, 0, r + 1, col_idx + 1, r,
@@ -1166,7 +1166,7 @@ pub fn csv_decode_rows[T](text: String, opts: CsvReadOptions) -> Result[Vec[T], 
         return Err(csv_err(CsvErrKind.MissingHeaderRow, 0, 0, 1, 1, 0,
             "typed CSV decoding requires `has_header: true`"))
     }
-    let table = try csv_parse_table(text, opts)
+    let table = csv_parse_table(text, opts)?
     let mut results = Vec[T].new()
     let Some(hdr) = table.header_row() else {
         return Ok(results)
@@ -1180,8 +1180,8 @@ pub fn csv_decode_rows[T](text: String, opts: CsvReadOptions) -> Result[Vec[T], 
         let hdr_name = hdr_cell.text
         let mut matched_wire = ""
         comptime for field in meta.deserialize_shape[T]() {
-            comptime if field.is_pub == 1 {
-                comptime if field.skipped == 0 {
+            comptime if field.is_pub {
+                comptime if !field.skipped {
                     if field.wire_name != "" && matched_wire == "" && (hdr_name == field.wire_name || csv_alias_matches(hdr_name, field.aliases_json)) {
                         matched_wire = field.wire_name
                     }
@@ -1218,13 +1218,13 @@ pub fn csv_decode_rows[T](text: String, opts: CsvReadOptions) -> Result[Vec[T], 
             let hdr_name = hdr.get(c) ?? ""
             let Some(cell) = row.cell_at(c) else { break }
             comptime for field in meta.deserialize_shape[T]() {
-                comptime if field.is_pub == 1 {
-                    comptime if field.skipped == 0 {
+                comptime if field.is_pub {
+                    comptime if !field.skipped {
                         if field.wire_name != "" && (hdr_name == field.wire_name || csv_alias_matches(hdr_name, field.aliases_json)) {
                             if opts.empty_as_null && !cell.quoted && cell.text == "" {
-                                comptime if field.optional == 1 {
+                                comptime if field.optional {
                                     layer = layer.set(field.wire_name, ConfigValue.Null)
-                                } else comptime if field.has_default == 0 {
+                                } else comptime if !field.has_default {
                                     layer = layer.set(field.wire_name, ConfigValue.Text(""))
                                 }
                             } else if csv_looks_like_json_composite(field.type_name, cell.text) {

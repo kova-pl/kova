@@ -56,9 +56,7 @@ def read(path: Path) -> str:
 class Case(unittest.TestCase):
 
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(
-            prefix='keel-pipeline-py-', ignore_cleanup_errors=(os.name == "nt")
-        )
+        self.tmp = tempfile.TemporaryDirectory(prefix='keel-pipeline-py-')
         self.work = Path(self.tmp.name)
         self.source_dir = self.work
         self.executable = compiler()
@@ -97,7 +95,12 @@ class Case(unittest.TestCase):
         result = self.invoke(['check', path, '--format=json'])
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout.strip().count('\n'), 0, result.stdout)
-        return (result, json.loads(result.stdout))
+        report = json.loads(result.stdout)
+        self.assertEqual(report["command"], "check", report)
+        self.assertEqual(len(report["targets"]), 1, report)
+        target = report["targets"][0]
+        self.assertEqual(target["status"], "fail", report)
+        return (result, target)
 
     def diagnostic_codes(self, path: Path) -> set[str]:
         _, report = self.diagnostics(path)
@@ -197,10 +200,10 @@ class PhaseEvidenceTests(Case):
         syntax = self.ok(['check', source, '--syntax-only'])
         self.assertEqual(syntax.stdout, '')
         run, report = self.diagnostics(source)
-        self.assertEqual(report['error_count'], 1)
+        self.assertEqual(len(report['diagnostics']), 1)
         diagnostic = report['diagnostics'][0]
         self.assertEqual(diagnostic['code'], 'E0202')
-        self.assertEqual((diagnostic['file'], diagnostic['line'], diagnostic['col']), ('type.kova', 1, 27))
+        self.assertEqual((diagnostic['file'], diagnostic['line'], diagnostic['col']), (str(source.resolve()), 1, 27))
         self.assertIn('expected i64, found bool', diagnostic['message'])
         binary = self.work / 'type-bin'
         result = self.invoke(['build', source, '-o', binary])
@@ -263,13 +266,13 @@ class FailureLocationTests(Case):
         safe = self.source('ptr_safe.kova', 'fn load(address: i64) -> i64 { return unsafe { ptr_load[i64](address, 0) } }\n')
         result = self.invoke(['check', safe, '--format=json'])
         self.assertEqual(result.returncode, 0, f'{result.stdout}{result.stderr}')
-        self.assertEqual(json.loads(result.stdout)['error_count'], 0)
+        self.assertEqual(json.loads(result.stdout)['targets'][0]['diagnostics'], [])
 
     def test_enum_alias_patterns_cover_the_underlying_enum(self) -> None:
         source = self.source('enum_alias_match.kova', 'enum Choice { A, B }\ntype Alias = Choice\nfn choose(c: Choice) -> i64 { return match c { Alias.A => 1, Alias.B => 2 } }\n')
         result = self.invoke(['check', source, '--format=json'])
         self.assertNotEqual(result.returncode, 0)
-        codes = {item['code'] for item in json.loads(result.stdout)['diagnostics']}
+        codes = {item['code'] for item in json.loads(result.stdout)['targets'][0]['diagnostics']}
         self.assertIn('E0844', codes)
 
     def test_hardening_fixture_diagnostics_preserve_site_text(self) -> None:
@@ -715,7 +718,7 @@ class EffectAndOwnershipTests(Case):
 class AdditionalContractTests(Case):
 
     def test_try_in_defer_current_diagnostic(self) -> None:
-        source = self.source('try-in-defer.kova', 'enum E { Fail }\nfn fallible() -> Result[i64, E] { return Ok(1) }\nfn test_bad() -> Result[void, E] {\n    defer { let _x = try fallible() }\n    return Ok(void)\n}\n')
+        source = self.source('try-in-defer.kova', 'enum E { Fail }\nfn fallible() -> Result[i64, E] { return Ok(1) }\nfn test_bad() -> Result[void, E] {\n    defer { let _x = fallible()? }\n    return Ok(void)\n}\n')
         self.assertIn('E0205', self.diagnostic_codes(source))
 
     def test_placement_and_context_diagnostic_matrix(self) -> None:
@@ -808,7 +811,7 @@ class AnnotationContractTests(Case):
         self.assertNotEqual(result.returncode, 0)
         report = json.loads(result.stdout)
         self.assertEqual(sum((item['code'] == 'E0809' for item in report['diagnostics'])), 3)
-        deprecated = [item for item in report['diagnostics'] if item['code'] == 'deprecated']
+        deprecated = [item for item in report['diagnostics'] if item['code'] == 'W0110']
         self.assertEqual(len(deprecated), 1)
         self.assertEqual(deprecated[0]['severity'], 'warning')
         self.assertIn('since 1.0', deprecated[0]['message'])

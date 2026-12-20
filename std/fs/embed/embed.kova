@@ -7,7 +7,7 @@
 package std.fs.embed
 
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import std.collections.{HashMap, Vec}
 import std.fs.capability.{
     FsErr,
     Dir,
@@ -184,13 +184,22 @@ fn embed_name(path: String) -> String {
     return path
 }
 
-fn embed_find(nodes: []EmbedNode, path: String) -> Option[i64] {
-    let mut index = 0
-    while index < nodes.len() {
-        if nodes[index].path == path {
-            return Some(index)
+// Binary-searches `nodes` by normalized path.
+// Precondition: `nodes` must already be sorted in ascending `embed_text_less` order.
+fn embed_find_sorted(nodes: []EmbedNode, path: String) -> Option[i64] {
+    let mut low = 0
+    let mut high = nodes.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let candidate = nodes[mid].path
+        if candidate == path {
+            return Some(mid)
         }
-        index += 1
+        if embed_text_less(candidate, path) {
+            low = mid + 1
+        } else {
+            high = mid
+        }
     }
     return None
 }
@@ -243,11 +252,15 @@ fn embed_offset(offset: u64) -> Result[i64, FsErr] {
 @unique
 pub struct EmbedFsBuilder {
     entries: Vec[EmbedEntry],
+    seen_paths: HashMap[String, FileKind],
 }
 
 impl EmbedFsBuilder {
     pub fn new() -> EmbedFsBuilder {
-        return EmbedFsBuilder { entries: Vec[EmbedEntry].new() }
+        return EmbedFsBuilder {
+            entries: Vec[EmbedEntry].new(),
+            seen_paths: HashMap[String, FileKind].new(),
+        }
     }
 
     pub fn create() -> EmbedFsBuilder { return EmbedFsBuilder.new() }
@@ -268,7 +281,7 @@ impl EmbedFsBuilder {
         if relative == "." && entry.kind != FileKind.Directory {
             return Err(FsErr.InvalidPath)
         }
-        if embed_find_entries(self.entries.as_slice(), relative) {
+        if self.seen_paths.contains(relative) {
             return Err(FsErr.AlreadyExists)
         }
         let normalized = EmbedEntry {
@@ -279,21 +292,35 @@ impl EmbedFsBuilder {
         if self.entries.try_reserve(1).is_err() {
             return Err(FsErr.LimitExceeded)
         }
+        if self.seen_paths.try_reserve(1).is_err() {
+            return Err(FsErr.LimitExceeded)
+        }
+        match self.seen_paths.insert_reserved(relative, entry.kind) {
+            Ok(_) => {},
+            Err(_) => { return Err(FsErr.LimitExceeded) },
+        }
         self.entries.push(normalized)
         return Ok(void)
     }
 
     pub fn build(move self) -> Result[EmbedFs, FsErr] {
-        let EmbedFsBuilder { entries: move owned_entries,..} = move self
+        let EmbedFsBuilder {
+            entries: move owned_entries,
+            seen_paths: move owned_seen_paths,
+            ..,
+        } = move self
         let mut entries = move owned_entries
-        let built = embed_build_nodes(entries.as_slice())
+        let mut seen_paths = move owned_seen_paths
+        let built = embed_build_nodes(entries.as_slice(), mut seen_paths)
         let nodes = match built {
             Ok(move value) => value,
             Err(error) => {
+                seen_paths.drop()
                 entries.drop()
                 return Err(error)
             },
         }
+        seen_paths.drop()
         entries.drop()
         let issuer = match embed_issuer() {
             Ok(value) => value,
@@ -328,16 +355,25 @@ impl EmbedFsBuilder {
 
 impl Drop for EmbedFsBuilder {
     fn drop(move self) -> void {
-        self.entries.drop()
+        let EmbedFsBuilder {
+            entries: move entries,
+            seen_paths: move seen_paths,
+            ..,
+        } = move self
+        entries.drop()
+        seen_paths.drop()
     }
 }
 
-fn embed_build_nodes(entries: []EmbedEntry) -> Result[Vec[EmbedNode], FsErr] {
+fn embed_build_nodes(
+    entries: []EmbedEntry,
+    mut path_kinds: HashMap[String, FileKind],
+) -> Result[Vec[EmbedNode], FsErr] {
     let mut nodes = match Vec[EmbedNode].try_with_capacity(entries.len()) {
         Ok(move value) => value,
         Err(_) => { return Err(FsErr.LimitExceeded) },
     }
-    match embed_populate_nodes(entries, mut nodes) {
+    match embed_populate_nodes(entries, mut nodes, mut path_kinds) {
         Ok(_) => { return Ok(nodes) },
         Err(error) => {
             nodes.drop()
@@ -346,7 +382,11 @@ fn embed_build_nodes(entries: []EmbedEntry) -> Result[Vec[EmbedNode], FsErr] {
     }
 }
 
-fn embed_populate_nodes(entries: []EmbedEntry, mut nodes: Vec[EmbedNode]) -> Result[void, FsErr] {
+fn embed_populate_nodes(
+    entries: []EmbedEntry,
+    mut nodes: Vec[EmbedNode],
+    mut path_kinds: HashMap[String, FileKind],
+) -> Result[void, FsErr] {
     let mut index = 0
     while index < entries.len() {
         let entry = entries[index]
@@ -356,21 +396,25 @@ fn embed_populate_nodes(entries: []EmbedEntry, mut nodes: Vec[EmbedNode]) -> Res
         index += 1
     }
 
+    // Before sorting, `nodes` is in insertion order; resolve and synthesize
+    // parent directories through `path_kinds` rather than binary-searching.
     let explicit_count = nodes.len()
     index = 0
     while index < explicit_count {
         let node = nodes.index_get(index)
-        embed_add_parents(mut nodes, node.path)?
+        embed_add_parents(mut nodes, mut path_kinds, node.path)?
         index += 1
     }
 
+    // Sort `nodes` in ascending `embed_text_less` order so parent resolution
+    // and runtime `EmbedFs.node_index` can binary-search via `embed_find_sorted`.
     nodes.sort_by(embed_node_less)
     index = 0
     while index < nodes.len() {
         let mut node = nodes.index_get(index)
         let parent = embed_parent(node.path)
         if parent != "." {
-            node.parent_index = match embed_find(nodes.as_slice(), parent) {
+            node.parent_index = match embed_find_sorted(nodes.as_slice(), parent) {
                 Some(value) => value,
                 None => { return Err(FsErr.Other) },
             }
@@ -382,7 +426,11 @@ fn embed_populate_nodes(entries: []EmbedEntry, mut nodes: Vec[EmbedNode]) -> Res
     return Ok(void)
 }
 
-fn embed_add_parents(mut nodes: Vec[EmbedNode], path: String) -> Result[void, FsErr] {
+fn embed_add_parents(
+    mut nodes: Vec[EmbedNode],
+    mut path_kinds: HashMap[String, FileKind],
+    path: String,
+) -> Result[void, FsErr] {
     let size = embed_text_len(path)
     let mut index = 0
     while index < size {
@@ -392,34 +440,28 @@ fn embed_add_parents(mut nodes: Vec[EmbedNode], path: String) -> Result[void, Fs
         }
         let parent = embed_text_slice(path, 0, index)
         if embed_text_len(parent) != index { return Err(FsErr.LimitExceeded) }
-        let existing = embed_find(nodes.as_slice(), parent)
-        match existing {
-            Some(parent_index) => {
-                let node = nodes.index_get(parent_index)
-                if node.kind != FileKind.Directory {
+        match path_kinds.get(parent) {
+            Some(kind_slice) => {
+                if kind_slice[0] != FileKind.Directory {
                     return Err(FsErr.NotADirectory)
                 }
             },
             None => {
+                if path_kinds.try_reserve(1).is_err() {
+                    return Err(FsErr.LimitExceeded)
+                }
                 if !embed_push_node(mut nodes, parent, FileKind.Directory, "") {
                     return Err(FsErr.LimitExceeded)
+                }
+                match path_kinds.insert_reserved(parent, FileKind.Directory) {
+                    Ok(_) => {},
+                    Err(_) => { return Err(FsErr.LimitExceeded) },
                 }
             },
         }
         index += 1
     }
     return Ok(void)
-}
-
-fn embed_find_entries(entries: []EmbedEntry, path: String) -> bool {
-    let mut index = 0
-    while index < entries.len() {
-        if entries[index].path == path {
-            return true
-        }
-        index += 1
-    }
-    return false
 }
 
 fn embed_node_less(left: EmbedNode, right: EmbedNode) -> bool {
@@ -554,7 +596,7 @@ impl EmbedFs {
         if path == "." {
             return Ok(-1)
         }
-        return match embed_find(self.nodes.as_slice(), path) {
+        return match embed_find_sorted(self.nodes.as_slice(), path) {
             Some(index) => Ok(index),
             None => Err(FsErr.NotFound),
         }

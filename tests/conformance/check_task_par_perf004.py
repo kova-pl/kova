@@ -43,7 +43,7 @@ def diagnostics(compiler, enabled):
         if result.returncode:
             logs = errors.read_text() + "\n" + report.read_text()
             raise SystemExit("\n".join(logs.splitlines()[-80:]))
-        items = json.loads(report.read_text())["diagnostics"]
+        items = json.loads(report.read_text())["targets"][0]["diagnostics"]
 
     locations = Counter()
     for item in items:

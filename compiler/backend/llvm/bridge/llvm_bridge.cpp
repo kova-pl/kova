@@ -1,19 +1,22 @@
 #include "llvm_bridge.h"
+#include "pir_lower_internal.h"
 #include <hotpatch_reloc_core.h>
 
 #include <lld/Common/Driver.h>
-#include <llvm-c/Analysis.h>
-#include <llvm-c/Core.h>
-#include <llvm-c/DebugInfo.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/StringMap.h>
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/BinaryFormat/Magic.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/PatternMatch.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/DiagnosticPrinter.h>
 #include <llvm/IR/LLVMContext.h>
@@ -46,13 +49,10 @@
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/Compression.h>
 #include <llvm/Support/JSON.h>
-#include <llvm/Transforms/Coroutines/CoroCleanup.h>
-#include <llvm/Transforms/Coroutines/CoroEarly.h>
-#include <llvm/Transforms/Coroutines/CoroElide.h>
-#include <llvm/Transforms/Coroutines/CoroSplit.h>
 #include <llvm/Transforms/Instrumentation/AddressSanitizer.h>
 #include <llvm/Transforms/Instrumentation/ThreadSanitizer.h>
 #include <llvm/Transforms/IPO/GlobalDCE.h>
+#include <llvm/Transforms/IPO/MergeFunctions.h>
 #include <llvm/Transforms/IPO/ThinLTOBitcodeWriter.h>
 #include <llvm/Transforms/Utils/AssignGUID.h>
 #include <llvm/Transforms/Utils/CanonicalizeAliases.h>
@@ -72,6 +72,7 @@
 #include <utility>
 #include <vector>
 
+#include <llvm/Config/llvm-config.h>
 #ifdef _WIN32
 #include <llvm/Support/ConvertUTF.h>
 #include <windows.h>
@@ -84,6 +85,24 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unordered_map>
+#if (defined(__APPLE__) && defined(LLVM_BUILD_LLVM_DYLIB)) || defined(KEEL_LLVM_BRIDGE_HAS_ORCJIT)
+#define KEEL_LLVM_BRIDGE_HAS_ORC_JIT_RUN 1
+#include <llvm/BinaryFormat/ELF.h>
+#include <llvm/BinaryFormat/MachO.h>
+#include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
+#include <llvm/ExecutionEngine/Orc/LLJIT.h>
+#include <llvm/Object/ELFObjectFile.h>
+#include <llvm/Object/MachO.h>
+#include <llvm/Object/ObjectFile.h>
+#include <climits>
+#include <cstdio>
+#include <dlfcn.h>
+#include <sys/wait.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <mach-o/nlist.h>
+#endif
+#endif
 #endif
 #include <pthread.h>
 #include <unistd.h>
@@ -107,7 +126,7 @@ LLD_HAS_DRIVER(elf)
 #endif
 
 struct keel_llvm_bridge_cgu {
-    enum class State { Created, Building, Loaded, Optimized, Finished };
+    enum class State { Created, Loaded, Optimized, Finished };
     State state = State::Created;
     std::string triple;
     std::string data_layout;
@@ -125,173 +144,6 @@ namespace {
 using Status = keel_llvm_bridge_status;
 using Error = keel_llvm_bridge_error;
 using State = keel_llvm_bridge_cgu::State;
-
-char* print_module_ir(const keel_llvm_bridge_cgu* cgu, size_t* size);
-char* print_owned_module(LLVMModuleRef module, size_t* size);
-
-LLVMModuleRef create_inspection_module(LLVMContextRef context, const char* triple, const char* layout) {
-    auto parsed = llvm::DataLayout::parse(layout);
-    if (!parsed) {
-        llvm::consumeError(parsed.takeError());
-        return nullptr;
-    }
-    auto module = std::make_unique<llvm::Module>("<llvm bridge>", *llvm::unwrap(context));
-    module->setTargetTriple(llvm::Triple(llvm::Triple::normalize(triple)));
-    module->setDataLayout(*parsed);
-    return llvm::wrap(module.release());
-}
-
-LLVMMetadataRef distinct_metadata(LLVMContextRef context, LLVMMetadataRef* items, size_t count) {
-    llvm::SmallVector<llvm::Metadata*, 8> operands;
-    for (auto item : llvm::ArrayRef(items, count))
-        operands.push_back(llvm::unwrap(item));
-    return llvm::wrap(llvm::MDTuple::getDistinct(*llvm::unwrap(context), operands));
-}
-
-LLVMValueRef build_aggregate_value(LLVMBuilderRef builder, LLVMValueRef aggregate, LLVMValueRef inserted,
-                                   const unsigned* indices, size_t count) {
-    auto path = llvm::ArrayRef(indices, count);
-    auto* value = llvm::unwrap(aggregate);
-    if (inserted)
-        return llvm::wrap(llvm::unwrap(builder)->Insert(llvm::InsertValueInst::Create(value, llvm::unwrap(inserted), path)));
-    return llvm::wrap(llvm::unwrap(builder)->Insert(llvm::ExtractValueInst::Create(value, path)));
-}
-
-// Append new fields to preserve older ModuleApi prefixes.
-// Version 1 ends at add_module_flag and version 2 ends at dispose_message.
-struct ModuleApi {
-    decltype(&LLVMGetModuleContext) module_context = &LLVMGetModuleContext;
-    decltype(&LLVMIntTypeInContext) int_type = &LLVMIntTypeInContext;
-    decltype(&LLVMVoidTypeInContext) void_type = &LLVMVoidTypeInContext;
-    decltype(&LLVMPointerTypeInContext) pointer_type = &LLVMPointerTypeInContext;
-    decltype(&LLVMFunctionType) function_type = &LLVMFunctionType;
-    decltype(&LLVMAddFunction) add_function = &LLVMAddFunction;
-    decltype(&LLVMSetLinkage) set_linkage = &LLVMSetLinkage;
-    decltype(&LLVMSetVisibility) set_visibility = &LLVMSetVisibility;
-    decltype(&LLVMSetDLLStorageClass) set_dll_storage = &LLVMSetDLLStorageClass;
-    decltype(&LLVMCreateBuilderInContext) create_builder = &LLVMCreateBuilderInContext;
-    decltype(&LLVMDisposeBuilder) dispose_builder = &LLVMDisposeBuilder;
-    decltype(&LLVMAppendBasicBlockInContext) append_block = &LLVMAppendBasicBlockInContext;
-    decltype(&LLVMPositionBuilderAtEnd) position_builder = &LLVMPositionBuilderAtEnd;
-    decltype(&LLVMGetParam) get_param = &LLVMGetParam;
-    decltype(&LLVMConstInt) const_int = &LLVMConstInt;
-    decltype(&LLVMBuildAnd) build_and = &LLVMBuildAnd;
-    decltype(&LLVMBuildOr) build_or = &LLVMBuildOr;
-    decltype(&LLVMBuildXor) build_xor = &LLVMBuildXor;
-    decltype(&LLVMBuildRet) build_ret = &LLVMBuildRet;
-    decltype(&LLVMBuildCall2) build_call = &LLVMBuildCall2;
-    decltype(&LLVMBuildTrunc) build_trunc = &LLVMBuildTrunc;
-    decltype(&LLVMGetEnumAttributeKindForName) enum_attr_kind = &LLVMGetEnumAttributeKindForName;
-    decltype(&LLVMCreateEnumAttribute) enum_attr = &LLVMCreateEnumAttribute;
-    decltype(&LLVMCreateStringAttribute) string_attr = &LLVMCreateStringAttribute;
-    decltype(&LLVMAddAttributeAtIndex) add_attr = &LLVMAddAttributeAtIndex;
-    decltype(&LLVMMDStringInContext2) metadata_string = &LLVMMDStringInContext2;
-    decltype(&LLVMAddModuleFlag) add_module_flag = &LLVMAddModuleFlag;
-    decltype(&print_module_ir) print_ir = &print_module_ir;
-    decltype(&LLVMDisposeMessage) dispose_message = &LLVMDisposeMessage;
-    decltype(&LLVMTypeOf) type_of = &LLVMTypeOf;
-    decltype(&LLVMSetValueName2) value_name = &LLVMSetValueName2;
-    decltype(&LLVMFloatTypeInContext) floating = &LLVMFloatTypeInContext;
-    decltype(&LLVMDoubleTypeInContext) double_type = &LLVMDoubleTypeInContext;
-    decltype(&LLVMArrayType2) array_type = &LLVMArrayType2;
-    decltype(&LLVMStructTypeInContext) struct_type = &LLVMStructTypeInContext;
-    decltype(&LLVMStructCreateNamed) named_struct = &LLVMStructCreateNamed;
-    decltype(&LLVMStructSetBody) struct_body = &LLVMStructSetBody;
-    decltype(&LLVMGlobalGetValueType) function_value_type = &LLVMGlobalGetValueType;
-    decltype(&LLVMAddGlobal) global_variable = &LLVMAddGlobal;
-    decltype(&LLVMSetInitializer) initializer = &LLVMSetInitializer;
-    decltype(&LLVMSetGlobalConstant) global_constant = &LLVMSetGlobalConstant;
-    decltype(&LLVMSetUnnamedAddress) unnamed = &LLVMSetUnnamedAddress;
-    decltype(&LLVMSetThreadLocalMode) tls = &LLVMSetThreadLocalMode;
-    decltype(&LLVMSetSection) section = &LLVMSetSection;
-    decltype(&LLVMSetAlignment) alignment = &LLVMSetAlignment;
-    decltype(&LLVMSetFunctionCallConv) function_cc = &LLVMSetFunctionCallConv;
-    decltype(&LLVMSetInstructionCallConv) call_cc = &LLVMSetInstructionCallConv;
-    decltype(&LLVMPositionBuilderBefore) position = &LLVMPositionBuilderBefore;
-    decltype(&LLVMGetFirstInstruction) first_instruction = &LLVMGetFirstInstruction;
-    decltype(&LLVMConstIntOfStringAndSize) int_text = &LLVMConstIntOfStringAndSize;
-    decltype(&LLVMConstRealOfStringAndSize) float_text = &LLVMConstRealOfStringAndSize;
-    decltype(&LLVMConstNull) null_value = &LLVMConstNull;
-    decltype(&LLVMGetUndef) undef_value = &LLVMGetUndef;
-    decltype(&LLVMGetPoison) poison_value = &LLVMGetPoison;
-    decltype(&LLVMConstNamedStruct) const_struct = &LLVMConstNamedStruct;
-    decltype(&LLVMConstArray2) const_array = &LLVMConstArray2;
-    decltype(&LLVMConstStringInContext2) const_bytes = &LLVMConstStringInContext2;
-    decltype(&LLVMConstGEPWithNoWrapFlags) const_gep = &LLVMConstGEPWithNoWrapFlags;
-    decltype(&LLVMConstIntToPtr) const_inttoptr = &LLVMConstIntToPtr;
-    decltype(&LLVMConstPtrToInt) const_ptrtoint = &LLVMConstPtrToInt;
-    decltype(&LLVMBuildBinOp) build_bin = &LLVMBuildBinOp;
-    decltype(&LLVMBuildCast) build_cast = &LLVMBuildCast;
-    decltype(&LLVMBuildFNeg) build_fneg = &LLVMBuildFNeg;
-    decltype(&LLVMBuildICmp) build_icmp = &LLVMBuildICmp;
-    decltype(&LLVMBuildFCmp) build_fcmp = &LLVMBuildFCmp;
-    decltype(&LLVMBuildRetVoid) build_ret_void = &LLVMBuildRetVoid;
-    decltype(&LLVMBuildUnreachable) build_unreachable = &LLVMBuildUnreachable;
-    decltype(&LLVMBuildBr) build_br = &LLVMBuildBr;
-    decltype(&LLVMBuildCondBr) build_cond_br = &LLVMBuildCondBr;
-    decltype(&LLVMBuildSwitch) build_switch = &LLVMBuildSwitch;
-    decltype(&LLVMAddCase) add_case = &LLVMAddCase;
-    decltype(&LLVMBuildPhi) build_phi = &LLVMBuildPhi;
-    decltype(&LLVMAddIncoming) add_incoming = &LLVMAddIncoming;
-    decltype(&LLVMBuildSelect) build_select = &LLVMBuildSelect;
-    decltype(&LLVMBuildAlloca) build_alloca = &LLVMBuildAlloca;
-    decltype(&LLVMBuildArrayAlloca) build_array_alloca = &LLVMBuildArrayAlloca;
-    decltype(&LLVMBuildLoad2) build_load = &LLVMBuildLoad2;
-    decltype(&LLVMBuildStore) build_store = &LLVMBuildStore;
-    decltype(&LLVMBuildGEPWithNoWrapFlags) build_gep = &LLVMBuildGEPWithNoWrapFlags;
-    decltype(&LLVMBuildExtractValue) build_extract = &LLVMBuildExtractValue;
-    decltype(&LLVMBuildInsertValue) build_insert = &LLVMBuildInsertValue;
-    decltype(&LLVMSetOrdering) set_ordering = &LLVMSetOrdering;
-    decltype(&LLVMSetVolatile) set_volatile = &LLVMSetVolatile;
-    decltype(&LLVMSetWeak) set_weak = &LLVMSetWeak;
-    decltype(&LLVMBuildAtomicRMW) build_atomic_rmw = &LLVMBuildAtomicRMW;
-    decltype(&LLVMBuildAtomicCmpXchg) build_cmpxchg = &LLVMBuildAtomicCmpXchg;
-    decltype(&LLVMBuildFence) build_fence = &LLVMBuildFence;
-    decltype(&LLVMSetTailCallKind) set_tail = &LLVMSetTailCallKind;
-    decltype(&LLVMCreateTypeAttribute) type_attr = &LLVMCreateTypeAttribute;
-    decltype(&LLVMAddCallSiteAttribute) call_attr = &LLVMAddCallSiteAttribute;
-    decltype(&LLVMValueAsMetadata) value_metadata = &LLVMValueAsMetadata;
-    decltype(&LLVMMetadataAsValue) metadata_value = &LLVMMetadataAsValue;
-    decltype(&LLVMMDNodeInContext2) metadata_tuple = &LLVMMDNodeInContext2;
-    decltype(&distinct_metadata) metadata_distinct = &distinct_metadata;
-    decltype(&LLVMTemporaryMDNode) metadata_temp = &LLVMTemporaryMDNode;
-    decltype(&LLVMMetadataReplaceAllUsesWith) metadata_replace = &LLVMMetadataReplaceAllUsesWith;
-    decltype(&LLVMGetMDKindIDInContext) metadata_kind = &LLVMGetMDKindIDInContext;
-    decltype(&LLVMSetMetadata) set_metadata = &LLVMSetMetadata;
-    decltype(&LLVMAddNamedMetadataOperand) append_metadata = &LLVMAddNamedMetadataOperand;
-    decltype(&LLVMSetSubprogram) set_subprogram = &LLVMSetSubprogram;
-    decltype(&LLVMInstructionSetDebugLoc) set_debug_location = &LLVMInstructionSetDebugLoc;
-    decltype(&LLVMDIBuilderCreateFile) di_file = &LLVMDIBuilderCreateFile;
-    decltype(&LLVMDIBuilderCreateCompileUnit) di_unit = &LLVMDIBuilderCreateCompileUnit;
-    decltype(&LLVMDIBuilderCreateFunction) di_function = &LLVMDIBuilderCreateFunction;
-    decltype(&LLVMDIBuilderCreateSubroutineType) di_signature = &LLVMDIBuilderCreateSubroutineType;
-    decltype(&LLVMDIBuilderCreateDebugLocation) di_location = &LLVMDIBuilderCreateDebugLocation;
-    decltype(&LLVMDIBuilderCreateLexicalBlockFile) di_lexical = &LLVMDIBuilderCreateLexicalBlockFile;
-    decltype(&LLVMCreateDIBuilder) di_create = &LLVMCreateDIBuilder;
-    decltype(&LLVMDIBuilderFinalize) di_finalize = &LLVMDIBuilderFinalize;
-    decltype(&LLVMGetTypeKind) type_kind = &LLVMGetTypeKind;
-    decltype(&LLVMMetadataTypeInContext) metadata_type = &LLVMMetadataTypeInContext;
-    decltype(&LLVMGetElementType) array_element = &LLVMGetElementType;
-    decltype(&LLVMRemoveEnumAttributeAtIndex) remove_attr = &LLVMRemoveEnumAttributeAtIndex;
-    decltype(&LLVMSetNUW) set_nuw = &LLVMSetNUW;
-    decltype(&LLVMSetNSW) set_nsw = &LLVMSetNSW;
-    decltype(&LLVMSetExact) set_exact = &LLVMSetExact;
-    decltype(&LLVMIsAInstruction) is_instruction = &LLVMIsAInstruction;
-    decltype(&LLVMTokenTypeInContext) token_type = &LLVMTokenTypeInContext;
-    decltype(&LLVMGetInlineAsm) inline_asm = &LLVMGetInlineAsm;
-    decltype(&LLVMConstBitCast) const_bitcast = &LLVMConstBitCast;
-    decltype(&LLVMDisposeDIBuilder) di_dispose = &LLVMDisposeDIBuilder;
-    decltype(&LLVMContextCreate) context_create = &LLVMContextCreate;
-    decltype(&LLVMContextDispose) context_dispose = &LLVMContextDispose;
-    decltype(&create_inspection_module) inspection_module = &create_inspection_module;
-    decltype(&LLVMDisposeModule) dispose_module = &LLVMDisposeModule;
-    decltype(&LLVMVerifyModule) verify_module = &LLVMVerifyModule;
-    decltype(&print_owned_module) print_module = &print_owned_module;
-    decltype(&LLVMVectorType) vector_type = &LLVMVectorType;
-    decltype(&LLVMConstVector) const_vector = &LLVMConstVector;
-    decltype(&build_aggregate_value) build_aggregate = &build_aggregate_value;
-};
-constexpr ModuleApi module_api{};
 
 constexpr int worker_status_base = 64;
 constexpr char worker_command[] = "__internal_llvm_worker";
@@ -384,20 +236,6 @@ bool nonempty(const char* text) {
 
 bool has_loaded_module(State state) {
     return state == State::Loaded || state == State::Optimized;
-}
-
-char* print_owned_module(LLVMModuleRef module, size_t* size) {
-    *size = 0;
-    if (!module)
-        return nullptr;
-    auto* text = LLVMPrintModuleToString(module);
-    if (text)
-        *size = std::strlen(text);
-    return text;
-}
-
-char* print_module_ir(const keel_llvm_bridge_cgu* cgu, size_t* size) {
-    return print_owned_module(cgu && has_loaded_module(cgu->state) ? llvm::wrap(cgu->module.get()) : nullptr, size);
 }
 
 Status copy_output(llvm::StringRef value, char* buf, size_t cap, Error* error) {
@@ -656,9 +494,11 @@ Status emit_in_worker(keel_llvm_bridge_cgu& cgu, const char* path, const char* d
     if (const auto ec = files.create())
         return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot create LLVM worker directory: " + ec.message());
     const auto bitcode = files.path("module.bc");
-    const auto status = write_output_file(bitcode, [&](llvm::raw_ostream& out) {
-        llvm::WriteBitcodeToFile(*cgu.module, out);
-    }, error);
+    const auto status = run_with_worker_stack([&] {
+        return write_output_file(bitcode, [&](llvm::raw_ostream& out) {
+            llvm::WriteBitcodeToFile(*cgu.module, out);
+        }, error);
+    });
     if (status != KEEL_LLVM_BRIDGE_OK)
         return status;
     const auto level = std::to_string(static_cast<unsigned>(cgu.machine->getOptLevel()));
@@ -939,12 +779,89 @@ void run_pipeline(llvm::Module& module, llvm::PassBuilder& builder, llvm::Module
     pipeline.run(module, mam);
 }
 
-void add_coroutine_passes(llvm::ModulePassManager& pipeline) {
-    pipeline.addPass(llvm::CoroEarlyPass());
-    pipeline.addPass(llvm::createModuleToPostOrderCGSCCPassAdaptor(llvm::CoroSplitPass()));
-    pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::CoroElidePass()));
-    pipeline.addPass(llvm::CoroCleanupPass());
-}
+// Inlining multiple aggregate returns can leave a PHI hiding constant tags
+// and nested fields. Expose them to InstCombine and jump threading without
+// moving any memory accesses.
+struct FoldAggregatePhi : llvm::OptionalPassInfoMixin<FoldAggregatePhi> {
+    llvm::PreservedAnalyses run(llvm::Function& fn, llvm::FunctionAnalysisManager&) {
+        bool changed = false;
+        for (auto& block : fn) {
+            for (auto& phi : block.phis()) {
+                // Bound the number of new projections and leave whole-struct uses alone.
+                constexpr unsigned limit = 8;
+                if (!phi.getType()->isStructTy() || phi.getNumIncomingValues() > limit ||
+                    phi.hasNUsesOrMore(limit + 1) || !llvm::all_of(phi.users(), llvm::IsaPred<llvm::ExtractValueInst>) ||
+                    !llvm::any_of(phi.operands(), llvm::IsaPred<llvm::InsertValueInst, llvm::Constant>))
+                    continue;
+                // Only materialize extracts before ordinary single-edge branches.
+                if (!llvm::all_of(phi.operands(), [&](llvm::Use& use) {
+                    return llvm::isa<llvm::Constant>(use) ||
+                           (llvm::isa<llvm::InsertValueInst, llvm::CallInst>(use) &&
+                            llvm::isa<llvm::UncondBrInst>(phi.getIncomingBlock(use)->getTerminator()));
+                })) continue;
+                for (auto* user : llvm::make_early_inc_range(phi.users())) {
+                    auto* extract = llvm::cast<llvm::ExtractValueInst>(user);
+                    auto indices = extract->getIndices();
+                    auto* merged = llvm::PHINode::Create(extract->getType(), phi.getNumIncomingValues(),
+                                                         "", phi.getIterator());
+                    for (auto& use : phi.operands()) {
+                        auto* pred = phi.getIncomingBlock(use);
+                        auto* value = llvm::FindInsertedValue(use, indices);
+                        if (!value)
+                            value = llvm::IRBuilder<>(pred->getTerminator()).CreateExtractValue(use, indices);
+                        merged->addIncoming(value, pred);
+                    }
+                    extract->replaceAllUsesWith(merged);
+                    extract->eraseFromParent();
+                    changed = true;
+                }
+            }
+        }
+        return changed ? llvm::PreservedAnalyses::allInSet<llvm::CFGAnalyses>() : llvm::PreservedAnalyses::all();
+    }
+};
+
+// Keep the overflow bit of checked_add(x, a), but let its value plus a
+// constant b run independently as x + (a + b) modulo the integer width.
+struct FoldCheckedOffset : llvm::OptionalPassInfoMixin<FoldCheckedOffset> {
+    llvm::PreservedAnalyses run(llvm::Function& fn, llvm::FunctionAnalysisManager&) {
+        using namespace llvm::PatternMatch;
+        bool changed = false;
+        for (auto& inst : llvm::instructions(fn)) {
+            llvm::Value* pair;
+            if (!match(&inst, m_OneUse(m_ExtractValue<0>(m_Value(pair))))) continue;
+            auto* sum = llvm::dyn_cast<llvm::WithOverflowInst>(pair);
+            if (!sum || sum->getBinaryOp() != llvm::Instruction::Add) continue;
+            auto* base = llvm::dyn_cast<llvm::ConstantInt>(sum->getRHS());
+            if (!base) continue;
+            auto* user = llvm::cast<llvm::Instruction>(*inst.user_begin());
+            llvm::ConstantInt* offset;
+            if (match(user, m_Add(m_Specific(&inst), m_ConstantInt(offset)))) {
+                // The check and the new add must agree even for an undef input.
+                auto* x = llvm::IRBuilder<>(sum).CreateFreeze(sum->getLHS());
+                sum->setArgOperand(0, x);
+                user->dropPoisonGeneratingFlags();
+                user->setOperand(0, x);
+                user->setOperand(1, llvm::ConstantInt::get(fn.getContext(), base->getValue() + offset->getValue()));
+            } else if (llvm::isa<llvm::StoreInst>(user)) {
+                // For power-of-two k dividing b, ((x + a) & -k) + b
+                // equals (x + (a + b)) & -k, independently of the check.
+                llvm::Value* x;
+                llvm::ConstantInt* mask;
+                if (!match(sum->getLHS(), m_And(m_Add(m_Value(x), m_ConstantInt(offset)), m_ConstantInt(mask))) ||
+                    !mask->getValue().isNegatedPowerOf2() || !(base->getValue() & ~mask->getValue()).isZero() ||
+                    !llvm::isGuaranteedNotToBeUndefOrPoison(x)) continue;
+                llvm::IRBuilder<> builder(&inst);
+                auto* combined = llvm::ConstantInt::get(fn.getContext(), base->getValue() + offset->getValue());
+                inst.replaceAllUsesWith(builder.CreateAnd(builder.CreateAdd(x, combined), mask));
+            } else {
+                continue;
+            }
+            changed = true;
+        }
+        return changed ? llvm::PreservedAnalyses::allInSet<llvm::CFGAnalyses>() : llvm::PreservedAnalyses::all();
+    }
+};
 
 void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level, uint32_t sanitizer) {
     if (sanitizer != KEEL_LLVM_BRIDGE_SANITIZER_NONE) {
@@ -957,18 +874,21 @@ void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level, u
         }
     }
     llvm::PassBuilder builder(cgu.machine.get());
-    llvm::ModulePassManager pipeline;
-
-    // LLVM's O1–O3 default pipelines include coroutine elision. The O0
-    // pipeline splits coroutines but omits elision.
-    if (level == llvm::OptimizationLevel::O0 &&
-        llvm::any_of(*cgu.module, [](const llvm::Function& f) {
-            return f.hasFnAttribute(llvm::Attribute::PresplitCoroutine);
-        })) {
-        add_coroutine_passes(pipeline);
+    if (level == llvm::OptimizationLevel::O3) {
+        builder.registerPeepholeEPCallback([](llvm::FunctionPassManager& passes, auto) {
+            passes.addPass(FoldAggregatePhi());
+        });
+        builder.registerScalarOptimizerLateEPCallback([](llvm::FunctionPassManager& passes, auto) {
+            passes.addPass(FoldCheckedOffset());
+        });
     }
-    pipeline.addPass(builder.buildPerModuleDefaultPipeline(level));
-    // CoroSplit carries the attributes into the outlined functions.
+    llvm::ModulePassManager pipeline;
+    pipeline.addPass(level == llvm::OptimizationLevel::O0
+        ? builder.buildO0DefaultPipeline(level)
+        : builder.buildPerModuleDefaultPipeline(level));
+    if (level != llvm::OptimizationLevel::O0 && sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_NONE &&
+        !std::getenv("KOVA_NO_MERGE_FUNCTIONS"))
+        pipeline.addPass(llvm::MergeFunctionsPass());
     if (sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS)
         pipeline.addPass(llvm::AddressSanitizerPass(llvm::AddressSanitizerOptions{}));
     if (sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_THREAD) {
@@ -990,10 +910,6 @@ Status emit_module(const keel_llvm_bridge_cgu* cgu, const char* path, Write writ
 } // namespace
 
 extern "C" {
-
-const void* keel_llvm_bridge_module_api(uint32_t version) {
-    return version >= 1 && version <= 4 ? &module_api : nullptr;
-}
 
 Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
                                    keel_llvm_bridge_cgu** out_cgu, Error* error) {
@@ -1025,6 +941,7 @@ Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
         const bool separate_sections = wasm || triple.isOSBinFormatELF() || triple.isOSBinFormatCOFF();
         machine_options.FunctionSections = separate_sections;
         machine_options.DataSections = separate_sections;
+        machine_options.EmitAddrsig = (level > 0 && !wasm);
         if (options->split_dwarf_name) {
             cgu->split_dwarf_name = options->split_dwarf_name;
             machine_options.MCOptions.SplitDwarfFile = cgu->split_dwarf_name;
@@ -1187,35 +1104,63 @@ Status keel_llvm_bridge_cgu_load_ir(keel_llvm_bridge_cgu* cgu, const char* ir, s
     });
 }
 
-Status keel_llvm_bridge_cgu_begin_module(keel_llvm_bridge_cgu* cgu, const char* name, void** out_module,
-                                        Error* error) {
-    if (out_module)
-        *out_module = nullptr;
-    return call_bridge(error, [&]() -> Status {
-        if (!cgu || !nonempty(name) || !out_module)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "module construction requires a CGU, name and output");
-        if (cgu->state != State::Created)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "module construction requires an unloaded CGU");
-        auto module = std::make_unique<llvm::Module>(name, cgu->context);
-        module->setTargetTriple(cgu->machine->getTargetTriple());
-        module->setDataLayout(cgu->machine->createDataLayout());
-        *out_module = llvm::wrap(module.get());
-        cgu->module = std::move(module);
-        cgu->state = State::Building;
-        return KEEL_LLVM_BRIDGE_OK;
-    });
-}
-
-Status keel_llvm_bridge_cgu_finish_module(keel_llvm_bridge_cgu* cgu, Error* error) {
+Status keel_llvm_bridge_cgu_lower_pir(keel_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
+                                      const keel_llvm_bridge_pir_options* options, Error* error) {
     return call_bridge(error, [&]() -> Status {
         if (!cgu)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "module verification requires a CGU");
-        if (cgu->state != State::Building)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "module verification requires a CGU under construction");
-        cgu->state = State::Finished;
-        const auto status = verify_loaded_module(*cgu, *cgu->module, error);
-        if (status != KEEL_LLVM_BRIDGE_OK)
-            return status;
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "lower_pir requires a CGU");
+        if (std::exchange(cgu->state, State::Finished) != State::Created)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "lower_pir requires an unloaded CGU");
+        if (!pir_blob || pir_size == 0 || !options)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "lower_pir requires a CBPIR blob and options");
+        if (options->opt_level > 5 || options->opt_level == 1 ||
+            options->sanitizer > KEEL_LLVM_BRIDGE_SANITIZER_THREAD ||
+            (options->shard_fn_count > 0 && !options->shard_fn_ids))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid PIR lowering options");
+
+        keel::cbpir::CbpirView view{};
+        const char* parse_err = nullptr;
+        if (!keel::cbpir::CbpirView::parse(pir_blob, pir_size, view, &parse_err))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, parse_err ? parse_err : "invalid CBPIR v1 blob");
+
+        keel::pir::PirLowerConfig cfg;
+        cfg.opt_level = options->opt_level;
+        cfg.flags = options->flags;
+        cfg.sanitizer = options->sanitizer;
+        cfg.optimized = options->opt_level >= 2;
+        const auto triple = cgu->machine->getTargetTriple();
+        const auto dl = cgu->machine->createDataLayout();
+        cfg.is_wasm = triple.isWasm();
+        cfg.is_wasm32 = triple.getArch() == llvm::Triple::wasm32;
+        cfg.is_windows = triple.isOSWindows();
+        cfg.is_linux = triple.isOSLinux();
+        cfg.is_macos = triple.isMacOSX();
+        cfg.pointer_bits = dl.getPointerSizeInBits();
+        cfg.triple = cgu->triple;
+        cfg.data_layout = cgu->data_layout;
+        cfg.split_dwarf_name = cgu->split_dwarf_name;
+        cfg.module_name = nonempty(options->module_name) ? options->module_name : "<pir>";
+        if (options->shard_fn_count > 0) {
+            cfg.has_shard = true;
+            cfg.shard_fns.reserve(options->shard_fn_count);
+            for (uint32_t i = 0; i < options->shard_fn_count; ++i)
+                cfg.shard_fns.insert(options->shard_fn_ids[i]);
+        }
+
+        auto module = std::make_unique<llvm::Module>(cfg.module_name, cgu->context);
+        module->setTargetTriple(triple);
+        module->setDataLayout(dl);
+
+        std::string lower_err;
+        const auto lower_status = run_with_worker_stack([&] {
+            if (!keel::pir::lower_cbpir_to_module(view, cfg, cgu->context, *module, lower_err))
+                return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR,
+                            lower_err.empty() ? "CBPIR lowering failed" : lower_err);
+            return verify_loaded_module(*cgu, *module, error);
+        });
+        if (lower_status != KEEL_LLVM_BRIDGE_OK)
+            return lower_status;
+        cgu->module = std::move(module);
         cgu->state = State::Loaded;
         return KEEL_LLVM_BRIDGE_OK;
     });
@@ -1288,18 +1233,12 @@ Status keel_llvm_bridge_cgu_run_coroutine_passes(keel_llvm_bridge_cgu* cgu, Erro
     return call_bridge(error, [&]() -> Status {
         if (!cgu || cgu->state != State::Loaded)
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "coroutine passes require a loaded CGU");
-        cgu->state = State::Finished;
-        llvm::PassBuilder builder(cgu->machine.get());
-        llvm::ModulePassManager pipeline;
-        add_coroutine_passes(pipeline);
-        run_pipeline(*cgu->module, builder, pipeline);
-        if (!cgu->llvm_error.empty())
-            return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, cgu->llvm_error);
+        // M23: coroutine splitting runs in CBPIR (`pir_coro_split`) before LLVM lowering;
+        // verify module integrity directly with zero LLVM coroutine passes.
         std::string message;
         llvm::raw_string_ostream diagnostics(message);
         if (llvm::verifyModule(*cgu->module, &diagnostics))
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
-        cgu->state = State::Loaded;
         return KEEL_LLVM_BRIDGE_OK;
     });
 }
@@ -1824,6 +1763,382 @@ extern "C" Status keel_llvm_bridge_jitlink_hotpatch(
         return KEEL_LLVM_BRIDGE_OK;
 #endif
     });
+}
+
+#if defined(KEEL_LLVM_BRIDGE_HAS_ORC_JIT_RUN)
+namespace {
+
+struct OrcJitChildError {
+    Status status;
+    char message[sizeof(Error::message)];
+};
+
+#if defined(__APPLE__)
+void populate_macho_symtab(const std::string& dylib_path,
+                           llvm::DenseMap<llvm::StringRef, uint64_t>& out) {
+    char target_buf[PATH_MAX];
+    std::string target_real =
+        ::realpath(dylib_path.c_str(), target_buf) ? std::string(target_buf) : dylib_path;
+    const uint32_t count = ::_dyld_image_count();
+    for (uint32_t idx = count; idx > 0; --idx) {
+        const uint32_t i = idx - 1;
+        const char* img_name = ::_dyld_get_image_name(i);
+        if (!img_name) continue;
+        bool matched = (target_real == img_name);
+        if (!matched) {
+            char img_buf[PATH_MAX];
+            if (::realpath(img_name, img_buf) && target_real == img_buf)
+                matched = true;
+        }
+        if (!matched) continue;
+        const auto* hdr = reinterpret_cast<const struct mach_header_64*>(::_dyld_get_image_header(i));
+        if (!hdr || hdr->magic != MH_MAGIC_64) return;
+        const intptr_t slide = ::_dyld_get_image_vmaddr_slide(i);
+        const struct segment_command_64* linkedit_seg = nullptr;
+        const struct symtab_command* symtab_cmd = nullptr;
+        const uint8_t* cmd_ptr = reinterpret_cast<const uint8_t*>(hdr + 1);
+        for (uint32_t c = 0; c < hdr->ncmds; ++c) {
+            const auto* lc = reinterpret_cast<const struct load_command*>(cmd_ptr);
+            if (lc->cmd == LC_SEGMENT_64) {
+                const auto* seg = reinterpret_cast<const struct segment_command_64*>(cmd_ptr);
+                if (std::strcmp(seg->segname, SEG_LINKEDIT) == 0)
+                    linkedit_seg = seg;
+            } else if (lc->cmd == LC_SYMTAB) {
+                symtab_cmd = reinterpret_cast<const struct symtab_command*>(cmd_ptr);
+            }
+            cmd_ptr += lc->cmdsize;
+        }
+        if (!linkedit_seg || !symtab_cmd || symtab_cmd->nsyms == 0) return;
+        const uintptr_t linkedit_base = static_cast<uintptr_t>(
+            static_cast<intptr_t>(linkedit_seg->vmaddr) + slide -
+            static_cast<intptr_t>(linkedit_seg->fileoff));
+        const auto* syms = reinterpret_cast<const struct nlist_64*>(linkedit_base + symtab_cmd->symoff);
+        const char* strtab = reinterpret_cast<const char*>(linkedit_base + symtab_cmd->stroff);
+        out.reserve(symtab_cmd->nsyms / 2);
+        for (uint32_t s = 0; s < symtab_cmd->nsyms; ++s) {
+            const uint8_t ntype = syms[s].n_type;
+            if ((ntype & N_STAB) != 0) continue;
+            if ((ntype & N_TYPE) != N_SECT) continue;
+            if ((ntype & (N_EXT | N_PEXT)) == 0) continue;
+            if (syms[s].n_un.n_strx == 0 || syms[s].n_un.n_strx >= symtab_cmd->strsize) continue;
+            const char* name = strtab + syms[s].n_un.n_strx;
+            if (!*name) continue;
+            const uint64_t addr = static_cast<uint64_t>(static_cast<intptr_t>(syms[s].n_value) + slide);
+            out.try_emplace(llvm::StringRef(name), addr);
+        }
+        return;
+    }
+}
+#endif
+
+class OrcRuntimeDylibGenerator final : public llvm::orc::DefinitionGenerator {
+public:
+    OrcRuntimeDylibGenerator(void* dl_handle, char global_prefix,
+                             llvm::DenseMap<llvm::StringRef, uint64_t> symtab)
+        : dl_handle_(dl_handle), global_prefix_(global_prefix), symtab_(std::move(symtab)) {}
+
+    static llvm::Expected<std::unique_ptr<OrcRuntimeDylibGenerator>>
+    load(const std::string& dylib_path, char global_prefix) {
+        void* handle = ::dlopen(dylib_path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+        if (!handle) {
+            const char* err = ::dlerror();
+            return llvm::make_error<llvm::StringError>(
+                std::string("dlopen failed: ") + (err ? err : "unknown error"),
+                llvm::inconvertibleErrorCode());
+        }
+        llvm::DenseMap<llvm::StringRef, uint64_t> symtab;
+#if defined(__APPLE__)
+        populate_macho_symtab(dylib_path, symtab);
+#endif
+        return std::make_unique<OrcRuntimeDylibGenerator>(handle, global_prefix, std::move(symtab));
+    }
+
+    llvm::Error tryToGenerate(llvm::orc::LookupState&, llvm::orc::LookupKind,
+                              llvm::orc::JITDylib& jd, llvm::orc::JITDylibLookupFlags,
+                              const llvm::orc::SymbolLookupSet& symbols) override {
+        llvm::orc::SymbolMap found;
+        for (const auto& kv : symbols) {
+            llvm::StringRef mangled = *kv.first;
+            llvm::StringRef unmangled = mangled;
+            if (global_prefix_ != '\0' &&
+                unmangled.starts_with(llvm::StringRef(&global_prefix_, 1)))
+                unmangled = unmangled.drop_front(1);
+            uint64_t addr = 0;
+            if (void* sym = ::dlsym(dl_handle_, unmangled.str().c_str())) {
+                addr = reinterpret_cast<uint64_t>(sym);
+            } else {
+                auto it = symtab_.find(mangled);
+                if (it != symtab_.end())
+                    addr = it->second;
+            }
+            if (addr != 0) {
+                found[kv.first] = llvm::orc::ExecutorSymbolDef(
+                    llvm::orc::ExecutorAddr(addr), llvm::JITSymbolFlags::Exported);
+            }
+        }
+        if (found.empty())
+            return llvm::Error::success();
+        return jd.define(llvm::orc::absoluteSymbols(std::move(found)));
+    }
+
+private:
+    void* dl_handle_;
+    char global_prefix_;
+    llvm::DenseMap<llvm::StringRef, uint64_t> symtab_;
+};
+
+bool orc_object_requires_native_link(llvm::MemoryBufferRef buf) {
+    auto obj_or_err = llvm::object::ObjectFile::createObjectFile(buf);
+    if (!obj_or_err) {
+        llvm::consumeError(obj_or_err.takeError());
+        return false;
+    }
+    const llvm::object::ObjectFile* obj = obj_or_err->get();
+    if (const auto* macho = llvm::dyn_cast<llvm::object::MachOObjectFile>(obj)) {
+        for (const auto& sec : macho->sections()) {
+            const unsigned sec_type = macho->getSectionType(sec);
+            // Mach-O thread-local section types: S_THREAD_LOCAL_REGULAR (0x11)
+            // through S_THREAD_LOCAL_INIT_FUNCTION_POINTERS (0x15).
+            if (sec_type >= 0x11u && sec_type <= 0x15u)
+                return true;
+        }
+        // Isolated workers use runtime TLS even when the user object has no
+        // TLS sections. Their arena cache teardown can crash in the forked
+        // macOS JIT child. Use the driver's native executable fallback.
+        for (const auto& symbol : macho->symbols()) {
+            auto name = symbol.getName();
+            if (!name) {
+                llvm::consumeError(name.takeError());
+                continue;
+            }
+            if (*name == "_keel_vthread_isolated_create")
+                return true;
+        }
+        return false;
+    }
+    if (const auto* elf = llvm::dyn_cast<llvm::object::ELFObjectFileBase>(obj)) {
+        for (const auto& sec : elf->sections()) {
+            if ((llvm::object::ELFSectionRef(sec).getFlags() & llvm::ELF::SHF_TLS) != 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+[[noreturn]] void orc_child_fail(int pipe_fd, Status status, llvm::StringRef message) noexcept {
+    OrcJitChildError payload{};
+    payload.status = status;
+    const auto prefix = message.take_front(sizeof(payload.message) - 1);
+    if (!prefix.empty())
+        std::memcpy(payload.message, prefix.data(), prefix.size());
+    payload.message[prefix.size()] = '\0';
+    const char* ptr = reinterpret_cast<const char*>(&payload);
+    size_t remaining = sizeof(payload);
+    while (remaining > 0) {
+        const ssize_t n = ::write(pipe_fd, ptr, remaining);
+        if (n > 0) {
+            ptr += n;
+            remaining -= static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    ::close(pipe_fd);
+    ::_exit(127);
+}
+
+Status run_orc_jit_objects(const char* const* object_paths, size_t object_count,
+                           const char* runtime_dylib_path, int argc,
+                           const char* const* argv, int* out_exit_code, Error* error) {
+    std::vector<std::unique_ptr<llvm::MemoryBuffer>> buffers;
+    buffers.reserve(object_count);
+    for (size_t i = 0; i < object_count; ++i) {
+        if (!nonempty(object_paths[i]))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "ORC JIT object path must be nonempty");
+        auto buf_or_err = llvm::MemoryBuffer::getFile(object_paths[i]);
+        if (!buf_or_err) {
+            return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR,
+                        "cannot open object " + std::string(object_paths[i]) + ": " +
+                            buf_or_err.getError().message());
+        }
+        if (orc_object_requires_native_link((*buf_or_err)->getMemBufferRef())) {
+            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET,
+                        "native linking required for TLS sections or macOS isolated workers");
+        }
+        buffers.push_back(std::move(*buf_or_err));
+    }
+
+    std::vector<std::string> dylib_paths;
+    if (nonempty(runtime_dylib_path)) {
+        llvm::SmallVector<llvm::StringRef, 4> parts;
+        llvm::StringRef(runtime_dylib_path).split(parts, '\n', /*MaxSplit=*/-1, /*KeepEmpty=*/false);
+        for (llvm::StringRef part : parts) {
+            if (part.empty()) continue;
+            if (!llvm::sys::fs::exists(part))
+                return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR,
+                            "cannot open runtime dylib: " + part.str());
+            dylib_paths.push_back(part.str());
+        }
+    }
+
+    std::fflush(nullptr);
+    int err_pipe[2] = {-1, -1};
+    if (::pipe(err_pipe) != 0)
+        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "pipe() failed for ORC JIT child");
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(err_pipe[0]);
+        ::close(err_pipe[1]);
+        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "fork() failed for ORC JIT child");
+    }
+
+    if (pid == 0) {
+        ::close(err_pipe[0]);
+        try {
+            initialize_targets();
+            auto jit_or_err = llvm::orc::LLJITBuilder().create();
+            if (!jit_or_err)
+                orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_INTERNAL_ERROR,
+                               "LLJIT create failed: " + llvm::toString(jit_or_err.takeError()));
+            auto jit = std::move(*jit_or_err);
+            const char global_prefix = jit->getDataLayout().getGlobalPrefix();
+            llvm::orc::JITDylib& main_jd = jit->getMainJITDylib();
+
+            for (const std::string& dylib_path : dylib_paths) {
+                auto gen_or_err = OrcRuntimeDylibGenerator::load(dylib_path, global_prefix);
+                if (!gen_or_err)
+                    orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_LINK_FAILED,
+                                   "cannot load runtime dylib " + dylib_path + ": " +
+                                       llvm::toString(gen_or_err.takeError()));
+                main_jd.addGenerator(std::move(*gen_or_err));
+            }
+
+            if (!jit->getProcessSymbolsJITDylib()) {
+                auto proc_or_err =
+                    llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(global_prefix);
+                if (!proc_or_err)
+                    orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_LINK_FAILED,
+                                   "cannot attach process symbols: " +
+                                       llvm::toString(proc_or_err.takeError()));
+                main_jd.addGenerator(std::move(*proc_or_err));
+            }
+
+            for (auto& buf : buffers) {
+                if (auto err = jit->addObjectFile(std::move(buf)))
+                    orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_LINK_FAILED,
+                                   "addObjectFile failed: " + llvm::toString(std::move(err)));
+            }
+
+            auto sym_or_err = jit->getExecutionSession().lookup(
+                llvm::orc::makeJITDylibSearchOrder(
+                    &main_jd, llvm::orc::JITDylibLookupFlags::MatchAllSymbols),
+                jit->mangleAndIntern("main"));
+            if (!sym_or_err)
+                orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_LINK_FAILED,
+                               "lookup(main) failed: " + llvm::toString(sym_or_err.takeError()));
+
+            using MainFn = int (*)(int, char**);
+            MainFn main_fn = sym_or_err->getAddress().toPtr<MainFn>();
+            if (!main_fn)
+                orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_LINK_FAILED,
+                               "resolved main symbol is null");
+
+            // Closing the error pipe signals the parent that JIT linking succeeded.
+            ::close(err_pipe[1]);
+
+            std::vector<char*> c_argv;
+            char default_arg0[] = "program";
+            if (argc > 0 && argv != nullptr) {
+                c_argv.reserve(static_cast<size_t>(argc) + 1);
+                for (int i = 0; i < argc; ++i)
+                    c_argv.push_back(const_cast<char*>(argv[i] ? argv[i] : ""));
+                c_argv.push_back(nullptr);
+            } else {
+                c_argv.push_back(default_arg0);
+                c_argv.push_back(nullptr);
+            }
+            const int c_argc = static_cast<int>(c_argv.size()) - 1;
+            const int rc = main_fn(c_argc, c_argv.data());
+            std::fflush(nullptr);
+            ::_exit(rc & 0xff);
+        } catch (const std::exception& ex) {
+            orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_INTERNAL_ERROR, ex.what());
+        } catch (...) {
+            orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_INTERNAL_ERROR,
+                           "unexpected exception in ORC JIT child");
+        }
+    }
+
+    ::close(err_pipe[1]);
+    OrcJitChildError child_err{};
+    char* dst = reinterpret_cast<char*>(&child_err);
+    size_t received = 0;
+    while (received < sizeof(child_err)) {
+        const ssize_t n = ::read(err_pipe[0], dst + received, sizeof(child_err) - received);
+        if (n > 0) {
+            received += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    ::close(err_pipe[0]);
+
+    int wstatus = 0;
+    pid_t waited = -1;
+    do {
+        waited = ::waitpid(pid, &wstatus, 0);
+    } while (waited < 0 && errno == EINTR);
+
+    if (received == sizeof(child_err)) {
+        child_err.message[sizeof(child_err.message) - 1] = '\0';
+        return fail(error, child_err.status, child_err.message);
+    }
+    if (waited < 0)
+        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "waitpid() failed for ORC JIT child");
+
+    if (WIFEXITED(wstatus)) {
+        *out_exit_code = WEXITSTATUS(wstatus);
+    } else if (WIFSIGNALED(wstatus)) {
+        *out_exit_code = 128 + WTERMSIG(wstatus);
+    } else {
+        *out_exit_code = 1;
+    }
+    return KEEL_LLVM_BRIDGE_OK;
+}
+
+} // namespace
+#endif
+
+extern "C" Status keel_llvm_bridge_jit_run_objects(
+    const char* const* object_paths, size_t object_count,
+    const char* runtime_dylib_path, int argc, const char* const* argv,
+    int* out_exit_code, char* error_buf) {
+    Error error{};
+    const Status status = call_bridge(&error, [&]() -> Status {
+        if (out_exit_code) *out_exit_code = 0;
+        if (!object_paths || object_count == 0 || !out_exit_code || argc < 0 ||
+            (argc > 0 && !argv))
+            return fail(&error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT,
+                        "invalid ORC JIT run arguments");
+#if defined(KEEL_LLVM_BRIDGE_HAS_ORC_JIT_RUN)
+        return run_orc_jit_objects(object_paths, object_count, runtime_dylib_path,
+                                   argc, argv, out_exit_code, &error);
+#else
+        (void)runtime_dylib_path;
+        return fail(&error, KEEL_LLVM_BRIDGE_UNAVAILABLE,
+                    "ORC JIT execution path is unavailable on this host build");
+#endif
+    });
+    if (error_buf) {
+        const size_t len = std::strlen(error.message);
+        std::memcpy(error_buf, error.message, len + 1);
+    }
+    return status;
 }
 
 namespace {

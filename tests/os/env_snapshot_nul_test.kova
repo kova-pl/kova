@@ -1,0 +1,218 @@
+package env_snapshot_nul_test
+
+import std.encoding.{ByteString, hex_decode}
+import std.json.{JsonCursor}
+import std.os.{EnvPairs, EnvSnapshot, OsErr}
+
+fn decode_json_string(raw: String) -> String {
+    let decoded = JsonCursor.create(raw).read_string() catch {
+        assert_msg(false, "decode JSON string fixture")
+        return ""
+    }
+    return decoded
+}
+
+fn to_byte_string(text: String) -> ByteString {
+    return ByteString.from_slice(text.as_bytes())
+}
+
+fn expect_snapshot_err(result: Result[EnvSnapshot, OsErr], expected: OsErr, label: String) -> void {
+    let matched = match result {
+        Err(err) => err == expected,
+        Ok(_) => false,
+    }
+    assert_msg(matched, label)
+}
+
+fn expect_pair_bytes_err(result: Result[EnvPairs, OsErr], expected: OsErr, label: String) -> void {
+    let matched = match result {
+        Err(err) => err == expected,
+        Ok(_) => false,
+    }
+    assert_msg(matched, label)
+}
+
+fn expect_both_nul(key: String, value: String, label: String) -> void {
+    let pairs = EnvPairs.empty().pair(key, value)
+    expect_snapshot_err(EnvSnapshot.from_pairs(pairs), OsErr.NulByte, label + " (from_pairs)")
+    expect_snapshot_err(EnvSnapshot.new(pairs), OsErr.NulByte, label + " (new)")
+    expect_pair_bytes_err(
+        EnvPairs.empty().pair_bytes(to_byte_string(key), to_byte_string(value)),
+        OsErr.NulByte,
+        label + " (pair_bytes)",
+    )
+}
+
+@test("EnvSnapshot rejects embedded NUL in short and long keys at start, middle, and end")
+fn env_snapshot_rejects_nul_in_keys() -> void {
+    let only_nul = decode_json_string("\"\\u0000\"")
+    let short_start = decode_json_string("\"\\u0000abc\"")
+    let short_mid = decode_json_string("\"a\\u0000b\"")
+    let short_end = decode_json_string("\"abc\\u0000\"")
+    let long_start = decode_json_string("\"\\u0000abcdefghijklmnopqrstuvwxyz012345\"")
+    let long_mid = decode_json_string("\"abcdefghijklmnopqrstué\\u0000tail\"")
+    let long_end = decode_json_string("\"abcdefghijklmnopqrstuvwxyz012345\\u0000\"")
+
+    assert_eq(only_nul.len(), 1)
+    assert_eq(builtin.to[i64](only_nul[0]), 0)
+    assert_eq(short_start.len(), 4)
+    assert_eq(builtin.to[i64](short_start[0]), 0)
+    assert_eq(short_mid.len(), 3)
+    assert_eq(builtin.to[i64](short_mid[1]), 0)
+    assert_eq(short_end.len(), 4)
+    assert_eq(builtin.to[i64](short_end[3]), 0)
+    assert_eq(long_start.len(), 33)
+    assert_eq(builtin.to[i64](long_start[0]), 0)
+    assert_eq(long_mid.len(), 28)
+    assert_eq(builtin.to[i64](long_mid[23]), 0)
+    assert_eq(long_end.len(), 33)
+    assert_eq(builtin.to[i64](long_end[32]), 0)
+
+    expect_both_nul(only_nul, "ok", "single NUL key")
+    expect_both_nul(short_start, "ok", "short key leading NUL")
+    expect_both_nul(short_mid, "ok", "short key middle NUL")
+    expect_both_nul(short_end, "ok", "short key trailing NUL")
+    expect_both_nul(long_start, "ok", "long key leading NUL")
+    expect_both_nul(long_mid, "ok", "long key middle NUL")
+    expect_both_nul(long_end, "ok", "long key trailing NUL")
+}
+
+@test("EnvSnapshot rejects embedded NUL in short and long values at start, middle, and end")
+fn env_snapshot_rejects_nul_in_values() -> void {
+    let only_nul = decode_json_string("\"\\u0000\"")
+    let short_start = decode_json_string("\"\\u0000val\"")
+    let short_mid = decode_json_string("\"v\\u0000l\"")
+    let short_end = decode_json_string("\"val\\u0000\"")
+    let long_start = decode_json_string("\"\\u0000abcdefghijklmnopqrstuvwxyz012345\"")
+    let long_mid = decode_json_string("\"abcdefghijklmnopqrstué\\u0000tail\"")
+    let long_end = decode_json_string("\"abcdefghijklmnopqrstuvwxyz012345\\u0000\"")
+
+    expect_both_nul("K", only_nul, "single NUL value")
+    expect_both_nul("K", short_start, "short value leading NUL")
+    expect_both_nul("K", short_mid, "short value middle NUL")
+    expect_both_nul("K", short_end, "short value trailing NUL")
+    expect_both_nul("K", long_start, "long value leading NUL")
+    expect_both_nul("K", long_mid, "long value middle NUL")
+    expect_both_nul("K", long_end, "long value trailing NUL")
+
+    // Shadowed earlier pair with NUL is still rejected.
+    let shadowed = EnvPairs.empty().pair("PATH", short_mid).pair("PATH", "/clean")
+    expect_snapshot_err(
+        EnvSnapshot.from_pairs(shadowed),
+        OsErr.NulByte,
+        "earlier shadowed pair with NUL rejected",
+    )
+}
+
+@test("EnvSnapshot preserves Unicode, empty values, equals in values, immutability, duplicates, and case sensitivity")
+fn env_snapshot_preserves_valid_semantics() -> void {
+    let long_unicode_key = "键_猫_abcdefghijklmnopqrstuvwxyz"
+    let long_unicode_val = "值=猫🐈=é=abcdefghijklmnopqrstuvwxyz"
+
+    let base_pairs = EnvPairs.empty()
+        .pair("PATH", "/initial")
+        .pair("EMPTY", "")
+        .pair("EQ_VAL", "a=b=c")
+        .pair("猫_KEY", "猫🐈_é")
+        .pair(long_unicode_key, long_unicode_val)
+
+    let base_snap = EnvSnapshot.from_pairs(base_pairs) catch {
+        assert_msg(false, "valid String pairs build snapshot")
+        return
+    }
+    let updated_snap = EnvSnapshot.from_pairs(base_pairs.pair("PATH", "/override").pair("path", "/lower")) catch {
+        assert_msg(false, "updated String pairs build snapshot")
+        return
+    }
+
+    assert(base_snap.get("PATH") == Some("/initial"))
+    assert(!base_snap.has("path"))
+    assert(updated_snap.get("PATH") == Some("/override"))
+    assert(updated_snap.get("path") == Some("/lower"))
+    assert(updated_snap.has("EMPTY"))
+    assert(updated_snap.get("EMPTY") == Some(""))
+    assert(updated_snap.get("EQ_VAL") == Some("a=b=c"))
+    assert(updated_snap.get("猫_KEY") == Some("猫🐈_é"))
+    assert(updated_snap.get(long_unicode_key) == Some(long_unicode_val))
+
+    // ByteString entry path produces the same valid snapshot semantics.
+    let byte_pairs = EnvPairs.empty()
+        .pair_bytes(to_byte_string("猫_KEY"), to_byte_string("猫🐈_é")) catch {
+            assert_msg(false, "valid Unicode pair_bytes")
+            return
+        }
+    let byte_pairs2 = byte_pairs
+        .pair_bytes(to_byte_string("EMPTY"), to_byte_string("")) catch {
+            assert_msg(false, "empty value pair_bytes")
+            return
+        }
+    let byte_pairs3 = byte_pairs2
+        .pair_bytes(to_byte_string("EQ_VAL"), to_byte_string("a=b=c")) catch {
+            assert_msg(false, "equals in value pair_bytes")
+            return
+        }
+    let byte_snap = EnvSnapshot.from_pairs(byte_pairs3) catch {
+        assert_msg(false, "valid ByteString pairs build snapshot")
+        return
+    }
+    assert(byte_snap.get("猫_KEY") == Some("猫🐈_é"))
+    assert(byte_snap.get("EMPTY") == Some(""))
+    assert(byte_snap.get("EQ_VAL") == Some("a=b=c"))
+}
+
+@test("String and ByteString entry points agree on InvalidEnvKey, NulByte, and InvalidUtf8 errors")
+fn env_snapshot_error_consistency() -> void {
+    // Empty key -> InvalidEnvKey for both entry points.
+    expect_snapshot_err(
+        EnvSnapshot.from_pairs(EnvPairs.empty().pair("", "val")),
+        OsErr.InvalidEnvKey,
+        "empty String key rejected",
+    )
+    let empty_key_bytes = EnvPairs.empty().pair_bytes(to_byte_string(""), to_byte_string("val")) catch {
+        assert_msg(false, "pair_bytes accepts NUL-free UTF-8 empty key before snapshot check")
+        return
+    }
+    expect_snapshot_err(
+        EnvSnapshot.from_pairs(empty_key_bytes),
+        OsErr.InvalidEnvKey,
+        "empty ByteString key rejected in snapshot",
+    )
+
+    // Key containing '=' -> InvalidEnvKey for both entry points.
+    expect_snapshot_err(
+        EnvSnapshot.from_pairs(EnvPairs.empty().pair("bad=key", "val")),
+        OsErr.InvalidEnvKey,
+        "equals String key rejected",
+    )
+    let eq_key_bytes = EnvPairs.empty().pair_bytes(to_byte_string("bad=key"), to_byte_string("val")) catch {
+        assert_msg(false, "pair_bytes accepts NUL-free UTF-8 key with equals before snapshot check")
+        return
+    }
+    expect_snapshot_err(
+        EnvSnapshot.from_pairs(eq_key_bytes),
+        OsErr.InvalidEnvKey,
+        "equals ByteString key rejected in snapshot",
+    )
+
+    // NUL takes precedence consistently across String and ByteString even with empty or '=' key.
+    let nul_val = decode_json_string("\"v\\u0000\"")
+    let nul_eq_key = decode_json_string("\"bad=\\u0000key\"")
+    expect_both_nul("", nul_val, "empty key with NUL value")
+    expect_both_nul(nul_eq_key, "val", "key with equals and NUL")
+
+    // pair_bytes preserves InvalidUtf8 rejection.
+    let invalid_utf8 = hex_decode("ff") catch {
+        assert_msg(false, "decode invalid UTF-8 fixture")
+        return
+    }
+    expect_pair_bytes_err(
+        EnvPairs.empty().pair_bytes(ByteString.from_str("BAD_UTF8"), invalid_utf8),
+        OsErr.InvalidUtf8,
+        "pair_bytes rejects invalid UTF-8 value",
+    )
+    expect_pair_bytes_err(
+        EnvPairs.empty().pair_bytes(invalid_utf8, ByteString.from_str("val")),
+        OsErr.InvalidUtf8,
+        "pair_bytes rejects invalid UTF-8 key",
+    )
+}

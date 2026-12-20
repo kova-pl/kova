@@ -1,0 +1,39 @@
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import std.crypto.{sha256_hex_bytes}
+import std.mem.{ArenaMgr, ByteSize}
+
+fn main() -> i64 {
+    let arena = ArenaMgr.create(ByteSize.b(1048576))
+    let kept = with (mem: arena) {
+        let scoped = DomainBytes.from_str("abcdefghijklmnop") catch { return 1 }
+        assert_msg(scoped.is_arena_backed(), "scope")
+        scoped.append_str("qrstuvwxyz") catch { return 2 }
+        let copy = scoped.slice_copy(0, scoped.len()) catch { return 3 }
+        assert_msg(!copy.is_arena_backed(), "detached")
+        scoped.drop()
+        copy
+    }
+    arena.destroy()
+    let text = kept.to_str() catch { return 4 }
+    kept.destroy()
+    assert_msg(text == "abcdefghijklmnopqrstuvwxyz", "copy across arena")
+    // Exercise the packed and large snapshot paths, including embedded NUL.
+    let binary = DomainBytes.new()
+    let empty = domain_byte_string(binary)
+    for i in 0..16 { binary.push_byte(builtin.lossy_to[u8](i)) catch { return 8 } }
+    let small = domain_byte_string(binary)
+    for i in 16..33 { binary.push_byte(builtin.lossy_to[u8](i)) catch { return 9 } }
+    let full = domain_byte_string(binary)
+    binary.clear()
+    binary.drop()
+    assert_eq(empty.len(), 0)
+    assert_eq(small.len(), 16)
+    for i in 0..16 { assert_eq(builtin.to[i64](small.at(i) ?? 255), i) }
+    assert_eq(sha256_hex_bytes(full), "5d8fcfefa9aeeb711fb8ed1e4b7d5c8a9bafa46e8e76e68aa18adce5a10df6ab")
+
+    let raw = DomainBytes.owned_from_str("123") catch { return 5 }
+    defer raw.drop()
+    raw.set(0, 255) catch { return 6 }
+    let _invalid = raw.to_str() catch { return 42 }
+    return 7
+}

@@ -1,0 +1,562 @@
+//! End-to-End Conformance & Latency Benchmark Suite for Performance Oilmine Track P2:
+//! Precompiled `std` Sysroot (`KSYS1` zero-copy `.exports` + `.bpir` bundle & `< 1 ms` `QueryDb` hydration).
+//!
+//! 1. Build `std.sysroot` from real repo `std/` modules + multi-module `std`-style libraries,
+//!    write atomically to temp path, verify KSYS1 integrity, 8-byte alignment, and bit-identical determinism
+//!    across reversed input ordering.
+//! 2. Cold-start fresh `QueryDb`, hydrate from `std.sysroot`, assert hydration latency `< 2 ms`,
+//!    compile a user package importing those `std` modules (plus incremental user edit!) and assert
+//!    0 `std` parses / 0 `std` HIR recomputes / 0 `std` CBPIR rebuilds.
+//! 3. Fail-closed tamper & version/magic/bounds/alignment/cycle rejection checks (zero leaks on error paths).
+//! 4. Zero memory leaks under `TestDomain` + `--sanitize=mem` under default 8 MiB stack.
+package std_sysroot_tests
+
+import stage1.kova_query_graph.{
+    QueryDb, qdb_i64, query_u64_hex,
+}
+import stage1.kova_query_dag.{
+    PkgSourceSpec, DagExecOptions, build_package_dag, execute_dag_incremental,
+}
+import stage1.kova_std_sysroot.{
+    KSYS_FLAG_HAS_BLAKE3, KSYS_HEADER_SIZE, KSYS_MAGIC_U64, KSYS_VERSION,
+    SysrootHeader, SysrootLoadStats, SysrootModuleEntry, SysrootStats,
+    sysroot_build_bundle_bytes, sysroot_build_from_sources,
+    sysroot_header_blake3_hex, sysroot_hydrate_query_db,
+    sysroot_hydrate_query_db_bytes, sysroot_read_module_entry,
+    sysroot_read_module_name, sysroot_validate_bundle,
+}
+import stage1.pir.cbpir_format.{cbpir_validate_blob}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+import std.testing.{TestDomain}
+import std.text.{contains}
+
+extern "C" fn keel_eprintln(s: String)
+extern "C" fn keel_make_temp_dir(prefix: String) -> String
+extern "C" fn keel_read_file(path: String) -> String
+extern "C" fn keel_file_exists(path: String) -> i64
+extern "C" fn keel_monotonic_now_ns() -> i64
+
+// ── Real Repo `std/` + Multi-Module `std` Source Fixture ──────────────────────
+
+fn load_repo_std_file(rel: String) -> String {
+    if unsafe { keel_file_exists(rel) } != 0 {
+        return unsafe { keel_read_file(rel) }
+    }
+    let up = "../../" + rel
+    if unsafe { keel_file_exists(up) } != 0 {
+        return unsafe { keel_read_file(up) }
+    }
+    assert_msg(false, "cannot locate repo std module: " + rel)
+    return ""
+}
+
+fn build_std_fixture_sources(reversed: bool) -> DomainVec[(String, String)] {
+    let real_contracts_bytes = load_repo_std_file("std/contracts/bytes.kova")
+    let real_contracts_collections = load_repo_std_file("std/contracts/collections.kova")
+    let real_mem_witness = load_repo_std_file("std/mem/witness.kova")
+    let real_internal_alloc = load_repo_std_file("std/internal/allocation.kova")
+    let real_sys_alloc = load_repo_std_file("std/sys/allocation.kova")
+    let real_internal_term = load_repo_std_file("std/internal/terminal.kova")
+    let real_internal_task = load_repo_std_file("std/internal/task.kova")
+
+    let std_math_fast = "package std.fast_math\n" +
+        "pub const FAST_SCALE: i64 = 1000\n" +
+        "pub struct Vec2 { pub x: i64, pub y: i64 }\n" +
+        "pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {\n" +
+        "    if v < lo { return lo }\n" +
+        "    if v > hi { return hi }\n" +
+        "    return v\n" +
+        "}\n" +
+        "pub fn dot2(a: Vec2, b: Vec2) -> i64 {\n" +
+        "    return a.x * b.x + a.y * b.y\n" +
+        "}\n"
+
+    let std_stats = "package std.fast_stats\n" +
+        "import std.fast_math\n" +
+        "pub struct Summary { pub total: i64, pub clamped: i64 }\n" +
+        "pub fn summarize_pair(a: i64, b: i64) -> Summary {\n" +
+        "    let sum = a + b\n" +
+        "    let c = clamp_i64(sum, 0, FAST_SCALE)\n" +
+        "    return Summary { total: sum, clamped: c }\n" +
+        "}\n"
+
+    let std_codec = "package std.fast_codec\n" +
+        "import std.contracts.bytes\n" +
+        "pub fn can_slice(total: i64, start: i64, end_idx: i64) -> bool {\n" +
+        "    return spec_bytes_slice_requires(total, start, end_idx)\n" +
+        "}\n"
+
+    let out = DomainVec[(String, String)].with_capacity(10)
+    if !reversed {
+        out.push(("std/contracts/bytes.kova", real_contracts_bytes))
+        out.push(("std/contracts/collections.kova", real_contracts_collections))
+        out.push(("std/mem/witness.kova", real_mem_witness))
+        out.push(("std/internal/allocation.kova", real_internal_alloc))
+        out.push(("std/sys/allocation.kova", real_sys_alloc))
+        out.push(("std/internal/terminal.kova", real_internal_term))
+        out.push(("std/internal/task.kova", real_internal_task))
+        out.push(("std/fast_math.kova", std_math_fast))
+        out.push(("std/fast_stats.kova", std_stats))
+        out.push(("std/fast_codec.kova", std_codec))
+    } else {
+        // Deliberately scrambled reverse order to prove canonical + topological determinism!
+        out.push(("std/fast_codec.kova", std_codec))
+        out.push(("std/fast_stats.kova", std_stats))
+        out.push(("std/fast_math.kova", std_math_fast))
+        out.push(("std/internal/task.kova", real_internal_task))
+        out.push(("std/internal/terminal.kova", real_internal_term))
+        out.push(("std/sys/allocation.kova", real_sys_alloc))
+        out.push(("std/internal/allocation.kova", real_internal_alloc))
+        out.push(("std/mem/witness.kova", real_mem_witness))
+        out.push(("std/contracts/collections.kova", real_contracts_collections))
+        out.push(("std/contracts/bytes.kova", real_contracts_bytes))
+    }
+    return out
+}
+
+fn destroy_specs(specs: DomainVec[PkgSourceSpec]) -> void {
+    let mut i: i64 = 0
+    while i < specs.len() {
+        specs.index_get(i).destroy()
+        i += 1
+    }
+    specs.destroy()
+}
+
+fn bytes_equal(a: DomainBytes, b: DomainBytes) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i: i64 = 0
+    while i < a.len() {
+        if (a.at(i) ?? 0) != (b.at(i) ?? 0) { return false }
+        i += 1
+    }
+    return true
+}
+
+// ── Test 1: Build `std.sysroot` from Real `std/` + Multi-Module Libs ─────────
+
+@test("1. Build KSYS1 std.sysroot from real std/ + multi-module libs: 8-byte alignment, integrity, and determinism")
+fn test_sysroot_build_integrity_and_determinism() {
+    let tmp = unsafe { keel_make_temp_dir("kova-m20-sysroot-") }
+    assert_msg(tmp != "", "temp dir creation failed")
+    let out_path = tmp + "/std.sysroot"
+
+    let src_fwd = build_std_fixture_sources(false)
+    defer src_fwd.destroy()
+    let src_rev = build_std_fixture_sources(true)
+    defer src_rev.destroy()
+
+    let (b_fwd, st_fwd) = sysroot_build_bundle_bytes(src_fwd) catch err {
+        assert_msg(false, "sysroot_build_bundle_bytes (fwd) failed: " + err)
+        return
+    }
+    defer b_fwd.drop()
+
+    let (b_rev, st_rev) = sysroot_build_bundle_bytes(src_rev) catch err {
+        assert_msg(false, "sysroot_build_bundle_bytes (rev) failed: " + err)
+        return
+    }
+    defer b_rev.drop()
+
+    // Exact bit-for-bit determinism across scrambled input order!
+    assert_eq(st_fwd.module_count, 10)
+    assert_eq(st_fwd.file_count, 10)
+    assert_eq(st_fwd.module_count, st_rev.module_count)
+    assert_eq(st_fwd.total_bytes, st_rev.total_bytes)
+    assert_eq(st_fwd.std_source_digest, st_rev.std_source_digest)
+    assert_eq(st_fwd.manifest_digest, st_rev.manifest_digest)
+    assert_eq(st_fwd.manifest_blake3_hex, st_rev.manifest_blake3_hex)
+    assert_msg(bytes_equal(b_fwd, b_rev), "KSYS1 bundle MUST be bit-identical regardless of input file order")
+    assert_msg(st_fwd.total_bytes > KSYS_HEADER_SIZE, "bundle must contain payload sections")
+    assert_eq(st_fwd.total_bytes & 7, 0)
+
+    // Verify header + 8-byte section alignment + module index entries via zero-copy validator
+    let hdr = sysroot_validate_bundle(b_fwd) catch err {
+        assert_msg(false, "sysroot_validate_bundle failed: " + err)
+        return
+    }
+    assert_eq(hdr.magic, KSYS_MAGIC_U64)
+    assert_eq(hdr.version, KSYS_VERSION)
+    assert_eq(hdr.flags, KSYS_FLAG_HAS_BLAKE3)
+    assert_eq(qdb_i64(hdr.module_count), 10)
+    assert_eq(sysroot_header_blake3_hex(hdr), st_fwd.manifest_blake3_hex)
+    assert_eq(builtin.bitcast[i64](hdr.strtab_off) & 7, 0)
+    assert_eq(builtin.bitcast[i64](hdr.mod_index_off) & 7, 0)
+    assert_eq(builtin.bitcast[i64](hdr.dep_edges_off) & 7, 0)
+    assert_eq(builtin.bitcast[i64](hdr.exports_sec_off) & 7, 0)
+    assert_eq(builtin.bitcast[i64](hdr.cbpir_sec_off) & 7, 0)
+
+    // Verify every indexed module has aligned exports + valid CBPIR v1 payload
+    let mut seen_contracts_bytes = false
+    let mut seen_fast_stats = false
+    let mut i: i64 = 0
+    while i < qdb_i64(hdr.module_count) {
+        let entry = sysroot_read_module_entry(b_fwd, hdr, i) catch err {
+            assert_msg(false, "sysroot_read_module_entry failed: " + err)
+            return
+        }
+        let name = sysroot_read_module_name(b_fwd, hdr, entry) catch err {
+            assert_msg(false, "sysroot_read_module_name failed: " + err)
+            return
+        }
+        assert_eq(builtin.bitcast[i64](entry.exports_off) & 7, 0)
+        assert_eq(builtin.bitcast[i64](entry.cbpir_off) & 7, 0)
+        assert_msg(entry.exports_digest != 0 && entry.cbpir_digest != 0, "module digests must be non-zero")
+        if name == "std.contracts.bytes" { seen_contracts_bytes = true }
+        if name == "std.fast_stats" {
+            seen_fast_stats = true
+            assert_eq(qdb_i64(entry.dep_len), 1)
+        }
+        i += 1
+    }
+    assert(seen_contracts_bytes)
+    assert(seen_fast_stats)
+
+    // Write bundle to disk via `sysroot_build_from_sources` and verify matching digests
+    let disk_stats = sysroot_build_from_sources(src_fwd, out_path) catch err {
+        assert_msg(false, "sysroot_build_from_sources failed: " + err)
+        return
+    }
+    assert_eq(disk_stats.manifest_digest, st_fwd.manifest_digest)
+    assert_eq(disk_stats.std_source_digest, st_fwd.std_source_digest)
+    assert_eq(disk_stats.manifest_blake3_hex, st_fwd.manifest_blake3_hex)
+    assert_eq(disk_stats.total_bytes, st_fwd.total_bytes)
+
+    unsafe {
+        keel_eprintln("[M20-P2 BUILD] modules=" + fmt_i64(disk_stats.module_count) +
+            " bytes=" + fmt_i64(disk_stats.total_bytes) +
+            " exports_bytes=" + fmt_i64(disk_stats.exports_bytes) +
+            " cbpir_bytes=" + fmt_i64(disk_stats.cbpir_bytes) +
+            " build_us=" + fmt_i64(disk_stats.build_time_ns / 1000) +
+            " manifest=" + query_u64_hex(disk_stats.manifest_digest))
+    }
+}
+
+// ── Test 2: Cold-Start `< 2 ms` Hydration + User Compile with 0 `std` Parses ─
+
+@test("2. Cold QueryDb hydrates std.sysroot in < 2 ms and compiles user pkg with 0 std parses / 0 std HIR recomputes")
+fn test_cold_query_db_hydration_and_zero_std_recompute() {
+    let tmp = unsafe { keel_make_temp_dir("kova-m20-hydrate-") }
+    assert_msg(tmp != "", "temp dir creation failed")
+    let sysroot_path = tmp + "/std.sysroot"
+
+    let std_srcs = build_std_fixture_sources(false)
+    defer std_srcs.destroy()
+    let build_st = sysroot_build_from_sources(std_srcs, sysroot_path) catch err {
+        assert_msg(false, "sysroot_build_from_sources failed: " + err)
+        return
+    }
+    assert_eq(build_st.module_count, 10)
+
+    // 1. Cold-start a brand-new QueryDb and hydrate from `std.sysroot`
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let load_st = sysroot_hydrate_query_db(db, sysroot_path) catch err {
+        assert_msg(false, "sysroot_hydrate_query_db failed: " + err)
+        return
+    }
+    let load_us = load_st.load_time_ns / 1000
+    let val_us = load_st.validate_time_ns / 1000
+    let hyd_us = load_st.hydrate_time_ns / 1000
+    unsafe {
+        keel_eprintln("[M20-P2 HYDRATE] modules=" + fmt_i64(load_st.module_count) +
+            " bytes=" + fmt_i64(load_st.total_bytes) +
+            " load_us=" + fmt_i64(load_us) +
+            " validate_us=" + fmt_i64(val_us) +
+            " hydrate_us=" + fmt_i64(hyd_us))
+    }
+
+    assert_eq(load_st.module_count, 10)
+    assert_eq(load_st.manifest_digest, build_st.manifest_digest)
+    assert_eq(load_st.manifest_blake3_hex, build_st.manifest_blake3_hex)
+    assert_eq(db.stats().ast_recomputes, 0)
+    assert_eq(db.stats().hir_recomputes, 0)
+    assert_eq(db.stats().cache_hydrations, 10)
+    assert_msg(load_st.load_time_ns < 2000000,
+        "std.sysroot cold hydration exceeded 2 ms budget: load_us=" + fmt_i64(load_us))
+
+    // Every hydrated `std.*` module has pre-verified GREEN exports + valid CBPIR v1 artifact
+    let Some(math_pid) = db.pkg_by_name.get("std.fast_math") else {
+        assert_msg(false, "std.fast_math missing from hydrated QueryDb")
+        return
+    }
+    let Some(bytes_pid) = db.pkg_by_name.get("std.contracts.bytes") else {
+        assert_msg(false, "std.contracts.bytes missing from hydrated QueryDb")
+        return
+    }
+    let Some(stats_pid) = db.pkg_by_name.get("std.fast_stats") else {
+        assert_msg(false, "std.fast_stats missing from hydrated QueryDb")
+        return
+    }
+    assert(db.pkg_exports.index_get(qdb_i64(math_pid)).has_exports)
+    assert(db.pkg_artifacts.index_get(qdb_i64(math_pid)).has_artifact)
+    let _math_cbpir = cbpir_validate_blob(db.pkg_artifacts.index_get(qdb_i64(math_pid)).cbpir_bytes) catch err {
+        assert_msg(false, "hydrated std.fast_math CBPIR invalid: " + err)
+        return
+    }
+    assert(db.pkg_exports.index_get(qdb_i64(bytes_pid)).has_exports)
+    assert(db.pkg_exports.index_get(qdb_i64(stats_pid)).has_exports)
+
+    // 2. Register and compile a user package importing BOTH real repo `std/` + multi-module `std` libs!
+    db.reset_stats()
+    let user_src_v1 = "package app.demo\n" +
+        "import std.contracts.bytes.{spec_bytes_slice_requires}\n" +
+        "import std.contracts.collections.{spec_vec_invariant}\n" +
+        "import std.fast_math.{Vec2, dot2, clamp_i64, FAST_SCALE}\n" +
+        "import std.fast_stats.{summarize_pair}\n" +
+        "import std.fast_codec.{can_slice}\n" +
+        "pub fn run_app(x: i64, y: i64) -> i64 {\n" +
+        "    let ok1 = spec_bytes_slice_requires(128, 0, 64)\n" +
+        "    let ok2 = spec_vec_invariant(4, 16)\n" +
+        "    let ok3 = can_slice(64, 8, 32)\n" +
+        "    let p = Vec2 { x: x, y: y }\n" +
+        "    let d = dot2(p, p)\n" +
+        "    let s = summarize_pair(d, FAST_SCALE)\n" +
+        "    if ok1 && ok2 && ok3 { return clamp_i64(s.clamped, 0, 1000) }\n" +
+        "    return 0\n" +
+        "}\n"
+
+    let user_specs = DomainVec[PkgSourceSpec].with_capacity(1)
+    defer destroy_specs(user_specs)
+    user_specs.push(PkgSourceSpec.single_file("app.demo", "src/app.kova", user_src_v1))
+
+    let plan = build_package_dag(db, user_specs) catch err {
+        err.destroy()
+        assert_msg(false, "build_package_dag failed with hydrated sysroot")
+        return
+    }
+    defer plan.destroy()
+
+    let Some(app_pid) = db.pkg_by_name.get("app.demo") else {
+        assert_msg(false, "app.demo not registered")
+        return
+    }
+    // User package must be wired directly to all 5 imported `std.*` packages!
+    assert_eq(db.pkgs.index_get(qdb_i64(app_pid)).dep_pkg_ids.len(), 5)
+
+    let rep = execute_dag_incremental(db, DagExecOptions.parallel(4)) catch err {
+        assert_msg(false, "execute_dag_incremental failed: " + err)
+        return
+    }
+    defer rep.destroy()
+
+    // Core invariant: ONLY `app.demo` parsed & lowered; ALL 10 `std.*` modules skipped GREEN (0 parses, 0 HIR)!
+    assert_eq(rep.total_errors, 0)
+    assert_eq(rep.total_pkgs, 11)
+    assert_eq(rep.recomputed_pkgs, 1)
+    assert_eq(rep.green_skipped_pkgs, 10)
+    assert_eq(db.stats().ast_recomputes, 1)
+    assert_eq(db.stats().hir_recomputes, 1)
+    assert_eq(db.stats().artifact_recomputes, 1)
+
+    let mut pi: i64 = 0
+    while pi < rep.pkgs.len() {
+        let pr = rep.pkgs.index_get(pi)
+        if pr.pkg_id == app_pid {
+            assert(!pr.was_green)
+            assert_eq(pr.parsed_files, 1)
+        } else {
+            assert_msg(pr.was_green, "hydrated std module MUST remain GREEN: " + pr.pkg_name)
+            assert_eq(pr.parsed_files, 0)
+        }
+        pi += 1
+    }
+
+    // 3. Edit user file (revision 1 -> 2): `std.*` MUST stay GREEN with 0 parses / 0 HIR recomputes!
+    db.reset_stats()
+    let app_fid = db.pkgs.index_get(qdb_i64(app_pid)).file_ids.index_get(0)
+    let user_src_v2 = "package app.demo\n" +
+        "import std.contracts.bytes.{spec_bytes_slice_requires}\n" +
+        "import std.contracts.collections.{spec_vec_invariant}\n" +
+        "import std.fast_math.{Vec2, dot2, clamp_i64, FAST_SCALE}\n" +
+        "import std.fast_stats.{summarize_pair}\n" +
+        "import std.fast_codec.{can_slice}\n" +
+        "pub fn run_app(x: i64, y: i64) -> i64 {\n" +
+        "    let p = Vec2 { x: x + 1, y: y + 2 }\n" +
+        "    let s = summarize_pair(dot2(p, p), FAST_SCALE)\n" +
+        "    if spec_bytes_slice_requires(64, 0, 32) && spec_vec_invariant(2, 8) && can_slice(32, 0, 16) {\n" +
+        "        return clamp_i64(s.total, 0, 500)\n" +
+        "    }\n" +
+        "    return 1\n" +
+        "}\n"
+    assert(db.update_file_text(app_fid, user_src_v2, 200, -1))
+    assert_eq(db.revision(), 2)
+
+    let rep2 = execute_dag_incremental(db, DagExecOptions.parallel(4)) catch err {
+        assert_msg(false, "incremental re-execute failed: " + err)
+        return
+    }
+    defer rep2.destroy()
+    assert_eq(rep2.total_errors, 0)
+    assert_eq(rep2.recomputed_pkgs, 1)
+    assert_eq(rep2.green_skipped_pkgs, 10)
+    assert_eq(db.stats().ast_recomputes, 1)
+    assert_eq(db.stats().hir_recomputes, 1)
+
+    // 4. On-demand QueryDb lookups against hydrated `std.*` on rev 2 also hit GREEN with 0 parses!
+    db.reset_stats()
+    let exp_d = db.query_pkg_exports(math_pid)
+    let art_d = db.query_pkg_artifact(math_pid) catch err {
+        assert_msg(false, "on-demand query_pkg_artifact(std.fast_math) failed: " + err)
+        return
+    }
+    assert_msg(exp_d != 0 && art_d != 0, "on-demand hydrated digests must be non-zero")
+    assert_eq(db.stats().ast_recomputes, 0)
+    assert_eq(db.stats().hir_recomputes, 0)
+    assert_eq(db.stats().artifact_recomputes, 0)
+}
+
+// ── Test 3: Fail-Closed Tamper, Version, Magic, Truncation & Cycle Checks ───
+
+fn clone_bytes(src: DomainBytes) -> DomainBytes {
+    return src.slice_owned(0, src.len()) catch { DomainBytes.new() }
+}
+
+fn set_byte_checked(buf: DomainBytes, idx: i64, val: u8) -> void {
+    match buf.set(idx, val) {
+        Ok(_) => {},
+        Err(_) => { assert_msg(false, "buf.set failed") },
+    }
+}
+
+@test("3. Fail-closed validation: rejects corrupted magic, unsupported version, payload tamper, BLAKE3 tamper, truncation, and cyclic std")
+fn test_fail_closed_tamper_and_version_mismatch() {
+    let std_srcs = build_std_fixture_sources(false)
+    defer std_srcs.destroy()
+    let (good, _st) = sysroot_build_bundle_bytes(std_srcs) catch err {
+        assert_msg(false, "fixture build failed: " + err)
+        return
+    }
+    defer good.drop()
+
+    // 3a. Corrupted magic byte (offset 0) -> rejected cleanly
+    let bad_magic = clone_bytes(good)
+    defer bad_magic.drop()
+    set_byte_checked(bad_magic, 0, 0x58) // 'X' instead of 'K'
+    match sysroot_validate_bundle(bad_magic) {
+        Ok(_) => { assert_msg(false, "bad magic MUST fail validation") },
+        Err(e) => { assert_msg(contains(e, "magic"), "expected magic error, got: " + e) },
+    }
+
+    // 3b. Unsupported version (offset 8 -> version 99) -> rejected cleanly
+    let bad_ver = clone_bytes(good)
+    defer bad_ver.drop()
+    set_byte_checked(bad_ver, 8, 99)
+    match sysroot_validate_bundle(bad_ver) {
+        Ok(_) => { assert_msg(false, "unsupported version MUST fail validation") },
+        Err(e) => { assert_msg(contains(e, "version"), "expected version error, got: " + e) },
+    }
+
+    // 3c. Truncated bundle (< KSYS_HEADER_SIZE) -> rejected cleanly
+    let trunc = good.slice_owned(0, 64) catch { DomainBytes.new() }
+    defer trunc.drop()
+    match sysroot_validate_bundle(trunc) {
+        Ok(_) => { assert_msg(false, "truncated bundle MUST fail validation") },
+        Err(e) => { assert_msg(contains(e, "short"), "expected short error, got: " + e) },
+    }
+
+    // 3d. 1-byte tamper in payload section (near end of CBPIR payload) -> rejected by manifest_digest!
+    let bad_payload = clone_bytes(good)
+    defer bad_payload.drop()
+    let tamper_idx = bad_payload.len() - 16
+    let prev = bad_payload.at(tamper_idx) ?? 0
+    set_byte_checked(bad_payload, tamper_idx, prev ^ 0x5a)
+    let db_tamper = QueryDb.new()
+    defer db_tamper.destroy()
+    match sysroot_hydrate_query_db_bytes(db_tamper, bad_payload, "tampered") {
+        Ok(_) => { assert_msg(false, "payload-tampered sysroot MUST be rejected") },
+        Err(e) => { assert_msg(contains(e, "checksum"), "expected checksum error, got: " + e) },
+    }
+    // Fail-closed: QueryDb must NOT have been partially polluted!
+    assert_eq(db_tamper.pkgs.len(), 0)
+
+    // 3e. 1-byte tamper in BLAKE3 header digest (offset 124) -> rejected cleanly
+    let bad_b3 = clone_bytes(good)
+    defer bad_b3.drop()
+    let prev_b3 = bad_b3.at(124) ?? 0
+    set_byte_checked(bad_b3, 124, prev_b3 ^ 0xff)
+    match sysroot_validate_bundle(bad_b3) {
+        Ok(_) => { assert_msg(false, "BLAKE3-tampered sysroot MUST be rejected") },
+        Err(_) => {},
+    }
+
+    // 3f. Missing sysroot file path -> rejected cleanly
+    let db_missing = QueryDb.new()
+    defer db_missing.destroy()
+    match sysroot_hydrate_query_db(db_missing, "/tmp/kova-definitely-does-not-exist-999999.sysroot") {
+        Ok(_) => { assert_msg(false, "missing sysroot file MUST return Err") },
+        Err(_) => {},
+    }
+
+    // 3g. Cyclic std modules rejected by builder
+    let cyc = DomainVec[(String, String)].with_capacity(2)
+    defer cyc.destroy()
+    cyc.push(("std/a.kova", "package std.cyc_a\nimport std.cyc_b\npub fn a() -> i64 { return 1 }\n"))
+    cyc.push(("std/b.kova", "package std.cyc_b\nimport std.cyc_a\npub fn b() -> i64 { return 2 }\n"))
+    match sysroot_build_bundle_bytes(cyc) {
+        Ok((b, _)) => {
+            b.drop()
+            assert_msg(false, "cyclic std modules MUST be rejected")
+        },
+        Err(e) => { assert_msg(contains(e, "cyclic"), "expected cyclic error, got: " + e) },
+    }
+}
+
+// ── Test 4: Zero Allocation Leaks Audit under TestDomain ──────────────────────
+
+@test("4. Zero memory leaks across build + validate + hydrate + user compile under TestDomain")
+fn test_sysroot_zero_leaks_testdomain() {
+    let domain = TestDomain.create(2026)
+    defer domain.destroy()
+    assert(domain.track_alloc("all"))
+    defer domain.stop_tracking()
+
+    let srcs = build_std_fixture_sources(false)
+    let built = sysroot_build_bundle_bytes(srcs)
+    srcs.destroy()
+    match built {
+        Ok((bundle, _st)) => {
+            let db = QueryDb.new()
+            let hyd = sysroot_hydrate_query_db_bytes(db, bundle, "leak-check")
+            bundle.drop()
+            match hyd {
+                Ok(_ls) => {
+                    let user_specs = DomainVec[PkgSourceSpec].with_capacity(1)
+                    user_specs.push(PkgSourceSpec.single_file(
+                        "app.leakcheck",
+                        "src/leakcheck.kova",
+                        "package app.leakcheck\nimport std.fast_math.{clamp_i64}\npub fn f(x: i64) -> i64 { return clamp_i64(x, 0, 10) }\n",
+                    ))
+                    let plan_res = build_package_dag(db, user_specs)
+                    destroy_specs(user_specs)
+                    match plan_res {
+                        Ok(plan) => {
+                            let rep_res = execute_dag_incremental(db, DagExecOptions.parallel(1))
+                            match rep_res {
+                                Ok(rep) => {
+                                    assert_eq(rep.total_errors, 0)
+                                    assert_eq(rep.recomputed_pkgs, 1)
+                                    assert_eq(rep.green_skipped_pkgs, 10)
+                                    rep.destroy()
+                                },
+                                Err(_) => { assert_msg(false, "execute failed in leak check") },
+                            }
+                            plan.destroy()
+                        },
+                        Err(e) => {
+                            e.destroy()
+                            assert_msg(false, "dag plan failed in leak check")
+                        },
+                    }
+                },
+                Err(_) => { assert_msg(false, "hydrate failed in leak check") },
+            }
+            db.destroy()
+        },
+        Err(_) => { assert_msg(false, "build failed in leak check") },
+    }
+    assert(domain.audit())
+}

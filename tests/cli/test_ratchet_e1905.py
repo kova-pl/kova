@@ -94,9 +94,17 @@ def check_todo(compiler, directory, environment):
         if "--batch" in arguments:
             assert "[PASS] green other file" in result.stdout, result.stdout
 
+    # Force the KIR adapter. Both strings originate in frontend storage and
+    # must survive teardown, linking and the isolated child invocation.
+    source.write_text(TESTS.replace("known trap", "缺陷 🚧").replace("the contract is pending", "依赖待修复"))
+    legacy = dict(environment, KEEL_FRONTEND_CACHE="1")
+    result = run((compiler, "test", source), directory, legacy, expected=0)
+    assert "[TODO/XFAIL] 缺陷 🚧: 依赖待修复" in result.stdout, result.stdout
+    assert result.stdout.count("[TODO/XFAIL]") == 2, result.stdout
+
     source.write_text(TESTS.replace(TRAP, "assert(true)"))
     result = run((compiler, "test", source), directory, environment, expected=1)
-    assert "E0810" in result.stderr and "Remove `todo:`" in result.stderr, result.stderr
+    assert "E0829" in result.stderr and "Remove `todo:`" in result.stderr, result.stderr
     assert "[PASS] green sibling" in result.stdout, result.stdout
     assert "[TODO/XFAIL] known trap" not in result.stdout, result.stdout
     assert "[TODO/XFAIL] known_error" in result.stdout, result.stdout
@@ -104,7 +112,7 @@ def check_todo(compiler, directory, environment):
     result = run((compiler, "test", source, "--format=agent"), directory, environment, expected=1)
     diagnostic, summary = map(json.loads, result.stdout.splitlines())
     assert summary["total_errors"] == 1 and summary["ok"] is False, summary
-    assert diagnostic["code"] == "E0810" and "isolation_test.kova:" in diagnostic["loc"], diagnostic
+    assert diagnostic["code"] == "E0829" and "isolation_test.kova:" in diagnostic["loc"], diagnostic
 
     for declaration, diagnostic in (
         ('@test("empty", todo: "  ")', "non-empty quoted"),
@@ -129,10 +137,18 @@ def check_ratchet(compiler, directory, environment):
         report = json.loads(result.stdout)
         assert report["ok"] == (expected is None), report
         if expected is not None:
+            assert all(f.get("reason") for f in report["findings"] if f["code"] == "E1905"), report
             assert any(f["code"] == "E1905" and expected in f["message"] for f in report["findings"]), report
         else:
             assert report["findings"] == [], report
 
+    environment["CI"] = "true"
+    evidence = directory / "evidence.json"
+    evidence.write_text('{"diff":"not a Git baseline"}')
+    missing = run((compiler, "check", "--ci", f"--governance-evidence={evidence}"),
+                  directory, environment, expected=2)
+    assert "Git worktree" in missing.stderr, missing
+    evidence.unlink()
     git("init", "-q")
     git("config", "user.name", "Ratchet Test")
     git("config", "user.email", "ratchet@example.invalid")
@@ -155,9 +171,35 @@ def check_ratchet(compiler, directory, environment):
     base = git("rev-parse", "HEAD")
     explicit = ("--base-ref", base)
     check(*explicit)
+    invalid = run((compiler, "check", "--ack-all"), directory, environment, expected=2)
+    assert "require --ci-governance" in invalid.stderr, invalid
+    blanket = run((compiler, "check", "--ci-governance", "--ack-all", "--json", *explicit),
+                  directory, environment, expected=1)
+    findings = json.loads(blanket.stdout)["findings"]
+    assert [(f["code"], f["scope"]) for f in findings] == [("E1901", "--ack-all")], findings
+
+    pattern = directory / "pattern.kova"
+    pattern.write_text("fn f(n: u8) -> bool { return match n { 256 => true, _ => false } }")
+    for flag in ("--json", "--format=agent"):
+        result = run((compiler, "check", pattern, "--ci-governance", flag, *explicit),
+                     directory, environment, expected=1)
+        if flag == "--json":
+            records = json.loads(result.stdout)["findings"]
+        else:
+            assert len(result.stdout.encode()) <= 1024
+            *records, summary = map(json.loads, result.stdout.splitlines())
+        assert any(r["code"] == "E0844" and r.get("origin_code") == "E0202"
+                   and r.get("reason") == "literal_range" for r in records), records
+    pattern.unlink()
 
     variants.write_text(linux + requires + ensures + identity + other)
     check(*explicit, expected="@requires on fn identity")
+    agent = run((compiler, "check", "--ci-governance", "--format=agent", *explicit),
+                directory, environment, expected=1)
+    assert len(agent.stdout.encode()) <= 1024
+    *records, summary = map(json.loads, agent.stdout.splitlines())
+    assert summary["schema"] == "kova.agent/1"
+    assert any(r["code"] == "E1905" and r["reason"] == "requires_strengthened" for r in records), records
     variants.write_text(linux + identity + other)
     check(*explicit, expected="@ensures on fn identity")
     variants.write_text('@cfg(pointer_width = 64)\n@cfg(target_os = "linux")\n' + ensures + identity + other)
@@ -184,7 +226,7 @@ def check_ratchet(compiler, directory, environment):
     moved.write_text("package ratchet_fixture\n@requires(x > 0)\n" + declaration)
     check(*explicit, expected="@requires on fn ratchet_fixture::unrestricted")
     moved.write_text(moved.read_text() + "\n// @governance-ack: reviewed destination\n")
-    check(*explicit)
+    check(*explicit, expected="@requires on fn ratchet_fixture::unrestricted")
     moved.unlink()
     source.write_text(BASE)
 
@@ -241,6 +283,7 @@ def check_ratchet(compiler, directory, environment):
                 directory, environment, expected=0).stdout
     deletion_ack = {
         "ack_id": "approved-deletion",
+        "baseline_sha": base,
         "author": "A. Reviewer",
         "reason": "Reviewed the tracked deletion",
         "scope": contract_only.name,
@@ -248,8 +291,11 @@ def check_ratchet(compiler, directory, environment):
         "diff_sha256": hashlib.sha256(patch.encode()).hexdigest(),
     }
     acks = directory / "acks.json"
-    acks.write_text(json.dumps([deletion_ack]))
     environment["KEEL_CI_GOVERNANCE_ACKS"] = str(acks)
+    for invalid in ("", "0" * 40):
+        acks.write_text(json.dumps([{**deletion_ack, "baseline_sha": invalid}]))
+        check(*explicit, expected="@ensures on fn nonnegative")
+    acks.write_text(json.dumps([deletion_ack]))
     check(*explicit)
     contract_only.write_text("fn nonnegative() -> i64 { return -1 }\n" + extra_unsafe)
     check(*explicit, expected="@ensures on fn nonnegative")
@@ -271,8 +317,24 @@ def check_ratchet(compiler, directory, environment):
     check(*explicit)
     legacy.write_text("fn original_escape() { unsafe {} }\n")
 
-    source.write_text(removed + "\n// @governance-ack: A. Reviewer approved the removal\n")
-    check(*explicit)
+    for change, expected in ((removed, "deleted_case"), (degraded, "downgraded green"),
+                             (BASE.replace(" && result <= 10", ""), "@ensures"),
+                             (BASE + extra_unsafe, "net increase in unsafe")):
+        source.write_text(change + "\n// @governance-ack: self-approved\n")
+        check(*explicit, expected=expected)
+
+    source.write_text('@ensures(expr: "unknown()")\nfn legacy_expr() -> bool { return true }\n')
+    strict = run((compiler, "check", source), directory, environment, expected=1)
+    # Source migration rejects the retired annotation before contract checking.
+    diagnostic = strict.stdout + strict.stderr
+    assert "E0920" in diagnostic and "`@ensures` is retired" in diagnostic, diagnostic
+    governed = run((compiler, "check", "--ci", "--json", *explicit), directory,
+                   dict(environment, CI="false"), expected=1)
+    assert any(f["code"] == "E0891" and "legacy expr" in f["message"]
+               for f in json.loads(governed.stdout)["findings"]), governed.stdout
+    card = json.loads(run((compiler, "explain", "E0891"), directory, environment, expected=0).stdout)
+    assert "legacy expr:" in card["wrong"] and "typed contract" in card["right"], card
+    assert "Metadata dependencies" in card["invariant"] and "rebuild" in card["right"], card
     graduated = BASE.replace(', todo: "pending implementation"', "").replace("assert(false)", "assert(true)")
     source.write_text(graduated + '\n@test(todo: "new contract")\nfn new_tracked_case() { assert(false) }\n')
     new_test = directory / "new_test.kova"

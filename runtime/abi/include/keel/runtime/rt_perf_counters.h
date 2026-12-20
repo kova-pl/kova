@@ -2,6 +2,7 @@
 
 #if !defined(KEEL_WASM_MINIMAL)
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -66,6 +67,14 @@ typedef enum {
 
 void keel_perf_count(keel_perf_event_t event, uint64_t amount);
 void keel_perf_record_frame_size(size_t bytes);
+void* keel_mem_audit_storage(void);
+int64_t keel_mem_arena_bloat_threshold(void);
+bool keel_mem_arena_tracking_active(void);
+void keel_mem_arena_record_peak(uint64_t peak_bytes);
+void keel_mem_arena_record_reset(void);
+void keel_mem_arena_record_allocs(uint64_t count);
+void keel_mem_arena_check_bloat(const char* label, uint64_t peak_bytes, uint64_t reset_count, uint64_t alloc_count);
+void keel_mem_arena_bloat_suppress_current_process(void);
 
 #ifdef __cplusplus
 }

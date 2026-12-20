@@ -386,6 +386,7 @@ typedef struct {
     keel_io_loop_t* loop;
     uint64_t orphan_id;
     keel_iobuf_t* to_release;
+    keel_completion_t release_holders;
     bool waiter_done;
     bool cleanup_done;
     unsigned reserve_holders_done;
@@ -407,10 +408,13 @@ static void run_production_cleanup(void* context) {
     CHECK(keel_io_orphan_count(chain->loop) == 0);
     CHECK(keel_iobuf_free(chain->to_release));
     chain->cleanup_done = true;
+    keel_completion_signal(&chain->release_holders);
 }
 
 static void finish_reserve_holder(void* context) {
     cleanup_chain_t* chain = context;
+    CHECK(!chain->cleanup_done);
+    CHECK(keel_completion_wait(&chain->release_holders, NULL, deadline()) == KEEL_WAIT_OK);
     CHECK(chain->cleanup_done);
     ++chain->reserve_holders_done;
 }
@@ -430,11 +434,12 @@ static void cleanup_overload(void) {
         CHECK(keel_io_orphan_count(chain.loop) == 1);
 
         keel_cancel_source_init(&chain.cancel);
+        keel_completion_init(&chain.release_holders);
         keel_semaphore_init(&chain.semaphore, 0);
         CHECK(keel_local_sched_spawn(scheduler, wait_for_cancel, &chain) == KEEL_SPAWN_OK);
         CHECK(keel_local_sched_spawn(scheduler, run_production_cleanup, &chain) == KEEL_SPAWN_OK);
         if (pass) {
-            /* Keep all three lanes occupied until the normal tasks dispatch. */
+            /* Priority holders park with all lanes occupied until production cleanup finishes. */
             keel_local_sched_run_cleanup(scheduler, KEEL_CLEANUP_CANCEL_PROPAGATION, finish_reserve_holder, &chain);
             keel_local_sched_run_cleanup(scheduler, KEEL_CLEANUP_IO_DRAIN, finish_reserve_holder, &chain);
             keel_local_sched_run_cleanup(scheduler, KEEL_CLEANUP_RESOURCE_RELEASE, finish_reserve_holder, &chain);

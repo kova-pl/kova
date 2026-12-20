@@ -208,9 +208,9 @@ pub fn release(move value: Outer) {{ builtin.drop_in_place[Outer](move value) }}
 """, error)
 
 
-@pytest.mark.parametrize("call,code", [("cb()", "E0845"), ("apply(cb)", "E0914")])
+@pytest.mark.parametrize("call", ["cb()", "apply(cb)"])
 @pytest.mark.parametrize("promise", ["", "@no_suspend "])
-def test_forwarded_guard(bundled, call, code, promise):
+def test_forwarded_guard(bundled, call, promise):
     check(bundled, f"""@no_suspend
 @effects_of(action)
 fn apply(action: fn() -> bool) -> bool {{ return action() }}
@@ -219,7 +219,7 @@ fn apply(action: fn() -> bool) -> bool {{ return action() }}
 fn guarded(n: i64, cb: {promise}fn() -> bool) -> i64 {{
     return match n {{ _ if {call} => 1, _ => 0 }}
 }}
-""", None if promise else code)
+""", None if promise else "E0845")
 
 
 @pytest.mark.parametrize("payload,error", [("cb", None), ("make()", "E0238")])
@@ -265,10 +265,11 @@ pub fn pass(move value: Item, flag: bool) -> Item {{ {body} }}
 
 
 @pytest.mark.parametrize("result,error", [
-    ("move value", None),
+    ("move value", "E0220"),
     ("Item { n: 0 }", "E0220"),
 ])
 def test_suspending_destructor_transfer(kova, result, error):
+    # A transfer disarms one caller, but the implementation itself is invalid.
     check(kova, f"""@unique
 struct Item {{ n: i64 }}
 impl Drop for Item {{ fn drop(move self) -> void {{ let n = select {{ tick_ns(0) => 0 }} }} }}

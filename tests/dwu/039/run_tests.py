@@ -76,25 +76,25 @@ def render_array(name: str, values: list[int]) -> str:
 
 def text_encoder(name: str, length: int) -> str:
     return f"""fn {name}(codes: [{length}]i64, offset: i64, count: i64) -> Result[String, BytesErr] {{
-    let buffer = try Bytes.new()
+    let buffer = Bytes.new()?
     defer buffer.drop()
     let mut index = 0
     while index < count {{
         let code = codes[offset + index]
         if code < 128 {{
-            try buffer.push_byte(builtin.lossy_to[u8](code))
+            buffer.push_byte(builtin.lossy_to[u8](code))?
         }} else if code < 2048 {{
-            try buffer.push_byte(builtin.lossy_to[u8](192 + code / 64))
-            try buffer.push_byte(builtin.lossy_to[u8](128 + code % 64))
+            buffer.push_byte(builtin.lossy_to[u8](192 + code / 64))?
+            buffer.push_byte(builtin.lossy_to[u8](128 + code % 64))?
         }} else if code < 65536 {{
-            try buffer.push_byte(builtin.lossy_to[u8](224 + code / 4096))
-            try buffer.push_byte(builtin.lossy_to[u8](128 + (code / 64) % 64))
-            try buffer.push_byte(builtin.lossy_to[u8](128 + code % 64))
+            buffer.push_byte(builtin.lossy_to[u8](224 + code / 4096))?
+            buffer.push_byte(builtin.lossy_to[u8](128 + (code / 64) % 64))?
+            buffer.push_byte(builtin.lossy_to[u8](128 + code % 64))?
         }} else {{
-            try buffer.push_byte(builtin.lossy_to[u8](240 + code / 262144))
-            try buffer.push_byte(builtin.lossy_to[u8](128 + (code / 4096) % 64))
-            try buffer.push_byte(builtin.lossy_to[u8](128 + (code / 64) % 64))
-            try buffer.push_byte(builtin.lossy_to[u8](128 + code % 64))
+            buffer.push_byte(builtin.lossy_to[u8](240 + code / 262144))?
+            buffer.push_byte(builtin.lossy_to[u8](128 + (code / 4096) % 64))?
+            buffer.push_byte(builtin.lossy_to[u8](128 + (code / 64) % 64))?
+            buffer.push_byte(builtin.lossy_to[u8](128 + code % 64))?
         }}
         index += 1
     }}

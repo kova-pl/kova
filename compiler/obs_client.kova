@@ -275,6 +275,27 @@ fn obs_interval_less(left: ObsEvent, right: ObsEvent) -> bool {
 fn obs_valid_peer(event: ObsEvent) -> bool {
     return event.entity != 0 && event.generation != 0 && event.peer != 0 && event.peer_generation != 0 && event.peer_generation <= 4294967295
 }
+struct ObsLockEndpoint {
+    event: ObsEvent,
+    index: i64,
+}
+struct ObsLockInterval {
+    start: ObsEvent,
+    start_index: i64,
+    end_index: i64,
+    end_time: u64,
+}
+fn obs_same_lock_interval(left: ObsEvent, right: ObsEvent) -> bool {
+    return left.peer == right.peer && left.peer_generation == right.peer_generation &&
+        left.entity == right.entity && left.generation == right.generation && left.interval == right.interval
+}
+fn obs_lock_endpoint_less(left: ObsLockEndpoint, right: ObsLockEndpoint) -> bool {
+    if !obs_same_lock_interval(left.event, right.event) {
+        return obs_interval_less(left.event, right.event)
+    }
+    if left.event.kind != right.event.kind { return left.event.kind < right.event.kind }
+    return left.index < right.index
+}
 
 // A duplicate endpoint makes an interval ambiguous. Matching timestamps alone
 // never prove a causal edge. I/O keys are token/generation; lock keys also
@@ -314,17 +335,20 @@ pub fn obs_slice(mut e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline
             let _mark = proved.set(i, true)
         }
     }
-    let mut io_order = Vec[ObsEvent].new(); let mut waits = Vec[ObsEvent].new(); let mut holds = Vec[ObsEvent].new()
+    let mut io_order = Vec[ObsEvent].new()
+    let mut lock_endpoints = Vec[ObsLockEndpoint].new()
     defer io_order.drop()
-    defer waits.drop()
-    defer holds.drop()
-    for event in events.as_slice() {
+    defer lock_endpoints.drop()
+    for i in 0..events.len() {
+        let event = events.index_get(i)
         if !obs_valid_peer(event) { continue }
         if event.kind == 262 { io_order.push(event) }
-        else if event.interval != 0 && event.kind == 260 { waits.push(event) }
-        else if event.interval != 0 && event.kind == 258 { holds.push(event) }
+        else if event.interval != 0 && event.kind >= 258 && event.kind <= 261 {
+            lock_endpoints.push(ObsLockEndpoint { event: event, index: i })
+        }
     }
-    io_order.sort_by(obs_resource_less); waits.sort_by(obs_interval_less); holds.sort_by(obs_interval_less)
+    io_order.sort_by(obs_resource_less)
+    lock_endpoints.sort_by(obs_lock_endpoint_less)
     for start in io_order.as_slice() {
         let i = obs_endpoint(events.as_slice(), start, 262, false)
         if i < 0 { continue }
@@ -336,27 +360,82 @@ pub fn obs_slice(mut e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline
             obs_event_json(start) + ",\"to\":" + obs_event_json(end) + "}")
         let _start = proved.set(i, true); let _end = proved.set(end_index, true)
     }
-    for wait in waits.as_slice() {
-        let i = obs_endpoint(events.as_slice(), wait, 260, true)
-        if wait.tag != tag || i < 0 { continue }
-        let end_index = obs_endpoint(events.as_slice(), wait, 261, true)
-        if end_index < 0 { continue }
-        let end = events.index_get(end_index)
-        if end.tag != tag || wait.time >= end.time { continue }
-        for hold in holds.as_slice() {
-            let j = obs_endpoint(events.as_slice(), hold, 258, true)
-            if j < 0 || hold.peer != wait.peer || hold.peer_generation != wait.peer_generation ||
-                (hold.entity == wait.entity && hold.generation == wait.generation) { continue }
-            let released_index = obs_endpoint(events.as_slice(), hold, 259, true)
-            if released_index < 0 { continue }
-            let released = events.index_get(released_index); let first = if wait.time > hold.time { wait.time } else { hold.time }
-            let last = if end.time < released.time { end.time } else { released.time }
-            if first >= last { continue }
-            if slice.edges.len() == 1024 { slice.envelope = obs_envelope(mut e, OBS_PARTIAL, "causal_edge_limit", 0, lease); return slice }
-            slice.edges.push(f"{{\"kind\":\"lock_overlap\",\"lock_id\":{wait.peer},\"lock_generation\":{wait.peer_generation},\"overlap_start_mono_ns\":{first},\"overlap_end_mono_ns\":{last},\"from\":" +
-                obs_event_json(hold) + ",\"to\":" + obs_event_json(wait) + "}")
-            let _a = proved.set(i, true); let _b = proved.set(end_index, true); let _c = proved.set(j, true); let _d = proved.set(released_index, true)
+    let mut resolved_waits = Vec[ObsLockInterval].new()
+    let mut resolved_holds = Vec[ObsLockInterval].new()
+    defer resolved_waits.drop()
+    defer resolved_holds.drop()
+    let mut ep_idx: i64 = 0
+    while ep_idx < lock_endpoints.len() {
+        let group_event = lock_endpoints.index_get(ep_idx).event
+        let mut hold_start_count: i64 = 0
+        let mut hold_start_index: i64 = -1
+        let mut hold_end_count: i64 = 0
+        let mut hold_end_index: i64 = -1
+        let mut wait_start_count: i64 = 0
+        let mut wait_start_index: i64 = -1
+        let mut wait_end_count: i64 = 0
+        let mut wait_end_index: i64 = -1
+        while ep_idx < lock_endpoints.len() && obs_same_lock_interval(lock_endpoints.index_get(ep_idx).event, group_event) {
+            let ep = lock_endpoints.index_get(ep_idx)
+            if ep.event.kind == 258 { hold_start_count += 1; hold_start_index = ep.index }
+            else if ep.event.kind == 259 { hold_end_count += 1; hold_end_index = ep.index }
+            else if ep.event.kind == 260 { wait_start_count += 1; wait_start_index = ep.index }
+            else if ep.event.kind == 261 { wait_end_count += 1; wait_end_index = ep.index }
+            ep_idx += 1
         }
+        if wait_start_count == 1 && wait_end_count == 1 {
+            let wait_start = events.index_get(wait_start_index)
+            let wait_end = events.index_get(wait_end_index)
+            if wait_start.tag == tag && wait_end.tag == tag && wait_start.time < wait_end.time {
+                resolved_waits.push(ObsLockInterval { start: wait_start, start_index: wait_start_index, end_index: wait_end_index, end_time: wait_end.time })
+            }
+        }
+        if hold_start_count == 1 && hold_end_count == 1 {
+            let hold_start = events.index_get(hold_start_index)
+            let hold_end = events.index_get(hold_end_index)
+            if hold_start.time < hold_end.time {
+                resolved_holds.push(ObsLockInterval { start: hold_start, start_index: hold_start_index, end_index: hold_end_index, end_time: hold_end.time })
+            }
+        }
+    }
+    let mut hold_group_start: i64 = 0
+    let mut wait_group_start: i64 = 0
+    while wait_group_start < resolved_waits.len() {
+        let group_wait = resolved_waits.index_get(wait_group_start).start
+        while hold_group_start < resolved_holds.len() && obs_resource_less(resolved_holds.index_get(hold_group_start).start, group_wait) {
+            hold_group_start += 1
+        }
+        let mut hold_group_end = hold_group_start
+        while hold_group_end < resolved_holds.len() &&
+            resolved_holds.index_get(hold_group_end).start.peer == group_wait.peer &&
+            resolved_holds.index_get(hold_group_end).start.peer_generation == group_wait.peer_generation {
+            hold_group_end += 1
+        }
+        let mut wait_group_end = wait_group_start + 1
+        while wait_group_end < resolved_waits.len() &&
+            resolved_waits.index_get(wait_group_end).start.peer == group_wait.peer &&
+            resolved_waits.index_get(wait_group_end).start.peer_generation == group_wait.peer_generation {
+            wait_group_end += 1
+        }
+        if hold_group_start < hold_group_end {
+            for wi in wait_group_start..wait_group_end {
+                let wait = resolved_waits.index_get(wi)
+                for hi in hold_group_start..hold_group_end {
+                    let hold = resolved_holds.index_get(hi)
+                    if hold.start.entity == wait.start.entity && hold.start.generation == wait.start.generation { continue }
+                    let first = if wait.start.time > hold.start.time { wait.start.time } else { hold.start.time }
+                    let last = if wait.end_time < hold.end_time { wait.end_time } else { hold.end_time }
+                    if first >= last { continue }
+                    if slice.edges.len() == 1024 { slice.envelope = obs_envelope(mut e, OBS_PARTIAL, "causal_edge_limit", 0, lease); return slice }
+                    slice.edges.push(f"{{\"kind\":\"lock_overlap\",\"lock_id\":{wait.start.peer},\"lock_generation\":{wait.start.peer_generation},\"overlap_start_mono_ns\":{first},\"overlap_end_mono_ns\":{last},\"from\":" +
+                        obs_event_json(hold.start) + ",\"to\":" + obs_event_json(wait.start) + "}")
+                    let _a = proved.set(wait.start_index, true); let _b = proved.set(wait.end_index, true)
+                    let _c = proved.set(hold.start_index, true); let _d = proved.set(hold.end_index, true)
+                }
+            }
+        }
+        wait_group_start = wait_group_end
+        hold_group_start = hold_group_end
     }
     for i in 0..events.len() {
         if proved.index_get(i) { continue }
@@ -436,7 +515,7 @@ struct ObsCapture { lease: u64, evidence: ObsEvidence, }
 pub struct ObsClient {
     auth: Bytes,
     build_id: String,
-    exchange: fn(Bytes) -> Option[Bytes],
+    exchange: fn([]u8) -> Option[Bytes],
     clock: fn() -> u64,
     audit: fn(String) -> bool,
     sequence: Vec[u64],
@@ -453,7 +532,7 @@ fn obs_hex(bytes: []u8, count: i64) -> String {
     }
     return out
 }
-pub fn obs_client(mut auth: Bytes, exchange: fn(Bytes) -> Option[Bytes], clock: fn() -> u64, audit: fn(String) -> bool) -> Option[ObsClient] {
+pub fn obs_client(mut auth: Bytes, exchange: fn([]u8) -> Option[Bytes], clock: fn() -> u64, audit: fn(String) -> bool) -> Option[ObsClient] {
     if auth.len() != 64 { return None }
     let copy = auth.slice_copy(0, 64) catch { return None }; let mut sequence = Vec[u64].new(); sequence.push(0)
     return Some(ObsClient { auth: move copy, build_id: obs_hex(auth.as_slice(), 32), exchange: exchange, clock: clock, audit: audit,
@@ -469,7 +548,7 @@ fn obs_client_call(mut client: ObsClient, opcode: i64, mut args: Bytes) -> Optio
     let id = previous + 1; let _next = client.sequence.set(0, previous + 1)
     let header = ObsStubFrameHeader { opcode: opcode, flags: 0, request_id: id, status: OBS_OK }
     let Some(move request) = obs_encode_payload(header, args.as_slice()) else { return None }
-    let Some(move response_owner) = (client.exchange)(move request) else { return None }
+    let Some(move response_owner) = (client.exchange)(request.as_slice()) else { return None }
     let mut response = move response_owner
     defer response.drop()
     let Some(move frame) = obs_decode_frame(mut response) else { return None }
@@ -687,16 +766,16 @@ fn obs_ring_page(payload: []u8, windowed: bool, worker: u64, cursor: RingReadCur
     for i in 0..count { if obs_read_event(payload, prefix + i * 64).worker != worker { return None } }
     return Some(page)
 }
-fn obs_client_ring_slice(mut client: ObsClient, lease: u64, tag: u64, mut error: Vec[i64]) -> Option[ObsSlice] {
-    let Some(move args_owner) = obs_client_args(mut client, 20) else { return None }
+fn obs_client_ring_slice(mut client: ObsClient, lease: u64, tag: u64) -> Result[ObsSlice, i64] {
+    let Some(move args_owner) = obs_client_args(mut client, 20) else { return Err(OBS_UNAVAILABLE) }
     let mut args = move args_owner
     defer args.drop()
-    let Some(move overview_args_owner) = obs_client_args(mut client, 0) else { return None }
+    let Some(move overview_args_owner) = obs_client_args(mut client, 0) else { return Err(OBS_UNAVAILABLE) }
     let mut overview_args = move overview_args_owner
     defer overview_args.drop()
-    let Some(move overview) = obs_client_call(mut client, 2, mut overview_args) else { return None }
+    let Some(move overview) = obs_client_call(mut client, 2, mut overview_args) else { return Err(OBS_UNAVAILABLE) }
     defer overview.payload.drop()
-    if overview.status != OBS_OK || overview.payload.len() != 24 { let _error = error.set(0, obs_invalid_evidence_status(overview.status)); return None }
+    if overview.status != OBS_OK || overview.payload.len() != 24 { return Err(obs_invalid_evidence_status(overview.status)) }
     let workers = obs_read_le(overview.payload.as_slice(), 20, 4)
     let _lease = obs_write_le(mut args, 64, 8, lease)
     let _limit = obs_write_le(mut args, 76, 4, builtin.lossy_to[u64](OBS_RING_LIMIT))
@@ -707,6 +786,7 @@ fn obs_client_ring_slice(mut client: ObsClient, lease: u64, tag: u64, mut error:
     let mut pages = 0
     let mut accepted = false
     let mut failed = false
+    let mut error = OBS_UNAVAILABLE
     let mut windowed = true
     while worker < workers && pages < OBS_RING_MAX_PAGES && !failed {
         let _worker = obs_write_le(mut args, 72, 4, worker)
@@ -723,7 +803,7 @@ fn obs_client_ring_slice(mut client: ObsClient, lease: u64, tag: u64, mut error:
             }
             let ObsFrame { payload: move payload, status, .. } = move reply
             if status != OBS_OK && status != OBS_PARTIAL {
-                let _error = error.set(0, status); payload.drop(); failed = true; break
+                error = status; payload.drop(); failed = true; break
             }
             if !windowed && status == OBS_PARTIAL && payload.len() == 0 {
                 e.event_history_missing = true; payload.drop(); break
@@ -753,7 +833,7 @@ fn obs_client_ring_slice(mut client: ObsClient, lease: u64, tag: u64, mut error:
         e.ring_gap = e.ring_gap || cursor.has_gap
         worker += 1
     }
-    if failed && !accepted { return None }
+    if failed && !accepted { return Err(error) }
     e.event_history_missing = e.event_history_missing || failed || worker < workers
     if !e.events.is_empty() {
         e.start = e.events.index_get(0).time; e.end = e.start
@@ -766,7 +846,7 @@ fn obs_client_ring_slice(mut client: ObsClient, lease: u64, tag: u64, mut error:
     let mut slice = obs_slice(mut e, OBS_PARTIAL, lease, tag, 0, "")
     // Keep validated pages after advancing the remote tail, even if page admission fails.
     client.captures.push(ObsCapture { lease: lease, evidence: move e })
-    return Some(move slice)
+    return Ok(move slice)
 }
 pub fn obs_client_causal_slice(mut client: ObsClient, lease: u64, tag: u64, budget: i64, cursor: String) -> ObsResponse {
     if obs_failure(client.build_id, OBS_DENIED, budget, "token_budget").json == "" { return obs_empty_response(OBS_DENIED) }
@@ -797,10 +877,9 @@ pub fn obs_client_causal_slice(mut client: ObsClient, lease: u64, tag: u64, budg
         let mut reply = move reply_owner
         defer reply.payload.drop()
         if reply.status == OBS_UNAVAILABLE && reply.payload.len() == 0 {
-            let mut error = Vec[i64].new(); error.push(OBS_UNAVAILABLE)
-            defer error.drop()
-            let Some(move frozen) = obs_client_ring_slice(mut client, lease, tag, mut error) else { return obs_failure(client.build_id, error.index_get(0), budget, "event_history") }
-            frozen
+            obs_client_ring_slice(mut client, lease, tag) catch status {
+                return obs_failure(client.build_id, status, budget, "event_history")
+            }
         } else {
             if reply.status != OBS_OK && reply.status != OBS_PARTIAL { return obs_failure(client.build_id, reply.status, budget, "event_history") }
             let Some(move e_owner) = obs_decode_evidence(mut reply.payload, client.build_id) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, budget, "event_history") }
@@ -819,5 +898,5 @@ pub fn obs_client_causal_slice(mut client: ObsClient, lease: u64, tag: u64, budg
 pub fn obs_client_destroy(move client: ObsClient) {
     let mut owned = move client
     // The client's private credential copy is never returned or logged.
-    for i in 0..owned.auth.len() { owned.auth.set(i, 0) catch {} }
+    for i in 0..owned.auth.len() { owned.auth.set(i, 0) catch { assert_msg(false, "cannot clear client auth byte") } }
 }

@@ -1,0 +1,159 @@
+package compiler_rewrite
+
+// Indexes use source declaration order. A missing candidate has rank -1.
+const REWRITE_NONE: i64 = -1
+const REWRITE_STOP: i64 = 0
+const REWRITE_LLVM: i64 = 1
+const REWRITE_DIRECT: i64 = 2
+const REWRITE_REJECT: i64 = 3
+
+struct RewritePosition {
+    line: i64,
+    column: i64,
+    after_cr: bool,
+}
+
+struct RewriteRouteRequest {
+    needs_emitter: bool,
+    prefer_direct: bool,
+    strict_direct: bool,
+    direct_supported: bool,
+    llvm_supported: bool,
+}
+
+struct RewriteRoute {
+    emitter: i64,
+    fallback: bool,
+}
+
+const REWRITE_INVALID: i64 = -1
+const REWRITE_WAIT: i64 = 0
+const REWRITE_START: i64 = 1
+struct RewriteBudget {
+    limit: i64,
+    live: i64,
+    slots: i64,
+    active: i64,
+}
+
+const REWRITE_ANALYSIS: i64 = 1
+const REWRITE_LEGACY: i64 = 2
+const REWRITE_VERIFIED: i64 = 3
+struct RewriteInputRequest {
+    analysis_only: bool,
+    export_kir: bool,
+    probe: bool,
+    hotpatch: bool,
+    legacy_cache: bool,
+    pir_complete: bool,
+}
+
+struct RewriteHandoff {
+    reader_count: i64,
+    references_frontend: bool,
+    pending_publish_borrows: bool,
+    pending_test_metadata_borrows: bool,
+    dependencies_detached: bool,
+}
+
+struct RewriteSnapshot {
+    revision: i64,
+    cancelled: bool,
+    usable: bool,
+}
+
+// Digests are computed by the caller over all semantic inputs, including flags.
+struct RewriteCacheKey {
+    schema: i64,
+    abi_digest: String,
+    inputs_digest: String,
+    toolchain_digest: String,
+}
+
+struct RewriteOutcome {
+    cancelled: bool,
+    verification_ok: bool,
+    emitted: bool,
+    published: bool,
+}
+
+// Lines and byte columns are one-based. Keep the CR flag across input chunks.
+fn rewrite_line_position(previous: RewritePosition, byte: i64) -> RewritePosition {
+    if byte == 13 {
+        return RewritePosition { line: previous.line + 1, column: 1, after_cr: true }
+    }
+    if byte == 10 {
+        let delta: i64 = if previous.after_cr { 0 } else { 1 }
+        return RewritePosition { line: previous.line + delta, column: 1, after_cr: false }
+    }
+    return RewritePosition { line: previous.line, column: previous.column + 1, after_cr: false }
+}
+
+fn rewrite_span_valid(offset: i64, length: i64, total: i64) -> bool {
+    if offset < 0 || length < 0 || total < offset { return false }
+    return length <= total - offset
+}
+
+// Both arguments are ranks of candidates that already matched.
+fn rewrite_first_impl(exact: i64, pattern: i64) -> i64 {
+    if exact == REWRITE_NONE { return pattern }
+    if pattern == REWRITE_NONE || exact < pattern { return exact }
+    return pattern
+}
+
+fn rewrite_publishable(snapshot: RewriteSnapshot, current_revision: i64) -> bool {
+    return snapshot.usable && !snapshot.cancelled && snapshot.revision == current_revision
+}
+
+fn rewrite_choose_route(request: RewriteRouteRequest) -> RewriteRoute {
+    if !request.needs_emitter {
+        return RewriteRoute { emitter: REWRITE_STOP, fallback: false }
+    }
+    if request.prefer_direct || request.strict_direct {
+        if request.direct_supported {
+            return RewriteRoute { emitter: REWRITE_DIRECT, fallback: false }
+        }
+        if request.strict_direct {
+            return RewriteRoute { emitter: REWRITE_REJECT, fallback: false }
+        }
+    }
+    if request.llvm_supported {
+        return RewriteRoute { emitter: REWRITE_LLVM, fallback: request.prefer_direct }
+    }
+    return RewriteRoute { emitter: REWRITE_REJECT, fallback: false }
+}
+
+// The caller decides if all target-specific features have a verified projection.
+fn rewrite_select_input(request: RewriteInputRequest) -> i64 {
+    if request.analysis_only { return REWRITE_ANALYSIS }
+    if request.export_kir || request.probe || request.hotpatch || request.legacy_cache || !request.pir_complete {
+        return REWRITE_LEGACY
+    }
+    return REWRITE_VERIFIED
+}
+
+// This is a readiness predicate, never a proof that the input is self-contained.
+fn rewrite_finish_frontend(ready: RewriteHandoff) -> bool {
+    return ready.reader_count == 0 && !ready.references_frontend &&
+        !ready.pending_publish_borrows && !ready.pending_test_metadata_borrows && ready.dependencies_detached
+}
+
+// A permanently oversized task must not wait indefinitely on an idle worker.
+fn rewrite_admit(budget: RewriteBudget, estimate: i64) -> i64 {
+    if budget.limit <= 0 || budget.live < 0 || budget.live > budget.limit ||
+        budget.slots <= 0 || budget.active < 0 || budget.active > budget.slots ||
+        estimate < 0 || estimate > budget.limit { return REWRITE_INVALID }
+    if budget.active == budget.slots || estimate > budget.limit - budget.live { return REWRITE_WAIT }
+    return REWRITE_START
+}
+
+fn rewrite_accept_cache(expected: RewriteCacheKey, actual: RewriteCacheKey, verified: bool) -> bool {
+    return verified && expected.schema > 0 && expected.schema == actual.schema &&
+        expected.abi_digest != "" && expected.abi_digest == actual.abi_digest &&
+        expected.inputs_digest != "" && expected.inputs_digest == actual.inputs_digest &&
+        expected.toolchain_digest != "" && expected.toolchain_digest == actual.toolchain_digest
+}
+
+fn rewrite_commit_reads(result: RewriteOutcome) -> bool {
+    return !result.cancelled && result.verification_ok && result.emitted && result.published
+}

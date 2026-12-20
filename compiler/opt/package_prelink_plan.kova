@@ -4,9 +4,11 @@
 package stage1.opt.package_prelink_plan
 
 import stage1.build_dag.{build_digest_valid}
-import std.bytes.{Bytes}
-import std.collections.{HashSet, Vec}
-import std.crypto.{sha256_hex_bytes_buf}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import std.encoding.{ByteString}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
+import std.crypto.{sha256_hex_bytes}
 import std.fmt.{fmt_i64}
 import std.text.scan.{byte_at, byte_len, ends_with, starts_with}
 
@@ -28,7 +30,7 @@ pub struct PrelinkObject {
 
 pub struct PrelinkPackage {
     pub name: String,
-    pub objects: Vec[PrelinkObject],
+    pub objects: DomainVec[PrelinkObject],
     // Keep packages under active development at loose object granularity.
     pub active: bool,
 }
@@ -45,18 +47,18 @@ pub struct PackagePrelinkJob {
     pub package_name: String,
     pub key: String,
     pub artifact_path: String,
-    pub objects: Vec[String],
+    pub objects: DomainVec[String],
 }
 
 impl PackagePrelinkJob {
     // Use a unique temporary in the cache directory. After successful ld -r,
     // the executor verifies the result and atomically publishes artifact_path.
     // The caller owns the returned argv, which excludes the executable.
-    pub fn partial_link_args(self, temporary_output: String) -> Result[Vec[String], PrelinkError] {
+    pub fn partial_link_args(self, temporary_output: String) -> Result[DomainVec[String], PrelinkError] {
         if !field_valid(temporary_output) { return Err(PrelinkError.InvalidTemporaryOutput) }
         let output = path_arg(temporary_output)
         if output == self.artifact_path { return Err(PrelinkError.InvalidTemporaryOutput) }
-        let args = Vec[String].with_capacity(3 + self.objects.len())
+        let args = DomainVec[String].with_capacity(3 + self.objects.len())
         args.push("-r")
         args.push("-o")
         args.push(output)
@@ -67,10 +69,10 @@ impl PackagePrelinkJob {
 
 pub struct PackagePrelinkPlan {
     pub linker: String,
-    pub jobs: Vec[PackagePrelinkJob],
+    pub jobs: DomainVec[PackagePrelinkJob],
     // Includes reusable artifacts and outputs of jobs. Run jobs successfully
     // before invoking the final link.
-    pub final_inputs: Vec[String],
+    pub final_inputs: DomainVec[String],
 }
 
 impl PackagePrelinkPlan {
@@ -97,34 +99,34 @@ fn path_arg(path: String) -> String {
     return path
 }
 
-fn digest_field(bytes: Bytes, value: String) -> Result[void, PrelinkError] {
+fn digest_field(bytes: DomainBytes, value: String) -> Result[void, PrelinkError] {
     bytes.append_str(fmt_i64(byte_len(value)) + ":") catch { return Err(PrelinkError.OutOfMemory) }
     bytes.append_str(value) catch { return Err(PrelinkError.OutOfMemory) }
     return Ok(void)
 }
 
 fn package_key(config: PrelinkConfig, pkg: PrelinkPackage) -> Result[String, PrelinkError] {
-    let bytes = Bytes.from_str("kova.package-prelink.v1") catch { return Err(PrelinkError.OutOfMemory) }
+    let bytes = DomainBytes.from_str("kova.package-prelink.v1") catch { return Err(PrelinkError.OutOfMemory) }
     defer bytes.drop()
-    try digest_field(bytes, config.target)
-    try digest_field(bytes, config.linker_fingerprint)
-    try digest_field(bytes, pkg.name)
+    digest_field(bytes, config.target)?
+    digest_field(bytes, config.linker_fingerprint)?
+    digest_field(bytes, pkg.name)?
     // ld -r sees the ordered object stream. Paths can vary across worktrees.
-    for obj in pkg.objects { try digest_field(bytes, obj.digest) }
-    return Ok(sha256_hex_bytes_buf(bytes))
+    for obj in pkg.objects { digest_field(bytes, obj.digest)? }
+    return Ok(sha256_hex_bytes(domain_byte_string(bytes)))
 }
 
 // cached_keys contains validated cache artifacts for this cache directory.
 // The planner never runs a linker or accesses the filesystem.
-pub fn plan_package_prelink(config: PrelinkConfig, first_inputs: Vec[String],
-    packages: Vec[PrelinkPackage], cached_keys: HashSet[String]) -> Result[PackagePrelinkPlan, PrelinkError] {
+pub fn plan_package_prelink(config: PrelinkConfig, first_inputs: DomainVec[String],
+    packages: DomainVec[PrelinkPackage], cached_keys: DomainSet[String]) -> Result[PackagePrelinkPlan, PrelinkError] {
     if !field_valid(config.target) || !field_valid(config.linker) ||
         !field_valid(config.linker_fingerprint) || !field_valid(config.cache_dir) {
         return Err(PrelinkError.InvalidConfiguration)
     }
 
     let plan = PackagePrelinkPlan {
-        linker: config.linker, jobs: Vec[PackagePrelinkJob].new(), final_inputs: Vec[String].new(),
+        linker: config.linker, jobs: DomainVec[PackagePrelinkJob].new(), final_inputs: DomainVec[String].new(),
     }
     fill_plan(plan, config, first_inputs, packages, cached_keys) catch error {
         plan.destroy()
@@ -133,9 +135,9 @@ pub fn plan_package_prelink(config: PrelinkConfig, first_inputs: Vec[String],
     return Ok(plan)
 }
 
-fn fill_plan(plan: PackagePrelinkPlan, config: PrelinkConfig, first_inputs: Vec[String],
-    packages: Vec[PrelinkPackage], cached_keys: HashSet[String]) -> Result[void, PrelinkError] {
-    let package_names = HashSet[String].with_capacity(packages.len())
+fn fill_plan(plan: PackagePrelinkPlan, config: PrelinkConfig, first_inputs: DomainVec[String],
+    packages: DomainVec[PrelinkPackage], cached_keys: DomainSet[String]) -> Result[void, PrelinkError] {
+    let package_names = DomainSet[String].with_capacity(packages.len())
     defer package_names.drop()
     let folder = if ends_with(config.cache_dir, "/") {
         config.cache_dir
@@ -161,10 +163,10 @@ fn fill_plan(plan: PackagePrelinkPlan, config: PrelinkConfig, first_inputs: Vec[
             continue
         }
 
-        let key = try package_key(config, pkg)
+        let key = package_key(config, pkg)?
         let artifact_path = path_arg(folder + key + ".ro")
         if !cached_keys.contains(key) {
-            let objects = Vec[String].with_capacity(pkg.objects.len())
+            let objects = DomainVec[String].with_capacity(pkg.objects.len())
             for obj in pkg.objects { objects.push(path_arg(obj.path)) }
             plan.jobs.push(PackagePrelinkJob {
                 package_name: pkg.name, key: key, artifact_path: artifact_path, objects: objects,

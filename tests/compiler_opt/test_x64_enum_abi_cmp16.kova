@@ -1,0 +1,422 @@
+//! Unit tests for SysV AMD64 nested enum aggregate classification (`x64_abi.kova`)
+//! and 16-bit immediate `cmp_ri` encoding (`x64_isa.kova`).
+
+package compiler_opt_x64_enum_abi_cmp16_tests
+
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_common.direct_types.{DirectAbi}
+import stage1.direct_x86_64.x64_abi.{
+    X64ArgLoc, X64EightbyteClass, X64PassMode, X64RetLoc, x64_assign_call_plan, x64_classify_type,
+}
+import stage1.direct_x86_64.x64_isa.{X64CodeBuf, reg_r8, reg_rax, reg_rdi, xmm_0}
+import stage1.pir.cbpir_format.{
+    CBPIR_NONE, CBPIR_TYF_PACKED, CBPIR_TY_ENUM, CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_I32,
+    CBPIR_TY_STRUCT, CBPIR_TY_U8, CbpirField, CbpirInternPool, CbpirType, CbpirVariant,
+}
+import stage1.storage.vec.{DomainVec}
+
+fn prim_type(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind,
+        flags: 0,
+        tag_bits: 0,
+        align: 0,
+        name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE,
+        second: CBPIR_NONE,
+        extra_start: 0,
+        extra_len: 0,
+    }
+}
+
+@test("x64_isa cmp_ri encodes 16-bit imm16 as 2 bytes and preserves imm8/32/64 encodings")
+fn test_x64_cmp_ri_16bit_encoding() -> Result[void, String] {
+    // 16-bit non-imm8 on RAX: `cmp ax, 0x1234` -> 66 81 F8 34 12
+    let c16 = X64CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer c16.destroy()
+    c16.cmp_ri(reg_rax(), 0x1234, 16)
+    assert_eq(c16.buf.len(), 5)
+    assert_eq(c16.buf.at(0) ?? 0, 0x66)
+    assert_eq(c16.buf.at(1) ?? 0, 0x81)
+    assert_eq(c16.buf.at(2) ?? 0, 0xF8)
+    assert_eq(c16.buf.at(3) ?? 0, 0x34)
+    assert_eq(c16.buf.at(4) ?? 0, 0x12)
+
+    // 16-bit non-imm8 on extended GPR R8: `cmp r8w, 0x1234` -> 66 41 81 F8 34 12
+    let c16_r8 = X64CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer c16_r8.destroy()
+    c16_r8.cmp_ri(reg_r8(), 0x1234, 16)
+    assert_eq(c16_r8.buf.len(), 6)
+    assert_eq(c16_r8.buf.at(0) ?? 0, 0x66)
+    assert_eq(c16_r8.buf.at(1) ?? 0, 0x41)
+    assert_eq(c16_r8.buf.at(2) ?? 0, 0x81)
+    assert_eq(c16_r8.buf.at(3) ?? 0, 0xF8)
+    assert_eq(c16_r8.buf.at(4) ?? 0, 0x34)
+    assert_eq(c16_r8.buf.at(5) ?? 0, 0x12)
+
+    // 16-bit negative non-imm8: `cmp ax, -200` (-200 == 0xFF38) -> 66 81 F8 38 FF
+    let c16_neg = X64CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer c16_neg.destroy()
+    c16_neg.cmp_ri(reg_rax(), -200, 16)
+    assert_eq(c16_neg.buf.len(), 5)
+    assert_eq(c16_neg.buf.at(0) ?? 0, 0x66)
+    assert_eq(c16_neg.buf.at(1) ?? 0, 0x81)
+    assert_eq(c16_neg.buf.at(2) ?? 0, 0xF8)
+    assert_eq(c16_neg.buf.at(3) ?? 0, 0x38)
+    assert_eq(c16_neg.buf.at(4) ?? 0, 0xFF)
+
+    // 16-bit sign-extended imm8 short form preserved: `cmp ax, 42` -> 66 83 F8 2A
+    let c16_imm8 = X64CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer c16_imm8.destroy()
+    c16_imm8.cmp_ri(reg_rax(), 42, 16)
+    assert_eq(c16_imm8.buf.len(), 4)
+    assert_eq(c16_imm8.buf.at(0) ?? 0, 0x66)
+    assert_eq(c16_imm8.buf.at(1) ?? 0, 0x83)
+    assert_eq(c16_imm8.buf.at(2) ?? 0, 0xF8)
+    assert_eq(c16_imm8.buf.at(3) ?? 0, 0x2A)
+
+    // 16-bit negative imm8 short form preserved: `cmp ax, -1` -> 66 83 F8 FF
+    let c16_imm8_neg = X64CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer c16_imm8_neg.destroy()
+    c16_imm8_neg.cmp_ri(reg_rax(), -1, 16)
+    assert_eq(c16_imm8_neg.buf.len(), 4)
+    assert_eq(c16_imm8_neg.buf.at(0) ?? 0, 0x66)
+    assert_eq(c16_imm8_neg.buf.at(1) ?? 0, 0x83)
+    assert_eq(c16_imm8_neg.buf.at(2) ?? 0, 0xF8)
+    assert_eq(c16_imm8_neg.buf.at(3) ?? 0, 0xFF)
+
+    // 32-bit non-imm8 unchanged: `cmp eax, 0x1234` -> 81 F8 34 12 00 00
+    let c32 = X64CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer c32.destroy()
+    c32.cmp_ri(reg_rax(), 0x1234, 32)
+    assert_eq(c32.buf.len(), 6)
+    assert_eq(c32.buf.at(0) ?? 0, 0x81)
+    assert_eq(c32.buf.at(1) ?? 0, 0xF8)
+    assert_eq(c32.buf.at(2) ?? 0, 0x34)
+    assert_eq(c32.buf.at(3) ?? 0, 0x12)
+    assert_eq(c32.buf.at(4) ?? 0, 0x00)
+    assert_eq(c32.buf.at(5) ?? 0, 0x00)
+
+    // 64-bit non-imm8 unchanged: `cmp rax, 0x1234` -> 48 81 F8 34 12 00 00
+    let c64 = X64CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer c64.destroy()
+    c64.cmp_ri(reg_rax(), 0x1234, 64)
+    assert_eq(c64.buf.len(), 7)
+    assert_eq(c64.buf.at(0) ?? 0, 0x48)
+    assert_eq(c64.buf.at(1) ?? 0, 0x81)
+    assert_eq(c64.buf.at(2) ?? 0, 0xF8)
+    assert_eq(c64.buf.at(3) ?? 0, 0x34)
+    assert_eq(c64.buf.at(4) ?? 0, 0x12)
+    assert_eq(c64.buf.at(5) ?? 0, 0x00)
+    assert_eq(c64.buf.at(6) ?? 0, 0x00)
+
+    return Ok(void)
+}
+
+@test("SysV AMD64 nested enum aggregate classification respects base_off and preserves Win64/MEMORY")
+fn test_sysv_nested_enum_classification() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_u8 = pool.intern_type("u8", prim_type(CBPIR_TY_U8))?
+    let t_i32 = pool.intern_type("i32", prim_type(CBPIR_TY_I32))?
+    let t_f32 = pool.intern_type("f32", prim_type(CBPIR_TY_F32))?
+    let t_f64 = pool.intern_type("f64", prim_type(CBPIR_TY_F64))?
+
+    let s_small_enum = pool.intern_sym("SmallEnum")?
+    let t_small_enum = pool.intern_type("SmallEnum", CbpirType {
+        kind: CBPIR_TY_ENUM,
+        flags: 0,
+        tag_bits: 8,
+        align: 1,
+        name_sym: s_small_enum,
+        pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE,
+        second: CBPIR_NONE,
+        extra_start: 0,
+        extra_len: 0,
+    })?
+
+    let s_enum32 = pool.intern_sym("SmallEnum32")?
+    let t_enum32 = pool.intern_type("SmallEnum32", CbpirType {
+        kind: CBPIR_TY_ENUM,
+        flags: 0,
+        tag_bits: 32,
+        align: 4,
+        name_sym: s_enum32,
+        pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE,
+        second: CBPIR_NONE,
+        extra_start: 0,
+        extra_len: 0,
+    })?
+
+    // 12-byte enum (4B tag + 8B variant payload stride, align 4) to test cross-eightbyte coverage
+    let s_val = pool.intern_sym("v")?
+    let vp_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_val, type_id: t_i32, align: 4, flags: 0 })
+    let s_var0 = pool.intern_sym("Pay")?
+    let v_start = builtin.truncate[u32](pool.variants.len())
+    pool.variants.push(CbpirVariant { name_sym: s_var0, params_start: vp_start, params_len: 1, tag: 0 })
+    let s_span_enum = pool.intern_sym("SpanEnum12")?
+    let t_span_enum = pool.intern_type("SpanEnum12", CbpirType {
+        kind: CBPIR_TY_ENUM,
+        flags: 0,
+        tag_bits: 32,
+        align: 4,
+        name_sym: s_span_enum,
+        pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE,
+        second: CBPIR_NONE,
+        extra_start: v_start,
+        extra_len: 1,
+    })?
+
+    let s_f = pool.intern_sym("f")?
+    let s_e = pool.intern_sym("e")?
+    let s_g = pool.intern_sym("g")?
+
+    // Struct { f: f64, e: SmallEnum } -> size 16, align 8 -> SysV { Sse, Integer }
+    let fe_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_f, type_id: t_f64, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_e, type_id: t_small_enum, align: 0, flags: 0 })
+    let s_fe = pool.intern_sym("FloatThenEnum")?
+    let t_float_enum = pool.intern_type("FloatThenEnum", CbpirType {
+        kind: CBPIR_TY_STRUCT,
+        flags: 0,
+        tag_bits: 0,
+        align: 0,
+        name_sym: s_fe,
+        pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE,
+        second: CBPIR_NONE,
+        extra_start: fe_start,
+        extra_len: 2,
+    })?
+
+    // Struct { e: SmallEnum, f: f64 } -> size 16, align 8 -> SysV { Integer, Sse }
+    let ef_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_e, type_id: t_small_enum, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_f, type_id: t_f64, align: 0, flags: 0 })
+    let s_ef = pool.intern_sym("EnumThenFloat")?
+    let t_enum_float = pool.intern_type("EnumThenFloat", CbpirType {
+        kind: CBPIR_TY_STRUCT,
+        flags: 0,
+        tag_bits: 0,
+        align: 0,
+        name_sym: s_ef,
+        pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE,
+        second: CBPIR_NONE,
+        extra_start: ef_start,
+        extra_len: 2,
+    })?
+
+    // Struct { f: f32, e: SpanEnum12 } -> f at 0..4 (Sse), e at 4..16 (covers eb 0 and eb 1 -> Integer, Integer)
+    let fspan_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_f, type_id: t_f32, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_e, type_id: t_span_enum, align: 0, flags: 0 })
+    let s_fspan = pool.intern_sym("Float32ThenSpanEnum")?
+    let t_f32_span_enum = pool.intern_type("Float32ThenSpanEnum", CbpirType {
+        kind: CBPIR_TY_STRUCT,
+        flags: 0,
+        tag_bits: 0,
+        align: 0,
+        name_sym: s_fspan,
+        pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE,
+        second: CBPIR_NONE,
+        extra_start: fspan_start,
+        extra_len: 2,
+    })?
+
+    // Packed unaligned struct { u8, SmallEnum32 } -> unaligned field forces MEMORY
+    let pk_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_f, type_id: t_u8, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_e, type_id: t_enum32, align: 0, flags: 0 })
+    let s_pk = pool.intern_sym("PackedUnalignedEnum")?
+    let t_packed_unaligned = pool.intern_type("PackedUnalignedEnum", CbpirType {
+        kind: CBPIR_TY_STRUCT,
+        flags: CBPIR_TYF_PACKED,
+        tag_bits: 0,
+        align: 0,
+        name_sym: s_pk,
+        pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE,
+        second: CBPIR_NONE,
+        extra_start: pk_start,
+        extra_len: 2,
+    })?
+
+    // Large struct { f64, f64, SmallEnum } -> size 24 > 16 -> MemoryByVal / Sret
+    let lg_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_f, type_id: t_f64, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_g, type_id: t_f64, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_e, type_id: t_small_enum, align: 0, flags: 0 })
+    let s_lg = pool.intern_sym("LargeFloatEnum")?
+    let t_large_enum = pool.intern_type("LargeFloatEnum", CbpirType {
+        kind: CBPIR_TY_STRUCT,
+        flags: 0,
+        tag_bits: 0,
+        align: 0,
+        name_sym: s_lg,
+        pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE,
+        second: CBPIR_NONE,
+        extra_start: lg_start,
+        extra_len: 3,
+    })?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+    let cur = CbpirCursor.open_raw(addr, blob.len()) catch err { return Err(err.message()) }
+
+    // 1. Bidirectional (param & return) check for {f64, SmallEnum} -> {Sse, Integer}
+    let fe_param = x64_classify_type(cur, DirectAbi.SysVAmd64, t_float_enum, false, false) catch err {
+        return Err(err.message())
+    }
+    assert_eq(fe_param.pass_mode, X64PassMode.Direct)
+    assert_eq(fe_param.eightbytes, 2)
+    assert_eq(fe_param.cls0, X64EightbyteClass.Sse)
+    assert_eq(fe_param.cls1, X64EightbyteClass.Integer)
+
+    let fe_ret = x64_classify_type(cur, DirectAbi.SysVAmd64, t_float_enum, true, false) catch err {
+        return Err(err.message())
+    }
+    assert_eq(fe_ret.pass_mode, X64PassMode.Direct)
+    assert_eq(fe_ret.eightbytes, 2)
+    assert_eq(fe_ret.cls0, X64EightbyteClass.Sse)
+    assert_eq(fe_ret.cls1, X64EightbyteClass.Integer)
+
+    let fe_params = DomainVec[u32].new()
+    defer fe_params.drop()
+    fe_params.push(t_float_enum)
+    let fe_plan = x64_assign_call_plan(cur, DirectAbi.SysVAmd64, fe_params, t_float_enum, false) catch err {
+        return Err(err.message())
+    }
+    defer fe_plan.destroy()
+    match fe_plan.param_locs.index_get(0) {
+        X64ArgLoc.XmmGpr(x, g) => {
+            assert(x.eq(xmm_0()))
+            assert(g.eq(reg_rdi()))
+        },
+        _ => { return Err("expected XmmGpr(xmm0, rdi) for {f64, SmallEnum} param") },
+    }
+    match fe_plan.ret_loc {
+        X64RetLoc.XmmGpr(x, g) => {
+            assert(x.eq(xmm_0()))
+            assert(g.eq(reg_rax()))
+        },
+        _ => { return Err("expected XmmGpr(xmm0, rax) for {f64, SmallEnum} return") },
+    }
+
+    // 2. Bidirectional check for {SmallEnum, f64} -> {Integer, Sse}
+    let ef_param = x64_classify_type(cur, DirectAbi.SysVAmd64, t_enum_float, false, false) catch err {
+        return Err(err.message())
+    }
+    assert_eq(ef_param.pass_mode, X64PassMode.Direct)
+    assert_eq(ef_param.eightbytes, 2)
+    assert_eq(ef_param.cls0, X64EightbyteClass.Integer)
+    assert_eq(ef_param.cls1, X64EightbyteClass.Sse)
+
+    let ef_ret = x64_classify_type(cur, DirectAbi.SysVAmd64, t_enum_float, true, false) catch err {
+        return Err(err.message())
+    }
+    assert_eq(ef_ret.pass_mode, X64PassMode.Direct)
+    assert_eq(ef_ret.eightbytes, 2)
+    assert_eq(ef_ret.cls0, X64EightbyteClass.Integer)
+    assert_eq(ef_ret.cls1, X64EightbyteClass.Sse)
+
+    let ef_params = DomainVec[u32].new()
+    defer ef_params.drop()
+    ef_params.push(t_enum_float)
+    let ef_plan = x64_assign_call_plan(cur, DirectAbi.SysVAmd64, ef_params, t_enum_float, false) catch err {
+        return Err(err.message())
+    }
+    defer ef_plan.destroy()
+    match ef_plan.param_locs.index_get(0) {
+        X64ArgLoc.GprXmm(g, x) => {
+            assert(g.eq(reg_rdi()))
+            assert(x.eq(xmm_0()))
+        },
+        _ => { return Err("expected GprXmm(rdi, xmm0) for {SmallEnum, f64} param") },
+    }
+    match ef_plan.ret_loc {
+        X64RetLoc.GprXmm(g, x) => {
+            assert(g.eq(reg_rax()))
+            assert(x.eq(xmm_0()))
+        },
+        _ => { return Err("expected GprXmm(rax, xmm0) for {SmallEnum, f64} return") },
+    }
+
+    // 3. Cross-eightbyte nested enum {f32, SpanEnum12} -> {Integer, Integer}
+    let fs_param = x64_classify_type(cur, DirectAbi.SysVAmd64, t_f32_span_enum, false, false) catch err {
+        return Err(err.message())
+    }
+    assert_eq(fs_param.pass_mode, X64PassMode.Direct)
+    assert_eq(fs_param.eightbytes, 2)
+    assert_eq(fs_param.cls0, X64EightbyteClass.Integer)
+    assert_eq(fs_param.cls1, X64EightbyteClass.Integer)
+
+    let fs_ret = x64_classify_type(cur, DirectAbi.SysVAmd64, t_f32_span_enum, true, false) catch err {
+        return Err(err.message())
+    }
+    assert_eq(fs_ret.pass_mode, X64PassMode.Direct)
+    assert_eq(fs_ret.eightbytes, 2)
+    assert_eq(fs_ret.cls0, X64EightbyteClass.Integer)
+    assert_eq(fs_ret.cls1, X64EightbyteClass.Integer)
+
+    // 4. Preserve unaligned packed aggregate -> MEMORY / Sret
+    let pk_param = x64_classify_type(cur, DirectAbi.SysVAmd64, t_packed_unaligned, false, false) catch err {
+        return Err(err.message())
+    }
+    assert_eq(pk_param.pass_mode, X64PassMode.MemoryByVal)
+    assert_eq(pk_param.eightbytes, -1)
+    assert_eq(pk_param.cls0, X64EightbyteClass.Memory)
+    assert_eq(pk_param.cls1, X64EightbyteClass.Memory)
+
+    let pk_ret = x64_classify_type(cur, DirectAbi.SysVAmd64, t_packed_unaligned, true, false) catch err {
+        return Err(err.message())
+    }
+    assert_eq(pk_ret.pass_mode, X64PassMode.Sret)
+    assert_eq(pk_ret.eightbytes, -1)
+    assert(pk_ret.returns_sret_in_rax)
+
+    // 5. Preserve >16B aggregate -> MemoryByVal / Sret
+    let lg_param = x64_classify_type(cur, DirectAbi.SysVAmd64, t_large_enum, false, false) catch err {
+        return Err(err.message())
+    }
+    assert_eq(lg_param.pass_mode, X64PassMode.MemoryByVal)
+    assert_eq(lg_param.eightbytes, -1)
+
+    let lg_ret = x64_classify_type(cur, DirectAbi.SysVAmd64, t_large_enum, true, false) catch err {
+        return Err(err.message())
+    }
+    assert_eq(lg_ret.pass_mode, X64PassMode.Sret)
+    assert(lg_ret.returns_sret_in_rax)
+
+    // 6. Win64 classification unchanged (16B aggregate -> IndirectPtr / Sret; 1B enum -> Direct Integer)
+    let win_fe_param = x64_classify_type(cur, DirectAbi.Win64, t_float_enum, false, false) catch err {
+        return Err(err.message())
+    }
+    assert_eq(win_fe_param.pass_mode, X64PassMode.IndirectPtr)
+    assert_eq(win_fe_param.eightbytes, 1)
+    assert_eq(win_fe_param.cls0, X64EightbyteClass.Integer)
+
+    let win_fe_ret = x64_classify_type(cur, DirectAbi.Win64, t_float_enum, true, false) catch err {
+        return Err(err.message())
+    }
+    assert_eq(win_fe_ret.pass_mode, X64PassMode.Sret)
+    assert(win_fe_ret.returns_sret_in_rax)
+
+    let win_e_param = x64_classify_type(cur, DirectAbi.Win64, t_small_enum, false, false) catch err {
+        return Err(err.message())
+    }
+    assert_eq(win_e_param.pass_mode, X64PassMode.Direct)
+    assert_eq(win_e_param.eightbytes, 1)
+    assert_eq(win_e_param.cls0, X64EightbyteClass.Integer)
+
+    return Ok(void)
+}

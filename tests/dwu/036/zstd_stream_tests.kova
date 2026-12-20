@@ -31,13 +31,13 @@ fn fixture_text(name: String) -> Result[String, i64] {
 }
 
 fn fixture_bytes(name: String) -> Result[ByteString, i64] {
-    let text = try fixture_text(name)
+    let text = fixture_text(name)?
     let encoded = hex_decode(text) catch { return Err(3) }
     return Ok(encoded)
 }
 
 fn fixture_buffer(name: String) -> Result[Bytes, i64] {
-    let encoded = try fixture_bytes(name)
+    let encoded = fixture_bytes(name)?
     let buffer = encoded.to_bytes() catch { return Err(4) }
     return Ok(buffer)
 }
@@ -100,7 +100,7 @@ fn test_vectors() -> i64 {
 fn decoder_chunked(frame: ByteString, limits: ZstdLimits,
     options: ZstdOptions,
 ) -> Result[Bytes, ZstdErr] {
-    let mut decoder = try ZstdDecoder.create(limits, options)
+    let mut decoder = ZstdDecoder.create(limits, options)?
     defer decoder.close()
     let mut output = Bytes.try_with_capacity(0) catch { return Err(ZstdErr.OutOfMemory) }
     let mut offset = 0
@@ -121,9 +121,9 @@ fn decoder_chunked(frame: ByteString, limits: ZstdLimits,
         }
         let result = decoder.write(ByteString.from_slice(chunk.as_slice()))
         chunk.drop()
-        try result
+        result?
         while decoder.available() > 0 {
-            let piece = try decoder.read_chunk(ByteSize.b(3))
+            let piece = decoder.read_chunk(ByteSize.b(3))?
             output.append_bytes(piece.as_slice()) catch {
                 return Err(ZstdErr.OutOfMemory)
             }
@@ -132,9 +132,9 @@ fn decoder_chunked(frame: ByteString, limits: ZstdLimits,
         offset = end
         turn += 1
     }
-    try decoder.finish()
+    decoder.finish()?
     while decoder.available() > 0 {
-        let piece = try decoder.read(ByteSize.b(builtin.lossy_to[u64](decoder.available())))
+        let piece = decoder.read(ByteSize.b(builtin.lossy_to[u64](decoder.available())))?
         output.append_bytes(piece.as_slice()) catch {
             return Err(ZstdErr.OutOfMemory)
         }
@@ -558,6 +558,649 @@ fn test_block_shapes() -> i64 {
     return if roundtrip.eq(payload.as_bytes()) { 0 } else { fail("prime-size multi-block roundtrip") }
 }
 
+
+fn push_u24le(mut target: Bytes, value: i64) -> i64 {
+    target.push_byte(builtin.truncate[u8](value & 255)) catch { return 1 }
+    target.push_byte(builtin.truncate[u8]((value >> 8) & 255)) catch { return 1 }
+    target.push_byte(builtin.truncate[u8]((value >> 16) & 255)) catch { return 1 }
+    return 0
+}
+
+fn append_bytestring_range(mut target: Bytes, source: ByteString, start: i64, count: i64) -> i64 {
+    let mut index = 0
+    while index < count {
+        target.push_byte(source.at(start + index) ?? 0) catch { return 1 }
+        index += 1
+    }
+    return 0
+}
+
+fn append_window_frame_header(mut target: Bytes) -> i64 {
+    // Non-single-segment frame (no checksum, no dict, no FCS) with a 2048-byte window.
+    let header: [6]u8 = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x08]
+    let mut index = 0
+    while index < header.len() {
+        target.push_byte(header[index]) catch { return 1 }
+        index += 1
+    }
+    return 0
+}
+
+fn append_compressed_block(mut target: Bytes, source: ByteString, start: i64,
+    size: i64, last: bool,
+) -> i64 {
+    let header = (size << 3) | (2 << 1) | (if last { 1 } else { 0 })
+    if push_u24le(mut target, header) != 0 {
+        return 1
+    }
+    return append_bytestring_range(mut target, source, start, size)
+}
+
+fn drain_decoder(mut decoder: ZstdDecoder, mut output: Bytes, read_size: i64) -> i64 {
+    while decoder.available() > 0 {
+        let step = if read_size > 0 {
+            zstd_test_min(read_size, decoder.available())
+        } else {
+            decoder.available()
+        }
+        let piece = decoder.read_chunk(ByteSize.b(builtin.lossy_to[u64](step))) catch { return 1 }
+        output.append_bytes(piece.as_slice()) catch {
+            piece.drop()
+            return 2
+        }
+        piece.drop()
+    }
+    return 0
+}
+
+fn verify_stream_decode_inner(frame: ByteString, limits: ZstdLimits, options: ZstdOptions,
+    sizes: [4]i64, read_size: i64, expected: []u8, expected_snapshot_bytes: i64,
+    label: String,
+) -> i64 {
+    let mut decoder = ZstdDecoder.create(limits, options) catch { return 1 }
+    defer decoder.close()
+    let mut output = Bytes.try_with_capacity(0) catch { return 2 }
+    defer output.drop()
+
+    if sizes[0] <= 0 {
+        decoder.write(frame) catch { return fail(label + " single-shot write") }
+        if drain_decoder(mut decoder, mut output, read_size) != 0 {
+            return fail(label + " single-shot drain")
+        }
+    } else {
+        let mut offset = 0
+        let mut turn = 0
+        while offset < frame.len() {
+            let count = zstd_test_min(sizes[turn % 4], frame.len() - offset)
+            let mut chunk = Bytes.try_with_capacity(count) catch { return 3 }
+            if append_bytestring_range(mut chunk, frame, offset, count) != 0 {
+                chunk.drop()
+                return 4
+            }
+            let result = decoder.write(ByteString.from_slice(chunk.as_slice()))
+            chunk.drop()
+            result catch { return fail(label + " chunked write") }
+            if drain_decoder(mut decoder, mut output, read_size) != 0 {
+                return fail(label + " chunked drain")
+            }
+            offset += count
+            turn += 1
+        }
+    }
+
+    decoder.finish() catch { return fail(label + " finish") }
+    if drain_decoder(mut decoder, mut output, 0) != 0 {
+        return fail(label + " final drain")
+    }
+    if !output.eq(expected) {
+        return fail(label + " output mismatch")
+    }
+    if decoder.compressed_snapshot_bytes() != expected_snapshot_bytes {
+        return fail(label + " snapshot bytes mismatch")
+    }
+    return 0
+}
+
+fn verify_stream_decode(frame: ByteString, limits: ZstdLimits, options: ZstdOptions,
+    sizes: [4]i64, read_size: i64, expected: []u8, expected_snapshot_bytes: i64,
+    label: String,
+) -> i64 {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let status = verify_stream_decode_inner(
+        frame,
+        limits,
+        options,
+        sizes,
+        read_size,
+        expected,
+        expected_snapshot_bytes,
+        label,
+    )
+    if status != 0 {
+        return status
+    }
+    if (unsafe { keel_rt_audit_live_handles() }) != handles {
+        return fail(label + " leaked a heap handle")
+    }
+    return 0
+}
+
+fn test_multi_compressed_blocks() -> i64 {
+    let huf = fixture_bytes("huf512.zst.hex") catch { return 1 }
+    let huf_expected = fixture_buffer("huf512.expected.hex") catch { return 2 }
+    defer huf_expected.drop()
+    let hello = fixture_bytes("hello_compressed.zst.hex") catch { return 3 }
+    let hello_expected = "hello hello hello hello\n"
+
+    // Build a single frame with 6 compressed blocks alternating Huffman (360B) and raw-literal (13B) blocks.
+    let mut frame_buf = Bytes.try_with_capacity(1200) catch { return 4 }
+    defer frame_buf.drop()
+    if append_window_frame_header(mut frame_buf) != 0 {
+        return 5
+    }
+    let mut expected = Bytes.try_with_capacity(1700) catch { return 6 }
+    defer expected.drop()
+
+    let mut pair = 0
+    while pair < 3 {
+        if append_compressed_block(mut frame_buf, huf, 10, 360, false) != 0 {
+            return 7
+        }
+        if append_buffer(mut expected, huf_expected.as_slice()) != 0 {
+            return 8
+        }
+        let is_last = pair == 2
+        if append_compressed_block(mut frame_buf, hello, 9, 13, is_last) != 0 {
+            return 9
+        }
+        if append_buffer(mut expected, hello_expected.as_bytes()) != 0 {
+            return 10
+        }
+        pair += 1
+    }
+
+    let frame = ByteString.from_slice(frame_buf.as_slice())
+    let expected_snapshots = 3 * (360 + 13)
+    let limits = ZstdLimits.defaults()
+    let options = ZstdOptions.defaults()
+
+    let single_shot: [4]i64 = [0, 0, 0, 0]
+    if verify_stream_decode(frame, limits, options, single_shot, 0,
+        expected.as_slice(), expected_snapshots, "multi-block single-shot",
+    ) != 0 {
+        return 11
+    }
+
+    let tiny_chunks: [4]i64 = [1, 2, 5, 11]
+    if verify_stream_decode(frame, limits, options, tiny_chunks, 7,
+        expected.as_slice(), expected_snapshots, "multi-block tiny chunks",
+    ) != 0 {
+        return 12
+    }
+
+    let medium_chunks: [4]i64 = [17, 64, 13, 128]
+    if verify_stream_decode(frame, limits, options, medium_chunks, 29,
+        expected.as_slice(), expected_snapshots, "multi-block medium chunks",
+    ) != 0 {
+        return 13
+    }
+
+    let straddle_chunks: [4]i64 = [7, 180, 190, 50]
+    if verify_stream_decode(frame, limits, options, straddle_chunks, 64,
+        expected.as_slice(), expected_snapshots, "multi-block straddling chunks",
+    ) != 0 {
+        return 14
+    }
+    return 0
+}
+
+fn test_multi_frame_compressed_snapshots() -> i64 {
+    let hello_check = fixture_bytes("hello_checksum.zst.hex") catch { return 1 }
+    let hello = fixture_bytes("hello_compressed.zst.hex") catch { return 2 }
+    let huf = fixture_bytes("huf512.zst.hex") catch { return 3 }
+    let huf_expected = fixture_buffer("huf512.expected.hex") catch { return 4 }
+    defer huf_expected.drop()
+    let hello_expected = "hello hello hello hello\n"
+
+    let mut stream_buf = Bytes.try_with_capacity(1600) catch { return 5 }
+    defer stream_buf.drop()
+    let mut expected = Bytes.try_with_capacity(2200) catch { return 6 }
+    defer expected.drop()
+
+    let mut round = 0
+    while round < 2 {
+        if append_bytestring_range(mut stream_buf, hello_check, 0, hello_check.len()) != 0 { return 7 }
+        if append_buffer(mut expected, hello_expected.as_bytes()) != 0 { return 8 }
+        if append_bytestring_range(mut stream_buf, huf, 0, huf.len()) != 0 { return 9 }
+        if append_buffer(mut expected, huf_expected.as_slice()) != 0 { return 10 }
+        if append_bytestring_range(mut stream_buf, hello, 0, hello.len()) != 0 { return 11 }
+        if append_buffer(mut expected, hello_expected.as_bytes()) != 0 { return 12 }
+        if append_bytestring_range(mut stream_buf, huf, 0, huf.len()) != 0 { return 13 }
+        if append_buffer(mut expected, huf_expected.as_slice()) != 0 { return 14 }
+        round += 1
+    }
+
+    let stream = ByteString.from_slice(stream_buf.as_slice())
+    let expected_snapshots = 4 * 13 + 4 * 360
+    let limits = ZstdLimits.defaults()
+    let options = ZstdOptions.create(true, ByteSize.b(64), ZstdTrailingPolicy.Concatenated) catch { return 15 }
+
+    let single_shot: [4]i64 = [0, 0, 0, 0]
+    if verify_stream_decode(stream, limits, options, single_shot, 0,
+        expected.as_slice(), expected_snapshots, "multi-frame single-shot",
+    ) != 0 {
+        return 16
+    }
+
+    let fine_chunks: [4]i64 = [1, 3, 5, 7]
+    if verify_stream_decode(stream, limits, options, fine_chunks, 13,
+        expected.as_slice(), expected_snapshots, "multi-frame fine chunks",
+    ) != 0 {
+        return 17
+    }
+
+    let coarse_chunks: [4]i64 = [31, 97, 19, 113]
+    if verify_stream_decode(stream, limits, options, coarse_chunks, 53,
+        expected.as_slice(), expected_snapshots, "multi-frame coarse chunks",
+    ) != 0 {
+        return 18
+    }
+    return 0
+}
+
+fn build_repeated_huf_frame(huf: ByteString, huf_expected: []u8, block_count: i64,
+    mut frame_out: Bytes, mut expected_out: Bytes,
+) -> i64 {
+    if append_window_frame_header(mut frame_out) != 0 {
+        return 1
+    }
+    let mut index = 0
+    while index < block_count {
+        let is_last = index + 1 == block_count
+        if append_compressed_block(mut frame_out, huf, 10, 360, is_last) != 0 {
+            return 2
+        }
+        if append_buffer(mut expected_out, huf_expected) != 0 {
+            return 3
+        }
+        index += 1
+    }
+    return 0
+}
+
+fn measure_single_shot_snapshots(frame: ByteString, expected: []u8) -> Result[i64, i64] {
+    let mut decoder = ZstdDecoder.create(ZstdLimits.defaults(), ZstdOptions.defaults()) catch { return Err(1) }
+    defer decoder.close()
+    let mut output = Bytes.try_with_capacity(0) catch { return Err(2) }
+    defer output.drop()
+    decoder.write(frame) catch { return Err(3) }
+    decoder.finish() catch { return Err(4) }
+    if drain_decoder(mut decoder, mut output, 0) != 0 {
+        return Err(5)
+    }
+    if !output.eq(expected) {
+        return Err(6)
+    }
+    return Ok(decoder.compressed_snapshot_bytes())
+}
+
+fn test_compressed_snapshot_linearity() -> i64 {
+    let huf = fixture_bytes("huf512.zst.hex") catch { return 1 }
+    let huf_expected = fixture_buffer("huf512.expected.hex") catch { return 2 }
+    defer huf_expected.drop()
+
+    let mut frame1_buf = Bytes.try_with_capacity(400) catch { return 3 }
+    defer frame1_buf.drop()
+    let mut exp1 = Bytes.try_with_capacity(512) catch { return 4 }
+    defer exp1.drop()
+    if build_repeated_huf_frame(huf, huf_expected.as_slice(), 1, mut frame1_buf, mut exp1) != 0 {
+        return 5
+    }
+
+    let mut frame4_buf = Bytes.try_with_capacity(1500) catch { return 6 }
+    defer frame4_buf.drop()
+    let mut exp4 = Bytes.try_with_capacity(2048) catch { return 7 }
+    defer exp4.drop()
+    if build_repeated_huf_frame(huf, huf_expected.as_slice(), 4, mut frame4_buf, mut exp4) != 0 {
+        return 8
+    }
+
+    let mut frame8_buf = Bytes.try_with_capacity(3000) catch { return 9 }
+    defer frame8_buf.drop()
+    let mut exp8 = Bytes.try_with_capacity(4096) catch { return 10 }
+    defer exp8.drop()
+    if build_repeated_huf_frame(huf, huf_expected.as_slice(), 8, mut frame8_buf, mut exp8) != 0 {
+        return 11
+    }
+
+    let snap1 = measure_single_shot_snapshots(
+        ByteString.from_slice(frame1_buf.as_slice()), exp1.as_slice(),
+    ) catch { return 12 }
+    let snap4 = measure_single_shot_snapshots(
+        ByteString.from_slice(frame4_buf.as_slice()), exp4.as_slice(),
+    ) catch { return 13 }
+    let snap8 = measure_single_shot_snapshots(
+        ByteString.from_slice(frame8_buf.as_slice()), exp8.as_slice(),
+    ) catch { return 14 }
+
+    // Cumulative snapshot bytes must scale linearly with total compressed block size (360B/block),
+    // rather than snapshotting the entire accumulated input buffer (which would be 8 * 2910 = 23280B).
+    let legacy_full_input_8 = 8 * frame8_buf.len()
+    if snap1 != 360 || snap4 != 1440 || snap8 != 2880 {
+        return fail("compressed snapshot bytes did not match active block totals")
+    }
+    if snap4 != 4 * snap1 || snap8 != 8 * snap1 || snap8 >= legacy_full_input_8 {
+        return fail("compressed snapshot bytes did not scale linearly")
+    }
+
+    // Raw + RLE prefix blocks in the same frame must not inflate compressed block snapshot bytes.
+    let mut mixed_buf = Bytes.try_with_capacity(500) catch { return 15 }
+    defer mixed_buf.drop()
+    let mut mixed_exp = Bytes.try_with_capacity(700) catch { return 16 }
+    defer mixed_exp.drop()
+    if append_window_frame_header(mut mixed_buf) != 0 { return 17 }
+    // Block 1: raw block (64 bytes)
+    if push_u24le(mut mixed_buf, (64 << 3) | (0 << 1) | 0) != 0 { return 18 }
+    let mut raw_i = 0
+    while raw_i < 64 {
+        let byte: u8 = if raw_i < 32 { 82 } else { 87 }
+        mixed_buf.push_byte(byte) catch { return 19 }
+        mixed_exp.push_byte(byte) catch { return 20 }
+        raw_i += 1
+    }
+    // Block 2: RLE block (48 bytes of 'Z')
+    if push_u24le(mut mixed_buf, (48 << 3) | (1 << 1) | 0) != 0 { return 21 }
+    mixed_buf.push_byte(90) catch { return 22 }
+    let mut rle_i = 0
+    while rle_i < 48 {
+        mixed_exp.push_byte(90) catch { return 23 }
+        rle_i += 1
+    }
+    // Block 3: compressed block (360 bytes)
+    if append_compressed_block(mut mixed_buf, huf, 10, 360, true) != 0 { return 24 }
+    if append_buffer(mut mixed_exp, huf_expected.as_slice()) != 0 { return 25 }
+
+    let mixed_snap = measure_single_shot_snapshots(
+        ByteString.from_slice(mixed_buf.as_slice()), mixed_exp.as_slice(),
+    ) catch { return 26 }
+    if mixed_snap != 360 {
+        return fail("raw and RLE prefix inflated compressed block snapshot")
+    }
+    return 0
+}
+
+fn test_concat_fcs_header_reject_after_partial_read(hello: ByteString,
+    hdr_prefix: ByteString, hdr_fcs: ByteString,
+) -> i64 {
+    let limits = ZstdLimits.create(
+        ByteSize.b(1024),
+        ByteSize.b(1024),
+        ByteSize.b(28),
+        0,
+    ) catch { return 1 }
+    let options = ZstdOptions.create(
+        true,
+        ByteSize.b(4),
+        ZstdTrailingPolicy.Concatenated,
+    ) catch { return 2 }
+    let mut decoder = ZstdDecoder.create(limits, options) catch { return 3 }
+    defer decoder.close()
+    decoder.write(hello) catch { return 4 }
+    let partial = decoder.read(ByteSize.b(10)) catch { return 5 }
+    defer partial.drop()
+    let expected_partial = "hello hell"
+    if !partial.eq(expected_partial.as_bytes()) {
+        return fail("partial read before second frame header")
+    }
+    decoder.write(hdr_prefix) catch {
+        return fail("incomplete second frame header rejected early")
+    }
+    match decoder.write(hdr_fcs) {
+        Ok(_) => { return fail("second frame header FCS exceeded remaining budget") },
+        Err(error) => {
+            if expect_err("second frame header FCS exceeded remaining budget",
+                error, ZstdErr.OutputLimitExceeded,
+            ) != 0 {
+                return 6
+            }
+        },
+    }
+    match decoder.finish() {
+        Ok(_) => { return fail("finish cleared header FCS output limit error") },
+        Err(error) => {
+            if expect_err("sticky header FCS output limit on finish",
+                error, ZstdErr.OutputLimitExceeded,
+            ) != 0 {
+                return 7
+            }
+        },
+    }
+    return match decoder.read(ByteSize.b(1)) {
+        Ok(move value) => {
+            value.drop()
+            fail("read cleared header FCS output limit error")
+        },
+        Err(error) => expect_err("sticky header FCS output limit on read",
+            error, ZstdErr.OutputLimitExceeded,
+        ),
+    }
+}
+
+fn test_concat_fcs_header_reject_after_full_read(hello: ByteString,
+    second_header: ByteString,
+) -> i64 {
+    let limits = ZstdLimits.create(
+        ByteSize.b(1024),
+        ByteSize.b(1024),
+        ByteSize.b(28),
+        0,
+    ) catch { return 1 }
+    let options = ZstdOptions.create(
+        true,
+        ByteSize.b(4),
+        ZstdTrailingPolicy.Concatenated,
+    ) catch { return 2 }
+    let mut decoder = ZstdDecoder.create(limits, options) catch { return 3 }
+    defer decoder.close()
+    decoder.write(hello) catch { return 4 }
+    let drained = decoder.read(ByteSize.b(24)) catch { return 5 }
+    defer drained.drop()
+    let expected_first = "hello hello hello hello\n"
+    if !drained.eq(expected_first.as_bytes()) || decoder.available() != 0 {
+        return fail("full read of first frame before second header")
+    }
+    return match decoder.write(second_header) {
+        Ok(_) => fail("drained output was excluded from remaining FCS budget"),
+        Err(error) => expect_err("drained output counts toward remaining FCS budget",
+            error, ZstdErr.OutputLimitExceeded,
+        ),
+    }
+}
+
+fn test_concat_fcs_within_budget(hello: ByteString, rle: ByteString, empty_fcs: ByteString,
+    max_output: u64, append_empty: bool, label: String,
+) -> i64 {
+    let limits = ZstdLimits.create(
+        ByteSize.b(1024),
+        ByteSize.b(1024),
+        ByteSize.b(max_output),
+        0,
+    ) catch { return 1 }
+    let options = ZstdOptions.create(
+        true,
+        ByteSize.b(4),
+        ZstdTrailingPolicy.Concatenated,
+    ) catch { return 2 }
+    let mut decoder = ZstdDecoder.create(limits, options) catch { return 3 }
+    defer decoder.close()
+    let mut collected = Bytes.try_with_capacity(32) catch { return 4 }
+    defer collected.drop()
+    decoder.write(hello) catch { return fail(label + " write first frame") }
+    let partial = decoder.read(ByteSize.b(10)) catch { return fail(label + " partial read") }
+    if append_buffer(mut collected, partial.as_slice()) != 0 {
+        partial.drop()
+        return 5
+    }
+    partial.drop()
+    decoder.write(rle) catch { return fail(label + " write second frame") }
+    if append_empty {
+        decoder.write(empty_fcs) catch {
+            return fail(label + " write zero-FCS frame at exact budget")
+        }
+    }
+    decoder.finish() catch { return fail(label + " finish") }
+    if drain_decoder(mut decoder, mut collected, 7) != 0 {
+        return fail(label + " drain")
+    }
+    let expected = "hello hello hello hello\nAAAAA"
+    if !collected.eq(expected.as_bytes()) {
+        return fail(label + " output mismatch")
+    }
+    return 0
+}
+
+fn test_concat_no_fcs_budget(hello: ByteString) -> i64 {
+    let options = ZstdOptions.create(
+        true,
+        ByteSize.b(4),
+        ZstdTrailingPolicy.Concatenated,
+    ) catch { return 1 }
+    let encode_limits = ZstdLimits.create(
+        ByteSize.b(1024),
+        ByteSize.b(1024),
+        ByteSize.b(1024),
+        0,
+    ) catch { return 2 }
+    let no_fcs_buf = encode_all(
+        ByteString.from_str("BBBBB"),
+        encode_limits,
+        options,
+    ) catch { return 3 }
+    defer no_fcs_buf.drop()
+    let no_fcs = ByteString.from_slice(no_fcs_buf.as_slice())
+
+    let mut hdr_buf = Bytes.try_with_capacity(6) catch { return 4 }
+    defer hdr_buf.drop()
+    if append_bytestring_range(mut hdr_buf, no_fcs, 0, 6) != 0 {
+        return 5
+    }
+    let mut body_buf = Bytes.try_with_capacity(no_fcs.len() - 6) catch { return 6 }
+    defer body_buf.drop()
+    if append_bytestring_range(mut body_buf, no_fcs, 6, no_fcs.len() - 6) != 0 {
+        return 7
+    }
+
+    let tight_limits = ZstdLimits.create(
+        ByteSize.b(1024),
+        ByteSize.b(1024),
+        ByteSize.b(28),
+        0,
+    ) catch { return 8 }
+    let mut dec_tight = ZstdDecoder.create(tight_limits, options) catch { return 9 }
+    defer dec_tight.close()
+    dec_tight.write(hello) catch { return 10 }
+    let p1 = dec_tight.read(ByteSize.b(6)) catch { return 11 }
+    defer p1.drop()
+    dec_tight.write(ByteString.from_slice(hdr_buf.as_slice())) catch {
+        return fail("no-FCS frame header rejected before block decoding")
+    }
+    match dec_tight.write(ByteString.from_slice(body_buf.as_slice())) {
+        Ok(_) => { return fail("no-FCS frame body exceeded cumulative output budget") },
+        Err(error) => {
+            if expect_err("no-FCS frame body output limit",
+                error, ZstdErr.OutputLimitExceeded,
+            ) != 0 {
+                return 12
+            }
+        },
+    }
+
+    let exact_limits = ZstdLimits.create(
+        ByteSize.b(1024),
+        ByteSize.b(1024),
+        ByteSize.b(29),
+        0,
+    ) catch { return 13 }
+    let mut dec_exact = ZstdDecoder.create(exact_limits, options) catch { return 14 }
+    defer dec_exact.close()
+    let mut collected = Bytes.try_with_capacity(32) catch { return 15 }
+    defer collected.drop()
+    dec_exact.write(hello) catch { return 16 }
+    let p2 = dec_exact.read(ByteSize.b(6)) catch { return 17 }
+    if append_buffer(mut collected, p2.as_slice()) != 0 {
+        p2.drop()
+        return 18
+    }
+    p2.drop()
+    dec_exact.write(no_fcs) catch { return fail("no-FCS frame exact budget write") }
+    dec_exact.finish() catch { return fail("no-FCS frame exact budget finish") }
+    if drain_decoder(mut dec_exact, mut collected, 5) != 0 {
+        return fail("no-FCS frame exact budget drain")
+    }
+    let expected = "hello hello hello hello\nBBBBB"
+    if !collected.eq(expected.as_bytes()) {
+        return fail("no-FCS frame exact budget output mismatch")
+    }
+    return 0
+}
+
+fn test_concat_fcs_unsigned_overflow(rle: ByteString, huge_fcs_header: ByteString) -> i64 {
+    let limits = ZstdLimits.create(
+        ByteSize.b(1024),
+        ByteSize.b(1024),
+        ByteSize.b(64),
+        0,
+    ) catch { return 1 }
+    let options = ZstdOptions.create(
+        true,
+        ByteSize.b(4),
+        ZstdTrailingPolicy.Concatenated,
+    ) catch { return 2 }
+    let mut decoder = ZstdDecoder.create(limits, options) catch { return 3 }
+    defer decoder.close()
+    decoder.write(rle) catch { return 4 }
+    return match decoder.write(huge_fcs_header) {
+        Ok(_) => fail("unsigned 8-byte FCS overflow accepted"),
+        Err(error) => expect_err("unsigned 8-byte FCS overflow",
+            error, ZstdErr.OutputLimitExceeded,
+        ),
+    }
+}
+
+fn test_concatenated_fcs_output_budget() -> i64 {
+    let hello = fixture_bytes("hello_compressed.zst.hex") catch { return 1 }
+    let rle = fixture_bytes("rle_block.zst.hex") catch { return 2 }
+    let hdr_prefix = hex_decode("28b52ffd20") catch { return 3 }
+    let hdr_fcs = hex_decode("05") catch { return 4 }
+    let second_header = hex_decode("28b52ffd2005") catch { return 5 }
+    let empty_fcs = hex_decode("28b52ffd2000010000") catch { return 6 }
+    let huge_fcs_header = hex_decode("28b52ffdc000ffffffffffffffff") catch { return 7 }
+
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    if test_concat_fcs_header_reject_after_partial_read(hello, hdr_prefix, hdr_fcs) != 0 {
+        return 8
+    }
+    if test_concat_fcs_header_reject_after_full_read(hello, second_header) != 0 {
+        return 9
+    }
+    if test_concat_fcs_within_budget(hello, rle, empty_fcs, 29, true, "concat FCS exact budget") != 0 {
+        return 10
+    }
+    if test_concat_fcs_within_budget(hello, rle, empty_fcs, 40, false, "concat FCS under budget") != 0 {
+        return 11
+    }
+    if test_concat_no_fcs_budget(hello) != 0 {
+        return 12
+    }
+    if test_concat_fcs_unsigned_overflow(rle, huge_fcs_header) != 0 {
+        return 13
+    }
+    if (unsafe { keel_rt_audit_live_handles() }) != handles {
+        return fail("concatenated FCS output budget test leaked a heap handle")
+    }
+    return 0
+}
+
 fn main() -> i64 {
     let vectors = test_vectors()
     if vectors != 0 {
@@ -586,6 +1229,22 @@ fn main() -> i64 {
     let trailing = test_trailing_write()
     if trailing != 0 {
         return 130 + trailing
+    }
+    let multi_blocks = test_multi_compressed_blocks()
+    if multi_blocks != 0 {
+        return 140 + multi_blocks
+    }
+    let multi_frames = test_multi_frame_compressed_snapshots()
+    if multi_frames != 0 {
+        return 160 + multi_frames
+    }
+    let linearity = test_compressed_snapshot_linearity()
+    if linearity != 0 {
+        return 180 + linearity
+    }
+    let concat_fcs = test_concatenated_fcs_output_budget()
+    if concat_fcs != 0 {
+        return 200 + concat_fcs
     }
     println("zstd_stream DWU 036 PASS")
     return 0

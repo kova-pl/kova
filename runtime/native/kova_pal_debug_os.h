@@ -54,6 +54,9 @@ int64_t kova_pal_host_write(int fd, const char* text, uint32_t count);
 intptr_t kova_pal_host_spawn(const char* path, const char* cwd, uintptr_t argv,
                              uintptr_t envp, int32_t mode);
 int64_t kova_pal_host_wait(intptr_t child);
+/* A successful poll or forced stop consumes the child handle. */
+bool kova_pal_host_reaped(intptr_t child);
+void kova_pal_host_stop(intptr_t child, bool force);
 void kova_pal_host_reap(intptr_t child);
 int64_t kova_pal_host_total_memory_bytes(void);
 int64_t kova_pal_host_avail_memory_bytes(void);

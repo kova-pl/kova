@@ -183,11 +183,8 @@ fi
 BUILD_DIR="$(cd "${1:-$ROOT_DIR/build}" && pwd -P)"
 source "$ROOT_DIR/scripts/extract_bootstrap_seed.sh"
 
-# Mach-O LLD leaves the executable stack size unset. The cold Debug parser
-# needs more than the macOS default, so raise the inherited soft limit.
-if [[ "$(uname -s)" == "Darwin" ]]; then
-    raise_stack_headroom
-fi
+# Self-hosted compiler binaries embed a 32 MiB Mach-O stack (-stack_size 0x2000000)
+# and raise RLIMIT_STACK at startup, so no manual ulimit -Ss wrapper is needed.
 
 # Bash holds this lock across CMake and both self-builds.
 exec 9>> "$BUILD_DIR/.verify-bootstrap.lock"
@@ -227,6 +224,7 @@ export KEEL_SOURCE_ROOT="$ROOT_DIR" KOVA_STD_DIR="$ROOT_DIR/std" KEEL_STD_DIR="$
 cd "$WORK_DIR"
 
 hello="$ROOT_DIR/examples/hello.kova"
+source="compiler/kova_s1.kova"
 if [[ "${static_tc:-}" == "ON" && -n "$musl_root" && -d "$musl_root/lib" ]]; then
     export KOVA_STATIC_TOOLCHAIN_SYSROOT="$musl_root/lib"
 fi
@@ -247,26 +245,18 @@ assert any(symbol["kind"] == "fn" and symbol["name"] == "main" for symbol in sna
 '
 test "$("$BUILD_DIR/kova" run "$hello")" = "Hello, World!"
 
-# Match CMake's scalar Stage-2 build. The compiler still needs handle-backed
-# containers, with the current Stage-1 bytes ABI and runtime atomics. Keep
-# both self-builds in the same distribution so their source paths agree.
-sources="$WORK_DIR/sources"
-python3 -B "$ROOT_DIR/tests/stage_stage1_test_harness.py" \
-    --stage1-compiler "$BUILD_DIR/kova" --keep-main "$sources"
-
 # Mach-O signatures include the executable basename, and Debug maps record
 # the absolute archive path. Link both stages through the same paths and leave
 # the final archive at the linked path for the debugger.
 link_output="$WORK_DIR/kova"
 link_archive="$BUILD_DIR/stage3.a"
 build_stage() {
-    local stage="$1"
+    local compiler="$1" stage="$2"
     local report="$WORK_DIR/$stage.jsonl"
-    (cd "$ROOT_DIR" && KEEL_INSTALLED_ROOT="$sources" KOVA_STD_DIR="$sources/std" KEEL_STD_DIR="$sources/std" \
-        KEEL_RT_LIB="$BUILD_DIR/libkeel_rt.a" KEEL_KEEP_SELF_LINK_ARCHIVE=1 KEEL_CGU_CACHE=0 KEEL_FRONTEND_CACHE=0 \
-        "$sources/bin/kova" build "$sources/compiler/kova_s1.kova" \
+    (cd "$ROOT_DIR" && KEEL_KEEP_SELF_LINK_ARCHIVE=1 KEEL_CGU_CACHE=0 KEEL_FRONTEND_CACHE=0 \
+        "$compiler" build "$source" \
         -o "$link_output" \
-        --emit-kir="$WORK_DIR/bootstrap.kir" \
+        --emit-cbpir="$WORK_DIR/bootstrap.cbpir" \
         --keep-obj="$link_archive" \
         "$OPT_FLAG" \
         --self-link --timings --format=json > "$report" 2>&1) || { tail -n 80 "$report"; return 1; }
@@ -292,18 +282,16 @@ if members != max(1, total) or not 1 <= members <= 64 or (
     sys.exit(f"requested {requested} CGUs, emitted {members} archive members (cgu_total={total})")
 print(f"CGUs: {members}, object cache hits: {timings['cgu_hits']}")
 PYTHON
-    mv -f -- "$WORK_DIR/bootstrap.kir" "$BUILD_DIR/$stage.kir"
+    mv -f -- "$WORK_DIR/bootstrap.cbpir" "$BUILD_DIR/$stage.cbpir"
     mv -f -- "$link_output" "$BUILD_DIR/kova-$stage"
 }
 
 echo "[3/5] public kova (Stage-1) -> kova-stage2"
-build_stage stage2
+build_stage "$BUILD_DIR/kova" stage2
 mv -f -- "$link_archive" "$BUILD_DIR/stage2.a"
 
 echo "[4/5] kova-stage2 -> kova-stage3"
-cp "$BUILD_DIR/kova-stage2" "$sources/bin/kova.next"
-mv -f -- "$sources/bin/kova.next" "$sources/bin/kova"
-build_stage stage3
+build_stage "$BUILD_DIR/kova-stage2" stage3
 test "$("$BUILD_DIR/kova-stage3" run "$hello")" = "Hello, World!"
 
 echo "[5/5] Fixed-point SHA-256 and byte comparison"
@@ -312,9 +300,9 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
     SHA256_CMD=(shasum -a 256)
 fi
-"${SHA256_CMD[@]}" "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir" \
+"${SHA256_CMD[@]}" "$BUILD_DIR/stage2.cbpir" "$BUILD_DIR/stage3.cbpir" \
     "$BUILD_DIR/stage2.a" "$BUILD_DIR/stage3.a" "$BUILD_DIR/kova-stage2" "$BUILD_DIR/kova-stage3"
-cmp "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir"
+cmp "$BUILD_DIR/stage2.cbpir" "$BUILD_DIR/stage3.cbpir"
 cmp "$BUILD_DIR/stage2.a" "$BUILD_DIR/stage3.a"
 cmp "$BUILD_DIR/kova-stage2" "$BUILD_DIR/kova-stage3"
-echo "Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, object archives, and executables are byte-identical"
+echo "Bootstrap fixed point verified: Stage-2 and Stage-3 CBPIR, object archives, and executables are byte-identical"

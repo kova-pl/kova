@@ -27,6 +27,21 @@ uint64_t keel_task_causal_take_admission(int64_t breaker_id);
  * Zero selects the default worker count or an unlimited task count. */
 int64_t keel_vthread_isolated_create(int64_t workers, int64_t max_tasks);
 int64_t keel_vthread_local_create(int64_t max_tasks);
+/* Stop new admissions, without invalidating outstanding permits. The
+ * owner must still resolve its permits before joining or destroying.
+ * Manager IDs support concurrent close, admission and retirement. They
+ * cannot be cast to scheduler pointers. Scope, permit and other raw handles
+ * still require their original lifetimes and exclusive destruction.
+ * A self-join returns zero. Self-destroy is ignored and must be retried by
+ * an external owner. Local drains require the creating thread. */
+void keel_vthread_close(int64_t manager);
+/* Report a positive application error during cleanup. Only the first
+ * report wins, including during retirement. False means the caller must
+ * handle the failure itself. Checked destruction returns that code, zero
+ * for success or -1 for a stale handle or invalid caller. The legacy void
+ * destructor aborts on an unobserved cleanup failure. */
+bool keel_vthread_report_cleanup_failure(int64_t manager, int64_t code);
+int64_t keel_vthread_destroy_checked(int64_t manager);
 void keel_vthread_destroy(int64_t manager);
 /* CPU callbacks use a separate bounded OS pool, borrow the caller's arena,
  * and complete before return. */
@@ -44,6 +59,17 @@ int64_t keel_vthread_spawn_native(int64_t manager, keel_coro_fn_t fn, void* arg)
 typedef void (*keel_spawn_permit_callback_t)(int64_t permit);
 /* Returns a permit handle or a negated KEEL_SPAWN_* failure. */
 int64_t keel_vthread_spawn_prepare(int64_t manager, int64_t size, int64_t alignment);
+/* Call done(context) once after a committed run or cancellation drop. The
+ * caller retains context and must unwind its own rejection/abort paths. */
+int64_t keel_vthread_spawn_prepare_notified(int64_t manager, int64_t size, int64_t alignment,
+                                           keel_spawn_permit_callback_t done, int64_t context);
+/* A scope reservation also keeps the scope active until abort or child exit.
+ * Commit after cancellation runs the drop callback on the target worker.
+ * Resolve all permits before joining or destroying their owner. */
+int64_t keel_vthread_scope_spawn_prepare(int64_t scope, int64_t size, int64_t alignment);
+/* Explicit reservations may span user calls. Join returns -3 until these
+ * are resolved. The prepare variant above is for immediate lowering only. */
+int64_t keel_vthread_scope_try_reserve(int64_t scope, int64_t size, int64_t alignment);
 int64_t keel_vthread_spawn_permit_storage(int64_t permit);
 void keel_vthread_spawn_permit_commit(int64_t permit, keel_spawn_permit_callback_t run,
                                       keel_spawn_permit_callback_t drop);
@@ -52,11 +78,21 @@ void keel_vthread_spawn_permit_abort(int64_t permit);
  * manager's stackless scheduler. Returns a KEEL_SPAWN_* status. */
 int64_t keel_vthread_spawn_stackless(int64_t manager, keel_sl_entry_fn_t entry, void* arg);
 
+/* Pump never parks to await work. Return the number of deadline deliveries
+ * and task dispatches (at most limit), or -1 for an invalid budget, nonlocal
+ * manager, foreign thread or recursive drive. Tasks yield cooperatively. */
+int64_t keel_vthread_pump(int64_t manager, int64_t limit);
 /* Join waits for the manager to drain, returning 1 on success and 0 on
  * timeout or an invalid caller. The deadline is absolute monotonic time in
  * nanoseconds, or zero for an indefinite wait. The local manager's owner
  * drives its tasks by joining. Call join and destroy outside managed work. */
 int64_t keel_vthread_join(int64_t manager, int64_t deadline_ns);
+/* Close admission, then observe both scheduling lanes and CPU jobs.
+ * 0 or a positive cleanup failure code is a stable terminal result.
+ * -1 invalid owner/deadline, -2 timeout, -3 caller canceled. Retry the
+ * last two on the same manager. No result transfers or releases a scope's
+ * loans. A local dispatch step cannot be preempted by the deadline. */
+int64_t keel_vthread_join_cleanup(int64_t manager, int64_t deadline_ns);
 int64_t keel_vthread_spawned(int64_t manager);
 int64_t keel_vthread_completed(int64_t manager);
 int64_t keel_vthread_active(int64_t manager);
@@ -89,6 +125,8 @@ int64_t keel_vthread_scope_create(int64_t manager, int64_t deadline_ns);
 int64_t keel_vthread_scope_spawn_dispatch(int64_t scope, int64_t entry, int64_t arg);
 void keel_vthread_scope_cancel(int64_t scope);
 int64_t keel_vthread_scope_join(int64_t scope);
+/* Close admission and sample full drain without waiting or dispatching. */
+bool keel_vthread_scope_poll(int64_t scope);
 void keel_vthread_scope_record_error(int64_t scope, int64_t error, bool fail_fast);
 int64_t keel_vthread_scope_join_error(int64_t scope);
 void keel_vthread_scope_destroy(int64_t scope);
@@ -225,6 +263,9 @@ const char* keel_fs_stream_dir_name(int64_t snapshot, int64_t index);
 int64_t keel_fs_stream_dir_kind(int64_t snapshot, int64_t index);
 void keel_fs_stream_dir_destroy(int64_t snapshot);
 int64_t keel_fs_stream_close(int64_t file);
+/* Synchronous cleanup only. These may block the calling OS thread. */
+int64_t keel_fs_stream_write_cleanup(int64_t file, int64_t bytes);
+void keel_fs_stream_drop(int64_t file);
 
 int64_t keel_os_args_count(void);
 const char* keel_os_arg(int64_t index);

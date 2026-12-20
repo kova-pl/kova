@@ -1,0 +1,130 @@
+//! Unified Direct Native Backend Dispatcher (`direct_aarch64` + `direct_x86_64`) on `CBPIR v1`.
+//! Routes AArch64 targets (`aarch64-apple-darwin`, `aarch64-unknown-linux-*`) to `direct_aarch64`
+//! and x86_64 targets (`x86_64-unknown-linux-*`, `x86_64-pc-windows-msvc`) to `direct_x86_64`.
+
+package kova_stage1
+
+import stage1.direct_aarch64.arm64_lower.{direct_aarch64_lower_raw}
+import stage1.direct_common.direct_types.{
+    DIRECT_TRIPLE_LINUX_AARCH64, DIRECT_TRIPLE_LINUX_X86_64, DIRECT_TRIPLE_MACOS_ARM64,
+    DIRECT_TRIPLE_WINDOWS_X86_64, DirectAbi, DirectArch, DirectError, DirectLowerOptions,
+    DirectMode, DirectOs, DirectTarget, str_starts_with_ascii,
+}
+import stage1.direct_x86_64.x64_lower.{direct_x86_64_lower_raw}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+
+pub const DIRECT_TARGET_MACOS_ARM64: String = DIRECT_TRIPLE_MACOS_ARM64
+pub const DIRECT_TARGET_LINUX_AARCH64: String = DIRECT_TRIPLE_LINUX_AARCH64
+pub const DIRECT_TARGET_LINUX_X86_64: String = DIRECT_TRIPLE_LINUX_X86_64
+pub const DIRECT_TARGET_WINDOWS_X86_64: String = DIRECT_TRIPLE_WINDOWS_X86_64
+
+pub fn direct_is_macos_arm64(target: String) -> bool {
+    return target == DIRECT_TARGET_MACOS_ARM64 || target == "arm64-apple-darwin" ||
+        target == "macos-arm64" || target == "aarch64-macos" || target == "arm64" ||
+        str_starts_with_ascii(target, "arm64-apple-darwin") ||
+        str_starts_with_ascii(target, "aarch64-apple-darwin")
+}
+
+pub fn direct_is_linux_aarch64(target: String) -> bool {
+    return target == DIRECT_TARGET_LINUX_AARCH64 || target == "aarch64" || target == "linux-aarch64" ||
+        target == "aarch64-linux" || target == "aarch64-linux-gnu" ||
+        str_starts_with_ascii(target, "aarch64-unknown-linux") ||
+        str_starts_with_ascii(target, "aarch64-linux")
+}
+
+pub fn direct_is_linux_x86_64(target: String) -> bool {
+    return target == DIRECT_TARGET_LINUX_X86_64 || target == "x86_64-unknown-linux-musl" ||
+        target == "x86_64" || target == "amd64" || target == "linux-x86_64" ||
+        target == "x86_64-linux" || target == "x86_64-linux-gnu" ||
+        str_starts_with_ascii(target, "x86_64-unknown-linux") ||
+        str_starts_with_ascii(target, "x86_64-linux")
+}
+
+pub fn direct_is_windows_x86_64(target: String) -> bool {
+    return target == DIRECT_TARGET_WINDOWS_X86_64 || target == "x86_64-windows-msvc" ||
+        target == "x86_64-pc-windows-gnu" || target == "x86_64-windows" ||
+        target == "windows-x86_64" || target == "win64" ||
+        str_starts_with_ascii(target, "x86_64-pc-windows") ||
+        str_starts_with_ascii(target, "x86_64-windows")
+}
+
+pub fn direct_resolve_target(target: String) -> Result[DirectTarget, String] {
+    if direct_is_macos_arm64(target) { return Ok(DirectTarget.MacOsArm64) }
+    if direct_is_linux_aarch64(target) { return Ok(DirectTarget.LinuxAarch64) }
+    if direct_is_linux_x86_64(target) { return Ok(DirectTarget.LinuxX86_64) }
+    if direct_is_windows_x86_64(target) { return Ok(DirectTarget.WindowsX86_64) }
+    return Err("direct_fallback: unsupported target '" + target + "'")
+}
+
+pub fn direct_supported_target(target: String) -> bool {
+    return direct_is_macos_arm64(target) || direct_is_linux_aarch64(target) ||
+        direct_is_linux_x86_64(target) || direct_is_windows_x86_64(target)
+}
+
+pub fn direct_resolve_mode(cli_backend: String, env_backend: String) -> DirectMode {
+    if cli_backend == "direct-strict" || env_backend == "direct-strict" {
+        return DirectMode.DirectStrict
+    }
+    if cli_backend == "direct" || env_backend == "direct" {
+        return DirectMode.DirectFallback
+    }
+    return DirectMode.Off
+}
+
+pub fn direct_host_default_triple(os: String, arch: String) -> String {
+    if arch == "aarch64" || arch == "arm64" {
+        if os == "macos" || os == "darwin" { return DIRECT_TARGET_MACOS_ARM64 }
+        if os == "linux" { return DIRECT_TARGET_LINUX_AARCH64 }
+    }
+    if arch == "x86_64" || arch == "amd64" {
+        if os == "linux" { return DIRECT_TARGET_LINUX_X86_64 }
+        if os == "windows" { return DIRECT_TARGET_WINDOWS_X86_64 }
+    }
+    return ""
+}
+
+pub fn direct_target_arch(target: DirectTarget) -> DirectArch { return target.arch() }
+pub fn direct_target_os(target: DirectTarget) -> DirectOs { return target.os() }
+pub fn direct_target_abi(target: DirectTarget) -> DirectAbi { return target.abi() }
+
+// Zero-copy CGU fastpath called from `llvm_lower_cgu.kova:lil_try_direct` and `kova_query_build.kova`.
+pub fn direct_emit_cgu_bytes(blob_addr: i64, blob_len: i64, target_triple: String,
+                             emit_entry: bool, export_only: bool,
+                             shard_fns: Option[DomainVec[u32]]) -> Result[DomainBytes, DirectError] {
+    let dt = direct_resolve_target(target_triple) catch {
+        return Err(DirectError.Fallback("unsupported direct target " + target_triple))
+    }
+    let opts = DirectLowerOptions {
+        target: dt,
+        source_name: "cgu.kova",
+        emit_entry: emit_entry,
+        export_only: export_only,
+        shard_fns: shard_fns,
+    }
+    return match dt.arch() {
+        DirectArch.Aarch64 => direct_aarch64_lower_raw(blob_addr, blob_len, opts),
+        DirectArch.X86_64 => direct_x86_64_lower_raw(blob_addr, blob_len, opts),
+    }
+}
+
+pub fn direct_object_from_cbpir(cbpir: DomainBytes, input: String,
+                                target: String) -> Result[DomainBytes, String] {
+    let dt = direct_resolve_target(target)?
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(cbpir.as_mut_ptr())) }
+    let opts = DirectLowerOptions {
+        target: dt,
+        source_name: if input == "" { "module.kova" } else { input },
+        emit_entry: true,
+        export_only: false,
+        shard_fns: None,
+    }
+    let res = match dt.arch() {
+        DirectArch.Aarch64 => direct_aarch64_lower_raw(addr, cbpir.len(), opts),
+        DirectArch.X86_64 => direct_x86_64_lower_raw(addr, cbpir.len(), opts),
+    }
+    let obj = res catch err {
+        return Err(err.message_for(dt.error_prefix()))
+    }
+    return Ok(obj)
+}

@@ -2,7 +2,7 @@ package kova_stage1
 
 import std.sys.workspace.{BuildOptionValue, manifest_name_valid, manifest_reserved_name,
     manifest_version_valid, manifest_cli_uint, manifest_option_kind}
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 
 import std.internal.rt
 // Existing runtime value bridge, also used by std.json. Unlike C-string
@@ -47,9 +47,9 @@ pub fn build_text_contains(text: String, needle: String) -> bool {
 // Pure build-data helpers. No compiler state, filesystem or host driver calls.
 pub struct BuildOptionDef {
     name: String, description: String, default_value: BuildOptionValue,
-    current_value: BuildOptionValue, enum_tags: Vec[String], additive: bool,
+    current_value: BuildOptionValue, enum_tags: DomainVec[String], additive: bool,
 }
-pub struct BuildOptions { definitions: Vec[BuildOptionDef], }
+pub struct BuildOptions { definitions: DomainVec[BuildOptionDef], }
 // Explicit dependency requests are separate from schema defaults. A default
 // must never participate in conflict detection or additive unification.
 pub struct BuildOptionRequest { name: String, value: BuildOptionValue, }
@@ -114,7 +114,7 @@ pub fn build_target_parse(text: String) -> Result[TargetTriple, String] {
     return Ok(TargetTriple { arch: arch, os: os, abi: abi, system_libs: false })
 }
 
-pub fn build_options_new() -> BuildOptions { return BuildOptions { definitions: Vec[BuildOptionDef].new() } }
+pub fn build_options_new() -> BuildOptions { return BuildOptions { definitions: DomainVec[BuildOptionDef].new() } }
 pub fn build_option_find(options: BuildOptions, name: String) -> i64 {
     let mut i = 0
     while i < options.definitions.len() { if options.definitions.index_get(i).name == name { return i }; i += 1 }
@@ -123,7 +123,7 @@ pub fn build_option_find(options: BuildOptions, name: String) -> i64 {
 pub fn build_option_type(value: BuildOptionValue) -> i64 {
     return manifest_option_kind(value)
 }
-fn build_tag_known(tags: Vec[String], tag: String) -> bool {
+fn build_tag_known(tags: DomainVec[String], tag: String) -> bool {
     let mut i = 0
     while i < tags.len() { if tags.index_get(i) == tag { return true }; i += 1 }
     return false
@@ -151,7 +151,7 @@ pub fn build_option_declare(options: BuildOptions, definition: BuildOptionDef) -
         i += 1
     }
     if definition.additive && build_option_type(definition.default_value) != 0 { return Err("additive build options must be bool") }
-    try build_option_check(definition, definition.default_value)
+    build_option_check(definition, definition.default_value)?
     i = 0
     while i < options.definitions.len() {
         let other = options.definitions.index_get(i)
@@ -167,7 +167,7 @@ pub fn build_option_apply(options: BuildOptions, name: String, value: BuildOptio
     let slot = build_option_find(options, name)
     if slot < 0 { return Err("unknown build option `-D" + name + "`") }
     let mut definition = options.definitions.index_get(slot)
-    try build_option_check(definition, value)
+    build_option_check(definition, value)?
     definition.current_value = value; options.definitions.set(slot, definition)
     return Ok(void)
 }
@@ -201,12 +201,12 @@ fn build_option_equal(left: BuildOptionValue, right: BuildOptionValue) -> bool {
 // defaults. CLI flags can subsequently override the result through
 // build_option_flag; additive does not alter CLI assignment.
 // Requests and their values remain borrowed, including on failure.
-pub fn build_options_merge(options: BuildOptions, requests: Vec[BuildOptionRequest]) -> Result[void, String] {
-    let selected = Vec[BuildOptionRequest].new(); defer selected.drop(); let mut i = 0
+pub fn build_options_merge(options: BuildOptions, requests: DomainVec[BuildOptionRequest]) -> Result[void, String] {
+    let selected = DomainVec[BuildOptionRequest].new(); defer selected.drop(); let mut i = 0
     while i < requests.len() {
         let request = requests.index_get(i); let slot = build_option_find(options, request.name)
         if slot < 0 { return Err("unknown build option `-D" + request.name + "`") }
-        let definition = options.definitions.index_get(slot); try build_option_check(definition, request.value)
+        let definition = options.definitions.index_get(slot); build_option_check(definition, request.value)?
         let mut found = -1; let mut j = 0
         while j < selected.len() { if selected.index_get(j).name == request.name { found = j }; j += 1 }
         if found < 0 { selected.push(request) }
@@ -227,7 +227,7 @@ pub fn build_options_merge(options: BuildOptions, requests: Vec[BuildOptionReque
     }
     i = 0
     while i < selected.len() { let request = selected.index_get(i)
-        try build_option_apply(options, request.name, request.value); i += 1
+        build_option_apply(options, request.name, request.value)?; i += 1
     }
     return Ok(void)
 }
@@ -288,7 +288,7 @@ pub fn build_options_hash(options: BuildOptions) -> u64 {
 // Feature options are additive bool declarations. Applying a selected value is
 // still assignment; dependency-closure unification belongs to the resolver.
 pub fn build_feature_declare(options: BuildOptions, name: String, enabled: bool) -> Result[void, String] {
-    let tags = Vec[String].new()
+    let tags = DomainVec[String].new()
     build_option_declare(options, BuildOptionDef { name: name, description: "",
         default_value: BuildOptionValue.Bool(enabled), current_value: BuildOptionValue.Bool(enabled),
         enum_tags: tags, additive: true }) catch error { tags.drop(); return Err(error) }

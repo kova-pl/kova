@@ -17,36 +17,9 @@ class BootstrapSourceModesTest(unittest.TestCase):
     def test_staging_modes(self):
         with tempfile.TemporaryDirectory() as tmp:
             native, seed = (Path(tmp) / name for name in ("native", "seed"))
-            tests = Path(tmp) / "stage1-tests"
-            for dest, flags in ((native, []), (seed, ["--portable-seed"]), (tests, ["--stage1-tests"])):
+            for dest, flags in ((native, []), (seed, ["--portable-seed"])):
                 subprocess.run([sys.executable, str(SCRIPT), str(ROOT), str(dest),
                                 "mem.kova", *flags], check=True)
-
-            # Whitebox OsFs must use the same Writer contract and FsErr owner as the snapshot.
-            with zipfile.ZipFile(ROOT / "cmake/stage0_std.zip") as archive:
-                lower = runpy.run_path(str(SCRIPT))["seed_std_source"]
-                for name in ("std/fs/fs.kova", "std/fs/capability/capability.kova"):
-                    self.assertEqual((tests / name).read_text(), lower(archive.read(name).decode()))
-                    self.assertEqual((seed / name).read_text(), lower((ROOT / name).read_text()))
-
-            snapshot = "std/bytes/bytes.kova"
-            self.assertIn("return Ok(snapshot.text)", (seed / snapshot).read_text())
-            self.assertIn("words: [3]u64,", (tests / snapshot).read_text())
-            self.assertIn("snapshot.words[0..3]", (tests / snapshot).read_text())
-            self.assertEqual((tests / "std/collections/vec.kova").read_bytes(),
-                             (seed / "std/collections/vec.kova").read_bytes())
-            self.assertIn("let include_lines = attempt == 0",
-                          (tests / "compiler/driver_diag_agent.kova").read_text())
-            seed_atomic = (ROOT / "bootstrap/stage0_atomic.kova").read_text()
-            self.assertEqual((seed / "core/atomic.kova").read_text(), seed_atomic)
-            self.assertEqual((seed / "runtime/atomic.kova").read_text(),
-                             seed_atomic.replace("package core.atomic", "package rt.atomic"))
-            self.assertFalse((tests / "core/atomic.kova").exists())
-            self.assertEqual((tests / "runtime/atomic.kova").read_bytes(),
-                             (ROOT / "runtime/atomic.kova").read_bytes())
-            self.assertIn("import rt.atomic.{atomic_cmpxchg_u64_raw, atomic_fetch_add_u64, "
-                          "atomic_load_u64, atomic_store_u64}",
-                          (tests / "std/mem/mem.kova").read_text())
 
             # Every staged native std file must match the current source.
             for path in (native / "std").rglob("*"):
@@ -85,6 +58,14 @@ class BootstrapSourceModesTest(unittest.TestCase):
             cli = (seed / "compiler/host_obs_cli.kova").read_text()
             self.assertIn("obs_json_redact(text, false, paths[0..0])", cli)
             self.assertIn("let mut wire = move input", cli)
+            self.assertIn("(client.exchange)(move request)", client)
+            self.assertIn("exchange(move wire)", cli)
+            self.assertIn("wire.slice_owned(OBS_WIRE_HEADER_SIZE, wire.len())", cli)
+            self.assertNotIn(".as_ptr()", cli)
+            for module in ("host_obs_cli", "obs_client"):
+                file = Path("compiler") / (module + ".kova")
+                self.assertIn("exchange: fn([]u8) -> Option[Bytes]", (native / file).read_text())
+                self.assertIn("exchange: fn(Bytes) -> Option[Bytes]", (seed / file).read_text())
             mtls = (seed / "compiler/obs_mtls.kova").read_text()
             self.assertIn("wire.reserve(length)", mtls)
             self.assertNotIn(".as_slice()", mtls)

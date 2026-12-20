@@ -1,0 +1,148 @@
+//! Content-addressed singleflight keys for read-only daemon checks.
+package kova_stage1
+
+import daemon_protocol
+import driver_check
+import host_platform
+import runtime_abi
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{sha256_hex}
+import std.text.{contains, ends_with, replace_all, starts_with}
+
+pub struct FlightStats {
+    pub hits: i64,
+    pub misses: i64,
+    pub coalesced_pkgs: i64,
+}
+
+fn flight_relative(root: String, path: String) -> String {
+    if root == "" || path == "" { return "" }
+    let prefix = root + "/"
+    if starts_with(path, prefix) { return str_slice(path, str_len(prefix), str_len(path)) }
+    if path == root { return "." }
+    return ""
+}
+
+fn flight_normalize(root: String, value: String) -> String {
+    let real = hps_real(value)
+    let canonical = if real == "" { value } else { real }
+    if root != "" {
+        let relative = flight_relative(root, canonical)
+        if relative != "" { return relative }
+        let prefix = root + "/"
+        if contains(canonical, prefix) { return replace_all(canonical, prefix, "") }
+    }
+    return canonical
+}
+
+fn flight_manifest(root: String, name: String) -> String {
+    if root == "" { return "" }
+    return driver_tool_read(host_path_join(root, name)) catch { "" }
+}
+
+fn flight_append_files(parts: DomainVec[String], root: String, files: DomainVec[String]) -> bool {
+    if root == "" || files.is_empty() { return false }
+    let relative_files = DomainVec[String].new()
+    defer relative_files.drop()
+    for file in files {
+        let relative = flight_relative(root, file)
+        if relative == "" { continue }
+        relative_files.push(relative)
+    }
+    if relative_files.is_empty() { return false }
+    relative_files.sort_by(|a: String, b: String| {
+        let mut i: i64 = 0
+        while i < str_len(a) && i < str_len(b) {
+            if str_at(a, i) != str_at(b, i) { return str_at(a, i) < str_at(b, i) }
+            i += 1
+        }
+        return str_len(a) < str_len(b)
+    })
+    for relative in relative_files {
+        let source = driver_tool_read(host_path_join(root, relative)) catch { return false }
+        parts.push(relative)
+        parts.push(sha256_hex(source))
+    }
+    return true
+}
+
+fn flight_append_args(parts: DomainVec[String], req: DaemonRequest, root: String) {
+    let mut after_command = false
+    for arg in req.argv {
+        if !after_command {
+            if arg == "check" { after_command = true }
+            continue
+        }
+        let absolute = if starts_with(arg, "-") || starts_with(arg, "/") {
+            arg
+        } else if req.cwd != "" {
+            host_path_join(req.cwd, arg)
+        } else {
+            arg
+        }
+        parts.push(flight_normalize(root, absolute))
+    }
+}
+
+fn flight_append_env(parts: DomainVec[String], req: DaemonRequest, root: String) {
+    for pair in req.env {
+        if pair.key == "PWD" || pair.key == "OLDPWD" { continue }
+        parts.push(pair.key)
+        parts.push(flight_normalize(root, pair.value))
+    }
+}
+
+pub fn flight_key(req: DaemonRequest, path: String) -> String {
+    if req.argv.len() < 2 || req.argv.index_get(1) != "check" || path == "" { return "" }
+    let inputs = DomainVec[String].new()
+    defer inputs.drop()
+    let project_root = driver_find_project_root(path)
+    inputs.push(if project_root == "" { path } else { project_root })
+    let sources = driver_discover_sources(inputs) catch {
+        // A directory fallback has no content to hash. Disabling coalescing
+        // keeps distinct unreadable or undiscovered graphs from colliding.
+        if !ends_with(path, ".kova") { return "" }
+        let source = driver_tool_read(path) catch { return "" }
+        let parts = DomainVec[String].new()
+        defer parts.drop()
+        parts.push("daemon-singleflight-fallback")
+        parts.push(req.compiler_digest)
+        parts.push(host_os())
+        parts.push(host_arch())
+        parts.push(flight_normalize(path, path))
+        parts.push(sha256_hex(source))
+        flight_append_args(parts, req, path)
+        flight_append_env(parts, req, path)
+        let mut material = ""
+        for part in parts { material += i64_text(str_len(part)) + ":" + part + "\n" }
+        return sha256_hex(material)
+    }
+    defer driver_sources_destroy(sources)
+    let root = if sources.project_root != "" { sources.project_root } else {
+        if ends_with(path, ".kova") { host_path_dirname(path) } else { path }
+    }
+    let parts = DomainVec[String].new()
+    defer parts.drop()
+    parts.push("daemon-singleflight-v2")
+    parts.push(req.compiler_digest)
+    parts.push(host_os())
+    parts.push(host_arch())
+    if !flight_append_files(parts, root, sources.files) {
+        // Some project layouts expose an entry path outside the discovered
+        // source root. Keep coalescing safe by hashing the requested source
+        // instead of disabling singleflight for the whole request.
+        let entry_source = driver_tool_read(path) catch { return "" }
+        parts.push("entry-fallback")
+        parts.push(sha256_hex(entry_source))
+    }
+    for name in ["kova.toml", "keel.toml", "mod.kova", "kova.lock", "keel.lock"] {
+        let manifest = flight_manifest(root, name)
+        parts.push(name)
+        parts.push(sha256_hex(manifest))
+    }
+    flight_append_args(parts, req, root)
+    flight_append_env(parts, req, root)
+    let mut material = ""
+    for part in parts { material += i64_text(str_len(part)) + ":" + part + "\n" }
+    return sha256_hex(material)
+}

@@ -6,6 +6,13 @@ import std.http.{HttpErr, HttpRequest, HttpResponse, HttpRoute, HttpRouter, Http
     MiddlewareContext, RouteMatch, RouteParams, Router, SseEvent, WsErr, WsFrame, WsOpcode,
     parse_http_request, sse_parse, ws_accept_key, ws_decode_frame, ws_encode_frame}
 import std.text.{byte_len, contains}
+fn sse_wire(event: SseEvent) -> String {
+    return event.format() catch {
+        assert(false)
+        return ""
+    }
+}
+
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
@@ -15,7 +22,7 @@ fn require(label: String, passed: bool) -> void {
 }
 
 fn test_accept_key() -> Result[void, HttpErr] {
-    let accepted = try ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    let accepted = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")?
     require("RFC 6455 accept-key vector", accepted == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
     require("empty websocket key rejected", match ws_accept_key("") {
         Err(HttpErr.Malformed) => true,
@@ -25,12 +32,12 @@ fn test_accept_key() -> Result[void, HttpErr] {
 }
 
 fn test_unmasked_text() -> Result[void, WsErr] {
-    let mut frame = try WsFrame.text("hello")
-    let mut wire = try ws_encode_frame(mut frame)
+    let mut frame = WsFrame.text("hello")?
+    let mut wire = ws_encode_frame(mut frame)?
     let borrowed_length = frame.payload.len()
     frame.drop()
-    let decoded = try ws_decode_frame(mut wire, 0)
-    let text = try decoded.frame.payload_text()
+    let decoded = ws_decode_frame(mut wire, 0)?
+    let text = decoded.frame.payload_text()?
     require("unmasked text round trip", decoded.frame.opcode == WsOpcode.Text &&
         decoded.frame.fin && !decoded.frame.masked && text == "hello" &&
         decoded.consumed == wire.len() && wire.len() == 7 && borrowed_length == 5)
@@ -40,12 +47,12 @@ fn test_unmasked_text() -> Result[void, WsErr] {
 }
 
 fn test_masked_text() -> Result[void, WsErr] {
-    let mut frame = try WsFrame.text("masked client")
+    let mut frame = WsFrame.text("masked client")?
     frame.masked = true
     frame.mask_key = 0x11223344
-    let mut wire = try ws_encode_frame(mut frame)
-    let decoded = try ws_decode_frame(mut wire, 0)
-    let text = try decoded.frame.payload_text()
+    let mut wire = ws_encode_frame(mut frame)?
+    let decoded = ws_decode_frame(mut wire, 0)?
+    let text = decoded.frame.payload_text()?
     require("masked client frame round trip", decoded.frame.masked &&
         decoded.frame.mask_key == 0x11223344 && text == "masked client")
     decoded.frame.drop()
@@ -60,11 +67,11 @@ fn test_extended_length() -> Result[void, WsErr] {
         text = text + "x"
         index += 1
     }
-    let mut frame = try WsFrame.text(text)
-    let mut wire = try ws_encode_frame(mut frame)
+    let mut frame = WsFrame.text(text)?
+    let mut wire = ws_encode_frame(mut frame)?
     frame.drop()
-    let decoded = try ws_decode_frame(mut wire, 0)
-    let payload = try decoded.frame.payload_text()
+    let decoded = ws_decode_frame(mut wire, 0)?
+    let payload = decoded.frame.payload_text()?
     require("16-bit payload length", byte_len(payload) == 200 && decoded.consumed == wire.len() &&
         wire.len() == 204)
     decoded.frame.drop()
@@ -76,29 +83,29 @@ fn test_control_frames() -> Result[void, WsErr] {
     let mut ping_frame = WsFrame.ping(Bytes.from_str("ping") catch {
         return Err(WsErr.BufferError)
     })
-    let mut ping_wire = try ws_encode_frame(mut ping_frame)
+    let mut ping_wire = ws_encode_frame(mut ping_frame)?
     ping_frame.drop()
-    let ping = try ws_decode_frame(mut ping_wire, 0)
+    let ping = ws_decode_frame(mut ping_wire, 0)?
     require("ping round trip", ping.frame.opcode == WsOpcode.Ping &&
-        (try ping.frame.payload_text()) == "ping")
+        (ping.frame.payload_text()?) == "ping")
     ping.frame.drop()
     ping_wire.drop()
 
     let mut pong_frame = WsFrame.pong(Bytes.from_str("pong") catch {
         return Err(WsErr.BufferError)
     })
-    let mut pong_wire = try ws_encode_frame(mut pong_frame)
+    let mut pong_wire = ws_encode_frame(mut pong_frame)?
     pong_frame.drop()
-    let pong = try ws_decode_frame(mut pong_wire, 0)
+    let pong = ws_decode_frame(mut pong_wire, 0)?
     require("pong round trip", pong.frame.opcode == WsOpcode.Pong &&
-        (try pong.frame.payload_text()) == "pong")
+        (pong.frame.payload_text()?) == "pong")
     pong.frame.drop()
     pong_wire.drop()
 
-    let mut close_frame = try WsFrame.close_code(1000, "bye")
-    let mut close_wire = try ws_encode_frame(mut close_frame)
+    let mut close_frame = WsFrame.close_code(1000, "bye")?
+    let mut close_wire = ws_encode_frame(mut close_frame)?
     close_frame.drop()
-    let close = try ws_decode_frame(mut close_wire, 0)
+    let close = ws_decode_frame(mut close_wire, 0)?
     require("close code round trip", close.frame.opcode == WsOpcode.Close &&
         close.frame.payload.len() == 5 && close.frame.payload.at(0) == Some(3) &&
         close.frame.payload.at(1) == Some(232))
@@ -172,7 +179,7 @@ fn test_ws_length_and_utf8() -> Result[void, WsErr] {
     nul_text.push_byte(0x02) catch { return Err(WsErr.BufferError) }
     nul_text.push_byte(0x00) catch { return Err(WsErr.BufferError) }
     nul_text.push_byte(0x61) catch { return Err(WsErr.BufferError) }
-    let decoded_nul = try ws_decode_frame(mut nul_text, 0)
+    let decoded_nul = ws_decode_frame(mut nul_text, 0)?
     require("UTF-8 NUL payload accepted", decoded_nul.frame.payload.len() == 2 &&
         decoded_nul.frame.payload.at(0) == Some(0) && decoded_nul.frame.payload.at(1) == Some(97))
     decoded_nul.frame.drop()
@@ -193,7 +200,7 @@ fn test_ws_length_and_utf8() -> Result[void, WsErr] {
 
 fn test_sse() -> void {
     let event = SseEvent.named("message", "first\r\nsecond\nthird").with_id("42").with_retry(Duration.from_ms(3000))
-    let mut wire = event.format()
+    let mut wire = sse_wire(event)
     require("SSE formatting", wire ==
         "id: 42\nevent: message\nretry: 3000\ndata: first\ndata: second\ndata: third\n\n")
     let parsed = sse_parse(wire)
@@ -202,18 +209,18 @@ fn test_sse() -> void {
     require("SSE parse fields", round_trip.event == "message" && round_trip.id == "42" &&
         round_trip.data == "first\nsecond\nthird" && round_trip.retry_ms == Some(3000))
     require("SSE negative nanosecond retry omitted",
-        SseEvent.data_only("x").with_retry(Duration.from_ns(-1)).format() == "data: x\n\n")
+        sse_wire(SseEvent.data_only("x").with_retry(Duration.from_ns(-1))) == "data: x\n\n")
     require("SSE negative sub-millisecond retry omitted",
-        SseEvent.data_only("x").with_retry(Duration.from_ns(-999_999)).format() == "data: x\n\n")
+        sse_wire(SseEvent.data_only("x").with_retry(Duration.from_ns(-999_999))) == "data: x\n\n")
     require("SSE zero retry emitted",
-        SseEvent.data_only("x").with_retry(Duration.from_ns(0)).format() == "retry: 0\ndata: x\n\n")
+        sse_wire(SseEvent.data_only("x").with_retry(Duration.from_ns(0))) == "retry: 0\ndata: x\n\n")
     require("SSE positive sub-millisecond retry truncated",
-        SseEvent.data_only("x").with_retry(Duration.from_ns(500_000)).format() == "retry: 0\ndata: x\n\n")
+        sse_wire(SseEvent.data_only("x").with_retry(Duration.from_ns(500_000))) == "retry: 0\ndata: x\n\n")
     require("SSE positive millisecond retry emitted",
-        SseEvent.data_only("x").with_retry(Duration.from_ms(250)).format() == "retry: 250\ndata: x\n\n")
+        sse_wire(SseEvent.data_only("x").with_retry(Duration.from_ms(250))) == "retry: 250\ndata: x\n\n")
 
-    let body = SseEvent.data_only("alpha\nbeta").format() +
-        SseEvent.data_only("gamma").format() + ": keep-alive\n\n"
+    let body = sse_wire(SseEvent.data_only("alpha\nbeta")) +
+        sse_wire(SseEvent.data_only("gamma")) + ": keep-alive\n\n"
     let events = sse_parse(body)
     require("SSE stream parse", events.len() == 2 &&
         events.iter_get(0).data == "alpha\nbeta" && events.iter_get(1).data == "gamma")
@@ -234,7 +241,7 @@ fn test_sse() -> void {
         cr_stream.iter_get(0).id == "7" && cr_stream.iter_get(0).data == "a")
     require("SSE truncated EOF does not dispatch", sse_parse("data: tail").len() == 0)
 
-    let response = HttpResponse.sse(SseEvent.data_only("token").format())
+    let response = HttpResponse.sse(sse_wire(SseEvent.data_only("token")))
     require("SSE response builder", response.status == 200 &&
         response.content_type == "text/event-stream; charset=utf-8" &&
         (response.body_text() catch { "" }) == "data: token\n\n")
@@ -263,7 +270,7 @@ fn test_create_item(request: HttpRequest, params: RouteParams) -> Result[HttpRes
 }
 
 fn test_stream(request: HttpRequest, params: RouteParams) -> Result[HttpResponse, HttpErr] {
-    return Ok(HttpResponse.sse(SseEvent.data_only("token").format()))
+    return Ok(HttpResponse.sse(sse_wire(SseEvent.data_only("token"))))
 }
 
 fn test_static_route(route: RouteMatch, state: MiddlewareContext) -> Result[HttpResponse, HttpErr] {
@@ -323,15 +330,15 @@ fn test_in_memory_client() -> void {
 }
 
 fn assert_router_dispatch(mut router: HttpRouter) -> Result[void, HttpErr] {
-    let request = try parse_http_request("GET /users/42 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let request = parse_http_request("GET /users/42 HTTP/1.1\r\nHost: localhost\r\n\r\n")?
     let route = router.lookup(.Get, request.path)
     let found = router.handle(move request)
     require("constructor dispatches the same handler", found.response.status == 200 &&
-        (try found.response.body_text()) == "{\"id\":\"42\"}")
+        (found.response.body_text()?) == "{\"id\":\"42\"}")
     require("constructor looks up the registered route", route.status == 200 &&
         route.route_id == 1 && route.param("id") == Some("42"))
 
-    let missing = try parse_http_request("GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let missing = parse_http_request("GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n")?
     require("constructor returns 404 through lookup", router.lookup(.Get, missing.path).status == 404)
     require("constructor returns 404 through handle", router.handle(missing).response.status == 404)
     return Ok(void)
@@ -341,7 +348,7 @@ fn test_router_constructors() -> Result[void, HttpErr] {
     let mut empty = HttpRouter.new()
     defer empty.drop()
     empty.get("/users/:id", test_get_user)
-    try assert_router_dispatch(mut empty)
+    assert_router_dispatch(mut empty)?
 
     let routes: []HttpRoute = [
         HttpRoute { method: .Get, pattern: "/users/:id", id: 1, handler: Some(test_get_user) },
@@ -353,11 +360,11 @@ fn test_router_constructors() -> Result[void, HttpErr] {
     let mut aliased: Router = Router.create(routes)
     defer aliased.drop()
 
-    try assert_router_dispatch(mut seeded)
+    assert_router_dispatch(mut seeded)?
     seeded.get("/events", test_stream)
     require("seeded router accepts new routes", seeded.lookup(.Get, "/events").route_id == 2)
-    try assert_router_dispatch(mut legacy)
-    try assert_router_dispatch(mut aliased)
+    assert_router_dispatch(mut legacy)?
+    assert_router_dispatch(mut aliased)?
     return Ok(void)
 }
 

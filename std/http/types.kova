@@ -4,6 +4,7 @@ package std.http
 
 import std.bytes.{Bytes}
 import std.net
+import std.net.address.{Ipv6Addr}
 import std.tls
 import std.text
 import std.internal.rt
@@ -31,6 +32,7 @@ extern "C" fn keel_http_wire_opened(handle: i64) -> i32
 extern "C" fn keel_http_wire_error(handle: i64) -> i32
 extern "C" fn keel_http_wire_timeouts(handle: i64, header_ns: u64, idle_ns: u64) -> void
 extern "C" fn keel_http_wire_disconnect(handle: i64) -> void
+@no_suspend
 extern "C" fn keel_http_wire_destroy(handle: i64) -> void
 
 extern "C" fn keel_http_shutdown_open() -> i64
@@ -40,6 +42,7 @@ extern "C" fn keel_http_shutdown_active(handle: i64) -> i64
 extern "C" fn keel_http_shutdown_wait(handle: i64) -> i32
 extern "C" fn keel_http_shutdown_accept(handle: i64, listener: i64) -> i64
 extern "C" fn keel_http_peer_fd(peer: i64) -> i64
+@no_suspend
 extern "C" fn keel_http_peer_close(peer: i64) -> void
 extern "C" fn keel_http_wire_open_peer(peer: i64, tls: i64) -> i64
 extern "C" fn keel_http_wire_claim(handle: i64) -> i32
@@ -233,11 +236,28 @@ fn http_text_bytes(text: String) -> Bytes {
     }
 }
 
+fn append_response_header(existing: String, name: String, value: String) -> Result[String, HttpErr] {
+    if !is_token(name) || !is_field_value(value) || response_header_managed(name) {
+        return Err(HttpErr.Malformed)
+    }
+    let headers = existing + name + ": " + value + "\r\n"
+    if byte_len(headers) > max_head_bytes() { return Err(HttpErr.MessageTooLarge) }
+    return Ok(headers)
+}
+
 pub fn text_response(status: HttpStatus, body: String) -> HttpResponse {
     return HttpResponse.text(status, body)
 }
 
 impl HttpResponse {
+    // After hooks borrow the current response. Copy its bytes explicitly
+    // only when returning an edited version instead of a replacement.
+    pub fn snapshot(self) -> Result[HttpResponse, HttpErr] {
+        let body = self.body.slice_copy(0, self.body.len()) catch { return Err(HttpErr.OutOfMemory) }
+        return Ok(HttpResponse { status: self.status, content_type: self.content_type,
+            headers: self.headers, body: move body })
+    }
+
     pub fn binary(status: HttpStatus, content_type: String, move body: Bytes) -> HttpResponse {
         return HttpResponse { status: status.as_i64(), content_type: content_type, headers: "", body: move body }
     }
@@ -294,16 +314,16 @@ impl HttpResponse {
     }
 
     pub fn try_with_header(self, name: String, value: String) -> Result[HttpResponse, HttpErr] {
-        if !is_token(name) || !is_field_value(value) || response_header_managed(name) {
-            return Err(HttpErr.Malformed)
-        }
-        let headers = self.headers + name + ": " + value + "\r\n"
-        if byte_len(headers) > max_head_bytes() { return Err(HttpErr.MessageTooLarge) }
-        return Ok(HttpResponse { status: self.status, content_type: self.content_type, headers: headers, body: self.body.slice_copy(0, self.body.len()) catch { return Err(HttpErr.OutOfMemory) } })
+        let headers = append_response_header(self.headers, name, value)?
+        let body = self.body.slice_copy(0, self.body.len()) catch { return Err(HttpErr.OutOfMemory) }
+        return Ok(HttpResponse { status: self.status, content_type: self.content_type, headers: headers, body: move body })
     }
 
     pub fn with_header(move self, name: String, value: String) -> HttpResponse {
-        return self.try_with_header(name, value) catch { self }
+        let mut response = move self
+        let headers = append_response_header(response.headers, name, value) catch { return response }
+        response.headers = headers
+        return response
     }
 }
 
@@ -472,6 +492,40 @@ fn scan_content_length(address: i64, start: i64, end: i64) -> i64 {
     return length
 }
 
+fn valid_ipv_future(literal: String) -> bool {
+    let size = byte_len(literal)
+    if size < 4 {
+        return false
+    }
+    let first = http_byte(literal, 0)
+    if first != 118 && first != 86 {
+        return false
+    }
+    let mut i = 1
+    while i < size && http_hex_digit(http_byte(literal, i)) {
+        i += 1
+    }
+    if i == 1 || i >= size || http_byte(literal, i) != 46 {
+        return false
+    }
+    let suffix = http_slice(literal, i + 1, size)
+    return suffix != "" &&
+        http_strspn(suffix, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:") == byte_len(suffix)
+}
+
+fn valid_ip_literal(literal: String) -> bool {
+    if literal == "" {
+        return false
+    }
+    if valid_ipv_future(literal) {
+        return true
+    }
+    return match Ipv6Addr.parse(literal) {
+        Ok(addr) => !addr.has_zone(),
+        Err(_) => false,
+    }
+}
+
 fn valid_host(s: String) -> bool {
     let size = byte_len(s)
     if size == 0 {
@@ -481,9 +535,7 @@ fn valid_host(s: String) -> bool {
     if starts_with(s, "[") {
         let Some(bracket) = find_byte_offset(s, "]", 1) else { return false }
         let literal = http_slice(s, 1, bracket)
-        // A bracketed IP literal may contain IPv6 punctuation.
-        if literal == "" ||
-            http_strspn(literal, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:.-_~!$&'()*+,;=") != byte_len(literal) {
+        if !valid_ip_literal(literal) {
             return false
         }
         end = bracket + 1
@@ -560,7 +612,7 @@ fn inspect_headers(headers: String) -> Result[HeaderFields, HttpErr] {
             if fields.content_length >= 0 || encoding {
                 return Err(HttpErr.Malformed)
             }
-            fields.content_length = try parse_content_length(trim_ows(value))
+            fields.content_length = parse_content_length(trim_ows(value))?
         } else if kind == 2 {
             if encoding || fields.content_length >= 0 { return Err(HttpErr.Malformed) }
             encoding = true

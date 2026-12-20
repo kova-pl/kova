@@ -97,3 +97,53 @@ fn dynamic_completion_preserves_prefix_aliases_fields_and_shell_output() -> void
         assert(contains(cmd.completion_script(Shell.PowerShell), "Register-ArgumentCompleter"))
     }
 }
+
+@test("static completion quotes shell arguments and fish conditions safely")
+fn static_completion_quotes_shell_arguments_and_fish_conditions_safely() -> void {
+    let arena = ArenaMgr.create(ByteSize.b(524288))
+    defer arena.destroy()
+    with (mem: arena) {
+        let sub = Command.new("sub 'cmd' \\a")
+            .about("sub's \\about")
+            .alias("-alias")
+            .alias("two words; *")
+            .alias("b\\c'd")
+            .opt(Opt.str("-flag 'x' \\y").short("-").help("opt's \\help"))
+            .opt(Opt.str("hidden-opt").hidden().help("secret help"))
+        let cmd = Command.new("-my 'app' \\ $(id)")
+            .opt(Opt.str("hidden-root").hidden().help("root secret"))
+            .subcommand(sub)
+
+        let bash = cmd.completion_script(Shell.Bash)
+        assert(contains(bash, "complete -F __my__app______id__completions -- '-my '\\''app'\\'' \\ $(id)'\n"))
+        assert(!contains(bash, "hidden-opt") && !contains(bash, "hidden-root"))
+
+        let zsh = cmd.completion_script(Shell.Zsh)
+        assert(contains(zsh, "compdef __my__app______id_ '-my '\\''app'\\'' \\ $(id)'\n"))
+        assert(!contains(zsh, "compdef __my__app______id_ --"))
+        assert(!contains(zsh, "hidden-opt") && !contains(zsh, "hidden-root"))
+
+        let fish = cmd.completion_script(Shell.Fish)
+        assert(contains(fish, "complete -c '-my \\'app\\' \\\\ $(id)' -n 'true'"))
+        assert(contains(fish, "complete -c '-my \\'app\\' \\\\ $(id)' -n '__fish_seen_subcommand_from \\'sub \\\\\\'cmd\\\\\\' \\\\\\\\a\\' \\'-alias\\' \\'two words; *\\' \\'b\\\\\\\\c\\\\\\'d\\'' -l '-flag \\'x\\' \\\\y' -s '-' -r -d 'opt\\'s \\\\help'\n"))
+        assert(!contains(fish, "hidden-opt") && !contains(fish, "hidden-root"))
+
+        let pwsh = cmd.completion_script(Shell.PowerShell)
+        assert(contains(pwsh, "Register-ArgumentCompleter -Native -CommandName '-my ''app'' \\ $(id)'"))
+        assert(!contains(pwsh, "hidden-opt") && !contains(pwsh, "hidden-root"))
+
+        let normal = Command.new("myapp")
+            .subcommand(Command.new("serve")
+                .alias("s")
+                .about("Start")
+                .opt(Opt.str("port").short("p").help("Listen port")))
+        let normal_bash = normal.completion_script(Shell.Bash)
+        let normal_zsh = normal.completion_script(Shell.Zsh)
+        let normal_fish = normal.completion_script(Shell.Fish)
+        assert(contains(normal_bash, "complete -F _myapp_completions -- 'myapp'\n"))
+        assert(contains(normal_zsh, "compdef _myapp 'myapp'\n"))
+        assert(!contains(normal_zsh, "compdef _myapp --"))
+        assert(contains(normal_fish, "complete -c 'myapp' -n 'true' -a 'serve' -d 'Start'\n"))
+        assert(contains(normal_fish, "complete -c 'myapp' -n '__fish_seen_subcommand_from \\'serve\\' \\'s\\'' -l 'port' -s 'p' -r -d 'Listen port'\n"))
+    }
+}

@@ -7,6 +7,8 @@ import platform
 import re
 import shlex
 import shutil
+import subprocess
+import unittest
 import sys
 
 from test_direct_x86_64_pir_diff import CompilerTest, ROOT
@@ -175,26 +177,27 @@ class KpirHotpatchInvalidation(CompilerTest):
         source = self.directory / "read_set.kova"
         source.write_text(r'''
 import stage1.llvm_kir_module.{LkpBodySource, lkp_with_body_source}
-import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
-import stage1.pir.kpir_incremental.{KpirDeclarationRead, kpir_declaration_digest, kpir_invalidate}
+import stage1.pir.kpir_codec.{kpir_decode, kpir_encode, kpir_encode_reader_index}
+import stage1.pir.kpir_incremental.{KpirDeclarationRead, kpir_declaration_digest, kpir_invalidate, kpir_invalidate_reader_index}
 import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_build_source}
 import stage1.pir.pir_model.{PirDigest, PirModule}
 import stage1.pir.pir_verify_scc.{PirEffectContract}
-import std.collections.{HashMap, HashSet, Vec}
+import stage1.storage.map.{DomainMap, DomainSet}
+import stage1.storage.vec.{DomainVec}
 
 fn main() -> i64 {
     let source = "KIR 2\nFN first i64\nRET (int 1)\nENDFN\nFN second i64\nRET (int 2)\nENDFN\n"
     let digest = kpir_declaration_digest("old declaration") catch { return 1 }
-    let reads = Vec[KpirDeclarationRead].new()
+    let reads = DomainVec[KpirDeclarationRead].new()
     defer reads.drop()
     reads.push(KpirDeclarationRead { function: "first", declaration: "const example.VALUE", digest: digest })
     reads.push(KpirDeclarationRead { function: "second", declaration: "layout example.Pair", digest: digest })
-    let views = HashSet[String].create()
+    let views = DomainSet[String].create()
     defer views.drop()
     return lkp_with_body_source[i64](source, None, |bodies: LkpBodySource| -> Result[i64, String] {
-        let contracts = Vec[PirEffectContract].new()
+        let contracts = DomainVec[PirEffectContract].new()
         defer contracts.drop()
-        let (pir, verification) = try lkp_pir_build_source(bodies, "read_set.kova", views, contracts, Some(reads))
+        let (pir, verification) = lkp_pir_build_source(bodies, "read_set.kova", views, contracts, Some(reads))?
         defer pir.destroy()
         match verification { PirVerification.Published => {}, _ => { return Ok(2) }, }
         return Ok(check_reads(pir, digest))
@@ -208,14 +211,70 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
     let decoded = kpir_decode(encoded) catch { return 10 }
     defer decoded.destroy()
     let changed = kpir_declaration_digest("new declaration") catch { return 11 }
-    let current = HashMap[String, PirDigest].create()
+    let current = DomainMap[String, PirDigest].create()
     defer current.drop()
     let _constant = current.insert("const example.VALUE", changed)
     let _layout = current.insert("layout example.Pair", digest)
-    let invalidated = HashSet[u32].create()
+    let invalidated = DomainSet[u32].create()
     defer invalidated.drop()
     kpir_invalidate(decoded.read_pools(), current, invalidated) catch { return 12 }
     if invalidated.len() != 1 || !invalidated.contains(0) { return 13 }
+    return check_reader_index(pir, digest, changed)
+}
+
+fn check_reader_index(pir: PirModule, digest: PirDigest, changed: PirDigest) -> i64 {
+    let encoded = kpir_encode_reader_index(pir) catch { return 14 }
+    defer encoded.drop()
+    if encoded.len() < 136 { return 15 }
+    if encoded.at(0) != Some(0x4b) || encoded.at(1) != Some(0x50) ||
+        encoded.at(2) != Some(0x52) || encoded.at(3) != Some(0x49) ||
+        encoded.at(4) != Some(1) || encoded.at(5) != Some(0) {
+        return 16
+    }
+    let unchanged_map = DomainMap[String, PirDigest].create()
+    defer unchanged_map.drop()
+    let _u1 = unchanged_map.insert("const example.VALUE", digest)
+    let _u2 = unchanged_map.insert("layout example.Pair", digest)
+    let no_readers = DomainSet[String].create()
+    defer no_readers.drop()
+    kpir_invalidate_reader_index(encoded, unchanged_map, no_readers) catch { return 17 }
+    if no_readers.len() != 0 { return 18 }
+
+    let changed_map = DomainMap[String, PirDigest].create()
+    defer changed_map.drop()
+    let _c1 = changed_map.insert("const example.VALUE", changed)
+    let _c2 = changed_map.insert("layout example.Pair", digest)
+    let hit_readers = DomainSet[String].create()
+    defer hit_readers.drop()
+    kpir_invalidate_reader_index(encoded, changed_map, hit_readers) catch { return 19 }
+    if hit_readers.len() != 1 || !hit_readers.contains("first") || hit_readers.contains("second") { return 20 }
+
+    let missing_map = DomainMap[String, PirDigest].create()
+    defer missing_map.drop()
+    let _m1 = missing_map.insert("const example.VALUE", digest)
+    let missing_readers = DomainSet[String].create()
+    defer missing_readers.drop()
+    kpir_invalidate_reader_index(encoded, missing_map, missing_readers) catch { return 21 }
+    if missing_readers.len() != 1 || !missing_readers.contains("second") { return 22 }
+
+    let truncated = encoded.slice(0, 72) catch { return 23 }
+    defer truncated.drop()
+    let scratch_readers = DomainSet[String].create()
+    defer scratch_readers.drop()
+    if kpir_invalidate_reader_index(truncated, unchanged_map, scratch_readers).is_ok() { return 24 }
+
+    let bad_version = encoded.slice(0, encoded.len()) catch { return 25 }
+    defer bad_version.drop()
+    bad_version.set(4, 2) catch { return 26 }
+    if kpir_invalidate_reader_index(bad_version, unchanged_map, scratch_readers).is_ok() { return 27 }
+
+    let bad_checksum = encoded.slice(0, encoded.len()) catch { return 28 }
+    defer bad_checksum.drop()
+    let last_idx = bad_checksum.len() - 1
+    let last_byte = bad_checksum.at(last_idx) ?? 0
+    bad_checksum.set(last_idx, last_byte ^ 1) catch { return 29 }
+    if kpir_invalidate_reader_index(bad_checksum, unchanged_map, scratch_readers).is_ok() { return 30 }
+    if scratch_readers.len() != 0 { return 31 }
     return 0
 }
 ''', encoding="utf-8")
@@ -224,6 +283,9 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
         self.command(output)
 
     def build_native(self, input_path, output, **variables):
+        # The opportunistic collector can take an exclusive pin between
+        # builds. Exercise that case separately from deterministic hit counts.
+        variables.setdefault("KOVA_CACHE_GC_INTERVAL_SECONDS", "disabled")
         return self.command(
             self.compiler, "build", input_path, "--opt=0", "--timings", "--format=json", "-o", output,
             env=dict(self.env, KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="1",
@@ -263,10 +325,11 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
             timings = self.timings(log)
             self.assertGreater(timings["cgu_misses"], 0)
             if declaration == original:
-                snapshots = list((root / "cache/kpir").glob("*.kpir"))
+                snapshots = list((root / "cache/kpir").glob("*.kpri"))
                 self.assertEqual(len(snapshots), 1)
-                self.assertEqual(snapshots[0].read_bytes()[:6], b"KPIR\x02\x00")
-                self.assertNotIn("kova kpir invalidated ", log)
+                self.assertEqual(list((root / "cache/kpir").glob("*.kpir")), [])
+                self.assertEqual(snapshots[0].read_bytes()[:6], b"KPRI\x01\x00")
+                self.assertIn("kova kpir invalidated ", log)
                 warm = self.timings(self.build_native(root, exe))
                 self.assertGreater(warm["cgu_hits"], 0)
                 self.assertEqual(warm["cgu_misses"], 0)
@@ -276,6 +339,83 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
                 self.assertEqual(timings["cgu_hits"], warm["cgu_hits"] - 1)
         self.assertNotEqual(*seen_declarations)
         self.assertEqual(unchanged, hashlib.sha256(reader.read_bytes()).digest())
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX flock")
+    def test_busy_cache_rebuilds_without_publishing(self):
+        import fcntl
+
+        root = self.directory / "busy"
+        root.mkdir()
+        source = root / "busy.kova"
+        output = root / "busy"
+        source.write_text("fn main() -> i64 { return 0 }\n")
+        self.build_native(source, output)
+        snapshot, = (root / "cache/kpir").glob("*.kpri")
+        original = snapshot.read_bytes()
+        source.write_text("fn helper() -> i64 { return 1 }\nfn main() -> i64 { return helper() }\n")
+        with (root / "cache/gc.active").open("rb+") as pin:
+            fcntl.flock(pin, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            log = self.build_native(source, output)
+            self.assertIn("kova kpir invalidated main", log)
+            self.assertEqual(snapshot.read_bytes(), original)
+            self.command(output, status=1)
+        self.build_native(source, output)
+        self.assertNotEqual(snapshot.read_bytes(), original)
+
+    def test_missing_or_corrupt_snapshot_invalidates_and_failed_build_does_not_publish(self):
+        root = self.directory / "transaction"
+        root.mkdir()
+        source = root / "transaction.kova"
+        source.write_text("fn main() -> i64 { return 0 }\n", encoding="utf-8")
+        output = root / ("transaction.exe" if os.name == "nt" else "transaction")
+        self.build_native(source, output)
+        snapshots = list((output.parent / "cache/kpir").glob("*.kpri"))
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(list((output.parent / "cache/kpir").glob("*.kpir")), [])
+        snapshot = snapshots[0]
+        original = snapshot.read_bytes()
+        self.assertEqual(original[:6], b"KPRI\x01\x00")
+        warm = self.build_native(source, output)
+        self.assertNotIn("kova kpir invalidated ", warm)
+        for damaged in (
+            b"",
+            b"KPRI\x01\x00broken",
+            original[:64],
+            original[:4] + b"\x02\x00" + original[6:],
+            original[:-1] + bytes([original[-1] ^ 1]),
+        ):
+            snapshot.write_bytes(damaged)
+            log = self.build_native(source, output)
+            self.assertIn("kova kpir invalidated ", log)
+            self.assertEqual(snapshot.read_bytes(), original)
+        snapshot.unlink()
+        self.assertIn("kova kpir invalidated ", self.build_native(source, output))
+        before_failure = snapshot.read_bytes()
+        source.write_text("fn helper() -> i64 { return 1 }\nfn main() -> i64 { return helper() }\n", encoding="utf-8")
+        env = dict(self.env, KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="1",
+                   KEEL_CGU_MODE="per-module", KOVA_KPIR_TRACE="1", KOVA_STAGE_MEM_TRACE="1",
+                   KEEL_GLOBAL_CACHE_DIR=str(output.parent / "cache"))
+        result = subprocess.run(
+            [str(self.compiler), "build", str(source), "--opt=0",
+             "--link-lib=-l_kova_missing_transaction_test_library", "-o", str(output)],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("pir_default_codegen_finished", result.stdout + result.stderr)
+        self.assertEqual(snapshot.read_bytes(), before_failure)
+        # The backend succeeds, but the request fails later when the driver
+        # attempts to publish a depfile over a directory.
+        result = subprocess.run(
+            [str(self.compiler), "build", str(source), "--opt=0",
+             f"--emit-depfile={root}", "-o", str(output)],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("cannot write depfile", result.stdout + result.stderr)
+        self.assertIn("pir_default_codegen_finished", result.stdout + result.stderr)
+        self.assertEqual(snapshot.read_bytes(), before_failure)
+        self.build_native(source, output)
+        self.assertNotEqual(snapshot.read_bytes(), before_failure)
 
     def test_const_edit_recompiles_an_unedited_reader(self):
         before = "package declared\npub const VALUE: i64 = 17\n"
@@ -322,7 +462,11 @@ pub fn read_value() -> i64 {
         report = self.timings(log)
         self.assertEqual(report["kir_deserialize_us"], 0)
         self.assertTrue(report["kir_materialization_skipped"])
-        self.assertIn("kova stage memory: pir_default_codegen ", log)
+        released = "kova stage memory: pir_frontend_released "
+        codegen = "kova stage memory: pir_default_codegen "
+        self.assertEqual(log.count(released), 1, log)
+        self.assertEqual(log.count(codegen), 1, log)
+        self.assertLess(log.index(released), log.index(codegen))
         self.assertIn("kova llvm input: pir-module", log)
         self.command(output)
 

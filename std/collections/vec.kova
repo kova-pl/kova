@@ -4,10 +4,11 @@ package std.collections
 
 import std.contracts.collections.{spec_slice_range_valid}
 
+import std.mem.{BitwiseCopy}
 import std.mem.buffer
 
-// The initialized prefix owns its elements. B0 emits drop_in_place[T] over
-// iter_len/iter_get on entry to clear and drop, in reverse order.
+// The initialized prefix owns its elements until removal, clear, or drop.
+@lang("vec")
 @unique
 pub struct Vec[T] {
     data: i64,
@@ -31,7 +32,7 @@ impl[T] Vec[T] {
 
     pub fn with_capacity(capacity: i64) -> Vec[T] {
         let mut out = Vec[T].new()
-        out.reserve_total_observed(capacity, CollectionObserver.disabled()) catch {
+        out.reserve_total_plain(capacity) catch {
             assert_msg(false, "Vec capacity allocation failed")
         }
         return out
@@ -40,7 +41,7 @@ impl[T] Vec[T] {
     pub fn with_capacity_in[M: BufferManager](capacity: i64, mgr: M) -> Vec[T] {
         assert_msg(capacity >= 0 && capacity <= buffer_limit(contiguous_stride[T](), contiguous_align[T]()), "invalid capacity")
         let mut out = Vec[T].new_in(mgr)
-        out.reserve_total_observed(capacity, CollectionObserver.disabled()) catch {
+        out.reserve_total_plain(capacity) catch {
             assert_msg(false, "Vec capacity allocation failed")
         }
         return out
@@ -48,7 +49,7 @@ impl[T] Vec[T] {
 
     pub fn try_with_capacity(capacity: i64) -> Result[Vec[T], CollectionErrorKind] {
         let mut out = Vec[T].new()
-        out.reserve_total_observed(capacity, CollectionObserver.disabled()) catch kind { return Err(kind) }
+        out.reserve_total_plain(capacity) catch kind { return Err(kind) }
         return Ok(out)
     }
 
@@ -93,7 +94,18 @@ impl[T] Vec[T] {
 
     @no_suspend
     pub fn reserve(mut self, additional: usize) -> void {
-        self.try_reserve(additional) catch { assert_msg(false, "Vec reserve failed") }
+        let delta = checked_usize_to_i64(additional) catch {
+            assert_msg(false, "Vec capacity exceeded")
+            return
+        }
+        if delta > self.capacity() - self.count { self.grow_slow(delta) }
+    }
+
+    @no_suspend
+    @inline(never)
+    fn grow_slow(mut self, additional: i64) -> void {
+        assert_msg(additional <= CUSTOM_MEM_BIT - 1 - self.count, "Vec capacity exceeded")
+        self.reserve_total_plain(self.count + additional) catch { assert_msg(false, "Vec reserve failed") }
     }
 
     @no_suspend
@@ -105,44 +117,70 @@ impl[T] Vec[T] {
     pub fn try_reserve(mut self, additional: usize) -> Result[void, CollectionErrorKind] {
         let delta = checked_usize_to_i64(additional) catch kind { return Err(kind) }
         if delta > CUSTOM_MEM_BIT - 1 - self.count { return Err(CollectionErrorKind.CapacityExceeded) }
-        return self.reserve_total_observed(self.count + delta, CollectionObserver.disabled())
+        return self.reserve_total_plain(self.count + delta)
     }
 
     /// At most one allocation. Move the prefix only after allocation succeeds.
     @no_suspend
     pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, CollectionErrorKind] {
         let total = checked_usize_to_i64(capacity) catch kind { return Err(kind) }
-        return self.reserve_total_observed(total, CollectionObserver.disabled())
+        return self.reserve_total_plain(total)
     }
 
+    // Both paths use the same checked growth policy. Zero means no allocation.
+    @no_alloc
     @no_suspend
-    pub fn reserve_total_observed(mut self, capacity: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+    fn next_growth_capacity(self, capacity: i64) -> Result[i64, CollectionErrorKind] {
         if capacity < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
         let cap = self.capacity()
-        if capacity <= cap { return Ok(void) }
+        if capacity <= cap { return Ok(0) }
+        let limit = buffer_limit(contiguous_stride[T](), contiguous_align[T]())
+        if capacity > limit { return Err(CollectionErrorKind.CapacityExceeded) }
+        let next = if cap <= limit / 2 && capacity < cap * 2 { cap * 2 } else { capacity }
+        return Ok(next)
+    }
+
+    // Only move the initialized prefix after the new allocation succeeds.
+    @no_suspend
+    fn reallocate_to(mut self, next: i64) -> bool {
         let stride = contiguous_stride[T]()
         let alignment = contiguous_align[T]()
-        let limit = buffer_limit(stride, alignment)
-        if capacity > limit {
-            observer.reject(CollectionResourceOp.CapacityRejected)
-            return Err(CollectionErrorKind.CapacityExceeded)
-        }
-        let next = if cap <= limit / 2 && capacity < cap * 2 { cap * 2 } else { capacity }
-        if !observer.permits_backing(next, stride) {
-            observer.reject(CollectionResourceOp.BudgetRejected)
-            return Err(CollectionErrorKind.BudgetExceeded)
-        }
-        let started = observer.begin()
         let manager = buffer_manager(self.data, self.tagged)
         let data = buffer_alloc(manager, next * stride, alignment)
-        if data == 0 {
-            observer.reject(CollectionResourceOp.AllocationRejected)
-            return Err(CollectionErrorKind.AllocationFailed)
-        }
+        if data == 0 { return false }
         buffer_copy(data, self.data, self.count * stride)
         buffer_free(self.data, self.tagged, alignment)
         self.data = data
         self.tagged = (self.tagged & CUSTOM_MEM_BIT) | next
+        return true
+    }
+
+    // Keep clock and event effects out of unobserved callers' call graphs.
+    @no_suspend
+    fn reserve_total_plain(mut self, capacity: i64) -> Result[void, CollectionErrorKind] {
+        let next = self.next_growth_capacity(capacity) catch kind { return Err(kind) }
+        if next != 0 && !self.reallocate_to(next) { return Err(CollectionErrorKind.AllocationFailed) }
+        return Ok(void)
+    }
+
+    @no_suspend
+    pub fn reserve_total_observed(mut self, capacity: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+        let next = self.next_growth_capacity(capacity) catch kind {
+            if let CollectionErrorKind.CapacityExceeded = kind {
+                observer.reject(CollectionResourceOp.CapacityRejected)
+            }
+            return Err(kind)
+        }
+        if next == 0 { return Ok(void) }
+        if !observer.permits_elements[T](next) {
+            observer.reject(CollectionResourceOp.BudgetRejected)
+            return Err(CollectionErrorKind.BudgetExceeded)
+        }
+        let started = observer.begin()
+        if !self.reallocate_to(next) {
+            observer.reject(CollectionResourceOp.AllocationRejected)
+            return Err(CollectionErrorKind.AllocationFailed)
+        }
         observer.complete(CollectionResourceOp.Grow, started)
         return Ok(void)
     }
@@ -159,12 +197,14 @@ impl[T] Vec[T] {
         unsafe { ptr_store[T](self.data, index, move value) }
     }
 
+    @inline(always)
     @no_suspend
     @complexity(steps: "O(1)_amortized", max_allocs: 1)
     pub fn push(mut self, move value: T) -> void {
-        if self.count == self.capacity() { self.reserve(1) }
-        self.write(self.count, move value)
-        self.count += 1
+        let index = self.count
+        if index >= self.capacity() { self.grow_slow(1) }
+        self.write(index, move value)
+        self.count = index + 1
     }
 
     @no_suspend
@@ -384,17 +424,21 @@ impl[T] Vec[T] {
     /// whose capacity matches `len()`, releasing the oversized backing buffer
     /// (pop/remove/clear never shrink implicitly).
     pub fn shrink_to_fit(move self) -> Vec[T] {
-        let count = self.len()
-        if self.capacity() <= count {
-            return self
+        let mut owner = move self
+        let count = owner.len()
+        if owner.capacity() <= count {
+            return move owner
         }
-        let mut compact = Vec[T].with_capacity(count)
-        let mut index = 0
-        while index < count {
-            compact.push(self.read(index))
-            index += 1
+        if count == 0 {
+            let alignment = contiguous_align[T]()
+            let manager = buffer_manager(owner.data, owner.tagged)
+            buffer_free(owner.data, owner.tagged, alignment)
+            owner.data = manager
+            owner.tagged = owner.tagged & CUSTOM_MEM_BIT
+            return move owner
         }
-        return compact
+        assert_msg(owner.reallocate_to(count), "Vec capacity allocation failed")
+        return move owner
     }
 
     pub fn shrink_to_fit_observed(move self, observer: CollectionObserver) -> Vec[T] {
@@ -426,10 +470,11 @@ impl[T] Vec[T] {
 
     /// Consume the vector from last to first.
     pub fn into_each(move self, visit: fn(T) -> void) {
-        while let Some(value) = self.pop() {
+        let mut remaining = move self
+        while let Some(value) = remaining.pop() {
             visit(value)
         }
-        self.drop()
+        remaining.drop()
     }
 
     @no_suspend
@@ -546,8 +591,18 @@ impl[T] Vec[T] {
         return true
     }
 
+    // Each scoped local takes ownership of one slot and drops at iteration end.
+    fn drop_prefix(self) -> void {
+        let mut index = self.count
+        while index > 0 {
+            index -= 1
+            let _element = self.read(index)
+        }
+    }
+
     /// Drops each initialized element once and retains storage.
     pub fn clear(mut self) -> void {
+        self.drop_prefix()
         self.count = 0
     }
 
@@ -588,9 +643,73 @@ impl[T] Vec[T] {
     }
 }
 
+// Stage1 does not enforce imported impl bounds at every call site. Reflect
+// the element type to prevent accidental duplication of owning values.
+struct VecCopySlot[T] { value: T }
+
+impl[T: BitwiseCopy] Vec[T] {
+    @inline(always)
+    @no_suspend
+    fn require_copy_scalar(self) -> void {
+        comptime for slot in meta.fields(comptime VecCopySlot[T]) {
+            comptime if !slot.is_numeric && !slot.is_bool {
+                assert_msg(false, "Vec block copy requires numeric or boolean elements")
+            }
+        }
+    }
+
+    /// Append numeric or boolean elements in one block. Rebase a borrowed
+    /// subslice if growth moves it.
+    @no_suspend
+    pub fn extend_from_slice(mut self, src: []T) -> void {
+        self.require_copy_scalar()
+        let n = src.len()
+        if n == 0 { return }
+        let stride = contiguous_stride[T]()
+        let used = self.count * stride
+        let mut source = unsafe { builtin.lossy_to[i64](builtin.addr(src.as_ptr())) }
+        if n > self.capacity() - self.count {
+            let old = self.data
+            self.grow_slow(n)
+            if source >= old && source < old + used {
+                source = self.data + (source - old)
+            }
+        }
+        buffer_copy(self.data + used, source, n * stride)
+        self.count += n
+    }
+
+    /// Append count numeric or boolean elements starting at start. Reads
+    /// past the old end repeat the suffix, as in an overlapping LZ4 match.
+    /// An empty suffix is valid only for a zero-length copy.
+    @no_suspend
+    pub fn extend_from_within(mut self, start: i64, count: i64) -> void {
+        self.require_copy_scalar()
+        let end = self.count
+        assert_msg(start >= 0 && start <= end, "Vec copy start out of bounds")
+        assert_msg(count >= 0 && (count == 0 || start < end), "invalid Vec copy count")
+        if count == 0 { return }
+        if count > self.capacity() - end { self.grow_slow(count) }
+        let stride = contiguous_stride[T]()
+        let source = self.data + start * stride
+        let mut available = (end - start) * stride
+        let mut remaining = count * stride
+        // Each full copy doubles the initialized pattern. The source range
+        // ends at or before the destination, even for distance one.
+        while remaining > available {
+            buffer_copy(source + available, source, available)
+            remaining -= available
+            available += available
+        }
+        buffer_copy(source + available, source, remaining)
+        self.count = end + count
+    }
+}
+
 impl[T] Drop for Vec[T] {
-    /// B0 drops the initialized prefix before releasing its allocation.
+    /// Drop the initialized prefix before releasing its allocation.
     fn drop(move self) -> void {
+        self.drop_prefix()
         buffer_destroy(self.data, self.tagged, contiguous_align[T]())
     }
 }
@@ -649,22 +768,22 @@ impl[T] BoundedVec[T] {
     @ensures(expr: "(old(buf_len(self.handle.word)) >= self.max_len ==> (!result.is_ok && buf_len(self.handle.word) == old(buf_len(self.handle.word)) && result.err.value == value)) && (old(buf_len(self.handle.word)) < self.max_len ==> (result.is_ok && buf_len(self.handle.word) == old(buf_len(self.handle.word)) + 1 && buf_at(self.handle.word, old(buf_len(self.handle.word))) == value))")
     @proves(fact: "std.collections.BoundedVec.push: fixed_capacity_returns_unconsumed_value_when_full")
     @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn push(self, value: T) -> Result[void, CapacityRejected[T]] {
+    pub fn push(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
         let length = self.len()
         if length >= self.max_len {
             return Err(CapacityRejected[T] {
                 kind: CollectionErrorKind.CapacityExceeded,
-                value: value,
+                value: move value,
             })
         }
-        unsafe { ptr_store[T](keel_typed_buf_data(self.handle.raw()), length, value) }
+        unsafe { ptr_store[T](keel_typed_buf_data(self.handle.raw()), length, move value) }
         unsafe { keel_typed_buf_set_len(self.handle.raw(), length + 1) }
         return Ok(void)
     }
 
     @no_suspend
-    pub fn push_reserved(self, value: T) -> Result[void, CapacityRejected[T]] {
-        return self.push(value)
+    pub fn push_reserved(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
+        return self.push(move value)
     }
 
     @requires(expr: "buf_alive(self.handle.word) && self.max_len >= 0 && self.max_len == buf_cap(self.handle.word)")
@@ -672,12 +791,12 @@ impl[T] BoundedVec[T] {
     @ensures(expr: "(old(buf_len(self.handle.word)) >= self.max_len ==> (!result && buf_len(self.handle.word) == old(buf_len(self.handle.word)))) && (old(buf_len(self.handle.word)) < self.max_len ==> (result && buf_len(self.handle.word) == old(buf_len(self.handle.word)) + 1 && buf_at(self.handle.word, old(buf_len(self.handle.word))) == value))")
     @proves(fact: "std.collections.BoundedVec.try_push: fixed_capacity_zero_realloc_and_overflow_safe")
     @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn try_push(self, value: T) -> bool {
+    pub fn try_push(mut self, move value: T) -> bool {
         let length = self.len()
         if length >= self.max_len {
             return false
         }
-        unsafe { ptr_store[T](keel_typed_buf_data(self.handle.raw()), length, value) }
+        unsafe { ptr_store[T](keel_typed_buf_data(self.handle.raw()), length, move value) }
         unsafe { keel_typed_buf_set_len(self.handle.raw(), length + 1) }
         return true
     }
@@ -687,17 +806,17 @@ impl[T] BoundedVec[T] {
     @ensures(expr: "buf_len(self.handle.word) == old(buf_len(self.handle.word)) && ((index < 0 || index >= buf_len(self.handle.word)) ==> (!result.is_ok && result.err.value == value)) && ((index >= 0 && index < buf_len(self.handle.word)) ==> (result.is_ok && result.value == old(buf_at(self.handle.word, index)) && buf_at(self.handle.word, index) == value))")
     @proves(fact: "std.collections.BoundedVec.replace: in_bounds_swap_returns_old_or_returns_input")
     @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn replace(self, index: i64, value: T) -> Result[T, ReplaceRejected[T]] {
+    pub fn replace(mut self, index: i64, move value: T) -> Result[T, ReplaceRejected[T]] {
         let length = self.len()
         if index < 0 || index >= length {
             return Err(ReplaceRejected[T] {
                 kind: CollectionErrorKind.IndexOutOfRange,
-                value: value,
+                value: move value,
             })
         }
         let ptr = unsafe { keel_typed_buf_data(self.handle.raw()) }
         let previous = unsafe { ptr_load[T](ptr, index) }
-        unsafe { ptr_store[T](ptr, index, value) }
+        unsafe { ptr_store[T](ptr, index, move value) }
         return Ok(previous)
     }
 
@@ -705,7 +824,7 @@ impl[T] BoundedVec[T] {
     @ensures(expr: "(old(buf_len(self.handle.word)) == 0 ==> (!result.is_some && buf_len(self.handle.word) == 0)) && (old(buf_len(self.handle.word)) > 0 ==> (result.is_some && buf_len(self.handle.word) == old(buf_len(self.handle.word)) - 1 && result.value == old(buf_at(self.handle.word, buf_len(self.handle.word) - 1))))")
     @proves(fact: "std.collections.BoundedVec.pop: never_reads_uninitialized_space")
     @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn pop(self) -> Option[T] {
+    pub fn pop(mut self) -> Option[T] {
         let length = self.len()
         if length == 0 {
             return None
@@ -726,7 +845,7 @@ impl[T] BoundedVec[T] {
         return Some(unsafe { ptr_load[T](keel_typed_buf_data(self.handle.raw()), index) })
     }
 
-    pub fn clear(self) -> void {
+    pub fn clear(mut self) -> void {
         unsafe { keel_typed_buf_clear(self.handle.raw()) }
     }
 

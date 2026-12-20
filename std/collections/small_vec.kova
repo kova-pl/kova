@@ -1,0 +1,219 @@
+//! Spill the initialized inline prefix once, after successful reservation.
+package std.collections
+
+@unique
+pub struct SmallVec[T, const N: usize] {
+    inline: ArrayVec[T, N],
+    heap: Vec[T],
+}
+
+impl[T, const N: usize] SmallVec[T, N] {
+    @no_alloc
+    pub fn new() -> SmallVec[T, N] {
+        return SmallVec[T, N] { inline: ArrayVec[T, N].new(), heap: Vec[T].new() }
+    }
+
+    pub fn with_capacity(capacity: i64) -> SmallVec[T, N] {
+        let mut out = SmallVec[T, N].new()
+        assert(capacity >= 0)
+        out.reserve_total(builtin.lossy_to[usize](capacity))
+        return out
+    }
+
+    pub fn inline_capacity(self) -> i64 { return self.inline.capacity() }
+    pub fn inline_len(self) -> i64 { return self.inline.len() }
+    pub fn spilled(self) -> bool { return self.heap.capacity() != 0 }
+    pub fn is_empty(self) -> bool { return self.len() == 0 }
+
+    pub fn try_with_capacity(capacity: i64) -> Result[SmallVec[T, N], CollectionErrorKind] {
+        if capacity < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
+        let Some(total) = builtin.try_to[usize](capacity) else { return Err(CollectionErrorKind.CapacityExceeded) }
+        let mut out = SmallVec[T, N].new()
+        out.try_reserve_total(total)?
+        return Ok(out)
+    }
+
+    pub fn reserve(mut self, additional: usize) -> void {
+        self.try_reserve(additional) catch { assert_msg(false, "reserve failed") }
+    }
+
+    pub fn reserve_total(mut self, capacity: usize) -> void {
+        self.try_reserve_total(capacity) catch { assert_msg(false, "reserve_total failed") }
+    }
+
+    pub fn try_reserve(mut self, additional: usize) -> Result[void, CollectionErrorKind] {
+        let Some(count) = builtin.try_to[usize](self.len()) else { return Err(CollectionErrorKind.CapacityExceeded) }
+        if additional > ~count { return Err(CollectionErrorKind.CapacityExceeded) }
+        return self.try_reserve_total(count + additional)
+    }
+
+    pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, CollectionErrorKind] {
+        return self.reserve_observed(capacity, CollectionObserver.disabled())
+    }
+
+    fn reserve_observed(mut self, capacity: usize, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+        let target = checked_usize_to_i64(capacity)?
+        if target <= self.capacity() { return Ok(void) }
+        let capacity = if target < 8 { 8 } else { target }
+        if self.spilled() { return self.heap.reserve_total_observed(capacity, observer) }
+        if !observer.permits_elements[T](capacity) {
+            observer.reject(CollectionResourceOp.BudgetRejected)
+            return Err(CollectionErrorKind.BudgetExceeded)
+        }
+        let started = observer.begin()
+        self.heap.reserve_total_observed(capacity, CollectionObserver.disabled()) catch kind {
+            observer.reject(if kind == CollectionErrorKind.AllocationFailed {
+                CollectionResourceOp.AllocationRejected
+            } else { CollectionResourceOp.CapacityRejected })
+            return Err(kind)
+        }
+        if !self.inline.is_empty() {
+            while let Some(move value) = self.inline.pop() { self.heap.push(move value) }
+            self.heap.reverse()
+        }
+        observer.complete(CollectionResourceOp.Spill, started)
+        return Ok(void)
+    }
+
+    pub fn push(mut self, move value: T) -> void {
+        self.reserve(1)
+        self.push_reserved(move value) catch { assert_msg(false, "missing reserved slot") }
+    }
+
+    pub fn try_push(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
+        return self.try_push_observed(move value, CollectionObserver.disabled())
+    }
+
+    pub fn try_push_observed(mut self, move value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[T]] {
+        self.reserve_observed(builtin.lossy_to[usize](self.len() + 1), observer) catch kind {
+            return Err(CapacityRejected[T] { kind: kind, value: move value })
+        }
+        return self.push_reserved(move value)
+    }
+
+    pub fn push_reserved_observed(mut self, move value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[T]] {
+        if self.len() == self.capacity() { observer.reject(CollectionResourceOp.CapacityRejected) }
+        return self.push_reserved(move value)
+    }
+
+    pub fn insert(mut self, index: i64, move value: T) -> Result[void, InsertRejected[T]] {
+        if index < 0 || index > self.len() {
+            return Err(InsertRejected[T] { kind: CollectionErrorKind.IndexOutOfRange, value: move value })
+        }
+        self.try_reserve(1) catch kind { return Err(InsertRejected[T] { kind: kind, value: move value }) }
+        return self.insert_reserved(index, move value)
+    }
+
+    pub fn len(self) -> i64 {
+        if self.spilled() { return self.heap.len() }
+        return self.inline.len()
+    }
+
+    pub fn capacity(self) -> i64 {
+        if self.spilled() { return self.heap.capacity() }
+        return self.inline.capacity()
+    }
+
+    pub fn push_reserved(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
+        if self.spilled() { return self.heap.push_reserved(move value) }
+        return self.inline.push_reserved(move value)
+    }
+
+    pub fn insert_reserved(mut self, index: i64, move value: T) -> Result[void, InsertRejected[T]] {
+        if self.spilled() { return self.heap.insert_reserved(index, move value) }
+        return self.inline.insert_reserved(index, move value)
+    }
+
+    pub fn replace(mut self, index: i64, move value: T) -> Result[T, ReplaceRejected[T]] {
+        if self.spilled() { return self.heap.replace(index, move value) }
+        return self.inline.replace(index, move value)
+    }
+
+    pub fn get(mut self, index: i64) -> Option[[]T] {
+        if self.spilled() { return self.heap.get(index) }
+        return self.inline.get(index)
+    }
+
+    pub fn get_mut(mut self, index: i64) -> Option[[]mut T] {
+        if self.spilled() { return self.heap.get_mut(index) }
+        return self.inline.get_mut(index)
+    }
+
+    pub fn remove(mut self, index: i64) -> Option[T] {
+        if self.spilled() { return self.heap.remove(index) }
+        return self.inline.remove(index)
+    }
+
+    pub fn take(mut self, index: i64) -> Option[T] {
+        if self.spilled() { return self.heap.take(index) }
+        return self.inline.take(index)
+    }
+
+    pub fn swap_remove(mut self, index: i64) -> Option[T] {
+        if self.spilled() { return self.heap.swap_remove(index) }
+        return self.inline.swap_remove(index)
+    }
+
+    pub fn pop(mut self) -> Option[T] {
+        if self.spilled() { return self.heap.pop() }
+        return self.inline.pop()
+    }
+
+    pub fn as_slice(mut self) -> []T {
+        if self.spilled() { return self.heap.as_slice() }
+        return self.inline.as_slice()
+    }
+
+    pub fn as_mut_slice(mut self) -> []mut T {
+        if self.spilled() { return self.heap.as_mut_slice() }
+        return self.inline.as_mut_slice()
+    }
+
+    pub fn swap(mut self, first: i64, second: i64) -> bool {
+        if first < 0 || second < 0 || first >= self.len() || second >= self.len() { return false }
+        if first == second { return true }
+        if self.spilled() { return self.heap.swap(first, second) }
+        return self.inline.swap(first, second)
+    }
+
+    pub fn clone(mut self) -> SmallVec[T, N] {
+        let mut copy = SmallVec[T, N].with_capacity(self.len())
+        for item in self.as_slice() { copy.push(item) }
+        return copy
+    }
+
+    pub fn clear(mut self) -> void {
+        self.inline.clear()
+        self.heap.clear()
+    }
+
+    pub fn shrink_to_fit_observed(mut self, observer: CollectionObserver) -> void {
+        if !self.spilled() || self.len() == self.capacity() { return }
+        let started = observer.begin()
+        if !self.shrink_to_inline() {
+            let mut compact = Vec[T].with_capacity(self.len())
+            while let Some(move item) = self.heap.pop() { compact.push(move item) }
+            compact.reverse()
+            self.heap = move compact
+        }
+        observer.complete(CollectionResourceOp.Compact, started)
+    }
+
+    pub fn shrink_to_inline(mut self) -> bool {
+        if self.len() > self.inline_capacity() { return false }
+        if self.spilled() {
+            self.heap.reverse()
+            while let Some(move value) = self.heap.pop() {
+                self.inline.push(move value) catch { assert(false) }
+            }
+            self.heap = Vec[T].new()
+        }
+        return true
+    }
+}
+
+impl[T, const N: usize] Drop for SmallVec[T, N] {
+    fn drop(move self) -> void {
+        let SmallVec { inline: move inline, heap: move heap } = move self
+    }
+}

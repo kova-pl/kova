@@ -68,7 +68,7 @@ export function bindHost(memory, stack, live, loadChunk, runtime, compile, hints
   function wake(waker) {
     const rt = runtime()
     rt.keel_wasm_wake(waker)
-    return scheduled ??= Promise.resolve().then(() => {
+    scheduled ??= Promise.resolve().then(() => {
       scheduled = undefined
       for (;;) {
         try {
@@ -86,7 +86,7 @@ export function bindHost(memory, stack, live, loadChunk, runtime, compile, hints
     chunk_ready(address) { return Number(Boolean(live[idAt(address)])) },
     chunk_wait(address, waker, slot) {
       const task = pending.get(slot >>> 0)
-      loadChunk(idAt(address)).then(() => wake(waker), error => {
+      loadChunk(idAt(address)).then(() => { wake(waker) }, error => {
         enter(() => runtime().keel_wasm_cancel(waker))
         throw error
       }).catch(error => task?.reject(error))

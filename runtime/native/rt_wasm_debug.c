@@ -77,7 +77,7 @@ KEEL_WASM_ABI void* keel_async_slab_alloc(keel_async_slab_t* slab, size_t bytes)
         }
         keel_async_slab_chunk_t* next = malloc(SLAB_HEADER_SIZE + capacity);
         if (!next) keel_rt_fatal_trap("async frame alloc failed");
-        *next = (keel_async_slab_chunk_t){.prev = chunk, .capacity = capacity};
+        *next = (keel_async_slab_chunk_t){.prev = chunk, .capacity = capacity, .used = 0, .reserved = 0};
         slab->current = chunk = next;
         slab->live += capacity;
         if (slab->live > slab->peak) slab->peak = slab->live;
@@ -89,7 +89,12 @@ KEEL_WASM_ABI void* keel_async_slab_alloc(keel_async_slab_t* slab, size_t bytes)
 }
 
 KEEL_WASM_ABI void keel_async_slab_free(keel_async_slab_t* slab, void* ptr, size_t bytes) {
-    if (!slab || !ptr || bytes > SIZE_MAX - 15u) return;
+    if (!ptr) return;
+    if (!slab) {
+        free(ptr);
+        return;
+    }
+    if (bytes > SIZE_MAX - 15u) return;
     const size_t need = sl_align16(bytes);
     keel_async_slab_chunk_t* chunk = slab->current;
     if (!chunk || chunk->used < need) return;

@@ -1,0 +1,191 @@
+//! In-memory protocol engine. All input slices are borrowed for one call.
+//! Header blocks use alternating NUL-terminated names and values.
+@experimental(reason: "Sans-IO HTTP interfaces are under review")
+package std.http.h2_sansio
+
+import std.bytes.{Bytes}
+import std.internal.opaque.{OpaqueHandle}
+
+extern "C" fn keel_rt_h2_backend_name() -> String
+@no_suspend
+extern "C" fn keel_rt_h2_destroy(p: *mut u8) -> void
+extern "C" fn keel_rt_h2_client_new(streams: i32, window: i32, frame: i32, err: *mut i32) -> *mut u8
+extern "C" fn keel_rt_h2_server_new(streams: i32, window: i32, frame: i32, err: *mut i32) -> *mut u8
+extern "C" fn keel_rt_h2_feed_bytes(p: *mut u8, data: *const u8, n: usize) -> i64
+extern "C" fn keel_rt_h2_drain_bytes(p: *mut u8, out: *mut u8, cap: usize) -> i64
+extern "C" fn keel_rt_h2_submit_request(p: *mut u8, data: *const u8, n: usize, fin: i32) -> i32
+extern "C" fn keel_rt_h2_submit_response(p: *mut u8, id: i32, data: *const u8, n: usize, fin: i32) -> i32
+extern "C" fn keel_rt_h2_submit_data(p: *mut u8, id: i32, data: *const u8, n: usize, fin: i32) -> i32
+extern "C" fn keel_rt_h2_poll_event(p: *mut u8, id: *mut i32, detail: *mut u32, out: *mut u8, cap: usize, length: *mut usize) -> i32
+
+pub enum H2Err {
+    Invalid,
+    System,
+    Unavailable,
+    Limit,
+    Again,
+}
+
+fn h2_failure(code: i64) -> H2Err {
+    if code == -2 { return H2Err.System }
+    if code == -3 { return H2Err.Unavailable }
+    if code == -4 { return H2Err.Limit }
+    if code == -5 { return H2Err.Again }
+    return H2Err.Invalid
+}
+
+pub fn h2_backend_name() -> String {
+    return unsafe(ffi) { keel_rt_h2_backend_name() } + ""
+}
+
+fn h2_buffer(size: i64) -> Result[Bytes, H2Err] {
+    let bytes = Bytes.try_with_capacity(size) catch { return Err(H2Err.System) }
+    return Ok(bytes)
+}
+
+fn h2_input(data: []u8) -> *const u8 {
+    if data.len() == 0 { return unsafe(mem) { ptr.from_addr[*const u8](0) } }
+    return data.as_ptr()
+}
+
+struct H2Tag {}
+
+@unique
+pub struct H2Session {
+    handle: OpaqueHandle[H2Tag],
+}
+
+impl Drop for H2Session {
+    fn drop(move self) -> void {
+        let word = self.handle.raw()
+        if word != 0 {
+            let p = unsafe(mem) { ptr.from_addr[*mut u8](builtin.lossy_to[usize](word)) }
+            unsafe(ffi) { keel_rt_h2_destroy(p) }
+        }
+    }
+}
+
+pub enum H2EventKind {
+    Done,
+    Headers,
+    Data,
+    StreamClose,
+    Goaway,
+    WantRead,
+    WantWrite,
+}
+
+/// Empty Headers and Data events mark frame boundaries. Detail carries
+/// END_STREAM on boundaries and the error code on StreamClose or Goaway.
+pub struct H2Event {
+    pub kind: H2EventKind,
+    pub stream_id: i32,
+    pub detail: u32,
+    pub payload: Bytes,
+}
+
+@unique
+pub struct H2Config {
+    streams: i32,
+    window: i32,
+    frame: i32,
+}
+
+// Settings are inline. Native storage belongs to the sessions.
+impl Drop for H2Config {
+    fn drop(move self) -> void {}
+}
+
+impl H2Config {
+    pub fn new(max_concurrent_streams: i32, initial_window_size: i32, max_frame_size: i32) -> Result[H2Config, H2Err] {
+        if max_concurrent_streams < 1 || max_concurrent_streams > 65535 || initial_window_size < 0 ||
+            max_frame_size < 16384 || max_frame_size > 16777215 { return Err(H2Err.Invalid) }
+        return Ok(H2Config { streams: max_concurrent_streams, window: initial_window_size, frame: max_frame_size })
+    }
+
+    pub fn client(self) -> Result[H2Session, H2Err] { return self.create(false) }
+    pub fn server(self) -> Result[H2Session, H2Err] { return self.create(true) }
+
+    fn create(self, server: bool) -> Result[H2Session, H2Err] {
+        let mut slot = h2_buffer(4)?
+        let err = unsafe(mem) { ptr.from_addr[*mut i32](builtin.addr(slot.as_mut_ptr())) }
+        let raw = if server {
+            unsafe(ffi) { keel_rt_h2_server_new(self.streams, self.window, self.frame, err) }
+        } else {
+            unsafe(ffi) { keel_rt_h2_client_new(self.streams, self.window, self.frame, err) }
+        }
+        let word = builtin.lossy_to[i64](builtin.addr(raw))
+        if word == 0 {
+            let rc = unsafe(mem) { *err }
+            return Err(h2_failure(builtin.lossy_to[i64](rc)))
+        }
+        return Ok(H2Session { handle: OpaqueHandle[H2Tag].from_raw(word) })
+    }
+}
+
+impl H2Session {
+    fn raw(self) -> *mut u8 {
+        return unsafe(mem) { ptr.from_addr[*mut u8](builtin.lossy_to[usize](self.handle.raw())) }
+    }
+
+    pub fn feed_bytes(mut self, data: []u8) -> Result[i64, H2Err] {
+        let rc = unsafe(ffi) { keel_rt_h2_feed_bytes(self.raw(), h2_input(data), builtin.lossy_to[usize](data.len())) }
+        if rc < 0 { return Err(h2_failure(builtin.lossy_to[i64](rc))) }
+        return Ok(rc)
+    }
+
+    pub fn submit_request(mut self, data: []u8, fin: bool) -> Result[i32, H2Err] {
+        let rc = unsafe(ffi) { keel_rt_h2_submit_request(self.raw(), h2_input(data), builtin.lossy_to[usize](data.len()), if fin { 1 } else { 0 }) }
+        if rc < 0 { return Err(h2_failure(builtin.lossy_to[i64](rc))) }
+        return Ok(rc)
+    }
+
+    pub fn submit_response(mut self, id: i32, data: []u8, fin: bool) -> Result[void, H2Err] {
+        let rc = unsafe(ffi) { keel_rt_h2_submit_response(self.raw(), id, h2_input(data), builtin.lossy_to[usize](data.len()), if fin { 1 } else { 0 }) }
+        if rc < 0 { return Err(h2_failure(builtin.lossy_to[i64](rc))) }
+        return Ok(void)
+    }
+
+    pub fn submit_data(mut self, id: i32, data: []u8, fin: bool) -> Result[void, H2Err] {
+        let rc = unsafe(ffi) { keel_rt_h2_submit_data(self.raw(), id, h2_input(data), builtin.lossy_to[usize](data.len()), if fin { 1 } else { 0 }) }
+        if rc < 0 { return Err(h2_failure(builtin.lossy_to[i64](rc))) }
+        return Ok(void)
+    }
+
+    pub fn drain_bytes(mut self, cap: i64) -> Result[Bytes, H2Err] {
+        if cap < 1 || cap > 16777216 { return Err(H2Err.Invalid) }
+        let mut out = h2_buffer(cap)?
+        let n = unsafe(ffi) { keel_rt_h2_drain_bytes(self.raw(), out.as_mut_ptr(), builtin.lossy_to[usize](cap)) }
+        if n < 0 { return Err(h2_failure(n)) }
+        out.set_len(n)
+        return Ok(out)
+    }
+
+    pub fn poll_event(mut self, cap: i64) -> Result[H2Event, H2Err] {
+        if cap < 1 || cap > 16777216 { return Err(H2Err.Invalid) }
+        let mut out = h2_buffer(cap)?
+        let mut slots = h2_buffer(16)?
+        let base = builtin.addr(slots.as_mut_ptr())
+        let id = unsafe(mem) { ptr.from_addr[*mut i32](base) }
+        let detail = unsafe(mem) { ptr.from_addr[*mut u32](base + 4) }
+        let length = unsafe(mem) { ptr.from_addr[*mut usize](base + 8) }
+        let rc = unsafe(ffi) {
+            keel_rt_h2_poll_event(self.raw(), id, detail, out.as_mut_ptr(), builtin.lossy_to[usize](cap), length)
+        }
+        if rc < 0 { return Err(h2_failure(builtin.lossy_to[i64](rc))) }
+        let kind = match rc {
+            1 => H2EventKind.Headers,
+            2 => H2EventKind.Data,
+            3 => H2EventKind.StreamClose,
+            4 => H2EventKind.Goaway,
+            5 => H2EventKind.WantRead,
+            6 => H2EventKind.WantWrite,
+            _ => H2EventKind.Done,
+        }
+        let size = unsafe(mem) { *length }
+        out.set_len(builtin.lossy_to[i64](size))
+        let stream = unsafe(mem) { *id }
+        let flags = unsafe(mem) { *detail }
+        return Ok(H2Event { kind: kind, stream_id: stream, detail: flags, payload: move out })
+    }
+}

@@ -1,8 +1,10 @@
 package stage1.opt.generic_gec
 
-import std.bytes.{Bytes}
-import std.collections.{HashSet, Vec}
-import std.crypto.{sha256_hex, sha256_hex_bytes_buf}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import std.encoding.{ByteString}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
+import std.crypto.{sha256_hex, sha256_hex_bytes}
 import std.fmt.{fmt_i64}
 import std.text.scan.{byte_at, byte_len}
 
@@ -21,7 +23,7 @@ pub struct GenericExactEntry {
     pub function: i64,
 }
 
-pub fn gec_exact_instance(memo: Vec[GenericExactEntry], slot: i64, template: i64,
+pub fn gec_exact_instance(memo: DomainVec[GenericExactEntry], slot: i64, template: i64,
                           owner: i64, argument: i64, name: String) -> Option[i64] {
     let entry = memo.get(slot) ?? { return None }
     if entry.template != template || entry.owner != owner || entry.argument != argument || entry.name != name {
@@ -78,7 +80,7 @@ pub struct GenericInstance {
     pub target_abi: String,
     // Fingerprint of normalized operations, resolved witnesses and dependencies.
     pub specialization_key: String,
-    pub arguments: Vec[GenericAbiShape],
+    pub arguments: DomainVec[GenericAbiShape],
     pub address_taken: bool = false,
 }
 
@@ -94,17 +96,17 @@ pub fn plan_generic_code(instance: GenericInstance) -> Result[GenericCodePlan, S
        instance.target_abi == "" || instance.specialization_key == "" {
         return Err("incomplete generic instance")
     }
-    let input = Bytes.from_str("kova.generic-code.v1" + gec_frame(instance.generic_definition_id) +
+    let input = DomainBytes.from_str("kova.generic-code.v1" + gec_frame(instance.generic_definition_id) +
         gec_frame(instance.target_abi) + gec_frame(instance.specialization_key)) catch {
         return Err("cannot build generic code key")
     }
     defer input.drop()
     for arg in instance.arguments {
-        let abi = try generic_abi_fingerprint(arg)
+        let abi = generic_abi_fingerprint(arg)?
         input.append_str(gec_frame(abi)) catch { return Err("cannot build generic code key") }
     }
     return Ok(GenericCodePlan {
-        shared_body_key: sha256_hex_bytes_buf(input),
+        shared_body_key: sha256_hex_bytes(domain_byte_string(input)),
         distinct_entry: if instance.address_taken { Some(instance.logical_id) } else { None },
     })
 }
@@ -114,7 +116,7 @@ pub struct GenericActionNode {
     // Canonical body digest includes logical identities of referenced callees.
     pub body_digest: String,
     // Edges refer to node indices within this graph.
-    pub dependencies: Vec[i64],
+    pub dependencies: DomainVec[i64],
 }
 
 struct GenericVisit {
@@ -128,13 +130,13 @@ struct GenericDfsFrame {
     next_edge: i64 = 0,
 }
 
-fn push_visit(visits: Vec[GenericVisit], work: Vec[GenericDfsFrame], active: Vec[i64], node: i64, index: i64) {
+fn push_visit(visits: DomainVec[GenericVisit], work: DomainVec[GenericDfsFrame], active: DomainVec[i64], node: i64, index: i64) {
     let _saved = visits.set(node, GenericVisit { index: index, lowlink: index, active: true })
     work.push(GenericDfsFrame { node: node })
     active.push(node)
 }
 
-fn lower_lowlink(visits: Vec[GenericVisit], node: i64, candidate: i64) {
+fn lower_lowlink(visits: DomainVec[GenericVisit], node: i64, candidate: i64) {
     let mut state = visits.index_get(node)
     if candidate < state.lowlink {
         state.lowlink = candidate
@@ -151,11 +153,11 @@ fn text_less(a: String, b: String) -> bool {
     return byte_len(a) < byte_len(b)
 }
 
-fn complete_component(nodes: Vec[GenericActionNode], visits: Vec[GenericVisit],
-                      active: Vec[i64], keys: Vec[String], root: i64) -> Result[void, String] {
-    let members = Vec[i64].new()
+fn complete_component(nodes: DomainVec[GenericActionNode], visits: DomainVec[GenericVisit],
+                      active: DomainVec[i64], keys: DomainVec[String], root: i64) -> Result[void, String] {
+    let members = DomainVec[i64].new()
     defer members.drop()
-    let rows = Vec[String].new()
+    let rows = DomainVec[String].new()
     defer rows.drop()
     while let Some(member) = active.pop() {
         let mut state = visits.index_get(member)
@@ -167,12 +169,12 @@ fn complete_component(nodes: Vec[GenericActionNode], visits: Vec[GenericVisit],
         if member == root { break }
     }
     rows.sort_by(text_less)
-    let input = Bytes.from_str("kova.generic-scc.v1") catch { return Err("cannot build generic SCC key") }
+    let input = DomainBytes.from_str("kova.generic-scc.v1") catch { return Err("cannot build generic SCC key") }
     defer input.drop()
     for row in rows {
         input.append_str(row) catch { return Err("cannot build generic SCC key") }
     }
-    let key = sha256_hex_bytes_buf(input)
+    let key = sha256_hex_bytes(domain_byte_string(input))
     for member in members {
         let _saved = keys.set(member, key)
     }
@@ -181,10 +183,10 @@ fn complete_component(nodes: Vec[GenericActionNode], visits: Vec[GenericVisit],
 
 // Iterative Tarjan traversal. Each member of a recursive component gets the
 // same action digest, independent of traversal order and unrelated components.
-pub fn generic_scc_action_keys(nodes: Vec[GenericActionNode]) -> Result[Vec[String], String] {
-    let ids = HashSet[String].create()
+pub fn generic_scc_action_keys(nodes: DomainVec[GenericActionNode]) -> Result[DomainVec[String], String] {
+    let ids = DomainSet[String].create()
     defer ids.drop()
-    let visits = Vec[GenericVisit].with_capacity(nodes.len())
+    let visits = DomainVec[GenericVisit].with_capacity(nodes.len())
     defer visits.drop()
     for node in nodes {
         if node.logical_id == "" || node.body_digest == "" || !ids.insert(node.logical_id) {
@@ -196,10 +198,10 @@ pub fn generic_scc_action_keys(nodes: Vec[GenericActionNode]) -> Result[Vec[Stri
         visits.push(GenericVisit {})
     }
 
-    let keys = Vec[String].with_capacity(nodes.len())
-    let work = Vec[GenericDfsFrame].new()
+    let keys = DomainVec[String].with_capacity(nodes.len())
+    let work = DomainVec[GenericDfsFrame].new()
     defer work.drop()
-    let active = Vec[i64].new()
+    let active = DomainVec[i64].new()
     defer active.drop()
     for _node in nodes { keys.push("") }
     let mut index = 0

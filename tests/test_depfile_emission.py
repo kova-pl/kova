@@ -19,11 +19,11 @@ TEXT_SOURCES = (
     *(ROOT / "std/collections" / f"{name}.kova"
       for name in ("collections", "vec", "map", "deque_heap", "priority", "slotmap", "key", "resource", "slice")),
     *(ROOT / "std/contracts" / f"{name}.kova" for name in ("collections", "math", "sim_caps")),
-    ROOT / "std/internal/rt/rt.kova",
+    *(ROOT / "std/mem" / f"{name}.kova" for name in ("mem", "blocks", "buffer", "endian", "witness")),
     ROOT / "runtime/atomic.kova",
     ROOT / "std/bytes/bytesize/bytesize.kova",
     ROOT / "std/internal/allocation.kova",
-    *(ROOT / "std/mem" / f"{name}.kova" for name in ("blocks", "buffer", "endian", "mem", "witness")),
+    ROOT / "std/internal/rt/rt.kova",
     OPAQUE_SOURCE,
 )
 

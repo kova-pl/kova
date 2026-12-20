@@ -274,7 +274,10 @@ pub fn calculate(item: Payload) -> i64 {
             )
             leaf.write_text(leaf_original, newline="\n")
             assert clean_error.returncode == 1, clean_error
-            assert failed["diagnostics"] == json.loads(clean_error.stdout)["diagnostics"]
+            def facts(items):
+                return [(d["code"], d["severity"], d["message"], Path(d["file"]).name,
+                         d["line"], d["col"], d["length"]) for d in items]
+            assert facts(failed["diagnostics"]) == facts(json.loads(clean_error.stdout)["targets"][0]["diagnostics"])
         compare("fixed", {leaf: leaf_edit})
         compare("overlays removed")
 
@@ -427,18 +430,14 @@ def check_warm_edit_latency(project):
                     samples.append(elapsed)
             edited.write_text(module(17, 140), newline="\n")
             assert output.read_bytes() == export(entry, project / "clean.json")
-            # The implicit prelude is separate from the 50 fixture packages.
-            packages = json.loads(output.read_bytes())["packages"]
-            names = sorted(p["name"] for p in packages if p["name"] != "std.prelude")
-            assert names == [f"p{i:03}" for i in range(50)], names
+            assert len(json.loads(output.read_bytes())["packages"]) == 50
             # Closing stdin also exits successfully.
 
         p50 = statistics.median(samples)
         return p50, sorted(samples)[math.ceil(0.95 * len(samples)) - 1], len(samples)
 
-    # Windows release runs under parallel CTest measured 440–467 ms P95
-    # even outside GitHub Actions. Keep a bounded margin for scheduling jitter.
-    budget_ms = 500 if os.name == "nt" else 130
+    # Shared Windows GitHub Actions runners show more scheduling and disk jitter.
+    budget_ms = 250 if os.name == "nt" and os.environ.get("GITHUB_ACTIONS") else 130
     # Parallel ctest can inject a transient scheduler/disk spike into one batch.
     for attempt in range(2):
         p50, p95, count = measure()

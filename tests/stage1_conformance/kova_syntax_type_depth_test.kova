@@ -1,0 +1,263 @@
+//! Depth-limit, iterative recovery, and fallback const-expression conformance
+//! tests for `kova_syntax_type` (PR-02 / R15-03).
+package kova_syntax_type_depth_tests
+
+import stage1.kova_syntax_arena.{
+    SyntaxParser,
+    MAX_TYPE_DEPTH, MAX_EXPR_DEPTH,
+    AST_ERROR_EXPR, AST_ERROR_TYPE,
+    AST_FN_DECL, AST_STRUCT_DECL, AST_TYPE_ALIAS, AST_TYPE_PARAM,
+    AST_TYPE_NAMED, AST_TYPE_UNION, AST_TYPE_ARRAY, AST_TYPE_PTR,
+    AST_EXPR_INT, AST_EXPR_UNARY, AST_EXPR_BINARY,
+    lex_syntax_source,
+}
+import stage1.kova_syntax_type.{syn_parse_type}
+import stage1.kova_syntax_decl.{parse_source}
+
+extern "C" fn keel_buf_new() -> i64
+extern "C" fn keel_buf_push_str_r(h: i64, s: String) -> i64
+extern "C" fn keel_buf_as_str(h: i64) -> String
+
+fn repeat_str(chunk: String, count: i64) -> String {
+    let b = unsafe { keel_buf_new() }
+    let mut i: i64 = 0
+    while i < count {
+        let _p = unsafe { keel_buf_push_str_r(b, chunk) }
+        i += 1
+    }
+    return unsafe { keel_buf_as_str(b) }
+}
+
+fn assert_type_depth_zero(p: SyntaxParser) {
+    let errs_before = p.arena.error_count()
+    let mut i: i64 = 0
+    while i < MAX_TYPE_DEPTH {
+        assert_msg(p.enter_type(), "type depth state was not restored to zero")
+        i += 1
+    }
+    i = 0
+    while i < MAX_TYPE_DEPTH {
+        p.leave_type()
+        i += 1
+    }
+    assert_eq(p.arena.error_count(), errs_before)
+}
+
+fn assert_expr_depth_zero(p: SyntaxParser) {
+    let errs_before = p.arena.error_count()
+    let mut i: i64 = 0
+    while i < MAX_EXPR_DEPTH {
+        assert_msg(p.enter_expr(), "expr depth state was not restored to zero")
+        i += 1
+    }
+    i = 0
+    while i < MAX_EXPR_DEPTH {
+        p.leave_expr()
+        i += 1
+    }
+    assert_eq(p.arena.error_count(), errs_before)
+}
+
+@test("10000-segment legacy T ! T chain parses iteratively with bounded E0121 diagnostics")
+fn test_10000_legacy_error_union_chain() {
+    let b = unsafe { keel_buf_new() }
+    let _p0 = unsafe { keel_buf_push_str_r(b, "type LegacyChain = T") }
+    let mut i: i64 = 0
+    while i < 10000 {
+        let _p = unsafe { keel_buf_push_str_r(b, " ! T") }
+        i += 1
+    }
+    let _p1 = unsafe { keel_buf_push_str_r(b, "\npub fn after_legacy() -> i64 { return 1 }\n") }
+    let src = unsafe { keel_buf_as_str(b) }
+
+    let arena = parse_source(src, "legacy_chain.kova", 1)
+    defer arena.destroy()
+    assert_eq(arena.error_count(), 1)
+    assert_eq(arena.diagnostics.index_get(0).code, "E0121")
+    assert_eq(arena.count_kind(AST_ERROR_TYPE), 1)
+    assert_eq(arena.count_kind(AST_TYPE_ALIAS), 1)
+    assert_eq(arena.count_kind(AST_FN_DECL), 1)
+
+    // Direct syn_parse_type call also restores depth state to zero.
+    let direct_src = "T" + repeat_str(" ! T", 10000)
+    let stream = lex_syntax_source(direct_src, "legacy_direct.kova", 2)
+    defer stream.destroy()
+    let p = SyntaxParser.from_stream(stream, 0, 2)
+    defer p.destroy_state()
+    defer p.arena.destroy()
+    let ty = syn_parse_type(p)
+    assert_eq(p.arena.node(ty).kind, AST_ERROR_TYPE)
+    assert_eq(p.arena.error_count(), 1)
+    assert_eq(p.arena.diagnostics.index_get(0).code, "E0121")
+    assert_msg(p.at_eof(), "parser should consume the entire legacy chain")
+    assert_type_depth_zero(p)
+    assert_expr_depth_zero(p)
+}
+
+@test("fallback const expression handles 10000 unary minuses without expr_hook")
+fn test_fallback_const_expr_10000_minuses_without_hook() {
+    let src = "[i64; " + repeat_str("-", 10000) + "1]"
+    let stream = lex_syntax_source(src, "fallback_10000_minus.kova", 3)
+    defer stream.destroy()
+    let p = SyntaxParser.from_stream(stream, 0, 3)
+    defer p.destroy_state()
+    defer p.arena.destroy()
+
+    let ty = syn_parse_type(p)
+    assert_eq(p.arena.node(ty).kind, AST_TYPE_ARRAY)
+    let len_expr = p.arena.node(ty).data1
+    assert_eq(p.arena.node(len_expr).kind, AST_ERROR_EXPR)
+    assert_eq(p.arena.error_count(), 1)
+    assert_msg(p.at_eof(), "closing `]` must not be swallowed by fallback recovery")
+    assert_type_depth_zero(p)
+    assert_expr_depth_zero(p)
+}
+
+@test("fallback const expression depth within, at, and exceeding MAX_EXPR_DEPTH")
+fn test_fallback_const_expr_depth_boundaries() {
+    // Within limit: 10 unary minuses + literal
+    let src_within = "[i64; " + repeat_str("-", 10) + "1]"
+    let s1 = lex_syntax_source(src_within, "const_within.kova", 4)
+    defer s1.destroy()
+    let p1 = SyntaxParser.from_stream(s1, 0, 4)
+    defer p1.destroy_state()
+    defer p1.arena.destroy()
+    let ty1 = syn_parse_type(p1)
+    assert_eq(p1.arena.error_count(), 0)
+    assert_eq(p1.arena.node(ty1).kind, AST_TYPE_ARRAY)
+    assert_eq(p1.arena.count_kind(AST_EXPR_UNARY), 10)
+    assert_eq(p1.arena.count_kind(AST_EXPR_INT), 1)
+    assert_msg(p1.at_eof(), "within-limit const array should consume closing `]`")
+    assert_type_depth_zero(p1)
+    assert_expr_depth_zero(p1)
+
+    // Exactly at MAX_EXPR_DEPTH: (MAX_EXPR_DEPTH - 1) unary minuses + 1 literal = MAX_EXPR_DEPTH
+    let src_at = "[i64; " + repeat_str("-", MAX_EXPR_DEPTH - 1) + "1]"
+    let s2 = lex_syntax_source(src_at, "const_at.kova", 5)
+    defer s2.destroy()
+    let p2 = SyntaxParser.from_stream(s2, 0, 5)
+    defer p2.destroy_state()
+    defer p2.arena.destroy()
+    let ty2 = syn_parse_type(p2)
+    assert_eq(p2.arena.error_count(), 0)
+    assert_eq(p2.arena.node(ty2).kind, AST_TYPE_ARRAY)
+    assert_eq(p2.arena.count_kind(AST_EXPR_UNARY), MAX_EXPR_DEPTH - 1)
+    assert_eq(p2.arena.count_kind(AST_EXPR_INT), 1)
+    assert_msg(p2.at_eof(), "at-limit const array should consume closing `]`")
+    assert_type_depth_zero(p2)
+    assert_expr_depth_zero(p2)
+
+    // Exceeding MAX_EXPR_DEPTH by 1: MAX_EXPR_DEPTH unary minuses + 1 literal
+    let src_over = "[i64; " + repeat_str("-", MAX_EXPR_DEPTH) + "1]"
+    let s3 = lex_syntax_source(src_over, "const_over.kova", 6)
+    defer s3.destroy()
+    let p3 = SyntaxParser.from_stream(s3, 0, 6)
+    defer p3.destroy_state()
+    defer p3.arena.destroy()
+    let ty3 = syn_parse_type(p3)
+    assert_eq(p3.arena.node(ty3).kind, AST_TYPE_ARRAY)
+    assert_eq(p3.arena.node(p3.arena.node(ty3).data1).kind, AST_ERROR_EXPR)
+    assert_eq(p3.arena.error_count(), 1)
+    assert_msg(p3.at_eof(), "over-limit const array should recover cleanly to `]`")
+    assert_type_depth_zero(p3)
+    assert_expr_depth_zero(p3)
+}
+
+@test("normal union, array, pointer, generic params, and expr_hook behavior remain intact")
+fn test_normal_types_and_expr_hook() {
+    let b = unsafe { keel_buf_new() }
+    let _l0 = unsafe { keel_buf_push_str_r(b, "pub type UnionTy = i64 | String | bool\n") }
+    let _l1 = unsafe { keel_buf_push_str_r(b, "pub type ArrTy = [i64; 16]\n") }
+    let _l2 = unsafe { keel_buf_push_str_r(b, "pub type ComputedArr = [i64; 1 + 2 * 3]\n") }
+    let _l3 = unsafe { keel_buf_push_str_r(b, "pub type PtrTy = *mut *const u8\n") }
+    let _l4 = unsafe { keel_buf_push_str_r(b, "pub struct GenericBox[T: Clone + Send, const N: usize] {\n") }
+    let _l5 = unsafe { keel_buf_push_str_r(b, "    items: Map[String, Result[T, i64]],\n") }
+    let _l6 = unsafe { keel_buf_push_str_r(b, "    fixed: [T; N],\n") }
+    let _l7 = unsafe { keel_buf_push_str_r(b, "}\n") }
+    let src = unsafe { keel_buf_as_str(b) }
+
+    let arena = parse_source(src, "normal_types.kova", 7)
+    defer arena.destroy()
+    assert_eq(arena.error_count(), 0)
+    assert_eq(arena.count_kind(AST_TYPE_UNION), 1)
+    assert_eq(arena.count_kind(AST_TYPE_ARRAY), 3)
+    assert_eq(arena.count_kind(AST_TYPE_PTR), 2)
+    assert_eq(arena.count_kind(AST_TYPE_PARAM), 2)
+    assert_eq(arena.count_kind(AST_STRUCT_DECL), 1)
+    assert_eq(arena.count_kind(AST_EXPR_BINARY), 2)
+    assert_eq(arena.count_kind(AST_ERROR_TYPE), 0)
+    assert_eq(arena.count_kind(AST_ERROR_EXPR), 0)
+
+    // Verify AST_TYPE_UNION layout (3 members: i64, String, bool)
+    let u_stream = lex_syntax_source("i64 | String | bool", "union_layout.kova", 8)
+    defer u_stream.destroy()
+    let up = SyntaxParser.from_stream(u_stream, 0, 8)
+    defer up.destroy_state()
+    defer up.arena.destroy()
+    let u_node_id = syn_parse_type(up)
+    let u_node = up.arena.node(u_node_id)
+    assert_eq(up.arena.error_count(), 0)
+    assert_eq(u_node.kind, AST_TYPE_UNION)
+    assert_eq(builtin.to[i64](u_node.data1), 3)
+    assert_type_depth_zero(up)
+}
+
+@test("type nesting depth within, at, and exceeding MAX_TYPE_DEPTH")
+fn test_type_depth_boundaries() {
+    // Within limit: 64 levels (63 `*` + `i64`)
+    let src_within = repeat_str("*", 63) + "i64"
+    let s1 = lex_syntax_source(src_within, "ty_within.kova", 9)
+    defer s1.destroy()
+    let p1 = SyntaxParser.from_stream(s1, 0, 9)
+    defer p1.destroy_state()
+    defer p1.arena.destroy()
+    let t1 = syn_parse_type(p1)
+    assert_eq(p1.arena.error_count(), 0)
+    assert_eq(p1.arena.node(t1).kind, AST_TYPE_PTR)
+    assert_eq(p1.arena.count_kind(AST_TYPE_PTR), 63)
+    assert_eq(p1.arena.count_kind(AST_TYPE_NAMED), 1)
+    assert_type_depth_zero(p1)
+
+    // Exactly at MAX_TYPE_DEPTH: (MAX_TYPE_DEPTH - 1) `*` + `i64` = MAX_TYPE_DEPTH
+    let src_at = repeat_str("*", MAX_TYPE_DEPTH - 1) + "i64"
+    let s2 = lex_syntax_source(src_at, "ty_at.kova", 10)
+    defer s2.destroy()
+    let p2 = SyntaxParser.from_stream(s2, 0, 10)
+    defer p2.destroy_state()
+    defer p2.arena.destroy()
+    let t2 = syn_parse_type(p2)
+    assert_eq(p2.arena.error_count(), 0)
+    assert_eq(p2.arena.node(t2).kind, AST_TYPE_PTR)
+    assert_eq(p2.arena.count_kind(AST_TYPE_PTR), MAX_TYPE_DEPTH - 1)
+    assert_eq(p2.arena.count_kind(AST_TYPE_NAMED), 1)
+    assert_type_depth_zero(p2)
+
+    // Exceeding MAX_TYPE_DEPTH by 1: MAX_TYPE_DEPTH `*` + `i64`
+    let src_over = repeat_str("*", MAX_TYPE_DEPTH) + "i64"
+    let s3 = lex_syntax_source(src_over, "ty_over.kova", 11)
+    defer s3.destroy()
+    let p3 = SyntaxParser.from_stream(s3, 0, 11)
+    defer p3.destroy_state()
+    defer p3.arena.destroy()
+    let _t3 = syn_parse_type(p3)
+    assert_msg(p3.arena.error_count() > 0, "exceeding MAX_TYPE_DEPTH must emit a diagnostic")
+    assert_msg(p3.arena.count_kind(AST_ERROR_TYPE) > 0, "exceeding MAX_TYPE_DEPTH must emit AST_ERROR_TYPE")
+    assert_type_depth_zero(p3)
+}
+
+@test("valid declarations and closing delimiters survive invalid and over-deep types")
+fn test_recovery_preserves_subsequent_declarations_and_delimiters() {
+    let b = unsafe { keel_buf_new() }
+    let _r0 = unsafe { keel_buf_push_str_r(b, "type OverDeep = " + repeat_str("*", MAX_TYPE_DEPTH + 40) + "i64\n") }
+    let _r1 = unsafe { keel_buf_push_str_r(b, "fn legacy_trailing(x: T ! ) -> i64 { return 1 }\n") }
+    let _r2 = unsafe { keel_buf_push_str_r(b, "pub struct ValidStruct { value: i64 }\n") }
+    let _r3 = unsafe { keel_buf_push_str_r(b, "pub fn valid_after_bad_types(v: i64) -> i64 { return v + 1 }\n") }
+    let src = unsafe { keel_buf_as_str(b) }
+
+    let arena = parse_source(src, "recovery_types.kova", 12)
+    defer arena.destroy()
+    assert_msg(arena.error_count() >= 2, "expected diagnostics for over-deep and legacy types")
+    assert_msg(arena.count_kind(AST_ERROR_TYPE) >= 2, "expected AST_ERROR_TYPE nodes")
+    assert_eq(arena.count_kind(AST_STRUCT_DECL), 1)
+    assert_eq(arena.count_kind(AST_FN_DECL), 2)
+}

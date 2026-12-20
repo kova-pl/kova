@@ -1,4 +1,5 @@
 #include "keel/runtime/rt_collections.h"
+#include "keel/runtime/rt_perf_counters.h"
 #include "keel/runtime/rt_mem.h"
 #define KEEL_RT_WASM_INTERNAL
 #include "keel/runtime/rt_wasm.h"
@@ -123,7 +124,12 @@ KEEL_WASM_ABI int64_t keel_bytes_from_str_owned(const char* text) {
 /* Keep the mutable buffer ABI while copying into the destination scope. */
 KEEL_WASM_ABI int64_t keel_bytes_evacuate(int64_t handle) {
     const bytes_t* source = bytes(handle);
-    return bytes_copy(source->ptr, source->len, scoped_arena());
+    int64_t result = bytes_copy(source->ptr, source->len, scoped_arena());
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_perf_count(KEEL_PERF_evacuate_calls, 1);
+    if (result) keel_perf_count(KEEL_PERF_evacuate_bytes, source->len);
+#endif
+    return result;
 }
 
 KEEL_WASM_ABI int32_t keel_bytes_push(int64_t handle, int64_t byte) {
@@ -221,6 +227,7 @@ KEEL_WASM_ABI int64_t keel_bytes_index_of_byte(int64_t handle, int64_t byte, int
 
 KEEL_WASM_ABI int32_t keel_bytes_valid_text(int64_t handle) {
     const bytes_t* buffer = bytes(handle);
+    if (!buffer) return 0;
     return !buffer->len ||
            (!memchr(buffer->ptr, 0, buffer->len) &&
             keel_utf8_validate((const uint8_t*)buffer->ptr, buffer->len));

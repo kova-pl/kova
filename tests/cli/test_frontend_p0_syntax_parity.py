@@ -19,7 +19,7 @@ TUPLE_FIXTURE = ROOT / "tests/conformance/tuple_patterns_and_let_else.kova"
 
 class FrontendParityTest(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix="kova-frontend-parity-", ignore_cleanup_errors=os.name == "nt")
+        directory = tempfile.TemporaryDirectory(prefix="kova-frontend-parity-")
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
         self.compiler = KOVA
@@ -49,7 +49,7 @@ class FrontendParityTest(unittest.TestCase):
 
     def reject(self, code, diagnostic):
         output = self.invoke("check", self.source(code), "--format=json", status=1)
-        diagnostics = json.loads(output)["diagnostics"]
+        diagnostics = json.loads(output)["targets"][0]["diagnostics"]
         errors = [item for item in diagnostics if item["severity"] == "error"]
         self.assertIn(diagnostic, [item["code"] for item in errors], diagnostics)
         return next(item["message"] for item in errors if item["code"] == diagnostic)

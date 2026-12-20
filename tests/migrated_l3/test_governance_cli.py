@@ -6,6 +6,7 @@ worktree; every CLI result captures stdout and stderr separately.
 """
 
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -19,10 +20,6 @@ GOVERNANCE_ENV = (
     "GITHUB_BASE_SHA",
     "GITHUB_BASE_REF",
 )
-
-STRICT = '{"schema_version":1,"entries":[]}'
-RELAXED = '{"schema_version":1,"entries":[{"id":"w1"}]}'
-
 
 def run(command, *, cwd, environment, timeout=120):
     return subprocess.run(
@@ -67,7 +64,7 @@ def git_environment():
     return environment
 
 
-def initialize_fixture(work):
+def initialize_fixture(work, filename):
     environment = git_environment()
     def git(*args):
         return checked(("git", *args), cwd=work, environment=environment)
@@ -77,21 +74,24 @@ def initialize_fixture(work):
     git("config", "user.name", "Keel CI")
     git("config", "commit.gpgsign", "false")
 
-    write(work / "keel.baseline.json", STRICT)
-    git("add", "keel.baseline.json")
+    version = 2 if filename == "kova.baseline.json" else 1
+    strict = json.dumps({"schema_version": version, "entries": []})
+    relaxed = json.dumps({"schema_version": version, "entries": [{"id": "w1"}]})
+    write(work / filename, strict)
+    git("add", filename)
     git("commit", "-q", "-m", "strict baseline")
     base = git("rev-parse", "HEAD")
     branch = git("symbolic-ref", "--short", "HEAD")
 
     git("checkout", "-q", "-b", "side", base)
-    write(work / "keel.baseline.json", RELAXED)
-    git("add", "keel.baseline.json")
+    write(work / filename, relaxed)
+    git("add", filename)
     git("commit", "-q", "-m", "divergent relaxation")
     side = git("rev-parse", "HEAD")
 
     git("checkout", "-q", branch)
-    write(work / "keel.baseline.json", RELAXED)
-    git("add", "keel.baseline.json")
+    write(work / filename, relaxed)
+    git("add", filename)
     git("commit", "-q", "-m", "relaxed baseline")
     git("diff", "--quiet", side, "HEAD")
     return side
@@ -119,9 +119,14 @@ def main():
     if not compiler.is_file():
         raise SystemExit(f"compiler not found: {compiler}")
 
+    for filename in ("kova.baseline.json", "keel.baseline.json"):
+        check_baseline(compiler, filename)
+
+
+def check_baseline(compiler, filename):
     with tempfile.TemporaryDirectory(prefix="keel-governance-cli-") as directory:
         work = Path(directory)
-        side = initialize_fixture(work)
+        side = initialize_fixture(work, filename)
         environment = fixture_environment()
 
         def cli(*arguments):
@@ -129,6 +134,8 @@ def main():
 
         default_base = cli("check", "--ci-governance", "--json")
         assert_finding(default_base, "the HEAD~1 fallback on a clean checkout")
+        assert filename in default_base.stdout, default_base.stdout
+        assert "baseline relaxation" in default_base.stdout, default_base.stdout
         # Original: explicit base exits 1 and emits E1901 on stdout.
         explicit_base = cli(
             "check", "--ci-governance", "--json", f"--governance-base={side}"

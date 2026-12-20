@@ -3,7 +3,7 @@ package tests.conformance.fs_streaming_file_p0
 import std.bytes.bytesize.{ByteSize}
 import std.io.{Reader, Writer}
 import std.bytes.{Bytes}
-import std.fs.{File, FsErr, OsFs}
+import std.fs.{File, FsErr, OsFs, ScopedTempFile}
 import std.fs.capability.{FileKind, OpenOptions}
 import std.time.{Deadline}
 import std.task.{TaskMgr, TaskScope}
@@ -26,22 +26,22 @@ fn write_chunks(fs: OsFs, path: String) -> Result[void, FsErr] {
     let mut options = OpenOptions.read_write()
     options.create = true
     options.exclusive = true
-    let mut file = try File.open(fs, path, options)
+    let mut file = File.open(fs, path, options)?
     defer { file.close() catch { assert_msg(false, "close file") } }
 
-    let mut first = try binary(65, 0)
+    let mut first = binary(65, 0)?
     defer first.drop()
-    let mut second = try binary(0, 255)
+    let mut second = binary(0, 255)?
     defer second.drop()
     let src: []u8 = [65, 0]
     assert((file.write(src) catch { return Err(FsErr.Other) }) == 2)
-    assert_eq(try file.write_buffer(mut second), 2)
-    assert_chunk(try file.pread(1, ByteSize.b(2)), 0, 0)
-    assert_eq(try file.pwrite(0, mut second), 2)
-    assert_eq(try file.write_buffer(mut first), 2)
-    try file.fdatasync()
+    assert_eq(file.write_buffer(mut second)?, 2)
+    assert_chunk(file.pread(1, ByteSize.b(2))?, 0, 0)
+    assert_eq(file.pwrite(0, mut second)?, 2)
+    assert_eq(file.write_buffer(mut first)?, 2)
+    file.fdatasync()?
 
-    let metadata = try file.metadata()
+    let metadata = file.metadata()?
     assert_eq(metadata.size(), 6)
     assert(metadata.is_file())
     assert(!metadata.is_dir())
@@ -51,31 +51,31 @@ fn write_chunks(fs: OsFs, path: String) -> Result[void, FsErr] {
 fn append_chunks(fs: OsFs, path: String) -> Result[void, FsErr] {
     let mut options = OpenOptions.read_write()
     options.append = true
-    let file = try fs.open_file(path, options)
+    let file = fs.open_file(path, options)?
     defer { file.close() catch { assert_msg(false, "close file") } }
-    let mut tail = try binary(128, 0)
+    let mut tail = binary(128, 0)?
     defer tail.drop()
-    assert_eq(try file.append(mut tail), 2)
-    assert_eq(try file.write_buffer(mut tail), 2)
-    assert_eq(try file.pwrite(2, mut tail), 2)
-    try file.fsync()
-    assert_chunk(try file.read_bytes(ByteSize.b(2)), 0, 255)
-    assert_chunk(try file.pread(6, ByteSize.b(2)), 128, 0)
-    assert_chunk(try file.read_bytes(ByteSize.b(2)), 128, 0)
+    assert_eq(file.append(mut tail)?, 2)
+    assert_eq(file.write_buffer(mut tail)?, 2)
+    assert_eq(file.pwrite(2, mut tail)?, 2)
+    file.fsync()?
+    assert_chunk(file.read_bytes(ByteSize.b(2))?, 0, 255)
+    assert_chunk(file.pread(6, ByteSize.b(2))?, 128, 0)
+    assert_chunk(file.read_bytes(ByteSize.b(2))?, 128, 0)
     return Ok(void)
 }
 
 fn check_contents(fs: OsFs, path: String) -> Result[void, FsErr] {
-    let mut file = try File.open(fs, path, OpenOptions.read_only())
+    let mut file = File.open(fs, path, OpenOptions.read_only())?
     defer { file.close() catch { assert_msg(false, "close file") } }
     let dst: []mut u8 = [1, 1]
     assert((file.read(dst) catch { return Err(FsErr.Other) }) == 2)
     assert(dst[0] == 0 && dst[1] == 255)
-    assert_chunk(try file.read_bytes(ByteSize.b(2)), 128, 0)
-    assert_chunk(try file.read_bytes(ByteSize.b(2)), 65, 0)
-    assert_chunk(try file.read_bytes(ByteSize.b(2)), 128, 0)
-    assert_chunk(try file.read_bytes(ByteSize.b(2)), 128, 0)
-    let mut eof = try file.read_bytes(ByteSize.b(2))
+    assert_chunk(file.read_bytes(ByteSize.b(2))?, 128, 0)
+    assert_chunk(file.read_bytes(ByteSize.b(2))?, 65, 0)
+    assert_chunk(file.read_bytes(ByteSize.b(2))?, 128, 0)
+    assert_chunk(file.read_bytes(ByteSize.b(2))?, 128, 0)
+    let mut eof = file.read_bytes(ByteSize.b(2))?
     defer eof.drop()
     assert(eof.is_empty())
     match file.write_buffer(mut eof) {
@@ -105,30 +105,30 @@ fn expect_exclusive_open_failure(fs: OsFs, path: String) -> void {
 }
 
 fn streaming_round_trip() -> Result[void, FsErr] {
-    let fs = try OsFs.open(".")
+    let fs = OsFs.open(".")?
     defer fs.destroy()
-    let temp = try fs.temp_dir()
+    let temp = fs.temp_dir()?
     let path = temp + "/payload.bin"
     defer {
         fs.remove(path) catch {}
         fs.remove(temp) catch {}
     }
-    try write_chunks(fs, path)
-    try append_chunks(fs, path)
-    try check_contents(fs, path)
+    write_chunks(fs, path)?
+    append_chunks(fs, path)?
+    check_contents(fs, path)?
     expect_exclusive_open_failure(fs, path)
     let mut truncate = OpenOptions.write_only()
     truncate.truncate = true
-    let file = try File.open(fs, path, truncate)
+    let file = File.open(fs, path, truncate)?
     defer { file.close() catch { assert_msg(false, "close file") } }
-    assert_eq((try file.metadata()).size(), 0)
+    assert_eq((file.metadata()?).size(), 0)
     return Ok(void)
 }
 
 fn directory_snapshot() -> Result[void, FsErr] {
-    let fs = try OsFs.open(".")
+    let fs = OsFs.open(".")?
     defer fs.destroy()
-    let temp = try fs.temp_dir()
+    let temp = fs.temp_dir()?
     let path = temp + "/long-directory-entry-name.bin"
     let nested = temp + "/nested"
     defer {
@@ -136,15 +136,15 @@ fn directory_snapshot() -> Result[void, FsErr] {
         fs.remove(nested) catch {}
         fs.remove(temp) catch {}
     }
-    try fs.write_atomic(path, "")
-    try fs.mkdir_all(nested)
+    fs.write_atomic(path, "")?
+    fs.mkdir_all(nested)?
 
-    let dir = try File.open(fs, temp, OpenOptions.read_only())
+    let dir = File.open(fs, temp, OpenOptions.read_only())?
     defer { dir.close() catch { assert_msg(false, "close directory") } }
-    let metadata = try dir.metadata()
+    let metadata = dir.metadata()?
     assert(metadata.is_dir())
     assert(!metadata.is_file())
-    let mut entries = try dir.readdir(2)
+    let mut entries = dir.readdir(2)?
     defer entries.drop()
     let mut saw_file = false
     let mut saw_dir = false
@@ -156,13 +156,13 @@ fn directory_snapshot() -> Result[void, FsErr] {
         }
     }
     assert(saw_file && saw_dir)
-    let detached = try open_root_stream(temp)
+    let detached = open_root_stream(temp)?
     defer { detached.close() catch { assert_msg(false, "close detached directory") } }
-    let snapshot = try detached.readdir(2)
+    let snapshot = detached.readdir(2)?
     defer snapshot.drop()
     assert_eq(snapshot.remaining(), 2)
 
-    let again = try dir.readdir(2)
+    let again = dir.readdir(2)?
     defer again.drop()
     assert_eq(again.remaining(), 2)
 
@@ -235,8 +235,379 @@ fn streaming_from_a_task() -> void {
     defer manager.destroy()
     let scope = TaskScope.new(manager, Deadline.none())
     defer scope.destroy()
-    scope.spawn(streaming_binary_file) catch { assert_msg(false, "spawn streaming task"); return }
+    scope.spawn(move || { streaming_binary_file() }) catch {
+        assert_msg(false, "spawn streaming task")
+        return
+    }
     assert(scope.join().is_ok())
+}
+
+fn assert_empty_file(fs: OsFs, path: String) -> Result[void, FsErr] {
+    assert(fs.is_file(path))
+    let content = fs.read_bytes(path, ByteSize.b(16))?
+    defer content.drop()
+    assert(content.is_empty())
+    assert_eq(content.len(), 0)
+    return Ok(void)
+}
+
+fn assert_empty_read(move buffer: Bytes) -> void {
+    defer buffer.drop()
+    assert(buffer.is_empty())
+    assert_eq(buffer.len(), 0)
+    assert_eq(buffer.capacity(), 0)
+}
+
+fn assert_read_error(move result: Result[Bytes, FsErr], expected: FsErr, message: String) -> void {
+    match result {
+        Err(error) => assert_eq(error, expected),
+        Ok(move bytes) => { bytes.drop(); assert_msg(false, message) },
+    }
+}
+
+fn assert_write_error(result: Result[i64, FsErr], expected: FsErr, message: String) -> void {
+    match result {
+        Err(error) => assert_eq(error, expected),
+        Ok(_) => assert_msg(false, message),
+    }
+}
+
+fn zero_capacity_atomic_writes() -> Result[void, FsErr] {
+    let fs = OsFs.open(".")?
+    defer fs.destroy()
+    let temp = fs.temp_dir()?
+    let path = temp + "/atomic.bin"
+    let subdir = temp + "/subdir"
+    defer {
+        fs.remove(path) catch {}
+        fs.remove(subdir) catch {}
+        fs.remove(temp) catch {}
+    }
+    fs.mkdir_all(subdir)?
+
+    let mut empty_new = Bytes.new()
+    defer empty_new.drop()
+    let mut empty_zero_cap = Bytes.try_with_capacity(0) catch { return Err(FsErr.Other) }
+    defer empty_zero_cap.drop()
+    let mut empty_from_str = Bytes.from_str("") catch { return Err(FsErr.Other) }
+    defer empty_from_str.drop()
+    let mut empty_nonzero_cap = Bytes.try_with_capacity(16) catch { return Err(FsErr.Other) }
+    defer empty_nonzero_cap.drop()
+
+    assert_eq(empty_new.len(), 0)
+    assert_eq(empty_new.capacity(), 0)
+    assert_eq(empty_zero_cap.len(), 0)
+    assert_eq(empty_zero_cap.capacity(), 0)
+    assert_eq(empty_from_str.len(), 0)
+    assert_eq(empty_from_str.capacity(), 0)
+    assert_eq(empty_nonzero_cap.len(), 0)
+    assert_eq(empty_nonzero_cap.capacity(), 16)
+
+    // Create a new empty file atomically from zero-capacity Bytes.
+    fs.write_bytes_atomic(path, mut empty_new)?
+    assert_empty_file(fs, path)?
+    assert_eq(empty_new.len(), 0)
+    assert_eq(empty_new.capacity(), 0)
+
+    // Overwrite an existing non-empty file with each empty Bytes variant.
+    fs.write_atomic(path, "non-empty-payload")?
+    fs.write_bytes_atomic(path, mut empty_new)?
+    assert_empty_file(fs, path)?
+    assert_eq(empty_new.len(), 0)
+    assert_eq(empty_new.capacity(), 0)
+
+    fs.write_atomic(path, "non-empty-payload")?
+    fs.write_bytes_atomic(path, mut empty_zero_cap)?
+    assert_empty_file(fs, path)?
+    assert_eq(empty_zero_cap.len(), 0)
+    assert_eq(empty_zero_cap.capacity(), 0)
+
+    fs.write_atomic(path, "non-empty-payload")?
+    fs.write_bytes_atomic(path, mut empty_from_str)?
+    assert_empty_file(fs, path)?
+    assert_eq(empty_from_str.len(), 0)
+    assert_eq(empty_from_str.capacity(), 0)
+
+    fs.write_atomic(path, "non-empty-payload")?
+    fs.write_bytes_atomic(path, mut empty_nonzero_cap)?
+    assert_empty_file(fs, path)?
+    assert_eq(empty_nonzero_cap.len(), 0)
+    assert_eq(empty_nonzero_cap.capacity(), 16)
+
+    // Directory target must still fail even for zero-capacity Bytes.
+    match fs.write_bytes_atomic(subdir, mut empty_new) {
+        Err(FsErr.InvalidPath) => {},
+        _ => assert_msg(false, "atomic write to directory succeeded"),
+    }
+
+    // ScopedTempFile.write_bytes_atomic delegates to OsFs.write_bytes_atomic.
+    let temp_file = ScopedTempFile.new(".")?
+    defer temp_file.close()
+
+    temp_file.write_atomic("seed-payload")?
+    temp_file.write_bytes_atomic(mut empty_new)?
+    let check_new = temp_file.read_bytes(ByteSize.b(32))?
+    assert(check_new.is_empty())
+    check_new.drop()
+    assert_eq(empty_new.len(), 0)
+    assert_eq(empty_new.capacity(), 0)
+
+    temp_file.write_atomic("seed-payload")?
+    temp_file.write_bytes_atomic(mut empty_zero_cap)?
+    let check_zero = temp_file.read_bytes(ByteSize.b(32))?
+    assert(check_zero.is_empty())
+    check_zero.drop()
+    assert_eq(empty_zero_cap.len(), 0)
+    assert_eq(empty_zero_cap.capacity(), 0)
+
+    temp_file.write_atomic("seed-payload")?
+    temp_file.write_bytes_atomic(mut empty_from_str)?
+    let check_str = temp_file.read_bytes(ByteSize.b(32))?
+    assert(check_str.is_empty())
+    check_str.drop()
+    assert_eq(empty_from_str.len(), 0)
+    assert_eq(empty_from_str.capacity(), 0)
+
+    temp_file.write_atomic("seed-payload")?
+    temp_file.write_bytes_atomic(mut empty_nonzero_cap)?
+    let check_cap = temp_file.read_bytes(ByteSize.b(32))?
+    assert(check_cap.is_empty())
+    check_cap.drop()
+    assert_eq(empty_nonzero_cap.len(), 0)
+    assert_eq(empty_nonzero_cap.capacity(), 16)
+
+    return Ok(void)
+}
+
+fn seed_four_bytes(fs: OsFs, path: String) -> Result[void, FsErr] {
+    let mut options = OpenOptions.read_write()
+    options.create = true
+    options.exclusive = true
+    let file = File.open(fs, path, options)?
+    defer { file.close() catch { assert_msg(false, "close seeded file") } }
+    let mut first = binary(65, 0)?
+    defer first.drop()
+    let mut second = binary(0, 255)?
+    defer second.drop()
+    assert_eq(file.write_buffer(mut first)?, 2)
+    assert_eq(file.write_buffer(mut second)?, 2)
+    return Ok(void)
+}
+
+fn check_zero_rw_stream(fs: OsFs, path: String) -> Result[void, FsErr] {
+    let file = File.open(fs, path, OpenOptions.read_write())?
+    defer { file.close() catch { assert_msg(false, "close rw file") } }
+
+    let mut empty_new = Bytes.new()
+    defer empty_new.drop()
+    let mut empty_zero_cap = Bytes.try_with_capacity(0) catch { return Err(FsErr.Other) }
+    defer empty_zero_cap.drop()
+    let mut empty_from_str = Bytes.from_str("") catch { return Err(FsErr.Other) }
+    defer empty_from_str.drop()
+    let mut empty_nonzero_cap = Bytes.try_with_capacity(8) catch { return Err(FsErr.Other) }
+    defer empty_nonzero_cap.drop()
+
+    // Advance sequential cursor to offset 2.
+    assert_chunk(file.read_bytes(ByteSize.b(2))?, 65, 0)
+
+    // Zero-length reads must succeed without advancing the cursor.
+    assert_empty_read(file.read_bytes(ByteSize.b(0))?)
+    assert_empty_read(file.pread(0, ByteSize.b(0))?)
+    assert_empty_read(file.pread(2, ByteSize.b(0))?)
+
+    // Zero-length writes across all empty Bytes forms must succeed without
+    // truncating the file, mutating the Bytes, or advancing the cursor.
+    assert_eq(file.write_buffer(mut empty_new)?, 0)
+    assert_eq(file.write_buffer(mut empty_zero_cap)?, 0)
+    assert_eq(file.write_buffer(mut empty_from_str)?, 0)
+    assert_eq(file.write_buffer(mut empty_nonzero_cap)?, 0)
+
+    assert_eq(file.pwrite(1, mut empty_new)?, 0)
+    assert_eq(file.pwrite(1, mut empty_zero_cap)?, 0)
+    assert_eq(file.pwrite(1, mut empty_from_str)?, 0)
+    assert_eq(file.pwrite(1, mut empty_nonzero_cap)?, 0)
+
+    assert_eq(file.append(mut empty_new)?, 0)
+    assert_eq(file.append(mut empty_zero_cap)?, 0)
+    assert_eq(file.append(mut empty_from_str)?, 0)
+    assert_eq(file.append(mut empty_nonzero_cap)?, 0)
+
+    assert_eq(empty_new.len(), 0)
+    assert_eq(empty_new.capacity(), 0)
+    assert_eq(empty_zero_cap.len(), 0)
+    assert_eq(empty_zero_cap.capacity(), 0)
+    assert_eq(empty_from_str.len(), 0)
+    assert_eq(empty_from_str.capacity(), 0)
+    assert_eq(empty_nonzero_cap.len(), 0)
+    assert_eq(empty_nonzero_cap.capacity(), 8)
+
+    assert_eq((file.metadata()?).size(), 4)
+    assert_chunk(file.read_bytes(ByteSize.b(2))?, 0, 255)
+
+    // Out-of-range offsets must remain errors for zero-length/zero-capacity ops.
+    assert_read_error(
+        file.pread(9223372036854775808, ByteSize.b(0)),
+        FsErr.LimitExceeded,
+        "unrepresentable pread offset accepted for zero length",
+    )
+    assert_write_error(
+        file.pwrite(9223372036854775808, mut empty_new),
+        FsErr.LimitExceeded,
+        "unrepresentable pwrite offset accepted for zero-capacity Bytes",
+    )
+    assert_write_error(
+        file.pwrite(9223372036854775808, mut empty_nonzero_cap),
+        FsErr.LimitExceeded,
+        "unrepresentable pwrite offset accepted for empty Bytes",
+    )
+    return Ok(void)
+}
+
+fn check_zero_append_stream(fs: OsFs, path: String) -> Result[void, FsErr] {
+    let mut options = OpenOptions.read_write()
+    options.append = true
+    let file = File.open(fs, path, options)?
+    defer { file.close() catch { assert_msg(false, "close append file") } }
+
+    let mut empty_new = Bytes.new()
+    defer empty_new.drop()
+    let mut empty_zero_cap = Bytes.try_with_capacity(0) catch { return Err(FsErr.Other) }
+    defer empty_zero_cap.drop()
+    let mut empty_from_str = Bytes.from_str("") catch { return Err(FsErr.Other) }
+    defer empty_from_str.drop()
+
+    assert_chunk(file.read_bytes(ByteSize.b(2))?, 65, 0)
+    assert_eq(file.write_buffer(mut empty_new)?, 0)
+    assert_eq(file.append(mut empty_zero_cap)?, 0)
+    assert_eq(file.pwrite(0, mut empty_from_str)?, 0)
+    assert_eq((file.metadata()?).size(), 4)
+    assert_chunk(file.read_bytes(ByteSize.b(2))?, 0, 255)
+    return Ok(void)
+}
+
+fn check_zero_permissions_and_contents(fs: OsFs, path: String) -> Result[void, FsErr] {
+    let ro = File.open(fs, path, OpenOptions.read_only())?
+    defer { ro.close() catch { assert_msg(false, "close read-only file") } }
+
+    let mut empty_new = Bytes.new()
+    defer empty_new.drop()
+    let mut empty_zero_cap = Bytes.try_with_capacity(0) catch { return Err(FsErr.Other) }
+    defer empty_zero_cap.drop()
+    let mut empty_from_str = Bytes.from_str("") catch { return Err(FsErr.Other) }
+    defer empty_from_str.drop()
+    let mut empty_nonzero_cap = Bytes.try_with_capacity(8) catch { return Err(FsErr.Other) }
+    defer empty_nonzero_cap.drop()
+
+    assert_write_error(
+        ro.write_buffer(mut empty_new),
+        FsErr.PermissionDenied,
+        "read-only file accepted zero-capacity write_buffer",
+    )
+    assert_write_error(
+        ro.pwrite(0, mut empty_zero_cap),
+        FsErr.PermissionDenied,
+        "read-only file accepted zero-capacity pwrite",
+    )
+    assert_write_error(
+        ro.append(mut empty_from_str),
+        FsErr.PermissionDenied,
+        "read-only file accepted zero-capacity append",
+    )
+    assert_write_error(
+        ro.write_buffer(mut empty_nonzero_cap),
+        FsErr.PermissionDenied,
+        "read-only file accepted empty non-zero-capacity write_buffer",
+    )
+
+    // File contents must be unchanged after all zero-length operations.
+    assert_chunk(ro.read_bytes(ByteSize.b(2))?, 65, 0)
+    assert_chunk(ro.read_bytes(ByteSize.b(2))?, 0, 255)
+    let eof = ro.read_bytes(ByteSize.b(2))?
+    defer eof.drop()
+    assert(eof.is_empty())
+    return Ok(void)
+}
+
+fn check_zero_write_only_reads(fs: OsFs, path: String) -> Result[void, FsErr] {
+    let wo = File.open(fs, path, OpenOptions.write_only())?
+    defer { wo.close() catch { assert_msg(false, "close write-only file") } }
+    assert_read_error(
+        wo.read_bytes(ByteSize.b(0)),
+        FsErr.PermissionDenied,
+        "write-only file accepted zero-length read_bytes",
+    )
+    assert_read_error(
+        wo.pread(0, ByteSize.b(0)),
+        FsErr.PermissionDenied,
+        "write-only file accepted zero-length pread",
+    )
+    return Ok(void)
+}
+
+fn check_zero_directory_errors(fs: OsFs, subdir: String) -> Result[void, FsErr] {
+    let dir = File.open(fs, subdir, OpenOptions.read_only())?
+    defer { dir.close() catch { assert_msg(false, "close directory") } }
+
+    let mut empty_new = Bytes.new()
+    defer empty_new.drop()
+    let mut empty_zero_cap = Bytes.try_with_capacity(0) catch { return Err(FsErr.Other) }
+    defer empty_zero_cap.drop()
+    let mut empty_from_str = Bytes.from_str("") catch { return Err(FsErr.Other) }
+    defer empty_from_str.drop()
+
+    assert_read_error(
+        dir.read_bytes(ByteSize.b(0)),
+        FsErr.NotAFile,
+        "directory accepted zero-length read_bytes",
+    )
+    assert_read_error(
+        dir.pread(0, ByteSize.b(0)),
+        FsErr.NotAFile,
+        "directory accepted zero-length pread",
+    )
+    assert_write_error(
+        dir.write_buffer(mut empty_new),
+        FsErr.NotAFile,
+        "directory accepted zero-capacity write_buffer",
+    )
+    assert_write_error(
+        dir.pwrite(0, mut empty_zero_cap),
+        FsErr.NotAFile,
+        "directory accepted zero-capacity pwrite",
+    )
+    assert_write_error(
+        dir.append(mut empty_from_str),
+        FsErr.NotAFile,
+        "directory accepted zero-capacity append",
+    )
+    return Ok(void)
+}
+
+fn zero_capacity_streaming_ops() -> Result[void, FsErr] {
+    let fs = OsFs.open(".")?
+    defer fs.destroy()
+    let temp = fs.temp_dir()?
+    let path = temp + "/stream.bin"
+    let subdir = temp + "/subdir"
+    defer {
+        fs.remove(path) catch {}
+        fs.remove(subdir) catch {}
+        fs.remove(temp) catch {}
+    }
+    fs.mkdir_all(subdir)?
+    seed_four_bytes(fs, path)?
+    check_zero_rw_stream(fs, path)?
+    check_zero_append_stream(fs, path)?
+    check_zero_permissions_and_contents(fs, path)?
+    check_zero_write_only_reads(fs, path)?
+    check_zero_directory_errors(fs, subdir)?
+    return Ok(void)
+}
+
+@test
+fn zero_capacity_bytes_atomic_and_streaming() -> void {
+    zero_capacity_atomic_writes() catch { assert_msg(false, "zero capacity atomic writes") }
+    zero_capacity_streaming_ops() catch { assert_msg(false, "zero capacity streaming ops") }
 }
 
 // BEGIN compile-fail use-after-close E0208

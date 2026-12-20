@@ -172,11 +172,19 @@ void keel_buf_reset(int64_t h);
 int64_t keel_buf_take_text_value(int64_t h);
 /* Borrow a keel_str_t at value_address for the duration of this append. */
 void keel_buf_push_json_quoted(int64_t h, int64_t value_address, bool key);
+/* Finish once into a prefix String slot, then reset or free before reuse. */
+int64_t keel_json_buf_new(int64_t prefix);
+void keel_json_buf_finish(int64_t h, int64_t slot);
+void keel_json_buf_reset(int64_t h);
+/* prefix must be the first special byte offset, the length, or -1 to scan. */
+void keel_buf_push_json_scanned(int64_t h, int64_t value_address, bool key, int64_t prefix);
+int64_t keel_json_scan_unescaped(int64_t address, int64_t len);
 /* Scan UTF-8 JSON content through the first quote or backslash.
  * Return -1 at EOF or -2 for invalid content. */
 int64_t keel_json_scan_string_run(int64_t address, int64_t size, int64_t pos);
 void keel_buf_push_span(int64_t h, const uint8_t* s, size_t n);
 size_t keel_buf_byte_len(int64_t h);
+void keel_json_push_integer(int64_t h, uint64_t bits, bool negative);
 void keel_buf_push_i64(int64_t h, int64_t v);
 int keel_format_snprintf(char* output, size_t capacity, const char* format, ...);
 #if !defined(KEEL_WASM_MINIMAL)

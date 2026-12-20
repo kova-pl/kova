@@ -261,12 +261,12 @@ def valid_fact_section(summary, facts, header):
         if exports.get(key) != len(row[3]) or (previous is not None and key <= previous):
             return False
         previous = key
-    payload = f"kova.semantic-facts.v3\n{owner}\n{target}\n{raw_fact_rows(header)}"
+    payload = f"kova.semantic-facts.v4\n{owner}\n{target}\n{raw_fact_rows(header)}"
     return blake3_256(payload.encode()).hex() == digest
 
 
 def valid_fact_row(row):
-    # Wire v3 stores one value vector per result/parameter plus function effects.
+    # Wire v4 stores one value vector per result/parameter plus function effects.
     if not isinstance(row, list) or len(row) != 5:
         return False
     kind, symbol, signature, values, effects = row
@@ -289,7 +289,9 @@ def valid_fact_row(row):
         if not vector(value, value_types, (0, 1, 2, 3, 4, 9)):
             return False
         known, flags, storage, access, keepalive, extent, size, align, _, witnesses, frozen, prefix = value
-        if (known > 127 or flags & ~known or storage > 6 or access > 4 or keepalive > 5
+        if (known > 2047 or flags & ~known
+                or (flags & 128 and (not flags & 256 or flags & 32))
+                or (flags & 1024 and not flags & 128) or storage > 6 or access > 4 or keepalive > 5
                 or witnesses > 15 or bool(witnesses & 8) != (frozen is True)
                 or (frozen and (keepalive != 4 or access != 4))):
             return False
@@ -313,7 +315,7 @@ def validate_metadata(header, name):
         raise ValueError(f"invalid metadata emitted for {name}")
     facts = summary.get("semantic_facts")
     if version >= 2 and (not isinstance(facts, list) or len(facts) != 4
-                         or type(facts[0]) is not int or facts[0] != version
+                         or type(facts[0]) is not int or facts[0] != (4 if version == 3 else version)
                          or not isinstance(facts[1], str) or not facts[1].strip()):
         raise ValueError(f"invalid v{version} semantic facts or target emitted for {name}")
     if version == 3:

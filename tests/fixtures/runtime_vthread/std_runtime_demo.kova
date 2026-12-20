@@ -30,22 +30,22 @@ fn task_resource[T](resource: Option[T]) -> Result[T, SyncErr] {
 fn increment(counter: Channel, mutex: CoMutex) -> Result[void, SyncErr] {
     mutex.lock()
     defer mutex.unlock()
-    let value = try counter.recv()
+    let value = counter.recv()?
     return counter.send(value + 1)
 }
 
 fn produce(args: Channel) -> Result[void, SyncErr] {
-    let data = try task_resource[Channel](Channel.from_task_arg(try args.recv()))
-    let counter = try task_resource[Channel](Channel.from_task_arg(try args.recv()))
-    let mutex = try task_resource[CoMutex](CoMutex.from_task_arg(try args.recv()))
-    let gate = try task_resource[Semaphore](Semaphore.from_task_arg(try args.recv()))
-    let done = try task_resource[Completion](Completion.from_task_arg(try args.recv()))
+    let data = task_resource[Channel](Channel.from_task_arg(args.recv()?))?
+    let counter = task_resource[Channel](Channel.from_task_arg(args.recv()?))?
+    let mutex = task_resource[CoMutex](CoMutex.from_task_arg(args.recv()?))?
+    let gate = task_resource[Semaphore](Semaphore.from_task_arg(args.recv()?))?
+    let done = task_resource[Completion](Completion.from_task_arg(args.recv()?))?
 
     gate.acquire()
     let mut value: i64 = 1
     while value <= 200 {
-        try increment(counter, mutex)
-        try data.send(value)
+        increment(counter, mutex)?
+        data.send(value)?
         value += 1
     }
     data.close()
@@ -53,12 +53,12 @@ fn produce(args: Channel) -> Result[void, SyncErr] {
 }
 
 fn consume(args: Channel) -> Result[void, SyncErr] {
-    let data = try task_resource[Channel](Channel.from_task_arg(try args.recv()))
-    let counter = try task_resource[Channel](Channel.from_task_arg(try args.recv()))
-    let mutex = try task_resource[CoMutex](CoMutex.from_task_arg(try args.recv()))
-    let gate = try task_resource[Semaphore](Semaphore.from_task_arg(try args.recv()))
-    let done = try task_resource[Completion](Completion.from_task_arg(try args.recv()))
-    let report = try task_resource[Channel](Channel.from_task_arg(try args.recv()))
+    let data = task_resource[Channel](Channel.from_task_arg(args.recv()?))?
+    let counter = task_resource[Channel](Channel.from_task_arg(args.recv()?))?
+    let mutex = task_resource[CoMutex](CoMutex.from_task_arg(args.recv()?))?
+    let gate = task_resource[Semaphore](Semaphore.from_task_arg(args.recv()?))?
+    let done = task_resource[Completion](Completion.from_task_arg(args.recv()?))?
+    let report = task_resource[Channel](Channel.from_task_arg(args.recv()?))?
 
     gate.release()
     let mut count: i64 = 0
@@ -69,7 +69,7 @@ fn consume(args: Channel) -> Result[void, SyncErr] {
                 count += 1
                 assert_eq(value, count)
                 checksum += value
-                try increment(counter, mutex)
+                increment(counter, mutex)?
             },
             Err(err) => {
                 if err == SyncErr.Closed {
@@ -79,15 +79,15 @@ fn consume(args: Channel) -> Result[void, SyncErr] {
             },
         }
     }
-    try report.send(count)
-    try report.send(checksum)
+    report.send(count)?
+    report.send(checksum)?
     done.complete()
     return Ok(void)
 }
 
 fn dispatch(entry: i64, arg: i64) -> Result[void, SyncErr] {
     require(worker_index() >= 0, "task ran outside the isolated manager")
-    let args = try task_resource[Channel](Channel.from_task_arg(arg))
+    let args = task_resource[Channel](Channel.from_task_arg(arg))?
     if entry == 1 {
         return produce(args)
     }
@@ -104,10 +104,10 @@ fn keel_vthread_entry(entry: i64, arg: i64) -> void {
 
 fn send_args(args: Channel, data: Channel, counter: Channel, mutex: CoMutex,
              gate: Semaphore, done: Completion) -> Result[void, SyncErr] {
-    try args.send(data.task_arg())
-    try args.send(counter.task_arg())
-    try args.send(mutex.task_arg())
-    try args.send(gate.task_arg())
+    args.send(data.task_arg())?
+    args.send(counter.task_arg())?
+    args.send(mutex.task_arg())?
+    args.send(gate.task_arg())?
     return args.send(done.task_arg())
 }
 
@@ -131,19 +131,19 @@ fn exercise_tasks() -> Result[void, SyncErr] {
     let mgr = TaskMgr.isolated(2, 8)
     defer mgr.destroy()
 
-    try counter.send(0)
-    try send_args(producer_args, data, counter, mutex, gate, done)
-    try send_args(consumer_args, data, counter, mutex, gate, done)
-    try consumer_args.send(report.task_arg())
+    counter.send(0)?
+    send_args(producer_args, data, counter, mutex, gate, done)?
+    send_args(consumer_args, data, counter, mutex, gate, done)?
+    consumer_args.send(report.task_arg())?
     require_spawn(mgr.spawn_entry(1, producer_args.task_arg()))
     require_spawn(mgr.spawn_entry(2, consumer_args.task_arg()))
     require(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)), "manager did not drain")
     assert_eq(mgr.spawned(), 2)
     assert_eq(mgr.completed(), 2)
     assert_eq(mgr.active(), 0)
-    assert_eq(try report.recv(), 200)
-    assert_eq(try report.recv(), 20100)
-    assert_eq(try counter.recv(), 400)
+    assert_eq(report.recv()?, 200)
+    assert_eq(report.recv()?, 20100)
+    assert_eq(counter.recv()?, 400)
     println("tasks: count=200 checksum=20100 counter=400 active=0")
 
     let scope = TaskScope.new(mgr, Deadline.at_ns(monotonic_now_ns() + 5000000000))
@@ -151,8 +151,8 @@ fn exercise_tasks() -> Result[void, SyncErr] {
     require_spawn(scope.spawn(move || { keel_vthread_entry(3, report.task_arg()) }))
     require_spawn(scope.spawn(move || { keel_vthread_entry(4, report.task_arg()) }))
     assert(scope.join().is_ok())
-    let first = try report.recv()
-    let second = try report.recv()
+    let first = report.recv()?
+    let second = report.recv()?
     require((first == 3 && second == 4) || (first == 4 && second == 3), "incorrect scope results")
     match scope.spawn(move || { keel_vthread_entry(3, report.task_arg()) }) {
         Ok(_) => { require(false, "joined scope admitted another task") },
@@ -173,18 +173,18 @@ fn exercise_io() -> Result[void, IoErr] {
     let reactor = Reactor.create()
     defer reactor.destroy()
     let start = monotonic_now_ns()
-    try reactor.sleep(Duration.from_ns(1000000))
+    reactor.sleep(Duration.from_ns(1000000))?
     require(monotonic_now_ns() - start >= 1000000, "reactor timer completed early")
     println("reactor: slept 1ms")
     return Ok(void)
 }
 
 fn exercise_confined_fs(root: String) -> Result[void, FsErr] {
-    let fs = try OsFs.open(root)
+    let fs = OsFs.open(root)?
     defer fs.destroy()
-    try fs.mkdir_all("work/nested")
-    try fs.write_atomic("work/nested/note.txt", "keel runtime\n")
-    let content = try fs.read_to_string("work/nested/note.txt", ByteSize.b(13))
+    fs.mkdir_all("work/nested")?
+    fs.write_atomic("work/nested/note.txt", "keel runtime\n")?
+    let content = fs.read_to_string("work/nested/note.txt", ByteSize.b(13))?
     require(content == "keel runtime\n", "wrong file content")
     match fs.read_to_string("work/nested/note.txt", ByteSize.b(12)) {
         Ok(_) => { require(false, "bounded read exceeded its limit") },
@@ -194,24 +194,24 @@ fn exercise_confined_fs(root: String) -> Result[void, FsErr] {
         Ok(_) => { require(false, "filesystem accepted a traversal path") },
         Err(err) => { require(err == FsErr.PermissionDenied, "wrong traversal error") },
     }
-    try fs.write_atomic("work/nested/note.txt", "")
-    let empty = try fs.read_to_string("work/nested/note.txt", ByteSize.b(0))
+    fs.write_atomic("work/nested/note.txt", "")?
+    let empty = fs.read_to_string("work/nested/note.txt", ByteSize.b(0))?
     require(empty == "", "wrong empty-file content")
-    try fs.remove("work/nested/note.txt")
-    try fs.remove("work/nested")
-    try fs.remove("work")
+    fs.remove("work/nested/note.txt")?
+    fs.remove("work/nested")?
+    fs.remove("work")?
     return Ok(void)
 }
 
 fn exercise_fs() -> Result[void, FsErr] {
-    let parent = try OsFs.open(".")
+    let parent = OsFs.open(".")?
     defer parent.destroy()
-    let temp = try parent.temp_dir()
+    let temp = parent.temp_dir()?
     let root = temp + "/root"
-    try parent.mkdir_all(root)
-    try exercise_confined_fs(root)
-    try parent.remove(root)
-    try parent.remove(temp)
+    parent.mkdir_all(root)?
+    exercise_confined_fs(root)?
+    parent.remove(root)?
+    parent.remove(temp)?
     println("fs: content verified, traversal rejected, files removed")
     return Ok(void)
 }

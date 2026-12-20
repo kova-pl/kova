@@ -247,7 +247,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertNotIn("macos-15", self.text.split("  prebuilt-suites:\n", 1)[1]
                          .split("\n  linux-x64-build:\n", 1)[0])
 
-    def test_macos_build_runs_smoke_suite_only_with_prebuilt_stage0(self):
+    def test_macos_build_runs_smoke_suite_with_or_without_stage0(self):
         steps = self.jobs["macos-arm64-build"]["steps"]
         names = [step.get("name") for step in steps]
         setup = steps[names.index("Install prebuilt Kova")]
@@ -260,9 +260,10 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertIn("steps.restore-stage1-exe.outputs.hit != 'true'", setup["if"])
         self.assertEqual(prepare["if"], "steps.setup-kova.outcome == 'success'")
         self.assertNotIn("continue-on-error", smoke)
-        self.assertEqual(smoke["if"], "inputs.warm_only != true && steps.prebuilt.outcome == 'success'")
+        self.assertEqual(smoke["if"], "inputs.warm_only != true")
         for name in ("KOVA", "KOVA_BIN"):
-            self.assertEqual(smoke["env"][name], "${{ steps.prebuilt.outputs.kova }}")
+            self.assertIn("steps.prebuilt.outputs.kova ||", smoke["env"][name])
+            self.assertIn("env.BUILD_DIR", smoke["env"][name])
         self.assertEqual(smoke["env"]["KEEL_SOURCE_ROOT"], "${{ github.workspace }}")
         self.assertEqual(smoke["run"], prebuilt_smoke["run"])
         self.assertLess(names.index("Install prebuilt Kova"), names.index(smoke["name"]))
@@ -273,11 +274,11 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertLess(names.index("Configure and build"), names.index(smoke["name"]))
         self.assertEqual(names.count(smoke["name"]), 1)
 
-    def test_macos_runner_allocation_keeps_fork_prs_on_hosted_runners(self):
+    def test_macos_runner_allocation_is_one_build_plus_two_shards(self):
         macos_jobs = {
             name: job
             for name, job in self.jobs.items()
-            if "macos-15" in job.get("runs-on", "")
+            if job.get("runs-on") == "macos-15"
         }
         self.assertEqual(set(macos_jobs), {"macos-arm64-build"})
         self.assertNotIn("macos-arm64-tests", self.jobs)
@@ -286,12 +287,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertNotIn("macos-arm64-extras", self.text)
 
         build = macos_jobs["macos-arm64-build"]
-        self.assertEqual(
-            build["runs-on"],
-            "${{ (github.event_name != 'pull_request' || "
-            "github.event.pull_request.head.repo.full_name == github.repository) && "
-            """fromJSON('["self-hosted", "macOS", "ARM64", "kova"]') || 'macos-15' }}""",
-        )
+        self.assertEqual(build["runs-on"], "macos-15")
         self.assertEqual(build["timeout-minutes"], 120)
         self.assertNotIn("strategy", build)
 

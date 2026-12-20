@@ -368,6 +368,10 @@ int64_t keel_custom_mem_mgr_create(void* state, keel_custom_alloc_fn alloc_fn,
                                    keel_custom_used_fn used_fn);
 void keel_custom_mem_mgr_destroy(int64_t handle);
 int64_t keel_custom_mem_mgr_used(int64_t handle);
+int64_t keel_scope_arena_mem_handle_create(void* state, keel_custom_alloc_fn alloc_fn,
+                                           keel_custom_destroy_fn destroy_fn,
+                                           keel_custom_used_fn used_fn);
+void keel_scope_arena_mem_handle_destroy(int64_t handle);
 
 #ifdef __cplusplus
 }

@@ -3,23 +3,19 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import unittest
 
-from bundled_sdk import stage_distribution_compiler
-
-
-ROOT = Path(__file__).resolve().parents[2]
+from bundled_sdk import stage_sdk
 
 
 class StdPackageProvenanceTests(unittest.TestCase):
     def test_external_package_cannot_access_std_private_fields(self):
         compiler = Path(os.environ["KOVA_BIN"]).resolve()
         cases = (
-            ("std.bytes", "std.bytes.bytes", "Bytes", "handle"),
-            ("core.mem", "std.bytes.bytes", "Bytes", "handle"),
+            ("std.bytes", "std.bytes.bytes", "Bytes", "count"),
+            ("core.mem", "std.bytes.bytes", "Bytes", "count"),
         )
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "consumer.kova"
@@ -27,7 +23,7 @@ class StdPackageProvenanceTests(unittest.TestCase):
                 with self.subTest(package=package, type_name=type_name):
                     source.write_text(
                         f"package {package}\nimport {module}.{{{type_name}}}\n"
-                        f"fn probe(value: {type_name}) -> u64 {{ return value.{field} }}\n"
+                        f"fn probe(value: {type_name}) -> i64 {{ return value.{field} }}\n"
                         "fn main() -> i64 { return 0 }\n", encoding="utf-8")
                     result = subprocess.run(
                         [compiler, "check", "--format=agent", source], cwd=directory,
@@ -46,7 +42,7 @@ class StdPackageProvenanceTests(unittest.TestCase):
             source = Path(directory) / "consumer.kova"
             source.write_text(
                 "package std.bytes\nimport std.bytes.bytes.{Bytes}\n"
-                "fn probe() { let _ = Bytes.from_runtime(0) }\n", encoding="utf-8")
+                "fn probe(mut value: Bytes) { let _ = value.grow(1) }\n", encoding="utf-8")
             result = subprocess.run(
                 [compiler, "check", "--format=agent", source], cwd=directory,
                 capture_output=True, text=True, timeout=90,
@@ -55,7 +51,7 @@ class StdPackageProvenanceTests(unittest.TestCase):
             records = [json.loads(line) for line in result.stdout.splitlines()]
             errors = [item for item in records if item.get("code") == "E0211"]
             self.assertTrue(errors, records)
-            self.assertIn("from_runtime", errors[0]["msg"])
+            self.assertIn("grow", errors[0]["msg"])
             self.assertIn("public API", errors[0]["hint"])
 
     def test_untrusted_siblings_keep_package_private_access(self):
@@ -78,15 +74,8 @@ class StdPackageProvenanceTests(unittest.TestCase):
         compiler = Path(os.environ["KOVA_BIN"]).resolve()
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)
-            distribution = workspace / "distribution"
-            compiler = stage_distribution_compiler(compiler, distribution)
-            std = distribution / "std"
-            # Debug lowering uses the bundled formatter; stage it as part of the
-            # distribution so every loaded module has trusted provenance.
-            for relative in ("fmt/fmt.kova", "internal/rt/rt.kova"):
-                target = std / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT / "std" / relative, target)
+            # Debug lowering needs the formatter and all its transitive dependencies.
+            compiler, std, sdk = stage_sdk(compiler, workspace)
             example = std / "example" / "example.kova"
             example.parent.mkdir(parents=True)
             example.write_text(
@@ -99,10 +88,7 @@ class StdPackageProvenanceTests(unittest.TestCase):
                 encoding="utf-8")
             environment = {
                 **os.environ,
-                "KEEL_INSTALLED_ROOT": str(distribution),
-                "KEEL_SOURCE_ROOT": str(distribution),
-                "KOVA_STD_DIR": str(std),
-                "KEEL_STD_DIR": str(std),
+                **sdk,
                 "KEEL_NO_CACHE": "1",
                 "KEEL_GLOBAL_CACHE_DIR": str(workspace / "cache"),
             }

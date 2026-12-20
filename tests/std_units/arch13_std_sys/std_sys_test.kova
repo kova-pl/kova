@@ -1,0 +1,366 @@
+package tests.std_units.arch13_std_sys
+
+import std.bytes.bytesize.{ByteSize}
+import std.fs.{OsFs, ScopedTempDir, path_join}
+import std.fs.capability.{FileKind, FsErr}
+import std.os.{cpu_count, home_dir, host_arch, host_os, temp_dir}
+import std.process.{Cmd, ProcessErr, env_get, env_or}
+import std.time.{Duration}
+
+@repr(.c)
+struct CapMask {
+    mask: u64,
+}
+
+extern "C" fn keel_cap_push_attenuated(cap: CapMask) -> CapMask
+extern "C" fn keel_cap_pop(previous: CapMask) -> void
+
+@test("std.os host_os, host_arch, cpu_count, home_dir")
+fn test_std_os_queries() {
+    let os_name = host_os()
+    assert(os_name == "macos" || os_name == "linux" || os_name == "windows")
+
+    let arch_name = host_arch()
+    assert(arch_name == "aarch64" || arch_name == "x86_64")
+
+    let cpus = cpu_count()
+    assert(cpus >= 1)
+
+    let expected_home = if os_name == "windows" {
+        env_get("USERPROFILE") ?? (env_get("HOME") ?? "")
+    } else {
+        env_get("HOME") ?? ""
+    }
+    if expected_home != "" {
+        let Some(actual_home) = home_dir() else { assert(false); return }
+        assert_eq(actual_home, expected_home)
+    }
+}
+
+@test("std.fs OsFs walk_dir, rename, chmod, mtime_ns, remove_all and sandbox")
+fn test_osfs_system_ops() {
+    let tmp = ScopedTempDir.new(temp_dir()) catch { assert(false); return }
+    let root_path = tmp.path()
+    let fs = OsFs.open(root_path) catch {
+        tmp.close() catch {}
+        assert(false)
+        return
+    }
+    defer {
+        fs.destroy()
+        tmp.close() catch {}
+    }
+
+    // Build nested directory tree in unsorted creation order.
+    fs.mkdir_all("sub/deep") catch { assert(false); return }
+    fs.mkdir_all("alpha") catch { assert(false); return }
+    fs.write_atomic("z.txt", "z-content") catch { assert(false); return }
+    fs.write_atomic("a.txt", "a-content") catch { assert(false); return }
+    fs.write_atomic("sub/b.txt", "b-content") catch { assert(false); return }
+    fs.write_atomic("sub/deep/c.txt", "c-content") catch { assert(false); return }
+    fs.write_atomic("alpha/d.txt", "d-content") catch { assert(false); return }
+
+    // 1. Deterministic pre-order lexicographic walk_dir from root ".".
+    let walked = fs.walk_dir(".") catch { assert(false); return }
+    defer walked.drop()
+    assert_eq(walked.len(), 8)
+    assert_eq(walked[0].path, "a.txt")
+    assert(walked[0].is_file())
+    assert_eq(walked[1].path, "alpha")
+    assert(walked[1].is_dir())
+    assert_eq(walked[2].path, "alpha/d.txt")
+    assert(walked[2].is_file())
+    assert_eq(walked[3].path, "sub")
+    assert(walked[3].is_dir())
+    assert_eq(walked[4].path, "sub/b.txt")
+    assert(walked[4].is_file())
+    assert_eq(walked[5].path, "sub/deep")
+    assert(walked[5].is_dir())
+    assert_eq(walked[6].path, "sub/deep/c.txt")
+    assert(walked[6].is_file())
+    assert_eq(walked[7].path, "z.txt")
+    assert(walked[7].is_file())
+
+    // walk_dir on a subdirectory yields OsFs-relative paths usable directly on fs.
+    let sub_walked = fs.walk_dir("sub") catch { assert(false); return }
+    defer sub_walked.drop()
+    assert_eq(sub_walked.len(), 3)
+    assert_eq(sub_walked[0].path, "sub/b.txt")
+    assert_eq(sub_walked[1].path, "sub/deep")
+    assert_eq(sub_walked[2].path, "sub/deep/c.txt")
+    assert_eq(fs.read_to_string(sub_walked[2].path, ByteSize.b(64)) catch { "" }, "c-content")
+
+    // walk_dir rejects regular file, missing path, and escape paths.
+    match fs.walk_dir("a.txt") {
+        Err(e) => assert(e == FsErr.NotADirectory),
+        Ok(move v) => { v.drop(); assert(false) },
+    }
+    match fs.walk_dir("missing_dir") {
+        Err(e) => assert(e == FsErr.NotFound),
+        Ok(move v) => { v.drop(); assert(false) },
+    }
+    match fs.walk_dir("../escape") {
+        Err(e) => assert(e == FsErr.InvalidPath),
+        Ok(move v) => { v.drop(); assert(false) },
+    }
+
+    // 2. rename within OsFs root and reject escapes.
+    fs.rename("a.txt", "renamed.txt") catch { assert(false); return }
+    assert(!fs.exists("a.txt"))
+    assert(fs.is_file("renamed.txt"))
+    assert_eq(fs.read_to_string("renamed.txt", ByteSize.b(64)) catch { "" }, "a-content")
+
+    fs.rename("sub/b.txt", "alpha/b_moved.txt") catch { assert(false); return }
+    assert(!fs.exists("sub/b.txt"))
+    assert_eq(fs.read_to_string("alpha/b_moved.txt", ByteSize.b(64)) catch { "" }, "b-content")
+
+    match fs.rename("../escape", "renamed.txt") {
+        Err(e) => assert(e == FsErr.InvalidPath),
+        Ok(_) => assert(false),
+    }
+    match fs.rename("renamed.txt", "../escape") {
+        Err(e) => assert(e == FsErr.InvalidPath),
+        Ok(_) => assert(false),
+    }
+
+    // 3. mtime_ns on file, dir, missing, and escape.
+    let mtime_file = fs.mtime_ns("renamed.txt") catch { assert(false); return }
+    assert(mtime_file > 1000000000000000000)
+    let mtime_dir = fs.mtime_ns("sub") catch { assert(false); return }
+    assert(mtime_dir > 1000000000000000000)
+    match fs.mtime_ns("does_not_exist.txt") {
+        Err(e) => assert(e == FsErr.NotFound),
+        Ok(_) => assert(false),
+    }
+    match fs.mtime_ns("../escape") {
+        Err(e) => assert(e == FsErr.InvalidPath),
+        Ok(_) => assert(false),
+    }
+
+    // 4. chmod and verify OS mode bits changed (on POSIX).
+    fs.chmod("renamed.txt", 493) catch { assert(false); return } // 0o755
+    if host_os() != "windows" {
+        let python = env_or("KOVA_TEST_PYTHON", "python3")
+        let full_path = path_join(root_path, "renamed.txt")
+        let check1 = (Cmd.new(python) catch { assert(false); return })
+            .arg("-c")
+            .arg("import os,stat,sys; sys.stdout.write(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))")
+            .arg(full_path)
+            .output_checked() catch { assert(false); return }
+        defer check1.drop()
+        assert_eq(check1.stdout_str() catch { "" }, "0o755")
+
+        fs.chmod("renamed.txt", 420) catch { assert(false); return } // 0o644
+        let check2 = (Cmd.new(python) catch { assert(false); return })
+            .arg("-c")
+            .arg("import os,stat,sys; sys.stdout.write(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))")
+            .arg(full_path)
+            .output_checked() catch { assert(false); return }
+        defer check2.drop()
+        assert_eq(check2.stdout_str() catch { "" }, "0o644")
+    }
+    match fs.chmod("../escape", 420) {
+        Err(e) => assert(e == FsErr.InvalidPath),
+        Ok(_) => assert(false),
+    }
+
+    // 5. remove_all on nested non-empty directory tree and sandbox escape checks.
+    fs.remove_all("sub") catch { assert(false); return }
+    assert(!fs.exists("sub"))
+    assert(!fs.exists("sub/deep/c.txt"))
+    assert(fs.exists("alpha/d.txt"))
+
+    fs.remove_all("z.txt") catch { assert(false); return }
+    assert(!fs.exists("z.txt"))
+
+    match fs.remove_all("../escape") {
+        Err(e) => assert(e == FsErr.InvalidPath),
+        Ok(_) => assert(false),
+    }
+    match fs.remove_all("/tmp") {
+        Err(e) => assert(e == FsErr.InvalidPath),
+        Ok(_) => assert(false),
+    }
+    match fs.remove_all(".") {
+        Err(e) => assert(e == FsErr.InvalidPath),
+        Ok(_) => assert(false),
+    }
+    match fs.remove_all("already_gone") {
+        Err(e) => assert(e == FsErr.NotFound),
+        Ok(_) => assert(false),
+    }
+}
+
+fn create_and_drop_nonempty_temp_dir(parent_root: String) -> String {
+    let td = ScopedTempDir.new(parent_root) catch { assert(false); return "" }
+    let dir_path = td.path()
+    let inner = OsFs.open(dir_path) catch {
+        td.close() catch {}
+        assert(false)
+        return ""
+    }
+    inner.mkdir_all("nested/deeper") catch { assert(false) }
+    inner.write_atomic("nested/deeper/file.txt", "cleanup-on-drop") catch { assert(false) }
+    inner.destroy()
+    // Intentional implicit drop of non-empty ScopedTempDir.
+    return dir_path
+}
+
+@test("std.fs ScopedTempDir close and drop clean up non-empty trees")
+fn test_scoped_temp_dir_nonempty_cleanup() {
+    let base = temp_dir()
+    let parent_fs = OsFs.open(base) catch { assert(false); return }
+    defer parent_fs.destroy()
+
+    // Explicit close() on non-empty temp dir.
+    let td = ScopedTempDir.new(base) catch { assert(false); return }
+    let td_path = td.path()
+    let inner = OsFs.open(td_path) catch {
+        td.close() catch {}
+        assert(false)
+        return
+    }
+    inner.mkdir_all("a/b/c") catch { assert(false); return }
+    inner.write_atomic("a/b/c/hello.txt", "world") catch { assert(false); return }
+    inner.write_atomic("top.txt", "root") catch { assert(false); return }
+    inner.destroy()
+
+    td.close() catch { assert(false); return }
+    // Verify the closed temp dir no longer exists.
+    match OsFs.open(td_path) {
+        Err(e) => assert(e == FsErr.NotFound),
+        Ok(opened) => {
+            opened.destroy()
+            assert(false)
+        },
+    }
+
+    // Implicit Drop on non-empty temp dir.
+    let dropped_path = create_and_drop_nonempty_temp_dir(base)
+    assert(dropped_path != "")
+    match OsFs.open(dropped_path) {
+        Err(e) => assert(e == FsErr.NotFound),
+        Ok(opened) => {
+            opened.destroy()
+            assert(false)
+        },
+    }
+}
+
+@test("std.process Cmd stdin_str, stdin_bytes, env_remove, inherit_stdio, and mut self builders")
+fn test_process_cmd_extensions() {
+    let python = env_or("KOVA_TEST_PYTHON", "python3")
+
+    // 1. stdin_str piping via echo script (and cat on POSIX).
+    let mut pipe_cmd = Cmd.new(python) catch { assert(false); return }
+    pipe_cmd.push_arg("-c")
+    pipe_cmd.push_arg("import sys; data = sys.stdin.read(); sys.stdout.write('GOT:' + data)")
+    pipe_cmd.stdin_str("hello stdin\nsecond line\n")
+    let pipe_out = pipe_cmd.output_checked() catch { assert(false); return }
+    defer pipe_out.drop()
+    assert_eq(pipe_out.stdout_str() catch { "" }, "GOT:hello stdin\nsecond line\n")
+
+    if host_os() != "windows" {
+        let mut cat_cmd = Cmd.new("cat") catch { assert(false); return }
+        cat_cmd.stdin_str("piped to cat!\n")
+        let cat_out = cat_cmd.output_checked() catch { assert(false); return }
+        defer cat_out.drop()
+        assert_eq(cat_out.stdout_str() catch { "" }, "piped to cat!\n")
+    }
+
+    // 2. Large stdin_bytes (>128KB) to verify non-deadlocking concurrent stdin/stdout I/O.
+    let mut big = "0123456789abcdef"
+    let mut round = 0
+    while round < 13 {
+        big = big + big
+        round += 1
+    }
+    // 16 * 2^13 = 131072 bytes (128 KiB)
+    let mut big_cmd = Cmd.new(python) catch { assert(false); return }
+    big_cmd.push_arg("-c")
+    big_cmd.push_arg("import sys; data = sys.stdin.buffer.read(); sys.stdout.buffer.write(data)")
+    big_cmd.stdin_bytes(big.as_bytes())
+    big_cmd.set_max_output_bytes(262144)
+    let big_out = big_cmd.output_checked() catch { assert(false); return }
+    defer big_out.drop()
+    assert_eq(big_out.stdout_len(), 131072)
+    assert_eq(big_out.stdout_str() catch { "" }, big)
+
+    // 3. env_remove clears both inherited and previously set variables.
+    let mut rm_cmd = Cmd.new(python) catch { assert(false); return }
+    rm_cmd.set_env("KOVA_TEST_TEMP_SET", "should_be_removed")
+    rm_cmd.env_remove("KOVA_TEST_TEMP_SET")
+    rm_cmd.env_remove("KOVA_TEST_RE_SET")
+    rm_cmd.set_env("KOVA_TEST_RE_SET", "restored_val")
+    if host_os() != "windows" {
+        rm_cmd.env_remove("HOME")
+    }
+    rm_cmd.push_arg("-c")
+    rm_cmd.push_arg("import os,sys; sys.stdout.write(str('KOVA_TEST_TEMP_SET' in os.environ) + ',' + os.environ.get('KOVA_TEST_RE_SET', '') + ',' + str('HOME' in os.environ))")
+    let rm_out = rm_cmd.output_checked() catch { assert(false); return }
+    defer rm_out.drop()
+    if host_os() != "windows" {
+        assert_eq(rm_out.stdout_str() catch { "" }, "False,restored_val,False")
+        assert(env_get("HOME").is_some())
+    } else {
+        let rm_text = rm_out.stdout_str() catch { "" }
+        assert(rm_text != "")
+    }
+
+    // Invalid env_remove key fails before spawn.
+    let mut bad_rm = Cmd.new(python) catch { assert(false); return }
+    bad_rm.env_remove("BAD=KEY")
+    match bad_rm.status() {
+        Err(e) => assert(e == ProcessErr.InvalidArgument),
+        Ok(_) => assert(false),
+    }
+
+    // 4. inherit_stdio runs cleanly without error.
+    let mut inh_cmd = Cmd.new(python) catch { assert(false); return }
+    inh_cmd.inherit_stdio()
+    inh_cmd.push_arg("-c")
+    inh_cmd.push_arg("raise SystemExit(0)")
+    let inh_code = inh_cmd.status() catch { assert(false); return }
+    assert_eq(inh_code, 0)
+
+    // Partial inherit: stdout_inherit still captures stderr cleanly.
+    let mut partial_cmd = Cmd.new(python) catch { assert(false); return }
+    partial_cmd.stdout_inherit()
+    partial_cmd.push_arg("-c")
+    partial_cmd.push_arg("import sys; sys.stderr.write('err-captured')")
+    let partial_out = partial_cmd.output_checked() catch { assert(false); return }
+    defer partial_out.drop()
+    assert_eq(partial_out.stdout_len(), 0)
+    assert_eq(partial_out.stderr_str() catch { "" }, "err-captured")
+
+    // 5. Conditional mut self arg building + set_cwd + set_timeout.
+    let include_extra = true
+    let skip_flag = false
+    let mut cond_cmd = Cmd.new(python) catch { assert(false); return }
+    let base_args: [2]String = ["-c", "import sys; sys.stdout.write('|'.join(sys.argv[1:]))"]
+    cond_cmd.push_args(base_args[..])
+    if include_extra {
+        cond_cmd.push_arg("enabled")
+    }
+    if skip_flag {
+        cond_cmd.push_arg("disabled")
+    }
+    cond_cmd.push_arg("tail")
+    cond_cmd.set_cwd(".")
+    cond_cmd.set_timeout(Duration.from_secs(10))
+    let cond_out = cond_cmd.output_checked() catch { assert(false); return }
+    defer cond_out.drop()
+    assert_eq(cond_out.stdout_str() catch { "" }, "enabled|tail")
+
+    // 6. Extended path enforces process spawn capability.
+    let previous = unsafe { keel_cap_push_attenuated(CapMask { mask: 0 }) }
+    defer { unsafe { keel_cap_pop(previous) } }
+    let mut denied_cmd = Cmd.new(python) catch { assert(false); return }
+    denied_cmd.stdin_str("nope")
+    denied_cmd.push_arg("-c")
+    denied_cmd.push_arg("raise SystemExit(0)")
+    match denied_cmd.output() {
+        Err(e) => assert(e == ProcessErr.PermissionDenied),
+        Ok(move out) => { out.drop(); assert(false) },
+    }
+}

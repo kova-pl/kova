@@ -50,6 +50,10 @@ static void keel_lock_default_domain(void) {
 void keel_rt_domain_boot(void) {
     keel_lock_default_domain();
     if (!atomic_load_explicit(&g_default_domain_booted, memory_order_relaxed)) {
+#if defined(KOVA_HOT_RELOAD) && !defined(_WIN32) && !defined(KEEL_WASM_MINIMAL)
+        extern void kova_hp_auto_bootstrap(void);
+        kova_hp_auto_bootstrap();
+#endif
 #if !defined(KEEL_WASM_MINIMAL)
         keel_alloc_track_start_from_env();
 #endif
@@ -96,6 +100,10 @@ static KEEL_THREAD_LOCAL keel_cleanup_node_t* g_tls_cleanup_top;
 static KEEL_THREAD_LOCAL keel_isolation_state_t g_tls_isolation;
 
 static keel_cleanup_node_t** cleanup_slot(void) {
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx) return &sl_ctx->cleanup_top;
+#endif
     keel_exec_rec_t* exec = keel_carrier_bound();
     return exec ? keel_carrier_cleanup_slot(exec) : &g_tls_cleanup_top;
 }
@@ -205,11 +213,19 @@ void keel_cleanup_remove(keel_cleanup_node_t* node) {
 }
 
 static keel_scope_stacks_t* current_scopes(void) {
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx) return keel_task_ctx_scopes(sl_ctx);
+#endif
     keel_exec_rec_t* exec = keel_carrier_bound();
     return exec ? keel_carrier_scopes(exec) : &g_tls_scopes;
 }
 
 static keel_isolation_state_t* current_isolation_state(void) {
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx) return &sl_ctx->isolation;
+#endif
     keel_exec_rec_t* exec = keel_carrier_bound();
     return exec ? keel_carrier_isolation(exec) : &g_tls_isolation;
 }
@@ -533,6 +549,7 @@ static _Atomic(keel_chunk_mgr_t*) g_virtual_root_arena;
 
 typedef struct {
     uint64_t generation;
+    _Atomic(uint64_t) published_generation;
     void* state;
     keel_custom_alloc_fn alloc_fn;
     keel_custom_destroy_fn destroy_fn;
@@ -569,10 +586,12 @@ static keel_custom_mem_mgr_t* custom_mem_mgr(const void* handle) {
     uint64_t generation;
     if (!custom_mem_parts(handle, &index, &generation)) return NULL;
     keel_custom_mem_mgr_t* slot = &g_custom_mem_slots[index];
-    lock_custom_mem();
-    const bool valid = slot->live && slot->generation == generation;
-    unlock_custom_mem();
-    return valid ? slot : NULL;
+    /* As before, the owner must outlive every callback. Publish initialized
+     * descriptors once so allocation needs no global table lock. */
+    if (generation == 0 ||
+        atomic_load_explicit(&slot->published_generation, memory_order_acquire) != generation)
+        return NULL;
+    return slot;
 }
 
 int64_t keel_custom_mem_mgr_create(void* state, keel_custom_alloc_fn alloc_fn,
@@ -596,6 +615,7 @@ int64_t keel_custom_mem_mgr_create(void* state, keel_custom_alloc_fn alloc_fn,
     slot->destroy_fn = destroy_fn;
     slot->used_fn = used_fn;
     slot->live = true;
+    atomic_store_explicit(&slot->published_generation, slot->generation, memory_order_release);
     ++g_custom_mem_live;
     const uint64_t handle = (slot->generation << KEEL_CUSTOM_MEM_GEN_SHIFT) |
                             ((uint64_t)index << 1) | KEEL_CUSTOM_MEM_TAG;
@@ -614,6 +634,7 @@ void keel_custom_mem_mgr_destroy(int64_t handle) {
     if (mgr->live && mgr->generation == generation) {
         destroy_fn = mgr->destroy_fn;
         state = mgr->state;
+        atomic_store_explicit(&mgr->published_generation, 0, memory_order_release);
         mgr->live = false;
         mgr->state = NULL;
         mgr->alloc_fn = NULL;
@@ -624,6 +645,16 @@ void keel_custom_mem_mgr_destroy(int64_t handle) {
     }
     unlock_custom_mem();
     if (destroy_fn) destroy_fn(state);
+}
+
+int64_t keel_scope_arena_mem_handle_create(void* state, keel_custom_alloc_fn alloc_fn,
+                                           keel_custom_destroy_fn destroy_fn,
+                                           keel_custom_used_fn used_fn) {
+    return keel_custom_mem_mgr_create(state, alloc_fn, destroy_fn, used_fn);
+}
+
+void keel_scope_arena_mem_handle_destroy(int64_t handle) {
+    keel_custom_mem_mgr_destroy(handle);
 }
 
 int64_t keel_custom_mem_mgr_used(int64_t handle) {
@@ -660,6 +691,15 @@ static void* custom_mem_alloc_aligned(keel_custom_mem_mgr_t* mgr, int64_t size, 
         keel_trap("custom MemManager returned misaligned storage");
     }
     return ptr;
+}
+
+static bool custom_mem_size_representable(size_t value) {
+#if SIZE_MAX > UINT64_C(0x7fffffffffffffff)
+    return value <= (size_t)INT64_MAX;
+#else
+    (void)value;
+    return true;
+#endif
 }
 
 static void* custom_mem_alloc(keel_custom_mem_mgr_t* mgr, int64_t size) {
@@ -725,6 +765,11 @@ void keel_evidence_ctx_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* c
 }
 
 void keel_evidence_ctx_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) { evidence_pop(frame, cleanup); }
+
+void keel_evidence_ctx_pop_if_armed(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) {
+    if (!cleanup || !cleanup->armed) return;
+    evidence_pop(frame, cleanup);
+}
 
 void keel_evidence_err_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup,
                             keel_error_manager_t* mgr) {
@@ -828,8 +873,254 @@ static keel_chunk_mgr_t* virtual_root_arena(void) {
     return existing;
 }
 
+/* ScopeArena's malloc blocks are independent of the aligned runtime arena
+ * pool. Idle storage holds its own links, retained ledger root and finalizer.
+ * No callback runs under the cache registry lock or a shard mutex. */
+enum { POOL_SHARDS = 16, POOL_CLASSES = 3, POOL_SLOTS = 3, POOL_LIMIT = 64 << 20 };
+static const int64_t pool_sizes[] = {65536 + 16, 262144 + 16, 1048576 + 16};
+static const int64_t pool_global_limits[] = {16 << 20, 24 << 20, 24 << 20};
+
+typedef struct scope_idle {
+    struct scope_idle* next;
+    int64_t root;
+    keel_pool_dispose_fn dispose;
+    int64_t bytes;
+} scope_idle_t;
+_Static_assert(offsetof(scope_idle_t, root) == 8, "idle ledger occupies header word 1");
+
+typedef struct scope_cache {
+    struct scope_cache* next;
+    /* Two 64 KiB slots and one 256 KiB slot. A concurrent drain can take
+     * a slot, but only the owner publishes into it. No shared stack/ABA. */
+    _Atomic(scope_idle_t*) slots[POOL_SLOTS];
+} scope_cache_t;
+
+static struct {
+    keel_os_mutex_t lock;
+    scope_idle_t* head[POOL_CLASSES];
+} pool_shards[POOL_SHARDS];
+static keel_os_mutex_t pool_registry_lock;
+static scope_cache_t* pool_caches;
+static _Atomic int64_t g_pool_idle_bytes, pool_tls_bytes, pool_global[POOL_CLASSES];
+static _Atomic int64_t pool_hits, pool_misses, pool_frees;
+
+static unsigned pool_preferred(void) {
+#if defined(_WIN32)
+    uintptr_t id = GetCurrentThreadId();
+#else
+    uintptr_t id = (uintptr_t)pthread_self();
+#endif
+    return (id ^ (id >> 8) ^ (id >> 16)) % POOL_SHARDS;
+}
+
+static bool pool_reserve(_Atomic int64_t* total, int64_t bytes, int64_t cap) {
+    int64_t old = atomic_load(total);
+    while (old <= cap - bytes) {
+        if (atomic_compare_exchange_weak(total, &old, old + bytes)) return true;
+    }
+    return false;
+}
+
+static bool pool_publish_global(scope_idle_t* block, unsigned cls) {
+    if (!pool_reserve(&pool_global[cls], block->bytes, pool_global_limits[cls])) return false;
+    unsigned i = pool_preferred();
+    keel_os_mutex_lock(&pool_shards[i].lock);
+    block->next = pool_shards[i].head[cls];
+    pool_shards[i].head[cls] = block;
+    keel_os_mutex_unlock(&pool_shards[i].lock);
+    return true;
+}
+
+static void pool_dispose_list(scope_idle_t* list) {
+    while (list) {
+        scope_idle_t* next = list->next;
+        atomic_fetch_add(&pool_frees, 1);
+        list->dispose(list->root, (int64_t)(uintptr_t)list, list->bytes);
+        list = next;
+    }
+}
+
+static scope_idle_t* pool_take_slot(scope_cache_t* cache, unsigned slot) {
+    scope_idle_t* block = atomic_exchange(&cache->slots[slot], NULL);
+    if (block) atomic_fetch_sub(&pool_tls_bytes, block->bytes);
+    return block;
+}
+
+static void pool_detach(scope_cache_t* cache, bool migrate, scope_idle_t** retired) {
+    for (unsigned slot = 0; slot < POOL_SLOTS; ++slot) {
+        scope_idle_t* block = pool_take_slot(cache, slot);
+        if (!block || (migrate && pool_publish_global(block, slot == 2))) continue;
+        atomic_fetch_sub(&g_pool_idle_bytes, block->bytes);
+        block->next = *retired;
+        *retired = block;
+    }
+}
+
+static void pool_exit_cache(scope_cache_t* cache) {
+    scope_idle_t* retired = NULL;
+    keel_os_mutex_lock(&pool_registry_lock);
+    scope_cache_t** link = &pool_caches;
+    while (*link != cache) link = &(*link)->next;
+    *link = cache->next;
+    pool_detach(cache, true, &retired);
+    keel_os_mutex_unlock(&pool_registry_lock);
+    free(cache);
+    pool_dispose_list(retired);
+}
+
+static void pool_init_locks(void) {
+    if (!keel_os_mutex_init(&pool_registry_lock)) abort();
+    for (unsigned i = 0; i < POOL_SHARDS; ++i)
+        if (!keel_os_mutex_init(&pool_shards[i].lock)) abort();
+}
+
+#if defined(_WIN32)
+static INIT_ONCE pool_once = INIT_ONCE_STATIC_INIT;
+static DWORD pool_key;
+static void CALLBACK pool_exit(void* arg) {
+    if (FlsGetValue(pool_key) == arg) FlsSetValue(pool_key, NULL);
+    pool_exit_cache(arg);
+}
+static BOOL CALLBACK pool_init(PINIT_ONCE once, PVOID arg, PVOID* ctx) {
+    (void)once; (void)arg; (void)ctx;
+    pool_init_locks();
+    pool_key = FlsAlloc(pool_exit);
+    return TRUE;
+}
+static void pool_ready(void) { InitOnceExecuteOnce(&pool_once, pool_init, NULL, NULL); }
+static scope_cache_t* pool_current(void) { return pool_key == FLS_OUT_OF_INDEXES ? NULL : FlsGetValue(pool_key); }
+static bool pool_attach(scope_cache_t* c) { return pool_key != FLS_OUT_OF_INDEXES && FlsSetValue(pool_key, c); }
+#else
+static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
+static pthread_key_t pool_key;
+static bool pool_has_key;
+static void pool_exit(void* arg) { pool_exit_cache(arg); }
+static void pool_init(void) {
+    pool_init_locks();
+    pool_has_key = pthread_key_create(&pool_key, pool_exit) == 0;
+}
+static void pool_ready(void) { pthread_once(&pool_once, pool_init); }
+static scope_cache_t* pool_current(void) { return pool_has_key ? pthread_getspecific(pool_key) : NULL; }
+static bool pool_attach(scope_cache_t* c) { return pool_has_key && pthread_setspecific(pool_key, c) == 0; }
+#endif
+
+static scope_cache_t* pool_local(void) {
+    scope_cache_t* cache = pool_current();
+    if (cache) return cache;
+    cache = calloc(1, sizeof(*cache));
+    if (!cache || !pool_attach(cache)) {
+        free(cache);
+        return NULL;
+    }
+    keel_os_mutex_lock(&pool_registry_lock);
+    cache->next = pool_caches;
+    pool_caches = cache;
+    keel_os_mutex_unlock(&pool_registry_lock);
+    return cache;
+}
+
+int64_t keel_scope_pool_acquire(int64_t cls) {
+    if ((uint64_t)cls >= POOL_CLASSES) return 0;
+    pool_ready();
+    scope_idle_t* block = NULL;
+    scope_cache_t* cache = pool_current();
+    if (cache && cls < 2) {
+        block = pool_take_slot(cache, cls == 0 ? 0 : 2);
+        if (!block && cls == 0) block = pool_take_slot(cache, 1);
+    }
+    if (!block && atomic_load(&pool_global[cls])) {
+        unsigned start = pool_preferred();
+        for (unsigned n = 0; !block && n < POOL_SHARDS; ++n) {
+            unsigned i = (start + n) % POOL_SHARDS;
+            keel_os_mutex_lock(&pool_shards[i].lock);
+            block = pool_shards[i].head[cls];
+            if (block) pool_shards[i].head[cls] = block->next;
+            keel_os_mutex_unlock(&pool_shards[i].lock);
+        }
+        if (block) atomic_fetch_sub(&pool_global[cls], block->bytes);
+    }
+    if (!block) {
+        atomic_fetch_add(&pool_misses, 1);
+        return 0;
+    }
+    atomic_fetch_sub(&g_pool_idle_bytes, block->bytes);
+    atomic_fetch_add(&pool_hits, 1);
+    return (int64_t)(uintptr_t)block;
+}
+
+/* Prefer evicting shared blocks. Serialize eviction with cache destruction
+ * so a TLS block cannot migrate to a shard we have already scanned. */
+static void pool_trim_to(int64_t target) {
+    if (atomic_load(&g_pool_idle_bytes) <= target) return;
+    pool_ready();
+    scope_idle_t* retired = NULL;
+    keel_os_mutex_lock(&pool_registry_lock);
+    for (unsigned i = 0; i < POOL_SHARDS && atomic_load(&g_pool_idle_bytes) > target; ++i) {
+        keel_os_mutex_lock(&pool_shards[i].lock);
+        for (unsigned cls = 0; cls < POOL_CLASSES; ++cls) {
+            scope_idle_t** head = &pool_shards[i].head[cls];
+            while (*head && atomic_load(&g_pool_idle_bytes) > target) {
+                scope_idle_t* block = *head;
+                *head = block->next;
+                atomic_fetch_sub(&pool_global[cls], block->bytes);
+                atomic_fetch_sub(&g_pool_idle_bytes, block->bytes);
+                block->next = retired;
+                retired = block;
+            }
+        }
+        keel_os_mutex_unlock(&pool_shards[i].lock);
+    }
+    for (scope_cache_t* cache = pool_caches; cache && atomic_load(&g_pool_idle_bytes) > target; cache = cache->next)
+        pool_detach(cache, false, &retired);
+    keel_os_mutex_unlock(&pool_registry_lock);
+    pool_dispose_list(retired);
+}
+
+void keel_scope_pool_release(int64_t cls, int64_t addr, int64_t root, keel_pool_dispose_fn dispose) {
+    if ((uint64_t)cls >= POOL_CLASSES || !addr || !dispose) abort();
+    pool_ready();
+    int64_t bytes = pool_sizes[cls];
+    scope_idle_t* block = (scope_idle_t*)(uintptr_t)addr;
+    *block = (scope_idle_t){NULL, root, dispose, bytes};
+    if (pool_reserve(&g_pool_idle_bytes, bytes, POOL_LIMIT)) {
+        scope_cache_t* cache = cls < 2 ? pool_local() : NULL;
+        if (cache) {
+            for (unsigned slot = cls == 0 ? 0 : 2; slot < (cls == 0 ? 2 : 3); ++slot) {
+                if (atomic_load(&cache->slots[slot])) continue;
+                atomic_fetch_add(&pool_tls_bytes, bytes);
+                atomic_store(&cache->slots[slot], block);
+                return;
+            }
+        }
+        if (pool_publish_global(block, (unsigned)cls)) return;
+        atomic_fetch_sub(&g_pool_idle_bytes, bytes);
+    } else {
+        // Admission at the process ceiling starts a 75% low-water eviction.
+        pool_trim_to(POOL_LIMIT * 3 / 4);
+    }
+    pool_dispose_list(block);
+}
+
+void keel_chunk_pool_drain_all(void) { pool_trim_to(0); }
+
+int64_t keel_scope_pool_stat(int64_t field) {
+    switch (field) {
+        case 0: return atomic_load(&g_pool_idle_bytes);
+        case 1: return atomic_load(&pool_hits);
+        case 2: return atomic_load(&pool_misses);
+        case 3: return atomic_load(&pool_frees);
+        case 4: return atomic_load(&pool_tls_bytes);
+        case 5: return atomic_load(&pool_global[0]) + atomic_load(&pool_global[1]) + atomic_load(&pool_global[2]);
+        default: return 0;
+    }
+}
+
 static void destroy_runtime_roots(keel_domain_t* domain, keel_shutdown_phase_t phase, void* ctx) {
     (void)domain; (void)phase; (void)ctx;
+    pool_ready();
+    keel_chunk_pool_drain_all();
+    scope_cache_t* cache = pool_current();
+    if (cache && pool_attach(NULL)) pool_exit_cache(cache);
     keel_chunk_mgr_dispose(atomic_exchange_explicit(&g_virtual_root_arena, NULL, memory_order_acq_rel));
     if (init_arena_key()) {
         keel_chunk_mgr_t* arena = get_thread_arena();
@@ -866,6 +1157,49 @@ void* keel_mem_current(void) {
     keel_chunk_mgr_t* mgr = keel_current_frame()->mem_mgr;
     if (mgr || current_scopes()->mem_top) return mgr;
     return keel_carrier_is_coroutine() ? virtual_root_arena() : thread_root_arena();
+}
+
+#if INTPTR_MAX == INT64_MAX
+_Static_assert(offsetof(keel_context_frame_t, mem_ledger) == 40,
+               "64-bit keel_context_frame_t.mem_ledger offset must match FRAME_LEDGER");
+#endif
+
+static _Atomic uintptr_t g_mem_ledger_retain_fn;
+static _Atomic uintptr_t g_mem_ledger_release_fn;
+
+uintptr_t keel_mem_ledger_current(void) {
+    const keel_context_frame_t* frame = keel_current_frame();
+    return frame ? frame->mem_ledger : 0;
+}
+
+uintptr_t keel_mem_ledger_swap(uintptr_t next) {
+    keel_context_frame_t* frame = keel_current_frame();
+    if (!frame) return 0;
+    uintptr_t prev = frame->mem_ledger;
+    frame->mem_ledger = next;
+    return prev;
+}
+
+void keel_mem_ledger_register_lifecycle(keel_mem_ledger_ref_fn_t retain_fn,
+                                        keel_mem_ledger_ref_fn_t release_fn) {
+    atomic_store_explicit(&g_mem_ledger_retain_fn, (uintptr_t)retain_fn, memory_order_release);
+    atomic_store_explicit(&g_mem_ledger_release_fn, (uintptr_t)release_fn, memory_order_release);
+}
+
+uintptr_t keel_mem_ledger_retain_current(void) {
+    uintptr_t cur = keel_mem_ledger_current();
+    if (!cur) return 0;
+    keel_mem_ledger_ref_fn_t fn =
+        (keel_mem_ledger_ref_fn_t)atomic_load_explicit(&g_mem_ledger_retain_fn, memory_order_acquire);
+    if (fn) fn(cur);
+    return cur;
+}
+
+void keel_mem_ledger_release(uintptr_t ledger) {
+    if (!ledger) return;
+    keel_mem_ledger_ref_fn_t fn =
+        (keel_mem_ledger_ref_fn_t)atomic_load_explicit(&g_mem_ledger_release_fn, memory_order_acquire);
+    if (fn) fn(ledger);
 }
 
 void keel_mem_push(void* mgr) {
@@ -912,6 +1246,9 @@ void* keel_mem_scoped_alloc(void* arena, size_t size, size_t align) {
     if (keel_mem_handle_is_custom(arena)) {
         keel_custom_mem_mgr_t* custom = custom_mem_mgr(arena);
         if (!custom) keel_trap("invalid custom MemManager handle");
+        if (!custom_mem_size_representable(size) || !custom_mem_size_representable(align)) {
+            return NULL;
+        }
         return custom_mem_alloc_aligned(custom, size == 0 ? 8 : (int64_t)size,
                                         align == 0 ? 16 : (int64_t)align);
     }
@@ -932,6 +1269,7 @@ char* keel_rt_alloc_cstr(size_t len) {
     if (keel_mem_handle_is_custom(arena)) {
         keel_custom_mem_mgr_t* custom = custom_mem_mgr(arena);
         if (!custom) keel_trap("invalid custom MemManager handle");
+        if (!custom_mem_size_representable(len + 1)) return NULL;
         return custom_mem_alloc(custom, (int64_t)(len + 1));
     }
     return keel_chunk_mgr_alloc_bytes((keel_chunk_mgr_t*)arena, len + 1);
@@ -1002,6 +1340,8 @@ int64_t keel_file_exists(const char* path) {
     return 1;
 }
 
+// Return nonempty data in the active scope, or caller-owned storage
+// outside a scope. Missing and empty files still use the empty sentinel.
 const char* keel_read_file(const char* path) {
     if (!path) return "";
     FILE* f = fopen(path, "rb");
@@ -1009,7 +1349,7 @@ const char* keel_read_file(const char* path) {
     if (fseek(f, 0, SEEK_END) == 0) {
         long sz = ftell(f);
         if (sz > 0 && fseek(f, 0, SEEK_SET) == 0) {
-            char* buf = (char*)malloc((size_t)sz + 1);
+            char* buf = keel_rt_alloc_cstr((size_t)sz);
             if (!buf) { fclose(f); return ""; }
             size_t n = fread(buf, 1, (size_t)sz, f);
             buf[n] = '\0';
@@ -1041,7 +1381,13 @@ const char* keel_read_file(const char* path) {
         return "";
     }
     buf[len] = '\0';
-    return buf;
+    /* realloc needs a heap buffer. Publish only the completed read into
+     * the scope, including when the file length could not be probed. */
+    if (!keel_mem_has_scoped_arena()) return buf;
+    char* result = keel_rt_alloc_cstr(len);
+    if (result) memcpy(result, buf, len + 1);
+    free(buf);
+    return result ? result : "";
 }
 
 int64_t keel_write_file(const char* path, const char* content) {
@@ -1147,6 +1493,9 @@ const char* keel_path_realpath(const char* path) {
     return result ? result : "";
 }
 
+// Like keel_fs_os_temp_dir, the returned name lives in the current memory
+// scope. Without one, a successful result remains caller-owned. Removing
+// the directory is a separate responsibility in both cases.
 const char* keel_make_temp_dir(const char* prefix) {
     if (!prefix) prefix = "";
     if (strpbrk(prefix, "/\\")) return "";
@@ -1173,9 +1522,9 @@ const char* keel_make_temp_dir(const char* prefix) {
     if (!created) return "";
 
     const int size = host_utf8_size(path);
-    char* result = size ? malloc((size_t)size) : NULL;
+    char* result = size ? keel_rt_alloc_cstr((size_t)size - 1) : NULL;
     if (!result || !host_utf8_write(path, result, size)) {
-        free(result);
+        if (!keel_mem_has_scoped_arena()) free(result);
         RemoveDirectoryW(path);
         return "";
     }
@@ -1190,11 +1539,11 @@ const char* keel_make_temp_dir(const char* prefix) {
     const size_t suffix_space = sizeof("/XXXXXX");
     if (root_len > SIZE_MAX - suffix_space || prefix_len > SIZE_MAX - suffix_space - root_len) return "";
     const size_t path_size = root_len + prefix_len + suffix_space;
-    char* path = (char*)malloc(path_size);
+    char* path = keel_rt_alloc_cstr(path_size - 1);
     if (!path) return "";
     snprintf(path, path_size, "%s%s%sXXXXXX", root, sep, prefix);
     if (mkdtemp(path)) return path;
-    free(path);
+    if (!keel_mem_has_scoped_arena()) free(path);
     return "";
 #endif
 }

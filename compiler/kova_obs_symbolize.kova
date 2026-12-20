@@ -1,0 +1,106 @@
+package kova_stage1
+
+import stage1.storage.bytes.{DomainBytes}
+import kova_obs_sidecar.{KovaObsSymLayout, kova_obs_sidecar_layout, kova_obs_rva_row}
+import kova_obs_core.{KovaObsIdentity, kova_obs_wire_identity}
+import std.mem.buffer.{buffer_slice}
+import kova_obs_symbol_store.{kova_obs_match}
+import kova_obs_cards.{kova_obs_sensitive}
+import std.text.{byte_at, byte_len, byte_slice, replace_all, starts_with, contains}
+
+pub struct KovaObsSymbolResult { pub status: String, pub loc: String = "", pub fn_name: String = "", }
+
+// Borrows the immutable sidecar. Validate once, then use offsets directly.
+pub struct KovaObsSymbols {
+    data: DomainBytes, layout: KovaObsSymLayout,
+}
+
+// The validated symbol view retains the client buffer handle. No borrowed
+// slices escape into the lookup table or the shared decoder.
+fn kova_obs_wire_word(data: DomainBytes, offset: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    for i in 0..width {
+        let byte = data.at(offset + width - i - 1) ?? 0
+        value = (value << 8) | builtin.to[u64](byte)
+    }
+    return value
+}
+
+fn kova_obs_index(data: DomainBytes, at: i64) -> i64 {
+    return builtin.lossy_to[i64](kova_obs_wire_word(data,at,4))
+}
+
+pub fn kova_obs_read_symbols(data: DomainBytes, key: KovaObsIdentity) -> Result[KovaObsSymbols, String] {
+    if data.len() < 80 { return Err("unsupported_format") }
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(data.as_mut_ptr())) }
+    let [..wire] = buffer_slice[u8](address,data.len())
+    let layout = kova_obs_sidecar_layout(wire) catch { return Err("unsupported_format") }
+    let actual = kova_obs_wire_identity(wire,10,16)?
+    kova_obs_match(key,actual)?
+    return Ok(KovaObsSymbols { data: data, layout: layout })
+}
+
+fn kova_obs_symbol_string(v: KovaObsSymbols, at: i64) -> Result[String,String] {
+    let start = v.layout.strings + kova_obs_index(v.data,at)
+    let size = kova_obs_index(v.data,at+4)
+    if size > 2048 { return Ok("[REDACTED]") }
+    let bytes = v.data.slice_owned(start,start+size) catch { return Err("unsupported_format") }
+    defer bytes.drop()
+    let value = bytes.to_str() catch { return Err("unsupported_format") }
+    return Ok(value)
+}
+
+fn kova_obs_display(value: String, limit: i64) -> String {
+    if kova_obs_sensitive(value) { return "[REDACTED]" }
+    let path = replace_all(value,"\\","/")
+    let n = byte_len(path)
+    let mut start = 0
+    if starts_with(path,"/") || (n >= 2 && byte_at(path,1) == 58) {
+        start = n
+        while start > 0 && byte_at(path,start-1) != 47 { start -= 1 }
+    } else {
+        if contains(path,":/") { return "[REDACTED]" }
+        for root in ["Users/", "home/"] {
+            if starts_with(path,root) || contains(path,"/" + root) { return "[REDACTED]" }
+        }
+    }
+    for i in start..n { if byte_at(path,i) < 32 { return "[REDACTED]" } }
+    if n-start <= limit { return byte_slice(path,start,n) }
+    let mut end = start+limit
+    while end > start && (byte_at(path,end) & 192) == 128 { end -= 1 }
+    return byte_slice(path,start,end)
+}
+
+pub fn kova_obs_location(path: String, name: String, line: u64, col: u64) -> KovaObsSymbolResult {
+    let suffix = if line == 0 { "" } else if col == 0 { f":{line}" } else { f":{line}:{col}" }
+    let file = kova_obs_display(path,160-byte_len(suffix))
+    let function = kova_obs_display(name,96)
+    if file == "" && function == "" { return KovaObsSymbolResult { status: "debug_info_missing" } }
+    return KovaObsSymbolResult { status: "resolved", loc: if file == "" { "" } else { file + suffix }, fn_name: function }
+}
+
+fn kova_obs_symbol_row(v: KovaObsSymbols, at: i64, direct: bool) -> KovaObsSymbolResult {
+    let file = kova_obs_symbol_string(v,v.layout.files+8*kova_obs_index(v.data,at)) catch reason {
+        return KovaObsSymbolResult { status: reason }
+    }
+    let name = kova_obs_symbol_string(v,v.layout.functions+8*kova_obs_index(v.data,at+4)) catch reason {
+        return KovaObsSymbolResult { status: reason }
+    }
+    let col = if direct { kova_obs_wire_word(v.data,at+12,4) } else { 0 }
+    return kova_obs_location(file,name,kova_obs_wire_word(v.data,at+8,4),col)
+}
+
+pub fn kova_obs_symbolize(v: KovaObsSymbols, loc_id: u32) -> KovaObsSymbolResult {
+    if loc_id == 0 { return KovaObsSymbolResult { status: "location_missing" } }
+    if loc_id < 0x80000000 {
+        let at = 80 + (builtin.to[i64](loc_id)-1)*20
+        if at < v.layout.rvas { return kova_obs_symbol_row(v,at,true) }
+    } else {
+        let address = unsafe { builtin.lossy_to[i64](builtin.addr(v.data.as_mut_ptr())) }
+        let [..wire] = buffer_slice[u8](address,v.data.len())
+        if let Some(at) = kova_obs_rva_row(wire,v.layout,loc_id & 0x7fffffff) {
+            return kova_obs_symbol_row(v,at,false)
+        }
+    }
+    return KovaObsSymbolResult { status: "address_unmapped" }
+}

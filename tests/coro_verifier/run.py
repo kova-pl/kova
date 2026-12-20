@@ -4,10 +4,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
-import time
 
 
 HERE = Path(__file__).resolve().parent
@@ -37,11 +37,18 @@ def harness(compiler, work, opt):
             launch = ("/bin/sh", "-c", 'ulimit -S -s "$1" || exit\nshift\nexec "$@"',
                       "sh", str(stack // 1024))
     sources = work / "sources"
-    compiler = Path(compiler)
-    run(sys.executable, ROOT / "tests" / "stage_stage1_test_harness.py",
-        "--stage1-compiler", compiler, sources, HERE / "harness.kova")
+    run(sys.executable, ROOT / "tests" / "stage_stage1_test_harness.py", sources, HERE / "harness.kova")
     env = os.environ.copy()
-    staged_compiler = sources / "bin" / compiler.name
+    # Run the compiler from the staged distribution so that its bundled
+    # dependencies have the same annotation privileges as an installed SDK.
+    compiler = Path(compiler)
+    staged_bin = sources / "bin"
+    staged_bin.mkdir()
+    staged_compiler = staged_bin / compiler.name
+    shutil.copy2(compiler, staged_compiler)
+    for library in compiler.parent.glob("*llvm_bridge*"):
+        if library.is_file():
+            shutil.copy2(library, staged_bin / library.name)
     env.update(KEEL_SOURCE_ROOT=str(sources), KEEL_INSTALLED_ROOT=str(sources),
                KEEL_STD_DIR=str(sources / "std"), KOVA_STD_DIR=str(sources / "std"))
     # Keep the low-memory defaults unless the runner supplies its own budget.
@@ -63,21 +70,15 @@ def noop_verifier_gate(compiler, work, env, opt):
         encoding="utf-8")
     (project / "src" / "main.kova").write_text(
         "package noop_gate\nimport leaf\npub fn main() -> i64 { return value() }\n", encoding="utf-8")
-    # Keep background GC from taking the exclusive cache lock between builds.
-    cache = str(work / "cas")
+    cache = str(work / "noop-cache")
     env = dict(env, KEEL_CACHE_ACCEL="1", KEEL_FRONTEND_CACHE="1", KEEL_NOOP_FASTPATH="1",
                KEEL_CGU_CACHE="1", KEEL_CGU_COUNT="", KEEL_NO_CACHE="0", KEEL_CACHE_DIR=cache,
-               KOVA_CACHE_DIR=cache, KOVA_CACHE_GC_INTERVAL_SECONDS="disabled",
                KEEL_GLOBAL_CACHE_DIR=cache, KEEL_LOCAL_CACHE_DIR="", KOVA_LOCAL_CACHE_DIR="",
                KEEL_DEBUG_FRONTEND="1", CI="")
     exe = project / ("program.exe" if os.name == "nt" else "program")
     args = (compiler, "build", ".", f"-O{opt}", "--timings", "--format=json", "-o", exe)
 
     def timings(setting, ci=""):
-        if os.name == "nt":
-            # hno_track_file refuses to publish a memo for inputs changed on
-            # the same GetSystemTimeAsFileTime tick as the build started.
-            time.sleep(0.025)
         result = run(*args, cwd=project, env=dict(env, KEEL_VERIFY_MIDEND=setting, CI=ci))
         return json.loads(result.stdout.splitlines()[-1]), result.stderr
 
@@ -117,21 +118,12 @@ def cached_callee(compiler, work, env, opt, scalar_view):
     args = (compiler, "build", project, f"-O{opt}", "-o", exe)
     run(*args, cwd=project, env=env)
     leaf.write_text(prefix + "{ unsafe { keel_coro_yield() } }\n", encoding="utf-8")
-    # std.mem brings in generic trait impls, so the arena case requires a
-    # full reload. A failed reload leaves the last successful entry intact.
-    fallback = "previous entry cannot patch @project/src/leaf/leaf.kova"
-    events = (fallback, fallback) if scalar_view else (
-        "package patch candidate: leaf", "whole-program frontend cache hit",
-    )
-    for event in events:
-        result = run(*args, cwd=project, env=env, expected=1)
-        assert event in result.stderr, result.stderr
-        assert "[E0912]" in result.stderr, result.stderr
-        assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
-    if scalar_view:
-        leaf.write_text(prefix + "{}\n", encoding="utf-8")
-        result = run(*args, cwd=project, env=env)
-        assert "whole-program frontend cache hit" in result.stderr, result.stderr
+    result = run(*args, cwd=project, env=env, expected=1)
+    assert "package patch candidate: leaf" in result.stderr, result.stderr
+    assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
+    result = run(*args, cwd=project, env=env, expected=1)
+    assert "whole-program frontend cache hit" in result.stderr, result.stderr
+    assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
 
 
 def public(compiler, work, opt):
@@ -148,8 +140,8 @@ def public(compiler, work, opt):
     ir = run(compiler, "check", source, "-O0", "--coro-mode=stackless",
              "--verify-llvm", "--emit-llvm", env=env).stdout
     assert re.search(r"^define .* @keel_fn_shared\(", ir, re.M), "missing native shared entry"
-    assert re.search(r"^define .* @keel_fn_shared\.sl\(", ir, re.M), "missing resumable shared entry"
-    assert "@keel_fn_leaf.sl" not in ir, "NoSuspend leaf acquired a coroutine entry"
+    assert re.search(r'^define .* @"?keel_fn_shared\$sl_init"?\(', ir, re.M), "missing resumable shared entry"
+    assert "keel_fn_leaf$sl_init" not in ir, "NoSuspend leaf acquired a coroutine entry"
     run(compiler, "build", FIXTURES / "coro_dual_entry_borrow_before.kova",
         *flags, "--verify-llvm", "-o", exe, env=env)
     run(exe)
@@ -197,7 +189,7 @@ def public(compiler, work, opt):
 
 if __name__ == "__main__":
     command, compiler = sys.argv[1:]
-    with tempfile.TemporaryDirectory(prefix="keel-coro-verifier-", ignore_cleanup_errors=os.name == "nt") as directory:
+    with tempfile.TemporaryDirectory(prefix="keel-coro-verifier-") as directory:
         work = Path(directory)
         if command == "harness" or command == "harness_2":
             harness(compiler, work, "2" if command == "harness_2" else "0")

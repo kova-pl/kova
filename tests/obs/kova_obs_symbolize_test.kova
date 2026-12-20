@@ -1,0 +1,210 @@
+import std.fs.{ScopedTempFile}
+import std.bytes.{Bytes}
+import std.mem.buffer.{buffer_slice}
+import std.process.{Cmd}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.kova_obs_symbolize.{kova_obs_read_symbols, kova_obs_symbolize, kova_obs_location}
+import std.text.{byte_len, contains}
+import stage1.kova_obs_symbol_store.{KovaObsCandidate, kova_obs_candidates, kova_obs_match}
+import stage1.kova_obs_core.{KovaObsIdentity, KovaObsRecord, kova_obs_decode, kova_obs_header}
+import std.collections.{Vec}
+
+@test
+fn kova_obs_precedence() {
+    let key = KovaObsIdentity { machine: 1, kind: 1, id: "0102" }
+    let roots = ["first","second"]
+    let mut paths = Vec[KovaObsCandidate].new()
+    defer paths.drop()
+    kova_obs_candidates(mut paths,key,"a.kobs","file:only",roots[0..2],"env",":","")
+    assert(paths.len() == 1 && paths.index_get(0).path == "only")
+    let mut auto = Vec[KovaObsCandidate].new()
+    defer auto.drop()
+    kova_obs_candidates(mut auto,key,"a.kobs","auto",roots[0..2],"third:fourth",":","[{\"build_id_kind\":1,\"machine\":1,\"build_id_hex\":\"0102\",\"exe_path\":\"a\",\"kova_sym_path\":\"indexed\",\"debug_path\":\"\"}]")
+    assert(auto.index_get(0).path == "first/elf/0102/image.kova_sym")
+    assert(auto.index_get(2).path == "first/.build-id/01/02.debug")
+    assert(auto.index_get(3).path == "second/elf/0102/image.kova_sym")
+    assert(auto.index_get(6).path == "third/elf/0102/image.kova_sym")
+    assert(auto.index_get(9).path == "fourth/elf/0102/image.kova_sym")
+    assert(auto.index_get(12).path == "indexed" && auto.index_get(13).path == "a.kova_sym")
+    for other in [KovaObsIdentity { machine: 1, kind: 2, id: "0102" },
+        KovaObsIdentity { machine: 1, kind: 1, id: "010200" },
+        KovaObsIdentity { machine: 1, kind: 1, id: "0103" },
+        KovaObsIdentity { machine: 2, kind: 1, id: "0102" }] {
+        let Err(reason) = kova_obs_match(key,other) else { assert(false); return }
+        assert(reason == "build_id_mismatch")
+    }
+}
+
+fn kova_obs_write(data: DomainBytes, at: i64, width: i64, mut x: u64) {
+    for i in 0..width {
+        data.set(at+i,builtin.lossy_to[u8](x)) catch { assert(false); return }
+        x >>= 8
+    }
+}
+
+fn kova_obs_capture_fixture() -> DomainBytes {
+    let d = DomainBytes.new()
+    for _ in 0..256 { d.push_byte(0) catch { assert(false); return d } }
+    kova_obs_write(d,0,8,0x0080000253424f4b)
+    kova_obs_write(d,8,4,0x02010001)
+    kova_obs_write(d,12,4,2)
+    kova_obs_write(d,24,2,0x0201)
+    kova_obs_write(d,56,8,1000000000)
+    kova_obs_write(d,64,8,6)
+    kova_obs_write(d,72,8,10)
+    kova_obs_write(d,108,4,4)
+    kova_obs_write(d,112,8,3)
+    kova_obs_write(d,120,2,32)
+    // Sequence 3,4,5 occupies physical slots 3,0,1. Slot 2 is spare.
+    kova_obs_write(d,224,4,0xefffffff)
+    kova_obs_write(d,228,2,0x1003)
+    kova_obs_write(d,236,4,1)
+    kova_obs_write(d,132,2,1)
+    kova_obs_write(d,144,8,0x100000010)
+    kova_obs_write(d,160,4,5)
+    kova_obs_write(d,164,2,0x4001)
+    kova_obs_write(d,172,4,0x80000020)
+    kova_obs_write(d,184,8,0xffffffffffffffff)
+    return d
+}
+
+@test
+fn kova_obs_epoch() {
+    let data = kova_obs_capture_fixture()
+    defer data.drop()
+    let mut events = Vec[KovaObsRecord].new()
+    defer events.drop()
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(data.as_mut_ptr())) }
+    let [..wire] = buffer_slice[u8](address,data.len())
+    let Ok(h) = kova_obs_decode(wire,mut events) else { assert(false); return }
+    assert(h.first_seq == 3 && events.len() == 3 && h.identity.id == "0102")
+    assert(events.index_get(0).ticks == 0xf0000009 && events.index_get(0).loc_id == 1)
+    assert(events.index_get(1).ticks == 0x100000010 && events.index_get(2).ticks == 0x100000015)
+    assert(events.index_get(2).loc_id == 0x80000020 && events.index_get(2).arg1 == 0xffffffffffffffff)
+    for at in [0,4,6,11,12,26,108,120] {
+        let saved = data.at(at) ?? 0
+        kova_obs_write(data,at,1,255)
+        assert(kova_obs_header(wire).is_err())
+        kova_obs_write(data,at,1,builtin.to[u64](saved))
+    }
+    kova_obs_write(data,4,1,1)
+    assert(kova_obs_header(wire).is_err())
+}
+
+fn kova_obs_sidecar_fixture() -> DomainBytes {
+    let d = DomainBytes.new()
+    for _ in 0..156 { d.push_byte(0) catch { assert(false); return d } }
+    kova_obs_write(d,0,8,0x31304d5953564f4b)
+    kova_obs_write(d,8,8,0x020100010001)
+    kova_obs_write(d,16,2,0x0201)
+    let file = "/home/example/src/main.kova"
+    let mut at = 48
+    for x in [1,2,1,1,4+byte_len(file),0,0,0, 0,0,42,7,0,
+        16,24,0,0,50, 32,40,0,0,60, 0,4,4,byte_len(file)] {
+        kova_obs_write(d,at,4,builtin.lossy_to[u64](x))
+        at += 4
+    }
+    d.append_str("work" + file) catch { assert(false); return d }
+    return d
+}
+
+@test
+fn kova_obs_lookup() {
+    let data = kova_obs_sidecar_fixture()
+    defer data.drop()
+    let key = KovaObsIdentity { machine: 1, kind: 1, id: "0102" }
+    let Ok(v) = kova_obs_read_symbols(data,key) else { assert(false); return }
+    assert(kova_obs_symbolize(v,0).status == "location_missing")
+    let direct = kova_obs_symbolize(v,1)
+    assert(direct.loc == "main.kova:42:7" && direct.fn_name == "work")
+    assert(kova_obs_symbolize(v,2).status == "address_unmapped")
+    assert(kova_obs_symbolize(v,0x80000017).loc == "main.kova:50")
+    assert(kova_obs_symbolize(v,0x80000018).status == "address_unmapped")
+    assert(kova_obs_symbolize(v,0x80000020).loc == "main.kova:60")
+    assert(kova_obs_symbolize(v,0x80000028).status == "address_unmapped")
+    kova_obs_write(data,120,4,23)
+    assert(kova_obs_read_symbols(data,key).is_err())
+    kova_obs_write(data,120,4,32)
+    kova_obs_write(data,18,1,1)
+    assert(kova_obs_read_symbols(data,key).is_err())
+    let safe = kova_obs_location("C:\\private\\app.kova","Api-Key:PLAINTEXT",4,0)
+    assert(kova_obs_location("Users/example/code.kova","work",0,0).loc == "[REDACTED]")
+    assert(safe.loc == "app.kova:4" && safe.fn_name == "[REDACTED]")
+    let mut long = ""
+    for _ in 0..80 { long = long + "界" }
+    let bounded = kova_obs_location(long,long,10,1)
+    assert(byte_len(bounded.loc) <= 160 && byte_len(bounded.fn_name) <= 96 && contains(bounded.loc,":10:1"))
+}
+
+fn kova_obs_fixture_file(file: ScopedTempFile, data: DomainBytes) {
+    let mut out = Bytes.new()
+    defer out.drop()
+    for i in 0..data.len() { out.push_byte(data.at(i) ?? 0) catch { assert(false); return } }
+    file.write_bytes_atomic(mut out) catch { assert(false); return }
+}
+
+fn kova_obs_command(args: []String, ok: bool, expected: String) {
+    let cmd = Cmd.new("./build/kova") catch { assert(false); return }
+    let mut values = Vec[String].new()
+    defer values.drop()
+    for arg in args { values.push(arg) }
+    let out = cmd.arg("obs").args(values).output() catch { assert(false); return }
+    defer out.drop()
+    let text = if out.success() { out.stdout_str() catch { "" } } else { out.stderr_str() catch { "" } }
+    assert_msg(out.success() == ok && contains(text,expected),text)
+    assert(!contains(text,"/home/") && !contains(text,"PLAINTEXT"))
+}
+
+@test
+fn kova_obs_offline_commands() {
+    let capture = ScopedTempFile.new(".") catch { assert(false); return }
+    defer capture.close()
+    let sidecar = ScopedTempFile.new(".") catch { assert(false); return }
+    defer sidecar.close()
+    let d = kova_obs_capture_fixture()
+    defer d.drop()
+    let s = kova_obs_sidecar_fixture()
+    defer s.drop()
+    kova_obs_fixture_file(capture,d)
+    kova_obs_fixture_file(sidecar,s)
+    let path = capture.relative_path()
+    let file = sidecar.relative_path()
+    kova_obs_command(["inspect",path,"--format","json"],true,"\"first_seq\":3")
+    kova_obs_command(["decode",path,"--symbols",file,"--format","jsonl"],true,"\"loc\":\"main.kova:60\"")
+    kova_obs_command(["decode",path,"--symbols","off","--symbol-store","one","--symbol-store","two"],true,"ticks=4294967317")
+    kova_obs_command(["verify",path,"--symbols",file],true,"verified")
+    kova_obs_command(["verify",path],false,"requires --symbols")
+    let arg = "file:"+path
+    kova_obs_command(["incident","--capture",arg,"--symbols","file:"+file,"--format","agent"],true,"main.kova:60")
+    kova_obs_write(d,164,2,0x1002)
+    kova_obs_write(d,176,8,15000)
+    kova_obs_fixture_file(capture,d)
+    kova_obs_command(["diff","--operation","read","--capture",arg,"--symbols","file:"+file,"--json"],true,"\"fn\":\"work\"")
+    kova_obs_write(d,164,2,0x2001)
+    kova_obs_write(d,176,8,0x100000002)
+    kova_obs_write(d,184,8,0x100000001)
+    kova_obs_fixture_file(capture,d)
+    kova_obs_command(["memory","--arena","1","--capture",arg,"--symbols","file:"+file,"--json"],true,"main.kova:60")
+    kova_obs_command(["memory","--capture",arg,"--symbols","off","--json"],true,"\"borrow_b\":4294967297")
+    kova_obs_write(s,10,2,2)
+    kova_obs_fixture_file(sidecar,s)
+    kova_obs_command(["verify",path,"--symbols",file],false,"build_id_mismatch")
+    kova_obs_command(["decode",path,"--symbols","file:"+file],false,"build_id_mismatch")
+}
+
+@test
+fn kova_obs_native_paths() {
+    let empty = Vec[String].new()
+    defer empty.drop()
+    let mut paths = Vec[KovaObsCandidate].new()
+    defer paths.drop()
+    let pe = KovaObsIdentity { machine: 2, kind: 3, id: "00112233445566778899aabbccddeeff0a000000" }
+    kova_obs_candidates(mut paths,pe,"app.kobs","auto",empty.as_slice(),"root;second",";","")
+    assert(paths.index_get(0).path == "root/pe/00112233445566778899aabbccddeeff-a/image.kova_sym")
+    assert(paths.index_get(2).path == "root/app.pdb/00112233445566778899AABBCCDDEEFFA/app.pdb")
+    let mut mac = Vec[KovaObsCandidate].new()
+    defer mac.drop()
+    let macho = KovaObsIdentity { machine: 1, kind: 2, id: "00112233445566778899aabbccddeeff" }
+    kova_obs_candidates(mut mac,macho,"app.kobs","auto",empty.as_slice(),"root",":","")
+    assert(mac.index_get(3).path == "root/app.dSYM/Contents/Resources/DWARF/app")
+}

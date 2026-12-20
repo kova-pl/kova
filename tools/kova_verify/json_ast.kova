@@ -4,7 +4,8 @@
 package kova_verify
 
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import std.json.{JsonCursor}
+import scratch_list.{ScratchList}
 import std.fmt.{fmt_i64}
 
 pub const J_NULL: i64 = 0
@@ -15,13 +16,13 @@ pub const J_ARR: i64 = 4
 pub const J_OBJ: i64 = 5
 
 pub struct JsonArena {
-    pub kinds: Vec[i64],
-    pub ints: Vec[i64],
-    pub strs: Vec[String],
-    pub child_start: Vec[i64],
-    pub child_count: Vec[i64],
-    pub edge_keys: Vec[String],
-    pub edge_nodes: Vec[i64],
+    pub kinds: ScratchList[i64],
+    pub ints: ScratchList[i64],
+    pub strs: ScratchList[String],
+    pub child_start: ScratchList[i64],
+    pub child_count: ScratchList[i64],
+    pub edge_keys: ScratchList[String],
+    pub edge_nodes: ScratchList[i64],
     pub root: i64,
 }
 
@@ -29,6 +30,7 @@ pub fn str_byte(s: String, idx: i64) -> i64 {
     return builtin.to[i64](s[idx])
 }
 
+@io
 pub fn str_sub(s: String, start: i64, end_idx: i64) -> String {
     let n = s.len()
     let lo = if start < 0 { 0 } else { start }
@@ -36,7 +38,7 @@ pub fn str_sub(s: String, start: i64, end_idx: i64) -> String {
     if lo >= hi {
         return ""
     }
-    let buf = Bytes.with_capacity(hi - lo) catch { return "" }
+    let mut buf = Bytes.try_with_capacity(hi - lo) catch { return "" }
     let mut i = lo
     while i < hi {
         buf.push_byte(s[i]) catch {}
@@ -50,6 +52,7 @@ pub fn str_sub(s: String, start: i64, end_idx: i64) -> String {
     return out
 }
 
+@io
 pub fn str_trim(s: String) -> String {
     let n = s.len()
     let mut lo = 0
@@ -127,45 +130,11 @@ pub fn str_contains(s: String, needle: String) -> bool {
     return false
 }
 
-pub fn json_escape(s: String) -> String {
-    let buf = Bytes.with_capacity(s.len() + 8) catch { return "\"\"" }
-    buf.push_byte(builtin.truncate[u8](34)) catch {}
-    let mut i = 0
-    while i < s.len() {
-        let b = str_byte(s, i)
-        if b == 34 {
-            buf.push_byte(builtin.truncate[u8](92)) catch {}
-            buf.push_byte(builtin.truncate[u8](34)) catch {}
-        } else if b == 92 {
-            buf.push_byte(builtin.truncate[u8](92)) catch {}
-            buf.push_byte(builtin.truncate[u8](92)) catch {}
-        } else if b == 10 {
-            buf.push_byte(builtin.truncate[u8](92)) catch {}
-            buf.push_byte(builtin.truncate[u8](110)) catch {}
-        } else if b == 13 {
-            buf.push_byte(builtin.truncate[u8](92)) catch {}
-            buf.push_byte(builtin.truncate[u8](114)) catch {}
-        } else if b == 9 {
-            buf.push_byte(builtin.truncate[u8](92)) catch {}
-            buf.push_byte(builtin.truncate[u8](116)) catch {}
-        } else {
-            buf.push_byte(s[i]) catch {}
-        }
-        i += 1
-    }
-    buf.push_byte(builtin.truncate[u8](34)) catch {}
-    let out = buf.to_str() catch {
-        buf.destroy()
-        return "\"\""
-    }
-    buf.destroy()
-    return out
-}
-
+@io
 pub fn strip_outer_quotes(raw: String) -> String {
     let t = str_trim(raw)
     if t.len() >= 2 && str_byte(t, 0) == 34 && str_byte(t, t.len() - 1) == 34 {
-        let buf = Bytes.with_capacity(t.len()) catch { return str_sub(t, 1, t.len() - 1) }
+        let mut buf = Bytes.try_with_capacity(t.len()) catch { return str_sub(t, 1, t.len() - 1) }
         let mut i = 1
         let end_i = t.len() - 1
         while i < end_i {
@@ -195,6 +164,7 @@ pub fn strip_outer_quotes(raw: String) -> String {
     return t
 }
 
+@io
 pub fn fnv1a_64_hex(s: String) -> String {
     let mut h: u64 = 14695981039346656037
     let prime: u64 = 1099511628211
@@ -204,7 +174,7 @@ pub fn fnv1a_64_hex(s: String) -> String {
         i += 1
     }
     let hex_chars = "0123456789abcdef"
-    let buf = Bytes.with_capacity(16) catch { return "0000000000000000" }
+    let mut buf = Bytes.try_with_capacity(16) catch { return "0000000000000000" }
     let mut shift: i64 = 60
     while shift >= 0 {
         let nib = builtin.bitcast[i64]((h >> builtin.bitcast[u64](shift)) & 15)
@@ -226,13 +196,13 @@ struct JCursor {
 
 fn j_new_arena() -> JsonArena {
     return JsonArena {
-        kinds: Vec[i64].create(),
-        ints: Vec[i64].create(),
-        strs: Vec[String].create(),
-        child_start: Vec[i64].create(),
-        child_count: Vec[i64].create(),
-        edge_keys: Vec[String].create(),
-        edge_nodes: Vec[i64].create(),
+        kinds: ScratchList[i64].create(),
+        ints: ScratchList[i64].create(),
+        strs: ScratchList[String].create(),
+        child_start: ScratchList[i64].create(),
+        child_count: ScratchList[i64].create(),
+        edge_keys: ScratchList[String].create(),
+        edge_nodes: ScratchList[i64].create(),
         root: -1,
     }
 }
@@ -259,58 +229,28 @@ fn j_skip_ws(src: String, pos: i64) -> i64 {
     return p
 }
 
-fn j_parse_str_raw(src: String, cur: Vec[i64]) -> Result[String, String] {
-    let mut p = cur.index_get(0)
-    if p >= src.len() || str_byte(src, p) != 34 {
-        return Err("expected '\"'")
-    }
-    p += 1
-    let buf = Bytes.with_capacity(32) catch { return Err("oom") }
+fn j_parse_str_raw(src: String, cur: ScratchList[i64]) -> Result[String, String] {
+    let start = cur.index_get(0)
+    if start >= src.len() || str_byte(src, start) != 34 { return Err("expected JSON string") }
+    // Locate the closing quote, then let the standard decoder validate all
+    // escapes. Keys must be compared after decoding, including Unicode escapes.
+    let mut p = start + 1
     while p < src.len() {
         let b = str_byte(src, p)
         if b == 34 {
+            let token = str_sub(src, start, p + 1)
+            if token.len() != p + 1 - start { return Err("incomplete JSON string") }
+            let decoded = JsonCursor.create(token).read_string() catch { return Err("invalid JSON string") }
             let _ok = cur.set(0, p + 1)
-            let out = buf.to_str() catch {
-                buf.destroy()
-                return Err("utf8")
-            }
-            buf.destroy()
-            return Ok(out)
+            return Ok(decoded)
         }
-        if b == 92 {
-            p += 1
-            if p >= src.len() {
-                buf.destroy()
-                return Err("unterminated escape")
-            }
-            let esc = str_byte(src, p)
-            if esc == 34 || esc == 92 || esc == 47 {
-                buf.push_byte(builtin.truncate[u8](esc)) catch {}
-            } else if esc == 110 {
-                buf.push_byte(builtin.truncate[u8](10)) catch {}
-            } else if esc == 114 {
-                buf.push_byte(builtin.truncate[u8](13)) catch {}
-            } else if esc == 116 {
-                buf.push_byte(builtin.truncate[u8](9)) catch {}
-            } else if esc == 117 {
-                if p + 4 < src.len() {
-                    p += 4
-                    buf.push_byte(builtin.truncate[u8](63)) catch {}
-                }
-            } else {
-                buf.push_byte(builtin.truncate[u8](esc)) catch {}
-            }
-            p += 1
-        } else {
-            buf.push_byte(src[p]) catch {}
-            p += 1
-        }
+        if b == 92 { p += 1 }
+        p += 1
     }
-    buf.destroy()
     return Err("unterminated string")
 }
 
-fn j_parse_val(a: JsonArena, src: String, cur: Vec[i64]) -> Result[i64, String] {
+fn j_parse_val(a: JsonArena, src: String, cur: ScratchList[i64]) -> Result[i64, String] {
     let p0 = j_skip_ws(src, cur.index_get(0))
     let _u0 = cur.set(0, p0)
     if p0 >= src.len() {
@@ -372,7 +312,7 @@ fn j_parse_val(a: JsonArena, src: String, cur: Vec[i64]) -> Result[i64, String] 
             let _u2 = cur.set(0, cur.index_get(0) + 1)
             return Ok(node)
         }
-        let temp_children = Vec[i64].create()
+        let temp_children = ScratchList[i64].create()
         while true {
             let child = try j_parse_val(a, src, cur)
             temp_children.push(child)
@@ -409,12 +349,15 @@ fn j_parse_val(a: JsonArena, src: String, cur: Vec[i64]) -> Result[i64, String] 
             let _u2 = cur.set(0, cur.index_get(0) + 1)
             return Ok(node)
         }
-        let temp_keys = Vec[String].create()
-        let temp_vals = Vec[i64].create()
+        let temp_keys = ScratchList[String].create()
+        let temp_vals = ScratchList[i64].create()
         while true {
             let pk = j_skip_ws(src, cur.index_get(0))
             let _uk = cur.set(0, pk)
             let key = try j_parse_str_raw(src, cur)
+            for existing in temp_keys {
+                if key == existing { return Err("duplicate JSON field: " + key) }
+            }
             let p_colon = j_skip_ws(src, cur.index_get(0))
             if p_colon >= src.len() || str_byte(src, p_colon) != 58 {
                 return Err("expected ':' in JSON object")
@@ -452,11 +395,13 @@ fn j_parse_val(a: JsonArena, src: String, cur: Vec[i64]) -> Result[i64, String] 
     return Err("invalid JSON token at byte " + fmt_i64(p0))
 }
 
+@io
 pub fn json_parse_doc(src: String) -> Result[JsonArena, String] {
     let mut arena = j_new_arena()
-    let cur = Vec[i64].create()
+    let cur = ScratchList[i64].create()
     cur.push(0)
     let root = try j_parse_val(arena, src, cur)
+    if j_skip_ws(src, cur.index_get(0)) != src.len() { return Err("trailing JSON data") }
     arena.root = root
     return Ok(arena)
 }

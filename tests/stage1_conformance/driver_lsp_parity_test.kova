@@ -4,7 +4,7 @@ package kova_stage1
 // harness uses its own main. Remove the CLI main from the private copy of kova_s1.kova.
 import driver_lsp
 import kova_s1
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.mem.{ByteSize, ArenaMgr}
 import std.json.{JsonCursor, json_get_raw, json_get_i64, json_get_string}
 import std.text.{byte_len, byte_slice, contains, find_byte_offset}
@@ -67,16 +67,16 @@ fn parity_uris() {
     assert_msg(lsp_path_for("file:///tmp/a.kova") == lsp_path_for("file:///private/tmp/a.kova"), "existing symlink prefix")
     assert_msg(lsp_path_for(lsp_path_uri(path)) == path, "URI round trip")
 }
-fn parity_request(server: LspServer, method: String, params: String) -> String {
-    return lsp_dispatch_default(server, "{\"jsonrpc\":\"2.0\",\"id\":\"probe\",\"method\":\"" + method +
+fn parity_request(mut server: LspServer, method: String, params: String) -> String {
+    return lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"id\":\"probe\",\"method\":\"" + method +
         "\",\"params\":" + params + "}")
 }
-fn parity_notification(server: LspServer, method: String, params: String) -> String {
-    return lsp_dispatch_default(server, "{\"jsonrpc\":\"2.0\",\"method\":\"" + method +
+fn parity_notification(mut server: LspServer, method: String, params: String) -> String {
+    return lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"" + method +
         "\",\"params\":" + params + "}")
 }
 fn parity_windows_uris() {
-    let server = lsp_server_new(); defer lsp_server_destroy(server)
+    let mut server = lsp_server_new(); defer lsp_server_destroy(server)
     let path = "C:/__keel_lsp_unsaved__/a é😀#%.kova"
     let uri = "file:///C:/__keel_lsp_unsaved__/a%20%C3%A9%F0%9F%98%80%23%25.kova"
     for spelling in [path, "C:\\__keel_lsp_unsaved__\\a é😀#%.kova",
@@ -95,84 +95,96 @@ fn parity_windows_uris() {
     for relative in ["C:", "C:a.kova", "work/a.kova", "1:/a.kova"] {
         assert_msg(lsp_path_uri(relative) == "", "only absolute drive paths accepted")
     }
-    let _initialized = parity_request(server, "initialize", "{}")
+    let _initialized = parity_request(mut server, "initialize", "{}")
     let original = "file://localhost/C:/__keel_lsp_unsaved__/a%20b.kova"
-    let _opened = parity_notification(server, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"" + original + "\",\"text\":\"\",\"version\":1}}")
+    let _opened = parity_notification(mut server, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"" + original + "\",\"text\":\"\",\"version\":1}}")
     assert_eq(lsp_document_index(server, "file:///C:/__keel_lsp_unsaved__/./a%20b.kova"), 0)
     assert_msg(lsp_uri_for(server, "C:\\__keel_lsp_unsaved__\\a b.kova") == original, "drive location retains original document URI")
 }
 fn parity_lifecycle() {
-    let server = lsp_server_new(); defer lsp_server_destroy(server)
-    for invalid in ["null", "[]", "true", "1", "\"request\"", "{}",
+    let mut server = lsp_server_new(); defer lsp_server_destroy(server)
+    let bad_requests: [9]String = ["null", "[]", "true", "1", "\"request\"", "{}",
         "{\"jsonrpc\":\"2.0\",\"method\":7}",
         "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":{}}",
-        "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":false}"] {
-        let response = lsp_dispatch_default(server, invalid)
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":false}"]
+    for i in 0..9 {
+        let invalid = bad_requests[i]
+        let response = lsp_dispatch_default(mut server, invalid)
         assert_eq(parity_int(response, "error.code"), -32600)
         assert_msg(parity_raw(response, "id") == "null", "invalid request has null id")
     }
-    for invalid in ["", "{", "{}{}", "{\"method\":}"] {
-        assert_eq(parity_int(lsp_dispatch_default(server, invalid), "error.code"), -32700)
+    let malformed_json: [4]String = ["", "{", "{}{}", "{\"method\":}"]
+    for i in 0..4 {
+        let invalid = malformed_json[i]
+        assert_eq(parity_int(lsp_dispatch_default(mut server, invalid), "error.code"), -32700)
     }
-    assert_eq(parity_int(parity_request(server, "workspace/symbol", "{}"), "error.code"), -32002)
-    assert_msg(parity_notification(server, "initialized", "{}") == "", "early notification is silent")
-    let initialized = parity_request(server, "initialize", "{\"rootUri\":null,\"workspaceFolders\":[{\"uri\":\"\"},{\"uri\":\"file:///__keel_workspace__\"}]}")
-    assert_msg(server.workspace.index_get(0) == "/__keel_workspace__", "workspace folder fallback")
+    assert_eq(parity_int(parity_request(mut server, "workspace/symbol", "{}"), "error.code"), -32002)
+    assert_msg(parity_notification(mut server, "initialized", "{}") == "", "early notification is silent")
+    let initialized = parity_request(mut server, "initialize", "{\"rootUri\":null,\"workspaceFolders\":[{\"uri\":\"\"},{\"uri\":\"file:///__keel_workspace__\"}]}")
+    assert_msg(server.workspace == "/__keel_workspace__", "workspace folder fallback")
     assert_msg(parity_string(initialized, "result.capabilities.positionEncoding") == "utf-16", "position encoding")
     assert_eq(parity_int(initialized, "result.capabilities.textDocumentSync"), 1)
     assert_msg(parity_raw(initialized, "result.capabilities.completionProvider.resolveProvider") == "false", "completion capabilities")
     assert_msg(parity_raw(initialized, "result.capabilities.codeActionProvider.codeActionKinds") == "[\"quickfix\"]", "quickfix capabilities")
-    assert_eq(parity_int(parity_request(server, "initialize", "{}"), "error.code"), -32600)
-    for id in ["null", "0", "-123", "9007199254740993", "1.5e2", "\"a\\\"é😀\""] {
-        let reply = lsp_dispatch_default(server, "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"method\":\"workspace/symbol\",\"params\":{}}")
+    assert_eq(parity_int(parity_request(mut server, "initialize", "{}"), "error.code"), -32600)
+    let request_ids: [6]String = ["null", "0", "-123", "9007199254740993", "1.5e2", "\"a\\\"é😀\""]
+    for i in 0..6 {
+        let id = request_ids[i]
+        let reply = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"method\":\"workspace/symbol\",\"params\":{}}")
         assert_msg(parity_raw(reply, "id") == id, "id spelling is preserved")
     }
-    assert_eq(parity_int(parity_request(server, "missing", "{}"), "error.code"), -32601)
-    assert_eq(parity_int(parity_request(server, "textDocument/hover", "[]"), "error.code"), -32602)
-    assert_eq(parity_int(parity_request(server, "textDocument/hover", "{}"), "error.code"), -32602)
-    assert_msg(parity_notification(server, "missing", "{}") == "", "unknown notification")
-    assert_msg(parity_raw(parity_request(server, "shutdown", "{}"), "result") == "null", "shutdown result")
-    assert_eq(parity_int(parity_request(server, "workspace/symbol", "{}"), "error.code"), -32600)
-    assert_msg(parity_notification(server, "exit", "{}") == "", "exit notification")
+    assert_eq(parity_int(parity_request(mut server, "missing", "{}"), "error.code"), -32601)
+    assert_eq(parity_int(parity_request(mut server, "textDocument/hover", "[]"), "error.code"), -32602)
+    assert_eq(parity_int(parity_request(mut server, "textDocument/hover", "{}"), "error.code"), -32602)
+    assert_msg(parity_notification(mut server, "missing", "{}") == "", "unknown notification")
+    assert_msg(parity_raw(parity_request(mut server, "shutdown", "{}"), "result") == "null", "shutdown result")
+    assert_eq(parity_int(parity_request(mut server, "workspace/symbol", "{}"), "error.code"), -32600)
+    assert_msg(parity_notification(mut server, "exit", "{}") == "", "exit notification")
     assert_msg(lsp_exited(server) && lsp_exit_status(server) == 0, "shutdown then exit succeeds")
-    assert_msg(parity_request(server, "initialize", "{}") == "", "no messages after exit")
-    let early = lsp_server_new(); defer lsp_server_destroy(early)
-    let _exit = parity_notification(early, "exit", "{}")
+    assert_msg(parity_request(mut server, "initialize", "{}") == "", "no messages after exit")
+    let mut early = lsp_server_new(); defer lsp_server_destroy(early)
+    let _exit = parity_notification(mut early, "exit", "{}")
     assert_msg(lsp_exited(early) && lsp_exit_status(early) == 1, "early exit fails")
 }
 fn parity_documents() {
-    let server = lsp_server_new(); defer lsp_server_destroy(server)
-    let _initialized = parity_request(server, "initialize", "{}")
-    let opened = parity_notification(server, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"file:///__keel_lsp_unsaved__/a%20b.kova\",\"text\":\"package demo\\n\",\"version\":1}}")
+    let mut server = lsp_server_new(); defer lsp_server_destroy(server)
+    let _initialized = parity_request(mut server, "initialize", "{}")
+    let opened = parity_notification(mut server, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"file:///__keel_lsp_unsaved__/a%20b.kova\",\"text\":\"package demo\\n\",\"version\":1}}")
     assert_eq(parity_int(opened, "params.version"), 1)
     assert_msg(parity_raw(opened, "params.diagnostics") == "[]", "open publishes")
-    assert_msg(server.workspace.index_get(0) == "/__keel_lsp_unsaved__", "first document establishes root")
+    assert_msg(server.workspace == "/__keel_lsp_unsaved__", "first document establishes root")
     assert_eq(lsp_document_index(server, "file://localhost/__keel_lsp_unsaved__/./a b.kova"), 0)
-    let changed = parity_notification(server, "textDocument/didChange", "{\"textDocument\":{\"uri\":\"file://localhost/__keel_lsp_unsaved__/a b.kova\",\"version\":3},\"contentChanges\":[{\"text\":\"intermediate\"},{\"text\":\"é😀\\r\\nnew\"}]}")
+    let changed = parity_notification(mut server, "textDocument/didChange", "{\"textDocument\":{\"uri\":\"file://localhost/__keel_lsp_unsaved__/a b.kova\",\"version\":3},\"contentChanges\":[{\"text\":\"intermediate\"},{\"text\":\"é😀\\r\\nnew\"}]}")
     assert_eq(parity_int(changed, "params.version"), 3)
     assert_msg(server.documents.index_get(0).text == "é😀\r\nnew", "last full change wins")
     assert_msg(parity_string(changed, "params.uri") == "file:///__keel_lsp_unsaved__/a%20b.kova", "preserve open URI")
-    for version in [2, 3] {
-        let stale = parity_notification(server, "textDocument/didChange", "{\"textDocument\":{\"uri\":\"file:///__keel_lsp_unsaved__/a%20b.kova\",\"version\":" + f"{version}" + "},\"contentChanges\":[{\"text\":\"stale\"}]}")
+    let prior_versions: [2]i64 = [2, 3]
+    for i in 0..2 {
+        let version = prior_versions[i]
+        let stale = parity_notification(mut server, "textDocument/didChange", "{\"textDocument\":{\"uri\":\"file:///__keel_lsp_unsaved__/a%20b.kova\",\"version\":" + f"{version}" + "},\"contentChanges\":[{\"text\":\"stale\"}]}")
         assert_msg(stale == "", "stale and repeated versions ignored")
     }
-    let _change = parity_notification(server, "textDocument/didChange", "{\"textDocument\":{\"uri\":\"file:///__keel_lsp_unsaved__/a%20b.kova\"},\"contentChanges\":[{\"range\":{},\"text\":\"ignored incremental change\"},{\"text\":\"full\"}]}")
+    let _change = parity_notification(mut server, "textDocument/didChange", "{\"textDocument\":{\"uri\":\"file:///__keel_lsp_unsaved__/a%20b.kova\"},\"contentChanges\":[{\"range\":{},\"text\":\"ignored incremental change\"},{\"text\":\"full\"}]}")
     assert_eq(server.documents.index_get(0).version, 4)
     assert_msg(server.documents.index_get(0).text == "full", "full sync ignores ranged entries")
-    let _empty = parity_notification(server, "textDocument/didChange", "{\"textDocument\":{\"uri\":\"file:///__keel_lsp_unsaved__/a%20b.kova\"},\"contentChanges\":[]}")
+    let _empty = parity_notification(mut server, "textDocument/didChange", "{\"textDocument\":{\"uri\":\"file:///__keel_lsp_unsaved__/a%20b.kova\"},\"contentChanges\":[]}")
     assert_eq(server.documents.index_get(0).version, 5)
-    let reopened = parity_notification(server, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"file://localhost/__keel_lsp_unsaved__/a b.kova\",\"text\":\"reopened\"}}")
+    let reopened = parity_notification(mut server, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"file://localhost/__keel_lsp_unsaved__/a b.kova\",\"text\":\"reopened\"}}")
     assert_eq(server.documents.len(), 1); assert_eq(parity_int(reopened, "params.version"), 0)
     assert_msg(lsp_uri_for(server, "/__keel_lsp_unsaved__/a b.kova") == "file://localhost/__keel_lsp_unsaved__/a b.kova", "latest open spelling")
-    let closed = parity_notification(server, "textDocument/didClose", "{\"textDocument\":{\"uri\":\"file:///__keel_lsp_unsaved__/a%20b.kova\"}}")
+    let closed = parity_notification(mut server, "textDocument/didClose", "{\"textDocument\":{\"uri\":\"file:///__keel_lsp_unsaved__/a%20b.kova\"}}")
     assert_msg(parity_string(closed, "params.uri") == "file://localhost/__keel_lsp_unsaved__/a b.kova", "close uses stored URI")
     assert_msg(parity_raw(closed, "params.diagnostics") == "[]" && server.documents.is_empty(), "close clears overlay")
     assert_msg(lsp_uri_for(server, "/__keel_lsp_unsaved__/a b.kova") == "file://localhost/__keel_lsp_unsaved__/a b.kova", "closed URI retained for locations")
-    for method in ["textDocument/didChange", "textDocument/didClose"] {
-        assert_msg(parity_notification(server, method, "{\"textDocument\":{\"uri\":\"file:///missing.kova\"}}") == "", "unknown overlay ignored")
+    let missing_document_methods: [2]String = ["textDocument/didChange", "textDocument/didClose"]
+    for i in 0..2 {
+        let method = missing_document_methods[i]
+        assert_msg(parity_notification(mut server, method, "{\"textDocument\":{\"uri\":\"file:///missing.kova\"}}") == "", "unknown overlay ignored")
     }
-    for uri in ["untitled:a", "file://remote/a", "file:///bad%00"] {
-        let _ignored = parity_notification(server, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"" + uri + "\",\"text\":\"bad\",\"version\":1}}")
+    let bad_uris: [3]String = ["untitled:a", "file://remote/a", "file:///bad%00"]
+    for i in 0..3 {
+        let uri = bad_uris[i]
+        let _ignored = parity_notification(mut server, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"" + uri + "\",\"text\":\"bad\",\"version\":1}}")
         assert_msg(server.documents.is_empty(), "invalid URI does not open")
     }
 }
@@ -200,80 +212,80 @@ fn parity_has_label(reply: String, label: String) -> bool {
     return false
 }
 fn parity_semantics() {
-    let server = lsp_server_new(); defer lsp_server_destroy(server)
-    let _initialized = parity_request(server, "initialize", "{}")
+    let mut server = lsp_server_new(); defer lsp_server_destroy(server)
+    let _initialized = parity_request(mut server, "initialize", "{}")
     let helper_uri = "file://localhost/__keel_lsp_unsaved__/helper.kova"
     let uri = "file:///__keel_lsp_unsaved__/main.kova"
     let helper = "package helper\n/// Doubles a value.\npub fn twice(value: i64) -> i64 { return value * 2 }\n"
     let source = "package demo\nimport helper\n\n/// Stores a value.\nstruct Box {value:i64,}\n" +
         "fn main()->i64 {\n    let box = Box { value: 7 }\n    let _unicode = \"é😀\"; return twice(box.value)\n}\n"
-    let opened_helper = parity_notification(server, "textDocument/didOpen", parity_open_params(helper_uri, helper, 1))
+    let opened_helper = parity_notification(mut server, "textDocument/didOpen", parity_open_params(helper_uri, helper, 1))
     assert_msg(parity_raw(opened_helper, "params.diagnostics") == "[]", opened_helper)
-    let opened = parity_notification(server, "textDocument/didOpen", parity_open_params(uri, source, 7))
+    let opened = parity_notification(mut server, "textDocument/didOpen", parity_open_params(uri, source, 7))
     assert_msg(parity_raw(opened, "params.diagnostics") == "[]", opened)
 
     let call = parity_position_params(uri, source, "twice(box.value)", 1)
-    let hover = parity_request(server, "textDocument/hover", call)
+    let hover = parity_request(mut server, "textDocument/hover", call)
     let markdown = parity_string(hover, "result.contents.value")
     assert_msg(contains(markdown, "fn twice(value: i64) -> i64") && contains(markdown, "Doubles a value."), hover)
-    let definition = parity_request(server, "textDocument/definition", call)
+    let definition = parity_request(mut server, "textDocument/definition", call)
     assert_msg(parity_string(definition, "result.uri") == helper_uri, definition)
     assert_eq(parity_int(definition, "result.range.start.line"), 2)
     assert_eq(parity_int(definition, "result.range.start.character"), 7)
 
     let local = parity_position_params(uri, source, "box.value", 1)
-    let binding = parity_request(server, "textDocument/definition", local)
+    let binding = parity_request(mut server, "textDocument/definition", local)
     assert_msg(parity_string(binding, "result.uri") == uri, binding)
     assert_eq(parity_int(binding, "result.range.start.line"), 6)
     assert_eq(parity_int(binding, "result.range.start.character"), 8)
-    let completions = parity_request(server, "textDocument/completion", call)
+    let completions = parity_request(mut server, "textDocument/completion", call)
     for label in ["Box", "box", "twice", "fn"] { assert_msg(parity_has_label(completions, label), completions) }
-    let fields = parity_request(server, "textDocument/completion", parity_position_params(uri, source, "box.value", 4))
+    let fields = parity_request(mut server, "textDocument/completion", parity_position_params(uri, source, "box.value", 4))
     assert_msg(parity_has_label(fields, "value") && !parity_has_label(fields, "fn"), fields)
 
     let document = "{\"textDocument\":{\"uri\":" + lsp_quote(uri) + "}}"
-    let outline = parity_request(server, "textDocument/documentSymbol", document)
+    let outline = parity_request(mut server, "textDocument/documentSymbol", document)
     assert_msg(parity_string(outline, "result.0.name") == "Box", outline)
     assert_msg(parity_string(outline, "result.0.children.0.name") == "value", outline)
     assert_eq(parity_int(outline, "result.0.selectionRange.start.line"), 4)
-    let formatting = parity_request(server, "textDocument/formatting", document)
+    let formatting = parity_request(mut server, "textDocument/formatting", document)
     let formatted = parity_string(formatting, "result.0.newText")
     assert_msg(formatted != source && contains(formatted, "fn main() -> i64"), formatting)
     assert_eq(parity_int(formatting, "result.0.range.end.line"), 9)
 
-    let prepared = parity_request(server, "textDocument/prepareRename", call)
+    let prepared = parity_request(mut server, "textDocument/prepareRename", call)
     assert_msg(parity_string(prepared, "result.placeholder") == "twice", prepared)
     let called_at = find_byte_offset(source, "twice(box.value)", 0) ?? { -1 }
     assert_eq(parity_int(prepared, "result.range.start.character"), lsp_position(source, called_at).character)
     let rename = byte_slice(call, 0, byte_len(call) - 1) + ",\"newName\":\"double\"}"
-    let renamed = parity_request(server, "textDocument/rename", rename)
+    let renamed = parity_request(mut server, "textDocument/rename", rename)
     assert_msg(contains(parity_raw(renamed, "result.changes"), uri) &&
         contains(parity_raw(renamed, "result.changes"), helper_uri), renamed)
     assert_msg(contains(renamed, "\"newText\":\"double\""), renamed)
     let invalid = byte_slice(call, 0, byte_len(call) - 1) + ",\"newName\":\"struct\"}"
-    assert_eq(parity_int(parity_request(server, "textDocument/rename", invalid), "error.code"), -32602)
+    assert_eq(parity_int(parity_request(mut server, "textDocument/rename", invalid), "error.code"), -32602)
     let no_symbol = parity_position_params(uri, source, "package demo", 0)
-    assert_eq(parity_int(parity_request(server, "textDocument/rename", no_symbol), "error.code"), -32600)
+    assert_eq(parity_int(parity_request(mut server, "textDocument/rename", no_symbol), "error.code"), -32600)
 }
-fn parity_messages(server: LspServer, method: String, params: String) -> Vec[String] {
-    return lsp_dispatch_messages_default(server, "{\"jsonrpc\":\"2.0\",\"method\":\"" + method + "\",\"params\":" + params + "}")
+fn parity_messages(mut server: LspServer, method: String, params: String) -> DomainVec[String] {
+    return lsp_dispatch_messages_default(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"" + method + "\",\"params\":" + params + "}")
 }
 fn parity_diagnostics() {
-    let server = lsp_server_new(); defer lsp_server_destroy(server)
-    let _initialized = parity_request(server, "initialize", "{}")
+    let mut server = lsp_server_new(); defer lsp_server_destroy(server)
+    let _initialized = parity_request(mut server, "initialize", "{}")
     let a_uri = "file:///__keel_lsp_unsaved__/a.kova"
     let b_uri = "file:///__keel_lsp_unsaved__/b.kova"
     let importer = "package a\nimport b\npub fn read_value() -> i64 { let _unicode = \"é😀\"; return answer() }\n"
     let provider = "package b\npub fn answer() -> i64 { return 42 }\n"
-    let b = parity_messages(server, "textDocument/didOpen", parity_open_params(b_uri, provider, 1))
+    let b = parity_messages(mut server, "textDocument/didOpen", parity_open_params(b_uri, provider, 1))
     defer b.drop(); assert_eq(b.len(), 1)
-    let a = parity_messages(server, "textDocument/didOpen", parity_open_params(a_uri, importer, 1))
+    let a = parity_messages(mut server, "textDocument/didOpen", parity_open_params(a_uri, importer, 1))
     defer a.drop(); assert_eq(a.len(), 2)
     assert_msg(parity_string(a.index_get(0), "params.uri") == a_uri, "diagnostics sorted by path")
     assert_msg(parity_raw(a.index_get(0), "params.diagnostics") == "[]", a.index_get(0))
     assert_msg(parity_string(a.index_get(1), "params.uri") == b_uri, "open rechecks importers")
 
-    let changes = parity_messages(server, "textDocument/didChange",
+    let changes = parity_messages(mut server, "textDocument/didChange",
         parity_change_params(b_uri, "package b\npub fn other() -> i64 { return 42 }\n", 2))
     defer changes.drop(); assert_eq(changes.len(), 2)
     let diagnostic = changes.index_get(0)
@@ -282,12 +294,12 @@ fn parity_diagnostics() {
     let missing = find_byte_offset(importer, "answer()", 0) ?? { -1 }
     assert_eq(parity_int(diagnostic, "params.diagnostics.0.range.start.character"), lsp_position(importer, missing).character)
     assert_eq(parity_int(changes.index_get(1), "params.version"), 2)
-    let stale = parity_messages(server, "textDocument/didChange", parity_change_params(b_uri, provider, 2))
+    let stale = parity_messages(mut server, "textDocument/didChange", parity_change_params(b_uri, provider, 2))
     defer stale.drop(); assert_eq(stale.len(), 0)
-    let repaired = parity_messages(server, "textDocument/didChange", parity_change_params(b_uri, provider, 3))
+    let repaired = parity_messages(mut server, "textDocument/didChange", parity_change_params(b_uri, provider, 3))
     defer repaired.drop()
     assert_msg(parity_raw(repaired.index_get(0), "params.diagnostics") == "[]", repaired.index_get(0))
-    let closed = parity_messages(server, "textDocument/didClose", "{\"textDocument\":{\"uri\":" + lsp_quote(b_uri) + "}}")
+    let closed = parity_messages(mut server, "textDocument/didClose", "{\"textDocument\":{\"uri\":" + lsp_quote(b_uri) + "}}")
     defer closed.drop(); assert_eq(closed.len(), 2)
     assert_msg(parity_string(closed.index_get(0), "params.uri") == b_uri &&
         parity_raw(closed.index_get(0), "params.diagnostics") == "[]", "close clears first")
@@ -302,11 +314,13 @@ fn parity_transport() {
         parity_frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":1,\"text\":\"\"}}}") +
         parity_frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}") +
         parity_frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
-    let chunks = Vec[String].new(); defer chunks.drop()
-    let replies = Vec[String].new(); defer replies.drop()
+    let chunks = DomainVec[String].new(); defer chunks.drop()
+    let replies = DomainVec[String].new(); defer replies.drop()
     // Split in the middle of UTF-8, CRLF, and Content-Length, and coalesce the
     // rest. All messages produced by a single notification need separate frames.
-    for split in [1, 17, 21, 55, 222, byte_len(stream) - 1] {
+    let split_points: [6]i64 = [1, 17, 21, 55, 222, byte_len(stream) - 1]
+    for i in 0..6 {
+        let split = split_points[i]
         chunks.push(byte_slice(stream, 0, split)); chunks.push(byte_slice(stream, split, byte_len(stream)))
         let status = lsp_run_default(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
             |wire: String| -> bool { replies.push(wire); return true }) catch { assert_msg(false, "run stream"); return }
@@ -318,7 +332,9 @@ fn parity_transport() {
         }
         chunks.clear(); replies.clear()
     }
-    for truncated in ["Content-Length:", "Content-Length: 2\r\n\r\n{"] {
+    let truncated_frames: [2]String = ["Content-Length:", "Content-Length: 2\r\n\r\n{"]
+    for i in 0..2 {
+        let truncated = truncated_frames[i]
         chunks.push(truncated)
         assert_msg(lsp_run_default(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
             |wire: String| -> bool { return true }).is_err(), "truncated frame at EOF")
@@ -355,12 +371,17 @@ fn parity_heap_cleanup() {
     }
     // Keep server containers on the heap, while request strings and JSON
     // scratch use an arena. Populate every container before destroying it.
-    let server = lsp_server_new()
+    let mut server = lsp_server_new()
     let scratch = ArenaMgr.create(ByteSize.b(16777216))
     with (mem: scratch) {
-        let _initialized = parity_request(server, "initialize", "{\"rootUri\":\"file:///__keel_workspace__\"}")
-        let _opened = parity_notification(server, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"file:///__keel_workspace__/a.kova\",\"text\":\"é😀\",\"version\":1}}")
-        assert_eq(server.documents.len(), 1); assert_eq(server.paths.len(), 1)
+        let _initialized = parity_request(mut server, "initialize", "{\"rootUri\":\"file:///__keel_workspace__\"}")
+        let _opened = parity_notification(mut server, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"file://localhost/__keel_workspace__/a.kova\",\"text\":\"é😀\",\"version\":1}}")
+        assert_eq(server.documents.len(), 1)
+        assert_eq(server.paths.len(), 0)
+        let _closed = parity_notification(mut server, "textDocument/didClose", "{\"textDocument\":{\"uri\":\"file://localhost/__keel_workspace__/a.kova\"}}")
+        assert_eq(server.documents.len(), 0)
+        assert_eq(server.paths.len(), 1)
+        assert_eq(server.uris.len(), 1)
         lsp_server_destroy(server)
     }
     scratch.destroy()

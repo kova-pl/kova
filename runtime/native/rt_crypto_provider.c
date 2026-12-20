@@ -158,3 +158,42 @@ int32_t keel_rt_crypto_p256_verify(const uint8_t public_key[65],
     return KEEL_PROVIDER_UNAVAILABLE;
 #endif
 }
+
+#if !defined(KEEL_HAS_STATIC_CRYPTO)
+int32_t keel_rt_crypto_provider_active(void) {
+    return 0;
+}
+
+int32_t keel_rt_crypto_sha256(const uint8_t* input, size_t len, uint8_t output[32]) {
+    if (!output || (!input && len > 0)) return KEEL_PROVIDER_INVALID;
+    return crypto_result(KEEL_PROVIDER_UNAVAILABLE, output, 32);
+}
+
+int32_t keel_rt_crypto_hmac_sha256(const uint8_t* key, size_t key_len,
+    const uint8_t* msg, size_t msg_len, uint8_t output[32]) {
+    if (!output || (!key && key_len > 0) || (!msg && msg_len > 0)) return KEEL_PROVIDER_INVALID;
+    return crypto_result(KEEL_PROVIDER_UNAVAILABLE, output, 32);
+}
+
+int32_t keel_rt_crypto_ed25519_public(const uint8_t seed[32], uint8_t public_key[32]) {
+    if (!seed || !public_key) return KEEL_PROVIDER_INVALID;
+    return crypto_result(KEEL_PROVIDER_UNAVAILABLE, public_key, 32);
+}
+
+int32_t keel_rt_crypto_ed25519_sign(const uint8_t seed[32],
+    const uint8_t* msg, size_t msg_len, uint8_t signature[64]) {
+    if (!seed || !signature || (!msg && msg_len > 0)) return KEEL_PROVIDER_INVALID;
+    return crypto_result(KEEL_PROVIDER_UNAVAILABLE, signature, 64);
+}
+
+int32_t keel_rt_crypto_ed25519_verify(const uint8_t public_key[32],
+    const uint8_t* msg, size_t msg_len, const uint8_t signature[64]) {
+    if (!public_key || !signature || (!msg && msg_len > 0)) return KEEL_PROVIDER_INVALID;
+    return KEEL_PROVIDER_UNAVAILABLE;
+}
+
+int32_t keel_rt_crypto_constant_time_eq(const uint8_t* a, const uint8_t* b, size_t len) {
+    if ((!a || !b) && len > 0) return KEEL_PROVIDER_INVALID;
+    return KEEL_PROVIDER_UNAVAILABLE;
+}
+#endif

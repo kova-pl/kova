@@ -1,5 +1,119 @@
+//! Zero-KIR host cache filesystem & compiler digest utilities.
+//! Replaces legacy KIR `host_frontend_cache_{entry,inputs,session}.kova`.
 package kova_stage1
 
-import host_frontend_cache_inputs
-import host_frontend_cache_entry
-import host_frontend_cache_session
+import build_cas
+import host_cache_accel
+import host_project_build
+import runtime_abi
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{sha256_hex}
+import std.text.{copy_string}
+
+const HFC_INPUT_LIMIT: i64 = 536870912
+
+pub struct HostFrontendOverlay { pub path: String, pub text: String, }
+
+pub struct HostFrontendServices {
+    pub project_root: fn(i64) -> String,
+    pub project_cache_dir: fn(i64) -> String,
+    pub std_root: fn() -> String,
+    pub overlays: fn(i64) -> DomainVec[HostFrontendOverlay],
+    pub native_source: fn(i64, String) -> bool,
+    pub reset_loaded: fn(i64),
+    pub record_loaded: fn(i64, String),
+}
+
+pub struct HfcDirEntry { pub name: String, pub kind: i64, }
+
+pub struct HfcScope {
+    pub cache_override: String = "",
+    pub gc_queue: Option[HostCacheGcQueue] = None,
+}
+
+fn hfc_os() -> String { return unsafe { keel_rt_host_os() } }
+
+fn hfc_dirname(path: String) -> String {
+    let mut end = str_len(path)
+    while end > 0 && str_at(path, end - 1) != 47 && str_at(path, end - 1) != 92 { end -= 1 }
+    if end == 0 { return "." }
+    if end == 1 { return str_slice(path, 0, 1) }
+    return str_slice(path, 0, end - 1)
+}
+
+fn hfc_basename(path: String) -> String {
+    let mut start = str_len(path)
+    while start > 0 && str_at(path, start - 1) != 47 && str_at(path, start - 1) != 92 { start -= 1 }
+    return str_slice(path, start, str_len(path))
+}
+
+fn hfc_canonical(path: String) -> String { return unsafe { keel_rt_host_realpath(path) } }
+
+pub fn hfc_read_bytes(path: String, limit: i64) -> Result[DomainBytes, String] {
+    let fs = BuildCacheFs.open(hfc_dirname(path))?
+    defer fs.destroy()
+    return fs.read_bytes(hfc_basename(path), limit)
+}
+
+pub fn hfc_read_text(path: String, limit: i64) -> Result[String, String] {
+    let fs = BuildCacheFs.open(hfc_dirname(path))?
+    defer fs.destroy()
+    return fs.read_to_string(hfc_basename(path), limit)
+}
+
+pub fn hfc_is_directory(path: String) -> bool {
+    let fs = BuildCacheFs.open(path) catch { return false }
+    fs.destroy()
+    return true
+}
+
+pub fn hfc_directory(path: String, entries: DomainVec[HfcDirEntry]) -> Result[void, String] {
+    let directory = unsafe { keel_rt_host_dir_open(path) }
+    if directory == 0 { return Err("cannot open directory " + path) }
+    defer { unsafe { keel_rt_host_dir_close(directory) } }
+    let mut result = DomainBytes.try_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
+    defer result.drop()
+    let kind_slot = unsafe { builtin.ptr_cast[*mut i64](result.as_mut_ptr()) }
+    while true {
+        let name = unsafe { keel_rt_host_dir_next(directory, kind_slot) }
+        let kind = unsafe { *kind_slot }
+        if kind < 0 { return Err("cannot enumerate directory " + path) }
+        if kind == 0 { return Ok(void) }
+        if name != "." && name != ".." { entries.push(HfcDirEntry { name: name, kind: kind }) }
+    }
+    return Ok(void)
+}
+
+pub fn host_frontend_digest(text: String) -> String {
+    return sha256_hex(text)
+}
+
+pub fn host_content_sha256(text: String) -> String {
+    if let Ok(bytes) = DomainBytes.owned_from_str(text) {
+        defer bytes.drop()
+        return hca_sha256(bytes)
+    }
+    return sha256_hex(text)
+}
+
+pub fn hfc_gc_queue(frontend: Option[HfcScope]) -> Option[HostCacheGcQueue] {
+    let scope = frontend ?? { return None }
+    return scope.gc_queue
+}
+
+pub fn hfc_shared_compiler_digest(override: String) -> Result[String, String] {
+    let executable = hfc_canonical(unsafe { keel_rt_host_executable() })
+    if executable == "" { return Err("cannot resolve compiler executable") }
+    let bytes = hfc_read_bytes(executable, HFC_INPUT_LIMIT)?
+    defer bytes.drop()
+    return Ok(hca_sha256(bytes))
+}
+
+pub fn hfc_scoped_compiler_digest(frontend: Option[HfcScope], override: String) -> Result[String, String] {
+    if unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" { return Err("compiler cache disabled") }
+    let eff = if override != "" { override } else if let Some(scope) = frontend { scope.cache_override } else { "" }
+    return hfc_shared_compiler_digest(eff)
+}
+
+pub fn host_frontend_end(frontend: Option[HfcScope]) {}

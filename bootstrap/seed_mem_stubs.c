@@ -8,6 +8,18 @@
 
 extern void* keel_mem_page_alloc(size_t bytes);
 extern void keel_mem_page_free(void* base);
+extern void* keel_mem_scoped_alloc(void* arena, size_t size, size_t align);
+extern void keel_trap(const char* msg);
+
+// Match runtime/mem/arena_core.kova until the native core archive exists.
+// Delegate alignment, budget and lifetime to the caller's current manager.
+void* keel_mem_cell_alloc(int64_t size, int64_t alignment) {
+    void* cell = size >= 0 && alignment > 0
+        ? keel_mem_scoped_alloc(keel_mem_current(), (size_t)size, (size_t)alignment)
+        : NULL;
+    if (!cell) keel_trap("UnsafeCell allocation failed");
+    return cell;
+}
 
 typedef struct seed_span {
     keel_chunk_hdr_t header;

@@ -2,13 +2,15 @@
 package kova_stage1
 
 import runtime_abi
-import host_directory
-import host_platform
+import kova_obs_sidecar
+import llvm_obs_index.{kova_obs_record_symbols, kova_obs_index_path}
+import build_cas
 import build_dag
 import std.process.{Cmd}
-import std.bytes.{Bytes}
-import std.collections.{Vec}
-import std.text.{split_vec, replace_all, contains, parse_i64}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.text.{domain_split}
+import std.text.{replace_all, contains, ends_with, parse_i64}
 import opt.scratch_arena.{ScratchArena}
 
 // Build-time paths are injected by the stage1 integration. The executable
@@ -34,9 +36,96 @@ extern "C" fn keel_rt_host_executable_access(path: String) -> i32
 extern "C" fn keel_rt_host_file_size(path: String) -> i64
 extern "C" fn keel_llvm_bridge_default_host_triple(out: *mut u8, capacity: usize) -> i32
 extern "C" fn keel_llvm_bridge_is_host_target(triple: String) -> i32
+extern "C" fn keel_llvm_bridge_gzip_size(data: *const u8, length: i64) -> i64
 extern "C" fn keel_fs_os_open(root: String) -> i64
 extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
 extern "C" fn keel_fs_os_destroy(fs: i64)
+
+fn lil_list_names(path: String, names: DomainVec[String]) -> Result[void, String] {
+    let directory = unsafe { keel_rt_host_dir_open(path) }
+    if directory == 0 { return Err("cannot enumerate " + path) }
+    defer { unsafe { keel_rt_host_dir_close(directory) } }
+    let mut result = DomainBytes.try_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
+    defer result.drop()
+    let kind = unsafe { builtin.ptr_cast[*mut i64](result.as_mut_ptr()) }
+    while true {
+        let name = unsafe { keel_rt_host_dir_next(directory, kind) }
+        let status = unsafe { *kind }
+        if status < 0 { return Err("cannot enumerate " + path) }
+        if status == 0 { break }
+        if name != "." && name != ".." { names.push(name) }
+    }
+    names.sort_by_no_suspend(build_less)
+    return Ok(void)
+}
+
+fn lil_macho_load(bytes: DomainBytes, offset: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    for i in 0..width {
+        let b = builtin.to[u64](bytes.at(offset + i) ?? { 0 })
+        value = value | (b << builtin.lossy_to[u64](i * 8))
+    }
+    return value
+}
+
+fn lil_macho_cstr(bytes: DomainBytes, start: i64, limit: i64) -> String {
+    let mut end = start
+    while end < limit && (bytes.at(end) ?? { 0 }) != 0 { end += 1 }
+    let slice = bytes.slice(start, end) catch { return "" }
+    defer slice.drop()
+    return slice.to_str() catch { "" }
+}
+
+fn lil_macho_hex(bytes: DomainBytes, start: i64, end: i64) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = ""
+    for i in start..end {
+        let b = builtin.to[i64](bytes.at(i) ?? { 0 })
+        out = out + str_slice(digits, b / 16, b / 16 + 1) + str_slice(digits, b % 16, b % 16 + 1)
+    }
+    return out
+}
+
+fn lil_debug_dylib_abi_fingerprint(path: String) -> String {
+    if path == "" { return "" }
+    let parent = host_path_dirname(path)
+    let base = host_path_basename(path)
+    let fs = BuildCacheFs.open(if parent == "" { "." } else { parent }) catch { return "" }
+    defer fs.destroy()
+    let header = fs.read_range(base, 0, 32) catch { return "" }
+    defer header.drop()
+    if lil_macho_load(header, 0, 4) != 0xfeedfacf { return "" }
+    if lil_macho_load(header, 12, 4) != 6 { return "" }
+    let ncmds = builtin.lossy_to[i64](lil_macho_load(header, 16, 4))
+    let sizeofcmds = builtin.lossy_to[i64](lil_macho_load(header, 20, 4))
+    if sizeofcmds < 0 || sizeofcmds > 1048576 { return "" }
+    let cmds = fs.read_range(base, 32, sizeofcmds) catch { return "" }
+    defer cmds.drop()
+    let mut at: i64 = 0
+    let mut install_name = ""
+    let mut uuid = ""
+    for _ in 0..ncmds {
+        if at > sizeofcmds - 8 { break }
+        let cmd = lil_macho_load(cmds, at, 4)
+        let cmdsize = builtin.lossy_to[i64](lil_macho_load(cmds, at + 4, 4))
+        if cmdsize < 8 || cmdsize > sizeofcmds - at { break }
+        if cmd == 0x0d && cmdsize >= 24 {
+            let name_offset = builtin.lossy_to[i64](lil_macho_load(cmds, at + 8, 4))
+            if name_offset >= 24 && name_offset < cmdsize {
+                install_name = lil_macho_cstr(cmds, at + name_offset, at + cmdsize)
+            }
+        } else if cmd == 0x1b && cmdsize >= 24 {
+            uuid = lil_macho_hex(cmds, at + 8, at + 24)
+        }
+        at += cmdsize
+    }
+    if install_name != "@rpath/libkeel_rt.dylib" && !ends_with(install_name, "/libkeel_rt.dylib") &&
+        install_name != "libkeel_rt.dylib" {
+        return ""
+    }
+    if str_len(uuid) != 32 { return "" }
+    return uuid
+}
 
 fn lil_normal_path(path: String) -> String {
     return if unsafe { keel_rt_host_os() } == "windows" { replace_all(path, "\\", "/") } else { path }
@@ -82,13 +171,13 @@ pub fn lil_backend_source_root(roots: LilRoots) -> String {
     return roots.source
 }
 
-fn lil_add_path(paths: Vec[String], path: String) {
+fn lil_add_path(paths: DomainVec[String], path: String) {
     if path == "" { return }
     for existing in paths { if existing == path { return } }
     paths.push(path)
 }
 
-fn lil_add_dir(paths: Vec[String], dir: String, installed: String, built: String) {
+fn lil_add_dir(paths: DomainVec[String], dir: String, installed: String, built: String) {
     if dir == "" { return }
     lil_add_path(paths, host_path_join(dir, installed))
     if built != "" && built != installed { lil_add_path(paths, host_path_join(dir, built)) }
@@ -96,7 +185,7 @@ fn lil_add_dir(paths: Vec[String], dir: String, installed: String, built: String
 
 fn lil_native_archive(executable: String, override: String, built: String, installed: String,
                       main: bool) -> Result[String, String] {
-    let paths = Vec[String].new()
+    let paths = DomainVec[String].new()
     defer paths.drop()
     let basename = host_path_basename(built)
     lil_add_dir(paths, executable, installed, basename)
@@ -115,9 +204,9 @@ pub fn lil_find_native_runtime_libs(roots: LilRoots, compact: bool) -> Result[Li
     let configured = lil_normal_path(unsafe { keel_env_get("KEEL_RT_LIB") })
     let resolved = if configured == "" { "" } else { unsafe { keel_rt_host_realpath(configured) } }
     let override = if resolved != "" { lil_normal_path(resolved) } else { configured }
-    let full = try lil_native_archive(exe, override, roots.runtime, "libkeel_rt.a", true)
-    let crypto = try lil_native_archive(exe, override, roots.crypto, "libkeel_crypto_rt.a", false)
-    let small = if compact { try lil_native_archive(exe, override, roots.compact, "libkeel_rt_compact.a", false) } else { "" }
+    let full = lil_native_archive(exe, override, roots.runtime, "libkeel_rt.a", true)?
+    let crypto = lil_native_archive(exe, override, roots.crypto, "libkeel_crypto_rt.a", false)?
+    let small = if compact { lil_native_archive(exe, override, roots.compact, "libkeel_rt_compact.a", false)? } else { "" }
     let core = host_path_join(host_path_dirname(full), "libkova_rt_core.a")
     let use_core = unsafe { keel_env_get("KOVA_BOOTSTRAP_WITHOUT_RT_CORE") } != "1" && lil_file_exists(core)
     return Ok(LilNativeRuntimeLibs { full: full, kova_core: if use_core { core } else { "" },
@@ -129,7 +218,7 @@ pub fn lil_find_wasm_archive(roots: LilRoots, name: String) -> String {
     let executable = lil_executable_dir(roots)
     let build = if roots.runtime == "" { "" } else { host_path_dirname(lil_normal_path(roots.runtime)) }
     let arch = if contains(name, "_wasm64") { "wasm64" } else { "wasm32" }
-    let paths = Vec[String].new()
+    let paths = DomainVec[String].new()
     defer paths.drop()
     if executable != "" {
         let lib = host_path_join(host_path_dirname(executable), "lib")
@@ -164,7 +253,7 @@ pub fn lil_bundled_sysroot(roots: LilRoots, subdir: String) -> String {
 }
 
 fn lil_has_dynamic_ffi_inputs(libraries: String) -> bool {
-    let lines = split_vec(libraries, "\n")
+    let lines = domain_split(libraries, "\n")
     defer lines.drop()
     for line in lines {
         if contains(line, ".so") || str_starts_with(line, "-l") || contains(line, "--dynamic-linker") {
@@ -236,8 +325,8 @@ extern "C" fn keel_llvm_bridge_write_archive(path: *mut u8, members: *mut usize,
 extern "C" fn keel_llvm_bridge_link_native(options: *mut LilBridgeLinkOptions, error: *mut u8) -> i32
 extern "C" fn keel_llvm_bridge_link_wasm(options: *mut LilBridgeLinkOptions, error: *mut u8) -> i32
 
-fn lil_arguments(args: Vec[String], storage: Vec[Bytes], mut scratch: ScratchArena) -> Result[Bytes, String] {
-    let table = try lil_bytes(args.len() * sizeof[usize]())
+fn lil_arguments(args: DomainVec[String], storage: DomainVec[DomainBytes], mut scratch: ScratchArena) -> Result[DomainBytes, String] {
+    let table = lil_bytes(args.len() * sizeof[usize]())?
     storage.push(table)
     let address = lil_bytes_addr(table)
     let mut i = 0
@@ -248,23 +337,61 @@ fn lil_arguments(args: Vec[String], storage: Vec[Bytes], mut scratch: ScratchAre
             if str_at(arg, offset) == 0 { return Err("embedded NUL in LLVM bridge argument") }
         }
         let staged = scratch.append_c_string(arg) catch { return Err("cannot write LLVM bridge argument") }
-        let pointer = if let Some(address) = staged { address } else { try lil_cstring(arg, storage, false) }
+        let pointer = if let Some(address) = staged { address } else { lil_cstring(arg, storage, false)? }
         unsafe { ptr_store[usize](address, i, builtin.addr(pointer)) }
         i += 1
     }
     return Ok(table)
 }
 
-fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: Vec[String], storage: Vec[Bytes]) -> Result[void, String] {
-    let out = try lil_cstring(output, storage, false)
+fn lil_find_link_debug_dylib_arg(args: DomainVec[String]) -> String {
+    for arg in args {
+        if starts_with(arg, "-") || starts_with(arg, "@") { continue }
+        if ends_with(arg, "/libkeel_rt.dylib") || arg == "libkeel_rt.dylib" { return arg }
+    }
+    return ""
+}
+
+fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: DomainVec[String], storage: DomainVec[DomainBytes]) -> Result[void, String] {
+    let out = lil_cstring(output, storage, false)?
     let scratch = ScratchArena.create(16384) catch { return Err("cannot allocate linker argument storage") }
     defer scratch.destroy()
-    let table = try lil_arguments(args, storage, scratch)
-    let target = LilBridgeTarget { kind: cgu.target.kind, triple: try lil_cstring(cgu.target.triple, storage, false) }
+    let mut abi_dir = ""
+    let mut abi_file = ""
+    let effective_args = DomainVec[String].new()
+    defer {
+        effective_args.drop()
+        if abi_file != "" { let _ = unsafe { keel_remove_file(abi_file) } }
+        if abi_dir != "" { let _ = unsafe { keel_remove_dir(abi_dir) } }
+    }
+    let mut use_args = args
+    if kind == 1 && unsafe { keel_rt_host_os() } == "macos" {
+        let dylib_arg = lil_find_link_debug_dylib_arg(args)
+        if dylib_arg != "" {
+            let abi_fp = lil_debug_dylib_abi_fingerprint(dylib_arg)
+            if abi_fp != "" {
+                abi_dir = unsafe { keel_make_temp_dir("keel-rt-abi-") }
+                if abi_dir != "" {
+                    let candidate = host_path_join(abi_dir, "abi.txt")
+                    if unsafe { keel_write_file(candidate, abi_fp) } == 0 {
+                        abi_file = candidate
+                        for a in args { effective_args.push(a) }
+                        effective_args.push("-sectcreate")
+                        effective_args.push("__DATA")
+                        effective_args.push("__keel_rt_abi")
+                        effective_args.push(abi_file)
+                        use_args = effective_args
+                    }
+                }
+            }
+        }
+    }
+    let table = lil_arguments(use_args, storage, scratch)?
+    let target = LilBridgeTarget { kind: cgu.target.kind, triple: lil_cstring(cgu.target.triple, storage, false)? }
     let options = LilBridgeLinkOptions { target: target, kind: kind, output: out,
         arguments: unsafe { ptr.from_addr[*mut usize](builtin.addr(table.as_mut_ptr())) },
-        count: builtin.lossy_to[usize](args.len()) }
-    let payload = try lil_bytes(sizeof[LilBridgeLinkOptions]())
+        count: builtin.lossy_to[usize](use_args.len()) }
+    let payload = lil_bytes(sizeof[LilBridgeLinkOptions]())?
     defer payload.drop()
     let status = unsafe {
         ptr_store[LilBridgeLinkOptions](lil_bytes_addr(payload), 0, options)
@@ -275,11 +402,11 @@ fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: Vec[String], st
     return lil_bridge_check(status, cgu.error, "link LLVM objects")
 }
 
-fn lil_archive(cgu: LilCgu, output: String, args: Vec[String], storage: Vec[Bytes]) -> Result[void, String] {
-    let out = try lil_cstring(output, storage, false)
+fn lil_archive(cgu: LilCgu, output: String, args: DomainVec[String], storage: DomainVec[DomainBytes]) -> Result[void, String] {
+    let out = lil_cstring(output, storage, false)?
     let scratch = ScratchArena.create(16384) catch { return Err("cannot allocate archive argument storage") }
     defer scratch.destroy()
-    let table = try lil_arguments(args, storage, scratch)
+    let table = lil_arguments(args, storage, scratch)?
     let status = unsafe {
         keel_llvm_bridge_write_archive(out, ptr.from_addr[*mut usize](builtin.addr(table.as_mut_ptr())),
                                       builtin.lossy_to[usize](args.len()), cgu.error.as_mut_ptr())
@@ -287,16 +414,16 @@ fn lil_archive(cgu: LilCgu, output: String, args: Vec[String], storage: Vec[Byte
     return lil_bridge_check(status, cgu.error, "write LLVM archive")
 }
 
-pub fn host_prelink_elf(target: String, output: String, args: Vec[String]) -> Result[void, String] {
-    let storage = Vec[Bytes].new()
+pub fn host_prelink_elf(target: String, output: String, args: DomainVec[String]) -> Result[void, String] {
+    let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
-    let cgu = try lil_cgu_open(LilBackendOptions { target: target }, true, storage)
+    let cgu = lil_cgu_open(LilBackendOptions { target: target }, true, storage)?
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
     return lil_bridge_link(cgu, 1, output, args, storage)
 }
 
-fn lil_append_inputs(args: Vec[String], libraries: String, format: String) {
-    let lines = split_vec(libraries, "\n")
+fn lil_append_inputs(args: DomainVec[String], libraries: String, format: String) {
+    let lines = domain_split(libraries, "\n")
     defer lines.drop()
     for line in lines {
         let arg = if str_at(line, str_len(line) - 1) == 13 { lil_slice(line, 0, str_len(line) - 1) } else { line }
@@ -314,7 +441,7 @@ pub fn lil_linux_arch(target: LilTarget) -> String {
 
 fn lil_linux_library(target: LilTarget, roots: LilRoots, name: String) -> String {
     let machine = lil_linux_arch(target) + "-linux-gnu"
-    let dirs = Vec[String].new()
+    let dirs = DomainVec[String].new()
     defer dirs.drop()
     if roots.sdk != "" {
         let lib = host_path_join(roots.sdk, "usr/lib")
@@ -344,8 +471,8 @@ fn lil_linux_loader(target: LilTarget) -> String {
     return if lil_file_exists(standard) { standard } else { "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" }
 }
 
-fn lil_gcc_version(name: String, version: Vec[i64]) -> bool {
-    let components = split_vec(name, ".")
+fn lil_gcc_version(name: String, version: DomainVec[i64]) -> bool {
+    let components = domain_split(name, ".")
     defer components.drop()
     if components.len() == 0 || components.len() > 4 { return false }
     for i in 0..4 {
@@ -362,7 +489,7 @@ fn lil_gcc_version(name: String, version: Vec[i64]) -> bool {
     return true
 }
 
-fn lil_gcc_newer(version: Vec[i64], latest: Vec[i64], dir: String, selected: String) -> bool {
+fn lil_gcc_newer(version: DomainVec[i64], latest: DomainVec[i64], dir: String, selected: String) -> bool {
     for i in 0..4 {
         let a = version.index_get(i)
         let b = latest.index_get(i)
@@ -373,22 +500,22 @@ fn lil_gcc_newer(version: Vec[i64], latest: Vec[i64], dir: String, selected: Str
 
 fn lil_select_linux_gcc_dir(arch: String, shared: bool, roots: [3]String) -> String {
     let prefix = arch + "-"
-    let version = Vec[i64].new()
+    let version = DomainVec[i64].new()
     defer version.drop()
-    let latest = Vec[i64].new()
+    let latest = DomainVec[i64].new()
     defer latest.drop()
     for i in 0..4 { version.push(0); latest.push(0) }
     let mut selected = ""
     for root in roots {
-        let triples = Vec[String].new()
+        let triples = DomainVec[String].new()
         defer triples.drop()
-        hps_list_names(root, triples) catch { continue }
+        lil_list_names(root, triples) catch { continue }
         for triple in triples {
             if !str_starts_with(triple, prefix) || !contains(triple + "-", "-linux-") { continue }
             let triple_dir = host_path_join(root, triple)
-            let versions = Vec[String].new()
+            let versions = DomainVec[String].new()
             defer versions.drop()
-            hps_list_names(triple_dir, versions) catch { continue }
+            lil_list_names(triple_dir, versions) catch { continue }
             for name in versions {
                 let dir = host_path_join(triple_dir, name)
                 if !lil_gcc_version(name, version) || !lil_file_exists(host_path_join(dir, "libgcc.a")) { continue }
@@ -409,7 +536,7 @@ fn lil_linux_gcc_dir(target: LilTarget, shared: bool) -> String {
         ["/usr/lib/gcc", "/usr/lib64/gcc", "/usr/local/lib/gcc"])
 }
 
-fn lil_append_linux_libraries(args: Vec[String], target: LilTarget, roots: LilRoots, gcc: String,
+fn lil_append_linux_libraries(args: DomainVec[String], target: LilTarget, roots: LilRoots, gcc: String,
     crtend: String) {
     let dir = lil_linux_library(target, roots, "")
     if dir != "" { args.push("-L" + dir) }
@@ -434,7 +561,7 @@ fn lil_append_linux_libraries(args: Vec[String], target: LilTarget, roots: LilRo
     if crtn != "" { args.push(crtn) }
 }
 
-fn lil_append_windows_libraries(args: Vec[String]) {
+fn lil_append_windows_libraries(args: DomainVec[String]) {
     let crt = unsafe { keel_rt_host_win_crt() }
     let static_crt = crt == "MultiThreaded" || crt == "MultiThreadedDebug"
     let suffix = if crt == "MultiThreadedDebug" || crt == "MultiThreadedDebugDLL" { "d.lib" } else { ".lib" }
@@ -443,43 +570,92 @@ fn lil_append_windows_libraries(args: Vec[String]) {
     args.push(startup + suffix)
     args.push(prefix + "vcruntime" + suffix)
     args.push(prefix + "ucrt" + suffix)
-    for name in ["legacy_stdio_definitions.lib", "kernel32.lib", "ws2_32.lib", "synchronization.lib", "bcrypt.lib"] {
-        args.push(name)
-    }
+    args.push("legacy_stdio_definitions.lib")
+    args.push("kernel32.lib")
+    args.push("ws2_32.lib")
+    args.push("synchronization.lib")
+    args.push("bcrypt.lib")
+    args.push("crypt32.lib")
 }
 
-fn lil_append_windows_link_flags(args: Vec[String]) {
+fn lil_append_windows_link_flags(args: DomainVec[String]) {
     args.push("/OPT:REF")
     args.push("/Brepro")
     if unsafe { keel_env_get("KOVA_FORCE_BUNDLED_SYSROOT") } != "1" {
-        let search = split_vec(unsafe { keel_env_get("LIB") }, ";")
+        let search = domain_split(unsafe { keel_env_get("LIB") }, ";")
         defer search.drop()
         for dir in search { if dir != "" { args.push("/libpath:" + dir) } }
     }
 }
 
-pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBackendOptions, target: LilTarget,
+fn lil_canonical_path(path: String) -> String {
+    let real = lil_normal_path(unsafe { keel_rt_host_realpath(path) })
+    return if real != "" { real } else { path }
+}
+
+pub fn lil_find_debug_runtime_dylib(libs: LilNativeRuntimeLibs) -> String {
+    let configured = lil_normal_path(unsafe { keel_env_get("KEEL_RT_DYLIB") })
+    if configured != "" {
+        if lil_file_exists(configured) {
+            let canonical = lil_canonical_path(configured)
+            if host_inspect_macho_dylib(canonical).is_ok() { return canonical }
+        }
+        return ""
+    }
+    if host_path_basename(libs.full) == "libkeel_rt.a" {
+        let sibling = host_path_join(host_path_dirname(libs.full), "libkeel_rt.dylib")
+        if lil_file_exists(sibling) {
+            let canonical = lil_canonical_path(sibling)
+            if host_inspect_macho_dylib(canonical).is_ok() { return canonical }
+        }
+    }
+    return ""
+}
+
+fn lil_append_runtime_archive(args: DomainVec[String], library: String, format: String, shared: bool, is_macos: bool) {
+    if library == "" { return }
+    if shared {
+        if is_macos { args.push("-load_hidden") }
+        else if format == "linux" { args.push("--exclude-libs=" + host_path_basename(library)) }
+    }
+    args.push(library)
+}
+
+pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], options: LilBackendOptions, target: LilTarget,
                      roots: LilRoots, shared: bool, output: String) -> Result[void, String] {
     let format = unsafe { keel_rt_host_os() }
     let compact = !shared && options.opt_level > 0 && !options.release_symbols &&
                   unsafe { keel_env_get("KEEL_CRASH_OUT") } == "" &&
                   unsafe { keel_env_get("KEEL_BENCH_BUILD") } != "1"
-    let libs = try lil_find_native_runtime_libs(roots, compact)
+    let libs = lil_find_native_runtime_libs(roots, compact)?
     let static_sysroot = if format == "linux" && !shared {
         lil_resolve_linux_static_sysroot(lil_linux_arch(target), roots, shared, options.libraries, false, options.libc_mode)
     } else { "" }
+    let is_macos = format == "macos" || format == "darwin"
+    let enable_icf = options.opt_level > 0 && unsafe { keel_env_get("KOVA_NO_ICF") } != "1"
+    let debug_fast_link = options.opt_level == 0 && !shared && !options.self_link &&
+                          options.freestanding_archive == "" && options.sanitizer == 0 &&
+                          static_sysroot == "" &&
+                          unsafe { keel_env_get("KOVA_STATIC_TOOLCHAIN") } != "1" &&
+                          unsafe { keel_env_get("KEEL_DEBUG_STATIC_RT") } != "1"
+    let debug_dylib = if is_macos && debug_fast_link { lil_find_debug_runtime_dylib(libs) } else { "" }
     let gcc = if format == "linux" && static_sysroot == "" { lil_linux_gcc_dir(target, shared) } else { "" }
     let mut crtend = ""
     if format == "linux" && !shared && options.libc_mode == "musl" && static_sysroot == "" {
         return Err("musl link requested but no musl sysroot was found")
     }
-    if format == "macos" || format == "darwin" {
+    if is_macos {
         let sdk = lil_sdk_root(roots)
         if sdk != "" { args.push("-syslibroot"); args.push(sdk) }
-        args.push("-dead_strip")
+        if !debug_fast_link { args.push("-dead_strip") }
         if options.macho_hotpatch { args.push("-no_deduplicate") }
+        else if enable_icf { args.push("--icf=safe") }
         if options.self_link && !shared { args.push("-stack_size"); args.push("0x2000000") }
         if shared { args.push("-install_name"); args.push("@rpath/" + host_path_basename(output)) }
+        if debug_dylib != "" {
+            args.push("-rpath")
+            args.push(host_path_dirname(debug_dylib))
+        }
     } else if format == "windows" {
         if !shared {
             args.push("/subsystem:console")
@@ -487,10 +663,12 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
             args.push(if options.self_link { "/STACK:33554432" } else { "/STACK:8388608" })
         }
         lil_append_windows_link_flags(args)
-        if options.opt_level > 0 { args.push("/OPT:ICF") }
+        if enable_icf { args.push("/OPT:ICF") }
         let bundled_win = lil_bundled_sysroot(roots, "windows-x86_64")
         if bundled_win != "" { args.push("/libpath:" + bundled_win) }
     } else if format == "linux" {
+        if enable_icf { args.push("--icf=safe") }
+        if options.release_symbols || (!shared && options.obs_mode != "off") { args.push("--build-id=sha1") }
         if static_sysroot != "" {
             let rcrt = host_path_join(static_sysroot, "rcrt1.o")
             let static_pie = !options.self_link && lil_file_exists(rcrt)
@@ -505,7 +683,6 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
             args.push("--gc-sections")
             args.push("-z")
             args.push(if options.self_link { "stack-size=33554432" } else { "stack-size=8388608" })
-            if options.release_symbols { args.push("--build-id=sha1") }
             let start_crt = if static_pie { rcrt } else { host_path_join(static_sysroot, "crt1.o") }
             args.push(start_crt)
             args.push(host_path_join(static_sysroot, "crti.o"))
@@ -513,13 +690,16 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
             if !shared {
                 args.push("-pie")
                 args.push("--eh-frame-hdr")
+                if options.self_link {
+                    args.push("-z")
+                    args.push("stack-size=33554432")
+                }
                 args.push("-dynamic-linker")
                 args.push(lil_linux_loader(target))
                 let crt = lil_linux_library(target, roots, "Scrt1.o")
                 if crt != "" { args.push(crt) }
             }
             args.push("--gc-sections")
-            if options.release_symbols { args.push("--build-id=sha1") }
             let crti = lil_linux_library(target, roots, "crti.o")
             if crti != "" { args.push(crti) }
             if shared {
@@ -535,6 +715,17 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
         }
     } else { return Err("unsupported native linker host " + format) }
     for object in objects { args.push(object) }
+    // Root the public recorder API even with section GC. In off mode the
+    // standalone archive member (including its TLS) is never extracted.
+    if options.obs_mode != "off" {
+        for symbol in ["kova_obs_ring_init", "kova_obs_ring_shutdown", "kova_obs_ring_acquire_worker",
+                       "kova_obs_emit_slot", "kova_obs_ring_freeze", "kova_obs_ring_decode_file",
+                       "kova_obs_slot_expand_v1", "kova_obs_ring_worker_path", "kova_obs_ring_mapped_bytes"] {
+            if format == "windows" { args.push("/include:" + symbol) }
+            else { args.push("-u"); args.push(if is_macos { "_" + symbol } else { symbol }) }
+        }
+        if format == "windows" { args.push("advapi32.lib") }
+    }
     if compact { args.push(libs.compact) }
     lil_append_inputs(args, options.libraries, format)
     if options.self_link {
@@ -542,17 +733,21 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
         if rsp == "" { return Err("self-link requires keel_backend_libs.rsp") }
         args.push("@" + rsp)
     }
-    // The static runtime serves this image's exports without adding its own
-    // entry points to the shared library's public ABI.
-    for library in [libs.full, libs.kova_core, libs.crypto] {
-        if library == "" { continue }
-        if shared {
-            if format == "macos" || format == "darwin" { args.push("-load_hidden") }
-            else if format == "linux" { args.push("--exclude-libs=" + host_path_basename(library)) }
-        }
-        args.push(library)
+    if debug_dylib != "" {
+        args.push(debug_dylib)
+        if options.obs_mode != "off" { args.push(libs.full) }
+    } else if format == "windows" {
+        args.push(libs.full)
+        if libs.kova_core != "" { args.push(libs.kova_core) }
+        args.push(libs.crypto)
+    } else {
+        // The static runtime serves this image's exports without adding its own
+        // entry points to the shared library's public ABI.
+        lil_append_runtime_archive(args, libs.full, format, shared, is_macos)
+        lil_append_runtime_archive(args, libs.kova_core, format, shared, is_macos)
+        lil_append_runtime_archive(args, libs.crypto, format, shared, is_macos)
     }
-    if format == "macos" || format == "darwin" { args.push("-lSystem") }
+    if is_macos { args.push("-lSystem") }
     else if format == "windows" {
         lil_append_windows_libraries(args)
     } else {
@@ -572,7 +767,7 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
     return Ok(void)
 }
 
-fn lil_wasm_inputs(args: Vec[String], objects: Vec[String], options: LilBackendOptions, target: LilTarget,
+fn lil_wasm_inputs(args: DomainVec[String], objects: DomainVec[String], options: LilBackendOptions, target: LilTarget,
                    roots: LilRoots, layered: bool) -> Result[void, String] {
     args.push("--gc-sections")
     if !options.wasm_debug && (layered || options.opt_level > 0) { args.push("--strip-all") }
@@ -615,17 +810,17 @@ fn lil_wasm_inputs(args: Vec[String], objects: Vec[String], options: LilBackendO
     return Ok(void)
 }
 
-fn lil_native_sidecar_requested(options: LilBackendOptions, kind: u32) -> bool {
+pub fn lil_native_sidecar_requested(options: LilBackendOptions, kind: u32) -> bool {
     return kind == 1 && options.opt_level > 0 && options.release_symbols
 }
 
 // The bootstrap can retain the self-link inputs as a native archive.
-fn lil_retain_cgu_archive(options: LilBackendOptions) -> bool {
+pub fn lil_retain_cgu_archive(options: LilBackendOptions) -> bool {
     return options.self_link && options.keep_object != "" &&
         unsafe { keel_env_get("KEEL_KEEP_SELF_LINK_ARCHIVE") } == "1"
 }
 
-fn lil_object_scratch(prefix: String, options: LilBackendOptions) -> String {
+pub fn lil_object_scratch(prefix: String, options: LilBackendOptions) -> String {
     if lil_retain_cgu_archive(options) {
         // The archive writer records the member paths, including directories.
         let scratch = lil_normal_path(options.keep_object) + ".objects"
@@ -634,9 +829,54 @@ fn lil_object_scratch(prefix: String, options: LilBackendOptions) -> String {
     return lil_normal_path(unsafe { keel_make_temp_dir(prefix) })
 }
 
-fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
-                    objects: Vec[String], storage: Vec[Bytes]) -> Result[void, String] {
-    let args = Vec[String].new()
+// Materialize after cache restoration as well as fresh links. Optional
+// diagnostics must never turn a successful executable link into a failure.
+pub fn kova_obs_emit_symbols(output: String, mode: String) {
+    let path = output + ".kova_sym"
+    if mode == "off" {
+        let _ = unsafe { keel_remove_file(path) }
+        kova_obs_record_symbols(output, KovaObsSymHeader {}, "")
+        return
+    }
+    let mut doc = kova_obs_extract_exe_sym_doc(output, unsafe { keel_rt_host_realpath(".") }) catch { return }
+    defer kova_obs_sym_drop(move doc)
+    let mut data = kova_obs_sidecar_encode(mut doc) catch { return }
+    defer data.drop()
+    let fs = BuildCacheFs.open(host_path_dirname(path)) catch { return }
+    defer fs.destroy()
+    if unsafe { keel_fs_os_write_bytes_atomic(fs.handle, host_path_basename(path), data.runtime_handle()) } == 0 {
+        kova_obs_record_symbols(output, doc.hdr, if doc.hdr.build_id_kind == 3 { ".pdb" } else { "" })
+    }
+}
+
+// Reuse the original header after stripping, when the executable no
+// longer has the symbols needed to regenerate a complete table.
+fn kova_obs_index_header(output: String, debug_suffix: String) {
+    let fs = BuildCacheFs.open(host_path_dirname(output)) catch { return }
+    defer fs.destroy()
+    let bytes = fs.read_range(host_path_basename(output) + ".kova_sym", 0, 80) catch { return }
+    defer bytes.drop()
+    let mut data: [80]u8 = [0; 80]
+    for i in 0..80 { data[i] = bytes.at(i) ?? 0 }
+    let hdr = kova_obs_sidecar_header(data[..]) catch { return }
+    kova_obs_record_symbols(output, hdr, debug_suffix)
+}
+
+pub fn kova_obs_cached_symbols(output: String, mode: String, release_symbols: bool) {
+    if mode == "off" { return }
+    if !lil_file_exists(output + ".kova_sym") {
+        kova_obs_emit_symbols(output, mode)
+        if !release_symbols { return }
+    } else if lil_file_exists(kova_obs_index_path()) { return }
+    let os = unsafe { keel_rt_host_os() }
+    let suffix = if os == "windows" { ".pdb" } else if !release_symbols { "" }
+        else if os == "macos" { ".dSYM" } else { ".debug" }
+    kova_obs_index_header(output, suffix)
+}
+
+pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
+                    objects: DomainVec[String], storage: DomainVec[DomainBytes]) -> Result[void, String] {
+    let args = DomainVec[String].new()
     defer args.drop()
     let start = lil_now()
     defer lil_tick(backend, 3, start)
@@ -650,16 +890,16 @@ fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String,
     if archive_debug_map {
         // ld64 records the path of each debug input. Use the retained archive
         // so the debug map refers to a durable path and deterministic members.
-        let input = Vec[String].new()
+        let input = DomainVec[String].new()
         defer input.drop()
         input.push("-force_load")
         input.push(options.keep_object)
-        try lil_native_inputs(args, input, options, cgu.target, backend.roots, false, output)
-        try lil_archive(cgu, options.keep_object, objects, storage)
+        lil_native_inputs(args, input, options, cgu.target, backend.roots, false, output)?
+        lil_archive(cgu, options.keep_object, objects, storage)?
     } else if kind <= 2 {
-        try lil_native_inputs(args, objects, options, cgu.target, backend.roots, kind == 2, output)
+        lil_native_inputs(args, objects, options, cgu.target, backend.roots, kind == 2, output)?
     } else {
-        try lil_wasm_inputs(args, objects, options, cgu.target, backend.roots, kind == 4)
+        lil_wasm_inputs(args, objects, options, cgu.target, backend.roots, kind == 4)?
     }
     if kind == 1 && !options.self_link && !options.release_symbols &&
         (options.keep_object == "" || options.macho_hotpatch) &&
@@ -676,9 +916,11 @@ fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String,
                     discard_object_paths: !options.retain_debug_object && objects.len() == 1 &&
                         str_starts_with(host_path_basename(host_path_dirname(objects.index_get(0))), "keel-lil-"),
                 }
-                return link(request, |arguments: Vec[String]| {
+                link(request, |arguments: DomainVec[String]| {
                     return lil_bridge_link(cgu, kind, output, arguments, storage)
-                })
+                })?
+                kova_obs_emit_symbols(output, options.obs_mode)
+                return Ok(void)
             }
         }
     }
@@ -686,13 +928,14 @@ fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String,
         if archive_debug_map { unsafe { keel_remove_file(options.keep_object) } }
         return Err(message)
     }
+    if kind == 1 { kova_obs_emit_symbols(output, options.obs_mode) }
     if retain_archive && !archive_debug_map {
-        try lil_archive(cgu, options.keep_object, objects, storage)
+        lil_archive(cgu, options.keep_object, objects, storage)?
     }
     return Ok(void)
 }
 
-fn host_llvm_default_roots() -> LilRoots {
+pub fn host_llvm_default_roots() -> LilRoots {
     let executable = host_root_path(unsafe { keel_rt_host_executable() })
     let response = host_root_path(unsafe { keel_env_get("KEEL_BACKEND_RSP") })
     let built = host_root_path(unsafe { keel_rt_host_build_directory() })
@@ -707,29 +950,29 @@ fn host_llvm_default_roots() -> LilRoots {
     }
 }
 
-pub fn lil_external_link_args(args: Vec[String], requested: String, object_runtime: bool) -> Result[String, String] {
+pub fn lil_external_link_args(args: DomainVec[String], requested: String, object_runtime: bool) -> Result[String, String] {
     let roots = host_llvm_default_roots()
     let wasm32 = requested == "wasm32-unknown-unknown" || requested == "wasm32-unknown-wasip2" || requested == "wasm32-wasip2"
     if wasm32 || requested == "wasm64-unknown-unknown" {
         if object_runtime { return Err("--emit-obj-runtime requires a native target") }
-        let objects = Vec[String].new()
+        let objects = DomainVec[String].new()
         defer objects.drop()
         args.push("-m")
         args.push(if wasm32 { "wasm32" } else { "wasm64" })
         args.push("--no-entry")
         let target = LilTarget { kind: if wasm32 { 2 } else { 3 }, triple: requested, data_layout: "" }
-        try lil_wasm_inputs(args, objects, LilBackendOptions {}, target, roots, false)
+        lil_wasm_inputs(args, objects, LilBackendOptions {}, target, roots, false)?
         return Ok(requested)
     }
     if requested != "" && unsafe { keel_llvm_bridge_is_host_target(requested) } == 0 {
         return Err("no SDK runtime for target " + requested + "; select a host-compatible native or supported Wasm target")
     }
-    let buffer = try lil_bytes(256)
+    let buffer = lil_bytes(256)?
     defer buffer.drop()
     if unsafe { keel_llvm_bridge_default_host_triple(buffer.as_mut_ptr(), 256) } != 0 {
         return Err("cannot determine native SDK target")
     }
-    let libs = try lil_find_native_runtime_libs(roots, false)
+    let libs = lil_find_native_runtime_libs(roots, false)?
     args.push(libs.full)
     if libs.kova_core != "" {
         // Build trees and older SDKs still have two archives. The release SDK
@@ -738,7 +981,7 @@ pub fn lil_external_link_args(args: Vec[String], requested: String, object_runti
         args.push(libs.full)
     }
     args.push(libs.crypto)
-    let os = host_os()
+    let os = unsafe { keel_rt_host_os() }
     if os == "macos" || os == "darwin" { args.push("-lSystem") }
     else if os == "windows" { lil_append_windows_libraries(args) }
     else if os == "linux" {
@@ -751,7 +994,7 @@ pub fn lil_external_link_args(args: Vec[String], requested: String, object_runti
 
 fn lil_symbol_tool(tool: String, fallback: String) -> String {
     let configured = unsafe { keel_env_get("KEEL_LLVM_TOOLS_DIR") }
-    let dirs = split_vec(unsafe { keel_env_get("PATH") }, ":")
+    let dirs = domain_split(unsafe { keel_env_get("PATH") }, ":")
     defer dirs.drop()
     for name in [tool, fallback] {
         if name == "" { continue }
@@ -767,19 +1010,23 @@ fn lil_symbol_tool(tool: String, fallback: String) -> String {
     return ""
 }
 
-fn lil_write_release_sidecar(executable: String) -> Result[void, String] {
+pub fn lil_write_release_sidecar(executable: String) -> Result[void, String] {
     let os = unsafe { keel_rt_host_os() }
     if os == "macos" {
         let dsymutil = lil_symbol_tool("dsymutil", "")
         let strip = lil_symbol_tool("llvm-strip", "strip")
-        try lil_symbol_command(dsymutil, [executable, "-o", executable + ".dSYM"])
-        return lil_symbol_command(strip, ["-S", executable, ""])
+        lil_symbol_command(dsymutil, [executable, "-o", executable + ".dSYM"])?
+        lil_symbol_command(strip, ["-S", executable, ""])?
+        kova_obs_index_header(executable, ".dSYM")
+        return Ok(void)
     }
     if os == "linux" {
         let objcopy = lil_symbol_tool("llvm-objcopy", "objcopy")
         let sidecar = executable + ".debug"
-        try lil_symbol_command(objcopy, ["--only-keep-debug", executable, sidecar])
-        return lil_symbol_command(objcopy, ["--strip-debug", "--add-gnu-debuglink=" + sidecar, executable])
+        lil_symbol_command(objcopy, ["--only-keep-debug", executable, sidecar])?
+        lil_symbol_command(objcopy, ["--strip-debug", "--add-gnu-debuglink=" + sidecar, executable])?
+        kova_obs_index_header(executable, ".debug")
+        return Ok(void)
     }
     return Err("release line-table sidecars require a Mach-O or ELF executable")
 }
@@ -789,5 +1036,50 @@ fn lil_symbol_command(tool: String, args: [3]String) -> Result[void, String] {
     for i in 0..args.len() { if args[i] != "" { cmd = cmd.arg(args[i]) } }
     let status = cmd.status() catch { return Err("could not run release symbol tool " + tool) }
     if status != 0 { return Err("release symbol tool " + tool + " failed (exit " + i64_text(status) + ")") }
+    return Ok(void)
+}
+
+pub fn lil_gzip_size(bytes: DomainBytes) -> Option[i64] {
+    let size = unsafe { keel_llvm_bridge_gzip_size(bytes.as_mut_ptr(), bytes.len()) }
+    return if size < 0 { None } else { Some(size) }
+}
+
+pub fn lil_wasm_runtime_dir() -> String {
+    let configured = lil_normal_path(unsafe { keel_env_get("KEEL_WASM_RUNTIME_DIR") })
+    if configured != "" && lil_file_exists(host_path_join(configured, "rt_wasm_math.o")) { return configured }
+    let roots = host_llvm_default_roots()
+    for name in ["libkeel_rt_core_wasm32.a", "libkeel_rt_micro_wasm32_pic.a", "libkeel_rt_core_wasm64.a"] {
+        let mut archive = ""
+        if configured != "" {
+            let candidate = host_path_join(configured, name)
+            if lil_file_exists(candidate) { archive = candidate }
+        }
+        if archive == "" { archive = lil_find_wasm_archive(roots, name) }
+        if archive == "" {
+            let rt_lib = lil_normal_path(unsafe { keel_env_get("KEEL_RT_LIB") })
+            if rt_lib != "" {
+                let candidate = host_path_join(host_path_dirname(rt_lib), name)
+                if lil_file_exists(candidate) { archive = candidate }
+            }
+        }
+        if archive != "" { return host_path_dirname(archive) }
+    }
+    return ""
+}
+
+pub fn lil_link_single_object(object: String, output: String, options: LilBackendOptions) -> Result[void, String] {
+    let storage = DomainVec[DomainBytes].new()
+    defer lil_free_storage(storage)
+    let cgu = lil_cgu_open(options, true, storage)?
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    let args = DomainVec[String].new()
+    defer args.drop()
+    let objects = DomainVec[String].new()
+    defer objects.drop()
+    objects.push(object)
+    lil_native_inputs(args, objects, options, cgu.target, host_llvm_default_roots(), false, output)?
+    lil_bridge_link(cgu, 1, output, args, storage)?
+    kova_obs_emit_symbols(output, options.obs_mode)
+    if options.release_symbols { lil_write_release_sidecar(output)? }
     return Ok(void)
 }

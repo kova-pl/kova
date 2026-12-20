@@ -1,0 +1,1567 @@
+//! Unified Work-Stealing Parallel DAG Executor with Front+Back Pipelined
+//! Overlap (Pillar 4). Reuses `std.task.native.native_workers` with `workers=1`
+//! deterministic fallback. ZERO mutable globals and ZERO legacy KIR / `state*` imports.
+package kova_stage1
+
+import runtime_abi
+import kova_syntax_arena
+import kova_syntax_decl
+import kova_hir_pool
+import kova_hir_model
+import kova_hir_mono
+import kova_hir_borrow
+import kova_query_model
+import kova_query_graph
+import kova_query_scan
+import kova_query_cache
+import build_cas.{BuildCacheFs}
+import stage1.pir.cbpir_format.{CBPIR_FN_EXTERN, cbpir_validate_blob}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.bytes.{DomainBytes}
+import std.task.native.{WorkerScope, native_workers}
+import std.alloc.{Layout, SystemAllocator}
+import std.mem.{ArenaMgr}
+import std.text.{copy_string, ends_with, starts_with}
+import rt.atomic.{MemoryOrder, atomic_load_u64, atomic_store_u64, atomic_fetch_add_u64, atomic_cmpxchg_u64_raw}
+
+// ── Front+Back Pipelined Completion Callback & Execution Report ───────────────
+
+pub struct PkgReadyEvent {
+    pub pkg_id: u32,
+    pub pkg_name: String,
+    pub worker_index: i64,
+    pub exports_digest: u64,
+    pub cbpir_digest: u64,
+    pub cbpir_len: i64,
+    pub cgu_count: i64,
+    pub active_frontends: i64,
+    pub timestamp_ns: i64,
+    pub hir: TypedHir,
+}
+
+pub fn dag_noop_ready_cb(_ctx: i64, _ev: *const PkgReadyEvent) -> void {
+    return
+}
+
+pub struct DagBackendLowerInput {
+    pub pkg_id: u32,
+    pub pkg_name: String,
+    pub worker_index: i64,
+    pub cbpir_digest: u64,
+    pub cbpir_bytes: DomainBytes,
+    pub is_entry_pkg: bool,
+}
+
+pub struct DagBackendLowerOutput {
+    pub ok: bool,
+    pub error: String,
+    pub cgu_handles: DomainVec[CguObjectHandle],
+    pub cas_hits: i64,
+    pub cas_misses: i64,
+}
+
+pub fn dag_noop_lower_cb(_ctx: i64, _in_ptr: *const DagBackendLowerInput, _out_ptr: *mut DagBackendLowerOutput) -> void {
+    return
+}
+
+pub struct DagExecOptions {
+    pub workers: i64,
+    pub emit_artifacts: bool,
+    pub has_ready_cb: bool,
+    pub ready_cb: extern "C" fn(i64, *const PkgReadyEvent) -> void,
+    pub ready_ctx: i64,
+    pub has_lower_cb: bool,
+    pub lower_cb: extern "C" fn(i64, *const DagBackendLowerInput, *mut DagBackendLowerOutput) -> void,
+    pub lower_ctx: i64,
+    pub entry_pkg_id: i64, // -1 = auto
+    pub cache_dir: String, // optional disk cache dir for JIT Red-Green hydration across cold CLI runs
+    pub frontend_delay_pkg_id: i64, // optional test hook (-1 = disabled): busy-spin loops for slow sibling simulation
+    pub frontend_delay_iters: i64,
+    pub worker_arenas_addr: i64, // optional per-worker ArenaMgr array (count >= workers) for thread-safe arena isolation
+    pub lazy_bpir: bool, // defer reading/validating .bpir blobs for disk-hydrated green packages until actually lowered
+}
+
+impl DagExecOptions {
+    pub fn parallel(workers: i64) -> DagExecOptions {
+        return DagExecOptions {
+            workers: if workers <= 0 { 1 } else { workers },
+            emit_artifacts: true,
+            has_ready_cb: false,
+            ready_cb: dag_noop_ready_cb,
+            ready_ctx: 0,
+            has_lower_cb: false,
+            lower_cb: dag_noop_lower_cb,
+            lower_ctx: 0,
+            entry_pkg_id: -1,
+            cache_dir: "",
+            frontend_delay_pkg_id: -1,
+            frontend_delay_iters: 0,
+            worker_arenas_addr: 0,
+            lazy_bpir: false,
+        }
+    }
+}
+
+pub struct DagPkgReport {
+    pub pkg_id: u32,
+    pub pkg_name: String,
+    pub was_green: bool,
+    pub hydrated_from_disk: bool,
+    pub exports_green_cutoff: bool,
+    pub exports_red_change: bool,
+    pub exports_digest: u64,
+    pub hir_digest: u64,
+    pub cbpir_digest: u64,
+    pub error_count: i64,
+    pub parsed_files: i64,
+    pub reused_ast_files: i64,
+    pub cas_hits: i64,
+    pub cas_misses: i64,
+    pub frontend_worker: i64,
+    pub backend_worker: i64,
+    pub frontend_start_ns: i64,
+    pub frontend_done_ns: i64,
+    pub backend_start_ns: i64,
+    pub backend_done_ns: i64,
+    pub active_frontends_at_backend: i64,
+    pub ready_cb_invoked: bool,
+}
+
+pub struct DagExecReport {
+    pub total_pkgs: i64,
+    pub recomputed_pkgs: i64,
+    pub green_skipped_pkgs: i64,
+    pub exports_green_cutoffs: i64,
+    pub exports_red_changes: i64,
+    pub total_errors: i64,
+    pub overlap_events: i64,
+    pub cas_hits: i64,
+    pub cas_misses: i64,
+    pub elapsed_ns: i64,
+    pub workers_used: i64,
+    pub pkgs: DomainVec[DagPkgReport],
+    pub diagnostics: DomainVec[String],
+}
+
+impl DagExecReport {
+    pub fn destroy(self) -> void {
+        self.pkgs.destroy()
+        self.diagnostics.destroy()
+    }
+}
+
+// ── Unified Work-Stealing Queue & Per-Package Isolated Slots ──────────────────
+
+struct DagQueueHeader {
+    fe_tail: u64,
+    fe_head: u64,
+    be_tail: u64,
+    be_head: u64,
+    completed_jobs: u64,
+    in_flight_frontends: u64,
+    in_flight_backends: u64,
+    overlap_events: u64,
+}
+
+struct DagQueueSlot {
+    ready: u64,
+    pkg_id: u64,
+}
+
+struct DagFileInput {
+    file_id: u32,
+    path: String,
+    content: String,
+    content_hash: u64,
+    has_cached_ast: bool,
+    cached_ast_text_hash: u64,
+    cached_ast_digest: u64,
+    cached_ast: AstArena,
+}
+
+struct DagFileOutput {
+    was_reparsed: bool,
+    file_id: u32,
+    ast_digest: u64,
+    arena: AstArena,
+}
+
+struct DagPkgInput {
+    pkg_id: u32,
+    pkg_name: String,
+    file_start: i64,
+    file_len: i64,
+    upstream: DomainVec[u32],
+    rdep_start: i64,
+    rdep_len: i64,
+    had_prev_exports: bool,
+    prev_exports_digest: u64,
+    prev_exports: PkgExports,
+    had_prev_hir: bool,
+    prev_hir: TypedHir,
+    had_prev_hir_meta: bool,
+    prev_hir_digest: u64,
+    had_prev_artifact: bool,
+    prev_artifact_digest: u64,
+    prev_dep_start: i64,
+    prev_dep_len: i64,
+}
+
+struct DagPkgFrontendOutput {
+    was_green: bool,
+    hydrated_from_disk: bool,
+    exports_green_cutoff: bool,
+    exports_red_change: bool,
+    final_exports_digest: u64,
+    has_new_exports: bool,
+    new_exports: PkgExports,
+    has_new_hir: bool,
+    new_hir: TypedHir,
+    new_hir_digest: u64,
+    error_count: i64,
+    has_new_deps: bool,
+    new_deps: DomainVec[QueryDep],
+    parsed_files: i64,
+    reused_ast_files: i64,
+    frontend_worker: i64,
+    frontend_start_ns: i64,
+    frontend_done_ns: i64,
+}
+
+struct DagPkgBackendOutput {
+    has_new_artifact: bool,
+    cbpir_bytes: DomainBytes,
+    cbpir_digest: u64,
+    has_new_cgus: bool,
+    cgu_handles: DomainVec[CguObjectHandle],
+    cas_hits: i64,
+    cas_misses: i64,
+    backend_error: String,
+    backend_worker: i64,
+    backend_start_ns: i64,
+    backend_done_ns: i64,
+    active_frontends_at_backend: i64,
+    ready_cb_invoked: bool,
+}
+
+struct DagSharedContext {
+    pkg_count: i64,
+    target_jobs: u64,
+    cgu_count: i64,
+    target_layout: HirTargetLayout,
+    emit_artifacts: bool,
+    has_ready_cb: bool,
+    ready_cb: extern "C" fn(i64, *const PkgReadyEvent) -> void,
+    ready_ctx: i64,
+    has_lower_cb: bool,
+    lower_cb: extern "C" fn(i64, *const DagBackendLowerInput, *mut DagBackendLowerOutput) -> void,
+    lower_ctx: i64,
+    entry_pkg_id: i64,
+    cache_dir: String,
+    frontend_delay_pkg_id: i64,
+    frontend_delay_iters: i64,
+    hdr_addr: i64,
+    fe_slots_addr: i64,
+    be_slots_addr: i64,
+    pending_deps_addr: i64,
+    pkg_inputs_addr: i64,
+    file_inputs_addr: i64,
+    rdep_ids_addr: i64,
+    prev_deps_addr: i64,
+    pkg_fe_outputs_addr: i64,
+    pkg_be_outputs_addr: i64,
+    file_outputs_addr: i64,
+    worker_arenas_addr: i64,
+    lazy_bpir: bool,
+}
+
+fn dag_hdr_field(hdr_addr: i64, word_index: i64) -> usize {
+    return builtin.lossy_to[usize](hdr_addr + word_index * 8)
+}
+
+fn dag_enqueue_job(slots_addr: i64, tail_addr: usize, pkg_id: u32) -> void {
+    let idx = builtin.bitcast[i64](atomic_fetch_add_u64(tail_addr, 1))
+    let slot_addr = slots_addr + idx * sizeof[DagQueueSlot]()
+    unsafe { ptr_store[u64](slot_addr + 8, 0, qdb_u64(pkg_id)) }
+    atomic_store_u64(builtin.lossy_to[usize](slot_addr), 1, MemoryOrder.Release)
+}
+
+fn dag_try_claim_job(slots_addr: i64, head_addr: usize, tail_addr: usize) -> i64 {
+    while true {
+        let head = atomic_load_u64(head_addr, MemoryOrder.Acquire)
+        let tail = atomic_load_u64(tail_addr, MemoryOrder.Acquire)
+        if head >= tail { return -1 }
+        let idx = builtin.bitcast[i64](head)
+        let slot_addr = slots_addr + idx * sizeof[DagQueueSlot]()
+        if atomic_load_u64(builtin.lossy_to[usize](slot_addr), MemoryOrder.Acquire) == 0 {
+            return -1
+        }
+        if atomic_cmpxchg_u64_raw(head_addr, head, head + 1, 0) {
+            return builtin.bitcast[i64](unsafe { ptr_load[u64](slot_addr + 8, 0) })
+        }
+    }
+    return -1
+}
+
+fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
+    if !inp.had_prev_exports || inp.prev_dep_len <= 0 { return false }
+    if shared.emit_artifacts && !inp.had_prev_artifact { return false }
+    let file_stride = sizeof[DagFileInput]()
+    let fe_out_stride = sizeof[DagPkgFrontendOutput]()
+    let dep_stride = sizeof[QueryDep]()
+    let mut i: i64 = 0
+    while i < inp.prev_dep_len {
+        let dep = unsafe { ptr_load[QueryDep](shared.prev_deps_addr + (inp.prev_dep_start + i) * dep_stride, 0) }
+        if dep.key.kind == QK_FILE_TEXT {
+            // Find matching file in this package's file inputs
+            let mut found = false
+            let mut fi: i64 = 0
+            while fi < inp.file_len {
+                let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_stride, 0) }
+                if f.file_id == dep.key.id {
+                    if f.content_hash != dep.digest { return false }
+                    found = true
+                    break
+                }
+                fi += 1
+            }
+            if !found { return false }
+        } else if dep.key.kind == QK_PKG_EXPORTS {
+            let dep_pid = qdb_i64(dep.key.id)
+            if dep_pid < 0 || dep_pid >= shared.pkg_count { return false }
+            let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + dep_pid * fe_out_stride, 0) }
+            if dep_out.final_exports_digest != dep.digest { return false }
+        } else {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn dag_release_dependents(shared: DagSharedContext, inp: DagPkgInput) -> void {
+    let fe_tail_addr = dag_hdr_field(shared.hdr_addr, 0)
+    let mut rj: i64 = 0
+    while rj < inp.rdep_len {
+        let rpid = unsafe { ptr_load[u32](shared.rdep_ids_addr + (inp.rdep_start + rj) * sizeof[u32](), 0) }
+        let paddr = builtin.lossy_to[usize](shared.pending_deps_addr + qdb_i64(rpid) * 8)
+        // Atomic decrement: fetch_add(-1) returns previous value; when prev == 1, all deps are done!
+        let prev = atomic_fetch_add_u64(paddr, 18446744073709551615)
+        if prev == 1 {
+            dag_enqueue_job(shared.fe_slots_addr, fe_tail_addr, rpid)
+        }
+        rj += 1
+    }
+}
+
+fn dag_try_hydrate_from_disk_worker(shared: DagSharedContext, inp: DagPkgInput,
+                                    fe_out_addr: i64, mut fe_out: DagPkgFrontendOutput,
+                                    be_out_addr: i64) -> bool {
+    if str_eq(shared.cache_dir, "") || inp.file_len <= 0 { return false }
+    let file_in_stride = sizeof[DagFileInput]()
+    let fe_out_stride = sizeof[DagPkgFrontendOutput]()
+
+    let fhashes = DomainVec[u64].with_capacity(inp.file_len)
+    defer fhashes.destroy()
+    let mut fi: i64 = 0
+    while fi < inp.file_len {
+        let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_in_stride, 0) }
+        // The export sidecar omits wire attributes. Rehydrate declarations
+        // from the published header for downstream reflection and derives.
+        if ends_with(f.path, ".bmeta") { return false }
+        fhashes.push(f.content_hash)
+        fi += 1
+    }
+
+    let dep_digests = DomainVec[u64].with_capacity(inp.upstream.len())
+    defer dep_digests.destroy()
+    let mut di: i64 = 0
+    while di < inp.upstream.len() {
+        let dep_pid = inp.upstream.index_get(di)
+        let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + qdb_i64(dep_pid) * fe_out_stride, 0) }
+        if dep_out.final_exports_digest == 0 { return false }
+        dep_digests.push(dep_out.final_exports_digest)
+        di += 1
+    }
+
+    let input_digest = query_compute_pkg_input_digest(inp.pkg_name, fhashes, dep_digests)
+    let stem = cache_pkg_stem(inp.pkg_name, input_digest)
+    let bpir_rel = stem + ".bpir"
+    let exp_rel = stem + ".exports"
+
+    let fs = BuildCacheFs.open(shared.cache_dir) catch { return false }
+    defer fs.destroy()
+    if !fs.is_file(bpir_rel) || !fs.is_file(exp_rel) { return false }
+
+    let sidecar_raw = fs.read_bytes(exp_rel, builtin.bitcast[i64](KQ_CACHE_MAX_FILE_BYTES)) catch { return false }
+    defer sidecar_raw.drop()
+    let sidecar = decode_pkg_exports_sidecar(sidecar_raw) catch { return false }
+    if sidecar.input_digest != input_digest {
+        sidecar.destroy()
+        return false
+    }
+
+    let bpir = if shared.lazy_bpir {
+        DomainBytes.owned_with_capacity(0) catch {
+            sidecar.destroy()
+            return false
+        }
+    } else {
+        let loaded = fs.read_bytes(bpir_rel, builtin.bitcast[i64](KQ_CACHE_MAX_FILE_BYTES)) catch {
+            sidecar.destroy()
+            return false
+        }
+        let _hdr = cbpir_validate_blob(loaded) catch {
+            loaded.drop()
+            sidecar.destroy()
+            return false
+        }
+        if query_hash_bytes_fnv64(loaded) != sidecar.cbpir_digest {
+            loaded.drop()
+            sidecar.destroy()
+            return false
+        }
+        loaded
+    }
+
+    let deps = DomainVec[QueryDep].with_capacity(inp.file_len + inp.upstream.len())
+    fi = 0
+    while fi < inp.file_len {
+        let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_in_stride, 0) }
+        deps.push(QueryDep { key: DepKey { kind: QK_FILE_TEXT, id: f.file_id }, digest: f.content_hash })
+        fi += 1
+    }
+    di = 0
+    while di < inp.upstream.len() {
+        let dep_pid = inp.upstream.index_get(di)
+        let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + qdb_i64(dep_pid) * fe_out_stride, 0) }
+        deps.push(QueryDep { key: DepKey { kind: QK_PKG_EXPORTS, id: dep_pid }, digest: dep_out.final_exports_digest })
+        di += 1
+    }
+
+    let mut be_out = unsafe { ptr_load[DagPkgBackendOutput](be_out_addr, 0) }
+    fe_out.was_green = true
+    fe_out.hydrated_from_disk = true
+    fe_out.final_exports_digest = sidecar.exports_digest
+    fe_out.has_new_exports = true
+    fe_out.new_exports = sidecar.exports
+    fe_out.new_hir_digest = sidecar.hir_digest
+    fe_out.has_new_deps = true
+    fe_out.new_deps = deps
+    fe_out.frontend_done_ns = unsafe { keel_monotonic_now_ns() }
+
+    be_out.has_new_artifact = true
+    be_out.cbpir_bytes = bpir
+    be_out.cbpir_digest = sidecar.cbpir_digest
+    be_out.has_new_cgus = true
+    be_out.cgu_handles = sidecar.cgus
+
+    unsafe {
+        ptr_store[DagPkgFrontendOutput](fe_out_addr, 0, fe_out)
+        ptr_store[DagPkgBackendOutput](be_out_addr, 0, be_out)
+    }
+    dag_release_dependents(shared, inp)
+    let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 4), 2)
+    return true
+}
+
+// ── On-Demand Generic Template Hydration for Dirty Downstream Packages ────────
+
+fn dag_export_func_link_sym(ef: ExportedFunc) -> String {
+    let is_ext = (ef.cbpir_flags & CBPIR_FN_EXTERN) != 0
+    let is_meth = !str_eq(ef.owner_type, "")
+    let full_name = if is_meth { ef.owner_type + "." + ef.name } else { ef.name }
+    return hir_mangle_fn_link(ef.pkg_name, full_name, is_ext, is_meth, ef.type_param_count > 0)
+}
+
+fn dag_vec_contains_str(v: DomainVec[String], needle: String) -> bool {
+    let mut i: i64 = 0
+    while i < v.len() {
+        if str_eq(v.index_get(i), needle) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn dag_vec_contains_u32(v: DomainVec[u32], needle: u32) -> bool {
+    let mut i: i64 = 0
+    while i < v.len() {
+        if v.index_get(i) == needle { return true }
+        i += 1
+    }
+    return false
+}
+
+fn dag_targs_are_concrete(hir: TypedHir, targs: DomainVec[u32]) -> bool {
+    let mut i: i64 = 0
+    while i < targs.len() {
+        let tid = targs.index_get(i)
+        if tid == HIR_NONE || tid == HIR_TID_ERROR || tid == HIR_TID_UNKNOWN { return false }
+        let tr = hir.pool.type_row(tid)
+        if tr.kind == HIR_TY_PARAM && starts_with(hir.pool.sym_text(tr.name_sym), "$const$") {
+            i += 1
+            continue
+        }
+        if hir_type_has_param(hir, tid) { return false }
+        i += 1
+    }
+    return targs.len() > 0
+}
+
+// Imported signatures can intern concrete unique types even when no body
+// uses them. PIR registers cleanup for bindings and lowers explicit drop
+// arguments from expressions. Keep the full scan for any unique value so
+// nested field drops are covered, including in newly specialized bodies.
+fn dag_may_need_drop_templates(hir: TypedHir) -> bool {
+    for local in hir.locals { if hir.pool.is_unique(local.type_id) { return true } }
+    for stmt in hir.stmts { if hir.pool.is_unique(stmt.type_id) { return true } }
+    for pat in hir.pats { if hir.pool.is_unique(pat.type_id) { return true } }
+    for expr in hir.exprs { if hir.pool.is_unique(expr.type_id) { return true } }
+    return false
+}
+
+fn dag_find_missing_template_pids(shared: DagSharedContext, hir: TypedHir, dep_q: DomainVec[u32],
+                                  loaded_hir: DomainVec[bool], out_missing: DomainVec[u32]) -> void {
+    let missing_links = DomainVec[String].with_capacity(8)
+    defer missing_links.destroy()
+
+    // 1. Collect every imported generic / `@effects_of` callee referenced by `hir.mono_sites` without a body.
+    // Do NOT filter out unspecialized type-param sites here: when a dirty package imports an upstream
+    // generic body `bounce[T]` that calls another upstream generic `identity[T]`, `identity[T]` appears
+    // in `hir.mono_sites` with `T` before specialization, and must trigger loading `identity`'s provider!
+    let mut si: i64 = 0
+    while si < hir.mono_sites.len() {
+        let s = hir.mono_sites.index_get(si)
+        si += 1
+        if s.generic_fn_id == HIR_NONE || hir_i64(s.generic_fn_id) >= hir.funcs.len() { continue }
+        let orig_f = hir.funcs.index_get(hir_i64(s.generic_fn_id))
+        if orig_f.is_imported && orig_f.body_id == HIR_NONE {
+            let lstr = hir.pool.sym_text(orig_f.link_sym)
+            if !str_eq(lstr, "") && !dag_vec_contains_str(missing_links, lstr) {
+                missing_links.push(lstr)
+            }
+        }
+    }
+
+    // 2. Also collect imported generic `Drop.drop` methods ONLY for *concrete* generic `@unique` structs
+    // (mirroring `kova_hir_mono.kova` `mono_targs_are_concrete`, never triggering on unspecialized templates!).
+    let mut ti: i64 = 0
+    let need_drops = dag_may_need_drop_templates(hir)
+    while need_drops && ti < hir.pool.types.len() {
+        let tid_d = hir_u32(ti)
+        let trow_d = hir.pool.type_row(tid_d)
+        ti += 1
+        if trow_d.kind == HIR_TY_STRUCT && trow_d.extra_len > 0 && trow_d.def_id != HIR_NONE && hir.pool.is_unique(tid_d) {
+            let dtargs = DomainVec[u32].with_capacity(hir_i64(trow_d.extra_len))
+            let mut dti: i64 = 0
+            while dti < hir_i64(trow_d.extra_len) {
+                dtargs.push(hir.pool.extra_at(trow_d.extra_start + hir_u32(dti)))
+                dti += 1
+            }
+            let is_concrete = dag_targs_are_concrete(hir, dtargs)
+            dtargs.destroy()
+            if !is_concrete { continue }
+            let mut dfi: i64 = 0
+            while dfi < hir.funcs.len() {
+                let df = hir.funcs.index_get(dfi)
+                dfi += 1
+                if df.is_imported && df.is_method && df.is_generic && df.body_id == HIR_NONE &&
+                   df.type_param_len == trow_d.extra_len &&
+                   str_eq(hir.pool.sym_text(df.name_sym), "drop") &&
+                   df.owner_type_id != HIR_NONE && hir.pool.type_row(df.owner_type_id).def_id == trow_d.def_id {
+                    let lstr = hir.pool.sym_text(df.link_sym)
+                    if !str_eq(lstr, "") && !dag_vec_contains_str(missing_links, lstr) {
+                        missing_links.push(lstr)
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    if missing_links.len() == 0 { return }
+
+    let inp_stride = sizeof[DagPkgInput]()
+    let fe_out_stride = sizeof[DagPkgFrontendOutput]()
+    let file_in_stride = sizeof[DagFileInput]()
+
+    let mut qi: i64 = 0
+    while qi < dep_q.len() {
+        let u_pid = dep_q.index_get(qi)
+        qi += 1
+        let u_i = qdb_i64(u_pid)
+        if u_i < 0 || u_i >= shared.pkg_count || loaded_hir.index_get(u_i) { continue }
+        let u_in = unsafe { ptr_load[DagPkgInput](shared.pkg_inputs_addr + u_i * inp_stride, 0) }
+        if u_in.file_len <= 0 { continue }
+        let first_f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + u_in.file_start * file_in_stride, 0) }
+        if starts_with(first_f.path, "<sysroot>:") { continue }
+
+        let u_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + u_i * fe_out_stride, 0) }
+        let mut matched = false
+        let pkg_prefix = if !str_eq(u_in.pkg_name, "") {
+            "keel_fn_" + hir_mangle_pkg_name(u_in.pkg_name) + "__"
+        } else { "" }
+
+        if !str_eq(pkg_prefix, "") {
+            let mut mli: i64 = 0
+            while mli < missing_links.len() {
+                if starts_with(missing_links.index_get(mli), pkg_prefix) {
+                    matched = true
+                    break
+                }
+                mli += 1
+            }
+        }
+
+        if !matched && (u_out.has_new_exports || u_in.had_prev_exports) {
+            let u_exp = if u_out.has_new_exports { u_out.new_exports } else { u_in.prev_exports }
+            let mut efi: i64 = 0
+            while efi < u_exp.funcs.len() {
+                let ef = u_exp.funcs.index_get(efi)
+                efi += 1
+                if ef.type_param_count == 0 && ef.effects_of_mask == 0 { continue }
+                let elink = dag_export_func_link_sym(ef)
+                if dag_vec_contains_str(missing_links, elink) {
+                    matched = true
+                    break
+                }
+            }
+        }
+
+        if matched && !dag_vec_contains_u32(out_missing, u_pid) {
+            out_missing.push(u_pid)
+        }
+    }
+}
+
+fn dag_hydrate_template_hir_on_demand(shared: DagSharedContext, target_pid: u32) -> Option[TypedHir] {
+    let inp_stride = sizeof[DagPkgInput]()
+    let fe_out_stride = sizeof[DagPkgFrontendOutput]()
+    let file_in_stride = sizeof[DagFileInput]()
+    let u_i = qdb_i64(target_pid)
+    if u_i < 0 || u_i >= shared.pkg_count { return None }
+    let u_in = unsafe { ptr_load[DagPkgInput](shared.pkg_inputs_addr + u_i * inp_stride, 0) }
+    if u_in.file_len <= 0 { return None }
+
+    let u_asts = DomainVec[AstArena].with_capacity(u_in.file_len)
+    let owned_asts = DomainVec[AstArena].with_capacity(u_in.file_len)
+    defer {
+        let mut oi: i64 = 0
+        while oi < owned_asts.len() {
+            owned_asts.index_get(oi).destroy()
+            oi += 1
+        }
+        owned_asts.destroy()
+        u_asts.destroy()
+    }
+    let mut fi: i64 = 0
+    while fi < u_in.file_len {
+        let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (u_in.file_start + fi) * file_in_stride, 0) }
+        if starts_with(f.path, "<sysroot>:") { return None }
+        if f.has_cached_ast && f.cached_ast_text_hash == f.content_hash {
+            u_asts.push(f.cached_ast)
+        } else {
+            let a = parse_source(f.content, f.path, builtin.truncate[u16](qdb_i64(f.file_id)))
+            u_asts.push(a)
+            owned_asts.push(a)
+        }
+        fi += 1
+    }
+
+    // Collect transitive upstream exports for `target_pid` (all ancestors are already finished in the DAG!)
+    let u_merged = PkgExports.new("")
+    defer u_merged.destroy()
+    let u_dep_q = u_in.upstream
+    let mut mi = u_dep_q.len()
+    while mi > 0 {
+        mi -= 1
+        let dpid = u_dep_q.index_get(mi)
+        let d_i = qdb_i64(dpid)
+        let dout = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + d_i * fe_out_stride, 0) }
+        if dout.has_new_exports {
+            u_merged.merge_from(dout.new_exports)
+        } else {
+            let din = unsafe { ptr_load[DagPkgInput](shared.pkg_inputs_addr + d_i * inp_stride, 0) }
+            if din.had_prev_exports {
+                u_merged.merge_from(din.prev_exports)
+            }
+        }
+    }
+
+    let empty_up = DomainVec[TypedHir].new()
+    defer empty_up.destroy()
+    return Some(lower_ast_to_hir_with_templates(u_asts, u_merged, empty_up, shared.target_layout))
+}
+
+fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) -> void {
+    let inp_stride = sizeof[DagPkgInput]()
+    let fe_out_stride = sizeof[DagPkgFrontendOutput]()
+    let be_out_stride = sizeof[DagPkgBackendOutput]()
+    let file_in_stride = sizeof[DagFileInput]()
+    let file_out_stride = sizeof[DagFileOutput]()
+    let inp = unsafe { ptr_load[DagPkgInput](shared.pkg_inputs_addr + pkg_id * inp_stride, 0) }
+    let fe_out_addr = shared.pkg_fe_outputs_addr + pkg_id * fe_out_stride
+    let be_out_addr = shared.pkg_be_outputs_addr + pkg_id * be_out_stride
+    let mut fe_out = unsafe { ptr_load[DagPkgFrontendOutput](fe_out_addr, 0) }
+
+    fe_out.frontend_worker = worker_idx
+    fe_out.frontend_start_ns = unsafe { keel_monotonic_now_ns() }
+
+    // 1. O(deps) Red-Green fast check!
+    if dag_pkg_is_green_worker(shared, inp) {
+        let mut be_out = unsafe { ptr_load[DagPkgBackendOutput](be_out_addr, 0) }
+        fe_out.was_green = true
+        fe_out.final_exports_digest = inp.prev_exports_digest
+        fe_out.new_hir_digest = inp.prev_hir_digest
+        fe_out.frontend_done_ns = unsafe { keel_monotonic_now_ns() }
+        be_out.cbpir_digest = inp.prev_artifact_digest
+        unsafe {
+            ptr_store[DagPkgFrontendOutput](fe_out_addr, 0, fe_out)
+            ptr_store[DagPkgBackendOutput](be_out_addr, 0, be_out)
+        }
+        // Publish GREEN output before waking dependents; mark both frontend + skipped backend complete
+        dag_release_dependents(shared, inp)
+        let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 4), 2)
+        return
+    }
+
+    // 1.5. Just-in-time disk cache hydration (enables Red-Green Early Cutoff even across cold CLI builds!)
+    if dag_try_hydrate_from_disk_worker(shared, inp, fe_out_addr, fe_out, be_out_addr) {
+        return
+    }
+
+    // 2. RED / Cold Path: track active frontend gauge for pipelined overlap telemetry
+    let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 5), 1)
+
+    // Optional deterministic slow-sibling delay hook for pipelined overlap verification
+    if shared.frontend_delay_pkg_id == pkg_id && shared.frontend_delay_iters > 0 {
+        let mut spin: i64 = 0
+        let mut sink: u64 = 0xcbf29ce484222325
+        while spin < shared.frontend_delay_iters {
+            sink = (sink ^ builtin.bitcast[u64](spin)).wrapping_mul(0x00000100000001b3)
+            spin += 1
+        }
+        if sink == 0 { fe_out.parsed_files += 0 }
+    }
+
+    // Parse only dirty files of this package; reuse cached AstArena for unchanged files
+    let asts = DomainVec[AstArena].with_capacity(inp.file_len)
+    defer asts.destroy()
+    let ast_digests = DomainVec[u64].with_capacity(inp.file_len)
+    defer ast_digests.destroy()
+    let deps = DomainVec[QueryDep].with_capacity(inp.file_len + inp.upstream.len())
+
+    let mut fi: i64 = 0
+    while fi < inp.file_len {
+        let slot = inp.file_start + fi
+        let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + slot * file_in_stride, 0) }
+        if f.has_cached_ast && f.cached_ast_text_hash == f.content_hash {
+            asts.push(f.cached_ast)
+            ast_digests.push(f.cached_ast_digest)
+            fe_out.reused_ast_files += 1
+        } else {
+            let arena = parse_source(f.content, f.path, builtin.truncate[u16](qdb_i64(f.file_id)))
+            let ad = query_compute_ast_digest(arena)
+            asts.push(arena)
+            ast_digests.push(ad)
+            fe_out.parsed_files += 1
+            let fo_addr = shared.file_outputs_addr + slot * file_out_stride
+            unsafe {
+                ptr_store[DagFileOutput](fo_addr, 0, DagFileOutput {
+                    was_reparsed: true,
+                    file_id: f.file_id,
+                    ast_digest: ad,
+                    arena: arena,
+                })
+            }
+        }
+        deps.push(QueryDep {
+            key: DepKey { kind: QK_FILE_TEXT, id: f.file_id },
+            digest: f.content_hash,
+        })
+        fi += 1
+    }
+
+    // Assemble thread-local merged `PkgExports` from direct + transitive upstream packages
+    let merged_deps = PkgExports.new("")
+    defer merged_deps.destroy()
+    let dep_q = inp.upstream
+    for dep_pid in dep_q {
+        let dep_i = qdb_i64(dep_pid)
+        let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + dep_i * fe_out_stride, 0) }
+        deps.push(QueryDep {
+            key: DepKey { kind: QK_PKG_EXPORTS, id: dep_pid },
+            digest: dep_out.final_exports_digest,
+        })
+    }
+    // Merge deepest transitive dependencies first, then direct dependencies
+    let upstream_hirs = DomainVec[TypedHir].with_capacity(dep_q.len() + 1)
+    defer upstream_hirs.destroy()
+    let loaded_hir = DomainVec[bool].with_capacity(shared.pkg_count)
+    defer loaded_hir.destroy()
+    let mut lhi: i64 = 0
+    while lhi < shared.pkg_count { loaded_hir.push(false); lhi += 1 }
+    let mut loaded_hir_mut = loaded_hir
+    let mut mi = dep_q.len()
+    while mi > 0 {
+        mi -= 1
+        let dep_pid = dep_q.index_get(mi)
+        let dep_i = qdb_i64(dep_pid)
+        let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + dep_i * fe_out_stride, 0) }
+        let dep_in = unsafe { ptr_load[DagPkgInput](shared.pkg_inputs_addr + dep_i * inp_stride, 0) }
+        if dep_out.has_new_exports {
+            merged_deps.merge_from(dep_out.new_exports)
+        } else if dep_in.had_prev_exports {
+            merged_deps.merge_from(dep_in.prev_exports)
+        }
+        if dep_out.has_new_hir {
+            upstream_hirs.push(dep_out.new_hir)
+            loaded_hir_mut.index_set(dep_i, true)
+        } else if dep_in.had_prev_hir {
+            upstream_hirs.push(dep_in.prev_hir)
+            loaded_hir_mut.index_set(dep_i, true)
+        }
+    }
+
+    // Isolated per-package HIR lowering with on-demand generic template hydration
+    // for green/disk-hydrated upstream providers (ZERO shared mutable state!)
+    let mut hir = lower_ast_to_hir_with_templates(asts, merged_deps, upstream_hirs, shared.target_layout)
+    let on_demand_hirs = DomainVec[TypedHir].with_capacity(4)
+    let mut tpl_iter: i64 = 0
+    while tpl_iter < dep_q.len() + 1 {
+        let missing_pids = DomainVec[u32].with_capacity(4)
+        dag_find_missing_template_pids(shared, hir, dep_q, loaded_hir, missing_pids)
+        if missing_pids.len() == 0 {
+            missing_pids.destroy()
+            break
+        }
+        let mut added_any = false
+        let mut mki: i64 = 0
+        while mki < missing_pids.len() {
+            let mpid = missing_pids.index_get(mki)
+            mki += 1
+            let m_i = qdb_i64(mpid)
+            if m_i >= 0 && m_i < shared.pkg_count && !loaded_hir.index_get(m_i) {
+                loaded_hir_mut.index_set(m_i, true)
+                if let Some(ohir) = dag_hydrate_template_hir_on_demand(shared, mpid) {
+                    upstream_hirs.push(ohir)
+                    on_demand_hirs.push(ohir)
+                    added_any = true
+                }
+            }
+        }
+        missing_pids.destroy()
+        if !added_any { break }
+        hir.destroy()
+        hir = lower_ast_to_hir_with_templates(asts, merged_deps, upstream_hirs, shared.target_layout)
+        tpl_iter += 1
+    }
+    let mut odi: i64 = 0
+    while odi < on_demand_hirs.len() {
+        on_demand_hirs.index_get(odi).destroy()
+        odi += 1
+    }
+    on_demand_hirs.destroy()
+
+    let hir_digest = query_compute_hir_digest(hir, ast_digests)
+    let exp_clone = query_clone_pkg_exports(hir.exports)
+    let new_exp_digest = exp_clone.exports_digest
+
+    fe_out.was_green = false
+    fe_out.exports_green_cutoff = inp.had_prev_exports && inp.prev_exports_digest == new_exp_digest
+    fe_out.exports_red_change = !fe_out.exports_green_cutoff
+    fe_out.final_exports_digest = new_exp_digest
+    fe_out.has_new_exports = true
+    fe_out.new_exports = exp_clone
+    fe_out.has_new_hir = true
+    fe_out.new_hir = hir
+    fe_out.new_hir_digest = hir_digest
+    fe_out.error_count = hir.error_count()
+    fe_out.has_new_deps = true
+    fe_out.new_deps = deps
+    fe_out.frontend_done_ns = unsafe { keel_monotonic_now_ns() }
+    unsafe { ptr_store[DagPkgFrontendOutput](fe_out_addr, 0, fe_out) }
+
+    // Leave active frontend gauge BEFORE enqueuing backend & dependents
+    let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 5), 18446744073709551615)
+
+    // Front+Back Pipelined Overlap: immediately enqueue backend job onto SAME pool!
+    if shared.emit_artifacts || shared.has_ready_cb {
+        dag_enqueue_job(shared.be_slots_addr, dag_hdr_field(shared.hdr_addr, 2), inp.pkg_id)
+    } else {
+        let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 4), 1)
+    }
+
+    // Wake any downstream packages whose last pending dep was this package
+    dag_release_dependents(shared, inp)
+    let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 4), 1)
+}
+
+fn dag_exec_backend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) -> void {
+    let inp_stride = sizeof[DagPkgInput]()
+    let fe_out_stride = sizeof[DagPkgFrontendOutput]()
+    let be_out_stride = sizeof[DagPkgBackendOutput]()
+    let file_in_stride = sizeof[DagFileInput]()
+    let inp = unsafe { ptr_load[DagPkgInput](shared.pkg_inputs_addr + pkg_id * inp_stride, 0) }
+    let fe_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + pkg_id * fe_out_stride, 0) }
+    let be_out_addr = shared.pkg_be_outputs_addr + pkg_id * be_out_stride
+    let mut be_out = unsafe { ptr_load[DagPkgBackendOutput](be_out_addr, 0) }
+
+    let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 6), 1)
+    let active_fe = builtin.bitcast[i64](atomic_load_u64(dag_hdr_field(shared.hdr_addr, 5), MemoryOrder.Acquire))
+    if active_fe > 0 {
+        let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 7), 1)
+    }
+    be_out.backend_worker = worker_idx
+    be_out.backend_start_ns = unsafe { keel_monotonic_now_ns() }
+    be_out.active_frontends_at_backend = active_fe
+
+    let mut cbpir_len: i64 = 0
+    let mut cgu_n: i64 = 0
+    if shared.emit_artifacts && fe_out.has_new_hir && fe_out.error_count == 0 {
+        let fpaths = DomainVec[String].with_capacity(inp.file_len)
+        defer fpaths.destroy()
+        let mut fi: i64 = 0
+        while fi < inp.file_len {
+            let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_in_stride, 0) }
+            fpaths.push(f.path)
+            fi += 1
+        }
+        // Per-package ephemeral scratch ArenaMgr for HIR->CBPIR emission:
+        // destroys all temporary CbpirInternPool / PodBuilder / coro-split buffers
+        // immediately after serializing the owned CBPIR blob instead of retaining
+        // 39 packages of temporaries in the long-lived worker arena!
+        let cbpir_arena = ArenaMgr.unbounded()
+        let mut enc_ok = false
+        let mut enc_err_raw = ""
+        let mut enc_blob = DomainBytes.owned_with_capacity(0) catch { DomainBytes.new() }
+        enc_blob.drop()
+        with (mem: cbpir_arena) {
+            match query_encode_pkg_cbpir(fe_out.new_hir, fpaths) {
+                Ok(b) => {
+                    enc_ok = true
+                    enc_blob = b
+                },
+                Err(e) => {
+                    enc_err_raw = e
+                },
+            }
+        }
+        let enc_err = if enc_ok { "" } else { copy_string(enc_err_raw) }
+        if enc_ok && enc_blob.is_arena_backed() {
+            match DomainBytes.owned_with_capacity(enc_blob.len()) {
+                Ok(detached) => {
+                    match detached.append_bytes(enc_blob) {
+                        Ok(_) => { enc_blob = detached },
+                        Err(_) => { detached.drop(); enc_ok = false },
+                    }
+                },
+                Err(_) => { enc_ok = false },
+            }
+        }
+        cbpir_arena.destroy()
+
+        if enc_ok {
+            let blob = enc_blob
+            let cdigest = query_hash_bytes_fnv64(blob)
+            cbpir_len = blob.len()
+            if shared.has_lower_cb {
+                let mut lalloc = SystemAllocator.create()
+                let in_lay = Layout { size: sizeof[DagBackendLowerInput](), align: alignof[DagBackendLowerInput]() }
+                let out_lay = Layout { size: sizeof[DagBackendLowerOutput](), align: alignof[DagBackendLowerOutput]() }
+                let in_addr = lalloc.alloc(in_lay) catch { 0 }
+                let lout_addr = lalloc.alloc(out_lay) catch { 0 }
+                if in_addr != 0 && lout_addr != 0 {
+                    let empty_cgus = DomainVec[CguObjectHandle].new()
+                    let is_entry = shared.entry_pkg_id == pkg_id
+                    unsafe {
+                        ptr_store[DagBackendLowerInput](in_addr, 0, DagBackendLowerInput {
+                            pkg_id: inp.pkg_id,
+                            pkg_name: inp.pkg_name,
+                            worker_index: worker_idx,
+                            cbpir_digest: cdigest,
+                            cbpir_bytes: blob,
+                            is_entry_pkg: is_entry,
+                        })
+                        ptr_store[DagBackendLowerOutput](lout_addr, 0, DagBackendLowerOutput {
+                            ok: false,
+                            error: "",
+                            cgu_handles: empty_cgus,
+                            cas_hits: 0,
+                            cas_misses: 0,
+                        })
+                        let lcb = shared.lower_cb
+                        lcb(
+                            shared.lower_ctx,
+                            ptr.from_addr[*const DagBackendLowerInput](builtin.lossy_to[usize](in_addr)),
+                            ptr.from_addr[*mut DagBackendLowerOutput](builtin.lossy_to[usize](lout_addr)),
+                        )
+                    }
+                    let lout = unsafe { ptr_load[DagBackendLowerOutput](lout_addr, 0) }
+                    lalloc.free(in_addr, in_lay)
+                    lalloc.free(lout_addr, out_lay)
+                    if lout.ok {
+                        cgu_n = lout.cgu_handles.len()
+                        be_out.has_new_artifact = true
+                        be_out.cbpir_bytes = blob
+                        be_out.cbpir_digest = cdigest
+                        be_out.has_new_cgus = true
+                        be_out.cgu_handles = lout.cgu_handles
+                        be_out.cas_hits = lout.cas_hits
+                        be_out.cas_misses = lout.cas_misses
+                    } else {
+                        be_out.backend_error = if str_eq(lout.error, "") { "backend lowering failed" } else { lout.error }
+                        lout.cgu_handles.destroy()
+                        blob.drop()
+                    }
+                } else {
+                    if in_addr != 0 { lalloc.free(in_addr, in_lay) }
+                    if lout_addr != 0 { lalloc.free(lout_addr, out_lay) }
+                    be_out.backend_error = "dag: oom backend lower callback"
+                    blob.drop()
+                }
+            } else {
+                let cgus = query_partition_cgu_handles(inp.pkg_name, fe_out.new_hir, cdigest, shared.cgu_count)
+                cgu_n = cgus.len()
+                be_out.has_new_artifact = true
+                be_out.cbpir_bytes = blob
+                be_out.cbpir_digest = cdigest
+                be_out.has_new_cgus = true
+                be_out.cgu_handles = cgus
+            }
+        } else {
+            be_out.backend_error = if str_eq(enc_err, "") { "dag: cbpir encode failed" } else { enc_err }
+        }
+    }
+
+    if shared.has_ready_cb && fe_out.has_new_hir {
+        let mut ev_alloc = SystemAllocator.create()
+        let ev_layout = Layout { size: sizeof[PkgReadyEvent](), align: alignof[PkgReadyEvent]() }
+        let ev_addr = ev_alloc.alloc(ev_layout) catch { 0 }
+        if ev_addr != 0 {
+            unsafe {
+                ptr_store[PkgReadyEvent](ev_addr, 0, PkgReadyEvent {
+                    pkg_id: inp.pkg_id,
+                    pkg_name: inp.pkg_name,
+                    worker_index: worker_idx,
+                    exports_digest: fe_out.final_exports_digest,
+                    cbpir_digest: be_out.cbpir_digest,
+                    cbpir_len: cbpir_len,
+                    cgu_count: cgu_n,
+                    active_frontends: active_fe,
+                    timestamp_ns: be_out.backend_start_ns,
+                    hir: fe_out.new_hir,
+                })
+                let cb = shared.ready_cb
+                cb(shared.ready_ctx, ptr.from_addr[*const PkgReadyEvent](builtin.lossy_to[usize](ev_addr)))
+            }
+            ev_alloc.free(ev_addr, ev_layout)
+            be_out.ready_cb_invoked = true
+        }
+    }
+
+    be_out.backend_done_ns = unsafe { keel_monotonic_now_ns() }
+    unsafe { ptr_store[DagPkgBackendOutput](be_out_addr, 0, be_out) }
+    let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 6), 18446744073709551615)
+    let _ = atomic_fetch_add_u64(dag_hdr_field(shared.hdr_addr, 4), 1)
+}
+
+extern "C" fn keel_rt_host_sleep_ms(ms: i64)
+
+fn dag_worker_loop(shared_addr: i64, worker_idx: i64) -> void {
+    let shared = unsafe { ptr_load[DagSharedContext](shared_addr, 0) }
+    let fe_tail = dag_hdr_field(shared.hdr_addr, 0)
+    let fe_head = dag_hdr_field(shared.hdr_addr, 1)
+    let be_tail = dag_hdr_field(shared.hdr_addr, 2)
+    let be_head = dag_hdr_field(shared.hdr_addr, 3)
+    let completed = dag_hdr_field(shared.hdr_addr, 4)
+
+    let mut idle_polls: i64 = 0
+    while true {
+        // Prioritize ready backend jobs to maximize Front+Back Pipelined Overlap!
+        let be_pkg = dag_try_claim_job(shared.be_slots_addr, be_head, be_tail)
+        if be_pkg >= 0 {
+            idle_polls = 0
+            dag_exec_backend_job(shared, be_pkg, worker_idx)
+            continue
+        }
+        let fe_pkg = dag_try_claim_job(shared.fe_slots_addr, fe_head, fe_tail)
+        if fe_pkg >= 0 {
+            idle_polls = 0
+            dag_exec_frontend_job(shared, fe_pkg, worker_idx)
+            continue
+        }
+        if atomic_load_u64(completed, MemoryOrder.Acquire) >= shared.target_jobs {
+            break
+        }
+        // Warm graphs often end in a serial chain of dirty packages. Give
+        // short jobs a chance to publish work, then stop contending with
+        // the active workers for CPU time and the shared queue heads.
+        idle_polls += 1
+        if idle_polls >= 256 {
+            unsafe { keel_rt_host_sleep_ms(1) }
+            idle_polls = 0
+        }
+    }
+}
+
+fn dag_native_worker_entry(arg: *mut void) -> void {
+    let scope = unsafe { ptr_load[WorkerScope](builtin.lossy_to[i64](builtin.addr(arg)), 0) }
+    let shared = unsafe { ptr_load[DagSharedContext](scope.context, 0) }
+    if shared.worker_arenas_addr != 0 {
+        let w_arena = unsafe { ptr_load[ArenaMgr](shared.worker_arenas_addr, scope.index) }
+        with (mem: w_arena) {
+            dag_worker_loop(scope.context, scope.index)
+        }
+    } else {
+        dag_worker_loop(scope.context, scope.index)
+    }
+}
+
+// ── Top-Level Parallel DAG Incremental Executor ───────────────────────────────
+
+pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagExecReport, String] {
+    let t0 = unsafe { keel_monotonic_now_ns() }
+    let n = db.pkgs.len()
+    if n == 0 {
+        return Ok(DagExecReport {
+            total_pkgs: 0,
+            recomputed_pkgs: 0,
+            green_skipped_pkgs: 0,
+            exports_green_cutoffs: 0,
+            exports_red_changes: 0,
+            total_errors: 0,
+            overlap_events: 0,
+            cas_hits: 0,
+            cas_misses: 0,
+            elapsed_ns: 0,
+            workers_used: 1,
+            pkgs: DomainVec[DagPkgReport].new(),
+            diagnostics: DomainVec[String].new(),
+        })
+    }
+
+    // Count flat immutable array sizes
+    let mut total_files: i64 = 0
+    let upstream = DomainVec[DomainVec[u32]].with_capacity(n)
+    defer {
+        for ids in upstream { ids.destroy() }
+        upstream.destroy()
+    }
+    let mut total_rdeps: i64 = 0
+    let mut total_prev_deps: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let rec = db.pkgs.index_get(i)
+        total_files += rec.file_ids.len()
+        upstream.push(query_upstream_packages(db, rec.pkg_id))
+        total_rdeps += rec.rdep_pkg_ids.len()
+        let ee = db.pkg_exports.index_get(i)
+        total_prev_deps += ee.meta.deps.len()
+        i += 1
+    }
+
+    let mut alloc = SystemAllocator.create()
+    let hdr_layout = Layout { size: sizeof[DagQueueHeader](), align: alignof[DagQueueHeader]() }
+    let hdr_addr = alloc.alloc(hdr_layout) catch { return Err("dag: oom hdr") }
+    defer alloc.free(hdr_addr, hdr_layout)
+    unsafe {
+        ptr_store[DagQueueHeader](hdr_addr, 0, DagQueueHeader {
+            fe_tail: 0, fe_head: 0, be_tail: 0, be_head: 0,
+            completed_jobs: 0, in_flight_frontends: 0, in_flight_backends: 0, overlap_events: 0,
+        })
+    }
+
+    let slot_stride = sizeof[DagQueueSlot]()
+    let slots_layout = Layout { size: n * slot_stride, align: alignof[DagQueueSlot]() }
+    let fe_slots_addr = alloc.alloc(slots_layout) catch { return Err("dag: oom fe_slots") }
+    defer alloc.free(fe_slots_addr, slots_layout)
+    let be_slots_addr = alloc.alloc(slots_layout) catch { return Err("dag: oom be_slots") }
+    defer alloc.free(be_slots_addr, slots_layout)
+    i = 0
+    while i < n {
+        unsafe {
+            ptr_store[DagQueueSlot](fe_slots_addr + i * slot_stride, 0, DagQueueSlot { ready: 0, pkg_id: 0 })
+            ptr_store[DagQueueSlot](be_slots_addr + i * slot_stride, 0, DagQueueSlot { ready: 0, pkg_id: 0 })
+        }
+        i += 1
+    }
+
+    let pdeps_layout = Layout { size: n * 8, align: 8 }
+    let pending_deps_addr = alloc.alloc(pdeps_layout) catch { return Err("dag: oom pending_deps") }
+    defer alloc.free(pending_deps_addr, pdeps_layout)
+
+    let pkg_in_stride = sizeof[DagPkgInput]()
+    let pkg_in_layout = Layout { size: n * pkg_in_stride, align: alignof[DagPkgInput]() }
+    let pkg_inputs_addr = alloc.alloc(pkg_in_layout) catch { return Err("dag: oom pkg_inputs") }
+    defer alloc.free(pkg_inputs_addr, pkg_in_layout)
+
+    let file_in_stride = sizeof[DagFileInput]()
+    let file_in_cnt = if total_files > 0 { total_files } else { 1 }
+    let file_in_layout = Layout { size: file_in_cnt * file_in_stride, align: alignof[DagFileInput]() }
+    let file_inputs_addr = alloc.alloc(file_in_layout) catch { return Err("dag: oom file_inputs") }
+    defer alloc.free(file_inputs_addr, file_in_layout)
+
+    let file_out_stride = sizeof[DagFileOutput]()
+    let file_out_layout = Layout { size: file_in_cnt * file_out_stride, align: alignof[DagFileOutput]() }
+    let file_outputs_addr = alloc.alloc(file_out_layout) catch { return Err("dag: oom file_outputs") }
+    defer alloc.free(file_outputs_addr, file_out_layout)
+
+    let rdep_cnt = if total_rdeps > 0 { total_rdeps } else { 1 }
+    let rdep_layout = Layout { size: rdep_cnt * sizeof[u32](), align: 4 }
+    let rdep_ids_addr = alloc.alloc(rdep_layout) catch { return Err("dag: oom rdep_ids") }
+    defer alloc.free(rdep_ids_addr, rdep_layout)
+
+    let prev_dep_cnt = if total_prev_deps > 0 { total_prev_deps } else { 1 }
+    let prev_dep_stride = sizeof[QueryDep]()
+    let prev_dep_layout = Layout { size: prev_dep_cnt * prev_dep_stride, align: alignof[QueryDep]() }
+    let prev_deps_addr = alloc.alloc(prev_dep_layout) catch { return Err("dag: oom prev_deps") }
+    defer alloc.free(prev_deps_addr, prev_dep_layout)
+
+    let pkg_fe_out_stride = sizeof[DagPkgFrontendOutput]()
+    let pkg_fe_out_layout = Layout { size: n * pkg_fe_out_stride, align: alignof[DagPkgFrontendOutput]() }
+    let pkg_fe_outputs_addr = alloc.alloc(pkg_fe_out_layout) catch { return Err("dag: oom pkg_fe_outputs") }
+    defer alloc.free(pkg_fe_outputs_addr, pkg_fe_out_layout)
+
+    let pkg_be_out_stride = sizeof[DagPkgBackendOutput]()
+    let pkg_be_out_layout = Layout { size: n * pkg_be_out_stride, align: alignof[DagPkgBackendOutput]() }
+    let pkg_be_outputs_addr = alloc.alloc(pkg_be_out_layout) catch { return Err("dag: oom pkg_be_outputs") }
+    defer alloc.free(pkg_be_outputs_addr, pkg_be_out_layout)
+
+    // Initialize zero-owned placeholders once so empty slots hold no live heap handles
+    let dummy_arena = AstArena.new(0)
+    dummy_arena.destroy()
+    let dummy_exp = PkgExports.empty()
+    dummy_exp.destroy()
+    let dummy_hir = TypedHir.new("")
+    dummy_hir.destroy()
+    let dummy_bytes = DomainBytes.new()
+    dummy_bytes.drop()
+    let dummy_deps = DomainVec[QueryDep].new()
+    dummy_deps.destroy()
+    let dummy_cgus = DomainVec[CguObjectHandle].new()
+    dummy_cgus.destroy()
+
+    // Populate immutable per-package & per-file input snapshots
+    let mut f_cursor: i64 = 0
+    let mut r_cursor: i64 = 0
+    let mut pd_cursor: i64 = 0
+
+    i = 0
+    while i < n {
+        let rec = db.pkgs.index_get(i)
+        let ee = db.pkg_exports.index_get(i)
+        let he = db.pkg_hirs.index_get(i)
+        let ae = db.pkg_artifacts.index_get(i)
+
+        let f_start = f_cursor
+        let mut fi: i64 = 0
+        while fi < rec.file_ids.len() {
+            let fid = rec.file_ids.index_get(fi)
+            let ft = db.files.index_get(qdb_i64(fid))
+            let fa = db.asts.index_get(qdb_i64(fid))
+            let cached_hash = if fa.has_arena && fa.meta.deps.len() > 0 {
+                fa.meta.deps.index_get(0).digest
+            } else { 0 }
+            unsafe {
+                ptr_store[DagFileInput](file_inputs_addr + f_cursor * file_in_stride, 0, DagFileInput {
+                    file_id: fid,
+                    path: ft.path,
+                    content: ft.content,
+                    content_hash: ft.content_hash,
+                    has_cached_ast: fa.has_arena,
+                    cached_ast_text_hash: cached_hash,
+                    cached_ast_digest: fa.meta.value_digest,
+                    cached_ast: fa.arena,
+                })
+                ptr_store[DagFileOutput](file_outputs_addr + f_cursor * file_out_stride, 0, DagFileOutput {
+                    was_reparsed: false,
+                    file_id: fid,
+                    ast_digest: 0,
+                    arena: dummy_arena,
+                })
+            }
+            f_cursor += 1
+            fi += 1
+        }
+
+        let r_start = r_cursor
+        let mut ri: i64 = 0
+        while ri < rec.rdep_pkg_ids.len() {
+            unsafe { ptr_store[u32](rdep_ids_addr + r_cursor * sizeof[u32](), 0, rec.rdep_pkg_ids.index_get(ri)) }
+            r_cursor += 1
+            ri += 1
+        }
+
+        let pd_start = pd_cursor
+        let mut pdi: i64 = 0
+        while pdi < ee.meta.deps.len() {
+            unsafe { ptr_store[QueryDep](prev_deps_addr + pd_cursor * prev_dep_stride, 0, ee.meta.deps.index_get(pdi)) }
+            pd_cursor += 1
+            pdi += 1
+        }
+
+        unsafe {
+            ptr_store[u64](pending_deps_addr + i * 8, 0, builtin.bitcast[u64](rec.dep_pkg_ids.len()))
+            ptr_store[DagPkgInput](pkg_inputs_addr + i * pkg_in_stride, 0, DagPkgInput {
+                pkg_id: rec.pkg_id,
+                pkg_name: rec.pkg_name,
+                file_start: f_start,
+                file_len: rec.file_ids.len(),
+                upstream: upstream.index_get(i),
+                rdep_start: r_start,
+                rdep_len: rec.rdep_pkg_ids.len(),
+                had_prev_exports: ee.has_exports,
+                prev_exports_digest: ee.meta.value_digest,
+                prev_exports: ee.exports,
+                had_prev_hir: he.has_hir,
+                prev_hir: he.hir,
+                had_prev_hir_meta: he.meta.value_digest != 0,
+                prev_hir_digest: he.meta.value_digest,
+                had_prev_artifact: ae.has_artifact,
+                prev_artifact_digest: ae.cbpir_digest,
+                prev_dep_start: pd_start,
+                prev_dep_len: ee.meta.deps.len(),
+            })
+            ptr_store[DagPkgFrontendOutput](pkg_fe_outputs_addr + i * pkg_fe_out_stride, 0, DagPkgFrontendOutput {
+                was_green: false,
+                hydrated_from_disk: false,
+                exports_green_cutoff: false,
+                exports_red_change: false,
+                final_exports_digest: 0,
+                has_new_exports: false,
+                new_exports: dummy_exp,
+                has_new_hir: false,
+                new_hir: dummy_hir,
+                new_hir_digest: 0,
+                error_count: 0,
+                has_new_deps: false,
+                new_deps: dummy_deps,
+                parsed_files: 0,
+                reused_ast_files: 0,
+                frontend_worker: -1,
+                frontend_start_ns: 0,
+                frontend_done_ns: 0,
+            })
+            ptr_store[DagPkgBackendOutput](pkg_be_outputs_addr + i * pkg_be_out_stride, 0, DagPkgBackendOutput {
+                has_new_artifact: false,
+                cbpir_bytes: dummy_bytes,
+                cbpir_digest: 0,
+                has_new_cgus: false,
+                cgu_handles: dummy_cgus,
+                cas_hits: 0,
+                cas_misses: 0,
+                backend_error: "",
+                backend_worker: -1,
+                backend_start_ns: 0,
+                backend_done_ns: 0,
+                active_frontends_at_backend: 0,
+                ready_cb_invoked: false,
+            })
+        }
+
+        // Enqueue Wave 0 leaves (in ascending deterministic pkg_id order)
+        if rec.dep_pkg_ids.len() == 0 {
+            dag_enqueue_job(fe_slots_addr, dag_hdr_field(hdr_addr, 0), rec.pkg_id)
+        }
+        i += 1
+    }
+
+    let shared_layout = Layout { size: sizeof[DagSharedContext](), align: alignof[DagSharedContext]() }
+    let shared_addr = alloc.alloc(shared_layout) catch { return Err("dag: oom shared") }
+    defer alloc.free(shared_addr, shared_layout)
+
+    let cfg = db.config()
+    let mut workers_used = if opts.workers <= 1 { 1 } else if opts.workers > n { n } else { opts.workers }
+    if workers_used > 1 && opts.worker_arenas_addr == 0 {
+        // Without per-worker ArenaMgr isolation, fall back to deterministic single-thread execution
+        // so parallel OS worker threads never contend on an unsynchronized shared arena.
+        workers_used = 1
+    }
+    unsafe {
+        ptr_store[DagSharedContext](shared_addr, 0, DagSharedContext {
+            pkg_count: n,
+            target_jobs: builtin.bitcast[u64](n * 2),
+            cgu_count: cfg.cgu_count,
+            target_layout: cfg.target,
+            emit_artifacts: opts.emit_artifacts,
+            has_ready_cb: opts.has_ready_cb,
+            ready_cb: opts.ready_cb,
+            ready_ctx: opts.ready_ctx,
+            has_lower_cb: opts.has_lower_cb,
+            lower_cb: opts.lower_cb,
+            lower_ctx: opts.lower_ctx,
+            entry_pkg_id: opts.entry_pkg_id,
+            cache_dir: opts.cache_dir,
+            frontend_delay_pkg_id: opts.frontend_delay_pkg_id,
+            frontend_delay_iters: opts.frontend_delay_iters,
+            hdr_addr: hdr_addr,
+            fe_slots_addr: fe_slots_addr,
+            be_slots_addr: be_slots_addr,
+            pending_deps_addr: pending_deps_addr,
+            pkg_inputs_addr: pkg_inputs_addr,
+            file_inputs_addr: file_inputs_addr,
+            rdep_ids_addr: rdep_ids_addr,
+            prev_deps_addr: prev_deps_addr,
+            pkg_fe_outputs_addr: pkg_fe_outputs_addr,
+            pkg_be_outputs_addr: pkg_be_outputs_addr,
+            file_outputs_addr: file_outputs_addr,
+            worker_arenas_addr: opts.worker_arenas_addr,
+            lazy_bpir: opts.lazy_bpir,
+        })
+    }
+
+    // Execute across Kova's `native_workers` pool (or deterministic single-thread fallback!)
+    if workers_used <= 1 {
+        dag_worker_loop(shared_addr, 0)
+    } else {
+        let entry: extern "C" fn(*mut void) -> void = |arg: *mut void| { dag_native_worker_entry(arg) }
+        let run = native_workers()
+        if !(unsafe { run(workers_used, workers_used, shared_addr, entry) }) {
+            // Deterministic fallback if OS worker pool could not be initialized
+            workers_used = 1
+            dag_worker_loop(shared_addr, 0)
+        }
+    }
+
+    // Main thread commits all results into `QueryDb` in strictly deterministic ascending `pkg_id` order!
+    let mut f_idx: i64 = 0
+    while f_idx < total_files {
+        let fo = unsafe { ptr_load[DagFileOutput](file_outputs_addr + f_idx * file_out_stride, 0) }
+        if fo.was_reparsed {
+            db.install_file_ast(fo.file_id, fo.arena, fo.ast_digest)
+        }
+        f_idx += 1
+    }
+
+    let pkg_reports = DomainVec[DagPkgReport].with_capacity(n)
+    let diagnostics = DomainVec[String].with_capacity(8)
+    let mut recomputed_pkgs: i64 = 0
+    let mut green_skipped_pkgs: i64 = 0
+    let mut exp_cutoffs: i64 = 0
+    let mut exp_reds: i64 = 0
+    let mut total_errors: i64 = 0
+    let mut total_cas_hits: i64 = 0
+    let mut total_cas_misses: i64 = 0
+
+    i = 0
+    while i < n {
+        let rec = db.pkgs.index_get(i)
+        let fe_out = unsafe { ptr_load[DagPkgFrontendOutput](pkg_fe_outputs_addr + i * pkg_fe_out_stride, 0) }
+        let be_out = unsafe { ptr_load[DagPkgBackendOutput](pkg_be_outputs_addr + i * pkg_be_out_stride, 0) }
+        total_cas_hits += be_out.cas_hits
+        total_cas_misses += be_out.cas_misses
+        if fe_out.was_green {
+            if fe_out.hydrated_from_disk {
+                let deps_to_commit = if fe_out.has_new_deps { fe_out.new_deps } else { DomainVec[QueryDep].new() }
+                let cgus_to_commit = if be_out.has_new_cgus { be_out.cgu_handles } else { DomainVec[CguObjectHandle].new() }
+                db.install_hydrated_pkg(
+                    rec.pkg_id,
+                    fe_out.new_exports,
+                    fe_out.new_hir_digest,
+                    be_out.cbpir_bytes,
+                    be_out.cbpir_digest,
+                    cgus_to_commit,
+                    deps_to_commit,
+                )
+            } else {
+                db.mark_pkg_verified_green(rec.pkg_id)
+            }
+            green_skipped_pkgs += 1
+            db.add_stats(0, rec.file_ids.len(), 0, 1, 0, 0, 1, 0, if opts.emit_artifacts { 1 } else { 0 }, 0, 0)
+        } else {
+            recomputed_pkgs += 1
+            if fe_out.exports_green_cutoff { exp_cutoffs += 1 }
+            if fe_out.exports_red_change { exp_reds += 1 }
+            total_errors += fe_out.error_count
+
+            // Collect diagnostics in strictly deterministic package & declaration order
+            if fe_out.has_new_hir {
+                let mut di: i64 = 0
+                while di < fe_out.new_hir.diags.items.len() {
+                    let d = fe_out.new_hir.diags.items.index_get(di)
+                    diagnostics.push(rec.pkg_name + ": [" + d.code + "] " + d.msg)
+                    di += 1
+                }
+            }
+            if !str_eq(be_out.backend_error, "") {
+                total_errors += 1
+                diagnostics.push(rec.pkg_name + ": [BACKEND] " + be_out.backend_error)
+            }
+
+            let deps_to_commit = if fe_out.has_new_deps { fe_out.new_deps } else { DomainVec[QueryDep].new() }
+            let cgus_to_commit = if be_out.has_new_cgus { be_out.cgu_handles } else { DomainVec[CguObjectHandle].new() }
+            let _unchanged = db.install_pkg_computed(
+                rec.pkg_id,
+                fe_out.new_hir,
+                fe_out.new_hir_digest,
+                fe_out.new_exports,
+                deps_to_commit,
+                be_out.has_new_artifact,
+                be_out.cbpir_bytes,
+                be_out.cbpir_digest,
+                cgus_to_commit,
+            )
+            db.add_stats(
+                fe_out.parsed_files,
+                fe_out.reused_ast_files,
+                1,
+                if fe_out.exports_green_cutoff { 1 } else { 0 },
+                if fe_out.exports_red_change { 1 } else { 0 },
+                1,
+                0,
+                if be_out.has_new_artifact { 1 } else { 0 },
+                0,
+                0,
+                0,
+            )
+        }
+
+        pkg_reports.push(DagPkgReport {
+            pkg_id: rec.pkg_id,
+            pkg_name: rec.pkg_name,
+            was_green: fe_out.was_green,
+            hydrated_from_disk: fe_out.hydrated_from_disk,
+            exports_green_cutoff: fe_out.exports_green_cutoff,
+            exports_red_change: fe_out.exports_red_change,
+            exports_digest: fe_out.final_exports_digest,
+            hir_digest: fe_out.new_hir_digest,
+            cbpir_digest: be_out.cbpir_digest,
+            error_count: fe_out.error_count,
+            parsed_files: fe_out.parsed_files,
+            reused_ast_files: fe_out.reused_ast_files,
+            cas_hits: be_out.cas_hits,
+            cas_misses: be_out.cas_misses,
+            frontend_worker: fe_out.frontend_worker,
+            backend_worker: be_out.backend_worker,
+            frontend_start_ns: fe_out.frontend_start_ns,
+            frontend_done_ns: fe_out.frontend_done_ns,
+            backend_start_ns: be_out.backend_start_ns,
+            backend_done_ns: be_out.backend_done_ns,
+            active_frontends_at_backend: be_out.active_frontends_at_backend,
+            ready_cb_invoked: be_out.ready_cb_invoked,
+        })
+        i += 1
+    }
+
+    db.evict_lru_if_needed()
+
+    let overlaps = builtin.bitcast[i64](atomic_load_u64(dag_hdr_field(hdr_addr, 7), MemoryOrder.Acquire))
+    let elapsed = unsafe { keel_monotonic_now_ns() } - t0
+    return Ok(DagExecReport {
+        total_pkgs: n,
+        recomputed_pkgs: recomputed_pkgs,
+        green_skipped_pkgs: green_skipped_pkgs,
+        exports_green_cutoffs: exp_cutoffs,
+        exports_red_changes: exp_reds,
+        total_errors: total_errors,
+        overlap_events: overlaps,
+        cas_hits: total_cas_hits,
+        cas_misses: total_cas_misses,
+        elapsed_ns: if elapsed < 0 { 0 } else { elapsed },
+        workers_used: workers_used,
+        pkgs: pkg_reports,
+        diagnostics: diagnostics,
+    })
+}

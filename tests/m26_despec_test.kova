@@ -1,0 +1,164 @@
+//! M26 Compiler De-Specialization End-to-End Verification Suite.
+//! Covers:
+//!   #4: Explicit `@trusted_sync` witness on `Once` and `SingleFlight[T]`
+//!   #6: Internal `@lang(...)` markers (`vec`, `bytes`, `arena_mgr`, `eprintln`,
+//!       `task_local`) and rejection of `@lang` / `@trusted_sync` in user code
+//!   #3: Generalized `with (local: val)` non-`mem` context slots
+//!   #5: Generic `meta.fields(comptime T)` + `f.attr[...]` reflection
+//!   #2: Decoupled kernel vs library annotations + arbitrary user `@annotation`
+
+import std.sync.{Once, SingleFlight}
+import std.task.{Local, TaskMgr}
+import std.time.{Deadline}
+import std.collections.{Vec}
+import std.bytes.{Bytes}
+import std.mem.{ArenaMgr, ByteSize}
+import std.process.{Cmd}
+
+// Item #2 & #5: User-defined `@annotation` structs need zero compiler allowlisting.
+@annotation(targets: [.struct])
+pub struct entity_meta {
+    pub table: String,
+    pub version: i64 = 1,
+}
+
+@annotation(targets: [.field])
+pub struct field_rule {
+    pub label: String = "",
+    pub required: bool = false,
+}
+
+@entity_meta(table: "accounts", version: 2)
+pub struct AccountRecord {
+    @field_rule(label: "acct_id", required: true)
+    pub id: i64,
+    @field_rule(label: "acct_name", required: true)
+    pub name: String,
+    pub note: String = "",
+}
+
+fn describe_schema[T]() -> String {
+    let mut out = meta.type_name[T]() + ":"
+    if let Some(em) = meta.attr[T, entity_meta]() {
+        out = out + em.table + ":"
+    }
+    comptime for (i, f) in meta.fields(comptime T) {
+        if i != 0 { out = out + "," }
+        let rule = f.attr[field_rule]() ?? field_rule { label: "", required: false }
+        let display = if rule.label != "" { rule.label } else { f.name }
+        out = out + display + (if rule.required { "!" } else { "?" })
+    }
+    return out
+}
+
+fn build_account(id: i64, name: String, note: String) -> AccountRecord {
+    let mut b = meta.builder[AccountRecord]()
+    comptime for (i, f) in meta.fields(comptime AccountRecord) {
+        comptime if i == 0 { b.set(f, id) }
+        comptime if i == 1 { b.set(f, name) }
+        comptime if i == 2 { b.set(f, note) }
+    }
+    return b.finish()
+}
+
+// Item #4: Send witness check for `@trusted_sync` primitives.
+struct FlightPayload {
+    pub seq: i64,
+    pub score: i64,
+}
+
+fn assert_send[T: Send]() -> i64 { return 1 }
+
+fn test_trusted_sync_primitives() {
+    assert_eq(assert_send[Once](), 1)
+    assert_eq(assert_send[SingleFlight[FlightPayload]](), 1)
+
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+    let once = Once.new()
+    defer once.destroy()
+    let flight = SingleFlight[FlightPayload].new()
+    defer flight.destroy()
+
+    assert(mgr.spawn(move || {
+        let ran = once.call_once(|| {})
+        assert(ran)
+        let res = flight.do_call("k1", || {
+            return FlightPayload { seq: 7, score: 99 }
+        })
+        assert_eq(res.value.seq, 7)
+        assert_eq(res.value.score, 99)
+    }).is_ok())
+
+    assert(mgr.join(Deadline.none()))
+    assert(once.is_done())
+    assert_eq(flight.in_flight_count(), 0)
+}
+
+fn test_lang_items_runtime() {
+    // @lang("vec"), @lang("bytes"), @lang("arena_mgr"), @lang("task_local")
+    let mut v = Vec[i64].new()
+    defer v.drop()
+    v.push(10)
+    v.push(20)
+    assert_eq(v.len(), 2)
+    assert_eq(v.iter_get(1), 20)
+
+    let mut bs = Bytes.new()
+    defer bs.drop()
+    assert(bs.append_str("kova-m26").is_ok())
+    assert_eq(bs.len(), 8)
+
+    let arena = ArenaMgr.new(ByteSize.b(32768))
+    defer arena.destroy()
+    let ctx = Local[String].new()
+    with (mem: arena, ctx: "despec-ok") {
+        assert(ctx.get_or("") == "despec-ok")
+    }
+    assert(ctx.get().is_none())
+}
+
+fn test_custom_with_context() {
+    let tag = Local[String].new()
+    let res = with (tag: "outer") {
+        assert(tag.get_or("") == "outer")
+        with (tag: "inner") {
+            assert(tag.get_or("") == "inner")
+        }
+        assert(tag.get_or("") == "outer")
+        tag.get_or("")
+    }
+    assert(res == "outer")
+    assert(tag.get().is_none())
+}
+
+fn test_user_annotation_reflection() {
+    let desc = describe_schema[AccountRecord]()
+    assert(desc == "AccountRecord:accounts:acct_id!,acct_name!,note?")
+    let rec = build_account(42, "ada", "ok")
+    assert_eq(rec.id, 42)
+    assert(rec.name == "ada")
+    assert(rec.note == "ok")
+}
+
+fn test_lang_and_trusted_sync_rejected_in_user_code() {
+    let cmd = Cmd.new("python3") catch {
+        assert_msg(false, "failed to create python3 command")
+        return
+    }
+    let out = cmd.arg("-c").arg("import json, os, pathlib, subprocess, tempfile\nkova = os.environ.get('KOVA_BIN', str(pathlib.Path.cwd() / 'build/kova'))\ncases = [('@lang(\"vec\")\\nstruct FakeVec { x: i64 }\\nfn main() {}\\n', '@lang'), ('@trusted_sync\\nstruct FakeSync { x: i64 }\\nfn main() {}\\n', '@trusted_sync')]\nwith tempfile.TemporaryDirectory() as d:\n  for idx, (src, needle) in enumerate(cases):\n    p = pathlib.Path(d) / f'c{idx}.kova'\n    p.write_text(src)\n    r = subprocess.run([kova, 'check', '--format=json', str(p)], capture_output=True, text=True)\n    assert r.returncode == 1, (needle, r.stdout, r.stderr)\n    diags = json.loads(r.stdout)['targets'][0]['diagnostics']\n    assert any(x['code'] == 'E0920' and needle in x['message'] for x in diags), (needle, diags)\n").output() catch {
+        assert_msg(false, "failed to invoke user-code @lang/@trusted_sync rejection check")
+        return
+    }
+    defer out.drop()
+    assert(out.success())
+}
+
+fn main() {
+    test_trusted_sync_primitives()
+    test_lang_items_runtime()
+    test_custom_with_context()
+    test_user_annotation_reflection()
+    test_lang_and_trusted_sync_rejected_in_user_code()
+    println("m26_despec_test: PASS")
+}

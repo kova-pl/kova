@@ -33,7 +33,7 @@ def consumer(sdk, tmp_path):
                                 cwd=tmp_path, env=env, capture_output=True, text=True, timeout=90)
         assert result.returncode in (0, 1), result
         data = json.loads(result.stdout)
-        return data["diagnostics"] if command == "check" else data["warnings"] + data["errors"]
+        return data["targets"][0]["diagnostics"] if command == "check" else data["warnings"] + data["errors"]
 
     return library, run
 
@@ -48,8 +48,8 @@ def codes(items):
 def test_inventory_and_spoof(consumer):
     _, run = consumer
     source = (Path(__file__).resolve().parents[2] / "compiler/annotations.kova").read_text()
-    inventory = source.split("const PUBLIC_ANNOTATIONS: [18]String = [")[1].split("]")[0]
-    assert inventory.count('"') == 36 and "experimental" not in inventory
+    inventory = source.split("const KERNEL_ANNOTATIONS: [22]String = [")[1].split("]")[0]
+    assert inventory.count('"') == 44 and "experimental" not in inventory
     assert "E0920" in codes(run('package std.probe\n@experimental(reason: "fake")\nfn main() {}'))
 
 

@@ -1,31 +1,37 @@
 //! Source verification monotonicity for `check --ci-governance`.
 package kova_stage1
 
-import annotations
+import diagnostics.registry.{diagnostic_reason}
 import build_fetch
 import host_platform
 import kinds
-import lexer
+import kova_syntax_arena
 import runtime_abi
-import state
-import std.collections.{HashMap, HashSet, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import std.fmt.{Buf}
+import stage1.storage.command.{domain_command}
 import std.process.{Cmd}
-import std.text.{split_vec, starts_with, ends_with, trim, find_byte_offset}
+import stage1.storage.text.{domain_split}
+import std.text.{copy_string, ends_with, trim, find_byte_offset}
 
-struct HpsGovFinding { code: String, scope: String, message: String, }
+struct HpsGovFinding { code: String, reason: String, origin_code: String = "", scope: String, message: String, }
 struct HpsGovProcess { text: String, error: String, status: i64, }
 
-fn hps_args(values: []String) -> Vec[String] {
-    let args = Vec[String].new()
+fn hps_args(values: []String) -> DomainVec[String] {
+    let args = DomainVec[String].new()
     for arg in values { args.push(arg) }
     return args
 }
 
-fn hps_gov_capture(program: String, args: Vec[String]) -> Result[HpsGovProcess, String] {
+fn hps_gov_capture(program: String, args: DomainVec[String]) -> Result[HpsGovProcess, String] {
     let cmd = Cmd.new(program) catch { return Err("cannot create process for " + program) }
+    return hps_capture_cmd(domain_command(cmd, args), program)
+}
+
+fn hps_capture_cmd(move cmd: Cmd, program: String) -> Result[HpsGovProcess, String] {
     let limit = 134217728
-    let output = cmd.args(args).max_output_bytes(limit).output() catch { return Err("cannot run " + program) }
+    let output = cmd.max_output_bytes(limit).output() catch { return Err("cannot run " + program) }
     defer output.drop()
     if output.stdout_len() + output.stderr_len() >= limit { return Err("governance output limit exceeded for " + program) }
     let error = output.stderr_str() catch { "" }
@@ -34,9 +40,9 @@ fn hps_gov_capture(program: String, args: Vec[String]) -> Result[HpsGovProcess, 
     return Ok(HpsGovProcess { text: text, error: error, status: code })
 }
 
-fn hps_gov_git(dir: String, argv: Vec[String]) -> Result[HpsGovProcess, String] {
+fn hps_gov_git(dir: String, argv: DomainVec[String]) -> Result[HpsGovProcess, String] {
     defer argv.drop()
-    let args = Vec[String].new()
+    let args = DomainVec[String].new()
     defer args.drop()
     args.push("-C")
     args.push(dir)
@@ -81,7 +87,7 @@ fn hps_git_name(raw: String) -> Result[String, String] {
         }
         buf_push_byte(out, byte)
     }
-    return Ok(buf_as_str(out) + "")
+    return Ok(copy_string(buf_as_str(out)))
 }
 
 fn hps_gov_evidence(path: String) -> Result[String, String] {
@@ -98,51 +104,48 @@ fn hps_trim_newlines(text: String) -> String {
     return str_slice(text, 0, end)
 }
 
-fn hps_gov_finding(findings: Vec[HpsGovFinding], code: String, scope: String, message: String) {
-    findings.push(HpsGovFinding { code: code, scope: scope, message: message })
+fn hps_gov_finding(findings: DomainVec[HpsGovFinding], code: String, scope: String, message: String) {
+    findings.push(HpsGovFinding { code: code, reason: diagnostic_reason(code, message), scope: scope, message: message })
 }
 
 struct GovernanceBase { root: String, revision: String, }
 
 fn governance_base(dir: String, ref: String, exact: bool) -> Result[GovernanceBase, String] {
-    let origin = try hps_gov_git(dir, hps_args(["rev-parse", "--show-toplevel"]))
-    if origin.status != 0 {
-        if ref != "" { return Err("governance base requires a Git worktree") }
-        return Ok(GovernanceBase { root: "", revision: "" })
-    }
+    let origin = hps_gov_git(dir, hps_args(["rev-parse", "--show-toplevel"]))?
     let root = hps_trim_newlines(origin.text)
+    if origin.status != 0 || trim(root) == "" { return Err("governance requires a Git worktree") }
     if ref == "" {
-        let main = try hps_gov_git(root, hps_args(["merge-base", "HEAD", "origin/main"]))
+        let main = hps_gov_git(root, hps_args(["merge-base", "HEAD", "origin/main"]))?
         if main.status == 0 { return Ok(GovernanceBase { root: root, revision: hps_trim_newlines(main.text) }) }
     }
     let candidate = if ref == "" { "HEAD~1" } else { ref }
-    let commit = try hps_gov_git(root, hps_args(["rev-parse", "--verify", "--end-of-options", candidate + "^{commit}"]))
+    let commit = hps_gov_git(root, hps_args(["rev-parse", "--verify", "--end-of-options", candidate + "^{commit}"]))?
     if commit.status != 0 { return Err("cannot resolve governance base " + candidate) }
     let revision = hps_trim_newlines(commit.text)
     if ref == "" || exact { return Ok(GovernanceBase { root: root, revision: revision }) }
-    let merge = try hps_gov_git(root, hps_args(["merge-base", revision, "HEAD"]))
+    let merge = hps_gov_git(root, hps_args(["merge-base", revision, "HEAD"]))?
     if merge.status != 0 { return Err("cannot compute merge-base for governance base " + ref) }
     return Ok(GovernanceBase { root: root, revision: hps_trim_newlines(merge.text) })
 }
 
 struct GovContract { path: String, subject: String, annotation: String, predicate: String, }
 struct GovEscapes { unsafe_count: i64, allow_count: i64, }
-struct GovTest { todo: bool, targets: HashSet[String], }
+struct GovTest { todo: bool, targets: DomainSet[String], }
 struct GovRevision {
-    functions: HashSet[String],
-    contracts: Vec[GovContract],
-    approved: HashSet[String],
+    functions: DomainSet[String],
+    contracts: DomainVec[GovContract],
+    approved: DomainSet[String],
 }
 struct GovSource {
     path: String,
     revision: GovRevision,
-    tests: HashMap[String, Vec[GovTest]],
-    acknowledgements: HashSet[String],
+    tests: DomainMap[String, DomainVec[GovTest]],
+    legacy_contract: bool,
     escapes: GovEscapes,
 }
 
 fn gov_revision() -> GovRevision {
-    return GovRevision { functions: HashSet[String].create(), contracts: Vec[GovContract].new(), approved: HashSet[String].create() }
+    return GovRevision { functions: DomainSet[String].create(), contracts: DomainVec[GovContract].new(), approved: DomainSet[String].create() }
 }
 
 fn gov_revision_destroy(revision: GovRevision) {
@@ -156,7 +159,6 @@ fn gov_revision_destroy(revision: GovRevision) {
 
 fn gov_source_destroy(source: GovSource) {
     let tests = source.tests
-    let acknowledgements = source.acknowledgements
     for entry in tests {
         let variants = entry.value
         for variant in variants {
@@ -166,18 +168,27 @@ fn gov_source_destroy(source: GovSource) {
         variants.drop()
     }
     tests.drop()
-    acknowledgements.drop()
 }
 
-fn gov_token(st: CompilerState, pos: i64) -> i64 { return ivec_get(st.tok_kinds, pos) }
+struct GovAnnRecord { name: String, arg_start: i64, arg_end: i64, }
 
-fn gov_token_key(st: CompilerState, start: i64, end: i64) -> String {
+fn gov_token(stream: SyntaxTokenStream, pos: i64) -> i64 {
+    if pos < 0 || pos >= stream.len() { return TOK_EOF }
+    return stream.kinds.index_get(pos)
+}
+
+fn gov_text(stream: SyntaxTokenStream, pos: i64) -> String {
+    if pos < 0 || pos >= stream.len() { return "" }
+    return stream.texts.index_get(pos)
+}
+
+fn gov_token_key(stream: SyntaxTokenStream, start: i64, end: i64) -> String {
     let mut out = Buf.new()
     defer out.drop()
     let mut pos = start
     while pos < end {
-        let value = token_text(st, pos)
-        out.append(f"{gov_token(st, pos)}:{str_len(value)}:{value}")
+        let value = gov_text(stream, pos)
+        out.append(f"{gov_token(stream, pos)}:{str_len(value)}:{value}")
         pos += 1
     }
     return out.finish()
@@ -191,17 +202,15 @@ fn gov_group_close(kind: i64) -> bool {
     return kind == TOK_RPAREN || kind == TOK_RBRACKET || kind == TOK_RBRACE || kind == TOK_TEMPLATE_END
 }
 
-fn gov_contract_terms(st: CompilerState, source: GovSource, subject: String, annotation: String,
+fn gov_contract_terms(stream: SyntaxTokenStream, source: GovSource, subject: String, annotation: String,
     first: i64, end: i64) {
     if first >= end { return }
     let mut depth = 0
     let mut split = -1
     let mut outer_close = -1
     let mut pos = first
-    // Only split an outer conjunction. A disjunction or lower-precedence
-    // expression remains a single predicate, even if it contains `&&`.
     while pos < end {
-        let kind = gov_token(st, pos)
+        let kind = gov_token(stream, pos)
         if gov_group_open(kind) { depth += 1 }
         if gov_group_close(kind) {
             depth -= 1
@@ -214,51 +223,47 @@ fn gov_contract_terms(st: CompilerState, source: GovSource, subject: String, ann
         }
         pos += 1
     }
-    if gov_token(st, first) == TOK_LPAREN && outer_close == end - 1 {
-        gov_contract_terms(st, source, subject, annotation, first + 1, end - 1)
+    if gov_token(stream, first) == TOK_LPAREN && outer_close == end - 1 {
+        gov_contract_terms(stream, source, subject, annotation, first + 1, end - 1)
     } else if split >= 0 {
-        gov_contract_terms(st, source, subject, annotation, first, split)
-        gov_contract_terms(st, source, subject, annotation, split + 1, end)
+        gov_contract_terms(stream, source, subject, annotation, first, split)
+        gov_contract_terms(stream, source, subject, annotation, split + 1, end)
     } else {
-        source.revision.contracts.push(GovContract { path: source.path, subject: subject, annotation: annotation, predicate: gov_token_key(st, first, end) })
+        source.revision.contracts.push(GovContract { path: source.path, subject: subject, annotation: annotation, predicate: gov_token_key(stream, first, end) })
     }
 }
 
-fn gov_record_test(st: CompilerState, source: GovSource, subject: String, todo: bool, records: Vec[i64]) {
-    let targets = HashSet[String].create()
+fn gov_record_test(stream: SyntaxTokenStream, source: GovSource, subject: String, todo: bool, records: DomainVec[GovAnnRecord]) {
+    let targets = DomainSet[String].create()
     for entry in records {
-        if annotation_name(entry) != "cfg" { continue }
-        let mut pos = ivec_get(entry, 1)
-        let end = ivec_get(entry, 2)
-        // cfg_matches combines each key/value pair with AND. Keep the
-        // predicates independent of order, punctuation, and annotation grouping.
+        if entry.name != "cfg" { continue }
+        let mut pos = entry.arg_start
+        let end = entry.arg_end
         while pos + 2 < end {
-            let term = token_text(st, pos) + ":" + gov_token_key(st, pos + 2, pos + 3)
+            let term = gov_text(stream, pos) + ":" + gov_token_key(stream, pos + 2, pos + 3)
             let _added = targets.insert(term)
             pos += 4
         }
     }
     let variants = source.tests.get(subject) ?? {
-        let first = Vec[GovTest].new()
+        let first = DomainVec[GovTest].new()
         let _inserted = source.tests.upsert(subject, first)
         first
     }
     variants.push(GovTest { todo: todo, targets: targets })
 }
 
-// cfg_matches accepts four target dimensions. Encode them in a fixed order
-// so repeated annotations, argument order and ':' versus '=' are immaterial.
-fn gov_cfg_suffix(st: CompilerState, records: Vec[i64]) -> String {
+fn gov_cfg_suffix(stream: SyntaxTokenStream, records: DomainVec[GovAnnRecord]) -> String {
     let mut os = ""
     let mut arch = ""
     let mut family = ""
     let mut width = ""
     for entry in records {
-        if annotation_name(entry) != "cfg" { continue }
-        let mut pos = ivec_get(entry, 1)
-        while pos + 2 < ivec_get(entry, 2) {
-            let key = token_text(st, pos)
-            let value = gov_token_key(st, pos + 2, pos + 3)
+        if entry.name != "cfg" { continue }
+        let mut pos = entry.arg_start
+        while pos + 2 < entry.arg_end {
+            let key = gov_text(stream, pos)
+            let value = gov_token_key(stream, pos + 2, pos + 3)
             if key == "target_os" { os = value }
             if key == "target_arch" { arch = value }
             if key == "target_family" { family = value }
@@ -270,139 +275,183 @@ fn gov_cfg_suffix(st: CompilerState, records: Vec[i64]) -> String {
     return f" @cfg({os},{arch},{family},{width})"
 }
 
-fn gov_record_declaration(st: CompilerState, source: GovSource, subject: String, fn_decl: bool, records: Vec[i64]) {
-    let variant = subject + gov_cfg_suffix(st, records)
+fn gov_test_is_todo(stream: SyntaxTokenStream, entry: GovAnnRecord) -> bool {
+    let mut pos = entry.arg_start
+    while pos < entry.arg_end {
+        if gov_token(stream, pos) == TOK_IDENT && gov_text(stream, pos) == "todo" { return true }
+        pos += 1
+    }
+    return false
+}
+
+fn gov_record_declaration(stream: SyntaxTokenStream, source: GovSource, subject: String, fn_decl: bool, records: DomainVec[GovAnnRecord]) {
+    let variant = subject + gov_cfg_suffix(stream, records)
     if fn_decl { let _added = source.revision.functions.insert(variant) }
     for entry in records {
-        let annotation = annotation_name(entry)
+        let annotation = entry.name
         if fn_decl && annotation == "test" {
-            gov_record_test(st, source, "@test " + subject, test_todo_reason(st, entry) != "", records)
+            gov_record_test(stream, source, "@test " + subject, gov_test_is_todo(stream, entry), records)
         }
         if annotation == "requires" || annotation == "ensures" || annotation == "invariant" {
-            gov_contract_terms(st, source, variant, annotation, ivec_get(entry, 1), ivec_get(entry, 2))
+            gov_contract_terms(stream, source, variant, annotation, entry.arg_start, entry.arg_end)
         }
     }
 }
 
-// Only declaration scopes are traversed. Bodies can contain statement
-// annotations and closures, which cannot acquire a top-level identity.
-fn gov_collect_declarations(st: CompilerState, source: GovSource, owner: String) {
-    let records = Vec[i64].new()
+fn gov_skip_braced(stream: SyntaxTokenStream, start: i64) -> i64 {
+    if gov_token(stream, start) != TOK_LBRACE { return start }
+    let mut pos = start + 1
+    let mut depth = 1
+    while gov_token(stream, pos) != TOK_EOF && depth > 0 {
+        let k = gov_token(stream, pos)
+        if k == TOK_LBRACE { depth += 1 }
+        else if k == TOK_RBRACE { depth -= 1 }
+        pos += 1
+    }
+    return pos
+}
+
+fn gov_read_annotation(stream: SyntaxTokenStream, start: i64) -> (Option[GovAnnRecord], i64) {
+    let mut pos = start
+    if gov_token(stream, pos) != TOK_IDENT { return (None, pos) }
+    let name = gov_text(stream, pos)
+    pos += 1
+    if gov_token(stream, pos) != TOK_LPAREN {
+        return (Some(GovAnnRecord { name: name, arg_start: pos, arg_end: pos }), pos)
+    }
+    pos += 1
+    let arg_start = pos
+    let mut depth = 1
+    while gov_token(stream, pos) != TOK_EOF && depth > 0 {
+        let k = gov_token(stream, pos)
+        if gov_group_open(k) { depth += 1 }
+        else if gov_group_close(k) { depth -= 1 }
+        if depth > 0 { pos += 1 }
+    }
+    let arg_end = pos
+    if gov_token(stream, pos) == TOK_RPAREN { pos += 1 }
+    return (Some(GovAnnRecord { name: name, arg_start: arg_start, arg_end: arg_end }), pos)
+}
+
+fn gov_collect_declarations(stream: SyntaxTokenStream, start_pos: i64, source: GovSource, owner: String) -> i64 {
+    let records = DomainVec[GovAnnRecord].new()
     defer records.drop()
     let mut scope = owner
-    while peek_kind(st) != TOK_EOF && peek_kind(st) != TOK_RBRACE {
-        if consume_kind(st, TOK_AT) {
-            let start = cur_pos(st)
-            let entry = read_annotation(st)
-            if entry != 0 { records.push(entry) } else { records.clear() }
-            if cur_pos(st) == start { advance(st) }
+    let mut pos = start_pos
+    while gov_token(stream, pos) != TOK_EOF && gov_token(stream, pos) != TOK_RBRACE {
+        if gov_token(stream, pos) == TOK_AT {
+            pos += 1
+            let (rec_opt, next_pos) = gov_read_annotation(stream, pos)
+            if let Some(rec) = rec_opt { records.push(rec) } else { records.clear() }
+            pos = if next_pos == pos { pos + 1 } else { next_pos }
             continue
         }
-        if consume_kw(st, "pub") || consume_kw(st, "comptime") { continue }
-        if consume_kw(st, "extern") {
-            let _abi = consume_kind(st, TOK_STR)
+        let kind_tok = gov_token(stream, pos)
+        let word = gov_text(stream, pos)
+        if kind_tok == TOK_IDENT && (word == "pub" || word == "comptime") { pos += 1; continue }
+        if kind_tok == TOK_IDENT && word == "extern" {
+            pos += 1
+            if gov_token(stream, pos) == TOK_STR { pos += 1 }
             continue
         }
-        let start = cur_pos(st)
-        let kind = peek_text(st)
-        if owner == "" && consume_kw(st, "package") {
+        let decl_start = pos
+        if owner == "" && kind_tok == TOK_IDENT && word == "package" {
+            pos += 1
             scope = ""
-            while peek_kind(st) == TOK_IDENT {
-                scope = scope + peek_text(st)
-                advance(st)
-                if !consume_kind(st, TOK_DOT) { break }
+            while gov_token(stream, pos) == TOK_IDENT {
+                scope = scope + gov_text(stream, pos)
+                pos += 1
+                if gov_token(stream, pos) != TOK_DOT { break }
+                pos += 1
                 scope = scope + "."
             }
             scope = scope + "::"
-        } else if peek_kind(st) == TOK_IDENT && (kind == "fn" || kind == "struct" || kind == "enum" || kind == "trait" || kind == "type") &&
-            peek_kind_at(st, 1) == TOK_IDENT {
-            advance(st)
-            let subject = (if kind == "fn" { "fn " } else { "type " }) + scope + peek_text(st)
-            gov_record_declaration(st, source, subject, kind == "fn", records)
-            advance(st)
-            if kind == "trait" { gov_collect_members(st, source, scope + gov_cfg_suffix(st, records), start) }
-        } else if consume_kw(st, "impl") {
-            gov_collect_members(st, source, scope + gov_cfg_suffix(st, records), start)
-        } else if owner == "" && at_kw(st, "test") && peek_kind_at(st, 1) == TOK_STR {
-            advance(st)
-            let subject = "test " + scope + "\"" + peek_text(st) + "\""
-            advance(st)
-            if peek_kind(st) == TOK_LBRACE && skip_braced_body(st) {
-                gov_record_test(st, source, subject, false, records)
+        } else if kind_tok == TOK_IDENT && (word == "fn" || word == "struct" || word == "enum" || word == "trait" || word == "type") &&
+            gov_token(stream, pos + 1) == TOK_IDENT {
+            pos += 1
+            let subject = (if word == "fn" { "fn " } else { "type " }) + scope + gov_text(stream, pos)
+            gov_record_declaration(stream, source, subject, word == "fn", records)
+            pos += 1
+            if word == "trait" { pos = gov_collect_members(stream, pos, source, scope + gov_cfg_suffix(stream, records), decl_start) }
+        } else if kind_tok == TOK_IDENT && word == "impl" {
+            pos += 1
+            pos = gov_collect_members(stream, pos, source, scope + gov_cfg_suffix(stream, records), decl_start)
+        } else if owner == "" && kind_tok == TOK_IDENT && word == "test" && gov_token(stream, pos + 1) == TOK_STR {
+            pos += 1
+            let subject = "test " + scope + "\"" + gov_text(stream, pos) + "\""
+            pos += 1
+            if gov_token(stream, pos) == TOK_LBRACE {
+                pos = gov_skip_braced(stream, pos)
+                gov_record_test(stream, source, subject, false, records)
             }
-        } else if peek_kind(st) == TOK_LBRACE {
-            let _body = skip_braced_body(st)
+        } else if kind_tok == TOK_LBRACE {
+            pos = gov_skip_braced(stream, pos)
         } else {
-            advance(st)
+            pos += 1
         }
         records.clear()
     }
+    return pos
 }
 
-fn gov_collect_members(st: CompilerState, source: GovSource, owner: String, start: i64) {
+fn gov_collect_members(stream: SyntaxTokenStream, start_pos: i64, source: GovSource, owner: String, start: i64) -> i64 {
     let mut depth = 0
-    while peek_kind(st) != TOK_EOF {
-        let kind = peek_kind(st)
-        if depth == 0 && (kind == TOK_AT || kind == TOK_RBRACE || kind == TOK_SEMI) { return }
+    let mut pos = start_pos
+    while gov_token(stream, pos) != TOK_EOF {
+        let kind = gov_token(stream, pos)
+        if depth == 0 && (kind == TOK_AT || kind == TOK_RBRACE || kind == TOK_SEMI) { return pos }
         if depth == 0 && kind == TOK_LBRACE {
-            let mut scope = owner + "[" + token_text(st, start)
-            let mut pos = start + 1
-            while pos < cur_pos(st) { scope = scope + " " + token_text(st, pos); pos += 1 }
-            advance(st)
-            gov_collect_declarations(st, source, scope + "]::")
-            let _close = consume_kind(st, TOK_RBRACE)
-            return
+            let mut scope = owner + "[" + gov_text(stream, start)
+            let mut p = start + 1
+            while p < pos { scope = scope + " " + gov_text(stream, p); p += 1 }
+            pos += 1
+            pos = gov_collect_declarations(stream, pos, source, scope + "]::")
+            if gov_token(stream, pos) == TOK_RBRACE { pos += 1 }
+            return pos
         }
         if gov_group_open(kind) { depth += 1 }
         if gov_group_close(kind) { depth -= 1 }
-        advance(st)
+        pos += 1
     }
+    return pos
 }
 
 fn gov_source(text: String, path: String, revision: GovRevision) -> GovSource {
-    let mut source = GovSource { path: path, revision: revision, tests: HashMap[String, Vec[GovTest]].new(),
-        acknowledgements: HashSet[String].create(), escapes: GovEscapes { unsafe_count: 0, allow_count: 0 } }
+    let mut source = GovSource { path: path, revision: revision, tests: DomainMap[String, DomainVec[GovTest]].new(),
+        legacy_contract: false, escapes: GovEscapes { unsafe_count: 0, allow_count: 0 } }
     if text == "" { return source }
-    let st = st_new(false)
-    // Revisions can contain deliberate syntax-error fixtures. The ratchet
-    // needs the token stream, while ordinary `check` owns syntax diagnostics.
-    write_state_cell(st.json_diagnostics, 1)
-    let comments = Vec[String].new()
-    defer comments.drop()
-    lex_source_with_comments(st, text, path, Some(comments))
-    let marker = "@governance-ack:"
-    for comment in comments {
-        let line = trim(comment)
-        if starts_with(line, marker) {
-            let reason = trim(str_slice(line, str_len(marker), str_len(line)))
-            if reason != "" { let _added = source.acknowledgements.insert(reason) }
-        }
-    }
+    let stream = lex_syntax_source(text, path, 0)
+    defer stream.destroy()
     let mut pos = 0
-    while gov_token(st, pos) != TOK_EOF {
-        if gov_token(st, pos) == TOK_IDENT {
-            let word = token_text(st, pos)
-            let annotation = gov_token(st, pos - 1) == TOK_AT && gov_token(st, pos + 1) != TOK_DOT
+    while gov_token(stream, pos) != TOK_EOF {
+        if gov_token(stream, pos) == TOK_IDENT {
+            let word = gov_text(stream, pos)
+            let annotation = gov_token(stream, pos - 1) == TOK_AT && gov_token(stream, pos + 1) != TOK_DOT
+            if annotation && (word == "requires" || word == "ensures" || word == "invariant") && gov_token(stream, pos + 1) == TOK_LPAREN &&
+                gov_token(stream, pos + 2) == TOK_IDENT && gov_text(stream, pos + 2) == "expr" &&
+                gov_token(stream, pos + 3) == TOK_COLON && gov_token(stream, pos + 4) == TOK_STR {
+                source.legacy_contract = true
+            }
             if annotation && word == "allow" { source.escapes.allow_count += 1 }
-            if word == "unsafe" && (annotation || gov_token(st, pos + 1) == TOK_LBRACE) {
+            if word == "unsafe" && (annotation || gov_token(stream, pos + 1) == TOK_LBRACE || gov_token(stream, pos + 1) == TOK_LPAREN) {
                 source.escapes.unsafe_count += 1
             }
         }
         pos += 1
     }
-    gov_collect_declarations(st, source, "")
+    let _end = gov_collect_declarations(stream, 0, source, "")
     return source
 }
 
-fn gov_targets_cover(before: HashSet[String], after: HashSet[String]) -> bool {
+fn gov_targets_cover(before: DomainSet[String], after: DomainSet[String]) -> bool {
     for predicate in after {
         if !before.contains(predicate) { return false }
     }
     return true
 }
 
-fn gov_compare_test_variants(path: String, subject: String, before: Vec[GovTest], after: Vec[GovTest],
-    findings: Vec[HpsGovFinding]) {
+fn gov_compare_test_variants(path: String, subject: String, before: DomainVec[GovTest], after: DomainVec[GovTest],
+    findings: DomainVec[HpsGovFinding]) {
     for previous in before {
         let mut covered = false
         let mut retained = false
@@ -419,7 +468,7 @@ fn gov_compare_test_variants(path: String, subject: String, before: Vec[GovTest]
     }
 }
 
-fn gov_compare(path: String, before: GovSource, after: GovSource, findings: Vec[HpsGovFinding]) {
+fn gov_compare(path: String, before: GovSource, after: GovSource, findings: DomainVec[HpsGovFinding]) {
     for entry in before.tests {
         if let Some(current) = after.tests.get(entry.key) {
             gov_compare_test_variants(path, entry.key, entry.value, current, findings)
@@ -451,21 +500,21 @@ fn gov_identity(subject: String) -> String {
 
 fn gov_guards_overlap(left: String, right: String) -> bool {
     if gov_identity(left) != gov_identity(right) { return false }
-    let left_parts = split_vec(left, " @cfg(")
-    let right_parts = split_vec(right, " @cfg(")
+    let left_parts = domain_split(left, " @cfg(")
+    let right_parts = domain_split(right, " @cfg(")
     defer left_parts.drop()
     defer right_parts.drop()
     let mut i = 1
     while i < left_parts.len() {
         let left_part = left_parts.get(i) ?? { break }
         let left_end = find_byte_offset(left_part, ")", 0) ?? { return true }
-        let left_fields = split_vec(str_slice(left_part, 0, left_end), ",")
+        let left_fields = domain_split(str_slice(left_part, 0, left_end), ",")
         defer left_fields.drop()
         let mut j = 1
         while j < right_parts.len() {
             let right_part = right_parts.get(j) ?? { break }
             let right_end = find_byte_offset(right_part, ")", 0) ?? { return true }
-            let right_fields = split_vec(str_slice(right_part, 0, right_end), ",")
+            let right_fields = domain_split(str_slice(right_part, 0, right_end), ",")
             defer right_fields.drop()
             let mut field = 0
             while field < 4 {
@@ -481,7 +530,7 @@ fn gov_guards_overlap(left: String, right: String) -> bool {
     return true
 }
 
-fn gov_compare_contracts(before: GovRevision, after: GovRevision, findings: Vec[HpsGovFinding]) {
+fn gov_compare_contracts(before: GovRevision, after: GovRevision, findings: DomainVec[HpsGovFinding]) {
     // Callers may rely on existing guarantees and must not acquire new obligations.
     for old in before.contracts {
         if before.approved.contains(old.path) || old.annotation == "requires" { continue }
@@ -509,7 +558,7 @@ fn gov_compare_contracts(before: GovRevision, after: GovRevision, findings: Vec[
     }
 }
 
-fn gov_has_subject_term(contracts: Vec[GovContract], subject: String, term: GovContract) -> bool {
+fn gov_has_subject_term(contracts: DomainVec[GovContract], subject: String, term: GovContract) -> bool {
     for candidate in contracts {
         if candidate.subject == subject && candidate.annotation == term.annotation && candidate.predicate == term.predicate {
             return true
@@ -518,7 +567,7 @@ fn gov_has_subject_term(contracts: Vec[GovContract], subject: String, term: GovC
     return false
 }
 
-fn gov_has_term(contracts: Vec[GovContract], term: GovContract) -> bool {
+fn gov_has_term(contracts: DomainVec[GovContract], term: GovContract) -> bool {
     for candidate in contracts {
         if candidate.subject == term.subject && candidate.annotation == term.annotation && candidate.predicate == term.predicate {
             return true
@@ -529,27 +578,27 @@ fn gov_has_term(contracts: Vec[GovContract], term: GovContract) -> bool {
 
 struct GovFile { path: String, in_base: bool, in_tree: bool, in_reviewed_diff: bool, }
 
-fn gov_source_changes(base: GovernanceBase, files: Vec[GovFile]) -> Result[void, String] {
-    let tracked = try hps_gov_git(base.root, hps_args(["diff", "--no-ext-diff", "--name-status", "--no-renames",
-        base.revision, "--", "*.kova", "*.kova"]))
-    let untracked = try hps_gov_git(base.root, hps_args(["ls-files", "--others", "--exclude-standard", "--", "*.kova", "*.kova"]))
+fn gov_source_changes(base: GovernanceBase, files: DomainVec[GovFile]) -> Result[void, String] {
+    let tracked = hps_gov_git(base.root, hps_args(["diff", "--no-ext-diff", "--name-status", "--no-renames",
+        base.revision, "--", "*.kova", "*.kova"]))?
+    let untracked = hps_gov_git(base.root, hps_args(["ls-files", "--others", "--exclude-standard", "--", "*.kova", "*.kova"]))?
     if tracked.status != 0 || untracked.status != 0 { return Err("cannot list reviewed Kova sources") }
-    let pending = HashSet[String].create()
+    let pending = DomainSet[String].create()
     defer pending.drop()
-    let additions = split_vec(untracked.text, "\n")
+    let additions = domain_split(untracked.text, "\n")
     defer additions.drop()
     for raw in additions {
-        if raw != "" { let _added = pending.insert(try hps_git_name(raw)) }
+        if raw != "" { let _added = pending.insert(hps_git_name(raw)?) }
     }
-    let changes = split_vec(tracked.text, "\n")
+    let changes = domain_split(tracked.text, "\n")
     defer changes.drop()
     for raw in changes {
         if raw == "" { continue }
         let tab = find_byte_offset(raw, "\t", 0) ?? { return Err("malformed Git source change") }
         let status = str_slice(raw, 0, tab)
-        let path = try hps_git_name(str_slice(raw, tab + 1, str_len(raw)))
+        let path = hps_git_name(str_slice(raw, tab + 1, str_len(raw)))?
         // A staged deletion can leave a replacement that Git ignores.
-        let untracked_now = pending.remove_value(path).is_some() ||
+        let untracked_now = pending.remove(path) ||
             (status == "D" && canonical_file(host_path_join(base.root, path)) != "")
         files.push(GovFile { path: path, in_base: status != "A", in_tree: status != "D" || untracked_now,
             in_reviewed_diff: !untracked_now })
@@ -559,11 +608,11 @@ fn gov_source_changes(base: GovernanceBase, files: Vec[GovFile]) -> Result[void,
 }
 
 fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bool,
-    findings: Vec[HpsGovFinding]) -> Result[void, String] {
-    if base.root == "" { return Ok(void) }
-    let files = Vec[GovFile].new()
+    findings: DomainVec[HpsGovFinding]) -> Result[void, String] {
+    if trim(base.root) == "" || base.revision == "" { return Err("missing governance root or baseline") }
+    let files = DomainVec[GovFile].new()
     defer files.drop()
-    try gov_source_changes(base, files)
+    gov_source_changes(base, files)?
     let mut old = GovEscapes { unsafe_count: 0, allow_count: 0 }
     let mut current = old
     let mut acknowledged = old
@@ -574,11 +623,11 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
     let mut all_reviewed = true
     for file in files {
         let old_text = if file.in_base {
-            let blob = try hps_gov_git(base.root, hps_args(["show", base.revision + ":" + file.path]))
+            let blob = hps_gov_git(base.root, hps_args(["show", base.revision + ":" + file.path]))?
             if blob.status != 0 { return Err("cannot read base source " + file.path) }
             blob.text
         } else { "" }
-        let new_text = if file.in_tree { try hps_gov_evidence(host_path_join(base.root, file.path)) } else { "" }
+        let new_text = if file.in_tree { hps_gov_evidence(host_path_join(base.root, file.path))? } else { "" }
         let before = gov_source(old_text, file.path, baseline)
         let after = gov_source(new_text, file.path, reviewed)
         defer gov_source_destroy(before)
@@ -586,9 +635,9 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
         // The trusted acknowledgement digest covers the tracked diff. Git
         // can report both a tracked deletion and an untracked file at its path.
         all_reviewed = all_reviewed && file.in_reviewed_diff
-        let mut approved = file.in_reviewed_diff && acknowledge(file.path)
-        for reason in after.acknowledgements {
-            if !before.acknowledgements.contains(reason) { approved = true; break }
+        let approved = file.in_reviewed_diff && acknowledge(file.path)
+        if after.legacy_contract {
+            hps_gov_finding(findings, "E0891", file.path, "legacy expr: string contract requires a typed expression")
         }
         old.unsafe_count += before.escapes.unsafe_count
         old.allow_count += before.escapes.allow_count
@@ -613,7 +662,7 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
     return Ok(void)
 }
 
-fn gov_escape_finding(findings: Vec[HpsGovFinding], name: String, before: i64, after: i64, acknowledged: i64) {
+fn gov_escape_finding(findings: DomainVec[HpsGovFinding], name: String, before: i64, after: i64, acknowledged: i64) {
     if after - before > acknowledged {
         hps_gov_finding(findings, "E1905", "verification:escape-hatches",
             f"net increase in {name} escape hatches ({before} to {after}, {acknowledged} acknowledged)")

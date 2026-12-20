@@ -1,0 +1,400 @@
+//! Single-threaded coordinator. One CPU token per single-CGU worker.
+//! A job owns its request bytes and sockets until completion or cancellation.
+package kova_stage1
+
+import daemon_protocol
+import daemon_worker
+import daemon_singleflight
+import host_hardening
+import host_platform
+import host_uds
+import runtime_abi
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.json.{JsonBuilder}
+import std.mem.{ArenaMgr}
+import std.text.{copy_string, ends_with, replace_all, starts_with}
+
+extern "C" fn keel_rt_host_rss_bytes() -> u64
+
+pub struct Job {
+    request: DomainBytes,
+    key: String,
+    emitted: bool,
+    workspace: String,
+    llvm: bool,
+    priority: i64,
+    client: i32,
+    slot: i32,
+    pid: i64,
+}
+
+pub struct Scheduler {
+    pub jobs: DomainVec[Job],
+    workers: DomainVec[Worker],
+    stats: DomainVec[FlightStats],
+    budget: i64,
+    watermark: i64,
+    heavy_slots_max: i64,
+    rss_throttled_count: i64,
+}
+
+pub fn scheduler_new() -> Scheduler {
+    let cores = unsafe { kd_cores() }
+    let mb = hps_unsigned(daemon_env_get("KOVA_DAEMON_MAX_RSS_MB") ?? { "" }) ?? { 1536 }
+    let cap = if mb == 0 || mb > 1048576 { 1536 } else { builtin.lossy_to[i64](mb) }
+    let workers = if cores > 1 { cores - 1 } else { 1 }
+    let default_heavy = if cores / 2 < 1 { 1 } else if cores / 2 > 3 { 3 } else { cores / 2 }
+    let requested_heavy = hps_unsigned(daemon_env_get("KOVA_DAEMON_HEAVY_SLOTS") ?? { "" }) ?? {
+        builtin.lossy_to[u64](default_heavy)
+    }
+    let heavy = if requested_heavy < 1 { 1 } else if requested_heavy > builtin.lossy_to[u64](workers) {
+        builtin.lossy_to[u64](workers)
+    } else { requested_heavy }
+    let stats = DomainVec[FlightStats].new()
+    stats.push(FlightStats { hits: 0, misses: 0, coalesced_pkgs: 0 })
+    return Scheduler {
+        stats: stats,
+        jobs: DomainVec[Job].new(), workers: DomainVec[Worker].new(),
+        budget: workers, watermark: cap * 1048576,
+        heavy_slots_max: builtin.lossy_to[i64](heavy), rss_throttled_count: 0,
+    }
+}
+
+fn scheduler_release(pool: Scheduler, i: i64, response: String) {
+    let job = pool.jobs.index_get(i)
+    if job.client >= 0 && response != "" { let _ = daemon_send_frame(job.client, response, daemon_deadline_ms(500)) }
+    host_uds_close(job.client)
+    job.request.drop()
+    let mut j = i + 1
+    while j < pool.jobs.len() {
+        pool.jobs.set(j - 1, pool.jobs.index_get(j))
+        j += 1
+    }
+    let _ = pool.jobs.pop()
+}
+
+fn scheduler_rewrite_response(response: String, from_root: String, to_root: String) -> String {
+    let decoded = daemon_decode_exec_response(response) catch { return response }
+    if !decoded.ok {
+        return daemon_encode_error_response(replace_all(decoded.error, from_root, to_root))
+    }
+    let stdout = replace_all(decoded.stdout, from_root, to_root)
+    let stderr = replace_all(decoded.stderr, from_root, to_root)
+    return daemon_encode_exec_response(decoded.exit_code, stdout, stderr, decoded.elapsed_us)
+}
+
+// Followers keep their own request so path-sensitive output or an error
+// can be produced in their own workspace. A negative pid marks a follower.
+fn scheduler_finish(pool: Scheduler, i: i64, response: String) {
+    let job = pool.jobs.index_get(i)
+    if job.key != "" {
+        let mut j = pool.jobs.len()
+        while j > i + 1 {
+            j -= 1
+            let mut other = pool.jobs.index_get(j)
+            if other.pid != -1 || other.key != job.key { continue }
+            let forwarded = scheduler_rewrite_response(response, job.workspace, other.workspace)
+            scheduler_release(pool, j, forwarded)
+        }
+    }
+    scheduler_release(pool, i, response)
+}
+
+pub fn scheduler_drop(pool: Scheduler) {
+    for worker in pool.workers { worker_retire(worker) }
+    while !pool.jobs.is_empty() { scheduler_release(pool, pool.jobs.len() - 1, "") }
+    pool.workers.drop()
+    pool.jobs.drop()
+    pool.stats.drop()
+}
+
+pub fn scheduler_enqueue(pool: Scheduler, arena: ArenaMgr, req: DaemonRequest, raw: String, fd: i32) -> bool {
+    if req.argv.len() < 2 || pool.jobs.len() >= 512 { return false }
+    let cmd = req.argv.index_get(1)
+    if cmd != "check" && cmd != "build" && cmd != "test" && cmd != "run" { return false }
+    let mut llvm = cmd != "check"
+    let mut input = ""
+    let mut prev = ""
+    for arg in req.argv {
+        if arg == "--" { break }
+        if arg == "--backend=direct" || (prev == "--backend" && arg == "direct") { llvm = false }
+        if prev == cmd && !starts_with(arg, "-") { input = arg }
+        prev = arg
+    }
+    let cwd = hps_real(req.cwd)
+    if cwd == "" { return false }
+    let path = if starts_with(input, "/") { input } else { host_path_join(cwd, input) }
+    let real = hps_real(path)
+    let root = if real == "" { cwd } else if ends_with(real, ".kova") { host_path_dirname(real) } else { real }
+    let key = flight_key(req, real)
+    let mut follower = false
+    if key != "" {
+        for other in pool.jobs {
+            if other.key == key && other.pid >= 0 { follower = true; break }
+        }
+        let mut stats = pool.stats.index_get(0)
+        if follower { stats.hits += 1; stats.coalesced_pkgs += 1 } else { stats.misses += 1 }
+        pool.stats.set(0, stats)
+    }
+    let bytes = DomainBytes.owned_from_str(raw) catch { return false }
+    with (mem: arena) {
+        pool.jobs.push(Job {
+            request: bytes, key: copy_string(key), emitted: false, workspace: copy_string(root), llvm: llvm,
+            priority: if req.op == "dev_build" { 0 } else if cmd == "test" { 2 } else { 1 },
+            client: fd, slot: -1, pid: if follower { -1 } else { 0 },
+        })
+    }
+    return true
+}
+
+fn scheduler_remove(pool: Scheduler, index: i64) {
+    worker_retire(pool.workers.index_get(index))
+    let last = pool.workers.len() - 1
+    if index < last { pool.workers.set(index, pool.workers.index_get(last)) }
+    let _ = pool.workers.pop()
+}
+
+fn scheduler_worker(pool: Scheduler, exe: String, job: Job) -> i64 {
+    let mut idle: i64 = -1
+    let mut match_index: i64 = -1
+    let mut busy: i64 = 0
+    let mut i: i64 = 0
+    while i < pool.workers.len() {
+        let w = pool.workers.index_get(i)
+        if w.busy {
+            busy += 1
+        } else {
+            idle = i
+            if w.workspace == job.workspace && w.llvm == job.llvm { match_index = i }
+        }
+        i += 1
+    }
+    if busy >= pool.budget { return -1 }
+    if match_index >= 0 { return match_index }
+    if pool.workers.len() >= pool.budget && idle >= 0 { scheduler_remove(pool, idle) }
+    let Some(w) = worker_spawn(exe, job.workspace, job.llvm) else { return -2 }
+    pool.workers.push(w)
+    return pool.workers.len() - 1
+}
+
+fn scheduler_heavy_active(pool: Scheduler) -> i64 {
+    let mut active: i64 = 0
+    for job in pool.jobs { if job.llvm && job.pid > 0 { active += 1 } }
+    return active
+}
+
+fn scheduler_heavy_limit(pool: Scheduler, active: i64) -> i64 {
+    if active == 0 { return 1 }
+    let rss = builtin.lossy_to[i64](unsafe { keel_rt_host_rss_bytes() })
+    let high = host_daemon_rss_exceeded() || rss >= pool.watermark * 85 / 100
+    if high { return 0 }
+    let elevated = rss >= pool.watermark * 70 / 100
+    let mut limit = if elevated { 1 } else { pool.heavy_slots_max }
+    let estimate_mb = hps_unsigned(daemon_env_get("KOVA_DAEMON_HEAVY_JOB_EST_MB") ?? { "" }) ?? { 320 }
+    let estimate = builtin.lossy_to[i64](estimate_mb) * 1048576
+    if active > 0 && rss + (active + 1) * estimate >= pool.watermark { limit = 1 }
+    return limit
+}
+
+fn scheduler_dispatchable(mut pool: Scheduler, job: Job) -> bool {
+    if !job.llvm { return true }
+    let active = scheduler_heavy_active(pool)
+    let limit = scheduler_heavy_limit(pool, active)
+    if active >= limit {
+        if limit == 0 { pool.rss_throttled_count += 1 }
+        return false
+    }
+    return true
+}
+
+pub fn scheduler_dispatch(pool: Scheduler, exe: String) {
+    while true {
+        let mut best: i64 = -1
+        let mut i: i64 = 0
+        while i < pool.jobs.len() {
+            let job = pool.jobs.index_get(i)
+            if job.pid == 0 && scheduler_dispatchable(pool, job) &&
+               (best < 0 || job.priority < pool.jobs.index_get(best).priority) { best = i }
+            i += 1
+        }
+        if best < 0 { break }
+        let mut job = pool.jobs.index_get(best)
+        let index = scheduler_worker(pool, exe, job)
+        if index == -1 { break }
+        if index < 0 {
+            scheduler_finish(pool, best, daemon_encode_error_response("worker spawn failed"))
+            continue
+        }
+        let mut worker = pool.workers.index_get(index)
+        let deadline = daemon_deadline_ms(2000)
+        if !daemon_send_header(worker.control, KD_REQUEST, job.request.len(), deadline) ||
+           !host_uds_transfer(worker.control, job.request, 0, job.request.len(), true, deadline) {
+            scheduler_remove(pool, index)
+            scheduler_finish(pool, best, daemon_encode_error_response("worker unavailable"))
+            continue
+        }
+        job.pid = worker.pid
+        worker.busy = true
+        pool.workers.set(index, worker)
+        pool.jobs.set(best, job)
+    }
+}
+
+pub fn scheduler_interest(pool: Scheduler) {
+    let mut i: i64 = 0
+    while i < pool.workers.len() {
+        let mut w = pool.workers.index_get(i)
+        w.slot = unsafe { kd_add(w.control) }
+        let _ = unsafe { kd_add(w.stdout) }
+        let _ = unsafe { kd_add(w.stderr) }
+        pool.workers.set(i, w)
+        i += 1
+    }
+    i = 0
+    while i < pool.jobs.len() {
+        let mut job = pool.jobs.index_get(i)
+        job.slot = unsafe { kd_add(job.client) }
+        pool.jobs.set(i, job)
+        i += 1
+    }
+}
+
+fn scheduler_stream(pool: Scheduler, j: i64, fd: i32, kind: u8, drain: bool) -> bool {
+    let mut buf = DomainBytes.try_with_capacity(32768) catch { return false }
+    defer buf.drop()
+    while true {
+        let n = unsafe { kd_chunk(fd, buf.as_mut_ptr(), 32768) }
+        if n <= 0 { break }
+        let mut job = pool.jobs.index_get(j)
+        job.emitted = true
+        pool.jobs.set(j, job)
+        if job.client < 0 { continue }
+        buf.set_len(n)
+        let deadline = daemon_deadline_ms(500)
+        if !daemon_send_header(job.client, kind, n, deadline) ||
+           !host_uds_transfer(job.client, buf, 0, n, true, deadline) { return false }
+        let chunk = buf.to_str_raw() catch { "" }
+        if chunk != "" && job.key != "" {
+            for other in pool.jobs {
+                if other.key != job.key || other.pid != -1 || other.client < 0 { continue }
+                let forwarded = replace_all(chunk, job.workspace, other.workspace)
+                let forwarded_bytes = DomainBytes.owned_from_str(forwarded) catch { continue }
+                let forwarded_len = forwarded_bytes.len()
+                let sent = daemon_send_header(other.client, kind, forwarded_len, deadline) &&
+                    host_uds_transfer(other.client, forwarded_bytes, 0, forwarded_len, true, deadline)
+                forwarded_bytes.drop()
+                if !sent {
+                    host_uds_close(other.client)
+                }
+            }
+        }
+        if !drain { break }
+    }
+    return true
+}
+
+pub fn scheduler_service(pool: Scheduler) {
+    let mut i = pool.jobs.len()
+    while i > 0 {
+        i -= 1
+        let mut job = pool.jobs.index_get(i)
+        // A client can only CANCEL or disconnect after submitting its request.
+        if job.client < 0 || unsafe { kd_ready(job.slot) } == 0 { continue }
+        if job.pid == -1 {
+            scheduler_release(pool, i, "")
+            continue
+        }
+        let mut followers: i64 = 0
+        if job.pid != -1 && job.key != "" {
+            for other in pool.jobs {
+                if other.key == job.key && other.pid == -1 && other.client >= 0 { followers += 1 }
+            }
+        }
+        if job.pid >= 0 && followers > 0 {
+            host_uds_close(job.client)
+            job.client = -1
+            pool.jobs.set(i, job)
+            continue
+        }
+        if job.pid > 1 { unsafe { kd_kill_pgroup(job.pid, 2) } }
+        scheduler_release(pool, i, "")
+    }
+    i = pool.workers.len()
+    while i > 0 {
+        i -= 1
+        let mut w = pool.workers.index_get(i)
+        let done = unsafe { kd_ready(w.slot) } != 0
+        if !w.busy {
+            if done { scheduler_remove(pool, i) }
+            continue
+        }
+        let mut j: i64 = 0
+        while j < pool.jobs.len() && pool.jobs.index_get(j).pid != w.pid { j += 1 }
+        if j == pool.jobs.len() {
+            scheduler_remove(pool, i)
+            continue
+        }
+        let stdout = done || unsafe { kd_ready(w.slot + 1) } != 0
+        let stderr = done || unsafe { kd_ready(w.slot + 2) } != 0
+        if (stdout && !scheduler_stream(pool, j, w.stdout, KD_STDOUT_CHUNK, done)) ||
+           (stderr && !scheduler_stream(pool, j, w.stderr, KD_STDERR_CHUNK, done)) {
+            scheduler_finish(pool, j, "")
+            scheduler_remove(pool, i)
+            continue
+        }
+        if !done { continue }
+        let raw = daemon_recv_frame(w.control, daemon_deadline_ms(1000)) catch { "" }
+        if raw == "" {
+            scheduler_finish(pool, j, daemon_encode_error_response("worker exited unexpectedly"))
+            scheduler_remove(pool, i)
+            continue
+        }
+        scheduler_finish(pool, j, raw)
+        if unsafe { kd_rss_bytes(w.pid) } > pool.watermark {
+            scheduler_remove(pool, i)
+        } else {
+            w.busy = false
+            pool.workers.set(i, w)
+        }
+    }
+}
+
+pub fn scheduler_status(pool: Scheduler, base: String) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    let stats = pool.stats.index_get(0)
+    let heavy_active = scheduler_heavy_active(pool)
+    let heavy_limit = scheduler_heavy_limit(pool, heavy_active)
+    let mut heavy_queued: i64 = 0
+    for job in pool.jobs { if job.llvm && job.pid == 0 { heavy_queued += 1 } }
+    json.field_i64("singleflight_hits", stats.hits)
+    json.field_i64("singleflight_misses", stats.misses)
+    json.field_i64("singleflight_coalesced_pkgs", stats.coalesced_pkgs)
+    json.field_i64("heavy_active", heavy_active)
+    json.field_i64("heavy_limit", heavy_limit)
+    json.field_i64("heavy_queued", heavy_queued)
+    json.field_i64("rss_throttled", pool.rss_throttled_count)
+    json.field_i64("cpu_budget", pool.budget)
+    json.field_i64("memory_watermark_bytes", pool.watermark)
+    let mut active: i64 = 0
+    json.begin_field_array("workers")
+    for w in pool.workers {
+        json.begin_object()
+        json.field_i64("pid", w.pid)
+        json.field_str("workspace", w.workspace)
+        json.field_str("pool", if w.llvm { "llvm" } else { "clean" })
+        json.field_i64("rss_bytes", unsafe { kd_rss_bytes(w.pid) })
+        json.field_i64("grant", if w.busy { 1 } else { 0 })
+        json.field_bool("busy", w.busy)
+        if w.busy { active += 1 }
+        json.end_object()
+    }
+    json.end_array()
+    json.field_i64("tokens_in_use", active)
+    json.field_i64("queued", pool.jobs.len() - active)
+    json.end_object()
+    let extra = json.finish()
+    return str_slice(base, 0, str_len(base) - 1) + "," + str_slice(extra, 1, str_len(extra))
+}

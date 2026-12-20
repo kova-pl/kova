@@ -1,0 +1,34 @@
+package main
+
+import std.bytes.bytesize.{ByteSize}
+import std.http.scan.{HttpWireFrameMode, http_wire_frame_length}
+import std.net.{TcpListener, TcpStream}
+import std.text.{byte_len}
+
+extern "C" fn keel_http_wire_open(fd: i64, tls: i64, host: String) -> i64
+extern "C" fn keel_http_wire_destroy(handle: i64) -> void
+
+const CLOSE_FRAME: String = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello"
+
+fn scan_until_close(extra: String) -> i64 {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return 0 }
+    defer listener.close()
+    let mut sender = TcpStream.connect("127.0.0.1", listener.port) catch { assert(false); return 0 }
+    let receiver = listener.accept() catch { sender.close(); assert(false); return 0 }
+    // The wire takes ownership of the receiving socket.
+    let wire = unsafe { keel_http_wire_open(receiver.__borrow_fd(), 0, "") }
+    assert(wire > 0)
+    defer { unsafe { keel_http_wire_destroy(wire) } }
+
+    let count = sender.send(CLOSE_FRAME + extra) catch { sender.close(); assert(false); return 0 }
+    sender.close()
+    assert(count == byte_len(CLOSE_FRAME) + byte_len(extra))
+    let limit = ByteSize.b(builtin.to[u64](byte_len(CLOSE_FRAME)))
+    return http_wire_frame_length(wire, limit, HttpWireFrameMode.Response)
+}
+
+@test("close-delimited scanning counts the body through EOF and probes past the limit")
+fn close_delimited_body_limit() {
+    assert(scan_until_close("") == byte_len(CLOSE_FRAME))
+    assert(scan_until_close("!") == -3)
+}

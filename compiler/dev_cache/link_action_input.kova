@@ -1,9 +1,9 @@
 package dev_cache
 
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.crypto.{blake3_hex}
 import std.fmt.{Buf}
-import std.text.{byte_at}
+import std.text.{byte_at, starts_with}
 import wire_canonical.{wire_append_text_frame}
 
 // R-27 (KOV-384) link action closure and cached delivery contract.
@@ -33,15 +33,32 @@ pub fn r27_can_satisfy_delivery(m: CachedLinkOutputManifest, req_mode: i64) -> b
         (req_mode == DELIVERY_WITH_DEBUG_SIDECAR && m.has_debug_sidecar)
 }
 
+// Accept only expanded, lower-cased options. The caller records their
+// original spelling in the ordered flags and validates files separately.
+// The driver emits /STACK with a decimal reserve, never a commit argument.
+pub fn coff_closed_link_flag(option: String) -> bool {
+    let stack = "/stack:"
+    if starts_with(option, stack) {
+        if option.len() == stack.len() { return false }
+        for i in stack.len()..option.len() {
+            let digit = byte_at(option, i)
+            if digit < 48 || digit > 57 { return false }
+        }
+        return true
+    }
+    return option == "/brepro" || option == "/opt:ref" || option == "/opt:icf" ||
+        option == "/subsystem:console" || starts_with(option, "/libpath:")
+}
+
 // Canonical identity of the resolved action. The ordered flags also encode
 // where each file was supplied because archive search can depend on order.
 pub struct LinkActionInput {
     pub target: String,
     pub opt_level: i64,
     pub toolchain: String,
-    pub objects: Vec[String],
-    pub libraries: Vec[String],
-    pub flags: Vec[String],
+    pub objects: DomainVec[String],
+    pub libraries: DomainVec[String],
+    pub flags: DomainVec[String],
 }
 
 fn link_action_less(a: String, b: String) -> bool {
@@ -54,9 +71,9 @@ fn link_action_less(a: String, b: String) -> bool {
     return a.len() < b.len()
 }
 
-fn link_action_list(mut out: Buf, items: Vec[String]) {
+fn link_action_list(mut out: Buf, items: DomainVec[String]) {
     out.append(f"{items.len()}:")
-    for item in items { wire_append_text_frame(out, item) }
+    for item in items { wire_append_text_frame(mut out, item) }
 }
 
 pub fn link_action_key(input: LinkActionInput) -> String {
@@ -66,11 +83,11 @@ pub fn link_action_key(input: LinkActionInput) -> String {
     let mut out = Buf.new()
     defer out.drop()
     out.append("keel.link-action.v1\n")
-    wire_append_text_frame(out, input.target)
-    wire_append_text_frame(out, f"{input.opt_level}")
-    wire_append_text_frame(out, input.toolchain)
-    link_action_list(out, input.objects)
-    link_action_list(out, libraries)
-    link_action_list(out, input.flags)
+    wire_append_text_frame(mut out, input.target)
+    wire_append_text_frame(mut out, f"{input.opt_level}")
+    wire_append_text_frame(mut out, input.toolchain)
+    link_action_list(mut out, input.objects)
+    link_action_list(mut out, libraries)
+    link_action_list(mut out, input.flags)
     return blake3_hex(out.finish())
 }

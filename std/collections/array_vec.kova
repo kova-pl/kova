@@ -1,0 +1,209 @@
+//! Fixed storage. Only the initialized prefix owns values.
+package std.collections
+
+import std.mem.buffer
+
+// Borrow the array place through a mutable parameter. Slicing a projected
+// field directly would materialize a temporary on the native backend.
+@no_alloc
+fn inline_address[T, const N: usize](mut slots: [N]MaybeUninit[T]) -> i64 {
+    let view = slots[0..slots.len()]
+    return unsafe { builtin.lossy_to[i64](builtin.addr(view.as_ptr())) }
+}
+
+@unique
+pub struct ArrayVec[T, const N: usize] {
+    slots: [N]MaybeUninit[T],
+    length: i64,
+}
+
+impl[T, const N: usize] ArrayVec[T, N] {
+    @no_alloc
+    pub fn new() -> ArrayVec[T, N] {
+        // None provides aligned stack storage without constructing any T.
+        // MaybeUninit admits every bit pattern, including the discriminant.
+        let empty: [1]Option[[N]MaybeUninit[T]] = [None]
+        let bytes = empty[0..1]
+        let address = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())) }
+        return ArrayVec[T, N] { slots: unsafe { ptr_load[[N]MaybeUninit[T]](address, 0) }, length: 0 }
+    }
+
+    @no_alloc
+    pub fn len(self) -> i64 { return self.length }
+    @no_alloc
+    pub fn capacity(self) -> i64 { return inline_cap_to_i64(N) }
+    @no_alloc
+    pub fn is_empty(self) -> bool { return self.length == 0 }
+    @no_alloc
+    pub fn is_full(self) -> bool { return self.length == self.capacity() }
+
+    @no_alloc
+    fn storage(mut self) -> RawSlots[T] {
+        return RawSlots[T] { address: inline_address[T, N](mut self.slots) }
+    }
+
+    @no_alloc
+    pub fn as_slice(mut self) -> []T {
+        let [..view] = buffer_slice[T](self.storage().address, self.length)
+        return view
+    }
+
+    @no_alloc
+    pub fn as_mut_slice(mut self) -> []mut T {
+        return buffer_slice[T](self.storage().address, self.length)
+    }
+
+    @no_alloc
+    pub fn reserve(mut self, additional: usize) -> void {
+        self.try_reserve(additional) catch { assert_msg(false, "reserve failed") }
+    }
+
+    @no_alloc
+    pub fn reserve_total(mut self, capacity: usize) -> void {
+        self.try_reserve_total(capacity) catch { assert_msg(false, "reserve_total failed") }
+    }
+
+    @no_alloc
+    pub fn try_reserve(mut self, additional: usize) -> Result[void, CollectionErrorKind] {
+        let Some(count) = builtin.try_to[usize](self.len()) else { return Err(CollectionErrorKind.CapacityExceeded) }
+        if additional > ~count { return Err(CollectionErrorKind.CapacityExceeded) }
+        return self.try_reserve_total(count + additional)
+    }
+
+    @no_alloc
+    pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, CollectionErrorKind] {
+        if capacity > N { return Err(CollectionErrorKind.CapacityExceeded) }
+        return Ok(void)
+    }
+
+    @no_alloc
+    pub fn push(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
+        if self.is_full() {
+            return Err(CapacityRejected[T] { kind: CollectionErrorKind.CapacityExceeded, value: move value })
+        }
+        self.storage().write(self.length, move value)
+        self.length += 1
+        return Ok(void)
+    }
+
+    @no_alloc
+    pub fn push_reserved(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
+        return self.push(move value)
+    }
+
+    @no_alloc
+    pub fn try_push(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
+        return self.push(move value)
+    }
+
+    pub fn push_observed(mut self, move value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[T]] {
+        if self.is_full() { observer.reject(CollectionResourceOp.CapacityRejected) }
+        return self.push(move value)
+    }
+
+    @no_alloc
+    pub fn insert_reserved(mut self, index: i64, move value: T) -> Result[void, InsertRejected[T]] {
+        if index < 0 || index > self.length {
+            return Err(InsertRejected[T] { kind: CollectionErrorKind.IndexOutOfRange, value: move value })
+        }
+        if self.is_full() {
+            return Err(InsertRejected[T] { kind: CollectionErrorKind.CapacityExceeded, value: move value })
+        }
+        let slots = self.storage()
+        let mut cursor = self.length
+        while cursor > index {
+            slots.write(cursor, slots.read(cursor - 1))
+            cursor -= 1
+        }
+        slots.write(index, move value)
+        self.length += 1
+        return Ok(void)
+    }
+
+    @no_alloc
+    pub fn insert(mut self, index: i64, move value: T) -> Result[void, InsertRejected[T]] {
+        return self.insert_reserved(index, move value)
+    }
+
+    @no_alloc
+    pub fn replace(mut self, index: i64, move value: T) -> Result[T, ReplaceRejected[T]] {
+        if index < 0 || index >= self.length {
+            return Err(ReplaceRejected[T] { kind: CollectionErrorKind.IndexOutOfRange, value: move value })
+        }
+        let slots = self.storage()
+        let old = slots.read(index)
+        slots.write(index, move value)
+        return Ok(move old)
+    }
+
+    @no_alloc
+    pub fn pop(mut self) -> Option[T] { return self.remove(self.length - 1) }
+    @no_alloc
+    pub fn take(mut self, index: i64) -> Option[T] { return self.remove(index) }
+
+    @no_alloc
+    pub fn remove(mut self, index: i64) -> Option[T] {
+        if index < 0 || index >= self.length { return None }
+        let slots = self.storage()
+        let old = slots.read(index)
+        self.length -= 1
+        let mut cursor = index
+        while cursor < self.length {
+            slots.write(cursor, slots.read(cursor + 1))
+            cursor += 1
+        }
+        return Some(move old)
+    }
+
+    @no_alloc
+    pub fn swap_remove(mut self, index: i64) -> Option[T] {
+        if index < 0 || index >= self.length { return None }
+        let slots = self.storage()
+        let old = slots.read(index)
+        self.length -= 1
+        if index != self.length { slots.write(index, slots.read(self.length)) }
+        return Some(move old)
+    }
+
+    @no_alloc
+    pub fn get(mut self, index: i64) -> Option[[]T] {
+        if index < 0 || index >= self.length { return None }
+        return Some(self.as_slice()[index..index + 1])
+    }
+
+    @no_alloc
+    pub fn get_mut(mut self, index: i64) -> Option[[]mut T] {
+        if index < 0 || index >= self.length { return None }
+        return Some(self.as_mut_slice()[index..index + 1])
+    }
+
+    @no_alloc
+    pub fn swap(mut self, first: i64, second: i64) -> bool {
+        if first < 0 || second < 0 || first >= self.len() || second >= self.len() { return false }
+        if first == second { return true }
+        let slots = self.storage()
+        let a = slots.read(first)
+        slots.write(first, slots.read(second))
+        slots.write(second, move a)
+        return true
+    }
+
+    @no_alloc
+    pub fn clear(mut self) -> void {
+        let slots = self.storage()
+        while self.length > 0 {
+            self.length -= 1
+            builtin.drop_in_place[T](slots.read(self.length))
+        }
+    }
+}
+
+impl[T, const N: usize] Drop for ArrayVec[T, N] {
+    @no_alloc
+    fn drop(move self) -> void {
+        let ArrayVec { slots: storage, length: count } = move self
+        let mut data = storage
+        let slots = RawSlots[T] { address: inline_address[T, N](mut data) }
+        for i in 0..count { builtin.drop_in_place[T](slots.read(count - 1 - i)) }
+    }
+}

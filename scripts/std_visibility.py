@@ -12,11 +12,11 @@ PRIVATE_STD = re.compile(r"\b(?:" + "|".join(map(re.escape, INTERNAL_ONLY)) + r"
 
 def compiler_policy():
     # Keep installed compilers independent of the source checkout.
-    terms = [f'name == "{name}" || str_starts_with(name, "{name}.")'
+    terms = [f'name == "{name}" || starts_with(name, "{name}.")'
              for name in [*INTERNAL_ONLY, "core"]]
     return "fn internal_module_name(name: String) -> bool {\n    return " + " ||\n        ".join(terms) + "\n}"
 
 
 def check_compiler_policy():
-    if compiler_policy() not in (ROOT / "compiler/state_core.kova").read_text(encoding="utf-8"):
-        raise ValueError("Update compiler/state_core.kova from the manifest:\n" + compiler_policy())
+    if compiler_policy() not in (ROOT / "compiler/driver_std.kova").read_text(encoding="utf-8"):
+        raise ValueError("Update compiler/driver_std.kova from the manifest:\n" + compiler_policy())

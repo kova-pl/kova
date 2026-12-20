@@ -10,7 +10,7 @@ const MAX_SEED: u64 = 0xffffffffffffffff
 const HIGH_TOTAL_LEN: u64 = 0x8000000000000000
 const MAX_TOTAL_LEN: u64 = 0xffffffffffffffff
 
-fn fill_pattern(buffer: Bytes, count: i64) -> void {
+fn fill_pattern(mut buffer: Bytes, count: i64) -> void {
     let mut index = 0
     while index < count {
         buffer.push_byte(builtin.truncate[u8]((index * 17 + 3) & 255)) catch {
@@ -64,11 +64,11 @@ fn assert_two_way(
     let size = all.len()
     let mut cut = 0
     while cut <= size {
-        let left = all.slice(0, cut) catch {
+        let left = all.slice_copy(0, cut) catch {
             assert(false)
             return
         }
-        let right = all.slice(cut, size) catch {
+        let right = all.slice_copy(cut, size) catch {
             assert(false)
             left.drop()
             return
@@ -107,7 +107,7 @@ fn assert_uneven_stream(
     while offset < all.len() {
         let wanted = sizes[slot % 16]
         let next = if offset + wanted > all.len() { all.len() } else { offset + wanted }
-        let chunk = all.slice(offset, next) catch {
+        let chunk = all.slice_copy(offset, next) catch {
             assert(false)
             return
         }
@@ -134,7 +134,7 @@ fn assert_bytewise(
     let mut state = Xxh3State.new()
     let mut index = 0
     while index < all.len() {
-        let chunk = all.slice(index, index + 1) catch {
+        let chunk = all.slice_copy(index, index + 1) catch {
             assert(false)
             return
         }
@@ -143,6 +143,112 @@ fn assert_bytewise(
         index += 1
     }
     assert_state_digests(state, expected64, expected_low, expected_high)
+}
+
+fn expected_buffered_len(total_len: i64) -> i64 {
+    if total_len <= 240 {
+        return total_len
+    }
+    let rem = total_len % 64
+    return if rem == 0 { 64 } else { rem }
+}
+
+fn assert_batch_chunk_stream(
+    input: ByteString,
+    seed: u64,
+    expected64: u64,
+    expected_low: u64,
+    expected_high: u64,
+) -> void {
+    let all = input.to_bytes() catch {
+        assert(false)
+        return
+    }
+    defer all.drop()
+    let empty = ByteString.from_str("")
+    let sizes: [10]i64 = [0, 64, 128, 192, 256, 320, 65, 1, 255, 513]
+    let mut state = Xxh3State.with_seed(seed)
+    state.update(empty)
+    let mut offset = 0
+    let mut slot = 0
+    while offset < all.len() {
+        let wanted = sizes[slot % 10]
+        let next = if offset + wanted > all.len() { all.len() } else { offset + wanted }
+        let chunk = all.slice_copy(offset, next) catch {
+            assert(false)
+            return
+        }
+        state.update(ByteString.from_bytes(chunk))
+        chunk.drop()
+        offset = next
+        slot += 1
+    }
+    state.update(empty)
+    assert_eq(state.buffered_len_for_test(), expected_buffered_len(all.len()))
+    assert_state_digests(state, expected64, expected_low, expected_high)
+}
+
+fn assert_split_at(
+    all: Bytes,
+    cut: i64,
+    expected64: u64,
+    expected_low: u64,
+    expected_high: u64,
+) -> void {
+    let size = all.len()
+    if cut < 0 || cut > size {
+        return
+    }
+    let empty = ByteString.from_str("")
+    let left = all.slice_copy(0, cut) catch {
+        assert(false)
+        return
+    }
+    let right = all.slice_copy(cut, size) catch {
+        assert(false)
+        left.drop()
+        return
+    }
+    let mut state = Xxh3State.new()
+    state.update(empty)
+    state.update(ByteString.from_bytes(left))
+    state.update(empty)
+    state.update(ByteString.from_bytes(right))
+    state.update(empty)
+    assert_eq(state.buffered_len_for_test(), expected_buffered_len(size))
+    assert_state_digests(state, expected64, expected_low, expected_high)
+    left.drop()
+    right.drop()
+}
+
+fn assert_boundary_splits(
+    input: ByteString,
+    expected64: u64,
+    expected_low: u64,
+    expected_high: u64,
+) -> void {
+    let all = input.to_bytes() catch {
+        assert(false)
+        return
+    }
+    defer all.drop()
+    let size = all.len()
+    let fixed_cuts: [27]i64 = [
+        0, 1, 63, 64, 65, 127, 128, 129, 191, 192, 193,
+        239, 240, 241, 255, 256, 257, 511, 512, 513,
+        1023, 1024, 1025, 1087, 1088, 1089, 2048,
+    ]
+    let mut index = 0
+    while index < fixed_cuts.len() {
+        assert_split_at(all, fixed_cuts[index], expected64, expected_low, expected_high)
+        index += 1
+    }
+    let tail_offsets: [10]i64 = [257, 256, 255, 192, 128, 65, 64, 63, 1, 0]
+    index = 0
+    while index < tail_offsets.len() {
+        assert_split_at(all, size - tail_offsets[index], expected64, expected_low, expected_high)
+        index += 1
+    }
 }
 
 fn assert_seeded_vector(
@@ -160,12 +266,12 @@ fn assert_seeded_vector(
 }
 
 fn canonical_vectors() {
-    let pattern = Bytes.with_capacity(4096) catch {
+    let mut pattern = Bytes.try_with_capacity(4096) catch {
         assert(false)
         return
     }
     defer pattern.drop()
-    fill_pattern(pattern, 4096)
+    fill_pattern(mut pattern, 4096)
 
     let sizes: [41]i64 = [
         0, 1, 2, 3, 4, 8, 9, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97,
@@ -223,7 +329,7 @@ fn canonical_vectors() {
 
     let mut index = 0
     while index < sizes.len() {
-        let part = pattern.slice(0, sizes[index]) catch {
+        let part = pattern.slice_copy(0, sizes[index]) catch {
             assert(false)
             return
         }
@@ -237,7 +343,7 @@ fn canonical_vectors() {
         index += 1
     }
 
-    let large = pattern.slice(0, 1000) catch {
+    let large = pattern.slice_copy(0, 1000) catch {
         assert(false)
         return
     }
@@ -278,7 +384,7 @@ fn named_vectors() {
         0xddd650205ca3e7fa,
     )
 
-    let range = Bytes.with_capacity(256) catch {
+    let mut range = Bytes.try_with_capacity(256) catch {
         assert(false)
         return
     }
@@ -300,12 +406,12 @@ fn named_vectors() {
 }
 
 fn seeded_vectors() {
-    let pattern = Bytes.with_capacity(1088) catch {
+    let mut pattern = Bytes.try_with_capacity(1088) catch {
         assert(false)
         return
     }
     defer pattern.drop()
-    fill_pattern(pattern, 1088)
+    fill_pattern(mut pattern, 1088)
 
     let lengths: [20]i64 = [
         0, 9, 129, 240, 241, 1000,
@@ -352,7 +458,7 @@ fn seeded_vectors() {
 
     let mut index = 0
     while index < lengths.len() {
-        let part = pattern.slice(0, lengths[index]) catch {
+        let part = pattern.slice_copy(0, lengths[index]) catch {
             assert(false)
             return
         }
@@ -380,12 +486,12 @@ fn seeded_vectors() {
 }
 
 fn high_bit_total_len() {
-    let pattern = Bytes.with_capacity(1088) catch {
+    let mut pattern = Bytes.try_with_capacity(1088) catch {
         assert(false)
         return
     }
     defer pattern.drop()
-    fill_pattern(pattern, 1088)
+    fill_pattern(mut pattern, 1088)
     let input = ByteString.from_bytes(pattern)
 
     let mut high = Xxh3State.for_test_with_total_len(HIGH_TOTAL_LEN - 1088)
@@ -410,12 +516,12 @@ fn high_bit_total_len() {
 }
 
 fn total_len_wraps() {
-    let pattern = Bytes.with_capacity(1088) catch {
+    let mut pattern = Bytes.try_with_capacity(1088) catch {
         assert(false)
         return
     }
     defer pattern.drop()
-    fill_pattern(pattern, 1088)
+    fill_pattern(mut pattern, 1088)
 
     let mut state = Xxh3State.for_test_with_total_len(MAX_TOTAL_LEN - 1088)
     state.update(ByteString.from_bytes(pattern))
@@ -431,24 +537,24 @@ fn total_len_wraps() {
 }
 
 fn total_len_wrap_update_sizes() {
-    let pattern = Bytes.with_capacity(1388) catch {
+    let mut pattern = Bytes.try_with_capacity(1388) catch {
         assert(false)
         return
     }
     defer pattern.drop()
-    fill_pattern(pattern, 1388)
+    fill_pattern(mut pattern, 1388)
 
-    let prefix = pattern.slice(0, 1088) catch {
+    let prefix = pattern.slice_copy(0, 1088) catch {
         assert(false)
         return
     }
     defer prefix.drop()
-    let small = pattern.slice(0, 194) catch {
+    let small = pattern.slice_copy(0, 194) catch {
         assert(false)
         return
     }
     defer small.drop()
-    let large = pattern.slice(0, 300) catch {
+    let large = pattern.slice_copy(0, 300) catch {
         assert(false)
         return
     }
@@ -480,19 +586,19 @@ fn total_len_wrap_update_sizes() {
 }
 
 fn total_len_wrap_192_byte_digest() {
-    let pattern = Bytes.with_capacity(1280) catch {
+    let mut pattern = Bytes.try_with_capacity(1280) catch {
         assert(false)
         return
     }
     defer pattern.drop()
-    fill_pattern(pattern, 1280)
+    fill_pattern(mut pattern, 1280)
 
-    let prefix = pattern.slice(0, 1088) catch {
+    let prefix = pattern.slice_copy(0, 1088) catch {
         assert(false)
         return
     }
     defer prefix.drop()
-    let update = pattern.slice(0, 192) catch {
+    let update = pattern.slice_copy(0, 192) catch {
         assert(false)
         return
     }
@@ -513,6 +619,65 @@ fn total_len_wrap_192_byte_digest() {
     )
 }
 
+fn batch_stripe_boundary_matrix() {
+    let mut pattern = Bytes.try_with_capacity(4096) catch {
+        assert(false)
+        return
+    }
+    defer pattern.drop()
+    fill_pattern(mut pattern, 4096)
+
+    let sizes: [16]i64 = [
+        0, 1, 63, 64, 65, 128, 239, 240,
+        241, 255, 256, 257, 1023, 1024, 1025, 4096,
+    ]
+    let expected64: [16]u64 = [
+        0x2d06800538d394c2, 0x13e608bc156defed, 0xbf03bc9d77516de7,
+        0x14f2bb6f439e023c, 0x99bf7ba4bb5efcfa, 0x796e37ca95703d7f,
+        0x55374e84d80e1a29, 0x2a11a6b333e6c8c1, 0xcccc61a5efbadc76,
+        0x73337080c5ba3dcc, 0x1861cc28b25e51ad, 0x1a981e5de1392b80,
+        0x036c568b42ad1ce5, 0x0f98cd305cb2e45f, 0x6ec54dffae085c90,
+        0xd15882d259fa2959,
+    ]
+    let expected_low: [16]u64 = [
+        0x6001c324468d497f, 0x13e608bc156defed, 0x67fc7bdb8890d767,
+        0x77697c614a63d381, 0xc76759d1bb5511f1, 0x7ea9d60080850c06,
+        0x9a1329dc6bbce180, 0x7b94be30e021dd2d, 0xcccc61a5efbadc76,
+        0x73337080c5ba3dcc, 0x1861cc28b25e51ad, 0x1a981e5de1392b80,
+        0x036c568b42ad1ce5, 0x0f98cd305cb2e45f, 0x6ec54dffae085c90,
+        0xd15882d259fa2959,
+    ]
+    let expected_high: [16]u64 = [
+        0x99aa06d3014798d8, 0x22bbb76b211a39ba, 0x29999a7e82e345d0,
+        0x6399be7d7047e144, 0x5177fb6175f399b6, 0xa2094f508b95df52,
+        0x2d42873242dd0b7b, 0xedaa97f9d28eab49, 0x9dd034d5fbc3012b,
+        0x95c75aac3ef2fdd2, 0xffd14cf336f548bb, 0xc210af9c5156efff,
+        0x8825c09ab91b1372, 0x3aa2d7166245e946, 0xe49ced3861e402b0,
+        0x927282386c61addb,
+    ]
+
+    let mut index = 0
+    while index < sizes.len() {
+        let size = sizes[index]
+        let part = pattern.slice_copy(0, size) catch {
+            assert(false)
+            return
+        }
+        let input = ByteString.from_bytes(part)
+        assert_one_shot(input, expected64[index], expected_low[index], expected_high[index])
+        let mut single = Xxh3State.new()
+        single.update(input)
+        assert_eq(single.buffered_len_for_test(), expected_buffered_len(size))
+        assert_state_digests(single, expected64[index], expected_low[index], expected_high[index])
+        assert_bytewise(input, expected64[index], expected_low[index], expected_high[index])
+        assert_uneven_stream(input, 0, expected64[index], expected_low[index], expected_high[index])
+        assert_batch_chunk_stream(input, 0, expected64[index], expected_low[index], expected_high[index])
+        assert_boundary_splits(input, expected64[index], expected_low[index], expected_high[index])
+        part.drop()
+        index += 1
+    }
+}
+
 fn run_all() {
     named_vectors()
     canonical_vectors()
@@ -521,6 +686,7 @@ fn run_all() {
     total_len_wraps()
     total_len_wrap_update_sizes()
     total_len_wrap_192_byte_digest()
+    batch_stripe_boundary_matrix()
 }
 
 @test("xxh3 canonical vectors and streaming parity")

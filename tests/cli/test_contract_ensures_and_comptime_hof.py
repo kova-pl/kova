@@ -21,9 +21,7 @@ comptime fn aspect_factory() -> ComptimeClosure {
 
 class ContractsAndStaticAspectTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(
-            prefix="kova-contract-aspect-", ignore_cleanup_errors=(os.name == "nt")
-        )
+        directory = tempfile.TemporaryDirectory(prefix="kova-contract-aspect-")
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
         self.env = {**os.environ, "KEEL_FRONTEND_CACHE": "0", "KEEL_CGU_COUNT": "1"}
@@ -69,7 +67,9 @@ fn main() -> i64 {
 """)
         analysis = self.directory / "analysis.json"
         self.invoke("check", source, f"--emit-analysis={analysis}")
-        functions = json.loads(analysis.read_text())["functions"]
+        document = json.loads(analysis.read_text())
+        self.assertIs(document["has_todo"], False)
+        functions = document["functions"]
         total = next(fn for fn in functions if fn["name"] == "total")
         clauses = {entry["name"]: entry["typed_expr"] for entry in total["annotations"]}
         self.assertEqual(clauses["requires"][:2], ["bin", "&&"])

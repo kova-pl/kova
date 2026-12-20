@@ -1,0 +1,295 @@
+//! Conformance coverage for two-ended string trimming in `std.text`.
+
+import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_as_str}
+import std.mem.{ArenaMgr, ByteSize}
+import std.text.{
+    byte_at,
+    byte_len,
+    byte_slice,
+    copy_string,
+    trim,
+    trim_ascii,
+    trim_end,
+}
+
+struct RefScalar {
+    code: i64,
+    width: i64,
+}
+
+fn ref_decode_scalar(s: String, pos: i64) -> RefScalar {
+    let first = byte_at(s, pos)
+    if first >= 0 && first < 128 {
+        return RefScalar { code: first, width: 1 }
+    }
+    let invalid = RefScalar { code: -1, width: 1 }
+    if first < 194 || first > 244 {
+        return invalid
+    }
+    let width = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+    let mut code = first & (127 >> width)
+    let mut i = 1
+    while i < width {
+        let next_byte = byte_at(s, pos + i)
+        if next_byte < 128 || next_byte > 191 {
+            return invalid
+        }
+        code = code * 64 + next_byte - 128
+        i += 1
+    }
+    if (width == 3 && code < 2048) || (width == 4 && code < 65536) ||
+        (code >= 55296 && code <= 57343) || code > 1114111 {
+        return invalid
+    }
+    return RefScalar { code: code, width: width }
+}
+
+fn ref_ascii_space(code: i64) -> bool {
+    return code == 32 || (code >= 9 && code <= 13)
+}
+
+fn ref_unicode_space(code: i64) -> bool {
+    return ref_ascii_space(code) || code == 133 || code == 160 || code == 5760 ||
+        (code >= 8192 && code <= 8202) || code == 8232 || code == 8233 ||
+        code == 8239 || code == 8287 || code == 12288
+}
+
+fn ref_trim_spaces(s: String, unicode: bool) -> String {
+    let size = byte_len(s)
+    let mut first = -1
+    let mut last = 0
+    let mut pos = 0
+    while pos < size {
+        let scalar = ref_decode_scalar(s, pos)
+        let space = if unicode { ref_unicode_space(scalar.code) } else { ref_ascii_space(scalar.code) }
+        if !space {
+            if first < 0 {
+                first = pos
+            }
+            last = pos + scalar.width
+        }
+        pos += scalar.width
+    }
+    return byte_slice(s, first, last)
+}
+
+fn ref_trim_end(s: String) -> String {
+    let size = byte_len(s)
+    let mut pos = 0
+    let mut last = 0
+    while pos < size {
+        let scalar = ref_decode_scalar(s, pos)
+        if !ref_unicode_space(scalar.code) {
+            last = pos + scalar.width
+        }
+        pos += scalar.width
+    }
+    return byte_slice(s, 0, last)
+}
+
+fn hex_nibble(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 {
+        return ch - 48
+    }
+    if ch >= 97 && ch <= 102 {
+        return ch - 87
+    }
+    assert_eq(0, 1)
+    return 0
+}
+
+// Construct a raw (possibly non-UTF-8) non-NUL byte string from lowercase hex.
+fn from_hex(hex: String) -> String {
+    let n = byte_len(hex)
+    assert_eq(n % 2, 0)
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut i = 0
+    while i < n {
+        let hi = hex_nibble(byte_at(hex, i))
+        let lo = hex_nibble(byte_at(hex, i + 1))
+        unsafe { keel_buf_push_byte(buffer, hi * 16 + lo) }
+        i += 2
+    }
+    return unsafe { keel_buf_as_str(buffer) } + ""
+}
+
+fn assert_same_bytes(actual: String, expected: String) -> void {
+    let n = byte_len(actual)
+    assert_eq(n, byte_len(expected))
+    let mut i = 0
+    while i < n {
+        assert_eq(byte_at(actual, i), byte_at(expected, i))
+        i += 1
+    }
+}
+
+fn check_matches_reference(input: String) -> void {
+    assert_same_bytes(trim(input), ref_trim_spaces(input, true))
+    assert_same_bytes(trim_ascii(input), ref_trim_spaces(input, false))
+    assert_same_bytes(trim_end(input), ref_trim_end(input))
+}
+
+fn test_basic_and_whitespace() -> void {
+    // Empty and all-whitespace inputs (ASCII, VT/FF, Unicode, mixed).
+    check_matches_reference("")
+    check_matches_reference(" ")
+    check_matches_reference("   \t\r\n  ")
+    check_matches_reference(from_hex("090a0b0c0d20"))
+    check_matches_reference(from_hex("c285c2a0e19a80e28080e2808ae280a8e280a9e280afe2819fe38080"))
+    check_matches_reference(from_hex("2009c2a00d0ae380800b0cc285"))
+
+    assert_same_bytes(trim("   \t\r\n  "), "")
+    assert_same_bytes(trim_ascii("   \t\r\n  "), "")
+    assert_same_bytes(trim_end("   \t\r\n  "), "")
+    assert_same_bytes(trim(from_hex("c2a0e38080")), "")
+    assert_same_bytes(trim_end(from_hex("c2a0e38080")), "")
+
+    // All non-whitespace inputs (ASCII, multi-byte, long interior with spaces).
+    check_matches_reference("a")
+    check_matches_reference("hello")
+    check_matches_reference("hello   world\t\ninside")
+    check_matches_reference("猫")
+    check_matches_reference("😀")
+    check_matches_reference("a long interior string with   tabs\tand\r\nlines   and 猫 😀 inside")
+
+    // Mixed line endings (LF, CRLF, CR, VT, FF).
+    let mixed_nl = from_hex("0d0a090b0c") + "line1\r\nline2\nline3" + from_hex("0c0b0d0a20")
+    check_matches_reference(mixed_nl)
+    assert_same_bytes(trim(mixed_nl), "line1\r\nline2\nline3")
+    assert_same_bytes(trim_ascii(mixed_nl), "line1\r\nline2\nline3")
+    assert_same_bytes(trim_end(mixed_nl), from_hex("0d0a090b0c") + "line1\r\nline2\nline3")
+
+    // Embedded NUL bytes are not whitespace.
+    check_matches_reference("\0")
+    check_matches_reference("  \t\0\n ")
+    check_matches_reference("  a\0b  ")
+    assert_same_bytes(trim("  a\0b  "), "a\0b")
+    assert_same_bytes(trim_end("  a\0b  "), "  a\0b")
+}
+
+fn test_unicode_spaces_and_four_byte_scalars() -> void {
+    // NBSP (U+00A0 = C2 A0) and fullwidth space (U+3000 = E3 80 80).
+    let nbsp = from_hex("c2a0")
+    let ideographic = from_hex("e38080")
+    let wrapped_nbsp = nbsp + "core" + nbsp
+    let wrapped_fullwidth = ideographic + "core" + ideographic
+
+    check_matches_reference(wrapped_nbsp)
+    check_matches_reference(wrapped_fullwidth)
+    assert_same_bytes(trim(wrapped_nbsp), "core")
+    assert_same_bytes(trim_end(wrapped_nbsp), nbsp + "core")
+    assert_same_bytes(trim_ascii(wrapped_nbsp), wrapped_nbsp)
+    assert_same_bytes(trim(wrapped_fullwidth), "core")
+    assert_same_bytes(trim_end(wrapped_fullwidth), ideographic + "core")
+    assert_same_bytes(trim_ascii(wrapped_fullwidth), wrapped_fullwidth)
+
+    // Unicode separators: NEL (U+0085), Ogham (U+1680), En Quad..Hair Space
+    // (U+2000..U+200A), LS (U+2028), PS (U+2029), NNBSP (U+202F), MMSP (U+205F).
+    let sep_left = from_hex("c285e19a80e28080e28085e2808a")
+    let sep_right = from_hex("e280a8e280a9e280afe2819fe38080")
+    let sep_wrapped = sep_left + "mid" + sep_right
+    check_matches_reference(sep_wrapped)
+    assert_same_bytes(trim(sep_wrapped), "mid")
+    assert_same_bytes(trim_end(sep_wrapped), sep_left + "mid")
+    assert_same_bytes(trim_ascii(sep_wrapped), sep_wrapped)
+
+    // ASCII outside Unicode whitespace: trim_ascii strips only the outer ASCII.
+    let layered = " \t" + nbsp + "payload" + ideographic + "\r\n"
+    check_matches_reference(layered)
+    assert_same_bytes(trim(layered), "payload")
+    assert_same_bytes(trim_ascii(layered), nbsp + "payload" + ideographic)
+    assert_same_bytes(trim_end(layered), " \t" + nbsp + "payload")
+
+    // Four-byte scalars (U+1F600 = F0 9F 98 80, U+10FFFF = F4 8F BF BF).
+    let emoji = from_hex("f09f9880")
+    let max_scalar = from_hex("f48fbfbf")
+    check_matches_reference("  " + emoji + "  ")
+    check_matches_reference(nbsp + emoji + " " + max_scalar + ideographic)
+    check_matches_reference(sep_left + max_scalar + sep_right)
+    assert_same_bytes(trim(nbsp + emoji + " " + max_scalar + ideographic), emoji + " " + max_scalar)
+    assert_same_bytes(trim_end(" " + emoji + ideographic + " "), " " + emoji)
+}
+
+fn test_trailing_invalid_utf8() -> void {
+    let nbsp = from_hex("c2a0")
+    let ideographic = from_hex("e38080")
+
+    // Lone continuation bytes, invalid lead bytes, truncated 2/3/4-byte sequences,
+    // overlong encodings, UTF-16 surrogates, out-of-range > U+10FFFF, and
+    // 4+ continuation bytes.
+    check_matches_reference(from_hex("80"))
+    check_matches_reference(from_hex("bf"))
+    check_matches_reference(from_hex("c2"))
+    check_matches_reference(from_hex("ff"))
+    check_matches_reference(from_hex("e380"))
+    check_matches_reference(from_hex("f09f98"))
+    check_matches_reference(from_hex("c0a0"))
+    check_matches_reference(from_hex("e080a0"))
+    check_matches_reference(from_hex("eda080"))
+    check_matches_reference(from_hex("f4908080"))
+    check_matches_reference(from_hex("80808080"))
+    check_matches_reference(from_hex("c2a080"))
+
+    // Trailing invalid bytes after valid text, with and without trailing spaces.
+    let cases_base_1 = "abc" + from_hex("80")
+    let cases_base_2 = "abc" + from_hex("c2")
+    let cases_base_3 = "abc" + from_hex("e380")
+    let cases_base_4 = "abc" + from_hex("f09f98")
+    let cases_base_5 = "abc" + from_hex("c0a0")
+    let cases_base_6 = "abc" + from_hex("eda080")
+    let cases_base_7 = "abc" + from_hex("80808080")
+    let cases_base_8 = "abc" + from_hex("c2a080")
+    let cases_base_9 = from_hex("80") + "abc" + from_hex("f09f98")
+
+    check_matches_reference(cases_base_1)
+    check_matches_reference(cases_base_2)
+    check_matches_reference(cases_base_3)
+    check_matches_reference(cases_base_4)
+    check_matches_reference(cases_base_5)
+    check_matches_reference(cases_base_6)
+    check_matches_reference(cases_base_7)
+    check_matches_reference(cases_base_8)
+    check_matches_reference(cases_base_9)
+
+    // Trailing valid whitespace AFTER trailing invalid bytes must still be trimmed,
+    // while stopping cleanly at the invalid byte.
+    check_matches_reference("  " + cases_base_1 + "  " + nbsp)
+    check_matches_reference("  " + cases_base_3 + ideographic + "\t")
+    check_matches_reference(nbsp + cases_base_4 + nbsp + " ")
+    check_matches_reference(nbsp + cases_base_5 + ideographic)
+    check_matches_reference(nbsp + cases_base_6 + " \n")
+    check_matches_reference(nbsp + cases_base_7 + nbsp)
+    check_matches_reference(nbsp + cases_base_8 + ideographic)
+    check_matches_reference(from_hex("f09f98c2a0"))
+    assert_same_bytes(trim(from_hex("f09f98c2a0")), from_hex("f09f98"))
+    assert_same_bytes(trim_end(from_hex("f09f98c2a0")), from_hex("f09f98"))
+    assert_same_bytes(trim(nbsp + cases_base_8 + ideographic), cases_base_8)
+}
+
+fn test_memory_domain_lifetime() -> void {
+    let source = ArenaMgr.new(ByteSize.b(4096))
+    let destination = ArenaMgr.new(ByteSize.b(4096))
+    defer destination.destroy()
+
+    let body = "a long trimmed payload beyond inline storage with 猫 and 😀 inside"
+    let padded = "  \t" + from_hex("c2a0") + body + from_hex("e38080") + "\r\n "
+    let original = with (mem: source) { copy_string(padded) }
+
+    let out_trim = with (mem: destination) { trim(original) }
+    let out_ascii = with (mem: destination) { trim_ascii(original) }
+    let out_end = with (mem: destination) { trim_end(original) }
+
+    source.destroy()
+
+    assert_same_bytes(out_trim, body)
+    assert_same_bytes(out_ascii, from_hex("c2a0") + body + from_hex("e38080"))
+    assert_same_bytes(out_end, "  \t" + from_hex("c2a0") + body)
+}
+
+fn main() -> void {
+    test_basic_and_whitespace()
+    test_unicode_spaces_and_four_byte_scalars()
+    test_trailing_invalid_utf8()
+    test_memory_domain_lifetime()
+}

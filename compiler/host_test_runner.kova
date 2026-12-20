@@ -11,17 +11,18 @@ package kova_stage1
 import opt.persistent_test_host.{
     PersistentTestHost, TestHostError, TestRunSummary, encode_test_host_reply,
 }
-import build_cas.{build_blake3_bytes}
+import build_cas.{BuildCacheFs, build_blake3_bytes}
 import build_dag.{build_append_text, build_bytes, build_quote}
 import driver_stdio.{agent_capture_test_diagnostics}
 import runtime_abi
-import std.bytes.{Bytes}
-import std.collections.{Vec}
-import std.text.{find_byte_offset, parse_i64, starts_with, ends_with, split_vec, replace_all}
+import test_manifest.{TestTodoCase, test_todo_selector}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.text.{domain_split}
+import std.text.{find_byte_offset, parse_i64, starts_with, ends_with, replace_all}
 
 extern "C" fn keel_env_get(name: String) -> String
 extern "C" fn keel_read_file(path: String) -> String
-extern "C" fn keel_write_file(path: String, text: String) -> i64
 extern "C" fn keel_rt_host_realpath(path: String) -> String
 extern "C" fn keel_rt_host_file_stamp(path: String) -> i64
 extern "C" fn keel_rt_host_file_size(path: String) -> i64
@@ -37,36 +38,21 @@ pub const TEST_HOST_DISABLE_ENV_COMPAT: String = "KOVA_PERSISTENT_TEST_HOST"
 pub const TEST_IMAGE_ROOT_ENV: String = "KEEL_PERSISTENT_TEST_IMAGE_ROOT"
 pub const TEST_BATCH_AGGREGATE_ENV: String = "KEEL_PERSISTENT_TEST_AGGREGATE"
 
-pub struct TestTodoCase {
-    pub index: i64,
-    pub name: String,
-    pub reason: String,
-    pub file: String,
-    pub line: i64,
-    pub col: i64,
-    pub offset: i64,
-    pub length: i64,
-}
-
-pub fn host_test_todo_selector(index: i64) -> String {
-    return "--keel-test-todo=" + i64_text(index)
-}
-
-pub fn host_test_run_todos(cases: Vec[TestTodoCase], run: fn(String) -> i64, green_status: i64,
+pub fn host_test_run_todos(cases: DomainVec[TestTodoCase], run: fn(String) -> i64, green_status: i64,
     out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
     let mut status = green_status
     for item in cases {
-        let result = run(host_test_todo_selector(item.index))
+        let result = run(test_todo_selector(item.index))
         if result < 0 {
             if !err("error: cannot run isolated TODO test `" + item.name + "`\n") { return 2 }
             status = 1
         } else if result == 0 {
             let message = "expected-failure test `" + item.name + "` unexpectedly passed. Remove `todo:` to lock it into the green ratchet."
-            agent_capture_test_diagnostics("{\"diagnostics\":[{\"code\":\"E0810\",\"severity\":\"error\",\"message\":" +
+            agent_capture_test_diagnostics("{\"diagnostics\":[{\"code\":\"E0829\",\"severity\":\"error\",\"message\":" +
                 build_quote(message) + ",\"file\":" + build_quote(item.file) +
                 f",\"line\":{item.line},\"col\":{item.col},\"offset\":{item.offset},\"length\":{item.length}" +
                 f",\"end_line\":{item.line},\"end_col\":{item.col + item.length}" + "}]}")
-            if !err("E0810: " + message + "\n") { return 2 }
+            if !err("E0829: " + message + "\n") { return 2 }
             status = 1
         } else if !out("[TODO/XFAIL] " + item.name + ": " + item.reason + "\n") {
             return 2
@@ -172,7 +158,7 @@ fn host_test_source_has_test_attribute(source: String) -> bool {
     return false
 }
 
-pub fn host_test_aggregate_name(inputs: Vec[String]) -> String {
+pub fn host_test_aggregate_name(inputs: DomainVec[String]) -> String {
     if inputs.is_empty() { return "keel.test.batch" }
     let first = host_test_module_stem(inputs.index_get(0))
     if first != "" { return "keel.test.batch." + first }
@@ -181,7 +167,7 @@ pub fn host_test_aggregate_name(inputs: Vec[String]) -> String {
 
 // The aggregate is a pure import closure. It intentionally contains no
 // non-test declarations; the compiler discovers the imported @test entries.
-pub fn host_test_aggregate_source(inputs: Vec[String], package_name: String) -> String {
+pub fn host_test_aggregate_source(inputs: DomainVec[String], package_name: String) -> String {
     let mut source = "// generated persistent test batch\npackage " + package_name + "\n\n"
     let mut i = 0
     while i < inputs.len() {
@@ -198,10 +184,10 @@ pub fn host_test_aggregate_source(inputs: Vec[String], package_name: String) -> 
 // importing a sibling module resolves as <dir>/<name> with a source extension. Nested or duplicate
 // names stay on the existing one-image-per-file path instead of fabricating a
 // different program.
-pub fn host_test_batch_plan(inputs: Vec[String], sources: Vec[String]) -> TestBatchPlan {
+pub fn host_test_batch_plan(inputs: DomainVec[String], sources: DomainVec[String]) -> TestBatchPlan {
     let rejected = TestBatchPlan { eligible: false, aggregate_source: "" }
     if inputs.len() < 2 || inputs.len() != sources.len() { return rejected }
-    let names = Vec[String].new()
+    let names = DomainVec[String].new()
     defer names.drop()
     let mut i = 0
     while i < inputs.len() {
@@ -242,8 +228,24 @@ fn host_test_mkdir(path: String) -> Result[void, String] {
 }
 
 fn host_test_read(path: String) -> String { return unsafe { keel_read_file(path) } }
+fn host_test_basename(path: String) -> String {
+    let mut index = path.len()
+    while index > 0 {
+        index -= 1
+        if host_test_text_at(path, index) == 47 {
+            return str_slice(path, index + 1, path.len())
+        }
+    }
+    return path
+}
+
 fn host_test_write(path: String, text: String) -> Result[void, String] {
-    if unsafe { keel_write_file(path, text) } != 0 { return Err("cannot write " + path) }
+    let name = host_test_basename(path)
+    if name == "" { return Err("cannot write " + path) }
+    let parent = host_test_parent(path)
+    let fs = BuildCacheFs.open(parent) catch { return Err("cannot open " + parent) }
+    defer fs.destroy()
+    fs.write_atomic(name, text) catch { return Err("cannot write " + path) }
     return Ok(void)
 }
 fn host_test_join(root: String, name: String) -> String {
@@ -266,7 +268,7 @@ fn host_test_safe_name(name: String) -> bool {
     return true
 }
 
-fn host_test_batch_key(inputs: Vec[String], sources: Vec[String], aggregate: String) -> String {
+fn host_test_batch_key(inputs: DomainVec[String], sources: DomainVec[String], aggregate: String) -> String {
     let data = build_bytes()
     defer data.drop()
     build_append_text(data, "kova.test.batch.v1\n")
@@ -286,16 +288,16 @@ fn host_test_batch_key(inputs: Vec[String], sources: Vec[String], aggregate: Str
 // Materialize the aggregate under the project's existing cache directory. The
 // manifest name is content keyed, so concurrent runs never share a half-written
 // source and an edit simply selects a new directory.
-pub fn host_test_stage_batch(cache: String, inputs: Vec[String], plan: TestBatchPlan,
-    sources: Vec[String]) -> Result[TestBatchStaging, String] {
+pub fn host_test_stage_batch(cache: String, inputs: DomainVec[String], plan: TestBatchPlan,
+    sources: DomainVec[String]) -> Result[TestBatchStaging, String] {
     if cache == "" { return Err("test batch requires a project cache") }
     let key = host_test_batch_key(inputs, sources, plan.aggregate_source)
     let root = host_test_join(cache, "test-batch/" + key)
-    try host_test_mkdir(root)
+    host_test_mkdir(root)?
     let extension = ".kova"
     let aggregate_path = host_test_join(root, "batch_test" + extension)
     if host_test_read(aggregate_path) != plan.aggregate_source {
-        try host_test_write(aggregate_path, plan.aggregate_source)
+        host_test_write(aggregate_path, plan.aggregate_source)?
     }
     let mut i = 0
     while i < inputs.len() {
@@ -304,7 +306,7 @@ pub fn host_test_stage_batch(cache: String, inputs: Vec[String], plan: TestBatch
         if !host_test_safe_name(module) { return Err("invalid test module name") }
         let destination = host_test_join(root, module + extension)
         let text = sources.index_get(i)
-        if host_test_read(destination) != text { try host_test_write(destination, text) }
+        if host_test_read(destination) != text { host_test_write(destination, text)? }
         i += 1
     }
     return Ok(TestBatchStaging { root: root, aggregate_path: aggregate_path })
@@ -346,7 +348,7 @@ pub fn host_test_record_image(root: String, source: String, image: String, varia
 }
 
 pub fn host_test_cached_image(root: String, source: String, variant: String) -> String {
-    let lines = split_vec(host_test_read(host_test_manifest_path(root)), "\n")
+    let lines = domain_split(host_test_read(host_test_manifest_path(root)), "\n")
     defer lines.drop()
     if lines.len() < 4 { return "" }
     let key = lines.index_get(0)
@@ -385,7 +387,7 @@ pub fn host_test_host_enabled() -> bool {
 pub fn host_test_host_decode(reply: String) -> Result[TestRunSummary, String] {
     if !host_test_starts_with(reply, "KTH1 OK ") { return Err(reply) }
     let fields = str_slice(reply, 8, reply.len())
-    let parts = Vec[String].new()
+    let parts = DomainVec[String].new()
     defer parts.drop()
     let mut start = 0
     let mut index = 0
@@ -428,7 +430,7 @@ pub fn host_test_batch_probe(count: i64) -> TestBatchDecision {
     let rejected = TestBatchDecision { use_batch: false, passed: 0, failed: 0, trapped: 0 }
     if count <= 0 || count > 1024 { return rejected }
     let mut host = host_test_host_create(count, 1) catch { return rejected }
-    defer host.drop()
+    defer host.destroy()
     let mut programs = ""
     let mut index = 0
     while index < count {

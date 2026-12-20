@@ -1,7 +1,7 @@
 package kova_stage1
 
 import runtime_abi
-import std.bytes.{Bytes}
+import stage1.storage.bytes.{DomainBytes}
 
 extern "C" fn fflush(stream: i64) -> i32
 extern "C" fn keel_rt_host_read(fd: i32, buffer: *mut u8, count: i64) -> i64
@@ -42,7 +42,7 @@ fn stage1_init_streams() {
 }
 
 fn stage1_read_stdin() -> Result[Option[String], String] {
-    let mut bytes = Bytes.try_with_capacity(4099) catch { return Err("cannot allocate stdin buffer") }
+    let mut bytes = DomainBytes.try_with_capacity(4099) catch { return Err("cannot allocate stdin buffer") }
     defer bytes.drop()
     let count = stage1_read_bytes(bytes.as_mut_ptr(), 4096)
     if count < 0 { return Err("cannot read stdin") }
@@ -60,7 +60,7 @@ fn stage1_read_stdin() -> Result[Option[String], String] {
         let lead = bytes.at(tail) ?? { 0 }
         let width = if lead < 128 { 1 } else if lead < 224 { 2 } else if lead < 240 { 3 } else { 4 }
         if count - tail < width {
-            let mut next = Bytes.try_with_capacity(1) catch { return Err("cannot allocate stdin buffer") }
+            let mut next = DomainBytes.try_with_capacity(1) catch { return Err("cannot allocate stdin buffer") }
             defer next.drop()
             next.set_len(1)
             while bytes.len() - tail < width {
@@ -79,7 +79,7 @@ fn read_standard_input() -> Result[String, String] {
     stage1_init_streams()
     let out = buf_new()
     while true {
-        let Some(chunk) = (try stage1_read_stdin()) else { break }
+        let Some(chunk) = (stage1_read_stdin()?) else { break }
         buf_push_str(out, chunk)
     }
     return Ok(buf_as_str(out))
@@ -100,3 +100,47 @@ fn stage1_write_stream(fd: i32, text: String) -> bool {
 
 fn stage1_stdout(text: String) -> bool { return stage1_write_stream(1, text) }
 fn stage1_stderr(text: String) -> bool { return stage1_write_stream(2, text) }
+
+fn driver_hex_digit(n: i64) -> i64 {
+    return if n < 10 { 48 + n } else { 87 + n }
+}
+
+pub fn bmeta_bool(flag: bool) -> String {
+    return if flag { "true" } else { "false" }
+}
+
+pub fn bmeta_join(items: i64, separator: String) -> String {
+    let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    let mut i = 0
+    while i < svec_len(items) {
+        if i > 0 { buf_push_str(out, separator) }
+        buf_push_str(out, svec_get(items, i))
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+pub fn bmeta_quote(value: String) -> String {
+    let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    buf_push_byte(out, 34)
+    let mut i = 0
+    let n = str_len(value)
+    while i < n {
+        let byte = str_at(value, i)
+        if byte < 32 {
+            buf_push_str(out, "\\u00")
+            buf_push_byte(out, driver_hex_digit(byte / 16))
+            buf_push_byte(out, driver_hex_digit(byte % 16))
+        } else {
+            if byte == 34 || byte == 92 {
+                buf_push_byte(out, 92)
+            }
+            buf_push_byte(out, byte)
+        }
+        i += 1
+    }
+    buf_push_byte(out, 34)
+    return buf_as_str(out)
+}

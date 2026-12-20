@@ -42,7 +42,7 @@ pub fn scope_init(group: usize, parent: usize, deadline: i64) {
 }
 
 pub fn scope_spawn(group: usize, entry: usize, arg: usize) -> i32 {
-    if group == 0 { return -1 }
+    if group == 0 || entry == 0 { return -1 }
     unsafe {
         let count_slot = ptr.from_addr[*mut usize](group + sizeof[KovaScopeStorage]() as usize)
         let count = *count_slot
@@ -85,19 +85,25 @@ fn run_task(task: usize) -> i32 {
     }
 }
 
-@export("keel_task_scope_join_all")
-fn scope_join_all(group: usize) -> i32 {
+fn record_scope_error(group: usize, status: i32) {
     unsafe {
         let first = ptr.from_addr[*mut i32](group + SCOPE_FIRST_ERROR)
         let errors = ptr.from_addr[*mut usize](group + SCOPE_ERROR_COUNT)
+        *errors = (*errors).wrapping_add(1)
+        if *first == 0 { *first = status }
+    }
+}
+
+@export("keel_task_scope_join_all")
+fn scope_join_all(group: usize) -> i32 {
+    unsafe {
         let failed_fast = ptr.from_addr[*mut bool](group + SCOPE_FAILED_FAST)
         let count = ptr.from_addr[*const usize](group + SCOPE_COUNT)
         let mut i: usize = 0
         while i < *count {
             let status = run_task(group + TASKS + i * (sizeof[KovaScopedTask]() as usize))
             if status > 0 {
-                *errors = (*errors).wrapping_add(1)
-                if *first == 0 { *first = status }
+                record_scope_error(group, status)
                 if !*failed_fast {
                     *failed_fast = true
                     kova_cancel_trigger(group, 0)
@@ -105,7 +111,7 @@ fn scope_join_all(group: usize) -> i32 {
             }
             i += 1
         }
-        return *first
+        return *ptr.from_addr[*const i32](group + SCOPE_FIRST_ERROR)
     }
 }
 
@@ -118,7 +124,9 @@ fn scope_race(group: usize, winner_index: *mut usize, winner_value: *mut i64) ->
         while i < *count {
             let task = group + TASKS + i * (sizeof[KovaScopedTask]() as usize)
             let status = run_task(task)
-            if !won && status == 0 {
+            if status > 0 {
+                record_scope_error(group, status)
+            } else if !won && status == 0 {
                 won = true
                 if builtin.addr(winner_index) != 0 { *winner_index = i }
                 if builtin.addr(winner_value) != 0 {

@@ -1,0 +1,78 @@
+import std.json
+import std.serde.{serde, JsonDecoder, JsonEncoder, serialize_value, deserialize_value}
+
+@derive(Json)
+pub struct Record {
+    @json(rename: "key", aliases: ["old"])
+    @serde(rename: "key", alias: "old")
+    pub id: i64,
+    pub note: Option[String],
+    pub count: i64 = 7,
+    @json(skip_serializing: true, skip_deserializing: true)
+    @serde(skip: true)
+    pub private_id: i64 = 8,
+}
+
+fn compare(raw: String) {
+    let reference = Record.from_json(raw) catch { eprintln(raw); assert(false); return }
+    let value = deserialize_value[Record, JsonDecoder](JsonDecoder.open(raw)) catch err {
+        eprintln(err.path); assert(false); return
+    }
+    assert_eq(value.id, reference.id)
+    assert_eq(value.count, reference.count)
+    assert_eq(value.private_id, reference.private_id)
+    assert_eq(value.note, reference.note)
+    let mut enc = JsonEncoder.new()
+    serialize_value[Record, JsonEncoder](value, mut enc) catch { assert(false) }
+    let encoded = enc.finish()
+    assert_eq(encoded, reference.to_json())
+    let again = Record.from_json(encoded) catch { assert(false); return }
+    assert_eq(again.id, reference.id)
+}
+
+fn reject(raw: String) {
+    if let Ok(_) = Record.from_json(raw) { eprintln(raw); assert(false) }
+    if let Ok(_) = deserialize_value[Record, JsonDecoder](JsonDecoder.open(raw)) { eprintln(raw); assert(false) }
+}
+
+@test
+fn common_wire_cases() {
+    compare("{\"key\":42}")
+    compare("{\"old\":42,\"note\":null,\"private_id\":99}")
+    compare("{\"extra\":[{},[null]],\"note\":\"a\\nb\",\"key\":-8,\"count\":0}")
+    reject("{}")
+    reject("{\"key\":null}")
+    reject("{\"key\":9223372036854775808}")
+    reject("{\"key\":1,\"note\":true}")
+    let mut bomb = "null"
+    let mut i: i64 = 0
+    while i < 65 { bomb = "[" + bomb + "]"; i += 1 }
+    reject("{\"key\":1,\"extra\":" + bomb + "}")
+}
+
+@test
+fn duplicates() {
+    reject("{\"key\":1,\"key\":2}")
+    reject("{\"key\":1,\"old\":2}")
+}
+
+@serde(deny_unknown_fields: true)
+pub struct Strict {
+    @serde(default: true)
+    pub port: u16,
+    @serde(skip_if_none: true)
+    pub name: Option[String],
+}
+
+@test
+fn strict_mode() {
+    let value = deserialize_value[Strict, JsonDecoder](JsonDecoder.open("{}")) catch { assert(false); return }
+    let mut enc = JsonEncoder.new()
+    serialize_value[Strict, JsonEncoder](value, mut enc) catch { assert(false) }
+    assert_eq(enc.finish(), "{\"port\":0}")
+    for raw in ["{\"port\":-1}", "{\"port\":65536}", "{\"unknown\":true}"] {
+        if let Err(err) = deserialize_value[Strict, JsonDecoder](JsonDecoder.open(raw)) {
+            assert(err.path == "$.port" || err.path == "$.unknown")
+        } else { assert(false) }
+    }
+}

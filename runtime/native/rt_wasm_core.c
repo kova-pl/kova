@@ -206,10 +206,13 @@ static void* wasm_take_cell(size_t index) {
 }
 
 KEEL_WASM_ABI void* keel_wasm_aligned_alloc(size_t alignment, size_t size) {
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0) return NULL;
     if (alignment < WASM_HEAP_ALIGN) alignment = WASM_HEAP_ALIGN;
     if (size == 0) size = 1;
     /* Cells and page spans are already aligned to at least WASM_HEAP_ALIGN. */
-    size_t overhead = WASM_ALLOC_HEADER_SIZE + (alignment - WASM_HEAP_ALIGN);
+    size_t align_pad = alignment - WASM_HEAP_ALIGN;
+    if (align_pad > SIZE_MAX - WASM_ALLOC_HEADER_SIZE) return NULL;
+    size_t overhead = WASM_ALLOC_HEADER_SIZE + align_pad;
     if (size > SIZE_MAX - overhead) return NULL;
     size_t needed = size + overhead;
     size_t index = 0;
@@ -299,6 +302,18 @@ KEEL_WASM_ABI void keel_cleanup_push(keel_cleanup_node_t* node, keel_cleanup_kin
                        keel_cleanup_fn_t fn, void* ctx) {
     *node = (keel_cleanup_node_t){keel_wasm_cleanup_chain, fn, ctx, kind, 1};
     keel_wasm_cleanup_chain = node;
+}
+
+KEEL_WASM_ABI void keel_cleanup_register_owned(keel_cleanup_node_t* node, keel_cleanup_fn_t fn, void* owner) {
+    keel_cleanup_push(node, KEEL_CLEANUP_KIND_USING, fn, owner);
+}
+
+KEEL_WASM_ABI void keel_cleanup_remove(keel_cleanup_node_t* node) {
+    keel_cleanup_node_t** link = &keel_wasm_cleanup_chain;
+    while (*link && *link != node) link = &(*link)->prev;
+    if (!*link) keel_rt_fatal_trap(KEEL_RT_TRAP_TEXT("cleanup node is outside the current chain"));
+    *link = node->prev;
+    node->armed = 0;
 }
 
 KEEL_WASM_ABI void keel_cleanup_pop(keel_cleanup_node_t* node) {
@@ -448,6 +463,28 @@ KEEL_WASM_ABI void keel_mem_pop(void) {
 
 KEEL_WASM_ABI keel_chunk_mgr_t* keel_mem_scoped_arena(void) { return keel_mem_current(); }
 KEEL_WASM_ABI bool keel_mem_has_scoped_arena(void) { return keel_mem_current() != NULL; }
+static KEEL_WASM_TLS uintptr_t wasm_mem_ledger;
+static keel_mem_ledger_ref_fn_t wasm_mem_ledger_retain_fn;
+static keel_mem_ledger_ref_fn_t wasm_mem_ledger_release_fn;
+KEEL_WASM_ABI uintptr_t keel_mem_ledger_current(void) { return wasm_mem_ledger; }
+KEEL_WASM_ABI uintptr_t keel_mem_ledger_swap(uintptr_t next) {
+    uintptr_t prev = wasm_mem_ledger;
+    wasm_mem_ledger = next;
+    return prev;
+}
+KEEL_WASM_ABI void keel_mem_ledger_register_lifecycle(keel_mem_ledger_ref_fn_t retain_fn,
+                                                      keel_mem_ledger_ref_fn_t release_fn) {
+    wasm_mem_ledger_retain_fn = retain_fn;
+    wasm_mem_ledger_release_fn = release_fn;
+}
+KEEL_WASM_ABI uintptr_t keel_mem_ledger_retain_current(void) {
+    uintptr_t cur = wasm_mem_ledger;
+    if (cur && wasm_mem_ledger_retain_fn) wasm_mem_ledger_retain_fn(cur);
+    return cur;
+}
+KEEL_WASM_ABI void keel_mem_ledger_release(uintptr_t ledger) {
+    if (ledger && wasm_mem_ledger_release_fn) wasm_mem_ledger_release_fn(ledger);
+}
 
 typedef struct {
     uint64_t type_id;
@@ -471,6 +508,11 @@ KEEL_WASM_ABI void keel_evidence_ctx_pop(keel_evidence_frame_t* frame, keel_clea
     wasm_remove_scope(cleanup);
 }
 
+KEEL_WASM_ABI void keel_evidence_ctx_pop_if_armed(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) {
+    if (!cleanup || !cleanup->armed) return;
+    keel_evidence_ctx_pop(frame, cleanup);
+}
+
 /* The compiler admits built-in manager slots and its private evidence sites. */
 KEEL_WASM_ABI const void* keel_scope_get(uint64_t type_id) {
     for (keel_cleanup_node_t* node = keel_wasm_cleanup_chain; node; node = node->prev) {
@@ -492,6 +534,11 @@ KEEL_WASM_ABI void* keel_arena_create(int64_t capacity) {
     keel_chunk_mgr_t* arena = keel_chunk_mgr_create(capacity > 0 ? capacity : KEEL_CHUNK_SIZE);
     if (!arena) keel_trap(KEEL_RT_TRAP_TEXT("out of memory creating 64KB chunk MemManager"));
     return arena;
+}
+
+KEEL_WASM_ABI void keel_arena_set_label(void* arena, const char* label) {
+    (void)arena;
+    (void)label;
 }
 
 KEEL_WASM_ABI void keel_arena_destroy(void* arena) { keel_chunk_mgr_dispose(arena); }

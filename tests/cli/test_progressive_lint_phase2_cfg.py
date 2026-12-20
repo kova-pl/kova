@@ -1,15 +1,14 @@
 """End-to-end regressions for progressive lint on typed HIR, CFG and PIR."""
 
-from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import textwrap
 
 from test_print_link_args_and_perf_hints import CliTest
-from tests.migrated_l3.compiler_sidecar import stage_distribution_compiler
 from tests.migrated_l3.test_tooling_ffi import lsp_frame, lsp_responses
 
 
@@ -17,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).absolute()
 PHASE_TWO = {
     "W0103", "W0105", "W0108", "W1003", "W1004", "W1006", "W1102",
-    "W1103", "W1104", "W1106", "W1107", "W1201", "W1207", "W1213",
+    "W1103", "W1104", "W1106", "W1107", "W1108", "W1201", "W1207", "W1213",
 }
 
 
@@ -28,7 +27,7 @@ class ProgressiveLintPhase2Tests(CliTest):
     def invoke(self, path, *options, status=0, format="json", compiler=COMPILER, env=None, timeout=180):
         proc = subprocess.run(
             [compiler, "lint", f"--format={format}", "--no-baseline", *options, path],
-            cwd=self.work, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout,
+            cwd=self.work, env=env, capture_output=True, text=True, timeout=timeout,
         )
         tail = "\n".join((proc.stdout + "\n" + proc.stderr).splitlines()[-80:])[-12_000:]
         self.assertEqual(proc.returncode, status, tail)
@@ -89,7 +88,7 @@ class ProgressiveLintPhase2Tests(CliTest):
         self.assertTrue(unused["fixable"])
         report = self.lint(path, "--fix")
         self.assertGreater(report["applied_fixes"], 0)
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text()
         self.assertIn("let spare = 7", text)
         self.assertIn("let mut spare = 3", text)
         self.assertIn("let mut tally = 1", text)
@@ -117,7 +116,7 @@ class ProgressiveLintPhase2Tests(CliTest):
             }
             pub fn late() -> Result[i64, i64] {
                 let handle = Handle { id: 1 }
-                let result = try fallible()
+                let result = fallible()?
                 defer handle.close()
                 return Ok(result)
             }
@@ -131,25 +130,25 @@ class ProgressiveLintPhase2Tests(CliTest):
             pub fn early() -> Result[i64, i64] {
                 let handle = Handle { id: 1 }
                 defer handle.close()
-                let result = try fallible()
+                let result = fallible()?
                 return Ok(result)
             }
             pub fn rollback() -> Result[i64, i64] {
                 let handle = Handle { id: 1 }
                 errdefer handle.close()
-                let result = try fallible()
+                let result = fallible()?
                 handle.close()
                 return Ok(result)
             }
             pub fn acquire_fallibly() -> Result[i64, i64] {
-                let id = try fallible()
+                let id = fallible()?
                 let handle = Handle { id: id }
                 defer handle.close()
                 return Ok(id)
             }
             pub fn disjoint(flag: bool) -> Result[i64, i64] {
                 let handle = Handle { id: 1 }
-                if flag { return Ok(try fallible()) }
+                if flag { return Ok(fallible()?) }
                 defer handle.close()
                 return Ok(0)
             }
@@ -168,7 +167,7 @@ class ProgressiveLintPhase2Tests(CliTest):
             pub fn late_cleanup() -> Result[i64, i64] {
                 let first = Handle { id: 1 }
                 let second = Handle { id: 2 }
-                let result = try fallible()
+                let result = fallible()?
                 defer first.close()
                 defer second.close()
                 return Ok(result)
@@ -230,7 +229,7 @@ class ProgressiveLintPhase2Tests(CliTest):
                 return count
             }
         """)
-        output = self.run_command([COMPILER, "check", "--format=json", self.work], cwd=ROOT)
+        output = self.run_command([COMPILER, "check", "--format=json", self.work], cwd=self.work)
         target, = json.loads(output)["targets"]
         codes = [item["code"] for item in target["lints"]]
         self.assertCountEqual([code for code in codes if code in {"W0103", "W0108"}], ["W0103", "W0108"])
@@ -240,7 +239,7 @@ class ProgressiveLintPhase2Tests(CliTest):
             lsp_frame("initialize", request_id=1, params={})
             + lsp_frame("initialized", params={})
             + lsp_frame("textDocument/didOpen", params={"textDocument": {
-                **document, "version": 1, "languageId": "keel", "text": path.read_text(encoding="utf-8"),
+                **document, "version": 1, "languageId": "keel", "text": path.read_text(),
             }})
             + lsp_frame("textDocument/codeAction", request_id=2, params={
                 "textDocument": document, "context": {"diagnostics": []},
@@ -249,9 +248,7 @@ class ProgressiveLintPhase2Tests(CliTest):
             + lsp_frame("shutdown", request_id=3)
             + lsp_frame("exit")
         )
-        # Keep inherited working directories outside the fixture on Windows.
-        # run drains the pipes and reaps the server, including on timeout.
-        proc = subprocess.run([COMPILER, "lsp"], input=session, cwd=ROOT, capture_output=True, timeout=180)
+        proc = subprocess.run([COMPILER, "lsp"], input=session, cwd=self.work, capture_output=True, timeout=180)
         self.assertEqual(proc.returncode, 0, proc.stderr.decode()[-12000:])
         messages = list(lsp_responses(proc.stdout))
         published, = [msg for msg in messages if msg.get("method") == "textDocument/publishDiagnostics"]
@@ -329,9 +326,9 @@ class ProgressiveLintPhase2Tests(CliTest):
         report = self.lint(path)
         self.findings(report, "W1006")
         self.assertFalse(any("unfulfilled" in item["message"] for item in report["warnings"]))
-        path.write_text(path.read_text(encoding="utf-8").replace(
+        path.write_text(path.read_text().replace(
             '@expect(W1006, reason: "intentional duplicate")', "@deny(W1006)"
-        ), encoding="utf-8")
+        ))
         report = json.loads(self.invoke(path, status=1))
         self.assertTrue(any(item["code"] == "E0809" for item in report["errors"]))
 
@@ -347,7 +344,7 @@ class ProgressiveLintPhase2Tests(CliTest):
                 return Ok(text() catch { "" })
             }
             pub fn forwards() -> Result[i64, i64] {
-                let value = try number()
+                let value = number()?
                 return Ok(value)
             }
             pub fn plain() -> i64 {
@@ -396,8 +393,8 @@ class ProgressiveLintPhase2Tests(CliTest):
         findings = self.findings(report, "W1104", "eager", "shared", "diverging")
         self.assertEqual([item["symbol"] for item in findings if item["fixable"]], ["eager"])
         self.assertGreater(self.lint(path, "--ai-hints", "--fix")["applied_fixes"], 0)
-        self.assertIn("return value ?? expensive()", path.read_text(encoding="utf-8").split("pub fn lazy")[0])
-        self.assertIn("let fallback = recursive()", path.read_text(encoding="utf-8"))
+        self.assertIn("return value ?? expensive()", path.read_text().split("pub fn lazy")[0])
+        self.assertIn("let fallback = recursive()", path.read_text())
         self.findings(self.lint(path, "--ai-hints"), "W1104", "shared", "diverging")
 
     def test_eager_fallback_fix_rejects_aspect_wrappers(self):
@@ -422,8 +419,8 @@ class ProgressiveLintPhase2Tests(CliTest):
         findings = self.findings(self.lint(path, "--ai-hints"), "W1104", "wrapped", "unwrapped")
         self.assertEqual([item["symbol"] for item in findings if item["fixable"]], ["unwrapped"])
         self.lint(path, "--ai-hints", "--fix")
-        self.assertIn("let fallback = decorated()", path.read_text(encoding="utf-8"))
-        self.assertIn("return value ?? plain()", path.read_text(encoding="utf-8"))
+        self.assertIn("let fallback = decorated()", path.read_text())
+        self.assertIn("return value ?? plain()", path.read_text())
 
     def test_placeholder_assert_uses_the_resolved_builtin(self):
         path = self.source("""
@@ -431,11 +428,11 @@ class ProgressiveLintPhase2Tests(CliTest):
             pub fn shadowed() -> bool { return assert(true) }
         """)
         self.findings(self.lint(path, "--preset=agent"), "W1105")
-        path.write_text(path.read_text(encoding="utf-8") + """
+        path.write_text(path.read_text() + """
 pub fn placeholder() { builtin.assert(true) }
 @test("assertion")
 fn assertion_test() { builtin.assert(true) }
-""", encoding="utf-8")
+""")
         report = json.loads(self.invoke(path, "--preset=agent", status=1))
         placeholder, = self.findings(report, "W1105", "placeholder")
         self.assertTrue(placeholder["denied"])
@@ -489,8 +486,10 @@ fn assertion_test() { builtin.assert(true) }
             pub fn in_range() -> i8 { return builtin.lossy_to[i8](120) }
             pub fn numeric(value: f32) -> f64 { return builtin.to[f64](value) }
         """)
-        self.findings(self.lint(path, "--ai-hints"), "W1107",
-                      "float_bits", "overflow", "negative", "negated", "signed_underflow", "known_some")
+        report = self.lint(path, "--ai-hints")
+        self.findings(report, "W1107",
+                      "float_bits", "overflow", "negative", "negated", "signed_underflow")
+        self.findings(report, "W1108", "known_some")
 
     def test_loop_allocation_checks_pir_escape_and_managed_scope(self):
         path = self.source("""
@@ -546,12 +545,63 @@ fn assertion_test() { builtin.assert(true) }
         """)
         self.findings(self.lint(path), "W1201", "unmanaged", "slices")
 
+    def test_strict_ai_loop_advice_and_lexical_arena_scope(self):
+        path = self.source("""
+            import std.mem.{ArenaMgr}
+            import std.collections.{Vec}
+            struct Node { id: i64 }
+
+            @io
+            pub fn mixed() -> i64 {
+                let mut total = 0
+                let arena = ArenaMgr.create(4096)
+                defer arena.destroy()
+                for i in 0..2 { let before = new Node { id: i }; total += before.id }
+                with (mem: arena) {
+                    for i in 0..2 { let managed = new Node { id: i }; total += managed.id }
+                }
+                for i in 0..2 { let after = new Node { id: i }; total += after.id }
+                return total
+            }
+
+            @io
+            pub fn reused() -> i64 {
+                let mut buffer = Vec[i64].with_capacity(2)
+                defer buffer.destroy()
+                let mut total = 0
+                for i in 0..2 {
+                    buffer.clear()
+                    buffer.push(i)
+                    let scratch = ArenaMgr.create(4096)
+                    defer scratch.destroy()
+                    with (mem: scratch) {
+                        let item = new Node { id: buffer.len() }
+                        total += item.id
+                    }
+                }
+                return total
+            }
+        """)
+        report = json.loads(self.invoke(path, "--strict-ai", "--preset=agent", status=1))
+        self.assertEqual(report["errors"], [])
+        warnings = self.findings(report, "W1201", "mixed", "mixed")
+        self.assertEqual([w["line"] for w in warnings], [10, 14])
+        for warning in warnings:
+            for field in ("message", "ai_hint", "suggested_annotation"):
+                self.assertIn(".clear()", warning[field])
+                self.assertNotIn("with (mem:", warning[field])
+        accumulated, = self.findings(report, "W1211", "mixed")
+        self.assertEqual(accumulated["line"], 12)
+        self.assertTrue(accumulated["denied"])
+
     def test_large_copy_uses_exact_layout_and_honors_explicit_budget(self):
         # The copy budget annotation is available in bundled sources.
         sdk = self.work / "sdk"
-        compiler = stage_distribution_compiler(COMPILER, sdk)
+        (sdk / "bin").mkdir(parents=True)
         (sdk / "std").mkdir()
         (sdk / "core").mkdir()
+        compiler = sdk / "bin" / COMPILER.name
+        shutil.copy2(COMPILER, compiler)
         fixture = self.source("""
             struct CacheLine { words: [8]i64 }
             struct Below { words: [7]i64 }
@@ -567,9 +617,6 @@ fn assertion_test() { builtin.assert(true) }
         """)
         path = fixture.rename(sdk / "core" / fixture.name)
         env = dict(os.environ, KEEL_INSTALLED_ROOT=str(ROOT))
-        if os.name == "nt":
-            # Other DLLs may still live beside the original compiler.
-            env["PATH"] = os.pathsep.join(filter(None, (str(COMPILER.parent), env.get("PATH"))))
         for options in ((), ("--perf-hints",)):
             report = json.loads(self.invoke(path, *options, compiler=compiler, env=env))
             self.assertEqual(report["errors"], [])
@@ -578,12 +625,12 @@ fn assertion_test() { builtin.assert(true) }
                                   ["64 bytes", "64 bytes", "56 bytes"])
 
         bundled = sdk / "std" / fixture.name
-        bundled.write_text("package std.copy_policy\n\n" + path.read_text(encoding="utf-8") + textwrap.dedent("""
+        bundled.write_text("package std.copy_policy\n\n" + path.read_text() + textwrap.dedent("""
             @no_alloc
             fn no_heap(value: CacheLine) -> i64 { return value.words[0] }
             @hot
             fn hot(value: CacheLine) -> i64 { return value.words[0] }
-        """), encoding="utf-8")
+        """))
         report = json.loads(self.invoke(bundled, compiler=compiler, env=env))
         self.assertEqual(report["errors"], [])
         self.findings(report, "W1207", "hot", "over_budget", "smaller_budget")
@@ -661,39 +708,19 @@ fn assertion_test() { builtin.assert(true) }
         self.assertEqual(len({item["id"] for item in findings}), 32)
 
     def test_agent_preset_stays_quiet_on_std(self):
-        # Each entry rebuilds its import graph. Keep siblings in one invocation
-        # so package diagnostics are deduplicated by the lint driver.
-        groups = defaultdict(list)
-        for path in sorted((ROOT / "std").rglob("*.kova")):
-            if path.name != "mod.kova":
-                groups[path.parent].append(path)
-
-        # Leave CPU and memory for other CTest jobs on shared runners.
-        cores = os.cpu_count() or 1
-        shared = os.name == "nt" or "CI" in os.environ or cores <= 4
-        workers = min(cores, 2 if shared else 6)
-        package_timeout = 600
-
-        def lint_group(paths):
-            proc = subprocess.run(
-                [COMPILER, "lint", "--format=json", "--no-baseline", "--preset=agent", *paths],
-                cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace", timeout=package_timeout,
-            )
-            self.assertIn(proc.returncode, (0, 1), (paths, proc.stderr[-12000:]))
-            report = json.loads(proc.stdout)
-            self.assertEqual(report["errors"], [], paths)
-            self.assertEqual(report["checked"], len(paths))
-            self.assertCountEqual([Path(item["path"]) for item in report["targets"]], paths)
-            denied = any(w["denied"] and w["ack_status"] == "unacked" for w in report["warnings"])
-            self.assertEqual(proc.returncode, int(denied), paths)
-            return proc.returncode, report["warnings"]
-
-        # Start large packages first and bound concurrent compiler memory.
-        batches = sorted(groups.values(), key=len, reverse=True)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(lint_group, batches))
-        self.assertIn(1, [status for status, _ in results])
-        phase_two = [item for _, warnings in results for item in warnings if item["code"] in PHASE_TWO]
+        standard = ROOT / "std"
+        report = json.loads(self.invoke(standard, "--preset=agent", status=1, timeout=900))
+        # Directory discovery includes these API reference examples.
+        references = {
+            "collections/btree/btree_contract.kova", "collections/lru/lru_contract.kova",
+            "iter/generic/iterator_contract.kova", "sync/rwlock/rwlock_reference.kova",
+            "unicode/text/text_reference.kova",
+        }
+        failed = {Path(item["file"]).relative_to(standard).as_posix() for item in report["errors"]}
+        self.assertLessEqual(failed, references)
+        targets = [path for path in standard.rglob("*.kova") if path.name != "mod.kova"]
+        self.assertEqual(report["checked"], len(targets))
+        phase_two = [item for item in report["warnings"] if item["code"] in PHASE_TWO]
         self.assertFalse([item["code"] for item in phase_two if item["denied"]])
-        self.assertLessEqual(len(phase_two), sum(map(len, batches)) // 10,
+        self.assertLessEqual(len(phase_two), report["checked"] // 10,
                              Counter(item["code"] for item in phase_two))

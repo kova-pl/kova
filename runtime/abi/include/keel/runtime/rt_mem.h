@@ -23,6 +23,16 @@ enum { KEEL_CHUNK_FROZEN = 1, KEEL_MEM_POISON_BYTE = 0xdd };
 /* Allocate a nonzero process-wide identity for a resource or claim. */
 uint64_t keel_resource_next_incarnation(void);
 
+/* Native ScopeArena pool. Classes 0/1/2 include 16 bytes of header over
+ * 64 KiB/256 KiB/1 MiB. Acquisition also transfers the retained ledger root
+ * in header word 1. Release consumes both, even on an admission failure. */
+typedef void (*keel_pool_dispose_fn)(int64_t root, int64_t address, int64_t bytes);
+int64_t keel_scope_pool_acquire(int64_t cls);
+void keel_scope_pool_release(int64_t cls, int64_t address, int64_t root, keel_pool_dispose_fn dispose);
+/* Idle bytes, hits, misses, upstream frees, TLS bytes and global bytes. */
+int64_t keel_scope_pool_stat(int64_t field);
+void keel_chunk_pool_drain_all(void);
+
 /* One-shot ownership claim for a foreign buffer. A zero result indicates
  * allocation failure. Taking the claim transfers the release obligation. */
 uint64_t kova_external_buffer_claim(void);
@@ -195,6 +205,13 @@ void* keel_mem_current(void);
 void keel_mem_push(void* mgr);
 void keel_mem_pop(void);
 bool keel_mem_has_scoped_arena(void);
+typedef void (*keel_mem_ledger_ref_fn_t)(uintptr_t);
+uintptr_t keel_mem_ledger_current(void);
+uintptr_t keel_mem_ledger_swap(uintptr_t next);
+void keel_mem_ledger_register_lifecycle(keel_mem_ledger_ref_fn_t retain_fn,
+                                        keel_mem_ledger_ref_fn_t release_fn);
+uintptr_t keel_mem_ledger_retain_current(void);
+void keel_mem_ledger_release(uintptr_t ledger);
 /* Runtime helpers for byte buffers. Capture the scope at construction so
  * later growth uses the same arena. Byte allocations have 16-byte alignment
  * and may be validated by generation, but do not have distinct borrow slots. */

@@ -5,6 +5,7 @@ import host_platform
 import host_cache_gc
 import host_project_build
 import driver_cli
+import driver_diag_agent
 import driver_main
 import host_platform_services
 import driver_fmt_lint
@@ -15,10 +16,12 @@ import compile_baseline.c3_cas_quota_audit.{CAT_INDEX_JOURNAL, CAT_SHARED_PERSIS
     PIN_VISIBLE_AC_ROOT, CasObjectRecord, c3_audit_cas_inventory}
 import dev_cache.ratchet_enforcer.{CandidateWireDecl, RATCHET_LOCK_OK, parse_wire_ratchet_records,
     verify_declarations_against_ratchet_lock}
-import std.collections.{HashMap, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.crypto.{random_hex}
 import std.process.{Cmd}
-import std.text.{starts_with, split_vec, to_lower, find_byte_offset}
+import stage1.storage.text.{domain_split}
+import std.text.{copy_string, starts_with, to_lower, find_byte_offset}
 
 fn host_init_name(directory: String) -> String {
     let name = host_path_basename(hps_absolute(directory))
@@ -30,11 +33,9 @@ fn host_init_name(directory: String) -> String {
         let digit = c >= 48 && c <= 57
         buf_push_byte(buffer, if letter || digit || c == 95 { c } else { 95 })
     }
-    let package_name = buf_as_str(buffer) + ""
+    let package_name = copy_string(buf_as_str(buffer))
     return if build_name_valid(package_name) { package_name } else { "keel_app" }
 }
-
-extern "C" fn fwrite(data: i64, width: i64, count: i64, stream: i64) -> i64
 
 fn host_init_publish(path: String, text: String) -> Result[void, String] {
     if !hps_create_directory(host_path_dirname(path)) { return Err("cannot create parent of " + path) }
@@ -62,7 +63,7 @@ fn host_init_fingerprint(name: String) -> Result[String, String] {
     return Ok(hps_fingerprint((identity << 32) | manifest_name_checksum(name)))
 }
 
-fn host_init_project(args: Vec[String]) -> Result[void, String] {
+fn host_init_project(args: DomainVec[String]) -> Result[void, String] {
     let mut requested = ""
     let mut mode = ""
     for arg in args {
@@ -88,13 +89,13 @@ fn host_init_project(args: Vec[String]) -> Result[void, String] {
     } else {
         "fn main() {\n    println(\"Hello from " + name + "!\")\n}\n"
     }
-    let fingerprint = try host_init_fingerprint(name)
+    let fingerprint = host_init_fingerprint(name)?
     let manifest = "Mod {\n    name: " + bmeta_quote(name) + ",\n    version: \"0.1.0\",\n" +
         "    fingerprint: " + fingerprint + ",\n    kova: \"0.2.0\",\n    paths: [\"src\"],\n    capabilities: [],\n}\n"
     let files = [source, "tests/main_test.kova", "mod.kova"]
     let contents = ["package " + name + "\n\n" + body,
         "@test(\"arithmetic\")\nfn arithmetic() {\n    assert_eq(2 + 2, 4)\n}\n", manifest]
-    let published = Vec[String].new()
+    let published = DomainVec[String].new()
     defer published.drop()
     for i in 0..3 {
         let path = host_path_join(root, files[i])
@@ -107,26 +108,30 @@ fn host_init_project(args: Vec[String]) -> Result[void, String] {
     return Ok(void)
 }
 
-fn host_test_report(compiler: String, argv: Vec[String]) -> i64 {
+fn host_test_report(compiler: String, argv: DomainVec[String]) -> i64 {
     let start = unsafe { keel_monotonic_now_ns() }
     let directory = unsafe { keel_make_temp_dir("keel-test-json-") }
     if directory == "" { return 1 }
+    let sink = host_path_join(directory, "diagnostics.jsonl")
     let ids = host_path_join(directory, "build-ids")
     let evidence = host_path_join(directory, "evidence.jsonl")
     defer {
+        let _sink = unsafe { keel_remove_file(sink) }
         let _ids = unsafe { keel_remove_file(ids) }
         let _evidence = unsafe { keel_remove_file(evidence) }
         let _directory = unsafe { keel_remove_dir(directory) }
     }
-    let saved = Vec[DriverSavedEnv].new()
+    let saved = DomainVec[DriverSavedEnv].new()
     defer driver_env_restore(saved)
     driver_env_set(saved, "KEEL_TEST_CAPTURE_IDS", ids) catch { return 1 }
     driver_env_set(saved, "KEEL_TEST_JSON", "1") catch { return 1 }
     driver_env_set(saved, "KEEL_TEST_EVIDENCE_OUT", evidence) catch { return 1 }
     let limit = 1048576
     let mut child = Cmd.new(compiler) catch { return 1 }
+    // Keep compiler envelopes separate from arbitrary output of the test program.
+    child = child.arg("test").arg("--format=json").arg("--internal-agent-test-diagnostics=" + sink)
     let mut options = true
-    for i in 1..argv.len() {
+    for i in 2..argv.len() {
         let arg = argv.index_get(i)
         if arg == "--" { options = false }
         if !options || arg != "--json" { child = child.arg(arg) }
@@ -136,21 +141,26 @@ fn host_test_report(compiler: String, argv: Vec[String]) -> i64 {
     let error = result.stderr_str() catch { "" }
     if error != "" { let _written = stage1_stderr(error) }
     let output = result.stdout_str() catch { "" }
+    let mut diagnostics = DomainVec[AgentDiagnostic].new()
+    defer diagnostics.drop()
+    agent_read_output(host_read_source(sink), mut diagnostics)
+    let entries = svec_new()
+    for diagnostic in diagnostics { let _entry = svec_push(entries, diagnostic.original) }
     let ids_text = host_read_source(ids)
-    let raw_ids = split_vec(ids_text, "\n")
+    let raw_ids = domain_split(ids_text, "\n")
     defer raw_ids.drop()
-    let digests = Vec[String].new()
+    let digests = DomainVec[String].new()
     defer digests.drop()
     for id in raw_ids {
         if id != "" { driver_unique_push(digests, id) }
     }
     digests.sort_by(|a: String, b: String| { return driver_string_less(a, b) })
-    let records = split_vec(host_read_source(evidence), "\n")
+    let records = domain_split(host_read_source(evidence), "\n")
     defer records.drop()
     let mut record_json = ""
     let mut record_bytes = 0
     let mut dropped = 0
-    let missing = Vec[String].new()
+    let missing = DomainVec[String].new()
     defer missing.drop()
     if digests.is_empty() { missing.push("test_build_id") }
     if result.stdout_len() > limit { missing.push("test_stdout_tail"); dropped += 1 }
@@ -168,10 +178,12 @@ fn host_test_report(compiler: String, argv: Vec[String]) -> i64 {
     let status = if result.signaled && result.exit_code == 0 { 128 + result.signal_num } else { result.exit_code }
     let envelope = "{\"schema_version\":1,\"build_id\":" +
         (if digests.len() == 1 { bmeta_quote(digests.index_get(0)) } else { "null" }) +
-        ",\"status\":" + (if missing.is_empty() { "\"ok\"" } else { "\"partial\"" }) +
+        ",\"success\":" + bmeta_bool(status == 0) +
+        ",\"status\":" + (if status != 0 { "\"failed\"" } else if missing.is_empty() { "\"ok\"" } else { "\"partial\"" }) +
         ",\"coverage\":{\"window\":{\"start_mono_ns\":" + i64_text(start) + ",\"end_mono_ns\":" +
         i64_text(stop) + "},\"dropped\":" + i64_text(dropped) + ",\"missing\":" + hps_json_array(missing) +
         "},\"data\":{\"exit_code\":" + i64_text(status) + ",\"build_ids\":" + hps_json_array(digests) +
+        ",\"diagnostics\":[" + bmeta_join(entries, ",") + "],\"stderr\":" + bmeta_quote(error) +
         ",\"output\":" + bmeta_quote(str_slice(output, 0, if str_len(output) > limit { limit } else { str_len(output) })) +
         (if record_json == "" { "" } else { ",\"evidence\":[" + record_json + "]" }) + "}}"
     println(envelope)
@@ -184,7 +196,7 @@ fn host_cache_file_size(path: String) -> i64 { return unsafe { keel_rt_host_file
 
 struct HostCacheEntry { path: String, size: i64, stamp: i64, }
 
-fn host_cache_collect(fs: i64, root: String, folder: String, mut files: Vec[HostCacheEntry]) {
+fn host_cache_collect(fs: i64, root: String, folder: String, mut files: DomainVec[HostCacheEntry]) {
     let names = hps_children(if folder == "." { hps_absolute(root) } else { host_path_join(root, folder) })
     defer names.drop()
     for name in names {
@@ -232,10 +244,10 @@ fn host_cache_size_format(text: String, duration: bool) -> Result[i64, String] {
 }
 
 fn host_cache_info(global: String, source: String, local: String,
-    entries: Vec[HostCacheEntry], json: bool) {
+    entries: DomainVec[HostCacheEntry], json: bool) {
     let mut cas_count = 0; let mut ac_count = 0; let mut cas_bytes = 0; let mut ac_bytes = 0
     let mut pkg_bytes = 0; let mut rt_bytes = 0; let mut total = 0
-    let packages = Vec[String].new()
+    let packages = DomainVec[String].new()
     defer packages.drop()
     for entry in entries {
         total += entry.size
@@ -243,7 +255,7 @@ fn host_cache_info(global: String, source: String, local: String,
         if host_cache_shard(entry.path, "ac") { ac_count += 1; ac_bytes += entry.size }
         if starts_with(entry.path, "rt/") { rt_bytes += entry.size }
         if starts_with(entry.path, "p/") {
-            let parts = split_vec(entry.path, "/")
+            let parts = domain_split(entry.path, "/")
             if parts.len() >= 4 {
                 driver_unique_push(packages, parts.index_get(1) + "/" + parts.index_get(2))
                 pkg_bytes += entry.size
@@ -252,7 +264,7 @@ fn host_cache_info(global: String, source: String, local: String,
         }
     }
     let pkg_count = packages.len()
-    let mut local_files = Vec[HostCacheEntry].new()
+    let mut local_files = DomainVec[HostCacheEntry].new()
     defer local_files.drop()
     let local_fs = unsafe { keel_fs_os_open(local) }
     if local_fs != 0 {
@@ -277,7 +289,7 @@ fn host_cache_info(global: String, source: String, local: String,
     }
 }
 
-fn host_cache_verify(fs: i64, entries: Vec[HostCacheEntry]) -> i64 {
+fn host_cache_verify(fs: i64, entries: DomainVec[HostCacheEntry]) -> i64 {
     let mut checked = 0; let mut corrupted = 0
     let cache = BuildCacheFs { handle: fs }
     for entry in entries {
@@ -289,7 +301,7 @@ fn host_cache_verify(fs: i64, entries: Vec[HostCacheEntry]) -> i64 {
             let _written = stage1_stderr("corrupted: " + filename + "\n")
             continue
         }
-        let valid = build_cache_blob_valid(cache, filename, bytes)
+        let valid = build_cache_blob_valid(filename, bytes)
         bytes.drop()
         if !valid {
             corrupted += 1
@@ -301,15 +313,15 @@ fn host_cache_verify(fs: i64, entries: Vec[HostCacheEntry]) -> i64 {
 }
 
 fn host_cache_action_references(cache: BuildCacheFs, entry: HostCacheEntry,
-    files: HashMap[String, HostCacheEntry], mut references: Vec[String]) -> bool {
-    let record = build_read_cache_text(BuildCas { fs: cache }, entry.path)
-    let lines = split_vec(record, "\n")
+    files: DomainMap[String, HostCacheEntry], mut references: DomainVec[String]) -> bool {
+    let record = build_gc_read_cache_text(cache, entry.path, BUILD_CACHE_RECORD_LIMIT)
+    let lines = domain_split(record, "\n")
     defer lines.drop()
     if lines.len() < 2 { return false }
     let version = lines.index_get(0)
     let legacy = version == "keel.action.v1"
     if !legacy && version != "keel.action.v2" && version != "keel.action.v3" { return false }
-    let public = split_vec(lines.index_get(1), "\t")
+    let public = domain_split(lines.index_get(1), "\t")
     defer public.drop()
     let count = if legacy { 1 } else { 2 }
     if public.len() != count { return false }
@@ -319,13 +331,13 @@ fn host_cache_action_references(cache: BuildCacheFs, entry: HostCacheEntry,
         let blob = build_cas_path(metadata)
         let file = files.get(blob) ?? { return false }
         references.push(blob)
-        if !legacy && public.index_get(1) != "-" && i64_text(file[0].size) != public.index_get(1) { return false }
+        if !legacy && public.index_get(1) != "-" && i64_text(file.size) != public.index_get(1) { return false }
     }
     let mut artifacts = 0
     for index in 2..lines.len() {
         let line = lines.index_get(index)
         if line == "" || (version == "keel.action.v3" && line == "@used-symbols") { break }
-        let fields = split_vec(line, "\t")
+        let fields = domain_split(line, "\t")
         defer fields.drop()
         if fields.len() != count + 1 { return false }
         let digest = fields.index_get(0)
@@ -333,18 +345,18 @@ fn host_cache_action_references(cache: BuildCacheFs, entry: HostCacheEntry,
         let blob = build_cas_path(digest)
         let file = files.get(blob) ?? { return false }
         references.push(blob)
-        if !legacy && i64_text(file[0].size) != fields.index_get(2) { return false }
+        if !legacy && i64_text(file.size) != fields.index_get(2) { return false }
         artifacts += 1
     }
     return artifacts > 0
 }
 
 fn host_cache_verify_wire_ratchet(lock: String, candidate: String, allow_additions: bool) -> Result[void, String] {
-    let baseline = try parse_wire_ratchet_records(try hfc_read_text(lock, 1048576))
+    let baseline = parse_wire_ratchet_records(hfc_read_text(lock, 1048576)?)?
     defer baseline.drop()
-    let proposed = try parse_wire_ratchet_records(try hfc_read_text(candidate, 1048576))
+    let proposed = parse_wire_ratchet_records(hfc_read_text(candidate, 1048576)?)?
     defer proposed.drop()
-    let declarations = Vec[CandidateWireDecl].with_capacity(proposed.len())
+    let declarations = DomainVec[CandidateWireDecl].with_capacity(proposed.len())
     defer declarations.drop()
     for row in proposed {
         declarations.push(CandidateWireDecl { decl_line: row.lock_line, has_wire_tag_attr: true,
@@ -358,9 +370,9 @@ fn host_cache_verify_wire_ratchet(lock: String, candidate: String, allow_additio
     return Ok(void)
 }
 
-fn host_cache_gc_audit(fs: i64, root: String, entries: Vec[HostCacheEntry], counts: HashMap[String, i64],
+fn host_cache_gc_audit(fs: i64, root: String, entries: DomainVec[HostCacheEntry], counts: DomainMap[String, i64],
     budget: i64, cas: i64, ac: i64) {
-    let inventory = Vec[CasObjectRecord].new()
+    let inventory = DomainVec[CasObjectRecord].new()
     defer inventory.drop()
     for entry in entries {
         if unsafe { keel_fs_os_is_file(fs, entry.path) } == 0 { continue }
@@ -381,7 +393,7 @@ fn host_cache_gc_audit(fs: i64, root: String, entries: Vec[HostCacheEntry], coun
         f"\"cas_count\":{cas},\"ac_count\":{ac},\"quota_reached\":{full}}}")
 }
 
-fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
+fn host_cache_cli(args: DomainVec[String]) -> Result[i64, String] {
     let mut action = ""; let mut global = ""; let mut local = ""; let mut project = "."
     let mut ratchet_lock = ""; let mut ratchet_candidate = ""; let mut allow_additions = false
     let mut json = false; let mut size: Option[i64] = None; let mut age: Option[i64] = None
@@ -413,11 +425,11 @@ fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
         else if name == "--local-cache-dir" { local = value }
         else if name == "--project" { project = value }
         else if name == "--format" { json = value == "json" }
-        else if name == "--max-size" || name == "--max-bytes" { size = Some(try host_cache_size_format(value, false)) }
-        else if name == "--target-bytes" { target = Some(try host_cache_size_format(value, false)) }
-        else if name == "--min-free-bytes" { free = Some(try host_cache_size_format(value, false)) }
-        else if name == "--tmp-max-age" { stale = Some(try host_cache_size_format(value, true)) }
-        else if name == "--max-age" { age = Some(try host_cache_size_format(value, true)) }
+        else if name == "--max-size" || name == "--max-bytes" { size = Some(host_cache_size_format(value, false)?) }
+        else if name == "--target-bytes" { target = Some(host_cache_size_format(value, false)?) }
+        else if name == "--min-free-bytes" { free = Some(host_cache_size_format(value, false)?) }
+        else if name == "--tmp-max-age" { stale = Some(host_cache_size_format(value, true)?) }
+        else if name == "--max-age" { age = Some(host_cache_size_format(value, true)?) }
         else if name == "--wire-ratchet-lock" { ratchet_lock = value }
         else if name == "--wire-ratchet-candidate" { ratchet_candidate = value }
         else { return Err("unknown cache option " + arg) }
@@ -426,7 +438,7 @@ fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
         if action != "verify" || ratchet_lock == "" || ratchet_candidate == "" {
             return Err("wire ratchet verification requires cache verify with both --wire-ratchet-lock and --wire-ratchet-candidate")
         }
-        try host_cache_verify_wire_ratchet(ratchet_lock, ratchet_candidate, allow_additions)
+        host_cache_verify_wire_ratchet(ratchet_lock, ratchet_candidate, allow_additions)?
     }
     let resolved = build_cas_resolve_root(global, host_os())
     if resolved.error != "" { return Err(resolved.error) }
@@ -436,7 +448,7 @@ fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
     let fs = unsafe { keel_fs_os_open(global) }
     defer { if fs != 0 { unsafe { keel_fs_os_destroy(fs) } } }
     if action == "gc" {
-        let options = try host_cache_gc_options(size, target, free, stale, age)
+        let options = host_cache_gc_options(size, target, free, stale, age)?
         if fs != 0 {
             if let Some(lock) = host_cache_gc_run(BuildCacheFs { handle: fs }, global, options, json, None) {
                 if json { println("{\"status\":\"busy\",\"lock\":" + bmeta_quote(lock) + "}") }
@@ -459,13 +471,13 @@ fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
             if fs != 0 && unsafe { keel_fs_os_is_dir(fs, area) } != 0 {
                 let children = hps_children(host_path_join(global, area))
                 defer children.drop()
-                for child in children { if child != "" { try hps_tidy_remove(global, fs, host_path_join(area, child)) } }
+                for child in children { if child != "" { hps_tidy_remove(global, fs, host_path_join(area, child))? } }
             }
         }
         println("cleaned global cache " + global)
         return Ok(0)
     }
-    let mut entries = Vec[HostCacheEntry].new()
+    let mut entries = DomainVec[HostCacheEntry].new()
     defer entries.drop()
     if fs != 0 { host_cache_collect(fs, global, ".", entries) }
     if action == "verify" { return Ok(host_cache_verify(fs, entries)) }

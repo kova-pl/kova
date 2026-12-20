@@ -122,6 +122,7 @@ fn release(consume: bool) -> Result[void, i64] {
     return Ok(void)
 }
 fn normal() { errdefer print_i64(9) }
+fn trapped() { assert(isolate(|| -> void { normal() }).is_ok()) }
 """
 
 CLEANUP_WORD = "EXT keel_cleanup_push void i64 i32 i64 i64\n"
@@ -817,10 +818,7 @@ CTX_SLOT other "widget-fp" "widget.slot"
                        for line in debug_map.splitlines() if " OSO " in line]
             self.assertGreaterEqual(len(objects), 2, debug_map)
             for obj in objects:
-                # ld records static archive members as archive.a(member.o).
-                archive = re.fullmatch(r"(.+\.a)\([^()]+\)", str(obj))
-                path = self.work / (archive[1] if archive else obj)
-                self.assertTrue(path.is_file(), obj)
+                self.assertTrue((self.work / obj).is_file(), obj)
 
     def test_retained_self_link_archive_uses_the_cgu_cache(self):
         self.env.update(KEEL_KEEP_SELF_LINK_ARCHIVE="1", KEEL_CACHE_DIR="",

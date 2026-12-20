@@ -1,0 +1,354 @@
+//! Production HTTP/JSON REST API over `std.http` and `std.json`.
+//!
+//! Endpoints:
+//!   GET    /healthz
+//!   POST   /api/v1/tasks
+//!   GET    /api/v1/tasks[?status=todo|doing|done&limit=N&offset=M]
+//!   GET    /api/v1/tasks/:id
+//!   PATCH  /api/v1/tasks/:id
+//!   DELETE /api/v1/tasks/:id
+//!   GET    /api/v1/stats
+
+package api
+
+import std.bytes.{Bytes}
+import std.fmt.{fmt_i64}
+import std.http.{HttpMethod, HttpRequest, HttpResponse, HttpStatus, RoutedResponse}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+import std.text.{byte_len, byte_slice, contains, starts_with}
+import std.time.{Instant}
+import sqlite.{SqliteDb}
+import domain.{
+    AppError, CreateTaskReq, DEFAULT_PRIORITY, Task, TaskPage, TaskStats, TaskStatus, UpdateTaskReq,
+    parse_list_filter, parse_positive_id,
+}
+import repo.{create_task, delete_task, get_stats, get_task, health_check, list_tasks, update_task}
+
+pub const MAX_BODY_BYTES: i64 = 65536
+const JSON_CONTENT_TYPE: String = "application/json; charset=utf-8"
+
+extern "C" fn fflush(stream: i64) -> i32
+
+fn json_response(status: HttpStatus, body: String) -> HttpResponse {
+    let bytes = Bytes.from_str(body) catch { Bytes.new() }
+    return HttpResponse.binary(status, JSON_CONTENT_TYPE, move bytes)
+}
+
+fn error_json(code: String, message: String) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.begin_field_object("error")
+    b.field_str("code", code)
+    b.field_str("message", message)
+    b.end_object()
+    b.end_object()
+    return b.finish()
+}
+
+fn error_response(err: AppError) -> HttpResponse {
+    let status = HttpStatus.custom(builtin.truncate[u16](err.http_status()))
+    return json_response(status, error_json(err.code(), err.message()))
+}
+
+fn method_not_allowed(allow: String) -> RoutedResponse {
+    let resp = json_response(
+        HttpStatus.method_not_allowed(),
+        error_json("method_not_allowed", "HTTP method not allowed for this route")
+    )
+    return RoutedResponse { response: move resp, allow: allow }
+}
+
+fn routed(move resp: HttpResponse) -> RoutedResponse {
+    return RoutedResponse { response: move resp, allow: "" }
+}
+
+fn write_task_object(mut b: JsonBuilder, move task: Task) -> void {
+    b.begin_object()
+    b.field_i64("id", task.id)
+    b.field_str("title", task.title)
+    b.field_str("description", task.description)
+    b.field_str("status", task.status.as_str())
+    b.field_i64("priority", task.priority)
+    b.field_i64("version", task.version)
+    b.field_i64("created_at", task.created_at)
+    b.field_i64("updated_at", task.updated_at)
+    b.end_object()
+}
+
+fn encode_task(move task: Task) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    write_task_object(mut b, move task)
+    return b.finish()
+}
+
+fn encode_task_page(move page: TaskPage) -> String {
+    defer page.drop()
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.begin_field_array("items")
+    let mut i = 0
+    while i < page.items.len() {
+        let item = page.items[i]
+        write_task_object(mut b, move item)
+        i += 1
+    }
+    b.end_array()
+    b.field_i64("total", page.total)
+    b.field_i64("limit", page.limit)
+    b.field_i64("offset", page.offset)
+    b.end_object()
+    return b.finish()
+}
+
+fn encode_stats(stats: TaskStats) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.field_i64("total", stats.total)
+    b.field_i64("todo", stats.todo)
+    b.field_i64("doing", stats.doing)
+    b.field_i64("done", stats.done)
+    b.end_object()
+    return b.finish()
+}
+
+fn map_json_err(err: JsonDecodeErr) -> AppError {
+    return match err {
+        JsonDecodeErr.UnexpectedEof => AppError.BadRequest("malformed JSON: unexpected end of input"),
+        JsonDecodeErr.InvalidSyntax => AppError.BadRequest("malformed JSON syntax"),
+        JsonDecodeErr.InvalidEscape => AppError.BadRequest("malformed JSON: invalid string escape"),
+        JsonDecodeErr.InvalidNumber => AppError.BadRequest("malformed JSON: invalid integer value"),
+        JsonDecodeErr.TypeMismatch => AppError.BadRequest("JSON field type mismatch"),
+        JsonDecodeErr.MissingField => AppError.BadRequest("missing required JSON field"),
+        JsonDecodeErr.TrailingGarbage => AppError.BadRequest("malformed JSON: trailing data"),
+        JsonDecodeErr.MaxDepthExceeded => AppError.BadRequest("malformed JSON: nesting too deep"),
+    }
+}
+
+fn decode_create_req(body: String) -> Result[CreateTaskReq, AppError] {
+    let cursor = JsonCursor.new(body)
+    cursor.expect_object_start() catch err { return Err(map_json_err(err)) }
+
+    let mut has_title = false
+    let mut title = ""
+    let mut description = ""
+    let mut status = TaskStatus.Todo
+    let mut priority = DEFAULT_PRIORITY
+
+    while true {
+        let field = cursor.next_object_field() catch err { return Err(map_json_err(err)) }
+        let Some(key) = field else { break }
+        if key == "title" {
+            title = cursor.read_string() catch err { return Err(map_json_err(err)) }
+            has_title = true
+        } else if key == "description" {
+            if cursor.is_null() {
+                cursor.read_null() catch err { return Err(map_json_err(err)) }
+                description = ""
+            } else {
+                description = cursor.read_string() catch err { return Err(map_json_err(err)) }
+            }
+        } else if key == "status" {
+            let raw_status = cursor.read_string() catch err { return Err(map_json_err(err)) }
+            let Some(parsed) = TaskStatus.parse(raw_status) else {
+                return Err(AppError.Validation("unknown status; expected todo, doing, or done"))
+            }
+            status = parsed
+        } else if key == "priority" {
+            priority = cursor.read_i64() catch err { return Err(map_json_err(err)) }
+        } else {
+            cursor.skip_value() catch err { return Err(map_json_err(err)) }
+        }
+    }
+
+    cursor.expect_eof() catch err { return Err(map_json_err(err)) }
+    if !has_title {
+        return Err(AppError.Validation("missing required field: title"))
+    }
+
+    return Ok(CreateTaskReq {
+        title: title,
+        description: description,
+        status: status,
+        priority: priority,
+    })
+}
+
+fn decode_update_req(body: String) -> Result[UpdateTaskReq, AppError] {
+    let cursor = JsonCursor.new(body)
+    cursor.expect_object_start() catch err { return Err(map_json_err(err)) }
+
+    let mut has_version = false
+    let mut version: i64 = 0
+    let mut title: Option[String] = None
+    let mut description: Option[String] = None
+    let mut status: Option[TaskStatus] = None
+    let mut priority: Option[i64] = None
+
+    while true {
+        let field = cursor.next_object_field() catch err { return Err(map_json_err(err)) }
+        let Some(key) = field else { break }
+        if key == "version" {
+            version = cursor.read_i64() catch err { return Err(map_json_err(err)) }
+            has_version = true
+        } else if key == "title" {
+            let val = cursor.read_string() catch err { return Err(map_json_err(err)) }
+            title = Some(val)
+        } else if key == "description" {
+            let val = cursor.read_string() catch err { return Err(map_json_err(err)) }
+            description = Some(val)
+        } else if key == "status" {
+            let raw_status = cursor.read_string() catch err { return Err(map_json_err(err)) }
+            let Some(parsed) = TaskStatus.parse(raw_status) else {
+                return Err(AppError.Validation("unknown status; expected todo, doing, or done"))
+            }
+            status = Some(parsed)
+        } else if key == "priority" {
+            let val = cursor.read_i64() catch err { return Err(map_json_err(err)) }
+            priority = Some(val)
+        } else {
+            cursor.skip_value() catch err { return Err(map_json_err(err)) }
+        }
+    }
+
+    cursor.expect_eof() catch err { return Err(map_json_err(err)) }
+    if !has_version {
+        return Err(AppError.Validation("missing required field: version"))
+    }
+
+    return Ok(UpdateTaskReq {
+        version: version,
+        title: title,
+        description: description,
+        status: status,
+        priority: priority,
+    })
+}
+
+fn handle_healthz(db: SqliteDb) -> HttpResponse {
+    health_check(db) catch err { return error_response(err) }
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.field_str("status", "ok")
+    b.field_str("db", "ok")
+    b.end_object()
+    return json_response(HttpStatus.ok(), b.finish())
+}
+
+enum ParsedBody {
+    Text(String),
+    TooLarge,
+    InvalidUtf8,
+}
+
+fn require_body_text(parsed: ParsedBody) -> Result[String, AppError] {
+    return match parsed {
+        ParsedBody.Text(text) => Ok(text),
+        ParsedBody.TooLarge => Err(AppError.PayloadTooLarge("request body exceeds 64 KiB limit")),
+        ParsedBody.InvalidUtf8 => Err(AppError.BadRequest("request body must be valid UTF-8")),
+    }
+}
+
+fn handle_create_task(db: SqliteDb, parsed_body: ParsedBody) -> HttpResponse {
+    let body = require_body_text(parsed_body) catch err { return error_response(err) }
+    let req = decode_create_req(body) catch err { return error_response(err) }
+    let task = create_task(db, move req) catch err { return error_response(err) }
+    return json_response(HttpStatus.created(), encode_task(move task))
+}
+
+fn handle_list_tasks(db: SqliteDb, query: String) -> HttpResponse {
+    let filter = parse_list_filter(query) catch err { return error_response(err) }
+    let page = list_tasks(db, filter) catch err { return error_response(err) }
+    return json_response(HttpStatus.ok(), encode_task_page(move page))
+}
+
+fn handle_get_task(db: SqliteDb, raw_id: String) -> HttpResponse {
+    let id = parse_positive_id(raw_id) catch err { return error_response(err) }
+    let task = get_task(db, id) catch err { return error_response(err) }
+    return json_response(HttpStatus.ok(), encode_task(move task))
+}
+
+fn handle_patch_task(db: SqliteDb, raw_id: String, parsed_body: ParsedBody) -> HttpResponse {
+    let id = parse_positive_id(raw_id) catch err { return error_response(err) }
+    let body = require_body_text(parsed_body) catch err { return error_response(err) }
+    let req = decode_update_req(body) catch err { return error_response(err) }
+    let task = update_task(db, id, move req) catch err { return error_response(err) }
+    return json_response(HttpStatus.ok(), encode_task(move task))
+}
+
+fn handle_delete_task(db: SqliteDb, raw_id: String) -> HttpResponse {
+    let id = parse_positive_id(raw_id) catch err { return error_response(err) }
+    delete_task(db, id) catch err { return error_response(err) }
+    return HttpResponse.no_content()
+}
+
+fn handle_stats(db: SqliteDb) -> HttpResponse {
+    let stats = get_stats(db) catch err { return error_response(err) }
+    return json_response(HttpStatus.ok(), encode_stats(stats))
+}
+
+fn dispatch(db: SqliteDb, method: Option[HttpMethod], path: String, query: String, parsed_body: ParsedBody) -> RoutedResponse {
+    if path == "/healthz" {
+        return match method {
+            Some(HttpMethod.Get) => routed(handle_healthz(db)),
+            _ => method_not_allowed("GET"),
+        }
+    }
+
+    if path == "/api/v1/stats" {
+        return match method {
+            Some(HttpMethod.Get) => routed(handle_stats(db)),
+            _ => method_not_allowed("GET"),
+        }
+    }
+
+    if path == "/api/v1/tasks" {
+        return match method {
+            Some(HttpMethod.Get) => routed(handle_list_tasks(db, query)),
+            Some(HttpMethod.Post) => routed(handle_create_task(db, parsed_body)),
+            _ => method_not_allowed("GET, POST"),
+        }
+    }
+
+    let prefix = "/api/v1/tasks/"
+    if starts_with(path, prefix) {
+        let rest = byte_slice(path, byte_len(prefix), byte_len(path))
+        if rest != "" && !contains(rest, "/") {
+            return match method {
+                Some(HttpMethod.Get) => routed(handle_get_task(db, rest)),
+                Some(HttpMethod.Patch) => routed(handle_patch_task(db, rest, parsed_body)),
+                Some(HttpMethod.Delete) => routed(handle_delete_task(db, rest)),
+                _ => method_not_allowed("GET, PATCH, DELETE"),
+            }
+        }
+    }
+
+    return routed(error_response(AppError.NotFound("route not found")))
+}
+
+@io
+pub fn handle_request(db: SqliteDb, move request: HttpRequest) -> RoutedResponse {
+    defer request.body.drop()
+    let started = Instant.now()
+    let method_raw = request.method
+    let method = request.method_kind()
+    let path = request.path
+    let query = request.query
+    let parsed_body = if request.body.len() > MAX_BODY_BYTES {
+        ParsedBody.TooLarge
+    } else {
+        match request.body_text() {
+            Ok(text) => ParsedBody.Text(text),
+            Err(_) => ParsedBody.InvalidUtf8,
+        }
+    }
+    let result = dispatch(db, method, path, query, parsed_body)
+    let latency_us = started.elapsed_ns() / 1000
+    println("access method=" + method_raw + " path=" + path + " status=" + fmt_i64(result.response.status) + " latency_us=" + fmt_i64(latency_us))
+    let _ = unsafe { fflush(0) }
+    return result
+}

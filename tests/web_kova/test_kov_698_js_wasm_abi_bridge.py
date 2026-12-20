@@ -145,6 +145,328 @@ process.stdout.write(JSON.stringify({{
         self.assertEqual(res["wasmTrapCode"], "wasm_unreachable_trap")
         self.assertEqual(res["disposedLog"], ["free:gpu_buf", "free:partial_res"])
 
+    def test_oom_transfer_preserves_guest_memory_and_source_buffer(self) -> None:
+        bridge_url = json.dumps((ROOT / "runtime/wasm/loader/kova-wasm-abi-bridge.mjs").as_uri())
+        js = f"""
+import {{ transferUint8ArrayToWasm }} from {bridge_url};
+
+const mem = new WebAssembly.Memory({{ initial: 1, maximum: 2 }});
+const initialPrefix = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+new Uint8Array(mem.buffer, 0, initialPrefix.length).set(initialPrefix);
+
+const src = new Uint8Array([11, 22, 33, 44]);
+const badAllocators = [
+  () => 0,
+  () => -1,
+  () => Number.NaN,
+  () => null,
+  () => undefined,
+  () => mem.buffer.byteLength,
+  () => mem.buffer.byteLength - 2,
+];
+
+const trapCodes = [];
+for (const allocFn of badAllocators) {{
+  try {{
+    transferUint8ArrayToWasm(src, mem, allocFn);
+    trapCodes.push("UNEXPECTED_SUCCESS");
+  }} catch (e) {{
+    trapCodes.push(e.trapCode ?? String(e));
+  }}
+}}
+
+const guestPrefixAfter = Array.from(new Uint8Array(mem.buffer, 0, initialPrefix.length));
+const srcAfterFailures = Array.from(src);
+
+// Subsequent valid transfer (with memory.grow) still succeeds and detaches once
+const okXfer = transferUint8ArrayToWasm(src, mem, () => {{
+  mem.grow(1);
+  return 65536;
+}});
+const guestCopied = Array.from(new Uint8Array(mem.buffer, okXfer.ptr, okXfer.len));
+
+process.stdout.write(JSON.stringify({{
+  trapCodes,
+  guestPrefixAfter,
+  srcAfterFailures,
+  okDetached: okXfer.sourceDetached,
+  guestCopied,
+}}));
+"""
+        proc = subprocess.run(["node", "--input-type=module", "-e", js], check=True, capture_output=True, text=True)
+        res = json.loads(proc.stdout)
+        self.assertEqual(res["trapCodes"], ["wasm_allocation_failed"] * 7)
+        self.assertEqual(res["guestPrefixAfter"], [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
+        self.assertEqual(res["srcAfterFailures"], [11, 22, 33, 44])
+        self.assertTrue(res["okDetached"])
+        self.assertEqual(res["guestCopied"], [11, 22, 33, 44])
+
+    def test_throwing_disposer_releases_retired_revision(self) -> None:
+        bridge_url = json.dumps((ROOT / "runtime/wasm/loader/kova-wasm-abi-bridge.mjs").as_uri())
+        js = f"""
+import assert from "node:assert/strict";
+import {{ RevisionFencedBridge }} from {bridge_url};
+const bridge = new RevisionFencedBridge();
+const released = [];
+bridge.handles.insertOwned("old", () => released.push("old"));
+const pending = bridge.runSuspendableCall(bridge.currentRevision, null, async handles => {{
+  handles.insertOwned("call", () => {{ throw new Error("dispose failed"); }});
+  bridge.bumpRevision();
+  throw new Error("kernel failed");
+}});
+await assert.rejects(pending, /dispose failed/);
+assert.deepEqual(released, ["old"]);
+"""
+        subprocess.run(["node", "--input-type=module", "-e", js], check=True)
+
+    def test_revision_and_concurrent_call_ownership_isolation(self) -> None:
+        bridge_url = json.dumps((ROOT / "runtime/wasm/loader/kova-wasm-abi-bridge.mjs").as_uri())
+        js = f"""
+import {{ RevisionFencedBridge, GenerationHandleTable }} from {bridge_url};
+
+const deferred = () => {{
+  let resolve, reject;
+  const promise = new Promise((res, rej) => {{ resolve = res; reject = rej; }});
+  return {{ promise, resolve, reject }};
+}};
+
+const disposed = [];
+const bridge = new RevisionFencedBridge({{ instanceId: 9, abiVersion: 1 }});
+
+// 1) Old revision cancel and exception after bumpRevision must not touch new revision handles/callbacks
+const rev1 = bridge.currentRevision;
+const hOldRev = bridge.handles.insertOwned({{ tag: "rev1_res" }}, () => disposed.push("free:rev1_res"));
+const acOldCancel = new AbortController();
+const dOldCancel = deferred();
+const dOldThrow = deferred();
+
+const pOldCancel = bridge.runSuspendableCall(rev1, acOldCancel.signal, async (callHandles) => {{
+  callHandles.insertOwned({{ tag: "old_cancel_call" }}, () => disposed.push("free:old_cancel_call"));
+  return await dOldCancel.promise;
+}});
+const pOldThrow = bridge.runSuspendableCall(rev1, null, async (callHandles) => {{
+  callHandles.insertOwned({{ tag: "old_throw_call" }}, () => disposed.push("free:old_throw_call"));
+  return await dOldThrow.promise;
+}});
+
+const rev2 = bridge.bumpRevision();
+const hNewRev = bridge.handles.insertOwned({{ tag: "rev2_res" }}, () => disposed.push("free:rev2_res"));
+const cbNewRev = bridge.handles.registerCallback((n) => n * 3);
+
+// Old handle must not resolve in new revision table even though both have instanceId=9 and slot=1
+let crossRevResolveErr = null;
+try {{
+  bridge.handles.resolve(hOldRev);
+}} catch (e) {{
+  crossRevResolveErr = e.trapCode;
+}}
+
+acOldCancel.abort();
+dOldCancel.resolve("ignored");
+const oldCancelRes = await pOldCancel;
+
+dOldThrow.reject(new Error("old_rev_boom"));
+let oldThrowMsg = null;
+try {{
+  await pOldThrow;
+}} catch (e) {{
+  oldThrowMsg = e.message;
+}}
+
+const newResStillAlive = bridge.handles.resolve(hNewRev).tag;
+const newCbStillAlive = bridge.handles.invokeCallback(cbNewRev, 7);
+
+// 2) Same-revision concurrent calls: failing call must not destroy sibling active call or rev2 handles
+const dSiblingFail = deferred();
+const dSiblingOk = deferred();
+let siblingHandleInCall = null;
+
+const pSiblingFail = bridge.runSuspendableCall(rev2, null, async (callHandles) => {{
+  callHandles.insertOwned({{ tag: "sibling_fail_res" }}, () => disposed.push("free:sibling_fail_res"));
+  await dSiblingFail.promise;
+  throw new Error("sibling_boom");
+}});
+
+const pSiblingOk = bridge.runSuspendableCall(rev2, null, async (callHandles) => {{
+  siblingHandleInCall = callHandles.insertOwned({{ tag: "sibling_ok_res" }}, () => disposed.push("free:sibling_ok_res"));
+  await dSiblingOk.promise;
+  return callHandles.resolve(siblingHandleInCall).tag;
+}});
+
+dSiblingFail.resolve();
+let siblingFailErr = null;
+try {{
+  await pSiblingFail;
+}} catch (e) {{
+  siblingFailErr = e.message;
+}}
+
+// rev2 handle & callback must survive sibling failure
+const rev2AliveMidFlight = bridge.handles.resolve(hNewRev).tag;
+const rev2CbMidFlight = bridge.handles.invokeCallback(cbNewRev, 10);
+
+dSiblingOk.resolve();
+const siblingOkRes = await pSiblingOk;
+
+// Another failing call on rev2 after a call already succeeded must also leave rev2 handles intact
+let postSuccessFailErr = null;
+try {{
+  await bridge.runSuspendableCall(rev2, null, async (callHandles) => {{
+    callHandles.insertOwned({{ tag: "post_success_fail" }}, () => disposed.push("free:post_success_fail"));
+    throw new Error("post_success_boom");
+  }});
+}} catch (e) {{
+  postSuccessFailErr = e.message;
+}}
+const rev2AliveAfterPostFail = bridge.handles.resolve(hNewRev).tag;
+
+// Unverified fallback still rejected with exact trap code without touching rev2 handles
+let unverifiedFallbackErr = null;
+try {{
+  await bridge.runSuspendableCall(
+    rev2,
+    null,
+    async () => {{ throw new Error("trigger_fb"); }},
+    {{ verifiedSemanticEquivalent: false, runJsFallback: async () => "nope" }}
+  );
+}} catch (e) {{
+  unverifiedFallbackErr = e.trapCode;
+}}
+
+// Bumping to rev3 now cleans up rev2's handles and retained call resources exactly once
+bridge.bumpRevision();
+
+// Distinct standalone tables with same instanceId must not emit mutually resolvable triples
+const tA = new GenerationHandleTable(42);
+const tB = new GenerationHandleTable(42);
+const hA = tA.insertOwned("alpha");
+const hB = tB.insertOwned("beta");
+let crossTableErr = null;
+try {{
+  tB.resolve(hA);
+}} catch (e) {{
+  crossTableErr = e.trapCode;
+}}
+
+process.stdout.write(JSON.stringify({{
+  crossRevResolveErr,
+  oldCancelRes,
+  oldThrowMsg,
+  newResStillAlive,
+  newCbStillAlive,
+  siblingFailErr,
+  rev2AliveMidFlight,
+  rev2CbMidFlight,
+  siblingOkRes,
+  postSuccessFailErr,
+  rev2AliveAfterPostFail,
+  unverifiedFallbackErr,
+  disposed,
+  sameTriple: hA.instanceId === hB.instanceId && hA.slot === hB.slot && hA.generation === hB.generation,
+  crossTableErr,
+}}));
+"""
+        proc = subprocess.run(["node", "--input-type=module", "-e", js], check=True, capture_output=True, text=True)
+        res = json.loads(proc.stdout)
+        self.assertEqual(res["crossRevResolveErr"], "stale_or_disposed_handle")
+        self.assertEqual(res["oldCancelRes"], {"$tag": "Err", "err": "cancelled_during_load"})
+        self.assertEqual(res["oldThrowMsg"], "old_rev_boom")
+        self.assertEqual(res["newResStillAlive"], "rev2_res")
+        self.assertEqual(res["newCbStillAlive"], 21)
+        self.assertEqual(res["siblingFailErr"], "sibling_boom")
+        self.assertEqual(res["rev2AliveMidFlight"], "rev2_res")
+        self.assertEqual(res["rev2CbMidFlight"], 30)
+        self.assertEqual(res["siblingOkRes"], {"$tag": "Ok", "val": "sibling_ok_res"})
+        self.assertEqual(res["postSuccessFailErr"], "post_success_boom")
+        self.assertEqual(res["rev2AliveAfterPostFail"], "rev2_res")
+        self.assertEqual(res["unverifiedFallbackErr"], "unverified_js_fallback_forbidden")
+        self.assertFalse(res["sameTriple"])
+        self.assertEqual(res["crossTableErr"], "stale_or_disposed_handle")
+        # Each disposer must execute exactly once
+        self.assertEqual(len(res["disposed"]), len(set(res["disposed"])))
+        self.assertEqual(
+            set(res["disposed"]),
+            {
+                "free:old_cancel_call",
+                "free:old_throw_call",
+                "free:rev1_res",
+                "free:sibling_fail_res",
+                "free:post_success_fail",
+                "free:sibling_ok_res",
+                "free:rev2_res",
+            },
+        )
+
+    def test_handle_table_100k_churn_bounded_size_and_stale_rejection(self) -> None:
+        bridge_url = json.dumps((ROOT / "runtime/wasm/loader/kova-wasm-abi-bridge.mjs").as_uri())
+        js = f"""
+import {{ GenerationHandleTable }} from {bridge_url};
+
+const table = new GenerationHandleTable(11);
+let disposeCount = 0;
+const liveHandles = [
+  table.insertOwned("keep_0", () => disposeCount++),
+  table.insertOwned("keep_1", () => disposeCount++),
+];
+
+const sampledOld = [];
+for (let i = 0; i < 100000; i++) {{
+  const h = table.insertOwned(i, () => disposeCount++);
+  if (i === 0 || i === 49999 || i === 99999) sampledOld.push(h);
+  table.dispose(h);
+}}
+
+const sizeAfterChurn = table.slots.size;
+const freshAfterChurn = table.insertOwned("fresh", () => disposeCount++);
+const sizeWithFresh = table.slots.size;
+
+const staleResolveErrors = sampledOld.map((h) => {{
+  try {{
+    table.resolve(h);
+    return "UNEXPECTED_OK";
+  }} catch (e) {{
+    return e.trapCode;
+  }}
+}});
+
+const staleDisposeErrors = sampledOld.map((h) => {{
+  try {{
+    table.dispose(h);
+    return "UNEXPECTED_OK";
+  }} catch (e) {{
+    return e.trapCode;
+  }}
+}});
+
+const liveValues = [
+  table.resolve(liveHandles[0]),
+  table.resolve(liveHandles[1]),
+  table.resolve(freshAfterChurn),
+];
+
+table.disposeAll();
+const sizeAfterDisposeAll = table.slots.size;
+
+process.stdout.write(JSON.stringify({{
+  disposeCount,
+  sizeAfterChurn,
+  sizeWithFresh,
+  staleResolveErrors,
+  staleDisposeErrors,
+  liveValues,
+  sizeAfterDisposeAll,
+}}));
+"""
+        proc = subprocess.run(["node", "--input-type=module", "-e", js], check=True, capture_output=True, text=True)
+        res = json.loads(proc.stdout)
+        self.assertEqual(res["sizeAfterChurn"], 2)
+        self.assertEqual(res["sizeWithFresh"], 3)
+        self.assertEqual(res["staleResolveErrors"], ["stale_or_disposed_handle"] * 3)
+        self.assertEqual(res["staleDisposeErrors"], ["stale_or_disposed_handle"] * 3)
+        self.assertEqual(res["liveValues"], ["keep_0", "keep_1", "fresh"])
+        self.assertEqual(res["sizeAfterDisposeAll"], 0)
+        self.assertEqual(res["disposeCount"], 100003)
+
 
 if __name__ == "__main__":
     unittest.main()

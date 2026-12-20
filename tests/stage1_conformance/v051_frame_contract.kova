@@ -1,0 +1,165 @@
+package kova_stage1
+
+import stage1.llvm_ir_stackless
+import stage1.llvm_ir_lower
+import stage1.llvm_kir_parse
+import stage1.pir_abi_image
+import stage1.storage.map.{DomainMap}
+import stage1.kir_verify_frame
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.text.{domain_split}
+import std.text.{contains, replace_all, find_byte_offset, byte_slice}
+
+fn assert_rejected(ir: String, pattern: String, replacement: String, abi: KirFrameAbi,
+                   points: DomainVec[LisFramePoint]) {
+    assert_msg(contains(ir, pattern), pattern)
+    let changed = domain_split(replace_all(ir, pattern, replacement), "\n")
+    defer changed.drop()
+    assert_msg(kir_verify_frame_abi(changed, abi, points).is_err(), pattern)
+}
+
+fn frame_abi() {
+    let pinned = DomainMap[String, bool].new()
+    defer pinned.drop()
+    let _timer = pinned.insert("timer", true)
+    let options = LisOptions { word_bits: 64, wasm: false, legacy_spawn: true, wasm_entry: false,
+        compact_wasm: false, collect_frames: true, pinned_functions: Some(pinned) }
+    let source = "declare void @keel_coro_yield()\n" +
+        "declare i64 @keel_io_reactor_sleep_ns(i64, i64)\n" +
+        "define void @timer() \"keel.may_suspend\"=\"timer\" {\nentry:\n" +
+        "  call void @keel_coro_yield()\n" +
+        "  %delay = call i64 @keel_io_reactor_sleep_ns(i64 1, i64 100)\n  ret void\n}\n"
+    let emitted = lis_lower_assembly(source, options, None) catch message { assert_msg(false, message); return }
+    let start = find_byte_offset(emitted, "define internal ptr @timer.sl(", 0) ?? { assert_msg(false, emitted); return }
+    let end = find_byte_offset(emitted, "\n}", start) ?? { assert(false); return }
+    let ir = byte_slice(emitted, start, end + 2)
+    let lines = domain_split(ir, "\n")
+    defer lines.drop()
+    let points = DomainVec[LisFramePoint].new()
+    defer points.drop()
+    points.push(LisFramePoint { key: "keel.sl.b0.i0", resume: "keel.sl.b0.i0.cont", cancel: "keel.sl.cleanup" })
+    points.push(LisFramePoint { key: "keel.sl.b0.i1", resume: "keel.sl.b0.i1.poll", cancel: "keel.sl.b0.i1.cancel", timer: true })
+    let abi = KirFrameAbi { managed: false, prefix: "keel.sl.", clone_name: "timer.sl", name_global: "__keel_sl_name_0",
+        entry: "entry", word_bits: 64, slab: true, compact: false, pinned: true }
+    assert_msg(kir_verify_frame_abi(lines, abi, points).is_ok(), ir)
+    assert_rejected(ir, "call void @keel_sl_pin_current()", "", abi, points)
+    assert_rejected(ir, "call void @keel_sl_pin_current()", "call void @keel_sl_pin_current()\n  call void @keel_sl_pin_current()", abi, points)
+    let mut managed = abi
+    managed.managed = true
+    assert(kir_verify_frame_abi(lines, managed, points).is_err())
+    let claimed = replace_all(ir, "call void @keel_sl_pin_current()\n", "call void @keel_sl_pin_current()\n  call void @keel_sl_cleanup_claim()\n  call void @keel_sl_cleanup_enter()\n")
+    let finished = replace_all(claimed, "keel.sl.final:\n", "keel.sl.final:\n  call void @keel_sl_cleanup_finish()\n")
+    let balanced = replace_all(finished, "  br label %keel.sl.final\n", "  call void @keel_sl_cleanup_leave()\n  br label %keel.sl.final\n")
+    let checked = domain_split(balanced, "\n")
+    defer checked.drop()
+    let completed = DomainMap[String, String].new()
+    defer completed.drop()
+    assert_msg(kir_verify_frame_abi(checked, managed, points).is_ok(), balanced)
+    assert_msg(kir_verify_frame(checked, managed.prefix, completed, false).is_ok(), balanced)
+    assert_rejected(balanced, "@keel_sl_cleanup_finish()", "@ignored()", managed, points)
+    assert_rejected(balanced, "@keel_sl_cleanup_claim()", "@ignored()", managed, points)
+    for marker in ["@keel_sl_cleanup_enter()", "@keel_sl_cleanup_leave()"] {
+        let broken = domain_split(replace_all(balanced, marker, "@ignored()"), "\n")
+        defer broken.drop()
+        assert_msg(kir_verify_frame(broken, managed.prefix, completed, false).is_err(), marker)
+    }
+    assert_rejected(ir, "@timer.sl(", "@other.sl(", abi, points)
+    assert_rejected(ir, "@__keel_sl_name_0", "@__keel_sl_name_1", abi, points)
+    assert_rejected(ir, "header = alloca { ptr, ptr, i32, i32 }", "header = alloca { ptr, i32, i32 }", abi, points)
+    assert_rejected(ir, "call i64 @llvm.coro.size.i64()", "call i32 @llvm.coro.size.i32()", abi, points)
+    assert_rejected(ir, "set_point(ptr %keel.sl.header, i32 2)", "set_point(ptr %keel.sl.header, i32 1)", abi, points)
+    assert_rejected(ir, "i8 1, label %keel.sl.b0.i1.cancel", "i8 1, label %keel.sl.cleanup", abi, points)
+    assert_rejected(ir, "i8 0, label %keel.sl.b0.i1.poll", "i8 0, label %keel.sl.b0.i0.cont", abi, points)
+    assert_rejected(ir, ".timer = alloca ptr", ".timer = alloca i32", abi, points)
+    assert_rejected(ir, "@keel_reactor_timer_release", "@ignored", abi, points)
+    assert_rejected(ir, "@keel_async_slab_free", "@other_free", abi, points)
+}
+
+fn instance_frame_abi() {
+    let key = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+    let attr = "ATTR fn relay instance_abi " + key + "\n"
+    let source = "KIR 2\n" + attr + "FN relay i64\nRET (int 42)\nENDFN\n"
+    let module = lkp_parse_kir(source) catch message { assert_msg(false, message); return }
+    defer lkp_free_module(module)
+    assert(lkp_parse_kir(source + attr).is_err())
+    assert(lkp_parse_kir(replace_all(source, key, "12")).is_err())
+    assert(lkp_parse_kir(replace_all(source, "abcdef", "ABCDEG")).is_err())
+    assert(lkp_parse_kir(replace_all(source, "relay", "main")).is_err())
+    assert(lkp_parse_kir("KIR 2\n" + attr + "IMPORT relay i64\n").is_err())
+    let image = pir_capture_declarations(module)
+    defer pir_drop_abi(image)
+    let projected = lkp_project_declarations(image)
+    defer lkp_free_module(projected)
+    assert(projected.functions.index_get(0).instance_abi == key)
+}
+
+fn dyn_frame_abi() {
+    let digest = "f85313f41215f809"
+    let key = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+    let attr = "ATTR fn with_sink instance_abi " + key + "\nATTR fn with_sink dyn_abi " + digest + "\n"
+    let source = "KIR 2\n" + attr + "ATTR fn with_sink no_suspend\nFN with_sink i64\nRET (int 42)\nENDFN\n"
+    let module = lkp_parse_kir(source) catch message { assert_msg(false, message); return }
+    defer lkp_free_module(module)
+    assert(lkp_parse_kir(source + attr).is_err())
+    let image = pir_capture_declarations(module)
+    defer pir_drop_abi(image)
+    let mut projected = lkp_project_declarations(image)
+    defer lkp_free_module(projected)
+    let mut body = projected.functions.index_get(0)
+    assert(body.dyn_abi == digest && body.instance_abi == key)
+    body.pir_may_suspend = Some(false)
+    projected.functions.index_set(0, body)
+    projected.requires_pir_decisions = true
+    let target = LilTarget { kind: 1, triple: "", data_layout: "" }
+    let lower = LilLowerOptions { target: target, entry: true, line_tables: false, optimized: true, split_dwarf_name: "" }
+    let result = lil_stackless_options(projected, lower) catch message { assert_msg(false, message); return }
+    let Some(options) = result else { assert(false); return }
+    let Some(facts) = options.pir_decisions else { assert(false); return }
+    defer facts.drop()
+    let ir = "define i64 @keel_fn_with_sink$dynabi$" + digest + "$instance$" + key + "() {\nentry:\n  ret i64 42\n}\n"
+    assert(lis_lower_assembly(ir, options, None).is_ok())
+    assert(lis_lower_assembly(replace_all(ir, "$instance$" + key, ""), options, None).is_err())
+    assert(lis_lower_assembly(replace_all(ir, digest, "f85313f41215f800"), options, None).is_err())
+    assert(lis_lower_assembly(replace_all(ir, "$dynabi$" + digest, ""), options, None).is_err())
+}
+
+fn main() -> i64 {
+    instance_frame_abi()
+    dyn_frame_abi()
+    let facts = DomainMap[String, bool].new()
+    defer facts.drop()
+    let options = LisOptions { word_bits: 64, wasm: false, legacy_spawn: true, wasm_entry: false,
+        compact_wasm: false, collect_frames: true, pir_decisions: Some(facts) }
+    let source = "declare void @keel_coro_yield()\n" +
+        "define void @keel_fn_leaf() {\nentry:\n  call void @keel_coro_yield()\n  ret void\n}\n" +
+        "define void @keel_fn_root() {\nentry:\n  call void @keel_fn_leaf()\n  ret void\n}\n"
+    // A caller of the assembly API cannot grant itself the proof that
+    // belongs to the internal verified dispatch record pipeline.
+    let forged = "define void @keel_fn_forged(ptr %fp) \"keel.may_suspend\"=\"forged\" {\nentry:\n" +
+        "  call void %fp() \"keel.dyn_sync\"\n  ret void\n}\n"
+    let _forged = facts.insert("forged", true)
+    match lis_lower_assembly(forged, options, None) {
+        Err(message) => assert_msg(contains(message, "indirect call"), message),
+        Ok(_) => assert(false),
+    }
+    let _root = facts.insert("root", false)
+    match lis_lower_assembly(source, options, None) {
+        Err(message) => assert(contains(message, "unknown PIR frame owner leaf")),
+        Ok(_) => assert(false),
+    }
+    let _leaf = facts.insert("leaf", true)
+    match lis_lower_assembly(source, options, None) {
+        Err(message) => assert(contains(message, "suspension absent from PIR decision for root")),
+        Ok(_) => assert(false),
+    }
+    let _fixed = facts.insert("root", true)
+    assert(lis_lower_assembly(source, options, None).is_ok())
+    let _host = facts.insert("stage1_format_source", false)
+    let body = "define void @keel_fn_stage1_format_source.value() {\nentry:\n  ret void\n}\n"
+    let wrapper = "define void @keel_fn_stage1_format_source() {\nentry:\n" +
+        "  call void @keel_fn_stage1_format_source.value()\n  ret void\n}\n"
+    assert(lis_lower_assembly(body + wrapper, options, None).is_ok())
+    assert(lis_lower_assembly(body, options, None).is_err())
+    frame_abi()
+    return 42
+}

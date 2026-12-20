@@ -1,0 +1,435 @@
+//! Differential and boundary conformance tests for bounded prefix/suffix
+//! comparisons and SWAR-backed text search.
+
+import std.mem.{ArenaMgr, ByteSize}
+import std.text.{
+    byte_len,
+    byte_slice,
+    contains,
+    ends_with,
+    find_byte_offset,
+    lines,
+    memmem,
+    repeat,
+    replace_all,
+    split,
+    split_once,
+    split_vec,
+    starts_with,
+    strip_prefix,
+    strip_suffix,
+}
+
+fn naive_find_slice(haystack: []u8, needle: []u8, start: i64) -> Option[i64] {
+    let h_len = haystack.len()
+    let n_len = needle.len()
+    if start < 0 || start > h_len - n_len {
+        return None
+    }
+    if n_len == 0 {
+        return Some(start)
+    }
+    let last = h_len - n_len
+    let mut offset = start
+    while offset <= last {
+        let mut i = 0
+        while i < n_len && haystack[offset + i] == needle[i] {
+            i += 1
+        }
+        if i == n_len {
+            return Some(offset)
+        }
+        offset += 1
+    }
+    return None
+}
+
+fn naive_find_byte_offset(s: String, needle: String, start: i64) -> Option[i64] {
+    let h = s.as_bytes()
+    let n = needle.as_bytes()
+    return naive_find_slice(h, n, start)
+}
+
+fn naive_starts_with(s: String, prefix: String) -> bool {
+    return naive_find_byte_offset(s, prefix, 0) == Some(0)
+}
+
+fn naive_ends_with(s: String, suffix: String) -> bool {
+    let start = byte_len(s) - byte_len(suffix)
+    if start < 0 {
+        return false
+    }
+    return naive_find_byte_offset(s, suffix, start) == Some(start)
+}
+
+fn naive_contains(s: String, needle: String) -> bool {
+    return match naive_find_byte_offset(s, needle, 0) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn assert_option_eq(actual: Option[i64], expected: Option[i64]) -> void {
+    match expected {
+        Some(want) => {
+            let Some(got) = actual else {
+                assert(false)
+                return
+            }
+            assert_eq(got, want)
+        },
+        None => {
+            assert(actual == None)
+        },
+    }
+}
+
+fn check_pair(s: String, needle: String) -> void {
+    assert_eq(starts_with(s, needle), naive_starts_with(s, needle))
+    assert_eq(ends_with(s, needle), naive_ends_with(s, needle))
+    assert_eq(contains(s, needle), naive_contains(s, needle))
+
+    let n = byte_len(s)
+    let mut start = -2
+    while start <= n + 2 {
+        assert_option_eq(find_byte_offset(s, needle, start), naive_find_byte_offset(s, needle, start))
+        start += 1
+    }
+    assert_option_eq(find_byte_offset(s, needle, -1000), None)
+    assert_option_eq(find_byte_offset(s, needle, -9223372036854775807 - 1), None)
+    assert_option_eq(find_byte_offset(s, needle, 9223372036854775807), None)
+}
+
+fn test_bounds_and_invalid_starts() -> void {
+    check_pair("", "")
+    check_pair("", "a")
+    check_pair("", "ab")
+    check_pair("a", "")
+    check_pair("a", "a")
+    check_pair("a", "b")
+    check_pair("a", "ab")
+    check_pair("hello", "")
+    check_pair("hello", "h")
+    check_pair("hello", "o")
+    check_pair("hello", "he")
+    check_pair("hello", "lo")
+    check_pair("hello", "hello")
+    check_pair("hello", "hello!")
+    check_pair("hello", "xyz")
+
+    // Long heap-backed haystack vs short SSO and long needles.
+    let long_h = "0123456789abcdef0123456789abcdef_tail_marker"
+    check_pair(long_h, "")
+    check_pair(long_h, "0")
+    check_pair(long_h, "r")
+    check_pair(long_h, "0123456789abcdef")
+    check_pair(long_h, "_tail_marker")
+    check_pair(long_h, "0123456789abcdef0123456789abcdef_tail_marker")
+    check_pair(long_h, "0123456789abcdef0123456789abcdef_tail_marker!")
+    check_pair(long_h, "zzzz")
+}
+
+fn test_alignments_lengths_0_to_33() -> void {
+    // 48-byte base with varied and repeated bytes covering all 8 alignments.
+    let base = "abacadaeafagahaiajakalamanaoapaqarasatauavawaxay"
+    let base_bytes = base.as_bytes()
+    let empty_str = ""
+    let z1_str = "z"
+    let z2_str = "zz"
+    let az_str = "az"
+    let empty_b = empty_str.as_bytes()
+    let z1_b = z1_str.as_bytes()
+    let z2_b = z2_str.as_bytes()
+    let az_b = az_str.as_bytes()
+
+    let mut shift = 0
+    while shift < 8 {
+        let mut len = 0
+        while len <= 33 {
+            let h_slice = base_bytes[shift..shift + len]
+            let h = byte_slice(base, shift, shift + len)
+
+            // Empty needle and non-matching needles.
+            assert_option_eq(memmem(empty_b, h_slice), naive_find_slice(h_slice, empty_b, 0))
+            assert_option_eq(memmem(z1_b, h_slice), naive_find_slice(h_slice, z1_b, 0))
+            assert_option_eq(memmem(z2_b, h_slice), naive_find_slice(h_slice, z2_b, 0))
+            assert_option_eq(memmem(az_b, h_slice), naive_find_slice(h_slice, az_b, 0))
+
+            assert_eq(starts_with(h, ""), true)
+            assert_eq(ends_with(h, ""), true)
+            assert_eq(starts_with(h, "z"), false)
+            assert_eq(ends_with(h, "z"), false)
+            assert_option_eq(find_byte_offset(h, "", -1), None)
+            assert_option_eq(find_byte_offset(h, "", 0), Some(0))
+            assert_option_eq(find_byte_offset(h, "", len), Some(len))
+            assert_option_eq(find_byte_offset(h, "", len + 1), None)
+
+            // Substring needles at start, middle, and end of each length/alignment.
+            if len >= 1 {
+                let first1 = byte_slice(h, 0, 1)
+                let last1 = byte_slice(h, len - 1, len)
+                assert_eq(starts_with(h, first1), true)
+                assert_eq(ends_with(h, last1), true)
+                assert_option_eq(memmem(first1.as_bytes(), h_slice), naive_find_slice(h_slice, first1.as_bytes(), 0))
+                assert_option_eq(memmem(last1.as_bytes(), h_slice), naive_find_slice(h_slice, last1.as_bytes(), 0))
+                assert_option_eq(find_byte_offset(h, last1, 0), naive_find_byte_offset(h, last1, 0))
+                assert_option_eq(find_byte_offset(h, last1, len - 1), Some(len - 1))
+                assert_option_eq(find_byte_offset(h, last1, len), None)
+            }
+            if len >= 2 {
+                let first2 = byte_slice(h, 0, 2)
+                let last2 = byte_slice(h, len - 2, len)
+                assert_eq(starts_with(h, first2), true)
+                assert_eq(ends_with(h, last2), true)
+                assert_option_eq(memmem(last2.as_bytes(), h_slice), naive_find_slice(h_slice, last2.as_bytes(), 0))
+                assert_option_eq(find_byte_offset(h, last2, 0), naive_find_byte_offset(h, last2, 0))
+                assert_option_eq(find_byte_offset(h, last2, -1), None)
+            }
+            if len >= 9 {
+                let mid = len / 2
+                let mid_n = byte_slice(h, mid - 2, mid + 3)
+                assert_option_eq(memmem(mid_n.as_bytes(), h_slice), naive_find_slice(h_slice, mid_n.as_bytes(), 0))
+                assert_option_eq(find_byte_offset(h, mid_n, 0), naive_find_byte_offset(h, mid_n, 0))
+                assert_option_eq(find_byte_offset(h, mid_n, mid - 2), naive_find_byte_offset(h, mid_n, mid - 2))
+                assert_option_eq(find_byte_offset(h, mid_n, mid - 1), naive_find_byte_offset(h, mid_n, mid - 1))
+            }
+
+            // Full match and overlong needle.
+            assert_eq(starts_with(h, h), true)
+            assert_eq(ends_with(h, h), true)
+            assert_option_eq(find_byte_offset(h, h, 0), Some(0))
+            let overlong = h + "!"
+            assert_eq(starts_with(h, overlong), false)
+            assert_eq(ends_with(h, overlong), false)
+            assert_option_eq(find_byte_offset(h, overlong, 0), None)
+
+            len += 1
+        }
+        shift += 1
+    }
+}
+
+fn test_utf8_and_embedded_nul() -> void {
+    let utf8 = "猫狗鸟🦊雪"
+    check_pair(utf8, "")
+    check_pair(utf8, "猫")
+    check_pair(utf8, "狗")
+    check_pair(utf8, "🦊")
+    check_pair(utf8, "雪")
+    check_pair(utf8, "狗鸟")
+    check_pair(utf8, "猫狗鸟🦊雪")
+    check_pair(utf8, "不存在")
+
+    // Mid-scalar byte offset search must interpret start strictly in bytes.
+    assert_option_eq(find_byte_offset("猫狗", "狗", 0), Some(3))
+    assert_option_eq(find_byte_offset("猫狗", "狗", 1), Some(3))
+    assert_option_eq(find_byte_offset("猫狗", "狗", 3), Some(3))
+    assert_option_eq(find_byte_offset("猫狗", "狗", 4), None)
+
+    // Embedded NUL bytes in short SSO and long heap strings.
+    let nul_short = "a\0b\0c"
+    check_pair(nul_short, "")
+    check_pair(nul_short, "\0")
+    check_pair(nul_short, "a\0")
+    check_pair(nul_short, "\0b")
+    check_pair(nul_short, "\0c")
+    check_pair(nul_short, "a\0b\0c")
+    check_pair(nul_short, "a\0d")
+    check_pair("\0\0\0", "\0")
+    check_pair("\0\0\0", "\0\0")
+    check_pair("\0\0\0", "\0\0\0\0")
+
+    let nul_long = "prefix\0middle_utf8_雪\0payload_0123456789\0suffix"
+    check_pair(nul_long, "prefix\0")
+    check_pair(nul_long, "prefix\0x")
+    check_pair(nul_long, "\0suffix")
+    check_pair(nul_long, "\0middle_utf8_雪\0")
+    check_pair(nul_long, "\0")
+
+    assert(match strip_prefix(nul_short, "a\0") {
+        Some(rest) => rest == "b\0c",
+        None => false,
+    })
+    assert(match strip_suffix(nul_short, "\0c") {
+        Some(rest) => rest == "a\0b",
+        None => false,
+    })
+}
+
+fn test_repeated_first_and_last_bytes() -> void {
+    let rep_first = "aaaaaaaaaaaaaaaaaaaaab"
+    check_pair(rep_first, "a")
+    check_pair(rep_first, "ab")
+    check_pair(rep_first, "aaab")
+    check_pair(rep_first, "aaaaaab")
+    check_pair(rep_first, "aaaaaaaaab")
+    check_pair(rep_first, "aaaaac")
+
+    // Repeated first and last bytes (exercises last-byte filter and interior check).
+    let rep_fl = "axxxaxxxaxxxaxxxaxya"
+    check_pair(rep_fl, "aa")
+    check_pair(rep_fl, "axxa")
+    check_pair(rep_fl, "axxxa")
+    check_pair(rep_fl, "axya")
+    check_pair(rep_fl, "axxxaxya")
+    check_pair(rep_fl, "axxxaxza")
+
+    // False positive at offset 0 followed by real match on 8-byte word boundary.
+    let word_trap = "axxxxxxxab1234567890"
+    check_pair(word_trap, "ab")
+    check_pair(word_trap, "a1")
+    check_pair(word_trap, "axxxxxxxab")
+}
+
+fn test_high_level_ops_consistency() -> void {
+    // split / split_vec
+    let s1 = split_vec("a,b,,c,", ",")
+    assert_eq(s1.len(), 5)
+    assert_eq(s1[0], "a")
+    assert_eq(s1[1], "b")
+    assert_eq(s1[2], "")
+    assert_eq(s1[3], "c")
+    assert_eq(s1[4], "")
+
+    let s2 = split_vec("aaaaa", "aa")
+    assert_eq(s2.len(), 3)
+    assert_eq(s2[0], "")
+    assert_eq(s2[1], "")
+    assert_eq(s2[2], "a")
+
+    let s3 = split_vec("a\0b\0\0c", "\0")
+    assert_eq(s3.len(), 4)
+    assert_eq(s3[0], "a")
+    assert_eq(s3[1], "b")
+    assert_eq(s3[2], "")
+    assert_eq(s3[3], "c")
+
+    let s4 = split_vec("猫狗", "")
+    assert_eq(s4.len(), 2)
+    assert_eq(s4[0], "猫")
+    assert_eq(s4[1], "狗")
+
+    // Verify Split iterator directly.
+    let mut cursor = split("x::y::z", "::")
+    let Some(p0) = cursor.next() else { assert(false); return }
+    assert_eq(p0.value, "x")
+    cursor = p0.rest
+    let Some(p1) = cursor.next() else { assert(false); return }
+    assert_eq(p1.value, "y")
+    cursor = p1.rest
+    let Some(p2) = cursor.next() else { assert(false); return }
+    assert_eq(p2.value, "z")
+    cursor = p2.rest
+    assert(match cursor.next() {
+        Some(_) => false,
+        None => true,
+    })
+
+    // split_once
+    assert(match split_once("key=val=extra", "=") {
+        Some((l, r)) => l == "key" && r == "val=extra",
+        None => false,
+    })
+    assert(match split_once("a\0b\0c", "\0") {
+        Some((l, r)) => l == "a" && r == "b\0c",
+        None => false,
+    })
+    assert(match split_once("abc", "") {
+        Some((l, r)) => l == "" && r == "abc",
+        None => false,
+    })
+    assert(match split_once("abc", "z") {
+        Some(_) => false,
+        None => true,
+    })
+
+    // lines
+    assert_eq(lines("").len(), 0)
+    let l1 = lines("one\r\ntwo\nthree\r\n")
+    assert_eq(l1.len(), 3)
+    assert_eq(l1[0], "one")
+    assert_eq(l1[1], "two")
+    assert_eq(l1[2], "three")
+    let l2 = lines("猫\r\n\n狗")
+    assert_eq(l2.len(), 3)
+    assert_eq(l2[0], "猫")
+    assert_eq(l2[1], "")
+    assert_eq(l2[2], "狗")
+
+    // replace_all
+    assert_eq(replace_all("aaaa", "aa", "X"), "XX")
+    assert_eq(replace_all("axxxaxxxaxya", "axxxa", "Z"), "Zxxxaxya")
+    assert_eq(replace_all("a\0b\0a", "\0", "-"), "a-b-a")
+    assert_eq(replace_all("猫狗猫", "猫", "狐"), "狐狗狐")
+    assert_eq(replace_all("ab", "", "-"), "-a-b-")
+    assert_eq(replace_all("no match", "xyz", "!"), "no match")
+}
+
+fn test_no_heap_alloc_for_search() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(4096))
+    defer arena.destroy()
+    let short_h = "hello\0world"
+    let long_h = "0123456789abcdef0123456789abcdef_needle_tail"
+    let before = arena.used()
+    with (mem: arena) {
+        assert(starts_with(short_h, "hello\0"))
+        assert(!starts_with(short_h, "world"))
+        assert(ends_with(short_h, "\0world"))
+        assert(!ends_with(short_h, "hello"))
+        assert_option_eq(find_byte_offset(short_h, "\0w", 0), Some(5))
+        assert_option_eq(find_byte_offset(short_h, "\0w", -1), None)
+        assert(contains(long_h, "_needle_"))
+        assert(!contains(long_h, "_missing_"))
+    }
+    assert_eq(arena.used(), before)
+}
+
+fn test_bounded_prefix_up_to_10mb() -> void {
+    // Scale haystack from 64B -> 64KB -> 1MB -> 10MB and verify fixed-prefix
+    // mismatch work remains O(|prefix|) rather than scanning the full haystack.
+    let s_64b = repeat("abcdefgh", 8)
+    let chunk_4k = repeat("abcdefgh", 512)
+    let s_64k = repeat(chunk_4k, 16)
+    let s_1m = repeat(s_64k, 16)
+    let s_10m = repeat(s_1m, 10)
+
+    assert_eq(byte_len(s_64b), 64)
+    assert_eq(byte_len(s_64k), 65536)
+    assert_eq(byte_len(s_1m), 1048576)
+    assert_eq(byte_len(s_10m), 10485760)
+
+    let miss_at_0 = "xyz_never_matches"
+    let miss_at_7 = "abcdefgZ"
+    let hit_prefix = "abcdefghabcdefgh"
+
+    assert(!starts_with(s_64b, miss_at_0))
+    assert(!starts_with(s_64k, miss_at_0))
+    assert(!starts_with(s_1m, miss_at_0))
+    assert(!starts_with(s_10m, miss_at_0))
+
+    assert(!starts_with(s_10m, miss_at_7))
+    assert(starts_with(s_10m, hit_prefix))
+    assert(ends_with(s_10m, "abcdefgh"))
+    assert(!ends_with(s_10m, "abcdefgZ"))
+
+    // 2000 repeated prefix mismatches on a 10MB haystack: O(1) per call
+    // (total ~2KB compared), whereas a full-haystack scan would touch 20GB.
+    let mut iter = 0
+    while iter < 2000 {
+        assert(!starts_with(s_10m, miss_at_0))
+        assert(!starts_with(s_10m, miss_at_7))
+        iter += 1
+    }
+}
+
+fn main() -> i64 {
+    test_bounds_and_invalid_starts()
+    test_alignments_lengths_0_to_33()
+    test_utf8_and_embedded_nul()
+    test_repeated_first_and_last_bytes()
+    test_high_level_ops_consistency()
+    test_no_heap_alloc_for_search()
+    test_bounded_prefix_up_to_10mb()
+    println("text_search_bounds PASS")
+    return 0
+}

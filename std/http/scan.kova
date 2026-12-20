@@ -13,6 +13,10 @@ pub enum HttpWireFrameMode {
     HeadResponse,
 }
 
+const SCAN_NEXT_BODY: i32 = 0
+const SCAN_NEXT_HEADER: i32 = 1
+const SCAN_NEXT_CLOSE_DELIMITED: i32 = 2
+
 // Keep unsigned limits bounded before passing them to signed wire APIs.
 fn http_byte_limit(size: ByteSize, ceiling: i64) -> i64 {
     return scan_min(builtin.try_to[i64](size.as_bytes()) ?? ceiling, ceiling)
@@ -35,10 +39,20 @@ impl HttpScanState {
     fn read(mut self, header: bool, limit: i64) -> i64 {
         self.used = unsafe { keel_http_wire_scan_next(
             self.handle,
-            if header { 1 } else { 0 },
+            if header { SCAN_NEXT_HEADER } else { SCAN_NEXT_BODY },
             limit,
         ) }
         return self.used
+    }
+
+    fn read_close_delimited(mut self, limit: i64) -> i64 {
+        let count = unsafe { keel_http_wire_scan_next(
+            self.handle,
+            SCAN_NEXT_CLOSE_DELIMITED,
+            limit,
+        ) }
+        if count > 0 { self.used = count }
+        return count
     }
 
     fn line(mut self, start: i64, header: bool, limit: i64) -> i64 {
@@ -98,12 +112,39 @@ fn scan_chunked_frame(mut state: HttpScanState, start: i64, limit: i64) -> i64 {
         decoded += count
         pos = payload_end + 2
     }
+    let trailer_budget_end = pos + max_head_bytes()
     while true {
-        let end = state.line(pos, false, limit)
+        let remaining = trailer_budget_end - pos
+        if remaining < 2 {
+            if limit < pos + 2 { return -3 }
+            if state.used <= pos {
+                let count = state.read(false, pos + 2)
+                if count < 0 { return count }
+            }
+            let first = scan_byte(state.address(), pos)
+            if first == 10 { return -1 }
+            if first != 13 { return -3 }
+        }
+        let line_budget = if remaining < 2 { pos + 2 } else { trailer_budget_end }
+        let line_limit = scan_min(limit, line_budget)
+        let end = state.line(pos, false, line_limit)
         if end < 0 { return end }
         if end == pos { return end + 2 }
         if !scan_trailer(state.address(), pos, end) { return -1 }
         pos = end + 2
+    }
+    return -2
+}
+
+fn scan_close_delimited_frame(mut state: HttpScanState, pos: i64, limit: i64) -> i64 {
+    if limit < pos { return -3 }
+    let frame_limit = pos + scan_min(max_body_bytes(), limit - pos)
+    if state.used > frame_limit { return -3 }
+    while true {
+        let count = state.read_close_delimited(frame_limit)
+        if count == 0 { return state.used }
+        if count < 0 { return count }
+        if count > frame_limit { return -3 }
     }
     return -2
 }
@@ -150,7 +191,13 @@ fn scan_frame(mut state: HttpScanState, limit: i64, mode: HttpWireFrameMode) -> 
         if mode == HttpWireFrameMode.HeadResponse || no_content(status) { return pos }
     }
     if chunked { return scan_chunked_frame(state, pos, limit) }
-    if length <= 0 { return pos }
+    if length < 0 {
+        if mode == HttpWireFrameMode.Response {
+            return scan_close_delimited_frame(state, pos, limit)
+        }
+        return pos
+    }
+    if length == 0 { return pos }
     if length > max_body_bytes() || length > limit - pos { return -3 }
     let end = pos + length
     while state.used < end {

@@ -1,0 +1,390 @@
+package compiler_opt_r31_coff_layout_tests
+
+import stage1.opt.coff_x86_64_writer.{
+    COFF_MAX_SECTIONS, COFF_RELOC_OVERFLOW_THRESHOLD, COFF_U32_MAX,
+    CoffSectionLayout, CoffSectionLayoutInput, CoffUnwindFn,
+    IMAGE_REL_AMD64_ADDR32NB, IMAGE_REL_AMD64_ADDR64, IMAGE_REL_AMD64_REL32,
+    build_coff_x86_64_relocatable, coff_align4_u32, coff_checked_u32,
+    coff_checked_u32_u64, coff_compute_object_layout, coff_overflow_reloc_count,
+    coff_validate_reloc_offset,
+}
+import stage1.opt.elf64_direct_writer.{
+    ELF_ALLOC, ELF_WRITE, ElfError, ElfExtraSection, ElfRelocation, ElfSymbol,
+    R_X86_64_32, R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32,
+    binary_buffer, binary_le,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+
+fn read_le(bytes: DomainBytes, offset: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    let mut i = width
+    while i > 0 {
+        i -= 1
+        value = (value << 8) | builtin.to[u64](bytes.at(offset + i) ?? 0)
+    }
+    return value
+}
+
+fn field(bytes: DomainBytes, at: i64, width: i64) -> i64 {
+    return builtin.lossy_to[i64](read_le(bytes, at, width))
+}
+
+fn expect_u64_ok(res: Result[u64, ElfError], expected: u64, msg: String) {
+    match res {
+        Ok(v) => { assert_eq(v, expected) },
+        Err(_) => { assert_msg(false, msg) },
+    }
+}
+
+fn expect_u64_err(res: Result[u64, ElfError], expected: ElfError, msg: String) {
+    match res {
+        Ok(_) => { assert_msg(false, msg) },
+        Err(e) => { assert_eq(e, expected) },
+    }
+}
+
+fn expect_i64_ok(res: Result[i64, ElfError], expected: i64, msg: String) {
+    match res {
+        Ok(v) => { assert_eq(v, expected) },
+        Err(_) => { assert_msg(false, msg) },
+    }
+}
+
+fn expect_i64_err(res: Result[i64, ElfError], expected: ElfError, msg: String) {
+    match res {
+        Ok(_) => { assert_msg(false, msg) },
+        Err(e) => { assert_eq(e, expected) },
+    }
+}
+
+fn expect_layout_too_large(
+    inputs: DomainVec[CoffSectionLayoutInput],
+    num_symbols: i64,
+    strtab_len: i64,
+    msg: String,
+) {
+    let out_secs = DomainVec[CoffSectionLayout].new()
+    defer out_secs.drop()
+    let res = coff_compute_object_layout(inputs, num_symbols, strtab_len, out_secs)
+    match res {
+        Ok(_) => { assert_msg(false, msg) },
+        Err(e) => { assert_eq(e, ElfError.TooLarge) },
+    }
+}
+
+@test("COFF x86_64 overwrites non-zero placeholder bytes for zero inline addends in .text without mutating input")
+fn coff_zero_inline_addend_overwrites_text_placeholders() {
+    // Layout of 24-byte .text with non-zero sentinel bytes everywhere:
+    //   0..2:   0x90, 0x90 (prefix guard)
+    //   2..6:   0xdeadbeef -> PC32 with addend = -4 (inline_addend = 0) -> must become 0x00000000
+    //   6..8:   0xaa, 0xbb (guard)
+    //   8..12:  0xcafebabe -> PLT32 with addend = -4 (inline_addend = 0) -> must become 0x00000000
+    //   12..14: 0xcc, 0xdd (guard)
+    //   14..22: 0x1122334455667788 -> ADDR64 with addend = 0 -> must become 0x0000000000000000
+    //   22..24: 0xee, 0xff (suffix guard)
+    let text = binary_buffer(24) catch { assert_msg(false, "alloc text"); return }
+    defer text.drop()
+    binary_le(text, 0x9090, 2) catch { assert_msg(false, "write prefix"); return }
+    binary_le(text, 0xdeadbeef, 4) catch { assert_msg(false, "write pc32 slot"); return }
+    binary_le(text, 0xbbaa, 2) catch { assert_msg(false, "write guard1"); return }
+    binary_le(text, 0xcafebabe, 4) catch { assert_msg(false, "write plt32 slot"); return }
+    binary_le(text, 0xddcc, 2) catch { assert_msg(false, "write guard2"); return }
+    binary_le(text, 0x1122334455667788, 8) catch { assert_msg(false, "write addr64 slot"); return }
+    binary_le(text, 0xffee, 2) catch { assert_msg(false, "write suffix"); return }
+
+    let defs = DomainVec[ElfSymbol].new()
+    defer defs.drop()
+    let externs = DomainVec[String].new()
+    defer externs.drop()
+    externs.push("ext_fn")
+    let relocs = DomainVec[ElfRelocation].new()
+    defer relocs.drop()
+    relocs.push(ElfRelocation { offset: 2, target: "ext_fn", kind: R_X86_64_PC32, addend: -4 })
+    relocs.push(ElfRelocation { offset: 8, target: "ext_fn", kind: R_X86_64_PLT32, addend: -4 })
+    relocs.push(ElfRelocation { offset: 14, target: "ext_fn", kind: R_X86_64_64, addend: 0 })
+    let extras = DomainVec[ElfExtraSection].new()
+    defer extras.drop()
+    let unwinds = DomainVec[CoffUnwindFn].new()
+    defer unwinds.drop()
+
+    let obj = build_coff_x86_64_relocatable(text, defs, externs, relocs, extras, unwinds) catch {
+        assert_msg(false, "emit COFF")
+        return
+    }
+    defer obj.drop()
+
+    let text_hdr = 20
+    let text_raw = field(obj, text_hdr + 20, 4)
+    let text_rel = field(obj, text_hdr + 24, 4)
+    assert_eq(field(obj, text_hdr + 32, 2), 3)
+
+    // Verify zeroed relocation slots and intact surrounding guard bytes.
+    assert_eq(read_le(obj, text_raw, 2), 0x9090)
+    assert_eq(read_le(obj, text_raw + 2, 4), 0)
+    assert_eq(read_le(obj, text_raw + 6, 2), 0xbbaa)
+    assert_eq(read_le(obj, text_raw + 8, 4), 0)
+    assert_eq(read_le(obj, text_raw + 12, 2), 0xddcc)
+    assert_eq(read_le(obj, text_raw + 14, 8), 0)
+    assert_eq(read_le(obj, text_raw + 22, 2), 0xffee)
+
+    // Verify COFF relocation types are preserved.
+    assert_eq(field(obj, text_rel + 8, 2), builtin.to[i64](IMAGE_REL_AMD64_REL32))
+    assert_eq(field(obj, text_rel + 18, 2), builtin.to[i64](IMAGE_REL_AMD64_REL32))
+    assert_eq(field(obj, text_rel + 28, 2), builtin.to[i64](IMAGE_REL_AMD64_ADDR64))
+
+    // Caller's input buffer must remain completely untouched.
+    assert_eq(read_le(text, 0, 2), 0x9090)
+    assert_eq(read_le(text, 2, 4), 0xdeadbeef)
+    assert_eq(read_le(text, 6, 2), 0xbbaa)
+    assert_eq(read_le(text, 8, 4), 0xcafebabe)
+    assert_eq(read_le(text, 12, 2), 0xddcc)
+    assert_eq(read_le(text, 14, 8), 0x1122334455667788)
+    assert_eq(read_le(text, 22, 2), 0xffee)
+}
+
+@test("COFF x86_64 overwrites zero inline addends in extra sections without mutating caller buffers")
+fn coff_zero_inline_addend_overwrites_extra_sections() {
+    let text = binary_buffer(4) catch { assert_msg(false, "alloc text"); return }
+    defer text.drop()
+    binary_le(text, 0xc3909090, 4) catch { assert_msg(false, "write text"); return }
+
+    // 16-byte .data section with non-zero bytes:
+    //   0..8:   0x0102030405060708 -> ADDR64 addend=0 -> must become 0
+    //   8..12:  0x55667788 -> ADDR32NB (R_X86_64_32) addend=0 -> must become 0
+    //   12..16: 0x99aabbcc -> PC32 addend=-4 (inline=0) -> must become 0
+    let data = binary_buffer(16) catch { assert_msg(false, "alloc data"); return }
+    defer data.drop()
+    binary_le(data, 0x0102030405060708, 8) catch { assert_msg(false, "write data addr64"); return }
+    binary_le(data, 0x55667788, 4) catch { assert_msg(false, "write data addr32nb"); return }
+    binary_le(data, 0x99aabbcc, 4) catch { assert_msg(false, "write data pc32"); return }
+
+    let defs = DomainVec[ElfSymbol].new()
+    defer defs.drop()
+    let externs = DomainVec[String].new()
+    defer externs.drop()
+    externs.push("ext_sym")
+    let text_relocs = DomainVec[ElfRelocation].new()
+    defer text_relocs.drop()
+    let data_relocs = DomainVec[ElfRelocation].new()
+    defer data_relocs.drop()
+    data_relocs.push(ElfRelocation { offset: 0, target: "ext_sym", kind: R_X86_64_64, addend: 0 })
+    data_relocs.push(ElfRelocation { offset: 8, target: "ext_sym", kind: R_X86_64_32, addend: 0 })
+    data_relocs.push(ElfRelocation { offset: 12, target: "ext_sym", kind: R_X86_64_PC32, addend: -4 })
+
+    let extras = DomainVec[ElfExtraSection].new()
+    defer extras.drop()
+    extras.push(ElfExtraSection {
+        name: ".data",
+        flags: ELF_ALLOC | ELF_WRITE,
+        alignment: 8,
+        data: data,
+        relocations: data_relocs,
+    })
+    let unwinds = DomainVec[CoffUnwindFn].new()
+    defer unwinds.drop()
+
+    let obj = build_coff_x86_64_relocatable(text, defs, externs, text_relocs, extras, unwinds) catch {
+        assert_msg(false, "emit COFF with extra section")
+        return
+    }
+    defer obj.drop()
+
+    // Section 2 (.data) header starts at 20 + 40 = 60.
+    let data_hdr = 60
+    let data_raw = field(obj, data_hdr + 20, 4)
+    let data_rel = field(obj, data_hdr + 24, 4)
+    assert_eq(field(obj, data_hdr + 16, 4), 16)
+    assert_eq(field(obj, data_hdr + 32, 2), 3)
+    assert_eq(read_le(obj, data_raw, 8), 0)
+    assert_eq(read_le(obj, data_raw + 8, 4), 0)
+    assert_eq(read_le(obj, data_raw + 12, 4), 0)
+    assert_eq(field(obj, data_rel + 8, 2), builtin.to[i64](IMAGE_REL_AMD64_ADDR64))
+    assert_eq(field(obj, data_rel + 18, 2), builtin.to[i64](IMAGE_REL_AMD64_ADDR32NB))
+    assert_eq(field(obj, data_rel + 28, 2), builtin.to[i64](IMAGE_REL_AMD64_REL32))
+
+    // Caller's extra section buffer must remain completely unchanged.
+    assert_eq(read_le(data, 0, 8), 0x0102030405060708)
+    assert_eq(read_le(data, 8, 4), 0x55667788)
+    assert_eq(read_le(data, 12, 4), 0x99aabbcc)
+}
+
+@test("COFF 32-bit field validators accept u32 max and reject out-of-range values with TooLarge")
+fn coff_u32_field_boundaries() {
+    expect_u64_ok(coff_checked_u32(0), 0, "0 fits u32")
+    expect_u64_ok(coff_checked_u32(COFF_U32_MAX), 4294967295, "u32 max fits u32")
+    expect_u64_err(coff_checked_u32(-1), ElfError.TooLarge, "negative fails u32")
+    expect_u64_err(coff_checked_u32(COFF_U32_MAX + 1), ElfError.TooLarge, "u32 max + 1 fails u32")
+
+    expect_u64_ok(coff_checked_u32_u64(0), 0, "0u64 fits u32")
+    expect_u64_ok(coff_checked_u32_u64(4294967295), 4294967295, "u32 max u64 fits u32")
+    expect_u64_err(coff_checked_u32_u64(4294967296), ElfError.TooLarge, "u32 max + 1 u64 fails")
+
+    // 4-byte alignment helper boundary: 0xfffffffc is max aligned u32; 0xfffffffd rounds up to 0x100000000.
+    expect_i64_ok(coff_align4_u32(0), 0, "align4(0)")
+    expect_i64_ok(coff_align4_u32(4294967292), 4294967292, "align4(0xfffffffc)")
+    expect_i64_err(coff_align4_u32(4294967293), ElfError.TooLarge, "align4(0xfffffffd) overflows u32")
+    expect_i64_err(coff_align4_u32(COFF_U32_MAX), ElfError.TooLarge, "align4(0xffffffff) overflows u32")
+    expect_i64_err(coff_align4_u32(-1), ElfError.TooLarge, "align4(-1) fails")
+
+    // Relocation offset validator preserves InvalidRelocation for out-of-bounds and returns TooLarge > u32 max.
+    expect_u64_ok(coff_validate_reloc_offset(COFF_U32_MAX, COFF_U32_MAX + 4, 4), 4294967295, "max u32 reloc offset")
+    expect_u64_err(coff_validate_reloc_offset(COFF_U32_MAX + 1, COFF_U32_MAX + 5, 4), ElfError.TooLarge, "reloc offset > u32 max")
+    expect_u64_err(coff_validate_reloc_offset(-1, 16, 4), ElfError.InvalidRelocation, "negative reloc offset")
+    expect_u64_err(coff_validate_reloc_offset(13, 16, 4), ElfError.InvalidRelocation, "reloc offset past section end")
+
+    // Overflow relocation count (reloc_count + 1) fits up to reloc_count = u32::MAX - 1.
+    expect_u64_ok(coff_overflow_reloc_count(COFF_RELOC_OVERFLOW_THRESHOLD), 65536, "overflow count at 65535")
+    expect_u64_ok(coff_overflow_reloc_count(COFF_U32_MAX - 1), 4294967295, "max overflow reloc count")
+    expect_u64_err(coff_overflow_reloc_count(COFF_U32_MAX), ElfError.TooLarge, "overflow reloc count + 1 exceeds u32")
+    expect_u64_err(coff_overflow_reloc_count(-1), ElfError.TooLarge, "negative overflow reloc count")
+}
+
+@test("COFF pure layout accepts 32-bit maximum boundaries and rejects overflows with TooLarge")
+fn coff_layout_32bit_boundaries() {
+    let inputs = DomainVec[CoffSectionLayoutInput].new()
+    defer inputs.drop()
+    let out_secs = DomainVec[CoffSectionLayout].new()
+    defer out_secs.drop()
+
+    // 1 section => header + 1 section header = 60 bytes.
+    // Max 4-byte-aligned symtab_offset = 4294967292 (0xfffffffc) => raw_size = 4294967232.
+    inputs.push(CoffSectionLayoutInput { raw_size: 4294967232, reloc_count: 0 })
+    let ok_max = coff_compute_object_layout(inputs, COFF_U32_MAX, COFF_U32_MAX, out_secs) catch {
+        assert_msg(false, "expected max aligned 32-bit layout to succeed")
+        return
+    }
+    assert_eq(out_secs.len(), 1)
+    assert_eq(out_secs.index_get(0).raw_offset, 60)
+    assert_eq(out_secs.index_get(0).raw_size, 4294967232)
+    assert_eq(out_secs.index_get(0).reloc_offset, 0)
+    assert_eq(ok_max.symtab_offset, 4294967292)
+    assert_eq(ok_max.num_symbols, 4294967295)
+    assert_eq(ok_max.strtab_len, 4294967295)
+
+    // 1 byte larger raw_size pushes cursor to 4294967293 -> align4(symtab_offset) = 4294967296 -> TooLarge.
+    inputs.clear()
+    inputs.push(CoffSectionLayoutInput { raw_size: 4294967233, reloc_count: 0 })
+    expect_layout_too_large(inputs, 2, 4, "symtab_offset overflow must fail with TooLarge")
+
+    // raw_size > u32 max -> TooLarge.
+    inputs.clear()
+    inputs.push(CoffSectionLayoutInput { raw_size: COFF_U32_MAX + 1, reloc_count: 0 })
+    expect_layout_too_large(inputs, 2, 4, "section raw_size > u32 max must fail with TooLarge")
+
+    // num_symbols > u32 max -> TooLarge.
+    inputs.clear()
+    inputs.push(CoffSectionLayoutInput { raw_size: 16, reloc_count: 0 })
+    expect_layout_too_large(inputs, COFF_U32_MAX + 1, 4, "num_symbols > u32 max must fail with TooLarge")
+
+    // strtab_len > u32 max -> TooLarge.
+    expect_layout_too_large(inputs, 2, COFF_U32_MAX + 1, "strtab_len > u32 max must fail with TooLarge")
+
+    // Two sections: second section raw_offset at 4294967288 + 4 bytes raw_size = 4294967292 (accepted).
+    // Header + 2 section headers = 20 + 80 = 100.
+    inputs.clear()
+    inputs.push(CoffSectionLayoutInput { raw_size: 4294967188, reloc_count: 0 })
+    inputs.push(CoffSectionLayoutInput { raw_size: 4, reloc_count: 0 })
+    let ok_two = coff_compute_object_layout(inputs, 4, 4, out_secs) catch {
+        assert_msg(false, "expected two-section max raw_offset layout to succeed")
+        return
+    }
+    assert_eq(out_secs.index_get(0).raw_offset, 100)
+    assert_eq(out_secs.index_get(1).raw_offset, 4294967288)
+    assert_eq(ok_two.symtab_offset, 4294967292)
+
+    // Pushing second section raw_size to 5 overflows aligned symtab_offset.
+    inputs.clear()
+    inputs.push(CoffSectionLayoutInput { raw_size: 4294967188, reloc_count: 0 })
+    inputs.push(CoffSectionLayoutInput { raw_size: 5, reloc_count: 0 })
+    expect_layout_too_large(inputs, 4, 4, "second section raw_size overflow must fail with TooLarge")
+
+    // Relocation-table offset boundary: 60 + 4294967220 = 4294967280, + 10B reloc = 4294967290 -> align4 = 4294967292.
+    inputs.clear()
+    inputs.push(CoffSectionLayoutInput { raw_size: 4294967220, reloc_count: 1 })
+    let ok_rel = coff_compute_object_layout(inputs, 2, 4, out_secs) catch {
+        assert_msg(false, "expected max reloc_offset layout to succeed")
+        return
+    }
+    assert_eq(out_secs.index_get(0).reloc_offset, 4294967280)
+    assert_eq(ok_rel.symtab_offset, 4294967292)
+
+    // 4 bytes larger raw_size moves reloc_offset to 4294967284 -> end 4294967294 -> align4 = 4294967296 -> TooLarge.
+    inputs.clear()
+    inputs.push(CoffSectionLayoutInput { raw_size: 4294967224, reloc_count: 1 })
+    expect_layout_too_large(inputs, 2, 4, "reloc_offset + table overflow must fail with TooLarge")
+}
+
+@test("COFF pure layout preserves IMAGE_SCN_LNK_NRELOC_OVFL extended relocation count boundaries")
+fn coff_layout_reloc_overflow_boundaries() {
+    let inputs = DomainVec[CoffSectionLayoutInput].new()
+    defer inputs.drop()
+    let out_secs = DomainVec[CoffSectionLayout].new()
+    defer out_secs.drop()
+
+    // 65534 relocations: no overflow flag, exact 16-bit header count, no extra overflow entry.
+    inputs.push(CoffSectionLayoutInput { raw_size: 0, reloc_count: 65534 })
+    let l_65534 = coff_compute_object_layout(inputs, 2, 4, out_secs) catch {
+        assert_msg(false, "expected 65534 relocs layout to succeed")
+        return
+    }
+    let s_65534 = out_secs.index_get(0)
+    assert_eq(s_65534.reloc_overflow, false)
+    assert_eq(s_65534.reloc_header_count, 65534)
+    assert_eq(s_65534.reloc_overflow_count, 0)
+    assert_eq(s_65534.reloc_offset, 60)
+    assert_eq(l_65534.symtab_offset, 655400)
+
+    // 65535 relocations: triggers IMAGE_SCN_LNK_NRELOC_OVFL, header count = 0xFFFF,
+    // overflow entry holds 65536 (reloc_count + 1) and adds 10 bytes to the table.
+    inputs.clear()
+    inputs.push(CoffSectionLayoutInput { raw_size: 0, reloc_count: 65535 })
+    let l_65535 = coff_compute_object_layout(inputs, 2, 4, out_secs) catch {
+        assert_msg(false, "expected 65535 relocs layout to succeed")
+        return
+    }
+    let s_65535 = out_secs.index_get(0)
+    assert_eq(s_65535.reloc_overflow, true)
+    assert_eq(s_65535.reloc_header_count, 0xFFFF)
+    assert_eq(s_65535.reloc_overflow_count, 65536)
+    assert_eq(s_65535.reloc_offset, 60)
+    assert_eq(l_65535.symtab_offset, 655420)
+
+    // 65536 relocations: overflow entry holds 65537; 60 + 65537 * 10 = 655430 -> align4 = 655432.
+    inputs.clear()
+    inputs.push(CoffSectionLayoutInput { raw_size: 0, reloc_count: 65536 })
+    let l_65536 = coff_compute_object_layout(inputs, 2, 4, out_secs) catch {
+        assert_msg(false, "expected 65536 relocs layout to succeed")
+        return
+    }
+    let s_65536 = out_secs.index_get(0)
+    assert_eq(s_65536.reloc_overflow, true)
+    assert_eq(s_65536.reloc_header_count, 0xFFFF)
+    assert_eq(s_65536.reloc_overflow_count, 65537)
+    assert_eq(l_65536.symtab_offset, 655432)
+
+    // Maximum overflow relocation table fitting in 32-bit symtab_offset:
+    // reloc_count = 429496722 => total_entries = 429496723 => 60 + 4294967230 = 4294967290 => align4 = 4294967292.
+    inputs.clear()
+    inputs.push(CoffSectionLayoutInput { raw_size: 0, reloc_count: 429496722 })
+    let l_max_rel = coff_compute_object_layout(inputs, 2, 4, out_secs) catch {
+        assert_msg(false, "expected max 32-bit overflow reloc table to succeed")
+        return
+    }
+    assert_eq(out_secs.index_get(0).reloc_overflow, true)
+    assert_eq(out_secs.index_get(0).reloc_overflow_count, 429496723)
+    assert_eq(l_max_rel.symtab_offset, 4294967292)
+
+    // One more relocation (429496723) pushes end to 4294967300 > u32 max -> TooLarge.
+    inputs.clear()
+    inputs.push(CoffSectionLayoutInput { raw_size: 0, reloc_count: 429496723 })
+    expect_layout_too_large(inputs, 2, 4, "overflow relocation table exceeding 32-bit offset must fail")
+
+    // Overflow relocation count itself exceeding u32 (reloc_count = u32::MAX) -> TooLarge.
+    inputs.clear()
+    inputs.push(CoffSectionLayoutInput { raw_size: 0, reloc_count: COFF_U32_MAX })
+    expect_layout_too_large(inputs, 2, 4, "overflow relocation count exceeding u32 must fail")
+
+    // Section count constant sanity.
+    assert_eq(COFF_MAX_SECTIONS, 65279)
+}

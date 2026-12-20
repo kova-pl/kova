@@ -1,0 +1,258 @@
+//! Regression tests for aggregate HTTP/1.1 chunked trailer byte budgets in
+//! both in-memory decoding (`std.http.parse`) and incremental frame scanning
+//! (`std.http.scan`).
+
+package tests.http.r30_chunk_trailers_test
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.http.{HttpErr, decode_http_chunks, parse_http_request, parse_http_response}
+import std.http.scan.{HttpWireFrameMode, http_wire_frame_length}
+import std.net.{TcpListener, TcpStream}
+import std.text.{byte_len}
+
+extern "C" fn keel_http_wire_open(fd: i64, tls: i64, host: String) -> i64
+extern "C" fn keel_http_wire_destroy(handle: i64) -> void
+
+const CHUNKED_RESPONSE_HEAD: String = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+const NEXT_RESPONSE_FRAME: String = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+const SCAN_FRAME_LIMIT: u64 = 131072
+
+fn repeat_octet(ch: u8, count: i64) -> String {
+    let mut out = Bytes.with_capacity(count)
+    defer out.drop()
+    let mut i = 0
+    while i < count {
+        out.push_byte(ch) catch { assert(false) }
+        i += 1
+    }
+    return out.to_str() catch { assert(false); return "" }
+}
+
+// Build a valid trailer line `X-T: aaa...\r\n` of exact total byte length (>= 7).
+fn trailer_line_of_len(total_len: i64) -> String {
+    assert(total_len >= 7)
+    return "X-T: " + repeat_octet(97, total_len - 7) + "\r\n"
+}
+
+// Build `count` short trailer lines (`X: 123\r\n`, 8 bytes each).
+fn repeated_short_trailers(count: i64) -> String {
+    let line = "X: 123\r\n"
+    let mut out = Bytes.with_capacity(count * byte_len(line))
+    defer out.drop()
+    let mut i = 0
+    while i < count {
+        out.append_str(line) catch { assert(false) }
+        i += 1
+    }
+    return out.to_str() catch { assert(false); return "" }
+}
+
+fn expect_decoded(raw: String, expected: String) {
+    let decoded = decode_http_chunks(raw, 0) catch { assert(false); return }
+    assert_eq(decoded, expected)
+}
+
+fn is_too_large(result: Result[String, HttpErr]) -> bool {
+    return match result {
+        Err(HttpErr.MessageTooLarge) => true,
+        _ => false,
+    }
+}
+
+fn is_incomplete(result: Result[String, HttpErr]) -> bool {
+    return match result {
+        Err(HttpErr.Incomplete) => true,
+        _ => false,
+    }
+}
+
+fn is_malformed(result: Result[String, HttpErr]) -> bool {
+    return match result {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    }
+}
+
+fn is_trailing_data(result: Result[String, HttpErr]) -> bool {
+    return match result {
+        Err(HttpErr.TrailingData) => true,
+        _ => false,
+    }
+}
+
+fn scan_chunked_response(wire_data: String, close_sender: bool) -> i64 {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return 0 }
+    defer listener.close()
+    let mut sender = TcpStream.connect("127.0.0.1", listener.port) catch { assert(false); return 0 }
+    let receiver = listener.accept() catch { sender.close(); assert(false); return 0 }
+    // The wire takes ownership of the receiving socket.
+    let wire = unsafe { keel_http_wire_open(receiver.__borrow_fd(), 0, "") }
+    assert(wire > 0)
+    defer { unsafe { keel_http_wire_destroy(wire) } }
+
+    let count = sender.send(wire_data) catch { sender.close(); assert(false); return 0 }
+    assert(count == byte_len(wire_data))
+    if close_sender {
+        sender.close()
+    }
+    let length = http_wire_frame_length(wire, ByteSize.b(SCAN_FRAME_LIMIT), HttpWireFrameMode.Response)
+    if !close_sender {
+        sender.close()
+    }
+    return length
+}
+
+@test("decode_http_chunks enforces aggregate trailer byte budget and boundaries")
+fn decode_chunk_trailer_budget() {
+    // 0\r\n\r\n succeeds.
+    expect_decoded("0\r\n\r\n", "")
+
+    // Valid short trailer succeeds.
+    expect_decoded("5\r\nhello\r\n0\r\nX-Check: ok\r\n\r\n", "hello")
+
+    // Aggregate 32767 bytes succeeds (both single-line and multi-line).
+    let single_32767 = trailer_line_of_len(32767)
+    assert_eq(byte_len(single_32767), 32767)
+    expect_decoded("2\r\nok\r\n0\r\n" + single_32767 + "\r\n", "ok")
+
+    let multi_32767 = repeated_short_trailers(4095) + "X-T: \r\n"
+    assert_eq(byte_len(multi_32767), 32767)
+    expect_decoded("2\r\nok\r\n0\r\n" + multi_32767 + "\r\n", "ok")
+
+    // Aggregate 32768 bytes succeeds (terminating CRLF does not count toward quota).
+    let single_32768 = trailer_line_of_len(32768)
+    assert_eq(byte_len(single_32768), 32768)
+    expect_decoded("2\r\nok\r\n0\r\n" + single_32768 + "\r\n", "ok")
+
+    let multi_32768 = repeated_short_trailers(4096)
+    assert_eq(byte_len(multi_32768), 32768)
+    expect_decoded("2\r\nok\r\n0\r\n" + multi_32768 + "\r\n", "ok")
+
+    // Aggregate 32769 bytes fails with MessageTooLarge.
+    let single_32769 = trailer_line_of_len(32769)
+    assert_eq(byte_len(single_32769), 32769)
+    assert(is_too_large(decode_http_chunks("0\r\n" + single_32769 + "\r\n", 0)))
+
+    let multi_32769 = repeated_short_trailers(4095) + "X-T: ab\r\n"
+    assert_eq(byte_len(multi_32769), 32769)
+    assert(is_too_large(decode_http_chunks("0\r\n" + multi_32769 + "\r\n", 0)))
+
+    // Multiple short lines exceeding budget fail with MessageTooLarge.
+    assert(is_too_large(decode_http_chunks("0\r\n" + repeated_short_trailers(4097) + "\r\n", 0)))
+
+    // Unterminated lines already over budget fail with MessageTooLarge.
+    assert(is_too_large(decode_http_chunks("0\r\nX-T: " + repeat_octet(97, 32764), 0)))
+    assert(is_too_large(decode_http_chunks("0\r\n" + repeated_short_trailers(4095) + "X-T: abcd", 0)))
+    assert(is_too_large(decode_http_chunks("0\r\n" + multi_32768 + "X", 0)))
+
+    // Truncated trailers within legal budget return Incomplete.
+    assert(is_incomplete(decode_http_chunks("0\r\n", 0)))
+    assert(is_incomplete(decode_http_chunks("0\r\nX-T: ok\r\n", 0)))
+    assert(is_incomplete(decode_http_chunks("0\r\nX-T: ok", 0)))
+    assert(is_incomplete(decode_http_chunks("0\r\n" + multi_32768 + "\r", 0)))
+
+    // Forbidden trailer fields return Malformed.
+    assert(is_malformed(decode_http_chunks("0\r\nHost: example.com\r\n\r\n", 0)))
+    assert(is_malformed(decode_http_chunks("0\r\nContent-Length: 0\r\n\r\n", 0)))
+    assert(is_malformed(decode_http_chunks("0\r\nTransfer-Encoding: chunked\r\n\r\n", 0)))
+    assert(is_malformed(decode_http_chunks("0\r\nConnection: close\r\n\r\n", 0)))
+    assert(is_malformed(decode_http_chunks("0\r\nTrailer: X-T\r\n\r\n", 0)))
+    assert(is_malformed(decode_http_chunks("0\r\nUpgrade: h2c\r\n\r\n", 0)))
+
+    // Trailing data after terminating CRLF is preserved as TrailingData.
+    assert(is_trailing_data(decode_http_chunks("2\r\nok\r\n0\r\nX-T: ok\r\n\r\nextra", 0)))
+    assert(is_trailing_data(decode_http_chunks("2\r\nok\r\n0\r\n" + multi_32768 + "\r\nextra", 0)))
+}
+
+@test("parse_http_request and parse_http_response preserve existing error classification")
+fn parse_message_trailer_invariants() {
+    // Existing empty chunked request body classification remains UnsupportedTransferEncoding.
+    let req_err = match parse_http_request(
+        "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
+    ) {
+        Err(HttpErr.UnsupportedTransferEncoding) => true,
+        _ => false,
+    }
+    assert(req_err)
+
+    // Full response parsing enforces aggregate trailer budget and TrailingData.
+    let multi_32768 = repeated_short_trailers(4096)
+    let ok_res = parse_http_response(
+        CHUNKED_RESPONSE_HEAD + "2\r\nok\r\n0\r\n" + multi_32768 + "\r\n",
+    ) catch { assert(false); return }
+    assert_eq(ok_res.status, 200)
+    let ok_body = ok_res.body_text() catch { assert(false); return }
+    assert_eq(ok_body, "ok")
+
+    let too_large_res = match parse_http_response(
+        CHUNKED_RESPONSE_HEAD + "2\r\nok\r\n0\r\n" + repeated_short_trailers(4097) + "\r\n",
+    ) {
+        Err(HttpErr.MessageTooLarge) => true,
+        _ => false,
+    }
+    assert(too_large_res)
+
+    let trailing_res = match parse_http_response(
+        CHUNKED_RESPONSE_HEAD + "2\r\nok\r\n0\r\n" + multi_32768 + "\r\n" + NEXT_RESPONSE_FRAME,
+    ) {
+        Err(HttpErr.TrailingData) => true,
+        _ => false,
+    }
+    assert(trailing_res)
+}
+
+@test("http_wire_frame_length enforces aggregate trailer byte budget and pipelining")
+fn scan_chunk_trailer_budget() {
+    // 0\r\n\r\n succeeds.
+    let empty_frame = CHUNKED_RESPONSE_HEAD + "0\r\n\r\n"
+    assert_eq(scan_chunked_response(empty_frame, true), byte_len(empty_frame))
+
+    // Valid short trailer succeeds.
+    let short_frame = CHUNKED_RESPONSE_HEAD + "5\r\nhello\r\n0\r\nX-Check: ok\r\n\r\n"
+    assert_eq(scan_chunked_response(short_frame, true), byte_len(short_frame))
+
+    // Aggregate 32767 bytes succeeds.
+    let frame_32767 = CHUNKED_RESPONSE_HEAD + "2\r\nok\r\n0\r\n" +
+        repeated_short_trailers(4095) + "X-T: \r\n\r\n"
+    assert_eq(scan_chunked_response(frame_32767, true), byte_len(frame_32767))
+
+    // Aggregate 32768 bytes succeeds (terminating CRLF excluded from quota).
+    let multi_32768 = repeated_short_trailers(4096)
+    let frame_32768 = CHUNKED_RESPONSE_HEAD + "2\r\nok\r\n0\r\n" + multi_32768 + "\r\n"
+    assert_eq(scan_chunked_response(frame_32768, true), byte_len(frame_32768))
+
+    // Aggregate 32769 bytes fails with -3.
+    let frame_32769 = CHUNKED_RESPONSE_HEAD + "0\r\n" +
+        repeated_short_trailers(4095) + "X-T: ab\r\n\r\n"
+    assert_eq(scan_chunked_response(frame_32769, true), -3)
+
+    // Multiple short lines exceeding budget fail with -3.
+    let frame_many_short = CHUNKED_RESPONSE_HEAD + "0\r\n" + repeated_short_trailers(4097) + "\r\n"
+    assert_eq(scan_chunked_response(frame_many_short, true), -3)
+
+    // Unterminated lines already over budget fail immediately with -3 without waiting for EOF.
+    let unterminated_single = CHUNKED_RESPONSE_HEAD + "0\r\nX-T: " + repeat_octet(97, 32764)
+    assert_eq(scan_chunked_response(unterminated_single, false), -3)
+
+    let unterminated_multi = CHUNKED_RESPONSE_HEAD + "0\r\n" +
+        repeated_short_trailers(4095) + "X-T: abcd"
+    assert_eq(scan_chunked_response(unterminated_multi, false), -3)
+
+    let unterminated_after_exact = CHUNKED_RESPONSE_HEAD + "0\r\n" + multi_32768 + "X"
+    assert_eq(scan_chunked_response(unterminated_after_exact, false), -3)
+
+    // Truncated trailers within legal budget return -2 (Incomplete).
+    assert_eq(scan_chunked_response(CHUNKED_RESPONSE_HEAD + "0\r\n", true), -2)
+    assert_eq(scan_chunked_response(CHUNKED_RESPONSE_HEAD + "0\r\nX-T: ok\r\n", true), -2)
+    assert_eq(scan_chunked_response(CHUNKED_RESPONSE_HEAD + "0\r\nX-T: ok", true), -2)
+    assert_eq(scan_chunked_response(CHUNKED_RESPONSE_HEAD + "0\r\n" + multi_32768 + "\r", true), -2)
+
+    // Forbidden trailer fields return -1 (Malformed).
+    assert_eq(scan_chunked_response(CHUNKED_RESPONSE_HEAD + "0\r\nHost: example.com\r\n\r\n", true), -1)
+    assert_eq(scan_chunked_response(CHUNKED_RESPONSE_HEAD + "0\r\nUpgrade: h2c\r\n\r\n", true), -1)
+
+    // Pipelined next frame is not consumed (both short and exact-budget trailers).
+    assert_eq(scan_chunked_response(short_frame + NEXT_RESPONSE_FRAME, true), byte_len(short_frame))
+    assert_eq(scan_chunked_response(frame_32768 + NEXT_RESPONSE_FRAME, true), byte_len(frame_32768))
+}

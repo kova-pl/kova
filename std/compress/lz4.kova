@@ -10,6 +10,7 @@ import types
 
 const LZ4_FRAME_MAGIC: u64 = 0x184d2204
 const LZ4_MAX_BLOCK_CHUNK: i64 = 65536
+const LZ4_HISTORY_WINDOW_BYTES: u64 = 65536
 
 // ============================================================================
 // `@no_alloc` Slice Hot-Path LZ4 Block Codec (Caller-Owned Buffers)
@@ -139,7 +140,7 @@ pub fn lz4_block_decompress_slice(
     if src.len() == 0 {
         return Ok(0)
     }
-    limits.check_window(ByteSize.b(65536))?
+    limits.check_window(ByteSize.b(LZ4_HISTORY_WINDOW_BYTES))?
     let mut in_pos = 0
     let mut out_pos = 0
     while in_pos < src.len() {
@@ -399,7 +400,7 @@ fn lz4_decode_block(
 }
 
 pub fn lz4_block_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
-    limits.check_window(ByteSize.b(65536))?
+    limits.check_window(ByteSize.b(LZ4_HISTORY_WINDOW_BYTES))?
     let mut out = buf_new_cap(64)?
     lz4_block_decompress_into(mut out, input, 0, input.len(), 0, 0, 0, limits) catch err {
         out.drop()
@@ -450,7 +451,7 @@ fn lz4_bd_max_bytes(bd_code: i64) -> i64 {
     }
 }
 
-pub fn lz4_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
+fn lz4_compress_pure_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
     if start < 0 || end < start || end > input.len() {
         return Err(CompressErr.Malformed)
     }
@@ -495,6 +496,16 @@ pub fn lz4_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> R
     return Ok(void)
 }
 
+pub fn lz4_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
+    if start < 0 || end < start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    if (native_compress_caps() & COMPRESS_CAP_LZ4) != 0 {
+        return native_compress_into(COMPRESS_CODEC_LZ4, mut out, input, start, end, 0)
+    }
+    return lz4_compress_pure_into(mut out, input, start, end)
+}
+
 pub fn lz4_compress_bytes(input: []u8) -> Result[Bytes, CompressErr] {
     let mut out = buf_new_cap(input.len() / 2 + 32)?
     lz4_compress_into(mut out, input, 0, input.len()) catch err {
@@ -504,7 +515,7 @@ pub fn lz4_compress_bytes(input: []u8) -> Result[Bytes, CompressErr] {
     return Ok(out)
 }
 
-pub fn lz4_decompress_into(
+fn lz4_decompress_pure_into(
     mut out: Bytes,
     input: []u8,
     start: i64,
@@ -543,15 +554,13 @@ pub fn lz4_decompress_into(
             if block_max < 0 {
                 return Err(CompressErr.Malformed)
             }
-            let needed_window = if block_indep { 65536 } else { block_max }
-            let window = if needed_window < 65536 { 65536 } else { needed_window }
-            limits.check_window(ByteSize.b(builtin.lossy_to[u64](window)))?
+            limits.check_window(ByteSize.b(LZ4_HISTORY_WINDOW_BYTES))?
 
             let mut declared_size = -1
             if has_content_size {
                 let cs_u64 = cur.uint(8)?
                 let rem_budget = limits.max_output_bytes - (out.len() - out_origin)
-                if rem_budget >= 0 && cs_u64 > to_u64(rem_budget) {
+                if limits.max_output_bytes < 0 || rem_budget < 0 || cs_u64 > to_u64(rem_budget) {
                     return Err(CompressErr.QuotaExceeded)
                 }
                 declared_size = u64_to_i64(cs_u64)
@@ -627,6 +636,76 @@ pub fn lz4_decompress_into(
         }
     }
     return Ok(void)
+}
+
+fn lz4_precheck_first_data_frame(
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    let mut probe = Lz4Cursor.open(input, start, end)
+    while probe.pos < probe.end {
+        let magic = probe.uint(4)?
+        if magic == LZ4_FRAME_MAGIC {
+            let flg = u64_to_i64(probe.uint(1)?)
+            let bd = u64_to_i64(probe.uint(1)?)
+            if (flg >> 6) != 1 || (flg & 2) != 0 || (bd & 0x8f) != 0 {
+                return Err(CompressErr.Malformed)
+            }
+            let has_content_size = (flg & 8) != 0
+            let has_dict_id = (flg & 1) != 0
+            let block_max = lz4_bd_max_bytes((bd >> 4) & 7)
+            if block_max < 0 {
+                return Err(CompressErr.Malformed)
+            }
+            limits.check_window(ByteSize.b(LZ4_HISTORY_WINDOW_BYTES))?
+            if has_content_size {
+                let cs_u64 = probe.uint(8)?
+                if limits.max_output_bytes < 0 || cs_u64 > to_u64(limits.max_output_bytes) {
+                    return Err(CompressErr.QuotaExceeded)
+                }
+            } else if limits.max_output_bytes < 0 {
+                return Err(CompressErr.QuotaExceeded)
+            }
+            if has_dict_id {
+                let dict_id = probe.uint(4)?
+                if dict_id != 0 {
+                    return Err(CompressErr.Unsupported)
+                }
+            }
+            return Ok(void)
+        } else if (magic & 0xfffffff0) == 0x184d2a50 {
+            let skip_u64 = probe.uint(4)?
+            let _p = probe.take(u64_to_i64(skip_u64))?
+        } else {
+            return Err(CompressErr.Malformed)
+        }
+    }
+    if limits.max_output_bytes < 0 {
+        return Err(CompressErr.QuotaExceeded)
+    }
+    return Ok(void)
+}
+
+pub fn lz4_decompress_into(
+    mut out: Bytes,
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    if start < 0 || end <= start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    // Pre-validate the first standard LZ4 data frame after any skippable prefixes
+    // so native and pure-Kova paths enforce identical header, window, declared-size,
+    // and dictionary policies before decoding.
+    lz4_precheck_first_data_frame(input, start, end, limits)?
+    if (native_compress_caps() & COMPRESS_CAP_LZ4) != 0 {
+        return native_decompress_into(COMPRESS_CODEC_LZ4, mut out, input, start, end, limits)
+    }
+    return lz4_decompress_pure_into(mut out, input, start, end, limits)
 }
 
 pub fn lz4_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
@@ -767,4 +846,148 @@ fn lz4_block_limit_test() -> void {
         _ => { assert_eq(0, 1) },
     }
     assert_eq(out.len(), 6)
+}
+
+fn lz4_test_write_frame(
+    mut frame: Bytes,
+    bd_code: i64,
+    block_indep: bool,
+    cross_block_ref: bool,
+) -> Result[void, CompressErr] {
+    let block1: []u8 = [65, 66, 67, 68, 69, 70, 71, 72]
+    let block2_raw: []u8 = [49, 50, 51, 52, 53]
+    let block2_ref: []u8 = [4, 8, 0, 80, 49, 50, 51, 52, 53]
+    let expected_raw: []u8 = [65, 66, 67, 68, 69, 70, 71, 72, 49, 50, 51, 52, 53]
+    let expected_ref: []u8 = [
+        65, 66, 67, 68, 69, 70, 71, 72,
+        65, 66, 67, 68, 69, 70, 71, 72,
+        49, 50, 51, 52, 53,
+    ]
+    let expected = if cross_block_ref { expected_ref } else { expected_raw }
+
+    buf_put_le(mut frame, LZ4_FRAME_MAGIC, 4)?
+    let desc_start = frame.len()
+    // Version=01 (0x40) | B.Indep (0x20 if independent) | C.Size (0x08) | C.Checksum (0x04)
+    let flg = if block_indep { 0x6c } else { 0x4c }
+    buf_push_i64(mut frame, flg)?
+    buf_push_i64(mut frame, (bd_code & 7) << 4)?
+    buf_put_le(mut frame, to_u64(expected.len()), 8)?
+    let hc = (xxh32_bytes(frame.as_slice(), desc_start, frame.len(), 0) >> 8) & 0xff
+    buf_push(mut frame, u32_to_u8(hc))?
+
+    // Block 1: 8-byte uncompressed block ("ABCDEFGH")
+    buf_put_le(mut frame, to_u64(block1.len()) | 0x80000000, 4)?
+    buf_append_range(mut frame, block1, 0, block1.len())?
+
+    // Block 2: cross-block compressed match referencing Block 1 + 5 literals, or 5 raw bytes
+    if cross_block_ref {
+        buf_put_le(mut frame, to_u64(block2_ref.len()), 4)?
+        buf_append_range(mut frame, block2_ref, 0, block2_ref.len())?
+    } else {
+        buf_put_le(mut frame, to_u64(block2_raw.len()) | 0x80000000, 4)?
+        buf_append_range(mut frame, block2_raw, 0, block2_raw.len())?
+    }
+
+    // EndMark + Content XXH32 checksum
+    buf_put_le(mut frame, 0, 4)?
+    let content_xxh = xxh32_bytes(expected, 0, expected.len(), 0)
+    buf_put_le(mut frame, u32_to_u64(content_xxh), 4)?
+    return Ok(void)
+}
+
+@test("LZ4 enforces 64 KiB history window across all valid BD codes and block dependency modes")
+fn lz4_history_window_quota_test() -> void {
+    let expected_raw: []u8 = [65, 66, 67, 68, 69, 70, 71, 72, 49, 50, 51, 52, 53]
+    let expected_ref: []u8 = [
+        65, 66, 67, 68, 69, 70, 71, 72,
+        65, 66, 67, 68, 69, 70, 71, 72,
+        49, 50, 51, 52, 53,
+    ]
+    let limits_ok = DecompressLimits.strict(ByteSize.b(1024), 64, ByteSize.b(65536))
+    let limits_small = DecompressLimits.strict(ByteSize.b(1024), 64, ByteSize.b(65535))
+
+    let mut frame = Bytes.new()
+    defer frame.drop()
+    let mut out = Bytes.new()
+    defer out.drop()
+
+    let mut bd_code = 4
+    while bd_code <= 7 {
+        let mut mode = 0
+        while mode < 2 {
+            let block_indep = mode == 1
+            let cross_block_ref = !block_indep
+            let expected = if cross_block_ref { expected_ref } else { expected_raw }
+
+            frame.clear()
+            lz4_test_write_frame(mut frame, bd_code, block_indep, cross_block_ref) catch {
+                assert_eq(0, 1)
+                return
+            }
+
+            // 64 KiB window succeeds in both pure-Kova and main (native/pure) entry points.
+            out.clear()
+            lz4_decompress_pure_into(mut out, frame.as_slice(), 0, frame.len(), limits_ok) catch {
+                assert_eq(0, 1)
+                return
+            }
+            assert_eq(if out.eq(expected) { 1 } else { 0 }, 1)
+
+            out.clear()
+            lz4_decompress_into(mut out, frame.as_slice(), 0, frame.len(), limits_ok) catch {
+                assert_eq(0, 1)
+                return
+            }
+            assert_eq(if out.eq(expected) { 1 } else { 0 }, 1)
+
+            // Window budget below 64 KiB is rejected with QuotaExceeded in both entry points.
+            out.clear()
+            match lz4_decompress_pure_into(mut out, frame.as_slice(), 0, frame.len(), limits_small) {
+                Err(CompressErr.QuotaExceeded) => {},
+                _ => { assert_eq(0, 1) },
+            }
+            out.clear()
+            match lz4_decompress_into(mut out, frame.as_slice(), 0, frame.len(), limits_small) {
+                Err(CompressErr.QuotaExceeded) => {},
+                _ => { assert_eq(0, 1) },
+            }
+
+            mode += 1
+        }
+        bd_code += 1
+    }
+
+    // Invalid BD code (3) is still rejected as Malformed in both entry points.
+    frame.clear()
+    lz4_test_write_frame(mut frame, 3, false, false) catch {
+        assert_eq(0, 1)
+        return
+    }
+    out.clear()
+    match lz4_decompress_pure_into(mut out, frame.as_slice(), 0, frame.len(), limits_ok) {
+        Err(CompressErr.Malformed) => {},
+        _ => { assert_eq(0, 1) },
+    }
+    out.clear()
+    match lz4_decompress_into(mut out, frame.as_slice(), 0, frame.len(), limits_ok) {
+        Err(CompressErr.Malformed) => {},
+        _ => { assert_eq(0, 1) },
+    }
+
+    // Independent blocks still enforce per-block history_floor and reject cross-block matches.
+    frame.clear()
+    lz4_test_write_frame(mut frame, 7, true, true) catch {
+        assert_eq(0, 1)
+        return
+    }
+    out.clear()
+    match lz4_decompress_pure_into(mut out, frame.as_slice(), 0, frame.len(), limits_ok) {
+        Err(CompressErr.Malformed) => {},
+        _ => { assert_eq(0, 1) },
+    }
+    out.clear()
+    match lz4_decompress_into(mut out, frame.as_slice(), 0, frame.len(), limits_ok) {
+        Err(CompressErr.Malformed) => {},
+        _ => { assert_eq(0, 1) },
+    }
 }
