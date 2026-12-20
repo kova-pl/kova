@@ -10,7 +10,7 @@ import std.io.{MemoryReader, MemoryWriter, LimitedReader, BufReader, BufWriter, 
 import std.rand.{shuffle, Csprng, Rng, RandErr}
 import std.testing.{TestContext, bench, prop_check_i64}
 import std.text.{contains, starts_with}
-import std.uuid.{Uuid, Ulid, UuidErr}
+import std.uuid.{Uuid, Ulid, UuidErr, UuidEntropySource, v4_with_entropy_for_test, v7_at_with_entropy_for_test}
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
@@ -95,6 +95,36 @@ fn test_rand() -> void {
 
 fn ascending(left: i64, right: i64) -> bool {
     return left < right
+}
+
+pub struct CountingEntropy {
+    calls: i64,
+    last_len: i64,
+    total_bytes: i64,
+    fail: bool,
+}
+
+impl UuidEntropySource for CountingEntropy {
+    pub fn read_bytes(mut self, len: i64) -> Result[Bytes, RandErr] {
+        self.calls += 1
+        self.last_len = len
+        if self.fail {
+            return Err(RandErr.SystemEntropy)
+        }
+        let mut out = Bytes.try_with_capacity(len) catch {
+            return Err(RandErr.SystemEntropy)
+        }
+        let mut index = 0
+        while index < len {
+            out.push_byte(builtin.truncate[u8]((self.total_bytes + index) & 255)) catch {
+                out.drop()
+                return Err(RandErr.SystemEntropy)
+            }
+            index += 1
+        }
+        self.total_bytes += len
+        return Ok(out)
+    }
 }
 
 fn test_uuid() -> void {
@@ -244,6 +274,68 @@ fn test_uuid() -> void {
         assert_eq(reparsed_v7.timestamp_ms() ?? -2, next_ts)
         round += 1
     }
+
+    // Call-count and failure-propagation verification on the shared single-read entropy pipeline.
+    let mut single_v4_entropy = CountingEntropy { calls: 0, last_len: 0, total_bytes: 0, fail: false }
+    let counted_v4 = v4_with_entropy_for_test[CountingEntropy](mut single_v4_entropy) catch { Uuid.nil() }
+    assert_eq(counted_v4.version(), 4)
+    assert_eq(counted_v4.variant(), 2)
+    assert_eq(single_v4_entropy.calls, 1)
+    assert_eq(single_v4_entropy.last_len, 16)
+    assert_eq(single_v4_entropy.total_bytes, 16)
+
+    let mut batch_v4_entropy = CountingEntropy { calls: 0, last_len: 0, total_bytes: 0, fail: false }
+    let mut v4_count_idx = 0
+    while v4_count_idx < 32 {
+        let next_counted_v4 = v4_with_entropy_for_test[CountingEntropy](mut batch_v4_entropy) catch { Uuid.nil() }
+        assert_eq(next_counted_v4.version(), 4)
+        assert_eq(next_counted_v4.variant(), 2)
+        v4_count_idx += 1
+    }
+    assert_eq(batch_v4_entropy.calls, 32)
+    assert_eq(batch_v4_entropy.last_len, 16)
+    assert_eq(batch_v4_entropy.total_bytes, 512)
+
+    let mut single_v7_entropy = CountingEntropy { calls: 0, last_len: 0, total_bytes: 0, fail: false }
+    let counted_v7 = v7_at_with_entropy_for_test[CountingEntropy](1469918176385, mut single_v7_entropy) catch { Uuid.nil() }
+    assert_eq(counted_v7.version(), 7)
+    assert_eq(counted_v7.variant(), 2)
+    assert_eq(counted_v7.timestamp_ms() ?? -1, 1469918176385)
+    assert_eq(single_v7_entropy.calls, 1)
+    assert_eq(single_v7_entropy.last_len, 10)
+    assert_eq(single_v7_entropy.total_bytes, 10)
+
+    let mut batch_v7_entropy = CountingEntropy { calls: 0, last_len: 0, total_bytes: 0, fail: false }
+    let mut v7_count_idx = 0
+    while v7_count_idx < 32 {
+        let ts = 1469918176385 + v7_count_idx
+        let next_counted_v7 = v7_at_with_entropy_for_test[CountingEntropy](ts, mut batch_v7_entropy) catch { Uuid.nil() }
+        assert_eq(next_counted_v7.version(), 7)
+        assert_eq(next_counted_v7.variant(), 2)
+        assert_eq(next_counted_v7.timestamp_ms() ?? -1, ts)
+        v7_count_idx += 1
+    }
+    assert_eq(batch_v7_entropy.calls, 32)
+    assert_eq(batch_v7_entropy.last_len, 10)
+    assert_eq(batch_v7_entropy.total_bytes, 320)
+
+    let mut failing_v4_entropy = CountingEntropy { calls: 0, last_len: 0, total_bytes: 0, fail: true }
+    require("v4 propagates SystemEntropy as EntropyFailed", match v4_with_entropy_for_test[CountingEntropy](mut failing_v4_entropy) {
+        Err(UuidErr.EntropyFailed) => true,
+        _ => false,
+    })
+    assert_eq(failing_v4_entropy.calls, 1)
+    assert_eq(failing_v4_entropy.last_len, 16)
+    assert_eq(failing_v4_entropy.total_bytes, 0)
+
+    let mut failing_v7_entropy = CountingEntropy { calls: 0, last_len: 0, total_bytes: 0, fail: true }
+    require("v7 propagates SystemEntropy as EntropyFailed", match v7_at_with_entropy_for_test[CountingEntropy](1469918176385, mut failing_v7_entropy) {
+        Err(UuidErr.EntropyFailed) => true,
+        _ => false,
+    })
+    assert_eq(failing_v7_entropy.calls, 1)
+    assert_eq(failing_v7_entropy.last_len, 10)
+    assert_eq(failing_v7_entropy.total_bytes, 0)
 
     let canonical = known.to_string()
     let simple = known.to_simple()

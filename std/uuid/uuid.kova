@@ -106,6 +106,7 @@ impl Uuid {
         return Uuid { hi: versioned, lo: varied }
     }
 
+    @doc(hidden)
     pub fn v4_from_bytes(bytes: []u8) -> Result[Uuid, UuidErr] {
         if bytes.len() != 16 {
             return Err(UuidErr.InvalidLength)
@@ -116,12 +117,8 @@ impl Uuid {
     }
 
     pub fn v4() -> Result[Uuid, UuidErr] {
-        let random = Csprng.bytes(16) catch err { return Err(entropy_err(err)) }
-        defer random.drop()
-        let uuid = Uuid.v4_from_bytes(random.as_slice()) catch {
-            return Err(UuidErr.EntropyFailed)
-        }
-        return Ok(uuid)
+        let mut source = OsUuidEntropy {}
+        return v4_with_entropy_for_test[OsUuidEntropy](mut source)
     }
 
     pub fn v4_seeded(seed: u64) -> Uuid {
@@ -142,6 +139,7 @@ impl Uuid {
         return Uuid { hi: high, lo: low }
     }
 
+    @doc(hidden)
     pub fn v7_at_bytes(unix_ms: i64, bytes: []u8) -> Result[Uuid, UuidErr] {
         if bytes.len() != 10 {
             return Err(UuidErr.InvalidLength)
@@ -153,12 +151,8 @@ impl Uuid {
 
     pub fn v7() -> Result[Uuid, UuidErr] {
         let millis = unix_now_ms()
-        let random = Csprng.bytes(10) catch err { return Err(entropy_err(err)) }
-        defer random.drop()
-        let uuid = Uuid.v7_at_bytes(millis, random.as_slice()) catch {
-            return Err(UuidErr.EntropyFailed)
-        }
-        return Ok(uuid)
+        let mut source = OsUuidEntropy {}
+        return v7_at_with_entropy_for_test[OsUuidEntropy](millis, mut source)
     }
 
     pub fn parse(text: String) -> Result[Uuid, UuidErr] {
@@ -257,6 +251,40 @@ impl Uuid {
         }
         return Some(builtin.bitcast[i64](self.hi >> 16))
     }
+}
+
+@doc(hidden)
+pub trait UuidEntropySource {
+    fn read_bytes(mut self, len: i64) -> Result[Bytes, RandErr]
+}
+
+struct OsUuidEntropy {}
+
+impl UuidEntropySource for OsUuidEntropy {
+    @doc(hidden)
+    pub fn read_bytes(mut self, len: i64) -> Result[Bytes, RandErr] {
+        return Csprng.bytes(len)
+    }
+}
+
+@doc(hidden)
+pub fn v4_with_entropy_for_test[S: UuidEntropySource](mut source: S) -> Result[Uuid, UuidErr] {
+    let random = source.read_bytes(16) catch err { return Err(entropy_err(err)) }
+    defer random.drop()
+    let uuid = Uuid.v4_from_bytes(random.as_slice()) catch {
+        return Err(UuidErr.EntropyFailed)
+    }
+    return Ok(uuid)
+}
+
+@doc(hidden)
+pub fn v7_at_with_entropy_for_test[S: UuidEntropySource](unix_ms: i64, mut source: S) -> Result[Uuid, UuidErr] {
+    let random = source.read_bytes(10) catch err { return Err(entropy_err(err)) }
+    defer random.drop()
+    let uuid = Uuid.v7_at_bytes(unix_ms, random.as_slice()) catch {
+        return Err(UuidErr.EntropyFailed)
+    }
+    return Ok(uuid)
 }
 
 fn ulid_decode(byte: i64) -> i64 {
