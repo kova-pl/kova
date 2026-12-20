@@ -1,0 +1,81 @@
+import std.bytes.{Bytes}
+import std.fmt.{Buf, fmt_debug_str}
+
+fn ascii_byte_str(b: u8) -> String {
+    let bytes = Bytes.owned_with_capacity(1) catch { return "" }
+    defer bytes.drop()
+    bytes.push_byte(b) catch { return "" }
+    return bytes.to_str() catch { return "" }
+}
+
+@test("fmt_debug_str quotes empty and printable ASCII strings")
+fn fmt_debug_str_empty_and_ascii() {
+    assert_eq(fmt_debug_str(""), "\"\"")
+    assert_eq(fmt_debug_str("hello world"), "\"hello world\"")
+    assert_eq(fmt_debug_str(" ~"), "\" ~\"")
+}
+
+@test("fmt_debug_str escapes tabs, newlines, carriage returns, quotes, and backslashes")
+fn fmt_debug_str_standard_escapes() {
+    assert_eq(fmt_debug_str("\t"), "\"\\t\"")
+    assert_eq(fmt_debug_str("\n"), "\"\\n\"")
+    assert_eq(fmt_debug_str("\r"), "\"\\r\"")
+    assert_eq(fmt_debug_str("\""), "\"\\\"\"")
+    assert_eq(fmt_debug_str("\\"), "\"\\\\\"")
+    assert_eq(fmt_debug_str("a\tb\nc\rd\"e\\f"), "\"a\\tb\\nc\\rd\\\"e\\\\f\"")
+}
+
+@test("fmt_debug_str hex-escapes control bytes and DEL")
+fn fmt_debug_str_control_chars_and_del() {
+    assert_eq(fmt_debug_str(ascii_byte_str(1)), "\"\\x01\"")
+    assert_eq(fmt_debug_str(ascii_byte_str(7)), "\"\\x07\"")
+    assert_eq(fmt_debug_str(ascii_byte_str(8)), "\"\\x08\"")
+    assert_eq(fmt_debug_str(ascii_byte_str(11)), "\"\\x0b\"")
+    assert_eq(fmt_debug_str(ascii_byte_str(12)), "\"\\x0c\"")
+    assert_eq(fmt_debug_str(ascii_byte_str(27)), "\"\\x1b\"")
+    assert_eq(fmt_debug_str(ascii_byte_str(31)), "\"\\x1f\"")
+    assert_eq(fmt_debug_str(ascii_byte_str(127)), "\"\\x7f\"")
+    assert_eq(fmt_debug_str(ascii_byte_str(32)), "\" \"")
+    assert_eq(fmt_debug_str(ascii_byte_str(126)), "\"~\"")
+}
+
+@test("fmt_debug_str escapes embedded NUL bytes and preserves trailing data")
+fn fmt_debug_str_embedded_nul() {
+    assert_eq(fmt_debug_str("\0"), "\"\\x00\"")
+    assert_eq(fmt_debug_str("\0abc"), "\"\\x00abc\"")
+    assert_eq(fmt_debug_str("abc\0"), "\"abc\\x00\"")
+    assert_eq(fmt_debug_str("a\0b"), "\"a\\x00b\"")
+    assert_eq(fmt_debug_str("a\0\0b\nc\0\"\\"), "\"a\\x00\\x00b\\nc\\x00\\\"\\\\\"")
+    let long_input = "prefix\0猫雪\0suffix beyond inline cap!"
+    let long_expected = "\"prefix\\x00猫雪\\x00suffix beyond inline cap!\""
+    assert_eq(fmt_debug_str(long_input), long_expected)
+}
+
+@test("fmt_debug_str preserves raw UTF-8 non-ASCII bytes")
+fn fmt_debug_str_utf8_preserved() {
+    assert_eq(fmt_debug_str("猫"), "\"猫\"")
+    assert_eq(fmt_debug_str("café naïve 日本語 🚀"), "\"café naïve 日本語 🚀\"")
+    assert_eq(fmt_debug_str("猫\0狗\n\t\"\\"), "\"猫\\x00狗\\n\\t\\\"\\\\\"")
+}
+
+@test("fmt_debug_str handles large strings in linear time with paired quotes")
+fn fmt_debug_str_large_linear_time() {
+    let mut input_buf = Buf.with_capacity(8192)
+    let mut expected_buf = Buf.with_capacity(16384)
+    expected_buf.push_str("\"")
+    let mut i = 0
+    while i < 1024 {
+        input_buf.push_str("ab\0cd\n猫")
+        expected_buf.push_str("ab\\x00cd\\n猫")
+        i += 1
+    }
+    expected_buf.push_str("\"")
+    let input = input_buf.into_string()
+    let expected = expected_buf.into_string()
+    let actual = fmt_debug_str(input)
+    assert_eq(actual, expected)
+    let out_bytes = actual.as_bytes()
+    assert(out_bytes.len() >= 2)
+    assert(out_bytes[0] == 34)
+    assert(out_bytes[out_bytes.len() - 1] == 34)
+}
