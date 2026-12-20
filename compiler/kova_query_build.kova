@@ -608,6 +608,7 @@ fn qbuild_lower_pkg_cb(ctx: i64, in_ptr: *const DagBackendLowerInput, out_ptr: *
 // ── Package Discovery, DAG Registration & Cycle Detection ─────────────────────
 
 fn qbuild_register_file_from_disk(db: QueryDb, path: String) -> Result[(u32, String), String] {
+    let path = scan_normalize_path(path)
     if let Some(existing_fid) = db.file_by_path.get(path) {
         let _changed = db.refresh_file_from_disk(existing_fid)?
         return Ok((existing_fid, db.files.index_get(qdb_i64(existing_fid)).content))
@@ -677,7 +678,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
     let roots = scan_discover_search_roots(target_input, compiler_exe)
     defer roots.destroy()
 
-    let entry_abs = copy_string(roots.entry_file)
+    let entry_abs = scan_normalize_path(roots.entry_file)
     if str_eq(entry_abs, "") || !scan_file_exists(entry_abs) {
         return Err("cannot locate entry .kova file for '" + target_input + "'")
     }
@@ -703,7 +704,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
     let mut entry_pkg_name = ""
     let mut q_head: i64 = 0
     while q_head < queue.len() {
-        let cur_path = queue.index_get(q_head)
+        let cur_path = scan_normalize_path(queue.index_get(q_head))
         q_head += 1
         let (fid, content) = qbuild_register_file_from_disk(db, cur_path)?
         let hdr = scan_package_imports_detailed(content)
@@ -724,7 +725,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
                 }
                 let mut si: i64 = 0
                 while si < sibs.len() {
-                    let spath = copy_string(sibs.index_get(si))
+                    let spath = scan_normalize_path(sibs.index_get(si))
                     si += 1
                     if !visited.contains(spath) { let _ = visited.insert(spath, true); queue.push(spath) }
                 }
@@ -737,7 +738,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
                     scan_collect_pkg_siblings(cur_path, pname, include_tests, sibs)
                     let mut si: i64 = 0
                     while si < sibs.len() {
-                        let spath = copy_string(sibs.index_get(si))
+                        let spath = scan_normalize_path(sibs.index_get(si))
                         si += 1
                         if !visited.contains(spath) { let _ = visited.insert(spath, true); queue.push(spath) }
                     }
@@ -763,11 +764,16 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
             ii += 1
             if !vec_contains_str(drec.imports, imp) { drec.imports.push(imp) }
             let imp_key = copy_string(pname + "\n" + imp)
-            let resolved_files = DomainVec[String].with_capacity(4)
+            let mut resolved_files = DomainVec[String].with_capacity(4)
             defer resolved_files.destroy()
             let cur_dir = scan_path_dirname(cur_path)
             let same_package = scan_resolve_same_package_import(imp, cur_dir, pname, include_tests, resolved_files)
             let resolved = same_package || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
+            let mut ri: i64 = 0
+            while ri < resolved_files.len() {
+                resolved_files.index_set(ri, scan_normalize_path(resolved_files.index_get(ri)))
+                ri += 1
+            }
             if !resolved {
                 let header = scan_path_join(cur_dir, imp + ".bmeta")
                 if scan_file_exists(header) { resolved_files.push(header) }
@@ -802,7 +808,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
                             }
                             let mut di: i64 = 0
                             while di < demanded.len() {
-                                let dpath = copy_string(demanded.index_get(di))
+                                let dpath = scan_normalize_path(demanded.index_get(di))
                                 di += 1
                                 if !visited.contains(dpath) { let _ = visited.insert(dpath, true); queue.push(dpath) }
                             }
@@ -812,7 +818,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
                 if !handled_std {
                     let mut rfi: i64 = 0
                     while rfi < resolved_files.len() {
-                        let rcopy = copy_string(resolved_files.index_get(rfi))
+                        let rcopy = scan_normalize_path(resolved_files.index_get(rfi))
                         if rfi == 0 && !import_file_map.contains(imp_key) { let _ = import_file_map.insert(imp_key, rcopy) }
                         if !visited.contains(rcopy) { let _ = visited.insert(rcopy, true); queue.push(rcopy) }
                         rfi += 1
@@ -822,7 +828,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
                 let existing_pkg = db.pkgs.index_get(qdb_i64(existing_pid))
                 let mut efi: i64 = 0
                 while efi < existing_pkg.file_ids.len() {
-                    let epath = db.files.index_get(qdb_i64(existing_pkg.file_ids.index_get(efi))).path
+                    let epath = scan_normalize_path(db.files.index_get(qdb_i64(existing_pkg.file_ids.index_get(efi))).path)
                     efi += 1
                     if !starts_with(epath, "<sysroot>:") && !visited.contains(epath) {
                         let _ = visited.insert(epath, true)
