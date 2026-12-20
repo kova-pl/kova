@@ -66,22 +66,20 @@ trap 'exit 143' TERM
 cd -- "$work_dir"
 
 primary_diagnostic() {
-    awk '
-        /^error\[E[0-9]+\]:/ {
-            if (code != "") exit
-            code = substr($0, 7, index($0, "]") - 7)
-            next
-        }
-        code != "" && /^  --> .*\.kova:[1-9][0-9]*:[1-9][0-9]*$/ {
-            print code
-            exit
-        }
-        /\.kova:[1-9][0-9]*:[1-9][0-9]*: error\[E[0-9]+\]:/ {
-            match($0, /: error\[E[0-9]+\]:/)
-            print substr($0, RSTART + 8, RLENGTH - 10)
-            exit
-        }
-    ' "$1"
+    python3 - "$1" <<'PYJSON'
+import json
+import sys
+from pathlib import Path
+
+for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    try:
+        item = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if isinstance(item, dict) and item.get("code", "").startswith("E"):
+        print(item["code"])
+        break
+PYJSON
 }
 
 verify_marked_diagnostics() {
@@ -127,7 +125,24 @@ verify_stage1() {
     local skip_status=${6:-} compiler_flag=${7:-}
     local diagnostic_text=${8:-} marked_diagnostics=${9:-false}
     local label="${source#"$root_dir"/}" status=0 failed=0 primary
-    local command_line=("$stage1" "$command" "$source")
+    local run_source=$source
+    # Direct package-app fixtures must be checked alone. Kova resolves sibling
+    # files in a package directory, so running one negative fixture in the
+    # source tree merges all of the other package-app fixtures into the same
+    # compilation unit and hides the intended diagnostic.
+    if [[ $source == "$fixtures"/*.kova ]] && grep -Eq '^[[:space:]]*package[[:space:]]+app([[:space:]]|$)' "$source"; then
+        local isolated_dir="$work_dir/isolated/${source##*/}"
+        mkdir -p -- "$isolated_dir"
+        run_source="$isolated_dir/${source##*/}"
+        cp -- "$source" "$run_source"
+        if [[ -f ${source%.kova}.stdout ]]; then
+            cp -- "${source%.kova}.stdout" "${run_source%.kova}.stdout"
+        fi
+    fi
+    local command_line=("$stage1" "$command" "$run_source")
+    if [[ $command == check ]]; then
+        command_line+=(--format=agent)
+    fi
     if [[ -n $compiler_flag ]]; then
         label="$label ($compiler_flag)"
         command_line+=("$compiler_flag")
@@ -153,7 +168,11 @@ verify_stage1() {
         printf '  Stage-1 exit %d, expected %d\n' "$status" "$expected" >&2
         failed=1
     elif ((expected != 0)) && [[ -n $expected_code ]]; then
-        primary=$(primary_diagnostic stage1.stderr)
+        if [[ $command == check ]]; then
+            primary=$(primary_diagnostic stage1.stdout)
+        else
+            primary=$(primary_diagnostic stage1.stderr)
+        fi
         if [[ -z $primary || ( $expected_code != any && $primary != "$expected_code" ) ]]; then
             printf '  Stage-1 primary diagnostic %s, expected %s with a source span\n' \
                 "${primary:-missing}" "${expected_code/any/an error}" >&2
@@ -165,7 +184,7 @@ verify_stage1() {
         failed=1
     fi
 
-    if [[ -n $diagnostic_text ]] && ! grep -Fq -- "$diagnostic_text" stage1.stderr; then
+    if [[ -n $diagnostic_text ]] && ! grep -Fq -- "$diagnostic_text" stage1.stdout stage1.stderr; then
         printf '  Expected diagnostic text: %s\n' "$diagnostic_text" >&2
         failed=1
     fi
