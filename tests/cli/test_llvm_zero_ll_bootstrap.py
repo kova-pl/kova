@@ -40,7 +40,8 @@ def native_triple():
 class LlvmZeroLlBootstrap(CompilerTest):
     def setUp(self):
         self.trace = dict(
-            self.env, KOVA_LLVM_IR_TRACE="1", KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0", KEEL_CGU_COUNT="1",
+            self.env, KOVA_LLVM_IR_TRACE="1", KEEL_NO_CACHE="1", KEEL_FRONTEND_CACHE="0",
+            KEEL_CGU_CACHE="0", KEEL_CACHE_ACCEL="0", KEEL_CGU_COUNT="1",
         )
         self.source = self.directory / "scalar.kova"
         self.source.write_text("""\
