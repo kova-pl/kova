@@ -86,6 +86,18 @@ void kova_obs_install(uintptr_t cell, uint32_t elevated) {
     (void)elevated;
 }
 
+SEED_WEAK void kova_obs_manager(uint16_t kind, uint32_t loc, uint64_t arena,
+    uint64_t ledger, uint64_t bytes, uint8_t reason);
+void kova_obs_manager(uint16_t kind, uint32_t loc, uint64_t arena,
+    uint64_t ledger, uint64_t bytes, uint8_t reason) {
+    (void)kind;
+    (void)loc;
+    (void)arena;
+    (void)ledger;
+    (void)bytes;
+    (void)reason;
+}
+
 /* The ring uses this address to identify arena retirement events. */
 SEED_WEAK void keel_mem_warn_arena_bloat(uintptr_t label, int64_t used, int64_t live);
 void keel_mem_warn_arena_bloat(uintptr_t label, int64_t used, int64_t live) {
