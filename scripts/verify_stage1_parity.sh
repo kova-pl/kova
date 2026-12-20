@@ -133,7 +133,7 @@ verify_stage1() {
     # source tree merges all of the other package-app fixtures into the same
     # compilation unit and hides the intended diagnostic.
     if [[ $source == "$fixtures"/*.kova ]] && grep -Eq '^[[:space:]]*package[[:space:]]+app([[:space:]]|$)' "$source"; then
-        local isolated_dir="$work_dir/isolated"
+        local isolated_dir="$work_dir/isolated/${source##*/}"
         mkdir -p -- "$isolated_dir"
         run_source="$isolated_dir/${source##*/}"
         cp -- "$source" "$run_source"
