@@ -778,7 +778,7 @@ def stage1_keys(
         "stage0_digest": digest,
         "stage1_objects_action_key": f"kova-stage1-objects-v2-{platform}-{host}-{objects}",
         "stage1_harness_action_key": f"kova-stage1-harness-v2-{platform}-{host}-{compiler}-{harness}",
-        "runtime_core_action_key": f"kova-runtime-core-v1-{platform}-{host}-{compiler}-{runtime_core[:24]}",
+        "runtime_core_action_key": f"kova-runtime-core-v2-{platform}-{host}-{compiler}-{runtime_core[:24]}-{tree_hash(root, (), ('CMakeLists.txt',))[:16]}",
         "stage1_cas_action_key": f"{cas_prefix}{compiler}-{harness}",
         "stage1_cas_restore_prefix": cas_prefix,
     }
