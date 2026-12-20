@@ -151,7 +151,8 @@ bool PirLowerer::coerce_val(FnCtx& fctx, const PirVal& in, uint32_t dst_type_id,
         auto* arr_ty = llvm::cast<llvm::ArrayType>(in.v->getType());
         uint64_t arr_align = std::max<uint64_t>(
             8u, mod_.getDataLayout().getABITypeAlign(arr_ty).value());
-        const uint32_t align_tid = (in.type_id != CBPIR_NONE) ? in.type_id : dst_t->first;
+        const uint32_t align_tid =
+            (src_t && src_t->kind == CBPIR_TY_ARRAY) ? in.type_id : dst_t->first;
         if (align_tid != CBPIR_NONE) {
             PirTypeLayout arr_layout{};
             if (!types_.get_layout(align_tid, arr_layout, err)) return false;
@@ -792,6 +793,10 @@ bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lh
 bool PirLowerer::emit_intop(FnCtx& fctx, const CbpirInst& ins, const PirVal& a, const PirVal& b,
                             PirVal& out, std::string& err) {
     (void)fctx;
+    if (!a.v || !b.v || !a.v->getType()->isIntegerTy() || !b.v->getType()->isIntegerTy()) {
+        err = "cbpir: intop requires integer operands";
+        return false;
+    }
     const uint32_t kind = ins.op2;
     const bool is_uns = ((ins.flags & CBPIR_IF_UNSIGNED) != 0u) || types_.is_unsigned(a.type_id);
     llvm::Type* ty = a.v->getType();
@@ -811,10 +816,7 @@ bool PirLowerer::emit_intop(FnCtx& fctx, const CbpirInst& ins, const PirVal& a, 
     if (kind == CBPIR_INTOP_ROTL || kind == CBPIR_INTOP_ROTR) {
         auto iid = (kind == CBPIR_INTOP_ROTL) ? llvm::Intrinsic::fshl : llvm::Intrinsic::fshr;
         auto* fn = llvm::Intrinsic::getOrInsertDeclaration(&mod_, iid, {ty});
-        llvm::Value* shift = b.v;
-        if (shift && shift->getType() != ty && shift->getType()->isIntegerTy() && ty->isIntegerTy()) {
-            shift = builder_.CreateZExtOrTrunc(shift, ty);
-        }
+        llvm::Value* shift = (b.v->getType() == ty) ? b.v : builder_.CreateZExtOrTrunc(b.v, ty);
         out = {builder_.CreateCall(fn, {a.v, a.v, shift}), ins.type_id, 0};
         return true;
     }
@@ -1637,7 +1639,9 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
     case CBPIR_OP_INTOP: {
         PirVal a{}, b{};
         if (!eval_val(fctx, ins.op0, a, err)) return false;
+        if (is_block_terminated()) { out = {}; return true; }
         if (!eval_val(fctx, ins.op1, b, err)) return false;
+        if (is_block_terminated()) { out = {}; return true; }
         PirVal res{};
         if (!emit_intop(fctx, ins, a, b, res, err)) return false;
         record_ssa(res);

@@ -25,7 +25,7 @@ def extract_function_ir(ir: str, fn_suffix: str) -> str:
     return match.group(0)
 
 
-def extract_arr_slice_alloca_and_store(fn_ir: str, elem_count: int) -> tuple[str, int, int]:
+def extract_arr_slice_alloca_and_store(fn_ir: str, elem_count: int) -> tuple[str, int, int, str]:
     alloca_match = re.search(
         rf"(?m)^\s*(%arr\.slice[^\s=]*)\s*=\s*alloca\s+\[{elem_count} x [^\]]+\],\s*align\s+(\d+)\b",
         fn_ir,
@@ -38,10 +38,17 @@ def extract_arr_slice_alloca_and_store(fn_ir: str, elem_count: int) -> tuple[str
         rf"(?m)^\s*store\s+\[{elem_count} x [^\]]+\]\s+[^,\n]+,\s*ptr\s+{re.escape(slot_name)},\s*align\s+(\d+)\b",
         fn_ir,
     )
-    if store_match is None:
-        raise AssertionError(f"Could not find matching aggregate store to {slot_name} in:\n{fn_ir}")
-    store_align = int(store_match.group(1))
-    return slot_name, alloca_align, store_align
+    if store_match is not None:
+        return slot_name, alloca_align, int(store_match.group(1)), "store"
+    mem_match = re.search(
+        rf"(?m)^\s*call\s+void\s+@llvm\.mem(?:cpy|move|set)\.[a-z0-9.]+\(\s*ptr\s+align\s+(\d+)\s+{re.escape(slot_name)}\b",
+        fn_ir,
+    )
+    if mem_match is not None:
+        return slot_name, alloca_align, int(mem_match.group(1)), "memcpy"
+    raise AssertionError(
+        f"Could not find matching aggregate store or memory intrinsic to {slot_name} in:\n{fn_ir}"
+    )
 
 
 ROTATE_SOURCE = """\
@@ -77,6 +84,30 @@ pub fn rotl_u16_from_u64(v: u16, n: u64) -> u16 {
 
 pub fn rotr_u8_from_u32(v: u8, n: u32) -> u8 {
     return builtin.rotr(v, n)
+}
+
+pub fn method_rotl_u32_from_u8(v: u32, n: u8) -> u32 {
+    return v.rotl(n)
+}
+
+pub fn method_rotr_u64_from_u32(v: u64, n: u32) -> u64 {
+    return v.rotr(n)
+}
+
+pub fn method_rotl_u16_from_u64(v: u16, n: u64) -> u16 {
+    return v.rotl(n)
+}
+
+pub fn method_rotr_u8_from_u32(v: u8, n: u32) -> u8 {
+    return v.rotr(n)
+}
+
+pub fn rotl_diverging_rhs_all(v: u32, flag: bool) -> u32 {
+    return builtin.rotl(v, if flag { return 0x11223344 } else { return 0x22334455 })
+}
+
+pub fn rotl_diverging_rhs_partial(v: u32, early: bool) -> u32 {
+    return builtin.rotl(v, if early { return 0xDEADBEEF } else { 5 })
 }
 
 fn main() -> i64 {
@@ -118,6 +149,18 @@ fn main() -> i64 {
     let s3_u32: u32 = 3
     assert(rotr_u8_from_u32(u8_value, s3_u32) == 0x76)
 
+    // Method-form rotates ($intop.rotl / $intop.rotr) with cross-width shift counts
+    assert(method_rotl_u32_from_u8(u32_value, s5_u8) == 0x468ACF02)
+    assert(method_rotr_u64_from_u32(u64_value, s7_u32) == 0xDE02468ACF13579B)
+    assert(method_rotl_u16_from_u64(u16_value, s4_u64) == 0x2341)
+    assert(method_rotr_u8_from_u32(u8_value, s3_u32) == 0x76)
+
+    // Diverging subexpressions in rotate operands
+    assert(rotl_diverging_rhs_all(u32_value, true) == 0x11223344)
+    assert(rotl_diverging_rhs_all(u32_value, false) == 0x22334455)
+    assert(rotl_diverging_rhs_partial(u32_value, true) == 0xDEADBEEF)
+    assert(rotl_diverging_rhs_partial(u32_value, false) == 0x468ACF02)
+
     return 0
 }
 """
@@ -134,6 +177,19 @@ struct Aligned32 {
 @repr(align: 64)
 struct Aligned64 {
     value: i64,
+}
+
+fn read_aligned64_single_slice(s: []Aligned64) -> i64 {
+    assert_eq(s.len(), 1)
+    assert_eq(builtin.lossy_to[i64](builtin.addr(s.as_ptr())) % 64, 0)
+    return s[0].value
+}
+
+fn write_aligned64_single_slice(s: []mut Aligned64) -> i64 {
+    assert_eq(s.len(), 1)
+    assert_eq(builtin.lossy_to[i64](builtin.addr(s.as_ptr())) % 64, 0)
+    s[0] = Aligned64 { value: 777 }
+    return s[0].value
 }
 
 fn read_aligned64_slice(s: []Aligned64) -> i64 {
@@ -176,6 +232,16 @@ fn write_u8_slice(s: []mut u8) -> i64 {
     return builtin.lossy_to[i64](s[0]) + builtin.lossy_to[i64](s[3])
 }
 
+pub fn coerce_aligned64_single_readonly() -> i64 {
+    let arr: [1]Aligned64 = [Aligned64 { value: 64 }]
+    return read_aligned64_single_slice(arr)
+}
+
+pub fn coerce_aligned64_single_mut() -> i64 {
+    let mut arr: [1]Aligned64 = [Aligned64 { value: 1 }]
+    return write_aligned64_single_slice(arr)
+}
+
 pub fn coerce_aligned64_readonly() -> i64 {
     let arr: [2]Aligned64 = [Aligned64 { value: 19 }, Aligned64 { value: 23 }]
     return read_aligned64_slice(arr)
@@ -202,6 +268,8 @@ pub fn coerce_u8_mut() -> i64 {
 }
 
 fn main() -> i64 {
+    assert_eq(coerce_aligned64_single_readonly(), 64)
+    assert_eq(coerce_aligned64_single_mut(), 777)
     assert_eq(coerce_aligned64_readonly(), 42)
     assert_eq(coerce_aligned64_mut(), 333)
     assert_eq(coerce_aligned32_mut(), 77)
@@ -220,11 +288,14 @@ class R37LlvmLoweringTests(unittest.TestCase):
     def _env(self) -> dict[str, str]:
         env = os.environ.copy()
         env["KOVA_NO_DAEMON"] = "1"
-        env["KOVA_HOME"] = str(self.tmp / "home")
+        env["KOVA_NO_CACHE"] = "1"
+        env["KEEL_GLOBAL_CACHE_DIR"] = str(self.tmp / "cache")
         return env
 
     def build(self, source: str, flags: tuple[str, ...], name: str) -> Path:
-        src = self.tmp / f"{name}.kova"
+        src_dir = self.tmp / f"{name}_build"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        src = src_dir / f"{name}.kova"
         src.write_text(source, encoding="utf-8")
         exe_suffix = ".exe" if os.name == "nt" else ""
         exe = self.tmp / f"{name}_{'_'.join(f.strip('-') for f in flags)}{exe_suffix}"
@@ -233,6 +304,7 @@ class R37LlvmLoweringTests(unittest.TestCase):
             [str(KOVA), "build", *flags, str(src), "-o", str(exe), f"--global-cache-dir={cache}"],
             capture_output=True,
             text=True,
+            cwd=src_dir,
             env=self._env(),
             timeout=240,
         )
@@ -244,12 +316,24 @@ class R37LlvmLoweringTests(unittest.TestCase):
         return exe
 
     def emit_llvm(self, source: str, name: str, opt: str = "--opt=0") -> str:
-        src = self.tmp / f"{name}_ir.kova"
+        src_dir = self.tmp / f"{name}_ir"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        src = src_dir / f"{name}.kova"
         src.write_text(source, encoding="utf-8")
+        cache = self.tmp / "cache"
         result = subprocess.run(
-            [str(KOVA), "check", str(src), "--backend=llvm", "--emit-llvm", opt],
+            [
+                str(KOVA),
+                "check",
+                str(src),
+                "--backend=llvm",
+                "--emit-llvm",
+                opt,
+                f"--global-cache-dir={cache}",
+            ],
             capture_output=True,
             text=True,
+            cwd=src_dir,
             env=self._env(),
             timeout=240,
         )
@@ -281,6 +365,10 @@ class R37LlvmLoweringTests(unittest.TestCase):
             ("rotl_u64_from_u8", "fshl", "i64"),
             ("rotl_u16_from_u64", "fshl", "i16"),
             ("rotr_u8_from_u32", "fshr", "i8"),
+            ("method_rotl_u32_from_u8", "fshl", "i32"),
+            ("method_rotr_u64_from_u32", "fshr", "i64"),
+            ("method_rotl_u16_from_u64", "fshl", "i16"),
+            ("method_rotr_u8_from_u32", "fshr", "i8"),
         )
         for fn_name, intrinsic, ty in expected_calls:
             with self.subTest(fn=fn_name):
@@ -299,16 +387,25 @@ class R37LlvmLoweringTests(unittest.TestCase):
 
         ir = self.emit_llvm(ARRAY_SLICE_ALIGN_SOURCE, name="array_slice_align")
 
-        for fn_name, count, expected_align in (
-            ("coerce_aligned64_readonly", 2, 64),
-            ("coerce_aligned64_mut", 2, 64),
-            ("coerce_aligned32_mut", 2, 32),
-            ("coerce_u128_mut", 2, 16),
-            ("coerce_u8_mut", 4, 8),
+        for fn_name, count, expected_align, expected_init_kind in (
+            ("coerce_aligned64_single_readonly", 1, 64, "store"),
+            ("coerce_aligned64_single_mut", 1, 64, "store"),
+            ("coerce_aligned64_readonly", 2, 64, "memcpy"),
+            ("coerce_aligned64_mut", 2, 64, "memcpy"),
+            ("coerce_aligned32_mut", 2, 32, "store"),
+            ("coerce_u128_mut", 2, 16, "store"),
+            ("coerce_u8_mut", 4, 8, "store"),
         ):
             with self.subTest(fn=fn_name):
                 fn_ir = extract_function_ir(ir, fn_name)
-                _, alloca_align, store_align = extract_arr_slice_alloca_and_store(fn_ir, count)
+                _, alloca_align, store_align, init_kind = extract_arr_slice_alloca_and_store(
+                    fn_ir, count
+                )
+                self.assertEqual(
+                    init_kind,
+                    expected_init_kind,
+                    f"expected {expected_init_kind} init for {fn_name}, got {init_kind} in:\n{fn_ir}",
+                )
                 self.assertEqual(
                     alloca_align,
                     store_align,
