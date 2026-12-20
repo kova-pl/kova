@@ -149,8 +149,16 @@ bool PirLowerer::coerce_val(FnCtx& fctx, const PirVal& in, uint32_t dst_type_id,
     if (in.v->getType()->isArrayTy() && dst_t &&
         (dst_t->kind == CBPIR_TY_SLICE || dst_t->kind == CBPIR_TY_SLICE_MUT)) {
         auto* arr_ty = llvm::cast<llvm::ArrayType>(in.v->getType());
-        auto* slot = create_entry_alloca(fctx, arr_ty, 8, "arr.slice");
-        builder_.CreateAlignedStore(in.v, slot, llvm::Align(8));
+        uint64_t arr_align = std::max<uint64_t>(
+            8u, mod_.getDataLayout().getABITypeAlign(arr_ty).value());
+        const uint32_t align_tid = (in.type_id != CBPIR_NONE) ? in.type_id : dst_t->first;
+        if (align_tid != CBPIR_NONE) {
+            PirTypeLayout arr_layout{};
+            if (!types_.get_layout(align_tid, arr_layout, err)) return false;
+            arr_align = std::max<uint64_t>(arr_align, arr_layout.align);
+        }
+        auto* slot = create_entry_alloca(fctx, arr_ty, arr_align, "arr.slice");
+        builder_.CreateAlignedStore(in.v, slot, llvm::Align(arr_align));
         llvm::Value* sl = llvm::Constant::getNullValue(dst_ty);
         sl = builder_.CreateInsertValue(sl, slot, {0u});
         sl = builder_.CreateInsertValue(sl, llvm::ConstantInt::get(types_.word_type(), arr_ty->getNumElements()), {1u});
@@ -803,7 +811,11 @@ bool PirLowerer::emit_intop(FnCtx& fctx, const CbpirInst& ins, const PirVal& a, 
     if (kind == CBPIR_INTOP_ROTL || kind == CBPIR_INTOP_ROTR) {
         auto iid = (kind == CBPIR_INTOP_ROTL) ? llvm::Intrinsic::fshl : llvm::Intrinsic::fshr;
         auto* fn = llvm::Intrinsic::getOrInsertDeclaration(&mod_, iid, {ty});
-        out = {builder_.CreateCall(fn, {a.v, a.v, b.v}), ins.type_id, 0};
+        llvm::Value* shift = b.v;
+        if (shift && shift->getType() != ty && shift->getType()->isIntegerTy() && ty->isIntegerTy()) {
+            shift = builder_.CreateZExtOrTrunc(shift, ty);
+        }
+        out = {builder_.CreateCall(fn, {a.v, a.v, shift}), ins.type_id, 0};
         return true;
     }
     if (kind == CBPIR_INTOP_SATURATING_ADD || kind == CBPIR_INTOP_SATURATING_SUB) {
