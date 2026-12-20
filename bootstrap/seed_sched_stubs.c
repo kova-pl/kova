@@ -119,6 +119,12 @@ int32_t kova_select_arm_stackless(const void* arms, size_t count, void* cancel, 
     abort();
 }
 
+int32_t kova_select_finish_stackless(void* state, void* op, size_t* winner_out,
+                                     bool timed_out, bool canceled) {
+    (void)state; (void)op; (void)winner_out; (void)timed_out; (void)canceled;
+    abort();
+}
+
 keel_sl_sched_t* keel_sl_sched_create(size_t workers, size_t limit) {
     (void)workers; (void)limit;
     abort();
