@@ -326,7 +326,8 @@ with Path(sys.argv[3]).open(encoding="utf-8") as portable:
             signature = line.split(" #", 1)[0]
             # C bool carries one bit on all seed hosts. Other extensions
             # and by-value aggregates can depend on the original C ABI.
-            signature = re.sub(r"\b(?:zeroext i1|i1 zeroext)\b", "i1", signature)
+            signature = re.sub(r"\bzeroext i1\b", "i1", signature)
+            signature = re.sub(r"\bi1(?: noundef)? zeroext\b", "i1", signature)
             if re.search(r"\b(byval|sret|inalloca|signext|zeroext)\b|[%{}\[\]]", signature):
                 sys.exit(f"error: target-dependent seed declaration: {line}")
 PYTHON
