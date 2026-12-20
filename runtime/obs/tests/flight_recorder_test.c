@@ -11,6 +11,8 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
+#include "keel/runtime/rt_core.h"
+
 void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
     (void)kind;
     (void)msg;
