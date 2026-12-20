@@ -132,16 +132,12 @@ pub fn flat_cas_store_get(store: FlatCasStore, key: String) -> Option[DomainByte
         flat_cas_set_counters(store, counts)
         return None
     }
-    let mut entry = store.slots.index_get(index)
+    let entry = store.slots.index_get(index)
     let cloned = entry.blob.slice_owned(0, entry.blob.len()) catch {
         counts.misses += 1
         flat_cas_set_counters(store, counts)
         return None
     }
-    counts.stamp += 1
-    entry.last_used = counts.stamp
-    let mut slots = store.slots
-    slots.index_set(index, entry)
     counts.hits += 1
     flat_cas_set_counters(store, counts)
     return Some(cloned)
@@ -161,7 +157,12 @@ pub fn flat_cas_store_put(store: FlatCasStore, key: String, blob: DomainBytes) -
     let size = copy.len()
     let existing = flat_cas_find(store, key)
     if existing >= 0 {
-        let mut old = store.slots.index_get(existing)
+        let mut slots = store.slots
+        let Some(move old) = slots.remove(existing) else {
+            copy.drop()
+            flat_cas_set_counters(store, counts)
+            return false
+        }
         let old_size = old.blob.len()
         let old_key = old.key
         counts.bytes_used -= old_size
@@ -169,8 +170,7 @@ pub fn flat_cas_store_put(store: FlatCasStore, key: String, blob: DomainBytes) -
         counts.stamp += 1
         let updated = FlatCasEntry { key: old_key, blob: copy, last_used: counts.stamp }
         counts.bytes_used += size
-        let mut slots = store.slots
-        slots.index_set(existing, updated)
+        slots.push(updated)
         flat_cas_set_counters(store, counts)
         return true
     }
@@ -199,13 +199,10 @@ pub fn flat_cas_store_stats(store: FlatCasStore) -> FlatCasStats {
 
 pub fn flat_cas_store_clear(store: FlatCasStore) {
     let mut slots = store.slots
-    let mut i: i64 = 0
-    while i < slots.len() {
-        let entry = slots.index_get(i)
+    while !slots.is_empty() {
+        let Some(move entry) = slots.pop() else { break }
         entry.blob.drop()
-        i += 1
     }
-    slots.clear()
     let mut counts = flat_cas_counters(store)
     counts.bytes_used = 0
     flat_cas_set_counters(store, counts)
