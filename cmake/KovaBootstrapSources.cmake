@@ -817,6 +817,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             "KEEL_BACKEND_RSP=${_keel_bootstrap_link_rsp}"
             "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
             "$<$<CONFIG:Debug>:KEEL_CGU_JOBS=1>"
+            "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1"
             ${_keel_seed_worker_env}
         COMPILE ${_keel_stage1_bootstrap_command} build "${_keel_bootstrap_entry}"
             --self-link ${_keel_seed_context_option}
