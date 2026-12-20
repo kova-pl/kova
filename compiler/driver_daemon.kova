@@ -13,6 +13,7 @@ import std.collections.{Vec}
 import daemon_worker
 import daemon_session
 import daemon_scheduler
+import daemon_flat_cas
 import driver_cli
 import driver_daemon_query
 import driver_stdio
@@ -154,6 +155,19 @@ fn daemon_connect(sock: String, digest: String, timeout: i64) -> i32 {
     return -1
 }
 
+fn daemon_status_add_query_memory(base: String, workspaces: DomainVec[WorkspaceDb]) -> String {
+    let memory = daemon_query_memory_stats_json(workspaces)
+    if str_len(base) < 2 || str_len(memory) < 2 { return base }
+    return str_slice(base, 0, str_len(base) - 1) + "," + str_slice(memory, 1, str_len(memory))
+}
+
+fn daemon_trim_query_memory(workspaces: DomainVec[WorkspaceDb], now_ns: i64) {
+    if !workspaces.is_empty() {
+        flat_cas_store_clear(workspaces.index_get(0).flat_cas)
+    }
+    let _ = workspace_dehydrate_idle(workspaces, now_ns)
+}
+
 fn daemon_rpc(sock_path: String, request_json: String, connect_ms: i64, io_ms: i64) -> Result[String, String] {
     let fd = daemon_connect(sock_path, daemon_compiler_digest(daemon_compiler_executable("")), connect_ms)
     if fd < 0 { return Err("cannot connect to kova daemon at " + sock_path) }
@@ -227,7 +241,9 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
     if req.op == "status" {
         let uptime = daemon_now_ms() - start_ms
         let qstatus = daemon_query_status(if workspaces.is_empty() { query_state } else { workspaces.index_get(workspaces.len() - 1).state })
-        let base = daemon_encode_status_response_with_query(pid, sock_path, compiler_digest, uptime, requests_served, idle_ttl_ms, sessions, qstatus)
+        let base = daemon_status_add_query_memory(
+            daemon_encode_status_response_with_query(pid, sock_path, compiler_digest, uptime, requests_served, idle_ttl_ms, sessions, qstatus),
+            workspaces)
         let resp = scheduler_status(pool, session_status(watches, base))
         let _ = daemon_send_frame(client_fd, resp, daemon_deadline_ms(5000))
         return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
@@ -273,7 +289,7 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
         }
         requests_served += 1
         last_activity_ms = daemon_now_ms()
-        let encoded = workspace_query(server_arena, workspaces, compiler_exe, req)
+        let encoded = workspace_query(workspaces, compiler_exe, req)
         last_activity_ms = daemon_now_ms()
         let _ = daemon_send_frame(client_fd, encoded, daemon_deadline_ms(300000))
         return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
@@ -330,6 +346,7 @@ fn driver_daemon_serve(ready_fd: i32, sock_override: String, idle_secs: i64,
         defer {
             for ws in workspaces { workspace_drop(ws) }
             workspaces.drop()
+            flat_cas_global_clear()
         }
 
         let pid = unsafe { keel_rt_host_get_pid() }
@@ -351,8 +368,13 @@ fn driver_daemon_serve(ready_fd: i32, sock_override: String, idle_secs: i64,
             if idle_ttl_ms > 0 && sessions.is_empty() && now_ms - last_activity_ms >= idle_ttl_ms {
                 break
             }
-            if pool.jobs.is_empty() && sessions.len() == 0 && host_daemon_rss_exceeded() {
-                break
+            let now_ns = unsafe { keel_monotonic_now_ns() }
+            let _ = workspace_dehydrate_idle(workspaces, now_ns)
+            if host_daemon_rss_exceeded() {
+                daemon_trim_query_memory(workspaces, now_ns)
+                if pool.jobs.is_empty() && sessions.len() == 0 {
+                    break
+                }
             }
             let tick = ArenaMgr.unbounded()
             let incoming = with (mem: tick) {
