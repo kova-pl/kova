@@ -367,10 +367,34 @@ fn check_int_overflow_rules(mut errs: ValidationErrors, path: String, below_i64_
     }
 }
 
+fn float_ge_i64(value: f64, bound: i64) -> bool {
+    if !(value == value) { return false }
+    if value < -9223372036854775808.0 { return false }
+    if value >= 9223372036854775808.0 { return true }
+    let trunc = builtin.lossy_to[i64](value)
+    let trunc_f = builtin.lossy_to[f64](trunc)
+    if value < trunc_f {
+        return trunc > bound
+    }
+    return trunc >= bound
+}
+
+fn float_le_i64(value: f64, bound: i64) -> bool {
+    if !(value == value) { return false }
+    if value < -9223372036854775808.0 { return true }
+    if value >= 9223372036854775808.0 { return false }
+    let trunc = builtin.lossy_to[i64](value)
+    let trunc_f = builtin.lossy_to[f64](trunc)
+    if value > trunc_f {
+        return trunc < bound
+    }
+    return trunc <= bound
+}
+
 fn check_float_rules(mut errs: ValidationErrors, path: String, value: f64, rule: validate) -> void {
     match rule.min {
         Some(mn) => {
-            if !(value >= builtin.lossy_to[f64](mn)) {
+            if !float_ge_i64(value, mn) {
                 errs.add(path, "min", pick_msg(rule.msg, "must be at least " + val_i64_str(mn)))
             }
         },
@@ -378,8 +402,30 @@ fn check_float_rules(mut errs: ValidationErrors, path: String, value: f64, rule:
     }
     match rule.max {
         Some(mx) => {
-            if !(value <= builtin.lossy_to[f64](mx)) {
+            if !float_le_i64(value, mx) {
                 errs.add(path, "max", pick_msg(rule.msg, "must be at most " + val_i64_str(mx)))
+            }
+        },
+        None => {},
+    }
+}
+
+fn check_vec_len_rules(mut errs: ValidationErrors, path: String, vlen: i64, rule: validate) -> void {
+    if rule.non_empty && vlen == 0 {
+        errs.add(path, "non_empty", pick_msg(rule.msg, "must not be empty"))
+    }
+    match rule.min_len {
+        Some(ml) => {
+            if vlen < ml {
+                errs.add(path, "min_len", pick_msg(rule.msg, "must contain at least " + val_i64_str(ml) + " items"))
+            }
+        },
+        None => {},
+    }
+    match rule.max_len {
+        Some(mx) => {
+            if vlen > mx {
+                errs.add(path, "max_len", pick_msg(rule.msg, "must contain at most " + val_i64_str(mx) + " items"))
             }
         },
         None => {},
@@ -417,7 +463,11 @@ pub fn validate_struct_fields[T](val: T) -> Result[void, ValidationErrors] {
             comptime if (f.attr[validate]() ?? EMPTY_VALIDATE).min_len != None ||
                 (f.attr[validate]() ?? EMPTY_VALIDATE).max_len != None ||
                 (f.attr[validate]() ?? EMPTY_VALIDATE).non_empty {
-                comptime if (!f.is_optional && !f.is_string && !f.is_vec) || (f.is_optional && !f.inner_is_string) {
+                comptime if f.is_optional {
+                    comptime if !f.inner_is_string && meta.type_name[f.Element]() != "Vec" {
+                        meta.compile_error("`@validate` length rule requires a `String` or `Vec` field, got `" + f.type_name + "` on field `" + f.name + "`")
+                    }
+                } else comptime if !f.is_string && !f.is_vec {
                     meta.compile_error("`@validate` length rule requires a `String` or `Vec` field, got `" + f.type_name + "` on field `" + f.name + "`")
                 }
             }
@@ -453,6 +503,21 @@ pub fn validate_struct_fields[T](val: T) -> Result[void, ValidationErrors] {
                                     }
                                 },
                             }
+                        } else comptime if meta.type_name[f.Element]() == "Vec" {
+                            let __vlen = __inner.len()
+                            check_vec_len_rules(mut errs, f.name, __vlen, __rule)
+                            comptime if (f.attr[validate]() ?? EMPTY_VALIDATE).nested {
+                                let mut __vi: i64 = 0
+                                while __vi < __vlen {
+                                    match __inner.index_get(__vi).validate() {
+                                        Ok(_) => {},
+                                        Err(move __child) => {
+                                            errs.push_nested(f.name + "[" + val_i64_str(__vi) + "]", move __child)
+                                        },
+                                    }
+                                    __vi += 1
+                                }
+                            }
                         } else comptime if f.inner_is_struct && (f.attr[validate]() ?? EMPTY_VALIDATE).nested {
                             match __inner.validate() {
                                 Ok(_) => {},
@@ -484,25 +549,7 @@ pub fn validate_struct_fields[T](val: T) -> Result[void, ValidationErrors] {
                 }
             } else comptime if f.is_vec {
                 let __vlen = f.get(val).len()
-                if __rule.non_empty && __vlen == 0 {
-                    errs.add(f.name, "non_empty", pick_msg(__rule.msg, "must not be empty"))
-                }
-                match __rule.min_len {
-                    Some(__ml) => {
-                        if __vlen < __ml {
-                            errs.add(f.name, "min_len", pick_msg(__rule.msg, "must contain at least " + val_i64_str(__ml) + " items"))
-                        }
-                    },
-                    None => {},
-                }
-                match __rule.max_len {
-                    Some(__mx) => {
-                        if __vlen > __mx {
-                            errs.add(f.name, "max_len", pick_msg(__rule.msg, "must contain at most " + val_i64_str(__mx) + " items"))
-                        }
-                    },
-                    None => {},
-                }
+                check_vec_len_rules(mut errs, f.name, __vlen, __rule)
                 comptime if (f.attr[validate]() ?? EMPTY_VALIDATE).nested {
                     let mut __vi: i64 = 0
                     while __vi < __vlen {
