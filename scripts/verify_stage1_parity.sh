@@ -66,22 +66,20 @@ trap 'exit 143' TERM
 cd -- "$work_dir"
 
 primary_diagnostic() {
-    awk '
-        /^error\[E[0-9]+\]:/ {
-            if (code != "") exit
-            code = substr($0, 7, index($0, "]") - 7)
-            next
-        }
-        code != "" && /^  --> .*\.kova:[1-9][0-9]*:[1-9][0-9]*$/ {
-            print code
-            exit
-        }
-        /\.kova:[1-9][0-9]*:[1-9][0-9]*: error\[E[0-9]+\]:/ {
-            match($0, /: error\[E[0-9]+\]:/)
-            print substr($0, RSTART + 8, RLENGTH - 10)
-            exit
-        }
-    ' "$1"
+    python3 - "$1" <<'PYJSON'
+import json
+import sys
+from pathlib import Path
+
+for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    try:
+        item = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if isinstance(item, dict) and item.get("code", "").startswith("E"):
+        print(item["code"])
+        break
+PYJSON
 }
 
 verify_marked_diagnostics() {
@@ -142,6 +140,9 @@ verify_stage1() {
         fi
     fi
     local command_line=("$stage1" "$command" "$run_source")
+    if [[ $command == check ]]; then
+        command_line+=(--format=agent)
+    fi
     if [[ -n $compiler_flag ]]; then
         label="$label ($compiler_flag)"
         command_line+=("$compiler_flag")
@@ -179,7 +180,7 @@ verify_stage1() {
         failed=1
     fi
 
-    if [[ -n $diagnostic_text ]] && ! grep -Fq -- "$diagnostic_text" stage1.stderr; then
+    if [[ -n $diagnostic_text ]] && ! grep -Fq -- "$diagnostic_text" stage1.stdout stage1.stderr; then
         printf '  Expected diagnostic text: %s\n' "$diagnostic_text" >&2
         failed=1
     fi
