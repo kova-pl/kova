@@ -35,7 +35,7 @@ def strip_stage0_unsupported_annotations(text):
     # These annotations are introduced after the v0.5.0 seed. They may be
     # indented inside an impl and their arguments may span lines or contain
     # balanced parentheses, so a line-oriented regular expression is unsafe.
-    unsupported = {"doc", "callback_sync", "experimental", "internal", "scoped"}
+    unsupported = {"doc", "callback_send", "callback_sync", "experimental", "internal", "scoped"}
     leading = re.compile(r"(?m)^[ \t]*@([A-Za-z_]\w*)")
     removals = []
     search_from = 0

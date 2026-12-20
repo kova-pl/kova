@@ -24,6 +24,7 @@ def test_stage0_strips_indented_multiline_metadata_annotations():
     @doc("nested (parentheses)",
          "continued")
     @callback_sync
+    @callback_send
     @experimental(reason: "future")
     @inline
     fn run(self) {}
