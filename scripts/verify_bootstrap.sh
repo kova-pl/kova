@@ -47,11 +47,11 @@ with TemporaryDirectory(prefix="keel-seed-recovery-") as temp:
     for name in ("extract_bootstrap_seed.sh", "verify_bootstrap.sh", "fetch_bootstrap_seeds.py"):
         shutil.copy2(Path(source_root) / "scripts" / name, scripts)
 
-    seed = bootstrap / "stage1_seed.kir"
+    seed = bootstrap / "stage1_seed.cbpir"
     bitcode = bootstrap / "stage1_seed.bc"
     manifest = bootstrap / "SEED_MANIFEST.txt"
-    previous = root / "previous.kir"
-    candidate = root / "candidate.kir"
+    previous = root / "previous.cbpir"
+    candidate = root / "candidate.cbpir"
     previous_bc = root / "previous.bc"
     previous_bc.write_bytes(b"previous bitcode\n")
     candidate_bc = root / "candidate.bc"
@@ -84,7 +84,7 @@ replace = os.replace
 
 def replace_with_fault(source, target):
     source, target = Path(source), Path(target)
-    candidate = (target.name in ("stage1_seed.kir", "stage1_seed.bc", "SEED_MANIFEST.txt")
+    candidate = (target.name in ("stage1_seed.cbpir", "stage1_seed.bc", "SEED_MANIFEST.txt")
                  and source.name != ".seed-publication.restore")
     if candidate and source.parent != target.parent:
         raise OSError("candidate is outside the target directory")
@@ -151,7 +151,7 @@ if fault == "checksum":
 #!/bin/sh
 set -eu
 root=$(dirname "$0")
-cmp "$root/previous.kir" "$root/bootstrap/stage1_seed.kir"
+cmp "$root/previous.cbpir" "$root/bootstrap/stage1_seed.cbpir"
 cmp "$root/previous.bc" "$root/bootstrap/stage1_seed.bc"
 cmp "$root/previous-manifest.txt" "$root/bootstrap/SEED_MANIFEST.txt"
 exit 42
@@ -167,7 +167,7 @@ exit 42
     if publish_candidate() != digest or seed.read_bytes() != candidate.read_bytes():
         raise SystemExit("retry did not publish the candidate seed")
     fields = dict(line.split("=", 1) for line in manifest.read_text().splitlines())
-    if (fields["seed_sha256"], fields["seed_bytes"], fields["base_commit"]) != (
+    if (fields["cbpir_sha256"], fields["cbpir_bytes"], fields["base_commit"]) != (
         digest, str(candidate.stat().st_size), "1" * 40
     ):
         raise SystemExit("retry published incorrect seed metadata")

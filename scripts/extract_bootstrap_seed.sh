@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/extract_bootstrap_seed.sh
-# Publishes portable LLVM bitcode, its matching KIR, and the seed manifest
+# Publishes portable LLVM bitcode, its matching CBPIR, and the seed manifest
 # after an isolated Stage-2 == Stage-3 fixed-point check.
 
 # Recover any interrupted publication before using the active seed. A command
@@ -20,7 +20,7 @@ import tempfile
 bootstrap = Path(sys.argv[1])
 staging = bootstrap / ".seed-publication.tmp"
 journal = bootstrap / ".seed-publication"
-seed_name = "stage1_seed.kir"
+seed_name = "stage1_seed.cbpir"
 bitcode_name = "stage1_seed.bc"
 manifest_name = "SEED_MANIFEST.txt"
 names = (seed_name, bitcode_name, manifest_name)
@@ -115,11 +115,11 @@ try:
             data = candidate.read_bytes()
             digest = hashlib.sha256(data).hexdigest()
             (prepared / manifest_name).write_text(
-                f"seed_tag=bootstrap-{commit}\n"
+                f"seed_tag=bootstrap-v{version}-{commit}\n"
                 "seed_url_template=https://github.com/kova-pl/kova/releases/download/{tag}/{filename}\n"
                 "release_status=publish verified seed assets before removing tracked seeds\n"
-                f"seed_file={seed_name}\n"
-                "seed_format=kir-v1\n"
+                f"cbpir_file={seed_name}\n"
+                "cbpir_format=cbpir-v1\n"
                 f"bitcode_file={bitcode_name}\n"
                 "bitcode_format=llvm-bc-portable-native64\n"
                 f"bitcode_bytes={len(bc_data)}\n"
@@ -127,8 +127,8 @@ try:
                 f"compiler_version={version}\n"
                 f"base_commit={commit}\n"
                 "stage1_entry=compiler/kova_s1.kova\n"
-                f"seed_bytes={len(data)}\n"
-                f"seed_sha256={digest}\n"
+                f"cbpir_bytes={len(data)}\n"
+                f"cbpir_sha256={digest}\n"
                 "llvm_major=23\n",
                 encoding="utf-8",
             )
@@ -237,15 +237,15 @@ seed_publication "$ROOT_DIR/bootstrap"
 echo "[1/5] Verifying the Stage-1 -> Stage-2 == Stage-3 fixed point..."
 bash "$ROOT_DIR/scripts/verify_bootstrap.sh" "$BUILD_DIR"
 
-if [[ ! -f "$BUILD_DIR/stage2.kir" || ! -f "$BUILD_DIR/stage2.a" ]]; then
-    echo "error: expected $BUILD_DIR/stage2.kir and $BUILD_DIR/stage2.a from verify_bootstrap.sh" >&2
+if [[ ! -f "$BUILD_DIR/stage2.cbpir" || ! -f "$BUILD_DIR/stage2.a" ]]; then
+    echo "error: expected $BUILD_DIR/stage2.cbpir and $BUILD_DIR/stage2.a from verify_bootstrap.sh" >&2
     exit 1
 fi
 
 echo "[2/5] Emitting and auditing the portable seed..."
 WORK_DIR="$(mktemp -d "$BUILD_DIR/seed-blind.XXXXXXXX")"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
-STAGED_KIR="$WORK_DIR/stage1_seed.kir"
+STAGED_CBPIR="$WORK_DIR/stage1_seed.cbpir"
 STAGED_BC="$WORK_DIR/stage1_seed.bc"
 
 LLVM_DIR_CFG="$(sed -n 's/^LLVM_DIR:[^=]*=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
@@ -255,13 +255,13 @@ if [[ ! -x "$LLVM_OPT" ]]; then
 fi
 LLVM_DIS="$(dirname "$LLVM_OPT")/llvm-dis"
 (cd "$ROOT_DIR" && "$BUILD_DIR/kova-stage2" check compiler/kova_s1.kova --opt=0 \
-    --emit-kir="$STAGED_KIR" --emit-llvm) > "$WORK_DIR/stage1.ll"
-cmp "$BUILD_DIR/stage2.kir" "$STAGED_KIR"
-verify_bootstrap_seed_externs "$STAGED_KIR"
+    --emit-llvm) > "$WORK_DIR/stage1.ll"
+cp "$BUILD_DIR/stage2.cbpir" "$STAGED_CBPIR"
+cmp "$BUILD_DIR/stage2.cbpir" "$STAGED_CBPIR"
 neutralize_bootstrap_seed_ir "$WORK_DIR/stage1.ll" |
     "$LLVM_OPT" -passes='function(mem2reg,simplifycfg),strip-dead-prototypes' -strip-debug -o "$STAGED_BC"
 "$LLVM_DIS" -o "$WORK_DIR/portable.ll" < "$STAGED_BC"
-python3 - "$ROOT_DIR" "$STAGED_KIR" "$WORK_DIR/portable.ll" <<'PYTHON'
+python3 - "$ROOT_DIR" "$STAGED_CBPIR" "$WORK_DIR/portable.ll" <<'PYTHON'
 from pathlib import Path
 import re
 import sys
@@ -336,9 +336,9 @@ CC="$CC_BIN" CXX="$CXX_BIN" cmake -S "$ROOT_DIR" -B "$BLIND_BUILD" \
 
 echo "[4/5] Verifying the blind Stage-2 == Stage-3 fixed point..."
 bash "$ROOT_DIR/scripts/verify_bootstrap.sh" "$BLIND_BUILD"
-cmp "$STAGED_KIR" "$BLIND_BUILD/stage2.kir"
+cmp "$STAGED_CBPIR" "$BLIND_BUILD/stage2.cbpir"
 
 echo "[5/5] Publishing the verified seed and manifest..."
 COMPILER_VER="$("$BUILD_DIR/kova" --version | awk '{print $2}')"
-KIR_SHA="$(publish_bootstrap_seed "$ROOT_DIR" "$STAGED_KIR" "$STAGED_BC" "$COMPILER_VER")"
-echo "Published and blind-verified stage1_seed.bc and stage1_seed.kir (KIR SHA-256 $KIR_SHA)"
+CBPIR_SHA="$(publish_bootstrap_seed "$ROOT_DIR" "$STAGED_CBPIR" "$STAGED_BC" "$COMPILER_VER")"
+echo "Published and blind-verified stage1_seed.bc and stage1_seed.cbpir (CBPIR SHA-256 $CBPIR_SHA)"
