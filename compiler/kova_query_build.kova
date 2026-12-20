@@ -1028,26 +1028,56 @@ fn qbuild_canonical_output_path(output: String) -> String {
     return output
 }
 
-fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: LilBackendOptions,
-                           direct_tag: String, objects: DomainVec[String]) -> String {
+pub const QBUILD_LINK_TOOL_VERSION: String = "0.5.0"
+
+pub fn qbuild_link_content_digest(content: DomainBytes) -> String {
+    return blake3_hex_bytes(domain_byte_string(content))
+}
+
+pub fn qbuild_link_content_digest_text(content: String) -> String {
+    return blake3_hex(content)
+}
+
+pub fn qbuild_link_identity_from_digests(content_digests: DomainVec[String], target: String,
+                                         codegen_mode: String, coro_mode: String, direct_backend: String,
+                                         link_flags: String, tool_version: String) -> String {
     let b = buf_new()
     defer { unsafe { keel_buf_free(b) } }
-    buf_push_str(b, "kova-m22-link-v2\n" + output_abs + "\nkind=" + i64_text(builtin.to[i64](link_kind)))
-    buf_push_str(b, "\ntarget=" + backend_opts.target + "\nopt=" + i64_text(backend_opts.opt_level))
-    buf_push_str(b, "\nobs_mode=" + backend_opts.obs_mode)
-    buf_push_str(b, "\nsan=" + i64_text(builtin.to[i64](backend_opts.sanitizer)))
-    buf_push_str(b, "\nself=" + (if backend_opts.self_link { "1" } else { "0" }))
-    buf_push_str(b, "\nrsym=" + (if backend_opts.release_symbols { "1" } else { "0" }))
-    buf_push_str(b, "\nbackend=" + direct_tag)
-    buf_push_str(b, "\nlibs=" + backend_opts.libraries + "\nlibc=" + backend_opts.libc_mode)
+    buf_push_str(b, "kova-link-cache-v3\n")
+    buf_push_str(b, "target=" + target + "\n")
+    buf_push_str(b, "codegen_mode=" + codegen_mode + "\n")
+    buf_push_str(b, "coro_mode=" + coro_mode + "\n")
+    buf_push_str(b, "direct_backend=" + direct_backend + "\n")
+    buf_push_str(b, "link_flags=" + link_flags + "\n")
+    buf_push_str(b, "tool_version=" + tool_version + "\n")
     let mut i: i64 = 0
-    while i < objects.len() {
-        let obj = objects.index_get(i)
-        let st = query_stat_file(obj)
-        buf_push_str(b, "\nobj=" + obj + ":" + i64_text(st.size) + ":" + i64_text(st.mtime_ns))
+    while i < content_digests.len() {
+        buf_push_str(b, "object_digest=" + content_digests.index_get(i) + "\n")
         i += 1
     }
     return blake3_hex(buf_as_str(b))
+}
+
+fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: LilBackendOptions,
+                           direct_tag: String, cfg: QbuildBackendConfig, objects: DomainVec[String]) -> String {
+    let digests = DomainVec[String].with_capacity(objects.len())
+    defer digests.drop()
+    let mut i: i64 = 0
+    while i < objects.len() {
+        let bytes = qbuild_read_file_bytes(objects.index_get(i)) catch { return "" }
+        defer bytes.drop()
+        digests.push(qbuild_link_content_digest(bytes))
+        i += 1
+    }
+    let link_flags = "kind=" + i64_text(builtin.to[i64](link_kind)) +
+        ";opt=" + i64_text(backend_opts.opt_level) +
+        ";obs_mode=" + backend_opts.obs_mode +
+        ";sanitizer=" + i64_text(builtin.to[i64](backend_opts.sanitizer)) +
+        ";self_link=" + (if backend_opts.self_link { "1" } else { "0" }) +
+        ";release_symbols=" + (if backend_opts.release_symbols { "1" } else { "0" }) +
+        ";libraries=" + backend_opts.libraries + ";libc=" + backend_opts.libc_mode
+    return qbuild_link_identity_from_digests(digests, backend_opts.target, cfg.codegen_mode, cfg.coro_mode,
+        direct_tag, link_flags, QBUILD_LINK_TOOL_VERSION) + ":" + output_abs
 }
 
 fn qbuild_link_cache_rel(output_abs: String) -> String {
@@ -2603,7 +2633,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         qbuild_noop_manifest_key(input, out_abs, compiler_exe, link_kind, cfg, libraries_str, libc_mode)
     } else { "" }
     let link_fp = if !no_cache && !str_eq(cas_root, "") {
-        qbuild_link_fingerprint(out_abs, link_kind, backend_opts, qbuild_direct_tag(cfg), objects)
+        qbuild_link_fingerprint(out_abs, link_kind, backend_opts, qbuild_direct_tag(cfg), cfg, objects)
     } else { "" }
     if rep.recomputed_pkgs == 0 && total_misses == 0 && !str_eq(link_fp, "") &&
        str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") &&
