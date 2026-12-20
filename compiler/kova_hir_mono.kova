@@ -415,7 +415,17 @@ fn mono_build_spec_name(hir: TypedHir, orig: HirFunc, targs: DomainVec[u32], eff
     let mut out = base
     if orig.is_method && orig.owner_type_id != HIR_NONE {
         let oname = hir.pool.sym_text(hir.pool.type_row(orig.owner_type_id).name_sym)
-        if !str_eq(oname, "") { out = oname + "." + base }
+        let mut trait_pfx = ""
+        if orig.impl_id != HIR_NONE && hir_i64(orig.impl_id) < hir.impls.len() {
+            let im = hir.impls.index_get(hir_i64(orig.impl_id))
+            if im.trait_sym != HIR_NONE {
+                let tname = hir.pool.sym_text(im.trait_sym)
+                if !str_eq(tname, "") {
+                    trait_pfx = "$" + mono_sanitize_ident(tname)
+                }
+            }
+        }
+        if !str_eq(oname, "") { out = oname + trait_pfx + "." + base }
     }
     if targs.len() > 0 {
         out = out + "$m$"
@@ -658,13 +668,9 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                 target_ty = hir_subst_type_list(hir, e.data0, mctx.targs)
             }
             if target_ty != HIR_NONE {
-                let base_def = hir_base_type_def_id(hir, target_ty)
-                let owner_tid = if base_def != HIR_NONE {
-                    hir.types.index_get(hir_i64(base_def)).type_id
-                } else { target_ty }
                 let tm = hir.trait_methods.index_get(hir_i64(e.data3))
                 let mname = hir.pool.sym_text(tm.name_sym)
-                let concrete_fid = hir.find_method_on_type(owner_tid, mname)
+                let concrete_fid = hir.find_trait_impl_method(tm.trait_id, target_ty, mname)
                 if concrete_fid != HIR_NONE {
                     d0 = concrete_fid
                     d3 = 0
@@ -702,6 +708,16 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                         callee_fn_id: concrete_fid,
                         span: e.span,
                     })
+                } else {
+                    let tkind = hir.pool.type_row(target_ty).kind
+                    if tkind != HIR_TY_PARAM && tkind != HIR_TY_DYN && !hir.pool.is_error_or_unknown(target_ty) {
+                        let tr_name = if tm.trait_id != HIR_NONE && hir_i64(tm.trait_id) < hir.traits.len() {
+                            hir.pool.sym_text(hir.traits.index_get(hir_i64(tm.trait_id)).name_sym)
+                        } else { "<trait>" }
+                        hir.diags.error("E0210", e.span,
+                            "type `" + hir.pool.canonical_type_key(target_ty) +
+                            "` does not implement trait method `" + tr_name + "." + mname + "`")
+                    }
                 }
             }
         } else if d0 != HIR_NONE && (e.flags & HIR_EFLAG_BUILTIN) == 0 && !mctx.site_by_expr.contains(hir_i64(expr_id)) {

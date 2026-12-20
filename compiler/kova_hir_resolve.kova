@@ -247,15 +247,413 @@ pub fn register_fn_decl(arena: AstArena, stream_opt: Option[SyntaxTokenStream], 
     return def_id
 }
 
+
+fn hir_str_has_dot(s: String) -> bool {
+    let n = str_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(s, i) == 46 { return true }
+        i += 1
+    }
+    return false
+}
+
+fn hir_norm_impl_type_key(hir: TypedHir, tid: TypeId) -> String {
+    if tid == HIR_NONE { return "void" }
+    let r = hir.pool.type_row(tid)
+    if r.kind <= HIR_TY_UNKNOWN && r.kind != HIR_TY_INVALID {
+        return hir.pool.sym_text(r.name_sym)
+    }
+    if r.kind == HIR_TY_ERROR { return "<error>" }
+    if r.kind == HIR_TY_PARAM { return "$P" + hir_fmt_u32(r.first) }
+    if r.kind == HIR_TY_INFER { return "?T" + hir_fmt_u32(r.first) }
+    if r.kind == HIR_TY_PTR { return "*const " + hir_norm_impl_type_key(hir, r.first) }
+    if r.kind == HIR_TY_PTR_MUT { return "*mut " + hir_norm_impl_type_key(hir, r.first) }
+    if r.kind == HIR_TY_SLICE { return "[]" + hir_norm_impl_type_key(hir, r.first) }
+    if r.kind == HIR_TY_SLICE_MUT { return "[]mut " + hir_norm_impl_type_key(hir, r.first) }
+    if r.kind == HIR_TY_MAYBE_UNINIT { return "MaybeUninit[" + hir_norm_impl_type_key(hir, r.first) + "]" }
+    if r.kind == HIR_TY_ARRAY { return "[" + hir_norm_impl_type_key(hir, r.first) + ";" + hir_fmt_u32(r.second) + "]" }
+    if r.kind == HIR_TY_REF {
+        let pfx = if r.tag_bits == HIR_REF_SCOPED_MUT { "mut " } else if r.tag_bits == HIR_REF_MUT { "ref mut " } else if r.tag_bits == HIR_REF_FROZEN { "ref frozen " } else { "ref " }
+        return pfx + hir_norm_impl_type_key(hir, r.first)
+    }
+    if r.kind == HIR_TY_OPT { return "Option[" + hir_norm_impl_type_key(hir, r.first) + "]" }
+    if r.kind == HIR_TY_RES { return "Result[" + hir_norm_impl_type_key(hir, r.first) + "," + hir_norm_impl_type_key(hir, r.second) + "]" }
+    if r.kind == HIR_TY_TUPLE {
+        let mut s = "("
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if i > 0 { s = s + "," }
+            s = s + hir_norm_impl_type_key(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)))
+            i += 1
+        }
+        return s + ")"
+    }
+    if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM {
+        let base = if r.def_id != HIR_NONE { "D" + hir_fmt_u32(r.def_id) } else { hir.pool.sym_text(r.name_sym) }
+        if r.extra_len == 0 { return base }
+        let mut s = base + "["
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if i > 0 { s = s + "," }
+            s = s + hir_norm_impl_type_key(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)))
+            i += 1
+        }
+        return s + "]"
+    }
+    return hir.pool.canonical_type_key(tid)
+}
+
+fn hir_impl_dup_key(hir: TypedHir, trait_id: DefId, trait_name: String, trait_arg_tid: TypeId, target_tid: TypeId) -> String {
+    let tr_part = if trait_id != HIR_NONE {
+        "id:" + hir_fmt_i64(hir_i64(trait_id))
+    } else {
+        "name:" + hir_last_dot_segment(trait_name)
+    }
+    let arg_part = if trait_arg_tid != HIR_NONE { hir_norm_impl_type_key(hir, trait_arg_tid) } else { "" }
+    let tgt_part = hir_norm_impl_type_key(hir, target_tid)
+    return tr_part + "|" + arg_part + "|" + tgt_part
+}
+
+fn hir_trait_sig_type_matches(hir: TypedHir, expected_ty: TypeId, actual_ty: TypeId, target_tid: TypeId, trait_arg_tid: TypeId) -> bool {
+    if expected_ty == actual_ty { return true }
+    if hir.pool.is_error_or_unknown(expected_ty) || hir.pool.is_error_or_unknown(actual_ty) { return true }
+    let er = hir.pool.type_row(expected_ty)
+    let ar = hir.pool.type_row(actual_ty)
+    if er.kind == HIR_TY_PARAM {
+        let ename = hir.pool.sym_text(er.name_sym)
+        if str_eq(ename, "Self") {
+            return hir_trait_sig_type_matches(hir, target_tid, actual_ty, target_tid, HIR_NONE)
+        }
+        if er.first == 0 && trait_arg_tid != HIR_NONE && !hir_str_has_dot(ename) {
+            return hir_trait_sig_type_matches(hir, trait_arg_tid, actual_ty, target_tid, HIR_NONE)
+        }
+        return true
+    }
+    if ar.kind == HIR_TY_PARAM {
+        let aname = hir.pool.sym_text(ar.name_sym)
+        if str_eq(aname, "Self") {
+            return hir_trait_sig_type_matches(hir, expected_ty, target_tid, target_tid, trait_arg_tid)
+        }
+        return false
+    }
+    if er.kind != ar.kind { return false }
+    if er.kind <= HIR_TY_UNKNOWN { return expected_ty == actual_ty }
+    if er.kind == HIR_TY_PTR || er.kind == HIR_TY_PTR_MUT || er.kind == HIR_TY_SLICE ||
+       er.kind == HIR_TY_SLICE_MUT || er.kind == HIR_TY_OPT || er.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_trait_sig_type_matches(hir, er.first, ar.first, target_tid, trait_arg_tid)
+    }
+    if er.kind == HIR_TY_REF {
+        if er.tag_bits != ar.tag_bits { return false }
+        return hir_trait_sig_type_matches(hir, er.first, ar.first, target_tid, trait_arg_tid)
+    }
+    if er.kind == HIR_TY_ARRAY {
+        if er.second != ar.second { return false }
+        return hir_trait_sig_type_matches(hir, er.first, ar.first, target_tid, trait_arg_tid)
+    }
+    if er.kind == HIR_TY_RES {
+        return hir_trait_sig_type_matches(hir, er.first, ar.first, target_tid, trait_arg_tid) &&
+               hir_trait_sig_type_matches(hir, er.second, ar.second, target_tid, trait_arg_tid)
+    }
+    if er.kind == HIR_TY_STRUCT || er.kind == HIR_TY_ENUM {
+        if er.def_id != ar.def_id || er.extra_len != ar.extra_len { return false }
+        let mut i: i64 = 0
+        while i < hir_i64(er.extra_len) {
+            let ea = hir.pool.extra_at(er.extra_start + hir_u32(i))
+            let aa = hir.pool.extra_at(ar.extra_start + hir_u32(i))
+            if !hir_trait_sig_type_matches(hir, ea, aa, target_tid, trait_arg_tid) { return false }
+            i += 1
+        }
+        return true
+    }
+    if er.kind == HIR_TY_TUPLE {
+        if er.extra_len != ar.extra_len { return false }
+        let mut i: i64 = 0
+        while i < hir_i64(er.extra_len) {
+            let ea = hir.pool.extra_at(er.extra_start + hir_u32(i))
+            let aa = hir.pool.extra_at(ar.extra_start + hir_u32(i))
+            if !hir_trait_sig_type_matches(hir, ea, aa, target_tid, trait_arg_tid) { return false }
+            i += 1
+        }
+        return true
+    }
+    if er.kind == HIR_TY_FNPTR || er.kind == HIR_TY_CLOSURE {
+        if er.extra_len != ar.extra_len { return false }
+        if !hir_trait_sig_type_matches(hir, er.first, ar.first, target_tid, trait_arg_tid) { return false }
+        let mut i: i64 = 0
+        while i < hir_i64(er.extra_len) {
+            let ea = hir.pool.extra_at(er.extra_start + hir_u32(i))
+            let aa = hir.pool.extra_at(ar.extra_start + hir_u32(i))
+            if !hir_trait_sig_type_matches(hir, ea, aa, target_tid, trait_arg_tid) { return false }
+            i += 1
+        }
+        return true
+    }
+    return str_eq(hir.pool.canonical_type_key(expected_ty), hir.pool.canonical_type_key(actual_ty))
+}
+
+struct PendingTraitImplCheck {
+    impl_id: DefId,
+    trait_id: DefId,
+    trait_name: String,
+    trait_arg_tid: TypeId,
+    target_tid: TypeId,
+    eff_start: i64,
+    eff_len: i64,
+    span: AstSpan,
+}
+
+fn hir_validate_trait_impl(hir: TypedHir, chk: PendingTraitImplCheck,
+                           all_method_decl_effs: DomainVec[u64],
+                           trait_method_has_default: DomainMap[i64, bool],
+                           trait_method_eff_flags: DomainMap[i64, u64]) {
+    if chk.trait_id == HIR_NONE || hir_i64(chk.trait_id) >= hir.traits.len() { return }
+    if chk.impl_id == HIR_NONE || hir_i64(chk.impl_id) >= hir.impls.len() { return }
+    let tr = hir.traits.index_get(hir_i64(chk.trait_id))
+    let im = hir.impls.index_get(hir_i64(chk.impl_id))
+    let target_desc = hir.pool.canonical_type_key(chk.target_tid)
+    let mut tmi: i64 = 0
+    while tmi < hir_i64(tr.method_len) {
+        let tm_idx = hir_i64(tr.method_start) + tmi
+        if tm_idx >= hir.trait_methods.len() { break }
+        let tm = hir.trait_methods.index_get(tm_idx)
+        let req_name = hir.pool.sym_text(tm.name_sym)
+        let mut matched_pos: i64 = -1
+        let mut mi: i64 = 0
+        while mi < hir_i64(im.method_len) {
+            let fid = hir.extra_u32.index_get(hir_i64(im.method_start) + mi)
+            if fid != HIR_NONE && hir_i64(fid) < hir.funcs.len() {
+                let mf = hir.funcs.index_get(hir_i64(fid))
+                if str_eq(hir.pool.sym_text(mf.name_sym), req_name) {
+                    matched_pos = mi
+                    break
+                }
+            }
+            mi += 1
+        }
+        if matched_pos < 0 {
+            if !trait_method_has_default.contains(tm_idx) {
+                hir.diags.error("E0723", chk.span,
+                    "missing required method `" + req_name + "` in implementation of trait `" +
+                    chk.trait_name + "` for `" + target_desc + "`")
+            }
+            tmi += 1
+            continue
+        }
+        let mf_id = hir.extra_u32.index_get(hir_i64(im.method_start) + matched_pos)
+        let mf = hir.funcs.index_get(hir_i64(mf_id))
+        let decl_eff = if matched_pos < chk.eff_len && (chk.eff_start + matched_pos) < all_method_decl_effs.len() {
+            all_method_decl_effs.index_get(chk.eff_start + matched_pos)
+        } else { mf.effect_flags }
+
+        // 1. Parameter count
+        if mf.param_len != tm.param_len {
+            hir.diags.error("E0724", mf.span,
+                "method `" + req_name + "` in `impl " + chk.trait_name + " for " + target_desc +
+                "` has " + hir_fmt_u32(mf.param_len) + " parameter(s), expected " + hir_fmt_u32(tm.param_len))
+        } else {
+            // 2. self / mut self / move self compatibility (local traits preserve full receiver flags)
+            if !tr.is_imported {
+                let mf_has_self = mf.param_len > 0 && hir.params.index_get(hir_i64(mf.param_start)).is_self
+                if tm.has_self != mf_has_self {
+                    hir.diags.error("E0724", mf.span,
+                        "method `" + req_name + "` in `impl " + chk.trait_name + " for " + target_desc +
+                        "` has incompatible `self` receiver with trait `" + chk.trait_name + "`")
+                } else if tm.has_self && tm.param_len > 0 {
+                    let tm_self = hir.params.index_get(hir_i64(tm.param_start))
+                    let mf_self = hir.params.index_get(hir_i64(mf.param_start))
+                    if tm.is_mut_self != mf_self.is_mut {
+                        hir.diags.error("E0724", mf.span,
+                            "method `" + req_name + "` in `impl " + chk.trait_name + " for " + target_desc +
+                            "` receiver mutability (`self` vs `mut self`) does not match trait `" + chk.trait_name + "`")
+                    }
+                    if tm_self.is_move != mf_self.is_move {
+                        hir.diags.error("E0724", mf.span,
+                            "method `" + req_name + "` in `impl " + chk.trait_name + " for " + target_desc +
+                            "` receiver ownership (`self` vs `move self`) does not match trait `" + chk.trait_name + "`")
+                    }
+                }
+            }
+            // 3. Parameter types (and mut/move modifiers for non-self parameters)
+            let mut pi: i64 = 0
+            while pi < hir_i64(tm.param_len) {
+                let tp = hir.params.index_get(hir_i64(tm.param_start) + pi)
+                let mp = hir.params.index_get(hir_i64(mf.param_start) + pi)
+                if !(pi == 0 && (tm.has_self || mp.is_self)) {
+                    if !tr.is_imported && (tp.is_mut != mp.is_mut || tp.is_move != mp.is_move) {
+                        hir.diags.error("E0724", mf.span,
+                            "parameter " + hir_fmt_i64(pi + 1) + " of method `" + req_name +
+                            "` in `impl " + chk.trait_name + " for " + target_desc +
+                            "` has incompatible mut/move qualifier with trait `" + chk.trait_name + "`")
+                    }
+                    if !hir_trait_sig_type_matches(hir, tp.type_id, mp.type_id, chk.target_tid, chk.trait_arg_tid) {
+                        hir.diags.error("E0724", mf.span,
+                            "parameter " + hir_fmt_i64(pi + 1) + " of method `" + req_name +
+                            "` in `impl " + chk.trait_name + " for " + target_desc +
+                            "` has type `" + hir.pool.canonical_type_key(mp.type_id) +
+                            "`, expected `" + hir.pool.canonical_type_key(tp.type_id) + "`")
+                    }
+                }
+                pi += 1
+            }
+        }
+
+        // 4. Return type compatibility
+        if !hir_trait_sig_type_matches(hir, tm.ret_type, mf.ret_type, chk.target_tid, chk.trait_arg_tid) {
+            hir.diags.error("E0724", mf.span,
+                "return type of method `" + req_name + "` in `impl " + chk.trait_name + " for " + target_desc +
+                "` is `" + hir.pool.canonical_type_key(mf.ret_type) +
+                "`, expected `" + hir.pool.canonical_type_key(tm.ret_type) + "`")
+        }
+
+        // 5. Effect compatibility (local traits preserve full effect annotations)
+        if !tr.is_imported {
+            let tm_eff = trait_method_eff_flags.get(tm_idx) ?? (if tm.is_no_suspend { HIR_EFF_NO_SUSPEND } else { HIR_EFF_NONE })
+            let req_no_susp = tm.is_no_suspend || (tm_eff & HIR_EFF_NO_SUSPEND) != 0
+            if req_no_susp && ((decl_eff & HIR_EFF_MAY_SUSPEND) != 0 || (decl_eff & HIR_EFF_NO_SUSPEND) == 0) {
+                hir.diags.error("E0724", mf.span,
+                    "method `" + req_name + "` in `impl " + chk.trait_name + " for " + target_desc +
+                    "` weakens `@no_suspend` effect contract required by trait `" + chk.trait_name + "`")
+            }
+            if (tm_eff & HIR_EFF_PURE) != 0 && (decl_eff & HIR_EFF_PURE) == 0 {
+                hir.diags.error("E0724", mf.span,
+                    "method `" + req_name + "` in `impl " + chk.trait_name + " for " + target_desc +
+                    "` weakens `@pure` effect contract required by trait `" + chk.trait_name + "`")
+            }
+            if (tm_eff & HIR_EFF_NO_ALLOC) != 0 && (decl_eff & HIR_EFF_NO_ALLOC) == 0 {
+                hir.diags.error("E0724", mf.span,
+                    "method `" + req_name + "` in `impl " + chk.trait_name + " for " + target_desc +
+                    "` weakens `@no_alloc` effect contract required by trait `" + chk.trait_name + "`")
+            }
+            if (tm_eff & HIR_EFF_IO) == 0 && (decl_eff & HIR_EFF_IO) != 0 {
+                hir.diags.error("E0724", mf.span,
+                    "method `" + req_name + "` in `impl " + chk.trait_name + " for " + target_desc +
+                    "` adds `@io` effect not permitted by trait `" + chk.trait_name + "`")
+            }
+        }
+        tmi += 1
+    }
+}
+
+fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports) {
+    let mut i: i64 = 0
+    while i < imports.impls.len() {
+        let eim = imports.impls.index_get(i)
+        if str_eq(eim.trait_name, "") { i += 1; continue }
+        let target_tid = hir_resolve_type_key_str(hir, ctx, eim.target_name)
+        if target_tid == HIR_NONE || hir.pool.is_error_or_unknown(target_tid) { i += 1; continue }
+        let trow = hir.pool.type_row(target_tid)
+        let owner_tid = if trow.def_id != HIR_NONE && hir_i64(trow.def_id) < hir.types.len() {
+            hir.types.index_get(hir_i64(trow.def_id)).type_id
+        } else { target_tid }
+        let mut tr_id = ctx.trait_by_name.get(eim.trait_name) ?? HIR_NONE
+        if tr_id == HIR_NONE && !str_eq(eim.pkg_name, "") {
+            tr_id = ctx.trait_by_name.get(eim.pkg_name + "." + eim.trait_name) ?? HIR_NONE
+        }
+        let method_ids = DomainVec[u32].with_capacity(4)
+        if tr_id != HIR_NONE && hir_i64(tr_id) < hir.traits.len() {
+            let tr = hir.traits.index_get(hir_i64(tr_id))
+            let mut mi: i64 = 0
+            while mi < hir_i64(tr.method_len) {
+                let tm = hir.trait_methods.index_get(hir_i64(tr.method_start) + mi)
+                let mname = hir.pool.sym_text(tm.name_sym)
+                let mut fi: i64 = 0
+                while fi < hir.funcs.len() {
+                    let f = hir.funcs.index_get(fi)
+                    if f.is_imported && f.is_method && f.owner_type_id == owner_tid && str_eq(hir.pool.sym_text(f.name_sym), mname) {
+                        method_ids.push(f.def_id)
+                        break
+                    }
+                    fi += 1
+                }
+                mi += 1
+            }
+        }
+        let impl_id = hir_u32(hir.impls.len())
+        let ms = if method_ids.len() > 0 { hir.push_extra_vec(method_ids) } else { hir_u32(0) }
+        hir.impls.push(HirImplDef {
+            def_id: impl_id,
+            trait_sym: hir.pool.intern_sym(eim.trait_name),
+            trait_arg_type_id: HIR_NONE,
+            target_type_id: owner_tid,
+            is_no_suspend: eim.is_no_suspend,
+            method_start: ms,
+            method_len: hir_u32(method_ids.len()),
+            span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+        })
+        method_ids.destroy()
+        i += 1
+    }
+}
+
+fn hir_disambiguate_colliding_method_links(hir: TypedHir) {
+    let counts = DomainMap[String, i64].with_capacity(64)
+    defer counts.destroy()
+    let mut i: i64 = 0
+    while i < hir.funcs.len() {
+        let f = hir.funcs.index_get(i)
+        if f.is_method && !f.is_imported && !f.is_extern && f.owner_type_id != HIR_NONE {
+            let key = hir_fmt_u32(f.owner_type_id) + ":" + hir.pool.sym_text(f.name_sym)
+            let prev = counts.get(key) ?? 0
+            let _ = counts.insert(key, prev + 1)
+        }
+        i += 1
+    }
+    i = 0
+    while i < hir.funcs.len() {
+        let mut f = hir.funcs.index_get(i)
+        if f.is_method && !f.is_imported && !f.is_extern && f.owner_type_id != HIR_NONE &&
+           f.impl_id != HIR_NONE && hir_i64(f.impl_id) < hir.impls.len() {
+            let key = hir_fmt_u32(f.owner_type_id) + ":" + hir.pool.sym_text(f.name_sym)
+            if (counts.get(key) ?? 0) > 1 {
+                let im = hir.impls.index_get(hir_i64(f.impl_id))
+                if im.trait_sym != HIR_NONE {
+                    let oname = hir.pool.sym_text(hir.pool.type_row(f.owner_type_id).name_sym)
+                    let tname = hir_last_dot_segment(hir.pool.sym_text(im.trait_sym))
+                    let mname = hir.pool.sym_text(f.name_sym)
+                    let full = if !str_eq(oname, "") {
+                        oname + "$" + tname + "." + mname
+                    } else {
+                        tname + "." + mname
+                    }
+                    let link_str = hir_mangle_fn_link(hir.module.pkg_name, full, false, true, f.is_generic)
+                    f.link_sym = hir.pool.intern_sym(link_str)
+                    let mut fs = hir.funcs
+                    fs.index_set(i, f)
+                }
+            }
+        }
+        i += 1
+    }
+}
+
 pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                               mut hir: TypedHir, mut ctx: HirResolveContext, imports: PkgExports) -> TypedHir {
     hir.module.file_count = hir_u32(asts.len())
 
     // Step 0: Hydrate cross-package `PkgExports` + exported `pub` generic HIR templates
     let first_imp_fn = hir_u32(hir.funcs.len())
+<<<<<<< HEAD
     hir_hydrate_pkg_exports(mut hir, mut ctx, imports)
+=======
+    hir_hydrate_pkg_exports(hir, ctx, imports)
+    hir_hydrate_imported_impls(hir, ctx, imports)
+>>>>>>> 2f100fa26 (fix(mono): dispatch trait methods through the selected impl)
     for sym in imports.shared_monos { let _ = hir.imported_shared_monos.insert(sym, true) }
     hir_hydrate_all_exported_generic_bodies(mut hir, mut ctx, imports, first_imp_fn)
+
+    let trait_eff_flags = DomainMap[i64, u64].with_capacity(16)
+    defer trait_eff_flags.destroy()
+    let trait_method_has_default = DomainMap[i64, bool].with_capacity(32)
+    defer trait_method_has_default.destroy()
+    let trait_method_eff_flags = DomainMap[i64, u64].with_capacity(32)
+    defer trait_method_eff_flags.destroy()
+    let seen_trait_impls = DomainMap[String, i64].with_capacity(32)
+    defer seen_trait_impls.destroy()
+    let pending_trait_impl_checks = DomainVec[PendingTraitImplCheck].with_capacity(16)
+    defer pending_trait_impl_checks.destroy()
+    let all_impl_method_decl_effs = DomainVec[u64].with_capacity(32)
+    defer all_impl_method_decl_effs.destroy()
 
     let mut total_stripped: u32 = 0
     let mut total_abi: u32 = 0
@@ -430,9 +828,11 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let ann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
-                let trait_no_susp = (ann.effect_flags & HIR_EFF_NO_SUSPEND) != 0
+                let trait_eff = ann.effect_flags
+                let trait_no_susp = (trait_eff & HIR_EFF_NO_SUSPEND) != 0
                 ann.destroy()
                 let def_id = hir_u32(hir.traits.len())
+                let _te = trait_eff_flags.insert(hir_i64(def_id), trait_eff)
                 hir.traits.push(HirTraitDef {
                     def_id: def_id,
                     name_sym: hir.pool.intern_sym(tname),
@@ -556,6 +956,19 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
             i += 1
         }
         fi += 1
+    }
+
+    // Seed duplicate-impl tracker with imported and @derive trait impls
+    let mut seed_ii: i64 = 0
+    while seed_ii < hir.impls.len() {
+        let sim = hir.impls.index_get(seed_ii)
+        if sim.trait_sym != HIR_NONE {
+            let stname = hir.pool.sym_text(sim.trait_sym)
+            let stid = ctx.trait_by_name.get(stname) ?? HIR_NONE
+            let skey = hir_impl_dup_key(hir, stid, stname, sim.trait_arg_type_id, sim.target_type_id)
+            let _si = seen_trait_impls.insert(skey, seed_ii)
+        }
+        seed_ii += 1
     }
 
     fi = 0
@@ -803,8 +1216,11 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         let mann = hir_parse_annotations(arena, stream_opt, m_ann_list, hir)
                         total_stripped += mann.stripped_count
                         total_abi += mann.abi_count
-                        let m_no_susp = tr_is_no_susp || (mann.effect_flags & HIR_EFF_NO_SUSPEND) != 0
+                        let tr_base_eff = trait_eff_flags.get(hir_i64(tr_def_id)) ?? HIR_EFF_NONE
+                        let tm_eff = tr_base_eff | mann.effect_flags
+                        let m_no_susp = tr_is_no_susp || (tm_eff & HIR_EFF_NO_SUSPEND) != 0
                         mann.destroy()
+                        let mbody_node = arena.extra_at(hir_u32(mhdr + 5))
                         let mtparams_node = arena.extra_at(hir_u32(mhdr + 1))
                         let mp_start_ast = hir_i64(arena.extra_at(hir_u32(mhdr + 2)))
                         let mp_len_ast = hir_i64(arena.extra_at(hir_u32(mhdr + 3)))
@@ -851,6 +1267,11 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         }
                         let mret = hir_resolve_ast_type(arena, stream_opt, hir, ctx, mtmap, HIR_TID_UNKNOWN, mret_node)
                         mtmap.destroy()
+                        let new_tm_idx = hir.trait_methods.len()
+                        if mbody_node != AST_NONE {
+                            let _hd = trait_method_has_default.insert(new_tm_idx, true)
+                        }
+                        let _tme = trait_method_eff_flags.insert(new_tm_idx, tm_eff)
                         hir.trait_methods.push(HirTraitMethodDef {
                             trait_id: tr_def_id,
                             name_sym: hir.pool.intern_sym(mname),
@@ -903,7 +1324,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 total_stripped += iann.stripped_count
                 total_abi += iann.abi_count
                 let impl_cfg_off = iann.cfg_disabled
-                let impl_no_susp = (iann.effect_flags & HIR_EFF_NO_SUSPEND) != 0
+                let impl_eff_flags = iann.effect_flags
+                let impl_no_susp = (impl_eff_flags & HIR_EFF_NO_SUSPEND) != 0
                 iann.destroy()
                 if impl_cfg_off { i += 1; continue }
 
@@ -931,6 +1353,17 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
 
                 let impl_id = hir_u32(hir.impls.len())
                 let impl_trait_id = if !str_eq(trait_name, "") { ctx.trait_by_name.get(trait_name) ?? HIR_NONE } else { HIR_NONE }
+                if !str_eq(trait_name, "") {
+                    let dup_key = hir_impl_dup_key(hir, impl_trait_id, trait_name, trait_arg_tid, target_tid)
+                    if seen_trait_impls.contains(dup_key) {
+                        hir.diags.error("E0721", decl.span,
+                            "duplicate implementation of trait `" + trait_name + "` for type `" +
+                            hir.pool.canonical_type_key(target_tid) + "`")
+                    } else {
+                        let _di = seen_trait_impls.insert(dup_key, hir_i64(impl_id))
+                    }
+                }
+                let eff_start = all_impl_method_decl_effs.len()
                 let method_ids = DomainVec[u32].with_capacity(m_len)
                 let mut j: i64 = 0
                 while j < m_len {
@@ -942,6 +1375,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         total_stripped += mann.stripped_count
                         total_abi += mann.abi_count
                         let m_cfg_off = mann.cfg_disabled
+                        let m_decl_eff = impl_eff_flags | mann.effect_flags
                         mann.destroy()
                         if m_cfg_off { j += 1; continue }
                         let mut m_no_susp = impl_no_susp
@@ -973,6 +1407,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                             }
                         }
                         method_ids.push(fid)
+                        all_impl_method_decl_effs.push(m_decl_eff)
                     }
                     j += 1
                 }
@@ -987,6 +1422,18 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     method_len: hir_u32(method_ids.len()),
                     span: decl.span,
                 })
+                if !str_eq(trait_name, "") && impl_trait_id != HIR_NONE {
+                    pending_trait_impl_checks.push(PendingTraitImplCheck {
+                        impl_id: impl_id,
+                        trait_id: impl_trait_id,
+                        trait_name: trait_name,
+                        trait_arg_tid: trait_arg_tid,
+                        target_tid: target_tid,
+                        eff_start: eff_start,
+                        eff_len: method_ids.len(),
+                        span: decl.span,
+                    })
+                }
                 if str_eq(trait_name, "Drop") && target_row.def_id != HIR_NONE {
                     let mut dtd = hir.types.index_get(hir_i64(target_row.def_id))
                     dtd.sema_flags = (dtd.sema_flags & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
@@ -1003,6 +1450,15 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
         }
         fi += 1
     }
+
+    // Validate all local trait impls now that every trait in the package has been collected
+    let mut tci: i64 = 0
+    while tci < pending_trait_impl_checks.len() {
+        hir_validate_trait_impl(hir, pending_trait_impl_checks.index_get(tci), all_impl_method_decl_effs,
+            trait_method_has_default, trait_method_eff_flags)
+        tci += 1
+    }
+    hir_disambiguate_colliding_method_links(hir)
 
     // Fixed-point propagation of composite needs_drop / HIR_TSEMA_UNIQUE across struct fields and enum variants.
     let mut changed = true
@@ -1233,7 +1689,7 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
         if tr_row.def_id != HIR_NONE {
             let td = hir.types.index_get(hir_i64(tr_row.def_id))
             target_is_pub = td.is_pub && !td.is_imported
-        } else if !hir.pool.is_error_or_unknown(im.target_type_id) {
+        } else if !hir.pool.is_error_or_unknown(im.target_type_id) && (im.span.tok_start != 0 || im.span.tok_end != 0) {
             target_is_pub = true
         }
         if target_is_pub {

@@ -1,0 +1,234 @@
+//! Trait method dispatch and impl contract tests (PR-04 / F6).
+//!
+//! Negative compile-time contract checks (`kova test --doc`):
+//!
+//! 1. Missing required trait method must be rejected at resolve (`E0723`):
+//! ```kova compile_fail
+//! struct MissingTarget { v: i64 }
+//! trait NeedsRun {
+//!     fn run(self) -> i64
+//! }
+//! impl NeedsRun for MissingTarget {}
+//! fn main() -> i64 { return 0 }
+//! ```
+//!
+//! 2. Wrong parameter count must be rejected at resolve (`E0724`):
+//! ```kova compile_fail
+//! struct BadArity { v: i64 }
+//! trait ArityTrait {
+//!     fn run(self, x: i64) -> i64
+//! }
+//! impl ArityTrait for BadArity {
+//!     fn run(self) -> i64 { return self.v }
+//! }
+//! fn main() -> i64 { return 0 }
+//! ```
+//!
+//! 3. Wrong parameter type must be rejected at resolve (`E0724`):
+//! ```kova compile_fail
+//! struct BadParam { v: i64 }
+//! trait ParamTrait {
+//!     fn run(self, x: i64) -> i64
+//! }
+//! impl ParamTrait for BadParam {
+//!     fn run(self, x: bool) -> i64 { return self.v }
+//! }
+//! fn main() -> i64 { return 0 }
+//! ```
+//!
+//! 4. Wrong `self` vs `mut self` receiver must be rejected at resolve (`E0724`):
+//! ```kova compile_fail
+//! struct BadSelf { v: i64 }
+//! trait MutSelfTrait {
+//!     fn step(mut self) -> i64
+//! }
+//! impl MutSelfTrait for BadSelf {
+//!     fn step(self) -> i64 { return self.v }
+//! }
+//! fn main() -> i64 { return 0 }
+//! ```
+//!
+//! 5. Wrong return type must be rejected at resolve (`E0724`):
+//! ```kova compile_fail
+//! struct BadRet { v: i64 }
+//! trait RetTrait {
+//!     fn run(self) -> i64
+//! }
+//! impl RetTrait for BadRet {
+//!     fn run(self) -> bool { return true }
+//! }
+//! fn main() -> i64 { return 0 }
+//! ```
+//!
+//! 6. Weakened effect contract must be rejected at resolve (`E0724`):
+//! ```kova compile_fail
+//! struct BadEffect { v: i64 }
+//! trait PureNoSuspend {
+//!     @no_suspend
+//!     @pure
+//!     fn run(self) -> i64
+//! }
+//! impl PureNoSuspend for BadEffect {
+//!     @pure
+//!     fn run(self) -> i64 { return self.v }
+//! }
+//! fn main() -> i64 { return 0 }
+//! ```
+//!
+//! 7. Duplicate trait impl for the same target type must be rejected at resolve (`E0721`):
+//! ```kova compile_fail
+//! struct DupTarget { v: i64 }
+//! trait DupTrait {
+//!     fn run(self) -> i64
+//! }
+//! impl DupTrait for DupTarget {
+//!     fn run(self) -> i64 { return self.v + 1 }
+//! }
+//! impl DupTrait for DupTarget {
+//!     fn run(self) -> i64 { return self.v + 2 }
+//! }
+//! fn main() -> i64 { return 0 }
+//! ```
+//!
+//! 8. Inherent method must NOT satisfy trait method dispatch (`E0210`):
+//! ```kova compile_fail
+//! struct InherentOnly { v: i64 }
+//! trait OnlyTrait {
+//!     fn run(self) -> i64
+//! }
+//! impl InherentOnly {
+//!     fn run(self) -> i64 { return self.v }
+//! }
+//! fn invoke[T: OnlyTrait](x: T) -> i64 { return x.run() }
+//! fn main() -> i64 {
+//!     let w = InherentOnly { v: 1 }
+//!     return invoke(w)
+//! }
+//! ```
+
+package f6_trait_dispatch
+
+trait Alpha {
+    fn run(self) -> i64
+}
+
+trait Beta {
+    fn run(self) -> i64
+}
+
+trait Marker {}
+
+trait PureRunner {
+    @no_suspend
+    @pure
+    fn run(self) -> i64
+}
+
+trait Stepper {
+    fn bump(mut self, delta: i64) -> i64
+}
+
+struct Worker {
+    base: i64,
+}
+
+impl Worker {
+    fn run(self) -> i64 { return self.base + 10 }
+}
+
+impl Alpha for Worker {
+    fn run(self) -> i64 { return self.base + 20 }
+}
+
+impl Beta for Worker {
+    fn run(self) -> i64 { return self.base + 30 }
+}
+
+impl Marker for Worker {}
+
+impl PureRunner for Worker {
+    @no_suspend
+    @pure
+    fn run(self) -> i64 { return self.base + 40 }
+}
+
+impl Stepper for Worker {
+    fn bump(mut self, delta: i64) -> i64 {
+        self.base = self.base + delta
+        return self.base
+    }
+}
+
+// Reversed declaration order: trait impls declared before inherent impl.
+struct RevWorker {
+    base: i64,
+}
+
+impl Alpha for RevWorker {
+    fn run(self) -> i64 { return self.base + 100 }
+}
+
+impl Beta for RevWorker {
+    fn run(self) -> i64 { return self.base + 200 }
+}
+
+impl RevWorker {
+    fn run(self) -> i64 { return self.base + 300 }
+}
+
+// Generic target type with inherent run() and two traits implementing run().
+struct Boxed[T] {
+    value: T,
+    bias: i64,
+}
+
+impl[T] Boxed[T] {
+    fn run(self) -> i64 { return self.bias + 1 }
+}
+
+impl[T] Alpha for Boxed[T] {
+    fn run(self) -> i64 { return self.bias + 2 }
+}
+
+impl[T] Beta for Boxed[T] {
+    fn run(self) -> i64 { return self.bias + 3 }
+}
+
+fn call_alpha[T: Alpha](x: T) -> i64 { return x.run() }
+fn call_beta[T: Beta](x: T) -> i64 { return x.run() }
+fn call_pure[T: PureRunner](x: T) -> i64 { return x.run() }
+fn call_marker[T: Marker](x: T) -> i64 { return 1 }
+fn call_bump[T: Stepper](mut x: T, d: i64) -> i64 { return x.bump(d) }
+
+@test("inherent and two trait run() methods dispatch to their own impl")
+fn test_inherent_and_two_traits_dispatch() {
+    let w = Worker { base: 5 }
+    assert_eq(w.run(), 15)
+    assert_eq(call_alpha(w), 25)
+    assert_eq(call_beta(w), 35)
+    assert_eq(call_pure(w), 45)
+    assert_eq(call_marker(w), 1)
+}
+
+@test("declaration order does not cross-wire inherent and trait dispatch")
+fn test_reversed_decl_order_dispatch() {
+    let r = RevWorker { base: 7 }
+    assert_eq(r.run(), 307)
+    assert_eq(call_alpha(r), 107)
+    assert_eq(call_beta(r), 207)
+}
+
+@test("generic target type dispatches inherent and trait run() through selected impl")
+fn test_generic_target_trait_dispatch() {
+    let b = Boxed[i64] { value: 99, bias: 50 }
+    assert_eq(b.run(), 51)
+    assert_eq(call_alpha(b), 52)
+    assert_eq(call_beta(b), 53)
+}
+
+@test("mut self trait method dispatches through selected impl")
+fn test_mut_self_trait_dispatch() {
+    let mut w = Worker { base: 10 }
+    let got = call_bump(mut w, 6)
+    assert_eq(got, 16)
+}

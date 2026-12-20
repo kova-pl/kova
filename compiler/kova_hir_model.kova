@@ -781,15 +781,80 @@ impl TypedHir {
     }
 
     pub fn find_method_on_type(self, type_id: TypeId, method_name: String) -> DefId {
+        let mut fallback: DefId = HIR_NONE
         let mut i: i64 = 0
         while i < self.funcs.len() {
             let f = self.funcs.index_get(i)
             if f.is_method && f.owner_type_id == type_id && str_eq(self.pool.sym_text(f.name_sym), method_name) {
-                return f.def_id
+                let mut is_inherent = true
+                if f.impl_id != HIR_NONE && hir_i64(f.impl_id) < self.impls.len() {
+                    if self.impls.index_get(hir_i64(f.impl_id)).trait_sym != HIR_NONE {
+                        is_inherent = false
+                    }
+                }
+                if is_inherent { return f.def_id }
+                if fallback == HIR_NONE { fallback = f.def_id }
             }
             i += 1
         }
-        return HIR_NONE
+        return fallback
+    }
+
+    pub fn impl_matches_trait(self, im: HirImplDef, trait_id: DefId) -> bool {
+        if im.trait_sym == HIR_NONE || trait_id == HIR_NONE { return false }
+        let tidx = hir_i64(trait_id)
+        if tidx < 0 || tidx >= self.traits.len() { return false }
+        let tr = self.traits.index_get(tidx)
+        if im.trait_sym == tr.name_sym { return true }
+        let im_name = self.pool.sym_text(im.trait_sym)
+        let tr_name = self.pool.sym_text(tr.name_sym)
+        if str_eq(im_name, tr_name) { return true }
+        let ilen = str_len(im_name)
+        let tlen = str_len(tr_name)
+        if ilen > tlen && str_at(im_name, ilen - tlen - 1) == 46 {
+            if str_eq(str_slice(im_name, ilen - tlen, ilen), tr_name) { return true }
+        }
+        if tlen > ilen && str_at(tr_name, tlen - ilen - 1) == 46 {
+            if str_eq(str_slice(tr_name, tlen - ilen, tlen), im_name) { return true }
+        }
+        return false
+    }
+
+    pub fn find_trait_impl_method(self, trait_id: DefId, type_id: TypeId, method_name: String) -> DefId {
+        if trait_id == HIR_NONE || type_id == HIR_NONE { return HIR_NONE }
+        let trow = self.pool.type_row(type_id)
+        let base_tid = if trow.def_id != HIR_NONE && hir_i64(trow.def_id) < self.types.len() {
+            self.types.index_get(hir_i64(trow.def_id)).type_id
+        } else { type_id }
+        let mut base_match: DefId = HIR_NONE
+        let mut i: i64 = 0
+        while i < self.impls.len() {
+            let im = self.impls.index_get(i)
+            if !self.impl_matches_trait(im, trait_id) || im.method_len == 0 {
+                i += 1
+                continue
+            }
+            let exact_ty = im.target_type_id == type_id
+            let base_ty = im.target_type_id == base_tid ||
+                (trow.def_id != HIR_NONE && self.pool.type_row(im.target_type_id).def_id == trow.def_id)
+            if exact_ty || base_ty {
+                let mut mi: i64 = 0
+                while mi < hir_i64(im.method_len) {
+                    let fid = self.extra_u32.index_get(hir_i64(im.method_start) + mi)
+                    if fid != HIR_NONE && hir_i64(fid) < self.funcs.len() {
+                        let f = self.funcs.index_get(hir_i64(fid))
+                        if str_eq(self.pool.sym_text(f.name_sym), method_name) {
+                            if exact_ty { return f.def_id }
+                            if base_match == HIR_NONE { base_match = f.def_id }
+                            break
+                        }
+                    }
+                    mi += 1
+                }
+            }
+            i += 1
+        }
+        return base_match
     }
 
     pub fn find_type_def(self, def_id: DefId) -> Option[HirTypeDef] {
