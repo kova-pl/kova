@@ -424,7 +424,7 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
 
     buf_push_str(out, "impl " + tname + " {\n    pub fn encode_json(self, mut builder: JsonBuilder) -> void {\n")
     let transparent = hir_wire_kind(hir, td) == "transparent" && td.field_len == 1
-    let mut flattened = false
+    let mut encode_flattened = false
     if transparent {
         let f = hir.fields.index_get(hir_i64(td.field_start))
         let fname = hir.pool.sym_text(f.name_sym)
@@ -460,7 +460,7 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
                             hir.diags.error("E0827", td.span, "cannot flatten a type with unreflected members")
                         }
                     }
-                    flattened = true
+                    encode_flattened = true
                     buf_push_str(out, "self." + fname + ".__json_fields(mut builder)\n")
                 } else {
                     hdrv_emit_json_write_val(hir, out, f.type_id, wire, "self." + fname, 0)
@@ -506,8 +506,25 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
     }
     buf_push_str(out, "    }\n    pub fn to_json(self) -> String {\n        let mut builder = JsonBuilder.create()\n        defer builder.close()\n        self.encode_json(mut builder)\n        return builder.finish()\n    }\n")
 
+    let _ = encode_flattened
     // decode_json(cursor: JsonCursor) -> Result[T, JsonDecodeErr]
-    let input = if flattened { "__input" } else { "cursor" }
+    let mut decode_flattened = false
+    if !transparent && td.kind == HIR_TY_STRUCT {
+        let mut di: i64 = 0
+        while di < hir_i64(td.field_len) {
+            let df = hir.fields.index_get(hir_i64(td.field_start) + di)
+            let dfname = hir.pool.sym_text(df.name_sym)
+            let dkey = hir_attr_prefix(hir, td, dfname) + "json."
+            let dskip = (hir.attributes.get(dkey + "skip_deserializing") ?? "") == "true" || (hir.attributes.get(dkey + "skip") ?? "") == "true"
+            let dflat = (hir.attributes.get(dkey + "flatten") ?? "") == "true" && !hdrv_is_sensitive_member(hir, td, dfname, df.type_id)
+            if !dskip && dflat {
+                decode_flattened = true
+                break
+            }
+            di += 1
+        }
+    }
+    let input = if decode_flattened { "__input" } else { "cursor" }
     buf_push_str(out, "    pub fn decode_json(" + input + ": JsonCursor) -> Result[" + tname + ", JsonDecodeErr] {\n")
     if transparent {
         let f = hir.fields.index_get(hir_i64(td.field_start))
@@ -515,8 +532,8 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
         hdrv_emit_json_decode_val(hir, out, f.type_id)
         buf_push_str(out, " })\n")
     } else if td.kind == HIR_TY_STRUCT {
-        if flattened {
-            buf_push_str(out, "let __object = __input.read_raw_value()?\nlet cursor = JsonCursor.create(__object)\n")
+        if decode_flattened {
+            buf_push_str(out, "        let __object = __input.read_raw_value()?\n        let cursor = JsonCursor.create(__object)\n")
         }
         buf_push_str(out, "        cursor.expect_object_start()?\n")
         let mut i: i64 = 0
@@ -557,8 +574,11 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
         while i < hir_i64(td.field_len) {
             let f = hir.fields.index_get(hir_i64(td.field_start) + i)
             let fname = hir.pool.sym_text(f.name_sym)
-            if (hir.attributes.get(hir_attr_prefix(hir, td, fname) + "json.flatten") ?? "") == "true" && !hdrv_is_sensitive_member(hir, td, fname, f.type_id) {
-                buf_push_str(out, fname + ": " + hdrv_type_spelling(hir, f.type_id) + ".from_json_typed(__object)?,\n")
+            let fkey = hir_attr_prefix(hir, td, fname) + "json."
+            let fskip = (hir.attributes.get(fkey + "skip_deserializing") ?? "") == "true" || (hir.attributes.get(fkey + "skip") ?? "") == "true"
+            let fflat = (hir.attributes.get(fkey + "flatten") ?? "") == "true" && !hdrv_is_sensitive_member(hir, td, fname, f.type_id)
+            if !fskip && fflat {
+                buf_push_str(out, "            " + fname + ": " + hdrv_type_spelling(hir, f.type_id) + ".from_json_typed(__object)?,\n")
                 i += 1
                 continue
             }
@@ -566,6 +586,8 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
             let mut fallback = if is_opt { "None" } else { "{ return Err(JsonDecodeErr.MissingField) }" }
             if let Some(raw) = hir.attributes.get(hir_attr_prefix(hir, td, fname) + "=default") {
                 fallback = if f.type_id == HIR_TID_STRING { hdrv_quote(raw) } else { raw }
+            } else if let Some(expr) = hir.attributes.get(hir_attr_prefix(hir, td, fname) + "=expr") {
+                fallback = "(" + expr + ")"
             }
             buf_push_str(out, "            " + fname + ": __jf" + i64_text(i) + " ?? " + fallback + ",\n")
             i += 1
@@ -1144,9 +1166,11 @@ fn hdrv_emit_ast_expr(arena: AstArena, eid: u32, target_name: String, idx_var: S
         if !str_eq(field_var, "") && callee.kind == AST_EXPR_FIELD && str_eq(arena.str_at(callee.data1), "get") && hir_i64(n.data2) == 1 {
             let crecv = arena.node(callee.data0)
             if crecv.kind == AST_EXPR_IDENT && str_eq(arena.str_at(crecv.data0), field_var) {
-                let arg0 = arena.node(arena.extra_at(n.data1))
+                let arg0_id = arena.extra_at(n.data1)
+                let arg0 = arena.node(arg0_id)
+                let val_id = if arg0.kind == AST_EXPR_ARG { arg0.data1 } else { arg0_id }
                 buf_push_byte(out, 40)
-                hdrv_emit_ast_expr(arena, arg0.data1, target_name, idx_var, field_var, fidx, fname, fty_name, frow_kind, is_vec, field_count, out)
+                hdrv_emit_ast_expr(arena, val_id, target_name, idx_var, field_var, fidx, fname, fty_name, frow_kind, is_vec, field_count, out)
                 buf_push_str(out, "." + fname + ")")
                 return
             }
@@ -1283,27 +1307,113 @@ fn hdrv_emit_simple_stmt(arena: AstArena, sid: u32, target_name: String, idx_var
     }
 }
 
-fn hdrv_eval_ct_cond(cond_text: String) -> bool {
-    let mut t = hdrv_trim_spaces(cond_text)
-    while str_len(t) >= 2 && str_at(t, 0) == 40 && str_at(t, str_len(t) - 1) == 41 {
+fn hdrv_has_enclosing_parens(t: String) -> bool {
+    let len = str_len(t)
+    if len < 2 || str_at(t, 0) != 40 || str_at(t, len - 1) != 41 { return false }
+    let mut depth: i64 = 0
+    let mut in_str = false
+    let mut i: i64 = 0
+    while i < len {
+        let ch = str_at(t, i)
+        if in_str {
+            if ch == 92 && i + 1 < len { i += 2; continue }
+            if ch == 34 { in_str = false }
+        } else {
+            if ch == 34 { in_str = true }
+            else if ch == 40 { depth += 1 }
+            else if ch == 41 {
+                depth -= 1
+                if depth == 0 && i < len - 1 { return false }
+                if depth < 0 { return false }
+            }
+        }
+        i += 1
+    }
+    return depth == 0
+}
+
+fn hdrv_strip_parens(s: String) -> String {
+    let mut t = hdrv_trim_spaces(s)
+    while hdrv_has_enclosing_parens(t) {
         t = hdrv_trim_spaces(str_slice(t, 1, str_len(t) - 1))
     }
-    if str_eq(t, "true") { return true }
-    if str_eq(t, "false") { return false }
-    if str_len(t) > 1 && str_at(t, 0) == 33 { return !hdrv_eval_ct_cond(str_slice(t, 1, str_len(t))) }
+    return t
+}
+
+fn hdrv_find_top_level_op(t: String, b0: i64, b1: i64) -> i64 {
+    let len = str_len(t)
+    let mut depth: i64 = 0
+    let mut in_str = false
     let mut p: i64 = 0
-    while p < str_len(t) {
+    while p < len {
         let c = str_at(t, p)
-        if (c == 61 || c == 33) && p + 1 < str_len(t) && str_at(t, p + 1) == 61 {
-            let eq = str_eq(hdrv_trim_spaces(str_slice(t, 0, p)), hdrv_trim_spaces(str_slice(t, p + 2, str_len(t))))
-            return if c == 61 { eq } else { !eq }
-        }
-        if c == 62 || c == 60 {
-            let l = hir_parse_int_literal(hdrv_trim_spaces(str_slice(t, 0, p))) ?? 0
-            let r = hir_parse_int_literal(hdrv_trim_spaces(str_slice(t, p + 1, str_len(t)))) ?? 0
-            return if c == 62 { l > r } else { l < r }
+        if in_str {
+            if c == 92 && p + 1 < len { p += 2; continue }
+            if c == 34 { in_str = false }
+        } else {
+            if c == 34 { in_str = true }
+            else if c == 40 { depth += 1 }
+            else if c == 41 { depth -= 1 }
+            else if depth == 0 {
+                if b1 != 0 {
+                    if c == b0 && p + 1 < len && str_at(t, p + 1) == b1 { return p }
+                } else {
+                    if c == b0 { return p }
+                }
+            }
         }
         p += 1
+    }
+    return -1
+}
+
+fn hdrv_eval_ct_cond(cond_text: String) -> bool {
+    let t = hdrv_strip_parens(cond_text)
+    if str_eq(t, "true") { return true }
+    if str_eq(t, "false") { return false }
+    let len = str_len(t)
+    let or_pos = hdrv_find_top_level_op(t, 124, 124)
+    if or_pos >= 0 {
+        return hdrv_eval_ct_cond(str_slice(t, 0, or_pos)) || hdrv_eval_ct_cond(str_slice(t, or_pos + 2, len))
+    }
+    let and_pos = hdrv_find_top_level_op(t, 38, 38)
+    if and_pos >= 0 {
+        return hdrv_eval_ct_cond(str_slice(t, 0, and_pos)) && hdrv_eval_ct_cond(str_slice(t, and_pos + 2, len))
+    }
+    let eq_pos = hdrv_find_top_level_op(t, 61, 61)
+    if eq_pos >= 0 {
+        return str_eq(hdrv_strip_parens(str_slice(t, 0, eq_pos)), hdrv_strip_parens(str_slice(t, eq_pos + 2, len)))
+    }
+    let ne_pos = hdrv_find_top_level_op(t, 33, 61)
+    if ne_pos >= 0 {
+        return !str_eq(hdrv_strip_parens(str_slice(t, 0, ne_pos)), hdrv_strip_parens(str_slice(t, ne_pos + 2, len)))
+    }
+    let ge_pos = hdrv_find_top_level_op(t, 62, 61)
+    if ge_pos >= 0 {
+        let l = hir_parse_int_literal(hdrv_strip_parens(str_slice(t, 0, ge_pos))) ?? 0
+        let r = hir_parse_int_literal(hdrv_strip_parens(str_slice(t, ge_pos + 2, len))) ?? 0
+        return l >= r
+    }
+    let le_pos = hdrv_find_top_level_op(t, 60, 61)
+    if le_pos >= 0 {
+        let l = hir_parse_int_literal(hdrv_strip_parens(str_slice(t, 0, le_pos))) ?? 0
+        let r = hir_parse_int_literal(hdrv_strip_parens(str_slice(t, le_pos + 2, len))) ?? 0
+        return l <= r
+    }
+    let gt_pos = hdrv_find_top_level_op(t, 62, 0)
+    if gt_pos >= 0 {
+        let l = hir_parse_int_literal(hdrv_strip_parens(str_slice(t, 0, gt_pos))) ?? 0
+        let r = hir_parse_int_literal(hdrv_strip_parens(str_slice(t, gt_pos + 1, len))) ?? 0
+        return l > r
+    }
+    let lt_pos = hdrv_find_top_level_op(t, 60, 0)
+    if lt_pos >= 0 {
+        let l = hir_parse_int_literal(hdrv_strip_parens(str_slice(t, 0, lt_pos))) ?? 0
+        let r = hir_parse_int_literal(hdrv_strip_parens(str_slice(t, lt_pos + 1, len))) ?? 0
+        return l < r
+    }
+    if len > 1 && str_at(t, 0) == 33 {
+        return !hdrv_eval_ct_cond(str_slice(t, 1, len))
     }
     return false
 }
