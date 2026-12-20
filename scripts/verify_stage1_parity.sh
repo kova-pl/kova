@@ -168,7 +168,11 @@ verify_stage1() {
         printf '  Stage-1 exit %d, expected %d\n' "$status" "$expected" >&2
         failed=1
     elif ((expected != 0)) && [[ -n $expected_code ]]; then
-        primary=$(primary_diagnostic stage1.stderr)
+        if [[ $command == check ]]; then
+            primary=$(primary_diagnostic stage1.stdout)
+        else
+            primary=$(primary_diagnostic stage1.stderr)
+        fi
         if [[ -z $primary || ( $expected_code != any && $primary != "$expected_code" ) ]]; then
             printf '  Stage-1 primary diagnostic %s, expected %s with a source span\n' \
                 "${primary:-missing}" "${expected_code/any/an error}" >&2
