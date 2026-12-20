@@ -111,6 +111,14 @@ bool kova_sl_runs_here(keel_sl_sched_t* sched) { (void)sched; return false; }
 void kova_sl_park_link_task(void* task) { (void)task; abort(); }
 void kova_sl_park_unlink_task(void* task) { (void)task; abort(); }
 
+int32_t kova_select_arm_stackless(const void* arms, size_t count, void* cancel, int64_t deadline,
+                                  size_t* winner_out, void* op, void* ctx,
+                                  void** state_out, uint64_t* deadline_out) {
+    (void)arms; (void)count; (void)cancel; (void)deadline; (void)winner_out;
+    (void)op; (void)ctx; (void)state_out; (void)deadline_out;
+    abort();
+}
+
 keel_sl_sched_t* keel_sl_sched_create(size_t workers, size_t limit) {
     (void)workers; (void)limit;
     abort();
