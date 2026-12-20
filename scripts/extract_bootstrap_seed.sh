@@ -317,6 +317,13 @@ import re
 import sys
 
 root = sys.argv[1].encode()
+portable_libc = set("""
+    malloc calloc realloc free memcpy memmove memset memcmp memchr strlen strcmp
+    strncmp strchr strrchr fopen fclose fread fwrite fseek ftell fflush fputs getenv
+    exit abort copysign ilogb ldexp sqrt fabs floor ceil round trunc sin cos
+    tan exp log pow fmod fma fmin fmax isnan isinf
+""".split())
+owned_runtime = re.compile(r"(?:keel|kova|rt|kovar|kd)_[A-Za-z0-9_]+$")
 # These declarations are the only non-portable runtime ABI boundaries retained
 # by the portable seed. Snapshot functions return the 32-byte snapshot aggregate
 # through sret on every supported 64-bit target. Observation sinks use scalar
