@@ -286,6 +286,8 @@ root, output = map(Path, sys.argv[1:])
 packages = []
 for directory in (root / "runtime", root / "core"):
     for source in sorted(directory.rglob("*.kova")):
+        if source.name.endswith("_wasm.kova") or source.name == "reactor_windows.kova":
+            continue
         for line in source.read_text(encoding="utf-8").splitlines()[:20]:
             if line.startswith("package "):
                 package = line.split()[1]
@@ -331,8 +333,11 @@ definition = re.compile(r"^define .*@([\"A-Za-z0-9_.$-]+)\(", re.MULTILINE)
 for module in main_dir.glob("*.ll"):
     defined.update(definition.findall(module.read_text(encoding="utf-8")))
 for module in runtime_dir.glob("*.ll"):
-    if defined.intersection(definition.findall(module.read_text(encoding="utf-8"))):
+    module_defined = definition.findall(module.read_text(encoding="utf-8"))
+    if defined.intersection(module_defined):
         module.unlink()
+    else:
+        defined.update(module_defined)
 PYTHON
 shopt -s nullglob
 RUNTIME_PACKAGE_LL=("$RUNTIME_LL_DIR"/*.ll)
