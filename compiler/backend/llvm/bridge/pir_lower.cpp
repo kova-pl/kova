@@ -690,6 +690,13 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                     linkage = llvm::GlobalValue::WeakODRLinkage;
                     vis = llvm::GlobalValue::HiddenVisibility;
                 }
+            } else if (config_.has_shard && mod_.getTargetTriple().isOSBinFormatCOFF() &&
+                       logical_name != "main" &&
+                       logical_name != "keel_vthread_entry" &&
+                       logical_name != "keel_vthread_entry$sl_init" &&
+                       f.export_sym == CBPIR_NONE) {
+                linkage = llvm::GlobalValue::WeakODRLinkage;
+                vis = llvm::GlobalValue::HiddenVisibility;
             } else if (config_.coff_exe() && logical_name != "main" &&
                        logical_name != "keel_vthread_entry" &&
                        logical_name != "keel_vthread_entry$sl_init" &&
@@ -1090,7 +1097,10 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
             wrapper = nullptr;
         }
     }
-    const auto exp_linkage = (config_.export_only() && config_.package_object())
+    const bool coff_comdat_wrapper = mod_.getTargetTriple().isOSBinFormatCOFF() &&
+        (config_.has_shard || (config_.export_only() && config_.package_object()));
+    const auto exp_linkage = (coff_comdat_wrapper ||
+                              (config_.export_only() && config_.package_object()))
         ? llvm::GlobalValue::WeakODRLinkage
         : llvm::GlobalValue::ExternalLinkage;
     if (!wrapper) {
@@ -1098,6 +1108,10 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
     } else {
         wrapper->setLinkage(exp_linkage);
         wrapper->setVisibility(llvm::GlobalValue::DefaultVisibility);
+    }
+    if (exp_linkage == llvm::GlobalValue::WeakODRLinkage &&
+        !config_.is_wasm && !mod_.getTargetTriple().isOSBinFormatMachO()) {
+        wrapper->setComdat(mod_.getOrInsertComdat(wrapper->getName()));
     }
     apply_c_abi_fn_attrs(wrapper, ret_abi, param_abis);
     if (config_.export_only() && !config_.is_wasm) {

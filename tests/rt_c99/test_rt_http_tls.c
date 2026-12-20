@@ -1512,8 +1512,8 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
     peers_t peers = open_peers();
     // Linux doubles SO_SNDBUF, while Darwin keeps the requested size. Use the
     // same effective lower bound on both platforms for TLS record framing.
-    set_socket_buffer(peers.client, SO_SNDBUF, 65536);
-    set_socket_buffer(peers.server, SO_RCVBUF, 131072);
+    set_socket_buffer(peers.client, SO_SNDBUF, 32768);
+    set_socket_buffer(peers.server, SO_RCVBUF, 16384);
     const uint64_t deadline = keel_monotonic_now_ns() + 30 * second;
     https_send_server_t server = {
         .fd = &peers.server,

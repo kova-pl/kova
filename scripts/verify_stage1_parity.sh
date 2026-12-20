@@ -20,7 +20,7 @@ shift
 gate=step12
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=golden|--gate=v1|--gate=v05|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=fmt|--gate=stdlib-batteries)
+        --gate=step12|--gate=all|--gate=zerokir|--gate=golden|--gate=v1|--gate=v05|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=fmt|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         *) usage >&2; exit 2 ;;
@@ -1223,7 +1223,53 @@ verify_v05_breaking_syntax() {
     verify check "$fixtures/v05_neg_sync_lock_guard_suspend_e0975.kova" 1 E0975
 }
 
+verify_zerokir() {
+    # This is the active Zero-KIR Stage-1 suite. Legacy v1 fixtures remain in
+    # --gate=all for parity tracking and are intentionally excluded here.
+    verify_fmt
+
+    local source
+    for source in \
+        "$fixtures/v05_pos_bind_readonly_projection.kova" \
+        "$fixtures/v05_pos_effect_multi_cb_and_build_profile.kova" \
+        "$fixtures/v05_pos_bmeta_three_layer_invalidation.kova" \
+        "$fixtures/v05_pos_wave2_obs_wait_envelope.kova" \
+        "$fixtures/v05_pos_std_prod_primitives.kova" \
+        "$fixtures/v05_pos_obs_p0_gates_linux.kova" \
+        "$fixtures/v05_pos_db_chaos_dst_gates.kova"; do
+        verify run "$source" 0
+    done
+    for source in \
+        "$fixtures/pos_context_mem.kova" \
+        "$fixtures/pos_defer_order.kova" \
+        "$fixtures/pos_enum_match.kova" \
+        "$fixtures/pos_for_iflet.kova" \
+        "$fixtures/pos_import_diamond/main.kova"; do
+        verify run "$source" 0
+    done
+    verify run "$examples/hello.kova" 0
+    verify run "$examples/ffi_demo.kova" 0
+    verify test "$examples/test_suite_demo.kova" 0
+
+    verify check "$fixtures/rfc2_pos_lazy_type.kova" 0
+    verify run "$fixtures/rfc2_context_identity.kova" 0
+    verify check "$root_dir/tests/fail/bad_syntax.kova" 1 E0120
+    verify check "$root_dir/tests/fail/unhandled_result.kova" 1 E0203
+    verify check "$fixtures/neg_sema_immut.kova" 1 E0203
+    verify check "$fixtures/neg_sema_type.kova" 1 E0202
+    verify check "$fixtures/neg_sema_undef.kova" 1 E0200
+    verify check "$fixtures/neg_struct_bad_field.kova" 1 E0204
+    verify check "$fixtures/neg_v1_legacy_error_union.kova" 1 E0121
+
+    mkdir -- 'path with spaces'
+    cp -- "$examples/hello.kova" "$examples/test_suite_demo.kova" 'path with spaces/'
+    verify check 'path with spaces/hello.kova' 0
+    verify run 'path with spaces/hello.kova' 0
+    verify test 'path with spaces/test_suite_demo.kova' 0
+}
+
 case "$gate" in
+    zerokir) verify_zerokir ;;
     issue3) verify_issue3 ;;
     issue4) verify_issue4 ;;
     issue5) verify_issue5 ;;

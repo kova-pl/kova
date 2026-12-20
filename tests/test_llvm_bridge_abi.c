@@ -1753,6 +1753,72 @@ static void test_pir_dwarf_and_stackless(const char *directory)
     free(blob);
 }
 
+static void test_pir_coff_comdat_linkage(const char *directory)
+{
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, "coff_comdat_demo");
+    uint32_t t_void = cb_type(&b, 1 /*VOID*/, 0, 0, 1, cb_sym(&b, "void"),
+                              TB_NONE, TB_NONE, 0, 0);
+    uint32_t helper = cb_func(&b, "helper", "keel_fn_coff_helper", t_void,
+                              0, 0, 0, TB_NONE);
+    uint32_t exported = cb_func(&b, "exported", "keel_fn_coff_exported", t_void,
+                                0, 0, 0, TB_NONE);
+    b.funcs[exported].export_sym = cb_sym(&b, "keel_coff_exported");
+
+    for (uint32_t fn = 0; fn < 2; ++fn) {
+        uint32_t inst_start = b.inst_count;
+        cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 0, 0, 0, TB_NONE);
+        uint32_t extra_start = cb_extra(&b, 0);
+        uint32_t block = cb_block(&b, extra_start, 1, 1);
+        b.funcs[fn].pod_index = b.pod_count;
+        b.pods[b.pod_count++] = (test_cbpir_pod){fn, block, 1, inst_start, 1,
+                                                 0, 0, 0, 0, TB_NONE, 0, 0};
+    }
+
+    size_t blob_size = 0;
+    uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &blob_size);
+    const keel_llvm_bridge_cgu_options cgu_opts = {
+        {KEEL_LLVM_BRIDGE_NATIVE, "x86_64-pc-windows-msvc"}, 0, 1, NULL
+    };
+    const uint32_t shard_ids[] = {helper, exported};
+    const uint32_t modes[] = {
+        0,
+        KEEL_LLVM_BRIDGE_PIR_FLAG_EXPORT_ONLY | KEEL_LLVM_BRIDGE_PIR_FLAG_PACKAGE_OBJECT,
+    };
+
+    for (size_t mode = 0; mode < sizeof(modes) / sizeof(modes[0]); ++mode) {
+        keel_llvm_bridge_cgu *cgu = NULL;
+        keel_llvm_bridge_status create_status =
+            keel_llvm_bridge_cgu_create(&cgu_opts, &cgu, &error);
+        if (create_status == KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET) {
+            free(blob);
+            return;
+        }
+        check_status(create_status, KEEL_LLVM_BRIDGE_OK, __LINE__);
+        keel_llvm_bridge_pir_options pir_opts = {
+            0, modes[mode], KEEL_LLVM_BRIDGE_SANITIZER_NONE,
+            mode == 0 ? 2u : 0u, mode == 0 ? shard_ids : NULL, "coff_comdat.pir"
+        };
+        char ir_path[4096];
+        snprintf(ir_path, sizeof(ir_path), "%s/pir_coff_comdat_%zu.ll", directory, mode);
+        STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, blob_size, &pir_opts, &error),
+               KEEL_LLVM_BRIDGE_OK);
+        STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
+        CHECK(file_contains(ir_path, "$keel_fn_coff_helper = comdat any",
+                            strlen("$keel_fn_coff_helper = comdat any")));
+        CHECK(file_contains(ir_path, "define weak_odr hidden void @keel_fn_coff_helper",
+                            strlen("define weak_odr hidden void @keel_fn_coff_helper")));
+        CHECK(file_contains(ir_path, "$keel_coff_exported = comdat any",
+                            strlen("$keel_coff_exported = comdat any")));
+        CHECK(file_contains(ir_path, "define weak_odr void @keel_coff_exported",
+                            strlen("define weak_odr void @keel_coff_exported")));
+        CHECK(remove(ir_path) == 0);
+        keel_llvm_bridge_cgu_destroy(cgu);
+    }
+    free(blob);
+}
+
 /* Test 6: Malformed/truncated/invalid CBPIR blob fail-closed rejection */
 static void test_pir_malformed_rejection(void)
 {
@@ -2196,6 +2262,7 @@ int main(int argc, char **argv)
     test_pir_structs_sret_closures(directory);
     test_pir_poly_tls_atomics(directory);
     test_pir_sharding_and_threads(directory);
+    test_pir_coff_comdat_linkage(directory);
     test_pir_dwarf_and_stackless(directory);
     test_pir_malformed_rejection();
     test_pir_const_strtab_bounds(directory);
