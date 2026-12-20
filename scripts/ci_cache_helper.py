@@ -1629,6 +1629,15 @@ def _archive_member_payload(member: bytes, header: bytes) -> bytes:
     return payload
 
 
+def _archive_member_is_special(member: bytes, header: bytes) -> bool:
+    name = _archive_member_name(header)
+    if name.startswith(b"#1/"):
+        name_size = int(name[3:] or b"0")
+        size = int(header[48:58].strip() or b"0")
+        name = member[60:60 + min(name_size, size)].rstrip(b"\0")
+    return name in _ARCHIVE_SPECIAL_MEMBERS
+
+
 def _strip_nested_archives(path: Path) -> bool:
     data = path.read_bytes()
     if not data.startswith(_ARCHIVE_MAGIC):
@@ -1648,9 +1657,8 @@ def _strip_nested_archives(path: Path) -> bool:
         if end > len(data):
             raise CacheError(f"truncated archive member payload in {path}")
         member = data[offset:end]
-        name = _archive_member_name(header)
         payload = _archive_member_payload(member, header)
-        if name not in _ARCHIVE_SPECIAL_MEMBERS and payload.startswith(_ARCHIVE_MAGIC):
+        if not _archive_member_is_special(member, header) and payload.startswith(_ARCHIVE_MAGIC):
             nested = True
         else:
             members.append(member)
@@ -1661,7 +1669,7 @@ def _strip_nested_archives(path: Path) -> bool:
     rewritten = _ARCHIVE_MAGIC + b"".join(
         member + (b"\n" if len(member) % 2 else b"")
         for member in members
-        if _archive_member_name(member[:60]) not in _ARCHIVE_SPECIAL_MEMBERS
+        if not _archive_member_is_special(member, member[:60])
     )
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
         temporary = Path(stream.name)
