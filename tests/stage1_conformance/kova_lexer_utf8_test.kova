@@ -42,13 +42,14 @@ import stage1.kova_syntax_arena.{
 }
 
 extern "C" fn keel_buf_new() -> i64
+extern "C" fn keel_buf_free(h: i64) -> void
 extern "C" fn keel_buf_push_byte_r(h: i64, ch: i64) -> i64
 extern "C" fn keel_buf_push_str_r(h: i64, s: String) -> i64
 extern "C" fn keel_buf_as_str(h: i64) -> String
-extern "C" fn keel_str_len(s: String) -> i64
+extern "C" fn keel_str_byte_len(s: String) -> i64
 
 fn check_valid_utf8(text: String) -> bool {
-    let n = unsafe { keel_str_len(text) }
+    let n = unsafe { keel_str_byte_len(text) }
     let mut i: i64 = 0
     while i < n {
         let b = syn_scan_at(text, n, i)
@@ -89,9 +90,41 @@ fn assert_tok(stream: SyntaxTokenStream, idx: i64, kind: i64, text: String, line
     assert_eq(stream.offsets.index_get(idx), offset)
 }
 
+@test("check_valid_utf8 accepts valid UTF-8 and rejects invalid byte sequences")
+fn test_check_valid_utf8_helper() {
+    assert_msg(check_valid_utf8(""), "empty string must be valid UTF-8")
+    assert_msg(check_valid_utf8("ascii_123"), "ASCII string must be valid UTF-8")
+    assert_msg(check_valid_utf8("你好，世界😀"), "multi-byte UTF-8 string must be valid UTF-8")
+
+    let b1 = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b1) } }
+    let _c0 = unsafe { keel_buf_push_byte_r(b1, 128) }
+    assert_msg(!check_valid_utf8(unsafe { keel_buf_as_str(b1) }), "isolated continuation byte must fail UTF-8 check")
+
+    let b2 = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b2) } }
+    let _t0 = unsafe { keel_buf_push_byte_r(b2, 228) }
+    assert_msg(!check_valid_utf8(unsafe { keel_buf_as_str(b2) }), "truncated lead byte must fail UTF-8 check")
+
+    let b3 = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b3) } }
+    let _s0 = unsafe { keel_buf_push_byte_r(b3, 237) }
+    let _s1 = unsafe { keel_buf_push_byte_r(b3, 160) }
+    let _s2 = unsafe { keel_buf_push_byte_r(b3, 128) }
+    assert_msg(!check_valid_utf8(unsafe { keel_buf_as_str(b3) }), "UTF-16 surrogate must fail UTF-8 check")
+
+    let b4 = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b4) } }
+    let _o0 = unsafe { keel_buf_push_byte_r(b4, 224) }
+    let _o1 = unsafe { keel_buf_push_byte_r(b4, 128) }
+    let _o2 = unsafe { keel_buf_push_byte_r(b4, 175) }
+    assert_msg(!check_valid_utf8(unsafe { keel_buf_as_str(b4) }), "overlong UTF-8 sequence must fail UTF-8 check")
+}
+
 @test("rejects UTF-8 BOM with single E0001 and preserves following token boundary")
 fn test_reject_utf8_bom() {
     let b = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b) } }
     let _b0 = unsafe { keel_buf_push_byte_r(b, 239) }
     let _b1 = unsafe { keel_buf_push_byte_r(b, 187) }
     let _b2 = unsafe { keel_buf_push_byte_r(b, 191) }
@@ -114,6 +147,7 @@ fn test_reject_utf8_bom() {
 @test("rejects Chinese punctuation and multi-byte UTF-8 with one E0001 per scalar")
 fn test_reject_chinese_punctuation_and_multibyte_utf8() {
     let b = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b) } }
     let _s0 = unsafe { keel_buf_push_str_r(b, "let a = 1") }
     // U+FF1B FULLWIDTH SEMICOLON: EF BC 9B
     let _p0 = unsafe { keel_buf_push_byte_r(b, 239) }
@@ -159,6 +193,7 @@ fn test_reject_chinese_punctuation_and_multibyte_utf8() {
 fn test_reject_isolated_continuation_and_malformed_utf8() {
     // Isolated continuation bytes 0x80 and 0xBF
     let b1 = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b1) } }
     let _a0 = unsafe { keel_buf_push_str_r(b1, "foo") }
     let _a1 = unsafe { keel_buf_push_byte_r(b1, 128) }
     let _a2 = unsafe { keel_buf_push_str_r(b1, "bar") }
@@ -176,6 +211,7 @@ fn test_reject_isolated_continuation_and_malformed_utf8() {
 
     // Truncated 3-byte lead before ASCII identifier must not swallow 'x'
     let b2 = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b2) } }
     let _t0 = unsafe { keel_buf_push_byte_r(b2, 228) }
     let _t1 = unsafe { keel_buf_push_str_r(b2, "x") }
     let s2 = lex_syntax_source(unsafe { keel_buf_as_str(b2) }, "trunc_ascii.kova", 4)
@@ -188,6 +224,7 @@ fn test_reject_isolated_continuation_and_malformed_utf8() {
 
     // Truncated 3-byte sequence at EOF
     let b3 = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b3) } }
     let _e0 = unsafe { keel_buf_push_str_r(b3, "a") }
     let _e1 = unsafe { keel_buf_push_byte_r(b3, 228) }
     let _e2 = unsafe { keel_buf_push_byte_r(b3, 184) }
@@ -201,6 +238,7 @@ fn test_reject_isolated_continuation_and_malformed_utf8() {
 
     // Invalid UTF-16 surrogate ED A0 80 and overlong E0 80 AF followed by ASCII punctuation
     let b4 = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b4) } }
     let _u0 = unsafe { keel_buf_push_byte_r(b4, 237) }
     let _u1 = unsafe { keel_buf_push_byte_r(b4, 160) }
     let _u2 = unsafe { keel_buf_push_byte_r(b4, 128) }
@@ -222,6 +260,7 @@ fn test_reject_isolated_continuation_and_malformed_utf8() {
 @test("rejects DEL byte 0x7f with E0001 and tracks line and column accurately")
 fn test_reject_del_byte() {
     let b = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b) } }
     let _d0 = unsafe { keel_buf_push_str_r(b, "x") }
     let _d1 = unsafe { keel_buf_push_byte_r(b, 127) }
     let _d2 = unsafe { keel_buf_push_str_r(b, "y\n") }
