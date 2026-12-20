@@ -2,11 +2,77 @@ import std.bytes.{Bytes}
 import std.cli.{ProgressBar, Prompt, PromptErr}
 import std.text.{byte_len, ends_with, starts_with}
 
+@cfg(target_os: "linux")
 extern "C" fn pipe(fds: *mut i32) -> i32
+@cfg(target_os: "macos")
+extern "C" fn pipe(fds: *mut i32) -> i32
+@cfg(target_os: "windows")
+extern "C" fn _pipe(fds: *mut i32, psize: u32, textmode: i32) -> i32
+
+@cfg(target_os: "linux")
 extern "C" fn write(fd: i32, buffer: *const u8, count: usize) -> i64
+@cfg(target_os: "macos")
+extern "C" fn write(fd: i32, buffer: *const u8, count: usize) -> i64
+@cfg(target_os: "windows")
+extern "C" fn _write(fd: i32, buffer: *const u8, count: u32) -> i32
+
+@cfg(target_os: "linux")
 extern "C" fn close(fd: i32) -> i32
+@cfg(target_os: "macos")
+extern "C" fn close(fd: i32) -> i32
+@cfg(target_os: "windows")
+extern "C" fn _close(fd: i32) -> i32
+
+@cfg(target_os: "linux")
 extern "C" fn dup(fd: i32) -> i32
+@cfg(target_os: "macos")
+extern "C" fn dup(fd: i32) -> i32
+@cfg(target_os: "windows")
+extern "C" fn _dup(fd: i32) -> i32
+
+@cfg(target_os: "linux")
 extern "C" fn dup2(oldfd: i32, newfd: i32) -> i32
+@cfg(target_os: "macos")
+extern "C" fn dup2(oldfd: i32, newfd: i32) -> i32
+@cfg(target_os: "windows")
+extern "C" fn _dup2(oldfd: i32, newfd: i32) -> i32
+
+@cfg(target_os: "linux")
+fn os_pipe(fds: *mut i32) -> i32 { return unsafe { pipe(fds) } }
+@cfg(target_os: "macos")
+fn os_pipe(fds: *mut i32) -> i32 { return unsafe { pipe(fds) } }
+@cfg(target_os: "windows")
+fn os_pipe(fds: *mut i32) -> i32 { return unsafe { _pipe(fds, 16384, 0x8000) } }
+
+@cfg(target_os: "linux")
+fn os_write(fd: i32, buffer: *const u8, count: usize) -> i64 { return unsafe { write(fd, buffer, count) } }
+@cfg(target_os: "macos")
+fn os_write(fd: i32, buffer: *const u8, count: usize) -> i64 { return unsafe { write(fd, buffer, count) } }
+@cfg(target_os: "windows")
+fn os_write(fd: i32, buffer: *const u8, count: usize) -> i64 {
+    return builtin.lossy_to[i64](unsafe { _write(fd, buffer, builtin.lossy_to[u32](count)) })
+}
+
+@cfg(target_os: "linux")
+fn os_close(fd: i32) -> i32 { return unsafe { close(fd) } }
+@cfg(target_os: "macos")
+fn os_close(fd: i32) -> i32 { return unsafe { close(fd) } }
+@cfg(target_os: "windows")
+fn os_close(fd: i32) -> i32 { return unsafe { _close(fd) } }
+
+@cfg(target_os: "linux")
+fn os_dup(fd: i32) -> i32 { return unsafe { dup(fd) } }
+@cfg(target_os: "macos")
+fn os_dup(fd: i32) -> i32 { return unsafe { dup(fd) } }
+@cfg(target_os: "windows")
+fn os_dup(fd: i32) -> i32 { return unsafe { _dup(fd) } }
+
+@cfg(target_os: "linux")
+fn os_dup2(oldfd: i32, newfd: i32) -> i32 { return unsafe { dup2(oldfd, newfd) } }
+@cfg(target_os: "macos")
+fn os_dup2(oldfd: i32, newfd: i32) -> i32 { return unsafe { dup2(oldfd, newfd) } }
+@cfg(target_os: "windows")
+fn os_dup2(oldfd: i32, newfd: i32) -> i32 { return unsafe { _dup2(oldfd, newfd) } }
 
 const I64_MAX: i64 = 9223372036854775807
 const I64_MIN: i64 = -9223372036854775807 - 1
@@ -20,7 +86,7 @@ fn make_pipe_with_bytes(mut data: Bytes) -> i32 {
     fd_buf.set_len(8)
     let raw_ptr = fd_buf.as_mut_ptr()
     let fds_ptr = unsafe { ptr.from_addr[*mut i32](builtin.addr(raw_ptr)) }
-    let rc = unsafe { pipe(fds_ptr) }
+    let rc = os_pipe(fds_ptr)
     assert_eq(rc, 0)
     let addr = unsafe { builtin.lossy_to[i64](builtin.addr(raw_ptr)) }
     let read_fd = unsafe { ptr_load[i32](addr, 0) }
@@ -34,12 +100,12 @@ fn make_pipe_with_bytes(mut data: Bytes) -> i32 {
             let chunk_ptr = unsafe {
                 ptr.from_addr[*const u8](base_addr + builtin.lossy_to[usize](written))
             }
-            let n = unsafe { write(write_fd, chunk_ptr, builtin.lossy_to[usize](total - written)) }
+            let n = os_write(write_fd, chunk_ptr, builtin.lossy_to[usize](total - written))
             assert_msg(n > 0, "pipe write failed")
             written += n
         }
     }
-    let _ = unsafe { close(write_fd) }
+    let _ = os_close(write_fd)
     return read_fd
 }
 
@@ -52,10 +118,26 @@ fn make_pipe_with_str(text: String) -> i32 {
     return make_pipe_with_bytes(mut data)
 }
 
+fn make_overlong_stdin_pipe() -> i32 {
+    let mut raw = Bytes.try_with_capacity(4120) catch {
+        assert_msg(false, "failed to allocate overlong stdin buffer")
+        return -1
+    }
+    defer raw.drop()
+    let mut i: i64 = 0
+    while i < 4097 {
+        raw.push_byte(97) catch { assert_msg(false, "push 'a' failed") }
+        i += 1
+    }
+    raw.push_byte(10) catch { assert_msg(false, "push newline failed") }
+    raw.append_str("After\n") catch { assert_msg(false, "append After failed") }
+    return make_pipe_with_bytes(mut raw)
+}
+
 @test("prompt reads consecutive lines without overread")
 fn test_prompt_consecutive_lines_no_overread() -> void {
     let read_fd = make_pipe_with_str("Alice\nBob\n")
-    defer { let _ = unsafe { close(read_fd) } }
+    defer { let _ = os_close(read_fd) }
 
     let first = Prompt.read_line_from_fd(read_fd, 64) catch {
         assert_msg(false, "first prompt line failed")
@@ -77,25 +159,126 @@ fn test_prompt_consecutive_lines_no_overread() -> void {
 @test("prompt stdin input reads consecutive lines via fd 0")
 fn test_prompt_stdin_input_consecutive() -> void {
     let read_fd = make_pipe_with_str("Alice\nBob\n")
-    let saved_stdin = unsafe { dup(0) }
+    defer { let _ = os_close(read_fd) }
+    let saved_stdin = os_dup(0)
     assert_msg(saved_stdin >= 0, "dup(0) failed")
-    assert_msg(unsafe { dup2(read_fd, 0) } >= 0, "dup2(read_fd, 0) failed")
-    let _ = unsafe { close(read_fd) }
+    defer { let _ = os_close(saved_stdin) }
+    assert_msg(os_dup2(read_fd, 0) >= 0, "dup2(read_fd, 0) failed")
+    defer { let _ = os_dup2(saved_stdin, 0) }
 
     let first = Prompt.input("First name?", "default1")
     let second = Prompt.input("Second name?", "default2")
-
-    let _ = unsafe { dup2(saved_stdin, 0) }
-    let _ = unsafe { close(saved_stdin) }
 
     assert_eq(first, "Alice")
     assert_eq(second, "Bob")
 }
 
+@test("prompt try_* APIs surface InvalidUtf8 via fd 0")
+fn test_prompt_try_apis_invalid_utf8_via_stdin() -> void {
+    let mut raw = Bytes.try_with_capacity(64) catch {
+        assert_msg(false, "alloc failed")
+        return
+    }
+    defer raw.drop()
+    raw.push_byte(255) catch { assert_msg(false, "push 0xff failed") }
+    raw.push_byte(254) catch { assert_msg(false, "push 0xfe failed") }
+    raw.push_byte(10) catch { assert_msg(false, "push newline failed") }
+    raw.push_byte(255) catch { assert_msg(false, "push 0xff failed") }
+    raw.push_byte(10) catch { assert_msg(false, "push newline failed") }
+    raw.push_byte(254) catch { assert_msg(false, "push 0xfe failed") }
+    raw.push_byte(10) catch { assert_msg(false, "push newline failed") }
+    raw.append_str("Charlie\nyes\n2\n") catch { assert_msg(false, "append valid lines failed") }
+
+    let read_fd = make_pipe_with_bytes(mut raw)
+    defer { let _ = os_close(read_fd) }
+    let saved_stdin = os_dup(0)
+    assert_msg(saved_stdin >= 0, "dup(0) failed")
+    defer { let _ = os_close(saved_stdin) }
+    assert_msg(os_dup2(read_fd, 0) >= 0, "dup2(read_fd, 0) failed")
+    defer { let _ = os_dup2(saved_stdin, 0) }
+
+    let input_err = match Prompt.try_input("Name?", "fallback") {
+        Err(PromptErr.InvalidUtf8) => true,
+        _ => false,
+    }
+    assert_msg(input_err, "try_input should return InvalidUtf8")
+
+    let confirm_err = match Prompt.try_confirm("Continue?", false) {
+        Err(PromptErr.InvalidUtf8) => true,
+        _ => false,
+    }
+    assert_msg(confirm_err, "try_confirm should return InvalidUtf8")
+
+    let select_err = match Prompt.try_select_one("Pick?", ["alpha", "beta"]) {
+        Err(PromptErr.InvalidUtf8) => true,
+        _ => false,
+    }
+    assert_msg(select_err, "try_select_one should return InvalidUtf8")
+
+    let ok_name = Prompt.try_input("Name?", "fallback") catch {
+        assert_msg(false, "try_input after invalid utf8 failed")
+        return
+    }
+    assert_eq(ok_name, "Charlie")
+
+    let ok_confirm = Prompt.try_confirm("Continue?", false) catch {
+        assert_msg(false, "try_confirm after invalid utf8 failed")
+        return
+    }
+    assert_msg(ok_confirm, "try_confirm should parse yes")
+
+    let ok_select = Prompt.try_select_one("Pick?", ["alpha", "beta"]) catch {
+        assert_msg(false, "try_select_one after invalid utf8 failed")
+        return
+    }
+    let selected = ok_select ?? ""
+    assert_eq(selected, "beta")
+}
+
+@test("prompt try_* APIs surface LineTooLong via fd 0")
+fn test_prompt_try_apis_line_too_long_via_stdin() -> void {
+    let saved_stdin = os_dup(0)
+    assert_msg(saved_stdin >= 0, "dup(0) failed")
+    defer { let _ = os_close(saved_stdin) }
+    defer { let _ = os_dup2(saved_stdin, 0) }
+
+    let fd1 = make_overlong_stdin_pipe()
+    defer { let _ = os_close(fd1) }
+    assert_msg(os_dup2(fd1, 0) >= 0, "dup2(fd1, 0) failed")
+    let input_err = match Prompt.try_input("Name?", "fallback") {
+        Err(PromptErr.LineTooLong) => true,
+        _ => false,
+    }
+    assert_msg(input_err, "try_input should return LineTooLong")
+    let after1 = Prompt.try_input("After?", "fallback") catch {
+        assert_msg(false, "try_input recovery after LineTooLong failed")
+        return
+    }
+    assert_eq(after1, "After")
+
+    let fd2 = make_overlong_stdin_pipe()
+    defer { let _ = os_close(fd2) }
+    assert_msg(os_dup2(fd2, 0) >= 0, "dup2(fd2, 0) failed")
+    let confirm_err = match Prompt.try_confirm("Continue?", false) {
+        Err(PromptErr.LineTooLong) => true,
+        _ => false,
+    }
+    assert_msg(confirm_err, "try_confirm should return LineTooLong")
+
+    let fd3 = make_overlong_stdin_pipe()
+    defer { let _ = os_close(fd3) }
+    assert_msg(os_dup2(fd3, 0) >= 0, "dup2(fd3, 0) failed")
+    let select_err = match Prompt.try_select_one("Pick?", ["alpha", "beta"]) {
+        Err(PromptErr.LineTooLong) => true,
+        _ => false,
+    }
+    assert_msg(select_err, "try_select_one should return LineTooLong")
+}
+
 @test("prompt handles CRLF, empty line, and EOF without newline")
 fn test_prompt_crlf_empty_and_eof() -> void {
     let read_fd = make_pipe_with_str("  Alice  \r\n\nBob")
-    defer { let _ = unsafe { close(read_fd) } }
+    defer { let _ = os_close(read_fd) }
 
     let first = Prompt.read_line_from_fd(read_fd, 64) catch {
         assert_msg(false, "first line failed")
@@ -117,7 +300,7 @@ fn test_prompt_crlf_empty_and_eof() -> void {
 @test("prompt preserves multi-byte UTF-8 characters")
 fn test_prompt_multibyte_utf8() -> void {
     let read_fd = make_pipe_with_str("你好世界\n🚀 café\n")
-    defer { let _ = unsafe { close(read_fd) } }
+    defer { let _ = os_close(read_fd) }
 
     let first = Prompt.read_line_from_fd(read_fd, 64) catch {
         assert_msg(false, "utf8 first line failed")
@@ -133,8 +316,8 @@ fn test_prompt_multibyte_utf8() -> void {
 
 @test("prompt drains overlong line to newline and keeps next prompt clean")
 fn test_prompt_drains_overlong_line() -> void {
-    let read_fd = make_pipe_with_str("abcdefghij\nBob\nabcd\nNext\n")
-    defer { let _ = unsafe { close(read_fd) } }
+    let read_fd = make_pipe_with_str("abcdefghij\nBob\nabcd\nabcd\r\nabcd\rx\nNext\n")
+    defer { let _ = os_close(read_fd) }
 
     let too_long = match Prompt.read_line_from_fd(read_fd, 4) {
         Err(PromptErr.LineTooLong) => true,
@@ -153,6 +336,18 @@ fn test_prompt_drains_overlong_line() -> void {
         return
     }
     assert_eq(exact_fit, "abcd")
+
+    let exact_fit_crlf = Prompt.read_line_from_fd(read_fd, 4) catch {
+        assert_msg(false, "exact-fit CRLF line should succeed")
+        return
+    }
+    assert_eq(exact_fit_crlf, "abcd")
+
+    let cr_body_overflow = match Prompt.read_line_from_fd(read_fd, 4) {
+        Err(PromptErr.LineTooLong) => true,
+        _ => false,
+    }
+    assert_msg(cr_body_overflow, "expected LineTooLong when CR is followed by non-LF byte")
 
     let trailing = Prompt.read_line_from_fd(read_fd, 4) catch {
         assert_msg(false, "line after exact-fit should succeed")
@@ -174,7 +369,7 @@ fn test_prompt_invalid_utf8_returns_error() -> void {
     raw.append_str("OkLine\n") catch { assert_msg(false, "append OkLine failed") }
 
     let read_fd = make_pipe_with_bytes(mut raw)
-    defer { let _ = unsafe { close(read_fd) } }
+    defer { let _ = os_close(read_fd) }
 
     let got_invalid_utf8 = match Prompt.read_line_from_fd(read_fd, 64) {
         Err(PromptErr.InvalidUtf8) => true,

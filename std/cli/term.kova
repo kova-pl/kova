@@ -8,7 +8,7 @@ import std.internal.rt
 import std.internal.terminal.{color_enabled}
 import std.text
 
-extern "C" fn read(fd: i32, buffer: *mut u8, count: usize) -> i64
+extern "C" fn keel_rt_host_read(fd: i32, buffer: *mut u8, count: i64) -> i64
 
 const PROMPT_MAX_LINE_BYTES: i64 = 4096
 const PROGRESS_MAX_WIDTH: i64 = 1024
@@ -74,8 +74,9 @@ fn read_prompt_line_from_fd(fd: i32, max_bytes: i64) -> Result[String, PromptErr
     let byte_ptr = scratch.as_mut_ptr()
 
     let mut overflowed = false
+    let mut pending_cr = false
     while true {
-        let count = unsafe { read(fd, byte_ptr, 1) }
+        let count = unsafe { keel_rt_host_read(fd, byte_ptr, 1) }
         if count < 0 {
             return Err(PromptErr.IoError)
         }
@@ -84,9 +85,24 @@ fn read_prompt_line_from_fd(fd: i32, max_bytes: i64) -> Result[String, PromptErr
         }
         let ch = scratch.at(0) ?? 0
         if ch == 10 {
+            pending_cr = false
             break
         }
         if overflowed {
+            continue
+        }
+        if pending_cr {
+            pending_cr = false
+            if buffer.len() >= limit {
+                overflowed = true
+                continue
+            }
+            buffer.push_byte(13) catch {
+                return Err(PromptErr.OutOfMemory)
+            }
+        }
+        if ch == 13 {
+            pending_cr = true
             continue
         }
         if buffer.len() >= limit {
@@ -263,26 +279,19 @@ impl ProgressBar {
             width
         }
         let filled = scale_progress(current, total, size)
-        let mut bar_buf = Bytes.try_with_capacity(size) catch {
-            let mut fallback = ""
-            let mut idx = 0
-            while idx < size {
-                fallback = fallback + if idx < filled { "#" } else { "-" }
-                idx += 1
-            }
-            let percent = scale_progress(current, total, 100)
-            return "[" + fallback + "] " + fmt_i64(percent) + "%"
-        }
-        defer bar_buf.drop()
+        let percent = scale_progress(current, total, 100)
+        let percent_text = fmt_i64(percent)
+        let mut out = Buf.with_capacity(builtin.lossy_to[usize](size + 4 + byte_len(percent_text)))
+        out.push_str("[")
         let mut index = 0
         while index < size {
-            let ch: u8 = if index < filled { 35 } else { 45 }
-            bar_buf.push_byte(ch) catch { break }
+            out.push_str(if index < filled { "#" } else { "-" })
             index += 1
         }
-        let bar = bar_buf.to_str() catch { "" }
-        let percent = scale_progress(current, total, 100)
-        return "[" + bar + "] " + fmt_i64(percent) + "%"
+        out.push_str("] ")
+        out.push_str(percent_text)
+        out.push_str("%")
+        return out.into_string()
     }
 
     pub fn print_update(current: i64, total: i64, width: i64) -> void {
