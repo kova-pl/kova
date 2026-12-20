@@ -1,0 +1,260 @@
+//! Regression tests for PR-01 (R37-B F2): composite and generic-instance
+//! semantic flags must refresh when a member nominal type receives `impl Drop`
+//! after the composite type has already been interned in `HirInternPool`.
+
+import std.fs.{OsFs}
+import std.process.{Cmd, current_pid, env_get}
+import std.text.scan.{contains}
+
+struct CopyInner {
+    val: i64,
+}
+
+struct Wrapper[T] {
+    inner: T,
+}
+
+struct LateDropInner {
+    val: i64,
+}
+
+// Reference all composite forms BEFORE `impl Drop for LateDropInner` is
+// declared so every composite and generic instance is interned while
+// `LateDropInner` still has its initial Copy snapshot.
+fn consume_late_opt(move x: Option[LateDropInner]) -> i64 {
+    return match x {
+        Some(v) => v.val,
+        None => 0,
+    }
+}
+
+fn consume_late_tuple(move x: (LateDropInner, i64)) -> i64 {
+    return x.0.val + x.1
+}
+
+fn consume_late_array(move x: [LateDropInner; 2]) -> i64 {
+    return x[0].val + x[1].val
+}
+
+fn consume_late_result(move x: Result[LateDropInner, i64]) -> i64 {
+    return match x {
+        Ok(v) => v.val,
+        Err(e) => e,
+    }
+}
+
+fn consume_late_wrapper(move x: Wrapper[LateDropInner]) -> i64 {
+    return x.inner.val
+}
+
+impl Drop for LateDropInner {
+    fn drop(move self) -> void {}
+}
+
+fn kova_compiler_path() -> String {
+    if let Some(bin) = env_get("KOVA") {
+        if bin != "" { return bin }
+    }
+    if let Some(bin) = env_get("KOVA_BIN") {
+        if bin != "" { return bin }
+    }
+    return "kova"
+}
+
+fn run_check_snippet(tag: String, source: String) -> (bool, String) {
+    let fs = OsFs.open("/tmp") catch {
+        assert_msg(false, "failed to open /tmp")
+        return (false, "")
+    }
+    let filename = f"kova_r37_b_f2_{current_pid()}_{tag}.kova"
+    let full_path = "/tmp/" + filename
+    fs.write_all(filename, source) catch {
+        assert_msg(false, "failed to write temp fixture: " + tag)
+        return (false, "")
+    }
+    let cmd = Cmd.new(kova_compiler_path()) catch {
+        let _ = fs.remove_all(filename)
+        assert_msg(false, "failed to construct kova Cmd")
+        return (false, "")
+    }
+    let out = cmd.arg("check").arg(full_path).output() catch {
+        let _ = fs.remove_all(filename)
+        assert_msg(false, "failed to execute kova check for " + tag)
+        return (false, "")
+    }
+    defer out.drop()
+    let _ = fs.remove_all(filename)
+    let ok = out.success()
+    let stdout_text = out.stdout_str() catch { "" }
+    let stderr_text = out.stderr_str() catch { "" }
+    return (ok, stdout_text + "\n" + stderr_text)
+}
+
+fn assert_check_e0208(tag: String, source: String) -> void {
+    let (ok, output) = run_check_snippet(tag, source)
+    assert_msg(!ok, "expected E0208 failure for " + tag + ", but check succeeded")
+    assert_msg(contains(output, "E0208"), "expected E0208 in output for " + tag + ", got: " + output)
+}
+
+@test
+fn copy_composite_controls_still_copy_freely() -> void {
+    let opt: Option[CopyInner] = Some(CopyInner { val: 7 })
+    let opt_a = opt
+    let opt_b = opt
+    let oa = match opt_a { Some(v) => v.val, None => 0 }
+    let ob = match opt_b { Some(v) => v.val, None => 0 }
+    assert_eq(oa, 7)
+    assert_eq(ob, 7)
+
+    let tup: (CopyInner, i64) = (CopyInner { val: 10 }, 5)
+    let tup_a = tup
+    let tup_b = tup
+    assert_eq(tup_a.0.val + tup_a.1, 15)
+    assert_eq(tup_b.0.val + tup_b.1, 15)
+
+    let arr: [CopyInner; 2] = [CopyInner { val: 3 }, CopyInner { val: 4 }]
+    let arr_a = arr
+    let arr_b = arr
+    assert_eq(arr_a[0].val + arr_a[1].val, 7)
+    assert_eq(arr_b[0].val + arr_b[1].val, 7)
+
+    let res: Result[CopyInner, i64] = Ok(CopyInner { val: 11 })
+    let res_a = res
+    let res_b = res
+    let va = match res_a { Ok(v) => v.val, Err(e) => e }
+    let vb = match res_b { Ok(v) => v.val, Err(e) => e }
+    assert_eq(va, 11)
+    assert_eq(vb, 11)
+
+    let wrap = Wrapper[CopyInner] { inner: CopyInner { val: 21 } }
+    let wrap_a = wrap
+    let wrap_b = wrap
+    assert_eq(wrap_a.inner.val, 21)
+    assert_eq(wrap_b.inner.val, 21)
+}
+
+@test
+fn late_drop_composites_single_move_succeeds() -> void {
+    assert_eq(consume_late_opt(Some(LateDropInner { val: 1 })), 1)
+    assert_eq(consume_late_tuple((LateDropInner { val: 2 }, 3)), 5)
+    assert_eq(consume_late_array([LateDropInner { val: 4 }, LateDropInner { val: 6 }]), 10)
+    assert_eq(consume_late_result(Ok(LateDropInner { val: 8 })), 8)
+    assert_eq(consume_late_wrapper(Wrapper[LateDropInner] { inner: LateDropInner { val: 9 } }), 9)
+}
+
+@test
+fn late_drop_option_rejects_copy_with_e0208() -> void {
+    let src = "struct Inner { id: i64 }\n" +
+        "fn dup(move x: Option[Inner]) -> void {\n" +
+        "    let a = move x\n" +
+        "    let b = move x\n" +
+        "    let _ = move a\n" +
+        "    let _ = move b\n" +
+        "}\n" +
+        "impl Drop for Inner { fn drop(move self) -> void {} }\n" +
+        "fn main() -> void { dup(Some(Inner { id: 1 })) }\n"
+    assert_check_e0208("option", src)
+}
+
+@test
+fn late_drop_tuple_rejects_copy_with_e0208() -> void {
+    let src = "struct Inner { id: i64 }\n" +
+        "fn dup(move x: (Inner, i64)) -> void {\n" +
+        "    let a = move x\n" +
+        "    let b = move x\n" +
+        "    let _ = move a\n" +
+        "    let _ = move b\n" +
+        "}\n" +
+        "impl Drop for Inner { fn drop(move self) -> void {} }\n" +
+        "fn main() -> void { dup((Inner { id: 1 }, 2)) }\n"
+    assert_check_e0208("tuple", src)
+}
+
+@test
+fn late_drop_array_rejects_copy_with_e0208() -> void {
+    let src = "struct Inner { id: i64 }\n" +
+        "fn dup(move x: [Inner; 2]) -> void {\n" +
+        "    let a = move x\n" +
+        "    let b = move x\n" +
+        "    let _ = move a\n" +
+        "    let _ = move b\n" +
+        "}\n" +
+        "impl Drop for Inner { fn drop(move self) -> void {} }\n" +
+        "fn main() -> void { dup([Inner { id: 1 }, Inner { id: 2 }]) }\n"
+    assert_check_e0208("array", src)
+}
+
+@test
+fn late_drop_result_rejects_copy_with_e0208() -> void {
+    let src_ok = "struct Inner { id: i64 }\n" +
+        "fn dup(move x: Result[Inner, i64]) -> void {\n" +
+        "    let a = move x\n" +
+        "    let b = move x\n" +
+        "    let _ = move a\n" +
+        "    let _ = move b\n" +
+        "}\n" +
+        "impl Drop for Inner { fn drop(move self) -> void {} }\n" +
+        "fn main() -> void { dup(Ok(Inner { id: 1 })) }\n"
+    assert_check_e0208("result_ok", src_ok)
+
+    let src_err = "struct Inner { id: i64 }\n" +
+        "fn dup(move x: Result[i64, Inner]) -> void {\n" +
+        "    let a = move x\n" +
+        "    let b = move x\n" +
+        "    let _ = move a\n" +
+        "    let _ = move b\n" +
+        "}\n" +
+        "impl Drop for Inner { fn drop(move self) -> void {} }\n" +
+        "fn main() -> void { dup(Err(Inner { id: 1 })) }\n"
+    assert_check_e0208("result_err", src_err)
+}
+
+@test
+fn late_drop_generic_wrapper_rejects_copy_with_e0208() -> void {
+    let src = "struct Inner { id: i64 }\n" +
+        "struct Wrapper[T] { inner: T }\n" +
+        "fn dup(move x: Wrapper[Inner]) -> void {\n" +
+        "    let a = move x\n" +
+        "    let b = move x\n" +
+        "    let _ = move a\n" +
+        "    let _ = move b\n" +
+        "}\n" +
+        "impl Drop for Inner { fn drop(move self) -> void {} }\n" +
+        "fn main() -> void { dup(Wrapper[Inner] { inner: Inner { id: 1 } }) }\n"
+    assert_check_e0208("generic_wrapper", src)
+}
+
+@test
+fn late_drop_nested_composite_rejects_copy_with_e0208() -> void {
+    let src = "struct Inner { id: i64 }\n" +
+        "struct Wrapper[T] { inner: T }\n" +
+        "fn dup(move x: Option[Wrapper[(Inner, i64)]]) -> void {\n" +
+        "    let a = move x\n" +
+        "    let b = move x\n" +
+        "    let _ = move a\n" +
+        "    let _ = move b\n" +
+        "}\n" +
+        "impl Drop for Inner { fn drop(move self) -> void {} }\n" +
+        "fn main() -> void { dup(Some(Wrapper[(Inner, i64)] { inner: (Inner { id: 1 }, 9) })) }\n"
+    assert_check_e0208("nested_composite", src)
+}
+
+@test
+fn pure_copy_control_check_passes() -> void {
+    let src = "struct CopyInner { id: i64 }\n" +
+        "struct Wrapper[T] { inner: T }\n" +
+        "fn check_all(a: Option[CopyInner], b: (CopyInner, i64), c: [CopyInner; 2], d: Result[CopyInner, i64], e: Wrapper[CopyInner]) -> i64 {\n" +
+        "    let a1 = a; let a2 = a\n" +
+        "    let b1 = b; let b2 = b\n" +
+        "    let c1 = c; let c2 = c\n" +
+        "    let d1 = d; let d2 = d\n" +
+        "    let e1 = e; let e2 = e\n" +
+        "    let _ = a1; let _ = a2; let _ = c1; let _ = c2; let _ = d1; let _ = d2\n" +
+        "    return b1.0.id + b2.1 + e1.inner.id + e2.inner.id\n" +
+        "}\n" +
+        "fn main() -> void {\n" +
+        "    let _ = check_all(Some(CopyInner { id: 1 }), (CopyInner { id: 2 }, 3), [CopyInner { id: 4 }, CopyInner { id: 5 }], Ok(CopyInner { id: 6 }), Wrapper[CopyInner] { inner: CopyInner { id: 7 } })\n" +
+        "}\n"
+    let (ok, output) = run_check_snippet("copy_control", src)
+    assert_msg(ok, "pure Copy composite control should pass kova check, got: " + output)
+}
