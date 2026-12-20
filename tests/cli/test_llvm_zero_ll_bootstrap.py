@@ -78,6 +78,12 @@ pub fn signed_min() -> i64 { return -9223372036854775808 }
             self.assertFalse(per_package, "mixed monolithic and per-package CGU traces")
             self.assertCountEqual(monolithic, [(index, cgus) for index in range(cgus)])
 
+    def test_trace_disables_all_compilation_caches(self):
+        for key in ("KEEL_NO_CACHE", "KEEL_CGU_CACHE", "KEEL_FRONTEND_CACHE", "KEEL_CACHE_ACCEL"):
+            with self.subTest(key=key):
+                expected = "1" if key == "KEEL_NO_CACHE" else "0"
+                self.assertEqual(self.trace[key], expected)
+
     def test_debug_parallel_deep_left_operands(self):
         # A Debug compiler used to recurse through lil_expr + lil_operand
         # for every operator, exhausting an 8 MiB CGU worker stack.
