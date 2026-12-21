@@ -578,6 +578,20 @@ def _classify_kova_trap(stderr: str) -> str:
     return "trap"
 
 
+def _negative_diagnostic_matches(expected_reason: str, output: str) -> bool:
+    """Check that an unsupported-case diagnostic belongs to its expected category."""
+    category_patterns = {
+        "heap_alloc": r"\b(new|heap|alloc)\b",
+        "suspend": r"\b(yield|suspend|no_suspend)\b",
+        "shared_heap_ref": r"\b(ref|shared|heap)\b",
+        "float_nan_op": r"\b(float|f64|nan|bitwise|shift)\b",
+        "raw_ptr_deref": r"\b(pointer|ptr|raw|dereference|deref)\b",
+        "impure_io": r"\b(println|io|impure|side.?effect)\b",
+    }
+    pattern = category_patterns.get(expected_reason)
+    return bool(pattern and re.search(pattern, output, flags=re.IGNORECASE))
+
+
 def _run_kova_trap_case(
     kova_bin: Path,
     case: E1Case,
@@ -659,22 +673,41 @@ def _run_kova_negative_case(
     case: E1Case,
     scratch: Path,
 ) -> tuple[ConsumerVerdict, ConsumerVerdict]:
-    """Verify unsupported constructs are explicitly rejected at compile time (never silently degraded)."""
-    path = scratch / f"neg_{case.case_id}.kova"
-    path.write_text(case.negative_kova_snippet, encoding="utf-8")
-    res = subprocess.run(
-        [str(kova_bin), "check", str(path)],
-        capture_output=True, text=True, timeout=60,
-    )
-    first_err = res.stderr.strip().splitlines()[0] if res.stderr.strip() else ""
-    if res.returncode != 0:
-        return (
-            ConsumerVerdict(consumer="comptime_vm", status="unsupported", reason=case.expected_reason, detail=first_err),
-            ConsumerVerdict(consumer="native_runtime", status="unsupported", reason=case.expected_reason, detail=first_err),
+    """Reject unsupported constructs independently in the compile-time and native consumers."""
+
+    def run_consumer(consumer: str, command: str) -> ConsumerVerdict:
+        path = scratch / f"neg_{consumer}_{case.case_id}.kova"
+        path.write_text(case.negative_kova_snippet, encoding="utf-8")
+        result = subprocess.run(
+            [str(kova_bin), command, str(path)],
+            capture_output=True, text=True, timeout=60,
         )
+        output = f"{result.stdout}\n{result.stderr}".strip()
+        first_err = result.stderr.strip().splitlines()[0] if result.stderr.strip() else ""
+        if result.returncode == 0:
+            return ConsumerVerdict(
+                consumer=consumer,
+                status="error",
+                reason="unexpected_accept",
+                detail=output[:240],
+            )
+        if not _negative_diagnostic_matches(case.expected_reason, output):
+            return ConsumerVerdict(
+                consumer=consumer,
+                status="error",
+                reason=f"wrong_diagnostic_category:{case.expected_reason}",
+                detail=first_err or output[:240],
+            )
+        return ConsumerVerdict(
+            consumer=consumer,
+            status="unsupported",
+            reason=case.expected_reason,
+            detail=first_err,
+        )
+
     return (
-        ConsumerVerdict(consumer="comptime_vm", status="error", reason="unexpected_accept", detail=res.stdout[:200]),
-        ConsumerVerdict(consumer="native_runtime", status="error", reason="unexpected_accept", detail=res.stdout[:200]),
+        run_consumer("comptime_vm", "check"),
+        run_consumer("native_runtime", "run"),
     )
 
 

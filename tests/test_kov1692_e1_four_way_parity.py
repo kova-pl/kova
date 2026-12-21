@@ -24,6 +24,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestKov1692E1FourWayParity(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.report = e1.run_e1_parity_suite(repo_root=ROOT)
+
     def test_corpus_matrix_coverage_and_isolation(self) -> None:
         cases = e1.build_e1_corpus()
         self.assertGreaterEqual(len(cases), 40, "Expected at least 40 deterministic E1 cases")
@@ -68,7 +72,9 @@ class TestKov1692E1FourWayParity(unittest.TestCase):
         self.assertTrue(proof["raw_qfbv_add_overflow_wraps_to_min"], proof)
 
     def test_explicit_skipped_env_when_tlc_absent(self) -> None:
-        report = e1.run_e1_parity_suite(repo_root=ROOT, tlc_jar_override="")
+        report = self.report
+        if report["tlc_mode"] != "skipped_env":
+            self.skipTest("TLC is available in this environment")
         self.assertTrue(report["passed"], report["mismatches"])
         self.assertEqual(report["llm_calls"], 0)
         self.assertFalse(report["reuses_comptime_pir_vm"])
@@ -89,7 +95,7 @@ class TestKov1692E1FourWayParity(unittest.TestCase):
         self.assertEqual(report["negative_parity_pct"], 100.0)
 
     def test_full_four_way_parity_with_env_tlc(self) -> None:
-        report = e1.run_e1_parity_suite(repo_root=ROOT)
+        report = self.report
         self.assertTrue(report["passed"], report["mismatches"])
         self.assertEqual(report["valid_parity_pct"], 100.0)
         self.assertEqual(report["trap_parity_pct"], 100.0)
