@@ -327,7 +327,7 @@ fn push_i16(mut log: Vec[i64], tag: i64, value: i16) -> i16 {
 }
 
 fn main() -> void {
-    let mut log: Vec[i64] = Vec.new()
+    let mut log: Vec[i64] = Vec[i64].new()
     let r1 = builtin.wrapping_add(push_u8(mut log, 10, 255), push_u8(mut log, 20, 2))
     let r2 = builtin.wrapping_sub(push_u8(mut log, 30, 0), push_u8(mut log, 40, 1))
     let r3 = builtin.wrapping_mul(push_i16(mut log, 50, 32767), push_i16(mut log, 60, 2))
@@ -376,7 +376,7 @@ class TestR35WrappingBuiltin(unittest.TestCase):
             raise RuntimeError(f"KOVA_BIN not found: {cls.kova_bin}")
 
     def _build_and_run(self, src: str, name: str) -> subprocess.CompletedProcess[str]:
-        with tempfile.TemporaryDirectory(prefix=f"r35_{name}_") as td:
+        with tempfile.TemporaryDirectory(prefix=f".r35_{name}_", dir=REPO_ROOT) as td:
             td_path = Path(td)
             src_path = td_path / f"{name}.kova"
             exe_path = td_path / (f"{name}.exe" if os.name == "nt" else name)
