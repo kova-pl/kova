@@ -1,3 +1,5 @@
+# verify_cmd: cmake -S . -B /tmp/kova-verify -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR=/opt/homebrew/opt/llvm/lib/cmake/llvm && cmake --build /tmp/kova-verify --target kova
+
 function(keel_source_path result stem)
     set(${result} "${stem}.kova" PARENT_SCOPE)
 endfunction()
