@@ -6,10 +6,11 @@
 bool keel_net_egress_check(const char* host, int64_t port) { (void)host; (void)port; abort(); }
 int64_t keel_tcp_listen_addr(const char* host, int64_t port) { (void)host; (void)port; abort(); }
 int64_t keel_tcp_connect_addr(const char* host, int64_t port) { (void)host; (void)port; abort(); }
-int64_t keel_net_socket_addr(int64_t fd, int32_t peer, uint8_t* bytes) {
-    (void)fd; (void)peer; (void)bytes; abort();
+int64_t keel_net_socket_addr(int64_t fd, int32_t peer, uint8_t* bytes, uint32_t* scope_id) {
+    (void)fd; (void)peer; (void)bytes; (void)scope_id; abort();
 }
 int64_t keel_net_local_port(int64_t fd) { (void)fd; abort(); }
+void kova_pal_http_shutdown_write(int64_t fd) { (void)fd; abort(); }
 const char* keel_net_resolve_host(const char* host, int64_t port) { (void)host; (void)port; abort(); }
 int64_t keel_net_send_buffer(int64_t fd, int64_t buf) { (void)fd; (void)buf; abort(); }
 int64_t keel_net_recv_buffer(int64_t fd, int64_t buf) { (void)fd; (void)buf; abort(); }
@@ -80,11 +81,12 @@ bool kova_pal_net_connect(int64_t fd, const struct addrinfo* addr) {
     return socket_connect((keel_socket_t)fd, addr->ai_addr, (keel_socklen_t)addr->ai_addrlen);
 }
 
-int64_t keel_net_socket_addr(int64_t fd, int32_t peer, uint8_t* bytes) {
+int64_t keel_net_socket_addr(int64_t fd, int32_t peer, uint8_t* bytes, uint32_t* scope_id) {
     struct sockaddr_storage endpoint;
     struct sockaddr* address = (struct sockaddr*)&endpoint;
     keel_socklen_t length = sizeof(endpoint);
     if (fd < 0) return -1;
+    if (scope_id) *scope_id = 0;
     int status = peer ? getpeername((keel_socket_t)fd, address, &length)
                       : getsockname((keel_socket_t)fd, address, &length);
     if (status != 0) return -1;
@@ -96,6 +98,7 @@ int64_t keel_net_socket_addr(int64_t fd, int32_t peer, uint8_t* bytes) {
     if (endpoint.ss_family == AF_INET6) {
         const struct sockaddr_in6* v6 = (const struct sockaddr_in6*)address;
         if (bytes) memcpy(bytes, &v6->sin6_addr, 16);
+        if (scope_id) *scope_id = v6->sin6_scope_id;
         return (6 << 16) | ntohs(v6->sin6_port);
     }
     return -1;
