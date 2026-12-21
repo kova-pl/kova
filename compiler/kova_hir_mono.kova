@@ -28,10 +28,16 @@ pub fn hir_resolve_expr_type_arg(arena: AstArena, stream_opt: Option[SyntaxToken
     let tan = arena.node(arg_node_id)
     if tan.kind == AST_EXPR_VOID { return HIR_TID_VOID }
     if tan.kind == AST_EXPR_INT {
-        let raw_i = arena.str_at(tan.data0)
-        let val = hir_parse_int_literal(raw_i) ?? 0
-        let v_u32: u32 = if val >= 0 { hir_u32(val) } else { 0 }
-        return hir.pool.intern_type_param("$const$" + raw_i, v_u32)
+        let ce = hir_eval_const_int_checked(arena, ctx, arg_node_id)
+        if ce.status == HIR_CONST_EVAL_OK {
+            return hir_validate_and_intern_const_arg(hir, tan.span, ce.value)
+        }
+        if ce.status == HIR_CONST_EVAL_INVALID {
+            hir.diags.error("E0202", ce.span, ce.message)
+        } else {
+            hir.diags.error("E0202", tan.span, "explicit function generic argument must be a constant integer")
+        }
+        return HIR_TID_ERROR
     }
     if tan.kind == AST_EXPR_IDENT {
         let tstr = arena.str_at(tan.data0)
@@ -39,19 +45,24 @@ pub fn hir_resolve_expr_type_arg(arena: AstArena, stream_opt: Option[SyntaxToken
         let pr = hir.pool.lookup_primitive(tstr)
         if pr != HIR_NONE { return pr }
         if let Some(tp) = st.tparams.get(tstr) { return tp }
-        let mut lookup = tstr
-        if let Some(mapped) = ctx.import_aliases.get(tstr) { lookup = mapped }
+        let lookup = ctx.resolve_import_alias(arena.file_id, tstr)
         if let Some(al) = ctx.alias_by_name.get(lookup) { return al }
         if let Some(d) = ctx.type_by_name.get(lookup) { return hir.types.index_get(hir_i64(d)).type_id }
         let short = hir_last_dot_segment(lookup)
+        if let Some(al2) = ctx.alias_by_name.get(short) { return al2 }
         if let Some(d2) = ctx.type_by_name.get(short) { return hir.types.index_get(hir_i64(d2)).type_id }
         return HIR_TID_UNKNOWN
     }
     if tan.kind == AST_EXPR_FIELD && arena.node(tan.data0).kind == AST_EXPR_IDENT {
-        let qname = arena.str_at(arena.node(tan.data0).data0) + "." + arena.str_at(tan.data1)
+        let pkg_r = arena.str_at(arena.node(tan.data0).data0)
+        let member_r = arena.str_at(tan.data1)
+        let pbase = ctx.resolve_import_alias(arena.file_id, pkg_r)
+        let qname = pbase + "." + member_r
         if let Some(tp) = st.tparams.get(qname) { return tp }
+        if let Some(al) = ctx.alias_by_name.get(qname) { return al }
         if let Some(d) = ctx.type_by_name.get(qname) { return hir.types.index_get(hir_i64(d)).type_id }
-        if let Some(d2) = ctx.type_by_name.get(arena.str_at(tan.data1)) { return hir.types.index_get(hir_i64(d2)).type_id }
+        if let Some(al2) = ctx.alias_by_name.get(member_r) { return al2 }
+        if let Some(d2) = ctx.type_by_name.get(member_r) { return hir.types.index_get(hir_i64(d2)).type_id }
         return HIR_TID_UNKNOWN
     }
     if tan.kind == AST_EXPR_INDEX {
@@ -77,7 +88,31 @@ pub fn hir_resolve_expr_type_arg(arena: AstArena, stream_opt: Option[SyntaxToken
                     sub_args.push(hir_resolve_expr_type_arg(arena, stream_opt, hir, ctx, st, arena.extra_at(hir_u32(ts + ti))))
                     ti += 1
                 }
-                if ctx.alias_by_name.contains(bname) { return hir_subst_type_list(hir, base_tid, sub_args) }
+                let b_lookup = ctx.resolve_import_alias(arena.file_id, bname)
+                let b_short = hir_last_dot_segment(b_lookup)
+                if ctx.alias_by_name.contains(b_lookup) || (!ctx.type_by_name.contains(b_lookup) && ctx.alias_by_name.contains(b_short)) {
+                    return hir_subst_type_list(hir, base_tid, sub_args)
+                }
+                return hir.pool.intern_generic_inst(base_tid, sub_args)
+            }
+        } else if base_n.kind == AST_EXPR_FIELD && arena.node(base_n.data0).kind == AST_EXPR_IDENT {
+            let ts = hir_i64(tan.data1)
+            let tl = hir_i64(tan.data2)
+            let base_tid = hir_resolve_expr_type_arg(arena, stream_opt, hir, ctx, st, tan.data0)
+            if base_tid != HIR_TID_UNKNOWN && tl > 0 {
+                let sub_args = DomainVec[u32].with_capacity(tl)
+                defer sub_args.destroy()
+                let mut ti: i64 = 0
+                while ti < tl {
+                    sub_args.push(hir_resolve_expr_type_arg(arena, stream_opt, hir, ctx, st, arena.extra_at(hir_u32(ts + ti))))
+                    ti += 1
+                }
+                let pkg_r = arena.str_at(arena.node(base_n.data0).data0)
+                let member_r = arena.str_at(base_n.data1)
+                let qbase = ctx.resolve_import_alias(arena.file_id, pkg_r) + "." + member_r
+                if ctx.alias_by_name.contains(qbase) || (!ctx.type_by_name.contains(qbase) && ctx.alias_by_name.contains(member_r)) {
+                    return hir_subst_type_list(hir, base_tid, sub_args)
+                }
                 return hir.pool.intern_generic_inst(base_tid, sub_args)
             }
         }
@@ -133,22 +168,24 @@ pub fn hir_try_resolve_static_type_recv(arena: AstArena, stream_opt: Option[Synt
             return (true, owner_tid, st.owner_type_id)
         }
         if let Some(_loc) = st.lookup_local(raw) { return (false, HIR_NONE, HIR_NONE) }
-        if ctx.global_by_name.contains(raw) { return (false, HIR_NONE, HIR_NONE) }
-        lookup = raw
-        if let Some(mapped) = ctx.import_aliases.get(raw) { lookup = mapped }
+        let has_file_alias = ctx.lookup_import_alias(arena.file_id, raw).is_some()
+        if !has_file_alias && ctx.global_by_name.contains(raw) { return (false, HIR_NONE, HIR_NONE) }
+        lookup = ctx.resolve_import_alias(arena.file_id, raw)
     } else if nn.kind == AST_EXPR_FIELD && arena.node(nn.data0).kind == AST_EXPR_IDENT {
         let pkg_r = arena.str_at(arena.node(nn.data0).data0)
         if let Some(_loc) = st.lookup_local(pkg_r) { return (false, HIR_NONE, HIR_NONE) }
-        if ctx.global_by_name.contains(pkg_r) { return (false, HIR_NONE, HIR_NONE) }
-        // Enum.Variant is a value receiver even when the variant shares
-        // its name with a type from another package.
-        if let Some(owner) = ctx.type_by_name.get(pkg_r) {
-            if hir.types.index_get(hir_i64(owner)).kind == HIR_TY_ENUM {
-                return (false, HIR_NONE, HIR_NONE)
+        let has_file_alias = ctx.lookup_import_alias(arena.file_id, pkg_r).is_some()
+        if !has_file_alias {
+            if ctx.global_by_name.contains(pkg_r) { return (false, HIR_NONE, HIR_NONE) }
+            // Enum.Variant is a value receiver even when the variant shares
+            // its name with a type from another package.
+            if let Some(owner) = ctx.type_by_name.get(pkg_r) {
+                if hir.types.index_get(hir_i64(owner)).kind == HIR_TY_ENUM {
+                    return (false, HIR_NONE, HIR_NONE)
+                }
             }
         }
-        let mut pbase = pkg_r
-        if let Some(mapped) = ctx.import_aliases.get(pkg_r) { pbase = mapped }
+        let pbase = ctx.resolve_import_alias(arena.file_id, pkg_r)
         lookup = pbase + "." + arena.str_at(nn.data1)
     } else {
         return (false, HIR_NONE, HIR_NONE)
@@ -166,7 +203,10 @@ pub fn hir_try_resolve_static_type_recv(arena: AstArena, stream_opt: Option[Synt
         base_tid = hir.types.index_get(hir_i64(did)).type_id
     } else {
         let short = hir_last_dot_segment(lookup)
-        if let Some(did2) = ctx.type_by_name.get(short) {
+        if let Some(al2) = ctx.alias_by_name.get(short) {
+            let bdef2 = hir_base_type_def_id(hir, al2)
+            base_tid = if bdef2 != HIR_NONE { hir.types.index_get(hir_i64(bdef2)).type_id } else { al2 }
+        } else if let Some(did2) = ctx.type_by_name.get(short) {
             base_tid = hir.types.index_get(hir_i64(did2)).type_id
         }
     }
