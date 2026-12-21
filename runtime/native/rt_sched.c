@@ -378,12 +378,31 @@ static void obs_clear_wait_target(ready_task_t* task) {
 static KEEL_THREAD_LOCAL struct {
     void (*fn)(void*);
     void* arg;
+    bool fired;
 } resource_wait_test_hook;
 
 /* One-shot hook installed by a test task immediately before a resource wait. */
 void keel_sched_obs_set_resource_wait_hook_for_test(void (*fn)(void*), void* arg) {
     resource_wait_test_hook.fn = fn;
     resource_wait_test_hook.arg = arg;
+    resource_wait_test_hook.fired = false;
+}
+
+bool keel_sched_obs_resource_wait_hook_fired_for_test(void) {
+    bool fired = resource_wait_test_hook.fired;
+    resource_wait_test_hook.fired = false;
+    return fired;
+}
+
+bool keel_sched_obs_run_resource_wait_hook_for_test(void) {
+    void (*hook)(void*) = resource_wait_test_hook.fn;
+    if (!hook) return false;
+    void* arg = resource_wait_test_hook.arg;
+    resource_wait_test_hook.fn = NULL;
+    resource_wait_test_hook.arg = NULL;
+    resource_wait_test_hook.fired = true;
+    hook(arg);
+    return true;
 }
 
 bool keel_sched_obs_begin_resource_wait(uint16_t wait_kind, const void* resource) {
@@ -397,13 +416,7 @@ bool keel_sched_obs_begin_resource_wait(uint16_t wait_kind, const void* resource
     task->progress.wait_target_id = keyed && !id ? 1 : id; /* Zero denotes no target. */
     task->progress.wait_target_gen = 0;
     keel_os_mutex_unlock(&task->obs_owner->gate);
-    void (*hook)(void*) = resource_wait_test_hook.fn;
-    if (hook) {
-        void* arg = resource_wait_test_hook.arg;
-        resource_wait_test_hook.fn = NULL;
-        resource_wait_test_hook.arg = NULL;
-        hook(arg);
-    }
+    (void)keel_sched_obs_run_resource_wait_hook_for_test();
     return true;
 }
 

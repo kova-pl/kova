@@ -6,6 +6,9 @@ import rt.os.process.{keel_default_reactor, keel_reactor_wait_fd, kova_pal_cance
 
 type WaitCleanup = extern "C" fn(usize, i32)
 
+extern "C" fn keel_sched_obs_run_resource_wait_hook_for_test() -> bool
+extern "C" fn keel_trap(message: String)
+
 const CLEANUP_DEFER: i32 = 0
 
 extern "C" fn kova_pal_signal_state() -> usize
@@ -144,6 +147,38 @@ pub fn wait_shutdown(handle: i64, deadline: u64, cancel: usize) -> i64 {
         kova_pal_signal_unlock()
         if !active { return -5 }
         return result
+    }
+}
+
+@export("keel_signal_test_arm_wait_and_trap")
+fn test_arm_wait_and_trap() {
+    unsafe {
+        kova_pal_signal_lock()
+        let state = kova_pal_signal_state()
+        let watch = *at[Watch](state)
+        if !watch.active || watch.waiting {
+            kova_pal_signal_unlock()
+            return
+        }
+        let mut cleanup_node = CleanupNode { prev: 0, callback: 0, ctx: 0, kind: 0, armed: 0 }
+        let node = builtin.addr(builtin.stack_addr(cleanup_node))
+        let cleanup: WaitCleanup = |state_addr: usize, _reason: i32| {
+            unsafe {
+                kova_pal_signal_lock()
+                let _ = finish_wait_locked(state_addr)
+                kova_pal_signal_unlock()
+            }
+        }
+        store[bool](state + waiting_offset(), true)
+        keel_cleanup_push(node, CLEANUP_DEFER, cleanup, state)
+        kova_pal_signal_unlock()
+        if keel_sched_obs_run_resource_wait_hook_for_test() {
+            keel_trap("signal await trap")
+        }
+        kova_pal_signal_lock()
+        keel_cleanup_remove(node)
+        let _ = finish_wait_locked(state)
+        kova_pal_signal_unlock()
     }
 }
 
