@@ -45,6 +45,7 @@ export class HandleScope {
     this._disposed = false;
     this._committed = false;
     this.handles = this;
+    this._table._activeScopes.add(this);
   }
 
   _assertActive() {
@@ -101,12 +102,17 @@ export class HandleScope {
     if (this._disposed || this._committed) return;
     this._committed = true;
     this._table.commitScope(this.scopeId);
+    this._table._activeScopes.delete(this);
   }
 
   rollback() {
     if (this._disposed) return;
     this._disposed = true;
-    this._table.disposeScope(this.scopeId, { uncommittedOnly: true });
+    try {
+      this._table.disposeScope(this.scopeId, { uncommittedOnly: true });
+    } finally {
+      this._table._activeScopes.delete(this);
+    }
   }
 }
 
@@ -120,6 +126,7 @@ export class GenerationHandleTable {
     this.nextSlot = 1;
     this.nextScopeId = 1;
     this.currentRevision = initialRevision;
+    this._activeScopes = new Set();
     this._syncScopeStack = [];
   }
 
@@ -148,7 +155,12 @@ export class GenerationHandleTable {
 
   adoptUnscopedForRevision(revision, scopeId) {
     for (const entry of this.slots.values()) {
-      if (entry.alive && !entry.committed && entry.ownerRevision === revision && entry.ownerScope === null) {
+      if (
+        entry.alive &&
+        !entry.committed &&
+        entry.ownerRevision === revision &&
+        entry.ownerScope === null
+      ) {
         entry.ownerScope = scopeId;
       }
     }
@@ -177,7 +189,13 @@ export class GenerationHandleTable {
       ownerScope,
       committed,
     });
-    return Object.freeze({ instanceId: this.instanceId, tableId: this.tableId, slot, generation });
+    return Object.freeze({
+      instanceId: this.instanceId,
+      tableId: this.tableId,
+      revision: ownerRevision,
+      slot,
+      generation,
+    });
   }
 
   insertOwned(resource, disposer = null, ownerRevision = undefined) {
@@ -208,7 +226,7 @@ export class GenerationHandleTable {
     if (!handle || handle.instanceId !== this.instanceId) {
       throw new KovaTrapError("invalid_handle_instance");
     }
-    if (handle.tableId !== this.tableId) {
+    if (handle.tableId !== this.tableId || handle.revision !== this.currentRevision) {
       throw new KovaTrapError("stale_or_disposed_handle");
     }
     const entry = this.slots.get(handle.slot);
@@ -225,7 +243,8 @@ export class GenerationHandleTable {
       !entry.alive ||
       entry.generation !== handle.generation ||
       handle.instanceId !== this.instanceId ||
-      handle.tableId !== this.tableId
+      handle.tableId !== this.tableId ||
+      handle.revision !== this.currentRevision
     ) {
       throw new KovaTrapError("stale_or_disposed_handle");
     }
@@ -240,7 +259,11 @@ export class GenerationHandleTable {
   _registerCallbackWithScope(fn, ownerRevision, ownerScope, committed = false) {
     const id = this.nextSlot++;
     this.callbacks.set(id, fn);
-    this.callbackMeta.set(id, { ownerRevision, ownerScope, committed });
+    this.callbackMeta.set(id, {
+      ownerRevision,
+      ownerScope,
+      committed,
+    });
     return id;
   }
 
@@ -408,7 +431,20 @@ export function transferUint8ArrayToWasm(sourceArray, wasmMemory, allocFn) {
     throw new KovaTrapError("transferred_buffer_already_detached");
   }
   const len = sourceArray.byteLength;
-  const ptr = allocFn(len) >>> 0;
+  const rawPtr = allocFn(len);
+  if (
+    typeof rawPtr !== "number" ||
+    !Number.isSafeInteger(rawPtr) ||
+    rawPtr <= 0 ||
+    rawPtr > 0xffffffff
+  ) {
+    throw new KovaTrapError("wasm_allocation_failed");
+  }
+  const ptr = rawPtr >>> 0;
+  const memByteLength = wasmMemory.buffer.byteLength;
+  if (ptr > memByteLength || len > memByteLength - ptr) {
+    throw new KovaTrapError("wasm_allocation_failed");
+  }
   // Re-acquire fresh view AFTER allocFn in case allocFn triggered memory.grow!
   new Uint8Array(wasmMemory.buffer, ptr, len).set(sourceArray);
   // Detach transferable ArrayBuffer so caller can no longer alias transferred bytes
@@ -466,8 +502,12 @@ export class RevisionFencedBridge {
   }
 
   bumpRevision() {
+    const previousRevision = this.currentRevision;
     this.currentRevision += 1;
     this.handles.currentRevision = this.currentRevision;
+    if (![...this.handles._activeScopes].some((scope) => scope.revision === previousRevision)) {
+      this.handles.disposeRevision(previousRevision, { uncommittedOnly: false });
+    }
     return this.currentRevision;
   }
 
