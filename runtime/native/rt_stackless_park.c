@@ -418,11 +418,12 @@ typedef struct {
     int32_t phase;
     uint32_t kind;
     bool armed;
+    bool uninterruptible;
 } sl_waitop_frame_t;
 
 static void sl_waitop_cancel_hook(void* arg) {
     sl_waitop_frame_t* f = (sl_waitop_frame_t*)arg;
-    if (!f || !f->armed) return;
+    if (!f || !f->armed || f->uninterruptible) return;
     keel_task_ctx_t* ctx = f->owner ? f->owner : keel_sl_current_ctx();
     f->armed = false;
     int32_t outcome = SL_WAIT_CANCELED;
@@ -548,6 +549,7 @@ static keel_coro_frame_hdr_t* sl_comutex_lock_uninterruptible_init(keel_task_ctx
     uint32_t flags = 0;
     sl_waitop_frame_t* f = waitop_frame_alloc(ctx, &flags);
     if (!f) { if (out) *out = SL_WAIT_CLOSED; return NULL; }
+    f->uninterruptible = true;
     int32_t st = kova_sl_arm_comutex_uninterruptible(mutex, &ctx->wait_op, ctx, f->state, &f->deadline_ns);
     return waitop_finish_or_link(ctx, f, flags, st, out, "keel.sl.comutex_lock");
 }
@@ -566,6 +568,7 @@ static keel_coro_frame_hdr_t* sl_semaphore_acquire_uninterruptible_init(keel_tas
     uint32_t flags = 0;
     sl_waitop_frame_t* f = waitop_frame_alloc(ctx, &flags);
     if (!f) { if (out) *out = SL_WAIT_CLOSED; return NULL; }
+    f->uninterruptible = true;
     int32_t st = kova_sl_arm_semaphore_uninterruptible(sem, &ctx->wait_op, ctx, f->state, &f->deadline_ns);
     return waitop_finish_or_link(ctx, f, flags, st, out, "keel.sl.semaphore_acquire");
 }
