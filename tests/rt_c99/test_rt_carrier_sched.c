@@ -1689,13 +1689,13 @@ static void test_null_task_local_and_scope_handles(void) {
     keel_task_local_pop(empty_fields);
 
     /* Null task scope group handles return failure sentinels without touching offsets. */
-    keel_task_scope_group_init(NULL, NULL, 0);
-    CHECK(keel_task_scope_spawn(NULL, NULL, NULL) == -1);
-    CHECK(keel_task_scope_join_all(NULL) == -1);
+    keel_task_scope_group_init(0, 0, 0);
+    CHECK(keel_task_scope_spawn(0, 0, 0) == -1);
+    CHECK(keel_task_scope_join_all(0) == -1);
     size_t winner_idx = 77u;
     int64_t winner_val = 99;
-    CHECK(keel_task_scope_race(NULL, NULL, NULL) == -1);
-    CHECK(keel_task_scope_race(NULL, &winner_idx, &winner_val) == -1);
+    CHECK(keel_task_scope_race(0, 0, 0) == -1);
+    CHECK(keel_task_scope_race(0, &winner_idx, &winner_val) == -1);
     CHECK(winner_idx == 77u && winner_val == 99);
 }
 
