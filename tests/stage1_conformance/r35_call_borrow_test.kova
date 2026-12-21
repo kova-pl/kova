@@ -244,6 +244,22 @@ fn test_index_projection_closure_and_indirect_overlap() {
     defer hir_idx2.destroy()
     assert_msg(hir_idx2.diags.has_code("E0944"), "expected E0944 for swap(mut arr[i], mut arr[i])")
 
+    // Case A2: different runtime indices may alias and must be rejected.
+    let src_idx_dyn_alias = "package demo.r35_idx_dyn_alias\n" +
+        "fn swap(mut a: i64, mut b: i64) -> void {\n" +
+        "    let t = a\n" +
+        "    a = b\n" +
+        "    b = t\n" +
+        "}\n" +
+        "fn bad_dynamic_alias(i: i64, j: i64) -> i64 {\n" +
+        "    let mut arr: [4]i64 = [1, 2, 3, 4]\n" +
+        "    swap(mut arr[i], mut arr[j])\n" +
+        "    return arr[0]\n" +
+        "}\n"
+    let hir_idx_dyn_alias = lower_source_to_hir(src_idx_dyn_alias, "r35_idx_dyn_alias.kova", 15, empty_exp, HirTargetLayout.host_default())
+    defer hir_idx_dyn_alias.destroy()
+    assert_msg(hir_idx_dyn_alias.diags.has_code("E0944"), "expected E0944 for potentially aliasing arr[i] and arr[j]")
+
     // Case B: distinct constant indices mut arr[0], mut arr[1] -> pass
     let src_idx_ok = "package demo.r35_idx_ok\n" +
         "fn swap(mut a: i64, mut b: i64) -> void {\n" +
@@ -284,6 +300,26 @@ fn test_index_projection_closure_and_indirect_overlap() {
     let hir_ind = lower_source_to_hir(src_ind_mut, "r35_ind_mut.kova", 18, empty_exp, HirTargetLayout.host_default())
     defer hir_ind.destroy()
     assert_msg(hir_ind.diags.has_code("E0944"), "expected E0944 for indirect call with overlapping mut args")
+}
+
+@test("10. explicit move conflicts with a mutable loan in the same call")
+fn test_move_against_mut_call_loan() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src = "package demo.r35_mut_move_conflict\n" +
+        "@unique\n" +
+        "struct Handle { value: i64 }\n" +
+        "fn touch(mut borrowed: Handle, moved: Handle) -> i64 {\n" +
+        "    return borrowed.value + moved.value\n" +
+        "}\n" +
+        "fn bad() -> i64 {\n" +
+        "    let h = Handle { value: 1 }\n" +
+        "    return touch(mut h, move h)\n" +
+        "}\n"
+    let hir = lower_source_to_hir(src, "r35_mut_move_conflict.kova", 38, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_msg(hir.diags.has_code("E0944"), "expected E0944 for touch(mut h, move h)")
 }
 
 // ── 3. Safe Callee Name Resolution & DefId/SymId Separation (F8-B) ───────────
