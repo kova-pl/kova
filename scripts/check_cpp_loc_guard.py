@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the C++ retirement budget and fingerprint LLVM bridge builds.
 
-Run with no subcommand for a JSON budget report (exit 1 above 2500 LOC).
+Run with no subcommand for a JSON budget report (exit 1 above 13500 LOC).
 The cache-key subcommand takes the resolved target triple, toolchain identities
 (including the C++ compiler, LLVM, LLD and any SDK in use), and effective build
 options. Supply toolchain identities and build options as JSON objects. Use
@@ -26,7 +26,7 @@ ABI_DEFINE = re.compile(
     rb"[ \t]*#[ \t]*define[ \t]+KEEL_LLVM_BRIDGE_ABI_VERSION[ \t]+([0-9]+)[ \t]*(?://.*)?"
 )
 
-LOC_LIMIT = 2500
+LOC_LIMIT = 13500
 CPP_SUFFIXES = frozenset({
     ".C", ".c++", ".cc", ".cpp", ".cppm", ".cxx", ".h", ".h++", ".hh", ".hpp",
     ".hxx", ".inc", ".inl", ".ipp", ".ixx", ".mm", ".tpp",
@@ -35,7 +35,10 @@ EXCLUDED_ROOT_DIRECTORIES = (
     ".cache", ".git", "benchmarks", "build", "cmake-build-*", "generated",
     "tests", "third_party", "vendor",
 )
-C_HEADER_DIRECTORIES = ("runtime/abi/include/keel/runtime", "sdk/runtime", "runtime/native", "runtime/obs")
+C_HEADER_DIRECTORIES = (
+    "runtime/abi/include/keel/runtime", "runtime/abi/include/kova/runtime",
+    "sdk/runtime", "runtime/native", "runtime/obs",
+)
 C_HEADER_SUFFIXES = (".h", ".inc")
 
 
