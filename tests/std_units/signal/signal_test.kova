@@ -302,30 +302,43 @@ extern "C" fn keel_sched_obs_set_resource_wait_hook_for_test(hook: extern "C" fn
 extern "C" fn keel_signal_test_wait_and_trap()
 extern "C" fn keel_trap(message: String)
 
+struct WaitTrapCtx {
+    watcher: ShutdownSignal,
+    close_during_wait: bool,
+}
+
 fn run_isolated_wait_trap(watcher: ShutdownSignal, close_during_wait: bool) -> bool {
-    let mut target = watcher
-    let target_addr = unsafe { builtin.addr(builtin.stack_addr(target)) }
+    let mut ctx = WaitTrapCtx {
+        watcher: watcher,
+        close_during_wait: close_during_wait,
+    }
+    let ctx_addr = unsafe { builtin.addr(builtin.stack_addr(ctx)) }
     let trapped = Mutex[bool].create(false)
     defer trapped.destroy()
     let manager = TaskMgr.local(1)
     defer manager.destroy()
     manager.spawn(move || {
         let entry: extern "C" fn(usize) -> i64 = |addr: usize| {
-            let _current = unsafe { *ptr.from_addr[*const ShutdownSignal](addr) }
+            let _current = unsafe { *ptr.from_addr[*const WaitTrapCtx](addr) }
             unsafe { keel_signal_test_wait_and_trap() }
             return 0
         }
-        if close_during_wait {
-            let hook: extern "C" fn(usize) = |addr: usize| {
-                let current = unsafe { *ptr.from_addr[*const ShutdownSignal](addr) }
+        let hook: extern "C" fn(usize) = |addr: usize| {
+            let state = unsafe { ptr.from_addr[*mut WaitTrapCtx](addr) }
+            let current = unsafe { (*state).watcher }
+            let close_during = unsafe { (*state).close_during_wait }
+            unsafe {
+                *state = WaitTrapCtx {
+                    watcher: current,
+                    close_during_wait: close_during,
+                }
+            }
+            if close_during {
                 current.close()
             }
-            unsafe { keel_sched_obs_set_resource_wait_hook_for_test(hook, target_addr) }
-        } else {
-            let hook: extern "C" fn(usize) = |_addr: usize| {}
-            unsafe { keel_sched_obs_set_resource_wait_hook_for_test(hook, 0) }
         }
-        let ok = unsafe { keel_rt_isolate_call(entry, target_addr, 0, 0, 0, 0) }
+        unsafe { keel_sched_obs_set_resource_wait_hook_for_test(hook, ctx_addr) }
+        let ok = unsafe { keel_rt_isolate_call(entry, ctx_addr, 0, 0, 0, 0) }
         trapped.set(!ok)
     }) catch { assert_msg(false, "could not spawn trapping signal waiter") }
     assert_msg(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)), "trapping wait did not finish")
