@@ -36,7 +36,8 @@ class LlvmStage23Bootstrap(CompilerTest):
         # compiler/llvm_ir_lower.kova uses one CGU for Windows COFF coroutine
         # executables so dead-code elimination is safe.
         env = dict(
-            self.trace, KEEL_BACKEND_RSP=str(response), KEEL_INSTALLED_ROOT=str(ROOT),
+            self.trace, KEEL_NO_CACHE="1", KEEL_CGU_CACHE="0", KEEL_FRONTEND_CACHE="0", KEEL_CACHE_ACCEL="0",
+            KEEL_BACKEND_RSP=str(response), KEEL_INSTALLED_ROOT=str(ROOT),
             KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std"), KEEL_KEEP_SELF_LINK_ARCHIVE="1",
             KEEL_CGU_COUNT=str(cgu_count), KEEL_CGU_MODE="consistent-hash", TMPDIR=str(work),
         )
