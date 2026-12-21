@@ -252,6 +252,7 @@ const pOldThrow = bridge.runSuspendableCall(rev1, null, async (callHandles) => {
 const rev2 = bridge.bumpRevision();
 const hNewRev = bridge.handles.insertOwned({{ tag: "rev2_res" }}, () => disposed.push("free:rev2_res"));
 const cbNewRev = bridge.handles.registerCallback((n) => n * 3);
+bridge.handles.commitRevision(rev2);
 
 // Old handle must not resolve in new revision table even though both have instanceId=9 and slot=1
 let crossRevResolveErr = null;
@@ -362,7 +363,11 @@ process.stdout.write(JSON.stringify({{
   rev2AliveAfterPostFail,
   unverifiedFallbackErr,
   disposed,
-  sameTriple: hA.instanceId === hB.instanceId && hA.slot === hB.slot && hA.generation === hB.generation,
+  sameHandleIdentity:
+    hA.instanceId === hB.instanceId &&
+    hA.tableId === hB.tableId &&
+    hA.slot === hB.slot &&
+    hA.generation === hB.generation,
   crossTableErr,
 }}));
 """
@@ -380,7 +385,7 @@ process.stdout.write(JSON.stringify({{
         self.assertEqual(res["postSuccessFailErr"], "post_success_boom")
         self.assertEqual(res["rev2AliveAfterPostFail"], "rev2_res")
         self.assertEqual(res["unverifiedFallbackErr"], "unverified_js_fallback_forbidden")
-        self.assertFalse(res["sameTriple"])
+        self.assertFalse(res["sameHandleIdentity"])
         self.assertEqual(res["crossTableErr"], "stale_or_disposed_handle")
         # Each disposer must execute exactly once
         self.assertEqual(len(res["disposed"]), len(set(res["disposed"])))
@@ -902,6 +907,67 @@ process.stdout.write(JSON.stringify({{
         self.assertEqual(out["s7b"], {"disposeCalls": 1, "caught": "cancel_reject_cleanup_err", "returned": None})
         self.assertEqual(out["s7c"], {"disposeCalls": 1, "caught": "fb_cancel_cleanup_err", "returned": None})
         self.assertEqual(out["s7d"], {"disposeCalls": 1, "caught": "stale_cleanup_err", "fallbackRan": False})
+
+    def test_kov_393_r1_p1_table_scope_and_pre_abort_guards(self) -> None:
+        bridge_url = json.dumps((ROOT / "runtime/wasm/loader/kova-wasm-abi-bridge.mjs").as_uri())
+        js = f"""
+import {{ GenerationHandleTable, RevisionFencedBridge }} from {bridge_url};
+
+// Handles from different tables with the same instanceId must have distinct identity.
+const tableA = new GenerationHandleTable(77);
+const tableB = new GenerationHandleTable(77);
+const handleA = tableA.allocate("table-a");
+const handleB = tableB.allocate("table-b");
+let crossTableError = null;
+try {{ tableB.resolve(handleA); }} catch (e) {{ crossTableError = e.trapCode; }}
+
+// A rolled-back scope must reject every operation that could access its table.
+const bridge = new RevisionFencedBridge({{ instanceId: 78, abiVersion: 1 }});
+const rolledScope = bridge.createCallScope();
+const rolledHandle = rolledScope.allocate("rolled");
+const rolledCallback = rolledScope.registerCallback(() => "rolled-callback");
+rolledScope.rollback();
+const rolledErrors = {{}};
+for (const [name, action] of [
+  ["resolve", () => rolledScope.resolve(rolledHandle)],
+  ["dispose", () => rolledScope.dispose(rolledHandle)],
+  ["invokeCallback", () => rolledScope.invokeCallback(rolledCallback)],
+]) {{
+  try {{ action(); }} catch (e) {{ rolledErrors[name] = e.trapCode; }}
+}}
+
+// A pre-aborted call must leave existing unscoped resources untouched.
+const retainedHandle = bridge.handles.allocate("retained");
+const retainedCallback = bridge.handles.registerCallback(() => "retained-callback");
+const abortController = new AbortController();
+abortController.abort();
+const preAbortResult = await bridge.runSuspendableCall(
+  bridge.currentRevision,
+  abortController.signal,
+  async () => {{ throw new Error("must not run"); }}
+);
+
+process.stdout.write(JSON.stringify({{
+  tableIdsDistinct: handleA.tableId !== handleB.tableId,
+  crossTableError,
+  rolledErrors,
+  preAbortResult,
+  retainedHandle: bridge.handles.resolve(retainedHandle),
+  retainedCallback: bridge.handles.invokeCallback(retainedCallback),
+}}));
+"""
+        proc = subprocess.run(["node", "--input-type=module", "-e", js], check=True, capture_output=True, text=True)
+        out = json.loads(proc.stdout)
+        self.assertTrue(out["tableIdsDistinct"])
+        self.assertEqual(out["crossTableError"], "stale_or_disposed_handle")
+        self.assertEqual(out["rolledErrors"], {
+            "resolve": "disposed_call_scope",
+            "dispose": "disposed_call_scope",
+            "invokeCallback": "disposed_call_scope",
+        })
+        self.assertEqual(out["preAbortResult"], {"$tag": "Err", "err": "cancelled_before_start"})
+        self.assertEqual(out["retainedHandle"], "retained")
+        self.assertEqual(out["retainedCallback"], "retained-callback")
 
 if __name__ == "__main__":
     unittest.main()
