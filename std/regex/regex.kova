@@ -8,6 +8,63 @@ import nfa
 import std.collections.{Vec}
 import std.internal.rt
 
+@no_suspend
+extern "C" fn keel_buf_push_span(h: i64, data: i64, count: usize) -> void
+@no_suspend
+extern "C" fn keel_buf_take_text_value(h: i64) -> i64
+
+fn push_bytes_span(buffer: i64, base: i64, size: i64, start: i64, end: i64) -> void {
+    let clamped_start = if start < 0 { 0 } else if start > size { size } else { start }
+    let clamped_end = if end < clamped_start { clamped_start } else if end > size { size } else { end }
+    let count = clamped_end - clamped_start
+    if count <= 0 {
+        return
+    }
+    unsafe {
+        keel_buf_push_span(buffer, base + clamped_start, builtin.lossy_to[usize](count))
+    }
+}
+
+fn slice_text_bytes(base: i64, size: i64, start: i64, end: i64) -> String {
+    if start < 0 || end > size || start >= end {
+        return ""
+    }
+    let buffer = unsafe { keel_buf_new() }
+    if buffer == 0 {
+        return ""
+    }
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe {
+        keel_buf_push_span(buffer, base + start, builtin.lossy_to[usize](end - start))
+    }
+    return unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
+}
+
+fn reset_state_seen(mut set: RxStateSet) -> void {
+    let mut index = 0
+    while index < set.size {
+        set.seen[index] = 0
+        index += 1
+    }
+}
+
+struct RxStepResult {
+    best_start: i64,
+    best_end: i64,
+    start_more: bool,
+    current_max: i64,
+    next_max: i64,
+    done: bool,
+}
+
+struct RxSpanSearch {
+    found: bool,
+    start: i64,
+    end: i64,
+    first_max: i64,
+    second_max: i64,
+}
+
 pub struct Match {
     pub start: i64,
     pub end: i64,
@@ -27,15 +84,16 @@ impl Regex {
     }
 
     pub fn compile(pattern: String) -> Result[Regex, RegexErr] {
-        if pattern == "" {
+        let pattern_bytes = pattern.as_bytes()
+        let length = pattern_bytes.len()
+        if length == 0 {
             return Err(RegexErr.EmptyPattern)
         }
-        let length = text_size(pattern)
         if length > max_pattern_bytes() {
             return Err(RegexErr.PatternTooComplex)
         }
         let mut compiler = RxCompiler {
-            pattern: pattern, base: text_base(pattern), length: length, cursor: 0,
+            pattern: pattern, base: text_bytes_base(pattern), length: length, cursor: 0,
             code: Vec[i64].with_capacity(length * 6 + 16),
         }
         let parsed = compiler.alternation(0)
@@ -64,13 +122,82 @@ impl Regex {
         return Ok(Regex { program: move compiler.code, size: size, start: entry.entry })
     }
 
-    // Search without materializing the matched text. Threads are ordered by
-    // start offset and then source priority. The earliest start wins; inside
-    // one start, the first matching branch fixes the end, while higher-priority
-    // live threads may extend it.
-    fn find_span(self, text: String, from: i64) -> Option[Match] {
-        let size = text_size(text)
-        let base = text_base(text)
+    fn step_states(
+        self,
+        mut current: RxStateSet,
+        mut next_states: RxStateSet,
+        pos: i64,
+        size: i64,
+        scalar: RxScalar,
+        best_start_in: i64,
+        best_end_in: i64,
+        start_more_in: bool,
+        current_max_in: i64,
+        next_max_in: i64,
+    ) -> RxStepResult {
+        let mut best_start = best_start_in
+        let mut best_end = best_end_in
+        let mut start_more = start_more_in
+        let mut current_max = current_max_in
+        let mut next_max = next_max_in
+        let program = self.program.as_slice()
+        if start_more {
+            current.add(program, self.start, pos, pos, size)
+            if pos + 1 > current_max {
+                current_max = pos + 1
+            }
+        }
+        next_states.clear()
+        let mut index = 0
+        while index < current.len() {
+            let state = current.state(index)
+            let origin = current.origin(index)
+            let op = self.program[state * 3]
+            if op == op_match() {
+                if best_start < 0 || origin < best_start {
+                    best_start = origin
+                    best_end = pos
+                } else if origin == best_start {
+                    best_end = pos
+                }
+                start_more = false
+                // Later threads at this position have lower priority.
+                break
+            } else if pos < size && rx_matches_state(program, state, scalar.code) {
+                let target = self.program[state * 3 + 2]
+                let next_pos = pos + scalar.width
+                next_states.add(program, target, origin, next_pos, size)
+                if next_pos + 1 > next_max {
+                    next_max = next_pos + 1
+                }
+            }
+            index += 1
+        }
+        let done = best_start >= 0 && next_states.len() == 0
+        return RxStepResult {
+            best_start: best_start,
+            best_end: best_end,
+            start_more: start_more,
+            current_max: current_max,
+            next_max: next_max,
+            done: done,
+        }
+    }
+
+    // Search without materializing the matched text using caller-owned state sets.
+    // Threads are ordered by start offset and then source priority. The earliest
+    // start wins; inside one start, the first matching branch fixes the end, while
+    // higher-priority live threads may extend it.
+    fn find_span_with_sets(
+        self,
+        base: i64,
+        size: i64,
+        from: i64,
+        mut first: RxStateSet,
+        mut second: RxStateSet,
+        first_max_in: i64,
+        second_max_in: i64,
+    ) -> RxSpanSearch {
         let mut start_at = if from < 0 { 0 } else if from > size { size } else { from }
         // A byte offset inside a multibyte scalar is advanced to the next
         // scalar boundary instead of yielding a fragment of that scalar.
@@ -81,65 +208,139 @@ impl Regex {
             }
             start_at += 1
         }
-        let mut current = RxStateSet.create(self.size)
-        let mut next_states = RxStateSet.create(self.size)
+        reset_state_seen(mut first)
+        reset_state_seen(mut second)
+        first.clear()
+        second.clear()
+        let mut first_max = 0
+        let mut second_max = 0
+        let first_needed = start_at + 1
+        let second_needed = start_at + 2
+        let mut use_first = true
+        if first_max < first_needed && second_max < second_needed {
+            use_first = true
+        } else if second_max < first_needed && first_max < second_needed {
+            use_first = false
+        } else {
+            use_first = true
+        }
         let mut best_start = -1
         let mut best_end = -1
         let mut start_more = true
         let mut pos = start_at
         while pos <= size {
-            if start_more {
-                current.add(self.program.as_slice(), self.start, pos, pos, size)
-            }
             let scalar = rx_decode_scalar(base, size, pos)
-            next_states.clear()
-            let mut index = 0
-            while index < current.len() {
-                let state = current.state(index)
-                let origin = current.origin(index)
-                let op = self.program[state * 3]
-                if op == op_match() {
-                    if best_start < 0 || origin < best_start {
-                        best_start = origin
-                        best_end = pos
-                    } else if origin == best_start {
-                        best_end = pos
-                    }
-                    start_more = false
-                    // Later threads at this position have lower priority.
-                    break
-                } else if pos < size && rx_matches_state(self.program.as_slice(), state, scalar.code) {
-                    let target = self.program[state * 3 + 2]
-                    next_states.add(self.program.as_slice(), target, origin, pos + scalar.width, size)
-                }
-                index += 1
+            let step = if use_first {
+                self.step_states(
+                    mut first, mut second, pos, size, scalar,
+                    best_start, best_end, start_more,
+                    first_max, second_max,
+                )
+            } else {
+                self.step_states(
+                    mut second, mut first, pos, size, scalar,
+                    best_start, best_end, start_more,
+                    second_max, first_max,
+                )
             }
-            if best_start >= 0 && next_states.len() == 0 {
+            best_start = step.best_start
+            best_end = step.best_end
+            start_more = step.start_more
+            if use_first {
+                first_max = step.current_max
+                second_max = step.next_max
+            } else {
+                second_max = step.current_max
+                first_max = step.next_max
+            }
+            if step.done || pos == size {
                 break
             }
-            if pos == size {
-                break
-            }
-            let previous = move current
-            current = move next_states
-            next_states = move previous
+            use_first = !use_first
             pos += scalar.width
         }
-        current.drop()
-        next_states.drop()
-        if best_start < 0 {
+        return RxSpanSearch {
+            found: best_start >= 0,
+            start: best_start,
+            end: best_end,
+            first_max: first_max,
+            second_max: second_max,
+        }
+    }
+
+    fn find_span(self, text: String, from: i64) -> Option[Match] {
+        let bytes = text.as_bytes()
+        let size = bytes.len()
+        let base = text_bytes_base(text)
+        let mut first = RxStateSet.create(self.size)
+        let mut second = RxStateSet.create(self.size)
+        defer first.drop()
+        defer second.drop()
+        let search = self.find_span_with_sets(base, size, from, mut first, mut second, 0, 0)
+        if !search.found {
             return None
         }
-        return Some(Match { start: best_start, end: best_end, text: "" })
+        return Some(Match { start: search.start, end: search.end, text: "" })
     }
 
     fn find_from(self, text: String, from: i64) -> Option[Match] {
-        let Some(found) = self.find_span(text, from) else { return None }
+        let bytes = text.as_bytes()
+        let size = bytes.len()
+        let base = text_bytes_base(text)
+        let mut first = RxStateSet.create(self.size)
+        let mut second = RxStateSet.create(self.size)
+        defer first.drop()
+        defer second.drop()
+        let search = self.find_span_with_sets(base, size, from, mut first, mut second, 0, 0)
+        if !search.found {
+            return None
+        }
         return Some(Match {
-            start: found.start,
-            end: found.end,
-            text: byte_slice_raw(text, found.start, found.end),
+            start: search.start,
+            end: search.end,
+            text: slice_text_bytes(base, size, search.start, search.end),
         })
+    }
+
+    fn find_all_with_text(self, text: String, materialize_text: bool) -> Vec[Match] {
+        let mut matches = Vec[Match].new()
+        let bytes = text.as_bytes()
+        let size = bytes.len()
+        let base = text_bytes_base(text)
+        let mut first = RxStateSet.create(self.size)
+        let mut second = RxStateSet.create(self.size)
+        defer first.drop()
+        defer second.drop()
+        let mut first_max = 0
+        let mut second_max = 0
+        let mut pos = 0
+        while pos <= size {
+            let search = self.find_span_with_sets(
+                base, size, pos, mut first, mut second, first_max, second_max,
+            )
+            first_max = search.first_max
+            second_max = search.second_max
+            if !search.found {
+                break
+            }
+            let start = search.start
+            let end = search.end
+            let matched = if materialize_text {
+                slice_text_bytes(base, size, start, end)
+            } else {
+                ""
+            }
+            matches.push(Match { start: start, end: end, text: matched })
+            if end > start {
+                pos = end
+            } else if end < size {
+                let scalar = rx_decode_scalar(base, size, end)
+                pos = end + scalar.width
+            } else {
+                break
+            }
+        }
+        return matches
     }
 
     pub fn is_match(self, text: String) -> bool {
@@ -158,77 +359,78 @@ impl Regex {
     }
 
     pub fn find_all(self, text: String) -> Vec[Match] {
-        let mut matches = Vec[Match].new()
-        let size = text_size(text)
-        let base = text_base(text)
-        let mut pos = 0
-        while pos <= size {
-            let Some(found) = self.find_from(text, pos) else { break }
-            let start = found.start
-            let end = found.end
-            matches.push(found)
-            if end > start {
-                pos = end
-            } else if end < size {
-                let scalar = rx_decode_scalar(base, size, end)
-                pos = end + scalar.width
-            } else {
-                break
-            }
-        }
-        return matches
+        return self.find_all_with_text(text, true)
     }
 
     pub fn replace(self, text: String, replacement: String) -> String {
-        let Some(found) = self.find(text) else { return text }
-        let size = text_size(text)
+        let Some(found) = self.find_span(text, 0) else { return text }
+        let bytes = text.as_bytes()
+        let size = bytes.len()
+        let base = text_bytes_base(text)
+        let rep_bytes = replacement.as_bytes()
+        let rep_size = rep_bytes.len()
+        let rep_base = text_bytes_base(replacement)
         let buffer = unsafe { keel_buf_new() }
-        defer { unsafe { keel_buf_free(buffer) } }
-        unsafe {
-            keel_buf_push_str(buffer, byte_slice_raw(text, 0, found.start))
-            keel_buf_push_str(buffer, replacement)
-            keel_buf_push_str(buffer, byte_slice_raw(text, found.end, size))
+        if buffer == 0 {
+            return ""
         }
-        return unsafe { keel_buf_as_str(buffer) } + ""
+        defer { unsafe { keel_buf_free(buffer) } }
+        push_bytes_span(buffer, base, size, 0, found.start)
+        push_bytes_span(buffer, rep_base, rep_size, 0, rep_size)
+        push_bytes_span(buffer, base, size, found.end, size)
+        return unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
     }
 
     pub fn replace_all(self, text: String, replacement: String) -> String {
-        let matches = self.find_all(text)
+        let matches = self.find_all_with_text(text, false)
         defer matches.drop()
-        let size = text_size(text)
+        if matches.len() == 0 {
+            return text
+        }
+        let bytes = text.as_bytes()
+        let size = bytes.len()
+        let base = text_bytes_base(text)
+        let rep_bytes = replacement.as_bytes()
+        let rep_size = rep_bytes.len()
+        let rep_base = text_bytes_base(replacement)
         let buffer = unsafe { keel_buf_new() }
+        if buffer == 0 {
+            return ""
+        }
         defer { unsafe { keel_buf_free(buffer) } }
         let mut pos = 0
         let mut index = 0
         while index < matches.len() {
             let found = matches[index]
             if found.start > pos {
-                unsafe { keel_buf_push_str(buffer, byte_slice_raw(text, pos, found.start)) }
+                push_bytes_span(buffer, base, size, pos, found.start)
             }
-            unsafe { keel_buf_push_str(buffer, replacement) }
+            push_bytes_span(buffer, rep_base, rep_size, 0, rep_size)
             pos = found.end
             index += 1
         }
         if pos < size {
-            unsafe { keel_buf_push_str(buffer, byte_slice_raw(text, pos, size)) }
+            push_bytes_span(buffer, base, size, pos, size)
         }
-        return unsafe { keel_buf_as_str(buffer) } + ""
+        return unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
     }
 
     pub fn split(self, text: String) -> Vec[String] {
         let mut fields = Vec[String].new()
-        let matches = self.find_all(text)
+        let matches = self.find_all_with_text(text, false)
         defer matches.drop()
-        let size = text_size(text)
+        let bytes = text.as_bytes()
+        let size = bytes.len()
+        let base = text_bytes_base(text)
         let mut pos = 0
         let mut index = 0
         while index < matches.len() {
             let found = matches[index]
-            fields.push(byte_slice_raw(text, pos, found.start))
+            fields.push(slice_text_bytes(base, size, pos, found.start))
             pos = found.end
             index += 1
         }
-        fields.push(byte_slice_raw(text, pos, size))
+        fields.push(slice_text_bytes(base, size, pos, size))
         return fields
     }
 }
