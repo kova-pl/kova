@@ -305,24 +305,37 @@ fn dag_try_claim_job(slots_addr: i64, head_addr: usize, tail_addr: usize) -> i64
 }
 
 fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
-    if !inp.had_prev_exports || inp.prev_dep_len <= 0 { return false }
+    let expected_deps = inp.file_len + inp.upstream.len()
+    if !inp.had_prev_exports || expected_deps <= 0 || inp.prev_dep_len != expected_deps { return false }
     if shared.emit_artifacts && !inp.had_prev_artifact { return false }
     let file_stride = sizeof[DagFileInput]()
     let fe_out_stride = sizeof[DagPkgFrontendOutput]()
     let dep_stride = sizeof[QueryDep]()
+
+    let mut matched_files = DomainVec[bool].with_capacity(inp.file_len)
+    defer matched_files.destroy()
+    while matched_files.len() < inp.file_len { matched_files.push(false) }
+
+    let mut matched_up = DomainVec[bool].with_capacity(inp.upstream.len())
+    defer matched_up.destroy()
+    while matched_up.len() < inp.upstream.len() { matched_up.push(false) }
+
     let mut i: i64 = 0
     while i < inp.prev_dep_len {
         let dep = unsafe { ptr_load[QueryDep](shared.prev_deps_addr + (inp.prev_dep_start + i) * dep_stride, 0) }
         if dep.key.kind == QK_FILE_TEXT {
-            // Find matching file in this package's file inputs
+            // Find unmatched matching file in this package's file inputs
             let mut found = false
             let mut fi: i64 = 0
             while fi < inp.file_len {
-                let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_stride, 0) }
-                if f.file_id == dep.key.id {
-                    if f.content_hash != dep.digest { return false }
-                    found = true
-                    break
+                if !matched_files.index_get(fi) {
+                    let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_stride, 0) }
+                    if f.file_id == dep.key.id {
+                        if f.content_hash != dep.digest { return false }
+                        matched_files.index_set(fi, true)
+                        found = true
+                        break
+                    }
                 }
                 fi += 1
             }
@@ -330,8 +343,19 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
         } else if dep.key.kind == QK_PKG_EXPORTS {
             let dep_pid = qdb_i64(dep.key.id)
             if dep_pid < 0 || dep_pid >= shared.pkg_count { return false }
-            let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + dep_pid * fe_out_stride, 0) }
-            if dep_out.final_exports_digest != dep.digest { return false }
+            let mut found = false
+            let mut ui: i64 = 0
+            while ui < inp.upstream.len() {
+                if !matched_up.index_get(ui) && inp.upstream.index_get(ui) == dep.key.id {
+                    let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + dep_pid * fe_out_stride, 0) }
+                    if dep_out.final_exports_digest != dep.digest { return false }
+                    matched_up.index_set(ui, true)
+                    found = true
+                    break
+                }
+                ui += 1
+            }
+            if !found { return false }
         } else {
             return false
         }
