@@ -1,5 +1,6 @@
 import std.mem.{__alloc_state, __free_state}
 import std.sync.{Channel, SyncErr}
+import std.time.{Deadline}
 
 struct DropCounter {
     addr: i64,
@@ -217,6 +218,148 @@ fn channel_overaligned_destroy_drains_once() {
     assert_eq(counter.sum(), 10)
 }
 
+@test("channel reserve and permit send/abort preserve over-aligned payloads")
+fn channel_overaligned_permit_send_recv_abort() {
+    let ch64 = Channel[Aligned64Payload].new(4)
+    defer ch64.destroy()
+
+    let mut i: i64 = 0
+    while i < 16 {
+        let noise = __alloc_state(16 + (i % 3) * 16)
+        assert(noise != 0)
+        defer __free_state(noise)
+
+        let Ok(move permit1) = ch64.reserve() else {
+            assert(false)
+            return
+        }
+        permit1.send(Aligned64Payload {
+            tag: i * 10 + 1,
+            low: i * 100 + 2,
+            high: i * 100 + 3,
+            checksum: i * 300 + 4,
+        })
+
+        let Ok(move permit2) = ch64.reserve_deadline(Deadline.none()) else {
+            assert(false)
+            return
+        }
+        permit2.send(Aligned64Payload {
+            tag: i * 10 + 5,
+            low: i * 100 + 6,
+            high: i * 100 + 7,
+            checksum: i * 300 + 8,
+        })
+
+        let Ok(move aborted) = ch64.reserve() else {
+            assert(false)
+            return
+        }
+        aborted.abort()
+
+        let Ok(got1) = ch64.recv() else {
+            assert(false)
+            return
+        }
+        assert_eq(got1.tag, i * 10 + 1)
+        assert_eq(got1.low, i * 100 + 2)
+        assert_eq(got1.high, i * 100 + 3)
+        assert_eq(got1.checksum, i * 300 + 4)
+
+        let Some(got2) = ch64.try_recv() else {
+            assert(false)
+            return
+        }
+        assert_eq(got2.tag, i * 10 + 5)
+        assert_eq(got2.low, i * 100 + 6)
+        assert_eq(got2.high, i * 100 + 7)
+        assert_eq(got2.checksum, i * 300 + 8)
+
+        assert(match ch64.try_recv() { None => true, _ => false })
+        i = i + 1
+    }
+
+    let ch32 = Channel[Aligned32Payload].new(2)
+    defer ch32.destroy()
+    let Ok(move p32_abort) = ch32.reserve() else {
+        assert(false)
+        return
+    }
+    p32_abort.abort()
+
+    let Ok(move p32) = ch32.reserve() else {
+        assert(false)
+        return
+    }
+    p32.send(Aligned32Payload { a: 17, b: 19, c: 23 })
+
+    let Some(got32) = ch32.try_recv() else {
+        assert(false)
+        return
+    }
+    assert_eq(got32.a, 17)
+    assert_eq(got32.b, 19)
+    assert_eq(got32.c, 23)
+}
+
+@test("channel permit over-aligned tracked payloads drop once on recv and destroy drain")
+fn channel_overaligned_permit_tracked_drop_and_drain() {
+    let counter = DropCounter.new()
+    defer counter.destroy()
+
+    let ch = Channel[TrackedAlignedPayload].new(4)
+
+    let mut i: i64 = 1
+    while i <= 4 {
+        let noise = __alloc_state(16 + (i % 3) * 16)
+        assert(noise != 0)
+        defer __free_state(noise)
+
+        let Ok(move permit) = ch.reserve() else {
+            assert(false)
+            ch.destroy()
+            return
+        }
+        permit.send(TrackedAlignedPayload { id: i * 10, salt: i * 100 + 7, counter: counter })
+        i = i + 1
+    }
+    assert_eq(counter.count(), 0)
+
+    let Ok(move first) = ch.recv() else {
+        assert(false)
+        ch.destroy()
+        return
+    }
+    assert_eq(first.id, 10)
+    assert_eq(first.salt, 107)
+    drop(move first)
+    assert_eq(counter.count(), 1)
+    assert_eq(counter.sum(), 10)
+
+    let Some(move second) = ch.try_recv() else {
+        assert(false)
+        ch.destroy()
+        return
+    }
+    assert_eq(second.id, 20)
+    assert_eq(second.salt, 207)
+    drop(move second)
+    assert_eq(counter.count(), 2)
+    assert_eq(counter.sum(), 30)
+
+    let Ok(move aborted) = ch.reserve() else {
+        assert(false)
+        ch.destroy()
+        return
+    }
+    aborted.abort()
+    assert_eq(counter.count(), 2)
+
+    ch.destroy()
+    assert_eq(counter.count(), 4)
+    assert_eq(counter.sum(), 100)
+}
+
 @test("channel small inline payloads preserve inline ABI")
 fn channel_small_inline_payloads() {
     let ch = Channel[i64].new(2)
@@ -234,6 +377,27 @@ fn channel_small_inline_payloads() {
         return
     }
     assert_eq(second, 99)
+
+    let Ok(move p_abort) = ch.reserve() else {
+        assert(false)
+        ch.destroy()
+        return
+    }
+    p_abort.abort()
+
+    let Ok(move p_send) = ch.reserve() else {
+        assert(false)
+        ch.destroy()
+        return
+    }
+    p_send.send(123)
+    let Ok(third) = ch.recv() else {
+        assert(false)
+        ch.destroy()
+        return
+    }
+    assert_eq(third, 123)
+
     ch.close()
     assert(match ch.send(7) { Err(SyncErr.Closed) => true, _ => false })
     ch.destroy()

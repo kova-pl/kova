@@ -61,6 +61,7 @@ fn wait_result(status: i64) -> Result[void, SyncErr] {
 
 // Compute the aligned payload address inside an over-allocated heap box.
 @no_suspend
+@no_alloc
 fn channel_payload_addr[T](base: i64) -> i64 {
     let align = alignof[T]()
     return (base + align - 1) & -align
@@ -129,11 +130,13 @@ impl[T] Channel[T] {
         let deadline_ns = limit.as_ns()
         let slot = unsafe { keel_vthread_slot_create() }
         defer { unsafe { keel_vthread_slot_destroy(slot) } }
+        let reserve_size = if sizeof[T]() <= 8 { sizeof[T]() } else { sizeof[T]() + alignof[T]() }
+        let reserve_align = if sizeof[T]() <= 8 { alignof[T]() } else { 1 }
         let status = unsafe { keel_sync_chan_reserve(
             self.handle,
             deadline_ns,
-            sizeof[T](),
-            alignof[T](),
+            reserve_size,
+            reserve_align,
             slot,
         ) }
         if status != 1 { return Err(wait_error(status)) }
@@ -219,8 +222,10 @@ impl[T] SendPermit[T] {
     @no_alloc
     pub fn send(move self, value: T) -> void {
         let SendPermit { handle: handle } = move self
+        let raw = unsafe { keel_sync_permit_storage(handle) }
+        let storage = if sizeof[T]() <= 8 { raw } else { channel_payload_addr[T](raw) }
         unsafe {
-            ptr_store[T](keel_sync_permit_storage(handle), 0, value)
+            ptr_store[T](storage, 0, move value)
             keel_sync_permit_send(handle)
         }
     }
