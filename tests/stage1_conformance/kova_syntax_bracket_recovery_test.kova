@@ -1,0 +1,331 @@
+//! Bracket lookahead, delimiter-stack matching, linear-scan deduplication,
+//! and recovery conformance tests for `kova_syntax_type` and `kova_syntax_expr`.
+package kova_syntax_bracket_recovery_tests
+
+import stage1.kova_syntax_arena.{
+    SyntaxParser,
+    MAX_TYPE_DEPTH, MAX_EXPR_DEPTH,
+    AST_ERROR_EXPR, AST_ERROR_TYPE,
+    AST_FN_DECL, AST_STRUCT_DECL, AST_TYPE_ALIAS, AST_TEST_DECL,
+    AST_TYPE_ARRAY, AST_TYPE_SLICE, AST_TYPE_NAMED, AST_TYPE_TUPLE,
+    AST_TYPE_FN, AST_TYPE_PTR,
+    AST_EXPR_ARRAY_LIT, AST_EXPR_INDEX, AST_EXPR_FIELD_PROJ,
+    lex_syntax_source,
+}
+import stage1.kova_syntax_type.{syn_parse_type}
+import stage1.kova_syntax_decl.{parse_source}
+
+extern "C" fn keel_buf_new() -> i64
+extern "C" fn keel_buf_push_str_r(h: i64, s: String) -> i64
+extern "C" fn keel_buf_as_str(h: i64) -> String
+
+fn repeat_str(chunk: String, count: i64) -> String {
+    let b = unsafe { keel_buf_new() }
+    let mut i: i64 = 0
+    while i < count {
+        let _p = unsafe { keel_buf_push_str_r(b, chunk) }
+        i += 1
+    }
+    return unsafe { keel_buf_as_str(b) }
+}
+
+fn assert_type_depth_zero(p: SyntaxParser) {
+    let errs_before = p.arena.error_count()
+    let mut i: i64 = 0
+    while i < MAX_TYPE_DEPTH {
+        assert_msg(p.enter_type(), "type depth state was not restored to zero")
+        i += 1
+    }
+    i = 0
+    while i < MAX_TYPE_DEPTH {
+        p.leave_type()
+        i += 1
+    }
+    assert_eq(p.arena.error_count(), errs_before)
+}
+
+fn assert_expr_depth_zero(p: SyntaxParser) {
+    let errs_before = p.arena.error_count()
+    let mut i: i64 = 0
+    while i < MAX_EXPR_DEPTH {
+        assert_msg(p.enter_expr(), "expr depth state was not restored to zero")
+        i += 1
+    }
+    i = 0
+    while i < MAX_EXPR_DEPTH {
+        p.leave_expr()
+        i += 1
+    }
+    assert_eq(p.arena.error_count(), errs_before)
+}
+
+@test("mismatched `(` and `]` in `type T = [(]; 1]` does not select [T; N] and recovers")
+fn test_mismatched_paren_bracket_does_not_cancel() {
+    // Direct syn_parse_type check: `(` must not cancel `]` so `;` is NOT seen as [T; N].
+    let s1 = lex_syntax_source("[(]; 1]", "mismatch_direct.kova", 1)
+    defer s1.destroy()
+    let p1 = SyntaxParser.from_stream(s1, 0, 1)
+    defer p1.destroy_state()
+    defer p1.arena.destroy()
+    let ty1 = syn_parse_type(p1)
+    let n1 = p1.arena.node(ty1)
+    assert_msg(p1.arena.error_count() > 0, "mismatched `[(]; 1]` must emit diagnostics")
+    // Must not take the `[T; N]` branch (flags == 0); legacy fallback has flags == 1.
+    assert_msg(!(n1.kind == AST_TYPE_ARRAY && n1.flags == 0), "`(` must not cancel `]` to select `[T; N]`")
+    assert_msg(p1.pos() > 0, "parser must make forward progress on mismatched brackets")
+    assert_type_depth_zero(p1)
+    assert_expr_depth_zero(p1)
+
+    // Full source recovery check with subsequent valid declaration.
+    let src = "type T = [(]; 1]\npub fn after_mismatch() -> i64 { return 42 }\n"
+    let arena = parse_source(src, "mismatch_source.kova", 2)
+    defer arena.destroy()
+    assert_msg(arena.error_count() > 0, "expected diagnostic for `type T = [(]; 1]`")
+    assert_eq(arena.count_kind(AST_TYPE_ALIAS), 1)
+    assert_eq(arena.count_kind(AST_FN_DECL), 1)
+
+    // Brace/bracket mismatch `[{]; 1]` must also not select `[T; N]`.
+    let s2 = lex_syntax_source("[{]; 1]", "mismatch_brace.kova", 3)
+    defer s2.destroy()
+    let p2 = SyntaxParser.from_stream(s2, 0, 3)
+    defer p2.destroy_state()
+    defer p2.arena.destroy()
+    let ty2 = syn_parse_type(p2)
+    let n2 = p2.arena.node(ty2)
+    assert_msg(p2.arena.error_count() > 0, "mismatched `[{]; 1]` must emit diagnostics")
+    assert_msg(!(n2.kind == AST_TYPE_ARRAY && n2.flags == 0), "`{` must not cancel `]` to select `[T; N]`")
+    assert_type_depth_zero(p2)
+    assert_expr_depth_zero(p2)
+
+    // Semicolon inside nested parens `[(i64; 1)]` is not at current array level.
+    let s3 = lex_syntax_source("[(i64; 1)]", "inner_semi.kova", 4)
+    defer s3.destroy()
+    let p3 = SyntaxParser.from_stream(s3, 0, 4)
+    defer p3.destroy_state()
+    defer p3.arena.destroy()
+    let ty3 = syn_parse_type(p3)
+    let n3 = p3.arena.node(ty3)
+    assert_msg(!(n3.kind == AST_TYPE_ARRAY && n3.flags == 0), "nested `;` inside `(...)` must not select `[T; N]`")
+    assert_type_depth_zero(p3)
+}
+
+@test("deep unclosed `[` with long token tail avoids quadratic lookahead and recovers")
+fn test_deep_unclosed_brackets_and_long_token_tail() {
+    // Direct syn_parse_type with 300 unclosed `[` followed by a 4000-token tail.
+    let tail = repeat_str("a + ", 2000) + "a"
+    let direct_src = repeat_str("[", 300) + tail
+    let s1 = lex_syntax_source(direct_src, "deep_unclosed_direct.kova", 5)
+    defer s1.destroy()
+    let p1 = SyntaxParser.from_stream(s1, 0, 5)
+    defer p1.destroy_state()
+    defer p1.arena.destroy()
+    let _ty = syn_parse_type(p1)
+    assert_msg(p1.arena.error_count() > 0, "deep unclosed `[` must emit diagnostics")
+    assert_msg(p1.pos() > 0, "parser must make progress on deep unclosed `[`")
+    assert_type_depth_zero(p1)
+    assert_expr_depth_zero(p1)
+
+    // Full source with unclosed `[` followed by top-level decl sync keywords.
+    let b = unsafe { keel_buf_new() }
+    let _p0 = unsafe { keel_buf_push_str_r(b, "type Bad1 = " + repeat_str("[", 40) + "i64\n") }
+    let _p1 = unsafe { keel_buf_push_str_r(b, "pub struct Survived { value: i64 }\n") }
+    let _p2 = unsafe { keel_buf_push_str_r(b, "type Bad2 = [i64\n") }
+    let _p3 = unsafe { keel_buf_push_str_r(b, "pub fn after_unclosed() -> i64 { return 7 }\n") }
+    let src = unsafe { keel_buf_as_str(b) }
+
+    let arena = parse_source(src, "unclosed_decl_sync.kova", 6)
+    defer arena.destroy()
+    assert_msg(arena.error_count() >= 2, "unclosed array types must emit diagnostics")
+    assert_eq(arena.count_kind(AST_STRUCT_DECL), 1)
+    assert_eq(arena.count_kind(AST_FN_DECL), 1)
+}
+
+@test("valid nested arrays, legacy [N]T, slices, fn/const-ptr arrays, and sibling arrays parse cleanly")
+fn test_valid_nested_and_special_array_types() {
+    // Deep valid nested `[T; N]` (64 levels): single linear lookahead pass, 0 errors.
+    let nested_src = repeat_str("[", 64) + "i64" + repeat_str("; 1]", 64)
+    let s1 = lex_syntax_source(nested_src, "valid_nested_64.kova", 7)
+    defer s1.destroy()
+    let p1 = SyntaxParser.from_stream(s1, 0, 7)
+    defer p1.destroy_state()
+    defer p1.arena.destroy()
+    let ty1 = syn_parse_type(p1)
+    assert_eq(p1.arena.error_count(), 0)
+    assert_eq(p1.arena.node(ty1).kind, AST_TYPE_ARRAY)
+    assert_eq(p1.arena.node(ty1).flags, 0)
+    assert_eq(p1.arena.count_kind(AST_TYPE_ARRAY), 64)
+    assert_msg(p1.at_eof(), "valid nested array must consume entire input")
+    assert_type_depth_zero(p1)
+    assert_expr_depth_zero(p1)
+
+    // Mixed valid array/slice/fn/const-ptr/tuple/generic forms.
+    let b = unsafe { keel_buf_new() }
+    let _l0 = unsafe { keel_buf_push_str_r(b, "pub type Fixed = [i64; 16]\n") }
+    let _l1 = unsafe { keel_buf_push_str_r(b, "pub type Legacy = [4]i64\n") }
+    let _l2 = unsafe { keel_buf_push_str_r(b, "pub type NestedMix = [[4]i64; 2]\n") }
+    let _l3 = unsafe { keel_buf_push_str_r(b, "pub type SliceMut = []mut u8\n") }
+    let _l4 = unsafe { keel_buf_push_str_r(b, "pub type FnArr = [fn(i64) -> i64; 4]\n") }
+    let _l5 = unsafe { keel_buf_push_str_r(b, "pub type ExternFnArr = [extern \"C\" fn(i64) -> i64; 2]\n") }
+    let _l6 = unsafe { keel_buf_push_str_r(b, "pub type ConstPtrArr = [*const u8; 8]\n") }
+    let _l7 = unsafe { keel_buf_push_str_r(b, "pub type TupleArr = [(i64, u8); 3]\n") }
+    let _l8 = unsafe { keel_buf_push_str_r(b, "pub type SiblingArrs = ([i64; 2], [u8; 3])\n") }
+    let src = unsafe { keel_buf_as_str(b) }
+
+    let arena = parse_source(src, "valid_arrays.kova", 8)
+    defer arena.destroy()
+    assert_eq(arena.error_count(), 0)
+    assert_eq(arena.count_kind(AST_TYPE_ARRAY), 10)
+    assert_eq(arena.count_kind(AST_TYPE_SLICE), 1)
+    assert_eq(arena.count_kind(AST_TYPE_FN), 2)
+    assert_eq(arena.count_kind(AST_TYPE_PTR), 1)
+    assert_eq(arena.count_kind(AST_TYPE_TUPLE), 2)
+    assert_eq(arena.count_kind(AST_ERROR_TYPE), 0)
+    assert_eq(arena.count_kind(AST_ERROR_EXPR), 0)
+}
+
+@test("array literals, generic bracket arguments, and after_matching_brackets recovery")
+fn test_array_literals_generics_and_expr_bracket_lookahead() {
+    let b = unsafe { keel_buf_new() }
+    let _l0 = unsafe { keel_buf_push_str_r(b, "pub fn valid_exprs() -> i64 {\n") }
+    let _l1 = unsafe { keel_buf_push_str_r(b, "    let a = [1, 2, 3]\n") }
+    let _l2 = unsafe { keel_buf_push_str_r(b, "    let b = [0; 16]\n") }
+    let _l3 = unsafe { keel_buf_push_str_r(b, "    let c = [[1, 2], [3, 4]]\n") }
+    let _l4 = unsafe { keel_buf_push_str_r(b, "    let d = foo[[1, 2]]\n") }
+    let _l5 = unsafe { keel_buf_push_str_r(b, "    let e = bar[[4]i64]\n") }
+    let _l6 = unsafe { keel_buf_push_str_r(b, "    let f = baz[[]i64]\n") }
+    let _l7 = unsafe { keel_buf_push_str_r(b, "    let g = field(Box[i64].inner)\n") }
+    let _l8 = unsafe { keel_buf_push_str_r(b, "    return a[0]\n") }
+    let _l9 = unsafe { keel_buf_push_str_r(b, "}\n") }
+    let src = unsafe { keel_buf_as_str(b) }
+
+    let arena = parse_source(src, "valid_expr_brackets.kova", 9)
+    defer arena.destroy()
+    assert_eq(arena.error_count(), 0)
+    assert_eq(arena.count_kind(AST_EXPR_ARRAY_LIT), 6)
+    assert_eq(arena.count_kind(AST_TYPE_ARRAY), 1)
+    assert_eq(arena.count_kind(AST_TYPE_SLICE), 1)
+    assert_eq(arena.count_kind(AST_EXPR_FIELD_PROJ), 1)
+    assert_eq(arena.count_kind(AST_ERROR_EXPR), 0)
+    assert_eq(arena.count_kind(AST_ERROR_TYPE), 0)
+
+    // Malformed bracket lookahead in expressions: `(` must not match `]`, EOF must be safe.
+    let m = unsafe { keel_buf_new() }
+    let _m0 = unsafe { keel_buf_push_str_r(m, "fn bad_expr() -> i64 {\n") }
+    let _m1 = unsafe { keel_buf_push_str_r(m, "    let x = foo[[(]bar]\n") }
+    let _m2 = unsafe { keel_buf_push_str_r(m, "    let y = field(Box[(].inner)\n") }
+    let _m3 = unsafe { keel_buf_push_str_r(m, "    return 0\n") }
+    let _m4 = unsafe { keel_buf_push_str_r(m, "}\n") }
+    let _m5 = unsafe { keel_buf_push_str_r(m, "pub fn after_bad_expr() -> i64 { return 1 }\n") }
+    let bad_src = unsafe { keel_buf_as_str(m) }
+
+    let bad_arena = parse_source(bad_src, "bad_expr_brackets.kova", 10)
+    defer bad_arena.destroy()
+    assert_msg(bad_arena.error_count() > 0, "malformed bracket expression must emit diagnostics")
+    assert_eq(bad_arena.count_kind(AST_TYPE_ARRAY), 0)
+    assert_eq(bad_arena.count_kind(AST_EXPR_FIELD_PROJ), 0)
+    assert_eq(bad_arena.count_kind(AST_FN_DECL), 2)
+
+    // Unclosed nested brackets at EOF in expression subscript must terminate safely.
+    let eof_src = "fn eof_expr() { let x = foo[" + repeat_str("[", 64) + "1, 2"
+    let eof_arena = parse_source(eof_src, "eof_expr_brackets.kova", 11)
+    defer eof_arena.destroy()
+    assert_msg(eof_arena.error_count() > 0, "unclosed brackets at EOF must emit diagnostics")
+    assert_eq(eof_arena.count_kind(AST_FN_DECL), 1)
+}
+
+@test("parse_source deep unclosed brackets, cross-expr_hook nesting, and nested expr brackets")
+fn test_parse_source_long_tail_and_expr_hook_dedup() {
+    let long_tail = repeat_str("a + ", 2000) + "a"
+
+    // 1. parse_source with deep unclosed `[` + long token tail recovers next declaration.
+    let deep_src = "type BadDeep = " + repeat_str("[", 100) + long_tail + "\npub fn after_deep_unclosed() -> i64 { return 1 }\n"
+    let deep_arena = parse_source(deep_src, "parse_source_deep_tail.kova", 12)
+    defer deep_arena.destroy()
+    assert_msg(deep_arena.error_count() > 0, "deep unclosed `[` in parse_source must emit diagnostics")
+    assert_eq(deep_arena.count_kind(AST_FN_DECL), 1)
+
+    // 2. Cross-expr_hook `[0 as [` nesting + long token tail shares persistent parser cache.
+    let cast_src = "type BadCast = " + repeat_str("[0 as [", 100) + long_tail + "\npub fn after_cast_tail() -> i64 { return 2 }\n"
+    let cast_arena = parse_source(cast_src, "parse_source_cast_tail.kova", 13)
+    defer cast_arena.destroy()
+    assert_msg(cast_arena.error_count() > 0, "deep unclosed `[0 as [` must emit diagnostics")
+    assert_eq(cast_arena.count_kind(AST_FN_DECL), 1)
+
+    // 3. Valid deeply nested expression brackets `a[[...]]` parse cleanly with 0 errors.
+    let valid_expr_src = "pub fn valid_nested_expr_brackets() -> i64 {\n    let x = " +
+        repeat_str("a[[", 24) + "0" + repeat_str("]]", 24) + "\n    return 0\n}\n"
+    let valid_expr_arena = parse_source(valid_expr_src, "valid_nested_expr_brackets.kova", 14)
+    defer valid_expr_arena.destroy()
+    assert_eq(valid_expr_arena.error_count(), 0)
+    assert_eq(valid_expr_arena.count_kind(AST_FN_DECL), 1)
+    assert_eq(valid_expr_arena.count_kind(AST_EXPR_INDEX), 24)
+    assert_eq(valid_expr_arena.count_kind(AST_EXPR_ARRAY_LIT), 24)
+    assert_eq(valid_expr_arena.count_kind(AST_ERROR_EXPR), 0)
+    assert_eq(valid_expr_arena.count_kind(AST_ERROR_TYPE), 0)
+
+    // 4. Unclosed deeply nested `foo[[` + long token tail avoids quadratic rescanning.
+    let bad_expr_src = "fn bad_nested_expr_tail() {\n    let x = " +
+        repeat_str("foo[[", 80) + long_tail + "\n}\n"
+    let bad_expr_arena = parse_source(bad_expr_src, "bad_nested_expr_tail.kova", 15)
+    defer bad_expr_arena.destroy()
+    assert_msg(bad_expr_arena.error_count() > 0, "unclosed nested `foo[[` must emit diagnostics")
+    assert_eq(bad_expr_arena.count_kind(AST_FN_DECL), 1)
+
+    // 5. Unclosed brace inside array type does not pollute inner `[i64` cache with stmt `;`.
+    let brace_src = "type UnclosedBrace = [{ let x: [i64\n    let y = 1; 4 }]u8\npub fn after_unclosed_brace() -> i64 { return 9 }\n"
+    let brace_arena = parse_source(brace_src, "unclosed_brace_inner_bracket.kova", 16)
+    defer brace_arena.destroy()
+    assert_msg(brace_arena.error_count() > 0, "unclosed brace/bracket type must emit diagnostics")
+    assert_eq(brace_arena.count_kind(AST_FN_DECL), 1)
+}
+
+@test("contextual keywords, variants, comptime, if-let, and annotated extern fn inside brackets")
+fn test_contextual_keywords_and_annotated_extern_in_brackets() {
+    let b = unsafe { keel_buf_new() }
+    let _l0 = unsafe { keel_buf_push_str_r(b, "pub type TestElem = [test; 4]\n") }
+    let _l1 = unsafe { keel_buf_push_str_r(b, "pub type TestLen = [[i64; test]; 4]\n") }
+    let _l2 = unsafe { keel_buf_push_str_r(b, "pub type BenchArr = [bench; 2]\n") }
+    let _l3 = unsafe { keel_buf_push_str_r(b, "pub type DotVariant = [[u8; tag_size(.struct)]; 4]\n") }
+    let _l4 = unsafe { keel_buf_push_str_r(b, "pub type DotField = [[u8; cfg.type]; 4]\n") }
+    let _l5 = unsafe { keel_buf_push_str_r(b, "pub type OptDotField = [[u8; x?.fn]; 4]\n") }
+    let _l6 = unsafe { keel_buf_push_str_r(b, "pub type PathSeg = [[u8; Mod::type]; 4]\n") }
+    let _l7 = unsafe { keel_buf_push_str_r(b, "pub type NamedArg = [[u8; calc(type: 1)]; 4]\n") }
+    let _l8 = unsafe { keel_buf_push_str_r(b, "pub type ComptimeLen = [[i64; comptime foo()]; 4]\n") }
+    let _l9 = unsafe { keel_buf_push_str_r(b, "pub type IfLetLen = [[i64; if let Some(n) = OPT { n } else { 4 }]; 2]\n") }
+    let _l10 = unsafe { keel_buf_push_str_r(b, "pub type ExternAnnFnArr = [extern \"C\" @no_suspend fn(i64) -> i64; 2]\n") }
+    let _l11 = unsafe { keel_buf_push_str_r(b, "pub type ExternAnnQualFnArr = [extern \"C\" @abi.fast(1, 2) mut fn(i64) -> i64; 2]\n") }
+    let _l12 = unsafe { keel_buf_push_str_r(b, "pub fn bracket_kw_exprs() -> i64 {\n") }
+    let _l13 = unsafe { keel_buf_push_str_r(b, "    let f1 = field(Box[test].inner)\n") }
+    let _l14 = unsafe { keel_buf_push_str_r(b, "    let f2 = field(Box[[i64; comptime foo()]].inner)\n") }
+    let _l15 = unsafe { keel_buf_push_str_r(b, "    let g1 = foo[[test]i64]\n") }
+    let _l16 = unsafe { keel_buf_push_str_r(b, "    let g2 = foo[[cfg.type]i64]\n") }
+    let _l17 = unsafe { keel_buf_push_str_r(b, "    let g3 = foo[[comptime N]i64]\n") }
+    let _l18 = unsafe { keel_buf_push_str_r(b, "    return 0\n") }
+    let _l19 = unsafe { keel_buf_push_str_r(b, "}\n") }
+    let src = unsafe { keel_buf_as_str(b) }
+
+    let arena = parse_source(src, "contextual_kw_brackets.kova", 17)
+    defer arena.destroy()
+    assert_eq(arena.error_count(), 0)
+    assert_eq(arena.count_kind(AST_TYPE_ARRAY), 24)
+    assert_eq(arena.count_kind(AST_TYPE_FN), 2)
+    assert_eq(arena.count_kind(AST_EXPR_FIELD_PROJ), 2)
+    assert_eq(arena.count_kind(AST_ERROR_TYPE), 0)
+    assert_eq(arena.count_kind(AST_ERROR_EXPR), 0)
+
+    // Real top-level decl sync keywords (`test "..."`, `comptime fn`, `extern "C" fn`) still recover.
+    let s = unsafe { keel_buf_new() }
+    let _s0 = unsafe { keel_buf_push_str_r(s, "type BadTestSync = [i64\n") }
+    let _s1 = unsafe { keel_buf_push_str_r(s, "test \"sync test decl\" { let x = 1 }\n") }
+    let _s2 = unsafe { keel_buf_push_str_r(s, "type BadCtSync = [i64\n") }
+    let _s3 = unsafe { keel_buf_push_str_r(s, "comptime fn real_ct() -> i64 { return 1 }\n") }
+    let _s4 = unsafe { keel_buf_push_str_r(s, "type BadExtSync = [i64\n") }
+    let _s5 = unsafe { keel_buf_push_str_r(s, "extern \"C\" fn real_ext() -> i64\n") }
+    let sync_src = unsafe { keel_buf_as_str(s) }
+
+    let sync_arena = parse_source(sync_src, "decl_sync_boundaries.kova", 18)
+    defer sync_arena.destroy()
+    assert_msg(sync_arena.error_count() >= 3, "unclosed array types before decls must emit diagnostics")
+    assert_eq(sync_arena.count_kind(AST_TEST_DECL), 1)
+    assert_eq(sync_arena.count_kind(AST_FN_DECL), 2)
+}

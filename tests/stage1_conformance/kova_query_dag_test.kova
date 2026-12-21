@@ -1671,3 +1671,60 @@ fn test_field_literal_default_dag_invalidation_and_cache_reload() {
     assert_msg(t_rem.exports_red_changes >= 1, "removing field default MUST turn upstream exports RED")
     assert_eq(toggle_db.pkg_exports.index_get(qdb_i64(t_up_pid)).meta.value_digest, exp_no_def)
 }
+
+// ── Test 15: Multi-File Package HIR Lowering Under max_ast_entries = 1 ────────
+
+@test("15. QueryDb.query_pkg_hir pins multi-file package ASTs across HIR lowering when max_ast_entries=1")
+fn test_query_pkg_hir_pins_asts_with_max_ast_entries_one() {
+    let domain = TestDomain.create(2015)
+    defer domain.destroy()
+    assert(domain.track_alloc("all"))
+    defer domain.stop_tracking()
+
+    let mut cfg = QueryDbConfig.default_config()
+    cfg.max_ast_entries = 1
+
+    let db = QueryDb.with_config(cfg)
+
+    let extra_src = "package pin.other\npub fn other_fn() -> i64 { return 42 }\n"
+    let file_a_src = "package pin.small\npub fn helper_a(x: i64) -> i64 { return x * 3 + 1 }\n"
+    let file_b_src = "package pin.small\npub fn entry_b(x: i64) -> i64 { return helper_a(x) + 7 }\n"
+
+    let extra_fid = db.register_file("pin/other.kova", extra_src, 100, -1)
+    let fid_a = db.register_file("pin/a.kova", file_a_src, 100, -1)
+    let fid_b = db.register_file("pin/b.kova", file_b_src, 100, -1)
+
+    let fids = DomainVec[u32].with_capacity(2)
+    fids.push(fid_a)
+    fids.push(fid_b)
+    let empty_deps = DomainVec[u32].new()
+    let pkg_pid = db.register_package("pin.small", fids, empty_deps)
+    fids.destroy()
+    empty_deps.destroy()
+
+    // Warm an unrelated AST first; it should be evicted while lowering `pin.small`.
+    let _extra_dig = db.query_file_ast(extra_fid)
+    assert_eq(db.live_ast_count(), 1)
+
+    // Lowering a 2-file package with `max_ast_entries = 1` must keep both ASTs pinned
+    // during `lower_ast_to_hir` (zero UAF) and then enforce `max_ast_entries = 1` once unpinned.
+    let ok = db.query_pkg_hir(pkg_pid)
+    assert(ok)
+    assert_eq(db.pkg_hirs.index_get(qdb_i64(pkg_pid)).error_count, 0)
+    assert_msg(db.live_ast_count() <= 1, "post-lowering LRU eviction must respect max_ast_entries=1")
+    assert_msg(db.stats().lru_evictions > 0, "expected LRU eviction after unpinning package ASTs")
+    assert(!db.asts.index_get(qdb_i64(extra_fid)).has_arena)
+
+    // Ordinary incremental `query_file_ast` must still enforce LRU after pins are released.
+    let _dig_a = db.query_file_ast(fid_a)
+    assert_eq(db.live_ast_count(), 1)
+    assert(db.asts.index_get(qdb_i64(fid_a)).has_arena)
+
+    let _dig_b = db.query_file_ast(fid_b)
+    assert_eq(db.live_ast_count(), 1)
+    assert(!db.asts.index_get(qdb_i64(fid_a)).has_arena)
+    assert(db.asts.index_get(qdb_i64(fid_b)).has_arena)
+
+    db.destroy()
+    assert(domain.audit())
+}
