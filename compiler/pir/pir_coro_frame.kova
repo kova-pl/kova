@@ -747,10 +747,38 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
             continue
         }
 
-        if op == CBPIR_OP_WITH_MEM || op == CBPIR_OP_WITH_CTX {
-            let ckind = if op == CBPIR_OP_WITH_MEM { CORO_CLEANUP_MEM_POP } else { CORO_CLEANUP_CTX_POP }
-            let bit = add_cleanup_site(cleanups, fn_name, ckind, CBPIR_NONE, i_u32)?
+        if op == CBPIR_OP_WITH_MEM {
+            let bit = add_cleanup_site(cleanups, fn_name, CORO_CLEANUP_MEM_POP, CBPIR_NONE, i_u32)?
             inst_cleanup_idx.index_set(i, bit)
+            continue
+        }
+
+        if op == CBPIR_OP_WITH_CTX {
+            let es = cf_i64(ins.op0); let elen = cf_i64(ins.op1); let mut k: i64 = 0
+            let mut vtid: u32 = abi.t_u64
+            while k + 1 < elen {
+                let tag = pool.extra_u32.index_get(es + k); let pay = pool.extra_u32.index_get(es + k + 1)
+                k += if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
+                if tag == CBPIR_XTAG_VALUE && cf_i64(pay) >= 0 && cf_i64(pay) < insts_len {
+                    let sub_t = pool.insts.index_get(insts_start + cf_i64(pay)).type_id
+                    if !is_void_type(pool, sub_t) { vtid = sub_t }
+                }
+            }
+            let hdr_f = add_payload_slot(
+                pool, slots, field_rows, "$ctx_hdr_" + fmt_i64(next_slot_seq),
+                CBPIR_NONE, abi.t_ctx_hdr, CORO_SLOT_TEMP, i_u32,
+            )?
+            next_slot_seq += 1
+            let val_f = add_payload_slot(
+                pool, slots, field_rows, "$ctx_val_" + fmt_i64(next_slot_seq),
+                CBPIR_NONE, vtid, CORO_SLOT_TEMP, i_u32,
+            )?
+            next_slot_seq += 1
+            inst_slot_by_local.index_set(i, hdr_f)
+            inst_loop_end_slot.index_set(i, val_f)
+            let bit = add_cleanup_site(cleanups, fn_name, CORO_CLEANUP_CTX_POP, hdr_f, i_u32)?
+            inst_cleanup_idx.index_set(i, bit)
+            continue
         }
 
         if op == CBPIR_OP_WITH_EXPR {
@@ -1069,6 +1097,10 @@ pub struct RawPodBuilder {
     pub terminated: DomainVec[bool],
     pub num_blocks: i64,
     pub cur_blk: u32,
+    pub spans_start: u32,
+    pub spans_len: u32,
+    pub decl_span_id: u32,
+    pub cur_span_id: u32,
 }
 
 impl RawPodBuilder {
@@ -1079,9 +1111,33 @@ impl RawPodBuilder {
             blk_owners: DomainVec[u32].with_capacity(64),
             terminated: DomainVec[bool].with_capacity(16),
             num_blocks: 0, cur_blk: 0,
+            spans_start: 0, spans_len: 0,
+            decl_span_id: CBPIR_NONE, cur_span_id: CBPIR_NONE,
         }
         let _ = b.new_block()
         return b
+    }
+    pub fn set_source_spans(mut self, orig_pod: CbpirPod) {
+        self.spans_start = orig_pod.spans_start
+        self.spans_len = orig_pod.spans_len
+        if orig_pod.decl_span_id != CBPIR_NONE && cf_i64(orig_pod.decl_span_id) < cf_i64(orig_pod.spans_len) {
+            self.decl_span_id = orig_pod.decl_span_id
+        } else {
+            self.decl_span_id = CBPIR_NONE
+        }
+    }
+    pub fn sanitize_span(self, span_id: u32) -> u32 {
+        if span_id == CBPIR_NONE { return CBPIR_NONE }
+        if cf_i64(span_id) < cf_i64(self.spans_len) { return span_id }
+        return CBPIR_NONE
+    }
+    pub fn set_span(mut self, span_id: u32) -> u32 {
+        let prev = self.cur_span_id
+        self.cur_span_id = self.sanitize_span(span_id)
+        return prev
+    }
+    pub fn restore_span(mut self, prev: u32) {
+        self.cur_span_id = self.sanitize_span(prev)
     }
     pub fn destroy(self) {
         self.insts.drop(); self.blk_insts.drop(); self.blk_owners.drop(); self.terminated.drop()
@@ -1099,7 +1155,7 @@ impl RawPodBuilder {
         let id = cf_u32(self.insts.len())
         self.insts.push(CbpirInst {
             opcode: op, flags: flags, result_id: id, type_id: tid,
-            op0: op0, op1: op1, op2: op2, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+            op0: op0, op1: op1, op2: op2, span_id: self.cur_span_id, scope_id: CBPIR_NONE,
         })
         return id
     }
@@ -1112,7 +1168,7 @@ impl RawPodBuilder {
         let id = cf_u32(self.insts.len())
         self.insts.push(CbpirInst {
             opcode: op, flags: flags, result_id: CBPIR_NONE, type_id: tid,
-            op0: op0, op1: op1, op2: op2, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+            op0: op0, op1: op1, op2: op2, span_id: self.cur_span_id, scope_id: CBPIR_NONE,
         })
         self.blk_insts.push(id); self.blk_owners.push(self.cur_blk)
         return id
@@ -1227,8 +1283,8 @@ impl RawPodBuilder {
         let pod_row = CbpirPod {
             fn_id: fn_id, blocks_start: blocks_start, blocks_len: cf_u32(self.num_blocks),
             insts_start: insts_start, insts_len: cf_u32(self.insts.len()),
-            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
-            decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+            spans_start: self.spans_start, spans_len: self.spans_len, scopes_start: 0, scopes_len: 0,
+            decl_span_id: self.decl_span_id, entry_block: 0, reserved: 0,
         }
         let pod_idx = if replace_pod_idx != CBPIR_NONE {
             let mut pods_mut = pool.pods

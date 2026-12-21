@@ -152,11 +152,16 @@ void PirDwarfBuilder::set_location(llvm::IRBuilder<>& builder, llvm::DISubprogra
 void PirDwarfBuilder::set_span_location(llvm::IRBuilder<>& builder, llvm::DISubprogram* sp,
                                         uint32_t fn_file_id, const cbpir::CbpirPod& pod,
                                         uint32_t span_id) {
-    if (!di_builder_ || !sp || span_id == cbpir::CBPIR_NONE) return;
+    if (!di_builder_ || !sp) return;
+    if (span_id == cbpir::CBPIR_NONE) {
+        builder.SetCurrentDebugLocation(llvm::DebugLoc());
+        return;
+    }
     uint32_t abs_span = span_id;
     if (span_id < pod.spans_len && static_cast<size_t>(pod.spans_start) + span_id < view_.span_scope_count) {
         abs_span = pod.spans_start + span_id;
-    } else if (abs_span >= view_.span_scope_count) {
+    } else if (pod.spans_len > 0u || abs_span >= view_.span_scope_count) {
+        builder.SetCurrentDebugLocation(llvm::DebugLoc());
         return;
     }
     const cbpir::CbpirSpan spn = view_.span_at(abs_span);
