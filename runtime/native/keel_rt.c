@@ -274,14 +274,15 @@ const char* keel_rt_last_trap_message(void) {
     return message ? message : "";
 }
 
-static void remember_trap_message(keel_isolation_state_t* state, const char* msg) {
+static char* remember_trap_message(keel_isolation_state_t* state, const char* msg) {
     const char* text = msg ? msg : "unknown trap";
     size_t size = strlen(text);
     char* copy = (char*)malloc(size + 1);
     if (!copy) keel_rt_fatal_trap("out of memory saving trap message");
     memcpy(copy, text, size + 1);
-    free(state->last_trap);
+    char* previous = state->last_trap;
     state->last_trap = copy;
+    return previous;
 }
 
 void keel_trap_info_clear(keel_isolation_state_t* state) {
@@ -482,8 +483,9 @@ static void raise_trap_info(keel_trap_info_t info, char* owned_message) {
     uint64_t task_id = (uintptr_t)keel_carrier_bound();
     /* Policy may replace storage backing text. Save recovery data first,
        while still passing the full, untruncated message to the policy. */
-    remember_trap_message(state, info.message);
+    char* previous_message = remember_trap_message(state, info.message);
     keel_trap_decision_t decision = decide_trap(state, &info);
+    free(previous_message);
     free(owned_message);
     keel_isolation_frame_t* target = state->isolation_top;
     bool recover = target && decision == KEEL_TRAP_DECISION_ISOLATE_TASK;
