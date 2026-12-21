@@ -954,7 +954,6 @@ win_abort:
 win_done:
     if (attr_ready) DeleteProcThreadAttributeList(startup.lpAttributeList);
     free(startup.lpAttributeList);
-    if (stdin_thread) CloseHandle(stdin_thread);
     if (stdin_writer) CloseHandle(stdin_writer);
     for (int i = 0; i < 2; ++i) {
         if (readers[i]) CloseHandle(readers[i]);
