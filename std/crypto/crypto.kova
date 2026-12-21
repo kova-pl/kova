@@ -49,13 +49,18 @@ fn hmac_sha256_pure(key: ByteString, msg: ByteString) -> HashWords {
     return sha256_compress(outer_state, final_block)
 }
 
+fn hmac_sha256_native_into(key_ptr: *const u8, key_len: i64, msg_ptr: *const u8, msg_len: i64, output: *mut u8) -> i32 {
+    if key_len < 0 || msg_len < 0 { return -1 }
+    return unsafe {
+        keel_rt_crypto_hmac_sha256(key_ptr, builtin.lossy_to[usize](key_len),
+            msg_ptr, builtin.lossy_to[usize](msg_len), output)
+    }
+}
+
 fn hmac_sha256_native_raw(key_ptr: *const u8, key_len: i64, msg_ptr: *const u8, msg_len: i64) -> Result[Bytes, i32] {
     if key_len < 0 || msg_len < 0 { return Err(-1) }
     let mut out = Bytes.try_with_capacity(32) catch { return Err(-2) }
-    let status = unsafe {
-        keel_rt_crypto_hmac_sha256(key_ptr, builtin.lossy_to[usize](key_len),
-            msg_ptr, builtin.lossy_to[usize](msg_len), out.as_mut_ptr())
-    }
+    let status = hmac_sha256_native_into(key_ptr, key_len, msg_ptr, msg_len, out.as_mut_ptr())
     if status == 0 {
         out.set_len(32)
         return Ok(out)
@@ -329,18 +334,8 @@ pub fn ct_eq(a: String, b: String) -> bool {
 
 pub fn zeroize(buf: []mut u8) -> void {
     if buf.len() == 0 { return }
-
-    // Kova slices use two target-sized words. Copy only the descriptor
-    // through aligned Bytes storage to read its data pointer for the C ABI.
-    let mut bridge = Bytes.try_with_capacity(16) catch {
-        assert_msg(false, "could not allocate the zeroize slice adapter")
-        return
-    }
-    defer bridge.drop()
-    let address = builtin.lossy_to[i64](builtin.addr(bridge.as_mut_ptr()))
     unsafe {
-        ptr_store[[]mut u8](address, 0, buf)
-        let data = ptr_load[*mut u8](address, 0)
+        let data = ptr.from_addr[*mut u8](builtin.addr(buf.as_ptr()))
         keel_rt_crypto_zeroize(data, builtin.lossy_to[usize](buf.len()))
     }
 }
@@ -403,14 +398,24 @@ fn digest_byte(words: HashBlock, index: i64) -> u8 {
     return builtin.truncate[u8](words.word(index / 4) >> shift)
 }
 
+fn write_hash_words(destination: *mut u8, words: HashWords) -> void {
+    let block = hash_block(words, zero_hash_words())
+    let address = builtin.lossy_to[i64](builtin.addr(destination))
+    for i in 0..32 {
+        unsafe { ptr_store[u8](address, i, digest_byte(block, i)) }
+    }
+}
+
+fn hmac_sha256_slice_into(key: []u8, msg: []u8, output: *mut u8) -> void {
+    let status = hmac_sha256_native_into(key.as_ptr(), key.len(), msg.as_ptr(), msg.len(), output)
+    if status == 0 { return }
+    write_hash_words(output, hmac_sha256_pure(ByteString.from_slice(key), ByteString.from_slice(msg)))
+}
+
 // An empty HMAC key pads to the same block as 32 zero bytes.
 pub fn hkdf_sha256_extract(mut salt: Bytes, mut ikm: Bytes) -> Result[Bytes, CryptoErr] {
-    let words = hash_block(hmac_sha256(ByteString.from_slice(salt.as_slice()), ByteString.from_slice(ikm.as_slice())), zero_hash_words())
     let mut prk = crypto_buffer(32)?
-    let address = builtin.lossy_to[i64](builtin.addr(prk.as_mut_ptr()))
-    for i in 0..32 {
-        unsafe { ptr_store[u8](address, i, digest_byte(words, i)) }
-    }
+    hmac_sha256_slice_into(salt.as_slice(), ikm.as_slice(), prk.as_mut_ptr())
     prk.set_len(32)
     return Ok(prk)
 }
@@ -424,9 +429,13 @@ pub fn hkdf_sha256_expand(mut prk: Bytes, mut info: Bytes, length: i64) -> Resul
     let info_len = info.len()
     let mut scratch = crypto_buffer(info_len + 33)?
     defer crypto_wipe_and_destroy(move scratch)
+    let mut block = crypto_buffer(32)?
+    defer crypto_wipe_and_destroy(move block)
     let mut output = crypto_buffer(length)?
-    let key = ByteString.from_slice(prk.as_slice())
+    let key = prk.as_slice()
     let message = builtin.lossy_to[i64](builtin.addr(scratch.as_mut_ptr()))
+    let block_ptr = block.as_mut_ptr()
+    let block_addr = builtin.lossy_to[i64](builtin.addr(block_ptr))
     let destination = builtin.lossy_to[i64](builtin.addr(output.as_mut_ptr()))
 
     // T(1) has no preceding block. After that, keep info at offset 32
@@ -435,14 +444,15 @@ pub fn hkdf_sha256_expand(mut prk: Bytes, mut info: Bytes, length: i64) -> Resul
         unsafe { ptr_store[u8](message, i, info.at(i) ?? 0) }
     }
     scratch.set_len(info_len + 1)
+    block.set_len(32)
     let mut offset = 0
     let mut counter = 1
     while offset < length {
         unsafe { ptr_store[u8](message, scratch.len() - 1, builtin.truncate[u8](counter)) }
-        let block = hash_block(hmac_sha256(key, ByteString.from_slice(scratch.as_slice())), zero_hash_words())
+        hmac_sha256_slice_into(key, scratch.as_slice(), block_ptr)
         let count = if length - offset < 32 { length - offset } else { 32 }
         for i in 0..count {
-            unsafe { ptr_store[u8](destination, offset + i, digest_byte(block, i)) }
+            unsafe { ptr_store[u8](destination, offset + i, ptr_load[u8](block_addr, i)) }
         }
         offset += count
         if offset < length {
@@ -453,7 +463,7 @@ pub fn hkdf_sha256_expand(mut prk: Bytes, mut info: Bytes, length: i64) -> Resul
                 scratch.set_len(info_len + 33)
             }
             for i in 0..32 {
-                unsafe { ptr_store[u8](message, i, digest_byte(block, i)) }
+                unsafe { ptr_store[u8](message, i, ptr_load[u8](block_addr, i)) }
             }
         }
         counter += 1
