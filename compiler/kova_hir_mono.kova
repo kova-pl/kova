@@ -417,13 +417,21 @@ fn mono_find_or_import_src_trait(hir: TypedHir, src_hir: TypedHir, src_trait_id:
     let src_tr = src_hir.traits.index_get(hir_i64(src_trait_id))
     let src_tname = src_hir.pool.sym_text(src_tr.name_sym)
     let short_tname = hir_last_dot_segment(src_tname)
+    // Private traits have no exported short-name identity. Keep their package
+    // in the migrated identity so a destination trait with the same name
+    // cannot capture the imported bound.
+    let src_identity = if !src_tr.is_pub && str_eq(src_tname, short_tname) &&
+                          !str_eq(src_hir.module.pkg_name, "") {
+        src_hir.module.pkg_name + "." + src_tname
+    } else { src_tname }
+    let allow_short_fallback = src_tr.is_pub
     let mut fallback: DefId = HIR_NONE
     let mut ti: i64 = 0
     while ti < hir.traits.len() {
         let dtr = hir.traits.index_get(ti)
         let dtname = hir.pool.sym_text(dtr.name_sym)
-        if str_eq(dtname, src_tname) { return dtr.def_id }
-        if fallback == HIR_NONE && str_eq(hir_last_dot_segment(dtname), short_tname) {
+        if str_eq(dtname, src_identity) { return dtr.def_id }
+        if allow_short_fallback && fallback == HIR_NONE && str_eq(hir_last_dot_segment(dtname), short_tname) {
             fallback = dtr.def_id
         }
         ti += 1
@@ -455,7 +463,7 @@ fn mono_find_or_import_src_trait(hir: TypedHir, src_hir: TypedHir, src_trait_id:
     }
     hir.traits.push(HirTraitDef {
         def_id: dst_tr_id,
-        name_sym: hir.pool.intern_sym(src_tname),
+        name_sym: hir.pool.intern_sym(src_identity),
         is_pub: src_tr.is_pub,
         is_imported: true,
         is_no_suspend: src_tr.is_no_suspend,
@@ -498,7 +506,7 @@ fn mono_find_or_import_src_trait(hir: TypedHir, src_hir: TypedHir, src_trait_id:
                 let dms = if mids.len() > 0 { hir.push_extra_vec(mids) } else { hir_u32(0) }
                 hir.impls.push(HirImplDef {
                     def_id: dimpl_id,
-                    trait_sym: hir.pool.intern_sym(src_tname),
+                    trait_sym: hir.pool.intern_sym(src_identity),
                     trait_arg_type_id: HIR_NONE,
                     target_type_id: dst_target_tid,
                     is_no_suspend: sim.is_no_suspend,
