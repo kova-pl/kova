@@ -771,7 +771,10 @@ def stage1_keys(
     harness = hashlib.sha256(
         f"{tree_hash(root, (), (staging,))}\n{harness_sources}\n".encode()
     ).hexdigest()[:24]
-    runtime_core = tree_hash(root, ("runtime", "core"), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
+    # libkova_rt_core.a is assembled from every generated Kova runtime root,
+    # including runtime/http. Hash the complete runtime source set so a change
+    # to an exported transport helper cannot restore a stale archive.
+    runtime_core = tree_hash(root, ("runtime",), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
     cas_prefix = f"kova-stage1-cas-v3-{platform}-{host}-"
     result = {
         "stage0_version": stage0_version,
@@ -830,7 +833,8 @@ def stage1_keys(
                 "bootstrap/seed_causal_stubs.c", "bootstrap/seed_cold_stubs.c", "bootstrap/seed_cancel_stubs.c",
                 "bootstrap/seed_mem_stubs.c", "bootstrap/seed_io_stubs.c", "bootstrap/seed_fs_cache_stubs.c",
                 "bootstrap/seed_debug_os_stubs.c",
-                "bootstrap/seed_context_compat.c", "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
+                "bootstrap/seed_context_compat.c", "bootstrap/seed_rt_core_compat.c",
+                "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
                 *stage0_std_inputs, "toolchain-sdk.lock.json",
             )),
             "bridge": keys.get("bridge_shared_action_key", keys["native_bridge_key"]),

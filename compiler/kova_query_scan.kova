@@ -734,27 +734,84 @@ pub fn scan_ends_with(s: String, suffix: String) -> bool {
     return true
 }
 
-pub fn scan_path_join(a: String, b: String) -> String {
-    if str_eq(a, "") || str_eq(a, ".") { return b }
-    if str_eq(b, "") || str_eq(b, ".") { return a }
-    if scan_starts_with(b, "/") { return b }
-    let na = str_len(a)
-    if na > 0 && unsafe { keel_str_byte_at_known(a, na, na - 1) } == 47 {
-        return a + b
+// Canonical spelling used by discovery and QueryDb file identity maps.
+pub fn scan_normalize_path(path: String) -> String {
+    let n = str_len(path)
+    if n == 0 { return "" }
+    let slashed_buf = buf_new()
+    let mut i: i64 = 0
+    while i < n {
+        let ch = unsafe { keel_str_byte_at_known(path, n, i) }
+        buf_push_byte(slashed_buf, if ch == 92 { 47 } else { ch })
+        i += 1
     }
-    return a + "/" + b
+    let slashed = buf_as_str(slashed_buf)
+    let sn = str_len(slashed)
+    let drive = sn >= 2 && unsafe { keel_str_byte_at_known(slashed, sn, 1) } == 58
+    let unc = sn >= 2 && unsafe { keel_str_byte_at_known(slashed, sn, 0) } == 47 && unsafe { keel_str_byte_at_known(slashed, sn, 1) } == 47
+    let rooted = drive || (sn > 0 && unsafe { keel_str_byte_at_known(slashed, sn, 0) } == 47)
+    let prefix_len = if drive { 2 } else if unc { 2 } else if rooted { 1 } else { 0 }
+    let mut parts = DomainVec[String].with_capacity(8)
+    defer parts.destroy()
+    let mut part_count: i64 = 0
+    let mut start = prefix_len
+    let mut j = prefix_len
+    while j <= sn {
+        let at_end = j == sn
+        let slash = !at_end && unsafe { keel_str_byte_at_known(slashed, sn, j) } == 47
+        if at_end || slash {
+            if j > start {
+                let part = str_slice(slashed, start, j)
+                if part == "." {
+                } else if part == ".." {
+                    if part_count > 0 && parts.index_get(part_count - 1) != ".." { part_count -= 1 }
+                    else if !rooted { if part_count < parts.len() { parts.index_set(part_count, part) } else { parts.push(part) }; part_count += 1 }
+                } else { if part_count < parts.len() { parts.index_set(part_count, part) } else { parts.push(part) }; part_count += 1 }
+            }
+            start = j + 1
+        }
+        j += 1
+    }
+    let out = buf_new()
+    if drive {
+        let drive_ch = unsafe { keel_str_byte_at_known(slashed, sn, 0) }
+        buf_push_byte(out, if drive_ch >= 97 && drive_ch <= 122 { drive_ch - 32 } else { drive_ch })
+        buf_push_byte(out, 58)
+        if rooted { buf_push_byte(out, 47) }
+    } else if unc { buf_push_byte(out, 47); buf_push_byte(out, 47) }
+    else if rooted { buf_push_byte(out, 47) }
+    let mut pi: i64 = 0
+    while pi < part_count {
+        if pi > 0 { buf_push_byte(out, 47) }
+        let part = parts.index_get(pi)
+        let pn = str_len(part)
+        let mut bi: i64 = 0
+        while bi < pn { buf_push_byte(out, unsafe { keel_str_byte_at_known(part, pn, bi) }); bi += 1 }
+        pi += 1
+    }
+    let result = buf_as_str(out)
+    if result == "" { return if rooted { if drive { slashed + "/" } else { "/" } } else { "." } }
+    return result
+}
+
+pub fn scan_path_join(a: String, b: String) -> String {
+    if str_eq(a, "") || str_eq(a, ".") { return scan_normalize_path(b) }
+    if str_eq(b, "") || str_eq(b, ".") { return scan_normalize_path(a) }
+    return scan_normalize_path(a + "/" + b)
 }
 
 pub fn scan_path_dirname(path: String) -> String {
-    let mut end = str_len(path)
-    while end > 1 && unsafe { keel_str_byte_at_known(path, end, end - 1) } == 47 {
+    let normalized = scan_normalize_path(path)
+    let mut end = str_len(normalized)
+    while end > 1 && unsafe { keel_str_byte_at_known(normalized, end, end - 1) } == 47 {
         end -= 1
     }
     let mut i = end - 1
     while i >= 0 {
-        if unsafe { keel_str_byte_at_known(path, end, i) } == 47 {
+        if unsafe { keel_str_byte_at_known(normalized, end, i) } == 47 {
             if i == 0 { return "/" }
-            return str_slice(path, 0, i)
+            if i == 2 && end >= 3 && unsafe { keel_str_byte_at_known(normalized, end, 1) } == 58 { return str_slice(normalized, 0, 3) }
+            return str_slice(normalized, 0, i)
         }
         i -= 1
     }
@@ -762,18 +819,19 @@ pub fn scan_path_dirname(path: String) -> String {
 }
 
 pub fn scan_path_basename(path: String) -> String {
-    let mut end = str_len(path)
-    while end > 1 && unsafe { keel_str_byte_at_known(path, end, end - 1) } == 47 {
+    let normalized = scan_normalize_path(path)
+    let mut end = str_len(normalized)
+    while end > 1 && unsafe { keel_str_byte_at_known(normalized, end, end - 1) } == 47 {
         end -= 1
     }
     let mut i = end - 1
     while i >= 0 {
-        if unsafe { keel_str_byte_at_known(path, end, i) } == 47 {
-            return str_slice(path, i + 1, end)
+        if unsafe { keel_str_byte_at_known(normalized, end, i) } == 47 {
+            return str_slice(normalized, i + 1, end)
         }
         i -= 1
     }
-    return str_slice(path, 0, end)
+    return str_slice(normalized, 0, end)
 }
 
 pub fn scan_dots_to_slashes(imp: String) -> String {
@@ -1063,15 +1121,16 @@ impl QuerySearchRoots {
 }
 
 fn scan_push_unique_dir(dirs: DomainVec[String], d: String) -> void {
-    if str_eq(d, "") { return }
-    if !vec_contains_str(dirs, d) {
-        dirs.push(d)
+    let normalized = scan_normalize_path(d)
+    if str_eq(normalized, "") { return }
+    if !vec_contains_str(dirs, normalized) {
+        dirs.push(normalized)
     }
 }
 
 pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) -> QuerySearchRoots {
     let real_input = unsafe { keel_rt_host_realpath(entry_or_dir) }
-    let abs_input = if !str_eq(real_input, "") { real_input } else { entry_or_dir }
+    let abs_input = scan_normalize_path(if !str_eq(real_input, "") { real_input } else { entry_or_dir })
     let is_dir = scan_dir_exists(abs_input)
     let project_root = scan_find_project_root(abs_input)
 
@@ -1124,6 +1183,7 @@ pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) ->
         }
     }
 
+    let entry_file = scan_normalize_path(entry_file)
     let entry_dir = if !str_eq(entry_file, "") { scan_path_dirname(entry_file) }
         else if is_dir { abs_input }
         else { scan_path_dirname(abs_input) }
@@ -1243,16 +1303,16 @@ pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) ->
     let x_dir = if x_dirs.len() > 0 { x_dirs.index_get(0) } else { "" }
 
     return QuerySearchRoots {
-        project_root: project_root,
-        entry_file: entry_file,
-        entry_dir: entry_dir,
+        project_root: scan_normalize_path(project_root),
+        entry_file: scan_normalize_path(entry_file),
+        entry_dir: scan_normalize_path(entry_dir),
         mod_name: mod_name,
         source_dirs: source_dirs,
-        std_dir: std_dir,
-        core_dir: core_dir,
-        runtime_dir: runtime_dir,
-        compiler_dir: compiler_dir,
-        x_dir: x_dir,
+        std_dir: scan_normalize_path(std_dir),
+        core_dir: scan_normalize_path(core_dir),
+        runtime_dir: scan_normalize_path(runtime_dir),
+        compiler_dir: scan_normalize_path(compiler_dir),
+        x_dir: scan_normalize_path(x_dir),
         x_dirs: x_dirs,
         has_allow_unsafe: has_allow_unsafe,
         allow_unsafe_ffi: allow_unsafe_ffi,
@@ -1309,6 +1369,57 @@ fn scan_implicit_package_file(dir: String, pkg: String, path: String) -> bool {
     return matches && !scan_is_child_extension(dir, pkg, source)
 }
 
+fn scan_file_defines_top_level_main(path: String) -> bool {
+    let source = unsafe { keel_read_file(path) }
+    let n = str_len(source)
+    let mut depth: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        i = scan_skip_ws_and_comments(source, n, i)
+        if i >= n { break }
+        let ch = unsafe { keel_str_byte_at_known(source, n, i) }
+        if ch == 34 || ch == 39 {
+            i = scan_skip_quoted(source, n, i, ch)
+            continue
+        }
+        if ch == 123 {
+            depth += 1
+            i += 1
+            continue
+        }
+        if ch == 125 {
+            if depth > 0 { depth -= 1 }
+            i += 1
+            continue
+        }
+        if depth > 0 {
+            i += 1
+            continue
+        }
+        if scan_is_ident_start(ch) {
+            let start = i
+            i += 1
+            while i < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(source, n, i) }) { i += 1 }
+            if str_eq(str_slice(source, start, i), "fn") {
+                let name_start = scan_skip_ws_and_comments(source, n, i)
+                if name_start < n && scan_is_ident_start(unsafe { keel_str_byte_at_known(source, n, name_start) }) {
+                    let mut name_end = name_start + 1
+                    while name_end < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(source, n, name_end) }) { name_end += 1 }
+                    if str_eq(str_slice(source, name_start, name_end), "main") {
+                        let after_name = scan_skip_ws_and_comments(source, n, name_end)
+                        if after_name < n && unsafe { keel_str_byte_at_known(source, n, after_name) } == 40 {
+                            return true
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    return false
+}
+
 // Resolve a bare import against the importing package before consulting
 // workspace package names. A multi-file package may use `import resource` for
 // its sibling resource.kova, and an unrelated package with the same leaf name
@@ -1351,6 +1462,7 @@ pub fn scan_collect_pkg_siblings(file_path: String, pkg_name: String, include_te
         let spath = scan_path_join(dir, nm)
         if str_eq(spath, file_path) || vec_contains_str(out_files, spath) { continue }
         if !scan_file_exists(spath) { continue }
+        if scan_file_defines_top_level_main(spath) { continue }
         if scan_implicit_package_file(dir, pkg_name, spath) {
             out_files.push(spath)
         }
