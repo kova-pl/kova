@@ -31,90 +31,11 @@ def strip_stage0_policy_annotations(text):
     return re.sub(r'(?m)^[ \t]*@(?:allow|warn|deny)\([^)\n]*W(?:1001|1210)[^)\n]*\)[ \t]*\n?', "", text)
 
 
-def strip_stage0_unsupported_annotations(text):
-    # These annotations are introduced after the v0.5.0 seed. They may be
-    # indented inside an impl and their arguments may span lines or contain
-    # balanced parentheses, so a line-oriented regular expression is unsafe.
-    unsupported = {"doc", "callback_send", "callback_sync", "experimental", "internal", "scoped"}
-    leading = re.compile(r"(?m)^[ \t]*@([A-Za-z_]\w*)")
-    removals = []
-    search_from = 0
-    while match := leading.search(text, search_from):
-        if match.group(1) not in unsupported:
-            search_from = match.end()
-            continue
-
-        end = text.find("\n", match.end())
-        if end == -1:
-            end = len(text)
-        cursor = match.end()
-        while cursor < end and text[cursor].isspace():
-            cursor += 1
-        if cursor < end and text[cursor] == "(":
-            depth = 0
-            in_string = False
-            escaped = False
-            cursor = text.find("(", match.end())
-            while cursor < len(text):
-                char = text[cursor]
-                if in_string:
-                    if escaped:
-                        escaped = False
-                    elif char == "\\":
-                        escaped = True
-                    elif char == '"':
-                        in_string = False
-                elif char == '"':
-                    in_string = True
-                elif char == "(":
-                    depth += 1
-                elif char == ")":
-                    depth -= 1
-                    if depth == 0:
-                        cursor += 1
-                        break
-                cursor += 1
-            end = text.find("\n", cursor)
-            if end == -1:
-                end = len(text)
-        else:
-            end = text.find("\n", match.end())
-            if end == -1:
-                end = len(text)
-        removals.append((match.start(), end + (end < len(text))))
-        search_from = end + (end < len(text))
-
-    for start, end in reversed(removals):
-        text = text[:start] + text[end:]
-    return text
-
-
-def strip_stage0_nodrop_supertraits(text, allowed_traits=()):
-    allowed_traits = set(allowed_traits)
-
-    def rewrite_trait(match):
-        if match.group("name") not in allowed_traits:
-            return match.group(0)
-        bounds = [bound.strip() for bound in match.group("bounds").split("+")]
-        bounds = [bound for bound in bounds if bound != "NoDrop"]
-        suffix = ""
-        if bounds:
-            suffix = ": " + " + ".join(bounds) + " "
-        return match.group("head") + suffix + "{"
-
-    return re.sub(
-        r'(?m)^(?P<head>[ \t]*(?:pub )?trait\s+(?P<name>[^:{\s]+)[^:{]*?)\s*:\s*(?P<bounds>[^{}]+?)\s*\{',
-        rewrite_trait,
-        text,
-    )
-
-
 def strip_visibility_annotations(text):
     # The portable seed predates these visibility annotations. The current
     # compiler reads the original standard library and enforces them there.
     text = strip_stage0_lang_annotations(text)
-    text = strip_stage0_policy_annotations(text)
-    return strip_stage0_unsupported_annotations(text)
+    return strip_stage0_policy_annotations(re.sub(r'(?m)^[ \t]*@(?:doc\(hidden\)|internal|experimental\(reason: "[^"\n]*"\))[ \t]*\n', "", text))
 
 
 def rewrite_stage0_cfg_predicates(text):
@@ -140,8 +61,7 @@ def seed_std_source(text):
     # Keep generic parameters and bounds on the seed's inherent impl.
     text = re.sub(r"(?m)^(impl(?:\[[^\n]*?\])?) Drop for ", r"\1 ", text)
     text = re.sub(r"(?m)^([ \t]*)(?:pub )?fn drop\(move self\)", r"\1pub fn destroy(move self)", text)
-    text = strip_visibility_annotations(rewrite_stage0_cfg_predicates(text))
-    return lower_drop_calls(text)
+    return lower_drop_calls(strip_visibility_annotations(rewrite_stage0_cfg_predicates(text)))
 
 
 # Only the portable compiler lacks the NoDrop bound. Match the declaration
@@ -162,7 +82,8 @@ def stage_std_source(source, destination):
     text = source.read_text(encoding="utf-8")
     for sdk_path, traits in SEED_NODROP_TRAITS.items():
         if source.match(sdk_path):
-            text = strip_stage0_nodrop_supertraits(text, traits)
+            for trait in traits:
+                text = re.sub(rf"(?m)^((?:pub )?trait {trait}): NoDrop \{{$", r"\1 {", text)
             break
     if source.parts[-2:] == ("collections", "collections.kova"):
         text = text.replace("    fn hash(self) -> i64 { return unsafe { keel_collection_hash_string",
@@ -223,8 +144,9 @@ def seed_storage_seal(text):
     # The pinned Vec owns its private buffer header in std.collections. Compile
     # the very same synchronous hash code alongside it in the temporary seed
     # tree. Do not export a data pointer or change the installed library.
-    first = text.index('@cfg(target_os: "windows")\nextern "C" fn BCryptHash')
-    wasm = text.index('@cfg(target_family: "wasm")', first)
+    text = rewrite_stage0_cfg_predicates(text)
+    first = text.index('@cfg(not(target_arch: "wasm32"))\nextern "C" fn keel_host_sha256')
+    wasm = text.index('@cfg(target_arch: "wasm32")', first)
     shared = text.index("pub fn domain_sha256(", wasm)
     native = text[first:wasm] + text[shared:]
     return seed_compiler_source("compiler_seal.kova", (
@@ -259,7 +181,7 @@ def seed_compiler_source(name, text):
     if name == "build_fetch.kova":
         import runpy
         text = runpy.run_path(str(Path(__file__).with_name("seed_fetch.py")))["seed_fetch_source"](text)
-    text = seed_domain_storage(seed_project_storage(text))
+    text = rewrite_stage0_cfg_predicates(seed_domain_storage(seed_project_storage(text)))
     # These lint policies postdate the portable seed. Stage-1 checks the
     # annotations in the original compiler sources.
     text = strip_stage0_policy_annotations(text)
@@ -420,13 +342,9 @@ def main():
             if args.portable_seed:
                 stage_std_source(path, destination)
             elif path.suffix == ".kova":
-                relative_path = str(path.relative_to(args.source))
                 destination.write_text(
                     rewrite_stage0_cfg_predicates(
-                        strip_stage0_nodrop_supertraits(
-                            strip_visibility_annotations(path.read_text(encoding="utf-8")),
-                            SEED_NODROP_TRAITS.get(relative_path, ()),
-                        )
+                        strip_stage0_policy_annotations(strip_stage0_lang_annotations(path.read_text(encoding="utf-8")))
                     ),
                     encoding="utf-8",
                 )
@@ -467,21 +385,6 @@ def main():
         # The endian value types use layout witness derives introduced after the seed.
         compatible = compatible.replace("import endian\n", "")
         compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
-        compatible += """
-
-// The current buffer facade uses this B0 slice constructor. The archived
-// portable memory module predates the exported helper, so retain the same
-// descriptor-based implementation in the staged seed module.
-@no_alloc
-@no_suspend
-pub fn __buffer_slice[T](data: i64, count: i64) -> []mut T {
-    let base = if count == 0 { 0 } else { data }
-    let words: [2]usize = [builtin.lossy_to[usize](base), builtin.lossy_to[usize](count)]
-    let header = words[0..2]
-    let address = unsafe { builtin.lossy_to[i64](builtin.addr(header.as_ptr())) }
-    return unsafe { ptr_load[[]mut T](address, 0) }
-}
-"""
         (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
 
     for path in (args.destination / "std").rglob("*.kova"):
@@ -514,7 +417,7 @@ pub fn __buffer_slice[T](data: i64, count: i64) -> []mut T {
     shutil.copytree(args.source / "compiler", compiler)
     for path in compiler.rglob("*.kova"):
         source = path.read_text(encoding="utf-8")
-        path.write_text(strip_visibility_annotations(source), encoding="utf-8")
+        path.write_text(strip_stage0_policy_annotations(source), encoding="utf-8")
     if args.portable_seed:
         storage = compiler / "storage" / "bytes.kova"
         seal = args.destination / "std" / "collections" / "compiler_seal.kova"
