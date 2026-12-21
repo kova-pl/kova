@@ -1486,6 +1486,21 @@ typedef struct {
     int mode;
 } ReadTrapScene;
 
+typedef struct {
+    keel_rwlock_t* rw;
+    keel_cleanup_reason_t reason;
+} ReadCleanupUnwindScene;
+
+static int64_t unwind_read_lock(void* arg) {
+    ReadCleanupUnwindScene* scene = arg;
+    keel_cleanup_node_t* mark = keel_cleanup_top();
+    CHECK(0, keel_rwlock_read_lock(scene->rw));
+    CHECK(0, atomic_load(&scene->rw->state) == 1);
+    keel_cleanup_unwind_to(mark, scene->reason);
+    CHECK(0, keel_cleanup_top() == mark && atomic_load(&scene->rw->state) == 0);
+    return 0;
+}
+
 static void read_unlock_in_defer(void* arg, keel_cleanup_reason_t reason) {
     CHECK(0, reason == KEEL_CLEANUP_TRAP);
     keel_rwlock_read_unlock((keel_rwlock_t*)arg);
@@ -1621,6 +1636,22 @@ static keel_coro_frame_hdr_t* sl_read_trap_init(keel_task_ctx_t* ctx, void* raw_
 }
 
 static void test_rwlock_read_trap_cleanup(void) {
+    /* Every cleanup reason releases a read lock before its record is freed. */
+    {
+        const keel_cleanup_reason_t reasons[] = {
+            KEEL_CLEANUP_NORMAL, KEEL_CLEANUP_CANCEL, KEEL_CLEANUP_ERROR, KEEL_CLEANUP_TRAP,
+        };
+        for (size_t i = 0; i < ARRAY_COUNT(reasons); ++i) {
+            keel_rwlock_t rw;
+            keel_rwlock_init(&rw);
+            ReadCleanupUnwindScene scene = {.rw = &rw, .reason = reasons[i]};
+            CHECK(0, keel_rt_isolate_call(unwind_read_lock, &scene, NULL, NULL, NULL, NULL));
+            CHECK(0, keel_rwlock_write_lock(&rw));
+            keel_rwlock_write_unlock(&rw);
+            CHECK(0, atomic_load(&rw.state) == 0);
+        }
+    }
+
     /* 1. Single read lock held across an isolated trap releases and lets a writer acquire. */
     {
         keel_rwlock_t rw;
