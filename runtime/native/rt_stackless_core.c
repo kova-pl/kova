@@ -8,6 +8,7 @@
 #include "rt_stackless_internal.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 /* ============================================================
  * 1. Callee-Allocated TaskFrameArena & Frame Header Helpers
@@ -171,26 +172,180 @@ static void run_sync_frames(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         sw->notified = false;
         keel_os_mutex_unlock(&sw->gate);
     }
-
 }
 
-void keel_sl_block_on_frame(keel_task_ctx_t* ctx, keel_coro_frame_hdr_t* root_frame) {
-    if (!ctx) return;
+static keel_sl_sync_wait_t* sync_wait_create(void) {
     keel_sl_sync_wait_t* sw = calloc(1, sizeof(*sw));
-    if (!sw) keel_rt_fatal_trap("out of memory allocating sync block_on wait");
+    if (!sw) return NULL;
     if (!keel_os_mutex_init(&sw->gate)) {
         free(sw);
-        keel_rt_fatal_trap("failed to initialize sync block_on mutex");
+        return NULL;
     }
     if (!keel_os_cond_init(&sw->cond)) {
         keel_os_mutex_destroy(&sw->gate);
         free(sw);
-        keel_rt_fatal_trap("failed to initialize sync block_on cond");
+        return NULL;
     }
     atomic_init(&sw->refs, 1);
+    return sw;
+}
 
-    keel_sl_sync_wait_t* prev_sw = ctx->sync_wait;
-    uint8_t prev_is_sync = ctx->is_sync_block_on;
+static void sync_wait_drop(keel_sl_sync_wait_t* sw) {
+    if (!sw) return;
+    if (atomic_fetch_sub_explicit(&sw->refs, 1, memory_order_acq_rel) == 1) {
+        keel_os_cond_destroy(&sw->cond);
+        keel_os_mutex_destroy(&sw->gate);
+        free(sw);
+    }
+}
+
+static void copy_trap_message(char* dst, size_t cap, const char* src) {
+    if (!dst || cap == 0) return;
+    if (!src) src = "unknown trap";
+    size_t len = 0;
+    while (len + 1 < cap && src[len] != '\0') ++len;
+    if (len > 0) memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+typedef struct {
+    keel_task_ctx_t* ctx;
+    keel_sl_sync_wait_t* sw;
+    keel_sl_sync_wait_t* prev_sw;
+    keel_task_ctx_t* prev_ctx;
+    keel_task_envelope_64b_t* prev_env;
+    keel_cleanup_node_t* prev_ctx_cleanup_top;
+    struct keel_isolation_frame* prev_ctx_isolation_top;
+    uint8_t prev_is_sync;
+    bool destroy_ctx;
+    bool swapped;
+    bool cleaned;
+} block_on_guard_t;
+
+static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
+    block_on_guard_t* g = (block_on_guard_t*)raw;
+    if (!g || g->cleaned) return;
+    g->cleaned = true;
+
+    keel_task_ctx_t* ctx = g->ctx;
+    keel_sl_sync_wait_t* sw = g->sw;
+
+    if (sw) {
+        keel_os_mutex_lock(&sw->gate);
+        keel_carrier_waker_t carrier = sw->carrier;
+        sw->carrier = (keel_carrier_waker_t){0};
+        keel_os_mutex_unlock(&sw->gate);
+        if (carrier.target) {
+            keel_coro_disarm_waker(carrier);
+            keel_waker_release(carrier);
+        }
+    }
+
+    if (ctx) {
+        bool need_ctx_cleanup = (reason != KEEL_CLEANUP_NORMAL) ||
+                                ctx->active_frame != NULL ||
+                                ctx->frame_head != NULL ||
+                                ctx->park_cancel_fn != NULL ||
+                                ctx->park_kind != KEEL_SL_PARK_NONE ||
+                                (ctx != g->prev_ctx && ctx->cleanup_top != g->prev_ctx_cleanup_top);
+        if (need_ctx_cleanup) {
+            keel_task_ctx_t* saved_tls = keel_sl_swap_ctx(ctx);
+            keel_task_envelope_64b_t* saved_env = keel_task_envelope_swap(&ctx->envelope);
+
+            if (ctx != g->prev_ctx && ctx->cleanup_top != g->prev_ctx_cleanup_top) {
+                keel_cleanup_unwind_to(g->prev_ctx_cleanup_top, reason);
+                ctx->isolation.isolation_top = g->prev_ctx_isolation_top;
+            }
+            if (ctx->park_cancel_fn) {
+                void (*cancel_fn)(void*) = ctx->park_cancel_fn;
+                void* cancel_arg = ctx->park_cancel_arg;
+                ctx->park_cancel_fn = NULL;
+                ctx->park_cancel_arg = NULL;
+                cancel_fn(cancel_arg);
+            }
+            if (ctx->active_frame) {
+                (void)keel_sl_trampoline_cancel(ctx);
+            }
+            ctx->active_frame = NULL;
+            ctx->frame_head = NULL;
+            ctx->park_kind = KEEL_SL_PARK_NONE;
+            ctx->park_deadline_ns = 0;
+            ctx->wait_op = (keel_wait_op_t){0};
+            ctx->wait_node = (keel_carrier_wait_node_t){0};
+
+            keel_task_envelope_swap(saved_env);
+            keel_sl_swap_ctx(saved_tls);
+        } else {
+            ctx->wait_op = (keel_wait_op_t){0};
+            ctx->wait_node = (keel_carrier_wait_node_t){0};
+        }
+    }
+
+    if (g->swapped) {
+        g->swapped = false;
+        keel_task_envelope_swap(g->prev_env);
+        keel_sl_swap_ctx(g->prev_ctx);
+    }
+
+    if (ctx) {
+        ctx->sync_wait = g->prev_sw;
+        ctx->is_sync_block_on = g->prev_is_sync;
+    }
+
+    if (sw) {
+        g->sw = NULL;
+        sync_wait_drop(sw);
+    }
+
+    if (g->destroy_ctx && ctx) {
+        g->destroy_ctx = false;
+        keel_task_ctx_destroy(ctx);
+    }
+}
+
+typedef struct {
+    keel_task_ctx_t* ctx;
+    keel_sl_sync_wait_t* sw;
+    keel_task_ctx_t* prev_ctx;
+    keel_task_envelope_64b_t* prev_env;
+    keel_sl_init_fn_t init_fn;
+    void* arg;
+    void* out;
+} block_on_run_arg_t;
+
+static int64_t block_on_frame_entry(void* raw) {
+    block_on_run_arg_t* a = (block_on_run_arg_t*)raw;
+    run_sync_frames(a->ctx, a->sw, a->prev_ctx, a->prev_env);
+    return 0;
+}
+
+static int64_t block_on_init_entry(void* raw) {
+    block_on_run_arg_t* a = (block_on_run_arg_t*)raw;
+    keel_coro_frame_hdr_t* root = a->init_fn(a->ctx, a->arg, a->out);
+    if (root) {
+        a->ctx->active_frame = root;
+        a->ctx->frame_head = &root->async_hdr;
+        run_sync_frames(a->ctx, a->sw, a->prev_ctx, a->prev_env);
+    }
+    return 0;
+}
+
+void keel_sl_block_on_frame(keel_task_ctx_t* ctx, keel_coro_frame_hdr_t* root_frame) {
+    if (!ctx) return;
+    keel_sl_sync_wait_t* sw = sync_wait_create();
+    if (!sw) keel_rt_fatal_trap("failed to initialize sync block_on wait");
+
+    block_on_guard_t guard = {
+        .ctx = ctx,
+        .sw = sw,
+        .prev_sw = ctx->sync_wait,
+        .prev_is_sync = ctx->is_sync_block_on,
+        .destroy_ctx = false,
+    };
+
+    keel_cleanup_node_t guard_node;
+    keel_cleanup_push(&guard_node, KEEL_CLEANUP_KIND_DEFER, block_on_guard_cleanup, &guard);
+
     ctx->sync_wait = sw;
     ctx->is_sync_block_on = 1;
     if (root_frame) {
@@ -198,50 +353,80 @@ void keel_sl_block_on_frame(keel_task_ctx_t* ctx, keel_coro_frame_hdr_t* root_fr
         ctx->frame_head = &root_frame->async_hdr;
     }
 
-    keel_task_ctx_t* prev_ctx = keel_sl_swap_ctx(ctx);
-    keel_task_envelope_64b_t* prev_env = keel_task_envelope_swap(&ctx->envelope);
+    guard.prev_ctx = keel_sl_swap_ctx(ctx);
+    guard.prev_env = keel_task_envelope_swap(&ctx->envelope);
+    guard.swapped = true;
+    guard.prev_ctx_cleanup_top = ctx->cleanup_top;
+    guard.prev_ctx_isolation_top = ctx->isolation.isolation_top;
 
-    run_sync_frames(ctx, sw, prev_ctx, prev_env);
-    keel_task_envelope_swap(prev_env);
-    keel_sl_swap_ctx(prev_ctx);
-    ctx->sync_wait = prev_sw;
-    ctx->is_sync_block_on = prev_is_sync;
-
-    if (atomic_fetch_sub_explicit(&sw->refs, 1, memory_order_acq_rel) == 1) {
-        keel_os_cond_destroy(&sw->cond);
-        keel_os_mutex_destroy(&sw->gate);
-        free(sw);
+    block_on_run_arg_t run_arg = {
+        .ctx = ctx,
+        .sw = sw,
+        .prev_ctx = guard.prev_ctx,
+        .prev_env = guard.prev_env,
+    };
+    keel_trap_info_t trap_info = {0};
+    bool ok = keel_rt_isolate_call(block_on_frame_entry, &run_arg, NULL, NULL, NULL, &trap_info);
+    if (!ok) {
+        char trap_msg[256];
+        copy_trap_message(trap_msg, sizeof(trap_msg), trap_info.message);
+        block_on_guard_cleanup(&guard, KEEL_CLEANUP_TRAP);
+        keel_cleanup_pop(&guard_node);
+        keel_trap_with_kind(trap_info.kind, trap_msg);
     }
+
+    block_on_guard_cleanup(&guard, KEEL_CLEANUP_NORMAL);
+    keel_cleanup_pop(&guard_node);
 }
 
 int32_t keel_sl_block_on_init(keel_sl_init_fn_t init_fn, void* arg, void* out) {
     if (!init_fn) return 0;
+    keel_sl_sync_wait_t* sw = sync_wait_create();
+    if (!sw) keel_rt_fatal_trap("failed to initialize sync block_on context");
+
     keel_task_ctx_t local_ctx;
     keel_task_ctx_init(&local_ctx, KEEL_ASYNC_FRAME_LIMIT);
-    keel_sl_sync_wait_t* sw = calloc(1, sizeof(*sw));
-    if (!sw || !keel_os_mutex_init(&sw->gate) || !keel_os_cond_init(&sw->cond)) {
-        keel_rt_fatal_trap("failed to initialize sync block_on context");
-    }
-    atomic_init(&sw->refs, 1);
+
+    block_on_guard_t guard = {
+        .ctx = &local_ctx,
+        .sw = sw,
+        .prev_sw = NULL,
+        .prev_is_sync = 0,
+        .destroy_ctx = true,
+    };
+
+    keel_cleanup_node_t guard_node;
+    keel_cleanup_push(&guard_node, KEEL_CLEANUP_KIND_DEFER, block_on_guard_cleanup, &guard);
+
     local_ctx.sync_wait = sw;
     local_ctx.is_sync_block_on = 1;
 
-    keel_task_ctx_t* prev_ctx = keel_sl_swap_ctx(&local_ctx);
-    keel_task_envelope_64b_t* prev_env = keel_task_envelope_swap(&local_ctx.envelope);
-    keel_coro_frame_hdr_t* root = init_fn(&local_ctx, arg, out);
-    if (root) {
-        local_ctx.active_frame = root;
-        local_ctx.frame_head = &root->async_hdr;
-        run_sync_frames(&local_ctx, sw, prev_ctx, prev_env);
+    guard.prev_ctx = keel_sl_swap_ctx(&local_ctx);
+    guard.prev_env = keel_task_envelope_swap(&local_ctx.envelope);
+    guard.swapped = true;
+    guard.prev_ctx_cleanup_top = local_ctx.cleanup_top;
+    guard.prev_ctx_isolation_top = local_ctx.isolation.isolation_top;
+
+    block_on_run_arg_t run_arg = {
+        .ctx = &local_ctx,
+        .sw = sw,
+        .prev_ctx = guard.prev_ctx,
+        .prev_env = guard.prev_env,
+        .init_fn = init_fn,
+        .arg = arg,
+        .out = out,
+    };
+    keel_trap_info_t trap_info = {0};
+    bool ok = keel_rt_isolate_call(block_on_init_entry, &run_arg, NULL, NULL, NULL, &trap_info);
+    if (!ok) {
+        char trap_msg[256];
+        copy_trap_message(trap_msg, sizeof(trap_msg), trap_info.message);
+        block_on_guard_cleanup(&guard, KEEL_CLEANUP_TRAP);
+        keel_cleanup_pop(&guard_node);
+        keel_trap_with_kind(trap_info.kind, trap_msg);
     }
-    keel_task_envelope_swap(prev_env);
-    keel_sl_swap_ctx(prev_ctx);
-    local_ctx.sync_wait = NULL;
-    if (atomic_fetch_sub_explicit(&sw->refs, 1, memory_order_acq_rel) == 1) {
-        keel_os_cond_destroy(&sw->cond);
-        keel_os_mutex_destroy(&sw->gate);
-        free(sw);
-    }
-    keel_task_ctx_destroy(&local_ctx);
+
+    block_on_guard_cleanup(&guard, KEEL_CLEANUP_NORMAL);
+    keel_cleanup_pop(&guard_node);
     return 0;
 }
