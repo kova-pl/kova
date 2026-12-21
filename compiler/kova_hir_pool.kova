@@ -1002,6 +1002,20 @@ impl HirInternPool {
         })
     }
 
+    // Const arguments are represented as `$const$N` type rows so they cannot
+    // collide with TypeId values or participate in ownership propagation.
+    pub fn intern_generic_const_inst(self, base_tid: TypeId, values: DomainVec[u32]) -> TypeId {
+        let args = DomainVec[u32].with_capacity(values.len())
+        defer args.destroy()
+        let mut i: i64 = 0
+        while i < values.len() {
+            let value = values.index_get(i)
+            args.push(self.intern_type_param("$const$" + hir_fmt_u32(value), value))
+            i += 1
+        }
+        return self.intern_generic_inst(base_tid, args)
+    }
+
     // ── Type Predicates & Canonical Formatting ────────────────────────────────
 
     pub fn is_int(self, tid: TypeId) -> bool {
@@ -1047,11 +1061,127 @@ impl HirInternPool {
         return k == HIR_TY_ERROR || k == HIR_TY_UNKNOWN || k == HIR_TY_INFER
     }
 
+    fn const_generic_param_val(self, tid: TypeId) -> (bool, u32) {
+        if tid == HIR_NONE { return (false, 0) }
+        let idx = hir_i64(tid)
+        if idx < 0 || idx >= self.types.len() { return (false, 0) }
+        let r = self.types.index_get(idx)
+        if r.kind == HIR_TY_PARAM && str_starts_with(self.sym_text(r.name_sym), "$const$") {
+            return (true, r.first)
+        }
+        return (false, 0)
+    }
+
+    fn is_unresolved_or_param(self, tid: TypeId) -> bool {
+        if tid == HIR_NONE { return true }
+        let idx = hir_i64(tid)
+        if idx < 0 || idx >= self.types.len() { return false }
+        let r = self.types.index_get(idx)
+        let k = r.kind
+        if k == HIR_TY_PARAM {
+            return !str_starts_with(self.sym_text(r.name_sym), "$const$")
+        }
+        return k == HIR_TY_ERROR || k == HIR_TY_UNKNOWN || k == HIR_TY_INFER
+    }
+
+    // Invariant type-identity check for generic arguments (no value coercions/subtyping).
+    // Preserves unresolved/error/type-param wildcards, reconciles `$const$<N>` expression-position
+    // const generics against both `$const$<M>` and type-position bare `u32` values, and treats
+    // out-of-range u32 entries strictly by value equality instead of falling back to HIR_TID_ERROR.
+    fn types_invariant_compatible(self, a: TypeId, b: TypeId) -> bool {
+        if a == b { return true }
+        if self.is_unresolved_or_param(a) || self.is_unresolved_or_param(b) { return true }
+        let (a_const, a_val) = self.const_generic_param_val(a)
+        let (b_const, b_val) = self.const_generic_param_val(b)
+        if a_const && b_const { return a_val == b_val }
+        if a_const { return a_val == b }
+        if b_const { return a == b_val }
+        let a_idx = hir_i64(a)
+        let b_idx = hir_i64(b)
+        if a_idx < 0 || a_idx >= self.types.len() || b_idx < 0 || b_idx >= self.types.len() {
+            return false
+        }
+        let ar = self.types.index_get(a_idx)
+        let br = self.types.index_get(b_idx)
+        if ar.kind != br.kind { return false }
+        if ar.kind == HIR_TY_STRUCT || ar.kind == HIR_TY_ENUM {
+            if ar.def_id == HIR_NONE || ar.def_id != br.def_id { return false }
+            if ar.extra_len == 0 || br.extra_len == 0 { return true }
+            if ar.extra_len != br.extra_len { return false }
+            let mut i: i64 = 0
+            while i < hir_i64(ar.extra_len) {
+                let aa = self.extra_at(ar.extra_start + hir_u32(i))
+                let ba = self.extra_at(br.extra_start + hir_u32(i))
+                if !self.types_invariant_compatible(aa, ba) { return false }
+                i += 1
+            }
+            return true
+        }
+        if ar.kind == HIR_TY_OPT || ar.kind == HIR_TY_MAYBE_UNINIT ||
+           ar.kind == HIR_TY_SLICE || ar.kind == HIR_TY_SLICE_MUT ||
+           ar.kind == HIR_TY_PTR || ar.kind == HIR_TY_PTR_MUT {
+            return self.types_invariant_compatible(ar.first, br.first)
+        }
+        if ar.kind == HIR_TY_RES || ar.kind == HIR_TY_FIELD_PROJ {
+            return self.types_invariant_compatible(ar.first, br.first) &&
+                   self.types_invariant_compatible(ar.second, br.second)
+        }
+        if ar.kind == HIR_TY_ARRAY {
+            let len_wild = ar.second == 0 || br.second == 0 ||
+                (ar.second & 0x80000000) != 0 || (br.second & 0x80000000) != 0
+            if ar.second == br.second || len_wild {
+                return self.types_invariant_compatible(ar.first, br.first)
+            }
+            return false
+        }
+        if ar.kind == HIR_TY_REF {
+            if ar.tag_bits != br.tag_bits { return false }
+            return self.types_invariant_compatible(ar.first, br.first)
+        }
+        if ar.kind == HIR_TY_TUPLE || ar.kind == HIR_TY_ERRUNION {
+            if ar.extra_len != br.extra_len { return false }
+            let mut i: i64 = 0
+            while i < hir_i64(ar.extra_len) {
+                let aa = self.extra_at(ar.extra_start + hir_u32(i))
+                let ba = self.extra_at(br.extra_start + hir_u32(i))
+                if !self.types_invariant_compatible(aa, ba) { return false }
+                i += 1
+            }
+            return true
+        }
+        if ar.kind == HIR_TY_FNPTR {
+            if ar.tag_bits != br.tag_bits || ar.extra_len != br.extra_len { return false }
+            if !self.types_invariant_compatible(ar.first, br.first) { return false }
+            let mut i: i64 = 0
+            while i < hir_i64(ar.extra_len) {
+                let aa = self.extra_at(ar.extra_start + hir_u32(i))
+                let ba = self.extra_at(br.extra_start + hir_u32(i))
+                if !self.types_invariant_compatible(aa, ba) { return false }
+                i += 1
+            }
+            return true
+        }
+        if ar.kind == HIR_TY_DYN || ar.kind == HIR_TY_TRAIT {
+            if ar.def_id != HIR_NONE && br.def_id != HIR_NONE {
+                return ar.def_id == br.def_id
+            }
+            return ar.name_sym == br.name_sym
+        }
+        return false
+    }
+
     pub fn types_compatible(self, expected: TypeId, actual: TypeId) -> bool {
         if expected == actual { return true }
         if self.is_error_or_unknown(expected) || self.is_error_or_unknown(actual) { return true }
         let er = self.type_row(expected)
         let ar = self.type_row(actual)
+        let (e_const, e_cval) = self.const_generic_param_val(expected)
+        let (a_const, a_cval) = self.const_generic_param_val(actual)
+        if e_const || a_const {
+            if e_const && a_const { return e_cval == a_cval }
+            if e_const { return ar.kind == HIR_TY_PARAM }
+            return er.kind == HIR_TY_PARAM
+        }
         if er.kind == HIR_TY_PARAM || ar.kind == HIR_TY_PARAM { return true }
         // Closure can coerce to matching fn/mut fn/once fn signature
         if er.kind == HIR_TY_FNPTR && ar.kind == HIR_TY_CLOSURE {
@@ -1061,7 +1191,7 @@ impl HirInternPool {
             while i < hir_i64(er.extra_len) {
                 let ep = self.extra_at(er.extra_start + hir_u32(i))
                 let ap = self.extra_at(ar.extra_start + hir_u32(i))
-                if !self.types_compatible(ep, ap) { return false }
+                if !self.types_invariant_compatible(ep, ap) { return false }
                 i += 1
             }
             // Capability subtyping: shared `fn` <: `mut fn` <: `once fn`.
@@ -1082,7 +1212,7 @@ impl HirInternPool {
             while i < hir_i64(er.extra_len) {
                 let ep = self.extra_at(er.extra_start + hir_u32(i))
                 let ap = self.extra_at(ar.extra_start + hir_u32(i))
-                if !self.types_compatible(ep, ap) { return false }
+                if !self.types_invariant_compatible(ep, ap) { return false }
                 i += 1
             }
             let exp_once = (er.tag_bits & HIR_FN_KIND_ONCE_FN) != 0
@@ -1093,9 +1223,13 @@ impl HirInternPool {
             if act_mut && !exp_mut && !exp_once { return false }
             return true
         }
-        // Field[Root, Leaf] structural match
+        // Field[Root, Leaf] structural match (invariant in both Root and Leaf)
         if er.kind == HIR_TY_FIELD_PROJ && ar.kind == HIR_TY_FIELD_PROJ {
-            return self.types_compatible(er.first, ar.first) && self.types_compatible(er.second, ar.second)
+            return self.types_invariant_compatible(er.first, ar.first) &&
+                   self.types_invariant_compatible(er.second, ar.second)
+        }
+        if er.kind == HIR_TY_MAYBE_UNINIT && ar.kind == HIR_TY_MAYBE_UNINIT {
+            return self.types_invariant_compatible(er.first, ar.first)
         }
         if er.kind == HIR_TY_OPT && ar.kind == HIR_TY_OPT {
             return self.types_compatible(er.first, ar.first)
@@ -1105,17 +1239,41 @@ impl HirInternPool {
         }
         if (er.kind == HIR_TY_SLICE || er.kind == HIR_TY_SLICE_MUT) &&
            (ar.kind == HIR_TY_ARRAY || ar.kind == HIR_TY_SLICE || ar.kind == HIR_TY_SLICE_MUT) {
+            if er.kind == HIR_TY_SLICE_MUT {
+                if ar.kind == HIR_TY_SLICE {
+                    return false
+                }
+                return self.types_invariant_compatible(er.first, ar.first)
+            }
             return self.types_compatible(er.first, ar.first)
         }
         if er.kind == HIR_TY_ARRAY && ar.kind == HIR_TY_ARRAY {
-            if er.second == ar.second || er.second == 0 || ar.second == 0 {
+            if er.second == ar.second || er.second == 0 || ar.second == 0 ||
+               (er.second & 0x80000000) != 0 || (ar.second & 0x80000000) != 0 {
                 return self.types_compatible(er.first, ar.first)
             }
         }
         if (er.kind == HIR_TY_PTR || er.kind == HIR_TY_PTR_MUT) && (ar.kind == HIR_TY_PTR || ar.kind == HIR_TY_PTR_MUT) {
+            if er.kind == HIR_TY_PTR_MUT {
+                if ar.kind == HIR_TY_PTR {
+                    return false
+                }
+                return self.types_invariant_compatible(er.first, ar.first)
+            }
             return self.types_compatible(er.first, ar.first)
         }
         if er.kind == HIR_TY_REF && ar.kind == HIR_TY_REF {
+            let exp_mut = er.tag_bits == HIR_REF_MUT || er.tag_bits == HIR_REF_SCOPED_MUT
+            let act_mut = ar.tag_bits == HIR_REF_MUT || ar.tag_bits == HIR_REF_SCOPED_MUT
+            if exp_mut && !act_mut {
+                return false
+            }
+            if er.tag_bits == HIR_REF_FROZEN && ar.tag_bits == HIR_REF_SHARED {
+                return false
+            }
+            if exp_mut {
+                return self.types_invariant_compatible(er.first, ar.first)
+            }
             return self.types_compatible(er.first, ar.first)
         }
         if er.kind == HIR_TY_DYN || er.kind == HIR_TY_ERRUNION {
@@ -1132,6 +1290,21 @@ impl HirInternPool {
             return true
         }
         if (er.kind == HIR_TY_STRUCT || er.kind == HIR_TY_ENUM) && er.kind == ar.kind && er.def_id != HIR_NONE && er.def_id == ar.def_id {
+            if er.extra_len == 0 || ar.extra_len == 0 {
+                return true
+            }
+            if er.extra_len != ar.extra_len {
+                return false
+            }
+            let mut gi: i64 = 0
+            while gi < hir_i64(er.extra_len) {
+                let ea = self.extra_at(er.extra_start + hir_u32(gi))
+                let aa = self.extra_at(ar.extra_start + hir_u32(gi))
+                if !self.types_invariant_compatible(ea, aa) {
+                    return false
+                }
+                gi += 1
+            }
             return true
         }
         return false
