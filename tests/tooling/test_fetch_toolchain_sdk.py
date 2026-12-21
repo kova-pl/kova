@@ -662,11 +662,29 @@ class ReusableSdkTests(unittest.TestCase):
             self.assertEqual(env_file.read_text().splitlines(), [
                 f"LLVM_ROOT={sdk.resolve()}",
                 "KOVA_STATIC_TOOLCHAIN=ON",
+                f"KOVA_SDK_SHA256={lock['targets']['linux-x86_64']['sha256']}",
                 f"KOVA_MUSL_SYSROOT={sdk.resolve()}/sysroot",
                 f"KOVA_STATIC_TOOLCHAIN_SYSROOT={sdk.resolve()}/sysroot/lib",
             ])
+            self.assertEqual(
+                (sdk / fetcher.MARKER).read_text(encoding="utf-8"),
+                f"{lock['targets']['linux-x86_64']['sha256']}\n",
+            )
             self.assertFalse(path_file.exists())
             self.assertFalse((root / "downloaded").exists())
+
+    def test_reuse_existing_sdk_marker_write_permission_error_is_ignored(self):
+        lock = fetcher.load_lockfile(LOCKFILE)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sdk = self.make_reusable_sdk(root, lock["llvm_version"])
+            with patch.object(Path, "write_text", side_effect=PermissionError("read-only")):
+                result = fetcher.main([
+                    "--target", "linux-x86_64", "--dest", str(root / "downloaded"),
+                    "--reuse-existing", str(sdk),
+                ])
+            self.assertEqual(result, 0)
+            self.assertFalse((sdk / fetcher.MARKER).exists())
 
     def test_reuse_existing_sdk_version_mismatch_falls_back_to_download(self):
         lock = fetcher.load_lockfile(LOCKFILE)

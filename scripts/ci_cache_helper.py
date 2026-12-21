@@ -514,21 +514,44 @@ def native_sdk_identity(
     metadata_path = regular_file(
         sdk_root / "sdk-metadata.json", "SDK metadata"
     )
-    marker_path = regular_file(
-        sdk_root / ".kova-sdk-sha256", "SDK marker"
-    )
+    marker_path = sdk_root / ".kova-sdk-sha256"
     try:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise CacheError(f"cannot read {metadata_path}: {error}") from error
     if not isinstance(metadata, dict):
         raise CacheError(f"{metadata_path} must contain a JSON object")
-    try:
-        marker = marker_path.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError) as error:
-        raise CacheError(f"cannot read {marker_path}: {error}") from error
-    if not marker:
-        raise CacheError(f"{marker_path} is empty")
+    if marker_path.is_file():
+        try:
+            marker = marker_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as error:
+            raise CacheError(f"cannot read {marker_path}: {error}") from error
+        if not marker:
+            raise CacheError(f"{marker_path} is empty")
+    else:
+        marker = environment.get("KOVA_SDK_SHA256", "").strip()
+        if not marker:
+            try:
+                lock = json.loads(lockfile.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise CacheError(f"cannot read {lockfile}: {error}") from error
+            targets = lock.get("targets", {})
+            metadata_target = metadata.get("target")
+            candidates = [metadata_target]
+            if isinstance(metadata_target, str):
+                candidates.append({
+                    "linux-x64": "linux-x86_64",
+                    "linux-arm64": "linux-aarch64",
+                    "windows-x64": "windows-x86_64",
+                }.get(metadata_target, metadata_target))
+            if isinstance(targets, dict):
+                for candidate in candidates:
+                    record = targets.get(candidate)
+                    if isinstance(record, dict) and str(record.get("sha256", "")).strip():
+                        marker = str(record["sha256"]).strip()
+                        break
+        if not marker:
+            raise CacheError(f"missing SDK marker: {marker_path}")
     return {
         "kind": "pinned-sdk",
         "lock_sha256": sha256_file(lockfile),

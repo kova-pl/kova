@@ -680,7 +680,13 @@ def github_paths(args: argparse.Namespace) -> tuple[Path | None, Path | None]:
 
 
 def emit_github_env(
-    dest: Path, target: str, env_path: Path | None, path_file: Path | None, *, host_tools: dict | None = None
+    dest: Path,
+    target: str,
+    env_path: Path | None,
+    path_file: Path | None,
+    *,
+    host_tools: dict | None = None,
+    sdk_sha256: str | None = None,
 ) -> None:
     if host_tools is not None:
         values = [
@@ -691,7 +697,11 @@ def emit_github_env(
             ("KOVA_HOST_TOOLS_DIR", dest),
         ]
     else:
-        values = [("LLVM_ROOT", dest), ("KOVA_STATIC_TOOLCHAIN", "ON")]
+        values = [
+            ("LLVM_ROOT", dest),
+            ("KOVA_STATIC_TOOLCHAIN", "ON"),
+            ("KOVA_SDK_SHA256", sdk_sha256 or ""),
+        ]
         if target.startswith("linux-"):
             values.append(("KOVA_MUSL_SYSROOT", dest / "sysroot"))
             values.append(("KOVA_STATIC_TOOLCHAIN_SYSROOT", dest / "sysroot" / "lib"))
@@ -770,6 +780,13 @@ def main(argv: list[str] | None = None) -> int:
                     validate_reusable_sdk(reusable, lock)
                 selected = reusable
                 reuse_valid = True
+                if not args.host_tools:
+                    try:
+                        marker = selected / MARKER
+                        if not marker.exists():
+                            marker.write_text(f"{record['sha256']}\n", encoding="utf-8")
+                    except OSError:
+                        pass
             except SdkError:
                 pass
 
@@ -808,7 +825,14 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 archive.unlink(missing_ok=True)
         if args.github_env:
-            emit_github_env(selected, target, env_path, path_file, host_tools=record if args.host_tools else None)
+            emit_github_env(
+                selected,
+                target,
+                env_path,
+                path_file,
+                host_tools=record if args.host_tools else None,
+                sdk_sha256=None if args.host_tools else record["sha256"],
+            )
         if args.verify_only:
             package = "host tools" if args.host_tools else "SDK"
             print(f"verified {target} {package} at {dest}", file=sys.stderr)

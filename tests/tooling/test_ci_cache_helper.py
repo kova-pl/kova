@@ -808,6 +808,25 @@ class NativeKeysTests(RepositoryFixture):
                 self.assertIn("missing", error.getvalue())
                 path.write_bytes(original)
 
+    def test_missing_sdk_marker_uses_environment_digest(self):
+        sdk = self.make_sdk()
+        marker = sdk / ".kova-sdk-sha256"
+        marker.unlink()
+        digest = "2" * 64
+        result = helper.native_sdk_identity(
+            self.root, sdk, {"KOVA_SDK_SHA256": digest}, None
+        )
+        self.assertEqual(result["marker"], digest)
+
+    def test_missing_sdk_marker_uses_matching_lockfile_digest(self):
+        sdk = self.make_sdk()
+        (sdk / ".kova-sdk-sha256").unlink()
+        document = json.loads((self.root / "toolchain-sdk.lock.json").read_text())
+        document["targets"] = {"macos-arm64": {"sha256": "3" * 64}}
+        self.write("toolchain-sdk.lock.json", json.dumps(document))
+        result = helper.native_sdk_identity(self.root, sdk, {}, None)
+        self.assertEqual(result["marker"], "3" * 64)
+
 
 class CacheStatsTests(unittest.TestCase):
     @staticmethod
