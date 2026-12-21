@@ -248,7 +248,8 @@ KEEL_WASM_ABI int32_t keel_bytes_valid_text(int64_t handle) {
     const bytes_t* buffer = bytes(handle);
     if (!buffer) return 0;
     return !buffer->len ||
-           keel_utf8_validate((const uint8_t*)buffer->ptr, buffer->len);
+           (!memchr(buffer->ptr, 0, buffer->len) &&
+            keel_utf8_validate((const uint8_t*)buffer->ptr, buffer->len));
 }
 
 KEEL_WASM_ABI keel_bytes_text_snapshot_t keel_bytes_snapshot_text(int64_t handle) {
