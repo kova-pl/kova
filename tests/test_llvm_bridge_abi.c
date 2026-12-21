@@ -31,6 +31,12 @@ extern bool keel_macho_stack(const char *path, const char *const *args, size_t c
 static const char plain_ir[] = "define i32 @main() { ret i32 0 }\n";
 static keel_llvm_bridge_error error;
 
+static void phase(const char *name)
+{
+    fprintf(stderr, "[abi-test] %s\n", name);
+    fflush(stderr);
+}
+
 #define CHECK(condition) do { \
     if (!(condition)) { \
         fprintf(stderr, "line %d: %s\n", __LINE__, #condition); \
@@ -1742,7 +1748,7 @@ static void test_pir_coff_comdat_linkage(const char *directory)
 {
     cbpir_builder b;
     cb_init(&b);
-    uint32_t pkg = cb_sym(&b, "coff_comdat_demo");
+    uint32_t pkg = cb_sym(&b, "rt.coff_comdat_demo");
     uint32_t t_void = cb_type(&b, 1 /*VOID*/, 0, 0, 1, cb_sym(&b, "void"),
                               TB_NONE, TB_NONE, 0, 0);
     uint32_t helper = cb_func(&b, "helper", "keel_fn_coff_helper", t_void,
@@ -2217,40 +2223,66 @@ int main(int argc, char **argv)
         keel_llvm_bridge_cgu_destroy(fixture);
     }
 #if defined(__x86_64__) || defined(_M_X64)
+    phase("test_x86_target");
     test_x86_target();
 #endif
+    phase("test_coroutine_passes");
     test_coroutine_passes();
+    phase("test_lifecycle");
     test_lifecycle(directory, has_wasm);
     if (has_wasm) {
+        phase("test_fatal_emission");
         test_fatal_emission(directory);
+        phase("test_fatal_link");
         test_fatal_link(directory, wasm64_bitcode);
     }
+    phase("test_native");
     test_native(directory, argc == 3 ? argv[2] : NULL);
+    phase("test_coff_o0_dead_code");
     test_coff_o0_dead_code(directory, split_targets[1]);
     const size_t split_count = has_wasm ? sizeof(split_targets) / sizeof(split_targets[0]) : 2;
-    for (i = 0; i < split_count; ++i)
+    for (i = 0; i < split_count; ++i) {
+        phase("test_split_dwarf");
         test_split_dwarf(directory, split_targets[i]);
+    }
     if (has_wasm) {
+        phase("test_wasm32");
         test_wasm(directory, KEEL_LLVM_BRIDGE_WASM32, wasm64_bitcode);
+        phase("test_wasm64");
         test_wasm(directory, KEEL_LLVM_BRIDGE_WASM64, wasm64_bitcode);
         CHECK(remove(wasm64_bitcode) == 0);
     }
 #ifndef _WIN32
+    phase("test_small_caller_stack_o3_stress");
     test_small_caller_stack_o3_stress(directory);
-    if (has_wasm)
+    if (has_wasm) {
+        phase("test_worker_self_exec");
         test_worker_self_exec(directory);
+    }
 #endif
+    phase("test_foreign_targets_and_layout_queries");
     test_foreign_targets_and_layout_queries();
+    phase("test_link_validation");
     test_link_validation();
+    phase("test_pir_wire_sizes");
     test_pir_wire_sizes();
+    phase("test_pir_arith_ctrl_main");
     test_pir_arith_ctrl_main(directory);
+    phase("test_pir_structs_sret_closures");
     test_pir_structs_sret_closures(directory);
+    phase("test_pir_poly_tls_atomics");
     test_pir_poly_tls_atomics(directory);
+    phase("test_pir_sharding_and_threads");
     test_pir_sharding_and_threads(directory);
+    phase("test_pir_coff_comdat_linkage");
     test_pir_coff_comdat_linkage(directory);
+    phase("test_pir_dwarf_and_stackless");
     test_pir_dwarf_and_stackless(directory);
+    phase("test_pir_malformed_rejection");
     test_pir_malformed_rejection();
+    phase("test_pir_const_strtab_bounds");
     test_pir_const_strtab_bounds(directory);
+    phase("test_pir_opt_attributes");
     test_pir_opt_attributes(directory);
     return 0;
 }
