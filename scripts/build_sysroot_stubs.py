@@ -137,6 +137,17 @@ WIN32_DEFS = {
             "SystemFunction036",
         ],
     ),
+    "user32": (
+        "USER32.dll",
+        ["GetProcessWindowStation", "GetUserObjectInformationW", "MessageBoxA", "MessageBoxW"],
+    ),
+    "crypt32": (
+        "CRYPT32.dll",
+        [
+            "CertOpenStore", "CertCloseStore", "CertEnumCertificatesInStore",
+            "CertFreeCertificateContext", "CertOpenSystemStoreA", "CertOpenSystemStoreW",
+        ],
+    ),
     "synchronization": (
         "api-ms-win-core-synch-l1-2-0.dll",
         ["WaitOnAddress", "WakeByAddressAll", "WakeByAddressSingle"],
