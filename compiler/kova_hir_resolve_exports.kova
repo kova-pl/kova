@@ -73,6 +73,39 @@ impl HirResolveContext {
         self.pending_bodies.destroy()
     }
 
+    pub fn insert_import_alias(self, file_id: u16, local_name: String, target: String) -> void {
+        let key = hir_fmt_i64(builtin.to[i64](file_id)) + ":" + local_name
+        let _old = self.import_aliases.insert(key, target)
+    }
+
+    pub fn lookup_import_alias(self, file_id: u16, local_name: String) -> Option[String] {
+        let key = hir_fmt_i64(builtin.to[i64](file_id)) + ":" + local_name
+        return self.import_aliases.get(key)
+    }
+
+    pub fn resolve_import_alias(self, file_id: u16, raw_name: String) -> String {
+        if let Some(mapped) = self.lookup_import_alias(file_id, raw_name) {
+            return mapped
+        }
+        let n = str_len(raw_name)
+        let mut dot_pos: i64 = -1
+        let mut i: i64 = 0
+        while i < n {
+            if str_at(raw_name, i) == 46 {
+                dot_pos = i
+                break
+            }
+            i += 1
+        }
+        if dot_pos > 0 {
+            let head = str_slice(raw_name, 0, dot_pos)
+            if let Some(mapped_pkg) = self.lookup_import_alias(file_id, head) {
+                return mapped_pkg + str_slice(raw_name, dot_pos, n)
+            }
+        }
+        return raw_name
+    }
+
     pub fn meta_for_fn(self, fn_def_id: DefId) -> HirFrontendDeclMeta {
         let mut i: i64 = 0
         while i < self.decl_metas.len() {
@@ -1177,11 +1210,8 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
             return hir.pool.intern_field_proj(r_t, l_t)
         }
 
-        // Check import alias mapping first
-        let mut lookup = raw_name
-        if let Some(mapped) = ctx.import_aliases.get(raw_name) {
-            lookup = mapped
-        }
+        // Check per-file import alias mapping first
+        let lookup = ctx.resolve_import_alias(arena.file_id, raw_name)
         if let Some(aliased) = ctx.alias_by_name.get(lookup) {
             if arg_len == 0 { return aliased }
             let args = DomainVec[u32].with_capacity(arg_len)
@@ -1196,6 +1226,15 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
             base_tid = hir.types.index_get(hir_i64(def_id)).type_id
         } else {
             let short = hir_last_dot_segment(lookup)
+            if let Some(aliased_short) = ctx.alias_by_name.get(short) {
+                if arg_len == 0 { return aliased_short }
+                let args = DomainVec[u32].with_capacity(arg_len)
+                defer args.destroy()
+                for i in 0..arg_len {
+                    args.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tparams, self_ty, arena.extra_at(hir_u32(arg_start + i))))
+                }
+                return hir_subst_type_list(hir, aliased_short, args)
+            }
             if let Some(def_id) = ctx.type_by_name.get(short) {
                 base_tid = hir.types.index_get(hir_i64(def_id)).type_id
             }
@@ -1214,12 +1253,13 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
                 if an.kind == AST_TYPE_CONST_ARG {
                     let ce = hir_eval_const_int_checked(arena, ctx, an.data0)
                     if ce.status == HIR_CONST_EVAL_OK {
-                        args.push(hir_u32(ce.value))
+                        let value = hir_u32(ce.value)
+                        args.push(hir.pool.intern_type_param("$const$" + hir_fmt_u32(value), value))
                     } else if ce.status == HIR_CONST_EVAL_INVALID {
                         hir.diags.error("E0202", ce.span, ce.message)
-                        args.push(0)
+                        args.push(hir.pool.intern_type_param("$const$0", 0))
                     } else {
-                        args.push(0)
+                        args.push(hir.pool.intern_type_param("$const$0", 0))
                     }
                 } else if an.kind == AST_TYPE_ASSOC_BIND {
                     args.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tparams, self_ty, an.data1))
@@ -1309,8 +1349,12 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
     if node.kind == AST_TYPE_DYN {
         let inner_node = arena.node(node.data0)
         let tname = if inner_node.kind == AST_TYPE_NAMED { arena.str_at(inner_node.data0) } else { "Trait" }
-        let tr_id = ctx.trait_by_name.get(tname) ?? HIR_NONE
-        return hir.pool.intern_dyn(tname, tr_id)
+        let lookup_t = ctx.resolve_import_alias(arena.file_id, tname)
+        let mut tr_id = ctx.trait_by_name.get(lookup_t) ?? HIR_NONE
+        if tr_id == HIR_NONE {
+            tr_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup_t)) ?? HIR_NONE
+        }
+        return hir.pool.intern_dyn(lookup_t, tr_id)
     }
 
     if node.kind == AST_TYPE_FN {
@@ -1375,8 +1419,7 @@ pub fn hir_record_type_param_bounds(arena: AstArena, hir: TypedHir, ctx: HirReso
                     let bnode = arena.node(arena.extra_at(hir_u32(b_start + bi)))
                     if bnode.kind == AST_TYPE_NAMED {
                         let raw_b = arena.str_at(bnode.data0)
-                        let mut lookup = raw_b
-                        if let Some(mapped) = ctx.import_aliases.get(raw_b) { lookup = mapped }
+                        let lookup = ctx.resolve_import_alias(arena.file_id, raw_b)
                         let mut tr_id = ctx.trait_by_name.get(lookup) ?? HIR_NONE
                         if tr_id == HIR_NONE {
                             tr_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
@@ -1385,7 +1428,7 @@ pub fn hir_record_type_param_bounds(arena: AstArena, hir: TypedHir, ctx: HirReso
                             owner_fn_id: owner_fn_id,
                             param_idx: tp_idx,
                             trait_id: tr_id,
-                            trait_sym: hir.pool.intern_sym(raw_b),
+                            trait_sym: hir.pool.intern_sym(lookup),
                         })
                     }
                     bi += 1
@@ -1662,6 +1705,43 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         i += 1
     }
 
+    // Hydrate exported impl evidence before imported functions are checked.
+    // The target key may name a primitive, so resolve it through the same type
+    // key path used for imported signatures instead of relying on a nominal ID.
+    i = 0
+    while i < imports.impls.len() {
+        let ei = imports.impls.index_get(i)
+        let target_tid = hir_resolve_type_key_str(hir, ctx, ei.target_name)
+        let trait_id = ctx.trait_by_name.get(ei.trait_name) ?? HIR_NONE
+        if target_tid != HIR_NONE && trait_id != HIR_NONE {
+            let mut duplicate = false
+            let mut hi: i64 = 0
+            while hi < hir.impls.len() {
+                let existing = hir.impls.index_get(hi)
+                if existing.target_type_id == target_tid &&
+                   str_eq(hir.pool.sym_text(existing.trait_sym), ei.trait_name) {
+                    duplicate = true
+                    break
+                }
+                hi += 1
+            }
+            if !duplicate {
+                hir.impls.push(HirImplDef {
+                    def_id: hir_u32(hir.impls.len()),
+                    trait_sym: hir.pool.intern_sym(ei.trait_name),
+                    trait_arg_type_id: HIR_NONE,
+                    target_type_id: target_tid,
+                    is_no_suspend: ei.is_no_suspend,
+                    is_imported: true,
+                    method_start: 0,
+                    method_len: 0,
+                    span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+                })
+            }
+        }
+        i += 1
+    }
+
     i = 0
     while i < imports.consts.len() {
         let ec = imports.consts.index_get(i)
@@ -1771,6 +1851,31 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             body_id: HIR_NONE,
             span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
         })
+        let mut bound_i: i64 = 0
+        while bound_i < hir_i64(ef.bound_len) {
+            let bound_raw = imports.str_pool.index_get(hir_i64(ef.bound_start) + bound_i)
+            let sep = hir_find_top_level_char(bound_raw, 124)
+            if sep > 0 {
+                let param_raw = str_slice(bound_raw, 0, sep)
+                let trait_raw = str_slice(bound_raw, sep + 1, str_len(bound_raw))
+                let param_idx = if let Some(v) = hir_parse_int_literal(param_raw) {
+                    if v >= 0 { hir_u32(v) } else { 0 }
+                } else { 0 }
+                let mut lookup = trait_raw
+                if let Some(mapped) = ctx.import_aliases.get(trait_raw) { lookup = mapped }
+                let mut trait_id = ctx.trait_by_name.get(lookup) ?? HIR_NONE
+                if trait_id == HIR_NONE {
+                    trait_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
+                }
+                hir.type_param_bounds.push(HirTypeParamBound {
+                    owner_fn_id: def_id,
+                    param_idx: param_idx,
+                    trait_id: trait_id,
+                    trait_sym: hir.pool.intern_sym(trait_raw),
+                })
+            }
+            bound_i += 1
+        }
         if str_eq(ef.owner_type, "") {
             let _old = ctx.func_by_name.insert(ef.name, def_id)
             if !str_eq(ef.pkg_name, "") {
