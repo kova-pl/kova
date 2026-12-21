@@ -1349,5 +1349,32 @@ class PruneTests(unittest.TestCase):
         self.assertEqual(sum(path.stat().st_size for path in self.cas.iterdir()), 1024 * 1024)
 
 
+class GhcrCacheTests(unittest.TestCase):
+    def test_oci_tag_is_safe_and_bounded(self):
+        tag = helper.sanitize_oci_tag("Key With/Unsafe:Characters" + "x" * 200)
+        self.assertLessEqual(len(tag), 128)
+        self.assertRegex(tag, r"^[a-z0-9._-]+$")
+        self.assertEqual(tag, helper.sanitize_oci_tag("Key With/Unsafe:Characters" + "x" * 200))
+
+    def test_restore_without_oras_is_a_clean_miss(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(helper.shutil, "which", return_value=None):
+            output = Path(temp) / "github-output"
+            code = helper.main([
+                "ghcr-restore", "--tag", "key", "--target-dir", str(Path(temp) / "dest"),
+                "--github-output", str(output),
+            ])
+            self.assertEqual(code, 0)
+            self.assertEqual(output.read_text(), "hit=false\n")
+
+    def test_save_without_oras_is_strict_only_when_requested(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(helper.shutil, "which", return_value=None):
+            arguments = [
+                "ghcr-save", "--tag", "key", "--source-dir", temp,
+            ]
+            self.assertEqual(helper.main(arguments), 0)
+            with self.assertRaises(helper.CacheError):
+                helper.main([*arguments, "--strict"])
+
+
 if __name__ == "__main__":
     unittest.main()

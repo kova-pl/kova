@@ -128,7 +128,7 @@ class WorkflowContractTests(unittest.TestCase):
                 triggers = {
                     "merge_group": {"types": ["checks_requested"]},
                     "pull_request": {
-                        "branches": ["main"],
+                        "branches": ["main", "dev/*"],
                         "types": ["opened", "reopened", "synchronize", "ready_for_review"],
                     },
                 }
@@ -230,7 +230,7 @@ class WorkflowContractTests(unittest.TestCase):
             required = []
             for platform, extra in {
                 "linux-x64": {"linux-x64-tests", "linux-x64-extras", "linux-x64-cold-seed"},
-                "macos-arm64": {"macos-arm64-tests"},
+                "macos-arm64": set(),
                 "windows-x64": {"windows-x64-tests"},
             }.items():
                 gate = jobs[platform]
