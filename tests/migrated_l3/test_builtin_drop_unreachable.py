@@ -78,6 +78,15 @@ fn main() {{
 }}
 """, ["drop:17", "done"])
 
+    def test_explicit_drop_of_field_preserves_sibling_cleanup(self) -> None:
+        self.assert_output("""
+fn main() {
+    let p = Pair { first: Ticket { n: 1 }, second: Ticket { n: 2 } }
+    drop(p.first)
+    println("after_field")
+}
+""", ["drop:1", "after_field", "drop:2"])
+
     def test_non_move_locals_clear_drop_flags_for_drop_in_place_and_forget(self) -> None:
         self.assert_output("""
 fn cond_dip(flag: bool, id: i64) {
