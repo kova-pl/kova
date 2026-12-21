@@ -139,23 +139,21 @@ pub fn native_log_submit(mut record: NativeLogRecord, limit: u32) -> NativeLogSu
     record.anchor.mono_ns = unsafe { keel_monotonic_now_ns() }
 
     let state = unsafe { keel_obs_log_pal_state() }
-    let locked = try_claim(state)
     record.anchor.log_seq = atomic_fetch_add_u64(state + SEQUENCE, 1).wrapping_add(1)
     let mut depth: u32 = 0
-    if locked {
-        let address = builtin.lossy_to[i64](state)
-        let count = unsafe { ptr_load[u32](address + COUNT, 0) }
-        if unsafe { !ptr_load[bool](address + STOPPING, 0) } && count < limit && count < LOG_EXPORT_CAPACITY {
-            let head = unsafe { ptr_load[u32](address + HEAD, 0) }
-            depth = count + 1
-            unsafe {
-                ptr_store[NativeLogRecord](queue_record(address, (head + count) % LOG_EXPORT_CAPACITY), 0, record)
-                ptr_store[u32](address + COUNT, 0, depth)
-                if depth == 1 && !ptr_load[bool](address + MANUAL, 0) { keel_obs_log_pal_notify() }
-            }
+    claim(state)
+    let address = builtin.lossy_to[i64](state)
+    let count = unsafe { ptr_load[u32](address + COUNT, 0) }
+    if unsafe { !ptr_load[bool](address + STOPPING, 0) } && count < limit && count < LOG_EXPORT_CAPACITY {
+        let head = unsafe { ptr_load[u32](address + HEAD, 0) }
+        depth = count + 1
+        unsafe {
+            ptr_store[NativeLogRecord](queue_record(address, (head + count) % LOG_EXPORT_CAPACITY), 0, record)
+            ptr_store[u32](address + COUNT, 0, depth)
+            if depth == 1 && !ptr_load[bool](address + MANUAL, 0) { keel_obs_log_pal_notify() }
         }
-        release(state)
     }
+    release(state)
     if depth == 0 { atomic_fetch_add_u64(state + DROPPED, 1) }
     if record.anchor.severity >= 2 { unsafe { keel_obs_log_pal_flight(record.anchor) } }
     return NativeLogSubmission { anchor: record.anchor, depth: builtin.to[u64](depth) }
