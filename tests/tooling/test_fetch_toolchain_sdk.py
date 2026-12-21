@@ -72,7 +72,7 @@ class LockfileTests(unittest.TestCase):
         lock = fetcher.load_lockfile(LOCKFILE)
         self.assertEqual(lock["schema_version"], 1)
         self.assertEqual(lock["repo"], "kova-pl/kova-toolchain")
-        self.assertEqual(lock["tag"], "llvm-23.1.6-sdk-v2")
+        self.assertEqual(lock["tag"], "llvm-23.1.6-sdk-v3")
         self.assertEqual(lock["llvm_version"], "23.1.6")
         self.assertEqual(
             set(lock["targets"]),
@@ -95,10 +95,10 @@ class LockfileTests(unittest.TestCase):
         self.assertEqual(
             {target: record["bytes"] for target, record in lock["targets"].items()},
             {
-                "linux-x86_64": 63058102,
-                "linux-aarch64": 60570928,
-                "macos-arm64": 51973869,
-                "windows-x86_64": 1055682034,
+                "linux-x86_64": 63065359,
+                "linux-aarch64": 60568054,
+                "macos-arm64": 51974039,
+                "windows-x86_64": 1075161209,
             },
         )
 
@@ -142,8 +142,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         plan = json.loads(completed.stdout)
         self.assertEqual(plan["target"], "linux-x86_64")
-        self.assertEqual(plan["tag"], "llvm-23.1.6-sdk-v2")
-        self.assertEqual(plan["bytes"], 63058102)
+        self.assertEqual(plan["tag"], "llvm-23.1.6-sdk-v3")
+        self.assertEqual(plan["bytes"], 63065359)
 
     def test_verify_only_cli_accepts_full_layout_and_rejects_missing_artifact(self):
         lock = fetcher.load_lockfile(LOCKFILE)
