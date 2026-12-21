@@ -41,9 +41,12 @@
 #include <mach/mach.h>
 #endif
 #if !defined(_WIN32)
+#include <limits.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+int64_t keel_rt_wall_timespec_to_ns(struct timespec ts);
 #endif
 void* keel_arena_create(int64_t capacity);
 void keel_arena_destroy(void* arena);
@@ -1672,6 +1675,56 @@ static void test_arena_memory_plateau(void) {
     expect_child_exit(child, 0);
 }
 #endif
+#if !defined(_WIN32)
+static void test_posix_wall_clock_saturation(void) {
+    const int64_t max_sec = INT64_MAX / INT64_C(1000000000);
+    const long max_nsec = (long)(INT64_MAX % INT64_C(1000000000));
+    const time_t min_time = (time_t)((uint64_t)1 << (sizeof(time_t) * CHAR_BIT - 1));
+    const time_t max_time = (time_t)(~(uint64_t)min_time);
+    const bool max_sec_representable =
+        (uintmax_t)(time_t)max_sec == (uintmax_t)max_sec;
+    const bool max_sec_plus_one_representable =
+        (uintmax_t)(time_t)(max_sec + 1) == (uintmax_t)(max_sec + 1);
+
+    /* Pre-epoch negative seconds clamp to 0 (matching Windows). */
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){-1, 0}) == 0);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){-1, 999999999}) == 0);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){-1000, 500000000}) == 0);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){min_time, 0}) == 0);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){min_time, 999999999}) == 0);
+
+    /* Epoch and normal Unix timestamps convert losslessly. */
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){0, 0}) == 0);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){0, 1}) == 1);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){1, 234567890}) == INT64_C(1234567890));
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){1700000000, 123456789}) == INT64_C(1700000000123456789));
+
+    if (max_sec_representable) {
+        /* Exact INT64_MAX boundary and one nanosecond below. */
+        assert(keel_rt_wall_timespec_to_ns((struct timespec){(time_t)max_sec, max_nsec - 1}) == INT64_MAX - 1);
+        assert(keel_rt_wall_timespec_to_ns((struct timespec){(time_t)max_sec, max_nsec}) == INT64_MAX);
+
+        /* Nanosecond overflow at the INT64_MAX second boundary saturates to INT64_MAX without UB. */
+        assert(keel_rt_wall_timespec_to_ns((struct timespec){(time_t)max_sec, max_nsec + 1}) == INT64_MAX);
+        assert(keel_rt_wall_timespec_to_ns((struct timespec){(time_t)max_sec, 999999999}) == INT64_MAX);
+
+    }
+
+    if (max_sec_plus_one_representable) {
+        /* Seconds beyond INT64_MAX / 1e9 saturate to INT64_MAX without UB. */
+        assert(keel_rt_wall_timespec_to_ns((struct timespec){(time_t)(max_sec + 1), 0}) == INT64_MAX);
+    }
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){max_time, 0}) == INT64_MAX);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){max_time, 999999999}) == INT64_MAX);
+
+    /* Non-canonical tv_nsec values never trigger signed integer overflow. */
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){0, -1}) == 0);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){1, -1}) == INT64_C(999999999));
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){0, LONG_MIN}) == 0);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){max_time, LONG_MAX}) == INT64_MAX);
+}
+#endif
+
 static void test_json_string_runs(void) {
     char text[24]; const int64_t address = (int64_t)(uintptr_t)text;
     for (size_t pos = 0; pos < ARRAY_COUNT(text) - 1; ++pos) {
@@ -1708,7 +1761,7 @@ int main(void) {
         test_trap_isolation, test_nested_trap_isolation, test_trap_ledger_restoration,
         test_err_mgr_scope, test_nested_err_depth_restore,
 #if !defined(_WIN32)
-        test_shared_write_lock_forces_abort, test_recursive_trap_handler_aborts,
+        test_posix_wall_clock_saturation, test_shared_write_lock_forces_abort, test_recursive_trap_handler_aborts,
 #endif
         test_suspend_inside_isolation_succeeds, test_custom_mem_manager, test_custom_mem_collection_routing,
         test_custom_mem_descriptor_reuse, test_custom_mem_size_and_align_bounds, test_foreign_borrow_shard_survives_trap,
