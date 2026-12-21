@@ -1,0 +1,50 @@
+//! Regression for mutable HIR metadata updates on large aggregate owners.
+package kova_r17_windows_hir_field_metadata
+
+import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
+import stage1.kova_hir_model.{TypedHir}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+
+fn assert_large_row_fields(hir: TypedHir, label: String) {
+    let def_id = hir.find_type_by_name("LargeRow")
+    assert_msg(def_id != HIR_NONE, label + ": LargeRow must exist")
+    let def = hir.types.index_get(hir_i64(def_id))
+    assert_eq(def.field_len, 9)
+    let first = hir.fields.index_get(hir_i64(def.field_start))
+    let last = hir.fields.index_get(hir_i64(def.field_start) + 8)
+    assert_eq(hir.pool.sym_text(first.name_sym), "a")
+    assert_eq(hir.pool.sym_text(last.name_sym), "i")
+}
+
+fn assert_clean(hir: TypedHir, label: String) {
+    if hir.error_count() == 0 { return }
+    let first = hir.diags.items.index_get(0)
+    assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+}
+
+@test("mutable HIR metadata retains local and imported fields")
+fn test_mutable_hir_field_metadata() {
+    let empty = PkgExports.empty()
+    defer empty.destroy()
+    let upstream = lower_source_to_hir(
+        "package r17.upstream\n" +
+        "pub struct LargeRow {\n" +
+        "    pub a: i64, pub b: i64, pub c: i64, pub d: i64,\n" +
+        "    pub e: i64, pub f: i64, pub g: i64, pub h: i64,\n" +
+        "    pub i: i64,\n" +
+        "}\n",
+        "r17_upstream.kova", 1, empty, HirTargetLayout.host_default())
+    defer upstream.destroy()
+    assert_clean(upstream, "upstream")
+    assert_large_row_fields(upstream, "upstream")
+
+    let downstream = lower_source_to_hir(
+        "package r17.downstream\n" +
+        "fn read(row: LargeRow) -> i64 {\n" +
+        "    return row.a + row.e + row.i\n" +
+        "}\n",
+        "r17_downstream.kova", 2, upstream.exports, HirTargetLayout.host_default())
+    defer downstream.destroy()
+    assert_clean(downstream, "downstream")
+    assert_large_row_fields(downstream, "downstream")
+}
