@@ -139,8 +139,8 @@ fn main() {
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.splitlines(), ["2", "1", "4", "5", "6", "7", "3"])
 
-    def test_array_move_overwrite_and_deferred_consumer(self):
-        self.assert_drops("""
+    def test_array_element_move_is_rejected(self):
+        source = self.source("array_move.kova", self.RESOURCE + """
 fn offset() -> i64 { println("0"); return 1 }
 fn main() {
     let t = Ticket { n: 1 }
@@ -150,7 +150,10 @@ fn main() {
     let item = move array[offset()]
     item.drop()
 }
-""", [3, 0, 4, 2, 1])
+""")
+        _, report = self.diagnostics(source)
+        messages = [d["message"] for d in report["diagnostics"]]
+        self.assertTrue(any("moving an array element is unsupported" in message for message in messages), report)
 
     def test_no_implicit_array_element_copy(self):
         source = self.source("copy.kova", self.RESOURCE + """
