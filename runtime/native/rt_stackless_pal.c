@@ -116,7 +116,7 @@ void keel_task_ctx_destroy(keel_task_ctx_t* ctx) {
         ctx->park_cancel_arg = NULL;
         cancel_fn(cancel_arg);
     }
-    keel_trap_info_clear(&ctx->isolation);
+    if (!keel_trap_unwinding()) keel_trap_info_clear(&ctx->isolation);
     keel_async_slab_destroy(&ctx->arena);
     free(ctx->scopes);
     ctx->scopes = NULL;

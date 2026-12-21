@@ -602,9 +602,11 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         bool ok = keel_rt_isolate_call(entry_fn, &run_arg, block_on_proxy_decide, &decide_ctx,
                                        NULL, &trap_info);
         if (!ok) {
+            char* message = ctx->isolation.last_trap;
+            ctx->isolation.last_trap = NULL;
             block_on_guard_cleanup(&guard, KEEL_CLEANUP_TRAP);
             keel_cleanup_pop(&guard_node);
-            keel_trap_rethrow(&trap_info);
+            keel_trap_rethrow_owned(&trap_info, message);
         }
     } else {
         (void)entry_fn(&run_arg);

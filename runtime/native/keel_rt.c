@@ -465,10 +465,11 @@ static keel_trap_decision_t decide_trap(keel_isolation_state_t* state,
     return info->holding_shared_lock ? KEEL_TRAP_DECISION_POISON_AND_ABORT : decision;
 }
 
-static void raise_trap_info(keel_trap_info_t info) {
+static void raise_trap_info(keel_trap_info_t info, char* owned_message) {
     keel_isolation_state_t* state = current_isolation_state();
     keel_fatal_trap_summary_t summary = {0};
     if (state->in_trap_handler || state->unwinding_trap) {
+        free(owned_message);
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
         if (keel_debug_crash_output_requested())
             capture_trap_summary(&summary, info.kind, info.holding_shared_lock);
@@ -483,6 +484,7 @@ static void raise_trap_info(keel_trap_info_t info) {
        while still passing the full, untruncated message to the policy. */
     remember_trap_message(state, info.message);
     keel_trap_decision_t decision = decide_trap(state, &info);
+    free(owned_message);
     keel_isolation_frame_t* target = state->isolation_top;
     bool recover = target && decision == KEEL_TRAP_DECISION_ISOLATE_TASK;
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
@@ -534,12 +536,21 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
 #elif defined(_MSC_VER)
     keel_trap_capture_pcs(&info, 0, (uintptr_t)_ReturnAddress());
 #endif
-    raise_trap_info(info);
+    raise_trap_info(info, NULL);
 }
 
 void keel_trap_rethrow(const keel_trap_info_t* info) {
     if (!info) keel_rt_fatal_trap("missing trap info for rethrow");
-    raise_trap_info(*info);
+    raise_trap_info(*info, NULL);
+}
+
+_Noreturn void keel_trap_rethrow_owned(const keel_trap_info_t* info, char* message) {
+    if (!info) {
+        free(message);
+        keel_rt_fatal_trap("missing trap info for rethrow");
+    }
+    raise_trap_info(*info, message);
+    __builtin_unreachable();
 }
 
 void keel_trap(const char* msg) { keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, msg); }
