@@ -734,6 +734,80 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/fetch_toolchain_sdk.py --target macos-arm64 --dest "$RUNNER_TEMP/kova-toolchain-sdk-macos-arm64" --github-env
 
+      - name: Verify or fallback macOS SDK lld
+        run: |
+          if "$LLVM_ROOT/bin/wasm-ld" --version >/dev/null 2>&1 && \
+             "$LLVM_ROOT/bin/ld.lld" --version >/dev/null 2>&1; then
+            exit 0
+          fi
+
+          export PATH="/opt/homebrew/bin:$PATH"
+          fallback_bins=()
+          if brew_prefix=$(brew --prefix lld 2>/dev/null); then
+            fallback_bins+=("$brew_prefix/bin")
+          fi
+          fallback_bins+=(/opt/homebrew/opt/lld/bin /opt/homebrew/bin)
+
+          fallback_bin=
+          for candidate in "${fallback_bins[@]}"; do
+            candidate_ld="$candidate/ld.lld"
+            [[ -x "$candidate_ld" ]] || candidate_ld="$candidate/lld"
+            if [[ -x "$candidate/wasm-ld" && -x "$candidate_ld" ]] && \
+               "$candidate/wasm-ld" --version >/dev/null 2>&1 && \
+               "$candidate_ld" --version >/dev/null 2>&1; then
+              fallback_bin="$candidate"
+              break
+            fi
+          done
+          if [[ -z "$fallback_bin" ]]; then
+            brew install lld
+            fallback_bins=()
+            if brew_prefix=$(brew --prefix lld 2>/dev/null); then
+              fallback_bins+=("$brew_prefix/bin")
+            fi
+            fallback_bins+=(/opt/homebrew/opt/lld/bin /opt/homebrew/bin)
+            for candidate in "${fallback_bins[@]}"; do
+              candidate_ld="$candidate/ld.lld"
+              [[ -x "$candidate_ld" ]] || candidate_ld="$candidate/lld"
+              if [[ -x "$candidate/wasm-ld" && -x "$candidate_ld" ]] && \
+                 "$candidate/wasm-ld" --version >/dev/null 2>&1 && \
+                 "$candidate_ld" --version >/dev/null 2>&1; then
+                fallback_bin="$candidate"
+                break
+              fi
+            done
+          fi
+
+          if [[ -z "$fallback_bin" ]]; then
+            echo 'No working Homebrew lld bin directory was found' >&2
+            exit 1
+          fi
+          export PATH="$fallback_bin:$PATH"
+          lld_bin="$fallback_bin/lld"
+          [[ -x "$lld_bin" ]] || lld_bin="$fallback_bin/ld.lld"
+          [[ -x "$lld_bin" ]] || {
+            echo "No working lld binary was found in $fallback_bin" >&2
+            exit 1
+          }
+          ld_lld="$fallback_bin/ld.lld"
+          [[ -x "$ld_lld" ]] || ld_lld="$fallback_bin/lld"
+          if ! "$fallback_bin/wasm-ld" --version >/dev/null 2>&1 || \
+             ! "$ld_lld" --version >/dev/null 2>&1; then
+            echo "Homebrew lld fallback failed in $fallback_bin" >&2
+            exit 1
+          fi
+
+          echo "$fallback_bin" >> "$GITHUB_PATH"
+          for tool in lld wasm-ld ld.lld ld64.lld lld-link; do
+            rm -f "$LLVM_ROOT/bin/$tool"
+            ln -s "$lld_bin" "$LLVM_ROOT/bin/$tool"
+          done
+          if ! "$LLVM_ROOT/bin/wasm-ld" --version >/dev/null 2>&1 || \
+             ! "$LLVM_ROOT/bin/ld.lld" --version >/dev/null 2>&1; then
+            echo "Rewired SDK lld tools failed verification" >&2
+            exit 1
+          fi
+
       - *node
 
       - *cache-keys

@@ -109,6 +109,29 @@ class WorkflowCacheTests(unittest.TestCase):
         self.assertNotIn("if", jobs["ci-escalation"])
         self.assertEqual(jobs["prebuilt-suites"]["if"], REGULAR_CI)
 
+    def test_macos_sdk_lld_fallback_rewrites_sdk_linkers(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        steps = jobs["macos-arm64-build"]["steps"]
+        fetch_index = next(index for index, step in enumerate(steps)
+                           if step.get("name") == "Fetch the pinned macOS toolchain SDK")
+        fallback = steps[fetch_index + 1]
+        self.assertEqual(fallback.get("name"), "Verify or fallback macOS SDK lld")
+        run = fallback["run"]
+        self.assertIn('"$LLVM_ROOT/bin/wasm-ld" --version', run)
+        self.assertIn('"$LLVM_ROOT/bin/ld.lld" --version', run)
+        self.assertIn('export PATH="/opt/homebrew/bin:$PATH"', run)
+        self.assertIn('brew --prefix lld', run)
+        self.assertIn('/opt/homebrew/opt/lld/bin', run)
+        self.assertIn('/opt/homebrew/bin', run)
+        self.assertIn('export PATH="$fallback_bin:$PATH"', run)
+        self.assertIn("brew install lld", run)
+        self.assertIn('echo "$fallback_bin" >> "$GITHUB_PATH"', run)
+        self.assertIn('for tool in lld wasm-ld ld.lld ld64.lld lld-link; do', run)
+        self.assertIn('rm -f "$LLVM_ROOT/bin/$tool"', run)
+        self.assertIn('ln -s "$lld_bin" "$LLVM_ROOT/bin/$tool"', run)
+        self.assertIn('"$LLVM_ROOT/bin/wasm-ld" --version', run)
+        self.assertIn('"$LLVM_ROOT/bin/ld.lld" --version', run)
+
     def test_linux_toolchain_steps_use_shared_reuse_validation(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
         for job_name in ("linux-x64-build", "linux-x64-tests", "linux-x64-extras", "linux-x64-cold-seed"):
