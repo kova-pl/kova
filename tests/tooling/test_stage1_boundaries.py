@@ -18,26 +18,32 @@ REPORT_KEYS = {
     "ok",
     "stage1_modules",
     "stage1_edges",
+    "package_counts",
     "facades",
     "cycles",
     "facade_inversions",
     "layering_violations",
+    "package_layer_violations",
+    "banned_legacy_files",
 }
 REQUIRED_FACADES = {
-    "bmeta",
-    "state",
-    "driver_doc",
-    "host_artifact_cache",
-    "host_debug_decode",
-    "host_frontend_cache",
-    "host_project_build",
-    "llvm_ir_analysis",
-    "llvm_kir_parse",
-    "host_wasm_split",
-    "comptime_vm",
     "diagnostics/incident_bundle",
     "diagnostics/incident_trigger_model",
+    "direct_aarch64/arm64_lower",
+    "driver_doc",
+    "driver_fmt_lint",
+    "driver_lsp",
+    "host_debug_decode",
+    "host_platform_services",
+    "host_project_build",
+    "kova_hir",
+    "kova_hir_check",
+    "kova_query",
     "kova_s1",
+    "kova_syntax",
+    "llvm_ir_analysis",
+    "obs_runtime_contract",
+    "pir/hir_to_cbpir",
 }
 
 BOUNDARY_STEP_NAME = "Enforce Stage-1 architecture boundaries"
@@ -263,11 +269,16 @@ class Stage1BoundaryTests(unittest.TestCase):
         self.assertTrue(report["ok"])
         self.assertGreater(report["stage1_modules"], 0)
         self.assertGreater(report["stage1_edges"], 0)
+        self.assertEqual(
+            set(report["package_counts"]),
+            {"kova_driver", "kova_hir", "kova_llvm", "kova_pir", "kova_syntax"},
+        )
         self.assertEqual(report["cycles"], [])
         self.assertEqual(report["facade_inversions"], [])
         self.assertEqual(report["layering_violations"], [])
-        missing = REQUIRED_FACADES - set(report["facades"])
-        self.assertEqual(missing, set(), f"missing detected facades: {sorted(missing)}")
+        self.assertEqual(report["package_layer_violations"], [])
+        self.assertEqual(report["banned_legacy_files"], [])
+        self.assertEqual(set(report["facades"]), REQUIRED_FACADES)
 
     def test_ci_prebuilt_suites_runs_boundary_linter_and_tests(self):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
@@ -729,43 +740,43 @@ jobs:
 
     def test_peeled_facade_rejects_child_back_import(self):
         parser_source = (
-            "import parser_core\n"
-            "import parser_helper\n"
+            "import parser_api_core\n"
+            "import parser_api_helper\n"
             "\n"
             "fn parse() -> i64 { return 0 }\n"
         )
         with self.subTest("clean"):
             root = self.temporary_repo()
-            self.write_module(root, "compiler/parser.kova", parser_source)
+            self.write_module(root, "compiler/parser_api.kova", parser_source)
             self.write_module(
                 root,
-                "compiler/parser_core.kova",
+                "compiler/parser_api_core.kova",
                 "fn parse_core() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "compiler/parser_helper.kova",
+                "compiler/parser_api_helper.kova",
                 "fn parse_helper() -> i64 { return 0 }\n",
             )
 
             result, report = self.audit_json(root)
 
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("parser", report["facades"])
+            self.assertIn("parser_api", report["facades"])
             self.assertEqual(report["facade_inversions"], [])
 
         with self.subTest("inverted"):
             root = self.temporary_repo()
-            self.write_module(root, "compiler/parser.kova", parser_source)
+            self.write_module(root, "compiler/parser_api.kova", parser_source)
             self.write_module(
                 root,
-                "compiler/parser_core.kova",
+                "compiler/parser_api_core.kova",
                 "fn parse_core() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "compiler/parser_helper.kova",
-                "import parser\nfn parse_helper() -> i64 { return 0 }\n",
+                "compiler/parser_api_helper.kova",
+                "import parser_api\nfn parse_helper() -> i64 { return 0 }\n",
             )
 
             result, report = self.audit_json(root)
@@ -773,9 +784,9 @@ jobs:
             self.assertEqual(result.returncode, 1)
             self.assertIn(
                 {
-                    "facade": "parser",
-                    "child": "parser_helper",
-                    "path": ["parser_helper", "parser"],
+                    "facade": "parser_api",
+                    "child": "parser_api_helper",
+                    "path": ["parser_api_helper", "parser_api"],
                 },
                 report["facade_inversions"],
             )
@@ -784,28 +795,28 @@ jobs:
         root = self.temporary_repo()
         self.write_module(
             root,
-            "compiler/parser.kova",
-            "import parser_core\n"
-            "import parser_sub\n"
+            "compiler/parser_api.kova",
+            "import parser_api_core\n"
+            "import parser_api_sub\n"
             "\n"
             "fn parse() -> i64 { return 0 }\n",
         )
         self.write_module(
             root,
-            "compiler/parser_core.kova",
+            "compiler/parser_api_core.kova",
             "fn parse_core() -> i64 { return 0 }\n",
         )
-        self.write_module(root, "compiler/parser_sub.kova", "import helper\n")
-        self.write_module(root, "compiler/helper.kova", "import parser\n")
+        self.write_module(root, "compiler/parser_api_sub.kova", "import helper\n")
+        self.write_module(root, "compiler/helper.kova", "import parser_api\n")
 
         result, report = self.audit_json(root)
 
         self.assertEqual(result.returncode, 1)
         self.assertIn(
             {
-                "facade": "parser",
-                "child": "parser_sub",
-                "path": ["parser_sub", "helper", "parser"],
+                "facade": "parser_api",
+                "child": "parser_api_sub",
+                "path": ["parser_api_sub", "helper", "parser_api"],
             },
             report["facade_inversions"],
         )
@@ -855,10 +866,13 @@ jobs:
         self.assertIsInstance(report["ok"], bool)
         self.assertIsInstance(report["stage1_modules"], int)
         self.assertIsInstance(report["stage1_edges"], int)
+        self.assertIsInstance(report["package_counts"], dict)
         self.assertIsInstance(report["facades"], list)
         self.assertIsInstance(report["cycles"], list)
         self.assertIsInstance(report["facade_inversions"], list)
         self.assertIsInstance(report["layering_violations"], list)
+        self.assertIsInstance(report["package_layer_violations"], list)
+        self.assertIsInstance(report["banned_legacy_files"], list)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@
 #endif
 #include <kova/runtime/kova_obs.h>
 #include <kova/runtime/kova_obs_safepoint.h>
+#include "rt_atomic.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +25,9 @@
 #include <unistd.h>
 #endif
 
-_Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2, "lock-free ring counters required");
+_Static_assert(KEEL_ATOMIC_ALWAYS_LOCK_FREE(uint64_t, ATOMIC_LLONG_LOCK_FREE) &&
+               KEEL_ATOMIC_ALWAYS_LOCK_FREE(unsigned int, ATOMIC_INT_LOCK_FREE),
+               "lock-free ring counters required");
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "KOBS requires little-endian stores"
 #endif
