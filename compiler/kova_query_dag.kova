@@ -310,11 +310,13 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
     let file_stride = sizeof[DagFileInput]()
     let fe_out_stride = sizeof[DagPkgFrontendOutput]()
     let dep_stride = sizeof[QueryDep]()
+
+    // 1. Every previously recorded dependency must belong to the current file
+    //    set or current upstream package set and match its current digest.
     let mut i: i64 = 0
     while i < inp.prev_dep_len {
         let dep = unsafe { ptr_load[QueryDep](shared.prev_deps_addr + (inp.prev_dep_start + i) * dep_stride, 0) }
         if dep.key.kind == QK_FILE_TEXT {
-            // Find matching file in this package's file inputs
             let mut found = false
             let mut fi: i64 = 0
             while fi < inp.file_len {
@@ -328,6 +330,7 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
             }
             if !found { return false }
         } else if dep.key.kind == QK_PKG_EXPORTS {
+            if !dag_vec_contains_u32(inp.upstream, dep.key.id) { return false }
             let dep_pid = qdb_i64(dep.key.id)
             if dep_pid < 0 || dep_pid >= shared.pkg_count { return false }
             let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + dep_pid * fe_out_stride, 0) }
@@ -336,6 +339,49 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
             return false
         }
         i += 1
+    }
+
+    // 2. Every active file in the current package must be covered by prev_deps
+    //    with a matching content hash.
+    let mut fi: i64 = 0
+    while fi < inp.file_len {
+        let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_stride, 0) }
+        let mut found = false
+        let mut di: i64 = 0
+        while di < inp.prev_dep_len {
+            let dep = unsafe { ptr_load[QueryDep](shared.prev_deps_addr + (inp.prev_dep_start + di) * dep_stride, 0) }
+            if dep.key.kind == QK_FILE_TEXT && dep.key.id == f.file_id {
+                if dep.digest != f.content_hash { return false }
+                found = true
+                break
+            }
+            di += 1
+        }
+        if !found { return false }
+        fi += 1
+    }
+
+    // 3. Every active upstream package must be covered by prev_deps with a
+    //    matching exports digest.
+    let mut ui: i64 = 0
+    while ui < inp.upstream.len() {
+        let dep_pid = inp.upstream.index_get(ui)
+        let dep_idx = qdb_i64(dep_pid)
+        if dep_idx < 0 || dep_idx >= shared.pkg_count { return false }
+        let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + dep_idx * fe_out_stride, 0) }
+        let mut found = false
+        let mut di: i64 = 0
+        while di < inp.prev_dep_len {
+            let dep = unsafe { ptr_load[QueryDep](shared.prev_deps_addr + (inp.prev_dep_start + di) * dep_stride, 0) }
+            if dep.key.kind == QK_PKG_EXPORTS && dep.key.id == dep_pid {
+                if dep.digest != dep_out.final_exports_digest { return false }
+                found = true
+                break
+            }
+            di += 1
+        }
+        if !found { return false }
+        ui += 1
     }
     return true
 }
