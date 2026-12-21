@@ -137,7 +137,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
             r"if\(WIN32\)\n    set\(_keel_rt_system_libraries ([^)]*)\)", cmake
         )
         self.assertIsNotNone(runtime)
-        for library in ("ws2_32", "bcrypt", "synchronization"):
+        for library in ("ws2_32", "bcrypt", "synchronization", "advapi32", "crypt32", "user32"):
             self.assertIn(library, runtime.group(1).split())
 
         seed = re.search(
@@ -152,8 +152,26 @@ class CMakeCacheHooksTests(unittest.TestCase):
         )
         self.assertIsNotNone(seed_libraries)
         entries = seed_libraries.group(1).split()
-        for library in ("ws2_32.lib", "bcrypt.lib", "synchronization.lib"):
+        for library in (
+            "ws2_32.lib", "bcrypt.lib", "synchronization.lib",
+            "advapi32.lib", "crypt32.lib", "user32.lib",
+        ):
             self.assertIn(library, entries)
+
+        runtime_branch = cmake.index("if(KEEL_PREBUILT_RUNTIME_DIR)")
+        runtime_branch_end = cmake.index("\nendif()\n\nif(WIN32)", runtime_branch)
+        shared_windows_links = cmake.index("set(_keel_rt_system_libraries", runtime_branch_end)
+        self.assertGreater(shared_windows_links, runtime_branch_end)
+        self.assertIn(
+            "target_link_libraries(keel_crypto_rt INTERFACE crypt32 user32 advapi32)",
+            cmake[shared_windows_links:],
+        )
+        self.assertIn(
+            "target_link_libraries(keel_rt_obs_stub ${_keel_runtime_link_scope} advapi32)",
+            cmake[shared_windows_links:],
+        )
+        uds = cmake.index("target_link_libraries(keel_rt_obs_uds PUBLIC advapi32)")
+        self.assertGreater(uds, runtime_branch_end)
 
     def test_runtime_cache_rejects_missing_directory_and_archive(self):
         cache = self.work / "runtime"
@@ -242,6 +260,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
         suffix = ".exe" if os.name == "nt" else ""
         archive = "libkova_rt_core.a"
         seed_context = "keel_seed_context_compat"
+        seed_rt_core = "keel_seed_rt_core_compat"
         stage1_target = f"stage1-bin/kova{suffix}"
         bootstrap_target = f"stage1-bin/kova-bootstrap{suffix}"
         for cache_objects in ("ON", "OFF"):
@@ -261,11 +280,13 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 ).stdout
                 self.assertNotIn(archive, bootstrap)
                 self.assertIn(seed_context, bootstrap.splitlines()[-1])
+                self.assertIn(seed_rt_core, bootstrap.splitlines()[-1])
                 stage1 = self.command(
                     "ninja", "-C", build, "-t", "commands", stage1_target,
                 ).stdout
                 self.assertIn(archive, stage1.splitlines()[-1])
-                self.assertIn(seed_context, stage1.splitlines()[-1])
+                self.assertNotIn(seed_context, stage1.splitlines()[-1])
+                self.assertNotIn(seed_rt_core, stage1.splitlines()[-1])
                 for output in ("stage1-test-harness/stage1-tests", "scalar-diagnostics/kova-stage2"):
                     with self.subTest(output=output):
                         target = output + suffix
