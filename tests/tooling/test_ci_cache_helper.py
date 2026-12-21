@@ -349,7 +349,7 @@ lazy import std . bytes . { Bytes as Buffer }
         )
         self.assertEqual(
             keys["runtime_action_key"],
-            "kova-runtime-v1-macos-aarch64-Release-"
+            "kova-runtime-v2-macos-aarch64-Release-"
             + keys["runtime_cache_key"][:24],
         )
         self.assertEqual(
@@ -810,6 +810,54 @@ class NativeKeysTests(RepositoryFixture):
 
 
 class CacheStatsTests(unittest.TestCase):
+    @staticmethod
+    def archive_member(name: bytes, payload: bytes) -> bytes:
+        header_name = name[:16].ljust(16, b" ")
+        header = (header_name + b"0           " + b"0     " + b"0     " +
+                  b"100644  " + f"{len(payload):<10}".encode() + b"`\n")
+        return header + payload + (b"\n" if len(payload) & 1 else b"")
+
+    @classmethod
+    def archive(cls, members: list[tuple[bytes, bytes]]) -> bytes:
+        return b"!<arch>\n" + b"".join(cls.archive_member(name, payload) for name, payload in members)
+
+    @classmethod
+    def bsd_member(cls, name: bytes, payload: bytes) -> bytes:
+        return cls.archive_member(b"#1/" + str(len(name)).encode(), name + payload)
+
+    def test_strip_nested_archives_handles_bsd_and_gnu_members(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cases = (
+                (self.archive([
+                    (b"__.SYMDEF", b"stale-symbols"),
+                    (b"#1/5", b"first" + b"object-one"),
+                    (b"#1/6", b"nested" + b"!<arch>\ninner"),
+                ]), b"object-one"),
+                (self.archive([
+                    (b"/", b"stale-symbols"),
+                    (b"//", b"long-name/\n"),
+                    (b"/0", b"object-two"),
+                    (b"/1", b"!<arch>\ninner"),
+                ]), b"object-two"),
+            )
+            for archive, object_payload in cases:
+                path = root / f"archive-{len(list(root.iterdir()))}.a"
+                path.write_bytes(archive)
+                self.assertTrue(helper._strip_nested_archives(path))
+                rewritten = path.read_bytes()
+                self.assertNotIn(b"!<arch>\ninner", rewritten)
+                self.assertIn(object_payload, rewritten)
+                self.assertNotIn(b"__.SYMDEF", rewritten)
+                self.assertNotIn(b"/SYM64/", rewritten)
+                self.assertNotIn(b"stale-symbols", rewritten)
+
+            untouched = root / "untouched.a"
+            original = self.archive([(b"/", b"index"), (b"/0", b"object")])
+            untouched.write_bytes(original)
+            self.assertFalse(helper._strip_nested_archives(untouched))
+            self.assertEqual(untouched.read_bytes(), original)
+
     def test_prelink_hit_reports_link_time_and_leaves_the_command_unchanged(self):
         command = [
             sys.executable, str(ROOT / "scripts/ci_cache_helper.py"), "cache-stats",

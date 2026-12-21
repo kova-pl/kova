@@ -355,7 +355,17 @@ static uintptr_t hp_resolve(keel_dev_ctx_t *ctx, const char *name) {
         }
     for (struct hp_export *e = ctx->exports; e; e = e->next)
         if (!strcmp(name, e->name)) return e->addr;
-    return (uintptr_t)dlsym(RTLD_DEFAULT, name);
+    uintptr_t address = (uintptr_t)dlsym(RTLD_DEFAULT, name);
+    if (address) return address;
+
+    /* A fully static musl executable has no dynamic symbol table for dlsym to
+     * search.  Keep the standard allocator entries resolvable because they
+     * are process-provided symbols, just like exports registered above. */
+    if (!strcmp(name, "malloc")) return (uintptr_t)&malloc;
+    if (!strcmp(name, "calloc")) return (uintptr_t)&calloc;
+    if (!strcmp(name, "realloc")) return (uintptr_t)&realloc;
+    if (!strcmp(name, "free")) return (uintptr_t)&free;
+    return 0;
 }
 static int hp_reserve(keel_dev_ctx_t *ctx, const keel_hp_reserve_t *r, keel_hp_reservation_t *out) {
     if (!ctx->wx_mode) return KEEL_HP_UNSUPPORTED;
