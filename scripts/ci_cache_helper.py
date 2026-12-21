@@ -111,16 +111,116 @@ def sanitize_oci_tag(value: str, *, max_length: int = 128) -> str:
     return f"{normalized[:max_length - len(digest) - 1].rstrip('.-')}-{digest}"
 
 
-def command_ghcr_restore(args: argparse.Namespace) -> int:
-    """Placeholder GHCR restore command, implemented in the next checkpoint."""
-    del args
+def _ghcr_warn_or_raise(message: str, *, strict: bool) -> int:
+    if strict:
+        raise CacheError(message)
+    print(f"GHCR cache warning: {message}", file=sys.stderr)
     return 0
+
+
+def _ghcr_output(path: Path | None, hit: bool) -> None:
+    if path is not None:
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(f"hit={'true' if hit else 'false'}\n")
+
+
+def _run_oras(arguments: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["oras", *arguments], cwd=cwd, text=True, capture_output=True, check=False,
+    )
+
+
+def _ghcr_failure(result: subprocess.CompletedProcess[str]) -> str:
+    detail = (result.stderr or result.stdout or "oras failed").strip()
+    return f"oras {' '.join(result.args[1:])} failed: {detail}"
+
+
+def _extract_tar_zst(archive: Path, destination: Path, *, restore_prefix: str | None) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
+    listing = subprocess.run(
+        ["tar", "--zstd", "-tf", str(archive)], text=True, capture_output=True, check=True,
+    ).stdout.splitlines()
+    prefix = restore_prefix.rstrip("/") + "/" if restore_prefix else None
+    selected = [entry for entry in listing if not prefix or entry == prefix.rstrip("/") or entry.startswith(prefix)]
+    if not selected:
+        raise CacheError(f"archive has no entries under restore prefix: {restore_prefix}")
+    for entry in selected:
+        path = Path(entry)
+        if path.is_absolute() or ".." in path.parts:
+            raise CacheError(f"unsafe archive member: {entry}")
+    subprocess.run(
+        ["tar", "--zstd", "-xf", str(archive), "-C", str(destination), *selected],
+        text=True, capture_output=True, check=True,
+    )
+
+
+def _archive_directory(source: Path, archive: Path) -> None:
+    ensure_dir(source, "GHCR cache source directory")
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["tar", "--zstd", "-cf", str(archive), "-C", str(source), "."],
+        text=True, capture_output=True, check=True,
+    )
+
+
+def command_ghcr_restore(args: argparse.Namespace) -> int:
+    """Pull and safely extract a GHCR cache archive."""
+    if shutil.which("oras") is None:
+        _ghcr_output(args.github_output, False)
+        return _ghcr_warn_or_raise("oras is not installed", strict=args.strict)
+    with tempfile.TemporaryDirectory(prefix="kova-ghcr-restore-") as temporary:
+        output_dir = Path(temporary)
+        tags = [args.tag]
+        if args.fallback_tag and args.fallback_tag != args.tag:
+            tags.append(args.fallback_tag)
+        for tag in tags:
+            result = _run_oras(["pull", f"{args.repo}:{sanitize_oci_tag(tag)}", "-o", str(output_dir)])
+            if result.returncode != 0:
+                continue
+            archives = sorted(output_dir.glob("*.tar.zst"))
+            if not archives:
+                _ghcr_output(args.github_output, False)
+                return _ghcr_warn_or_raise("oras pull produced no .tar.zst archive", strict=args.strict)
+            try:
+                _extract_tar_zst(archives[0], args.target_dir, restore_prefix=args.restore_prefix)
+            except (OSError, subprocess.CalledProcessError, CacheError) as error:
+                _ghcr_output(args.github_output, False)
+                return _ghcr_warn_or_raise(str(error), strict=args.strict)
+            _ghcr_output(args.github_output, True)
+            return 0
+    _ghcr_output(args.github_output, False)
+    return _ghcr_warn_or_raise("cache artifact was unavailable", strict=args.strict)
 
 
 def command_ghcr_save(args: argparse.Namespace) -> int:
-    """Placeholder GHCR save command, implemented in the next checkpoint."""
-    del args
-    return 0
+    """Pack and push a GHCR cache archive."""
+    if shutil.which("oras") is None:
+        return _ghcr_warn_or_raise("oras is not installed", strict=args.strict)
+    archive = args.archive
+    temporary = None
+    try:
+        if archive is None:
+            temporary = tempfile.TemporaryDirectory(prefix="kova-ghcr-save-")
+            archive = Path(temporary.name) / "cache.tar.zst"
+            _archive_directory(args.source_dir, archive)
+        else:
+            regular_file(archive, "GHCR cache archive")
+        tags = [args.tag]
+        if args.fallback_tag and args.fallback_tag != args.tag:
+            tags.append(args.fallback_tag)
+        for tag in tags:
+            result = _run_oras([
+                "push", f"{args.repo}:{sanitize_oci_tag(tag)}",
+                f"{archive}:{GHCR_MEDIA_TYPE}",
+            ])
+            if result.returncode != 0:
+                return _ghcr_warn_or_raise(_ghcr_failure(result), strict=args.strict)
+        return 0
+    except (OSError, subprocess.CalledProcessError, CacheError) as error:
+        return _ghcr_warn_or_raise(str(error), strict=args.strict)
+    finally:
+        if temporary is not None:
+            temporary.cleanup()
 
 
 def sha256_file(path: Path) -> str:
