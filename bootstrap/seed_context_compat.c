@@ -80,12 +80,6 @@ void keel_seed_atomic_store_u32(uintptr_t addr, uint32_t value, int32_t order) {
 #define SEED_WEAK
 #endif
 
-SEED_WEAK void kova_obs_install(uintptr_t cell, uint32_t elevated);
-void kova_obs_install(uintptr_t cell, uint32_t elevated) {
-    (void)cell;
-    (void)elevated;
-}
-
 /* The stackless runtime references this Kova sync export while the
  * bootstrap compiler is being linked, before the full std.sync exports exist.
  * A bootstrap compiler never executes a vscope wait, so a closed result is
@@ -174,18 +168,9 @@ SEED_KEEL_HOOK(keel_once_begin_stackless)
 SEED_KEEL_HOOK(keel_singleflight_begin_stackless)
 SEED_KEEL_HOOK(keel_singleflight_finish_stackless)
 SEED_KEEL_HOOK(keel_singleflight_commit)
-SEED_KEEL_HOOK(keel_tcp_connect_addr)
 SEED_KEEL_HOOK(keel_tcp_close)
 SEED_KEEL_HOOK(keel_bytes_data)
 SEED_KEEL_HOOK(keel_bytes_len)
 SEED_KEEL_HOOK(keel_bytes_capacity)
 SEED_KEEL_HOOK(keel_bytes_commit)
 #undef SEED_KEEL_HOOK
-
-/* The ring uses this address to identify arena retirement events. */
-SEED_WEAK void keel_mem_warn_arena_bloat(uintptr_t label, int64_t used, int64_t live);
-void keel_mem_warn_arena_bloat(uintptr_t label, int64_t used, int64_t live) {
-    (void)label;
-    (void)used;
-    (void)live;
-}
