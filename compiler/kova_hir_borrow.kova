@@ -303,24 +303,561 @@ fn bs_record_loop_continue(bs: BorrowState) -> void {
     stack.index_set(top, ctx)
 }
 
+fn is_once_fn_type(hir: TypedHir, tid: TypeId) -> bool {
+    if tid == HIR_NONE { return false }
+    let tr = hir.pool.type_row(tid)
+    return hir.pool.is_callable(tid) && (tr.tag_bits & HIR_FN_KIND_ONCE_FN) != 0
+}
+
 fn is_once_fn_local(hir: TypedHir, lid: LocalId) -> bool {
-    if lid == HIR_NONE { return false }
+    if lid == HIR_NONE || hir_i64(lid) >= hir.locals.len() { return false }
     let loc = hir.locals.index_get(hir_i64(lid))
-    if loc.closure_id != HIR_NONE {
+    if loc.closure_id != HIR_NONE && hir_i64(loc.closure_id) < hir.closures.len() {
         if hir.closures.index_get(hir_i64(loc.closure_id)).invoke_mode == HIR_INVOKE_ONCE {
             return true
         }
     }
-    let tr = hir.pool.type_row(loc.type_id)
-    return hir.pool.is_callable(loc.type_id) && (tr.tag_bits & HIR_FN_KIND_ONCE_FN) != 0
+    return is_once_fn_type(hir, loc.type_id)
+}
+
+fn is_once_fn_expr(hir: TypedHir, expr_id: ExprId) -> bool {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind == HIR_EXPR_LOCAL {
+        return is_once_fn_local(hir, e.data0) || is_once_fn_type(hir, e.type_id)
+    }
+    if e.kind == HIR_EXPR_CLOSURE && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.closures.len() {
+        if hir.closures.index_get(hir_i64(e.data0)).invoke_mode == HIR_INVOKE_ONCE {
+            return true
+        }
+    }
+    return is_once_fn_type(hir, e.type_id)
+}
+
+fn call_arg_should_consume(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae_id: ExprId) -> bool {
+    if ae_id == HIR_NONE || hir_i64(ae_id) >= hir.exprs.len() { return false }
+    let ae = hir.exprs.index_get(hir_i64(ae_id))
+    let is_mut = (ae.flags & HIR_EFLAG_MUT_ARG) != 0
+    if is_mut { return false }
+    let is_explicit_move = (ae.flags & HIR_EFLAG_MOVE) != 0
+    let mut param_is_move = false
+    let mut has_param = false
+    let mut param_is_mut_borrow = false
+    let mut param_ty: TypeId = HIR_NONE
+    if call_e.kind == HIR_EXPR_CALL || call_e.kind == HIR_EXPR_METHOD_CALL {
+        if (call_e.flags & HIR_EFLAG_BUILTIN) != 0 {
+            if call_e.data3 != HIR_NONE && arg_idx == 0 {
+                let bname = hir.pool.sym_text(call_e.data3)
+                if str_eq(bname, "drop") || str_eq(bname, "$spawn") || str_eq(bname, "$prim.arena_evacuate") {
+                    return true
+                }
+            }
+            return is_explicit_move
+        } else if (call_e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+            if call_e.data3 != HIR_NONE && hir_i64(call_e.data3) < hir.trait_methods.len() {
+                let tm = hir.trait_methods.index_get(hir_i64(call_e.data3))
+                if arg_idx < hir_i64(tm.param_len) && hir_i64(tm.param_start) + arg_idx < hir.params.len() {
+                    let pm = hir.params.index_get(hir_i64(tm.param_start) + arg_idx)
+                    has_param = true
+                    param_is_move = pm.is_move
+                    param_is_mut_borrow = (pm.is_mut && !pm.is_move) || (arg_idx == 0 && tm.has_self && tm.is_mut_self)
+                    param_ty = pm.type_id
+                }
+            }
+        } else if call_e.data0 != HIR_NONE && hir_i64(call_e.data0) < hir.funcs.len() {
+            let cfn = hir.funcs.index_get(hir_i64(call_e.data0))
+            if arg_idx < hir_i64(cfn.param_len) && hir_i64(cfn.param_start) + arg_idx < hir.params.len() {
+                let pm = hir.params.index_get(hir_i64(cfn.param_start) + arg_idx)
+                has_param = true
+                param_is_move = pm.is_move
+                param_is_mut_borrow = pm.is_mut && !pm.is_move
+                param_ty = pm.type_id
+            }
+            let cname = hir.pool.sym_text(cfn.name_sym)
+            if arg_idx == 0 && (str_eq(cname, "drop") || starts_with(cname, "drop$m$") || contains(cname, ".drop$m$")) {
+                param_is_move = true
+                param_is_mut_borrow = false
+            }
+        }
+    } else if call_e.kind == HIR_EXPR_INDIRECT_CALL {
+        if call_e.data0 != HIR_NONE && hir_i64(call_e.data0) < hir.exprs.len() {
+            let cty = hir.exprs.index_get(hir_i64(call_e.data0)).type_id
+            if hir.pool.is_callable(cty) {
+                let crow = hir.pool.type_row(cty)
+                if arg_idx < hir_i64(crow.extra_len) {
+                    has_param = true
+                    param_ty = hir.pool.extra_at(crow.extra_start + hir_u32(arg_idx))
+                }
+            }
+        }
+    }
+    if param_is_mut_borrow {
+        return false
+    }
+    if is_explicit_move || param_is_move {
+        return true
+    }
+    if !has_param {
+        return false
+    }
+    if param_ty != HIR_NONE {
+        let pk = hir.pool.type_row(param_ty).kind
+        if pk == HIR_TY_REF || pk == HIR_TY_PTR || pk == HIR_TY_PTR_MUT {
+            return false
+        }
+    }
+    return is_once_fn_expr(hir, ae_id)
+}
+
+
+const PROJ_FIELD: u8 = 1
+const PROJ_INDEX_CONST: u8 = 2
+const PROJ_INDEX_LOCAL: u8 = 3
+const PROJ_INDEX_DYNAMIC: u8 = 4
+const PROJ_DEREF: u8 = 5
+const PROJ_SUBSLICE: u8 = 6
+
+struct PlaceStep {
+    kind: u8,
+    sym_or_local: u32,
+    const_idx: i64,
+    has_start: bool,
+    start_idx: i64,
+    has_end: bool,
+    end_idx: i64,
+}
+
+struct LoanedPlace {
+    root_local: LocalId,
+    step_start: i64,
+    step_len: i64,
+}
+
+fn extract_const_int_expr(hir: TypedHir, expr_id: ExprId) -> (bool, i64) {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return (false, 0) }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind == HIR_EXPR_INT {
+        if let Some(n) = hir_parse_int_literal(hir.pool.sym_text(e.data0)) {
+            return (true, n)
+        }
+        return (false, 0)
+    }
+    if e.kind == HIR_EXPR_GLOBAL {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.globals.len() {
+            let g = hir.globals.index_get(hir_i64(e.data0))
+            if g.is_const && g.has_const_int {
+                return (true, g.const_int)
+            }
+        }
+        return (false, 0)
+    }
+    if e.kind == HIR_EXPR_CAST {
+        if hir.pool.is_int(e.type_id) {
+            return extract_const_int_expr(hir, e.data0)
+        }
+        return (false, 0)
+    }
+    if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_MINUS {
+        let (ok, v) = extract_const_int_expr(hir, e.data1)
+        if ok { return (true, -v) }
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        let op = hir_i64(e.data0)
+        if op == TOK_PLUS || op == TOK_MINUS || op == TOK_STAR {
+            let (ok1, v1) = extract_const_int_expr(hir, e.data1)
+            if ok1 {
+                let (ok2, v2) = extract_const_int_expr(hir, e.data2)
+                if ok2 {
+                    if op == TOK_PLUS { return (true, v1 + v2) }
+                    if op == TOK_MINUS { return (true, v1 - v2) }
+                    return (true, v1 * v2)
+                }
+            }
+        }
+    }
+    return (false, 0)
+}
+
+fn hir_exprs_structurally_equal(hir: TypedHir, a_id: ExprId, b_id: ExprId, depth: i64) -> bool {
+    if depth > 16 || a_id == HIR_NONE || b_id == HIR_NONE { return false }
+    if a_id == b_id { return true }
+    if hir_i64(a_id) >= hir.exprs.len() || hir_i64(b_id) >= hir.exprs.len() { return false }
+    let (ca, va) = extract_const_int_expr(hir, a_id)
+    let (cb, vb) = extract_const_int_expr(hir, b_id)
+    if ca && cb { return va == vb }
+    let ea = hir.exprs.index_get(hir_i64(a_id))
+    let eb = hir.exprs.index_get(hir_i64(b_id))
+    if ea.kind != eb.kind { return false }
+    if ea.kind == HIR_EXPR_LOCAL || ea.kind == HIR_EXPR_GLOBAL || ea.kind == HIR_EXPR_INT {
+        return ea.data0 == eb.data0
+    }
+    if ea.kind == HIR_EXPR_UNARY {
+        return ea.data0 == eb.data0 && hir_exprs_structurally_equal(hir, ea.data1, eb.data1, depth + 1)
+    }
+    if ea.kind == HIR_EXPR_BINARY {
+        return ea.data0 == eb.data0 &&
+            hir_exprs_structurally_equal(hir, ea.data1, eb.data1, depth + 1) &&
+            hir_exprs_structurally_equal(hir, ea.data2, eb.data2, depth + 1)
+    }
+    if ea.kind == HIR_EXPR_CAST {
+        return ea.type_id == eb.type_id && hir_exprs_structurally_equal(hir, ea.data0, eb.data0, depth + 1)
+    }
+    if ea.kind == HIR_EXPR_FIELD {
+        return ea.data1 == eb.data1 && hir_exprs_structurally_equal(hir, ea.data0, eb.data0, depth + 1)
+    }
+    if ea.kind == HIR_EXPR_INDEX {
+        if ea.flags != eb.flags || !hir_exprs_structurally_equal(hir, ea.data0, eb.data0, depth + 1) {
+            return false
+        }
+        let s_eq = (ea.data1 == HIR_NONE && eb.data1 == HIR_NONE) ||
+            hir_exprs_structurally_equal(hir, ea.data1, eb.data1, depth + 1)
+        if !s_eq { return false }
+        if (ea.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            if ea.data3 != eb.data3 { return false }
+            return (ea.data2 == HIR_NONE && eb.data2 == HIR_NONE) ||
+                hir_exprs_structurally_equal(hir, ea.data2, eb.data2, depth + 1)
+        }
+        return true
+    }
+    return false
+}
+
+fn is_full_subslice_step(hir: TypedHir, s: PlaceStep) -> bool {
+    if s.kind != PROJ_SUBSLICE || s.sym_or_local == HIR_NONE || hir_i64(s.sym_or_local) >= hir.exprs.len() {
+        return false
+    }
+    let se = hir.exprs.index_get(hir_i64(s.sym_or_local))
+    return se.data1 == HIR_NONE && se.data2 == HIR_NONE
+}
+
+fn is_open_end_subslice(hir: TypedHir, s: PlaceStep) -> bool {
+    if s.kind != PROJ_SUBSLICE || s.sym_or_local == HIR_NONE || hir_i64(s.sym_or_local) >= hir.exprs.len() {
+        return false
+    }
+    let se = hir.exprs.index_get(hir_i64(s.sym_or_local))
+    return se.data2 == HIR_NONE
+}
+
+fn subslice_step_overlaps(hir: TypedHir, sub: PlaceStep, other: PlaceStep) -> bool {
+    if is_full_subslice_step(hir, sub) {
+        return other.kind == PROJ_INDEX_CONST || other.kind == PROJ_INDEX_LOCAL ||
+            other.kind == PROJ_INDEX_DYNAMIC || other.kind == PROJ_SUBSLICE
+    }
+    if other.kind == PROJ_INDEX_CONST {
+        let idx = other.const_idx
+        if sub.has_start && idx < sub.start_idx { return false }
+        if sub.has_end && idx >= sub.end_idx { return false }
+        if sub.has_start && sub.has_end {
+            return sub.start_idx < sub.end_idx
+        }
+        if sub.has_start && is_open_end_subslice(hir, sub) {
+            return true
+        }
+        return false
+    }
+    if other.kind == PROJ_SUBSLICE {
+        if is_full_subslice_step(hir, other) { return true }
+        if sub.has_start && sub.has_end && sub.start_idx >= sub.end_idx { return false }
+        if other.has_start && other.has_end && other.start_idx >= other.end_idx { return false }
+        if sub.has_start && other.has_end && sub.start_idx >= other.end_idx { return false }
+        if other.has_start && sub.has_end && other.start_idx >= sub.end_idx { return false }
+        let sub_known_end = sub.has_end || is_open_end_subslice(hir, sub)
+        let other_known_end = other.has_end || is_open_end_subslice(hir, other)
+        if sub.has_start && other.has_start && sub_known_end && other_known_end { return true }
+        if sub.sym_or_local != HIR_NONE && other.sym_or_local != HIR_NONE &&
+           hir_i64(sub.sym_or_local) < hir.exprs.len() && hir_i64(other.sym_or_local) < hir.exprs.len() {
+            let ea = hir.exprs.index_get(hir_i64(sub.sym_or_local))
+            let eb = hir.exprs.index_get(hir_i64(other.sym_or_local))
+            let start_eq = (ea.data1 == HIR_NONE && eb.data1 == HIR_NONE) ||
+                hir_exprs_structurally_equal(hir, ea.data1, eb.data1, 0)
+            let end_eq = (ea.data2 == HIR_NONE && eb.data2 == HIR_NONE) ||
+                (ea.data3 == eb.data3 && hir_exprs_structurally_equal(hir, ea.data2, eb.data2, 0))
+            return start_eq && end_eq
+        }
+        return false
+    }
+    return false
+}
+
+fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[PlaceStep]) -> LocalId {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return HIR_NONE }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind == HIR_EXPR_LOCAL {
+        return e.data0
+    }
+    if e.kind == HIR_EXPR_FIELD {
+        let root = extract_place_path(hir, e.data0, steps_out)
+        if root == HIR_NONE { return HIR_NONE }
+        steps_out.push(PlaceStep {
+            kind: PROJ_FIELD, sym_or_local: e.data1, const_idx: 0,
+            has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+        })
+        return root
+    }
+    if e.kind == HIR_EXPR_INDEX {
+        let root = extract_place_path(hir, e.data0, steps_out)
+        if root == HIR_NONE { return HIR_NONE }
+        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            let mut has_s = false
+            let mut s_val: i64 = 0
+            if e.data1 == HIR_NONE {
+                has_s = true
+                s_val = 0
+            } else {
+                let (ok_s, vs) = extract_const_int_expr(hir, e.data1)
+                has_s = ok_s
+                s_val = vs
+            }
+            let mut has_e = false
+            let mut e_val: i64 = 0
+            if e.data2 != HIR_NONE {
+                let (ok_e, ve) = extract_const_int_expr(hir, e.data2)
+                if ok_e {
+                    has_e = true
+                    let is_incl = (e.data3 & hir_u32(builtin.to[i64](AST_FLAG_INCLUSIVE))) != 0
+                    e_val = if is_incl { ve + 1 } else { ve }
+                }
+            }
+            steps_out.push(PlaceStep {
+                kind: PROJ_SUBSLICE, sym_or_local: expr_id, const_idx: 0,
+                has_start: has_s, start_idx: s_val, has_end: has_e, end_idx: e_val,
+            })
+        } else if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            let (is_const, cval) = extract_const_int_expr(hir, e.data1)
+            if is_const {
+                steps_out.push(PlaceStep {
+                    kind: PROJ_INDEX_CONST, sym_or_local: HIR_NONE, const_idx: cval,
+                    has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+                })
+            } else {
+                let idx_e = hir.exprs.index_get(hir_i64(e.data1))
+                if idx_e.kind == HIR_EXPR_LOCAL {
+                    steps_out.push(PlaceStep {
+                        kind: PROJ_INDEX_LOCAL, sym_or_local: idx_e.data0, const_idx: 0,
+                        has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+                    })
+                } else {
+                    steps_out.push(PlaceStep {
+                        kind: PROJ_INDEX_DYNAMIC, sym_or_local: e.data1, const_idx: 0,
+                        has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+                    })
+                }
+            }
+        } else {
+            steps_out.push(PlaceStep {
+                kind: PROJ_INDEX_DYNAMIC, sym_or_local: HIR_NONE, const_idx: 0,
+                has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+            })
+        }
+        return root
+    }
+    if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR {
+        let root = extract_place_path(hir, e.data1, steps_out)
+        if root == HIR_NONE { return HIR_NONE }
+        steps_out.push(PlaceStep {
+            kind: PROJ_DEREF, sym_or_local: HIR_NONE, const_idx: 0,
+            has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+        })
+        return root
+    }
+    return HIR_NONE
+}
+
+fn loaned_places_overlap(hir: TypedHir, a: LoanedPlace, b: LoanedPlace, steps: DomainVec[PlaceStep]) -> bool {
+    if a.root_local == HIR_NONE || b.root_local == HIR_NONE || a.root_local != b.root_local {
+        return false
+    }
+    let min_len = if a.step_len < b.step_len { a.step_len } else { b.step_len }
+    let mut k: i64 = 0
+    while k < min_len {
+        let sa = steps.index_get(a.step_start + k)
+        let sb = steps.index_get(b.step_start + k)
+        if sa.kind == PROJ_FIELD && sb.kind == PROJ_FIELD {
+            if sa.sym_or_local != sb.sym_or_local { return false }
+        } else if sa.kind == PROJ_INDEX_CONST && sb.kind == PROJ_INDEX_CONST {
+            if sa.const_idx != sb.const_idx { return false }
+        } else if sa.kind == PROJ_INDEX_LOCAL && sb.kind == PROJ_INDEX_LOCAL {
+            // Two runtime indices may have the same value even when their locals differ.
+            // Only constant indices can prove disjointness here.
+        } else if sa.kind == PROJ_INDEX_DYNAMIC && sb.kind == PROJ_INDEX_DYNAMIC {
+            // Runtime index expressions are conservatively overlapping. Structural
+            // equality is useful for diagnostics, but inequality cannot prove safety.
+        } else if sa.kind == PROJ_INDEX_LOCAL || sa.kind == PROJ_INDEX_DYNAMIC ||
+                  sb.kind == PROJ_INDEX_LOCAL || sb.kind == PROJ_INDEX_DYNAMIC {
+            // A runtime index may equal a constant or another runtime index.
+        } else if sa.kind == PROJ_SUBSLICE {
+            if !subslice_step_overlaps(hir, sa, sb) { return false }
+        } else if sb.kind == PROJ_SUBSLICE {
+            if !subslice_step_overlaps(hir, sb, sa) { return false }
+        } else if sa.kind == PROJ_DEREF && sb.kind == PROJ_DEREF {
+            // Same deref step; continue comparing inner projections.
+        } else {
+            return false
+        }
+        k += 1
+    }
+    return true
+}
+
+fn call_receiver_is_mut_self(hir: TypedHir, e: HirExpr) -> bool {
+    if e.kind != HIR_EXPR_METHOD_CALL { return false }
+    if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+        if e.data3 != HIR_NONE && hir_i64(e.data3) < hir.trait_methods.len() {
+            let tm = hir.trait_methods.index_get(hir_i64(e.data3))
+            return tm.has_self && tm.is_mut_self
+        }
+        return false
+    }
+    if (e.flags & HIR_EFLAG_BUILTIN) == 0 && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+        let cfn = hir.funcs.index_get(hir_i64(e.data0))
+        if cfn.param_len > 0 && hir_i64(cfn.param_start) < hir.params.len() {
+            let p0 = hir.params.index_get(hir_i64(cfn.param_start))
+            return p0.is_self && p0.is_mut
+        }
+    }
+    return false
+}
+
+fn check_closure_against_loaned_places(hir: TypedHir, span: AstSpan, cid: u32,
+                                       loaned: DomainVec[LoanedPlace]) -> void {
+    if cid == HIR_NONE { return }
+    let mut mi: i64 = 0
+    while mi < loaned.len() {
+        let loaned_lid = loaned.index_get(mi).root_local
+        let mut seen = false
+        let mut prev: i64 = 0
+        while prev < mi {
+            if loaned.index_get(prev).root_local == loaned_lid {
+                seen = true
+                break
+            }
+            prev += 1
+        }
+        if !seen {
+            let (captured, _bm, _mv) = closure_captures_local(hir, cid, loaned_lid)
+            if captured {
+                let lname = if hir_i64(loaned_lid) < hir.locals.len() {
+                    hir.pool.sym_text(hir.locals.index_get(hir_i64(loaned_lid)).name_sym)
+                } else { "value" }
+                hir.diags.error("E0944", span,
+                    "`CALLBACK_ARGUMENT_LOAN` violation: callback captures `" + lname +
+                    "` while it is exclusively loaned as `mut` argument in the same call")
+            }
+        }
+        mi += 1
+    }
+}
+
+fn check_call_exclusive_loans(hir: TypedHir, e: HirExpr, a_start: i64, a_len: i64) -> void {
+    let loaned = DomainVec[LoanedPlace].with_capacity(4)
+    defer loaned.destroy()
+    let steps = DomainVec[PlaceStep].with_capacity(8)
+    defer steps.destroy()
+
+    let mut_self = call_receiver_is_mut_self(hir, e)
+    let mut i: i64 = 0
+    while i < a_len {
+        let ae_id = hir.extra_u32.index_get(a_start + i)
+        if ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
+            let ae = hir.exprs.index_get(hir_i64(ae_id))
+            let is_mut_loan = (ae.flags & HIR_EFLAG_MUT_ARG) != 0 || (i == 0 && mut_self)
+            if is_mut_loan {
+                let step_start = steps.len()
+                let root = extract_place_path(hir, ae_id, steps)
+                if root != HIR_NONE {
+                    loaned.push(LoanedPlace {
+                        root_local: root,
+                        step_start: step_start,
+                        step_len: steps.len() - step_start,
+                    })
+                }
+            }
+        }
+        i += 1
+    }
+
+    if loaned.len() == 0 { return }
+
+    // An explicit move of a place cannot coexist with a mutable loan of that
+    // place in the same call. This includes `touch(mut h, move h)`.
+    i = 0
+    while i < a_len {
+        let ae_id = hir.extra_u32.index_get(a_start + i)
+        if ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
+            let ae = hir.exprs.index_get(hir_i64(ae_id))
+            if (ae.flags & HIR_EFLAG_MOVE) != 0 {
+                let move_start = steps.len()
+                let move_root = extract_place_path(hir, ae_id, steps)
+                if move_root != HIR_NONE {
+                    let moved = LoanedPlace {
+                        root_local: move_root,
+                        step_start: move_start,
+                        step_len: steps.len() - move_start,
+                    }
+                    let mut li: i64 = 0
+                    while li < loaned.len() {
+                        if loaned_places_overlap(hir, loaned.index_get(li), moved, steps) {
+                            hir.diags.error("E0944", e.span,
+                                "cannot move a place while it is mutably loaned in the same call")
+                            break
+                        }
+                        li += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    // 1. Pairwise exclusive `mut` argument overlap check (locals, field projections, known-overlapping index projections).
+    let mut j: i64 = 0
+    while j < loaned.len() {
+        let lp_j = loaned.index_get(j)
+        let mut k: i64 = j + 1
+        while k < loaned.len() {
+            let lp_k = loaned.index_get(k)
+            if loaned_places_overlap(hir, lp_j, lp_k, steps) {
+                let lname = if hir_i64(lp_j.root_local) < hir.locals.len() {
+                    hir.pool.sym_text(hir.locals.index_get(hir_i64(lp_j.root_local)).name_sym)
+                } else { "value" }
+                hir.diags.error("E0944", e.span,
+                    "overlapping exclusive `mut` arguments borrow `" + lname +
+                    "` more than once in the same call")
+            }
+            k += 1
+        }
+        j += 1
+    }
+
+    // 2. Check every closure argument (including wrapped block/branch/match closures) against loaned root locals.
+    let cids = DomainVec[u32].with_capacity(4)
+    defer cids.destroy()
+    i = 0
+    while i < a_len {
+        let ae_id = hir.extra_u32.index_get(a_start + i)
+        collect_closure_ids_for_expr_b(hir, ae_id, cids, 0)
+        i += 1
+    }
+
+    // 3. For indirect calls, also check if the invoked closure expression captures a `mut` loaned root local.
+    if e.kind == HIR_EXPR_INDIRECT_CALL {
+        collect_closure_ids_for_expr_b(hir, e.data0, cids, 0)
+    }
+
+    let mut ci_idx: i64 = 0
+    while ci_idx < cids.len() {
+        check_closure_against_loaned_places(hir, e.span, cids.index_get(ci_idx), loaned)
+        ci_idx += 1
+    }
 }
 
 fn closure_captures_local(hir: TypedHir, closure_id: u32, target_lid: LocalId) -> (bool, bool, bool) {
     // Returns (captured, by_mut, is_consumed_or_move)
     if closure_id == HIR_NONE || target_lid == HIR_NONE { return (false, false, false) }
+    if hir_i64(closure_id) >= hir.closures.len() { return (false, false, false) }
     let ci = hir.closures.index_get(hir_i64(closure_id))
     let mut i: i64 = 0
-    while i < hir_i64(ci.capture_len) {
+    while i < hir_i64(ci.capture_len) && hir_i64(ci.capture_start) + i < hir.captures.len() {
         let cap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
         if cap.local_id == target_lid {
             return (true, cap.by_mut, cap.by_move || cap.is_consumed)
@@ -426,40 +963,36 @@ fn bs_note_arena_guard(mut bs: BorrowState) -> BorrowState {
     return bs
 }
 
-fn hir_resolved_fn_qualified_name(hir: TypedHir, fid: u32) -> String {
-    if fid == HIR_NONE || hir_i64(fid) >= hir.funcs.len() { return "" }
-    let f = hir.funcs.index_get(hir_i64(fid))
-    let fname = hir.pool.sym_text(f.name_sym)
-    if f.owner_type_id != HIR_NONE && !contains(fname, ".") {
-        let oname = hir.pool.sym_text(hir.pool.type_row(f.owner_type_id).name_sym)
-        if !str_eq(oname, "") { return oname + "." + fname }
+fn hir_resolved_callee_name(hir: TypedHir, e: HirExpr) -> String {
+    if e.kind != HIR_EXPR_CALL && e.kind != HIR_EXPR_METHOD_CALL { return "" }
+    if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+        if e.data3 == HIR_NONE { return "" }
+        return hir.pool.sym_text(e.data3)
     }
-    return fname
-}
-
-fn hir_call_callee_name(hir: TypedHir, e: HirExpr) -> String {
-    if e.kind == HIR_EXPR_METHOD_CALL {
-        if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
-            if e.data3 != HIR_NONE && hir_i64(e.data3) < hir.trait_methods.len() {
-                return hir.pool.sym_text(hir.trait_methods.index_get(hir_i64(e.data3)).name_sym)
-            }
-            return ""
+    if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+        if e.data3 == HIR_NONE || hir_i64(e.data3) >= hir.trait_methods.len() { return "" }
+        return hir.pool.sym_text(hir.trait_methods.index_get(hir_i64(e.data3)).name_sym)
+    }
+    if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.funcs.len() { return "" }
+    let cfn = hir.funcs.index_get(hir_i64(e.data0))
+    let fn_name = hir.pool.sym_text(cfn.name_sym)
+    if cfn.owner_type_id != HIR_NONE {
+        let oname = hir.pool.sym_text(hir.pool.type_row(cfn.owner_type_id).name_sym)
+        if !str_eq(oname, "") && !starts_with(fn_name, oname + ".") {
+            return oname + "." + fn_name
         }
-        return hir_resolved_fn_qualified_name(hir, e.data0)
     }
-    if e.kind == HIR_EXPR_CALL {
-        return hir_resolved_fn_qualified_name(hir, e.data0)
-    }
-    return ""
+    return fn_name
 }
 
 fn hir_expr_is_unbounded_arena_call(hir: TypedHir, expr_id: ExprId) -> bool {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return false }
     let e = hir.exprs.index_get(hir_i64(expr_id))
     if e.kind != HIR_EXPR_CALL && e.kind != HIR_EXPR_METHOD_CALL { return false }
-    let cname = hir_call_callee_name(hir, e)
-    return str_eq(cname, "ArenaMgr.unbounded") || str_eq(cname, "ArenaMgr.default") ||
-        hir_str_ends_with(cname, ".ArenaMgr.unbounded") || hir_str_ends_with(cname, ".ArenaMgr.default")
+    let fname = hir_resolved_callee_name(hir, e)
+    if str_eq(fname, "") { return false }
+    return str_eq(fname, "ArenaMgr.unbounded") || str_eq(fname, "ArenaMgr.default") ||
+        hir_str_ends_with(fname, ".ArenaMgr.unbounded") || hir_str_ends_with(fname, ".ArenaMgr.default")
 }
 
 // ── Borrow / Move-Flow Expression Walker ──────────────────────────────────────
@@ -698,13 +1231,20 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
         // `CALLBACK_ARGUMENT_LOAN` check for `Field.read(root, cb)` and `Field.write(root, cb)`!
         if (fop == HIR_FOP_READ || fop == HIR_FOP_WRITE) && root_row.kind == HIR_EXPR_LOCAL && arg_e != HIR_NONE {
             let root_lid = root_row.data0
-            let cid = find_closure_id_for_expr_b(hir, arg_e)
-            let (captured, by_mut, by_move) = closure_captures_local(hir, cid, root_lid)
-            if captured && (by_mut || by_move || fop == HIR_FOP_WRITE) {
-                let rname = hir.pool.sym_text(hir.locals.index_get(hir_i64(root_lid)).name_sym)
-                hir.diags.error("E0944", e.span,
-                    "`CALLBACK_ARGUMENT_LOAN` violation: callback cannot capture `" + rname +
-                    "` while it is loaned to `Field." + (if fop == HIR_FOP_READ { "read" } else { "write" }) + "`")
+            let fop_cids = DomainVec[u32].with_capacity(2)
+            defer fop_cids.destroy()
+            collect_closure_ids_for_expr_b(hir, arg_e, fop_cids, 0)
+            let mut fci: i64 = 0
+            while fci < fop_cids.len() {
+                let (captured, by_mut, by_move) = closure_captures_local(hir, fop_cids.index_get(fci), root_lid)
+                if captured && (by_mut || by_move || fop == HIR_FOP_WRITE) {
+                    let rname = hir.pool.sym_text(hir.locals.index_get(hir_i64(root_lid)).name_sym)
+                    hir.diags.error("E0944", e.span,
+                        "`CALLBACK_ARGUMENT_LOAN` violation: callback cannot capture `" + rname +
+                        "` while it is loaned to `Field." + (if fop == HIR_FOP_READ { "read" } else { "write" }) + "`")
+                    break
+                }
+                fci += 1
             }
         }
         if arg_e != HIR_NONE {
@@ -716,88 +1256,44 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         let a_start = hir_i64(e.data1)
         let a_len = hir_i64(e.data2)
-        let callee_name = hir_call_callee_name(hir, e)
-        if hir_is_arena_guard_call(callee_name) {
-            bs = bs_note_arena_guard(bs)
-        } else if hir_is_arena_alloc_call(callee_name) {
-            bs = bs_note_arena_alloc(bs)
+        let callee_name = hir_resolved_callee_name(hir, e)
+        if !str_eq(callee_name, "") {
+            if hir_is_arena_guard_call(callee_name) {
+                bs = bs_note_arena_guard(bs)
+            } else if hir_is_arena_alloc_call(callee_name) {
+                bs = bs_note_arena_alloc(bs)
+            }
         }
-        // Collect `mut` loaned local arguments for `CALLBACK_ARGUMENT_LOAN` exclusivity!
-        let mut_loaned = DomainVec[LocalId].with_capacity(4)
-        defer mut_loaned.destroy()
+        check_call_exclusive_loans(hir, e, a_start, a_len)
         let mut i: i64 = 0
         while i < a_len {
             let ae_id = hir.extra_u32.index_get(a_start + i)
-            let ae = hir.exprs.index_get(hir_i64(ae_id))
-            if (ae.flags & HIR_EFLAG_MUT_ARG) != 0 && ae.kind == HIR_EXPR_LOCAL {
-                mut_loaned.push(ae.data0)
-            }
-            i += 1
-        }
-        // Check every closure argument against every `mut` loaned local in the same call!
-        if mut_loaned.len() > 0 {
-            i = 0
-            while i < a_len {
-                let ae_id = hir.extra_u32.index_get(a_start + i)
-                let cid = find_closure_id_for_expr_b(hir, ae_id)
-                if cid != HIR_NONE {
-                    let mut mi: i64 = 0
-                    while mi < mut_loaned.len() {
-                        let loaned_lid = mut_loaned.index_get(mi)
-                        let (captured, _bm, _mv) = closure_captures_local(hir, cid, loaned_lid)
-                        if captured {
-                            let lname = hir.pool.sym_text(hir.locals.index_get(hir_i64(loaned_lid)).name_sym)
-                            hir.diags.error("E0944", e.span,
-                                "`CALLBACK_ARGUMENT_LOAN` violation: callback captures `" + lname +
-                                "` while it is exclusively loaned as `mut` argument in the same call")
-                        }
-                        mi += 1
-                    }
-                }
-                i += 1
-            }
-        }
-        let has_callee = e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len()
-        i = 0
-        while i < a_len {
-            let ae_id = hir.extra_u32.index_get(a_start + i)
-            let ae = hir.exprs.index_get(hir_i64(ae_id))
-            let is_mut = (ae.flags & HIR_EFLAG_MUT_ARG) != 0
-            let is_explicit_move = (ae.flags & HIR_EFLAG_MOVE) != 0
-            let mut param_is_move = false
-            if (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE && i == 0 &&
-               str_eq(hir.pool.sym_text(e.data3), "drop") {
-                param_is_move = true
-            } else if has_callee {
-                let cfn = hir.funcs.index_get(hir_i64(e.data0))
-                if i < hir_i64(cfn.param_len) {
-                    param_is_move = hir.params.index_get(hir_i64(cfn.param_start) + i).is_move
-                }
-                let cname = hir.pool.sym_text(cfn.name_sym)
-                if i == 0 && (str_eq(cname, "drop") || starts_with(cname, "drop$m$") || contains(cname, ".drop$m$")) {
-                    param_is_move = true
-                }
-            }
-            bs = borrow_check_expr(hir, bs, ae_id, !is_mut && (is_explicit_move || param_is_move))
+            let consume = call_arg_should_consume(hir, e, i, ae_id)
+            bs = borrow_check_expr(hir, bs, ae_id, consume)
             i += 1
         }
         return bs
     }
 
     if e.kind == HIR_EXPR_INDIRECT_CALL {
-        let callee_lid = e.data3
         let a_start = hir_i64(e.data1)
         let a_len = hir_i64(e.data2)
-        // Check `once fn` consumption vs repeatable `fn` / `mut fn`!
-        if callee_lid != HIR_NONE {
-            let is_once = is_once_fn_local(hir, callee_lid)
-            bs = borrow_use_local(hir, bs, callee_lid, e.span, is_once, false)
+        // Check `once fn` consumption vs repeatable `fn` / `mut fn`, and always walk non-local callees.
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+            let ce = hir.exprs.index_get(hir_i64(e.data0))
+            if ce.kind == HIR_EXPR_LOCAL {
+                let is_once = is_once_fn_local(hir, ce.data0)
+                bs = borrow_use_local(hir, bs, ce.data0, e.span, is_once, false)
+            } else {
+                bs = borrow_check_expr(hir, bs, e.data0, is_once_fn_expr(hir, e.data0))
+            }
         }
+        check_call_exclusive_loans(hir, e, a_start, a_len)
         let mut i: i64 = 0
         while i < a_len {
             let ae_id = hir.extra_u32.index_get(a_start + i)
-            let ae = hir.exprs.index_get(hir_i64(ae_id))
-            bs = borrow_check_expr(hir, bs, ae_id, (ae.flags & HIR_EFLAG_MOVE) != 0)
+            let consume = call_arg_should_consume(hir, e, i, ae_id)
+            bs = borrow_check_expr(hir, bs, ae_id, consume)
             i += 1
         }
         return bs
@@ -926,12 +1422,70 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
     return bs
 }
 
-fn find_closure_id_for_expr_b(hir: TypedHir, expr_id: ExprId) -> u32 {
-    if expr_id == HIR_NONE { return HIR_NONE }
+fn push_unique_closure_id_b(out: DomainVec[u32], cid: u32) -> void {
+    if cid == HIR_NONE { return }
+    let mut i: i64 = 0
+    while i < out.len() {
+        if out.index_get(i) == cid { return }
+        i += 1
+    }
+    out.push(cid)
+}
+
+fn collect_closure_ids_for_expr_b(hir: TypedHir, expr_id: ExprId, out: DomainVec[u32], depth: i64) -> void {
+    if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
     let e = hir.exprs.index_get(hir_i64(expr_id))
-    if e.kind == HIR_EXPR_CLOSURE { return e.data0 }
-    if e.kind == HIR_EXPR_LOCAL { return hir.locals.index_get(hir_i64(e.data0)).closure_id }
-    return HIR_NONE
+    if e.kind == HIR_EXPR_CLOSURE {
+        push_unique_closure_id_b(out, e.data0)
+        return
+    }
+    if e.kind == HIR_EXPR_LOCAL {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.locals.len() {
+            let lcid = hir.locals.index_get(hir_i64(e.data0)).closure_id
+            if lcid != HIR_NONE {
+                push_unique_closure_id_b(out, lcid)
+                return
+            }
+        }
+    } else if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.blocks.len() {
+            collect_closure_ids_for_expr_b(hir, hir.blocks.index_get(hir_i64(e.data0)).tail_expr, out, depth + 1)
+        }
+        return
+    } else if e.kind == HIR_EXPR_IF {
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.blocks.len() {
+            collect_closure_ids_for_expr_b(hir, hir.blocks.index_get(hir_i64(e.data1)).tail_expr, out, depth + 1)
+        }
+        if e.data2 != HIR_NONE {
+            collect_closure_ids_for_expr_b(hir, e.data2, out, depth + 1)
+        }
+        return
+    } else if e.kind == HIR_EXPR_MATCH {
+        let a_start = hir_i64(e.data1)
+        let a_len = hir_i64(e.data2)
+        let mut i: i64 = 0
+        while i < a_len {
+            let body_idx = a_start + i * 3 + 2
+            if body_idx >= 0 && body_idx < hir.extra_u32.len() {
+                collect_closure_ids_for_expr_b(hir, hir.extra_u32.index_get(body_idx), out, depth + 1)
+            }
+            i += 1
+        }
+        return
+    } else if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+        collect_closure_ids_for_expr_b(hir, e.data0, out, depth + 1)
+        collect_closure_ids_for_expr_b(hir, e.data1, out, depth + 1)
+        return
+    } else if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_TRY {
+        collect_closure_ids_for_expr_b(hir, e.data0, out, depth + 1)
+        return
+    }
+    if e.type_id != HIR_NONE {
+        let tr = hir.pool.type_row(e.type_id)
+        if tr.kind == HIR_TY_CLOSURE && tr.second != HIR_NONE {
+            push_unique_closure_id_b(out, tr.second)
+        }
+    }
 }
 
 // ── Statement & Block Borrow/Drop/TLS Checking ────────────────────────────────

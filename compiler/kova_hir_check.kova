@@ -21,6 +21,280 @@ import stage1.abi_flags.{
 }
 import stage1.storage.vec.{DomainVec}
 
+struct AssignPlaceInfo {
+    writable: bool,
+    capture_local_id: LocalId,
+    diag_msg: String,
+    via_readonly_indir: bool,
+    via_frozen_ref: bool,
+    readonly_msg: String,
+}
+
+fn assign_place_ok_no_capture() -> AssignPlaceInfo {
+    return AssignPlaceInfo {
+        writable: true,
+        capture_local_id: HIR_NONE,
+        diag_msg: "",
+        via_readonly_indir: false,
+        via_frozen_ref: false,
+        readonly_msg: "",
+    }
+}
+
+fn assign_place_err(msg: String) -> AssignPlaceInfo {
+    return AssignPlaceInfo {
+        writable: false,
+        capture_local_id: HIR_NONE,
+        diag_msg: msg,
+        via_readonly_indir: false,
+        via_frozen_ref: false,
+        readonly_msg: "",
+    }
+}
+
+fn step_deref_place(base: AssignPlaceInfo, ptr_or_ref_row: HirTypeRow) -> AssignPlaceInfo {
+    if ptr_or_ref_row.kind == HIR_TY_PTR_MUT {
+        if base.via_frozen_ref {
+            let msg = if !str_eq(base.readonly_msg, "") { base.readonly_msg } else { "cannot assign through frozen reference" }
+            return AssignPlaceInfo {
+                writable: false,
+                capture_local_id: HIR_NONE,
+                diag_msg: msg,
+                via_readonly_indir: true,
+                via_frozen_ref: true,
+                readonly_msg: msg,
+            }
+        }
+        return assign_place_ok_no_capture()
+    }
+    if ptr_or_ref_row.kind == HIR_TY_PTR {
+        let msg = if base.via_readonly_indir && !str_eq(base.readonly_msg, "") { base.readonly_msg } else { "cannot assign through immutable pointer" }
+        return AssignPlaceInfo {
+            writable: false,
+            capture_local_id: HIR_NONE,
+            diag_msg: msg,
+            via_readonly_indir: true,
+            via_frozen_ref: base.via_frozen_ref,
+            readonly_msg: msg,
+        }
+    }
+    if ptr_or_ref_row.kind == HIR_TY_REF {
+        if ptr_or_ref_row.tag_bits == HIR_REF_FROZEN {
+            let msg = if base.via_frozen_ref && !str_eq(base.readonly_msg, "") { base.readonly_msg } else { "cannot assign through frozen reference" }
+            return AssignPlaceInfo {
+                writable: false,
+                capture_local_id: HIR_NONE,
+                diag_msg: msg,
+                via_readonly_indir: true,
+                via_frozen_ref: true,
+                readonly_msg: msg,
+            }
+        }
+        if ptr_or_ref_row.tag_bits == HIR_REF_MUT || ptr_or_ref_row.tag_bits == HIR_REF_SCOPED_MUT {
+            if base.via_readonly_indir {
+                let msg = if !str_eq(base.readonly_msg, "") { base.readonly_msg } else { "cannot assign through immutable reference" }
+                return AssignPlaceInfo {
+                    writable: false,
+                    capture_local_id: HIR_NONE,
+                    diag_msg: msg,
+                    via_readonly_indir: true,
+                    via_frozen_ref: base.via_frozen_ref,
+                    readonly_msg: msg,
+                }
+            }
+            return assign_place_ok_no_capture()
+        }
+        let msg = if base.via_readonly_indir && !str_eq(base.readonly_msg, "") { base.readonly_msg } else { "cannot assign through immutable reference" }
+        return AssignPlaceInfo {
+            writable: false,
+            capture_local_id: HIR_NONE,
+            diag_msg: msg,
+            via_readonly_indir: true,
+            via_frozen_ref: base.via_frozen_ref,
+            readonly_msg: msg,
+        }
+    }
+    return base
+}
+
+fn apply_assign_deref_chain(hir: TypedHir, base: AssignPlaceInfo, tid: TypeId) -> (TypeId, bool, AssignPlaceInfo) {
+    let mut cur_ty = tid
+    let mut cur_place = base
+    let mut crossed = false
+    while cur_ty != HIR_NONE {
+        let r = hir.pool.type_row(cur_ty)
+        if r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_PTR || r.kind == HIR_TY_REF {
+            crossed = true
+            cur_place = step_deref_place(cur_place, r)
+            cur_ty = r.first
+        } else {
+            break
+        }
+    }
+    return (cur_ty, crossed, cur_place)
+}
+
+fn lookup_scope_entry_by_local_id(st: FnCheckState, lid: LocalId) -> Option[ScopeEntry] {
+    if lid == HIR_NONE { return None }
+    let mut i = st.scopes.len()
+    while i > 0 {
+        i -= 1
+        let e = st.scopes.index_get(i)
+        if e.local_id == lid {
+            return Some(e)
+        }
+    }
+    return None
+}
+
+fn analyze_assign_place(hir: TypedHir, eid: ExprId) -> AssignPlaceInfo {
+    if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() {
+        return assign_place_ok_no_capture()
+    }
+    let ex = hir.exprs.index_get(hir_i64(eid))
+    if ex.kind == HIR_EXPR_ERROR || ex.type_id == HIR_TID_ERROR {
+        return assign_place_ok_no_capture()
+    }
+
+    if ex.kind == HIR_EXPR_LOCAL {
+        if ex.data0 == HIR_NONE || hir_i64(ex.data0) >= hir.locals.len() {
+            return assign_place_ok_no_capture()
+        }
+        let loc = hir.locals.index_get(hir_i64(ex.data0))
+        if !loc.is_mut {
+            return assign_place_err("cannot assign to immutable `" + hir.pool.sym_text(loc.name_sym) + "`; help: add 'mut' to binding")
+        }
+        return AssignPlaceInfo {
+            writable: true,
+            capture_local_id: ex.data0,
+            diag_msg: "",
+            via_readonly_indir: false,
+            via_frozen_ref: false,
+            readonly_msg: "",
+        }
+    }
+
+    if ex.kind == HIR_EXPR_GLOBAL {
+        if ex.data0 == HIR_NONE || hir_i64(ex.data0) >= hir.globals.len() {
+            return assign_place_err("cannot assign to non-mutable place")
+        }
+        let g = hir.globals.index_get(hir_i64(ex.data0))
+        if g.is_const {
+            return assign_place_err("cannot assign to immutable constant `" + hir.pool.sym_text(g.name_sym) + "`")
+        }
+        return assign_place_ok_no_capture()
+    }
+
+    if ex.kind == HIR_EXPR_UNARY && hir_i64(ex.data0) == TOK_STAR {
+        let inner_id = ex.data1
+        if inner_id == HIR_NONE || hir_i64(inner_id) >= hir.exprs.len() {
+            return assign_place_err("cannot assign through non-mutable dereference")
+        }
+        let inner = hir.exprs.index_get(hir_i64(inner_id))
+        if inner.kind == HIR_EXPR_ERROR || inner.type_id == HIR_TID_ERROR {
+            return assign_place_ok_no_capture()
+        }
+        let inner_place = analyze_assign_place(hir, inner_id)
+        let irow = hir.pool.type_row(inner.type_id)
+        if irow.kind == HIR_TY_PTR_MUT || irow.kind == HIR_TY_PTR || irow.kind == HIR_TY_REF {
+            return step_deref_place(inner_place, irow)
+        }
+        return AssignPlaceInfo {
+            writable: false,
+            capture_local_id: HIR_NONE,
+            diag_msg: "cannot assign through non-mutable dereference",
+            via_readonly_indir: inner_place.via_readonly_indir,
+            via_frozen_ref: inner_place.via_frozen_ref,
+            readonly_msg: inner_place.readonly_msg,
+        }
+    }
+
+    if ex.kind == HIR_EXPR_FIELD {
+        let recv_id = ex.data0
+        if recv_id == HIR_NONE || hir_i64(recv_id) >= hir.exprs.len() {
+            return assign_place_err("cannot assign to field of non-mutable place")
+        }
+        let recv = hir.exprs.index_get(hir_i64(recv_id))
+        if recv.kind == HIR_EXPR_ERROR || recv.type_id == HIR_TID_ERROR {
+            return assign_place_ok_no_capture()
+        }
+        let recv_place = analyze_assign_place(hir, recv_id)
+        let (_inner_ty, _crossed, after_deref) = apply_assign_deref_chain(hir, recv_place, recv.type_id)
+        return after_deref
+    }
+
+    if ex.kind == HIR_EXPR_INDEX {
+        let base_id = ex.data0
+        if base_id == HIR_NONE || hir_i64(base_id) >= hir.exprs.len() {
+            if (ex.flags & HIR_EFLAG_SUBSLICE) != 0 {
+                return assign_place_err("cannot assign to subslice expression")
+            }
+            return assign_place_err("cannot assign to indexed non-mutable place")
+        }
+        let base = hir.exprs.index_get(hir_i64(base_id))
+        if base.kind == HIR_EXPR_ERROR || base.type_id == HIR_TID_ERROR {
+            if (ex.flags & HIR_EFLAG_SUBSLICE) != 0 {
+                return assign_place_err("cannot assign to subslice expression")
+            }
+            return assign_place_ok_no_capture()
+        }
+        let base_place = analyze_assign_place(hir, base_id)
+        let (target_ty, _crossed, cur_place) = apply_assign_deref_chain(hir, base_place, base.type_id)
+        if (ex.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            return AssignPlaceInfo {
+                writable: false,
+                capture_local_id: HIR_NONE,
+                diag_msg: "cannot assign to subslice expression",
+                via_readonly_indir: cur_place.via_readonly_indir,
+                via_frozen_ref: cur_place.via_frozen_ref,
+                readonly_msg: cur_place.readonly_msg,
+            }
+        }
+        let target_row = hir.pool.type_row(target_ty)
+        if target_row.kind == HIR_TY_SLICE_MUT {
+            if cur_place.via_readonly_indir {
+                let msg = if !str_eq(cur_place.readonly_msg, "") { cur_place.readonly_msg } else { "cannot assign through immutable reference" }
+                return AssignPlaceInfo {
+                    writable: false,
+                    capture_local_id: HIR_NONE,
+                    diag_msg: msg,
+                    via_readonly_indir: true,
+                    via_frozen_ref: cur_place.via_frozen_ref,
+                    readonly_msg: msg,
+                }
+            }
+            return assign_place_ok_no_capture()
+        }
+        if target_row.kind == HIR_TY_SLICE {
+            let msg = "cannot assign to element of read-only slice"
+            let ro_msg = if cur_place.via_readonly_indir && !str_eq(cur_place.readonly_msg, "") { cur_place.readonly_msg } else { msg }
+            return AssignPlaceInfo {
+                writable: false,
+                capture_local_id: HIR_NONE,
+                diag_msg: msg,
+                via_readonly_indir: true,
+                via_frozen_ref: cur_place.via_frozen_ref,
+                readonly_msg: ro_msg,
+            }
+        }
+        if target_row.kind == HIR_TY_STRING {
+            let msg = "cannot assign to element of immutable string"
+            let ro_msg = if cur_place.via_readonly_indir && !str_eq(cur_place.readonly_msg, "") { cur_place.readonly_msg } else { msg }
+            return AssignPlaceInfo {
+                writable: false,
+                capture_local_id: HIR_NONE,
+                diag_msg: msg,
+                via_readonly_indir: true,
+                via_frozen_ref: cur_place.via_frozen_ref,
+                readonly_msg: ro_msg,
+            }
+        }
+        return cur_place
+    }
+
+    return assign_place_err("cannot assign to non-mutable expression")
+}
+
 fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
               ctx: HirResolveContext, mut st: FnCheckState, stmt_id: u32) -> (StmtId, TypeId, FnCheckState) {
     let sn = arena.node(stmt_id)
@@ -84,13 +358,12 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
     if sn.kind == AST_STMT_ASSIGN {
         let (lhs_e, st1) = check_expr(arena, stream_opt, hir, ctx, st, sn.data1, HIR_NONE)
         let lhs_row = hir.exprs.index_get(hir_i64(lhs_e))
-        // Record mutable capture if assigning to an outer variable from inside a closure!
-        if lhs_row.kind == HIR_EXPR_LOCAL {
-            let loc = hir.locals.index_get(hir_i64(lhs_row.data0))
-            if !loc.is_mut {
-                hir.diags.error("E0203", sn.span, "cannot assign to immutable `" + hir.pool.sym_text(loc.name_sym) + "`; help: add 'mut' to binding")
-            }
-            if let Some(ent) = st1.lookup_local(hir.pool.sym_text(loc.name_sym)) {
+        // Validate projected assignment place writability and upgrade outer local captures by LocalId.
+        let place = analyze_assign_place(hir, lhs_e)
+        if !place.writable {
+            hir.diags.error("E0203", sn.span, place.diag_msg)
+        } else if place.capture_local_id != HIR_NONE {
+            if let Some(ent) = lookup_scope_entry_by_local_id(st1, place.capture_local_id) {
                 if ent.closure_level < st1.closure_level {
                     st1.record_capture(hir, ent, true, false)
                 }
@@ -104,7 +377,9 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 "assignment type mismatch: `" + hir.pool.canonical_type_key(lhs_row.type_id) +
                 "` vs `" + hir.pool.canonical_type_key(rhs_ty) + "`")
         }
-        if lhs_row.kind == HIR_EXPR_FIELD || lhs_row.kind == HIR_EXPR_GLOBAL {
+        if lhs_row.kind == HIR_EXPR_FIELD || lhs_row.kind == HIR_EXPR_GLOBAL ||
+           lhs_row.kind == HIR_EXPR_INDEX ||
+           (lhs_row.kind == HIR_EXPR_UNARY && hir_i64(lhs_row.data0) == TOK_STAR) {
             hir_check_effects_of_escape(hir, rhs_e, sn.span, "stored via assignment")
         }
         let sid = hir.alloc_stmt(HIR_STMT_ASSIGN, 0, HIR_TID_VOID, sn.span, sn.data0, lhs_e, rhs_e, 0)

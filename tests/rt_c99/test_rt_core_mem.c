@@ -41,9 +41,12 @@
 #include <mach/mach.h>
 #endif
 #if !defined(_WIN32)
+#include <limits.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+int64_t keel_rt_wall_timespec_to_ns(struct timespec ts);
 #endif
 void* keel_arena_create(int64_t capacity);
 void keel_arena_destroy(void* arena);
@@ -1131,6 +1134,171 @@ static void test_nested_trap_isolation(void) {
            mixed.inner_result == 0 && mixed.inner_trapped == 1 && mixed.inner_probe.handler_calls == 1);
 }
 
+typedef struct {
+    uintptr_t next_ledger;
+    uintptr_t inner_ledger;
+    uintptr_t observed_after_inner;
+    int64_t return_value;
+    int64_t inner_result;
+    int64_t inner_trapped;
+    bool should_trap;
+    TrapProbe inner_probe;
+} TrapLedgerScene;
+
+typedef struct {
+    uintptr_t prev_ledger;
+    uintptr_t expected_active;
+    uintptr_t seen_before_restore;
+    int calls;
+    keel_cleanup_reason_t reason;
+} TrapLedgerCleanupState;
+
+static int trap_ledger_retain_calls;
+static int trap_ledger_release_calls;
+static uintptr_t trap_ledger_last_released;
+
+static void trap_ledger_test_retain(uintptr_t ledger) {
+    (void)ledger;
+    ++trap_ledger_retain_calls;
+}
+
+static void trap_ledger_test_release(uintptr_t ledger) {
+    ++trap_ledger_release_calls;
+    trap_ledger_last_released = ledger;
+}
+
+static int64_t swap_ledger_body(void* arg) {
+    TrapLedgerScene* scene = arg;
+    (void)keel_mem_ledger_swap(scene->next_ledger);
+    assert(keel_mem_ledger_current() == scene->next_ledger);
+    if (scene->should_trap) keel_trap("ledger trap");
+    return scene->return_value;
+}
+
+static int64_t nested_ledger_outer_body(void* arg) {
+    TrapLedgerScene* scene = arg;
+    (void)keel_mem_ledger_swap(scene->next_ledger);
+    assert(keel_mem_ledger_current() == scene->next_ledger);
+    TrapLedgerScene inner = {
+        .next_ledger = scene->inner_ledger,
+        .should_trap = true,
+    };
+    scene->inner_result = keel_rt_trap_try_call(
+        swap_ledger_body, &inner, isolate_handler, &scene->inner_probe, &scene->inner_trapped);
+    scene->observed_after_inner = keel_mem_ledger_current();
+    assert(scene->inner_result == 0 && scene->inner_trapped == 1);
+    assert(scene->observed_after_inner == scene->next_ledger);
+    keel_trap("outer ledger trap");
+    return 99;
+}
+
+static void trap_ledger_restore_cleanup(void* ctx, keel_cleanup_reason_t reason) {
+    TrapLedgerCleanupState* state = ctx;
+    ++state->calls;
+    state->reason = reason;
+    state->seen_before_restore = keel_mem_ledger_current();
+    (void)keel_mem_ledger_swap(state->prev_ledger);
+    keel_mem_ledger_release(state->expected_active);
+}
+
+static int64_t cleanup_restores_ledger_then_trap(void* arg) {
+    TrapLedgerCleanupState* state = arg;
+    keel_cleanup_node_t cleanup;
+    state->prev_ledger = keel_mem_ledger_swap(state->expected_active);
+    assert(keel_mem_ledger_current() == state->expected_active);
+    keel_cleanup_push(&cleanup, KEEL_CLEANUP_KIND_DEFER, trap_ledger_restore_cleanup, state);
+    keel_trap("cleanup ledger trap");
+    keel_cleanup_pop(&cleanup);
+    return 99;
+}
+
+static void test_trap_ledger_restoration(void) {
+    int sentinel_a = 1, sentinel_b = 2, sentinel_c = 3;
+    const uintptr_t ledger_a = (uintptr_t)&sentinel_a;
+    const uintptr_t ledger_b = (uintptr_t)&sentinel_b;
+    const uintptr_t ledger_c = (uintptr_t)&sentinel_c;
+    const uintptr_t initial = keel_mem_ledger_current();
+    assert(initial == 0);
+
+    trap_ledger_retain_calls = 0;
+    trap_ledger_release_calls = 0;
+    trap_ledger_last_released = 0;
+    keel_mem_ledger_register_lifecycle(trap_ledger_test_retain, trap_ledger_test_release);
+
+    /* 0 -> B -> trap via keel_rt_trap_try_call and keel_rt_isolate_call */
+    TrapLedgerScene zero_scene = {.next_ledger = ledger_b, .should_trap = true};
+    TrapProbe probe = empty_trap_probe;
+    int64_t trapped = -1;
+    assert(keel_rt_trap_try_call(swap_ledger_body, &zero_scene, isolate_handler, &probe, &trapped) == 0);
+    assert(trapped == 1 && probe.handler_calls == 1 && keel_mem_ledger_current() == 0);
+
+    int64_t iso_result = -1;
+    keel_trap_info_t info = {0};
+    assert(!keel_rt_isolate_call(swap_ledger_body, &zero_scene, NULL, NULL, &iso_result, &info));
+    assert(iso_result == 0 && info.kind == KEEL_TRAP_KIND_RUNTIME && keel_mem_ledger_current() == 0);
+
+    /* A -> B -> trap via keel_rt_trap_try_call and keel_rt_isolate_call */
+    (void)keel_mem_ledger_swap(ledger_a);
+    assert(keel_mem_ledger_current() == ledger_a);
+    trapped = -1;
+    probe = empty_trap_probe;
+    assert(keel_rt_trap_try_call(swap_ledger_body, &zero_scene, isolate_handler, &probe, &trapped) == 0);
+    assert(trapped == 1 && probe.handler_calls == 1 && keel_mem_ledger_current() == ledger_a);
+
+    iso_result = -1;
+    info = (keel_trap_info_t){0};
+    assert(!keel_rt_isolate_call(swap_ledger_body, &zero_scene, NULL, NULL, &iso_result, &info));
+    assert(iso_result == 0 && info.kind == KEEL_TRAP_KIND_RUNTIME && keel_mem_ledger_current() == ledger_a);
+    assert(trap_ledger_retain_calls == 0 && trap_ledger_release_calls == 0);
+
+    /* A -> B -> C -> inner trap restores B, followed by outer trap restoring A */
+    TrapLedgerScene nested = {
+        .next_ledger = ledger_b,
+        .inner_ledger = ledger_c,
+        .observed_after_inner = 0,
+        .inner_result = -1,
+        .inner_trapped = -1,
+        .inner_probe = empty_trap_probe,
+    };
+    iso_result = -1;
+    info = (keel_trap_info_t){0};
+    assert(!keel_rt_isolate_call(nested_ledger_outer_body, &nested, NULL, NULL, &iso_result, &info));
+    assert(iso_result == 0 && info.kind == KEEL_TRAP_KIND_RUNTIME);
+    assert(nested.inner_trapped == 1 && nested.inner_probe.handler_calls == 1);
+    assert(nested.observed_after_inner == ledger_b);
+    assert(keel_mem_ledger_current() == ledger_a);
+    assert(trap_ledger_retain_calls == 0 && trap_ledger_release_calls == 0);
+
+    /* Normal return preserves original success-path semantics */
+    TrapLedgerScene ok_try = {.next_ledger = ledger_b, .return_value = 42, .should_trap = false};
+    trapped = -1;
+    probe = empty_trap_probe;
+    assert(keel_rt_trap_try_call(swap_ledger_body, &ok_try, isolate_handler, &probe, &trapped) == 42);
+    assert(trapped == 0 && probe.handler_calls == 0 && keel_mem_ledger_current() == ledger_b);
+
+    TrapLedgerScene ok_iso = {.next_ledger = ledger_c, .return_value = 77, .should_trap = false};
+    iso_result = -1;
+    info = (keel_trap_info_t){0};
+    assert(keel_rt_isolate_call(swap_ledger_body, &ok_iso, NULL, NULL, &iso_result, &info));
+    assert(iso_result == 77 && keel_mem_ledger_current() == ledger_c);
+
+    /* Cleanup restoring ledger itself leaves final state consistent without double release */
+    (void)keel_mem_ledger_swap(ledger_a);
+    TrapLedgerCleanupState cleanup_state = {.expected_active = ledger_b};
+    iso_result = -1;
+    info = (keel_trap_info_t){0};
+    assert(!keel_rt_isolate_call(cleanup_restores_ledger_then_trap, &cleanup_state, NULL, NULL, &iso_result, &info));
+    assert(iso_result == 0 && info.kind == KEEL_TRAP_KIND_RUNTIME);
+    assert(cleanup_state.calls == 1 && cleanup_state.reason == KEEL_CLEANUP_TRAP);
+    assert(cleanup_state.seen_before_restore == ledger_b);
+    assert(keel_mem_ledger_current() == ledger_a);
+    assert(trap_ledger_retain_calls == 0 && trap_ledger_release_calls == 1 && trap_ledger_last_released == ledger_b);
+
+    keel_mem_ledger_register_lifecycle(NULL, NULL);
+    (void)keel_mem_ledger_swap(initial);
+    assert(keel_mem_ledger_current() == initial);
+}
+
 static void test_err_mgr_scope(void) {
     TrapProbe pushed = empty_trap_probe, boundary = empty_trap_probe; keel_err_mgr_push(isolate_handler, &pushed); int64_t trapped = -1;
     assert(keel_rt_trap_try_call(trap_boom, NULL, isolate_handler, &boundary, &trapped) == 0 && trapped == 1 && pushed.handler_calls == 1 && boundary.handler_calls == 0);
@@ -1507,6 +1675,56 @@ static void test_arena_memory_plateau(void) {
     expect_child_exit(child, 0);
 }
 #endif
+#if !defined(_WIN32)
+static void test_posix_wall_clock_saturation(void) {
+    const int64_t max_sec = INT64_MAX / INT64_C(1000000000);
+    const long max_nsec = (long)(INT64_MAX % INT64_C(1000000000));
+    const time_t min_time = (time_t)((uint64_t)1 << (sizeof(time_t) * CHAR_BIT - 1));
+    const time_t max_time = (time_t)(~(uint64_t)min_time);
+    const bool max_sec_representable =
+        (uintmax_t)(time_t)max_sec == (uintmax_t)max_sec;
+    const bool max_sec_plus_one_representable =
+        (uintmax_t)(time_t)(max_sec + 1) == (uintmax_t)(max_sec + 1);
+
+    /* Pre-epoch negative seconds clamp to 0 (matching Windows). */
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){-1, 0}) == 0);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){-1, 999999999}) == 0);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){-1000, 500000000}) == 0);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){min_time, 0}) == 0);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){min_time, 999999999}) == 0);
+
+    /* Epoch and normal Unix timestamps convert losslessly. */
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){0, 0}) == 0);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){0, 1}) == 1);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){1, 234567890}) == INT64_C(1234567890));
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){1700000000, 123456789}) == INT64_C(1700000000123456789));
+
+    if (max_sec_representable) {
+        /* Exact INT64_MAX boundary and one nanosecond below. */
+        assert(keel_rt_wall_timespec_to_ns((struct timespec){(time_t)max_sec, max_nsec - 1}) == INT64_MAX - 1);
+        assert(keel_rt_wall_timespec_to_ns((struct timespec){(time_t)max_sec, max_nsec}) == INT64_MAX);
+
+        /* Nanosecond overflow at the INT64_MAX second boundary saturates to INT64_MAX without UB. */
+        assert(keel_rt_wall_timespec_to_ns((struct timespec){(time_t)max_sec, max_nsec + 1}) == INT64_MAX);
+        assert(keel_rt_wall_timespec_to_ns((struct timespec){(time_t)max_sec, 999999999}) == INT64_MAX);
+
+    }
+
+    if (max_sec_plus_one_representable) {
+        /* Seconds beyond INT64_MAX / 1e9 saturate to INT64_MAX without UB. */
+        assert(keel_rt_wall_timespec_to_ns((struct timespec){(time_t)(max_sec + 1), 0}) == INT64_MAX);
+    }
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){max_time, 0}) == INT64_MAX);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){max_time, 999999999}) == INT64_MAX);
+
+    /* Non-canonical tv_nsec values never trigger signed integer overflow. */
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){0, -1}) == 0);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){1, -1}) == INT64_C(999999999));
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){0, LONG_MIN}) == 0);
+    assert(keel_rt_wall_timespec_to_ns((struct timespec){max_time, LONG_MAX}) == INT64_MAX);
+}
+#endif
+
 static void test_json_string_runs(void) {
     char text[24]; const int64_t address = (int64_t)(uintptr_t)text;
     for (size_t pos = 0; pos < ARRAY_COUNT(text) - 1; ++pos) {
@@ -1540,10 +1758,10 @@ int main(void) {
         test_shared_root_string, test_borrowed_string_slice_cstr_boundaries, test_manual_clock_and_audit, test_allocation_sites_and_audit_json,
         test_allocation_tracking_environment, test_tracking_only_domain_destroy, test_domain_resource_tracking, test_public_test_domain_frame_binding,
         test_deterministic_sim_replay, test_decision_log_canonical_hash, test_fuzz_replay_and_bench_percentiles,
-        test_trap_isolation, test_nested_trap_isolation,
+        test_trap_isolation, test_nested_trap_isolation, test_trap_ledger_restoration,
         test_err_mgr_scope, test_nested_err_depth_restore,
 #if !defined(_WIN32)
-        test_shared_write_lock_forces_abort, test_recursive_trap_handler_aborts,
+        test_posix_wall_clock_saturation, test_shared_write_lock_forces_abort, test_recursive_trap_handler_aborts,
 #endif
         test_suspend_inside_isolation_succeeds, test_custom_mem_manager, test_custom_mem_collection_routing,
         test_custom_mem_descriptor_reuse, test_custom_mem_size_and_align_bounds, test_foreign_borrow_shard_survives_trap,

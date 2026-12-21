@@ -247,5 +247,534 @@ process.stdout.write(JSON.stringify({
         self.assertEqual(ctx.exception.code, "KC2_0001")
 
 
+    def test_compound_assignments_nested_fields_index_lvalues_and_eval_order(self) -> None:
+        compound_kova = """
+        package web.compound
+
+        pub struct Inner {
+            pub count: i64,
+            pub ratio: f64,
+        }
+
+        pub struct Outer {
+            pub inner: Inner,
+            pub weight: f64,
+        }
+
+        pub fn f64_compound_ops(start: f64) -> f64 {
+            let mut x: f64 = start
+            x += 2.5
+            x -= 0.5
+            x *= 2.0
+            x /= 4.0
+            x %= 2.0
+            return x
+        }
+
+        pub fn i64_compound_ops(start: i64) -> i64 {
+            let mut x: i64 = start
+            x += 10
+            x -= 2
+            x *= 3
+            x /= 4
+            x %= 5
+            return x
+        }
+
+        pub fn i64_mul_overflow(a: i64, b: i64) -> i64 {
+            let mut x: i64 = a
+            x *= b
+            return x
+        }
+
+        pub fn i64_div_zero(a: i64, b: i64) -> i64 {
+            let mut x: i64 = a
+            x /= b
+            return x
+        }
+
+        pub fn nested_field_compound(o: Outer) -> Outer {
+            let mut cur: Outer = o
+            cur.weight += 1.25
+            cur.inner.count += 7
+            cur.inner.count *= 2
+            cur.inner.ratio += 0.5
+            cur.inner.ratio *= 3.0
+            return cur
+        }
+
+        pub fn index_lvalue_ops() -> Vec[i64] {
+            let mut v: Vec[i64] = vec_new(10, 20, 30)
+            v[0] = 5
+            v[1] += 7
+            v[2] *= 2
+            return v
+        }
+
+        pub fn index_f64_and_nested_struct() -> f64 {
+            let mut vf: Vec[f64] = vec_new(1.5, 2.5)
+            vf[0] += 3.5
+            let mut items: Vec[Inner] = vec_new(Inner { count: 4, ratio: 1.25 })
+            items[0].count += 6
+            items[0].ratio += 0.75
+            return vf[0] + items[0].ratio
+        }
+
+        pub fn index_oob_write(idx: i64) -> i64 {
+            let mut v: Vec[i64] = vec_new(1, 2)
+            v[idx] = 9
+            return v[0]
+        }
+
+        pub fn lvalue_eval_order_once() -> i64 {
+            let mut trace: i64 = 0
+            let mut grid: Vec[Vec[i64]] = vec_new(vec_new(10, 20), vec_new(100, 200))
+            let pick_row = || -> i64 {
+                trace = trace * 10 + 1
+                return 1
+            }
+            let pick_col = || -> i64 {
+                trace = trace * 10 + 2
+                return 1
+            }
+            let pick_rhs = || -> i64 {
+                trace = trace * 10 + 3
+                return 45
+            }
+            grid[pick_row()][pick_col()] += pick_rhs()
+            return trace * 1000 + grid[1][1]
+        }
+
+        pub fn var_compound_lhs_snapshot() -> i64 {
+            let mut x: i64 = 10
+            let bump = || -> i64 {
+                x = 100
+                return 5
+            }
+            x += bump()
+            return x
+        }
+        """
+        compiled = c2.compile_kova_to_esm(
+            "web/compound.kova",
+            compound_kova,
+            runtime_import_specifier="./esm_runtime.mjs",
+        )
+        self.assertIn("function __kvVecSet(", compiled["esm_source"])
+        self.assertIn("function __kvVecAt(", compiled["esm_source"])
+
+        with tempfile.TemporaryDirectory(prefix="kova-c2-compound-", ignore_cleanup_errors=True) as tmp:
+            tdir = pathlib.Path(tmp)
+            shutil.copyfile(ROOT / "runtime/web/esm_runtime.mjs", tdir / "esm_runtime.mjs")
+            (tdir / "compound.mjs").write_text(compiled["esm_source"], encoding="utf-8")
+
+            driver = """
+import * as m from "./compound.mjs";
+
+const fRes = m.f64_compound_ops(3.0);
+const iRes = m.i64_compound_ops(4n).toString();
+
+let mulOverflowTrap = null;
+try { m.i64_mul_overflow((1n << 62n), 4n); } catch (e) { mulOverflowTrap = e.trapCode; }
+
+let divZeroTrap = null;
+try { m.i64_div_zero(10n, 0n); } catch (e) { divZeroTrap = e.trapCode; }
+
+const origOuter = { inner: { count: 3n, ratio: 1.0 }, weight: 2.0 };
+const nextOuter = m.nested_field_compound(origOuter);
+
+const vecRes = m.index_lvalue_ops().map((x) => x.toString());
+const nestedIdxRes = m.index_f64_and_nested_struct();
+
+let oobTrap = null;
+try { m.index_oob_write(5n); } catch (e) { oobTrap = e.trapCode; }
+
+const evalOrder = m.lvalue_eval_order_once().toString();
+const varSnap = m.var_compound_lhs_snapshot().toString();
+
+process.stdout.write(JSON.stringify({
+  fRes,
+  iRes,
+  mulOverflowTrap,
+  divZeroTrap,
+  origCount: origOuter.inner.count.toString(),
+  origWeight: origOuter.weight,
+  nextCount: nextOuter.inner.count.toString(),
+  nextRatio: nextOuter.inner.ratio,
+  nextWeight: nextOuter.weight,
+  vecRes,
+  nestedIdxRes,
+  oobTrap,
+  evalOrder,
+  varSnap
+}));
+"""
+            (tdir / "run_compound.mjs").write_text(driver, encoding="utf-8")
+            proc = subprocess.run(["node", str(tdir / "run_compound.mjs")], check=True, capture_output=True, text=True)
+            res = json.loads(proc.stdout)
+
+            # f64: (((3.0 + 2.5) - 0.5) * 2.0) / 4.0 % 2.0 = (5.0 * 2.0) / 4.0 % 2.0 = 2.5 % 2.0 = 0.5
+            self.assertAlmostEqual(res["fRes"], 0.5)
+            # i64: (((4 + 10) - 2) * 3) / 4 % 5 = (12 * 3) / 4 % 5 = 9 % 5 = 4
+            self.assertEqual(res["iRes"], "4")
+            self.assertEqual(res["mulOverflowTrap"], "integer_overflow")
+            self.assertEqual(res["divZeroTrap"], "divide_by_zero")
+            # MVS isolation + nested field compound updates
+            self.assertEqual(res["origCount"], "3")
+            self.assertAlmostEqual(res["origWeight"], 2.0)
+            self.assertEqual(res["nextCount"], "20")
+            self.assertAlmostEqual(res["nextRatio"], 4.5)
+            self.assertAlmostEqual(res["nextWeight"], 3.25)
+            # Vector index writes & nested struct-in-vec
+            self.assertEqual(res["vecRes"], ["5", "27", "60"])
+            self.assertAlmostEqual(res["nestedIdxRes"], 7.0)
+            self.assertEqual(res["oobTrap"], "index_out_of_bounds")
+            # Strict row(1) -> col(2) -> rhs(3) once each, and grid[1][1] = 200 + 45 = 245
+            self.assertEqual(res["evalOrder"], "123245")
+            # LHS var snapshot (10) taken before RHS closure mutates x=100 -> 10 + 5 = 15
+            self.assertEqual(res["varSnap"], "15")
+
+        # Fail-closed diagnostics for unsupported compound assignment and invalid lvalues
+        bad_str_compound = """
+        package web.bad
+        pub fn bad_str() -> String {
+            let mut s: String = "a"
+            s += "b"
+            return s
+        }
+        """
+        with self.assertRaises(c2.EsmCompileError) as ctx_str:
+            c2.compile_kova_to_esm("web/bad_str.kova", bad_str_compound)
+        self.assertEqual(ctx_str.exception.code, "KC2_0002")
+
+        bad_str_idx = """
+        package web.bad
+        pub fn bad_idx() -> String {
+            let mut s: String = "abc"
+            s[0] = "z"
+            return s
+        }
+        """
+        with self.assertRaises(c2.EsmCompileError) as ctx_idx:
+            c2.compile_kova_to_esm("web/bad_idx.kova", bad_str_idx)
+        self.assertEqual(ctx_idx.exception.code, "KC2_0002")
+
+        bad_call_target = """
+        package web.bad
+        fn get_n() -> i64 { return 1 }
+        pub fn bad_target() -> i64 {
+            get_n() = 2
+            return 0
+        }
+        """
+        with self.assertRaises(c2.EsmCompileError) as ctx_tgt:
+            c2.compile_kova_to_esm("web/bad_tgt.kova", bad_call_target)
+        self.assertEqual(ctx_tgt.exception.code, "KC2_0002")
+
+        # Real Kova source: unsupported compound operators emit stable KC2_0002 (no bare SyntaxError)
+        for bad_op in ("^=", "&=", "|=", "<<=", ">>="):
+            bad_op_src = f"""
+            package web.bad
+            pub fn bad_op_fn() -> i64 {{
+                let mut x: i64 = 1
+                x {bad_op} 2
+                return x
+            }}
+            """
+            with self.assertRaises(c2.EsmCompileError) as ctx_op:
+                c2.compile_kova_to_esm("web/bad_op.kova", bad_op_src)
+            self.assertEqual(ctx_op.exception.code, "KC2_0002", f"Expected KC2_0002 for {bad_op}")
+
+        # Immutable bindings, non-mut params, rvalue temporaries, and non-Vec containers must fail closed
+        invalid_lvalue_cases = [
+            (
+                "immutable_let",
+                """
+                package web.bad
+                pub fn f() -> i64 {
+                    let x: i64 = 1
+                    x += 2
+                    return x
+                }
+                """,
+            ),
+            (
+                "non_mut_param",
+                """
+                package web.bad
+                pub fn f(x: i64) -> i64 {
+                    x += 1
+                    return x
+                }
+                """,
+            ),
+            (
+                "immutable_struct_field",
+                """
+                package web.bad
+                pub struct S { pub v: i64 }
+                pub fn f(s: S) -> S {
+                    s.v += 1
+                    return s
+                }
+                """,
+            ),
+            (
+                "immutable_vec_index",
+                """
+                package web.bad
+                pub fn f() -> Vec[i64] {
+                    let v: Vec[i64] = vec_new(1, 2)
+                    v[0] += 1
+                    return v
+                }
+                """,
+            ),
+            (
+                "shadowed_immutable",
+                """
+                package web.bad
+                pub fn f() -> i64 {
+                    let mut x: i64 = 1
+                    let x: i64 = 2
+                    x += 1
+                    return x
+                }
+                """,
+            ),
+            (
+                "rvalue_method_get_field",
+                """
+                package web.bad
+                pub struct Item { pub count: i64 }
+                pub fn f() -> i64 {
+                    let mut items: Vec[Item] = vec_new(Item { count: 1 })
+                    items.get(0).count += 10
+                    return items[0].count
+                }
+                """,
+            ),
+            (
+                "rvalue_call_field",
+                """
+                package web.bad
+                pub struct Item { pub count: i64 }
+                fn make_item() -> Item { return Item { count: 1 } }
+                pub fn f() -> i64 {
+                    make_item().count += 99
+                    return 0
+                }
+                """,
+            ),
+            (
+                "non_vec_struct_index",
+                """
+                package web.bad
+                pub struct S { pub v: i64 }
+                pub fn f() -> i64 {
+                    let mut s: S = S { v: 1 }
+                    s[0] += 1
+                    return s.v
+                }
+                """,
+            ),
+            (
+                "readonly_slice_index",
+                """
+                package web.bad
+                pub fn f(mut xs: []i64) -> i64 {
+                    xs[0] += 1
+                    return 0
+                }
+                """,
+            ),
+        ]
+        for label, bad_src in invalid_lvalue_cases:
+            with self.assertRaises(c2.EsmCompileError, msg=f"Case {label} must fail") as ctx_bad:
+                c2.compile_kova_to_esm(f"web/{label}.kova", bad_src)
+            self.assertEqual(ctx_bad.exception.code, "KC2_0002", f"Case {label} expected KC2_0002")
+
+    def test_oob_index_skips_rhs_and_match_variant_payload_typing(self) -> None:
+        # 1) OOB index on compound assignment must trap before evaluating RHS side effects
+        oob_src = """
+        package web.oob
+        pub fn trigger_oob() -> i64 {
+            let mut v: Vec[i64] = vec_new(10, 20)
+            v[5] += record_rhs()
+            return v[0]
+        }
+        """
+        compiled_oob = c2.compile_kova_to_esm(
+            "web/oob.kova",
+            oob_src,
+            runtime_import_specifier="./esm_runtime.mjs",
+            external_imports={"web.oob.record_rhs": "./rhs_hook.mjs"},
+        )
+
+        # 2) Same-named variants across two enums + Result[f64, String] with shadowed outer i64 var
+        match_src = """
+        package web.matchty
+
+        pub enum E1 { Val(i64) }
+        pub enum E2 { Val(f64) }
+
+        pub fn add_e1(x: E1, delta: i64) -> i64 {
+            match x {
+                .Val(v) => {
+                    let mut y = v
+                    y += delta
+                    return y
+                },
+            }
+            return 0
+        }
+
+        pub fn add_e2(x: E2, delta: f64) -> f64 {
+            match x {
+                .Val(v) => {
+                    let mut y = v
+                    y += delta
+                    return y
+                },
+            }
+            return 0.0
+        }
+
+        pub fn match_result_shadowed(res: Result[f64, String]) -> f64 {
+            let v: i64 = 0
+            match res {
+                .Ok(v) => {
+                    let mut acc = v
+                    acc += 2.5
+                    return acc
+                },
+                .Err(msg) => {
+                    if msg == "bad" {
+                        return -1.0
+                    }
+                    return -2.0
+                },
+            }
+            return 0.0
+        }
+        """
+        compiled_match = c2.compile_kova_to_esm(
+            "web/matchty.kova",
+            match_src,
+            runtime_import_specifier="./esm_runtime.mjs",
+        )
+
+        with tempfile.TemporaryDirectory(prefix="kova-c2-match-", ignore_cleanup_errors=True) as tmp:
+            tdir = pathlib.Path(tmp)
+            shutil.copyfile(ROOT / "runtime/web/esm_runtime.mjs", tdir / "esm_runtime.mjs")
+            (tdir / "rhs_hook.mjs").write_text(
+                "export let rhsCalls = 0;\nexport function record_rhs(){ rhsCalls += 1; return 7n; }\n",
+                encoding="utf-8",
+            )
+            (tdir / "oob.mjs").write_text(compiled_oob["esm_source"], encoding="utf-8")
+            (tdir / "matchty.mjs").write_text(compiled_match["esm_source"], encoding="utf-8")
+
+            driver = """
+import * as oob from "./oob.mjs";
+import { rhsCalls } from "./rhs_hook.mjs";
+import * as mt from "./matchty.mjs";
+import * as kv from "./esm_runtime.mjs";
+
+let oobTrap = null;
+try { oob.trigger_oob(); } catch (e) { oobTrap = e.trapCode; }
+
+const e1Ok = mt.add_e1({ $tag: "Val", val: 40n }, 2n).toString();
+let e1Overflow = null;
+try { mt.add_e1({ $tag: "Val", val: (1n << 63n) - 1n }, 1n); } catch (e) { e1Overflow = e.trapCode; }
+
+const e2Ok = mt.add_e2({ $tag: "Val", val: 1.5 }, 0.75);
+const resOk = mt.match_result_shadowed(kv.Ok(1.5));
+const resErr = mt.match_result_shadowed(kv.Err("bad"));
+
+process.stdout.write(JSON.stringify({
+  oobTrap, rhsCalls, e1Ok, e1Overflow, e2Ok, resOk, resErr
+}));
+"""
+            (tdir / "run.mjs").write_text(driver, encoding="utf-8")
+            proc = subprocess.run(["node", str(tdir / "run.mjs")], check=True, capture_output=True, text=True)
+            out = json.loads(proc.stdout)
+            self.assertEqual(out["oobTrap"], "index_out_of_bounds")
+            self.assertEqual(out["rhsCalls"], 0)
+            self.assertEqual(out["e1Ok"], "42")
+            self.assertEqual(out["e1Overflow"], "integer_overflow")
+            self.assertAlmostEqual(out["e2Ok"], 2.25)
+            self.assertAlmostEqual(out["resOk"], 4.0)
+            self.assertAlmostEqual(out["resErr"], -1.0)
+
+    def test_hir_uam_projection_reinit_and_closure_body_facts(self) -> None:
+        # 1) Writing field or index of moved root must report KFCT0002 (and fail C2 gate KC2_0001)
+        uam_field = """
+        package web.uam
+        pub struct Boxed { pub count: i64 }
+        pub fn f() -> i64 {
+            let mut b: Boxed = Boxed { count: 1 }
+            let taken = move b
+            b.count = 99
+            return taken.count
+        }
+        """
+        with self.assertRaises(c2.EsmCompileError) as ctx_f:
+            c2.compile_kova_to_esm("web/uam_f.kova", uam_field)
+        self.assertEqual(ctx_f.exception.code, "KC2_0001")
+        self.assertIn("KFCT0002", str(ctx_f.exception))
+
+        uam_idx = """
+        package web.uam
+        pub fn f() -> i64 {
+            let mut v: Vec[i64] = vec_new(1, 2)
+            let taken = move v
+            v[0] = 99
+            return taken[0]
+        }
+        """
+        with self.assertRaises(c2.EsmCompileError) as ctx_i:
+            c2.compile_kova_to_esm("web/uam_i.kova", uam_idx)
+        self.assertEqual(ctx_i.exception.code, "KC2_0001")
+        self.assertIn("KFCT0002", str(ctx_i.exception))
+
+        # 2) Re-initializing partially moved field or whole struct clears moved_subplaces
+        reinit_ok = """
+        package web.uam
+        pub struct Pair { pub token: String, pub id: i64 }
+        pub fn reinit_field_and_whole() -> i64 {
+            let mut p: Pair = Pair { token: "a", id: 1 }
+            let _t1 = move p.token
+            p.token = "fresh"
+            let _copy1 = p
+            let _t2 = move p.token
+            p = Pair { token: "whole", id: 2 }
+            return p.id
+        }
+        """
+        compiled_ok = c2.compile_kova_to_esm("web/reinit.kova", reinit_ok)
+        self.assertIn("reinit_field_and_whole", compiled_ok["exported_functions"])
+
+        # 3) Closure body scanning captures assign/let/control-flow and negative lookups
+        closure_src = """
+        package web.uam
+        pub fn closure_facts(flag: bool) -> i64 {
+            let mut trace: i64 = 0
+            let cb = || -> i64 {
+                if flag {
+                    trace += 1
+                    let _r = missing_helper()
+                }
+                return trace
+            }
+            return cb()
+        }
+        """
+        engine = c2.hir_facts.FactQueryEngine(ir_schema_version=1)
+        res = engine.analyze_sources({"web/closure.kova": closure_src}, mode="clean")
+        fn_sum = res["functions"][0]
+        self.assertIn("trace", fn_sum["closure_captures"])
+        self.assertIn("flag", fn_sum["closure_captures"])
+        self.assertIn("web.uam.missing_helper", fn_sum["negative_lookup_symbols"])
+
 if __name__ == "__main__":
     unittest.main()

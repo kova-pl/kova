@@ -137,6 +137,13 @@ elseif(KEEL_PREBUILT_LLVM_BRIDGE AND NOT _keel_prebuilt_shared_bridge AND NOT KE
 else()
     project(kova VERSION 0.5.0 LANGUAGES C CXX)
 endif()
+if(APPLE AND CMAKE_CXX_COMPILER_LOADED)
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-fno-typed-cxx-new-delete" KOVA_CXX_SUPPORTS_NO_TYPED_NEW_DELETE)
+    if(KOVA_CXX_SUPPORTS_NO_TYPED_NEW_DELETE)
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-typed-cxx-new-delete>)
+    endif()
+endif()
 include(cmake/kova_local_bootstrap_cache.cmake)
 get_property(_keel_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 string(TOUPPER "${CMAKE_BUILD_TYPE}" _keel_build_type)
@@ -2481,6 +2488,10 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             ${_keel_bootstrap_std_env}
             "KEEL_BACKEND_RSP=${_keel_bootstrap_link_rsp}"
             "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
+            # Self-hosted objects must be rebuilt with the Stage-1 compiler.
+            # Reusing a global compiler-cache object can retain vtables emitted
+            # by an older compiler across CGUs.
+            "KEEL_NO_CACHE=1"
             "$<$<CONFIG:Debug>:KEEL_CGU_JOBS=1>"
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
         COMPILE ${_keel_stage1_bootstrap_command} build "${_keel_bootstrap_entry}"
@@ -2524,7 +2535,8 @@ if(KOVA_COMPILER_OBS_LITE AND NOT _keel_compiler_only)
     set(_kova_obs_sym "${_keel_public_exe}.kova_sym")
     add_custom_command(OUTPUT "${_keel_public_exe}" "${_kova_obs_sym}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
-        COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
+        COMMAND ${_keel_stage1_bootstrap_env}
+                "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KEEL_NO_CACHE=1"
                 "${_keel_stage1_exe}" build "${_keel_stage1_entry}" --self-link --obs=lite
                 "$<IF:$<CONFIG:Debug>,--opt=0,--release>" -o "${_keel_public_exe}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -3526,6 +3538,8 @@ add_test(NAME kova_compiler_and_lint_memory_budget
         ${_keel_memory_test_class}.test_hello_check_and_build_memory
         ${_keel_memory_test_class}.test_materialized_kir_retains_shared_body_digest
         ${_keel_memory_test_class}.test_same_package_directory_lint_shares_source_checks_and_semantic_hints
+        ${_keel_memory_test_class}.test_lint_distinguishes_packages_and_keeps_sibling_copy_warnings
+        ${_keel_memory_test_class}.test_lint_rechecks_siblings_after_package_analysis_fails
         ${_keel_memory_test_class}.test_cross_file_lint_batches_preserve_order_with_bounded_rss)
 foreach(_keel_memory_case IN ITEMS compiler_check_memory_and_phase_trace lint_peak_rss_and_retained_import_diagnostic)
     add_test(NAME kova_compiler_and_lint_memory_budget_${_keel_memory_case}
