@@ -2488,6 +2488,10 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             ${_keel_bootstrap_std_env}
             "KEEL_BACKEND_RSP=${_keel_bootstrap_link_rsp}"
             "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
+            # Self-hosted objects must be rebuilt with the Stage-1 compiler.
+            # Reusing a global compiler-cache object can retain vtables emitted
+            # by an older compiler across CGUs.
+            "KEEL_NO_CACHE=1"
             "$<$<CONFIG:Debug>:KEEL_CGU_JOBS=1>"
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
         COMPILE ${_keel_stage1_bootstrap_command} build "${_keel_bootstrap_entry}"
@@ -2531,7 +2535,8 @@ if(KOVA_COMPILER_OBS_LITE AND NOT _keel_compiler_only)
     set(_kova_obs_sym "${_keel_public_exe}.kova_sym")
     add_custom_command(OUTPUT "${_keel_public_exe}" "${_kova_obs_sym}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
-        COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
+        COMMAND ${_keel_stage1_bootstrap_env}
+                "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KEEL_NO_CACHE=1"
                 "${_keel_stage1_exe}" build "${_keel_stage1_entry}" --self-link --obs=lite
                 "$<IF:$<CONFIG:Debug>,--opt=0,--release>" -o "${_keel_public_exe}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
