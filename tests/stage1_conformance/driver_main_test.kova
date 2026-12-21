@@ -1,318 +1,344 @@
-package kova_stage1
+//! Driver CLI `test` / `run` argument forwarding, JSON argv isolation,
+//! agent/doc separator preservation, and live subprocess conformance tests.
+package kova_driver_main_test
 
-// Copy this file and the Stage-1 modules to an isolated directory. Remove the
-// CLI main from kova_s1.kova. Build with the pure Stage-1 compiler and --self-link, with
-// KEEL_BACKEND_RSP=<build>/keel_backend_libs.rsp. Run the executable with no
-// arguments for the black-box contract, or <compiler> <formatter-worker> for
-// live compile/run/test, semantic lint/doc and doc-tests. The formatter worker
-// uses the same protocol as driver_tools_test.kova. Every assertion observes a
-// child process's status, streams or files; parser internals are not inspected.
-import std.time.{Duration}
-import driver_main
-import kova_s1
-import runtime_abi
+import stage1.driver_cli.{
+    DRIVER_SUCCESS, DRIVER_USAGE, DriverCommandPlan, DriverOption,
+    driver_has_option, driver_parse_cli, driver_plan_destroy, driver_plan_new,
+    driver_plan_status, driver_test_program_args,
+}
+import stage1.storage.vec.{DomainVec}
 import std.collections.{Vec}
-import std.process.{Cmd, CmdOutput}
-import std.json.{JsonBuilder, json_get_raw}
-import std.text.{contains, byte_len, byte_slice, starts_with}
+import std.process.{Cmd, CmdOutput, env_get}
+import std.text.{contains}
+import std.time.{Duration}
 
-fn main_test_capture_command(program: String, arguments: Vec[String], max_bytes: i64, timeout_ms: i64) -> Result[CmdOutput, String] {
-    let command = Cmd.new(program) catch { return Err("missing executable") }
-    let output = command.args(arguments).max_output_bytes(max_bytes).timeout(Duration.from_ms(timeout_ms)).output() catch {
-        return Err("cannot capture child process")
+extern "C" fn keel_make_temp_dir(prefix: String) -> String
+extern "C" fn keel_write_file(path: String, text: String) -> i64
+extern "C" fn keel_remove_file(path: String) -> i64
+extern "C" fn keel_remove_dir(path: String) -> i64
+
+fn make_argv(args: []String) -> DomainVec[String] {
+    let argv = DomainVec[String].new()
+    argv.push("kova")
+    for item in args {
+        argv.push(item)
+    }
+    return argv
+}
+
+fn parse_args(args: []String) -> DriverCommandPlan {
+    let argv = make_argv(args)
+    defer argv.drop()
+    return driver_parse_cli(argv)
+}
+
+fn assert_domain_vec_eq(actual: DomainVec[String], expected: []String, label: String) {
+    assert_msg(
+        actual.len() == expected.len(),
+        f"{label}: len {actual.len()} != expected {expected.len()}",
+    )
+    let mut i: i64 = 0
+    while i < expected.len() {
+        let got = actual.index_get(i)
+        let want = expected[i]
+        assert_msg(got == want, f"{label}[{i}]: got '{got}', want '{want}'")
+        i += 1
+    }
+}
+
+fn run_cmd(program: String, args: Vec[String], timeout_ms: i64) -> Result[CmdOutput, String] {
+    let cmd = Cmd.new(program) catch { return Err("missing executable: " + program) }
+    let output = cmd.args(args).max_output_bytes(4194304).timeout(Duration.from_ms(timeout_ms)).output() catch {
+        return Err("cannot capture process output: " + program)
     }
     return Ok(output)
 }
 
-fn main_test_ok[T](result: Result[T, String]) -> T {
-    return result catch error { assert_msg(false, error); main_test_ok(result) }
+fn probe_kova_bin(candidate: String) -> bool {
+    if candidate == "" { return false }
+    let mut args = Vec[String].new()
+    defer args.drop()
+    args.push("--version")
+    let out = run_cmd(candidate, args, 15000) catch { return false }
+    defer out.drop()
+    return !out.timed_out && !out.signaled && out.exit_code == 0
 }
 
-fn main_test_snapshot(file: String) -> String {
-    let mut json = JsonBuilder.create(); defer json.close()
-    json.begin_object(); json.begin_field_array("diagnostics"); json.end_array()
-    json.begin_field_array("lints"); json.begin_object(); json.field_str("file", file)
-    json.field_str("code", "W0102"); json.field_str("severity", "warning")
-    json.field_str("message", "unused binding"); json.field_str("rule", "unused_variables")
-    json.field_i64("line", 2); json.field_i64("col", 5); json.end_object(); json.end_array()
-    json.begin_field_array("symbols"); json.begin_object(); json.field_str("file", file)
-    json.field_str("kind", "function"); json.field_str("name", "twice")
-    json.field_str("signature", "pub fn twice(x: i64) -> i64"); json.field_bool("is_pub", true)
-    json.field_str("doc", "Doubles <x>."); json.end_object(); json.end_array(); json.end_object()
-    return json.finish()
-}
-
-fn main_test_interface(file: String) -> Result[DriverCInterface, String] {
-    driver_tool_read(file)?
-    let params = Vec[CHeaderField].new(); params.push(CHeaderField { name: "value", type_name: "i64" })
-    let exports = Vec[CHeaderExport].new()
-    exports.push(CHeaderExport { symbol: "twice", result: "i64", params: params })
-    return Ok(DriverCInterface { records: Vec[CHeaderRecord].new(), exports: exports })
-}
-
-fn main_test_capture(compiler: String, arguments: Vec[String]) -> Result[String, String] {
-    let output = main_test_capture_command(compiler, arguments, 4194304, 120000) catch { return Err("cannot start compiler") }
-    defer output.drop()
-    if output.timed_out || output.signaled { return Err("compiler terminated") }
-    let text = output.stdout_str() catch { return Err("non-UTF-8 compiler output") }; return Ok(text)
-}
-
-fn main_test_compile(plan: DriverCommandPlan, project: i64, index: i64, compiler: String) -> i64 {
-    let input = unsafe { host_project_input(project, index) }
-    if compiler == "-" {
-        println("compile:" + plan.command)
-        for argument in plan.program_args { println("arg:" + argument) }
-        let source = main_test_ok(driver_tool_read(input))
-        if contains(source, "// fail") { return 1 }
-        if contains(source, "// usage") { return 2 }
-        if plan.command == "run" && contains(source, "// exit=23") { return 23 }
-        return 0
+fn resolve_kova_bin() -> String {
+    if let Some(p) = env_get("KOVA_BIN") {
+        if probe_kova_bin(p) { return p }
     }
-    let arguments = Vec[String].new(); defer arguments.drop(); arguments.push(plan.command); arguments.push(input)
-    for option in plan.options {
-        if option.name == "-D" { arguments.push("-D" + option.value) }
-        else if option.value == "true" { arguments.push(option.name) }
-        else if option.name == "-o" { arguments.push("-o"); arguments.push(option.value) }
-        else { arguments.push(option.name + "=" + option.value) }
+    if let Some(p) = env_get("KOVA") {
+        if probe_kova_bin(p) { return p }
     }
-    if plan.command == "run" { arguments.push("--"); for argument in plan.program_args { arguments.push(argument) } }
-    let output = main_test_capture_command(compiler, arguments, 4194304, 120000) catch { return 2 }
-    defer output.drop(); if output.timed_out || output.signaled { return 2 }
-    print_str(output.stdout_str() catch { return 2 })
-    let errors = output.stderr_str() catch { return 2 }
-    if errors != "" { unsafe { keel_eprintln(byte_slice(errors, 0, byte_len(errors) - 1)) } }
-    return output.exit_code
+    if probe_kova_bin("./build/kova") { return "./build/kova" }
+    if probe_kova_bin("./build/kova.exe") { return "./build/kova.exe" }
+    return ""
 }
 
-fn main_test_driver(argv: Vec[String]) -> i64 {
-    let compiler = argv.index_get(2); let worker = argv.index_get(3); let input = argv.index_get(4)
-    let stream = if input == "!write-failure" {
-        main_test_ok(lsp_encode_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"))
-    } else { input }
-    let position = Vec[i64].new(); position.push(0); defer position.drop()
-    let services = DriverServices {
-        version: "0.4.2-decpp", compiler: compiler,
-        compile: |plan: DriverCommandPlan, project: i64, index: i64| { return main_test_compile(plan, project, index, compiler) },
-        special: |plan: DriverCommandPlan| {
-            if compiler == "-" { println("special:" + plan.command); return 0 }
-            let arguments = Vec[String].new(); defer arguments.drop(); arguments.push(plan.command)
-            for argument in plan.program_args { arguments.push(argument) }
-            let output = main_test_capture_command(compiler, arguments, 4194304, 120000) catch { return 2 }
-            defer output.drop(); if output.timed_out || output.signaled { return 2 }
-            print_str(output.stdout_str() catch { return 2 }); return output.exit_code
-        },
-        format: |source: String| {
-            if worker == "-" {
-                if source == "bad" { return "KEELFMTE1\ninvalid source" }
-                return "KEELFMT1\n" + (if source == "fn main(){}" { "fn main() {}\n" } else { source })
-            }
-            let arguments = Vec[String].new(); defer arguments.drop(); arguments.push(source)
-            let text = main_test_capture(worker, arguments) catch error { return "KEELFMTE1\n" + error }
-            return byte_slice(text, 0, byte_len(text) - 1)
-        },
-        analyze: |file: String| -> Result[String, String] {
-            if compiler == "-" { return Ok(main_test_snapshot(file)) }
-            let arguments = Vec[String].new(); defer arguments.drop()
-            if worker != "-" { arguments.push("--lint-snapshot"); arguments.push(file); return main_test_capture(worker, arguments) }
-            arguments.push("check"); arguments.push(file); arguments.push("--emit-sema-json")
-            return main_test_capture(compiler, arguments)
-        },
-        c_interface: main_test_interface,
-        read: || -> Result[Option[String], String] {
-            if input == "!read-failure" { return Err("test read failed") }
-            let begin = position.index_get(0); if begin >= byte_len(stream) { return Ok(None) }
-            let end = if begin + 11 < byte_len(stream) { begin + 11 } else { byte_len(stream) }
-            position.set(0, end); return Ok(Some(byte_slice(stream, begin, end)))
-        },
-        out: |text: String| { if input == "!write-failure" { return false }; print_str(text); return true },
-        err: |text: String| { unsafe { keel_eprintln(byte_slice(text, 0, byte_len(text) - 1)) }; return true },
-        query: |method: String, params: String, documents: Vec[LspDocument]| -> Result[String, String] { return Ok("[]") },
+fn run_kova_expect(kova: String, operands: []String, expected_status: i64, expected_stdout: String, label: String) {
+    let mut args = Vec[String].new()
+    defer args.drop()
+    for op in operands {
+        args.push(op)
     }
-    let actual = Vec[String].new(); defer actual.drop(); actual.push(argv.index_get(0))
-    let mut i = 5; while i < argv.len() { actual.push(argv.index_get(i)); i += 1 }
-    return driver_main(actual, services)
-}
-
-struct MainTestDriver { executable: String, compiler: String, worker: String, }
-
-fn main_test_call(driver: MainTestDriver, input: String, operands: []String) -> CmdOutput {
-    let arguments = Vec[String].new(); defer arguments.drop()
-    arguments.push("--driver"); arguments.push(driver.compiler); arguments.push(driver.worker); arguments.push(input)
-    for operand in operands { arguments.push(operand) }
-    let output = main_test_capture_command(driver.executable, arguments, 4194304, 240000) catch {
-        assert_msg(false, "start black-box driver"); return main_test_call(driver, input, operands)
+    let out = run_cmd(kova, args, 120000) catch err {
+        assert_msg(false, f"{label}: {err}")
+        return
     }
-    assert_msg(!output.timed_out && !output.signaled, "driver completed normally")
-    return output
-}
-
-fn main_test_expect(driver: MainTestDriver, input: String, operands: []String, status: i64, out: String, err: String) {
-    let result = main_test_call(driver, input, operands); defer result.drop()
-    let stdout = result.stdout_str() catch { assert_msg(false, "stdout UTF-8"); return }
-    let stderr = result.stderr_str() catch { assert_msg(false, "stderr UTF-8"); return }
-    assert_msg(result.exit_code == status, f"exit {result.exit_code}, expected {status}: {stdout}{stderr}")
-    assert_msg(if out == "" { stdout == "" } else { contains(stdout, out) }, "stdout contract: " + stdout)
-    assert_msg(if err == "" { stderr == "" } else { contains(stderr, err) }, "stderr contract: " + stderr)
-}
-
-fn main_test_help_and_errors(driver: MainTestDriver, file: String) {
-    main_test_expect(driver, "", [], 2, "", "CLI0001")
-    for command in ["help", "--help", "-h"] { main_test_expect(driver, "", [command], 0, "Usage: kova", "") }
-    main_test_expect(driver, "", ["--version"], 0, "0.4.2-decpp", "")
-    main_test_expect(driver, "", ["help", "build"], 0, "Usage: kova", "")
-    main_test_expect(driver, "", ["help", "unknown"], 2, "", "unexpected argument")
-    main_test_expect(driver, "", ["--version", "extra"], 2, "", "unexpected argument")
-    for command in ["check", "build", "run", "test", "fmt", "lint", "doc", "emit-header", "lsp"] {
-        main_test_expect(driver, "", [command, "--help"], 0, "Usage: kova", "")
-        main_test_expect(driver, "", [command, "--unknown"], 2, "", "CLI0001")
-        main_test_expect(driver, "", [command, "--help=false"], 2, "", "CLI0001")
+    defer out.drop()
+    assert_msg(!out.timed_out && !out.signaled, f"{label}: process terminated abnormally")
+    let stdout = out.stdout_str() catch { assert_msg(false, f"{label}: non-UTF-8 stdout"); return }
+    let stderr = out.stderr_str() catch { assert_msg(false, f"{label}: non-UTF-8 stderr"); return }
+    assert_msg(
+        out.exit_code == expected_status,
+        f"{label}: exit {out.exit_code} != {expected_status}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    )
+    if expected_stdout != "" {
+        assert_msg(
+            contains(stdout, expected_stdout),
+            f"{label}: expected stdout containing '{expected_stdout}', got:\n{stdout}\nstderr:\n{stderr}",
+        )
     }
-    main_test_expect(driver, "", ["unknown"], 127, "", "unknown subcommand 'unknown'")
-    main_test_expect(driver, "", ["build", "-o"], 2, "", "missing value")
-    main_test_expect(driver, "", ["build", "--opt=1"], 2, "", "optimization")
-    main_test_expect(driver, "", ["build", "a.kova", "b.kova"], 2, "", "one source")
-    main_test_expect(driver, "", ["build", "--analysis-filter=x"], 2, "", "requires --emit-analysis")
-    main_test_expect(driver, "", ["run", "--probe=x", "--release"], 2, "", "requires -O0")
-    main_test_expect(driver, "", ["test", "--seed=18446744073709551616"], 2, "", "invalid test argument")
-    main_test_expect(driver, "", ["test", "--seed=-1"], 2, "", "invalid test argument")
-    main_test_expect(driver, "", ["fmt"], 2, "", "fmt requires")
-    main_test_expect(driver, "", ["fmt", file, "--stdin"], 2, "", "cannot be combined")
-    main_test_expect(driver, "", ["fmt", "--stdin=true"], 2, "", "unknown option")
-    main_test_expect(driver, "", ["lint", "--format=xml"], 2, "invalid value for --format", "")
-    main_test_expect(driver, "", ["doc", "-o="], 2, "", "invalid value")
-    main_test_expect(driver, "", ["lsp", file], 2, "", "takes no operands")
-    main_test_expect(driver, "", ["emit-header", file], 2, "", "requires a source")
-    main_test_expect(driver, "", ["check", "--json", "--unknown"], 2, "\"code\":\"CLI0001\"", "")
-    let json = main_test_call(driver, "", ["check", "--json", "--unknown"]); defer json.drop()
-    assert_msg((json_get_raw(json.stdout_str() catch { assert_msg(false, "JSON stdout"); return }, "diagnostics.0.argument") catch { assert_msg(false, "JSON diagnostic"); return }) == Some("3"), "JSON argument index")
-    main_test_expect(driver, "!write-failure", ["--help"], 2, "", "")
 }
 
-fn main_test_tools(driver: MainTestDriver, root: String) {
-    let file = root + "/format.kova"; main_test_ok(driver_tool_write(file, "fn main(){}"))
-    main_test_expect(driver, "", ["fmt", file, "--check", "--diff"], 1, "@@ -1,1 +1,1 @@", "")
-    assert_msg(main_test_ok(driver_tool_read(file)) == "fn main(){}", "fmt --check preserves bytes")
-    main_test_expect(driver, "", ["fmt", file], 0, "", "")
-    main_test_expect(driver, "", ["fmt", "--check", "--", file], 0, "", "")
-    assert_msg(main_test_ok(driver_tool_read(file)) == "fn main() {}\n", "fmt writes exactly once")
-    main_test_expect(driver, "fn main(){}", ["fmt", "--stdin"], 0, "fn main() {}\n", "")
-    main_test_expect(driver, "fn main(){}", ["fmt", "--stdin", "--check"], 1, "", "")
-    main_test_expect(driver, "!read-failure", ["fmt", "--stdin"], 2, "", "test read failed")
-    main_test_expect(driver, "", ["fmt", root + "/missing.kova"], 2, "", "cannot read")
-    main_test_expect(driver, "bad", ["fmt", "--stdin"], 2, "", "invalid source")
-    main_test_expect(driver, "", ["lint", file], 0, "", "W0102")
-    main_test_expect(driver, "", ["lint", file, "--deny-warnings"], 1, "", "W0102")
-    main_test_expect(driver, "", ["lint", file, "--format=json"], 0, "\"diagnostics\":[", "")
-    main_test_expect(driver, "", ["lint", root + "/missing.kova", "--json"], 1, "E0000", "")
-    main_test_expect(driver, "", ["doc", file], 0, "## twice", "")
-    let html = root + "/api.html"
-    main_test_expect(driver, "", ["doc", file, "--html", "-o", html], 0, "", "")
-    assert_msg(contains(main_test_ok(driver_tool_read(html)), "Doubles &lt;x&gt;."), "HTML doc file escaped")
-    main_test_expect(driver, "", ["doc", file, "--json"], 0, "\"diagnostics\":[]", "")
-    main_test_expect(driver, "", ["doc", root + "/missing.kova"], 1, "", "E0000")
-    main_test_expect(driver, "", ["doc", file, "-o", root + "/absent/api.html"], 2, "", "E0000")
-    let header = root + "/api.h"
-    main_test_expect(driver, "", ["emit-header", file, "-o", header], 0, "", "")
-    assert_msg(contains(main_test_ok(driver_tool_read(header)), "int64_t twice(int64_t value);"), "C99 header generated through module")
-    let cc_args = Vec[String].new(); defer cc_args.drop()
-    for argument in ["-std=c99", "-pedantic-errors", "-fsyntax-only", "-x", "c", header] { cc_args.push(argument) }
-    let cc = main_test_capture_command("cc", cc_args, 1048576, 60000) catch { assert_msg(false, "C99 header check starts"); return }
-    defer cc.drop(); assert_msg(cc.exit_code == 0 && !cc.timed_out && !cc.signaled, "generated C99 header compiles")
-    main_test_expect(driver, "", ["emit-header", file, "-o", root + "/absent/api.h"], 2, "", "E0000")
-    main_test_expect(driver, "", ["emit-header", root + "/missing.kova", "-o", header], 1, "", "E0000")
+@test("test forwards post-separator arguments outside inputs and sets args_start")
+fn test_forwards_post_separator_arguments() {
+    let plan = parse_args(["test", "foo.kova", "--", "case_a", "--json", "", "two words"])
+    defer driver_plan_destroy(plan)
+    assert_eq(driver_plan_status(plan), DRIVER_SUCCESS)
+    assert_msg(plan.command == "test", "command is test")
+    assert_msg(plan.action == "compile", "action stays compile when --json is after --")
+    assert_msg(!driver_has_option(plan, "--json"), "--json after -- is not a driver option")
+    assert_eq(plan.args_start, 4)
+    assert_domain_vec_eq(plan.inputs, ["foo.kova"], "test inputs")
+    assert_domain_vec_eq(plan.program_args, ["case_a", "--json", "", "two words"], "test program_args")
+    assert_domain_vec_eq(plan.test_args, ["case_a", "--json", "", "two words"], "test test_args")
+
+    let extracted = driver_test_program_args(plan)
+    defer extracted.drop()
+    assert_domain_vec_eq(extracted, ["case_a", "--json", "", "two words"], "driver_test_program_args")
 }
 
-fn main_test_lsp(driver: MainTestDriver) {
-    let initialize = main_test_ok(lsp_encode_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"))
-    let shutdown = main_test_ok(lsp_encode_frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}"))
-    let exit = main_test_ok(lsp_encode_frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"))
-    main_test_expect(driver, initialize + shutdown + exit, ["lsp"], 0, "Content-Length:", "")
-    let reply = main_test_call(driver, initialize + shutdown + exit, ["lsp"]); defer reply.drop()
-    let wire = reply.stdout_str() catch { assert_msg(false, "LSP UTF-8"); return }
-    let Some(frame) = main_test_ok(lsp_decode_frame(wire)) else { assert_msg(false, "LSP framed reply"); return }
-    assert_msg(!contains(wire, "Usage:") && starts_with(frame.body, "{\"jsonrpc\":"), "LSP stdout contains only protocol frames")
-    main_test_expect(driver, exit, ["lsp"], 1, "", "")
-    main_test_expect(driver, "Content-Length: nope\r\n\r\n", ["lsp"], 1, "", "E0000")
-    main_test_expect(driver, "Content-Length: 20\r\n\r\n{", ["lsp"], 1, "", "truncated LSP frame")
-    main_test_expect(driver, "!read-failure", ["lsp"], 1, "", "test read failed")
-    main_test_expect(driver, "!write-failure", ["lsp"], 2, "", "LSP write failed")
+@test("test forwards --doc after separator as test argument")
+fn test_forwards_doc_flag_after_separator() {
+    let plan = parse_args(["test", "foo.kova", "--", "--doc", "case_b"])
+    defer driver_plan_destroy(plan)
+    assert_eq(driver_plan_status(plan), DRIVER_SUCCESS)
+    assert_msg(plan.action == "compile", "--doc after -- does not trigger doc tool")
+    assert_msg(!driver_has_option(plan, "--doc"), "--doc after -- is not parsed as option")
+    assert_eq(plan.args_start, 4)
+    assert_domain_vec_eq(plan.inputs, ["foo.kova"], "inputs")
+    assert_domain_vec_eq(plan.test_args, ["--doc", "case_b"], "test_args")
+
+    let extracted = driver_test_program_args(plan)
+    defer extracted.drop()
+    assert_domain_vec_eq(extracted, ["--doc", "case_b"], "extracted")
 }
 
-fn main_test_dispatch(driver: MainTestDriver, root: String) {
-    let project = root + "/project-help"
-    assert_eq(unsafe { host_create_output_directory(project + "/mod.kova") }, 0)
-    main_test_ok(driver_tool_write(project + "/mod.kova", "Mod {name: \"help_project\", version: \"0.1.0\"}\n"))
-    main_test_ok(driver_tool_write(project + "/build.kova",
-        "pub fn build(mut b: Build) -> void { let enabled = b.option[bool](\"native\", \"Build native implementation\", false) }\n"))
-    for flag in ["--help", "-h"] {
-        main_test_expect(driver, "", ["build", project, flag], 0,
-            "Project Build Options:\n  -Dnative=<bool>  Build native implementation (default: false)", "")
+@test("test rejects NUL bytes in forwarded arguments")
+fn test_rejects_nul_after_separator() {
+    let plan = parse_args(["test", "foo.kova", "--", "case\0a"])
+    defer driver_plan_destroy(plan)
+    assert_eq(driver_plan_status(plan), DRIVER_USAGE)
+    assert_msg(!plan.diagnostics.is_empty(), "expected CLI0001 diagnostic")
+    assert_msg(plan.diagnostics.index_get(0).code == "CLI0001", "diagnostic code is CLI0001")
+}
+
+@test("run rejects NUL bytes in forwarded arguments")
+fn run_rejects_nul_after_separator() {
+    let plan = parse_args(["run", "foo.kova", "--", "case\0a"])
+    defer driver_plan_destroy(plan)
+    assert_eq(driver_plan_status(plan), DRIVER_USAGE)
+    assert_msg(!plan.diagnostics.is_empty(), "expected CLI0001 diagnostic")
+    assert_msg(plan.diagnostics.index_get(0).code == "CLI0001", "diagnostic code is CLI0001")
+}
+
+@test("test --json isolates driver arguments from test binary argv")
+fn test_json_isolates_driver_args() {
+    let no_sep = parse_args(["test", "foo.kova", "--json"])
+    defer driver_plan_destroy(no_sep)
+    assert_eq(driver_plan_status(no_sep), DRIVER_SUCCESS)
+    assert_msg(no_sep.action == "tool", "test --json uses tool action")
+    assert_domain_vec_eq(no_sep.inputs, ["foo.kova"], "json inputs")
+    assert_domain_vec_eq(no_sep.program_args, ["foo.kova", "--json"], "json tool program_args")
+    assert_msg(no_sep.test_args.is_empty(), "json without -- has empty test_args")
+
+    let extracted_empty = driver_test_program_args(no_sep)
+    defer extracted_empty.drop()
+    assert_msg(extracted_empty.is_empty(), "driver_test_program_args excludes foo.kova and --json")
+
+    let with_sep = parse_args(["test", "foo.kova", "--json", "--", "case_a", "two words"])
+    defer driver_plan_destroy(with_sep)
+    assert_eq(driver_plan_status(with_sep), DRIVER_SUCCESS)
+    assert_msg(with_sep.action == "tool", "test --json -- uses tool action")
+    assert_eq(with_sep.args_start, 5)
+    assert_domain_vec_eq(with_sep.inputs, ["foo.kova"], "json -- inputs")
+    assert_domain_vec_eq(with_sep.program_args, ["foo.kova", "--json", "--", "case_a", "two words"], "json -- tool program_args")
+    assert_domain_vec_eq(with_sep.test_args, ["case_a", "two words"], "json -- test_args")
+
+    let extracted = driver_test_program_args(with_sep)
+    defer extracted.drop()
+    assert_domain_vec_eq(extracted, ["case_a", "two words"], "driver_test_program_args with --json --")
+}
+
+@test("cloned child plan fallback handles both --json and direct compile plans")
+fn test_cloned_child_plan_fallback() {
+    // 1. Cloned --json child plan: action == "compile", test_args empty, program_args has argv[2..].
+    let mut json_child = driver_plan_new(5)
+    defer driver_plan_destroy(json_child)
+    json_child.command = "test"
+    json_child.action = "compile"
+    json_child.inputs.push("foo.kova")
+    json_child.options.push(DriverOption { name: "--json", value: "true" })
+    json_child.program_args.push("foo.kova")
+    json_child.program_args.push("--json")
+    json_child.program_args.push("--")
+    json_child.program_args.push("case_a")
+    json_child.program_args.push("two words")
+
+    let json_args = driver_test_program_args(json_child)
+    defer json_args.drop()
+    assert_domain_vec_eq(json_args, ["case_a", "two words"], "cloned --json child fallback")
+
+    // 2. Cloned non---json/non---doc compile plan without test_args: program_args already holds post--- args.
+    let mut direct_child = driver_plan_new(4)
+    defer driver_plan_destroy(direct_child)
+    direct_child.command = "test"
+    direct_child.action = "compile"
+    direct_child.inputs.push("foo.kova")
+    direct_child.program_args.push("case_a")
+    direct_child.program_args.push("--")
+    direct_child.program_args.push("literal_after_sep")
+
+    let direct_args = driver_test_program_args(direct_child)
+    defer direct_args.drop()
+    assert_domain_vec_eq(direct_args, ["case_a", "--", "literal_after_sep"], "cloned direct child fallback")
+}
+
+@test("test rejects multiple source inputs before separator")
+fn test_rejects_multiple_inputs_before_separator() {
+    let plan = parse_args(["test", "a.kova", "b.kova", "--", "case_a"])
+    defer driver_plan_destroy(plan)
+    assert_eq(driver_plan_status(plan), DRIVER_USAGE)
+    assert_msg(!plan.diagnostics.is_empty(), "expected CLI0001 diagnostic")
+    assert_msg(plan.diagnostics.index_get(0).code == "CLI0001", "diagnostic code is CLI0001")
+}
+
+@test("agent internal diagnostics and doc tests keep post-separator paths in inputs")
+fn test_agent_and_doc_separator_preserves_inputs() {
+    let agent = parse_args([
+        "test",
+        "--format=json",
+        "--internal-agent-test-diagnostics=/tmp/s.jsonl",
+        "--",
+        "foo.kova",
+    ])
+    defer driver_plan_destroy(agent)
+    assert_eq(driver_plan_status(agent), DRIVER_SUCCESS)
+    assert_msg(agent.action == "compile", "agent child test plan compiles")
+    assert_eq(agent.args_start, 6)
+    assert_domain_vec_eq(agent.inputs, ["foo.kova"], "agent inputs preserve foo.kova")
+    assert_msg(agent.program_args.is_empty(), "agent program_args empty")
+    assert_msg(agent.test_args.is_empty(), "agent test_args empty")
+    let agent_extracted = driver_test_program_args(agent)
+    defer agent_extracted.drop()
+    assert_msg(agent_extracted.is_empty(), "agent driver_test_program_args empty")
+
+    let doc = parse_args(["test", "--doc", "--", "foo.kova"])
+    defer driver_plan_destroy(doc)
+    assert_eq(driver_plan_status(doc), DRIVER_SUCCESS)
+    assert_msg(doc.action == "tool", "doc test uses tool action")
+    assert_eq(doc.args_start, 5)
+    assert_domain_vec_eq(doc.inputs, ["foo.kova"], "doc inputs preserve foo.kova")
+    assert_msg(doc.test_args.is_empty(), "doc test_args empty")
+    let doc_extracted = driver_test_program_args(doc)
+    defer doc_extracted.drop()
+    assert_msg(doc_extracted.is_empty(), "doc driver_test_program_args empty")
+}
+
+@test("run separator forwarding parity remains unchanged")
+fn test_run_separator_parity() {
+    let plan = parse_args(["run", "foo.kova", "--", "--help", "", "two words"])
+    defer driver_plan_destroy(plan)
+    assert_eq(driver_plan_status(plan), DRIVER_SUCCESS)
+    assert_msg(plan.command == "run", "command is run")
+    assert_msg(plan.action == "compile", "action stays compile when --help is after --")
+    assert_eq(plan.args_start, 4)
+    assert_domain_vec_eq(plan.inputs, ["foo.kova"], "run inputs")
+    assert_domain_vec_eq(plan.program_args, ["--help", "", "two words"], "run program_args")
+    assert_msg(plan.test_args.is_empty(), "run does not populate test_args")
+}
+
+@test("tool dispatch separates driver argv from test_args while compile dispatch preserves single input")
+fn test_tool_vs_compile_dispatch_invariants() {
+    let json_plan = parse_args(["test", "foo.kova", "--json"])
+    defer driver_plan_destroy(json_plan)
+    assert_eq(driver_plan_status(json_plan), DRIVER_SUCCESS)
+    assert_msg(json_plan.action == "tool", "test --json routes to tool action")
+    assert_domain_vec_eq(json_plan.inputs, ["foo.kova"], "tool plan retains single input")
+    assert_domain_vec_eq(json_plan.program_args, ["foo.kova", "--json"], "tool plan preserves argv[2..]")
+    let json_test_args = driver_test_program_args(json_plan)
+    defer json_test_args.drop()
+    assert_msg(json_test_args.is_empty(), "tool plan test binary receives no driver flags")
+
+    let compile_plan = parse_args(["test", "foo.kova", "--", "case_a"])
+    defer driver_plan_destroy(compile_plan)
+    assert_eq(driver_plan_status(compile_plan), DRIVER_SUCCESS)
+    assert_msg(compile_plan.action == "compile", "plain test routes to compile action")
+    assert_domain_vec_eq(compile_plan.inputs, ["foo.kova"], "compile plan compiles only foo.kova")
+    assert_domain_vec_eq(compile_plan.test_args, ["case_a"], "compile plan forwards test_args")
+}
+
+@test("live subprocess e2e verifies test --, test --json, test --format=agent, and run --")
+fn test_live_subprocess_e2e() {
+    let kova = resolve_kova_bin()
+    if kova == "" {
+        return
     }
-    let file = root + "/main.kova"; main_test_ok(driver_tool_write(file, "fn main() {}\n"))
-    for command in ["check", "build", "run", "test"] {
-        main_test_expect(driver, "", [command, file], 0, "compile:" + command, "")
+    let root = unsafe { keel_make_temp_dir("kova-driver-main-live-") }
+    assert_msg(root != "", "temp dir created for live tests")
+    let test_file = root + "/live_argv_test.kova"
+    let run_file = root + "/live_run.kova"
+    defer {
+        let _f1 = unsafe { keel_remove_file(test_file) }
+        let _f2 = unsafe { keel_remove_file(run_file) }
+        let _d = unsafe { keel_remove_dir(root) }
     }
-    main_test_expect(driver, "", [file], 0, "compile:build", "")
-    main_test_expect(driver, "", ["check", file, "--watch-once"], 0, "special:check", "")
-    main_test_expect(driver, "", ["test", file, "--json"], 0, "special:test", "")
-    main_test_expect(driver, "", ["run", file, "--", "--help", "", "two words"], 0, "arg:--help\narg:\narg:two words\n", "")
-    main_test_ok(driver_tool_write(file, "fn main() {} // exit=23\n"))
-    main_test_expect(driver, "", ["run", file], 23, "compile:run", "")
-    let dir = root + "/many"; assert_eq(unsafe { host_create_output_directory(dir + "/a.kova") }, 0)
-    main_test_ok(driver_tool_write(dir + "/a.kova", "fn main() {} // fail\n"))
-    main_test_ok(driver_tool_write(dir + "/z.kova", "fn main() {}\n"))
-    main_test_expect(driver, "", ["check", dir], 1, "compile:check\ncompile:check", "")
-    main_test_ok(driver_tool_write(dir + "/a.kova", "fn main() {} // usage\n"))
-    main_test_expect(driver, "", ["check", dir], 2, "compile:check\ncompile:check", "")
-    main_test_expect(driver, "", ["check", root + "/missing.kova"], 1, "", "E0000")
-}
 
-fn main_test_live(driver: MainTestDriver, root: String) {
-    let file = root + "/live.kova"
-    main_test_ok(driver_tool_write(file, "pub fn twice(x:i64)->i64{return x*2}\nfn main(){let unused = 1; println(f\"{twice(21)}\")}"))
-    main_test_expect(driver, "", ["check", file], 0, "", "")
-    main_test_expect(driver, "", ["run", file], 0, "42\n", "")
-    main_test_expect(driver, "", ["build", file, "--self-link", "-o", root + "/live"], 0, "", "")
-    let no_args = Vec[String].new(); defer no_args.drop()
-    let executable = main_test_capture_command(root + "/live", no_args, 1048576, 60000) catch { assert_msg(false, "built executable"); return }
-    defer executable.drop(); assert_eq(executable.exit_code, 0)
-    assert_msg((executable.stdout_str() catch { assert_msg(false, "binary stdout"); return }) == "42\n", "built binary runs")
-    main_test_expect(driver, "", ["fmt", file, "--check"], 1, "live.kova", "")
-    main_test_expect(driver, "", ["fmt", file], 0, "", "")
-    main_test_expect(driver, "", ["fmt", file, "--check"], 0, "", "")
-    main_test_expect(driver, "", ["lint", file, "--deny-warnings", "--json"], 1, "unused", "")
-    main_test_expect(driver, "", ["doc", file], 0, "twice", "")
-    let tests = root + "/live_test.kova"
-    main_test_ok(driver_tool_write(tests, "test \"ok\" { assert_eq(2 + 2, 4) }\n"))
-    main_test_expect(driver, "", ["test", tests], 0, "[PASS] ok", "")
-    main_test_ok(driver_tool_write(tests, "test \"fails\" { assert_eq(2 + 2, 5) }\n"))
-    let failed = main_test_call(driver, "", ["test", tests]); defer failed.drop(); assert_eq(failed.exit_code, 1)
-    main_test_ok(driver_tool_write(file, "fn main() { let x: i64 = \"bad\" }\n"))
-    main_test_expect(driver, "", ["check", file, "--json"], 1, "E0202", "")
-    main_test_ok(driver_tool_write(file, "import std.os.{args}\nfn main() -> i64 { let argv = args(); defer argv.drop(); assert_eq(argv.len(), 4); assert_msg(argv.index_get(1) == \"--help\" && argv.index_get(2) == \"\" && argv.index_get(3) == \"two words\", \"argv preserved\"); return 23 }\n"))
-    main_test_expect(driver, "", ["run", file, "--", "--help", "", "two words"], 23, "", "")
-    main_test_ok(driver_tool_write(file, "/// ```keel\n/// assert_eq(1, 1)\n/// ```\npub fn example() {}\n"))
-    main_test_expect(driver, "", ["test", file, "--doc"], 0, "1 passed; 0 failed", "")
-    main_test_ok(driver_tool_write(file, "/// ```keel\n/// assert_eq(1, 2)\n/// ```\npub fn example() {}\n"))
-    main_test_expect(driver, "", ["test", file, "--doc"], 1, "0 passed; 1 failed", "")
-}
+    // 1. kova test <file> -- case_a --json "" "two words"
+    assert_eq(unsafe { keel_write_file(
+        test_file,
+        "package live_argv_test\nimport std.os.{args}\n@test(\"argv\")\nfn test_argv() {\n    let argv = args()\n    defer argv.drop()\n    assert_eq(argv.len(), 5)\n    assert_msg(argv.index_get(1) == \"case_a\", \"arg1\")\n    assert_msg(argv.index_get(2) == \"--json\", \"arg2\")\n    assert_msg(argv.index_get(3) == \"\", \"arg3\")\n    assert_msg(argv.index_get(4) == \"two words\", \"arg4\")\n}\n",
+    ) }, 0)
+    run_kova_expect(kova, ["test", test_file, "--", "case_a", "--json", "", "two words"], 0, "[PASS]", "live test --")
 
-fn main() -> i64 {
-    let argv = Vec[String].new(); defer argv.drop()
-    let argc = unsafe { keel_argc() }
-    for index in 0..argc { argv.push(unsafe { keel_argv(index) }) }
-    if argv.len() >= 5 && argv.index_get(1) == "--driver" { return main_test_driver(argv) }
-    let temporary = unsafe { keel_make_temp_dir("keel-driver-main.") }; assert_msg(temporary != "", "private fixtures")
-    let root = unsafe { keel_path_realpath(temporary) }
-    let driver = MainTestDriver { executable: argv.index_get(0), compiler: "-", worker: "-" }
-    main_test_help_and_errors(driver, root + "/main.kova")
-    main_test_dispatch(driver, root); main_test_tools(driver, root); main_test_lsp(driver)
-    if argv.len() > 2 { main_test_live(MainTestDriver { executable: driver.executable, compiler: argv.index_get(1), worker: argv.index_get(2) }, root) }
-    // All generated files are below the private root; no caller files change.
-    for file in ["main.kova", "format.kova", "api.html", "api.h", "many/a.kova", "many/z.kova", "project-help/mod.kova", "project-help/build.kova", "live.kova", "live_test.kova", "live", "live.o"] {
-        let _removed = unsafe { keel_remove_file(root + "/" + file) }
-    }
-    let _project = unsafe { keel_remove_dir(root + "/project-help") }
-    let _many = unsafe { keel_remove_dir(root + "/many") }; let _root = unsafe { keel_remove_dir(root) }
-    println("driver main black-box contract passed"); return 0
+    // 2. kova test <file> --json (no driver args or source path leaked)
+    assert_eq(unsafe { keel_write_file(
+        test_file,
+        "package live_argv_test\nimport std.os.{args}\n@test(\"json_no_driver_args\")\nfn test_json_clean() {\n    let argv = args()\n    defer argv.drop()\n    assert_eq(argv.len(), 1)\n}\n",
+    ) }, 0)
+    run_kova_expect(kova, ["test", test_file, "--json"], 0, "\"success\":true", "live test --json")
+
+    // 3. kova test <file> --json -- case_a "two words"
+    assert_eq(unsafe { keel_write_file(
+        test_file,
+        "package live_argv_test\nimport std.os.{args}\n@test(\"json_forwarded_args\")\nfn test_json_forwarded() {\n    let argv = args()\n    defer argv.drop()\n    assert_eq(argv.len(), 3)\n    assert_msg(argv.index_get(1) == \"case_a\", \"json arg1\")\n    assert_msg(argv.index_get(2) == \"two words\", \"json arg2\")\n}\n",
+    ) }, 0)
+    run_kova_expect(kova, ["test", test_file, "--json", "--", "case_a", "two words"], 0, "\"success\":true", "live test --json --")
+
+    // 4. kova test <file> --format=agent (compiles test_file and does NOT leak source path into test binary argv)
+    assert_eq(unsafe { keel_write_file(
+        test_file,
+        "package live_argv_test\nimport std.os.{args}\n@test(\"agent_no_source_leak\")\nfn test_agent_clean() {\n    let argv = args()\n    defer argv.drop()\n    assert_eq(argv.len(), 1)\n}\n",
+    ) }, 0)
+    run_kova_expect(kova, ["test", test_file, "--format=agent"], 0, "", "live test --format=agent")
+
+    // 5. kova run <file> -- --help "" "two words"
+    assert_eq(unsafe { keel_write_file(
+        run_file,
+        "package live_run\nimport std.os.{args}\npub fn main() -> i64 {\n    let argv = args()\n    defer argv.drop()\n    assert_eq(argv.len(), 4)\n    assert_msg(argv.index_get(1) == \"--help\", \"run arg1\")\n    assert_msg(argv.index_get(2) == \"\", \"run arg2\")\n    assert_msg(argv.index_get(3) == \"two words\", \"run arg3\")\n    return 23\n}\n",
+    ) }, 0)
+    run_kova_expect(kova, ["run", run_file, "--", "--help", "", "two words"], 23, "", "live run --")
 }

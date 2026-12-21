@@ -942,9 +942,11 @@ bool PirLowerer::emit_globals(std::string& err) {
                 llvm::GlobalValue::LinkageTypes linkage = llvm::GlobalValue::InternalLinkage;
                 llvm::GlobalValue::VisibilityTypes vis = llvm::GlobalValue::DefaultVisibility;
                 if (config_.has_shard) {
-                    linkage = starts_with(gname, "$vtable.import.")
-                                  ? llvm::GlobalValue::WeakODRLinkage
-                                  : llvm::GlobalValue::ExternalLinkage;
+                    // Canonical vtable names can be encountered in more than
+                    // one package object during bootstrap. Coalesce every
+                    // shard definition by ODR identity instead of requiring a
+                    // single strong owner.
+                    linkage = llvm::GlobalValue::WeakODRLinkage;
                     vis = llvm::GlobalValue::HiddenVisibility;
                 }
                 auto* gv = new llvm::GlobalVariable(

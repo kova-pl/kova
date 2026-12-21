@@ -31,6 +31,7 @@ import fetch_toolchain_sdk as fetcher
 
 def write_sdk_tree(destination: Path, target: str, tag: str, record: dict) -> None:
     destination.mkdir(parents=True)
+    (destination / "bin").mkdir()
     (destination / "sdk-metadata.json").write_text(
         json.dumps({"tag": tag, "target": target, "schema_version": 2}),
         encoding="utf-8",
@@ -72,7 +73,7 @@ class LockfileTests(unittest.TestCase):
         lock = fetcher.load_lockfile(LOCKFILE)
         self.assertEqual(lock["schema_version"], 1)
         self.assertEqual(lock["repo"], "kova-pl/kova-toolchain")
-        self.assertEqual(lock["tag"], "llvm-23.1.6-sdk-v2")
+        self.assertEqual(lock["tag"], "llvm-23.1.6-sdk-v3")
         self.assertEqual(lock["llvm_version"], "23.1.6")
         self.assertEqual(
             set(lock["targets"]),
@@ -95,10 +96,10 @@ class LockfileTests(unittest.TestCase):
         self.assertEqual(
             {target: record["bytes"] for target, record in lock["targets"].items()},
             {
-                "linux-x86_64": 63058102,
-                "linux-aarch64": 60570928,
-                "macos-arm64": 51973869,
-                "windows-x86_64": 1055682034,
+                "linux-x86_64": 63065359,
+                "linux-aarch64": 60568054,
+                "macos-arm64": 51974039,
+                "windows-x86_64": 1075161209,
             },
         )
 
@@ -142,8 +143,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         plan = json.loads(completed.stdout)
         self.assertEqual(plan["target"], "linux-x86_64")
-        self.assertEqual(plan["tag"], "llvm-23.1.6-sdk-v2")
-        self.assertEqual(plan["bytes"], 63058102)
+        self.assertEqual(plan["tag"], "llvm-23.1.6-sdk-v3")
+        self.assertEqual(plan["bytes"], 63065359)
 
     def test_verify_only_cli_accepts_full_layout_and_rejects_missing_artifact(self):
         lock = fetcher.load_lockfile(LOCKFILE)
@@ -407,6 +408,7 @@ class EnvironmentTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.dest = self.root / "sdk"
         self.dest.mkdir()
+        (self.dest / "bin").mkdir()
 
     def emit(self, target: str) -> tuple[str, str]:
         env = self.root / f"{target}.env"
@@ -581,6 +583,7 @@ class HostToolsTests(unittest.TestCase):
                         f"CXX={dest}/bin/clang++",
                         f"HOST_CLANG_SHA256={record['sha256']}",
                         "HOST_CLANG_VERSION=23.1.6",
+                        f"KOVA_HOST_TOOLS_DIR={dest}",
                     ],
                 )
                 self.assertEqual(path_file.read_text().splitlines(), [str(dest / "bin")])
@@ -588,6 +591,136 @@ class HostToolsTests(unittest.TestCase):
                 with redirect_stderr(io.StringIO()) as output:
                     self.assertEqual(fetcher.main([*args, "--verify-only"]), 1)
                 self.assertIn("missing a usable bin/clang", output.getvalue())
+
+    def write_fake_clang(self, root: Path, version: str) -> Path:
+        binary = root / "bin" / "clang"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text(f"#!/bin/sh\necho 'clang version {version} (fixture)'\n", encoding="utf-8")
+        binary.chmod(0o755)
+        (root / "bin" / "clang++").symlink_to("clang")
+        return binary
+
+    def test_reuse_existing_host_tools_exports_all_environment(self):
+        lock = fetcher.load_lockfile(fetcher.HOST_TOOLS_LOCKFILE, host_tools=True)
+        record = lock["targets"]["linux-x86_64"]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.write_fake_clang(root, record["llvm_version"])
+            env_file = root / "github.env"
+            path_file = root / "github.path"
+            with patch.dict(os.environ, {"GITHUB_ENV": str(env_file), "GITHUB_PATH": str(path_file)}):
+                result = fetcher.main([
+                    "--host-tools", "--target", "linux-x86_64",
+                    "--dest", str(root / "downloaded"),
+                    "--reuse-existing", str(root), "--github-env",
+                ])
+            self.assertEqual(result, 0)
+            self.assertEqual(env_file.read_text().splitlines(), [
+                f"CC={root.resolve()}/bin/clang",
+                f"CXX={root.resolve()}/bin/clang++",
+                f"HOST_CLANG_SHA256={record['sha256']}",
+                f"HOST_CLANG_VERSION={record['llvm_version']}",
+                f"KOVA_HOST_TOOLS_DIR={root.resolve()}",
+            ])
+            self.assertEqual(path_file.read_text().splitlines(), [str((root / "bin").resolve())])
+            self.assertFalse((root / "downloaded").exists())
+
+    def test_reuse_existing_host_tools_rejects_wrong_version(self):
+        lock = fetcher.load_lockfile(fetcher.HOST_TOOLS_LOCKFILE, host_tools=True)
+        record = lock["targets"]["linux-x86_64"]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.write_fake_clang(root, "22.1.0")
+            with self.assertRaises(fetcher.SdkError):
+                fetcher.validate_reusable_host_tools(root, record)
+
+
+class ReusableSdkTests(unittest.TestCase):
+    def make_reusable_sdk(self, root: Path, version: str) -> Path:
+        sdk = root / "sdk"
+        config = sdk / "lib" / "cmake" / "llvm" / "LLVMConfig.cmake"
+        config.parent.mkdir(parents=True)
+        config.write_text(f'set(LLVM_PACKAGE_VERSION "{version}")\n', encoding="utf-8")
+        libc = sdk / "sysroot" / "lib" / "libc.a"
+        libc.parent.mkdir(parents=True)
+        libc.write_bytes(b"fixture")
+        return sdk
+
+    def test_reuse_existing_sdk_without_llvm_config_binary_exports_all_environment(self):
+        lock = fetcher.load_lockfile(LOCKFILE)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sdk = self.make_reusable_sdk(root, lock["llvm_version"])
+            env_file = root / "github.env"
+            path_file = root / "github.path"
+            with patch.dict(os.environ, {"GITHUB_ENV": str(env_file), "GITHUB_PATH": str(path_file)}):
+                result = fetcher.main([
+                    "--target", "linux-x86_64", "--dest", str(root / "downloaded"),
+                    "--reuse-existing", str(sdk), "--github-env",
+                ])
+            self.assertEqual(result, 0)
+            self.assertEqual(env_file.read_text().splitlines(), [
+                f"LLVM_ROOT={sdk.resolve()}",
+                "KOVA_STATIC_TOOLCHAIN=ON",
+                f"KOVA_SDK_SHA256={lock['targets']['linux-x86_64']['sha256']}",
+                f"KOVA_MUSL_SYSROOT={sdk.resolve()}/sysroot",
+                f"KOVA_STATIC_TOOLCHAIN_SYSROOT={sdk.resolve()}/sysroot/lib",
+            ])
+            self.assertEqual(
+                (sdk / fetcher.MARKER).read_text(encoding="utf-8"),
+                f"{lock['targets']['linux-x86_64']['sha256']}\n",
+            )
+            self.assertFalse(path_file.exists())
+            self.assertFalse((root / "downloaded").exists())
+
+    def test_reuse_existing_sdk_marker_write_permission_error_is_ignored(self):
+        lock = fetcher.load_lockfile(LOCKFILE)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sdk = self.make_reusable_sdk(root, lock["llvm_version"])
+            with patch.object(Path, "write_text", side_effect=PermissionError("read-only")):
+                result = fetcher.main([
+                    "--target", "linux-x86_64", "--dest", str(root / "downloaded"),
+                    "--reuse-existing", str(sdk),
+                ])
+            self.assertEqual(result, 0)
+            self.assertFalse((sdk / fetcher.MARKER).exists())
+
+    def test_reuse_existing_sdk_version_mismatch_falls_back_to_download(self):
+        lock = fetcher.load_lockfile(LOCKFILE)
+        record = dict(lock["targets"]["linux-x86_64"])
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            reusable = self.make_reusable_sdk(root, "22.1.0")
+            source = root / "source"
+            write_sdk_tree(source, "linux-x86_64", lock["tag"], record)
+            (source / "lib" / "cmake" / "llvm").mkdir(parents=True, exist_ok=True)
+            (source / "lib" / "cmake" / "llvm" / "LLVMConfig.cmake").write_text(
+                f'set(LLVM_PACKAGE_VERSION "{lock["llvm_version"]}")\n', encoding="utf-8"
+            )
+            (source / "sysroot" / "lib").mkdir(parents=True, exist_ok=True)
+            (source / "sysroot" / "lib" / "libc.a").write_bytes(b"fixture")
+            archive = root / "sdk.tar.zst"
+            with tarfile.open(root / "sdk.tar", "w") as tar:
+                tar.add(source, arcname=".")
+            subprocess.run(["zstd", "-q", str(root / "sdk.tar"), "-o", str(archive)], check=True)
+            record.update(url=archive.as_uri(), sha256=fetcher.sha256_file(archive), bytes=archive.stat().st_size)
+            test_lock = dict(lock)
+            test_lock["targets"] = dict(lock["targets"])
+            test_lock["targets"]["linux-x86_64"] = record
+            destination = root / "downloaded"
+            env_file = root / "github.env"
+            path_file = root / "github.path"
+            with patch.object(fetcher, "load_lockfile", return_value=test_lock), \
+                    patch.object(fetcher, "download_record", side_effect=lambda item, path: shutil.copyfile(archive, path)), \
+                    patch.dict(os.environ, {"GITHUB_ENV": str(env_file), "GITHUB_PATH": str(path_file)}):
+                result = fetcher.main([
+                    "--target", "linux-x86_64", "--dest", str(destination),
+                    "--reuse-existing", str(reusable), "--github-env",
+                ])
+            self.assertEqual(result, 0)
+            self.assertEqual((destination / "sdk-metadata.json").is_file(), True)
+            self.assertIn(f"LLVM_ROOT={destination.resolve()}", env_file.read_text())
 
 
 class ReleaseDownloadTests(unittest.TestCase):

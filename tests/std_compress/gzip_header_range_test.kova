@@ -5,6 +5,10 @@ package tests.std_compress.gzip_header_range_test
 import std.bytes.{Bytes}
 import std.compress
 
+extern "C" fn keel_rt_compress_caps() -> u32
+extern "C" fn keel_rt_set_env(name: String, value: String) -> void
+extern "C" fn keel_env_get(name: String) -> String
+
 fn fail_bytes() -> Bytes {
     assert_eq(0, 1)
     return Bytes.new()
@@ -321,9 +325,267 @@ fn test_gzip_truncated_fhcrc_bounds() -> void {
     verify_truncated_fhcrc_case(true, true, true, 1)
 }
 
+fn expect_ok_payload_with_limits(
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+    expected: []u8,
+) -> void {
+    let mut out = Bytes.new()
+    defer out.drop()
+    gzip_decompress_into(mut out, input, start, end, limits) catch {
+        assert_eq(0, 1)
+        return
+    }
+    assert(out.eq(expected))
+}
+
+fn expect_quota_exceeded_with_limits(
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> void {
+    let mut out = Bytes.new()
+    defer out.drop()
+    let res = gzip_decompress_into(mut out, input, start, end, limits)
+    let ok = match res {
+        Err(CompressErr.QuotaExceeded) => true,
+        _ => false,
+    }
+    assert(ok)
+}
+
+fn expect_unsupported_with_limits(
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> void {
+    let mut out = Bytes.new()
+    defer out.drop()
+    let res = gzip_decompress_into(mut out, input, start, end, limits)
+    let ok = match res {
+        Err(CompressErr.Unsupported) => true,
+        _ => false,
+    }
+    assert(ok)
+}
+
+fn flip_byte_at(mut buf: Bytes, pos: i64) -> void {
+    let orig = buf.at(pos) ?? (builtin.lossy_to[u8](0))
+    buf.set(pos, builtin.lossy_to[u8](builtin.to[i64](orig) ^ 0x01)) catch { assert_eq(0, 1) }
+}
+
+fn verify_member_quota_boundaries() -> void {
+    let p1 = Bytes.from_str("member-one-") catch { fail_bytes() }
+    defer p1.drop()
+    let p2 = Bytes.from_str("member-two-") catch { fail_bytes() }
+    defer p2.drop()
+    let p3 = Bytes.from_str("member-three") catch { fail_bytes() }
+    defer p3.drop()
+
+    let m1 = build_gzip_member(p1.as_slice(), false, false, false, false, false)
+    defer m1.drop()
+    let m2 = build_gzip_member(p2.as_slice(), false, false, false, false, false)
+    defer m2.drop()
+    let m3 = build_gzip_member(p3.as_slice(), false, false, false, false, false)
+    defer m3.drop()
+
+    let limit_one = DecompressLimits.default().with_entries(1)
+    let limit_zero = DecompressLimits.default().with_entries(0)
+    let limit_neg = DecompressLimits.default().with_entries(-3)
+
+    // 1 member with max_entries = 1 -> Ok
+    expect_ok_payload_with_limits(m1.as_slice(), 0, m1.len(), limit_one, p1.as_slice())
+
+    // 2 members with max_entries = 1 -> QuotaExceeded
+    let mut two = Bytes.with_capacity(m1.len() + m2.len())
+    defer two.drop()
+    two.append_bytes(m1.as_slice()) catch { assert_eq(0, 1) }
+    two.append_bytes(m2.as_slice()) catch { assert_eq(0, 1) }
+    expect_quota_exceeded_with_limits(two.as_slice(), 0, two.len(), limit_one)
+
+    // Multi-member with max_entries = 0 or negative -> unlimited (Ok)
+    let mut three = Bytes.with_capacity(m1.len() + m2.len() + m3.len())
+    defer three.drop()
+    three.append_bytes(m1.as_slice()) catch { assert_eq(0, 1) }
+    three.append_bytes(m2.as_slice()) catch { assert_eq(0, 1) }
+    three.append_bytes(m3.as_slice()) catch { assert_eq(0, 1) }
+    let expected_three = Bytes.from_str("member-one-member-two-member-three") catch { fail_bytes() }
+    defer expected_three.drop()
+    expect_ok_payload_with_limits(three.as_slice(), 0, three.len(), limit_zero, expected_three.as_slice())
+    expect_ok_payload_with_limits(three.as_slice(), 0, three.len(), limit_neg, expected_three.as_slice())
+    let limit_u32_wrap = DecompressLimits.default().with_entries(4294967297)
+    let limit_i64_max = DecompressLimits.default().with_entries(9223372036854775807)
+    expect_ok_payload_with_limits(three.as_slice(), 0, three.len(), limit_u32_wrap, expected_three.as_slice())
+    expect_ok_payload_with_limits(three.as_slice(), 0, three.len(), limit_i64_max, expected_three.as_slice())
+
+    // 4096 valid empty members under default limit (4096) -> Ok; 4097 -> QuotaExceeded
+    let empty_payload = Bytes.new()
+    defer empty_payload.drop()
+    let empty_member = build_gzip_member(empty_payload.as_slice(), false, false, false, false, false)
+    defer empty_member.drop()
+    let mut many = Bytes.with_capacity(empty_member.len() * 4097)
+    defer many.drop()
+    let mut count = 0
+    while count < 4096 {
+        many.append_bytes(empty_member.as_slice()) catch { assert_eq(0, 1) }
+        count += 1
+    }
+    expect_ok_payload_with_limits(many.as_slice(), 0, many.len(), DecompressLimits.default(), empty_payload.as_slice())
+
+    many.append_bytes(empty_member.as_slice()) catch { assert_eq(0, 1) }
+    expect_quota_exceeded_with_limits(many.as_slice(), 0, many.len(), DecompressLimits.default())
+}
+
+fn verify_multi_member_checksum_and_trailing_errors() -> void {
+    let p1 = Bytes.from_str("first-no-fhcrc-") catch { fail_bytes() }
+    defer p1.drop()
+    let p2 = Bytes.from_str("second-member-payload") catch { fail_bytes() }
+    defer p2.drop()
+
+    // First member deliberately has NO FHCRC so native zlib is exercised.
+    let m1 = build_gzip_member(p1.as_slice(), false, false, false, false, false)
+    defer m1.drop()
+
+    // 1. First member without FHCRC, second member with corrupted FHCRC -> ChecksumMismatch
+    let m2_bad_hcrc = build_gzip_member(p2.as_slice(), true, true, false, true, true)
+    defer m2_bad_hcrc.drop()
+    let mut bad_hcrc_stream = Bytes.with_capacity(m1.len() + m2_bad_hcrc.len())
+    defer bad_hcrc_stream.drop()
+    bad_hcrc_stream.append_bytes(m1.as_slice()) catch { assert_eq(0, 1) }
+    bad_hcrc_stream.append_bytes(m2_bad_hcrc.as_slice()) catch { assert_eq(0, 1) }
+
+    // Also verify reclassification does not duplicate or mutate caller's pre-existing output on native path.
+    let prefix = Bytes.from_str("existing:") catch { fail_bytes() }
+    defer prefix.drop()
+    let mut out_keep = Bytes.from_str("existing:") catch { fail_bytes() }
+    defer out_keep.drop()
+    let hcrc_res = gzip_decompress_into(
+        mut out_keep,
+        bad_hcrc_stream.as_slice(),
+        0,
+        bad_hcrc_stream.len(),
+        DecompressLimits.default(),
+    )
+    let hcrc_ok = match hcrc_res {
+        Err(CompressErr.ChecksumMismatch) => true,
+        _ => false,
+    }
+    assert(hcrc_ok)
+    if (unsafe(ffi) { keel_rt_compress_caps() } & 2) != 0 {
+        assert(out_keep.eq(prefix.as_slice()))
+    } else {
+        assert(out_keep.len() <= prefix.len() + p1.len())
+    }
+
+    // 2. Second member CRC32 corrupted -> ChecksumMismatch
+    let m2_ok = build_gzip_member(p2.as_slice(), false, false, false, false, false)
+    defer m2_ok.drop()
+    let mut bad_crc_stream = Bytes.with_capacity(m1.len() + m2_ok.len())
+    defer bad_crc_stream.drop()
+    bad_crc_stream.append_bytes(m1.as_slice()) catch { assert_eq(0, 1) }
+    bad_crc_stream.append_bytes(m2_ok.as_slice()) catch { assert_eq(0, 1) }
+    // Trailer is last 8 bytes: [CRC32 (4 bytes)][ISIZE (4 bytes)]
+    flip_byte_at(mut bad_crc_stream, bad_crc_stream.len() - 8)
+    expect_checksum_mismatch(bad_crc_stream.as_slice(), 0, bad_crc_stream.len())
+
+    // 3. Second member ISIZE corrupted -> ChecksumMismatch
+    let mut bad_isize_stream = Bytes.with_capacity(m1.len() + m2_ok.len())
+    defer bad_isize_stream.drop()
+    bad_isize_stream.append_bytes(m1.as_slice()) catch { assert_eq(0, 1) }
+    bad_isize_stream.append_bytes(m2_ok.as_slice()) catch { assert_eq(0, 1) }
+    flip_byte_at(mut bad_isize_stream, bad_isize_stream.len() - 4)
+    expect_checksum_mismatch(bad_isize_stream.as_slice(), 0, bad_isize_stream.len())
+
+    // 4. First member without FHCRC, second member FHCRC truncated (0 and 1 byte left) -> Malformed
+    let m2_with_hcrc = build_gzip_member(p2.as_slice(), true, true, true, true, false)
+    defer m2_with_hcrc.drop()
+    let m2_hdr_len = compute_header_prefix_len(true, true, true)
+    let mut trunc_stream = Bytes.with_capacity(m1.len() + m2_with_hcrc.len())
+    defer trunc_stream.drop()
+    trunc_stream.append_bytes(m1.as_slice()) catch { assert_eq(0, 1) }
+    trunc_stream.append_bytes(m2_with_hcrc.as_slice()) catch { assert_eq(0, 1) }
+    let m2_hcrc_pos = m1.len() + m2_hdr_len
+    expect_malformed(trunc_stream.as_slice(), 0, m2_hcrc_pos)
+    expect_malformed(trunc_stream.as_slice(), 0, m2_hcrc_pos + 1)
+    flip_byte_at(mut trunc_stream, m2_hcrc_pos + 1)
+    expect_malformed(trunc_stream.as_slice(), 0, m2_hcrc_pos)
+    expect_malformed(trunc_stream.as_slice(), 0, m2_hcrc_pos + 1)
+
+    // 5. Valid member followed by invalid trailing bytes -> matches pure-path contract
+    let mut bad_tail = Bytes.with_capacity(m1.len() + 4)
+    defer bad_tail.drop()
+    bad_tail.append_bytes(m1.as_slice()) catch { assert_eq(0, 1) }
+    push_u8(mut bad_tail, 0xde)
+    push_u8(mut bad_tail, 0xad)
+    push_u8(mut bad_tail, 0xbe)
+    push_u8(mut bad_tail, 0xef)
+    expect_malformed(bad_tail.as_slice(), 0, bad_tail.len())
+    expect_quota_exceeded_with_limits(
+        bad_tail.as_slice(),
+        0,
+        bad_tail.len(),
+        DecompressLimits.default().with_entries(1),
+    )
+
+    // Valid member followed by >= 18-byte gzip header with unsupported CM=9 -> Unsupported
+    let mut bad_cm_tail = Bytes.with_capacity(m1.len() + 18)
+    defer bad_cm_tail.drop()
+    bad_cm_tail.append_bytes(m1.as_slice()) catch { assert_eq(0, 1) }
+    push_u8(mut bad_cm_tail, 0x1f)
+    push_u8(mut bad_cm_tail, 0x8b)
+    push_u8(mut bad_cm_tail, 9)
+    let mut pad = 0
+    while pad < 15 {
+        push_u8(mut bad_cm_tail, 0)
+        pad += 1
+    }
+    expect_unsupported_with_limits(
+        bad_cm_tail.as_slice(),
+        0,
+        bad_cm_tail.len(),
+        DecompressLimits.default(),
+    )
+}
+
 @test("gzip multi-member truncated FHCRC respects declared logical range")
 fn test_gzip_multi_member_truncated_fhcrc() -> void {
     verify_multi_member_second_fhcrc_truncated()
+}
+
+@test("gzip enforces member count quotas across native and pure backends")
+fn test_gzip_member_quota_boundaries() -> void {
+    verify_member_quota_boundaries()
+}
+
+@test("gzip preserves FHCRC, CRC32, ISIZE, truncation, and trailing-byte error classification")
+fn test_gzip_multi_member_checksum_and_trailing_errors() -> void {
+    verify_multi_member_checksum_and_trailing_errors()
+}
+
+@test("gzip native and pure modes enforce identical member quota and checksum policies")
+fn test_gzip_native_pure_parity() -> void {
+    let prev_env = unsafe(ffi) { keel_env_get("KEEL_COMPRESS_DISABLE_NATIVE") }
+    defer { unsafe(ffi) { keel_rt_set_env("KEEL_COMPRESS_DISABLE_NATIVE", prev_env) } }
+    if prev_env == "0" {
+        assert_eq(unsafe(ffi) { keel_rt_compress_caps() } & 2, 2)
+    } else if prev_env == "1" {
+        assert_eq(unsafe(ffi) { keel_rt_compress_caps() } & 2, 0)
+    }
+    let had_native = (unsafe(ffi) { keel_rt_compress_caps() } & 2) != 0
+    verify_member_quota_boundaries()
+    verify_multi_member_checksum_and_trailing_errors()
+    if had_native {
+        unsafe(ffi) { keel_rt_set_env("KEEL_COMPRESS_DISABLE_NATIVE", "1") }
+        assert_eq(unsafe(ffi) { keel_rt_compress_caps() } & 2, 0)
+        verify_member_quota_boundaries()
+        verify_multi_member_checksum_and_trailing_errors()
+        unsafe(ffi) { keel_rt_set_env("KEEL_COMPRESS_DISABLE_NATIVE", "0") }
+        assert_eq(unsafe(ffi) { keel_rt_compress_caps() } & 2, 2)
+    }
 }
 
 fn main() -> i64 {
@@ -331,6 +593,9 @@ fn main() -> i64 {
     test_gzip_corrupt_fhcrc_with_explicit_range()
     test_gzip_truncated_fhcrc_bounds()
     test_gzip_multi_member_truncated_fhcrc()
-    println("PASS gzip FHCRC logical range validation")
+    test_gzip_member_quota_boundaries()
+    test_gzip_multi_member_checksum_and_trailing_errors()
+    test_gzip_native_pure_parity()
+    println("PASS gzip FHCRC logical range, member quota, and checksum validation")
     return 0
 }
