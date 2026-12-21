@@ -1,0 +1,251 @@
+//! Conformance tests for `@derive(Args)` positional value validation, defaults,
+//! and environment variable fallbacks across `Option[u16]`, `Option[bool]`, and `bool`.
+
+import std.cli.{arg, Args, CliErr, CommandErrKind, parse_args_with_env}
+
+@derive(Args)
+struct PositionalCli {
+    @arg(positional: true, env: "POS_PORT")
+    pub port: Option[u16],
+    @arg(positional: true, env: "POS_DRY_RUN")
+    pub dry_run: Option[bool],
+    @arg(positional: true, env: "POS_ENABLED")
+    pub enabled: bool,
+}
+
+@derive(Args)
+struct PositionalDefaultsCli {
+    @arg(positional: true, env: "DEF_PORT", default: "8080")
+    pub port: Option[u16],
+    @arg(positional: true, env: "DEF_DRY_RUN", default: "true")
+    pub dry_run: Option[bool],
+    @arg(positional: true, env: "DEF_VERBOSE", default: "true")
+    pub verbose: bool,
+    @arg(positional: true, env: "DEF_STRICT", default: "true")
+    pub strict: bool,
+}
+
+@no_suspend
+fn empty_env(key: String) -> Option[String] {
+    let _k = key
+    return None
+}
+
+@no_suspend
+fn empty_bool_env(key: String) -> Option[String] {
+    if key == "POS_ENABLED" { return Some("") }
+    return None
+}
+
+@no_suspend
+fn valid_pos_env(key: String) -> Option[String] {
+    if key == "POS_PORT" { return Some("9090") }
+    if key == "POS_DRY_RUN" { return Some("true") }
+    if key == "POS_ENABLED" { return Some("yes") }
+    return None
+}
+
+@no_suspend
+fn valid_def_env(key: String) -> Option[String] {
+    if key == "DEF_PORT" { return Some("9091") }
+    if key == "DEF_DRY_RUN" { return Some("false") }
+    if key == "DEF_VERBOSE" { return Some("false") }
+    if key == "DEF_STRICT" { return Some("0") }
+    return None
+}
+
+@no_suspend
+fn bad_port_env(key: String) -> Option[String] {
+    if key == "POS_PORT" { return Some("not-a-port") }
+    return None
+}
+
+@no_suspend
+fn oor_port_env(key: String) -> Option[String] {
+    if key == "POS_PORT" { return Some("70000") }
+    return None
+}
+
+@no_suspend
+fn bad_opt_bool_env(key: String) -> Option[String] {
+    if key == "POS_DRY_RUN" { return Some("maybe") }
+    return None
+}
+
+@no_suspend
+fn bad_bool_env(key: String) -> Option[String] {
+    if key == "POS_ENABLED" { return Some("definitely") }
+    return None
+}
+
+@no_suspend
+fn bad_defaulted_bool_env(key: String) -> Option[String] {
+    if key == "DEF_VERBOSE" { return Some("bogus") }
+    return None
+}
+
+fn expect_parse_err[T](
+    res: Result[T, CliErr],
+    expected_kind: CommandErrKind,
+    expected_arg: String,
+) {
+    match res {
+        Ok(_) => { assert(false) },
+        Err(CliErr.Parse(err)) => {
+            assert(err.kind == expected_kind)
+            assert_eq(err.arg, expected_arg)
+            assert_eq(err.exit_code(), 2)
+        },
+        Err(CliErr.Help(_)) => { assert(false) },
+    }
+}
+
+@test("derived positional missing values and defaults preserve None and bool defaults")
+fn test_positional_missing_and_defaults() {
+    let empty_argv: []String = []
+
+    let cfg = parse_args_with_env[PositionalCli](
+        empty_argv,
+        empty_env,
+    ) catch { assert(false); return }
+    assert(cfg.port == None)
+    assert(cfg.dry_run == None)
+    assert(!cfg.enabled)
+
+    let def_cfg = parse_args_with_env[PositionalDefaultsCli](
+        empty_argv,
+        empty_env,
+    ) catch { assert(false); return }
+    assert(def_cfg.port == Some(8080))
+    assert(def_cfg.dry_run == Some(true))
+    assert(def_cfg.verbose)
+    assert(def_cfg.strict)
+}
+
+@test("derived positional env fallback and CLI precedence")
+fn test_positional_env_fallback_and_precedence() {
+    let empty_argv: []String = []
+
+    // Env populates omitted positional fields.
+    let from_env = parse_args_with_env[PositionalCli](
+        empty_argv,
+        valid_pos_env,
+    ) catch { assert(false); return }
+    assert(from_env.port == Some(9090))
+    assert(from_env.dry_run == Some(true))
+    assert(from_env.enabled)
+
+    // Env overrides both @arg(default: ...) and struct field defaults.
+    let def_from_env = parse_args_with_env[PositionalDefaultsCli](
+        empty_argv,
+        valid_def_env,
+    ) catch { assert(false); return }
+    assert(def_from_env.port == Some(9091))
+    assert(def_from_env.dry_run == Some(false))
+    assert(!def_from_env.verbose)
+    assert(!def_from_env.strict)
+
+    // Explicit positional arguments take precedence over environment variables.
+    let argv_override: [3]String = ["4000", "false", "no"]
+    let from_cli = parse_args_with_env[PositionalCli](
+        argv_override[0..3],
+        valid_pos_env,
+    ) catch { assert(false); return }
+    assert(from_cli.port == Some(4000))
+    assert(from_cli.dry_run == Some(false))
+    assert(!from_cli.enabled)
+
+    // Partial positional arguments override only supplied positions; remaining fall back to env.
+    let argv_partial: [1]String = ["4040"]
+    let partial = parse_args_with_env[PositionalCli](
+        argv_partial[0..1],
+        valid_pos_env,
+    ) catch { assert(false); return }
+    assert(partial.port == Some(4040))
+    assert(partial.dry_run == Some(true))
+    assert(partial.enabled)
+}
+
+@test("derived positional empty bool environment value means true")
+fn test_positional_empty_bool_env() {
+    let empty_argv: []String = []
+    let cfg = parse_args_with_env[PositionalCli](
+        empty_argv,
+        empty_bool_env,
+    ) catch { assert(false); return }
+    assert(cfg.enabled)
+}
+
+@test("derived positional rejects invalid Option[u16], Option[bool], and bool CLI values")
+fn test_positional_invalid_cli_values() {
+    let bad_port: [1]String = ["abc"]
+    expect_parse_err(
+        parse_args_with_env[PositionalCli](bad_port[0..1], empty_env),
+        CommandErrKind.InvalidInt,
+        "port",
+    )
+
+    let oor_port: [1]String = ["70000"]
+    expect_parse_err(
+        parse_args_with_env[PositionalCli](oor_port[0..1], empty_env),
+        CommandErrKind.OutOfRange,
+        "port",
+    )
+
+    let bad_opt_bool: [2]String = ["8080", "maybe"]
+    expect_parse_err(
+        parse_args_with_env[PositionalCli](bad_opt_bool[0..2], empty_env),
+        CommandErrKind.InvalidBool,
+        "dry_run",
+    )
+
+    let bad_bool: [3]String = ["8080", "true", "not-a-bool"]
+    expect_parse_err(
+        parse_args_with_env[PositionalCli](bad_bool[0..3], empty_env),
+        CommandErrKind.InvalidBool,
+        "enabled",
+    )
+
+    // Invalid CLI value on a defaulted bool positional must fail rather than falling back to default.
+    let bad_defaulted_bool: [3]String = ["8080", "true", "not-a-bool"]
+    expect_parse_err(
+        parse_args_with_env[PositionalDefaultsCli](bad_defaulted_bool[0..3], empty_env),
+        CommandErrKind.InvalidBool,
+        "verbose",
+    )
+}
+
+@test("derived positional rejects invalid environment variable values with typed errors")
+fn test_positional_invalid_env_values() {
+    let empty_argv: []String = []
+
+    expect_parse_err(
+        parse_args_with_env[PositionalCli](empty_argv, bad_port_env),
+        CommandErrKind.InvalidInt,
+        "port",
+    )
+
+    expect_parse_err(
+        parse_args_with_env[PositionalCli](empty_argv, oor_port_env),
+        CommandErrKind.OutOfRange,
+        "port",
+    )
+
+    expect_parse_err(
+        parse_args_with_env[PositionalCli](empty_argv, bad_opt_bool_env),
+        CommandErrKind.InvalidBool,
+        "dry_run",
+    )
+
+    expect_parse_err(
+        parse_args_with_env[PositionalCli](empty_argv, bad_bool_env),
+        CommandErrKind.InvalidBool,
+        "enabled",
+    )
+
+    expect_parse_err(
+        parse_args_with_env[PositionalDefaultsCli](empty_argv, bad_defaulted_bool_env),
+        CommandErrKind.InvalidBool,
+        "verbose",
+    )
+}
