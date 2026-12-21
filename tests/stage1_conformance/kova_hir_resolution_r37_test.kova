@@ -1,0 +1,325 @@
+//! Regression tests for R37 PR-02:
+//! 1. Declaration-order-independent Send/Sync composite fixed-point propagation
+//!    across struct fields (including reverse declaration order & wrapped fields)
+//!    and enum variant payloads, while preserving @thread_bound and uninstantiated
+//!    generic type parameter semantics.
+//! 2. Per-source-file import alias isolation across files in the same package,
+//!    covering type resolution, trait bounds, direct/qualified function calls,
+//!    and monomorphization/generic type arguments.
+package kova_hir_resolution_r37_tests
+
+import stage1.kova_syntax_arena.{AstArena, SyntaxTokenStream, lex_syntax_source}
+import stage1.kova_syntax_decl.{parse_syntax_tokens}
+import stage1.kova_hir_pool.{
+    HirTargetLayout, PkgExports,
+    HIR_NONE, HIR_TY_DYN, HIR_TSEMA_SEND, HIR_TSEMA_SYNC, HIR_TSEMA_THREAD_BOUND, HIR_TSEMA_UNIQUE,
+    hir_i64,
+}
+import stage1.kova_hir_model.{
+    TypedHir,
+    HIR_EXPR_CALL, HIR_STMT_RETURN,
+}
+import stage1.kova_hir_borrow.{lower_source_to_hir, lower_ast_with_tokens_to_hir}
+import stage1.storage.vec.{DomainVec}
+import std.text.{contains}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn assert_no_hir_errors(hir: TypedHir, label: String) {
+    if hir.error_count() > 0 {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            unsafe { keel_eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg) }
+            i += 1
+        }
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+    }
+}
+
+fn find_type_def_idx(hir: TypedHir, name: String) -> i64 {
+    let mut i: i64 = 0
+    while i < hir.types.len() {
+        let td = hir.types.index_get(i)
+        if !td.is_imported && hir.pool.sym_text(td.name_sym) == name {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn assert_type_thread_flags(hir: TypedHir, name: String, expect_send: bool, expect_sync: bool) {
+    let idx = find_type_def_idx(hir, name)
+    assert_msg(idx >= 0, "expected local type `" + name + "`")
+    let td = hir.types.index_get(idx)
+    let trow = hir.pool.type_row(td.type_id)
+
+    assert_msg(hir.pool.is_send(td.type_id) == expect_send, name + ": pool.is_send mismatch")
+    assert_msg(hir.pool.is_sync(td.type_id) == expect_sync, name + ": pool.is_sync mismatch")
+    assert_msg(((td.sema_flags & HIR_TSEMA_SEND) != 0) == expect_send, name + ": HirTypeDef SEND flag mismatch")
+    assert_msg(((td.sema_flags & HIR_TSEMA_SYNC) != 0) == expect_sync, name + ": HirTypeDef SYNC flag mismatch")
+    assert_msg(((trow.sema_flags & HIR_TSEMA_SEND) != 0) == expect_send, name + ": HirTypePool SEND flag mismatch")
+    assert_msg(((trow.sema_flags & HIR_TSEMA_SYNC) != 0) == expect_sync, name + ": HirTypePool SYNC flag mismatch")
+}
+
+fn assert_first_field_pool_thread_flags(hir: TypedHir, struct_name: String, expect_send: bool, expect_sync: bool) {
+    let idx = find_type_def_idx(hir, struct_name)
+    assert_msg(idx >= 0, "expected local struct `" + struct_name + "`")
+    let td = hir.types.index_get(idx)
+    assert_msg(td.field_len > 0, struct_name + " must have at least one field")
+    let fd = hir.fields.index_get(hir_i64(td.field_start))
+    assert_msg(hir.pool.is_send(fd.type_id) == expect_send, struct_name + ".field[0]: pool.is_send mismatch")
+    assert_msg(hir.pool.is_sync(fd.type_id) == expect_sync, struct_name + ".field[0]: pool.is_sync mismatch")
+}
+
+fn first_return_call_expr_id(hir: TypedHir, fn_name: String) -> u32 {
+    let fid = hir.find_func_by_name(fn_name)
+    assert_msg(fid != HIR_NONE, "missing function `" + fn_name + "`")
+    let f = hir.funcs.index_get(hir_i64(fid))
+    assert_msg(f.body_id != HIR_NONE, "function `" + fn_name + "` missing body")
+    let body = hir.bodies.index_get(hir_i64(f.body_id))
+    let blk = hir.blocks.index_get(hir_i64(body.root_block))
+    let mut i: i64 = 0
+    while i < hir_i64(blk.stmt_len) {
+        let st = hir.stmts.index_get(hir_i64(blk.stmt_start) + i)
+        if st.kind == HIR_STMT_RETURN && st.data0 != HIR_NONE {
+            let e = hir.exprs.index_get(hir_i64(st.data0))
+            if e.kind == HIR_EXPR_CALL {
+                return st.data0
+            }
+        }
+        i += 1
+    }
+    assert_msg(false, "no HIR_EXPR_CALL in return statement of `" + fn_name + "`")
+    return HIR_NONE
+}
+
+fn first_param_bound_trait_id(hir: TypedHir, fn_name: String) -> u32 {
+    let fid = hir.find_func_by_name(fn_name)
+    assert_msg(fid != HIR_NONE, "missing function `" + fn_name + "`")
+    let mut i: i64 = 0
+    while i < hir.type_param_bounds.len() {
+        let b = hir.type_param_bounds.index_get(i)
+        if b.owner_fn_id == fid {
+            return b.trait_id
+        }
+        i += 1
+    }
+    assert_msg(false, "missing type param bound on `" + fn_name + "`")
+    return HIR_NONE
+}
+
+@test("1. Send/Sync fixed-point propagation is declaration-order independent for structs and enums")
+fn test_send_sync_composite_fixed_point_propagation() {
+    let src = "package demo.thread_traits\n" +
+        // Outer declared BEFORE Inner, which contains @thread_bound NonSend
+        "pub struct Top { pub outer: Outer }\n" +
+        "pub struct Outer { pub inner: Inner }\n" +
+        "pub struct OuterOpt { pub maybe: Option[Inner] }\n" +
+        "pub struct OuterTuple { pub pair: (Inner, i64) }\n" +
+        "pub struct HoldOptBox { pub b: GenericOptBox[Inner] }\n" +
+        "pub enum OuterMsg { Empty, Wrap(Inner) }\n" +
+        "pub enum Msg { Hold(NonSend) }\n" +
+        "pub struct Inner { pub handle: NonSend }\n" +
+        "pub struct PtrBox { pub p: *const i64 }\n" +
+        "pub enum PtrEnum { Empty, Raw(*const i64) }\n" +
+        "@thread_bound\n" +
+        "pub struct NonSend { pub raw: i64 }\n" +
+        // Clean composites & generic uninstantiated composites (including wrapped T) must retain Send+Sync
+        "pub struct PureStruct { pub x: i64, pub y: bool }\n" +
+        "pub enum PureEnum { Idle, Count(i64) }\n" +
+        "pub struct GenericBox[T] { pub value: T }\n" +
+        "pub enum GenericOpt[T] { NoneVal, SomeVal(T) }\n" +
+        "pub struct GenericOptBox[T] { pub v: Option[T] }\n" +
+        "pub enum GenericTupleEnum[T] { Empty, Pair((T, i64)) }\n"
+
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_source_to_hir(src, "thread_traits.kova", 1, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+
+    assert_no_hir_errors(hir, "thread_traits")
+
+    // @thread_bound invariant
+    let ns_idx = find_type_def_idx(hir, "NonSend")
+    assert_msg(ns_idx >= 0, "NonSend must exist")
+    let ns_td = hir.types.index_get(ns_idx)
+    assert_msg((ns_td.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0, "NonSend must keep HIR_TSEMA_THREAD_BOUND")
+    assert_type_thread_flags(hir, "NonSend", false, false)
+
+    // Direct, reverse-order, multi-hop, wrapped, and enum composites must all clear Send & Sync
+    assert_type_thread_flags(hir, "Inner", false, false)
+    assert_type_thread_flags(hir, "Outer", false, false)
+    assert_type_thread_flags(hir, "Top", false, false)
+    assert_type_thread_flags(hir, "OuterOpt", false, false)
+    assert_type_thread_flags(hir, "OuterTuple", false, false)
+    assert_type_thread_flags(hir, "HoldOptBox", false, false)
+    assert_type_thread_flags(hir, "Msg", false, false)
+    assert_type_thread_flags(hir, "OuterMsg", false, false)
+    assert_type_thread_flags(hir, "PtrBox", false, false)
+    assert_type_thread_flags(hir, "PtrEnum", false, false)
+
+    // Derived HirTypePool rows for wrapped / generic-instantiated fields must also clear Send & Sync
+    assert_first_field_pool_thread_flags(hir, "OuterOpt", false, false)
+    assert_first_field_pool_thread_flags(hir, "OuterTuple", false, false)
+    assert_first_field_pool_thread_flags(hir, "HoldOptBox", false, false)
+
+    // Clean composites and uninstantiated generic types (including wrapped T) keep Send & Sync
+    assert_type_thread_flags(hir, "PureStruct", true, true)
+    assert_type_thread_flags(hir, "PureEnum", true, true)
+    assert_type_thread_flags(hir, "GenericBox", true, true)
+    assert_type_thread_flags(hir, "GenericOpt", true, true)
+    assert_type_thread_flags(hir, "GenericOptBox", true, true)
+    assert_type_thread_flags(hir, "GenericTupleEnum", true, true)
+}
+
+@test("2. Per-file import aliases stay isolated across files in the same package")
+fn test_per_file_import_alias_isolation() {
+    let alpha_src = "package pkg.alpha\n" +
+        "pub struct Item { pub a: i64 }\n" +
+        "pub trait Marker { fn mark(self) -> i64 }\n" +
+        "pub fn make() -> i64 { return 11 }\n"
+
+    let beta_src = "package pkg.beta\n" +
+        "pub struct Item { pub b: i64 }\n" +
+        "pub trait Marker { fn mark(self) -> i64 }\n" +
+        "pub fn make() -> i64 { return 22 }\n"
+
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let alpha_hir = lower_source_to_hir(alpha_src, "alpha.kova", 10, empty_exp, HirTargetLayout.host_default())
+    defer alpha_hir.destroy()
+    assert_no_hir_errors(alpha_hir, "pkg.alpha")
+
+    let beta_hir = lower_source_to_hir(beta_src, "beta.kova", 20, empty_exp, HirTargetLayout.host_default())
+    defer beta_hir.destroy()
+    assert_no_hir_errors(beta_hir, "pkg.beta")
+
+    let merged_exp = PkgExports.empty()
+    defer merged_exp.destroy()
+    merged_exp.merge_from(alpha_hir.exports)
+    merged_exp.merge_from(beta_hir.exports)
+
+    // Same package `demo.consumer`, two files `a.kova` (file_id=1) and `b.kova` (file_id=2)
+    // using the EXACT same alias names (`dep`, `AliasedItem`, `AliasedTrait`, `aliased_make`)
+    // bound to different upstream packages (`pkg.alpha` vs `pkg.beta`).
+    let file_a_src = "package demo.consumer\n" +
+        "import pkg.alpha as dep\n" +
+        "import pkg.alpha.{Item as AliasedItem, Marker as AliasedTrait, make as aliased_make}\n" +
+        "pub fn a_type_pkg(x: dep.Item) -> dep.Item { return x }\n" +
+        "pub fn a_type_item(x: AliasedItem) -> AliasedItem { return x }\n" +
+        "pub fn a_bound_pkg[T: dep.Marker](x: T) -> T { return x }\n" +
+        "pub fn a_bound_item[T: AliasedTrait](x: T) -> T { return x }\n" +
+        "pub fn a_call_pkg() -> i64 { return dep.make() }\n" +
+        "pub fn a_call_item() -> i64 { return aliased_make() }\n" +
+        "pub fn a_mono_pkg(x: dep.Item) -> dep.Item { return shared_id[dep.Item](x) }\n" +
+        "pub fn a_mono_item(x: AliasedItem) -> AliasedItem { return shared_id[AliasedItem](x) }\n" +
+        "pub fn a_dyn(x: dyn dep.Marker) -> dyn AliasedTrait { return x }\n"
+
+    let file_b_src = "package demo.consumer\n" +
+        "import pkg.beta as dep\n" +
+        "import pkg.beta.{Item as AliasedItem, Marker as AliasedTrait, make as aliased_make}\n" +
+        "pub fn shared_id[T](x: T) -> T { return x }\n" +
+        "pub fn b_type_pkg(x: dep.Item) -> dep.Item { return x }\n" +
+        "pub fn b_type_item(x: AliasedItem) -> AliasedItem { return x }\n" +
+        "pub fn b_bound_pkg[T: dep.Marker](x: T) -> T { return x }\n" +
+        "pub fn b_bound_item[T: AliasedTrait](x: T) -> T { return x }\n" +
+        "pub fn b_call_pkg() -> i64 { return dep.make() }\n" +
+        "pub fn b_call_item() -> i64 { return aliased_make() }\n" +
+        "pub fn b_mono_pkg(x: dep.Item) -> dep.Item { return shared_id[dep.Item](x) }\n" +
+        "pub fn b_mono_item(x: AliasedItem) -> AliasedItem { return shared_id[AliasedItem](x) }\n" +
+        "pub fn b_dyn(x: dyn dep.Marker) -> dyn AliasedTrait { return x }\n" +
+        "pub struct dep { pub local_v: i64 }\n"
+
+    let stream_a = lex_syntax_source(file_a_src, "a.kova", 1)
+    let arena_a = parse_syntax_tokens(stream_a, 0, 1)
+    let stream_b = lex_syntax_source(file_b_src, "b.kova", 2)
+    let arena_b = parse_syntax_tokens(stream_b, 0, 2)
+
+    let asts = DomainVec[AstArena].with_capacity(2)
+    let streams = DomainVec[SyntaxTokenStream].with_capacity(2)
+    asts.push(arena_a)
+    asts.push(arena_b)
+    streams.push(stream_a)
+    streams.push(stream_b)
+
+    let hir = lower_ast_with_tokens_to_hir(asts, streams, merged_exp, HirTargetLayout.host_default())
+    asts.destroy()
+    streams.destroy()
+    defer hir.destroy()
+
+    assert_no_hir_errors(hir, "consumer_multi_file_alias")
+
+    // 1. Type resolution path: a.kova -> pkg.alpha.Item, b.kova -> pkg.beta.Item
+    let a_tp = hir.funcs.index_get(hir_i64(hir.find_func_by_name("a_type_pkg"))).ret_type
+    let a_ti = hir.funcs.index_get(hir_i64(hir.find_func_by_name("a_type_item"))).ret_type
+    let b_tp = hir.funcs.index_get(hir_i64(hir.find_func_by_name("b_type_pkg"))).ret_type
+    let b_ti = hir.funcs.index_get(hir_i64(hir.find_func_by_name("b_type_item"))).ret_type
+    assert_eq(a_tp, a_ti)
+    assert_eq(b_tp, b_ti)
+    assert_msg(a_tp != b_tp, "a.kova and b.kova aliases must resolve to distinct Item types")
+    assert_eq(hir.pool.sym_text(hir.pool.type_row(a_tp).pkg_sym), "pkg.alpha")
+    assert_eq(hir.pool.sym_text(hir.pool.type_row(b_tp).pkg_sym), "pkg.beta")
+
+    // 2. Trait bound resolution path: a.kova -> pkg.alpha.Marker, b.kova -> pkg.beta.Marker
+    let a_bp = first_param_bound_trait_id(hir, "a_bound_pkg")
+    let a_bi = first_param_bound_trait_id(hir, "a_bound_item")
+    let b_bp = first_param_bound_trait_id(hir, "b_bound_pkg")
+    let b_bi = first_param_bound_trait_id(hir, "b_bound_item")
+    assert_msg(a_bp != HIR_NONE && b_bp != HIR_NONE, "trait bounds must resolve")
+    assert_eq(a_bp, a_bi)
+    assert_eq(b_bp, b_bi)
+    assert_msg(a_bp != b_bp, "a.kova and b.kova trait bounds must resolve to distinct Marker traits")
+
+    // 3. dyn Trait alias isolation: a.kova -> pkg.alpha.Marker, b.kova -> pkg.beta.Marker
+    let a_dyn_fn = hir.funcs.index_get(hir_i64(hir.find_func_by_name("a_dyn")))
+    let b_dyn_fn = hir.funcs.index_get(hir_i64(hir.find_func_by_name("b_dyn")))
+    let a_dyn_param = hir.params.index_get(hir_i64(a_dyn_fn.param_start)).type_id
+    let b_dyn_param = hir.params.index_get(hir_i64(b_dyn_fn.param_start)).type_id
+    let a_dyn_ret = a_dyn_fn.ret_type
+    let b_dyn_ret = b_dyn_fn.ret_type
+    assert_eq(a_dyn_param, a_dyn_ret)
+    assert_eq(b_dyn_param, b_dyn_ret)
+    assert_msg(a_dyn_ret != b_dyn_ret, "a.kova and b.kova dyn Trait types must be distinct")
+    let a_dyn_row = hir.pool.type_row(a_dyn_ret)
+    let b_dyn_row = hir.pool.type_row(b_dyn_ret)
+    assert_eq(a_dyn_row.kind, HIR_TY_DYN)
+    assert_eq(b_dyn_row.kind, HIR_TY_DYN)
+    assert_eq(a_dyn_row.def_id, a_bp)
+    assert_eq(b_dyn_row.def_id, b_bp)
+    assert_msg(a_dyn_row.def_id != b_dyn_row.def_id, "dyn Trait def_ids must be isolated per file")
+}
+
+
+@test("Drop uniqueness propagates through Option after late marking")
+fn test_drop_unique_propagates_through_option() {
+    let src = "package demo.drop_unique\n" +
+        "pub struct Outer { pub value: Option[Inner], pub result: Result[i64, Inner], pub tuple: (i64, Inner), pub generic: GenericBox[Inner] }\n" +
+        "pub struct GenericBox[T] { pub value: T }\n" +
+        "pub struct Inner { pub value: i64 }\n" +
+        "impl Drop for Inner { fn drop(move self) -> void {} }\n"
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_source_to_hir(src, "drop_unique.kova", 1, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+
+    assert_no_hir_errors(hir, "drop_unique")
+    let inner_idx = find_type_def_idx(hir, "Inner")
+    let outer_idx = find_type_def_idx(hir, "Outer")
+    assert_msg(inner_idx >= 0 && outer_idx >= 0, "expected Inner and Outer")
+    let inner = hir.types.index_get(inner_idx)
+    let outer = hir.types.index_get(outer_idx)
+    assert_msg(hir.pool.is_unique(inner.type_id), "Drop must mark Inner unique")
+    let option_field = hir.fields.index_get(hir_i64(outer.field_start))
+    let result_field = hir.fields.index_get(hir_i64(outer.field_start + 1))
+    let tuple_field = hir.fields.index_get(hir_i64(outer.field_start + 2))
+    let generic_field = hir.fields.index_get(hir_i64(outer.field_start + 3))
+    assert_msg(hir.pool.is_unique(option_field.type_id), "Option[Inner] must be unique")
+    assert_msg(hir.pool.is_unique(result_field.type_id), "Result with Inner must be unique")
+    assert_msg(hir.pool.is_unique(tuple_field.type_id), "tuple with Inner must be unique")
+    assert_msg(hir.pool.is_unique(generic_field.type_id), "generic instantiation with Inner must be unique")
+    assert_msg(hir.pool.is_unique(outer.type_id), "Outer must be unique through Option[Inner]")
+}

@@ -37,6 +37,10 @@ int32_t keel_rt_gzip_decompress(const uint8_t* in, size_t in_len, size_t max_out
     (void)in; (void)in_len; (void)max_out;
     return compress_wasm_unavailable(out_ptr, out_len);
 }
+int32_t keel_rt_gzip_decompress_limited(const uint8_t* in, size_t in_len, size_t max_out, size_t max_members, uint8_t** out_ptr, size_t* out_len) {
+    (void)in; (void)in_len; (void)max_out; (void)max_members;
+    return compress_wasm_unavailable(out_ptr, out_len);
+}
 int32_t keel_rt_zlib_compress(const uint8_t* in, size_t in_len, int32_t level, uint8_t** out_ptr, size_t* out_len) {
     (void)in; (void)in_len; (void)level;
     return compress_wasm_unavailable(out_ptr, out_len);
@@ -654,7 +658,7 @@ static int32_t keel_zlib_compress_window(
 
 static int32_t keel_zlib_decompress_window(
     const uint8_t* in, size_t in_len, size_t max_output_bytes,
-    int window_bits, bool allow_multi_member,
+    int window_bits, bool allow_multi_member, size_t max_members,
     uint8_t** out_ptr, size_t* out_len) {
     if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
     if (!keel_zlib_ready()) return KEEL_COMPRESS_UNAVAILABLE;
@@ -670,6 +674,7 @@ static int32_t keel_zlib_decompress_window(
     uint8_t scratch[KEEL_COMPRESS_SCRATCH_BYTES];
 
     size_t in_off = 0;
+    size_t members = 1u;
     int32_t status = KEEL_COMPRESS_OK;
     bool done = false;
 
@@ -708,6 +713,11 @@ static int32_t keel_zlib_decompress_window(
                 break;
             }
             if (allow_multi_member) {
+                if (max_members > 0u && members >= max_members) {
+                    status = KEEL_COMPRESS_LIMIT_EXCEEDED;
+                    break;
+                }
+                members += 1u;
                 if (KEEL_Z_inflateReset(&zs) != Z_OK) {
                     status = KEEL_COMPRESS_SYSTEM;
                     break;
@@ -758,7 +768,14 @@ int32_t keel_rt_gzip_compress(
 int32_t keel_rt_gzip_decompress(
     const uint8_t* in, size_t in_len, size_t max_output_bytes,
     uint8_t** out_ptr, size_t* out_len) {
-    return keel_zlib_decompress_window(in, in_len, max_output_bytes, 15 + 16, true, out_ptr, out_len);
+    return keel_zlib_decompress_window(in, in_len, max_output_bytes, 15 + 16, true, 0u, out_ptr, out_len);
+}
+
+int32_t keel_rt_gzip_decompress_limited(
+    const uint8_t* in, size_t in_len, size_t max_output_bytes,
+    size_t max_members,
+    uint8_t** out_ptr, size_t* out_len) {
+    return keel_zlib_decompress_window(in, in_len, max_output_bytes, 15 + 16, true, max_members, out_ptr, out_len);
 }
 
 int32_t keel_rt_zlib_compress(
@@ -770,7 +787,7 @@ int32_t keel_rt_zlib_compress(
 int32_t keel_rt_zlib_decompress(
     const uint8_t* in, size_t in_len, size_t max_output_bytes,
     uint8_t** out_ptr, size_t* out_len) {
-    return keel_zlib_decompress_window(in, in_len, max_output_bytes, 15, false, out_ptr, out_len);
+    return keel_zlib_decompress_window(in, in_len, max_output_bytes, 15, false, 0u, out_ptr, out_len);
 }
 
 int32_t keel_rt_deflate_compress(
@@ -782,7 +799,7 @@ int32_t keel_rt_deflate_compress(
 int32_t keel_rt_deflate_decompress(
     const uint8_t* in, size_t in_len, size_t max_output_bytes,
     uint8_t** out_ptr, size_t* out_len) {
-    return keel_zlib_decompress_window(in, in_len, max_output_bytes, -15, false, out_ptr, out_len);
+    return keel_zlib_decompress_window(in, in_len, max_output_bytes, -15, false, 0u, out_ptr, out_len);
 }
 
 #else
@@ -796,6 +813,12 @@ int32_t keel_rt_gzip_compress(const uint8_t* in, size_t in_len, int32_t level, u
 }
 int32_t keel_rt_gzip_decompress(const uint8_t* in, size_t in_len, size_t max_out, uint8_t** out_ptr, size_t* out_len) {
     (void)max_out;
+    if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
+    return KEEL_COMPRESS_UNAVAILABLE;
+}
+int32_t keel_rt_gzip_decompress_limited(const uint8_t* in, size_t in_len, size_t max_out, size_t max_members, uint8_t** out_ptr, size_t* out_len) {
+    (void)max_out;
+    (void)max_members;
     if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
     return KEEL_COMPRESS_UNAVAILABLE;
 }

@@ -7,7 +7,7 @@ import rt.atomic.{atomic_cmpxchg_i32_raw, atomic_exchange_u32, atomic_fetch_add_
 import rt.mem.allocation.{calloc, free, memset}
 import rt.mem.arena_layout.{at, store, zero_chain, ChunkPool, ChunkRecord, Chain, Lease,
     Header, Arena, ArenaCache, CHUNK_BYTES, POISON, TRACK_CHUNK, POOL_CAP,
-    RECLAIM_WATERMARK, RAW, ARENA, CACHED, LEASED, FROZEN, FROZEN_RETURNED}
+    RECLAIM_WATERMARK, RAW, ARENA, ARENA_LARGE, CACHED, LEASED, FROZEN, FROZEN_RETURNED}
 
 const ARENA_CACHE_CHUNK_COUNT_OFFSET: usize = 136
 const ARENA_CACHE_IDS_LEFT_OFFSET: usize = 160
@@ -326,6 +326,27 @@ pub fn find_chunk(base: usize) -> usize {
             let entry = at[ChunkRecord](address)
             if (*entry).base == base { return address }
             address = (*entry).hash_next
+        }
+    }
+    return 0
+}
+
+@export("keel_mem_find_chunk_for_addr")
+@io
+pub fn find_chunk_for_addr(addr: usize) -> usize {
+    if addr == 0 { return 0 }
+    let exact = find_chunk(addr & ~(CHUNK_BYTES - 1))
+    if exact != 0 { return exact }
+    unsafe {
+        let mut address = (*pool_global()).owned_chunks
+        while address != 0 {
+            let entry = at[ChunkRecord](address)
+            if (*entry).kind == ARENA_LARGE {
+                let base = (*entry).base
+                let span = (*entry).span_bytes
+                if addr >= base && addr - base < span { return address }
+            }
+            address = (*entry).pool_next
         }
     }
     return 0

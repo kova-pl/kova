@@ -82,6 +82,14 @@ int32_t keel_rt_gzip_decompress(
     const uint8_t* in, size_t in_len, size_t max_output_bytes,
     uint8_t** out_ptr, size_t* out_len);
 
+/* Bounded multi-member gzip decompression with an explicit member-count quota.
+ * `max_members == 0` disables the member-count cap (matching the 5-argument ABI).
+ * Exceeding `max_output_bytes` or `max_members` returns KEEL_COMPRESS_LIMIT_EXCEEDED. */
+int32_t keel_rt_gzip_decompress_limited(
+    const uint8_t* in, size_t in_len, size_t max_output_bytes,
+    size_t max_members,
+    uint8_t** out_ptr, size_t* out_len);
+
 int32_t keel_rt_zlib_compress(
     const uint8_t* in, size_t in_len, int32_t level,
     uint8_t** out_ptr, size_t* out_len);

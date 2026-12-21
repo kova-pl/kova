@@ -79,6 +79,7 @@ pub const CORO_CLEANUP_DEFER: u32 = 0
 pub const CORO_CLEANUP_MEM_POP: u32 = 1
 pub const CORO_CLEANUP_CTX_POP: u32 = 2
 pub const CORO_CLEANUP_ERRDEFER: u32 = 3
+pub const CORO_MAX_CLEANUP_SITES: i64 = 64
 
 pub const CORO_SLOT_PARAM: u32 = 1
 pub const CORO_SLOT_LOCAL: u32 = 2
@@ -490,6 +491,20 @@ fn add_payload_slot(pool: CbpirInternPool, slots: DomainVec[CoroFrameSlot],
     return Ok(fidx)
 }
 
+fn add_cleanup_site(cleanups: DomainVec[CoroCleanupSite], fn_name: String,
+                    kind: u32, blk_local: u32, orig_inst: u32) -> Result[u32, String] {
+    if cleanups.len() >= CORO_MAX_CLEANUP_SITES {
+        return Err("pir_coro_frame: coroutine '" + fn_name + "' exceeds maximum of 64 cleanup sites")
+    }
+    let bit = cf_u32(cleanups.len())
+    cleanups.try_push(CoroCleanupSite {
+        bit_idx: bit, kind: kind, blk_local: blk_local, orig_inst: orig_inst,
+    }) catch {
+        return Err("pir_coro_frame: oom cleanup site")
+    }
+    return Ok(bit)
+}
+
 // Analyze a pod and materialize its `@repr(.c)` `F$Frame` struct in `pool`.
 // Promotes all parameters, locals (including address-taken locals), control-flow temp
 // results, loop bounds, child-call output slots, and cross-suspend SSA values into
@@ -521,6 +536,7 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
     }
     let is_raw_ssa = has_cfg_ops || (has_param_op && !has_struct_ops)
 
+    let mut plan_ok = false
     let slots = DomainVec[CoroFrameSlot].with_capacity(16)
     let field_rows = DomainVec[CbpirField].with_capacity(26)
     defer field_rows.drop()
@@ -533,6 +549,18 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
     let mut inst_loop_end_slot = DomainVec[u32].with_capacity(insts_len + 1)
     let cleanups = DomainVec[CoroCleanupSite].with_capacity(4)
     let mut inst_cleanup_idx = DomainVec[u32].with_capacity(insts_len + 1)
+    defer {
+        if !plan_ok {
+            slots.drop()
+            param_field_ids.drop()
+            local_slot_by_sym.drop()
+            inst_slot_by_local.drop()
+            inst_child_slot.drop()
+            inst_loop_end_slot.drop()
+            cleanups.drop()
+            inst_cleanup_idx.drop()
+        }
+    }
 
     for _ in 0..insts_len {
         inst_slot_by_local.push(CBPIR_NONE)
@@ -566,6 +594,12 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
     let is_borrow_mut_self = (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
     let borrow_mut_params = DomainVec[CoroBorrowMutParam].with_capacity(4)
     let borrow_mut_by_sym = DomainMap[u32, i64].with_capacity(4)
+    defer {
+        if !plan_ok {
+            borrow_mut_params.drop()
+            borrow_mut_by_sym.drop()
+        }
+    }
     for pi in 0..plen {
         let pm = pool.fields.index_get(pstart + pi)
         if is_void_type(pool, pm.type_id) {
@@ -707,26 +741,16 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
         }
 
         if op == CBPIR_OP_DEFER {
-            if cleanups.len() < 64 {
-                let bit = cf_u32(cleanups.len())
-                let ckind = if (ins.flags & CBPIR_IF_AUX_A) != 0 { CORO_CLEANUP_ERRDEFER } else { CORO_CLEANUP_DEFER }
-                cleanups.push(CoroCleanupSite {
-                    bit_idx: bit, kind: ckind, blk_local: ins.op0, orig_inst: i_u32,
-                })
-                inst_cleanup_idx.index_set(i, bit)
-            }
+            let ckind = if (ins.flags & CBPIR_IF_AUX_A) != 0 { CORO_CLEANUP_ERRDEFER } else { CORO_CLEANUP_DEFER }
+            let bit = add_cleanup_site(cleanups, fn_name, ckind, ins.op0, i_u32)?
+            inst_cleanup_idx.index_set(i, bit)
             continue
         }
 
         if op == CBPIR_OP_WITH_MEM || op == CBPIR_OP_WITH_CTX {
-            if cleanups.len() < 64 {
-                let bit = cf_u32(cleanups.len())
-                let ckind = if op == CBPIR_OP_WITH_MEM { CORO_CLEANUP_MEM_POP } else { CORO_CLEANUP_CTX_POP }
-                cleanups.push(CoroCleanupSite {
-                    bit_idx: bit, kind: ckind, blk_local: CBPIR_NONE, orig_inst: i_u32,
-                })
-                inst_cleanup_idx.index_set(i, bit)
-            }
+            let ckind = if op == CBPIR_OP_WITH_MEM { CORO_CLEANUP_MEM_POP } else { CORO_CLEANUP_CTX_POP }
+            let bit = add_cleanup_site(cleanups, fn_name, ckind, CBPIR_NONE, i_u32)?
+            inst_cleanup_idx.index_set(i, bit)
         }
 
         if op == CBPIR_OP_WITH_EXPR {
@@ -742,11 +766,8 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
                     }
                 }
             }
-            if has_mem_push && cleanups.len() < 64 {
-                let bit = cf_u32(cleanups.len())
-                cleanups.push(CoroCleanupSite {
-                    bit_idx: bit, kind: CORO_CLEANUP_MEM_POP, blk_local: CBPIR_NONE, orig_inst: i_u32,
-                })
+            if has_mem_push {
+                let bit = add_cleanup_site(cleanups, fn_name, CORO_CLEANUP_MEM_POP, CBPIR_NONE, i_u32)?
                 inst_cleanup_idx.index_set(i, bit)
             }
         }
@@ -774,13 +795,8 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
             next_slot_seq += 1
             inst_slot_by_local.index_set(i, hdr_f)
             inst_loop_end_slot.index_set(i, val_f)
-            if cleanups.len() < 64 {
-                let bit = cf_u32(cleanups.len())
-                cleanups.push(CoroCleanupSite {
-                    bit_idx: bit, kind: CORO_CLEANUP_CTX_POP, blk_local: hdr_f, orig_inst: i_u32,
-                })
-                inst_cleanup_idx.index_set(i, bit)
-            }
+            let bit = add_cleanup_site(cleanups, fn_name, CORO_CLEANUP_CTX_POP, hdr_f, i_u32)?
+            inst_cleanup_idx.index_set(i, bit)
             continue
         }
 
@@ -921,6 +937,7 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
         coro_intern_ptr_mut(pool, fd.ret_type)?
     }
 
+    plan_ok = true
     return Ok(PirCoroPlan {
         fn_id: fn_id,
         pod_idx: pod_idx,

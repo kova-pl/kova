@@ -1,0 +1,194 @@
+//! Conformance tests for side-effect-free `context` lookahead in
+//! `kova_syntax_expr` (PR-04).
+package kova_context_lookahead_tests
+
+import stage1.kinds.{TOK_PLUS, TOK_RPAREN, TOK_RBRACE}
+import stage1.kova_syntax_arena.{
+    AST_FLAG_NONE,
+    AST_ERROR_EXPR,
+    AST_FN_DECL, AST_BLOCK, AST_STMT_LET, AST_STMT_RETURN,
+    AST_EXPR_INT, AST_EXPR_IDENT, AST_EXPR_BINARY, AST_EXPR_CALL, AST_EXPR_CONTEXT,
+    lex_syntax_source, syn_to_i64, syn_to_u32,
+}
+import stage1.kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
+import stage1.kova_syntax_decl.{parse_source}
+
+@test("context + 1 does not swallow + and parses as binary addition")
+fn test_context_plus_one_does_not_swallow_plus() {
+    let stream = lex_syntax_source("context + 1", "context_plus.kova", 1)
+    defer stream.destroy()
+    let p = syntax_parser_from_stream(stream, 0, 1)
+    defer p.destroy_state()
+    defer p.arena.destroy()
+
+    let root = parse_expr(p, 1, false, false)
+    assert_eq(p.arena.error_count(), 0)
+    assert_eq(p.pos(), 3)
+    assert_msg(p.at_eof(), "parser should reach EOF after `context + 1`")
+    assert_eq(p.arena.node_count(), 3)
+    assert_eq(p.arena.count_kind(AST_EXPR_CONTEXT), 0)
+    assert_eq(p.arena.count_kind(AST_EXPR_IDENT), 1)
+    assert_eq(p.arena.count_kind(AST_EXPR_INT), 1)
+    assert_eq(p.arena.count_kind(AST_EXPR_BINARY), 1)
+    assert_eq(p.arena.count_kind(AST_ERROR_EXPR), 0)
+
+    let bin = p.arena.node(root)
+    assert_eq(bin.kind, AST_EXPR_BINARY)
+    assert_eq(bin.data0, syn_to_u32(TOK_PLUS))
+    assert_eq(syn_to_i64(bin.span.tok_start), 0)
+    assert_eq(syn_to_i64(bin.span.tok_end), 3)
+
+    let lhs = p.arena.node(bin.data1)
+    assert_eq(lhs.kind, AST_EXPR_IDENT)
+    assert_eq(p.arena.str_at(lhs.data0), "context")
+    assert_eq(syn_to_i64(lhs.span.tok_start), 0)
+    assert_eq(syn_to_i64(lhs.span.tok_end), 1)
+
+    let rhs = p.arena.node(bin.data2)
+    assert_eq(rhs.kind, AST_EXPR_INT)
+    assert_eq(p.arena.str_at(rhs.data0), "1")
+    assert_eq(syn_to_i64(rhs.span.tok_start), 2)
+    assert_eq(syn_to_i64(rhs.span.tok_end), 3)
+}
+
+@test("foo(context) does not swallow closing paren and continues following expression")
+fn test_call_with_context_arg_does_not_swallow_rparen() {
+    let stream = lex_syntax_source("foo(context) + 2", "context_call.kova", 2)
+    defer stream.destroy()
+    let p = syntax_parser_from_stream(stream, 0, 2)
+    defer p.destroy_state()
+    defer p.arena.destroy()
+
+    let root = parse_expr(p, 1, false, false)
+    assert_eq(p.arena.error_count(), 0)
+    assert_eq(p.pos(), 6)
+    assert_msg(p.at_eof(), "parser should reach EOF after `foo(context) + 2`")
+    assert_eq(p.arena.node_count(), 5)
+    assert_eq(p.arena.count_kind(AST_EXPR_CONTEXT), 0)
+    assert_eq(p.arena.count_kind(AST_EXPR_CALL), 1)
+    assert_eq(p.arena.count_kind(AST_EXPR_IDENT), 2)
+    assert_eq(p.arena.count_kind(AST_EXPR_INT), 1)
+    assert_eq(p.arena.count_kind(AST_EXPR_BINARY), 1)
+    assert_eq(p.arena.count_kind(AST_ERROR_EXPR), 0)
+
+    let bin = p.arena.node(root)
+    assert_eq(bin.kind, AST_EXPR_BINARY)
+    assert_eq(bin.data0, syn_to_u32(TOK_PLUS))
+
+    let call = p.arena.node(bin.data1)
+    assert_eq(call.kind, AST_EXPR_CALL)
+    assert_eq(syn_to_i64(call.span.tok_start), 0)
+    assert_eq(syn_to_i64(call.span.tok_end), 4)
+    assert_eq(syn_to_i64(call.data2), 1)
+
+    let callee = p.arena.node(call.data0)
+    assert_eq(callee.kind, AST_EXPR_IDENT)
+    assert_eq(p.arena.str_at(callee.data0), "foo")
+
+    let arg = p.arena.node(p.arena.extra_at(call.data1))
+    assert_eq(arg.kind, AST_EXPR_IDENT)
+    assert_eq(p.arena.str_at(arg.data0), "context")
+    assert_eq(syn_to_i64(arg.span.tok_start), 2)
+    assert_eq(syn_to_i64(arg.span.tok_end), 3)
+
+    let rhs = p.arena.node(bin.data2)
+    assert_eq(rhs.kind, AST_EXPR_INT)
+    assert_eq(p.arena.str_at(rhs.data0), "2")
+}
+
+@test("block expression { context } does not swallow closing brace and subsequent decls parse")
+fn test_block_with_context_does_not_swallow_rbrace() {
+    let src = "fn keep_block(context: i64) -> i64 {\n    let a = { context }\n    let b = context + 1\n    return a + b\n}\nfn after_block() -> i64 {\n    return 42\n}\n"
+    let arena = parse_source(src, "context_block.kova", 3)
+    defer arena.destroy()
+
+    assert_eq(arena.error_count(), 0)
+    assert_eq(arena.count_kind(AST_ERROR_EXPR), 0)
+    assert_eq(arena.count_kind(AST_EXPR_CONTEXT), 0)
+    assert_eq(arena.count_kind(AST_FN_DECL), 2)
+    assert_eq(arena.count_kind(AST_BLOCK), 3)
+    assert_eq(arena.count_kind(AST_STMT_LET), 2)
+    assert_eq(arena.count_kind(AST_STMT_RETURN), 2)
+    assert_eq(arena.count_kind(AST_EXPR_BINARY), 2)
+}
+
+@test("context.slot preserves AST_EXPR_CONTEXT kind and span alongside identifier context")
+fn test_context_dot_slot_preserves_ast_and_span() {
+    let stream = lex_syntax_source("context.slot + context", "context_slot.kova", 4)
+    defer stream.destroy()
+    let p = syntax_parser_from_stream(stream, 0, 4)
+    defer p.destroy_state()
+    defer p.arena.destroy()
+
+    let root = parse_expr(p, 1, false, false)
+    assert_eq(p.arena.error_count(), 0)
+    assert_eq(p.pos(), 5)
+    assert_msg(p.at_eof(), "parser should reach EOF after `context.slot + context`")
+    assert_eq(p.arena.node_count(), 3)
+    assert_eq(p.arena.count_kind(AST_EXPR_CONTEXT), 1)
+    assert_eq(p.arena.count_kind(AST_EXPR_IDENT), 1)
+    assert_eq(p.arena.count_kind(AST_EXPR_BINARY), 1)
+    assert_eq(p.arena.count_kind(AST_ERROR_EXPR), 0)
+
+    let bin = p.arena.node(root)
+    assert_eq(bin.kind, AST_EXPR_BINARY)
+    assert_eq(bin.data0, syn_to_u32(TOK_PLUS))
+
+    let ctx = p.arena.node(bin.data1)
+    assert_eq(ctx.kind, AST_EXPR_CONTEXT)
+    assert_eq(ctx.flags, AST_FLAG_NONE)
+    assert_eq(p.arena.str_at(ctx.data0), "slot")
+    assert_eq(syn_to_i64(ctx.span.tok_start), 0)
+    assert_eq(syn_to_i64(ctx.span.tok_end), 3)
+
+    let ident = p.arena.node(bin.data2)
+    assert_eq(ident.kind, AST_EXPR_IDENT)
+    assert_eq(p.arena.str_at(ident.data0), "context")
+    assert_eq(syn_to_i64(ident.span.tok_start), 4)
+    assert_eq(syn_to_i64(ident.span.tok_end), 5)
+}
+
+@test("standalone context identifier stops before closing delimiters and EOF")
+fn test_context_stops_before_delimiters_and_eof() {
+    // Followed by `)`
+    let s1 = lex_syntax_source("context)", "ctx_rparen.kova", 5)
+    defer s1.destroy()
+    let p1 = syntax_parser_from_stream(s1, 0, 5)
+    defer p1.destroy_state()
+    defer p1.arena.destroy()
+    let e1 = parse_expr(p1, 1, false, false)
+    assert_eq(p1.arena.error_count(), 0)
+    assert_eq(p1.arena.node_count(), 1)
+    assert_eq(p1.arena.node(e1).kind, AST_EXPR_IDENT)
+    assert_eq(p1.arena.str_at(p1.arena.node(e1).data0), "context")
+    assert_eq(p1.pos(), 1)
+    assert_eq(p1.peek_kind(), TOK_RPAREN)
+
+    // Followed by `}`
+    let s2 = lex_syntax_source("context}", "ctx_rbrace.kova", 6)
+    defer s2.destroy()
+    let p2 = syntax_parser_from_stream(s2, 0, 6)
+    defer p2.destroy_state()
+    defer p2.arena.destroy()
+    let e2 = parse_expr(p2, 1, false, false)
+    assert_eq(p2.arena.error_count(), 0)
+    assert_eq(p2.arena.node_count(), 1)
+    assert_eq(p2.arena.node(e2).kind, AST_EXPR_IDENT)
+    assert_eq(p2.arena.str_at(p2.arena.node(e2).data0), "context")
+    assert_eq(p2.pos(), 1)
+    assert_eq(p2.peek_kind(), TOK_RBRACE)
+
+    // At EOF
+    let s3 = lex_syntax_source("context", "ctx_eof.kova", 7)
+    defer s3.destroy()
+    let p3 = syntax_parser_from_stream(s3, 0, 7)
+    defer p3.destroy_state()
+    defer p3.arena.destroy()
+    let e3 = parse_expr(p3, 1, false, false)
+    assert_eq(p3.arena.error_count(), 0)
+    assert_eq(p3.arena.node_count(), 1)
+    assert_eq(p3.arena.node(e3).kind, AST_EXPR_IDENT)
+    assert_eq(p3.arena.str_at(p3.arena.node(e3).data0), "context")
+    assert_eq(p3.pos(), 1)
+    assert_msg(p3.at_eof(), "parser should be at EOF after bare `context`")
+}

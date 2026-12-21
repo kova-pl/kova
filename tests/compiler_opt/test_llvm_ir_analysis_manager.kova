@@ -1,0 +1,687 @@
+package compiler_opt_llvm_ir_analysis_manager_tests
+
+import stage1.llvm_ir_analysis_types.{
+    LiaField, LiaFunction, LiaKind, LiaModule, LiaNode, LiaPolicy, LiaRange, LiaSpan, LiaType, LiaTypeKind,
+}
+import stage1.llvm_ir_analysis_passes.{
+    lia_analyze_manager_flow, lia_manager_report_destroy, lia_module_destroy, lia_module_new,
+}
+import stage1.storage.vec.{DomainVec}
+
+fn mgr_ids(pool: DomainVec[i64], items: []i64) -> LiaRange {
+    let start = pool.len()
+    for item in items { pool.push(item) }
+    return LiaRange { start: start, count: pool.len() - start }
+}
+
+fn mgr_node(
+    module: LiaModule,
+    kind: LiaKind,
+    ty: i64,
+    name: String,
+    a: i64,
+    b: i64,
+    c: i64,
+    items: LiaRange,
+    integer: i64,
+    span: LiaSpan,
+) -> i64 {
+    let id = module.nodes.len()
+    module.nodes.push(LiaNode {
+        kind: kind,
+        ty: ty,
+        name: name,
+        concrete: "",
+        a: a,
+        b: b,
+        c: c,
+        items: items,
+        bindings: LiaRange { start: 0, count: 0 },
+        pattern: -1,
+        integer: integer,
+        slot: 0,
+        mem_position: 0,
+        push_manager: false,
+        span: span,
+    })
+    return id
+}
+
+fn empty_range() -> LiaRange { return LiaRange { start: 0, count: 0 } }
+fn empty_span() -> LiaSpan { return LiaSpan { offset: 0, length: 0 } }
+
+fn mgr_var(module: LiaModule, name: String) -> i64 {
+    return mgr_node(module, LiaKind.Var, -1, name, -1, -1, -1, empty_range(), 0, empty_span())
+}
+
+fn mgr_int(module: LiaModule, ty: i64, value: i64) -> i64 {
+    return mgr_node(module, LiaKind.Integer, ty, "", -1, -1, -1, empty_range(), value, empty_span())
+}
+
+fn mgr_let(module: LiaModule, name: String, init: i64) -> i64 {
+    return mgr_node(module, LiaKind.Let, -1, name, init, -1, -1, empty_range(), 0, empty_span())
+}
+
+fn mgr_call(module: LiaModule, name: String, ty: i64) -> i64 {
+    return mgr_node(module, LiaKind.Call, ty, name, -1, -1, -1, empty_range(), 0, empty_span())
+}
+
+fn mgr_new(module: LiaModule, ty: i64, manager: i64) -> i64 {
+    return mgr_node(module, LiaKind.New, ty, "", manager, -1, -1, empty_range(), 0, empty_span())
+}
+
+fn mgr_field(module: LiaModule, base: i64, name: String, ty: i64) -> i64 {
+    return mgr_node(module, LiaKind.Field, ty, name, base, -1, -1, empty_range(), 0, empty_span())
+}
+
+fn mgr_index(module: LiaModule, base: i64, index: i64, ty: i64) -> i64 {
+    return mgr_node(module, LiaKind.Index, ty, "", base, index, -1, empty_range(), 0, empty_span())
+}
+
+fn mgr_assign(module: LiaModule, target: i64, value: i64, span: LiaSpan) -> i64 {
+    return mgr_node(module, LiaKind.Assign, -1, "", target, value, -1, empty_range(), 0, span)
+}
+
+fn mgr_block(module: LiaModule, stmts: LiaRange) -> i64 {
+    return mgr_node(module, LiaKind.Block, -1, "", -1, -1, -1, stmts, 0, empty_span())
+}
+
+fn mgr_other(module: LiaModule, ty: i64) -> i64 {
+    return mgr_node(module, LiaKind.Other, ty, "", -1, -1, -1, empty_range(), 0, empty_span())
+}
+
+fn mgr_struct_lit(module: LiaModule, ty: i64, field_name: String, field_value: i64) -> i64 {
+    let start = module.fields.len()
+    module.fields.push(LiaField { name: field_name, value: field_value })
+    return mgr_node(module, LiaKind.StructLit, ty, "", -1, -1, -1, LiaRange { start: start, count: 1 }, 0, empty_span())
+}
+
+fn mgr_type(kind: LiaTypeKind, display: String, mangled: String) -> LiaType {
+    return LiaType {
+        kind: kind,
+        display: display,
+        mangled: mangled,
+        inner: -1,
+        error_type: -1,
+        fields: empty_range(),
+        nominal_key: 0,
+        mem_manager: false,
+    }
+}
+
+fn mgr_function(name: String, package_name: String, body: LiaRange) -> LiaFunction {
+    return LiaFunction {
+        name: name,
+        package_name: package_name,
+        params: empty_range(),
+        body: body,
+        return_type: -1,
+        is_extern: false,
+        from_metadata: false,
+        export_symbol: "",
+        borrow_mut_self: false,
+    }
+}
+
+fn setup_policy_module() -> LiaModule {
+    let m = lia_module_new()
+    // 0: Manager, 1: Ref, 2: Struct, 3: Other (i64 / slice)
+    m.types.push(mgr_type(LiaTypeKind.Manager, "ArenaMgr", "ArenaMgr"))
+    m.types.push(mgr_type(LiaTypeKind.Ref, "ref Node", "ref:Node"))
+    m.types.push(mgr_type(LiaTypeKind.Struct, "Node", "Node"))
+    m.types.push(mgr_type(LiaTypeKind.Other, "i64", "i64"))
+    m.names.push("Global")
+    m.names.push("Request")
+    m.manager_policies.push(LiaPolicy {
+        package_name: "example",
+        lifetime_order: LiaRange { start: 0, count: 2 },
+    })
+    return m
+}
+
+fn run_loop_heap_fixed_point(use_for_range: bool) {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    // let request = ArenaMgr__create()
+    let create = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr = mgr_let(m, "request", create)
+    let req_mgr_ref = mgr_var(m, "request")
+
+    // let req_box = new(request) Node {}
+    let req_box_alloc = mgr_new(m, 1, req_mgr_ref)
+    let req_box = mgr_let(m, "req_box", req_box_alloc)
+
+    // let req_item = new(request) Node {}
+    let req_item_alloc = mgr_new(m, 1, req_mgr_ref)
+    let req_item = mgr_let(m, "req_item", req_item_alloc)
+
+    // let global_holder = new Node {} (allocated in Global ambient)
+    let global_alloc = mgr_new(m, 1, -1)
+    let global_holder = mgr_let(m, "global_holder", global_alloc)
+
+    // Loop body:
+    //   1) global_holder.held = req_box.slot   (reads heap field written on prior iteration)
+    //   2) let alias = req_box                 (loop-local alias; outer locals stay unchanged)
+    //   3) alias.slot = req_item               (writes Request ref into req_box's heap field)
+    let read_slot = mgr_field(m, mgr_var(m, "req_box"), "slot", 1)
+    let held_field = mgr_field(m, mgr_var(m, "global_holder"), "held", 1)
+    let store_global = mgr_assign(m, held_field, read_slot, LiaSpan { offset: 42, length: 18 })
+    let alias_decl = mgr_let(m, "alias", mgr_var(m, "req_box"))
+    let alias_slot = mgr_field(m, mgr_var(m, "alias"), "slot", 1)
+    let store_req = mgr_assign(m, alias_slot, mgr_var(m, "req_item"), empty_span())
+    let loop_body = mgr_block(m, mgr_ids(m.ids, [store_global, alias_decl, store_req]))
+
+    let loop_node = if use_for_range {
+        let start = mgr_int(m, 3, 0)
+        let end = mgr_int(m, 3, 2)
+        mgr_node(m, LiaKind.ForRange, -1, "i", start, end, loop_body, empty_range(), 0, empty_span())
+    } else {
+        let cond = mgr_int(m, 3, 1)
+        mgr_node(m, LiaKind.While, -1, "", cond, loop_body, -1, empty_range(), 0, empty_span())
+    }
+
+    let body = mgr_ids(m.ids, [req_mgr, req_box, req_item, global_holder, loop_node])
+    m.functions.push(mgr_function("main", "example", body))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_eq(report.edges.len(), 1)
+    let edge = report.edges.index_get(0)
+    assert_eq(edge.holder_role, "Global")
+    assert_eq(edge.target_role, "Request")
+    assert_eq(edge.field_name, "held")
+    assert_eq(edge.is_unknown, false)
+
+    assert_eq(report.diagnostics.len(), 1)
+    let diag = report.diagnostics.index_get(0)
+    assert_eq(diag.code, "E0241")
+    assert_eq(diag.span.offset, 42)
+    assert_eq(diag.span.length, 18)
+}
+
+@test("while loop iterates until heap fields stabilize")
+fn while_loop_heap_fixed_point() {
+    run_loop_heap_fixed_point(false)
+}
+
+@test("for-range loop iterates until heap fields stabilize")
+fn for_range_loop_heap_fixed_point() {
+    run_loop_heap_fixed_point(true)
+}
+
+@test("index store global_slice[i] = request_ref triggers E0241 without duplicates")
+fn index_store_global_slice_triggers_e0241() {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    // let request = ArenaMgr__create()
+    let create = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr = mgr_let(m, "request", create)
+    let req_alloc = mgr_new(m, 1, mgr_var(m, "request"))
+    let req_ref = mgr_let(m, "request_ref", req_alloc)
+
+    // let global_slice = ... (bound in Global ambient, slice type = Other)
+    let global_slice = mgr_let(m, "global_slice", mgr_other(m, 3))
+
+    // global_slice[i] = request_ref (repeated twice to verify edge deduplication)
+    let target1 = mgr_index(m, mgr_var(m, "global_slice"), mgr_int(m, 3, 0), 1)
+    let assign1 = mgr_assign(m, target1, mgr_var(m, "request_ref"), LiaSpan { offset: 100, length: 29 })
+    let target2 = mgr_index(m, mgr_var(m, "global_slice"), mgr_int(m, 3, 1), 1)
+    let assign2 = mgr_assign(m, target2, mgr_var(m, "request_ref"), LiaSpan { offset: 140, length: 29 })
+
+    // Also test global_holder.items[i] = request_ref (heap-allocated holder field)
+    let global_holder = mgr_let(m, "global_holder", mgr_new(m, 1, -1))
+    let items_field = mgr_field(m, mgr_var(m, "global_holder"), "items", 3)
+    let field_index = mgr_index(m, items_field, mgr_int(m, 3, 0), 1)
+    let assign3 = mgr_assign(m, field_index, mgr_var(m, "request_ref"), LiaSpan { offset: 200, length: 35 })
+
+    // Also test struct element containing a ref: global_nodes[i] = Node { child: request_ref }
+    let global_nodes = mgr_let(m, "global_nodes", mgr_other(m, 3))
+    let struct_val = mgr_struct_lit(m, 2, "child", mgr_var(m, "request_ref"))
+    let struct_index = mgr_index(m, mgr_var(m, "global_nodes"), mgr_int(m, 3, 0), 2)
+    let assign4 = mgr_assign(m, struct_index, struct_val, LiaSpan { offset: 260, length: 38 })
+
+    let body = mgr_ids(m.ids, [
+        req_mgr, req_ref, global_slice, assign1, assign2, global_holder, assign3, global_nodes, assign4,
+    ])
+    m.functions.push(mgr_function("main", "example", body))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_eq(report.edges.len(), 3)
+    let edge0 = report.edges.index_get(0)
+    assert_eq(edge0.holder_role, "Global")
+    assert_eq(edge0.target_role, "Request")
+    assert_eq(edge0.field_name, "global_slice[]")
+    assert_eq(edge0.assignment_chain, "new(request) -> request_ref -> global_slice[]")
+
+    let edge1 = report.edges.index_get(1)
+    assert_eq(edge1.holder_role, "Global")
+    assert_eq(edge1.target_role, "Request")
+    assert_eq(edge1.field_name, "items[]")
+    assert_eq(edge1.assignment_chain, "new(request) -> request_ref -> global_holder.items[]")
+
+    let edge2 = report.edges.index_get(2)
+    assert_eq(edge2.holder_role, "Global")
+    assert_eq(edge2.target_role, "Request")
+    assert_eq(edge2.field_name, "global_nodes[]")
+    assert_eq(edge2.assignment_chain, "new(request) -> request_ref -> global_nodes[]")
+
+    assert_eq(report.diagnostics.len(), 3)
+    assert_eq(report.diagnostics.index_get(0).code, "E0241")
+    assert_eq(report.diagnostics.index_get(0).span.offset, 100)
+    assert_eq(report.diagnostics.index_get(1).code, "E0241")
+    assert_eq(report.diagnostics.index_get(1).span.offset, 200)
+    assert_eq(report.diagnostics.index_get(2).code, "E0241")
+    assert_eq(report.diagnostics.index_get(2).span.offset, 260)
+}
+
+@test("non-ref and same-lifetime index stores do not create spurious edges")
+fn index_store_non_ref_and_same_lifetime_are_clean() {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    let create = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr = mgr_let(m, "request", create)
+    let req_alloc = mgr_new(m, 1, mgr_var(m, "request"))
+    let req_ref = mgr_let(m, "request_ref", req_alloc)
+
+    // 1) global_ints[0] = 42 (non-ref element type & non-ref value)
+    let global_ints = mgr_let(m, "global_ints", mgr_other(m, 3))
+    let int_target = mgr_index(m, mgr_var(m, "global_ints"), mgr_int(m, 3, 0), 3)
+    let int_assign = mgr_assign(m, int_target, mgr_int(m, 3, 42), empty_span())
+
+    // 2) Non-ref typed index target even if RHS carries a ref origin must not emit a spurious edge
+    let non_ref_target = mgr_index(m, mgr_var(m, "global_ints"), mgr_int(m, 3, 1), 3)
+    let non_ref_assign = mgr_assign(m, non_ref_target, mgr_var(m, "request_ref"), empty_span())
+
+    // 3) request_slice[0] = request_ref (allocated in Request arena, bound in Global ambient)
+    //    holder.refs (Request) must take precedence over holder.homes (Global) -> valid!
+    let req_slice = mgr_let(m, "request_slice", mgr_new(m, 1, mgr_var(m, "request")))
+    let req_target = mgr_index(m, mgr_var(m, "request_slice"), mgr_int(m, 3, 0), 1)
+    let req_assign = mgr_assign(m, req_target, mgr_var(m, "request_ref"), empty_span())
+
+    let body = mgr_ids(m.ids, [req_mgr, req_ref, global_ints, int_assign, non_ref_assign, req_slice, req_assign])
+    m.functions.push(mgr_function("main", "example", body))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_eq(report.edges.len(), 0)
+    assert_eq(report.diagnostics.len(), 0)
+}
+
+@test("var and field assignments preserve existing behavior and deduplicate edges")
+fn var_and_field_assign_preserve_behavior_and_dedup() {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    let create = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr = mgr_let(m, "request", create)
+    let req_ref = mgr_let(m, "request_ref", mgr_new(m, 1, mgr_var(m, "request")))
+    let global_holder = mgr_let(m, "global_holder", mgr_new(m, 1, -1))
+    let slot = mgr_let(m, "slot", mgr_new(m, 1, -1))
+
+    // Var assign: slot = request_ref
+    let var_assign = mgr_assign(m, mgr_var(m, "slot"), mgr_var(m, "request_ref"), empty_span())
+
+    // Field assign repeated twice: global_holder.child = slot
+    let f1 = mgr_field(m, mgr_var(m, "global_holder"), "child", 1)
+    let field_assign1 = mgr_assign(m, f1, mgr_var(m, "slot"), LiaSpan { offset: 300, length: 26 })
+    let f2 = mgr_field(m, mgr_var(m, "global_holder"), "child", 1)
+    let field_assign2 = mgr_assign(m, f2, mgr_var(m, "slot"), LiaSpan { offset: 340, length: 26 })
+
+    let body = mgr_ids(m.ids, [req_mgr, req_ref, global_holder, slot, var_assign, field_assign1, field_assign2])
+    m.functions.push(mgr_function("main", "example", body))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_eq(report.edges.len(), 1)
+    let edge = report.edges.index_get(0)
+    assert_eq(edge.holder_role, "Global")
+    assert_eq(edge.target_role, "Request")
+    assert_eq(edge.field_name, "child")
+    assert_eq(edge.assignment_chain, "new(request) -> request_ref -> slot -> global_holder.child")
+
+    assert_eq(report.diagnostics.len(), 1)
+    assert_eq(report.diagnostics.index_get(0).code, "E0241")
+    assert_eq(report.diagnostics.index_get(0).span.offset, 300)
+}
+
+@test("index store then indexed read propagates reference into Global holder")
+fn index_store_indexed_read_global_holder_e0241() {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    let create = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr = mgr_let(m, "request", create)
+    let req_ref = mgr_let(m, "request_ref", mgr_new(m, 1, mgr_var(m, "request")))
+
+    // global_slice[0] = request_ref, then read global_slice[0].
+    let global_slice = mgr_let(m, "global_slice", mgr_other(m, 3))
+    let indexed_target = mgr_index(m, mgr_var(m, "global_slice"), mgr_int(m, 3, 0), 1)
+    let indexed_store = mgr_assign(m, indexed_target, mgr_var(m, "request_ref"), empty_span())
+    let indexed_read = mgr_index(m, mgr_var(m, "global_slice"), mgr_int(m, 3, 0), 1)
+
+    // global_holder.held = global_slice[0]
+    let global_holder = mgr_let(m, "global_holder", mgr_new(m, 1, -1))
+    let held = mgr_field(m, mgr_var(m, "global_holder"), "held", 1)
+    let holder_store = mgr_assign(m, held, indexed_read, LiaSpan { offset: 380, length: 31 })
+
+    let body = mgr_ids(m.ids, [req_mgr, req_ref, global_slice, indexed_store, global_holder, holder_store])
+    m.functions.push(mgr_function("main", "example", body))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_eq(report.edges.len(), 2)
+    let edge = report.edges.index_get(1)
+    assert_eq(edge.holder_role, "Global")
+    assert_eq(edge.target_role, "Request")
+    assert_eq(edge.field_name, "held")
+    assert_eq(edge.assignment_chain, "new(request) -> request_ref -> global_slice[] -> global_holder.held")
+    assert_eq(report.diagnostics.len(), 2)
+    assert_eq(report.diagnostics.index_get(1).code, "E0241")
+    assert_eq(report.diagnostics.index_get(1).span.offset, 380)
+}
+
+fn mgr_elements(module: LiaModule, ty: i64, elems: []i64) -> i64 {
+    return mgr_node(module, LiaKind.Elements, ty, "", -1, -1, -1, mgr_ids(module.ids, elems), 0, empty_span())
+}
+
+@test("global_nodes[i].child = request_ref reports E0241 with indexed place name")
+fn indexed_struct_field_store_reports_e0241() {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    let create = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr = mgr_let(m, "request", create)
+    let req_ref = mgr_let(m, "request_ref", mgr_new(m, 1, mgr_var(m, "request")))
+
+    // global_nodes[0].child = request_ref (node element has Struct type = 2)
+    let global_nodes = mgr_let(m, "global_nodes", mgr_other(m, 3))
+    let elem = mgr_index(m, mgr_var(m, "global_nodes"), mgr_int(m, 3, 0), 2)
+    let child_field = mgr_field(m, elem, "child", 1)
+    let assign = mgr_assign(m, child_field, mgr_var(m, "request_ref"), LiaSpan { offset: 410, length: 34 })
+
+    let body = mgr_ids(m.ids, [req_mgr, req_ref, global_nodes, assign])
+    m.functions.push(mgr_function("main", "example", body))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_eq(report.edges.len(), 1)
+    let edge = report.edges.index_get(0)
+    assert_eq(edge.holder_role, "Global")
+    assert_eq(edge.target_role, "Request")
+    assert_eq(edge.field_name, "child")
+    assert_eq(edge.assignment_chain, "new(request) -> request_ref -> global_nodes[].child")
+    assert_eq(report.diagnostics.len(), 1)
+    assert_eq(report.diagnostics.index_get(0).code, "E0241")
+    assert_eq(report.diagnostics.index_get(0).span.offset, 410)
+}
+
+@test("req_nodes[i].child write and struct-lit index write propagate to Global holder")
+fn indexed_struct_read_after_write_reports_e0241() {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    let create = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr = mgr_let(m, "request", create)
+    let req_ref = mgr_let(m, "request_ref", mgr_new(m, 1, mgr_var(m, "request")))
+    let global_holder = mgr_let(m, "global_holder", mgr_new(m, 1, -1))
+
+    // Case A: req_nodes[0].child = request_ref; global_holder.held = req_nodes[1].child
+    // req_nodes is allocated in Request arena so the write into req_nodes is clean.
+    let req_nodes = mgr_let(m, "req_nodes", mgr_new(m, 3, mgr_var(m, "request")))
+    let write_elem = mgr_index(m, mgr_var(m, "req_nodes"), mgr_int(m, 3, 0), 2)
+    let write_child = mgr_field(m, write_elem, "child", 1)
+    let assign_child = mgr_assign(m, write_child, mgr_var(m, "request_ref"), empty_span())
+
+    let read_elem = mgr_index(m, mgr_var(m, "req_nodes"), mgr_int(m, 3, 1), 2)
+    let read_child = mgr_field(m, read_elem, "child", 1)
+    let held_a = mgr_field(m, mgr_var(m, "global_holder"), "held", 1)
+    let assign_a = mgr_assign(m, held_a, read_child, LiaSpan { offset: 450, length: 38 })
+
+    // Case B: req_lit_nodes[0] = Node { child: request_ref }; global_holder.held2 = req_lit_nodes[0].child
+    let req_lit_nodes = mgr_let(m, "req_lit_nodes", mgr_new(m, 3, mgr_var(m, "request")))
+    let lit = mgr_struct_lit(m, 2, "child", mgr_var(m, "request_ref"))
+    let lit_target = mgr_index(m, mgr_var(m, "req_lit_nodes"), mgr_int(m, 3, 0), 2)
+    let assign_lit = mgr_assign(m, lit_target, lit, empty_span())
+
+    let read_lit_elem = mgr_index(m, mgr_var(m, "req_lit_nodes"), mgr_int(m, 3, 0), 2)
+    let read_lit_child = mgr_field(m, read_lit_elem, "child", 1)
+    let held_b = mgr_field(m, mgr_var(m, "global_holder"), "held2", 1)
+    let assign_b = mgr_assign(m, held_b, read_lit_child, LiaSpan { offset: 490, length: 42 })
+
+    let body = mgr_ids(m.ids, [
+        req_mgr, req_ref, global_holder, req_nodes, assign_child, assign_a, req_lit_nodes, assign_lit, assign_b,
+    ])
+    m.functions.push(mgr_function("main", "example", body))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_eq(report.edges.len(), 2)
+    assert_eq(report.edges.index_get(0).field_name, "held")
+    assert_eq(report.edges.index_get(0).assignment_chain, "new(request) -> request_ref -> req_nodes[].child -> global_holder.held")
+    assert_eq(report.edges.index_get(1).field_name, "held2")
+    assert_eq(report.edges.index_get(1).assignment_chain, "new(request) -> request_ref -> req_lit_nodes[].child -> global_holder.held2")
+    assert_eq(report.diagnostics.len(), 2)
+    assert_eq(report.diagnostics.index_get(0).code, "E0241")
+    assert_eq(report.diagnostics.index_get(0).span.offset, 450)
+    assert_eq(report.diagnostics.index_get(1).code, "E0241")
+    assert_eq(report.diagnostics.index_get(1).span.offset, 490)
+}
+
+@test("nested matrix and multi-level struct index writes report E0241")
+fn nested_matrix_and_deep_struct_index_reports_e0241() {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    let create = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr = mgr_let(m, "request", create)
+    let req_ref = mgr_let(m, "request_ref", mgr_new(m, 1, mgr_var(m, "request")))
+    let global_holder = mgr_let(m, "global_holder", mgr_new(m, 1, -1))
+
+    // 1) global_matrix[i][j] = request_ref
+    let global_matrix = mgr_let(m, "global_matrix", mgr_other(m, 3))
+    let row = mgr_index(m, mgr_var(m, "global_matrix"), mgr_int(m, 3, 0), 3)
+    let cell = mgr_index(m, row, mgr_int(m, 3, 1), 1)
+    let assign_global_matrix = mgr_assign(m, cell, mgr_var(m, "request_ref"), LiaSpan { offset: 520, length: 32 })
+
+    // 2) req_matrix[i][j] = request_ref; global_holder.held = req_matrix[i][j]
+    let req_matrix = mgr_let(m, "req_matrix", mgr_new(m, 3, mgr_var(m, "request")))
+    let req_row = mgr_index(m, mgr_var(m, "req_matrix"), mgr_int(m, 3, 0), 3)
+    let req_cell = mgr_index(m, req_row, mgr_int(m, 3, 1), 1)
+    let assign_req_matrix = mgr_assign(m, req_cell, mgr_var(m, "request_ref"), empty_span())
+    let read_req_row = mgr_index(m, mgr_var(m, "req_matrix"), mgr_int(m, 3, 0), 3)
+    let read_req_cell = mgr_index(m, read_req_row, mgr_int(m, 3, 1), 1)
+    let held_m = mgr_field(m, mgr_var(m, "global_holder"), "held_matrix", 1)
+    let assign_held_m = mgr_assign(m, held_m, read_req_cell, LiaSpan { offset: 560, length: 38 })
+
+    // 3) outer.inner.items[0] = request_ref; global_holder.held_deep = outer.inner.items[0]
+    let outer = mgr_let(m, "outer", mgr_other(m, 2))
+    let inner_w = mgr_field(m, mgr_var(m, "outer"), "inner", 2)
+    let items_w = mgr_field(m, inner_w, "items", 3)
+    let elem_w = mgr_index(m, items_w, mgr_int(m, 3, 0), 1)
+    let assign_deep = mgr_assign(m, elem_w, mgr_var(m, "request_ref"), LiaSpan { offset: 600, length: 36 })
+    let inner_r = mgr_field(m, mgr_var(m, "outer"), "inner", 2)
+    let items_r = mgr_field(m, inner_r, "items", 3)
+    let elem_r = mgr_index(m, items_r, mgr_int(m, 3, 0), 1)
+    let held_d = mgr_field(m, mgr_var(m, "global_holder"), "held_deep", 1)
+    let assign_held_d = mgr_assign(m, held_d, elem_r, LiaSpan { offset: 640, length: 40 })
+
+    let body = mgr_ids(m.ids, [
+        req_mgr, req_ref, global_holder,
+        global_matrix, assign_global_matrix,
+        req_matrix, assign_req_matrix, assign_held_m,
+        outer, assign_deep, assign_held_d,
+    ])
+    m.functions.push(mgr_function("main", "example", body))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_eq(report.edges.len(), 4)
+    assert_eq(report.edges.index_get(0).assignment_chain, "new(request) -> request_ref -> global_matrix[][]")
+    assert_eq(report.edges.index_get(1).field_name, "held_matrix")
+    assert_eq(report.edges.index_get(1).assignment_chain, "new(request) -> request_ref -> req_matrix[][] -> global_holder.held_matrix")
+    assert_eq(report.edges.index_get(2).assignment_chain, "new(request) -> request_ref -> outer.inner.items[]")
+    assert_eq(report.edges.index_get(3).field_name, "held_deep")
+    assert_eq(report.edges.index_get(3).assignment_chain, "new(request) -> request_ref -> outer.inner.items[] -> global_holder.held_deep")
+    assert_eq(report.diagnostics.len(), 4)
+    assert_eq(report.diagnostics.index_get(0).span.offset, 520)
+    assert_eq(report.diagnostics.index_get(1).span.offset, 560)
+    assert_eq(report.diagnostics.index_get(2).span.offset, 600)
+    assert_eq(report.diagnostics.index_get(3).span.offset, 640)
+}
+
+@test("loop alias index write propagates through heap summary to next iteration read")
+fn loop_alias_heap_index_read_reports_e0241() {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    let create = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr = mgr_let(m, "request", create)
+    let req_ref = mgr_let(m, "request_ref", mgr_new(m, 1, mgr_var(m, "request")))
+    let global_holder = mgr_let(m, "global_holder", mgr_new(m, 1, -1))
+    let heap_slice = mgr_let(m, "heap_slice", mgr_new(m, 3, -1))
+
+    // Loop body:
+    //   1) global_holder.held = heap_slice[0]
+    //   2) let alias = heap_slice
+    //   3) alias[0] = request_ref
+    let read_elem = mgr_index(m, mgr_var(m, "heap_slice"), mgr_int(m, 3, 0), 1)
+    let held_field = mgr_field(m, mgr_var(m, "global_holder"), "held", 1)
+    let store_global = mgr_assign(m, held_field, read_elem, LiaSpan { offset: 700, length: 34 })
+
+    let alias_decl = mgr_let(m, "alias", mgr_var(m, "heap_slice"))
+    let alias_elem = mgr_index(m, mgr_var(m, "alias"), mgr_int(m, 3, 0), 1)
+    let store_alias = mgr_assign(m, alias_elem, mgr_var(m, "request_ref"), LiaSpan { offset: 740, length: 24 })
+
+    let loop_body = mgr_block(m, mgr_ids(m.ids, [store_global, alias_decl, store_alias]))
+    let cond = mgr_int(m, 3, 1)
+    let loop_node = mgr_node(m, LiaKind.While, -1, "", cond, loop_body, -1, empty_range(), 0, empty_span())
+
+    let body = mgr_ids(m.ids, [req_mgr, req_ref, global_holder, heap_slice, loop_node])
+    m.functions.push(mgr_function("main", "example", body))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_eq(report.edges.len(), 2)
+    assert_eq(report.edges.index_get(0).assignment_chain, "new(request) -> request_ref -> alias[]")
+    assert_eq(report.edges.index_get(1).field_name, "held")
+    assert_eq(report.edges.index_get(1).assignment_chain, "new(request) -> request_ref -> alias[] -> global_holder.held")
+    assert_eq(report.diagnostics.len(), 2)
+    assert_eq(report.diagnostics.index_get(0).code, "E0241")
+    assert_eq(report.diagnostics.index_get(0).span.offset, 740)
+    assert_eq(report.diagnostics.index_get(1).code, "E0241")
+    assert_eq(report.diagnostics.index_get(1).span.offset, 700)
+}
+
+@test("slice literal weak index update does not shadow initial Request element")
+fn slice_literal_weak_update_preserves_initial_ref_e0241() {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    let create = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr = mgr_let(m, "request", create)
+    let req_ref = mgr_let(m, "request_ref", mgr_new(m, 1, mgr_var(m, "request")))
+    let global_ref = mgr_let(m, "global_ref", mgr_new(m, 1, -1))
+    let global_holder = mgr_let(m, "global_holder", mgr_new(m, 1, -1))
+
+    // let s = [request_ref]
+    let elems = mgr_elements(m, 3, [mgr_var(m, "request_ref")])
+    let s_decl = mgr_let(m, "s", elems)
+
+    // s[1] = global_ref  (weak update into s.fields["[]"])
+    let s_write = mgr_index(m, mgr_var(m, "s"), mgr_int(m, 3, 1), 1)
+    let assign_global = mgr_assign(m, s_write, mgr_var(m, "global_ref"), empty_span())
+
+    // global_holder.held = s[0]  (must still see initial request_ref from s.refs)
+    let s_read = mgr_index(m, mgr_var(m, "s"), mgr_int(m, 3, 0), 1)
+    let held = mgr_field(m, mgr_var(m, "global_holder"), "held", 1)
+    let assign_held = mgr_assign(m, held, s_read, LiaSpan { offset: 800, length: 26 })
+
+    let body = mgr_ids(m.ids, [req_mgr, req_ref, global_ref, global_holder, s_decl, assign_global, assign_held])
+    m.functions.push(mgr_function("main", "example", body))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_eq(report.edges.len(), 1)
+    let edge = report.edges.index_get(0)
+    assert_eq(edge.holder_role, "Global")
+    assert_eq(edge.target_role, "Request")
+    assert_eq(edge.field_name, "held")
+    assert_eq(report.diagnostics.len(), 1)
+    assert_eq(report.diagnostics.index_get(0).code, "E0241")
+    assert_eq(report.diagnostics.index_get(0).span.offset, 800)
+}
+
+@test("Option[Struct] index target reports E0241")
+fn option_struct_index_store_reports_e0241() {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    // Type 4: Option[Node] (inner = 2, Struct)
+    m.types.push(LiaType {
+        kind: LiaTypeKind.Option,
+        display: "Option[Node]",
+        mangled: "Option:Node",
+        inner: 2,
+        error_type: -1,
+        fields: empty_range(),
+        nominal_key: 0,
+        mem_manager: false,
+    })
+
+    let create = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr = mgr_let(m, "request", create)
+    let req_ref = mgr_let(m, "request_ref", mgr_new(m, 1, mgr_var(m, "request")))
+
+    let global_opts = mgr_let(m, "global_opts", mgr_other(m, 3))
+    let lit = mgr_struct_lit(m, 2, "child", mgr_var(m, "request_ref"))
+    let target = mgr_index(m, mgr_var(m, "global_opts"), mgr_int(m, 3, 0), 4)
+    let assign = mgr_assign(m, target, lit, LiaSpan { offset: 860, length: 36 })
+
+    let body = mgr_ids(m.ids, [req_mgr, req_ref, global_opts, assign])
+    m.functions.push(mgr_function("main", "example", body))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_eq(report.edges.len(), 1)
+    assert_eq(report.edges.index_get(0).assignment_chain, "new(request) -> request_ref -> global_opts[]")
+    assert_eq(report.diagnostics.len(), 1)
+    assert_eq(report.diagnostics.index_get(0).code, "E0241")
+    assert_eq(report.diagnostics.index_get(0).span.offset, 860)
+}

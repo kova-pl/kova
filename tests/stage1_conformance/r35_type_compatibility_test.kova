@@ -1,0 +1,684 @@
+//! Conformance & white-box regression tests for R35 PR-01:
+//! - Nominal generic invariance for struct/enum instantiations
+//! - Rejection of implicit mutability escalation for slices, raw pointers, and references
+//! - Preservation of legal read-only narrowing, bare nominal base types, unresolved/generic
+//!   templates, and const generic integer arguments
+package kova_r35_type_compat_tests
+
+import stage1.kova_hir_pool.{
+    HirInternPool, HirTargetLayout, PkgExports,
+    HIR_NONE, HIR_TID_VOID, HIR_TID_I32, HIR_TID_I64, HIR_TID_BOOL, HIR_TID_STRING, HIR_TID_U8,
+    HIR_TID_UNKNOWN, HIR_TID_ERROR,
+    HIR_TY_STRUCT, HIR_TY_ENUM,
+    HIR_TSEMA_UNIQUE, HIR_TSEMA_COPY, HIR_TSEMA_USES_TPARAM,
+    HIR_REF_SHARED, HIR_REF_MUT, HIR_REF_FROZEN, HIR_REF_SCOPED_MUT,
+    HIR_FN_KIND_FN, HIR_FN_KIND_MUT_FN,
+}
+import stage1.kova_hir_model.{TypedHir}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+import stage1.storage.vec.{DomainVec}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn assert_no_hir_errors(hir: TypedHir, label: String) {
+    if hir.error_count() > 0 {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            unsafe { keel_eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg) }
+            i += 1
+        }
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+    }
+}
+
+fn inst1(pool: HirInternPool, base: u32, a0: u32) -> u32 {
+    let args = DomainVec[u32].with_capacity(1)
+    defer args.destroy()
+    args.push(a0)
+    return pool.intern_generic_inst(base, args)
+}
+
+fn inst2(pool: HirInternPool, base: u32, a0: u32, a1: u32) -> u32 {
+    let args = DomainVec[u32].with_capacity(2)
+    defer args.destroy()
+    args.push(a0)
+    args.push(a1)
+    return pool.intern_generic_inst(base, args)
+}
+
+fn const_inst1(pool: HirInternPool, base: u32, value: u32) -> u32 {
+    let args = DomainVec[u32].with_capacity(1)
+    defer args.destroy()
+    args.push(value)
+    return pool.intern_generic_const_inst(base, args)
+}
+
+@test("R1 P1 generic const arguments retain their kind")
+fn test_r1_p1_generic_const_argument_kind() {
+    let pool = HirInternPool.new()
+    defer pool.destroy()
+
+    let buf_base = pool.intern_nominal(HIR_TY_STRUCT, "r1", "Buf", 100, 0, 8, 0)
+    let buf_0 = const_inst1(pool, buf_base, 0)
+    let buf_8 = const_inst1(pool, buf_base, 8)
+    assert_msg(!pool.types_compatible(buf_0, buf_8), "Buf[0] must not match Buf[8]")
+
+    let unique_tid = pool.intern_nominal(HIR_TY_STRUCT, "r1", "UniqueArg", 101, 0, 8, HIR_TSEMA_UNIQUE)
+    let generic_base = pool.intern_nominal(
+        HIR_TY_STRUCT, "r1", "Generic", 102, 0, 8,
+        HIR_TSEMA_COPY | HIR_TSEMA_USES_TPARAM,
+    )
+    let const_equal_to_type_id = const_inst1(pool, generic_base, unique_tid)
+    assert_msg(!pool.is_unique(const_equal_to_type_id), "const value equal to a TypeId must not make an instantiation unique")
+    assert_msg((pool.type_row(const_equal_to_type_id).sema_flags & HIR_TSEMA_COPY) != 0,
+        "const value equal to a TypeId must preserve Copy")
+}
+
+// ── 1. White-box: Nominal Generic Invariance, Arity, Nesting & Const Generics ─
+
+@test("1. white-box nominal generic invariance, nesting, arity, bare base, and const generics")
+fn test_whitebox_nominal_generic_invariance() {
+    let pool = HirInternPool.new()
+    defer pool.destroy()
+
+    let box_base = pool.intern_nominal(HIR_TY_STRUCT, "demo", "Box", 10, 0, 8, 0)
+    let other_box_base = pool.intern_nominal(HIR_TY_STRUCT, "demo", "OtherBox", 11, 0, 8, 0)
+    let choice_base = pool.intern_nominal(HIR_TY_ENUM, "demo", "Choice", 12, 0, 8, 0)
+    let other_choice_base = pool.intern_nominal(HIR_TY_ENUM, "demo", "OtherChoice", 13, 0, 8, 0)
+    let outer_base = pool.intern_nominal(HIR_TY_STRUCT, "demo", "Outer", 14, 0, 8, 0)
+    let buf_base = pool.intern_nominal(HIR_TY_STRUCT, "demo", "Buf", 15, 0, 8, 0)
+
+    let box_i64 = inst1(pool, box_base, HIR_TID_I64)
+    let box_str = inst1(pool, box_base, HIR_TID_STRING)
+    let box_pair = inst2(pool, box_base, HIR_TID_I64, HIR_TID_STRING)
+    let other_box_i64 = inst1(pool, other_box_base, HIR_TID_I64)
+
+    let choice_i64 = inst1(pool, choice_base, HIR_TID_I64)
+    let choice_bool = inst1(pool, choice_base, HIR_TID_BOOL)
+    let choice_pair = inst2(pool, choice_base, HIR_TID_I64, HIR_TID_BOOL)
+    let other_choice_i64 = inst1(pool, other_choice_base, HIR_TID_I64)
+
+    // Reflexivity: types_compatible(T, T) always holds
+    assert_msg(pool.types_compatible(box_i64, box_i64), "Box[i64] must be compatible with itself")
+    assert_msg(pool.types_compatible(choice_i64, choice_i64), "Choice[i64] must be compatible with itself")
+    assert_msg(pool.types_compatible(box_base, box_base), "bare Box must be compatible with itself")
+
+    // Different nominal defs with identical structure/args are incompatible
+    assert_msg(!pool.types_compatible(box_base, other_box_base), "distinct nominal structs must not match")
+    assert_msg(!pool.types_compatible(box_i64, other_box_i64), "distinct nominal generic structs must not match")
+    assert_msg(!pool.types_compatible(choice_i64, other_choice_i64), "distinct nominal generic enums must not match")
+
+    // Same nominal def, different type arguments
+    assert_msg(!pool.types_compatible(box_i64, box_str), "Box[i64] vs Box[String] must be incompatible")
+    assert_msg(!pool.types_compatible(choice_i64, choice_bool), "Choice[i64] vs Choice[bool] must be incompatible")
+
+    // Same nominal def, different arity
+    assert_msg(!pool.types_compatible(box_i64, box_pair), "Box[i64] vs Box[i64, String] must be incompatible")
+    assert_msg(!pool.types_compatible(choice_i64, choice_pair), "Choice[i64] vs Choice[i64, bool] must be incompatible")
+
+    // Nested generics
+    let outer_box_i64 = inst1(pool, outer_base, box_i64)
+    let outer_box_str = inst1(pool, outer_base, box_str)
+    let outer_box_pair = inst1(pool, outer_base, box_pair)
+    assert_msg(pool.types_compatible(outer_box_i64, outer_box_i64), "Outer[Box[i64]] must match itself")
+    assert_msg(!pool.types_compatible(outer_box_i64, outer_box_str), "Outer[Box[i64]] vs Outer[Box[String]] must fail")
+    assert_msg(!pool.types_compatible(outer_box_i64, outer_box_pair), "Outer[Box[i64]] vs Outer[Box[i64, String]] must fail")
+
+    // Bare nominal base type compatibility preserved
+    assert_msg(pool.types_compatible(box_base, box_i64), "bare Box expected must accept Box[i64]")
+    assert_msg(pool.types_compatible(box_i64, box_base), "Box[i64] expected must accept bare Box")
+    assert_msg(pool.types_compatible(choice_i64, choice_base), "Choice[i64] expected must accept bare Choice")
+
+    // Invariance: generic containers must NOT inherit value coercions/subtyping
+    let sl_ro = pool.intern_slice(HIR_TID_I64, false)
+    let sl_mut = pool.intern_slice(HIR_TID_I64, true)
+    let arr_4 = pool.intern_array(HIR_TID_I64, 4)
+    let ptr_ro = pool.intern_ptr(HIR_TID_I64, false)
+    let ptr_mut = pool.intern_ptr(HIR_TID_I64, true)
+    let ref_ro = pool.intern_ref(HIR_TID_I64, HIR_REF_SHARED)
+    let ref_mut = pool.intern_ref(HIR_TID_I64, HIR_REF_MUT)
+    let dyn_tr = pool.intern_dyn("Show", 99)
+
+    let box_sl_ro = inst1(pool, box_base, sl_ro)
+    let box_sl_mut = inst1(pool, box_base, sl_mut)
+    let box_arr_4 = inst1(pool, box_base, arr_4)
+    let box_ptr_ro = inst1(pool, box_base, ptr_ro)
+    let box_ptr_mut = inst1(pool, box_base, ptr_mut)
+    let box_ref_ro = inst1(pool, box_base, ref_ro)
+    let box_ref_mut = inst1(pool, box_base, ref_mut)
+    let box_dyn = inst1(pool, box_base, dyn_tr)
+
+    assert_msg(!pool.types_compatible(box_sl_ro, box_sl_mut), "Box[[]i64] must not be covariant with Box[[]mut i64]")
+    assert_msg(!pool.types_compatible(box_sl_mut, box_sl_ro), "Box[[]mut i64] must not accept Box[[]i64]")
+    assert_msg(!pool.types_compatible(box_sl_ro, box_arr_4), "Box[[]i64] must not accept Box[[i64; 4]]")
+    assert_msg(!pool.types_compatible(box_ptr_ro, box_ptr_mut), "Box[*const i64] must not be covariant with Box[*mut i64]")
+    assert_msg(!pool.types_compatible(box_ref_ro, box_ref_mut), "Box[ref i64] must not be covariant with Box[ref mut i64]")
+    assert_msg(!pool.types_compatible(box_dyn, box_i64), "Box[dyn Show] must not accept Box[i64]")
+
+    let fn_params = DomainVec[u32].with_capacity(1)
+    defer fn_params.destroy()
+    fn_params.push(HIR_TID_I64)
+    let fn_shared = pool.intern_fn_type(HIR_FN_KIND_FN, fn_params, HIR_TID_I64)
+    let fn_mut = pool.intern_fn_type(HIR_FN_KIND_MUT_FN, fn_params, HIR_TID_I64)
+    let box_fn_shared = inst1(pool, box_base, fn_shared)
+    let box_fn_mut = inst1(pool, box_base, fn_mut)
+    assert_msg(!pool.types_compatible(box_fn_mut, box_fn_shared), "Box[mut fn] must not be covariant with Box[fn]")
+
+    // Unresolved / type-param / infer / error wildcards inside generic args
+    let t_param = pool.intern_type_param("T", 0)
+    let infer_ty = pool.fresh_infer()
+    let box_t = inst1(pool, box_base, t_param)
+    let box_unk = inst1(pool, box_base, HIR_TID_UNKNOWN)
+    let box_err = inst1(pool, box_base, HIR_TID_ERROR)
+    let box_inf = inst1(pool, box_base, infer_ty)
+    let outer_box_t = inst1(pool, outer_base, box_t)
+
+    assert_msg(pool.types_compatible(box_t, box_i64), "Box[T] must match Box[i64]")
+    assert_msg(pool.types_compatible(box_i64, box_t), "Box[i64] must match Box[T]")
+    assert_msg(pool.types_compatible(box_unk, box_i64), "Box[unknown] must match Box[i64]")
+    assert_msg(pool.types_compatible(box_err, box_i64), "Box[error] must match Box[i64]")
+    assert_msg(pool.types_compatible(box_inf, box_i64), "Box[?T] must match Box[i64]")
+    assert_msg(pool.types_compatible(outer_box_t, outer_box_i64), "Outer[Box[T]] must match Outer[Box[i64]]")
+
+    // Const generic integer arguments must NOT be misclassified as HIR_TID_ERROR when >= types.len()
+    let buf_256 = const_inst1(pool, buf_base, 256)
+    let buf_512 = const_inst1(pool, buf_base, 512)
+    let buf_4 = const_inst1(pool, buf_base, 4)
+    let buf_8 = const_inst1(pool, buf_base, 8)
+    let buf_n = inst1(pool, buf_base, t_param)
+    assert_msg(pool.types_compatible(buf_256, buf_256), "Buf[256] must match Buf[256]")
+    assert_msg(!pool.types_compatible(buf_256, buf_512), "Buf[256] must NOT match Buf[512]")
+    assert_msg(!pool.types_compatible(buf_256, buf_4), "Buf[256] must NOT match Buf[4]")
+    assert_msg(pool.types_compatible(buf_4, buf_4), "Buf[4] must match Buf[4]")
+    assert_msg(!pool.types_compatible(buf_4, buf_8), "Buf[4] must NOT match Buf[8]")
+    assert_msg(pool.types_compatible(buf_n, buf_256), "Buf[N] must match Buf[256]")
+
+    // P0-1: Expression-position const generics ($const$<N>) must NOT act as wildcards
+    let c4 = pool.intern_type_param("$const$4", 4)
+    let c8 = pool.intern_type_param("$const$8", 8)
+    let c16_dec = pool.intern_type_param("$const$16", 16)
+    let c16_hex = pool.intern_type_param("$const$0x10", 16)
+    let c256 = pool.intern_type_param("$const$256", 256)
+    assert_msg(pool.types_compatible(c4, c4), "$const$4 must match itself")
+    assert_msg(pool.types_compatible(c16_dec, c16_hex), "$const$16 must match $const$0x10")
+    assert_msg(!pool.types_compatible(c4, c8), "$const$4 must NOT match $const$8")
+    assert_msg(!pool.types_compatible(c4, HIR_TID_STRING), "$const$4 must NOT match String")
+    assert_msg(pool.types_compatible(t_param, c4), "type/const param N must match $const$4")
+    assert_msg(pool.types_compatible(c4, t_param), "$const$4 must match type/const param N")
+
+    let buf_c4 = inst1(pool, buf_base, c4)
+    let buf_c8 = inst1(pool, buf_base, c8)
+    let buf_c16_dec = inst1(pool, buf_base, c16_dec)
+    let buf_c16_hex = inst1(pool, buf_base, c16_hex)
+    let buf_c256 = inst1(pool, buf_base, c256)
+    let buf_str = inst1(pool, buf_base, HIR_TID_STRING)
+    assert_msg(pool.types_compatible(buf_4, buf_c4), "type-pos Buf[4] must match expr-pos Buf[$const$4]")
+    assert_msg(pool.types_compatible(buf_c4, buf_4), "expr-pos Buf[$const$4] must match type-pos Buf[4]")
+    assert_msg(pool.types_compatible(buf_256, buf_c256), "type-pos Buf[256] must match expr-pos Buf[$const$256]")
+    assert_msg(pool.types_compatible(buf_c256, buf_256), "expr-pos Buf[$const$256] must match type-pos Buf[256]")
+    assert_msg(pool.types_compatible(buf_c16_dec, buf_c16_hex), "Buf[$const$16] must match Buf[$const$0x10]")
+    assert_msg(!pool.types_compatible(buf_8, buf_c4), "Buf[8] must NOT match Buf[$const$4]")
+    assert_msg(!pool.types_compatible(buf_c4, buf_8), "Buf[$const$4] must NOT match Buf[8]")
+    assert_msg(!pool.types_compatible(buf_c4, buf_c8), "Buf[$const$4] must NOT match Buf[$const$8]")
+    assert_msg(!pool.types_compatible(buf_str, buf_c4), "Buf[String] must NOT match Buf[$const$4]")
+    assert_msg(!pool.types_compatible(buf_c4, buf_str), "Buf[$const$4] must NOT match Buf[String]")
+    assert_msg(pool.types_compatible(buf_n, buf_c4), "Buf[N] must match Buf[$const$4]")
+    assert_msg(pool.types_compatible(buf_c4, buf_n), "Buf[$const$4] must match Buf[N]")
+
+    // P2-1: Top-level MaybeUninit[T] wildcard & invariance, and array const-generic length mask
+    let mu_i64 = pool.intern_maybe_uninit(HIR_TID_I64)
+    let mu_str = pool.intern_maybe_uninit(HIR_TID_STRING)
+    let mu_t = pool.intern_maybe_uninit(t_param)
+    let mu_err = pool.intern_maybe_uninit(HIR_TID_ERROR)
+    let mu_sl_ro = pool.intern_maybe_uninit(sl_ro)
+    let mu_sl_mut = pool.intern_maybe_uninit(sl_mut)
+    assert_msg(pool.types_compatible(mu_i64, mu_t), "MaybeUninit[i64] must accept MaybeUninit[T]")
+    assert_msg(pool.types_compatible(mu_i64, mu_err), "MaybeUninit[i64] must accept MaybeUninit[<error>]")
+    assert_msg(!pool.types_compatible(mu_i64, mu_str), "MaybeUninit[i64] must NOT match MaybeUninit[String]")
+    assert_msg(!pool.types_compatible(mu_sl_ro, mu_sl_mut), "MaybeUninit[[]i64] must be invariant against MaybeUninit[[]mut i64]")
+
+    let arr_const_n = pool.intern_array(HIR_TID_I64, 0x80000001)
+    assert_msg(pool.types_compatible(arr_const_n, arr_4), "[i64; N] must match [i64; 4] at top level")
+    assert_msg(pool.types_compatible(arr_4, arr_const_n), "[i64; 4] must match [i64; N] at top level")
+}
+
+// ── 2. White-box: Mutability Escalation Rejection & Legal Narrowing ──────────
+
+@test("2. white-box mutability escalation rejection and legal read-only narrowing")
+fn test_whitebox_mutability_lattice() {
+    let pool = HirInternPool.new()
+    defer pool.destroy()
+
+    let sl_ro = pool.intern_slice(HIR_TID_U8, false)
+    let sl_mut = pool.intern_slice(HIR_TID_U8, true)
+    let arr_u8 = pool.intern_array(HIR_TID_U8, 8)
+
+    let ptr_ro = pool.intern_ptr(HIR_TID_I64, false)
+    let ptr_mut = pool.intern_ptr(HIR_TID_I64, true)
+
+    let ref_shared = pool.intern_ref(HIR_TID_I64, HIR_REF_SHARED)
+    let ref_frozen = pool.intern_ref(HIR_TID_I64, HIR_REF_FROZEN)
+    let ref_mut = pool.intern_ref(HIR_TID_I64, HIR_REF_MUT)
+    let ref_scoped_mut = pool.intern_ref(HIR_TID_I64, HIR_REF_SCOPED_MUT)
+
+    // Forbidden escalations
+    assert_msg(!pool.types_compatible(sl_mut, sl_ro), "[]u8 -> []mut u8 must be rejected")
+    assert_msg(!pool.types_compatible(ptr_mut, ptr_ro), "*const i64 -> *mut i64 must be rejected")
+    assert_msg(!pool.types_compatible(ref_mut, ref_shared), "ref i64 -> ref mut i64 must be rejected")
+    assert_msg(!pool.types_compatible(ref_mut, ref_frozen), "ref frozen i64 -> ref mut i64 must be rejected")
+    assert_msg(!pool.types_compatible(ref_scoped_mut, ref_shared), "ref i64 -> HIR_REF_SCOPED_MUT must be rejected")
+    assert_msg(!pool.types_compatible(ref_scoped_mut, ref_frozen), "ref frozen i64 -> HIR_REF_SCOPED_MUT must be rejected")
+
+    // Legal read-only narrowing & reflexive identity
+    assert_msg(pool.types_compatible(sl_ro, sl_mut), "[]mut u8 -> []u8 narrowing must succeed")
+    assert_msg(pool.types_compatible(sl_ro, sl_ro), "[]u8 -> []u8 must succeed")
+    assert_msg(pool.types_compatible(sl_mut, sl_mut), "[]mut u8 -> []mut u8 must succeed")
+    assert_msg(pool.types_compatible(sl_ro, arr_u8), "[u8; 8] -> []u8 must succeed")
+    assert_msg(pool.types_compatible(sl_mut, arr_u8), "[u8; 8] -> []mut u8 remains allowed in this PR")
+
+    assert_msg(pool.types_compatible(ptr_ro, ptr_mut), "*mut i64 -> *const i64 narrowing must succeed")
+    assert_msg(pool.types_compatible(ptr_ro, ptr_ro), "*const i64 -> *const i64 must succeed")
+    assert_msg(pool.types_compatible(ptr_mut, ptr_mut), "*mut i64 -> *mut i64 must succeed")
+
+    assert_msg(pool.types_compatible(ref_shared, ref_mut), "ref mut i64 -> ref i64 narrowing must succeed")
+    assert_msg(pool.types_compatible(ref_frozen, ref_mut), "ref mut i64 -> ref frozen i64 narrowing must succeed")
+    assert_msg(pool.types_compatible(ref_shared, ref_scoped_mut), "HIR_REF_SCOPED_MUT -> ref i64 narrowing must succeed")
+    assert_msg(pool.types_compatible(ref_frozen, ref_scoped_mut), "HIR_REF_SCOPED_MUT -> ref frozen i64 narrowing must succeed")
+    assert_msg(pool.types_compatible(ref_shared, ref_frozen), "ref frozen i64 -> ref i64 narrowing must succeed")
+    assert_msg(pool.types_compatible(ref_mut, ref_scoped_mut), "HIR_REF_SCOPED_MUT -> ref mut i64 must succeed")
+    assert_msg(pool.types_compatible(ref_scoped_mut, ref_mut), "ref mut i64 -> HIR_REF_SCOPED_MUT must succeed")
+
+    // Element mismatch still rejected even when narrowing
+    let sl_i32_mut = pool.intern_slice(HIR_TID_I32, true)
+    let ptr_i32_mut = pool.intern_ptr(HIR_TID_I32, true)
+    let ref_i32_mut = pool.intern_ref(HIR_TID_I32, HIR_REF_MUT)
+    assert_msg(!pool.types_compatible(sl_ro, sl_i32_mut), "[]mut i32 -> []u8 must fail")
+    assert_msg(!pool.types_compatible(ptr_ro, ptr_i32_mut), "*mut i32 -> *const i64 must fail")
+    assert_msg(!pool.types_compatible(ref_shared, ref_i32_mut), "ref mut i32 -> ref i64 must fail")
+
+    // P1-1: ref T -> ref frozen T escalation must be rejected
+    assert_msg(!pool.types_compatible(ref_frozen, ref_shared), "ref i64 -> ref frozen i64 must be rejected")
+
+    // P0-2 Vector A: Nested mutable indirection must be invariant in inner type
+    let sl_i64_ro = pool.intern_slice(HIR_TID_I64, false)
+    let sl_i64_mut = pool.intern_slice(HIR_TID_I64, true)
+    let sl_mut_of_ro = pool.intern_slice(sl_i64_ro, true)
+    let sl_mut_of_mut = pool.intern_slice(sl_i64_mut, true)
+    let arr_of_sl_mut = pool.intern_array(sl_i64_mut, 1)
+    let sl_ro_of_ro = pool.intern_slice(sl_i64_ro, false)
+    let sl_ro_of_mut = pool.intern_slice(sl_i64_mut, false)
+    assert_msg(!pool.types_compatible(sl_mut_of_ro, sl_mut_of_mut), "[]mut []mut i64 -> []mut []i64 must be rejected")
+    assert_msg(!pool.types_compatible(sl_mut_of_ro, arr_of_sl_mut), "[[]mut i64; 1] -> []mut []i64 must be rejected")
+    assert_msg(pool.types_compatible(sl_ro_of_ro, sl_ro_of_mut), "[][]mut i64 -> [][]i64 read-only outer narrowing allowed")
+
+    let ptr_mut_of_ro = pool.intern_ptr(ptr_ro, true)
+    let ptr_mut_of_mut = pool.intern_ptr(ptr_mut, true)
+    let ptr_ro_of_ro = pool.intern_ptr(ptr_ro, false)
+    let ptr_ro_of_mut = pool.intern_ptr(ptr_mut, false)
+    assert_msg(!pool.types_compatible(ptr_mut_of_ro, ptr_mut_of_mut), "*mut *mut i64 -> *mut *const i64 must be rejected")
+    assert_msg(pool.types_compatible(ptr_ro_of_ro, ptr_ro_of_mut), "*const *mut i64 -> *const *const i64 narrowing allowed")
+
+    let ref_mut_of_ro = pool.intern_ref(ref_shared, HIR_REF_MUT)
+    let ref_mut_of_mut = pool.intern_ref(ref_mut, HIR_REF_MUT)
+    let scoped_mut_of_ro = pool.intern_ref(ref_shared, HIR_REF_SCOPED_MUT)
+    let scoped_mut_of_mut = pool.intern_ref(ref_mut, HIR_REF_SCOPED_MUT)
+    let ref_ro_of_ro = pool.intern_ref(ref_shared, HIR_REF_SHARED)
+    let ref_ro_of_mut = pool.intern_ref(ref_mut, HIR_REF_SHARED)
+    assert_msg(!pool.types_compatible(ref_mut_of_ro, ref_mut_of_mut), "ref mut (ref mut i64) -> ref mut (ref i64) must be rejected")
+    assert_msg(!pool.types_compatible(scoped_mut_of_ro, scoped_mut_of_mut), "mut (ref mut i64) -> mut (ref i64) must be rejected")
+    assert_msg(pool.types_compatible(ref_ro_of_ro, ref_ro_of_mut), "ref (ref mut i64) -> ref (ref i64) narrowing allowed")
+
+    // P0-2 Vector B: Function pointer & closure parameter positions must be invariant (no mutability escalation)
+    let p_sl_ro = DomainVec[u32].with_capacity(1)
+    defer p_sl_ro.destroy()
+    p_sl_ro.push(sl_i64_ro)
+    let p_sl_mut = DomainVec[u32].with_capacity(1)
+    defer p_sl_mut.destroy()
+    p_sl_mut.push(sl_i64_mut)
+    let fn_take_sl_ro = pool.intern_fn_type(HIR_FN_KIND_FN, p_sl_ro, HIR_TID_VOID)
+    let fn_take_sl_mut = pool.intern_fn_type(HIR_FN_KIND_FN, p_sl_mut, HIR_TID_VOID)
+    let cl_take_sl_mut = pool.intern_closure_type(1, HIR_FN_KIND_FN, p_sl_mut, HIR_TID_VOID, true, true)
+    assert_msg(!pool.types_compatible(fn_take_sl_ro, fn_take_sl_mut), "fn([]mut i64) -> fn([]i64) must be rejected")
+    assert_msg(!pool.types_compatible(fn_take_sl_ro, cl_take_sl_mut), "closure([]mut i64) -> fn([]i64) must be rejected")
+
+    let p_ref_ro = DomainVec[u32].with_capacity(1)
+    defer p_ref_ro.destroy()
+    p_ref_ro.push(ref_shared)
+    let p_ref_mut = DomainVec[u32].with_capacity(1)
+    defer p_ref_mut.destroy()
+    p_ref_mut.push(ref_mut)
+    let p_scoped_mut = DomainVec[u32].with_capacity(1)
+    defer p_scoped_mut.destroy()
+    p_scoped_mut.push(ref_scoped_mut)
+    let fn_take_ref_ro = pool.intern_fn_type(HIR_FN_KIND_FN, p_ref_ro, HIR_TID_VOID)
+    let fn_take_ref_mut = pool.intern_fn_type(HIR_FN_KIND_FN, p_ref_mut, HIR_TID_VOID)
+    let fn_take_scoped_mut = pool.intern_fn_type(HIR_FN_KIND_FN, p_scoped_mut, HIR_TID_VOID)
+    let cl_take_ref_mut = pool.intern_closure_type(2, HIR_FN_KIND_FN, p_ref_mut, HIR_TID_VOID, true, true)
+    assert_msg(!pool.types_compatible(fn_take_ref_ro, fn_take_ref_mut), "fn(ref mut i64) -> fn(ref i64) must be rejected")
+    assert_msg(!pool.types_compatible(fn_take_ref_ro, fn_take_scoped_mut), "fn(mut i64) -> fn(ref i64) must be rejected")
+    assert_msg(!pool.types_compatible(fn_take_ref_ro, cl_take_ref_mut), "closure(ref mut i64) -> fn(ref i64) must be rejected")
+
+    let p_ptr_ro = DomainVec[u32].with_capacity(1)
+    defer p_ptr_ro.destroy()
+    p_ptr_ro.push(ptr_ro)
+    let p_ptr_mut = DomainVec[u32].with_capacity(1)
+    defer p_ptr_mut.destroy()
+    p_ptr_mut.push(ptr_mut)
+    let fn_take_ptr_ro = pool.intern_fn_type(HIR_FN_KIND_FN, p_ptr_ro, HIR_TID_VOID)
+    let fn_take_ptr_mut = pool.intern_fn_type(HIR_FN_KIND_FN, p_ptr_mut, HIR_TID_VOID)
+    assert_msg(!pool.types_compatible(fn_take_ptr_ro, fn_take_ptr_mut), "fn(*mut i64) -> fn(*const i64) must be rejected")
+
+    // P0-2 Vector C: Field[Root, Leaf] projection must be invariant in both Root and Leaf
+    let holder = pool.intern_nominal(HIR_TY_STRUCT, "demo", "Holder", 42, 0, 8, 0)
+    let arr_i64_4 = pool.intern_array(HIR_TID_I64, 4)
+    let fp_sl_ro = pool.intern_field_proj(holder, sl_i64_ro)
+    let fp_sl_mut = pool.intern_field_proj(holder, sl_i64_mut)
+    let fp_arr = pool.intern_field_proj(holder, arr_i64_4)
+    assert_msg(pool.types_compatible(fp_sl_ro, fp_sl_ro), "Field[Holder, []i64] must match itself")
+    assert_msg(!pool.types_compatible(fp_sl_ro, fp_sl_mut), "Field[Holder, []mut i64] -> Field[Holder, []i64] must be rejected")
+    assert_msg(!pool.types_compatible(fp_sl_ro, fp_arr), "Field[Holder, [i64; 4]] -> Field[Holder, []i64] must be rejected")
+}
+
+// ── 3. End-to-End HIR: E0202 on let, assign, return, direct call for generics ─
+
+@test("3. end-to-end HIR E0202 for mismatched generic struct/enum in let, assign, return, and call")
+fn test_e2e_generic_mismatch_e0202() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let decls = "package demo.r35_gen_bad\n" +
+        "struct Boxed[T] { val: T }\n" +
+        "enum Wrap[T] { One(T), Empty }\n" +
+        "struct Outer[T] { inner: T }\n" +
+        "fn take_box_i64(b: Boxed[i64]) -> i64 { return b.val }\n" +
+        "fn take_wrap_i64(w: Wrap[i64]) -> i64 { return 0 }\n"
+
+    // 3a. let mismatch (struct)
+    let src_let_struct = decls +
+        "fn bad_let_struct() {\n" +
+        "    let s = Boxed[String] { val: \"hi\" }\n" +
+        "    let _x: Boxed[i64] = s\n" +
+        "}\n"
+    let hir1 = lower_source_to_hir(src_let_struct, "r35_let_struct.kova", 1, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_msg(hir1.diags.has_code("E0202"), "expected E0202 on let Boxed[i64] = Boxed[String]")
+
+    // 3b. assign mismatch (struct)
+    let src_assign_struct = decls +
+        "fn bad_assign_struct() {\n" +
+        "    let mut a: Boxed[i64] = Boxed[i64] { val: 1 }\n" +
+        "    let b = Boxed[String] { val: \"hi\" }\n" +
+        "    a = b\n" +
+        "}\n"
+    let hir2 = lower_source_to_hir(src_assign_struct, "r35_assign_struct.kova", 2, empty_exp, HirTargetLayout.host_default())
+    defer hir2.destroy()
+    assert_msg(hir2.diags.has_code("E0202"), "expected E0202 on assign Boxed[i64] = Boxed[String]")
+
+    // 3c. return mismatch (struct)
+    let src_ret_struct = decls +
+        "fn bad_ret_struct() -> Boxed[i64] {\n" +
+        "    let s = Boxed[String] { val: \"hi\" }\n" +
+        "    return s\n" +
+        "}\n"
+    let hir3 = lower_source_to_hir(src_ret_struct, "r35_ret_struct.kova", 3, empty_exp, HirTargetLayout.host_default())
+    defer hir3.destroy()
+    assert_msg(hir3.diags.has_code("E0202"), "expected E0202 on return Boxed[String] for Boxed[i64]")
+
+    // 3d. direct call mismatch (struct)
+    let src_call_struct = decls +
+        "fn bad_call_struct() -> i64 {\n" +
+        "    let s = Boxed[String] { val: \"hi\" }\n" +
+        "    return take_box_i64(s)\n" +
+        "}\n"
+    let hir4 = lower_source_to_hir(src_call_struct, "r35_call_struct.kova", 4, empty_exp, HirTargetLayout.host_default())
+    defer hir4.destroy()
+    assert_msg(hir4.diags.has_code("E0202"), "expected E0202 on call take_box_i64(Boxed[String])")
+
+    // 3e. enum mismatch (let, assign, direct call, return)
+    let src_enum_call = decls +
+        "fn bad_enum(w: Wrap[String], seed: Wrap[i64]) -> Wrap[i64] {\n" +
+        "    let _x: Wrap[i64] = w\n" +
+        "    let mut dst: Wrap[i64] = seed\n" +
+        "    dst = w\n" +
+        "    let _c = take_wrap_i64(w)\n" +
+        "    return w\n" +
+        "}\n"
+    let hir5 = lower_source_to_hir(src_enum_call, "r35_enum_bad.kova", 5, empty_exp, HirTargetLayout.host_default())
+    defer hir5.destroy()
+    assert_msg(hir5.diags.has_code("E0202"), "expected E0202 for Wrap[String] vs Wrap[i64]")
+    assert_msg(hir5.error_count() >= 4, "expected E0202 on let, assign, call, and return for Wrap[String] vs Wrap[i64]")
+
+    // 3f. nested generic mismatch
+    let src_nested = decls +
+        "fn bad_nested(o: Outer[Boxed[String]]) -> Outer[Boxed[i64]] {\n" +
+        "    return o\n" +
+        "}\n"
+    let hir6 = lower_source_to_hir(src_nested, "r35_nested_bad.kova", 6, empty_exp, HirTargetLayout.host_default())
+    defer hir6.destroy()
+    assert_msg(hir6.diags.has_code("E0202"), "expected E0202 for Outer[Boxed[String]] vs Outer[Boxed[i64]]")
+}
+
+// ── 4. End-to-End HIR: Mutability Escalation E0202 & Legal Narrowing ─────────
+
+@test("4. end-to-end HIR rejects slice/ptr/ref mutability escalation and allows read-only narrowing")
+fn test_e2e_mutability_escalation_and_narrowing() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // 4a. []i64 -> []mut i64 rejected in let, assign, direct call, return
+    let src_slice_bad = "package demo.r35_slice_bad\n" +
+        "fn take_mut_slice(s: []mut i64) -> i64 { return 0 }\n" +
+        "fn bad_slice(ro: []i64, seed: []mut i64) -> []mut i64 {\n" +
+        "    let _a: []mut i64 = ro\n" +
+        "    let mut dst: []mut i64 = seed\n" +
+        "    dst = ro\n" +
+        "    let _b = take_mut_slice(ro)\n" +
+        "    return ro\n" +
+        "}\n"
+    let hir1 = lower_source_to_hir(src_slice_bad, "r35_slice_bad.kova", 10, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_msg(hir1.diags.has_code("E0202"), "expected E0202 for []i64 -> []mut i64")
+    assert_msg(hir1.error_count() >= 4, "expected 4 E0202 errors for let, assign, call, return on []i64 -> []mut i64")
+
+    // 4b. *const i64 -> *mut i64 rejected in let, assign, direct call, return
+    let src_ptr_bad = "package demo.r35_ptr_bad\n" +
+        "fn take_mut_ptr(p: *mut i64) -> i64 { return 0 }\n" +
+        "fn bad_ptr(ro: *const i64, seed: *mut i64) -> *mut i64 {\n" +
+        "    let _a: *mut i64 = ro\n" +
+        "    let mut dst: *mut i64 = seed\n" +
+        "    dst = ro\n" +
+        "    let _b = take_mut_ptr(ro)\n" +
+        "    return ro\n" +
+        "}\n"
+    let hir2 = lower_source_to_hir(src_ptr_bad, "r35_ptr_bad.kova", 11, empty_exp, HirTargetLayout.host_default())
+    defer hir2.destroy()
+    assert_msg(hir2.diags.has_code("E0202"), "expected E0202 for *const i64 -> *mut i64")
+    assert_msg(hir2.error_count() >= 4, "expected 4 E0202 errors for let, assign, call, return on *const -> *mut")
+
+    // 4c. ref i64 / ref frozen i64 -> ref mut i64 rejected in let, assign, direct call, return
+    let src_ref_bad = "package demo.r35_ref_bad\n" +
+        "fn take_mut_ref(r: ref mut i64) -> i64 { return 0 }\n" +
+        "fn bad_shared(ro: ref i64, seed: ref mut i64) -> ref mut i64 {\n" +
+        "    let _a: ref mut i64 = ro\n" +
+        "    let mut dst: ref mut i64 = seed\n" +
+        "    dst = ro\n" +
+        "    let _b = take_mut_ref(ro)\n" +
+        "    return ro\n" +
+        "}\n" +
+        "fn bad_frozen(fr: ref frozen i64, seed: ref mut i64) -> ref mut i64 {\n" +
+        "    let _a: ref mut i64 = fr\n" +
+        "    let mut dst: ref mut i64 = seed\n" +
+        "    dst = fr\n" +
+        "    let _b = take_mut_ref(fr)\n" +
+        "    return fr\n" +
+        "}\n"
+    let hir3 = lower_source_to_hir(src_ref_bad, "r35_ref_bad.kova", 12, empty_exp, HirTargetLayout.host_default())
+    defer hir3.destroy()
+    assert_msg(hir3.diags.has_code("E0202"), "expected E0202 for ref / ref frozen -> ref mut")
+    assert_msg(hir3.error_count() >= 8, "expected 8 E0202 errors for ref / ref frozen -> ref mut")
+
+    // 4d. Legal read-only narrowing succeeds with ZERO errors
+    let src_narrow_ok = "package demo.r35_narrow_ok\n" +
+        "fn take_ro_slice(s: []i64) -> i64 { return 0 }\n" +
+        "fn take_ro_ptr(p: *const i64) -> i64 { return 0 }\n" +
+        "fn take_ro_ref(r: ref i64) -> i64 { return 0 }\n" +
+        "fn take_frozen_ref(r: ref frozen i64) -> i64 { return 0 }\n" +
+        "fn ok_narrow(ms: []mut i64, mp: *mut i64, mr: ref mut i64, fr: ref frozen i64) -> i64 {\n" +
+        "    let _s: []i64 = ms\n" +
+        "    let _p: *const i64 = mp\n" +
+        "    let _r1: ref i64 = mr\n" +
+        "    let _r2: ref frozen i64 = mr\n" +
+        "    let _r3: ref i64 = fr\n" +
+        "    let _c1 = take_ro_slice(ms)\n" +
+        "    let _c2 = take_ro_ptr(mp)\n" +
+        "    let _c3 = take_ro_ref(mr)\n" +
+        "    let _c4 = take_frozen_ref(mr)\n" +
+        "    let _c5 = take_ro_ref(fr)\n" +
+        "    return 0\n" +
+        "}\n"
+    let hir4 = lower_source_to_hir(src_narrow_ok, "r35_narrow_ok.kova", 13, empty_exp, HirTargetLayout.host_default())
+    defer hir4.destroy()
+    assert_no_hir_errors(hir4, "r35_narrow_ok")
+}
+
+// ── 5. End-to-End HIR: Generic Templates & Unresolved Types Without False Positives
+
+@test("5. end-to-end HIR generic templates, nested generics, and bare nominal ctors have no false positives")
+fn test_e2e_generic_templates_no_false_positives() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let src_ok = "package demo.r35_gen_ok\n" +
+        "struct Boxed[T] { val: T }\n" +
+        "struct Outer[T] { inner: Boxed[T] }\n" +
+        "enum Choice[T] { Empty, One(T) }\n" +
+        "fn id_box[T](b: Boxed[T]) -> Boxed[T] { return b }\n" +
+        "fn make_empty[T]() -> Choice[T] { return Choice.Empty }\n" +
+        "fn make_outer[T](x: T) -> Outer[T] {\n" +
+        "    return Outer[T] { inner: Boxed[T] { val: x } }\n" +
+        "}\n" +
+        "fn main() -> i64 {\n" +
+        "    let b = Boxed[i64] { val: 42 }\n" +
+        "    let b2: Boxed[i64] = id_box[i64](b)\n" +
+        "    let _o: Outer[i64] = make_outer[i64](b2.val)\n" +
+        "    let _c: Choice[i64] = make_empty[i64]()\n" +
+        "    return b2.val\n" +
+        "}\n"
+    let hir_ok = lower_source_to_hir(src_ok, "r35_gen_ok.kova", 20, empty_exp, HirTargetLayout.host_default())
+    defer hir_ok.destroy()
+    assert_no_hir_errors(hir_ok, "r35_gen_ok")
+
+    // Error recovery: unresolved type emits E0201 but must NOT cascade a spurious E0202
+    let src_unres = "package demo.r35_unres\n" +
+        "struct Boxed[T] { val: T }\n" +
+        "fn recover(x: Boxed[MissingType]) -> Boxed[i64] {\n" +
+        "    return x\n" +
+        "}\n"
+    let hir_unres = lower_source_to_hir(src_unres, "r35_unres.kova", 21, empty_exp, HirTargetLayout.host_default())
+    defer hir_unres.destroy()
+    assert_msg(hir_unres.diags.has_code("E0201"), "expected E0201 for MissingType")
+    assert_msg(!hir_unres.diags.has_code("E0202"), "unresolved type argument must not cascade E0202")
+}
+
+// ── 6. End-to-End HIR: Const Generics ($const$<N>), Nested Mutability, Fn/Closure Params, ref->ref frozen
+
+@test("6. end-to-end HIR const generics ($const$<N>) match same value and reject mismatched values with E0202")
+fn test_e2e_const_generic_invariance() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let decls = "package demo.r35_const_gen\n" +
+        "struct Buf[const N: usize] { x: i64 }\n" +
+        "fn take_buf8(b: Buf[8]) -> i64 { return b.x }\n"
+
+    // Valid: type-position Buf[4] matches expression-position Buf[4] { x: 1 }
+    let src_ok = decls +
+        "fn ok_const() -> Buf[4] {\n" +
+        "    let ok: Buf[4] = Buf[4] { x: 1 }\n" +
+        "    return ok\n" +
+        "}\n"
+    let hir_ok = lower_source_to_hir(src_ok, "r35_const_ok.kova", 30, empty_exp, HirTargetLayout.host_default())
+    defer hir_ok.destroy()
+    assert_no_hir_errors(hir_ok, "r35_const_ok")
+
+    // Invalid: Buf[4] vs Buf[8] in let, assign, call, return must emit E0202
+    let src_bad = decls +
+        "fn bad_const() -> Buf[8] {\n" +
+        "    let b4 = Buf[4] { x: 1 }\n" +
+        "    let _b8: Buf[8] = b4\n" +
+        "    let mut m8: Buf[8] = Buf[8] { x: 2 }\n" +
+        "    m8 = b4\n" +
+        "    let _c = take_buf8(b4)\n" +
+        "    return b4\n" +
+        "}\n"
+    let hir_bad = lower_source_to_hir(src_bad, "r35_const_bad.kova", 31, empty_exp, HirTargetLayout.host_default())
+    defer hir_bad.destroy()
+    assert_msg(hir_bad.diags.has_code("E0202"), "expected E0202 for Buf[4] vs Buf[8]")
+    assert_msg(hir_bad.error_count() >= 4, "expected 4 E0202 errors for let, assign, call, return on Buf[4] vs Buf[8]")
+}
+
+@test("7. end-to-end HIR rejects nested mutable indirection, fn/closure param escalation, ref->ref frozen, and preserves MaybeUninit recovery")
+fn test_e2e_soundness_hardening_and_maybe_uninit() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // 7a. Nested mutable slice escalation ([]mut []mut i64 -> []mut []i64)
+    let src_nested_mut = "package demo.r35_nested_mut\n" +
+        "fn overwrite(dst: []mut []i64, ro: []i64) { dst[0] = ro }\n" +
+        "fn bad_nested_slice(ms: []mut []mut i64, ro: []i64) {\n" +
+        "    overwrite(ms, ro)\n" +
+        "}\n"
+    let hir1 = lower_source_to_hir(src_nested_mut, "r35_nested_mut.kova", 40, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_msg(hir1.diags.has_code("E0202"), "expected E0202 for []mut []mut i64 -> []mut []i64")
+
+    // 7b. Closure & fn pointer parameter escalation (fn([]mut i64) -> fn([]i64))
+    let src_fn_param = "package demo.r35_fn_param\n" +
+        "fn mutate_slice(s: []mut i64) { s[0] = 1 }\n" +
+        "fn bad_fn_param() {\n" +
+        "    let _f1: fn([]i64) -> void = mutate_slice\n" +
+        "    let _f2: fn([]i64) -> void = |s: []mut i64| -> void { s[0] = 999 }\n" +
+        "    let _f3: fn(ref i64) -> void = |r: ref mut i64| -> void {}\n" +
+        "}\n"
+    let hir2 = lower_source_to_hir(src_fn_param, "r35_fn_param.kova", 41, empty_exp, HirTargetLayout.host_default())
+    defer hir2.destroy()
+    assert_msg(hir2.diags.has_code("E0202"), "expected E0202 for fn/closure mutability escalation in params")
+    assert_msg(hir2.error_count() >= 3, "expected 3 E0202 errors for fn/closure param mutability escalation")
+
+    // 7c. ref i64 -> ref frozen i64 escalation rejected in let, assign, call, return
+    let src_ref_frozen = "package demo.r35_ref_frozen\n" +
+        "fn take_frozen(r: ref frozen i64) -> i64 { return 0 }\n" +
+        "fn bad_ref_to_frozen(ro: ref i64, seed: ref frozen i64) -> ref frozen i64 {\n" +
+        "    let _a: ref frozen i64 = ro\n" +
+        "    let mut dst: ref frozen i64 = seed\n" +
+        "    dst = ro\n" +
+        "    let _c = take_frozen(ro)\n" +
+        "    return ro\n" +
+        "}\n"
+    let hir3 = lower_source_to_hir(src_ref_frozen, "r35_ref_frozen.kova", 42, empty_exp, HirTargetLayout.host_default())
+    defer hir3.destroy()
+    assert_msg(hir3.diags.has_code("E0202"), "expected E0202 for ref i64 -> ref frozen i64")
+    assert_msg(hir3.error_count() >= 4, "expected 4 E0202 errors for ref i64 -> ref frozen i64")
+
+    // 7d. Top-level MaybeUninit[MissingType] -> MaybeUninit[i64] emits E0201 without cascading E0202
+    let src_mu_unres = "package demo.r35_mu_unres\n" +
+        "fn recover_mu(x: MaybeUninit[MissingType]) -> MaybeUninit[i64] {\n" +
+        "    return x\n" +
+        "}\n"
+    let hir4 = lower_source_to_hir(src_mu_unres, "r35_mu_unres.kova", 43, empty_exp, HirTargetLayout.host_default())
+    defer hir4.destroy()
+    assert_msg(hir4.diags.has_code("E0201"), "expected E0201 for MaybeUninit[MissingType]")
+    assert_msg(!hir4.diags.has_code("E0202"), "MaybeUninit[MissingType] must not cascade E0202")
+
+    // 7e. Field[Holder, []mut i64] -> Field[Holder, []i64] must be rejected with E0202
+    let src_field_proj = "package demo.r35_field_proj\n" +
+        "struct Holder { data: []mut i64 }\n" +
+        "fn bad_field_proj(f: Field[Holder, []mut i64]) -> Field[Holder, []i64] {\n" +
+        "    return f\n" +
+        "}\n"
+    let hir5 = lower_source_to_hir(src_field_proj, "r35_field_proj.kova", 44, empty_exp, HirTargetLayout.host_default())
+    defer hir5.destroy()
+    assert_msg(hir5.diags.has_code("E0202"), "expected E0202 for Field[Holder, []mut i64] -> Field[Holder, []i64]")
+}
