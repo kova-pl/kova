@@ -24,6 +24,26 @@ CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 
 
 class CompilerStackTests(unittest.TestCase):
+    def test_apple_cxx_tmo_guard_is_capability_checked(self):
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        guard = re.search(
+            r"if\(APPLE AND CMAKE_CXX_COMPILER_LOADED\)\n"
+            r"(.*?)\nendif\(\)", cmake, re.DOTALL,
+        )
+        self.assertIsNotNone(guard)
+        body = guard.group(1)
+        self.assertIn("include(CheckCXXCompilerFlag)", body)
+        self.assertIn(
+            'check_cxx_compiler_flag("-fno-typed-cxx-new-delete" '
+            "KOVA_CXX_SUPPORTS_NO_TYPED_NEW_DELETE)",
+            body,
+        )
+        self.assertIn(
+            "add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-typed-cxx-new-delete>)",
+            body,
+        )
+        self.assertIn("if(KOVA_CXX_SUPPORTS_NO_TYPED_NEW_DELETE)", body)
+
     def test_compiler_stack_reserves_leave_user_defaults_unchanged(self):
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         linker = (ROOT / "compiler/llvm_lower_link.kova").read_text(encoding="utf-8")
