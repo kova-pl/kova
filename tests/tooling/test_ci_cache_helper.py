@@ -419,6 +419,39 @@ class NativeKeysTests(RepositoryFixture):
         environment.update(changes)
         return environment
 
+    def test_macos_native_keys_track_host_identity_for_all_cpp_cache_layers(self):
+        sdk = self.make_sdk()
+        arguments = ("--llvm-root", str(sdk), "--linkage", "shared-bridge")
+        environment = self.environment(
+            CXX="clang++", CMAKE_OSX_DEPLOYMENT_TARGET="14.0",
+        )
+        baseline = self.native_keys(*arguments, environment=environment)
+        identity = helper.native_host_identity("macos", environment)
+        for field in (
+            "cxx_version", "host_clang_sha256", "host_clang_version",
+            "macos_sdk_version", "macos_deployment_target",
+        ):
+            with self.subTest(field=field):
+                self.assertTrue(identity[field], field)
+
+        mutations = (
+            {"HOST_CLANG_SHA256": "b" * 64},
+            {"HOST_CLANG_VERSION": "23.1.7"},
+            {"MACOSX_SDK_VERSION": "26.0"},
+            {"CMAKE_OSX_DEPLOYMENT_TARGET": "15.0"},
+            {"CXX": "/usr/bin/clang++"},
+        )
+        for changes in mutations:
+            with self.subTest(changes=changes):
+                changed = self.native_keys(
+                    *arguments, environment={**environment, **changes},
+                )
+                for key in (
+                    "object_action_key", "bridge_shared_action_key",
+                    "stage1_exe_action_key",
+                ):
+                    self.assertNotEqual(baseline[key], changed[key], key)
+
     def test_stage1_executable_key_tracks_the_compiler_and_host_link_closure(self):
         sdk = self.make_sdk()
         self.write(helper.STAGE1_ENTRY, "import compiler\nimport std.bytes\nimport rt.mem.arena\n")
