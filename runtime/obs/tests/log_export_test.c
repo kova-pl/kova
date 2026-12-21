@@ -6,6 +6,8 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -15,6 +17,18 @@
 static void pause_drain(void) {
     const struct timespec delay = {.tv_nsec = 1000000};
     nanosleep(&delay, NULL);
+}
+
+typedef struct {
+    atomic_bool stop;
+} poll_contention_t;
+
+static void* poll_contention_worker(void* raw) {
+    poll_contention_t* state = raw;
+    while (!atomic_load_explicit(&state->stop, memory_order_relaxed)) {
+        (void)keel_obs_log_poll();
+    }
+    return NULL;
 }
 
 int main(void) {
@@ -59,4 +73,21 @@ int main(void) {
     assert(fstat(fileno(output), &stats) == 0 && stats.st_size == expected_size);
     keel_obs_log_set_manual_polling(false);
     fclose(output);
+
+    /* A drain thread must not turn transient lock contention into a drop. */
+    keel_obs_log_set_manual_polling(true);
+    while (keel_obs_log_poll().anchor.log_seq) {}
+    poll_contention_t contention;
+    atomic_init(&contention.stop, false);
+    pthread_t poller;
+    assert(pthread_create(&poller, NULL, poll_contention_worker, &contention) == 0);
+    for (unsigned i = 0; i < 4096; ++i) {
+        const keel_obs_log_submit_t submitted =
+            keel_obs_log_submit(record, 1);
+        assert(submitted.depth == 1);
+        (void)keel_obs_log_poll();
+    }
+    atomic_store_explicit(&contention.stop, true, memory_order_relaxed);
+    assert(pthread_join(poller, NULL) == 0);
+    keel_obs_log_set_manual_polling(false);
 }
