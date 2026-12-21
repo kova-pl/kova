@@ -155,7 +155,7 @@ fn main() {
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("moving an array element is unsupported", result.stdout + result.stderr)
 
-    def test_deep_unique_cleanup_reports_error(self):
+    def test_excessive_cleanup_nesting_is_rejected(self):
         declarations = ["struct N0 { child: Ticket }"]
         for index in range(1, 18):
             declarations.append(f"struct N{index} {{ child: N{index - 1} }}")
