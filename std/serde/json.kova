@@ -2,40 +2,165 @@ package std.serde
 
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr, JsonFieldKey}
 
+const JSON_ENCODER_MAX_DEPTH: i64 = 64
+
 @json_adapter(enabled: true) @unique
 pub struct JsonEncoder {
     writer: JsonBuilder,
     key: Option[String],
+    depth: i64,
+    objects: u64,
 }
 
 impl JsonEncoder {
     pub fn new() -> JsonEncoder {
-        return JsonEncoder { writer: JsonBuilder.new(), key: None }
+        return JsonEncoder { writer: JsonBuilder.new(), key: None, depth: -1, objects: 0 }
     }
 
     // Discard a partial document or start a fresh one after finish().
     pub fn reset(mut self) {
         self.key = None
+        self.depth = -1
+        self.objects = 0
         self.writer.reset()
     }
 
     pub fn finish(mut self) -> String { return self.writer.finish() }
 
-    fn signed_integer(mut self, value: i64) {
+    fn has_key(self) -> bool {
+        if let Some(_) = self.key { return true }
+        return false
+    }
+
+    fn in_object(self) -> bool {
+        if self.depth <= 0 { return false }
+        let bit = builtin.bitcast[u64](1) << builtin.bitcast[u64](self.depth - 1)
+        return (self.objects & bit) != 0
+    }
+
+    fn expect_value(self) -> Result[void, SerdePathError] {
+        let keyed = self.has_key()
+        if self.depth < 0 {
+            if keyed { return Err(failure("$", "unexpected field at root")) }
+            return Ok(void)
+        }
+        if self.depth == 0 {
+            return Err(failure("$", "multiple root values"))
+        }
+        if self.in_object() {
+            if !keyed { return Err(failure("$", "object value requires a preceding field")) }
+            return Ok(void)
+        }
+        if keyed { return Err(failure("$", "unexpected field in sequence")) }
+        return Ok(void)
+    }
+
+    fn expect_direct_field(self) -> Result[void, SerdePathError] {
+        if self.depth <= 0 || !self.in_object() {
+            return Err(failure("$", "field requires an open object"))
+        }
+        if self.has_key() {
+            return Err(failure("$", "pending field has no value"))
+        }
+        return Ok(void)
+    }
+
+    fn commit_scalar(mut self) {
+        if self.depth < 0 { self.depth = 0 }
+        self.key = None
+    }
+
+    fn open_container(mut self, object: bool) -> Result[void, SerdePathError] {
+        self.expect_value()?
+        let base_depth = if self.depth < 0 { 0 } else { self.depth }
+        if base_depth >= JSON_ENCODER_MAX_DEPTH {
+            return Err(failure("$", "maximum nesting depth exceeded"))
+        }
+        if object {
+            if let Some(k) = self.key { self.writer.begin_field_object(k) }
+            else { self.writer.begin_object() }
+        } else {
+            if let Some(k) = self.key { self.writer.begin_field_array(k) }
+            else { self.writer.begin_array() }
+        }
+        let bit = builtin.bitcast[u64](1) << builtin.bitcast[u64](base_depth)
+        if object { self.objects = self.objects | bit }
+        else { self.objects = self.objects & ~bit }
+        self.depth = base_depth + 1
+        self.key = None
+        return Ok(void)
+    }
+
+    fn close_container(mut self, object: bool) -> Result[void, SerdePathError] {
+        if self.depth <= 0 {
+            return Err(failure("$", "no open container to close"))
+        }
+        if self.in_object() != object {
+            return Err(failure("$", "mismatched container end"))
+        }
+        if self.has_key() {
+            return Err(failure("$", "cannot close object with pending field"))
+        }
+        if object { self.writer.end_object() }
+        else { self.writer.end_array() }
+        self.depth -= 1
+        return Ok(void)
+    }
+
+    fn signed_integer(mut self, value: i64) -> Result[void, SerdePathError] {
+        self.expect_value()?
         if let Some(k) = self.key { self.writer.field_i64(k, value) }
         else { self.writer.elem_i64(value) }
-        self.key = None
+        self.commit_scalar()
+        return Ok(void)
     }
 
-    fn unsigned_integer(mut self, value: u64) {
+    fn unsigned_integer(mut self, value: u64) -> Result[void, SerdePathError] {
+        self.expect_value()?
         if let Some(k) = self.key { self.writer.field_u64(k, value) }
         else { self.writer.elem_u64(value) }
-        self.key = None
+        self.commit_scalar()
+        return Ok(void)
     }
 
-    fn string(mut self, value: String) {
+    fn field_str(mut self, key: String, value: String) -> Result[void, SerdePathError] {
+        self.expect_direct_field()?
+        self.writer.field_str(key, value)
+        return Ok(void)
+    }
+
+    fn field_bool(mut self, key: String, value: bool) -> Result[void, SerdePathError] {
+        self.expect_direct_field()?
+        self.writer.field_bool(key, value)
+        return Ok(void)
+    }
+
+    fn field_i64(mut self, key: String, value: i64) -> Result[void, SerdePathError] {
+        self.expect_direct_field()?
+        self.writer.field_i64(key, value)
+        return Ok(void)
+    }
+
+    fn field_u64(mut self, key: String, value: u64) -> Result[void, SerdePathError] {
+        self.expect_direct_field()?
+        self.writer.field_u64(key, value)
+        return Ok(void)
+    }
+
+    fn string(mut self, value: String) -> Result[void, SerdePathError] {
+        self.expect_value()?
         if let Some(k) = self.key { self.writer.field_str(k, value) }
         else { self.writer.elem_str(value) }
+        self.commit_scalar()
+        return Ok(void)
+    }
+
+    fn begin_record(mut self) -> Result[void, SerdePathError] {
+        return self.open_container(true)
+    }
+
+    fn end_record(mut self) -> Result[void, SerdePathError] {
+        return self.close_container(true)
     }
 }
 
@@ -43,20 +168,40 @@ impl Encoder for JsonEncoder {
     type Err = SerdePathError
     pub fn emit(mut self, event: Event) -> Result[void, SerdePathError] {
         match event {
-            Event.Field(key) => { self.key = Some(key); return Ok(void) },
-            Event.Present => { return Ok(void) },
+            Event.Field(key) => {
+                if self.depth <= 0 || !self.in_object() {
+                    return Err(failure("$", "field requires an open object"))
+                }
+                if self.has_key() {
+                    return Err(failure("$", "duplicate pending field"))
+                }
+                self.key = Some(key)
+                return Ok(void)
+            },
+            Event.Present => {
+                self.expect_value()?
+                return Ok(void)
+            },
             Event.BeginStruct(_) | Event.BeginMap => {
-                self.begin_record()
+                return self.begin_record()
             },
-            Event.EndStruct | Event.EndMap => { self.writer.end_object() },
+            Event.EndStruct | Event.EndMap => {
+                return self.end_record()
+            },
             Event.BeginSeq => {
-                if let Some(k) = self.key { self.writer.begin_field_array(k) }
-                else { self.writer.begin_array() }
+                return self.open_container(false)
             },
-            Event.EndSeq => { self.writer.end_array() },
-            Event.Text(s) => { self.string(s) },
-            Event.Variant(s) => { self.string(s) },
+            Event.EndSeq => {
+                return self.close_container(false)
+            },
+            Event.Text(s) => {
+                return self.string(s)
+            },
+            Event.Variant(s) => {
+                return self.string(s)
+            },
             Event.Integer(n) => {
+                self.expect_value()?
                 let start: i64 = if n.len() > 0 && n[0] == 45 { 1 } else { 0 }
                 if start == n.len() || (n[start] == 48 && start + 1 < n.len()) {
                     return Err(failure("$", "invalid integer"))
@@ -68,21 +213,37 @@ impl Encoder for JsonEncoder {
                 }
                 if let Some(k) = self.key { self.writer.field_raw(k, n) }
                 else { self.writer.elem_raw(n) }
+                self.commit_scalar()
+                return Ok(void)
             },
             Event.Float(n) => {
+                self.expect_value()?
                 if n - n != 0.0 { return Err(failure("$", "non-finite float")) }
                 if let Some(k) = self.key { self.writer.field_f64(k, n) }
                 else { self.writer.elem_f64(n) }
+                self.commit_scalar()
+                return Ok(void)
             },
             Event.Boolean(b) => {
+                self.expect_value()?
                 if let Some(k) = self.key { self.writer.field_bool(k, b) }
                 else { self.writer.elem_bool(b) }
+                self.commit_scalar()
+                return Ok(void)
             },
             Event.Null => {
+                self.expect_value()?
                 if let Some(k) = self.key { self.writer.field_null(k) }
                 else { self.writer.elem_null() }
+                self.commit_scalar()
+                return Ok(void)
             },
             Event.Bytes(bytes) => {
+                self.expect_value()?
+                let base_depth = if self.depth < 0 { 0 } else { self.depth }
+                if base_depth >= JSON_ENCODER_MAX_DEPTH {
+                    return Err(failure("$", "maximum nesting depth exceeded"))
+                }
                 if let Some(k) = self.key { self.writer.begin_field_array(k) }
                 else { self.writer.begin_array() }
                 let mut i: i64 = 0
@@ -91,10 +252,10 @@ impl Encoder for JsonEncoder {
                     i += 1
                 }
                 self.writer.end_array()
+                self.commit_scalar()
+                return Ok(void)
             },
         }
-        self.key = None
-        return Ok(void)
     }
 }
 
@@ -130,12 +291,4 @@ impl Decoder for JsonDecoder {
 
 impl Drop for JsonEncoder {
     fn drop(move self) -> void { self.writer.drop() }
-}
-
-impl JsonEncoder {
-    fn begin_record(mut self) {
-        if let Some(k) = self.key { self.writer.begin_field_object(k) }
-        else { self.writer.begin_object() }
-        self.key = None
-    }
 }
