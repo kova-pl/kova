@@ -353,6 +353,11 @@ class SharedBuildCasActionCache:
             return None
         if query_identity is not None and normalize_query_identity(query_identity) != meta_qid:
             return None
+        recomputed_action_key, _ = compute_action_key(
+            meta["canonical_envelope"], query_identity=meta_qid
+        )
+        if recomputed_action_key != action_key:
+            return None
 
         # Verify negative lookups still hold in the consumer worktree!
         for neg in meta["canonical_envelope"]["negative_lookups"]:

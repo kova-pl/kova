@@ -180,6 +180,37 @@ class TestKov333ActionFingerprint(unittest.TestCase):
             self.assertIn("source_inputs", diff["changed_domains"])
             self.assertIn("negative_lookups", diff["changed_domains"])
 
+    def test_lookup_rejects_tampered_negative_lookups_metadata(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov333-tampered-neg-") as tmp:
+            base = pathlib.Path(tmp)
+            (base / "shared_sysroot").mkdir()
+            (base / "shared_deps").mkdir()
+            cas = SharedBuildCasActionCache(base / "shared_cas")
+            wt, roots = self._setup_worktree(base, "wt_alpha")
+            env = _make_base_envelope(
+                roots,
+                wt / "src" / "main.kova",
+                wt / "assets" / "version.txt",
+                [wt / "override_search", wt / "fallback_search"],
+            )
+            qid = compute_query_identity("app.web", "wasm32", "release", "emit_esm")
+            committed = cas.commit_verified(
+                query_identity=qid,
+                raw_envelope=env,
+                tracked_files_pre_sha={},
+                artifact_bytes=b"v1",
+                observable_literals=[],
+                diagnostics=[],
+                sourcemap={"version": 3, "anchoredSources": []},
+            )
+
+            meta_path = cas.actions_dir / f"{committed['action_key'].split(':', 1)[1]}.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["canonical_envelope"]["negative_lookups"] = []
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+            self.assertIsNone(cas.lookup(committed["action_key"], roots))
+
     def test_rejects_raw_cwd_global_snapshot_and_edit_race(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kov333-guard-") as tmp:
             base = pathlib.Path(tmp)
