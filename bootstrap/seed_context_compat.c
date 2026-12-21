@@ -71,25 +71,3 @@ void keel_seed_atomic_store_u32(uintptr_t addr, uint32_t value, int32_t order) {
     atomic_store_explicit((_Atomic uint32_t*)addr, value,
         order == 0 ? memory_order_relaxed : order == 4 ? memory_order_seq_cst : memory_order_release);
 }
-
-/* The bootstrap recorder references these hooks before libkova_rt_core
- * exists. The public compiler links without this seed archive. */
-#if defined(__GNUC__) || defined(__clang__)
-#define SEED_WEAK __attribute__((weak))
-#else
-#define SEED_WEAK
-#endif
-
-SEED_WEAK void kova_obs_install(uintptr_t cell, uint32_t elevated);
-void kova_obs_install(uintptr_t cell, uint32_t elevated) {
-    (void)cell;
-    (void)elevated;
-}
-
-/* The ring uses this address to identify arena retirement events. */
-SEED_WEAK void keel_mem_warn_arena_bloat(uintptr_t label, int64_t used, int64_t live);
-void keel_mem_warn_arena_bloat(uintptr_t label, int64_t used, int64_t live) {
-    (void)label;
-    (void)used;
-    (void)live;
-}
