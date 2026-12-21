@@ -341,6 +341,7 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
             }
             if !found { return false }
         } else if dep.key.kind == QK_PKG_EXPORTS {
+            if !dag_vec_contains_u32(inp.upstream, dep.key.id) { return false }
             let dep_pid = qdb_i64(dep.key.id)
             if dep_pid < 0 || dep_pid >= shared.pkg_count { return false }
             let mut found = false
@@ -360,6 +361,49 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
             return false
         }
         i += 1
+    }
+
+    // 2. Every active file in the current package must be covered by prev_deps
+    //    with a matching content hash.
+    let mut fi: i64 = 0
+    while fi < inp.file_len {
+        let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_stride, 0) }
+        let mut found = false
+        let mut di: i64 = 0
+        while di < inp.prev_dep_len {
+            let dep = unsafe { ptr_load[QueryDep](shared.prev_deps_addr + (inp.prev_dep_start + di) * dep_stride, 0) }
+            if dep.key.kind == QK_FILE_TEXT && dep.key.id == f.file_id {
+                if dep.digest != f.content_hash { return false }
+                found = true
+                break
+            }
+            di += 1
+        }
+        if !found { return false }
+        fi += 1
+    }
+
+    // 3. Every active upstream package must be covered by prev_deps with a
+    //    matching exports digest.
+    let mut ui: i64 = 0
+    while ui < inp.upstream.len() {
+        let dep_pid = inp.upstream.index_get(ui)
+        let dep_idx = qdb_i64(dep_pid)
+        if dep_idx < 0 || dep_idx >= shared.pkg_count { return false }
+        let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + dep_idx * fe_out_stride, 0) }
+        let mut found = false
+        let mut di: i64 = 0
+        while di < inp.prev_dep_len {
+            let dep = unsafe { ptr_load[QueryDep](shared.prev_deps_addr + (inp.prev_dep_start + di) * dep_stride, 0) }
+            if dep.key.kind == QK_PKG_EXPORTS && dep.key.id == dep_pid {
+                if dep.digest != dep_out.final_exports_digest { return false }
+                found = true
+                break
+            }
+            di += 1
+        }
+        if !found { return false }
+        ui += 1
     }
     return true
 }
@@ -1181,8 +1225,15 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
         total_files += rec.file_ids.len()
         upstream.push(query_upstream_packages(db, rec.pkg_id))
         total_rdeps += rec.rdep_pkg_ids.len()
-        let ee = db.pkg_exports.index_get(i)
-        total_prev_deps += ee.meta.deps.len()
+        if opts.emit_artifacts {
+            let ae = db.pkg_artifacts.index_get(i)
+            if ae.has_artifact {
+                total_prev_deps += ae.meta.deps.len()
+            }
+        } else {
+            let ee = db.pkg_exports.index_get(i)
+            total_prev_deps += ee.meta.deps.len()
+        }
         i += 1
     }
 
@@ -1319,11 +1370,25 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
         }
 
         let pd_start = pd_cursor
-        let mut pdi: i64 = 0
-        while pdi < ee.meta.deps.len() {
-            unsafe { ptr_store[QueryDep](prev_deps_addr + pd_cursor * prev_dep_stride, 0, ee.meta.deps.index_get(pdi)) }
-            pd_cursor += 1
-            pdi += 1
+        let mut prev_dep_len: i64 = 0
+        if opts.emit_artifacts {
+            if ae.has_artifact {
+                let mut pdi: i64 = 0
+                while pdi < ae.meta.deps.len() {
+                    unsafe { ptr_store[QueryDep](prev_deps_addr + pd_cursor * prev_dep_stride, 0, ae.meta.deps.index_get(pdi)) }
+                    pd_cursor += 1
+                    pdi += 1
+                }
+                prev_dep_len = ae.meta.deps.len()
+            }
+        } else {
+            let mut pdi: i64 = 0
+            while pdi < ee.meta.deps.len() {
+                unsafe { ptr_store[QueryDep](prev_deps_addr + pd_cursor * prev_dep_stride, 0, ee.meta.deps.index_get(pdi)) }
+                pd_cursor += 1
+                pdi += 1
+            }
+            prev_dep_len = ee.meta.deps.len()
         }
 
         unsafe {
@@ -1346,7 +1411,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 had_prev_artifact: ae.has_artifact,
                 prev_artifact_digest: ae.cbpir_digest,
                 prev_dep_start: pd_start,
-                prev_dep_len: ee.meta.deps.len(),
+                prev_dep_len: prev_dep_len,
             })
             ptr_store[DagPkgFrontendOutput](pkg_fe_outputs_addr + i * pkg_fe_out_stride, 0, DagPkgFrontendOutput {
                 was_green: false,
