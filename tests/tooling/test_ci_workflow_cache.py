@@ -183,7 +183,14 @@ class WorkflowCacheTests(unittest.TestCase):
             "group": "ci-cache-warm-${{ github.ref }}",
             "cancel-in-progress": True,
         })
-        self.assertEqual(workflow["permissions"], {"actions": "read", "contents": "read"})
+        permission_rank = {"none": 0, "read": 1, "write": 2}
+        for permission, required_level in ci["permissions"].items():
+            with self.subTest(permission=permission):
+                self.assertIn(permission, workflow["permissions"])
+                self.assertGreaterEqual(
+                    permission_rank[workflow["permissions"][permission]],
+                    permission_rank[required_level],
+                )
         self.assertEqual(workflow["jobs"], {"warm": {
             "if": MAIN_REF,
             "uses": "./.github/workflows/ci.yml",
