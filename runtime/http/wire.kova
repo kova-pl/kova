@@ -21,6 +21,7 @@ const REGISTRY_HEADER: usize = 16
 const ENTRY_HEADER: usize = 16
 const MAX_HANDLE: u64 = 9223372036854775807
 const MAX_GENERATION: u64 = 18446744073709551615
+const WIRE_FLAG_BODY_INCOMPLETE: i64 = 4
 
 @repr(.c)
 pub struct Wire {
@@ -41,6 +42,7 @@ pub struct Wire {
     pub received: bool,
     pub pooled: bool,
     pub read_ready: bool,
+    pub body_incomplete: bool,
     pub start: usize,
     pub end: usize,
     pub capacity: usize,
@@ -121,8 +123,8 @@ pub fn wire_try_open(fd: i64, tls: i64, host_name: usize, peer: usize) -> i64 {
     http_write[Wire](wire, Wire { fd: fd, tls: tls, peer: peer, flags: 1,
         writer_generation: 0, writer_remaining: 0, writer_done: false, header_ns: 0, idle_ns: 0,
         scan_deadline: 0, scan_first_byte: 0, scan_progress_deadline: 0, scan_consumed_bytes: 0,
-        error: 0, received: false, pooled: false, read_ready: false, start: 0, end: 0, capacity: 0, data: 0,
-        allocation_size: size })
+        error: 0, received: false, pooled: false, read_ready: false, body_incomplete: false,
+        start: 0, end: 0, capacity: 0, data: 0, allocation_size: size })
     peer_attached(peer)
     let _ = unsafe { memcpy(entry + wire_struct_size(), host, length) }
     let handle = wire_register(entry)
@@ -171,6 +173,7 @@ fn wire_close(wire: usize) {
         state.fd = -1
         state.error = 0
         state.peer = 0
+        state.body_incomplete = false
     }
     http_write[Wire](wire, wire_clear_buffer(state))
 }
@@ -194,14 +197,18 @@ pub fn wire_flags(handle: i64) -> i64 {
     let wire = wire_lookup(handle)
     if wire == 0 { return -1 }
     let state = http_read[Wire](wire)
-    return if state.fd < 0 { -1 } else { state.flags }
+    if state.fd < 0 { return -1 }
+    let base = state.flags & (~WIRE_FLAG_BODY_INCOMPLETE)
+    return if state.body_incomplete { base | WIRE_FLAG_BODY_INCOMPLETE } else { base }
 }
 
 pub fn wire_set_flags(handle: i64, flags: i64) {
     let wire = wire_lookup(handle)
     if wire == 0 { return }
     let mut state = http_read[Wire](wire)
-    state.flags = flags
+    if state.fd < 0 { return }
+    state.flags = flags & (~WIRE_FLAG_BODY_INCOMPLETE)
+    state.body_incomplete = (flags & WIRE_FLAG_BODY_INCOMPLETE) != 0
     http_write[Wire](wire, state)
 }
 
@@ -282,5 +289,5 @@ pub fn wire_keep_alive(handle: i64, complete: bool) -> i32 {
     let wire = wire_lookup(handle)
     if wire == 0 { return 0 }
     let state = http_read[Wire](wire)
-    return if state.fd >= 0 && peer_keep_alive(state.peer, complete) { 1 } else { 0 }
+    return if state.fd >= 0 && !state.body_incomplete && peer_keep_alive(state.peer, complete) { 1 } else { 0 }
 }
