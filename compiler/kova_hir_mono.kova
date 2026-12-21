@@ -410,6 +410,48 @@ fn mono_build_key(fn_id: DefId, targs: DomainVec[u32], has_eff: bool, eff_susp_m
     return k
 }
 
+fn mono_remap_src_impl_head(hir: TypedHir, src_hir: TypedHir, src_tid: TypeId,
+                              dst_type_by_name: DomainMap[String, DefId]) -> TypeId {
+    if src_tid == HIR_NONE { return HIR_NONE }
+    let src_key = src_hir.pool.canonical_type_key(src_tid)
+    // Imported type hydration normally interns the complete canonical head.
+    // Reuse that destination type when available so all generic arguments are
+    // retained, including concrete arguments such as Box[i64].
+    let mut i: i64 = 0
+    while i < hir.pool.types.len() {
+        if str_eq(hir.pool.canonical_type_key(hir_u32(i)), src_key) { return hir_u32(i) }
+        i += 1
+    }
+    let sr = src_hir.pool.type_row(src_tid)
+    if sr.kind == HIR_TY_PARAM {
+        return hir.pool.intern_type_param(src_hir.pool.sym_text(sr.name_sym), sr.first)
+    }
+    if sr.kind == HIR_TY_STRUCT || sr.kind == HIR_TY_ENUM {
+        let sname = src_hir.pool.sym_text(sr.name_sym)
+        let mut base_tid: TypeId = HIR_NONE
+        if let Some(def_id) = dst_type_by_name.get(sname) {
+            if hir_i64(def_id) < hir.types.len() {
+                base_tid = hir.types.index_get(hir_i64(def_id)).type_id
+            }
+        }
+        if base_tid == HIR_NONE { base_tid = hir.pool.lookup_primitive(sname) }
+        if base_tid != HIR_NONE && sr.extra_len > 0 {
+            let args = DomainVec[u32].with_capacity(hir_i64(sr.extra_len))
+            i = 0
+            while i < hir_i64(sr.extra_len) {
+                args.push(mono_remap_src_impl_head(hir, src_hir,
+                    src_hir.pool.extra_at(sr.extra_start + hir_u32(i)), dst_type_by_name))
+                i += 1
+            }
+            let out = hir.pool.intern_generic_inst(base_tid, args)
+            args.destroy()
+            return out
+        }
+        if base_tid != HIR_NONE { return base_tid }
+    }
+    return HIR_NONE
+}
+
 fn mono_find_or_import_src_trait(hir: TypedHir, src_hir: TypedHir, src_trait_id: DefId,
                                  dst_type_by_name: DomainMap[String, DefId],
                                  dst_fn_by_link: DomainMap[String, DefId]) -> DefId {
@@ -478,6 +520,8 @@ fn mono_find_or_import_src_trait(hir: TypedHir, src_hir: TypedHir, src_trait_id:
         let sim = src_hir.impls.index_get(ii)
         if src_hir.impl_matches_trait(sim, src_trait_id) {
             let mut dst_target_tid: TypeId = HIR_NONE
+            let src_head_tid = src_hir.impl_head_types.get(hir_i64(sim.def_id)) ?? sim.target_type_id
+            let dst_head_tid = mono_remap_src_impl_head(hir, src_hir, src_head_tid, dst_type_by_name)
             let srow = src_hir.pool.type_row(sim.target_type_id)
             let sname = src_hir.pool.sym_text(srow.name_sym)
             if let Some(dt_def) = dst_type_by_name.get(sname) {
@@ -515,6 +559,8 @@ fn mono_find_or_import_src_trait(hir: TypedHir, src_hir: TypedHir, src_trait_id:
                     span: sim.span,
                 })
                 let _ = hir.impl_trait_ids.insert(hir_i64(dimpl_id), dst_tr_id)
+                let _ = hir.impl_head_types.insert(hir_i64(dimpl_id),
+                    if dst_head_tid != HIR_NONE { dst_head_tid } else { dst_target_tid })
                 mids.destroy()
             }
         }
