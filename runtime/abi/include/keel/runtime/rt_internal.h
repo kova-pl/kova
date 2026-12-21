@@ -213,7 +213,7 @@ struct keel_isolation_frame;
 
 typedef struct {
     struct keel_isolation_frame* isolation_top;
-    char last_trap[256];
+    char* last_trap;
     bool in_trap_handler;
     bool unwinding_trap;
 } keel_isolation_state_t;

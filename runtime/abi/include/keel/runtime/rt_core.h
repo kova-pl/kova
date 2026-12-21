@@ -329,6 +329,7 @@ typedef void (*keel_trap_unwind_fn)(void);
 bool keel_rt_isolate_call_unwind(keel_isolated_fn fn, void* arg, keel_trap_unwind_fn unwind);
 
 void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg);
+void keel_trap_rethrow(const keel_trap_info_t* info);
 
 /* Runs fn(arg) under an active ErrorManager trap boundary. If fn traps:
  * - on_trap (or the innermost keel_err_mgr_push handler) decides the action.
