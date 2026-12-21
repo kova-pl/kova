@@ -165,6 +165,7 @@ def build_service(kova_bin: Path, out_bin: Path, release: bool = False) -> float
     if release:
         cmd.append("--release")
     cmd.extend([
+        "--libc=gnu",
         "--link-lib=-lsqlite3",
         "-o",
         str(out_bin),
