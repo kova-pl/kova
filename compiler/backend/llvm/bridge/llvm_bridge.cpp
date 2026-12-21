@@ -75,6 +75,7 @@
 #include <llvm/Config/llvm-config.h>
 #ifdef _WIN32
 #include <llvm/Support/ConvertUTF.h>
+#include <process.h>
 #include <windows.h>
 #else
 #if defined(KEEL_LLVM_BRIDGE_HAS_JITLINK)
@@ -166,6 +167,20 @@ Status fail(Error* error, Status status, llvm::StringRef message) noexcept {
     return status;
 }
 
+Status fail_diagnostic(Error* error, Status status, llvm::StringRef diagnostics) noexcept {
+    const auto error_marker = diagnostics.find("error:");
+    if (error_marker != llvm::StringRef::npos) {
+        size_t start = error_marker;
+        while (start > 0 && diagnostics[start - 1] != '\n')
+            --start;
+        size_t end = diagnostics.find('\n', error_marker);
+        if (end == llvm::StringRef::npos)
+            end = diagnostics.size();
+        return fail(error, status, diagnostics.slice(start, end));
+    }
+    return fail(error, status, diagnostics);
+}
+
 template <typename Call>
 Status call_bridge(Error* error, Call call) noexcept {
     if (error)
@@ -181,8 +196,35 @@ Status call_bridge(Error* error, Call call) noexcept {
 
 template <typename Fn>
 Status run_with_worker_stack(Fn fn) {
-#ifndef _WIN32
     constexpr size_t minimum_stack = 8 * 1024 * 1024;
+#ifdef _WIN32
+    struct Task {
+        Fn& fn;
+        Status status = KEEL_LLVM_BRIDGE_INTERNAL_ERROR;
+        std::exception_ptr error;
+    } task{fn, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, {}};
+    const auto entry = [](void* ptr) -> unsigned {
+        auto& work = *static_cast<Task*>(ptr);
+        try {
+            work.status = work.fn();
+        } catch (...) {
+            work.error = std::current_exception();
+        }
+        return 0;
+    };
+    const uintptr_t thread = _beginthreadex(nullptr, static_cast<unsigned>(minimum_stack), entry, &task, 0, nullptr);
+    if (!thread)
+        throw std::system_error(errno, std::system_category(), "create LLVM thread with an 8 MiB stack");
+    if (::WaitForSingleObject(reinterpret_cast<HANDLE>(thread), INFINITE) != WAIT_OBJECT_0) {
+        const auto code = ::GetLastError();
+        ::CloseHandle(reinterpret_cast<HANDLE>(thread));
+        throw std::system_error(static_cast<int>(code), std::system_category(), "wait for LLVM thread");
+    }
+    ::CloseHandle(reinterpret_cast<HANDLE>(thread));
+    if (task.error)
+        std::rethrow_exception(task.error);
+    return task.status;
+#else
 #ifdef __APPLE__
     if (::pthread_get_stacksize_np(::pthread_self()) >= minimum_stack)
         return fn();
@@ -225,8 +267,6 @@ Status run_with_worker_stack(Fn fn) {
     if (task.error)
         std::rethrow_exception(task.error);
     return task.status;
-#else
-    return fn();
 #endif
 }
 
@@ -484,7 +524,7 @@ Status run_worker(const WorkerFiles& files, llvm::StringRef operation,
                                 ? result - worker_status_base : fallback;
     const auto message = llvm::MemoryBuffer::getFile(diagnostic);
     if (message && (*message)->getBufferSize())
-        return fail(error, reported, (*message)->getBuffer());
+        return fail_diagnostic(error, reported, (*message)->getBuffer());
     return fail(error, reported, "LLVM bridge worker failed (exit " + std::to_string(result) + ")" +
                                  (launch_error.empty() ? "" : ": " + launch_error));
 }
@@ -1372,13 +1412,17 @@ Status keel_llvm_bridge_write_archive(const char* output_path, const char* const
         if (!nonempty(output_path) || !member_paths || !member_count)
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "archive requires an output path and members");
         std::vector<llvm::NewArchiveMember> members;
+        std::vector<std::string> member_names;
         members.reserve(member_count);
+        member_names.reserve(member_count);
         for (size_t i = 0; i < member_count; ++i) {
             if (!nonempty(member_paths[i]))
                 return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "archive member paths must be nonempty");
             auto member = llvm::NewArchiveMember::getFile(member_paths[i], /*Deterministic=*/true);
             if (!member)
                 return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, llvm::toString(member.takeError()));
+            member_names.push_back("m" + std::to_string(i) + ".o");
+            member->MemberName = member_names.back();
             members.push_back(std::move(*member));
         }
         if (auto failure = llvm::writeArchive(output_path, members, llvm::SymtabWritingMode::NormalSymtab,
@@ -1404,7 +1448,7 @@ Status keel_llvm_bridge_link_native(const keel_llvm_bridge_link_options* options
         std::vector<std::string> args{
             "ld64.lld", "-arch", triple.isAArch64() ? "arm64" : triple.getArchName().str(),
             "-platform_version", "macos", version.getAsString(), version.getAsString(),
-            "-arch_errors_fatal", shared ? "-dylib" : "-execute", "-o", linker_path(options->output_path)};
+            "-arch_errors_fatal", "-reproducible", shared ? "-dylib" : "-execute", "-o", linker_path(options->output_path)};
 #elif defined(_WIN32)
         if (!triple.isAArch64() && triple.getArch() != llvm::Triple::x86_64)
             return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "unsupported COFF host architecture");

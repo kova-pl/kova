@@ -13,6 +13,7 @@ Layout produced under <output_root> (installed into <sdk>/lib/sysroot/):
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,25 @@ ROOT = Path(__file__).resolve().parents[1]
 MACOS_TBD_SRC = ROOT / "sdk" / "sysroot" / "macos-aarch64" / "usr" / "lib" / "libSystem.tbd"
 EMPTY_AR = b"!<arch>\n"
 MAX_COMPRESSED_BYTES = int(1.5 * 1024 * 1024)  # 1.5 MiB hard ceiling
+
+# Runtime archives use these Darwin libSystem/libdispatch/libmalloc entry points
+# when the bundled macOS sysroot is used for relocated links.
+MACOS_RUNTIME_SYMBOLS = (
+    "_clock_gettime_nsec_np", "_closelog", "_dispatch_queue_create",
+    "_dispatch_release", "_dispatch_sync_f", "_getcontext", "_getegid", "_getgid",
+    "_gethostbyname", "_getpeereid", "_getrusage", "_getsectiondata",
+    "_kevent64", "_malloc_default_zone", "_malloc_zone_calloc",
+    "_malloc_zone_free", "_malloc_zone_from_ptr", "_malloc_zone_malloc",
+    "_malloc_zone_realloc", "_openlog", "_proc_pidinfo", "_pthread_exit",
+    "_aio_read", "_aio_write", "_aio_error", "_aio_return", "_aio_suspend",
+    "_fgets", "_fdopen$DARWIN_EXTSN", "_fopen$DARWIN_EXTSN", "_fstatvfs", "_futimens",
+    "__tlv_atexit",
+    "_host_statistics64", "_msync",
+    "__dyld_get_image_vmaddr_slide",
+    "_posix_spawn_file_actions_addinherit_np", "_posix_spawnattr_setpgroup",
+    "_strcspn", "_task_info", "_tcgetattr", "_tcsetattr",
+    "___ulock_wait", "___ulock_wake",
+)
 
 WIN32_DEFS = {
     "kernel32": (
@@ -115,6 +135,17 @@ WIN32_DEFS = {
             "CryptAcquireContextW", "CryptGenRandom", "CryptReleaseContext",
             "GetUserNameW", "RegCloseKey", "RegOpenKeyExW", "RegQueryValueExW",
             "SystemFunction036",
+        ],
+    ),
+    "user32": (
+        "USER32.dll",
+        ["GetProcessWindowStation", "GetUserObjectInformationW", "MessageBoxA", "MessageBoxW"],
+    ),
+    "crypt32": (
+        "CRYPT32.dll",
+        [
+            "CertOpenStore", "CertCloseStore", "CertEnumCertificatesInStore",
+            "CertFreeCertificateContext", "CertOpenSystemStoreA", "CertOpenSystemStoreW",
         ],
     ),
     "synchronization": (
@@ -439,6 +470,10 @@ def build_macos_sysroot(dest_dir):
     usr_lib = dest_dir / "usr" / "lib"
     usr_lib.mkdir(parents=True, exist_ok=True)
     text = MACOS_TBD_SRC.read_text(encoding="utf-8").replace("_ sscanf", "_sscanf")
+    symbols = set(re.findall(r"(?<![A-Za-z0-9])(_[A-Za-z0-9_$]+)", text))
+    missing = [symbol for symbol in MACOS_RUNTIME_SYMBOLS if symbol not in symbols]
+    if missing:
+        raise RuntimeError("bundled macOS libSystem.tbd is missing runtime symbols: " + ", ".join(missing))
     (usr_lib / "libSystem.tbd").write_text(text, encoding="utf-8")
     (usr_lib / "libSystem.B.tbd").write_text(text, encoding="utf-8")
     (dest_dir / "libSystem.tbd").write_text(text, encoding="utf-8")

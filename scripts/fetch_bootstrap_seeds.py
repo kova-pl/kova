@@ -32,9 +32,9 @@ def seed_specs(fields):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tag) or tag in (".", ".."):
         raise ValueError("invalid seed_tag")
     specs = []
-    for prefix in ("seed", "bitcode", "rt_bitcode"):
+    for prefix in ("cbpir", "seed", "bitcode", "rt_bitcode"):
         keys = [f"{prefix}_{suffix}" for suffix in ("file", "bytes", "sha256")]
-        if prefix == "rt_bitcode" and not any(key in fields for key in keys):
+        if prefix in ("cbpir", "seed", "rt_bitcode") and not any(key in fields for key in keys):
             continue
         if not all(fields.get(key) for key in keys):
             raise ValueError(f"{prefix} requires file, bytes and sha256")
@@ -147,7 +147,7 @@ def main():
             if args.format == "json":
                 fields = manifest_fields(args.manifest)
                 print(json.dumps({"bitcode": str(directory / fields["bitcode_file"]),
-                                  "kir": str(directory / fields["seed_file"])}))
+                                  "cbpir": str(directory / fields.get("cbpir_file", fields.get("seed_file", "")))}))
             else:
                 print(directory)
     except (OSError, ValueError, KeyError) as error:
