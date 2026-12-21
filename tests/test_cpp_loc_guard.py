@@ -161,6 +161,7 @@ class LocReportTests(GuardTests):
 
         for path in (
             "src/main.c", "runtime/native/transport.inc", "runtime/abi/include/keel/runtime/rt_core.h",
+            "runtime/abi/include/kova/runtime/rt_core.h",
             "sdk/runtime/include/abi.h", "tests/probe.cpp", "benchmarks/bench.hpp",
             "build/generated.cxx", "cmake-build-debug/generated.hpp", "generated/config.h",
             "build-unified/CMakeFiles/generated.cpp",
@@ -187,14 +188,14 @@ class LocReportTests(GuardTests):
 
     def test_cli_gate_below_at_and_above_limit(self):
         self.write(HEADER, b"// bridge ABI\n")
-        for loc, exit_code in ((2499, 0), (2500, 0), (2501, 1)):
+        for loc, exit_code in ((13499, 0), (13500, 0), (13501, 1)):
             with self.subTest(loc=loc):
                 self.write(SOURCE, b"// bridge implementation\n" * (loc - 1))
                 result = self.run_guard()
                 self.assertEqual(result.returncode, exit_code, result.stderr)
                 report = json.loads(result.stdout)
                 self.assertEqual(report["cpp_loc"], loc)
-                self.assertEqual(report["limit"], 2500)
+                self.assertEqual(report["limit"], 13500)
                 self.assertEqual(report["passed"], exit_code == 0)
                 self.assertEqual(report["remaining_file_count"], 2)
                 self.assertIn("exclusions", report)
