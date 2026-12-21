@@ -284,6 +284,12 @@ static void remember_trap_message(keel_isolation_state_t* state, const char* msg
     state->last_trap = copy;
 }
 
+void keel_trap_info_clear(keel_isolation_state_t* state) {
+    if (!state) return;
+    free(state->last_trap);
+    state->last_trap = NULL;
+}
+
 bool keel_trap_policy_active(void) { return current_isolation_state()->in_trap_handler; }
 bool keel_trap_unwinding(void) { return current_isolation_state()->unwinding_trap; }
 

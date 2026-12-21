@@ -315,6 +315,7 @@ void keel_cleanup_remove(keel_cleanup_node_t* node);
 bool keel_trap_policy_active(void);
 bool keel_trap_unwinding(void);
 keel_isolation_state_t* keel_carrier_isolation(keel_exec_rec_t* rec);
+void keel_trap_info_clear(keel_isolation_state_t* state);
 
 /* Diagnostic count of oversized allocations still owned by the global pool. */
 size_t keel_global_chunk_pool_large_count(void);
