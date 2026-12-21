@@ -760,6 +760,7 @@ def main(argv: list[str] | None = None) -> int:
         env_path, path_file = github_paths(args)
 
         selected = dest
+        reuse_valid = False
         if args.reuse_existing:
             reusable = args.reuse_existing.expanduser().resolve()
             try:
@@ -768,11 +769,12 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     validate_reusable_sdk(reusable, lock)
                 selected = reusable
+                reuse_valid = True
             except SdkError:
                 pass
 
         try:
-            if selected == dest:
+            if not reuse_valid:
                 if args.host_tools:
                     validate_host_tools(dest, record)
                 else:
