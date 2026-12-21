@@ -249,6 +249,7 @@ pub fn lsp_path_uri(path: String) -> String {
 
 pub struct LspDocument { pub uri: String, pub version: i64, pub text: String, }
 pub const LSP_PROTOCOL_ARENA_ROTATE_BYTES: i64 = 8388608
+pub const LSP_QUERY_ARENA_ROTATE_BYTES: i64 = 268435456
 const LSP_ARENA_BUDGET_BYTES: u64 = 1073741824
 
 pub struct LspServer {
@@ -292,6 +293,13 @@ fn lsp_server_clear_cache(mut server: LspServer) {
     if let Some(query_arena) = server.query_arena {
         query_arena.destroy()
         server.query_arena = None
+    }
+}
+fn lsp_server_maybe_rotate_query_arena(mut server: LspServer) {
+    if let Some(query_arena) = server.query_arena {
+        if query_arena.used() > LSP_QUERY_ARENA_ROTATE_BYTES {
+            lsp_server_clear_cache(mut server)
+        }
     }
 }
 pub fn lsp_server_destroy(server: LspServer) {
@@ -508,6 +516,7 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
                 engine.did_close(path)
             }
         }
+        lsp_server_maybe_rotate_query_arena(mut server)
         server.revision += 1
         return lsp_publish(removed, "[]")
     }
@@ -532,6 +541,7 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
                 engine.did_save(path, saved_text)
             }
         }
+        lsp_server_maybe_rotate_query_arena(mut server)
         if index < 0 { return "" }
         server.revision += 1
         if !diagnose { return "" }
@@ -584,6 +594,7 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
             }
         }
     }
+    lsp_server_maybe_rotate_query_arena(mut server)
     server.revision += 1
     if !diagnose { return "" }
     return lsp_diagnose(mut server, server.documents.index_get(lsp_document_index(server, uri)), method, params, query)
@@ -692,7 +703,8 @@ fn lsp_copy_server(server: LspServer) -> LspServer {
     copy.workspace = copy_string(server.workspace)
     copy.revision = server.revision
     copy.use_semantic_cache = server.use_semantic_cache
-    for document in server.documents {
+    for i in 0..server.documents.len() {
+        let document = server.documents.index_get(i)
         copy.documents.push(LspDocument { uri: copy_string(document.uri), version: document.version, text: copy_string(document.text) })
     }
     for i in 0..server.paths.len() {
@@ -714,12 +726,15 @@ fn lsp_stdio_read(mut server: LspServer, pending: String) -> Result[Option[Strin
 pub fn lsp_rotate_protocol_arena(mut server: LspServer, pending: String, arena: ArenaMgr) -> (LspServer, String, ArenaMgr) {
     let fresh = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
     let (mut copy, tail) = with (mem: fresh) { (lsp_copy_server(server), copy_string(pending)) }
-    // Transfer the persistent query arena and engine; its allocations live in
-    // query_arena rather than the expiring protocol scratch arena.
-    copy.query_arena = server.query_arena
-    copy.query_engine = server.query_engine
-    server.query_arena = None
-    server.query_engine = None
+    // Transfer the persistent query arena and engine only when query_engine is
+    // owned by an independent query_arena. If query_arena is None, any engine
+    // lives in the expiring protocol arena and must be destroyed with `server`.
+    if server.query_arena.is_some() {
+        copy.query_arena = server.query_arena
+        copy.query_engine = server.query_engine
+        server.query_arena = None
+        server.query_engine = None
+    }
     lsp_server_destroy(server)
     arena.destroy()
     return (copy, tail, fresh)

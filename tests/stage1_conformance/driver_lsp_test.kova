@@ -1,13 +1,14 @@
 package driver_lsp_tests
 
 import stage1.driver_lsp.{
-    LSP_MAX_HEADER, LSP_PROTOCOL_ARENA_ROTATE_BYTES,
+    LSP_MAX_HEADER, LSP_PROTOCOL_ARENA_ROTATE_BYTES, LSP_QUERY_ARENA_ROTATE_BYTES,
     LspFrame, LspPosition, LspDocument, LspServer,
     lsp_decode_frame, lsp_encode_frame, lsp_position, lsp_position_json,
     lsp_path_for, lsp_server_new, lsp_server_destroy, lsp_server_ensure_engine,
     lsp_exited, lsp_exit_status, lsp_dispatch, lsp_dispatch_default,
     lsp_dispatch_messages_default, lsp_run, lsp_rotate_protocol_arena,
 }
+import stage1.driver_lsp_query.{LspQueryEngine}
 import stage1.driver_lsp_semantic.{lsp_semantic_query}
 import stage1.storage.vec.{DomainVec}
 import std.mem.{ByteSize, ArenaMgr}
@@ -266,8 +267,8 @@ fn test_arena_rotation_retains_query_state() {
 
     let helper_uri = "file:///__lsp_rot__/helper.kova"
     let main_uri = "file:///__lsp_rot__/main.kova"
-    let helper_src = "package helper\n/// Returns the input value.\npub fn identity(v: i64) -> i64 { return v }\n"
-    let main_src = "package demo\nfn main() -> i64 { let answer: i64 = 42; return answer }\n"
+    let helper_src = "package helper\n/// Returns the input value.\npub fn identity() -> i64 { return 42 }\n"
+    let main_src = "package demo\nimport helper\nfn main() -> i64 { return identity() }\n"
     let helper_path = lsp_path_for(helper_uri)
     let main_path = lsp_path_for(main_uri)
 
@@ -282,13 +283,16 @@ fn test_arena_rotation_retains_query_state() {
             test_quote(main_uri) + ",\"version\":1,\"text\":" + test_quote(main_src) + "}}}")
         assert_eq(test_raw(open_m, "params.diagnostics"), "[]")
 
-        // Warm cross-file query caches before rotation
-        let call_off = (find_byte_offset(main_src, "return answer", 0) ?? { -1 }) + 8
-        let hover_params = "{\"textDocument\":{\"uri\":" + test_quote(main_uri) + "},\"position\":" +
+        // Warm cross-file import metadata and query caches before rotation
+        let call_off = (find_byte_offset(main_src, "identity()", 0) ?? { -1 }) + 2
+        let pos_params = "{\"textDocument\":{\"uri\":" + test_quote(main_uri) + "},\"position\":" +
             lsp_position_json(lsp_position(main_src, call_off)) + "}"
         let hover_before = lsp_dispatch_default(mut server,
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":" + hover_params + "}")
-        assert_msg(contains(test_str(hover_before, "result.contents.value"), "i64"), hover_before)
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":" + pos_params + "}")
+        assert_msg(contains(test_str(hover_before, "result.contents.value"), "Returns the input value."), hover_before)
+        let def_before = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/definition\",\"params\":" + pos_params + "}")
+        assert_eq(test_str(def_before, "result.uri"), helper_uri)
     }
 
     assert_msg(server.query_engine.is_some(), "query_engine must be initialized before rotation")
@@ -326,7 +330,7 @@ fn test_arena_rotation_retains_query_state() {
     assert_msg(server.query_engine.is_some(), "query_engine must survive arena rotation")
     assert_msg(server.query_arena.is_some(), "query_arena must survive arena rotation")
 
-    // Verify retained QueryDb revision, file contents, URIs, and cache hits after old arena destruction
+    // Verify retained QueryDb revision, file contents, URIs, import metadata, and cache hits after old arena destruction
     let Some(engine_after) = server.query_engine else {
         assert_msg(false, "expected retained query_engine")
         lsp_server_destroy(server)
@@ -341,27 +345,66 @@ fn test_arena_rotation_retains_query_state() {
     engine_after.reset_stats()
 
     with (mem: arena) {
-        let call_off = (find_byte_offset(main_src, "return answer", 0) ?? { -1 }) + 8
+        let call_off = (find_byte_offset(main_src, "identity()", 0) ?? { -1 }) + 2
         let pos_params = "{\"textDocument\":{\"uri\":" + test_quote(main_uri) + "},\"position\":" +
             lsp_position_json(lsp_position(main_src, call_off)) + "}"
         let hover_after = lsp_dispatch_default(mut server,
             "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/hover\",\"params\":" + pos_params + "}")
-        assert_msg(contains(test_str(hover_after, "result.contents.value"), "i64"), hover_after)
+        assert_msg(contains(test_str(hover_after, "result.contents.value"), "Returns the input value."), hover_after)
 
         let def_after = lsp_dispatch_default(mut server,
             "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/definition\",\"params\":" + pos_params + "}")
-        assert_eq(test_str(def_after, "result.uri"), main_uri)
-        assert_eq(test_int(def_after, "result.range.start.line"), 1)
+        assert_eq(test_str(def_after, "result.uri"), helper_uri)
+        assert_eq(test_int(def_after, "result.range.start.line"), 2)
 
         let stats = engine_after.stats()
         assert_eq(stats.ast_recomputes, 0)
         assert_eq(stats.hir_recomputes, 0)
         assert_msg(stats.ast_green_hits > 0 || stats.hir_green_hits > 0, "post-rotation queries must hit retained QueryDb cache")
 
-        let _shut = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"shutdown\",\"params\":{}}")
+        // Verify repeated read-only formatting and semanticTokens/full requests do not grow query_arena
+        let Some(qa) = server.query_arena else {
+            assert_msg(false, "expected query_arena")
+            return
+        }
+        let doc_params = "{\"textDocument\":{\"uri\":" + test_quote(main_uri) + "}}"
+        let _tok_warm = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"textDocument/semanticTokens/full\",\"params\":" + doc_params + "}")
+        let used_before = qa.used()
+        assert_msg(used_before < LSP_QUERY_ARENA_ROTATE_BYTES, "warmed query_arena must stay well below high-water mark")
+        for i in 0..16 {
+            let fmt_r = lsp_dispatch_default(mut server,
+                "{\"jsonrpc\":\"2.0\",\"id\":" + f"{30 + i}" + ",\"method\":\"textDocument/formatting\",\"params\":" + doc_params + "}")
+            assert_msg(test_raw(fmt_r, "result") != "", fmt_r)
+            let tok_r = lsp_dispatch_default(mut server,
+                "{\"jsonrpc\":\"2.0\",\"id\":" + f"{50 + i}" + ",\"method\":\"textDocument/semanticTokens/full\",\"params\":" + doc_params + "}")
+            assert_msg(test_raw(tok_r, "result.data") != "[]", tok_r)
+        }
+        assert_msg(qa.used() == used_before, f"qa.used()={qa.used()} used_before={used_before}")
+
+        let _shut = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"shutdown\",\"params\":{}}")
         let _ex = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}")
     }
 
     lsp_server_destroy(server)
     arena.destroy()
+}
+
+@test("6. Arena rotation drops protocol-owned query_engine when query_arena is None")
+fn test_arena_rotation_does_not_shallow_copy_unowned_engine() {
+    let mut arena = ArenaMgr.create(ByteSize.b(16777216))
+    let mut server = with (mem: arena) {
+        let mut s = lsp_server_new()
+        s.query_engine = Some(LspQueryEngine.new())
+        s
+    }
+    assert_msg(server.query_arena.is_none(), "query_arena must be None")
+    assert_msg(server.query_engine.is_some(), "protocol-owned query_engine set for test")
+
+    let (next_server, _next_pending, next_arena) = lsp_rotate_protocol_arena(mut server, "", arena)
+    assert_msg(next_server.query_arena.is_none(), "rotated server must not fabricate query_arena")
+    assert_msg(next_server.query_engine.is_none(), "rotated server must not shallow-copy protocol-owned query_engine")
+
+    lsp_server_destroy(next_server)
+    next_arena.destroy()
 }
