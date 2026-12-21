@@ -1,5 +1,6 @@
 package tests.m117.limit
 import std.task.{LimitMgr, SpawnErr, TaskMgr, scope}
+import std.sync.{Completion}
 import std.time.{Deadline}
 
 @unique
@@ -179,4 +180,30 @@ fn main() {
     }).is_ok())
     raced.destroy()
     racers.destroy()
+
+    // A running limiter task can observe retirement and submit another task
+    // while its original reservation still owns the limiter state. The
+    // destroyer must wait for both that task and its completion callback.
+    let retirement_driver = TaskMgr.isolated(1, 1)
+    let retirement_limiter = LimitMgr.new(TaskMgr.isolated(1, 2), 2)
+    let entered = Completion.new()
+    let release = Completion.new()
+    let destroy_started = Completion.new()
+    let destroyed = Completion.new()
+    assert(retirement_limiter.spawn(move || {
+        entered.complete()
+        assert(release.wait().is_ok())
+        assert(retirement_limiter.active_count() >= 1)
+        let _nested = retirement_limiter.spawn(|| {})
+    }).is_ok())
+    assert(entered.wait().is_ok())
+    assert(retirement_driver.spawn(move || {
+        destroy_started.complete()
+        retirement_limiter.destroy()
+        destroyed.complete()
+    }).is_ok())
+    assert(destroy_started.wait().is_ok())
+    release.complete()
+    assert(destroyed.wait().is_ok())
+    retirement_driver.destroy()
 }
