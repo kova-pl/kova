@@ -19,6 +19,9 @@ import stage1.driver_lsp_query.{
     LspQueryEngine, LspQueryDiag,
     lsp_query_diagnostics,
 }
+import stage1.kova_std_sysroot.{
+    sysroot_build_bundle_bytes, sysroot_hydrate_query_db_bytes,
+}
 import stage1.kova_hir_pool.{PkgExports}
 import stage1.kova_hir_model.{TypedHir}
 import stage1.storage.vec.{DomainVec}
@@ -87,6 +90,34 @@ fn has_lsp_diag_code(diags: DomainVec[LspQueryDiag], code: String) -> bool {
         i += 1
     }
     return false
+}
+
+fn has_lsp_syntax_diag(diags: DomainVec[LspQueryDiag]) -> bool {
+    let mut i: i64 = 0
+    while i < diags.len() {
+        if diags.index_get(i).is_syntax { return true }
+        i += 1
+    }
+    return false
+}
+
+fn has_lsp_non_syntax_diag(diags: DomainVec[LspQueryDiag]) -> bool {
+    let mut i: i64 = 0
+    while i < diags.len() {
+        if !diags.index_get(i).is_syntax { return true }
+        i += 1
+    }
+    return false
+}
+
+fn find_lsp_diag_offset(diags: DomainVec[LspQueryDiag], code: String) -> i64 {
+    let mut i: i64 = 0
+    while i < diags.len() {
+        let d = diags.index_get(i)
+        if d.code == code { return d.offset }
+        i += 1
+    }
+    return -1
 }
 
 // ── Test 1: Adding & removing files in a package invalidates HIR and exports ──
@@ -430,4 +461,211 @@ fn test_dag_green_mismatched_dep_count_forces_red() {
     assert_eq(rep4.recomputed_pkgs, 1)
     assert(!rep4.pkgs.index_get(qdb_i64(pa)).was_green)
     assert(exports_has_fn(db.pkg_exports.index_get(qdb_i64(pa)).exports, "val_b"))
+
+    // Equal-length non-bijective prev_deps ([File(fa), File(fa), Pkg(pc)] vs [File(fa), File(fb), Pkg(pc)])
+    // MUST still be rejected and force A to run RED!
+    let ee_a5 = db.pkg_exports.index_get(qdb_i64(pa))
+    assert_eq(ee_a5.meta.deps.len(), 3)
+    let fa_hash = db.files.index_get(qdb_i64(fa)).content_hash
+    let pc_digest = db.pkg_exports.index_get(qdb_i64(pc)).meta.value_digest
+    ee_a5.meta.deps.clear()
+    ee_a5.meta.deps.push(QueryDep { key: DepKey { kind: QK_FILE_TEXT, id: fa }, digest: fa_hash })
+    ee_a5.meta.deps.push(QueryDep { key: DepKey { kind: QK_FILE_TEXT, id: fa }, digest: fa_hash })
+    ee_a5.meta.deps.push(QueryDep { key: DepKey { kind: QK_PKG_EXPORTS, id: pc }, digest: pc_digest })
+
+    let rep5 = execute_dag_incremental(db, opts) catch {
+        assert_msg(false, "DAG run after equal-length duplicate prev_deps failed")
+        return
+    }
+    defer rep5.destroy()
+    assert_eq(rep5.total_errors, 0)
+    assert_eq(rep5.recomputed_pkgs, 1)
+    assert_eq(rep5.green_skipped_pkgs, 1)
+    assert(!rep5.pkgs.index_get(qdb_i64(pa)).was_green)
+    assert(rep5.pkgs.index_get(qdb_i64(pc)).was_green)
+}
+
+// ── Test 6: Depth >= 2 std.sysroot hydration stays GREEN (zero re-parse) ──────
+
+@test("6. Depth >= 2 std.sysroot hydration normalizes transitive deps and stays GREEN")
+fn test_sysroot_depth2_hydration_stays_green() {
+    let srcs = DomainVec[(String, String)].with_capacity(3)
+    defer srcs.destroy()
+    srcs.push(("std/r38_a.kova", "package std.r38_a
+pub fn base_a() -> i64 { return 10 }
+"))
+    srcs.push(("std/r38_b.kova", "package std.r38_b
+import std.r38_a
+pub fn mid_b() -> i64 { return base_a() + 5 }
+"))
+    srcs.push(("std/r38_c.kova", "package std.r38_c
+import std.r38_b
+pub fn top_c() -> i64 { return mid_b() + 1 }
+"))
+
+    let (bundle, _bstats) = sysroot_build_bundle_bytes(srcs) catch err {
+        assert_msg(false, "sysroot_build_bundle_bytes failed: " + err)
+        return
+    }
+    defer bundle.drop()
+
+    let db = QueryDb.new()
+    defer db.destroy()
+    let lstats = sysroot_hydrate_query_db_bytes(db, bundle, "r38-depth2") catch err {
+        assert_msg(false, "sysroot_hydrate_query_db_bytes failed: " + err)
+        return
+    }
+    assert_eq(lstats.module_count, 3)
+
+    // DAG incremental run must keep all 3 hydrated std.* modules GREEN with 0 errors and 0 recomputes
+    let mut opts = DagExecOptions.parallel(1)
+    opts.emit_artifacts = true
+    let rep = execute_dag_incremental(db, opts) catch {
+        assert_msg(false, "execute_dag_incremental on hydrated depth-2 sysroot failed")
+        return
+    }
+    defer rep.destroy()
+    assert_eq(rep.total_errors, 0)
+    assert_eq(rep.recomputed_pkgs, 0)
+    assert_eq(rep.green_skipped_pkgs, 3)
+
+    // After bump_revision(), on-demand query_pkg_exports & query_pkg_artifact must stay GREEN (0 parses)
+    let _rev = db.bump_revision()
+    db.reset_stats()
+    let Some(pc) = db.pkg_by_name.get("std.r38_c") else {
+        assert_msg(false, "std.r38_c missing from hydrated QueryDb")
+        return
+    }
+    let exp_d = db.query_pkg_exports(pc)
+    assert_msg(exp_d != 0, "hydrated std.r38_c exports digest must be non-zero")
+    let art_d = db.query_pkg_artifact(pc) catch err {
+        assert_msg(false, "hydrated std.r38_c query_pkg_artifact failed: " + err)
+        return
+    }
+    assert_msg(art_d != 0, "hydrated std.r38_c artifact digest must be non-zero")
+    assert_eq(db.stats().ast_recomputes, 0)
+    assert_eq(db.stats().hir_recomputes, 0)
+}
+
+// ── Test 7: LSP overlapping cycles, downstream fallback, E0152 span & hot-edit ─
+
+@test("7. LSP overlapping cycles, downstream AST fallback, E0152 span, and hot-edit cycle HIR clear")
+fn test_lsp_overlapping_cycles_and_hot_edit_invalidation() {
+    // Part A: Figure-8 overlapping cycles (cyc.a <-> cyc.b and cyc.b <-> cyc.c) + downstream app.d
+    let engine = LspQueryEngine.new()
+    defer engine.destroy()
+
+    let path_a = "/__r38_ovl__/a.kova"
+    let path_b = "/__r38_ovl__/b.kova"
+    let path_c = "/__r38_ovl__/c.kova"
+    let path_d = "/__r38_ovl__/d.kova"
+
+    let src_a = "package cyc.a
+import std.fmt
+import cyc.b
+pub fn fa() -> i64 { return 1 }
+"
+    let src_b = "package cyc.b
+import cyc.a
+import cyc.c
+pub fn fb() -> i64 { return 2 }
+"
+    let src_c = "package cyc.c
+import cyc.b
+pub fn fc() -> i64 { return 3 }
+"
+    let src_d = "package app.d
+import cyc.a
+pub fn broken( -> i64 { return 0 }
+"
+
+    engine.did_open(path_a, "file://" + path_a, 1, src_a)
+    engine.did_open(path_b, "file://" + path_b, 1, src_b)
+    engine.did_open(path_c, "file://" + path_c, 1, src_c)
+    engine.did_open(path_d, "file://" + path_d, 1, src_d)
+
+    engine.reset_stats()
+    let diags_a = lsp_query_diagnostics(engine, path_a)
+    defer diags_a.destroy()
+    let diags_b = lsp_query_diagnostics(engine, path_b)
+    defer diags_b.destroy()
+    let diags_c = lsp_query_diagnostics(engine, path_c)
+    defer diags_c.destroy()
+
+    assert_msg(has_lsp_diag_code(diags_a, "E0152"), "cyc.a must receive E0152")
+    assert_msg(has_lsp_diag_code(diags_b, "E0152"), "cyc.b must receive E0152")
+    assert_msg(has_lsp_diag_code(diags_c, "E0152"), "overlapping cycle member cyc.c must also receive E0152")
+    assert_eq(engine.stats().hir_recomputes, 0)
+
+    // E0152 on cyc.a must point to `import cyc.b` (after `import std.fmt`, byte offset >= 29)
+    let e0152_off = find_lsp_diag_offset(diags_a, "E0152")
+    assert_msg(e0152_off >= 29, "E0152 span should target cyclic import `import cyc.b`, not `import std.fmt`")
+
+    // Non-cyclic downstream app.d -> cyc.a must still parse AST and report its syntax error
+    let diags_d = lsp_query_diagnostics(engine, path_d)
+    defer diags_d.destroy()
+    assert_msg(!has_lsp_diag_code(diags_d, "E0152"), "downstream non-cyclic app.d must not receive E0152")
+    assert_msg(has_lsp_syntax_diag(diags_d), "downstream app.d must still report syntax diagnostics")
+
+    // Part B: Valid packages compiled first, then hot-edited into a cycle -> stale HIR must be cleared
+    let engine2 = LspQueryEngine.new()
+    defer engine2.destroy()
+
+    let ha = "/__r38_hot__/a.kova"
+    let hb = "/__r38_hot__/b.kova"
+    let hd = "/__r38_hot__/d.kova"
+    engine2.did_open(ha, "file://" + ha, 1, "package hot.a
+import hot.b
+pub fn fa() -> i64 { return fb() }
+")
+    engine2.did_open(hb, "file://" + hb, 1, "package hot.b
+pub fn fb() -> i64 { return 42 }
+")
+    engine2.did_open(hd, "file://" + hd, 1, "package hot.d
+import hot.a
+pub fn fd() -> i64 { let x: i64 = "bad"; return fa() }
+")
+
+    let init_a = lsp_query_diagnostics(engine2, ha)
+    defer init_a.destroy()
+    let init_d = lsp_query_diagnostics(engine2, hd)
+    defer init_d.destroy()
+    assert_msg(has_lsp_non_syntax_diag(init_d), "initial hot.d should have semantic HIR error")
+
+    let Some(pa) = engine2.db.pkg_by_name.get("hot.a") else {
+        assert_msg(false, "hot.a missing")
+        return
+    }
+    let Some(pb) = engine2.db.pkg_by_name.get("hot.b") else {
+        assert_msg(false, "hot.b missing")
+        return
+    }
+    let Some(pd) = engine2.db.pkg_by_name.get("hot.d") else {
+        assert_msg(false, "hot.d missing")
+        return
+    }
+    assert(engine2.db.pkg_hirs.index_get(qdb_i64(pa)).has_hir)
+    assert(engine2.db.pkg_hirs.index_get(qdb_i64(pd)).has_hir)
+
+    // Hot-edit hot.b to create cycle hot.a <-> hot.b, and edit hot.d to have only a syntax error
+    let _c1 = engine2.did_change(hb, 2, "package hot.b
+import hot.a
+pub fn fb() -> i64 { return 42 }
+")
+    let _c2 = engine2.did_change(hd, 2, "package hot.d
+import hot.a
+pub fn fd( -> i64 { return 0 }
+")
+
+    let after_a = lsp_query_diagnostics(engine2, ha)
+    defer after_a.destroy()
+    assert_msg(has_lsp_diag_code(after_a, "E0152"), "hot-edited cycle must emit E0152 on hot.a")
+    assert_msg(!engine2.db.pkg_hirs.index_get(qdb_i64(pa)).has_hir, "stale HIR on hot.a must be cleared on cycle")
+    assert_msg(!engine2.db.pkg_hirs.index_get(qdb_i64(pb)).has_hir, "stale HIR on hot.b must be cleared on cycle")
+
+    let after_d = lsp_query_diagnostics(engine2, hd)
+    defer after_d.destroy()
+    assert_msg(has_lsp_syntax_diag(after_d), "hot-edited downstream hot.d must report new syntax error")
+    assert_msg(!has_lsp_non_syntax_diag(after_d), "hot-edited downstream hot.d must not emit stale HIR semantic error")
+    assert_msg(!engine2.db.pkg_hirs.index_get(qdb_i64(pd)).has_hir, "stale HIR on downstream hot.d must be cleared")
 }

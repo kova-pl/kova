@@ -15,6 +15,7 @@ import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
 import std.fmt.{fmt_i64}
+import std.text.{starts_with}
 
 // ── QueryDb: In-Memory Red-Green Incremental Compiler Database ────────────────
 
@@ -325,6 +326,21 @@ impl QueryDb {
 
     // ── Package Graph Registration ────────────────────────────────────────────
 
+    pub fn clear_pkg_hir(self, pkg_id: u32) -> void {
+        let pid = qdb_i64(pkg_id)
+        if pid < 0 || pid >= self.pkg_hirs.len() { return }
+        let mut he = self.pkg_hirs.index_get(pid)
+        if he.has_hir {
+            he.hir.destroy()
+            he.has_hir = false
+            he.error_count = 0
+            he.meta.approx_bytes = 0
+        }
+        he.meta.verified_at = 0
+        let mut hm = self.pkg_hirs
+        hm.index_set(pid, he)
+    }
+
     fn invalidate_pkg_meta(self, pkg_id: u32) -> void {
         let pid = qdb_i64(pkg_id)
         if pid < 0 || pid >= self.pkgs.len() { return }
@@ -335,6 +351,12 @@ impl QueryDb {
         em.index_set(pid, ee)
 
         let mut he = self.pkg_hirs.index_get(pid)
+        if he.has_hir {
+            he.hir.destroy()
+            he.has_hir = false
+            he.error_count = 0
+            he.meta.approx_bytes = 0
+        }
         he.meta.verified_at = 0
         he.meta.deps.clear()
         let mut hm = self.pkg_hirs
@@ -377,6 +399,26 @@ impl QueryDb {
             }
             let _rev = self.bump_revision()
             self.invalidate_pkg_meta(existing)
+            if file_ids.len() == 0 {
+                let mut ee = self.pkg_exports.index_get(idx)
+                if ee.has_exports {
+                    ee.exports.destroy()
+                    ee.has_exports = false
+                    ee.meta.approx_bytes = 0
+                }
+                let mut em = self.pkg_exports
+                em.index_set(idx, ee)
+
+                let mut ae = self.pkg_artifacts.index_get(idx)
+                if ae.has_artifact {
+                    ae.cbpir_bytes.drop()
+                    ae.has_artifact = false
+                    ae.cbpir_digest = 0
+                    ae.meta.approx_bytes = 0
+                }
+                let mut am = self.pkg_artifacts
+                am.index_set(idx, ae)
+            }
             let _inv = self.invalidate_transitive_dependents(existing)
             return existing
         }
@@ -425,8 +467,27 @@ impl QueryDb {
             meta: QueryMeta.empty(),
         })
         self.pkg_visiting.push(false)
-        if dep_pkg_ids.len() > 0 {
+        let mut has_forward_rdep = false
+        let mut prev_i: i64 = 0
+        while prev_i < qdb_i64(pid) {
+            let prec = self.pkgs.index_get(prev_i)
+            let mut di: i64 = 0
+            while di < prec.dep_pkg_ids.len() {
+                if prec.dep_pkg_ids.index_get(di) == pid {
+                    has_forward_rdep = true
+                    break
+                }
+                di += 1
+            }
+            if has_forward_rdep { break }
+            prev_i += 1
+        }
+        if dep_pkg_ids.len() > 0 || has_forward_rdep {
             self.rebuild_reverse_deps()
+        }
+        if has_forward_rdep {
+            let _rev = self.bump_revision()
+            let _inv = self.invalidate_transitive_dependents(pid)
         }
         return pid
     }
@@ -834,6 +895,7 @@ impl QueryDb {
         let idx = qdb_i64(pkg_id)
         if idx < 0 || idx >= self.pkgs.len() { return false }
         if self.is_pkg_visiting(pkg_id) || self.pkg_has_self_dep(pkg_id) {
+            self.clear_pkg_hir(pkg_id)
             return false
         }
         let rev = self.revision()
@@ -855,6 +917,7 @@ impl QueryDb {
         while ui > 0 {
             ui -= 1
             let Some(_dd) = self.query_pkg_exports_checked(upstream.index_get(ui)) else {
+                self.clear_pkg_hir(pkg_id)
                 return false
             }
         }
@@ -1230,6 +1293,44 @@ impl QueryDb {
         let rev = self.revision()
         let tick = self.next_access_tick()
 
+        // Sysroot hydration passes only direct `std.*` deps; normalize sentinel packages to
+        // full transitive upstream closure so strict bijection GREEN checks stay sound.
+        let mut norm_deps = deps
+        if idx >= 0 && idx < self.pkgs.len() {
+            let rec = self.pkgs.index_get(idx)
+            if rec.file_ids.len() == 1 {
+                let f0 = qdb_i64(rec.file_ids.index_get(0))
+                if f0 >= 0 && f0 < self.files.len() &&
+                    starts_with(self.files.index_get(f0).path, "<sysroot>:") {
+                    let upstream = self.collect_upstream_packages(pkg_id)
+                    if norm_deps.len() != rec.file_ids.len() + upstream.len() {
+                        let rebuilt = DomainVec[QueryDep].with_capacity(rec.file_ids.len() + upstream.len())
+                        let mut fi: i64 = 0
+                        while fi < rec.file_ids.len() {
+                            let fid = rec.file_ids.index_get(fi)
+                            rebuilt.push(QueryDep {
+                                key: DepKey { kind: QK_FILE_TEXT, id: fid },
+                                digest: self.files.index_get(qdb_i64(fid)).content_hash,
+                            })
+                            fi += 1
+                        }
+                        let mut ui: i64 = 0
+                        while ui < upstream.len() {
+                            let dep_id = upstream.index_get(ui)
+                            rebuilt.push(QueryDep {
+                                key: DepKey { kind: QK_PKG_EXPORTS, id: dep_id },
+                                digest: self.pkg_exports.index_get(qdb_i64(dep_id)).meta.value_digest,
+                            })
+                            ui += 1
+                        }
+                        norm_deps.destroy()
+                        norm_deps = rebuilt
+                    }
+                    upstream.destroy()
+                }
+            }
+        }
+
         // Hydrate PkgExports (ZERO parse!)
         let mut ee = self.pkg_exports.index_get(idx)
         if ee.has_exports { ee.exports.destroy() }
@@ -1240,7 +1341,7 @@ impl QueryDb {
             revision: rev,
             verified_at: rev,
             value_digest: exports.exports_digest,
-            deps: query_clone_deps(deps),
+            deps: query_clone_deps(norm_deps),
             last_access: tick,
             approx_bytes: 512 + exports.funcs.len() * 64 + exports.types.len() * 64,
         }
@@ -1257,7 +1358,7 @@ impl QueryDb {
             revision: rev,
             verified_at: rev,
             value_digest: hir_digest,
-            deps: query_clone_deps(deps),
+            deps: query_clone_deps(norm_deps),
             last_access: tick,
             approx_bytes: 0,
         }
@@ -1277,7 +1378,7 @@ impl QueryDb {
             revision: rev,
             verified_at: rev,
             value_digest: cbpir_digest,
-            deps: deps,
+            deps: norm_deps,
             last_access: tick,
             approx_bytes: cbpir_bytes.len() + cgus.len() * 48 + 256,
         }
