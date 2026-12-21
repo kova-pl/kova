@@ -1093,6 +1093,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_m24_combined_e2e_mem
         kova_web_sqlite_service_e2e
         kova_rt_abi_parity_checker
+        kova_llvm_bridge_abi_tests
         kova_llvm_bridge_worker_cache
         kova_stage2_no_stage0
         kova_diagnostic_registry
