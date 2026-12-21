@@ -390,7 +390,10 @@ class TestKov333ActionFingerprint(unittest.TestCase):
 
             # 2. Symlink inside worktree escaping base_root is blocked by resolved.is_relative_to(base_root)
             escape_link = wt / "src" / "escape_link.kova"
-            os.symlink(outside, escape_link)
+            try:
+                os.symlink(outside, escape_link)
+            except OSError as exc:
+                self.skipTest(f"symlink creation is unavailable: {exc}")
             with self.assertRaises(ActionFingerprintError) as sym_ctx:
                 remap_anchored_to_worktree("$WORKSPACE_ROOT/src/escape_link.kova", roots)
             self.assertEqual(sym_ctx.exception.code, "KBC1_PATH_TRAVERSAL")
