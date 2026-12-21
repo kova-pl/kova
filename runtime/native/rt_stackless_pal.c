@@ -411,8 +411,8 @@ int32_t kova_sl_task_step_m23(sl_task_view_t* view) {
     return keel_sl_trampoline_run(ctx);
 }
 
-void kova_sl_task_cancel_m23(sl_task_view_t* view) {
-    if (!view) return;
+int32_t kova_sl_task_cancel_m23(sl_task_view_t* view) {
+    if (!view) return KEEL_POLL_READY;
     keel_task_ctx_t* ctx = &view->platform->ctx;
     if (ctx->park_cancel_fn) {
         void (*cancel_fn)(void*) = ctx->park_cancel_fn;
@@ -421,11 +421,13 @@ void kova_sl_task_cancel_m23(sl_task_view_t* view) {
         ctx->park_cancel_arg = NULL;
         cancel_fn(cancel_arg);
     }
-    if (!ctx->is_m23_frame) return;
-    if (keel_sl_trampoline_cancel(ctx) == KEEL_POLL_PENDING &&
+    if (!ctx->is_m23_frame) return KEEL_POLL_READY;
+    const int32_t status = keel_sl_trampoline_cancel(ctx);
+    if (status == KEEL_POLL_PENDING &&
         ctx->park_kind == KEEL_SL_PARK_NONE) {
         ctx->park_kind = KEEL_SL_PARK_YIELD;
     }
+    return status;
 }
 
 uint32_t kova_sl_task_park_kind(sl_task_view_t* view) {
