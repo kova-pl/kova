@@ -899,7 +899,7 @@ bool PirLowerer::emit_globals(std::string& err) {
 
             auto* gv = new llvm::GlobalVariable(
                 mod_, slot_ty, /*isConstant=*/false,
-                llvm::GlobalValue::InternalLinkage,
+                llvm::GlobalValue::ExternalLinkage,
                 llvm::Constant::getNullValue(slot_ty),
                 cell_name);
             gv->setAlignment(llvm::Align(std::max<uint64_t>(1u, sl.align)));
@@ -1381,8 +1381,13 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
         PirPlace pl{};
         if (targs[idx].tag == CBPIR_XTAG_SYM || targs[idx].tag == CBPIR_XTAG_BINDING) {
             if (!find_local(fctx, targs[idx].payload, pl)) {
-                err = "cbpir: UPDATE target not found: " + std::string(view_.sym_str(targs[idx].payload));
-                return false;
+                auto tit = tls_by_sym_.find(targs[idx].payload);
+                if (tit != tls_by_sym_.end()) {
+                    pl = tit->second;
+                } else {
+                    err = "cbpir: UPDATE target not found: " + std::string(view_.sym_str(targs[idx].payload));
+                    return false;
+                }
             }
         } else {
             if (!eval_place(fctx, targs[idx].payload, pl, err)) return false;
