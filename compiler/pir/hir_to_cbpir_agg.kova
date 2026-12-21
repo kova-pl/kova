@@ -41,7 +41,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_SIZEOF, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_SUB, CBPIR_OP_STORE,
     CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_CHUNK,
     CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP,
-    CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WRAP,
+    CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WRAP,
     CBPIR_ORD_ACQUIRE, CBPIR_ORD_ACQ_REL, CBPIR_ORD_MONOTONIC,
     CBPIR_ORD_RELEASE, CBPIR_ORD_SEQ_CST,
     CBPIR_RMW_ADD, CBPIR_RMW_AND, CBPIR_RMW_MAX, CBPIR_RMW_MIN, CBPIR_RMW_OR,
@@ -50,7 +50,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_FNPTR, CBPIR_TY_I64, CBPIR_TY_PTR,
     CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
     CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U128,
-    CBPIR_TY_UNKNOWN, CBPIR_TY_USIZE, CBPIR_TYF_THREAD_BOUND,
+    CBPIR_TY_UNKNOWN, CBPIR_TY_USIZE, CBPIR_TY_VOID, CBPIR_TYF_THREAD_BOUND,
     CBPIR_UPD_ADD, CBPIR_UPD_AND, CBPIR_UPD_DIV, CBPIR_UPD_MUL, CBPIR_UPD_OR,
     CBPIR_UPD_REM, CBPIR_UPD_SHL, CBPIR_UPD_SHR, CBPIR_UPD_SUB, CBPIR_UPD_XOR,
     CBPIR_WRAP_SOME,
@@ -111,7 +111,7 @@ pub struct H2cCtx {
     pub fn_by_name: DomainMap[String, u32],
     pub trait_type_map: DomainMap[String, u32],
     pub vtable_by_key: DomainMap[String, u32],
-    pub vtable_by_trait: DomainMap[String, u32],
+    pub trait_method_no_suspend: DomainMap[String, bool],
     pub global_map: DomainVec[u32],
     pub closure_body_exprs: DomainMap[i64, u32],
     pub sl_thunk_cache: DomainMap[i64, u32],
@@ -838,6 +838,27 @@ pub fn h2c_resolve_struct_field_idx(ctx: H2cCtx, recv_cb_ty: u32, fname: String)
     return CBPIR_NONE
 }
 
+pub fn h2c_trait_method_is_no_suspend(ctx: H2cCtx, tr_tid: u32, method_idx: i64) -> bool {
+    if tr_tid == CBPIR_NONE || h2c_i64(tr_tid) >= ctx.pool.types.len() || method_idx < 0 {
+        return false
+    }
+    let tr_row = ctx.pool.types.index_get(h2c_i64(tr_tid))
+    if tr_row.kind != CBPIR_TY_TRAIT || method_idx >= h2c_i64(tr_row.extra_len) {
+        return false
+    }
+    let v_idx = h2c_i64(tr_row.extra_start) + method_idx
+    if v_idx < ctx.pool.variants.len() {
+        let v = ctx.pool.variants.index_get(v_idx)
+        if v.params_len > 0 && h2c_i64(v.params_start) < ctx.pool.fields.len() {
+            return (ctx.pool.fields.index_get(h2c_i64(v.params_start)).flags & H2C_FIELDF_TRAIT_NO_SUSPEND) != 0
+        }
+    }
+    if method_idx < 16 {
+        return (tr_row.tag_bits & builtin.truncate[u16](1 << builtin.bitcast[u64](method_idx))) != 0
+    }
+    return false
+}
+
 pub fn h2c_maybe_coerce_dyn(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, src_cb_ty: u32,
                         dst_cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
     if dst_cb_ty == CBPIR_NONE || h2c_i64(dst_cb_ty) >= ctx.pool.types.len() {
@@ -845,23 +866,50 @@ pub fn h2c_maybe_coerce_dyn(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, sr
     }
     let dst_row = ctx.pool.types.index_get(h2c_i64(dst_cb_ty))
     if dst_row.kind != CBPIR_TY_DYN { return Ok((val_id, pb)) }
-    if src_cb_ty != CBPIR_NONE && h2c_i64(src_cb_ty) < ctx.pool.types.len() {
-        if ctx.pool.types.index_get(h2c_i64(src_cb_ty)).kind == CBPIR_TY_DYN {
+    if val_id != CBPIR_NONE && h2c_i64(val_id) < pb.insts.len() {
+        let val_ins = pb.insts.index_get(h2c_i64(val_id))
+        if val_ins.opcode == CBPIR_OP_UNREACHABLE {
+            return Ok((val_id, pb))
+        }
+        if val_ins.type_id != CBPIR_NONE && h2c_i64(val_ins.type_id) < ctx.pool.types.len() &&
+           ctx.pool.types.index_get(h2c_i64(val_ins.type_id)).kind == CBPIR_TY_DYN {
             return Ok((val_id, pb))
         }
     }
+    if src_cb_ty == CBPIR_NONE || h2c_i64(src_cb_ty) >= ctx.pool.types.len() {
+        return Ok((val_id, pb))
+    }
+    // Resolve reference types to their referent type before exact vtable lookup.
+    let mut lookup_cb_ty = src_cb_ty
+    let mut ref_depth: i64 = 0
+    while lookup_cb_ty != CBPIR_NONE && h2c_i64(lookup_cb_ty) < ctx.pool.types.len() && ref_depth < 8 {
+        let srow = ctx.pool.types.index_get(h2c_i64(lookup_cb_ty))
+        if srow.kind == CBPIR_TY_REF && srow.first != CBPIR_NONE && h2c_i64(srow.first) < ctx.pool.types.len() {
+            lookup_cb_ty = srow.first
+            ref_depth += 1
+        } else {
+            break
+        }
+    }
+    if lookup_cb_ty == CBPIR_NONE || h2c_i64(lookup_cb_ty) >= ctx.pool.types.len() {
+        return Ok((val_id, pb))
+    }
+    let lookup_row = ctx.pool.types.index_get(h2c_i64(lookup_cb_ty))
+    if lookup_row.kind == CBPIR_TY_DYN || lookup_row.kind == CBPIR_TY_UNKNOWN || lookup_row.kind == CBPIR_TY_VOID {
+        return Ok((val_id, pb))
+    }
     let mut vt_gid = CBPIR_NONE
-    // Match by trait name + concrete type id from HIR trait_type_map/vtable_by_key.
+    let mut matched_trait_name = ""
+    // Exact match by trait name + resolved concrete source type id (no trait-only fallback).
     let mut ti: i64 = 0
     while ti < ctx.hir.traits.len() {
         let tr_name = ctx.hir.pool.sym_text(ctx.hir.traits.index_get(ti).name_sym)
         if let Some(tr_tid) = ctx.trait_type_map.get(tr_name) {
             if tr_tid == dst_row.second {
-                let vkey = tr_name + "$" + hir_fmt_u32(src_cb_ty)
+                matched_trait_name = tr_name
+                let vkey = tr_name + "$" + hir_fmt_u32(lookup_cb_ty)
                 if let Some(g) = ctx.vtable_by_key.get(vkey) {
                     vt_gid = g
-                } else if let Some(g2) = ctx.vtable_by_trait.get(tr_name) {
-                    vt_gid = g2
                 }
                 break
             }
@@ -869,7 +917,8 @@ pub fn h2c_maybe_coerce_dyn(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, sr
         ti += 1
     }
     if vt_gid == CBPIR_NONE {
-        return Ok((val_id, pb))
+        return Err("hir_to_cbpir: missing vtable for trait `" + matched_trait_name +
+            "` and concrete type id " + hir_fmt_u32(lookup_cb_ty))
     }
     pb.pinned = true
     let dyn_id = pb.emit_val(CBPIR_OP_MAKE_DYN, 0, dst_cb_ty, val_id, vt_gid, src_cb_ty, span)
