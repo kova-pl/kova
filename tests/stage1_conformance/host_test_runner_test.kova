@@ -4,9 +4,10 @@ import stage1.host_test_runner.{
     host_test_aggregate_name, host_test_aggregate_source, host_test_batch_plan,
     host_test_batch_probe, host_test_cached_image, host_test_ensure_parent, host_test_image_path,
     host_test_host_decode, host_test_host_reply_is_bye, host_test_manifest_path,
-    host_test_record_image,
+    host_test_record_image, host_test_run_todos, host_test_truncate_utf8,
 }
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.test_manifest.{TestTodoCase}
 import std.text.{split_vec}
 
 extern "C" fn keel_make_temp_dir(prefix: String) -> String
@@ -21,8 +22,8 @@ fn runner_source(name: String) -> String {
 
 @test("batch plan imports every eligible sibling once")
 fn batch_plan_imports_every_eligible_sibling_once() {
-    let paths = Vec[String].new()
-    let sources = Vec[String].new()
+    let mut paths = DomainVec[String].new()
+    let mut sources = DomainVec[String].new()
     defer { paths.drop(); sources.drop() }
     paths.push("tests/a_test.kova")
     paths.push("tests/b_test.kova")
@@ -36,8 +37,8 @@ fn batch_plan_imports_every_eligible_sibling_once() {
 
 @test("batch plan falls back for duplicate modules packages or no tests")
 fn batch_plan_falls_back_for_duplicate_modules_packages_or_no_tests() {
-    let paths = Vec[String].new()
-    let sources = Vec[String].new()
+    let mut paths = DomainVec[String].new()
+    let mut sources = DomainVec[String].new()
     defer { paths.drop(); sources.drop() }
     paths.push("a/test_runner.kova")
     paths.push("b/test_runner.kova")
@@ -45,8 +46,9 @@ fn batch_plan_falls_back_for_duplicate_modules_packages_or_no_tests() {
     sources.push(runner_source("suite_b"))
     assert(!host_test_batch_plan(paths, sources).eligible)
 
-    let one_path = Vec[String].new()
-    let one_source = Vec[String].new()
+    let mut one_path = DomainVec[String].new()
+    let mut one_source = DomainVec[String].new()
+    defer { one_path.drop(); one_source.drop() }
     one_path.push("tests/empty.kova")
     one_source.push("package empty\n")
     assert(!host_test_batch_plan(one_path, one_source).eligible)
@@ -115,4 +117,69 @@ fn warm_image_manifest_rejects_stale_key_size_stamp_and_image() {
     let _removed = unsafe { keel_remove_file(image) }
     assert_eq(host_test_cached_image(root, source, "test"), "")
     assert(match host_test_record_image(root, source, image, "test") { Err(_) => true, _ => false })
+}
+
+fn todo_sink(_text: String) -> bool { return true }
+
+@test("todo failures preserve existing non-zero exit codes")
+fn todo_failures_preserve_existing_nonzero_exit_codes() {
+    let mut cases = DomainVec[TestTodoCase].new()
+    defer cases.drop()
+    cases.push(TestTodoCase {
+        index: 0,
+        name: "todo_case",
+        reason: "pending fix",
+        file: "sample_test.kova",
+        line: 10,
+        col: 1,
+        offset: 0,
+        length: 9,
+    })
+
+    // Green status 0 flips to 1 on unexpected pass (result == 0) or spawn failure (result < 0).
+    assert_eq(host_test_run_todos(cases, |_sel: String| { return 0 }, 0, todo_sink, todo_sink), 1)
+    assert_eq(host_test_run_todos(cases, |_sel: String| { return -1 }, 0, todo_sink, todo_sink), 1)
+    assert_eq(host_test_run_todos(cases, |_sel: String| { return 1 }, 0, todo_sink, todo_sink), 0)
+
+    // Pre-existing non-zero status (e.g. signal exit code 139/134 or custom code 42) must be preserved.
+    assert_eq(host_test_run_todos(cases, |_sel: String| { return 0 }, 139, todo_sink, todo_sink), 139)
+    assert_eq(host_test_run_todos(cases, |_sel: String| { return -1 }, 134, todo_sink, todo_sink), 134)
+    assert_eq(host_test_run_todos(cases, |_sel: String| { return 1 }, 42, todo_sink, todo_sink), 42)
+}
+
+@test("utf8 output truncation backs up to codepoint start boundary")
+fn utf8_output_truncation_backs_up_to_codepoint_start_boundary() {
+    assert_eq(host_test_truncate_utf8("hello", 0), "")
+    assert_eq(host_test_truncate_utf8("hello", -5), "")
+    assert_eq(host_test_truncate_utf8("hello", 5), "hello")
+    assert_eq(host_test_truncate_utf8("hello", 10), "hello")
+    assert_eq(host_test_truncate_utf8("hello", 3), "hel")
+
+    // 2-byte UTF-8: "aé" = 1 + 2 = 3 bytes
+    assert_eq(host_test_truncate_utf8("aé", 1), "a")
+    assert_eq(host_test_truncate_utf8("aé", 2), "a")
+    assert_eq(host_test_truncate_utf8("aé", 3), "aé")
+
+    // 3-byte UTF-8: "a中文" = 1 + 3 + 3 = 7 bytes
+    assert_eq(host_test_truncate_utf8("a中文", 1), "a")
+    assert_eq(host_test_truncate_utf8("a中文", 2), "a")
+    assert_eq(host_test_truncate_utf8("a中文", 3), "a")
+    assert_eq(host_test_truncate_utf8("a中文", 4), "a中")
+    assert_eq(host_test_truncate_utf8("a中文", 5), "a中")
+    assert_eq(host_test_truncate_utf8("a中文", 6), "a中")
+    assert_eq(host_test_truncate_utf8("a中文", 7), "a中文")
+
+    // 4-byte UTF-8: "x😀y" = 1 + 4 + 1 = 6 bytes
+    assert_eq(host_test_truncate_utf8("x😀y", 1), "x")
+    assert_eq(host_test_truncate_utf8("x😀y", 2), "x")
+    assert_eq(host_test_truncate_utf8("x😀y", 3), "x")
+    assert_eq(host_test_truncate_utf8("x😀y", 4), "x")
+    assert_eq(host_test_truncate_utf8("x😀y", 5), "x😀")
+    assert_eq(host_test_truncate_utf8("x😀y", 6), "x😀y")
+
+    // Multi-byte codepoint at index 0 truncates cleanly to empty string when limit < char width
+    assert_eq(host_test_truncate_utf8("😀", 1), "")
+    assert_eq(host_test_truncate_utf8("😀", 2), "")
+    assert_eq(host_test_truncate_utf8("😀", 3), "")
+    assert_eq(host_test_truncate_utf8("😀", 4), "😀")
 }

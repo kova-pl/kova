@@ -6,6 +6,7 @@ import re
 import struct
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -461,6 +462,106 @@ class M22ZeroKirBuildTests(unittest.TestCase):
         self.assertEqual(int(t3["green"]), 2, r3.stderr)
         self.assertEqual(subprocess.run([str(out_dir)], capture_output=True, timeout=15).returncode, 51)
 
+
+    def test_cache_clean_reclaims_all_m22_directories(self):
+        proj = self._make_multipkg_project(priv_val=10)
+        env = _clean_env(self.cache)
+        out_bin = self.root / "app_clean"
+        build = subprocess.run(
+            [str(KOVA), "build", str(proj), "-o", str(out_bin)],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+
+        # Also seed a custom top-level m22-* directory to verify dynamic discovery.
+        custom = self.cache / "m22-custom" / "sub" / "artifact.bin"
+        custom.parent.mkdir(parents=True, exist_ok=True)
+        custom.write_bytes(b"custom-m22-artifact")
+
+        before = sorted(p.name for p in self.cache.glob("m22-*") if p.is_dir())
+        self.assertTrue(before, "expected m22-* cache directories before cache clean")
+        self.assertIn("m22-custom", before)
+
+        clean = subprocess.run(
+            [str(KOVA), "cache", "clean", "--global-cache-dir", str(self.cache)],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+
+        remaining = sorted(p.name for p in self.cache.glob("m22-*"))
+        self.assertEqual(remaining, [], f"m22-* caches remained after cache clean: {remaining}")
+
+    def test_cache_gc_preserves_fresh_m22_and_reclaims_by_age_and_lru(self):
+        proj = self._make_multipkg_project(priv_val=10)
+        env = _clean_env(self.cache)
+        out_bin = self.root / "app_gc"
+        cold = subprocess.run(
+            [str(KOVA), "build", str(proj), "-o", str(out_bin)],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+
+        custom_dir = self.cache / "m22-custom"
+        custom_dir.mkdir(parents=True, exist_ok=True)
+        old_file = custom_dir / "old.bin"
+        fresh_file = custom_dir / "fresh.bin"
+        old_file.write_bytes(b"o" * 256)
+        fresh_file.write_bytes(b"f" * 256)
+        now = time.time()
+        os.utime(old_file, (now - 7200, now - 7200))
+        os.utime(fresh_file, (now, now))
+
+        # 1. Under budget and without --max-age, GC must NOT purge unmanifested m22-* entries.
+        gc_keep = subprocess.run(
+            [str(KOVA), "cache", "gc", "--global-cache-dir", str(self.cache),
+             "--max-bytes", "10G", "--min-free-bytes", "0"],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(gc_keep.returncode, 0, gc_keep.stdout + gc_keep.stderr)
+        self.assertTrue(fresh_file.exists(), "fresh m22-* artifact must survive non-pressured GC")
+        self.assertTrue(old_file.exists(), "m22-* artifact must not be purged by zero-reference")
+
+        noop = subprocess.run(
+            [str(KOVA), "build", str(proj), "-o", str(out_bin)],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(noop.returncode, 0, noop.stdout + noop.stderr)
+        trace = _parse_trace(noop.stderr)
+        self.assertEqual(int(trace["recomputed"]), 0, noop.stderr)
+        self.assertEqual(int(trace["green"]), 3, noop.stderr)
+
+        # 2. Age-based eviction via --max-age reclaims only expired m22-* entries.
+        os.utime(old_file, (now - 7200, now - 7200))
+        os.utime(fresh_file, (now, now))
+        gc_age = subprocess.run(
+            [str(KOVA), "cache", "gc", "--global-cache-dir", str(self.cache),
+             "--max-bytes", "10G", "--min-free-bytes", "0", "--max-age", "1h"],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(gc_age.returncode, 0, gc_age.stdout + gc_age.stderr)
+        self.assertFalse(old_file.exists(), "expired m22-* artifact must be reclaimed by --max-age")
+        self.assertTrue(fresh_file.exists(), "fresh m22-* artifact must survive --max-age")
+
+        # 3. Size-pressure LRU eviction reclaims oldest m22-* entries first until target-bytes.
+        lru_cache = self.root / "lru_cache"
+        lru_dir = lru_cache / "m22-lru"
+        lru_dir.mkdir(parents=True)
+        oldest = lru_dir / "oldest.bin"
+        middle = lru_dir / "middle.bin"
+        newest = lru_dir / "newest.bin"
+        for f, age_s in ((oldest, 300), (middle, 200), (newest, 10)):
+            f.write_bytes(b"x" * 4096)
+            os.utime(f, (now - age_s, now - age_s))
+
+        gc_lru = subprocess.run(
+            [str(KOVA), "cache", "gc", "--global-cache-dir", str(lru_cache),
+             "--max-bytes", "10000", "--target-bytes", "5000", "--min-free-bytes", "0"],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(gc_lru.returncode, 0, gc_lru.stdout + gc_lru.stderr)
+        self.assertFalse(oldest.exists(), "oldest m22-* artifact should be evicted first")
+        self.assertFalse(middle.exists(), "second-oldest m22-* artifact should be evicted to reach target")
+        self.assertTrue(newest.exists(), "newest m22-* artifact should be retained under target-bytes")
 
 if __name__ == "__main__":
     unittest.main()

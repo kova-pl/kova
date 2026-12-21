@@ -3,6 +3,7 @@ package kova_stage1
 import std.sys.workspace.{manifest_name_checksum}
 import host_platform
 import host_cache_gc
+import host_test_runner.{host_test_truncate_utf8}
 import host_project_build
 import driver_cli
 import driver_diag_agent
@@ -140,7 +141,20 @@ fn host_test_report(compiler: String, argv: DomainVec[String]) -> i64 {
     defer result.drop()
     let error = result.stderr_str() catch { "" }
     if error != "" { let _written = stage1_stderr(error) }
-    let output = result.stdout_str() catch { "" }
+    let output = if result.stdout_len() > limit {
+        let mut raw = result.stdout_bytes()
+        defer raw.drop()
+        let mut end = if raw.len() > limit { limit } else { raw.len() }
+        while end > 0 {
+            let byte = raw.at(end) ?? { 0 }
+            if (byte & 192) != 128 { break }
+            end -= 1
+        }
+        raw.set_len(end)
+        raw.to_str() catch { "" }
+    } else {
+        result.stdout_str() catch { "" }
+    }
     let mut diagnostics = DomainVec[AgentDiagnostic].new()
     defer diagnostics.drop()
     agent_read_output(host_read_source(sink), mut diagnostics)
@@ -184,7 +198,7 @@ fn host_test_report(compiler: String, argv: DomainVec[String]) -> i64 {
         i64_text(stop) + "},\"dropped\":" + i64_text(dropped) + ",\"missing\":" + hps_json_array(missing) +
         "},\"data\":{\"exit_code\":" + i64_text(status) + ",\"build_ids\":" + hps_json_array(digests) +
         ",\"diagnostics\":[" + bmeta_join(entries, ",") + "],\"stderr\":" + bmeta_quote(error) +
-        ",\"output\":" + bmeta_quote(str_slice(output, 0, if str_len(output) > limit { limit } else { str_len(output) })) +
+        ",\"output\":" + bmeta_quote(host_test_truncate_utf8(output, limit)) +
         (if record_json == "" { "" } else { ",\"evidence\":[" + record_json + "]" }) + "}}"
     println(envelope)
     return status
@@ -472,6 +486,15 @@ fn host_cache_cli(args: DomainVec[String]) -> Result[i64, String] {
                 let children = hps_children(host_path_join(global, area))
                 defer children.drop()
                 for child in children { if child != "" { hps_tidy_remove(global, fs, host_path_join(area, child))? } }
+            }
+        }
+        if fs != 0 {
+            let top = hps_children(hps_absolute(global))
+            defer top.drop()
+            for name in top {
+                if host_cache_gc_m22_area(name) && unsafe { keel_fs_os_is_dir(fs, name) } != 0 {
+                    hps_tidy_remove(global, fs, name)?
+                }
             }
         }
         println("cleaned global cache " + global)
