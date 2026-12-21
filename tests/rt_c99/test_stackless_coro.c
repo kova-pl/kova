@@ -3139,6 +3139,10 @@ static void test_scope_join_external_destroy_cancels_and_drains(void) {
                 "parent did not park in scope join");
         keel_wait_spin_yield();
     }
+    const int64_t park_confirm_deadline =
+        (int64_t)keel_monotonic_now_ns() + INT64_C(5000000);
+    require(keel_sl_sched_wait_idle(parent_sched, park_confirm_deadline) == 0,
+            "scope join parent drained before external destroy");
 
     /* Externally destroy parent scheduler while parent is parked in scope join. */
     keel_sl_sched_destroy(parent_sched);
