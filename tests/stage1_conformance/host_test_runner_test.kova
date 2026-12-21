@@ -5,6 +5,7 @@ import stage1.host_test_runner.{
     host_test_batch_probe, host_test_cached_image, host_test_ensure_parent, host_test_image_path,
     host_test_host_decode, host_test_host_reply_is_bye, host_test_manifest_path,
     host_test_record_image, host_test_run_todos, host_test_truncate_utf8,
+    host_test_truncate_utf8_bytes,
 }
 import stage1.storage.vec.{DomainVec}
 import stage1.test_manifest.{TestTodoCase}
@@ -120,6 +121,11 @@ fn warm_image_manifest_rejects_stale_key_size_stamp_and_image() {
 }
 
 fn todo_sink(_text: String) -> bool { return true }
+fn todo_fail_sink(_text: String) -> bool { return false }
+
+fn make_raw_bytes(values: []u8) -> Bytes {
+    return Bytes.from_slice(values)
+}
 
 @test("todo failures preserve existing non-zero exit codes")
 fn todo_failures_preserve_existing_nonzero_exit_codes() {
@@ -145,6 +151,14 @@ fn todo_failures_preserve_existing_nonzero_exit_codes() {
     assert_eq(host_test_run_todos(cases, |_sel: String| { return 0 }, 139, todo_sink, todo_sink), 139)
     assert_eq(host_test_run_todos(cases, |_sel: String| { return -1 }, 134, todo_sink, todo_sink), 134)
     assert_eq(host_test_run_todos(cases, |_sel: String| { return 1 }, 42, todo_sink, todo_sink), 42)
+
+    // Broken-pipe stream write errors return 2 when green_status == 0, but preserve non-zero green_status.
+    assert_eq(host_test_run_todos(cases, |_sel: String| { return 0 }, 0, todo_sink, todo_fail_sink), 2)
+    assert_eq(host_test_run_todos(cases, |_sel: String| { return -1 }, 0, todo_sink, todo_fail_sink), 2)
+    assert_eq(host_test_run_todos(cases, |_sel: String| { return 1 }, 0, todo_fail_sink, todo_sink), 2)
+    assert_eq(host_test_run_todos(cases, |_sel: String| { return 0 }, 139, todo_sink, todo_fail_sink), 139)
+    assert_eq(host_test_run_todos(cases, |_sel: String| { return -1 }, 134, todo_sink, todo_fail_sink), 134)
+    assert_eq(host_test_run_todos(cases, |_sel: String| { return 1 }, 42, todo_fail_sink, todo_sink), 42)
 }
 
 @test("utf8 output truncation backs up to codepoint start boundary")
@@ -182,4 +196,48 @@ fn utf8_output_truncation_backs_up_to_codepoint_start_boundary() {
     assert_eq(host_test_truncate_utf8("😀", 2), "")
     assert_eq(host_test_truncate_utf8("😀", 3), "")
     assert_eq(host_test_truncate_utf8("😀", 4), "😀")
+}
+
+@test("raw utf8 byte truncation handles trailing incomplete codepoints without lookahead")
+fn raw_utf8_byte_truncation_handles_trailing_incomplete_codepoints() {
+    // 2-byte UTF-8 "aé" = [0x61, 0xC3, 0xA9], truncated after 1 byte of 'é' with no lookahead byte.
+    let mut b2_1 = make_raw_bytes([97, 195])
+    defer b2_1.drop()
+    assert_eq(host_test_truncate_utf8_bytes(mut b2_1, 10), "a")
+
+    // 3-byte UTF-8 "a中" = [0x61, 0xE4, 0xB8, 0xAD], truncated after 1 and 2 bytes of '中' (raw.len() <= limit).
+    let mut b3_1 = make_raw_bytes([97, 228])
+    defer b3_1.drop()
+    assert_eq(host_test_truncate_utf8_bytes(mut b3_1, 10), "a")
+
+    let mut b3_2 = make_raw_bytes([97, 228, 184])
+    defer b3_2.drop()
+    assert_eq(host_test_truncate_utf8_bytes(mut b3_2, 3), "a")
+
+    let mut b3_full = make_raw_bytes([97, 228, 184, 173])
+    defer b3_full.drop()
+    assert_eq(host_test_truncate_utf8_bytes(mut b3_full, 4), "a中")
+
+    // 4-byte UTF-8 "x😀" = [0x78, 0xF0, 0x9F, 0x98, 0x80], truncated after 1, 2, 3 bytes with no lookahead.
+    let mut b4_1 = make_raw_bytes([120, 240])
+    defer b4_1.drop()
+    assert_eq(host_test_truncate_utf8_bytes(mut b4_1, 10), "x")
+
+    let mut b4_2 = make_raw_bytes([120, 240, 159])
+    defer b4_2.drop()
+    assert_eq(host_test_truncate_utf8_bytes(mut b4_2, 10), "x")
+
+    let mut b4_3 = make_raw_bytes([120, 240, 159, 152])
+    defer b4_3.drop()
+    assert_eq(host_test_truncate_utf8_bytes(mut b4_3, 4), "x")
+
+    // Incomplete multi-byte codepoint at index 0 truncates cleanly to "".
+    let mut b4_lead_only = make_raw_bytes([240, 159, 152])
+    defer b4_lead_only.drop()
+    assert_eq(host_test_truncate_utf8_bytes(mut b4_lead_only, 10), "")
+
+    // Standard over-limit truncation (raw.len() > limit) splits cleanly on codepoint boundary.
+    let mut b_over = make_raw_bytes([97, 228, 184, 173, 98])
+    defer b_over.drop()
+    assert_eq(host_test_truncate_utf8_bytes(mut b_over, 3), "a")
 }

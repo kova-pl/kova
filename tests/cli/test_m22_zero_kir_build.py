@@ -511,7 +511,29 @@ class M22ZeroKirBuildTests(unittest.TestCase):
         os.utime(old_file, (now - 7200, now - 7200))
         os.utime(fresh_file, (now, now))
 
-        # 1. Under budget and without --max-age, GC must NOT purge unmanifested m22-* entries.
+        # Seed a valid AC v2 record referencing a live CAS blob plus an orphan CAS blob.
+        ref_digest = "a" * 64
+        orphan_digest = "b" * 64
+        ac_digest = "c" * 64
+        ref_payload = b"referenced-cas-blob-payload"
+        ref_blob = self.cache / "cas" / ref_digest[:2] / ref_digest
+        ref_blob.parent.mkdir(parents=True, exist_ok=True)
+        ref_blob.write_bytes(ref_payload)
+        orphan_blob = self.cache / "cas" / orphan_digest[:2] / orphan_digest
+        orphan_blob.parent.mkdir(parents=True, exist_ok=True)
+        orphan_blob.write_bytes(b"orphan-cas-blob-payload")
+        ac_record = self.cache / "ac" / ac_digest[:2] / ac_digest
+        ac_record.parent.mkdir(parents=True, exist_ok=True)
+        ac_record.write_text(
+            f"keel.action.v2\n-\t-\n{ref_digest}\tartifact\t{len(ref_payload)}\n",
+            encoding="utf-8",
+        )
+        os.utime(ref_blob, (now, now))
+        os.utime(orphan_blob, (now, now))
+        os.utime(ac_record, (now, now))
+
+        # 1. Under budget and without --max-age, GC must NOT purge unmanifested m22-* entries
+        #    and must preserve referenced CAS blobs while reclaiming orphan CAS blobs.
         gc_keep = subprocess.run(
             [str(KOVA), "cache", "gc", "--global-cache-dir", str(self.cache),
              "--max-bytes", "10G", "--min-free-bytes", "0"],
@@ -520,6 +542,9 @@ class M22ZeroKirBuildTests(unittest.TestCase):
         self.assertEqual(gc_keep.returncode, 0, gc_keep.stdout + gc_keep.stderr)
         self.assertTrue(fresh_file.exists(), "fresh m22-* artifact must survive non-pressured GC")
         self.assertTrue(old_file.exists(), "m22-* artifact must not be purged by zero-reference")
+        self.assertTrue(ac_record.exists(), "valid AC record must survive non-pressured GC")
+        self.assertTrue(ref_blob.exists(), "CAS blob referenced by valid AC record must survive GC")
+        self.assertFalse(orphan_blob.exists(), "unreferenced orphan CAS blob must be reclaimed by GC")
 
         noop = subprocess.run(
             [str(KOVA), "build", str(proj), "-o", str(out_bin)],
@@ -541,6 +566,20 @@ class M22ZeroKirBuildTests(unittest.TestCase):
         self.assertEqual(gc_age.returncode, 0, gc_age.stdout + gc_age.stderr)
         self.assertFalse(old_file.exists(), "expired m22-* artifact must be reclaimed by --max-age")
         self.assertTrue(fresh_file.exists(), "fresh m22-* artifact must survive --max-age")
+        self.assertTrue(ref_blob.exists(), "CAS blob referenced by fresh AC record must survive --max-age")
+
+        # 2b. --max-age=0 must evict even same-second entries.
+        zero_age_cache = self.root / "zero_age_cache"
+        zero_age_file = zero_age_cache / "m22-zero" / "now.bin"
+        zero_age_file.parent.mkdir(parents=True)
+        zero_age_file.write_bytes(b"fresh-same-second")
+        gc_zero = subprocess.run(
+            [str(KOVA), "cache", "gc", "--global-cache-dir", str(zero_age_cache),
+             "--max-bytes", "10G", "--min-free-bytes", "0", "--max-age", "0"],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(gc_zero.returncode, 0, gc_zero.stdout + gc_zero.stderr)
+        self.assertFalse(zero_age_file.exists(), "--max-age=0 must evict same-second m22-* artifacts")
 
         # 3. Size-pressure LRU eviction reclaims oldest m22-* entries first until target-bytes.
         lru_cache = self.root / "lru_cache"

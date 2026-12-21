@@ -3,7 +3,7 @@ package kova_stage1
 import std.sys.workspace.{manifest_name_checksum}
 import host_platform
 import host_cache_gc
-import host_test_runner.{host_test_truncate_utf8}
+import host_test_runner.{host_test_truncate_utf8, host_test_truncate_utf8_bytes}
 import host_project_build
 import driver_cli
 import driver_diag_agent
@@ -137,23 +137,21 @@ fn host_test_report(compiler: String, argv: DomainVec[String]) -> i64 {
         if arg == "--" { options = false }
         if !options || arg != "--json" { child = child.arg(arg) }
     }
-    let result = child.max_output_bytes(limit + 1).output() catch { return 1 }
+    let capture_limit = limit * 2 + 4
+    let result = child.max_output_bytes(capture_limit).output() catch { return 1 }
     defer result.drop()
     let error = result.stderr_str() catch { "" }
     if error != "" { let _written = stage1_stderr(error) }
-    let output = if result.stdout_len() > limit {
+    let output = if result.stdout_len() <= limit {
+        result.stdout_str() catch {
+            let mut raw = result.stdout_bytes()
+            defer raw.drop()
+            host_test_truncate_utf8_bytes(mut raw, limit)
+        }
+    } else {
         let mut raw = result.stdout_bytes()
         defer raw.drop()
-        let mut end = if raw.len() > limit { limit } else { raw.len() }
-        while end > 0 {
-            let byte = raw.at(end) ?? { 0 }
-            if (byte & 192) != 128 { break }
-            end -= 1
-        }
-        raw.set_len(end)
-        raw.to_str() catch { "" }
-    } else {
-        result.stdout_str() catch { "" }
+        host_test_truncate_utf8_bytes(mut raw, limit)
     }
     let mut diagnostics = DomainVec[AgentDiagnostic].new()
     defer diagnostics.drop()
@@ -177,7 +175,9 @@ fn host_test_report(compiler: String, argv: DomainVec[String]) -> i64 {
     let missing = DomainVec[String].new()
     defer missing.drop()
     if digests.is_empty() { missing.push("test_build_id") }
-    if result.stdout_len() > limit { missing.push("test_stdout_tail"); dropped += 1 }
+    if result.stdout_len() > limit || (result.stdout_len() > 0 && result.stdout_len() + result.stderr_len() >= capture_limit) {
+        missing.push("test_stdout_tail"); dropped += 1
+    }
     for record in records {
         if record == "" { continue }
         record_bytes += str_len(record) + 1
@@ -407,7 +407,7 @@ fn host_cache_gc_audit(fs: i64, root: String, entries: DomainVec[HostCacheEntry]
         f"\"cas_count\":{cas},\"ac_count\":{ac},\"quota_reached\":{full}}}")
 }
 
-fn host_cache_cli(args: DomainVec[String]) -> Result[i64, String] {
+pub fn host_cache_cli(args: DomainVec[String]) -> Result[i64, String] {
     let mut action = ""; let mut global = ""; let mut local = ""; let mut project = "."
     let mut ratchet_lock = ""; let mut ratchet_candidate = ""; let mut allow_additions = false
     let mut json = false; let mut size: Option[i64] = None; let mut age: Option[i64] = None
