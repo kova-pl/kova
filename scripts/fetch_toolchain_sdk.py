@@ -228,6 +228,65 @@ def validate_host_tools(dest: Path, record: dict) -> None:
             raise SdkError(f"host tools at {dest} are missing a usable {artifact}")
 
 
+def clang_version(executable: Path) -> str:
+    try:
+        completed = subprocess.run(
+            [str(executable), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError as error:
+        raise SdkError(f"cannot execute {executable}: {error}") from error
+    if completed.returncode != 0:
+        raise SdkError(f"{executable} --version failed with exit code {completed.returncode}")
+    match = re.search(r"\bversion\s+(\d+\.\d+\.\d+)", completed.stdout)
+    if match is None:
+        raise SdkError(f"cannot determine LLVM version from {executable} --version")
+    return match.group(1)
+
+
+def validate_reusable_host_tools(dest: Path, record: dict) -> None:
+    for name in ("clang", "clang++"):
+        executable = dest / "bin" / name
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise SdkError(f"reusable host tools at {dest} are missing {executable}")
+    actual = clang_version(dest / "bin" / "clang")
+    expected = record["llvm_version"]
+    if actual != expected:
+        raise SdkError(f"reusable host tools at {dest} use LLVM {actual}, expected {expected}")
+
+
+def llvm_config_version(config: Path) -> str:
+    try:
+        text = config.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise SdkError(f"cannot read LLVMConfig.cmake at {config}: {error}") from error
+    package = re.search(r'set\(LLVM_PACKAGE_VERSION\s+"([^"]+)"\)', text)
+    if package:
+        return package.group(1)
+    parts = {}
+    for name in ("MAJOR", "MINOR", "PATCH"):
+        match = re.search(rf"set\(LLVM_VERSION_{name}\s+(\d+)\)", text)
+        if match is None:
+            raise SdkError(f"LLVMConfig.cmake at {config} has no LLVM package version")
+        parts[name] = match.group(1)
+    return ".".join(parts[name] for name in ("MAJOR", "MINOR", "PATCH"))
+
+
+def validate_reusable_sdk(dest: Path, lock: dict) -> None:
+    config = dest / "lib" / "cmake" / "llvm" / "LLVMConfig.cmake"
+    libc = dest / "sysroot" / "lib" / "libc.a"
+    if not config.is_file() or not libc.is_file():
+        raise SdkError(f"reusable SDK at {dest} lacks LLVMConfig.cmake or sysroot/lib/libc.a")
+    actual = llvm_config_version(config)
+    expected = lock["llvm_version"]
+    if actual != expected:
+        raise SdkError(f"reusable SDK at {dest} uses LLVM {actual}, expected {expected}")
+
+
 def header_defines(path: Path, name: str) -> bool:
     try:
         text = path.read_text(encoding="utf-8")
@@ -629,6 +688,7 @@ def emit_github_env(
             ("CXX", dest / "bin" / "clang++"),
             ("HOST_CLANG_SHA256", host_tools["sha256"]),
             ("HOST_CLANG_VERSION", host_tools["llvm_version"]),
+            ("KOVA_HOST_TOOLS_DIR", dest),
         ]
     else:
         values = [("LLVM_ROOT", dest), ("KOVA_STATIC_TOOLCHAIN", "ON")]
@@ -647,7 +707,7 @@ def emit_github_env(
             for key, value in values:
                 normalized = str(value).replace("\\", "/")
                 stream.write(f"{key}={normalized}\n")
-    if path_file:
+    if path_file and (host_tools is not None or (dest / "bin").is_dir()):
         with path_file.open("a", encoding="utf-8") as stream:
             value = str((dest / "bin").resolve()).replace(os.sep, "/").replace("\\", "/")
             stream.write(f"{value}\n")
@@ -675,6 +735,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True, choices=sorted(TARGET_ALIASES))
     parser.add_argument("--dest")
+    parser.add_argument("--reuse-existing", type=Path)
     parser.add_argument("--lockfile", type=Path)
     parser.add_argument("--host-tools", action="store_true", help="fetch Clang tools instead of the SDK")
     parser.add_argument("--verify-only", action="store_true")
@@ -698,11 +759,24 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         env_path, path_file = github_paths(args)
 
+        selected = dest
+        if args.reuse_existing:
+            reusable = args.reuse_existing.expanduser().resolve()
+            try:
+                if args.host_tools:
+                    validate_reusable_host_tools(reusable, record)
+                else:
+                    validate_reusable_sdk(reusable, lock)
+                selected = reusable
+            except SdkError:
+                pass
+
         try:
-            if args.host_tools:
-                validate_host_tools(dest, record)
-            else:
-                validate_sdk(dest, target, lock, record)
+            if selected == dest:
+                if args.host_tools:
+                    validate_host_tools(dest, record)
+                else:
+                    validate_sdk(dest, target, lock, record)
         except SdkError:
             if args.verify_only:
                 raise
@@ -732,7 +806,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 archive.unlink(missing_ok=True)
         if args.github_env:
-            emit_github_env(dest, target, env_path, path_file, host_tools=record if args.host_tools else None)
+            emit_github_env(selected, target, env_path, path_file, host_tools=record if args.host_tools else None)
         if args.verify_only:
             package = "host tools" if args.host_tools else "SDK"
             print(f"verified {target} {package} at {dest}", file=sys.stderr)
