@@ -10,6 +10,7 @@ import stage1.kova_hir_pool.{
     HIR_NONE, HIR_TID_VOID, HIR_TID_I32, HIR_TID_I64, HIR_TID_BOOL, HIR_TID_STRING, HIR_TID_U8,
     HIR_TID_UNKNOWN, HIR_TID_ERROR,
     HIR_TY_STRUCT, HIR_TY_ENUM,
+    HIR_TSEMA_UNIQUE, HIR_TSEMA_COPY, HIR_TSEMA_USES_TPARAM,
     HIR_REF_SHARED, HIR_REF_MUT, HIR_REF_FROZEN, HIR_REF_SCOPED_MUT,
     HIR_FN_KIND_FN, HIR_FN_KIND_MUT_FN,
 }
@@ -45,6 +46,34 @@ fn inst2(pool: HirInternPool, base: u32, a0: u32, a1: u32) -> u32 {
     args.push(a0)
     args.push(a1)
     return pool.intern_generic_inst(base, args)
+}
+
+fn const_inst1(pool: HirInternPool, base: u32, value: u32) -> u32 {
+    let args = DomainVec[u32].with_capacity(1)
+    defer args.destroy()
+    args.push(value)
+    return pool.intern_generic_const_inst(base, args)
+}
+
+@test("R1 P1 generic const arguments retain their kind")
+fn test_r1_p1_generic_const_argument_kind() {
+    let pool = HirInternPool.new()
+    defer pool.destroy()
+
+    let buf_base = pool.intern_nominal(HIR_TY_STRUCT, "r1", "Buf", 100, 0, 8, 0)
+    let buf_0 = const_inst1(pool, buf_base, 0)
+    let buf_8 = const_inst1(pool, buf_base, 8)
+    assert_msg(!pool.types_compatible(buf_0, buf_8), "Buf[0] must not match Buf[8]")
+
+    let unique_tid = pool.intern_nominal(HIR_TY_STRUCT, "r1", "UniqueArg", 101, 0, 8, HIR_TSEMA_UNIQUE)
+    let generic_base = pool.intern_nominal(
+        HIR_TY_STRUCT, "r1", "Generic", 102, 0, 8,
+        HIR_TSEMA_COPY | HIR_TSEMA_USES_TPARAM,
+    )
+    let const_equal_to_type_id = const_inst1(pool, generic_base, unique_tid)
+    assert_msg(!pool.is_unique(const_equal_to_type_id), "const value equal to a TypeId must not make an instantiation unique")
+    assert_msg((pool.type_row(const_equal_to_type_id).sema_flags & HIR_TSEMA_COPY) != 0,
+        "const value equal to a TypeId must preserve Copy")
 }
 
 // ── 1. White-box: Nominal Generic Invariance, Arity, Nesting & Const Generics ─
@@ -154,10 +183,10 @@ fn test_whitebox_nominal_generic_invariance() {
     assert_msg(pool.types_compatible(outer_box_t, outer_box_i64), "Outer[Box[T]] must match Outer[Box[i64]]")
 
     // Const generic integer arguments must NOT be misclassified as HIR_TID_ERROR when >= types.len()
-    let buf_256 = inst1(pool, buf_base, 256)
-    let buf_512 = inst1(pool, buf_base, 512)
-    let buf_4 = inst1(pool, buf_base, 4)
-    let buf_8 = inst1(pool, buf_base, 8)
+    let buf_256 = const_inst1(pool, buf_base, 256)
+    let buf_512 = const_inst1(pool, buf_base, 512)
+    let buf_4 = const_inst1(pool, buf_base, 4)
+    let buf_8 = const_inst1(pool, buf_base, 8)
     let buf_n = inst1(pool, buf_base, t_param)
     assert_msg(pool.types_compatible(buf_256, buf_256), "Buf[256] must match Buf[256]")
     assert_msg(!pool.types_compatible(buf_256, buf_512), "Buf[256] must NOT match Buf[512]")
