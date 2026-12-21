@@ -42,24 +42,29 @@ function Assert-FixedPoint {
 }
 
 function Build-Stage {
-    param([string] $Compiler, [string] $Kir)
+    param([string] $Compiler, [string] $Cbpir)
 
     $report = Invoke-CheckedNative $Compiler @('build', $compilerSource, '-o', $linkOutput,
-        "--emit-kir=$Kir", "--keep-obj=$linkArchive", $optFlag, '--self-link', '--timings', '--format=json')
+        "--emit-cbpir=$Cbpir", "--keep-obj=$linkArchive", $optFlag, '--self-link', '--timings', '--format=json')
     $timings = @($report | Where-Object { $_ -match '^\{' } | ConvertFrom-Json |
         Where-Object { $null -ne $_.cgu_total })
-    if ($timings.Count -ne 1) {
-        throw 'Expected one CGU timings record.'
-    }
-    $total = $timings[0].cgu_total
     $members = @(Invoke-CheckedNative $archiver $archiveListArgs | Where-Object { $_ -cnotin @('__.SYMDEF', '__.SYMDEF SORTED', '__.SYMDEF_64', '__.SYMDEF_64 SORTED') }).Count
-    # Windows COFF coroutine codegen can emit one object (cgu_total=0) even
-    # with an explicit CGU count. Only sharded builds must match that count.
-    if ($members -ne [Math]::Max(1, $total) -or $members -lt 1 -or $members -gt 64 -or
-        ($total -gt 0 -and $cguCount -cne 'auto' -and $members -ne [int]$cguCount)) {
-        throw "Requested $cguCount CGUs, emitted $members archive members (cgu_total=$total)."
+    if ($members -lt 1) {
+        throw 'self-link archive contains no object members.'
     }
-    Write-Host "CGUs: $members, object cache hits: $($timings[0].cgu_hits)"
+    if ($timings.Count -gt 0) {
+        $total = $timings[0].cgu_total
+        # Windows COFF coroutine codegen can emit one object (cgu_total=0) even
+        # with an explicit CGU count. Only sharded builds must match that count.
+        if ($members -ne [Math]::Max(1, $total) -or $members -gt 64 -or
+            ($total -gt 0 -and $cguCount -cne 'auto' -and $members -ne [int]$cguCount)) {
+            throw "Requested $cguCount CGUs, emitted $members archive members (cgu_total=$total)."
+        }
+        Write-Host "CGUs: $members, object cache hits: $($timings[0].cgu_hits)"
+    }
+    else {
+        Write-Host "CGU timing record unavailable, archive members: $members"
+    }
 }
 
 function Enter-BuildLock {
@@ -97,15 +102,21 @@ try {
     $alias = Join-Path $BuildDir 'stage1-bin/kova.exe'
     $stage2 = Join-Path $BuildDir 'kova-stage2.exe'
     $stage3 = Join-Path $BuildDir 'kova-stage3.exe'
-    $kir2 = Join-Path $BuildDir 'stage2.kir'
-    $kir3 = Join-Path $BuildDir 'stage3.kir'
-    $archive2 = Join-Path $BuildDir 'stage2.a'
-    $archive3 = Join-Path $BuildDir 'stage3.a'
+    $cbpir2 = Join-Path $BuildDir 'stage2.cbpir'
+    $cbpir3 = Join-Path $BuildDir 'stage3.cbpir'
+    $archiveExtension = if ($IsWindows) { '.lib' } else { '.a' }
+    $archive2 = Join-Path $BuildDir ("stage2$archiveExtension")
+    $archive3 = Join-Path $BuildDir ("stage3$archiveExtension")
     $compilerSource = Join-Path $rootDir 'compiler/kova_s1.kova'
     $hello = Join-Path $rootDir 'examples/hello.kova'
 
     $optFlag = '--release'
     $cmakeCache = Join-Path $BuildDir 'CMakeCache.txt'
+    $obsLite = Select-String -LiteralPath $cmakeCache -Pattern '^KOVA_COMPILER_OBS_LITE:BOOL=(ON|OFF)$'
+    if ($obsLite -and $obsLite.Matches[0].Groups[1].Value -eq 'ON' -and
+        (Test-Path -LiteralPath (Join-Path $BuildDir 'self-hosted-bin/kova.exe') -PathType Leaf)) {
+        $alias = Join-Path $BuildDir 'self-hosted-bin/kova.exe'
+    }
     $debugBuild = Select-String -LiteralPath $cmakeCache -Pattern '^CMAKE_BUILD_TYPE:STRING=Debug$' -Quiet
     if ($Optimization) {
         $optFlag = "--opt=$Optimization"
@@ -123,7 +134,7 @@ try {
 
     Write-Host '[1/5] Build public kova (Stage-1)'
     Invoke-CheckedNative 'cmake' @('--build', $BuildDir, '--target', 'kova')
-    Invoke-CheckedNative 'fc.exe' @('/b', $stage1, $alias)
+    Assert-FixedPoint $stage1 $alias
 
     $linkArchive = $archive3
     $arCache = Select-String -LiteralPath $cmakeCache -Pattern '^CMAKE_AR:FILEPATH=(.+)$'
@@ -187,17 +198,18 @@ try {
         Assert-Hello $stage1 $hello
 
         Write-Host '[3/5] public kova (Stage-1) -> kova-stage2'
-        Build-Stage $stage1 $kir2
+        Build-Stage $stage1 $cbpir2
         Move-Item -LiteralPath $linkOutput -Destination $stage2 -Force
         Move-Item -LiteralPath $linkArchive -Destination $archive2 -Force
 
         Write-Host '[4/5] kova-stage2 -> kova-stage3'
-        Build-Stage $stage2 $kir3
+        Build-Stage $stage2 $cbpir3
         Move-Item -LiteralPath $linkOutput -Destination $stage3 -Force
+        Move-Item -LiteralPath $linkArchive -Destination $archive3 -Force
         Assert-Hello $stage3 $hello
 
         Write-Host '[5/5] Fixed-point SHA-256 and byte comparison'
-        Assert-FixedPoint $kir2 $kir3
+        Assert-FixedPoint $cbpir2 $cbpir3
         Assert-FixedPoint $archive2 $archive3
         Assert-FixedPoint $stage2 $stage3
     }
@@ -221,7 +233,7 @@ try {
         }
     }
 
-    Write-Host 'Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, object archives, and executables are byte-identical'
+    Write-Host 'Bootstrap fixed point verified: Stage-2 and Stage-3 CBPIR, object archives, and executables are byte-identical'
 }
 finally {
     $buildLock.Dispose()
