@@ -1626,6 +1626,9 @@ static void test_pir_sharding_and_threads(const char *directory)
     /* Concurrent 4-thread smoke test sharing one immutable CBPIR blob */
     pthread_t threads[4];
     pir_thread_arg args[4];
+    pthread_attr_t attr;
+    CHECK(pthread_attr_init(&attr) == 0);
+    CHECK(pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u) == 0);
     for (int i = 0; i < 4; ++i) {
         args[i].blob = blob;
         args[i].size = sz;
@@ -1634,12 +1637,13 @@ static void test_pir_sharding_and_threads(const char *directory)
         args[i].directory = directory;
         args[i].idx = i;
         args[i].ok = 0;
-        CHECK(pthread_create(&threads[i], NULL, pir_shard_worker, &args[i]) == 0);
+        CHECK(pthread_create(&threads[i], &attr, pir_shard_worker, &args[i]) == 0);
     }
     for (int i = 0; i < 4; ++i) {
         CHECK(pthread_join(threads[i], NULL) == 0);
         CHECK(args[i].ok == 1);
     }
+    CHECK(pthread_attr_destroy(&attr) == 0);
 #endif
     free(blob);
 }
