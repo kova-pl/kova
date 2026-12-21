@@ -1563,6 +1563,8 @@ static void test_vscope_record_error_null_and_zero_scope(void) {
     }
 
     keel_vthread_destroy(mgr);
+}
+
 static int count_open_fds(void) {
 #if defined(__linux__)
     const char* fd_dir = "/proc/self/fd";
