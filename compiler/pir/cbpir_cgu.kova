@@ -208,8 +208,7 @@ fn cgu_is_prunable_local(flags: u32, export_sym: u32, name: String) -> bool {
 // Keeps every root (entry, pub, package-ABI, exported, pinned, vtable target,
 // TLS destructor, non-weak_odr test fn) and transitively reachable package-local
 // WEAK_ODR helpers, pruning unreachable private/monomorphized bodies early.
-fn cbpir_compute_reachable_fns(blob: DomainBytes, fn_count: i64, entry_fn_id: u32,
-                               entry_package: bool) -> Result[DomainVec[bool], String] {
+fn cbpir_compute_reachable_fns(blob: DomainBytes, fn_count: i64, entry_fn_id: u32) -> Result[DomainVec[bool], String] {
     let reachable = DomainVec[bool].with_capacity(fn_count + 1)
     let mut i: i64 = 0
     while i < fn_count {
@@ -221,7 +220,6 @@ fn cbpir_compute_reachable_fns(blob: DomainBytes, fn_count: i64, entry_fn_id: u3
     let queue = DomainVec[i64].with_capacity(fn_count + 1)
     defer queue.drop()
 
-    let entry_package = entry_package || entry_fn_id != CBPIR_NONE
     let mut has_prunable = false
     i = 0
     while i < fn_count {
@@ -232,7 +230,7 @@ fn cbpir_compute_reachable_fns(blob: DomainBytes, fn_count: i64, entry_fn_id: u3
             let lname = cbpir_read_sym_str(blob, fd.link_sym)?
             if lname != "" { let _ = sym_to_fn.insert(lname, i) }
         }
-        if entry_package || cgu_is_prunable_local(fd.flags, fd.export_sym, name) {
+        if cgu_is_prunable_local(fd.flags, fd.export_sym, name) {
             has_prunable = true
         } else {
             if !reachable.index_get(i) {
@@ -252,24 +250,22 @@ fn cbpir_compute_reachable_fns(blob: DomainBytes, fn_count: i64, entry_fn_id: u3
     if !has_prunable {
         return Ok(reachable)
     }
-    if !entry_package {
-        i = 0
-        while i < fn_count {
-            let fd = cbpir_read_func(blob, cgu_u32(i))?
-            if (fd.flags & CBPIR_FN_SL_ENTRY) != 0 {
-                let name = cbpir_read_sym_str(blob, fd.name_sym)?
-                let base = cgu_strip_sl_suffix(name)
-                if base != "" {
-                    if let Some(pid) = sym_to_fn.get(base) {
-                        if pid < fn_count && !reachable.index_get(pid) {
-                            let _ = reachable.set(pid, true)
-                            queue.push(pid)
-                        }
+    i = 0
+    while i < fn_count {
+        let fd = cbpir_read_func(blob, cgu_u32(i))?
+        if (fd.flags & CBPIR_FN_SL_ENTRY) != 0 {
+            let name = cbpir_read_sym_str(blob, fd.name_sym)?
+            let base = cgu_strip_sl_suffix(name)
+            if base != "" {
+                if let Some(pid) = sym_to_fn.get(base) {
+                    if pid < fn_count && !reachable.index_get(pid) {
+                        let _ = reachable.set(pid, true)
+                        queue.push(pid)
                     }
                 }
             }
-            i += 1
         }
+        i += 1
     }
     if entry_fn_id != CBPIR_NONE {
         let eid = builtin.to[i64](entry_fn_id)
@@ -526,7 +522,7 @@ fn cgu_wp_resolve_sym_from_pkg(p: i64, s: String, pkg_sym_to_fn: DomainVec[Domai
 
 // Whole-program cross-package reachability closure over a set of validated CBPIR v1 blobs.
 // Seeds from entry package `main`/`entry_fn_id` (plus all test roots when `is_test_mode`),
-// retains exports from dependency packages, and propagates transitively across package boundaries.
+// all `@export` and `PINNED` functions, and propagates transitively across package boundaries.
 // On first activation of any package, preserves every `CBPIR_GLOBAL_VTABLE` target method,
 // TLS destructor, and orphan `$sl_*` coroutine entry so emitted shard-0 tables never dangle.
 pub fn cbpir_compute_whole_program_reachability(blobs: DomainVec[DomainBytes],
@@ -708,7 +704,7 @@ pub fn cbpir_compute_whole_program_reachability(blobs: DomainVec[DomainBytes],
                 let is_root =
                     (is_entry && (name == "main" || name == "keel_vthread_entry" ||
                                   name == "keel_vthread_entry$sl_init" || is_test_mode)) ||
-                    (!is_entry && fd.export_sym != CBPIR_NONE)
+                    fd.export_sym != CBPIR_NONE
                 if is_root {
                     cgu_wp_enqueue(p, fi, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
                 }
@@ -718,14 +714,22 @@ pub fn cbpir_compute_whole_program_reachability(blobs: DomainVec[DomainBytes],
         p += 1
     }
 
-    // Fail-safe: if no roots were discovered, retry the selected entry function.
+    // Fail-safe: if no roots were discovered (unusual entry package without explicit main),
+    // seed all defined functions in entry packages so we never emit an empty program.
     if q_pkg.len() == 0 {
         p = 0
         while p < pkg_count {
             if p < is_entry_flags.len() && is_entry_flags.index_get(p) {
-                let entry_id = pkg_entry_ids.index_get(p)
-                if entry_id != CBPIR_NONE {
-                    cgu_wp_enqueue(p, builtin.to[i64](entry_id), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                let blob = blobs.index_get(p)
+                let fn_count = pkg_fn_counts.index_get(p)
+                let mut fi: i64 = 0
+                while fi < fn_count {
+                    let fd = cbpir_read_func(blob, cgu_u32(fi))?
+                    if (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED | CBPIR_FN_TLS_CELL)) == 0 &&
+                       fd.pod_index != CBPIR_NONE {
+                        cgu_wp_enqueue(p, fi, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                    }
+                    fi += 1
                 }
             }
             p += 1
@@ -1112,12 +1116,11 @@ fn cbpir_partition_cgus_with_mask(blob: DomainBytes, max_cgus: i64, options: Cbp
 // - Shard 0 always owns `entry_fn_id` (if defined) and sets `defines_vtables = true`.
 // - Every other shard sets `defines_vtables = false` (matching M18-B `KEEL_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES`).
 // - Every shard's `fn_ids` vector is sorted ascending by `FuncId`, with zero duplicates.
-pub fn cbpir_partition_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguOptions,
-                            entry_package: bool) -> Result[DomainVec[CbpirCguShard], String] {
+pub fn cbpir_partition_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguOptions) -> Result[DomainVec[CbpirCguShard], String] {
     let hdr = cbpir_validate_blob(blob)?
     let fn_dir = cbpir_read_section_dir(blob, 6)?
     let fn_count = builtin.bitcast[i64](fn_dir.count)
-    let reachable = cbpir_compute_reachable_fns(blob, fn_count, hdr.entry_fn_id, entry_package)?
+    let reachable = cbpir_compute_reachable_fns(blob, fn_count, hdr.entry_fn_id)?
     defer reachable.drop()
     return cbpir_partition_cgus_with_mask(blob, max_cgus, options, reachable)
 }
@@ -1222,7 +1225,7 @@ pub fn cbpir_auto_cgus_blob(blob: DomainBytes, release: bool) -> i64 {
 pub fn cbpir_partition_backend_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguOptions,
                                       fingerprint: String, fn_cache_keys: DomainVec[String],
                                       fn_invalidated: DomainVec[bool]) -> Result[DomainVec[CbpirBackendShard], String] {
-    let raw = cbpir_partition_cgus(blob, max_cgus, options, false)?
+    let raw = cbpir_partition_cgus(blob, max_cgus, options)?
     let count = raw.len()
     let has_coro = cbpir_blob_has_coro(blob)
     let out = DomainVec[CbpirBackendShard].with_capacity(count)
