@@ -517,3 +517,175 @@ fn test_zero_minimum_quantifiers_over_alternatives_preserve_left_branch_priority
     assert(anchored_alt.is_match("abab"))
     assert(!anchored_alt.is_match("ababa"))
 }
+
+@test("embedded NUL bytes preserve full length for find find_at find_all and anchors")
+fn test_embedded_nul_bytes_preserve_full_length_for_find_find_at_find_all_and_anchors() {
+    let short_text = "a\0b12\0c34"
+    assert_eq(short_text.as_bytes().len(), 9)
+
+    let Some(move digits) = compile_expected("\\d+") else { return }
+    defer digits.drop()
+    assert(digits.is_match(short_text))
+    assert_span(digits.find(short_text), 3, 5, "12")
+    assert_span(digits.find_at(short_text, 5), 7, 9, "34")
+
+    let hits = digits.find_all(short_text)
+    defer hits.drop()
+    assert_eq(hits.len(), 2)
+    assert_span(Some(hits[0]), 3, 5, "12")
+    assert_span(Some(hits[1]), 7, 9, "34")
+
+    // Pattern matching across and on embedded NUL bytes.
+    let Some(move span_nul) = compile_expected("a.b") else { return }
+    defer span_nul.drop()
+    let found_nul = span_nul.find(short_text)
+    assert_span(found_nul, 0, 3, "a\0b")
+    match found_nul {
+        Some(value) => assert_eq(value.text.as_bytes().len(), 3),
+        None => assert_msg(false, "expected match across NUL"),
+    }
+
+    let Some(move literal_nul) = compile_expected("\0") else { return }
+    defer literal_nul.drop()
+    let nul_hits = literal_nul.find_all(short_text)
+    defer nul_hits.drop()
+    assert_eq(nul_hits.len(), 2)
+    assert_span(Some(nul_hits[0]), 1, 2, "\0")
+    assert_span(Some(nul_hits[1]), 5, 6, "\0")
+    let first_nul = nul_hits[0]
+    assert_eq(first_nul.text.as_bytes().len(), 1)
+
+    // End anchor must match at the true byte length after embedded NUL.
+    let Some(move end_rx) = compile_expected("34$") else { return }
+    defer end_rx.drop()
+    assert_span(end_rx.find(short_text), 7, 9, "34")
+
+    let Some(move before_nul_end) = compile_expected("a$") else { return }
+    defer before_nul_end.drop()
+    assert_absent(before_nul_end.find(short_text))
+
+    // Long heap-allocated string (> 23 bytes) with embedded NULs.
+    let long_prefix = repeat("x", 32)
+    let long_text = long_prefix + "\0é42\0" + repeat("y", 32) + "99"
+    assert_eq(long_text.as_bytes().len(), 72)
+    let long_hits = digits.find_all(long_text)
+    defer long_hits.drop()
+    assert_eq(long_hits.len(), 2)
+    assert_span(Some(long_hits[0]), 35, 37, "42")
+    assert_span(Some(long_hits[1]), 70, 72, "99")
+}
+
+@test("replace and replace_all preserve embedded NUL in input and replacement")
+fn test_replace_and_replace_all_preserve_embedded_nul_in_input_and_replacement() {
+    let Some(move digits) = compile_expected("\\d+") else { return }
+    defer digits.drop()
+
+    let input = "pre\0" + "12" + "\0mid\0" + "34" + "\0post"
+    assert_eq(input.as_bytes().len(), 18)
+
+    let once = digits.replace(input, "X\0Y")
+    let expected_once = "pre\0X\0Y\0mid\0" + "34" + "\0post"
+    assert_eq(once.as_bytes().len(), expected_once.as_bytes().len())
+    assert_eq(once, expected_once)
+
+    let all = digits.replace_all(input, "X\0Y")
+    let expected_all = "pre\0X\0Y\0mid\0X\0Y\0post"
+    assert_eq(all.as_bytes().len(), expected_all.as_bytes().len())
+    assert_eq(all, expected_all)
+
+    // Replacing a match that contains NUL itself.
+    let Some(move nul_rx) = compile_expected("\0") else { return }
+    defer nul_rx.drop()
+    let rep_once = nul_rx.replace("a\0b\0c", "|")
+    assert_eq(rep_once, "a|b\0c")
+    assert_eq(rep_once.as_bytes().len(), 5)
+    let rep_all = nul_rx.replace_all("a\0b\0c", "|")
+    assert_eq(rep_all, "a|b|c")
+    assert_eq(rep_all.as_bytes().len(), 5)
+}
+
+@test("split preserves embedded NUL fields and advances zero-width matches across NUL")
+fn test_split_preserves_embedded_nul_fields_and_advances_zero_width_matches_across_nul() {
+    let Some(move comma) = compile_expected(",") else { return }
+    defer comma.drop()
+
+    let fields = comma.split("a\0b,c\0,é\0💡")
+    defer fields.drop()
+    assert_eq(fields.len(), 3)
+    let f0 = fields[0]
+    let f1 = fields[1]
+    let f2 = fields[2]
+    assert_eq(Some(f0), Some("a\0b"))
+    assert_eq(f0.as_bytes().len(), 3)
+    assert_eq(Some(f1), Some("c\0"))
+    assert_eq(f1.as_bytes().len(), 2)
+    assert_eq(Some(f2), Some("é\0💡"))
+    assert_eq(f2.as_bytes().len(), 7)
+
+    let Some(move nul_sep) = compile_expected("\0") else { return }
+    defer nul_sep.drop()
+    let nul_fields = nul_sep.split("\0a\0\0é\0")
+    defer nul_fields.drop()
+    assert_eq(nul_fields.len(), 5)
+    assert_eq(Some(nul_fields[0]), Some(""))
+    assert_eq(Some(nul_fields[1]), Some("a"))
+    assert_eq(Some(nul_fields[2]), Some(""))
+    assert_eq(Some(nul_fields[3]), Some("é"))
+    assert_eq(Some(nul_fields[4]), Some(""))
+
+    let Some(move empty_rx) = compile_expected("()") else { return }
+    defer empty_rx.drop()
+    let zw_fields = empty_rx.split("a\0é")
+    defer zw_fields.drop()
+    assert_eq(zw_fields.len(), 5)
+    let zw2 = zw_fields[2]
+    assert_eq(Some(zw_fields[0]), Some(""))
+    assert_eq(Some(zw_fields[1]), Some("a"))
+    assert_eq(Some(zw2), Some("\0"))
+    assert_eq(zw2.as_bytes().len(), 1)
+    assert_eq(Some(zw_fields[3]), Some("é"))
+    assert_eq(Some(zw_fields[4]), Some(""))
+}
+
+@test("reused state sets handle batch matching and lookahead epoch collisions")
+fn test_reused_state_sets_handle_batch_matching_and_lookahead_epoch_collisions() {
+    // Earlier start keeps scanning past a later match; subsequent find_all iterations
+    // must not collide with seen epochs left by the longer scan.
+    let Some(move lookahead) = compile_expected("a.*c|b") else { return }
+    defer lookahead.drop()
+    let hits = lookahead.find_all("axxbxxbxx!")
+    defer hits.drop()
+    assert_eq(hits.len(), 2)
+    assert_span(Some(hits[0]), 3, 4, "b")
+    assert_span(Some(hits[1]), 6, 7, "b")
+
+    // Adjacent 1-byte matches where next start == previous end.
+    let Some(move single_a) = compile_expected("a") else { return }
+    defer single_a.drop()
+    let adj_a = single_a.find_all(repeat("a", 64))
+    defer adj_a.drop()
+    assert_eq(adj_a.len(), 64)
+    assert_span(Some(adj_a[0]), 0, 1, "a")
+    assert_span(Some(adj_a[63]), 63, 64, "a")
+
+    // Long text batch matching with a large NFA to verify state set reuse.
+    let Some(move batch_rx) = compile_expected("(?:foo|bar|baz)[0-9]{2,4}|(?:qux){1,8}") else { return }
+    defer batch_rx.drop()
+    let chunk = "foo123-bar45-baz6789-quxqux;"
+    let count = 400
+    let long_input = repeat(chunk, count)
+    let batch_hits = batch_rx.find_all(long_input)
+    defer batch_hits.drop()
+    assert_eq(batch_hits.len(), count * 4)
+    assert_span(Some(batch_hits[0]), 0, 6, "foo123")
+    assert_span(Some(batch_hits[1]), 7, 12, "bar45")
+    assert_span(Some(batch_hits[2]), 13, 20, "baz6789")
+    assert_span(Some(batch_hits[3]), 21, 27, "quxqux")
+    let last_base = (count - 1) * chunk.as_bytes().len()
+    assert_span(Some(batch_hits[count * 4 - 1]), last_base + 21, last_base + 27, "quxqux")
+
+    let replaced = batch_rx.replace_all(long_input, "OK")
+    let expected_chunk = "OK-OK-OK-OK;"
+    assert_eq(replaced.as_bytes().len(), count * expected_chunk.as_bytes().len())
+    assert_eq(replaced, repeat(expected_chunk, count))
+}

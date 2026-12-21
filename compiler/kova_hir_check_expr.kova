@@ -1194,10 +1194,37 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             let (val_e, st1) = check_expr(arena, stream_opt, hir, ctx, st, val_ast, exp_elem)
             let elem_ty = hir.exprs.index_get(hir_i64(val_e)).type_id
             let mut rep_count: u32 = 0
-            if let Some(cv) = hir_eval_const_int(arena, ctx, cnt_ast) {
-                if cv >= 0 { rep_count = hir_u32(cv) }
-            } else if is_exp_arr {
-                rep_count = exp_row.second
+            let cnt_span = if cnt_ast != AST_NONE { arena.node(cnt_ast).span } else { node.span }
+            let cnt_res = hir_eval_const_int_checked(arena, ctx, cnt_ast)
+            if cnt_res.status == HIR_CONST_EVAL_OK {
+                if cnt_res.value < 0 {
+                    hir.diags.error("E0202", cnt_span, "array repeat count cannot be negative")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
+                }
+                if cnt_res.value >= HIR_CONST_ARRAY_LEN_LIMIT {
+                    hir.diags.error("E0202", cnt_span, "array repeat count exceeds maximum supported length (2147483647)")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
+                }
+                rep_count = hir_u32(cnt_res.value)
+            } else if cnt_res.status == HIR_CONST_EVAL_INVALID {
+                hir.diags.error("E0202", cnt_res.span, cnt_res.message)
+                return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
+            } else {
+                let mut resolved_param = false
+                if cnt_ast != AST_NONE && arena.node(cnt_ast).kind == AST_EXPR_IDENT {
+                    let cname = arena.str_at(arena.node(cnt_ast).data0)
+                    if let Some(tp_tid) = st1.tparams.get(cname) {
+                        let tp_row = hir.pool.type_row(tp_tid)
+                        if tp_row.kind == HIR_TY_PARAM {
+                            rep_count = 2147483648 | tp_row.first
+                            resolved_param = true
+                        }
+                    }
+                }
+                if !resolved_param && is_exp_arr {
+                    hir.diags.error("E0202", cnt_span, "array repeat count must be a constant or const parameter")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
+                }
             }
             let arr_ty = hir.pool.intern_array(elem_ty, rep_count)
             let elems = DomainVec[u32].with_capacity(2)

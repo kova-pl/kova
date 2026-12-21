@@ -141,19 +141,24 @@ pub fn hir_parse_int_literal(raw: String) -> Option[i64] {
         else if c1 == 111 || c1 == 79 { base = 8; i = 2 }
         else if c1 == 98 || c1 == 66 { base = 2; i = 2 }
     }
+    let u64_max: u64 = builtin.bitcast[u64](-1)
     let mut acc: u64 = 0
     let mut digits: i64 = 0
     while i < n {
         let ch = str_at(raw, i)
         if ch == 95 { i += 1; continue } // '_'
         // Stop at type suffix like `i64` / `u32` / `u64` / `usize`
-        if base == 10 && (ch == 105 || ch == 117) { break }
+        if ch == 105 || ch == 117 { break }
         let mut d: i64 = -1
         if ch >= 48 && ch <= 57 { d = ch - 48 }
         else if ch >= 97 && ch <= 102 && base == 16 { d = 10 + (ch - 97) }
         else if ch >= 65 && ch <= 70 && base == 16 { d = 10 + (ch - 65) }
         if d < 0 || builtin.bitcast[u64](d) >= base { return None }
-        acc = acc.wrapping_mul(base).wrapping_add(builtin.bitcast[u64](d))
+        let du = builtin.bitcast[u64](d)
+        if acc > u64_max / base { return None }
+        let prod = acc * base
+        if du > u64_max - prod { return None }
+        acc = prod + du
         digits += 1
         i += 1
     }
@@ -645,6 +650,7 @@ pub const HIR_CONST_EVAL_INVALID: u8 = 2
 
 pub const HIR_CONST_EVAL_MAX_DEPTH: i64 = 256
 pub const HIR_CONST_EVAL_MAX_STEPS: i64 = 4096
+pub const HIR_CONST_ARRAY_LEN_LIMIT: i64 = 2147483648
 
 const HIR_CONST_I64_MAX: i64 = 9223372036854775807
 const HIR_CONST_I64_MIN: i64 = -9223372036854775807 - 1
@@ -777,7 +783,7 @@ pub fn hir_eval_const_int_checked(arena: AstArena, ctx: HirResolveContext, node_
                     values.push(v)
                     continue
                 }
-                return hir_const_eval_unfoldable()
+                return hir_const_eval_invalid(node.span, "integer literal overflows 64-bit integer range")
             }
             if node.kind == AST_EXPR_BOOL {
                 values.push(if node.flags != 0 { 1 } else { 0 })
@@ -1172,11 +1178,47 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
     return HIR_TID_UNKNOWN
 }
 
+pub fn hir_validate_and_intern_const_arg(hir: TypedHir, span: AstSpan, value: i64) -> TypeId {
+    if value < 0 {
+        hir.diags.error("E0202", span, "const generic argument cannot be negative")
+        return HIR_TID_ERROR
+    }
+    if value >= HIR_CONST_ARRAY_LEN_LIMIT {
+        hir.diags.error("E0202", span, "const generic argument exceeds maximum supported value (2147483647)")
+        return HIR_TID_ERROR
+    }
+    let dec = hir_fmt_i64(value)
+    return hir.pool.intern_type_param("$const$" + dec, hir_u32(value))
+}
+
+fn hir_resolve_const_type_arg(arena: AstArena, hir: TypedHir, ctx: HirResolveContext,
+                              tparams: DomainMap[String, u32], an: AstNode) -> TypeId {
+    if an.data0 != AST_NONE && arena.node(an.data0).kind == AST_EXPR_IDENT {
+        let cname = arena.str_at(arena.node(an.data0).data0)
+        if let Some(tp_tid) = tparams.get(cname) {
+            return tp_tid
+        }
+    }
+    let ce = hir_eval_const_int_checked(arena, ctx, an.data0)
+    if ce.status == HIR_CONST_EVAL_OK {
+        return hir_validate_and_intern_const_arg(hir, an.span, ce.value)
+    }
+    if ce.status == HIR_CONST_EVAL_INVALID {
+        hir.diags.error("E0202", ce.span, ce.message)
+        return HIR_TID_ERROR
+    }
+    hir.diags.error("E0202", an.span, "const generic argument must be a compile-time constant integer")
+    return HIR_TID_ERROR
+}
+
 pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir, ctx: HirResolveContext,
                             tparams: DomainMap[String, u32], self_ty: TypeId, node_id: u32) -> TypeId {
     if node_id == AST_NONE { return HIR_TID_VOID }
     let node = arena.node(node_id)
     if node.kind == AST_ERROR_TYPE { return HIR_TID_ERROR }
+    if node.kind == AST_TYPE_CONST_ARG {
+        return hir_resolve_const_type_arg(arena, hir, ctx, tparams, node)
+    }
 
     if node.kind == AST_TYPE_NAMED {
         let raw_name = arena.str_at(node.data0)
@@ -1251,18 +1293,19 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
                 let a_id = arena.extra_at(hir_u32(arg_start + i))
                 let an = arena.node(a_id)
                 if an.kind == AST_TYPE_CONST_ARG {
-                    let ce = hir_eval_const_int_checked(arena, ctx, an.data0)
-                    if ce.status == HIR_CONST_EVAL_OK {
-                        let value = hir_u32(ce.value)
-                        args.push(hir.pool.intern_type_param("$const$" + hir_fmt_u32(value), value))
-                    } else if ce.status == HIR_CONST_EVAL_INVALID {
-                        hir.diags.error("E0202", ce.span, ce.message)
-                        args.push(hir.pool.intern_type_param("$const$0", 0))
-                    } else {
-                        args.push(hir.pool.intern_type_param("$const$0", 0))
-                    }
+                    args.push(hir_resolve_const_type_arg(arena, hir, ctx, tparams, an))
                 } else if an.kind == AST_TYPE_ASSOC_BIND {
                     args.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tparams, self_ty, an.data1))
+                } else if an.kind == AST_TYPE_NAMED && hir_i64(an.data2) == 0 &&
+                          !str_eq(arena.str_at(an.data0), "Self") &&
+                          !tparams.contains(arena.str_at(an.data0)) &&
+                          hir.pool.lookup_primitive(arena.str_at(an.data0)) == HIR_NONE &&
+                          !ctx.alias_by_name.contains(arena.str_at(an.data0)) &&
+                          !ctx.type_by_name.contains(arena.str_at(an.data0)) &&
+                          ctx.const_ints.contains(arena.str_at(an.data0)) {
+                    let cname = arena.str_at(an.data0)
+                    let cv = ctx.const_ints.get(cname) ?? 0
+                    args.push(hir_validate_and_intern_const_arg(hir, an.span, cv))
                 } else {
                     args.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tparams, self_ty, a_id))
                 }
@@ -1301,14 +1344,23 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
             }
         }
         let len_res = hir_eval_const_int_checked(arena, ctx, node.data1)
-        let mut len_val: i64 = 0
+        let len_span = if node.data1 != AST_NONE { arena.node(node.data1).span } else { node.span }
         if len_res.status == HIR_CONST_EVAL_OK {
-            len_val = len_res.value
+            if len_res.value < 0 {
+                hir.diags.error("E0202", len_span, "array length cannot be negative")
+                return HIR_TID_ERROR
+            }
+            if len_res.value >= HIR_CONST_ARRAY_LEN_LIMIT {
+                hir.diags.error("E0202", len_span, "array length exceeds maximum supported length (2147483647)")
+                return HIR_TID_ERROR
+            }
+            return hir.pool.intern_array(elem, hir_u32(len_res.value))
         } else if len_res.status == HIR_CONST_EVAL_INVALID {
             hir.diags.error("E0202", len_res.span, len_res.message)
+            return HIR_TID_ERROR
         }
-        let count: u32 = if len_val < 0 { 0 } else { hir_u32(len_val) }
-        return hir.pool.intern_array(elem, count)
+        hir.diags.error("E0202", len_span, "array length must be a constant or const parameter")
+        return HIR_TID_ERROR
     }
 
     if node.kind == AST_TYPE_REF {

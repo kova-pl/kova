@@ -1,0 +1,175 @@
+//! Regression tests for LZ1 decompression UTF-8 validation and boundary checks (R35 F7 / PR-07).
+
+package tests.std_compress.r35_lz1_text_validation_test
+
+import std.bytes.bytesize.{ByteSize}
+import std.compress
+import std.text.{Buf, byte_len, byte_slice}
+
+fn expect_ok(res: Result[String, CompressErr], expected: String) -> void {
+    match res {
+        Ok(actual) => {
+            assert_eq(actual, expected)
+        },
+        Err(_) => {
+            assert_msg(false, "expected Ok from lz_decompress_bounded")
+        },
+    }
+}
+
+fn expect_err(res: Result[String, CompressErr], expected: CompressErr) -> void {
+    match res {
+        Ok(_) => {
+            assert_msg(false, "expected Err from lz_decompress_bounded")
+        },
+        Err(actual) => {
+            assert(actual == expected)
+        },
+    }
+}
+
+fn repeated(text: String, doublings: i64) -> String {
+    let mut result = text
+    let mut i = 0
+    while i < doublings {
+        result = result + result
+        i += 1
+    }
+    return result
+}
+
+// Build a deterministic non-repetitive ASCII prefix with no 4-byte repeats in
+// any 255-byte window so lz_compress emits full 127-byte raw literals.
+fn non_repeating_ascii(length: i64) -> String {
+    let alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+,-./:;<=>?@[]^_`{|}~"
+    let base = byte_len(alphabet)
+    let mut out = Buf.new()
+    defer out.drop()
+    let mut state: i64 = 17
+    let mut i = 0
+    while i < length {
+        state = (state * 1103515245 + 12345) & 2147483647
+        let idx = (state >> 16) % base
+        out.write_str(byte_slice(alphabet, idx, idx + 1)) catch { assert_eq(0, 1) }
+        i += 1
+    }
+    return out.finish()
+}
+
+@test("lz1 rejects invalid utf-8 formed by backreference and embedded nul bytes")
+fn lz1_invalid_utf8_and_nul() -> void {
+    // "€" is 3 UTF-8 bytes (0xE2 0x82 0xAC); tag 0x80 distance 0x01 repeats 0xAC 4 times.
+    expect_err(lz_decompress_bounded("LZ103€8001", ByteSize.b(16)), CompressErr.InvalidText)
+    // Embedded NUL bytes must be rejected as InvalidText.
+    expect_err(lz_decompress_bounded("LZ101\0", ByteSize.b(16)), CompressErr.InvalidText)
+    expect_err(lz_decompress_bounded("LZ103a\0b", ByteSize.b(16)), CompressErr.InvalidText)
+}
+
+@test("lz1 rejects malformed truncated utf-8 literal token")
+fn lz1_malformed_split_literal_non_hex_tail() -> void {
+    // Tag 01 consumes only 0xE2; remaining 0x82 0xAC are not valid hex tag bytes.
+    expect_err(lz_decompress_bounded("LZ101€", ByteSize.b(16)), CompressErr.Malformed)
+}
+
+@test("lz1 accepts valid multibyte literal, overlapping repeat, and max 255 distance")
+fn lz1_valid_multibyte_overlap_and_max_distance() -> void {
+    expect_ok(lz_decompress_bounded("LZ103€", ByteSize.b(16)), "€")
+    expect_ok(lz_decompress_bounded("LZ101a8001", ByteSize.b(5)), "aaaaa")
+    // Distance-2 overlapping backreference: "ab" + 5 bytes at dist 2 => "abababa"
+    expect_ok(lz_decompress_bounded("LZ102ab8102", ByteSize.b(7)), "abababa")
+    // Multibyte UTF-8 split across two adjacent literal tokens must validate as a whole.
+    let split_euro = "LZ101" + byte_slice("€", 0, 1) + "02" + byte_slice("€", 1, 3)
+    expect_ok(lz_decompress_bounded(split_euro, ByteSize.b(3)), "€")
+    // Exact maximum backward distance (255 bytes = 0xff) after >255 bytes of output.
+    let prefix = "WXYZ" + non_repeating_ascii(251)
+    assert_eq(byte_len(prefix), 255)
+    let blob_255 = "LZ1" + "7f" + byte_slice(prefix, 0, 127) + "7f" + byte_slice(prefix, 127, 254) + "01" + byte_slice(prefix, 254, 255) + "80ff"
+    expect_ok(lz_decompress_bounded(blob_255, ByteSize.b(259)), prefix + "WXYZ")
+}
+
+@test("lz1 empty payload succeeds at zero output quota")
+fn lz1_empty_zero_quota() -> void {
+    expect_ok(lz_decompress_bounded("LZ1", ByteSize.b(0)), "")
+    expect_ok(lz_decompress_bounded(lz_compress(""), ByteSize.b(0)), "")
+}
+
+@test("lz1 rejects invalid zero distance, out-of-history distance, and truncated tokens")
+fn lz1_malformed_distances_and_truncations() -> void {
+    // Zero distance
+    expect_err(lz_decompress_bounded("LZ101a8000", ByteSize.b(64)), CompressErr.Malformed)
+    // Distance exceeds empty history (forward copy)
+    expect_err(lz_decompress_bounded("LZ18001", ByteSize.b(64)), CompressErr.Malformed)
+    // Distance exceeds available history length (history is 2 bytes, distance is 3)
+    expect_err(lz_decompress_bounded("LZ102ab8003", ByteSize.b(64)), CompressErr.Malformed)
+    // Truncated literal payload
+    expect_err(lz_decompress_bounded("LZ104abc", ByteSize.b(64)), CompressErr.Malformed)
+    // Truncated tag (only 1 byte left)
+    expect_err(lz_decompress_bounded("LZ10", ByteSize.b(64)), CompressErr.Malformed)
+    // Truncated backreference (missing distance bytes)
+    expect_err(lz_decompress_bounded("LZ101a80", ByteSize.b(64)), CompressErr.Malformed)
+    // Truncated backreference (only 1 hex digit for distance)
+    expect_err(lz_decompress_bounded("LZ101a800", ByteSize.b(64)), CompressErr.Malformed)
+    // Zero tag / invalid hex tag / invalid hex distance / bad magic
+    expect_err(lz_decompress_bounded("LZ100", ByteSize.b(64)), CompressErr.Malformed)
+    expect_err(lz_decompress_bounded("LZ1zz", ByteSize.b(64)), CompressErr.Malformed)
+    expect_err(lz_decompress_bounded("LZ101a80zz", ByteSize.b(64)), CompressErr.Malformed)
+    expect_err(lz_decompress_bounded("BAD01a", ByteSize.b(64)), CompressErr.Malformed)
+}
+
+@test("lz1 enforces exact byte output quota and rejects one byte short")
+fn lz1_quota_boundaries() -> void {
+    // Exact quota succeeds
+    expect_ok(lz_decompress_bounded("LZ103€", ByteSize.b(3)), "€")
+    expect_ok(lz_decompress_bounded("LZ101a8001", ByteSize.b(5)), "aaaaa")
+    // One byte short fails with QuotaExceeded
+    expect_err(lz_decompress_bounded("LZ103€", ByteSize.b(2)), CompressErr.QuotaExceeded)
+    expect_err(lz_decompress_bounded("LZ101a8001", ByteSize.b(4)), CompressErr.QuotaExceeded)
+    expect_err(lz_decompress_bounded("LZ101a", ByteSize.b(0)), CompressErr.QuotaExceeded)
+}
+
+@test("lz1 round-trips chinese and emoji text and preserves historical resilience behavior")
+fn lz1_chinese_emoji_and_historical_roundtrip() -> void {
+    let cjk_emoji = repeated("你好世界🚀🔥压缩测试🎉注文 ready\n", 5)
+    let encoded_cjk = lz_compress(cjk_emoji)
+    let cjk_len = builtin.lossy_to[u64](byte_len(cjk_emoji))
+    expect_ok(lz_decompress_bounded(encoded_cjk, ByteSize.b(cjk_len)), cjk_emoji)
+    expect_err(lz_decompress_bounded(encoded_cjk, ByteSize.b(cjk_len - 1)), CompressErr.QuotaExceeded)
+
+    // Historical resilience demo parity (tests/fixtures/std_resilience_demo.kova:67-80)
+    let data = repeated("{\"level\":\"info\",\"message\":\"注文 ready\"}\n", 8)
+    let encoded = lz_compress(data)
+    assert(byte_len(encoded) < byte_len(data) / 5)
+    let data_len = builtin.lossy_to[u64](byte_len(data))
+    expect_ok(lz_decompress_bounded(encoded, ByteSize.b(data_len)), data)
+    expect_err(lz_decompress_bounded(encoded, ByteSize.b(data_len - 1)), CompressErr.QuotaExceeded)
+}
+
+@test("lz1 round-trips utf-8 crossing 127-byte literal boundary and 4096-byte chunk boundary")
+fn lz1_utf8_across_127_and_4096_boundaries() -> void {
+    // 126 non-repeating ASCII bytes + 3-byte "€" forces the 127-byte literal split mid-character.
+    let cross_127_euro = non_repeating_ascii(126) + "€" + "tail-after-127"
+    let enc_127_euro = lz_compress(cross_127_euro)
+    assert_eq(byte_slice(enc_127_euro, 3, 5), "7f")
+    let len_127_euro = builtin.lossy_to[u64](byte_len(cross_127_euro))
+    expect_ok(lz_decompress_bounded(enc_127_euro, ByteSize.b(len_127_euro)), cross_127_euro)
+
+    // 125 non-repeating ASCII bytes + 4-byte emoji "🚀" also crosses the 127-byte literal boundary.
+    let cross_127_emoji = non_repeating_ascii(125) + "🚀" + "end"
+    let enc_127_emoji = lz_compress(cross_127_emoji)
+    assert_eq(byte_slice(enc_127_emoji, 3, 5), "7f")
+    let len_127_emoji = builtin.lossy_to[u64](byte_len(cross_127_emoji))
+    expect_ok(lz_decompress_bounded(enc_127_emoji, ByteSize.b(len_127_emoji)), cross_127_emoji)
+
+    // 4095 bytes + 3-byte "€" crosses the 4096-byte encoder chunk boundary.
+    let cross_4096_euro = repeated("a", 11) + non_repeating_ascii(2047) + "€" + "after-4096"
+    assert_eq(byte_len(repeated("a", 11)) + 2047, 4095)
+    let enc_4096_euro = lz_compress(cross_4096_euro)
+    let len_4096_euro = builtin.lossy_to[u64](byte_len(cross_4096_euro))
+    expect_ok(lz_decompress_bounded(enc_4096_euro, ByteSize.b(len_4096_euro)), cross_4096_euro)
+
+    // 4094 bytes + 4-byte emoji "🚀" also crosses the 4096-byte encoder chunk boundary.
+    let cross_4096_emoji = repeated("b", 11) + non_repeating_ascii(2046) + "🚀" + "中文尾"
+    let enc_4096_emoji = lz_compress(cross_4096_emoji)
+    let len_4096_emoji = builtin.lossy_to[u64](byte_len(cross_4096_emoji))
+    expect_ok(lz_decompress_bounded(enc_4096_emoji, ByteSize.b(len_4096_emoji)), cross_4096_emoji)
+}

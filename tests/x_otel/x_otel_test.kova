@@ -1,0 +1,399 @@
+//! Comprehensive unit tests for `x.otel` (KOV-1607):
+//! - W3C TraceContext + TaskEnvelope64 bridge
+//! - Relative Deadline TTL (`kova-deadline-ttl-ms` / `grpc-timeout`) & clock-skew immunity
+//! - OTLP/HTTP JSON batch exporter + dual-track anti-explosion guard (positive & negative)
+//! - Prometheus exporter + high-cardinality label rejection (positive & negative)
+//! - K8s `/startupz`, `/readyz`, `/livez` state machine & HTTP adapter
+//! - Open-Loop SLO Goodput harness & `/readyz` + `Draining` zero-drop verification
+
+package tests.x_otel.x_otel_test
+
+import rt.obs.task_context.{TaskEnvelope64, task_envelope_empty}
+import std.bytes.{Bytes}
+import std.http.{HttpRequest}
+import std.obs.trace.{TraceContextErr}
+import std.text.{contains}
+import x.otel.{
+    DeadlineErr,
+    GovernanceMode,
+    LifecyclePhase,
+    OTLP_SPAN_KIND_SERVER,
+    OTLP_STATUS_OK,
+    OtlpBatchExporter,
+    OtlpExportErr,
+    ProbeStateMachine,
+    PromErr,
+    PromExporter,
+    PromMetricKind,
+    SpanGranularity,
+    WorkloadProfile,
+    decode_grpc_timeout,
+    decode_kova_deadline_ttl_ms,
+    default_deadline_policy,
+    default_slo_scenario,
+    encode_grpc_timeout,
+    encode_kova_deadline_ttl_ms,
+    envelope_with_deadline,
+    extract_deadline_from_headers,
+    extract_w3c_from_headers,
+    format_drain_report_json,
+    format_slo_ab_report_json,
+    format_span_id_hex,
+    format_trace_id_hex,
+    generate_open_loop_arrivals_us,
+    handle_k8s_probe_http,
+    inject_deadline_headers,
+    inject_w3c_headers,
+    is_trace_sampled,
+    otlp_span_from_envelope,
+    otlp_span_with_attrs,
+    run_graceful_drain_verification,
+    run_open_loop_slo_bench,
+    run_slo_ab_comparison,
+    w3c_apply_to_envelope,
+    w3c_format_traceparent,
+    w3c_format_tracestate,
+    w3c_from_envelope,
+    w3c_parse_traceparent,
+    w3c_spawn_child,
+}
+
+@test("W3C traceparent/tracestate round-trip with TaskEnvelope64 and HTTP headers")
+fn test_w3c_trace_context_and_envelope() {
+    let raw_headers = "Host: ai-gateway.svc\r\nTraceParent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nTraceState: kova=stageb, vendor1=ok \r\n"
+    let ctx = extract_w3c_from_headers(raw_headers) catch {
+        assert_msg(false, "valid W3C headers must parse")
+        return
+    }
+    assert(is_trace_sampled(ctx.parent))
+    assert(format_trace_id_hex(ctx.parent.trace_id_hi, ctx.parent.trace_id_lo) == "4bf92f3577b34da6a3ce929d0e0e4736")
+    assert(format_span_id_hex(ctx.parent.span_id) == "00f067aa0ba902b7")
+    assert(w3c_format_tracestate(ctx.state) == "kova=stageb,vendor1=ok")
+
+    // Apply to TaskEnvelope64 preserving retry_budget_ptr and workload_id.
+    let mut base = task_envelope_empty()
+    base.retry_budget_ptr = 0xdeadbeef
+    base.workload_id = 42
+    let env = w3c_apply_to_envelope(ctx, base)
+    assert(env.trace_id_hi == ctx.parent.trace_id_hi)
+    assert(env.trace_id_lo == ctx.parent.trace_id_lo)
+    assert(env.span_id == ctx.parent.span_id)
+    assert(env.retry_budget_ptr == 0xdeadbeef)
+    assert(env.workload_id == 42)
+
+    // Spawn child envelope: same 128-bit trace_id, new 64-bit span_id, shared retry_budget_ptr.
+    let (child_env, child_ctx) = w3c_spawn_child(ctx, env, 999, 0x1122334455667788) catch {
+        assert_msg(false, "child spawn must succeed")
+        return
+    }
+    assert(child_env.trace_id_hi == env.trace_id_hi)
+    assert(child_env.trace_id_lo == env.trace_id_lo)
+    assert(child_env.span_id == 0x1122334455667788)
+    assert(child_env.retry_budget_ptr == 0xdeadbeef)
+
+    let injected = inject_w3c_headers(child_ctx) catch {
+        assert_msg(false, "inject must succeed")
+        return
+    }
+    assert(contains(injected, "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-1122334455667788-01\r\n"))
+    assert(contains(injected, "tracestate: kova=stageb,vendor1=ok\r\n"))
+
+    // Round-trip from envelope back to W3C context.
+    let rt_ctx = w3c_from_envelope(child_env, true, "kova=v051") catch {
+        assert_msg(false, "w3c_from_envelope must succeed")
+        return
+    }
+    let tp_str = w3c_format_traceparent(rt_ctx.parent) catch {
+        assert_msg(false, "format must succeed")
+        return
+    }
+    assert(tp_str == "00-4bf92f3577b34da6a3ce929d0e0e4736-1122334455667788-01")
+
+    // Negative: all-zero trace_id or span_id must be rejected.
+    let bad_tp = w3c_parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+    let rejected_zero = match bad_tp {
+        Err(TraceContextErr.InvalidTraceparent) => true,
+        _ => false,
+    }
+    assert(rejected_zero)
+}
+
+@test("Relative Deadline TTL headers are clock-skew immune and handle expiry/negative/saturation")
+fn test_relative_deadline_ttl_propagation() {
+    let mut policy = default_deadline_policy()
+    policy.max_ttl_ns = 60000000000 // 60s cap
+
+    // Host A monotonic clock = 9_000_000_000_000 ns, deadline = +1500 ms.
+    let host_a_now: u64 = 9000000000000
+    let host_a_deadline: u64 = host_a_now + 1500000000
+    let kova_hdr = encode_kova_deadline_ttl_ms(host_a_deadline, host_a_now, policy) catch {
+        assert_msg(false, "encode kova-deadline-ttl-ms failed")
+        return
+    }
+    assert(kova_hdr == "1500")
+
+    let grpc_hdr = encode_grpc_timeout(host_a_deadline, host_a_now, policy) catch {
+        assert_msg(false, "encode grpc-timeout failed")
+        return
+    }
+    assert(grpc_hdr == "1500m")
+
+    // Host B has a completely unrelated monotonic clock (50_000_000 ns) — clock-skew immune!
+    let host_b_now: u64 = 50000000
+    let b_budget = decode_kova_deadline_ttl_ms(kova_hdr, host_b_now, policy) catch {
+        assert_msg(false, "decode on host B failed")
+        return
+    }
+    assert(b_budget.remaining_ns == 1500000000)
+    assert(b_budget.local_deadline_mono_ns == host_b_now + 1500000000)
+    assert(!b_budget.saturated)
+
+    let grpc_budget = decode_grpc_timeout("2S", host_b_now, policy) catch {
+        assert_msg(false, "decode grpc 2S failed")
+        return
+    }
+    assert(grpc_budget.remaining_ns == 2000000000)
+    assert(grpc_budget.local_deadline_mono_ns == host_b_now + 2000000000)
+
+    // Expired deadline on sender must return Err(DeadlineErr.Expired).
+    let exp_res = encode_kova_deadline_ttl_ms(host_a_now - 10, host_a_now, policy)
+    let is_expired = match exp_res {
+        Err(DeadlineErr.Expired) => true,
+        _ => false,
+    }
+    assert(is_expired)
+
+    // Negative TTL header must be rejected with NegativeTtl.
+    let neg_res = decode_kova_deadline_ttl_ms("-250", host_b_now, policy)
+    let is_neg = match neg_res {
+        Err(DeadlineErr.NegativeTtl) => true,
+        _ => false,
+    }
+    assert(is_neg)
+
+    // Zero TTL header must be treated as Expired.
+    let zero_res = decode_grpc_timeout("0m", host_b_now, policy)
+    let is_zero_exp = match zero_res {
+        Err(DeadlineErr.Expired) => true,
+        _ => false,
+    }
+    assert(is_zero_exp)
+
+    // Saturation: 999999 ms exceeds 60s policy cap -> clamped & saturated = true.
+    let sat_budget = decode_kova_deadline_ttl_ms("999999", host_b_now, policy) catch {
+        assert_msg(false, "saturation decode failed")
+        return
+    }
+    assert(sat_budget.saturated)
+    assert(sat_budget.remaining_ns == 60000000000)
+
+    // Header inject + extract + TaskEnvelope64 tightening (never extends stricter deadline).
+    let wire = inject_deadline_headers(host_a_deadline, host_a_now, policy) catch {
+        assert_msg(false, "inject_deadline_headers failed")
+        return
+    }
+    let ext = extract_deadline_from_headers(wire, host_b_now, policy) catch {
+        assert_msg(false, "extract_deadline_from_headers failed")
+        return
+    }
+    let mut env = task_envelope_empty()
+    env.deadline_mono_ns = host_b_now + 500000000 // stricter 500ms
+    let tightened = envelope_with_deadline(env, ext.local_deadline_mono_ns)
+    assert(tightened.deadline_mono_ns == host_b_now + 500000000)
+}
+
+@test("OTLP/HTTP JSON batch exporter encodes coarse spans and blocks 1:1 suspend/alloc spans")
+fn test_otlp_dual_track_and_json_export() {
+    let mut exp = OtlpBatchExporter.new("ai-gateway", "0.5.1", "prod", 8)
+
+    let mut env = task_envelope_empty()
+    env.trace_id_hi = 0x4bf92f3577b34da6
+    env.trace_id_lo = 0xa3ce929d0e0e4736
+    env.span_id = 0x00f067aa0ba902b7
+
+    // Positive: coarse HTTP boundary span succeeds.
+    let raw_span = otlp_span_from_envelope(
+        env,
+        0,
+        "POST /v1/chat/completions",
+        OTLP_SPAN_KIND_SERVER,
+        1734240000000000000,
+        1734240000018000000,
+        OTLP_STATUS_OK,
+        "",
+        SpanGranularity.HttpBoundary,
+    )
+    let span = otlp_span_with_attrs(raw_span, "http.method", "POST", "http.route", "/v1/chat/completions", "", "")
+    let ok_rec = exp.record_span(span)
+    assert(match ok_rec { Ok(_) => true, Err(_) => false })
+    assert(exp.pending_len() == 1)
+
+    // Negative 1: 1:1 TaskSuspend must be rejected!
+    let bad_suspend = otlp_span_from_envelope(
+        env, 0, "task.suspend", OTLP_SPAN_KIND_SERVER, 1, 2, OTLP_STATUS_OK, "", SpanGranularity.TaskSuspend,
+    )
+    let r_susp = exp.record_span(bad_suspend)
+    assert(match r_susp { Err(OtlpExportErr.ForbiddenFineGrainedSpan) => true, _ => false })
+
+    // Negative 2: 1:1 HeapAlloc must be rejected!
+    let bad_alloc = otlp_span_from_envelope(
+        env, 0, "heap.alloc", OTLP_SPAN_KIND_SERVER, 1, 2, OTLP_STATUS_OK, "", SpanGranularity.HeapAlloc,
+    )
+    let r_alloc = exp.record_span(bad_alloc)
+    assert(match r_alloc { Err(OtlpExportErr.ForbiddenFineGrainedSpan) => true, _ => false })
+
+    // Negative 3: 1:1 SchedulerTick must be rejected!
+    let bad_tick = otlp_span_from_envelope(
+        env, 0, "sched.tick", OTLP_SPAN_KIND_SERVER, 1, 2, OTLP_STATUS_OK, "", SpanGranularity.SchedulerTick,
+    )
+    let r_tick = exp.record_span(bad_tick)
+    assert(match r_tick { Err(OtlpExportErr.ForbiddenFineGrainedSpan) => true, _ => false })
+    assert(exp.dropped_fine_grained == 3)
+
+    // Take OTLP/HTTP JSON batch and verify structure.
+    let json = exp.take_batch_json() catch {
+        assert_msg(false, "take_batch_json failed")
+        return
+    }
+    assert(contains(json, "\"resourceSpans\""))
+    assert(contains(json, "\"service.name\""))
+    assert(contains(json, "\"ai-gateway\""))
+    assert(contains(json, "\"4bf92f3577b34da6a3ce929d0e0e4736\""))
+    assert(contains(json, "\"00f067aa0ba902b7\""))
+    assert(contains(json, "\"POST /v1/chat/completions\""))
+    assert(exp.pending_len() == 0)
+    assert(exp.exported_spans == 1)
+}
+
+@test("Prometheus exporter allows low-cardinality labels and rejects task_id/trace_id/span_id")
+fn test_prometheus_cardinality_guard() {
+    let mut prom = PromExporter.new(4)
+
+    // Positive: low-cardinality service/route/status_class labels succeed.
+    let r1 = prom.record_metric(
+        "kova_slo_goodput_total",
+        "Total requests meeting SLO",
+        PromMetricKind.Counter,
+        "workload", "ai_gateway",
+        "status_class", "2xx",
+        42,
+    )
+    assert(match r1 { Ok(_) => true, Err(_) => false })
+    let r2 = prom.set_gauge("kova_admission_inflight", "Current inflight requests", "service", "ai-gateway", 12)
+    assert(match r2 { Ok(_) => true, Err(_) => false })
+
+    // Negative: high-cardinality labels MUST be blocked!
+    let b1 = prom.inc_counter("kova_req_total", "bad", "task_id", "task-12345", 1)
+    assert(match b1 { Err(PromErr.ForbiddenHighCardinalityLabel) => true, _ => false })
+
+    let b2 = prom.inc_counter("kova_req_total", "bad", "trace_id", "4bf92f3577b34da6a3ce929d0e0e4736", 1)
+    assert(match b2 { Err(PromErr.ForbiddenHighCardinalityLabel) => true, _ => false })
+
+    let b3 = prom.inc_counter("kova_req_total", "bad", "TRACE_ID", "4bf92f3577b34da6a3ce929d0e0e4736", 1)
+    assert(match b3 { Err(PromErr.ForbiddenHighCardinalityLabel) => true, _ => false })
+
+    let b4 = prom.inc_counter("kova_req_total", "bad", "span_id", "00f067aa0ba902b7", 1)
+    assert(match b4 { Err(PromErr.ForbiddenHighCardinalityLabel) => true, _ => false })
+
+    let b5 = prom.inc_counter("kova_req_total", "bad", "request_id", "req-999", 1)
+    assert(match b5 { Err(PromErr.ForbiddenHighCardinalityLabel) => true, _ => false })
+
+    assert(prom.rejected_high_cardinality == 5)
+    assert(prom.series_count() == 2)
+
+    let text = prom.render_text_exposition()
+    assert(contains(text, "# TYPE kova_slo_goodput_total counter"))
+    assert(contains(text, "kova_slo_goodput_total{workload=\"ai_gateway\",status_class=\"2xx\"} 42"))
+    assert(contains(text, "kova_admission_inflight{service=\"ai-gateway\"} 12"))
+    assert(!contains(text, "task_id"))
+    assert(!contains(text, "trace_id"))
+}
+
+@test("K8s probes enforce startupz, readyz admission/draining, and livez scheduler-only liveness")
+fn test_k8s_probes_and_http_adapter() {
+    let mut now: u64 = 1000000000
+    let mut sm = ProbeStateMachine.new(2, 3, 5000000000, now)
+
+    // Before startup completes: /startupz = 503, /readyz = 503, /livez = 200.
+    assert(sm.check_startupz().http_status == 503)
+    assert(sm.check_readyz().http_status == 503)
+    assert(sm.check_livez(now).http_status == 200)
+
+    sm.mark_started(now)
+    assert(sm.check_startupz().http_status == 200)
+    assert(sm.check_readyz().http_status == 200)
+
+    // Downstream outage must NOT fail /livez (prevents cascading restart storms).
+    sm.set_downstream_degraded(true)
+    assert(sm.check_livez(now).http_status == 200)
+
+    // Admission saturation flips /readyz to 503 while /livez remains 200.
+    assert(sm.try_admit_request())
+    assert(sm.try_admit_request())
+    assert(!sm.try_admit_request())
+    assert(sm.check_readyz().http_status == 503)
+    assert(sm.check_livez(now).http_status == 200)
+
+    // HTTP adapter check for /readyz and /livez.
+    let req_ready = HttpRequest { method: "GET", path: "/readyz", query: "", headers: "", body: Bytes.new() }
+    let resp_ready = match handle_k8s_probe_http(sm, move req_ready, now) {
+        Some(r) => r,
+        None => {
+            assert_msg(false, "/readyz must match")
+            return
+        }
+    }
+    assert(resp_ready.status == 503)
+    let ready_body = resp_ready.body_text() catch { "" }
+    assert(contains(ready_body, "\"admission_saturated\""))
+
+    // Complete 1 request -> /readyz recovers to 200.
+    sm.complete_request()
+    assert(sm.check_readyz().http_status == 200)
+
+    // Enter Draining -> /readyz = 503 immediately, /livez = 200, complete last inflight -> drain_complete.
+    sm.begin_drain(now + 1000)
+    assert(sm.check_readyz().http_status == 503)
+    assert(sm.check_livez(now + 1000).http_status == 200)
+    assert(!sm.is_drain_complete())
+    sm.complete_request()
+    assert(sm.is_drain_complete())
+
+    // Genuine scheduler stall (3 consecutive ticks with no completion and pending work) -> /livez = 503.
+    sm.record_scheduler_heartbeat(1, 5, 1000000, now + 2000)
+    sm.record_scheduler_heartbeat(1, 5, 2000000, now + 3000)
+    sm.record_scheduler_heartbeat(1, 5, 3000000, now + 4000)
+    assert(sm.check_livez(now + 4000).http_status == 503)
+}
+
+@test("Open-Loop SLO Goodput harness eliminates Coordinated Omission and validates R2/R3 gains")
+fn test_open_loop_slo_and_graceful_drain() {
+    let cfg = default_slo_scenario(WorkloadProfile.AiGateway)
+    let arrivals = generate_open_loop_arrivals_us(cfg)
+    // Open-loop arrivals are strictly monotonically increasing and independent of server latency.
+    assert(arrivals.len() > 2000)
+    assert(arrivals.index_get(1) > arrivals.index_get(0))
+
+    let ab = run_slo_ab_comparison(cfg)
+    assert(ab.r1.coordinated_omission_free)
+    assert(ab.r2_r3.coordinated_omission_free)
+    // Runtime-sunk governance (R2/R3) must improve SLO Goodput, lower p99, and recover faster.
+    assert(ab.r2_r3.slo_goodput_rps > ab.r1.slo_goodput_rps)
+    assert(ab.r2_r3.overload_recovery_time_ms <= ab.r1.overload_recovery_time_ms)
+    assert(ab.r2_r3.p99_latency_ms < ab.r1.p99_latency_ms)
+
+    let ab_json = format_slo_ab_report_json(ab)
+    assert(contains(ab_json, "\"kova-stage-b-slo-goodput-v1\""))
+    assert(contains(ab_json, "\"open_loop\""))
+
+    // Verify /readyz + Draining zero-drop graceful scale-down.
+    let drain = run_graceful_drain_verification(64, 20)
+    assert(drain.zero_drop_verified)
+    assert(drain.dropped_inflight == 0)
+    assert(drain.completed_inflight == 64)
+    assert(drain.readyz_before_drain == 200)
+    assert(drain.readyz_during_drain == 503)
+    assert(drain.livez_during_drain == 200)
+    let drain_json = format_drain_report_json(drain)
+    assert(contains(drain_json, "\"zero_drop_verified\":true"))
+}
