@@ -13,6 +13,8 @@ const UTF8_DEC = new TextDecoder("utf-8", { fatal: true });
 
 export { layout, bindHost };
 
+let nextHandleTableId = 1;
+
 function combinePrimaryAndCleanupError(primaryErr, cleanupErr) {
   const primaryMsg =
     primaryErr && typeof primaryErr === "object" && "message" in primaryErr
@@ -45,10 +47,14 @@ export class HandleScope {
     this.handles = this;
   }
 
-  insertOwned(resource, disposer = null) {
+  _assertActive() {
     if (this._disposed) {
       throw new KovaTrapError("disposed_call_scope");
     }
+  }
+
+  insertOwned(resource, disposer = null) {
+    this._assertActive();
     return this._table._insertOwnedWithScope(
       resource,
       disposer,
@@ -63,9 +69,7 @@ export class HandleScope {
   }
 
   registerCallback(fn) {
-    if (this._disposed) {
-      throw new KovaTrapError("disposed_call_scope");
-    }
+    this._assertActive();
     return this._table._registerCallbackWithScope(
       fn,
       this.revision,
@@ -75,10 +79,12 @@ export class HandleScope {
   }
 
   resolve(handle) {
+    this._assertActive();
     return this._table.resolve(handle);
   }
 
   dispose(handle) {
+    this._assertActive();
     return this._table.dispose(handle);
   }
 
@@ -87,6 +93,7 @@ export class HandleScope {
   }
 
   invokeCallback(id, ...args) {
+    this._assertActive();
     return this._table.invokeCallback(id, ...args);
   }
 
@@ -106,6 +113,7 @@ export class HandleScope {
 export class GenerationHandleTable {
   constructor(instanceId, initialRevision = 0) {
     this.instanceId = instanceId >>> 0;
+    this.tableId = nextHandleTableId++;
     this.slots = new Map();
     this.callbacks = new Map();
     this.callbackMeta = new Map();
@@ -169,7 +177,7 @@ export class GenerationHandleTable {
       ownerScope,
       committed,
     });
-    return Object.freeze({ instanceId: this.instanceId, slot, generation });
+    return Object.freeze({ instanceId: this.instanceId, tableId: this.tableId, slot, generation });
   }
 
   insertOwned(resource, disposer = null, ownerRevision = undefined) {
@@ -200,6 +208,9 @@ export class GenerationHandleTable {
     if (!handle || handle.instanceId !== this.instanceId) {
       throw new KovaTrapError("invalid_handle_instance");
     }
+    if (handle.tableId !== this.tableId) {
+      throw new KovaTrapError("stale_or_disposed_handle");
+    }
     const entry = this.slots.get(handle.slot);
     if (!entry || !entry.alive || entry.generation !== handle.generation) {
       throw new KovaTrapError("stale_or_disposed_handle");
@@ -209,7 +220,13 @@ export class GenerationHandleTable {
 
   dispose(handle) {
     const entry = this.slots.get(handle?.slot);
-    if (!entry || !entry.alive || entry.generation !== handle.generation || handle.instanceId !== this.instanceId) {
+    if (
+      !entry ||
+      !entry.alive ||
+      entry.generation !== handle.generation ||
+      handle.instanceId !== this.instanceId ||
+      handle.tableId !== this.tableId
+    ) {
       throw new KovaTrapError("stale_or_disposed_handle");
     }
     entry.alive = false;
@@ -489,12 +506,12 @@ export class RevisionFencedBridge {
 
   async runSuspendableCall(expectedRevision, abortSignal, loaderOrKernelFn, fallbackConfig = null) {
     const primaryScope = this.handles.createScope(expectedRevision);
-    this.handles.adoptUnscopedForRevision(expectedRevision, primaryScope.scopeId);
 
     if (abortSignal?.aborted) {
       primaryScope.rollback();
       return Err("cancelled_before_start");
     }
+    this.handles.adoptUnscopedForRevision(expectedRevision, primaryScope.scopeId);
     if (expectedRevision !== this.currentRevision) {
       primaryScope.rollback();
       return Err("stale_revision_suppressed");
