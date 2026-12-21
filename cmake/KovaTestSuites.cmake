@@ -894,16 +894,13 @@ set(_keel_http_frame_object "${CMAKE_CURRENT_BINARY_DIR}/http_frame${CMAKE_C_OUT
 set(_keel_http_frame_library "${CMAKE_CURRENT_BINARY_DIR}/http_frame${CMAKE_SHARED_LIBRARY_SUFFIX}")
 keel_source_path(_keel_http_frame "${CMAKE_CURRENT_SOURCE_DIR}/tests/rt_c99/http_frame")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_keel_http_frame}")
-file(READ "${_keel_http_frame}" _keel_http_frame_source)
-# The native fixture only exercises the scanner. Load that module directly.
-string(REPLACE "import std.http.{http_wire_frame_length}" "import std.http.scan.{http_wire_frame_length}"
-    _keel_http_frame_source "${_keel_http_frame_source}")
-set(_keel_http_frame_fixture "${CMAKE_CURRENT_BINARY_DIR}/http-frame-test/http_frame.kova")
-file(CONFIGURE OUTPUT "${_keel_http_frame_fixture}" CONTENT "${_keel_http_frame_source}" @ONLY)
+set(_keel_http_frame_fixture "${_keel_http_frame}")
 add_custom_command(
     OUTPUT "${_keel_http_frame_object}"
     BYPRODUCTS "${_keel_http_frame_library}"
-    COMMAND "${CMAKE_COMMAND}" -E env "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    COMMAND "${CMAKE_COMMAND}" -E env
+        "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+        "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
         "${_keel_public_exe}" build "${_keel_http_frame_fixture}"
         --shared --release "--keep-obj=${_keel_http_frame_object}" -o "${_keel_http_frame_library}"
     DEPENDS kova "${_keel_stage1_exe}"
