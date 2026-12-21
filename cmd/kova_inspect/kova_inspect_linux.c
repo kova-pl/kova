@@ -21,6 +21,55 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+typedef struct {
+    keel_obs_shm_fatal_v1_t fatal;
+    keel_obs_shm_lock_edge_t edges[KEEL_OBS_MAX_LOCK_EDGES];
+    uint64_t carrier_tasks[KEEL_OBS_MAX_CARRIERS];
+    uint64_t carrier_zero_to[KEEL_OBS_MAX_CARRIERS];
+    uint64_t carrier_empty_wake[KEEL_OBS_MAX_CARRIERS];
+    uint64_t carrier_since_ns[KEEL_OBS_MAX_CARRIERS];
+    uint32_t carrier_site[KEEL_OBS_MAX_CARRIERS];
+    uint32_t carrier_active[KEEL_OBS_MAX_CARRIERS];
+    uint32_t restart_gen;
+    uint64_t write_cursor;
+    uint64_t dropped_events;
+    uint64_t alloc_active;
+    uint64_t alloc_resident;
+    uint64_t alloc_frag;
+    uint64_t offheap_gap;
+    uint32_t carrier_count;
+    uint32_t lock_edge_count;
+    uint32_t host_pressure_valid;
+    uint32_t psi_cpu_bps;
+    uint64_t nivcsw_delta;
+} inspect_snapshot_t;
+
+static inline void load_fatal_relaxed(const keel_obs_shm_fatal_v1_t* src,
+                                      keel_obs_shm_fatal_v1_t* dst) {
+    dst->valid = __atomic_load_n(&src->valid, __ATOMIC_RELAXED);
+    dst->trap_kind = __atomic_load_n(&src->trap_kind, __ATOMIC_RELAXED);
+    dst->site_id = __atomic_load_n(&src->site_id, __ATOMIC_RELAXED);
+    dst->restart_gen = __atomic_load_n(&src->restart_gen, __ATOMIC_RELAXED);
+    dst->mono_ns = __atomic_load_n(&src->mono_ns, __ATOMIC_RELAXED);
+    dst->task_id_gen = __atomic_load_n(&src->task_id_gen, __ATOMIC_RELAXED);
+    dst->lhs_val = __atomic_load_n(&src->lhs_val, __ATOMIC_RELAXED);
+    dst->rhs_val = __atomic_load_n(&src->rhs_val, __ATOMIC_RELAXED);
+    dst->build_id_fold32 = __atomic_load_n(&src->build_id_fold32, __ATOMIC_RELAXED);
+    dst->active_site_id = __atomic_load_n(&src->active_site_id, __ATOMIC_RELAXED);
+    dst->chaos_seed = __atomic_load_n(&src->chaos_seed, __ATOMIC_RELAXED);
+    dst->transcript_hash = __atomic_load_n(&src->transcript_hash, __ATOMIC_RELAXED);
+}
+
+static inline void load_lock_edge_relaxed(const keel_obs_shm_lock_edge_t* src,
+                                          keel_obs_shm_lock_edge_t* dst) {
+    dst->valid = __atomic_load_n(&src->valid, __ATOMIC_RELAXED);
+    dst->resource_id = __atomic_load_n(&src->resource_id, __ATOMIC_RELAXED);
+    dst->hold_site_id = __atomic_load_n(&src->hold_site_id, __ATOMIC_RELAXED);
+    dst->wait_site_id = __atomic_load_n(&src->wait_site_id, __ATOMIC_RELAXED);
+    dst->owner_task_id_gen = __atomic_load_n(&src->owner_task_id_gen, __ATOMIC_RELAXED);
+    dst->waiter_task_id_gen = __atomic_load_n(&src->waiter_task_id_gen, __ATOMIC_RELAXED);
+}
+
 static int detect_lock_cycle(const keel_obs_shm_lock_edge_t* edges, uint32_t count,
                              bool* out_self_reentrant, uint32_t* out_primary_site,
                              uint64_t* out_cycle_tasks, uint32_t* out_cycle_resources) {
@@ -137,59 +186,48 @@ int main(int argc, char** argv) {
     const bool has_boot = boot != NULL;
     const keel_boot_contract_header_v1_t boot_snap = has_boot ? *boot : (keel_boot_contract_header_v1_t){0};
     const uint32_t wire_version = hdr->version;
-    keel_obs_shm_fatal_v1_t fatal_snap = {0};
-    keel_obs_shm_lock_edge_t edges_snap[KEEL_OBS_MAX_LOCK_EDGES];
-    uint64_t carrier_tasks[KEEL_OBS_MAX_CARRIERS];
-    uint64_t carrier_zero_to[KEEL_OBS_MAX_CARRIERS];
-    uint64_t carrier_empty_wake[KEEL_OBS_MAX_CARRIERS];
-    uint64_t carrier_since_ns[KEEL_OBS_MAX_CARRIERS];
-    uint32_t carrier_site[KEEL_OBS_MAX_CARRIERS];
-    uint32_t carrier_active[KEEL_OBS_MAX_CARRIERS];
-
+    inspect_snapshot_t snap = {0};
     bool seqlock_ok = false;
-    uint32_t restart_gen = 0u;
-    uint64_t write_cursor = 0u;
-    uint64_t dropped_events = 0u;
-    uint64_t alloc_active = 0u;
-    uint64_t alloc_resident = 0u;
-    uint64_t alloc_frag = 0u;
-    uint64_t offheap_gap = 0u;
-    uint32_t carrier_count = 0u;
-    uint32_t lock_edge_count = 0u;
-    uint32_t host_pressure_valid = 0u;
-    uint32_t psi_cpu_bps = 0u;
-    uint64_t nivcsw_delta = 0u;
 
     for (int attempt = 0; attempt < 16; ++attempt) {
         uint64_t s1 = atomic_load_explicit(&hdr->seqlock, memory_order_acquire);
         if ((s1 & 1ULL) != 0ULL) continue; /* odd seqlock -> writer mid-update (torn) */
 
-        restart_gen = hdr->restart_gen;
-        write_cursor = atomic_load_explicit(&hdr->write_cursor, memory_order_acquire);
-        dropped_events = atomic_load_explicit(&hdr->dropped_events, memory_order_acquire);
-        alloc_active = atomic_load_explicit(&hdr->allocator_active_bytes, memory_order_relaxed);
-        alloc_resident = atomic_load_explicit(&hdr->allocator_resident_bytes, memory_order_relaxed);
-        alloc_frag = atomic_load_explicit(&hdr->allocator_fragmentation_bytes, memory_order_acquire);
-        offheap_gap = atomic_load_explicit(&hdr->unattributed_offheap_gap_bytes, memory_order_relaxed);
-        host_pressure_valid = hdr->host_pressure_valid;
-        psi_cpu_bps = hdr->psi_cpu_some_bps;
-        nivcsw_delta = hdr->ru_nivcsw_delta;
-        carrier_count = hdr->carrier_count <= KEEL_OBS_MAX_CARRIERS ? hdr->carrier_count : KEEL_OBS_MAX_CARRIERS;
-        lock_edge_count = hdr->lock_edge_count <= KEEL_OBS_MAX_LOCK_EDGES ? hdr->lock_edge_count : KEEL_OBS_MAX_LOCK_EDGES;
-        fatal_snap = hdr->fatal_packet;
-        memcpy(edges_snap, hdr->lock_edges, sizeof(edges_snap));
+        inspect_snapshot_t cand = {0};
+        cand.restart_gen = __atomic_load_n(&hdr->restart_gen, __ATOMIC_RELAXED);
+        cand.write_cursor = atomic_load_explicit(&hdr->write_cursor, memory_order_relaxed);
+        cand.dropped_events = atomic_load_explicit(&hdr->dropped_events, memory_order_relaxed);
+        cand.alloc_active = atomic_load_explicit(&hdr->allocator_active_bytes, memory_order_relaxed);
+        cand.alloc_resident = atomic_load_explicit(&hdr->allocator_resident_bytes, memory_order_relaxed);
+        cand.alloc_frag = atomic_load_explicit(&hdr->allocator_fragmentation_bytes, memory_order_relaxed);
+        cand.offheap_gap = atomic_load_explicit(&hdr->unattributed_offheap_gap_bytes, memory_order_relaxed);
+        cand.host_pressure_valid = __atomic_load_n(&hdr->host_pressure_valid, __ATOMIC_RELAXED);
+        cand.psi_cpu_bps = __atomic_load_n(&hdr->psi_cpu_some_bps, __ATOMIC_RELAXED);
+        cand.nivcsw_delta = __atomic_load_n(&hdr->ru_nivcsw_delta, __ATOMIC_RELAXED);
 
-        for (uint32_t c = 0; c < carrier_count; ++c) {
-            carrier_since_ns[c] = atomic_load_explicit(&hdr->carriers[c].running_since_mono_ns, memory_order_acquire);
-            carrier_tasks[c] = atomic_load_explicit(&hdr->carriers[c].tasks_polled_total, memory_order_relaxed);
-            carrier_zero_to[c] = atomic_load_explicit(&hdr->carriers[c].io_poll_zero_timeout_total, memory_order_relaxed);
-            carrier_empty_wake[c] = atomic_load_explicit(&hdr->carriers[c].io_poll_empty_wake_total, memory_order_relaxed);
-            carrier_site[c] = atomic_load_explicit(&hdr->carriers[c].last_site_id, memory_order_relaxed);
-            carrier_active[c] = atomic_load_explicit(&hdr->carriers[c].active_state, memory_order_acquire);
+        uint32_t raw_carrier_count = __atomic_load_n(&hdr->carrier_count, __ATOMIC_RELAXED);
+        cand.carrier_count = raw_carrier_count <= KEEL_OBS_MAX_CARRIERS ? raw_carrier_count : KEEL_OBS_MAX_CARRIERS;
+        uint32_t raw_lock_edge_count = __atomic_load_n(&hdr->lock_edge_count, __ATOMIC_RELAXED);
+        cand.lock_edge_count = raw_lock_edge_count <= KEEL_OBS_MAX_LOCK_EDGES ? raw_lock_edge_count : KEEL_OBS_MAX_LOCK_EDGES;
+
+        load_fatal_relaxed(&hdr->fatal_packet, &cand.fatal);
+        for (uint32_t i = 0; i < cand.lock_edge_count; ++i) {
+            load_lock_edge_relaxed(&hdr->lock_edges[i], &cand.edges[i]);
         }
 
-        uint64_t s2 = atomic_load_explicit(&hdr->seqlock, memory_order_acquire);
-        if (s1 == s2) {
+        for (uint32_t c = 0; c < cand.carrier_count; ++c) {
+            cand.carrier_since_ns[c] = atomic_load_explicit(&hdr->carriers[c].running_since_mono_ns, memory_order_relaxed);
+            cand.carrier_tasks[c] = atomic_load_explicit(&hdr->carriers[c].tasks_polled_total, memory_order_relaxed);
+            cand.carrier_zero_to[c] = atomic_load_explicit(&hdr->carriers[c].io_poll_zero_timeout_total, memory_order_relaxed);
+            cand.carrier_empty_wake[c] = atomic_load_explicit(&hdr->carriers[c].io_poll_empty_wake_total, memory_order_relaxed);
+            cand.carrier_site[c] = atomic_load_explicit(&hdr->carriers[c].last_site_id, memory_order_relaxed);
+            cand.carrier_active[c] = atomic_load_explicit(&hdr->carriers[c].active_state, memory_order_relaxed);
+        }
+
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t s2 = atomic_load_explicit(&hdr->seqlock, memory_order_relaxed);
+        if (s1 == s2 && (!cand.fatal.valid || cand.fatal.restart_gen == cand.restart_gen)) {
+            snap = cand;
             seqlock_ok = true;
             break;
         }
@@ -197,12 +235,12 @@ int main(int argc, char** argv) {
 
     munmap((void*)map_ptr, (size_t)st.st_size);
 
-    bool has_carriers = carrier_count > 0u;
-    bool has_locks = lock_edge_count > 0u;
-    bool has_fatal = fatal_snap.valid != 0u;
+    bool has_carriers = snap.carrier_count > 0u;
+    bool has_locks = snap.lock_edge_count > 0u;
+    bool has_fatal = snap.fatal.valid != 0u;
     /* If ring overflow wiped events AND there is no direct state snapshot (no fatal, no locks, no carriers), refuse guessing! */
     bool decisive_intact = seqlock_ok && (has_fatal || has_locks || has_carriers) &&
-                           !(dropped_events > 0u && !has_fatal && !has_locks && !has_carriers);
+                           !(snap.dropped_events > 0u && !has_fatal && !has_locks && !has_carriers);
 
     bool self_reentrant = false;
     uint32_t primary_site = 0u;
@@ -215,24 +253,24 @@ int main(int argc, char** argv) {
 
     const char* verdict = "unknown";
     if (decisive_intact) {
-        if (has_fatal && fatal_snap.trap_kind == KEEL_OBS_TRAP_INVARIANT_VIOLATION) {
+        if (has_fatal && snap.fatal.trap_kind == KEEL_OBS_TRAP_INVARIANT_VIOLATION) {
             verdict = "invariant_fatal_violation";
-            primary_site = fatal_snap.active_site_id ? fatal_snap.active_site_id : fatal_snap.site_id;
+            primary_site = snap.fatal.active_site_id ? snap.fatal.active_site_id : snap.fatal.site_id;
         } else if (has_fatal) {
             verdict = "fatal_trap_captured";
-            primary_site = fatal_snap.site_id;
+            primary_site = snap.fatal.site_id;
         } else {
-            cycle_len = detect_lock_cycle(edges_snap, lock_edge_count, &self_reentrant,
+            cycle_len = detect_lock_cycle(snap.edges, snap.lock_edge_count, &self_reentrant,
                                           &primary_site, cycle_tasks, cycle_res);
-            for (uint32_t c = 0; c < carrier_count; ++c) {
-                uint64_t ep = carrier_zero_to[c] + carrier_empty_wake[c];
+            for (uint32_t c = 0; c < snap.carrier_count; ++c) {
+                uint64_t ep = snap.carrier_zero_to[c] + snap.carrier_empty_wake[c];
                 total_empty_spin += ep;
-                total_tasks_polled += carrier_tasks[c];
-                if (ep >= 64u && primary_site == 0u) primary_site = carrier_site[c];
-                if (carrier_active[c] != 0u && carrier_since_ns[c] > 0u &&
-                    now_mono_ns > carrier_since_ns[c] && (now_mono_ns - carrier_since_ns[c]) >= 5000000ULL) {
+                total_tasks_polled += snap.carrier_tasks[c];
+                if (ep >= 64u && primary_site == 0u) primary_site = snap.carrier_site[c];
+                if (snap.carrier_active[c] != 0u && snap.carrier_since_ns[c] > 0u &&
+                    now_mono_ns > snap.carrier_since_ns[c] && (now_mono_ns - snap.carrier_since_ns[c]) >= 5000000ULL) {
                     stalled_over_5ms = true;
-                    if (primary_site == 0u) primary_site = carrier_site[c];
+                    if (primary_site == 0u) primary_site = snap.carrier_site[c];
                 }
             }
 
@@ -243,11 +281,11 @@ int main(int argc, char** argv) {
             } else if (total_empty_spin >= 64u && (total_tasks_polled == 0u || total_empty_spin >= total_tasks_polled * 16u)) {
                 verdict = "sub_5ms_empty_spin_livelock";
             } else if (stalled_over_5ms) {
-                if (!host_pressure_valid) {
+                if (!snap.host_pressure_valid) {
                     /* Host pressure missing -> cannot safely distinguish user CPU stall from OS preemption! */
                     decisive_intact = false;
                     verdict = "unknown";
-                } else if (nivcsw_delta > 0u || psi_cpu_bps >= 500u) {
+                } else if (snap.nivcsw_delta > 0u || snap.psi_cpu_bps >= 500u) {
                     verdict = "host_cpu_throttled";
                 } else {
                     verdict = "reactor_stall_over_5ms";
@@ -278,18 +316,18 @@ int main(int argc, char** argv) {
            "\"allocator_fragmentation_bytes\":%" PRIu64 ",\"unattributed_offheap_gap_bytes\":%" PRIu64 "}\n",
            wire_version,
            boot_snap.pid,
-           restart_gen,
+           snap.restart_gen,
            has_boot ? "true" : "false",
            (uint32_t)boot_snap.opt_level,
            boot_snap.boot_flags,
            (boot_snap.boot_flags & KEEL_BOOT_FLAG_DEGRADED_OPT_O0) ? "true" : "false",
            (boot_snap.boot_flags & (KEEL_BOOT_FLAG_MEM_QUOTA_INVERSION | KEEL_BOOT_FLAG_FD_RLIMIT_INVERSION)) ? "true" : "false",
            seqlock_ok ? "true" : "false",
-           write_cursor,
-           dropped_events,
+           snap.write_cursor,
+           snap.dropped_events,
            has_carriers ? "true" : "false",
            has_locks ? "true" : "false",
-           host_pressure_valid ? "true" : "false",
+           snap.host_pressure_valid ? "true" : "false",
            decisive_intact ? "true" : "false",
            verdict,
            primary_site,
@@ -297,8 +335,9 @@ int main(int argc, char** argv) {
            cycle_tasks[0], cycle_tasks[1],
            cycle_res[0], cycle_res[1],
            total_empty_spin, total_tasks_polled,
-           fatal_snap.chaos_seed, fatal_snap.transcript_hash,
-           alloc_active, alloc_resident,
-           alloc_frag, offheap_gap);
+           (decisive_intact && has_fatal) ? snap.fatal.chaos_seed : UINT64_C(0),
+           (decisive_intact && has_fatal) ? snap.fatal.transcript_hash : UINT64_C(0),
+           snap.alloc_active, snap.alloc_resident,
+           snap.alloc_frag, snap.offheap_gap);
     return 0;
 }
