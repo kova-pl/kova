@@ -29,6 +29,7 @@ import stage1.kova_hir_resolve_exports.{
     hir_parse_int_literal, hir_resolve_ast_type,
 }
 import stage1.kova_hir_check_expr.{check_expr}
+import kova_stage1.{hir_resolve_expr_type_arg}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import std.text.{str_eq}
@@ -331,18 +332,82 @@ fn test_array_repeat_boundaries() {
     assert_eq(hir.diags.count_code("E0202"), 5)
 }
 
-// P1 regression skeletons. These are filled in alongside each compiler fix.
+// P1 regressions for unresolved lengths and explicit const generic bounds.
 @test("6. unresolved repeat counts are diagnosed even with an expected array length")
 fn test_unresolved_repeat_count_with_expected_array() {
-    assert(1 == 1)
+    let arena = AstArena.new(0)
+    defer arena.destroy()
+    let hir = TypedHir.new("r38_test")
+    defer hir.destroy()
+    let ctx = HirResolveContext.new(HirTargetLayout.host_default())
+    defer ctx.destroy()
+    let tparams = DomainMap[String, u32].with_capacity(4)
+    defer tparams.destroy()
+    let i64_ty = mk_named_ty(arena, "i64", AST_NONE, AST_NONE)
+    let arr_ok4 = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE,
+        mk_arr_ty(arena, i64_ty, mk_int(arena, "4")))
+    let dummy_fn = HirFunc {
+        def_id: 0, name_sym: hir.pool.intern_sym("dummy"), link_sym: hir.pool.intern_sym("dummy"),
+        export_sym: hir.pool.intern_sym("dummy"), owner_type_id: HIR_NONE, impl_id: HIR_NONE,
+        is_pub: false, is_imported: false, is_method: false, is_extern: false, is_comptime: false,
+        is_generic: false, is_poly_witness: false, type_param_start: 0, type_param_len: 0,
+        param_start: 0, param_len: 0, ret_type: HIR_TID_VOID, cbpir_flags: 0,
+        effect_flags: HIR_EFF_NONE, effects_of_param_mask: 0, body_id: 0, span: span0(),
+    }
+    let st = FnCheckState.new(0, 0, dummy_fn, ctx.meta_for_fn(0), 0)
+    defer st.destroy()
+    let n = arena.alloc_node(AST_EXPR_IDENT, 0, span0(), arena.intern_str("n"), 0, 0, 0)
+    let (rep, _st1) = check_expr(arena, None, hir, ctx, st,
+        mk_repeat(arena, mk_int(arena, "0"), n), arr_ok4)
+    assert_eq(hir.exprs.index_get(hir_i64(rep)).kind, HIR_EXPR_ERROR)
+    assert_eq(hir.diags.count_code("E0202"), 1)
 }
 
 @test("7. unresolved array type lengths are errors")
 fn test_unresolved_array_type_lengths() {
-    assert(1 == 1)
+    let arena = AstArena.new(0)
+    defer arena.destroy()
+    let hir = TypedHir.new("r38_test")
+    defer hir.destroy()
+    let ctx = HirResolveContext.new(HirTargetLayout.host_default())
+    defer ctx.destroy()
+    let tparams = DomainMap[String, u32].with_capacity(4)
+    defer tparams.destroy()
+    let i64_ty = mk_named_ty(arena, "i64", AST_NONE, AST_NONE)
+    let n = arena.alloc_node(AST_EXPR_IDENT, 0, span0(), arena.intern_str("n"), 0, 0, 0)
+    let big_n = mk_bin(arena, TOK_PLUS, n, mk_int(arena, "1"))
+    let arr_n = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE,
+        mk_arr_ty(arena, i64_ty, n))
+    let arr_big_n = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE,
+        mk_arr_ty(arena, i64_ty, big_n))
+    assert_eq(arr_n, HIR_TID_ERROR)
+    assert_eq(arr_big_n, HIR_TID_ERROR)
+    assert_eq(hir.diags.count_code("E0202"), 2)
 }
 
 @test("8. explicit function const generic arguments use checked validation")
 fn test_explicit_function_const_generic_boundaries() {
-    assert(1 == 1)
+    let arena = AstArena.new(0)
+    defer arena.destroy()
+    let hir = TypedHir.new("r38_test")
+    defer hir.destroy()
+    let ctx = HirResolveContext.new(HirTargetLayout.host_default())
+    defer ctx.destroy()
+    let tparams = DomainMap[String, u32].with_capacity(4)
+    defer tparams.destroy()
+    let dummy_fn = HirFunc {
+        def_id: 0, name_sym: hir.pool.intern_sym("dummy"), link_sym: hir.pool.intern_sym("dummy"),
+        export_sym: hir.pool.intern_sym("dummy"), owner_type_id: HIR_NONE, impl_id: HIR_NONE,
+        is_pub: false, is_imported: false, is_method: false, is_extern: false, is_comptime: false,
+        is_generic: false, is_poly_witness: false, type_param_start: 0, type_param_len: 0,
+        param_start: 0, param_len: 0, ret_type: HIR_TID_VOID, cbpir_flags: 0,
+        effect_flags: HIR_EFF_NONE, effects_of_param_mask: 0, body_id: 0, span: span0(),
+    }
+    let st = FnCheckState.new(0, 0, dummy_fn, ctx.meta_for_fn(0), 0)
+    defer st.destroy()
+    let valid = hir_resolve_expr_type_arg(arena, None, hir, ctx, st, mk_int(arena, "16"))
+    let too_large = hir_resolve_expr_type_arg(arena, None, hir, ctx, st, mk_int(arena, "2147483648"))
+    assert_eq(hir.pool.type_row(valid).kind, HIR_TY_PARAM)
+    assert_eq(too_large, HIR_TID_ERROR)
+    assert_eq(hir.diags.count_code("E0202"), 1)
 }
