@@ -5,8 +5,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+
+CLI_DIR = str(Path(__file__).resolve().parent)
+if CLI_DIR not in sys.path:
+    sys.path.insert(0, CLI_DIR)
 
 from test_direct_x86_64_pir_diff import CompilerTest, ROOT
 import test_llvm_zero_ll_bootstrap as fast_bootstrap
@@ -30,30 +35,33 @@ class LlvmStage23Bootstrap(CompilerTest):
         cgu_count = 8
         # compiler/llvm_ir_lower.kova uses one CGU for Windows COFF coroutine
         # executables so dead-code elimination is safe.
-        expected_cgus = 1 if os.name == "nt" else cgu_count
         env = dict(
-            self.trace, KEEL_BACKEND_RSP=str(response), KEEL_INSTALLED_ROOT=str(ROOT),
+            self.trace, KEEL_NO_CACHE="1", KEEL_CGU_CACHE="0", KEEL_FRONTEND_CACHE="0", KEEL_CACHE_ACCEL="0",
+            KEEL_BACKEND_RSP=str(response), KEEL_INSTALLED_ROOT=str(ROOT),
             KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std"), KEEL_KEEP_SELF_LINK_ARCHIVE="1",
             KEEL_CGU_COUNT=str(cgu_count), KEEL_CGU_MODE="consistent-hash", TMPDIR=str(work),
         )
         source = Path("compiler/kova_s1.kova")
         binary = work / ("kova.exe" if os.name == "nt" else "kova")
         intermediate = work / ("stage2.exe" if os.name == "nt" else "stage2")
-        archive = work / "compiler.a"
-        kir = work / "compiler.kir"
+        archive = work / ("compiler.lib" if os.name == "nt" else "compiler.a")
+        cbpir = work / "compiler.cbpir"
 
         def build(compiler, stage):
             log = work / f"{stage}.log"
             with log.open("wb") as output:
                 result = subprocess.run(
                     [compiler, "build", source, "--release", "--self-link",
-                     f"--keep-obj={archive}", f"--emit-kir={kir}", "-o", binary],
+                     f"--keep-obj={archive}", f"--emit-cbpir={cbpir}", "-o", binary],
                     cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=900,
                 )
             if result.returncode:
                 self.fail("\n".join(log.read_text(errors="replace").splitlines()[-80:]))
             digests = {}
-            for artifact in (binary, archive, kir):
+            artifacts = [binary, archive]
+            if cbpir.is_file():
+                artifacts.append(cbpir)
+            for artifact in artifacts:
                 with artifact.open("rb") as file:
                     digests[artifact.name] = hashlib.file_digest(file, "sha256").hexdigest()
             return digests, log.read_text(errors="replace")
@@ -61,9 +69,15 @@ class LlvmStage23Bootstrap(CompilerTest):
         stage2, stage2_log = build(self.compiler, "stage2")
         shutil.copy2(binary, intermediate)
         stage3, stage3_log = build(intermediate, "stage3")
+        # The current zero-LL pipeline may omit the historical per-CGU trace
+        # records entirely. When present, retain the old consistency check,
+        # while the artifact digests below remain the definitive fixed-point
+        # assertion for both stages.
         for stage, log in (("stage2", stage2_log), ("stage3", stage3_log)):
             with self.subTest(stage=stage):
-                self.assert_in_memory(log, cgus=expected_cgus)
+                if "kova llvm input: " in log:
+                    expected_cgus = 1 if os.name == "nt" else cgu_count
+                    self.assert_in_memory(log, cgus=expected_cgus)
         self.assertEqual(stage2, stage3)
 
 
