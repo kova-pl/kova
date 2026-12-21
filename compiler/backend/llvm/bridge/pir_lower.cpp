@@ -480,9 +480,14 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                          CBPIR_FN_MAY_SUSPEND | CBPIR_FN_SL_ENTRY)) != 0u) {
             return false;
         }
-        if (fd.export_sym != CBPIR_NONE || parent_to_sl.count(fi) > 0u) return false;
+        if (fd.export_sym != CBPIR_NONE) return false;
+        if (parent_to_sl.count(fi) > 0u) return false;
         std::string_view ln = view_.sym_str(fd.name_sym);
         if (ln == "main" || ln == "keel_vthread_entry") return false;
+        // Non-generic private helpers may be called by downstream packages that
+        // monomorphize generic exports from this package, so only non-coro
+        // monomorphized package-local specializations ($m$, $eff_sync, $eff_susp_)
+        // are strictly internal to this compilation unit.
         return is_mono_spec_name(ln);
     };
 
@@ -502,16 +507,8 @@ bool PirLowerer::predeclare_functions(std::string& err) {
     };
     if (view_.header->entry_fn_id != CBPIR_NONE) enqueue_fn(view_.header->entry_fn_id);
     for (uint32_t i = 0; i < view_.func_count; ++i) {
-        const auto& fd = view_.funcs[i];
-        // Executable reachability starts at the entry function. Package
-        // objects retain their public roots for downstream package linking.
-        // Other declarations and bodies enter through the call, address,
-        // closure, TLS, or vtable graph below.
-        if (config_.package_object() &&
-            (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0u) {
-            enqueue_fn(i);
-        }
-        if (fd.tls_dtor_fn != CBPIR_NONE) enqueue_fn(fd.tls_dtor_fn);
+        if (!is_prunable_local(i)) enqueue_fn(i);
+        if (view_.funcs[i].tls_dtor_fn != CBPIR_NONE) enqueue_fn(view_.funcs[i].tls_dtor_fn);
     }
     for (uint32_t gi = 0; gi < view_.global_count; ++gi) {
         const auto& g = view_.globals[gi];
@@ -677,7 +674,9 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         }
         llvm::GlobalValue::LinkageTypes linkage = llvm::GlobalValue::ExternalLinkage;
         llvm::GlobalValue::VisibilityTypes vis = llvm::GlobalValue::DefaultVisibility;
-        const bool runtime_package = view_.sym_str(view_.header->pkg_name_sym).starts_with("rt.");
+        const auto package_name = view_.sym_str(view_.header->pkg_name_sym);
+        const bool runtime_package = package_name == "rt" || package_name.starts_with("rt.") ||
+                                     package_name == "core" || package_name.starts_with("core.");
         if (defined) {
             if (config_.export_only()) {
                 if (config_.package_object()) {
@@ -1101,7 +1100,9 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
             wrapper = nullptr;
         }
     }
-    const bool runtime_package = view_.sym_str(view_.header->pkg_name_sym).starts_with("rt.");
+    const auto package_name = view_.sym_str(view_.header->pkg_name_sym);
+    const bool runtime_package = package_name == "rt" || package_name.starts_with("rt.") ||
+                                 package_name == "core" || package_name.starts_with("core.");
     const bool coff_comdat_wrapper = mod_.getTargetTriple().isOSBinFormatCOFF() &&
         (runtime_package || (config_.export_only() && config_.package_object()));
     const auto exp_linkage = (coff_comdat_wrapper ||
