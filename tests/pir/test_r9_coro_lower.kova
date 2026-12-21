@@ -30,9 +30,13 @@ import stage1.pir.cbpir_format.{
     cbpir_read_inst, cbpir_read_pod, cbpir_read_section_dir, cbpir_read_sym_str,
 }
 import stage1.pir.cbpir_verify.{cbpir_verify}
-import stage1.pir.pir_coro_frame.{RawPodBuilder, cf_i64, cf_u32}
+import stage1.pir.pir_coro_frame.{
+    RawPodBuilder, cf_i64, cf_u32, coro_build_plan_with_abi,
+    coro_collect_split_abi_facts, coro_intern_abi_types,
+}
 import stage1.pir.pir_coro_split.{pir_coro_split_blob, pir_coro_split_pool_with_abi_facts}
 import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
 import std.text.{contains}
 
 fn prim_ty(kind: u8) -> CbpirType {
@@ -849,6 +853,16 @@ fn test_pr03_nested_context_push_unwind_lifo() -> Result[void, String] {
         spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
         entry_block: 0, reserved: 0,
     })
+
+    // Check the frame plan directly so the regression is independent of LLVM IR spelling.
+    let abi = coro_intern_abi_types(pool)?
+    let may_susp = DomainVec[bool].with_capacity(1)
+    defer may_susp.drop()
+    may_susp.push(true)
+    let plan = coro_build_plan_with_abi(pool, abi, 0, 0, may_susp, coro_collect_split_abi_facts(pool))?
+    let ctx_value_field = plan.inst_loop_end_slot.index_get(6)
+    assert_eq(plan.slot_at(ctx_value_field).type_id, t_bool)
+    plan.destroy()
 
     let pre = pool.serialize(CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_NONE, false)?
     defer pre.drop()
