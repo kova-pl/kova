@@ -1759,7 +1759,7 @@ static void test_pir_coff_comdat_linkage(const char *directory)
 
     for (uint32_t fn = 0; fn < 2; ++fn) {
         uint32_t inst_start = b.inst_count;
-        cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 0, 0, 0, TB_NONE);
+        cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, TB_NONE, 0, 0, TB_NONE);
         uint32_t extra_start = cb_extra(&b, 0);
         uint32_t block = cb_block(&b, extra_start, 1, 1);
         b.funcs[fn].pod_index = b.pod_count;
@@ -1770,7 +1770,11 @@ static void test_pir_coff_comdat_linkage(const char *directory)
     size_t blob_size = 0;
     uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &blob_size);
     const keel_llvm_bridge_cgu_options cgu_opts = {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        {KEEL_LLVM_BRIDGE_NATIVE, "aarch64-pc-windows-msvc"}, 0, 1, NULL
+#else
         {KEEL_LLVM_BRIDGE_NATIVE, "x86_64-pc-windows-msvc"}, 0, 1, NULL
+#endif
     };
     const uint32_t shard_ids[] = {helper, exported};
     const uint32_t modes[] = {
