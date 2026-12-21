@@ -120,6 +120,15 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertIn("--github-env", runs["Fetch the pinned Linux toolchain SDK"])
                 self.assertNotIn("llvm-config", runs["Fetch the pinned Linux toolchain SDK"])
 
+    def test_linux_dependency_fallback_supports_root_containers(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        run = next(step["run"] for step in jobs["linux-x64-build"]["steps"]
+                   if step.get("name") == "Install Ubuntu build dependencies")
+        self.assertIn('if [[ "$(id -u)" == 0 ]]; then', run)
+        self.assertIn('apt_prefix=()', run)
+        self.assertIn('apt_prefix=(sudo)', run)
+        self.assertIn('"${apt_prefix[@]}" apt-get update', run)
+
     def test_cache_warmer_calls_ci_on_main_for_build_inputs(self):
         workflow = load_workflow(WORKFLOWS / "ci-cache-warm.yml")
         ci = load_workflow(WORKFLOWS / "ci.yml")
