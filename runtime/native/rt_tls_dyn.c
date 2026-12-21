@@ -224,12 +224,20 @@ typedef struct {
 } tls_config_t;
 
 typedef struct {
+    size_t wait_iterations;
+    size_t bio_eagain_count;
+    size_t bio_partial_count;
+    int last_ssl_error;
+} tls_transfer_debug_t;
+
+typedef struct {
     int64_t fd;
     SSL* ssl;
     tls_config_t* config;
     uint16_t peer_port;
     bool peer_verified;
     bool failed;
+    tls_transfer_debug_t* transfer_debug;
 } tls_stream_t;
 
 enum { TLS_CACHE_CAPACITY = 16 };
@@ -281,10 +289,16 @@ static int tls_bio_transfer(BIO* bio, char* output, const char* input, int lengt
     for (;;) {
         int count = input ? (int)send(fd, input, length, KEEL_SEND_FLAGS)
                           : (int)recv(fd, output, length, 0);
-        if (count >= 0) return count;
+        if (count >= 0) {
+            if (stream->transfer_debug && count > 0 && count < length) {
+                stream->transfer_debug->bio_partial_count++;
+            }
+            return count;
+        }
         int error = socket_error();
         if (socket_interrupted(error)) continue;
         if (socket_would_block(error)) {
+            if (stream->transfer_debug) stream->transfer_debug->bio_eagain_count++;
             TLS_CALL(BIO_set_flags)(bio, (input ? BIO_FLAGS_WRITE : BIO_FLAGS_READ) | BIO_FLAGS_SHOULD_RETRY);
         }
         return -1;
@@ -1169,6 +1183,9 @@ static int64_t tls_transfer(int64_t handle, char* output, const char* input, int
     tls_stream_t* stream = (tls_stream_t*)(intptr_t)handle;
     if (stream->failed) return KEEL_TLS_IO_FAILED;
     if (!length) return 0;
+    tls_transfer_debug_t debug = {0};
+    const bool debug_timeout = getenv("KOVA_TLS_DEBUG_TIMEOUT") != NULL;
+    if (debug_timeout) stream->transfer_debug = &debug;
     size_t transfer_length = (size_t)length;
 #if defined(KEEL_TLS_STATIC_AWS_LC)
     /* AWS-LC 5.16 forwards the _ex calls to int-sized read and write. */
@@ -1183,15 +1200,37 @@ static int64_t tls_transfer(int64_t handle, char* output, const char* input, int
         size_t count = 0;
         int result = input ? TLS_CALL(SSL_write_ex)(stream->ssl, input, transfer_length, &count)
                            : TLS_CALL(SSL_read_ex)(stream->ssl, output, transfer_length, &count);
-        if (result == 1) return (int64_t)count;
+        if (result == 1) {
+            if (debug_timeout) stream->transfer_debug = NULL;
+            return (int64_t)count;
+        }
         int error = TLS_CALL(SSL_get_error)(stream->ssl, result);
-        if (!input && error == SSL_ERROR_ZERO_RETURN) return 0;
-        if (!wait && error == SSL_ERROR_WANT_READ) return KEEL_TLS_WANT_READ;
-        if (!wait && error == SSL_ERROR_WANT_WRITE) return KEEL_TLS_WANT_WRITE;
+        debug.last_ssl_error = error;
+        if (!input && error == SSL_ERROR_ZERO_RETURN) {
+            if (debug_timeout) stream->transfer_debug = NULL;
+            return 0;
+        }
+        if (!wait && error == SSL_ERROR_WANT_READ) {
+            if (debug_timeout) stream->transfer_debug = NULL;
+            return KEEL_TLS_WANT_READ;
+        }
+        if (!wait && error == SSL_ERROR_WANT_WRITE) {
+            if (debug_timeout) stream->transfer_debug = NULL;
+            return KEEL_TLS_WANT_WRITE;
+        }
+        debug.wait_iterations++;
         status = tls_wait(stream, error, deadline);
         if (status != KEEL_TLS_OK) break;
     }
     stream->failed = true;
+    if (debug_timeout) stream->transfer_debug = NULL;
+    if (status == KEEL_TLS_TIMED_OUT && debug_timeout) {
+        fprintf(stderr,
+                "TLS timeout (input != NULL=%s length=%lld last_ssl_error=%d "
+                "wait_iterations=%zu bio_eagain_count=%zu bio_partial_count=%zu)\n",
+                input != NULL ? "true" : "false", (long long)length, debug.last_ssl_error,
+                debug.wait_iterations, debug.bio_eagain_count, debug.bio_partial_count);
+    }
     return status;
 }
 

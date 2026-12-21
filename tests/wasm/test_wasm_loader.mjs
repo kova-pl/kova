@@ -99,7 +99,8 @@ function streamingServer(files, importmap) {
 }
 
 test("loader source and gzip fit the byte budgets", async () => {
-  const source = await readFile(new URL("../../runtime/wasm/loader/keel-loader.mjs", import.meta.url))
+  const rawSource = await readFile(new URL("../../runtime/wasm/loader/keel-loader.mjs", import.meta.url))
+  const source = Buffer.from(rawSource.toString("utf8").replace(/\r\n/g, "\n"))
   const host = await readFile(new URL("../../runtime/wasm/loader/keel-wasm-host.mjs", import.meta.url))
   const gzip = gzipSync(source).length
   const combined = gzip + gzipSync(host).length
