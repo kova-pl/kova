@@ -64,7 +64,7 @@ class Source:
 # Quoted literals and comments are kept opaque so their punctuation cannot form
 # declarations or split call arguments.
 TOKEN = re.compile(
-    r"(?P<space>\s+)|(?P<comment>//[^\r\n]*)|"
+    r"(?P<space>\s+)|(?P<comment>//[^\r\n]*|/\*)|"
     r"""(?P<template>(?:f|sql|cmd|log)")|"""
     r"""(?P<literal>"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?=[\r\n]|$))"""
     r"""|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|(?=[\r\n]|$)))|"""
@@ -72,9 +72,20 @@ TOKEN = re.compile(
     r"(?P<number>0[xXoObB][A-Za-z0-9_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?)|"
     r"(?P<punct>->|=>|\|\||::|==|!=|<=|>=|&&|\.\.|[^\r\n])"
 )
+BLOCK_COMMENT_EDGE = re.compile(r"/\*|\*/")
 DELIMITERS = {"(": ")", "[": "]", "{": "}"}
 LINE_END = re.compile(r"[\r\n]")
 FORMAT_SPEC = re.compile(r'[^}"]*')
+
+
+def block_comment_end(source, start):
+    """Scan a (possibly nested) /* ... */ block comment to its closing edge."""
+    depth = 1
+    for edge in BLOCK_COMMENT_EDGE.finditer(source, start):
+        depth += 1 if edge.group() == "/*" else -1
+        if depth == 0:
+            return edge.end()
+    return len(source)
 
 
 def template_end(source, start):
@@ -110,6 +121,12 @@ def template_end(source, start):
                 return end
             stack.pop()
         match = TOKEN.match(source, index, end)
+        if match.lastgroup == "comment" and match.group() == "/*":
+            index = block_comment_end(source, match.end())
+            if index > end:
+                newline = LINE_END.search(source, index)
+                end = newline.start() if newline else len(source)
+            continue
         if match.lastgroup == "template":
             stack.append("template")
         index = match.end()
@@ -137,7 +154,11 @@ class Tokens:
             match = TOKEN.match(source, end)
             start, end = match.span()
             kind = match.lastgroup
-            if kind in ("space", "comment"):
+            if kind == "space":
+                continue
+            if kind == "comment":
+                if match.group() == "/*":
+                    end = block_comment_end(source, end)
                 continue
             if kind == "template":
                 end = template_end(source, end)
