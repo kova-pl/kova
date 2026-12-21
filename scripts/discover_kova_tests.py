@@ -207,8 +207,8 @@ def discover(
             if not path.is_file() or not contains_test(path):
                 continue
             display = path.relative_to(root.resolve()).as_posix()
-            if default_discovery and not include_legacy and not filter_glob:
-                if display in ZEROKIR_QUARANTINED_SUITES:
+            if default_discovery and not filter_glob:
+                if not include_legacy and display in ZEROKIR_QUARANTINED_SUITES:
                     continue
                 if display.endswith("_linux.kova") and sys.platform != "linux":
                     continue
