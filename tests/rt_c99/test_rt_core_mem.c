@@ -1518,6 +1518,8 @@ static void test_posix_wall_clock_saturation(void) {
     const time_t max_time = (time_t)(~(uint64_t)min_time);
     const bool max_sec_representable =
         (uintmax_t)(time_t)max_sec == (uintmax_t)max_sec;
+    const bool max_sec_plus_one_representable =
+        (uintmax_t)(time_t)(max_sec + 1) == (uintmax_t)(max_sec + 1);
 
     /* Pre-epoch negative seconds clamp to 0 (matching Windows). */
     assert(keel_rt_wall_timespec_to_ns((struct timespec){-1, 0}) == 0);
@@ -1541,6 +1543,9 @@ static void test_posix_wall_clock_saturation(void) {
         assert(keel_rt_wall_timespec_to_ns((struct timespec){(time_t)max_sec, max_nsec + 1}) == INT64_MAX);
         assert(keel_rt_wall_timespec_to_ns((struct timespec){(time_t)max_sec, 999999999}) == INT64_MAX);
 
+    }
+
+    if (max_sec_plus_one_representable) {
         /* Seconds beyond INT64_MAX / 1e9 saturate to INT64_MAX without UB. */
         assert(keel_rt_wall_timespec_to_ns((struct timespec){(time_t)(max_sec + 1), 0}) == INT64_MAX);
     }
