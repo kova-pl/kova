@@ -101,6 +101,9 @@ fn await_signal(reader: isize, deadline: u64, cancel: usize) -> i64 {
     unsafe {
         let reactor = keel_default_reactor()
         while true {
+            if keel_sched_obs_run_resource_wait_hook_for_test() {
+                keel_trap("signal await trap")
+            }
             let status = keel_reactor_wait_fd(reactor, reader, 1, cancel, deadline)
             if status == 9 {
                 let cancel_deadline = kova_pal_cancel_deadline(cancel)
@@ -150,35 +153,14 @@ pub fn wait_shutdown(handle: i64, deadline: u64, cancel: usize) -> i64 {
     }
 }
 
-@export("keel_signal_test_arm_wait_and_trap")
-fn test_arm_wait_and_trap() {
+@export("keel_signal_test_wait_and_trap")
+fn signal_test_wait_and_trap() {
     unsafe {
-        kova_pal_signal_lock()
         let state = kova_pal_signal_state()
         let watch = *at[Watch](state)
-        if !watch.active || watch.waiting {
-            kova_pal_signal_unlock()
-            return
+        if watch.active {
+            let _ = wait_shutdown(watch.generation, 0, keel_cancel_current())
         }
-        let mut cleanup_node = CleanupNode { prev: 0, callback: 0, ctx: 0, kind: 0, armed: 0 }
-        let node = builtin.addr(builtin.stack_addr(cleanup_node))
-        let cleanup: WaitCleanup = |state_addr: usize, _reason: i32| {
-            unsafe {
-                kova_pal_signal_lock()
-                let _ = finish_wait_locked(state_addr)
-                kova_pal_signal_unlock()
-            }
-        }
-        store[bool](state + waiting_offset(), true)
-        keel_cleanup_push(node, CLEANUP_DEFER, cleanup, state)
-        kova_pal_signal_unlock()
-        if keel_sched_obs_run_resource_wait_hook_for_test() {
-            keel_trap("signal await trap")
-        }
-        kova_pal_signal_lock()
-        keel_cleanup_remove(node)
-        let _ = finish_wait_locked(state)
-        kova_pal_signal_unlock()
     }
 }
 
