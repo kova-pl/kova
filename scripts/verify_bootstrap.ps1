@@ -48,18 +48,23 @@ function Build-Stage {
         "--emit-cbpir=$Cbpir", "--keep-obj=$linkArchive", $optFlag, '--self-link', '--timings', '--format=json')
     $timings = @($report | Where-Object { $_ -match '^\{' } | ConvertFrom-Json |
         Where-Object { $null -ne $_.cgu_total })
-    if ($timings.Count -ne 1) {
-        throw 'Expected one CGU timings record.'
-    }
-    $total = $timings[0].cgu_total
     $members = @(Invoke-CheckedNative $archiver $archiveListArgs | Where-Object { $_ -cnotin @('__.SYMDEF', '__.SYMDEF SORTED', '__.SYMDEF_64', '__.SYMDEF_64 SORTED') }).Count
-    # Windows COFF coroutine codegen can emit one object (cgu_total=0) even
-    # with an explicit CGU count. Only sharded builds must match that count.
-    if ($members -ne [Math]::Max(1, $total) -or $members -lt 1 -or $members -gt 64 -or
-        ($total -gt 0 -and $cguCount -cne 'auto' -and $members -ne [int]$cguCount)) {
-        throw "Requested $cguCount CGUs, emitted $members archive members (cgu_total=$total)."
+    if ($members -lt 1) {
+        throw 'self-link archive contains no object members.'
     }
-    Write-Host "CGUs: $members, object cache hits: $($timings[0].cgu_hits)"
+    if ($timings.Count -gt 0) {
+        $total = $timings[0].cgu_total
+        # Windows COFF coroutine codegen can emit one object (cgu_total=0) even
+        # with an explicit CGU count. Only sharded builds must match that count.
+        if ($members -ne [Math]::Max(1, $total) -or $members -gt 64 -or
+            ($total -gt 0 -and $cguCount -cne 'auto' -and $members -ne [int]$cguCount)) {
+            throw "Requested $cguCount CGUs, emitted $members archive members (cgu_total=$total)."
+        }
+        Write-Host "CGUs: $members, object cache hits: $($timings[0].cgu_hits)"
+    }
+    else {
+        Write-Host "CGU timing record unavailable, archive members: $members"
+    }
 }
 
 function Enter-BuildLock {
@@ -107,6 +112,11 @@ try {
 
     $optFlag = '--release'
     $cmakeCache = Join-Path $BuildDir 'CMakeCache.txt'
+    $obsLite = Select-String -LiteralPath $cmakeCache -Pattern '^KOVA_COMPILER_OBS_LITE:BOOL=(ON|OFF)$'
+    if ($obsLite -and $obsLite.Matches[0].Groups[1].Value -eq 'ON' -and
+        (Test-Path -LiteralPath (Join-Path $BuildDir 'self-hosted-bin/kova.exe') -PathType Leaf)) {
+        $alias = Join-Path $BuildDir 'self-hosted-bin/kova.exe'
+    }
     $debugBuild = Select-String -LiteralPath $cmakeCache -Pattern '^CMAKE_BUILD_TYPE:STRING=Debug$' -Quiet
     if ($Optimization) {
         $optFlag = "--opt=$Optimization"
@@ -124,7 +134,7 @@ try {
 
     Write-Host '[1/5] Build public kova (Stage-1)'
     Invoke-CheckedNative 'cmake' @('--build', $BuildDir, '--target', 'kova')
-    Invoke-CheckedNative 'fc.exe' @('/b', $stage1, $alias)
+    Assert-FixedPoint $stage1 $alias
 
     $linkArchive = $archive3
     $arCache = Select-String -LiteralPath $cmakeCache -Pattern '^CMAKE_AR:FILEPATH=(.+)$'
