@@ -296,44 +296,79 @@ fn test_cancellation_wakes_a_pending_signal_waiter() {
     expect_delivery(watcher, Signal.SigTerm)
 }
 
+const SIGNAL_WAIT_TEST_SLOT: i32 = 1397311316 // 'SIGT'
+
+@repr(.c)
+struct WaitTestHook {
+    hook: extern "C" fn(usize),
+    arg: usize,
+    armed: bool,
+}
+
+struct WaitTrapCtx {
+    watcher: ShutdownSignal,
+    close_during_wait: bool,
+    saw_busy: bool,
+}
+
 extern "C" fn keel_rt_isolate_call(entry: extern "C" fn(usize) -> i64, arg: usize,
     decide: usize, ctx: usize, result: usize, trap: usize) -> bool
-extern "C" fn keel_sched_obs_set_resource_wait_hook_for_test(hook: extern "C" fn(usize), arg: usize)
+extern "C" fn keel_scoped_slot_push(slot: usize, id: i32, value: usize, dispose: usize)
+extern "C" fn keel_scoped_slot_pop(slot: usize)
 extern "C" fn keel_trap(message: String)
 
 fn run_isolated_wait_trap(watcher: ShutdownSignal, close_during_wait: bool) -> bool {
-    let mut target = watcher
-    let target_addr = unsafe { builtin.addr(builtin.stack_addr(target)) }
+    let mut ctx = WaitTrapCtx {
+        watcher: watcher,
+        close_during_wait: close_during_wait,
+        saw_busy: false,
+    }
+    let ctx_addr = unsafe { builtin.addr(builtin.stack_addr(ctx)) }
     let trapped = Mutex[bool].create(false)
     defer trapped.destroy()
     let manager = TaskMgr.local(1)
     defer manager.destroy()
     manager.spawn(move || {
         let entry: extern "C" fn(usize) -> i64 = |addr: usize| {
-            let current = unsafe { *ptr.from_addr[*const ShutdownSignal](addr) }
-            match current.wait_timeout(Duration.from_ms(0)) {
+            let current = unsafe { (*ptr.from_addr[*const WaitTrapCtx](addr)).watcher }
+            match current.wait() {
                 Ok(_) => {},
                 Err(_) => {},
             }
             return 0
         }
-        if close_during_wait {
-            let hook: extern "C" fn(usize) = |addr: usize| {
-                let current = unsafe { *ptr.from_addr[*const ShutdownSignal](addr) }
+        let hook: extern "C" fn(usize) = |addr: usize| {
+            let state = unsafe { ptr.from_addr[*mut WaitTrapCtx](addr) }
+            let current = unsafe { (*state).watcher }
+            let busy = match current.wait_timeout(Duration.from_ms(0)) {
+                Err(error) => error == SignalErr.Busy,
+                Ok(_) => false,
+            }
+            let close_during = unsafe { (*state).close_during_wait }
+            unsafe {
+                *state = WaitTrapCtx {
+                    watcher: current,
+                    close_during_wait: close_during,
+                    saw_busy: busy,
+                }
+            }
+            if close_during {
                 current.close()
                 unsafe { keel_trap("signal await trap after close") }
             }
-            unsafe { keel_sched_obs_set_resource_wait_hook_for_test(hook, target_addr) }
-        } else {
-            let hook: extern "C" fn(usize) = |_addr: usize| {
-                unsafe { keel_trap("signal await trap") }
-            }
-            unsafe { keel_sched_obs_set_resource_wait_hook_for_test(hook, 0) }
+            unsafe { keel_trap("signal await trap") }
         }
-        let ok = unsafe { keel_rt_isolate_call(entry, target_addr, 0, 0, 0, 0) }
+        let mut hook_state = WaitTestHook { hook: hook, arg: ctx_addr, armed: true }
+        let hook_addr = unsafe { builtin.addr(builtin.stack_addr(hook_state)) }
+        let mut slot: [7]usize = [0; 7]
+        let slot_addr = unsafe { builtin.addr(builtin.stack_addr(slot)) }
+        unsafe { keel_scoped_slot_push(slot_addr, SIGNAL_WAIT_TEST_SLOT, hook_addr, 0) }
+        defer { unsafe { keel_scoped_slot_pop(slot_addr) } }
+        let ok = unsafe { keel_rt_isolate_call(entry, ctx_addr, 0, 0, 0, 0) }
         trapped.set(!ok)
     }) catch { assert_msg(false, "could not spawn trapping signal waiter") }
     assert_msg(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)), "trapping wait did not finish")
+    assert_msg(ctx.saw_busy, "watch.waiting must be active during await_signal")
     return trapped.get()
 }
 

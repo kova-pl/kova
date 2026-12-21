@@ -5,8 +5,10 @@ import rt.os.capture.{keel_cancel_current}
 import rt.os.process.{keel_default_reactor, keel_reactor_wait_fd, kova_pal_cancel_deadline}
 
 type WaitCleanup = extern "C" fn(usize, i32)
+type WaitTestHookFn = extern "C" fn(usize)
 
 const CLEANUP_DEFER: i32 = 0
+const SIGNAL_WAIT_TEST_SLOT: i32 = 1397311316 // 'SIGT'
 
 extern "C" fn kova_pal_signal_state() -> usize
 extern "C" fn kova_pal_signal_lock()
@@ -19,6 +21,7 @@ extern "C" fn kova_pal_signal_read(reader: isize) -> i32
 extern "C" fn keel_reactor_close_fd(reactor: usize, reader: isize)
 extern "C" fn keel_cleanup_push(node: usize, kind: i32, cleanup: WaitCleanup, ctx: usize)
 extern "C" fn keel_cleanup_remove(node: usize)
+extern "C" fn keel_scoped_slot_current(id: i32) -> usize
 
 @repr(.c)
 struct Watch {
@@ -37,9 +40,17 @@ struct CleanupNode {
     armed: u32,
 }
 
+@repr(.c)
+struct WaitTestHook {
+    hook: WaitTestHookFn,
+    arg: usize,
+    armed: bool,
+}
+
 fn reader_offset() -> usize { return sizeof[i64]() as usize }
 fn active_offset() -> usize { return reader_offset() + sizeof[isize]() as usize }
 fn waiting_offset() -> usize { return active_offset() + 1 }
+fn wait_hook_armed_offset() -> usize { return (sizeof[usize]() as usize) * 2 }
 
 fn retire_reader(state: usize) {
     unsafe {
@@ -96,6 +107,12 @@ pub fn checked_notify(handle: i64, shutdown_signal: i32) -> i32 {
 
 fn await_signal(reader: isize, deadline: u64, cancel: usize) -> i64 {
     unsafe {
+        let hook_addr = keel_scoped_slot_current(SIGNAL_WAIT_TEST_SLOT)
+        if hook_addr != 0 && (*at[WaitTestHook](hook_addr)).armed {
+            store[bool](hook_addr + wait_hook_armed_offset(), false)
+            let target = *at[WaitTestHook](hook_addr)
+            target.hook(target.arg)
+        }
         let reactor = keel_default_reactor()
         while true {
             let status = keel_reactor_wait_fd(reactor, reader, 1, cancel, deadline)
