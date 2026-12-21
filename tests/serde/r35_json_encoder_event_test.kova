@@ -1,0 +1,376 @@
+import std.serde.{serde, Encoder, Serialize, Event, SerdePathError, failure, serialize_value, JsonEncoder}
+
+fn assert_emit_err(mut enc: JsonEncoder, event: Event) {
+    if let Err(err) = enc.emit(event) {
+        assert_eq(err.path, "$")
+    } else {
+        assert(false)
+    }
+}
+
+@test
+fn empty_state_rejects_end_and_field() {
+    let mut enc = JsonEncoder.new()
+    assert_emit_err(mut enc, Event.EndStruct)
+    assert_emit_err(mut enc, Event.EndMap)
+    assert_emit_err(mut enc, Event.EndSeq)
+    assert_emit_err(mut enc, Event.Field("orphan"))
+    // State was not mutated by rejected events; valid root encoding still works.
+    enc.emit(Event.Null) catch { assert(false) }
+    assert_eq(enc.finish(), "null")
+}
+
+@test
+fn sequence_rejects_field_and_mismatched_end() {
+    let mut enc = JsonEncoder.new()
+    enc.emit(Event.BeginSeq) catch { assert(false) }
+    // Field must fail immediately on emission without corrupting state.
+    assert_emit_err(mut enc, Event.Field("k"))
+    // EndStruct / EndMap must fail inside a sequence.
+    assert_emit_err(mut enc, Event.EndStruct)
+    assert_emit_err(mut enc, Event.EndMap)
+    enc.emit(Event.Text("ok")) catch { assert(false) }
+    enc.emit(Event.EndSeq) catch { assert(false) }
+    assert_eq(enc.finish(), "[\"ok\"]")
+}
+
+@test
+fn struct_requires_field_and_rejects_duplicate_or_dangling_field() {
+    let mut enc = JsonEncoder.new()
+    enc.emit(Event.BeginStruct("Obj")) catch { assert(false) }
+    // Direct value without preceding Field must fail.
+    assert_emit_err(mut enc, Event.Text("missing_key"))
+    assert_emit_err(mut enc, Event.Boolean(true))
+    assert_emit_err(mut enc, Event.Null)
+    assert_emit_err(mut enc, Event.Present)
+    assert_emit_err(mut enc, Event.EndSeq)
+
+    // Emit valid field, then duplicate field and premature close must both fail.
+    enc.emit(Event.Field("a")) catch { assert(false) }
+    assert_emit_err(mut enc, Event.Field("b"))
+    assert_emit_err(mut enc, Event.EndStruct)
+    assert_emit_err(mut enc, Event.EndMap)
+
+    // Original pending field "a" is still intact and can be completed.
+    enc.emit(Event.Text("v")) catch { assert(false) }
+    enc.emit(Event.EndStruct) catch { assert(false) }
+    assert_eq(enc.finish(), "{\"a\":\"v\"}")
+}
+
+@test
+fn rejects_multiple_root_values() {
+    let mut enc = JsonEncoder.new()
+    enc.emit(Event.Integer("1")) catch { assert(false) }
+    assert_emit_err(mut enc, Event.Integer("2"))
+    assert_emit_err(mut enc, Event.BeginSeq)
+    assert_emit_err(mut enc, Event.BeginStruct("Second"))
+    assert_emit_err(mut enc, Event.Present)
+    assert_emit_err(mut enc, Event.Field("x"))
+    assert_emit_err(mut enc, Event.EndStruct)
+    assert_eq(enc.finish(), "1")
+
+    enc.reset()
+    enc.emit(Event.BeginMap) catch { assert(false) }
+    enc.emit(Event.EndMap) catch { assert(false) }
+    assert_emit_err(mut enc, Event.Null)
+    assert_eq(enc.finish(), "{}")
+}
+
+@test
+fn depth_64_succeeds_and_65_fails() {
+    // 64 nested arrays succeed; 65th fails without corrupting writer.
+    let mut enc = JsonEncoder.new()
+    let mut i: i64 = 0
+    while i < 64 {
+        enc.emit(Event.BeginSeq) catch { assert(false) }
+        i += 1
+    }
+    assert_emit_err(mut enc, Event.BeginSeq)
+    assert_emit_err(mut enc, Event.BeginStruct("TooDeep"))
+    assert_emit_err(mut enc, Event.BeginMap)
+    // Scalar at depth 64 is still valid.
+    enc.emit(Event.Integer("7")) catch { assert(false) }
+    i = 0
+    while i < 64 {
+        enc.emit(Event.EndSeq) catch { assert(false) }
+        i += 1
+    }
+    let out = enc.finish()
+    assert_eq(out.len(), 129)
+
+    // 64 nested objects succeed; 65th fails.
+    enc.reset()
+    i = 0
+    while i < 64 {
+        if i > 0 {
+            enc.emit(Event.Field("n")) catch { assert(false) }
+        }
+        enc.emit(Event.BeginMap) catch { assert(false) }
+        i += 1
+    }
+    enc.emit(Event.Field("over")) catch { assert(false) }
+    assert_emit_err(mut enc, Event.BeginMap)
+    assert_emit_err(mut enc, Event.BeginSeq)
+    // Pending field "over" can still receive a scalar.
+    enc.emit(Event.Boolean(true)) catch { assert(false) }
+    i = 0
+    while i < 64 {
+        enc.emit(Event.EndMap) catch { assert(false) }
+        i += 1
+    }
+    assert(enc.finish().len() > 0)
+}
+
+@test
+fn bytes_respects_depth_limit() {
+    let data: []u8 = [1, 2]
+    // At depth 63, Bytes opens the 64th container (its internal array) and succeeds.
+    let mut enc = JsonEncoder.new()
+    let mut i: i64 = 0
+    while i < 63 {
+        enc.emit(Event.BeginSeq) catch { assert(false) }
+        i += 1
+    }
+    enc.emit(Event.Bytes(data)) catch { assert(false) }
+    i = 0
+    while i < 63 {
+        enc.emit(Event.EndSeq) catch { assert(false) }
+        i += 1
+    }
+    assert(enc.finish().len() > 0)
+
+    // At depth 64, Bytes would open a 65th container and must fail.
+    enc.reset()
+    i = 0
+    while i < 64 {
+        enc.emit(Event.BeginSeq) catch { assert(false) }
+        i += 1
+    }
+    assert_emit_err(mut enc, Event.Bytes(data))
+    i = 0
+    while i < 64 {
+        enc.emit(Event.EndSeq) catch { assert(false) }
+        i += 1
+    }
+    assert_eq(enc.finish().len(), 128)
+
+    // Same check inside a 64-deep object after Field.
+    enc.reset()
+    i = 0
+    while i < 64 {
+        if i > 0 {
+            enc.emit(Event.Field("k")) catch { assert(false) }
+        }
+        enc.emit(Event.BeginStruct("L")) catch { assert(false) }
+        i += 1
+    }
+    enc.emit(Event.Field("b")) catch { assert(false) }
+    assert_emit_err(mut enc, Event.Bytes(data))
+    enc.emit(Event.Null) catch { assert(false) }
+    i = 0
+    while i < 64 {
+        enc.emit(Event.EndStruct) catch { assert(false) }
+        i += 1
+    }
+    assert(enc.finish().len() > 0)
+}
+
+@test
+fn present_syntax_and_reset_recovery() {
+    let mut enc = JsonEncoder.new()
+    // Valid Present is transparent at root, in array, and after Field.
+    enc.emit(Event.Present) catch { assert(false) }
+    enc.emit(Event.BeginMap) catch { assert(false) }
+    enc.emit(Event.Field("a")) catch { assert(false) }
+    enc.emit(Event.Present) catch { assert(false) }
+    // Invalid integer and non-finite float fail without consuming pending field.
+    assert_emit_err(mut enc, Event.Integer("01"))
+    assert_emit_err(mut enc, Event.Integer("-"))
+    assert_emit_err(mut enc, Event.Float(0.0 / 0.0))
+    assert_emit_err(mut enc, Event.Float(1.0 / 0.0))
+    enc.emit(Event.Integer("42")) catch { assert(false) }
+    enc.emit(Event.EndMap) catch { assert(false) }
+    assert_eq(enc.finish(), "{\"a\":42}")
+
+    // Trigger an error mid-container, then reset() and encode a fresh document.
+    enc.reset()
+    enc.emit(Event.BeginStruct("Broken")) catch { assert(false) }
+    enc.emit(Event.Field("pending")) catch { assert(false) }
+    assert_emit_err(mut enc, Event.EndStruct)
+    enc.reset()
+    enc.emit(Event.BeginSeq) catch { assert(false) }
+    enc.emit(Event.Present) catch { assert(false) }
+    enc.emit(Event.Boolean(false)) catch { assert(false) }
+    enc.emit(Event.EndSeq) catch { assert(false) }
+    assert_eq(enc.finish(), "[false]")
+}
+
+// --- Mixed custom Serialize + reflected JSON fast paths ---
+
+pub struct ReflectedRow {
+    pub name: String,
+    pub active: bool,
+    pub signed_id: i64,
+    pub unsigned_id: u64,
+}
+
+@serde(custom: true)
+pub struct ValidWrapper {
+    pub tag: String,
+    pub row: ReflectedRow,
+}
+
+impl Serialize for ValidWrapper {
+    pub fn serialize[E: Encoder](self, mut enc: E) -> Result[void, SerdePathError] {
+        enc.emit(Event.BeginStruct("ValidWrapper")) catch { return Err(failure("$", "begin")) }
+        enc.emit(Event.Field("tag")) catch { return Err(failure("$", "field")) }
+        enc.emit(Event.Text(self.tag)) catch { return Err(failure("$", "text")) }
+        enc.emit(Event.Field("row")) catch { return Err(failure("$", "field")) }
+        serialize_value[ReflectedRow, E](self.row, mut enc)?
+        enc.emit(Event.EndStruct) catch { return Err(failure("$", "end")) }
+        return Ok(void)
+    }
+}
+
+@serde(custom: true)
+pub struct DanglingFieldCustom { pub dummy: i64 }
+
+impl Serialize for DanglingFieldCustom {
+    pub fn serialize[E: Encoder](self, mut enc: E) -> Result[void, SerdePathError] {
+        enc.emit(Event.Null) catch { return Err(failure("$", "null")) }
+        // Leaves an unconsumed pending field inside the enclosing struct.
+        enc.emit(Event.Field("dangling")) catch { return Err(failure("$", "dangling")) }
+        return Ok(void)
+    }
+}
+
+pub struct HostWithScalarAfterDangling {
+    pub bad: DanglingFieldCustom,
+    pub after_str: String,
+}
+
+@serde(custom: true)
+pub struct UnclosedSeqCustom { pub dummy: i64 }
+
+impl Serialize for UnclosedSeqCustom {
+    pub fn serialize[E: Encoder](self, mut enc: E) -> Result[void, SerdePathError] {
+        enc.emit(Event.BeginSeq) catch { return Err(failure("$", "seq")) }
+        return Ok(void)
+    }
+}
+
+pub struct HostWithUnclosedSeqAtEnd {
+    pub bad: UnclosedSeqCustom,
+}
+
+pub struct HostWithScalarAfterUnclosedSeq {
+    pub bad: UnclosedSeqCustom,
+    pub count: i64,
+}
+
+@serde(custom: true)
+pub struct DeepCustomToReflected { pub dummy: i64 }
+
+impl Serialize for DeepCustomToReflected {
+    pub fn serialize[E: Encoder](self, mut enc: E) -> Result[void, SerdePathError] {
+        let mut i: i64 = 0
+        while i < 64 {
+            enc.emit(Event.BeginSeq) catch { return Err(failure("$", "seq")) }
+            i += 1
+        }
+        // Reflected struct hits begin_record() fast path at depth 64 -> must return Err.
+        serialize_value[ReflectedRow, E](
+            ReflectedRow { name: "x", active: true, signed_id: -1, unsigned_id: 1 },
+            mut enc,
+        )?
+        return Ok(void)
+    }
+}
+
+@serde(custom: true)
+pub struct FastIntInInvalidContext { pub mode: i64 }
+
+impl Serialize for FastIntInInvalidContext {
+    pub fn serialize[E: Encoder](self, mut enc: E) -> Result[void, SerdePathError] {
+        enc.emit(Event.BeginStruct("NoKey")) catch { return Err(failure("$", "begin")) }
+        if self.mode == 0 {
+            // signed_integer fast path without preceding Field -> Err.
+            serialize_value[i64, E](-7, mut enc)?
+        } else {
+            // unsigned_integer fast path without preceding Field -> Err.
+            serialize_value[u64, E](7, mut enc)?
+        }
+        return Ok(void)
+    }
+}
+
+@test
+fn mixed_custom_serialize_and_reflected_fast_paths() {
+    // 1. Valid custom wrapper delegating to reflected struct fast paths.
+    let mut enc = JsonEncoder.new()
+    let wrapped = ValidWrapper {
+        tag: "v1",
+        row: ReflectedRow { name: "ok", active: true, signed_id: -9, unsigned_id: 12 },
+    }
+    serialize_value[ValidWrapper, JsonEncoder](move wrapped, mut enc) catch { assert(false) }
+    assert_eq(enc.finish(), "{\"tag\":\"v1\",\"row\":{\"name\":\"ok\",\"active\":true,\"signed_id\":-9,\"unsigned_id\":12}}")
+
+    // 2. Second root via signed_integer / unsigned_integer / begin_record fast paths fails.
+    if let Ok(_) = serialize_value[i64, JsonEncoder](1, mut enc) { assert(false) }
+    if let Ok(_) = serialize_value[u64, JsonEncoder](1, mut enc) { assert(false) }
+    if let Ok(_) = serialize_value[ReflectedRow, JsonEncoder](
+        ReflectedRow { name: "dup", active: false, signed_id: 0, unsigned_id: 0 },
+        mut enc,
+    ) { assert(false) }
+
+    // 3. Custom field leaves dangling Field before reflected scalar fast path.
+    enc.reset()
+    let host_dangling = HostWithScalarAfterDangling {
+        bad: DanglingFieldCustom { dummy: 0 },
+        after_str: "nope",
+    }
+    if let Err(err) = serialize_value[HostWithScalarAfterDangling, JsonEncoder](move host_dangling, mut enc) {
+        assert_eq(err.path, "$.after_str")
+    } else { assert(false) }
+
+    // 4. Custom field leaves unclosed BeginSeq before reflected scalar fast path.
+    enc.reset()
+    let host_seq_scalar = HostWithScalarAfterUnclosedSeq {
+        bad: UnclosedSeqCustom { dummy: 0 },
+        count: 5,
+    }
+    if let Err(err) = serialize_value[HostWithScalarAfterUnclosedSeq, JsonEncoder](move host_seq_scalar, mut enc) {
+        assert_eq(err.path, "$.count")
+    } else { assert(false) }
+
+    // 5. Custom field leaves unclosed BeginSeq before reflected end_record fast path.
+    enc.reset()
+    let host_seq_end = HostWithUnclosedSeqAtEnd { bad: UnclosedSeqCustom { dummy: 0 } }
+    if let Err(err) = serialize_value[HostWithUnclosedSeqAtEnd, JsonEncoder](move host_seq_end, mut enc) {
+        assert_eq(err.path, "$")
+    } else { assert(false) }
+
+    // 6. Custom pushes 64 containers then calls reflected begin_record fast path.
+    enc.reset()
+    if let Ok(_) = serialize_value[DeepCustomToReflected, JsonEncoder](DeepCustomToReflected { dummy: 0 }, mut enc) {
+        assert(false)
+    }
+
+    // 7. Custom calls signed_integer / unsigned_integer fast path inside struct without Field.
+    enc.reset()
+    if let Ok(_) = serialize_value[FastIntInInvalidContext, JsonEncoder](FastIntInInvalidContext { mode: 0 }, mut enc) {
+        assert(false)
+    }
+    enc.reset()
+    if let Ok(_) = serialize_value[FastIntInInvalidContext, JsonEncoder](FastIntInInvalidContext { mode: 1 }, mut enc) {
+        assert(false)
+    }
+
+    // 8. After all those errors, reset() recovers cleanly for reflected serialization.
+    enc.reset()
+    serialize_value[ReflectedRow, JsonEncoder](
+        ReflectedRow { name: "recovered", active: false, signed_id: 3, unsigned_id: 4 },
+        mut enc,
+    ) catch { assert(false) }
+    assert_eq(enc.finish(), "{\"name\":\"recovered\",\"active\":false,\"signed_id\":3,\"unsigned_id\":4}")
+}

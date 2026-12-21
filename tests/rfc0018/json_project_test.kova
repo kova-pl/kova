@@ -1,5 +1,6 @@
 import std.json.{JsonProject, JsonProjectErr, JsonProjectOwned, JsonSliceCursor,
-                 json_field, project_slice, project_slice_with, project_slice_with_scratch, slice_eq_str}
+                 json_field, project_slice, project_slice_with, project_slice_with_scratch,
+                 slice_eq_bytes, slice_eq_str}
 
 @pure
 @no_suspend
@@ -622,4 +623,348 @@ fn json_surrogate_validation_consistency() -> void {
             _ => assert(false),
         }
     })
+}
+
+fn assert_invalid_raw_utf8_root(bytes: []u8, check_unescaped: bool) -> void {
+    let scratch_buf: []mut u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    if check_unescaped {
+        let mut unesc = JsonSliceCursor { input: bytes }
+        match unesc.read_slice_unescaped() {
+            Err(JsonProjectErr.InvalidSyntax) => {},
+            _ => assert(false),
+        }
+    }
+    let mut scr = JsonSliceCursor { input: bytes }
+    match scr.read_slice_into_scratch(scratch_buf[0..32]) {
+        Err(JsonProjectErr.InvalidSyntax) => {},
+        _ => assert(false),
+    }
+    let mut sk = JsonSliceCursor { input: bytes }
+    match sk.skip_value() {
+        Err(JsonProjectErr.InvalidSyntax) => {},
+        _ => assert(false),
+    }
+    let after = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(after, before)
+}
+
+fn wrap_quoted(payload: []u8, out: []mut u8) -> i64 {
+    out[0] = 34
+    let mut i: i64 = 0
+    while i < payload.len() {
+        out[i + 1] = payload[i]
+        i += 1
+    }
+    out[i + 1] = 34
+    return i + 2
+}
+
+fn assert_valid_raw_utf8_root(payload: []u8) -> void {
+    let raw: []mut u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let total = wrap_quoted(payload, raw)
+    let [..input] = raw[0..total]
+    let empty_scratch: []mut u8 = [0]
+
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let mut unesc = JsonSliceCursor { input: input }
+    let unesc_res = unesc.read_slice_unescaped()
+    let unesc_eof = unesc.expect_eof()
+
+    // Unescaped valid UTF-8 must return input slice without consuming scratch.
+    let mut scr = JsonSliceCursor { input: input }
+    let scr_res = scr.read_slice_into_scratch(empty_scratch[0..0])
+    let scr_eof = scr.expect_eof()
+
+    let mut sk = JsonSliceCursor { input: input }
+    let sk_res = sk.skip_value()
+    let sk_eof = sk.expect_eof()
+    let after = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(after, before)
+
+    match unesc_res {
+        Ok(slice) => assert(slice_eq_bytes(slice, payload)),
+        Err(_) => assert(false),
+    }
+    assert(unesc_eof.is_ok())
+
+    match scr_res {
+        Ok(slice) => assert(slice_eq_bytes(slice, payload)),
+        Err(_) => assert(false),
+    }
+    assert(scr_eof.is_ok())
+    assert(sk_res.is_ok())
+    assert(sk_eof.is_ok())
+}
+
+@test("projection rejects invalid raw UTF-8 sequences in root strings across unescaped, scratch, and skip paths")
+fn json_raw_utf8_invalid_root_strings() -> void {
+    // Lone continuation bytes (0x80, 0xBF) and invalid lead bytes (0xF5, 0xFF)
+    let lone_80: [3]u8 = [34, 0x80, 34]
+    assert_invalid_raw_utf8_root(lone_80[0..3], true)
+    let lone_bf: [3]u8 = [34, 0xBF, 34]
+    assert_invalid_raw_utf8_root(lone_bf[0..3], true)
+    let lead_f5: [6]u8 = [34, 0xF5, 0x80, 0x80, 0x80, 34]
+    assert_invalid_raw_utf8_root(lead_f5[0..6], true)
+    let lead_ff: [3]u8 = [34, 0xFF, 34]
+    assert_invalid_raw_utf8_root(lead_ff[0..3], true)
+
+    // 2-byte, 3-byte, and 4-byte overlong encodings
+    let overlong_2a: [4]u8 = [34, 0xC0, 0x80, 34]
+    assert_invalid_raw_utf8_root(overlong_2a[0..4], true)
+    let overlong_2b: [4]u8 = [34, 0xC1, 0xBF, 34]
+    assert_invalid_raw_utf8_root(overlong_2b[0..4], true)
+    let overlong_3a: [5]u8 = [34, 0xE0, 0x80, 0x80, 34]
+    assert_invalid_raw_utf8_root(overlong_3a[0..5], true)
+    let overlong_3b: [5]u8 = [34, 0xE0, 0x9F, 0xBF, 34]
+    assert_invalid_raw_utf8_root(overlong_3b[0..5], true)
+    let overlong_4a: [6]u8 = [34, 0xF0, 0x80, 0x80, 0x80, 34]
+    assert_invalid_raw_utf8_root(overlong_4a[0..6], true)
+    let overlong_4b: [6]u8 = [34, 0xF0, 0x8F, 0xBF, 0xBF, 34]
+    assert_invalid_raw_utf8_root(overlong_4b[0..6], true)
+
+    // UTF-8 encoded surrogates (U+D800, U+DFFF)
+    let surr_hi: [5]u8 = [34, 0xED, 0xA0, 0x80, 34]
+    assert_invalid_raw_utf8_root(surr_hi[0..5], true)
+    let surr_lo: [5]u8 = [34, 0xED, 0xBF, 0xBF, 34]
+    assert_invalid_raw_utf8_root(surr_lo[0..5], true)
+
+    // Above U+10FFFF (U+110000)
+    let above_max: [6]u8 = [34, 0xF4, 0x90, 0x80, 0x80, 34]
+    assert_invalid_raw_utf8_root(above_max[0..6], true)
+
+    // Truncated multi-byte sequences (before closing quote, at EOF, and non-continuation mid-sequence)
+    let trunc_2_q: [3]u8 = [34, 0xC2, 34]
+    assert_invalid_raw_utf8_root(trunc_2_q[0..3], true)
+    let trunc_3_q: [4]u8 = [34, 0xE2, 0x82, 34]
+    assert_invalid_raw_utf8_root(trunc_3_q[0..4], true)
+    let trunc_4_q: [5]u8 = [34, 0xF0, 0x9F, 0x98, 34]
+    assert_invalid_raw_utf8_root(trunc_4_q[0..5], true)
+    let trunc_2_eof: [2]u8 = [34, 0xC2]
+    assert_invalid_raw_utf8_root(trunc_2_eof[0..2], true)
+    let trunc_3_eof: [3]u8 = [34, 0xE2, 0x82]
+    assert_invalid_raw_utf8_root(trunc_3_eof[0..3], true)
+    let trunc_4_eof: [4]u8 = [34, 0xF0, 0x9F, 0x98]
+    assert_invalid_raw_utf8_root(trunc_4_eof[0..4], true)
+    let bad_cont: [5]u8 = [34, 0xE2, 65, 0xAC, 34]
+    assert_invalid_raw_utf8_root(bad_cont[0..5], true)
+
+    // Invalid raw UTF-8 before escape
+    let bad_before_esc: [5]u8 = [34, 0x80, 92, 110, 34]
+    assert_invalid_raw_utf8_root(bad_before_esc[0..5], true)
+    let surr_before_esc: [11]u8 = [34, 0xED, 0xA0, 0x80, 92, 117, 48, 48, 52, 49, 34]
+    assert_invalid_raw_utf8_root(surr_before_esc[0..11], true)
+
+    // Invalid raw UTF-8 after escape (unescaped path rejects at backslash first)
+    let bad_after_esc: [5]u8 = [34, 92, 110, 0x80, 34]
+    assert_invalid_raw_utf8_root(bad_after_esc[0..5], false)
+    let over_after_esc: [12]u8 = [34, 92, 117, 48, 48, 52, 49, 0xF4, 0x90, 0x80, 0x80, 34]
+    assert_invalid_raw_utf8_root(over_after_esc[0..12], false)
+    let trunc_after_esc: [6]u8 = [34, 92, 110, 0xE2, 0x82, 34]
+    assert_invalid_raw_utf8_root(trunc_after_esc[0..6], false)
+}
+
+@test("projection rejects invalid raw UTF-8 in object keys, nested strings, and skipped paths")
+fn json_raw_utf8_keys_nested_and_skipped() -> void {
+    let scratch_buf: []mut u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+
+    // 1. Invalid raw UTF-8 object key (unescaped, scratch, and skip)
+    // {"<0x80>":1}
+    let bad_key: [7]u8 = [123, 34, 0x80, 34, 58, 49, 125]
+    let mut k_unesc = JsonSliceCursor { input: bad_key[0..7] }
+    assert(k_unesc.expect_object_start().is_ok())
+    match k_unesc.next_object_key_slice() {
+        Err(JsonProjectErr.InvalidSyntax) => {},
+        _ => assert(false),
+    }
+    let mut k_scr = JsonSliceCursor { input: bad_key[0..7] }
+    assert(k_scr.expect_object_start().is_ok())
+    match k_scr.next_object_key_into_scratch(scratch_buf[0..32]) {
+        Err(JsonProjectErr.InvalidSyntax) => {},
+        _ => assert(false),
+    }
+    let mut k_sk = JsonSliceCursor { input: bad_key[0..7] }
+    match k_sk.skip_value() {
+        Err(JsonProjectErr.InvalidSyntax) => {},
+        _ => assert(false),
+    }
+
+    // 2. Invalid raw UTF-8 after escape in object key (scratch and skip)
+    // {"\n<0xED 0xA0 0x80>":1}
+    let bad_esc_key: [11]u8 = [123, 34, 92, 110, 0xED, 0xA0, 0x80, 34, 58, 49, 125]
+    let mut ek_scr = JsonSliceCursor { input: bad_esc_key[0..11] }
+    assert(ek_scr.expect_object_start().is_ok())
+    match ek_scr.next_object_key_into_scratch(scratch_buf[0..32]) {
+        Err(JsonProjectErr.InvalidSyntax) => {},
+        _ => assert(false),
+    }
+    let mut ek_sk = JsonSliceCursor { input: bad_esc_key[0..11] }
+    match ek_sk.skip_value() {
+        Err(JsonProjectErr.InvalidSyntax) => {},
+        _ => assert(false),
+    }
+
+    // 3. Invalid raw UTF-8 in nested string value (unescaped, scratch, and skip)
+    // {"n":{"v":"<0xC0 0x80>"}}
+    let bad_nested: [16]u8 = [123, 34, 110, 34, 58, 123, 34, 118, 34, 58, 34, 0xC0, 0x80, 34, 125, 125]
+    let mut n_unesc = JsonSliceCursor { input: bad_nested[0..16] }
+    assert(n_unesc.expect_object_start().is_ok())
+    assert(n_unesc.next_object_key_slice().is_ok())
+    assert(n_unesc.expect_object_start().is_ok())
+    assert(n_unesc.next_object_key_slice().is_ok())
+    match n_unesc.read_slice_unescaped() {
+        Err(JsonProjectErr.InvalidSyntax) => {},
+        _ => assert(false),
+    }
+    let mut n_scr = JsonSliceCursor { input: bad_nested[0..16] }
+    assert(n_scr.expect_object_start().is_ok())
+    assert(n_scr.next_object_key_into_scratch(scratch_buf[0..32]).is_ok())
+    assert(n_scr.expect_object_start().is_ok())
+    assert(n_scr.next_object_key_into_scratch(scratch_buf[0..32]).is_ok())
+    match n_scr.read_slice_into_scratch(scratch_buf[0..32]) {
+        Err(JsonProjectErr.InvalidSyntax) => {},
+        _ => assert(false),
+    }
+    let mut n_sk = JsonSliceCursor { input: bad_nested[0..16] }
+    match n_sk.skip_value() {
+        Err(JsonProjectErr.InvalidSyntax) => {},
+        _ => assert(false),
+    }
+
+    // 4. Skipped sibling array value with invalid raw UTF-8 via project_slice[ScalarQuota]
+    let prefix_arr = "{\"noise\":[\""
+    let suffix_arr = "\"],\"qps\":10,\"active\":true}"
+    let mut skipped_arr: [64]u8 = [0; 64]
+    let mut p: i64 = 0
+    while p < prefix_arr.len() {
+        skipped_arr[p] = prefix_arr[p]
+        p += 1
+    }
+    skipped_arr[p] = 0xF4
+    skipped_arr[p + 1] = 0x90
+    skipped_arr[p + 2] = 0x80
+    skipped_arr[p + 3] = 0x80
+    p += 4
+    let mut s: i64 = 0
+    while s < suffix_arr.len() {
+        skipped_arr[p] = suffix_arr[s]
+        p += 1
+        s += 1
+    }
+    match project_slice[ScalarQuota](skipped_arr[0..p]) {
+        Err(JsonProjectErr.InvalidSyntax) => {},
+        _ => assert(false),
+    }
+
+    // 5. Skipped sibling object key with invalid raw UTF-8 via project_slice[ScalarQuota]
+    let prefix_obj = "{\"noise\":{\""
+    let suffix_obj = "\":1},\"qps\":10,\"active\":true}"
+    let mut skipped_obj: [64]u8 = [0; 64]
+    let mut q: i64 = 0
+    while q < prefix_obj.len() {
+        skipped_obj[q] = prefix_obj[q]
+        q += 1
+    }
+    skipped_obj[q] = 0xE0
+    skipped_obj[q + 1] = 0x9F
+    skipped_obj[q + 2] = 0xBF
+    q += 3
+    let mut t: i64 = 0
+    while t < suffix_obj.len() {
+        skipped_obj[q] = suffix_obj[t]
+        q += 1
+        t += 1
+    }
+    match project_slice[ScalarQuota](skipped_obj[0..q]) {
+        Err(JsonProjectErr.InvalidSyntax) => {},
+        _ => assert(false),
+    }
+}
+
+@test("projection accepts valid multibyte UTF-8 boundaries and enforces scratch capacity")
+fn json_raw_utf8_valid_and_scratch_bounds() -> void {
+    // Valid 2-byte boundaries: U+0080, U+07FF
+    let b2_min: [2]u8 = [0xC2, 0x80]
+    assert_valid_raw_utf8_root(b2_min[0..2])
+    let b2_max: [2]u8 = [0xDF, 0xBF]
+    assert_valid_raw_utf8_root(b2_max[0..2])
+
+    // Valid 3-byte: U+0800, Euro (U+20AC), Chinese "中文", U+D7FF, U+E000
+    let b3_min: [3]u8 = [0xE0, 0xA0, 0x80]
+    assert_valid_raw_utf8_root(b3_min[0..3])
+    let euro: [3]u8 = [0xE2, 0x82, 0xAC]
+    assert_valid_raw_utf8_root(euro[0..3])
+    let chinese: [6]u8 = [0xE4, 0xB8, 0xAD, 0xE6, 0x96, 0x87]
+    assert_valid_raw_utf8_root(chinese[0..6])
+    let before_surr: [3]u8 = [0xED, 0x9F, 0xBF]
+    assert_valid_raw_utf8_root(before_surr[0..3])
+    let after_surr: [3]u8 = [0xEE, 0x80, 0x80]
+    assert_valid_raw_utf8_root(after_surr[0..3])
+
+    // Valid 4-byte boundaries: U+10000, 😀 (U+1F600), U+10FFFF
+    let b4_min: [4]u8 = [0xF0, 0x90, 0x80, 0x80]
+    assert_valid_raw_utf8_root(b4_min[0..4])
+    let emoji: [4]u8 = [0xF0, 0x9F, 0x98, 0x80]
+    assert_valid_raw_utf8_root(emoji[0..4])
+    let b4_max: [4]u8 = [0xF4, 0x8F, 0xBF, 0xBF]
+    assert_valid_raw_utf8_root(b4_max[0..4])
+
+    // Scratch capacity: exact fit vs 1 byte short for escaped + 3-byte Euro ("\n€")
+    let esc_euro: [7]u8 = [34, 92, 110, 0xE2, 0x82, 0xAC, 34]
+    let exp_euro: [4]u8 = [10, 0xE2, 0x82, 0xAC]
+    let buf_euro: []mut u8 = [0, 0, 0, 0]
+    let mut c_euro_short = JsonSliceCursor { input: esc_euro[0..7] }
+    match c_euro_short.read_slice_into_scratch(buf_euro[0..3]) {
+        Err(JsonProjectErr.EscapedStringRequiresScratch) => {},
+        _ => assert(false),
+    }
+    let mut c_euro_exact = JsonSliceCursor { input: esc_euro[0..7] }
+    match c_euro_exact.read_slice_into_scratch(buf_euro[0..4]) {
+        Ok(slice) => assert(slice_eq_bytes(slice, exp_euro[0..4])),
+        Err(_) => assert(false),
+    }
+    assert(c_euro_exact.expect_eof().is_ok())
+
+    // Scratch capacity: exact fit vs 1 byte short for escaped + 4-byte emoji ("\n😀")
+    let esc_emoji: [8]u8 = [34, 92, 110, 0xF0, 0x9F, 0x98, 0x80, 34]
+    let exp_emoji: [5]u8 = [10, 0xF0, 0x9F, 0x98, 0x80]
+    let buf_emoji: []mut u8 = [0, 0, 0, 0, 0]
+    let mut c_emoji_short = JsonSliceCursor { input: esc_emoji[0..8] }
+    match c_emoji_short.read_slice_into_scratch(buf_emoji[0..4]) {
+        Err(JsonProjectErr.EscapedStringRequiresScratch) => {},
+        _ => assert(false),
+    }
+    let mut c_emoji_exact = JsonSliceCursor { input: esc_emoji[0..8] }
+    match c_emoji_exact.read_slice_into_scratch(buf_emoji[0..5]) {
+        Ok(slice) => assert(slice_eq_bytes(slice, exp_emoji[0..5])),
+        Err(_) => assert(false),
+    }
+    assert(c_emoji_exact.expect_eof().is_ok())
+
+    // Scratch capacity: prefix Chinese + escape + Euro ("中\n€") -> 7 bytes
+    let mix_utf8: [10]u8 = [34, 0xE4, 0xB8, 0xAD, 92, 110, 0xE2, 0x82, 0xAC, 34]
+    let exp_mix: [7]u8 = [0xE4, 0xB8, 0xAD, 10, 0xE2, 0x82, 0xAC]
+    let buf_mix: []mut u8 = [0, 0, 0, 0, 0, 0, 0]
+    let mut c_mix_short = JsonSliceCursor { input: mix_utf8[0..10] }
+    match c_mix_short.read_slice_into_scratch(buf_mix[0..6]) {
+        Err(JsonProjectErr.EscapedStringRequiresScratch) => {},
+        _ => assert(false),
+    }
+    let mut c_mix_exact = JsonSliceCursor { input: mix_utf8[0..10] }
+    match c_mix_exact.read_slice_into_scratch(buf_mix[0..7]) {
+        Ok(slice) => assert(slice_eq_bytes(slice, exp_mix[0..7])),
+        Err(_) => assert(false),
+    }
+    assert(c_mix_exact.expect_eof().is_ok())
 }

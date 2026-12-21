@@ -1,0 +1,142 @@
+//! Regression tests for bounded HTTP Host header port validation (R35 PR-04).
+
+package tests.http.r35_http_host_port_test
+
+import std.bytes.{Bytes}
+import std.http.{HttpClient, HttpErr, HttpRequest, format_http_request, parse_http_request}
+
+fn request_with_host(host: String) -> String {
+    return "GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n"
+}
+
+fn assert_host_accepted(host: String) -> void {
+    match parse_http_request(request_with_host(host)) {
+        Ok(req) => {
+            assert(req.method == "GET")
+            assert(req.path == "/")
+        },
+        Err(_) => assert(false),
+    }
+}
+
+fn assert_host_rejected(host: String) -> void {
+    match parse_http_request(request_with_host(host)) {
+        Err(HttpErr.Malformed) => {},
+        _ => assert(false),
+    }
+}
+
+fn assert_format_host_rejected(host: String) -> void {
+    match format_http_request(HttpRequest {
+        method: "GET",
+        path: "/",
+        query: "",
+        headers: "Host: " + host,
+        body: Bytes.new(),
+    }) {
+        Err(HttpErr.Malformed) => {},
+        _ => assert(false),
+    }
+}
+
+fn assert_format_host_accepted(host: String) -> void {
+    match format_http_request(HttpRequest {
+        method: "GET",
+        path: "/",
+        query: "",
+        headers: "Host: " + host,
+        body: Bytes.new(),
+    }) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+}
+
+@test("HTTP Host header accepts ports within 1..=65535 and preserves literal and encoding rules")
+fn host_port_valid_bounds() -> void {
+    assert_host_accepted("example.com")
+    assert_host_accepted("example.com:1")
+    assert_host_accepted("example.com:80")
+    assert_host_accepted("example.com:65535")
+    assert_host_accepted("example.com:065535")
+    assert_host_accepted("example%2ecom:443")
+    assert_host_accepted("[::1]:1")
+    assert_host_accepted("[::1]:65535")
+    assert_host_accepted("[2001:db8::1]:8443")
+    assert_host_accepted("[v1.example]:65535")
+}
+
+@test("HTTP Host header rejects port 0, out-of-range ports, and non-digit ports")
+fn host_port_invalid_bounds() -> void {
+    assert_host_rejected("example.com:0")
+    assert_host_rejected("example.com:0000")
+    assert_host_rejected("example.com:65536")
+    assert_host_rejected("example.com:999999")
+    assert_host_rejected("example.com:999999999999999999999")
+    assert_host_rejected("example.com:")
+    assert_host_rejected("example.com:-1")
+    assert_host_rejected("example.com:+80")
+    assert_host_rejected("example.com:80a")
+    assert_host_rejected("example.com:999999a")
+    assert_host_rejected("[::1]:0")
+    assert_host_rejected("[::1]:65536")
+    assert_host_rejected("[::1]:999999")
+    assert_host_rejected("[v1.example]:0")
+    assert_host_rejected("[v1.example]:65536")
+    assert_host_rejected("example%2g.com:80")
+}
+
+@test("format_http_request enforces Host header port bounds on outbound requests")
+fn format_http_request_host_port_bounds() -> void {
+    assert_format_host_accepted("example.com:65535")
+    assert_format_host_accepted("[::1]:65535")
+    assert_format_host_rejected("example.com:0")
+    assert_format_host_rejected("example.com:65536")
+    assert_format_host_rejected("example.com:999999")
+    assert_format_host_rejected("[::1]:0")
+    assert_format_host_rejected("[::1]:65536")
+}
+
+@test("HttpClient URL parsing preserves InvalidPort vs Malformed distinction")
+fn client_url_port_error_classification() -> void {
+    assert(match HttpClient.get_url("http://127.0.0.1:0/path") {
+        Err(HttpErr.InvalidPort) => true,
+        _ => false,
+    })
+    assert(match HttpClient.get_url("http://127.0.0.1:70000/path") {
+        Err(HttpErr.InvalidPort) => true,
+        _ => false,
+    })
+    assert(match HttpClient.get_url("http://127.0.0.1:999999999999999999999/path") {
+        Err(HttpErr.InvalidPort) => true,
+        _ => false,
+    })
+    assert(match HttpClient.get_url("http://[::1]:0/path") {
+        Err(HttpErr.InvalidPort) => true,
+        _ => false,
+    })
+    assert(match HttpClient.get_url("http://[::1]:65536/path") {
+        Err(HttpErr.InvalidPort) => true,
+        _ => false,
+    })
+    assert(match HttpClient.get_url("http://127.0.0.1:999999a/path") {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    })
+    assert(match HttpClient.get_url("http://127.0.0.1:/path") {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    })
+    assert(match HttpClient.post_url("http://127.0.0.1:0/path", "text/plain", "x") {
+        Err(HttpErr.InvalidPort) => true,
+        _ => false,
+    })
+    assert(match HttpClient.post_url("http://127.0.0.1:70000/path", "text/plain", "x") {
+        Err(HttpErr.InvalidPort) => true,
+        _ => false,
+    })
+    assert(match HttpClient.post_url("http://127.0.0.1:999999a/path", "text/plain", "x") {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    })
+}
