@@ -6,6 +6,13 @@ import std.http.{HttpErr, HttpRequest, HttpResponse, HttpRoute, HttpRouter, Http
     MiddlewareContext, RouteMatch, RouteParams, Router, SseEvent, WsErr, WsFrame, WsOpcode,
     parse_http_request, sse_parse, ws_accept_key, ws_decode_frame, ws_encode_frame}
 import std.text.{byte_len, contains}
+fn sse_wire(event: SseEvent) -> String {
+    return event.format() catch {
+        assert(false)
+        return ""
+    }
+}
+
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
@@ -193,7 +200,7 @@ fn test_ws_length_and_utf8() -> Result[void, WsErr] {
 
 fn test_sse() -> void {
     let event = SseEvent.named("message", "first\r\nsecond\nthird").with_id("42").with_retry(Duration.from_ms(3000))
-    let mut wire = event.format()
+    let mut wire = sse_wire(event)
     require("SSE formatting", wire ==
         "id: 42\nevent: message\nretry: 3000\ndata: first\ndata: second\ndata: third\n\n")
     let parsed = sse_parse(wire)
@@ -202,18 +209,18 @@ fn test_sse() -> void {
     require("SSE parse fields", round_trip.event == "message" && round_trip.id == "42" &&
         round_trip.data == "first\nsecond\nthird" && round_trip.retry_ms == Some(3000))
     require("SSE negative nanosecond retry omitted",
-        SseEvent.data_only("x").with_retry(Duration.from_ns(-1)).format() == "data: x\n\n")
+        sse_wire(SseEvent.data_only("x").with_retry(Duration.from_ns(-1))) == "data: x\n\n")
     require("SSE negative sub-millisecond retry omitted",
-        SseEvent.data_only("x").with_retry(Duration.from_ns(-999_999)).format() == "data: x\n\n")
+        sse_wire(SseEvent.data_only("x").with_retry(Duration.from_ns(-999_999))) == "data: x\n\n")
     require("SSE zero retry emitted",
-        SseEvent.data_only("x").with_retry(Duration.from_ns(0)).format() == "retry: 0\ndata: x\n\n")
+        sse_wire(SseEvent.data_only("x").with_retry(Duration.from_ns(0))) == "retry: 0\ndata: x\n\n")
     require("SSE positive sub-millisecond retry truncated",
-        SseEvent.data_only("x").with_retry(Duration.from_ns(500_000)).format() == "retry: 0\ndata: x\n\n")
+        sse_wire(SseEvent.data_only("x").with_retry(Duration.from_ns(500_000))) == "retry: 0\ndata: x\n\n")
     require("SSE positive millisecond retry emitted",
-        SseEvent.data_only("x").with_retry(Duration.from_ms(250)).format() == "retry: 250\ndata: x\n\n")
+        sse_wire(SseEvent.data_only("x").with_retry(Duration.from_ms(250))) == "retry: 250\ndata: x\n\n")
 
-    let body = SseEvent.data_only("alpha\nbeta").format() +
-        SseEvent.data_only("gamma").format() + ": keep-alive\n\n"
+    let body = sse_wire(SseEvent.data_only("alpha\nbeta")) +
+        sse_wire(SseEvent.data_only("gamma")) + ": keep-alive\n\n"
     let events = sse_parse(body)
     require("SSE stream parse", events.len() == 2 &&
         events.iter_get(0).data == "alpha\nbeta" && events.iter_get(1).data == "gamma")
@@ -234,7 +241,7 @@ fn test_sse() -> void {
         cr_stream.iter_get(0).id == "7" && cr_stream.iter_get(0).data == "a")
     require("SSE truncated EOF does not dispatch", sse_parse("data: tail").len() == 0)
 
-    let response = HttpResponse.sse(SseEvent.data_only("token").format())
+    let response = HttpResponse.sse(sse_wire(SseEvent.data_only("token")))
     require("SSE response builder", response.status == 200 &&
         response.content_type == "text/event-stream; charset=utf-8" &&
         (response.body_text() catch { "" }) == "data: token\n\n")
@@ -263,7 +270,7 @@ fn test_create_item(request: HttpRequest, params: RouteParams) -> Result[HttpRes
 }
 
 fn test_stream(request: HttpRequest, params: RouteParams) -> Result[HttpResponse, HttpErr] {
-    return Ok(HttpResponse.sse(SseEvent.data_only("token").format()))
+    return Ok(HttpResponse.sse(sse_wire(SseEvent.data_only("token"))))
 }
 
 fn test_static_route(route: RouteMatch, state: MiddlewareContext) -> Result[HttpResponse, HttpErr] {
