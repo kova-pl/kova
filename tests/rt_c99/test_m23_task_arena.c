@@ -1824,9 +1824,9 @@ static void test_block_on_trap_guard_and_recovery(void) {
         require(decide_hits == 1, "outer decide handler must run once, got %d", decide_hits);
         require(call.outer_defer_ran == 1, "outer defer must run on block_on_frame trap");
         require(trap.kind == KEEL_TRAP_KIND_RUNTIME, "unexpected trap kind: %d", (int)trap.kind);
-        require(trap.message && strlen(trap.message) > 255,
-                "block_on_frame trap message was truncated: length=%zu",
-                trap.message ? strlen(trap.message) : 0);
+        require(trap.message && strlen(trap.message) == strlen(block_on_long_trap_message),
+                "block_on_frame trap message was truncated: length=%zu expected=%zu",
+                trap.message ? strlen(trap.message) : 0, strlen(block_on_long_trap_message));
         require(trap.pc_count > 0 && trap.pcs[0] != 0,
                 "block_on_frame trap PCs were not preserved");
         require(destroy_count == 2, "expected both child and parent frames destroyed, got %d",
@@ -1876,6 +1876,7 @@ static void test_block_on_trap_guard_and_recovery(void) {
         require(keel_obs_task_envelope_current() == env_before,
                 "envelope mismatch after follow-up block_on_frame");
 
+        /* The oversized message remains owned by ctx until this teardown. */
         keel_task_ctx_free(ctx);
         require(keel_sl_global_stats().frame_bytes_live == slab_live_before,
                 "slab bytes leaked after ctx free: live=%" PRId64 " expected=%" PRId64,
