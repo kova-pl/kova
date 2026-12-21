@@ -1,0 +1,413 @@
+//! R38 PR-03 white-box HIR conformance tests:
+//! - Checked u64 integer literal parsing (`hir_parse_int_literal` overflow -> `None`)
+//! - Type-position `AST_TYPE_CONST_ARG` interning via `$const$<decimal>` `HIR_TY_PARAM`
+//!   (no raw integer passed to `intern_generic_inst`, canonical decimal keys for `16` vs `0x10`)
+//! - Unified `0 <= value < 2147483648` bounds for const generic arguments, array type lengths,
+//!   and array repeat counts without colliding with the `[N]T` const-param sentinel bit
+//! - Checked const evaluation in array repeat expressions (`[0; 1 / 0]`, `[0; -5]`, overflow)
+//!   emitting E0202 instead of falling back to `0` or the expected array length
+package kova_r38_const_eval_boundaries_tests
+
+import stage1.kinds.{TOK_PLUS, TOK_MINUS}
+import stage1.kova_syntax_arena.{
+    AstArena, AstSpan, AST_NONE, AST_FLAG_NONE,
+    AST_TYPE_NAMED, AST_TYPE_CONST_ARG, AST_TYPE_ARRAY,
+    AST_EXPR_INT, AST_EXPR_IDENT, AST_EXPR_UNARY, AST_EXPR_BINARY, AST_EXPR_ARRAY_LIT,
+    syn_to_u32,
+}
+import stage1.kova_hir_pool.{
+    HirTargetLayout,
+    HIR_NONE, HIR_TID_I64, HIR_TID_VOID, HIR_TID_ERROR, HIR_TY_ARRAY, HIR_TY_PARAM, HIR_TY_STRUCT,
+    HIR_TSEMA_NONE, HIR_EFF_NONE, hir_i64,
+}
+import stage1.kova_hir_model.{
+    TypedHir, HirTypeDef, HirFunc, FnCheckState, hir_subst_type_list,
+    HIR_EXPR_ERROR,
+}
+import stage1.kova_hir_resolve_exports.{
+    HirResolveContext,
+    hir_parse_int_literal, hir_resolve_ast_type,
+}
+import stage1.kova_hir_check_expr.{check_expr}
+import kova_stage1.{hir_resolve_expr_type_arg}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import std.text.{str_eq}
+
+fn span0() -> AstSpan {
+    return AstSpan { tok_start: 1, tok_end: 2, file_id: 0, col: 1, line: 1 }
+}
+
+fn mk_int(arena: AstArena, s: String) -> u32 {
+    return arena.alloc_node(AST_EXPR_INT, 0, span0(), arena.intern_str(s), 0, 0, 0)
+}
+
+fn mk_neg(arena: AstArena, inner: u32) -> u32 {
+    return arena.alloc_node(AST_EXPR_UNARY, 0, span0(), syn_to_u32(TOK_MINUS), inner, 0, 0)
+}
+
+fn mk_bin(arena: AstArena, op: i64, lhs: u32, rhs: u32) -> u32 {
+    return arena.alloc_node(AST_EXPR_BINARY, 0, span0(), syn_to_u32(op), lhs, rhs, 0)
+}
+
+fn mk_const_arg(arena: AstArena, expr: u32) -> u32 {
+    return arena.alloc_node(AST_TYPE_CONST_ARG, AST_FLAG_NONE, span0(), expr, 0, 0, 0)
+}
+
+fn mk_named_ty(arena: AstArena, name: String, arg0: u32, arg1: u32) -> u32 {
+    let args = DomainVec[u32].with_capacity(2)
+    defer args.destroy()
+    let mut cnt: u32 = 0
+    if arg0 != AST_NONE { args.push(arg0); cnt += 1 }
+    if arg1 != AST_NONE { args.push(arg1); cnt += 1 }
+    let start = if cnt > 0 { arena.push_extra_vec(args) } else { 0 }
+    return arena.alloc_node(AST_TYPE_NAMED, AST_FLAG_NONE, span0(), arena.intern_str(name), start, cnt, 0)
+}
+
+fn mk_arr_ty(arena: AstArena, elem_ty: u32, len_expr: u32) -> u32 {
+    return arena.alloc_node(AST_TYPE_ARRAY, AST_FLAG_NONE, span0(), elem_ty, len_expr, 0, 0)
+}
+
+fn mk_repeat(arena: AstArena, val_expr: u32, cnt_expr: u32) -> u32 {
+    let items = DomainVec[u32].with_capacity(2)
+    defer items.destroy()
+    items.push(val_expr)
+    items.push(cnt_expr)
+    let start = arena.push_extra_vec(items)
+    return arena.alloc_node(AST_EXPR_ARRAY_LIT, 1, span0(), start, 2, 0, 0)
+}
+
+fn register_fixed_buf(hir: TypedHir, ctx: HirResolveContext) {
+    let fb_tid = hir.pool.intern_nominal(HIR_TY_STRUCT, "r38_test", "FixedBuf", 0, 0, 8, HIR_TSEMA_NONE)
+    let fb_def = HirTypeDef {
+        def_id: 0,
+        name_sym: hir.pool.intern_sym("FixedBuf"),
+        pkg_sym: hir.pool.intern_sym("r38_test"),
+        type_id: fb_tid,
+        kind: HIR_TY_STRUCT,
+        is_pub: true,
+        is_imported: false,
+        cbpir_flags: 0,
+        align: 8,
+        sema_flags: HIR_TSEMA_NONE,
+        type_param_start: 0,
+        type_param_len: 2,
+        field_start: 0,
+        field_len: 0,
+        variant_start: 0,
+        variant_len: 0,
+        span: span0(),
+    }
+    hir.types.push(fb_def)
+    let _o1 = ctx.type_by_name.insert("FixedBuf", 0)
+}
+
+@test("1. hir_parse_int_literal rejects u64 overflow and parses valid bases")
+fn test_parse_int_literal_checked_overflow() {
+    assert_eq(hir_parse_int_literal("0") ?? -1, 0)
+    assert_eq(hir_parse_int_literal("16") ?? -1, 16)
+    assert_eq(hir_parse_int_literal("0x10") ?? -1, 16)
+    assert_eq(hir_parse_int_literal("0o20") ?? -1, 16)
+    assert_eq(hir_parse_int_literal("0b10000") ?? -1, 16)
+    assert_eq(hir_parse_int_literal("1_024") ?? -1, 1024)
+    assert_eq(hir_parse_int_literal("16i64") ?? -1, 16)
+    assert_eq(hir_parse_int_literal("0x10u64") ?? -1, 16)
+    // u64::MAX (2^64 - 1) is bitcast to i64 (-1) and must still parse
+    assert_eq(hir_parse_int_literal("18446744073709551615") ?? 0, -1)
+    assert_eq(hir_parse_int_literal("0xFFFF_FFFF_FFFF_FFFF") ?? 0, -1)
+
+    // Overflow beyond u64::MAX must return None instead of wrapping
+    assert_msg(hir_parse_int_literal("18446744073709551616") == None, "2^64 decimal must overflow")
+    assert_msg(hir_parse_int_literal("99999999999999999999") == None, "large decimal must overflow")
+    assert_msg(hir_parse_int_literal("0x10000000000000000") == None, "2^64 hex must overflow")
+    assert_msg(hir_parse_int_literal("0x1_0000_0000_0000_0000") == None, "2^64 hex with underscores must overflow")
+    assert_msg(hir_parse_int_literal("0o2000000000000000000000") == None, "2^64 octal must overflow")
+    assert_msg(
+        hir_parse_int_literal("0b10000000000000000000000000000000000000000000000000000000000000000") == None,
+        "2^64 binary must overflow",
+    )
+}
+
+@test("2. type-position const generic args intern valid $const$ TypeIds and canonicalize spellings")
+fn test_const_generic_type_id_and_canonicalization() {
+    let arena = AstArena.new(0)
+    defer arena.destroy()
+    let hir = TypedHir.new("r38_test")
+    defer hir.destroy()
+    let ctx = HirResolveContext.new(HirTargetLayout.host_default())
+    defer ctx.destroy()
+    let tparams = DomainMap[String, u32].with_capacity(4)
+    defer tparams.destroy()
+
+    register_fixed_buf(hir, ctx)
+    let _o1 = ctx.const_ints.insert("SIXTEEN", 16)
+    let i64_ty = mk_named_ty(arena, "i64", AST_NONE, AST_NONE)
+
+    let fb_dec = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE,
+        mk_named_ty(arena, "FixedBuf", i64_ty, mk_const_arg(arena, mk_int(arena, "16"))))
+    let fb_hex = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE,
+        mk_named_ty(arena, "FixedBuf", i64_ty, mk_const_arg(arena, mk_int(arena, "0x10"))))
+    let fb_expr = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE,
+        mk_named_ty(arena, "FixedBuf", i64_ty, mk_const_arg(arena, mk_bin(arena, TOK_PLUS, mk_int(arena, "8"), mk_int(arena, "8")))))
+    let fb_const = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE,
+        mk_named_ty(arena, "FixedBuf", i64_ty, mk_named_ty(arena, "SIXTEEN", AST_NONE, AST_NONE)))
+    let fb_large = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE,
+        mk_named_ty(arena, "FixedBuf", i64_ty, mk_const_arg(arena, mk_int(arena, "99999"))))
+
+    assert_eq(hir.error_count(), 0)
+    // Equivalent integer spellings must produce the exact same generic instantiation TypeId
+    assert_eq(fb_dec, fb_hex)
+    assert_eq(fb_dec, fb_expr)
+    assert_eq(fb_dec, fb_const)
+
+    // Verify intern_generic_inst received valid TypeIds (never raw integers like 16 or 99999)
+    let dec_row = hir.pool.type_row(fb_dec)
+    assert_eq(dec_row.kind, HIR_TY_STRUCT)
+    assert_eq(hir_i64(dec_row.extra_len), 2)
+    let arg1_tid = hir.pool.extra_at(dec_row.extra_start + 1)
+    assert_msg(hir_i64(arg1_tid) < hir.pool.types.len(), "const arg TypeId must be in-bounds of TypePool")
+    let arg1_row = hir.pool.type_row(arg1_tid)
+    assert_eq(arg1_row.kind, HIR_TY_PARAM)
+    assert_msg(str_eq(hir.pool.sym_text(arg1_row.name_sym), "$const$16"), "expected canonical $const$16")
+    assert_eq(hir_i64(arg1_row.first), 16)
+
+    // Large const arg (99999) must also be a valid in-bounds TypeId
+    let large_row = hir.pool.type_row(fb_large)
+    assert_eq(large_row.kind, HIR_TY_STRUCT)
+    let large_arg1_tid = hir.pool.extra_at(large_row.extra_start + 1)
+    assert_msg(hir_i64(large_arg1_tid) < hir.pool.types.len(), "large const arg TypeId must be in-bounds")
+    let large_arg1_row = hir.pool.type_row(large_arg1_tid)
+    assert_eq(large_arg1_row.kind, HIR_TY_PARAM)
+    assert_msg(str_eq(hir.pool.sym_text(large_arg1_row.name_sym), "$const$99999"), "expected canonical $const$99999")
+    assert_eq(hir_i64(large_arg1_row.first), 99999)
+
+    // Verify [N]T sentinel and hir_subst_type_list substitution contract
+    let tp_n = hir.pool.intern_type_param("N", 1)
+    let _o2 = tparams.insert("N", tp_n)
+    let n_ident = arena.alloc_node(AST_EXPR_IDENT, 0, span0(), arena.intern_str("N"), 0, 0, 0)
+    let arr_n_ty = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE, mk_arr_ty(arena, i64_ty, n_ident))
+    assert_eq(hir_i64(hir.pool.type_row(arr_n_ty).second), 2147483649)
+
+    let subst_args = DomainVec[u32].with_capacity(2)
+    defer subst_args.destroy()
+    subst_args.push(HIR_TID_I64)
+    subst_args.push(arg1_tid)
+    let sub_ty = hir_subst_type_list(hir, arr_n_ty, subst_args)
+    let sub_row = hir.pool.type_row(sub_ty)
+    assert_eq(sub_row.kind, HIR_TY_ARRAY)
+    assert_eq(sub_row.first, HIR_TID_I64)
+    assert_eq(hir_i64(sub_row.second), 16)
+}
+
+@test("3. invalid const generic arguments emit E0202 and never push raw integers")
+fn test_const_generic_invalid_boundaries() {
+    let arena = AstArena.new(0)
+    defer arena.destroy()
+    let hir = TypedHir.new("r38_test")
+    defer hir.destroy()
+    let ctx = HirResolveContext.new(HirTargetLayout.host_default())
+    defer ctx.destroy()
+    let tparams = DomainMap[String, u32].with_capacity(4)
+    defer tparams.destroy()
+
+    register_fixed_buf(hir, ctx)
+    let i64_ty = mk_named_ty(arena, "i64", AST_NONE, AST_NONE)
+
+    let cg_neg = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE,
+        mk_named_ty(arena, "FixedBuf", i64_ty, mk_const_arg(arena, mk_neg(arena, mk_int(arena, "1")))))
+    let cg_2p31 = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE,
+        mk_named_ty(arena, "FixedBuf", i64_ty, mk_const_arg(arena, mk_int(arena, "2147483648"))))
+    let cg_2p32 = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE,
+        mk_named_ty(arena, "FixedBuf", i64_ty, mk_const_arg(arena, mk_int(arena, "4294967296"))))
+    let cg_2p64 = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE,
+        mk_named_ty(arena, "FixedBuf", i64_ty, mk_const_arg(arena, mk_int(arena, "18446744073709551616"))))
+    let cg_div0 = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE,
+        mk_named_ty(arena, "FixedBuf", i64_ty, mk_const_arg(arena, mk_bin(arena, 47, mk_int(arena, "1"), mk_int(arena, "0")))))
+
+    assert_eq(hir.diags.count_code("E0202"), 5)
+    // Error slots must hold HIR_TID_ERROR, never raw 0
+    assert_eq(hir.pool.extra_at(hir.pool.type_row(cg_neg).extra_start + 1), HIR_TID_ERROR)
+    assert_eq(hir.pool.extra_at(hir.pool.type_row(cg_2p31).extra_start + 1), HIR_TID_ERROR)
+    assert_eq(hir.pool.extra_at(hir.pool.type_row(cg_2p32).extra_start + 1), HIR_TID_ERROR)
+    assert_eq(hir.pool.extra_at(hir.pool.type_row(cg_2p64).extra_start + 1), HIR_TID_ERROR)
+    assert_eq(hir.pool.extra_at(hir.pool.type_row(cg_div0).extra_start + 1), HIR_TID_ERROR)
+}
+
+@test("4. array type length boundaries accept valid lengths and emit E0202 on invalid lengths")
+fn test_array_type_length_boundaries() {
+    let arena = AstArena.new(0)
+    defer arena.destroy()
+    let hir = TypedHir.new("r38_test")
+    defer hir.destroy()
+    let ctx = HirResolveContext.new(HirTargetLayout.host_default())
+    defer ctx.destroy()
+    let tparams = DomainMap[String, u32].with_capacity(4)
+    defer tparams.destroy()
+
+    let i64_ty = mk_named_ty(arena, "i64", AST_NONE, AST_NONE)
+
+    let arr_ok0 = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE, mk_arr_ty(arena, i64_ty, mk_int(arena, "0")))
+    let arr_ok4 = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE, mk_arr_ty(arena, i64_ty, mk_int(arena, "4")))
+    let arr_okmax = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE, mk_arr_ty(arena, i64_ty, mk_int(arena, "2147483647")))
+    assert_eq(hir.error_count(), 0)
+    assert_eq(hir_i64(hir.pool.type_row(arr_ok0).second), 0)
+    assert_eq(hir_i64(hir.pool.type_row(arr_ok4).second), 4)
+    assert_eq(hir_i64(hir.pool.type_row(arr_okmax).second), 2147483647)
+
+    let arr_neg = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE, mk_arr_ty(arena, i64_ty, mk_neg(arena, mk_int(arena, "1"))))
+    let arr_2p31 = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE, mk_arr_ty(arena, i64_ty, mk_int(arena, "2147483648")))
+    let arr_2p32 = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE, mk_arr_ty(arena, i64_ty, mk_int(arena, "4294967296")))
+    let arr_2p64 = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE, mk_arr_ty(arena, i64_ty, mk_int(arena, "18446744073709551616")))
+    let arr_div0 = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE, mk_arr_ty(arena, i64_ty, mk_bin(arena, 47, mk_int(arena, "1"), mk_int(arena, "0"))))
+    let arr_ovf = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE, mk_arr_ty(arena, i64_ty, mk_bin(arena, TOK_PLUS, mk_int(arena, "9223372036854775807"), mk_int(arena, "1"))))
+
+    assert_eq(arr_neg, HIR_TID_ERROR)
+    assert_eq(arr_2p31, HIR_TID_ERROR)
+    assert_eq(arr_2p32, HIR_TID_ERROR)
+    assert_eq(arr_2p64, HIR_TID_ERROR)
+    assert_eq(arr_div0, HIR_TID_ERROR)
+    assert_eq(arr_ovf, HIR_TID_ERROR)
+    assert_eq(hir.diags.count_code("E0202"), 6)
+}
+
+@test("5. array repeat expressions emit E0202 on div-zero, negative, and overflow without fallback")
+fn test_array_repeat_boundaries() {
+    let arena = AstArena.new(0)
+    defer arena.destroy()
+    let hir = TypedHir.new("r38_test")
+    defer hir.destroy()
+    let ctx = HirResolveContext.new(HirTargetLayout.host_default())
+    defer ctx.destroy()
+    let tparams = DomainMap[String, u32].with_capacity(4)
+    defer tparams.destroy()
+
+    let i64_ty = mk_named_ty(arena, "i64", AST_NONE, AST_NONE)
+    let arr_ok4 = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE, mk_arr_ty(arena, i64_ty, mk_int(arena, "4")))
+
+    let dummy_fn = HirFunc {
+        def_id: 0,
+        name_sym: hir.pool.intern_sym("dummy"),
+        link_sym: hir.pool.intern_sym("dummy"),
+        export_sym: hir.pool.intern_sym("dummy"),
+        owner_type_id: HIR_NONE,
+        impl_id: HIR_NONE,
+        is_pub: false,
+        is_imported: false,
+        is_method: false,
+        is_extern: false,
+        is_comptime: false,
+        is_generic: false,
+        is_poly_witness: false,
+        type_param_start: 0,
+        type_param_len: 0,
+        param_start: 0,
+        param_len: 0,
+        ret_type: HIR_TID_VOID,
+        cbpir_flags: 0,
+        effect_flags: HIR_EFF_NONE,
+        effects_of_param_mask: 0,
+        body_id: 0,
+        span: span0(),
+    }
+    let st = FnCheckState.new(0, 0, dummy_fn, ctx.meta_for_fn(0), 0)
+    defer st.destroy()
+
+    let (ok_rep, st1) = check_expr(arena, None, hir, ctx, st, mk_repeat(arena, mk_int(arena, "0"), mk_int(arena, "4")), arr_ok4)
+    assert_eq(hir.error_count(), 0)
+    assert_eq(hir.exprs.index_get(hir_i64(ok_rep)).type_id, arr_ok4)
+
+    // With expected [4]i64: invalid repeat counts must emit E0202 and never fall back to 0 or 4
+    let (r_div0, st2) = check_expr(arena, None, hir, ctx, st1, mk_repeat(arena, mk_int(arena, "0"), mk_bin(arena, 47, mk_int(arena, "1"), mk_int(arena, "0"))), arr_ok4)
+    let (r_neg, st3) = check_expr(arena, None, hir, ctx, st2, mk_repeat(arena, mk_int(arena, "0"), mk_neg(arena, mk_int(arena, "5"))), arr_ok4)
+    let (r_2p31, st4) = check_expr(arena, None, hir, ctx, st3, mk_repeat(arena, mk_int(arena, "0"), mk_int(arena, "2147483648")), arr_ok4)
+    let (r_ovf, st5) = check_expr(arena, None, hir, ctx, st4, mk_repeat(arena, mk_int(arena, "0"), mk_bin(arena, TOK_PLUS, mk_int(arena, "9223372036854775807"), mk_int(arena, "1"))), arr_ok4)
+    // Without expected array type
+    let (r_u64, _st6) = check_expr(arena, None, hir, ctx, st5, mk_repeat(arena, mk_int(arena, "0"), mk_int(arena, "18446744073709551616")), HIR_NONE)
+
+    assert_eq(hir.exprs.index_get(hir_i64(r_div0)).kind, HIR_EXPR_ERROR)
+    assert_eq(hir.exprs.index_get(hir_i64(r_neg)).kind, HIR_EXPR_ERROR)
+    assert_eq(hir.exprs.index_get(hir_i64(r_2p31)).kind, HIR_EXPR_ERROR)
+    assert_eq(hir.exprs.index_get(hir_i64(r_ovf)).kind, HIR_EXPR_ERROR)
+    assert_eq(hir.exprs.index_get(hir_i64(r_u64)).kind, HIR_EXPR_ERROR)
+    assert_eq(hir.diags.count_code("E0202"), 5)
+}
+
+// P1 regressions for unresolved lengths and explicit const generic bounds.
+@test("6. unresolved repeat counts are diagnosed even with an expected array length")
+fn test_unresolved_repeat_count_with_expected_array() {
+    let arena = AstArena.new(0)
+    defer arena.destroy()
+    let hir = TypedHir.new("r38_test")
+    defer hir.destroy()
+    let ctx = HirResolveContext.new(HirTargetLayout.host_default())
+    defer ctx.destroy()
+    let tparams = DomainMap[String, u32].with_capacity(4)
+    defer tparams.destroy()
+    let i64_ty = mk_named_ty(arena, "i64", AST_NONE, AST_NONE)
+    let arr_ok4 = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE,
+        mk_arr_ty(arena, i64_ty, mk_int(arena, "4")))
+    let dummy_fn = HirFunc {
+        def_id: 0, name_sym: hir.pool.intern_sym("dummy"), link_sym: hir.pool.intern_sym("dummy"),
+        export_sym: hir.pool.intern_sym("dummy"), owner_type_id: HIR_NONE, impl_id: HIR_NONE,
+        is_pub: false, is_imported: false, is_method: false, is_extern: false, is_comptime: false,
+        is_generic: false, is_poly_witness: false, type_param_start: 0, type_param_len: 0,
+        param_start: 0, param_len: 0, ret_type: HIR_TID_VOID, cbpir_flags: 0,
+        effect_flags: HIR_EFF_NONE, effects_of_param_mask: 0, body_id: 0, span: span0(),
+    }
+    let st = FnCheckState.new(0, 0, dummy_fn, ctx.meta_for_fn(0), 0)
+    defer st.destroy()
+    let n = arena.alloc_node(AST_EXPR_IDENT, 0, span0(), arena.intern_str("n"), 0, 0, 0)
+    let (rep, _st1) = check_expr(arena, None, hir, ctx, st,
+        mk_repeat(arena, mk_int(arena, "0"), n), arr_ok4)
+    assert_eq(hir.exprs.index_get(hir_i64(rep)).kind, HIR_EXPR_ERROR)
+    assert_eq(hir.diags.count_code("E0202"), 1)
+}
+
+@test("7. unresolved array type lengths are errors")
+fn test_unresolved_array_type_lengths() {
+    let arena = AstArena.new(0)
+    defer arena.destroy()
+    let hir = TypedHir.new("r38_test")
+    defer hir.destroy()
+    let ctx = HirResolveContext.new(HirTargetLayout.host_default())
+    defer ctx.destroy()
+    let tparams = DomainMap[String, u32].with_capacity(4)
+    defer tparams.destroy()
+    let i64_ty = mk_named_ty(arena, "i64", AST_NONE, AST_NONE)
+    let n = arena.alloc_node(AST_EXPR_IDENT, 0, span0(), arena.intern_str("n"), 0, 0, 0)
+    let big_n = mk_bin(arena, TOK_PLUS, n, mk_int(arena, "1"))
+    let arr_n = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE,
+        mk_arr_ty(arena, i64_ty, n))
+    let arr_big_n = hir_resolve_ast_type(arena, None, hir, ctx, tparams, HIR_NONE,
+        mk_arr_ty(arena, i64_ty, big_n))
+    assert_eq(arr_n, HIR_TID_ERROR)
+    assert_eq(arr_big_n, HIR_TID_ERROR)
+    assert_eq(hir.diags.count_code("E0202"), 2)
+}
+
+@test("8. explicit function const generic arguments use checked validation")
+fn test_explicit_function_const_generic_boundaries() {
+    let arena = AstArena.new(0)
+    defer arena.destroy()
+    let hir = TypedHir.new("r38_test")
+    defer hir.destroy()
+    let ctx = HirResolveContext.new(HirTargetLayout.host_default())
+    defer ctx.destroy()
+    let tparams = DomainMap[String, u32].with_capacity(4)
+    defer tparams.destroy()
+    let dummy_fn = HirFunc {
+        def_id: 0, name_sym: hir.pool.intern_sym("dummy"), link_sym: hir.pool.intern_sym("dummy"),
+        export_sym: hir.pool.intern_sym("dummy"), owner_type_id: HIR_NONE, impl_id: HIR_NONE,
+        is_pub: false, is_imported: false, is_method: false, is_extern: false, is_comptime: false,
+        is_generic: false, is_poly_witness: false, type_param_start: 0, type_param_len: 0,
+        param_start: 0, param_len: 0, ret_type: HIR_TID_VOID, cbpir_flags: 0,
+        effect_flags: HIR_EFF_NONE, effects_of_param_mask: 0, body_id: 0, span: span0(),
+    }
+    let st = FnCheckState.new(0, 0, dummy_fn, ctx.meta_for_fn(0), 0)
+    defer st.destroy()
+    let valid = hir_resolve_expr_type_arg(arena, None, hir, ctx, st, mk_int(arena, "16"))
+    let too_large = hir_resolve_expr_type_arg(arena, None, hir, ctx, st, mk_int(arena, "2147483648"))
+    assert_eq(hir.pool.type_row(valid).kind, HIR_TY_PARAM)
+    assert_eq(too_large, HIR_TID_ERROR)
+    assert_eq(hir.diags.count_code("E0202"), 1)
+}
