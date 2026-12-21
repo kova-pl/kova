@@ -256,7 +256,7 @@ fn main() -> void {
 
     // 32-bit
     let i32_max: i32 = 2147483647
-    let i32_min: i32 = -2147483647 - 1
+    let i32_min: i32 = -2147483648
     let u32_zero: u32 = 0
     let u32_max: u32 = 4294967295
     builtin.assert(builtin.wrapping_add(i32_max, 1) == i32_min)
@@ -313,6 +313,8 @@ fn main() -> void {
 
 SIDE_EFFECT_SRC = """\
 package test_r35_side_effects
+
+import std.collections.{Vec}
 
 fn push_u8(mut log: Vec[i64], tag: i64, value: u8) -> u8 {
     log.push(tag)
