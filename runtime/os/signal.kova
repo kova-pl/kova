@@ -4,6 +4,10 @@ import rt.mem.arena_layout.{at, store}
 import rt.os.capture.{keel_cancel_current}
 import rt.os.process.{keel_default_reactor, keel_reactor_wait_fd, kova_pal_cancel_deadline}
 
+type WaitCleanup = extern "C" fn(usize, i32)
+
+const CLEANUP_DEFER: i32 = 0
+
 extern "C" fn kova_pal_signal_state() -> usize
 extern "C" fn kova_pal_signal_lock()
 extern "C" fn kova_pal_signal_unlock()
@@ -13,6 +17,8 @@ extern "C" fn kova_pal_signal_release()
 extern "C" fn kova_pal_signal_notify(signal: i32) -> i32
 extern "C" fn kova_pal_signal_read(reader: isize) -> i32
 extern "C" fn keel_reactor_close_fd(reactor: usize, reader: isize)
+extern "C" fn keel_cleanup_push(node: usize, kind: i32, cleanup: WaitCleanup, ctx: usize)
+extern "C" fn keel_cleanup_remove(node: usize)
 
 @repr(.c)
 struct Watch {
@@ -22,14 +28,37 @@ struct Watch {
     waiting: bool,
 }
 
+@repr(.c)
+struct CleanupNode {
+    prev: usize,
+    callback: usize,
+    ctx: usize,
+    kind: u32,
+    armed: u32,
+}
+
 fn reader_offset() -> usize { return sizeof[i64]() as usize }
 fn active_offset() -> usize { return reader_offset() + sizeof[isize]() as usize }
+fn waiting_offset() -> usize { return active_offset() + 1 }
 
 fn retire_reader(state: usize) {
     unsafe {
-        keel_reactor_close_fd(keel_default_reactor(), (*at[Watch](state)).reader)
+        let reader = (*at[Watch](state)).reader
+        if reader == -1 { return }
+        keel_reactor_close_fd(keel_default_reactor(), reader)
         store[isize](state + reader_offset(), -1)
         kova_pal_signal_release()
+    }
+}
+
+fn finish_wait_locked(state: usize) -> bool {
+    unsafe {
+        store[bool](state + waiting_offset(), false)
+        if !(*at[Watch](state)).active {
+            retire_reader(state)
+            return false
+        }
+        return true
     }
 }
 
@@ -95,18 +124,25 @@ pub fn wait_shutdown(handle: i64, deadline: u64, cancel: usize) -> i64 {
             kova_pal_signal_unlock()
             return -3
         }
-        let waiting = state + active_offset() + 1
-        store[bool](waiting, true)
+        let mut cleanup_node = CleanupNode { prev: 0, callback: 0, ctx: 0, kind: 0, armed: 0 }
+        let node = builtin.addr(builtin.stack_addr(cleanup_node))
+        let cleanup: WaitCleanup = |state_addr: usize, _reason: i32| {
+            unsafe {
+                kova_pal_signal_lock()
+                let _ = finish_wait_locked(state_addr)
+                kova_pal_signal_unlock()
+            }
+        }
+        store[bool](state + waiting_offset(), true)
+        keel_cleanup_push(node, CLEANUP_DEFER, cleanup, state)
         kova_pal_signal_unlock()
 
         let result = await_signal(watch.reader, deadline, cancel)
         kova_pal_signal_lock()
-        defer { kova_pal_signal_unlock() }
-        store[bool](waiting, false)
-        if !(*at[Watch](state)).active {
-            retire_reader(state)
-            return -5
-        }
+        keel_cleanup_remove(node)
+        let active = finish_wait_locked(state)
+        kova_pal_signal_unlock()
+        if !active { return -5 }
         return result
     }
 }
