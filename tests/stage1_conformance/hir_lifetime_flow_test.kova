@@ -3,6 +3,233 @@ import stage1.storage.vec.{DomainVec}
 import stage1.hir_facts.function_snapshot.{HirSourceBlock}
 import stage1.hir_facts.lifetime_flow.{HirLifetimeEvent, HirLoan, check_live_loans}
 
+fn test_owner_mod_then_holder_mut_use_conflicts() {
+    // Issue loan (0) -> owner invalidates (1) -> holder mut use (2).
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirLifetimeEvent].new()
+    let loans = DomainVec[HirLoan].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer loans.drop()
+
+    blocks.push(HirSourceBlock { successor_end: 1 })
+    blocks.push(HirSourceBlock { successor_end: 2 })
+    blocks.push(HirSourceBlock { successor_end: 2 })
+    edges.push(1)
+    edges.push(2)
+    events.push(HirLifetimeEvent { binding: 2, defines: true })
+    events.push(HirLifetimeEvent { binding: 1, invalidates: true })
+    events.push(HirLifetimeEvent { binding: 2, defines: false, reads: false, invalidates: true })
+    loans.push(HirLoan { owner: 1, holder: 2, issued: 0 })
+
+    let res = check_live_loans(blocks, edges, events, loans)
+    assert(!res.complete)
+    assert_eq(res.checked, 1)
+    assert_eq(res.conflict, 1)
+    assert_eq(res.witness, 2)
+}
+
+fn test_owner_mod_then_holder_consume_conflicts() {
+    // Issue loan (0) -> neutral block (1) -> owner invalidates (2) -> holder consuming use (3).
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirLifetimeEvent].new()
+    let loans = DomainVec[HirLoan].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer loans.drop()
+
+    blocks.push(HirSourceBlock { successor_end: 1 })
+    blocks.push(HirSourceBlock { successor_end: 2 })
+    blocks.push(HirSourceBlock { successor_end: 3 })
+    blocks.push(HirSourceBlock { successor_end: 3 })
+    edges.push(1)
+    edges.push(2)
+    edges.push(3)
+    events.push(HirLifetimeEvent { binding: 2, defines: true })
+    events.push(HirLifetimeEvent {})
+    events.push(HirLifetimeEvent { binding: 1, invalidates: true })
+    events.push(HirLifetimeEvent { binding: 2, invalidates: true })
+    loans.push(HirLoan { owner: 1, holder: 2, issued: 0 })
+
+    let res = check_live_loans(blocks, edges, events, loans)
+    assert(!res.complete)
+    assert_eq(res.checked, 1)
+    assert_eq(res.conflict, 2)
+    assert_eq(res.witness, 3)
+}
+
+fn test_holder_mut_use_then_owner_mod_passes() {
+    // Issue loan (0) -> holder mut use (1) -> owner invalidates (2).
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirLifetimeEvent].new()
+    let loans = DomainVec[HirLoan].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer loans.drop()
+
+    blocks.push(HirSourceBlock { successor_end: 1 })
+    blocks.push(HirSourceBlock { successor_end: 2 })
+    blocks.push(HirSourceBlock { successor_end: 2 })
+    edges.push(1)
+    edges.push(2)
+    events.push(HirLifetimeEvent { binding: 2, defines: true })
+    events.push(HirLifetimeEvent { binding: 2, invalidates: true })
+    events.push(HirLifetimeEvent { binding: 1, invalidates: true })
+    loans.push(HirLoan { owner: 1, holder: 2, issued: 0 })
+
+    let res = check_live_loans(blocks, edges, events, loans)
+    assert(res.complete)
+    assert_eq(res.checked, 1)
+    assert_eq(res.conflict, -1)
+    assert_eq(res.witness, -1)
+}
+
+fn test_holder_redef_kills_old_loan() {
+    // Case A: Issue loan (0) -> holder redef (1, defines+invalidates) -> owner invalidates (2) -> holder mut use (3).
+    // Redefinition kills the old loan so subsequent owner invalidation and new-version holder use do not conflict.
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirLifetimeEvent].new()
+    let loans = DomainVec[HirLoan].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer loans.drop()
+
+    blocks.push(HirSourceBlock { successor_end: 1 })
+    blocks.push(HirSourceBlock { successor_end: 2 })
+    blocks.push(HirSourceBlock { successor_end: 3 })
+    blocks.push(HirSourceBlock { successor_end: 3 })
+    edges.push(1)
+    edges.push(2)
+    edges.push(3)
+    events.push(HirLifetimeEvent { binding: 2, defines: true })
+    events.push(HirLifetimeEvent { binding: 2, defines: true, invalidates: true })
+    events.push(HirLifetimeEvent { binding: 1, invalidates: true })
+    events.push(HirLifetimeEvent { binding: 2, invalidates: true })
+    loans.push(HirLoan { owner: 1, holder: 2, issued: 0 })
+
+    let after_redef = check_live_loans(blocks, edges, events, loans)
+    assert(after_redef.complete)
+    assert_eq(after_redef.checked, 1)
+    assert_eq(after_redef.conflict, -1)
+    assert_eq(after_redef.witness, -1)
+
+    // Case B: Issue loan (0) -> owner invalidates (1) -> holder redef (2, defines+invalidates) -> empty (3).
+    // A redefining invalidation on the holder must not count as a holder use keeping the old loan alive.
+    let _e1 = events.set(1, HirLifetimeEvent { binding: 1, invalidates: true })
+    let _e2 = events.set(2, HirLifetimeEvent { binding: 2, defines: true, invalidates: true })
+    let _e3 = events.set(3, HirLifetimeEvent {})
+
+    let before_redef = check_live_loans(blocks, edges, events, loans)
+    assert(before_redef.complete)
+    assert_eq(before_redef.checked, 1)
+    assert_eq(before_redef.conflict, -1)
+    assert_eq(before_redef.witness, -1)
+}
+
+fn test_mutually_exclusive_owner_mod_and_holder_invalidation_passes() {
+    // Issue loan (0) -> arm A: owner invalidates (1) -> join (3)
+    //                -> arm B: holder mut/consume use (2) -> join (3).
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirLifetimeEvent].new()
+    let loans = DomainVec[HirLoan].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer loans.drop()
+
+    blocks.push(HirSourceBlock { successor_end: 2 })
+    blocks.push(HirSourceBlock { successor_end: 3 })
+    blocks.push(HirSourceBlock { successor_end: 4 })
+    blocks.push(HirSourceBlock { successor_end: 4 })
+    edges.push(1)
+    edges.push(2)
+    edges.push(3)
+    edges.push(3)
+    events.push(HirLifetimeEvent { binding: 2, defines: true })
+    events.push(HirLifetimeEvent { binding: 1, invalidates: true })
+    events.push(HirLifetimeEvent { binding: 2, invalidates: true })
+    events.push(HirLifetimeEvent {})
+    loans.push(HirLoan { owner: 1, holder: 2, issued: 0 })
+
+    let res = check_live_loans(blocks, edges, events, loans)
+    assert(res.complete)
+    assert_eq(res.checked, 1)
+    assert_eq(res.conflict, -1)
+    assert_eq(res.witness, -1)
+}
+
+fn test_loop_backedge_reachable_holder_invalidation_conflicts() {
+    // Issue loan (0) -> loop header with holder mut use (1) -> owner invalidates (2) -> backedge (1) & exit (3).
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirLifetimeEvent].new()
+    let loans = DomainVec[HirLoan].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer loans.drop()
+
+    blocks.push(HirSourceBlock { successor_end: 1 })
+    blocks.push(HirSourceBlock { successor_end: 2 })
+    blocks.push(HirSourceBlock { successor_end: 4 })
+    blocks.push(HirSourceBlock { successor_end: 4 })
+    edges.push(1)
+    edges.push(2)
+    edges.push(1)
+    edges.push(3)
+    events.push(HirLifetimeEvent { binding: 2, defines: true })
+    events.push(HirLifetimeEvent { binding: 2, invalidates: true })
+    events.push(HirLifetimeEvent { binding: 1, invalidates: true })
+    events.push(HirLifetimeEvent {})
+    loans.push(HirLoan { owner: 1, holder: 2, issued: 0 })
+
+    let res = check_live_loans(blocks, edges, events, loans)
+    assert(!res.complete)
+    assert_eq(res.checked, 1)
+    assert_eq(res.conflict, 2)
+    assert_eq(res.witness, 1)
+}
+
+fn test_unreachable_holder_invalidation_no_conflict() {
+    // Issue loan (0) -> owner invalidates (1) -> exit (2); unreachable block (3) has holder mut/consume use.
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirLifetimeEvent].new()
+    let loans = DomainVec[HirLoan].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer loans.drop()
+
+    blocks.push(HirSourceBlock { successor_end: 1 })
+    blocks.push(HirSourceBlock { successor_end: 2 })
+    blocks.push(HirSourceBlock { successor_end: 2 })
+    blocks.push(HirSourceBlock { successor_end: 3 })
+    edges.push(1)
+    edges.push(2)
+    edges.push(2)
+    events.push(HirLifetimeEvent { binding: 2, defines: true })
+    events.push(HirLifetimeEvent { binding: 1, invalidates: true })
+    events.push(HirLifetimeEvent {})
+    events.push(HirLifetimeEvent { binding: 2, invalidates: true })
+    loans.push(HirLoan { owner: 1, holder: 2, issued: 0 })
+
+    let res = check_live_loans(blocks, edges, events, loans)
+    assert(res.complete)
+    assert_eq(res.checked, 1)
+    assert_eq(res.conflict, -1)
+    assert_eq(res.witness, -1)
+}
+
 fn main() {
     let blocks = DomainVec[HirSourceBlock].new()
     let edges = DomainVec[i64].new()
@@ -49,4 +276,12 @@ fn main() {
     assert(check_live_loans(blocks, edges, events, loans).complete)
     let _malformed = loans.set(0, HirLoan { owner: 1, holder: 2, issued: 1 })
     assert(!check_live_loans(blocks, edges, events, loans).complete)
+
+    test_owner_mod_then_holder_mut_use_conflicts()
+    test_owner_mod_then_holder_consume_conflicts()
+    test_holder_mut_use_then_owner_mod_passes()
+    test_holder_redef_kills_old_loan()
+    test_mutually_exclusive_owner_mod_and_holder_invalidation_passes()
+    test_loop_backedge_reachable_holder_invalidation_conflicts()
+    test_unreachable_holder_invalidation_no_conflict()
 }
