@@ -1585,6 +1585,11 @@ static void record_trap_defer(void* raw, keel_cleanup_reason_t reason) {
     }
 }
 
+static const char block_on_long_trap_message[] =
+    "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+    "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+    "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+
 static keel_trap_decision_t block_on_test_trap_decide(void* ctx, const keel_trap_info_t* info,
                                                       bool holding_shared_lock) {
     (void)info;
@@ -1645,7 +1650,7 @@ static int32_t block_on_trap_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* c
             keel_waker_retain(w);
             *f->retained_waker_out = w;
         }
-        keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, "block_on_frame suspended trap");
+        keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, block_on_long_trap_message);
     }
     if (f->out_value) *f->out_value = f->target_value;
     h->resume_fn = NULL;
@@ -1661,7 +1666,14 @@ typedef struct {
     int outer_defer_order;
     int frame_destroyed;
     int seq;
+    char trap_message[384];
 } block_on_init_trap_state_t;
+
+static void fill_block_on_trap_message(char* message, size_t capacity) {
+    require(capacity > 256, "trap message test buffer too small");
+    for (size_t i = 0; i + 1 < capacity; ++i) message[i] = (char)('a' + (i % 26));
+    message[capacity - 1] = '\0';
+}
 
 static keel_coro_frame_hdr_t* trapping_block_on_init_cb(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
     (void)out;
@@ -1679,7 +1691,8 @@ static keel_coro_frame_hdr_t* trapping_block_on_init_cb(keel_task_ctx_t* ctx, vo
     trap_defer_probe_t inner_probe = {&st->inner_defer_ran, &st->inner_defer_order, &st->seq};
     keel_cleanup_push(&inner_node, KEEL_CLEANUP_KIND_DEFER, record_trap_defer, &inner_probe);
 
-    keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "block_on_init explicit trap");
+    fill_block_on_trap_message(st->trap_message, sizeof(st->trap_message));
+    keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, st->trap_message);
     return &f->hdr;
 }
 
@@ -1740,8 +1753,10 @@ static void test_block_on_trap_guard_and_recovery(void) {
         require(decide_hits == 1, "outer decide handler must run once, got %d", decide_hits);
         require(trap.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC,
                 "unexpected trap kind: %d", (int)trap.kind);
-        require(trap.message && strcmp(trap.message, "block_on_init explicit trap") == 0,
-                "unexpected trap message: '%s'", trap.message ? trap.message : "(null)");
+        require(trap.message && strlen(trap.message) == sizeof(st.trap_message) - 1,
+                "block_on_init trap message was truncated: length=%zu", trap.message ? strlen(trap.message) : 0);
+        require(trap.pc_count > 0 && trap.pcs[0] != 0,
+                "block_on_init trap PCs were not preserved");
         require(st.inner_defer_ran == 1 && st.outer_defer_ran == 1,
                 "expected both inner and outer defers to run: inner=%d outer=%d",
                 st.inner_defer_ran, st.outer_defer_ran);
@@ -1809,8 +1824,11 @@ static void test_block_on_trap_guard_and_recovery(void) {
         require(decide_hits == 1, "outer decide handler must run once, got %d", decide_hits);
         require(call.outer_defer_ran == 1, "outer defer must run on block_on_frame trap");
         require(trap.kind == KEEL_TRAP_KIND_RUNTIME, "unexpected trap kind: %d", (int)trap.kind);
-        require(trap.message && strcmp(trap.message, "block_on_frame suspended trap") == 0,
-                "unexpected trap message: '%s'", trap.message ? trap.message : "(null)");
+        require(trap.message && strlen(trap.message) > 255,
+                "block_on_frame trap message was truncated: length=%zu",
+                trap.message ? strlen(trap.message) : 0);
+        require(trap.pc_count > 0 && trap.pcs[0] != 0,
+                "block_on_frame trap PCs were not preserved");
         require(destroy_count == 2, "expected both child and parent frames destroyed, got %d",
                 destroy_count);
         require(parent_destroy_order == 2, "parent must be destroyed after child, got order %d",
