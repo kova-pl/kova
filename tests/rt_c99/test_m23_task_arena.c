@@ -1599,6 +1599,24 @@ static keel_trap_decision_t block_on_test_trap_decide(void* ctx, const keel_trap
     return KEEL_TRAP_DECISION_ISOLATE_TASK;
 }
 
+static int64_t trap_for_same_context_rethrow(void* arg) {
+    (void)arg;
+    keel_trap("same-context rethrow");
+    return 0;
+}
+
+static int64_t rethrow_saved_trap_in_same_context(void* arg) {
+    int* decide_hits = (int*)arg;
+    keel_trap_info_t trap = {0};
+    bool ok = keel_rt_isolate_call(trap_for_same_context_rethrow, NULL,
+                                   block_on_test_trap_decide, decide_hits, NULL, &trap);
+    require(!ok, "inner trap must be caught before same-context rethrow");
+    require(trap.message == keel_rt_last_trap_message(),
+            "inner trap message must alias the saved trap message");
+    keel_trap_rethrow(&trap);
+    return 0;
+}
+
 typedef struct {
     keel_coro_frame_hdr_t hdr;
     int* destroy_count;
@@ -1739,6 +1757,18 @@ static void test_block_on_trap_guard_and_recovery(void) {
     keel_task_ctx_t* tls_before = keel_sl_current_ctx();
     const keel_task_envelope_64b_t* env_before = keel_obs_task_envelope_current();
     int64_t slab_live_before = keel_sl_global_stats().frame_bytes_live;
+
+    {
+        int decide_hits = 0;
+        keel_trap_info_t trap = {0};
+        bool ok = keel_rt_isolate_call(rethrow_saved_trap_in_same_context, &decide_hits,
+                                       block_on_test_trap_decide, &decide_hits, NULL, &trap);
+        require(!ok, "same-context rethrow must be caught by outer isolate_call");
+        require(decide_hits == 2, "same-context rethrow must consult both trap policies, got %d",
+                decide_hits);
+        require(trap.message && strcmp(trap.message, "same-context rethrow") == 0,
+                "same-context rethrow message was corrupted: '%s'", trap.message ? trap.message : "");
+    }
 
     /* 1. Explicit trap inside keel_sl_block_on_init callback. */
     {
