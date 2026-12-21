@@ -1264,11 +1264,6 @@ if(WIN32)
 endif()
 if(WIN32)
     target_sources(keel_rt_obs_stub PRIVATE runtime/native/rt_obs_uds_windows.c)
-    # The portable seed still imports the COFF UDS fallback. Keep its input
-    # upstream of the compiler that produces the native observation object.
-    add_library(keel_rt_obs_uds STATIC runtime/native/rt_obs_uds_windows.c)
-    target_include_directories(keel_rt_obs_uds PRIVATE runtime/abi/include)
-    keel_enable_warnings(keel_rt_obs_uds)
 endif()
 target_include_directories(keel_rt_obs_stub PUBLIC runtime/abi/include)
 set_target_properties(keel_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -1277,6 +1272,14 @@ if(UNIX)
     target_compile_options(keel_rt_obs_stub PRIVATE
         -Os -ffunction-sections -fdata-sections -fvisibility=hidden ${_keel_rt_atomic_flags})
 endif()
+endif()
+
+if(WIN32)
+    # The portable seed still imports the COFF UDS fallback. Define this target
+    # outside the runtime cache-miss block so cache hits can link it as well.
+    add_library(keel_rt_obs_uds STATIC runtime/native/rt_obs_uds_windows.c)
+    target_include_directories(keel_rt_obs_uds PRIVATE runtime/abi/include)
+    keel_enable_warnings(keel_rt_obs_uds)
 endif()
 
 if(WIN32)
