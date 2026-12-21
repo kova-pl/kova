@@ -1067,8 +1067,18 @@ fn finalize_generic_call_mono(hir: TypedHir, cur_st: FnCheckState, eid: ExprId,
     }
 fn type_satisfies_trait_bound(hir: TypedHir, ctx: HirResolveContext, actual_ty: TypeId, trait_id: DefId) -> bool {
 fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
-                                    actual_ty: TypeId, trait_id: DefId, depth: i64) -> bool {
-    if depth >= 16 { return true }
+                                    actual_ty: TypeId, trait_id: DefId, depth: i64,
+                                    active: DomainVec[u64]) -> bool {
+    // A structural proof that reaches the recursion limit is inconclusive.
+    // Treating it as valid can allow nested unique or non-copy fields through
+    // the layout checks.
+    if depth >= 16 { return false }
+    let visit_key = (builtin.to[u64](actual_ty) << 32) | builtin.to[u64](trait_id)
+    for seen_key in active {
+        if seen_key == visit_key { return false }
+    }
+    active.push(visit_key)
+    defer { let _ = active.pop() }
     if trait_id == HIR_NONE || hir_i64(trait_id) >= hir.traits.len() { return true }
     if actual_ty == HIR_NONE || hir.pool.is_error_or_unknown(actual_ty) { return true }
     let arow = hir.pool.type_row(actual_ty)
@@ -1152,7 +1162,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                                                         im_matches = false
                                                         break
                                                     }
-                                                } else if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, sub_ty, b.trait_id, depth + 1) {
+                                                } else if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, sub_ty, b.trait_id, depth + 1, active) {
                                                     im_matches = false
                                                     break
                                                 }
@@ -1190,17 +1200,17 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                 return true
             }
             if arow.kind == HIR_TY_ARRAY || arow.kind == HIR_TY_OPT {
-                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, arow.first, trait_id, depth + 1)
+                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, arow.first, trait_id, depth + 1, active)
             }
             if arow.kind == HIR_TY_RES {
-                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, arow.first, trait_id, depth + 1) &&
-                    type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, arow.second, trait_id, depth + 1)
+                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, arow.first, trait_id, depth + 1, active) &&
+                    type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, arow.second, trait_id, depth + 1, active)
             }
             if arow.kind == HIR_TY_TUPLE {
                 let mut ei: i64 = 0
                 while ei < hir_i64(arow.extra_len) {
                     let ety = hir.pool.extra_at(arow.extra_start + hir_u32(ei))
-                    if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, ety, trait_id, depth + 1) {
+                    if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, ety, trait_id, depth + 1, active) {
                         return false
                     }
                     ei += 1
@@ -1214,7 +1224,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                 return true
             }
             if arow.kind == HIR_TY_ARRAY {
-                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, arow.first, trait_id, depth + 1)
+                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, arow.first, trait_id, depth + 1, active)
             }
             return tr.is_imported && target_is_imported_nominal
         }
@@ -1225,27 +1235,20 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                 return true
             }
             if arow.kind == HIR_TY_ARRAY {
-                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, arow.first, trait_id, depth + 1)
+                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, arow.first, trait_id, depth + 1, active)
             }
             return tr.is_imported && target_is_imported_nominal
         }
     }
 
-    // Imported traits with non-local (imported or primitive) target types may be
-    // satisfied by upstream package impls that are not hydrated into `hir.impls`.
-    if tr.is_imported {
-        let target_is_local = target_def_id != HIR_NONE && hir_i64(target_def_id) < hir.types.len() &&
-            !hir.types.index_get(hir_i64(target_def_id)).is_imported
-        if !target_is_local {
-            return true
-        }
-    }
     return false
 }
 
 fn type_satisfies_trait_bound(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
                               actual_ty: TypeId, trait_id: DefId) -> bool {
-    return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, actual_ty, trait_id, 0)
+    let active = DomainVec[u64].with_capacity(16)
+    defer active.destroy()
+    return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, actual_ty, trait_id, 0, active)
 }
 
 fn check_call_trait_bounds(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,

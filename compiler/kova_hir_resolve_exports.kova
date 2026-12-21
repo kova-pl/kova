@@ -1662,6 +1662,29 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         i += 1
     }
 
+    // Hydrate exported impl evidence before imported functions are checked.
+    // The target key may name a primitive, so resolve it through the same type
+    // key path used for imported signatures instead of relying on a nominal ID.
+    i = 0
+    while i < imports.impls.len() {
+        let ei = imports.impls.index_get(i)
+        let target_tid = hir_resolve_type_key_str(hir, ctx, ei.target_name)
+        let trait_id = ctx.trait_by_name.get(ei.trait_name) ?? HIR_NONE
+        if target_tid != HIR_NONE && trait_id != HIR_NONE {
+            hir.impls.push(HirImplDef {
+                def_id: hir_u32(hir.impls.len()),
+                trait_sym: hir.pool.intern_sym(ei.trait_name),
+                trait_arg_type_id: HIR_NONE,
+                target_type_id: target_tid,
+                is_no_suspend: ei.is_no_suspend,
+                method_start: 0,
+                method_len: 0,
+                span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+            })
+        }
+        i += 1
+    }
+
     i = 0
     while i < imports.consts.len() {
         let ec = imports.consts.index_get(i)
@@ -1771,6 +1794,31 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             body_id: HIR_NONE,
             span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
         })
+        let mut bound_i: i64 = 0
+        while bound_i < hir_i64(ef.bound_len) {
+            let bound_raw = imports.str_pool.index_get(hir_i64(ef.bound_start) + bound_i)
+            let sep = hir_find_top_level_char(bound_raw, 124)
+            if sep > 0 {
+                let param_raw = str_slice(bound_raw, 0, sep)
+                let trait_raw = str_slice(bound_raw, sep + 1, str_len(bound_raw))
+                let param_idx = if let Some(v) = hir_parse_int_literal(param_raw) {
+                    if v >= 0 { hir_u32(v) } else { 0 }
+                } else { 0 }
+                let mut lookup = trait_raw
+                if let Some(mapped) = ctx.import_aliases.get(trait_raw) { lookup = mapped }
+                let mut trait_id = ctx.trait_by_name.get(lookup) ?? HIR_NONE
+                if trait_id == HIR_NONE {
+                    trait_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
+                }
+                hir.type_param_bounds.push(HirTypeParamBound {
+                    owner_fn_id: def_id,
+                    param_idx: param_idx,
+                    trait_id: trait_id,
+                    trait_sym: hir.pool.intern_sym(trait_raw),
+                })
+            }
+            bound_i += 1
+        }
         if str_eq(ef.owner_type, "") {
             let _old = ctx.func_by_name.insert(ef.name, def_id)
             if !str_eq(ef.pkg_name, "") {
