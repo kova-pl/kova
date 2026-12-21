@@ -31,6 +31,8 @@ import core.obs.log_export.{
     export_log_set_manual_polling,
 }
 
+pub const OBS_LOG_RING_CAPACITY: u32 = LOG_EXPORT_CAPACITY
+
 pub enum LogLevel {
     Debug,
     Info,
@@ -158,6 +160,59 @@ pub fn poll_log() -> Option[ExportLogRecord] { return export_log_poll() }
 
 pub fn dropped_logs() -> u64 { return export_log_dropped() }
 
+fn export_text_to_string(text: ExportLogText) -> String {
+    let n = builtin.to[i64](text.len)
+    if n <= 0 { return "" }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut i = 0
+    while i < n && i < LOG_TEXT_CAPACITY {
+        unsafe { keel_buf_push_byte(buffer, builtin.to[i64](text.bytes[i])) }
+        i += 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } + ""
+}
+
+fn level_from_severity(severity: u32) -> LogLevel {
+    if severity == 0 { return LogLevel.Debug }
+    if severity == 1 { return LogLevel.Info }
+    if severity == 2 { return LogLevel.Warn }
+    return LogLevel.Error
+}
+
+/// Poll one structured event while retaining the runtime trace anchor.
+pub fn poll_event() -> Option[ObsEvent] {
+    let Some(record) = export_log_poll() else { return None }
+    let mut fields = LogFields.empty()
+    let mut i = 0
+    let count = builtin.to[i64](record.field_count)
+    while i < count && i < OBS_MAX_INLINE_FIELDS {
+        let field = record.fields[i]
+        let key = export_text_to_string(field.key)
+        if field.kind == 0 {
+            fields = fields.str(key, export_text_to_string(field.text))
+        } else if field.kind == 1 {
+            fields = fields.int(key, field.number)
+        } else if field.kind == 2 {
+            fields = fields.bool_val(key, field.number != 0)
+        }
+        i += 1
+    }
+    return Some(ObsEvent {
+        name: export_text_to_string(record.message),
+        level: level_from_severity(record.anchor.severity),
+        site_id: record.anchor.site_id,
+        fields: fields,
+        trace_id_hi: record.anchor.trace_id_hi,
+        trace_id_lo: record.anchor.trace_id_lo,
+        span_id: record.anchor.span_id,
+    })
+}
+
+pub fn emit(ev: ObsEvent) -> EmitReceipt {
+    return emit_bounded(ev, LOG_EXPORT_CAPACITY)
+}
+
 @inline(.never)
 fn log_anchor_context() -> i64 {
     let envelope = current_task_envelope()
@@ -169,6 +224,76 @@ fn log_anchor_context() -> i64 {
 pub struct Logger {
     minimum: LogLevel,
     base_fields: LogFields,
+}
+
+/// A structured event submitted to the bounded observation ring.
+pub struct ObsEvent {
+    pub name: String,
+    pub level: LogLevel,
+    pub site_id: u32,
+    pub fields: LogFields,
+    pub trace_id_hi: u64,
+    pub trace_id_lo: u64,
+    pub span_id: u64,
+}
+
+pub struct EmitReceipt {
+    pub admitted: bool,
+    pub log_seq: u64,
+    pub queue_depth: u64,
+    pub dropped_total: u64,
+}
+
+impl ObsEvent {
+    @pure
+    pub fn new(name: String) -> ObsEvent {
+        return ObsEvent {
+            name: name, level: LogLevel.Info, site_id: 0, fields: LogFields.empty(),
+            trace_id_hi: 0, trace_id_lo: 0, span_id: 0,
+        }
+    }
+
+    @pure
+    pub fn create(level: LogLevel, name: String) -> ObsEvent {
+        let mut event = ObsEvent.new(name)
+        event.level = level
+        return event
+    }
+
+    @pure
+    pub fn with_level(mut self, level: LogLevel) -> ObsEvent { self.level = level; return self }
+
+    @pure
+    pub fn with_site(mut self, site_id: u32) -> ObsEvent { self.site_id = site_id; return self }
+
+    @pure
+    pub fn with_fields(mut self, fields: LogFields) -> ObsEvent {
+        self.fields = self.fields.merge(fields)
+        return self
+    }
+
+    @pure
+    pub fn str(mut self, key: String, val: String) -> ObsEvent {
+        self.fields = self.fields.str(key, val)
+        return self
+    }
+
+    @pure
+    pub fn int(mut self, key: String, val: i64) -> ObsEvent {
+        self.fields = self.fields.int(key, val)
+        return self
+    }
+
+    @pure
+    pub fn bool_val(mut self, key: String, val: bool) -> ObsEvent {
+        self.fields = self.fields.bool_val(key, val)
+        return self
+    }
+
+    pub fn with_span(mut self, span: Span) -> ObsEvent {
+        self.fields = self.fields.merge(span.log_fields())
+        return self
+    }
 }
 
 impl Logger {
@@ -281,6 +406,30 @@ impl Logger {
 
     pub fn error_msg(self, msg: String) -> void {
         self.error(msg, LogFields.empty())
+    }
+}
+
+pub fn emit_bounded(ev: ObsEvent, capacity: u32) -> EmitReceipt {
+    let cap = if capacity > 0 && capacity < LOG_EXPORT_CAPACITY { capacity } else { LOG_EXPORT_CAPACITY }
+    let anchor = log_anchor_context()
+    let merged = scoped_log_fields(ev.fields, (anchor & 1) == 0, (anchor & 2) == 0)
+    let mut record = empty_export_record(builtin.lossy_to[u32](level_rank(ev.level)), ev.site_id)
+    record.anchor.trace_id_hi = ev.trace_id_hi
+    record.anchor.trace_id_lo = ev.trace_id_lo
+    record.anchor.span_id = ev.span_id
+    record.message = copy_export_text(ev.name)
+    record.field_count = builtin.lossy_to[u32](merged.size)
+    let mut index = 0
+    while index < merged.size {
+        record.fields[index] = export_field(merged.entries[merged.size - index - 1])
+        index += 1
+    }
+    let receipt = export_log_submit_bounded(record, cap)
+    return EmitReceipt {
+        admitted: receipt.depth > 0,
+        log_seq: receipt.log_seq,
+        queue_depth: receipt.depth,
+        dropped_total: export_log_dropped(),
     }
 }
 
