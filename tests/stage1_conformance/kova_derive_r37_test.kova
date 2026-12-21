@@ -1,0 +1,243 @@
+//! R37 Regression Tests for HIR Derive Expansion:
+//! 1. `field.get(self)` and `field.get(self.inner)` receiver preservation
+//! 2. `hdrv_eval_ct_cond` support for `>=`, `<=`, `&&`, `||`, and nested parens
+//! 3. `@json(flatten: true, skip_serializing: true)` and
+//!    `@json(flatten: true, skip_deserializing: true)` independent flatten tracking
+
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+import std.meta
+
+// ── 1. field.get(self) & field.get(self.inner) ───────────────────────────────
+
+pub struct InnerPair {
+    pub a: i64,
+    pub b: i64,
+}
+
+pub trait ReceiverSum {
+    fn sum_self(self) -> i64 {
+        let mut total: i64 = 0
+        comptime for (idx, field) in meta.fields(comptime Self) {
+            comptime if idx >= 0 && field.is_numeric {
+                total += field.get(self)
+            }
+        }
+        return total
+    }
+}
+
+pub trait NestedReceiverSum {
+    fn sum_inner_fields(self) -> i64 {
+        let mut total: i64 = 0
+        comptime for (idx, field) in meta.fields(comptime Self) {
+            comptime if idx >= 0 && field.is_numeric {
+                total += field.get(self.inner)
+            }
+        }
+        return total
+    }
+}
+
+@derive(ReceiverSum, NestedReceiverSum)
+pub struct BoxedPair {
+    pub a: i64,
+    pub b: i64,
+    pub inner: InnerPair,
+}
+
+@test("field.get preserves self and self.inner receivers")
+fn test_field_get_receivers() -> void {
+    let bp = BoxedPair {
+        a: 3,
+        b: 4,
+        inner: InnerPair { a: 10, b: 25 },
+    }
+    assert_eq(bp.sum_self(), 7)
+    assert_eq(bp.sum_inner_fields(), 35)
+}
+
+// ── 2. comptime if >=, <=, &&, ||, and nested parentheses ────────────────────
+
+pub trait CondProbe {
+    fn count_ge_zero(self) -> i64 {
+        let mut n: i64 = 0
+        comptime for (idx, field) in meta.fields(comptime Self) {
+            comptime if idx >= 0 {
+                n += 1
+            }
+        }
+        return n
+    }
+
+    fn first_matching(self) -> String {
+        let mut out = ""
+        comptime for (idx, field) in meta.fields(comptime Self) {
+            comptime if idx <= 0 && (field.is_string || field.is_numeric) {
+                out = out + field.name
+            }
+        }
+        return out
+    }
+
+    fn nested_logic(self) -> String {
+        let mut out = ""
+        comptime for (idx, field) in meta.fields(comptime Self) {
+            comptime if (idx >= 1 && field.is_numeric) || (idx <= 0 && (field.is_string && !field.is_bool)) {
+                if out != "" { out = out + "," }
+                out = out + field.name
+            }
+        }
+        return out
+    }
+
+    fn count_gt_neg_one(self) -> i64 {
+        let mut n: i64 = 0
+        comptime for (idx, field) in meta.fields(comptime Self) {
+            comptime if idx > -1 && !(idx <= -1) {
+                n += 1
+            }
+        }
+        return n
+    }
+
+    fn bool_eq_nested(self) -> String {
+        let mut out = ""
+        comptime for (idx, field) in meta.fields(comptime Self) {
+            comptime if ((!field.is_bool) == true) && ((idx >= 0) == field.is_numeric) {
+                if out != "" { out = out + "," }
+                out = out + field.name
+            }
+        }
+        return out
+    }
+}
+
+@derive(CondProbe)
+pub struct ProbeTarget {
+    pub title: String,
+    pub count: i64,
+    pub active: bool,
+}
+
+@test("comptime if evaluates >=, <=, &&, || and nested parens")
+fn test_comptime_if_conditions() -> void {
+    let p = ProbeTarget {
+        title: "kova",
+        count: 5,
+        active: true,
+    }
+    assert_eq(p.count_ge_zero(), 3)
+    assert_eq(p.first_matching(), "title")
+    assert_eq(p.nested_logic(), "title,count")
+    assert_eq(p.count_gt_neg_one(), 3)
+    assert_eq(p.bool_eq_nested(), "count")
+}
+
+// ── 3. @json(flatten: true, skip_serializing / skip_deserializing) ───────────
+
+@derive(Json)
+pub struct FlatMeta {
+    pub code: i64,
+    pub flag: bool,
+}
+
+@derive(Json)
+pub struct SkipSerFlatten {
+    pub id: i64,
+    @json(flatten: true, skip_serializing: true)
+    pub meta: FlatMeta,
+}
+
+@derive(Json)
+pub struct SkipDeFlattenDefault {
+    pub id: i64,
+    @json(flatten: true, skip_deserializing: true)
+    pub meta: FlatMeta = FlatMeta { code: 7, flag: false },
+}
+
+@derive(Json)
+pub struct FlatMetaText {
+    pub label: String,
+    pub note: String,
+    pub code: i64,
+}
+
+@derive(Json)
+pub struct SkipDeFlattenTextDefault {
+    pub id: i64,
+    @json(flatten: true, skip_deserializing: true)
+    pub meta: FlatMetaText = FlatMetaText { label: "v1", note: "", code: 7 },
+}
+
+@derive(Json)
+pub struct SkipDeFlattenRequired {
+    pub id: i64,
+    @json(flatten: true, skip_deserializing: true)
+    pub meta: FlatMeta,
+}
+
+@test("@json(flatten: true, skip_serializing: true) skips encode but decodes flatten")
+fn test_json_flatten_skip_serializing() -> void {
+    let v = SkipSerFlatten {
+        id: 1,
+        meta: FlatMeta { code: 42, flag: true },
+    }
+    assert_eq(v.to_json(), "{\"id\":1}")
+
+    let decoded = SkipSerFlatten.from_json_typed("{\"id\":7,\"code\":99,\"flag\":true}") catch {
+        assert(false)
+        return
+    }
+    assert_eq(decoded.id, 7)
+    assert_eq(decoded.meta.code, 99)
+    assert(decoded.meta.flag)
+}
+
+@test("@json(flatten: true, skip_deserializing: true) encodes flatten but skips decode")
+fn test_json_flatten_skip_deserializing() -> void {
+    let v = SkipDeFlattenDefault {
+        id: 2,
+        meta: FlatMeta { code: 55, flag: true },
+    }
+    assert_eq(v.to_json(), "{\"id\":2,\"code\":55,\"flag\":true}")
+
+    let decoded = SkipDeFlattenDefault.from_json_typed("{\"id\":3,\"code\":999,\"flag\":true}") catch {
+        assert(false)
+        return
+    }
+    assert_eq(decoded.id, 3)
+    assert_eq(decoded.meta.code, 7)
+    assert(!decoded.meta.flag)
+
+    let tv = SkipDeFlattenTextDefault {
+        id: 5,
+        meta: FlatMetaText { label: "v2", note: "ok", code: 88 },
+    }
+    assert_eq(tv.to_json(), "{\"id\":5,\"label\":\"v2\",\"note\":\"ok\",\"code\":88}")
+
+    let tdecoded = SkipDeFlattenTextDefault.from_json_typed("{\"id\":6,\"label\":\"ignored\",\"note\":\"x\",\"code\":99}") catch {
+        assert(false)
+        return
+    }
+    assert_eq(tdecoded.id, 6)
+    assert_eq(tdecoded.meta.label, "v1")
+    assert_eq(tdecoded.meta.note, "")
+    assert_eq(tdecoded.meta.code, 7)
+
+    let req = SkipDeFlattenRequired {
+        id: 4,
+        meta: FlatMeta { code: 12, flag: true },
+    }
+    assert_eq(req.to_json(), "{\"id\":4,\"code\":12,\"flag\":true}")
+    match SkipDeFlattenRequired.from_json_typed("{\"id\":4,\"code\":12,\"flag\":true}") {
+        Ok(_) => { assert(false) },
+        Err(e) => { assert(e == JsonDecodeErr.MissingField) },
+    }
+}
+
+fn main() -> void {
+    test_field_get_receivers()
+    test_comptime_if_conditions()
+    test_json_flatten_skip_serializing()
+    test_json_flatten_skip_deserializing()
+}

@@ -16,6 +16,22 @@ pub struct McpFrame {
 const MAX_HEADER: i64 = 8192
 const MAX_BODY: i64 = 67108864
 
+fn mcp_has_truncated_utf8_suffix(input: String, start: i64, end: i64) -> bool {
+    if end <= start { return false }
+    let mut at = end - 1
+    let mut continuations = 0
+    while at >= start {
+        let ch = byte_at(input, at)
+        if ch < 128 || ch >= 192 { break }
+        continuations = continuations + 1
+        at = at - 1
+    }
+    if at < start { return true }
+    let lead = byte_at(input, at)
+    let width = if lead < 128 { 1 } else if lead < 224 { 2 } else if lead < 240 { 3 } else if lead < 248 { 4 } else { 1 }
+    return width > continuations + 1
+}
+
 pub fn mcp_encode_frame(framing: McpFraming, body: String) -> Result[String, String] {
     let size = byte_len(body)
     if size > MAX_BODY { return Err("MCP body too large") }
@@ -84,6 +100,14 @@ pub fn mcp_decode_frame(framing: McpFraming, input: String) -> Result[Option[Mcp
 
     if length < 0 { return Err("missing Content-Length") }
     let consumed = start_body + length
-    if byte_len(input) < consumed { return Ok(None) }
+    let input_len = byte_len(input)
+    if input_len < consumed { return Ok(None) }
+    if consumed < input_len {
+        let next = byte_at(input, consumed)
+        if next >= 128 && next < 192 { return Err("Content-Length splits UTF-8 code point") }
+    }
+    if mcp_has_truncated_utf8_suffix(input, start_body, consumed) {
+        return Err("Content-Length ends with truncated UTF-8 code point")
+    }
     return Ok(Some(McpFrame { body: byte_slice(input, start_body, consumed), consumed: consumed }))
 }

@@ -137,6 +137,13 @@ elseif(KEEL_PREBUILT_LLVM_BRIDGE AND NOT _keel_prebuilt_shared_bridge AND NOT KE
 else()
     project(kova VERSION 0.5.0 LANGUAGES C CXX)
 endif()
+if(APPLE AND CMAKE_CXX_COMPILER_LOADED)
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-fno-typed-cxx-new-delete" KOVA_CXX_SUPPORTS_NO_TYPED_NEW_DELETE)
+    if(KOVA_CXX_SUPPORTS_NO_TYPED_NEW_DELETE)
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-typed-cxx-new-delete>)
+    endif()
+endif()
 include(cmake/kova_local_bootstrap_cache.cmake)
 get_property(_keel_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 string(TOUPPER "${CMAKE_BUILD_TYPE}" _keel_build_type)
@@ -3526,6 +3533,8 @@ add_test(NAME kova_compiler_and_lint_memory_budget
         ${_keel_memory_test_class}.test_hello_check_and_build_memory
         ${_keel_memory_test_class}.test_materialized_kir_retains_shared_body_digest
         ${_keel_memory_test_class}.test_same_package_directory_lint_shares_source_checks_and_semantic_hints
+        ${_keel_memory_test_class}.test_lint_distinguishes_packages_and_keeps_sibling_copy_warnings
+        ${_keel_memory_test_class}.test_lint_rechecks_siblings_after_package_analysis_fails
         ${_keel_memory_test_class}.test_cross_file_lint_batches_preserve_order_with_bounded_rss)
 foreach(_keel_memory_case IN ITEMS compiler_check_memory_and_phase_trace lint_peak_rss_and_retained_import_diagnostic)
     add_test(NAME kova_compiler_and_lint_memory_budget_${_keel_memory_case}

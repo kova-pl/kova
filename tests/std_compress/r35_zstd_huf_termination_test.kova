@@ -1,0 +1,98 @@
+//! Regression tests for strict FSE-compressed Huffman weight stream termination
+//! in `std.compress.zstd_stream` (RFC 8878 §4.2.1.2).
+
+package tests.std_compress.r35_zstd_huf_termination_test
+
+import std.bytes.{Bytes}
+import std.compress.zstd_stream.stream
+import std.encoding.{ByteString, hex_decode}
+
+fn decode_hex_bs(hex: String) -> ByteString {
+    return hex_decode(hex) catch {
+        assert_eq(0, 1)
+        return ByteString.from_str("")
+    }
+}
+
+fn decode_hex_bytes(hex: String) -> Bytes {
+    let raw = decode_hex_bs(hex)
+    return raw.to_bytes() catch {
+        assert_eq(0, 1)
+        return Bytes.new()
+    }
+}
+
+fn expect_decode_ok(frame_hex: String, expected_hex: String) -> void {
+    let frame = decode_hex_bs(frame_hex)
+    let out = decode_all(frame, ZstdLimits.defaults(), ZstdOptions.defaults()) catch {
+        assert_eq(0, 1)
+        return
+    }
+    defer out.drop()
+    let expected = decode_hex_bytes(expected_hex)
+    defer expected.drop()
+    assert(out.eq(expected.as_slice()))
+}
+
+fn expect_decode_err(frame_hex: String, expected: ZstdErr) -> void {
+    let frame = decode_hex_bs(frame_hex)
+    let res = decode_all(frame, ZstdLimits.defaults(), ZstdOptions.defaults())
+    match res {
+        Ok(move out) => {
+            out.drop()
+            assert_eq(0, 1)
+        },
+        Err(actual) => {
+            assert(actual == expected)
+        },
+    }
+}
+
+@test("valid 255 explicit FSE Huffman weights boundary decodes cleanly")
+fn valid_max_255_explicit_fse_weights_test() -> void {
+    // ncount 10 3F (accuracy=5, symbols 0..1 with equal counts 16/16) + 33x FF (263 payload bits):
+    // 10 initial state bits + 253 single-bit updates -> overrun on state2 (use_first == false),
+    // appending final weight from state1 for exactly 255 explicit weights (+1 implied = 256).
+    let frame_hex = "28b52ffd000055010012800923103fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000100"
+    expect_decode_ok(frame_hex, "00")
+}
+
+@test("unterminated or overflowing FSE Huffman weight streams return Malformed")
+fn malformed_unterminated_fse_weights_test() -> void {
+    // 34x FF (271 payload bits): loop reaches weight_count == 255 without overrunning.
+    // Must be rejected as Malformed before calling zstd_implied_huf.
+    let unterminated_hex = "28b52ffd00005d010012c00924103fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000100"
+    expect_decode_err(unterminated_hex, ZstdErr.Malformed)
+
+    // 33x FF + 01 (264 payload bits): overrun happens on the 255th weight before appending
+    // the final alternate state (256 explicit weights would exceed the 255 limit).
+    let overrun_at_255_hex = "28b52ffd00005d010012c00924103fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff01000100"
+    expect_decode_err(overrun_at_255_hex, ZstdErr.Malformed)
+}
+
+@test("shorter valid FSE weight streams cover both alternating overrun paths")
+fn valid_shorter_fse_weights_both_overrun_paths_test() -> void {
+    // Odd weight count (3 explicit weights [1, 1, 1], implied weight 1 -> 4 symbols 0..3):
+    // 11 payload bits (FF 0F) -> overrun while updating state2 (use_first == false),
+    // final weight emitted from state1.
+    let short_odd_use_second_hex = "28b52ffd000055000022800104103fff0f1600"
+    expect_decode_ok(short_odd_use_second_hex, "0102")
+
+    // Even weight count (4 explicit weights [1, 0, 1, 1], implied weight 1 -> symbols 0,2,3,4):
+    // 12 payload bits (8A 1F) -> overrun while updating state1 (use_first == true),
+    // final weight emitted from state2.
+    let short_even_use_first_hex = "28b52ffd000055000022800104103f8a1f1600"
+    expect_decode_ok(short_even_use_first_hex, "0203")
+}
+
+@test("missing sentinel returns Malformed and truncated initial FSE state returns Truncated")
+fn missing_sentinel_and_truncated_init_state_test() -> void {
+    // Last byte of FSE reverse bitstream is 0x00 (missing sentinel bit) -> Malformed.
+    let missing_sentinel_hex = "28b52ffd000055000022800104103fff001600"
+    expect_decode_err(missing_sentinel_hex, ZstdErr.Malformed)
+
+    // FSE reverse bitstream is 1 byte (0xFF = 7 payload bits < 2 * accuracy = 10 bits)
+    // -> overrun while reading initial state1/state2 -> Truncated.
+    let truncated_init_hex = "28b52ffd00004d000022400103103fff1600"
+    expect_decode_err(truncated_init_hex, ZstdErr.Truncated)
+}

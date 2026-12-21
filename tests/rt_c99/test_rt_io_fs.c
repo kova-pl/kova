@@ -497,6 +497,145 @@ static void test_reactor_wait_fd_async_admission_failure_and_immediate_ready(voi
     }
     keel_reactor_destroy(reactor);
 }
+static void close_raw_pair(io_pair_t pair) {
+#if defined(_WIN32)
+    CHECK(closesocket((SOCKET)pair.reader) == 0);
+    CHECK(closesocket((SOCKET)pair.writer) == 0);
+#else
+    CHECK(close((int)pair.reader) == 0);
+    CHECK(close((int)pair.writer) == 0);
+#endif
+}
+typedef struct {
+    keel_reactor_t* reactor;
+    test_barrier_t* barrier;
+    test_signal_t destroying;
+    _Atomic bool destroyed;
+} async_destroy_t;
+static void destroy_reactor_thread(void* arg) {
+    async_destroy_t* state = arg;
+    if (state->barrier) {
+        barrier_wait(state->barrier, 2);
+    } else {
+        signal_post(&state->destroying);
+    }
+    keel_reactor_destroy(state->reactor);
+    atomic_store_explicit(&state->destroyed, true, memory_order_release);
+}
+static void test_reactor_async_handle_destroy_release_stress(void) {
+    for (unsigned round = 0; round < 16; ++round) {
+        keel_reactor_t* reactor = keel_reactor_create();
+        CHECK(reactor);
+        io_pair_t pair = make_io_pair();
+        keel_cancel_source_t source;
+        keel_cancel_source_init(&source);
+        keel_cancel_state_t cancel;
+        keel_cancel_init(&cancel, keel_cancel_source_token(&source), 0);
+
+        async_watch_t sleep_w = {.result = KEEL_IO_OTHER};
+        async_watch_t fd_w = {.result = KEEL_IO_OTHER};
+        async_watch_t watch_w = {.result = KEEL_IO_OTHER};
+        keel_reactor_timer_t* h_sleep = NULL;
+        void* h_fd = NULL;
+
+        CHECK(keel_reactor_sleep_async(reactor, 4 * SECOND_NS, &cancel,
+                                       async_watch_cb, &sleep_w, &h_sleep) == KEEL_IO_OK &&
+              h_sleep != NULL);
+        CHECK(keel_reactor_wait_fd_async(reactor, pair.reader, KEEL_REACTOR_READ, &cancel,
+                                         deadline_after(4), async_fd_wait_cb, &fd_w, &h_fd) == KEEL_IO_OK &&
+              h_fd != NULL);
+        CHECK(keel_reactor_watch_fd_async(reactor, pair.reader, KEEL_REACTOR_READ, 0,
+                                          async_watch_cb, &watch_w) == KEEL_IO_OK);
+
+        async_destroy_t destroy_state = {.reactor = reactor, .barrier = NULL};
+        keel_os_thread_t destroyer = start_thread(destroy_reactor_thread, &destroy_state);
+        CHECK(signal_take(&destroy_state.destroying, 2 * SECOND_NS));
+
+        CHECK(watch_finished(&sleep_w, KEEL_IO_CLOSED));
+        CHECK(watch_finished(&fd_w, KEEL_IO_CLOSED));
+        CHECK(watch_finished(&watch_w, KEEL_IO_CLOSED));
+        CHECK(!atomic_load_explicit(&destroy_state.destroyed, memory_order_acquire));
+
+        keel_io_err_t sleep_polled = KEEL_IO_OTHER;
+        int32_t fd_polled = KEEL_IO_OTHER;
+        CHECK(keel_reactor_timer_poll(h_sleep, &sleep_polled) && sleep_polled == KEEL_IO_CLOSED);
+        CHECK(keel_reactor_wait_fd_poll(h_fd, &fd_polled) && fd_polled == KEEL_IO_CLOSED);
+
+        if ((round & 1u) == 0) {
+            keel_reactor_timer_release(h_sleep);
+            CHECK(!atomic_load_explicit(&destroy_state.destroyed, memory_order_acquire));
+            keel_reactor_wait_fd_release(h_fd);
+        } else {
+            keel_reactor_wait_fd_release(h_fd);
+            CHECK(!atomic_load_explicit(&destroy_state.destroyed, memory_order_acquire));
+            keel_reactor_timer_release(h_sleep);
+        }
+
+        keel_os_thread_join(destroyer);
+        CHECK(atomic_load_explicit(&destroy_state.destroyed, memory_order_acquire));
+        CHECK(atomic_load(&watch_w.calls) == 1);
+        close_raw_pair(pair);
+    }
+
+    for (unsigned round = 0; round < 64; ++round) {
+        keel_reactor_t* reactor = keel_reactor_create();
+        CHECK(reactor);
+        io_pair_t pair = make_io_pair();
+        keel_cancel_source_t source;
+        keel_cancel_source_init(&source);
+        keel_cancel_state_t cancel;
+        keel_cancel_init(&cancel, keel_cancel_source_token(&source), 0);
+
+        async_watch_t sleep_w = {.result = KEEL_IO_OTHER};
+        async_watch_t fd_w = {.result = KEEL_IO_OTHER};
+        async_watch_t watch_w = {.result = KEEL_IO_OTHER};
+        keel_reactor_timer_t* h_sleep = NULL;
+        void* h_fd = NULL;
+
+        CHECK(keel_reactor_sleep_async(reactor, 4 * SECOND_NS, &cancel,
+                                       async_watch_cb, &sleep_w, &h_sleep) == KEEL_IO_OK &&
+              h_sleep != NULL);
+        CHECK(keel_reactor_wait_fd_async(reactor, pair.reader, KEEL_REACTOR_READ, &cancel,
+                                         deadline_after(4), async_fd_wait_cb, &fd_w, &h_fd) == KEEL_IO_OK &&
+              h_fd != NULL);
+        CHECK(keel_reactor_watch_fd_async(reactor, pair.reader, KEEL_REACTOR_READ, 0,
+                                          async_watch_cb, &watch_w) == KEEL_IO_OK);
+
+        test_barrier_t barrier = {0};
+        async_destroy_t destroy_state = {.reactor = reactor, .barrier = &barrier};
+        keel_os_thread_t destroyer = start_thread(destroy_reactor_thread, &destroy_state);
+        barrier_wait(&barrier, 2);
+
+        switch (round % 4u) {
+            case 0:
+                keel_reactor_timer_release(h_sleep);
+                keel_reactor_wait_fd_release(h_fd);
+                break;
+            case 1:
+                keel_reactor_wait_fd_release(h_fd);
+                keel_reactor_timer_release(h_sleep);
+                break;
+            case 2:
+                keel_cancel_source_cancel(&source);
+                keel_reactor_timer_release(h_sleep);
+                keel_reactor_wait_fd_release(h_fd);
+                break;
+            default:
+                sleep_us(50);
+                keel_cancel_source_cancel(&source);
+                keel_reactor_wait_fd_release(h_fd);
+                keel_reactor_timer_release(h_sleep);
+                break;
+        }
+
+        keel_os_thread_join(destroyer);
+        CHECK(atomic_load_explicit(&destroy_state.destroyed, memory_order_acquire));
+        CHECK(atomic_load(&sleep_w.calls) <= 1);
+        CHECK(atomic_load(&fd_w.calls) <= 1);
+        CHECK(atomic_load(&watch_w.calls) == 1 && watch_w.result == KEEL_IO_CLOSED);
+        close_raw_pair(pair);
+    }
+}
 typedef struct { test_signal_t* older_done; _Atomic bool saw_older; _Atomic int calls; keel_io_err_t result; } ordered_close_t;
 static void ordered_close_cb(void* ctx, keel_io_err_t status) {
     ordered_close_t* close = ctx;
@@ -1005,25 +1144,50 @@ static void test_fs_os_scalars_and_scoped_strings(void) {
     CHECK(keel_os_pid() > 0 && keel_wall_now_ns() > INT64_C(1700000000000000000)); CHECK(keel_os_args_count() >= 0); keel_fs_os_destroy(fs); fs_fixture_destroy(&fixture);
 }
 
+extern int64_t kova_rt_fs_os_remove_all(int64_t fs, const char* path);
+extern int64_t kova_rt_fs_os_chmod(int64_t fs, const char* path, uint32_t mode);
+extern int64_t kova_rt_fs_os_mtime_ns(int64_t fs, const char* path, int64_t* out_ns);
+
 #if defined(__linux__)
 typedef enum {
     READ_DIR_HOOK_PASS = 0,
     READ_DIR_HOOK_WRONG_DEVICE = 1,
     READ_DIR_HOOK_STAT_FAIL = 2,
     READ_DIR_HOOK_NON_DIR = 3,
+    READ_DIR_HOOK_WRONG_INODE = 4,
 } read_dir_hook_mode_t;
 
 typedef struct {
     bool active;
     bool force_open_beneath_unsupported;
+    int64_t force_open_beneath_err;
+    unsigned open_beneath_err_on_call;
     read_dir_hook_mode_t mode;
+    unsigned mode_on_info_call;
     int64_t info_fd;
+    int64_t tracked_fds[32];
+    size_t tracked_fd_count;
     unsigned open_beneath_calls;
     unsigned info_calls;
     unsigned scan_calls;
+    unsigned rename_on_open_beneath_call;
+    const char* rename_source;
+    const char* rename_target;
+    const char* rename_replacement;
+    bool renamed;
 } read_dir_hook_state_t;
 
 static read_dir_hook_state_t read_dir_hook;
+
+static void track_hook_fd(int64_t fd) {
+    if (fd < 0) return;
+    for (size_t i = 0; i < read_dir_hook.tracked_fd_count; ++i) {
+        if (read_dir_hook.tracked_fds[i] == fd) return;
+    }
+    if (read_dir_hook.tracked_fd_count < ARRAY_COUNT(read_dir_hook.tracked_fds)) {
+        read_dir_hook.tracked_fds[read_dir_hook.tracked_fd_count++] = fd;
+    }
+}
 
 int64_t __real_keel_pal_fs_open_beneath(int64_t root, const char *relative, uint32_t mode);
 keel_pal_fs_info __real_keel_pal_fs_info_at(int64_t fd, const char *name);
@@ -1033,9 +1197,24 @@ keel_pal_fs_info __wrap_keel_pal_fs_info_at(int64_t fd, const char *name);
 uintptr_t __wrap_keel_pal_fs_scan_borrowed(int64_t file);
 
 int64_t __wrap_keel_pal_fs_open_beneath(int64_t root, const char *relative, uint32_t mode) {
-    if (read_dir_hook.active && read_dir_hook.force_open_beneath_unsupported) {
+    if (read_dir_hook.active) {
         ++read_dir_hook.open_beneath_calls;
-        return -(int64_t)PAL_FS_UNSUPPORTED;
+        if (read_dir_hook.rename_on_open_beneath_call == read_dir_hook.open_beneath_calls) {
+            CHECK(rename(read_dir_hook.rename_source, read_dir_hook.rename_target) == 0);
+            CHECK(create_directory(read_dir_hook.rename_replacement));
+            read_dir_hook.renamed = true;
+        }
+        if (read_dir_hook.force_open_beneath_unsupported) {
+            return -(int64_t)PAL_FS_UNSUPPORTED;
+        }
+        if (read_dir_hook.force_open_beneath_err < 0 &&
+            (read_dir_hook.open_beneath_err_on_call == 0 ||
+             read_dir_hook.open_beneath_calls == read_dir_hook.open_beneath_err_on_call)) {
+            return read_dir_hook.force_open_beneath_err;
+        }
+        int64_t fd = __real_keel_pal_fs_open_beneath(root, relative, mode);
+        track_hook_fd(fd);
+        return fd;
     }
     return __real_keel_pal_fs_open_beneath(root, relative, mode);
 }
@@ -1045,13 +1224,19 @@ keel_pal_fs_info __wrap_keel_pal_fs_info_at(int64_t fd, const char *name) {
     if (read_dir_hook.active && name == NULL) {
         read_dir_hook.info_fd = fd;
         ++read_dir_hook.info_calls;
-        if (read_dir_hook.mode == READ_DIR_HOOK_WRONG_DEVICE) {
-            result.device ^= UINT64_C(1);
-        } else if (read_dir_hook.mode == READ_DIR_HOOK_STAT_FAIL) {
-            result = (keel_pal_fs_info){0};
-            result.kind = -KEEL_IO_OTHER;
-        } else if (read_dir_hook.mode == READ_DIR_HOOK_NON_DIR) {
-            result.kind = 1;
+        track_hook_fd(fd);
+        if (read_dir_hook.mode_on_info_call == 0 ||
+            read_dir_hook.info_calls == read_dir_hook.mode_on_info_call) {
+            if (read_dir_hook.mode == READ_DIR_HOOK_WRONG_DEVICE) {
+                result.device ^= UINT64_C(1);
+            } else if (read_dir_hook.mode == READ_DIR_HOOK_WRONG_INODE) {
+                result.inode ^= UINT64_C(1);
+            } else if (read_dir_hook.mode == READ_DIR_HOOK_STAT_FAIL) {
+                result = (keel_pal_fs_info){0};
+                result.kind = -KEEL_IO_OTHER;
+            } else if (read_dir_hook.mode == READ_DIR_HOOK_NON_DIR) {
+                result.kind = 1;
+            }
         }
     }
     return result;
@@ -1068,6 +1253,13 @@ static void assert_fd_closed(int64_t fd) {
     CHECK(fd >= 0);
     errno = 0;
     CHECK(fcntl((int)fd, F_GETFD) == -1 && errno == EBADF);
+}
+
+static void assert_all_hook_fds_closed(void) {
+    CHECK(read_dir_hook.tracked_fd_count > 0);
+    for (size_t i = 0; i < read_dir_hook.tracked_fd_count; ++i) {
+        assert_fd_closed(read_dir_hook.tracked_fds[i]);
+    }
 }
 #endif
 
@@ -1156,10 +1348,366 @@ static void test_fs_os_read_dir_validation(void) {
     CHECK(read_dir_hook.open_beneath_calls == 1 && read_dir_hook.scan_calls == 0);
 
     read_dir_hook = (read_dir_hook_state_t){0};
+
 #endif
 
     keel_mem_pop();
     keel_arena_destroy(arena);
+    keel_fs_os_destroy(fs);
+    fs_fixture_destroy(&fixture);
+}
+
+#if !defined(_WIN32)
+static mode_t test_path_mode(const char* path) {
+    struct stat st;
+    CHECK(lstat(path, &st) == 0);
+    return st.st_mode & (mode_t)07777u;
+}
+#endif
+
+static void test_fs_os_confinement_metadata_and_remove_all(void) {
+    fs_fixture_t fixture;
+    fs_fixture_init(&fixture);
+    int64_t fs = keel_fs_os_open(fixture.root.text);
+    CHECK(fs > 0);
+
+    CHECK(keel_fs_os_mkdir_all(fs, "sub/deep") == KEEL_IO_OK);
+    CHECK(keel_fs_os_mkdir_all(fs, "sub/dir") == KEEL_IO_OK);
+    CHECK(keel_fs_os_write_atomic(fs, "sub/deep/file.txt", "hello") == KEEL_IO_OK);
+
+    /* Preserve mtime_ns(".") and nested file mtime_ns. */
+    int64_t root_mtime = 0;
+    int64_t file_mtime = 0;
+    CHECK(kova_rt_fs_os_mtime_ns(fs, ".", &root_mtime) == KEEL_IO_OK && root_mtime > 0);
+    CHECK(kova_rt_fs_os_mtime_ns(fs, "sub/deep/file.txt", &file_mtime) == KEEL_IO_OK && file_mtime > 0);
+    CHECK(kova_rt_fs_os_remove_all(fs, ".") == KEEL_IO_INVALID_PATH);
+    CHECK(kova_rt_fs_os_chmod(fs, ".", 0755u) == KEEL_IO_INVALID_PATH);
+
+    /* Capability checks remain enforced. */
+    keel_attenuation_cap_t read_only = push_cap(KEEL_CAP_FS_READ);
+    CHECK(kova_rt_fs_os_chmod(fs, "sub/deep/file.txt", 0640u) == KEEL_IO_PERMISSION_DENIED);
+    CHECK(kova_rt_fs_os_remove_all(fs, "sub/deep/file.txt") == KEEL_IO_PERMISSION_DENIED);
+    keel_cap_pop(read_only);
+
+    keel_attenuation_cap_t write_only = push_cap(KEEL_CAP_FS_WRITE);
+    int64_t denied_mtime = 0;
+    CHECK(kova_rt_fs_os_mtime_ns(fs, "sub/deep/file.txt", &denied_mtime) == KEEL_IO_PERMISSION_DENIED);
+    keel_cap_pop(write_only);
+
+#if !defined(_WIN32)
+    /* Normal file and directory chmod (including 07777 mask truncation). */
+    const test_path_t deep_file = join_path(fixture.root.text, "sub/deep/file.txt");
+    const test_path_t sub_dir = join_path(fixture.root.text, "sub/dir");
+    CHECK(kova_rt_fs_os_chmod(fs, "sub/deep/file.txt", 0640u | 0100000u) == KEEL_IO_OK);
+    CHECK(test_path_mode(deep_file.text) == (mode_t)0640u);
+    CHECK(kova_rt_fs_os_chmod(fs, "sub/dir", 0750u) == KEEL_IO_OK);
+    CHECK(test_path_mode(sub_dir.text) == (mode_t)0750u);
+
+    /* Unprivileged user restoring permissions on owned 0000 file and 0000 dir. */
+    CHECK(keel_fs_os_write_atomic(fs, "locked.txt", "secret-0000") == KEEL_IO_OK);
+    CHECK(keel_fs_os_mkdir_all(fs, "locked_dir") == KEEL_IO_OK);
+    const test_path_t locked_file = join_path(fixture.root.text, "locked.txt");
+    const test_path_t locked_dir = join_path(fixture.root.text, "locked_dir");
+    CHECK(kova_rt_fs_os_chmod(fs, "locked.txt", 0000u) == KEEL_IO_OK);
+    CHECK(test_path_mode(locked_file.text) == (mode_t)0000u);
+    CHECK(kova_rt_fs_os_chmod(fs, "locked.txt", 0600u) == KEEL_IO_OK);
+    CHECK(test_path_mode(locked_file.text) == (mode_t)0600u);
+    {
+        keel_chunk_mgr_t* arena = keel_arena_create(KEEL_CHUNK_SIZE);
+        CHECK(arena);
+        keel_mem_push(arena);
+        CHECK(text_equals(keel_fs_os_read_string(fs, "locked.txt", 64), "secret-0000"));
+        keel_mem_pop();
+        keel_arena_destroy(arena);
+    }
+    CHECK(kova_rt_fs_os_chmod(fs, "locked_dir", 0000u) == KEEL_IO_OK);
+    CHECK(test_path_mode(locked_dir.text) == (mode_t)0000u);
+    CHECK(kova_rt_fs_os_chmod(fs, "locked_dir", 0700u) == KEEL_IO_OK);
+    CHECK(test_path_mode(locked_dir.text) == (mode_t)0700u);
+
+    /* Symlink rejection: chmod/mtime_ns refuse symlinks and leave target mode & content intact. */
+    const test_path_t outside_file = join_path(fixture.outside.text, "target.txt");
+    write_test_file(outside_file.text, "outside-intact");
+    CHECK(chmod(outside_file.text, 0644) == 0);
+    const test_path_t link_out = join_path(fixture.root.text, "link_out");
+    CHECK(symlink(outside_file.text, link_out.text) == 0);
+
+    CHECK(keel_fs_os_write_atomic(fs, "inside_target.txt", "inside-intact") == KEEL_IO_OK);
+    const test_path_t inside_file = join_path(fixture.root.text, "inside_target.txt");
+    CHECK(chmod(inside_file.text, 0644) == 0);
+    const test_path_t link_in = join_path(fixture.root.text, "link_in");
+    CHECK(symlink("inside_target.txt", link_in.text) == 0);
+
+    CHECK(kova_rt_fs_os_chmod(fs, "link_out", 0600u) == KEEL_IO_PERMISSION_DENIED);
+    CHECK(kova_rt_fs_os_chmod(fs, "link_in", 0600u) == KEEL_IO_PERMISSION_DENIED);
+    CHECK(kova_rt_fs_os_mtime_ns(fs, "link_out", &file_mtime) == KEEL_IO_PERMISSION_DENIED);
+    CHECK(kova_rt_fs_os_mtime_ns(fs, "link_in", &file_mtime) == KEEL_IO_PERMISSION_DENIED);
+    CHECK(test_path_mode(outside_file.text) == (mode_t)0644u);
+    CHECK(test_path_mode(inside_file.text) == (mode_t)0644u);
+    {
+        FILE* f = open_test_file(outside_file.text, false);
+        CHECK(f);
+        char buf[32] = {0};
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        CHECK(!ferror(f) && fclose(f) == 0);
+        CHECK(n == strlen("outside-intact") && strcmp(buf, "outside-intact") == 0);
+    }
+
+    /* remove_all on symlink removes only the link and never traverses the target directory. */
+    const test_path_t outside_dir = join_path(fixture.outside.text, "keep_dir");
+    const test_path_t outside_keep = join_path(outside_dir.text, "keep.txt");
+    CHECK(create_directory(outside_dir.text));
+    write_test_file(outside_keep.text, "do-not-delete");
+    const test_path_t dir_link = join_path(fixture.root.text, "dir_link");
+    CHECK(symlink(outside_dir.text, dir_link.text) == 0);
+    CHECK(kova_rt_fs_os_remove_all(fs, "dir_link") == KEEL_IO_OK);
+    CHECK(!path_exists(dir_link.text) && path_exists(outside_keep.text));
+
+    /* Recursive remove_all deletes nested tree while leaving symlink target intact. */
+    CHECK(keel_fs_os_mkdir_all(fs, "tree/a/b") == KEEL_IO_OK);
+    CHECK(keel_fs_os_write_atomic(fs, "tree/a/b/leaf.txt", "leaf") == KEEL_IO_OK);
+    const test_path_t nested_link = join_path(fixture.root.text, "tree/a/ext_link");
+    CHECK(symlink(outside_dir.text, nested_link.text) == 0);
+    CHECK(kova_rt_fs_os_remove_all(fs, "tree") == KEEL_IO_OK);
+    CHECK(keel_fs_os_exists(fs, "tree") == 0 && path_exists(outside_keep.text));
+#endif
+
+#if defined(__linux__)
+    /* 1. Linux open_beneath success path: chmod, mtime_ns, remove_all close all fds. */
+    read_dir_hook = (read_dir_hook_state_t){.active = true, .info_fd = -1};
+    CHECK(kova_rt_fs_os_chmod(fs, "sub/deep/file.txt", 0600u) == KEEL_IO_OK);
+    CHECK(read_dir_hook.open_beneath_calls >= 1);
+    assert_all_hook_fds_closed();
+
+    read_dir_hook = (read_dir_hook_state_t){.active = true, .info_fd = -1};
+    CHECK(kova_rt_fs_os_mtime_ns(fs, "sub/deep/file.txt", &file_mtime) == KEEL_IO_OK && file_mtime > 0);
+    CHECK(read_dir_hook.open_beneath_calls >= 1);
+    assert_all_hook_fds_closed();
+
+    CHECK(keel_fs_os_mkdir_all(fs, "rm_ok/inner") == KEEL_IO_OK);
+    CHECK(keel_fs_os_write_atomic(fs, "rm_ok/inner/x.txt", "x") == KEEL_IO_OK);
+    read_dir_hook = (read_dir_hook_state_t){.active = true, .info_fd = -1};
+    CHECK(kova_rt_fs_os_remove_all(fs, "rm_ok") == KEEL_IO_OK);
+    read_dir_hook.active = false;
+    CHECK(keel_fs_os_exists(fs, "rm_ok") == 0 && read_dir_hook.open_beneath_calls >= 1);
+    assert_all_hook_fds_closed();
+
+    /* 2. PAL returns -PAL_FS_UNSUPPORTED: safe fallback succeeds and closes all fds. */
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_chmod(fs, "sub/deep/file.txt", 0640u) == KEEL_IO_OK);
+    CHECK(test_path_mode(deep_file.text) == (mode_t)0640u && read_dir_hook.open_beneath_calls >= 1);
+    assert_all_hook_fds_closed();
+
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_mtime_ns(fs, "sub/deep/file.txt", &file_mtime) == KEEL_IO_OK && file_mtime > 0);
+    read_dir_hook.active = false;
+    CHECK(read_dir_hook.open_beneath_calls >= 1);
+    assert_all_hook_fds_closed();
+
+    CHECK(keel_fs_os_mkdir_all(fs, "rm_fb/inner") == KEEL_IO_OK);
+    CHECK(keel_fs_os_write_atomic(fs, "rm_fb/inner/y.txt", "y") == KEEL_IO_OK);
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_remove_all(fs, "rm_fb") == KEEL_IO_OK);
+    read_dir_hook.active = false;
+    CHECK(keel_fs_os_exists(fs, "rm_fb") == 0 && read_dir_hook.open_beneath_calls >= 1);
+    assert_all_hook_fds_closed();
+
+    /* 3. PAL returns -KEEL_IO_PERMISSION_DENIED: MUST NOT fall back to open_child. */
+    CHECK(keel_fs_os_mkdir_all(fs, "rm_deny/inner") == KEEL_IO_OK);
+    CHECK(keel_fs_os_write_atomic(fs, "rm_deny/inner/z.txt", "z") == KEEL_IO_OK);
+
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_err = -(int64_t)KEEL_IO_PERMISSION_DENIED,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_chmod(fs, "sub/deep/file.txt", 0600u) == KEEL_IO_PERMISSION_DENIED);
+    CHECK(read_dir_hook.open_beneath_calls == 1 && read_dir_hook.info_calls == 0);
+    CHECK(test_path_mode(deep_file.text) == (mode_t)0640u);
+
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_err = -(int64_t)KEEL_IO_PERMISSION_DENIED,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_mtime_ns(fs, "sub/deep/file.txt", &file_mtime) == KEEL_IO_PERMISSION_DENIED);
+    CHECK(read_dir_hook.open_beneath_calls == 1 && read_dir_hook.info_calls == 0);
+
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_err = -(int64_t)KEEL_IO_PERMISSION_DENIED,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_remove_all(fs, "rm_deny") == KEEL_IO_PERMISSION_DENIED);
+    read_dir_hook.active = false;
+    CHECK(read_dir_hook.open_beneath_calls == 1 && read_dir_hook.scan_calls == 0);
+    CHECK(keel_fs_os_exists(fs, "rm_deny/inner/z.txt") == 1);
+
+    /* 4. Simulated directory identity mismatch (inode / device / non-dir) rejects and closes fds. */
+    /* 4a. Inode mismatch during osfs_verify_dir_beneath (2nd info_at(fd, NULL) call). */
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .mode = READ_DIR_HOOK_WRONG_INODE,
+        .mode_on_info_call = 2,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_chmod(fs, "sub/deep/file.txt", 0600u) == KEEL_IO_PERMISSION_DENIED);
+    CHECK(test_path_mode(deep_file.text) == (mode_t)0640u);
+    assert_all_hook_fds_closed();
+
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .mode = READ_DIR_HOOK_WRONG_INODE,
+        .mode_on_info_call = 2,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_mtime_ns(fs, "sub/deep/file.txt", &file_mtime) == KEEL_IO_PERMISSION_DENIED);
+    assert_all_hook_fds_closed();
+
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .mode = READ_DIR_HOOK_WRONG_INODE,
+        .mode_on_info_call = 2,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_remove_all(fs, "rm_deny") == KEEL_IO_PERMISSION_DENIED);
+    read_dir_hook.active = false;
+    CHECK(read_dir_hook.scan_calls == 0 && keel_fs_os_exists(fs, "rm_deny/inner/z.txt") == 1);
+    assert_all_hook_fds_closed();
+
+    /* 4b. Wrong device rejects chmod, mtime_ns, and remove_all without leaking fds. */
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .mode = READ_DIR_HOOK_WRONG_DEVICE,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_chmod(fs, "sub/deep/file.txt", 0600u) == KEEL_IO_PERMISSION_DENIED);
+    assert_all_hook_fds_closed();
+
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .mode = READ_DIR_HOOK_WRONG_DEVICE,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_mtime_ns(fs, "sub/deep/file.txt", &file_mtime) == KEEL_IO_PERMISSION_DENIED);
+    assert_all_hook_fds_closed();
+
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .mode = READ_DIR_HOOK_WRONG_DEVICE,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_remove_all(fs, "rm_deny") == KEEL_IO_PERMISSION_DENIED);
+    read_dir_hook.active = false;
+    CHECK(read_dir_hook.scan_calls == 0 && keel_fs_os_exists(fs, "rm_deny/inner/z.txt") == 1);
+    assert_all_hook_fds_closed();
+
+    /* 4c. Non-directory kind rejects chmod, mtime_ns, and remove_all without leaking fds. */
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .mode = READ_DIR_HOOK_NON_DIR,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_chmod(fs, "sub/deep/file.txt", 0600u) == KEEL_IO_PERMISSION_DENIED);
+    assert_all_hook_fds_closed();
+
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .mode = READ_DIR_HOOK_NON_DIR,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_mtime_ns(fs, "sub/deep/file.txt", &file_mtime) == KEEL_IO_PERMISSION_DENIED);
+    assert_all_hook_fds_closed();
+
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .mode = READ_DIR_HOOK_NON_DIR,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_remove_all(fs, "rm_deny") == KEEL_IO_PERMISSION_DENIED);
+    read_dir_hook.active = false;
+    CHECK(read_dir_hook.scan_calls == 0 && keel_fs_os_exists(fs, "rm_deny/inner/z.txt") == 1);
+    assert_all_hook_fds_closed();
+
+    /* 5. PAL stat failure propagates error and closes all fds. */
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .mode = READ_DIR_HOOK_STAT_FAIL,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_chmod(fs, "sub/deep/file.txt", 0600u) == KEEL_IO_OTHER);
+    assert_all_hook_fds_closed();
+
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .mode = READ_DIR_HOOK_STAT_FAIL,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_mtime_ns(fs, "sub/deep/file.txt", &file_mtime) == KEEL_IO_OTHER);
+    assert_all_hook_fds_closed();
+
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .mode = READ_DIR_HOOK_STAT_FAIL,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_remove_all(fs, "rm_deny") == KEEL_IO_OTHER);
+    read_dir_hook.active = false;
+    CHECK(read_dir_hook.scan_calls == 0 && keel_fs_os_exists(fs, "rm_deny/inner/z.txt") == 1);
+    assert_all_hook_fds_closed();
+
+    read_dir_hook = (read_dir_hook_state_t){0};
+
+    /* A fallback verification must reject a held directory after its path is renamed. */
+    const test_path_t moved_deep = join_path(fixture.outside.text, "moved-deep");
+    const test_path_t moved_deep_file = join_path(moved_deep.text, "file.txt");
+    const test_path_t replacement_deep = join_path(fixture.root.text, "sub/deep");
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .rename_on_open_beneath_call = 2,
+        .rename_source = replacement_deep.text,
+        .rename_target = moved_deep.text,
+        .rename_replacement = replacement_deep.text,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_chmod(fs, "sub/deep/file.txt", 0600u) == KEEL_IO_PERMISSION_DENIED);
+    CHECK(read_dir_hook.renamed && test_path_mode(moved_deep_file.text) == (mode_t)0644u);
+    read_dir_hook.active = false;
+    assert_all_hook_fds_closed();
+
+    CHECK(keel_fs_os_mkdir_all(fs, "rm_race/inner") == KEEL_IO_OK);
+    CHECK(keel_fs_os_write_atomic(fs, "rm_race/inner/keep.txt", "keep") == KEEL_IO_OK);
+    const test_path_t moved_tree = join_path(fixture.outside.text, "moved-tree");
+    const test_path_t moved_tree_file = join_path(moved_tree.text, "inner/keep.txt");
+    const test_path_t replacement_tree = join_path(fixture.root.text, "rm_race");
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .rename_on_open_beneath_call = 2,
+        .rename_source = replacement_tree.text,
+        .rename_target = moved_tree.text,
+        .rename_replacement = replacement_tree.text,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_remove_all(fs, "rm_race") == KEEL_IO_PERMISSION_DENIED);
+    CHECK(read_dir_hook.renamed && path_exists(moved_tree_file.text));
+    read_dir_hook.active = false;
+    assert_all_hook_fds_closed();
+#endif
+
     keel_fs_os_destroy(fs);
     fs_fixture_destroy(&fixture);
 }
@@ -1421,6 +1969,7 @@ int main(void) {
     test_reactor_deadlines_and_cancel(); test_reactor_watch_rehash_stress(); test_reactor_async_watch(); test_reactor_close_wake_order();
     test_reactor_close_from_readiness_callback();
     test_reactor_wait_fd_async_admission_failure_and_immediate_ready();
+    test_reactor_async_handle_destroy_release_stress();
     keel_reactor_t* standalone = keel_reactor_create();
     keel_reactor_t* reactors[] = {standalone, keel_default_reactor()};
     for (size_t i = 0; i < ARRAY_COUNT(reactors); ++i) {
@@ -1432,7 +1981,7 @@ int main(void) {
     }
     keel_reactor_destroy(standalone);
     test_offload_saturation(); test_offload_shutdown(); test_offload_deadlines(); test_single_carrier_destroy(); test_legacy_offload();
-    test_host_cache_digest(); test_host_cache_publish(); test_fs_os_scalars_and_scoped_strings(); test_fs_os_read_dir_validation();
+    test_host_cache_digest(); test_host_cache_publish(); test_fs_os_scalars_and_scoped_strings(); test_fs_os_read_dir_validation(); test_fs_os_confinement_metadata_and_remove_all();
     test_fs_attenuation(); test_osfs_callback_abi(); test_osfs_and_mounts(); test_host_resolve_leaf(); test_osfs_confinement();
 #if defined(_WIN32)
     test_osfs_windows_delete_type();

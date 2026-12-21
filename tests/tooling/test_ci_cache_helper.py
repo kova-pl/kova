@@ -49,7 +49,7 @@ class RepositoryFixture(unittest.TestCase):
             "toolchain-sdk.lock.json",
             json.dumps({
                 "schema_version": 1,
-                "tag": "llvm-23.1.6-sdk-v2",
+                "tag": "llvm-23.1.6-sdk-v3",
                 "llvm_version": "23.1.6",
                 "targets": {},
             }),
@@ -120,7 +120,7 @@ set(_keel_bridge_libs ${_keel_bridge_libs})
         sdk.mkdir(parents=True, exist_ok=True)
         document = {
             "schema_version": 2,
-            "tag": "llvm-23.1.6-sdk-v2",
+            "tag": "llvm-23.1.6-sdk-v3",
             "target": "macos-arm64",
             "llvm_version": "23.1.6",
         }
@@ -418,6 +418,39 @@ class NativeKeysTests(RepositoryFixture):
         }
         environment.update(changes)
         return environment
+
+    def test_macos_native_keys_track_host_identity_for_all_cpp_cache_layers(self):
+        sdk = self.make_sdk()
+        arguments = ("--llvm-root", str(sdk), "--linkage", "shared-bridge")
+        environment = self.environment(
+            CXX="clang++", CMAKE_OSX_DEPLOYMENT_TARGET="14.0",
+        )
+        baseline = self.native_keys(*arguments, environment=environment)
+        identity = helper.native_host_identity("macos", environment)
+        for field in (
+            "cxx_version", "host_clang_sha256", "host_clang_version",
+            "macos_sdk_version", "macos_deployment_target",
+        ):
+            with self.subTest(field=field):
+                self.assertTrue(identity[field], field)
+
+        mutations = (
+            {"HOST_CLANG_SHA256": "b" * 64},
+            {"HOST_CLANG_VERSION": "23.1.7"},
+            {"MACOSX_SDK_VERSION": "26.0"},
+            {"CMAKE_OSX_DEPLOYMENT_TARGET": "15.0"},
+            {"CXX": "/usr/bin/clang++"},
+        )
+        for changes in mutations:
+            with self.subTest(changes=changes):
+                changed = self.native_keys(
+                    *arguments, environment={**environment, **changes},
+                )
+                for key in (
+                    "object_action_key", "bridge_shared_action_key",
+                    "stage1_exe_action_key",
+                ):
+                    self.assertNotEqual(baseline[key], changed[key], key)
 
     def test_stage1_executable_key_tracks_the_compiler_and_host_link_closure(self):
         sdk = self.make_sdk()
@@ -807,6 +840,25 @@ class NativeKeysTests(RepositoryFixture):
                 self.assertNotEqual(code, 0)
                 self.assertIn("missing", error.getvalue())
                 path.write_bytes(original)
+
+    def test_missing_sdk_marker_uses_environment_digest(self):
+        sdk = self.make_sdk()
+        marker = sdk / ".kova-sdk-sha256"
+        marker.unlink()
+        digest = "2" * 64
+        result = helper.native_sdk_identity(
+            self.root, sdk, {"KOVA_SDK_SHA256": digest}, None
+        )
+        self.assertEqual(result["marker"], digest)
+
+    def test_missing_sdk_marker_uses_matching_lockfile_digest(self):
+        sdk = self.make_sdk()
+        (sdk / ".kova-sdk-sha256").unlink()
+        document = json.loads((self.root / "toolchain-sdk.lock.json").read_text())
+        document["targets"] = {"macos-arm64": {"sha256": "3" * 64}}
+        self.write("toolchain-sdk.lock.json", json.dumps(document))
+        result = helper.native_sdk_identity(self.root, sdk, {}, None)
+        self.assertEqual(result["marker"], "3" * 64)
 
 
 class CacheStatsTests(unittest.TestCase):
@@ -1347,6 +1399,33 @@ class PruneTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("removed_files", output.getvalue())
         self.assertEqual(sum(path.stat().st_size for path in self.cas.iterdir()), 1024 * 1024)
+
+
+class GhcrCacheTests(unittest.TestCase):
+    def test_oci_tag_is_safe_and_bounded(self):
+        tag = helper.sanitize_oci_tag("Key With/Unsafe:Characters" + "x" * 200)
+        self.assertLessEqual(len(tag), 128)
+        self.assertRegex(tag, r"^[a-z0-9._-]+$")
+        self.assertEqual(tag, helper.sanitize_oci_tag("Key With/Unsafe:Characters" + "x" * 200))
+
+    def test_restore_without_oras_is_a_clean_miss(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(helper.shutil, "which", return_value=None):
+            output = Path(temp) / "github-output"
+            code = helper.main([
+                "ghcr-restore", "--tag", "key", "--target-dir", str(Path(temp) / "dest"),
+                "--github-output", str(output),
+            ])
+            self.assertEqual(code, 0)
+            self.assertEqual(output.read_text(), "hit=false\n")
+
+    def test_save_without_oras_is_strict_only_when_requested(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(helper.shutil, "which", return_value=None):
+            arguments = [
+                "ghcr-save", "--tag", "key", "--source-dir", temp,
+            ]
+            self.assertEqual(helper.main(arguments), 0)
+            with self.assertRaises(helper.CacheError):
+                helper.main([*arguments, "--strict"])
 
 
 if __name__ == "__main__":

@@ -196,6 +196,7 @@ static keel_task_local_t* push_envelope_id(int64_t id, const uint8_t* bytes, siz
 
 KEEL_WASM_ABI int64_t keel_task_local_push(int64_t id, int64_t value_address) {
     const keel_str_t* value = (const keel_str_t*)(intptr_t)value_address;
+    if (!value) return 0;
     const size_t size = keel_str_len(*value);
 #if !defined(__wasm__)
     if (is_envelope_id(id)) return (int64_t)(intptr_t)push_envelope_id(id, keel_str_data(value), size);
@@ -206,9 +207,7 @@ KEEL_WASM_ABI int64_t keel_task_local_push(int64_t id, int64_t value_address) {
 }
 
 KEEL_WASM_ABI void keel_task_local_pop(int64_t binding) {
-#if !defined(__wasm__)
-    if (!binding) return;  // A rejected trace or span binding installed no scope.
-#endif
+    if (!binding) return;  // A rejected binding installed no scope.
     keel_task_local_t* local = (keel_task_local_t*)(intptr_t)binding;
     if (current_local() != local)
         keel_rt_fatal_trap(KEEL_RT_TRAP_TEXT("task-local scope out of order"));
@@ -224,6 +223,7 @@ static const keel_task_local_t* find_local(int64_t id) {
 
 KEEL_WASM_ABI bool keel_task_local_get(int64_t id, int64_t out_address) {
     keel_str_t* out = (keel_str_t*)(intptr_t)out_address;
+    if (!out) return false;
 #if !defined(__wasm__)
     if (is_envelope_id(id)) return read_envelope_id(id, out);
 #endif
@@ -270,6 +270,7 @@ KEEL_WASM_ABI int64_t keel_task_log_fields_push(int64_t address, int64_t count) 
     if (count < 0 || (uint64_t)count > SIZE_MAX / sizeof(scoped_log_field_t))
         keel_trap(KEEL_RT_TRAP_TEXT("too many task-local log fields"));
     const scoped_log_field_io_t* input = (const scoped_log_field_io_t*)(intptr_t)address;
+    if (count > 0 && !input) return 0;
     size_t offset = (size_t)count * sizeof(scoped_log_field_t);
     size_t size = offset;
     for (int64_t i = 0; i < count; ++i) {
@@ -302,10 +303,11 @@ KEEL_WASM_ABI int64_t keel_task_log_fields_count(void) {
 }
 
 KEEL_WASM_ABI void keel_task_log_fields_read(int64_t address, int64_t count) {
+    scoped_log_field_io_t* output = (scoped_log_field_io_t*)(intptr_t)address;
+    if (!output) return;
     const keel_task_local_t* local = find_local(TASK_LOCAL_LOG_FIELDS);
     if (!local || count < 0 || (uint64_t)count != local->field_count)
         keel_trap(KEEL_RT_TRAP_TEXT("invalid task-local log field read"));
-    scoped_log_field_io_t* output = (scoped_log_field_io_t*)(intptr_t)address;
     for (int64_t i = 0; i < count; ++i) {
         scoped_log_field_t field;
         memcpy(&field, local->bytes + i * sizeof(field), sizeof(field));

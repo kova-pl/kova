@@ -24,6 +24,26 @@ CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 
 
 class CompilerStackTests(unittest.TestCase):
+    def test_apple_cxx_tmo_guard_is_capability_checked(self):
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        guard = re.search(
+            r"if\(APPLE AND CMAKE_CXX_COMPILER_LOADED\)\n"
+            r"(.*?)\nendif\(\)", cmake, re.DOTALL,
+        )
+        self.assertIsNotNone(guard)
+        body = guard.group(1)
+        self.assertIn("include(CheckCXXCompilerFlag)", body)
+        self.assertIn(
+            'check_cxx_compiler_flag("-fno-typed-cxx-new-delete" '
+            "KOVA_CXX_SUPPORTS_NO_TYPED_NEW_DELETE)",
+            body,
+        )
+        self.assertIn(
+            "add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-typed-cxx-new-delete>)",
+            body,
+        )
+        self.assertIn("if(KOVA_CXX_SUPPORTS_NO_TYPED_NEW_DELETE)", body)
+
     def test_compiler_stack_reserves_leave_user_defaults_unchanged(self):
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         linker = (ROOT / "compiler/llvm_lower_link.kova").read_text(encoding="utf-8")
@@ -387,6 +407,43 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
             '--target windows-x86_64 --dest "$env:RUNNER_TEMP/kova-toolchain-sdk-windows-x86_64"',
             workflow,
         )
+
+
+class SdkV3WindowsOpenSSLTests(unittest.TestCase):
+    def test_sdk_lock_uses_v3_and_bundles_windows_static_openssl(self):
+        lock = json.loads(TOOLCHAIN_SDK_LOCK.read_text(encoding="utf-8"))
+        self.assertEqual(lock["tag"], "llvm-23.1.6-sdk-v3")
+        required = lock["targets"]["windows-x86_64"]["required_artifacts"]
+        self.assertIn(
+            "vcpkg-installed/x64-windows-static/lib/libssl.lib",
+            required,
+        )
+        self.assertIn(
+            "vcpkg-installed/x64-windows-static/lib/libcrypto.lib",
+            required,
+        )
+
+    def test_ci_windows_step_reuses_bundled_static_openssl(self):
+        workflow = CI_YML.read_text(encoding="utf-8")
+        start = workflow.index("      - name: Install static CRT OpenSSL")
+        end = workflow.index("\n      - name: Install sccache", start)
+        step = workflow[start:end]
+        self.assertIn('$opensslRoot = Join-Path $env:VCPKG_INSTALLED_DIR "x64-windows-static"', step)
+        for artifact in (
+            '"lib/libssl.lib"',
+            '"lib/libcrypto.lib"',
+            '"include/openssl/ssl.h"',
+        ):
+            with self.subTest(artifact=artifact):
+                self.assertIn(f"Join-Path $opensslRoot {artifact}", step)
+        self.assertIn("Test-Path -LiteralPath $_ -PathType Leaf", step)
+        self.assertIn("Bundled static OpenSSL found in the SDK", step)
+        self.assertIn(
+            '& "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install --classic openssl:x64-windows-static',
+            step,
+        )
+        self.assertIn('"OPENSSL_ROOT_DIR=$opensslRoot" >> $env:GITHUB_ENV', step)
+        self.assertIn("$opensslRoot.Replace('\\', '/')", step)
 
 
 class GenBackendRspStaticTests(unittest.TestCase):

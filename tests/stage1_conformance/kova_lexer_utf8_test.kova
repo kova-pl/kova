@@ -1,0 +1,334 @@
+//! Conformance tests for rejecting non-ASCII / DEL / invalid UTF-8 bytes
+//! in the normal lexer token path while preserving UTF-8 inside literals and comments.
+package kova_lexer_utf8_tests
+
+import stage1.kinds.{
+    TOK_EOF,
+    TOK_IDENT,
+    TOK_INT,
+    TOK_STR,
+    TOK_CHAR,
+    TOK_ARROW,
+    TOK_EQEQ,
+    TOK_NE,
+    TOK_LE,
+    TOK_GE,
+    TOK_ANDAND,
+    TOK_OROR,
+    TOK_PLUS_EQ,
+    TOK_MINUS_EQ,
+    TOK_DOTDOT,
+    TOK_FAT_ARROW,
+    TOK_COLON_COLON,
+    TOK_SHL_EQ,
+    TOK_SHR_EQ,
+    TOK_TEMPLATE_START,
+    TOK_TEMPLATE_TEXT,
+    TOK_TEMPLATE_HOLE,
+    TOK_TEMPLATE_HOLE_END,
+    TOK_TEMPLATE_END,
+    TOK_QUESTION_DOT,
+    TOK_QUESTION_QUESTION,
+    TOK_PLUS,
+    TOK_SEMI,
+    TOK_EQ,
+}
+import stage1.kova_syntax_arena.{
+    SyntaxTokenStream,
+    lex_syntax_source,
+    syn_scan_at,
+    syn_utf8_width,
+    syn_utf8_value,
+}
+
+extern "C" fn keel_buf_new() -> i64
+extern "C" fn keel_buf_free(h: i64) -> void
+extern "C" fn keel_buf_push_byte_r(h: i64, ch: i64) -> i64
+extern "C" fn keel_buf_push_str_r(h: i64, s: String) -> i64
+extern "C" fn keel_buf_as_str(h: i64) -> String
+extern "C" fn keel_str_byte_len(s: String) -> i64
+
+fn check_valid_utf8(text: String) -> bool {
+    let n = unsafe { keel_str_byte_len(text) }
+    let mut i: i64 = 0
+    while i < n {
+        let b = syn_scan_at(text, n, i)
+        let w = syn_utf8_width(b)
+        if w <= 0 || i + w > n { return false }
+        if syn_utf8_value(text, n, i, w) < 0 { return false }
+        i += w
+    }
+    return true
+}
+
+fn assert_stream_tokens_valid_utf8(stream: SyntaxTokenStream) {
+    let mut i: i64 = 0
+    let n = stream.len()
+    while i < n {
+        let text = stream.texts.index_get(i)
+        assert_msg(check_valid_utf8(text), "token text must be valid UTF-8")
+        i += 1
+    }
+}
+
+fn assert_all_e0001(stream: SyntaxTokenStream, expected_count: i64) {
+    assert_eq(stream.lex_diagnostics.len(), expected_count)
+    let mut i: i64 = 0
+    while i < expected_count {
+        let d = stream.lex_diagnostics.index_get(i)
+        assert_eq(d.code, "E0001")
+        assert_eq(d.msg, "invalid source character")
+        i += 1
+    }
+}
+
+fn assert_tok(stream: SyntaxTokenStream, idx: i64, kind: i64, text: String, line: i64, col: i64, offset: i64) {
+    assert_eq(stream.kinds.index_get(idx), kind)
+    assert_eq(stream.texts.index_get(idx), text)
+    assert_eq(stream.lines.index_get(idx), line)
+    assert_eq(stream.cols.index_get(idx), col)
+    assert_eq(stream.offsets.index_get(idx), offset)
+}
+
+@test("check_valid_utf8 accepts valid UTF-8 and rejects invalid byte sequences")
+fn test_check_valid_utf8_helper() {
+    assert_msg(check_valid_utf8(""), "empty string must be valid UTF-8")
+    assert_msg(check_valid_utf8("ascii_123"), "ASCII string must be valid UTF-8")
+    assert_msg(check_valid_utf8("你好，世界😀"), "multi-byte UTF-8 string must be valid UTF-8")
+
+    let b1 = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b1) } }
+    let _c0 = unsafe { keel_buf_push_byte_r(b1, 128) }
+    assert_msg(!check_valid_utf8(unsafe { keel_buf_as_str(b1) }), "isolated continuation byte must fail UTF-8 check")
+
+    let b2 = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b2) } }
+    let _t0 = unsafe { keel_buf_push_byte_r(b2, 228) }
+    assert_msg(!check_valid_utf8(unsafe { keel_buf_as_str(b2) }), "truncated lead byte must fail UTF-8 check")
+
+    let b3 = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b3) } }
+    let _s0 = unsafe { keel_buf_push_byte_r(b3, 237) }
+    let _s1 = unsafe { keel_buf_push_byte_r(b3, 160) }
+    let _s2 = unsafe { keel_buf_push_byte_r(b3, 128) }
+    assert_msg(!check_valid_utf8(unsafe { keel_buf_as_str(b3) }), "UTF-16 surrogate must fail UTF-8 check")
+
+    let b4 = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b4) } }
+    let _o0 = unsafe { keel_buf_push_byte_r(b4, 224) }
+    let _o1 = unsafe { keel_buf_push_byte_r(b4, 128) }
+    let _o2 = unsafe { keel_buf_push_byte_r(b4, 175) }
+    assert_msg(!check_valid_utf8(unsafe { keel_buf_as_str(b4) }), "overlong UTF-8 sequence must fail UTF-8 check")
+}
+
+@test("rejects UTF-8 BOM with single E0001 and preserves following token boundary")
+fn test_reject_utf8_bom() {
+    let b = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b) } }
+    let _b0 = unsafe { keel_buf_push_byte_r(b, 239) }
+    let _b1 = unsafe { keel_buf_push_byte_r(b, 187) }
+    let _b2 = unsafe { keel_buf_push_byte_r(b, 191) }
+    let _s0 = unsafe { keel_buf_push_str_r(b, "let x = 1") }
+    let src = unsafe { keel_buf_as_str(b) }
+
+    let stream = lex_syntax_source(src, "bom.kova", 1)
+    defer stream.destroy()
+
+    assert_all_e0001(stream, 1)
+    assert_stream_tokens_valid_utf8(stream)
+    assert_eq(stream.len(), 5)
+    assert_tok(stream, 0, TOK_IDENT, "let", 1, 4, 3)
+    assert_tok(stream, 1, TOK_IDENT, "x", 1, 8, 7)
+    assert_tok(stream, 2, TOK_EQ, "=", 1, 10, 9)
+    assert_tok(stream, 3, TOK_INT, "1", 1, 12, 11)
+    assert_tok(stream, 4, TOK_EOF, "", 1, 13, 12)
+}
+
+@test("rejects Chinese punctuation and multi-byte UTF-8 with one E0001 per scalar")
+fn test_reject_chinese_punctuation_and_multibyte_utf8() {
+    let b = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b) } }
+    let _s0 = unsafe { keel_buf_push_str_r(b, "let a = 1") }
+    // U+FF1B FULLWIDTH SEMICOLON: EF BC 9B
+    let _p0 = unsafe { keel_buf_push_byte_r(b, 239) }
+    let _p1 = unsafe { keel_buf_push_byte_r(b, 188) }
+    let _p2 = unsafe { keel_buf_push_byte_r(b, 155) }
+    let _s1 = unsafe { keel_buf_push_str_r(b, "let b = 2") }
+    // U+FF0C FULLWIDTH COMMA: EF BC 8C
+    let _c0 = unsafe { keel_buf_push_byte_r(b, 239) }
+    let _c1 = unsafe { keel_buf_push_byte_r(b, 188) }
+    let _c2 = unsafe { keel_buf_push_byte_r(b, 140) }
+    let _s2 = unsafe { keel_buf_push_str_r(b, "c\nlet d = 3") }
+    // U+00E9 (2-byte): C3 A9
+    let _e0 = unsafe { keel_buf_push_byte_r(b, 195) }
+    let _e1 = unsafe { keel_buf_push_byte_r(b, 169) }
+    let _s3 = unsafe { keel_buf_push_str_r(b, "4") }
+    // U+1F600 (4-byte): F0 9F 98 80
+    let _f0 = unsafe { keel_buf_push_byte_r(b, 240) }
+    let _f1 = unsafe { keel_buf_push_byte_r(b, 159) }
+    let _f2 = unsafe { keel_buf_push_byte_r(b, 152) }
+    let _f3 = unsafe { keel_buf_push_byte_r(b, 128) }
+    let _s4 = unsafe { keel_buf_push_str_r(b, "5") }
+    let src = unsafe { keel_buf_as_str(b) }
+
+    let stream = lex_syntax_source(src, "chinese_punct.kova", 2)
+    defer stream.destroy()
+
+    assert_all_e0001(stream, 4)
+    assert_stream_tokens_valid_utf8(stream)
+    assert_eq(stream.len(), 16)
+    assert_tok(stream, 0, TOK_IDENT, "let", 1, 1, 0)
+    assert_tok(stream, 3, TOK_INT, "1", 1, 9, 8)
+    assert_tok(stream, 4, TOK_IDENT, "let", 1, 13, 12)
+    assert_tok(stream, 7, TOK_INT, "2", 1, 21, 20)
+    assert_tok(stream, 8, TOK_IDENT, "c", 1, 25, 24)
+    assert_tok(stream, 9, TOK_IDENT, "let", 2, 1, 26)
+    assert_tok(stream, 12, TOK_INT, "3", 2, 9, 34)
+    assert_tok(stream, 13, TOK_INT, "4", 2, 12, 37)
+    assert_tok(stream, 14, TOK_INT, "5", 2, 17, 42)
+    assert_tok(stream, 15, TOK_EOF, "", 2, 18, 43)
+}
+
+@test("rejects isolated continuation bytes and malformed UTF-8 without corrupting token boundaries")
+fn test_reject_isolated_continuation_and_malformed_utf8() {
+    // Isolated continuation bytes 0x80 and 0xBF
+    let b1 = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b1) } }
+    let _a0 = unsafe { keel_buf_push_str_r(b1, "foo") }
+    let _a1 = unsafe { keel_buf_push_byte_r(b1, 128) }
+    let _a2 = unsafe { keel_buf_push_str_r(b1, "bar") }
+    let _a3 = unsafe { keel_buf_push_byte_r(b1, 191) }
+    let _a4 = unsafe { keel_buf_push_str_r(b1, "baz") }
+    let s1 = lex_syntax_source(unsafe { keel_buf_as_str(b1) }, "cont.kova", 3)
+    defer s1.destroy()
+    assert_all_e0001(s1, 2)
+    assert_stream_tokens_valid_utf8(s1)
+    assert_eq(s1.len(), 4)
+    assert_tok(s1, 0, TOK_IDENT, "foo", 1, 1, 0)
+    assert_tok(s1, 1, TOK_IDENT, "bar", 1, 5, 4)
+    assert_tok(s1, 2, TOK_IDENT, "baz", 1, 9, 8)
+    assert_tok(s1, 3, TOK_EOF, "", 1, 12, 11)
+
+    // Truncated 3-byte lead before ASCII identifier must not swallow 'x'
+    let b2 = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b2) } }
+    let _t0 = unsafe { keel_buf_push_byte_r(b2, 228) }
+    let _t1 = unsafe { keel_buf_push_str_r(b2, "x") }
+    let s2 = lex_syntax_source(unsafe { keel_buf_as_str(b2) }, "trunc_ascii.kova", 4)
+    defer s2.destroy()
+    assert_all_e0001(s2, 1)
+    assert_stream_tokens_valid_utf8(s2)
+    assert_eq(s2.len(), 2)
+    assert_tok(s2, 0, TOK_IDENT, "x", 1, 2, 1)
+    assert_tok(s2, 1, TOK_EOF, "", 1, 3, 2)
+
+    // Truncated 3-byte sequence at EOF
+    let b3 = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b3) } }
+    let _e0 = unsafe { keel_buf_push_str_r(b3, "a") }
+    let _e1 = unsafe { keel_buf_push_byte_r(b3, 228) }
+    let _e2 = unsafe { keel_buf_push_byte_r(b3, 184) }
+    let s3 = lex_syntax_source(unsafe { keel_buf_as_str(b3) }, "trunc_eof.kova", 5)
+    defer s3.destroy()
+    assert_all_e0001(s3, 2)
+    assert_stream_tokens_valid_utf8(s3)
+    assert_eq(s3.len(), 2)
+    assert_tok(s3, 0, TOK_IDENT, "a", 1, 1, 0)
+    assert_tok(s3, 1, TOK_EOF, "", 1, 4, 3)
+
+    // Invalid UTF-16 surrogate ED A0 80 and overlong E0 80 AF followed by ASCII punctuation
+    let b4 = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b4) } }
+    let _u0 = unsafe { keel_buf_push_byte_r(b4, 237) }
+    let _u1 = unsafe { keel_buf_push_byte_r(b4, 160) }
+    let _u2 = unsafe { keel_buf_push_byte_r(b4, 128) }
+    let _u3 = unsafe { keel_buf_push_str_r(b4, ";") }
+    let _u4 = unsafe { keel_buf_push_byte_r(b4, 224) }
+    let _u5 = unsafe { keel_buf_push_byte_r(b4, 128) }
+    let _u6 = unsafe { keel_buf_push_byte_r(b4, 175) }
+    let _u7 = unsafe { keel_buf_push_str_r(b4, "+") }
+    let s4 = lex_syntax_source(unsafe { keel_buf_as_str(b4) }, "surrogate_overlong.kova", 6)
+    defer s4.destroy()
+    assert_all_e0001(s4, 6)
+    assert_stream_tokens_valid_utf8(s4)
+    assert_eq(s4.len(), 3)
+    assert_tok(s4, 0, TOK_SEMI, ";", 1, 4, 3)
+    assert_tok(s4, 1, TOK_PLUS, "+", 1, 8, 7)
+    assert_tok(s4, 2, TOK_EOF, "", 1, 9, 8)
+}
+
+@test("rejects DEL byte 0x7f with E0001 and tracks line and column accurately")
+fn test_reject_del_byte() {
+    let b = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b) } }
+    let _d0 = unsafe { keel_buf_push_str_r(b, "x") }
+    let _d1 = unsafe { keel_buf_push_byte_r(b, 127) }
+    let _d2 = unsafe { keel_buf_push_str_r(b, "y\n") }
+    let _d3 = unsafe { keel_buf_push_byte_r(b, 127) }
+    let _d4 = unsafe { keel_buf_push_str_r(b, "z") }
+    let src = unsafe { keel_buf_as_str(b) }
+
+    let stream = lex_syntax_source(src, "del.kova", 7)
+    defer stream.destroy()
+
+    assert_all_e0001(stream, 2)
+    assert_stream_tokens_valid_utf8(stream)
+    assert_eq(stream.len(), 4)
+    assert_tok(stream, 0, TOK_IDENT, "x", 1, 1, 0)
+    assert_tok(stream, 1, TOK_IDENT, "y", 1, 3, 2)
+    assert_tok(stream, 2, TOK_IDENT, "z", 2, 2, 5)
+    assert_tok(stream, 3, TOK_EOF, "", 2, 3, 6)
+}
+
+@test("preserves valid UTF-8 in strings, chars, templates, comments, and ASCII operators")
+fn test_allow_utf8_in_literals_and_comments_and_preserve_ascii_ops() {
+    let src = "// 中文注释，；\n/* 块注释 😀 */\nlet s = \"你好，世界😀\"\nlet c1 = '中'\nlet c2 = 'é'\nlet t = f\"结果={s}\"\n?. ?? <<= >>= -> == != <= >= && || += -= .. => ::\n"
+    let stream = lex_syntax_source(src, "utf8_valid.kova", 8)
+    defer stream.destroy()
+
+    assert_eq(stream.lex_diagnostics.len(), 0)
+    assert_stream_tokens_valid_utf8(stream)
+
+    // let s = "你好，世界😀"
+    assert_eq(stream.kinds.index_get(0), TOK_IDENT)
+    assert_eq(stream.texts.index_get(0), "let")
+    assert_eq(stream.kinds.index_get(3), TOK_STR)
+    assert_eq(stream.texts.index_get(3), "你好，世界😀")
+
+    // let c1 = '中' (U+4E2D = 20013), let c2 = 'é' (U+00E9 = 233)
+    assert_eq(stream.kinds.index_get(7), TOK_CHAR)
+    assert_eq(stream.texts.index_get(7), "20013")
+    assert_eq(stream.kinds.index_get(11), TOK_CHAR)
+    assert_eq(stream.texts.index_get(11), "233")
+
+    // let t = f"结果={s}"
+    assert_eq(stream.kinds.index_get(15), TOK_TEMPLATE_START)
+    assert_eq(stream.texts.index_get(15), "f")
+    assert_eq(stream.kinds.index_get(16), TOK_TEMPLATE_TEXT)
+    assert_eq(stream.texts.index_get(16), "结果=")
+    assert_eq(stream.kinds.index_get(17), TOK_TEMPLATE_HOLE)
+    assert_eq(stream.kinds.index_get(18), TOK_IDENT)
+    assert_eq(stream.texts.index_get(18), "s")
+    assert_eq(stream.kinds.index_get(19), TOK_TEMPLATE_HOLE_END)
+    assert_eq(stream.kinds.index_get(20), TOK_TEMPLATE_TEXT)
+    assert_eq(stream.kinds.index_get(21), TOK_TEMPLATE_END)
+
+    // ASCII compound operators unchanged
+    assert_eq(stream.kinds.index_get(22), TOK_QUESTION_DOT)
+    assert_eq(stream.kinds.index_get(23), TOK_QUESTION_QUESTION)
+    assert_eq(stream.kinds.index_get(24), TOK_SHL_EQ)
+    assert_eq(stream.kinds.index_get(25), TOK_SHR_EQ)
+    assert_eq(stream.kinds.index_get(26), TOK_ARROW)
+    assert_eq(stream.kinds.index_get(27), TOK_EQEQ)
+    assert_eq(stream.kinds.index_get(28), TOK_NE)
+    assert_eq(stream.kinds.index_get(29), TOK_LE)
+    assert_eq(stream.kinds.index_get(30), TOK_GE)
+    assert_eq(stream.kinds.index_get(31), TOK_ANDAND)
+    assert_eq(stream.kinds.index_get(32), TOK_OROR)
+    assert_eq(stream.kinds.index_get(33), TOK_PLUS_EQ)
+    assert_eq(stream.kinds.index_get(34), TOK_MINUS_EQ)
+    assert_eq(stream.kinds.index_get(35), TOK_DOTDOT)
+    assert_eq(stream.kinds.index_get(36), TOK_FAT_ARROW)
+    assert_eq(stream.kinds.index_get(37), TOK_COLON_COLON)
+    assert_eq(stream.kinds.index_get(38), TOK_EOF)
+}
