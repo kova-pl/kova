@@ -1,7 +1,8 @@
 //! Conformance test for PR-01:
 //! 1. Trait declares `a, b`; impl writes `b, a` — dyn dispatch still hits the right vtable slot.
 //! 2. Two concrete implementers of the same trait (value and ref coercions) never share a wrong vtable.
-//! 3. Trait with >= 17 methods preserves `@no_suspend` sync dispatch beyond bit 15 (method index 16).
+//! 3. Trait with >= 17 methods preserves `@no_suspend` sync dispatch beyond bit 15 (method index 16),
+//!    including from non-`@no_suspend` callers and on mixed traits where only `m16` is `@no_suspend`.
 
 trait PairOps {
     @no_suspend
@@ -124,6 +125,75 @@ impl WideSync for WideRight {
     @no_suspend fn m16(self, delta: i64) -> i64 { return self.tag * 100 + delta + 16 }
 }
 
+// Mixed 17-method trait: m0..m15 are regular methods, while method index 16 (m16) is `@no_suspend`.
+trait WideMixed {
+    fn m0(self) -> i64
+    fn m1(self) -> i64
+    fn m2(self) -> i64
+    fn m3(self) -> i64
+    fn m4(self) -> i64
+    fn m5(self) -> i64
+    fn m6(self) -> i64
+    fn m7(self) -> i64
+    fn m8(self) -> i64
+    fn m9(self) -> i64
+    fn m10(self) -> i64
+    fn m11(self) -> i64
+    fn m12(self) -> i64
+    fn m13(self) -> i64
+    fn m14(self) -> i64
+    fn m15(self) -> i64
+    @no_suspend fn m16(self, delta: i64) -> i64
+}
+
+struct MixedA {
+    base: i64,
+}
+
+struct MixedB {
+    base: i64,
+}
+
+impl WideMixed for MixedA {
+    @no_suspend fn m16(self, delta: i64) -> i64 { return self.base * 10 + delta + 16 }
+    fn m15(self) -> i64 { return self.base + 15 }
+    fn m14(self) -> i64 { return self.base + 14 }
+    fn m13(self) -> i64 { return self.base + 13 }
+    fn m12(self) -> i64 { return self.base + 12 }
+    fn m11(self) -> i64 { return self.base + 11 }
+    fn m10(self) -> i64 { return self.base + 10 }
+    fn m9(self) -> i64 { return self.base + 9 }
+    fn m8(self) -> i64 { return self.base + 8 }
+    fn m7(self) -> i64 { return self.base + 7 }
+    fn m6(self) -> i64 { return self.base + 6 }
+    fn m5(self) -> i64 { return self.base + 5 }
+    fn m4(self) -> i64 { return self.base + 4 }
+    fn m3(self) -> i64 { return self.base + 3 }
+    fn m2(self) -> i64 { return self.base + 2 }
+    fn m1(self) -> i64 { return self.base + 1 }
+    fn m0(self) -> i64 { return self.base }
+}
+
+impl WideMixed for MixedB {
+    fn m0(self) -> i64 { return self.base * 2 }
+    fn m1(self) -> i64 { return self.base * 2 + 1 }
+    fn m2(self) -> i64 { return self.base * 2 + 2 }
+    fn m3(self) -> i64 { return self.base * 2 + 3 }
+    fn m4(self) -> i64 { return self.base * 2 + 4 }
+    fn m5(self) -> i64 { return self.base * 2 + 5 }
+    fn m6(self) -> i64 { return self.base * 2 + 6 }
+    fn m7(self) -> i64 { return self.base * 2 + 7 }
+    fn m8(self) -> i64 { return self.base * 2 + 8 }
+    fn m9(self) -> i64 { return self.base * 2 + 9 }
+    fn m10(self) -> i64 { return self.base * 2 + 10 }
+    fn m11(self) -> i64 { return self.base * 2 + 11 }
+    fn m12(self) -> i64 { return self.base * 2 + 12 }
+    fn m13(self) -> i64 { return self.base * 2 + 13 }
+    fn m14(self) -> i64 { return self.base * 2 + 14 }
+    fn m15(self) -> i64 { return self.base * 2 + 15 }
+    @no_suspend fn m16(self, delta: i64) -> i64 { return self.base * 2 + delta + 16 }
+}
+
 @no_suspend
 fn call_wide_m0(w: dyn WideSync) -> i64 {
     return w.m0()
@@ -132,6 +202,15 @@ fn call_wide_m0(w: dyn WideSync) -> i64 {
 @no_suspend
 fn call_wide_m16(w: dyn WideSync, delta: i64) -> i64 {
     return w.m16(delta)
+}
+
+// Intentionally NOT marked `@no_suspend` so sync dispatch must come from the 17th trait method itself.
+fn call_wide_m16_plain(w: dyn WideSync, delta: i64) -> i64 {
+    return w.m16(delta)
+}
+
+fn call_mixed_m0_and_m16(w: dyn WideMixed, delta: i64) -> i64 {
+    return w.m0() + w.m16(delta)
 }
 
 fn main() {
@@ -154,15 +233,29 @@ fn main() {
     assert_eq(call_a(da_ref, 6), 10)
     assert_eq(call_b(da_ref, 6), 46)
 
-    // 3. 17-method trait: slot 0 and slot 16 (@no_suspend beyond 16-bit mask) across two types.
+    // 3. 17-method trait: slot 0 and slot 16 (@no_suspend beyond 16-bit mask) across two types,
+    //    tested from both `@no_suspend` and plain (non-`@no_suspend`) callers.
     let wl: dyn WideSync = WideLeft { tag: 100 }
     let wr: dyn WideSync = WideRight { tag: 3 }
     assert_eq(call_wide_m0(wl), 100)
     assert_eq(call_wide_m16(wl, 4), 120)
+    assert_eq(call_wide_m16_plain(wl, 4), 120)
     assert_eq(call_wide_m0(wr), 300)
     assert_eq(call_wide_m16(wr, 4), 320)
+    assert_eq(call_wide_m16_plain(wr, 4), 320)
 
     let wr_ref: ref WideRight = new WideRight { tag: 5 }
     let dwr_ref: dyn WideSync = wr_ref
     assert_eq(call_wide_m16(dwr_ref, 2), 518)
+    assert_eq(call_wide_m16_plain(dwr_ref, 2), 518)
+
+    // 4. Mixed 17-method trait (m0..m15 regular, m16 `@no_suspend`) in non-`@no_suspend` caller.
+    let ma: dyn WideMixed = MixedA { base: 10 }
+    let mb: dyn WideMixed = MixedB { base: 20 }
+    assert_eq(call_mixed_m0_and_m16(ma, 5), 131)
+    assert_eq(call_mixed_m0_and_m16(mb, 5), 101)
+
+    let ma_ref: ref MixedA = new MixedA { base: 7 }
+    let dma_ref: dyn WideMixed = ma_ref
+    assert_eq(call_mixed_m0_and_m16(dma_ref, 3), 96)
 }
