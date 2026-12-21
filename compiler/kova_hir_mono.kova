@@ -211,6 +211,31 @@ pub fn hir_type_has_param(hir: TypedHir, tid: TypeId) -> bool {
     return false
 }
 
+fn mono_type_has_unresolved(hir: TypedHir, tid: TypeId) -> bool {
+    if tid == HIR_NONE || hir.pool.is_error_or_unknown(tid) { return true }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT ||
+       r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_REF ||
+       r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+        return mono_type_has_unresolved(hir, r.first)
+    }
+    if r.kind == HIR_TY_RES || r.kind == HIR_TY_FIELD_PROJ {
+        return mono_type_has_unresolved(hir, r.first) || mono_type_has_unresolved(hir, r.second)
+    }
+    if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM || r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION ||
+       r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
+        if r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
+            if mono_type_has_unresolved(hir, r.first) { return true }
+        }
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if mono_type_has_unresolved(hir, hir.pool.extra_at(r.extra_start + hir_u32(i))) { return true }
+            i += 1
+        }
+    }
+    return false
+}
+
 pub fn hir_unify_generic_param(hir: TypedHir, pat_ty: TypeId, arg_ty: TypeId, inferred_targs: DomainVec[u32]) {
     if pat_ty == HIR_NONE || arg_ty == HIR_NONE || arg_ty == HIR_TID_UNKNOWN || arg_ty == HIR_TID_ERROR { return }
     let pr = hir.pool.type_row(pat_ty)
@@ -399,7 +424,7 @@ fn mono_targs_are_concrete(hir: TypedHir, targs: DomainVec[u32]) -> bool {
     let mut i: i64 = 0
     while i < targs.len() {
         let tid = targs.index_get(i)
-        if tid == HIR_NONE || tid == HIR_TID_ERROR || tid == HIR_TID_UNKNOWN { return false }
+        if mono_type_has_unresolved(hir, tid) { return false }
         let tr = hir.pool.type_row(tid)
         if tr.kind == HIR_TY_PARAM && str_starts_with(hir.pool.sym_text(tr.name_sym), "$const$") {
             i += 1
