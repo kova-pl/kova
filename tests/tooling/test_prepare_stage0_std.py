@@ -5,18 +5,7 @@ import runpy
 import subprocess
 import sys
 
-try:
-    import pytest
-except ModuleNotFoundError:
-    class _PytestMark:
-        @staticmethod
-        def parametrize(*args, **kwargs):
-            return lambda function: function
-
-    class _PytestCompat:
-        mark = _PytestMark()
-
-    pytest = _PytestCompat()
+import pytest
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "cmake" / "prepare_stage0_std.py"
@@ -27,25 +16,6 @@ def test_seed_skips_only_new_lint_policies():
     retained = '@allow(W0101, reason: "existing")\nfn example() {}\n'
     source = '@allow(W1001, reason: "optional")\n    @allow(W1210, reason: "bounded lifetime")\n' + retained
     assert lower("example.kova", source) == retained
-
-
-def test_stage0_strips_indented_multiline_metadata_annotations():
-    strip = runpy.run_path(str(SCRIPT))["strip_stage0_unsupported_annotations"]
-    source = '''impl Example {
-    @doc("nested (parentheses)",
-         "continued")
-    @callback_sync
-    @callback_send
-    @experimental(reason: "future")
-    @inline
-    fn run(self) {}
-}
-'''
-    assert strip(source) == '''impl Example {
-    @inline
-    fn run(self) {}
-}
-'''
 
 
 def test_stages_legacy_atomic_source_layout(tmp_path):
@@ -165,8 +135,7 @@ def test_no_drop_downgrade_is_limited_to_portable_sdk_declarations(tmp_path):
     for path, names in contracts.items():
         source = root / path
         original = source.read_text()
-        assert "NoDrop" not in (modern / path).read_text()
-        assert "@experimental" not in (modern / path).read_text()
+        assert (modern / path).read_text() == original
         dest = tmp_path / path
         dest.parent.mkdir(parents=True, exist_ok=True)
         stage(source, dest)

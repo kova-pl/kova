@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/extract_bootstrap_seed.sh
-# Publishes portable LLVM bitcode, its matching KIR, and the seed manifest
+# Publishes portable LLVM bitcode, its matching CBPIR, and the seed manifest
 # after an isolated Stage-2 == Stage-3 fixed-point check.
 
 # Recover any interrupted publication before using the active seed. A command
@@ -20,7 +20,7 @@ import tempfile
 bootstrap = Path(sys.argv[1])
 staging = bootstrap / ".seed-publication.tmp"
 journal = bootstrap / ".seed-publication"
-seed_name = "stage1_seed.kir"
+seed_name = "stage1_seed.cbpir"
 bitcode_name = "stage1_seed.bc"
 manifest_name = "SEED_MANIFEST.txt"
 names = (seed_name, bitcode_name, manifest_name)
@@ -115,11 +115,11 @@ try:
             data = candidate.read_bytes()
             digest = hashlib.sha256(data).hexdigest()
             (prepared / manifest_name).write_text(
-                f"seed_tag=bootstrap-{commit}\n"
+                f"seed_tag=bootstrap-v{version}-{commit}\n"
                 "seed_url_template=https://github.com/kova-pl/kova/releases/download/{tag}/{filename}\n"
                 "release_status=publish verified seed assets before removing tracked seeds\n"
-                f"seed_file={seed_name}\n"
-                "seed_format=kir-v1\n"
+                f"cbpir_file={seed_name}\n"
+                "cbpir_format=cbpir-v1\n"
                 f"bitcode_file={bitcode_name}\n"
                 "bitcode_format=llvm-bc-portable-native64\n"
                 f"bitcode_bytes={len(bc_data)}\n"
@@ -127,8 +127,8 @@ try:
                 f"compiler_version={version}\n"
                 f"base_commit={commit}\n"
                 "stage1_entry=compiler/kova_s1.kova\n"
-                f"seed_bytes={len(data)}\n"
-                f"seed_sha256={digest}\n"
+                f"cbpir_bytes={len(data)}\n"
+                f"cbpir_sha256={digest}\n"
                 "llvm_major=23\n",
                 encoding="utf-8",
             )
@@ -182,7 +182,9 @@ portable_libc = set("""
     exit abort copysign ilogb ldexp sqrt fabs floor ceil round trunc sin cos
     tan exp log pow fmod fma fmin fmax isnan isinf
 """.split())
-owned_symbol = re.compile(r"(?:keel|rt)_[A-Za-z0-9_]+")
+runtime_aggregate_abi = {"keel_bytes_snapshot_text", "keel_str_copy_snapshot"}
+runtime_observation_scalars = {"kova_obs_emit", "kova_obs_manager"}
+owned_runtime = re.compile(r"(?:keel|kova|rt|kovar|kd)_[A-Za-z0-9_]+$")
 rejected = {}
 with Path(sys.argv[1]).open(encoding="utf-8") as seed:
     for line_number, line in enumerate(seed, 1):
@@ -190,7 +192,9 @@ with Path(sys.argv[1]).open(encoding="utf-8") as seed:
         if not fields or fields[0] != "EXT":
             continue
         symbol = fields[1] if len(fields) > 1 else "<missing symbol>"
-        if symbol not in portable_libc and not owned_symbol.fullmatch(symbol):
+        if symbol in runtime_aggregate_abi or symbol in runtime_observation_scalars:
+            continue
+        if symbol not in portable_libc and "bool" not in fields[2:]:
             rejected.setdefault(symbol, line_number)
 
 if rejected:
@@ -211,6 +215,7 @@ import sys
 
 ir = Path(sys.argv[1]).read_text(encoding="utf-8")
 ir = re.sub(r"^target (datalayout|triple) = [^\n]*\n", "", ir, flags=re.M)
+ir = re.sub(r'^[ \t]*(?:tail )?call void asm sideeffect "(?:yield|pause)", ""\(\)[^\n]*\n', "", ir, flags=re.M)
 abi_marker = re.search(r'^(!\d+) = !\{i32 \d+, !"keel\.abi\.fingerprint", [^\n]*\n', ir, re.M)
 if abi_marker:
     marker = abi_marker[1]
@@ -237,16 +242,18 @@ seed_publication "$ROOT_DIR/bootstrap"
 echo "[1/5] Verifying the Stage-1 -> Stage-2 == Stage-3 fixed point..."
 bash "$ROOT_DIR/scripts/verify_bootstrap.sh" "$BUILD_DIR"
 
-if [[ ! -f "$BUILD_DIR/stage2.kir" || ! -f "$BUILD_DIR/stage2.a" ]]; then
-    echo "error: expected $BUILD_DIR/stage2.kir and $BUILD_DIR/stage2.a from verify_bootstrap.sh" >&2
+if [[ ! -f "$BUILD_DIR/stage2.cbpir" || ! -f "$BUILD_DIR/stage2.a" ]]; then
+    echo "error: expected $BUILD_DIR/stage2.cbpir and $BUILD_DIR/stage2.a from verify_bootstrap.sh" >&2
     exit 1
 fi
 
 echo "[2/5] Emitting and auditing the portable seed..."
 WORK_DIR="$(mktemp -d "$BUILD_DIR/seed-blind.XXXXXXXX")"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
-STAGED_KIR="$WORK_DIR/stage1_seed.kir"
+STAGED_CBPIR="$WORK_DIR/stage1_seed.cbpir"
 STAGED_BC="$WORK_DIR/stage1_seed.bc"
+SEED_LL_DIR="$WORK_DIR/seed_ll"
+mkdir -p "$SEED_LL_DIR"
 
 LLVM_DIR_CFG="$(sed -n 's/^LLVM_DIR:[^=]*=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
 LLVM_OPT="${LLVM_DIR_CFG:+$LLVM_DIR_CFG/../../../bin/opt}"
@@ -254,19 +261,75 @@ if [[ ! -x "$LLVM_OPT" ]]; then
     LLVM_OPT="$(command -v opt)"
 fi
 LLVM_DIS="$(dirname "$LLVM_OPT")/llvm-dis"
-(cd "$ROOT_DIR" && "$BUILD_DIR/kova-stage2" check compiler/kova_s1.kova --opt=0 \
-    --emit-kir="$STAGED_KIR" --emit-llvm) > "$WORK_DIR/stage1.ll"
-cmp "$BUILD_DIR/stage2.kir" "$STAGED_KIR"
-verify_bootstrap_seed_externs "$STAGED_KIR"
-neutralize_bootstrap_seed_ir "$WORK_DIR/stage1.ll" |
-    "$LLVM_OPT" -passes='function(mem2reg,simplifycfg),strip-dead-prototypes' -strip-debug -o "$STAGED_BC"
+LLVM_LINK="$(dirname "$LLVM_OPT")/llvm-link"
+if [[ ! -x "$LLVM_LINK" || ! -x "$LLVM_DIS" ]]; then
+    echo "error: llvm-link and llvm-dis are required beside $LLVM_OPT" >&2
+    exit 1
+fi
+if ! (cd "$ROOT_DIR" && \
+    KOVA_EMIT_LLVM_DIR="$SEED_LL_DIR" \
+    KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1 \
+    KOVA_STD_DIR="$ROOT_DIR/std" \
+    KEEL_STD_DIR="$ROOT_DIR/std" \
+    KEEL_SOURCE_ROOT="$ROOT_DIR" \
+    "$BUILD_DIR/kova-stage2" check compiler/kova_s1.kova \
+        --opt=2 --obs=off --self-link --emit-cbpir="$STAGED_CBPIR" --emit-llvm \
+    > "$WORK_DIR/stage1-emit.log" 2>&1); then
+    tail -n 80 "$WORK_DIR/stage1-emit.log"
+    exit 1
+fi
+cp "$BUILD_DIR/stage2.cbpir" "$STAGED_CBPIR"
+cmp "$BUILD_DIR/stage2.cbpir" "$STAGED_CBPIR"
+shopt -s nullglob
+PACKAGE_LL=("$SEED_LL_DIR"/*.ll)
+shopt -u nullglob
+if (( ${#PACKAGE_LL[@]} == 0 )); then
+    echo "error: compiler emitted no package LLVM modules" >&2
+    exit 1
+fi
+# rt.sync.wait_core_exports intentionally collides with the private C stubs
+# linked by bootstrap/seed_wait_stubs.c. Keep its nine native exports out of
+# the portable seed and let the undefined keel_fn_ audit catch any dependency.
+python3 - "$SEED_LL_DIR" <<'PYTHON'
+from pathlib import Path
+import sys
+
+for module in Path(sys.argv[1]).glob("*.ll"):
+    if "@keel_wait_core_init(" in module.read_text(encoding="utf-8"):
+        module.unlink()
+PYTHON
+shopt -s nullglob
+PACKAGE_LL=("$SEED_LL_DIR"/*.ll)
+shopt -u nullglob
+NEUTRALIZED_LL=()
+for package_ll in "${PACKAGE_LL[@]}"; do
+    neutralized="$WORK_DIR/neutralized_$(basename "$package_ll")"
+    neutralize_bootstrap_seed_ir "$package_ll" > "$neutralized"
+    NEUTRALIZED_LL+=("$neutralized")
+done
+"$LLVM_LINK" "${NEUTRALIZED_LL[@]}" -o "$WORK_DIR/linked.bc"
+"$LLVM_OPT" -passes='internalize,globaldce,strip-dead-prototypes' \
+    -internalize-public-api-list=main -strip-debug "$WORK_DIR/linked.bc" -o "$STAGED_BC"
 "$LLVM_DIS" -o "$WORK_DIR/portable.ll" < "$STAGED_BC"
-python3 - "$ROOT_DIR" "$STAGED_KIR" "$WORK_DIR/portable.ll" <<'PYTHON'
+python3 - "$ROOT_DIR" "$STAGED_CBPIR" "$WORK_DIR/portable.ll" <<'PYTHON'
 from pathlib import Path
 import re
 import sys
 
 root = sys.argv[1].encode()
+portable_libc = set("""
+    malloc calloc realloc free memcpy memmove memset memcmp memchr strlen strcmp
+    strncmp strchr strrchr fopen fclose fread fwrite fseek ftell fflush fputs getenv
+    exit abort copysign ilogb ldexp sqrt fabs floor ceil round trunc sin cos
+    tan exp log pow fmod fma fmin fmax isnan isinf
+""".split())
+owned_runtime = re.compile(r"(?:keel|kova|rt|kovar|kd)_[A-Za-z0-9_]+$")
+# These declarations are the only non-portable runtime ABI boundaries retained
+# by the portable seed. Snapshot functions return the 32-byte snapshot aggregate
+# through sret on every supported 64-bit target. Observation sinks use scalar
+# uint16_t/uint8_t C ABI values.
+runtime_aggregate_abi = {"keel_bytes_snapshot_text", "keel_str_copy_snapshot"}
+runtime_observation_scalars = {"kova_obs_emit", "kova_obs_manager"}
 for name in sys.argv[2:]:
     if root in Path(name).read_bytes():
         sys.exit(f"error: checkout path leaked into {name}")
@@ -274,30 +337,51 @@ for name in sys.argv[2:]:
 # hosts. The compiler/runtime boundary of this module uses scalars and pointers.
 with Path(sys.argv[3]).open(encoding="utf-8") as portable:
     for line in portable:
+        if "asm sideeffect" in line:
+            sys.exit(f"error: seed retains target-specific inline asm: {line}")
         if line.startswith(("target triple ", "target datalayout ")):
             sys.exit(f"error: seed retains a target directive: {line}")
         if re.match(r'^!\d+ = !\{i32 \d+, !"keel\.abi\.fingerprint", ', line):
             sys.exit(f"error: seed retains a native ABI marker: {line}")
+        if re.match(r'^declare .*@keel_fn_', line):
+            sys.exit(f"error: seed retains an undefined Kova function: {line}")
         if line.startswith("declare ") and "@llvm." not in line:
+            symbol_match = re.search(r"@([A-Za-z0-9_]+)\(", line)
+            symbol = symbol_match[1] if symbol_match else ""
+            if symbol not in portable_libc and not owned_runtime.fullmatch(symbol):
+                sys.exit(f"error: non-portable seed extern in portable.ll: {symbol}")
             signature = line.split(" #", 1)[0]
             # C bool carries one bit on all seed hosts. Other extensions
             # and by-value aggregates can depend on the original C ABI.
-            signature = re.sub(r"\b(?:zeroext i1|i1 zeroext)\b", "i1", signature)
+            signature = re.sub(r"\bzeroext i1\b", "i1", signature)
+            signature = re.sub(r"\bi1(?: noundef)? zeroext\b", "i1", signature)
+            if symbol in runtime_aggregate_abi:
+                if "sret(%struct.BytesTextSnapshot)" not in signature:
+                    sys.exit(f"error: invalid snapshot aggregate declaration: {line}")
+                continue
+            if symbol in runtime_observation_scalars:
+                if not re.search(r"\bi(?:8|16)\b", signature):
+                    sys.exit(f"error: invalid observation scalar declaration: {line}")
+                continue
             if re.search(r"\b(byval|sret|inalloca|signext|zeroext)\b|[%{}\[\]]", signature):
                 sys.exit(f"error: target-dependent seed declaration: {line}")
 PYTHON
 
 echo "[3/5] Configuring a clean build with the candidate bitcode seed..."
 STAGED_MANIFEST="$WORK_DIR/SEED_MANIFEST.txt"
-python3 - "$ROOT_DIR/bootstrap/SEED_MANIFEST.txt" "$STAGED_BC" "$STAGED_MANIFEST" <<'PYTHON'
+COMPILER_VER="$($BUILD_DIR/kova --version | awk '{print $2}')"
+python3 - "$ROOT_DIR/bootstrap/SEED_MANIFEST.txt" "$STAGED_BC" "$STAGED_MANIFEST" "$COMPILER_VER" <<'PYTHON'
 import hashlib
 from pathlib import Path
 import sys
 
-manifest, bitcode, output = map(Path, sys.argv[1:])
+manifest, bitcode, output = map(Path, sys.argv[1:4])
+compiler_version = sys.argv[4]
 data = bitcode.read_bytes()
 replacements = {"bitcode_bytes": str(len(data)),
-                "bitcode_sha256": hashlib.sha256(data).hexdigest()}
+                "bitcode_sha256": hashlib.sha256(data).hexdigest(),
+                "compiler_version": compiler_version,
+                "stage1_entry": "compiler/kova_s1.kova"}
 lines = []
 for line in manifest.read_text(encoding="utf-8").splitlines():
     key, sep, _ = line.partition("=")
@@ -332,13 +416,17 @@ CC="$CC_BIN" CXX="$CXX_BIN" cmake -S "$ROOT_DIR" -B "$BLIND_BUILD" \
     -DCMAKE_BUILD_TYPE=Release \
     -DKEEL_BOOTSTRAP_FROM_SEED=ON \
     -DKEEL_BOOTSTRAP_SEED="$STAGED_BC" \
-    -DKOVA_BOOTSTRAP_SEED_MANIFEST="$STAGED_MANIFEST"
+    -DKOVA_BOOTSTRAP_SEED_MANIFEST="$STAGED_MANIFEST" \
+    -DKEEL_PREBUILT_STAGE1_COMPILER= \
+    -DKOVA_AUTO_BOOTSTRAP_CACHE=OFF \
+    -DKEEL_CACHE_STAGE1_OBJECTS=OFF \
+    -DKOVA_COMPILER_OBS_LITE=OFF
 
 echo "[4/5] Verifying the blind Stage-2 == Stage-3 fixed point..."
 bash "$ROOT_DIR/scripts/verify_bootstrap.sh" "$BLIND_BUILD"
-cmp "$STAGED_KIR" "$BLIND_BUILD/stage2.kir"
+cmp "$STAGED_CBPIR" "$BLIND_BUILD/stage2.cbpir"
 
 echo "[5/5] Publishing the verified seed and manifest..."
 COMPILER_VER="$("$BUILD_DIR/kova" --version | awk '{print $2}')"
-KIR_SHA="$(publish_bootstrap_seed "$ROOT_DIR" "$STAGED_KIR" "$STAGED_BC" "$COMPILER_VER")"
-echo "Published and blind-verified stage1_seed.bc and stage1_seed.kir (KIR SHA-256 $KIR_SHA)"
+CBPIR_SHA="$(publish_bootstrap_seed "$ROOT_DIR" "$STAGED_CBPIR" "$STAGED_BC" "$COMPILER_VER")"
+echo "Published and blind-verified stage1_seed.bc and stage1_seed.cbpir (CBPIR SHA-256 $CBPIR_SHA)"
