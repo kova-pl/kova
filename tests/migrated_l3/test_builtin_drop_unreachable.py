@@ -61,6 +61,23 @@ fn main() {
             "drop:4",
         ])
 
+    def test_explicit_drop_emits_glue_beyond_sixteen_nested_unique_aggregates(self) -> None:
+        layers = ""
+        for index in range(17):
+            inner = f"Layer{index + 1}" if index < 16 else "Ticket"
+            layers += f"struct Layer{index} {{ inner: {inner} }}\n"
+        value = "Ticket { n: 17 }"
+        for index in range(16, -1, -1):
+            value = f"Layer{index} {{ inner: {value} }}"
+        self.assert_output(f"""
+{layers}
+fn main() {{
+    let root = {value}
+    drop(move root)
+    println("done")
+}}
+""", ["drop:17", "done"])
+
     def test_non_move_locals_clear_drop_flags_for_drop_in_place_and_forget(self) -> None:
         self.assert_output("""
 fn cond_dip(flag: bool, id: i64) {
