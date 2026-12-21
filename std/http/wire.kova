@@ -82,6 +82,10 @@ fn http_initial_body_capacity(remaining: i64) -> i64 {
     return scan_min(remaining, 65536)
 }
 
+fn max_chunk_overhead_bytes() -> i64 {
+    return max_head_bytes() * 2
+}
+
 fn http_io_error(error: HttpErr) -> IoErr {
     return match error {
         HttpErr.Canceled => IoErr.Canceled,
@@ -222,6 +226,7 @@ pub struct HttpBodyReader {
     socket: HttpSocket,
     remaining: i64,
     budget: i64,
+    overhead_budget: i64,
     chunked: bool,
     chunk_end: bool,
     close_delimited: bool,
@@ -235,6 +240,7 @@ impl HttpBodyReader {
         if socket.limits.body_bytes < 0 || length > socket.limits.body_bytes { return Err(HttpErr.MessageTooLarge) }
         return Ok(HttpBodyReader {
             socket: socket, remaining: length, budget: socket.limits.body_bytes,
+            overhead_budget: max_chunk_overhead_bytes(),
             chunked: chunked, chunk_end: false, close_delimited: close_delimited,
             close_after: close_after, done: false,
         })
@@ -246,7 +252,7 @@ impl HttpBodyReader {
         return 0
     }
 
-    fn read_chunk_line(self, mut line: Bytes) -> Result[void, HttpErr] {
+    fn read_chunk_line(mut self, mut line: Bytes) -> Result[void, HttpErr] {
         line.clear()
         let handle = self.socket.handle.raw()
         while true {
@@ -260,6 +266,8 @@ impl HttpBodyReader {
             let _ = http_wire_read(handle, mut line, if lf < 0 { used } else { lf + 1 })?
             if lf >= 0 {
                 if line.len() < 2 || line.at(line.len() - 2) != Some(13) { return Err(HttpErr.Malformed) }
+                if line.len() > self.overhead_budget { return Err(HttpErr.MessageTooLarge) }
+                self.overhead_budget -= line.len()
                 return Ok(void)
             }
         }
