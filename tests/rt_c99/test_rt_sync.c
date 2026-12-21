@@ -1481,6 +1481,274 @@ static void test_shared_lock_auto_poisoning(void) {
 #endif
 
 typedef struct {
+    keel_rwlock_t* rw;
+    keel_rwlock_t* rw2;
+    int mode;
+} ReadTrapScene;
+
+static void read_unlock_in_defer(void* arg, keel_cleanup_reason_t reason) {
+    CHECK(0, reason == KEEL_CLEANUP_TRAP);
+    keel_rwlock_read_unlock((keel_rwlock_t*)arg);
+}
+
+static int64_t trap_with_read_lock_scene(void* arg) {
+    ReadTrapScene* scene = arg;
+    if (scene->mode == 0) {
+        CHECK(0, keel_rwlock_read_lock(scene->rw));
+        CHECK(0, atomic_load(&scene->rw->state) == 1);
+        keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "trap holding read lock");
+    } else if (scene->mode == 1) {
+        CHECK(0, keel_rwlock_read_lock(scene->rw) && keel_rwlock_read_lock(scene->rw));
+        CHECK(0, atomic_load(&scene->rw->state) == 2);
+        keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "trap holding duplicate read locks");
+    } else if (scene->mode == 2) {
+        CHECK(0, keel_rwlock_read_lock(scene->rw) && keel_rwlock_read_lock(scene->rw2) &&
+                 keel_rwlock_read_lock(scene->rw));
+        CHECK(0, atomic_load(&scene->rw->state) == 2 && atomic_load(&scene->rw2->state) == 1);
+        keel_rwlock_read_unlock(scene->rw2);
+        CHECK(0, atomic_load(&scene->rw2->state) == 0);
+        keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "trap holding nested read locks");
+    } else if (scene->mode == 3) {
+        CHECK(0, keel_rwlock_read_lock(scene->rw));
+        keel_rwlock_read_unlock(scene->rw);
+        keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "trap after normal read unlock");
+    } else if (scene->mode == 4) {
+        CHECK(0, keel_rwlock_read_lock(scene->rw));
+        keel_cleanup_node_t defer;
+        keel_cleanup_push(&defer, KEEL_CLEANUP_KIND_DEFER, read_unlock_in_defer, scene->rw);
+        keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "trap with defer read unlock");
+    }
+    return 0;
+}
+
+typedef struct {
+    keel_rwlock_t* rw;
+    bool recovered;
+} StackfulReadTrapArg;
+
+static void stackful_read_trap_task(void* arg) {
+    StackfulReadTrapArg* task = arg;
+    keel_cleanup_node_t* mark = keel_cleanup_top();
+    keel_trap_info_t info = {0};
+    ReadTrapScene scene = {.rw = task->rw, .mode = 1};
+    bool ok = keel_rt_isolate_call(trap_with_read_lock_scene, &scene, NULL, NULL, NULL, &info);
+    CHECK(0, !ok && info.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC && !info.holding_shared_lock);
+    CHECK(0, keel_cleanup_top() == mark);
+    CHECK(0, atomic_load(&task->rw->state) == 0 && !atomic_load(&task->rw->poisoned));
+    task->recovered = true;
+}
+
+typedef struct {
+    keel_rwlock_t* rw;
+    TestSemaphore armed;
+    bool contended;
+    TEST_ATOMIC(bool) done;
+} SlReadTrapArg;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    SlReadTrapArg* arg;
+    keel_cleanup_node_t* mark;
+    bool acquired;
+} SlReadTrapFrame;
+
+typedef struct {
+    keel_task_ctx_t* ctx;
+    keel_rwlock_t* rw;
+} SlImmediateReadTrapCtx;
+
+static int64_t sl_immediate_read_trap_body(void* raw) {
+    SlImmediateReadTrapCtx* c = raw;
+    bool a1 = false;
+    bool a2 = false;
+    CHECK(0, keel_sl_rwlock_read_lock_init(c->ctx, c->rw, &a1) == NULL && a1);
+    CHECK(0, keel_sl_rwlock_read_lock_init(c->ctx, c->rw, &a2) == NULL && a2);
+    CHECK(0, atomic_load(&c->rw->state) == 2);
+    keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "stackless trap holding read locks");
+    return 0;
+}
+
+static int32_t sl_read_trap_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    SlReadTrapFrame* f = (SlReadTrapFrame*)h;
+    if (!f->arg->contended) {
+        keel_cleanup_node_t* mark = keel_cleanup_top();
+        keel_trap_info_t info = {0};
+        SlImmediateReadTrapCtx body = {.ctx = ctx, .rw = f->arg->rw};
+        bool ok = keel_rt_isolate_call(sl_immediate_read_trap_body, &body, NULL, NULL, NULL, &info);
+        CHECK(0, !ok && info.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC && !info.holding_shared_lock);
+        CHECK(0, keel_cleanup_top() == mark);
+        CHECK(0, atomic_load(&f->arg->rw->state) == 0 && !atomic_load(&f->arg->rw->poisoned));
+        test_store_explicit(&f->arg->done, true, TEST_RELEASE);
+        h->resume_fn = NULL;
+        h->state = 0xFFFFFFFFu;
+        h->flags |= KEEL_CORO_HDR_COMPLETED;
+        return KEEL_POLL_READY;
+    }
+    if (h->state == 0) {
+        f->mark = keel_cleanup_top();
+        keel_coro_frame_hdr_t* child = keel_sl_rwlock_read_lock_init(ctx, f->arg->rw, &f->acquired);
+        CHECK(0, child != NULL);
+        h->state = 1;
+        test_semaphore_post(&f->arg->armed);
+        return KEEL_POLL_PENDING;
+    }
+    CHECK(0, f->acquired && atomic_load(&f->arg->rw->state) == 1);
+    keel_cleanup_unwind_to(f->mark, KEEL_CLEANUP_TRAP);
+    CHECK(0, atomic_load(&f->arg->rw->state) == 0 && !atomic_load(&f->arg->rw->poisoned));
+    CHECK(0, keel_cleanup_top() == f->mark);
+    test_store_explicit(&f->arg->done, true, TEST_RELEASE);
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t sl_read_trap_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* sl_read_trap_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    SlReadTrapFrame* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(0, f != NULL);
+    memset(f, 0, sizeof(*f));
+    f->arg = (SlReadTrapArg*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, sl_read_trap_resume, sl_read_trap_destroy,
+                         "sl_read_trap", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_rwlock_read_trap_cleanup(void) {
+    /* 1. Single read lock held across an isolated trap releases and lets a writer acquire. */
+    {
+        keel_rwlock_t rw;
+        keel_rwlock_init(&rw);
+        keel_cleanup_node_t* mark = keel_cleanup_top();
+        keel_trap_info_t info = {0};
+        ReadTrapScene scene = {.rw = &rw, .mode = 0};
+        bool ok = keel_rt_isolate_call(trap_with_read_lock_scene, &scene, NULL, NULL, NULL, &info);
+        CHECK(0, !ok && info.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC && !info.holding_shared_lock);
+        CHECK(0, keel_cleanup_top() == mark);
+        CHECK(0, atomic_load(&rw.state) == 0 && !atomic_load(&rw.poisoned));
+        CHECK(0, keel_rwlock_write_lock(&rw));
+        CHECK(0, atomic_load(&rw.state) == -1);
+        keel_rwlock_write_unlock(&rw);
+        CHECK(0, atomic_load(&rw.state) == 0);
+    }
+
+    /* 2. Duplicate read locks on the same lock and nested read locks with out-of-order unlock. */
+    {
+        keel_rwlock_t rw1, rw2;
+        keel_rwlock_init(&rw1);
+        keel_rwlock_init(&rw2);
+        keel_cleanup_node_t* mark = keel_cleanup_top();
+        keel_trap_info_t info = {0};
+
+        ReadTrapScene dup = {.rw = &rw1, .mode = 1};
+        bool ok = keel_rt_isolate_call(trap_with_read_lock_scene, &dup, NULL, NULL, NULL, &info);
+        CHECK(0, !ok && info.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC && !info.holding_shared_lock);
+        CHECK(0, keel_cleanup_top() == mark && atomic_load(&rw1.state) == 0 && !atomic_load(&rw1.poisoned));
+        CHECK(0, keel_rwlock_write_lock(&rw1));
+        keel_rwlock_write_unlock(&rw1);
+
+        memset(&info, 0, sizeof(info));
+        ReadTrapScene nested = {.rw = &rw1, .rw2 = &rw2, .mode = 2};
+        ok = keel_rt_isolate_call(trap_with_read_lock_scene, &nested, NULL, NULL, NULL, &info);
+        CHECK(0, !ok && info.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC && !info.holding_shared_lock);
+        CHECK(0, keel_cleanup_top() == mark);
+        CHECK(0, atomic_load(&rw1.state) == 0 && atomic_load(&rw2.state) == 0);
+        CHECK(0, !atomic_load(&rw1.poisoned) && !atomic_load(&rw2.poisoned));
+        CHECK(0, keel_rwlock_write_lock(&rw1) && keel_rwlock_write_lock(&rw2));
+        keel_rwlock_write_unlock(&rw2);
+        keel_rwlock_write_unlock(&rw1);
+    }
+
+    /* 3. Normal read unlock (standalone, nested under outer read lock, or in defer) never double-releases. */
+    {
+        keel_rwlock_t rw;
+        keel_rwlock_init(&rw);
+        keel_cleanup_node_t* mark = keel_cleanup_top();
+        keel_trap_info_t info = {0};
+
+        ReadTrapScene normal = {.rw = &rw, .mode = 3};
+        bool ok = keel_rt_isolate_call(trap_with_read_lock_scene, &normal, NULL, NULL, NULL, &info);
+        CHECK(0, !ok && !info.holding_shared_lock && atomic_load(&rw.state) == 0 && keel_cleanup_top() == mark);
+
+        CHECK(0, keel_rwlock_read_lock(&rw));
+        CHECK(0, atomic_load(&rw.state) == 1);
+        memset(&info, 0, sizeof(info));
+        ok = keel_rt_isolate_call(trap_with_read_lock_scene, &normal, NULL, NULL, NULL, &info);
+        CHECK(0, !ok && !info.holding_shared_lock && atomic_load(&rw.state) == 1);
+        keel_rwlock_read_unlock(&rw);
+        CHECK(0, atomic_load(&rw.state) == 0 && keel_cleanup_top() == mark);
+
+        memset(&info, 0, sizeof(info));
+        ReadTrapScene in_defer = {.rw = &rw, .mode = 4};
+        ok = keel_rt_isolate_call(trap_with_read_lock_scene, &in_defer, NULL, NULL, NULL, &info);
+        CHECK(0, !ok && !info.holding_shared_lock && atomic_load(&rw.state) == 0 && keel_cleanup_top() == mark);
+
+        CHECK(0, keel_rwlock_write_lock(&rw));
+        keel_rwlock_write_unlock(&rw);
+        CHECK(0, atomic_load(&rw.state) == 0);
+    }
+
+    /* 4. Stackful carrier task trapping while holding read locks. */
+    {
+        LOCAL(0, scheduler, 0);
+        keel_rwlock_t rw;
+        keel_rwlock_init(&rw);
+        StackfulReadTrapArg arg = {.rw = &rw, .recovered = false};
+        SPAWN_LOCAL(0, scheduler, stackful_read_trap_task, &arg);
+        LOCAL_IDLE(0, scheduler, after(5 * second));
+        CHECK(0, arg.recovered && atomic_load(&rw.state) == 0 && !atomic_load(&rw.poisoned));
+        CHECK(0, keel_rwlock_write_lock(&rw));
+        keel_rwlock_write_unlock(&rw);
+        keel_local_sched_destroy(scheduler);
+    }
+
+    /* 5. Stackless task trapping while holding read locks (immediate and contended). */
+    {
+        keel_sl_sched_t* sl_sched = keel_sl_sched_create(2, 0);
+        CHECK(0, sl_sched != NULL);
+        keel_rwlock_t rw;
+        keel_rwlock_init(&rw);
+
+        SlReadTrapArg immediate;
+        memset(&immediate, 0, sizeof(immediate));
+        immediate.rw = &rw;
+        immediate.contended = false;
+        test_init(&immediate.done, false);
+        CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_read_trap_init, &immediate, NULL) == 0);
+        CHECK(0, keel_sl_sched_wait_idle(sl_sched, after(5 * second)) == 1);
+        CHECK(0, test_load_explicit(&immediate.done, TEST_ACQUIRE) &&
+                 atomic_load(&rw.state) == 0 && !atomic_load(&rw.poisoned));
+        CHECK(0, keel_rwlock_write_lock(&rw));
+        keel_rwlock_write_unlock(&rw);
+
+        SlReadTrapArg contended;
+        memset(&contended, 0, sizeof(contended));
+        contended.rw = &rw;
+        contended.contended = true;
+        test_semaphore_init(&contended.armed);
+        test_init(&contended.done, false);
+        CHECK(0, keel_rwlock_write_lock(&rw));
+        CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_read_trap_init, &contended, NULL) == 0);
+        CHECK(0, test_semaphore_wait(&contended.armed, (uint64_t)after(5 * second)));
+        sleep_ms(5);
+        keel_rwlock_write_unlock(&rw);
+        CHECK(0, keel_sl_sched_wait_idle(sl_sched, after(5 * second)) == 1);
+        CHECK(0, test_load_explicit(&contended.done, TEST_ACQUIRE) &&
+                 atomic_load(&rw.state) == 0 && !atomic_load(&rw.poisoned));
+        CHECK(0, keel_rwlock_write_lock(&rw));
+        keel_rwlock_write_unlock(&rw);
+        test_semaphore_destroy(&contended.armed);
+        keel_sl_sched_destroy(sl_sched);
+    }
+}
+
+typedef struct {
     keel_cold_err_t errors[32];
     TEST_ATOMIC(unsigned) ready;
     TEST_ATOMIC(bool) start;
@@ -2180,6 +2448,7 @@ int main(void) {
 #if !defined(_WIN32)
     test_shared_lock_auto_poisoning();
 #endif
+    test_rwlock_read_trap_cleanup();
     test_cancel_subscriptions(); test_sticky_cancel_and_shields(); test_cancel_subscription_outlives_task();
     test_task_cancel_after_triggering_current_token(); test_task_scope_guard(); test_task_scope_guard_native_unwind();
     run_transfer(&cross_carrier, 7); run_transfer(&vyukov, 8); test_mpmc_exact_capacity(); test_mpmc_close_wakes_parked();
