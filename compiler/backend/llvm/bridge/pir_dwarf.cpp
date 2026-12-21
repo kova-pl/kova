@@ -153,10 +153,9 @@ void PirDwarfBuilder::set_span_location(llvm::IRBuilder<>& builder, llvm::DISubp
                                         uint32_t fn_file_id, const cbpir::CbpirPod& pod,
                                         uint32_t span_id) {
     if (!di_builder_ || !sp) return;
-    if (span_id == cbpir::CBPIR_NONE) {
-        builder.SetCurrentDebugLocation(llvm::DebugLoc());
-        return;
-    }
+    // Generated instructions can have no source span. Keep the enclosing
+    // instruction's location so LLVM still receives !dbg on emitted calls.
+    if (span_id == cbpir::CBPIR_NONE) return;
     uint32_t abs_span = span_id;
     if (span_id < pod.spans_len && static_cast<size_t>(pod.spans_start) + span_id < view_.span_scope_count) {
         abs_span = pod.spans_start + span_id;
