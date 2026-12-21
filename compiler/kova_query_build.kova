@@ -35,6 +35,7 @@ import kova_query_graph
 import kova_query_model
 import kova_query_scan
 import kova_std_sysroot
+import dev_cache.lazy_dwarf_link.{lazy_dwarf_cgu_mode}
 import llvm_ir_lower
 import llvm_lower_cgu
 import llvm_lower_link
@@ -61,6 +62,7 @@ import stage1.storage.command.{domain_command}
 import std.process.{Cmd, env_get}
 import std.task.native.{WorkerScope, native_workers, work_cancel, work_next}
 import std.text.{copy_string, ends_with, starts_with}
+import runtime_abi.{host_path_basename}
 
 extern "C" fn kova_obs_emit(event_kind: u16, flags: u16, task_id: u32, loc_id: u32, arg0: u64, arg1: u64) -> void
 extern "C" fn kova_obs_mono_ns() -> u64
@@ -209,9 +211,17 @@ fn qbuild_resolve_direct_triple(target_triple: String) -> String {
     return direct_host_default_triple(host_os(), host_arch())
 }
 
+fn qbuild_want_split_dwarf(cfg: QbuildBackendConfig) -> bool {
+    let triple = qbuild_resolve_direct_triple(cfg.target_triple)
+    return cfg.opt_level == 0 && unsafe { keel_rt_host_os() } == "linux" &&
+        !starts_with(triple, "wasm") && !contains(triple, "-windows-") && !contains(triple, "-apple-") &&
+        lazy_dwarf_cgu_mode(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) == "split-dwarf"
+}
+
 fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest: String,
                               shard_id: u32, shard_count: i64, is_entry: bool,
                               shard_fn_digest: u64, is_pruned: bool) -> String {
+    let split_dwarf = qbuild_want_split_dwarf(cfg)
     return blake3_hex(
         "kova-m31-obj-v6\n" + cfg.codegen_mode + "\n" + pkg_name + "\n" + digest +
         "\nshard=" + i64_text(qdb_i64(shard_id)) + "/" + i64_text(shard_count) +
@@ -224,6 +234,7 @@ fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest
         "\nself=" + (if cfg.self_link { "1" } else { "0" }) +
         "\nrsym=" + (if cfg.release_symbols { "1" } else { "0" }) +
         "\nbackend=" + qbuild_direct_tag(cfg) +
+        "\nsplit-dwarf=" + (if split_dwarf { "1" } else { "0" }) +
         "\npruned=" + (if is_pruned { "1\nfns=" + query_u64_hex(shard_fn_digest) } else { "0" })
     )
 }
@@ -287,6 +298,15 @@ fn qbuild_cas_rel_obj(key: String, mono: bool) -> String {
     return (if mono { "m22-mono/" } else { "m22-obj/" }) + str_slice(key, 0, 2) + "/" + key + ".o"
 }
 
+fn qbuild_cached_object_valid(path: String, want_split_dwarf: bool) -> bool {
+    if !scan_file_exists(path) || unsafe { keel_rt_host_file_size(path) } <= 0 { return false }
+    if want_split_dwarf {
+        let dwo = path + ".dwo"
+        return scan_file_exists(dwo) && unsafe { keel_rt_host_file_size(dwo) } > 0
+    }
+    return true
+}
+
 pub fn qbuild_patch_object(blob: DomainBytes, shard_fns: DomainVec[u32]) -> Result[ObjUnit, String] {
     let unit = emit_patch_impl_only(lil_bytes_addr(blob), blob.len(), shard_fns) catch e { return Err(e.message()) }
     return Ok(unit)
@@ -327,10 +347,11 @@ pub fn qbuild_publish_patch(previous: HotSnapshot, blob: DomainBytes, slots: Dom
 fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
                                 out_obj_path: String) -> Result[void, String] {
+    let want_split_dwarf = qbuild_want_split_dwarf(cfg)
     let direct_mode = qbuild_direct_mode(cfg)
     let legacy_spawn = str_eq(cfg.coro_mode, "stackless")
     let direct_trace = unsafe { keel_env_get("KOVA_DIRECT_TRACE") } == "1" || unsafe { keel_env_get("KOVA_CGU_TIMINGS") } == "1"
-    if direct_mode != DirectMode.Off {
+    if direct_mode != DirectMode.Off && (!want_split_dwarf || direct_mode == DirectMode.DirectStrict) {
         let eff_triple = qbuild_resolve_direct_triple(cfg.target_triple)
         if cfg.opt_level != 0 || cfg.sanitizer != 0 ||
             cfg.shared || !direct_supported_target(eff_triple) {
@@ -377,11 +398,15 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
     }
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
-    let backend_opts = LilBackendOptions {
+    let mut backend_opts = LilBackendOptions {
         target: cfg.target_triple, opt_level: cfg.opt_level, sanitizer: cfg.sanitizer,
         package_object: !is_entry, self_link: cfg.self_link, obs_mode: cfg.obs_mode,
         export_only: cfg.export_only, release_symbols: cfg.release_symbols,
         direct_backend: cfg.direct_backend,
+    }
+    if want_split_dwarf {
+        backend_opts.split_dwarf_name = host_path_basename(out_obj_path) + ".dwo"
+        backend_opts.split_dwarf_output = out_obj_path + ".dwo"
     }
     let cgu = lil_cgu_open(backend_opts, true, storage)?
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
@@ -505,7 +530,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
             let full_obj = host_path_join(cfg.cache_root, rel)
             if let Ok(cas) = build_cas_open(cfg.cache_root) {
                 defer build_cas_close(cas)
-                if cas.fs.is_file(rel) && unsafe { keel_rt_host_file_size(full_obj) } > 0 {
+                if cas.fs.is_file(rel) && qbuild_cached_object_valid(full_obj, qbuild_want_split_dwarf(cfg)) {
                     cas.fs.touch_cache_hit(rel)
                     cas_hits += 1
                     stored_path = full_obj
@@ -516,23 +541,38 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
                     let tmp_obj = host_path_join(scratch, "cgu.o")
                     let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj, key)
                     if let Err(emsg) = emitted {
-                        unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+                        unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
                         handles.destroy()
                         return Err(emsg)
                     }
                     let obj_bytes = qbuild_read_file_bytes(tmp_obj) catch rerr {
-                        unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+                        unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
                         handles.destroy()
                         return Err(rerr)
                     }
-                    unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+                    let dwo_bytes: Option[DomainBytes] = if qbuild_want_split_dwarf(cfg) {
+                        Some(qbuild_read_file_bytes(tmp_obj + ".dwo") catch rerr {
+                            obj_bytes.drop()
+                            unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
+                            handles.destroy()
+                            return Err(rerr)
+                        })
+                    } else { None }
+                    unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
                     let _dig = build_cas_put(cas, obj_bytes) catch perr {
                         obj_bytes.drop(); handles.destroy(); return Err(perr)
                     }
                     cas.fs.publish_cache_file(rel, obj_bytes) catch perr {
+                        if let Some(dwo) = dwo_bytes { dwo.drop() }
                         obj_bytes.drop(); handles.destroy(); return Err("cannot publish cached object: " + perr)
                     }
                     obj_bytes.drop()
+                    if let Some(dwo) = dwo_bytes {
+                        cas.fs.publish_cache_file(rel + ".dwo", dwo) catch perr {
+                            dwo.drop(); handles.destroy(); return Err("cannot publish split DWARF sidecar: " + perr)
+                        }
+                        dwo.drop()
+                    }
                     stored_path = full_obj
                 }
             }
@@ -1587,7 +1627,7 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask)
         let full_obj = host_path_join(cfg.cache_root, rel)
         if let Ok(cas) = build_cas_open(cfg.cache_root) {
             defer build_cas_close(cas)
-            if cas.fs.is_file(rel) && unsafe { keel_rt_host_file_size(full_obj) } > 0 {
+            if cas.fs.is_file(rel) && qbuild_cached_object_valid(full_obj, qbuild_want_split_dwarf(cfg)) {
                 cas.fs.touch_cache_hit(rel)
                 return Ok(full_obj)
             }
@@ -1596,21 +1636,35 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask)
             let tmp_obj = host_path_join(scratch, "cgu.o")
             let emitted = qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, tmp_obj)
             if let Err(emsg) = emitted {
-                unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+                unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
                 return Err(emsg)
             }
             let obj_bytes = qbuild_read_file_bytes(tmp_obj) catch rerr {
-                unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+                unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
                 return Err(rerr)
             }
-            unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+            let dwo_bytes: Option[DomainBytes] = if qbuild_want_split_dwarf(cfg) {
+                Some(qbuild_read_file_bytes(tmp_obj + ".dwo") catch rerr {
+                    obj_bytes.drop()
+                    unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
+                    return Err(rerr)
+                })
+            } else { None }
+            unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
             let _dig = build_cas_put(cas, obj_bytes) catch perr {
                 obj_bytes.drop(); return Err(perr)
             }
             cas.fs.publish_cache_file(rel, obj_bytes) catch perr {
+                if let Some(dwo) = dwo_bytes { dwo.drop() }
                 obj_bytes.drop(); return Err("cannot publish cached object: " + perr)
             }
             obj_bytes.drop()
+            if let Some(dwo) = dwo_bytes {
+                cas.fs.publish_cache_file(rel + ".dwo", dwo) catch perr {
+                    dwo.drop(); return Err("cannot publish split DWARF sidecar: " + perr)
+                }
+                dwo.drop()
+            }
             return Ok(full_obj)
         }
     }
@@ -1925,7 +1979,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
             if use_cas {
                 let rel = qbuild_cas_rel_obj(key, sh.shard_id == QBUILD_MONO_SHARD)
                 let full_obj = host_path_join(cfg.cache_root, rel)
-                if scan_file_exists(full_obj) && unsafe { keel_rt_host_file_size(full_obj) } > 0 {
+                if qbuild_cached_object_valid(full_obj, qbuild_want_split_dwarf(cfg)) {
                     hit_path = full_obj
                 }
             }
@@ -2262,7 +2316,24 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let qdb_cache_dir = if cas_root != "" { host_path_join(cas_root, qdb_namespace) } else { "" }
     if !str_eq(qdb_cache_dir, "") { let _ = qbuild_ensure_dir(qdb_cache_dir) }
 
-    let fallback_obj_dir = unsafe { keel_make_temp_dir("kova-m22-fb-") }
+    // Consistent-hash builds must keep Mach-O N_OSO debug-map paths stable
+    // across the stage-2/stage-3 fixed-point build. The random fallback
+    // directory name otherwise changes LC_UUID and the linker-signed image.
+    let deterministic_fallback = unsafe { keel_env_get("KEEL_CGU_MODE") } == "consistent-hash" ||
+        unsafe { keel_env_get("KEEL_KEEP_SELF_LINK_ARCHIVE") } == "1"
+    let fallback_obj_dir = if deterministic_fallback {
+        let tmpdir = unsafe { keel_env_get("TMPDIR") }
+        let tmp = unsafe { keel_env_get("TMP") }
+        let temp = unsafe { keel_env_get("TEMP") }
+        let root = if tmpdir != "" { tmpdir } else if tmp != "" { tmp } else { temp }
+        if root == "" {
+            unsafe { keel_make_temp_dir("kova-m22-fb-") }
+        } else {
+            let key = blake3_hex(output_early)
+            let path = host_path_join(root, "kova-m22-fb-" + key)
+            if scan_dir_exists(path) || hps_create_directory(path) { path } else { "" }
+        }
+    } else { unsafe { keel_make_temp_dir("kova-m22-fb-") } }
     defer {
         if !str_eq(fallback_obj_dir, "") {
             let names = DomainVec[String].new()
