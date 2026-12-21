@@ -12,7 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
-if len(sys.argv) > 1 and Path(sys.argv[1]).is_file():
+if __name__ == "__main__" and len(sys.argv) > 1 and Path(sys.argv[1]).is_file():
     BINARY = Path(sys.argv.pop(1)).resolve()
 
 IMPORTS = """import std.mem.{ByteSize, ArenaMgr}
@@ -427,6 +427,50 @@ fn main() -> i64 {
                 with self.subTest(name=name, invalid=invalid):
                     env = {"KEEL_ARENA_WARN_BYTES": "1", name: invalid} if name.startswith("KOVA") else {name: invalid}
                     self.assertEqual(run(env), "")
+
+
+    def test_bytesize_budget_threshold_and_u64_mul_overflow_lint(self):
+        cases = (
+            # Below signed budget threshold (normal range: no W1210)
+            ("b", "65536", False),
+            ("b", "9223372036854775806", False),
+            ("kib", "9007199254740991", False),
+            ("gib", "8589934591", False),
+            ("tib", "8388607", False),
+            ("tb", "9223372", False),
+            # Exactly at / reaching signed budget threshold (W1210)
+            ("b", "9223372036854775807", True),
+            ("b", "0x7fff_ffff_ffff_ffff", True),
+            ("kib", "9007199254740992", True),
+            ("gib", "8589934592", True),
+            ("tib", "8388608", True),
+            ("tb", "9223373", True),
+            # u64 multiplication overflow (value > u64::MAX / factor: W1210)
+            ("kib", "18014398509481984", True),
+            ("mib", "17592186044416", True),
+            ("gib", "17179869184", True),
+            ("gib", "18446744073709551615", True),
+            ("tib", "16777216", True),
+            ("gb", "18446744073709551615", True),
+            ("tb", "18446745", True),
+        )
+        for unit, literal, unbounded in cases:
+            with self.subTest(unit=unit, literal=literal):
+                size = f"ByteSize.{unit}({literal})"
+                if unit != "b":
+                    size += " ?? ByteSize.b(1)"
+                source = self.source(f"""import std.mem.{{ArenaMgr, ByteSize}}
+fn main() {{
+    let arena = ArenaMgr.new({size})
+    defer arena.destroy()
+}}
+""", imports=False)
+                result = self.invoke("lint", "--format=json", source, "--preset=agent", "--no-baseline")
+                self.assertEqual(result.returncode, 1 if unbounded else 0, result.stdout + result.stderr)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["errors"], [], report)
+                items = [item for item in report["warnings"] if item["code"] == "W1210"]
+                self.assertEqual(len(items), int(unbounded), items)
 
 
 if __name__ == "__main__":
