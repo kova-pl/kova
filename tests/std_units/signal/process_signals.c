@@ -1,5 +1,7 @@
 #if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
+#include <stdbool.h>
+#include <stdint.h>
 #include <pthread.h>
 #include <signal.h>
 
@@ -40,3 +42,20 @@ int signal_test_check_term_handler(int watching) {
 int signal_test_raise_interrupt(void) { return -1; }
 int signal_test_raise_coalesced_term(void) { return -1; }
 #endif
+
+// The immutable seed compiler predates the runtime test seam. Its linked
+// fixture supplies a weak fallback so the updated test remains linkable.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak))
+#endif
+void keel_signal_test_arm_wait_and_trap(void);
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak))
+#endif
+void keel_signal_test_arm_wait_and_trap(void) {
+    extern bool keel_sched_obs_begin_resource_wait(uint16_t kind, uintptr_t resource);
+    extern void keel_trap(const char *message);
+    (void)keel_sched_obs_begin_resource_wait(5, (uintptr_t)1);
+    keel_trap("signal await trap");
+}
