@@ -491,10 +491,23 @@ fn limit_exit(address: i64) -> void {
     unsafe { keel_sync_resource_unlock(gate) }
 }
 
-fn limit_retire(address: i64) -> void {
+fn limit_retire(address: i64) -> bool {
     let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
     let mut state = limit_state(address)
+    if state.retiring {
+        unsafe { keel_sync_resource_unlock(gate) }
+        return false
+    }
     state.retiring = true
+    limit_store(address, state)
+    unsafe { keel_sync_resource_unlock(gate) }
+    return true
+}
+
+fn limit_unretire(address: i64) -> void {
+    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
+    let mut state = limit_state(address)
+    state.retiring = false
     limit_store(address, state)
     unsafe { keel_sync_resource_unlock(gate) }
 }
@@ -570,10 +583,15 @@ impl LimitMgr {
 
     pub fn destroy(self) -> void {
         let state = self.state.raw()
-        limit_retire(state)
+        if unsafe { !keel_vthread_is_registered(self.inner.handle) } { return }
+        if !limit_retire(state) { return }
         self.inner.destroy()
-        while limit_users(state) != 0 {}
-        if unsafe { keel_vthread_is_retired(self.inner.handle) } { __free_state(state) }
+        if unsafe { keel_vthread_is_retired(self.inner.handle) } {
+            while limit_users(state) != 0 {}
+            __free_state(state)
+            return
+        }
+        limit_unretire(state)
     }
 
     pub fn spawn(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
@@ -1023,3 +1041,5 @@ pub fn par_settled[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Resul
 
 @no_suspend
 extern "C" fn keel_vthread_is_retired(manager: i64) -> bool
+@no_suspend
+extern "C" fn keel_vthread_is_registered(manager: i64) -> bool
