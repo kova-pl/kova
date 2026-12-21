@@ -1000,7 +1000,7 @@ fn hir_validate_trait_impl(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
     }
 }
 
-fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports) {
+fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports, private_only: bool) {
     let mut i: i64 = 0
     while i < imports.impls.len() {
         let eim = imports.impls.index_get(i)
@@ -1019,7 +1019,40 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
         if tr_id == HIR_NONE && !str_eq(short_tr, eim.trait_name) {
             tr_id = ctx.trait_by_name.get(short_tr) ?? HIR_NONE
         }
-        let impl_id = hir_u32(hir.impls.len())
+        if tr_id == HIR_NONE {
+            let mut ti: i64 = 0
+            while ti < hir.traits.len() {
+                let candidate = hir.traits.index_get(ti)
+                if !candidate.is_imported && hir.pool.sym_text(candidate.name_sym) == short_tr {
+                    tr_id = candidate.def_id
+                    break
+                }
+                ti += 1
+            }
+        }
+        if private_only {
+            if hir_i64(tr_id) < 0 || hir_i64(tr_id) >= hir.traits.len() {
+                i += 1
+                continue
+            }
+            let tr = hir.traits.index_get(hir_i64(tr_id))
+            if tr.is_imported || tr.is_pub {
+                i += 1
+                continue
+            }
+        }
+        let mut impl_id = HIR_NONE
+        let mut existing_impl_i: i64 = 0
+        while existing_impl_i < hir.impls.len() {
+            let existing_impl = hir.impls.index_get(existing_impl_i)
+            if existing_impl.target_type_id == target_tid &&
+               str_eq(hir.pool.sym_text(existing_impl.trait_sym), eim.trait_name) {
+                impl_id = existing_impl.def_id
+                break
+            }
+            existing_impl_i += 1
+        }
+        if impl_id == HIR_NONE { impl_id = hir_u32(hir.impls.len()) }
         let inst_tag = hir_concrete_inst_link_tag(hir, target_tid)
         let enc_pfx = "$tr$" + short_tr + "$"
         let enc_inst_pfx = if !str_eq(inst_tag, "") { "$tr$" + short_tr + "$" + inst_tag + "$" } else { "" }
@@ -1071,22 +1104,52 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
             }
         }
         let ms = if method_ids.len() > 0 { hir.push_extra_vec(method_ids) } else { hir_u32(0) }
-        hir.impls.push(HirImplDef {
-            def_id: impl_id,
-            trait_sym: hir.pool.intern_sym(eim.trait_name),
-            trait_arg_type_id: HIR_NONE,
-            target_type_id: owner_tid,
-            is_no_suspend: eim.is_no_suspend,
-            method_start: ms,
-            method_len: hir_u32(method_ids.len()),
-            span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
-        })
+        if existing_impl_i >= hir.impls.len() {
+            hir.impls.push(HirImplDef {
+                def_id: impl_id,
+                trait_sym: hir.pool.intern_sym(eim.trait_name),
+                trait_arg_type_id: HIR_NONE,
+                target_type_id: owner_tid,
+                is_no_suspend: eim.is_no_suspend,
+                method_start: ms,
+                method_len: hir_u32(method_ids.len()),
+                span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+            })
+        } else {
+            let mut existing_impl = hir.impls.index_get(existing_impl_i)
+            existing_impl.method_start = ms
+            existing_impl.method_len = hir_u32(method_ids.len())
+            let mut impls_ref = hir.impls
+            impls_ref.index_set(existing_impl_i, existing_impl)
+        }
         let _ = hir.impl_head_types.insert(hir_i64(impl_id), target_tid)
         if tr_id != HIR_NONE {
             let _ = hir.impl_trait_ids.insert(hir_i64(impl_id), tr_id)
         }
         method_ids.destroy()
         i += 1
+    }
+}
+
+fn hir_rebind_imported_private_bounds(hir: TypedHir) {
+    let mut bi: i64 = 0
+    while bi < hir.type_param_bounds.len() {
+        let mut bound = hir.type_param_bounds.index_get(bi)
+        if bound.trait_id == HIR_NONE {
+            let name = hir.pool.sym_text(bound.trait_sym)
+            let mut ti: i64 = 0
+            while ti < hir.traits.len() {
+                let tr = hir.traits.index_get(ti)
+                if !tr.is_imported && hir.pool.sym_text(tr.name_sym) == hir_last_dot_segment(name) {
+                    bound.trait_id = tr.def_id
+                    let mut bounds_ref = hir.type_param_bounds
+                    bounds_ref.index_set(bi, bound)
+                    break
+                }
+                ti += 1
+            }
+        }
+        bi += 1
     }
 }
 
@@ -1181,7 +1244,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
     hir_hydrate_pkg_exports(hir, ctx, imports)
     hir_decode_imported_trait_meta(hir, trait_method_has_default, trait_method_eff_flags,
         trait_tp_lens, trait_method_own_tp_lens, trait_method_has_meta)
-    hir_hydrate_imported_impls(hir, ctx, imports)
+    hir_hydrate_imported_impls(hir, ctx, imports, false)
     for sym in imports.shared_monos { let _ = hir.imported_shared_monos.insert(sym, true) }
     hir_hydrate_all_exported_generic_bodies(hir, ctx, imports, first_imp_fn)
 
@@ -2120,6 +2183,11 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
         }
         fi += 1
     }
+
+    // Imported impl heads can bind provider names to downstream private traits
+    // after all local trait and function declarations are available.
+    hir_rebind_imported_private_bounds(hir)
+    hir_hydrate_imported_impls(hir, ctx, imports, true)
 
     // Validate all local trait impls now that every trait in the package has been collected
     let mut tci: i64 = 0
