@@ -69,6 +69,8 @@ def compiler_package_layer(module):
         "opt/",
         "build_",
         "dev_cache/",
+        "kova_obs_sidecar",
+        "llvm_obs_index",
     )) or module in ("macho_hotpatch", "target_abi"):
         return 3
     return 4
