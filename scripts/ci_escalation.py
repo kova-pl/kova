@@ -17,8 +17,11 @@ HIGH_RISK_FILES = TOOLCHAIN_LOCKFILES | frozenset({
     "scripts/check_rt_abi_parity.py",
     "CMakeLists.txt",
     "CMakePresets.json",
+    ".github/workflows/ci.yml",
+    "bootstrap.lock",
+    "toolchain.lock",
 })
-HIGH_RISK_DIRECTORIES = ("bootstrap/", "cmake/")
+HIGH_RISK_DIRECTORIES = ("bootstrap/", "compiler/", "cmake/", "scripts/bootstrap")
 
 LIGHTWEIGHT_FILES = frozenset({
     "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
@@ -128,9 +131,14 @@ def main(argv=None):
 
     paths = [path for path in paths if path]
     matched = match_paths(paths)
-    cold_seed = bool(matched) or (
-        reason is not None and (args.fallback_escalate or args.event_name == "pull_request")
-    )
+    if args.event_name in {"push", "workflow_dispatch"}:
+        cold_seed = True
+    elif args.event_name == "merge_group":
+        cold_seed = bool(matched) or reason is not None
+    else:
+        cold_seed = bool(matched) or (
+            reason is not None and (args.fallback_escalate or args.event_name == "pull_request")
+        )
     decision = {"cold_seed": cold_seed, "matched_paths": matched}
     if args.event_name is not None:
         lane = select_lane(args.event_name, paths, matched, reason is None)

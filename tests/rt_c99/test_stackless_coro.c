@@ -539,6 +539,496 @@ static void test_scheduler_destroy_drains_ready_and_timer_tasks(void) {
 typedef struct {
     keel_sl_resume_fn_t resume;
     keel_sl_destroy_fn_t destroy;
+    keel_reactor_t* reactor;
+    keel_cancel_state_t* token;
+    int64_t ns;
+    bool release_on_destroy;
+    bool pin_on_arm;
+    keel_reactor_timer_t* timer;
+    keel_atomic_i64_t* armed;
+    keel_atomic_i64_t* destroyed;
+} immediate_destroy_sleep_coro;
+
+static void immediate_destroy_sleep_resume(void* handle) {
+    immediate_destroy_sleep_coro* task = handle;
+    if (task->pin_on_arm && task->timer == NULL) {
+        keel_sl_pin_current();
+    }
+    const int32_t status = task->timer
+        ? keel_sl_reactor_sleep_poll(&task->timer)
+        : keel_sl_reactor_sleep_arm((intptr_t)task->reactor, task->ns,
+                                    (intptr_t)task->token, &task->timer);
+    if (status == KEEL_SL_PENDING) {
+        if (task->armed != NULL) {
+            keel_atomic_i64_fetch_add(task->armed, 1, KEEL_MEM_RELEASE);
+        }
+        return;
+    }
+    task->resume = NULL;
+}
+
+static void immediate_destroy_sleep_destroy(void* handle) {
+    immediate_destroy_sleep_coro* task = handle;
+    if (task->release_on_destroy) {
+        require(task->timer == NULL,
+                "scheduler destroy must clear pending reactor timer slot before coro destroy");
+        keel_reactor_timer_release(task->timer);
+    }
+    keel_atomic_i64_fetch_add(task->destroyed, 1, KEEL_MEM_RELEASE);
+    free(task);
+}
+
+static immediate_destroy_sleep_coro* make_immediate_destroy_sleep_coro(
+    keel_reactor_t* reactor, keel_cancel_state_t* token, int64_t ns,
+    bool release_on_destroy, bool pin_on_arm, keel_atomic_i64_t* armed,
+    keel_atomic_i64_t* destroyed) {
+    immediate_destroy_sleep_coro* task = malloc(sizeof(*task));
+    require(task != NULL, "immediate destroy sleep coroutine allocation failed");
+    *task = (immediate_destroy_sleep_coro){
+        immediate_destroy_sleep_resume,
+        immediate_destroy_sleep_destroy,
+        reactor,
+        token,
+        ns,
+        release_on_destroy,
+        pin_on_arm,
+        NULL,
+        armed,
+        destroyed,
+    };
+    return task;
+}
+
+static void test_scheduler_destroy_drains_reactor_sleep_immediately(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    keel_reactor_t* reactor = keel_reactor_create();
+    require(reactor != NULL, "reactor creation failed");
+
+    for (int iter = 0; iter < 64; ++iter) {
+        keel_cancel_state_t token;
+        keel_cancel_init(&token, NULL, 0);
+        keel_atomic_i64_t armed = {0};
+        keel_atomic_i64_t destroyed = {0};
+
+        /* Local scheduler: park both no-release and release-in-destroy coroutines,
+         * then destroy the scheduler immediately before reactor cancellation. */
+        keel_sl_sched_t* local = keel_sl_sched_create_local(0);
+        require(local != NULL, "local scheduler creation failed");
+        immediate_destroy_sleep_coro* t0 = make_immediate_destroy_sleep_coro(
+            reactor, &token, INT64_C(5000000000), false, false, &armed, &destroyed);
+        immediate_destroy_sleep_coro* t1 = make_immediate_destroy_sleep_coro(
+            reactor, &token, INT64_C(5000000000), true, true, &armed, &destroyed);
+        immediate_destroy_sleep_coro* t2 = make_immediate_destroy_sleep_coro(
+            reactor, NULL, INT64_C(100000), false, false, &armed, &destroyed);
+        require(keel_sl_sched_spawn(local, coro_entry, t0) == KEEL_SPAWN_OK &&
+                    keel_sl_sched_spawn(local, coro_entry, t1) == KEEL_SPAWN_OK &&
+                    keel_sl_sched_spawn(local, coro_entry, t2) == KEEL_SPAWN_OK,
+                "local immediate-destroy sleep spawn failed");
+        /* Step just enough for all three tasks to arm their reactor sleeps, then
+         * destroy immediately while timers are pending or racing completion. */
+        for (int step = 0; step < 3; ++step) {
+            (void)kova_sl_local_step(local);
+        }
+        keel_sl_sched_destroy(local);
+        keel_cancel_trigger(&token);
+        require(keel_atomic_i64_load(&destroyed, KEEL_MEM_ACQUIRE) == 3,
+                "local immediate destroy must destroy all started sleepers");
+
+        /* Multi-worker scheduler: race immediate destroy against short & long
+         * reactor sleeps, covering both pinned (worker retirement) and unpinned tasks. */
+        keel_cancel_state_t mt_token;
+        keel_cancel_init(&mt_token, NULL, 0);
+        keel_atomic_i64_t mt_armed = {0};
+        keel_atomic_i64_t mt_destroyed[4] = {{0}, {0}, {0}, {0}};
+        immediate_destroy_sleep_coro* mt_tasks[4] = {NULL, NULL, NULL, NULL};
+        keel_sl_sched_t* sched = keel_sl_sched_create(2, 0);
+        require(sched != NULL, "multi-worker scheduler creation failed");
+        for (int j = 0; j < 4; ++j) {
+            const int64_t ns = (j % 2 == 0) ? INT64_C(1) : INT64_C(5000000000);
+            const bool release_in_destroy = (j >= 2);
+            const bool pin_on_arm = (((j + iter) & 1) == 1);
+            mt_tasks[j] = make_immediate_destroy_sleep_coro(
+                reactor, (j % 2 == 1) ? &mt_token : NULL, ns, release_in_destroy,
+                pin_on_arm, &mt_armed, &mt_destroyed[j]);
+            require(keel_sl_sched_spawn(sched, coro_entry, mt_tasks[j]) == KEEL_SPAWN_OK,
+                    "multi-worker immediate-destroy sleep spawn failed");
+        }
+        if ((iter & 1) == 1) {
+            const uint64_t spin_limit = keel_monotonic_now_ns() + UINT64_C(5000000);
+            while (keel_atomic_i64_load(&mt_armed, KEEL_MEM_ACQUIRE) < 2 &&
+                   keel_monotonic_now_ns() < spin_limit) {
+                /* Wait briefly so workers arm sleeps before destroy. */
+            }
+        }
+        keel_sl_sched_destroy(sched);
+        keel_cancel_trigger(&mt_token);
+        for (int j = 0; j < 4; ++j) {
+            const int64_t count = keel_atomic_i64_load(&mt_destroyed[j], KEEL_MEM_ACQUIRE);
+            require(count == 0 || count == 1,
+                    "multi-worker task destroyed unexpected count: %" PRId64, count);
+            if (count == 0) free(mt_tasks[j]);
+        }
+    }
+
+    keel_reactor_destroy(reactor);
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active,
+            "immediate reactor-sleep destroy must restore the global active counter");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "immediate reactor-sleep destroy must release all frame slabs");
+}
+
+typedef enum {
+    MANUAL_RELEASE_FINISH = 0,
+    MANUAL_RELEASE_THEN_PARK_DESTROY = 1,
+    MANUAL_RELEASE_REARM_SAME_SLOT = 2,
+    OVERWRITE_PENDING_SAME_SLOT = 3,
+} manual_release_mode_t;
+
+typedef struct {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
+    keel_reactor_t* reactor;
+    manual_release_mode_t mode;
+    int step;
+    keel_reactor_timer_t* timer;
+    keel_reactor_timer_t* backup_timer;
+    int32_t final_status;
+    int* destroyed;
+} manual_release_coro;
+
+static void manual_release_coro_resume(void* handle) {
+    manual_release_coro* task = handle;
+    if (task->step == 0) {
+        const int32_t st = keel_sl_reactor_sleep_arm(
+            (intptr_t)task->reactor, INT64_C(5000000000), 0, &task->timer);
+        require(st == KEEL_SL_PENDING && task->timer != NULL,
+                "initial long reactor sleep must arm");
+        task->step = 1;
+        /* Yield so we resume immediately while the timer is still pending. */
+        require(keel_sl_yield_arm() == KEEL_SL_PENDING, "yield arm must pend");
+        return;
+    }
+    if (task->step == 1) {
+        if (task->mode == MANUAL_RELEASE_FINISH) {
+            keel_reactor_timer_release(task->timer);
+            task->timer = NULL;
+            task->final_status = KEEL_IO_OK;
+            task->resume = NULL;
+            return;
+        }
+        if (task->mode == MANUAL_RELEASE_THEN_PARK_DESTROY) {
+            keel_reactor_timer_release(task->timer);
+            task->timer = NULL;
+            const int32_t st = keel_sl_reactor_sleep_arm(
+                (intptr_t)task->reactor, INT64_C(5000000000), 0, &task->backup_timer);
+            require(st == KEEL_SL_PENDING && task->backup_timer != NULL,
+                    "backup long reactor sleep must arm");
+            task->step = 2;
+            return;
+        }
+        if (task->mode == MANUAL_RELEASE_REARM_SAME_SLOT) {
+            keel_reactor_timer_release(task->timer);
+            task->timer = NULL;
+            require(keel_sl_reactor_sleep_arm((intptr_t)task->reactor, -1, 0, &task->timer) ==
+                        KEEL_IO_OTHER &&
+                        task->timer == NULL,
+                    "re-arm with negative ns after manual release must fail cleanly");
+            const int32_t st = keel_sl_reactor_sleep_arm(
+                (intptr_t)task->reactor, INT64_C(1000000), 0, &task->timer);
+            if (st == KEEL_SL_PENDING) {
+                task->step = 2;
+                return;
+            }
+            task->final_status = st;
+            task->resume = NULL;
+            return;
+        }
+        /* OVERWRITE_PENDING_SAME_SLOT: re-arm the same slot without manual release. */
+        require(keel_sl_reactor_sleep_arm((intptr_t)task->reactor, -1, 0, &task->timer) ==
+                    KEEL_IO_OTHER &&
+                    task->timer == NULL,
+                "negative re-arm on pending slot must drain old timer and clear slot");
+        const int32_t st = keel_sl_reactor_sleep_arm(
+            (intptr_t)task->reactor, INT64_C(1000000), 0, &task->timer);
+        if (st == KEEL_SL_PENDING) {
+            task->step = 2;
+            return;
+        }
+        task->final_status = st;
+        task->resume = NULL;
+        return;
+    }
+    const int32_t st = keel_sl_reactor_sleep_poll(&task->timer);
+    if (st == KEEL_SL_PENDING) return;
+    task->final_status = st;
+    task->resume = NULL;
+}
+
+static void manual_release_coro_destroy(void* handle) {
+    manual_release_coro* task = handle;
+    require(task->timer == NULL && task->backup_timer == NULL,
+            "manual release coro must have cleared timer slots before destroy");
+    if (task->mode != MANUAL_RELEASE_THEN_PARK_DESTROY) {
+        require(task->final_status == KEEL_IO_OK,
+                "manual release coro expected KEEL_IO_OK, got %" PRId32, task->final_status);
+    }
+    ++*task->destroyed;
+    free(task);
+}
+
+static void test_reactor_sleep_manual_release_single_owner(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    keel_reactor_t* reactor = keel_reactor_create();
+    require(reactor != NULL, "reactor creation failed");
+
+    /* 1. Manual release + normal finish, re-arm same slot, and overwrite pending slot. */
+    const manual_release_mode_t finish_modes[3] = {
+        MANUAL_RELEASE_FINISH,
+        MANUAL_RELEASE_REARM_SAME_SLOT,
+        OVERWRITE_PENDING_SAME_SLOT,
+    };
+    for (int i = 0; i < 3; ++i) {
+        int destroyed = 0;
+        manual_release_coro* task = malloc(sizeof(*task));
+        require(task != NULL, "manual release coro alloc failed");
+        *task = (manual_release_coro){
+            manual_release_coro_resume, manual_release_coro_destroy, reactor,
+            finish_modes[i], 0, NULL, NULL, -1, &destroyed};
+        keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
+        require(sched != NULL, "local scheduler creation failed");
+        require(keel_sl_sched_spawn(sched, coro_entry, task) == KEEL_SPAWN_OK,
+                "manual release task spawn failed");
+        const int64_t deadline = (int64_t)keel_monotonic_now_ns() + INT64_C(2000000000);
+        require(keel_sl_sched_wait_idle(sched, deadline) == 1,
+                "manual release task must complete cleanly");
+        keel_sl_sched_destroy(sched);
+        require(destroyed == 1, "manual release task must be destroyed once");
+    }
+
+    /* 2. Manual release of first timer, then park on second timer and immediate destroy. */
+    {
+        int destroyed = 0;
+        manual_release_coro* task = malloc(sizeof(*task));
+        require(task != NULL, "manual release park-destroy coro alloc failed");
+        *task = (manual_release_coro){
+            manual_release_coro_resume, manual_release_coro_destroy, reactor,
+            MANUAL_RELEASE_THEN_PARK_DESTROY, 0, NULL, NULL, -1, &destroyed};
+        keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
+        require(sched != NULL, "local scheduler creation failed");
+        require(keel_sl_sched_spawn(sched, coro_entry, task) == KEEL_SPAWN_OK,
+                "manual release park-destroy task spawn failed");
+        require(kova_sl_local_step(sched) == 1, "step 1 arm+yield");
+        require(kova_sl_local_step(sched) == 1, "step 2 manual release + park backup");
+        keel_sl_sched_destroy(sched);
+        require(destroyed == 1, "park-destroy task must be destroyed once");
+    }
+
+    keel_reactor_destroy(reactor);
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active,
+            "manual release tests must restore global active counter");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "manual release tests must release all frame slabs");
+}
+
+typedef struct {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
+    keel_reactor_t* reactor;
+    int64_t ns1;
+    int64_t ns2;
+    bool pin_on_arm;
+    bool yield_after_both;
+    bool yielded;
+    bool armed_both;
+    bool done1;
+    bool done2;
+    int32_t status1;
+    int32_t status2;
+    int resumes;
+    keel_reactor_timer_t* timer1;
+    keel_reactor_timer_t* timer2;
+    keel_atomic_i64_t* armed_counter;
+    keel_atomic_i64_t* destroyed;
+} dual_timer_coro;
+
+static void dual_timer_coro_resume(void* handle) {
+    dual_timer_coro* task = handle;
+    ++task->resumes;
+    if (!task->armed_both) {
+        if (task->pin_on_arm) {
+            keel_sl_pin_current();
+        }
+        const int32_t s1 = keel_sl_reactor_sleep_arm(
+            (intptr_t)task->reactor, task->ns1, 0, &task->timer1);
+        if (s1 != KEEL_SL_PENDING) {
+            task->done1 = true;
+            task->status1 = s1;
+        }
+        const int32_t s2 = keel_sl_reactor_sleep_arm(
+            (intptr_t)task->reactor, task->ns2, 0, &task->timer2);
+        if (s2 != KEEL_SL_PENDING) {
+            task->done2 = true;
+            task->status2 = s2;
+        }
+        task->armed_both = true;
+        if (task->armed_counter != NULL) {
+            keel_atomic_i64_fetch_add(task->armed_counter, 1, KEEL_MEM_RELEASE);
+        }
+        if (!task->done1 || !task->done2) {
+            return;
+        }
+    }
+    if (!task->done1) {
+        const int32_t s1 = keel_sl_reactor_sleep_poll(&task->timer1);
+        require(s1 != KEEL_IO_OTHER,
+                "first timer slot must not be clobbered by second timer arm");
+        if (s1 != KEEL_SL_PENDING) {
+            task->done1 = true;
+            task->status1 = s1;
+        }
+    }
+    if (!task->done2) {
+        const int32_t s2 = keel_sl_reactor_sleep_poll(&task->timer2);
+        require(s2 != KEEL_IO_OTHER,
+                "second timer slot must remain valid during concurrent sleep");
+        if (s2 != KEEL_SL_PENDING) {
+            task->done2 = true;
+            task->status2 = s2;
+        }
+    }
+    if (!task->done1 || !task->done2) {
+        return;
+    }
+    if (task->yield_after_both && !task->yielded) {
+        task->yielded = true;
+        require(keel_sl_yield_arm() == KEEL_SL_PENDING, "post-dual yield must pend");
+        return;
+    }
+    task->resume = NULL;
+}
+
+static void dual_timer_coro_destroy(void* handle) {
+    dual_timer_coro* task = handle;
+    require(task->timer1 == NULL && task->timer2 == NULL,
+            "dual timer coro must have both timer slots cleared before destroy");
+    if (task->yield_after_both) {
+        require(task->done1 && task->done2, "dual timer coro did not complete both timers");
+        require(task->status1 == KEEL_IO_OK && task->status2 == KEEL_IO_OK,
+                "dual timer coro expected KEEL_IO_OK for both slots, got %" PRId32 "/%" PRId32,
+                task->status1, task->status2);
+        require(task->yielded, "dual timer coro did not complete post-timer yield");
+        require(task->resumes < 64,
+                "dual timer coro busy-spun instead of parking: %d resumes", task->resumes);
+    }
+    keel_atomic_i64_fetch_add(task->destroyed, 1, KEEL_MEM_RELEASE);
+    free(task);
+}
+
+static void test_reactor_sleep_multiple_slots_same_task(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    keel_reactor_t* reactor = keel_reactor_create();
+    require(reactor != NULL, "reactor creation failed");
+
+    /* 1. Single task arms two concurrent timers (short + longer), polls both to KEEL_IO_OK
+     *    without busy-spinning, and verifies post-completion yield works cleanly. */
+    for (int mode = 0; mode < 2; ++mode) {
+        keel_atomic_i64_t destroyed = {0};
+        dual_timer_coro* task = malloc(sizeof(*task));
+        require(task != NULL, "dual timer coro alloc failed");
+        *task = (dual_timer_coro){
+            dual_timer_coro_resume,
+            dual_timer_coro_destroy,
+            reactor,
+            INT64_C(2000000),
+            (mode == 0) ? INT64_C(15000000) : INT64_C(2000000),
+            (mode == 1),
+            true,
+            false,
+            false,
+            false,
+            false,
+            -1,
+            -1,
+            0,
+            NULL,
+            NULL,
+            NULL,
+            &destroyed,
+        };
+        keel_sl_sched_t* sched = (mode == 0)
+            ? keel_sl_sched_create_local(0)
+            : keel_sl_sched_create(2, 0);
+        require(sched != NULL, "dual timer scheduler creation failed");
+        require(keel_sl_sched_spawn(sched, coro_entry, task) == KEEL_SPAWN_OK,
+                "dual timer spawn failed");
+        const int64_t deadline = (int64_t)keel_monotonic_now_ns() + INT64_C(2000000000);
+        require(keel_sl_sched_wait_idle(sched, deadline) == 1,
+                "dual timer task must complete within deadline");
+        keel_sl_sched_destroy(sched);
+        require(keel_atomic_i64_load(&destroyed, KEEL_MEM_ACQUIRE) == 1,
+                "dual timer task must be destroyed once");
+    }
+
+    /* 2. Immediate scheduler destroy while both timer slots are pending (local + multi-worker). */
+    for (int iter = 0; iter < 16; ++iter) {
+        const bool multi = ((iter & 1) == 1);
+        keel_atomic_i64_t armed = {0};
+        keel_atomic_i64_t destroyed = {0};
+        dual_timer_coro* task = malloc(sizeof(*task));
+        require(task != NULL, "dual timer immediate-destroy alloc failed");
+        *task = (dual_timer_coro){
+            dual_timer_coro_resume,
+            dual_timer_coro_destroy,
+            reactor,
+            INT64_C(5000000000),
+            INT64_C(5000000000),
+            multi,
+            false,
+            false,
+            false,
+            false,
+            false,
+            -1,
+            -1,
+            0,
+            NULL,
+            NULL,
+            &armed,
+            &destroyed,
+        };
+        keel_sl_sched_t* sched = multi
+            ? keel_sl_sched_create(2, 0)
+            : keel_sl_sched_create_local(0);
+        require(sched != NULL, "dual timer destroy scheduler creation failed");
+        require(keel_sl_sched_spawn(sched, coro_entry, task) == KEEL_SPAWN_OK,
+                "dual timer destroy spawn failed");
+        if (!multi) {
+            require(kova_sl_local_step(sched) == 1, "local step dual timer arm");
+        } else {
+            const uint64_t spin_limit = keel_monotonic_now_ns() + UINT64_C(5000000);
+            while (keel_atomic_i64_load(&armed, KEEL_MEM_ACQUIRE) < 1 &&
+                   keel_monotonic_now_ns() < spin_limit) {
+            }
+        }
+        keel_sl_sched_destroy(sched);
+        const int64_t count = keel_atomic_i64_load(&destroyed, KEEL_MEM_ACQUIRE);
+        require(count == 0 || count == 1, "dual timer destroy unexpected count");
+        if (count == 0) free(task);
+    }
+
+    keel_reactor_destroy(reactor);
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active,
+            "dual timer tests must restore global active counter");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "dual timer tests must release all frame slabs");
+}
+
+typedef struct {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
     keel_mpmc_chan_t* channel;
     int64_t received;
     int* destroyed;
@@ -2430,6 +2920,9 @@ int main(int argc, char** argv) {
     test_buffered_close_drains_and_wakes();
     test_scheduler_destroy_releases_parked_task();
     test_scheduler_destroy_drains_ready_and_timer_tasks();
+    test_scheduler_destroy_drains_reactor_sleep_immediately();
+    test_reactor_sleep_manual_release_single_owner();
+    test_reactor_sleep_multiple_slots_same_task();
     test_scheduler_destroy_cancels_channel_wait();
     test_m23_wait_deadline_shutdown_local();
     test_m23_wait_deadline_shutdown_multiworker();

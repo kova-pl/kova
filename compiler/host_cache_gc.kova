@@ -4,7 +4,7 @@ import build_cas
 import std.collections.{PriorityQueue}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
-import std.text.{ends_with, starts_with}
+import std.text.{ends_with, find_byte_offset, starts_with}
 
 const CACHE_GC_LOCK: String = "gc.lock"
 const CACHE_GC_STAMP: String = "cas/v2/gc.stamp"
@@ -77,8 +77,18 @@ fn host_cache_gc_opportunistic(root: String) {
     let _ = host_cache_gc_run(fs, root, options, false, Some(interval))
 }
 
+fn host_cache_gc_m22_area(name: String) -> bool {
+    return starts_with(name, "m22-") && str_len(name) > 4
+}
+
+fn host_cache_gc_m22_entry(path: String) -> bool {
+    if !starts_with(path, "m22-") { return false }
+    let slash = find_byte_offset(path, "/", 0) ?? { -1 }
+    return slash > 4 && slash + 1 < str_len(path)
+}
+
 fn host_cache_gc_blob(path: String) -> bool {
-    return host_cache_shard(path, "cas") || starts_with(path, "m22-obj/") || starts_with(path, "m22-qdb/")
+    return host_cache_shard(path, "cas")
 }
 
 fn host_cache_gc_manifest(path: String) -> bool {
@@ -147,6 +157,7 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, mut entries: DomainVec[Ho
     let mut actions = DomainVec[HostCacheGcAction].new()
     let mut queue = PriorityQueue[i64].new()
     defer {
+        for action in actions { action.refs.drop() }
         actions.drop()
         slots.drop()
         counts.drop()
@@ -159,7 +170,8 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, mut entries: DomainVec[Ho
         let stage = host_path_dirname(entry.path) == CACHE_GC_TMP
         if stage && now - host_cache_gc_seconds(entry.stamp) > options.stale && fs.remove(entry.path).is_ok() { continue }
         if !stage && host_path_dirname(entry.path) != CACHE_GC_GENERATIONS &&
-            !host_cache_gc_blob(entry.path) && !host_cache_gc_manifest(entry.path) { continue }
+            !host_cache_gc_blob(entry.path) && !host_cache_gc_manifest(entry.path) &&
+            !host_cache_gc_m22_entry(entry.path) { continue }
         total += entry.size
         let _ = files.insert(entry.path, entry)
     }
@@ -170,15 +182,25 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, mut entries: DomainVec[Ho
         return a.stamp < b.stamp || (a.stamp == b.stamp && driver_string_less(a.path, b.path))
     })
     total -= host_cache_gc_pin_generations(fs, entries, files, counts)
-    let cutoff = if let Some(age) = options.age { now - age } else { 0 }
     for entry in entries {
-        if !host_cache_gc_manifest(entry.path) { continue }
-        let mut refs = DomainVec[String].new()
-        let valid = host_cache_gc_references(fs, root, entry, files, refs)
-        let _ = slots.insert(entry.path, actions.len())
-        for path in refs { let _ = counts.insert(path, host_cache_gc_count(counts, path, 0) + 1) }
-        actions.push(HostCacheGcAction { file: entry, refs: refs,
-            forced: !valid || (cutoff != 0 && host_cache_gc_seconds(entry.stamp) < cutoff) })
+        let expired = match options.age {
+            Some(age) => age <= 0 || now - host_cache_gc_seconds(entry.stamp) >= age,
+            None => false,
+        }
+        if host_cache_gc_manifest(entry.path) {
+            let mut refs = DomainVec[String].new()
+            let valid = host_cache_gc_references(fs, root, entry, files, refs)
+            let _ = slots.insert(entry.path, actions.len())
+            for path in refs { let _ = counts.insert(path, host_cache_gc_count(counts, path, 0) + 1) }
+            actions.push(HostCacheGcAction { file: entry, refs: refs,
+                forced: !valid || expired })
+        } else if host_cache_gc_m22_entry(entry.path) {
+            // Unmanifested m22-* artifacts have no action manifests; reclaim only by age or LRU pressure.
+            let refs = DomainVec[String].new()
+            let _ = slots.insert(entry.path, actions.len())
+            actions.push(HostCacheGcAction { file: entry, refs: refs,
+                forced: expired })
+        }
     }
     for entry in entries {
         if host_cache_gc_blob(entry.path) && host_cache_gc_count(counts, entry.path, 0) == 0 {
@@ -235,6 +257,13 @@ fn host_cache_gc_run(fs: BuildCacheFs, root: String, options: HostCacheGcOptions
     let areas: [7]String = ["cas", "ac", "early", "link-actions-v2", "macho-hotpatch-v1", "projection-v1", "frontend-v1"]
     for index in 0..areas.len() {
         host_cache_collect(fs.handle, root, areas[index], entries)
+    }
+    let top = hps_children(hps_absolute(root))
+    defer top.drop()
+    for name in top {
+        if host_cache_gc_m22_area(name) && unsafe { keel_fs_os_is_dir(fs.handle, name) } != 0 {
+            host_cache_collect(fs.handle, root, name, entries)
+        }
     }
     host_cache_gc_sweep(fs, root, entries, options, json, interval.is_some())
     if fs.mkdir_all("cas/v2").is_ok() { fs.write_atomic(CACHE_GC_STAMP, "") catch {} }

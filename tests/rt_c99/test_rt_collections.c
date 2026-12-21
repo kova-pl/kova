@@ -370,6 +370,64 @@ static void test_audit_http_wire(void) {
     keel_tcp_close(listener);
 }
 
+extern int64_t keel_bytes_evacuate(int64_t handle);
+
+static void test_bytes_null_handle_abi(void) {
+    const audit_baseline_t baseline = audit_baseline();
+    const int64_t valid = keel_bytes_from_str("keel");
+    const int64_t empty = keel_bytes_create(0);
+    check(valid != 0 && empty != 0, "create valid Bytes handles for null ABI checks");
+
+    const audit_baseline_t before = audit_baseline();
+
+    keel_bytes_destroy(0);
+    keel_bytes_commit(0, 0);
+    keel_bytes_commit(0, 16);
+    keel_bytes_commit(0, -1);
+    keel_bytes_clear(0);
+
+    check(keel_bytes_len(0) == 0 && keel_bytes_capacity(0) == 0 && keel_bytes_data(0) == NULL,
+          "null Bytes read metadata returns zero or NULL");
+    check(keel_bytes_at(0, 0) == -1 && keel_bytes_at(0, -1) == -1 &&
+              keel_bytes_index_of_byte(0, 'k', 0) == -1,
+          "null Bytes index operations return -1");
+    check(keel_bytes_borrow_cstr(0, 0) == NULL && keel_bytes_text_view(0) == NULL &&
+              keel_bytes_to_str(0) == NULL &&
+              keel_bytes_snapshot_text(0).status == KEEL_BYTES_TEXT_INVALID,
+          "null Bytes text views and conversions return NULL or INVALID");
+    check(keel_bytes_evacuate(0) == 0 &&
+              keel_bytes_slice(0, 0, 0) == 0 && keel_bytes_slice(0, 0, 1) == 0 &&
+              keel_bytes_slice_owned(0, 0, 0) == 0 && keel_bytes_slice_owned(0, 0, 1) == 0 &&
+              keel_bytes_from_str(NULL) == 0 && keel_bytes_from_str_owned(NULL) == 0,
+          "null Bytes handle-producing entries return 0 without forging a handle");
+    check(!keel_bytes_is_arena_backed(0) && !keel_bytes_reserve(0, 0) && !keel_bytes_reserve(0, 16) &&
+              !keel_bytes_push(0, 'a') && !keel_bytes_set(0, 0, 'a') &&
+              !keel_bytes_valid_text(0) && !keel_bytes_has_text(NULL),
+          "null Bytes boolean and mutation entries return false");
+    check(!keel_bytes_append(0, 0) && !keel_bytes_append(0, valid) &&
+              !keel_bytes_append(0, empty) && !keel_bytes_append(valid, 0) &&
+              !keel_bytes_append_str(0, "abc") && !keel_bytes_append_str(0, "") &&
+              !keel_bytes_append_str(valid, NULL),
+          "null Bytes append entries return false");
+    check(!keel_bytes_eq(0, 0) && !keel_bytes_eq(0, valid) && !keel_bytes_eq(valid, 0) &&
+              !keel_bytes_eq(0, empty) && !keel_bytes_eq(empty, 0) &&
+              !keel_bytes_starts_with(0, 0) && !keel_bytes_starts_with(0, valid) &&
+              !keel_bytes_starts_with(0, empty) && !keel_bytes_starts_with(valid, 0) &&
+              !keel_bytes_ends_with(0, 0) && !keel_bytes_ends_with(0, valid) &&
+              !keel_bytes_ends_with(0, empty) && !keel_bytes_ends_with(valid, 0),
+          "null Bytes comparison entries return false");
+
+    check(keel_rt_audit_alloc_total() == before.attempts,
+          "null Bytes ABI calls perform zero heap allocations");
+    check_live(before, "null Bytes ABI calls leave live heap accounting unchanged");
+    check(keel_bytes_len(valid) == 4 && memcmp(keel_bytes_data(valid), "keel", 4) == 0,
+          "null Bytes ABI calls leave valid Bytes untouched");
+
+    keel_bytes_destroy(valid);
+    keel_bytes_destroy(empty);
+    check_live(baseline, "null Bytes ABI test restores heap baseline");
+}
+
 static void test_heap_bytes(void) {
     keel_bytes_destroy(0);
     keel_bytes_destroy(0);
@@ -821,6 +879,7 @@ int main(void) {
     check(__sanitizer_install_malloc_and_free_hooks(on_allocation, on_free) > 0, "install sanitizer heap hooks");
     start_counting_heap_calls();
 #endif
+    test_bytes_null_handle_abi();
     test_heap_bytes();
     test_bytes_zero_initialized_capacity();
     test_heap_typed_buffers();
