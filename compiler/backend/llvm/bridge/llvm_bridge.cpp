@@ -75,6 +75,7 @@
 #include <llvm/Config/llvm-config.h>
 #ifdef _WIN32
 #include <llvm/Support/ConvertUTF.h>
+#include <process.h>
 #include <windows.h>
 #else
 #if defined(KEEL_LLVM_BRIDGE_HAS_JITLINK)
@@ -195,8 +196,35 @@ Status call_bridge(Error* error, Call call) noexcept {
 
 template <typename Fn>
 Status run_with_worker_stack(Fn fn) {
-#ifndef _WIN32
     constexpr size_t minimum_stack = 8 * 1024 * 1024;
+#ifdef _WIN32
+    struct Task {
+        Fn& fn;
+        Status status = KEEL_LLVM_BRIDGE_INTERNAL_ERROR;
+        std::exception_ptr error;
+    } task{fn, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, {}};
+    const auto entry = [](void* ptr) -> unsigned {
+        auto& work = *static_cast<Task*>(ptr);
+        try {
+            work.status = work.fn();
+        } catch (...) {
+            work.error = std::current_exception();
+        }
+        return 0;
+    };
+    const uintptr_t thread = _beginthreadex(nullptr, static_cast<unsigned>(minimum_stack), entry, &task, 0, nullptr);
+    if (!thread)
+        throw std::system_error(errno, std::system_category(), "create LLVM thread with an 8 MiB stack");
+    if (::WaitForSingleObject(reinterpret_cast<HANDLE>(thread), INFINITE) != WAIT_OBJECT_0) {
+        const auto code = ::GetLastError();
+        ::CloseHandle(reinterpret_cast<HANDLE>(thread));
+        throw std::system_error(static_cast<int>(code), std::system_category(), "wait for LLVM thread");
+    }
+    ::CloseHandle(reinterpret_cast<HANDLE>(thread));
+    if (task.error)
+        std::rethrow_exception(task.error);
+    return task.status;
+#else
 #ifdef __APPLE__
     if (::pthread_get_stacksize_np(::pthread_self()) >= minimum_stack)
         return fn();
@@ -239,8 +267,6 @@ Status run_with_worker_stack(Fn fn) {
     if (task.error)
         std::rethrow_exception(task.error);
     return task.status;
-#else
-    return fn();
 #endif
 }
 
