@@ -119,6 +119,211 @@ int32_t kova_select_arm_stackless(const void* arms, size_t count, void* cancel, 
     abort();
 }
 
+int32_t kova_select_finish_stackless(void* state, void* op, size_t* winner_out,
+                                     bool timed_out, bool canceled) {
+    (void)state; (void)op; (void)winner_out; (void)timed_out; (void)canceled;
+    abort();
+}
+
+int32_t keel_once_begin_stackless(void* once, void* cancel, int64_t deadline,
+                                  void* op, void* ctx, void* state,
+                                  uint64_t* out_deadline) {
+    (void)once; (void)cancel; (void)deadline; (void)op; (void)ctx;
+    (void)state; (void)out_deadline;
+    abort();
+}
+
+int32_t keel_singleflight_begin_stackless(
+    void* flight, int64_t key, bool cache, void* cancel, int64_t deadline,
+    void* op, void* ctx, void* state, void** token_out, int64_t* value_out,
+    bool* shared_out, uint64_t* out_deadline) {
+    (void)flight; (void)key; (void)cache; (void)cancel; (void)deadline;
+    (void)op; (void)ctx; (void)state; (void)token_out; (void)value_out;
+    (void)shared_out; (void)out_deadline;
+    abort();
+}
+
+void keel_http_wire_scan_fail(int64_t handle, int32_t error) {
+    (void)handle; (void)error;
+    abort();
+}
+
+int32_t kova_vsupervisor_drain_arm_stackless(
+    int64_t supervisor, void* op, void* ctx, void* state) {
+    (void)supervisor; (void)op; (void)ctx; (void)state;
+    abort();
+}
+
+void kova_vscope_child_context(void* group, uintptr_t* out_cancel,
+                               uint64_t* out_deadline, bool* out_detached) {
+    (void)group; (void)out_cancel; (void)out_deadline; (void)out_detached;
+    abort();
+}
+
+void kova_vscope_finish_stackless_child(void* group, int32_t result) {
+    (void)group; (void)result;
+    abort();
+}
+
+void kova_vscope_release_stackless_child(void* group) {
+    (void)group;
+    abort();
+}
+
+int32_t kova_vthread_poll_idle(int64_t manager) {
+    (void)manager;
+    abort();
+}
+
+int32_t kova_tcp_step_connect_begin(int64_t port, int64_t* out_fd) {
+    (void)port; (void)out_fd;
+    abort();
+}
+int64_t kova_tcp_step_connect_finish(int64_t fd) {
+    (void)fd;
+    abort();
+}
+int64_t kova_tcp_step_accept(int64_t fd) {
+    (void)fd;
+    abort();
+}
+int64_t kova_tcp_step_send(int64_t fd, const void* data, int32_t length) {
+    (void)fd; (void)data; (void)length;
+    abort();
+}
+int64_t kova_tcp_step_recv(int64_t fd, void* data, int32_t length, bool peek) {
+    (void)fd; (void)data; (void)length; (void)peek;
+    abort();
+}
+int32_t kova_tcp_step_recv_str_read(int64_t fd, int64_t max_bytes,
+                                    const char** out_str) {
+    (void)fd; (void)max_bytes; (void)out_str;
+    abort();
+}
+
+void* kova_offload_default_pool(void) {
+    abort();
+}
+int32_t kova_offload_arm_async(
+    void* pool, void* callback, void* arg, void* cancel, bool wait_admission,
+    void (*notify_cb)(void*, int32_t), void* notify_ctx, void** out_job) {
+    (void)pool; (void)callback; (void)arg; (void)cancel;
+    (void)wait_admission; (void)notify_cb; (void)notify_ctx; (void)out_job;
+    abort();
+}
+bool kova_offload_poll_async(void* job, int32_t* out_status, int64_t* out_result) {
+    (void)job; (void)out_status; (void)out_result;
+    abort();
+}
+void kova_offload_release_async(void* job) {
+    (void)job;
+    abort();
+}
+bool kova_offload_release_async_detached(void* job) {
+    (void)job;
+    abort();
+}
+
+int64_t kova_http_step_send_parts(
+    int64_t handle, const void* head, int64_t head_size, const void* body,
+    int64_t body_size, int64_t* sent_inout, int64_t* out_fd,
+    uint32_t* out_events, uint64_t* out_deadline) {
+    (void)handle; (void)head; (void)head_size; (void)body; (void)body_size;
+    (void)sent_inout; (void)out_fd; (void)out_events; (void)out_deadline;
+    abort();
+}
+int32_t kova_http_step_wait_readable(int64_t handle, int64_t* out_fd,
+                                     uint64_t* out_deadline) {
+    (void)handle; (void)out_fd; (void)out_deadline;
+    abort();
+}
+int32_t kova_http_step_wait_readable_finish(int64_t handle, int32_t ready) {
+    (void)handle; (void)ready;
+    abort();
+}
+int64_t kova_http_step_scan_begin(
+    int64_t handle, int32_t track_progress, int64_t limit, int64_t* out_fd,
+    uint32_t* out_events, uint64_t* out_deadline) {
+    (void)handle; (void)track_progress; (void)limit; (void)out_fd;
+    (void)out_events; (void)out_deadline;
+    abort();
+}
+int64_t kova_http_step_scan_next(
+    int64_t handle, int32_t header, int64_t limit, int64_t* out_fd,
+    uint32_t* out_events, uint64_t* out_deadline) {
+    (void)handle; (void)header; (void)limit; (void)out_fd;
+    (void)out_events; (void)out_deadline;
+    abort();
+}
+int64_t kova_http_step_shutdown_accept_try(
+    void* stop, int64_t listener, int32_t ready, void** out_cancel) {
+    (void)stop; (void)listener; (void)ready; (void)out_cancel;
+    abort();
+}
+int32_t kova_http_shutdown_wait_parts(void* stop, void** out_completion,
+                                      int64_t* out_deadline) {
+    (void)stop; (void)out_completion; (void)out_deadline;
+    abort();
+}
+void* kova_http_step_wire_cancel(int64_t handle) {
+    (void)handle;
+    abort();
+}
+bool kova_http_step_wire_stopping(int64_t handle) {
+    (void)handle;
+    abort();
+}
+
+void keel_fn_keel_vthread_entry(int64_t entry, int64_t arg) {
+    (void)entry; (void)arg;
+    abort();
+}
+
+void kova_legacy_drain_run(void* drain) {
+    (void)drain;
+    abort();
+}
+void kova_legacy_drain_ready(void* task, keel_exec_rec_t* exec) {
+    (void)task; (void)exec;
+    abort();
+}
+void kova_legacy_drain_deadline_add(void* drain, keel_wake_target_t* target,
+                                    uint64_t deadline) {
+    (void)drain; (void)target; (void)deadline;
+    abort();
+}
+void kova_legacy_drain_deadline_remove(void* drain, keel_wake_target_t* target) {
+    (void)drain; (void)target;
+    abort();
+}
+void kova_legacy_task_mgr_stats(const keel_task_mgr_t* manager,
+                                keel_task_stats_t* stats) {
+    (void)manager; (void)stats;
+    abort();
+}
+
+void* kova_core_test_alloc(void* ctx, keel_layout_t layout,
+                           keel_alloc_err_t* error) {
+    (void)ctx; (void)layout; (void)error;
+    abort();
+}
+bool kova_core_test_resize(void* ctx, void* ptr, size_t old_size,
+                           size_t align, size_t new_size) {
+    (void)ctx; (void)ptr; (void)old_size; (void)align; (void)new_size;
+    abort();
+}
+void* kova_core_test_realloc(void* ctx, void* ptr, size_t old_size,
+                             size_t align, size_t new_size,
+                             keel_alloc_err_t* error) {
+    (void)ctx; (void)ptr; (void)old_size; (void)align; (void)new_size;
+    (void)error;
+    abort();
+}
+void kova_core_test_free(void* ctx, void* ptr, size_t size, size_t align) {
+    (void)ctx; (void)ptr; (void)size; (void)align;
+    abort();
+}
+
 keel_sl_sched_t* keel_sl_sched_create(size_t workers, size_t limit) {
     (void)workers; (void)limit;
     abort();
