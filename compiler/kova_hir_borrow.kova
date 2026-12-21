@@ -614,7 +614,7 @@ fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[Place
                 let (ok_e, ve) = extract_const_int_expr(hir, e.data2)
                 if ok_e {
                     has_e = true
-                    let is_incl = (e.data3 & hir_u32(AST_FLAG_INCLUSIVE)) != 0
+                    let is_incl = (e.data3 & hir_u32(builtin.to[i64](AST_FLAG_INCLUSIVE))) != 0
                     e_val = if is_incl { ve + 1 } else { ve }
                 }
             }
@@ -677,9 +677,14 @@ fn loaned_places_overlap(hir: TypedHir, a: LoanedPlace, b: LoanedPlace, steps: D
         } else if sa.kind == PROJ_INDEX_CONST && sb.kind == PROJ_INDEX_CONST {
             if sa.const_idx != sb.const_idx { return false }
         } else if sa.kind == PROJ_INDEX_LOCAL && sb.kind == PROJ_INDEX_LOCAL {
-            if sa.sym_or_local != sb.sym_or_local { return false }
+            // Two runtime indices may have the same value even when their locals differ.
+            // Only constant indices can prove disjointness here.
         } else if sa.kind == PROJ_INDEX_DYNAMIC && sb.kind == PROJ_INDEX_DYNAMIC {
-            if !hir_exprs_structurally_equal(hir, sa.sym_or_local, sb.sym_or_local, 0) { return false }
+            // Runtime index expressions are conservatively overlapping. Structural
+            // equality is useful for diagnostics, but inequality cannot prove safety.
+        } else if sa.kind == PROJ_INDEX_LOCAL || sa.kind == PROJ_INDEX_DYNAMIC ||
+                  sb.kind == PROJ_INDEX_LOCAL || sb.kind == PROJ_INDEX_DYNAMIC {
+            // A runtime index may equal a constant or another runtime index.
         } else if sa.kind == PROJ_SUBSLICE {
             if !subslice_step_overlaps(hir, sa, sb) { return false }
         } else if sb.kind == PROJ_SUBSLICE {
@@ -772,6 +777,37 @@ fn check_call_exclusive_loans(hir: TypedHir, e: HirExpr, a_start: i64, a_len: i6
     }
 
     if loaned.len() == 0 { return }
+
+    // An explicit move of a place cannot coexist with a mutable loan of that
+    // place in the same call. This includes `touch(mut h, move h)`.
+    i = 0
+    while i < a_len {
+        let ae_id = hir.extra_u32.index_get(a_start + i)
+        if ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
+            let ae = hir.exprs.index_get(hir_i64(ae_id))
+            if (ae.flags & HIR_EFLAG_MOVE) != 0 {
+                let move_start = steps.len()
+                let move_root = extract_place_path(hir, ae_id, steps)
+                if move_root != HIR_NONE {
+                    let moved = LoanedPlace {
+                        root_local: move_root,
+                        step_start: move_start,
+                        step_len: steps.len() - move_start,
+                    }
+                    let mut li: i64 = 0
+                    while li < loaned.len() {
+                        if loaned_places_overlap(hir, loaned.index_get(li), moved, steps) {
+                            hir.diags.error("E0944", e.span,
+                                "cannot move a place while it is mutably loaned in the same call")
+                            break
+                        }
+                        li += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
 
     // 1. Pairwise exclusive `mut` argument overlap check (locals, field projections, known-overlapping index projections).
     let mut j: i64 = 0
