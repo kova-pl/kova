@@ -1532,6 +1532,11 @@ static int64_t trap_with_read_lock_scene(void* arg) {
         keel_cleanup_node_t defer;
         keel_cleanup_push(&defer, KEEL_CLEANUP_KIND_DEFER, read_unlock_in_defer, scene->rw);
         keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "trap with defer read unlock");
+    } else if (scene->mode == 5) {
+        keel_cleanup_node_t defer;
+        keel_cleanup_push(&defer, KEEL_CLEANUP_KIND_DEFER, read_unlock_in_defer, scene->rw);
+        CHECK(0, keel_rwlock_read_lock(scene->rw));
+        keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "trap with defer pushed before read lock");
     }
     return 0;
 }
@@ -1646,6 +1651,7 @@ static void test_rwlock_read_trap_cleanup(void) {
             keel_rwlock_init(&rw);
             ReadCleanupUnwindScene scene = {.rw = &rw, .reason = reasons[i]};
             CHECK(0, keel_rt_isolate_call(unwind_read_lock, &scene, NULL, NULL, NULL, NULL));
+            CHECK(0, atomic_load(&rw.state) == 0 && !atomic_load(&rw.poisoned));
             CHECK(0, keel_rwlock_write_lock(&rw));
             keel_rwlock_write_unlock(&rw);
             CHECK(0, atomic_load(&rw.state) == 0);
@@ -1719,6 +1725,28 @@ static void test_rwlock_read_trap_cleanup(void) {
         ReadTrapScene in_defer = {.rw = &rw, .mode = 4};
         ok = keel_rt_isolate_call(trap_with_read_lock_scene, &in_defer, NULL, NULL, NULL, &info);
         CHECK(0, !ok && !info.holding_shared_lock && atomic_load(&rw.state) == 0 && keel_cleanup_top() == mark);
+
+        /* Defer pushed before read_lock: read cleanup runs first, defer unlock must not underflow. */
+        memset(&info, 0, sizeof(info));
+        ReadTrapScene defer_before_lock = {.rw = &rw, .mode = 5};
+        ok = keel_rt_isolate_call(trap_with_read_lock_scene, &defer_before_lock, NULL, NULL, NULL, &info);
+        CHECK(0, !ok && info.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC && !info.holding_shared_lock);
+        CHECK(0, atomic_load(&rw.state) == 0 && !atomic_load(&rw.poisoned) && keel_cleanup_top() == mark);
+
+        /* Unpaired read_unlock must not underflow state to -1. */
+        keel_rwlock_read_unlock(&rw);
+        CHECK(0, atomic_load(&rw.state) == 0 && !atomic_load(&rw.poisoned));
+
+        /* Nested isolate_call with outer read lock held and inner defer-before-read-lock trap:
+         * inner unwind must stop at isolate_call's cleanup_mark and preserve the outer read lock. */
+        CHECK(0, keel_rwlock_read_lock(&rw));
+        CHECK(0, atomic_load(&rw.state) == 1);
+        memset(&info, 0, sizeof(info));
+        ok = keel_rt_isolate_call(trap_with_read_lock_scene, &defer_before_lock, NULL, NULL, NULL, &info);
+        CHECK(0, !ok && info.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC && !info.holding_shared_lock);
+        CHECK(0, atomic_load(&rw.state) == 1 && !atomic_load(&rw.poisoned));
+        keel_rwlock_read_unlock(&rw);
+        CHECK(0, atomic_load(&rw.state) == 0 && !atomic_load(&rw.poisoned) && keel_cleanup_top() == mark);
 
         CHECK(0, keel_rwlock_write_lock(&rw));
         keel_rwlock_write_unlock(&rw);

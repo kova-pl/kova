@@ -121,25 +121,30 @@ fn push_read_cleanup(lock: usize) -> bool {
     }
 }
 
-fn remove_read_cleanup(lock: usize) {
+fn remove_read_cleanup(lock: usize, unwinding: bool) -> bool {
     let callback = rwlock_read_cleanup_callback()
     unsafe {
         let mut node = keel_cleanup_top()
         while node != 0 {
             let entry = ptr.from_addr[*mut ReadLockCleanup](node)
             let prev = (*entry).prev
+            if unwinding && (*entry).fn_ptr == 0 && (*entry).ctx == 0 {
+                return false
+            }
             if (*entry).armed != 0 &&
                kova_core_slot_cleanup_matches(node, callback) &&
                (*entry).ctx == node &&
                (*entry).lock == lock {
                 if keel_cleanup_try_remove(node) {
                     free(node)
+                    return true
                 }
-                return
+                return false
             }
             node = prev
         }
     }
+    return false
 }
 
 fn acquire(lock: usize, held: i32, reader: bool) -> bool {
@@ -217,7 +222,8 @@ fn rwlock_read_lock(lock: usize) -> bool {
 
 @export("keel_rwlock_read_unlock")
 fn rwlock_read_unlock(lock: usize) {
-    remove_read_cleanup(lock)
+    let unwinding = unsafe { keel_trap_unwinding() }
+    if !remove_read_cleanup(lock, unwinding) { return }
     let _prior = kova_atomic_fetch_sub_release_i32(lock, 1)
 }
 
