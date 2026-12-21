@@ -31,8 +31,8 @@ fn sync_to_stmt_boundary(p: SyntaxParser, start: i64) -> void {
     }
 }
 
-fn sync_to_decl_boundary(p: SyntaxParser, start: i64) -> void {
-    if p.pos() == start && !p.at_eof() {
+fn sync_to_decl_boundary(p: SyntaxParser, start: i64, preserve_rbrace: bool) -> void {
+    if p.pos() == start && !p.at_eof() && p.peek_kind() != TOK_LBRACE && p.peek_kind() != TOK_SEMI && (!preserve_rbrace || p.peek_kind() != TOK_RBRACE) {
         p.advance()
     }
     while !p.at_eof() {
@@ -42,7 +42,9 @@ fn sync_to_decl_boundary(p: SyntaxParser, start: i64) -> void {
             return
         }
         if k == TOK_RBRACE {
-            p.advance()
+            if !preserve_rbrace {
+                p.advance()
+            }
             return
         }
         if k == TOK_AT { return }
@@ -301,31 +303,34 @@ fn parse_fn_decl(p: SyntaxParser, start: i64, ann_list: u32, flags_in: u16, abi_
     let name_pos = p.pos()
     let name_id = p.expect_ident("a function name")
     let tparams = parse_type_params(p)
-    let _open = p.expect_kind(TOK_LPAREN, "`(` before function parameters")
     let params = DomainVec[u32].with_capacity(4)
     defer params.destroy()
-    while !p.at_eof() && p.peek_kind() != TOK_RPAREN {
-        let pstart = p.pos()
-        let before = pstart
-        let mut pflags: u16 = AST_FLAG_NONE
-        if p.consume_kw("move") { pflags = pflags | AST_FLAG_MOVE }
-        if p.consume_kw("mut") { pflags = pflags | AST_FLAG_MUT }
-        let pname_text = if p.peek_kind() == TOK_IDENT { p.peek_text() } else { "" }
-        let pname = p.expect_ident("a parameter name")
-        let mut pty: u32 = AST_NONE
-        if p.consume_kind(TOK_COLON) {
-            pty = syn_parse_type(p)
-        } else if !str_eq(pname_text, "self") {
-            p.error_at(p.pos(), "E0101", "expected `:` after parameter name")
-            while !p.at_eof() && p.peek_kind() != TOK_COMMA && p.peek_kind() != TOK_RPAREN && p.peek_kind() != TOK_LBRACE {
+    if p.expect_kind(TOK_LPAREN, "`(` before function parameters") {
+        while !p.at_eof() && p.peek_kind() != TOK_RPAREN && p.peek_kind() != TOK_RBRACE && p.peek_kind() != TOK_LBRACE {
+            let pstart = p.pos()
+            let before = pstart
+            let mut pflags: u16 = AST_FLAG_NONE
+            if p.consume_kw("move") { pflags = pflags | AST_FLAG_MOVE }
+            if p.consume_kw("mut") { pflags = pflags | AST_FLAG_MUT }
+            let pname_text = if p.peek_kind() == TOK_IDENT { p.peek_text() } else { "" }
+            let pname = p.expect_ident("a parameter name")
+            let mut pty: u32 = AST_NONE
+            if p.consume_kind(TOK_COLON) {
+                pty = syn_parse_type(p)
+            } else if !str_eq(pname_text, "self") {
+                p.error_at(p.pos(), "E0101", "expected `:` after parameter name")
+                while !p.at_eof() && p.peek_kind() != TOK_COMMA && p.peek_kind() != TOK_RPAREN && p.peek_kind() != TOK_LBRACE && p.peek_kind() != TOK_RBRACE {
+                    p.advance()
+                }
+            }
+            params.push(p.arena.alloc_node(AST_PARAM, pflags, p.span_from(pstart), pname, pty, 0, 0))
+            if p.pos() == before && p.peek_kind() != TOK_RPAREN && p.peek_kind() != TOK_RBRACE && p.peek_kind() != TOK_LBRACE {
                 p.advance()
             }
+            if !p.consume_kind(TOK_COMMA) { break }
         }
-        params.push(p.arena.alloc_node(AST_PARAM, pflags, p.span_from(pstart), pname, pty, 0, 0))
-        if p.pos() == before { p.advance() }
-        if !p.consume_kind(TOK_COMMA) { break }
+        let _close = p.expect_kind(TOK_RPAREN, "`)` after function parameters")
     }
-    let _close = p.expect_kind(TOK_RPAREN, "`)` after function parameters")
     let mut ret_ty: u32 = AST_NONE
     if p.consume_kind(TOK_ARROW) {
         ret_ty = syn_parse_type(p)
@@ -554,7 +559,7 @@ fn parse_trait_decl(p: SyntaxParser, start: i64, ann_list: u32, flags: u16) -> u
         while !p.at_eof() && p.peek_kind() != TOK_RBRACE {
             let before = p.pos()
             members.push(parse_decl_inner(p, true, true))
-            if p.pos() == before { sync_to_decl_boundary(p, before) }
+            if p.pos() == before { sync_to_decl_boundary(p, before, true) }
             p.skip_semis()
         }
         let _close = p.expect_kind(TOK_RBRACE, "`}` after trait members")
@@ -593,7 +598,7 @@ fn parse_impl_decl(p: SyntaxParser, start: i64, ann_list: u32, flags_in: u16) ->
         while !p.at_eof() && p.peek_kind() != TOK_RBRACE {
             let before = p.pos()
             members.push(parse_decl_inner(p, false, true))
-            if p.pos() == before { sync_to_decl_boundary(p, before) }
+            if p.pos() == before { sync_to_decl_boundary(p, before, true) }
             p.skip_semis()
         }
         let _close = p.expect_kind(TOK_RBRACE, "`}` after impl members")
@@ -694,7 +699,7 @@ fn parse_decl_inner(p: SyntaxParser, is_trait_member: bool, in_impl: bool) -> u3
     }
 
     p.error_at(p.pos(), "E0101", "expected a declaration")
-    sync_to_decl_boundary(p, start)
+    sync_to_decl_boundary(p, start, in_impl)
     return p.arena.alloc_node(AST_ERROR_DECL, AST_FLAG_NONE, p.span_from(start), 0, 0, 0, 0)
 }
 
@@ -717,7 +722,7 @@ fn parse_file_root(mut p: SyntaxParser) -> AstArena {
         }
         items.push(decl)
         if p.pos() == before {
-            sync_to_decl_boundary(p, before)
+            sync_to_decl_boundary(p, before, false)
         }
         p.skip_semis()
     }

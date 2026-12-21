@@ -1671,3 +1671,722 @@ fn test_field_literal_default_dag_invalidation_and_cache_reload() {
     assert_msg(t_rem.exports_red_changes >= 1, "removing field default MUST turn upstream exports RED")
     assert_eq(toggle_db.pkg_exports.index_get(qdb_i64(t_up_pid)).meta.value_digest, exp_no_def)
 }
+
+// ── Test 15: Multi-File Package HIR Lowering Under max_ast_entries = 1 ────────
+
+@test("15. QueryDb.query_pkg_hir pins multi-file package ASTs across HIR lowering when max_ast_entries=1")
+fn test_query_pkg_hir_pins_asts_with_max_ast_entries_one() {
+    let domain = TestDomain.create(2015)
+    defer domain.destroy()
+    assert(domain.track_alloc("all"))
+    defer domain.stop_tracking()
+
+    let mut cfg = QueryDbConfig.default_config()
+    cfg.max_ast_entries = 1
+
+    let db = QueryDb.with_config(cfg)
+
+    let extra_src = "package pin.other\npub fn other_fn() -> i64 { return 42 }\n"
+    let file_a_src = "package pin.small\npub fn helper_a(x: i64) -> i64 { return x * 3 + 1 }\n"
+    let file_b_src = "package pin.small\npub fn entry_b(x: i64) -> i64 { return helper_a(x) + 7 }\n"
+
+    let extra_fid = db.register_file("pin/other.kova", extra_src, 100, -1)
+    let fid_a = db.register_file("pin/a.kova", file_a_src, 100, -1)
+    let fid_b = db.register_file("pin/b.kova", file_b_src, 100, -1)
+
+    let fids = DomainVec[u32].with_capacity(2)
+    fids.push(fid_a)
+    fids.push(fid_b)
+    let empty_deps = DomainVec[u32].new()
+    let pkg_pid = db.register_package("pin.small", fids, empty_deps)
+    fids.destroy()
+    empty_deps.destroy()
+
+    // Warm an unrelated AST first; it should be evicted while lowering `pin.small`.
+    let _extra_dig = db.query_file_ast(extra_fid)
+    assert_eq(db.live_ast_count(), 1)
+
+    // Lowering a 2-file package with `max_ast_entries = 1` must keep both ASTs pinned
+    // during `lower_ast_to_hir` (zero UAF) and then enforce `max_ast_entries = 1` once unpinned.
+    let ok = db.query_pkg_hir(pkg_pid)
+    assert(ok)
+    assert_eq(db.pkg_hirs.index_get(qdb_i64(pkg_pid)).error_count, 0)
+    assert_msg(db.live_ast_count() <= 1, "post-lowering LRU eviction must respect max_ast_entries=1")
+    assert_msg(db.stats().lru_evictions > 0, "expected LRU eviction after unpinning package ASTs")
+    assert(!db.asts.index_get(qdb_i64(extra_fid)).has_arena)
+
+    // Ordinary incremental `query_file_ast` must still enforce LRU after pins are released.
+    let _dig_a = db.query_file_ast(fid_a)
+    assert_eq(db.live_ast_count(), 1)
+    assert(db.asts.index_get(qdb_i64(fid_a)).has_arena)
+
+    let _dig_b = db.query_file_ast(fid_b)
+    assert_eq(db.live_ast_count(), 1)
+    assert(!db.asts.index_get(qdb_i64(fid_a)).has_arena)
+    assert(db.asts.index_get(qdb_i64(fid_b)).has_arena)
+
+    db.destroy()
+    assert(domain.audit())
+}
+
+// ── Test 15: Package Graph Membership & Dependency Topology Invalidation ─────
+
+@test("15. Query DAG: package file membership and dependency topology changes invalidate caches and preserve green fastpath")
+fn test_package_membership_and_dep_topology_invalidation_dag() {
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let base_fid = db.register_file(
+        "topo/base.kova",
+        "package topo.base\npub fn base_val() -> i64 { return 10 }\n",
+        0, -1,
+    )
+    let base_extra_fid = db.register_file(
+        "topo/base_extra.kova",
+        "package topo.base\npub fn extra_val() -> i64 { return 7 }\n",
+        0, -1,
+    )
+    let side_fid = db.register_file(
+        "topo/side.kova",
+        "package topo.side\npub fn side_val() -> i64 { return 3 }\n",
+        0, -1,
+    )
+    let mid_fid = db.register_file(
+        "topo/mid.kova",
+        "package topo.mid\nimport topo.base\npub fn mid_val() -> i64 { return base_val() + 1 }\n",
+        0, -1,
+    )
+    let app_fid = db.register_file(
+        "topo/app.kova",
+        "package topo.app\nimport topo.mid\npub fn app_val() -> i64 { return mid_val() + 2 }\n",
+        0, -1,
+    )
+
+    let empty_deps = DomainVec[u32].new()
+    defer empty_deps.destroy()
+
+    let base_files_1 = DomainVec[u32].with_capacity(1)
+    defer base_files_1.destroy()
+    base_files_1.push(base_fid)
+    let base_pid = db.register_package("topo.base", base_files_1, empty_deps)
+
+    let side_files = DomainVec[u32].with_capacity(1)
+    defer side_files.destroy()
+    side_files.push(side_fid)
+    let side_pid = db.register_package("topo.side", side_files, empty_deps)
+
+    let mid_files = DomainVec[u32].with_capacity(1)
+    defer mid_files.destroy()
+    mid_files.push(mid_fid)
+    let mid_deps_1 = DomainVec[u32].with_capacity(1)
+    defer mid_deps_1.destroy()
+    mid_deps_1.push(base_pid)
+    let mid_pid = db.register_package("topo.mid", mid_files, mid_deps_1)
+
+    let app_files = DomainVec[u32].with_capacity(1)
+    defer app_files.destroy()
+    app_files.push(app_fid)
+    let app_deps = DomainVec[u32].with_capacity(1)
+    defer app_deps.destroy()
+    app_deps.push(mid_pid)
+    let app_pid = db.register_package("topo.app", app_files, app_deps)
+    db.rebuild_reverse_deps()
+
+    // 1. Cold build
+    let cold = execute_dag_incremental(db, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "topo cold execute failed")
+        return
+    }
+    defer cold.destroy()
+    assert_eq(cold.total_errors, 0)
+    assert_eq(cold.recomputed_pkgs, 4)
+    assert_eq(cold.green_skipped_pkgs, 0)
+    let base_exp_1 = db.pkg_exports.index_get(qdb_i64(base_pid)).meta.value_digest
+
+    // 2. Re-registering identical membership & deps preserves green fastpath
+    let _ = db.register_package("topo.base", base_files_1, empty_deps)
+    db.set_package_deps(mid_pid, mid_deps_1)
+    assert_msg(db.pkg_exports.index_get(qdb_i64(base_pid)).meta.verified_at != 0, "unchanged register_package must not invalidate")
+    assert_msg(db.pkg_exports.index_get(qdb_i64(mid_pid)).meta.verified_at != 0, "unchanged set_package_deps must not invalidate")
+    let noop_rep = execute_dag_incremental(db, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "topo noop execute failed")
+        return
+    }
+    defer noop_rep.destroy()
+    assert_eq(noop_rep.recomputed_pkgs, 0)
+    assert_eq(noop_rep.green_skipped_pkgs, 4)
+
+    // 3. Add file to topo.base -> invalidates base + transitive dependents (mid, app); side stays GREEN
+    let base_files_2 = DomainVec[u32].with_capacity(2)
+    defer base_files_2.destroy()
+    base_files_2.push(base_fid)
+    base_files_2.push(base_extra_fid)
+    let _ = db.register_package("topo.base", base_files_2, empty_deps)
+    assert_eq(db.pkg_hirs.index_get(qdb_i64(base_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(base_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_artifacts.index_get(qdb_i64(base_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_hirs.index_get(qdb_i64(mid_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_hirs.index_get(qdb_i64(app_pid)).meta.verified_at, 0)
+    assert_msg(db.pkg_hirs.index_get(qdb_i64(side_pid)).meta.verified_at != 0, "unrelated package must stay verified")
+
+    let add_file_rep = execute_dag_incremental(db, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "topo add-file execute failed")
+        return
+    }
+    defer add_file_rep.destroy()
+    assert_eq(add_file_rep.total_errors, 0)
+    assert(!add_file_rep.pkgs.index_get(qdb_i64(base_pid)).was_green)
+    assert(!add_file_rep.pkgs.index_get(qdb_i64(mid_pid)).was_green)
+    assert(!add_file_rep.pkgs.index_get(qdb_i64(app_pid)).was_green)
+    assert(add_file_rep.pkgs.index_get(qdb_i64(side_pid)).was_green)
+    let base_exp_2 = db.pkg_exports.index_get(qdb_i64(base_pid)).meta.value_digest
+    assert_msg(base_exp_2 != base_exp_1, "adding a file with new pub fn MUST change package exports_digest")
+
+    // Re-running with same 2-file set (even in reversed order) hits GREEN fastpath
+    let base_files_2_rev = DomainVec[u32].with_capacity(2)
+    defer base_files_2_rev.destroy()
+    base_files_2_rev.push(base_extra_fid)
+    base_files_2_rev.push(base_fid)
+    let _ = db.register_package("topo.base", base_files_2_rev, empty_deps)
+    let green_after_add = execute_dag_incremental(db, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "topo green-after-add execute failed")
+        return
+    }
+    defer green_after_add.destroy()
+    assert_eq(green_after_add.recomputed_pkgs, 0)
+    assert_eq(green_after_add.green_skipped_pkgs, 4)
+
+    // 4. Remove file from topo.base -> invalidates base + dependents and restores original exports_digest
+    let _ = db.register_package("topo.base", base_files_1, empty_deps)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(base_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(mid_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(app_pid)).meta.verified_at, 0)
+
+    let rem_file_rep = execute_dag_incremental(db, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "topo remove-file execute failed")
+        return
+    }
+    defer rem_file_rep.destroy()
+    assert_eq(rem_file_rep.total_errors, 0)
+    assert(!rem_file_rep.pkgs.index_get(qdb_i64(base_pid)).was_green)
+    assert(!rem_file_rep.pkgs.index_get(qdb_i64(mid_pid)).was_green)
+    assert(!rem_file_rep.pkgs.index_get(qdb_i64(app_pid)).was_green)
+    assert(rem_file_rep.pkgs.index_get(qdb_i64(side_pid)).was_green)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(base_pid)).meta.value_digest, base_exp_1)
+
+    // 5. Add dependency topo.side to topo.mid -> invalidates mid + transitive dependent app
+    let mid_deps_2 = DomainVec[u32].with_capacity(2)
+    defer mid_deps_2.destroy()
+    mid_deps_2.push(base_pid)
+    mid_deps_2.push(side_pid)
+    db.set_package_deps(mid_pid, mid_deps_2)
+    db.rebuild_reverse_deps()
+    assert_eq(db.pkg_hirs.index_get(qdb_i64(mid_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(mid_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_artifacts.index_get(qdb_i64(mid_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_hirs.index_get(qdb_i64(app_pid)).meta.verified_at, 0)
+
+    let add_dep_rep = execute_dag_incremental(db, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "topo add-dep execute failed")
+        return
+    }
+    defer add_dep_rep.destroy()
+    assert_eq(add_dep_rep.total_errors, 0)
+    assert(add_dep_rep.pkgs.index_get(qdb_i64(base_pid)).was_green)
+    assert(add_dep_rep.pkgs.index_get(qdb_i64(side_pid)).was_green)
+    assert(!add_dep_rep.pkgs.index_get(qdb_i64(mid_pid)).was_green)
+    assert(!add_dep_rep.pkgs.index_get(qdb_i64(app_pid)).was_green)
+    assert_eq(add_dep_rep.recomputed_pkgs, 2)
+    assert_eq(add_dep_rep.green_skipped_pkgs, 2)
+
+    // Unchanged run hits GREEN fastpath again
+    let green_after_add_dep = execute_dag_incremental(db, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "topo green-after-add-dep execute failed")
+        return
+    }
+    defer green_after_add_dep.destroy()
+    assert_eq(green_after_add_dep.recomputed_pkgs, 0)
+    assert_eq(green_after_add_dep.green_skipped_pkgs, 4)
+
+    // 6. Remove dependency topo.side from topo.mid -> invalidates mid + transitive dependent app
+    db.set_package_deps(mid_pid, mid_deps_1)
+    db.rebuild_reverse_deps()
+    assert_eq(db.pkg_hirs.index_get(qdb_i64(mid_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_hirs.index_get(qdb_i64(app_pid)).meta.verified_at, 0)
+
+    let rem_dep_rep = execute_dag_incremental(db, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "topo remove-dep execute failed")
+        return
+    }
+    defer rem_dep_rep.destroy()
+    assert_eq(rem_dep_rep.total_errors, 0)
+    assert(rem_dep_rep.pkgs.index_get(qdb_i64(base_pid)).was_green)
+    assert(rem_dep_rep.pkgs.index_get(qdb_i64(side_pid)).was_green)
+    assert(!rem_dep_rep.pkgs.index_get(qdb_i64(mid_pid)).was_green)
+    assert(!rem_dep_rep.pkgs.index_get(qdb_i64(app_pid)).was_green)
+    assert_eq(rem_dep_rep.recomputed_pkgs, 2)
+    assert_eq(rem_dep_rep.green_skipped_pkgs, 2)
+}
+
+@test("16. On-demand QueryDb: file membership and dependency changes invalidate cached HIR, exports, and artifacts")
+fn test_on_demand_package_membership_and_dep_invalidation() {
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let leaf_a_fid = db.register_file(
+        "ondem/leaf_a.kova",
+        "package ondem.leaf\npub fn a() -> i64 { return 1 }\n",
+        0, -1,
+    )
+    let leaf_b_fid = db.register_file(
+        "ondem/leaf_b.kova",
+        "package ondem.leaf\npub fn b() -> i64 { return 2 }\n",
+        0, -1,
+    )
+    let aux_fid = db.register_file(
+        "ondem/aux.kova",
+        "package ondem.aux\npub fn aux_fn() -> i64 { return 5 }\n",
+        0, -1,
+    )
+    let app_fid = db.register_file(
+        "ondem/app.kova",
+        "package ondem.app\nimport ondem.leaf\npub fn run() -> i64 { return a() + 10 }\n",
+        0, -1,
+    )
+
+    let empty_deps = DomainVec[u32].new()
+    defer empty_deps.destroy()
+
+    let leaf_files_1 = DomainVec[u32].with_capacity(1)
+    defer leaf_files_1.destroy()
+    leaf_files_1.push(leaf_a_fid)
+    let leaf_pid = db.register_package("ondem.leaf", leaf_files_1, empty_deps)
+
+    let aux_files = DomainVec[u32].with_capacity(1)
+    defer aux_files.destroy()
+    aux_files.push(aux_fid)
+    let aux_pid = db.register_package("ondem.aux", aux_files, empty_deps)
+
+    let app_files = DomainVec[u32].with_capacity(1)
+    defer app_files.destroy()
+    app_files.push(app_fid)
+    let app_deps_1 = DomainVec[u32].with_capacity(1)
+    defer app_deps_1.destroy()
+    app_deps_1.push(leaf_pid)
+    let app_pid = db.register_package("ondem.app", app_files, app_deps_1)
+    db.rebuild_reverse_deps()
+
+    // Cold artifact build
+    let art1 = db.query_pkg_artifact(app_pid) catch {
+        assert_msg(false, "on-demand cold query_pkg_artifact failed")
+        return
+    }
+    assert_msg(art1 != 0, "cold artifact digest must be non-zero")
+    let leaf_exp_1 = db.pkg_exports.index_get(qdb_i64(leaf_pid)).meta.value_digest
+
+    // Unchanged query hits green fastpath
+    db.reset_stats()
+    let art_green = db.query_pkg_artifact(app_pid) catch {
+        assert_msg(false, "on-demand green query_pkg_artifact failed")
+        return
+    }
+    assert_eq(art_green, art1)
+    assert_eq(db.stats().hir_recomputes, 0)
+    assert_eq(db.stats().artifact_recomputes, 0)
+    assert_eq(db.stats().artifact_green_hits, 1)
+
+    // Add file to ondem.leaf -> leaf and app must recompute
+    let leaf_files_2 = DomainVec[u32].with_capacity(2)
+    defer leaf_files_2.destroy()
+    leaf_files_2.push(leaf_a_fid)
+    leaf_files_2.push(leaf_b_fid)
+    let _ = db.register_package("ondem.leaf", leaf_files_2, empty_deps)
+    db.reset_stats()
+    let _art_add_file = db.query_pkg_artifact(app_pid) catch {
+        assert_msg(false, "on-demand add-file query_pkg_artifact failed")
+        return
+    }
+    assert_eq(db.stats().hir_recomputes, 2)
+    assert_eq(db.stats().artifact_recomputes, 1)
+    let leaf_exp_2 = db.pkg_exports.index_get(qdb_i64(leaf_pid)).meta.value_digest
+    assert_msg(leaf_exp_2 != leaf_exp_1, "on-demand add-file MUST update leaf exports_digest")
+
+    // Remove file from ondem.leaf -> leaf and app must recompute and restore digest
+    let _ = db.register_package("ondem.leaf", leaf_files_1, empty_deps)
+    db.reset_stats()
+    let _art_rem_file = db.query_pkg_artifact(app_pid) catch {
+        assert_msg(false, "on-demand remove-file query_pkg_artifact failed")
+        return
+    }
+    assert_eq(db.stats().hir_recomputes, 2)
+    assert_eq(db.stats().artifact_recomputes, 1)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(leaf_pid)).meta.value_digest, leaf_exp_1)
+
+    // Add dependency ondem.aux to ondem.app -> app must recompute
+    let app_deps_2 = DomainVec[u32].with_capacity(2)
+    defer app_deps_2.destroy()
+    app_deps_2.push(leaf_pid)
+    app_deps_2.push(aux_pid)
+    db.set_package_deps(app_pid, app_deps_2)
+    db.rebuild_reverse_deps()
+    db.reset_stats()
+    let _art_add_dep = db.query_pkg_artifact(app_pid) catch {
+        assert_msg(false, "on-demand add-dep query_pkg_artifact failed")
+        return
+    }
+    assert_msg(db.stats().hir_recomputes >= 1, "adding dep MUST recompute app HIR")
+    assert_eq(db.stats().artifact_recomputes, 1)
+
+    // Remove dependency ondem.aux from ondem.app -> app must recompute
+    db.set_package_deps(app_pid, app_deps_1)
+    db.rebuild_reverse_deps()
+    db.reset_stats()
+    let _art_rem_dep = db.query_pkg_artifact(app_pid) catch {
+        assert_msg(false, "on-demand remove-dep query_pkg_artifact failed")
+        return
+    }
+    assert_eq(db.stats().hir_recomputes, 1)
+    assert_eq(db.stats().artifact_recomputes, 1)
+}
+
+@test("17. QueryDb auto-maintains reverse deps, dedups files/deps, ignores self-deps, and guards OOB set_package_deps")
+fn test_auto_reverse_deps_and_dedup_invalidation_dag() {
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let base_fid = db.register_file(
+        "auto/base.kova",
+        "package auto.base\npub fn base_v() -> i64 { return 11 }\n",
+        0, -1,
+    )
+    let base_extra_fid = db.register_file(
+        "auto/base_extra.kova",
+        "package auto.base\npub fn base_extra_v() -> i64 { return 22 }\n",
+        0, -1,
+    )
+    let side_fid = db.register_file(
+        "auto/side.kova",
+        "package auto.side\npub fn side_v() -> i64 { return 33 }\n",
+        0, -1,
+    )
+    let mid_fid = db.register_file(
+        "auto/mid.kova",
+        "package auto.mid\nimport auto.base\npub fn mid_v() -> i64 { return base_v() }\n",
+        0, -1,
+    )
+    let app_fid = db.register_file(
+        "auto/app.kova",
+        "package auto.app\nimport auto.mid\npub fn app_v() -> i64 { return mid_v() }\n",
+        0, -1,
+    )
+
+    let empty_deps = DomainVec[u32].new()
+    defer empty_deps.destroy()
+
+    // Duplicate file_ids should be deduplicated so cold build does not re-parse duplicate declarations
+    let base_files_dup = DomainVec[u32].with_capacity(2)
+    defer base_files_dup.destroy()
+    base_files_dup.push(base_fid)
+    base_files_dup.push(base_fid)
+    let base_pid = db.register_package("auto.base", base_files_dup, empty_deps)
+    assert_eq(db.pkgs.index_get(qdb_i64(base_pid)).file_ids.len(), 1)
+
+    let side_files = DomainVec[u32].with_capacity(1)
+    defer side_files.destroy()
+    side_files.push(side_fid)
+    let side_pid = db.register_package("auto.side", side_files, empty_deps)
+
+    // Duplicate deps should be deduplicated and reverse deps maintained automatically (NO manual rebuild_reverse_deps!)
+    let mid_files = DomainVec[u32].with_capacity(1)
+    defer mid_files.destroy()
+    mid_files.push(mid_fid)
+    let mid_deps_dup = DomainVec[u32].with_capacity(2)
+    defer mid_deps_dup.destroy()
+    mid_deps_dup.push(base_pid)
+    mid_deps_dup.push(base_pid)
+    let mid_pid = db.register_package("auto.mid", mid_files, mid_deps_dup)
+    assert_eq(db.pkgs.index_get(qdb_i64(mid_pid)).dep_pkg_ids.len(), 1)
+
+    let app_files = DomainVec[u32].with_capacity(1)
+    defer app_files.destroy()
+    app_files.push(app_fid)
+    let app_deps = DomainVec[u32].with_capacity(1)
+    defer app_deps.destroy()
+    app_deps.push(mid_pid)
+    let app_pid = db.register_package("auto.app", app_files, app_deps)
+
+    // Out-of-bounds set_package_deps must be a safe no-op
+    db.set_package_deps(qdb_u32(999), app_deps)
+
+    // Self-dependency + duplicate dep in set_package_deps must be filtered out and not deadlock DAG
+    let mid_deps_self = DomainVec[u32].with_capacity(3)
+    defer mid_deps_self.destroy()
+    mid_deps_self.push(base_pid)
+    mid_deps_self.push(mid_pid)
+    mid_deps_self.push(base_pid)
+    db.set_package_deps(mid_pid, mid_deps_self)
+    assert_eq(db.pkgs.index_get(qdb_i64(mid_pid)).dep_pkg_ids.len(), 1)
+
+    // Cold build (without ever calling db.rebuild_reverse_deps())
+    let cold = execute_dag_incremental(db, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "auto-rdep cold execute failed")
+        return
+    }
+    defer cold.destroy()
+    assert_eq(cold.total_errors, 0)
+    assert_eq(cold.recomputed_pkgs, 4)
+
+    // Add file to auto.base without manual rebuild_reverse_deps() -> must invalidate base, mid, app
+    let base_files_2 = DomainVec[u32].with_capacity(2)
+    defer base_files_2.destroy()
+    base_files_2.push(base_fid)
+    base_files_2.push(base_extra_fid)
+    let _ = db.register_package("auto.base", base_files_2, empty_deps)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(base_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(mid_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(app_pid)).meta.verified_at, 0)
+    assert_msg(db.pkg_exports.index_get(qdb_i64(side_pid)).meta.verified_at != 0, "unrelated side pkg stays verified")
+
+    let add_file_rep = execute_dag_incremental(db, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "auto-rdep add-file execute failed")
+        return
+    }
+    defer add_file_rep.destroy()
+    assert_eq(add_file_rep.total_errors, 0)
+    assert(!add_file_rep.pkgs.index_get(qdb_i64(base_pid)).was_green)
+    assert(!add_file_rep.pkgs.index_get(qdb_i64(mid_pid)).was_green)
+    assert(!add_file_rep.pkgs.index_get(qdb_i64(app_pid)).was_green)
+    assert(add_file_rep.pkgs.index_get(qdb_i64(side_pid)).was_green)
+
+    // Add dep auto.side to auto.mid without manual rebuild_reverse_deps() -> no DAG deadlock and invalidates mid + app
+    let mid_deps_2 = DomainVec[u32].with_capacity(3)
+    defer mid_deps_2.destroy()
+    mid_deps_2.push(base_pid)
+    mid_deps_2.push(side_pid)
+    mid_deps_2.push(mid_pid)
+    db.set_package_deps(mid_pid, mid_deps_2)
+    assert_eq(db.pkgs.index_get(qdb_i64(mid_pid)).dep_pkg_ids.len(), 2)
+    assert_eq(db.pkg_hirs.index_get(qdb_i64(mid_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_hirs.index_get(qdb_i64(app_pid)).meta.verified_at, 0)
+
+    let add_dep_rep = execute_dag_incremental(db, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "auto-rdep add-dep execute failed")
+        return
+    }
+    defer add_dep_rep.destroy()
+    assert_eq(add_dep_rep.total_errors, 0)
+    assert(add_dep_rep.pkgs.index_get(qdb_i64(base_pid)).was_green)
+    assert(add_dep_rep.pkgs.index_get(qdb_i64(side_pid)).was_green)
+    assert(!add_dep_rep.pkgs.index_get(qdb_i64(mid_pid)).was_green)
+    assert(!add_dep_rep.pkgs.index_get(qdb_i64(app_pid)).was_green)
+}
+
+@test("18. Query DAG: frontend-only check (emit_artifacts=false or query_pkg_hir) invalidates stale artifact before emit_artifacts=true")
+fn test_frontend_check_then_emit_artifacts_does_not_resurrect_stale_artifact() {
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let base_fid = db.register_file(
+        "artinv/base.kova",
+        "package artinv.base\npub fn b1() -> i64 { return 1 }\n",
+        0, -1,
+    )
+    let extra_fid = db.register_file(
+        "artinv/extra.kova",
+        "package artinv.base\npub fn b2() -> i64 { return 2 }\n",
+        0, -1,
+    )
+    let app_fid = db.register_file(
+        "artinv/app.kova",
+        "package artinv.app\nimport artinv.base\npub fn main_v() -> i64 { return b1() }\n",
+        0, -1,
+    )
+
+    let empty_deps = DomainVec[u32].new()
+    defer empty_deps.destroy()
+
+    let base_files_1 = DomainVec[u32].with_capacity(1)
+    defer base_files_1.destroy()
+    base_files_1.push(base_fid)
+    let base_pid = db.register_package("artinv.base", base_files_1, empty_deps)
+
+    let app_files = DomainVec[u32].with_capacity(1)
+    defer app_files.destroy()
+    app_files.push(app_fid)
+    let app_deps = DomainVec[u32].with_capacity(1)
+    defer app_deps.destroy()
+    app_deps.push(base_pid)
+    let app_pid = db.register_package("artinv.app", app_files, app_deps)
+
+    // 1. Cold build with emit_artifacts = true
+    let cold = execute_dag_incremental(db, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "artinv cold execute failed")
+        return
+    }
+    defer cold.destroy()
+    assert_eq(cold.total_errors, 0)
+    assert(db.pkg_artifacts.index_get(qdb_i64(base_pid)).has_artifact)
+    let base_art_1 = db.pkg_artifacts.index_get(qdb_i64(base_pid)).cbpir_digest
+    assert_msg(base_art_1 != 0, "cold base artifact digest must be non-zero")
+
+    // 2. Add file to artinv.base, then run frontend-only check (emit_artifacts = false)
+    let base_files_2 = DomainVec[u32].with_capacity(2)
+    defer base_files_2.destroy()
+    base_files_2.push(base_fid)
+    base_files_2.push(extra_fid)
+    let _ = db.register_package("artinv.base", base_files_2, empty_deps)
+
+    let mut check_opts = DagExecOptions.parallel(1)
+    check_opts.emit_artifacts = false
+    let check_rep = execute_dag_incremental(db, check_opts) catch {
+        assert_msg(false, "artinv check-only execute failed")
+        return
+    }
+    defer check_rep.destroy()
+    assert_eq(check_rep.total_errors, 0)
+    assert(!check_rep.pkgs.index_get(qdb_i64(base_pid)).was_green)
+    assert(!db.pkg_artifacts.index_get(qdb_i64(base_pid)).has_artifact)
+
+    // 3. Subsequent emit_artifacts = true MUST NOT treat base as GREEN or resurrect stale artifact
+    let emit_rep = execute_dag_incremental(db, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "artinv emit-after-check execute failed")
+        return
+    }
+    defer emit_rep.destroy()
+    assert_eq(emit_rep.total_errors, 0)
+    assert(!emit_rep.pkgs.index_get(qdb_i64(base_pid)).was_green)
+    assert(db.pkg_artifacts.index_get(qdb_i64(base_pid)).has_artifact)
+    let base_art_2 = db.pkg_artifacts.index_get(qdb_i64(base_pid)).cbpir_digest
+    assert_msg(base_art_2 != base_art_1, "artifact digest MUST change after adding file even when preceded by emit_artifacts=false")
+
+    // 4. Remove file, run on-demand query_pkg_hir (frontend-only), then emit_artifacts = true
+    let _ = db.register_package("artinv.base", base_files_1, empty_deps)
+    assert(db.query_pkg_hir(base_pid))
+    assert(!db.pkg_artifacts.index_get(qdb_i64(base_pid)).has_artifact)
+
+    let emit_after_hir = execute_dag_incremental(db, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "artinv emit-after-hir execute failed")
+        return
+    }
+    defer emit_after_hir.destroy()
+    assert_eq(emit_after_hir.total_errors, 0)
+    assert(!emit_after_hir.pkgs.index_get(qdb_i64(base_pid)).was_green)
+    assert(db.pkg_artifacts.index_get(qdb_i64(base_pid)).has_artifact)
+    assert_eq(db.pkg_artifacts.index_get(qdb_i64(base_pid)).cbpir_digest, base_art_1)
+}
+
+@test("19. On-demand QueryDb: 3-hop transitive invalidation without manual rebuild_reverse_deps")
+fn test_on_demand_three_hop_transitive_invalidation() {
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let leaf_a_fid = db.register_file(
+        "hop3/leaf_a.kova",
+        "package hop3.leaf\npub fn la() -> i64 { return 1 }\n",
+        0, -1,
+    )
+    let leaf_b_fid = db.register_file(
+        "hop3/leaf_b.kova",
+        "package hop3.leaf\npub fn lb() -> i64 { return 2 }\n",
+        0, -1,
+    )
+    let aux_fid = db.register_file(
+        "hop3/aux.kova",
+        "package hop3.aux\npub fn aux_v() -> i64 { return 9 }\n",
+        0, -1,
+    )
+    let mid_fid = db.register_file(
+        "hop3/mid.kova",
+        "package hop3.mid\nimport hop3.leaf\npub fn mv() -> i64 { return la() }\n",
+        0, -1,
+    )
+    let app_fid = db.register_file(
+        "hop3/app.kova",
+        "package hop3.app\nimport hop3.mid\npub fn av() -> i64 { return mv() }\n",
+        0, -1,
+    )
+
+    let empty_deps = DomainVec[u32].new()
+    defer empty_deps.destroy()
+
+    let leaf_files_1 = DomainVec[u32].with_capacity(1)
+    defer leaf_files_1.destroy()
+    leaf_files_1.push(leaf_a_fid)
+    let leaf_pid = db.register_package("hop3.leaf", leaf_files_1, empty_deps)
+
+    let aux_files = DomainVec[u32].with_capacity(1)
+    defer aux_files.destroy()
+    aux_files.push(aux_fid)
+    let aux_pid = db.register_package("hop3.aux", aux_files, empty_deps)
+
+    let mid_files = DomainVec[u32].with_capacity(1)
+    defer mid_files.destroy()
+    mid_files.push(mid_fid)
+    let mid_deps_1 = DomainVec[u32].with_capacity(1)
+    defer mid_deps_1.destroy()
+    mid_deps_1.push(leaf_pid)
+    let mid_pid = db.register_package("hop3.mid", mid_files, mid_deps_1)
+
+    let app_files = DomainVec[u32].with_capacity(1)
+    defer app_files.destroy()
+    app_files.push(app_fid)
+    let app_deps = DomainVec[u32].with_capacity(1)
+    defer app_deps.destroy()
+    app_deps.push(mid_pid)
+    let app_pid = db.register_package("hop3.app", app_files, app_deps)
+    // Intentionally NO manual db.rebuild_reverse_deps() call!
+
+    // 1. Cold artifact build
+    let art1 = db.query_pkg_artifact(app_pid) catch {
+        assert_msg(false, "hop3 cold query_pkg_artifact failed")
+        return
+    }
+    assert_msg(art1 != 0, "hop3 cold artifact digest must be non-zero")
+
+    // 2. Add file to hop3.leaf -> invalidates leaf, mid, AND app (3 hops)
+    let leaf_files_2 = DomainVec[u32].with_capacity(2)
+    defer leaf_files_2.destroy()
+    leaf_files_2.push(leaf_a_fid)
+    leaf_files_2.push(leaf_b_fid)
+    let _ = db.register_package("hop3.leaf", leaf_files_2, empty_deps)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(leaf_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(mid_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(app_pid)).meta.verified_at, 0)
+    db.reset_stats()
+    let _art2 = db.query_pkg_artifact(app_pid) catch {
+        assert_msg(false, "hop3 add-file query_pkg_artifact failed")
+        return
+    }
+    assert_eq(db.stats().hir_recomputes, 3)
+    assert_eq(db.stats().artifact_recomputes, 1)
+
+    // 3. Add dependency hop3.aux to hop3.mid -> invalidates mid AND downstream app
+    let mid_deps_2 = DomainVec[u32].with_capacity(2)
+    defer mid_deps_2.destroy()
+    mid_deps_2.push(leaf_pid)
+    mid_deps_2.push(aux_pid)
+    db.set_package_deps(mid_pid, mid_deps_2)
+    assert_eq(db.pkg_hirs.index_get(qdb_i64(mid_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_hirs.index_get(qdb_i64(app_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_artifacts.index_get(qdb_i64(app_pid)).meta.verified_at, 0)
+    db.reset_stats()
+    let _art3 = db.query_pkg_artifact(app_pid) catch {
+        assert_msg(false, "hop3 mid-add-dep query_pkg_artifact failed")
+        return
+    }
+    assert_msg(db.stats().hir_recomputes >= 2, "mid dep addition must recompute mid and downstream app")
+    assert_eq(db.stats().artifact_recomputes, 1)
+
+    // 4. Remove dependency hop3.aux from hop3.mid -> invalidates mid AND downstream app
+    db.set_package_deps(mid_pid, mid_deps_1)
+    assert_eq(db.pkg_hirs.index_get(qdb_i64(mid_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_hirs.index_get(qdb_i64(app_pid)).meta.verified_at, 0)
+    assert_eq(db.pkg_artifacts.index_get(qdb_i64(app_pid)).meta.verified_at, 0)
+    db.reset_stats()
+    let _art4 = db.query_pkg_artifact(app_pid) catch {
+        assert_msg(false, "hop3 mid-rem-dep query_pkg_artifact failed")
+        return
+    }
+    assert_eq(db.stats().hir_recomputes, 2)
+    assert_eq(db.stats().artifact_recomputes, 1)
+}

@@ -697,6 +697,186 @@ static void test_alignment_and_growth_bounds(void) {
           "logical budget accounting matches across observation modes");
 }
 
+static void test_oversized_cross_page_validation_and_borrows(void) {
+    keel_mem_set_obs_mode(KEEL_MEM_OBS_OFF);
+    keel_chunk_pool_reclaim_idle();
+    const size_t baseline_checked_out = keel_global_chunk_pool_stats().checked_out;
+
+    keel_chunk_mgr_t* mgr = keel_chunk_mgr_create(16 * KEEL_CHUNK_SIZE);
+    check(mgr != NULL, "create manager for oversized cross-page validation and borrows");
+    const uint64_t gen = mgr->generation;
+
+    /* 1. 96 KiB (2-page) oversized allocation: validate first page and subsequent page. */
+    const size_t size_96k = 96 * 1024;
+    keel_managed_ref_t r96 = keel_chunk_mgr_alloc(mgr, size_96k);
+    check(r96.ptr != NULL && r96.generation == gen, "allocate 96 KiB oversized object");
+    unsigned char* p96 = (unsigned char*)r96.ptr;
+    unsigned char* p96_base = (unsigned char*)keel_chunk_from_ptr(r96.ptr);
+    check(p96 == p96_base + chunk_start, "unobserved 96 KiB starts right after chunk header");
+    unsigned char* p96_page1 = p96 + KEEL_CHUNK_SIZE;
+    unsigned char* p96_page1_same_slot = p96_page1 + 32;
+    unsigned char* p96_page1_other_slot = p96_page1 + 64;
+    unsigned char* p96_last = p96 + size_96k - 1;
+    p96[0] = 0x11;
+    p96_page1[0] = 0x22;
+    p96_last[0] = 0x33;
+
+    check(keel_chunk_validate(r96), "validate 96 KiB start address");
+    check(keel_chunk_validate((keel_managed_ref_t){p96_page1, gen}),
+          "validate 96 KiB subsequent page address");
+    check(keel_chunk_validate((keel_managed_ref_t){p96_last, gen}),
+          "validate 96 KiB final valid byte");
+
+    /* 2. Multi-page (200 KiB, 4 pages) oversized allocation. */
+    const size_t size_multi = 200 * 1024;
+    keel_managed_ref_t rmulti = keel_chunk_mgr_alloc(mgr, size_multi);
+    check(rmulti.ptr != NULL && rmulti.generation == gen, "allocate 200 KiB multi-page object");
+    unsigned char* pmulti = (unsigned char*)rmulti.ptr;
+    for (size_t page = 0; page < 4; ++page) {
+        unsigned char* addr = pmulti + page * KEEL_CHUNK_SIZE;
+        *addr = (unsigned char)(0x40 + page);
+        check(keel_chunk_validate((keel_managed_ref_t){addr, gen}),
+              "validate each page of multi-page oversized object");
+    }
+    check(keel_chunk_validate((keel_managed_ref_t){pmulti + size_multi - 1, gen}),
+          "validate final byte of multi-page oversized object");
+
+    /* 3. Valid align = 65536 allocation lands on a subsequent page of an oversized chunk. */
+    const size_t aligned_size = 4096;
+    void* aligned64k = keel_chunk_mgr_alloc_aligned(mgr, aligned_size, KEEL_CHUNK_SIZE);
+    check(aligned64k != NULL && ((uintptr_t)aligned64k % KEEL_CHUNK_SIZE) == 0,
+          "allocate 65536-byte aligned object");
+    unsigned char* paligned = (unsigned char*)aligned64k;
+    paligned[0] = 0x77;
+    paligned[aligned_size - 1] = 0x88;
+    check(keel_chunk_validate((keel_managed_ref_t){paligned, gen}),
+          "validate 65536-byte aligned address with correct generation");
+    check(keel_chunk_validate((keel_managed_ref_t){paligned + aligned_size - 1, gen}),
+          "validate end of 65536-byte aligned allocation");
+    check(!keel_chunk_validate((keel_managed_ref_t){paligned, gen + 1}),
+          "reject 65536-byte aligned address with wrong generation");
+    check(keel_borrow_read_begin_ref((keel_managed_ref_t){paligned, gen}),
+          "read borrow on 65536-byte aligned address succeeds");
+    check(!keel_borrow_write_begin(paligned),
+          "write borrow conflicts with read borrow on 65536-byte aligned address");
+    keel_borrow_read_end(paligned);
+
+    /* 4. Subsequent page read borrow, same-slot R/W conflict, non-aliasing across pages,
+     *    and second borrow after first borrow unlinks the chunk from the arena chain. */
+    check(keel_chunk_mgr_stats(mgr).active_borrows == 0, "no active borrows before oversized borrow");
+    check(keel_borrow_read_begin_ref((keel_managed_ref_t){p96_page1, gen}),
+          "subsequent page read borrow succeeds");
+    check(keel_chunk_mgr_stats(mgr).active_borrows == 1,
+          "subsequent page read borrow increments active_borrows");
+
+    check(!keel_borrow_write_begin(p96_page1),
+          "write borrow on same address conflicts with active read borrow");
+    check(!keel_borrow_write_begin(p96_page1_same_slot),
+          "write borrow in same 64-byte slot conflicts with active read borrow");
+    check(keel_chunk_mgr_stats(mgr).active_borrows == 1,
+          "failed write borrow preserves active_borrows");
+
+    /* Different page, identical in-page offset (p96 vs p96_page1), after chunk unlink. */
+    check(keel_borrow_write_begin_ref((keel_managed_ref_t){p96, gen}),
+          "same in-page offset on another page does not alias and succeeds after unlink");
+    check(keel_chunk_mgr_stats(mgr).active_borrows == 2,
+          "second borrow on unlinked oversized chunk increments active_borrows");
+    check(!keel_borrow_read_begin(p96),
+          "read borrow conflicts with write borrow on page 0");
+    check(keel_borrow_read_begin(p96_page1),
+          "second read borrow on page 1 succeeds after chunk unlink");
+    check(keel_chunk_mgr_stats(mgr).active_borrows == 3,
+          "third borrow increments active_borrows");
+
+    /* Multi-page non-aliasing: simultaneous write borrows at same in-page offset on pages 1 & 2. */
+    unsigned char* pmulti_page1 = pmulti + KEEL_CHUNK_SIZE;
+    unsigned char* pmulti_page2 = pmulti + 2 * KEEL_CHUNK_SIZE;
+    check(keel_borrow_write_begin_ref((keel_managed_ref_t){pmulti_page1, gen}),
+          "write borrow on multi-page page 1 succeeds");
+    check(keel_borrow_write_begin_ref((keel_managed_ref_t){pmulti_page2, gen}),
+          "write borrow on multi-page page 2 with same in-page offset does not alias");
+    keel_borrow_write_end(pmulti_page2);
+    keel_borrow_write_end(pmulti_page1);
+    check(keel_chunk_mgr_stats(mgr).active_borrows == 3,
+          "ending multi-page borrows restores expected active_borrows");
+
+    /* 5. Wrong generation rejected on subsequent page. */
+    check(!keel_chunk_validate((keel_managed_ref_t){p96_page1, gen + 1}),
+          "reject wrong generation on subsequent page validate");
+    check(!keel_borrow_read_begin_ref((keel_managed_ref_t){p96_page1, gen + 1}),
+          "reject wrong generation on subsequent page read borrow");
+    check(!keel_borrow_write_begin_ref((keel_managed_ref_t){p96_page1_other_slot, gen + 1}),
+          "reject wrong generation on subsequent page write borrow");
+
+    /* 6. Header, unused tail, and out-of-span addresses rejected. */
+    void* invalid_addrs[] = {
+        p96_base,
+        p96_base + chunk_start - 1,
+        p96 + size_96k,
+        p96_base + 2 * KEEL_CHUNK_SIZE - 1,
+        p96_base + 2 * KEEL_CHUNK_SIZE,
+    };
+    for (size_t i = 0; i < sizeof(invalid_addrs) / sizeof(invalid_addrs[0]); ++i) {
+        void* bad = invalid_addrs[i];
+        check(!keel_chunk_validate((keel_managed_ref_t){bad, gen}),
+              "reject header, unused tail, or out-of-span address in validate");
+        check(!keel_borrow_read_begin(bad),
+              "reject header, unused tail, or out-of-span address in read borrow");
+        check(!keel_borrow_write_begin(bad),
+              "reject header, unused tail, or out-of-span address in write borrow");
+    }
+
+    /* Release two of the three borrows on r96, leaving one active read borrow on page 1. */
+    keel_borrow_write_end(p96);
+    keel_borrow_read_end(p96_page1);
+    check(keel_chunk_mgr_stats(mgr).active_borrows == 1,
+          "one active borrow remains on r96 page 1 before dispose");
+
+    /* 7. Dispose with active borrow: reject new borrows, retain physical storage. */
+    keel_chunk_mgr_dispose(mgr);
+    check(!keel_chunk_validate((keel_managed_ref_t){p96_page1, gen}),
+          "retired oversized chunk rejects subsequent-page validation");
+    check(!keel_borrow_read_begin(p96_page1),
+          "retired oversized chunk rejects new read borrow on subsequent page");
+    check(!keel_borrow_write_begin(p96_page1_other_slot),
+          "retired oversized chunk rejects new write borrow on subsequent page");
+    check(!keel_borrow_read_begin(p96),
+          "retired oversized chunk rejects new read borrow on page 0");
+    check(keel_global_chunk_pool_stats().checked_out == baseline_checked_out + 1,
+          "active subsequent-page borrow retains oversized chunk storage after dispose");
+    check(p96[0] == 0x11 && p96_page1[0] == 0x22 && p96_last[0] == 0x33,
+          "retained oversized chunk payload remains intact until final borrow ends");
+
+    /* 8. Final borrow end frees oversized chunk and restores checked_out baseline. */
+    keel_borrow_read_end(p96_page1);
+    check(keel_global_chunk_pool_stats().checked_out == baseline_checked_out,
+          "final borrow end releases oversized chunk and restores checked_out baseline");
+
+    /* 9. Island modal/frozen restriction remains enforced on oversized subsequent pages. */
+    keel_island_t* island = keel_island_create(4 * KEEL_CHUNK_SIZE);
+    check(island != NULL, "create island for oversized modal/frozen borrow check");
+    keel_managed_ref_t iref = keel_chunk_mgr_alloc(island->chunk_mgr, size_96k);
+    check(iref.ptr != NULL, "allocate 96 KiB oversized object in island");
+    unsigned char* ipage1 = (unsigned char*)iref.ptr + KEEL_CHUNK_SIZE;
+    *ipage1 = 0x55;
+    check(keel_chunk_validate((keel_managed_ref_t){ipage1, iref.generation}),
+          "validate island oversized subsequent page");
+    check(!keel_borrow_read_begin(ipage1),
+          "island modal restriction blocks legacy read borrow on oversized subsequent page");
+    check(!keel_borrow_write_begin(ipage1),
+          "island modal restriction blocks legacy write borrow on oversized subsequent page");
+    keel_island_set_root(island, iref.ptr);
+    check(keel_island_freeze(island) == island, "freeze island with oversized chunk");
+    check(keel_chunk_validate((keel_managed_ref_t){ipage1, iref.generation}),
+          "frozen island oversized subsequent page validates");
+    check(!keel_borrow_read_begin(ipage1),
+          "frozen island blocks legacy read borrow on oversized subsequent page");
+    keel_island_release_frozen(island);
+    keel_chunk_pool_reclaim_idle();
+    check(keel_global_chunk_pool_stats().checked_out == baseline_checked_out,
+          "island cleanup restores checked_out baseline");
+}
+
 int main(void) {
     test_reclaim_levels();
     test_cancel_and_cleanup();
@@ -704,6 +884,7 @@ int main(void) {
     test_allocation_start();
     test_budget();
     test_alignment_and_growth_bounds();
+    test_oversized_cross_page_validation_and_borrows();
 
     const int64_t budget = 192 * KEEL_CHUNK_SIZE;
     keel_chunk_mgr_t* baseline = keel_chunk_mgr_create(budget);

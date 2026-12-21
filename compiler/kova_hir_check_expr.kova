@@ -19,6 +19,38 @@ import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
 import kova_hir_check_call
 // ── Expression Checking (Pass 3 Core) ─────────────────────────────────────────
 
+fn hir_type_has_unknown(hir: TypedHir, tid: TypeId) -> bool {
+    if tid == HIR_NONE { return true }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_UNKNOWN || r.kind == HIR_TY_ERROR || r.kind == HIR_TY_INFER { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT ||
+       r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_REF ||
+       r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_type_has_unknown(hir, r.first)
+    }
+    if r.kind == HIR_TY_RES || r.kind == HIR_TY_FIELD_PROJ {
+        return hir_type_has_unknown(hir, r.first) || hir_type_has_unknown(hir, r.second)
+    }
+    if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM || r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_has_unknown(hir, hir.pool.extra_at(r.extra_start + hir_u32(i))) { return true }
+            i += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
+        if hir_type_has_unknown(hir, r.first) { return true }
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_has_unknown(hir, hir.pool.extra_at(r.extra_start + hir_u32(i))) { return true }
+            i += 1
+        }
+        return false
+    }
+    return false
+}
+
 fn hir_block_terminates(hir: TypedHir, blk_id: u32) -> bool {
     if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return false }
     let blk = hir.blocks.index_get(hir_i64(blk_id))
@@ -1177,20 +1209,74 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             return (eid, st1)
         }
 
+        let exp_elem_has_param = exp_elem != HIR_NONE && hir_type_has_param(hir, exp_elem)
+        let exp_elem_fallback: TypeId = if exp_elem_has_param {
+            let erow = hir.pool.type_row(exp_elem)
+            if erow.kind == HIR_TY_SLICE || erow.kind == HIR_TY_SLICE_MUT {
+                hir.pool.intern_slice(HIR_TID_UNKNOWN, erow.kind == HIR_TY_SLICE_MUT)
+            } else {
+                HIR_NONE
+            }
+        } else {
+            HIR_NONE
+        }
         let mut cur_st = st
         let elems = DomainVec[u32].with_capacity(len)
         defer elems.destroy()
-        let mut elem_ty: TypeId = if exp_elem != HIR_NONE { exp_elem } else { HIR_TID_UNKNOWN }
+        let mut elem_ty: TypeId = if exp_elem != HIR_NONE && !exp_elem_has_param { exp_elem } else { HIR_TID_UNKNOWN }
         let mut i: i64 = 0
         while i < len {
-            let eexp = if exp_elem != HIR_NONE { exp_elem } else if i == 0 { HIR_NONE } else { elem_ty }
+            let eexp = if exp_elem != HIR_NONE && !exp_elem_has_param {
+                exp_elem
+            } else if elem_ty != HIR_TID_UNKNOWN && !hir_type_has_unknown(hir, elem_ty) {
+                elem_ty
+            } else {
+                exp_elem_fallback
+            }
             let (e, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, arena.extra_at(hir_u32(start + i)), eexp)
             cur_st = next_st
-            if i == 0 && exp_elem == HIR_NONE { elem_ty = hir.exprs.index_get(hir_i64(e)).type_id }
+            let act_ty = hir.exprs.index_get(hir_i64(e)).type_id
+            if act_ty != HIR_NONE && !hir.pool.is_error_or_unknown(act_ty) {
+                if elem_ty == HIR_TID_UNKNOWN {
+                    elem_ty = act_ty
+                } else if hir_type_has_unknown(hir, elem_ty) && !hir_type_has_unknown(hir, act_ty) &&
+                          hir.pool.types_compatible(elem_ty, act_ty) {
+                    elem_ty = act_ty
+                } else if !hir.pool.types_compatible(elem_ty, act_ty) {
+                    hir.diags.error("E0202", hir.exprs.index_get(hir_i64(e)).span,
+                        "array element type mismatch: expected `" + hir.pool.canonical_type_key(elem_ty) +
+                        "`, got `" + hir.pool.canonical_type_key(act_ty) + "`")
+                }
+            }
             elems.push(e)
             i += 1
         }
-        let res_ty = if is_exp_slice { expected } else { hir.pool.intern_array(elem_ty, hir_u32(elems.len())) }
+        if elem_ty != HIR_TID_UNKNOWN && !hir_type_has_unknown(hir, elem_ty) {
+            let mut bi: i64 = 0
+            while bi < elems.len() {
+                let beid = elems.index_get(bi)
+                let mut bex = hir.exprs.index_get(hir_i64(beid))
+                if bex.type_id != HIR_NONE && !hir.pool.is_error_or_unknown(bex.type_id) &&
+                   hir_type_has_unknown(hir, bex.type_id) && hir.pool.types_compatible(elem_ty, bex.type_id) {
+                    bex.type_id = elem_ty
+                    let mut es_ref = hir.exprs
+                    es_ref.index_set(hir_i64(beid), bex)
+                }
+                bi += 1
+            }
+        }
+        if elem_ty == HIR_TID_UNKNOWN && exp_elem != HIR_NONE && !exp_elem_has_param {
+            elem_ty = exp_elem
+        }
+        let res_ty = if is_exp_slice {
+            if exp_elem_has_param {
+                hir.pool.intern_slice(elem_ty, exp_row.kind == HIR_TY_SLICE_MUT)
+            } else {
+                expected
+            }
+        } else {
+            hir.pool.intern_array(elem_ty, hir_u32(elems.len()))
+        }
         let efl: u16 = if is_exp_slice { HIR_EFLAG_SLICE_LIT } else { HIR_EFLAG_NONE }
         let es = hir.push_extra_vec(elems)
         let eid = hir.alloc_expr(HIR_EXPR_ARRAY_LIT, efl, res_ty, node.span, es, hir_u32(elems.len()), 0, 0)
