@@ -291,12 +291,14 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             let rname = arena.str_at(recv_n.data0)
             if let Some(_loc) = st.lookup_local(rname) {
                 // local variable; fall through to instance method
-            } else if !ctx.global_by_name.contains(rname) && !ctx.type_by_name.contains(rname) {
-                let mut qbase = rname
-                if let Some(mapped) = ctx.import_aliases.get(rname) { qbase = mapped }
-                let qfn = qbase + "." + mname
-                if let Some(fid) = ctx.func_by_name.get(qfn) {
-                    return check_resolved_direct_call(arena, stream_opt, hir, ctx, st, node, qfn, fid, meth_targs_ast, a_start, a_len)
+            } else {
+                let has_file_alias = ctx.lookup_import_alias(arena.file_id, rname).is_some()
+                if has_file_alias || (!ctx.global_by_name.contains(rname) && !ctx.type_by_name.contains(rname)) {
+                    let qbase = ctx.resolve_import_alias(arena.file_id, rname)
+                    let qfn = qbase + "." + mname
+                    if let Some(fid) = ctx.func_by_name.get(qfn) {
+                        return check_resolved_direct_call(arena, stream_opt, hir, ctx, st, node, qfn, fid, meth_targs_ast, a_start, a_len)
+                    }
                 }
             }
         }
@@ -772,14 +774,21 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
     }
 
     // 3. Direct function call in `ctx.func_by_name`
-    let mut lookup_fn = direct_name
-    if let Some(mapped) = ctx.import_aliases.get(direct_name) {
-        lookup_fn = mapped
-    }
+    let lookup_fn = ctx.resolve_import_alias(arena.file_id, direct_name)
     if !str_eq(lookup_fn, "") {
         let mut opt_fid = ctx.func_by_name.get(lookup_fn)
         if opt_fid.is_none() && !str_eq(lookup_fn, direct_name) {
-            opt_fid = ctx.func_by_name.get(direct_name)
+            let short_fn = hir_last_dot_segment(lookup_fn)
+            if !str_eq(short_fn, lookup_fn) {
+                if let Some(sfid) = ctx.func_by_name.get(short_fn) {
+                    if !hir.funcs.index_get(hir_i64(sfid)).is_imported {
+                        opt_fid = Some(sfid)
+                    }
+                }
+            }
+            if opt_fid.is_none() {
+                opt_fid = ctx.func_by_name.get(direct_name)
+            }
         }
         if let Some(fid) = opt_fid {
             return check_resolved_direct_call(arena, stream_opt, hir, ctx, st, node, direct_name, fid, explicit_targs_ast, a_start, a_len)
