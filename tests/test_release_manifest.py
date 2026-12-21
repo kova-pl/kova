@@ -413,6 +413,32 @@ class ManifestTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("forbidden non-whitelist member", result.stderr)
 
+    def test_runtime_and_index_sdk_members_allow_only_documented_extensions(self):
+        allowed = {
+            "{root}/runtime/std/runtime.kova": b"package runtime.std\n",
+            "{root}/runtime/abi/runtime.def": b"runtime\n",
+            "{root}/runtime/web/loader.mjs": b"export {}\n",
+            "{root}/index/std.json": b"{}\n",
+            "{root}/index/std.index": b"index\n",
+            "{root}/index/std.txt": b"index\n",
+            "{root}/index/std.kova": b"package index.std\n",
+        }
+        self.reset(extra=allowed)
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_runtime_and_index_sdk_members_reject_undocumented_extensions(self):
+        for bad_member in (
+            "{root}/runtime/native/rt_core.c",
+            "{root}/runtime/extra.bin",
+            "{root}/index/extra.bin",
+        ):
+            with self.subTest(member=bad_member):
+                self.reset(extra={bad_member: b"forbidden"})
+                result = self.publish()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("forbidden non-whitelist member", result.stderr)
+
     def test_invalid_bundles_and_legacy_binaries_never_write_a_manifest(self):
         def rejected(error, *, options=None, mutate=None, **publish):
             self.reset(**(options or {}))
