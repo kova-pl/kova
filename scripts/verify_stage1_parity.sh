@@ -20,7 +20,7 @@ shift
 gate=step12
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=golden|--gate=v1|--gate=v05|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=fmt|--gate=stdlib-batteries)
+        --gate=step12|--gate=all|--gate=zerokir|--gate=golden|--gate=v1|--gate=v05|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=fmt|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         *) usage >&2; exit 2 ;;
@@ -66,22 +66,20 @@ trap 'exit 143' TERM
 cd -- "$work_dir"
 
 primary_diagnostic() {
-    awk '
-        /^error\[E[0-9]+\]:/ {
-            if (code != "") exit
-            code = substr($0, 7, index($0, "]") - 7)
-            next
-        }
-        code != "" && /^  --> .*\.kova:[1-9][0-9]*:[1-9][0-9]*$/ {
-            print code
-            exit
-        }
-        /\.kova:[1-9][0-9]*:[1-9][0-9]*: error\[E[0-9]+\]:/ {
-            match($0, /: error\[E[0-9]+\]:/)
-            print substr($0, RSTART + 8, RLENGTH - 10)
-            exit
-        }
-    ' "$1"
+    python3 - "$1" <<'PYJSON'
+import json
+import sys
+from pathlib import Path
+
+for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    try:
+        item = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if isinstance(item, dict) and item.get("code", "").startswith("E"):
+        print(item["code"])
+        break
+PYJSON
 }
 
 verify_marked_diagnostics() {
@@ -127,7 +125,24 @@ verify_stage1() {
     local skip_status=${6:-} compiler_flag=${7:-}
     local diagnostic_text=${8:-} marked_diagnostics=${9:-false}
     local label="${source#"$root_dir"/}" status=0 failed=0 primary
-    local command_line=("$stage1" "$command" "$source")
+    local run_source=$source
+    # Direct package-app fixtures must be checked alone. Kova resolves sibling
+    # files in a package directory, so running one negative fixture in the
+    # source tree merges all of the other package-app fixtures into the same
+    # compilation unit and hides the intended diagnostic.
+    if [[ $source == "$fixtures"/*.kova ]] && grep -Eq '^[[:space:]]*package[[:space:]]+app([[:space:]]|$)' "$source"; then
+        local isolated_dir="$work_dir/isolated/${source##*/}"
+        mkdir -p -- "$isolated_dir"
+        run_source="$isolated_dir/${source##*/}"
+        cp -- "$source" "$run_source"
+        if [[ -f ${source%.kova}.stdout ]]; then
+            cp -- "${source%.kova}.stdout" "${run_source%.kova}.stdout"
+        fi
+    fi
+    local command_line=("$stage1" "$command" "$run_source")
+    if [[ $command == check ]]; then
+        command_line+=(--format=agent)
+    fi
     if [[ -n $compiler_flag ]]; then
         label="$label ($compiler_flag)"
         command_line+=("$compiler_flag")
@@ -153,7 +168,11 @@ verify_stage1() {
         printf '  Stage-1 exit %d, expected %d\n' "$status" "$expected" >&2
         failed=1
     elif ((expected != 0)) && [[ -n $expected_code ]]; then
-        primary=$(primary_diagnostic stage1.stderr)
+        if [[ $command == check ]]; then
+            primary=$(primary_diagnostic stage1.stdout)
+        else
+            primary=$(primary_diagnostic stage1.stderr)
+        fi
         if [[ -z $primary || ( $expected_code != any && $primary != "$expected_code" ) ]]; then
             printf '  Stage-1 primary diagnostic %s, expected %s with a source span\n' \
                 "${primary:-missing}" "${expected_code/any/an error}" >&2
@@ -165,7 +184,7 @@ verify_stage1() {
         failed=1
     fi
 
-    if [[ -n $diagnostic_text ]] && ! grep -Fq -- "$diagnostic_text" stage1.stderr; then
+    if [[ -n $diagnostic_text ]] && ! grep -Fq -- "$diagnostic_text" stage1.stdout stage1.stderr; then
         printf '  Expected diagnostic text: %s\n' "$diagnostic_text" >&2
         failed=1
     fi
@@ -1204,7 +1223,53 @@ verify_v05_breaking_syntax() {
     verify check "$fixtures/v05_neg_sync_lock_guard_suspend_e0975.kova" 1 E0975
 }
 
+verify_zerokir() {
+    # This is the active Zero-KIR Stage-1 suite. Legacy v1 fixtures remain in
+    # --gate=all for parity tracking and are intentionally excluded here.
+    verify_fmt
+
+    local source
+    for source in \
+        "$fixtures/v05_pos_bind_readonly_projection.kova" \
+        "$fixtures/v05_pos_effect_multi_cb_and_build_profile.kova" \
+        "$fixtures/v05_pos_bmeta_three_layer_invalidation.kova" \
+        "$fixtures/v05_pos_wave2_obs_wait_envelope.kova" \
+        "$fixtures/v05_pos_std_prod_primitives.kova" \
+        "$fixtures/v05_pos_obs_p0_gates_linux.kova" \
+        "$fixtures/v05_pos_db_chaos_dst_gates.kova"; do
+        verify run "$source" 0
+    done
+    for source in \
+        "$fixtures/pos_context_mem.kova" \
+        "$fixtures/pos_defer_order.kova" \
+        "$fixtures/pos_enum_match.kova" \
+        "$fixtures/pos_for_iflet.kova" \
+        "$fixtures/pos_import_diamond/main.kova"; do
+        verify run "$source" 0
+    done
+    verify run "$examples/hello.kova" 0
+    verify run "$examples/ffi_demo.kova" 0
+    verify test "$examples/test_suite_demo.kova" 0
+
+    verify check "$fixtures/rfc2_pos_lazy_type.kova" 0
+    verify run "$fixtures/rfc2_context_identity.kova" 0
+    verify check "$root_dir/tests/fail/bad_syntax.kova" 1 E0120
+    verify check "$root_dir/tests/fail/unhandled_result.kova" 1 E0203
+    verify check "$fixtures/neg_sema_immut.kova" 1 E0203
+    verify check "$fixtures/neg_sema_type.kova" 1 E0202
+    verify check "$fixtures/neg_sema_undef.kova" 1 E0200
+    verify check "$fixtures/neg_struct_bad_field.kova" 1 E0204
+    verify check "$fixtures/neg_v1_legacy_error_union.kova" 1 E0121
+
+    mkdir -- 'path with spaces'
+    cp -- "$examples/hello.kova" "$examples/test_suite_demo.kova" 'path with spaces/'
+    verify check 'path with spaces/hello.kova' 0
+    verify run 'path with spaces/hello.kova' 0
+    verify test 'path with spaces/test_suite_demo.kova' 0
+}
+
 case "$gate" in
+    zerokir) verify_zerokir ;;
     issue3) verify_issue3 ;;
     issue4) verify_issue4 ;;
     issue5) verify_issue5 ;;

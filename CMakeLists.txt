@@ -1209,9 +1209,6 @@ elseif(NOT KEEL_PREBUILT_RUNTIME_DIR)
     add_library(keel_crypto_rt STATIC "${_keel_crypto_compat_source}")
     keel_enable_warnings(keel_crypto_rt)
 endif()
-if(WIN32 AND TARGET keel_crypto_rt)
-    target_link_libraries(keel_crypto_rt INTERFACE crypt32)
-endif()
 foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt)
     target_include_directories(${runtime_archive} PUBLIC runtime/abi/include)
 endforeach()
@@ -1259,16 +1256,7 @@ if(NOT MSVC)
 endif()
 add_library(keel_rt_obs_stub STATIC runtime/native/rt_obs_stub.c ${kova_obs_sources})
 if(WIN32)
-    target_link_libraries(keel_rt PUBLIC advapi32)
-    target_link_libraries(keel_rt_obs_stub PUBLIC advapi32)
-endif()
-if(WIN32)
     target_sources(keel_rt_obs_stub PRIVATE runtime/native/rt_obs_uds_windows.c)
-    # The portable seed still imports the COFF UDS fallback. Keep its input
-    # upstream of the compiler that produces the native observation object.
-    add_library(keel_rt_obs_uds STATIC runtime/native/rt_obs_uds_windows.c)
-    target_include_directories(keel_rt_obs_uds PRIVATE runtime/abi/include)
-    keel_enable_warnings(keel_rt_obs_uds)
 endif()
 target_include_directories(keel_rt_obs_stub PUBLIC runtime/abi/include)
 set_target_properties(keel_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -1280,7 +1268,22 @@ endif()
 endif()
 
 if(WIN32)
-    set(_keel_rt_system_libraries ws2_32 bcrypt synchronization)
+    # The portable seed still imports the COFF UDS fallback. Define this target
+    # outside the runtime cache-miss block so cache hits can link it as well.
+    add_library(keel_rt_obs_uds STATIC runtime/native/rt_obs_uds_windows.c)
+    target_include_directories(keel_rt_obs_uds PRIVATE runtime/abi/include)
+    keel_enable_warnings(keel_rt_obs_uds)
+    target_link_libraries(keel_rt_obs_uds PUBLIC advapi32)
+endif()
+
+if(WIN32)
+    set(_keel_rt_system_libraries ws2_32 bcrypt synchronization advapi32 crypt32 user32)
+    if(TARGET keel_crypto_rt)
+        target_link_libraries(keel_crypto_rt INTERFACE crypt32 user32 advapi32)
+    endif()
+    if(TARGET keel_rt_obs_stub)
+        target_link_libraries(keel_rt_obs_stub ${_keel_runtime_link_scope} advapi32)
+    endif()
 else()
     find_package(Threads REQUIRED)
     set(_keel_rt_system_libraries Threads::Threads ${CMAKE_DL_LIBS})
@@ -2126,7 +2129,8 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core
             "$<IF:${_keel_win_crt_static},libcmt,msvcrt>${_keel_win_crt_suffix}.lib"
             "$<${_keel_win_crt_static}:lib>vcruntime${_keel_win_crt_suffix}.lib"
             "$<${_keel_win_crt_static}:lib>ucrt${_keel_win_crt_suffix}.lib"
-            legacy_stdio_definitions.lib kernel32.lib ws2_32.lib bcrypt.lib synchronization.lib)
+            legacy_stdio_definitions.lib kernel32.lib ws2_32.lib bcrypt.lib synchronization.lib
+            advapi32.lib crypt32.lib user32.lib)
     else()
         if(KOVA_STATIC_TOOLCHAIN)
             set(_keel_seed_crt_dir "${KOVA_MUSL_SYSROOT}/lib")
@@ -2334,6 +2338,17 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP OR (_keel_compiler_only AND NOT KOVA_BOOTSTRAP
     keel_enable_warnings(keel_seed_context_compat)
     set(_keel_seed_context_lib "$<TARGET_FILE:keel_seed_context_compat>")
     set(_keel_seed_context_option "--link-lib=${_keel_seed_context_lib}")
+
+    set(_keel_seed_rt_core_source "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_rt_core_compat.c")
+    add_library(keel_seed_rt_core_compat STATIC "${_keel_seed_rt_core_source}")
+    set_target_properties(keel_seed_rt_core_compat PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    target_compile_options(keel_seed_rt_core_compat PRIVATE ${_keel_rt_atomic_flags})
+    if(MSVC)
+        target_compile_options(keel_seed_rt_core_compat PRIVATE /experimental:c11atomics)
+    endif()
+    keel_enable_warnings(keel_seed_rt_core_compat)
+    set(_keel_seed_rt_core_lib "$<TARGET_FILE:keel_seed_rt_core_compat>")
+    set(_keel_seed_rt_core_option "--link-lib=${_keel_seed_rt_core_lib}")
 endif()
 set(_keel_bootstrap_std_dir "${CMAKE_CURRENT_SOURCE_DIR}/std")
 set(_keel_bootstrap_source_root "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -2445,9 +2460,9 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
                 --opt=2 --
                 ${_keel_seed_link_before} "${_keel_seed_obj}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
                 ${_keel_seed_mem_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs}
-                "${_keel_seed_context_lib}"
+                "${_keel_seed_context_lib}" "${_keel_seed_rt_core_lib}"
                 "@${_keel_bootstrap_link_rsp}" "${_keel_seed_link_after}"
-        DEPENDS kova-seed-boot "${_keel_seed_context_lib}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
+        DEPENDS kova-seed-boot "${_keel_seed_context_lib}" "${_keel_seed_rt_core_lib}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
                 ${_keel_seed_mem_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs}
                 "${KEEL_BOOTSTRAP_SEED}" "${KOVA_BOOTSTRAP_SEED_MANIFEST}" "${_kova_seed_fetcher}"
                 "${_keel_bootstrap_link_rsp}" ${_keel_seed_dll}
@@ -2469,12 +2484,12 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             "$<$<CONFIG:Debug>:KEEL_CGU_JOBS=1>"
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
         COMPILE ${_keel_stage1_bootstrap_command} build "${_keel_bootstrap_entry}"
-            --self-link ${_keel_seed_context_option}
+            --self-link ${_keel_seed_context_option} ${_keel_seed_rt_core_option}
             "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
-        LINK_INPUTS ${_keel_seed_context_lib} ${_keel_seed_fs_cache_inputs}
+        LINK_INPUTS ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib} ${_keel_seed_fs_cache_inputs}
             "$<$<PLATFORM_ID:Windows>:${_keel_seed_sched_inputs}>"
         DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_bootstrap_link_rsp}" ${_keel_stage1_dll}
-                ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib})
+                ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib})
 else()
 add_custom_command(
     OUTPUT "${_keel_stage1_exe}"
@@ -2487,13 +2502,13 @@ add_custom_command(
             ${_keel_stage1_bootstrap_command}
             build "${_keel_bootstrap_entry}"
             -o "${_keel_stage1_exe}"
-            --self-link ${_keel_seed_context_option}
+            --self-link ${_keel_seed_context_option} ${_keel_seed_rt_core_option}
             "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
             ${_keel_bootstrap_depfile_arg}
     ${_keel_bootstrap_rewrite}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS ${_keel_stage1_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
-            ${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll} ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib}
+            ${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll} ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib}
     ${_keel_bootstrap_depfile_keyword}
     VERBATIM
     COMMENT "${_keel_stage1_bootstrap_message}"
@@ -2922,7 +2937,7 @@ if(TARGET keel_bootstrap_wait_core)
     # The relink reuses the object produced by the legacy bootstrap compiler.
     keel_link_stage1("${_keel_stage1_exe}" kova OPTIMIZED BOOTSTRAP_OBJECT LINK_RUNTIME_CORE
         RELINK_OBJECT "${_keel_stage1_dir}/kova.o"
-        LINK_INPUTS ${_keel_seed_context_lib})
+        LINK_INPUTS)
 endif()
 add_dependencies(kova kova_rt_core)
 
@@ -3123,6 +3138,8 @@ enable_testing()
 option(KOVA_ENABLE_LEGACY_KIR_CTESTS "Enable pre-Zero-KIR legacy CTest suites and stage1-tests harness" OFF)
 add_test(NAME kova_rt_abi_parity_checker
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_check_rt_abi_parity.py")
+add_test(NAME kova_coff_comdat_scope
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_coff_comdat_scope.py")
 if(TARGET keel_llvm_bridge)
     add_executable(kova_llvm_bridge_abi_tests tests/test_llvm_bridge_abi.c)
     if(APPLE AND (KEEL_SHARED_LLVM_BRIDGE OR KEEL_LAZY_LLVM_BRIDGE))
@@ -3368,7 +3385,7 @@ add_test(NAME kova_stage1_diag_type_name_stdin_test
 set_tests_properties(kova_stage1_kir_post_emit_verify_test kova_stage1_diag_type_name_stdin_test
     PROPERTIES TIMEOUT 660)
 
-foreach(_fixture IN ITEMS v1_p0_hir_selfcheck obs_agent_stream_test win64_path_view_test win64_managed_ref_test wasm_evidence_ranges_test)
+foreach(_fixture IN ITEMS v1_p0_hir_selfcheck obs_agent_stream_test win64_path_view_test win64_managed_ref_test wasm_evidence_ranges_test r16_windows_hir_field_lookup r17_windows_hir_field_metadata r18_windows_path_dedup)
     keel_source_path(_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/${_fixture}")
     get_filename_component(_source_name "${_source}" NAME)
     add_test(NAME kova_stage1_${_fixture}
@@ -4764,6 +4781,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_llvm_zero_ll_stage23_bootstrap
         kova_rt_abi_parity_checker
         kova_llvm_bridge_worker_cache
+        kova_llvm_bridge_abi_tests
         kova_stage2_no_stage0
         kova_diagnostic_registry
         kova_std_http_wire_demo
