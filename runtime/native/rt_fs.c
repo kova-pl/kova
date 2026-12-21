@@ -380,7 +380,7 @@ static keel_io_err_t osfs_remove_tree(const struct keel_osfs_root* root, int64_t
                 status = KEEL_IO_PERMISSION_DENIED;
                 break;
             }
-            int64_t child_fd = keel_pal_fs_open_child(dir_fd, name, PAL_FS_DIR);
+            int64_t child_fd = keel_pal_fs_open_child(dir_fd, name, PAL_FS_DIR | PAL_FS_READ);
             if (child_fd < 0) {
                 status = (keel_io_err_t)(-child_fd);
                 break;
@@ -446,7 +446,7 @@ int64_t kova_rt_fs_os_remove_all(int64_t fs, const char* path) {
             if (info.device != handle->root->device) {
                 status = KEEL_IO_PERMISSION_DENIED;
             } else {
-                int64_t dir_fd = keel_pal_fs_open_child(parent, leaf, PAL_FS_DIR);
+                int64_t dir_fd = keel_pal_fs_open_child(parent, leaf, PAL_FS_DIR | PAL_FS_READ);
                 if (dir_fd < 0) {
                     status = (keel_io_err_t)(-dir_fd);
                 } else {

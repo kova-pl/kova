@@ -35,6 +35,7 @@ import kova_query_graph
 import kova_query_model
 import kova_query_scan
 import kova_std_sysroot
+import dev_cache.lazy_dwarf_link.{lazy_dwarf_cgu_mode}
 import llvm_ir_lower
 import llvm_lower_cgu
 import llvm_lower_link
@@ -61,6 +62,7 @@ import stage1.storage.command.{domain_command}
 import std.process.{Cmd, env_get}
 import std.task.native.{WorkerScope, native_workers, work_cancel, work_next}
 import std.text.{copy_string, ends_with, starts_with}
+import runtime_abi.{host_path_basename}
 
 extern "C" fn kova_obs_emit(event_kind: u16, flags: u16, task_id: u32, loc_id: u32, arg0: u64, arg1: u64) -> void
 extern "C" fn kova_obs_mono_ns() -> u64
@@ -209,9 +211,17 @@ fn qbuild_resolve_direct_triple(target_triple: String) -> String {
     return direct_host_default_triple(host_os(), host_arch())
 }
 
+fn qbuild_want_split_dwarf(cfg: QbuildBackendConfig) -> bool {
+    let triple = qbuild_resolve_direct_triple(cfg.target_triple)
+    return cfg.opt_level == 0 && unsafe { keel_rt_host_os() } == "linux" &&
+        !starts_with(triple, "wasm") && !contains(triple, "-windows-") && !contains(triple, "-apple-") &&
+        lazy_dwarf_cgu_mode(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) == "split-dwarf"
+}
+
 fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest: String,
                               shard_id: u32, shard_count: i64, is_entry: bool,
                               shard_fn_digest: u64, is_pruned: bool) -> String {
+    let split_dwarf = qbuild_want_split_dwarf(cfg)
     return blake3_hex(
         "kova-m31-obj-v6\n" + cfg.codegen_mode + "\n" + pkg_name + "\n" + digest +
         "\nshard=" + i64_text(qdb_i64(shard_id)) + "/" + i64_text(shard_count) +
@@ -224,6 +234,7 @@ fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest
         "\nself=" + (if cfg.self_link { "1" } else { "0" }) +
         "\nrsym=" + (if cfg.release_symbols { "1" } else { "0" }) +
         "\nbackend=" + qbuild_direct_tag(cfg) +
+        "\nsplit-dwarf=" + (if split_dwarf { "1" } else { "0" }) +
         "\npruned=" + (if is_pruned { "1\nfns=" + query_u64_hex(shard_fn_digest) } else { "0" })
     )
 }
@@ -287,6 +298,15 @@ fn qbuild_cas_rel_obj(key: String, mono: bool) -> String {
     return (if mono { "m22-mono/" } else { "m22-obj/" }) + str_slice(key, 0, 2) + "/" + key + ".o"
 }
 
+fn qbuild_cached_object_valid(path: String, want_split_dwarf: bool) -> bool {
+    if !scan_file_exists(path) || unsafe { keel_rt_host_file_size(path) } <= 0 { return false }
+    if want_split_dwarf {
+        let dwo = path + ".dwo"
+        return scan_file_exists(dwo) && unsafe { keel_rt_host_file_size(dwo) } > 0
+    }
+    return true
+}
+
 pub fn qbuild_patch_object(blob: DomainBytes, shard_fns: DomainVec[u32]) -> Result[ObjUnit, String] {
     let unit = emit_patch_impl_only(lil_bytes_addr(blob), blob.len(), shard_fns) catch e { return Err(e.message()) }
     return Ok(unit)
@@ -327,10 +347,11 @@ pub fn qbuild_publish_patch(previous: HotSnapshot, blob: DomainBytes, slots: Dom
 fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
                                 out_obj_path: String) -> Result[void, String] {
+    let want_split_dwarf = qbuild_want_split_dwarf(cfg)
     let direct_mode = qbuild_direct_mode(cfg)
     let legacy_spawn = str_eq(cfg.coro_mode, "stackless")
     let direct_trace = unsafe { keel_env_get("KOVA_DIRECT_TRACE") } == "1" || unsafe { keel_env_get("KOVA_CGU_TIMINGS") } == "1"
-    if direct_mode != DirectMode.Off {
+    if direct_mode != DirectMode.Off && (!want_split_dwarf || direct_mode == DirectMode.DirectStrict) {
         let eff_triple = qbuild_resolve_direct_triple(cfg.target_triple)
         if cfg.opt_level != 0 || cfg.sanitizer != 0 ||
             cfg.shared || !direct_supported_target(eff_triple) {
@@ -377,11 +398,15 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
     }
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
-    let backend_opts = LilBackendOptions {
+    let mut backend_opts = LilBackendOptions {
         target: cfg.target_triple, opt_level: cfg.opt_level, sanitizer: cfg.sanitizer,
         package_object: !is_entry, self_link: cfg.self_link, obs_mode: cfg.obs_mode,
         export_only: cfg.export_only, release_symbols: cfg.release_symbols,
         direct_backend: cfg.direct_backend,
+    }
+    if want_split_dwarf {
+        backend_opts.split_dwarf_name = host_path_basename(out_obj_path) + ".dwo"
+        backend_opts.split_dwarf_output = out_obj_path + ".dwo"
     }
     let cgu = lil_cgu_open(backend_opts, true, storage)?
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
@@ -505,7 +530,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
             let full_obj = host_path_join(cfg.cache_root, rel)
             if let Ok(cas) = build_cas_open(cfg.cache_root) {
                 defer build_cas_close(cas)
-                if cas.fs.is_file(rel) && unsafe { keel_rt_host_file_size(full_obj) } > 0 {
+                if cas.fs.is_file(rel) && qbuild_cached_object_valid(full_obj, qbuild_want_split_dwarf(cfg)) {
                     cas.fs.touch_cache_hit(rel)
                     cas_hits += 1
                     stored_path = full_obj
@@ -516,23 +541,38 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
                     let tmp_obj = host_path_join(scratch, "cgu.o")
                     let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj, key)
                     if let Err(emsg) = emitted {
-                        unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+                        unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
                         handles.destroy()
                         return Err(emsg)
                     }
                     let obj_bytes = qbuild_read_file_bytes(tmp_obj) catch rerr {
-                        unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+                        unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
                         handles.destroy()
                         return Err(rerr)
                     }
-                    unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+                    let dwo_bytes: Option[DomainBytes] = if qbuild_want_split_dwarf(cfg) {
+                        Some(qbuild_read_file_bytes(tmp_obj + ".dwo") catch rerr {
+                            obj_bytes.drop()
+                            unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
+                            handles.destroy()
+                            return Err(rerr)
+                        })
+                    } else { None }
+                    unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
                     let _dig = build_cas_put(cas, obj_bytes) catch perr {
                         obj_bytes.drop(); handles.destroy(); return Err(perr)
                     }
                     cas.fs.publish_cache_file(rel, obj_bytes) catch perr {
+                        if let Some(dwo) = dwo_bytes { dwo.drop() }
                         obj_bytes.drop(); handles.destroy(); return Err("cannot publish cached object: " + perr)
                     }
                     obj_bytes.drop()
+                    if let Some(dwo) = dwo_bytes {
+                        cas.fs.publish_cache_file(rel + ".dwo", dwo) catch perr {
+                            dwo.drop(); handles.destroy(); return Err("cannot publish split DWARF sidecar: " + perr)
+                        }
+                        dwo.drop()
+                    }
                     stored_path = full_obj
                 }
             }
@@ -608,6 +648,7 @@ fn qbuild_lower_pkg_cb(ctx: i64, in_ptr: *const DagBackendLowerInput, out_ptr: *
 // ── Package Discovery, DAG Registration & Cycle Detection ─────────────────────
 
 fn qbuild_register_file_from_disk(db: QueryDb, path: String) -> Result[(u32, String), String] {
+    let path = scan_normalize_path(path)
     if let Some(existing_fid) = db.file_by_path.get(path) {
         let _changed = db.refresh_file_from_disk(existing_fid)?
         return Ok((existing_fid, db.files.index_get(qdb_i64(existing_fid)).content))
@@ -677,7 +718,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
     let roots = scan_discover_search_roots(target_input, compiler_exe)
     defer roots.destroy()
 
-    let entry_abs = copy_string(roots.entry_file)
+    let entry_abs = scan_normalize_path(roots.entry_file)
     if str_eq(entry_abs, "") || !scan_file_exists(entry_abs) {
         return Err("cannot locate entry .kova file for '" + target_input + "'")
     }
@@ -703,7 +744,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
     let mut entry_pkg_name = ""
     let mut q_head: i64 = 0
     while q_head < queue.len() {
-        let cur_path = queue.index_get(q_head)
+        let cur_path = scan_normalize_path(queue.index_get(q_head))
         q_head += 1
         let (fid, content) = qbuild_register_file_from_disk(db, cur_path)?
         let hdr = scan_package_imports_detailed(content)
@@ -724,7 +765,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
                 }
                 let mut si: i64 = 0
                 while si < sibs.len() {
-                    let spath = copy_string(sibs.index_get(si))
+                    let spath = scan_normalize_path(sibs.index_get(si))
                     si += 1
                     if !visited.contains(spath) { let _ = visited.insert(spath, true); queue.push(spath) }
                 }
@@ -737,7 +778,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
                     scan_collect_pkg_siblings(cur_path, pname, include_tests, sibs)
                     let mut si: i64 = 0
                     while si < sibs.len() {
-                        let spath = copy_string(sibs.index_get(si))
+                        let spath = scan_normalize_path(sibs.index_get(si))
                         si += 1
                         if !visited.contains(spath) { let _ = visited.insert(spath, true); queue.push(spath) }
                     }
@@ -763,15 +804,26 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
             ii += 1
             if !vec_contains_str(drec.imports, imp) { drec.imports.push(imp) }
             let imp_key = copy_string(pname + "\n" + imp)
-            let resolved_files = DomainVec[String].with_capacity(4)
+            let mut resolved_files = DomainVec[String].with_capacity(4)
             defer resolved_files.destroy()
             let cur_dir = scan_path_dirname(cur_path)
-            let resolved = scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
+            let same_package = scan_resolve_same_package_import(imp, cur_dir, pname, include_tests, resolved_files)
+            let resolved = same_package || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
+            let mut ri: i64 = 0
+            while ri < resolved_files.len() {
+                resolved_files.index_set(ri, scan_normalize_path(resolved_files.index_get(ri)))
+                ri += 1
+            }
             if !resolved {
                 let header = scan_path_join(cur_dir, imp + ".bmeta")
                 if scan_file_exists(header) { resolved_files.push(header) }
             }
             if resolved || resolved_files.len() > 0 {
+                if same_package && resolved_files.len() > 0 && !import_file_map.contains(imp_key) {
+                    // Preserve the same-package decision for the later package
+                    // edge pass, which otherwise falls back to a leaf alias.
+                    let _ = import_file_map.insert(imp_key, copy_string(resolved_files.index_get(0)))
+                }
                 let mut handled_std = false
                 if std_prune_enabled && resolved && resolved_files.len() > 0 {
                     let first_file = resolved_files.index_get(0)
@@ -796,7 +848,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
                             }
                             let mut di: i64 = 0
                             while di < demanded.len() {
-                                let dpath = copy_string(demanded.index_get(di))
+                                let dpath = scan_normalize_path(demanded.index_get(di))
                                 di += 1
                                 if !visited.contains(dpath) { let _ = visited.insert(dpath, true); queue.push(dpath) }
                             }
@@ -806,7 +858,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
                 if !handled_std {
                     let mut rfi: i64 = 0
                     while rfi < resolved_files.len() {
-                        let rcopy = copy_string(resolved_files.index_get(rfi))
+                        let rcopy = scan_normalize_path(resolved_files.index_get(rfi))
                         if rfi == 0 && !import_file_map.contains(imp_key) { let _ = import_file_map.insert(imp_key, rcopy) }
                         if !visited.contains(rcopy) { let _ = visited.insert(rcopy, true); queue.push(rcopy) }
                         rfi += 1
@@ -816,7 +868,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
                 let existing_pkg = db.pkgs.index_get(qdb_i64(existing_pid))
                 let mut efi: i64 = 0
                 while efi < existing_pkg.file_ids.len() {
-                    let epath = db.files.index_get(qdb_i64(existing_pkg.file_ids.index_get(efi))).path
+                    let epath = scan_normalize_path(db.files.index_get(qdb_i64(existing_pkg.file_ids.index_get(efi))).path)
                     efi += 1
                     if !starts_with(epath, "<sysroot>:") && !visited.contains(epath) {
                         let _ = visited.insert(epath, true)
@@ -1368,7 +1420,25 @@ fn qbuild_merge_relocatable_obj(objects: DomainVec[String], output: String, targ
     }
     let env = DomainVec[HpsEnvironment].new()
     defer env.drop()
-    let mut ld_prog = if is_wasm { "/usr/bin/env" } else if is_mac { "/usr/bin/ld" } else { "ld" }
+    let mut ld_prog = if is_wasm { "/usr/bin/env" } else if is_mac { "/usr/bin/ld" } else { "" }
+    if !is_wasm && !is_mac && host_os() != "windows" {
+        let dirs = domain_split(unsafe { keel_env_get("PATH") }, ":")
+        defer dirs.drop()
+        for dir in dirs {
+            let base = if dir == "" { "." } else { dir }
+            let candidate = host_path_join(base, "ld")
+            if scan_file_exists(candidate) { ld_prog = candidate; break }
+        }
+        if ld_prog == "" {
+            for dir in dirs {
+                let base = if dir == "" { "." } else { dir }
+                let candidate = host_path_join(base, "ld.lld")
+                if scan_file_exists(candidate) { ld_prog = candidate; break }
+            }
+        }
+        if ld_prog == "" && scan_file_exists("/usr/bin/ld") { ld_prog = "/usr/bin/ld" }
+        if ld_prog == "" { return Err("ld or ld.lld not found on PATH") }
+    }
     if win_wasm {
         // hps_run takes an executable path. Windows has no /usr/bin/env.
         let dirs = domain_split(unsafe { keel_env_get("PATH") }, ";")
@@ -1557,7 +1627,7 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask)
         let full_obj = host_path_join(cfg.cache_root, rel)
         if let Ok(cas) = build_cas_open(cfg.cache_root) {
             defer build_cas_close(cas)
-            if cas.fs.is_file(rel) && unsafe { keel_rt_host_file_size(full_obj) } > 0 {
+            if cas.fs.is_file(rel) && qbuild_cached_object_valid(full_obj, qbuild_want_split_dwarf(cfg)) {
                 cas.fs.touch_cache_hit(rel)
                 return Ok(full_obj)
             }
@@ -1566,21 +1636,35 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask)
             let tmp_obj = host_path_join(scratch, "cgu.o")
             let emitted = qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, tmp_obj)
             if let Err(emsg) = emitted {
-                unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+                unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
                 return Err(emsg)
             }
             let obj_bytes = qbuild_read_file_bytes(tmp_obj) catch rerr {
-                unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+                unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
                 return Err(rerr)
             }
-            unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+            let dwo_bytes: Option[DomainBytes] = if qbuild_want_split_dwarf(cfg) {
+                Some(qbuild_read_file_bytes(tmp_obj + ".dwo") catch rerr {
+                    obj_bytes.drop()
+                    unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
+                    return Err(rerr)
+                })
+            } else { None }
+            unsafe { keel_remove_file(tmp_obj); keel_remove_file(tmp_obj + ".dwo"); keel_remove_dir(scratch) }
             let _dig = build_cas_put(cas, obj_bytes) catch perr {
                 obj_bytes.drop(); return Err(perr)
             }
             cas.fs.publish_cache_file(rel, obj_bytes) catch perr {
+                if let Some(dwo) = dwo_bytes { dwo.drop() }
                 obj_bytes.drop(); return Err("cannot publish cached object: " + perr)
             }
             obj_bytes.drop()
+            if let Some(dwo) = dwo_bytes {
+                cas.fs.publish_cache_file(rel + ".dwo", dwo) catch perr {
+                    dwo.drop(); return Err("cannot publish split DWARF sidecar: " + perr)
+                }
+                dwo.drop()
+            }
             return Ok(full_obj)
         }
     }
@@ -1895,7 +1979,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
             if use_cas {
                 let rel = qbuild_cas_rel_obj(key, sh.shard_id == QBUILD_MONO_SHARD)
                 let full_obj = host_path_join(cfg.cache_root, rel)
-                if scan_file_exists(full_obj) && unsafe { keel_rt_host_file_size(full_obj) } > 0 {
+                if qbuild_cached_object_valid(full_obj, qbuild_want_split_dwarf(cfg)) {
                     hit_path = full_obj
                 }
             }
@@ -2049,6 +2133,30 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
     println(buf_as_str(out))
 }
 
+fn qbuild_sema_json(db: QueryDb, graph: QbuildGraphInfo, input: String) {
+    let pid = qdb_i64(graph.entry_pkg_id)
+    let exports = db.pkg_exports.index_get(pid)
+    let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    buf_push_str(out, "{\"schema_version\":1,\"files\":[],\"symbols\":[")
+    let mut first = true
+    for f in exports.exports.funcs {
+            if !first { buf_push_str(out, ",") }
+            first = false
+            let name = f.name
+            let qualified = f.pkg_name + "." + name
+            let link = name
+            let ty = f.ret_key
+            buf_push_str(out, "{\"kind\":\"fn\",\"name\":" + bmeta_quote(name) +
+                ",\"qualified_name\":" + bmeta_quote(qualified) +
+                ",\"link_name\":" + bmeta_quote(link) +
+                ",\"type\":" + bmeta_quote(ty) +
+                ",\"is_pub\":true}")
+    }
+    buf_push_str(out, "],\"diagnostics\":[]}")
+    println(buf_as_str(out))
+}
+
 fn qbuild_wire_input(target: String) -> Result[String, String] {
     if scan_file_exists(target) && ends_with(target, ".kova") { return Ok(target) }
     let directory = scan_dir_exists(target)
@@ -2186,6 +2294,16 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let graph = qbuild_discover_graph(db, input, compiler_exe) catch err_msg { return qbuild_err(err_msg) }
     defer graph.destroy()
 
+    // Semantic JSON needs the typed HIR even when the package cache has a
+    // verified export/CBPIR pair. Invalidate the entry export marker so the
+    // DAG performs the frontend pass and retains the HIR for publication.
+    if driver_has_option(plan, "--emit-sema-json") {
+        let mut entry_exports = db.pkg_exports.index_get(qdb_i64(graph.entry_pkg_id))
+        entry_exports.has_exports = false
+        let mut exports = db.pkg_exports
+        exports.index_set(qdb_i64(graph.entry_pkg_id), entry_exports)
+    }
+
     if !str_eq(cas_root, "") { let _ = qbuild_ensure_dir(cas_root) }
     // Concurrent native/Wasm compiles must not replace one another's lazy
     // CBPIR between sidecar validation and object collection.
@@ -2198,7 +2316,24 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let qdb_cache_dir = if cas_root != "" { host_path_join(cas_root, qdb_namespace) } else { "" }
     if !str_eq(qdb_cache_dir, "") { let _ = qbuild_ensure_dir(qdb_cache_dir) }
 
-    let fallback_obj_dir = unsafe { keel_make_temp_dir("kova-m22-fb-") }
+    // Consistent-hash builds must keep Mach-O N_OSO debug-map paths stable
+    // across the stage-2/stage-3 fixed-point build. The random fallback
+    // directory name otherwise changes LC_UUID and the linker-signed image.
+    let deterministic_fallback = unsafe { keel_env_get("KEEL_CGU_MODE") } == "consistent-hash" ||
+        unsafe { keel_env_get("KEEL_KEEP_SELF_LINK_ARCHIVE") } == "1"
+    let fallback_obj_dir = if deterministic_fallback {
+        let tmpdir = unsafe { keel_env_get("TMPDIR") }
+        let tmp = unsafe { keel_env_get("TMP") }
+        let temp = unsafe { keel_env_get("TEMP") }
+        let root = if tmpdir != "" { tmpdir } else if tmp != "" { tmp } else { temp }
+        if root == "" {
+            unsafe { keel_make_temp_dir("kova-m22-fb-") }
+        } else {
+            let key = blake3_hex(output_early)
+            let path = host_path_join(root, "kova-m22-fb-" + key)
+            if scan_dir_exists(path) || hps_create_directory(path) { path } else { "" }
+        }
+    } else { unsafe { keel_make_temp_dir("kova-m22-fb-") } }
     defer {
         if !str_eq(fallback_obj_dir, "") {
             let names = DomainVec[String].new()
@@ -2283,6 +2418,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     }
     let check_json = plan.command == "check" && driver_option(plan, "--format") == Some("json")
     if rep.total_errors > 0 {
+        if driver_has_option(plan, "--emit-sema-json") { qbuild_sema_json(db, graph, input); return 1 }
         if check_json { qbuild_check_json(db, rep, input); return 1 }
         let mut di: i64 = 0
         while di < rep.diagnostics.len() { let _ = stage1_stderr(rep.diagnostics.index_get(di) + "\n"); di += 1 }
@@ -2312,11 +2448,15 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
             }
         }
         if policy_errors > 0 {
-            if check_json { qbuild_check_json(db, rep, input) }
+            if driver_has_option(plan, "--emit-sema-json") {
+                qbuild_sema_json(db, graph, input)
+            } else if check_json { qbuild_check_json(db, rep, input) }
             return 1
         }
     }
-    if check_json { qbuild_check_json(db, rep, input) }
+    if driver_has_option(plan, "--emit-sema-json") {
+        qbuild_sema_json(db, graph, input)
+    } else if check_json { qbuild_check_json(db, rep, input) }
     if need_artifacts && !str_eq(qdb_cache_dir, "") && rep.recomputed_pkgs > 0 {
         let mut fi: i64 = 0
         while fi < rep.pkgs.len() {
@@ -2334,25 +2474,58 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     }
     if plan.command == "check" {
         if emit_llvm {
-            let entry_art = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
-            if !entry_art.has_artifact { return qbuild_err("missing CBPIR artifact for --emit-llvm") }
             let ll_target = LilTarget {
                 kind: if is_wasm_target { 2 } else { 1 },
                 triple: target_triple,
                 data_layout: "",
             }
-            let ll_res = lil_lower_pir_blob_to_ll(entry_art.cbpir_bytes, LilLowerOptions {
-                target: ll_target,
-                entry: !shared && !export_only,
-                line_tables: false,
-                optimized: opt_level > 0,
-                size_level: opt_level,
-                split_dwarf_name: "",
-                export_only: export_only,
-                package_object: false,
-            })
-            if ll_res.diagnostic != "" { return qbuild_err(ll_res.diagnostic) }
-            println(ll_res.ll)
+            let emit_llvm_dir = unsafe { keel_env_get("KOVA_EMIT_LLVM_DIR") }
+            if emit_llvm_dir == "" {
+                let entry_art = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
+                if !entry_art.has_artifact { return qbuild_err("missing CBPIR artifact for --emit-llvm") }
+                let ll_res = lil_lower_pir_blob_to_ll(entry_art.cbpir_bytes, LilLowerOptions {
+                    target: ll_target,
+                    entry: !shared && !export_only,
+                    line_tables: false,
+                    optimized: opt_level > 0,
+                    size_level: opt_level,
+                    split_dwarf_name: "",
+                    export_only: export_only,
+                    package_object: false,
+                })
+                if ll_res.diagnostic != "" { return qbuild_err(ll_res.diagnostic) }
+                println(ll_res.ll)
+            } else {
+                if !qbuild_ensure_dir(emit_llvm_dir) { return qbuild_err("cannot create LLVM emission directory") }
+                let emit_bootstrap_runtime = unsafe { keel_env_get("KOVA_BOOTSTRAP_WITHOUT_RT_CORE") } == "1"
+                let mut package_index: i64 = 0
+                let mut ti: i64 = 0
+                while ti < graph.topo_order.len() {
+                    let pid = graph.topo_order.index_get(ti)
+                    ti += 1
+                    if !vec_contains_u32(graph.user_pkg_ids, pid) && !emit_bootstrap_runtime { continue }
+                    let package_art = db.pkg_artifacts.index_get(qdb_i64(pid))
+                    if !package_art.has_artifact { return qbuild_err("missing CBPIR artifact for package LLVM emission") }
+                    let ll_res = lil_lower_pir_blob_to_ll(package_art.cbpir_bytes, LilLowerOptions {
+                        target: ll_target,
+                        entry: pid == graph.entry_pkg_id,
+                        line_tables: false,
+                        optimized: opt_level > 0,
+                        size_level: opt_level,
+                        split_dwarf_name: "",
+                        export_only: export_only,
+                        package_object: pid != graph.entry_pkg_id,
+                    })
+                    if ll_res.diagnostic != "" { return qbuild_err(ll_res.diagnostic) }
+                    let index_text = i64_text(package_index)
+                    let padded_index = if package_index < 10 { "000" + index_text } else if package_index < 100 { "00" + index_text } else if package_index < 1000 { "0" + index_text } else { index_text }
+                    let output_path = host_path_join(emit_llvm_dir, "pkg_" + padded_index + ".ll")
+                    let output_bytes = DomainBytes.from_str(ll_res.ll) catch { return qbuild_err("cannot allocate LLVM package output") }
+                    qbuild_write_file_bytes(output_path, output_bytes) catch werr { output_bytes.drop(); return qbuild_err(werr) }
+                    output_bytes.drop()
+                    package_index += 1
+                }
+            }
         }
         if inspect || metadata {
             let pid = qdb_i64(graph.entry_pkg_id)
@@ -2448,7 +2621,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
             defer kbytes.drop()
             qbuild_write_file_bytes(keep_obj_path, kbytes) catch werr { return qbuild_err(werr) }
         } else {
-            qbuild_link_native(objects, keep_obj_path, 0, backend_opts, roots, hot_reload) catch lerr { return qbuild_err(lerr) }
+            let keep_backend_opts = LilBackendOptions {
+                target: backend_opts.target, opt_level: backend_opts.opt_level, sanitizer: backend_opts.sanitizer,
+                obs_mode: backend_opts.obs_mode, self_link: backend_opts.self_link,
+                release_symbols: backend_opts.release_symbols, libraries: "", global_cache_dir: backend_opts.global_cache_dir,
+                libc_mode: backend_opts.libc_mode, direct_backend: backend_opts.direct_backend,
+            }
+            qbuild_link_native(objects, keep_obj_path, 0, keep_backend_opts, roots, hot_reload) catch lerr { return qbuild_err(lerr) }
         }
     }
     if emit_obj && objects.len() == 1 {
