@@ -421,8 +421,10 @@ void kova_sl_task_cancel_m23(sl_task_view_t* view) {
         ctx->park_cancel_arg = NULL;
         cancel_fn(cancel_arg);
     }
-    if (ctx->is_m23_frame) {
-        (void)keel_sl_trampoline_cancel(ctx);
+    if (!ctx->is_m23_frame) return;
+    if (keel_sl_trampoline_cancel(ctx) == KEEL_POLL_PENDING &&
+        ctx->park_kind == KEEL_SL_PARK_NONE) {
+        ctx->park_kind = KEEL_SL_PARK_YIELD;
     }
 }
 

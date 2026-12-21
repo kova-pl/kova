@@ -14,6 +14,7 @@
  * External Kova Runtime Hooks
  * ============================================================ */
 extern void kova_sl_wait_wake(void* task, int32_t status);
+#define SL_CANCEL_WAKE_STATUS (-1073741824)
 extern void kova_sl_park_link_task(void* task);
 extern void kova_sl_park_unlink_task(void* task);
 extern void kova_sl_note_suspend(void);
@@ -223,6 +224,15 @@ keel_coro_frame_hdr_t* keel_sl_yield_init(keel_task_ctx_t* ctx, void* out) {
     return &f->hdr;
 }
 
+static inline bool sl_effective_canceled(const keel_task_ctx_t* ctx) {
+    if (ctx && ctx->cancel_shield_depth != 0) return false;
+    if (keel_task_is_canceled()) return true;
+    if (!ctx) return false;
+    if (atomic_load_explicit(&ctx->canceled, memory_order_acquire) != 0) return true;
+    if (ctx->ctx_frame.cancel_state && keel_cancel_is_canceled(ctx->ctx_frame.cancel_state)) return true;
+    return false;
+}
+
 typedef struct {
     keel_coro_frame_hdr_t hdr;
     uint64_t deadline_ns;
@@ -231,12 +241,21 @@ typedef struct {
 
 static int32_t sl_sleep_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     sl_sleep_frame_t* f = (sl_sleep_frame_t*)h;
+    if (sl_effective_canceled(ctx)) {
+        keel_sl_park_clear(ctx);
+        if (f->out) *f->out = (int32_t)KEEL_IO_CANCELED;
+        h->resume_fn = NULL;
+        h->state = 0xFFFFFFFFu;
+        h->flags |= KEEL_CORO_HDR_COMPLETED;
+        return KEEL_POLL_READY;
+    }
     if (keel_monotonic_now_ns() < f->deadline_ns) {
         h->state = 1;
         h->async_hdr.suspend_point = 1;
         return keel_sl_park_commit(ctx, KEEL_SL_PARK_TIMER, f->deadline_ns, NULL, NULL);
     }
-    if (f->out) *f->out = 0;
+    keel_sl_park_clear(ctx);
+    if (f->out) *f->out = sl_effective_canceled(ctx) ? (int32_t)KEEL_IO_CANCELED : 0;
     h->resume_fn = NULL;
     h->state = 0xFFFFFFFFu;
     h->flags |= KEEL_CORO_HDR_COMPLETED;
@@ -255,6 +274,10 @@ keel_coro_frame_hdr_t* keel_sl_sleep_init(keel_task_ctx_t* ctx, int64_t ns, int3
     }
     if (ns == 0) {
         if (out) *out = 0;
+        return NULL;
+    }
+    if (sl_effective_canceled(ctx)) {
+        if (out) *out = (int32_t)KEEL_IO_CANCELED;
         return NULL;
     }
     uint64_t now = keel_monotonic_now_ns();
@@ -414,11 +437,14 @@ typedef struct {
     int32_t phase;
     uint32_t kind;
     bool armed;
+    bool draining;
 } sl_waitop_frame_t;
 
 static void sl_waitop_cancel_hook(void* arg) {
     sl_waitop_frame_t* f = (sl_waitop_frame_t*)arg;
-    if (!f || !f->armed) return;
+    if (!f) return;
+
+    if (!f->armed) return;
     keel_task_ctx_t* ctx = f->owner ? f->owner : keel_sl_current_ctx();
     f->armed = false;
     int32_t outcome = SL_WAIT_CANCELED;
@@ -500,6 +526,99 @@ static int32_t sl_waitop_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
     if (!f->owner) f->owner = ctx;
     if (owner && owner->park_cancel_arg == f) keel_sl_park_clear(owner);
     if (ctx && ctx != owner && ctx->park_cancel_arg == f) keel_sl_park_clear(ctx);
+    if (f->kind == SL_WAITOP_VSCOPE_JOIN &&
+        (h->flags & KEEL_CORO_HDR_COMPLETED) == 0 &&
+        f->scope_handle != 0) {
+        keel_task_ctx_t* drain_ctx = ctx ? ctx : owner;
+        if (!f->draining) {
+            sl_waitop_cancel_hook(f);
+            uint64_t next_dl = 0;
+            int32_t next_phase = 1;
+            int32_t join_rc = 0;
+            int32_t st = kova_vscope_join_complete_stackless(
+                f->scope_handle,
+                0,
+                -1,
+                drain_ctx ? &drain_ctx->wait_op : NULL,
+                drain_ctx,
+                f->state,
+                &next_dl,
+                &next_phase,
+                &join_rc);
+            if (st == SL_WAIT_PENDING && drain_ctx) {
+                f->draining = true;
+                f->armed = true;
+                f->phase = next_phase;
+                f->deadline_ns = next_dl;
+                h->state = 1;
+                h->async_hdr.suspend_point = 1;
+                return keel_sl_park_commit(drain_ctx, KEEL_SL_PARK_WAIT_OP, f->deadline_ns,
+                                           NULL, NULL);
+            }
+            f->draining = false;
+            h->resume_fn = NULL;
+            h->state = 0xFFFFFFFFu;
+            h->flags |= KEEL_CORO_HDR_COMPLETED;
+            keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+            return KEEL_POLL_READY;
+        }
+        int32_t outcome = SL_WAIT_CLOSED;
+        if (f->armed && drain_ctx) {
+            outcome = kova_sl_wait_finish_stackless(f->state, &drain_ctx->wait_op, false, false);
+            if (outcome == SL_WAIT_PENDING) {
+                h->state = 1;
+                h->async_hdr.suspend_point = 1;
+                return keel_sl_park_commit(drain_ctx, KEEL_SL_PARK_WAIT_OP, f->deadline_ns,
+                                           NULL, NULL);
+            }
+            f->armed = false;
+            uint64_t next_dl = 0;
+            int32_t next_phase = f->phase;
+            int32_t join_code = 0;
+            int32_t res = kova_vscope_join_complete_stackless(
+                f->scope_handle, outcome, f->phase,
+                &drain_ctx->wait_op, drain_ctx, f->state,
+                &next_dl, &next_phase, &join_code);
+            if (res == SL_WAIT_PENDING) {
+                f->armed = true;
+                f->phase = next_phase;
+                f->deadline_ns = next_dl;
+                h->state = 1;
+                h->async_hdr.suspend_point = 1;
+                return keel_sl_park_commit(drain_ctx, KEEL_SL_PARK_WAIT_OP, f->deadline_ns,
+                                           NULL, NULL);
+            }
+        } else {
+            uint64_t next_dl = 0;
+            int32_t next_phase = f->phase > 0 ? f->phase : 1;
+            int32_t join_rc = 0;
+            int32_t st = kova_vscope_join_complete_stackless(
+                f->scope_handle,
+                0,
+                -1,
+                drain_ctx ? &drain_ctx->wait_op : NULL,
+                drain_ctx,
+                f->state,
+                &next_dl,
+                &next_phase,
+                &join_rc);
+            if (st == SL_WAIT_PENDING && drain_ctx) {
+                f->armed = true;
+                f->phase = next_phase;
+                f->deadline_ns = next_dl;
+                h->state = 1;
+                h->async_hdr.suspend_point = 1;
+                return keel_sl_park_commit(drain_ctx, KEEL_SL_PARK_WAIT_OP, f->deadline_ns,
+                                           NULL, NULL);
+            }
+        }
+        f->draining = false;
+        h->resume_fn = NULL;
+        h->state = 0xFFFFFFFFu;
+        h->flags |= KEEL_CORO_HDR_COMPLETED;
+        keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+        return KEEL_POLL_READY;
+    }
     sl_waitop_cancel_hook(f);
     keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
     return KEEL_POLL_READY;
@@ -1688,12 +1807,40 @@ typedef struct {
     void* prev_domain;
     uintptr_t prev_ledger;
     uintptr_t inherited_ledger;
+    keel_cancel_subscription_t* cancel_sub;
     int64_t err_out;
     int32_t status_out;
     bool is_trampoline;
     bool detached;
     bool released;
 } sl_scope_child_frame_t;
+
+static void sl_scope_child_cancel_cb(void* arg) {
+    keel_task_ctx_t* ctx = (keel_task_ctx_t*)arg;
+    if (!ctx) return;
+    if (atomic_exchange_explicit(&ctx->canceled, 1, memory_order_acq_rel) == 0) {
+        keel_cancel_notify_task(NULL, &ctx->task_cancel);
+    }
+    if (ctx->sched_task_view) {
+        kova_sl_wait_wake(ctx->sched_task_view, SL_CANCEL_WAKE_STATUS);
+        return;
+    }
+    if (ctx->sync_wait) {
+        keel_sl_sync_wait_t* sw = ctx->sync_wait;
+        keel_os_mutex_lock(&sw->gate);
+        sw->notified = true;
+        if (sw->carrier.target) keel_waker_wake(sw->carrier);
+        else keel_os_cond_signal(&sw->cond);
+        keel_os_mutex_unlock(&sw->gate);
+    }
+}
+
+static void sl_scope_child_unsubscribe(sl_scope_child_frame_t* f) {
+    if (!f || !f->cancel_sub) return;
+    keel_cancel_subscription_t* sub = f->cancel_sub;
+    f->cancel_sub = NULL;
+    keel_cancel_unsubscribe(sub);
+}
 
 static int32_t sl_scope_child_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     sl_scope_child_frame_t* f = (sl_scope_child_frame_t*)h;
@@ -1713,6 +1860,10 @@ static int32_t sl_scope_child_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* 
         f->prev_ledger = ctx->ctx_frame.mem_ledger;
         ctx->ctx_frame.cancel_state = (struct keel_cancel_state*)cancel;
         ctx->ctx_frame.deadline_ns = deadline;
+        if (cancel != 0) {
+            f->cancel_sub = keel_cancel_subscribe(
+                (keel_cancel_state_t*)cancel, sl_scope_child_cancel_cb, ctx);
+        }
         if (detached) {
             ctx->ctx_frame.mem_mgr = NULL;
             ctx->ctx_frame.domain = NULL;
@@ -1733,6 +1884,7 @@ static int32_t sl_scope_child_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* 
             return KEEL_POLL_TAILCALL;
         }
     }
+    sl_scope_child_unsubscribe(f);
     ctx->ctx_frame.cancel_state = f->prev_cancel;
     ctx->ctx_frame.deadline_ns = f->prev_deadline;
     ctx->ctx_frame.mem_mgr = f->prev_mem;
@@ -1752,6 +1904,7 @@ static int32_t sl_scope_child_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* 
 
 static int32_t sl_scope_child_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     sl_scope_child_frame_t* f = (sl_scope_child_frame_t*)h;
+    sl_scope_child_unsubscribe(f);
     if (ctx && f->hdr.state != 0) {
         ctx->ctx_frame.cancel_state = f->prev_cancel;
         ctx->ctx_frame.deadline_ns = f->prev_deadline;

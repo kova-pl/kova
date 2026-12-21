@@ -12,7 +12,7 @@ import rt.sync.cancel_registry.{kova_cancel_attach, kova_cancel_detach, kova_can
 import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete}
 import rt.sync.storage.{WaitSource}
 import rt.err.cold_layout.{KOVA_COLD_OOM}
-import rt.sync.waiters.{WaitLimits, WAIT_READY, WAIT_PENDING, WAIT_TIMED_OUT, WAIT_CANCELED,
+import rt.sync.waiters.{WaitLimits, WAIT_READY, WAIT_PENDING, WAIT_TIMED_OUT, WAIT_CANCELED, WAIT_CLOSED,
                         NO_ARM, WAITER_OWNER, read, write, source_lock, source_unlock, pump_unlock}
 
 type GroupTask = extern "C" fn(usize, usize, usize) -> i32
@@ -691,6 +691,10 @@ fn vscope_join_code(group: usize, cancel: usize, expired: bool) -> i32 {
 
 fn vscope_join_arm_drain(group: usize, op: usize, ctx: usize, state: usize,
                          out_deadline: usize, out_phase: usize, drain_phase: i32) -> i32 {
+    if op == 0 || ctx == 0 {
+        group_wait(group)
+        return WAIT_READY
+    }
     let apply: WaitApply = |arg: usize| { return group_drained(arg) }
     let register: WaitRegister = |arg: usize| { register_waiter(arg) }
     initialize_waiter(state, group, group, apply, 0, NO_ARM)
@@ -699,6 +703,10 @@ fn vscope_join_arm_drain(group: usize, op: usize, ctx: usize, state: usize,
     if out_phase != 0 { write[i32](out_phase, drain_phase) }
     let drain_st = kova_obs_arm_drain(group, state, unint, op, ctx, register, out_deadline)
     if drain_st == WAIT_PENDING { return WAIT_PENDING }
+    if drain_st == WAIT_CLOSED {
+        group_wait(group)
+        return WAIT_READY
+    }
     if drain_st != WAIT_READY { unsafe { abort() } }
     return WAIT_READY
 }
@@ -760,6 +768,14 @@ fn vscope_join_complete_stackless(scope: i64, status: i32, phase: i32, op: usize
         return WAIT_READY
     }
     let cancel = read[usize](group + GROUP_CANCEL)
+    if phase < 0 {
+        let _closed = group_close(group)
+        if cancel != 0 { kova_cancel_trigger(cancel, 0) }
+        let drain_st = vscope_join_arm_drain(group, op, ctx, state, out_deadline, out_phase, 1)
+        if drain_st == WAIT_PENDING { return WAIT_PENDING }
+        if out_result != 0 { write[i32](out_result, vscope_join_code(group, cancel, false)) }
+        return WAIT_READY
+    }
     let deadline = kova_cancel_deadline(cancel)
     kova_obs_drain(group, read[u64](state + WAITER_OBSERVER), false, status)
     let expired = if phase == 0 {
