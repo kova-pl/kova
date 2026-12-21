@@ -15,6 +15,21 @@ import build_sysroot_stubs as stubs
 
 
 class BuildSysrootStubsTests(unittest.TestCase):
+    def test_windows_runtime_definitions_include_linker_dependencies(self):
+        self.assertEqual(stubs.WIN32_DEFS["user32"][0], "USER32.dll")
+        self.assertEqual(stubs.WIN32_DEFS["crypt32"][0], "CRYPT32.dll")
+        self.assertEqual(
+            set(stubs.WIN32_DEFS["user32"][1]),
+            {"GetProcessWindowStation", "GetUserObjectInformationW", "MessageBoxA", "MessageBoxW"},
+        )
+        self.assertEqual(
+            set(stubs.WIN32_DEFS["crypt32"][1]),
+            {
+                "CertOpenStore", "CertCloseStore", "CertEnumCertificatesInStore",
+                "CertFreeCertificateContext", "CertOpenSystemStoreA", "CertOpenSystemStoreW",
+            },
+        )
+
     def test_macos_runtime_symbols_are_copied_to_all_tbd_locations(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
