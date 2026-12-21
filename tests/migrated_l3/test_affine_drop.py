@@ -151,9 +151,9 @@ fn main() {
     item.drop()
 }
 """)
-        _, report = self.diagnostics(source)
-        messages = [d["message"] for d in report["diagnostics"]]
-        self.assertTrue(any("moving an array element is unsupported" in message for message in messages), report)
+        result = self.invoke(["check", source, "--format=json"])
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("moving an array element is unsupported", result.stdout + result.stderr)
 
     def test_deep_unique_cleanup_reports_error(self):
         declarations = ["struct N0 { child: Ticket }"]
@@ -167,9 +167,10 @@ fn main() {{
     let value = {expression}
 }}
 """)
-        _, report = self.diagnostics(source)
-        messages = [d["message"] for d in report["diagnostics"]]
-        self.assertTrue(any("unique cleanup nesting exceeds 16" in message for message in messages), report)
+        binary = self.work / "deep_cleanup"
+        result = self.invoke(["build", source, "-o", binary])
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("unique cleanup nesting exceeds 16", result.stdout + result.stderr)
 
     def test_no_implicit_array_element_copy(self):
         source = self.source("copy.kova", self.RESOURCE + """
