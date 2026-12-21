@@ -19,9 +19,19 @@ import stage1.abi_flags.{
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 
+fn hir_e0204_watch(sname: String) -> bool {
+    return sname == "BuildJsonString" || sname == "BuildCas"
+}
+
+fn hir_e0204_trace(message: String) -> void {
+    if unsafe { keel_env_get("KOVA_DEBUG_E0204") } == "1" {
+        let _ = stage1_stderr(message + "\n")
+    }
+}
+
 // ── Pass 1 & 2: Collect Top-Level Declarations ────────────────────────────────
 
-pub fn register_fn_decl(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir, ctx: HirResolveContext,
+pub fn register_fn_decl(arena: AstArena, stream_opt: Option[SyntaxTokenStream], mut hir: TypedHir, mut ctx: HirResolveContext,
                     file_idx: i64, fn_node_id: u32, owner_type_id: TypeId, self_type_id: TypeId, impl_id: DefId,
                     impl_is_no_suspend: bool, parent_tparams_node: u32) -> DefId {
     let fn_node = arena.node(fn_node_id)
@@ -238,14 +248,14 @@ pub fn register_fn_decl(arena: AstArena, stream_opt: Option[SyntaxTokenStream], 
 }
 
 pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
-                              mut hir: TypedHir, ctx: HirResolveContext, imports: PkgExports) -> TypedHir {
+                              mut hir: TypedHir, mut ctx: HirResolveContext, imports: PkgExports) -> TypedHir {
     hir.module.file_count = hir_u32(asts.len())
 
     // Step 0: Hydrate cross-package `PkgExports` + exported `pub` generic HIR templates
     let first_imp_fn = hir_u32(hir.funcs.len())
-    hir_hydrate_pkg_exports(hir, ctx, imports)
+    hir_hydrate_pkg_exports(mut hir, mut ctx, imports)
     for sym in imports.shared_monos { let _ = hir.imported_shared_monos.insert(sym, true) }
-    hir_hydrate_all_exported_generic_bodies(hir, ctx, imports, first_imp_fn)
+    hir_hydrate_all_exported_generic_bodies(mut hir, mut ctx, imports, first_imp_fn)
 
     let mut total_stripped: u32 = 0
     let mut total_abi: u32 = 0
@@ -336,6 +346,11 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     span: decl.span,
                 })
                 let _old = ctx.type_by_name.insert(sname, def_id)
+                if hir_e0204_watch(sname) {
+                    hir_e0204_trace("[E0204-p1] pkg=" + hir.module.pkg_name +
+                        " struct=" + sname + " def_id=" + i64_text(hir_i64(def_id)) +
+                        " types_len=" + i64_text(hir.types.len()))
+                }
                 // Record @derive(...) trait impls (consumed & stripped!)
                 let mut di_tr: i64 = 0
                 while di_tr < ann.derived_traits.len() {
@@ -559,7 +574,13 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
             let decl = arena.node(decl_id)
             if decl.kind == AST_STRUCT_DECL {
                 let sname = arena.str_at(decl.data0)
-                let Some(def_id) = ctx.type_by_name.get(sname) else { i += 1; continue }
+                let Some(def_id) = ctx.type_by_name.get(sname) else {
+                    if hir_e0204_watch(sname) {
+                        hir_e0204_trace("[E0204-p2b-miss] pkg=" + hir.module.pkg_name + " struct=" + sname)
+                    }
+                    i += 1
+                    continue
+                }
                 let hdr = hir_i64(decl.data1)
                 let tparams_node = arena.extra_at(hir_u32(hdr + 1))
                 let f_ast_start = hir_i64(arena.extra_at(hir_u32(hdr + 2)))
@@ -608,8 +629,29 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 if any_tparam_field { td.sema_flags = td.sema_flags | HIR_TSEMA_USES_TPARAM }
                 if !all_send { td.sema_flags = td.sema_flags & ~HIR_TSEMA_SEND }
                 if !all_sync { td.sema_flags = td.sema_flags & ~HIR_TSEMA_SYNC }
+                if hir_e0204_watch(sname) {
+                    hir_e0204_trace("[E0204-p2b] pkg=" + hir.module.pkg_name +
+                        " struct=" + sname + " def_id=" + i64_text(hir_i64(def_id)) +
+                        " f_ast_len=" + i64_text(f_ast_len) +
+                        " f_start=" + i64_text(hir_i64(f_start)) +
+                        " f_count=" + i64_text(hir_i64(f_count)) +
+                        " post_start=" + i64_text(hir_i64(td.field_start)) +
+                        " post_len=" + i64_text(hir_i64(td.field_len)) +
+                        " fields_total=" + i64_text(hir.fields.len()))
+                }
                 let mut ts = hir.types
                 ts.index_set(hir_i64(def_id), td)
+                if hir_e0204_watch(sname) {
+                    let after = hir.types.index_get(hir_i64(def_id))
+                    hir_e0204_trace("[E0204-p2b] pkg=" + hir.module.pkg_name +
+                        " struct=" + sname + " def_id=" + i64_text(hir_i64(def_id)) +
+                        " f_ast_len=" + i64_text(f_ast_len) +
+                        " f_start=" + i64_text(hir_i64(f_start)) +
+                        " f_count=" + i64_text(hir_i64(f_count)) +
+                        " post_start=" + i64_text(hir_i64(after.field_start)) +
+                        " post_len=" + i64_text(hir_i64(after.field_len)) +
+                        " fields_total=" + i64_text(hir.fields.len()))
+                }
                 // Sync updated sema_flags back onto HirInternPool row!
                 let mut trow = hir.pool.type_row(td.type_id)
                 trow.sema_flags = td.sema_flags
@@ -848,7 +890,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let fn_cfg_off = ann_count_check.cfg_disabled
                 ann_count_check.destroy()
                 if fn_cfg_off { i += 1; continue }
-                let _fid = register_fn_decl(arena, stream_opt, hir, ctx, fi, decl_id, HIR_NONE, HIR_NONE, HIR_NONE, false, AST_NONE)
+                let _fid = register_fn_decl(arena, stream_opt, mut hir, mut ctx, fi, decl_id, HIR_NONE, HIR_NONE, HIR_NONE, false, AST_NONE)
             } else if decl.kind == AST_IMPL_DECL {
                 let hdr = hir_i64(decl.data0)
                 let ann_list = arena.extra_at(hir_u32(hdr))
@@ -920,7 +962,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                                 }
                             }
                         }
-                        let fid = register_fn_decl(arena, stream_opt, hir, ctx, fi, m_id, owner_tid, target_tid, impl_id, m_no_susp, tparams_node)
+                        let fid = register_fn_decl(arena, stream_opt, mut hir, mut ctx, fi, m_id, owner_tid, target_tid, impl_id, m_no_susp, tparams_node)
                         if !str_eq(trait_name, "") {
                             let mut mf_pub = hir.funcs.index_get(hir_i64(fid))
                             if !mf_pub.is_pub {
@@ -1024,6 +1066,17 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
     }
     hir.stripped_frontend_annotations = total_stripped
     hir.preserved_abi_flags_count = total_abi
+    if unsafe { keel_env_get("KOVA_DEBUG_E0204") } == "1" &&
+       (hir.module.pkg_name == "stage1.build_dag_json" || hir.module.pkg_name == "stage1.build_cas") {
+        let watch_name = if hir.module.pkg_name == "stage1.build_dag_json" { "BuildJsonString" } else { "BuildCas" }
+        if let Some(def_id) = ctx.type_by_name.get(watch_name) {
+            let s = hir.types.index_get(hir_i64(def_id))
+            hir_e0204_trace("[E0204-end] pkg=" + hir.module.pkg_name +
+                " struct=" + watch_name + " def_id=" + i64_text(hir_i64(def_id)) +
+                " field_start=" + i64_text(hir_i64(s.field_start)) +
+                " field_len=" + i64_text(hir_i64(s.field_len)))
+        }
+    }
     return hir_refresh_pkg_exports(hir)
 }
 

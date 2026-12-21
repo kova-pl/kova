@@ -725,7 +725,7 @@ def compute_keys(root: Path, os_name: str, arch: str, build_type: str) -> dict:
         "runtime_cache_key": runtime_key,
         "native_bridge_key": bridge_key,
         "compiler_action_key": f"kova-compiler-v1-{platform}-{compiler_key[:24]}",
-        "runtime_action_key": f"kova-runtime-v1-{platform}-{runtime_key[:24]}",
+        "runtime_action_key": f"kova-runtime-v2-{platform}-{runtime_key[:24]}",
         "bridge_action_key": f"kova-bridge-v1-{platform}-{bridge_key[:24]}",
         # v2 snapshots contain compiler data only. Embedded workers live outside the CAS.
         "cas_action_key": f"{cas_prefix}{compiler_key[:16]}-{runtime_key[:16]}-{bridge_key[:16]}",
@@ -771,14 +771,17 @@ def stage1_keys(
     harness = hashlib.sha256(
         f"{tree_hash(root, (), (staging,))}\n{harness_sources}\n".encode()
     ).hexdigest()[:24]
-    runtime_core = tree_hash(root, ("runtime", "core"), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
+    # libkova_rt_core.a is assembled from every generated Kova runtime root,
+    # including runtime/http. Hash the complete runtime source set so a change
+    # to an exported transport helper cannot restore a stale archive.
+    runtime_core = tree_hash(root, ("runtime",), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
     cas_prefix = f"kova-stage1-cas-v3-{platform}-{host}-"
     result = {
         "stage0_version": stage0_version,
         "stage0_digest": digest,
         "stage1_objects_action_key": f"kova-stage1-objects-v2-{platform}-{host}-{objects}",
         "stage1_harness_action_key": f"kova-stage1-harness-v2-{platform}-{host}-{compiler}-{harness}",
-        "runtime_core_action_key": f"kova-runtime-core-v1-{platform}-{host}-{compiler}-{runtime_core[:24]}",
+        "runtime_core_action_key": f"kova-runtime-core-v2-{platform}-{host}-{compiler}-{runtime_core[:24]}-{tree_hash(root, (), ('CMakeLists.txt',))[:16]}",
         "stage1_cas_action_key": f"{cas_prefix}{compiler}-{harness}",
         "stage1_cas_restore_prefix": cas_prefix,
     }
@@ -830,7 +833,8 @@ def stage1_keys(
                 "bootstrap/seed_causal_stubs.c", "bootstrap/seed_cold_stubs.c", "bootstrap/seed_cancel_stubs.c",
                 "bootstrap/seed_mem_stubs.c", "bootstrap/seed_io_stubs.c", "bootstrap/seed_fs_cache_stubs.c",
                 "bootstrap/seed_debug_os_stubs.c",
-                "bootstrap/seed_context_compat.c", "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
+                "bootstrap/seed_context_compat.c", "bootstrap/seed_rt_core_compat.c",
+                "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
                 *stage0_std_inputs, "toolchain-sdk.lock.json",
             )),
             "bridge": keys.get("bridge_shared_action_key", keys["native_bridge_key"]),
