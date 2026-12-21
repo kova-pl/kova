@@ -1209,9 +1209,6 @@ elseif(NOT KEEL_PREBUILT_RUNTIME_DIR)
     add_library(keel_crypto_rt STATIC "${_keel_crypto_compat_source}")
     keel_enable_warnings(keel_crypto_rt)
 endif()
-if(WIN32 AND TARGET keel_crypto_rt)
-    target_link_libraries(keel_crypto_rt INTERFACE crypt32)
-endif()
 foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt)
     target_include_directories(${runtime_archive} PUBLIC runtime/abi/include)
 endforeach()
@@ -1259,16 +1256,7 @@ if(NOT MSVC)
 endif()
 add_library(keel_rt_obs_stub STATIC runtime/native/rt_obs_stub.c ${kova_obs_sources})
 if(WIN32)
-    target_link_libraries(keel_rt PUBLIC advapi32)
-    target_link_libraries(keel_rt_obs_stub PUBLIC advapi32)
-endif()
-if(WIN32)
     target_sources(keel_rt_obs_stub PRIVATE runtime/native/rt_obs_uds_windows.c)
-    # The portable seed still imports the COFF UDS fallback. Keep its input
-    # upstream of the compiler that produces the native observation object.
-    add_library(keel_rt_obs_uds STATIC runtime/native/rt_obs_uds_windows.c)
-    target_include_directories(keel_rt_obs_uds PRIVATE runtime/abi/include)
-    keel_enable_warnings(keel_rt_obs_uds)
 endif()
 target_include_directories(keel_rt_obs_stub PUBLIC runtime/abi/include)
 set_target_properties(keel_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -1280,7 +1268,22 @@ endif()
 endif()
 
 if(WIN32)
-    set(_keel_rt_system_libraries ws2_32 bcrypt synchronization)
+    # The portable seed still imports the COFF UDS fallback. Define this target
+    # outside the runtime cache-miss block so cache hits can link it as well.
+    add_library(keel_rt_obs_uds STATIC runtime/native/rt_obs_uds_windows.c)
+    target_include_directories(keel_rt_obs_uds PRIVATE runtime/abi/include)
+    keel_enable_warnings(keel_rt_obs_uds)
+    target_link_libraries(keel_rt_obs_uds PUBLIC advapi32)
+endif()
+
+if(WIN32)
+    set(_keel_rt_system_libraries ws2_32 bcrypt synchronization advapi32 crypt32 user32)
+    if(TARGET keel_crypto_rt)
+        target_link_libraries(keel_crypto_rt INTERFACE crypt32 user32 advapi32)
+    endif()
+    if(TARGET keel_rt_obs_stub)
+        target_link_libraries(keel_rt_obs_stub ${_keel_runtime_link_scope} advapi32)
+    endif()
 else()
     find_package(Threads REQUIRED)
     set(_keel_rt_system_libraries Threads::Threads ${CMAKE_DL_LIBS})
@@ -2126,7 +2129,8 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core
             "$<IF:${_keel_win_crt_static},libcmt,msvcrt>${_keel_win_crt_suffix}.lib"
             "$<${_keel_win_crt_static}:lib>vcruntime${_keel_win_crt_suffix}.lib"
             "$<${_keel_win_crt_static}:lib>ucrt${_keel_win_crt_suffix}.lib"
-            legacy_stdio_definitions.lib kernel32.lib ws2_32.lib bcrypt.lib synchronization.lib)
+            legacy_stdio_definitions.lib kernel32.lib ws2_32.lib bcrypt.lib synchronization.lib
+            advapi32.lib crypt32.lib user32.lib)
     else()
         if(KOVA_STATIC_TOOLCHAIN)
             set(_keel_seed_crt_dir "${KOVA_MUSL_SYSROOT}/lib")
@@ -4777,6 +4781,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_llvm_zero_ll_stage23_bootstrap
         kova_rt_abi_parity_checker
         kova_llvm_bridge_worker_cache
+        kova_llvm_bridge_abi_tests
         kova_stage2_no_stage0
         kova_diagnostic_registry
         kova_std_http_wire_demo
