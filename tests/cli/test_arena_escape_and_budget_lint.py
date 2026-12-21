@@ -430,20 +430,45 @@ fn main() -> i64 {
 
 
     def test_bytesize_budget_threshold_and_u64_mul_overflow_lint(self):
+        def check_w1210(body, unbounded):
+            source = self.source(f"""import std.mem.{{ArenaMgr, ByteSize}}
+fn main() {{
+{body}
+}}
+""", imports=False)
+            result = self.invoke("lint", "--format=json", source, "--preset=agent", "--no-baseline")
+            self.assertEqual(result.returncode, 1 if unbounded else 0, result.stdout + result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["errors"], [], report)
+            items = [item for item in report["warnings"] if item["code"] == "W1210"]
+            self.assertEqual(len(items), int(unbounded), items)
+
         cases = (
             # Below signed budget threshold (normal range: no W1210)
             ("b", "65536", False),
             ("b", "9223372036854775806", False),
+            ("new", "65536", False),
+            ("new", "9223372036854775806", False),
             ("kib", "9007199254740991", False),
+            ("mib", "8796093022207", False),
             ("gib", "8589934591", False),
             ("tib", "8388607", False),
+            ("kb", "9223372036854775", False),
+            ("mb", "9223372036854", False),
+            ("gb", "9223372036", False),
             ("tb", "9223372", False),
             # Exactly at / reaching signed budget threshold (W1210)
             ("b", "9223372036854775807", True),
             ("b", "0x7fff_ffff_ffff_ffff", True),
+            ("new", "9223372036854775807", True),
+            ("new", "18446744073709551615", True),
             ("kib", "9007199254740992", True),
+            ("mib", "8796093022208", True),
             ("gib", "8589934592", True),
             ("tib", "8388608", True),
+            ("kb", "9223372036854776", True),
+            ("mb", "9223372036855", True),
+            ("gb", "9223372037", True),
             ("tb", "9223373", True),
             # u64 multiplication overflow (value > u64::MAX / factor: W1210)
             ("kib", "18014398509481984", True),
@@ -451,26 +476,73 @@ fn main() -> i64 {
             ("gib", "17179869184", True),
             ("gib", "18446744073709551615", True),
             ("tib", "16777216", True),
+            ("kb", "18446744073709552", True),
+            ("mb", "18446744073710", True),
             ("gb", "18446744073709551615", True),
             ("tb", "18446745", True),
+            # Literals exceeding u64::MAX must saturate and still trigger W1210
+            ("b", "18446744073709551616", True),
+            ("b", "0xffff_ffff_ffff_ffff_ffff", True),
+            ("new", "18446744073709551616", True),
+            ("gib", "18446744073709551616", True),
         )
         for unit, literal, unbounded in cases:
             with self.subTest(unit=unit, literal=literal):
                 size = f"ByteSize.{unit}({literal})"
-                if unit != "b":
+                if unit not in ("b", "new"):
                     size += " ?? ByteSize.b(1)"
-                source = self.source(f"""import std.mem.{{ArenaMgr, ByteSize}}
-fn main() {{
-    let arena = ArenaMgr.new({size})
-    defer arena.destroy()
-}}
-""", imports=False)
-                result = self.invoke("lint", "--format=json", source, "--preset=agent", "--no-baseline")
-                self.assertEqual(result.returncode, 1 if unbounded else 0, result.stdout + result.stderr)
-                report = json.loads(result.stdout)
-                self.assertEqual(report["errors"], [], report)
-                items = [item for item in report["warnings"] if item["code"] == "W1210"]
-                self.assertEqual(len(items), int(unbounded), items)
+                check_w1210(f"    let arena = ArenaMgr.new({size})\n    defer arena.destroy()", unbounded)
+
+        call_forms = (
+            (
+                "named_unbounded",
+                '    let arena = ArenaMgr.named(ByteSize.b(9223372036854775807), "worker")\n    defer arena.destroy()',
+                True,
+            ),
+            (
+                "named_bounded",
+                '    let arena = ArenaMgr.named(ByteSize.b(65536), "worker")\n    defer arena.destroy()',
+                False,
+            ),
+            (
+                "orelse_unbounded",
+                "    let arena = ArenaMgr.new(ByteSize.gib(18446744073709551615) orelse ByteSize.b(1))\n    defer arena.destroy()",
+                True,
+            ),
+            (
+                "orelse_bounded",
+                "    let arena = ArenaMgr.new(ByteSize.gib(1) orelse ByteSize.b(1))\n    defer arena.destroy()",
+                False,
+            ),
+            (
+                "trailing_comma_unbounded",
+                "    let arena = ArenaMgr.new(\n        ByteSize.b(9223372036854775807),\n    )\n    defer arena.destroy()",
+                True,
+            ),
+            (
+                "trailing_comma_bounded",
+                "    let arena = ArenaMgr.new(\n        ByteSize.b(65536),\n    )\n    defer arena.destroy()",
+                False,
+            ),
+            (
+                "leading_underscore_local_b",
+                "    let _9223372036854775807: u64 = 64\n    let arena = ArenaMgr.new(ByteSize.b(_9223372036854775807))\n    defer arena.destroy()",
+                False,
+            ),
+            (
+                "leading_underscore_local_new",
+                "    let _9223372036854775807: u64 = 64\n    let arena = ArenaMgr.new(ByteSize.new(_9223372036854775807))\n    defer arena.destroy()",
+                False,
+            ),
+            (
+                "leading_underscore_local_gib",
+                "    let _17179869184: u64 = 4\n    let arena = ArenaMgr.new(ByteSize.gib(_17179869184) ?? ByteSize.b(1))\n    defer arena.destroy()",
+                False,
+            ),
+        )
+        for name, body, unbounded in call_forms:
+            with self.subTest(form=name):
+                check_w1210(body, unbounded)
 
 
 if __name__ == "__main__":
