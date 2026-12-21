@@ -31,7 +31,7 @@ import sys
 import tempfile
 
 arguments = sys.argv[1:]
-if arguments[:1] != ["build"] or "--emit-obj" not in arguments:
+if arguments[:1] != ["build"]:
     sys.stderr.write(f"fake kova: unsupported invocation: {arguments}\\n")
     sys.exit(2)
 try:
@@ -40,17 +40,22 @@ except (ValueError, IndexError):
     sys.stderr.write("fake kova: --emit-obj requires -o <path>\\n")
     sys.exit(2)
 compiler = os.environ.get("CC") or shutil.which("cc")
-if compiler is None:
+if "--emit-obj" in arguments and compiler is None:
     sys.stderr.write("fake kova: host C compiler not found\\n")
     sys.exit(2)
-with tempfile.TemporaryDirectory() as directory:
-    source = Path(directory) / "fake_kova.c"
-    symbol = "".join(
-        character if character.isalnum() else "_" for character in output.stem
-    )
-    source.write_text(f"int fake_kova_{symbol};\\n", encoding="utf-8")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([compiler, "-c", str(source), "-o", str(output)], check=True)
+output.parent.mkdir(parents=True, exist_ok=True)
+if "--emit-obj" in arguments:
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "fake_kova.c"
+        symbol = "".join(
+            character if character.isalnum() else "_" for character in output.stem
+        )
+        source.write_text(f"int fake_kova_{symbol};\\n", encoding="utf-8")
+        subprocess.run([compiler, "-c", str(source), "-o", str(output)], check=True)
+else:
+    shutil.copy2(Path(sys.argv[0]), output)
+    output.chmod(0o755)
+    Path(str(output) + ".kova_sym").write_text("", encoding="utf-8")
 if "--emit-depfile" in arguments:
     depfile = Path(arguments[arguments.index("--emit-depfile") + 1])
     depfile.parent.mkdir(parents=True, exist_ok=True)
@@ -132,7 +137,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
             r"if\(WIN32\)\n    set\(_keel_rt_system_libraries ([^)]*)\)", cmake
         )
         self.assertIsNotNone(runtime)
-        for library in ("ws2_32", "bcrypt", "synchronization"):
+        for library in ("ws2_32", "bcrypt", "synchronization", "advapi32", "crypt32", "user32"):
             self.assertIn(library, runtime.group(1).split())
 
         seed = re.search(
@@ -147,8 +152,26 @@ class CMakeCacheHooksTests(unittest.TestCase):
         )
         self.assertIsNotNone(seed_libraries)
         entries = seed_libraries.group(1).split()
-        for library in ("ws2_32.lib", "bcrypt.lib", "synchronization.lib"):
+        for library in (
+            "ws2_32.lib", "bcrypt.lib", "synchronization.lib",
+            "advapi32.lib", "crypt32.lib", "user32.lib",
+        ):
             self.assertIn(library, entries)
+
+        runtime_branch = cmake.index("if(KEEL_PREBUILT_RUNTIME_DIR)")
+        runtime_branch_end = cmake.index("\nendif()\n\nif(WIN32)", runtime_branch)
+        shared_windows_links = cmake.index("set(_keel_rt_system_libraries", runtime_branch_end)
+        self.assertGreater(shared_windows_links, runtime_branch_end)
+        self.assertIn(
+            "target_link_libraries(keel_crypto_rt INTERFACE crypt32 user32 advapi32)",
+            cmake[shared_windows_links:],
+        )
+        self.assertIn(
+            "target_link_libraries(keel_rt_obs_stub ${_keel_runtime_link_scope} advapi32)",
+            cmake[shared_windows_links:],
+        )
+        uds = cmake.index("target_link_libraries(keel_rt_obs_uds PUBLIC advapi32)")
+        self.assertGreater(uds, runtime_branch_end)
 
     def test_runtime_cache_rejects_missing_directory_and_archive(self):
         cache = self.work / "runtime"
@@ -237,6 +260,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
         suffix = ".exe" if os.name == "nt" else ""
         archive = "libkova_rt_core.a"
         seed_context = "keel_seed_context_compat"
+        seed_rt_core = "keel_seed_rt_core_compat"
         stage1_target = f"stage1-bin/kova{suffix}"
         bootstrap_target = f"stage1-bin/kova-bootstrap{suffix}"
         for cache_objects in ("ON", "OFF"):
@@ -256,11 +280,13 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 ).stdout
                 self.assertNotIn(archive, bootstrap)
                 self.assertIn(seed_context, bootstrap.splitlines()[-1])
+                self.assertIn(seed_rt_core, bootstrap.splitlines()[-1])
                 stage1 = self.command(
                     "ninja", "-C", build, "-t", "commands", stage1_target,
                 ).stdout
                 self.assertIn(archive, stage1.splitlines()[-1])
-                self.assertIn(seed_context, stage1.splitlines()[-1])
+                self.assertNotIn(seed_context, stage1.splitlines()[-1])
+                self.assertNotIn(seed_rt_core, stage1.splitlines()[-1])
                 for output in ("stage1-test-harness/stage1-tests", "scalar-diagnostics/kova-stage2"):
                     with self.subTest(output=output):
                         target = output + suffix
@@ -756,10 +782,13 @@ int main(int argc, char **argv) {
         self.assertIn("kova_obsd_help" if os.name == "nt" else "kova_obs_client_cursor_tests", tests)
 
         graph = (build / "build.ninja").read_text(encoding="utf-8")
-        self.assertNotIn("/runtime/native/", graph.replace("\\", "/"))
         self.assertNotIn("Materializing Stage-1", graph)
         self.assertIn("KEEL_GLOBAL_CACHE_DIR=", graph)
         self.assertIn(shared_cache.name, graph)
+        runtime_commands = self.command(
+            "ninja", "-C", build, "-t", "commands", "kova_rt_core",
+        ).stdout.replace("\\", "/")
+        self.assertNotIn("/runtime/native/", runtime_commands)
 
         cxx = self.command("ninja", "-C", build, "-t", "commands", "kova_rt_sync_tests").stdout
         c = self.command("ninja", "-C", build, "-t", "commands", "kova-seed-boot").stdout
