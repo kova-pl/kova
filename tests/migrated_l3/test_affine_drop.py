@@ -155,6 +155,22 @@ fn main() {
         messages = [d["message"] for d in report["diagnostics"]]
         self.assertTrue(any("moving an array element is unsupported" in message for message in messages), report)
 
+    def test_deep_unique_cleanup_reports_error(self):
+        declarations = ["struct N0 { child: Ticket }"]
+        for index in range(1, 18):
+            declarations.append(f"struct N{index} {{ child: N{index - 1} }}")
+        expression = "Ticket { n: 1 }"
+        for index in range(18):
+            expression = f"N{index} {{ child: {expression} }}"
+        source = self.source("deep_cleanup.kova", self.RESOURCE + "\n" + "\n".join(declarations) + f"""
+fn main() {{
+    let value = {expression}
+}}
+""")
+        _, report = self.diagnostics(source)
+        messages = [d["message"] for d in report["diagnostics"]]
+        self.assertTrue(any("unique cleanup nesting exceeds 16" in message for message in messages), report)
+
     def test_no_implicit_array_element_copy(self):
         source = self.source("copy.kova", self.RESOURCE + """
 fn f() {
