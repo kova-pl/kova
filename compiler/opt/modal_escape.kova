@@ -65,6 +65,11 @@ impl ModalReport {
     }
 }
 
+struct FieldEdge {
+    dst_slot: i64,
+    src_slot: i64,
+}
+
 fn escape_at(op: ModalOp) -> i64 {
     return match op {
         ModalOp.ReturnArenaPtr => MODAL_ESCAPE_RETURN,
@@ -74,11 +79,33 @@ fn escape_at(op: ModalOp) -> i64 {
     }
 }
 
+fn record_use(
+    allocations: DomainVec[ModalAllocation],
+    slot: i64,
+    inst_idx: i64,
+    suspension: i64,
+    extra_escape: i64,
+    requires_address: bool,
+) {
+    let mut allocation = allocations.index_get(slot)
+    if inst_idx > allocation.last_use {
+        allocation.last_use = inst_idx
+    }
+    allocation.escape_bits = allocation.escape_bits | extra_escape
+    if suspension != allocation.suspension_at_definition {
+        allocation.escape_bits = allocation.escape_bits | MODAL_ESCAPE_SUSPEND
+    }
+    allocation.requires_address = allocation.requires_address || requires_address
+    let _updated = allocations.set(slot, allocation)
+}
+
 // The input is an ordered, single-definition modal HIR trace. A caller with
 // control flow must account for every possible use and suspension in the trace.
 pub fn analyze_modal_escape(instructions: DomainVec[ModalInst]) -> ModalReport {
     let aliases = DomainMap[i64, i64].new()
     defer aliases.drop()
+    let edges = DomainVec[FieldEdge].new()
+    defer edges.drop()
     let allocations = DomainVec[ModalAllocation].new()
     let mut suspension = 0
     let mut i = 0
@@ -97,17 +124,35 @@ pub fn analyze_modal_escape(instructions: DomainVec[ModalInst]) -> ModalReport {
                 lowering: ModalLowering.KeepHeapArena,
                 suspension_at_definition: suspension,
             })
+        } else if inst.op == ModalOp.FieldStore {
+            if inst.dst >= 0 {
+                let dst_opt = aliases.get(inst.dst)
+                let src_opt = if inst.src >= 0 { aliases.get(inst.src) } else { None }
+                if let Some(d_slot) = dst_opt {
+                    if let Some(s_slot) = src_opt {
+                        record_use(allocations, d_slot, i, suspension, 0, inst.requires_address)
+                        record_use(allocations, s_slot, i, suspension, 0, inst.requires_address)
+                        if d_slot != s_slot {
+                            edges.push(FieldEdge { dst_slot: d_slot, src_slot: s_slot })
+                        }
+                    } else {
+                        // Source could not be resolved; conservatively escape destination.
+                        record_use(allocations, d_slot, i, suspension, MODAL_ESCAPE_OPAQUE, inst.requires_address)
+                    }
+                } else if let Some(s_slot) = src_opt {
+                    // Destination could not be resolved; conservatively escape source.
+                    record_use(allocations, s_slot, i, suspension, MODAL_ESCAPE_OUTER, inst.requires_address)
+                }
+            } else if inst.src >= 0 {
+                // Single-operand scalar field store on inst.src (dst == -1).
+                if let Some(slot) = aliases.get(inst.src) {
+                    record_use(allocations, slot, i, suspension, 0, inst.requires_address)
+                }
+            }
         } else if inst.src >= 0 && inst.op != ModalOp.ReturnScalar && inst.op != ModalOp.SuspendPoint {
             if let Some(slot) = aliases.get(inst.src) {
-                let mut allocation = allocations.index_get(slot)
-                allocation.last_use = i
-                allocation.escape_bits = allocation.escape_bits | escape_at(inst.op)
-                if suspension != allocation.suspension_at_definition {
-                    allocation.escape_bits = allocation.escape_bits | MODAL_ESCAPE_SUSPEND
-                }
-                allocation.requires_address = allocation.requires_address || inst.requires_address
-                let _updated = allocations.set(slot, allocation)
-                if inst.op == ModalOp.AliasCopy {
+                record_use(allocations, slot, i, suspension, escape_at(inst.op), inst.requires_address)
+                if inst.op == ModalOp.AliasCopy && inst.dst >= 0 {
                     let _inserted = aliases.insert(inst.dst, slot)
                 }
             }
@@ -115,9 +160,45 @@ pub fn analyze_modal_escape(instructions: DomainVec[ModalInst]) -> ModalReport {
         i += 1
     }
 
+    // Fixed-point propagation across FieldStore points-to edges (dst -> src).
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut e = 0
+        while e < edges.len() {
+            let edge = edges.index_get(e)
+            let dst_alloc = allocations.index_get(edge.dst_slot)
+            let mut src_alloc = allocations.index_get(edge.src_slot)
+            let mut updated = false
+
+            let merged_escape = src_alloc.escape_bits | dst_alloc.escape_bits
+            if merged_escape != src_alloc.escape_bits {
+                src_alloc.escape_bits = merged_escape
+                updated = true
+            }
+
+            if dst_alloc.requires_address && !src_alloc.requires_address {
+                src_alloc.requires_address = true
+                updated = true
+            }
+
+            if dst_alloc.last_use > src_alloc.last_use {
+                src_alloc.last_use = dst_alloc.last_use
+                updated = true
+            }
+
+            if updated {
+                let _set = allocations.set(edge.src_slot, src_alloc)
+                changed = true
+            }
+            e += 1
+        }
+    }
+
     let mut scalarized = 0
     let mut stack = 0
     let mut heap = 0
+    let mut stack_bytes = 0
     i = 0
     while i < allocations.len() {
         let mut allocation = allocations.index_get(i)
@@ -128,9 +209,14 @@ pub fn analyze_modal_escape(instructions: DomainVec[ModalInst]) -> ModalReport {
                   !allocation.requires_address {
             allocation.lowering = ModalLowering.ScalarizeToSsa
             scalarized += 1
-        } else {
+        } else if stack_bytes + definition.byte_size <= MODAL_MAX_STACK_BYTES {
             allocation.lowering = ModalLowering.PromoteToStackAlloca
+            stack_bytes += definition.byte_size
             stack += 1
+        } else {
+            allocation.escape_bits = allocation.escape_bits | MODAL_ESCAPE_STACK_BUDGET
+            allocation.lowering = ModalLowering.KeepHeapArena
+            heap += 1
         }
         let _updated = allocations.set(i, allocation)
         i += 1
