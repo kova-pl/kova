@@ -144,8 +144,9 @@ def seed_storage_seal(text):
     # The pinned Vec owns its private buffer header in std.collections. Compile
     # the very same synchronous hash code alongside it in the temporary seed
     # tree. Do not export a data pointer or change the installed library.
-    first = text.index('@cfg(target_os: "windows")\nextern "C" fn BCryptHash')
-    wasm = text.index('@cfg(target_family: "wasm")', first)
+    text = rewrite_stage0_cfg_predicates(text)
+    first = text.index('@cfg(not(target_arch: "wasm32"))\nextern "C" fn keel_host_sha256')
+    wasm = text.index('@cfg(target_arch: "wasm32")', first)
     shared = text.index("pub fn domain_sha256(", wasm)
     native = text[first:wasm] + text[shared:]
     return seed_compiler_source("compiler_seal.kova", (
@@ -180,7 +181,7 @@ def seed_compiler_source(name, text):
     if name == "build_fetch.kova":
         import runpy
         text = runpy.run_path(str(Path(__file__).with_name("seed_fetch.py")))["seed_fetch_source"](text)
-    text = seed_domain_storage(seed_project_storage(text))
+    text = rewrite_stage0_cfg_predicates(seed_domain_storage(seed_project_storage(text)))
     # These lint policies postdate the portable seed. Stage-1 checks the
     # annotations in the original compiler sources.
     text = strip_stage0_policy_annotations(text)
