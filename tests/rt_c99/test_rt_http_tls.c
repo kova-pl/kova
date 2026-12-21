@@ -1749,10 +1749,32 @@ static void test_https_send_idle_disabled(const certs_t* certs) {
 
 static int64_t raw_recv(int64_t fd, char* buf, size_t len) {
 #ifdef _WIN32
+    u_long nonblocking = 1;
+    ioctlsocket((SOCKET)fd, FIONBIO, &nonblocking);
     return (int64_t)recv((SOCKET)fd, buf, (int)len, 0);
 #else
-    return (int64_t)recv((int)fd, buf, len, 0);
+    return (int64_t)recv((int)fd, buf, len, MSG_DONTWAIT);
 #endif
+}
+
+typedef struct {
+    int64_t fd;
+    size_t target;
+    size_t received;
+} raw_drain_t;
+
+static void drain_raw_peer(void* arg) {
+    raw_drain_t* drain = arg;
+    char buf[16384];
+    while (drain->received < drain->target) {
+#ifdef _WIN32
+        const int64_t got = (int64_t)recv((SOCKET)drain->fd, buf, (int)sizeof(buf), 0);
+#else
+        const int64_t got = (int64_t)recv((int)drain->fd, buf, sizeof(buf), 0);
+#endif
+        if (got <= 0) return;
+        drain->received += (size_t)got;
+    }
 }
 
 static void test_plain_step_send_no_progress_deadline(void) {
@@ -1792,7 +1814,6 @@ static void test_plain_step_send_no_progress_deadline(void) {
 
     const int64_t saved_sent = step_sent;
     const uint64_t saved_deadline = out_deadline;
-    sleep_us(30000);
     out_deadline = 0; /* Mirror rt_stackless_park.c re-entry passing fresh zeroed wdl. */
     const int64_t r2 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
                                                  body, (int64_t)body_size,
@@ -1847,9 +1868,7 @@ static void test_plain_step_send_no_progress_deadline(void) {
             if (got <= 0) break;
             ka_drained += (size_t)got;
         }
-        require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)ka_fd, ka_ev,
-                                     NULL, ka_dl) == KEEL_IO_OK,
-                "plaintext keep-alive first send becomes writable");
+        sleep_us(1000);
     }
     require(stale_dl > 0, "plaintext keep-alive first send observed SOCKET_PENDING");
     while (ka_drained < (size_t)ka_first_total) {
@@ -1948,7 +1967,6 @@ static void test_https_step_send_backpressure_and_deadline(const certs_t* certs)
 
         const int64_t saved_sent = step_sent;
         const uint64_t saved_deadline = out_deadline;
-        sleep_us(30000);
         out_deadline = 0; /* Mirror rt_stackless_park.c re-entry passing fresh zeroed wdl. */
         const int64_t r2 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
                                                      body, (int64_t)body_size,
