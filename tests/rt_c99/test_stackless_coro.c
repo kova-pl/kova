@@ -36,6 +36,7 @@
 #include "keel/runtime/rt_stackless.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
 
 #include <inttypes.h>
@@ -45,8 +46,6 @@
 #include <string.h>
 
 #if !defined(_WIN32)
-#include "keel/runtime/rt_internal.h"
-
 #include <errno.h>
 #include <pthread.h>
 #include <time.h>
@@ -3037,6 +3036,7 @@ typedef struct {
     keel_atomic_i64_t* child_exited;
     keel_atomic_i64_t* parent_destroyed;
     keel_atomic_i64_t* child_exited_before_parent_destroy;
+    keel_atomic_i64_t* join_parked;
     int32_t join_out;
 } scope_join_parent_frame_t;
 
@@ -3046,6 +3046,7 @@ static int32_t scope_join_parent_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_
         keel_coro_frame_hdr_t* child = keel_sl_vscope_join_init(ctx, f->scope, &f->join_out);
         if (child) {
             h->state = 1;
+            keel_atomic_i64_store(f->join_parked, 1, KEEL_MEM_RELEASE);
             return KEEL_POLL_TAILCALL;
         }
     }
@@ -3069,6 +3070,7 @@ typedef struct {
     keel_atomic_i64_t* child_exited;
     keel_atomic_i64_t* parent_destroyed;
     keel_atomic_i64_t* child_exited_before_parent_destroy;
+    keel_atomic_i64_t* join_parked;
 } scope_join_parent_arg_t;
 
 static keel_coro_frame_hdr_t* scope_join_parent_init(keel_task_ctx_t* ctx, void* arg_ptr, void* out_ptr) {
@@ -3083,6 +3085,7 @@ static keel_coro_frame_hdr_t* scope_join_parent_init(keel_task_ctx_t* ctx, void*
     f->child_exited = arg->child_exited;
     f->parent_destroyed = arg->parent_destroyed;
     f->child_exited_before_parent_destroy = arg->child_exited_before_parent_destroy;
+    f->join_parked = arg->join_parked;
     keel_coro_frame_link(ctx, &f->hdr, scope_join_parent_resume, scope_join_parent_destroy,
                          "test.scope_join_parent", sizeof(*f), flags);
     return &f->hdr;
@@ -3119,18 +3122,23 @@ static void test_scope_join_external_destroy_cancels_and_drains(void) {
 
     keel_atomic_i64_t parent_destroyed = {0};
     keel_atomic_i64_t child_exited_before_parent_destroy = {0};
+    keel_atomic_i64_t join_parked = {0};
     scope_join_parent_arg_t parent_arg = {
         .scope = scope,
         .child_exited = &child_exited,
         .parent_destroyed = &parent_destroyed,
         .child_exited_before_parent_destroy = &child_exited_before_parent_destroy,
+        .join_parked = &join_parked,
     };
     require(keel_sl_sched_spawn_frame(parent_sched, scope_join_parent_init, &parent_arg, NULL) == KEEL_SPAWN_OK,
             "spawn parent join task failed");
 
-    /* Give parent time to enter SL_WAITOP_VSCOPE_JOIN and park. */
-    const struct timespec pause = {.tv_nsec = 15000000};
-    nanosleep(&pause, NULL);
+    const uint64_t join_wait_start = keel_monotonic_now_ns();
+    while (keel_atomic_i64_load(&join_parked, KEEL_MEM_ACQUIRE) == 0) {
+        require(keel_monotonic_now_ns() - join_wait_start < UINT64_C(2000000000),
+                "parent did not park in scope join");
+        keel_wait_spin_yield();
+    }
 
     /* Externally destroy parent scheduler while parent is parked in scope join. */
     keel_sl_sched_destroy(parent_sched);
