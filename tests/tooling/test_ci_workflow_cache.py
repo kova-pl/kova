@@ -264,7 +264,8 @@ class WorkflowCacheTests(unittest.TestCase):
         self.assertIn("runner.os == 'Windows' && 'python' || 'python3'", keys["run"])
         self.assertNotIn("NATIVE_CONFIG_HASH", keys["run"])
         self.assertNotIn("NATIVE_CONFIG_HASH", keys.get("env", {}))
-        self.assertEqual(keys["env"]["KEEL_GLOBAL_CACHE_DIR"], CAS_DIR)
+        self.assertNotIn("KEEL_GLOBAL_CACHE_DIR", keys.get("env", {}))
+        self.assertIn('export KEEL_GLOBAL_CACHE_DIR="$RUNNER_TEMP/kova-ci-cas"', keys["run"])
         self.assertIn("KEEL_GLOBAL_CACHE_DIR=%s", keys["run"])
         self.assertIn("KEEL_CGU_CACHE=1", keys["run"])
         self.assertIn("$GITHUB_ENV", keys["run"])
@@ -741,7 +742,15 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertEqual(download["with"]["name"], "${{ env.BUILD_JOB }}-ctest")
                     configure = next(step for step in steps
                                      if step.get("name") == "Configure the compiler cache")
-                    self.assertEqual(configure["env"]["KEEL_GLOBAL_CACHE_DIR"], CAS_DIR)
+                    self.assertNotIn("KEEL_GLOBAL_CACHE_DIR", configure.get("env", {}))
+                    self.assertIn(
+                        'export KEEL_GLOBAL_CACHE_DIR="$RUNNER_TEMP/kova-ci-cas"',
+                        configure["run"],
+                    )
+                    self.assertIn(
+                        'export CCACHE_DIR="$RUNNER_TEMP/kova-ci-objects"',
+                        configure["run"],
+                    )
                     self.assertIn('mkdir -p "$KEEL_GLOBAL_CACHE_DIR"', configure["run"])
                     restore = next(step for step in steps
                                    if step.get("name") == "Restore the build's compiler CAS")
