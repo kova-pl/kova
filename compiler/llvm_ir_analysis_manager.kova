@@ -587,7 +587,8 @@ fn lia_manager_eval(flow: LiaManagerFlow, run: LiaManagerRun, id: i64) -> LiaMan
         .Index => {
             let slice = lia_manager_eval(flow, run, node.a)
             let _index = lia_manager_eval(flow, run, node.b)
-            return if lia_may_contain_ref(module, node.ty) { slice } else { lia_empty_value() }
+            let indexed = lia_field_find(flow, slice.fields, "[]") ?? { slice }
+            return if lia_may_contain_ref(module, node.ty) { indexed } else { lia_empty_value() }
         },
         .Field => {
             let base = lia_manager_eval(flow, run, node.a)
@@ -738,6 +739,55 @@ fn lia_update_field(flow: LiaManagerFlow, run: LiaManagerRun, place: i64, value:
     }
 }
 
+fn lia_update_index(flow: LiaManagerFlow, run: LiaManagerRun, place: i64, value: LiaManagerValue) {
+    let node = flow.module.nodes.index_get(place)
+    if node.kind != LiaKind.Index { return }
+    let base = lia_manager_eval(flow, run, node.a)
+    let indexed = lia_manager_append_place(flow, value, lia_manager_place_name(flow.module, place))
+    let base_node = flow.module.nodes.index_get(node.a)
+    if base_node.kind == LiaKind.Var {
+        let _heap_changed = lia_update_heap_fields(flow, base.refs, "[]", indexed)
+        let i = lia_find_local(run, base_node.name, 0)
+        if i >= 0 {
+            let slot = run.locals.index_get(i)
+            let fields = lia_field_set(flow, slot.value.fields, "[]", indexed)
+            let _set = run.locals.set(i, LiaLocal {
+                name: slot.name,
+                value: LiaManagerValue {
+                    refs: slot.value.refs, managers: slot.value.managers,
+                    homes: slot.value.homes, fields: fields,
+                },
+            })
+        }
+    } else if base_node.kind == LiaKind.Field {
+        let holder = lia_manager_eval(flow, run, base_node.a)
+        let array = LiaManagerValue {
+            refs: -1, managers: -1, homes: base.homes,
+            fields: lia_field_set(flow, -1, "[]", indexed),
+        }
+        let _heap_changed = lia_update_heap_fields(flow, holder.refs, base_node.name, array)
+        if holder.refs < 0 {
+            let owner = flow.module.nodes.index_get(base_node.a)
+            if owner.kind == LiaKind.Var {
+                let i = lia_find_local(run, owner.name, 0)
+                if i >= 0 {
+                    let slot = run.locals.index_get(i)
+                    let prior = lia_field_find(flow, slot.value.fields, base_node.name) ?? { lia_empty_value() }
+                    let field = lia_merge_value(flow, prior, array)
+                    let fields = lia_field_set(flow, slot.value.fields, base_node.name, field)
+                    let _set = run.locals.set(i, LiaLocal {
+                        name: slot.name,
+                        value: LiaManagerValue {
+                            refs: slot.value.refs, managers: slot.value.managers,
+                            homes: slot.value.homes, fields: fields,
+                        },
+                    })
+                }
+            }
+        }
+    }
+}
+
 fn lia_return_escape(flow: LiaManagerFlow, run: LiaManagerRun, refs: i64) {
     if refs < 0 { return }
     let link = flow.origins.index_get(refs)
@@ -790,6 +840,7 @@ fn lia_manager_stmt(flow: LiaManagerFlow, run: LiaManagerRun, id: i64) {
                     if target.ty < 0 || lia_may_contain_ref(flow.module, target.ty) ||
                        lia_type_kind(flow.module, target.ty) == LiaTypeKind.Struct {
                         lia_store(flow, run, homes, input, lia_manager_place_name(flow.module, node.a), node.span)
+                        lia_update_index(flow, run, node.a, input)
                     }
                 },
                 _ => { let _target = lia_manager_eval(flow, run, node.a) },
