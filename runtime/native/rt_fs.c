@@ -168,6 +168,50 @@ static int osfs_info_at(int64_t fd, const char* name, keel_pal_fs_info* out) {
     return KEEL_IO_OK;
 }
 
+#if defined(__linux__)
+static keel_io_err_t osfs_resolve_dir_componentwise(const struct keel_osfs_root* root,
+                                                    const char* rel_dir,
+                                                    keel_pal_fs_info* out) {
+    if (!root || !rel_dir || !*rel_dir) return KEEL_IO_INVALID_PATH;
+
+    char* path = strdup(rel_dir);
+    if (!path) return KEEL_IO_OTHER;
+    int64_t parent = root->handle;
+    int64_t child = -1;
+    char* component = path;
+    keel_io_err_t status = KEEL_IO_OK;
+    keel_pal_fs_info current;
+    for (;;) {
+        char* slash = strchr(component, '/');
+        if (slash) *slash = '\0';
+        child = keel_pal_fs_open_child(parent, component, PAL_FS_DIR);
+        if (child < 0) {
+            status = (keel_io_err_t)(-child);
+            break;
+        }
+        status = osfs_info_at(child, NULL, &current);
+        if (status != KEEL_IO_OK || current.kind != 2 || current.device != root->device) {
+            if (status == KEEL_IO_OK) status = KEEL_IO_PERMISSION_DENIED;
+            osfs_close_fd(child);
+            child = -1;
+            break;
+        }
+        if (parent != root->handle) osfs_close_fd(parent);
+        parent = child;
+        child = -1;
+        if (!slash) {
+            *out = current;
+            break;
+        }
+        component = slash + 1;
+    }
+    if (parent != root->handle) osfs_close_fd(parent);
+    if (child >= 0) osfs_close_fd(child);
+    free(path);
+    return status;
+}
+#endif
+
 static bool osfs_path_beneath(const struct keel_osfs_root* root, int64_t fd) {
 #if defined(__APPLE__)
     if (!root || !root->canonical) return true;
@@ -208,9 +252,16 @@ static keel_io_err_t osfs_verify_dir_beneath(const struct keel_osfs_root* root,
     int64_t resolved = keel_pal_fs_open_beneath(root->handle, rel_dir, PAL_FS_DIR | PAL_FS_READ);
     if (resolved == -(int64_t)PAL_FS_UNSUPPORTED) {
         keel_pal_fs_info live;
+        keel_pal_fs_info expected;
         int lst = osfs_info_at(dir_fd, NULL, &live);
+        int est = osfs_resolve_dir_componentwise(root, rel_dir, &expected);
         if (lst != KEEL_IO_OK) return (keel_io_err_t)lst;
-        if (live.kind != 2 || live.device != root->device) return KEEL_IO_PERMISSION_DENIED;
+        if (est != KEEL_IO_OK) return (keel_io_err_t)est;
+        if (live.kind != 2 || expected.kind != 2 ||
+            live.device != root->device || expected.device != root->device ||
+            live.device != expected.device || live.inode != expected.inode) {
+            return KEEL_IO_PERMISSION_DENIED;
+        }
         return KEEL_IO_OK;
     }
     if (resolved < 0) return KEEL_IO_PERMISSION_DENIED;
