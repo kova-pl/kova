@@ -109,6 +109,17 @@ class WorkflowCacheTests(unittest.TestCase):
         self.assertNotIn("if", jobs["ci-escalation"])
         self.assertEqual(jobs["prebuilt-suites"]["if"], REGULAR_CI)
 
+    def test_linux_toolchain_steps_use_shared_reuse_validation(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        for job_name in ("linux-x64-build", "linux-x64-tests", "linux-x64-extras", "linux-x64-cold-seed"):
+            with self.subTest(job=job_name):
+                runs = {step.get("name"): step.get("run", "") for step in jobs[job_name]["steps"]}
+                self.assertIn("--reuse-existing /opt/kova-host-tools", runs["Fetch the pinned Clang host tools"])
+                self.assertIn("--reuse-existing /opt/kova-sdk", runs["Fetch the pinned Linux toolchain SDK"])
+                self.assertIn("--github-env", runs["Fetch the pinned Clang host tools"])
+                self.assertIn("--github-env", runs["Fetch the pinned Linux toolchain SDK"])
+                self.assertNotIn("llvm-config", runs["Fetch the pinned Linux toolchain SDK"])
+
     def test_cache_warmer_calls_ci_on_main_for_build_inputs(self):
         workflow = load_workflow(WORKFLOWS / "ci-cache-warm.yml")
         ci = load_workflow(WORKFLOWS / "ci.yml")
