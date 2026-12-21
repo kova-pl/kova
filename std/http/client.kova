@@ -27,15 +27,39 @@ pub struct HttpIncomingResponse {
 pub fn format_http_host(host: String, port: u16, is_tls: bool) -> Result[String, HttpErr] {
     if port == 0 { return Err(HttpErr.InvalidPort) }
     if host == "" || !http_url_safe(host) { return Err(HttpErr.Malformed) }
-    let bracket = contains(host, ":") && !(starts_with(host, "[") && ends_with(host, "]"))
+    let size = byte_len(host)
+    let mut name = host
+    let mut bracket = false
+    let mut embedded_port: u16 = port
+    if starts_with(host, "[") {
+        let Some(close) = find_byte_offset(host, "]", 1) else { return Err(HttpErr.Malformed) }
+        if close == 1 { return Err(HttpErr.Malformed) }
+        name = http_slice(host, 1, close)
+        bracket = true
+        if close + 1 < size {
+            if http_byte(host, close + 1) != 58 { return Err(HttpErr.Malformed) }
+            embedded_port = try http_url_port(http_slice(host, close + 2, size))
+        }
+    } else {
+        let first = find_byte_offset(host, ":", 0) ?? size
+        let second = if first < size { find_byte_offset(host, ":", first + 1) ?? size } else { size }
+        if first < size && second == size {
+            name = http_slice(host, 0, first)
+            if name == "" { return Err(HttpErr.Malformed) }
+            embedded_port = try http_url_port(http_slice(host, first + 1, size))
+        } else if first < size {
+            bracket = true
+        }
+    }
+    if embedded_port != port { return Err(HttpErr.InvalidPort) }
     let default_port: u16 = if is_tls { 443 } else { 80 }
     let suffix = if port == default_port { "" } else { ":" + fmt_i64(builtin.to[i64](port)) }
     let brackets = if bracket { 2 } else { 0 }
-    if byte_len(host) > max_head_bytes() - byte_len("Host: ") - brackets - byte_len(suffix) {
+    if byte_len(name) > max_head_bytes() - byte_len("Host: ") - brackets - byte_len(suffix) {
         return Err(HttpErr.MessageTooLarge)
     }
-    let name = if bracket { "[" + host + "]" } else { host }
-    return Ok(name + suffix)
+    let formatted = if bracket { "[" + name + "]" } else { name }
+    return Ok(formatted + suffix)
 }
 
 pub struct HttpClientConn {
