@@ -2,7 +2,7 @@
 //!
 //! 1. QuotaArenaMgr routes real `new` allocations and enforces its byte quota.
 //! 2. PoolMgr serves fixed-slot allocations and resets its free list.
-//! 3. LimitMgr caps concurrent task admission under `with (task: ...)`.
+//! 3. LimitMgr caps concurrent task admission through explicit capability passing.
 //! 4. ServiceErrMgr isolates a real runtime trap and records it.
 //! 5. HttpMgr combines safe memory policy, task and error management.
 //! Raw storage providers are sealed; manager reclamation requires unsafe.
@@ -169,17 +169,15 @@ fn main() -> i64 {
     let inner = TaskMgr.local(2)
     let limiter = LimitMgr.create(inner, 1)
     defer limiter.destroy()
-    with (task: limiter) {
-        assert_eq(match limiter.spawn_entry(1, 0) { Ok(_) => 1, Err(_) => 0 }, 1)
-        assert_eq(match limiter.spawn_entry(2, 0) {
-            Ok(_) => 1,
-            Err(SpawnErr.Overloaded) => 0,
-            Err(_) => 9,
-        }, 0)
-        assert_eq(limiter.active_count(), 1)
-        assert_eq(if limiter.join_all(Deadline.none()) { 1 } else { 0 }, 1)
-        assert_eq(limiter.active_count(), 0)
-    }
+    assert_eq(match limiter.spawn_entry(1, 0) { Ok(_) => 1, Err(_) => 0 }, 1)
+    assert_eq(match limiter.spawn_entry(2, 0) {
+        Ok(_) => 1,
+        Err(SpawnErr.Overloaded) => 0,
+        Err(_) => 9,
+    }, 0)
+    assert_eq(limiter.active_count(), 1)
+    assert_eq(if limiter.join_all(Deadline.none()) { 1 } else { 0 }, 1)
+    assert_eq(limiter.active_count(), 0)
     assert_eq(limiter.admitted_count(), 1)
     assert_eq(limiter.rejected_count(), 1)
     println("task ok")
@@ -225,7 +223,7 @@ fn main() -> i64 {
     assert_eq(http_mem.alloc_bytes(8192, 16), 0)
     assert_eq(http_mgr.attempts.get(), 1)
     assert_eq(http_mgr.accepted.get(), 0)
-    with (mem: http_mem, task: http_mgr, err: http_mgr) {
+    with (mem: http_mem, err: http_mgr) {
         let item = new CompositeItem { value: 99 }
         assert_eq(item.value, 99)
         assert_eq(match http_mgr.spawn_entry(1, 0) { Ok(_) => 1, Err(_) => 0 }, 1)
