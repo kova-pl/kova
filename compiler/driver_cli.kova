@@ -20,24 +20,24 @@ pub fn driver_write(text: String, write: fn(String) -> bool, status: i64) -> i64
     if text != "" && !write(text) { return DRIVER_USAGE }; return status
 }
 
-pub struct DriverDiagnostic { code: String, message: String, argument: i64, }
-pub struct DriverOption { name: String, value: String, }
+pub struct DriverDiagnostic { pub code: String, pub message: String, pub argument: i64, }
+pub struct DriverOption { pub name: String, pub value: String, }
 // Owns all vector storage; strings are immutable values. argv includes argv[0].
 // Parsing has no environment, filesystem, output or process side effects.
 pub struct DriverCommandPlan {
-    command: String,
-    action: String,
-    inputs: DomainVec[String],
-    options: DomainVec[DriverOption],
-    program_args: DomainVec[String],
-    test_args: DomainVec[String],
-    diagnostics: DomainVec[DriverDiagnostic],
-    output: String,
-    output_specified: bool,
-    opt_level: i64,
-    json_diagnostics: bool,
-    syntax_only: bool,
-    args_start: i64,
+    pub command: String,
+    pub action: String,
+    pub inputs: DomainVec[String],
+    pub options: DomainVec[DriverOption],
+    pub program_args: DomainVec[String],
+    pub test_args: DomainVec[String],
+    pub diagnostics: DomainVec[DriverDiagnostic],
+    pub output: String,
+    pub output_specified: bool,
+    pub opt_level: i64,
+    pub json_diagnostics: bool,
+    pub syntax_only: bool,
+    pub args_start: i64,
 }
 
 pub fn driver_plan_new(argc: i64) -> DriverCommandPlan {
@@ -64,6 +64,42 @@ pub fn driver_option(plan: DriverCommandPlan, name: String) -> Option[String] {
 pub fn driver_has_option(plan: DriverCommandPlan, name: String) -> bool { return driver_option(plan, name).is_some() }
 pub fn driver_plan_status(plan: DriverCommandPlan) -> i64 {
     return if plan.diagnostics.is_empty() { DRIVER_SUCCESS } else { DRIVER_USAGE }
+}
+
+pub fn driver_test_program_args(plan: DriverCommandPlan) -> DomainVec[String] {
+    let out = DomainVec[String].new()
+    if driver_has_option(plan, "--doc") || driver_has_option(plan, "--internal-agent-test-diagnostics") {
+        return out
+    }
+    if !plan.test_args.is_empty() {
+        let mut i: i64 = 0
+        while i < plan.test_args.len() {
+            out.push(plan.test_args.index_get(i))
+            i += 1
+        }
+        return out
+    }
+    if plan.action == "tool" || driver_has_option(plan, "--json") {
+        let mut i: i64 = 0
+        while i < plan.program_args.len() {
+            if plan.program_args.index_get(i) == "--" {
+                i += 1
+                while i < plan.program_args.len() {
+                    out.push(plan.program_args.index_get(i))
+                    i += 1
+                }
+                break
+            }
+            i += 1
+        }
+        return out
+    }
+    let mut i: i64 = 0
+    while i < plan.program_args.len() {
+        out.push(plan.program_args.index_get(i))
+        i += 1
+    }
+    return out
 }
 
 fn driver_bad(plan: DriverCommandPlan, at: i64, message: String) {
@@ -379,14 +415,20 @@ pub fn driver_parse_cli(argv: DomainVec[String]) -> DriverCommandPlan {
         let at = i; let arg = argv.index_get(i)
         if contains(arg, "\0") { driver_bad(plan, at, "NUL byte in argument"); break }
         if arg == "--" {
-            if plan.command == "run" || plan.command == "test" { plan.args_start = i + 1; i += 1
+            let forward_program_args = plan.command == "run" ||
+                (plan.command == "test" &&
+                 !driver_has_option(plan, "--doc") &&
+                 !driver_has_option(plan, "--internal-agent-test-diagnostics"))
+            if forward_program_args {
+                plan.args_start = i + 1; i += 1
                 while i < argv.len() {
                     let forwarded_arg = argv.index_get(i)
                     plan.program_args.push(forwarded_arg)
                     if plan.command == "test" { plan.test_args.push(forwarded_arg) }
                     i += 1
                 }
-            } else { i += 1
+            } else {
+                i += 1
                 while i < argv.len() { plan.inputs.push(argv.index_get(i)); i += 1 }
             }
             break
