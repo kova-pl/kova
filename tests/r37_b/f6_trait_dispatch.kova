@@ -195,6 +195,26 @@ fn run_check_snippet(tag: String, source: String) -> (bool, String) {
     return (ok, stdout_text + "\n" + stderr_text)
 }
 
+fn run_project_check(tag: String, provider_source: String, consumer_source: String) -> (bool, String) {
+    let tmp_root = temp_root_dir()
+    let fs = OsFs.open(tmp_root) catch { return (false, "failed to open temp root") }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { return (false, "failed to create project temp dir") }
+    defer { let _ = fs.remove_all(dir) }
+    let provider_rel = f"{dir}/provider.kova"
+    let consumer_rel = f"{dir}/consumer.kova"
+    fs.write_all(provider_rel, provider_source) catch { return (false, "failed to write provider") }
+    fs.write_all(consumer_rel, consumer_source) catch { return (false, "failed to write consumer") }
+    let cmd = Cmd.new(kova_compiler_path()) catch { return (false, "failed to construct kova Cmd") }
+    let out = cmd.arg("check").arg(f"{tmp_root}/{consumer_rel}").output() catch {
+        return (false, "failed to execute project check for " + tag)
+    }
+    defer out.drop()
+    let stdout_text = out.stdout_str() catch { "" }
+    let stderr_text = out.stderr_str() catch { "" }
+    return (out.success(), stdout_text + "\n" + stderr_text)
+}
+
 fn assert_check_fails_with(tag: String, source: String, expected_code: String) -> void {
     let (ok, output) = run_check_snippet(tag, source)
     assert_msg(!ok, "expected failure " + expected_code + " for " + tag + ", but check succeeded")
@@ -337,4 +357,24 @@ fn test_reject_inherent_and_missing_concrete_inst_e0210() {
         "struct InstBox[T] { v: T }\ntrait OnlyInt {\n    fn run(self) -> i64\n}\nimpl OnlyInt for InstBox[i64] {\n    fn run(self) -> i64 { return self.v }\n}\nfn invoke[T: OnlyInt](x: T) -> i64 { return x.run() }\nfn main() -> i64 {\n    let b = InstBox[bool] { v: true }\n    return invoke(b)\n}\n",
         "E0210",
     )
+}
+
+
+@test("cross-package private trait identity and concrete imported impl heads remain distinct")
+fn test_cross_package_private_trait_and_impl_head_imports() {
+    let provider = "package upstream_readable\n" +
+        "trait Readable { fn read(self) -> i64 }\n" +
+        "pub struct ImportedBox[T] { pub value: T }\n" +
+        "impl Readable for ImportedBox[i64] { fn read(self) -> i64 { return 101 } }\n" +
+        "impl Readable for ImportedBox[bool] { fn read(self) -> i64 { return 202 } }\n" +
+        "pub fn read_value[T: Readable](x: T) -> i64 { return x.read() }\n"
+    let consumer = "package downstream_readable\n" +
+        "import upstream_readable.{ImportedBox, read_value}\n" +
+        "trait Readable { fn read(self) -> i64 }\n" +
+        "fn main() -> i64 {\n" +
+        "    let x = ImportedBox[bool] { value: true }\n" +
+        "    return read_value(x)\n" +
+        "}\n"
+    let (ok, output) = run_project_check("private_trait_import", provider, consumer)
+    assert_msg(ok, "cross-package private trait import failed: " + output)
 }
