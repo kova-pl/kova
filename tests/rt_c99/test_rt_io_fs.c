@@ -1031,6 +1031,11 @@ typedef struct {
     unsigned open_beneath_calls;
     unsigned info_calls;
     unsigned scan_calls;
+    unsigned rename_on_open_beneath_call;
+    const char* rename_source;
+    const char* rename_target;
+    const char* rename_replacement;
+    bool renamed;
 } read_dir_hook_state_t;
 
 static read_dir_hook_state_t read_dir_hook;
@@ -1055,6 +1060,11 @@ uintptr_t __wrap_keel_pal_fs_scan_borrowed(int64_t file);
 int64_t __wrap_keel_pal_fs_open_beneath(int64_t root, const char *relative, uint32_t mode) {
     if (read_dir_hook.active) {
         ++read_dir_hook.open_beneath_calls;
+        if (read_dir_hook.rename_on_open_beneath_call == read_dir_hook.open_beneath_calls) {
+            CHECK(rename(read_dir_hook.rename_source, read_dir_hook.rename_target) == 0);
+            CHECK(create_directory(read_dir_hook.rename_replacement));
+            read_dir_hook.renamed = true;
+        }
         if (read_dir_hook.force_open_beneath_unsupported) {
             return -(int64_t)PAL_FS_UNSUPPORTED;
         }
@@ -1199,6 +1209,7 @@ static void test_fs_os_read_dir_validation(void) {
     CHECK(read_dir_hook.open_beneath_calls == 1 && read_dir_hook.scan_calls == 0);
 
     read_dir_hook = (read_dir_hook_state_t){0};
+
 #endif
 
     keel_mem_pop();
@@ -1519,6 +1530,43 @@ static void test_fs_os_confinement_metadata_and_remove_all(void) {
     assert_all_hook_fds_closed();
 
     read_dir_hook = (read_dir_hook_state_t){0};
+
+    /* A fallback verification must reject a held directory after its path is renamed. */
+    const test_path_t moved_deep = join_path(fixture.outside.text, "moved-deep");
+    const test_path_t moved_deep_file = join_path(moved_deep.text, "file.txt");
+    const test_path_t replacement_deep = join_path(fixture.root.text, "sub/deep");
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .rename_on_open_beneath_call = 2,
+        .rename_source = replacement_deep.text,
+        .rename_target = moved_deep.text,
+        .rename_replacement = replacement_deep.text,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_chmod(fs, "sub/deep/file.txt", 0600u) == KEEL_IO_PERMISSION_DENIED);
+    CHECK(read_dir_hook.renamed && test_path_mode(moved_deep_file.text) == (mode_t)0644u);
+    read_dir_hook.active = false;
+    assert_all_hook_fds_closed();
+
+    CHECK(keel_fs_os_mkdir_all(fs, "rm_race/inner") == KEEL_IO_OK);
+    CHECK(keel_fs_os_write_atomic(fs, "rm_race/inner/keep.txt", "keep") == KEEL_IO_OK);
+    const test_path_t moved_tree = join_path(fixture.outside.text, "moved-tree");
+    const test_path_t moved_tree_file = join_path(moved_tree.text, "inner/keep.txt");
+    const test_path_t replacement_tree = join_path(fixture.root.text, "rm_race");
+    read_dir_hook = (read_dir_hook_state_t){
+        .active = true,
+        .force_open_beneath_unsupported = true,
+        .rename_on_open_beneath_call = 2,
+        .rename_source = replacement_tree.text,
+        .rename_target = moved_tree.text,
+        .rename_replacement = replacement_tree.text,
+        .info_fd = -1,
+    };
+    CHECK(kova_rt_fs_os_remove_all(fs, "rm_race") == KEEL_IO_PERMISSION_DENIED);
+    CHECK(read_dir_hook.renamed && path_exists(moved_tree_file.text));
+    read_dir_hook.active = false;
+    assert_all_hook_fds_closed();
 #endif
 
     keel_fs_os_destroy(fs);
