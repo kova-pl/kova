@@ -61,11 +61,14 @@ def _resolve_kova_bin() -> Path:
 
 
 def _run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["KOVA_NO_CACHE"] = "1"
     return subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
         text=True,
         capture_output=True,
+        env=env,
         timeout=120,
     )
 
