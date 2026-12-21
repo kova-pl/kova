@@ -359,3 +359,42 @@ fn var_and_field_assign_preserve_behavior_and_dedup() {
     assert_eq(report.diagnostics.index_get(0).code, "E0241")
     assert_eq(report.diagnostics.index_get(0).span.offset, 300)
 }
+
+@test("index store then indexed read propagates reference into Global holder")
+fn index_store_indexed_read_global_holder_e0241() {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    let create = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr = mgr_let(m, "request", create)
+    let req_ref = mgr_let(m, "request_ref", mgr_new(m, 1, mgr_var(m, "request")))
+
+    // global_slice[0] = request_ref, then read global_slice[0].
+    let global_slice = mgr_let(m, "global_slice", mgr_other(m, 3))
+    let indexed_target = mgr_index(m, mgr_var(m, "global_slice"), mgr_int(m, 3, 0), 1)
+    let indexed_store = mgr_assign(m, indexed_target, mgr_var(m, "request_ref"), empty_span())
+    let indexed_read = mgr_index(m, mgr_var(m, "global_slice"), mgr_int(m, 3, 0), 1)
+
+    // global_holder.held = global_slice[0]
+    let global_holder = mgr_let(m, "global_holder", mgr_new(m, 1, -1))
+    let held = mgr_field(m, mgr_var(m, "global_holder"), "held", 1)
+    let holder_store = mgr_assign(m, held, indexed_read, LiaSpan { offset: 380, length: 31 })
+
+    let body = mgr_ids(m.ids, [req_mgr, req_ref, global_slice, indexed_store, global_holder, holder_store])
+    m.functions.push(mgr_function("main", "example", body))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    assert_eq(report.edges.len(), 2)
+    let edge = report.edges.index_get(1)
+    assert_eq(edge.holder_role, "Global")
+    assert_eq(edge.target_role, "Request")
+    assert_eq(edge.field_name, "held")
+    assert_eq(edge.assignment_chain, "new(request) -> request_ref -> global_slice[] -> global_holder.held")
+    assert_eq(report.diagnostics.len(), 2)
+    assert_eq(report.diagnostics.index_get(1).code, "E0241")
+    assert_eq(report.diagnostics.index_get(1).span.offset, 380)
+}
