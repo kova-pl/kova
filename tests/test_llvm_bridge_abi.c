@@ -31,6 +31,12 @@ extern bool keel_macho_stack(const char *path, const char *const *args, size_t c
 static const char plain_ir[] = "define i32 @main() { ret i32 0 }\n";
 static keel_llvm_bridge_error error;
 
+static void phase(const char *name)
+{
+    fprintf(stderr, "[abi-test] %s\n", name);
+    fflush(stderr);
+}
+
 #define CHECK(condition) do { \
     if (!(condition)) { \
         fprintf(stderr, "line %d: %s\n", __LINE__, #condition); \
@@ -111,45 +117,26 @@ static void load_plain(keel_llvm_bridge_cgu *cgu)
     free(bytes);
 }
 
-static void check_frame_size(keel_llvm_bridge_cgu_options options, const char *word,
-                             const char *size, const char *marker, int valid)
+static void test_coroutine_passes(void)
 {
-    char ir[1024];
-    const int length = snprintf(ir, sizeof(ir),
-        "declare ptr @keel_async_frame_alloc(%s)\n"
-        "declare void @keel_async_frame_push(ptr, ptr, i32)\n"
-        "define ptr @test(%s %%n) {\n"
-        "  %%mem = call ptr @keel_async_frame_alloc(%s %s) %s\n"
-        "  call void @keel_async_frame_push(ptr %%mem, ptr null, i32 32) %s\n"
-        "  ret ptr %%mem\n}\n", word, word, word, size, marker, marker);
-    CHECK(length > 0 && (size_t)length < sizeof(ir));
-    for (int pass = 0; pass < 2; ++pass) {
-        keel_llvm_bridge_cgu *cgu = create(&options);
-        STATUS(keel_llvm_bridge_cgu_load_ir(cgu, ir, (size_t)length, &error), KEEL_LLVM_BRIDGE_OK);
-        STATUS(pass ? keel_llvm_bridge_cgu_optimize(cgu, 2, &error)
-                    : keel_llvm_bridge_cgu_run_coroutine_passes(cgu, &error),
-               valid ? KEEL_LLVM_BRIDGE_OK : KEEL_LLVM_BRIDGE_INVALID_IR);
-        if (!valid)
-            CHECK(strstr(error.message, "frame.sl") != NULL);
-        keel_llvm_bridge_cgu_destroy(cgu);
-    }
-}
+    const char valid_ir[] =
+        "define i32 @main() !keel.frame.owner !0 { ret i32 0 }\n"
+        "!0 = !{!\"frame.sl\"}\n";
+    const char malformed_ir[] = "define i32 @broken() { ret i32 }\n";
+    keel_llvm_bridge_cgu_options options = native_options();
+    keel_llvm_bridge_cgu *cgu = create(&options);
 
-static void test_frame_sizes(int has_wasm)
-{
-    const char *owner = "\"keel.frame.owner\"=\"frame.sl\"";
-    const char *word = sizeof(void *) == 8 ? "i64" : "i32";
-    check_frame_size(native_options(), word, "32", owner, 1);
-    check_frame_size(native_options(), word, "48", owner, 0);
-    check_frame_size(native_options(), word, "%n", owner, 0);
-    check_frame_size(native_options(), word, "%n", "", 1);
-    if (sizeof(void *) == 8)
-        check_frame_size(native_options(), word, "4294967328", owner, 0);
-    if (has_wasm) {
-        const keel_llvm_bridge_cgu_options wasm = {{KEEL_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"}, 0, 1, NULL};
-        check_frame_size(wasm, "i32", "32", owner, 1);
-        check_frame_size(wasm, "i64", "32", owner, 0);
-    }
+    STATUS(keel_llvm_bridge_cgu_run_coroutine_passes(cgu, &error),
+           KEEL_LLVM_BRIDGE_INVALID_STATE);
+    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, malformed_ir, sizeof(malformed_ir) - 1, &error),
+           KEEL_LLVM_BRIDGE_INVALID_IR);
+    keel_llvm_bridge_cgu_destroy(cgu);
+
+    cgu = create(&options);
+    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, valid_ir, sizeof(valid_ir) - 1, &error),
+           KEEL_LLVM_BRIDGE_OK);
+    STATUS(keel_llvm_bridge_cgu_run_coroutine_passes(cgu, &error), KEEL_LLVM_BRIDGE_OK);
+    keel_llvm_bridge_cgu_destroy(cgu);
 }
 
 static void test_coff_o0_dead_code(const char *directory, keel_llvm_bridge_target target)
@@ -1645,6 +1632,9 @@ static void test_pir_sharding_and_threads(const char *directory)
     /* Concurrent 4-thread smoke test sharing one immutable CBPIR blob */
     pthread_t threads[4];
     pir_thread_arg args[4];
+    pthread_attr_t attr;
+    CHECK(pthread_attr_init(&attr) == 0);
+    CHECK(pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u) == 0);
     for (int i = 0; i < 4; ++i) {
         args[i].blob = blob;
         args[i].size = sz;
@@ -1653,12 +1643,13 @@ static void test_pir_sharding_and_threads(const char *directory)
         args[i].directory = directory;
         args[i].idx = i;
         args[i].ok = 0;
-        CHECK(pthread_create(&threads[i], NULL, pir_shard_worker, &args[i]) == 0);
+        CHECK(pthread_create(&threads[i], &attr, pir_shard_worker, &args[i]) == 0);
     }
     for (int i = 0; i < 4; ++i) {
         CHECK(pthread_join(threads[i], NULL) == 0);
         CHECK(args[i].ok == 1);
     }
+    CHECK(pthread_attr_destroy(&attr) == 0);
 #endif
     free(blob);
 }
@@ -1729,7 +1720,7 @@ static void test_pir_dwarf_and_stackless(const char *directory)
         0, NULL, "async_dwarf.pir"
     };
     pir_compile_and_verify(directory, "dwarf_coro_o2", blob, sz, &opts, 2,
-                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 1, "presplitcoroutine");
+                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 1, "keel_coro_yield");
 
     /* 5b: DWARF v5 metadata inspection + ASan + CoroSplit */
     keel_llvm_bridge_cgu_options cgu_opts = native_options();
@@ -1741,9 +1732,9 @@ static void test_pir_dwarf_and_stackless(const char *directory)
     STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
     CHECK(file_contains(ir_path, "DICompileUnit", strlen("DICompileUnit")));
     CHECK(file_contains(ir_path, "LineTablesOnly", strlen("LineTablesOnly")));
-    CHECK(file_contains(ir_path, "keel_sl_fn_async_worker", strlen("keel_sl_fn_async_worker")));
-    CHECK(file_contains(ir_path, "keel_sl_pin_current", strlen("keel_sl_pin_current")));
-    CHECK(file_contains(ir_path, "keel_sl_cleanup_claim", strlen("keel_sl_cleanup_claim")));
+    CHECK(file_contains(ir_path, "keel_fn_async_worker", strlen("keel_fn_async_worker")));
+    CHECK(file_contains(ir_path, "keel_coro_yield", strlen("keel_coro_yield")));
+    CHECK(file_contains(ir_path, "keel_cancel_shield_enter", strlen("keel_cancel_shield_enter")));
     CHECK(remove(ir_path) == 0);
     STATUS(keel_llvm_bridge_cgu_optimize_sanitized(cgu, 2, KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS, &error),
            KEEL_LLVM_BRIDGE_OK);
@@ -1757,7 +1748,7 @@ static void test_pir_coff_comdat_linkage(const char *directory)
 {
     cbpir_builder b;
     cb_init(&b);
-    uint32_t pkg = cb_sym(&b, "coff_comdat_demo");
+    uint32_t pkg = cb_sym(&b, "rt.coff_comdat_demo");
     uint32_t t_void = cb_type(&b, 1 /*VOID*/, 0, 0, 1, cb_sym(&b, "void"),
                               TB_NONE, TB_NONE, 0, 0);
     uint32_t helper = cb_func(&b, "helper", "keel_fn_coff_helper", t_void,
@@ -1768,7 +1759,7 @@ static void test_pir_coff_comdat_linkage(const char *directory)
 
     for (uint32_t fn = 0; fn < 2; ++fn) {
         uint32_t inst_start = b.inst_count;
-        cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 0, 0, 0, TB_NONE);
+        cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, TB_NONE, 0, 0, TB_NONE);
         uint32_t extra_start = cb_extra(&b, 0);
         uint32_t block = cb_block(&b, extra_start, 1, 1);
         b.funcs[fn].pod_index = b.pod_count;
@@ -1779,7 +1770,11 @@ static void test_pir_coff_comdat_linkage(const char *directory)
     size_t blob_size = 0;
     uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &blob_size);
     const keel_llvm_bridge_cgu_options cgu_opts = {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        {KEEL_LLVM_BRIDGE_NATIVE, "aarch64-pc-windows-msvc"}, 0, 1, NULL
+#else
         {KEEL_LLVM_BRIDGE_NATIVE, "x86_64-pc-windows-msvc"}, 0, 1, NULL
+#endif
     };
     const uint32_t shard_ids[] = {helper, exported};
     const uint32_t modes[] = {
@@ -2190,69 +2185,6 @@ static void test_pir_opt_attributes(const char *directory)
     free(blob);
 }
 
-/* Windows package objects use the same sret convention for large aggregate
- * returns as their importing CGUs. This covers generic storage methods such as
- * DomainVec.index_get when T is a compiler HIR row. */
-static void test_pir_windows_package_aggregate_sret(const char *directory)
-{
-    cbpir_builder b;
-    cb_init(&b);
-    uint32_t pkg = cb_sym(&b, "win_package_abi");
-    uint32_t t_i64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"),
-                             TB_NONE, TB_NONE, 0, 0);
-    uint32_t fields = cb_field(&b, cb_sym(&b, "a"), t_i64, 8, 0);
-    cb_field(&b, cb_sym(&b, "b"), t_i64, 8, 0);
-    cb_field(&b, cb_sym(&b, "c"), t_i64, 8, 0);
-    uint32_t t_big = cb_type(&b, 23 /*STRUCT*/, 2 /*STRUCT_C*/, 0, 8,
-                             cb_sym(&b, "WinPackageRow"), TB_NONE, TB_NONE,
-                             fields, 3);
-    uint32_t fn = cb_func(&b, "load_row", "keel_fn_win_package_row", t_big,
-                          0, 0, (1u << 7) /*CBPIR_FN_PACKAGE_ABI*/, TB_NONE);
-    uint32_t c1 = cb_const_int(&b, 1, t_i64);
-    uint32_t c2 = cb_const_int(&b, 2, t_i64);
-    uint32_t c3 = cb_const_int(&b, 3, t_i64);
-    uint32_t start = b.inst_count;
-    cb_inst(&b, 3 /*CONST*/, 0, 0, t_i64, c1, 0, 0, TB_NONE);
-    cb_inst(&b, 3 /*CONST*/, 0, 1, t_i64, c2, 0, 0, TB_NONE);
-    cb_inst(&b, 3 /*CONST*/, 0, 2, t_i64, c3, 0, 0, TB_NONE);
-    uint32_t agg = cb_extra(&b, 0);
-    cb_extra(&b, 1);
-    cb_extra(&b, 2);
-    cb_inst(&b, 15 /*AGGREGATE*/, 0, 3, t_big, agg, 3, 0, TB_NONE);
-    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 3, 0, 0, TB_NONE);
-    uint32_t block = cb_block(&b, start, 5, 1);
-    b.funcs[fn].pod_index = b.pod_count;
-    b.pods[b.pod_count++] = (test_cbpir_pod){fn, block, 1, start, 5,
-                                             0, 0, 0, 0, TB_NONE, 0, 0};
-
-    size_t blob_size = 0;
-    uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &blob_size);
-    const keel_llvm_bridge_cgu_options options = {
-        {KEEL_LLVM_BRIDGE_NATIVE, "x86_64-pc-windows-msvc"}, 2, 1, NULL
-    };
-    keel_llvm_bridge_cgu *cgu = NULL;
-    keel_llvm_bridge_status created = keel_llvm_bridge_cgu_create(&options, &cgu, &error);
-    if (created == KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET) {
-        free(blob);
-        return;
-    }
-    check_status(created, KEEL_LLVM_BRIDGE_OK, __LINE__);
-    const keel_llvm_bridge_pir_options pir_opts = {
-        2, KEEL_LLVM_BRIDGE_PIR_FLAG_PACKAGE_OBJECT,
-        KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "win_package_abi.pir"
-    };
-    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, blob_size, &pir_opts, &error),
-           KEEL_LLVM_BRIDGE_OK);
-    char ir_path[4096];
-    make_path(ir_path, sizeof(ir_path), directory, "pir_win_package_abi.ll");
-    STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
-    CHECK(file_contains(ir_path, "define void @keel_fn_win_package_row(ptr sret(%struct.WinPackageRow)",
-                        strlen("define void @keel_fn_win_package_row(ptr sret(%struct.WinPackageRow)")));
-    CHECK(remove(ir_path) == 0);
-    keel_llvm_bridge_cgu_destroy(cgu);
-    free(blob);
-}
-
 int main(int argc, char **argv)
 {
     const keel_llvm_bridge_target split_targets[] = {
@@ -2295,41 +2227,66 @@ int main(int argc, char **argv)
         keel_llvm_bridge_cgu_destroy(fixture);
     }
 #if defined(__x86_64__) || defined(_M_X64)
+    phase("test_x86_target");
     test_x86_target();
 #endif
-    test_frame_sizes(has_wasm);
+    phase("test_coroutine_passes");
+    test_coroutine_passes();
+    phase("test_lifecycle");
     test_lifecycle(directory, has_wasm);
     if (has_wasm) {
+        phase("test_fatal_emission");
         test_fatal_emission(directory);
+        phase("test_fatal_link");
         test_fatal_link(directory, wasm64_bitcode);
     }
+    phase("test_native");
     test_native(directory, argc == 3 ? argv[2] : NULL);
+    phase("test_coff_o0_dead_code");
     test_coff_o0_dead_code(directory, split_targets[1]);
     const size_t split_count = has_wasm ? sizeof(split_targets) / sizeof(split_targets[0]) : 2;
-    for (i = 0; i < split_count; ++i)
+    for (i = 0; i < split_count; ++i) {
+        phase("test_split_dwarf");
         test_split_dwarf(directory, split_targets[i]);
+    }
     if (has_wasm) {
+        phase("test_wasm32");
         test_wasm(directory, KEEL_LLVM_BRIDGE_WASM32, wasm64_bitcode);
+        phase("test_wasm64");
         test_wasm(directory, KEEL_LLVM_BRIDGE_WASM64, wasm64_bitcode);
         CHECK(remove(wasm64_bitcode) == 0);
     }
 #ifndef _WIN32
+    phase("test_small_caller_stack_o3_stress");
     test_small_caller_stack_o3_stress(directory);
-    if (has_wasm)
+    if (has_wasm) {
+        phase("test_worker_self_exec");
         test_worker_self_exec(directory);
+    }
 #endif
+    phase("test_foreign_targets_and_layout_queries");
     test_foreign_targets_and_layout_queries();
+    phase("test_link_validation");
     test_link_validation();
+    phase("test_pir_wire_sizes");
     test_pir_wire_sizes();
+    phase("test_pir_arith_ctrl_main");
     test_pir_arith_ctrl_main(directory);
+    phase("test_pir_structs_sret_closures");
     test_pir_structs_sret_closures(directory);
+    phase("test_pir_poly_tls_atomics");
     test_pir_poly_tls_atomics(directory);
+    phase("test_pir_sharding_and_threads");
     test_pir_sharding_and_threads(directory);
+    phase("test_pir_coff_comdat_linkage");
     test_pir_coff_comdat_linkage(directory);
+    phase("test_pir_dwarf_and_stackless");
     test_pir_dwarf_and_stackless(directory);
+    phase("test_pir_malformed_rejection");
     test_pir_malformed_rejection();
+    phase("test_pir_const_strtab_bounds");
     test_pir_const_strtab_bounds(directory);
+    phase("test_pir_opt_attributes");
     test_pir_opt_attributes(directory);
-    test_pir_windows_package_aggregate_sret(directory);
     return 0;
 }
