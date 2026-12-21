@@ -23,15 +23,15 @@ cd -- "$scratch"
 
 "${CC:-cc}" -std=c11 -c "$suite_dir/process_signals.c" -o process_signals.o
 source_file="$suite_dir/signal_test.kova"
-expected="$(sed -n 's/^@test("\(.*\)")$/[PASS] \1/p' "$source_file")"
+expected="$(grep -Ec '^[[:space:]]*@test([[:space:]]*\(|[[:space:]]*$)' "$source_file")"
 if ! "$compiler" test "$source_file" --link-lib="$scratch/process_signals.o" > result.log; then
     cat result.log
     exit 1
 fi
 cat result.log
-passed="$(sed -n '/^\[PASS\] /p' result.log)"
-if [[ -z "$expected" || "$passed" != "$expected" ]]; then
+passed="$(grep -c '^\[PASS\] ' result.log || true)"
+if grep -Eq '^\[(SKIP|FAIL)' result.log || (( passed != expected )); then
     printf 'Expected every declared signal test to pass.\n' >&2
     exit 1
 fi
-printf '%s passed, 0 failed, 0 skipped\n' "$(printf '%s\n' "$passed" | wc -l | tr -d '[:space:]')"
+printf '%s passed, 0 failed, 0 skipped\n' "$passed"
