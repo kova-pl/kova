@@ -503,6 +503,69 @@ pub fn h2c_find_drop_fn(ctx: H2cCtx, hir_ty: u32) -> u32 {
     return compat_hit
 }
 
+pub fn h2c_drop_field_key(lid: u32, path: String) -> String {
+    return "$df_field:" + hir_fmt_i64(hir_i64(lid)) + path
+}
+
+fn h2c_emit_guarded_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hir_ty: u32,
+                           lid: u32, path: String, out_insts: DomainVec[u32], span: AstSpan,
+                           stmt_insts: DomainVec[u32]) -> Result[PodBuilder, String] {
+    if !ctx.hir.pool.is_unique(hir_ty) { return Ok(pb) }
+    let drop_fn = h2c_find_drop_fn(ctx, hir_ty)
+    if drop_fn != CBPIR_NONE {
+        let key = h2c_drop_field_key(lid, path)
+        let df_sym = if let Some(existing) = pb.drop_field_flag_syms.get(key) {
+            existing
+        } else {
+            let sym = ctx.pool.intern_sym(key)?
+            let cid = ctx.pool.intern_const_scalar(1, CBPIR_CONST_BOOL, ctx.bool_tid)?
+            let cval = pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, cid, 0, 0, span)
+            stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sym, cval, ctx.bool_tid, span))
+            let _ = pb.drop_field_flag_syms.insert(key, sym)
+            sym
+        }
+        let then_blk = pb.reserve_block(0)
+        let sr = h2c_emit_set_bool_sym(mut ctx, pb, df_sym, false, span)?
+        let set_false = sr.0
+        pb = sr.1
+        let estart = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(val_id)?
+        let cid = pb.emit_val(CBPIR_OP_CALL_RESOLVED, 0, ctx.void_tid, estart, 1, drop_fn, span)
+        let xstart = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+        let _ = ctx.pool.push_extra(cid)?
+        let drop_stmt = pb.emit_stmt(CBPIR_OP_EXPR_STMT, 0, ctx.void_tid, xstart, 2, 0, span)
+        let tstart = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(set_false)?
+        let _ = ctx.pool.push_extra(drop_stmt)?
+        pb.patch_block(then_blk, CbpirBlock {
+            insts_start: tstart, insts_len: 2, tail_inst: CBPIR_NONE,
+            cleanups_start: 0, cleanups_len: 0, flags: 0,
+        })
+        let df_var = pb.emit_val(CBPIR_OP_VAR, 0, ctx.bool_tid, df_sym, 0, 0, span)
+        out_insts.push(pb.emit_stmt(CBPIR_OP_BRANCH, 0, ctx.void_tid, df_var, then_blk, CBPIR_NONE, span))
+        return Ok(pb)
+    }
+    let trow = ctx.hir.pool.type_row(hir_ty)
+    if trow.kind == HIR_TY_STRUCT && trow.def_id != HIR_NONE && hir_i64(trow.def_id) < ctx.hir.types.len() {
+        let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
+        let mut fi: i64 = hir_i64(td.field_len)
+        while fi > 0 {
+            fi -= 1
+            let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+            if ctx.hir.pool.is_unique(fd.type_id) {
+                let fname = ctx.hir.pool.sym_text(fd.name_sym)
+                let fsym = ctx.pool.intern_sym(fname)?
+                let fcb_ty = h2c_map_ty(ctx, fd.type_id)
+                let fval = pb.emit_val(CBPIR_OP_FIELD, 0, fcb_ty, val_id, h2c_u32(fi), fsym, span)
+                pb = h2c_emit_guarded_drop_insts(mut ctx, pb, fval, fd.type_id, lid,
+                    path + "." + hir_fmt_i64(fi), out_insts, span, stmt_insts)?
+            }
+        }
+    }
+    return Ok(pb)
+}
+
 pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u32,
                            hir_ty: u32, cb_ty: u32, span: AstSpan,
                            stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[PodBuilder, String] {
@@ -511,7 +574,7 @@ pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, ls
     let drop_insts = DomainVec[u32].with_capacity(4)
     defer drop_insts.drop()
     let lval = pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, lsym, 0, 0, span)
-    pb = h2c_emit_drop_insts(mut ctx, pb, lval, hir_ty, drop_insts, span, 0)?
+    pb = h2c_emit_guarded_drop_insts(mut ctx, pb, lval, hir_ty, lid, "", drop_insts, span, stmt_insts)?
     if drop_insts.len() == 0 { return Ok(pb) }
 
     let df_sym = ctx.pool.intern_sym("$df_" + hir_fmt_i64(hir_i64(lid)))?
