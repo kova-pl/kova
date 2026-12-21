@@ -30,6 +30,7 @@ import std.internal.rt.{
 import std.path.components.{Component, PathStyle, PathView}
 
 const EMBED_HANDLE_STRIDE: i64 = 1 << 32
+const EMBED_DIR_HANDLE_TAG: i64 = 1 << 31
 const EMBED_MAX_ISSUER: i64 = (1 << 31) - 1
 
 extern "C" fn keel_chunk_mgr_dispose(arena: usize) -> void
@@ -499,7 +500,7 @@ impl EmbedHandleTable {
 
     fn open(mut self, node_index: i64) -> Result[i64, FsErr] {
         let serial = self.last_issued.index_get(0) + 1
-        if serial >= EMBED_HANDLE_STRIDE || self.active.try_reserve(1).is_err() {
+        if serial >= EMBED_DIR_HANDLE_TAG || self.active.try_reserve(1).is_err() {
             return Err(FsErr.LimitExceeded)
         }
         self.active.push(EmbedActiveHandle { serial: serial, node_index: node_index })
@@ -618,24 +619,37 @@ impl EmbedFs {
         }
     }
 
-    fn handle_serial(self, token: i64) -> Result[i64, FsErr] {
+    fn handle_serial(self, token: i64, expect_dir: bool) -> Result[i64, FsErr] {
         if token <= 0 || token / EMBED_HANDLE_STRIDE != self.issuer {
             return Err(FsErr.InvalidHandle)
         }
-        return Ok(token % EMBED_HANDLE_STRIDE)
+        let local = token % EMBED_HANDLE_STRIDE
+        let is_dir = local >= EMBED_DIR_HANDLE_TAG
+        if is_dir != expect_dir {
+            return Err(FsErr.InvalidHandle)
+        }
+        let serial = if expect_dir { local - EMBED_DIR_HANDLE_TAG } else { local }
+        if serial <= 0 {
+            return Err(FsErr.InvalidHandle)
+        }
+        return Ok(serial)
     }
 
-    fn token(self, serial: i64) -> i64 {
+    fn file_token(self, serial: i64) -> i64 {
         return self.issuer * EMBED_HANDLE_STRIDE + serial
     }
 
+    fn dir_token(self, serial: i64) -> i64 {
+        return self.issuer * EMBED_HANDLE_STRIDE + EMBED_DIR_HANDLE_TAG + serial
+    }
+
     fn file_node(self, file: FileToken) -> Result[i64, FsErr] {
-        let serial = self.handle_serial(file.token())?
+        let serial = self.handle_serial(file.token(), false)?
         return self.file_handles.node_index(serial)
     }
 
     fn dir_node(self, dir: Dir) -> Result[i64, FsErr] {
-        let serial = self.handle_serial(dir.token())?
+        let serial = self.handle_serial(dir.token(), true)?
         return self.dir_handles.node_index(serial)
     }
 }
@@ -670,7 +684,7 @@ impl Fs for EmbedFs {
             return Err(FsErr.NotAFile)
         }
         let serial = self.file_handles.open(index)?
-        return Ok(FileToken.from_token(self.token(serial)))
+        return Ok(FileToken.from_token(self.file_token(serial)))
     }
 
     pub fn open_dir(mut self, path: PathView) -> Result[Dir, FsErr] {
@@ -681,7 +695,7 @@ impl Fs for EmbedFs {
             return Err(FsErr.NotADirectory)
         }
         let serial = self.dir_handles.open(index)?
-        return Ok(Dir.from_token(self.token(serial)))
+        return Ok(Dir.from_token(self.dir_token(serial)))
     }
 
     pub fn read_dir(self, dir: Dir, max_entries: i64) -> Result[ReadDir, FsErr] {
@@ -780,12 +794,12 @@ impl Fs for EmbedFs {
     }
 
     pub fn close_file(mut self, file: FileToken) -> Result[void, FsErr] {
-        let serial = self.handle_serial(file.token())?
+        let serial = self.handle_serial(file.token(), false)?
         return self.file_handles.close(serial)
     }
 
     pub fn close_dir(mut self, dir: Dir) -> Result[void, FsErr] {
-        let serial = self.handle_serial(dir.token())?
+        let serial = self.handle_serial(dir.token(), true)?
         return self.dir_handles.close(serial)
     }
 }

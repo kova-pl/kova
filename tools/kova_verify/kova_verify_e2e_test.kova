@@ -11,7 +11,7 @@
 
 package kova_verify
 
-import json_ast.{str_contains}
+import json_ast.{J_INT, J_MAX_DEPTH, j_int, j_kind, j_str, json_parse_doc, str_contains}
 import std.collections.{
     BitSet, CollectionErrorKind, HashKey, HashMap, HashSet, PriorityQueue,
     SlotKey, SlotMap, UpsertReplaced, Vec, inline_vec_can_push, map_can_insert_reserved,
@@ -730,4 +730,95 @@ fn e2e_col_17_differential_fuzz_traces_across_containers() -> void {
     hm.drop()
     model_present.drop()
     model_vals.drop()
+}
+
+@test("json_ast_rejects_malformed_overflowing_integers_and_excess_depth")
+fn json_ast_rejects_malformed_overflowing_integers_and_excess_depth() -> void {
+    // Valid boundary integers: i64::MAX, i64::MIN, 0, -0
+    let max_doc = json_parse_doc("9223372036854775807") catch {
+        assert_msg(false, "i64::MAX must parse")
+        return
+    }
+    assert_msg(j_kind(max_doc, max_doc.root) == J_INT, "i64::MAX must have J_INT kind")
+    assert_msg(j_int(max_doc, max_doc.root) == 9223372036854775807, "i64::MAX value must be exact")
+    assert_msg(j_str(max_doc, max_doc.root) == "9223372036854775807", "i64::MAX raw text preserved")
+
+    let min_expected: i64 = -9223372036854775807 - 1
+    let min_doc = json_parse_doc("-9223372036854775808") catch {
+        assert_msg(false, "i64::MIN must parse")
+        return
+    }
+    assert_msg(j_kind(min_doc, min_doc.root) == J_INT, "i64::MIN must have J_INT kind")
+    assert_msg(j_int(min_doc, min_doc.root) == min_expected, "i64::MIN value must be exact")
+    assert_msg(j_str(min_doc, min_doc.root) == "-9223372036854775808", "i64::MIN raw text preserved")
+
+    let zero_doc = json_parse_doc("0") catch {
+        assert_msg(false, "0 must parse")
+        return
+    }
+    assert_msg(j_kind(zero_doc, zero_doc.root) == J_INT && j_int(zero_doc, zero_doc.root) == 0, "0 must parse to 0")
+
+    let neg_zero_doc = json_parse_doc("-0") catch {
+        assert_msg(false, "-0 must parse")
+        return
+    }
+    assert_msg(j_kind(neg_zero_doc, neg_zero_doc.root) == J_INT && j_int(neg_zero_doc, neg_zero_doc.root) == 0, "-0 must parse to 0")
+
+    // Positive and negative i64 overflow must fail closed
+    assert_msg(json_parse_doc("9223372036854775808").is_err(), "i64::MAX + 1 must be rejected")
+    assert_msg(json_parse_doc("99999999999999999999").is_err(), "large positive overflow must be rejected")
+    assert_msg(json_parse_doc("[9223372036854775808]").is_err(), "positive overflow in array must be rejected")
+    assert_msg(json_parse_doc("{\"n\":9223372036854775808}").is_err(), "positive overflow in object must be rejected")
+    assert_msg(json_parse_doc("-9223372036854775809").is_err(), "i64::MIN - 1 must be rejected")
+    assert_msg(json_parse_doc("-99999999999999999999").is_err(), "large negative overflow must be rejected")
+    assert_msg(json_parse_doc("[-9223372036854775809]").is_err(), "negative overflow in array must be rejected")
+    assert_msg(json_parse_doc("{\"n\":-9223372036854775809}").is_err(), "negative overflow in object must be rejected")
+
+    // Malformed minus / leading-zero integers must fail closed
+    assert_msg(json_parse_doc("-").is_err(), "isolated '-' must be rejected")
+    assert_msg(json_parse_doc("[-]").is_err(), "isolated '-' in array must be rejected")
+    assert_msg(json_parse_doc("{\"n\":-}").is_err(), "isolated '-' in object must be rejected")
+    assert_msg(json_parse_doc("-.").is_err(), "'-.' must be rejected")
+    assert_msg(json_parse_doc("[-.]").is_err(), "'-.' in array must be rejected")
+    assert_msg(json_parse_doc("-.5").is_err(), "'-.5' must be rejected")
+    assert_msg(json_parse_doc("00").is_err(), "leading zero '00' must be rejected")
+    assert_msg(json_parse_doc("01").is_err(), "leading zero '01' must be rejected")
+    assert_msg(json_parse_doc("-01").is_err(), "leading zero '-01' must be rejected")
+
+    // Decimals and exponents are outside the integer AST and must fail closed
+    assert_msg(json_parse_doc("1.5").is_err(), "decimal '1.5' must be rejected")
+    assert_msg(json_parse_doc("0.0").is_err(), "decimal '0.0' must be rejected")
+    assert_msg(json_parse_doc("-3.14").is_err(), "negative decimal '-3.14' must be rejected")
+    assert_msg(json_parse_doc("[1.5]").is_err(), "decimal in array must be rejected")
+    assert_msg(json_parse_doc("1e5").is_err(), "exponent '1e5' must be rejected")
+    assert_msg(json_parse_doc("1E5").is_err(), "exponent '1E5' must be rejected")
+    assert_msg(json_parse_doc("1e+5").is_err(), "exponent '1e+5' must be rejected")
+    assert_msg(json_parse_doc("1e-5").is_err(), "exponent '1e-5' must be rejected")
+    assert_msg(json_parse_doc("{\"n\":1e3}").is_err(), "exponent in object must be rejected")
+
+    // Nesting depth boundary for arrays (at J_MAX_DEPTH succeeds, above fails)
+    let mut arr_ok_open = ""
+    let mut arr_ok_close = ""
+    let mut i = 0
+    while i < J_MAX_DEPTH {
+        arr_ok_open = arr_ok_open + "["
+        arr_ok_close = arr_ok_close + "]"
+        i += 1
+    }
+    assert_msg(json_parse_doc(arr_ok_open + "1" + arr_ok_close).is_ok(), "array nested at J_MAX_DEPTH must succeed")
+    assert_msg(json_parse_doc("[" + arr_ok_open + "1" + arr_ok_close + "]").is_err(), "array nested above J_MAX_DEPTH must fail")
+    assert_msg(json_parse_doc("[" + arr_ok_open + arr_ok_close + "]").is_err(), "empty array nested above J_MAX_DEPTH must fail")
+
+    // Nesting depth boundary for objects (at J_MAX_DEPTH succeeds, above fails)
+    let mut obj_ok_open = ""
+    let mut obj_ok_close = ""
+    let mut j = 0
+    while j < J_MAX_DEPTH {
+        obj_ok_open = obj_ok_open + "{\"a\":"
+        obj_ok_close = obj_ok_close + "}"
+        j += 1
+    }
+    assert_msg(json_parse_doc(obj_ok_open + "1" + obj_ok_close).is_ok(), "object nested at J_MAX_DEPTH must succeed")
+    assert_msg(json_parse_doc("{\"a\":" + obj_ok_open + "1" + obj_ok_close + "}").is_err(), "object nested above J_MAX_DEPTH must fail")
+    assert_msg(json_parse_doc("{\"a\":" + obj_ok_open + "{}" + obj_ok_close + "}").is_err(), "empty object nested above J_MAX_DEPTH must fail")
 }

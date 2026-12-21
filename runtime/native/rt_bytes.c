@@ -55,12 +55,22 @@ KEEL_WASM_ABI void keel_bytes_destroy(int64_t handle) {
     keel_rt_audit_change_handles(-1);
 }
 
-KEEL_WASM_ABI int64_t keel_bytes_len(int64_t handle) { return (int64_t)bytes(handle)->len; }
-KEEL_WASM_ABI int64_t keel_bytes_capacity(int64_t handle) { return (int64_t)bytes(handle)->cap; }
-KEEL_WASM_ABI char* keel_bytes_data(int64_t handle) { return bytes(handle)->ptr; }
+KEEL_WASM_ABI int64_t keel_bytes_len(int64_t handle) {
+    const bytes_t* buffer = bytes(handle);
+    return buffer ? (int64_t)buffer->len : 0;
+}
+KEEL_WASM_ABI int64_t keel_bytes_capacity(int64_t handle) {
+    const bytes_t* buffer = bytes(handle);
+    return buffer ? (int64_t)buffer->cap : 0;
+}
+KEEL_WASM_ABI char* keel_bytes_data(int64_t handle) {
+    const bytes_t* buffer = bytes(handle);
+    return buffer ? buffer->ptr : NULL;
+}
 
 KEEL_WASM_ABI void keel_bytes_commit(int64_t handle, int64_t length) {
     bytes_t* buffer = bytes(handle);
+    if (!buffer) return;
     if (length < 0 || (uint64_t)length > buffer->cap) {
 #if defined(__wasm__)
         keel_trap(KEEL_RT_TRAP_TEXT("byte buffer commit exceeds capacity"));
@@ -71,7 +81,11 @@ KEEL_WASM_ABI void keel_bytes_commit(int64_t handle, int64_t length) {
     buffer->len = (size_t)length;
 }
 
-KEEL_WASM_ABI void keel_bytes_clear(int64_t handle) { bytes(handle)->len = 0; }
+KEEL_WASM_ABI void keel_bytes_clear(int64_t handle) {
+    bytes_t* buffer = bytes(handle);
+    if (!buffer) return;
+    buffer->len = 0;
+}
 KEEL_WASM_ABI int32_t keel_bytes_is_arena_backed(int64_t handle) { return handle && bytes(handle)->arena_backed; }
 
 static bool bytes_reserve(bytes_t* buffer, size_t extra) {
@@ -124,6 +138,7 @@ KEEL_WASM_ABI int64_t keel_bytes_from_str_owned(const char* text) {
 /* Keep the mutable buffer ABI while copying into the destination scope. */
 KEEL_WASM_ABI int64_t keel_bytes_evacuate(int64_t handle) {
     const bytes_t* source = bytes(handle);
+    if (!source) return 0;
     int64_t result = bytes_copy(source->ptr, source->len, scoped_arena());
 #if !defined(KEEL_WASM_MINIMAL)
     keel_perf_count(KEEL_PERF_evacuate_calls, 1);
@@ -134,7 +149,7 @@ KEEL_WASM_ABI int64_t keel_bytes_evacuate(int64_t handle) {
 
 KEEL_WASM_ABI int32_t keel_bytes_push(int64_t handle, int64_t byte) {
     bytes_t* buffer = bytes(handle);
-    if (byte < 0 || byte > UINT8_MAX || !bytes_reserve(buffer, 1)) return 0;
+    if (!buffer || byte < 0 || byte > UINT8_MAX || !bytes_reserve(buffer, 1)) return 0;
     ((unsigned char*)buffer->ptr)[buffer->len++] = (unsigned char)byte;
     return 1;
 }
@@ -142,6 +157,7 @@ KEEL_WASM_ABI int32_t keel_bytes_push(int64_t handle, int64_t byte) {
 KEEL_WASM_ABI int32_t keel_bytes_append(int64_t handle, int64_t source) {
     bytes_t* buffer = bytes(handle);
     const bytes_t* input = bytes(source);
+    if (!buffer || !input) return 0;
     if (!input->len) return 1;
     if (!bytes_reserve(buffer, input->len)) return 0;
     /* This also handles self-append. The source pointer is read after reserve
@@ -152,8 +168,8 @@ KEEL_WASM_ABI int32_t keel_bytes_append(int64_t handle, int64_t source) {
 }
 
 KEEL_WASM_ABI int32_t keel_bytes_append_str(int64_t handle, const char* text) {
-    if (!text) return 0;
     bytes_t* buffer = bytes(handle);
+    if (!buffer || !text) return 0;
     size_t length = strlen(text);
     if (!length) return 1;
     const uintptr_t base = (uintptr_t)buffer->ptr;
@@ -172,20 +188,20 @@ KEEL_WASM_ABI int32_t keel_bytes_append_str(int64_t handle, const char* text) {
 
 KEEL_WASM_ABI int64_t keel_bytes_at(int64_t handle, int64_t index) {
     const bytes_t* buffer = bytes(handle);
-    if (index < 0 || (uint64_t)index >= buffer->len) return -1;
+    if (!buffer || index < 0 || (uint64_t)index >= buffer->len) return -1;
     return ((const unsigned char*)buffer->ptr)[index];
 }
 
 KEEL_WASM_ABI int32_t keel_bytes_set(int64_t handle, int64_t index, int64_t byte) {
     bytes_t* buffer = bytes(handle);
-    if (index < 0 || (uint64_t)index >= buffer->len || byte < 0 || byte > UINT8_MAX) return 0;
+    if (!buffer || index < 0 || (uint64_t)index >= buffer->len || byte < 0 || byte > UINT8_MAX) return 0;
     ((unsigned char*)buffer->ptr)[index] = (unsigned char)byte;
     return 1;
 }
 
 static int64_t bytes_slice(int64_t handle, int64_t start, int64_t end, void* arena) {
     const bytes_t* buffer = bytes(handle);
-    if (start < 0 || end < start || (uint64_t)end > buffer->len) return 0;
+    if (!buffer || start < 0 || end < start || (uint64_t)end > buffer->len) return 0;
     if (start == end) return bytes_create(0, arena);
     return bytes_copy(buffer->ptr + start, (size_t)(end - start), arena);
 }
@@ -201,12 +217,14 @@ KEEL_WASM_ABI int64_t keel_bytes_slice_owned(int64_t handle, int64_t start, int6
 KEEL_WASM_ABI int32_t keel_bytes_eq(int64_t left, int64_t right) {
     const bytes_t* a = bytes(left);
     const bytes_t* b = bytes(right);
+    if (!a || !b) return 0;
     return a->len == b->len && (!a->len || memcmp(a->ptr, b->ptr, a->len) == 0);
 }
 
 KEEL_WASM_ABI int32_t keel_bytes_starts_with(int64_t handle, int64_t prefix) {
     const bytes_t* buffer = bytes(handle);
     const bytes_t* part = bytes(prefix);
+    if (!buffer || !part) return 0;
     return part->len == 0 || (part->len <= buffer->len &&
            memcmp(buffer->ptr, part->ptr, part->len) == 0);
 }
@@ -214,13 +232,14 @@ KEEL_WASM_ABI int32_t keel_bytes_starts_with(int64_t handle, int64_t prefix) {
 KEEL_WASM_ABI int32_t keel_bytes_ends_with(int64_t handle, int64_t suffix) {
     const bytes_t* buffer = bytes(handle);
     const bytes_t* part = bytes(suffix);
+    if (!buffer || !part) return 0;
     return part->len == 0 || (part->len <= buffer->len &&
            memcmp(buffer->ptr + (buffer->len - part->len), part->ptr, part->len) == 0);
 }
 
 KEEL_WASM_ABI int64_t keel_bytes_index_of_byte(int64_t handle, int64_t byte, int64_t start) {
     const bytes_t* buffer = bytes(handle);
-    if (byte < 0 || byte > UINT8_MAX || start < 0 || (uint64_t)start >= buffer->len) return -1;
+    if (!buffer || byte < 0 || byte > UINT8_MAX || start < 0 || (uint64_t)start >= buffer->len) return -1;
     const char* match = memchr(buffer->ptr + start, (int)byte, buffer->len - (size_t)start);
     return match ? (int64_t)(match - buffer->ptr) : -1;
 }
@@ -260,7 +279,7 @@ KEEL_WASM_ABI const char* keel_bytes_text_view(int64_t handle) {
 }
 
 KEEL_WASM_ABI const char* keel_bytes_to_str(int64_t handle) {
-    if (!keel_bytes_valid_text(handle)) return NULL;
+    if (!handle || !keel_bytes_valid_text(handle)) return NULL;
     const bytes_t* buffer = bytes(handle);
     if (!buffer->len) return "";
     if (buffer->len == SIZE_MAX) return NULL;

@@ -997,12 +997,41 @@ typedef struct {
     uint32_t op;
 } sl_io_step_frame_t;
 
+/* SL_IO_TCP_CONNECT_LOOPBACK exclusively owns f->fd until delivered or closed.
+ * All other sl_io_op_t frames borrow caller-owned sockets and must never close f->fd. */
+static void sl_io_step_close_owned_fd(sl_io_step_frame_t* f) {
+    if (!f || f->op != SL_IO_TCP_CONNECT_LOOPBACK || f->fd < 0) return;
+    int64_t fd = f->fd;
+    f->fd = -1;
+    keel_tcp_close(fd);
+}
+
+static void sl_tcp_connect_finish_or_close(int64_t fd, int32_t ready_status, int64_t* out) {
+    int64_t res = -1;
+    if (fd >= 0) {
+        if (ready_status == SL_IO_OK) {
+            /* kova_tcp_step_connect_finish already closes fd on failure. */
+            res = kova_tcp_step_connect_finish(fd);
+        } else {
+            keel_tcp_close(fd);
+        }
+    }
+    if (out) {
+        *out = res;
+    } else if (res >= 0) {
+        keel_tcp_close(res);
+    }
+}
+
 static void sl_io_step_cancel_hook(void* arg) {
     sl_io_step_frame_t* f = (sl_io_step_frame_t*)arg;
-    if (!f || !f->wait_handle) return;
-    void* h = f->wait_handle;
-    f->wait_handle = NULL;
-    keel_reactor_wait_fd_release(h);
+    if (!f) return;
+    if (f->wait_handle) {
+        void* h = f->wait_handle;
+        f->wait_handle = NULL;
+        keel_reactor_wait_fd_release(h);
+    }
+    sl_io_step_close_owned_fd(f);
 }
 
 static int32_t sl_io_park_fd(sl_io_step_frame_t* f, keel_task_ctx_t* ctx, int64_t fd,
@@ -1039,9 +1068,9 @@ static int32_t sl_io_step_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
     for (;;) {
         switch (f->op) {
         case SL_IO_TCP_CONNECT_LOOPBACK: {
-            int64_t res = (ready_status == SL_IO_OK) ? kova_tcp_step_connect_finish(f->fd) : -1;
-            if (res < 0 && ready_status != SL_IO_OK && f->fd >= 0) keel_tcp_close(f->fd);
-            if (f->out_ptr) *(int64_t*)f->out_ptr = res;
+            int64_t fd = f->fd;
+            f->fd = -1;
+            sl_tcp_connect_finish_or_close(fd, ready_status, (int64_t*)f->out_ptr);
             goto complete;
         }
         case SL_IO_TCP_ACCEPT: {
@@ -1219,6 +1248,7 @@ static sl_io_step_frame_t* io_frame_new(keel_task_ctx_t* ctx, uint32_t op, const
     sl_io_step_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
     if (!f) return NULL;
     memset(f, 0, sizeof(*f));
+    f->fd = -1;
     f->op = op;
     keel_coro_frame_link(ctx, &f->hdr, sl_io_step_resume, sl_io_step_destroy, name, sizeof(*f), flags);
     return f;
@@ -1227,21 +1257,36 @@ static sl_io_step_frame_t* io_frame_new(keel_task_ctx_t* ctx, uint32_t op, const
 keel_coro_frame_hdr_t* keel_sl_tcp_connect_loopback_init(keel_task_ctx_t* ctx, int64_t port, int64_t* out) {
     int64_t fd = -1;
     int32_t st = kova_tcp_step_connect_begin(port, &fd);
-    if (st == 0) { if (out) *out = fd; return NULL; }
-    if (st != -3) { if (out) *out = -1; return NULL; }
+    if (st == 0) {
+        if (out) {
+            *out = fd;
+        } else if (fd >= 0) {
+            keel_tcp_close(fd);
+        }
+        return NULL;
+    }
+    if (st != -3) {
+        if (out) *out = -1;
+        return NULL;
+    }
     sl_io_step_frame_t* f = io_frame_new(ctx, SL_IO_TCP_CONNECT_LOOPBACK, "keel.sl.tcp_connect");
-    if (!f) { keel_tcp_close(fd); if (out) *out = -1; return NULL; }
+    if (!f) {
+        if (fd >= 0) keel_tcp_close(fd);
+        if (out) *out = -1;
+        return NULL;
+    }
     f->fd = fd;
     f->out_ptr = out;
     int32_t imm = 0;
     if (sl_io_park_fd(f, ctx, fd, SL_IO_WRITE, NULL, 0, &imm) != KEEL_POLL_PENDING) {
-        int64_t res = (imm == SL_IO_OK) ? kova_tcp_step_connect_finish(fd) : -1;
-        if (res < 0 && imm != SL_IO_OK) keel_tcp_close(fd);
+        f->fd = -1;
         keel_async_frame_hdr_t* p = f->hdr.async_hdr.parent;
-        ctx->active_frame = frame_parent(&f->hdr);
-        ctx->frame_head = p;
+        if (ctx) {
+            ctx->active_frame = frame_parent(&f->hdr);
+            ctx->frame_head = p;
+        }
         keel_task_frame_free(ctx, f, sizeof(*f), f->hdr.flags);
-        if (out) *out = res;
+        sl_tcp_connect_finish_or_close(fd, imm, out);
         return NULL;
     }
     return &f->hdr;

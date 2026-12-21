@@ -45,6 +45,22 @@ fn test_fetch_validation() {
     fetch_bad(fetch_git_ref("tag", "x.lock"), "ref")
     fetch_bad(fetch_git_ref("branch", "a/../b"), "ref")
     fetch_bad(fetch_git_ref("branch", "a@{b"), "ref")
+    let sha1 = "0123456789abcdef0123456789abcdef01234567"
+    let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let sha1_upper = "0123456789ABCDEF0123456789abcdef01234567"
+    let sha256_upper = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeF"
+    assert_msg(fetch_commit_id(sha1) && fetch_commit_id(sha256), "commit ID accepts 40 and 64 lowercase hex")
+    assert_msg(!fetch_commit_id(sha1_upper) && !fetch_commit_id(sha256_upper), "commit ID rejects uppercase hex")
+    assert_msg(!fetch_commit_id("0123456") && !fetch_commit_id(build_text_slice(sha1, 0, 39)) &&
+        !fetch_commit_id(sha1 + "0") && !fetch_commit_id(build_text_slice(sha256, 0, 63)) &&
+        !fetch_commit_id(sha256 + "0"), "commit ID rejects invalid lengths")
+    assert_msg(fetch_must(fetch_git_ref("rev", "0123456")) == "0123456", "short lowercase rev")
+    assert_msg(fetch_must(fetch_git_ref("rev", sha1)) == sha1, "40-char lowercase rev")
+    assert_msg(fetch_must(fetch_git_ref("rev", sha256)) == sha256, "64-char lowercase rev")
+    fetch_bad(fetch_git_ref("rev", "012345"), "commit")
+    fetch_bad(fetch_git_ref("rev", sha256 + "0"), "commit")
+    fetch_bad(fetch_git_ref("rev", sha1_upper), "commit")
+    fetch_bad(fetch_git_ref("rev", sha256_upper), "commit")
 }
 fn test_fetch_unc_cache_path() {
     let root = "//server/share"
@@ -99,6 +115,8 @@ fn main() -> i64 {
         fetch_fixture_dir(fs, "digest")
         test_fetch_validation(); test_fetch_unc_cache_path(); test_fetch_digest(root + "/digest"); test_fetch_sealing(root, fs); test_fetch_manifest(); test_fetch_locks(root, fs); test_fetch_cache_roots(root)
         test_fetch_paths(root, fs); test_fetch_symlinks(root, fs); test_fetch_git(root, fs); test_fetch_cache_git(root, fs)
+        test_fetch_cache_keys(root)
+        test_fetch_git_sha256(root, fs)
         test_fetch_checkout_failures(root, fs)
         test_fetch_cache_parent_resolution(root, fs)
     }
@@ -128,6 +146,11 @@ fn test_fetch_manifest() {
     fetch_bad(parse_fetch_manifest("{name: \"app\", deps: {lib: {git: \"repo\", git: \"other\"}}}"), "duplicate")
     fetch_bad(parse_fetch_manifest("{name: \"app\", deps: {lib: {tag: \"v1\", path: \"lib\"}}}"), "requires")
     fetch_bad(parse_fetch_manifest("{name: \"app\", deps: {lib: {git: \"repo\", rev: \"main\"}}}"), "commit")
+    let rev256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let parsed256 = fetch_must(parse_fetch_manifest("{name: \"app\", deps: {lib: {git: \"https://host/lib\", rev: " + build_quote(rev256) + "}}}"))
+    defer fetch_manifest_destroy(parsed256)
+    assert_msg(parsed256.manifest.deps.index_get(0).rev == rev256, "64-char Git rev restored")
+    fetch_bad(parse_fetch_manifest("{name: \"app\", deps: {lib: {git: \"https://host/lib\", rev: \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeF\"}}}"), "commit")
 }
 fn test_fetch_locks(root: String, fs: BuildCacheFs) {
     let local = fetch_test_entry("lib", "1.2.3", "path:../lib", "")
@@ -187,6 +210,23 @@ fn test_fetch_locks(root: String, fs: BuildCacheFs) {
     let fragment = fetch_must(parse_fetch_lock(fetch_test_lock(fetch_test_entry("lib", "1.0.0", "git+https://host/lib#" + revision, ""))))
     defer fetch_lock_destroy(fragment)
     assert_msg(fragment.entries.index_get(0).url == "git+https://host/lib" && fragment.entries.index_get(0).git_revision == revision, "legacy Git fragment normalization")
+    let rev256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let lock256 = fetch_must(parse_fetch_lock(fetch_test_lock(fetch_test_entry("lib", "1.0.0", "git+https://host/lib", rev256))))
+    defer fetch_lock_destroy(lock256)
+    assert_msg(lock256.entries.index_get(0).git_revision == rev256, "64-char HTTPS Git lock pin")
+    let round256 = fetch_must(parse_fetch_lock(serialize_fetch_lock(lock256))); defer fetch_lock_destroy(round256)
+    assert_msg(round256.entries.index_get(0).git_revision == rev256, "64-char HTTPS Git lock roundtrip")
+    let frag256 = fetch_must(parse_fetch_lock(fetch_test_lock(fetch_test_entry("lib", "1.0.0", "git+https://host/lib#" + rev256, ""))))
+    defer fetch_lock_destroy(frag256)
+    assert_msg(frag256.entries.index_get(0).url == "git+https://host/lib" && frag256.entries.index_get(0).git_revision == rev256, "64-char Git fragment normalization")
+    let local256 = fetch_must(parse_fetch_lock(fetch_test_lock(fetch_test_entry("lib", "1.0.0", "git+file:///repo/lib", rev256))))
+    defer fetch_lock_destroy(local256)
+    assert_msg(local256.entries.index_get(0).git_revision == rev256, "64-char local Git lock pin")
+    fetch_bad(parse_fetch_lock(fetch_test_lock(fetch_test_entry("lib", "1.0.0", "git+https://host/lib", build_text_slice(rev256, 0, 63)))), "Git")
+    fetch_bad(parse_fetch_lock(fetch_test_lock(fetch_test_entry("lib", "1.0.0", "git+https://host/lib", rev256 + "0"))), "Git")
+    fetch_bad(parse_fetch_lock(fetch_test_lock(fetch_test_entry("lib", "1.0.0", "git+https://host/lib", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeF"))), "Git")
+    fetch_bad(parse_fetch_lock(fetch_test_lock(fetch_test_entry("lib", "1.0.0", "git+file:///repo/lib", build_text_slice(rev256, 0, 63)))), "local Git")
+    fetch_bad(parse_fetch_lock(fetch_test_lock(fetch_test_entry("lib", "1.0.0", "git+file:///repo/lib", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeF"))), "local Git")
     let registry = fetch_must(parse_fetch_lock(fetch_test_lock(fetch_test_entry("lib", "1.0.0", "sparse+https://host/index/", ""))))
     defer fetch_lock_destroy(registry)
     fetch_write(fs, "kova.lock", serialized + "\0hidden")
@@ -282,7 +322,10 @@ fn fetch_fixture_git_revision(repo: String, ref: String) -> String {
     let args = DomainVec[String].new()
     defer args.drop()
     args.push("-C"); args.push(repo); args.push("rev-parse"); args.push(ref)
-    return build_text_slice(fetch_must(fetch_git(args)), 0, 40)
+    let raw = fetch_must(fetch_git(args))
+    let mut end = raw.len()
+    while end > 0 && (build_text_at(raw, end - 1) == 10 || build_text_at(raw, end - 1) == 13) { end -= 1 }
+    return build_text_slice(raw, 0, end)
 }
 
 fn fetch_fixture_git_digest(root: String, repo: String) -> String {
@@ -558,4 +601,93 @@ fn test_fetch_checkout_failures(root: String, fs: BuildCacheFs) {
     fetch_bad(fetch_dependencies(app, online), "cannot remove Git metadata")
     assert_msg(!fs.exists("checkout-fail/app/kova.lock"), "Git metadata cleanup failure does not publish lock")
     assert_msg(!fs.exists("checkout-fail/meta-fail-cache/p"), "Git metadata cleanup failure does not publish package")
+}
+
+fn test_fetch_cache_keys(root: String) {
+    let empty = FetchLock { entries: DomainVec[FetchLockEntry].new() }; defer fetch_lock_destroy(empty)
+    let state = fetch_must(fetch_state_for_os(root, FetchOptions { update: false, offline: true }, empty, "linux"))
+    defer fetch_state_destroy(state)
+    assert_msg(!state.global, "local cache mode for cache key test")
+    let parsed = fetch_must(parse_fetch_manifest("{name: \"app\", deps: {lib: {git: \"https://host/lib\", rev: \"0123456789abcdef0123456789abcdef01234567\"}}}"))
+    defer fetch_manifest_destroy(parsed)
+    let hash = "blake3-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let rev1 = "0123456789abcdef0123456789abcdef01234567"
+    let rev1_same_prefix = "0123456789ab0000000000000000000000000000"
+    let rev256_same_prefix = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let mut slash_pkg = parsed.manifest.deps.index_get(0); slash_pkg.package = "a/b"
+    let mut dash_pkg = parsed.manifest.deps.index_get(0); dash_pkg.package = "a-b"
+    let key_slash = fetch_cache_path(state, slash_pkg, hash, rev1)
+    let key_dash = fetch_cache_path(state, dash_pkg, hash, rev1)
+    assert_msg(key_slash != key_dash, "a/b and a-b must not collide in local cache")
+    assert_msg(key_slash == "a@b@" + rev1 && key_dash == "a-b@" + rev1, "local cache uses unambiguous @ separator")
+    let mut nested_slash = parsed.manifest.deps.index_get(0); nested_slash.package = "org/sub/pkg"
+    let mut nested_left = parsed.manifest.deps.index_get(0); nested_left.package = "org-sub/pkg"
+    let mut nested_right = parsed.manifest.deps.index_get(0); nested_right.package = "org/sub-pkg"
+    let k1 = fetch_cache_path(state, nested_slash, hash, rev1)
+    let k2 = fetch_cache_path(state, nested_left, hash, rev1)
+    let k3 = fetch_cache_path(state, nested_right, hash, rev1)
+    assert_msg(k1 != k2 && k1 != k3 && k2 != k3, "multi-segment package names remain unambiguous")
+    let mut short_pkg = parsed.manifest.deps.index_get(0); short_pkg.package = "a"
+    assert_msg(fetch_cache_path(state, short_pkg, hash, rev1) != key_slash, "prefix package name remains distinct")
+    let key_rev1 = fetch_cache_path(state, slash_pkg, hash, rev1)
+    let key_rev1_alt = fetch_cache_path(state, slash_pkg, hash, rev1_same_prefix)
+    let key_rev256 = fetch_cache_path(state, slash_pkg, hash, rev256_same_prefix)
+    assert_msg(key_rev1 != key_rev1_alt, "same 12-char prefix SHA-1 revisions must not collide")
+    assert_msg(key_rev1 != key_rev256, "same prefix SHA-1 and SHA-256 revisions must not collide")
+    assert_msg(key_rev256 == "a@b@" + rev256_same_prefix, "64-char revision preserved in local cache key")
+}
+
+fn test_fetch_git_sha256(root: String, fs: BuildCacheFs) {
+    let handle = unsafe { keel_fs_os_open(root) }; defer { unsafe { keel_fs_os_destroy(handle) } }
+    fetch_fixture_dir(fs, "repo256"); fetch_fixture_dir(fs, "sha256app")
+    defer {
+        fetch_remove_tree(root, fs, handle, "repo256", 0)
+        fetch_remove_tree(root, fs, handle, "repo256-away", 0)
+        fetch_remove_tree(root, fs, handle, "sha256app", 0)
+    }
+    let repo = root + "/repo256"; let app = root + "/sha256app"
+    fetch_write(fs, "repo256/mod.kova", "Mod {name: \"gitlib256\", version: \"1.0.0\"}")
+    fetch_write(fs, "repo256/data.txt", "sha256 git tree")
+    let args = DomainVec[String].new(); defer args.drop()
+    args.push("-C"); args.push(repo); args.push("init"); args.push("--quiet"); args.push("--object-format=sha256")
+    fetch_fixture_command("git", args)
+    args.clear(); args.push("-C"); args.push(repo); args.push("add"); args.push("."); fetch_fixture_command("git", args)
+    args.clear(); args.push("-C"); args.push(repo); args.push("-c"); args.push("user.name=Fetch Test")
+    args.push("-c"); args.push("user.email=fetch@example.invalid"); args.push("-c"); args.push("commit.gpgsign=false")
+    args.push("commit"); args.push("--quiet"); args.push("-m"); args.push("sha256 fixture"); fetch_fixture_command("git", args)
+    let rev256 = fetch_fixture_git_revision(repo, "HEAD")
+    assert_msg(rev256.len() == 64 && fetch_commit_id(rev256), "sha256 fixture produces 64-char commit ID")
+    assert_eq(unsafe { keel_fs_os_rename(handle, "repo256/.git", "repo256-git") }, 0)
+    let hash256 = fetch_must(fetch_tree_digest(repo, true))
+    assert_eq(unsafe { keel_fs_os_rename(handle, "repo256-git", "repo256/.git") }, 0)
+    let old_git_count = fetch_test_env("GIT_CONFIG_COUNT", "1")
+    defer { let _old = fetch_test_env("GIT_CONFIG_COUNT", old_git_count) }
+    let old_git_key = fetch_test_env("GIT_CONFIG_KEY_0", "url.file://" + repo + ".insteadOf")
+    defer { let _old = fetch_test_env("GIT_CONFIG_KEY_0", old_git_key) }
+    let old_git_url = fetch_test_env("GIT_CONFIG_VALUE_0", "https://git.example.invalid/repo256")
+    defer { let _old = fetch_test_env("GIT_CONFIG_VALUE_0", old_git_url) }
+    let manifest256 = "Mod {name: \"app256\", deps: {gitlib256: {git: \"https://git.example.invalid/repo256\", rev: " +
+        build_quote(rev256) + ", hash: " + build_quote(hash256) + "}}}"
+    fetch_write(fs, "sha256app/mod.kova", manifest256)
+    let online = FetchOptions { update: false, offline: false }; let offline = FetchOptions { update: false, offline: true }
+    fetch_bad(fetch_dependencies(app, offline), "no lockfile pin")
+    fetch_ok(fetch_dependencies(app, online))
+    let lock_text = fetch_fixture_read(fs, "sha256app/kova.lock")
+    let lock = fetch_must(parse_fetch_lock(lock_text)); defer fetch_lock_destroy(lock)
+    assert_msg(lock.entries.index_get(0).git_revision == rev256, "sha256 checkout locks 64-char HEAD revision")
+    let loaded = fetch_must(load_dependency_sources(app)); defer loaded_dependency_sources_destroy(loaded)
+    let checkout = loaded.sources.index_get(0).root
+    assert_msg(build_text_ends(checkout, "/gitlib256@" + rev256), "sha256 local cache path uses unambiguous @ key")
+    let tree = BuildCacheFs.open(checkout) catch { assert_msg(false, "cached sha256 checkout"); return }; defer tree.destroy()
+    assert_msg(!tree.exists(".git"), "sha256 Git metadata removed before hashing")
+    assert_eq(unsafe { keel_fs_os_rename(handle, "repo256", "repo256-away") }, 0)
+    fetch_ok(fetch_dependencies(app, offline))
+    assert_eq(unsafe { keel_fs_os_rename(handle, "repo256-away", "repo256") }, 0)
+    let missing256 = "0000000000000000000000000000000000000000000000000000000000000000"
+    let missing_manifest = "Mod {name: \"app256\", deps: {gitlib256: {git: \"https://git.example.invalid/repo256\", rev: " +
+        build_quote(missing256) + ", hash: " + build_quote(hash256) + "}}}"
+    fetch_write(fs, "sha256app/mod.kova", missing_manifest)
+    fetch_bad(fetch_dependencies(app, offline), "differs from")
+    fetch_bad(fetch_dependencies(app, FetchOptions { update: true, offline: false }), "Git command failed")
+    assert_msg(fetch_fixture_read(fs, "sha256app/kova.lock") == lock_text, "failed sha256 update preserves lock")
 }

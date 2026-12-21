@@ -1,0 +1,207 @@
+package embed_handle_test
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fs.capability.{Dir, FileToken, Fs, FsErr, OpenOptions}
+import std.fs.embed.{EmbedEntry, EmbedFs}
+import std.path.components.{PathView}
+
+fn make_embed_fs() -> Result[EmbedFs, FsErr] {
+    let mut entries = Vec[EmbedEntry].new()
+    entries.push(EmbedEntry.file("data/hello.txt", "hello embed"))
+    entries.push(EmbedEntry.directory("data/sub"))
+    return EmbedFs.from_entries(move entries)
+}
+
+fn expect_fs_err[T](actual: Result[T, FsErr], expected: FsErr) -> void {
+    match actual {
+        Ok(_) => { assert_msg(false, "expected FsErr") },
+        Err(err) => { assert_eq(err, expected) },
+    }
+}
+
+fn expect_fs_ok(actual: Result[void, FsErr]) -> void {
+    match actual {
+        Ok(_) => {},
+        Err(_) => { assert_msg(false, "expected Ok(void)") },
+    }
+}
+
+fn expect_bytes_text(actual: Result[Bytes, FsErr], expected: String) -> void {
+    match actual {
+        Ok(move buf) => {
+            defer buf.drop()
+            let text = match buf.to_str() {
+                Ok(value) => value,
+                Err(_) => {
+                    assert_msg(false, "expected UTF-8 bytes")
+                    ""
+                },
+            }
+            assert_eq(text, expected)
+        },
+        Err(_) => { assert_msg(false, "expected Ok(Bytes)") },
+    }
+}
+
+@test("file and directory handles with same serial are tagged and isolated")
+fn embed_same_serial_handle_isolation() {
+    let mut fs = match make_embed_fs() {
+        Ok(move value) => value,
+        Err(_) => {
+            assert_msg(false, "expected EmbedFs construction to succeed")
+            return
+        },
+    }
+    defer fs.drop()
+
+    let file = match fs.open(PathView.posix("data/hello.txt"), OpenOptions.read_only()) {
+        Ok(handle) => handle,
+        Err(_) => {
+            assert_msg(false, "expected file open to succeed")
+            return
+        },
+    }
+    let dir = match fs.open_dir(PathView.posix("data")) {
+        Ok(handle) => handle,
+        Err(_) => {
+            assert_msg(false, "expected dir open to succeed")
+            return
+        },
+    }
+
+    // Both handles are serial 1 in their respective tables, but tokens must never collide.
+    assert_msg(file.token() != dir.token(), "file and dir tokens must not be equal")
+
+    let forged_dir = Dir.from_token(file.token())
+    let forged_file = FileToken.from_token(dir.token())
+
+    // Cross-type access must fail with InvalidHandle without disturbing real handles.
+    expect_fs_err(fs.read_dir(forged_dir, 8), FsErr.InvalidHandle)
+    expect_fs_err(fs.sync_dir(forged_dir), FsErr.InvalidHandle)
+    expect_fs_err(fs.close_dir(forged_dir), FsErr.InvalidHandle)
+
+    expect_fs_err(fs.read_at(forged_file, 0, 16), FsErr.InvalidHandle)
+    expect_fs_err(fs.sync_file(forged_file), FsErr.InvalidHandle)
+    expect_fs_err(fs.close_file(forged_file), FsErr.InvalidHandle)
+
+    // Original handles remain open and usable.
+    expect_bytes_text(fs.read_at(file, 0, 16), "hello embed")
+    expect_fs_ok(fs.sync_file(file))
+    let mut entries = match fs.read_dir(dir, 8) {
+        Ok(move listing) => listing,
+        Err(_) => {
+            assert_msg(false, "expected real dir handle to remain readable")
+            return
+        },
+    }
+    defer entries.drop()
+    match entries.next() {
+        Ok(Some(first_entry)) => { assert_eq(first_entry.name, "hello.txt") },
+        _ => { assert_msg(false, "expected first dir entry") },
+    }
+    expect_fs_ok(fs.sync_dir(dir))
+
+    // Close real handles and verify Closed vs cross-type InvalidHandle.
+    expect_fs_ok(fs.close_file(file))
+    expect_fs_ok(fs.close_dir(dir))
+
+    expect_fs_err(fs.read_at(file, 0, 4), FsErr.Closed)
+    expect_fs_err(fs.sync_file(file), FsErr.Closed)
+    expect_fs_ok(fs.close_file(file))
+
+    expect_fs_err(fs.read_dir(dir, 4), FsErr.Closed)
+    expect_fs_err(fs.sync_dir(dir), FsErr.Closed)
+    expect_fs_ok(fs.close_dir(dir))
+
+    // Cross-type use of closed tokens still fails tag check with InvalidHandle.
+    expect_fs_err(fs.read_dir(forged_dir, 4), FsErr.InvalidHandle)
+    expect_fs_err(fs.close_dir(forged_dir), FsErr.InvalidHandle)
+    expect_fs_err(fs.read_at(forged_file, 0, 4), FsErr.InvalidHandle)
+    expect_fs_err(fs.close_file(forged_file), FsErr.InvalidHandle)
+}
+
+@test("issuer isolation, boundary serials, and monotonic lifecycle stay intact")
+fn embed_issuer_and_stale_serial_checks() {
+    let mut first = match make_embed_fs() {
+        Ok(move value) => value,
+        Err(_) => {
+            assert_msg(false, "expected first EmbedFs construction")
+            return
+        },
+    }
+    defer first.drop()
+    let mut second = match make_embed_fs() {
+        Ok(move value) => value,
+        Err(_) => {
+            assert_msg(false, "expected second EmbedFs construction")
+            return
+        },
+    }
+    defer second.drop()
+
+    let file1 = match first.open(PathView.posix("data/hello.txt"), OpenOptions.read_only()) {
+        Ok(handle) => handle,
+        Err(_) => {
+            assert_msg(false, "expected first file open")
+            return
+        },
+    }
+    let dir1 = match first.open_dir(PathView.posix("data")) {
+        Ok(handle) => handle,
+        Err(_) => {
+            assert_msg(false, "expected first dir open")
+            return
+        },
+    }
+
+    // Issuer isolation across distinct EmbedFs instances.
+    expect_fs_err(second.read_at(file1, 0, 4), FsErr.InvalidHandle)
+    expect_fs_err(second.sync_file(file1), FsErr.InvalidHandle)
+    expect_fs_err(second.close_file(file1), FsErr.InvalidHandle)
+    expect_fs_err(second.read_dir(dir1, 4), FsErr.InvalidHandle)
+    expect_fs_err(second.sync_dir(dir1), FsErr.InvalidHandle)
+    expect_fs_err(second.close_dir(dir1), FsErr.InvalidHandle)
+
+    // Serial 0 (for both file and dir tag spaces) and unissued future serials are invalid.
+    expect_fs_err(
+        first.read_at(FileToken.from_token(file1.token() - 1), 0, 4),
+        FsErr.InvalidHandle,
+    )
+    expect_fs_err(
+        first.read_at(FileToken.from_token(file1.token() + 1), 0, 4),
+        FsErr.InvalidHandle,
+    )
+    expect_fs_err(first.read_dir(Dir.from_token(dir1.token() - 1), 4), FsErr.InvalidHandle)
+    expect_fs_err(first.read_dir(Dir.from_token(dir1.token() + 1), 4), FsErr.InvalidHandle)
+    expect_fs_err(first.read_at(FileToken.from_token(0), 0, 4), FsErr.InvalidHandle)
+    expect_fs_err(first.read_dir(Dir.from_token(0), 4), FsErr.InvalidHandle)
+
+    // Re-opening advances serials monotonically without reusing tokens or colliding across types.
+    expect_fs_ok(first.close_file(file1))
+    expect_fs_ok(first.close_dir(dir1))
+
+    let file2 = match first.open(PathView.posix("data/hello.txt"), OpenOptions.read_only()) {
+        Ok(handle) => handle,
+        Err(_) => {
+            assert_msg(false, "expected second file open")
+            return
+        },
+    }
+    let dir2 = match first.open_dir(PathView.posix("data")) {
+        Ok(handle) => handle,
+        Err(_) => {
+            assert_msg(false, "expected second dir open")
+            return
+        },
+    }
+    assert_msg(file2.token() > file1.token(), "file serial must advance monotonically")
+    assert_msg(dir2.token() > dir1.token(), "dir serial must advance monotonically")
+    assert_msg(file2.token() != dir2.token(), "second file and dir tokens must not collide")
+
+    expect_fs_err(first.read_dir(Dir.from_token(file2.token()), 4), FsErr.InvalidHandle)
+    expect_fs_err(first.read_at(FileToken.from_token(dir2.token()), 0, 4), FsErr.InvalidHandle)
+
+    expect_fs_ok(first.close_file(file2))
+    expect_fs_ok(first.close_dir(dir2))
+}
