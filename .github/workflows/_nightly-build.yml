@@ -773,7 +773,6 @@ jobs:
         env: *nightly-build-env
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $env:KOVA_DEBUG_E0204 = '1'
           $cacheArgs = @()
           if ($env:BRIDGE_LIB) {
             $cacheArgs += "-DKEEL_PREBUILT_LLVM_BRIDGE=$env:BRIDGE_LIB"
@@ -803,8 +802,25 @@ jobs:
               return
             } catch [System.Management.Automation.NativeCommandExitException] {
               Write-Host "::warning::Prebuilt Kova bootstrap ($env:PREBUILT_KOVA) failed; cleaning build dir and falling back to KEEL_BOOTSTRAP_FROM_SEED=ON"
-              if (Test-Path -LiteralPath $env:BUILD_DIR) {
-                Remove-Item -Recurse -Force -LiteralPath $env:BUILD_DIR
+              $buildDirRemoved = $false
+              for ($attempt = 1; $attempt -le 5 -and -not $buildDirRemoved; $attempt++) {
+                if (-not (Test-Path -LiteralPath $env:BUILD_DIR)) {
+                  $buildDirRemoved = $true
+                  break
+                }
+                try {
+                  Remove-Item -Recurse -Force -LiteralPath $env:BUILD_DIR -ErrorAction Stop
+                  $buildDirRemoved = $true
+                } catch {
+                  if ($attempt -lt 5) {
+                    Start-Sleep -Seconds 2
+                  }
+                }
+              }
+              if (-not $buildDirRemoved -and (Test-Path -LiteralPath $env:BUILD_DIR)) {
+                $lockedBuildDir = $env:BUILD_DIR
+                $env:BUILD_DIR = "$lockedBuildDir-seed-fallback-$PID"
+                Write-Host "::warning::Build directory remained locked; using $env:BUILD_DIR for seed fallback"
               }
             }
           }
@@ -953,10 +969,14 @@ jobs:
           export KEEL_CACHE_DIR="$smoke/cache" KEEL_STD_DIR="$root/std"
           cd "$smoke"
           "$root/bin/kova" init smoke
+          "$root/bin/kova" fetch smoke --offline
           cat > smoke/src/main.kova <<'KEEL'
           package smoke
+          import std.collections.resource.semantic
+          import std.mem
           import std.sync
 
+          @io
           pub fn main() -> i64 {
               let channel = Channel[i64].create(1)
               channel.destroy()

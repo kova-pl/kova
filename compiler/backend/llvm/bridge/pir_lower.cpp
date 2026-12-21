@@ -674,7 +674,9 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         }
         llvm::GlobalValue::LinkageTypes linkage = llvm::GlobalValue::ExternalLinkage;
         llvm::GlobalValue::VisibilityTypes vis = llvm::GlobalValue::DefaultVisibility;
-        const bool runtime_package = view_.sym_str(view_.header->pkg_name_sym).starts_with("rt.");
+        const auto package_name = view_.sym_str(view_.header->pkg_name_sym);
+        const bool runtime_package = package_name == "rt" || package_name.starts_with("rt.") ||
+                                     package_name == "core" || package_name.starts_with("core.");
         if (defined) {
             if (config_.export_only()) {
                 if (config_.package_object()) {
@@ -1098,7 +1100,9 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
             wrapper = nullptr;
         }
     }
-    const bool runtime_package = view_.sym_str(view_.header->pkg_name_sym).starts_with("rt.");
+    const auto package_name = view_.sym_str(view_.header->pkg_name_sym);
+    const bool runtime_package = package_name == "rt" || package_name.starts_with("rt.") ||
+                                 package_name == "core" || package_name.starts_with("core.");
     const bool coff_comdat_wrapper = mod_.getTargetTriple().isOSBinFormatCOFF() &&
         (runtime_package || (config_.export_only() && config_.package_object()));
     const auto exp_linkage = (coff_comdat_wrapper ||
