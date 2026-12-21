@@ -444,6 +444,10 @@ def validate_archive(path, target, extension):
                 pass
             elif len(parts) >= 3 and parts[1] in {"core", "std", "include", "x"}:
                 pass
+            elif len(parts) >= 3 and parts[1] == "runtime" and parts[-1].endswith((".kova", ".def", ".mjs")):
+                pass
+            elif len(parts) >= 3 and parts[1] == "index" and parts[-1].endswith((".json", ".index", ".txt", ".kova")):
+                pass
             elif len(parts) == 3 and parts[1] == "lib" and (
                 parts[2] in {*native_libraries, "libkeel_rt_compact.a", "libkeel_rt_obs_stub.a"}
             ):

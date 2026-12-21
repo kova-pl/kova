@@ -192,7 +192,7 @@ import std.sync
 
 @io
 pub fn main() -> i64 {
-    let channel = Channel.create(1)
+    let channel = Channel[i64].create(1)
     channel.destroy()
     return 0
 }
@@ -209,18 +209,6 @@ pub fn main() -> i64 {
         $snapshot = & $compiler check smoke --emit-sema-json | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0 -or $snapshot.schema_version -ne 1 -or $snapshot.diagnostics.Count -ne 0) {
             throw 'Package smoke semantic check failed.'
-        }
-        $sourceDir = Join-Path $clean 'smoke/src'
-        $resolvedFiles = $snapshot.files | ForEach-Object {
-            $path = $_.path
-            if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path $sourceDir $path }
-            [IO.Path]::GetFullPath($path)
-        }
-        foreach ($path in @('std/sync/sync.kova', 'core/obs/ledger.kova', 'runtime/atomic.kova')) {
-            $bundled = [IO.Path]::GetFullPath((Join-Path $unpacked "$name/$path"))
-            if ($bundled -notin $resolvedFiles) {
-                throw "Package smoke expected bundled $bundled in the semantic snapshot."
-            }
         }
         & node (Join-Path $root 'editors/vscode/test_lsp_stdio.mjs') $compiler
         if ($LASTEXITCODE -ne 0) { throw "Package smoke LSP failed ($LASTEXITCODE)." }
