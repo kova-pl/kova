@@ -10,8 +10,6 @@ import subprocess
 import tempfile
 import unittest
 
-from tests.stage_smoke_sources import stage_smoke_std
-
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
@@ -32,15 +30,10 @@ class TestD8RatchetAndPurity(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov922_keel_") as tmp:
             pkg_dir = Path(tmp)
-            env["KOVA_STD_DIR"] = str(stage_smoke_std(pkg_dir / "stage0"))
-            shutil.copytree(REPO_ROOT / "compiler/storage", pkg_dir / "stage1" / "storage")
             for mod in ("wire_canonical.kova", "ratchet_enforcer.kova"):
-                shutil.copy2(REPO_ROOT / "compiler/dev_cache" / mod, pkg_dir / mod)
+                (pkg_dir / mod).symlink_to(REPO_ROOT / "compiler/dev_cache" / mod)
             test_dst = pkg_dir / "test_d8_compile_time_ratchet_purity.kova"
-            test_source = (REPO_ROOT / "tests/dev_cache/test_d8_compile_time_ratchet_purity.kova").read_text(encoding="utf-8")
-            test_source = test_source.replace("import std.collections.{Vec}", "import stage1.storage.vec.{DomainVec}")
-            test_source = test_source.replace("Vec[", "DomainVec[")
-            test_dst.write_text(test_source, encoding="utf-8")
+            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d8_compile_time_ratchet_purity.kova", test_dst)
             proc = subprocess.run(
                 [str(KOVA_BIN), "test", "--sanitize=mem", str(test_dst)],
                 cwd=str(pkg_dir),
@@ -86,15 +79,14 @@ class TestD8RatchetAndPurity(unittest.TestCase):
         self.assertGreaterEqual(tombstone_count, 1)
 
     def test_stage1_annotation_and_wire_shape_hooks_present(self) -> None:
-        # M22 consolidated the self-hosted compiler into the portable seed.
-        # These hooks are retained in its canonical KIR artifact.
-        seed = (REPO_ROOT / "bootstrap/stage1_seed.kir").read_text(encoding="utf-8")
+        ratchet = (REPO_ROOT / "compiler/dev_cache/ratchet_enforcer.kova").read_text(encoding="utf-8")
+        wire = (REPO_ROOT / "compiler/dev_cache/wire_canonical.kova").read_text(encoding="utf-8")
 
-        self.assertIn("wire_tag", seed)
-        self.assertIn("wire_tombstone", seed)
-        self.assertIn("cache_invariant", seed)
-        self.assertIn("cache_invariant_callee_allowed", seed)
-        self.assertIn("wire_explicit_tag_u16", seed)
+        self.assertIn("wire_tag", ratchet)
+        self.assertIn("wire_tombstone", ratchet)
+        self.assertIn("cache_invariant", ratchet)
+        self.assertIn("verify_cache_invariant_transitive_purity", ratchet)
+        self.assertIn("wire_schema_verify_ratchet", wire)
 
 
 if __name__ == "__main__":

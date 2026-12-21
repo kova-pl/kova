@@ -451,35 +451,63 @@ void keel_mem_print_site(const char* phase, unsigned id, uint64_t bytes, size_t 
 }
 
 #if !defined(__APPLE__) && !defined(_WIN32) && !defined(__GLIBC__)
-struct arena_unwind { uint64_t* pcs; unsigned count; };
+struct arena_unwind { uint64_t* pcs; unsigned count; unsigned capacity; };
 static _Unwind_Reason_Code capture_frame(struct _Unwind_Context* ctx, void* arg) {
     struct arena_unwind* unwind = arg;
     unsigned frame = unwind->count++;
-    if (frame < 3) return _URC_NO_REASON;
-    unwind->pcs[frame - 3] = _Unwind_GetIP(ctx);
-    return frame + 1 == 3 + KEEL_MEM_PC_DEPTH ? _URC_END_OF_STACK : _URC_NO_REASON;
+    if (frame < unwind->capacity) unwind->pcs[frame] = _Unwind_GetIP(ctx);
+    return frame + 1 == unwind->capacity ? _URC_END_OF_STACK : _URC_NO_REASON;
 }
 #endif
 
 uint32_t keel_mem_capture_stack_id(uint64_t caller_pc) {
+    enum { raw_capacity = 16 };
     uint64_t pcs[KEEL_MEM_PC_DEPTH] = {0};
+    uint64_t raw[raw_capacity] = {0};
+    size_t raw_count = 0;
 #if defined(_WIN32)
-    void* frames[KEEL_MEM_PC_DEPTH];
-    unsigned count = CaptureStackBackTrace(3, KEEL_MEM_PC_DEPTH, frames, NULL);
-    for (unsigned i = 0; i < count; ++i) pcs[i] = (uintptr_t)frames[i];
+    void* frames[raw_capacity];
+    USHORT captured = CaptureStackBackTrace(0, raw_capacity, frames, NULL);
+    raw_count = captured;
+    for (size_t i = 0; i < raw_count; ++i) raw[i] = (uintptr_t)frames[i];
 #elif defined(__APPLE__)
-    uint64_t frames[2 + KEEL_MEM_PC_DEPTH] = {0};
-    keel_debug_capture_pcs(frames, 2 + KEEL_MEM_PC_DEPTH);
-    memcpy(pcs, frames + 2, sizeof(pcs));
+    raw_count = keel_debug_capture_pcs(raw, raw_capacity);
 #elif defined(__GLIBC__)
-    void* frames[3 + KEEL_MEM_PC_DEPTH];
-    int count = backtrace(frames, 3 + KEEL_MEM_PC_DEPTH);
-    for (int i = 3; i < count; ++i) pcs[i - 3] = (uintptr_t)frames[i];
+    void* frames[raw_capacity];
+    int captured = backtrace(frames, raw_capacity);
+    if (captured > 0) raw_count = (size_t)captured;
+    for (size_t i = 0; i < raw_count; ++i) raw[i] = (uintptr_t)frames[i];
 #else
-    struct arena_unwind unwind = {pcs, 0};
+    struct arena_unwind unwind = {raw, 0, raw_capacity};
     _Unwind_Backtrace(capture_frame, &unwind);
+    raw_count = unwind.count < raw_capacity ? unwind.count : raw_capacity;
 #endif
-    if (caller_pc) pcs[0] = caller_pc;
+
+    size_t start = raw_count;
+    if (caller_pc) {
+        for (size_t i = 0; i < raw_count; ++i) {
+            if (raw[i] == caller_pc) {
+                start = i;
+                break;
+            }
+        }
+    }
+    if (start < raw_count) {
+        size_t count = raw_count - start;
+        if (count > KEEL_MEM_PC_DEPTH) count = KEEL_MEM_PC_DEPTH;
+        memcpy(pcs, raw + start, count * sizeof(pcs[0]));
+    } else {
+        size_t skip =
+#if defined(__APPLE__)
+            2;
+#else
+            3;
+#endif
+        for (size_t i = 0; i < KEEL_MEM_PC_DEPTH && skip + i < raw_count; ++i) {
+            pcs[i] = raw[skip + i];
+        }
+        if (caller_pc) pcs[0] = caller_pc;
+    }
     return keel_mem_pc_intern(pcs);
 }
 #else
