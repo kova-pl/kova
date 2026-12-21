@@ -137,7 +137,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
             r"if\(WIN32\)\n    set\(_keel_rt_system_libraries ([^)]*)\)", cmake
         )
         self.assertIsNotNone(runtime)
-        for library in ("ws2_32", "bcrypt", "synchronization"):
+        for library in ("ws2_32", "bcrypt", "synchronization", "advapi32", "crypt32", "user32"):
             self.assertIn(library, runtime.group(1).split())
 
         seed = re.search(
@@ -152,8 +152,26 @@ class CMakeCacheHooksTests(unittest.TestCase):
         )
         self.assertIsNotNone(seed_libraries)
         entries = seed_libraries.group(1).split()
-        for library in ("ws2_32.lib", "bcrypt.lib", "synchronization.lib"):
+        for library in (
+            "ws2_32.lib", "bcrypt.lib", "synchronization.lib",
+            "advapi32.lib", "crypt32.lib", "user32.lib",
+        ):
             self.assertIn(library, entries)
+
+        runtime_branch = cmake.index("if(KEEL_PREBUILT_RUNTIME_DIR)")
+        runtime_branch_end = cmake.index("\nendif()\n\nif(WIN32)", runtime_branch)
+        shared_windows_links = cmake.index("set(_keel_rt_system_libraries", runtime_branch_end)
+        self.assertGreater(shared_windows_links, runtime_branch_end)
+        self.assertIn(
+            "target_link_libraries(keel_crypto_rt INTERFACE crypt32 user32 advapi32)",
+            cmake[shared_windows_links:],
+        )
+        self.assertIn(
+            "target_link_libraries(keel_rt_obs_stub ${_keel_runtime_link_scope} advapi32)",
+            cmake[shared_windows_links:],
+        )
+        uds = cmake.index("target_link_libraries(keel_rt_obs_uds PUBLIC advapi32)")
+        self.assertGreater(uds, runtime_branch_end)
 
     def test_runtime_cache_rejects_missing_directory_and_archive(self):
         cache = self.work / "runtime"

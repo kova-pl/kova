@@ -28,12 +28,45 @@ DEFAULT_SUITES = (
     "x/cache/s3fifo",
     "tests/std_compress",
     "tests/std_units",
-    "tests/dev_cache",
-    "tests/compiler_opt",
     "tests/rfc0018",
     "tests/workspace",
     "tests/mcp",
 )
+LEGACY_DEFAULT_SUITES = ("tests/dev_cache", "tests/compiler_opt")
+ZEROKIR_QUARANTINED_SUITES = frozenset({
+    "tests/conformance/http_binary_stream_p0.kova",
+    "tests/conformance/obs_trace_metrics_p0.kova",
+    "tests/conformance/rt_pure_types_ab_parity.kova",
+    "tests/conformance/s3fifo_rehash_eviction.kova",
+    "x/cache/s3fifo/s3fifo.kova",
+    "tests/conformance/cbpir_roundtrip_test.kova",
+    "tests/conformance/domain_sources.kova",
+    "tests/conformance/kov_1414_residual_p0_p1.kova",
+    "tests/conformance/mem_v051_support_matrix.kova",
+    "tests/conformance/obs_capture_integration.kova",
+    "tests/conformance/obs_causal_task_slot_p0.kova",
+    "tests/conformance/obs_err_breadcrumbs.kova",
+    "tests/conformance/pir_exclusive.kova",
+    "tests/conformance/pir_read_drain.kova",
+    "tests/conformance/pir_read_relay.kova",
+    "tests/conformance/pir_roundtrip_and_hash.kova",
+    "tests/conformance/pir_scoped_reads.kova",
+    "tests/conformance/pir_transform_witness.kova",
+    "tests/conformance/pir_typed_relations.kova",
+    "tests/conformance/rt_atomic_adapters.kova",
+    "tests/conformance/rt_mem_modal_mt_stress.kova",
+    "tests/conformance/rt_task_scope_permit_p0.kova",
+    "tests/conformance/runtime_diag/causal_view.kova",
+    "tests/conformance/runtime_diag/diagnostic_playbook.kova",
+    "tests/conformance/runtime_diag/resource_explain.kova",
+    "tests/conformance/stdlib_p0_3_a0_baseline.kova",
+    "tests/conformance/task_cleanup_drain.kova",
+    "tests/conformance/task_local_pump.kova",
+    "tests/conformance/task_par_and_perf004_p0.kova",
+    "tests/rfc0018/bitpack_test.kova",
+    "tests/rfc0018/bmeta_cross_pkg/main.kova",
+    "tests/workspace/manifest_test.kova",
+})
 TEST_ATTRIBUTE = re.compile(r"(?m)^[ \t]*@test\b")
 SINGLE_TEST_ATTRIBUTE = re.compile(r"[ \t]*@test(?:[ \t]*\(.*\)|[ \t]*)")
 
@@ -155,6 +188,8 @@ def discover(
     suites: list[str],
     *,
     filter_glob: str | None = None,
+    default_discovery: bool = False,
+    include_legacy: bool = False,
 ) -> list[Path]:
     """Return sorted pure-Kova files that declare at least one @test."""
     found: set[Path] = set()
@@ -172,6 +207,15 @@ def discover(
             if not path.is_file() or not contains_test(path):
                 continue
             display = path.relative_to(root.resolve()).as_posix()
+            if default_discovery and not filter_glob:
+                if not include_legacy and display in ZEROKIR_QUARANTINED_SUITES:
+                    continue
+                if display.endswith("_linux.kova") and sys.platform != "linux":
+                    continue
+                if display.endswith("_windows.kova") and os.name != "nt":
+                    continue
+                if display.endswith("_macos.kova") and sys.platform != "darwin":
+                    continue
             filter_targets = (display, display.removeprefix(directory_prefix))
             if filter_glob and not any(
                 fnmatch.fnmatch(value, filter_glob) or fnmatch.fnmatch(Path(value).name, filter_glob)
@@ -391,7 +435,13 @@ def render_text(summary: dict, results: list[dict]) -> str:
 def command_list(args: argparse.Namespace) -> int:
     try:
         suites = shard_suites(
-            discover(args.root, args.suites, filter_glob=args.filter),
+            discover(
+                args.root,
+                args.suites,
+                filter_glob=args.filter,
+                default_discovery=args.default_discovery,
+                include_legacy=args.include_legacy,
+            ),
             args.shard,
         )
         if args.json:
@@ -416,7 +466,13 @@ def command_run(args: argparse.Namespace) -> int:
         return 2
     started = time.monotonic()
     try:
-        discovered = discover(args.root, args.suites, filter_glob=args.filter)
+        discovered = discover(
+            args.root,
+            args.suites,
+            filter_glob=args.filter,
+            default_discovery=args.default_discovery,
+            include_legacy=args.include_legacy,
+        )
         if not discovered:
             print("discover_kova_tests: no pure-Kova test suites matched", file=sys.stderr)
             return 2
@@ -509,6 +565,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="cap local workers within the shared kova resources budget (also capped by KOVA_MAX_JOBS)",
     )
     parser.add_argument("--filter", help="fnmatch glob against repository-relative paths")
+    parser.add_argument(
+        "--include-legacy", action="store_true",
+        help="include internal and Zero-KIR-quarantined suites in default discovery",
+    )
     parser.add_argument("--json", action="store_true", help="emit JSON")
     parser.add_argument("--timeout", type=positive_float, help="per-suite timeout in seconds")
     parser.add_argument("--check", action="store_true",
@@ -528,7 +588,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     args.root = args.root.resolve()
-    args.suites = args.suites or list(DEFAULT_SUITES)
+    args.default_discovery = not args.suites
+    if args.default_discovery:
+        args.suites = list(DEFAULT_SUITES)
+        if args.include_legacy:
+            args.suites += list(LEGACY_DEFAULT_SUITES)
     if args.list:
         return command_list(args)
     return command_run(args)

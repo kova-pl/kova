@@ -40,7 +40,8 @@ def native_triple():
 class LlvmZeroLlBootstrap(CompilerTest):
     def setUp(self):
         self.trace = dict(
-            self.env, KOVA_LLVM_IR_TRACE="1", KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0", KEEL_CGU_COUNT="1",
+            self.env, KOVA_LLVM_IR_TRACE="1", KEEL_NO_CACHE="1", KEEL_FRONTEND_CACHE="0",
+            KEEL_CGU_CACHE="0", KEEL_CACHE_ACCEL="0", KEEL_CGU_COUNT="1",
         )
         self.source = self.directory / "scalar.kova"
         self.source.write_text("""\
@@ -76,6 +77,12 @@ pub fn signed_min() -> i64 { return -9223372036854775808 }
         else:
             self.assertFalse(per_package, "mixed monolithic and per-package CGU traces")
             self.assertCountEqual(monolithic, [(index, cgus) for index in range(cgus)])
+
+    def test_trace_disables_all_compilation_caches(self):
+        for key in ("KEEL_NO_CACHE", "KEEL_CGU_CACHE", "KEEL_FRONTEND_CACHE", "KEEL_CACHE_ACCEL"):
+            with self.subTest(key=key):
+                expected = "1" if key == "KEEL_NO_CACHE" else "0"
+                self.assertEqual(self.trace[key], expected)
 
     def test_debug_parallel_deep_left_operands(self):
         # A Debug compiler used to recurse through lil_expr + lil_operand
