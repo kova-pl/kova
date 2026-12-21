@@ -70,7 +70,13 @@ const KOVA_OBS_WAIT_GEN: usize = 196
 const T_PIN: usize = 200
 const T_REACTOR_TIMER: usize = 208
 const T_REACTOR_TIMER_SLOT: usize = 216
-const T_BYTES: usize = 224
+const T_REACTOR_TIMER_EXTRA: usize = 224
+const T_BYTES: usize = 232
+
+const RT_NODE_HANDLE: usize = 0
+const RT_NODE_SLOT: usize = 8
+const RT_NODE_NEXT: usize = 16
+const RT_NODE_BYTES: usize = 24
 
 @repr(.c)
 struct SlStats {
@@ -97,6 +103,7 @@ extern "C" fn kova_core_os_thread_id() -> u64
 extern "C" fn kova_sl_stat_storage() -> usize
 @no_suspend
 extern "C" fn kova_sl_tls() -> usize
+extern "C" fn malloc(bytes: usize) -> usize
 extern "C" fn free(ptr: usize)
 extern "C" fn kova_sl_sched_alloc(bytes: usize, workers: usize) -> usize
 extern "C" fn kova_sl_task_alloc(bytes: usize) -> usize
@@ -372,16 +379,116 @@ fn sl_bind(task: usize) {
     }
 }
 
+fn sl_has_reactor_timer(task: usize) -> bool {
+    return sl_read[usize](task, T_REACTOR_TIMER) != 0 ||
+        sl_read[usize](task, T_REACTOR_TIMER_EXTRA) != 0
+}
+
+fn sl_tracks_reactor_timer(task: usize, handle: usize) -> bool {
+    if task == 0 || handle == 0 { return false }
+    if sl_read[usize](task, T_REACTOR_TIMER) == handle { return true }
+    let mut node = sl_read[usize](task, T_REACTOR_TIMER_EXTRA)
+    while node != 0 {
+        if sl_read[usize](node, RT_NODE_HANDLE) == handle { return true }
+        node = sl_read[usize](node, RT_NODE_NEXT)
+    }
+    return false
+}
+
+fn sl_release_tracked_timer(handle: usize, slot: usize) {
+    if handle == 0 { return }
+    if slot == 0 {
+        unsafe { keel_reactor_timer_release(handle) }
+        return
+    }
+    if sl_read[usize](slot, 0) == handle {
+        sl_write[usize](slot, 0, 0)
+        unsafe { keel_reactor_timer_release(handle) }
+    }
+}
+
+fn sl_track_reactor_timer(task: usize, handle: usize, slot: usize) -> bool {
+    if sl_read[usize](task, T_REACTOR_TIMER) == 0 {
+        sl_write[usize](task, T_REACTOR_TIMER, handle)
+        sl_write[usize](task, T_REACTOR_TIMER_SLOT, slot)
+        return true
+    }
+    let node = unsafe { malloc(RT_NODE_BYTES) }
+    if node == 0 { return false }
+    sl_write[usize](node, RT_NODE_HANDLE, handle)
+    sl_write[usize](node, RT_NODE_SLOT, slot)
+    sl_write[usize](node, RT_NODE_NEXT, sl_read[usize](task, T_REACTOR_TIMER_EXTRA))
+    sl_write[usize](task, T_REACTOR_TIMER_EXTRA, node)
+    return true
+}
+
+fn sl_untrack_reactor_timer(task: usize, handle: usize) -> bool {
+    if task == 0 || handle == 0 { return false }
+    if sl_read[usize](task, T_REACTOR_TIMER) == handle {
+        sl_write[usize](task, T_REACTOR_TIMER, 0)
+        sl_write[usize](task, T_REACTOR_TIMER_SLOT, 0)
+        return true
+    }
+    let mut prev: usize = 0
+    let mut node = sl_read[usize](task, T_REACTOR_TIMER_EXTRA)
+    while node != 0 {
+        let next = sl_read[usize](node, RT_NODE_NEXT)
+        if sl_read[usize](node, RT_NODE_HANDLE) == handle {
+            if prev == 0 { sl_write[usize](task, T_REACTOR_TIMER_EXTRA, next) }
+            else { sl_write[usize](prev, RT_NODE_NEXT, next) }
+            unsafe { free(node) }
+            return true
+        }
+        prev = node
+        node = next
+    }
+    return false
+}
+
+fn sl_drain_reactor_timer_slot(task: usize, slot: usize) {
+    if task == 0 || slot == 0 { return }
+    let inline_handle = sl_read[usize](task, T_REACTOR_TIMER)
+    let inline_slot = sl_read[usize](task, T_REACTOR_TIMER_SLOT)
+    if inline_handle != 0 && inline_slot == slot {
+        sl_write[usize](task, T_REACTOR_TIMER, 0)
+        sl_write[usize](task, T_REACTOR_TIMER_SLOT, 0)
+        sl_release_tracked_timer(inline_handle, inline_slot)
+    }
+    let mut prev: usize = 0
+    let mut node = sl_read[usize](task, T_REACTOR_TIMER_EXTRA)
+    while node != 0 {
+        let next = sl_read[usize](node, RT_NODE_NEXT)
+        if sl_read[usize](node, RT_NODE_SLOT) == slot {
+            let h = sl_read[usize](node, RT_NODE_HANDLE)
+            if prev == 0 { sl_write[usize](task, T_REACTOR_TIMER_EXTRA, next) }
+            else { sl_write[usize](prev, RT_NODE_NEXT, next) }
+            unsafe { free(node) }
+            sl_release_tracked_timer(h, slot)
+        } else {
+            prev = node
+        }
+        node = next
+    }
+}
+
 fn sl_drain_reactor_timer(task: usize) {
     let handle = sl_read[usize](task, T_REACTOR_TIMER)
     let slot = sl_read[usize](task, T_REACTOR_TIMER_SLOT)
-    if handle == 0 { return }
-    sl_write[usize](task, T_REACTOR_TIMER, 0)
-    sl_write[usize](task, T_REACTOR_TIMER_SLOT, 0)
-    if slot != 0 && sl_read[usize](slot, 0) == handle {
-        sl_write[usize](slot, 0, 0)
+    if handle != 0 {
+        sl_write[usize](task, T_REACTOR_TIMER, 0)
+        sl_write[usize](task, T_REACTOR_TIMER_SLOT, 0)
+        sl_release_tracked_timer(handle, slot)
     }
-    unsafe { keel_reactor_timer_release(handle) }
+    let mut node = sl_read[usize](task, T_REACTOR_TIMER_EXTRA)
+    sl_write[usize](task, T_REACTOR_TIMER_EXTRA, 0)
+    while node != 0 {
+        let next = sl_read[usize](node, RT_NODE_NEXT)
+        let h = sl_read[usize](node, RT_NODE_HANDLE)
+        let s = sl_read[usize](node, RT_NODE_SLOT)
+        unsafe { free(node) }
+        sl_release_tracked_timer(h, s)
+        node = next
+    }
 }
 
 fn sl_drop_handle(task: usize) {
@@ -879,14 +986,18 @@ fn sl_timer_complete(task: usize) {
 @export("keel_sl_reactor_sleep_arm")
 fn sl_reactor_arm(reactor: i64, ns: i64, cancel: i64, timer: usize) -> i32 {
     if timer == 0 { return IO_OTHER }
+    let task = sl_current()
+    if task != 0 {
+        sl_drain_reactor_timer_slot(task, timer)
+    }
     sl_write[usize](timer, 0, 0)
     if ns < 0 { return IO_OTHER }
     if unsafe { keel_task_is_canceled() } { return IO_CANCELED }
-    let task = sl_current()
     let sched: usize = if task == 0 { 0 } else { sl_read[usize](task, T_SCHED) }
+    let mut was_linked = false
     if task != 0 {
-        sl_drain_reactor_timer(task)
         sl_lock(sched)
+        was_linked = sl_read[bool](task, T_WAIT_LINKED)
         sl_wait_link(sched, task)
         sl_unlock(sched)
     }
@@ -895,13 +1006,21 @@ fn sl_reactor_arm(reactor: i64, ns: i64, cancel: i64, timer: usize) -> i32 {
     let handle = sl_read[usize](timer, 0)
     if handle != 0 {
         if task != 0 {
-            sl_write[usize](task, T_REACTOR_TIMER, handle)
-            sl_write[usize](task, T_REACTOR_TIMER_SLOT, timer)
+            if !sl_track_reactor_timer(task, handle, timer) {
+                sl_write[usize](timer, 0, 0)
+                unsafe { keel_reactor_timer_release(handle) }
+                if !was_linked && !sl_has_reactor_timer(task) {
+                    sl_lock(sched)
+                    sl_wait_unlink(sched, task)
+                    sl_unlock(sched)
+                }
+                return IO_OTHER
+            }
         }
         sl_suspend()
         return PENDING
     }
-    if task != 0 {
+    if task != 0 && !was_linked && !sl_has_reactor_timer(task) {
         sl_lock(sched)
         sl_wait_unlink(sched, task)
         sl_unlock(sched)
@@ -914,16 +1033,29 @@ fn sl_reactor_poll(timer: usize) -> i32 {
     if timer == 0 { return IO_OTHER }
     let handle = sl_read[usize](timer, 0)
     if handle == 0 { return IO_OTHER }
-    let mut status: i32 = 0
-    unsafe {
-        if !keel_reactor_timer_poll(handle, builtin.addr(builtin.stack_addr(status))) { return PENDING }
-        keel_reactor_timer_release(handle)
-    }
-    sl_write[usize](timer, 0, 0)
     let task = sl_current()
-    if task != 0 && sl_read[usize](task, T_REACTOR_TIMER) == handle {
-        sl_write[usize](task, T_REACTOR_TIMER, 0)
-        sl_write[usize](task, T_REACTOR_TIMER_SLOT, 0)
+    let mut status: i32 = 0
+    let ready = unsafe { keel_reactor_timer_poll(handle, builtin.addr(builtin.stack_addr(status))) }
+    if !ready {
+        if task != 0 && sl_tracks_reactor_timer(task, handle) {
+            let sched = sl_read[usize](task, T_SCHED)
+            sl_lock(sched)
+            sl_wait_link(sched, task)
+            sl_unlock(sched)
+        }
+        return PENDING
+    }
+    unsafe { keel_reactor_timer_release(handle) }
+    sl_write[usize](timer, 0, 0)
+    if task != 0 && sl_untrack_reactor_timer(task, handle) {
+        let sched = sl_read[usize](task, T_SCHED)
+        sl_lock(sched)
+        if sl_has_reactor_timer(task) {
+            sl_wait_link(sched, task)
+        } else if !sl_read[bool](task, T_WAIT_ARMED) {
+            sl_wait_unlink(sched, task)
+        }
+        sl_unlock(sched)
     }
     return status
 }
