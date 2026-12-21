@@ -282,8 +282,8 @@ class M22ZeroKirBuildTests(unittest.TestCase):
         proj = self.root / "scripted"
         (proj / "cmd").mkdir(parents=True)
         (proj / "mod.kova").write_text(
-            'import std.build.{Build}\n'
             'Mod { name: "scripted", version: "0.1.0", paths: ["cmd", "mod.kova"] }\n'
+            'import std.build.{Build}\n'
             'pub fn build(mut b: Build) -> void {\n'
             '    let tool = b.add_exe("tool", b.path("cmd/tool.kova"))\n'
             '    b.install_artifact(tool)\n'
