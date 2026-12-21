@@ -12,6 +12,7 @@
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_stackless.h"
 #include "keel/runtime/rt_sync.h"
+#include "keel/runtime/rt_test.h"
 #include "keel/runtime/rt_types.h"
 #include "../../runtime/native/rt_stackless_internal.h"
 
@@ -1440,6 +1441,126 @@ static void test_trampoline_run_cancelling_destroy_no_uaf(void) {
     run_two_level_pending_cancel_case(true, true);
 }
 
+static void test_vscope_record_error_null_and_zero_scope(void) {
+    const int64_t baseline = keel_cold_err_live_count();
+
+    /* 1. scope == 0 must return immediately without touching mutex or cancel state. */
+    keel_vthread_scope_record_error(0, 0, false);
+    keel_vthread_scope_record_error(0, 0, true);
+    keel_cold_err_t zero_scope_err = keel_cold_err_new("ZERO_SCOPE_ERR", "ignored on null scope", 1);
+    require(zero_scope_err != 0, "zero_scope_err alloc failed");
+    keel_vthread_scope_record_error(0, zero_scope_err, true);
+    keel_cold_err_free(zero_scope_err);
+    require(keel_cold_err_live_count() == baseline,
+            "zero scope record leaked cold error: live=%" PRId64 " baseline=%" PRId64,
+            keel_cold_err_live_count(), baseline);
+
+    int64_t mgr = keel_vthread_isolated_create(1, 0);
+    require(mgr > 0, "vthread manager create failed");
+
+    /* 2. Null error alone (even with fail_fast=true) must not mark failure or cancel scope. */
+    {
+        int64_t scope = keel_vthread_scope_create(mgr, 0);
+        require(scope > 0, "vscope create failed for null-only case");
+        keel_vthread_scope_record_error(scope, 0, true);
+        keel_cold_err_t joined = keel_vthread_scope_join_error(scope);
+        require(joined == 0, "null-only record_error must not fail or cancel scope, got %" PRId64, joined);
+        keel_vthread_scope_destroy(scope);
+        require(keel_cold_err_live_count() == baseline, "null-only case leaked cold error");
+    }
+
+    /* 3. Sequence e1 -> 0 -> e2 must preserve first/last failure, cause chain order, and single consumption. */
+    {
+        int64_t scope = keel_vthread_scope_create(mgr, 0);
+        require(scope > 0, "vscope create failed for e1->0->e2");
+        keel_cold_err_t e1 = keel_cold_err_new("CHAIN_E1", "first error", 10);
+        keel_cold_err_t e2 = keel_cold_err_new("CHAIN_E2", "second error", 20);
+        require(e1 != 0 && e2 != 0, "e1/e2 alloc failed");
+
+        keel_vthread_scope_record_error(scope, e1, false);
+        keel_vthread_scope_record_error(scope, 0, true);
+        keel_vthread_scope_record_error(scope, e2, false);
+
+        keel_cold_err_t joined = keel_vthread_scope_join_error(scope);
+        require(joined != 0, "e1->0->e2 join_error returned 0");
+        require(keel_cold_err_cause_count(joined) == 2,
+                "e1->0->e2 expected 2 causes, got %" PRId64, keel_cold_err_cause_count(joined));
+        require(keel_cold_err_has_code(joined, "CHAIN_E1"), "missing CHAIN_E1 in joined chain");
+        require(keel_cold_err_has_code(joined, "CHAIN_E2"), "missing CHAIN_E2 in joined chain");
+        const char* formatted = keel_cold_err_format_chain(joined);
+        require(formatted != NULL, "format_chain returned NULL");
+        const char* pos1 = strstr(formatted, "CHAIN_E1");
+        const char* pos2 = strstr(formatted, "CHAIN_E2");
+        require(pos1 != NULL && pos2 != NULL && pos1 < pos2,
+                "cause order broken in formatted chain: '%s'", formatted);
+
+        /* Second join must not re-consume or alias the detached list. */
+        keel_cold_err_t second_join = keel_vthread_scope_join_error(scope);
+        require(second_join != 0 && second_join != joined,
+                "second join_error must not re-return consumed chain");
+        require(strcmp(keel_cold_err_code(second_join), "TASK_FAILED") == 0,
+                "expected fallback TASK_FAILED on second join, got '%s'",
+                keel_cold_err_code(second_join));
+        keel_cold_err_free(second_join);
+
+        keel_vthread_scope_destroy(scope);
+        keel_cold_err_free(joined);
+        require(keel_cold_err_live_count() == baseline, "e1->0->e2 leaked cold error");
+    }
+
+    /* 4. Sequence 0 -> e1 must preserve e1 as first/last failure and return it directly. */
+    {
+        int64_t scope = keel_vthread_scope_create(mgr, 0);
+        require(scope > 0, "vscope create failed for 0->e1");
+        keel_cold_err_t e1 = keel_cold_err_new("AFTER_NULL_E1", "valid after null", 30);
+        require(e1 != 0, "e1 alloc failed");
+
+        keel_vthread_scope_record_error(scope, 0, true);
+        keel_vthread_scope_record_error(scope, e1, false);
+
+        keel_cold_err_t joined = keel_vthread_scope_join_error(scope);
+        require(joined == e1, "0->e1 expected direct e1 handle, got %" PRId64, joined);
+        require(strcmp(keel_cold_err_code(joined), "AFTER_NULL_E1") == 0,
+                "0->e1 code mismatch: '%s'", keel_cold_err_code(joined));
+
+        keel_vthread_scope_destroy(scope);
+        keel_cold_err_free(joined);
+        require(keel_cold_err_live_count() == baseline, "0->e1 leaked cold error");
+    }
+
+    /* 5. KOVA_COLD_OOM sentinel remains handled alongside ignored null errors. */
+    {
+        keel_cold_err_test_fail_alloc(0);
+        keel_cold_err_t oom = keel_cold_err_new("OOM_PROBE", "force sentinel", 0);
+        keel_cold_err_test_fail_alloc(-1);
+        require(oom != 0 && strcmp(keel_cold_err_code(oom), "OUT_OF_MEMORY") == 0,
+                "failed to obtain KOVA_COLD_OOM sentinel");
+
+        int64_t scope = keel_vthread_scope_create(mgr, 0);
+        require(scope > 0, "vscope create failed for oom+null case");
+        keel_cold_err_t e1 = keel_cold_err_new("OOM_MIX_E1", "before oom", 40);
+        require(e1 != 0, "OOM_MIX_E1 alloc failed");
+
+        keel_vthread_scope_record_error(scope, 0, true);
+        keel_vthread_scope_record_error(scope, e1, false);
+        keel_vthread_scope_record_error(scope, 0, false);
+        keel_vthread_scope_record_error(scope, oom, false);
+
+        keel_cold_err_t joined = keel_vthread_scope_join_error(scope);
+        require(joined != 0, "oom+null join_error returned 0");
+        require(keel_cold_err_cause_count(joined) == 2,
+                "oom+null expected 2 causes, got %" PRId64, keel_cold_err_cause_count(joined));
+        require(keel_cold_err_has_code(joined, "OOM_MIX_E1"), "missing OOM_MIX_E1");
+        require(keel_cold_err_has_code(joined, "OUT_OF_MEMORY"), "missing OUT_OF_MEMORY");
+
+        keel_vthread_scope_destroy(scope);
+        keel_cold_err_free(joined);
+        require(keel_cold_err_live_count() == baseline, "oom+null leaked cold error");
+    }
+
+    keel_vthread_destroy(mgr);
+}
+
 int main(void) {
     test_abi_layout_and_arena();
     test_lldb_fp_chain_and_cancel();
@@ -1455,6 +1576,7 @@ int main(void) {
     test_waitop_and_select_destroy_under_foreign_tls();
     test_singleflight_promoted_leader_cancel_and_reuse();
     test_trampoline_run_cancelling_destroy_no_uaf();
+    test_vscope_record_error_null_and_zero_scope();
     puts("m23 task arena & stackless runtime tests passed");
     return 0;
 }

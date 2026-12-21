@@ -11,7 +11,7 @@ import rt.io.watch.{put, park_io,
     SHARD_CLOSE_DONE, SHARD_DRAIN, SHARD_DRIVER_ALIVE,
     SHARD_GATE, SHARD_KIND, SHARD_PENDING_CLOSES,
     SHARD_STOPPING, SHARD_THREAD, SHARD_USERS,
-    TIMER_CALLBACK_DONE, TIMER_GATE, TIMER_SUBSCRIPTION,
+    TIMER_CALLBACK_DONE, TIMER_GATE, TIMER_OWNER, TIMER_SUBSCRIPTION,
     TIMER_WAIT, WATCH_INSTALLED,
 
     ReactorWait, Shard, Timer, Watch, CloseWait, Wake,
@@ -260,6 +260,44 @@ fn leave(shard: *mut Shard) {
     }
 }
 
+fn retain_owner(timer: *mut Timer, shard: *mut Shard) {
+    unsafe {
+        put[*mut Shard](builtin.addr(timer) + TIMER_OWNER, shard)
+        put[usize](builtin.addr(shard) + SHARD_USERS, (*shard).users + 1)
+    }
+}
+
+fn release_owner(owner: *mut Shard) {
+    if builtin.addr(owner) == 0 { return }
+    unsafe {
+        let owner_gate = (*owner).gate
+        keel_os_mutex_lock(owner_gate)
+        leave(owner)
+        keel_os_mutex_unlock(owner_gate)
+    }
+}
+
+fn publish_subscription(timer: *mut Timer, subscription: usize) {
+    if subscription == 0 { return }
+    unsafe {
+        let gate = (*timer).gate
+        keel_os_mutex_lock(gate)
+        put[usize](builtin.addr(timer) + TIMER_SUBSCRIPTION, subscription)
+        keel_os_mutex_unlock(gate)
+    }
+}
+
+fn take_subscription(timer: *mut Timer) -> usize {
+    unsafe {
+        let gate = (*timer).gate
+        keel_os_mutex_lock(gate)
+        let subscription = (*timer).subscription
+        put[usize](builtin.addr(timer) + TIMER_SUBSCRIPTION, 0)
+        keel_os_mutex_unlock(gate)
+        return subscription
+    }
+}
+
 fn run_wait(wait: *mut ReactorWait, fd: i64, cancel: usize) -> i32 {
     let mut wakes = nil[ReactorWait]()
     let batch = unsafe { builtin.stack_addr(wakes) }
@@ -427,8 +465,11 @@ pub fn reactor_sleep_async(reactor: usize, ns: u64, cancel: usize, cb: usize,
         else {
             let timer = arm_timer(shard, until, if earlier { IO_WOULD_BLOCK } else { IO_OK }, cb, ctx)
             if builtin.addr(timer) != 0 {
+                retain_owner(timer, shard)
                 keel_os_mutex_unlock(gate)
-                put[usize](builtin.addr(timer) + TIMER_SUBSCRIPTION, keel_cancel_subscribe(cancel, cancel_timer, builtin.addr(timer)))
+                if cancel != 0 {
+                    publish_subscription(timer, keel_cancel_subscribe(cancel, cancel_timer, builtin.addr(timer)))
+                }
                 put[usize](out, builtin.addr(timer))
                 return IO_OK
             }
@@ -455,12 +496,14 @@ pub fn reactor_timer_release(address: usize) {
     let timer = at[Timer](address)
     let wait = at[ReactorWait](address)
     unsafe {
-        keel_cancel_unsubscribe((*timer).subscription)
+        keel_cancel_unsubscribe(take_subscription(timer))
         let gate = (*timer).gate
         keel_os_mutex_lock(gate)
         while (*timer).callback_in_flight {
             let _ = keel_os_cond_wait((*timer).callback_done, gate, 0)
         }
+        let owner = (*timer).owner
+        put[*mut Shard](builtin.addr(timer) + TIMER_OWNER, nil[Shard]())
         let shard = (*wait).shard
         if builtin.addr(shard) != 0 {
             let shard_gate = (*shard).gate
@@ -477,6 +520,7 @@ pub fn reactor_timer_release(address: usize) {
         let detached = builtin.addr((*wait).shard) == 0
         keel_os_mutex_unlock(gate)
         if detached { timer_free(timer) }
+        release_owner(owner)
     }
 }
 
@@ -583,13 +627,14 @@ pub fn reactor_wait_fd_async(reactor: usize, fd: i64, events: u32, cancel: usize
                 admit(shard, fd, wait, batch)
                 let pending = builtin.addr((*wait).watch) != 0 || has_timer(wait)
                 if pending {
+                    retain_owner(handle, shard)
                     if ((*shard).kind == WSAPOLL) || builtin.addr(wait) == builtin.addr((*shard).timers) {
                         signal(shard)
                     }
                     keel_os_mutex_unlock(gate)
                     wake_waiters(*batch)
                     if cancel != 0 {
-                        put[usize](builtin.addr(handle) + TIMER_SUBSCRIPTION,
+                        publish_subscription(handle,
                             keel_cancel_subscribe(cancel, cancel_fd_wait, builtin.addr(handle)))
                     }
                     put[usize](out, builtin.addr(handle))
@@ -617,12 +662,14 @@ pub fn reactor_wait_fd_release(address: usize) {
     let timer = at[Timer](address)
     let wait = at[ReactorWait](address)
     unsafe {
-        keel_cancel_unsubscribe((*timer).subscription)
+        keel_cancel_unsubscribe(take_subscription(timer))
         let gate = (*timer).gate
         keel_os_mutex_lock(gate)
         while (*timer).callback_in_flight {
             let _ = keel_os_cond_wait((*timer).callback_done, gate, 0)
         }
+        let owner = (*timer).owner
+        put[*mut Shard](builtin.addr(timer) + TIMER_OWNER, nil[Shard]())
         let shard = (*wait).shard
         let mut wakes = nil[ReactorWait]()
         let batch = builtin.stack_addr(wakes)
@@ -658,6 +705,7 @@ pub fn reactor_wait_fd_release(address: usize) {
         keel_os_mutex_unlock(gate)
         wake_waiters(*batch)
         if detached { timer_free(timer) }
+        release_owner(owner)
     }
 }
 

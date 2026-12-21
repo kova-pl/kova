@@ -64,6 +64,13 @@ bool resolve_cbpir_strtab_span(const char* strtab, size_t strtab_len,
     return true;
 }
 
+bool needs_char_scalar_check(const CbpirType* src_t, uint32_t src_tid,
+                             const CbpirType* dst_t, uint32_t dst_tid,
+                             llvm::Type* src_ty) noexcept {
+    return dst_t && dst_t->kind == CBPIR_TY_CHAR && src_ty && src_ty->isIntegerTy() &&
+           src_tid != dst_tid && !(src_t && src_t->kind == CBPIR_TY_CHAR);
+}
+
 } // namespace
 
 bool PirLowerer::coerce_val(FnCtx& fctx, const PirVal& in, uint32_t dst_type_id,
@@ -97,12 +104,15 @@ bool PirLowerer::coerce_val(FnCtx& fctx, const PirVal& in, uint32_t dst_type_id,
         out = {llvm::Constant::getNullValue(dst_ty), dst_type_id, 0};
         return true;
     }
+    const auto* src_t = types_.raw_type(in.type_id);
+    const auto* dst_t = types_.raw_type(dst_type_id);
     if (in.v->getType() == dst_ty) {
+        if (needs_char_scalar_check(src_t, in.type_id, dst_t, dst_type_id, in.v->getType())) {
+            return emit_cast(fctx, in, dst_type_id, out, err);
+        }
         out = {in.v, dst_type_id, in.likelihood};
         return true;
     }
-    const auto* src_t = types_.raw_type(in.type_id);
-    const auto* dst_t = types_.raw_type(dst_type_id);
     // Implicit ref<T> -> T load coercion
     if (src_t && src_t->kind == CBPIR_TY_REF && src_t->first == dst_type_id && in.v->getType()->isPointerTy()) {
         auto* ld = builder_.CreateAlignedLoad(dst_ty, in.v, llvm::Align(1));
@@ -193,16 +203,14 @@ bool PirLowerer::emit_cast(FnCtx& fctx, const PirVal& src, uint32_t dst_tid,
         return true;
     }
     llvm::Type* src_ty = src.v->getType();
-    if (src_ty == dst_ty) {
-        out = {src.v, dst_tid, src.likelihood};
-        return true;
-    }
     const bool src_uns = types_.is_unsigned(src.type_id);
     const bool dst_uns = types_.is_unsigned(dst_tid);
+    const auto* src_t = types_.raw_type(src.type_id);
     const auto* dst_t = types_.raw_type(dst_tid);
 
-    // Unicode scalar check for char casts
-    if (dst_t && dst_t->kind == CBPIR_TY_CHAR && src_ty->isIntegerTy() && src.type_id != dst_tid) {
+    // Unicode scalar check for char casts (must run before the same-LLVM-type
+    // shortcut because i32/u32 and char share LLVM i32).
+    if (needs_char_scalar_check(src_t, src.type_id, dst_t, dst_tid, src_ty)) {
         unsigned bits = src_ty->getIntegerBitWidth();
         llvm::Value* wide = src.v;
         if (bits < 32u) {
@@ -219,6 +227,11 @@ bool PirLowerer::emit_cast(FnCtx& fctx, const PirVal& src, uint32_t dst_tid,
                               ? wide
                               : builder_.CreateTrunc(wide, llvm::Type::getInt32Ty(ctx_));
         out = {ch, dst_tid, 0};
+        return true;
+    }
+
+    if (src_ty == dst_ty) {
+        out = {src.v, dst_tid, src.likelihood};
         return true;
     }
 
