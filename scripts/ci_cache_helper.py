@@ -98,6 +98,31 @@ class CacheError(ValueError):
     """A user-facing cache helper failure."""
 
 
+GHCR_CACHE_REPOSITORY = "ghcr.io/kova-pl/kova-ci-cache"
+GHCR_MEDIA_TYPE = "application/vnd.kova.ci-cache.v1.tar+zst"
+
+
+def sanitize_oci_tag(value: str, *, max_length: int = 128) -> str:
+    """Convert a cache identity into a deterministic OCI tag."""
+    normalized = re.sub(r"[^a-z0-9._-]+", "-", value.lower()).strip(".-") or "cache"
+    if len(normalized) <= max_length:
+        return normalized
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+    return f"{normalized[:max_length - len(digest) - 1].rstrip('.-')}-{digest}"
+
+
+def command_ghcr_restore(args: argparse.Namespace) -> int:
+    """Placeholder GHCR restore command, implemented in the next checkpoint."""
+    del args
+    return 0
+
+
+def command_ghcr_save(args: argparse.Namespace) -> int:
+    """Placeholder GHCR save command, implemented in the next checkpoint."""
+    del args
+    return 0
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -1836,6 +1861,23 @@ def build_parser() -> argparse.ArgumentParser:
     prune = subparsers.add_parser("prune-cas", help="evict least-recently-used CAS files")
     prune.add_argument("--cas-dir", type=Path, required=True)
     prune.add_argument("--max-mb", type=parse_max_mb, default=512)
+
+    ghcr_restore = subparsers.add_parser("ghcr-restore", help="restore a cache layer from GHCR OCI")
+    ghcr_restore.add_argument("--repo", default=GHCR_CACHE_REPOSITORY)
+    ghcr_restore.add_argument("--tag", required=True)
+    ghcr_restore.add_argument("--target-dir", type=Path, required=True)
+    ghcr_restore.add_argument("--fallback-tag")
+    ghcr_restore.add_argument("--restore-prefix")
+    ghcr_restore.add_argument("--github-output", type=Path)
+    ghcr_restore.add_argument("--strict", action="store_true")
+
+    ghcr_save = subparsers.add_parser("ghcr-save", help="save a cache layer as a GHCR OCI artifact")
+    ghcr_save.add_argument("--repo", default=GHCR_CACHE_REPOSITORY)
+    ghcr_save.add_argument("--tag", required=True)
+    ghcr_save.add_argument("--source-dir", type=Path, required=True)
+    ghcr_save.add_argument("--archive", type=Path)
+    ghcr_save.add_argument("--fallback-tag")
+    ghcr_save.add_argument("--strict", action="store_true")
     return parser
 
 
@@ -1848,6 +1890,8 @@ def main(argv: list[str] | None = None) -> int:
         "restore": command_restore,
         "cache-stats": command_cache_stats,
         "prune-cas": command_prune,
+        "ghcr-restore": command_ghcr_restore,
+        "ghcr-save": command_ghcr_save,
     }
     return handlers[args.command](args)
 
