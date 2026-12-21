@@ -176,6 +176,39 @@ static wchar_t* process_widen(const char* text) {
     return wide;
 }
 
+typedef struct {
+    HANDLE writer;
+    const uint8_t* data;
+    size_t length;
+} win_stdin_writer_t;
+
+static DWORD WINAPI win_write_stdin(LPVOID argument) {
+    win_stdin_writer_t* writer = argument;
+    size_t written_total = 0;
+    while (written_total < writer->length) {
+        size_t remaining = writer->length - written_total;
+        DWORD chunk = remaining > 4096 ? 4096 : (DWORD)remaining;
+        DWORD wrote = 0;
+        if (!WriteFile(writer->writer, writer->data + written_total, chunk, &wrote, NULL) || wrote == 0) break;
+        written_total += wrote;
+    }
+    CloseHandle(writer->writer);
+    return 0;
+}
+
+static bool win_prepare_inherited_stdio(HANDLE raw, DWORD access, HANDLE* prepared) {
+    SECURITY_ATTRIBUTES inherit = { sizeof(inherit), NULL, TRUE };
+    if (raw && raw != INVALID_HANDLE_VALUE &&
+        DuplicateHandle(GetCurrentProcess(), raw, GetCurrentProcess(), prepared, 0, TRUE,
+                        DUPLICATE_SAME_ACCESS)) {
+        return true;
+    }
+    *prepared = CreateFileW(L"NUL", access, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            &inherit,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    return *prepared != INVALID_HANDLE_VALUE;
+}
+
 static wchar_t* child_environment(const char* const overrides[]) {
     wchar_t* inherited = GetEnvironmentStringsW();
     if (!inherited) return NULL;
@@ -709,6 +742,8 @@ int32_t kova_rt_process_run_ext(
     SIZE_T attr_size = 0;
     bool attr_ready = false;
     bool started = false;
+    HANDLE stdin_thread = NULL;
+    win_stdin_writer_t stdin_writer_state = { NULL, stdin_data, stdin_len };
     wchar_t* line = malloc(32767 * sizeof(*line));
     wchar_t* program = process_widen(argv[0]);
     wchar_t* environment = env_ops ? child_environment(env_ops) : NULL;
@@ -731,7 +766,8 @@ int32_t kova_rt_process_run_ext(
             !SetHandleInformation(stdin_writer, HANDLE_FLAG_INHERIT, 0)) goto win_done;
         own_child_io[0] = true;
     } else if (stdin_inherit) {
-        child_io[0] = GetStdHandle(STD_INPUT_HANDLE);
+        if (!win_prepare_inherited_stdio(GetStdHandle(STD_INPUT_HANDLE), GENERIC_READ, &child_io[0])) goto win_done;
+        own_child_io[0] = true;
     } else {
         child_io[0] = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                   &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -741,7 +777,10 @@ int32_t kova_rt_process_run_ext(
     for (int i = 0; i < 2; ++i) {
         bool inh = (i == 0) ? stdout_inherit : stderr_inherit;
         if (inh) {
-            child_io[i + 1] = GetStdHandle(i == 0 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
+            DWORD access = GENERIC_WRITE;
+            if (!win_prepare_inherited_stdio(GetStdHandle(i == 0 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE),
+                                             access, &child_io[i + 1])) goto win_done;
+            own_child_io[i + 1] = true;
         } else {
             if (!CreatePipe(&readers[i], &child_io[i + 1], &inherit, 0) ||
                 !SetHandleInformation(readers[i], HANDLE_FLAG_INHERIT, 0)) goto win_done;
@@ -752,7 +791,14 @@ int32_t kova_rt_process_run_ext(
     size_t handle_count = 0;
     for (int i = 0; i < 3; ++i) {
         if (child_io[i] && child_io[i] != INVALID_HANDLE_VALUE) {
-            handle_list[handle_count++] = child_io[i];
+            bool duplicate = false;
+            for (size_t j = 0; j < handle_count; ++j) {
+                if (handle_list[j] == child_io[i]) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) handle_list[handle_count++] = child_io[i];
         }
     }
     InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
@@ -778,14 +824,9 @@ int32_t kova_rt_process_run_ext(
         }
     }
     if (stdin_writer) {
-        size_t written_total = 0;
-        while (written_total < stdin_len) {
-            DWORD chunk = (stdin_len - written_total) > 4096 ? 4096 : (DWORD)(stdin_len - written_total);
-            DWORD wrote = 0;
-            if (!WriteFile(stdin_writer, stdin_data + written_total, chunk, &wrote, NULL) || wrote == 0) break;
-            written_total += wrote;
-        }
-        CloseHandle(stdin_writer);
+        stdin_writer_state.writer = stdin_writer;
+        stdin_thread = CreateThread(NULL, 0, win_write_stdin, &stdin_writer_state, 0, NULL);
+        if (!stdin_thread) goto win_abort;
         stdin_writer = NULL;
     }
     uint64_t start_ms = GetTickCount64();
@@ -832,10 +873,16 @@ win_abort:
         TerminateProcess(info.hProcess, 1);
         WaitForSingleObject(info.hProcess, INFINITE);
     }
+    if (stdin_thread) {
+        WaitForSingleObject(stdin_thread, INFINITE);
+        CloseHandle(stdin_thread);
+        stdin_thread = NULL;
+    }
     CloseHandle(info.hProcess);
 win_done:
     if (attr_ready) DeleteProcThreadAttributeList(startup.lpAttributeList);
     free(startup.lpAttributeList);
+    if (stdin_thread) CloseHandle(stdin_thread);
     if (stdin_writer) CloseHandle(stdin_writer);
     for (int i = 0; i < 2; ++i) {
         if (readers[i]) CloseHandle(readers[i]);

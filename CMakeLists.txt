@@ -4781,6 +4781,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_llvm_zero_ll_stage23_bootstrap
         kova_rt_abi_parity_checker
         kova_llvm_bridge_worker_cache
+        kova_llvm_bridge_abi_tests
         kova_stage2_no_stage0
         kova_diagnostic_registry
         kova_std_http_wire_demo
