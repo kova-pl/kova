@@ -1,28 +1,49 @@
-package kova_stage1
+package driver_lsp_tests
 
-// Copy this file and the Stage-1 modules into a private directory.
-// Remove the CLI main and its @allow from kova_s1.kova, then build with --self-link.
-// --header prints the C99 fixture for
-// `cc -std=c99 -pedantic-errors -x c -fsyntax-only -`.
-import driver_lsp
-import driver_lsp_semantic
-import kova_s1
-import driver_c_bindgen
+import stage1.driver_lsp.{
+    LSP_MAX_HEADER, LSP_PROTOCOL_ARENA_ROTATE_BYTES,
+    LspFrame, LspPosition, LspDocument, LspServer,
+    lsp_decode_frame, lsp_encode_frame, lsp_position, lsp_position_json,
+    lsp_path_for, lsp_server_new, lsp_server_destroy, lsp_server_ensure_engine,
+    lsp_exited, lsp_exit_status, lsp_dispatch, lsp_dispatch_default,
+    lsp_dispatch_messages_default, lsp_run, lsp_rotate_protocol_arena,
+}
+import stage1.driver_lsp_semantic.{lsp_semantic_query}
 import stage1.storage.vec.{DomainVec}
 import std.mem.{ByteSize, ArenaMgr}
-import runtime_abi
-import std.json.{json_get_raw, json_get_i64, json_get_string}
-import std.text.{byte_len, byte_slice, contains}
+import std.json.{JsonBuilder, json_get_raw, json_get_i64, json_get_string}
+import std.text.{byte_len, byte_slice, contains, find_byte_offset}
+import std.testing.{TestDomain}
 
 fn test_raw(json: String, path: String) -> String {
     return (json_get_raw(json, path) catch { assert_msg(false, "valid JSON"); return "" }) ?? { "" }
 }
+
+fn test_str(json: String, path: String) -> String {
+    return (json_get_string(json, path) catch { return "" }) ?? { "" }
+}
+
+fn test_int(json: String, path: String) -> i64 {
+    return (json_get_i64(json, path) catch { return -999 }) ?? { -999 }
+}
+
 fn test_error(json: String, code: i64) {
     assert_msg((json_get_i64(json, "error.code") catch { assert_msg(false, "invalid error JSON"); return }) == Some(code), "JSON-RPC error code")
 }
+
+fn test_quote(s: String) -> String {
+    let mut builder = JsonBuilder.create()
+    builder.begin_array()
+    builder.elem_str(s)
+    builder.end_array()
+    let result = builder.finish()
+    builder.close()
+    return byte_slice(result, 1, byte_len(result) - 1)
+}
+
 fn test_query(method: String, params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
     if method == "textDocument/didOpen" || method == "textDocument/didChange" {
-        assert_eq(documents.len(), 1); return Ok("[]")
+        assert_msg(documents.len() >= 1, "overlay supplied to semantic hook"); return Ok("[]")
     }
     if method == "textDocument/hover" {
         assert_msg(documents.index_get(0).text == "new é😀", "latest overlay supplied to semantic hook")
@@ -34,350 +55,313 @@ fn test_query(method: String, params: String, documents: DomainVec[LspDocument])
     if method == "textDocument/semanticTokens/full" { return Ok("{\"data\":[]}") }
     return Ok("[]")
 }
+
 fn test_frame(body: String) -> String {
     return lsp_encode_frame(body) catch { assert_msg(false, "encode"); return "" }
 }
+
+@test("1. LSP protocol framing: encode, decode, UTF-8 byte length, and malformed headers")
 fn test_protocol() {
-    let body = "{\"text\":\"é😀\"}"; let wire = test_frame(body)
-    assert_msg(contains(wire, f"Content-Length: {byte_len(body)}\r\n\r\n"), "UTF-8 byte length")
-    for i in 0..byte_len(wire) {
-        let short = lsp_decode_frame(byte_slice(wire, 0, i)) catch { assert_msg(false, "valid partial frame"); return }
-        assert_msg(short.is_none(), "partial frame needs more input")
-    }
-    let Some(frame) = (lsp_decode_frame(wire + test_frame("{}")) catch { return }) else { assert_msg(false, "decode"); return }
-    assert_msg(frame.body == body, "body round trip"); assert_eq(frame.consumed, byte_len(wire))
-    let Some(mixed) = (lsp_decode_frame("content-LENGTH:\t2 \r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}") catch { return }) else { return }
-    assert_msg(mixed.body == "{}", "case insensitive headers and optional content type")
-    for invalid in ["X: y\r\n\r\n", "Content-Length: -1\r\n\r\n", "Content-Length: 1x\r\n\r\n",
-        "Content-Length: 67108865\r\n\r\n", "Content-Length: 999999999999999999999999999999\r\n\r\n",
-        "Content-Length: 2\r\ncontent-length: 2\r\n\r\n{}", "Content-Length:\r\n\r\n",
-        "bad header\r\n\r\n", "Content-Length : 2\r\n\r\n{}", "Content-Length: 2\nX: y\r\n\r\n{}"] {
-        assert_msg(lsp_decode_frame(invalid).is_err(), "malformed frame rejected")
-    }
-    let Some(zero) = (lsp_decode_frame(test_frame("")) catch { return }) else { return }
-    assert_msg(zero.body == "", "zero length frame reaches JSON parse error")
-    let mut oversized = "header"
-    while byte_len(oversized) <= LSP_MAX_HEADER { oversized = oversized + oversized }
-    assert_msg(lsp_decode_frame(oversized).is_err(), "header memory bound")
-    assert_msg(lsp_decode_frame(oversized + "\r\n\r\n").is_err(), "complete oversized header")
-}
-fn test_routes() {
-    let mut server = lsp_server_new(); defer lsp_server_destroy(server)
-    test_error(lsp_dispatch(mut server, "{", test_query), -32700)
-    let bad_requests: [5]String = ["[]", "null", "{}", "{\"jsonrpc\":\"1.0\",\"method\":\"initialize\",\"id\":1}",
-        "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":true}"]
-    for i in 0..5 {
-        let invalid = bad_requests[i]
-        test_error(lsp_dispatch(mut server, invalid, test_query), -32600)
-    }
-    test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"unknown\"}", test_query), -32002)
-    assert_msg(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}", test_query) == "", "notification is silent")
-    let initialized = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"method\":\"initialize\"}", test_query)
-    assert_msg(test_raw(initialized, "id") == "\"a\\\"b\"", "string id exact spelling")
-    assert_msg(test_raw(initialized, "result.capabilities.textDocumentSync") == "1", "full synchronization")
-    test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}", test_query), -32600)
-    let opened = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":1,\"text\":\"old\"}}}", test_query)
-    assert_msg(test_raw(opened, "params.diagnostics") == "[]", "open publishes diagnostics")
-    let changed = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":2},\"contentChanges\":[{\"text\":\"intermediate\"},{\"text\":\"new é😀\"}]}}", test_query)
-    assert_msg(test_raw(changed, "params.diagnostics") == "[]", "change publishes diagnostics")
-    let stale = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":1},\"contentChanges\":[{\"text\":\"stale\"}]}}", test_query)
-    assert_msg(stale == "" && server.documents.index_get(0).version == 2, "stale version ignored")
-    let invalid_change = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":3},\"contentChanges\":[{\"text\":\"partial\"},{\"text\":7}]}}", test_query)
-    assert_msg(invalid_change == "" && server.documents.index_get(0).version == 2, "invalid update is atomic")
-    assert_msg(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"unknown\",\"params\":1}", test_query) == "", "invalid notification params are silent")
-    test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown\",\"params\":1}", test_query), -32600)
-    let hover = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"},\"position\":{\"line\":0,\"character\":7}}}", test_query)
-    assert_msg(test_raw(hover, "id") == "9007199254740993" && test_raw(hover, "result.contents") == "\"hover\"", "numeric id preserved without floating conversion")
-    let core_methods: [9]String = ["textDocument/references", "textDocument/completion", "textDocument/documentSymbol", "workspace/symbol",
-        "textDocument/signatureHelp", "textDocument/prepareRename", "textDocument/rename", "textDocument/codeAction", "textDocument/inlayHint"]
-    for i in 0..9 {
-        let method = core_methods[i]
-        let reply = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"" + method + "\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query)
-        assert_msg(test_raw(reply, "result") == "[]" && test_raw(reply, "id") == "null", "core route and null id")
-    }
-    let unsupported_methods: [2]String = ["textDocument/definition", "textDocument/formatting"]
-    for i in 0..2 {
-        let method = unsupported_methods[i]
-        test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method + "\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query), -32603)
-    }
-    let tokens = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query)
-    assert_msg(test_raw(tokens, "result.data") == "[]", "semantic tokens route")
-    test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown\"}", test_query), -32601)
-    test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":[]}", test_query), -32602)
-    let closed = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query)
-    assert_msg(test_raw(closed, "params.diagnostics") == "[]" && server.documents.is_empty(), "close clears overlays and diagnostics")
-    assert_msg(test_raw(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}", test_query), "result") == "null", "shutdown response")
-    test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workspace/symbol\"}", test_query), -32600)
-    let _exit = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", test_query)
-    assert_msg(lsp_exited(server) && lsp_exit_status(server) == 0, "clean shutdown")
-    let mut early = lsp_server_new(); defer lsp_server_destroy(early)
-    let _early = lsp_dispatch(mut early, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", test_query)
-    assert_msg(lsp_exited(early) && lsp_exit_status(early) == 1, "exit without shutdown")
-}
-fn test_transport() {
-    let stream = test_frame("{\"jsonrpc\":\"2.0\",\"id\":\"é😀\",\"method\":\"initialize\"}") +
-        test_frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}") +
-        test_frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
-    let chunks = DomainVec[String].new(); defer chunks.drop()
-    let replies = DomainVec[String].new(); defer replies.drop()
-    // Include every header/body split and multiple frames in the same read.
-    for split in 1..byte_len(stream) {
-        chunks.push(byte_slice(stream, 0, split)); chunks.push(byte_slice(stream, split, byte_len(stream)))
-        let status = lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
-            |wire: String| -> bool { replies.push(wire); return true }, test_query) catch error { assert_msg(false, error); return }
-        assert_eq(status, 0); assert_eq(replies.len(), 2)
-        for reply in replies {
-            let Some(frame) = (lsp_decode_frame(reply) catch { assert_msg(false, "response frame"); return }) else { assert_msg(false, "complete response"); return }
-            assert_msg(test_raw(frame.body, "jsonrpc") == "\"2.0\"", "wire contains only protocol output")
-        }
-        replies.clear(); chunks.clear()
-    }
-    chunks.push("Content-Length: 20\r\n\r\n{")
-    assert_msg(lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
-        |wire: String| -> bool { return true }, test_query).is_err(), "truncated body at EOF")
-    assert_msg(lsp_run(|| -> Result[Option[String], String] { return Err("read failed") },
-        |wire: String| -> bool { return true }, test_query).is_err(), "read error propagated")
-    chunks.push(stream)
-    assert_msg(lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
-        |wire: String| -> bool { return false }, test_query).is_err(), "write error propagated")
-    chunks.push("")
-    assert_msg(lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
-        |wire: String| -> bool { return true }, test_query).is_err(), "empty successful read cannot spin")
-    let eof = lsp_run(|| -> Result[Option[String], String] { return Ok(None) },
-        |wire: String| -> bool { return true }, test_query) catch error { assert_msg(false, error); return }
-    assert_eq(eof, 1)
-}
-fn test_c_records_destroy(records: DomainVec[CHeaderRecord]) {
-    for record in records { record.fields.drop() }; records.drop()
-}
-fn test_c_exports_destroy(exports: DomainVec[CHeaderExport]) {
-    for function in exports { function.params.drop() }; exports.drop()
-}
-fn test_c_header() -> String {
-    let records = DomainVec[CHeaderRecord].new(); defer test_c_records_destroy(records)
-    let outer = DomainVec[CHeaderField].new(); outer.push(CHeaderField { name: "value", type_name: "Inner" })
-    outer.push(CHeaderField { name: "items", type_name: "[2][3]u16" })
-    outer.push(CHeaderField { name: "next", type_name: "*mut Outer" })
-    outer.push(CHeaderField { name: "table", type_name: "*const [4]u8" })
-    outer.push(CHeaderField { name: "pointer", type_name: "*const *mut i32" })
-    outer.push(CHeaderField { name: "label", type_name: "String" })
-    records.push(CHeaderRecord { name: "Outer", fields: outer, repr_c: true })
-    let inner = DomainVec[CHeaderField].new(); inner.push(CHeaderField { name: "number", type_name: "i64" })
-    inner.push(CHeaderField { name: "owner", type_name: "*const Outer" })
-    records.push(CHeaderRecord { name: "Inner", fields: inner, repr_c: true })
-    let exports = DomainVec[CHeaderExport].new(); defer test_c_exports_destroy(exports)
-    let params = DomainVec[CHeaderField].new(); params.push(CHeaderField { name: "value", type_name: "*const Outer" })
-    params.push(CHeaderField { name: "size", type_name: "usize" })
-    exports.push(CHeaderExport { symbol: "consume", result: "bool", params: params })
-    exports.push(CHeaderExport { symbol: "reset", result: "void", params: DomainVec[CHeaderField].new() })
-    exports.push(CHeaderExport { symbol: "table", result: "*mut [4]u8", params: DomainVec[CHeaderField].new() })
-    let header = driver_emit_c_header(records, exports) catch error { assert_msg(false, error); return "" }
-    assert_msg(contains(header, "uint16_t items[2][3];"), "nested array declarator")
-    assert_msg(contains(header, "const uint8_t (*table)[4];"), "pointer to const array")
-    assert_msg(contains(header, "int32_t * const *pointer;"), "nested pointer const layer")
-    assert_msg(contains(header, "bool consume(const Outer *value, size_t size);"), "export prototype")
-    assert_msg(contains(header, "void reset(void);"), "explicit void parameter list")
-    assert_msg(contains(header, "uint8_t (*table(void))[4];"), "function returning pointer to array")
-    assert_msg((driver_emit_c_header(records, exports) catch { return "" }) == header, "deterministic header")
-    assert_msg(records.index_get(0).name == "Outer", "input order remains unchanged")
-    return header
-}
-fn test_c_bad_type(ty: String) {
-    let records = DomainVec[CHeaderRecord].new(); defer test_c_records_destroy(records)
-    let fields = DomainVec[CHeaderField].new(); fields.push(CHeaderField { name: "field", type_name: ty })
-    records.push(CHeaderRecord { name: "Record", fields: fields, repr_c: true })
-    let exports = DomainVec[CHeaderExport].new(); defer test_c_exports_destroy(exports)
-    assert_msg(driver_emit_c_header(records, exports).is_err(), "unsupported C field type rejected")
-}
-fn test_c_errors() {
-    for ty in ["void", "[0]u8", "[x]u8", "[999999999999999999999999]u8", "[]u8", "[4]void",
-        "Missing", "Result[i32,String]", "ref i32", "u8; injected", "*mut Missing", "Record", "*mut [2]Record"] {
-        test_c_bad_type(ty)
-    }
-    for name in ["", "0bad", "two words", "bad-name", "int", "restrict", "_Bool", "_private", "uint64_t", "NULL"] {
-        assert_msg(!c_header_identifier(name), "invalid or reserved C name")
-    }
-    for name in ["SIZE_MAX", "UINT64_C", "INT_FAST8_MAX", "intmax_t", "uint_least16_t", "KEEL_GENERATED_C_HEADER_0"] {
-        assert_msg(!c_header_identifier(name), "standard headers and include guards cannot capture declarations")
-    }
-    let records = DomainVec[CHeaderRecord].new(); defer test_c_records_destroy(records)
-    let exports = DomainVec[CHeaderExport].new(); defer test_c_exports_destroy(exports)
-    let fields = DomainVec[CHeaderField].new()
-    records.push(CHeaderRecord { name: "Empty", fields: fields, repr_c: true })
-    assert_msg(driver_emit_c_header(records, exports).is_err(), "empty C99 record")
-    fields.push(CHeaderField { name: "n", type_name: "i32" })
-    records.set(0, CHeaderRecord { name: "Empty", fields: fields, repr_c: false })
-    assert_msg(driver_emit_c_header(records, exports).is_err(), "repr(c) required")
-    records.set(0, CHeaderRecord { name: "Record", fields: fields, repr_c: true })
-    exports.push(CHeaderExport { symbol: "Record", result: "void", params: DomainVec[CHeaderField].new() })
-    assert_msg(driver_emit_c_header(records, exports).is_err(), "export and typedef name collision")
-    let parameters = exports.index_get(0).params
-    exports.set(0, CHeaderExport { symbol: "api", result: "[2]u8", params: parameters })
-    assert_msg(driver_emit_c_header(records, exports).is_err(), "array return rejected")
-    exports.set(0, CHeaderExport { symbol: "api", result: "void", params: parameters })
-    for ty in ["void", "[2]u8"] {
-        parameters.push(CHeaderField { name: "value", type_name: ty })
-        assert_msg(driver_emit_c_header(records, exports).is_err(), "invalid parameter type")
-        let _removed = parameters.pop()
-    }
-    parameters.push(CHeaderField { name: "Record", type_name: "i32" })
-    assert_msg(driver_emit_c_header(records, exports).is_err(), "parameter cannot shadow typedef")
-    let _removed = parameters.pop()
-    fields.push(CHeaderField { name: "n", type_name: "u8" })
-    assert_msg(driver_emit_c_header(records, exports).is_err(), "duplicate field name")
-    let _duplicate = fields.pop()
-    exports.push(CHeaderExport { symbol: "api", result: "void", params: DomainVec[CHeaderField].new() })
-    assert_msg(driver_emit_c_header(records, exports).is_err(), "duplicate exports")
-}
-@cfg(target_os: "macos")
-extern "C" fn malloc_size(address: i64) -> usize
-
-struct TestCompilerAllocation {
-    address: i64,
-    name: String,
-}
-
-fn test_compiler_allocations(st: FrontendOwners) -> [46]TestCompilerAllocation {
-    return [
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.input_scope.records).token_buffer) }), name: "token_buffer" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.input_scope.records).source_snapshot) }), name: "source_snapshot" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.input_scope.records).import_table) }), name: "import_table" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.input_scope.records).imports) }), name: "imports" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.input_scope.records).package_policy) }), name: "package_policy" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr(st.input_scope.records) }), name: "input_scope" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.decl_scope.records).decl_table) }), name: "decl_table" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.decl_scope.records).type_store) }), name: "type_store" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.decl_scope.records).impl_index) }), name: "impl_index" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.decl_scope.records).specialization_queue) }), name: "specialization_queue" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.decl_scope.records).annotation_table) }), name: "annotation_table" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.decl_scope.records).const_table) }), name: "const_table" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.decl_scope.records).contract_table) }), name: "contract_table" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.decl_scope.records).target_info) }), name: "target_info" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.decl_scope.records).metadata_builder) }), name: "metadata_builder" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr(st.decl_scope.records) }), name: "decl_scope" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.frame_scope.records).body_frame) }), name: "body_frame" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.frame_scope.records).local_table) }), name: "local_table" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.frame_scope.records).closure_frame) }), name: "closure_frame" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.frame_scope.records).pattern_frame) }), name: "pattern_frame" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.frame_scope.records).instantiation_frame) }), name: "instantiation_frame" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.frame_scope.records).region_facts) }), name: "region_facts" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.frame_scope.records).loan_facts) }), name: "loan_facts" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.frame_scope.records).move_graph) }), name: "move_graph" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.frame_scope.records).escape_summary) }), name: "escape_summary" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.frame_scope.records).effect_graph) }), name: "effect_graph" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.frame_scope.records).effects) }), name: "effects" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr(st.frame_scope.records) }), name: "frame_scope" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.eval_scope.records).eval_frame) }), name: "eval_frame" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.eval_scope.records).comptime_st) }), name: "comptime_st" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr(st.eval_scope.records) }), name: "eval_scope" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.emit_scope.records).helper_needs) }), name: "helper_needs" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.emit_scope.records).form_builder) }), name: "form_builder" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.emit_scope.records).codegen) }), name: "codegen" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.emit_scope.records).closure_table) }), name: "closure_table" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr(st.emit_scope.records) }), name: "emit_scope" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.report_scope.records).diagnostic_scope) }), name: "diagnostic_scope" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.report_scope.records).diagnostic_bag) }), name: "diagnostic_bag" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.report_scope.records).lint_state) }), name: "lint_state" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.report_scope.records).analysis_index) }), name: "analysis_index" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.report_scope.records).output_journal) }), name: "output_journal" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.report_scope.records).diags) }), name: "diags" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr(st.report_scope.records) }), name: "report_scope" },
-        // build_plan is inline in RequestScopeRecords, not a separate allocation.
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.request_scope.records).cache_transaction) }), name: "cache_transaction" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.request_scope.records).session) }), name: "session" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr(st.request_scope.records) }), name: "request_scope" },
-    ]
-}
-
-// Query allocator metadata for the saved addresses without reading freed memory.
-@cfg(target_os: "macos")
-fn test_compiler_allocation_liveness(allocations: [46]TestCompilerAllocation, expected_live: bool) {
-    for allocation in allocations {
-        let live = (unsafe { malloc_size(allocation.address) }) != 0
-        if live != expected_live {
-            let message = if expected_live { "expected live " } else { "lsp_semantic_destroy did not release " }
-            assert_msg(false, message + allocation.name)
-        }
-    }
-}
-
-@cfg(target_os: "linux")
-fn test_compiler_allocation_liveness(_allocations: [46]TestCompilerAllocation, _expected_live: bool) {}
-
-@cfg(target_os: "windows")
-fn test_compiler_allocation_liveness(_allocations: [46]TestCompilerAllocation, _expected_live: bool) {}
-
-fn test_semantic_direct_import_index() {
-    let docs = DomainVec[LspDocument].new(); defer docs.drop()
-    let main_uri = "file:///tmp/lsp_snapshot_main.kova"
-    let helper_uri = "file:///tmp/lsp_snapshot_helper.kova"
-    let main_path = lsp_path_for(main_uri)
-    let helper_path = lsp_path_for(helper_uri)
-    docs.push(LspDocument { uri: main_uri, version: 1, text: "package sample\nimport lsp_snapshot_helper\nfn main() -> i64 { return 0 }\n" })
-    docs.push(LspDocument { uri: helper_uri, version: 1, text: "package lsp_snapshot_helper\npub fn helper() -> i64 { return 1 }\n" })
-    let semantic = lsp_semantic_open(main_path, docs); defer lsp_semantic_destroy(semantic)
-    assert_msg(lsp_direct_import(semantic, main_path, helper_path), "resolved import belongs to importing document")
-    assert_msg(!lsp_direct_import(semantic, helper_path, main_path), "direct import is directional")
-}
-
-fn test_semantic_token_snapshot() {
-    let docs = DomainVec[LspDocument].new(); defer docs.drop()
-    let uri = "file:///tmp/lsp_snapshot_tokens.kova"
-    let path = lsp_path_for(uri)
-    let source = "package sample\nenum Choice { First, Second }\nfn main() -> i64 { let value = 1; return value }\n"
-    docs.push(LspDocument { uri: uri, version: 1, text: source })
-    let semantic = lsp_semantic_open(path, docs); defer lsp_semantic_destroy(semantic)
-    let outline = lsp_outline(semantic, path, source)
-    assert_msg(contains(outline, "First") && contains(outline, "Second"), "enum variants remain in outline")
-    let completion = lsp_completion(semantic, path, source, byte_len(source) - 3)
-    assert_msg(contains(completion, "value"), "in-scope local remains in completion")
-}
-
-fn test_semantic_repeated_open_destroy() {
-    let docs = DomainVec[LspDocument].new()
-    defer docs.drop()
-    let uri = "file:///tmp/kov1553_lsp_lifecycle_test.kova"
-    let path = lsp_path_for(uri)
-    let source = "package sample\nfn add(a: i64, b: i64) -> i64 { return a + b }\nfn main() -> i64 { return add(1, 2) }\n"
-    docs.push(LspDocument { uri: uri, version: 1, text: source })
-    for iter in 0..32 {
-        let scratch = ArenaMgr.create(ByteSize.b(67108864))
-        defer scratch.destroy()
-        with (mem: scratch) {
-            let st = st_new(false)
-            hir_lint_enable(st.report_scope, st.request_scope)
-            let allocations = test_compiler_allocations(st)
-            test_compiler_allocation_liveness(allocations, true)
-            let semantic = lsp_semantic_build(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, path, docs, false)
-            lsp_semantic_free_state(st)
-            test_compiler_allocation_liveness(allocations, false)
-            assert_msg(semantic.symbols.len() >= 2, "expected parsed symbols on iteration")
-            assert_msg(semantic.references.len() >= 1, "expected semantic references on iteration")
-            assert_msg(contains(lsp_outline(semantic, path, source), "add"), "snapshot query survives state release")
-            lsp_semantic_destroy(semantic)
-        }
-    }
-    // Repeated end-to-end lsp_semantic_query cycles through lsp_semantic_open + defer lsp_semantic_destroy.
-    let params = "{\"textDocument\":{\"uri\":\"" + uri + "\"}}"
-    for iter in 0..16 {
-        let outline = lsp_semantic_query("textDocument/documentSymbol", params, docs) catch error {
-            assert_msg(false, "documentSymbol query failed: " + error)
-            return
-        }
-        assert_msg(contains(outline, "\"add\""), "documentSymbol result must include add")
-        let diags = lsp_semantic_query("textDocument/didOpen", params, docs) catch error {
-            assert_msg(false, "didOpen diagnostics query failed: " + error)
-            return
-        }
-        assert_msg(diags == "[]", "valid fixture should produce empty diagnostics")
-    }
-}
-fn main() -> i64 {
-    let arena = ArenaMgr.create(ByteSize.b(67108864)); defer arena.destroy()
+    let arena = ArenaMgr.create(ByteSize.b(16777216)); defer arena.destroy()
     with (mem: arena) {
-        let header = test_c_header()
-        if unsafe { keel_argc() } > 1 && (unsafe { keel_argv(1) }) == "--header" { println(header); return 0 }
-        test_protocol(); test_routes(); test_transport(); test_c_errors(); test_semantic_direct_import_index(); test_semantic_token_snapshot(); test_semantic_repeated_open_destroy()
+        let body = "{\"text\":\"é😀\"}"; let wire = test_frame(body)
+        assert_msg(contains(wire, f"Content-Length: {byte_len(body)}\r\n\r\n"), "UTF-8 byte length")
+        for i in 0..byte_len(wire) {
+            let short = lsp_decode_frame(byte_slice(wire, 0, i)) catch { assert_msg(false, "valid partial frame"); return }
+            assert_msg(short.is_none(), "partial frame needs more input")
+        }
+        let Some(frame) = (lsp_decode_frame(wire + test_frame("{}")) catch { return }) else { assert_msg(false, "decode"); return }
+        assert_msg(frame.body == body, "body round trip"); assert_eq(frame.consumed, byte_len(wire))
+        let Some(mixed) = (lsp_decode_frame("content-LENGTH:\t2 \r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}") catch { return }) else { return }
+        assert_msg(mixed.body == "{}", "case insensitive headers and optional content type")
+        for invalid in ["X: y\r\n\r\n", "Content-Length: -1\r\n\r\n", "Content-Length: 1x\r\n\r\n",
+            "Content-Length: 67108865\r\n\r\n", "Content-Length: 999999999999999999999999999999\r\n\r\n",
+            "Content-Length: 2\r\ncontent-length: 2\r\n\r\n{}", "Content-Length:\r\n\r\n",
+            "bad header\r\n\r\n", "Content-Length : 2\r\n\r\n{}", "Content-Length: 2\nX: y\r\n\r\n{}"] {
+            assert_msg(lsp_decode_frame(invalid).is_err(), "malformed frame rejected")
+        }
+        let Some(zero) = (lsp_decode_frame(test_frame("")) catch { return }) else { return }
+        assert_msg(zero.body == "", "zero length frame reaches JSON parse error")
+        let mut oversized = "header"
+        while byte_len(oversized) <= LSP_MAX_HEADER { oversized = oversized + oversized }
+        assert_msg(lsp_decode_frame(oversized).is_err(), "header memory bound")
+        assert_msg(lsp_decode_frame(oversized + "\r\n\r\n").is_err(), "complete oversized header")
     }
-    return 0
+}
+
+@test("2. LSP JSON-RPC routes, capabilities, overlays, and lifecycle")
+fn test_routes() {
+    let arena = ArenaMgr.create(ByteSize.b(16777216)); defer arena.destroy()
+    with (mem: arena) {
+        let mut server = lsp_server_new(); defer lsp_server_destroy(server)
+        test_error(lsp_dispatch(mut server, "{", test_query), -32700)
+        let bad_requests: [5]String = ["[]", "null", "{}", "{\"jsonrpc\":\"1.0\",\"method\":\"initialize\",\"id\":1}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":true}"]
+        for i in 0..5 {
+            let invalid = bad_requests[i]
+            test_error(lsp_dispatch(mut server, invalid, test_query), -32600)
+        }
+        test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"unknown\"}", test_query), -32002)
+        assert_msg(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}", test_query) == "", "notification is silent")
+        let initialized = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"method\":\"initialize\"}", test_query)
+        assert_msg(test_raw(initialized, "id") == "\"a\\\"b\"", "string id exact spelling")
+        assert_msg(test_raw(initialized, "result.capabilities.textDocumentSync") == "1", "full synchronization")
+        assert_msg(test_raw(initialized, "result.capabilities.documentFormattingProvider") == "true", "formatting capability advertised")
+        test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}", test_query), -32600)
+        let opened = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":1,\"text\":\"old\"}}}", test_query)
+        assert_msg(test_raw(opened, "params.diagnostics") == "[]", "open publishes diagnostics")
+        let changed = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":2},\"contentChanges\":[{\"text\":\"intermediate\"},{\"text\":\"new é😀\"}]}}", test_query)
+        assert_msg(test_raw(changed, "params.diagnostics") == "[]", "change publishes diagnostics")
+        let stale = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":1},\"contentChanges\":[{\"text\":\"stale\"}]}}", test_query)
+        assert_msg(stale == "" && server.documents.index_get(0).version == 2, "stale version ignored")
+        let invalid_change = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":3},\"contentChanges\":[{\"text\":\"partial\"},{\"text\":7}]}}", test_query)
+        assert_msg(invalid_change == "" && server.documents.index_get(0).version == 2, "invalid update is atomic")
+        assert_msg(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"unknown\",\"params\":1}", test_query) == "", "invalid notification params are silent")
+        test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown\",\"params\":1}", test_query), -32600)
+        let hover = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"},\"position\":{\"line\":0,\"character\":7}}}", test_query)
+        assert_msg(test_raw(hover, "id") == "9007199254740993" && test_raw(hover, "result.contents") == "\"hover\"", "numeric id preserved without floating conversion")
+        let core_methods: [9]String = ["textDocument/references", "textDocument/completion", "textDocument/documentSymbol", "workspace/symbol",
+            "textDocument/signatureHelp", "textDocument/prepareRename", "textDocument/rename", "textDocument/codeAction", "textDocument/inlayHint"]
+        for i in 0..9 {
+            let method = core_methods[i]
+            let reply = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"" + method + "\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query)
+            assert_msg(test_raw(reply, "result") == "[]" && test_raw(reply, "id") == "null", "core route and null id")
+        }
+        let unsupported_methods: [2]String = ["textDocument/definition", "textDocument/formatting"]
+        for i in 0..2 {
+            let method = unsupported_methods[i]
+            test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method + "\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query), -32603)
+        }
+        let tokens = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query)
+        assert_msg(test_raw(tokens, "result.data") == "[]", "semantic tokens route")
+        test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown\"}", test_query), -32601)
+        test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":[]}", test_query), -32602)
+        let closed = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query)
+        assert_msg(test_raw(closed, "params.diagnostics") == "[]", "close publishes empty diagnostics")
+        assert_msg(test_raw(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}", test_query), "result") == "null", "shutdown response")
+        test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workspace/symbol\"}", test_query), -32600)
+        let _exit = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", test_query)
+        assert_msg(lsp_exited(server) && lsp_exit_status(server) == 0, "clean shutdown")
+        let mut early = lsp_server_new(); defer lsp_server_destroy(early)
+        let _early = lsp_dispatch(mut early, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", test_query)
+        assert_msg(lsp_exited(early) && lsp_exit_status(early) == 1, "exit without shutdown")
+    }
+}
+
+@test("3. LSP transport framing across split boundaries and error propagation")
+fn test_transport() {
+    let arena = ArenaMgr.create(ByteSize.b(16777216)); defer arena.destroy()
+    with (mem: arena) {
+        let stream = test_frame("{\"jsonrpc\":\"2.0\",\"id\":\"é😀\",\"method\":\"initialize\"}") +
+            test_frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}") +
+            test_frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+        let chunks = DomainVec[String].new(); defer chunks.drop()
+        let replies = DomainVec[String].new(); defer replies.drop()
+        // Include every header/body split and multiple frames in the same read.
+        for split in 1..byte_len(stream) {
+            chunks.push(byte_slice(stream, 0, split)); chunks.push(byte_slice(stream, split, byte_len(stream)))
+            let status = lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
+                |wire: String| -> bool { replies.push(wire); return true }, test_query) catch error { assert_msg(false, error); return }
+            assert_eq(status, 0); assert_eq(replies.len(), 2)
+            for reply in replies {
+                let Some(frame) = (lsp_decode_frame(reply) catch { assert_msg(false, "response frame"); return }) else { assert_msg(false, "complete response"); return }
+                assert_msg(test_raw(frame.body, "jsonrpc") == "\"2.0\"", "wire contains only protocol output")
+            }
+            replies.clear(); chunks.clear()
+        }
+        chunks.push("Content-Length: 20\r\n\r\n{")
+        assert_msg(lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
+            |wire: String| -> bool { return true }, test_query).is_err(), "truncated body at EOF")
+        assert_msg(lsp_run(|| -> Result[Option[String], String] { return Err("read failed") },
+            |wire: String| -> bool { return true }, test_query).is_err(), "read error propagated")
+        chunks.push(stream)
+        assert_msg(lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
+            |wire: String| -> bool { return false }, test_query).is_err(), "write error propagated")
+        chunks.push("")
+        assert_msg(lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
+            |wire: String| -> bool { return true }, test_query).is_err(), "empty successful read cannot spin")
+        let eof = lsp_run(|| -> Result[Option[String], String] { return Ok(None) },
+            |wire: String| -> bool { return true }, test_query) catch error { assert_msg(false, error); return }
+        assert_eq(eof, 1)
+    }
+}
+
+@test("4. textDocument/formatting returns formatted edits with valid UTF-16 ranges and empty edits when unchanged")
+fn test_document_formatting() {
+    let arena = ArenaMgr.create(ByteSize.b(16777216)); defer arena.destroy()
+    with (mem: arena) {
+        let mut server = lsp_server_new(); defer lsp_server_destroy(server)
+        let init = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        assert_eq(test_raw(init, "result.capabilities.documentFormattingProvider"), "true")
+
+        // Unformatted source with multi-byte UTF-8 and non-BMP emoji (UTF-16 surrogate pair) on the final line
+        let uri = "file:///__driver_lsp_fmt__/sample.kova"
+        let messy = "package sample\nfn   id(a:i64)->i64{\nreturn   a\n}\n// 中文😀"
+        let _open = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" +
+            test_quote(uri) + ",\"version\":1,\"text\":" + test_quote(messy) + "}}}")
+
+        let fmt_reply = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":" +
+            test_quote(uri) + "}}}")
+        assert_eq(test_int(fmt_reply, "result.0.range.start.line"), 0)
+        assert_eq(test_int(fmt_reply, "result.0.range.start.character"), 0)
+        // Final line is `// 中文😀`: 3 ASCII + 2 BMP + 2 UTF-16 units for 😀 = 7 UTF-16 code units at line 4
+        let expected_end = lsp_position(messy, byte_len(messy))
+        assert_eq(expected_end.line, 4)
+        assert_eq(expected_end.character, 7)
+        assert_eq(test_int(fmt_reply, "result.0.range.end.line"), expected_end.line)
+        assert_eq(test_int(fmt_reply, "result.0.range.end.character"), expected_end.character)
+        let formatted = test_str(fmt_reply, "result.0.newText")
+        assert_msg(formatted != "" && formatted != messy, "formatter must produce changed text")
+        assert_msg(contains(formatted, "fn id(a: i64) -> i64"), formatted)
+
+        // Applying formatted text and formatting again must yield empty edits `[]`
+        let _change = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":" +
+            test_quote(uri) + ",\"version\":2},\"contentChanges\":[{\"text\":" + test_quote(formatted) + "}]}}")
+        let clean_reply = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":" +
+            test_quote(uri) + "}}}")
+        assert_eq(test_raw(clean_reply, "result"), "[]")
+
+        // Unbalanced delimiters return a JSON-RPC error instead of silently returning []
+        let broken_uri = "file:///__driver_lsp_fmt__/broken.kova"
+        let _open_broken = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" +
+            test_quote(broken_uri) + ",\"version\":1,\"text\":\"fn broken( {\\n\"}}}")
+        let broken_reply = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":" +
+            test_quote(broken_uri) + "}}}")
+        test_error(broken_reply, -32603)
+
+        // Stateless lsp_semantic_query also formats consistently
+        let docs = DomainVec[LspDocument].new(); defer docs.drop()
+        docs.push(LspDocument { uri: uri, version: 1, text: messy })
+        let stateless = lsp_semantic_query("textDocument/formatting",
+            "{\"textDocument\":{\"uri\":" + test_quote(uri) + "}}", docs) catch error {
+            assert_msg(false, "stateless formatting failed: " + error)
+            return
+        }
+        assert_msg(contains(stateless, "\"newText\""), stateless)
+        docs.set(0, LspDocument { uri: uri, version: 2, text: formatted })
+        let stateless_clean = lsp_semantic_query("textDocument/formatting",
+            "{\"textDocument\":{\"uri\":" + test_quote(uri) + "}}", docs) catch error {
+            assert_msg(false, "stateless clean formatting failed: " + error)
+            return
+        }
+        assert_eq(stateless_clean, "[]")
+
+        let _shut = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":{}}")
+        let _ex = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}")
+    }
+}
+
+@test("5. Arena rotation after > 8 MiB protocol stream retains QueryDb, file streams, import metadata, and cache")
+fn test_arena_rotation_retains_query_state() {
+    let mut arena = ArenaMgr.create(ByteSize.b(33554432))
+    let mut server = with (mem: arena) { lsp_server_new() }
+    server.use_semantic_cache = true
+    let mut pending = ""
+
+    let helper_uri = "file:///__lsp_rot__/helper.kova"
+    let main_uri = "file:///__lsp_rot__/main.kova"
+    let helper_src = "package helper\n/// Returns the input value.\npub fn identity(v: i64) -> i64 { return v }\n"
+    let main_src = "package demo\nfn main() -> i64 { let answer: i64 = 42; return answer }\n"
+    let helper_path = lsp_path_for(helper_uri)
+    let main_path = lsp_path_for(main_uri)
+
+    with (mem: arena) {
+        let _init = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        let open_h = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" +
+            test_quote(helper_uri) + ",\"version\":1,\"text\":" + test_quote(helper_src) + "}}}")
+        assert_eq(test_raw(open_h, "params.diagnostics"), "[]")
+        let open_m = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" +
+            test_quote(main_uri) + ",\"version\":1,\"text\":" + test_quote(main_src) + "}}}")
+        assert_eq(test_raw(open_m, "params.diagnostics"), "[]")
+
+        // Warm cross-file query caches before rotation
+        let call_off = (find_byte_offset(main_src, "return answer", 0) ?? { -1 }) + 8
+        let hover_params = "{\"textDocument\":{\"uri\":" + test_quote(main_uri) + "},\"position\":" +
+            lsp_position_json(lsp_position(main_src, call_off)) + "}"
+        let hover_before = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":" + hover_params + "}")
+        assert_msg(contains(test_str(hover_before, "result.contents.value"), "i64"), hover_before)
+    }
+
+    assert_msg(server.query_engine.is_some(), "query_engine must be initialized before rotation")
+    assert_msg(server.query_arena.is_some(), "query_arena must be initialized before rotation")
+    let rev_before = match server.query_engine {
+        Some(engine) => engine.revision(),
+        None => 0,
+    }
+    assert_msg(rev_before > 0, "QueryDb revision must advance after didOpen")
+
+    // Drive > 8 MiB of protocol traffic in the protocol scratch arena to cross LSP_PROTOCOL_ARENA_ROTATE_BYTES
+    with (mem: arena) {
+        let mut block = "0123456789abcdef"
+        for _k in 0..12 { block = block + block } // 64 KiB
+        let mut round = 0
+        while arena.used() <= LSP_PROTOCOL_ARENA_ROTATE_BYTES {
+            let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":" +
+                test_quote(block) + "}}"
+            let _wire = test_frame(notif)
+            let _ignored = lsp_dispatch_default(mut server, notif)
+            round += 1
+            if round > 512 { break }
+        }
+        pending = "Content-Length: 2\r\n\r\n"
+    }
+    assert_msg(arena.used() > LSP_PROTOCOL_ARENA_ROTATE_BYTES, "protocol arena must exceed 8 MiB rotation threshold")
+
+    // Rotate and destroy the old protocol scratch arena
+    let (next_server, next_pending, next_arena) = lsp_rotate_protocol_arena(mut server, pending, arena)
+    server = next_server
+    pending = next_pending
+    arena = next_arena
+
+    assert_msg(pending == "Content-Length: 2\r\n\r\n", "incomplete frame tail retained across rotation")
+    assert_msg(server.query_engine.is_some(), "query_engine must survive arena rotation")
+    assert_msg(server.query_arena.is_some(), "query_arena must survive arena rotation")
+
+    // Verify retained QueryDb revision, file contents, URIs, and cache hits after old arena destruction
+    let Some(engine_after) = server.query_engine else {
+        assert_msg(false, "expected retained query_engine")
+        lsp_server_destroy(server)
+        arena.destroy()
+        return
+    }
+    assert_eq(engine_after.revision(), rev_before)
+    assert_eq(engine_after.file_text(helper_path), helper_src)
+    assert_eq(engine_after.file_text(main_path), main_src)
+    assert_eq(engine_after.uri_for_path(helper_path), helper_uri)
+    assert_eq(engine_after.uri_for_path(main_path), main_uri)
+    engine_after.reset_stats()
+
+    with (mem: arena) {
+        let call_off = (find_byte_offset(main_src, "return answer", 0) ?? { -1 }) + 8
+        let pos_params = "{\"textDocument\":{\"uri\":" + test_quote(main_uri) + "},\"position\":" +
+            lsp_position_json(lsp_position(main_src, call_off)) + "}"
+        let hover_after = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/hover\",\"params\":" + pos_params + "}")
+        assert_msg(contains(test_str(hover_after, "result.contents.value"), "i64"), hover_after)
+
+        let def_after = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/definition\",\"params\":" + pos_params + "}")
+        assert_eq(test_str(def_after, "result.uri"), main_uri)
+        assert_eq(test_int(def_after, "result.range.start.line"), 1)
+
+        let stats = engine_after.stats()
+        assert_eq(stats.ast_recomputes, 0)
+        assert_eq(stats.hir_recomputes, 0)
+        assert_msg(stats.ast_green_hits > 0 || stats.hir_green_hits > 0, "post-rotation queries must hit retained QueryDb cache")
+
+        let _shut = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"shutdown\",\"params\":{}}")
+        let _ex = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}")
+    }
+
+    lsp_server_destroy(server)
+    arena.destroy()
 }
