@@ -152,6 +152,28 @@ class WorkflowCacheTests(unittest.TestCase):
         self.assertIn('apt_prefix=(sudo)', run)
         self.assertIn('"${apt_prefix[@]}" apt-get update', run)
 
+    def test_linux_jobs_guard_apt_get_for_z3_in_containers(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        linux_jobs = {name: job for name, job in jobs.items() if name.startswith("linux-")}
+        self.assertTrue(linux_jobs)
+        for job_name, job in linux_jobs.items():
+            for step in job.get("steps", []):
+                with self.subTest(job=job_name, step=step.get("name")):
+                    self.assertNotRegex(step.get("run", ""), r"\bsudo\s+apt-get\b")
+
+        parity = next(
+            step["run"]
+            for step in jobs["linux-x64-extras"]["steps"]
+            if step.get("name") == "Run E1 four-consumer semantic parity suite"
+        )
+        self.assertIn("if ! command -v z3 >/dev/null; then", parity)
+        self.assertIn('if [[ "$(id -u)" == 0 ]]; then', parity)
+        self.assertIn("apt_prefix=()", parity)
+        self.assertIn("apt_prefix=(sudo)", parity)
+        self.assertIn("Cannot install z3 without root or sudo.", parity)
+        self.assertIn('"${apt_prefix[@]}" apt-get update', parity)
+        self.assertIn('"${apt_prefix[@]}" apt-get install -y --no-install-recommends z3', parity)
+
     def test_cache_warmer_calls_ci_on_main_for_build_inputs(self):
         workflow = load_workflow(WORKFLOWS / "ci-cache-warm.yml")
         ci = load_workflow(WORKFLOWS / "ci.yml")
