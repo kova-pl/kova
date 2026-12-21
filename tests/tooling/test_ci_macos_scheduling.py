@@ -305,7 +305,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", test_step)
         self.assertIn("set -euo pipefail", test_step["run"])
         self.assertIn(
-            'ctest --preset "$preset" -R "$cgu" || cgu_rc=$?',
+            'ctest --preset "$preset" --no-tests=ignore -R "$cgu" || cgu_rc=$?',
             test_step["run"],
         )
         self.assertIn(
@@ -317,7 +317,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         cgu = "^kova_cgu_codegen_tests$"
         self.assertEqual(calls, [
-            ["--preset", "macos-arm64-release", "-R", cgu],
+            ["--preset", "macos-arm64-release", "--no-tests=ignore", "-R", cgu],
             ["--preset", "macos-arm64-release", "--parallel", "3", "-E", cgu],
         ])
 
@@ -344,7 +344,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         calls, result = self.run_macos_ctest_step(test_step, cgu_exit=5)
         self.assertEqual(result.returncode, 5)
         self.assertEqual(calls, [
-            ["--preset", "macos-arm64-release", "-R", "^kova_cgu_codegen_tests$"],
+            ["--preset", "macos-arm64-release", "--no-tests=ignore", "-R", "^kova_cgu_codegen_tests$"],
             [
                 "--preset", "macos-arm64-release",
                 "--parallel", "3", "-E", "^kova_cgu_codegen_tests$",
@@ -424,7 +424,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", step)
         self.assertIn(
             'if [[ "$SHARD" == 1 ]]; then\n'
-            '  ctest --preset "$preset" -R "$cgu"\n'
+            '  ctest --preset "$preset" --no-tests=ignore -R "$cgu"\n'
             'else\n'
             '  ctest --preset "$preset" -E "$cgu" -I "$((SHARD - 1)),,2"\n'
             'fi',
