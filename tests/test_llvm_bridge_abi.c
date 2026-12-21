@@ -1710,7 +1710,7 @@ static void test_pir_dwarf_and_stackless(const char *directory)
         0, NULL, "async_dwarf.pir"
     };
     pir_compile_and_verify(directory, "dwarf_coro_o2", blob, sz, &opts, 2,
-                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 1, "presplitcoroutine");
+                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 1, "keel_coro_yield");
 
     /* 5b: DWARF v5 metadata inspection + ASan + CoroSplit */
     keel_llvm_bridge_cgu_options cgu_opts = native_options();
@@ -1722,9 +1722,9 @@ static void test_pir_dwarf_and_stackless(const char *directory)
     STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
     CHECK(file_contains(ir_path, "DICompileUnit", strlen("DICompileUnit")));
     CHECK(file_contains(ir_path, "LineTablesOnly", strlen("LineTablesOnly")));
-    CHECK(file_contains(ir_path, "keel_sl_fn_async_worker", strlen("keel_sl_fn_async_worker")));
-    CHECK(file_contains(ir_path, "keel_sl_pin_current", strlen("keel_sl_pin_current")));
-    CHECK(file_contains(ir_path, "keel_sl_cleanup_claim", strlen("keel_sl_cleanup_claim")));
+    CHECK(file_contains(ir_path, "keel_fn_async_worker", strlen("keel_fn_async_worker")));
+    CHECK(file_contains(ir_path, "keel_coro_yield", strlen("keel_coro_yield")));
+    CHECK(file_contains(ir_path, "keel_cancel_shield_enter", strlen("keel_cancel_shield_enter")));
     CHECK(remove(ir_path) == 0);
     STATUS(keel_llvm_bridge_cgu_optimize_sanitized(cgu, 2, KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS, &error),
            KEEL_LLVM_BRIDGE_OK);
