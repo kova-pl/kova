@@ -14,6 +14,7 @@ pub const J_INT: i64 = 2
 pub const J_STR: i64 = 3
 pub const J_ARR: i64 = 4
 pub const J_OBJ: i64 = 5
+pub const J_MAX_DEPTH: i64 = 128
 
 pub struct JsonArena {
     pub kinds: ScratchList[i64],
@@ -250,7 +251,10 @@ fn j_parse_str_raw(src: String, cur: ScratchList[i64]) -> Result[String, String]
     return Err("unterminated string")
 }
 
-fn j_parse_val(a: JsonArena, src: String, cur: ScratchList[i64]) -> Result[i64, String] {
+fn j_parse_val(a: JsonArena, src: String, cur: ScratchList[i64], depth: i64) -> Result[i64, String] {
+    if depth > J_MAX_DEPTH {
+        return Err("JSON nesting depth exceeds limit")
+    }
     let p0 = j_skip_ws(src, cur.index_get(0))
     let _u0 = cur.set(0, p0)
     if p0 >= src.len() {
@@ -280,32 +284,49 @@ fn j_parse_val(a: JsonArena, src: String, cur: ScratchList[i64]) -> Result[i64, 
             neg = true
             p += 1
         }
+        let digit_start = p
+        let mut has_digit = false
         let mut acc: i64 = 0
         while p < src.len() {
             let d = str_byte(src, p)
             if d < 48 || d > 57 {
                 break
             }
+            if has_digit && str_byte(src, digit_start) == 48 {
+                return Err("leading zero in JSON integer")
+            }
+            has_digit = true
             let digit = d - 48
-            if acc <= (9223372036854775807 - digit) / 10 {
+            if neg {
+                if acc < -922337203685477580 || (acc == -922337203685477580 && digit > 8) {
+                    return Err("JSON integer out of i64 range")
+                }
+                acc = acc * 10 - digit
+            } else {
+                if acc > 922337203685477580 || (acc == 922337203685477580 && digit > 7) {
+                    return Err("JSON integer out of i64 range")
+                }
                 acc = acc * 10 + digit
             }
             p += 1
         }
-        while p < src.len() {
-            let d = str_byte(src, p)
-            if (d >= 48 && d <= 57) || d == 46 || d == 101 || d == 69 || d == 43 || d == 45 {
-                p += 1
-            } else {
-                break
+        if !has_digit {
+            return Err("invalid JSON integer")
+        }
+        if p < src.len() {
+            let trail = str_byte(src, p)
+            if trail == 46 || trail == 101 || trail == 69 {
+                return Err("non-integer JSON number is not supported")
             }
         }
         let raw_num = str_sub(src, p0, p)
         let _u = cur.set(0, p)
-        let signed_v = if neg { -acc } else { acc }
-        return Ok(j_alloc(a, J_INT, signed_v, raw_num))
+        return Ok(j_alloc(a, J_INT, acc, raw_num))
     }
     if ch == 91 {
+        if depth >= J_MAX_DEPTH {
+            return Err("JSON nesting depth exceeds limit")
+        }
         let node = j_alloc(a, J_ARR, 0, "")
         let _u1 = cur.set(0, j_skip_ws(src, p0 + 1))
         if cur.index_get(0) < src.len() && str_byte(src, cur.index_get(0)) == 93 {
@@ -314,7 +335,7 @@ fn j_parse_val(a: JsonArena, src: String, cur: ScratchList[i64]) -> Result[i64, 
         }
         let temp_children = ScratchList[i64].create()
         while true {
-            let child = try j_parse_val(a, src, cur)
+            let child = try j_parse_val(a, src, cur, depth + 1)
             temp_children.push(child)
             let p_after = j_skip_ws(src, cur.index_get(0))
             let _u3 = cur.set(0, p_after)
@@ -343,6 +364,9 @@ fn j_parse_val(a: JsonArena, src: String, cur: ScratchList[i64]) -> Result[i64, 
         return Ok(node)
     }
     if ch == 123 {
+        if depth >= J_MAX_DEPTH {
+            return Err("JSON nesting depth exceeds limit")
+        }
         let node = j_alloc(a, J_OBJ, 0, "")
         let _u1 = cur.set(0, j_skip_ws(src, p0 + 1))
         if cur.index_get(0) < src.len() && str_byte(src, cur.index_get(0)) == 125 {
@@ -363,7 +387,7 @@ fn j_parse_val(a: JsonArena, src: String, cur: ScratchList[i64]) -> Result[i64, 
                 return Err("expected ':' in JSON object")
             }
             let _uc = cur.set(0, p_colon + 1)
-            let val = try j_parse_val(a, src, cur)
+            let val = try j_parse_val(a, src, cur, depth + 1)
             temp_keys.push(key)
             temp_vals.push(val)
             let p_after = j_skip_ws(src, cur.index_get(0))
@@ -400,7 +424,7 @@ pub fn json_parse_doc(src: String) -> Result[JsonArena, String] {
     let mut arena = j_new_arena()
     let cur = ScratchList[i64].create()
     cur.push(0)
-    let root = try j_parse_val(arena, src, cur)
+    let root = try j_parse_val(arena, src, cur, 0)
     if j_skip_ws(src, cur.index_get(0)) != src.len() { return Err("trailing JSON data") }
     arena.root = root
     return Ok(arena)

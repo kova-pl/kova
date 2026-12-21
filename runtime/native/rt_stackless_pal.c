@@ -650,18 +650,27 @@ void* kova_sync_share_storage(void) {
 
 size_t kova_sync_malloc_alignment(void) { return KEEL_MALLOC_ALIGNMENT; }
 
-/* Native mutex storage follows the Kova manager in the same allocation. */
+/* Native mutex storage (CPU pool gate and stackless admission gate) follows
+ * the Kova manager in the same allocation. Preserves offsets 0, 24, 49 and
+ * writes the per-manager stackless admission gate pointer at offset 104. */
 void* kova_vthread_alloc(size_t bytes) {
+    if (bytes < 112) return NULL;
     const size_t alignment = _Alignof(keel_os_mutex_t);
     const size_t offset = (bytes + alignment - 1) & ~(alignment - 1);
-    char* manager = calloc(1, offset + sizeof(keel_os_mutex_t));
+    char* manager = calloc(1, offset + 2 * sizeof(keel_os_mutex_t));
     if (!manager) return NULL;
-    keel_os_mutex_t* gate = (void*)(manager + offset);
-    if (!keel_os_mutex_init(gate)) {
+    keel_os_mutex_t* gates = (void*)(manager + offset);
+    if (!keel_os_mutex_init(&gates[0])) {
         free(manager);
         return NULL;
     }
-    *(keel_os_mutex_t**)manager = gate;
+    if (!keel_os_mutex_init(&gates[1])) {
+        keel_os_mutex_destroy(&gates[0]);
+        free(manager);
+        return NULL;
+    }
+    *(keel_os_mutex_t**)(manager + 0) = &gates[0];
+    *(keel_os_mutex_t**)(manager + 104) = &gates[1];
     atomic_init((_Atomic uintptr_t*)(manager + 24), 0);
     atomic_init((_Atomic bool*)(manager + 49), false);
     return manager;

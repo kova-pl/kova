@@ -17,6 +17,7 @@ name: CI
 
 permissions:
   contents: read
+  packages: write
 
 concurrency:
   # Shared groups can replace a pending run even when cancel-in-progress is false.
@@ -143,6 +144,8 @@ jobs:
     needs: [ci-escalation]
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.ci-escalation.outputs.run_linux == 'true'
     runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/kova-pl/ci-linux-x64:latest
     timeout-minutes: 120
     outputs:
       cas-key: ${{ steps.cache-keys.outputs.stage1_cas_action_key }}
@@ -151,17 +154,28 @@ jobs:
       BUILD_DIR: build/linux-x64-release
       CACHE_OS: linux
       CACHE_ARCH: x86_64
+      KOVA_HOST_TOOLS_DIR: /opt/kova-host-tools
+      KOVA_SDK_DIR: /opt/kova-sdk
+      LLVM_ROOT: /opt/kova-sdk
+      KOVA_MUSL_SYSROOT: /opt/kova-sdk/sysroot
     defaults:
       run:
         shell: bash
     steps:
       - *checkout
+      - &linux-safe-directory
+        name: Allow Git access to the checked-out workspace
+        run: git config --global --add safe.directory "${GITHUB_WORKSPACE:-$PWD}"
 
       - &linux-swap
         name: Configure swap space on Linux runner
         run: |
           free -h
           df -h /
+          if [[ -f /.dockerenv || ! -w / || -z "$(command -v sudo || true)" ]]; then
+            echo 'Skipping supplemental swap inside an unprivileged container.'
+            exit 0
+          fi
           swapfile=/kova-swapfile
           swap_total=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)
           disk_free_kib=$(df -k --output=avail / | awk 'NR == 2 {print $1}')
@@ -198,10 +212,24 @@ jobs:
       - &linux-tools
         name: Install Ubuntu build dependencies
         run: |
+          if command -v cmake >/dev/null && command -v ninja >/dev/null && command -v g++ >/dev/null \
+            && command -v ccache >/dev/null && command -v zstd >/dev/null \
+            && [[ -f /usr/include/sqlite3.h ]]; then
+            echo 'Container already provides the Linux build dependencies.'
+            exit 0
+          fi
           # The hosted image's third-party Microsoft feed is not needed here.
-          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ ccache zstd libsqlite3-dev
+          if [[ "$(id -u)" == 0 ]]; then
+            apt_prefix=()
+          elif command -v sudo >/dev/null; then
+            apt_prefix=(sudo)
+          else
+            echo 'Cannot install Linux build dependencies without root or sudo.' >&2
+            exit 1
+          fi
+          "${apt_prefix[@]}" rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          "${apt_prefix[@]}" apt-get update
+          "${apt_prefix[@]}" apt-get install -y --no-install-recommends cmake ninja-build g++ ccache zstd libsqlite3-dev
 
       - &setup-host-clang
         name: Fetch the pinned Clang host tools
@@ -210,13 +238,16 @@ jobs:
           HOST_TOOLS_TARGET: ${{ runner.os == 'macOS' && 'macos-arm64' || 'linux-x86_64' }}
         run: |
           python3 scripts/fetch_toolchain_sdk.py --host-tools --target "$HOST_TOOLS_TARGET" \
-            --dest "$RUNNER_TEMP/kova-host-clang" --github-env
+            --dest "$RUNNER_TEMP/kova-host-clang" --reuse-existing /opt/kova-host-tools --github-env
 
       - &fetch-linux-sdk
         name: Fetch the pinned Linux toolchain SDK
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/fetch_toolchain_sdk.py --target linux-x86_64 --dest "$RUNNER_TEMP/kova-toolchain-sdk-linux-x86_64" --github-env
+        run: |
+          python3 scripts/fetch_toolchain_sdk.py --target linux-x86_64 \
+            --dest "$RUNNER_TEMP/kova-toolchain-sdk-linux-x86_64" \
+            --reuse-existing /opt/kova-sdk --github-env
 
       - &linux-clang-runtime
         name: Install the SDK's musl compiler runtime for Clang
@@ -231,14 +262,26 @@ jobs:
         name: Compute layered cache keys
         id: cache-keys
         shell: bash
-        env:
-          KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-ci-cas
         run: |
+          export KEEL_GLOBAL_CACHE_DIR="$RUNNER_TEMP/kova-ci-cas"
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py native-keys \
             --os "$CACHE_OS" --arch "$CACHE_ARCH" --build-type Release --linkage "${CACHE_LINKAGE:-static}" \
             --llvm-root "$LLVM_ROOT" --stage1-seed-fallback --github-output --explain
           printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\n' \
             "$KEEL_GLOBAL_CACHE_DIR" >> "$GITHUB_ENV"
+
+      - &ghcr-login
+        name: Authenticate oras with GHCR when available
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          if command -v oras >/dev/null && [[ -n "${GHCR_TOKEN:-}" ]]; then
+            printf '%s' "$GHCR_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin \
+              || echo '::warning::GHCR authentication failed. OCI caches remain optional.'
+          else
+            echo 'oras is unavailable. OCI cache operations will be clean misses.'
+          fi
 
       - &restore-objects
         name: Restore the C/C++ object cache
@@ -252,28 +295,31 @@ jobs:
       - &cache-stage1-exe
         name: Restore cached Stage-1 executable bundle
         id: cache-stage1-exe
-        uses: actions/cache/restore@v5
-        continue-on-error: true
-        with:
-          path: &stage1-exe-path ${{ runner.temp }}/kova-ci-cache/stage1-exe
-          key: ${{ steps.cache-keys.outputs.stage1_exe_action_key }}
+        shell: bash
+        env:
+          CACHE_KEY: ${{ steps.cache-keys.outputs.stage1_exe_action_key }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/kova-ci-cache/stage1-exe"
+          python3 scripts/ci_cache_helper.py ghcr-restore --tag "$CACHE_KEY" \
+            --target-dir "$RUNNER_TEMP/kova-ci-cache/stage1-exe" --github-output "$GITHUB_OUTPUT"
 
       - &cache-stage1-seed-exe
         name: Restore cached seed-bootstrapped Stage-1 executable bundle
         id: cache-stage1-seed-exe
-        if: steps.cache-stage1-exe.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v5
-        continue-on-error: true
-        with:
-          path: *stage1-exe-path
-          key: ${{ steps.cache-keys.outputs.stage1_seed_exe_action_key }}
+        if: steps.cache-stage1-exe.outputs.hit != 'true'
+        shell: bash
+        env:
+          CACHE_KEY: ${{ steps.cache-keys.outputs.stage1_seed_exe_action_key }}
+        run: |
+          python3 scripts/ci_cache_helper.py ghcr-restore --tag "$CACHE_KEY" \
+            --target-dir "$RUNNER_TEMP/kova-ci-cache/stage1-exe" --github-output "$GITHUB_OUTPUT"
 
       - &restore-stage1-exe
         name: Verify cached Stage-1 executable bundle
         id: restore-stage1-exe
         shell: bash
         env:
-          CACHE_KEY: ${{ steps.cache-stage1-seed-exe.outputs.cache-hit == 'true' && steps.cache-keys.outputs.stage1_seed_exe_action_key || steps.cache-keys.outputs.stage1_exe_action_key }}
+          CACHE_KEY: ${{ steps.cache-stage1-seed-exe.outputs.hit == 'true' && steps.cache-keys.outputs.stage1_seed_exe_action_key || steps.cache-keys.outputs.stage1_exe_action_key }}
           BRIDGE_KEY: ${{ steps.cache-keys.outputs.bridge_shared_action_key }}
         run: |
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py restore --layer stage1-exe \
@@ -282,9 +328,8 @@ jobs:
 
       - &configure-ccache
         name: Configure ccache
-        env:
-          CCACHE_DIR: ${{ runner.temp }}/kova-ci-objects
         run: |
+          export CCACHE_DIR="$RUNNER_TEMP/kova-ci-objects"
           printf 'CCACHE_DIR=%s\nCCACHE_BASEDIR=%s\nCCACHE_MAXSIZE=512M\nCCACHE_COMPILERCHECK=content\n' \
             "$CCACHE_DIR" "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
 
@@ -292,38 +337,47 @@ jobs:
         name: Restore cached Stage-1 compiler objects
         id: cache-stage1-objects
         # The test objects have pinned Stage-0 provenance.
-        if: &use-pinned-stage1-objects steps.cache-stage1-seed-exe.outputs.cache-hit != 'true' || steps.restore-stage1-exe.outputs.hit != 'true'
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/kova-ci-cache/stage1-objects
-          key: ${{ steps.cache-keys.outputs.stage1_objects_action_key }}
+        if: &use-pinned-stage1-objects steps.cache-stage1-seed-exe.outputs.hit != 'true' || steps.restore-stage1-exe.outputs.hit != 'true'
+        shell: bash
+        env:
+          CACHE_KEY: ${{ steps.cache-keys.outputs.stage1_objects_action_key }}
+        run: |
+          python3 scripts/ci_cache_helper.py ghcr-restore --tag "$CACHE_KEY" \
+            --target-dir "$RUNNER_TEMP/kova-ci-cache/stage1-objects" --github-output "$GITHUB_OUTPUT"
 
       - &cache-stage1-harness
         name: Restore cached Stage-1 harness object
         id: cache-stage1-harness
         if: *use-pinned-stage1-objects
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/kova-ci-cache/stage1-harness
-          key: ${{ steps.cache-keys.outputs.stage1_harness_action_key }}
+        shell: bash
+        env:
+          CACHE_KEY: ${{ steps.cache-keys.outputs.stage1_harness_action_key }}
+        run: |
+          python3 scripts/ci_cache_helper.py ghcr-restore --tag "$CACHE_KEY" \
+            --target-dir "$RUNNER_TEMP/kova-ci-cache/stage1-harness" --github-output "$GITHUB_OUTPUT"
 
       - &cache-runtime-core
         name: Restore cached Kova runtime archive
         id: cache-runtime-core
         if: steps.restore-stage1-exe.outputs.hit != 'true'
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/kova-ci-cache/runtime-core
-          key: ${{ steps.cache-keys.outputs.runtime_core_action_key }}
+        shell: bash
+        env:
+          CACHE_KEY: ${{ steps.cache-keys.outputs.runtime_core_action_key }}
+        run: |
+          python3 scripts/ci_cache_helper.py ghcr-restore --tag "$CACHE_KEY" \
+            --target-dir "$RUNNER_TEMP/kova-ci-cache/runtime-core" --github-output "$GITHUB_OUTPUT"
 
       - &cache-cas
         name: Restore cached compiler CAS
         id: cache-cas
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/kova-ci-cas
-          key: ${{ steps.cache-keys.outputs.stage1_cas_action_key }}
-          restore-keys: ${{ steps.cache-keys.outputs.stage1_cas_restore_prefix }}
+        shell: bash
+        env:
+          CACHE_KEY: ${{ steps.cache-keys.outputs.stage1_cas_action_key }}
+          CACHE_PREFIX: ${{ steps.cache-keys.outputs.stage1_cas_restore_prefix }}
+        run: |
+          python3 scripts/ci_cache_helper.py ghcr-restore --tag "$CACHE_KEY" \
+            --fallback-tag "$CACHE_PREFIX" --target-dir "$RUNNER_TEMP/kova-ci-cas" \
+            --github-output "$GITHUB_OUTPUT"
 
       - &restore-stage1-objects
         name: Verify cached Stage-1 compiler objects
@@ -396,7 +450,7 @@ jobs:
           BRIDGE_ACTION_KEY: ${{ steps.cache-keys.outputs.bridge_shared_action_key || steps.cache-keys.outputs.bridge_action_key }}
           RUNTIME_ACTION_KEY: ${{ steps.cache-keys.outputs.runtime_action_key }}
           OBJECT: ${{ steps.restore-objects.outputs.cache-hit == 'true' && 'HIT' || (steps.restore-objects.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
-          CAS: ${{ steps.cache-cas.outputs.cache-hit == 'true' && 'HIT' || (steps.cache-cas.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
+          CAS: ${{ steps.cache-cas.outputs.hit == 'true' && 'HIT' || 'MISS' }}
           STAGE1_EXE: ${{ steps.restore-stage1-exe.outputs.hit == 'true' && 'HIT' || 'MISS' }}
         run: |
           echo "cache summary mode=$MODE object_action_key=$OBJECT_ACTION_KEY object=$OBJECT bridge=$BRIDGE_ACTION_KEY runtime=$RUNTIME_ACTION_KEY:BUILD cas=$CAS stage1_exe=$STAGE1_EXE"
@@ -406,13 +460,13 @@ jobs:
           PREBUILT_KOVA: ${{ steps.prebuilt.outputs.kova }}
           STAGE1_COMPILER: ${{ steps.restore-stage1-exe.outputs.stage1_compiler }}
           KEEL_STD_DIR: ${{ github.workspace }}/std
-          STAGE1_OBJECTS: ${{ runner.temp }}/kova-ci-inputs/compiler
           RUNTIME_CORE_DIR: ${{ steps.restore-runtime-core.outputs.runtime_core_dir }}
           RUNTIME_CORE_PRODUCER: ${{ steps.cache-keys.outputs.stage1_objects_action_key }}
           KEEL_CACHE_DIR: ''
           KEEL_CGU_JOBS: "1"
           KOVA_CACHE_STATS: '1'
         run: |
+          export STAGE1_OBJECTS="$RUNNER_TEMP/kova-ci-inputs/compiler"
           # The tests exercise source-built bridge and runtime targets on every run.
           cmake --preset linux-x64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON \
             "-DKEEL_PREBUILT_STAGE1_COMPILER=$STAGE1_COMPILER" \
@@ -467,11 +521,10 @@ jobs:
       - &save-stage1-exe
         name: Save Stage-1 executable bundle
         if: github.ref == 'refs/heads/main' && steps.stage-stage1-exe.outcome == 'success'
-        uses: actions/cache/save@v5
-        continue-on-error: true
-        with:
-          path: *stage1-exe-path
-          key: ${{ steps.stage-stage1-exe.outputs.key }}
+        shell: bash
+        env:
+          CACHE_KEY: ${{ steps.stage-stage1-exe.outputs.key }}
+        run: python3 scripts/ci_cache_helper.py ghcr-save --source-dir "$RUNNER_TEMP/kova-ci-cache/stage1-exe" --tag "$CACHE_KEY"
 
       - &save-objects
         name: Save the C/C++ object cache
@@ -503,11 +556,10 @@ jobs:
       - &save-stage1-objects
         name: Save the Stage-1 compiler objects cache
         if: github.ref == 'refs/heads/main' && steps.stage-stage1-objects.outcome == 'success'
-        uses: actions/cache/save@v5
-        continue-on-error: true
-        with:
-          path: ${{ runner.temp }}/kova-ci-cache/stage1-objects
-          key: ${{ steps.cache-keys.outputs.stage1_objects_action_key }}
+        shell: bash
+        env:
+          CACHE_KEY: ${{ steps.cache-keys.outputs.stage1_objects_action_key }}
+        run: python3 scripts/ci_cache_helper.py ghcr-save --source-dir "$RUNNER_TEMP/kova-ci-cache/stage1-objects" --tag "$CACHE_KEY"
 
       - &stage-stage1-harness
         name: Stage the Stage-1 harness object for caching
@@ -526,11 +578,10 @@ jobs:
       - &save-stage1-harness
         name: Save the Stage-1 harness object cache
         if: github.ref == 'refs/heads/main' && steps.stage-stage1-harness.outcome == 'success'
-        uses: actions/cache/save@v5
-        continue-on-error: true
-        with:
-          path: ${{ runner.temp }}/kova-ci-cache/stage1-harness
-          key: ${{ steps.cache-keys.outputs.stage1_harness_action_key }}
+        shell: bash
+        env:
+          CACHE_KEY: ${{ steps.cache-keys.outputs.stage1_harness_action_key }}
+        run: python3 scripts/ci_cache_helper.py ghcr-save --source-dir "$RUNNER_TEMP/kova-ci-cache/stage1-harness" --tag "$CACHE_KEY"
 
       - &stage-runtime-core
         name: Stage the Kova runtime archive
@@ -548,28 +599,26 @@ jobs:
       - &save-runtime-core
         name: Save the Kova runtime archive cache
         if: github.ref == 'refs/heads/main' && steps.stage-runtime-core.outcome == 'success'
-        uses: actions/cache/save@v5
-        continue-on-error: true
-        with:
-          path: ${{ runner.temp }}/kova-ci-cache/runtime-core
-          key: ${{ steps.cache-keys.outputs.runtime_core_action_key }}
+        shell: bash
+        env:
+          CACHE_KEY: ${{ steps.cache-keys.outputs.runtime_core_action_key }}
+        run: python3 scripts/ci_cache_helper.py ghcr-save --source-dir "$RUNNER_TEMP/kova-ci-cache/runtime-core" --tag "$CACHE_KEY"
 
       - &prune-cas
         name: Prune the compiler CAS
         id: prune-cas
-        if: github.ref == 'refs/heads/main' && steps.cache-cas.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.cache-cas.outputs.hit != 'true'
         shell: bash
         continue-on-error: true
-        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py prune-cas --cas-dir "$KEEL_GLOBAL_CACHE_DIR" --max-mb "${CAS_MAX_MB:-768}"
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py prune-cas --cas-dir "$KEEL_GLOBAL_CACHE_DIR" --max-mb "${CAS_MAX_MB:-4096}"
 
       - &save-cas
         name: Save the compiler CAS
         if: github.ref == 'refs/heads/main' && steps.prune-cas.outcome == 'success' && (steps.prebuilt.outcome == 'success' || steps.restore-stage1-objects.outputs.hit == 'true')
-        uses: actions/cache/save@v5
-        continue-on-error: true
-        with:
-          path: ${{ runner.temp }}/kova-ci-cas
-          key: ${{ steps.cache-keys.outputs.stage1_cas_action_key }}
+        shell: bash
+        env:
+          CACHE_KEY: ${{ steps.cache-keys.outputs.stage1_cas_action_key }}
+        run: python3 scripts/ci_cache_helper.py ghcr-save --source-dir "$RUNNER_TEMP/kova-ci-cas" --tag "$CACHE_KEY"
 
       - &pack-tests
         name: Pack the CTest inputs
@@ -613,7 +662,7 @@ jobs:
           df -h /
           swapon --show || true
           cat /sys/fs/cgroup/memory.events 2>/dev/null || true
-          sudo dmesg -T | grep -iE 'oom|killed process|out of memory' | tail -n 30 || true
+          if command -v sudo >/dev/null; then sudo dmesg -T | grep -iE 'oom|killed process|out of memory' | tail -n 30; else dmesg -T | grep -iE 'oom|killed process|out of memory' | tail -n 30; fi || true
 
   macos-warm-admission:
     needs: [ci-escalation]
@@ -650,7 +699,7 @@ jobs:
       needs.ci-escalation.outputs.run_macos == 'true' &&
       (inputs.warm_only != true || (needs.macos-warm-admission.result == 'success' &&
       needs.macos-warm-admission.outputs.admitted == 'true'))
-    runs-on: macos-15
+    runs-on: ${{ (github.repository == 'kova-pl/kova' && (github.event_name == 'merge_group' || github.event_name == 'push' || github.event_name == 'workflow_dispatch')) && fromJSON('["self-hosted","macOS","ARM64","kova-mq"]') || 'macos-15' }}
     timeout-minutes: 120
     outputs:
       cas-key: ${{ steps.cache-keys.outputs.stage1_cas_action_key }}
@@ -670,7 +719,9 @@ jobs:
       - name: Install macOS build dependencies
         run: |
           test "$(uname -m)" = arm64
-          brew install openssl@3 ccache
+          export PATH="/opt/homebrew/bin:$PATH"
+          command -v ccache >/dev/null || brew install ccache
+          brew list --versions openssl@3 >/dev/null 2>&1 || brew install openssl@3
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
           # Upstream Clang needs the platform SDK for native C inputs to Kova builds.
           sdkroot=$(xcrun --sdk macosx --show-sdk-path)
@@ -683,9 +734,84 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/fetch_toolchain_sdk.py --target macos-arm64 --dest "$RUNNER_TEMP/kova-toolchain-sdk-macos-arm64" --github-env
 
+      - name: Verify or fallback macOS SDK lld
+        run: |
+          if "$LLVM_ROOT/bin/wasm-ld" --version >/dev/null 2>&1 && \
+             "$LLVM_ROOT/bin/ld.lld" --version >/dev/null 2>&1; then
+            exit 0
+          fi
+
+          export PATH="/opt/homebrew/bin:$PATH"
+          fallback_bins=()
+          if brew_prefix=$(brew --prefix lld 2>/dev/null); then
+            fallback_bins+=("$brew_prefix/bin")
+          fi
+          fallback_bins+=(/opt/homebrew/opt/lld/bin /opt/homebrew/bin)
+
+          fallback_bin=
+          for candidate in "${fallback_bins[@]}"; do
+            candidate_ld="$candidate/ld.lld"
+            [[ -x "$candidate_ld" ]] || candidate_ld="$candidate/lld"
+            if [[ -x "$candidate/wasm-ld" && -x "$candidate_ld" ]] && \
+               "$candidate/wasm-ld" --version >/dev/null 2>&1 && \
+               "$candidate_ld" --version >/dev/null 2>&1; then
+              fallback_bin="$candidate"
+              break
+            fi
+          done
+          if [[ -z "$fallback_bin" ]]; then
+            brew install lld
+            fallback_bins=()
+            if brew_prefix=$(brew --prefix lld 2>/dev/null); then
+              fallback_bins+=("$brew_prefix/bin")
+            fi
+            fallback_bins+=(/opt/homebrew/opt/lld/bin /opt/homebrew/bin)
+            for candidate in "${fallback_bins[@]}"; do
+              candidate_ld="$candidate/ld.lld"
+              [[ -x "$candidate_ld" ]] || candidate_ld="$candidate/lld"
+              if [[ -x "$candidate/wasm-ld" && -x "$candidate_ld" ]] && \
+                 "$candidate/wasm-ld" --version >/dev/null 2>&1 && \
+                 "$candidate_ld" --version >/dev/null 2>&1; then
+                fallback_bin="$candidate"
+                break
+              fi
+            done
+          fi
+
+          if [[ -z "$fallback_bin" ]]; then
+            echo 'No working Homebrew lld bin directory was found' >&2
+            exit 1
+          fi
+          export PATH="$fallback_bin:$PATH"
+          lld_bin="$fallback_bin/lld"
+          [[ -x "$lld_bin" ]] || lld_bin="$fallback_bin/ld.lld"
+          [[ -x "$lld_bin" ]] || {
+            echo "No working lld binary was found in $fallback_bin" >&2
+            exit 1
+          }
+          ld_lld="$fallback_bin/ld.lld"
+          [[ -x "$ld_lld" ]] || ld_lld="$fallback_bin/lld"
+          if ! "$fallback_bin/wasm-ld" --version >/dev/null 2>&1 || \
+             ! "$ld_lld" --version >/dev/null 2>&1; then
+            echo "Homebrew lld fallback failed in $fallback_bin" >&2
+            exit 1
+          fi
+
+          echo "$fallback_bin" >> "$GITHUB_PATH"
+          for tool in lld wasm-ld ld.lld ld64.lld lld-link; do
+            rm -f "$LLVM_ROOT/bin/$tool"
+            ln -s "$lld_bin" "$LLVM_ROOT/bin/$tool"
+          done
+          if ! "$LLVM_ROOT/bin/wasm-ld" --version >/dev/null 2>&1 || \
+             ! "$LLVM_ROOT/bin/ld.lld" --version >/dev/null 2>&1; then
+            echo "Rewired SDK lld tools failed verification" >&2
+            exit 1
+          fi
+
       - *node
 
       - *cache-keys
+      - *ghcr-login
       - *cache-stage1-exe
       - *cache-stage1-seed-exe
       - *restore-stage1-exe
@@ -693,10 +819,12 @@ jobs:
         name: Restore cached shared LLVM bridge
         id: cache-shared-bridge
         if: steps.restore-stage1-exe.outputs.hit != 'true'
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/kova-ci-cache/bridge-shared
-          key: &shared-bridge-key ${{ steps.cache-keys.outputs.bridge_shared_action_key }}
+        shell: bash
+        env:
+          CACHE_KEY: &shared-bridge-key ${{ steps.cache-keys.outputs.bridge_shared_action_key }}
+        run: |
+          python3 scripts/ci_cache_helper.py ghcr-restore --tag "$CACHE_KEY" \
+            --target-dir "$RUNNER_TEMP/kova-ci-cache/bridge-shared" --github-output "$GITHUB_OUTPUT"
 
       - &restore-shared-bridge
         name: Verify cached shared LLVM bridge
@@ -728,7 +856,6 @@ jobs:
           PREBUILT_KOVA: ${{ steps.prebuilt.outputs.kova }}
           STAGE1_COMPILER: ${{ steps.restore-stage1-exe.outputs.stage1_compiler }}
           KEEL_STD_DIR: ${{ github.workspace }}/std
-          STAGE1_OBJECTS: ${{ runner.temp }}/kova-ci-inputs/compiler
           RUNTIME_CORE_DIR: ${{ steps.restore-runtime-core.outputs.runtime_core_dir }}
           RUNTIME_CORE_PRODUCER: ${{ steps.cache-keys.outputs.stage1_objects_action_key }}
           BRIDGE_LIB: ${{ steps.restore-stage1-exe.outputs.bridge_lib || steps.restore-shared-bridge.outputs.bridge_lib }}
@@ -736,6 +863,7 @@ jobs:
           KEEL_CACHE_DIR: ''
           KOVA_CACHE_STATS: '1'
         run: |
+          export STAGE1_OBJECTS="$RUNNER_TEMP/kova-ci-inputs/compiler"
           cmake --preset macos-arm64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON \
             "-DKEEL_PREBUILT_STAGE1_COMPILER=$STAGE1_COMPILER" \
             "-DKEEL_PREBUILT_STAGE1_OBJECTS=$STAGE1_OBJECTS" -DKOVA_PREBUILT_COMPILER="$PREBUILT_KOVA" \
@@ -770,11 +898,10 @@ jobs:
       - &save-shared-bridge
         name: Save shared LLVM bridge cache
         if: github.ref == 'refs/heads/main' && steps.stage-shared-bridge.outcome == 'success'
-        continue-on-error: true
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ runner.temp }}/kova-ci-cache/bridge-shared
-          key: *shared-bridge-key
+        shell: bash
+        env:
+          CACHE_KEY: *shared-bridge-key
+        run: python3 scripts/ci_cache_helper.py ghcr-save --source-dir "$RUNNER_TEMP/kova-ci-cache/bridge-shared" --tag "$CACHE_KEY"
 
       - *save-objects
       - *ccache-stats
@@ -879,7 +1006,19 @@ jobs:
       - name: Install static CRT OpenSSL
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install --classic openssl:x64-windows-static "--x-install-root=$env:VCPKG_INSTALLED_DIR"
+          $opensslRoot = Join-Path $env:VCPKG_INSTALLED_DIR "x64-windows-static"
+          $opensslArtifacts = @(
+            (Join-Path $opensslRoot "lib/libssl.lib"),
+            (Join-Path $opensslRoot "lib/libcrypto.lib"),
+            (Join-Path $opensslRoot "include/openssl/ssl.h")
+          )
+          if ($opensslArtifacts | ForEach-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Where-Object { -not $_ }) {
+            & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install --classic openssl:x64-windows-static "--x-install-root=$env:VCPKG_INSTALLED_DIR"
+          } else {
+            Write-Host "Bundled static OpenSSL found in the SDK, skipping vcpkg install."
+          }
+          $opensslRoot = $opensslRoot.Replace('\', '/')
+          "OPENSSL_ROOT_DIR=$opensslRoot" >> $env:GITHUB_ENV
 
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
@@ -888,6 +1027,7 @@ jobs:
           disable_annotations: true
 
       - *cache-keys
+      - *ghcr-login
       - *cache-stage1-exe
       - *cache-stage1-seed-exe
       - *restore-stage1-exe
@@ -913,6 +1053,7 @@ jobs:
       - name: Configure and build
         env: *cached-build-env
         run: |
+          $env:STAGE1_OBJECTS = "$env:RUNNER_TEMP/kova-ci-inputs/compiler"
           $PSNativeCommandUseErrorActionPreference = $true
           # Prefer the vcpkg zstd config, which exports zstd::libzstd_static.
           cmake --preset windows-x64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON `
@@ -965,19 +1106,27 @@ jobs:
     needs: [ci-escalation, linux-x64-build]
     if: inputs.warm_only != true && needs.ci-escalation.outputs.run_linux == 'true'
     runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/kova-pl/ci-linux-x64:latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2]
     env:
       BUILD_DIR: build/linux-x64-release
       BUILD_JOB: linux-x64-build
+      KOVA_HOST_TOOLS_DIR: /opt/kova-host-tools
+      KOVA_SDK_DIR: /opt/kova-sdk
+      LLVM_ROOT: /opt/kova-sdk
+      KOVA_MUSL_SYSROOT: /opt/kova-sdk/sysroot
     defaults:
       run:
         shell: bash
     steps:
       - *checkout
+      - *linux-safe-directory
+      - *ghcr-login
       - *linux-swap
       - *linux-tools
       - *setup-host-clang
@@ -1008,9 +1157,9 @@ jobs:
 
       - &configure-test-cas
         name: Configure the compiler cache
-        env:
-          KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-ci-cas
         run: |
+          export KEEL_GLOBAL_CACHE_DIR="$RUNNER_TEMP/kova-ci-cas"
+          export CCACHE_DIR="$RUNNER_TEMP/kova-ci-objects"
           mkdir -p "$KEEL_GLOBAL_CACHE_DIR"
           printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\n' \
             "$KEEL_GLOBAL_CACHE_DIR" >> "$GITHUB_ENV"
@@ -1021,11 +1170,13 @@ jobs:
 
       - &restore-build-cas
         name: Restore the build's compiler CAS
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/kova-ci-cas
-          key: ${{ needs[env.BUILD_JOB].outputs.cas-key }}
-          restore-keys: ${{ needs[env.BUILD_JOB].outputs.cas-prefix }}
+        shell: bash
+        env:
+          CACHE_KEY: ${{ needs[env.BUILD_JOB].outputs.cas-key }}
+          CACHE_PREFIX: ${{ needs[env.BUILD_JOB].outputs.cas-prefix }}
+        run: |
+          python3 scripts/ci_cache_helper.py ghcr-restore --tag "$CACHE_KEY" \
+            --fallback-tag "$CACHE_PREFIX" --target-dir "$RUNNER_TEMP/kova-ci-cas"
 
       - name: Test Stage-1, external std imports, and native libraries
         env:
@@ -1041,19 +1192,23 @@ jobs:
     needs: [ci-escalation, linux-x64-build]
     if: inputs.warm_only != true && needs.ci-escalation.outputs.run_linux == 'true'
     runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/kova-pl/ci-linux-x64:latest
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2]
     env:
       BUILD_DIR: build/linux-x64-release
       BUILD_JOB: linux-x64-build
+      KOVA_HOST_TOOLS_DIR: /opt/kova-host-tools
+      KOVA_SDK_DIR: /opt/kova-sdk
+      LLVM_ROOT: /opt/kova-sdk
+      KOVA_MUSL_SYSROOT: /opt/kova-sdk/sysroot
     defaults:
       run:
         shell: bash
     steps:
       - *checkout
+      - *linux-safe-directory
+      - *ghcr-login
       - *linux-tools
       - *setup-host-clang
       - *fetch-linux-sdk
@@ -1064,15 +1219,32 @@ jobs:
       - *configure-test-cas
       - *restore-build-cas
 
+      - name: Run E1 four-consumer semantic parity suite
+        if: ${{ matrix.shard == 1 }}
+        run: |
+          if ! command -v z3 >/dev/null; then
+            if [[ "$(id -u)" == 0 ]]; then
+              apt_prefix=()
+            elif command -v sudo >/dev/null; then
+              apt_prefix=(sudo)
+            else
+              echo 'Cannot install z3 without root or sudo.' >&2
+              exit 1
+            fi
+            "${apt_prefix[@]}" apt-get update
+            "${apt_prefix[@]}" apt-get install -y --no-install-recommends z3
+          fi
+          KOVA_BIN="$GITHUB_WORKSPACE/$BUILD_DIR/kova" \
+            Z3_BIN=z3 \
+            python3 -B -m unittest -v tests/test_kov1692_e1_four_way_parity.py
+
       - name: Run discovered pure-Kova test suites
-        run: python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" --parallel 4 --shard "${{ matrix.shard }}/2" --timeout 300
+        run: python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" --parallel 4 --timeout 300
 
       - name: Verify the VS Code LSP stdio client
-        if: ${{ matrix.shard == 1 }}
         run: node editors/vscode/test_lsp_stdio.mjs "$BUILD_DIR/kova"
 
       - name: Incremental monorepo smoke gate
-        if: ${{ matrix.shard == 1 }}
         run: |
           # Each invocation fingerprints the compiler before checking the frontend cache.
           python3 scripts/bench_incremental_monorepo.py \
@@ -1081,7 +1253,6 @@ jobs:
             --max-wall-ms 4500
 
       - name: Verify Split DWARF sidecars
-        if: ${{ matrix.shard == 1 }}
         run: |
           work=$(mktemp -d)
           {
@@ -1100,12 +1271,20 @@ jobs:
     needs: ci-escalation
     if: inputs.warm_only != true && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.ci-escalation.outputs.cold_seed == 'true'
     runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/kova-pl/ci-linux-x64:latest
     timeout-minutes: 120
     defaults:
       run:
         shell: bash
+    env:
+      KOVA_HOST_TOOLS_DIR: /opt/kova-host-tools
+      KOVA_SDK_DIR: /opt/kova-sdk
+      LLVM_ROOT: /opt/kova-sdk
+      KOVA_MUSL_SYSROOT: /opt/kova-sdk/sysroot
     steps:
       - *checkout
+      - *linux-safe-directory
       - *linux-swap
       - *linux-tools
       - *setup-host-clang
@@ -1128,7 +1307,9 @@ jobs:
           KEEL_CGU_CACHE: '0'
           KEEL_CGU_JOBS: "1"
         run: |
+          export KEEL_GLOBAL_CACHE_DIR="$RUNNER_TEMP/kova-ci-cas"
           export CCACHE_DIR="$RUNNER_TEMP/kova-cold-seed-objects"
+          mkdir -p "$KEEL_GLOBAL_CACHE_DIR" "$CCACHE_DIR"
           export CCACHE_BASEDIR="$GITHUB_WORKSPACE" CCACHE_MAXSIZE=512M CCACHE_COMPILERCHECK=content
           cold_build=build/linux-x64-cold-seed
           cmake --preset linux-x64-release -B "$cold_build" \
