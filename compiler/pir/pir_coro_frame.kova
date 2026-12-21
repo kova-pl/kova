@@ -525,6 +525,25 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
     let insts_start = cf_i64(pod.insts_start)
     let insts_len = cf_i64(pod.insts_len)
 
+    // WITH_CTX payloads refer to SSA result IDs. Keep the lookup separate from
+    // instruction-local indices because result IDs may be sparse.
+    let mut max_res = insts_len
+    for i in 0..insts_len {
+        let ins = pool.insts.index_get(insts_start + i)
+        if ins.result_id != CBPIR_NONE && cf_i64(ins.result_id) >= max_res {
+            max_res = cf_i64(ins.result_id) + 1
+        }
+    }
+    let mut result_to_inst = DomainVec[u32].with_capacity(max_res + 1)
+    defer result_to_inst.drop()
+    for _ in 0..max_res { result_to_inst.push(CBPIR_NONE) }
+    for i in 0..insts_len {
+        let ins = pool.insts.index_get(insts_start + i)
+        if ins.result_id != CBPIR_NONE {
+            result_to_inst.index_set(cf_i64(ins.result_id), cf_u32(i))
+        }
+    }
+
     let mut has_cfg_ops = false
     let mut has_param_op = false
     let mut has_struct_ops = false
@@ -759,9 +778,12 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
             while k + 1 < elen {
                 let tag = pool.extra_u32.index_get(es + k); let pay = pool.extra_u32.index_get(es + k + 1)
                 k += if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
-                if tag == CBPIR_XTAG_VALUE && cf_i64(pay) >= 0 && cf_i64(pay) < insts_len {
-                    let sub_t = pool.insts.index_get(insts_start + cf_i64(pay)).type_id
-                    if !is_void_type(pool, sub_t) { vtid = sub_t }
+                if tag == CBPIR_XTAG_VALUE && cf_i64(pay) >= 0 && cf_i64(pay) < result_to_inst.len() {
+                    let local = result_to_inst.index_get(cf_i64(pay))
+                    if local != CBPIR_NONE && cf_i64(local) < insts_len {
+                        let sub_t = pool.insts.index_get(insts_start + cf_i64(local)).type_id
+                        if !is_void_type(pool, sub_t) { vtid = sub_t }
+                    }
                 }
             }
             let hdr_f = add_payload_slot(
