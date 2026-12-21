@@ -111,6 +111,7 @@ keel_io_err_t keel_reactor_close_fd(keel_reactor_t* reactor, intptr_t fd) {
     return KEEL_IO_OK;
 }
 void keel_rt_set_args(int argc, char** argv) { (void)argc; (void)argv; }
+keel_os_thread_id_t keel_os_thread_id(void) { return (keel_os_thread_id_t)0; }
 uint32_t kova_debug_publish_image(const char* name, uint64_t base, uint64_t size, uint64_t slide,
                                   const char* build_id, uint32_t flags) {
     (void)name; (void)base; (void)size; (void)slide; (void)build_id; (void)flags;
@@ -547,6 +548,7 @@ keel_io_err_t keel_reactor_close_fd(keel_reactor_t* reactor, intptr_t fd) {
     return KEEL_IO_OK;
 }
 void keel_rt_set_args(int argc, char** argv) { (void)argc; (void)argv; }
+keel_os_thread_id_t keel_os_thread_id(void) { return (keel_os_thread_id_t)0; }
 uint32_t kova_debug_publish_image(const char* name, uint64_t base, uint64_t size, uint64_t slide,
                                   const char* build_id, uint32_t flags) {
     (void)name; (void)base; (void)size; (void)slide; (void)build_id; (void)flags;
