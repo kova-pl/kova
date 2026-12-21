@@ -296,6 +296,7 @@ fn main() -> void {
     let u128_hi: u128 = u128_one << 127
     let u128_max: u128 = (u128_hi - 1) + u128_hi
     builtin.assert(builtin.wrapping_add(i128_max, 1) == i128_min)
+    builtin.assert(builtin.wrapping_add(i128_min, -1) == i128_max)
     builtin.assert(add_i128(i128_max, 1) == i128_max.wrapping_add(1))
     builtin.assert(builtin.wrapping_sub(u128_zero, 1) == u128_max)
     builtin.assert(sub_u128(u128_zero, 1) == u128_zero.wrapping_sub(1))
@@ -355,6 +356,7 @@ pub fn w_add_u32_dyn(x: u32, y: u32) -> u32 { return builtin.wrapping_add(x, y) 
 pub fn w_add_i64_const(x: i64) -> i64 { return builtin.wrapping_add(x, 1) }
 pub fn w_sub_u64_const(x: u64) -> u64 { return builtin.wrapping_sub(x, 1) }
 pub fn w_mul_i128_const(x: i128) -> i128 { return builtin.wrapping_mul(x, 2) }
+pub fn w_add_i128_neg_const(x: i128) -> i128 { return builtin.wrapping_add(x, -1) }
 pub fn w_sub_u128_const(x: u128) -> u128 { return builtin.wrapping_sub(x, 1) }
 pub fn w_add_u128_hi64_const(x: u128) -> u128 { return builtin.wrapping_add(x, 0xFFFFFFFFFFFFFFFF) }
 
@@ -506,6 +508,7 @@ fn main() -> void {
             ("w_add_i64_const", CBPIR_INTOP_WRAPPING_ADD, CBPIR_TY_I64, False, True),
             ("w_sub_u64_const", CBPIR_INTOP_WRAPPING_SUB, CBPIR_TY_U64, True, True),
             ("w_mul_i128_const", CBPIR_INTOP_WRAPPING_MUL, CBPIR_TY_I128, False, True),
+            ("w_add_i128_neg_const", CBPIR_INTOP_WRAPPING_ADD, CBPIR_TY_I128, False, True),
             ("w_sub_u128_const", CBPIR_INTOP_WRAPPING_SUB, CBPIR_TY_U128, True, True),
             ("w_add_u128_hi64_const", CBPIR_INTOP_WRAPPING_ADD, CBPIR_TY_U128, True, True),
         ]
