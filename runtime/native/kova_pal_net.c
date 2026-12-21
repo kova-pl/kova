@@ -105,7 +105,7 @@ int64_t keel_net_socket_addr(int64_t fd, int32_t peer, uint8_t* bytes, uint32_t*
 }
 
 int64_t kova_pal_net_local(int64_t fd) {
-    return keel_net_socket_addr(fd, 0, NULL);
+    return keel_net_socket_addr(fd, 0, NULL, NULL);
 }
 
 int64_t kova_pal_net_send(int64_t fd, const char* data, int32_t length, const struct addrinfo* addr) {
