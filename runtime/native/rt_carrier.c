@@ -67,7 +67,7 @@ static void carrier_flight_init(void) {
 
 #define NS_PER_SEC UINT64_C(1000000000)
 #define NS_PER_MS UINT64_C(1000000)
-#define WORKER_STACK_BYTES (8u * 1024u * 1024u)
+#define WORKER_STACK_BYTES (32u * 1024u * 1024u)
 
 typedef struct {
     keel_os_thread_fn_t fn;
