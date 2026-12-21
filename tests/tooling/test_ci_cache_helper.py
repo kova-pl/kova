@@ -49,7 +49,7 @@ class RepositoryFixture(unittest.TestCase):
             "toolchain-sdk.lock.json",
             json.dumps({
                 "schema_version": 1,
-                "tag": "llvm-23.1.6-sdk-v2",
+                "tag": "llvm-23.1.6-sdk-v3",
                 "llvm_version": "23.1.6",
                 "targets": {},
             }),
@@ -120,7 +120,7 @@ set(_keel_bridge_libs ${_keel_bridge_libs})
         sdk.mkdir(parents=True, exist_ok=True)
         document = {
             "schema_version": 2,
-            "tag": "llvm-23.1.6-sdk-v2",
+            "tag": "llvm-23.1.6-sdk-v3",
             "target": "macos-arm64",
             "llvm_version": "23.1.6",
         }

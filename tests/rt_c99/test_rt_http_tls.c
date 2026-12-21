@@ -735,14 +735,18 @@ static void test_streaming_body_progress(bool chunk_line, bool fast, bool exchan
         free((void*)bytes);
     }
     const uint64_t elapsed = keel_monotonic_now_ns() - start;
-    if (fast && !exchange_timeout) {
+    if (fast) {
         require(count == 0 && total == trickle.size * trickle.rounds,
                 "consumed bytes retain their rate credit across reads");
+        if (exchange_timeout) {
+            require(elapsed >= 15 * second,
+                    "progressing body exceeding 15s is not cut off by a hardcoded exchange limit");
+        }
     } else {
         require(count == KEEL_HTTP_TIMED_OUT && keel_http_wire_error(wire) == KEEL_HTTP_TIMED_OUT,
                 "streaming body preserves progress timeout");
-        require(exchange_timeout ? elapsed >= 14 * second && elapsed < 17 * second : elapsed < 2 * second,
-                "body fails at the exchange or rate deadline rather than the idle timeout");
+        require(elapsed < 2 * second,
+                "body fails at the rate deadline rather than the idle timeout");
         require(keel_http_wire_buffer_capacity(wire) == 0, "stream timeout releases its buffer");
     }
     keel_http_wire_destroy(wire);

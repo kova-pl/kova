@@ -389,6 +389,43 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         )
 
 
+class SdkV3WindowsOpenSSLTests(unittest.TestCase):
+    def test_sdk_lock_uses_v3_and_bundles_windows_static_openssl(self):
+        lock = json.loads(TOOLCHAIN_SDK_LOCK.read_text(encoding="utf-8"))
+        self.assertEqual(lock["tag"], "llvm-23.1.6-sdk-v3")
+        required = lock["targets"]["windows-x86_64"]["required_artifacts"]
+        self.assertIn(
+            "vcpkg-installed/x64-windows-static/lib/libssl.lib",
+            required,
+        )
+        self.assertIn(
+            "vcpkg-installed/x64-windows-static/lib/libcrypto.lib",
+            required,
+        )
+
+    def test_ci_windows_step_reuses_bundled_static_openssl(self):
+        workflow = CI_YML.read_text(encoding="utf-8")
+        start = workflow.index("      - name: Install static CRT OpenSSL")
+        end = workflow.index("\n      - name: Install sccache", start)
+        step = workflow[start:end]
+        self.assertIn('$opensslRoot = Join-Path $env:VCPKG_INSTALLED_DIR "x64-windows-static"', step)
+        for artifact in (
+            '"lib/libssl.lib"',
+            '"lib/libcrypto.lib"',
+            '"include/openssl/ssl.h"',
+        ):
+            with self.subTest(artifact=artifact):
+                self.assertIn(f"Join-Path $opensslRoot {artifact}", step)
+        self.assertIn("Test-Path -LiteralPath $_ -PathType Leaf", step)
+        self.assertIn("Bundled static OpenSSL found in the SDK", step)
+        self.assertIn(
+            '& "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install --classic openssl:x64-windows-static',
+            step,
+        )
+        self.assertIn('"OPENSSL_ROOT_DIR=$opensslRoot" >> $env:GITHUB_ENV', step)
+        self.assertIn("$opensslRoot.Replace('\\', '/')", step)
+
+
 class GenBackendRspStaticTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

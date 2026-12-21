@@ -11,6 +11,7 @@ const ARENA_LARGE: u32 = 2
 const SHARED_BUSY: i32 = 3
 const CHUNK_ALIGNMENT: usize = 65536
 const ARENA_ALIGNMENT: usize = 64
+const I64_MAX_USIZE: usize = 9223372036854775807
 
 // Layouts match rt_alloc.h, rt_mem.h and the native records in rt_mem_internal.h.
 @repr(.c)
@@ -53,6 +54,7 @@ struct ChunkRecord {
     arena: usize,
     origin: usize,
     legacy_borrows: usize,
+    span_bytes: usize,
 }
 
 @repr(.c)
@@ -93,6 +95,7 @@ pub struct PoolStats {
 extern "C" fn keel_mem_lock_chunks()
 extern "C" fn keel_mem_unlock_chunks()
 extern "C" fn keel_mem_find_chunk(base: usize) -> usize
+extern "C" fn keel_mem_find_chunk_for_addr(addr: usize) -> usize
 extern "C" fn keel_mem_acquire_chunk(pool: *mut ChunkPool) -> usize
 extern "C" fn keel_mem_release_chunk(entry: usize, reclaim: bool)
 extern "C" fn keel_mem_mark_chunk_frozen(entry: usize)
@@ -214,11 +217,24 @@ pub fn chunk_pool_destroy(pool: *mut ChunkPool) {
     unsafe { *pool = snapshot }
 }
 
+fn find_legacy_chunk(payload: usize) -> usize {
+    return unsafe { keel_mem_find_chunk_for_addr(payload) }
+}
+
+fn borrow_slot_count(span: usize) -> usize {
+    if span == 0 { return 0 }
+    let full = span / ARENA_ALIGNMENT
+    let rem = span % ARENA_ALIGNMENT
+    let count = if rem != 0 { full + 1 } else { full }
+    if count == 0 || count > I64_MAX_USIZE { return 0 }
+    return count
+}
+
 pub fn chunk_validate(value: ManagedRef) -> bool {
     if value.payload == 0 { return false }
     unsafe { keel_mem_lock_chunks() }
     defer { unsafe { keel_mem_unlock_chunks() } }
-    let entry = unsafe { keel_mem_find_chunk(value.payload & ~(CHUNK_ALIGNMENT - 1)) }
+    let entry = find_legacy_chunk(value.payload)
     let state = unsafe { keel_mem_admit_legacy_ref(entry, value.payload, value.generation, true, false) }
     if state < 0 { return false }
     unsafe { keel_mem_leave_arena((*record(entry)).arena, state) }
@@ -229,23 +245,33 @@ pub fn adjust_borrow(value: ManagedRef, check_generation: bool, write: bool, end
     if value.payload == 0 { return false }
     unsafe { keel_mem_lock_chunks() }
     defer { unsafe { keel_mem_unlock_chunks() } }
-    let base = value.payload & ~(CHUNK_ALIGNMENT - 1)
-    let entry = unsafe { keel_mem_find_chunk(base) }
+    let entry = find_legacy_chunk(value.payload)
     let state = unsafe { keel_mem_admit_legacy_ref(entry, value.payload, value.generation, check_generation, ending) }
     if state < 0 { return false }
-    let lease = unsafe { (*record(entry)).arena }
+    let chunk = record(entry)
+    let lease = unsafe { (*chunk).arena }
     defer { if state == SHARED_BUSY { unsafe { keel_mem_leave_arena(lease, state) } } }
 
+    let base = unsafe { (*chunk).base }
     if unsafe { (*header(base)).island_flags } != 0 { return false }
-    let mut slots = unsafe { (*record(entry)).legacy_borrows }
+    if value.payload < base { return false }
+    let offset = value.payload - base
+    let span = unsafe { (*chunk).span_bytes }
+    if span == 0 || offset >= span { return false }
+    let slot_count = borrow_slot_count(span)
+    if slot_count == 0 { return false }
+    let slot_index = offset / ARENA_ALIGNMENT
+    if slot_index >= slot_count { return false }
+
+    let mut slots = unsafe { (*chunk).legacy_borrows }
     if slots == 0 {
         if ending { return false }
-        slots = unsafe { calloc(CHUNK_ALIGNMENT / ARENA_ALIGNMENT, 1) }
+        slots = unsafe { calloc(slot_count, 1) }
         if slots == 0 { return false }
         unsafe { keel_mem_store_legacy_borrow_slots(entry, slots) }
     }
 
-    let index = ((value.payload - base) / ARENA_ALIGNMENT) as i64
+    let index = slot_index as i64
     let address = builtin.lossy_to[i64](slots)
     let count = unsafe { ptr_load[i8](address, index) }
     let delta: i8 = if ending { -1 } else { 1 }
