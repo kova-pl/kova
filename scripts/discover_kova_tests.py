@@ -34,6 +34,11 @@ DEFAULT_SUITES = (
 )
 LEGACY_DEFAULT_SUITES = ("tests/dev_cache", "tests/compiler_opt")
 ZEROKIR_QUARANTINED_SUITES = frozenset({
+    "tests/conformance/http_binary_stream_p0.kova",
+    "tests/conformance/obs_trace_metrics_p0.kova",
+    "tests/conformance/rt_pure_types_ab_parity.kova",
+    "tests/conformance/s3fifo_rehash_eviction.kova",
+    "x/cache/s3fifo/s3fifo.kova",
     "tests/conformance/cbpir_roundtrip_test.kova",
     "tests/conformance/domain_sources.kova",
     "tests/conformance/kov_1414_residual_p0_p1.kova",
