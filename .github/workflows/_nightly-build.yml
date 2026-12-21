@@ -179,7 +179,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ python3 make perl xz-utils zstd ccache
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ python3 make perl xz-utils zstd ccache libsqlite3-dev
 
       - &fetch-linux-host-tools
         name: Fetch the pinned Clang host tools
@@ -450,9 +450,11 @@ jobs:
           KEEL_CGU_CACHE: '0'
         run: bash scripts/verify_bootstrap.sh "$BUILD_DIR"
 
-      # --gate=all already runs verify_core, so the stage1-core gate is redundant here.
+      # Zero-KIR 0.5.0 uses the active Stage-1 suite, mirroring
+      # _kova_zerokir_active_ctests. --gate=all remains available for legacy
+      # Stage-0 parity tracking.
       - name: Verify public Stage-1 conformance
-        run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=all
+        run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=zerokir
 
       - name: Package and smoke test the relocated public compiler
         run: bash scripts/package_release.sh "$BUILD_DIR" "$RELEASE_VERSION" "$RELEASE_TARGET"
@@ -681,9 +683,11 @@ jobs:
         env: *fresh-bootstrap-env
         run: bash scripts/verify_bootstrap.sh "$BUILD_DIR"
 
-      # --gate=all already runs verify_core, so the stage1-core gate is redundant here.
+      # Zero-KIR 0.5.0 uses the active Stage-1 suite, mirroring
+      # _kova_zerokir_active_ctests. --gate=all remains available for legacy
+      # Stage-0 parity tracking.
       - name: Verify public Stage-1 conformance
-        run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=all
+        run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=zerokir
 
       - name: Package and smoke test the relocated public compiler
         run: bash scripts/package_release.sh "$BUILD_DIR" "$RELEASE_VERSION" "$RELEASE_TARGET"
@@ -798,8 +802,25 @@ jobs:
               return
             } catch [System.Management.Automation.NativeCommandExitException] {
               Write-Host "::warning::Prebuilt Kova bootstrap ($env:PREBUILT_KOVA) failed; cleaning build dir and falling back to KEEL_BOOTSTRAP_FROM_SEED=ON"
-              if (Test-Path -LiteralPath $env:BUILD_DIR) {
-                Remove-Item -Recurse -Force -LiteralPath $env:BUILD_DIR
+              $buildDirRemoved = $false
+              for ($attempt = 1; $attempt -le 5 -and -not $buildDirRemoved; $attempt++) {
+                if (-not (Test-Path -LiteralPath $env:BUILD_DIR)) {
+                  $buildDirRemoved = $true
+                  break
+                }
+                try {
+                  Remove-Item -Recurse -Force -LiteralPath $env:BUILD_DIR -ErrorAction Stop
+                  $buildDirRemoved = $true
+                } catch {
+                  if ($attempt -lt 5) {
+                    Start-Sleep -Seconds 2
+                  }
+                }
+              }
+              if (-not $buildDirRemoved -and (Test-Path -LiteralPath $env:BUILD_DIR)) {
+                $lockedBuildDir = $env:BUILD_DIR
+                $env:BUILD_DIR = "$lockedBuildDir-seed-fallback-$PID"
+                Write-Host "::warning::Build directory remained locked; using $env:BUILD_DIR for seed fallback"
               }
             }
           }
@@ -948,12 +969,16 @@ jobs:
           export KEEL_CACHE_DIR="$smoke/cache" KEEL_STD_DIR="$root/std"
           cd "$smoke"
           "$root/bin/kova" init smoke
+          "$root/bin/kova" fetch smoke --offline
           cat > smoke/src/main.kova <<'KEEL'
           package smoke
+          import std.collections.resource.semantic
+          import std.mem
           import std.sync
 
+          @io
           pub fn main() -> i64 {
-              let channel = Channel.create(1)
+              let channel = Channel[i64].create(1)
               channel.destroy()
               return 0
           }

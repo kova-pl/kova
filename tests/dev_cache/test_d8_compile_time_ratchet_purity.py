@@ -79,15 +79,14 @@ class TestD8RatchetAndPurity(unittest.TestCase):
         self.assertGreaterEqual(tombstone_count, 1)
 
     def test_stage1_annotation_and_wire_shape_hooks_present(self) -> None:
-        ann = (REPO_ROOT / "compiler/annotations.kova").read_text(encoding="utf-8")
-        eff = (REPO_ROOT / "compiler/annotation_effects.kova").read_text(encoding="utf-8")
-        ws = (REPO_ROOT / "compiler/wire_shape.kova").read_text(encoding="utf-8")
+        ratchet = (REPO_ROOT / "compiler/dev_cache/ratchet_enforcer.kova").read_text(encoding="utf-8")
+        wire = (REPO_ROOT / "compiler/dev_cache/wire_canonical.kova").read_text(encoding="utf-8")
 
-        self.assertIn("wire_tag", ann)
-        self.assertIn("wire_tombstone", ann)
-        self.assertIn("cache_invariant", ann)
-        self.assertIn("cache_invariant_callee_allowed", eff)
-        self.assertIn("wire_explicit_tag_u16", ws)
+        self.assertIn("wire_tag", ratchet)
+        self.assertIn("wire_tombstone", ratchet)
+        self.assertIn("cache_invariant", ratchet)
+        self.assertIn("verify_cache_invariant_transitive_purity", ratchet)
+        self.assertIn("wire_schema_verify_ratchet", wire)
 
 
 if __name__ == "__main__":
