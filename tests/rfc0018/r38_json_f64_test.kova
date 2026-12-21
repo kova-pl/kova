@@ -1,0 +1,322 @@
+import std.json.{JsonCursor, JsonDecodeErr, JsonProjectErr, JsonSliceCursor}
+
+@pure
+@no_suspend
+extern "C" fn keel_rt_audit_alloc_total() -> u64
+
+@no_alloc
+@no_suspend
+fn read_slice_f64_no_alloc(bytes: []u8) -> Result[f64, JsonProjectErr] {
+    let mut cursor = JsonSliceCursor { input: bytes }
+    let value = cursor.read_f64()?
+    cursor.expect_eof()?
+    return Ok(value)
+}
+
+fn assert_both_cursors_bits(text: String, expected_bits: u64) -> void {
+    // Fill backing storage with non-NUL ASCII '9' to catch any OOB read.
+    let mut buffer: [512]u8 = [57; 512]
+    assert(text.len() <= buffer.len())
+    let mut i = 0
+    while i < text.len() {
+        buffer[i] = text[i]
+        i += 1
+    }
+
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let slice_res = read_slice_f64_no_alloc(buffer[0..i])
+    let after = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(after, before)
+
+    let mut slice_bits: u64 = 0
+    match slice_res {
+        Ok(value) => {
+            slice_bits = builtin.bitcast[u64](value)
+            assert_eq(slice_bits, expected_bits)
+        },
+        Err(_) => assert(false),
+    }
+
+    let cursor = JsonCursor.create(text)
+    let cursor_res = cursor.read_f64()
+    let cursor_eof = cursor.expect_eof()
+    assert(cursor_eof.is_ok())
+    match cursor_res {
+        Ok(value) => {
+            let cursor_bits = builtin.bitcast[u64](value)
+            assert_eq(cursor_bits, expected_bits)
+            assert_eq(slice_bits, cursor_bits)
+        },
+        Err(_) => assert(false),
+    }
+}
+
+fn assert_both_cursors_err(
+    text: String,
+    expected_slice: JsonProjectErr,
+    expected_cursor: JsonDecodeErr,
+) -> void {
+    let mut buffer: [512]u8 = [57; 512]
+    assert(text.len() <= buffer.len())
+    let mut i = 0
+    while i < text.len() {
+        buffer[i] = text[i]
+        i += 1
+    }
+
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let mut slice_cursor = JsonSliceCursor { input: buffer[0..i] }
+    let slice_res = slice_cursor.read_f64()
+    let after = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(after, before)
+
+    match slice_res {
+        Err(error) => assert(error == expected_slice),
+        Ok(_) => assert(false),
+    }
+    // Re-running read_f64 on the unadvanced cursor must yield the same error.
+    match slice_cursor.read_f64() {
+        Err(error) => assert(error == expected_slice),
+        Ok(_) => assert(false),
+    }
+
+    let cursor = JsonCursor.create(text)
+    match cursor.read_f64() {
+        Err(error) => assert(error == expected_cursor),
+        Ok(_) => assert(false),
+    }
+}
+
+@test("Clinger fast path and extended fast path match JsonCursor bit-for-bit with zero allocations")
+fn r38_f64_clinger_fast_path_parity() -> void {
+    // Positive and negative zero forms
+    assert_both_cursors_bits("0", 0x0000000000000000)
+    assert_both_cursors_bits("-0", 0x8000000000000000)
+    assert_both_cursors_bits("0.0", 0x0000000000000000)
+    assert_both_cursors_bits("-0.0", 0x8000000000000000)
+    assert_both_cursors_bits("0e0", 0x0000000000000000)
+    assert_both_cursors_bits("-0e0", 0x8000000000000000)
+    assert_both_cursors_bits("0e22", 0x0000000000000000)
+    assert_both_cursors_bits("-0e-22", 0x8000000000000000)
+    assert_both_cursors_bits("-0.000000", 0x8000000000000000)
+    assert_both_cursors_bits("0.0000000000000000000000000", 0x0000000000000000)
+    assert_both_cursors_bits("-0.0000000000000000000000000", 0x8000000000000000)
+
+    // Exact 53-bit integer boundary and immediate slow-path handoff
+    assert_both_cursors_bits("1", 0x3ff0000000000000)
+    assert_both_cursors_bits("-1", 0xbff0000000000000)
+    assert_both_cursors_bits("9007199254740991", 0x433fffffffffffff)
+    assert_both_cursors_bits("9007199254740992", 0x4340000000000000)
+    assert_both_cursors_bits("9007199254740993", 0x4340000000000000)
+    assert_both_cursors_bits("-9007199254740992", 0xc340000000000000)
+    assert_both_cursors_bits("-9007199254740993", 0xc340000000000000)
+
+    // Powers of 10 across Clinger [-22, 22], extended (22, 37], and slow path
+    assert_both_cursors_bits("1e22", 0x4480f0cf064dd592)
+    assert_both_cursors_bits("1e-22", 0x3b5e392010175ee6)
+    assert_both_cursors_bits("1e23", 0x44b52d02c7e14af6)
+    assert_both_cursors_bits("1e37", 0x479e17b84357691b)
+    assert_both_cursors_bits("1e38", 0x47d2ced32a16a1b1)
+    assert_both_cursors_bits("9007199254740992e22", 0x47d0f0cf064dd592)
+    assert_both_cursors_bits("1e-23", 0x3b282db34012b251)
+
+    // Common decimals and trailing-zero trimming
+    assert_both_cursors_bits("0.1", 0x3fb999999999999a)
+    assert_both_cursors_bits("-0.1", 0xbfb999999999999a)
+    assert_both_cursors_bits("0.2", 0x3fc999999999999a)
+    assert_both_cursors_bits("0.3", 0x3fd3333333333333)
+    assert_both_cursors_bits("123456.789", 0x40fe240c9fbe76c9)
+    assert_both_cursors_bits("0.0000000000000000000001", 0x3b5e392010175ee6)
+    assert_both_cursors_bits("0.00000000000000000000001", 0x3b282db34012b251)
+    assert_both_cursors_bits("1.000000000000000000000000", 0x3ff0000000000000)
+}
+
+@test("Bounded slow path preserves exact IEEE 754 binary64 rounding, subnormals, and ties-to-even")
+fn r38_f64_slow_path_rounding_and_bounds() -> void {
+    // Max finite and overflow threshold
+    assert_both_cursors_bits("1.7976931348623157e308", 0x7fefffffffffffff)
+    assert_both_cursors_bits("-1.7976931348623157e308", 0xffefffffffffffff)
+    assert_both_cursors_bits("1.7976931348623158079372897140529e308", 0x7fefffffffffffff)
+    assert_both_cursors_err(
+        "1.79769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792e308",
+        JsonProjectErr.InvalidNumber,
+        JsonDecodeErr.InvalidNumber,
+    )
+
+    // Subnormal / normal transition and underflow boundaries
+    assert_both_cursors_bits("5e-324", 0x0000000000000001)
+    assert_both_cursors_bits("-5e-324", 0x8000000000000001)
+    assert_both_cursors_bits("4.9406564584124654e-324", 0x0000000000000001)
+    assert_both_cursors_bits("2.4703282292062328e-324", 0x0000000000000001)
+    assert_both_cursors_bits("2.4703282292062327e-324", 0x0000000000000000)
+    assert_both_cursors_bits("2.2250738585072009e-308", 0x000fffffffffffff)
+    assert_both_cursors_bits("2.2250738585072014e-308", 0x0010000000000000)
+    assert_both_cursors_bits(
+        "2.2250738585072011360574097967091319759348195463516456480234261097248222220210769455165295239081350879e-308",
+        0x000fffffffffffff,
+    )
+    assert_both_cursors_bits("1e-325", 0x0000000000000000)
+    assert_both_cursors_bits("-1e-325", 0x8000000000000000)
+    assert_both_cursors_bits("1e-99999999999999999999", 0x0000000000000000)
+    assert_both_cursors_bits("-1e-99999999999999999999", 0x8000000000000000)
+
+    // Ties-to-even midpoints and sticky trailing digits
+    assert_both_cursors_bits("9007199254740992.5", 0x4340000000000000)
+    assert_both_cursors_bits("9007199254740993.5", 0x4340000000000001)
+    assert_both_cursors_bits(
+        "1.00000000000000011102230246251565404236316680908203125",
+        0x3ff0000000000000,
+    )
+    assert_both_cursors_bits(
+        "1.000000000000000111022302462515654042363166809082031250000000000001",
+        0x3ff0000000000001,
+    )
+    assert_both_cursors_bits(
+        "1.00000000000000033306690738754696212708950042724609375",
+        0x3ff0000000000002,
+    )
+
+    // Multi-ULP estimate-correction cases across wide exponent range
+    assert_both_cursors_bits("4.0613351091764939e-218", 0x12ccac54b63346e9)
+    assert_both_cursors_bits("-4.0613351091764939e-218", 0x92ccac54b63346e9)
+    assert_both_cursors_bits("1.2345678901234567890123456789e-200", 0x166e3d71f622be95)
+    assert_both_cursors_bits("9.999999999999999999999e200", 0x69aa20df0dcd3af1)
+    assert_both_cursors_bits("3.1415926535897932384626433832795", 0x400921fb54442d18)
+}
+
+@test("Invalid numbers, overflows, and type mismatches fail without advancing cursor state")
+fn r38_f64_errors_and_cursor_state() -> void {
+    // Syntax / overflow rejections on both cursors
+    assert_both_cursors_err("-", JsonProjectErr.InvalidNumber, JsonDecodeErr.InvalidNumber)
+    assert_both_cursors_err("-true", JsonProjectErr.InvalidNumber, JsonDecodeErr.InvalidNumber)
+    assert_both_cursors_err("01", JsonProjectErr.InvalidNumber, JsonDecodeErr.InvalidNumber)
+    assert_both_cursors_err("-01", JsonProjectErr.InvalidNumber, JsonDecodeErr.InvalidNumber)
+    assert_both_cursors_err("1.", JsonProjectErr.InvalidNumber, JsonDecodeErr.InvalidNumber)
+    assert_both_cursors_err("1.e5", JsonProjectErr.InvalidNumber, JsonDecodeErr.InvalidNumber)
+    assert_both_cursors_err("1e", JsonProjectErr.InvalidNumber, JsonDecodeErr.InvalidNumber)
+    assert_both_cursors_err("1e+", JsonProjectErr.InvalidNumber, JsonDecodeErr.InvalidNumber)
+    assert_both_cursors_err("1e-", JsonProjectErr.InvalidNumber, JsonDecodeErr.InvalidNumber)
+    assert_both_cursors_err("1.5x", JsonProjectErr.InvalidNumber, JsonDecodeErr.InvalidNumber)
+    assert_both_cursors_err(
+        "12345678901234567890x",
+        JsonProjectErr.InvalidNumber,
+        JsonDecodeErr.InvalidNumber,
+    )
+    assert_both_cursors_err("1e309", JsonProjectErr.InvalidNumber, JsonDecodeErr.InvalidNumber)
+    assert_both_cursors_err("-1e309", JsonProjectErr.InvalidNumber, JsonDecodeErr.InvalidNumber)
+    assert_both_cursors_err(
+        "1.7976931348623159e308",
+        JsonProjectErr.InvalidNumber,
+        JsonDecodeErr.InvalidNumber,
+    )
+    assert_both_cursors_err(
+        "1e99999999999999999999",
+        JsonProjectErr.InvalidNumber,
+        JsonDecodeErr.InvalidNumber,
+    )
+
+    // Type mismatches
+    assert_both_cursors_err("true", JsonProjectErr.TypeMismatch, JsonDecodeErr.TypeMismatch)
+    assert_both_cursors_err("false", JsonProjectErr.TypeMismatch, JsonDecodeErr.TypeMismatch)
+    assert_both_cursors_err("null", JsonProjectErr.TypeMismatch, JsonDecodeErr.TypeMismatch)
+    assert_both_cursors_err("\"1.5\"", JsonProjectErr.TypeMismatch, JsonDecodeErr.TypeMismatch)
+
+    // Failure inside an object must not advance cursor or clear pending value state
+    let recoverable: [3]String = [
+        "{\"v\":1e309}",
+        "{\"v\":1.7976931348623159e308}",
+        "{\"v\":true}",
+    ]
+    let expected_errs: [3]JsonProjectErr = [
+        JsonProjectErr.InvalidNumber,
+        JsonProjectErr.InvalidNumber,
+        JsonProjectErr.TypeMismatch,
+    ]
+    let mut k = 0
+    while k < recoverable.len() {
+        let text = recoverable[k]
+        let expected_err = expected_errs[k]
+        let mut buf: [64]u8 = [0; 64]
+        let mut i = 0
+        while i < text.len() {
+            buf[i] = text[i]
+            i += 1
+        }
+        let mut cursor = JsonSliceCursor { input: buf[0..i] }
+        assert(cursor.expect_object_start().is_ok())
+        assert(cursor.next_object_key_slice().is_ok())
+        match cursor.read_f64() {
+            Err(error) => assert(error == expected_err),
+            Ok(_) => assert(false),
+        }
+        match cursor.next_object_key_slice() {
+            Err(JsonProjectErr.InvalidSyntax) => {},
+            _ => assert(false),
+        }
+        assert(cursor.skip_value().is_ok())
+        match cursor.next_object_key_slice() {
+            Ok(None) => {},
+            _ => assert(false),
+        }
+        assert(cursor.expect_eof().is_ok())
+        k += 1
+    }
+}
+
+@test("Repeated fast and slow path float parses stay zero-alloc and bounded")
+fn r38_f64_bounded_batch_parse() -> void {
+    let batch: [10]String = [
+        "0.1",
+        "42.25",
+        "-123456.789",
+        "1e22",
+        "1e35",
+        "3.1415926535897932384626433832795",
+        "4.0613351091764939e-218",
+        "2.2250738585072009e-308",
+        "1.7976931348623157e308",
+        "1.00000000000000011102230246251565404236316680908203125",
+    ]
+    let expected: [10]u64 = [
+        0x3fb999999999999a,
+        0x4045200000000000,
+        0xc0fe240c9fbe76c9,
+        0x4480f0cf064dd592,
+        0x4733426172c74d82,
+        0x400921fb54442d18,
+        0x12ccac54b63346e9,
+        0x000fffffffffffff,
+        0x7fefffffffffffff,
+        0x3ff0000000000000,
+    ]
+    let mut buffers: [10][64] u8 = [[0; 64]; 10]
+    let mut lengths: [10]i64 = [0; 10]
+    let mut idx = 0
+    while idx < 10 {
+        let s = batch[idx]
+        let mut j = 0
+        while j < s.len() {
+            buffers[idx][j] = s[j]
+            j += 1
+        }
+        lengths[idx] = j
+        idx += 1
+    }
+
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let mut round = 0
+    while round < 200 {
+        let mut k = 0
+        while k < 10 {
+            let res = read_slice_f64_no_alloc(buffers[k][0..lengths[k]])
+            match res {
+                Ok(v) => assert_eq(builtin.bitcast[u64](v), expected[k]),
+                Err(_) => assert(false),
+            }
+            k += 1
+        }
+        round += 1
+    }
+    let after = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(after, before)
+}

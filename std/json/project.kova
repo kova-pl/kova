@@ -157,6 +157,33 @@ const JP_F64_IMPLICIT_BIT: u64 = 0x0010000000000000
 const JP_F64_SIGN_BIT: u64 = 0x8000000000000000
 const JP_F64_INFINITY_BITS: u64 = 0x7ff0000000000000
 const JP_F64_MAX_SAT_EXP: i64 = 100000000000000000
+const JP_F64_EXACT_INT: u64 = 9007199254740992
+const JP_F64_POW10: [23]f64 = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0,
+    1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14,
+    1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
+const JP_F64_POW10_U64: [16]u64 = [
+    1,
+    10,
+    100,
+    1000,
+    10000,
+    100000,
+    1000000,
+    10000000,
+    100000000,
+    1000000000,
+    10000000000,
+    100000000000,
+    1000000000000,
+    10000000000000,
+    100000000000000,
+    1000000000000000,
+]
+const JP_F64_POW5: [13]u64 = [
+    1, 5, 25, 125, 625, 3125, 15625, 78125, 390625, 1953125, 9765625, 48828125, 244140625,
+]
 
 struct JpDecimal {
     digits: [800]u8,
@@ -212,15 +239,11 @@ fn jp_binary_as_decimal(mantissa: u64, power: i64) -> JpDecimal {
     let step: i64 = if power < 0 { 12 } else { 29 }
     while remaining > 0 {
         let bits = if remaining < step { remaining } else { step }
-        let mut factor: u64 = 1
-        if power < 0 {
-            let mut i: i64 = 0
-            while i < bits {
-                factor *= 5
-                i += 1
-            }
+        let factor: u64 = if power < 0 {
+            JP_F64_POW5[bits]
         } else {
-            factor = factor << builtin.lossy_to[u64](bits)
+            let one: u64 = 1
+            one << builtin.lossy_to[u64](bits)
         }
         let mut carry: u64 = 0
         let mut i: i64 = 0
@@ -256,6 +279,184 @@ fn jp_binary_as_decimal(mantissa: u64, power: i64) -> JpDecimal {
     }
     out.exponent = out.count - 1 + (if power < 0 { power } else { 0 })
     return out
+}
+
+@no_alloc
+@no_suspend
+@pure
+fn jp_signed_f64(value: f64, negative: bool) -> f64 {
+    let bits = builtin.bitcast[u64](value)
+    return builtin.bitcast[f64](if negative { bits | JP_F64_SIGN_BIT } else { bits })
+}
+
+@no_alloc
+@no_suspend
+@pure
+fn jp_clinger_fast_f64(mantissa: u64, exp10: i64, negative: bool) -> Option[f64] {
+    if mantissa == 0 {
+        return Some(jp_signed_f64(0.0, negative))
+    }
+    if mantissa > JP_F64_EXACT_INT {
+        return None
+    }
+    if exp10 >= -22 && exp10 <= 22 {
+        let value = builtin.lossy_to[f64](mantissa)
+        let scaled = if exp10 < 0 {
+            value / JP_F64_POW10[-exp10]
+        } else {
+            value * JP_F64_POW10[exp10]
+        }
+        return Some(jp_signed_f64(scaled, negative))
+    }
+    if exp10 > 22 && exp10 <= 37 {
+        let extra = exp10 - 22
+        let scale = JP_F64_POW10_U64[extra]
+        if mantissa <= JP_F64_EXACT_INT / scale {
+            let scaled = builtin.lossy_to[f64](mantissa * scale) * JP_F64_POW10[22]
+            return Some(jp_signed_f64(scaled, negative))
+        }
+    }
+    return None
+}
+
+@no_alloc
+@no_suspend
+@pure
+fn jp_estimate_f64_bits(dec: JpDecimal, decimal_exponent: i64) -> u64 {
+    let sig_len: i64 = if dec.count < 17 { dec.count } else { 17 }
+    let mut sig: u64 = 0
+    let mut i: i64 = 0
+    while i < sig_len {
+        sig = sig * 10 + builtin.lossy_to[u64](dec.digits[i] - JP_ASCII_ZERO)
+        i += 1
+    }
+    let mut val = builtin.lossy_to[f64](sig)
+    let mut q = decimal_exponent - (sig_len - 1)
+    if q > 0 {
+        if q >= 256 {
+            val = val * 1e256
+            q -= 256
+        }
+        if q >= 128 {
+            val = val * 1e128
+            q -= 128
+        }
+        if q >= 64 {
+            val = val * 1e64
+            q -= 64
+        }
+        if q >= 32 {
+            val = val * 1e32
+            q -= 32
+        }
+        if q >= 16 {
+            val = val * 1e16
+            q -= 16
+        }
+        if q > 0 {
+            val = val * JP_F64_POW10[q]
+        }
+    } else if q < 0 {
+        let mut nq = -q
+        if nq >= 256 {
+            val = val / 1e256
+            nq -= 256
+        }
+        if nq >= 128 {
+            val = val / 1e128
+            nq -= 128
+        }
+        if nq >= 64 {
+            val = val / 1e64
+            nq -= 64
+        }
+        if nq >= 32 {
+            val = val / 1e32
+            nq -= 32
+        }
+        if nq >= 16 {
+            val = val / 1e16
+            nq -= 16
+        }
+        if nq > 0 {
+            val = val / JP_F64_POW10[nq]
+        }
+    }
+    let bits = builtin.bitcast[u64](val)
+    return if bits > JP_F64_INFINITY_BITS { JP_F64_INFINITY_BITS } else { bits }
+}
+
+@no_alloc
+@no_suspend
+@pure
+fn jp_above_midpoint(dec: JpDecimal, trailing: bool, candidate: u64) -> bool {
+    let boundary = jp_binary_as_decimal(
+        2 * jp_f64_significand(candidate) + 1,
+        jp_f64_binary_power(candidate) - 1,
+    )
+    let mut order = dec.exponent - boundary.exponent
+    let mut i: i64 = 0
+    while order == 0 && (i < dec.count || i < boundary.count) {
+        let d_in: u8 = if i < dec.count { dec.digits[i] } else { JP_ASCII_ZERO }
+        let d_bound: u8 = if i < boundary.count { boundary.digits[i] } else { JP_ASCII_ZERO }
+        order = builtin.to[i64](d_in) - builtin.to[i64](d_bound)
+        i += 1
+    }
+    return order > 0 || (order == 0 && (trailing || (candidate & 1) != 0))
+}
+
+@no_alloc
+@no_suspend
+@pure
+fn jp_round_decimal_f64_bits(dec: JpDecimal, trailing: bool) -> u64 {
+    // Seed from a few-ULP binary64 estimate and bracket with exponential probing
+    // before running a tiny binary search over the tight interval.
+    let est = jp_estimate_f64_bits(dec, dec.exponent)
+    let cand = if est >= JP_F64_INFINITY_BITS { JP_F64_INFINITY_BITS - 1 } else { est }
+    let mut lo: u64 = 0
+    let mut hi: u64 = JP_F64_INFINITY_BITS
+    if jp_above_midpoint(dec, trailing, cand) {
+        lo = cand + 1
+        let mut step: u64 = 1
+        while lo < hi {
+            let remaining = hi - lo
+            let delta = if step < remaining { step } else { remaining }
+            let probe = lo + delta - 1
+            if jp_above_midpoint(dec, trailing, probe) {
+                lo = probe + 1
+                if step < hi - lo {
+                    step = step * 2
+                }
+            } else {
+                hi = probe
+                break
+            }
+        }
+    } else {
+        hi = cand
+        let mut step: u64 = 1
+        while lo < hi {
+            let probe = if hi >= step { hi - step } else { 0 }
+            if jp_above_midpoint(dec, trailing, probe) {
+                lo = probe + 1
+                break
+            } else {
+                hi = probe
+                if step < hi {
+                    step = step * 2
+                }
+            }
+        }
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if jp_above_midpoint(dec, trailing, mid) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
 }
 
 @no_alloc
@@ -318,45 +519,41 @@ fn jp_parse_f64_slice(slice: []u8) -> Result[f64, JsonProjectErr] {
         }
     }
 
-    let mut bits: u64 = 0
-    if dec.count != 0 {
-        let decimal_exponent = offset + exponent
-        if decimal_exponent > 308 {
-            return Err(JsonProjectErr.InvalidNumber)
+    while dec.count > 0 && dec.digits[dec.count - 1] == JP_ASCII_ZERO {
+        dec.count -= 1
+    }
+
+    if dec.count == 0 {
+        return Ok(jp_signed_f64(0.0, negative))
+    }
+
+    let decimal_exponent = offset + exponent
+    if decimal_exponent > 308 {
+        return Err(JsonProjectErr.InvalidNumber)
+    }
+    if decimal_exponent < -324 {
+        return Ok(jp_signed_f64(0.0, negative))
+    }
+
+    if !trailing && dec.count <= 16 {
+        let mut mantissa: u64 = 0
+        let mut i: i64 = 0
+        while i < dec.count {
+            mantissa = mantissa * 10 + builtin.lossy_to[u64](dec.digits[i] - JP_ASCII_ZERO)
+            i += 1
         }
-        if decimal_exponent >= -324 {
-            dec.exponent = decimal_exponent
-            let mut hi = JP_F64_INFINITY_BITS
-            // Compare against each candidate's exact upper midpoint; ties round to even.
-            while bits < hi {
-                let mid = bits + (hi - bits) / 2
-                let boundary = jp_binary_as_decimal(
-                    2 * jp_f64_significand(mid) + 1,
-                    jp_f64_binary_power(mid) - 1,
-                )
-                let mut order = dec.exponent - boundary.exponent
-                let mut i: i64 = 0
-                while order == 0 && (i < dec.count || i < boundary.count) {
-                    let d_in: u8 = if i < dec.count { dec.digits[i] } else { JP_ASCII_ZERO }
-                    let d_bound: u8 = if i < boundary.count { boundary.digits[i] } else { JP_ASCII_ZERO }
-                    order = builtin.to[i64](d_in) - builtin.to[i64](d_bound)
-                    i += 1
-                }
-                if order > 0 || (order == 0 && (trailing || (mid & 1) != 0)) {
-                    bits = mid + 1
-                } else {
-                    hi = mid
-                }
-            }
-            if bits >= JP_F64_INFINITY_BITS {
-                return Err(JsonProjectErr.InvalidNumber)
-            }
+        let exp10 = decimal_exponent - (dec.count - 1)
+        if let Some(fast) = jp_clinger_fast_f64(mantissa, exp10, negative) {
+            return Ok(fast)
         }
     }
-    if negative {
-        bits = bits | JP_F64_SIGN_BIT
+
+    dec.exponent = decimal_exponent
+    let bits = jp_round_decimal_f64_bits(dec, trailing)
+    if bits >= JP_F64_INFINITY_BITS {
+        return Err(JsonProjectErr.InvalidNumber)
     }
-    return Ok(builtin.bitcast[f64](bits))
+    return Ok(builtin.bitcast[f64](if negative { bits | JP_F64_SIGN_BIT } else { bits }))
 }
 
 pub struct JsonSliceState {
@@ -958,10 +1155,83 @@ impl JsonSliceCursor {
     @no_suspend
     pub fn read_f64(mut self) -> Result[f64, JsonProjectErr] {
         let start = self.begin_value()?
+        let n = self.input.len()
         let first = self.input[start]
-        if first != 45 && !jp_is_digit(first) {
+        let negative = first == 45
+        let mut p = if negative { start + 1 } else { start }
+        if p >= n || !jp_is_digit(self.input[p]) {
+            if negative { return Err(JsonProjectErr.InvalidNumber) }
             return Err(JsonProjectErr.TypeMismatch)
         }
+
+        let mut mantissa: u64 = 0
+        let mut fallback = false
+        if self.input[p] == JP_ASCII_ZERO {
+            p += 1
+            if p < n && jp_is_digit(self.input[p]) {
+                return Err(JsonProjectErr.InvalidNumber)
+            }
+        } else {
+            while p < n && jp_is_digit(self.input[p]) {
+                if mantissa > JP_F64_EXACT_INT / 10 {
+                    fallback = true
+                    break
+                }
+                mantissa = mantissa * 10 + builtin.lossy_to[u64](self.input[p] - JP_ASCII_ZERO)
+                p += 1
+            }
+        }
+
+        let mut exponent: i64 = 0
+        if !fallback && p < n && self.input[p] == 46 {
+            p += 1
+            let frac_start = p
+            if p >= n || !jp_is_digit(self.input[p]) {
+                return Err(JsonProjectErr.InvalidNumber)
+            }
+            while p < n && jp_is_digit(self.input[p]) {
+                if mantissa > JP_F64_EXACT_INT / 10 {
+                    fallback = true
+                    break
+                }
+                mantissa = mantissa * 10 + builtin.lossy_to[u64](self.input[p] - JP_ASCII_ZERO)
+                p += 1
+            }
+            exponent = frac_start - p
+        }
+
+        if !fallback && p < n && (self.input[p] == 101 || self.input[p] == 69) {
+            p += 1
+            let mut exp_minus = false
+            if p < n && (self.input[p] == 45 || self.input[p] == 43) {
+                exp_minus = self.input[p] == 45
+                p += 1
+            }
+            if p >= n || !jp_is_digit(self.input[p]) {
+                return Err(JsonProjectErr.InvalidNumber)
+            }
+            let mut power: i64 = 0
+            while p < n && jp_is_digit(self.input[p]) {
+                if power > 22 - exponent {
+                    fallback = true
+                    break
+                }
+                power = power * 10 + builtin.to[i64](self.input[p] - JP_ASCII_ZERO)
+                p += 1
+            }
+            exponent += if exp_minus { -power } else { power }
+        }
+
+        if !fallback {
+            if !jp_is_delim(self.byte_at(p)) {
+                return Err(JsonProjectErr.InvalidNumber)
+            }
+            if let Some(fast) = jp_clinger_fast_f64(mantissa, exponent, negative) {
+                self.finish_value(p)
+                return Ok(fast)
+            }
+        }
+
         let end_pos = self.scan_number_at(start)?
         let value = jp_parse_f64_slice(self.input[start..end_pos])?
         self.finish_value(end_pos)
