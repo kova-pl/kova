@@ -470,7 +470,6 @@ static void raise_trap_info(keel_trap_info_t info, char* owned_message) {
     keel_isolation_state_t* state = current_isolation_state();
     keel_fatal_trap_summary_t summary = {0};
     if (state->in_trap_handler || state->unwinding_trap) {
-        free(owned_message);
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
         if (keel_debug_crash_output_requested())
             capture_trap_summary(&summary, info.kind, info.holding_shared_lock);
