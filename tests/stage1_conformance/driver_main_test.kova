@@ -75,7 +75,7 @@ fn main_test_compile(plan: DriverCommandPlan, project: i64, index: i64, compiler
         else if option.name == "-o" { arguments.push("-o"); arguments.push(option.value) }
         else { arguments.push(option.name + "=" + option.value) }
     }
-    if plan.command == "run" { arguments.push("--"); for argument in plan.program_args { arguments.push(argument) } }
+    if plan.command == "run" || (plan.command == "test" && !plan.program_args.is_empty()) { arguments.push("--"); for argument in plan.program_args { arguments.push(argument) } }
     let output = main_test_capture_command(compiler, arguments, 4194304, 120000) catch { return 2 }
     defer output.drop(); if output.timed_out || output.signaled { return 2 }
     print_str(output.stdout_str() catch { return 2 })
@@ -255,6 +255,9 @@ fn main_test_dispatch(driver: MainTestDriver, root: String) {
     main_test_expect(driver, "", [file], 0, "compile:build", "")
     main_test_expect(driver, "", ["check", file, "--watch-once"], 0, "special:check", "")
     main_test_expect(driver, "", ["test", file, "--json"], 0, "special:test", "")
+    main_test_expect(driver, "", ["test", file, "--json", "--", "case_a"], 0, "special:test", "")
+    main_test_expect(driver, "", ["test", file, "--", "case_a", "--json", "", "two words"], 0, "compile:test\narg:case_a\narg:--json\narg:\narg:two words\n", "")
+    main_test_expect(driver, "", ["test", file, root + "/extra.kova", "--", "case_a"], 2, "", "one source")
     main_test_expect(driver, "", ["run", file, "--", "--help", "", "two words"], 0, "arg:--help\narg:\narg:two words\n", "")
     main_test_ok(driver_tool_write(file, "fn main() {} // exit=23\n"))
     main_test_expect(driver, "", ["run", file], 23, "compile:run", "")
@@ -285,6 +288,12 @@ fn main_test_live(driver: MainTestDriver, root: String) {
     let tests = root + "/live_test.kova"
     main_test_ok(driver_tool_write(tests, "test \"ok\" { assert_eq(2 + 2, 4) }\n"))
     main_test_expect(driver, "", ["test", tests], 0, "[PASS] ok", "")
+    main_test_ok(driver_tool_write(tests, "import std.os.{args}\ntest \"argv\" { let argv = args(); defer argv.drop(); assert_eq(argv.len(), 5); assert_msg(argv.index_get(1) == \"case_a\" && argv.index_get(2) == \"--json\" && argv.index_get(3) == \"\" && argv.index_get(4) == \"two words\", \"test argv preserved\") }\n"))
+    main_test_expect(driver, "", ["test", tests, "--", "case_a", "--json", "", "two words"], 0, "[PASS] argv", "")
+    main_test_ok(driver_tool_write(tests, "import std.os.{args}\ntest \"json_no_driver_args\" { let argv = args(); defer argv.drop(); assert_eq(argv.len(), 1) }\n"))
+    main_test_expect(driver, "", ["test", tests, "--json"], 0, "\"success\":true", "")
+    main_test_ok(driver_tool_write(tests, "import std.os.{args}\ntest \"json_forwarded_args\" { let argv = args(); defer argv.drop(); assert_eq(argv.len(), 3); assert_msg(argv.index_get(1) == \"case_a\" && argv.index_get(2) == \"two words\", \"json test argv preserved\") }\n"))
+    main_test_expect(driver, "", ["test", tests, "--json", "--", "case_a", "two words"], 0, "\"success\":true", "")
     main_test_ok(driver_tool_write(tests, "test \"fails\" { assert_eq(2 + 2, 5) }\n"))
     let failed = main_test_call(driver, "", ["test", tests]); defer failed.drop(); assert_eq(failed.exit_code, 1)
     main_test_ok(driver_tool_write(file, "fn main() { let x: i64 = \"bad\" }\n"))
