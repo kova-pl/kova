@@ -306,8 +306,8 @@ fn f() {
 """)
         self.assertIn("E0709", self.diagnostic_codes(source))
 
-    def test_array_transfer_overlapping_and_distinct(self):
-        self.assert_drops("""
+    def test_array_transfer_is_rejected(self):
+        source = self.source("array_transfer.kova", self.RESOURCE + """
 fn transfer(i: i64) {
     let mut items: [2]Ticket = [Ticket { n: 1 }, Ticket { n: 2 }]
     items[0] = move items[0]
@@ -315,10 +315,13 @@ fn transfer(i: i64) {
     println("0")
 }
 fn main() { transfer(0); transfer(1) }
-""", [0, 2, 1, 1, 0, 2])
+""")
+        result = self.invoke(["check", source, "--format=json"])
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("moving an array element is unsupported", result.stdout + result.stderr)
 
-    def test_result_array_transfer_overlapping_and_distinct(self):
-        self.assert_drops("""
+    def test_result_array_transfer_is_rejected(self):
+        source = self.source("result_array_transfer.kova", self.RESOURCE + """
 fn transfer(i: i64) {
     let mut items: [2]Result[Ticket, i64] = [Ok(Ticket { n: 1 }), Ok(Ticket { n: 2 })]
     items[0] = move items[0]
@@ -326,7 +329,10 @@ fn transfer(i: i64) {
     println("0")
 }
 fn main() { transfer(0); transfer(1) }
-""", [0, 2, 1, 1, 0, 2])
+""")
+        result = self.invoke(["check", source, "--format=json"])
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("moving an array element is unsupported", result.stdout + result.stderr)
 
     def test_guarded_partial_match_rejected(self):
         source = self.source("siblings.kova", self.RESOURCE + """
