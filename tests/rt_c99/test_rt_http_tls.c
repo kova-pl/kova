@@ -1577,7 +1577,7 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
     // Leave scheduling slack around Darwin's small-buffer TLS backpressure
     // while keeping the paced transfer longer than twice the idle window.
     const int64_t expected_total = (int64_t)(head_len + body_size);
-    const uint64_t idle_ns = 250 * 1000000ULL;
+    const uint64_t idle_ns = 500 * 1000000ULL;
     char* body = malloc(body_size);
     require(body != NULL, "allocate TLS partial-write body");
     memset(body, 't', body_size);
@@ -1598,7 +1598,7 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
         // record, which couples the reader to the writer's backpressure.
         .read_chunk = 8192,
         .initial_delay_us = 0,
-        .step_delay_us = 25000,
+        .step_delay_us = 35000,
         .sleep_every_reads = 16,
         .stall_only = false,
         .expected_head = head,
