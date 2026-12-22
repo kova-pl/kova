@@ -662,6 +662,7 @@ fn fetch_write_named_lock(root: String, name: String, lock: FetchLock) -> Result
 struct FetchState {
     root: String, cache: String, global: bool, options: FetchOptions, prior: FetchLock,
     result: FetchLock, sources: DomainVec[DependencySource], visiting: DomainVec[String], selected: DomainVec[String], links: DomainVec[ManifestEntry],
+    solver_requirements: DomainVec[solver.SolverRequirement], solver_candidates: DomainVec[solver.SolverCandidate],
     load_manifest: Option[fn(String) -> Result[FetchManifest, String]] = None,
 }
 pub struct LoadedDependencySources { manifest: DomainBuildManifest, sources: DomainVec[DependencySource], }
@@ -673,7 +674,9 @@ pub fn loaded_dependency_sources_destroy(value: LoadedDependencySources) {
 }
 fn fetch_state_destroy(state: FetchState) {
     let result = state.result; let sources = state.sources; let visiting = state.visiting; let selected = state.selected; let links = state.links
-    links.drop(); fetch_lock_destroy(result); dependency_sources_destroy(sources); visiting.drop(); selected.drop()
+    let requirements = state.solver_requirements; let candidates = state.solver_candidates
+    links.drop(); fetch_lock_destroy(result); dependency_sources_destroy(sources); visiting.drop(); selected.drop(); requirements.drop()
+    let mut i = 0; while i < candidates.len() { candidates.index_get(i).dependencies.drop(); i += 1 }; candidates.drop()
 }
 fn fetch_state(root: String, options: FetchOptions, prior: FetchLock) -> Result[FetchState, String] {
     return fetch_state_for_os(root, options, prior, fetch_host_os())
@@ -689,7 +692,8 @@ fn fetch_state_for_os(root: String, options: FetchOptions, prior: FetchLock, hos
         selected.path
     } else { build_cache_root_path(host_path_join(root, ".kova-cache"))? }
     return Ok(FetchState { root: root, cache: cache, global: global, options: options, prior: prior,
-        result: FetchLock { entries: DomainVec[FetchLockEntry].new() }, sources: DomainVec[DependencySource].new(), visiting: DomainVec[String].new(), selected: DomainVec[String].new(), links: DomainVec[ManifestEntry].new() })
+        result: FetchLock { entries: DomainVec[FetchLockEntry].new() }, sources: DomainVec[DependencySource].new(), visiting: DomainVec[String].new(), selected: DomainVec[String].new(), links: DomainVec[ManifestEntry].new(),
+        solver_requirements: DomainVec[solver.SolverRequirement].new(), solver_candidates: DomainVec[solver.SolverCandidate].new() })
 }
 fn fetch_open_directory(path: String) -> Result[BuildCacheFs, String] {
     let opened = BuildCacheFs.open(path) catch {
@@ -878,18 +882,61 @@ fn fetch_requester(manifest: DomainBuildManifest, dep: DomainDependency) -> Stri
     return manifest.name + "@" + manifest.version + " (" + requested + ")"
 }
 
-fn fetch_solver_select(package: String, required: String, candidate_version: String) -> Result[String, String] {
-    let requirements = DomainVec[solver.SolverRequirement].new(); defer requirements.drop()
-    let candidates = DomainVec[solver.SolverCandidate].new(); defer candidates.drop()
-    let range = if required == "" { ">=0.0.0" } else { required }
-    requirements.push(solver.solver_requirement(package, range)?)
+fn fetch_solver_add_requirement(state: FetchState, dep: DomainDependency) -> Result[void, String] {
+    let range = if dep.version == "" { ">=0.0.0" } else { dep.version }
+    state.solver_requirements.push(solver.solver_requirement(dep.package, range)?)
+    return Ok(void)
+}
+fn fetch_solver_add_candidate(state: FetchState, manifest: DomainBuildManifest) -> Result[void, String] {
+    let mut i = 0
+    while i < state.solver_candidates.len() {
+        let prior = state.solver_candidates.index_get(i)
+        if prior.package == manifest.name && prior.version.to_string() == manifest.version { return Ok(void) }
+        i += 1
+    }
     let dependencies = DomainVec[solver.SolverRequirement].new()
-    let candidate = solver.solver_candidate(package, candidate_version, dependencies)?
-    candidates.push(candidate)
-    let result = solver.solver_resolve(solver.SolverInput { requirements: requirements, candidates: candidates })?
-    let selected = result.selections.index_get(0).version.to_string()
-    solver.solver_result_destroy(result)
-    return Ok(selected)
+    let groups = [manifest.deps, manifest.build_deps, manifest.dev_deps]
+    for items in groups {
+        for dep in items {
+            let range = if dep.version == "" { ">=0.0.0" } else { dep.version }
+            dependencies.push(solver.solver_requirement(dep.package, range)?)
+        }
+    }
+    state.solver_candidates.push(solver.solver_candidate(manifest.name, manifest.version, dependencies)?)
+    return Ok(void)
+}
+fn fetch_solver_selected(result: solver.SolverResult, package: String) -> Option[String] {
+    for selection in result.selections {
+        if selection.package == package { return Some(selection.version.to_string()) }
+    }
+    return None
+}
+fn fetch_solver_apply(state: FetchState) -> Result[void, String] {
+    let solved = solver.solver_resolve(solver.SolverInput {
+        requirements: state.solver_requirements, candidates: state.solver_candidates })?
+    let result = solved
+    defer solver.solver_result_destroy(result)
+    let mut i = 0
+    while i < state.result.entries.len() {
+        let mut entry = state.result.entries.index_get(i)
+        let Some(version) = fetch_solver_selected(result, entry.name) else { return Err("solver omitted package " + entry.name) }
+        entry.version = version
+        let mut j = 0
+        while j < entry.dependencies.len() {
+            let dep = entry.dependencies.index_get(j); let mut k = 0
+            while k < state.sources.len() {
+                let source = state.sources.index_get(k)
+                if source.importer == entry.name && source.alias == dep.name {
+                    let Some(selected) = fetch_solver_selected(result, source.package) else { return Err("solver omitted package " + source.package) }
+                    entry.dependencies.set(j, ManifestEntry { name: dep.name, value: selected }); break
+                }
+                k += 1
+            }
+            j += 1
+        }
+        state.result.entries.set(i, entry); i += 1
+    }
+    return Ok(void)
 }
 
 fn fetch_materialize_one(state: FetchState, declaring: String, domain: DomainBuildManifest, importer: DomainBuildManifest,
@@ -938,13 +985,13 @@ fn fetch_materialize_one(state: FetchState, declaring: String, domain: DomainBui
     defer nested_sources.drop(); let mut package_owned = true; defer { if package_owned { domain_manifest_release(package) } }
     if package.name != dep.package || (dep.fingerprint != 0 && package.fingerprint != dep.fingerprint) {
         return Err("package identity or version mismatch for " + dep.alias) }
-    let version = fetch_solver_select(dep.package, dep.version, package.version)?
-    let compatible = version == package.version
+    fetch_solver_add_candidate(state, package)?
+    let compatible = fetch_version_matches(dep.version, package.version)
     let mut i = 0
     while i < state.visiting.len() { if state.visiting.index_get(i) == source { return Err("cyclic dependency at " + source) }; i += 1 }
     if package.name == domain.name {
-        return Err(if domain.version != version {
-            fetch_version_conflict(package.name, domain.version, domain.name + " (project root)", version, requester)
+        return Err(if domain.version != package.version {
+            fetch_version_conflict(package.name, domain.version, domain.name + " (project root)", package.version, requester)
         } else { "conflicting dependency selections for " + package.name })
     }
     entry.version = package.version; entry.fingerprint = package.fingerprint; entry.links_native = package.links_native
@@ -956,10 +1003,10 @@ fn fetch_materialize_one(state: FetchState, declaring: String, domain: DomainBui
     i = 0; let mut selected = -1
     while i < state.result.entries.len() { let prior = state.result.entries.index_get(i)
         if prior.name == entry.name {
-            if prior.version != version {
+            if prior.version != package.version {
                 for original in state.sources {
                     if original.package == prior.name {
-                        return Err(fetch_version_conflict(entry.name, prior.version, original.requester, version, requester))
+                        return Err(fetch_version_conflict(entry.name, prior.version, original.requester, package.version, requester))
                     }
                 }
             }
@@ -992,6 +1039,7 @@ fn fetch_visit_in_domain(state: FetchState, root: String, manifest: DomainBuildM
         let items = if group == 0 { manifest.deps } else if group == 1 { manifest.build_deps } else { manifest.dev_deps }
         let label = if group == 0 { "deps" } else if group == 1 { "build_deps" } else { "dev_deps" }; let mut i = 0
         while i < items.len() { let dep = items.index_get(i)
+            fetch_solver_add_requirement(state, dep)?
             let version = fetch_materialize_one(state, root, domain, manifest, git_root, dep, sources, label)?
             let mut found = false; let mut j = 0
             while j < deps.len() { let prior = deps.index_get(j)
@@ -1028,7 +1076,7 @@ pub fn fetch_dependencies(project: String, options: FetchOptions) -> Result[void
     let root = fetch_project(project)?; let prior = fetch_prior(root)?; defer fetch_lock_destroy(prior)
     let parsed = fetch_read_manifest(root)?; defer fetch_manifest_destroy(parsed)
     let state = fetch_state(root, options, prior)?; defer fetch_state_destroy(state)
-    let deps = fetch_visit(state, root, parsed.manifest, parsed.git_sources, "")?; deps.drop()
+    let deps = fetch_visit(state, root, parsed.manifest, parsed.git_sources, "")?; deps.drop(); fetch_solver_apply(state)?
     if !options.offline {
         let next = serialize_fetch_lock(state.result); let fs = BuildCacheFs.open(root) catch { return Err("cannot open project directory") }; defer fs.destroy()
         let previous = if fs.is_file("kova.lock") { fetch_read_text(fs, "kova.lock", 16777216)? } else { "" }
@@ -1049,6 +1097,6 @@ pub fn load_dependency_sources(project: String) -> Result[LoadedDependencySource
     let mut transfer = false
     defer { let result = state.result; let visiting = state.visiting; let selected = state.selected; let links = state.links
         links.drop(); fetch_lock_destroy(result); visiting.drop(); selected.drop(); if !transfer { dependency_sources_destroy(state.sources) } }
-    let deps = fetch_visit(state, root, manifest, selections, "")?; deps.drop()
+    let deps = fetch_visit(state, root, manifest, selections, "")?; deps.drop(); fetch_solver_apply(state)?
     success = true; transfer = true; return Ok(LoadedDependencySources { manifest: manifest, sources: state.sources })
 }
