@@ -1,3 +1,4 @@
+# verify_cmd: python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && python3 -m unittest tests/tooling/test_arch_ratchet.py tests/cli/test_r22_tls_sansio.py && git diff --check
 # Keep the tracked output in a subdirectory so the Ninja phony target can
 # share the public executable's basename without generating legacy aliases.
 set(_kova_obs_copy)
