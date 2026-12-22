@@ -88,4 +88,3 @@ fn main() -> i64 { return builtin.offset_of[Bytes](data) }
         self.check_rejected("builtin.sizeof[i64]()", "builtin.sizeof must fail")
         self.check_rejected("alignof[i64]()", "bare alignof must fail")
         self.check_rejected("builtin.alignof[i64]()", "builtin.alignof must fail")
-
