@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shlex
 from pathlib import Path
 import shutil
 import subprocess
@@ -20,6 +21,7 @@ except ImportError:
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
 sys.path.insert(0, str(WORKFLOWS.parents[1] / "scripts"))
 import ci_cache_helper
+import fetch_toolchain_sdk
 
 DRAFT_PR_GUARD = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
 MAIN_REF = "github.ref == 'refs/heads/main'"
@@ -142,6 +144,35 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertIn("--github-env", runs["Fetch the pinned Clang host tools"])
                 self.assertIn("--github-env", runs["Fetch the pinned Linux toolchain SDK"])
                 self.assertNotIn("llvm-config", runs["Fetch the pinned Linux toolchain SDK"])
+
+    def test_ci_toolchain_fetch_commands_parse_with_fetch_toolchain_sdk(self):
+        workflow_text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        lines = workflow_text.splitlines()
+        commands = []
+        index = 0
+        while index < len(lines):
+            line = lines[index]
+            if "scripts/fetch_toolchain_sdk.py" not in line:
+                index += 1
+                continue
+            command = line.split("scripts/fetch_toolchain_sdk.py", 1)[1]
+            while command.rstrip().endswith("\\") and index + 1 < len(lines):
+                command = command.rstrip()[:-1] + " " + lines[index + 1].strip()
+                index += 1
+            commands.append(command)
+            index += 1
+
+        self.assertGreaterEqual(len(commands), 4)
+        parser = fetch_toolchain_sdk.build_parser()
+        for command in commands:
+            with self.subTest(command=command):
+                arguments = shlex.split(command)
+                arguments = [
+                    "linux-x86_64" if argument == "$HOST_TOOLS_TARGET" else argument
+                    for argument in arguments
+                ]
+                parsed = parser.parse_args(arguments)
+                self.assertIsNotNone(parsed.target)
 
     def test_linux_dependency_fallback_supports_root_containers(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
