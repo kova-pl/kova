@@ -374,9 +374,17 @@ fn wrap(b: Win64Body, dst: Win64Slot, kind: u32, v: Win64Slot) -> Result[void, D
     let sp = reg_rsp()
     c.mov_ri64(reg_rax(), 0)
     for i in 0..((dst.size + 7) / 8) { c.store_mem(reg_rax(), sp, dst.off + i * 8, 8) }
-    if kind == CBPIR_WRAP_NONE { return Ok(void) }
+    if kind == CBPIR_WRAP_NONE {
+        if b.cur.niche_opt(dst.tid) {
+            let t = b.cur.type_row(dst.tid)?
+            let Some(probe) = b.cur.niche_probe(t.first)? else { return Err(DirectError.Fallback("missing option niche")) }
+            c.mov_ri64(reg_rax(), builtin.bitcast[u64](probe.2))
+            c.store_mem(reg_rax(), sp, dst.off + probe.0, probe.1)
+        }
+        return Ok(void)
+    }
     let err = kind == CBPIR_WRAP_ERR
-    if !err && !b.cur.nullable_opt(dst.tid) {
+    if !err && !b.cur.nullable_opt(dst.tid) && !b.cur.niche_opt(dst.tid) {
         c.mov_ri64(reg_rax(), 1)
         c.store_mem(reg_rax(), sp, dst.off, 1)
     }
@@ -714,8 +722,15 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         let t = cur.type_row(v.tid)?
         let yes = c.new_label()
         let end = c.new_label()
-        c.load_mem(a, sp, v.off, if cur.nullable_opt(v.tid) { 8 } else { 1 }, false)
-        c.cmp_ri(a, 0, 64)
+        if cur.niche_opt(v.tid) {
+            let vt = cur.type_row(v.tid)?
+            let Some(probe) = cur.niche_probe(vt.first)? else { return Err(DirectError.Fallback("missing option niche")) }
+            c.load_mem(a, sp, v.off + probe.0, probe.1, false)
+            c.cmp_ri(a, probe.2, 64)
+        } else {
+            c.load_mem(a, sp, v.off, if cur.nullable_opt(v.tid) { 8 } else { 1 }, false)
+            c.cmp_ri(a, 0, 64)
+        }
         c.jcc_label(X64Cond.Ne, yes)
         let mut err = home(cur, CBPIR_NONE, 0)?
         if t.kind == CBPIR_TY_RES {
