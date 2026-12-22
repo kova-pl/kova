@@ -197,6 +197,21 @@ fn hdrv_has_method(hir: TypedHir, owner_tid: TypeId, name: String) -> bool {
     return false
 }
 
+fn hdrv_method_is_valid(hir: TypedHir, owner_tid: TypeId, name: String) -> bool {
+    let mut i: i64 = 0
+    while i < hir.funcs.len() {
+        let f = hir.funcs.index_get(i)
+        if f.owner_type_id == owner_tid && str_eq(hir.pool.sym_text(f.name_sym), name) {
+            if f.param_len != 1 { return false }
+            let first_param = hir.params.index_get(hir_i64(f.param_start))
+            if !first_param.is_self || first_param.is_mut || first_param.is_move { return false }
+            return hir.pool.type_row(f.ret_type).kind == HIR_TY_STRING
+        }
+        i += 1
+    }
+    return false
+}
+
 fn hdrv_validate_method(hir: TypedHir, owner_tid: TypeId, name: String, span: AstSpan) -> bool {
     let mut i: i64 = 0
     while i < hir.funcs.len() {
@@ -753,14 +768,18 @@ fn hdrv_emit_error_struct(hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef,
         let row = hir.pool.type_row(field.type_id)
         if row.kind == HIR_TY_STRING {
             code_expr = "self.kind"
-        } else if hdrv_has_method(hir, field.type_id, "error_code") {
-            if !hdrv_validate_method(hir, field.type_id, "error_code", td.span) { return }
+        } else if hdrv_method_is_valid(hir, field.type_id, "error_code") {
             code_expr = "self.kind.error_code()"
-        } else if hdrv_has_method(hir, field.type_id, "to_string") {
-            if !hdrv_validate_method(hir, field.type_id, "to_string", td.span) { return }
+        } else if hdrv_method_is_valid(hir, field.type_id, "to_string") {
             code_expr = "self.kind.to_string()"
         } else {
-            hir.diags.error("E0827", td.span, "@derive(Error) requires `kind` to implement ErrorDisplay or Display")
+            if hdrv_has_method(hir, field.type_id, "error_code") {
+                hdrv_validate_method(hir, field.type_id, "error_code", td.span)
+            } else if hdrv_has_method(hir, field.type_id, "to_string") {
+                hdrv_validate_method(hir, field.type_id, "to_string", td.span)
+            } else {
+                hir.diags.error("E0827", td.span, "@derive(Error) requires `kind` to implement ErrorDisplay or Display")
+            }
             return
         }
     } else {
@@ -773,7 +792,9 @@ fn hdrv_emit_error_struct(hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef,
 
     if let Some(status) = hdrv_find_struct_field(hir, td, "status") {
         let status_row = hir.pool.type_row(status.type_id)
-        if status_row.kind != HIR_TY_STRUCT && status_row.kind != HIR_TY_ENUM || hir.pool.sym_text(status_row.name_sym) != "ErrorStatus" {
+        if (status_row.kind != HIR_TY_STRUCT && status_row.kind != HIR_TY_ENUM) ||
+           hir.pool.sym_text(status_row.pkg_sym) != "std.err" ||
+           hir.pool.sym_text(status_row.name_sym) != "ErrorStatus" {
             hir.diags.error("E0827", td.span, "@derive(Error) requires `status: ErrorStatus`")
             return
         }
