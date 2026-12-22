@@ -397,6 +397,9 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
             ctx->wait_op = (keel_wait_op_t){0};
             ctx->wait_node = (keel_carrier_wait_node_t){0};
         }
+        if (!passthrough) {
+            ctx->isolation.isolation_top = g->prev_ctx_isolation_top;
+        }
         if (g->added_lock_depth > 0) {
             ctx->ctx_frame.shared_write_lock_depth -= g->added_lock_depth;
             g->added_lock_depth = 0;
