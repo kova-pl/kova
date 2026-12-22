@@ -268,12 +268,12 @@ class R38LinkArgsTests(unittest.TestCase):
 
     def test_macos_sidecar_commands_protect_paths_and_keep_naming(self) -> None:
         expected = {
-            "macos_dash": "OK:.dSYM||-o\t./-foo.dSYM\t./-foo||-S\t--\t./-foo",
-            "macos_at": "OK:.dSYM||-o\t./@foo.dSYM\t./@foo||-S\t--\t./@foo",
-            "macos_dotslash_dash": "OK:.dSYM||-o\t./-foo.dSYM\t./-foo||-S\t--\t./-foo",
-            "macos_abs_dash": "OK:.dSYM||-o\t/tmp/out/-foo.dSYM\t/tmp/out/-foo||-S\t--\t/tmp/out/-foo",
-            "macos_abs_normal": "OK:.dSYM||-o\t/tmp/out/app.dSYM\t/tmp/out/app||-S\t--\t/tmp/out/app",
-            "darwin_dash": "OK:.dSYM||-o\t./-foo.dSYM\t./-foo||-S\t--\t./-foo",
+            "macos_dash": "OK:.dSYM||-o\t./-foo.dSYM\t./-foo||-S\t-\t./-foo",
+            "macos_at": "OK:.dSYM||-o\t./@foo.dSYM\t./@foo||-S\t-\t./@foo",
+            "macos_dotslash_dash": "OK:.dSYM||-o\t./-foo.dSYM\t./-foo||-S\t-\t./-foo",
+            "macos_abs_dash": "OK:.dSYM||-o\t/tmp/out/-foo.dSYM\t/tmp/out/-foo||-S\t-\t/tmp/out/-foo",
+            "macos_abs_normal": "OK:.dSYM||-o\t/tmp/out/app.dSYM\t/tmp/out/app||-S\t-\t/tmp/out/app",
+            "darwin_dash": "OK:.dSYM||-o\t./-foo.dSYM\t./-foo||-S\t-\t./-foo",
         }
         for key, want in expected.items():
             self.assertEqual(self.sidecars.get(key), want, f"macOS sidecar command mismatch for {key}")
@@ -317,6 +317,7 @@ class R38LinkArgsTests(unittest.TestCase):
             abs_target = str(work / "-abs-out")
             cases = [
                 ("-foo", "./-foo"),
+                ("@foo", "./@foo"),
                 ("./-foo", "./-foo"),
                 (abs_target, abs_target),
             ]
@@ -349,8 +350,40 @@ class R38LinkArgsTests(unittest.TestCase):
                     )
                     self.assertEqual(
                         records[1]["argv"],
-                        ["-S", "--", safe_target],
+                        ["-S", "-", safe_target],
                     )
+
+    def test_macos_sidecar_exec_uses_strip_fallback(self) -> None:
+        if sys.platform != "darwin":
+            self.skipTest("Apple strip fallback test runs on macOS")
+        with tempfile.TemporaryDirectory(prefix="kova-r38-strip-fallback-") as td:
+            work = Path(td).resolve()
+            tools_dir = work / "tools"
+            tools_dir.mkdir()
+            log_file = work / "invocations.jsonl"
+            mock_script = (
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                f"with open({str(log_file)!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps({'tool': os.path.basename(sys.argv[0]), 'argv': sys.argv[1:]}) + '\\n')\n"
+            )
+            for name in ("dsymutil", "strip"):
+                tool_path = tools_dir / name
+                tool_path.write_text(mock_script, encoding="utf-8")
+                tool_path.chmod(tool_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            result = subprocess.run(
+                [str(self.harness)],
+                cwd=work,
+                env=dict(self.build_env, KEEL_LLVM_TOOLS_DIR=str(tools_dir), R38_SIDECAR_TARGET="@foo"),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, f"strip fallback failed: {result.stdout}\n{result.stderr}")
+            records = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual([record["tool"] for record in records], ["dsymutil", "strip"])
+            self.assertEqual(records[1]["argv"], ["-S", "-", "./@foo"])
 
     def test_real_elf_sidecar_with_leading_dash_names(self) -> None:
         if sys.platform != "linux":
@@ -361,6 +394,7 @@ class R38LinkArgsTests(unittest.TestCase):
             work = Path(td).resolve()
             targets = [
                 ("-foo", work / "-foo", work / "-foo.debug"),
+                ("@foo", work / "@foo", work / "@foo.debug"),
                 ("./-bar", work / "-bar", work / "-bar.debug"),
                 (str(work / "-abs-baz"), work / "-abs-baz", work / "-abs-baz.debug"),
             ]
