@@ -1,3 +1,4 @@
+//! verify_cmd: python3 -m unittest tests/web_kova/test_kov_333_action_fingerprint.py && kova test tests/r37_b/f3_f4_f8_ownership_arena.kova
 //! Pass 4 for `kova_hir`: CFG lowering + `hir_facts.lifetime_flow.check_live_loans`,
 //! `@unique` affine move-flow, `once fn` linearity, `CALLBACK_ARGUMENT_LOAN`
 //! exclusivity (incl. `Field.read`/`borrow` and `mut` args), drop/defer/errdefer
@@ -1134,9 +1135,10 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
                     if is_unique_field_move {
                         let mut states = bs.own_states
                         states.index_set(index, OWN_MOVED)
-                        // Disarm the aggregate cleanup when ownership leaves it.
+                        // Record the moved field index (1-based) so PIR clears only this field's drop flag.
                         let mut moved = base
                         moved.flags = moved.flags | HIR_EFLAG_MOVE
+                        moved.data1 = hir_u32(i - bs.field_starts.index_get(slot) + 1)
                         let mut exprs = hir.exprs
                         exprs.index_set(hir_i64(e.data0), moved)
                     }
@@ -1563,6 +1565,8 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
     defer declared.destroy()
     let block_defers = DomainVec[ExprId].with_capacity(4)
     defer block_defers.destroy()
+    let block_defer_is_err = DomainVec[bool].with_capacity(4)
+    defer block_defer_is_err.destroy()
     let active_mark = bs.active_locals.len()
 
     let mut returned = false
@@ -1855,6 +1859,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             }
         } else if st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
             block_defers.push(st.data0)
+            block_defer_is_err.push(st.kind == HIR_STMT_ERRDEFER)
         }
         i += 1
     }
@@ -1872,10 +1877,14 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
     while di > 0 {
         di -= 1
         let defer_e = block_defers.index_get(di)
-        let saved_defer = clone_own_states(bs.own_states)
-        bs = borrow_check_expr(hir, bs, defer_e, false)
-        restore_own_states(bs.own_states, saved_defer)
-        saved_defer.destroy()
+        if block_defer_is_err.index_get(di) {
+            let before_errdefer = clone_own_states(bs.own_states)
+            bs = borrow_check_expr(hir, bs, defer_e, false)
+            join_own_states(bs.own_states, before_errdefer)
+            before_errdefer.destroy()
+        } else {
+            bs = borrow_check_expr(hir, bs, defer_e, false)
+        }
     }
     if !returned {
         emit_block_drops(hir, bs, declared, blk.span)

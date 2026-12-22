@@ -3,7 +3,7 @@
 """Action input fingerprint, cross-worktree path canonicalizer, edit-race guard,
 and shared BuildCas lookup/commit adapter (KOV-333).
 
-verify_cmd: python3 -m unittest tests/web_kova/test_kov_333_action_fingerprint.py
+verify_cmd: python3 -m unittest tests/web_kova/test_kov_333_action_fingerprint.py && kova test tests/r37_b/f3_f4_f8_ownership_arena.kova
 """
 
 from __future__ import annotations

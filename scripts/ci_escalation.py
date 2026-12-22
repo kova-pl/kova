@@ -10,6 +10,16 @@ import sys
 
 
 TOOLCHAIN_LOCKFILES = frozenset({"toolchain-sdk.lock.json", "toolchain-host-tools.lock.json"})
+PLATFORM_WIRING_FILES = frozenset({
+    *TOOLCHAIN_LOCKFILES,
+    ".github/workflows/ci.yml",
+    "CMakeLists.txt",
+    "CMakePresets.json",
+})
+MACOS_EXTENSIONS = (".m", ".mm")
+WINDOWS_EXTENSIONS = (".ps1", ".bat", ".cmd", ".def", ".rc")
+MACOS_MARKERS = ("macos", "darwin", "metal", "apple", "macho", "cocoa")
+WINDOWS_MARKERS = ("windows", "win32", "msvc", "mingw", "pe_coff", "d3d")
 HIGH_RISK_FILES = TOOLCHAIN_LOCKFILES | frozenset({
     "compiler/target_abi.kova",
     "stage1/target_abi.kova",
@@ -22,6 +32,18 @@ HIGH_RISK_FILES = TOOLCHAIN_LOCKFILES | frozenset({
     "toolchain.lock",
 })
 HIGH_RISK_DIRECTORIES = ("bootstrap/", "compiler/", "cmake/", "scripts/bootstrap")
+COLD_SEED_FILES = frozenset({
+    "compiler/target_abi.kova",
+    "scripts/ci_cache_helper.py",
+    "scripts/check_rt_abi_parity.py",
+    "CMakeLists.txt",
+    "CMakePresets.json",
+    ".github/workflows/ci.yml",
+    "bootstrap.lock",
+    "toolchain.lock",
+    *TOOLCHAIN_LOCKFILES,
+})
+COLD_SEED_DIRECTORIES = ("bootstrap/", "cmake/", "scripts/bootstrap")
 
 LIGHTWEIGHT_FILES = frozenset({
     "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
@@ -40,24 +62,46 @@ def match_paths(paths):
     })
 
 
+def cold_seed_paths(paths):
+    return sorted({
+        path for path in paths
+        if path in COLD_SEED_FILES or path.startswith(COLD_SEED_DIRECTORIES)
+    })
+
+
 def is_lightweight(path):
     directory, _, name = path.rpartition("/")
     return (
-        path in LIGHTWEIGHT_FILES or path.startswith(("docs/", "contracts/"))
+        path in LIGHTWEIGHT_FILES or path.startswith("docs/")
+        or (path.startswith("contracts/") and path != "contracts/std_core_manifest.json")
         or (path.startswith("LICENSE") and "/" not in path)
         or (directory == "scripts" and name.startswith("audit_") and name.endswith(".py"))
     )
 
 
+def platform_paths(paths):
+    macos = False
+    windows = False
+    for path in paths:
+        lowered = path.lower()
+        shared = path in PLATFORM_WIRING_FILES
+        macos = macos or shared or lowered.endswith(MACOS_EXTENSIONS) \
+            or any(marker in lowered for marker in MACOS_MARKERS)
+        windows = windows or shared or lowered.endswith(WINDOWS_EXTENSIONS) \
+            or any(marker in lowered for marker in WINDOWS_MARKERS)
+    return macos, windows
+
+
 def select_lane(event_name, paths, matched, diff_available):
-    if event_name != "pull_request" or TOOLCHAIN_LOCKFILES.intersection(matched):
-        return "full"
-    if any(path.startswith(("std/", "x/", "tests/std_units/"))
-           or path in {"contracts/std_core_manifest.json", "scripts/run_std_units.py"}
-           for path in paths):
+    if event_name != "pull_request":
         return "full"
     if diff_available and paths and all(is_lightweight(path) for path in paths):
         return "lightweight"
+    macos, windows = platform_paths(paths)
+    if macos and windows:
+        return "full"
+    if macos or windows:
+        return "targeted"
     return "fast_linux"
 
 
@@ -131,22 +175,28 @@ def main(argv=None):
 
     paths = [path for path in paths if path]
     matched = match_paths(paths)
+    cold_matched = cold_seed_paths(paths)
     if args.event_name in {"push", "workflow_dispatch"}:
         cold_seed = True
     elif args.event_name == "merge_group":
-        cold_seed = bool(matched) or reason is not None
+        cold_seed = bool(cold_matched) or reason is not None
+    elif args.event_name == "pull_request":
+        cold_seed = bool(cold_matched) or reason is not None
     else:
-        cold_seed = bool(matched) or (
-            reason is not None and (args.fallback_escalate or args.event_name == "pull_request")
-        )
+        cold_seed = bool(matched) or (reason is not None and args.fallback_escalate)
     decision = {"cold_seed": cold_seed, "matched_paths": matched}
     if args.event_name is not None:
         lane = select_lane(args.event_name, paths, matched, reason is None)
+        macos, windows = platform_paths(paths)
+        if args.event_name != "pull_request":
+            macos = windows = True
+        if lane == "lightweight":
+            macos = windows = False
         decision.update(
             lane=lane,
             run_linux=lane != "lightweight",
-            run_macos=lane == "full",
-            run_windows=lane == "full",
+            run_macos=macos,
+            run_windows=windows,
         )
     outputs = "".join(
         f"{key}={value if isinstance(value, str) else json.dumps(value)}\n"

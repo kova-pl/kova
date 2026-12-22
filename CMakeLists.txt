@@ -2567,6 +2567,9 @@ add_custom_target(kova ALL
     DEPENDS "${_keel_public_copy_dep}" ${_kova_obs_sym} ${_keel_stage1_dll} ${_keel_public_dll}
     VERBATIM
 )
+if(TARGET keel_rt_obs_stub)
+    add_dependencies(kova keel_rt_obs_stub)
+endif()
 if(KEEL_LAZY_LLVM_BRIDGE AND TARGET kova_llvm_bridge)
     add_dependencies(keel_stage1_executable kova_llvm_bridge)
     add_dependencies(kova kova_llvm_bridge)
@@ -3175,6 +3178,7 @@ if(TARGET keel_llvm_bridge)
     add_test(NAME kova_llvm_bridge_worker_cache
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_bridge_worker_cache.py"
             "$<TARGET_FILE:kova_llvm_bridge_abi_tests>" "${_keel_public_exe}")
+    add_dependencies(kova kova_llvm_bridge_abi_tests)
 endif()
 
 set(_keel_bootstrap_dependency_test
@@ -4667,6 +4671,7 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
 endif()
 keel_add_runtime_test(mem_arena_obs)
 keel_add_runtime_test(debug)
+add_dependencies(kova kova_rt_debug_tests)
 
 add_executable(kova_pal_windows_env_tests tests/test_pal_windows_env.c)
 set_target_properties(kova_pal_windows_env_tests PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)
