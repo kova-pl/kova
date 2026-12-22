@@ -87,6 +87,11 @@ pub struct NativeLogPolledRecord {
     pub report_length: u64,
 }
 
+@thread_local
+let mut legacy_report_address: usize = 0
+@thread_local
+let mut legacy_report_length: u64 = 0
+
 extern "C" fn keel_obs_log_pal_state() -> usize
 extern "C" fn keel_obs_log_pal_notify()
 extern "C" fn keel_obs_log_pal_wait() -> bool
@@ -201,14 +206,18 @@ pub fn native_log_submit_report(record: NativeLogRecord, limit: u32, payload: i6
 @io
 pub fn native_log_poll() -> NativeLogRecord {
     let polled = native_log_poll_report()
-    if polled.report_address != 0 {
-        unsafe { free(builtin.lossy_to[usize](polled.report_address)) }
-    }
+    legacy_report_address = builtin.lossy_to[usize](polled.report_address)
+    legacy_report_length = polled.report_length
     return polled.record
 }
 
 @io
 pub fn native_log_poll_report() -> NativeLogPolledRecord {
+    if legacy_report_address != 0 {
+        unsafe { free(legacy_report_address) }
+        legacy_report_address = 0
+        legacy_report_length = 0
+    }
     let state = unsafe { keel_obs_log_pal_state() }
     if !try_claim(state) {
         return NativeLogPolledRecord { record: empty_record(), report_address: 0, report_length: 0 }
@@ -233,12 +242,13 @@ pub fn native_log_poll_report() -> NativeLogPolledRecord {
 
 @io
 pub fn native_log_report_len() -> u64 {
-    return 0
+    return legacy_report_length
 }
 
 @io
 pub fn native_log_report_byte(index: u64) -> u8 {
-    return 0
+    if index >= legacy_report_length || legacy_report_address == 0 { return 0 }
+    return unsafe { ptr_load[u8](builtin.lossy_to[i64](legacy_report_address) + builtin.lossy_to[i64](index), 0) }
 }
 
 @io
