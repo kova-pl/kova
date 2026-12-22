@@ -10,6 +10,16 @@ import sys
 
 
 TOOLCHAIN_LOCKFILES = frozenset({"toolchain-sdk.lock.json", "toolchain-host-tools.lock.json"})
+PLATFORM_WIRING_FILES = frozenset({
+    *TOOLCHAIN_LOCKFILES,
+    ".github/workflows/ci.yml",
+    "CMakeLists.txt",
+    "CMakePresets.json",
+})
+MACOS_EXTENSIONS = (".m", ".mm")
+WINDOWS_EXTENSIONS = (".ps1", ".bat", ".cmd", ".def", ".rc")
+MACOS_MARKERS = ("macos", "darwin", "metal", "apple", "macho", "cocoa")
+WINDOWS_MARKERS = ("windows", "win32", "msvc", "mingw", "pe_coff", "d3d")
 HIGH_RISK_FILES = TOOLCHAIN_LOCKFILES | frozenset({
     "compiler/target_abi.kova",
     "stage1/target_abi.kova",
@@ -68,15 +78,29 @@ def is_lightweight(path):
     )
 
 
+def platform_paths(paths):
+    macos = False
+    windows = False
+    for path in paths:
+        lowered = path.lower()
+        shared = path in PLATFORM_WIRING_FILES
+        macos = macos or shared or lowered.endswith(MACOS_EXTENSIONS) \
+            or any(marker in lowered for marker in MACOS_MARKERS)
+        windows = windows or shared or lowered.endswith(WINDOWS_EXTENSIONS) \
+            or any(marker in lowered for marker in WINDOWS_MARKERS)
+    return macos, windows
+
+
 def select_lane(event_name, paths, matched, diff_available):
-    if event_name != "pull_request" or TOOLCHAIN_LOCKFILES.intersection(matched):
-        return "full"
-    if any(path.startswith(("std/", "x/", "tests/std_units/"))
-           or path in {"contracts/std_core_manifest.json", "scripts/run_std_units.py"}
-           for path in paths):
+    if event_name in {"merge_group", "push", "workflow_dispatch"}:
         return "full"
     if diff_available and paths and all(is_lightweight(path) for path in paths):
         return "lightweight"
+    macos, windows = platform_paths(paths)
+    if macos and windows:
+        return "full"
+    if macos or windows:
+        return "targeted"
     return "fast_linux"
 
 
@@ -162,11 +186,16 @@ def main(argv=None):
     decision = {"cold_seed": cold_seed, "matched_paths": matched}
     if args.event_name is not None:
         lane = select_lane(args.event_name, paths, matched, reason is None)
+        macos, windows = platform_paths(paths)
+        if args.event_name in {"merge_group", "push", "workflow_dispatch"}:
+            macos = windows = True
+        if lane == "lightweight":
+            macos = windows = False
         decision.update(
             lane=lane,
             run_linux=lane != "lightweight",
-            run_macos=lane == "full",
-            run_windows=lane == "full",
+            run_macos=macos,
+            run_windows=windows,
         )
     outputs = "".join(
         f"{key}={value if isinstance(value, str) else json.dumps(value)}\n"
