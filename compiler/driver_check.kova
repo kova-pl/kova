@@ -597,6 +597,7 @@ fn driver_check_watch(plan: DriverCommandPlan, sources: DriverSources,
     let added = DomainVec[String].new(); defer added.drop()
     let failed = DomainVec[String].new(); defer failed.drop()
     let targets = sources.files
+    let persistent_arena = ArenaMgr.create(ByteSize.b(9223372036854775807)); defer persistent_arena.destroy()
     driver_watch_directories(plan, sources.project_root, roots)
     for target in targets {
         let _added = driver_watch_add(watched, target)
@@ -612,7 +613,14 @@ fn driver_check_watch(plan: DriverCommandPlan, sources: DriverSources,
             for path in neighbors.files { if !driver_watch_has(watched, path) { found.push(path) } }
             driver_sources_destroy(neighbors)
         }
-        let evacuated: Option[DomainVec[String]] = if found.is_empty() { None } else { Some(init_arena.evacuate(found)) }
+        let evacuated: Option[DomainVec[String]] = if found.is_empty() { None } else {
+            let stable = with (mem: persistent_arena) {
+                let output = DomainVec[String].new()
+                for path in found { output.push(init_arena.evacuate(path)) }
+                output
+            }
+            Some(stable)
+        }
         found.drop()
         evacuated
     }
@@ -649,9 +657,35 @@ fn driver_check_watch(plan: DriverCommandPlan, sources: DriverSources,
             }
             driver_check_report_destroy(report)
             let write_ok = out(output)
-            let ev_deps: Option[DomainVec[DriverWatchDependency]] = if new_deps.is_empty() { None } else { Some(cycle_arena.evacuate(new_deps)) }
-            let ev_add: Option[DomainVec[String]] = if add_failed.is_empty() { None } else { Some(cycle_arena.evacuate(add_failed)) }
-            let ev_clear: Option[DomainVec[String]] = if clear_failed.is_empty() { None } else { Some(cycle_arena.evacuate(clear_failed)) }
+            let ev_deps: Option[DomainVec[DriverWatchDependency]] = if new_deps.is_empty() { None } else {
+                let stable = with (mem: persistent_arena) {
+                    let output = DomainVec[DriverWatchDependency].new()
+                    for dep in new_deps {
+                        output.push(DriverWatchDependency {
+                            target: cycle_arena.evacuate(dep.target),
+                            path: cycle_arena.evacuate(dep.path),
+                        })
+                    }
+                    output
+                }
+                Some(stable)
+            }
+            let ev_add: Option[DomainVec[String]] = if add_failed.is_empty() { None } else {
+                let stable = with (mem: persistent_arena) {
+                    let output = DomainVec[String].new()
+                    for target in add_failed { output.push(cycle_arena.evacuate(target)) }
+                    output
+                }
+                Some(stable)
+            }
+            let ev_clear: Option[DomainVec[String]] = if clear_failed.is_empty() { None } else {
+                let stable = with (mem: persistent_arena) {
+                    let output = DomainVec[String].new()
+                    for target in clear_failed { output.push(cycle_arena.evacuate(target)) }
+                    output
+                }
+                Some(stable)
+            }
             new_deps.drop(); add_failed.drop(); clear_failed.drop()
             (write_ok, ev_deps, ev_add, ev_clear)
         }
