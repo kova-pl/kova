@@ -2,12 +2,13 @@
 
 package std.http
 
-import std.text
-import std.fmt
 import std.bytes.{Bytes}
+import std.fmt
 import std.internal.rt.{string_base}
-import types
+import std.text
+
 import octets
+import types
 
 struct WireHead {
     line: String,
@@ -48,7 +49,7 @@ fn parse_request_line(head: WireHead) -> Result[RequestLine, HttpErr] {
     let method = http_slice(line, 0, first)
     let target = split_target(http_slice(line, first + 1, second))
     if http_slice(line, second + 1, byte_len(line)) != "HTTP/1.1" || !is_token(method) ||
-        !valid_target(method, target.path, target.query) || !head.fields.has_host {
+    !valid_target(method, target.path, target.query) || !head.fields.has_host {
         return Err(HttpErr.Malformed)
     }
     return Ok(RequestLine { method: method, target: target })
@@ -124,7 +125,11 @@ pub fn parse_http_request(raw: String) -> Result[HttpRequest, HttpErr] {
         http_copy_bytes(string_base(raw) + head.body_offset, size - head.body_offset)?
     }
     return Ok(HttpRequest {
-        method: line.method, path: line.target.path, query: line.target.query, headers: head.headers, body: move body,
+        method: line.method,
+        path: line.target.path,
+        query: line.target.query,
+        headers: head.headers,
+        body: move body,
     })
 }
 
@@ -140,7 +145,10 @@ pub fn parse_http_response(raw: String) -> Result[HttpResponse, HttpErr] {
         http_copy_bytes(string_base(raw) + head.body_offset, size)?
     }
     return Ok(HttpResponse {
-        status: status, content_type: head.fields.content_type, headers: additional_response_headers(head), body: move body,
+        status: status,
+        content_type: head.fields.content_type,
+        headers: additional_response_headers(head),
+        body: move body,
     })
 }
 
@@ -167,7 +175,10 @@ pub fn format_http_request(mut request: HttpRequest) -> Result[String, HttpErr] 
     return format_http_request_with_connection(mut request, true)
 }
 
-pub fn format_http_request_with_connection(mut request: HttpRequest, keep_alive: bool) -> Result[String, HttpErr] {
+pub fn format_http_request_with_connection(
+    mut request: HttpRequest,
+    keep_alive: bool,
+) -> Result[String, HttpErr] {
     let fields = inspect_headers(request.headers)?
     let head = format_request_head(mut request, fields, keep_alive, max_body_bytes())?
     let text = request.body_text()?
@@ -176,8 +187,17 @@ pub fn format_http_request_with_connection(mut request: HttpRequest, keep_alive:
     return join_http_chunks(head, encode_http_chunks(chunks)?)
 }
 
-fn format_request_head(mut request: HttpRequest, fields: HeaderFields, keep_alive: bool, limit: i64) -> Result[String, HttpErr] {
-    if !is_token(request.method) || !valid_target(request.method, request.path, request.query) || !fields.has_host {
+fn format_request_head(
+    mut request: HttpRequest,
+    fields: HeaderFields,
+    keep_alive: bool,
+    limit: i64,
+) -> Result[String, HttpErr] {
+    if !is_token(request.method) || !valid_target(
+        request.method,
+        request.path,
+        request.query,
+    ) || !fields.has_host {
         return Err(HttpErr.Malformed)
     }
     let size = request.body.len()
@@ -191,7 +211,7 @@ fn format_request_head(mut request: HttpRequest, fields: HeaderFields, keep_aliv
     } else { "" }
     let connection = if fields.has_connection { "" } else { connection_line(keep_alive) }
     let head = request.method + " " + target + " HTTP/1.1\r\n" + request.headers + "\r\n" +
-        length_line + connection + "\r\n"
+    length_line + connection + "\r\n"
     if byte_len(head) > max_head_bytes() { return Err(HttpErr.MessageTooLarge) }
     return Ok(head)
 }
@@ -223,7 +243,7 @@ pub fn format_http_response(mut response: HttpResponse) -> Result[String, HttpEr
 
 fn response_header_managed(name: String) -> bool {
     return same_header(name, "content-type") || same_header(name, "content-length") ||
-        same_header(name, "transfer-encoding") || same_header(name, "connection")
+    same_header(name, "transfer-encoding") || same_header(name, "connection")
 }
 
 // Response headers are raw `Name: Value\r\n` lines, with a trailing CRLF.
@@ -248,7 +268,11 @@ fn validate_response_extra_headers(headers: String) -> Result[void, HttpErr] {
             return Err(HttpErr.Malformed)
         }
         let name = http_slice(headers, offset, colon)
-        if response_header_managed(name) || !is_token(name) || !is_field_value(http_slice(headers, colon + 1, end)) {
+        if response_header_managed(name) || !is_token(name) || !is_field_value(http_slice(
+            headers,
+            colon + 1,
+            end,
+        )) {
             return Err(HttpErr.Malformed)
         }
         offset = lf + 1
@@ -256,28 +280,32 @@ fn validate_response_extra_headers(headers: String) -> Result[void, HttpErr] {
     return Ok(void)
 }
 
-pub fn format_http_response_with_connection(mut response: HttpResponse, keep_alive: bool) -> Result[String, HttpErr] {
+pub fn format_http_response_with_connection(
+    mut response: HttpResponse,
+    keep_alive: bool,
+) -> Result[String, HttpErr] {
     let head = format_response_head(mut response, keep_alive, "", false, max_body_bytes())?
     return Ok(head + response.body_text()?)
 }
 
 fn format_response_head(mut response: HttpResponse, keep_alive: bool, allow: String,
-    chunked: bool, limit: i64) -> Result[String, HttpErr] {
+    chunked: bool, limit: i64,
+) -> Result[String, HttpErr] {
     let status = response.status
     let size = response.body.len()
     if status < 100 || status > 599 || !is_field_value(response.content_type) ||
-        (no_content(status) && (size != 0 || chunked)) || !is_field_value(allow) {
+    (no_content(status) && (size != 0 || chunked)) || !is_field_value(allow) {
         return Err(HttpErr.Malformed)
     }
     if size > limit { return Err(HttpErr.MessageTooLarge) }
     validate_response_extra_headers(response.headers)?
     let content_type = if response.content_type == "" { "" } else { "Content-Type: " + response.content_type + "\r\n" }
     let length = if chunked { "Transfer-Encoding: chunked\r\n" }
-        else if no_content(status) && status != 205 { "" }
-        else { "Content-Length: " + fmt_i64(size) + "\r\n" }
+    else if no_content(status) && status != 205 { "" }
+    else { "Content-Length: " + fmt_i64(size) + "\r\n" }
     let allow_line = if allow == "" { "" } else { "Allow: " + allow + "\r\n" }
     let head = "HTTP/1.1 " + fmt_i64(status) + " " + reason_phrase(status) + "\r\n" +
-        content_type + length + response.headers + allow_line + connection_line(keep_alive) + "\r\n"
+    content_type + length + response.headers + allow_line + connection_line(keep_alive) + "\r\n"
     if byte_len(head) > max_head_bytes() { return Err(HttpErr.MessageTooLarge) }
     return Ok(head)
 }
@@ -394,7 +422,12 @@ pub fn decode_http_chunk_bytes(raw: String, offset: i64) -> Result[Bytes, HttpEr
     return Ok(output)
 }
 
-fn decode_chunks_into(address: i64, offset: i64, size: i64, mut output: Bytes) -> Result[void, HttpErr] {
+fn decode_chunks_into(
+    address: i64,
+    offset: i64,
+    size: i64,
+    mut output: Bytes,
+) -> Result[void, HttpErr] {
     let mut pos = offset
     while true {
         let end = chunk_line(address, pos, size)?
@@ -448,9 +481,17 @@ fn join_http_chunks(head: String, chunks: String) -> Result[String, HttpErr] {
 }
 
 pub fn format_http_chunked_response(status: HttpStatus, content_type: String, chunks: []String,
-    keep_alive: bool) -> Result[String, HttpErr] {
+    keep_alive: bool,
+) -> Result[String, HttpErr] {
     let mut response = HttpResponse.binary(status, content_type, http_text_bytes(""))
 
-    return join_http_chunks(format_response_head(mut response, keep_alive, "", true, max_body_bytes())?,
-        encode_http_chunks(chunks)?)
+    return join_http_chunks(format_response_head(
+        mut response,
+        keep_alive,
+        "",
+        true,
+        max_body_bytes(),
+    )?,
+        encode_http_chunks(chunks)?,
+    )
 }
