@@ -374,7 +374,7 @@ def generate(result: object, digest: str) -> str:
             f"    let part_index = index / {HEX_CHUNK}",
             f"    let chunk_index = index % {HEX_CHUNK}",
             "    if part_index < 0 || part_index >= DATA_PARTS.len() { return 0 }",
-            "    let base = string_base(DATA_PARTS.index_get(part_index))",
+            "    let base = string_base(DATA_PARTS[part_index])",
             "    let high = builtin.to[i64](unsafe { ptr_load[u8](base, chunk_index) })",
             "    let low = builtin.to[i64](unsafe { ptr_load[u8](base, chunk_index + 1) })",
             "    return (hex_digit(high) << 4) | hex_digit(low)",
