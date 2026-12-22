@@ -1757,20 +1757,27 @@ static int64_t raw_recv(int64_t fd, char* buf, size_t len) {
 #endif
 }
 
-static void fill_socket_send_buffer(int64_t fd) {
+static size_t fill_socket_send_buffer(int64_t fd) {
+    size_t filled = 0;
     char chunk[16384];
     memset(chunk, 'f', sizeof(chunk));
     for (;;) {
 #ifdef _WIN32
         const int count = send((SOCKET)fd, chunk, (int)sizeof(chunk), 0);
-        if (count >= 0) continue;
+        if (count >= 0) {
+            filled += (size_t)count;
+            continue;
+        }
         require(WSAGetLastError() == WSAEWOULDBLOCK, "fill Windows socket send buffer");
 #else
         const ssize_t count = send((int)fd, chunk, sizeof(chunk), MSG_DONTWAIT);
-        if (count >= 0) continue;
+        if (count >= 0) {
+            filled += (size_t)count;
+            continue;
+        }
         require(errno == EAGAIN || errno == EWOULDBLOCK, "fill socket send buffer");
 #endif
-        return;
+        return filled;
     }
 }
 
@@ -1855,6 +1862,7 @@ static void test_plain_step_send_no_progress_deadline(void) {
     peers_t ka_peers = open_peers();
     set_socket_buffer(ka_peers.client, SO_SNDBUF, 4096);
     set_socket_buffer(ka_peers.server, SO_RCVBUF, 4096);
+    const size_t ka_filler = fill_socket_send_buffer(ka_peers.client);
     const int64_t ka_wire = open_wire(&ka_peers.client, 0);
     const uint64_t ka_idle_ns = 2 * second;
     keel_http_wire_timeouts(ka_wire, second, ka_idle_ns);
@@ -1868,8 +1876,17 @@ static void test_plain_step_send_no_progress_deadline(void) {
     uint32_t ka_ev = 0;
     uint64_t ka_dl = 0;
     uint64_t stale_dl = 0;
+    size_t ka_filler_drained = 0;
     size_t ka_drained = 0;
     char drain_buf[16384];
+    while (ka_filler_drained < ka_filler) {
+        require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)ka_peers.server,
+                                     KEEL_REACTOR_READ, NULL, keel_monotonic_now_ns() + 2 * second) == KEEL_IO_OK,
+                "wait for plaintext keep-alive socket filler");
+        const int64_t got = raw_recv(ka_peers.server, drain_buf, sizeof(drain_buf));
+        require(got > 0, "drain plaintext keep-alive socket filler");
+        ka_filler_drained += (size_t)got;
+    }
     for (;;) {
         ka_dl = 0;
         const int64_t step = kova_http_step_send_parts(ka_wire, ka_first, (int64_t)ka_first_head,
@@ -1881,11 +1898,9 @@ static void test_plain_step_send_no_progress_deadline(void) {
             break;
         }
         stale_dl = ka_dl;
-        while (ka_drained < (size_t)ka_first_total) {
-            const int64_t got = raw_recv(ka_peers.server, drain_buf, sizeof(drain_buf));
-            if (got <= 0) break;
-            ka_drained += (size_t)got;
-        }
+        raw_drain_t drain = {ka_peers.server, (size_t)ka_first_total, ka_drained};
+        drain_raw_peer(&drain);
+        ka_drained = drain.received;
         sleep_us(1000);
     }
     require(stale_dl > 0, "plaintext keep-alive first send observed SOCKET_PENDING");
