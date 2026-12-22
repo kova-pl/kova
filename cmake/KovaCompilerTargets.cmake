@@ -120,7 +120,6 @@ list(APPEND _kova_rt_subsystem_roots ${_kova_native_err_roots})
 list(APPEND _kova_rt_subsystem_roots "${CMAKE_CURRENT_SOURCE_DIR}/runtime/obs/log_exports.kova")
 # Keep the generated application entry reference in its own archive member.
 list(APPEND _kova_rt_subsystem_roots
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/tls/tls_sansio.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/stackless.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/wait_op.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/dispatch.kova"
