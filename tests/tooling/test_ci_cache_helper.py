@@ -1487,6 +1487,25 @@ class GhcrCacheTests(unittest.TestCase):
             ], None)])
             extract.assert_called_once_with(archive, destination, restore_prefix=None)
 
+    def test_archive_directory_round_trips_with_tar_zstd(self):
+        if shutil.which("tar") is None or shutil.which("zstd") is None:
+            self.skipTest("tar and zstd are required for archive interoperability")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            (source / "nested").mkdir(parents=True)
+            (source / "nested" / "payload.txt").write_text("payload\n", encoding="utf-8")
+            archive = root / "cache.tar.zst"
+            destination = root / "destination"
+
+            helper._archive_directory(source, archive)
+            helper._extract_tar_zst(archive, destination, restore_prefix=None)
+
+            self.assertEqual(
+                (destination / "nested" / "payload.txt").read_text(encoding="utf-8"),
+                "payload\n",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

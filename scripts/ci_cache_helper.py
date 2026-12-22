@@ -141,7 +141,11 @@ def _extract_tar_zst(archive: Path, destination: Path, *, restore_prefix: str | 
         ["tar", "--zstd", "-tf", str(archive)], text=True, capture_output=True, check=True,
     ).stdout.splitlines()
     prefix = restore_prefix.rstrip("/") + "/" if restore_prefix else None
-    selected = [entry for entry in listing if not prefix or entry == prefix.rstrip("/") or entry.startswith(prefix)]
+    normalized = [entry[2:] if entry.startswith("./") else entry for entry in listing]
+    selected = [
+        entry for entry in normalized
+        if entry and (not prefix or entry == prefix.rstrip("/") or entry.startswith(prefix))
+    ]
     if not selected:
         raise CacheError(f"archive has no entries under restore prefix: {restore_prefix}")
     for entry in selected:
