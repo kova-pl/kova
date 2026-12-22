@@ -601,6 +601,23 @@ fn vscope_child_context(group: usize, out_cancel: usize, out_deadline: usize, ou
     if out_detached != 0 { write[bool](out_detached, detached) }
 }
 
+@export("kova_vscope_child_subscribe")
+fn vscope_child_subscribe(cancel: usize, notify: usize, arg: usize) -> usize {
+    if cancel == 0 || notify == 0 { return 0 }
+    let sub = unsafe { calloc(7, sizeof[usize]() as usize) }
+    if sub == 0 { unsafe { abort() } }
+    if kova_cancel_attach(sub, cancel, 0, notify, arg) { return sub }
+    unsafe { free(sub) }
+    return 0
+}
+
+@export("kova_vscope_child_unsubscribe")
+fn vscope_child_unsubscribe(sub: usize) {
+    if sub == 0 { return }
+    kova_cancel_detach(sub)
+    unsafe { free(sub) }
+}
+
 @export("kova_vscope_release_stackless_child")
 fn vscope_release_sl_child(group: usize) {
     if group != 0 { group_release(group) }
@@ -672,6 +689,33 @@ fn vscope_spawn_stackless(scope: i64, init_fn: usize, arg: usize, out: usize) ->
     let ledger = capture_group_ledger(group)
     write[SlScopeChild](child, SlScopeChild { group: group, init_fn: init_fn, arg: arg, out: out, ledger: ledger })
     let status = unsafe { keel_vthread_spawn_stackless_frame(manager, kova_sl_scope_child_init_addr(), child, out) }
+    if status != SPAWN_OK {
+        if ledger != 0 { unsafe { keel_mem_ledger_release(ledger) } }
+        unsafe { free(child) }
+        group_release(group)
+    }
+    return status
+}
+
+extern "C" fn keel_sl_sched_spawn_frame(sched: usize, init_fn: usize, arg: usize, out: usize) -> i32
+
+@export("kova_vscope_spawn_stackless_sched")
+fn vscope_spawn_stackless_sched(scope: i64, sched: usize, init_fn: usize, arg: usize, out: usize) -> i32 {
+    let group = builtin.lossy_to[usize](scope)
+    let admitted = admit_group_child(group, false)
+    if admitted != SPAWN_OK { return admitted }
+    if init_fn == 0 || sched == 0 {
+        group_release(group)
+        return SPAWN_SHUTTING_DOWN
+    }
+    let child = unsafe { calloc(1, sizeof[SlScopeChild]() as usize) }
+    if child == 0 {
+        group_release(group)
+        return SPAWN_OVERLOADED
+    }
+    let ledger = capture_group_ledger(group)
+    write[SlScopeChild](child, SlScopeChild { group: group, init_fn: init_fn, arg: arg, out: out, ledger: ledger })
+    let status = unsafe { keel_sl_sched_spawn_frame(sched, kova_sl_scope_child_init_addr(), child, out) }
     if status != SPAWN_OK {
         if ledger != 0 { unsafe { keel_mem_ledger_release(ledger) } }
         unsafe { free(child) }
@@ -769,6 +813,11 @@ fn vscope_join_complete_stackless(scope: i64, status: i32, phase: i32, op: usize
     }
     let cancel = read[usize](group + GROUP_CANCEL)
     if phase < 0 {
+        let obs_gen = read[u64](state + WAITER_OBSERVER)
+        if obs_gen != 0 {
+            write[u64](state + WAITER_OBSERVER, 0)
+            kova_obs_drain(group, obs_gen, false, WAIT_CANCELED)
+        }
         let _closed = group_close(group)
         if cancel != 0 { kova_cancel_trigger(cancel, 0) }
         let drain_st = vscope_join_arm_drain(group, op, ctx, state, out_deadline, out_phase, 1)
