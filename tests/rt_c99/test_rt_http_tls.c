@@ -1465,6 +1465,10 @@ static void serve_https_send_test(void* arg) {
     if (tls <= 0) server->server_error_status = 1;
     require(tls > 0, "TLS send test server handshake");
     *server->fd = -1;
+    // Keep payload I/O independent from handshake scheduling jitter. The
+    // handshake deadline is absolute and may be nearly spent on Darwin before
+    // the worker reaches its first application read.
+    const uint64_t payload_deadline = keel_monotonic_now_ns() + happy_path_deadline;
 
     if (server->stall_only) {
         tls_send_gate_wait(server->release_gate);
@@ -1488,7 +1492,7 @@ static void serve_https_send_test(void* arg) {
     while (received < server->expected_total) {
         size_t want = server->expected_total - received;
         if (want > server->read_chunk) want = server->read_chunk;
-        const int64_t count = keel_tls_read(tls, chunk, (int64_t)want, server->deadline);
+        const int64_t count = keel_tls_read(tls, chunk, (int64_t)want, payload_deadline);
         server->server_read_calls++;
         const uint64_t read_ns = keel_monotonic_now_ns();
         if (!server->server_first_read_ns) server->server_first_read_ns = read_ns;
@@ -1514,7 +1518,7 @@ static void serve_https_send_test(void* arg) {
         }
     }
     free(chunk);
-    (void)keel_tls_close(tls, server->deadline);
+    (void)keel_tls_close(tls, payload_deadline);
 }
 
 static void require_https_send(bool condition, const char* message, bool use_step,
