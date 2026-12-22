@@ -1,0 +1,70 @@
+//! Pure-Kova PubGrub resolution conformance tests.
+package pubgrub_solver_tests
+
+import stage1.pkg.solver
+import stage1.storage.vec.{DomainVec}
+import x.semver.kernel
+
+fn requirement(package: String, expression: String) -> SolverRequirement {
+    return solver.solver_requirement(package, expression) catch error {
+        assert_msg(false, error); return SolverRequirement { package: package, range: kernel.Range.empty() }
+    }
+}
+
+fn candidate(package: String, version: String, deps: DomainVec[SolverRequirement]) -> SolverCandidate {
+    return solver.solver_candidate(package, version, deps) catch error {
+        assert_msg(false, error); return SolverCandidate { package: package, version: kernel.parse_version("0.0.0") catch { return candidate(package, "0.0.0", deps) }, dependencies: deps }
+    }
+}
+
+fn empty_dependencies() -> DomainVec[SolverRequirement] { return DomainVec[SolverRequirement].new() }
+
+@test("PubGrub chooses the highest compatible version")
+fn chooses_highest_compatible_version() {
+    let roots = DomainVec[SolverRequirement].new(); defer roots.drop()
+    roots.push(requirement("app", ">=1.0.0 <2.0.0"))
+    let candidates = DomainVec[SolverCandidate].new(); defer candidates.drop()
+    candidates.push(candidate("app", "1.0.0", empty_dependencies()))
+    candidates.push(candidate("app", "1.4.0", empty_dependencies()))
+    let result = solver.solver_resolve(SolverInput { requirements: roots, candidates: candidates }) catch error {
+        assert_msg(false, error); return
+    }
+    assert_eq(result.selections.len(), 1)
+    assert_eq(result.selections.index_get(0).version.to_string(), "1.4.0")
+    solver.solver_result_destroy(result)
+}
+
+@test("PubGrub backtracks after a conflict")
+fn backtracks_after_conflict() {
+    let roots = DomainVec[SolverRequirement].new(); defer roots.drop()
+    roots.push(requirement("app", ">=1.0.0 <2.0.0"))
+    roots.push(requirement("lib", ">=1.0.0 <2.0.0"))
+    let app_one = DomainVec[SolverRequirement].new(); app_one.push(requirement("lib", ">=1.0.0 <2.0.0"))
+    let app_two = DomainVec[SolverRequirement].new(); app_two.push(requirement("lib", ">=2.0.0 <3.0.0"))
+    let candidates = DomainVec[SolverCandidate].new(); defer candidates.drop()
+    candidates.push(candidate("app", "1.0.0", app_one))
+    candidates.push(candidate("app", "1.1.0", app_two))
+    candidates.push(candidate("lib", "1.5.0", empty_dependencies()))
+    candidates.push(candidate("lib", "2.5.0", empty_dependencies()))
+    let result = solver.solver_resolve(SolverInput { requirements: roots, candidates: candidates }) catch error {
+        assert_msg(false, error); return
+    }
+    assert_eq(result.selections.len(), 2)
+    assert_eq(result.selections.index_get(0).package, "app")
+    assert_eq(result.selections.index_get(0).version.to_string(), "1.0.0")
+    assert_eq(result.selections.index_get(1).package, "lib")
+    assert_eq(result.selections.index_get(1).version.to_string(), "1.5.0")
+    solver.solver_result_destroy(result)
+}
+
+@test("PubGrub reports an unsatisfiable conflict")
+fn reports_conflict() {
+    let roots = DomainVec[SolverRequirement].new(); defer roots.drop()
+    roots.push(requirement("lib", ">=1.0.0 <2.0.0"))
+    let candidates = DomainVec[SolverCandidate].new(); defer candidates.drop()
+    candidates.push(candidate("lib", "2.0.0", empty_dependencies()))
+    match solver.solver_resolve(SolverInput { requirements: roots, candidates: candidates }) {
+        Ok(result) => { solver.solver_result_destroy(result); assert_msg(false, "expected conflict") },
+        Err(error) => { assert_msg(error == "pubgrub conflict: no version solution", error) },
+    }
+}

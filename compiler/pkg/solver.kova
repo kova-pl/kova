@@ -1,35 +1,135 @@
 //! Deterministic PubGrub package resolution primitives.
 package stage1.pkg.solver
 
-pub struct SolverVersion {
-    pub major: i64,
-    pub minor: i64,
-    pub patch: i64,
-}
+import x.semver.kernel
+import stage1.storage.vec.{DomainVec}
+import std.text.{byte_at, byte_len}
 
-pub struct SolverRequirement {
+pub struct SolverRequirement { pub package: String, pub range: kernel.Range, }
+pub struct SolverCandidate {
     pub package: String,
-    pub minimum: SolverVersion,
-    pub maximum: SolverVersion,
+    pub version: kernel.Version,
+    pub dependencies: DomainVec[SolverRequirement],
+}
+pub struct SolverSelection { pub package: String, pub version: kernel.Version, }
+pub struct SolverInput { pub requirements: DomainVec[SolverRequirement], pub candidates: DomainVec[SolverCandidate], }
+pub struct SolverResult { pub selections: DomainVec[SolverSelection], }
+
+pub fn solver_requirement(package: String, range_text: String) -> Result[SolverRequirement, String] {
+    let range = kernel.parse_range(range_text) catch { return Err("invalid version range for " + package) }
+    return Ok(SolverRequirement { package: package, range: range })
 }
 
-pub struct SolverSelection {
-    pub package: String,
-    pub version: SolverVersion,
+pub fn solver_candidate(package: String, version_text: String,
+                        dependencies: DomainVec[SolverRequirement]) -> Result[SolverCandidate, String] {
+    let version = kernel.parse_version(version_text) catch { return Err("invalid version for " + package) }
+    return Ok(SolverCandidate { package: package, version: version, dependencies: dependencies })
 }
 
-pub fn solver_version(major: i64, minor: i64, patch: i64) -> SolverVersion {
-    return SolverVersion { major: major, minor: minor, patch: patch }
+fn solver_string_less(left: String, right: String) -> bool {
+    let count = if byte_len(left) < byte_len(right) { byte_len(left) } else { byte_len(right) }
+    let mut i = 0
+    while i < count {
+        let a = byte_at(left, i); let b = byte_at(right, i)
+        if a != b { return a < b }
+        i += 1
+    }
+    return byte_len(left) < byte_len(right)
 }
 
-pub fn solver_version_compare(left: SolverVersion, right: SolverVersion) -> i64 {
-    if left.major != right.major { return if left.major < right.major { -1 } else { 1 } }
-    if left.minor != right.minor { return if left.minor < right.minor { -1 } else { 1 } }
-    if left.patch != right.patch { return if left.patch < right.patch { -1 } else { 1 } }
-    return 0
+fn solver_selection_index(selections: DomainVec[SolverSelection], package: String) -> i64 {
+    let mut i = 0
+    while i < selections.len() { if selections.index_get(i).package == package { return i }; i += 1 }
+    return -1
 }
 
-pub fn solver_version_in_range(value: SolverVersion, requirement: SolverRequirement) -> bool {
-    return solver_version_compare(value, requirement.minimum) >= 0 &&
-        solver_version_compare(value, requirement.maximum) < 0
+fn solver_constraints_ok(constraints: DomainVec[SolverRequirement], package: String,
+                         version: kernel.Version) -> bool {
+    let mut i = 0
+    while i < constraints.len() {
+        let requirement = constraints.index_get(i)
+        if requirement.package == package && !requirement.range.contains(version) { return false }
+        i += 1
+    }
+    return true
 }
+
+fn solver_candidate_less(left: SolverCandidate, right: SolverCandidate) -> bool {
+    if left.package != right.package { return solver_string_less(left.package, right.package) }
+    return left.version.compare(right.version) > 0
+}
+
+fn solver_next_package(constraints: DomainVec[SolverRequirement],
+                       selections: DomainVec[SolverSelection]) -> String {
+    let mut chosen = ""
+    let mut i = 0
+    while i < constraints.len() {
+        let package = constraints.index_get(i).package
+        if solver_selection_index(selections, package) < 0 &&
+           (chosen == "" || solver_string_less(package, chosen)) { chosen = package }
+        i += 1
+    }
+    return chosen
+}
+
+fn solver_pop_to(values: DomainVec[SolverRequirement], length: i64) {
+    while values.len() > length { let _discarded = values.pop() }
+}
+
+fn solver_selected_constraints_ok(constraints: DomainVec[SolverRequirement],
+                                  selections: DomainVec[SolverSelection]) -> bool {
+    let mut i = 0
+    while i < selections.len() {
+        let selected = selections.index_get(i)
+        if !solver_constraints_ok(constraints, selected.package, selected.version) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn solver_search(constraints: DomainVec[SolverRequirement], candidates: DomainVec[SolverCandidate],
+                 selections: DomainVec[SolverSelection]) -> bool {
+    if !solver_selected_constraints_ok(constraints, selections) { return false }
+    let package = solver_next_package(constraints, selections)
+    if package == "" { return true }
+    let ordered = DomainVec[SolverCandidate].new(); defer ordered.drop()
+    let mut i = 0
+    while i < candidates.len() {
+        let candidate = candidates.index_get(i)
+        if candidate.package == package && solver_constraints_ok(constraints, package, candidate.version) {
+            ordered.push(candidate)
+        }
+        i += 1
+    }
+    ordered.sort_by(solver_candidate_less)
+    i = 0
+    while i < ordered.len() {
+        let candidate = ordered.index_get(i)
+        selections.push(SolverSelection { package: package, version: candidate.version })
+        let before = constraints.len(); let mut j = 0
+        while j < candidate.dependencies.len() {
+            constraints.push(candidate.dependencies.index_get(j)); j += 1
+        }
+        if solver_constraints_ok(constraints, package, candidate.version) &&
+           solver_search(constraints, candidates, selections) { return true }
+        solver_pop_to(constraints, before)
+        let _discarded = selections.pop(); i += 1
+    }
+    return false
+}
+
+pub fn solver_resolve(input: SolverInput) -> Result[SolverResult, String] {
+    let constraints = DomainVec[SolverRequirement].new(); defer constraints.drop()
+    let selections = DomainVec[SolverSelection].new()
+    let mut i = 0
+    while i < input.requirements.len() { constraints.push(input.requirements.index_get(i)); i += 1 }
+    if !solver_search(constraints, input.candidates, selections) {
+        selections.drop(); return Err("pubgrub conflict: no version solution")
+    }
+    selections.sort_by(|left: SolverSelection, right: SolverSelection| {
+        return solver_string_less(left.package, right.package)
+    })
+    return Ok(SolverResult { selections: selections })
+}
+
+pub fn solver_result_destroy(result: SolverResult) { result.selections.drop() }
