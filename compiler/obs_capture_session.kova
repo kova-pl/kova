@@ -188,6 +188,29 @@ pub struct CaptureSessionController {
 }
 
 impl CaptureSessionController {
+    // Check quiescence without consuming the session owner. Callers must keep the
+    // session when writers are still live and retry after they complete.
+    pub fn try_destroy(mut self) -> bool {
+        let live_writers = if self.atomic_state != 0 {
+            atomic_fetch_add_i64(self.atomic_state + SESSION_ATOMIC_IN_FLIGHT, 0)
+        } else {
+            self.in_flight_writers
+        }
+        if live_writers > 0 {
+            return false
+        }
+        self.worker_armed.drop()
+        self.worker_pids.drop()
+        self.shard_metas.drop()
+        self.dropped_ranges.drop()
+        self.records.drop()
+        if self.atomic_state != 0 {
+            unsafe { free(self.atomic_state) }
+            self.atomic_state = 0
+        }
+        return true
+    }
+
     pub fn destroy(move self) -> void {
         let live_writers = if self.atomic_state != 0 {
             atomic_fetch_add_i64(self.atomic_state + SESSION_ATOMIC_IN_FLIGHT, 0)
