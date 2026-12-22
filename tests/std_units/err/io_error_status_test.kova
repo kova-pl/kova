@@ -1,0 +1,64 @@
+package tests.std_units.err.io_error_status_test
+
+import std.err.{AnyError, ErrorDisplay, ErrorStatus, Report}
+import std.err.{ErrorStatusProvider}
+import std.io.{IoErr}
+import std.net.{NetErr}
+import std.fs.capability.{FsErr}
+import std.http.{HttpErr}
+
+struct RetryError { code: String, message: String }
+
+impl ErrorDisplay for RetryError {
+    pub fn error_code(self) -> String { return self.code }
+    pub fn error_message(self) -> String { return self.message }
+}
+
+fn retry_error() -> RetryError {
+    return RetryError { code: "RETRY", message: "temporary failure" }
+}
+
+fn inner_retry(budget: i64) -> Report[RetryError] {
+    let mut attempts = 0
+    let mut report = Report[RetryError].new(retry_error()).with_status(ErrorStatus.Temporary)
+    while report.is_temporary() && attempts < budget {
+        attempts += 1
+    }
+    return report.into_persistent()
+}
+
+fn outer_retry(move report: Report[RetryError]) -> i64 {
+    if report.is_temporary() {
+        report.into_any().drop()
+        return 1
+    }
+    report.into_any().drop()
+    return 0
+}
+
+@test("core I/O errors expose recovery status")
+fn core_error_status_mappings() {
+    assert(IoErr.TimedOut.error_status() == ErrorStatus.Temporary)
+    assert(IoErr.Closed.error_status() == ErrorStatus.Permanent)
+    assert(NetErr.Timeout.error_status() == ErrorStatus.Temporary)
+    assert(NetErr.ConnectFailed.error_status() == ErrorStatus.Permanent)
+    assert(FsErr.NotFound.error_status() == ErrorStatus.Permanent)
+    assert(FsErr.PermissionDenied.error_status() == ErrorStatus.Permanent)
+    assert(FsErr.AlreadyExists.error_status() == ErrorStatus.Permanent)
+    assert(FsErr.ReadOnly.error_status() == ErrorStatus.Permanent)
+    assert(FsErr.NotAFile.error_status() == ErrorStatus.Permanent)
+    assert(FsErr.NotADirectory.error_status() == ErrorStatus.Permanent)
+    assert(FsErr.InvalidPath.error_status() == ErrorStatus.Permanent)
+    assert(HttpErr.Timeout.error_status() == ErrorStatus.Temporary)
+    assert(HttpErr.Network(NetErr.Timeout).error_status() == ErrorStatus.Temporary)
+    assert(HttpErr.Malformed.error_status() == ErrorStatus.Permanent)
+}
+
+@test("persistent inner retry result blocks outer retry")
+fn nested_retry_anti_storm() {
+    let report = inner_retry(3)
+    assert(report.is_persistent())
+    assert(!report.is_temporary())
+    assert_eq(outer_retry(report), 0)
+    assert_eq(AnyError.live_count(), 0)
+}
