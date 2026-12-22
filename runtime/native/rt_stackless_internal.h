@@ -79,6 +79,7 @@ struct keel_task_ctx {
 };
 
 #if defined(__LP64__) || defined(_WIN64) || defined(__aarch64__) || defined(__x86_64__)
+_Static_assert(sizeof(void*) == 8, "stackless ABI requires 64-bit pointers");
 _Static_assert(sizeof(keel_coro_frame_hdr_t) == 48, "KeelCoroFrameHeader must be 48 bytes");
 _Static_assert(offsetof(keel_coro_frame_hdr_t, resume_fn) == 0, "KeelCoroFrameHeader.resume_fn @ +0");
 _Static_assert(offsetof(keel_coro_frame_hdr_t, destroy_fn) == 8, "KeelCoroFrameHeader.destroy_fn @ +8");
@@ -92,6 +93,126 @@ _Static_assert(offsetof(keel_task_ctx_t, arena) == 16, "TaskLocalCtx.arena @ +16
 _Static_assert(offsetof(keel_task_ctx_t, sched_task_view) == 48, "TaskLocalCtx.sched_task_view @ +48");
 _Static_assert(offsetof(keel_task_ctx_t, pin_worker_tls) == 56, "TaskLocalCtx.pin_worker_tls @ +56");
 _Static_assert(offsetof(keel_task_ctx_t, ctx_frame) == 64, "TaskLocalCtx.ctx_frame @ +64");
+
+/* The stackless Kova implementation addresses these records by byte offset.
+ * Keep a C mirror beside the constants in runtime/coro/stackless.kova so a
+ * change to either side fails during compilation. */
+typedef struct keel_sl_sched_layout {
+    uint64_t gate;
+    uint64_t park;
+    uint64_t timers;
+    uint64_t workers;
+    uint64_t ready_head;
+    uint64_t ready_tail;
+    uint64_t wait_head;
+    uint64_t wait_tail;
+    uint64_t active;
+    uint64_t spawned;
+    uint64_t completed;
+    uint64_t limit;
+    uint64_t started;
+    uint8_t local;
+    uint8_t shutdown;
+    uint8_t draining;
+    uint8_t reserved[5];
+    uint64_t owner;
+    uint64_t bytes;
+} keel_sl_sched_layout_t;
+
+typedef struct keel_sl_task_layout {
+    uint64_t reserved_prefix[5];
+    uint64_t slab;
+    uint64_t envelope;
+    uint64_t causal;
+    uint64_t local_slot;
+    uint64_t wait_op;
+    uint64_t wait_node;
+    uint64_t sched;
+    uint64_t entry;
+    uint64_t arg;
+    uint64_t handle;
+    uint64_t frame_head;
+    uint64_t carrier;
+    uint64_t deadline;
+    uint64_t status;
+    uint64_t wait_channel;
+    uint64_t next_ready;
+    uint64_t prev_wait;
+    uint64_t next_wait;
+    int32_t state;
+    uint8_t rearm;
+    uint8_t timer_armed;
+    uint8_t wait_armed;
+    uint8_t destroying;
+    uint8_t wait_linked;
+    uint8_t reserved_link[3];
+    uint32_t obs_wait_gen;
+    uint64_t pin;
+    uint64_t reactor_timer;
+    uint64_t reactor_timer_slot;
+    uint64_t reactor_timer_extra;
+    uint64_t bytes;
+} keel_sl_task_layout_t;
+
+typedef struct keel_sl_reactor_node_layout {
+    uint64_t handle;
+    uint64_t slot;
+    uint64_t next;
+} keel_sl_reactor_node_layout_t;
+
+_Static_assert(offsetof(keel_sl_sched_layout_t, gate) == 0, "StacklessSched.gate @ +0");
+_Static_assert(offsetof(keel_sl_sched_layout_t, park) == 8, "StacklessSched.park @ +8");
+_Static_assert(offsetof(keel_sl_sched_layout_t, timers) == 16, "StacklessSched.timers @ +16");
+_Static_assert(offsetof(keel_sl_sched_layout_t, workers) == 24, "StacklessSched.workers @ +24");
+_Static_assert(offsetof(keel_sl_sched_layout_t, ready_head) == 32, "StacklessSched.ready_head @ +32");
+_Static_assert(offsetof(keel_sl_sched_layout_t, ready_tail) == 40, "StacklessSched.ready_tail @ +40");
+_Static_assert(offsetof(keel_sl_sched_layout_t, wait_head) == 48, "StacklessSched.wait_head @ +48");
+_Static_assert(offsetof(keel_sl_sched_layout_t, wait_tail) == 56, "StacklessSched.wait_tail @ +56");
+_Static_assert(offsetof(keel_sl_sched_layout_t, active) == 64, "StacklessSched.active @ +64");
+_Static_assert(offsetof(keel_sl_sched_layout_t, spawned) == 72, "StacklessSched.spawned @ +72");
+_Static_assert(offsetof(keel_sl_sched_layout_t, completed) == 80, "StacklessSched.completed @ +80");
+_Static_assert(offsetof(keel_sl_sched_layout_t, limit) == 88, "StacklessSched.limit @ +88");
+_Static_assert(offsetof(keel_sl_sched_layout_t, started) == 96, "StacklessSched.started @ +96");
+_Static_assert(offsetof(keel_sl_sched_layout_t, local) == 104, "StacklessSched.local @ +104");
+_Static_assert(offsetof(keel_sl_sched_layout_t, shutdown) == 105, "StacklessSched.shutdown @ +105");
+_Static_assert(offsetof(keel_sl_sched_layout_t, draining) == 106, "StacklessSched.draining @ +106");
+_Static_assert(offsetof(keel_sl_sched_layout_t, owner) == 112, "StacklessSched.owner @ +112");
+_Static_assert(offsetof(keel_sl_sched_layout_t, bytes) == 120, "StacklessSched.bytes @ +120");
+
+_Static_assert(offsetof(keel_sl_task_layout_t, slab) == 40, "StacklessTask.slab @ +40");
+_Static_assert(offsetof(keel_sl_task_layout_t, envelope) == 48, "StacklessTask.envelope @ +48");
+_Static_assert(offsetof(keel_sl_task_layout_t, causal) == 56, "StacklessTask.causal @ +56");
+_Static_assert(offsetof(keel_sl_task_layout_t, local_slot) == 64, "StacklessTask.local_slot @ +64");
+_Static_assert(offsetof(keel_sl_task_layout_t, wait_op) == 72, "StacklessTask.wait_op @ +72");
+_Static_assert(offsetof(keel_sl_task_layout_t, wait_node) == 80, "StacklessTask.wait_node @ +80");
+_Static_assert(offsetof(keel_sl_task_layout_t, sched) == 88, "StacklessTask.sched @ +88");
+_Static_assert(offsetof(keel_sl_task_layout_t, entry) == 96, "StacklessTask.entry @ +96");
+_Static_assert(offsetof(keel_sl_task_layout_t, arg) == 104, "StacklessTask.arg @ +104");
+_Static_assert(offsetof(keel_sl_task_layout_t, handle) == 112, "StacklessTask.handle @ +112");
+_Static_assert(offsetof(keel_sl_task_layout_t, frame_head) == 120, "StacklessTask.frame_head @ +120");
+_Static_assert(offsetof(keel_sl_task_layout_t, carrier) == 128, "StacklessTask.carrier @ +128");
+_Static_assert(offsetof(keel_sl_task_layout_t, deadline) == 136, "StacklessTask.deadline @ +136");
+_Static_assert(offsetof(keel_sl_task_layout_t, status) == 144, "StacklessTask.status @ +144");
+_Static_assert(offsetof(keel_sl_task_layout_t, wait_channel) == 152, "StacklessTask.wait_channel @ +152");
+_Static_assert(offsetof(keel_sl_task_layout_t, next_ready) == 160, "StacklessTask.next_ready @ +160");
+_Static_assert(offsetof(keel_sl_task_layout_t, prev_wait) == 168, "StacklessTask.prev_wait @ +168");
+_Static_assert(offsetof(keel_sl_task_layout_t, next_wait) == 176, "StacklessTask.next_wait @ +176");
+_Static_assert(offsetof(keel_sl_task_layout_t, state) == 184, "StacklessTask.state @ +184");
+_Static_assert(offsetof(keel_sl_task_layout_t, rearm) == 188, "StacklessTask.rearm @ +188");
+_Static_assert(offsetof(keel_sl_task_layout_t, timer_armed) == 189, "StacklessTask.timer_armed @ +189");
+_Static_assert(offsetof(keel_sl_task_layout_t, wait_armed) == 190, "StacklessTask.wait_armed @ +190");
+_Static_assert(offsetof(keel_sl_task_layout_t, destroying) == 191, "StacklessTask.destroying @ +191");
+_Static_assert(offsetof(keel_sl_task_layout_t, wait_linked) == 192, "StacklessTask.wait_linked @ +192");
+_Static_assert(offsetof(keel_sl_task_layout_t, obs_wait_gen) == 196, "StacklessTask.obs_wait_gen @ +196");
+_Static_assert(offsetof(keel_sl_task_layout_t, pin) == 200, "StacklessTask.pin @ +200");
+_Static_assert(offsetof(keel_sl_task_layout_t, reactor_timer) == 208, "StacklessTask.reactor_timer @ +208");
+_Static_assert(offsetof(keel_sl_task_layout_t, reactor_timer_slot) == 216, "StacklessTask.reactor_timer_slot @ +216");
+_Static_assert(offsetof(keel_sl_task_layout_t, reactor_timer_extra) == 224, "StacklessTask.reactor_timer_extra @ +224");
+_Static_assert(offsetof(keel_sl_task_layout_t, bytes) == 232, "StacklessTask.bytes @ +232");
+
+_Static_assert(offsetof(keel_sl_reactor_node_layout_t, handle) == 0, "ReactorNode.handle @ +0");
+_Static_assert(offsetof(keel_sl_reactor_node_layout_t, slot) == 8, "ReactorNode.slot @ +8");
+_Static_assert(offsetof(keel_sl_reactor_node_layout_t, next) == 16, "ReactorNode.next @ +16");
 #endif
 
 keel_scope_stacks_t* keel_task_ctx_scopes(keel_task_ctx_t* ctx);
