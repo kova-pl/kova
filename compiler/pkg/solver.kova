@@ -1,7 +1,6 @@
 //! Deterministic PubGrub package resolution primitives.
 package stage1.pkg.solver
 
-import x.semver.kernel
 import stage1.storage.vec.{DomainVec}
 import std.text.{byte_at, byte_len}
 
@@ -133,3 +132,805 @@ pub fn solver_resolve(input: SolverInput) -> Result[SolverResult, String] {
 }
 
 pub fn solver_result_destroy(result: SolverResult) { result.selections.drop() }
+
+// Local semantic-version support keeps the stage-1 solver independent of x.* packages.
+@pure
+extern "C" fn keel_str_byte_len(s: String) -> i64
+@pure
+extern "C" fn keel_str_byte_at(s: String, index: i64) -> i64
+@pure
+extern "C" fn keel_str_slice_cstr(s: String, start: i64, end: i64) -> String
+
+const MAX_COMPONENT: i64 = 9223372036854775807
+
+pub enum SemVerError {
+    InvalidVersion,
+    Overflow,
+}
+
+pub struct Version {
+    major: i64,
+    minor: i64,
+    patch: i64,
+    prerelease: String,
+    build: String,
+}
+
+impl Version {
+    @pure
+    pub fn major(self) -> i64 { return self.major }
+    @pure
+    pub fn minor(self) -> i64 { return self.minor }
+    @pure
+    pub fn patch(self) -> i64 { return self.patch }
+    @pure
+    pub fn prerelease(self) -> String { return self.prerelease }
+    @pure
+    pub fn build(self) -> String { return self.build }
+
+    @pure
+    pub fn to_string(self) -> String {
+        let major = self.major
+        let minor = self.minor
+        let patch = self.patch
+        let core = f"{major}.{minor}.{patch}"
+        let precedence = if self.prerelease == "" { core } else { core + "-" + self.prerelease }
+        return if self.build == "" { precedence } else { precedence + "+" + self.build }
+    }
+
+    // Return -1, 0, or 1 in SemVer precedence order.
+    @pure
+    pub fn compare(self, other: Version) -> i64 {
+        if self.major != other.major { return compare_i64(self.major, other.major) }
+        if self.minor != other.minor { return compare_i64(self.minor, other.minor) }
+        if self.patch != other.patch { return compare_i64(self.patch, other.patch) }
+        return compare_prerelease(self.prerelease, other.prerelease)
+    }
+
+    @pure
+    pub fn equals(self, other: Version) -> bool {
+        return self.compare(other) == 0
+    }
+}
+
+struct SemVerText {
+    text: String,
+    len: i64,
+}
+
+impl SemVerText {
+    @pure
+    fn open(text: String) -> SemVerText {
+        return SemVerText { text: text, len: unsafe { keel_str_byte_len(text) } }
+    }
+
+    @pure
+    fn byte(self, at: i64) -> i64 {
+        return unsafe { keel_str_byte_at(self.text, at) }
+    }
+
+    @pure
+    fn slice(self, start: i64, end: i64) -> String {
+        return unsafe { keel_str_slice_cstr(self.text, start, end) }
+    }
+}
+
+struct NumberScan {
+    value: i64,
+    end: i64,
+}
+
+struct IdentifierScan {
+    end: i64,
+    numeric: bool,
+}
+
+@pure
+fn is_digit(byte: i64) -> bool {
+    return byte >= 48 && byte <= 57
+}
+
+@pure
+fn is_identifier_byte(byte: i64) -> bool {
+    return is_digit(byte) || byte == 45 || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+@pure
+fn scan_number(input: SemVerText, start: i64) -> Result[NumberScan, SemVerError] {
+    let first = input.byte(start)
+    if !is_digit(first) || (first == 48 && is_digit(input.byte(start + 1))) {
+        return Err(SemVerError.InvalidVersion)
+    }
+
+    let mut value = first - 48
+    let mut pos = start + 1
+    while is_digit(input.byte(pos)) {
+        let digit = input.byte(pos) - 48
+        if value > (MAX_COMPONENT - digit) / 10 { return Err(SemVerError.Overflow) }
+        value = value * 10 + digit
+        pos += 1
+    }
+    return Ok(NumberScan { value: value, end: pos })
+}
+
+@pure
+fn scan_identifier(input: SemVerText, start: i64) -> IdentifierScan {
+    let mut pos = start
+    let mut numeric = true
+    while is_identifier_byte(input.byte(pos)) {
+        numeric = numeric && is_digit(input.byte(pos))
+        pos += 1
+    }
+    return IdentifierScan { end: pos, numeric: numeric }
+}
+
+@pure
+fn scan_identifiers(input: SemVerText, start: i64, prerelease: bool) -> Result[i64, SemVerError] {
+    let mut pos = start
+    while true {
+        let identifier = scan_identifier(input, pos)
+        if identifier.end == pos ||
+        (prerelease && identifier.numeric && identifier.end - pos > 1 && input.byte(pos) == 48) {
+            return Err(SemVerError.InvalidVersion)
+        }
+        if input.byte(identifier.end) != 46 { return Ok(identifier.end) }
+        pos = identifier.end + 1
+    }
+    return Err(SemVerError.InvalidVersion)
+}
+
+@pure
+pub fn parse_version(text: String) -> Result[Version, SemVerError] {
+    let input = SemVerText.open(text)
+    let major = scan_number(input, 0)?
+    if input.byte(major.end) != 46 { return Err(SemVerError.InvalidVersion) }
+    let minor = scan_number(input, major.end + 1)?
+    if input.byte(minor.end) != 46 { return Err(SemVerError.InvalidVersion) }
+    let patch = scan_number(input, minor.end + 1)?
+    return finish_version(input, major.value, minor.value, patch)
+}
+
+@pure
+fn finish_version(
+    input: SemVerText,
+    major: i64,
+    minor: i64,
+    patch: NumberScan,
+) -> Result[Version, SemVerError] {
+    let mut pos = patch.end
+    let mut prerelease = ""
+    let mut build = ""
+    if input.byte(pos) == 45 {
+        let start = pos + 1
+        pos = scan_identifiers(input, start, true)?
+        prerelease = input.slice(start, pos)
+    }
+    if input.byte(pos) == 43 {
+        let start = pos + 1
+        pos = scan_identifiers(input, start, false)?
+        build = input.slice(start, pos)
+    }
+    if pos != input.len { return Err(SemVerError.InvalidVersion) }
+
+    return Ok(Version {
+        major: major, minor: minor, patch: patch.value, prerelease: prerelease, build: build,
+    })
+}
+
+@pure
+fn compare_i64(left: i64, right: i64) -> i64 {
+    if left < right { return -1 }
+    if left > right { return 1 }
+    return 0
+}
+
+@pure
+fn compare_prerelease(left: String, right: String) -> i64 {
+    if left == right { return 0 }
+    if left == "" { return 1 }
+    if right == "" { return -1 }
+
+    let lhs = SemVerText.open(left)
+    let rhs = SemVerText.open(right)
+    let mut lpos = 0
+    let mut rpos = 0
+    while lpos < lhs.len && rpos < rhs.len {
+        let a = scan_identifier(lhs, lpos)
+        let b = scan_identifier(rhs, rpos)
+        if a.numeric != b.numeric { return if a.numeric { -1 } else { 1 } }
+
+        // Numeric identifiers have no leading zeroes, so length compares
+        // magnitudes without conversion or overflow.
+        let length_order = compare_i64(a.end - lpos, b.end - rpos)
+        if a.numeric && length_order != 0 { return length_order }
+        while lpos < a.end && rpos < b.end {
+            let order = compare_i64(lhs.byte(lpos), rhs.byte(rpos))
+            if order != 0 { return order }
+            lpos += 1
+            rpos += 1
+        }
+        if length_order != 0 { return length_order }
+        lpos += 1
+        rpos += 1
+    }
+    if lpos < lhs.len { return 1 }
+    if rpos < rhs.len { return -1 }
+    return 0
+}
+
+
+@pure
+extern "C" fn keel_buf_new() -> i64
+@pure
+extern "C" fn keel_buf_push_str_r(handle: i64, text: String) -> i64
+@pure
+extern "C" fn keel_buf_as_str(handle: i64) -> String
+@pure
+extern "C" fn keel_buf_free(handle: i64) -> void
+
+// Intervals are half-open in precedence order. None is the end of the
+// domain, just after the largest representable stable version.
+struct Interval {
+    lower: Version,
+    upper: Option[Version],
+}
+
+pub struct Range {
+    // An immutable String owns the sorted, disjoint intervals. Each line
+    // holds the lower version, a space, and the upper version (empty at the end
+    // of the version domain). All boundary versions omit build metadata.
+    intervals: String,
+}
+
+impl Range {
+    @pure
+    pub fn empty() -> Range {
+        return Range { intervals: "" }
+    }
+
+    @pure
+    pub fn any() -> Range {
+        return range_from_interval(Interval { lower: range_minimum(), upper: None })
+    }
+
+    @pure
+    pub fn exact(version: Version) -> Range {
+        let lower = version_without_build(version)
+        return range_from_interval(Interval { lower: lower, upper: version_successor(lower) })
+    }
+
+    @pure
+    pub fn is_satisfiable(self) -> bool {
+        return self.intervals != ""
+    }
+
+    @pure
+    pub fn contains(self, version: Version) -> bool {
+        let input = SemVerText.open(self.intervals)
+        let mut pos = 0
+        while pos < input.len {
+            let entry = read_interval(input, pos)
+            if version.compare(entry.interval.lower) < 0 { return false }
+            if before_upper(version, entry.interval.upper) { return true }
+            pos = entry.end
+        }
+        return false
+    }
+
+    @pure
+    pub fn intersection(self, other: Range) -> Range {
+        let mut left = IntervalCursor.open(self)
+        let mut right = IntervalCursor.open(other)
+        let output = RangeBuffer.open()
+        defer output.close()
+        while true {
+            let Some(a) = left.entry else { break }
+            let Some(b) = right.entry else { break }
+            let overlap = intersect_intervals(a.interval, b.interval)
+            if before_upper(overlap.lower, overlap.upper) {
+                output.append(overlap)
+            }
+
+            if compare_uppers(a.interval.upper, b.interval.upper) <= 0 {
+                left = left.advance(a.end)
+            } else {
+                right = right.advance(b.end)
+            }
+        }
+        return output.range()
+    }
+
+    @pure
+    pub fn union(self, other: Range) -> Range {
+        if !self.is_satisfiable() { return other }
+        if !other.is_satisfiable() { return self }
+        let mut left = IntervalCursor.open(self)
+        let mut right = IntervalCursor.open(other)
+        let output = RangeBuffer.open()
+        defer output.close()
+        let mut pending: Option[Interval] = None
+        while true {
+            let interval = if starts_first(left.entry, right.entry) {
+                let Some(entry) = left.entry else { break }
+                left = left.advance(entry.end)
+                entry.interval
+            } else {
+                let Some(entry) = right.entry else { break }
+                right = right.advance(entry.end)
+                entry.interval
+            }
+
+            match pending {
+                Some(previous) => {
+                    if compare_uppers(previous.upper, Some(interval.lower)) < 0 {
+                        output.append(previous)
+                        pending = Some(interval)
+                    } else if compare_uppers(previous.upper, interval.upper) < 0 {
+                        pending = Some(Interval { lower: previous.lower, upper: interval.upper })
+                    }
+                },
+                None => { pending = Some(interval) },
+            }
+        }
+        match pending {
+            Some(last) => { output.append(last) },
+            None => {},
+        }
+        return output.range()
+    }
+
+    @pure
+    pub fn canonical(self) -> String {
+        if !self.is_satisfiable() { return "<0.0.0-0" }
+        let input = SemVerText.open(self.intervals)
+        let output = RangeBuffer.open()
+        defer output.close()
+        let mut pos = 0
+        while pos < input.len {
+            let entry = read_interval(input, pos)
+            if pos > 0 { output.push(" || ") }
+            output.push(format_interval(entry.interval))
+            pos = entry.end
+        }
+        return output.text()
+    }
+}
+
+struct IntervalEntry {
+    interval: Interval,
+    end: i64,
+}
+
+struct IntervalCursor {
+    input: SemVerText,
+    entry: Option[IntervalEntry],
+}
+
+impl IntervalCursor {
+    @pure
+    fn open(range: Range) -> IntervalCursor {
+        let input = SemVerText.open(range.intervals)
+        return IntervalCursor { input: input, entry: None }.advance(0)
+    }
+
+    @pure
+    fn advance(self, pos: i64) -> IntervalCursor {
+        let entry: Option[IntervalEntry] = if pos < self.input.len { Some(read_interval(
+            self.input,
+            pos,
+        )) } else { None }
+        return IntervalCursor { input: self.input, entry: entry }
+    }
+}
+
+struct RangeBuffer {
+    handle: i64,
+}
+
+impl RangeBuffer {
+    @pure
+    fn open() -> RangeBuffer {
+        let handle = unsafe { keel_buf_new() }
+        assert_msg(handle != 0, "could not allocate a SemVer range buffer")
+        return RangeBuffer { handle: handle }
+    }
+
+    @pure
+    fn push(self, text: String) {
+        let status = unsafe { keel_buf_push_str_r(self.handle, text) }
+        assert_msg(status == 0, "could not grow a SemVer range buffer")
+    }
+
+    @pure
+    fn append(self, interval: Interval) {
+        self.push(interval.lower.to_string())
+        self.push(" ")
+        match interval.upper {
+            Some(end) => { self.push(end.to_string()) },
+            None => {},
+        }
+        self.push("\n")
+    }
+
+    @pure
+    fn text(self) -> String {
+        return unsafe { keel_buf_as_str(self.handle) } + ""
+    }
+
+    @pure
+    fn range(self) -> Range {
+        return Range { intervals: self.text() }
+    }
+
+    @pure
+    fn close(self) {
+        unsafe { keel_buf_free(self.handle) }
+    }
+}
+
+@pure
+fn read_bound(input: SemVerText, start: i64, end: i64) -> Version {
+    return parse_version(input.slice(start, end)) catch {
+        assert_msg(false, "invalid internal SemVer range boundary")
+        range_minimum()
+    }
+}
+
+@pure
+fn read_interval(input: SemVerText, start: i64) -> IntervalEntry {
+    let mut separator = start
+    while input.byte(separator) != 32 { separator += 1 }
+    let upper_start = separator + 1
+    let mut end = upper_start
+    while input.byte(end) != 10 { end += 1 }
+
+    let lower = read_bound(input, start, separator)
+    let upper: Option[Version] = if end == upper_start { None } else { Some(read_bound(
+        input,
+        upper_start,
+        end,
+    )) }
+    return IntervalEntry { interval: Interval { lower: lower, upper: upper }, end: end + 1 }
+}
+
+@pure
+fn version_without_build(version: Version) -> Version {
+    return Version {
+        major: version.major,
+        minor: version.minor,
+        patch: version.patch,
+        prerelease: version.prerelease,
+        build: "",
+    }
+}
+
+@pure
+fn core_floor(major: i64, minor: i64, patch: i64) -> Version {
+    return Version { major: major, minor: minor, patch: patch, prerelease: "0", build: "" }
+}
+
+@pure
+fn range_minimum() -> Version {
+    return core_floor(0, 0, 0)
+}
+
+// Advance the selected component and clear the less significant components.
+// Carry at the representation limit so the upper bound never wraps.
+@pure
+fn next_core_floor(version: Version, components: i64) -> Option[Version] {
+    if components == 3 && version.patch < MAX_COMPONENT {
+        return Some(core_floor(version.major, version.minor, version.patch + 1))
+    }
+    if components >= 2 && version.minor < MAX_COMPONENT {
+        return Some(core_floor(version.major, version.minor + 1, 0))
+    }
+    if version.major < MAX_COMPONENT {
+        return Some(core_floor(version.major + 1, 0, 0))
+    }
+    return None
+}
+
+// Appending the smallest identifier gives the immediate successor of any
+// prerelease. A stable version is followed by the next core's first prerelease.
+@pure
+fn version_successor(version: Version) -> Option[Version] {
+    if version.prerelease == "" { return next_core_floor(version, 3) }
+    return Some(Version {
+        major: version.major, minor: version.minor, patch: version.patch,
+        prerelease: version.prerelease + ".0", build: "",
+    })
+}
+
+@pure
+fn before_upper(version: Version, upper: Option[Version]) -> bool {
+    return match upper {
+        Some(end) => version.compare(end) < 0,
+        None => true,
+    }
+}
+
+@pure
+fn compare_uppers(left: Option[Version], right: Option[Version]) -> i64 {
+    return match left {
+        Some(a) => match right {
+            Some(b) => a.compare(b),
+            None => -1,
+        },
+        None => match right {
+            Some(_) => 1,
+            None => 0,
+        },
+    }
+}
+
+@pure
+fn intersect_intervals(a: Interval, b: Interval) -> Interval {
+    let lower = if a.lower.compare(b.lower) < 0 { b.lower } else { a.lower }
+    let upper = if compare_uppers(a.upper, b.upper) < 0 { a.upper } else { b.upper }
+    return Interval { lower: lower, upper: upper }
+}
+
+@pure
+fn starts_first(left: Option[IntervalEntry], right: Option[IntervalEntry]) -> bool {
+    let Some(b) = right else { return true }
+    let Some(a) = left else { return false }
+    return a.interval.lower.compare(b.interval.lower) <= 0
+}
+
+@pure
+fn range_from_interval(interval: Interval) -> Range {
+    if !before_upper(interval.lower, interval.upper) { return Range.empty() }
+    let output = RangeBuffer.open()
+    defer output.close()
+    output.append(interval)
+    return output.range()
+}
+
+@pure
+fn format_interval(interval: Interval) -> String {
+    if compare_uppers(version_successor(interval.lower), interval.upper) == 0 {
+        return "=" + interval.lower.to_string()
+    }
+
+    let lower = if interval.lower.equals(range_minimum()) { "" } else { ">=" + interval.lower.to_string() }
+    return match interval.upper {
+        Some(end) => {
+            let upper = "<" + end.to_string()
+            if lower == "" { upper } else { lower + " " + upper }
+        },
+        None => if lower == "" { "*" } else { lower },
+    }
+}
+
+
+pub enum RangeError {
+    InvalidRange,
+    Overflow,
+}
+
+enum RangeOperator {
+    Bare,
+    Equal,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    Caret,
+    Tilde,
+}
+
+struct OperatorScan {
+    operator: RangeOperator,
+    end: i64,
+}
+
+struct VersionPattern {
+    // A complete operand keeps its prerelease. A prefix operand begins
+    // at the lowest prerelease of its zero-filled core.
+    lower: Version,
+    precision: i64,
+}
+
+impl VersionPattern {
+    @pure
+    fn end(self) -> Option[Version] {
+        if self.precision == 0 { return None }
+        if self.precision == 3 { return version_successor(self.lower) }
+        return next_core_floor(self.lower, self.precision)
+    }
+}
+
+struct PatternScan {
+    pattern: VersionPattern,
+    end: i64,
+}
+
+struct RangeTerm {
+    interval: Interval,
+    end: i64,
+}
+
+@pure
+pub fn parse_range(text: String) -> Result[Range, RangeError] {
+    let input = SemVerText.open(text)
+    let mut pos = skip_range_spaces(input, 0)
+
+    // Merge runs of equal size as clauses arrive. A Keel String holds at
+    // most 2^32-1 bytes, and each extra union clause uses at least 3 bytes.
+    let mut runs: [32]Range = [Range.empty(); 32]
+    while true {
+        let clause = scan_range_clause(input, pos)?
+        let mut range = range_from_interval(clause.interval)
+        if range.is_satisfiable() {
+            let mut slot = 0
+            while runs[slot].is_satisfiable() {
+                range = runs[slot].union(range)
+                runs[slot] = Range.empty()
+                slot += 1
+            }
+            runs[slot] = range
+        }
+
+        if clause.end == input.len { break }
+        if input.byte(clause.end + 1) != 124 { return Err(RangeError.InvalidRange) }
+        pos = skip_range_spaces(input, clause.end + 2)
+    }
+
+    let mut result = Range.empty()
+    let mut slot = 0
+    while slot < 32 {
+        result = result.union(runs[slot])
+        slot += 1
+    }
+    return Ok(result)
+}
+
+@pure
+fn scan_range_clause(input: SemVerText, start: i64) -> Result[RangeTerm, RangeError] {
+    let first = scan_range_term(input, start)?
+    let mut interval = first.interval
+    let mut pos = first.end
+    while true {
+        let next = skip_range_spaces(input, pos)
+        if next == input.len || input.byte(next) == 124 {
+            return Ok(RangeTerm { interval: interval, end: next })
+        }
+        if pos == next { return Err(RangeError.InvalidRange) }
+        let term = scan_range_term(input, next)?
+        interval = intersect_intervals(interval, term.interval)
+        pos = term.end
+    }
+    return Err(RangeError.InvalidRange)
+}
+
+@pure
+fn scan_range_term(input: SemVerText, start: i64) -> Result[RangeTerm, RangeError] {
+    let operator = scan_range_operator(input, start)
+    let left = scan_range_pattern(input, skip_range_spaces(input, operator.end))?
+
+    if operator.end == start {
+        let dash = skip_range_spaces(input, left.end)
+        if dash > left.end && input.byte(dash) == 45 && is_range_space(input.byte(dash + 1)) {
+            let right = scan_range_pattern(input, skip_range_spaces(input, dash + 1))?
+            return Ok(RangeTerm {
+                interval: Interval { lower: left.pattern.lower, upper: right.pattern.end() },
+                end: right.end,
+            })
+        }
+    }
+
+    return Ok(RangeTerm {
+        interval: comparator_interval(operator.operator, left.pattern),
+        end: left.end,
+    })
+}
+
+@pure
+fn comparator_interval(operator: RangeOperator, pattern: VersionPattern) -> Interval {
+    let minimum = range_minimum()
+    let lower = pattern.lower
+    return match operator {
+        RangeOperator.Bare => Interval { lower: lower, upper: pattern.end() },
+        RangeOperator.Equal => Interval { lower: lower, upper: pattern.end() },
+        RangeOperator.Less => Interval { lower: minimum, upper: Some(lower) },
+        RangeOperator.LessEqual => Interval { lower: minimum, upper: pattern.end() },
+        RangeOperator.GreaterEqual => Interval { lower: lower, upper: None },
+        RangeOperator.Greater => match pattern.end() {
+            Some(end) => Interval { lower: end, upper: None },
+            None => Interval { lower: minimum, upper: Some(minimum) },
+        },
+        RangeOperator.Caret => Interval { lower: lower, upper: compatible_end(pattern) },
+        RangeOperator.Tilde => Interval { lower: lower, upper: tilde_end(pattern) },
+    }
+}
+
+@pure
+fn compatible_end(pattern: VersionPattern) -> Option[Version] {
+    if pattern.precision == 0 { return None }
+    let version = pattern.lower
+    if version.major != 0 || pattern.precision == 1 { return next_core_floor(version, 1) }
+    if version.minor != 0 || pattern.precision == 2 { return next_core_floor(version, 2) }
+    return next_core_floor(version, 3)
+}
+
+@pure
+fn tilde_end(pattern: VersionPattern) -> Option[Version] {
+    if pattern.precision == 0 { return None }
+    return next_core_floor(pattern.lower, if pattern.precision == 1 { 1 } else { 2 })
+}
+
+@pure
+fn scan_range_operator(input: SemVerText, pos: i64) -> OperatorScan {
+    let byte = input.byte(pos)
+    let next = pos + 1
+    let inclusive = input.byte(next) == 61
+    return match byte {
+        61 => OperatorScan { operator: RangeOperator.Equal, end: next },
+        60 => if inclusive {
+            OperatorScan { operator: RangeOperator.LessEqual, end: next + 1 }
+        } else {
+            OperatorScan { operator: RangeOperator.Less, end: next }
+        },
+        62 => if inclusive {
+            OperatorScan { operator: RangeOperator.GreaterEqual, end: next + 1 }
+        } else {
+            OperatorScan { operator: RangeOperator.Greater, end: next }
+        },
+        94 => OperatorScan { operator: RangeOperator.Caret, end: next },
+        126 => OperatorScan { operator: RangeOperator.Tilde, end: next },
+        _ => OperatorScan { operator: RangeOperator.Bare, end: pos },
+    }
+}
+
+@pure
+fn is_range_space(byte: i64) -> bool {
+    return byte == 32 || (byte >= 9 && byte <= 13)
+}
+
+@pure
+fn skip_range_spaces(input: SemVerText, start: i64) -> i64 {
+    let mut pos = start
+    while is_range_space(input.byte(pos)) { pos += 1 }
+    return pos
+}
+
+@pure
+fn scan_range_pattern(input: SemVerText, start: i64) -> Result[PatternScan, RangeError] {
+    let mut end = start
+    while end < input.len && !is_range_space(input.byte(end)) && input.byte(end) != 124 { end += 1 }
+    let token = SemVerText.open(input.slice(start, end))
+    let pattern = parse_version_pattern(token) catch error {
+        return Err(match error {
+            SemVerError.InvalidVersion => RangeError.InvalidRange,
+            SemVerError.Overflow => RangeError.Overflow,
+        })
+    }
+    return Ok(PatternScan { pattern: pattern, end: end })
+}
+
+@pure
+fn prefix_ends_at(input: SemVerText, pos: i64) -> bool {
+    return pos == input.len || (pos + 2 == input.len && input.byte(pos) == 46 && input.byte(pos + 1) == 42)
+}
+
+@pure
+fn parse_version_pattern(input: SemVerText) -> Result[VersionPattern, SemVerError] {
+    if input.len == 1 && input.byte(0) == 42 {
+        return Ok(VersionPattern { lower: range_minimum(), precision: 0 })
+    }
+    let major = scan_number(input, 0)?
+    if prefix_ends_at(input, major.end) {
+        return Ok(VersionPattern { lower: core_floor(major.value, 0, 0), precision: 1 })
+    }
+    if input.byte(major.end) != 46 { return Err(SemVerError.InvalidVersion) }
+
+    let minor = scan_number(input, major.end + 1)?
+    if prefix_ends_at(input, minor.end) {
+        return Ok(VersionPattern { lower: core_floor(major.value, minor.value, 0), precision: 2 })
+    }
+    if input.byte(minor.end) != 46 { return Err(SemVerError.InvalidVersion) }
+
+    let patch = scan_number(input, minor.end + 1)?
+    let version = finish_version(input, major.value, minor.value, patch)?
+    return Ok(VersionPattern { lower: version_without_build(version), precision: 3 })
+}
