@@ -7,7 +7,7 @@ import std.bytes.{Bytes, BytesErr}
 import std.err.{ErrorDisplay, ErrorStatus, Report}
 import std.collections.{Vec}
 import std.internal.sync.{CoMutex}
-import std.sync.{LockSlot, Mutex}
+import std.sync.{LockSlot}
 import std.fmt
 import std.task
 import std.obs.trace.{trace_id, span_id}
@@ -133,6 +133,33 @@ fn write_json_value(buffer: i64, value: LogValue) -> void {
 const REPORT_EVENT_PREFIX: String = "__kova_report__:"
 const REPORT_RING_CAPACITY: i64 = 128
 
+struct ReportRing {
+    next_id: i64,
+    encoded: String,
+}
+
+struct ReportMutex[T] {
+    gate: CoMutex,
+    cell: LockSlot[T],
+}
+
+impl[T] ReportMutex[T] {
+    fn new(move initial: T) -> ReportMutex[T] {
+        return ReportMutex[T] { gate: CoMutex.create(), cell: LockSlot[T].new(move initial) }
+    }
+
+    fn with_lock[R](self, f: fn(mut T) -> R) -> R {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.cell.write[R](f)
+    }
+}
+
+let REPORT_RING: ReportMutex[ReportRing] = ReportMutex[ReportRing].new(ReportRing {
+    next_id: 1,
+    encoded: "0|",
+})
+
 fn report_ring_index(s: String, target: i64) -> i64 {
     let mut index = 0
     while index < byte_len(s) {
@@ -142,62 +169,67 @@ fn report_ring_index(s: String, target: i64) -> i64 {
     return -1
 }
 
-fn report_ring_slot() -> std.task.Local[String] {
-    return std.task.Local[String].named("std.obs.report-ring")
-}
-
 fn report_ring_count(encoded: String) -> i64 {
     let separator = report_ring_index(encoded, 124)
     if separator <= 0 { return 0 }
     return std.text.parse_i64(byte_slice(encoded, 0, separator)) ?? 0
 }
 
-fn report_ring_binding_slot() -> std.task.Local[i64] {
-    return std.task.Local[i64].named("std.obs.report-ring-binding")
-}
-
-fn report_ring_set(value: String) -> void {
-    let state_slot = report_ring_slot()
-    let binding_slot = report_ring_binding_slot()
-    let old_binding = binding_slot.get_or(0)
-    if old_binding != 0 {
-        binding_slot.__pop(old_binding)
-    }
-    let new_binding = state_slot.__push(value)
-    binding_slot.__push(new_binding)
-}
-
-fn report_ring_append(payload: String) -> void {
-    let slot = report_ring_slot()
-    let existing = slot.get_or("")
-    let count = report_ring_count(existing)
-    let mut records = if count >= REPORT_RING_CAPACITY {
-        let first = byte_slice(existing, report_ring_index(existing, 124) + 1, byte_len(existing))
-        let first_separator = report_ring_index(first, 58)
-        if first_separator < 0 { "" } else {
-            let first_length = std.text.parse_i64(byte_slice(first, 0, first_separator)) ?? 0
-            byte_slice(first, first_separator + 1 + first_length, byte_len(first))
+fn report_ring_append(payload: String) -> i64 {
+    return REPORT_RING.with_lock[i64](|state| {
+        let report_id = state.next_id
+        state.next_id += 1
+        let encoded = state.encoded
+        let separator = report_ring_index(encoded, 124)
+        let count = report_ring_count(encoded)
+        let mut records = byte_slice(encoded, separator + 1, byte_len(encoded))
+        if count >= REPORT_RING_CAPACITY {
+            let first_separator = report_ring_index(records, 58)
+            if first_separator >= 0 {
+                let first_length = std.text.parse_i64(byte_slice(records, 0, first_separator)) ?? 0
+                let first_end = first_separator + 1 + first_length
+                records = byte_slice(records, first_end, byte_len(records))
+            }
         }
-    } else { byte_slice(existing, report_ring_index(existing, 124) + 1, byte_len(existing)) }
-    let next_count = if count >= REPORT_RING_CAPACITY { REPORT_RING_CAPACITY } else { count + 1 }
-    report_ring_set(fmt_i64(next_count) + "|" + records + fmt_i64(byte_len(payload)) + ":" + payload)
+        let next_count = if count >= REPORT_RING_CAPACITY { REPORT_RING_CAPACITY } else { count + 1 }
+        state.encoded = fmt_i64(next_count) + "|" + records + fmt_i64(report_id) + ":" + fmt_i64(byte_len(payload)) + ":" + payload
+        return report_id
+    })
 }
 
-fn report_ring_take() -> Option[String] {
-    let slot = report_ring_slot()
-    let encoded = slot.get() ?? ""
-    let separator = report_ring_index(encoded, 124)
-    if separator < 0 { return None }
-    let body = byte_slice(encoded, separator + 1, byte_len(encoded))
-    let length_separator = report_ring_index(body, 58)
-    if length_separator < 0 { return None }
-    let length = std.text.parse_i64(byte_slice(body, 0, length_separator)) ?? 0
-    if length < 0 || length_separator + 1 + length > byte_len(body) { return None }
-    let payload = byte_slice(body, length_separator + 1, length_separator + 1 + length)
-    let remainder = byte_slice(body, length_separator + 1 + length, byte_len(body))
-    let count = report_ring_count(encoded)
-    report_ring_set(if count <= 1 { "" } else { fmt_i64(count - 1) + "|" + remainder })
-    return Some(payload)
+fn report_ring_take(report_id: i64) -> Option[String] {
+    return REPORT_RING.with_lock[Option[String]](|state| {
+        let encoded = state.encoded
+        let separator = report_ring_index(encoded, 124)
+        if separator < 0 { return None }
+        let mut records = byte_slice(encoded, separator + 1, byte_len(encoded))
+        let count = report_ring_count(encoded)
+        let mut prefix = ""
+        let mut index = 0
+        while index < count {
+            let id_separator = report_ring_index(records, 58)
+            if id_separator < 0 { return None }
+            let current_id = std.text.parse_i64(byte_slice(records, 0, id_separator)) ?? 0
+            let body = byte_slice(records, id_separator + 1, byte_len(records))
+            let length_separator = report_ring_index(body, 58)
+            if length_separator < 0 { return None }
+            let length = std.text.parse_i64(byte_slice(body, 0, length_separator)) ?? 0
+            let payload_start = id_separator + 1 + length_separator + 1
+            let payload_end = payload_start + length
+            if payload_end > byte_len(records) { return None }
+            let payload = byte_slice(records, payload_start, payload_end)
+            let remainder = byte_slice(records, payload_end, byte_len(records))
+            if current_id == report_id {
+                let next_count = count - 1
+                state.encoded = fmt_i64(next_count) + "|" + prefix + remainder
+                return Some(payload)
+            }
+            prefix = prefix + byte_slice(records, 0, payload_end)
+            records = remainder
+            index += 1
+        }
+        return None
+    })
 }
 
 
@@ -284,7 +316,8 @@ pub fn poll_event() -> Option[ObsEvent] {
     let mut event_name = export_text_to_string(record.message)
     if starts_with(event_name, REPORT_EVENT_PREFIX) {
         let status = byte_slice(event_name, byte_len(REPORT_EVENT_PREFIX), byte_len(event_name))
-        event_name = report_ring_take() ?? ""
+        let report_id = fields.get_int("__kova_report_id") ?? 0
+        event_name = report_ring_take(report_id) ?? ""
         fields = LogFields.empty().str("status", status)
     }
     return Some(ObsEvent {
@@ -298,7 +331,6 @@ pub fn poll_event() -> Option[ObsEvent] {
     })
 }
 
-@inline(.never)
 fn log_anchor_context() -> i64 {
     let envelope = current_task_envelope()
     let trace = if envelope.trace_id_hi != 0 || envelope.trace_id_lo != 0 { 1 } else { 0 }
@@ -531,10 +563,11 @@ pub fn record_failure_at[E: ErrorDisplay](report: Report[E], site_id: u32) -> Em
     let payload = report.format_json()
     let status = report.status()
     let status_name = error_status_name(status)
-    let fields = LogFields.empty().str("status", status_name)
+    let report_id = report_ring_append(payload)
+    let fields = LogFields.empty().str("status", status_name).int("__kova_report_id", report_id)
     let event = ObsEvent.create(LogLevel.Error, REPORT_EVENT_PREFIX + status_name).with_site(site_id).with_fields(fields)
     let receipt = emit(event)
-    if receipt.admitted { report_ring_append(payload) }
+    if !receipt.admitted { report_ring_take(report_id) }
     return receipt
 }
 
