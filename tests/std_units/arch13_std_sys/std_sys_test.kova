@@ -486,14 +486,50 @@ fn test_process_ext_output_exceeds_max_output_bytes() {
     assert(started.elapsed().as_ns() < Duration.from_secs(15).as_ns())
 }
 
-@test("std.process Cmd extended timeout returns in finite time with background descendant")
+fn pid_file_ready(pid_path: String) -> bool {
+    let mut chk = Cmd.new("sh") catch { return false }
+    chk.push_arg("-c")
+    chk.push_arg("pid=$(tr -cd '0-9' < \"$1\" 2>/dev/null); [ -n \"$pid\" ]")
+    chk.push_arg("_")
+    chk.push_arg(pid_path)
+    let out = chk.output() catch { return false }
+    let ok = out.success()
+    out.drop()
+    return ok
+}
+
+fn wait_pid_file_gone(pid_path: String) -> bool {
+    let mut attempts = 0
+    while attempts < 100 {
+        let mut chk = Cmd.new("sh") catch { return false }
+        chk.push_arg("-c")
+        chk.push_arg("pid=$(tr -cd '0-9' < \"$1\" 2>/dev/null); [ -n \"$pid\" ] && (! kill -0 \"$pid\" 2>/dev/null || ([ -r \"/proc/$pid/status\" ] && grep -q '^State:[[:space:]]*[ZX]' \"/proc/$pid/status\"))")
+        chk.push_arg("_")
+        chk.push_arg(pid_path)
+        let out = chk.output() catch { return false }
+        let gone = out.success()
+        out.drop()
+        if gone { return true }
+        sleep(Duration.from_millis(10))
+        attempts += 1
+    }
+    return false
+}
+
+@test("std.process Cmd extended timeout returns in finite time and kills background descendant")
 fn test_process_ext_background_child_timeout() {
     if host_os() == "windows" { return }
 
+    let tmp = ScopedTempDir.new(temp_dir()) catch { assert(false); return }
+    defer { tmp.close() catch {} }
+
+    let pid1_path = path_join(tmp.path(), "bg_timeout_1.pid")
     let started1 = Instant.now()
     let mut cmd1 = Cmd.new("sh") catch { assert(false); return }
     cmd1.push_arg("-c")
-    cmd1.push_arg("sleep 60 &")
+    cmd1.push_arg("sleep 60 & echo $! > \"$1\"")
+    cmd1.push_arg("_")
+    cmd1.push_arg(pid1_path)
     cmd1.stdin_str("")
     cmd1.set_timeout(Duration.from_millis(200))
     let out1 = cmd1.output() catch { assert(false); return }
@@ -501,11 +537,15 @@ fn test_process_ext_background_child_timeout() {
     assert(out1.timed_out)
     assert(!out1.success())
     assert(started1.elapsed().as_ns() < Duration.from_secs(5).as_ns())
+    assert(wait_pid_file_gone(pid1_path))
 
+    let pid2_path = path_join(tmp.path(), "bg_timeout_2.pid")
     let started2 = Instant.now()
     let mut cmd2 = Cmd.new("sh") catch { assert(false); return }
     cmd2.push_arg("-c")
-    cmd2.push_arg("sleep 60 & wait")
+    cmd2.push_arg("sleep 60 & echo $! > \"$1\"; wait")
+    cmd2.push_arg("_")
+    cmd2.push_arg(pid2_path)
     cmd2.stdin_str("")
     cmd2.set_timeout(Duration.from_millis(200))
     match cmd2.output_checked() {
@@ -513,11 +553,16 @@ fn test_process_ext_background_child_timeout() {
         Ok(move out) => { out.drop(); assert(false) },
     }
     assert(started2.elapsed().as_ns() < Duration.from_secs(5).as_ns())
+    assert(wait_pid_file_gone(pid2_path))
 }
 
 @test("std.process Cmd extended path is cancellable without blocking scheduler carrier")
 fn test_process_ext_background_child_cancel() {
     if host_os() == "windows" { return }
+
+    let tmp = ScopedTempDir.new(temp_dir()) catch { assert(false); return }
+    defer { tmp.close() catch {} }
+    let pid_path = path_join(tmp.path(), "bg_cancel.pid")
 
     let started = Instant.now()
     let canceled = Completion.create()
@@ -527,10 +572,13 @@ fn test_process_ext_background_child_cancel() {
     let scope = TaskScope.new(manager, Deadline.none())
     defer scope.destroy()
 
+    let spawn_pid_path = pid_path + ""
     scope.spawn(move || {
         let mut cmd = Cmd.new("sh") catch { return }
         cmd.push_arg("-c")
-        cmd.push_arg("sleep 60 &")
+        cmd.push_arg("sleep 60 & echo $! > \"$1\"")
+        cmd.push_arg("_")
+        cmd.push_arg(spawn_pid_path)
         cmd.stdin_str("")
         cmd.set_timeout(Duration.from_secs(30))
         match cmd.output() {
@@ -541,8 +589,16 @@ fn test_process_ext_background_child_cancel() {
         }
     }) catch { assert(false); return }
 
+    let watch_pid_path = pid_path + ""
     manager.spawn(move || {
-        sleep(Duration.from_millis(100))
+        let mut polls = 0
+        while polls < 200 {
+            if pid_file_ready(watch_pid_path) {
+                break
+            }
+            sleep(Duration.from_millis(10))
+            polls += 1
+        }
         scope.cancel()
     }) catch { assert(false); return }
 
@@ -552,11 +608,16 @@ fn test_process_ext_background_child_cancel() {
         Err(_) => assert(false),
     }
     assert(started.elapsed().as_ns() < Duration.from_secs(5).as_ns())
+    assert(wait_pid_file_gone(pid_path))
 }
 
 @test("std.process Cmd extended path honors enclosing TaskScope deadline")
 fn test_process_ext_scope_deadline_cancel() {
     if host_os() == "windows" { return }
+
+    let tmp = ScopedTempDir.new(temp_dir()) catch { assert(false); return }
+    defer { tmp.close() catch {} }
+    let pid_path = path_join(tmp.path(), "bg_deadline.pid")
 
     let started = Instant.now()
     let canceled = Completion.create()
@@ -566,10 +627,13 @@ fn test_process_ext_scope_deadline_cancel() {
     let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 200000000))
     defer scope.destroy()
 
+    let spawn_pid_path = pid_path + ""
     scope.spawn(move || {
         let mut cmd = Cmd.new("sh") catch { return }
         cmd.push_arg("-c")
-        cmd.push_arg("sleep 60 & wait")
+        cmd.push_arg("sleep 60 & echo $! > \"$1\"; wait")
+        cmd.push_arg("_")
+        cmd.push_arg(spawn_pid_path)
         cmd.stdin_str("")
         cmd.set_timeout(Duration.from_secs(30))
         match cmd.output() {
@@ -586,6 +650,44 @@ fn test_process_ext_scope_deadline_cancel() {
         Err(_) => assert(false),
     }
     assert(started.elapsed().as_ns() < Duration.from_secs(5).as_ns())
+    if pid_file_ready(pid_path) {
+        assert(wait_pid_file_gone(pid_path))
+    }
+}
+
+@test("std.process Cmd extended path short-circuits when TaskScope deadline is already expired")
+fn test_process_ext_expired_scope_deadline_short_circuit() {
+    if host_os() == "windows" { return }
+
+    let canceled = Completion.create()
+    defer canceled.destroy()
+    let manager = TaskMgr.local(2)
+    defer manager.destroy()
+    let dl_ns = monotonic_now_ns() + 15000000
+    let scope = TaskScope.new(manager, Deadline.at_ns(dl_ns))
+    defer scope.destroy()
+
+    let target_ns = dl_ns + 2000000
+    scope.spawn(move || {
+        while monotonic_now_ns() < target_ns {}
+        let mut cmd = Cmd.new("sh") catch { return }
+        cmd.push_arg("-c")
+        cmd.push_arg("echo should-not-run")
+        cmd.stdin_str("")
+        cmd.set_timeout(Duration.from_secs(5))
+        match cmd.output() {
+            Err(e) => {
+                if e == ProcessErr.Canceled { canceled.complete() }
+            },
+            Ok(move out) => { out.drop() },
+        }
+    }) catch { assert(false); return }
+
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+    match canceled.wait_until(Deadline.at_ns(monotonic_now_ns() + 1000000000)) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
 }
 
 fn main() -> i64 {
@@ -601,5 +703,6 @@ fn main() -> i64 {
     test_process_ext_background_child_timeout()
     test_process_ext_background_child_cancel()
     test_process_ext_scope_deadline_cancel()
+    test_process_ext_expired_scope_deadline_short_circuit()
     return 0
 }
