@@ -1,0 +1,87 @@
+"""RFC-04 range proofs and String byte-indexing regression coverage."""
+
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+
+
+class Rfc04RangeBceTests(unittest.TestCase):
+    def run_kova(self, work, *args, status=0):
+        result = subprocess.run(
+            [str(KOVA), *map(str, args)],
+            cwd=work,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(result.returncode, status, result.stderr)
+        return result
+
+    def build_and_run(self, source):
+        with tempfile.TemporaryDirectory(prefix="kova-rfc04-") as directory:
+            work = Path(directory)
+            entry = work / "main.kova"
+            output = work / "main"
+            entry.write_text(source, encoding="utf-8")
+            self.run_kova(work, "build", "--opt=0", entry, "-o", output)
+            return subprocess.run([output], cwd=work, capture_output=True, text=True, timeout=300)
+
+    def test_monotone_string_loop_emits_nsw_and_preserves_boundaries(self):
+        source = r'''
+fn checksum(text: String) -> i64 {
+    let mut i: i64 = 0
+    let mut sum: i64 = 0
+    while i < text.len() {
+        sum += text[i] as i64
+        i += 1
+    }
+    return sum
+}
+
+fn main() -> i64 {
+    assert(checksum("") == 0)
+    assert(checksum("123456789012345") == 780)
+    assert(checksum("1234567890123456") == 834)
+    assert(checksum("12345678901234567890123") == 1200)
+    assert(checksum("123456789012345678901234") == 1252)
+    assert(checksum("a long heap-backed string that exceeds the inline capacity") > 0)
+    return 0
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="kova-rfc04-ir-") as directory:
+            work = Path(directory)
+            entry = work / "main.kova"
+            entry.write_text(source, encoding="utf-8")
+            ir = self.run_kova(work, "check", "--opt=0", "--emit-llvm", entry).stdout
+            self.assertIn("add nsw", ir)
+        result = self.build_and_run(source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_negative_cases_keep_traps(self):
+        cases = {
+            "oob": 'fn main() -> i64 { let s = "a"; return s[1] as i64 }\n',
+            "negative": 'fn main() -> i64 { let s = "a"; let i: i64 = -1; return s[i] as i64 }\n',
+            "overflow": 'fn main() -> i64 { let mut i: i64 = 9223372036854775807; i += 1; return i }\n',
+            "non_monotonic": r'''
+fn main() -> i64 {
+    let s = "a"
+    let mut i: i64 = 0
+    while i < s.len() { let _ = s[i]; i -= 1 }
+    return 0
+}
+''',
+        }
+        for name, source in cases.items():
+            with self.subTest(name=name):
+                result = self.build_and_run(source)
+                self.assertNotEqual(result.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
