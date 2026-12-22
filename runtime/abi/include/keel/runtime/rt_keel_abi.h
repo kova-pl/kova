@@ -12,6 +12,7 @@ extern "C" {
  * The runtime owns its copy until the binding and all inheriting tasks exit. */
 int64_t keel_task_local_create(void);
 int64_t keel_task_local_push(int64_t id, int64_t value_address);
+int64_t keel_task_local_push_owned_buffer(int64_t id, int64_t value_address, int64_t buffer);
 void keel_task_local_pop(int64_t binding);
 bool keel_task_local_get(int64_t id, int64_t out_address);
 uint64_t keel_task_deadline_ns(void);
