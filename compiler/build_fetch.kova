@@ -745,7 +745,8 @@ fn fetch_checkout(state: FetchState, dep: DomainDependency, source: FetchGitSour
         let existing = fetch_realpath(cached)
         // Opening a symlink must fail even if it targets a valid checkout.
         if existing != "" || fetch_path_exists(cached) {
-            let real = fetch_subdir_root(cached, source.subdir)?; let hash = fetch_package_digest(real, true)?
+            let real = if state.global && source.subdir != "" { fetch_realpath(cached) } else { fetch_subdir_root(cached, source.subdir)? }
+            let hash = fetch_package_digest(real, true)?
             if hash != entry.hash { return Err("cached Git digest mismatch for " + dep.package) }
             return Ok(FetchCheckout { root: real, revision: entry.git_revision, hash: hash, object_format: entry.git_object_format })
         }
@@ -801,13 +802,18 @@ fn fetch_checkout(state: FetchState, dep: DomainDependency, source: FetchGitSour
     let target = fetch_cache_path(state, dep, hash, head)
     if state.global { let hex = build_text_slice(hash, 7, hash.len()); fs.mkdir_all("p/" + build_text_slice(hex, 0, 2)) catch { return Err("cannot create package shard") }
         fetch_seal_package(real)? }
-    if unsafe { keel_fs_os_rename(fs.handle, staging + "/checkout", target) } != 0 {
+    let published = if state.global && source.subdir != "" { staging + "/checkout/" + source.subdir } else { staging + "/checkout" }
+    if unsafe { keel_fs_os_rename(fs.handle, published, target) } != 0 {
         let destination = state.cache + "/" + target
         if !fetch_path_exists(destination) { return Err("cannot publish Git package: " + destination) }
-        let cached = fetch_subdir_root(destination, source.subdir)?
+        let cached = if state.global && source.subdir != "" { destination } else { fetch_subdir_root(destination, source.subdir)? }
         if fetch_package_digest(cached, true)? != hash { return Err("Git cache collision for " + dep.package) }
     } else if state.global { fetch_seal_package(state.cache + "/" + target)? }
-    let package_root = fetch_subdir_root(state.cache + "/" + target, source.subdir)?
+    let package_root = if state.global && source.subdir != "" {
+        state.cache + "/" + target
+    } else {
+        fetch_subdir_root(state.cache + "/" + target, source.subdir)?
+    }
     return Ok(FetchCheckout { root: package_root, revision: head, hash: hash, object_format: object_format })
 }
 extern "C" fn keel_fs_os_rename(fs: i64, from: String, to: String) -> i64
