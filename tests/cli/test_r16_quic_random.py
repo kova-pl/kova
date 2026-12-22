@@ -493,7 +493,12 @@ int main(void) {
   assert(gnutls_check_version(NULL) != NULL);
   assert(strcmp(keel_rt_quic_backend_name(), "ngtcp2+nghttp3") == 0);
   const char *expect_fail = getenv("KEEL_CSPRNG_FAIL_TEST");
+#if defined(KEEL_CSPRNG_FAULT_INJECTION) && KEEL_CSPRNG_FAULT_INJECTION
   int should_fail = expect_fail && strcmp(expect_fail, "1") == 0;
+#else
+  (void)expect_fail;
+  int should_fail = 0;
+#endif
 
   int32_t err = -99;
   keel_quic_conn_t *client = keel_rt_quic_client_new(
@@ -626,28 +631,55 @@ class QuicRandomFailureTests(unittest.TestCase):
             self.assertIn("NATIVE_QUIC_RANDOM_STUB_OK", stub_run.stdout)
 
             real_src = Path(directory) / "native_real_os.c"
-            real_bin = Path(directory) / "native_real_os_bin"
+            real_prod_bin = Path(directory) / "native_real_os_prod_bin"
+            real_fault_bin = Path(directory) / "native_real_os_fault_bin"
             real_src.write_text(_native_real_os_crypto_harness(), encoding="utf-8")
+            real_common_cmd = [
+                cc,
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-DKEEL_HAS_NGTCP2",
+                "-DKEEL_HAS_NGHTTP3",
+                "-DKEEL_HAS_NGTCP2_CRYPTO_GNUTLS",
+                f"-I{ROOT / 'runtime/abi/include'}",
+                f"-I{ROOT / 'runtime/native'}",
+                *cflags,
+                str(ROOT / "runtime/native/rt_quic_sansio.c"),
+                str(ROOT / "runtime/native/rt_os_crypto.c"),
+                str(real_src),
+                *extra_link,
+                *libs,
+            ]
+
+            # Normal/production rt_os_crypto.c must ignore KEEL_CSPRNG_FAIL_TEST=1.
+            subprocess.run(
+                [*real_common_cmd, "-o", str(real_prod_bin)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            env_fail = os.environ.copy()
+            env_fail["KEEL_CSPRNG_FAIL_TEST"] = "1"
+            real_prod_run = subprocess.run(
+                [str(real_prod_bin)],
+                env=env_fail,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertIn("REAL_OS_CRYPTO_FALLBACK_OK", real_prod_run.stdout)
+
+            # Explicit fault-injection test build exercises both fallback and failure.
             subprocess.run(
                 [
-                    cc,
-                    "-std=c11",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-DKEEL_HAS_NGTCP2",
-                    "-DKEEL_HAS_NGHTTP3",
-                    "-DKEEL_HAS_NGTCP2_CRYPTO_GNUTLS",
-                    f"-I{ROOT / 'runtime/abi/include'}",
-                    f"-I{ROOT / 'runtime/native'}",
-                    *cflags,
-                    str(ROOT / "runtime/native/rt_quic_sansio.c"),
-                    str(ROOT / "runtime/native/rt_os_crypto.c"),
-                    str(real_src),
-                    *extra_link,
-                    *libs,
+                    real_common_cmd[0],
+                    "-DKEEL_CSPRNG_FAULT_INJECTION=1",
+                    *real_common_cmd[1:],
                     "-o",
-                    str(real_bin),
+                    str(real_fault_bin),
                 ],
                 check=True,
                 capture_output=True,
@@ -657,7 +689,7 @@ class QuicRandomFailureTests(unittest.TestCase):
             env_ok = os.environ.copy()
             env_ok["KEEL_CSPRNG_FAIL_TEST"] = "0"
             real_ok = subprocess.run(
-                [str(real_bin)],
+                [str(real_fault_bin)],
                 env=env_ok,
                 check=True,
                 capture_output=True,
@@ -666,10 +698,8 @@ class QuicRandomFailureTests(unittest.TestCase):
             )
             self.assertIn("REAL_OS_CRYPTO_FALLBACK_OK", real_ok.stdout)
 
-            env_fail = os.environ.copy()
-            env_fail["KEEL_CSPRNG_FAIL_TEST"] = "1"
             real_fail = subprocess.run(
-                [str(real_bin)],
+                [str(real_fault_bin)],
                 env=env_fail,
                 check=True,
                 capture_output=True,
