@@ -153,21 +153,26 @@ fn native_log_submit_impl(mut record: NativeLogRecord, limit: u32, payload: i64,
     let count = unsafe { ptr_load[u32](address + COUNT, 0) }
     if unsafe { !ptr_load[bool](address + STOPPING, 0) } && count < limit && count < LOG_EXPORT_CAPACITY {
         let head = unsafe { ptr_load[u32](address + HEAD, 0) }
-        depth = count + 1
-        unsafe {
-            let slot = (head + count) % LOG_EXPORT_CAPACITY
-            ptr_store[NativeLogRecord](queue_record(address, slot), 0, record)
-            let report_address = if payload_len > 0 {
-                let copy = unsafe { malloc(builtin.to[usize](payload_len)) }
-                if copy != 0 {
-                    unsafe { memcpy(copy, builtin.lossy_to[usize](payload), builtin.lossy_to[usize](payload_len)) }
-                }
-                copy
-            } else { 0 }
-            ptr_store[usize](address + REPORT_POINTERS + builtin.to[i64](slot) * 8, 0, report_address)
-            ptr_store[u64](address + REPORT_LENGTHS + builtin.to[i64](slot) * 8, 0, if report_address != 0 { payload_len } else { 0 })
-            ptr_store[u32](address + COUNT, 0, depth)
-            if depth == 1 && !ptr_load[bool](address + MANUAL, 0) { keel_obs_log_pal_notify() }
+        let report_address = if payload_len > 0 {
+            let copy = unsafe { malloc(builtin.to[usize](payload_len)) }
+            if copy != 0 {
+                unsafe { memcpy(copy, builtin.lossy_to[usize](payload), builtin.lossy_to[usize](payload_len)) }
+            }
+            copy
+        } else { 0 }
+        if payload_len == 0 || report_address != 0 {
+            depth = count + 1
+            unsafe {
+                let slot = (head + count) % LOG_EXPORT_CAPACITY
+                ptr_store[NativeLogRecord](queue_record(address, slot), 0, record)
+                ptr_store[usize](address + REPORT_POINTERS + builtin.to[i64](slot) * 8, 0, report_address)
+                ptr_store[u64](address + REPORT_LENGTHS + builtin.to[i64](slot) * 8, 0, if report_address != 0 { payload_len } else { 0 })
+                ptr_store[u32](address + COUNT, 0, depth)
+                if depth == 1 && !ptr_load[bool](address + MANUAL, 0) { keel_obs_log_pal_notify() }
+            }
+        } else {
+            // Keep the report and its fixed-size log record atomic at the queue boundary.
+            // An allocation failure drops the complete report instead of admitting a truncated one.
         }
     }
     release(state)
