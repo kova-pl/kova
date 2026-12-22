@@ -125,6 +125,8 @@ const char* keel_cold_err_message(keel_cold_err_t h);
 const char* keel_cold_err_root_code(keel_cold_err_t h);
 const char* keel_cold_err_root_message(keel_cold_err_t h);
 int64_t keel_cold_err_depth(keel_cold_err_t h);
+uint8_t keel_cold_err_status(keel_cold_err_t h);
+keel_cold_err_t keel_cold_err_set_status(keel_cold_err_t h, uint8_t status);
 /* The scope links owned views before publishing the group. Grouping consumes
  * the list and releases it if aggregation traps. */
 keel_cold_err_t keel_cold_err_next_cause(keel_cold_err_t h);

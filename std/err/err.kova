@@ -15,6 +15,12 @@ pub trait ErrorDisplay {
     pub fn error_message(self) -> String
 }
 
+pub enum ErrorStatus { Permanent, Temporary, Persistent }
+
+pub trait ErrorStatusProvider {
+    pub fn error_status(self) -> ErrorStatus
+}
+
 @no_alloc
 extern "C" fn kova_cold_out_of_memory() -> i64
 extern "C" fn keel_cold_err_new(code: String, message: String, site_id: u32) -> i64
@@ -41,6 +47,8 @@ extern "C" fn keel_cold_err_format_chain(handle: i64) -> String
 @no_suspend
 extern "C" fn keel_cold_err_free(handle: i64) -> void
 extern "C" fn keel_cold_err_live_count() -> i64
+extern "C" fn keel_cold_err_status(handle: i64) -> u8
+extern "C" fn keel_cold_err_set_status(handle: i64, status: u8) -> i64
 
 struct ColdErrorTag {}
 
@@ -178,6 +186,24 @@ impl AnyError {
     pub fn has_code(self, code: String) -> bool {
         return unsafe { keel_cold_err_has_code(self.handle.raw(), code) }
     }
+
+    pub fn status(self) -> ErrorStatus {
+        return match unsafe { keel_cold_err_status(self.handle.raw()) } {
+            1 => ErrorStatus.Temporary,
+            2 => ErrorStatus.Persistent,
+            _ => ErrorStatus.Permanent,
+        }
+    }
+
+    fn __with_status(move self, status: ErrorStatus) -> AnyError {
+        let value: u8 = match status {
+            ErrorStatus.Temporary => 1,
+            ErrorStatus.Persistent => 2,
+            ErrorStatus.Permanent => 0,
+        }
+        let raw = self.__take_raw()
+        return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_set_status(raw, value) }) }
+    }
     // Traverse in preorder while borrowing the owner. Neither the cursor nor
     // the runtime's borrowed strings are returned to the caller.
     fn lookup_frame(self, index: i64, code: String) -> Option[ErrorFrame] {
@@ -226,6 +252,95 @@ impl ErrorDisplay for AnyError {
 
     pub fn error_message(self) -> String {
         return self.message()
+    }
+}
+
+impl ErrorStatusProvider for AnyError {
+    pub fn error_status(self) -> ErrorStatus { return self.status() }
+}
+
+@unique
+pub struct Report[E] {
+    current: E,
+    packet: AnyError,
+}
+
+impl[E: ErrorDisplay] Report[E] {
+    pub fn new(current: E) -> Report[E] {
+        let packet = AnyError.coded(current.error_code(), current.error_message())
+        return Report[E] { current: current, packet: packet }
+    }
+}
+
+impl[E: ErrorDisplay] Report[E] {
+    pub fn with_status(move self, status: ErrorStatus) -> Report[E] {
+        let Report { current: move current, packet: move packet } = move self
+        return Report[E] { current: current, packet: packet.__with_status(status) }
+    }
+
+    pub fn into_persistent(move self) -> Report[E] {
+        return self.with_status(ErrorStatus.Persistent)
+    }
+
+    pub fn with_field(move self, key: String, val: String) -> Report[E] {
+        let Report { current: move current, packet: move packet } = move self
+        return Report[E] { current: current, packet: packet.with_field(key, val) }
+    }
+
+    pub fn with_sensitive_field[T](move self, key: String, _val: T) -> Report[E] {
+        let Report { current: move current, packet: move packet } = move self
+        return Report[E] { current: current, packet: packet.with_sensitive_field(key, void) }
+    }
+
+    pub fn raise[F: ErrorDisplay](move self, next: F) -> Report[F] {
+        let status = self.packet.status()
+        let Report { current: move _current, packet: move child } = move self
+        let packet = AnyError.aggregate(next.error_code(), next.error_message(), [move child])
+        return Report[F] { current: next, packet: packet.__with_status(status) }
+    }
+
+    pub fn current(move self) -> E {
+        let Report { current: move current, packet: move packet } = move self
+        packet.drop()
+        return current
+    }
+
+    pub fn status(self) -> ErrorStatus { return self.packet.status() }
+    pub fn is_temporary(self) -> bool { return self.status() == ErrorStatus.Temporary }
+    pub fn is_persistent(self) -> bool { return self.status() == ErrorStatus.Persistent }
+    pub fn has_code(self, code: String) -> bool { return self.packet.has_code(code) }
+    pub fn format_chain(self) -> String { return self.packet.format_chain() }
+    pub fn format_json(self) -> String { return self.packet.format_json() }
+
+    pub fn into_any(move self) -> AnyError {
+        let Report { current: move _current, packet: move packet } = move self
+        return packet
+    }
+}
+
+impl[E] Drop for Report[E] {
+    fn drop(move self) -> void {
+        let Report { current: move _current, packet: move packet } = move self
+        packet.drop()
+    }
+}
+
+pub fn report_aggregate[E: ErrorDisplay](err: E, move children: []AnyError) -> Report[E] {
+    let packet = AnyError.aggregate(err.error_code(), err.error_message(), move children)
+    return Report[E] { current: err, packet: packet }
+}
+
+pub fn or_raise[T, E: ErrorDisplay, F: ErrorDisplay](move res: Result[T, Report[E]], next: F) -> Result[T, Report[F]] {
+    return match res {
+        Ok(value) => Ok(value),
+        Err(report) => Err(report.raise(next)),
+    }
+}
+
+pub fn or_raise_from[T, E: ErrorDisplay, F: ErrorDisplay](move res: Result[T, E], next: F) -> Result[T, Report[F]] {
+    return match res {
+        Ok(value) => Ok(value),
+        Err(error) => Err(Report[E].new(error).raise(next)),
     }
 }
 

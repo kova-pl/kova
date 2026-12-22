@@ -2,14 +2,24 @@
 //! leaf even when the packet's frame list continues into an aggregate.
 package rt.err.cold_view
 
-import rt.atomic.{atomic_cmpxchg_i64_raw, atomic_load_i64}
-import rt.err.cold_layout.{KOVA_COLD_OOM, kova_cold_view, kova_cold_frame, kova_cold_first, kova_cold_owner, kova_cold_pin_cell, kova_cold_empty_text}
+import rt.atomic.{atomic_cmpxchg_i64_raw, atomic_load_i64, atomic_store_usize}
+import rt.err.cold_layout.{KOVA_COLD_OOM, KovaColdErrorFrame, KovaColdErrorPrefix, kova_cold_view, kova_cold_mut_view, kova_cold_frame, kova_cold_first, kova_cold_owner, kova_cold_pin_cell, kova_cold_empty_text}
 import rt.err.cold_render.{kova_cold_format}
 
 extern "C" fn strcmp(left: *const u8, right: *const u8) -> i32
 extern "C" fn keel_rt_fatal_trap(message: String)
 
 const KOVA_COLD_PIN_LIMIT: i64 = 9223372036854775807
+
+fn kova_cold_clear_format_cache(handle: i64) {
+    let view = kova_cold_mut_view(handle)
+    let cache = builtin.addr(view) + builtin.size_of[KovaColdErrorPrefix]() as usize +
+        builtin.size_of[KovaColdErrorFrame]() as usize
+    unsafe {
+        atomic_store_usize(cache, 0, .Release)
+        atomic_store_usize(cache + builtin.size_of[*const u8]() as usize, 0, .Release)
+    }
+}
 
 @export("keel_cold_err_code")
 fn kova_cold_code(handle: i64) -> *const u8 {
@@ -44,6 +54,21 @@ fn kova_cold_root_message(handle: i64) -> *const u8 {
 @export("keel_cold_err_depth")
 fn kova_cold_depth(handle: i64) -> i64 {
     return if handle == 0 { 0 } else { unsafe { (*kova_cold_view(handle)).prefix.depth } }
+}
+
+@export("keel_cold_err_status")
+fn kova_cold_status(handle: i64) -> u8 {
+    if handle == 0 { return 0 }
+    return unsafe { (*kova_cold_view(handle)).prefix.status }
+}
+
+@export("keel_cold_err_set_status")
+fn kova_cold_set_status(handle: i64, status: u8) -> i64 {
+    if handle == 0 || handle == KOVA_COLD_OOM { return handle }
+    let selected: u8 = if status > 2 { 0 } else { status }
+    unsafe { (*kova_cold_mut_view(handle)).prefix.status = selected }
+    kova_cold_clear_format_cache(handle)
+    return handle
 }
 
 @export("keel_cold_err_cause_count")
