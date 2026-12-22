@@ -59,7 +59,9 @@ fn main() -> i64 {
             entry = work / "main.kova"
             entry.write_text(source, encoding="utf-8")
             ir = self.run_kova(work, "check", "--opt=0", "--emit-llvm", entry).stdout
-            self.assertIn("add nsw", ir)
+            checksum_ir = ir.split("define i64 @keel_fn_checksum", 1)[1].split("\ndefine", 1)[0]
+            self.assertIn("add nsw", checksum_ir)
+            self.assertNotIn("@keel_trap_with_kind(i32 2", checksum_ir)
         result = self.build_and_run(source)
         self.assertEqual(result.returncode, 0, result.stderr)
 

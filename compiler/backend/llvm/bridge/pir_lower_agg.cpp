@@ -270,7 +270,7 @@ bool PirLowerer::emit_slice_len(FnCtx& fctx, const PirVal& val, PirVal& out, std
         auto* is_inline = builder_.CreateICmpULT(tag, llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 64u));
         auto* sel = builder_.CreateSelect(is_inline, short_len, long_len);
         auto* len64 = builder_.CreateZExt(sel, i64_ty);
-        if (!llvm::isa<llvm::ConstantInt>(len64)) {
+        if (len64->getType()->isIntegerTy(64) && !llvm::isa<llvm::ConstantInt>(len64)) {
             auto* nonneg = builder_.CreateICmpSGE(len64, llvm::ConstantInt::get(i64_ty, 0));
             builder_.CreateAssumption(nonneg);
         }
@@ -282,7 +282,7 @@ bool PirLowerer::emit_slice_len(FnCtx& fctx, const PirVal& val, PirVal& out, std
     if (val.v->getType()->isStructTy() && val.v->getType()->getStructNumElements() >= 2u) {
         auto* len = builder_.CreateExtractValue(val.v, {1u});
         if (len->getType() != i64_ty) len = builder_.CreateZExt(len, i64_ty);
-        if (!llvm::isa<llvm::ConstantInt>(len)) {
+        if (len->getType()->isIntegerTy(64) && !llvm::isa<llvm::ConstantInt>(len)) {
             auto* nonneg = builder_.CreateICmpSGE(len, llvm::ConstantInt::get(i64_ty, 0));
             builder_.CreateAssumption(nonneg);
         }
