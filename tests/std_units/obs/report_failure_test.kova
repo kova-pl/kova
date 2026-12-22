@@ -2,7 +2,7 @@ package tests.std_units.obs.report_failure_test
 
 import std.err.{ErrorDisplay, ErrorStatus, Report}
 import std.obs.{poll_event, record_failure_at, set_log_manual_polling}
-import std.text.{contains}
+import std.text.{byte_len, contains}
 
 struct WorkerError { code: String, message: String }
 
@@ -25,5 +25,25 @@ fn report_failure_recording() {
     let Some(event) = poll_event() else { assert(false); return }
     assert(event.site_id == 41)
     assert(contains(event.name, "\"code\":\"WORK\""))
+    assert((event.fields.get_str("status") ?? "") == "persistent")
+}
+
+@test("Report failure recording preserves long JSON payloads")
+fn report_failure_long_payload() {
+    set_log_manual_polling(true)
+    defer set_log_manual_polling(false)
+    while poll_event().is_some() {}
+
+    let long_message = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let report = Report[WorkerError].new(WorkerError { code: "LONG", message: long_message })
+        .with_status(ErrorStatus.Persistent)
+    let expected = report.format_json()
+    assert(byte_len(expected) > 128)
+    let receipt = record_failure_at(report, 42)
+    assert(receipt.admitted)
+
+    let Some(event) = poll_event() else { assert(false); return }
+    assert(event.site_id == 42)
+    assert(event.name == expected)
     assert((event.fields.get_str("status") ?? "") == "persistent")
 }

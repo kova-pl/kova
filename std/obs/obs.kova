@@ -128,6 +128,37 @@ fn write_json_value(buffer: i64, value: LogValue) -> void {
     }
 }
 
+const REPORT_EVENT_PREFIX: String = "__kova_report__:"
+const REPORT_CHUNK_PREFIX: String = "__kova_report_chunk_"
+
+fn report_chunk_fields(payload: String) -> LogFields {
+    let mut fields = LogFields.empty()
+    let length = byte_len(payload)
+    let mut start = 0
+    let mut index = 0
+    while start < length && index < OBS_MAX_INLINE_FIELDS {
+        let mut end = start + LOG_TEXT_CAPACITY
+        if end > length { end = length }
+        while end > start && end < length && (byte_at(payload, end) & 192) == 128 { end -= 1 }
+        fields = fields.str(REPORT_CHUNK_PREFIX + fmt_i64(index), byte_slice(payload, start, end))
+        start = end
+        index += 1
+    }
+    return fields
+}
+
+fn report_payload_from_fields(fields: LogFields) -> String {
+    let mut payload = ""
+    let mut index = 0
+    while index < OBS_MAX_INLINE_FIELDS {
+        let key = REPORT_CHUNK_PREFIX + fmt_i64(index)
+        let Some(chunk) = fields.get_str(key) else { break }
+        payload = payload + chunk
+        index += 1
+    }
+    return payload
+}
+
 fn copy_export_text(text: String) -> ExportLogText {
     let length = byte_len(text)
     let mut count = if length < LOG_TEXT_CAPACITY { length } else { LOG_TEXT_CAPACITY }
@@ -207,8 +238,14 @@ pub fn poll_event() -> Option[ObsEvent] {
         }
         i += 1
     }
+    let mut event_name = export_text_to_string(record.message)
+    if starts_with(event_name, REPORT_EVENT_PREFIX) {
+        let status = byte_slice(event_name, byte_len(REPORT_EVENT_PREFIX), byte_len(event_name))
+        event_name = report_payload_from_fields(fields)
+        fields = LogFields.empty().str("status", status)
+    }
     return Some(ObsEvent {
-        name: export_text_to_string(record.message),
+        name: event_name,
         level: level_from_severity(record.anchor.severity),
         site_id: record.anchor.site_id,
         fields: fields,
@@ -446,8 +483,14 @@ pub fn emit(ev: ObsEvent) -> EmitReceipt {
 pub fn record_failure_at[E: ErrorDisplay](report: Report[E], site_id: u32) -> EmitReceipt {
     let payload = report.format_json()
     let status = report.status()
-    let fields = LogFields.empty().str("status", error_status_name(status))
-    let event = ObsEvent.create(LogLevel.Error, payload).with_site(site_id).with_fields(fields)
+    let status_name = error_status_name(status)
+    let fields = if byte_len(payload) > LOG_TEXT_CAPACITY {
+        report_chunk_fields(payload)
+    } else {
+        LogFields.empty().str("status", status_name)
+    }
+    let name = if byte_len(payload) > LOG_TEXT_CAPACITY { REPORT_EVENT_PREFIX + status_name } else { payload }
+    let event = ObsEvent.create(LogLevel.Error, name).with_site(site_id).with_fields(fields)
     return emit(event)
 }
 
