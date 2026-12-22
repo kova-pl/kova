@@ -293,6 +293,7 @@ pub fn run_why_waiting(
     intensity: ObsOnlineIntensity,
     build_id: String,
     code_epoch: String,
+    session_generation: i64,
     target_task_id: String,
     facts: []WaitChainFact,
     dropped_ranges: []DroppedRange,
@@ -397,7 +398,7 @@ pub fn run_why_waiting(
         status: status,
         error_code: "",
         lifecycle: CaptureLifecycle.Sealed,
-        subject: EntityRef { process_incarnation: "live-diag", kind: EntityKind.Task, local_id: 1, generation: 1 },
+        subject: EntityRef { process_incarnation: "live-diag", kind: EntityKind.Task, local_id: 1, generation: if session_generation > 0 { session_generation } else { 1 } },
         build_id: build_id,
         code_epoch: code_epoch,
         symbolization_available: true,
@@ -464,6 +465,7 @@ pub fn run_why_retained(
     intensity: ObsOnlineIntensity,
     build_id: String,
     code_epoch: String,
+    session_generation: i64,
     region_id: String,
     requested_bytes: i64,
     committed_bytes: i64,
@@ -569,7 +571,7 @@ pub fn run_why_retained(
         status: status,
         error_code: "",
         lifecycle: CaptureLifecycle.Sealed,
-        subject: EntityRef { process_incarnation: "live-diag", kind: EntityKind.Manager, local_id: 1, generation: 1 },
+        subject: EntityRef { process_incarnation: "live-diag", kind: EntityKind.Manager, local_id: 1, generation: if session_generation > 0 { session_generation } else { 1 } },
         build_id: build_id,
         code_epoch: code_epoch,
         symbolization_available: true,
@@ -640,6 +642,7 @@ pub fn run_why_not_quiescent(
     intensity: ObsOnlineIntensity,
     build_id: String,
     code_epoch: String,
+    session_generation: i64,
     input: QuiescenceCheckInput,
     dropped_ranges: []DroppedRange,
 ) -> WhyNotQuiescentDiagReport {
@@ -720,7 +723,7 @@ pub fn run_why_not_quiescent(
         status: status,
         error_code: "",
         lifecycle: CaptureLifecycle.Sealed,
-        subject: EntityRef { process_incarnation: "live-diag", kind: EntityKind.Scope, local_id: 1, generation: 1 },
+        subject: EntityRef { process_incarnation: "live-diag", kind: EntityKind.Scope, local_id: 1, generation: if session_generation > 0 { session_generation } else { 1 } },
         build_id: build_id,
         code_epoch: code_epoch,
         symbolization_available: true,
@@ -779,6 +782,7 @@ pub struct WhySlowDiagReport {
     pub bottleneck_worker_pid: i64,
     pub bottleneck_duration_ns: i64,
     pub missing_parent_links: i64,
+    pub parent_cycle_detected: bool,
     pub dropped_range_count: i64,
     pub report_json: String,
 }
@@ -790,6 +794,7 @@ pub fn run_why_slow(
     intensity: ObsOnlineIntensity,
     build_id: String,
     code_epoch: String,
+    session_generation: i64,
     trace_id: String,
     spans: []SlowSpanNode,
     dropped_ranges: []DroppedRange,
@@ -808,6 +813,7 @@ pub fn run_why_slow(
             bottleneck_worker_pid: 0,
             bottleneck_duration_ns: 0,
             missing_parent_links: 0,
+            parent_cycle_detected: false,
             dropped_range_count: dropped_ranges.len(),
             report_json: "",
         }
@@ -869,13 +875,29 @@ pub fn run_why_slow(
 
     // Walk up parent_id chain from slowest leaf to root across workers.
     let mut path_indices = Vec[i64].new()
+    let mut path_span_ids = Vec[String].new()
+    let mut parent_cycle_detected = false
     let mut total_cp_ns: i64 = 0
     if best_leaf_idx >= 0 {
         let mut cur_idx = best_leaf_idx
         let mut depth = 0
         while cur_idx >= 0 && depth < 32 {
-            path_indices.push(cur_idx + 0)
             let cur_sp = matching.index_get(cur_idx)
+            let mut repeated = false
+            let mut seen_i = 0
+            while seen_i < path_span_ids.len() {
+                if path_span_ids.index_get(seen_i) == cur_sp.span_id {
+                    repeated = true
+                    break
+                }
+                seen_i += 1
+            }
+            if repeated {
+                parent_cycle_detected = true
+                break
+            }
+            path_indices.push(cur_idx + 0)
+            path_span_ids.push(cur_sp.span_id)
             total_cp_ns += cur_sp.duration_ns
             if byte_len(cur_sp.parent_id) == 0 {
                 break
@@ -900,7 +922,7 @@ pub fn run_why_slow(
     let bn_wpid = if bottleneck_idx >= 0 { matching.index_get(bottleneck_idx).worker_pid } else { 0 }
     let bn_dur = if bottleneck_idx >= 0 { matching.index_get(bottleneck_idx).duration_ns } else { 0 }
 
-    let status = if matching.len() == 0 || dropped_ranges.len() > 0 || missing_parents > 0 {
+    let status = if matching.len() == 0 || dropped_ranges.len() > 0 || missing_parents > 0 || parent_cycle_detected {
         ResultStatus.Partial
     } else {
         ResultStatus.Ok
@@ -919,6 +941,7 @@ pub fn run_why_slow(
     b.field_i64("bottleneck_worker_pid", bn_wpid)
     b.field_i64("bottleneck_duration_ns", bn_dur)
     b.field_i64("missing_parent_links", missing_parents)
+    b.field_bool("parent_cycle_detected", parent_cycle_detected)
     b.field_i64("dropped_range_count", dropped_ranges.len())
     b.begin_field_array("critical_path")
     let mut pi = path_indices.len() - 1
@@ -962,7 +985,7 @@ pub fn run_why_slow(
         status: status,
         error_code: "",
         lifecycle: CaptureLifecycle.Sealed,
-        subject: EntityRef { process_incarnation: "live-diag", kind: EntityKind.Task, local_id: 1, generation: 1 },
+        subject: EntityRef { process_incarnation: "live-diag", kind: EntityKind.Task, local_id: 1, generation: if session_generation > 0 { session_generation } else { 1 } },
         build_id: build_id,
         code_epoch: code_epoch,
         symbolization_available: true,
@@ -984,6 +1007,7 @@ pub fn run_why_slow(
     let env_json = encode_result_envelope_json(move env)
     matching.drop()
     path_indices.drop()
+    path_span_ids.drop()
     return WhySlowDiagReport {
         status: status,
         error_code: "",
@@ -996,6 +1020,7 @@ pub fn run_why_slow(
         bottleneck_worker_pid: bn_wpid,
         bottleneck_duration_ns: bn_dur,
         missing_parent_links: missing_parents,
+        parent_cycle_detected: parent_cycle_detected,
         dropped_range_count: dropped_ranges.len(),
         report_json: env_json,
     }

@@ -194,6 +194,7 @@ fn test_real_multiworker_capture_and_quiescence() -> void {
         ObsOnlineIntensity.AlwaysOnLight,
         "build-v051-stable",
         "epoch-42",
+        1,
         "trace-mw-1",
         spans.as_slice(),
         no_drops.as_slice(),
@@ -341,9 +342,9 @@ fn test_hindsight_flight_recorder() -> void {
         i += 1
     }
     check(hr.used_bytes <= 16384, "Hindsight used_bytes must never exceed 16KB")
-    check(hr.records.len() == 4, "4 records of 4KB should fit in 16KB ring")
-    check(hr.evicted_total == 1, "exactly 1 oldest record must be evicted")
-    check(hr.dropped_ranges.len() == 1, "eviction must emit an honest DroppedRange")
+    check(hr.records.len() == 3, "metadata-aware accounting must retain only 3 records in the 16KB ring")
+    check(hr.evicted_total == 2, "metadata-aware accounting must evict 2 oldest records")
+    check(hr.dropped_ranges.len() == 2, "each metadata-aware eviction must emit an honest DroppedRange")
 
     let t0: i64 = 100000000000
     let s1 = hr.trigger_snapshot("p99_spike_1", t0)
@@ -432,7 +433,7 @@ fn test_four_readonly_causal_commands() -> void {
         since_mono_ns: 110,
         recovery_condition: "task-A releases mutex-2",
     })
-    let ww = run_why_waiting(perm, tier, intensity, "b-1", "e-1", "task-A", wait_facts.as_slice(), empty_drops.as_slice())
+    let ww = run_why_waiting(perm, tier, intensity, "b-1", "e-1", 1, "task-A", wait_facts.as_slice(), empty_drops.as_slice())
     check(result_status_name(ww.status) == "ok", "why_waiting must succeed")
     check(ww.hop_count == 2, "why_waiting must traverse 2 hops")
     check(ww.observed_wait_cycle_candidate, "why_waiting must flag observed_wait_cycle_candidate")
@@ -468,7 +469,7 @@ fn test_four_readonly_causal_commands() -> void {
         object_bytes: 1024,
         release_condition: "task-1 finishes",
     })
-    let wr = run_why_retained(perm, tier, intensity, "b-1", "e-1", "region-req-9", 8192, 16384, 5120, 32768, ret_edges.as_slice(), empty_drops.as_slice())
+    let wr = run_why_retained(perm, tier, intensity, "b-1", "e-1", 1, "region-req-9", 8192, 16384, 5120, 32768, ret_edges.as_slice(), empty_drops.as_slice())
     check(result_status_name(wr.status) == "ok", "why_retained must succeed")
     check(wr.exclusive_bytes == 1024, "exclusive_bytes must be 1024")
     check(wr.shared_bytes == 4096, "shared_bytes must be deduplicated to 4096")
@@ -490,7 +491,7 @@ fn test_four_readonly_causal_commands() -> void {
         pinned_old_epoch_frames: 0,
         active_borrows_or_leases: 0,
     }
-    let wq = run_why_not_quiescent(perm, tier, intensity, "b-1", "e-1", q_in, empty_drops.as_slice())
+    let wq = run_why_not_quiescent(perm, tier, intensity, "b-1", "e-1", 1, q_in, empty_drops.as_slice())
     check(result_status_name(wq.status) == "ok", "why_not_quiescent must succeed")
     check(!wq.diagnostic_quiescent, "scope with in-flight I/O and incomplete cleanup is not quiescent")
     check(!wq.is_reclamation_license, "why_not_quiescent is never a reclamation license")
@@ -538,7 +539,7 @@ fn test_four_readonly_causal_commands() -> void {
         alloc_bytes: 512,
         implicit_copies: 0,
     })
-    let ws = run_why_slow(perm, tier, intensity, "b-1", "e-1", "trace-slow-1", slow_spans.as_slice(), empty_drops.as_slice())
+    let ws = run_why_slow(perm, tier, intensity, "b-1", "e-1", 1, "trace-slow-1", slow_spans.as_slice(), empty_drops.as_slice())
     check(result_status_name(ws.status) == "ok", "why_slow with complete parent_id chain must be Ok")
     check(ws.critical_path_len == 3, "critical path must span all 3 workers")
     check(ws.total_critical_path_ns == 1250000, "critical path total must be 1250000ns")
@@ -548,7 +549,7 @@ fn test_four_readonly_causal_commands() -> void {
 
     let mut some_drops = Vec[DroppedRange].new()
     some_drops.push(DroppedRange { shard_id: 2, start_seq: 5, end_seq: 8, dropped_count: 4, reason: "shard_overflow" })
-    let ws_p = run_why_slow(perm, tier, intensity, "b-1", "e-1", "trace-slow-1", slow_spans.as_slice(), some_drops.as_slice())
+    let ws_p = run_why_slow(perm, tier, intensity, "b-1", "e-1", 1, "trace-slow-1", slow_spans.as_slice(), some_drops.as_slice())
     check(result_status_name(ws_p.status) == "partial", "why_slow with DroppedRange must degrade to Partial")
     slow_spans.drop()
     some_drops.drop()
@@ -702,4 +703,71 @@ fn test_kova_obs_diff_regression_detection() -> void {
     check(contains(bad_res.diff_json, "SUSPEND_COUNT_REGRESSION"), "diff JSON must include SUSPEND_COUNT_REGRESSION")
     check(contains(bad_res.diff_json, "build-0.5.1-canary-bad9"), "diff JSON must include Canary BuildID")
     println("[PASS] Test 7: kova obs diff JSON captures implicit copy & suspend regressions")
+}
+
+// ============================================================================
+// Test 8: reopened generation propagation and parent-cycle termination
+// ============================================================================
+@io
+@test("why_slow preserves reopened session generation and terminates parent cycles")
+fn test_why_slow_generation_and_parent_cycle() -> void {
+    let mut cycle_spans = Vec[SlowSpanNode].new()
+    cycle_spans.push(SlowSpanNode {
+        trace_id: "trace-cycle",
+        span_id: "cycle-a",
+        parent_id: "cycle-b",
+        worker_id: 0,
+        worker_pid: 3000,
+        operation: "cycle-a",
+        start_ns: 1,
+        duration_ns: 100,
+        wait_ns: 0,
+        alloc_bytes: 0,
+        implicit_copies: 0,
+    })
+    cycle_spans.push(SlowSpanNode {
+        trace_id: "trace-cycle",
+        span_id: "cycle-b",
+        parent_id: "cycle-a",
+        worker_id: 1,
+        worker_pid: 3001,
+        operation: "cycle-b",
+        start_ns: 2,
+        duration_ns: 200,
+        wait_ns: 0,
+        alloc_bytes: 0,
+        implicit_copies: 0,
+    })
+    cycle_spans.push(SlowSpanNode {
+        trace_id: "trace-cycle",
+        span_id: "cycle-leaf",
+        parent_id: "cycle-a",
+        worker_id: 2,
+        worker_pid: 3002,
+        operation: "leaf",
+        start_ns: 3,
+        duration_ns: 300,
+        wait_ns: 0,
+        alloc_bytes: 0,
+        implicit_copies: 0,
+    })
+    let mut drops = Vec[DroppedRange].new()
+    let report = run_why_slow(
+        ObsPermissionLevel.ReadOnlyQuery,
+        ObsBuildTier.ReleaseTier,
+        ObsOnlineIntensity.AlwaysOnLight,
+        "build-reopened",
+        "epoch-reopened",
+        7,
+        "trace-cycle",
+        cycle_spans.as_slice(),
+        drops.as_slice(),
+    )
+    check(result_status_name(report.status) == "partial", "parent cycle must make why_slow Partial")
+    check(report.parent_cycle_detected, "why_slow must report parent cycle detection")
+    check(report.total_critical_path_ns == 600, "cycle guard must avoid inflating the critical path")
+    check(contains(report.report_json, "\"generation\":7"), "reopened session generation must reach the result envelope")
+    cycle_spans.drop()
+    drops.drop()
+    println("[PASS] Test 8: why_slow generation propagation and parent-cycle termination")
 }
