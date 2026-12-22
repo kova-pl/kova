@@ -98,10 +98,25 @@ fn main() -> i64 {
     return 0
 }
 ''',
+            "nested_loop_induction_mutation": r'''
+fn main() -> i64 {
+    let s = "ab"
+    let mut i: i64 = 0
+    while i < s.len() {
+        let mut j: i64 = 0
+        while j < 1 {
+            i += 1
+            j += 1
+        }
+        let _ = s[i]
+    }
+    return 0
+}
+''',
         }
         for name, source in cases.items():
             with self.subTest(name=name):
-                if name in {"decrement_nonnegative", "nested_slice_mutation"}:
+                if name in {"decrement_nonnegative", "nested_slice_mutation", "nested_loop_induction_mutation"}:
                     with tempfile.TemporaryDirectory(prefix="kova-rfc04-ir-negative-") as directory:
                         work = Path(directory)
                         entry = work / "main.kova"
