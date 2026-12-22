@@ -57,6 +57,12 @@ fn main() -> i64 {{ return {expression} }}
             "builtin.offset_of[Outer](items[0])", "indexed offset_of path must fail"
         )
 
+    def test_extra_type_arguments_are_rejected(self) -> None:
+        self.check_rejected(
+            "builtin.offset_of[Outer, i64](inner)",
+            "offset_of must reject extra type arguments",
+        )
+
     def test_private_field_from_another_package_is_rejected(self) -> None:
         source = """\
 package builtin_offset_of_private_negative
