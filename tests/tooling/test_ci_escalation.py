@@ -92,12 +92,13 @@ class EscalationTests(unittest.TestCase):
             self.assertEqual(output.read_text(),
                              'cold_seed=true\nmatched_paths=["bootstrap/seed\\ncold_seed=false"]\n')
 
-    def assert_lane(self, result, lane, *, cold_seed=False, matched=()):
+    def assert_lane(self, result, lane, *, cold_seed=False, matched=(), run_macos=None,
+                    run_windows=None):
         decision = json.loads(result.stdout)
         self.assertEqual(decision["lane"], lane)
         self.assertIs(decision["run_linux"], lane != "lightweight")
-        self.assertIs(decision["run_macos"], lane == "full")
-        self.assertIs(decision["run_windows"], lane == "full")
+        self.assertIs(decision["run_macos"], lane == "full" if run_macos is None else run_macos)
+        self.assertIs(decision["run_windows"], lane == "full" if run_windows is None else run_windows)
         self.assertIs(decision["cold_seed"], cold_seed)
         self.assertEqual(decision["matched_paths"], list(matched))
         return decision
@@ -154,44 +155,46 @@ class EscalationTests(unittest.TestCase):
                              "cold_seed=false\nmatched_paths=[]\nlane=lightweight\n"
                              "run_linux=false\nrun_macos=false\nrun_windows=false\n")
 
-    def test_std_units_changes_require_three_platforms(self):
+    def test_std_units_changes_use_fast_linux(self):
         for path in ("std/http/wire.kova", "x/main.kova", "std/LICENSE.txt",
                      "tests/std_units/url/query_test.kova", "contracts/std_core_manifest.json",
                      "scripts/run_std_units.py"):
             with self.subTest(path=path):
-                self.assert_lane(self.run_cli("--event-name", "pull_request", path), "full")
+                self.assert_lane(self.run_cli("--event-name", "pull_request", path), "fast_linux")
 
     def test_pr_code_and_unclassified_paths_use_fast_linux(self):
         for path in (
             "compiler/parser.kova", "rt/mem/main.kova",
             "runtime/main.kova", "tests/new_test.py", "scripts/helper.py", "benchmarks/test.kova",
             "scripts/audit_nested/ignored.py", "scripts/audit_inputs.json",
-            "runtime/native/rt_carrier.c", ".github/workflows/ci.yml", "CMakeLists.txt",
-            "bootstrap/stage1_seed.bc", "unclassified/root-file",
+            "runtime/native/rt_carrier.c", "bootstrap/stage1_seed.bc", "unclassified/root-file",
         ):
             with self.subTest(path=path):
                 matched = match_paths([path])
                 self.assert_lane(self.run_cli("--event-name", "pull_request", "docs/guide.md", path),
                                  "fast_linux", cold_seed=bool(cold_seed_paths([path])), matched=matched)
 
-    def test_pr_previous_full_lane_paths_use_fast_linux(self):
-        for path in (
-            ".github/workflows/ci.yml", ".github/CODEOWNERS", "CMakeLists.txt", "CMakePresets.json",
-            "cmake/sdk.cmake", "bootstrap/seed.bc",
-            "scripts/fetch_toolchain_sdk.py", "scripts/setup_sdk.sh", "scripts/ci_escalation.py",
-            "scripts/gen_backend_rsp.py", "scripts/native_sdk_pack.py", "scripts/verify_bootstrap.sh",
-            "scripts/check_rt_abi_parity.py", "sdk/linux.lock", "native/llvm_bridge.cpp", "include/abi.h",
-            "src/runtime/sys.c", "runtime/native/core.kova", "runtime/abi/core.kova", "runtime/sys/io.kova",
-            "runtime/arch/arm64.kova", "rt/sys/io.kova", "rt/arch/arm64.kova", "compiler/backend/main.kova",
-            "compiler/target_abi.kova", "stage1/target_abi.kova", "compiler/target_layout.kova",
-            "compiler/host_macho_hotpatch.kova", "compiler/host_platform_macos.kova", "compiler/platform_io.kova",
-            "editors/vscode/package.json", "unclassified/root-file",
+    def test_pr_platform_specific_paths_select_targeted_platforms(self):
+        for path, macos, windows in (
+            ("runtime/native/rt_macos_io.c", True, False),
+            ("foo.mm", True, False),
+            ("tests/direct_aarch64_macos_e2e.kova", True, False),
+            ("runtime/native/rt_win32_net.c", False, True),
+            ("scripts/build.ps1", False, True),
         ):
             with self.subTest(path=path):
-                matched = match_paths([path])
-                self.assert_lane(self.run_cli(
-                    "--event-name", "pull_request", "docs/guide.md", path,
-                ), "fast_linux", cold_seed=bool(cold_seed_paths([path])), matched=matched)
+                self.assert_lane(
+                    self.run_cli("--event-name", "pull_request", path), "targeted",
+                    run_macos=macos, run_windows=windows,
+                )
+
+    def test_pr_shared_wiring_selects_full_ci(self):
+        for path in (".github/workflows/ci.yml", "CMakeLists.txt", "CMakePresets.json"):
+            with self.subTest(path=path):
+                self.assert_lane(
+                    self.run_cli("--event-name", "pull_request", path), "full",
+                    cold_seed=True, matched=[path],
+                )
 
     def test_toolchain_lockfile_changes_require_full_ci_and_cold_seed(self):
         for path in ("toolchain-sdk.lock.json", "toolchain-host-tools.lock.json"):

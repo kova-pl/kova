@@ -139,8 +139,8 @@ fn main() {
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.splitlines(), ["2", "1", "4", "5", "6", "7", "3"])
 
-    def test_array_move_overwrite_and_deferred_consumer(self):
-        self.assert_drops("""
+    def test_array_element_move_is_rejected(self):
+        source = self.source("array_move.kova", self.RESOURCE + """
 fn offset() -> i64 { println("0"); return 1 }
 fn main() {
     let t = Ticket { n: 1 }
@@ -150,7 +150,27 @@ fn main() {
     let item = move array[offset()]
     item.drop()
 }
-""", [3, 0, 4, 2, 1])
+""")
+        result = self.invoke(["check", source, "--format=json"])
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("moving an array element is unsupported", result.stdout + result.stderr)
+
+    def test_excessive_cleanup_nesting_is_rejected(self):
+        declarations = ["struct N0 { child: Ticket }"]
+        for index in range(1, 18):
+            declarations.append(f"struct N{index} {{ child: N{index - 1} }}")
+        expression = "Ticket { n: 1 }"
+        for index in range(18):
+            expression = f"N{index} {{ child: {expression} }}"
+        source = self.source("deep_cleanup.kova", self.RESOURCE + "\n" + "\n".join(declarations) + f"""
+fn main() {{
+    let value = {expression}
+}}
+""")
+        binary = self.work / "deep_cleanup"
+        result = self.invoke(["build", source, "-o", binary])
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("unique cleanup nesting exceeds 16", result.stdout + result.stderr)
 
     def test_no_implicit_array_element_copy(self):
         source = self.source("copy.kova", self.RESOURCE + """
@@ -286,8 +306,8 @@ fn f() {
 """)
         self.assertIn("E0709", self.diagnostic_codes(source))
 
-    def test_array_transfer_overlapping_and_distinct(self):
-        self.assert_drops("""
+    def test_array_transfer_is_rejected(self):
+        source = self.source("array_transfer.kova", self.RESOURCE + """
 fn transfer(i: i64) {
     let mut items: [2]Ticket = [Ticket { n: 1 }, Ticket { n: 2 }]
     items[0] = move items[0]
@@ -295,10 +315,13 @@ fn transfer(i: i64) {
     println("0")
 }
 fn main() { transfer(0); transfer(1) }
-""", [0, 2, 1, 1, 0, 2])
+""")
+        result = self.invoke(["check", source, "--format=json"])
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("moving an array element is unsupported", result.stdout + result.stderr)
 
-    def test_result_array_transfer_overlapping_and_distinct(self):
-        self.assert_drops("""
+    def test_result_array_transfer_is_rejected(self):
+        source = self.source("result_array_transfer.kova", self.RESOURCE + """
 fn transfer(i: i64) {
     let mut items: [2]Result[Ticket, i64] = [Ok(Ticket { n: 1 }), Ok(Ticket { n: 2 })]
     items[0] = move items[0]
@@ -306,7 +329,10 @@ fn transfer(i: i64) {
     println("0")
 }
 fn main() { transfer(0); transfer(1) }
-""", [0, 2, 1, 1, 0, 2])
+""")
+        result = self.invoke(["check", source, "--format=json"])
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("moving an array element is unsupported", result.stdout + result.stderr)
 
     def test_guarded_partial_match_rejected(self):
         source = self.source("siblings.kova", self.RESOURCE + """
@@ -408,3 +434,126 @@ fn f() {
         messages = [d["message"] for d in report["diagnostics"] if d["code"] == "E0203"]
         for owner in ("items", "counter"):
             self.assertTrue(any("let mut " + owner in msg for msg in messages), report)
+
+    def test_local_overwrite_self_move_and_reinit(self):
+        self.assert_drops("""
+fn main() {
+    let mut t = Ticket { n: 1 }
+    t = Ticket { n: 2 }
+    t = move t
+    let u = Ticket { n: 3 }
+    t = move u
+    let moved = move t
+    moved.drop()
+    t = Ticket { n: 4 }
+}
+""", [1, 2, 3, 4])
+
+    def test_local_overwrite_preserves_old_value_on_rhs_failure(self):
+        self.assert_drops("""
+fn fail_ticket() -> Result[Ticket, i64] { return Err(1) }
+fn attempt() -> Result[i64, i64] {
+    let mut t = Ticket { n: 1 }
+    t = fail_ticket()?
+    return Ok(0)
+}
+fn main() {
+    let r = attempt() catch { 0 }
+    assert(r == 0)
+    println("0")
+}
+""", [1, 0])
+
+    def test_nested_struct_enum_option_result_and_array_variants(self):
+        self.assert_drops("""
+struct Outer { top: Ticket, inner: Pair, tail: Ticket }
+enum Event { Empty, Data(Pair, Ticket) }
+fn main() {
+    let outer = Outer {
+        top: Ticket { n: 1 },
+        inner: Pair { first: Ticket { n: 2 }, second: Ticket { n: 3 } },
+        tail: Ticket { n: 4 },
+    }
+    let inactive_ev = Event.Empty
+    let active_ev = Event.Data(Pair { first: Ticket { n: 5 }, second: Ticket { n: 6 } }, Ticket { n: 7 })
+    let arr: [2]Ticket = [Ticket { n: 8 }, Ticket { n: 9 }]
+    let opt_none: Option[Ticket] = None
+    let opt_some: Option[Ticket] = Some(Ticket { n: 10 })
+    let res_ok: Result[Ticket, Pair] = Ok(Ticket { n: 11 })
+    let res_err: Result[Ticket, Pair] = Err(Pair { first: Ticket { n: 12 }, second: Ticket { n: 13 } })
+}
+""", range(13, 0, -1))
+
+    def test_custom_drop_continues_dropping_still_owned_fields(self):
+        self.assert_drops("""
+@unique
+struct CustomOuter { first: Ticket, second: Ticket }
+impl Drop for CustomOuter {
+    fn drop(move self) -> void { println("10") }
+}
+@unique
+struct CustomPartial { first: Ticket, second: Ticket }
+impl Drop for CustomPartial {
+    fn drop(move self) -> void { self.first.drop(); println("20") }
+}
+fn main() {
+    let a = CustomOuter { first: Ticket { n: 1 }, second: Ticket { n: 2 } }
+    let b = CustomPartial { first: Ticket { n: 3 }, second: Ticket { n: 4 } }
+}
+""", [3, 20, 4, 10, 2, 1])
+
+    def test_large_array_reverse_drop_order(self):
+        self.assert_drops("""
+fn main() {
+    let arr: [18]Ticket = [
+        Ticket { n: 1 }, Ticket { n: 2 }, Ticket { n: 3 },
+        Ticket { n: 4 }, Ticket { n: 5 }, Ticket { n: 6 },
+        Ticket { n: 7 }, Ticket { n: 8 }, Ticket { n: 9 },
+        Ticket { n: 10 }, Ticket { n: 11 }, Ticket { n: 12 },
+        Ticket { n: 13 }, Ticket { n: 14 }, Ticket { n: 15 },
+        Ticket { n: 16 }, Ticket { n: 17 }, Ticket { n: 18 },
+    ]
+}
+""", range(18, 0, -1))
+
+    def test_custom_drop_conditional_field_consume_and_early_return(self):
+        self.assert_drops("""
+@unique
+struct CustomCond { flag: bool, early: bool, first: Ticket, second: Ticket }
+impl Drop for CustomCond {
+    fn drop(move self) -> void {
+        if self.early {
+            println("30")
+            return
+        }
+        if self.flag {
+            self.first.drop()
+            println("10")
+        } else {
+            self.second.drop()
+            println("20")
+        }
+    }
+}
+fn run(flag: bool, early: bool, a: i64, b: i64) {
+    let c = CustomCond { flag: flag, early: early, first: Ticket { n: a }, second: Ticket { n: b } }
+}
+fn main() {
+    run(true, false, 1, 2)
+    run(false, false, 3, 4)
+    run(false, true, 5, 6)
+}
+""", [1, 10, 2, 4, 20, 3, 30, 6, 5])
+
+    def test_partial_move_then_whole_and_field_overwrite(self):
+        self.assert_drops("""
+fn main() {
+    let mut p = Pair { first: Ticket { n: 1 }, second: Ticket { n: 2 } }
+    let x = move p.first
+    x.drop()
+    p = Pair { first: Ticket { n: 3 }, second: Ticket { n: 4 } }
+    let y = move p.second
+    y.drop()
+    p.second = Ticket { n: 5 }
+}
+""", [1, 2, 4, 5, 3])
