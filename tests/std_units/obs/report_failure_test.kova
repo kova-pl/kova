@@ -1,7 +1,9 @@
 package tests.std_units.obs.report_failure_test
 
 import std.err.{ErrorDisplay, ErrorStatus, Report}
-import std.obs.{poll_event, record_failure_at, set_log_manual_polling, take_failure_reports}
+import std.obs.{
+    ReportFailureSink, poll_event, record_failure_at, set_log_manual_polling,
+}
 import std.text.{contains}
 
 struct WorkerError { code: String, message: String }
@@ -16,7 +18,6 @@ fn record_failure_emits_structured_event() {
     set_log_manual_polling(true)
     defer set_log_manual_polling(false)
     while poll_event().is_some() {}
-    let _old_reports = take_failure_reports()
 
     let report = Report[WorkerError].new(WorkerError { code: "WORK", message: "failed" })
         .with_status(ErrorStatus.Persistent)
@@ -31,14 +32,6 @@ fn record_failure_emits_structured_event() {
     assert((event.fields.get_int("site_id") ?? 0) == 41)
     assert((event.fields.get_str("error_message") ?? "") == "failed")
 
-    let reports = take_failure_reports()
-    assert(reports.len() == 1)
-    assert(contains(reports[0], "\"code\":\"WORK\""))
-    assert(contains(reports[0], "\"status\":\"persistent\""))
-
-    let next_reports = take_failure_reports()
-    assert(next_reports.len() == 0)
-    assert(contains(reports[0], "\"code\":\"WORK\""))
 }
 
 @test("record_failure_at maps temporary status")
@@ -46,7 +39,6 @@ fn record_failure_maps_temporary_status() {
     set_log_manual_polling(true)
     defer set_log_manual_polling(false)
     while poll_event().is_some() {}
-    let _old_reports = take_failure_reports()
 
     let report = Report[WorkerError].new(WorkerError { code: "TEMP", message: "retry" })
         .with_status(ErrorStatus.Temporary)
@@ -67,7 +59,6 @@ fn record_failure_retains_nested_json() {
     set_log_manual_polling(true)
     defer set_log_manual_polling(false)
     while poll_event().is_some() {}
-    let _old_reports = take_failure_reports()
 
     let long_message = "nested cause message with enough detail to exceed the legacy observation field limit when serialized into a complete report payload"
     let report = Report[WorkerError].new(WorkerError { code: "ROOT", message: long_message })
@@ -79,9 +70,10 @@ fn record_failure_retains_nested_json() {
     assert(contains(expected, "root_field"))
     assert(contains(expected, "cause_field"))
 
-    let receipt = record_failure_at(report, 43)
+    let mut sink = ReportFailureSink.new()
+    let receipt = sink.record_at(report, 43)
     assert(receipt.admitted)
-    let reports = take_failure_reports()
+    let reports = sink.take_reports()
     assert(reports.len() == 1)
     assert(reports[0] == expected)
     assert(contains(reports[0], "ROOT"))
