@@ -735,7 +735,7 @@ bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lh
         }
         // Raw SSA with explicit nuw/nsw or checked arithmetic with overflow trap
         const bool has_nuw = (ins.flags & CBPIR_IF_NUW) != 0u;
-        const bool has_nsw = (ins.flags & CBPIR_IF_NSW) != 0u;
+        const bool has_nsw = (ins.flags & (CBPIR_IF_NSW | CBPIR_FLAG_NO_OVERFLOW)) != 0u;
         if (fctx.is_raw_ssa || has_nuw || has_nsw) {
             llvm::Value* v = (op == CBPIR_OP_ADD) ? builder_.CreateAdd(lhs.v, rhs.v, "", has_nuw, has_nsw)
                            : (op == CBPIR_OP_SUB) ? builder_.CreateSub(lhs.v, rhs.v, "", has_nuw, has_nsw)
