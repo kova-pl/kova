@@ -1855,7 +1855,7 @@ static void test_plain_step_send_no_progress_deadline(void) {
     set_socket_buffer(ka_peers.server, SO_RCVBUF, 4096);
     const size_t ka_filler = fill_socket_send_buffer(ka_peers.client);
     const int64_t ka_wire = open_wire(&ka_peers.client, 0);
-    const uint64_t ka_idle_ns = 100 * 1000000ULL;
+    const uint64_t ka_idle_ns = 500 * 1000000ULL;
     keel_http_wire_timeouts(ka_wire, second, ka_idle_ns);
 
     const char ka_first[] = "FIRST-KA:";
@@ -1908,7 +1908,7 @@ static void test_plain_step_send_no_progress_deadline(void) {
         ka_drained += (size_t)got;
     }
 
-    sleep_us(120000);
+    sleep_us(550000);
     ka_sent = 0;
     ka_dl = stale_dl; /* Deliberately pass expired deadline from previous send. */
     const char ka_second[] = "PING";
