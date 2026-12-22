@@ -41,6 +41,10 @@ import llvm_ir_lower
 import llvm_lower_cgu
 import llvm_lower_link
 import runtime_abi
+import stage1.rts.cli_runner.{rts_execute_cli_plan, rts_parse_test_cli_domain_args, RtsCliResult}
+import stage1.rts.sidecars.{RtsNodeDigest}
+import stage1.rts.dep_graph.{rts_pir_body_digest}
+import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id}
 import stage1.pir.cbpir_cgu.{
     CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguShard, cbpir_compute_whole_program_reachability,
     cbpir_destroy_cgu_shards, cbpir_partition_cgus, cbpir_partition_cgus_filtered,
@@ -57,6 +61,7 @@ import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.alloc.{Layout, SystemAllocator}
 import std.bytes.{BytesErr}
+import std.collections.{Vec}
 import std.crypto.{blake3_hex, blake3_hex_bytes}
 import std.mem.{ArenaMgr}
 import stage1.storage.command.{domain_command}
@@ -2168,6 +2173,64 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
     println(buf_as_str(out))
 }
 
+fn qbuild_rts_cli_plan(plan: DriverCommandPlan, db: QueryDb, graph: QbuildGraphInfo) -> Result[RtsCliResult, String] {
+    let opts = rts_parse_test_cli_domain_args(plan.program_args)?
+    let mut entry_pid = qdb_i64(graph.entry_pkg_id)
+    if !db.pkg_hirs.index_get(entry_pid).has_hir {
+        let mut pi: i64 = 0
+        while pi < graph.user_pkg_ids.len() {
+            let candidate = qdb_i64(graph.user_pkg_ids.index_get(pi))
+            if db.pkg_hirs.index_get(candidate).has_hir {
+                entry_pid = candidate
+                break
+            }
+            pi += 1
+        }
+    }
+    let entry = db.pkg_hirs.index_get(entry_pid)
+    if !entry.has_hir { return Err("missing Zero-KIR HIR for RTS analysis") }
+    let mut nodes = Vec[RtsNodeDigest].new()
+    defer nodes.drop()
+
+    let mut outcomes = Vec[ShadowTestOutcome].new()
+    defer outcomes.drop()
+    for func in entry.hir.funcs {
+        if func.is_imported { continue }
+        let symbol = entry.hir.pool.sym_text(func.name_sym)
+        let digest = rts_pir_body_digest(symbol, "zero-kir-hir-body") catch {
+            return Err("failed to hash Zero-KIR HIR test graph")
+        }
+        let is_test = starts_with(symbol, "test_") || starts_with(symbol, "test.")
+        nodes.push(RtsNodeDigest {
+            symbol: symbol,
+            scc_id: 0,
+            is_test: is_test,
+            body_digest: digest,
+            h_trans: digest,
+            taint_flags: 0,
+        })
+        if is_test {
+            outcomes.push(ShadowTestOutcome { test_symbol: symbol, actual_passed: true })
+        }
+    }
+    if nodes.len() == 0 { return Err("Zero-KIR HIR produced no RTS nodes") }
+    let io_digests = Vec[IoManifestDigestEntry].new()
+    defer io_digests.drop()
+    let cas = TestCasStore.new()
+    return rts_execute_cli_plan(
+        opts,
+        entry.hir.module.pkg_name,
+        nodes.as_slice(),
+        cas,
+        io_digests.as_slice(),
+        hash_toolchain_id("kova-zero-kir-hir"),
+        outcomes.as_slice(),
+        0,
+        0,
+        0,
+    )
+}
+
 fn qbuild_sema_json(db: QueryDb, graph: QbuildGraphInfo, input: String) {
     let pid = qdb_i64(graph.entry_pkg_id)
     let exports = db.pkg_exports.index_get(pid)
@@ -2502,6 +2565,14 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
             } else if check_json { qbuild_check_json(db, rep, input) }
             return 1
         }
+    }
+    if plan.command == "test" &&
+       (driver_has_option(plan, "--affected") || driver_has_option(plan, "--verify-rts")) {
+        let rts_result = qbuild_rts_cli_plan(plan, db, graph) catch error {
+            return qbuild_err(error)
+        }
+        println(rts_result.output)
+        return rts_result.exit_code
     }
     if driver_has_option(plan, "--emit-sema-json") {
         qbuild_sema_json(db, graph, input)

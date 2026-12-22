@@ -21,6 +21,7 @@ struct keel_task_local {
     keel_cleanup_node_t cleanup;
     _Atomic size_t refs;
     int64_t id;
+    int64_t owned_buffer;
     size_t size;
     size_t field_count;
 #if !defined(__wasm__)
@@ -59,6 +60,7 @@ keel_task_local_t* keel_task_local_retain(keel_task_local_t* local) {
 void keel_task_local_release(keel_task_local_t* local) {
     while (local && atomic_fetch_sub_explicit(&local->refs, 1, memory_order_acq_rel) == 1) {
         keel_task_local_t* previous = local->previous;
+        if (local->owned_buffer) keel_buf_free(local->owned_buffer);
         free(local);
         local = previous;
     }
@@ -161,6 +163,7 @@ static keel_task_local_t* push_local(int64_t id, size_t size) {
     *current = local;
 #endif
     local->id = id;
+    local->owned_buffer = 0;
     local->size = size;
     local->field_count = 0;
     atomic_init(&local->refs, 1);
@@ -204,6 +207,14 @@ KEEL_WASM_ABI int64_t keel_task_local_push(int64_t id, int64_t value_address) {
     keel_task_local_t* local = push_local(id, size);
     if (size) memcpy(local->bytes, keel_str_data(value), size);
     return (int64_t)(intptr_t)local;
+}
+
+KEEL_WASM_ABI int64_t keel_task_local_push_owned_buffer(int64_t id, int64_t value_address,
+                                                         int64_t buffer) {
+    const int64_t binding = keel_task_local_push(id, value_address);
+    if (!binding) return 0;
+    ((keel_task_local_t*)(intptr_t)binding)->owned_buffer = buffer;
+    return binding;
 }
 
 KEEL_WASM_ABI void keel_task_local_pop(int64_t binding) {
