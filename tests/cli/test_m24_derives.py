@@ -45,7 +45,7 @@ class M24DeriveTests(unittest.TestCase):
                 "error_on_struct.kova",
                 "@derive(Error)\nstruct Bad { msg: String }\nfn main() {}\n",
                 "E0827",
-                "only supported on enums",
+                "requires a `message: String` field",
             ),
             (
                 "from_multi_payload.kova",
