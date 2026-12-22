@@ -24,8 +24,12 @@ extern size_t kova_sl_wait_state_size(void);
 
 extern int32_t kova_sl_arm_comutex(void* mutex, void* cancel, int64_t deadline,
                                    void* op, void* ctx, void* state, uint64_t* out_deadline);
+extern int32_t kova_sl_arm_comutex_uninterruptible(void* mutex, void* op, void* ctx,
+                                                   void* state, uint64_t* out_deadline);
 extern int32_t kova_sl_arm_semaphore(void* sem, void* cancel, int64_t deadline,
                                      void* op, void* ctx, void* state, uint64_t* out_deadline);
+extern int32_t kova_sl_arm_semaphore_uninterruptible(void* sem, void* op, void* ctx,
+                                                     void* state, uint64_t* out_deadline);
 extern int32_t kova_sl_arm_rwlock(void* rw, size_t mode, void* cancel, int64_t deadline,
                                   void* op, void* ctx, void* state, uint64_t* out_deadline);
 extern void kova_sl_rwlock_republish_exclusive(void* rw);
@@ -414,11 +418,12 @@ typedef struct {
     int32_t phase;
     uint32_t kind;
     bool armed;
+    bool uninterruptible;
 } sl_waitop_frame_t;
 
 static void sl_waitop_cancel_hook(void* arg) {
     sl_waitop_frame_t* f = (sl_waitop_frame_t*)arg;
-    if (!f || !f->armed) return;
+    if (!f || !f->armed || f->uninterruptible) return;
     keel_task_ctx_t* ctx = f->owner ? f->owner : keel_sl_current_ctx();
     f->armed = false;
     int32_t outcome = SL_WAIT_CANCELED;
@@ -539,12 +544,32 @@ keel_coro_frame_hdr_t* keel_sl_comutex_lock_init(keel_task_ctx_t* ctx, void* mut
     return waitop_finish_or_link(ctx, f, flags, st, out, "keel.sl.comutex_lock");
 }
 
+static keel_coro_frame_hdr_t* sl_comutex_lock_uninterruptible_init(keel_task_ctx_t* ctx, void* mutex,
+                                                                   int32_t* out) {
+    uint32_t flags = 0;
+    sl_waitop_frame_t* f = waitop_frame_alloc(ctx, &flags);
+    if (!f) { if (out) *out = SL_WAIT_CLOSED; return NULL; }
+    f->uninterruptible = true;
+    int32_t st = kova_sl_arm_comutex_uninterruptible(mutex, &ctx->wait_op, ctx, f->state, &f->deadline_ns);
+    return waitop_finish_or_link(ctx, f, flags, st, out, "keel.sl.comutex_lock");
+}
+
 keel_coro_frame_hdr_t* keel_sl_semaphore_acquire_wait_init(keel_task_ctx_t* ctx, void* sem, void* cancel,
                                                            int64_t deadline, int32_t* out) {
     uint32_t flags = 0;
     sl_waitop_frame_t* f = waitop_frame_alloc(ctx, &flags);
     if (!f) { if (out) *out = SL_WAIT_CLOSED; return NULL; }
     int32_t st = kova_sl_arm_semaphore(sem, cancel, deadline, &ctx->wait_op, ctx, f->state, &f->deadline_ns);
+    return waitop_finish_or_link(ctx, f, flags, st, out, "keel.sl.semaphore_acquire");
+}
+
+static keel_coro_frame_hdr_t* sl_semaphore_acquire_uninterruptible_init(keel_task_ctx_t* ctx, void* sem,
+                                                                        int32_t* out) {
+    uint32_t flags = 0;
+    sl_waitop_frame_t* f = waitop_frame_alloc(ctx, &flags);
+    if (!f) { if (out) *out = SL_WAIT_CLOSED; return NULL; }
+    f->uninterruptible = true;
+    int32_t st = kova_sl_arm_semaphore_uninterruptible(sem, &ctx->wait_op, ctx, f->state, &f->deadline_ns);
     return waitop_finish_or_link(ctx, f, flags, st, out, "keel.sl.semaphore_acquire");
 }
 
@@ -1949,7 +1974,7 @@ keel_coro_frame_hdr_t* keel_sl_sync_mutex_lock_init(keel_task_ctx_t* ctx, int64_
     if (!mutex) { if (out) *out = -1; return NULL; }
     sl_widen_i32_frame_t* wf = sl_widen_alloc(ctx, "keel.sl.sync_mutex_lock", out);
     if (!wf) { if (out) *out = -1; return NULL; }
-    keel_coro_frame_hdr_t* child = keel_sl_comutex_lock_init(ctx, (void*)(uintptr_t)mutex, NULL, 0, &wf->tmp_out);
+    keel_coro_frame_hdr_t* child = sl_comutex_lock_uninterruptible_init(ctx, (void*)(uintptr_t)mutex, &wf->tmp_out);
     return sl_widen_finish(ctx, wf, child);
 }
 
@@ -1957,7 +1982,7 @@ keel_coro_frame_hdr_t* keel_sl_sync_sem_acquire_init(keel_task_ctx_t* ctx, int64
     if (!sem) { if (out) *out = -1; return NULL; }
     sl_widen_i32_frame_t* wf = sl_widen_alloc(ctx, "keel.sl.sync_sem_acquire", out);
     if (!wf) { if (out) *out = -1; return NULL; }
-    keel_coro_frame_hdr_t* child = keel_sl_semaphore_acquire_wait_init(ctx, (void*)(uintptr_t)sem, NULL, 0, &wf->tmp_out);
+    keel_coro_frame_hdr_t* child = sl_semaphore_acquire_uninterruptible_init(ctx, (void*)(uintptr_t)sem, &wf->tmp_out);
     return sl_widen_finish(ctx, wf, child);
 }
 

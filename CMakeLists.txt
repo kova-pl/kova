@@ -2334,8 +2334,11 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP OR (_keel_compiler_only AND NOT KOVA_BOOTSTRAP
             set(_keel_rt_atomic_flags -mno-outline-atomics)
         endif()
     endif()
-    set(_keel_seed_context_source "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_context_compat.c")
-    add_library(keel_seed_context_compat STATIC "${_keel_seed_context_source}")
+    set(_keel_seed_context_sources
+        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_context_compat.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_hooks/kova_sl_arm_comutex_uninterruptible.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_hooks/kova_sl_arm_semaphore_uninterruptible.c")
+    add_library(keel_seed_context_compat STATIC ${_keel_seed_context_sources})
     set_target_properties(keel_seed_context_compat PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
     target_include_directories(keel_seed_context_compat PRIVATE runtime/abi/include)
     target_compile_options(keel_seed_context_compat PRIVATE ${_keel_rt_atomic_flags})
