@@ -37,7 +37,8 @@ bool has_type_niche(PirTypeCache& types, uint32_t type_id, std::string& err, uns
     if (depth > 64u) return false;
     const auto* t = types.raw_type(type_id);
     if (!t || (t->flags & (CBPIR_TYF_PACKED | CBPIR_TYF_STRUCT_C | CBPIR_TYF_TRANSPARENT | CBPIR_TYF_EXPLICIT_TAG)) != 0u) return false;
-    if (t->kind == CBPIR_TY_BOOL || t->kind == CBPIR_TY_CHAR) return true;
+    if (t->kind == CBPIR_TY_BOOL) return depth == 0u;
+    if (t->kind == CBPIR_TY_CHAR) return true;
     if (t->kind == CBPIR_TY_ENUM) return t->extra_len > 0u && t->extra_len < 256u;
     if (t->kind != CBPIR_TY_STRUCT) return false;
     const auto fields = types.get_struct_fields(type_id, err);
