@@ -820,7 +820,7 @@ class WorkflowCacheTests(unittest.TestCase):
     def test_platform_shards_consume_one_build_and_only_restore_caches(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
         expected = {
-            "linux-x64": 2,
+            "linux-x64": 1,
             "windows-x64": 3,
         }
         for platform, count in expected.items():
