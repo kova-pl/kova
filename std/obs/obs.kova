@@ -130,113 +130,6 @@ fn write_json_value(buffer: i64, value: LogValue) -> void {
     }
 }
 
-const REPORT_ID_FIELD: String = "__kova_report_id"
-const REPORT_RING_CAPACITY: i64 = 128
-
-struct ReportRing {
-    next_id: i64,
-    encoded: String,
-}
-
-struct ReportMutex[T] {
-    gate: CoMutex,
-    cell: LockSlot[T],
-}
-
-impl[T] ReportMutex[T] {
-    fn new(move initial: T) -> ReportMutex[T] {
-        return ReportMutex[T] { gate: CoMutex.create(), cell: LockSlot[T].new(move initial) }
-    }
-
-    fn with_lock[R](self, f: fn(mut T) -> R) -> R {
-        self.gate.lock()
-        defer self.gate.unlock()
-        return self.cell.write[R](f)
-    }
-}
-
-let REPORT_RING: ReportMutex[ReportRing] = ReportMutex[ReportRing].new(ReportRing {
-    next_id: 1,
-    encoded: "0|",
-})
-
-fn report_ring_index(s: String, target: i64) -> i64 {
-    let mut index = 0
-    while index < byte_len(s) {
-        if byte_at(s, index) == target { return index }
-        index += 1
-    }
-    return -1
-}
-
-fn report_ring_count(encoded: String) -> i64 {
-    let separator = report_ring_index(encoded, 124)
-    if separator <= 0 { return 0 }
-    return std.text.parse_i64(byte_slice(encoded, 0, separator)) ?? 0
-}
-
-fn report_ring_append(payload: String) -> i64 {
-    return REPORT_RING.with_lock[i64](|state| {
-        let report_id = state.next_id
-        state.next_id += 1
-        let encoded = state.encoded
-        let separator = report_ring_index(encoded, 124)
-        let count = report_ring_count(encoded)
-        let mut records = byte_slice(encoded, separator + 1, byte_len(encoded))
-        if count >= REPORT_RING_CAPACITY {
-            let first_separator = report_ring_index(records, 58)
-            if first_separator >= 0 {
-                let after_id = byte_slice(records, first_separator + 1, byte_len(records))
-                let length_separator = report_ring_index(after_id, 58)
-                if length_separator >= 0 {
-                    let first_length = std.text.parse_i64(byte_slice(after_id, 0, length_separator)) ?? 0
-                    let first_end = first_separator + 1 + length_separator + 1 + first_length
-                    records = byte_slice(records, first_end, byte_len(records))
-                }
-            }
-        }
-        let next_count = if count >= REPORT_RING_CAPACITY { REPORT_RING_CAPACITY } else { count + 1 }
-        state.encoded = fmt_i64(next_count) + "|" + records + fmt_i64(report_id) + ":" + fmt_i64(byte_len(payload)) + ":" + payload
-        return report_id
-    })
-}
-
-fn report_ring_take(report_id: i64) -> Option[String] {
-    return REPORT_RING.with_lock[Option[String]](|state| {
-        let encoded = state.encoded
-        let separator = report_ring_index(encoded, 124)
-        if separator < 0 { return None }
-        let mut records = byte_slice(encoded, separator + 1, byte_len(encoded))
-        let count = report_ring_count(encoded)
-        let mut prefix = ""
-        let mut index = 0
-        while index < count {
-            let id_separator = report_ring_index(records, 58)
-            if id_separator < 0 { return None }
-            let current_id = std.text.parse_i64(byte_slice(records, 0, id_separator)) ?? 0
-            let body = byte_slice(records, id_separator + 1, byte_len(records))
-            let length_separator = report_ring_index(body, 58)
-            if length_separator < 0 { return None }
-            let length = std.text.parse_i64(byte_slice(body, 0, length_separator)) ?? 0
-            let payload_start = id_separator + 1 + length_separator + 1
-            let payload_end = payload_start + length
-            if payload_end > byte_len(records) { return None }
-            let payload = byte_slice(records, payload_start, payload_end)
-            let remainder = byte_slice(records, payload_end, byte_len(records))
-            if current_id == report_id {
-                let next_count = count - 1
-                state.encoded = fmt_i64(next_count) + "|" + prefix + remainder
-                return Some(payload)
-            }
-            prefix = prefix + byte_slice(records, 0, payload_end)
-            records = remainder
-            index += 1
-        }
-        return None
-    })
-}
-
-
 fn copy_export_text(text: String) -> ExportLogText {
     let length = byte_len(text)
     let mut count = if length < LOG_TEXT_CAPACITY { length } else { LOG_TEXT_CAPACITY }
@@ -317,13 +210,8 @@ pub fn poll_event() -> Option[ObsEvent] {
         }
         i += 1
     }
-    let mut event_name = export_text_to_string(record.message)
-    let report_id = fields.get_int(REPORT_ID_FIELD) ?? 0
-    if report_id != 0 {
-        if let Some(report) = report_ring_take(report_id) { event_name = report }
-    }
     return Some(ObsEvent {
-        name: event_name,
+        name: export_text_to_string(record.message),
         level: level_from_severity(record.anchor.severity),
         site_id: record.anchor.site_id,
         fields: fields,
@@ -528,7 +416,7 @@ impl Logger {
     }
 }
 
-fn emit_bounded_with_report(ev: ObsEvent, report: String, capacity: u32) -> EmitReceipt {
+fn emit_bounded_inner(ev: ObsEvent, capacity: u32) -> EmitReceipt {
     let cap = if capacity > 0 && capacity < LOG_EXPORT_CAPACITY { capacity } else { LOG_EXPORT_CAPACITY }
     let anchor = log_anchor_context()
     let merged = scoped_log_fields(ev.fields, (anchor & 1) == 0, (anchor & 2) == 0)
@@ -536,7 +424,7 @@ fn emit_bounded_with_report(ev: ObsEvent, report: String, capacity: u32) -> Emit
     record.anchor.trace_id_hi = ev.trace_id_hi
     record.anchor.trace_id_lo = ev.trace_id_lo
     record.anchor.span_id = ev.span_id
-    record.message = copy_export_text(if byte_len(report) > 0 { report } else { ev.name })
+    record.message = copy_export_text(ev.name)
     record.field_count = builtin.lossy_to[u32](merged.size)
     let mut index = 0
     while index < merged.size {
@@ -553,25 +441,24 @@ fn emit_bounded_with_report(ev: ObsEvent, report: String, capacity: u32) -> Emit
 }
 
 pub fn emit_bounded(ev: ObsEvent, capacity: u32) -> EmitReceipt {
-    return emit_bounded_with_report(ev, "", capacity)
+    return emit_bounded_inner(ev, capacity)
 }
 
 pub fn emit(ev: ObsEvent) -> EmitReceipt {
     return emit_bounded(ev, LOG_EXPORT_CAPACITY)
 }
 
-/// Record an already-built error report without re-rendering its error tree.
+/// Record an error report as one standard structured observation event.
 pub fn record_failure_at[E: ErrorDisplay](report: Report[E], site_id: u32) -> EmitReceipt {
-    let payload = report.format_json()
-    let status = report.status()
-    let status_name = error_status_name(status)
-    let report_id = report_ring_append(payload)
+    let message = report.format_chain()
+    let status_name = error_status_name(report.status())
     let code = report.current().error_code()
-    let fields = set_report_id(LogFields.empty().str("code", code).str("status", status_name), report_id)
-    let event = ObsEvent.create(LogLevel.Error, payload).with_site(site_id).with_fields(fields)
-    let receipt = emit_bounded_with_report(event, payload, LOG_EXPORT_CAPACITY)
-    if !receipt.admitted { report_ring_take(report_id) }
-    return receipt
+    let fields = LogFields.empty()
+        .str("error_code", code)
+        .str("error_status", status_name)
+        .int("site_id", builtin.to[i64](site_id))
+    let event = ObsEvent.create(LogLevel.Error, message).with_site(site_id).with_fields(fields)
+    return emit_bounded(event, LOG_EXPORT_CAPACITY)
 }
 
 pub fn record_failure[E: ErrorDisplay](report: Report[E]) -> EmitReceipt {
