@@ -141,7 +141,11 @@ def _extract_tar_zst(archive: Path, destination: Path, *, restore_prefix: str | 
         ["tar", "--zstd", "-tf", str(archive)], text=True, capture_output=True, check=True,
     ).stdout.splitlines()
     prefix = restore_prefix.rstrip("/") + "/" if restore_prefix else None
-    selected = [entry for entry in listing if not prefix or entry == prefix.rstrip("/") or entry.startswith(prefix)]
+    normalized = [entry[2:] if entry.startswith("./") else entry for entry in listing]
+    selected = [
+        entry for entry in normalized
+        if entry and (not prefix or entry == prefix.rstrip("/") or entry.startswith(prefix))
+    ]
     if not selected:
         raise CacheError(f"archive has no entries under restore prefix: {restore_prefix}")
     for entry in selected:
@@ -211,8 +215,8 @@ def command_ghcr_save(args: argparse.Namespace) -> int:
         for tag in tags:
             result = _run_oras([
                 "push", f"{args.repo}:{sanitize_oci_tag(tag)}",
-                f"{archive}:{GHCR_MEDIA_TYPE}",
-            ])
+                f"{archive.name}:{GHCR_MEDIA_TYPE}",
+            ], cwd=archive.parent)
             if result.returncode != 0:
                 return _ghcr_warn_or_raise(_ghcr_failure(result), strict=args.strict)
         return 0
