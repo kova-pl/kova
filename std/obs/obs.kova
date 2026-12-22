@@ -24,13 +24,14 @@ import fields
 import progress
 import std.text
 import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_as_str, keel_buf_push_byte, keel_str_address}
+import std.internal.allocation.{free}
 import std.time.{unix_now_ms}
 import core.obs.task_context.{current_task_envelope}
 
 import core.obs.log_export.{
-    ExportLogRecord, ExportLogField, ExportLogText, LOG_EXPORT_CAPACITY, LOG_TEXT_CAPACITY,
+    ExportLogRecord, ExportLogField, ExportLogText, ExportLogPolledRecord, LOG_EXPORT_CAPACITY, LOG_TEXT_CAPACITY,
     empty_export_record, empty_export_text, export_log_submit_bounded, export_log_submit_report_bounded,
-    export_log_report_len, export_log_report_byte, export_log_poll, export_log_dropped,
+    export_log_report_len, export_log_report_byte, export_log_poll, export_log_poll_report, export_log_dropped,
     export_log_set_manual_polling,
 }
 
@@ -173,6 +174,20 @@ fn report_payload_from_export() -> String {
     return unsafe { keel_buf_as_str(buffer) } + ""
 }
 
+fn report_payload_from_transferred(polled: ExportLogPolledRecord) -> String {
+    if polled.report_address == 0 || polled.report_length == 0 { return "" }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut index: u64 = 0
+    while index < polled.report_length {
+        let byte = unsafe { ptr_load[u8](polled.report_address, builtin.lossy_to[i64](index)) }
+        unsafe { keel_buf_push_byte(buffer, builtin.to[i64](byte)) }
+        index += 1
+    }
+    unsafe { free(polled.report_address) }
+    return unsafe { keel_buf_as_str(buffer) } + ""
+}
+
 fn copy_export_text(text: String) -> ExportLogText {
     let length = byte_len(text)
     let mut count = if length < LOG_TEXT_CAPACITY { length } else { LOG_TEXT_CAPACITY }
@@ -236,7 +251,9 @@ fn level_from_severity(severity: u32) -> LogLevel {
 
 /// Poll one structured event while retaining the runtime trace anchor.
 pub fn poll_event() -> Option[ObsEvent] {
-    let Some(record) = export_log_poll() else { return None }
+    let polled = export_log_poll_report()
+    let record = polled.record
+    if record.anchor.log_seq == 0 { return None }
     let mut fields = LogFields.empty()
     let mut i = 0
     let count = builtin.to[i64](record.field_count)
@@ -255,8 +272,8 @@ pub fn poll_event() -> Option[ObsEvent] {
     let mut event_name = export_text_to_string(record.message)
     if starts_with(event_name, REPORT_EVENT_PREFIX) {
         let status = byte_slice(event_name, byte_len(REPORT_EVENT_PREFIX), byte_len(event_name))
-        event_name = if export_log_report_len() > 0 {
-            report_payload_from_export()
+        event_name = if polled.report_length > 0 {
+            report_payload_from_transferred(polled)
         } else {
             report_payload_from_fields(fields)
         }
