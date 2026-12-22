@@ -19,6 +19,7 @@ RAW_LAYOUT_CONSTANT = re.compile(
     r"^\s*(?:pub\s+)?const\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*(?:_OFFSET|_BYTES))"
     r"\s*:\s*[^=]+?=\s*(?:0x[0-9A-Fa-f]+|[0-9]+)\s*$"
 )
+STATIC_ASSERT_START = re.compile(r"\b(?:_Static_assert|static_assert)\s*\(")
 BASELINE_RAW_LAYOUT_CONSTANTS = frozenset({
     "runtime/collections/typed_buffer.kova::WORD_BYTES",
     "runtime/core/allocation.kova::KOVA_TRACK_SLOT_BYTES",
@@ -150,12 +151,34 @@ def raw_layout_constants() -> set[str]:
     return found
 
 
-def native_static_assert_text() -> str:
+def native_source_text() -> str:
     return "\n".join(
         path.read_text(encoding="utf-8")
         for path in (ROOT / "runtime" / "native").rglob("*")
         if path.is_file() and path.suffix in {".c", ".h"}
     )
+
+
+def _without_c_comments_and_literals(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/|//[^\n]*", "", text, flags=re.DOTALL)
+    return re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', "", text)
+
+
+def native_static_assert_expressions() -> list[str]:
+    text = _without_c_comments_and_literals(native_source_text())
+    expressions: list[str] = []
+    for match in STATIC_ASSERT_START.finditer(text):
+        depth = 1
+        index = match.end()
+        while index < len(text) and depth:
+            if text[index] == "(":
+                depth += 1
+            elif text[index] == ")":
+                depth -= 1
+            index += 1
+        if depth == 0:
+            expressions.append(text[match.end():index - 1])
+    return expressions
 
 
 def main() -> int:
@@ -168,10 +191,11 @@ def main() -> int:
             for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 if re.search(r"\bunsafe\b", line):
                     violations.append(f"{path.relative_to(ROOT)}:{line_number}: unsafe in ratcheted package")
-    native_asserts = native_static_assert_text()
+    native_asserts = native_static_assert_expressions()
     for constant in sorted(raw_layout_constants() - BASELINE_RAW_LAYOUT_CONSTANTS):
         name = constant.rsplit("::", 1)[1]
-        if name not in native_asserts:
+        if not any(re.search(rf"\b{re.escape(name)}\b", expression)
+                   for expression in native_asserts):
             violations.append(f"new raw layout constant lacks native _Static_assert: {constant}")
     for path in tracked_files():
         try:

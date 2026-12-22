@@ -7,6 +7,8 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from unittest.mock import patch
 
 
@@ -38,9 +40,26 @@ class ArchRatchetTests(unittest.TestCase):
             (native / "layout.c").write_text("_Static_assert(NEW_OFFSET == 24, \"layout\");\n")
             with patch.object(subject, "ROOT", root):
                 constants = subject.raw_layout_constants()
-                native_text = subject.native_static_assert_text()
+                native_text = "\n".join(subject.native_static_assert_expressions())
             self.assertEqual(constants, {"runtime/new/layout.kova::NEW_OFFSET"})
             self.assertIn("NEW_OFFSET", native_text)
+
+    def test_missing_static_assert_fails_main(self):
+        subject = load_subject()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / "runtime" / "new"
+            native = root / "runtime" / "native"
+            runtime.mkdir(parents=True)
+            native.mkdir(parents=True)
+            (runtime / "layout.kova").write_text("const NEW_OFFSET: usize = 24\n")
+            (native / "layout.c").write_text("/* _Static_assert(NEW_OFFSET == 24, layout) */\n")
+            errors = StringIO()
+            fake_git_files = type("GitFiles", (), {"stdout": ""})()
+            with patch.object(subject, "ROOT", root), patch.object(subject, "tracked_files", return_value=[]), patch.object(subject.subprocess, "run", return_value=fake_git_files), redirect_stderr(errors):
+                result = subject.main()
+            self.assertEqual(result, 1)
+            self.assertIn("NEW_OFFSET", errors.getvalue())
 
     def test_existing_baseline_is_exempt(self):
         subject = load_subject()
