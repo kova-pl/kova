@@ -532,6 +532,11 @@ struct DriverWatchDependency {
     path: String,
 }
 
+fn driver_watch_has(files: DomainVec[DriverWatchFile], path: String) -> bool {
+    for file in files { if file.path == path { return true } }
+    return false
+}
+
 fn driver_watch_add(files: DomainVec[DriverWatchFile], path: String) -> bool {
     for file in files { if file.path == path { return false } }
     files.push(DriverWatchFile { path: path, stamp: unsafe { host_file_stamp(path) } })
@@ -557,10 +562,10 @@ fn driver_watch_dependency(target: String, path: String, watched: DomainVec[Driv
     for dependency in dependencies {
         if dependency.target == target && dependency.path == path { return }
     }
-    let _added = driver_watch_add(watched, path)
-    let dependency = DriverWatchDependency { target: target, path: path }
-    dependencies.push(dependency)
-    cycle_dependencies.push(dependency)
+    for dependency in cycle_dependencies {
+        if dependency.target == target && dependency.path == path { return }
+    }
+    cycle_dependencies.push(DriverWatchDependency { target: target, path: path })
 }
 
 fn driver_watch_directories(plan: DriverCommandPlan, project: String, roots: DomainVec[String]) {
@@ -604,7 +609,7 @@ fn driver_check_watch(plan: DriverCommandPlan, sources: DriverSources,
     let initial_neighbors = with (mem: init_arena) {
         let found = DomainVec[String].new()
         if let Ok(neighbors) = driver_discover_sources(roots) {
-            for path in neighbors.files { if driver_watch_add(watched, path) { found.push(path) } }
+            for path in neighbors.files { if !driver_watch_has(watched, path) { found.push(path) } }
             driver_sources_destroy(neighbors)
         }
         let evacuated: Option[DomainVec[String]] = if found.is_empty() { None } else { Some(init_arena.evacuate(found)) }
@@ -649,7 +654,10 @@ fn driver_check_watch(plan: DriverCommandPlan, sources: DriverSources,
         }
         cycle_arena.destroy()
         let (write_ok, ev_deps, ev_add, ev_clear) = cycle_result
-        if let Some(deps) = ev_deps { for dep in deps { dependencies.push(dep) }; deps.drop() }
+        if let Some(deps) = ev_deps {
+            for dep in deps { let _added = driver_watch_add(watched, dep.path); dependencies.push(dep) }
+            deps.drop()
+        }
         if let Some(to_add) = ev_add { for target in to_add { if driver_string_index(failed, target) < 0 { failed.push(target) } }; to_add.drop() }
         if let Some(to_clear) = ev_clear { for target in to_clear { let index = driver_string_index(failed, target); if index >= 0 { let _removed = failed.remove(index) } }; to_clear.drop() }
         stage_mem_mark(trace, "watch_cycle_done")
