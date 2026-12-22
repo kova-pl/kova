@@ -83,6 +83,7 @@ fn run_unit_cases() -> i64 {
 
     // Symbol tool path normalization
     check_tool_path("leading_dash", "-foo")
+    check_tool_path("leading_at", "@foo")
     check_tool_path("dot_slash_dash", "./-foo")
     check_tool_path("abs_dash", "/tmp/out/-foo")
     check_tool_path("abs_normal", "/tmp/out/app")
@@ -93,6 +94,7 @@ fn run_unit_cases() -> i64 {
 
     // Mach-O release sidecar commands
     check_sidecar_cmds("macos_dash", "macos", "-foo")
+    check_sidecar_cmds("macos_at", "macos", "@foo")
     check_sidecar_cmds("macos_dotslash_dash", "macos", "./-foo")
     check_sidecar_cmds("macos_abs_dash", "macos", "/tmp/out/-foo")
     check_sidecar_cmds("macos_abs_normal", "macos", "/tmp/out/app")
@@ -100,6 +102,7 @@ fn run_unit_cases() -> i64 {
 
     // ELF release sidecar commands
     check_sidecar_cmds("linux_dash", "linux", "-foo")
+    check_sidecar_cmds("linux_at", "linux", "@foo")
     check_sidecar_cmds("linux_dotslash_dash", "linux", "./-foo")
     check_sidecar_cmds("linux_abs_dash", "linux", "/tmp/out/-foo")
     check_sidecar_cmds("linux_abs_normal", "linux", "/tmp/out/app")
@@ -251,6 +254,7 @@ class R38LinkArgsTests(unittest.TestCase):
     def test_symbol_tool_path_normalization(self) -> None:
         expected = {
             "leading_dash": "./-foo",
+            "leading_at": "./@foo",
             "dot_slash_dash": "./-foo",
             "abs_dash": "/tmp/out/-foo",
             "abs_normal": "/tmp/out/app",
@@ -265,6 +269,7 @@ class R38LinkArgsTests(unittest.TestCase):
     def test_macos_sidecar_commands_protect_paths_and_keep_naming(self) -> None:
         expected = {
             "macos_dash": "OK:.dSYM||-o\t./-foo.dSYM\t./-foo||-S\t--\t./-foo",
+            "macos_at": "OK:.dSYM||-o\t./@foo.dSYM\t./@foo||-S\t--\t./@foo",
             "macos_dotslash_dash": "OK:.dSYM||-o\t./-foo.dSYM\t./-foo||-S\t--\t./-foo",
             "macos_abs_dash": "OK:.dSYM||-o\t/tmp/out/-foo.dSYM\t/tmp/out/-foo||-S\t--\t/tmp/out/-foo",
             "macos_abs_normal": "OK:.dSYM||-o\t/tmp/out/app.dSYM\t/tmp/out/app||-S\t--\t/tmp/out/app",
@@ -276,6 +281,7 @@ class R38LinkArgsTests(unittest.TestCase):
     def test_linux_sidecar_commands_protect_paths_and_keep_naming(self) -> None:
         expected = {
             "linux_dash": "OK:.debug||--only-keep-debug\t--\t./-foo\t./-foo.debug||--strip-debug\t--add-gnu-debuglink=./-foo.debug\t--\t./-foo",
+            "linux_at": "OK:.debug||--only-keep-debug\t--\t./@foo\t./@foo.debug||--strip-debug\t--add-gnu-debuglink=./@foo.debug\t--\t./@foo",
             "linux_dotslash_dash": "OK:.debug||--only-keep-debug\t--\t./-foo\t./-foo.debug||--strip-debug\t--add-gnu-debuglink=./-foo.debug\t--\t./-foo",
             "linux_abs_dash": "OK:.debug||--only-keep-debug\t--\t/tmp/out/-foo\t/tmp/out/-foo.debug||--strip-debug\t--add-gnu-debuglink=/tmp/out/-foo.debug\t--\t/tmp/out/-foo",
             "linux_abs_normal": "OK:.debug||--only-keep-debug\t--\t/tmp/out/app\t/tmp/out/app.debug||--strip-debug\t--add-gnu-debuglink=/tmp/out/app.debug\t--\t/tmp/out/app",
