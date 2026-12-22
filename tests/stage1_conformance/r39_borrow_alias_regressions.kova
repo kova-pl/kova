@@ -16,7 +16,7 @@ import stage1.kova_hir_model.{
     TypedHir, HirFunc, HirParam, HirLocal, HirBlock, HirBody,
     HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_FIELD, HIR_EXPR_INDEX,
     HIR_EXPR_CALL, HIR_EXPR_METHOD_CALL,
-    HIR_STMT_EXPR,
+    HIR_STMT_LET, HIR_STMT_ASSIGN, HIR_STMT_EXPR, HIR_STMT_RETURN,
     HIR_EFLAG_NONE, HIR_EFLAG_MUT_ARG, HIR_EFLAG_BORROW_LOAN, HIR_EFLAG_SUBSLICE,
 }
 import stage1.kova_hir_borrow.{lower_source_to_hir, hir_run_borrow_pass}
@@ -336,17 +336,33 @@ fn test_append_bytes_self_as_bytes_rejected() {
     hir = hir_run_borrow_pass(hir)
     assert_msg(hir.diags.has_code("E0944"), "s.append_bytes(s.as_bytes()) must emit E0944")
 
-    // Also verify end-to-end when the slice loan is held in a local passed to `s.append_bytes(b)`
+    // Also verify end-to-end with real owned storage (`@unique` / `[N]u8` / `String`)
     check_source("append_bytes_borrowed_local",
         "package r39_append_local\n" +
-        "struct Buf { raw: []u8 }\n" +
+        "extern \"C\" fn dummy_bytes() -> []u8\n" +
+        "@unique struct Buf { data: [8]u8 }\n" +
         "impl Buf {\n" +
-        "    fn as_bytes(self) -> []u8 { return self.raw }\n" +
+        "    fn as_bytes(self) -> []u8 { return dummy_bytes() }\n" +
         "    fn append_bytes(mut self, data: []u8) -> void {}\n" +
         "}\n" +
         "fn bad(mut s: Buf) -> void {\n" +
         "    let b = s.as_bytes()\n" +
         "    s.append_bytes(b)\n" +
+        "}\n",
+        "E0944")
+
+    check_source("append_bytes_inline_as_bytes_subslice",
+        "package r39_append_subslice\n" +
+        "extern \"C\" fn dummy_bytes() -> []u8\n" +
+        "@unique struct Buf { data: [8]u8 }\n" +
+        "impl Buf {\n" +
+        "    fn as_slice(self) -> []u8 { return dummy_bytes() }\n" +
+        "    fn extend_from_slice(mut self, data: []u8) -> void {}\n" +
+        "}\n" +
+        "fn bad(mut v: Buf) -> void {\n" +
+        "    let s = v.as_slice()\n" +
+        "    let sub = s[1..3]\n" +
+        "    v.extend_from_slice(sub)\n" +
         "}\n",
         "E0944")
 }
@@ -360,6 +376,28 @@ fn test_non_copy_shared_and_copy_scalar_contract() {
         "    append_str(mut s, s)\n" +
         "}\n",
         "E0944")
+
+    // [P1-2] Non-@unique struct containing `String` field is non-Copy -> rejected (E0944)
+    check_source("struct_with_string_non_copy_alias",
+        "package r39_wrap_string\n" +
+        "struct Wrap { s: String }\n" +
+        "fn touch(mut a: Wrap, b: Wrap) -> void {}\n" +
+        "fn bad(mut w: Wrap) -> void {\n" +
+        "    touch(mut w, w)\n" +
+        "}\n",
+        "E0944")
+
+    // Pure Copy struct containing only scalars -> allowed
+    check_source("pure_copy_struct_passes",
+        "package r39_copy_struct_ok\n" +
+        "struct Point { x: i64, y: i64 }\n" +
+        "fn add_pt(mut dst: Point, src: Point) -> void { dst.x += src.x }\n" +
+        "fn ok() -> i64 {\n" +
+        "    let mut p = Point { x: 1, y: 2 }\n" +
+        "    add_pt(mut p, p)\n" +
+        "    return p.x\n" +
+        "}\n",
+        "")
 
     // Copy scalar read alongside exclusive `mut` (`add_into(mut v, v)`) -> passes
     check_source("add_into_copy_passes",
@@ -388,9 +426,10 @@ fn test_mut_self_and_place_writes_invalidate_active_loans() {
     // 1. `s.as_bytes()` followed by `s.push_str(...)` while borrow is active -> E0712
     check_source("as_bytes_then_push_str_rejected",
         "package r39_push_str\n" +
-        "struct TextBuf { raw: []u8 }\n" +
+        "extern \"C\" fn dummy_bytes() -> []u8\n" +
+        "struct TextBuf { text: String }\n" +
         "impl TextBuf {\n" +
-        "    fn as_bytes(self) -> []u8 { return self.raw }\n" +
+        "    fn as_bytes(self) -> []u8 { return dummy_bytes() }\n" +
         "    fn push_str(mut self, extra: String) -> void {}\n" +
         "}\n" +
         "fn bad(mut s: TextBuf) -> i64 {\n" +
@@ -403,9 +442,10 @@ fn test_mut_self_and_place_writes_invalidate_active_loans() {
     // 2. `s.as_bytes()` with last use before `s.push_str(...)` -> passes (NLL)
     check_source("as_bytes_then_push_str_after_last_use_ok",
         "package r39_push_str_ok\n" +
-        "struct TextBuf { raw: []u8 }\n" +
+        "extern \"C\" fn dummy_bytes() -> []u8\n" +
+        "struct TextBuf { text: String }\n" +
         "impl TextBuf {\n" +
-        "    fn as_bytes(self) -> []u8 { return self.raw }\n" +
+        "    fn as_bytes(self) -> []u8 { return dummy_bytes() }\n" +
         "    fn push_str(mut self, extra: String) -> void {}\n" +
         "}\n" +
         "fn ok(mut s: TextBuf) -> i64 {\n" +
@@ -419,9 +459,10 @@ fn test_mut_self_and_place_writes_invalidate_active_loans() {
     // 3. `s.field = value` during active borrow -> E0712
     check_source("field_write_during_active_borrow_rejected",
         "package r39_field_write\n" +
-        "struct Holder { field: i64, raw: []u8 }\n" +
+        "extern \"C\" fn dummy_bytes() -> []u8\n" +
+        "struct Holder { field: i64, text: String }\n" +
         "impl Holder {\n" +
-        "    fn as_bytes(self) -> []u8 { return self.raw }\n" +
+        "    fn as_bytes(self) -> []u8 { return dummy_bytes() }\n" +
         "}\n" +
         "fn bad(mut s: Holder) -> i64 {\n" +
         "    let view = s.as_bytes()\n" +
@@ -451,11 +492,305 @@ fn test_mut_self_and_place_writes_invalidate_active_loans() {
         "E0712")
 }
 
+fn test_return_escape_and_view_forwarding_p0_1() {
+    // Borrowed `mut` parameter returning `as_slice()` must pass (e.g. MemoryWriter.view)
+    check_source("mut_param_return_as_slice_ok",
+        "package r39_mut_param_ret\n" +
+        "extern \"C\" fn dummy_bytes() -> []u8\n" +
+        "@unique struct Writer { data: [8]u8 }\n" +
+        "impl Writer {\n" +
+        "    fn as_slice(self) -> []u8 { return dummy_bytes() }\n" +
+        "}\n" +
+        "fn view(mut writer: Writer) -> []u8 {\n" +
+        "    return writer.as_slice()\n" +
+        "}\n",
+        "")
+
+    // Pure view struct forwarding external slice (`ByteScanner.remaining(self)`) must pass
+    check_source("copy_view_struct_return_remaining_ok",
+        "package r39_view_forward_ok\n" +
+        "struct ByteScanner { input: []u8, cursor: i64 }\n" +
+        "impl ByteScanner {\n" +
+        "    fn remaining(self) -> []u8 { return self.input }\n" +
+        "}\n" +
+        "fn scan(input: []u8) -> []u8 {\n" +
+        "    let sc = ByteScanner { input: input, cursor: 0 }\n" +
+        "    return sc.remaining()\n" +
+        "}\n",
+        "")
+
+    // Local fixed array direct subslice escape -> E0712
+    check_source("local_array_subslice_return_rejected",
+        "package r39_local_arr_ret\n" +
+        "fn bad() -> []u8 {\n" +
+        "    let arr: [4]u8 = [1, 2, 3, 4]\n" +
+        "    return arr[0..2]\n" +
+        "}\n",
+        "E0712")
+
+    // By-value fixed array parameter subslice escape -> E0712
+    check_source("by_value_array_param_subslice_return_rejected",
+        "package r39_param_arr_ret\n" +
+        "fn bad(arr: [4]u8) -> []u8 {\n" +
+        "    return arr[0..2]\n" +
+        "}\n",
+        "E0712")
+
+    // Local `@unique` owner slice escape -> E0712
+    check_source("local_unique_as_slice_return_rejected",
+        "package r39_local_unique_ret\n" +
+        "extern \"C\" fn dummy_bytes() -> []u8\n" +
+        "@unique struct Writer { data: [8]u8 }\n" +
+        "impl Writer {\n" +
+        "    fn as_slice(self) -> []u8 { return dummy_bytes() }\n" +
+        "}\n" +
+        "fn bad() -> []u8 {\n" +
+        "    let w = Writer { data: [0, 0, 0, 0, 0, 0, 0, 0] }\n" +
+        "    return w.as_slice()\n" +
+        "}\n",
+        "E0712")
+
+    // `move` owned parameter slice escape -> E0712
+    check_source("move_param_as_slice_return_rejected",
+        "package r39_move_param_ret\n" +
+        "extern \"C\" fn dummy_bytes() -> []u8\n" +
+        "@unique struct Writer { data: [8]u8 }\n" +
+        "impl Writer {\n" +
+        "    fn as_slice(self) -> []u8 { return dummy_bytes() }\n" +
+        "}\n" +
+        "fn bad(move w: Writer) -> []u8 {\n" +
+        "    return w.as_slice()\n" +
+        "}\n",
+        "E0712")
+}
+
+fn test_subslice_post_projection_alias_p0_3() {
+    // Case 1: `swap(mut arr[1..3][0], mut arr[0..3][1])` -> both alias `arr[1]` -> E0944
+    let mut hir1 = TypedHir.new("subslice_then_index_alias")
+    defer hir1.destroy()
+    let slice_ty1 = hir1.pool.intern_slice(HIR_TID_I64, true)
+    let p_cal1 = hir_u32(hir1.params.len())
+    mk_param(hir1, "a", HIR_TID_I64, true, false, HIR_NONE)
+    mk_param(hir1, "b", HIR_TID_I64, true, false, HIR_NONE)
+    let swap_fid1 = mk_fn(hir1, "swap", p_cal1, 2, HIR_TID_VOID, HIR_NONE)
+
+    let l_start1 = hir_u32(hir1.locals.len())
+    let arr1 = mk_local(hir1, "arr", slice_ty1, true, true)
+    let p_caller1 = hir_u32(hir1.params.len())
+    mk_param(hir1, "arr", slice_ty1, true, false, arr1)
+    let caller_fid1 = mk_fn(hir1, "bad", p_caller1, 1, HIR_TID_VOID, HIR_NONE)
+
+    let c0_1 = mk_int_expr(hir1, "0")
+    let c1_1 = mk_int_expr(hir1, "1")
+    let c3_1 = mk_int_expr(hir1, "3")
+    let sub_a1 = mk_subslice_expr(hir1, mk_local_expr(hir1, arr1, slice_ty1, HIR_EFLAG_NONE), c1_1, c3_1, slice_ty1, HIR_EFLAG_NONE)
+    let arg_a1 = mk_idx_expr(hir1, sub_a1, c0_1, HIR_TID_I64, HIR_EFLAG_MUT_ARG)
+    let sub_b1 = mk_subslice_expr(hir1, mk_local_expr(hir1, arr1, slice_ty1, HIR_EFLAG_NONE), c0_1, c3_1, slice_ty1, HIR_EFLAG_NONE)
+    let arg_b1 = mk_idx_expr(hir1, sub_b1, c1_1, HIR_TID_I64, HIR_EFLAG_MUT_ARG)
+
+    let args1 = DomainVec[u32].with_capacity(2)
+    defer args1.destroy()
+    args1.push(arg_a1)
+    args1.push(arg_b1)
+    let call1 = hir1.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_NONE, HIR_TID_VOID, span0(), swap_fid1, hir1.push_extra_vec(args1), 2, 0)
+    mk_body_with_call(hir1, caller_fid1, l_start1, 1, call1)
+    hir1 = hir_run_borrow_pass(hir1)
+    assert_msg(hir1.diags.has_code("E0944"), "swap(mut arr[1..3][0], mut arr[0..3][1]) must emit E0944")
+
+    // Case 2: `swap(mut arr[1..3][0].x, mut arr[1].x)` -> both alias `arr[1].x` -> E0944
+    let mut hir2 = TypedHir.new("subslice_then_field_alias")
+    defer hir2.destroy()
+    let slice_ty2 = hir2.pool.intern_slice(HIR_TID_I64, true)
+    let p_cal2 = hir_u32(hir2.params.len())
+    mk_param(hir2, "a", HIR_TID_I64, true, false, HIR_NONE)
+    mk_param(hir2, "b", HIR_TID_I64, true, false, HIR_NONE)
+    let swap_fid2 = mk_fn(hir2, "swap", p_cal2, 2, HIR_TID_VOID, HIR_NONE)
+
+    let l_start2 = hir_u32(hir2.locals.len())
+    let arr2 = mk_local(hir2, "arr", slice_ty2, true, true)
+    let p_caller2 = hir_u32(hir2.params.len())
+    mk_param(hir2, "arr", slice_ty2, true, false, arr2)
+    let caller_fid2 = mk_fn(hir2, "bad", p_caller2, 1, HIR_TID_VOID, HIR_NONE)
+
+    let c0_2 = mk_int_expr(hir2, "0")
+    let c1_2 = mk_int_expr(hir2, "1")
+    let c3_2 = mk_int_expr(hir2, "3")
+    let sub_a2 = mk_subslice_expr(hir2, mk_local_expr(hir2, arr2, slice_ty2, HIR_EFLAG_NONE), c1_2, c3_2, slice_ty2, HIR_EFLAG_NONE)
+    let elem_a2 = mk_idx_expr(hir2, sub_a2, c0_2, HIR_TID_I64, HIR_EFLAG_NONE)
+    let arg_a2 = mk_field_expr(hir2, elem_a2, "x", HIR_TID_I64, HIR_EFLAG_MUT_ARG)
+    let elem_b2 = mk_idx_expr(hir2, mk_local_expr(hir2, arr2, slice_ty2, HIR_EFLAG_NONE), c1_2, HIR_TID_I64, HIR_EFLAG_NONE)
+    let arg_b2 = mk_field_expr(hir2, elem_b2, "x", HIR_TID_I64, HIR_EFLAG_MUT_ARG)
+
+    let args2 = DomainVec[u32].with_capacity(2)
+    defer args2.destroy()
+    args2.push(arg_a2)
+    args2.push(arg_b2)
+    let call2 = hir2.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_NONE, HIR_TID_VOID, span0(), swap_fid2, hir2.push_extra_vec(args2), 2, 0)
+    mk_body_with_call(hir2, caller_fid2, l_start2, 1, call2)
+    hir2 = hir_run_borrow_pass(hir2)
+    assert_msg(hir2.diags.has_code("E0944"), "swap(mut arr[1..3][0].x, mut arr[1].x) must emit E0944")
+}
+
+fn test_chained_and_forwarded_loan_owners_p1_1() {
+    // 1. Forwarded local subslice passed alongside `mut buf` -> E0944
+    check_source("forwarded_subslice_local_call_alias_rejected",
+        "package r39_fwd_subslice_call\n" +
+        "fn f(s: []i64, mut b: [4]i64) -> void {}\n" +
+        "fn bad(mut buf: [4]i64, n: i64) -> void {\n" +
+        "    let sub = buf[0..n]\n" +
+        "    f(sub, mut buf)\n" +
+        "}\n",
+        "E0944")
+
+    // 2. Local subslice forwarded to alias local, then owner mutated -> E0712
+    check_source("subslice_alias_local_invalidation_rejected",
+        "package r39_subslice_alias_inv\n" +
+        "fn bad(mut arr: [4]i64) -> i64 {\n" +
+        "    let sub = arr[0..2]\n" +
+        "    let alias = sub\n" +
+        "    arr[0] = 42\n" +
+        "    return alias.len()\n" +
+        "}\n",
+        "E0712")
+
+    // 3. Chained `let view = s.as_bytes()[0..2]; s = ...; return view` tracks root owner `s` -> E0712
+    let mut hir_ch = TypedHir.new("chained_as_bytes_subslice")
+    defer hir_ch.destroy()
+    let u8_slice = hir_ch.pool.intern_slice(HIR_TID_U8, false)
+    let p_as = hir_u32(hir_ch.params.len())
+    mk_param(hir_ch, "self", HIR_TID_STRING, false, true, HIR_NONE)
+    let as_fid = mk_fn(hir_ch, "as_bytes", p_as, 1, u8_slice, HIR_TID_STRING)
+
+    let l_start_ch = hir_u32(hir_ch.locals.len())
+    let s_ch = mk_local(hir_ch, "s", HIR_TID_STRING, true, true)
+    let view_ch = mk_local(hir_ch, "view", u8_slice, false, false)
+    let p_ch = hir_u32(hir_ch.params.len())
+    mk_param(hir_ch, "s", HIR_TID_STRING, true, false, s_ch)
+    let fn_ch = mk_fn(hir_ch, "bad", p_ch, 1, u8_slice, HIR_NONE)
+
+    let as_args_ch = DomainVec[u32].with_capacity(1)
+    defer as_args_ch.destroy()
+    as_args_ch.push(mk_local_expr(hir_ch, s_ch, HIR_TID_STRING, HIR_EFLAG_NONE))
+    let as_call_ch = hir_ch.alloc_expr(HIR_EXPR_METHOD_CALL, HIR_EFLAG_BORROW_LOAN, u8_slice, span0(), as_fid, hir_ch.push_extra_vec(as_args_ch), 1, 0)
+    let sub_ch = mk_subslice_expr(hir_ch, as_call_ch, mk_int_expr(hir_ch, "0"), mk_int_expr(hir_ch, "2"), u8_slice, HIR_EFLAG_NONE)
+    let st_let_ch = hir_ch.alloc_stmt(HIR_STMT_LET, 0, u8_slice, span0(), HIR_NONE, sub_ch, view_ch, HIR_NONE)
+    let st_asgn_ch = hir_ch.alloc_stmt(HIR_STMT_ASSIGN, 0, HIR_TID_VOID, span0(), hir_u32(builtin.to[i64](TOK_EQ)), mk_local_expr(hir_ch, s_ch, HIR_TID_STRING, HIR_EFLAG_NONE), mk_local_expr(hir_ch, s_ch, HIR_TID_STRING, HIR_EFLAG_NONE), 0)
+    let st_use_ch = hir_ch.alloc_stmt(HIR_STMT_EXPR, 0, u8_slice, span0(), mk_local_expr(hir_ch, view_ch, u8_slice, HIR_EFLAG_NONE), 0, 0, 0)
+    let stmts_ch = DomainVec[u32].with_capacity(3)
+    defer stmts_ch.destroy()
+    stmts_ch.push(st_let_ch)
+    stmts_ch.push(st_asgn_ch)
+    stmts_ch.push(st_use_ch)
+    let bid_ch = hir_u32(hir_ch.blocks.len())
+    hir_ch.blocks.push(HirBlock {
+        block_id: bid_ch, stmt_start: hir_ch.push_extra_vec(stmts_ch), stmt_len: 3,
+        tail_expr: HIR_NONE, scope_depth: 1, span: span0(),
+    })
+    let body_id_ch = hir_u32(hir_ch.bodies.len())
+    hir_ch.bodies.push(HirBody {
+        body_id: body_id_ch, fn_id: fn_ch, root_block: bid_ch,
+        local_start: l_start_ch, local_len: 2, drop_start: 0, drop_len: 0,
+        cfg_block_count: 0, has_defer: false, has_errdefer: false,
+        may_suspend: false, is_poly_witness: false,
+        allow_arena_growth: false, allow_unbounded_arena: false,
+    })
+    let mut f_ch = hir_ch.funcs.index_get(hir_i64(fn_ch))
+    f_ch.body_id = body_id_ch
+    let mut fs_ch = hir_ch.funcs
+    fs_ch.index_set(hir_i64(fn_ch), f_ch)
+    hir_ch = hir_run_borrow_pass(hir_ch)
+    assert_msg(hir_ch.diags.has_code("E0712"), "chained s.as_bytes()[0..2] invalidated by mutating s must emit E0712")
+
+    // 3b. Projected receiver `let view = holder.s.as_bytes(); holder.n = 7; use(view)` -> E0712
+    let mut hir_pr = TypedHir.new("projected_receiver_as_bytes")
+    defer hir_pr.destroy()
+    let u8_slice_pr = hir_pr.pool.intern_slice(HIR_TID_U8, false)
+    let p_as_pr = hir_u32(hir_pr.params.len())
+    mk_param(hir_pr, "self", HIR_TID_STRING, false, true, HIR_NONE)
+    let as_fid_pr = mk_fn(hir_pr, "as_bytes", p_as_pr, 1, u8_slice_pr, HIR_TID_STRING)
+
+    let l_start_pr = hir_u32(hir_pr.locals.len())
+    let h_pr = mk_local(hir_pr, "holder", HIR_TID_STRING, true, true)
+    let view_pr = mk_local(hir_pr, "view", u8_slice_pr, false, false)
+    let p_pr = hir_u32(hir_pr.params.len())
+    mk_param(hir_pr, "holder", HIR_TID_STRING, true, false, h_pr)
+    let fn_pr = mk_fn(hir_pr, "bad", p_pr, 1, u8_slice_pr, HIR_NONE)
+
+    let recv_pr = mk_field_expr(hir_pr, mk_local_expr(hir_pr, h_pr, HIR_TID_STRING, HIR_EFLAG_NONE), "s", HIR_TID_STRING, HIR_EFLAG_NONE)
+    let as_args_pr = DomainVec[u32].with_capacity(1)
+    defer as_args_pr.destroy()
+    as_args_pr.push(recv_pr)
+    let as_call_pr = hir_pr.alloc_expr(HIR_EXPR_METHOD_CALL, HIR_EFLAG_BORROW_LOAN, u8_slice_pr, span0(), as_fid_pr, hir_pr.push_extra_vec(as_args_pr), 1, 0)
+    let st_let_pr = hir_pr.alloc_stmt(HIR_STMT_LET, 0, u8_slice_pr, span0(), HIR_NONE, as_call_pr, view_pr, HIR_NONE)
+    let lhs_pr = mk_field_expr(hir_pr, mk_local_expr(hir_pr, h_pr, HIR_TID_STRING, HIR_EFLAG_NONE), "n", HIR_TID_I64, HIR_EFLAG_NONE)
+    let st_asgn_pr = hir_pr.alloc_stmt(HIR_STMT_ASSIGN, 0, HIR_TID_VOID, span0(), hir_u32(builtin.to[i64](TOK_EQ)), lhs_pr, mk_int_expr(hir_pr, "7"), 0)
+    let st_use_pr = hir_pr.alloc_stmt(HIR_STMT_EXPR, 0, u8_slice_pr, span0(), mk_local_expr(hir_pr, view_pr, u8_slice_pr, HIR_EFLAG_NONE), 0, 0, 0)
+    let stmts_pr = DomainVec[u32].with_capacity(3)
+    defer stmts_pr.destroy()
+    stmts_pr.push(st_let_pr)
+    stmts_pr.push(st_asgn_pr)
+    stmts_pr.push(st_use_pr)
+    let bid_pr = hir_u32(hir_pr.blocks.len())
+    hir_pr.blocks.push(HirBlock {
+        block_id: bid_pr, stmt_start: hir_pr.push_extra_vec(stmts_pr), stmt_len: 3,
+        tail_expr: HIR_NONE, scope_depth: 1, span: span0(),
+    })
+    let body_id_pr = hir_u32(hir_pr.bodies.len())
+    hir_pr.bodies.push(HirBody {
+        body_id: body_id_pr, fn_id: fn_pr, root_block: bid_pr,
+        local_start: l_start_pr, local_len: 2, drop_start: 0, drop_len: 0,
+        cfg_block_count: 0, has_defer: false, has_errdefer: false,
+        may_suspend: false, is_poly_witness: false,
+        allow_arena_growth: false, allow_unbounded_arena: false,
+    })
+    let mut f_pr = hir_pr.funcs.index_get(hir_i64(fn_pr))
+    f_pr.body_id = body_id_pr
+    let mut fs_pr = hir_pr.funcs
+    fs_pr.index_set(hir_i64(fn_pr), f_pr)
+    hir_pr = hir_run_borrow_pass(hir_pr)
+    assert_msg(hir_pr.diags.has_code("E0712"), "projected holder.s.as_bytes() invalidated by holder.n write must emit E0712")
+
+    // 4. Two-step `let b = s.as_bytes(); let view = b[0..2]` chases to `s` -> E0712
+    check_source("two_step_as_bytes_subslice_rejected",
+        "package r39_two_step_as_bytes\n" +
+        "fn bad(mut s: String) -> i64 {\n" +
+        "    let b = s.as_bytes()\n" +
+        "    let view = b[0..2]\n" +
+        "    s = \"replaced\"\n" +
+        "    return view.len()\n" +
+        "}\n",
+        "E0712")
+
+    // 5. Projected field subslice `holder.arr[0..2]` tracks root `holder` -> E0712
+    check_source("projected_field_subslice_rejected",
+        "package r39_proj_field_subslice\n" +
+        "struct Holder { arr: [4]u8, n: i64 }\n" +
+        "fn bad(mut holder: Holder) -> i64 {\n" +
+        "    let view = holder.arr[0..2]\n" +
+        "    holder.n = 7\n" +
+        "    return view.len()\n" +
+        "}\n",
+        "E0712")
+
+    // 6. Direct String.as_bytes() (`$prim.str_as_bytes`) invalidated by reassigning `s` -> E0712
+    check_source("direct_string_as_bytes_rejected",
+        "package r39_direct_str_as_bytes\n" +
+        "fn bad(mut s: String) -> i64 {\n" +
+        "    let view = s.as_bytes()\n" +
+        "    s = \"replaced\"\n" +
+        "    return view.len()\n" +
+        "}\n",
+        "E0712")
+}
+
 fn main() {
     test_dynamic_subslice_overlaps()
     test_disjoint_const_places_pass()
     test_append_bytes_self_as_bytes_rejected()
     test_non_copy_shared_and_copy_scalar_contract()
     test_mut_self_and_place_writes_invalidate_active_loans()
+    test_return_escape_and_view_forwarding_p0_1()
+    test_subslice_post_projection_alias_p0_3()
+    test_chained_and_forwarded_loan_owners_p1_1()
     println("r39_borrow_alias_regressions: all checks passed")
 }

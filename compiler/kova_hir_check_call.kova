@@ -17,6 +17,85 @@ import stage1.storage.vec.{DomainVec}
 // ── Expression Checking (Pass 3 Core) ─────────────────────────────────────────
 
 
+@no_suspend
+fn receiver_owns_slice_storage(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if tid == HIR_NONE { return false }
+    if depth > 16 { return true }
+    let tr = hir.pool.type_row(tid)
+    if (tr.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return true }
+    if tr.kind == HIR_TY_STRING || tr.kind == HIR_TY_BYTES || tr.kind == HIR_TY_ARRAY ||
+       tr.kind == HIR_TY_DYN || tr.kind == HIR_TY_PARAM {
+        return true
+    }
+    if tr.kind == HIR_TY_REF || tr.kind == HIR_TY_PTR || tr.kind == HIR_TY_PTR_MUT ||
+       tr.kind == HIR_TY_OPT || tr.kind == HIR_TY_MAYBE_UNINIT {
+        return receiver_owns_slice_storage(hir, tr.first, depth + 1)
+    }
+    if tr.kind == HIR_TY_RES || tr.kind == HIR_TY_ERRUNION {
+        return receiver_owns_slice_storage(hir, tr.first, depth + 1) ||
+               receiver_owns_slice_storage(hir, tr.second, depth + 1)
+    }
+    if tr.kind == HIR_TY_TUPLE {
+        let mut ti: i64 = 0
+        while ti < hir_i64(tr.extra_len) {
+            let elem_tid = hir.pool.extra_u32.index_get(hir_i64(tr.extra_start) + ti)
+            if receiver_owns_slice_storage(hir, elem_tid, depth + 1) { return true }
+            ti += 1
+        }
+        return false
+    }
+    if tr.kind == HIR_TY_STRUCT {
+        let has_targs = tr.extra_len > 0
+        let mut gi: i64 = 0
+        while gi < hir_i64(tr.extra_len) {
+            let garg_tid = hir.pool.extra_u32.index_get(hir_i64(tr.extra_start) + gi)
+            if receiver_owns_slice_storage(hir, garg_tid, depth + 1) { return true }
+            gi += 1
+        }
+        if tr.def_id != HIR_NONE && hir_i64(tr.def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(tr.def_id))
+            if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return true }
+            let mut fi: i64 = 0
+            while fi < hir_i64(td.field_len) {
+                let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                if !(has_targs && fd.type_id != HIR_NONE && hir.pool.type_row(fd.type_id).kind == HIR_TY_PARAM) {
+                    if receiver_owns_slice_storage(hir, fd.type_id, depth + 1) { return true }
+                }
+                fi += 1
+            }
+        }
+        return false
+    }
+    if tr.kind == HIR_TY_ENUM {
+        let has_targs = tr.extra_len > 0
+        let mut gi: i64 = 0
+        while gi < hir_i64(tr.extra_len) {
+            let garg_tid = hir.pool.extra_u32.index_get(hir_i64(tr.extra_start) + gi)
+            if receiver_owns_slice_storage(hir, garg_tid, depth + 1) { return true }
+            gi += 1
+        }
+        if tr.def_id != HIR_NONE && hir_i64(tr.def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(tr.def_id))
+            if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return true }
+            let mut vi: i64 = 0
+            while vi < hir_i64(td.variant_len) {
+                let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                let mut pi: i64 = 0
+                while pi < hir_i64(vd.payload_len) {
+                    let ptid = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
+                    if !(has_targs && ptid != HIR_NONE && hir.pool.type_row(ptid).kind == HIR_TY_PARAM) {
+                        if receiver_owns_slice_storage(hir, ptid, depth + 1) { return true }
+                    }
+                    pi += 1
+                }
+                vi += 1
+            }
+        }
+        return false
+    }
+    return false
+}
+
 fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                       ctx: HirResolveContext, mut st: FnCheckState, node: AstNode,
                       bname: String, explicit_targs_ast: u32, a_start: i64, a_len: i64) -> Option[(ExprId, FnCheckState)] {
@@ -463,8 +542,14 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 let as_ = hir.push_extra_vec(args_out)
                 let mut tfl: u16 = if rrow.kind == HIR_TY_DYN && tm.is_no_suspend { HIR_EFLAG_TRAIT_METHOD | HIR_EFLAG_DYN_SYNC } else { HIR_EFLAG_TRAIT_METHOD }
                 if tm.has_self && tm.ret_type != HIR_NONE {
+                    let mut self_is_move = false
+                    if tm.param_len > 0 && hir_i64(tm.param_start) < hir.params.len() {
+                        let p0 = hir.params.index_get(hir_i64(tm.param_start))
+                        self_is_move = p0.is_self && p0.is_move
+                    }
                     let rk = hir.pool.type_row(tm.ret_type).kind
-                    if rk == HIR_TY_SLICE || rk == HIR_TY_SLICE_MUT {
+                    if !self_is_move && (rk == HIR_TY_SLICE || rk == HIR_TY_SLICE_MUT) &&
+                       receiver_owns_slice_storage(hir, rty, 0) {
                         tfl = tfl | HIR_EFLAG_BORROW_LOAN
                     }
                 }
@@ -1424,8 +1509,13 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     }
 
     if has_self && ret_ty != HIR_NONE {
+        let p0 = hir.params.index_get(hir_i64(mf.param_start))
+        let recv_ty = if recv_e != HIR_NONE && hir_i64(recv_e) < hir.exprs.len() {
+            hir.exprs.index_get(hir_i64(recv_e)).type_id
+        } else { HIR_NONE }
         let rk = hir.pool.type_row(ret_ty).kind
-        if rk == HIR_TY_SLICE || rk == HIR_TY_SLICE_MUT {
+        if !p0.is_move && (rk == HIR_TY_SLICE || rk == HIR_TY_SLICE_MUT) &&
+           receiver_owns_slice_storage(hir, recv_ty, 0) {
             cflags = cflags | HIR_EFLAG_BORROW_LOAN
         }
     }
