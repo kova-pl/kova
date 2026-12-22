@@ -2126,6 +2126,17 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core
         list(APPEND _keel_seed_link_after -lSystem)
     elseif(WIN32)
         list(APPEND _keel_seed_link_before /subsystem:console /OPT:REF /STACK:33554432)
+        # Keep COFF fallback implementations private and pass their aliases
+        # directly to lld-link. clang's MinGW frontend does not preserve the
+        # MSVC linker pragmas in every build configuration.
+        list(APPEND _keel_seed_link_before
+            /alternatename:kova_sl_arm_comutex_uninterruptible=seed_kova_sl_arm_comutex_uninterruptible
+            /alternatename:kova_sl_arm_semaphore_uninterruptible=seed_kova_sl_arm_semaphore_uninterruptible
+            /alternatename:keel_tcp_close=seed_keel_tcp_close
+            /alternatename:keel_bytes_data=seed_keel_bytes_data
+            /alternatename:keel_bytes_len=seed_keel_bytes_len
+            /alternatename:keel_bytes_capacity=seed_keel_bytes_capacity
+            /alternatename:keel_bytes_commit=seed_keel_bytes_commit)
         set(_keel_seed_lib_dirs "$ENV{LIB}")
         foreach(_lib_dir IN LISTS _keel_seed_lib_dirs)
             list(APPEND _keel_seed_link_before "/libpath:${_lib_dir}")
