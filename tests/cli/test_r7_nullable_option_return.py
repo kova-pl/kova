@@ -73,8 +73,8 @@ fn make_dyn_with_defer(flag: bool) -> Option[dyn Speaker] {
 }
 
 fn main() -> i64 {
-    assert_eq(sizeof[dyn Speaker](), 16)
-    assert_eq(sizeof[Option[dyn Speaker]](), 16)
+    assert_eq(builtin.size_of[dyn Speaker](), 16)
+    assert_eq(builtin.size_of[Option[dyn Speaker]](), 16)
 
     let some_dyn = make_dyn(true)
     let none_dyn = make_dyn(false)
@@ -118,8 +118,8 @@ fn pick_ref_with_defer(entry: ref Entry, take: bool) -> Option[ref Entry] {
 }
 
 fn main() -> i64 {
-    assert_eq(sizeof[ref Entry](), 8)
-    assert_eq(sizeof[Option[ref Entry]](), 8)
+    assert_eq(builtin.size_of[ref Entry](), 8)
+    assert_eq(builtin.size_of[Option[ref Entry]](), 8)
 
     let item: ref Entry = new Entry { value: 33 }
     let fallback: ref Entry = new Entry { value: 99 }

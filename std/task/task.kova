@@ -144,9 +144,9 @@ fn run_native_task(address: i64) -> void {
 
 fn spawn_native_task(handle: i64, scoped: bool, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
     let mask = alignment - 1
-    let address = __alloc_state(sizeof[NativeTask]() + mask + size)
+    let address = __alloc_state(builtin.size_of[NativeTask]() + mask + size)
     if address == 0 { return Err(SpawnErr.Overloaded) }
-    let data = (address + sizeof[NativeTask]() + mask) & ~mask
+    let data = (address + builtin.size_of[NativeTask]() + mask) & ~mask
     buffer_copy(data, env, size)
     unsafe { ptr_store[NativeTask](address, 0, NativeTask { run: run, env: data }) }
     let status = if scoped {
@@ -213,7 +213,7 @@ impl TaskMgr {
     }
 
     pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
-        let handle = unsafe { keel_vthread_spawn_prepare(self.handle, sizeof[Payload](), alignof[Payload]()) }
+        let handle = unsafe { keel_vthread_spawn_prepare(self.handle, builtin.size_of[Payload](), builtin.align_of[Payload]()) }
         if handle == -1 { return Err(SpawnErr.Overloaded) }
         if handle == -2 { return Err(SpawnErr.ShuttingDown) }
         return Ok(SpawnPermit[Payload] { handle: handle })
@@ -224,9 +224,9 @@ impl TaskMgr {
     pub fn offload_cpu[T](self, body: @no_suspend fn() -> T) -> Result[T, SpawnErr] {
         // Keep the result in an aligned tail slot. Only a successful join
         // transfers its initialized value back to the caller.
-        let mask = alignof[Result[T, SpawnErr]]() - 1
-        let header = sizeof[CpuJob[T]]()
-        let storage = __alloc_state(header + mask + sizeof[Result[T, SpawnErr]]())
+        let mask = builtin.align_of[Result[T, SpawnErr]]() - 1
+        let header = builtin.size_of[CpuJob[T]]()
+        let storage = __alloc_state(header + mask + builtin.size_of[Result[T, SpawnErr]]())
         if storage == 0 { return Err(SpawnErr.Overloaded) }
         defer __free_state(storage)
         let output = (storage + header + mask) & ~mask
@@ -372,7 +372,7 @@ impl TaskScope {
     /// before dispatch. The worker then drops it without entering the body.
     /// Commit or drop the permit before join, destroy, or leaving scope.
     pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
-        let handle = unsafe { keel_vthread_scope_try_reserve(self.handle, sizeof[Payload](), alignof[Payload]()) }
+        let handle = unsafe { keel_vthread_scope_try_reserve(self.handle, builtin.size_of[Payload](), builtin.align_of[Payload]()) }
         if handle == -1 { return Err(SpawnErr.Overloaded) }
         if handle == -2 { return Err(SpawnErr.ShuttingDown) }
         if handle == -3 { return Err(SpawnErr.TimedOut) }
@@ -541,7 +541,7 @@ impl LimitMgr {
     pub fn new(inner: TaskMgr, max_concurrent: i64) -> LimitMgr {
         let mut limit = max_concurrent
         if limit <= 0 { limit = 1 }
-        let address = __alloc_state(sizeof[LimitState]())
+        let address = __alloc_state(builtin.size_of[LimitState]())
         assert_eq(if address != 0 { 1 } else { 0 }, 1)
         limit_store(address, LimitState {
             admitted: 0,
@@ -827,7 +827,7 @@ fn cancellation_error() -> SpawnErr {
 fn with_task_scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
     if is_cancelled() { return Err(cancellation_error()) }
     if limit.expired() { return Err(SpawnErr.TimedOut) }
-    let guard = __alloc_state(sizeof[ScopeCleanup]())
+    let guard = __alloc_state(builtin.size_of[ScopeCleanup]())
     assert_msg(guard != 0, "cannot allocate task scope guard")
     let handle = unsafe { keel_vthread_scope_create(mgr.handle, effective_deadline_ns(limit)) }
     if handle == 0 {
@@ -856,7 +856,7 @@ struct ParBatch {
 }
 
 fn par_batch() -> i64 {
-    let address = __alloc_state(sizeof[ParBatch]())
+    let address = __alloc_state(builtin.size_of[ParBatch]())
     if address == 0 { return 0 }
     let Some(start) = Completion.try_create() else {
         __free_state(address)
@@ -875,13 +875,13 @@ fn par_batch_destroy(address: i64) {
 // Each branch has a single writer. The owner takes the initialized value
 // only after join and clears the slot before handing that value to the caller.
 fn par_cell[T, E](storage: i64) -> *mut Option[Result[T, E]] {
-    let mask = alignof[Option[Result[T, E]]]() - 1
+    let mask = builtin.align_of[Option[Result[T, E]]]() - 1
     return unsafe { ptr.from_addr[*mut Option[Result[T, E]]](builtin.lossy_to[usize]((storage + mask) & ~mask)) }
 }
 
 fn par_slot[T, E]() -> i64 {
-    let mask = alignof[Option[Result[T, E]]]() - 1
-    let storage = __alloc_state(sizeof[Option[Result[T, E]]]() + mask)
+    let mask = builtin.align_of[Option[Result[T, E]]]() - 1
+    let storage = __alloc_state(builtin.size_of[Option[Result[T, E]]]() + mask)
     if storage != 0 {
         let cell = par_cell[T, E](storage)
         unsafe { *cell = None }

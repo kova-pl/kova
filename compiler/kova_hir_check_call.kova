@@ -17,6 +17,240 @@ import stage1.storage.vec.{DomainVec}
 // ── Expression Checking (Pass 3 Core) ─────────────────────────────────────────
 
 
+fn builtin_align_up(value: i64, align: i64) -> i64 {
+    if align <= 1 { return value }
+    let rem = value % align
+    return if rem == 0 { value } else { value + align - rem }
+}
+
+fn builtin_layout_of(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, depth: i64) -> (i64, i64) {
+    if depth > 64 { return (0, 0) }
+    if hir.pool.is_error_or_unknown(tid) { return (0, 1) }
+    let row = hir.pool.type_row(tid)
+    let ptr_size = builtin.to[i64](ctx.target.ptr_size)
+    let ptr_align = builtin.to[i64](ctx.target.ptr_align)
+    if row.kind == HIR_TY_VOID { return (0, 1) }
+    if row.kind == HIR_TY_BOOL || row.kind == HIR_TY_I8 || row.kind == HIR_TY_U8 { return (1, 1) }
+    if row.kind == HIR_TY_I16 || row.kind == HIR_TY_U16 { return (2, 2) }
+    if row.kind == HIR_TY_I32 || row.kind == HIR_TY_U32 || row.kind == HIR_TY_CHAR || row.kind == HIR_TY_F32 { return (4, 4) }
+    if row.kind == HIR_TY_I64 || row.kind == HIR_TY_U64 || row.kind == HIR_TY_F64 { return (8, 8) }
+    if row.kind == HIR_TY_I128 || row.kind == HIR_TY_U128 { return (16, 16) }
+    if row.kind == HIR_TY_STRING || row.kind == HIR_TY_BYTES { return (24, 8) }
+    if row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT || row.kind == HIR_TY_DYN || row.kind == HIR_TY_CLOSURE {
+        return (ptr_size * 2, ptr_align)
+    }
+    if row.kind == HIR_TY_PTR || row.kind == HIR_TY_PTR_MUT || row.kind == HIR_TY_REF ||
+       row.kind == HIR_TY_FNPTR || row.kind == HIR_TY_TRAIT || row.kind == HIR_TY_MEM ||
+       row.kind == HIR_TY_ISIZE || row.kind == HIR_TY_USIZE {
+        return (ptr_size, ptr_align)
+    }
+    if row.kind == HIR_TY_ARRAY {
+        let (es, ea) = builtin_layout_of(hir, ctx, row.first, depth + 1)
+        if ea <= 0 { return (0, 0) }
+        return (es * builtin.to[i64](row.second), ea)
+    }
+    if row.kind == HIR_TY_TUPLE {
+        let mut size: i64 = 0
+        let mut max_align: i64 = if row.align > 0 { builtin.to[i64](row.align) } else { 1 }
+        let mut i: i64 = 0
+        while i < hir_i64(row.extra_len) {
+            let (es, ea) = builtin_layout_of(hir, ctx, hir.pool.extra_at(row.extra_start + hir_u32(i)), depth + 1)
+            if ea <= 0 { return (0, 0) }
+            size = builtin_align_up(size, ea) + es
+            if ea > max_align { max_align = ea }
+            i += 1
+        }
+        return (builtin_align_up(size, max_align), max_align)
+    }
+    if row.kind == HIR_TY_MAYBE_UNINIT {
+        return builtin_layout_of(hir, ctx, row.first, depth + 1)
+    }
+    if row.kind == HIR_TY_OPT {
+        let inner = hir.pool.type_row(row.first)
+        if inner.kind == HIR_TY_REF || inner.kind == HIR_TY_DYN {
+            return builtin_layout_of(hir, ctx, row.first, depth + 1)
+        }
+        let (ps0, pa0) = builtin_layout_of(hir, ctx, row.first, depth + 1)
+        if pa0 <= 0 { return (0, 0) }
+        let ps = if ps0 == 0 { 1 } else { ps0 }
+        let size = builtin_align_up(1, pa0) + ps
+        return (builtin_align_up(size, pa0), pa0)
+    }
+    if row.kind == HIR_TY_RES {
+        let (oks0, oka) = builtin_layout_of(hir, ctx, row.first, depth + 1)
+        let (ers0, era) = builtin_layout_of(hir, ctx, row.second, depth + 1)
+        if oka <= 0 || era <= 0 { return (0, 0) }
+        let oks = if oks0 == 0 { 1 } else { oks0 }
+        let ers = if ers0 == 0 { 1 } else { ers0 }
+        let mut size = builtin_align_up(1, oka) + oks
+        let max_align = if oka > era { oka } else { era }
+        size = builtin_align_up(size, era) + ers
+        return (builtin_align_up(size, max_align), max_align)
+    }
+    if row.kind == HIR_TY_ERRUNION {
+        let mut payload_size: i64 = 40
+        let mut i: i64 = 0
+        while i < hir_i64(row.extra_len) {
+            let (ps, pa) = builtin_layout_of(hir, ctx, hir.pool.extra_at(row.extra_start + hir_u32(i)), depth + 1)
+            if pa <= 0 { return (0, 0) }
+            if ps > payload_size { payload_size = ps }
+            i += 1
+        }
+        return (builtin_align_up(4 + payload_size, 4), 4)
+    }
+    if row.kind == HIR_TY_ENUM {
+        let def_id = hir_base_type_def_id(hir, tid)
+        if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return (0, 0) }
+        let td = hir.types.index_get(hir_i64(def_id))
+        let mut payload_size: i64 = 0
+        let mut vi: i64 = 0
+        while vi < hir_i64(td.variant_len) {
+            let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+            let mut variant_size: i64 = 0
+            let mut pi: i64 = 0
+            while pi < hir_i64(vd.payload_len) {
+                let (ps, pa) = builtin_layout_of(hir, ctx, hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi), depth + 1)
+                if pa <= 0 { return (0, 0) }
+                variant_size += if ps < 8 { 8 } else { builtin_align_up(ps, 8) }
+                pi += 1
+            }
+            if variant_size > payload_size { payload_size = variant_size }
+            vi += 1
+        }
+        let tag_size = if hir_i64(td.variant_len) <= 256 { 1 } else if hir_i64(td.variant_len) <= 65536 { 2 } else { 4 }
+        let max_align = if builtin.to[i64](row.align) > tag_size { builtin.to[i64](row.align) } else { tag_size }
+        return (builtin_align_up(tag_size + payload_size, max_align), max_align)
+    }
+    if row.kind == HIR_TY_STRUCT {
+        let def_id = hir_base_type_def_id(hir, tid)
+        if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() {
+            return (0, if row.align > 0 { builtin.to[i64](row.align) } else { 1 })
+        }
+        let td = hir.types.index_get(hir_i64(def_id))
+        let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+        let mut ai: i64 = 0
+        while ai < hir_i64(row.extra_len) {
+            args.push(hir.pool.extra_at(row.extra_start + hir_u32(ai)))
+            ai += 1
+        }
+        let packed = (row.cbpir_flags & 1) != 0
+        let mut size: i64 = 0
+        let mut max_align: i64 = if row.align > 0 { builtin.to[i64](row.align) } else { 1 }
+        let mut fi: i64 = 0
+        while fi < hir_i64(td.field_len) {
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+            let fty = if args.len() > 0 { hir_subst_type_list(hir, fd.type_id, args) } else { fd.type_id }
+            let (fs, fa0) = builtin_layout_of(hir, ctx, fty, depth + 1)
+            if fa0 <= 0 { args.destroy(); return (0, 0) }
+            let mut fa = if packed { 1 } else { fa0 }
+            if fd.align > 0 && builtin.to[i64](fd.align) > fa { fa = builtin.to[i64](fd.align) }
+            size = builtin_align_up(size, fa) + fs
+            if fa > max_align { max_align = fa }
+            fi += 1
+        }
+        args.destroy()
+        return (builtin_align_up(size, max_align), max_align)
+    }
+    return (0, 0)
+}
+
+fn builtin_collect_offset_path(arena: AstArena, ast_id: u32, out: DomainVec[String]) -> bool {
+    let node = arena.node(ast_id)
+    if node.kind == AST_EXPR_IDENT {
+        out.push(arena.str_at(node.data0))
+        return true
+    }
+    if node.kind == AST_EXPR_FIELD {
+        if !builtin_collect_offset_path(arena, node.data0, out) { return false }
+        out.push(arena.str_at(node.data1))
+        return true
+    }
+    return false
+}
+
+fn builtin_offset_of_value(arena: AstArena, hir: TypedHir, ctx: HirResolveContext,
+                           node: AstNode, root_tid: TypeId, path_ast: u32) -> Option[i64] {
+    if hir.pool.type_row(root_tid).kind != HIR_TY_STRUCT {
+        hir.diags.error("E0204", node.span, "builtin.offset_of target must be a concrete struct type")
+        return None
+    }
+    let path = DomainVec[String].with_capacity(4)
+    defer path.destroy()
+    if !builtin_collect_offset_path(arena, path_ast, path) || path.len() == 0 {
+        hir.diags.error("E0204", node.span, "builtin.offset_of requires a struct field path")
+        return None
+    }
+    let mut cur_tid = root_tid
+    let mut offset: i64 = 0
+    let mut pi: i64 = 0
+    while pi < path.len() {
+        let cur_row = hir.pool.type_row(cur_tid)
+        if cur_row.kind != HIR_TY_STRUCT {
+            hir.diags.error("E0204", node.span, "builtin.offset_of path segment requires a struct field")
+            return None
+        }
+        let def_id = hir_base_type_def_id(hir, cur_tid)
+        if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() {
+            hir.diags.error("E0204", node.span, "builtin.offset_of target must resolve to a concrete struct type")
+            return None
+        }
+        let td = hir.types.index_get(hir_i64(def_id))
+        let fname = path.index_get(pi)
+        if let Some(field) = hir_find_field_on_def(hir, def_id, fname) {
+            if td.is_imported && td.pkg_sym != hir.module.pkg_sym && !field.is_pub {
+                hir.diags.error("E0961", node.span, "field `" + fname + "` of imported struct `" + hir.pool.sym_text(td.name_sym) + "` is private")
+                return None
+            }
+            let mut field_index: i64 = -1
+            let mut fi: i64 = 0
+            while fi < hir_i64(td.field_len) {
+                if hir.fields.index_get(hir_i64(td.field_start) + fi).name_sym == field.name_sym {
+                    field_index = fi
+                    break
+                }
+                fi += 1
+            }
+            let args = DomainVec[u32].with_capacity(hir_i64(cur_row.extra_len))
+            let mut ai: i64 = 0
+            while ai < hir_i64(cur_row.extra_len) {
+                args.push(hir.pool.extra_at(cur_row.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let mut selected_tid = field.type_id
+            fi = 0
+            while fi <= field_index {
+                let scan_field = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                let scan_tid = if args.len() > 0 { hir_subst_type_list(hir, scan_field.type_id, args) } else { scan_field.type_id }
+                let (scan_size, scan_align0) = builtin_layout_of(hir, ctx, scan_tid, 0)
+                if scan_align0 <= 0 {
+                    hir.diags.error("E0204", node.span, "builtin.offset_of cannot compute the layout of a field type")
+                    return None
+                }
+                let mut scan_align = if (cur_row.cbpir_flags & 1) != 0 { 1 } else { scan_align0 }
+                if scan_field.align > 0 && builtin.to[i64](scan_field.align) > scan_align { scan_align = builtin.to[i64](scan_field.align) }
+                offset = builtin_align_up(offset, scan_align)
+                if fi == field_index {
+                    selected_tid = scan_tid
+                } else {
+                    offset += scan_size
+                }
+                fi += 1
+            }
+            args.destroy()
+            cur_tid = selected_tid
+            if pi + 1 < path.len() && hir.pool.type_row(cur_tid).kind != HIR_TY_STRUCT {
+                hir.diags.error("E0204", node.span, "builtin.offset_of nested path requires every intermediate field to be a struct")
+                return None
+            }
+        } else {
+            hir.diags.error("E0204", node.span, "struct `" + hir.pool.sym_text(td.name_sym) + "` has no field `" + fname + "`")
+            return None
+        }
+        pi += 1
+    }
+    return Some(offset)
+}
+
 fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                       ctx: HirResolveContext, mut st: FnCheckState, node: AstNode,
                       bname: String, explicit_targs_ast: u32, a_start: i64, a_len: i64) -> Option[(ExprId, FnCheckState)] {
@@ -24,17 +258,20 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
         str_eq(bname, "print_i64") || str_eq(bname, "print_bool") || str_eq(bname, "print_f64") ||
         str_eq(bname, "eprintln") || str_eq(bname, "trap") || str_eq(bname, "assert") ||
         str_eq(bname, "assert_msg") || str_eq(bname, "assert_eq") || str_eq(bname, "drop")
-    let is_size = str_eq(bname, "sizeof") || str_eq(bname, "alignof") ||
-        str_eq(bname, "builtin.sizeof") || str_eq(bname, "builtin.alignof") ||
-        str_eq(bname, "builtin.size_of") || str_eq(bname, "builtin.align_of")
+    let is_size = str_eq(bname, "builtin.size_of") || str_eq(bname, "builtin.align_of") ||
+        str_eq(bname, "builtin.offset_of")
     let is_typed_alloc = str_eq(bname, "keel_typed_alloc_raw")
     let is_ptr_mem = is_typed_alloc || str_eq(bname, "ptr_load") || str_eq(bname, "ptr_store")
     let is_builtin_ns = str_eq(bname, "builtin.to") || str_eq(bname, "builtin.lossy_to") ||
         str_eq(bname, "builtin.try_to") || str_eq(bname, "builtin.narrow") || str_eq(bname, "builtin.assert") ||
+        str_eq(bname, "builtin.assert_msg") || str_eq(bname, "builtin.assert_eq") ||
         str_eq(bname, "builtin.bitcast") || str_eq(bname, "builtin.truncate") || str_eq(bname, "builtin.addr") ||
         str_eq(bname, "builtin.ptr_cast") || str_eq(bname, "builtin.drop_in_place") ||
         str_eq(bname, "builtin.wrapping_add") || str_eq(bname, "builtin.wrapping_sub") ||
         str_eq(bname, "builtin.wrapping_mul") || str_eq(bname, "builtin.unreachable") ||
+        str_eq(bname, "builtin.checked_add") || str_eq(bname, "builtin.checked_sub") ||
+        str_eq(bname, "builtin.checked_mul") || str_eq(bname, "builtin.saturating_add") ||
+        str_eq(bname, "builtin.saturating_sub") || str_eq(bname, "builtin.saturating_mul") ||
         str_eq(bname, "builtin.panic") || str_eq(bname, "builtin.zeroed") ||
         str_eq(bname, "builtin.forget") || str_eq(bname, "builtin.is_null") ||
         str_eq(bname, "builtin.ptr_add") || str_eq(bname, "builtin.ptr_offset") ||
@@ -68,17 +305,49 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
     let has_targ = targs.len() > 0
     let targ0: TypeId = if has_targ { targs.index_get(0) } else { HIR_TID_UNKNOWN }
 
+    if str_eq(bname, "builtin.offset_of") {
+        if targs.len() != 1 || a_len != 1 {
+            hir.diags.error("E0202", node.span, "builtin.offset_of requires one concrete struct type and one field path")
+            let eid = hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_BUILTIN, HIR_TID_ERROR, node.span, 0, 0, 0, 0)
+            return Some((eid, st))
+        }
+        let (path_ast, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
+        if let Some(offset) = builtin_offset_of_value(arena, hir, ctx, node, targ0, path_ast) {
+            let sym = hir.pool.intern_sym(i64_text(offset))
+            let eid = hir.alloc_expr(HIR_EXPR_INT, HIR_EFLAG_BUILTIN, HIR_TID_I64, node.span, sym, 0, 0, 0)
+            return Some((eid, st))
+        }
+        let eid = hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_BUILTIN, HIR_TID_ERROR, node.span, 0, 0, 0, 0)
+        return Some((eid, st))
+    }
+
     let args_out = DomainVec[u32].with_capacity(a_len + 1)
     defer args_out.destroy()
+    let same_type_arith = str_eq(bname, "builtin.checked_add") || str_eq(bname, "builtin.checked_sub") ||
+        str_eq(bname, "builtin.checked_mul") || str_eq(bname, "builtin.saturating_add") ||
+        str_eq(bname, "builtin.saturating_sub") || str_eq(bname, "builtin.saturating_mul")
     let mut cur_st = st
     let mut ai: i64 = 0
     while ai < a_len {
         let (arg_ast, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
         let mut aexp: TypeId = HIR_NONE
-        if (str_eq(bname, "assert") || str_eq(bname, "assert_msg")) && ai == 0 { aexp = HIR_TID_BOOL }
+        if (str_eq(bname, "assert") || str_eq(bname, "assert_msg") ||
+            str_eq(bname, "builtin.assert") || str_eq(bname, "builtin.assert_msg")) && ai == 0 {
+            aexp = HIR_TID_BOOL
+        }
         else if str_eq(bname, "ptr_store") && ai == 2 && has_targ { aexp = targ0 }
+        else if same_type_arith && ai == 1 && args_out.len() > 0 {
+            aexp = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
+        }
         let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, aexp)
         cur_st = next_st
+        if same_type_arith && ai == 1 && args_out.len() > 0 {
+            let first_ty = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
+            let second_ty = hir.exprs.index_get(hir_i64(ae)).type_id
+            if !hir.pool.types_compatible(first_ty, second_ty) {
+                hir.diags.error("E0202", arena.node(arg_ast).span, "arithmetic operands must have matching integer types")
+            }
+        }
         args_out.push(ae)
         ai += 1
     }
@@ -112,7 +381,12 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
     } else if str_eq(bname, "builtin.try_to") || str_eq(bname, "builtin.narrow") {
         ret_ty = hir.pool.intern_opt(targ0)
         flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
-    } else if str_eq(bname, "builtin.assert") {
+    } else if str_eq(bname, "builtin.checked_add") || str_eq(bname, "builtin.checked_sub") || str_eq(bname, "builtin.checked_mul") {
+        let a0_ty = if args_out.len() > 0 { hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id } else { HIR_TID_I64 }
+        ret_ty = hir.pool.intern_opt(a0_ty)
+    } else if str_eq(bname, "builtin.saturating_add") || str_eq(bname, "builtin.saturating_sub") || str_eq(bname, "builtin.saturating_mul") {
+        ret_ty = if args_out.len() > 0 { hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id } else { HIR_TID_I64 }
+    } else if str_eq(bname, "builtin.assert") || str_eq(bname, "builtin.assert_msg") || str_eq(bname, "builtin.assert_eq") {
         ret_ty = HIR_TID_VOID
     } else if is_builtin_ns {
         ret_ty = targ0
@@ -638,9 +912,8 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         explicit_targs_ast = callee_ast_id
     }
 
-    // Compiler intrinsics with type args (`sizeof[T]`, `alignof[T]`, `ptr_load[T]`, `ptr_store[T]`)
-    if str_eq(direct_name, "sizeof") || str_eq(direct_name, "alignof") ||
-       str_eq(direct_name, "ptr_load") || str_eq(direct_name, "ptr_store") {
+    // Compiler intrinsics with type args (`builtin.size_of[T]`, `builtin.align_of[T]`, `ptr_load[T]`, `ptr_store[T]`)
+    if str_eq(direct_name, "ptr_load") || str_eq(direct_name, "ptr_store") {
         if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, direct_name, explicit_targs_ast, a_start, a_len) {
             return res
         }

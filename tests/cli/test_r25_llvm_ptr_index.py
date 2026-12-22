@@ -269,12 +269,12 @@ fn store_triple_u8(base: i64, idx: u8, val: Triple) {
 }
 
 fn check_u8(zero: i64) {
-    assert_eq(sizeof[u8](), 1)
+    assert_eq(builtin.size_of[u8](), 1)
     let base = keel_typed_alloc_raw[u8](33024)
     for i in 0..33024 {
         unsafe { ptr_store[u8](base, i, builtin.lossy_to[u8]((i * 3 + 7) % 251)) }
     }
-    let mid = base + sizeof[u8]() * 320
+    let mid = base + builtin.size_of[u8]() * 320
 
     let n1_i8: i8 = builtin.lossy_to[i8](zero - 1)
     let n128_i8: i8 = builtin.lossy_to[i8](zero - 128)
@@ -318,12 +318,12 @@ fn check_u8(zero: i64) {
 }
 
 fn check_i16(zero: i64) {
-    assert_eq(sizeof[i16](), 2)
+    assert_eq(builtin.size_of[i16](), 2)
     let base = keel_typed_alloc_raw[i16](400)
     for i in 0..400 {
         unsafe { ptr_store[i16](base, i, builtin.lossy_to[i16](i * 17 - 1000)) }
     }
-    let mid = base + sizeof[i16]() * 200
+    let mid = base + builtin.size_of[i16]() * 200
 
     let n1_i8: i8 = builtin.lossy_to[i8](zero - 1)
     let n128_i8: i8 = builtin.lossy_to[i8](zero - 128)
@@ -351,12 +351,12 @@ fn check_i16(zero: i64) {
 }
 
 fn check_i32(zero: i64) {
-    assert_eq(sizeof[i32](), 4)
+    assert_eq(builtin.size_of[i32](), 4)
     let base = keel_typed_alloc_raw[i32](400)
     for i in 0..400 {
         unsafe { ptr_store[i32](base, i, builtin.lossy_to[i32](i * 101 - 5000)) }
     }
-    let mid = base + sizeof[i32]() * 200
+    let mid = base + builtin.size_of[i32]() * 200
 
     let n1_i8: i8 = builtin.lossy_to[i8](zero - 1)
     let n128_i8: i8 = builtin.lossy_to[i8](zero - 128)
@@ -384,12 +384,12 @@ fn check_i32(zero: i64) {
 }
 
 fn check_i64(zero: i64) {
-    assert_eq(sizeof[i64](), 8)
+    assert_eq(builtin.size_of[i64](), 8)
     let base = keel_typed_alloc_raw[i64](400)
     for i in 0..400 {
         unsafe { ptr_store[i64](base, i, i * 1000 + 13) }
     }
-    let mid = base + sizeof[i64]() * 200
+    let mid = base + builtin.size_of[i64]() * 200
 
     let n1_i8: i8 = builtin.lossy_to[i8](zero - 1)
     let n128_i8: i8 = builtin.lossy_to[i8](zero - 128)
@@ -425,12 +425,12 @@ fn check_i64(zero: i64) {
 }
 
 fn check_triple(zero: i64) {
-    assert_eq(sizeof[Triple](), 24)
+    assert_eq(builtin.size_of[Triple](), 24)
     let base = keel_typed_alloc_raw[Triple](400)
     for i in 0..400 {
         unsafe { ptr_store[Triple](base, i, Triple { a: i, b: i * 10, c: i * 100 }) }
     }
-    let mid = base + sizeof[Triple]() * 200
+    let mid = base + builtin.size_of[Triple]() * 200
 
     let n1_i8: i8 = builtin.lossy_to[i8](zero - 1)
     let n128_i8: i8 = builtin.lossy_to[i8](zero - 128)
