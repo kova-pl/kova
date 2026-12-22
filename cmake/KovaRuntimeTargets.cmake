@@ -296,7 +296,6 @@ add_library(keel_rt_sys_objects OBJECT
     ${_keel_wasm_crypto_sources}
     runtime/native/rt_debug.c
 )
-target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_TLS_KOVA_SANSIO)
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(keel_rt_sys_objects PRIVATE runtime/native/rt_bench_native.c runtime/native/rt_bench_profile.c)
 endif()
