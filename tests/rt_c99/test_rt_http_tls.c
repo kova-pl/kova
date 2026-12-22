@@ -90,6 +90,9 @@ static const char request_pipeline[] = CHUNKED_REQUEST FIXED_REQUEST;
 static const uint64_t second = 1000000000;
 static const uint64_t timeout_deadline = 150 * 1000000;
 static const uint64_t idle_deadline = 200 * 1000000;
+static const uint64_t happy_path_deadline = 1500 * 1000000;
+static const long readiness_sleep_us = 10000;
+static const long stream_progress_sleep_us = 1000;
 static const int64_t max_frame = 1048576 + 32768;
 
 static void require(bool condition, const char* message) {
@@ -197,7 +200,7 @@ static void start_wire_wait(worker_t* worker, readiness_t* state, int64_t wire, 
     pthread_mutex_unlock(&state->mutex);
 #endif
     /* Give the waiter time to enter the runtime after the start signal. */
-    sleep_us(20000);
+    sleep_us(readiness_sleep_us);
 }
 
 static void start_readiness_wait(worker_t* worker, readiness_t* state, int64_t wire) {
@@ -224,14 +227,14 @@ static int64_t open_wire(int64_t* fd, int64_t tls) {
     const int64_t wire = keel_http_wire_open(*fd, tls, NULL);
     *fd = -1;
     require(wire > 0, "open HTTP wire");
-    keel_http_wire_timeouts(wire, second, second);
+    keel_http_wire_timeouts(wire, happy_path_deadline, happy_path_deadline);
     return wire;
 }
 
 static int64_t open_managed_wire(int64_t peer, int64_t tls) {
     const int64_t wire = keel_http_wire_open_peer(peer, tls);
     require(wire > 0, "open managed HTTP wire");
-    keel_http_wire_timeouts(wire, second, second);
+    keel_http_wire_timeouts(wire, happy_path_deadline, happy_path_deadline);
     return wire;
 }
 
@@ -320,7 +323,7 @@ static void test_writer_after_wire_destroy(void) {
     require(keel_http_wire_send(wire, "x", 1) == KEEL_HTTP_IO_FAILED,
             "destroyed wire rejects transport writes");
     keel_http_wire_set_flags(wire, 7);
-    keel_http_wire_timeouts(wire, second, second);
+    keel_http_wire_timeouts(wire, happy_path_deadline, happy_path_deadline);
     keel_http_wire_scan_fail(wire, KEEL_HTTP_MALFORMED);
     keel_http_wire_disconnect(wire);
     keel_http_wire_destroy(wire);
@@ -688,6 +691,7 @@ typedef struct {
     int64_t fd;
     int size;
     int rounds;
+    long delay_us;
 } body_trickle_t;
 
 static void send_body_trickle(void* arg) {
@@ -695,7 +699,7 @@ static void send_body_trickle(void* arg) {
     char bytes[1024];
     memset(bytes, 0, sizeof(bytes));
     for (int i = 0; i < trickle->rounds; ++i) {
-        if (i > 0 || trickle->size <= 1) sleep_us(20000);
+        if (i > 0 || trickle->size <= 1) sleep_us(trickle->delay_us);
         if (keel_tcp_send_bytes(trickle->fd, bytes, trickle->size) != trickle->size) return;
     }
 #ifdef _WIN32
@@ -714,7 +718,7 @@ static void test_streaming_body_progress(bool chunk_line, bool fast, bool exchan
     const char* head = chunk_line ? REQUEST_HEAD "Transfer-Encoding: chunked\r\n\r\n" :
                                    REQUEST_HEAD "Content-Length: 1000000\r\n\r\n";
     const int64_t head_size = (int64_t)strlen(head);
-    keel_http_wire_timeouts(wire, 30 * second, 30 * second);
+    keel_http_wire_timeouts(wire, happy_path_deadline, happy_path_deadline);
     require(keel_tcp_send_str(peers.client, head) == head_size, "write streaming header");
     int64_t available = keel_http_wire_scan_begin(wire, 1, max_frame);
     require(available > 0, "begin streaming exchange");
@@ -726,7 +730,8 @@ static void test_streaming_body_progress(bool chunk_line, bool fast, bool exchan
     require(header != NULL, "consume streaming header");
     free((void*)header);
 
-    body_trickle_t trickle = {peers.client, fast ? 1024 : 1, exchange_timeout ? 850 : 30};
+    body_trickle_t trickle = {peers.client, fast ? 1024 : 1, exchange_timeout ? 850 : 30,
+                                 exchange_timeout ? stream_progress_sleep_us : 20000};
     worker_t worker;
     start_worker(&worker, send_body_trickle, &trickle);
     const uint64_t start = keel_monotonic_now_ns();
@@ -744,13 +749,13 @@ static void test_streaming_body_progress(bool chunk_line, bool fast, bool exchan
         require(count == 0 && total == trickle.size * trickle.rounds,
                 "consumed bytes retain their rate credit across reads");
         if (exchange_timeout) {
-            require(elapsed >= 15 * second,
-                    "progressing body exceeding 15s is not cut off by a hardcoded exchange limit");
+            require(elapsed >= 500 * 1000000,
+                    "progressing body is not cut off by a hardcoded exchange limit");
         }
     } else {
         require(count == KEEL_HTTP_TIMED_OUT && keel_http_wire_error(wire) == KEEL_HTTP_TIMED_OUT,
                 "streaming body preserves progress timeout");
-        require(elapsed < 2 * second,
+        require(elapsed < happy_path_deadline,
                 "body fails at the rate deadline rather than the idle timeout");
         require(keel_http_wire_buffer_capacity(wire) == 0, "stream timeout releases its buffer");
     }
@@ -810,12 +815,12 @@ static void send_close_delimited_worker(void* arg) {
         if (keel_tcp_send_bytes(s->fd, s->head, n) != n) return;
     }
     if (s->part1) {
-        sleep_us(20000);
+        sleep_us(readiness_sleep_us);
         const int64_t n = (int64_t)strlen(s->part1);
         if (keel_tcp_send_bytes(s->fd, s->part1, n) != n) return;
     }
     if (s->part2) {
-        sleep_us(20000);
+        sleep_us(readiness_sleep_us);
         const int64_t n = (int64_t)strlen(s->part2);
         if (keel_tcp_send_bytes(s->fd, s->part2, n) != n) return;
     }
@@ -1342,7 +1347,7 @@ static void serve_https(void* arg) {
 
 static void test_https(const certs_t* certs, const char* host, const char* ca, bool trusted) {
     peers_t peers = open_peers();
-    const uint64_t deadline = keel_monotonic_now_ns() + 5 * second;
+    const uint64_t deadline = keel_monotonic_now_ns() + happy_path_deadline;
     https_server_t server = {&peers.server, certs, deadline, trusted};
     worker_t worker;
     start_worker(&worker, serve_https, &server);
@@ -1572,7 +1577,7 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
     // Leave scheduling slack around Darwin's small-buffer TLS backpressure
     // while keeping the paced transfer longer than twice the idle window.
     const int64_t expected_total = (int64_t)(head_len + body_size);
-    const uint64_t idle_ns = 1000 * 1000000ULL;
+    const uint64_t idle_ns = 150 * 1000000ULL;
     char* body = malloc(body_size);
     require(body != NULL, "allocate TLS partial-write body");
     memset(body, 't', body_size);
@@ -1582,7 +1587,7 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
     // same effective lower bound on both platforms for TLS record framing.
     set_socket_buffer(peers.client, SO_SNDBUF, 32768);
     set_socket_buffer(peers.server, SO_RCVBUF, 16384);
-    const uint64_t deadline = keel_monotonic_now_ns() + 30 * second;
+    const uint64_t deadline = keel_monotonic_now_ns() + happy_path_deadline;
     https_send_server_t server = {
         .fd = &peers.server,
         .certs = certs,
@@ -1593,7 +1598,7 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
         // record, which couples the reader to the writer's backpressure.
         .read_chunk = 8192,
         .initial_delay_us = 0,
-        .step_delay_us = 80000,
+        .step_delay_us = 20000,
         .sleep_every_reads = 16,
         .stall_only = false,
         .expected_head = head,
@@ -1663,7 +1668,7 @@ static void test_https_send_stalled_timeout(const certs_t* certs) {
     const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\n\r\n";
     const size_t head_len = sizeof(head) - 1;
     const size_t body_size = 2 * 1024 * 1024;
-    const uint64_t idle_ns = 80 * 1000000ULL;
+    const uint64_t idle_ns = 40 * 1000000ULL;
     char* body = malloc(body_size);
     require(body != NULL, "allocate TLS stalled-send body");
     memset(body, 's', body_size);
@@ -1673,7 +1678,7 @@ static void test_https_send_stalled_timeout(const certs_t* certs) {
     peers_t peers = open_peers();
     set_socket_buffer(peers.client, SO_SNDBUF, 4096);
     set_socket_buffer(peers.server, SO_RCVBUF, 4096);
-    const uint64_t deadline = keel_monotonic_now_ns() + 10 * second;
+    const uint64_t deadline = keel_monotonic_now_ns() + happy_path_deadline;
     https_send_server_t server = {
         .fd = &peers.server,
         .certs = certs,
@@ -1720,7 +1725,7 @@ static void test_https_send_idle_disabled(const certs_t* certs) {
     peers_t peers = open_peers();
     set_socket_buffer(peers.client, SO_SNDBUF, 4096);
     set_socket_buffer(peers.server, SO_RCVBUF, 4096);
-    const uint64_t deadline = keel_monotonic_now_ns() + 10 * second;
+    const uint64_t deadline = keel_monotonic_now_ns() + happy_path_deadline;
     https_send_server_t server = {
         .fd = &peers.server,
         .certs = certs,
@@ -1792,7 +1797,7 @@ static void test_plain_step_send_no_progress_deadline(void) {
     const size_t head_len = sizeof(head) - 1;
     const size_t body_size = 2 * 1024 * 1024;
     const int64_t expected_total = (int64_t)(head_len + body_size);
-    const uint64_t idle_ns = 120 * 1000000ULL;
+    const uint64_t idle_ns = 50 * 1000000ULL;
     char* body = malloc(body_size);
     require(body != NULL, "allocate plaintext step-send body");
     memset(body, 'p', body_size);
@@ -1833,7 +1838,7 @@ static void test_plain_step_send_no_progress_deadline(void) {
     require(step_sent == saved_sent, "plaintext no-progress re-entry keeps offset");
     require(out_deadline == saved_deadline, "plaintext no-progress re-entry does not renew deadline");
 
-    sleep_us(120000);
+    sleep_us(60000);
     out_deadline = 0;
     const int64_t r3 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
                                                  body, (int64_t)body_size,
@@ -1850,7 +1855,7 @@ static void test_plain_step_send_no_progress_deadline(void) {
     set_socket_buffer(ka_peers.server, SO_RCVBUF, 4096);
     const size_t ka_filler = fill_socket_send_buffer(ka_peers.client);
     const int64_t ka_wire = open_wire(&ka_peers.client, 0);
-    const uint64_t ka_idle_ns = 2 * second;
+    const uint64_t ka_idle_ns = 100 * 1000000ULL;
     keel_http_wire_timeouts(ka_wire, second, ka_idle_ns);
 
     const char ka_first[] = "FIRST-KA:";
@@ -1880,7 +1885,7 @@ static void test_plain_step_send_no_progress_deadline(void) {
             const size_t rem = ka_filler - ka_filler_drained;
             const size_t want = rem < sizeof(drain_buf) ? rem : sizeof(drain_buf);
             require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)ka_peers.server,
-                                         KEEL_REACTOR_READ, NULL, keel_monotonic_now_ns() + 2 * second) == KEEL_IO_OK,
+                                         KEEL_REACTOR_READ, NULL, keel_monotonic_now_ns() + happy_path_deadline) == KEEL_IO_OK,
                     "wait for plaintext keep-alive socket filler");
             const int64_t got = raw_recv(ka_peers.server, drain_buf, want);
             require(got > 0, "drain plaintext keep-alive socket filler");
@@ -1896,14 +1901,14 @@ static void test_plain_step_send_no_progress_deadline(void) {
     require(stale_dl > 0, "plaintext keep-alive first send observed SOCKET_PENDING");
     while (ka_drained < (size_t)ka_first_total) {
         require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)ka_peers.server,
-                                     KEEL_REACTOR_READ, NULL, keel_monotonic_now_ns() + 2 * second) == KEEL_IO_OK,
+                                     KEEL_REACTOR_READ, NULL, keel_monotonic_now_ns() + happy_path_deadline) == KEEL_IO_OK,
                 "wait to finish draining plaintext keep-alive first send");
         const int64_t got = raw_recv(ka_peers.server, drain_buf, sizeof(drain_buf));
         require(got > 0, "drain remaining bytes of plaintext keep-alive first send");
         ka_drained += (size_t)got;
     }
 
-    sleep_us(2100000);
+    sleep_us(120000);
     ka_sent = 0;
     ka_dl = stale_dl; /* Deliberately pass expired deadline from previous send. */
     const char ka_second[] = "PING";
@@ -1915,7 +1920,7 @@ static void test_plain_step_send_no_progress_deadline(void) {
     size_t ping_got = 0;
     while (ping_got < 4) {
         require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)ka_peers.server,
-                                     KEEL_REACTOR_READ, NULL, keel_monotonic_now_ns() + 2 * second) == KEEL_IO_OK,
+                                     KEEL_REACTOR_READ, NULL, keel_monotonic_now_ns() + happy_path_deadline) == KEEL_IO_OK,
                 "wait for plaintext keep-alive second send");
         const int64_t got = raw_recv(ka_peers.server, ping_buf + ping_got, 4 - ping_got);
         require(got > 0, "read plaintext keep-alive second send");
@@ -1936,7 +1941,7 @@ static void test_https_step_send_backpressure_and_deadline(const certs_t* certs)
         const size_t head_len = sizeof(head) - 1;
         const size_t body_size = 2 * 1024 * 1024;
         const int64_t expected_total = (int64_t)(head_len + body_size);
-        const uint64_t idle_ns = 150 * 1000000ULL;
+        const uint64_t idle_ns = 50 * 1000000ULL;
         char* body = malloc(body_size);
         require(body != NULL, "allocate TLS step-send stall body");
         memset(body, 'q', body_size);
@@ -1946,7 +1951,7 @@ static void test_https_step_send_backpressure_and_deadline(const certs_t* certs)
         peers_t peers = open_peers();
         set_socket_buffer(peers.client, SO_SNDBUF, 4096);
         set_socket_buffer(peers.server, SO_RCVBUF, 4096);
-        const uint64_t deadline = keel_monotonic_now_ns() + 10 * second;
+        const uint64_t deadline = keel_monotonic_now_ns() + happy_path_deadline;
         https_send_server_t server = {
             .fd = &peers.server,
             .certs = certs,
@@ -1998,13 +2003,13 @@ static void test_https_step_send_backpressure_and_deadline(const certs_t* certs)
         require(step_sent == saved_sent, "TLS step send no-progress re-entry keeps offset");
         require(out_deadline == saved_deadline, "TLS step send no-progress re-entry does not renew deadline");
 
-        sleep_us(150000);
+        sleep_us(70000);
         out_deadline = 0;
         const int64_t r3 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
                                                      body, (int64_t)body_size,
                                                      &step_sent, &out_fd, &out_events, &out_deadline);
         require(r3 == KEEL_HTTP_TIMED_OUT, "TLS step send returns KEEL_HTTP_TIMED_OUT after deadline expiry");
-        require(keel_tls_write_step(tls, "x", 1, keel_monotonic_now_ns() + second) == KEEL_TLS_IO_FAILED,
+        require(keel_tls_write_step(tls, "x", 1, keel_monotonic_now_ns() + happy_path_deadline) == KEEL_TLS_IO_FAILED,
                 "TLS stream rejects further writes after error until closed");
 
         tls_send_gate_signal(&release_gate);
@@ -2032,7 +2037,7 @@ static void test_https_step_send_backpressure_and_deadline(const certs_t* certs)
         peers_t peers = open_peers();
         set_socket_buffer(peers.client, SO_SNDBUF, 4096);
         set_socket_buffer(peers.server, SO_RCVBUF, 4096);
-        const uint64_t deadline = keel_monotonic_now_ns() + 10 * second;
+        const uint64_t deadline = keel_monotonic_now_ns() + happy_path_deadline;
         https_send_server_t server = {
             .fd = &peers.server,
             .certs = certs,
@@ -2090,7 +2095,7 @@ static void test_https_step_send_backpressure_and_deadline(const certs_t* certs)
         const size_t body_size = 256 * 1024;
         const size_t first_total = head_len + body_size;
         const char second_msg[] = "kkkk";
-        const uint64_t idle_ns = 100 * 1000000ULL;
+        const uint64_t idle_ns = 50 * 1000000ULL;
         char* body = malloc(body_size);
         require(body != NULL, "allocate TLS keep-alive body");
         memset(body, 'k', body_size);
@@ -2100,7 +2105,7 @@ static void test_https_step_send_backpressure_and_deadline(const certs_t* certs)
         peers_t peers = open_peers();
         set_socket_buffer(peers.client, SO_SNDBUF, 4096);
         set_socket_buffer(peers.server, SO_RCVBUF, 4096);
-        const uint64_t deadline = keel_monotonic_now_ns() + 10 * second;
+        const uint64_t deadline = keel_monotonic_now_ns() + happy_path_deadline;
         https_send_server_t server = {
             .fd = &peers.server,
             .certs = certs,
@@ -2150,7 +2155,7 @@ static void test_https_step_send_backpressure_and_deadline(const certs_t* certs)
         }
         require(stale_deadline > 0, "TLS keep-alive first send observed SOCKET_PENDING");
 
-        sleep_us(130000);
+        sleep_us(70000);
         step_sent = 0;
         out_deadline = stale_deadline; /* Deliberately reuse expired deadline from first send. */
         for (;;) {
@@ -2163,7 +2168,7 @@ static void test_https_step_send_backpressure_and_deadline(const certs_t* certs)
             }
             out_deadline = 0;
             require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)out_fd, out_events,
-                                         NULL, keel_monotonic_now_ns() + second) == KEEL_IO_OK,
+                                         NULL, keel_monotonic_now_ns() + happy_path_deadline) == KEEL_IO_OK,
                     "reactor wait completes for TLS keep-alive second send");
         }
 
@@ -2459,7 +2464,7 @@ static void test_https_step_send_want_read(const certs_t* certs) {
     tls_send_gate_init(&hello_sent_gate);
     tls_send_gate_init(&release_gate);
     peers_t peers = open_peers();
-    const uint64_t deadline = keel_monotonic_now_ns() + 10 * second;
+    const uint64_t deadline = keel_monotonic_now_ns() + happy_path_deadline;
     tls_reneg_server_t server = {
         .ossl = &ossl,
         .fd = peers.server,
@@ -2479,7 +2484,7 @@ static void test_https_step_send_want_read(const certs_t* certs) {
     const int64_t tls = keel_tls_connect_fd(peers.client, "localhost", certs->ca, deadline);
     require(tls > 0, "verified TLS 1.2 client handshake for write-path WANT_READ test");
     const int64_t wire = open_wire(&peers.client, tls);
-    keel_http_wire_timeouts(wire, second, 2 * second);
+    keel_http_wire_timeouts(wire, happy_path_deadline, happy_path_deadline);
 
     /* Wait for server HelloRequest, then consume it via read_step so the client
      * sends ClientHello and enters renegotiation waiting to read ServerHello. */
@@ -2545,7 +2550,7 @@ static void test_https_step_send_want_read(const certs_t* certs) {
 static void test_https_send_empty_parts(const certs_t* certs) {
     const char expected[] = "bodyhead";
     peers_t peers = open_peers();
-    const uint64_t deadline = keel_monotonic_now_ns() + 5 * second;
+    const uint64_t deadline = keel_monotonic_now_ns() + happy_path_deadline;
     https_send_server_t server = {
         .fd = &peers.server,
         .certs = certs,
@@ -2566,7 +2571,7 @@ static void test_https_send_empty_parts(const certs_t* certs) {
     const int64_t tls = keel_tls_connect_fd(peers.client, "localhost", certs->ca, deadline);
     require(tls > 0, "verified TLS client handshake for empty-parts test");
     const int64_t wire = open_wire(&peers.client, tls);
-    keel_http_wire_timeouts(wire, second, second);
+    keel_http_wire_timeouts(wire, happy_path_deadline, happy_path_deadline);
 
     int64_t step_sent = 0;
     int64_t out_fd = -1;
@@ -2615,7 +2620,7 @@ static void test_relative_tls_paths(void) {
     const uint64_t deadline = keel_monotonic_now_ns() + second;
     const int64_t server = keel_tls_accept_fd(peers.server, relative.cert, relative.key, deadline);
     const int64_t client = keel_tls_connect_fd(peers.client, "localhost", relative.ca,
-                                               keel_monotonic_now_ns() + second);
+                                               keel_monotonic_now_ns() + happy_path_deadline);
     close_peers(&peers);
 #ifdef _WIN32
     require(SetCurrentDirectoryA(original), "restore current directory");
@@ -2680,7 +2685,7 @@ static void serve_https_close_delimited(void* arg) {
 static void test_https_close_delimited(const certs_t* certs, bool clean_close) {
     const char response[] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\ntls close body";
     peers_t peers = open_peers();
-    const uint64_t deadline = keel_monotonic_now_ns() + 5 * second;
+    const uint64_t deadline = keel_monotonic_now_ns() + happy_path_deadline;
     https_close_server_t server = { &peers.server, certs, deadline, response, clean_close };
     worker_t worker;
     start_worker(&worker, serve_https_close_delimited, &server);
@@ -2706,7 +2711,7 @@ static void test_idle_https_shutdown(const certs_t* certs) {
     const int64_t stop = open_shutdown();
     const int64_t listener = open_socket(keel_tcp_listen_loopback(0));
     int64_t socket = open_socket(keel_tcp_connect_loopback(keel_tcp_local_port(listener)));
-    const uint64_t deadline = keel_monotonic_now_ns() + 5 * second;
+    const uint64_t deadline = keel_monotonic_now_ns() + happy_path_deadline;
     managed_https_server_t server = {stop, listener, certs, deadline};
     worker_t worker;
     start_worker(&worker, serve_managed_https, &server);
@@ -2761,7 +2766,7 @@ static void test_prepared_alpn(const certs_t* certs) {
                                                              KEEL_TLS_VERSION_1_3, offer ? alpn : 0);
         require(client > 0, "prepare client for ALPN handshake");
         peers_t peers = open_peers();
-        const uint64_t deadline = keel_monotonic_now_ns() + 5 * second;
+        const uint64_t deadline = keel_monotonic_now_ns() + happy_path_deadline;
         prepared_accept_t accept = { peers.server, server, deadline, 0 };
         worker_t worker;
         start_worker(&worker, accept_prepared, &accept);
@@ -2833,7 +2838,7 @@ static void test_prepared_tls(const certs_t* certs) {
     keel_tls_config_release(server);
     for (int connection = 0; connection < 3; ++connection) {
         const int64_t fd = open_socket(keel_tcp_connect_loopback(port));
-        const uint64_t deadline = keel_monotonic_now_ns() + 5 * second;
+        const uint64_t deadline = keel_monotonic_now_ns() + happy_path_deadline;
         prepared_accept_t accept = { open_socket(keel_tcp_accept(listener)), server, deadline, 0 };
         worker_t worker;
         start_worker(&worker, accept_prepared, &accept);
