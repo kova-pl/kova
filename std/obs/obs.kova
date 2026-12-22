@@ -23,15 +23,14 @@ import std.obs.span.{
 import fields
 import progress
 import std.text
-import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_as_str, keel_buf_push_byte, keel_str_address}
-import std.internal.allocation.{free}
+import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_as_str, keel_buf_push_byte}
 import std.time.{unix_now_ms}
 import core.obs.task_context.{current_task_envelope}
 
 import core.obs.log_export.{
-    ExportLogRecord, ExportLogField, ExportLogText, ExportLogPolledRecord, LOG_EXPORT_CAPACITY, LOG_TEXT_CAPACITY,
-    empty_export_record, empty_export_text, export_log_submit_bounded, export_log_submit_report_bounded,
-    export_log_report_len, export_log_report_byte, export_log_poll, export_log_poll_report, export_log_dropped,
+    ExportLogRecord, ExportLogField, ExportLogText, LOG_EXPORT_CAPACITY, LOG_TEXT_CAPACITY,
+    empty_export_record, empty_export_text, export_log_submit_bounded,
+    export_log_poll, export_log_dropped,
     export_log_set_manual_polling,
 }
 
@@ -132,61 +131,75 @@ fn write_json_value(buffer: i64, value: LogValue) -> void {
 }
 
 const REPORT_EVENT_PREFIX: String = "__kova_report__:"
-const REPORT_CHUNK_PREFIX: String = "__kova_report_chunk_"
+const REPORT_RING_CAPACITY: i64 = 16
 
-fn report_chunk_fields(payload: String) -> LogFields {
-    let mut fields = LogFields.empty()
-    let length = byte_len(payload)
-    let mut start = 0
+fn report_ring_index(s: String, target: i64) -> i64 {
     let mut index = 0
-    while start < length && index < OBS_MAX_INLINE_FIELDS {
-        let mut end = start + LOG_TEXT_CAPACITY
-        if end > length { end = length }
-        while end > start && end < length && (byte_at(payload, end) & 192) == 128 { end -= 1 }
-        fields = fields.str(REPORT_CHUNK_PREFIX + fmt_i64(index), byte_slice(payload, start, end))
-        start = end
+    while index < byte_len(s) {
+        if byte_at(s, index) == target { return index }
         index += 1
     }
-    return fields
+    return -1
 }
 
-fn report_payload_from_fields(fields: LogFields) -> String {
-    let mut payload = ""
-    let mut index = 0
-    while index < OBS_MAX_INLINE_FIELDS {
-        let key = REPORT_CHUNK_PREFIX + fmt_i64(index)
-        let Some(chunk) = fields.get_str(key) else { break }
-        payload = payload + chunk
-        index += 1
-    }
-    return payload
+fn report_ring_slot() -> std.task.Local[String] {
+    return std.task.Local[String].named("std.obs.report-ring")
 }
 
-fn report_payload_from_export() -> String {
-    let length = export_log_report_len()
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    let mut index: u64 = 0
-    while index < length {
-        unsafe { keel_buf_push_byte(buffer, builtin.to[i64](export_log_report_byte(index))) }
-        index += 1
-    }
-    return unsafe { keel_buf_as_str(buffer) } + ""
+fn report_ring_count(encoded: String) -> i64 {
+    let separator = report_ring_index(encoded, 124)
+    if separator <= 0 { return 0 }
+    return std.text.parse_i64(byte_slice(encoded, 0, separator)) ?? 0
 }
 
-fn report_payload_from_transferred(polled: ExportLogPolledRecord) -> String {
-    if polled.report_address == 0 || polled.report_length == 0 { return "" }
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    let mut index: u64 = 0
-    while index < polled.report_length {
-        let byte = unsafe { ptr_load[u8](polled.report_address, builtin.lossy_to[i64](index)) }
-        unsafe { keel_buf_push_byte(buffer, builtin.to[i64](byte)) }
-        index += 1
-    }
-    unsafe { free(polled.report_address) }
-    return unsafe { keel_buf_as_str(buffer) } + ""
+fn report_ring_binding_slot() -> std.task.Local[i64] {
+    return std.task.Local[i64].named("std.obs.report-ring-binding")
 }
+
+fn report_ring_set(value: String) -> void {
+    let state_slot = report_ring_slot()
+    let binding_slot = report_ring_binding_slot()
+    let old_binding = binding_slot.get_or(0)
+    if old_binding != 0 {
+        binding_slot.__pop(old_binding)
+    }
+    let new_binding = state_slot.__push(value)
+    binding_slot.__push(new_binding)
+}
+
+fn report_ring_append(payload: String) -> void {
+    let slot = report_ring_slot()
+    let existing = slot.get_or("")
+    let count = report_ring_count(existing)
+    let mut records = if count >= REPORT_RING_CAPACITY {
+        let first = byte_slice(existing, report_ring_index(existing, 124) + 1, byte_len(existing))
+        let first_separator = report_ring_index(first, 58)
+        if first_separator < 0 { "" } else {
+            let first_length = std.text.parse_i64(byte_slice(first, 0, first_separator)) ?? 0
+            byte_slice(first, first_separator + 1 + first_length, byte_len(first))
+        }
+    } else { byte_slice(existing, report_ring_index(existing, 124) + 1, byte_len(existing)) }
+    let next_count = if count >= REPORT_RING_CAPACITY { REPORT_RING_CAPACITY } else { count + 1 }
+    report_ring_set(fmt_i64(next_count) + "|" + records + fmt_i64(byte_len(payload)) + ":" + payload)
+}
+
+fn report_ring_take() -> Option[String] {
+    let slot = report_ring_slot()
+    let encoded = slot.get() ?? ""
+    let separator = report_ring_index(encoded, 124)
+    if separator < 0 { return None }
+    let body = byte_slice(encoded, separator + 1, byte_len(encoded))
+    let length_separator = report_ring_index(body, 58)
+    if length_separator < 0 { return None }
+    let length = std.text.parse_i64(byte_slice(body, 0, length_separator)) ?? 0
+    if length < 0 || length_separator + 1 + length > byte_len(body) { return None }
+    let payload = byte_slice(body, length_separator + 1, length_separator + 1 + length)
+    let remainder = byte_slice(body, length_separator + 1 + length, byte_len(body))
+    let count = report_ring_count(encoded)
+    report_ring_set(if count <= 1 { "" } else { fmt_i64(count - 1) + "|" + remainder })
+    return Some(payload)
+}
+
 
 fn copy_export_text(text: String) -> ExportLogText {
     let length = byte_len(text)
@@ -251,8 +264,7 @@ fn level_from_severity(severity: u32) -> LogLevel {
 
 /// Poll one structured event while retaining the runtime trace anchor.
 pub fn poll_event() -> Option[ObsEvent] {
-    let polled = export_log_poll_report()
-    let record = polled.record
+    let Some(record) = export_log_poll() else { return None }
     if record.anchor.log_seq == 0 { return None }
     let mut fields = LogFields.empty()
     let mut i = 0
@@ -272,11 +284,7 @@ pub fn poll_event() -> Option[ObsEvent] {
     let mut event_name = export_text_to_string(record.message)
     if starts_with(event_name, REPORT_EVENT_PREFIX) {
         let status = byte_slice(event_name, byte_len(REPORT_EVENT_PREFIX), byte_len(event_name))
-        event_name = if polled.report_length > 0 {
-            report_payload_from_transferred(polled)
-        } else {
-            report_payload_from_fields(fields)
-        }
+        event_name = report_ring_take() ?? ""
         fields = LogFields.empty().str("status", status)
     }
     return Some(ObsEvent {
@@ -530,12 +538,10 @@ pub fn record_failure_at[E: ErrorDisplay](report: Report[E], site_id: u32) -> Em
     let status = report.status()
     let status_name = error_status_name(status)
     let fields = LogFields.empty().str("status", status_name)
-    let name = if byte_len(payload) > LOG_TEXT_CAPACITY { REPORT_EVENT_PREFIX + status_name } else { payload }
-    let event = ObsEvent.create(LogLevel.Error, name).with_site(site_id).with_fields(fields)
-    if byte_len(payload) > LOG_TEXT_CAPACITY {
-        return emit_bounded_with_report(event, payload, LOG_EXPORT_CAPACITY)
-    }
-    return emit(event)
+    let event = ObsEvent.create(LogLevel.Error, REPORT_EVENT_PREFIX + status_name).with_site(site_id).with_fields(fields)
+    let receipt = emit(event)
+    if receipt.admitted { report_ring_append(payload) }
+    return receipt
 }
 
 pub fn record_failure[E: ErrorDisplay](report: Report[E]) -> EmitReceipt {
