@@ -5,7 +5,9 @@ import std.fs.{OsFs, ScopedTempDir, path_join}
 import std.fs.capability.{FileKind, FsErr}
 import std.os.{cpu_count, home_dir, host_arch, host_os, temp_dir}
 import std.process.{Cmd, ProcessErr, env_get, env_or}
-import std.time.{Duration, Instant}
+import std.sync.{Completion}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.time.{Deadline, Duration, Instant, sleep}
 
 @repr(.c)
 struct CapMask {
@@ -484,6 +486,108 @@ fn test_process_ext_output_exceeds_max_output_bytes() {
     assert(started.elapsed().as_ns() < Duration.from_secs(15).as_ns())
 }
 
+@test("std.process Cmd extended timeout returns in finite time with background descendant")
+fn test_process_ext_background_child_timeout() {
+    if host_os() == "windows" { return }
+
+    let started1 = Instant.now()
+    let mut cmd1 = Cmd.new("sh") catch { assert(false); return }
+    cmd1.push_arg("-c")
+    cmd1.push_arg("sleep 60 &")
+    cmd1.stdin_str("")
+    cmd1.set_timeout(Duration.from_millis(200))
+    let out1 = cmd1.output() catch { assert(false); return }
+    defer out1.drop()
+    assert(out1.timed_out)
+    assert(!out1.success())
+    assert(started1.elapsed().as_ns() < Duration.from_secs(5).as_ns())
+
+    let started2 = Instant.now()
+    let mut cmd2 = Cmd.new("sh") catch { assert(false); return }
+    cmd2.push_arg("-c")
+    cmd2.push_arg("sleep 60 & wait")
+    cmd2.stdin_str("")
+    cmd2.set_timeout(Duration.from_millis(200))
+    match cmd2.output_checked() {
+        Err(e) => assert(e == ProcessErr.TimedOut),
+        Ok(move out) => { out.drop(); assert(false) },
+    }
+    assert(started2.elapsed().as_ns() < Duration.from_secs(5).as_ns())
+}
+
+@test("std.process Cmd extended path is cancellable without blocking scheduler carrier")
+fn test_process_ext_background_child_cancel() {
+    if host_os() == "windows" { return }
+
+    let started = Instant.now()
+    let canceled = Completion.create()
+    defer canceled.destroy()
+    let manager = TaskMgr.local(2)
+    defer manager.destroy()
+    let scope = TaskScope.new(manager, Deadline.none())
+    defer scope.destroy()
+
+    scope.spawn(move || {
+        let mut cmd = Cmd.new("sh") catch { return }
+        cmd.push_arg("-c")
+        cmd.push_arg("sleep 60 &")
+        cmd.stdin_str("")
+        cmd.set_timeout(Duration.from_secs(30))
+        match cmd.output() {
+            Err(e) => {
+                if e == ProcessErr.Canceled { canceled.complete() }
+            },
+            Ok(move out) => { out.drop() },
+        }
+    }) catch { assert(false); return }
+
+    manager.spawn(move || {
+        sleep(Duration.from_millis(100))
+        scope.cancel()
+    }) catch { assert(false); return }
+
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+    match canceled.wait_until(Deadline.at_ns(monotonic_now_ns() + 1000000000)) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert(started.elapsed().as_ns() < Duration.from_secs(5).as_ns())
+}
+
+@test("std.process Cmd extended path honors enclosing TaskScope deadline")
+fn test_process_ext_scope_deadline_cancel() {
+    if host_os() == "windows" { return }
+
+    let started = Instant.now()
+    let canceled = Completion.create()
+    defer canceled.destroy()
+    let manager = TaskMgr.local(2)
+    defer manager.destroy()
+    let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 200000000))
+    defer scope.destroy()
+
+    scope.spawn(move || {
+        let mut cmd = Cmd.new("sh") catch { return }
+        cmd.push_arg("-c")
+        cmd.push_arg("sleep 60 & wait")
+        cmd.stdin_str("")
+        cmd.set_timeout(Duration.from_secs(30))
+        match cmd.output() {
+            Err(e) => {
+                if e == ProcessErr.Canceled { canceled.complete() }
+            },
+            Ok(move out) => { out.drop() },
+        }
+    }) catch { assert(false); return }
+
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+    match canceled.wait_until(Deadline.at_ns(monotonic_now_ns() + 1000000000)) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert(started.elapsed().as_ns() < Duration.from_secs(5).as_ns())
+}
+
 fn main() -> i64 {
     test_std_os_queries()
     test_osfs_system_ops()
@@ -494,5 +598,8 @@ fn main() -> i64 {
     test_process_ext_child_closes_stdin_early()
     test_process_ext_empty_stdin_eof()
     test_process_ext_output_exceeds_max_output_bytes()
+    test_process_ext_background_child_timeout()
+    test_process_ext_background_child_cancel()
+    test_process_ext_scope_deadline_cancel()
     return 0
 }

@@ -3,7 +3,8 @@
 package std.process
 
 import std.time.{Duration, Deadline}
-import std.task.{is_canceled, with_cancel_shield}
+import std.task.{is_canceled, with_cancel_shield, deadline}
+import std.internal.allocation.{malloc, free}
 import std.internal.fd.{park_retry, close_fd, read_socket, write_socket}
 import std.io.{IoErr}
 import std.bytes.{Bytes}
@@ -24,6 +25,11 @@ extern "C" fn keel_process_capture_signal(handle: i64) -> i32
 extern "C" fn keel_process_capture_timed_out(handle: i64) -> i32
 extern "C" fn keel_process_capture_destroy(handle: i64) -> void
 
+type BlockingJob = extern "C" fn(usize) -> i64
+extern "C" fn keel_ffi_offload_blocking(job: BlockingJob, arg: usize) -> i64
+@no_suspend
+extern "C" fn keel_cancel_current() -> usize
+
 extern "C" fn kova_rt_process_run_ext(
     argv_packed: *mut u8, argv_bytes: usize, argc: usize,
     directory: String,
@@ -31,6 +37,7 @@ extern "C" fn kova_rt_process_run_ext(
     stdio_flags: u32,
     stdin_data: *mut u8, stdin_len: usize,
     max_bytes: i64, timeout_ns: i64,
+    cancel_handle: usize, cancel_deadline_ns: u64,
     out_handle: *mut i64,
 ) -> i32
 extern "C" fn kova_rt_process_result_exit_code(handle: i64) -> i64
@@ -200,6 +207,52 @@ fn ext_take_bytes(handle: i64, stream: i32) -> Result[Bytes, ProcessErr] {
     return Ok(bytes)
 }
 
+@repr(.c)
+struct ProcessExtJob {
+    argv_packed: *mut u8,
+    argv_bytes: usize,
+    argc: usize,
+    directory: String,
+    env_packed: *mut u8,
+    env_bytes: usize,
+    envc: usize,
+    stdio_flags: u32,
+    stdin_data: *mut u8,
+    stdin_len: usize,
+    max_bytes: i64,
+    timeout_ns: i64,
+    cancel_handle: usize,
+    cancel_deadline_ns: u64,
+    out_handle: i64,
+}
+
+fn run_process_ext_job(arg: usize) -> i64 {
+    let job_ptr = ptr.from_addr[*mut ProcessExtJob](arg)
+    let job = unsafe { *job_ptr }
+    let out_slot: []mut i64 = [0]
+    let status = unsafe {
+        kova_rt_process_run_ext(
+            job.argv_packed,
+            job.argv_bytes,
+            job.argc,
+            job.directory,
+            job.env_packed,
+            job.env_bytes,
+            job.envc,
+            job.stdio_flags,
+            job.stdin_data,
+            job.stdin_len,
+            job.max_bytes,
+            job.timeout_ns,
+            job.cancel_handle,
+            job.cancel_deadline_ns,
+            ptr.from_addr[*mut i64](builtin.addr(out_slot.as_ptr())),
+        )
+    }
+    unsafe { (*job_ptr).out_handle = out_slot[0] }
+    return builtin.to[i64](status)
+}
+
 fn run_process_ext(
     program: String,
     arguments: []String,
@@ -238,28 +291,45 @@ fn run_process_ext(
         if env[i] == "" { return Err(ProcessErr.InvalidArgument) }
         pack_argument(mut packed_env, env[i])?
     }
-    let out_handle: []mut i64 = [0]
-    let status = unsafe {
-        kova_rt_process_run_ext(
-            packed_argv.as_mut_ptr(),
-            builtin.lossy_to[usize](packed_argv.len()),
-            builtin.lossy_to[usize](arguments.len() + 1),
-            dir_str,
-            packed_env.as_mut_ptr(),
-            builtin.lossy_to[usize](packed_env.len()),
-            builtin.lossy_to[usize](env.len()),
-            stdio_flags,
-            ptr.from_addr[*mut u8](builtin.addr(stdin_data.as_ptr())),
-            builtin.lossy_to[usize](stdin_data.len()),
-            max_output_bytes,
-            timeout_ns,
-            ptr.from_addr[*mut i64](builtin.addr(out_handle.as_ptr())),
-        )
+    let cancel_handle = unsafe { keel_cancel_current() }
+    let cancel_deadline_ns: u64 = match deadline() {
+        Some(limit) => if limit.as_ns() > 0 { builtin.lossy_to[u64](limit.as_ns()) } else { 0 },
+        None => 0,
     }
+    let job_addr = unsafe { malloc(builtin.size_of[ProcessExtJob]()) }
+    if job_addr == 0 {
+        return Err(ProcessErr.System)
+    }
+    defer { unsafe { free(job_addr) } }
+    let job_ptr = ptr.from_addr[*mut ProcessExtJob](builtin.lossy_to[usize](job_addr))
+    unsafe {
+        *job_ptr = ProcessExtJob {
+            argv_packed: packed_argv.as_mut_ptr(),
+            argv_bytes: builtin.lossy_to[usize](packed_argv.len()),
+            argc: builtin.lossy_to[usize](arguments.len() + 1),
+            directory: dir_str,
+            env_packed: packed_env.as_mut_ptr(),
+            env_bytes: builtin.lossy_to[usize](packed_env.len()),
+            envc: builtin.lossy_to[usize](env.len()),
+            stdio_flags: stdio_flags,
+            stdin_data: ptr.from_addr[*mut u8](builtin.addr(stdin_data.as_ptr())),
+            stdin_len: builtin.lossy_to[usize](stdin_data.len()),
+            max_bytes: max_output_bytes,
+            timeout_ns: timeout_ns,
+            cancel_handle: cancel_handle,
+            cancel_deadline_ns: cancel_deadline_ns,
+            out_handle: 0,
+        }
+    }
+    let run: BlockingJob = |arg: usize| { run_process_ext_job(arg) }
+    let status = unsafe { keel_ffi_offload_blocking(run, builtin.lossy_to[usize](job_addr)) }
+    let handle = unsafe { (*job_ptr).out_handle }
     if status != 0 {
-        return Err(process_status_error(builtin.to[i64](status)))
+        if handle != 0 {
+            unsafe { kova_rt_process_result_destroy(handle) }
+        }
+        return Err(process_status_error(status))
     }
-    let handle = out_handle[0]
     if handle == 0 {
         return Err(ProcessErr.System)
     }

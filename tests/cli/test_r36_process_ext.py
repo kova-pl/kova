@@ -51,6 +51,7 @@ POSIX_MOCK_HARNESS_C = r"""
 #include "keel/runtime/rt_debug.h"
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_conc.h"
 #include "rt_atomic.h"
 #include "kova_pal_debug_os.h"
 
@@ -129,11 +130,18 @@ typedef enum {
     SCENARIO_TIMEOUT_AFTER_REAP = 6,
     SCENARIO_TIMEOUT_WHILE_RUNNING = 7,
     SCENARIO_TIMEOUT_THEN_POLL_ERR_BEFORE_REAP = 8,
+    SCENARIO_CANCEL_BEFORE_SPAWN = 9,
+    SCENARIO_CANCEL_DURING_POLL = 10,
+    SCENARIO_CANCEL_DEADLINE_DURING_SLEEP = 11,
 } mock_scenario_t;
 
 typedef struct {
     mock_scenario_t scenario;
     pid_t fake_pid;
+    int spawn_calls;
+    short last_spawn_flags;
+    pid_t last_spawn_pgroup;
+    bool canceled;
     int waitpid_calls;
     int waitpid_wnohang_calls;
     int waitpid_blocking_calls;
@@ -160,11 +168,20 @@ static void mock_reset(mock_scenario_t scenario) {
     g_mock.stdout_chunks_remaining = 2;
 }
 
+bool keel_cancel_is_canceled(const keel_cancel_state_t* cs) {
+    return cs != NULL && g_mock.canceled;
+}
+
 static int mock_posix_spawnp(pid_t* pid, const char* file,
                              const posix_spawn_file_actions_t* actions,
                              const posix_spawnattr_t* attrp,
                              char* const argv[], char* const envp[]) {
-    (void)file; (void)actions; (void)attrp; (void)argv; (void)envp;
+    (void)file; (void)actions; (void)argv; (void)envp;
+    g_mock.spawn_calls++;
+    if (attrp) {
+        (void)posix_spawnattr_getflags(attrp, &g_mock.last_spawn_flags);
+        (void)posix_spawnattr_getpgroup(attrp, &g_mock.last_spawn_pgroup);
+    }
     *pid = g_mock.fake_pid;
     return 0;
 }
@@ -206,6 +223,9 @@ static pid_t mock_waitpid(pid_t pid, int* status, int options) {
 
         case SCENARIO_POLL_ERR_WHILE_RUNNING:
         case SCENARIO_OOM_WHILE_RUNNING:
+        case SCENARIO_CANCEL_BEFORE_SPAWN:
+        case SCENARIO_CANCEL_DURING_POLL:
+        case SCENARIO_CANCEL_DEADLINE_DURING_SLEEP:
             if (options & WNOHANG) {
                 return 0; /* Still running. */
             }
@@ -271,6 +291,11 @@ static int mock_poll(struct pollfd* fds, nfds_t nfds, int timeout) {
 
     if (g_mock.scenario == SCENARIO_TIMEOUT_WHILE_RUNNING) {
         g_mock.fake_now_ns += UINT64_C(100000000);
+        return 0;
+    }
+
+    if (g_mock.scenario == SCENARIO_CANCEL_DURING_POLL) {
+        g_mock.canceled = true;
         return 0;
     }
 
@@ -362,13 +387,19 @@ static int count_open_fds(void) {
     return count;
 }
 
-static int32_t invoke_ext(int64_t timeout_ns, int64_t* out_handle) {
+static int32_t invoke_ext_full(uint32_t stdio_flags, int64_t timeout_ns,
+                               uintptr_t cancel_handle, uint64_t cancel_deadline_ns,
+                               int64_t* out_handle) {
     static const uint8_t packed_argv[] = "mock-bin\0";
     return kova_rt_process_run_ext(
         packed_argv, sizeof(packed_argv), 1,
         "", NULL, 0, 0,
-        0u, NULL, 0,
-        65536, timeout_ns, out_handle);
+        stdio_flags, NULL, 0,
+        65536, timeout_ns, cancel_handle, cancel_deadline_ns, out_handle);
+}
+
+static int32_t invoke_ext(int64_t timeout_ns, int64_t* out_handle) {
+    return invoke_ext_full(0u, timeout_ns, 0, 0, out_handle);
 }
 
 int main(void) {
@@ -440,7 +471,10 @@ int main(void) {
         assert(rc == -1);
         assert(handle == 0);
         assert(g_mock.kill_calls == 1);
+        assert(g_mock.last_kill_pid == -g_mock.fake_pid);
         assert(g_mock.last_kill_sig == SIGKILL);
+        assert((g_mock.last_spawn_flags & POSIX_SPAWN_SETPGROUP) != 0);
+        assert(g_mock.last_spawn_pgroup == 0);
         assert(g_mock.waitpid_blocking_calls == 1);
         assert(g_mock.child_reaped);
         assert(count_open_fds() == fds_before);
@@ -485,6 +519,7 @@ int main(void) {
         assert(rc == 0);
         assert(handle != 0);
         assert(g_mock.kill_calls == 1);
+        assert(g_mock.last_kill_pid == -g_mock.fake_pid);
         assert(g_mock.last_kill_sig == SIGKILL);
         assert(g_mock.waitpid_blocking_calls == 0);
         assert(kova_rt_process_result_timed_out(handle) == 1);
@@ -505,6 +540,74 @@ int main(void) {
         assert(g_mock.waitpid_blocking_calls == 1);
         assert(g_mock.child_reaped);
         assert(count_open_fds() == fds_before);
+    }
+
+    /* 10. Pre-canceled before spawn: returns -4 without spawning or leaking fds. */
+    {
+        int fds_before = count_open_fds();
+        mock_reset(SCENARIO_CANCEL_BEFORE_SPAWN);
+        g_mock.canceled = true;
+        int64_t handle = 0;
+        int32_t rc = invoke_ext_full(0u, 0, (uintptr_t)1, 0, &handle);
+        assert(rc == -4);
+        assert(handle == 0);
+        assert(g_mock.spawn_calls == 0);
+        assert(g_mock.kill_calls == 0);
+        assert(count_open_fds() == fds_before);
+    }
+
+    /* 11. Canceled during poll: kills process group, reaps child, returns -4, no fd leak. */
+    {
+        int fds_before = count_open_fds();
+        mock_reset(SCENARIO_CANCEL_DURING_POLL);
+        int64_t handle = 0;
+        int32_t rc = invoke_ext_full(0u, 0, (uintptr_t)1, 0, &handle);
+        assert(rc == -4);
+        assert(handle == 0);
+        assert(g_mock.kill_calls == 1);
+        assert(g_mock.last_kill_pid == -g_mock.fake_pid);
+        assert(g_mock.last_kill_sig == SIGKILL);
+        assert(g_mock.waitpid_blocking_calls == 1);
+        assert(g_mock.child_reaped);
+        assert(count_open_fds() == fds_before);
+    }
+
+    /* 12. Cancel deadline fires during inherited-stdio sleep: kills process group, reaps, returns -4. */
+    {
+        int fds_before = count_open_fds();
+        mock_reset(SCENARIO_CANCEL_DEADLINE_DURING_SLEEP);
+        int64_t handle = 0;
+        uint64_t cancel_dl = g_mock.fake_now_ns + UINT64_C(25000000);
+        int32_t rc = invoke_ext_full(7u, 0, 0, cancel_dl, &handle);
+        assert(rc == -4);
+        assert(handle == 0);
+        assert(g_mock.kill_calls == 1);
+        assert(g_mock.last_kill_pid == -g_mock.fake_pid);
+        assert(g_mock.last_kill_sig == SIGKILL);
+        assert(g_mock.waitpid_blocking_calls == 1);
+        assert(g_mock.child_reaped);
+        assert(count_open_fds() == fds_before);
+    }
+
+    /* 13. kova_rt_proc_append checks addition and multiplication overflow cleanly. */
+    {
+        kova_rt_proc_result_t fake_res;
+        memset(&fake_res, 0, sizeof(fake_res));
+        const uint8_t sample[8] = "abcdefgh";
+        size_t rem = 100;
+        fake_res.lens[0] = SIZE_MAX - 2;
+        fake_res.caps[0] = SIZE_MAX;
+        assert(!kova_rt_proc_append(&fake_res, 0, sample, 4, &rem));
+        assert(fake_res.lens[0] == SIZE_MAX - 2);
+        assert(rem == 100);
+
+        memset(&fake_res, 0, sizeof(fake_res));
+        fake_res.caps[0] = (SIZE_MAX / 2) + 1;
+        fake_res.lens[0] = fake_res.caps[0];
+        rem = 100;
+        assert(!kova_rt_proc_append(&fake_res, 0, sample, 1, &rem));
+        assert(fake_res.lens[0] == fake_res.caps[0]);
+        assert(rem == 100);
     }
 
     printf("POSIX_MOCK_HARNESS_OK\n");
@@ -549,6 +652,30 @@ keel_io_err_t keel_reactor_close_fd(keel_reactor_t* reactor, intptr_t fd) {
 }
 void keel_rt_set_args(int argc, char** argv) { (void)argc; (void)argv; }
 keel_os_thread_id_t keel_os_thread_id(void) { return (keel_os_thread_id_t)0; }
+static _Atomic int g_real_canceled = 0;
+
+bool keel_cancel_is_canceled(const keel_cancel_state_t* cs) {
+    return cs != NULL && atomic_load_explicit(&g_real_canceled, memory_order_acquire) != 0;
+}
+
+uint64_t keel_monotonic_now_ns(void) {
+#if defined(_WIN32)
+    return GetTickCount64() * UINT64_C(1000000);
+#else
+    return kova_rt_proc_now_ns();
+#endif
+}
+
+#if !defined(_WIN32)
+static void* delayed_cancel_thread(void* arg) {
+    (void)arg;
+    struct timespec ts = {0, 150000000};
+    nanosleep(&ts, NULL);
+    atomic_store_explicit(&g_real_canceled, 1, memory_order_release);
+    return NULL;
+}
+#endif
+
 uint32_t kova_debug_publish_image(const char* name, uint64_t base, uint64_t size, uint64_t slide,
                                   const char* build_id, uint32_t flags) {
     (void)name; (void)base; (void)size; (void)slide; (void)build_id; (void)flags;
@@ -628,7 +755,7 @@ int main(int argc, char** argv) {
         int32_t rc = kova_rt_process_run_ext(
             packed, plen, 3, "", NULL, 0, 0,
             8u, payload, payload_len,
-            524288, INT64_C(15000000000), &handle);
+            524288, INT64_C(15000000000), 0, 0, &handle);
         free(payload);
         assert(rc == 0);
         assert(handle != 0);
@@ -651,7 +778,7 @@ int main(int argc, char** argv) {
         int32_t rc = kova_rt_process_run_ext(
             packed, plen, 3, "", NULL, 0, 0,
             8u, payload, payload_len,
-            65536, INT64_C(300000000), &handle);
+            65536, INT64_C(300000000), 0, 0, &handle);
         /* Immediately poison/free payload after return to confirm no lingering writer reference. */
         memset(payload, 0xCC, payload_len);
         free(payload);
@@ -673,7 +800,7 @@ int main(int argc, char** argv) {
         int32_t rc = kova_rt_process_run_ext(
             packed, plen, 3, "", NULL, 0, 0,
             8u, payload, payload_len,
-            65536, INT64_C(10000000000), &handle);
+            65536, INT64_C(10000000000), 0, 0, &handle);
         free(payload);
         assert(rc == 0);
         assert(handle != 0);
@@ -691,7 +818,7 @@ int main(int argc, char** argv) {
         int32_t rc = kova_rt_process_run_ext(
             packed, plen, 3, "", NULL, 0, 0,
             8u, NULL, 0,
-            65536, INT64_C(10000000000), &handle);
+            65536, INT64_C(10000000000), 0, 0, &handle);
         assert(rc == 0);
         assert(handle != 0);
         assert(kova_rt_process_result_exit_code(handle) == 0);
@@ -713,7 +840,7 @@ int main(int argc, char** argv) {
         int32_t rc = kova_rt_process_run_ext(
             packed, plen, 3, "", NULL, 0, 0,
             0u, NULL, 0,
-            1024, INT64_C(10000000000), &handle);
+            1024, INT64_C(10000000000), 0, 0, &handle);
         assert(rc == 0);
         assert(handle != 0);
         assert(kova_rt_process_result_exit_code(handle) == 0);
@@ -730,7 +857,7 @@ int main(int argc, char** argv) {
         int32_t rc = kova_rt_process_run_ext(
             packed, plen, 3, "", NULL, 0, 0,
             0u, NULL, 0,
-            65536, INT64_MAX, &handle);
+            65536, INT64_MAX, 0, 0, &handle);
         assert(rc == 0);
         assert(handle != 0);
         assert(kova_rt_process_result_exit_code(handle) == 0);
@@ -738,6 +865,61 @@ int main(int argc, char** argv) {
         assert(kova_rt_process_result_len(handle, 0) == 14);
         kova_rt_process_result_destroy(handle);
     }
+
+#if !defined(_WIN32)
+    /* 7. sh -c 'sleep 60 &' with timeout returns in finite time. */
+    {
+        uint64_t t0 = kova_rt_proc_now_ns();
+        size_t plen = pack_argv3(packed, "sh", "-c", "sleep 60 &");
+        int64_t handle = 0;
+        int32_t rc = kova_rt_process_run_ext(
+            packed, plen, 3, "", NULL, 0, 0,
+            8u, NULL, 0,
+            65536, INT64_C(200000000), 0, 0, &handle);
+        uint64_t elapsed = kova_rt_proc_now_ns() - t0;
+        assert(rc == 0);
+        assert(handle != 0);
+        assert(kova_rt_process_result_timed_out(handle) == 1);
+        assert(elapsed < UINT64_C(5000000000));
+        kova_rt_process_result_destroy(handle);
+    }
+
+    /* 8. sh -c 'sleep 60 &' with cancellation returns -4 in finite time. */
+    {
+        atomic_store_explicit(&g_real_canceled, 0, memory_order_release);
+        pthread_t tid;
+        assert(pthread_create(&tid, NULL, delayed_cancel_thread, NULL) == 0);
+        uint64_t t0 = kova_rt_proc_now_ns();
+        size_t plen = pack_argv3(packed, "sh", "-c", "sleep 60 &");
+        int64_t handle = 0;
+        int32_t rc = kova_rt_process_run_ext(
+            packed, plen, 3, "", NULL, 0, 0,
+            8u, NULL, 0,
+            65536, INT64_C(30000000000), (uintptr_t)1, 0, &handle);
+        uint64_t elapsed = kova_rt_proc_now_ns() - t0;
+        assert(pthread_join(tid, NULL) == 0);
+        assert(rc == -4);
+        assert(handle == 0);
+        assert(elapsed < UINT64_C(5000000000));
+    }
+
+    /* 9. sh -c 'sleep 60 & wait' with timeout kills entire process group and returns promptly. */
+    {
+        uint64_t t0 = kova_rt_proc_now_ns();
+        size_t plen = pack_argv3(packed, "sh", "-c", "sleep 60 & wait");
+        int64_t handle = 0;
+        int32_t rc = kova_rt_process_run_ext(
+            packed, plen, 3, "", NULL, 0, 0,
+            8u, NULL, 0,
+            65536, INT64_C(200000000), 0, 0, &handle);
+        uint64_t elapsed = kova_rt_proc_now_ns() - t0;
+        assert(rc == 0);
+        assert(handle != 0);
+        assert(kova_rt_process_result_timed_out(handle) == 1);
+        assert(elapsed < UINT64_C(5000000000));
+        kova_rt_process_result_destroy(handle);
+    }
+#endif
 
 #if defined(_WIN32)
     free(py_owned);
@@ -831,6 +1013,9 @@ class R36ProcessExtTests(unittest.TestCase):
         self.assertIn("kova_rt_win_stdin_writer_proc", text)
         self.assertIn("kova_rt_win_stdin_stop_and_join", text)
         self.assertIn("(((uint64_t)timeout_ns + UINT64_C(999999)) / UINT64_C(1000000))", text)
+        self.assertIn("POSIX_SPAWN_SETPGROUP", text)
+        self.assertIn("kill(-child->pid, SIGKILL)", text)
+        self.assertIn("kill(-process->child, SIGKILL)", text)
 
     def test_windows_compiler_command_contract(self) -> None:
         src = self.root / "real_process_harness.c"

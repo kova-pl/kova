@@ -12,6 +12,7 @@
 #include "keel/runtime/rt_debug.h"
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_conc.h"
 #include "rt_atomic.h"
 #include "kova_pal_debug_os.h"
 
@@ -358,12 +359,13 @@ static bool process_start(process_t* process, const char* const argv[], const ch
     sigaddset(&defaults, SIGINT);
     sigaddset(&defaults, SIGTERM);
     sigaddset(&defaults, SIGPIPE);
-    short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+    short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP;
 #if defined(__APPLE__)
     flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
 #endif
     if (posix_spawnattr_setsigmask(&attrs, &unblocked) != 0 ||
         posix_spawnattr_setsigdefault(&attrs, &defaults) != 0 ||
+        posix_spawnattr_setpgroup(&attrs, 0) != 0 ||
         posix_spawnattr_setflags(&attrs, flags) != 0) goto done;
 #if defined(__APPLE__)
     char** env = *_NSGetEnviron();
@@ -443,7 +445,8 @@ static bool process_status(process_t* process, keel_process_output_t* output) {
 }
 
 static void process_terminate(process_t* process) {
-    while (kill(process->child, SIGKILL) < 0 && errno == EINTR) {}
+    if (!process || process->child <= 0) return;
+    while (kill(-process->child, SIGKILL) < 0 && errno == EINTR) {}
 }
 #endif
 
@@ -524,10 +527,20 @@ static bool kova_rt_proc_append(kova_rt_proc_result_t* res, int stream,
                                 size_t* remaining) {
     if (count == 0 || *remaining == 0) return true;
     size_t kept = count < *remaining ? count : *remaining;
+    if (kept > SIZE_MAX - res->lens[stream]) return false;
     size_t needed = res->lens[stream] + kept;
     if (needed > res->caps[stream]) {
-        size_t cap = res->caps[stream] ? res->caps[stream] * 2 : 1024;
-        while (cap < needed) cap *= 2;
+        size_t cap = res->caps[stream];
+        if (cap == 0) {
+            cap = 1024;
+        } else {
+            if (cap > SIZE_MAX / 2) return false;
+            cap *= 2;
+        }
+        while (cap < needed) {
+            if (cap > SIZE_MAX / 2) return false;
+            cap *= 2;
+        }
         uint8_t* grown = realloc(res->streams[stream], cap);
         if (!grown) return false;
         res->streams[stream] = grown;
@@ -537,6 +550,25 @@ static bool kova_rt_proc_append(kova_rt_proc_result_t* res, int stream,
     res->lens[stream] = needed;
     *remaining -= kept;
     return true;
+}
+
+static bool kova_rt_proc_is_canceled(uintptr_t cancel_handle, uint64_t cancel_deadline_ns,
+                                     uint64_t now_ns, uint64_t cmd_deadline_ns) {
+    if (cancel_handle != 0 &&
+        keel_cancel_is_canceled((const keel_cancel_state_t*)cancel_handle)) {
+        return true;
+    }
+    if (cancel_deadline_ns != 0 && now_ns >= cancel_deadline_ns &&
+        (cmd_deadline_ns == 0 || cancel_deadline_ns <= cmd_deadline_ns)) {
+        return true;
+    }
+    return false;
+}
+
+static uint64_t kova_rt_proc_next_deadline(uint64_t a, uint64_t b) {
+    if (a == 0) return b;
+    if (b == 0) return a;
+    return a < b ? a : b;
 }
 
 static bool kova_rt_unpack_strings(const uint8_t* packed, size_t packed_len,
@@ -693,7 +725,26 @@ static bool kova_rt_posix_child_owned(const kova_rt_posix_child_t* child) {
 
 static void kova_rt_posix_child_kill_if_owned(const kova_rt_posix_child_t* child) {
     if (!kova_rt_posix_child_owned(child)) return;
-    while (kill(child->pid, SIGKILL) < 0 && errno == EINTR) {}
+    while (kill(-child->pid, SIGKILL) < 0 && errno == EINTR) {}
+}
+
+static bool kova_rt_posix_check_limits(
+    kova_rt_proc_result_t* res,
+    const kova_rt_posix_child_t* child_state,
+    uintptr_t cancel_handle,
+    uint64_t cancel_deadline_ns,
+    uint64_t deadline,
+    int32_t* status_code) {
+    uint64_t now = (deadline || cancel_deadline_ns) ? kova_rt_proc_now_ns() : 0;
+    if (kova_rt_proc_is_canceled(cancel_handle, cancel_deadline_ns, now, deadline)) {
+        *status_code = -4;
+        return false;
+    }
+    if (deadline && now >= deadline && !res->timed_out) {
+        res->timed_out = 1;
+        kova_rt_posix_child_kill_if_owned(child_state);
+    }
+    return true;
 }
 #else
 typedef struct {
@@ -743,6 +794,7 @@ int32_t kova_rt_process_run_ext(
     uint32_t stdio_flags,
     const uint8_t* stdin_data, size_t stdin_len,
     int64_t max_bytes, int64_t timeout_ns,
+    uintptr_t cancel_handle, uint64_t cancel_deadline_ns,
     int64_t* out_handle) {
     if (!out_handle) return -2;
     *out_handle = 0;
@@ -805,6 +857,11 @@ int32_t kova_rt_process_run_ext(
     wchar_t* environment = env_ops ? child_environment(env_ops) : NULL;
     wchar_t* cwd = (directory && directory[0]) ? process_widen(directory) : NULL;
     wchar_t* executable = malloc(32768 * sizeof(*executable));
+    if (kova_rt_proc_is_canceled(cancel_handle, cancel_deadline_ns,
+                                 cancel_deadline_ns ? keel_monotonic_now_ns() : 0, 0)) {
+        status_code = -4;
+        goto win_done;
+    }
     if (env_ops && !environment) goto win_done;
     if (!line || !program || !executable || ((directory && directory[0]) && !cwd) || wcschr(program, L'"')) goto win_done;
     wchar_t* filename = NULL;
@@ -876,6 +933,12 @@ int32_t kova_rt_process_run_ext(
     uint64_t timeout_ms = timeout_ns > 0
         ? (((uint64_t)timeout_ns + UINT64_C(999999)) / UINT64_C(1000000))
         : 0;
+    uint64_t win_cmd_deadline_ns = 0;
+    if (timeout_ns > 0 && cancel_deadline_ns != 0) {
+        uint64_t mono_start = keel_monotonic_now_ns();
+        win_cmd_deadline_ns = mono_start + (uint64_t)timeout_ns;
+        if (win_cmd_deadline_ns < mono_start) win_cmd_deadline_ns = UINT64_MAX;
+    }
     CloseHandle(info.hThread);
     for (int i = 0; i < 3; ++i) {
         if (own_child_io[i] && child_io[i] != INVALID_HANDLE_VALUE) {
@@ -899,6 +962,12 @@ int32_t kova_rt_process_run_ext(
     }
     uint8_t buf[8192];
     for (;;) {
+        if (kova_rt_proc_is_canceled(cancel_handle, cancel_deadline_ns,
+                                     cancel_deadline_ns ? keel_monotonic_now_ns() : 0,
+                                     win_cmd_deadline_ns)) {
+            status_code = -4;
+            goto win_abort;
+        }
         if (timeout_ms > 0 && !res->timed_out && (GetTickCount64() - start_ms) >= timeout_ms) {
             res->timed_out = 1;
             if (writer_thread) {
@@ -977,6 +1046,11 @@ win_done:
     bool env_ok = true;
     kova_rt_posix_child_t child_state = { -1, false, false, false };
 
+    if (kova_rt_proc_is_canceled(cancel_handle, cancel_deadline_ns,
+                                 cancel_deadline_ns ? kova_rt_proc_now_ns() : 0, 0)) {
+        status_code = -4;
+        goto posix_done;
+    }
     if (stdin_pipe && !kova_rt_make_stdin_pipe(in_pipe)) goto posix_done;
     if (!stdout_inherit && !make_pipe(out_pipes[0], false)) goto posix_done;
     if (!stderr_inherit && !make_pipe(out_pipes[1], false)) goto posix_done;
@@ -1029,12 +1103,13 @@ win_done:
     sigaddset(&defaults, SIGINT);
     sigaddset(&defaults, SIGTERM);
     sigaddset(&defaults, SIGPIPE);
-    short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+    short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP;
 #if defined(__APPLE__)
     flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
 #endif
     if (posix_spawnattr_setsigmask(&attrs, &unblocked) != 0 ||
         posix_spawnattr_setsigdefault(&attrs, &defaults) != 0 ||
+        posix_spawnattr_setpgroup(&attrs, 0) != 0 ||
         posix_spawnattr_setflags(&attrs, flags) != 0) goto posix_done;
 
     char** env = kova_rt_build_posix_env(env_ops, &env_ok);
@@ -1067,10 +1142,9 @@ win_done:
     uint8_t buf[8192];
 
     for (;;) {
-        uint64_t now = deadline ? kova_rt_proc_now_ns() : 0;
-        if (deadline && now >= deadline && !res->timed_out) {
-            res->timed_out = 1;
-            kova_rt_posix_child_kill_if_owned(&child_state);
+        if (!kova_rt_posix_check_limits(res, &child_state, cancel_handle, cancel_deadline_ns,
+                                        deadline, &status_code)) {
+            goto posix_done;
         }
 
         if (kova_rt_posix_child_owned(&child_state)) {
@@ -1126,32 +1200,70 @@ win_done:
 
         if (nfds == 0) {
             /* Waiting for child with inherited stdio. */
-            struct timespec nap = {0, 2000000};
-            nanosleep(&nap, NULL);
+            if (!kova_rt_posix_check_limits(res, &child_state, cancel_handle, cancel_deadline_ns,
+                                            deadline, &status_code)) {
+                goto posix_done;
+            }
+            uint64_t sleep_ns = UINT64_C(2000000);
+            uint64_t next_dl = kova_rt_proc_next_deadline(res->timed_out ? 0 : deadline,
+                                                          cancel_deadline_ns);
+            if (next_dl) {
+                uint64_t cur = kova_rt_proc_now_ns();
+                if (cur >= next_dl) {
+                    sleep_ns = 0;
+                } else if (next_dl - cur < sleep_ns) {
+                    sleep_ns = next_dl - cur;
+                }
+            }
+            if (sleep_ns > 0) {
+                struct timespec nap = {0, (long)sleep_ns};
+                nanosleep(&nap, NULL);
+            }
+            if (!kova_rt_posix_check_limits(res, &child_state, cancel_handle, cancel_deadline_ns,
+                                            deadline, &status_code)) {
+                goto posix_done;
+            }
             continue;
         }
 
+        if (!kova_rt_posix_check_limits(res, &child_state, cancel_handle, cancel_deadline_ns,
+                                        deadline, &status_code)) {
+            goto posix_done;
+        }
+
         int wait_ms = 20;
-        if (deadline && !res->timed_out) {
+        uint64_t next_dl = kova_rt_proc_next_deadline(res->timed_out ? 0 : deadline,
+                                                      cancel_deadline_ns);
+        if (next_dl) {
             uint64_t cur = kova_rt_proc_now_ns();
-            if (cur >= deadline) {
+            if (cur >= next_dl) {
                 wait_ms = 0;
             } else {
-                uint64_t rem_ms = (deadline - cur + 999999) / 1000000;
+                uint64_t rem_ms = (next_dl - cur + 999999) / 1000000;
                 if (rem_ms < (uint64_t)wait_ms) wait_ms = (int)rem_ms;
             }
         }
 
         int prc = poll(pfds, nfds, wait_ms);
+        if (!kova_rt_posix_check_limits(res, &child_state, cancel_handle, cancel_deadline_ns,
+                                        deadline, &status_code)) {
+            goto posix_done;
+        }
         if (prc < 0 && errno != EINTR) goto posix_done;
         if (prc <= 0) continue;
 
         for (nfds_t k = 0; k < nfds; ++k) {
             if (pfds[k].revents == 0) continue;
+            if (!kova_rt_posix_check_limits(res, &child_state, cancel_handle, cancel_deadline_ns,
+                                            deadline, &status_code)) {
+                goto posix_done;
+            }
             if (pmap[k] == 2) {
-                if (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                    close(in_pipe[1]);
-                    in_pipe[1] = -1;
+                if (res->timed_out || (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    if (in_pipe[1] >= 0) {
+                        close(in_pipe[1]);
+                        in_pipe[1] = -1;
+                    }
                 } else if (pfds[k].revents & POLLOUT) {
                     ssize_t n = kova_rt_write_stdin(in_pipe[1], stdin_data + stdin_written,
                                                     stdin_len - stdin_written);
@@ -1175,6 +1287,10 @@ win_done:
                     close(out_pipes[s][0]);
                     out_pipes[s][0] = -1;
                 }
+            }
+            if (!kova_rt_posix_check_limits(res, &child_state, cancel_handle, cancel_deadline_ns,
+                                            deadline, &status_code)) {
+                goto posix_done;
             }
         }
     }
