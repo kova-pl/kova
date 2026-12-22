@@ -101,6 +101,13 @@ fn main() -> i64 {
         }
         for name, source in cases.items():
             with self.subTest(name=name):
+                if name in {"decrement_nonnegative", "nested_slice_mutation"}:
+                    with tempfile.TemporaryDirectory(prefix="kova-rfc04-ir-negative-") as directory:
+                        work = Path(directory)
+                        entry = work / "main.kova"
+                        entry.write_text(source, encoding="utf-8")
+                        ir = self.run_kova(work, "check", "--opt=0", "--emit-llvm", entry).stdout
+                        self.assertIn("@keel_trap_with_kind(i32 2", ir)
                 result = self.build_and_run(source)
                 self.assertNotEqual(result.returncode, 0)
 
