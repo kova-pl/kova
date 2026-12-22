@@ -367,7 +367,10 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             target_compile_options(keel_bootstrap_wait_core PRIVATE /experimental:c11atomics)
         endif()
     endif()
-    add_executable(kova-seed-boot bootstrap/boot_from_bc.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
+    add_executable(kova-seed-boot bootstrap/boot_from_bc.c
+        bootstrap/seed_hooks/kova_sl_arm_comutex_uninterruptible.c
+        bootstrap/seed_hooks/kova_sl_arm_semaphore_uninterruptible.c
+        $<TARGET_OBJECTS:keel_seed_wait_stubs>
         ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
         ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs} ${_keel_seed_io_inputs}
         ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs})
