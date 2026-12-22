@@ -47,7 +47,6 @@ inline constexpr uint32_t CBPIR_SECTION_STRIDES[CBPIR_SECTION_COUNT] = {
 // ---------------------------------------------------------------------------
 // Module Flags (CbpirHeader::module_flags)
 // ---------------------------------------------------------------------------
-inline constexpr uint32_t CBPIR_MOD_CLEANUP_PUSH_COMPAT = 1u << 0;
 inline constexpr uint32_t CBPIR_MOD_HAS_TLS             = 1u << 1;
 inline constexpr uint32_t CBPIR_MOD_HAS_CORO            = 1u << 2;
 inline constexpr uint32_t CBPIR_MOD_HAS_BLAKE3          = 1u << 3;

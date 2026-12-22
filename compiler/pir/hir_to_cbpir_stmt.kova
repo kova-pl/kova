@@ -558,6 +558,7 @@ pub fn h2c_find_drop_fn(ctx: H2cCtx, hir_ty: u32) -> u32 {
                     let mf = ctx.hir.funcs.index_get(hir_i64(mfid))
                     if !(mf.is_generic && mf.type_param_len > 0) &&
                         ctx.hir.pool.sym_text(mf.name_sym) == "drop" &&
+                        h2c_is_drop_method_func(ctx, hir_i64(mfid)) &&
                         hir_i64(mfid) < ctx.fn_map.len() {
                         return ctx.fn_map.index_get(hir_i64(mfid))
                     }
@@ -575,10 +576,12 @@ pub fn h2c_find_drop_fn(ctx: H2cCtx, hir_ty: u32) -> u32 {
         if !(f.is_generic && f.type_param_len > 0) && f.owner_type_id != HIR_NONE && f.param_len == 1 {
             let fname = ctx.hir.pool.sym_text(f.name_sym)
             if fname == "drop" || starts_with(fname, "drop$m$") || contains(fname, ".drop$m$") {
-                if f.owner_type_id == hir_ty {
+                if h2c_has_drop_impl_for_type(ctx, f.owner_type_id, hir_ty) &&
+                    h2c_is_drop_method_func(ctx, fi) && f.owner_type_id == hir_ty {
                     return ctx.fn_map.index_get(fi)
                 }
-                if compat_hit == CBPIR_NONE && ctx.hir.pool.types_compatible(f.owner_type_id, hir_ty) {
+                if h2c_has_drop_impl_for_type(ctx, f.owner_type_id, hir_ty) &&
+                    h2c_is_drop_method_func(ctx, fi) && compat_hit == CBPIR_NONE && ctx.hir.pool.types_compatible(f.owner_type_id, hir_ty) {
                     compat_hit = ctx.fn_map.index_get(fi)
                 }
             }
@@ -586,6 +589,21 @@ pub fn h2c_find_drop_fn(ctx: H2cCtx, hir_ty: u32) -> u32 {
         fi += 1
     }
     return compat_hit
+}
+
+fn h2c_has_drop_impl_for_type(ctx: H2cCtx, owner_ty: u32, hir_ty: u32) -> bool {
+    let mut i: i64 = 0
+    while i < ctx.hir.impls.len() {
+        let im = ctx.hir.impls.index_get(i)
+        let tname = ctx.hir.pool.sym_text(im.trait_sym)
+        if (tname == "Drop" || tname == "std.prelude.Drop") &&
+            (im.target_type_id == owner_ty || ctx.hir.pool.types_compatible(im.target_type_id, owner_ty)) &&
+            (im.target_type_id == hir_ty || ctx.hir.pool.types_compatible(im.target_type_id, hir_ty)) {
+            return true
+        }
+        i += 1
+    }
+    return false
 }
 
 fn h2c_emit_guarded_drop_branch(mut ctx: H2cCtx, mut pb: PodBuilder, df_sym: u32,
@@ -1517,6 +1535,13 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             place_tag = CBPIR_XTAG_SYM
             place_val = sr.0
             pb = sr.1
+        } else if lhs_row.kind == HIR_EXPR_GLOBAL {
+            place_tag = CBPIR_XTAG_SYM
+            if lhs_row.data0 == HIR_NONE || hir_i64(lhs_row.data0) >= ctx.hir.globals.len() {
+                return Err("hir_to_cbpir: global assignment target out of range")
+            }
+            let g = ctx.hir.globals.index_get(hir_i64(lhs_row.data0))
+            place_val = ctx.pool.intern_sym(ctx.hir.pool.sym_text(g.name_sym))?
         } else {
             let r_lhs = pb.invoke_lower_expr(mut ctx, st.data1)?
             place_tag = CBPIR_XTAG_VALUE

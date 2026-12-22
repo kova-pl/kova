@@ -19,7 +19,7 @@ fn caller() -> i64 {{ return middle[i64](7) }}
 """)
     args = ["check", "--format=json", source]
     if emit_kir:
-        args.append("--emit-kir=phase_pipeline.kir")
+        args.append("--emit-cbpir=phase_pipeline.kir")
     result = kova.run(*args, status=1 if allocates else 0)
     report = json.loads(result.stdout)
     diagnostics = report["targets"][0]["diagnostics"] if "targets" in report else report["diagnostics"]

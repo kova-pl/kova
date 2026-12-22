@@ -405,7 +405,7 @@ class ManifestTests(unittest.TestCase):
             "{root}/bin/kova.pdb",
             "{root}/lib/libkeel_llvm_bridge.a",
             "{root}/lib/runtime.bc",
-            "{root}/bootstrap/boot_from_kir.c",
+            "{root}/bootstrap/boot_from_bc.c",
         ):
             with self.subTest(member=bad_member):
                 self.reset(extra={bad_member: b"forbidden"})

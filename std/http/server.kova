@@ -240,6 +240,7 @@ pub struct RequestScope {
 pub type HttpServeHandler[Ctx] = fn(HttpRequest, Ctx, RequestScope) -> Result[HttpResponse, HttpErr]
 
 pub trait HttpPeerHandler {
+    @no_suspend
     fn handle(self, move request: HttpRequest, scope: RequestScope) -> Result[HttpResponse, HttpErr]
 }
 
@@ -264,21 +265,21 @@ fn http_handshake_config(mut config: TlsServerConfig, timeout_ns: u64) -> TlsSer
 
 fn http_dispatch[H: HttpPeerHandler + Send + Sync](manager: TaskMgr, move request: HttpRequest, trace: Option[HttpTraceContext],
     handler: H) -> HttpResponse {
-    // The scoped callbacks are copyable. Transfer the request exactly once.
-    let pending = LockSlot[Option[HttpRequest]].new(Some(move request))
-    defer pending.destroy()
-    return http_with_trace[HttpResponse](trace, || {
-        return scope[HttpResponse](manager, Deadline.none(), |children: TaskScope| {
-            let Some(move incoming) = pending.replace(None) else {
-                return HttpResponse.internal_error("request already dispatched")
-            }
-            return handler.handle(move incoming, RequestScope { tasks: children, trace: trace }) catch {
-                HttpResponse.internal_error("Internal Server Error")
-            }
-        }) catch { HttpResponse.internal_error("Internal Server Error") }
-    })
+    let children = TaskScope.new(manager, Deadline.none())
+    let Some(incoming) = Some(move request) else {
+        children.destroy()
+        return HttpResponse.internal_error("request already dispatched")
+    }
+    let result = handler.handle(move incoming, RequestScope { tasks: children, trace: trace }) catch {
+        return HttpResponse.internal_error("Internal Server Error")
+    }
+    children.join() catch {
+        children.destroy()
+        return HttpResponse.internal_error("Internal Server Error")
+    }
+    children.destroy()
+    return result catch { HttpResponse.internal_error("Internal Server Error") }
 }
-
 fn http_serve_exchange[H: HttpPeerHandler + Send + Sync](mut conn: HttpKeepAliveConn, manager: TaskMgr, handler: H) -> bool {
     let limit = conn.socket.limits.body_bytes
     if limit < 0 { return false }
@@ -423,16 +424,16 @@ fn http_trace_state(trace: HttpTraceContext) -> String {
     return match trace.state { Some(value) => format_tracestate(value), None => "" }
 }
 
-fn http_with_trace[T](trace: Option[HttpTraceContext], body: fn() -> T) -> T {
+fn http_with_trace[T](trace: Option[HttpTraceContext], body: @no_suspend fn() -> T) -> T {
     let Some(ctx) = trace else { return body() }
     let wire = format_traceparent(ctx.parent) catch { return body() }
     let fields = LogFields.empty().str("tracestate", http_trace_state(ctx))
         .str("trace_flags", http_slice(wire, 53, 55))
-    return trace_id().with[T](http_slice(wire, 3, 35), || {
-        return span_id().with[T](http_slice(wire, 36, 52), || {
-            return with_log_fields[T](fields, body)
-        })
-    })
+    let trace_binding = trace_id().__push(http_slice(wire, 3, 35))
+    let span_binding = span_id().__push(http_slice(wire, 36, 52))
+    defer span_id().__pop(span_binding)
+    defer trace_id().__pop(trace_binding)
+    return with_log_fields[T](fields, body)
 }
 
 fn http_trace_request_headers(headers: String) -> String {

@@ -140,7 +140,7 @@ keel_llvm_release_check_static(lldCommon)
         # Model the root's response extraction and Stage-1 self-link with real
         # native archives. Only the Stage-1 entry references stage1_only.c.
         (self.source / "bootstrap").mkdir()
-        (self.source / "bootstrap/boot_from_kir.c").write_text(
+        (self.source / "bootstrap/boot_from_bc.c").write_text(
             "int host(void); int wasm(void); int main(void) { return host() + wasm(); }\n")
         (self.source / "stage1.c").write_text(
             "int host(void); int wasm(void); int stage1_only(void);\n"
@@ -184,7 +184,7 @@ llvm_map_components_to_libnames(root_libraries core ${{KEEL_LLVM_TARGETS}})
 if(NOT KEEL_LLVM_TARGETS STREQUAL families)
     message(FATAL_ERROR "Release cache was not replaced before the root mapping")
 endif()
-add_executable(kova-seed-boot bootstrap/boot_from_kir.c)
+add_executable(kova-seed-boot bootstrap/boot_from_bc.c)
 target_link_libraries(kova-seed-boot PRIVATE keel_llvm_bridge)
 set(_keel_backend_rsp "${{CMAKE_BINARY_DIR}}/keel_backend_libs.rsp")
 set(_keel_stage1_exe "${{CMAKE_BINARY_DIR}}/stage1-bin/kova${{CMAKE_EXECUTABLE_SUFFIX}}")

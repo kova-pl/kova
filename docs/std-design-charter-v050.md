@@ -9,21 +9,21 @@ Target APIs below are migration requirements, not claims of B0 availability.
 
 [The manifest](../contracts/std_core_manifest.json) tracks the live tree.
 Its schema-1 tier and target_repo describe older extraction plans. Project
-the 61 package keys through the moves
+the 60 package keys through the moves
 below before comparing the freeze. Internal visibility always takes precedence.
 
 | Tier | Count | Cutover imports |
 | --- | ---: | --- |
 | TIER1_FREEZE | 24 | std.bytes, std.collections, std.encoding, std.err, std.ffi, std.fmt, std.fs, std.hash, std.io, std.iter, std.json, std.math, std.mem, std.net, std.os, std.path, std.process, std.rand, std.regex, std.sync, std.task, std.text, std.time, std.url |
 | STD_EXPERIMENTAL | 15 | std.alloc, std.cli, std.compress, std.crypto, std.dev, std.http, std.meta, std.obs, std.serde, std.signal, std.testing, std.tls, std.unicode, std.uuid, std.validate |
-| MOVE_TO_X | 18 | x.archive, x.cache, x.config, x.config_core, x.csv, x.decimal, x.diag, x.dotenv, x.fs, x.otel, x.resilience, x.schema, x.semver, x.tls, x.toml, x.ui, x.validate, x.yaml |
+| MOVE_TO_X | 18 | x.archive, x.cache, x.config, x.config_core, x.csv, x.decimal, x.diag, x.dotenv, x.fs, x.otel, x.resilience, x.schema, x.semver, x.tls, x.toml, x.validate, x.yaml |
 | INTERNAL_ONLY | 4 | std.sys, std.contracts, std.internal, std.recipes |
 
 - Core public contracts stay compatible through 0.5.x. Isolate unstable
   items such as advanced memory managers and reactors with item-level
   `@experimental`. Package-level `@experimental` marks the second tier.
   Surface W0113 on import and show the opt-in and reason in discovery.
-- Ship all 18 extensions in this repository for offline use. The dotenv,
+- Ship all 17 extensions in this repository for offline use. The dotenv,
   TOML and YAML codecs share values and binding through `x.config_core`.
   `x.config.layers` composes these codecs. They must not import `x.config`
   or its submodules. This removes ADR-R08 SCC B. The current manifest records

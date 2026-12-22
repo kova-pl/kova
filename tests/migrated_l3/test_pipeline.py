@@ -125,7 +125,7 @@ class Case(unittest.TestCase):
         binary = self.work / f'{path.stem}{SUFFIX}'
         objects = self.work / f"{path.stem}-{path.suffix.lstrip('.') or 'src'}.o"
         kir = self.work / f'{path.stem}.kir'
-        result = self.ok(['build', path, '-o', binary, f'--keep-obj={objects}', f'--emit-kir={kir}'], env=env, cwd=cwd)
+        result = self.ok(['build', path, '-o', binary, f'--keep-obj={objects}', f'--emit-cbpir={kir}'], env=env, cwd=cwd)
         self.assertIsFile(binary)
         self.assertIsFile(objects)
         self.assertIsFile(kir)
@@ -188,7 +188,7 @@ class PhaseEvidenceTests(Case):
         binary = self.work / 'parse-bin'
         objects = self.work / 'parse.o'
         kir = self.work / 'parse.kir'
-        result = self.invoke(['build', source, '-o', binary, f'--keep-obj={objects}', f'--emit-kir={kir}'])
+        result = self.invoke(['build', source, '-o', binary, f'--keep-obj={objects}', f'--emit-cbpir={kir}'])
         self.assertEqual(result.returncode, 1)
         self.assertRegex(result.stderr, 'parse\\.kova:2:1: error\\[E0101\\]')
         self.assertFalse(binary.exists())

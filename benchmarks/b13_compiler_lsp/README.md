@@ -12,7 +12,7 @@ file. Full mode then compiles the complete self-hosted compiler entry,
 ```sh
 kova build compiler/kova_s1.kova \
   -o <tmp>/kova-stage1 \
-  --emit-kir=<tmp>/stage1.kir \
+  --emit-cbpir=<tmp>/stage1.kir \
   --keep-obj=<tmp>/stage1.o \
   --release --self-link --timings --format=json
 ```

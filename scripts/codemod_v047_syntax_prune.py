@@ -19,7 +19,7 @@ from pathlib import Path
 import re
 import sys
 
-from migrate_v042_syntax import (IDENT, NUMBER, OPERATORS, TAGS, ReviewRequired,
+from migration_lexer import (IDENT, NUMBER, OPERATORS, TAGS, ReviewRequired,
                                  comment_end, quoted_end)
 
 RULES = ('len_property', 'extern_c', 'string_type', 'pointer', 'ownership',

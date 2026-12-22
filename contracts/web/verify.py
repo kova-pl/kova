@@ -36,7 +36,7 @@ STD_SUPPORTED = {
     "std.uuid",
     "std.hash",
 }
-STD_ADAPTER = {"std.time.monotonic", "std.rand.seeded", "std.web.host"}
+STD_ADAPTER = {"std.time.monotonic", "std.rand.seeded"}
 
 
 def validate_module_case(case: dict) -> tuple[bool, str | None]:

@@ -32,7 +32,6 @@ bash scripts/verify_bootstrap.sh "$PWD/build"
 python3 scripts/verify_stage2_no_stage0.py --rsp build/keel_backend_libs.rsp --build-dir build build/kova-stage2 build/kova-stage3
 python3 tests/tooling/test_v051_bootstrap_api.py build
 KOVA_BIN="$PWD/build/kova" python3 -m pytest -q tests/cli/test_v051_capture.py
-bash experiments/compiler-rewrite/accept.sh
 python3 tests/v051_baseline/run.py build/kova --report build/m0d.json
 ```
 
@@ -72,7 +71,6 @@ a8d028f01 通过正式固定点与 Stage-0 排除检查。17 组实验、7 个�
 2. [作用域读借用](../../tests/cli/test_scoped_task_loans.py)要求作用域外具名不可变固定数组，直接取得一个不可变切片，再用 scope 回调收到的原始 group 提交子任务。改成 pool.spawn、别名接收者、可变数组、混合来源或含内层引用的切片均不获授权。复杂数据先显式取得所有权。超时或发起取消本身都不能解除借用。
 3. TaskMgr.spawn 的 move 提交在调用时移交。拒收路径负责清理，未启动的任务不执行任务体及其 defer。需要保留所有权时先取得许可，销毁前由调用方解决未消费许可。TaskScope 和 LimitMgr 对无法证明的独占移交仍拒绝。工作线程不能等待自身排空，管理器由外部所有者收尾。
 4. 普通 `dyn Reader` 形参借用，`move` 形参消费。拥有型值要先命名再投影或解构，动态析构须证明不会挂起。无析构的共享接口可显式声明 NoDrop，不能凭当前可见的提供者推导。见[所有权用例](../../tests/v051_baseline/dyn_ownership.py)和[跨包客户端](../../tests/cli/test_v051_dyn_clients.py)。
-5. [UI Controller](../../x/ui/owner/owner.kova) 按业务 key 单写，挂载身份由 EntityStore 分配。同步段内借用，后台只接收允许移交的工作、版本和回包通道。关闭时拒绝新请求，泵推进排空及延迟回收。回调返回后再次比对版本，旧回包、半条消息与失败重绑不能覆盖新状态。见[原生与变异测试](../../tests/v051_owner/run.py)。
 
 ### 不能由这批证据推出的结论
 
@@ -124,7 +122,6 @@ ref=$(mktemp -d "$PWD/build/reference.XXXXXXXX")
 git archive 813560b77 compiler | tar -x -C "$ref"
 export KOVA_REFERENCE="$ref/compiler" KOVA_BIN="$PWD/build/kova" PYTHONPATH="$PWD/tests/cli:$PWD"
 for group in m1 m23 m456 m789 runtime; do
-    uv run --no-project --with pytest bash "experiments/compiler-rewrite/accept-$group.sh"
 done
 uv run --no-project --with pytest python -m pytest -q tests/cli/test_v051_capture.py
 export KOVA_BIN="$PWD/build/kova-stage2" KOVA="$PWD/build/kova-stage2"

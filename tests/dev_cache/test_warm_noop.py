@@ -266,7 +266,7 @@ def exercise(compiler: Path, root: Path, *, verified_pir: bool = False) -> None:
     miss(build())
 
     kir = root / "program.kir"
-    miss(build(f"--emit-kir={kir}"))
+    miss(build(f"--emit-cbpir={kir}"))
     assert kir.stat().st_size > 0
     # Timing flags are keyed and the two existing JSON formats remain valid.
     schema = build(timing_options=("--timings", "--json"))

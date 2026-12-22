@@ -168,7 +168,7 @@ fn main() -> i64 {
             kir = source.with_suffix(".kir")
             output = Path(directory, "sample.exe")
             source.write_text(program)
-            result = subprocess.run([COMPILER, "build", source, "--emit-kir", kir, "--emit-llvm",
+            result = subprocess.run([COMPILER, "build", source, "--emit-cbpir", kir, "--emit-llvm",
                                      "--opt=0", "-o", output], timeout=240, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("FN add.$mut void $scoped_mut.left:ptr_mut:i64 $scoped_mut.right:ptr_mut:i64 delta:i64\n",

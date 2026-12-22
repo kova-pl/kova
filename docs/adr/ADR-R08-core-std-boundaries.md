@@ -61,7 +61,6 @@ audit note. The inventory is exact for this commit:
 The 54 `std/` packages comprise 53 directories plus the legacy root module
 `std/std_test.kova`. Non-Keel assets under `std/` are not part of the Keel
 package graph: 20 README/contract/attribute files, two Unicode generator
-scripts, six `std.wasm` loader `.mjs` files, and three `std.web` `.mjs` files
 (36 non-Keel files total). `x/` contains exactly `x.toml` and `x.yaml`, one
 Keel file each.
 
@@ -138,14 +137,9 @@ is in the 21-package transitive closure.
 
 | Package | Files / LOC | Actual package dependencies | Target repository | Cost / default | Admission or rejection rationale |
 | :--- | ---: | :--- | :--- | :--- | :--- |
-| `std.config` | 2 / 1,158 | `std.diag`, `std.dotenv`, `std.json`, `std.meta`, `std.text`, `std.time`, `x.toml`, `x.yaml` | `kova-pl/data` | Optional package; no compiler cost | Generic layering is useful, but the format adapters belong outside core. SCC B must be broken first. |
-| `std.csv` | 1 / 1,357 | `std.collections`, `std.config`, `std.diag`, `std.fmt`, `std.internal`, `std.json`, `std.meta` | `kova-pl/data` | Optional; no compiler cost | Tabular data is ecosystem functionality. Remove the config edge by taking options explicitly. |
-| `std.dotenv` | 1 / 836 | `std.config`, `std.diag`, `std.fmt`, `std.internal`, `std.os` | `kova-pl/data` | Optional; no compiler cost | A file-format adapter, not a language primitive. Move with the config bundle after SCC B is inverted. |
 | `std.hash` | 3 / 824 | `std.encoding` | `kova-pl/data` | Optional; no compiler cost | CRC/xxHash are data-integrity utilities. SQL needs only `std.hash.crc`; keep the `std.crypto` core hash APIs separate. |
 | `std.schema` | 9 / 3,125 | `std.collections`, `std.fmt`, `std.internal`, `std.json`, `std.regex`, `std.text` | `kova-pl/data` | Optional; no compiler cost | JSON Schema is a data-domain package. It depends on regex and private internal ABI, so audit both before extraction. |
 | `std.sql` | 6 / 2,380 | `std.bytes`, `std.collections`, `std.encoding`, `std.fs`, `std.hash`, `std.internal`, `std.mem`, `std.text` | `kova-pl/data` | Optional; no compiler cost | Storage/engine and platform file bindings are ecosystem data infrastructure. `std.hash` is only needed for CRC. |
-| `x.toml` | 1 / 2,379 | `std.config`, `std.diag`, `std.fmt`, `std.internal`, `std.json`, `std.meta`, `std.time` | `kova-pl/data` | Optional; no compiler cost | Pure format codec. Its reverse edge into `std.config` is the second half of SCC B. |
-| `x.yaml` | 1 / 2,973 | `std.config`, `std.diag`, `std.fmt`, `std.internal`, `std.json` | `kova-pl/data` | Optional; no compiler cost | Pure format codec with bounded expansion/alias policy. Move with TOML only after SCC B is inverted. |
 
 ### `extract_r10`: extended std and protocol layer
 
@@ -154,7 +148,6 @@ is in the 21-package transitive closure.
 | `std.archive` | 6 / 1,568 | `std.bytes`, `std.fmt`, `std.text` | `kova-pl/data` | Optional; no compiler cost | Tar/PAX is a data-format implementation with zero extern bindings and no compiler callers. |
 | `std.cache` | 5 / 1,063 | `std.collections`, `std.internal`, `std.json`, `std.sync`, `std.task` | `kova-pl/extras` | Optional; no compiler cost | S3-FIFO is a service utility. It must lose the opaque import and direct runtime bindings before extraction. |
 | `std.compress` | 23 / 13,368 | `std.bytes`, `std.collections`, `std.encoding`, `std.fmt`, `std.io`, `std.mem`, `std.text` | `kova-pl/data` | Optional; one compiler file imports `types` + `lz4` | The #334 leaf import already decouples compiler symbols. Keep a minimal LZ4 block codec in core or move it to a compiler-internal module before the full codec suite leaves. |
-| `std.extract` | 1 / 116 | — | `kova-pl/data` | Optional; no compiler cost | Bitpack readers are specialized data decoding. Pure Kova, no compiler callers. |
 | `std.http` | 22 / 4,967 | `std.bytes`, `std.collections`, `std.encoding`, `std.fmt`, `std.internal`, `std.mem`, `std.net`, `std.resilience`, `std.sync`, `std.task`, `std.text`, `std.tls` | `kova-pl/net` | Optional; no compiler cost | HTTP/WebSocket is a protocol layer, not a bootstrap primitive. `server.kova` has direct opaque debt; `wire.kova` uses the type implicitly through its sibling and needs an explicit-import cleanup. |
 | `std.regex` | 3 / 865 | `std.collections`, `std.internal` | `kova-pl/text` | Optional; no compiler cost | Regex engines are text-domain features. Remove it from the Wasm base list; schema keeps the dependency until its own extraction. |
 | `std.resilience` | 1 / 201 | `std.cache`, `std.task` | `kova-pl/extras` | Optional; no compiler cost | Token buckets and retry policy are service middleware. Extract after cache; HTTP currently imports it. |
@@ -170,15 +163,12 @@ is in the 21-package transitive closure.
 | `std.cli` | 13 / 3,606 | `std.bytes`, `std.collections`, `std.fmt`, `std.internal`, `std.text` | `kova-pl/extras` | R13 | Optional SDK; no compiler cost | Keep developer-tooling coordination in R13. First remove the `std.diag -> std.cli` edge or move its ANSI helper. |
 | `std.mcp` | 5 / 1,460 | `std.bytes`, `std.collections`, `std.fs`, `std.io`, `std.json`, `std.mem`, `std.path`, `std.process`, `std.text` | `kova-pl/extras` | R13 | Optional SDK; no compiler cost | MCP is an editor/agent integration surface. It has a direct runtime-stdio binding to audit before release. |
 | `std.std_test` | 1 / 79 | — | `kova-pl/kova` | R08 | Legacy shim; zero cost | Fold into `std.testing` or remove after the compatibility window; it stays classified so a silent orphan cannot appear. |
-| `std.wasm` | 0 / 0 | JS loader assets; `std.web` ESM runtime | `kova-pl/kova` | R13 | SDK assets; zero compiler cost | Six loader `.mjs` files and no Keel package module. Keep under SDK governance; do not model it as a core Keel package. |
-| `std.web` | 0 / 0 | Three ESM runtime/sidecar files | `kova-pl/kova` | R13 | SDK assets; zero compiler cost | The `std.wasm` loaders import `std/web` ESM assets relatively. This is a documented SDK edge, not a Keel package SCC. |
 
 ### Cost summary
 
 Core is 32 top-level packages and 113 Keel files. R09 is 8 packages and 24
 files (22 under `std/`, 2 under `x/`). R10 is 11 packages and 70 files.
 Optional SDK is 5 packages and 19 files (including the root `std_test.kova`;
-`std.wasm` and `std.web` have no Keel files). The classification total is 56
 packages and 226 Keel files, exactly matching the live tree. The migration
 target is to remove 24 packages and 113 Keel files from the bootstrap-bound
 core surface while retaining compiler-required leaves.
@@ -199,23 +189,16 @@ collection mutex/queue adapters into `std.collections.sync_adapter`) so the
 public containers do not need the full synchronization package. No extraction
 PR may add a fourth member to this SCC.
 
-### SCC B: `std.config <-> std.dotenv <-> x.toml <-> x.yaml`
 
-This is the hard pre-R09 blocker. `std.config.layers` imports dotenv, TOML, and
-YAML adapters; `std.dotenv` imports `std.config` to produce `ConfigLayer`; and
-`x.toml` / `x.yaml` import `std.config` for `ConfigLayer`, `ConfigValue`,
 `load`, and `resolve`. Moving any one package alone creates a compiler-visible
 external-repo cycle or a dangling core dependency.
 
 Resolution (required before any R09 extraction):
 
 1. Define a format-neutral `ConfigSource`/`ConfigLayer` contract in core
-   `std.config` with no imports of dotenv, TOML, or YAML.
 2. Move format adapters (`config_load_toml`, `config_load_yaml`,
-   `config_load_dotenv`) out of `std.config.layers` into the corresponding
    ecosystem packages or a neutral `kova-pl/data` adapter package.
 3. Have `x.toml` and `x.yaml` consume only the public core contract; never
-   import back into `x.toml`/`x.yaml` from `std.config`.
 4. Move `std.dotenv`, `x.toml`, and `x.yaml` together in one R09 extraction
    train, with a deprecation re-export window.
 5. Delete SCC B from `known_scc_cycles` in the manifest in the same PR that
@@ -313,7 +296,6 @@ is architecture debt, not the admission source of truth.
 - **Target repositories**: `kova-pl/kova` owns core; `kova-pl/data` owns R09
   data/config; `kova-pl/text` owns regex/URL/Unicode extensions;
   `kova-pl/net` owns HTTP/protocols; `kova-pl/extras` owns service/tooling
-  utilities. The optional SDK (`std.wasm` and `std.web`) remains a
   `kova-pl/kova` asset owned by R13.
 - **Offline/vendor**: every extracted package ships a `kova.mod` with exact
   version bounds and a lockfile-compatible dependency graph. `kova fetch

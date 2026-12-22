@@ -419,7 +419,7 @@ def cache_self_test(kova: str, packages: int = 12) -> list[str]:
             if collect_kir:
                 counter += 1
                 name = f"kir-{counter:02d}.kir"
-                extra_args.append(f"--emit-kir={workspace / name}")
+                extra_args.append(f"--emit-cbpir={workspace / name}")
             _, timings = run_build(
                 kova_path or kova, workspace, output, cache_dir or cache,
                 env_extra=env_extra, extra_args=extra_args,

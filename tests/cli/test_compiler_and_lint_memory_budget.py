@@ -161,11 +161,11 @@ pub fn main() -> i64 { return formula[i64](4) - 12 }
 """, encoding="utf-8")
         self.env["KEEL_KIR_LOCS"] = "2"
         output = self.directory / "digest.kir"
-        plain, _ = self.invoke("check", source, f"--emit-kir={output}", compiler=compiler)
+        plain, _ = self.invoke("check", source, f"--emit-cbpir={output}", compiler=compiler)
         self.assert_exit(plain, 0)
         expected = output.read_bytes()
         self.assertIn(b'"memory_lint.digest" "f870a4a42f6022c0"', expected)
-        traced, _ = self.invoke("check", source, f"--emit-kir={output}", trace=True, compiler=compiler)
+        traced, _ = self.invoke("check", source, f"--emit-cbpir={output}", trace=True, compiler=compiler)
         self.assert_exit(traced, 0)
         self.assertEqual(output.read_bytes(), expected)
         self.assertIn("kova stage memory: kir_deduplicate_locations_scratch ", traced.stderr)

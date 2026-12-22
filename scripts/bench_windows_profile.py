@@ -24,7 +24,7 @@ import tempfile
 import time
 
 from bench_incremental_monorepo import write_workspace
-from migrate_v042_syntax import migrate
+from migration_lexer import migrate
 
 
 ROOT = Path(__file__).resolve().parents[1]

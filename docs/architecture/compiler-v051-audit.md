@@ -114,7 +114,6 @@ git diff 45dbf2fe1..fbb141900 -- std runtime 'compiler/llvm_ir_stackless*' compi
 git range-diff 813560b77..rewrite/v2-frontend 813560b77..fbb141900
 scratch=$(mktemp -d)
 git archive fbb141900 | tar -x -C "$scratch"
-(cd "$scratch" && python3 experiments/compiler-rewrite/inventory.py .)
 ```
 
 上述为提交与源码审计。实际构建、正式自举、未提交补丁与迁移放行条件按[配套计划](compiler-v051-rollout.md)单列。接口清单、词法扫描、测试夹具和适配源码的成功均不能单独授权正式切换。

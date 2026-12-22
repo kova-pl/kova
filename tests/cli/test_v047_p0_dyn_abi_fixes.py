@@ -59,7 +59,7 @@ impl Counter {
         self.write("provider.bmeta", self.command(KOVA, "check", provider, "--emit-bmeta"))
         obj = self.root / "provider.o"
         definition = self.root / "definition.kir"
-        self.command(KOVA, "build", provider, "--emit-obj", "--emit-kir", definition, "-o", obj)
+        self.command(KOVA, "build", provider, "--emit-obj", "--emit-cbpir", definition, "-o", obj)
         provider.unlink()
         consumer = self.write("consumer.kova", """package consumer
 import provider.{Counter}
@@ -73,7 +73,7 @@ fn main() -> i64 {
 }
 """)
         imported = self.root / "import.kir"
-        self.command(KOVA, "build", consumer, f"--link-lib={obj}", "--emit-kir", imported,
+        self.command(KOVA, "build", consumer, f"--link-lib={obj}", "--emit-cbpir", imported,
                      "-o", self.executable())
         for kir, kind in ((definition, "FN"), (imported, "IMPORT")):
             text = kir.read_text()
@@ -213,7 +213,7 @@ fn provider_probe() -> i64 {
         )
         provider_kir = self.root / "provider.kir"
         obj = self.root / "provider.o"
-        self.command(KOVA, "build", provider, "--emit-obj", "--emit-kir", provider_kir, "-o", obj)
+        self.command(KOVA, "build", provider, "--emit-obj", "--emit-cbpir", provider_kir, "-o", obj)
         provider.unlink()
 
         consumer = self.write("consumer.kova", """\
@@ -255,7 +255,7 @@ fn main() -> i64 {
             with self.subTest(version=metadata["version"]):
                 self.write("provider.bmeta", json.dumps(metadata))
                 self.command(KOVA, "build", consumer, f"--link-lib={obj}",
-                             "--emit-kir", consumer_kir, "-o", executable)
+                             "--emit-cbpir", consumer_kir, "-o", executable)
                 pattern = r"(?m)^TRAIT (\$dyn\.Pair\$\S+)"
                 provider_contracts = re.findall(pattern, provider_kir.read_text(encoding="utf-8"))
                 self.assertEqual(len(provider_contracts), 1)
