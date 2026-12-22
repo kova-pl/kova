@@ -52,6 +52,7 @@ def compiler_package_layer(module):
         "pir/", "direct_aarch64/", "direct_common/", "direct_x86_64/", "compile_baseline/",
     )) or module in (
         "direct_backend",
+        "pkg/solver",
         "opt/coff_x86_64_writer",
         "opt/elf64_direct_writer",
         "direct_aarch64",
