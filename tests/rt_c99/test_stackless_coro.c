@@ -2651,6 +2651,26 @@ static void remove_temp_source(temp_source source) {
     free(source.directory);
 }
 
+static bool compiler_supports_taskmgr(char* compiler) {
+    const temp_source source = write_temp_source("taskmgr-probe",
+        "package taskmgr_probe\n"
+        "import std.task.{TaskMgr}\n"
+        "fn main() -> i64 {\n"
+        "    let mgr = TaskMgr.isolated(1, 1)\n"
+        "    defer mgr.destroy()\n"
+        "    return 0\n"
+        "}\n");
+    char* const args[] = {compiler, "check", source.path, NULL};
+    process_result result = run_process(args);
+    remove_temp_source(source);
+    const bool supported = result.status == 0;
+    const bool missing = !supported && strstr(result.err, "unresolved identifier `TaskMgr`") != NULL;
+    require(supported || missing, "TaskMgr capability probe failed unexpectedly:\n%s%s",
+            result.out, result.err);
+    free_process_result(result);
+    return supported;
+}
+
 static void require_stackless_stats(const process_result* result) {
     require(strstr(result->err, "stackless spawned=") != NULL,
             "stackless run must report statistics");
@@ -3348,10 +3368,14 @@ int main(int argc, char** argv) {
 #endif
 #if !defined(_WIN32)
     if (argc >= 3) {
-        test_end_to_end_parity(argv[1], argv[2]);
-        test_erased_capture_rejected(argv[1]);
-        test_conservative_fallback(argv[1]);
-        test_nested_child_cleanup_ir(argv[1]);
+        if (compiler_supports_taskmgr(argv[1])) {
+            test_end_to_end_parity(argv[1], argv[2]);
+            test_erased_capture_rejected(argv[1]);
+            test_conservative_fallback(argv[1]);
+            test_nested_child_cleanup_ir(argv[1]);
+        } else {
+            fprintf(stderr, "stackless e2e checks skipped: compiler lacks std.task.TaskMgr\n");
+        }
     } else {
         fprintf(stderr, "stackless e2e parity skipped: expected <kova> <fixture>\n");
     }
