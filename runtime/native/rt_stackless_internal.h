@@ -79,6 +79,7 @@ struct keel_task_ctx {
 };
 
 #if defined(__LP64__) || defined(_WIN64) || defined(__aarch64__) || defined(__x86_64__)
+_Static_assert(sizeof(void*) == 8, "stackless ABI requires 64-bit pointers");
 _Static_assert(sizeof(keel_coro_frame_hdr_t) == 48, "KeelCoroFrameHeader must be 48 bytes");
 _Static_assert(offsetof(keel_coro_frame_hdr_t, resume_fn) == 0, "KeelCoroFrameHeader.resume_fn @ +0");
 _Static_assert(offsetof(keel_coro_frame_hdr_t, destroy_fn) == 8, "KeelCoroFrameHeader.destroy_fn @ +8");
