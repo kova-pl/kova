@@ -72,6 +72,13 @@ struct ScopeArenaState {
     kova_obs_arena_id: u64,
 }
 
+/// Read-only arena access after one generation validation. The view must stay
+/// inside the arena's live borrow scope and is invalid after reset or drop.
+pub struct ScopeView {
+    state: *mut ScopeArenaState,
+    generation: u64,
+}
+
 @inline(always)
 fn scope_used(st: *mut ScopeArenaState) -> i64 {
     return unsafe { (*st).completed_used + ((*st).cur_ptr - (*st).chunk_start) }
@@ -521,6 +528,12 @@ impl ScopeArena {
         return self.alloc_slice_copy[u8](text.as_bytes())
     }
 
+    pub fn view(self) -> Result[ScopeView, ArenaErr] {
+        let generation = unsafe { (*self.state).generation }
+        if generation == 0 { return Err(ArenaErr.StaleHandle) }
+        return Ok(ScopeView { state: self.state, generation: generation })
+    }
+
     pub fn reset(mut self) -> void {
         scope_state_reset(self.state)
     }
@@ -571,6 +584,12 @@ impl ScopeArena {
         return Ok(unsafe { ptr_load[T](item.address, 0) })
     }
 
+    /// Borrow a value without copying the complete payload.
+    pub fn get_ref[T: BitwiseCopy](self, item: ScopeRef[T]) -> Result[*const T, ArenaErr] {
+        if unsafe { (*self.state).generation } != item.generation { return Err(ArenaErr.StaleHandle) }
+        return Ok(unsafe { ptr.from_addr[*const T](builtin.lossy_to[usize](item.address)) })
+    }
+
     @inline(always)
     pub fn set[T: BitwiseCopy](mut self, item: ScopeRef[T], value: T) -> Result[void, ArenaErr] {
         if unsafe { (*self.state).generation } != item.generation { return Err(ArenaErr.StaleHandle) }
@@ -609,5 +628,12 @@ impl ScopeArena {
             }
         }
         return Ok(void)
+    }
+}
+
+impl ScopeView {
+    pub fn get_ref[T: BitwiseCopy](self, item: ScopeRef[T]) -> Result[*const T, ArenaErr] {
+        if item.generation != self.generation { return Err(ArenaErr.StaleHandle) }
+        return Ok(unsafe { ptr.from_addr[*const T](builtin.lossy_to[usize](item.address)) })
     }
 }
