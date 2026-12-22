@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shlex
 from pathlib import Path
 import shutil
 import subprocess
@@ -20,12 +21,13 @@ except ImportError:
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
 sys.path.insert(0, str(WORKFLOWS.parents[1] / "scripts"))
 import ci_cache_helper
+import fetch_toolchain_sdk
 
 DRAFT_PR_GUARD = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
 MAIN_REF = "github.ref == 'refs/heads/main'"
 REGULAR_CI = "inputs.warm_only != true"
 CACHE_DIR = "${{ runner.temp }}/kova-ci-cache"
-CAS_DIR = "${{ runner.temp }}/kova-ci-cas"
+CAS_DIR = "$KEEL_GLOBAL_CACHE_DIR"
 OBJECT_DIR = "${{ runner.temp }}/kova-ci-objects"
 
 
@@ -142,6 +144,35 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertIn("--github-env", runs["Fetch the pinned Clang host tools"])
                 self.assertIn("--github-env", runs["Fetch the pinned Linux toolchain SDK"])
                 self.assertNotIn("llvm-config", runs["Fetch the pinned Linux toolchain SDK"])
+
+    def test_ci_toolchain_fetch_commands_parse_with_fetch_toolchain_sdk(self):
+        workflow_text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        lines = workflow_text.splitlines()
+        commands = []
+        index = 0
+        while index < len(lines):
+            line = lines[index]
+            if "scripts/fetch_toolchain_sdk.py" not in line:
+                index += 1
+                continue
+            command = line.split("scripts/fetch_toolchain_sdk.py", 1)[1]
+            while command.rstrip().endswith("\\") and index + 1 < len(lines):
+                command = command.rstrip()[:-1] + " " + lines[index + 1].strip()
+                index += 1
+            commands.append(command)
+            index += 1
+
+        self.assertGreaterEqual(len(commands), 4)
+        parser = fetch_toolchain_sdk.build_parser()
+        for command in commands:
+            with self.subTest(command=command):
+                arguments = shlex.split(command)
+                arguments = [
+                    "linux-x86_64" if argument == "$HOST_TOOLS_TARGET" else argument
+                    for argument in arguments
+                ]
+                parsed = parser.parse_args(arguments)
+                self.assertIsNotNone(parsed.target)
 
     def test_linux_dependency_fallback_supports_root_containers(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
@@ -349,7 +380,7 @@ class WorkflowCacheTests(unittest.TestCase):
         self.assertNotIn("NATIVE_CONFIG_HASH", keys["run"])
         self.assertNotIn("NATIVE_CONFIG_HASH", keys.get("env", {}))
         self.assertNotIn("KEEL_GLOBAL_CACHE_DIR", keys.get("env", {}))
-        self.assertIn('export KEEL_GLOBAL_CACHE_DIR="$RUNNER_TEMP/kova-ci-cas"', keys["run"])
+        self.assertIn('export KEEL_GLOBAL_CACHE_DIR="${KEEL_GLOBAL_CACHE_DIR:-$RUNNER_TEMP/kova-ci-cas}"', keys["run"])
         self.assertIn("KEEL_GLOBAL_CACHE_DIR=%s", keys["run"])
         self.assertIn("KEEL_CGU_CACHE=1", keys["run"])
         self.assertIn("$GITHUB_ENV", keys["run"])
@@ -789,7 +820,7 @@ class WorkflowCacheTests(unittest.TestCase):
     def test_platform_shards_consume_one_build_and_only_restore_caches(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
         expected = {
-            "linux-x64": 2,
+            "linux-x64": 1,
             "windows-x64": 3,
         }
         for platform, count in expected.items():
@@ -860,6 +891,31 @@ class WorkflowCacheTests(unittest.TestCase):
             'python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" '
             "--force-parallel --parallel 3 --timeout 300",
         )
+
+    def test_macos_self_hosted_cache_roots_are_persistent_and_lock_scoped(self):
+        macos = load_workflow(WORKFLOWS / "ci.yml")["jobs"]["macos-arm64-build"]
+        roots = next(step for step in macos["steps"]
+                     if step.get("name") == "Configure macOS cache roots")
+        self.assertEqual(roots["id"], "macos-cache-root")
+        self.assertIn("RUNNER_ENVIRONMENT", roots["run"])
+        self.assertIn('$HOME/.cache/kova-ci-runner/${RUNNER_NAME}', roots["run"])
+        self.assertIn("shasum -a 256 toolchain-sdk.lock.json", roots["run"])
+        self.assertIn("kova-toolchain-sdk-macos-arm64-$sdk_digest", roots["run"])
+        fetch = next(step for step in macos["steps"]
+                     if "fetch_toolchain_sdk.py --target macos-arm64" in step.get("run", ""))
+        self.assertIn("$KOVA_CI_MACOS_SDK_ROOT", fetch["run"])
+        self.assertIn("--reuse-existing", fetch["run"])
+
+        restore_objects = next(step for step in macos["steps"] if step.get("id") == "restore-objects")
+        self.assertIn("persistent_warm != 'true'", restore_objects["if"])
+        cas = next(step for step in macos["steps"] if step.get("id") == "cache-cas")
+        self.assertIn("persistent_warm != 'true'", cas["if"])
+        self.assertIn("$KEEL_GLOBAL_CACHE_DIR", cas["run"])
+        self.assertIn("--preserve-existing", cas["run"])
+
+        test_cas = next(step for step in macos["steps"] if step.get("id") == "test-cas")
+        self.assertIn("$KOVA_CI_MACOS_TEST_CAS", test_cas["run"])
+        self.assertNotIn("rm -rf", test_cas["run"])
 
     def test_windows_ctest_archive_uses_workspace_as_current_directory(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
