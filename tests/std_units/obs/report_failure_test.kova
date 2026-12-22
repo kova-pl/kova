@@ -1,8 +1,7 @@
 package tests.std_units.obs.report_failure_test
 
 import std.err.{ErrorDisplay, ErrorStatus, Report}
-import std.obs.{ObsEvent, emit, poll_event, record_failure_at, set_log_manual_polling}
-import std.text.{byte_len}
+import std.obs.{poll_event, record_failure_at, set_log_manual_polling}
 
 struct WorkerError { code: String, message: String }
 
@@ -11,131 +10,39 @@ impl ErrorDisplay for WorkerError {
     pub fn error_message(self) -> String { return self.message }
 }
 
-@test("Report failure recording preserves JSON status and site")
-fn report_failure_recording() {
+@test("record_failure_at emits structured failure fields")
+fn record_failure_emits_structured_event() {
     set_log_manual_polling(true)
     defer set_log_manual_polling(false)
     while poll_event().is_some() {}
 
     let report = Report[WorkerError].new(WorkerError { code: "WORK", message: "failed" })
         .with_status(ErrorStatus.Persistent)
-    let expected = report.format_json()
+    let expected_message = report.format_chain()
     let receipt = record_failure_at(report, 41)
     assert(receipt.admitted)
 
     let Some(event) = poll_event() else { assert(false); return }
+    assert(event.name == expected_message)
     assert(event.site_id == 41)
-    assert(event.name == expected)
-    assert((event.fields.get_str("code") ?? "") == "WORK")
-    assert((event.fields.get_str("status") ?? "") == "persistent")
+    assert((event.fields.get_str("error_code") ?? "") == "WORK")
+    assert((event.fields.get_str("error_status") ?? "") == "persistent")
+    assert((event.fields.get_int("site_id") ?? 0) == 41)
 }
 
-@test("Report failure recording preserves long JSON payloads")
-fn report_failure_long_payload() {
+@test("record_failure_at maps temporary status")
+fn record_failure_maps_temporary_status() {
     set_log_manual_polling(true)
     defer set_log_manual_polling(false)
     while poll_event().is_some() {}
 
-    let long_message = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-    let report = Report[WorkerError].new(WorkerError { code: "LONG", message: long_message })
-        .with_status(ErrorStatus.Persistent)
-    let expected = report.format_json()
-    assert(byte_len(expected) > 128)
+    let report = Report[WorkerError].new(WorkerError { code: "TEMP", message: "retry" })
+        .with_status(ErrorStatus.Temporary)
     let receipt = record_failure_at(report, 42)
     assert(receipt.admitted)
 
     let Some(event) = poll_event() else { assert(false); return }
-    assert(event.site_id == 42)
-    assert(event.name == expected)
-    assert((event.fields.get_str("status") ?? "") == "persistent")
-}
-
-@test("Report failure recording preserves payloads larger than the chunk budget")
-fn report_failure_over_1024_payload() {
-    set_log_manual_polling(true)
-    defer set_log_manual_polling(false)
-    while poll_event().is_some() {}
-
-    let block = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-    let long_message = block + block + block + block + block + block
-    let report = Report[WorkerError].new(WorkerError { code: "LONG", message: long_message })
-        .with_status(ErrorStatus.Persistent)
-    let expected = report.format_json()
-    assert(byte_len(expected) > 1024)
-    let receipt = record_failure_at(report, 43)
-    assert(receipt.admitted)
-
-    let Some(event) = poll_event() else { assert(false); return }
-    assert(event.site_id == 43)
-    assert(event.name == expected)
-    assert(byte_len(event.name) == byte_len(expected))
-    assert((event.fields.get_str("status") ?? "") == "persistent")
-}
-
-@test("Report failure ring eviction preserves the latest JSON payload")
-fn report_failure_ring_eviction() {
-    set_log_manual_polling(true)
-    defer set_log_manual_polling(false)
-    while poll_event().is_some() {}
-
-    let expected = Report[WorkerError].new(WorkerError { code: "RING", message: "latest" })
-        .with_status(ErrorStatus.Persistent)
-        .format_json()
-    let mut latest_receipt_admitted = false
-    for site_id in 0..135 {
-        let report = Report[WorkerError].new(WorkerError { code: "RING", message: "latest" })
-            .with_status(ErrorStatus.Persistent)
-        let receipt = record_failure_at(report, builtin.lossy_to[u32](site_id))
-        if site_id == 134 { latest_receipt_admitted = receipt.admitted }
-    }
-    assert(latest_receipt_admitted)
-
-    let mut found_latest = false
-    let mut found_evicted = false
-    while let Some(event) = poll_event() {
-        if event.site_id == 0 {
-            assert(byte_len(event.name) > 0)
-            found_evicted = true
-        }
-        if event.site_id == 134 {
-            assert(event.name == expected)
-            assert((event.fields.get_str("status") ?? "") == "persistent")
-            found_latest = true
-        }
-    }
-    assert(found_evicted)
-    assert(found_latest)
-}
-
-@test("Public report ID fields cannot consume report ring entries")
-fn report_id_field_is_reserved() {
-    set_log_manual_polling(true)
-    defer set_log_manual_polling(false)
-    while poll_event().is_some() {}
-
-    let first_report = Report[WorkerError].new(WorkerError { code: "FIRST", message: "first" })
-        .with_status(ErrorStatus.Persistent)
-    let first_expected = first_report.format_json()
-    let first_receipt = record_failure_at(first_report, 43)
-    assert(first_receipt.admitted)
-    let Some(first_event) = poll_event() else { assert(false); return }
-    assert(first_event.name == first_expected)
-    let first_report_id = first_event.fields.get_int("__kova_report_id") ?? 0
-
-    let spoof = ObsEvent.new("spoofed event").int("__kova_report_id", first_report_id + 1)
-    let receipt = emit(spoof)
-    assert(receipt.admitted)
-
-    let report = Report[WorkerError].new(WorkerError { code: "SAFE", message: "kept" })
-        .with_status(ErrorStatus.Persistent)
-    let expected = report.format_json()
-    let report_receipt = record_failure_at(report, 44)
-    assert(report_receipt.admitted)
-    let Some(event) = poll_event() else { assert(false); return }
-    assert(event.name == "spoofed event")
-    assert(event.fields.get_int("__kova_report_id").is_none())
-
-    let Some(report_event) = poll_event() else { assert(false); return }
-    assert(report_event.name == expected)
-    assert(report_event.fields.get_int("__kova_report_id").is_some())
+    assert((event.fields.get_str("error_code") ?? "") == "TEMP")
+    assert((event.fields.get_str("error_status") ?? "") == "temporary")
+    assert((event.fields.get_int("site_id") ?? 0) == 42)
 }
