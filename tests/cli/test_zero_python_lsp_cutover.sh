@@ -23,7 +23,7 @@ for command in init check build test fmt lint doc; do
 done
 
 initialize='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}'
-shutdown='{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}'
+shutdown='{"jsonrpc":"2.0","id":2,"method":"shutdown"}'
 exit_request='{"jsonrpc":"2.0","method":"exit"}'
 {
     printf 'Content-Length: %s\r\n\r\n%s' "${#initialize}" "$initialize"
