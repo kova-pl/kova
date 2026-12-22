@@ -570,7 +570,9 @@ pub fn h2c_find_drop_fn(ctx: H2cCtx, hir_ty: u32) -> u32 {
     let mut i: i64 = 0
     while i < ctx.hir.impls.len() {
         let im = ctx.hir.impls.index_get(i)
-        if im.trait_sym != HIR_NONE && (im.target_type_id == hir_ty || ctx.hir.pool.types_compatible(im.target_type_id, hir_ty)) {
+        if im.trait_sym != HIR_NONE && (im.target_type_id == hir_ty ||
+           ctx.hir.pool.types_compatible(im.target_type_id, hir_ty) ||
+           ctx.hir.pool.canonical_type_key(im.target_type_id) == ctx.hir.pool.canonical_type_key(hir_ty)) {
             let tname = ctx.hir.pool.sym_text(im.trait_sym)
             if tname == "Drop" || tname == "std.prelude.Drop" {
                 let mut m: i64 = 0
@@ -588,18 +590,45 @@ pub fn h2c_find_drop_fn(ctx: H2cCtx, hir_ty: u32) -> u32 {
         }
         i += 1
     }
+    // Imported trait names can be normalized differently from the local `Drop`
+    // spelling. The impl target and method name still identify the destructor.
+    i = 0
+    while i < ctx.hir.impls.len() {
+        let im = ctx.hir.impls.index_get(i)
+        if im.target_type_id == hir_ty || ctx.hir.pool.types_compatible(im.target_type_id, hir_ty) ||
+           ctx.hir.pool.canonical_type_key(im.target_type_id) == ctx.hir.pool.canonical_type_key(hir_ty) {
+            let mut m: i64 = 0
+            while m < hir_i64(im.method_len) {
+                let mfid = ctx.hir.extra_u32.index_get(hir_i64(im.method_start) + m)
+                let mf = ctx.hir.funcs.index_get(hir_i64(mfid))
+                if !(mf.is_generic && mf.type_param_len > 0) &&
+                   ctx.hir.pool.sym_text(mf.name_sym) == "drop" &&
+                   hir_i64(mfid) < ctx.fn_map.len() {
+                    return ctx.fn_map.index_get(hir_i64(mfid))
+                }
+                m += 1
+            }
+        }
+        i += 1
+    }
     // Fallback: match imported `Drop.drop` methods and monomorphized `drop$m$*` functions by `owner_type_id`.
     let mut compat_hit: u32 = CBPIR_NONE
     let mut fi: i64 = 0
     while fi < ctx.hir.funcs.len() && fi < ctx.fn_map.len() {
         let f = ctx.hir.funcs.index_get(fi)
-        if !(f.is_generic && f.type_param_len > 0) && f.owner_type_id != HIR_NONE && f.param_len == 1 {
+        if !(f.is_generic && f.type_param_len > 0) {
             let fname = ctx.hir.pool.sym_text(f.name_sym)
             if fname == "drop" || starts_with(fname, "drop$m$") || contains(fname, ".drop$m$") {
-                if f.owner_type_id == hir_ty {
+                let owner_match = f.owner_type_id != HIR_NONE &&
+                    (f.owner_type_id == hir_ty ||
+                     ctx.hir.pool.canonical_type_key(f.owner_type_id) == ctx.hir.pool.canonical_type_key(hir_ty))
+                let param_match = f.param_len > 0 &&
+                    ctx.hir.pool.canonical_type_key(ctx.hir.params.index_get(hir_i64(f.param_start)).type_id) ==
+                    ctx.hir.pool.canonical_type_key(hir_ty)
+                if owner_match || param_match {
                     return ctx.fn_map.index_get(fi)
                 }
-                if compat_hit == CBPIR_NONE && ctx.hir.pool.types_compatible(f.owner_type_id, hir_ty) {
+                if compat_hit == CBPIR_NONE && f.owner_type_id != HIR_NONE && ctx.hir.pool.types_compatible(f.owner_type_id, hir_ty) {
                     compat_hit = ctx.fn_map.index_get(fi)
                 }
             }
@@ -607,6 +636,33 @@ pub fn h2c_find_drop_fn(ctx: H2cCtx, hir_ty: u32) -> u32 {
         fi += 1
     }
     return compat_hit
+}
+
+fn h2c_has_drop_glue_stmt(ctx: H2cCtx, hir_ty: u32, depth: i64) -> bool {
+    if hir_ty == HIR_NONE || depth > 16 { return false }
+    if h2c_find_drop_fn(ctx, hir_ty) != CBPIR_NONE { return true }
+    let row = ctx.hir.pool.type_row(hir_ty)
+    if row.kind == HIR_TY_OPT {
+        let inner = if row.extra_len > 0 && row.first != hir_ty {
+            ctx.hir.pool.extra_at(row.extra_start)
+        } else { row.first }
+        return h2c_has_drop_glue_stmt(ctx, inner, depth + 1)
+    }
+    if row.kind == HIR_TY_RES {
+        let ok_ty = if row.extra_len > 0 && row.first != hir_ty { ctx.hir.pool.extra_at(row.extra_start) } else { row.first }
+        let err_ty = if row.extra_len > 1 && row.first != hir_ty { ctx.hir.pool.extra_at(row.extra_start + 1) } else { row.second }
+        return h2c_has_drop_glue_stmt(ctx, ok_ty, depth + 1) || h2c_has_drop_glue_stmt(ctx, err_ty, depth + 1)
+    }
+    if row.kind == HIR_TY_STRUCT && row.def_id != HIR_NONE && hir_i64(row.def_id) < ctx.hir.types.len() {
+        let td = ctx.hir.types.index_get(hir_i64(row.def_id))
+        let mut fi: i64 = 0
+        while fi < hir_i64(td.field_len) {
+            let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+            if h2c_has_drop_glue_stmt(ctx, fd.type_id, depth + 1) { return true }
+            fi += 1
+        }
+    }
+    return false
 }
 
 pub fn h2c_drop_field_key(lid: u32, path: String) -> String {
@@ -675,7 +731,7 @@ fn h2c_emit_guarded_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32,
 pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u32,
                            hir_ty: u32, cb_ty: u32, span: AstSpan,
                            stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[PodBuilder, String] {
-    if lid == HIR_NONE || !ctx.hir.pool.is_unique(hir_ty) { return Ok(pb) }
+    if lid == HIR_NONE || (!ctx.hir.pool.is_unique(hir_ty) && !h2c_has_drop_glue_stmt(ctx, hir_ty, 0)) { return Ok(pb) }
     if let Some(_) = pb.drop_flag_syms.get(hir_i64(lid)) { return Ok(pb) }
     let trow = ctx.hir.pool.type_row(hir_ty)
     let t_cid = ctx.pool.intern_const_scalar(1, CBPIR_CONST_BOOL, ctx.bool_tid)?
@@ -757,7 +813,8 @@ pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, ls
 
 pub fn h2c_emit_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hir_ty: u32,
                        out_insts: DomainVec[u32], span: AstSpan, depth: i64) -> Result[PodBuilder, String] {
-    if depth > 16 || hir_ty == HIR_NONE || !ctx.hir.pool.is_unique(hir_ty) { return Ok(pb) }
+    if depth > 16 || hir_ty == HIR_NONE ||
+       (!ctx.hir.pool.is_unique(hir_ty) && !h2c_has_drop_glue_stmt(ctx, hir_ty, depth)) { return Ok(pb) }
     let drop_fn = h2c_find_drop_fn(ctx, hir_ty)
     if drop_fn != CBPIR_NONE {
         let estart = h2c_u32(ctx.pool.extra_u32.len())
@@ -855,7 +912,10 @@ pub fn h2c_emit_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hir
         return Ok(pb)
     }
     if trow.kind == HIR_TY_OPT {
-        let inner_ty = trow.first
+        let inner_raw = if trow.extra_len > 0 && trow.first != hir_ty {
+            ctx.hir.pool.extra_at(trow.extra_start)
+        } else { trow.first }
+        let inner_ty = h2c_subst_type_for_owner(ctx, hir_ty, inner_raw)
         if ctx.hir.pool.is_unique(inner_ty) {
             let inner_cb_ty = h2c_map_ty(ctx, inner_ty)
             let psym = ctx.pool.intern_sym("$drop_opt_" + hir_fmt_i64(pb.blocks.len()) + "_" + hir_fmt_i64(depth))?
@@ -892,7 +952,10 @@ pub fn h2c_emit_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hir
     if trow.kind == HIR_TY_RES {
         let arms = DomainVec[u32].with_capacity(3)
         defer arms.drop()
-        let ok_ty = trow.first
+        let ok_raw = if trow.extra_len > 0 && trow.first != hir_ty {
+            ctx.hir.pool.extra_at(trow.extra_start)
+        } else { trow.first }
+        let ok_ty = h2c_subst_type_for_owner(ctx, hir_ty, ok_raw)
         if ctx.hir.pool.is_unique(ok_ty) {
             let ok_cb_ty = h2c_map_ty(ctx, ok_ty)
             let osym = ctx.pool.intern_sym("$drop_ok_" + hir_fmt_i64(pb.blocks.len()) + "_" + hir_fmt_i64(depth))?
@@ -915,7 +978,10 @@ pub fn h2c_emit_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hir
                 arms.push(aro.0); pb = aro.1
             }
         }
-        let err_ty = trow.second
+        let err_raw = if trow.extra_len > 1 && trow.first != hir_ty {
+            ctx.hir.pool.extra_at(trow.extra_start + 1)
+        } else { trow.second }
+        let err_ty = h2c_subst_type_for_owner(ctx, hir_ty, err_raw)
         if ctx.hir.pool.is_unique(err_ty) {
             let err_cb_ty = h2c_map_ty(ctx, err_ty)
             let esym = ctx.pool.intern_sym("$drop_err_" + hir_fmt_i64(pb.blocks.len()) + "_" + hir_fmt_i64(depth))?
@@ -1227,6 +1293,17 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                 let _ = vname
                 return Ok(pb)
             }
+        }
+        if st.data2 == HIR_NONE {
+            let discard_drops = DomainVec[u32].with_capacity(4)
+            defer discard_drops.drop()
+            pb = h2c_emit_drop_insts(mut ctx, pb, init_id, st.type_id, discard_drops, st.span, 0)?
+            let mut di: i64 = 0
+            while di < discard_drops.len() {
+                stmt_insts.push(discard_drops.index_get(di))
+                di += 1
+            }
+            return Ok(pb)
         }
         let sr = h2c_local_sym(mut ctx, pb, st.data2)?
         let lsym = sr.0
