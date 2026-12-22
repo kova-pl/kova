@@ -7,7 +7,7 @@ package std.internal.io_manifest
 
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
-import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_str, keel_task_local_pop}
+import std.internal.rt.{keel_buf_as_str, keel_buf_new, keel_buf_push_str, keel_task_local_pop, keel_task_local_push_owned_buffer}
 import std.mem.{__alloc_state, __free_state}
 import std.text.{byte_slice, parse_i64, starts_with}
 
@@ -52,11 +52,15 @@ fn iom_slot_get_string(slot_id: i64) -> Option[String] {
     return Some(value)
 }
 
-fn iom_slot_push_string(slot_id: i64, value: String) -> i64 {
+fn iom_slot_push_string(slot_id: i64, value: String, owned_buffer: i64) -> i64 {
     let address = __alloc_state(sizeof[String]())
     assert_msg(address != 0, "cannot allocate task-local io manifest slot")
     unsafe { ptr_store[String](address, 0, value) }
-    let binding = unsafe { keel_task_local_push(slot_id, address) }
+    let binding = if owned_buffer != 0 {
+        unsafe { keel_task_local_push_owned_buffer(slot_id, address, owned_buffer) }
+    } else {
+        unsafe { keel_task_local_push(slot_id, address) }
+    }
     __free_state(address)
     return binding
 }
@@ -200,8 +204,8 @@ pub fn io_manifest_with_scope[R](temp_dir_fence: String, enforce_fence: bool, bo
     let buf = unsafe { keel_buf_new() }
     assert_msg(buf != 0, "cannot allocate IoManifest buffer")
 
-    let rec_binding = iom_slot_push_string(IO_MANIFEST_RECORDER_SLOT, fmt_i64(buf))
-    let fence_binding = iom_slot_push_string(IO_MANIFEST_FENCE_SLOT, norm_fence)
+    let rec_binding = iom_slot_push_string(IO_MANIFEST_RECORDER_SLOT, fmt_i64(buf), buf)
+    let fence_binding = iom_slot_push_string(IO_MANIFEST_FENCE_SLOT, norm_fence, 0)
 
     let result = body()
 
@@ -209,8 +213,6 @@ pub fn io_manifest_with_scope[R](temp_dir_fence: String, enforce_fence: bool, bo
     unsafe { keel_task_local_pop(rec_binding) }
 
     let raw_log = unsafe { keel_buf_as_str(buf) } + ""
-    unsafe { keel_buf_free(buf) }
-
     // Split raw_log into lines, count blocked writes, sort & deduplicate.
     let mut lines = Vec[String].new()
     defer lines.drop()
