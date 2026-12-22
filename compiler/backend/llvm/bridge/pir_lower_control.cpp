@@ -63,8 +63,11 @@ llvm::Value* niche_is_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint
     for (size_t i = 0; i < fields->fields.size(); ++i) {
         const auto& field = fields->fields[i];
         const auto* ft = types.raw_type(field.type_id);
-        const bool selected = (name.starts_with("ScopeRef") && i == 1u) ||
+        const bool named_field = (name.starts_with("ScopeRef") && i == 1u) ||
             ((name.starts_with("NonZeroU32") || name.starts_with("NonZeroU64") || name.starts_with("NonNull")) && i == 0u);
+        const bool zero_carrier = ft && (ft->kind == CBPIR_TY_U32 || ft->kind == CBPIR_TY_U64 ||
+                                         ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT);
+        const bool selected = named_field && zero_carrier;
         const bool child = ft && (ft->kind == CBPIR_TY_BOOL || ft->kind == CBPIR_TY_CHAR || ft->kind == CBPIR_TY_ENUM || ft->kind == CBPIR_TY_STRUCT);
         if (!selected && !child) continue;
         llvm::SmallVector<unsigned, 2> path;

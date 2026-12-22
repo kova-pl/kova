@@ -46,10 +46,13 @@ bool has_type_niche(PirTypeCache& types, uint32_t type_id, std::string& err, uns
     const auto name = types.type_name(type_id);
     for (size_t i = 0; i < fields->fields.size(); ++i) {
         const auto& field = fields->fields[i];
-        const bool named_zero = (name.starts_with("ScopeRef") && i == 1u) ||
-                                ((name.starts_with("NonZeroU32") || name.starts_with("NonZeroU64") ||
-                                  name.starts_with("NonNull")) && i == 0u);
-        if (named_zero || has_type_niche(types, field.type_id, err, depth + 1u)) return true;
+        const auto* ft = types.raw_type(field.type_id);
+        const bool named_field = (name.starts_with("ScopeRef") && i == 1u) ||
+                                 ((name.starts_with("NonZeroU32") || name.starts_with("NonZeroU64") ||
+                                   name.starts_with("NonNull")) && i == 0u);
+        const bool zero_carrier = ft && (ft->kind == CBPIR_TY_U32 || ft->kind == CBPIR_TY_U64 ||
+                                         ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT);
+        if ((named_field && zero_carrier) || (!named_field && has_type_niche(types, field.type_id, err, depth + 1u))) return true;
     }
     return false;
 }
@@ -76,12 +79,15 @@ llvm::Value* make_niche_none(llvm::IRBuilder<>& builder, PirTypeCache& types, ui
     for (size_t i = 0; i < fields->fields.size(); ++i) {
         const auto& field = fields->fields[i];
         const auto* ft = types.raw_type(field.type_id);
-        const bool named_zero = (name.starts_with("ScopeRef") && i == 1u) ||
-                                ((name.starts_with("NonZeroU32") || name.starts_with("NonZeroU64") ||
-                                  name.starts_with("NonNull")) && i == 0u);
-        if (!named_zero && !has_type_niche(types, field.type_id, err, depth + 1u) &&
+        const bool named_field = (name.starts_with("ScopeRef") && i == 1u) ||
+                                 ((name.starts_with("NonZeroU32") || name.starts_with("NonZeroU64") ||
+                                   name.starts_with("NonNull")) && i == 0u);
+        const bool zero_carrier = ft && (ft->kind == CBPIR_TY_U32 || ft->kind == CBPIR_TY_U64 ||
+                                         ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT);
+        const bool selected = named_field && zero_carrier;
+        if (!selected && !has_type_niche(types, field.type_id, err, depth + 1u) &&
             !(ft && (ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT))) continue;
-        llvm::Value* child = named_zero && ft && (ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT)
+        llvm::Value* child = selected && ft && (ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT)
                                  ? llvm::ConstantPointerNull::get(types.ptr_type())
                                  : make_niche_none(builder, types, field.type_id, err, depth + 1u, false);
         if (!child) return nullptr;
