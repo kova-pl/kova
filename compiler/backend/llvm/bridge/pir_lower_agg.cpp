@@ -54,7 +54,7 @@ llvm::Value* niche_is_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint
         if (selected) return fv->getType()->isPointerTy()
             ? builder.CreateICmpEQ(fv, llvm::ConstantPointerNull::get(types.ptr_type()))
             : builder.CreateICmpEQ(fv, llvm::ConstantInt::get(fv->getType(), 0u));
-        return niche_is_none(builder, types, field.type_id, fv, err);
+        if (llvm::Value* res = niche_is_none(builder, types, field.type_id, fv, err)) return res;
     }
     return nullptr;
 }
@@ -95,7 +95,10 @@ bool has_type_niche(PirTypeCache& types, uint32_t type_id, std::string& err, uns
 
 llvm::Value* make_niche_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id,
                              std::string& err, unsigned depth = 0u, bool option_storage = true) {
-    if (depth > 64u) return nullptr;
+    if (depth > 64u) {
+        llvm::Type* ty = types.get_type(type_id, err);
+        return ty ? llvm::Constant::getNullValue(ty) : nullptr;
+    }
     const auto* t = types.raw_type(type_id);
     if (!t) return nullptr;
     if (t->kind == CBPIR_TY_BOOL) return llvm::ConstantInt::get(llvm::Type::getInt8Ty(builder.getContext()), 2u);
@@ -130,9 +133,10 @@ llvm::Value* make_niche_none(llvm::IRBuilder<>& builder, PirTypeCache& types, ui
     return nullptr;
 }
 llvm::Value* make_default_value(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id, std::string& err, unsigned depth = 0u) {
-    const auto* t = types.raw_type(type_id);
-    if (depth > 64u || !t || types.is_void(type_id)) return nullptr;
     auto* ty = types.get_type(type_id, err);
+    if (depth > 64u) return ty ? llvm::Constant::getNullValue(ty) : nullptr;
+    const auto* t = types.raw_type(type_id);
+    if (!t || types.is_void(type_id)) return nullptr;
     if (!ty) return nullptr;
     if (t->kind == CBPIR_TY_OPT && types.is_niche_opt(type_id)) return make_niche_none(builder, types, t->first, err, depth + 1u);
     llvm::Value* value = llvm::Constant::getNullValue(ty);
@@ -140,12 +144,23 @@ llvm::Value* make_default_value(llvm::IRBuilder<>& builder, PirTypeCache& types,
         const auto* fields = types.get_struct_fields(type_id, err);
         if (!fields) return nullptr;
         for (const auto& field : fields->fields) {
+            if (types.is_void(field.type_id)) continue;
             auto* child = make_default_value(builder, types, field.type_id, err, depth + 1u);
-            if (child) value = builder.CreateInsertValue(value, child, field.custom_layout ? llvm::ArrayRef<unsigned>{0u, field.phys_index} : llvm::ArrayRef<unsigned>{field.phys_index});
+            if (!child) {
+                if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(field.type_id);
+                return nullptr;
+            }
+            value = builder.CreateInsertValue(value, child, field.custom_layout ? llvm::ArrayRef<unsigned>{0u, field.phys_index} : llvm::ArrayRef<unsigned>{field.phys_index});
         }
     } else if (t->kind == CBPIR_TY_ARRAY && t->second < types.view().const_count) {
         const uint64_t len = types.view().consts[t->second].bits_or_off;
-        for (uint64_t i = 0; i < len; ++i) if (auto* child = make_default_value(builder, types, t->first, err, depth + 1u)) value = builder.CreateInsertValue(value, child, {static_cast<unsigned>(i)});
+        if (!types.is_void(t->first)) {
+            for (uint64_t i = 0; i < len; ++i) {
+                if (auto* child = make_default_value(builder, types, t->first, err, depth + 1u)) {
+                    value = builder.CreateInsertValue(value, child, {static_cast<unsigned>(i)});
+                }
+            }
+        }
     }
     return value;
 }
@@ -482,7 +497,7 @@ bool PirLowerer::emit_wrap(FnCtx& fctx, uint32_t wrap_kind, uint32_t res_tid,
             const auto* rt = types_.raw_type(res_tid);
             llvm::Value* none = make_niche_none(builder_, types_, rt->first, err);
             if (!none) {
-                err = "cbpir: cannot construct niche None";
+                if (err.empty()) err = "cbpir: make_niche_none failed for type_id=" + std::to_string(rt->first);
                 return false;
             }
             out = {none, res_tid, 0};
@@ -782,7 +797,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             if (large_agg) {
                 PirPlace slot = alloc_local(fctx, ins.type_id, err, "agg.tmp");
                 if (!slot.ptr) return false;
-                llvm::Value* initial = make_default_value(builder_, types_, ins.type_id, err); if (!initial) return false;
+                llvm::Value* initial = make_default_value(builder_, types_, ins.type_id, err); if (!initial) { if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(ins.type_id); return false; }
                 emit_store_val(fctx, initial, slot.ptr, slot.align);
                 auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
                 for (uint32_t i = 0; i < ins.op1; ++i) {
@@ -799,7 +814,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 return true;
             }
             // Generic non-struct aggregate
-            llvm::Value* acc = make_default_value(builder_, types_, ins.type_id, err); if (!acc) return false;
+            llvm::Value* acc = make_default_value(builder_, types_, ins.type_id, err); if (!acc) { if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(ins.type_id); return false; }
             for (uint32_t i = 0; i < ins.op1; ++i) {
                 PirVal fv{};
                 if (!eval_val(fctx, view_.extra_u32[ins.op0 + i], fv, err)) return false;
@@ -819,7 +834,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         if (large_agg) {
             PirPlace slot = alloc_local(fctx, ins.type_id, err, "agg.tmp");
             if (!slot.ptr) return false;
-            llvm::Value* initial = make_default_value(builder_, types_, ins.type_id, err); if (!initial) return false;
+            llvm::Value* initial = make_default_value(builder_, types_, ins.type_id, err); if (!initial) { if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(ins.type_id); return false; }
             emit_store_val(fctx, initial, slot.ptr, slot.align);
             auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
             auto store_field = [&](const PirStructFieldInfo& f, llvm::Value* val) {
@@ -863,7 +878,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             record_ssa({builder_.CreateAlignedLoad(agg_ty, slot.ptr, llvm::Align(slot.align)), ins.type_id, 0});
             return true;
         }
-        llvm::Value* acc = make_default_value(builder_, types_, ins.type_id, err); if (!acc) return false;
+        llvm::Value* acc = make_default_value(builder_, types_, ins.type_id, err); if (!acc) { if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(ins.type_id); return false; }
         if (is_tagged) {
             std::vector<TaggedArg> targs;
             if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
@@ -919,7 +934,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 emit_store_val(fctx, base.v, slot.ptr, slot.align);
                 ++i;
             } else {
-                llvm::Value* initial = make_default_value(builder_, types_, ins.type_id, err); if (!initial) return false;
+                llvm::Value* initial = make_default_value(builder_, types_, ins.type_id, err); if (!initial) { if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(ins.type_id); return false; }
                 emit_store_val(fctx, initial, slot.ptr, slot.align);
             }
             auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
@@ -945,7 +960,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             record_ssa({builder_.CreateAlignedLoad(sty, slot.ptr, llvm::Align(slot.align)), ins.type_id, 0});
             return true;
         }
-        llvm::Value* acc = make_default_value(builder_, types_, ins.type_id, err); if (!acc) return false;
+        llvm::Value* acc = make_default_value(builder_, types_, ins.type_id, err); if (!acc) { if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(ins.type_id); return false; }
         size_t i = 1u;
         if ((ins.flags & CBPIR_IF_AUX_A) == 0u && i < targs.size() && targs[i].tag == CBPIR_XTAG_VALUE) {
             PirVal base{};
@@ -980,9 +995,19 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         const auto* agg_type = types_.raw_type(agg.type_id);
         if (agg_type && agg_type->kind == CBPIR_TY_OPT && types_.is_niche_opt(agg.type_id)) {
             if (ins.op1 > 1u) { err = "cbpir: invalid niche Option extract index " + std::to_string(ins.op1); return false; }
-            auto* extracted = ins.op1 ? niche_payload(builder_, types_, agg_type->first, agg.v, err)
-                : builder_.CreateNot(niche_is_none(builder_, types_, agg_type->first, agg.v, err));
-            if (!extracted) return false;
+            auto* extracted = ins.op1 ? niche_payload(builder_, types_, agg_type->first, agg.v, err) : nullptr;
+            if (!ins.op1) {
+                auto* none = niche_is_none(builder_, types_, agg_type->first, agg.v, err);
+                if (!none) {
+                    if (err.empty()) err = "cbpir: niche_is_none failed for type_id=" + std::to_string(agg_type->first);
+                    return false;
+                }
+                extracted = builder_.CreateNot(none);
+            }
+            if (!extracted) {
+                if (err.empty()) err = "cbpir: niche_payload failed for type_id=" + std::to_string(agg_type->first);
+                return false;
+            }
             PirVal coerced{}; const uint32_t source_type = ins.op1 ? agg_type->first : ins.type_id;
             if (!coerce_val(fctx, {extracted, source_type, 0}, ins.type_id, coerced, err)) return false;
             record_ssa(coerced); return true;
