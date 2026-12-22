@@ -193,6 +193,7 @@ struct DagPkgInput {
     file_start: i64,
     file_len: i64,
     upstream: DomainVec[u32],
+    upstream_len: i64,
     rdep_start: i64,
     rdep_len: i64,
     had_prev_exports: bool,
@@ -306,7 +307,7 @@ fn dag_try_claim_job(slots_addr: i64, head_addr: usize, tail_addr: usize) -> i64
 
 fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
     if !inp.had_prev_exports { return false }
-    let expected_deps = inp.file_len + inp.upstream.len()
+    let expected_deps = inp.file_len + inp.upstream_len
     if expected_deps <= 0 || inp.prev_dep_len != expected_deps { return false }
     if shared.emit_artifacts && !inp.had_prev_artifact { return false }
     let file_stride = sizeof[DagFileInput]()
@@ -317,9 +318,9 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
     defer matched_files.destroy()
     while matched_files.len() < inp.file_len { matched_files.push(false) }
 
-    let mut matched_up = DomainVec[bool].with_capacity(inp.upstream.len())
+    let mut matched_up = DomainVec[bool].with_capacity(inp.upstream_len)
     defer matched_up.destroy()
-    while matched_up.len() < inp.upstream.len() { matched_up.push(false) }
+    while matched_up.len() < inp.upstream_len { matched_up.push(false) }
 
     let mut i: i64 = 0
     while i < inp.prev_dep_len {
@@ -347,7 +348,7 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
             if dep_pid < 0 || dep_pid >= shared.pkg_count { return false }
             let mut found = false
             let mut ui: i64 = 0
-            while ui < inp.upstream.len() {
+            while ui < inp.upstream_len {
                 if !matched_up.index_get(ui) && inp.upstream.index_get(ui) == dep.key.id {
                     let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + dep_pid * fe_out_stride, 0) }
                     if dep_out.final_exports_digest != dep.digest { return false }
@@ -387,7 +388,7 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
     // 3. Every active upstream package must be covered by prev_deps with a
     //    matching exports digest.
     let mut ui: i64 = 0
-    while ui < inp.upstream.len() {
+    while ui < inp.upstream_len {
         let dep_pid = inp.upstream.index_get(ui)
         let dep_idx = qdb_i64(dep_pid)
         if dep_idx < 0 || dep_idx >= shared.pkg_count { return false }
@@ -443,10 +444,10 @@ fn dag_try_hydrate_from_disk_worker(shared: DagSharedContext, inp: DagPkgInput,
         fi += 1
     }
 
-    let dep_digests = DomainVec[u64].with_capacity(inp.upstream.len())
+    let dep_digests = DomainVec[u64].with_capacity(inp.upstream_len)
     defer dep_digests.destroy()
     let mut di: i64 = 0
-    while di < inp.upstream.len() {
+    while di < inp.upstream_len {
         let dep_pid = inp.upstream.index_get(di)
         let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + qdb_i64(dep_pid) * fe_out_stride, 0) }
         if dep_out.final_exports_digest == 0 { return false }
@@ -494,7 +495,7 @@ fn dag_try_hydrate_from_disk_worker(shared: DagSharedContext, inp: DagPkgInput,
         loaded
     }
 
-    let deps = DomainVec[QueryDep].with_capacity(inp.file_len + inp.upstream.len())
+    let deps = DomainVec[QueryDep].with_capacity(inp.file_len + inp.upstream_len)
     fi = 0
     while fi < inp.file_len {
         let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_in_stride, 0) }
@@ -502,7 +503,7 @@ fn dag_try_hydrate_from_disk_worker(shared: DagSharedContext, inp: DagPkgInput,
         fi += 1
     }
     di = 0
-    while di < inp.upstream.len() {
+    while di < inp.upstream_len {
         let dep_pid = inp.upstream.index_get(di)
         let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + qdb_i64(dep_pid) * fe_out_stride, 0) }
         deps.push(QueryDep { key: DepKey { kind: QK_PKG_EXPORTS, id: dep_pid }, digest: dep_out.final_exports_digest })
@@ -819,7 +820,7 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     defer asts.destroy()
     let ast_digests = DomainVec[u64].with_capacity(inp.file_len)
     defer ast_digests.destroy()
-    let deps = DomainVec[QueryDep].with_capacity(inp.file_len + inp.upstream.len())
+    let deps = DomainVec[QueryDep].with_capacity(inp.file_len + inp.upstream_len)
 
     let mut fi: i64 = 0
     while fi < inp.file_len {
@@ -1388,6 +1389,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 file_start: f_start,
                 file_len: rec.file_ids.len(),
                 upstream: upstream.index_get(i),
+                upstream_len: upstream.index_get(i).len(),
                 rdep_start: r_start,
                 rdep_len: rec.rdep_pkg_ids.len(),
                 had_prev_exports: ee.has_exports,
