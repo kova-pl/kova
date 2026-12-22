@@ -150,6 +150,32 @@ fn jp_hex_val(b: u8) -> i64 {
     return -1
 }
 
+@no_alloc
+@no_suspend
+@pure
+fn jp_utf8_scalar_len(input: []u8, pos: i64) -> i64 {
+    let n = input.len()
+    if pos < 0 || pos >= n { return -1 }
+    let first = builtin.to[i64](input[pos])
+    if first < 128 { return 1 }
+    if first < 194 || first > 244 { return -1 }
+    let width: i64 = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+    if pos + width > n { return -1 }
+    let mut code = first & (127 >> width)
+    let mut i: i64 = 1
+    while i < width {
+        let byte = builtin.to[i64](input[pos + i])
+        if byte < 128 || byte > 191 { return -1 }
+        code = code * 64 + (byte - 128)
+        i += 1
+    }
+    if (width == 3 && code < 2048) || (width == 4 && code < 65536) ||
+        (code >= 55296 && code <= 57343) || code > 1114111 {
+        return -1
+    }
+    return width
+}
+
 const JP_ASCII_ZERO: u8 = 48
 const JP_F64_DIGIT_LIMIT: i64 = 800
 const JP_F64_LIMB_BASE: u64 = 1000000000
@@ -589,6 +615,14 @@ impl JsonSliceCursor {
             if b < 32 {
                 return Err(JsonProjectErr.InvalidSyntax)
             }
+            if b >= 128 {
+                let width = jp_utf8_scalar_len(self.input, p)
+                if width < 0 {
+                    return Err(JsonProjectErr.InvalidSyntax)
+                }
+                p += width
+                continue
+            }
             p += 1
         }
         return Err(JsonProjectErr.UnexpectedEof)
@@ -611,6 +645,14 @@ impl JsonSliceCursor {
             }
             if b < 32 {
                 return Err(JsonProjectErr.InvalidSyntax)
+            }
+            if b >= 128 {
+                let width = jp_utf8_scalar_len(self.input, p)
+                if width < 0 {
+                    return Err(JsonProjectErr.InvalidSyntax)
+                }
+                p += width
+                continue
             }
             p += 1
         }
@@ -641,6 +683,23 @@ impl JsonSliceCursor {
                 return Err(JsonProjectErr.InvalidSyntax)
             }
             if b != 92 {
+                if b >= 128 {
+                    let width = jp_utf8_scalar_len(self.input, p)
+                    if width < 0 {
+                        return Err(JsonProjectErr.InvalidSyntax)
+                    }
+                    if w + width > cap {
+                        return Err(JsonProjectErr.EscapedStringRequiresScratch)
+                    }
+                    let mut k: i64 = 0
+                    while k < width {
+                        scratch[w + k] = self.input[p + k]
+                        k += 1
+                    }
+                    w += width
+                    p += width
+                    continue
+                }
                 if w >= cap { return Err(JsonProjectErr.EscapedStringRequiresScratch) }
                 scratch[w] = b
                 w += 1
@@ -991,6 +1050,14 @@ impl JsonSliceCursor {
                 } else {
                     return Err(JsonProjectErr.InvalidEscape)
                 }
+                continue
+            }
+            if b >= 128 {
+                let width = jp_utf8_scalar_len(self.input, p)
+                if width < 0 {
+                    return Err(JsonProjectErr.InvalidSyntax)
+                }
+                p += width
                 continue
             }
             p += 1

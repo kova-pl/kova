@@ -8,7 +8,7 @@ import rt.sync.legacy_wait_queue.{KovaLegacyWaitQueue, kova_wait_queue_empty, ko
                                   kova_wait_queue_wake_detached}
 import rt.sync.obs.{sync_lock_tracking, sync_comutex_event}
 import rt.sync.storage.{source_for}
-import rt.sync.waiters.{WAIT_PENDING, WAIT_READY, WAIT_CANCELED, NO_ARM, WAITER_NODE, WAITER_OWNER,
+import rt.sync.waiters.{WaitLimits, WAIT_PENDING, WAIT_READY, WAIT_CANCELED, NO_ARM, WAITER_NODE, WAITER_OWNER,
                         WAITER_RETIRE, WAITER_PREDICATE, SOURCE_QUEUE, read, write,
                         source_lock, source_unlock, pump_unlock}
 
@@ -86,18 +86,37 @@ pub fn comutex_observe(owner: usize, acquired: bool) {
     }
 }
 
+fn uninterruptible_limits() -> WaitLimits {
+    return WaitLimits {
+        deadline: 0, deadline_arm: NO_ARM,
+        cancel: 0, cancel_arm: NO_ARM,
+        task: 0, uninterruptible: true,
+        arms: 0, count: 0,
+    }
+}
+
 pub fn wait_comutex(owner: usize, predicate: Predicate, cancel: *mut void, deadline: i64) -> i32 {
-    return wait_predicate(owner, predicate, 0, 0, 0, cancel, deadline, true, true, false, true)
+    return wait_predicate(owner, predicate, 0, 0, 0, builtin.addr(cancel), deadline, true, true, false, true, false)
+}
+
+pub fn wait_comutex_uninterruptible(owner: usize, predicate: Predicate) -> i32 {
+    return wait_predicate(owner, predicate, 0, 0, 0, 0, 0, true, true, false, true, true)
 }
 
 pub fn wait_native(owner: usize, predicate: Predicate, first: usize, second: usize, third: usize,
                   cancel: *mut void, deadline: i64, fast: bool, lock_wait: bool, pin_data: bool) -> i32 {
-    return wait_predicate(owner, predicate, first, second, third, cancel, deadline, fast, lock_wait, pin_data, false)
+    return wait_predicate(owner, predicate, first, second, third, builtin.addr(cancel), deadline, fast, lock_wait, pin_data, false, false)
+}
+
+pub fn wait_native_uninterruptible(owner: usize, predicate: Predicate, first: usize, second: usize, third: usize,
+                                   fast: bool, lock_wait: bool, pin_data: bool) -> i32 {
+    return wait_predicate(owner, predicate, first, second, third, 0, 0, fast, lock_wait, pin_data, false, true)
 }
 
 fn wait_predicate(owner: usize, predicate: Predicate, first: usize, second: usize, third: usize,
-                  cancel: *mut void, deadline: i64, fast: bool, lock_wait: bool, pin_data: bool, comutex: bool) -> i32 {
-    if unsafe { keel_task_is_canceled() } { return WAIT_CANCELED }
+                  cancel: usize, deadline: i64, fast: bool, lock_wait: bool, pin_data: bool,
+                  comutex: bool, uninterruptible: bool) -> i32 {
+    if !uninterruptible && unsafe { keel_task_is_canceled() } { return WAIT_CANCELED }
     let mut storage = empty_waiter()
     let waiter = unsafe { builtin.addr(builtin.stack_addr(storage)) }
     let observed = comutex && unsafe { sync_lock_tracking() }
@@ -114,7 +133,7 @@ fn wait_predicate(owner: usize, predicate: Predicate, first: usize, second: usiz
         write[u64](waiter + WAITER_OBSERVER, unsafe { keel_carrier_current_owner_id() })
         write[WaitRetire](waiter + WAITER_RETIRE, retire)
     }
-    let mut limits = wait_limits(builtin.addr(cancel), deadline)
+    let mut limits = if uninterruptible { uninterruptible_limits() } else { wait_limits(cancel, deadline) }
     if fast {
         let status = probe_waiter(waiter, unsafe { builtin.addr(builtin.stack_addr(limits)) }, 0)
         if status != WAIT_PENDING { return status }
@@ -149,10 +168,11 @@ pub fn completion_wait(owner: usize, cancel: usize, deadline: i64) -> i32 {
     return wait_resource(source_for(owner), owner, apply, 0, cancel, deadline)
 }
 
-pub fn arm_predicate_stackless(owner: usize, predicate: Predicate, first: usize, second: usize, third: usize,
-                               cancel: usize, deadline: i64, fast: bool, lock_wait: bool, comutex: bool,
-                               op: usize, ctx: usize, state: usize, out_deadline: usize) -> i32 {
-    if unsafe { keel_task_is_canceled() } { return WAIT_CANCELED }
+fn arm_predicate_stackless_with_policy(owner: usize, predicate: Predicate, first: usize, second: usize, third: usize,
+                                       cancel: usize, deadline: i64, fast: bool, lock_wait: bool, comutex: bool,
+                                       uninterruptible: bool, op: usize, ctx: usize, state: usize,
+                                       out_deadline: usize) -> i32 {
+    if !uninterruptible && unsafe { keel_task_is_canceled() } { return WAIT_CANCELED }
     let observed = comutex && unsafe { sync_lock_tracking() }
     let plain: WaitApply = |arg: usize| { return native_apply(arg) }
     let tracked: WaitApply = |arg: usize| { return comutex_apply(arg) }
@@ -167,13 +187,27 @@ pub fn arm_predicate_stackless(owner: usize, predicate: Predicate, first: usize,
         write[u64](state + WAITER_OBSERVER, unsafe { keel_carrier_current_owner_id() })
         write[WaitRetire](state + WAITER_RETIRE, retire)
     }
-    let mut limits = wait_limits(cancel, deadline)
+    let mut limits = if uninterruptible { uninterruptible_limits() } else { wait_limits(cancel, deadline) }
     if fast {
         let status = probe_waiter(state, unsafe { builtin.addr(builtin.stack_addr(limits)) }, 0)
         if status != WAIT_PENDING { return status }
     }
     let register: WaitRegister = |arg: usize| { register_waiter(arg) }
     return wait_arm_stackless(state, limits, op, ctx, register, out_deadline)
+}
+
+pub fn arm_predicate_stackless(owner: usize, predicate: Predicate, first: usize, second: usize, third: usize,
+                               cancel: usize, deadline: i64, fast: bool, lock_wait: bool, comutex: bool,
+                               op: usize, ctx: usize, state: usize, out_deadline: usize) -> i32 {
+    return arm_predicate_stackless_with_policy(owner, predicate, first, second, third, cancel, deadline, fast,
+        lock_wait, comutex, false, op, ctx, state, out_deadline)
+}
+
+pub fn arm_predicate_stackless_uninterruptible(owner: usize, predicate: Predicate, first: usize, second: usize,
+                                               third: usize, fast: bool, lock_wait: bool, comutex: bool,
+                                               op: usize, ctx: usize, state: usize, out_deadline: usize) -> i32 {
+    return arm_predicate_stackless_with_policy(owner, predicate, first, second, third, 0, 0, fast,
+        lock_wait, comutex, true, op, ctx, state, out_deadline)
 }
 
 pub fn arm_resource_stackless(source: usize, owner: usize, apply: WaitApply, data: usize,

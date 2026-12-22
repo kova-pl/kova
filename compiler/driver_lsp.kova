@@ -15,7 +15,7 @@ import std.mem.{ByteSize, ArenaMgr, free}
 
 pub const LSP_MAX_BODY: i64 = 67108864
 pub const LSP_MAX_HEADER: i64 = 8192
-pub struct LspFrame { body: String, consumed: i64, }
+pub struct LspFrame { pub body: String, pub consumed: i64, }
 
 // None means incomplete input. An error is terminal: there is no reliable
 // resynchronization point after a malformed Content-Length header.
@@ -69,7 +69,7 @@ pub fn lsp_encode_frame(body: String) -> Result[String, String] {
     return Ok(f"Content-Length: {length}\r\n\r\n" + body)
 }
 
-pub struct LspPosition { line: i64, character: i64, }
+pub struct LspPosition { pub line: i64, pub character: i64, }
 
 fn lsp_utf8_width(first: i64) -> i64 {
     return if first < 192 { 1 } else if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
@@ -247,27 +247,41 @@ pub fn lsp_path_uri(path: String) -> String {
     return copy_string(unsafe { keel_buf_as_str(buffer) })
 }
 
-pub struct LspDocument { uri: String, version: i64, text: String, }
+pub struct LspDocument { pub uri: String, pub version: i64, pub text: String, }
+pub const LSP_PROTOCOL_ARENA_ROTATE_BYTES: i64 = 8388608
+pub const LSP_QUERY_ARENA_ROTATE_BYTES: i64 = 268435456
+const LSP_ARENA_BUDGET_BYTES: u64 = 1073741824
+
 pub struct LspServer {
     initialized: bool, shutdown: bool, exited: bool,
     workspace: String, revision: i64,
-    documents: DomainVec[LspDocument],
+    pub documents: DomainVec[LspDocument],
     // Open spellings live in documents. The parallel vectors below hold
     // recent closed aliases only, not a log of every past didOpen.
     paths: DomainVec[String], uris: DomainVec[String],
-    use_semantic_cache: bool,
-    query_engine: Option[LspQueryEngine],
+    pub use_semantic_cache: bool,
+    pub query_arena: Option[ArenaMgr],
+    pub query_engine: Option[LspQueryEngine],
 }
 pub fn lsp_server_new() -> LspServer {
     return LspServer { initialized: false, shutdown: false, exited: false, workspace: "", revision: 0,
         documents: DomainVec[LspDocument].new(), paths: DomainVec[String].new(), uris: DomainVec[String].new(),
-        use_semantic_cache: false, query_engine: None }
+        use_semantic_cache: false, query_arena: None, query_engine: None }
+}
+pub fn lsp_server_ensure_query_arena(mut server: LspServer) -> ArenaMgr {
+    if let Some(arena) = server.query_arena {
+        return arena
+    }
+    let fresh = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
+    server.query_arena = Some(fresh)
+    return fresh
 }
 pub fn lsp_server_ensure_engine(mut server: LspServer) -> LspQueryEngine {
     if let Some(engine) = server.query_engine {
         return engine
     }
-    let fresh = LspQueryEngine.new()
+    let query_arena = lsp_server_ensure_query_arena(mut server)
+    let fresh = with (mem: query_arena) { LspQueryEngine.new() }
     server.query_engine = Some(fresh)
     return fresh
 }
@@ -276,9 +290,21 @@ fn lsp_server_clear_cache(mut server: LspServer) {
         engine.destroy()
         server.query_engine = None
     }
+    if let Some(query_arena) = server.query_arena {
+        query_arena.destroy()
+        server.query_arena = None
+    }
+}
+fn lsp_server_maybe_rotate_query_arena(mut server: LspServer) {
+    if let Some(query_arena) = server.query_arena {
+        if query_arena.used() > LSP_QUERY_ARENA_ROTATE_BYTES {
+            lsp_server_clear_cache(mut server)
+        }
+    }
 }
 pub fn lsp_server_destroy(server: LspServer) {
     if let Some(engine) = server.query_engine { engine.destroy() }
+    if let Some(query_arena) = server.query_arena { query_arena.destroy() }
     let documents = server.documents
     let paths = server.paths
     let uris = server.uris
@@ -484,8 +510,13 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
         let Some(removed) = server.documents.remove(index) else { return "" }
         lsp_remember_closed_alias(server, path, removed.uri)
         if let Some(engine) = server.query_engine {
-            engine.did_close(path)
+            if let Some(query_arena) = server.query_arena {
+                with (mem: query_arena) { engine.did_close(copy_string(path)) }
+            } else {
+                engine.did_close(path)
+            }
         }
+        lsp_server_maybe_rotate_query_arena(mut server)
         server.revision += 1
         return lsp_publish(removed, "[]")
     }
@@ -498,8 +529,19 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
             }
         }
         if let Some(engine) = server.query_engine {
-            engine.did_save(path, saved_text)
+            if let Some(query_arena) = server.query_arena {
+                with (mem: query_arena) {
+                    let copied_text: Option[String] = match saved_text {
+                        Some(t) => Some(copy_string(t)),
+                        None => None,
+                    }
+                    engine.did_save(copy_string(path), copied_text)
+                }
+            } else {
+                engine.did_save(path, saved_text)
+            }
         }
+        lsp_server_maybe_rotate_query_arena(mut server)
         if index < 0 { return "" }
         server.revision += 1
         if !diagnose { return "" }
@@ -511,7 +553,13 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
         let document = LspDocument { uri: uri, version: version, text: text }
         if index >= 0 { server.documents.set(index, document) } else { server.documents.push(document) }
         if let Some(engine) = server.query_engine {
-            engine.did_open(path, uri, version, text)
+            if let Some(query_arena) = server.query_arena {
+                with (mem: query_arena) {
+                    engine.did_open(copy_string(path), copy_string(uri), version, copy_string(text))
+                }
+            } else {
+                engine.did_open(path, uri, version, text)
+            }
         }
         if server.workspace == "" {
             let mut end = byte_len(path) - 1
@@ -537,9 +585,16 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
         }
         server.documents.set(index, LspDocument { uri: previous.uri, version: version, text: text })
         if let Some(engine) = server.query_engine {
-            let _changed = engine.did_change(path, version, text)
+            if let Some(query_arena) = server.query_arena {
+                with (mem: query_arena) {
+                    let _changed = engine.did_change(copy_string(path), version, copy_string(text))
+                }
+            } else {
+                let _changed = engine.did_change(path, version, text)
+            }
         }
     }
+    lsp_server_maybe_rotate_query_arena(mut server)
     server.revision += 1
     if !diagnose { return "" }
     return lsp_diagnose(mut server, server.documents.index_get(lsp_document_index(server, uri)), method, params, query)
@@ -648,7 +703,8 @@ fn lsp_copy_server(server: LspServer) -> LspServer {
     copy.workspace = copy_string(server.workspace)
     copy.revision = server.revision
     copy.use_semantic_cache = server.use_semantic_cache
-    for document in server.documents {
+    for i in 0..server.documents.len() {
+        let document = server.documents.index_get(i)
         copy.documents.push(LspDocument { uri: copy_string(document.uri), version: document.version, text: copy_string(document.text) })
     }
     for i in 0..server.paths.len() {
@@ -667,9 +723,26 @@ fn lsp_stdio_read(mut server: LspServer, pending: String) -> Result[Option[Strin
     return Ok(Some(rest))
 }
 
+pub fn lsp_rotate_protocol_arena(mut server: LspServer, pending: String, arena: ArenaMgr) -> (LspServer, String, ArenaMgr) {
+    let fresh = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
+    let (mut copy, tail) = with (mem: fresh) { (lsp_copy_server(server), copy_string(pending)) }
+    // Transfer the persistent query arena and engine only when query_engine is
+    // owned by an independent query_arena. If query_arena is None, any engine
+    // lives in the expiring protocol arena and must be destroyed with `server`.
+    if server.query_arena.is_some() {
+        copy.query_arena = server.query_arena
+        copy.query_engine = server.query_engine
+        server.query_arena = None
+        server.query_engine = None
+    }
+    lsp_server_destroy(server)
+    arena.destroy()
+    return (copy, tail, fresh)
+}
+
 pub fn driver_lsp_run_stdio() -> i64 {
     stage1_init_streams()
-    let mut arena = ArenaMgr.create(ByteSize.b(1073741824))
+    let mut arena = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
     let mut server = with (mem: arena) { lsp_server_new() }
     server.use_semantic_cache = true
     let mut pending = ""
@@ -683,16 +756,13 @@ pub fn driver_lsp_run_stdio() -> i64 {
         let Some(rest) = next else { status = lsp_exit_status(server); break }
         if lsp_exited(server) { status = lsp_exit_status(server); break }
         pending = rest
-        // Retain live overlays and an incomplete frame while reclaiming
-        // protocol scratch. Semantic analysis already has its own arena.
-        if arena.used() > 8388608 {
-            let fresh = ArenaMgr.create(ByteSize.b(1073741824))
-            let (copy, tail) = with (mem: fresh) { (lsp_copy_server(server), copy_string(pending)) }
-            lsp_server_destroy(server)
-            arena.destroy()
-            server = copy
-            pending = tail
-            arena = fresh
+        // Retain live overlays, incomplete frame, and persistent QueryDb
+        // (which owns its own query_arena) while reclaiming protocol scratch.
+        if arena.used() > LSP_PROTOCOL_ARENA_ROTATE_BYTES {
+            let (next_server, next_pending, next_arena) = lsp_rotate_protocol_arena(mut server, pending, arena)
+            server = next_server
+            pending = next_pending
+            arena = next_arena
         }
     }
     lsp_server_destroy(server)

@@ -1201,6 +1201,263 @@ fn test_concatenated_fcs_output_budget() -> i64 {
     return 0
 }
 
+
+fn verify_sticky_decoder_error(mut decoder: ZstdDecoder, expected: ZstdErr, label: String) -> i64 {
+    match decoder.write(ByteString.from_str("x")) {
+        Ok(_) => { return fail(label + " sticky write") },
+        Err(error) => {
+            if expect_err(label + " sticky write", error, expected) != 0 {
+                return 1
+            }
+        },
+    }
+    match decoder.read(ByteSize.b(1)) {
+        Ok(move value) => {
+            value.drop()
+            return fail(label + " sticky read")
+        },
+        Err(error) => {
+            if expect_err(label + " sticky read", error, expected) != 0 {
+                return 2
+            }
+        },
+    }
+    return match decoder.finish() {
+        Ok(_) => fail(label + " sticky finish"),
+        Err(error) => expect_err(label + " sticky finish", error, expected),
+    }
+}
+
+fn verify_early_limit_reject(frame: ByteString, limits: ZstdLimits, options: ZstdOptions,
+    chunked: bool, expected_err: ZstdErr, max_available: i64, label: String,
+) -> i64 {
+    let mut decoder = ZstdDecoder.create(limits, options) catch { return 1 }
+    defer decoder.close()
+    let mut rejected = false
+    if !chunked {
+        match decoder.write(frame) {
+            Ok(_) => {},
+            Err(error) => {
+                if expect_err(label + " single-shot write", error, expected_err) != 0 {
+                    return 2
+                }
+                rejected = true
+            },
+        }
+    } else {
+        let sizes: [4]i64 = [1, 3, 2, 4]
+        let mut offset = 0
+        let mut turn = 0
+        while offset < frame.len() {
+            let count = zstd_test_min(sizes[turn % 4], frame.len() - offset)
+            let mut chunk = Bytes.try_with_capacity(count) catch { return 3 }
+            if append_bytestring_range(mut chunk, frame, offset, count) != 0 {
+                chunk.drop()
+                return 4
+            }
+            let result = decoder.write(ByteString.from_slice(chunk.as_slice()))
+            chunk.drop()
+            match result {
+                Ok(_) => {},
+                Err(error) => {
+                    if expect_err(label + " chunked write", error, expected_err) != 0 {
+                        return 5
+                    }
+                    rejected = true
+                    break
+                },
+            }
+            offset += count
+            turn += 1
+        }
+    }
+    if !rejected {
+        return fail(label + " expected error during write")
+    }
+    if decoder.available() > max_available {
+        return fail(label + " expanded output before limit check")
+    }
+    if verify_sticky_decoder_error(mut decoder, expected_err, label) != 0 {
+        return 6
+    }
+    return 0
+}
+
+fn verify_repeated_byte_decode(frame: ByteString, limits: ZstdLimits, options: ZstdOptions,
+    chunked: bool, expected_len: i64, expected_byte: u8, label: String,
+) -> i64 {
+    let decoded = if chunked {
+        decoder_chunked(frame, limits, options) catch { return fail(label + " chunked decode") }
+    } else {
+        decode_all(frame, limits, options) catch { return fail(label + " single-shot decode") }
+    }
+    defer decoded.drop()
+    if decoded.len() != expected_len {
+        return fail(label + " decoded length mismatch")
+    }
+    let mut index = 0
+    while index < expected_len {
+        if (decoded.at(index) ?? 0) != expected_byte {
+            return fail(label + " decoded byte mismatch")
+        }
+        index += 1
+    }
+    return 0
+}
+
+fn test_early_expansion_ratio_checks() -> i64 {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let options = ZstdOptions.defaults()
+
+    // 1-4 & 6: Full RLE frame (10 bytes -> 131072 bytes of 'A'), ratio = 16 vs disabled (0),
+    // single-shot vs chunked, plus simultaneous output + ratio limit priority.
+    let rle_128k = hex_decode("28b52ffd003803001041") catch { return 1 }
+    let ratio_limits = ZstdLimits.create(
+        ByteSize.b(256 * 1024),
+        ByteSize.b(1024),
+        ByteSize.b(256 * 1024),
+        16,
+    ) catch { return 2 }
+    if verify_early_limit_reject(rle_128k, ratio_limits, options, false,
+        ZstdErr.RatioLimitExceeded, 0, "rle 128k ratio single-shot",
+    ) != 0 {
+        return 3
+    }
+    if verify_early_limit_reject(rle_128k, ratio_limits, options, true,
+        ZstdErr.RatioLimitExceeded, 0, "rle 128k ratio chunked",
+    ) != 0 {
+        return 4
+    }
+    let disabled_limits = ZstdLimits.create(
+        ByteSize.b(256 * 1024),
+        ByteSize.b(1024),
+        ByteSize.b(256 * 1024),
+        0,
+    ) catch { return 5 }
+    if verify_repeated_byte_decode(rle_128k, disabled_limits, options, false,
+        131072, 65, "rle 128k ratio disabled single-shot",
+    ) != 0 {
+        return 6
+    }
+    if verify_repeated_byte_decode(rle_128k, disabled_limits, options, true,
+        131072, 65, "rle 128k ratio disabled chunked",
+    ) != 0 {
+        return 7
+    }
+    let both_exceeded = ZstdLimits.create(
+        ByteSize.b(256 * 1024),
+        ByteSize.b(1024),
+        ByteSize.b(200),
+        16,
+    ) catch { return 8 }
+    if verify_early_limit_reject(rle_128k, both_exceeded, options, false,
+        ZstdErr.OutputLimitExceeded, 0, "rle 128k output priority over ratio",
+    ) != 0 {
+        return 9
+    }
+
+    // 5 & 6: Exact expansion ratio boundary (10B -> 160B succeeds at ratio 16; 161B fails).
+    let rle_exact = hex_decode("28b52ffd000003050042") catch { return 10 }
+    let rle_over_one = hex_decode("28b52ffd00000b050042") catch { return 11 }
+    if verify_repeated_byte_decode(rle_exact, ratio_limits, options, false,
+        160, 66, "rle exact ratio boundary single-shot",
+    ) != 0 {
+        return 12
+    }
+    if verify_repeated_byte_decode(rle_exact, ratio_limits, options, true,
+        160, 66, "rle exact ratio boundary chunked",
+    ) != 0 {
+        return 13
+    }
+    if verify_early_limit_reject(rle_over_one, ratio_limits, options, false,
+        ZstdErr.RatioLimitExceeded, 0, "rle ratio boundary +1 single-shot",
+    ) != 0 {
+        return 14
+    }
+    if verify_early_limit_reject(rle_over_one, ratio_limits, options, true,
+        ZstdErr.RatioLimitExceeded, 0, "rle ratio boundary +1 chunked",
+    ) != 0 {
+        return 15
+    }
+
+    // Raw block pre-check: rejects OutputLimitExceeded before writing any output bytes.
+    let mut raw_buf = Bytes.try_with_capacity(49) catch { return 16 }
+    defer raw_buf.drop()
+    if append_window_frame_header(mut raw_buf) != 0 { return 17 }
+    if push_u24le(mut raw_buf, (40 << 3) | (0 << 1) | 1) != 0 { return 18 }
+    let mut raw_i = 0
+    while raw_i < 40 {
+        raw_buf.push_byte(88) catch { return 19 }
+        raw_i += 1
+    }
+    let raw_tight = ZstdLimits.create(ByteSize.b(2048), ByteSize.b(1024), ByteSize.b(20), 0) catch { return 20 }
+    if verify_early_limit_reject(ByteString.from_slice(raw_buf.as_slice()), raw_tight, options, false,
+        ZstdErr.OutputLimitExceeded, 0, "raw block early output limit",
+    ) != 0 {
+        return 21
+    }
+
+    // 7: Compressed blocks — zero-sequence literals, long match, and trailing literals.
+    // 13B -> 400B 'C' (budget at ratio 16 is 208B).
+    let comp_zero_seq = hex_decode("28b52ffd000025000005194300") catch { return 22 }
+    if verify_early_limit_reject(comp_zero_seq, ratio_limits, options, false,
+        ZstdErr.RatioLimitExceeded, 0, "compressed zero-seq early ratio",
+    ) != 0 {
+        return 23
+    }
+    if verify_early_limit_reject(comp_zero_seq, ratio_limits, options, true,
+        ZstdErr.RatioLimitExceeded, 0, "compressed zero-seq early ratio chunked",
+    ) != 0 {
+        return 24
+    }
+    if verify_repeated_byte_decode(comp_zero_seq, disabled_limits, options, false,
+        400, 67, "compressed zero-seq ratio disabled",
+    ) != 0 {
+        return 25
+    }
+
+    // 18B -> 1 literal ('A') + 400B match = 401B (budget at ratio 16 is 288B).
+    let comp_long_match = hex_decode("28b52ffd00004d00000841015401002c8d01") catch { return 26 }
+    if verify_early_limit_reject(comp_long_match, ratio_limits, options, false,
+        ZstdErr.RatioLimitExceeded, 1, "compressed long match early ratio",
+    ) != 0 {
+        return 27
+    }
+    if verify_early_limit_reject(comp_long_match, ratio_limits, options, true,
+        ZstdErr.RatioLimitExceeded, 1, "compressed long match early ratio chunked",
+    ) != 0 {
+        return 28
+    }
+    if verify_repeated_byte_decode(comp_long_match, disabled_limits, options, false,
+        401, 65, "compressed long match ratio disabled",
+    ) != 0 {
+        return 29
+    }
+
+    // 18B -> 1 literal + 3B match + 400B trailing literals = 404B 'D' (budget at ratio 16 is 288B).
+    let comp_tail_lits = hex_decode("28b52ffd00004d0000151944015401000001") catch { return 30 }
+    if verify_early_limit_reject(comp_tail_lits, ratio_limits, options, false,
+        ZstdErr.RatioLimitExceeded, 4, "compressed trailing literals early ratio",
+    ) != 0 {
+        return 31
+    }
+    if verify_early_limit_reject(comp_tail_lits, ratio_limits, options, true,
+        ZstdErr.RatioLimitExceeded, 4, "compressed trailing literals early ratio chunked",
+    ) != 0 {
+        return 32
+    }
+    if verify_repeated_byte_decode(comp_tail_lits, disabled_limits, options, false,
+        404, 68, "compressed trailing literals ratio disabled",
+    ) != 0 {
+        return 33
+    }
+
+    if (unsafe { keel_rt_audit_live_handles() }) != handles {
+        return fail("early expansion ratio tests leaked a heap handle")
+    }
+    return 0
+}
+
 fn main() -> i64 {
     let vectors = test_vectors()
     if vectors != 0 {
@@ -1245,6 +1502,10 @@ fn main() -> i64 {
     let concat_fcs = test_concatenated_fcs_output_budget()
     if concat_fcs != 0 {
         return 200 + concat_fcs
+    }
+    let early_ratio = test_early_expansion_ratio_checks()
+    if early_ratio != 0 {
+        return 220 + early_ratio
     }
     println("zstd_stream DWU 036 PASS")
     return 0

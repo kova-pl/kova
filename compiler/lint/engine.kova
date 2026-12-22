@@ -188,8 +188,10 @@ fn driver_lint_budget_radix(text: String) -> i64 {
     return 10
 }
 
-// Parse only integer literals that fit in u64.
+// Parse Kova integer literals, saturating values above u64::MAX while still
+// validating every remaining digit so malformed tokens never match.
 fn driver_lint_unsigned_literal(text: String) -> Option[u64] {
+    if text == "" || str_at(text, 0) == 95 { return None }
     let base = driver_lint_budget_radix(text)
     let radix = builtin.lossy_to[u64](base)
     let mut i = if base == 10 { 0 } else { 2 }
@@ -204,14 +206,15 @@ fn driver_lint_unsigned_literal(text: String) -> Option[u64] {
             else { return None }
         if digit >= base { return None }
         let d = builtin.lossy_to[u64](digit); digits += 1
-        if value > (max - d) / radix { return None }; value = value * radix + d
+        if value > (max - d) / radix { value = max }
+        else { value = value * radix + d }
     }
     if digits == 0 { return None }
     return Some(value)
 }
 
 fn driver_lint_unbounded_bytesize(unit: String, literal: String) -> bool {
-    let factor: u64 = if unit == "b" { 1 } else if unit == "kib" { 1024 }
+    let factor: u64 = if unit == "b" || unit == "new" { 1 } else if unit == "kib" { 1024 }
         else if unit == "mib" { 1048576 } else if unit == "gib" { 1073741824 }
         else if unit == "tib" { 1099511627776 }
         else if unit == "kb" { 1000 } else if unit == "mb" { 1000000 }
@@ -219,7 +222,7 @@ fn driver_lint_unbounded_bytesize(unit: String, literal: String) -> bool {
     if factor == 0 { return false }
     let Some(value) = driver_lint_unsigned_literal(literal) else { return false }
     let max: u64 = 18446744073709551615
-    if value > max / factor { return false }
+    if value > max / factor { return true }
     let bytes = value * factor
     return bytes >= 9223372036854775807
 }
@@ -573,7 +576,7 @@ fn driver_lint_phase_one(items: DriverFindingIndex, file: String, source: String
         if text == "ArenaMgr" && driver_lint_tok(tokens, i + 1) == "." {
             let constructor = driver_lint_tok(tokens, i + 2)
             let explicit = constructor == "unbounded" || constructor == "try_unbounded" || constructor == "unbounded_budget"
-            if !explicit && constructor != "new" && constructor != "create" && constructor != "try_create" && constructor != "scoped" { continue }
+            if !explicit && constructor != "new" && constructor != "named" && constructor != "create" && constructor != "try_create" && constructor != "scoped" { continue }
             let mut open = i + 3
             if constructor == "scoped" && driver_lint_tok(tokens, open) == "[" {
                 open = driver_lint_match(tokens, open, "[", "]") + 1
@@ -584,7 +587,7 @@ fn driver_lint_phase_one(items: DriverFindingIndex, file: String, source: String
             let after = driver_lint_tok(tokens, open + 7)
             let sized = limit == "ByteSize" && driver_lint_tok(tokens, open + 2) == "." &&
                 driver_lint_tok(tokens, open + 4) == "(" && driver_lint_tok(tokens, open + 6) == ")" &&
-                (after == ")" || after == "?" || after == "catch" || (constructor == "scoped" && after == ",")) &&
+                (after == ")" || after == "," || after == "?" || after == "orelse" || after == "catch") &&
                 driver_lint_unbounded_bytesize(driver_lint_tok(tokens, open + 3), driver_lint_tok(tokens, open + 5))
             if explicit || raw || sized {
                 driver_lint_emit(items, file, source, "W1210", "give the arena a finite allocation budget", token)

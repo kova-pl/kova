@@ -162,7 +162,12 @@ pub fn cli_command_for[T]() -> Command {
         let __required = !f.is_optional && !f.is_bool && !__has_default
         if __spec.positional {
             let mut __a = if __required { Arg.required(__long) } else { Arg.optional(__long) }
+            comptime if f.is_bool { __a.spec.positional_bool = true }
             if __spec.help != "" { __a = __a.help(__spec.help) }
+            match __spec.env {
+                Some(__e) => { __a.spec.env = Some(__e) },
+                None => {},
+            }
             match __spec.default {
                 Some(__d) => { __a = __a.default_val(__d) },
                 None => {},
@@ -217,11 +222,24 @@ fn decode_cli_matches[T](m: Matches) -> Result[T, CliErr] {
     comptime for (idx, f) in meta.fields(comptime T) {
         let __slot = m.slot(idx) ?? MatchSlot.empty(f.name, MatchKind.NamedOption)
         comptime if f.is_bool {
-            comptime if f.has_default {
-                __b.set(f, __slot.bool_value() ?? f.default_value)
-            } else {
-                __b.set(f, __slot.bool_value() ?? false)
+            let __bool_val: bool = match __slot.bool_value() {
+                Some(__v) => __v,
+                None => {
+                    match __slot.raw() {
+                        Some(__bad) => {
+                            return Err(CliErr.Parse(command_error(CommandErrKind.InvalidBool,
+                                "invalid boolean '" + __bad + "' for '" + f.name + "'", f.name)))
+                        },
+                        None => {},
+                    }
+                    comptime if f.has_default {
+                        f.default_value
+                    } else {
+                        false
+                    }
+                },
             }
+            __b.set(f, __bool_val)
         } else comptime if f.is_string {
             comptime if f.has_default {
                 __b.set(f, __slot.raw() ?? f.default_value)
@@ -278,7 +296,20 @@ fn decode_cli_matches[T](m: Matches) -> Result[T, CliErr] {
             comptime if f.inner_is_string {
                 __b.set(f, __slot.raw())
             } else comptime if meta.type_name[f.Element]() == "bool" {
-                __b.set(f, __slot.bool_value())
+                let __opt_bool: f.Type = match __slot.bool_value() {
+                    Some(__v) => Some(__v),
+                    None => {
+                        match __slot.raw() {
+                            Some(__bad) => {
+                                return Err(CliErr.Parse(command_error(CommandErrKind.InvalidBool,
+                                    "invalid boolean '" + __bad + "' for '" + f.name + "'", f.name)))
+                            },
+                            None => {},
+                        }
+                        None
+                    },
+                }
+                __b.set(f, __opt_bool)
             } else comptime if f.inner_is_numeric && !f.inner_is_float {
                 let __opt_int: f.Type = match __slot.i64_value() {
                     Some(__n) => {
@@ -289,7 +320,16 @@ fn decode_cli_matches[T](m: Matches) -> Result[T, CliErr] {
                         }
                         Some(__checked)
                     },
-                    None => None,
+                    None => {
+                        match __slot.raw() {
+                            Some(__bad) => {
+                                return Err(CliErr.Parse(command_error(CommandErrKind.InvalidInt,
+                                    "invalid integer '" + __bad + "' for '" + f.name + "'", f.name)))
+                            },
+                            None => {},
+                        }
+                        None
+                    },
                 }
                 __b.set(f, __opt_int)
             } else comptime if f.inner_is_float {

@@ -1,0 +1,57 @@
+import std.cli
+import std.collections.{Vec}
+import std.mem.{ByteSize, ArenaMgr}
+
+@no_suspend
+fn env_none(key: String) -> Option[String] {
+    return None
+}
+
+@no_suspend
+fn env_bad(key: String) -> Option[String] {
+    if key == "VERBOSE" { return Some("abc") }
+    return None
+}
+
+@test("count env zero and descendant precedence")
+fn cli_count_env_and_descendant_tests() -> void {
+    let arena = ArenaMgr.create(ByteSize.b(16 * 1048576))
+    defer arena.destroy()
+    with (mem: arena) {
+        let child = Command.new("run")
+            .opt(Opt.count("verbose"))
+        let root = Command.new("tool")
+            .global_opt(Opt.count("verbose").short("v").env("VERBOSE").default_val("0"))
+            .subcommand(child)
+
+        let mut child_args = Vec[String].new()
+        defer child_args.drop()
+        child_args.push("run")
+        child_args.push("--verbose")
+        match root.parse_with_env(child_args, env_none) {
+            Ok(ParseResult.Matched(matches)) => {
+                assert_eq(matches.get_count("verbose"), 1)
+                assert_eq(matches.value_source("verbose"), Some(ValueSource.Cli))
+                let Some(sub) = matches.subcommand_matches() else { assert(false); return }
+                assert_eq(sub.get_count("verbose"), 1)
+                assert_eq(sub.value_source("verbose"), Some(ValueSource.Cli))
+            },
+            _ => { assert(false) },
+        }
+
+        let inherited = Command.new("tool")
+            .global_opt(Opt.count("verbose").short("v").env("VERBOSE").default_val("2"))
+            .subcommand(Command.new("run"))
+        let mut cli_args = Vec[String].new()
+        defer cli_args.drop()
+        cli_args.push("-v")
+        cli_args.push("run")
+        match inherited.parse_with_env(cli_args, env_bad) {
+            Ok(ParseResult.Matched(matches)) => {
+                assert_eq(matches.get_count("verbose"), 1)
+                assert_eq(matches.value_source("verbose"), Some(ValueSource.Cli))
+            },
+            _ => { assert(false) },
+        }
+    }
+}

@@ -211,9 +211,13 @@ typedef struct {
 
 struct keel_isolation_frame;
 
+/* Captured trap text lives inline with the execution so capture and rethrow
+ * never allocate. Fatal packets keep their own smaller diagnostic bound. */
+#define KEEL_TRAP_MESSAGE_CAPACITY 512u
+
 typedef struct {
     struct keel_isolation_frame* isolation_top;
-    char last_trap[256];
+    char last_trap[KEEL_TRAP_MESSAGE_CAPACITY];
     bool in_trap_handler;
     bool unwinding_trap;
 } keel_isolation_state_t;
@@ -315,6 +319,7 @@ void keel_cleanup_remove(keel_cleanup_node_t* node);
 bool keel_trap_policy_active(void);
 bool keel_trap_unwinding(void);
 keel_isolation_state_t* keel_carrier_isolation(keel_exec_rec_t* rec);
+void keel_trap_info_clear(keel_isolation_state_t* state);
 
 /* Diagnostic count of oversized allocations still owned by the global pool. */
 size_t keel_global_chunk_pool_large_count(void);

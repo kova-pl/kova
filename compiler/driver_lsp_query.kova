@@ -840,6 +840,22 @@ pub fn lspq_is_ident_char(ch: i64) -> bool {
 
 // ── Span-to-Byte Mapping & Doc Comment Extraction ─────────────────────────────
 
+fn lspq_tok_len(stream: SyntaxTokenStream, idx: i64) -> i64 {
+    if idx >= 0 && idx < stream.lengths.len() {
+        let n = stream.lengths.index_get(idx)
+        return if n > 0 { n } else { 0 }
+    }
+    let tw = byte_len(stream.texts.index_get(idx))
+    return if tw > 0 { tw } else { 0 }
+}
+
+fn lspq_diag_bytes(diag: AstDiagnostic, src_len: i64) -> (i64, i64) {
+    let start = if diag.byte_offset < 0 { 0 } else if diag.byte_offset > src_len { src_len } else { diag.byte_offset }
+    let raw_end = diag.byte_offset + if diag.byte_length > 0 { diag.byte_length } else { 0 }
+    let end = if raw_end < start { start } else if raw_end > src_len { src_len } else { raw_end }
+    return (start, end - start)
+}
+
 pub fn lspq_span_bytes(stream: SyntaxTokenStream, span: AstSpan, src_len: i64) -> (i64, i64) {
     let count = stream.len()
     if count == 0 { return (0, 0) }
@@ -850,8 +866,8 @@ pub fn lspq_span_bytes(stream: SyntaxTokenStream, span: AstSpan, src_len: i64) -
     let start_off = stream.offsets.index_get(ts)
     let mut end_off = start_off
     if te <= ts {
-        let tw = byte_len(stream.texts.index_get(ts))
-        end_off = start_off + (if tw > 0 { tw } else { 0 })
+        let tw = lspq_tok_len(stream, ts)
+        end_off = start_off + tw
     } else {
         let mut last = te - 1
         if last >= count { last = count - 1 }
@@ -860,7 +876,7 @@ pub fn lspq_span_bytes(stream: SyntaxTokenStream, span: AstSpan, src_len: i64) -
         if last > ts && stream.kinds.index_get(last) == TOK_EOF {
             last -= 1
         }
-        end_off = stream.offsets.index_get(last) + byte_len(stream.texts.index_get(last))
+        end_off = stream.offsets.index_get(last) + lspq_tok_len(stream, last)
     }
     let clamped_start = if start_off < 0 { 0 } else if start_off > src_len { src_len } else { start_off }
     let clamped_end = if end_off < clamped_start { clamped_start } else if end_off > src_len { src_len } else { end_off }
@@ -1049,7 +1065,11 @@ pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_i
         let mut i: i64 = 0
         while i < ae.arena.diagnostics.len() {
             let sd = ae.arena.diagnostics.index_get(i)
-            let (off, len) = lspq_span_bytes(st, sd.span, src_len)
+            let (off, len) = if sd.byte_offset >= 0 {
+                lspq_diag_bytes(sd, src_len)
+            } else {
+                lspq_span_bytes(st, sd.span, src_len)
+            }
             let hint = diagnostic_hint_suffix(d3_repair_hint(sd.code, ""))
             let msg = sd.msg + hint
             let key = sd.code + ":" + fmt_i64(off) + ":" + sd.msg
