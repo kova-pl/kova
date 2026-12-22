@@ -41,8 +41,8 @@ fn make_tickets(start: i64) -> Vec[Ticket] {
 }
 
 fn main() -> i64 {
-    assert(sizeof[Vec[i64]]() == 24)
-    assert(sizeof[Vec[Ticket]]() == 24)
+    assert(builtin.size_of[Vec[i64]]() == 24)
+    assert(builtin.size_of[Vec[Ticket]]() == 24)
 
     // Empty global Vec shrink is a no-op.
     let empty = Vec[Ticket].new()

@@ -59,7 +59,7 @@ comptime fn verify() -> Result[i64, String] {
 const VERIFIED = comptime verify()
 fn main() {
     assert_eq(VERIFIED, WORD_BYTES)
-    assert_eq(alignof[u16](), 2)
+    assert_eq(builtin.align_of[u16](), 2)
 }
 """
         self.source.write_text(source.replace("WORD_BYTES", "8"))

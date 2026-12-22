@@ -148,7 +148,7 @@ fn f() -> i64 {{
             source.write_text("""\
 import external.{Aligned}
 fn main() -> i64 {
-    assert_eq(sizeof[Aligned](), 64)
+    assert_eq(builtin.size_of[Aligned](), 64)
     return 0
 }
 """, encoding="utf-8")
