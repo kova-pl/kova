@@ -66,6 +66,9 @@ int64_t keel_tls_peer_cn(int64_t handle, char* output, int64_t capacity);
  * negative status. Read returns zero on close_notify or a zero-length request.
  * After a failed I/O operation, close the stream. */
 int64_t keel_tls_write(int64_t handle, const char* data, int64_t length, uint64_t deadline_ns);
+/* Like write, without waiting for socket readiness. On WANT_READ or WANT_WRITE,
+ * wait for that event and retry with the same unwritten buffer. */
+int64_t keel_tls_write_step(int64_t handle, const char* data, int64_t length, uint64_t deadline_ns);
 int64_t keel_tls_read(int64_t handle, char* data, int64_t length, uint64_t deadline_ns);
 /* Like read, without waiting for socket readiness. On WANT_READ or WANT_WRITE,
  * wait for that event and retry. No application bytes were copied. */
