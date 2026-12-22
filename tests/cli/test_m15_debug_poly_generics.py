@@ -300,9 +300,9 @@ fn with_const[T: Step, const N: usize](op: T, x: i64) -> i64 {
     return op.step(x) + builtin.bitcast[i64](N)
 }
 
-// 6) sizeof[T]() in body -> ineligible
+// 6) builtin.size_of[T]() in body -> ineligible
 fn sized_step[T: Step](op: T, x: i64) -> i64 {
-    return op.step(x) + sizeof[T]()
+    return op.step(x) + builtin.size_of[T]()
 }
 
 // 7) comptime fn generic -> ineligible

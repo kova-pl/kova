@@ -24,7 +24,7 @@ PRODUCTION_LIBRARIES = {
 }
 STAGE0_OBJECT = re.compile(
     r"^(?:(?:lexer|parser|formatter|checker|bmeta|eval|lower|loader)\.cpp|"
-    r"(?:boot_from_kir|seed_\w+_(?:stubs|compat))\.c)\.(?:o|obj)$",
+    r"(?:boot_from_bc|seed_\w+_(?:stubs|compat))\.c)\.(?:o|obj)$",
     re.IGNORECASE,
 )
 LIBRARY_FILE = re.compile(r"(?:\.dll\.a|\.a|\.lib|\.dylib|\.dll|\.so(?:\.[^/]+)?)$", re.IGNORECASE)
@@ -264,7 +264,7 @@ class SelfTests(unittest.TestCase):
                 self.audit(arg)
 
     def test_forbidden_seed_objects(self):
-        for name in ("seed_udp_stubs.c.o", "seed_udp_stubs.c.obj", "seed_flight_compat.c.obj", "boot_from_kir.c.o"):
+        for name in ("seed_udp_stubs.c.o", "seed_udp_stubs.c.obj", "seed_flight_compat.c.obj", "boot_from_bc.c.o"):
             with self.subTest(name=name), self.assertRaisesRegex(AuditError, "forbidden Stage-0 object"):
                 self.audit(f"CMakeFiles/keel_seed_wait_stubs.dir/bootstrap/{name}")
 

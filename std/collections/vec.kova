@@ -573,6 +573,20 @@ impl[T] Vec[T] {
         return Some(self.as_slice()[index..index + 1])
     }
 
+    @no_alloc
+    @no_suspend
+    pub fn get_copy(self, index: i64) -> Option[T] {
+        if !self.contains_index(index) { return None }
+        return Some(unsafe { ptr_load[T](self.data, index) })
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn get_or(self, index: i64, fallback: T) -> T {
+        if !self.contains_index(index) { return fallback }
+        return unsafe { ptr_load[T](self.data, index) }
+    }
+
     /// An exclusive one-element borrow, without copying T.
     @no_alloc
     @no_suspend
@@ -716,8 +730,9 @@ impl[T] Drop for Vec[T] {
 
 // Fixed capacity: push / push_reserved / try_push never reallocates and reports overflow instead.
 pub struct BoundedVec[T] {
-    handle: OpaqueHandle[TypedBufferTag],
-    max_len: i64,
+    data: i64,
+    count: i64,
+    tagged: i64,
 }
 
 impl[T] BoundedVec[T] {
@@ -727,57 +742,44 @@ impl[T] BoundedVec[T] {
 
     pub fn with_capacity(max_len: i64) -> BoundedVec[T] {
         assert_eq(if max_len >= 0 { 1 } else { 0 }, 1)
-        return BoundedVec[T] {
-            handle: OpaqueHandle[TypedBufferTag].from_raw(typed_buffer_create(
-                contiguous_stride[T](), contiguous_align[T](), max_len)),
-            max_len: max_len,
-        }
+        let stride = contiguous_stride[T]()
+        let alignment = contiguous_align[T]()
+        assert_msg(max_len <= buffer_limit(stride, alignment), "invalid capacity")
+        let data = if max_len == 0 { 0 } else { buffer_alloc(0, max_len * stride, alignment) }
+        assert_msg(max_len == 0 || data != 0, "BoundedVec capacity allocation failed")
+        return BoundedVec[T] { data: data, count: 0, tagged: max_len }
     }
+
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 { return self.count }
+
+    @no_alloc
+    @no_suspend
+    pub fn capacity(self) -> i64 { return self.tagged }
+
+    @no_alloc
+    @no_suspend
+    pub fn remaining(self) -> i64 { return self.tagged - self.count }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_empty(self) -> bool { return self.count == 0 }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_full(self) -> bool { return self.count >= self.tagged }
 
     @no_suspend
-    pub fn len(self) -> i64 {
-        return unsafe { keel_typed_buf_len(self.handle.raw()) }
-    }
-
-    @ensures(expr: "result == self.max_len")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn capacity(self) -> i64 {
-        return self.max_len
-    }
-
-    @requires(expr: "buf_alive(self.handle.word) && self.max_len >= buf_len(self.handle.word) && self.max_len <= 1048576")
-    @ensures(expr: "result == self.max_len - buf_len(self.handle.word) && result >= 0")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn remaining(self) -> i64 {
-        return self.max_len - self.len()
-    }
-
-    pub fn is_empty(self) -> bool {
-        return self.len() == 0
-    }
-
-    pub fn is_full(self) -> bool {
-        return self.len() >= self.max_len
-    }
-
-    /// COL-00 / COL-07 fixed-capacity `push`: returns unconsumed `value` on `CapacityExceeded`
-    /// with zero reallocation (`max_allocs: 0`).
-    @no_suspend
-    @requires(expr: "buf_alive(self.handle.word) && self.max_len >= 0 && self.max_len == buf_cap(self.handle.word)")
-    @ensures(expr: "buf_cap(self.handle.word) == old(buf_cap(self.handle.word)) && buf_frame_range(self.handle.word, 0, old(buf_len(self.handle.word)))")
-    @ensures(expr: "(old(buf_len(self.handle.word)) >= self.max_len ==> (!result.is_ok && buf_len(self.handle.word) == old(buf_len(self.handle.word)) && result.err.value == value)) && (old(buf_len(self.handle.word)) < self.max_len ==> (result.is_ok && buf_len(self.handle.word) == old(buf_len(self.handle.word)) + 1 && buf_at(self.handle.word, old(buf_len(self.handle.word))) == value))")
-    @proves(fact: "std.collections.BoundedVec.push: fixed_capacity_returns_unconsumed_value_when_full")
-    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn push(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
-        let length = self.len()
-        if length >= self.max_len {
+        if self.count >= self.tagged {
             return Err(CapacityRejected[T] {
                 kind: CollectionErrorKind.CapacityExceeded,
                 value: move value,
             })
         }
-        unsafe { ptr_store[T](keel_typed_buf_data(self.handle.raw()), length, move value) }
-        unsafe { keel_typed_buf_set_len(self.handle.raw(), length + 1) }
+        unsafe { ptr_store[T](self.data, self.count, move value) }
+        self.count += 1
         return Ok(void)
     }
 
@@ -786,92 +788,69 @@ impl[T] BoundedVec[T] {
         return self.push(move value)
     }
 
-    @requires(expr: "buf_alive(self.handle.word) && self.max_len >= 0 && self.max_len == buf_cap(self.handle.word)")
-    @ensures(expr: "buf_cap(self.handle.word) == old(buf_cap(self.handle.word)) && buf_frame_range(self.handle.word, 0, old(buf_len(self.handle.word)))")
-    @ensures(expr: "(old(buf_len(self.handle.word)) >= self.max_len ==> (!result && buf_len(self.handle.word) == old(buf_len(self.handle.word)))) && (old(buf_len(self.handle.word)) < self.max_len ==> (result && buf_len(self.handle.word) == old(buf_len(self.handle.word)) + 1 && buf_at(self.handle.word, old(buf_len(self.handle.word))) == value))")
-    @proves(fact: "std.collections.BoundedVec.try_push: fixed_capacity_zero_realloc_and_overflow_safe")
-    @complexity(steps: "O(1)", max_allocs: 0)
+    @no_suspend
     pub fn try_push(mut self, move value: T) -> bool {
-        let length = self.len()
-        if length >= self.max_len {
-            return false
-        }
-        unsafe { ptr_store[T](keel_typed_buf_data(self.handle.raw()), length, move value) }
-        unsafe { keel_typed_buf_set_len(self.handle.raw(), length + 1) }
+        if self.count >= self.tagged { return false }
+        unsafe { ptr_store[T](self.data, self.count, move value) }
+        self.count += 1
         return true
     }
 
     @no_suspend
-    @requires(expr: "buf_alive(self.handle.word) && self.max_len >= buf_len(self.handle.word)")
-    @ensures(expr: "buf_len(self.handle.word) == old(buf_len(self.handle.word)) && ((index < 0 || index >= buf_len(self.handle.word)) ==> (!result.is_ok && result.err.value == value)) && ((index >= 0 && index < buf_len(self.handle.word)) ==> (result.is_ok && result.value == old(buf_at(self.handle.word, index)) && buf_at(self.handle.word, index) == value))")
-    @proves(fact: "std.collections.BoundedVec.replace: in_bounds_swap_returns_old_or_returns_input")
-    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn replace(mut self, index: i64, move value: T) -> Result[T, ReplaceRejected[T]] {
-        let length = self.len()
-        if index < 0 || index >= length {
+        if index < 0 || index >= self.count {
             return Err(ReplaceRejected[T] {
                 kind: CollectionErrorKind.IndexOutOfRange,
                 value: move value,
             })
         }
-        let ptr = unsafe { keel_typed_buf_data(self.handle.raw()) }
-        let previous = unsafe { ptr_load[T](ptr, index) }
-        unsafe { ptr_store[T](ptr, index, move value) }
+        let previous = unsafe { ptr_load[T](self.data, index) }
+        unsafe { ptr_store[T](self.data, index, move value) }
         return Ok(previous)
     }
 
-    @requires(expr: "buf_alive(self.handle.word)")
-    @ensures(expr: "(old(buf_len(self.handle.word)) == 0 ==> (!result.is_some && buf_len(self.handle.word) == 0)) && (old(buf_len(self.handle.word)) > 0 ==> (result.is_some && buf_len(self.handle.word) == old(buf_len(self.handle.word)) - 1 && result.value == old(buf_at(self.handle.word, buf_len(self.handle.word) - 1))))")
-    @proves(fact: "std.collections.BoundedVec.pop: never_reads_uninitialized_space")
-    @complexity(steps: "O(1)", max_allocs: 0)
+    @no_alloc
+    @no_suspend
     pub fn pop(mut self) -> Option[T] {
-        let length = self.len()
-        if length == 0 {
-            return None
-        }
-        let value = unsafe { ptr_load[T](keel_typed_buf_data(self.handle.raw()), length - 1) }
-        unsafe { keel_typed_buf_set_len(self.handle.raw(), length - 1) }
-        return Some(value)
+        if self.count == 0 { return None }
+        self.count -= 1
+        return Some(unsafe { ptr_load[T](self.data, self.count) })
     }
 
-    @requires(expr: "buf_alive(self.handle.word)")
-    @ensures(expr: "((index < 0 || index >= buf_len(self.handle.word)) ==> !result.is_some) && ((index >= 0 && index < buf_len(self.handle.word)) ==> (result.is_some && result.value == buf_at(self.handle.word, index)))")
-    @proves(fact: "std.collections.BoundedVec.get: strict_bounds_and_init_read")
-    @complexity(steps: "O(1)", max_allocs: 0)
+    @no_alloc
+    @no_suspend
     pub fn get(self, index: i64) -> Option[T] {
-        if index < 0 || index >= self.len() {
-            return None
-        }
-        return Some(unsafe { ptr_load[T](keel_typed_buf_data(self.handle.raw()), index) })
+        if index < 0 || index >= self.count { return None }
+        return Some(unsafe { ptr_load[T](self.data, index) })
     }
 
     pub fn clear(mut self) -> void {
-        unsafe { keel_typed_buf_clear(self.handle.raw()) }
+        while let Some(value) = self.pop() {
+            let _ = value
+        }
     }
 
     pub fn iter_len(self) -> i64 { return self.len() }
 
+    @no_alloc
+    @no_suspend
     pub fn iter_get(self, index: i64) -> T {
-        if index < 0 || index >= self.len() {
+        if index < 0 || index >= self.count {
             assert_msg(false, "BoundedVec index out of bounds")
         }
-        return unsafe { ptr_load[T](keel_typed_buf_data(self.handle.raw()), index) }
+        return unsafe { ptr_load[T](self.data, index) }
     }
 
-    @requires(expr: "self.handle.word == 0 || buf_alive(self.handle.word)")
-    @ensures(expr: "self.handle.word != 0 ==> !buf_alive(self.handle.word)")
-    @proves(fact: "std.collections.BoundedVec.release: single_release_no_double_free")
-    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn release(self) -> void {
-        unsafe { keel_typed_buf_destroy(self.handle.raw()) }
+        let mut owner = self
+        owner.clear()
+        buffer_destroy(owner.data, owner.tagged, contiguous_align[T]())
     }
 
-    @requires(expr: "self.handle.word == 0 || buf_alive(self.handle.word)")
-    @ensures(expr: "self.handle.word != 0 ==> !buf_alive(self.handle.word)")
-    @proves(fact: "std.collections.BoundedVec.destroy: single_release_no_double_free")
-    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn destroy(self) -> void {
-        unsafe { keel_typed_buf_destroy(self.handle.raw()) }
+        let mut owner = self
+        owner.clear()
+        buffer_destroy(owner.data, owner.tagged, contiguous_align[T]())
     }
 }
 

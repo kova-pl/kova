@@ -33,7 +33,6 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug \
 cmake --build build --target kova --parallel 5
 bash scripts/verify_bootstrap.sh "$PWD/build"
 # 仅 V2 两组
-KOVA_REFERENCE="$PR_SOURCE/compiler" uv run --no-project --with pytest bash experiments/compiler-rewrite/accept.sh
 ```
 
 ## 1. 先做一条贯通的调用链

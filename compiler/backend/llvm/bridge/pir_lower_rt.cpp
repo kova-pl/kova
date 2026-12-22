@@ -699,7 +699,10 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
         if (!eval_val(fctx, view_.extra_u32[ins.op0 + i], av, err)) return false;
         const auto& pa = param_abis[i];
         uint32_t expected_tid = view_.fields[cf.params_start + i].type_id;
-        if (!coerce_val(fctx, av, expected_tid, av, err)) return false;
+        if (!coerce_val(fctx, av, expected_tid, av, err)) {
+            err = "extern " + std::string(view_.sym_str(cf.name_sym)) + ": " + err;
+            return false;
+        }
 
         if (pa.is_text) {
             llvm::Value* p = nullptr;

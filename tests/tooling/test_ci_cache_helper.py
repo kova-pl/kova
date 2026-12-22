@@ -496,7 +496,7 @@ class NativeKeysTests(RepositoryFixture):
             "bootstrap/seed_debug_os_stubs.c",
             "runtime/debug/packet.kova", "runtime/os/c_abi_exports.kova", "runtime/host/os_c_abi_exports.kova",
             "runtime/arch/native.S", "runtime/abi/include/keel/runtime/rt.h",
-            "compiler/backend/llvm/bridge/llvm_bridge.cpp", "bootstrap/boot_from_kir.c",
+            "compiler/backend/llvm/bridge/llvm_bridge.cpp", "bootstrap/boot_from_bc.c",
             "scripts/gen_backend_rsp.py", "cmake/host.cmake",
         ):
             with self.subTest(path=path):
@@ -625,7 +625,7 @@ class NativeKeysTests(RepositoryFixture):
             "runtime/native/rt_carrier.c",
             "runtime/abi/include/keel/runtime/cache_fixture.h",
             "compiler/backend/llvm/bridge/llvm_bridge.cpp",
-            "bootstrap/boot_from_kir.c",
+            "bootstrap/boot_from_bc.c",
             "tests/rt_c99/test_rt_carrier_sched.c",
             "tests/test_llvm_bridge_abi.c",
         ):

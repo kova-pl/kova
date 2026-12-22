@@ -77,7 +77,7 @@ class Instances(unittest.TestCase):
     def test_emitted_instances(self):
         self.source.write_text(NATIVE)
         kir = self.work / "module.kir"
-        build = invoke([CLI, "build", self.source, "--opt=0", f"--emit-kir={kir}",
+        build = invoke([CLI, "build", self.source, "--opt=0", f"--emit-cbpir={kir}",
                         "--format=json", "-o", self.exe], self.work, self.env)
         self.assertEqual(build["exit"], 0, build)
         native = invoke([self.exe], self.work, self.env)

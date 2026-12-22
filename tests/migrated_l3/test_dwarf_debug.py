@@ -64,7 +64,7 @@ def emit_verified_ir(compiler, entry, work, env, llvm_opt, name, opt_level, loca
     # --verify-llvm reaches codegen through build. Use one module as in the
     # original IR tests. An external opt can verify the actual emitted text.
     result = run([compiler, "build", entry, "--emit-llvm", "--verify-llvm",
-                  f"--opt={opt_level}", f"--emit-kir={kir_path}", "-o", executable],
+                  f"--opt={opt_level}", f"--emit-cbpir={kir_path}", "-o", executable],
                  work, {**env, "KEEL_KIR_LOCS": locations, "KEEL_CGU_COUNT": "1"})
     if llvm_opt:
         ir_path = work / f"{name}.ll"
@@ -176,20 +176,20 @@ def test_single_object_debug(compiler, entry, work, env):
 def test_sharded_debug(compiler, entry, work, env, cache):
     executable = work / "dwarf-sharded.exe"
     kir_path = work / "sharded.kir"
-    total, hits, misses = build(compiler, entry, executable, work, env, f"--emit-kir={kir_path}")
+    total, hits, misses = build(compiler, entry, executable, work, env, f"--emit-cbpir={kir_path}")
     assert total >= 2 and hits == 0 and misses == total, ("cold CGUs", total, hits, misses)
     check_output(executable, work, env)
     original_kir = kir_path.read_text(encoding="utf-8")
     assert re.findall(r"^; @file .+$", original_kir, re.MULTILINE) == [ENTRY_RECORD, FILE_RECORD], original_kir
 
-    warm = build(compiler, entry, executable, work, env, f"--emit-kir={kir_path}")
+    warm = build(compiler, entry, executable, work, env, f"--emit-cbpir={kir_path}")
     assert kir_path.read_text(encoding="utf-8") == original_kir, "Warm build changed the KIR"
     assert warm == (total, total, 0), ("warm CGUs", warm, total)
 
     relocated = write_fixture(work / "other-workspace")
     moved_exe = work / "dwarf-sharded-relocated.exe"
     moved_kir_path = work / "relocated.kir"
-    moved = build(compiler, relocated, moved_exe, work, env, f"--emit-kir={moved_kir_path}")
+    moved = build(compiler, relocated, moved_exe, work, env, f"--emit-cbpir={moved_kir_path}")
     moved_kir = moved_kir_path.read_text(encoding="utf-8")
     assert moved_kir == original_kir, "Relocation changed the KIR source records"
     assert moved == (total, total, 0), ("relocated CGUs", moved, total)

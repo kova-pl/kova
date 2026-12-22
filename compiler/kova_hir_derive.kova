@@ -1008,7 +1008,7 @@ fn hdrv_requested(names: DomainVec[String], target: String) -> bool {
     return false
 }
 
-fn hdrv_collect_derive_names(arena: AstArena, ann_list: u32) -> DomainVec[String] {
+fn hdrv_collect_derive_names(arena: AstArena, stream_opt: Option[SyntaxTokenStream], ann_list: u32) -> DomainVec[String] {
     let out = DomainVec[String].with_capacity(4)
     if ann_list == AST_NONE { return out }
     let ln = arena.node(ann_list)
@@ -1019,14 +1019,29 @@ fn hdrv_collect_derive_names(arena: AstArena, ann_list: u32) -> DomainVec[String
     while i < count {
         let ann = arena.node(arena.extra_at(hir_u32(start + i)))
         if ann.kind == AST_ANNOTATION && str_eq(arena.str_at(ann.data0), "derive") && ann.data3 != AST_NONE {
-            let raw = arena.str_at(ann.data3)
-            let rlen = str_len(raw)
-            let mut p: i64 = 0
-            while p < rlen {
-                while p < rlen && (str_at(raw, p) == 32 || str_at(raw, p) == 44) { p += 1 }
-                let s = p
-                while p < rlen && str_at(raw, p) != 32 && str_at(raw, p) != 44 { p += 1 }
-                if p > s { out.push(str_slice(raw, s, p)) }
+            // Annotation arguments are already tokenized by the parser. Read
+            // the identifier tokens directly so derive dispatch does not
+            // depend on whitespace or comma spelling in the raw source.
+            if let Some(stream) = stream_opt {
+                let mut p = hir_i64(ann.data1)
+                let end = hir_i64(ann.data2)
+                while p < end && p < stream.len() {
+                    let token = stream.texts.index_get(p)
+                    if token != "," && token != "(" && token != ")" && token != "[" && token != "]" {
+                        out.push(token)
+                    }
+                    p += 1
+                }
+            } else {
+                let raw = arena.str_at(ann.data3)
+                let rlen = str_len(raw)
+                let mut p: i64 = 0
+                while p < rlen {
+                    while p < rlen && (str_at(raw, p) == 32 || str_at(raw, p) == 44) { p += 1 }
+                    let s = p
+                    while p < rlen && str_at(raw, p) != 32 && str_at(raw, p) != 44 { p += 1 }
+                    if p > s { out.push(str_slice(raw, s, p)) }
+                }
             }
         }
         i += 1
@@ -1845,7 +1860,8 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                         }
                     }
                     // Emit each native recipe once in stable order, even across repeated annotations.
-                    let dnames = hdrv_collect_derive_names(arena, ann_list)
+                    let source = if fi < streams.len() { Some(streams.index_get(fi)) } else { arena.reflection_tokens }
+                    let dnames = hdrv_collect_derive_names(arena, source, ann_list)
                     if hdrv_requested(dnames, "Json") {
                         let _ = hir.attributes.insert(hir_attr_prefix(hir, td, "") + "=json_derive", "true")
                         hdrv_emit_json(arena, decl_id, hir, ctx, td, synth)

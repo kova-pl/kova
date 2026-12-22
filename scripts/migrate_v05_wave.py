@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import sys
 
-from migrate_v042_syntax import (IDENT, NUMBER, OPERATORS, SINGLE, TAGS,
+from migration_lexer import (IDENT, NUMBER, OPERATORS, SINGLE, TAGS,
     Token, ReviewRequired, comment_end, quoted_end, pairs, atomic_write)
 
 CONTAINERS = frozenset('Vec Bytes Buf Deque HashMap HashSet BTreeMap BTreeSet String RingBuf BitSet Arena Slab'.split())

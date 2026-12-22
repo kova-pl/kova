@@ -358,7 +358,7 @@ pub fn read_dynamic(values: [4]i64, index: i64) {
 }
 """)
         kir = self.root / "loops.kir"
-        self.run_kova("check", source, f"--emit-kir={kir}")
+        self.run_kova("check", source, f"--emit-cbpir={kir}")
         kir_text = kir.read_text(encoding="utf-8")
         self.assertEqual(kir_text.count("; @loop_facts "), 2)
         # Inspect the production lowering before LLVM eliminates unused reads.

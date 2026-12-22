@@ -395,7 +395,7 @@ class DynClients(unittest.TestCase):
 
     def entry_key(self, path, name="make"):
         kir = self.root / "object.kir"
-        self.invoke(KOVA, "build", path, "--emit-obj", "--verify-llvm", f"--emit-kir={kir}",
+        self.invoke(KOVA, "build", path, "--emit-obj", "--verify-llvm", f"--emit-cbpir={kir}",
                     "-o", self.root / (path.stem + ".o"))
         prefix = f"ATTR fn {name} dyn_abi "
         [key] = [line.removeprefix(prefix) for line in kir.read_text().splitlines()

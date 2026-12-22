@@ -1,0 +1,548 @@
+# Several test fixtures use the native SDK's C++ compiler.
+if(NOT CMAKE_CXX_COMPILER_LOADED)
+    return()
+endif()
+
+# Tests
+enable_testing()
+option(KOVA_ENABLE_LEGACY_KIR_CTESTS "Enable pre-Zero-KIR legacy CTest suites and stage1-tests harness" OFF)
+add_test(NAME kova_rt_abi_parity_checker
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_check_rt_abi_parity.py")
+if(TARGET keel_llvm_bridge)
+    add_executable(kova_llvm_bridge_abi_tests tests/test_llvm_bridge_abi.c)
+    if(APPLE AND (KEEL_SHARED_LLVM_BRIDGE OR KEEL_LAZY_LLVM_BRIDGE))
+        target_sources(kova_llvm_bridge_abi_tests PRIVATE compiler/backend/llvm/bridge/macho_stack.c)
+    endif()
+    set_target_properties(kova_llvm_bridge_abi_tests PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    target_link_libraries(kova_llvm_bridge_abi_tests PRIVATE keel_llvm_bridge)
+    keel_enable_warnings(kova_llvm_bridge_abi_tests)
+    keel_apply_host_link_options(kova_llvm_bridge_abi_tests)
+
+    set(_keel_llvm_bridge_test_dir "${CMAKE_CURRENT_BINARY_DIR}/llvm bridge ABI outputs")
+    file(MAKE_DIRECTORY "${_keel_llvm_bridge_test_dir}")
+    add_test(NAME kova_llvm_bridge_abi_tests
+        COMMAND kova_llvm_bridge_abi_tests "${_keel_llvm_bridge_test_dir}" ${_keel_macos_sdk})
+    add_test(NAME kova_llvm_bridge_worker_cache
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_bridge_worker_cache.py"
+            "$<TARGET_FILE:kova_llvm_bridge_abi_tests>" "${_keel_public_exe}")
+    add_dependencies(kova kova_llvm_bridge_abi_tests)
+endif()
+
+set(_keel_bootstrap_dependency_test
+    "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bootstrap_dependencies.py"
+    --source-dir "${CMAKE_CURRENT_SOURCE_DIR}"
+    --cmake "${CMAKE_COMMAND}"
+    --generator "${CMAKE_GENERATOR}"
+    --jobs 1
+    "--build-type=${CMAKE_BUILD_TYPE}"
+    "--c-compiler=${CMAKE_C_COMPILER}"
+    "--cxx-compiler=${CMAKE_CXX_COMPILER}"
+    "--llvm-dir=${LLVM_DIR}"
+    "--lld-dir=${LLD_DIR}"
+)
+add_test(NAME kova_bootstrap_dependencies
+    COMMAND ${_keel_bootstrap_dependency_test}
+            "--osx-architectures=${CMAKE_OSX_ARCHITECTURES}"
+            --prebuilt-kova "${_keel_public_exe}" --prebuilt-backend-rsp "${_keel_backend_rsp}")
+set_tests_properties(kova_bootstrap_dependencies PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+if(KEEL_ENABLE_SLOW_BOOTSTRAP_TEST)
+    add_test(NAME kova_bootstrap_dependencies_full
+        COMMAND ${_keel_bootstrap_dependency_test}
+                "--osx-architectures=${CMAKE_OSX_ARCHITECTURES}" --full-cold-bootstrap)
+    set_tests_properties(kova_bootstrap_dependencies_full PROPERTIES LABELS "slow;bootstrap" TIMEOUT 1800)
+endif()
+set(_keel_audit_nm_arg "")
+if(WIN32)
+    find_program(KEEL_AUDIT_NM NAMES llvm-nm
+        HINTS "${LLVM_TOOLS_BINARY_DIR}" "C:/Program Files/LLVM/bin")
+    if(KEEL_AUDIT_NM)
+        set(_keel_audit_nm_arg --nm "${KEEL_AUDIT_NM}")
+    endif()
+endif()
+add_test(NAME kova_stage2_no_stage0
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/verify_stage2_no_stage0.py"
+            ${_keel_audit_nm_arg} --rsp "${_keel_backend_rsp}"
+            --build-dir "${CMAKE_CURRENT_BINARY_DIR}" "${_keel_public_exe}")
+add_test(NAME kova_emit_analysis_tests
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_emit_analysis.py"
+            "${_keel_public_exe}")
+add_test(NAME kova_live_compiler_opts
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_live_compiler_opts.py"
+            "${_keel_public_exe}")
+add_test(NAME kova_analysis_worker
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_analysis_worker.py"
+            "${_keel_public_exe}")
+# Keep concurrent CTest jobs from skewing the warm edit latency check.
+set_tests_properties(kova_analysis_worker PROPERTIES RUN_SERIAL TRUE)
+
+set(_keel_depfile_test_environment
+    "KOVA_BIN=${_keel_public_exe};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
+if(CMAKE_GENERATOR MATCHES "^Ninja")
+    set(_keel_test_ninja_exe "${CMAKE_MAKE_PROGRAM}")
+else()
+    find_program(_keel_test_ninja_exe NAMES ninja)
+endif()
+if(_keel_test_ninja_exe)
+    string(APPEND _keel_depfile_test_environment ";KOVA_TEST_NINJA=${_keel_test_ninja_exe}")
+endif()
+foreach(suite IN ITEMS depfile_emission cmake_depfile_incremental bmeta_cgu_early_cutoff)
+    add_test(NAME kova_${suite}
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py")
+    set_tests_properties(kova_${suite} PROPERTIES
+        ENVIRONMENT "${_keel_depfile_test_environment}")
+endforeach()
+
+add_test(NAME kova_arena_escape_and_budget_lint
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_arena_escape_and_budget_lint.py"
+            "${_keel_public_exe}")
+set_tests_properties(kova_arena_escape_and_budget_lint PROPERTIES
+    ENVIRONMENT "${_keel_depfile_test_environment}" TIMEOUT 300)
+
+add_test(NAME kova_generic_effects COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/test_effect_bc03.py" "${_keel_public_exe}" -k unused_generic)
+add_test(NAME kova_warm_noop COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/dev_cache/test_warm_noop.py" "${_keel_public_exe}")
+
+# The snapshot, codegen and white-box fixtures share one self-linked compiler build.
+set(_keel_stage1_test_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-test-harness")
+set(_keel_stage1_test_exe "${_keel_stage1_test_dir}/stage1-tests${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_stage1_test_fixtures)
+foreach(fixture IN ITEMS
+    stage1_conformance/stage1_test_harness
+    stage1_conformance/kir_post_emit_verify_test
+    stage1_conformance/diag_type_name_stdin_test
+    migrated_l3/cgu_codegen_probe)
+    keel_source_path(source "${CMAKE_CURRENT_SOURCE_DIR}/tests/${fixture}")
+    list(APPEND _keel_stage1_test_fixtures "${source}")
+endforeach()
+set(_keel_stage1_test_sources "${_keel_stage1_test_dir}/sources")
+list(GET _keel_stage1_test_fixtures 0 _keel_stage1_harness_source)
+get_filename_component(_keel_stage1_harness_name "${_keel_stage1_harness_source}" NAME)
+set(_keel_stage1_test_entry "${_keel_stage1_test_sources}/compiler/${_keel_stage1_harness_name}")
+set(_keel_scalar_stage2_dir "${CMAKE_CURRENT_BINARY_DIR}/scalar-diagnostics")
+set(_keel_scalar_stage2 "${_keel_scalar_stage2_dir}/kova-stage2${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_self_hosted_compiler_deps kova "${_keel_stage1_exe}")
+set(_keel_stage1_test_source_deps ${_keel_bootstrap_source_deps} ${_keel_std_sources}
+    ${_kova_rt_sources} ${_keel_extension_sources})
+set(_keel_stage2_source_deps ${_keel_bootstrap_source_deps})
+set(_keel_stage1_test_rewrite)
+set(_keel_stage2_rewrite)
+if(KOVA_USE_EXACT_DEPFILE)
+    set(_keel_self_hosted_compiler_deps "${_keel_public_exe}")
+    # The original harness entry is among the fixture dependencies.
+    set(_keel_stage1_test_source_deps "${_keel_rewrite_depfile}")
+    set(_keel_stage2_source_deps "${CMAKE_CURRENT_SOURCE_DIR}/${_keel_stage1_entry}"
+        "${_keel_rewrite_depfile}")
+    set(_keel_stage2_rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
+        ${_keel_stage_source_membership_args}
+        "${_keel_scalar_stage2}.d" "${_keel_scalar_stage2}")
+    set(_keel_stage1_test_rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
+        ${_keel_harness_source_membership_args}
+        "${_keel_stage1_test_exe}.d" "${_keel_stage1_test_exe}"
+        --staged "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures})
+endif()
+if(KEEL_CACHE_STAGE1_OBJECTS)
+    keel_link_stage1("${_keel_stage1_test_exe}" stage1-tests CGU_ARCHIVE LINK_RUNTIME_CORE
+        STAGED_SOURCES "${_keel_stage1_test_sources}"
+        PREPARE "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
+            --checkout-imports "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
+        ENV
+            "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KEEL_CGU_JOBS=1"
+            "KEEL_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+            "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+            "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+        COMPILE "${_keel_public_exe}" build "${_keel_stage1_test_entry}"
+            --self-link --opt=0
+        DEPENDS ${_keel_self_hosted_compiler_deps} tests/stage_stage1_test_harness.py
+            ${_keel_stage1_test_fixtures})
+else()
+keel_depfile_args("${_keel_stage1_test_exe}.d")
+add_custom_command(
+    OUTPUT "${_keel_stage1_test_exe}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
+        --checkout-imports "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
+    COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
+        "KEEL_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+        "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+        "${_keel_public_exe}" build "${_keel_stage1_test_entry}"
+        -o "${_keel_stage1_test_exe}" --self-link --opt=0 ${depfile_arg}
+    ${_keel_stage1_test_rewrite}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    DEPENDS ${_keel_self_hosted_compiler_deps} kova_rt_core "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
+        ${_keel_stage1_test_source_deps}
+        tests/stage_stage1_test_harness.py ${_keel_stage1_test_fixtures}
+    ${depfile_keyword}
+    JOB_POOL keel_stage1_compile
+    VERBATIM
+    COMMENT "Building shared Stage-1 test harness"
+)
+endif()
+if(KEEL_SHARED_LLVM_BRIDGE)
+    keel_stage_shared_bridge(_keel_stage1_test_dll "${_keel_stage1_test_dir}")
+endif()
+if(KOVA_ENABLE_LEGACY_KIR_CTESTS)
+    add_custom_target(kova_stage1_test_harness ALL DEPENDS "${_keel_stage1_test_exe}" ${_keel_stage1_test_dll})
+else()
+    add_custom_target(kova_stage1_test_harness DEPENDS "${_keel_stage1_test_exe}" ${_keel_stage1_test_dll})
+endif()
+
+add_test(NAME kova_bc01_package_conformance
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bc01.py"
+            "${_keel_public_exe}")
+set_tests_properties(kova_bc01_package_conformance PROPERTIES TIMEOUT 240)
+
+add_test(NAME kova_diagnostic_registry
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diagnostic_registry.py"
+            --compiler "${_keel_public_exe}")
+set_tests_properties(kova_diagnostic_registry PROPERTIES TIMEOUT 300)
+
+add_test(NAME kova_effect_report_cli
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_effect_report_cli.py"
+            "${_keel_public_exe}")
+set_tests_properties(kova_effect_report_cli PROPERTIES TIMEOUT 180)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(kova_flight_recorder_tests runtime/obs/tests/flight_recorder_test.c ${_keel_flight_objects})
+    set_target_properties(kova_flight_recorder_tests PROPERTIES C_STANDARD 11)
+    target_include_directories(kova_flight_recorder_tests PRIVATE runtime/abi/include runtime/native)
+    target_link_libraries(kova_flight_recorder_tests PRIVATE Threads::Threads)
+    keel_enable_warnings(kova_flight_recorder_tests)
+    add_test(NAME kova_flight_recorder_tests COMMAND kova_flight_recorder_tests)
+    set_tests_properties(kova_flight_recorder_tests PROPERTIES TIMEOUT 30)
+
+    add_test(NAME kova_comutex_postmortem
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_comutex_postmortem.py"
+                "${_keel_public_exe}" "${CMAKE_C_COMPILER}")
+    set_tests_properties(kova_comutex_postmortem PROPERTIES TIMEOUT 180)
+endif()
+
+add_test(NAME kova_stage1_check_snapshot
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_check_snapshot.py"
+            "${_keel_public_exe}" "${_keel_stage1_test_exe}")
+add_test(NAME kova_frontend_p0_syntax_parity
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_BIN=${_keel_public_exe}"
+            "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_frontend_p0_syntax_parity.py)
+set_tests_properties(kova_frontend_p0_syntax_parity PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+if(KEEL_LINUX_CI_TEST_SHARDS)
+    foreach(shard RANGE 1 2)
+        add_test(NAME kova_stage1_golden_sentinels_${shard}
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_golden_sentinels.py"
+                    "${_keel_public_exe}" --shard "${shard}/2" --jobs 4)
+        set_tests_properties(kova_stage1_golden_sentinels_${shard}
+            PROPERTIES TIMEOUT 600 COST 240 PROCESSORS 4)
+    endforeach()
+else()
+    add_test(NAME kova_stage1_golden_sentinels
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_golden_sentinels.py"
+                "${_keel_public_exe}")
+    set_tests_properties(kova_stage1_golden_sentinels PROPERTIES TIMEOUT 600)
+endif()
+add_test(NAME kova_stage1_target_abi_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_target_abi_contract.py"
+            "${_keel_public_exe}")
+set_tests_properties(kova_stage1_target_abi_contract PROPERTIES TIMEOUT 60)
+
+add_test(NAME kova_stage1_kir_post_emit_verify_test COMMAND "${_keel_stage1_test_exe}" kir-post-emit)
+if(UNIX)
+    add_test(NAME kova_gnu_link_candidate_fingerprint COMMAND "${_keel_stage1_test_exe}" gnu-link-candidate)
+    add_test(NAME kova_shared_gcc_crt_selection COMMAND "${_keel_stage1_test_exe}" shared-gcc-crt)
+endif()
+add_test(NAME kova_stage1_diag_type_name_stdin_test
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
+        "${_keel_public_exe}" diag_type_name_stdin_test.kova "${_keel_stage1_test_exe}")
+set_tests_properties(kova_stage1_kir_post_emit_verify_test kova_stage1_diag_type_name_stdin_test
+    PROPERTIES TIMEOUT 660)
+
+foreach(_fixture IN ITEMS v1_p0_hir_selfcheck obs_agent_stream_test win64_path_view_test win64_managed_ref_test wasm_evidence_ranges_test)
+    keel_source_path(_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/${_fixture}")
+    get_filename_component(_source_name "${_source}" NAME)
+    add_test(NAME kova_stage1_${_fixture}
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
+                "${_keel_public_exe}" "${_source_name}")
+    set_tests_properties(kova_stage1_${_fixture} PROPERTIES TIMEOUT 660)
+endforeach()
+set_tests_properties(kova_stage1_v1_p0_hir_selfcheck kova_stage1_kir_post_emit_verify_test
+    PROPERTIES RUN_SERIAL TRUE)
+foreach(_case IN ITEMS word-width stdin managers relative-import-root)
+    add_test(NAME kova_stage1_${_case}
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
+                "${_keel_public_exe}" "${_case}")
+    set_tests_properties(kova_stage1_${_case} PROPERTIES TIMEOUT 120)
+endforeach()
+
+keel_source_path(_keel_task_local_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/task_local_test")
+foreach(_opt IN ITEMS 0 3)
+    add_test(NAME kova_task_local_O${_opt}
+        COMMAND "${_keel_public_exe}" test --opt=${_opt} "${_keel_task_local_test}")
+    set_tests_properties(kova_task_local_O${_opt} PROPERTIES TIMEOUT 120)
+endforeach()
+
+add_test(NAME kova_rt_pure_types_ab_parity
+    COMMAND "${_keel_public_exe}" test --release
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/rt_pure_types_ab_parity.kova")
+set_tests_properties(kova_rt_pure_types_ab_parity PROPERTIES TIMEOUT 120)
+
+set(_keel_native_test_runtime_env)
+if(KEEL_PREBUILT_STAGE1_COMPILER AND NOT KEEL_PREBUILT_RUNTIME_DIR)
+    # The copied compiler embeds its producer's runtime path. Link fixtures
+    # against the runtime built for this configuration.
+    list(APPEND _keel_native_test_runtime_env "KEEL_RT_LIB=$<TARGET_FILE:keel_rt>")
+endif()
+
+add_test(NAME kova_rt_core_replay_conformance
+    COMMAND "${_keel_public_exe}" run --release
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/rfc6_p0_dst_shrink.kova")
+set_tests_properties(kova_rt_core_replay_conformance PROPERTIES TIMEOUT 120
+    ENVIRONMENT "${_keel_native_test_runtime_env}")
+
+foreach(_fixture IN ITEMS wa55_pos_comptime_bitwise wb56_pos_comptime_composites)
+    keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/${_fixture}")
+    add_test(NAME kova_${_fixture} COMMAND "${_keel_public_exe}" run
+        "${_test_source}")
+    set_tests_properties(kova_${_fixture} PROPERTIES TIMEOUT 120)
+endforeach()
+
+foreach(_fixture IN ITEMS std_json_typed_demo std_sync_col_demo)
+    keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/${_fixture}")
+    add_test(NAME kova_${_fixture} COMMAND "${_keel_public_exe}" run
+        "${_test_source}")
+    set_tests_properties(kova_${_fixture} PROPERTIES TIMEOUT 120
+        ENVIRONMENT "${_keel_native_test_runtime_env}")
+endforeach()
+foreach(_fixture IN ITEMS std_http_wire_demo std_http_sse_test_demo)
+    keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/${_fixture}")
+    add_test(NAME kova_${_fixture} COMMAND "${_keel_public_exe}" run "${_test_source}")
+    set_tests_properties(kova_${_fixture} PROPERTIES TIMEOUT 120
+        ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
+endforeach()
+add_test(NAME kova_std_external_import_gate
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_std_external_import_gate.py"
+        "${_keel_public_exe}" --jobs 2)
+set_tests_properties(kova_std_external_import_gate PROPERTIES TIMEOUT 600 COST 30 PROCESSORS 2)
+foreach(_fixture IN ITEMS std_sql_real_demo std_sql_comprehensive)
+    keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/examples/sql_demo/${_fixture}")
+    add_test(NAME kova_${_fixture} COMMAND "${_keel_public_exe}" run "${_test_source}")
+    set_tests_properties(kova_${_fixture} PROPERTIES TIMEOUT 120
+        ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}")
+endforeach()
+keel_source_path(_keel_http_backend_service_demo "${CMAKE_CURRENT_SOURCE_DIR}/examples/backend_service/main")
+add_test(NAME kova_http_backend_service_demo COMMAND "${_keel_public_exe}" run
+    "${_keel_http_backend_service_demo}" --sanitize=mem)
+set_tests_properties(kova_http_backend_service_demo PROPERTIES TIMEOUT 120
+    ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    PASS_REGULAR_EXPRESSION "Order API PASS")
+add_test(NAME kova_std_sql_compile_fail
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
+            "${_keel_public_exe}" sql-compile-fail)
+set_tests_properties(kova_std_sql_compile_fail PROPERTIES TIMEOUT 120)
+keel_source_path(_keel_fs_streaming_file "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/fs_streaming_file_p0")
+add_test(NAME kova_fs_streaming_file_p0 COMMAND "${_keel_public_exe}" test
+    "${_keel_fs_streaming_file}" --sanitize=mem)
+add_test(NAME kova_fs_streaming_compile_fail
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
+            "${_keel_public_exe}" fs-streaming-compile-fail)
+set_tests_properties(kova_fs_streaming_file_p0 kova_fs_streaming_compile_fail PROPERTIES TIMEOUT 120)
+
+keel_source_path(_kova_pir_roundtrip "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/pir_roundtrip_and_hash")
+add_test(NAME kova_pir_roundtrip_and_hash
+    COMMAND "${_keel_public_exe}" test "${_kova_pir_roundtrip}")
+keel_source_path(_kova_pir_relations "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/pir_typed_relations")
+add_test(NAME kova_pir_typed_relations
+    COMMAND "${_keel_public_exe}" test "${_kova_pir_relations}")
+add_test(NAME kova_kpir_binary_protocol
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kpir_binary_protocol.py")
+set_tests_properties(kova_kpir_binary_protocol PROPERTIES
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_TEST_CC=${CMAKE_C_COMPILER}")
+set_tests_properties(kova_pir_roundtrip_and_hash kova_pir_typed_relations kova_kpir_binary_protocol PROPERTIES TIMEOUT 180)
+
+add_test(NAME kova_direct_x86_64_pir_diff
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_direct_x86_64_pir_diff.py"
+            DirectPirDifferential)
+add_test(NAME kova_direct_x86_64_smoke
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_direct_x86_64_pir_diff.py"
+            DirectSmokeFixtures)
+set_tests_properties(kova_direct_x86_64_pir_diff kova_direct_x86_64_smoke PROPERTIES
+    TIMEOUT 600
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_TEST_CC=${CMAKE_C_COMPILER};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR}")
+
+foreach(_suite IN ITEMS
+    std_stage_b
+    comptime_pir_vm_kov1488
+    hir_facts_7d_bmeta_kov1442
+    tls_sanitizers_freestanding_kov1433
+    contract_ensures_and_comptime_hof
+    progressive_lint_phase2_cfg
+    lsp_semantic_tokens_positions
+    pir_scc_e0912_and_sema_json
+    llvm_zero_ll_bootstrap)
+    add_test(NAME kova_${_suite}
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest "tests/cli/test_${_suite}.py")
+    set_tests_properties(kova_${_suite} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli"
+        TIMEOUT 300)
+endforeach()
+# Each RSS fixture has its own compiler invocation budget. Run the two most
+# expensive fixtures separately so their cumulative time cannot exhaust the
+# suite's CTest deadline.
+set(_keel_memory_test_class tests.cli.test_compiler_and_lint_memory_budget.CompilerAndLintMemoryBudgetTests)
+set(_keel_memory_environment "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli")
+add_test(NAME kova_compiler_and_lint_memory_budget
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest
+        ${_keel_memory_test_class}.test_borrow_diagnostic_after_frontend_release
+        ${_keel_memory_test_class}.test_trace_preserves_check_diagnostics
+        ${_keel_memory_test_class}.test_hello_check_and_build_memory
+        ${_keel_memory_test_class}.test_materialized_kir_retains_shared_body_digest
+        ${_keel_memory_test_class}.test_same_package_directory_lint_shares_source_checks_and_semantic_hints
+        ${_keel_memory_test_class}.test_cross_file_lint_batches_preserve_order_with_bounded_rss)
+foreach(_keel_memory_case IN ITEMS compiler_check_memory_and_phase_trace lint_peak_rss_and_retained_import_diagnostic)
+    add_test(NAME kova_compiler_and_lint_memory_budget_${_keel_memory_case}
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest ${_keel_memory_test_class}.test_${_keel_memory_case})
+endforeach()
+set_tests_properties(kova_compiler_and_lint_memory_budget
+    kova_compiler_and_lint_memory_budget_compiler_check_memory_and_phase_trace
+    kova_compiler_and_lint_memory_budget_lint_peak_rss_and_retained_import_diagnostic
+    PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "${_keel_memory_environment}" TIMEOUT 300 PROCESSORS 2)
+
+set_tests_properties(kova_progressive_lint_phase2_cfg PROPERTIES TIMEOUT 1200)
+add_test(NAME kova_llvm_zero_ll_stage23_bootstrap
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_llvm_zero_ll_stage23_bootstrap.py)
+set_tests_properties(kova_llvm_zero_ll_stage23_bootstrap PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli"
+    LABELS "nightly;release_bootstrap" RUN_SERIAL TRUE TIMEOUT 1800)
+
+foreach(_fixture IN ITEMS cmap frozen)
+    keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/77/${_fixture}")
+    add_test(NAME kova_std_${_fixture}_publication COMMAND "${_keel_public_exe}" test
+        "${_test_source}")
+    set_tests_properties(kova_std_${_fixture}_publication PROPERTIES TIMEOUT 120)
+endforeach()
+
+# These fixtures exercise library behavior. Avoid fingerprinting a large static
+# compiler for every invocation, especially in emulated Debug builds.
+set(_keel_library_conformance_env "KEEL_FRONTEND_CACHE=0;KEEL_CGU_CACHE=0")
+list(APPEND _keel_library_conformance_env ${_keel_native_test_runtime_env})
+foreach(_fixture IN ITEMS
+    rt_atomic_nosuspend
+    rt_atomic_adapters
+    rt_sys_posix
+    rt_sys_windows
+    rt_mem_arena_frozen_slot
+    rt_coro_stack_carrier
+    rt_sched_steal_timer_park
+    rt_sync_mutex_sem_channel
+    sync_guard_short_circuit
+    rt_wait_core_races
+    obs_causal_task_slot_p0
+    rt_io_sys_poller_token
+    rt_io_reactor_linux
+    rt_io_reactor_orphan_sched
+    rt_obs_event_ledger
+    obs_capture_integration
+    runtime_diag/live_provider_adapter
+    runtime_diag/incident_consumer_adapter
+    runtime_diag/diagnostic_playbook
+    mem_v051_support_matrix)
+    get_filename_component(_name "${_fixture}" NAME)
+    keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/${_fixture}")
+    add_test(NAME kova_${_name} COMMAND "${_keel_public_exe}" test
+        "${_test_source}" "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--opt=3>")
+    set_tests_properties(kova_${_name} PROPERTIES TIMEOUT 120
+        ENVIRONMENT "${_keel_library_conformance_env}")
+endforeach()
+
+add_test(NAME kova_rt_atomic_inline
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_inline_llvm_atomics_kov1432.py"
+        InlineLLVMAtomics.test_native_all_widths_and_adapters)
+set_tests_properties(kova_rt_atomic_inline PROPERTIES TIMEOUT 120
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_library_conformance_env}")
+
+keel_source_path(_keel_mem_modal_mt_stress "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/rt_mem_modal_mt_stress")
+add_test(NAME kova_rt_mem_modal_mt_stress COMMAND "${_keel_public_exe}" run
+    "${_keel_mem_modal_mt_stress}" --coro-mode=stackless --sanitize=mem)
+set_tests_properties(kova_rt_mem_modal_mt_stress PROPERTIES TIMEOUT 120
+    ENVIRONMENT "${_keel_library_conformance_env}")
+
+keel_source_path(_keel_c8_iotransfer "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/c8_iotransfer_capsule_p0")
+add_test(NAME kova_c8_iotransfer_capsule_p0 COMMAND "${_keel_public_exe}" run
+    "${_keel_c8_iotransfer}" --sanitize=mem)
+set_tests_properties(kova_c8_iotransfer_capsule_p0 PROPERTIES TIMEOUT 120
+    ENVIRONMENT "${_keel_library_conformance_env}")
+
+foreach(_kernel IN ITEMS
+    cgu_partition
+    link_action_input
+    remote_cost_selector_kernel
+    bundle_range_index
+    trust_domain_kernel)
+    keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/dev_cache/test_${_kernel}")
+    add_test(NAME kova_${_kernel} COMMAND "${_keel_public_exe}" test
+        "${_test_source}")
+    set_tests_properties(kova_${_kernel} PROPERTIES TIMEOUT 120
+        ENVIRONMENT "KEEL_NO_CACHE=1;${_keel_library_conformance_env}")
+endforeach()
+
+if(UNIX)
+    add_test(NAME kova_hotpatch_e2e
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_hotpatch_codesign.py"
+                "${_keel_public_exe}")
+    set_tests_properties(kova_hotpatch_e2e PROPERTIES TIMEOUT 180)
+endif()
+
+keel_source_path(_keel_std_crypto_ed25519 "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_crypto_ed25519")
+add_test(NAME kova_std_crypto_ed25519 COMMAND "${_keel_public_exe}" run
+    "${_keel_std_crypto_ed25519}")
+set_tests_properties(kova_std_crypto_ed25519 PROPERTIES
+    ENVIRONMENT "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
+
+add_test(NAME kova_std_config_codecs
+    COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/075_codec_config/verify.py"
+        --kova "${_keel_public_exe}")
+set_tests_properties(kova_std_config_codecs PROPERTIES TIMEOUT 240
+    ENVIRONMENT "${_keel_library_conformance_env}")
+
+foreach(_suite IN ITEMS codec security_fuzz)
+    keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/std_compress/compress_${_suite}_test")
+    add_test(NAME kova_std_compress_${_suite} COMMAND "${_keel_public_exe}" test
+        "${_test_source}")
+    set_tests_properties(kova_std_compress_${_suite} PROPERTIES TIMEOUT 240
+        ENVIRONMENT "${_keel_library_conformance_env}")
+endforeach()
+
+keel_source_path(_keel_main "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/071_err_tree/main")
+add_test(NAME kova_issue071_err_tree COMMAND "${_keel_public_exe}" run
+    "${_keel_main}")
+add_test(NAME kova_issue071_err_tree_sanitize COMMAND "${_keel_public_exe}" run
+    "${_keel_main}" --sanitize=mem)
+
+keel_source_path(_keel_propagation "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/071_err_tree/propagation")
+add_test(NAME kova_issue071_err_propagation COMMAND "${_keel_public_exe}" run
+    "${_keel_propagation}" --sanitize=mem)
+keel_source_path(_keel_guard_fault "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/071_err_tree/guard_fault")
+add_test(NAME kova_issue071_err_guard_fault COMMAND "${_keel_public_exe}" run
+    "${_keel_guard_fault}")
+add_test(NAME kova_issue071_err_guard_fault_sanitize COMMAND "${_keel_public_exe}" run
+    "${_keel_guard_fault}" --sanitize=mem)
+set_tests_properties(kova_issue071_err_tree kova_issue071_err_tree_sanitize
+    kova_issue071_err_propagation kova_issue071_err_guard_fault kova_issue071_err_guard_fault_sanitize
+    PROPERTIES ENVIRONMENT "${_keel_native_test_runtime_env}")
+
+keel_source_path(_keel_bc05_builtins_fmt_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/bc05_builtins_fmt_test")
+add_test(NAME kova_bc05_builtins_fmt COMMAND "${_keel_public_exe}" test
+    "${_keel_bc05_builtins_fmt_test}")
+set_tests_properties(kova_bc05_builtins_fmt PROPERTIES TIMEOUT 120)
+
+keel_source_path(_keel_bc04_numeric_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/bc04_numeric_test")
+add_test(NAME kova_bc04_numeric COMMAND "${_keel_public_exe}" test
+    "${_keel_bc04_numeric_test}")
+set_tests_properties(kova_bc04_numeric PROPERTIES TIMEOUT 120)
+
+add_test(NAME kova_bc04_migration COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_migrate_bc04_as.py"
+    --compiler "${_keel_public_exe}")
+set_tests_properties(kova_bc04_migration PROPERTIES TIMEOUT 150
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")

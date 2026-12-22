@@ -51,7 +51,7 @@ class InstanceLinkage(unittest.TestCase):
         client.write_text(f"package {name}\nimport shared.{{ident}}\n{decl}\n"
                           f'@export("{name}")\nfn {name}() -> i64 {{ {body} }}\n')
         obj = directory / "caller.o"
-        opts = [f"--emit-kir={directory / 'caller.kir'}"] if emit else []
+        opts = [f"--emit-cbpir={directory / 'caller.kir'}"] if emit else []
         self.invoke(KOVA, "build", client, "--verify-llvm", f"--opt={level}",
                     "--emit-obj", *opts, "-o", obj)
         return obj

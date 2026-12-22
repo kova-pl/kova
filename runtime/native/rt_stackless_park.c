@@ -13,6 +13,9 @@
 /* ============================================================
  * External Kova Runtime Hooks
  * ============================================================ */
+/* Kova declares these C-owned records as typed opaque pointers. The C ABI
+ * intentionally keeps the concrete scheduler, task, timer, coroutine, and TLS
+ * layouts private, so their representation remains pointer-sized here. */
 extern void kova_sl_wait_wake(void* task, int32_t status);
 #define SL_CANCEL_WAKE_STATUS (-1073741824)
 extern void kova_sl_park_link_task(void* task);

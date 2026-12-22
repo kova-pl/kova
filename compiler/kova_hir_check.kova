@@ -1302,21 +1302,26 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
         i += 1
     }
 
-    // Fixed-point backward propagation over call graph (handles arbitrary SCC cycles!)
-    let mut changed = true
-    while changed {
-        changed = false
+    // Unified backward summary propagation. Each newly suspending callee is
+    // processed once, which reaches the same SCC fixpoint without rescanning
+    // the whole graph for every iteration.
+    let work = DomainVec[i64].with_capacity(n + 1)
+    defer work.destroy()
+    let mut seed_i: i64 = 0
+    while seed_i < n {
+        if may_susp.index_get(seed_i) { work.push(seed_i) }
+        seed_i += 1
+    }
+    while let Some(callee) = work.pop() {
         let mut ei: i64 = 0
         while ei < hir.call_edges.len() {
             let edge = hir.call_edges.index_get(ei)
-            let u = hir_i64(edge.caller_fn_id)
-            let v = hir_i64(edge.callee_fn_id)
-            if u >= 0 && u < n && v >= 0 && v < n {
-                if may_susp.index_get(v) && !may_susp.index_get(u) {
-                    let mut ms = may_susp
-                    ms.index_set(u, true)
-                    changed = true
-                }
+            let caller = hir_i64(edge.caller_fn_id)
+            let target = hir_i64(edge.callee_fn_id)
+            if target == callee && caller >= 0 && caller < n && !may_susp.index_get(caller) {
+                let mut ms = may_susp
+                ms.index_set(caller, true)
+                work.push(caller)
             }
             ei += 1
         }

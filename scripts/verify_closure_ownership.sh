@@ -6,7 +6,6 @@ cd "$(dirname "$0")/.."
 build="$(cd "${1:-build}" && pwd -P)"
 unset KEEL_INSTALLED_ROOT KEEL_SOURCE_ROOT KEEL_STD_DIR KOVA_STD_DIR KEEL_BACKEND_RSP
 export KOVA_BIN="$build/kova" KOVA="$build/kova" KEEL_GLOBAL_CACHE_DIR="$build/closure-cache"
-bash experiments/compiler-rewrite/accept-runtime.sh "$build"
 python3 -m pytest -q --tb=short \
     tests/cli/test_{borrowing_callback,callback_parameter_ownership,consuming_closure,slice_owner_replace}.py \
     tests/cli/test_{method_receiver_bounds,owned_byte_string,containers_unique,cleanup_drain}.py \

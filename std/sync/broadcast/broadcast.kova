@@ -8,7 +8,7 @@ import std.time.{Duration, Deadline}
 import std.collections.{Vec}
 import std.mem.{__alloc_state, __free_state}
 import std.sync.{CoMutex, Completion, SyncErr}
-import std.task.{deadline, is_canceled}
+import core.task_wake.{deadline_ns, is_canceled}
 
 @no_suspend
 extern "C" fn keel_atomic_i64_fetch_add(address: i64, delta: i64, order: i32) -> i64
@@ -118,7 +118,7 @@ struct GateVec[T] {
 
 impl[T] GateVec[T] {
     fn with_capacity(capacity: i64) -> GateVec[T] {
-        let address = __alloc_state(sizeof[Vec[T]]())
+        let address = __alloc_state(builtin.size_of[Vec[T]]())
         assert_msg(address != 0, "cannot allocate broadcast storage")
         unsafe { ptr_store[Vec[T]](address, 0, Vec[T].with_capacity(capacity)) }
         return GateVec[T] { address: address }
@@ -175,7 +175,8 @@ fn make_state() -> GateVec[i64] {
 
 // Task cancellation includes expiry of the effective deadline.
 fn broadcast_interruption() -> BroadcastErr {
-    let limit = deadline() ?? Deadline.none()
+    let ticks = deadline_ns()
+    let limit = if ticks == 0 { Deadline.none() } else { Deadline.at_ns(ticks) }
     return if limit.expired() { BroadcastErr.Timeout } else { BroadcastErr.Canceled }
 }
 
@@ -211,7 +212,7 @@ pub struct Broadcast[T] {
 impl[T] Broadcast[T] {
     pub fn new(capacity: i64) -> Broadcast[T] {
         let width = normalize_capacity(capacity)
-        let refs = __alloc_state(sizeof[i64]())
+        let refs = __alloc_state(builtin.size_of[i64]())
         assert_msg(refs != 0, "cannot allocate broadcast reference count")
         unsafe { ptr_store[i64](refs, 0, 1) }
         return Broadcast[T] {

@@ -1474,8 +1474,8 @@ def check_reference_sources(findings: Findings, root: Path) -> None:
     if fixture.is_file():
         source = fixture.read_text(encoding="utf-8")
         for predicate in (
-            "sizeof[usize]",
-            "alignof[usize]",
+            "builtin.size_of[usize]",
+            "builtin.align_of[usize]",
             'target_arch: "x86_64"',
             'target_arch: "aarch64"',
             'target_arch: "wasm32"',

@@ -28,7 +28,7 @@ def test_constant_lookup_precedence(tmp_path, order):
         "    return get_first() + get_second() + LIMIT + fallback()\n"
         "}\n"
     )
-    subprocess.run([KOVA, "check", "main.kova", "--emit-kir=out.kir"],
+    subprocess.run([KOVA, "check", "main.kova", "--emit-cbpir=out.kir"],
                    cwd=tmp_path, check=True, timeout=45)
     kir = (tmp_path / "out.kir").read_text()
     for pkg, value in values.items():

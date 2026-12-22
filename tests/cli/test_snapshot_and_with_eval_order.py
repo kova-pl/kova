@@ -117,7 +117,7 @@ fn main() {
 ''')
         self.ok("check", source)
         kir = self.directory / "out.kir"
-        self.ok("build", source, "-o", self.directory / "app", f"--emit-kir={kir}")
+        self.ok("build", source, "-o", self.directory / "app", f"--emit-cbpir={kir}")
         text = kir.read_text(encoding="utf-8")
         main = re.search(r"(?m)^FN main\b[^\n]*\n(.*?)^ENDFN\s*$", text, re.DOTALL)
         self.assertIsNotNone(main, "main function missing from emitted KIR")

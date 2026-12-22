@@ -362,7 +362,7 @@ fn main() {
         kir = self.directory / "typed_error_scope.kir"
         self.command(self.compiler, "check", source)
         self.command(self.compiler, "build", source, "-o", self.directory / "typed_error_scope",
-                     f"--emit-kir={kir}")
+                     f"--emit-cbpir={kir}")
         forms = kir.read_text()
         for manager in ("ServiceErrMgr", "StrictErrMgr"):
             self.assertIn(f"$impl.ErrorManager.{manager}.decide", forms)
@@ -372,7 +372,7 @@ fn main() {
     def test_effect_masks_and_no_alloc_violation_survive_kpir_roundtrip(self):
         source = self.source("typed.kova", TYPED_SOURCE)
         kir = self.directory / "typed.kir"
-        self.command(self.compiler, "emit-header", source, "-o", self.directory / "typed.h", f"--emit-kir={kir}")
+        self.command(self.compiler, "emit-header", source, "-o", self.directory / "typed.h", f"--emit-cbpir={kir}")
         self.source("scc.kir", SCC_KIR)
         driver = self.source("scc.kova", PIR_DRIVER)
         binary = self.directory / "verify-scc"
@@ -433,7 +433,7 @@ fn main() {
 
         header = self.directory / "typed.h"
         kir = self.directory / "typed.kir"
-        self.command(self.compiler, "emit-header", source, "-o", header, f"--emit-kir={kir}")
+        self.command(self.compiler, "emit-header", source, "-o", header, f"--emit-cbpir={kir}")
         forms = kir.read_text()
         for term in ("(CLOSURE ", "(match_expr ", "(SELECT_WAIT_FAIR ", "(with_expr ", "(INVOKE_NOSUSPEND "):
             self.assertIn(term, forms)

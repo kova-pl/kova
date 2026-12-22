@@ -13,7 +13,6 @@
 | 客户端表面（`ClientSurface`） | 允许的 `RenderMode` | 允许的服务端渲染宿主 | 允许的客户端激活/常驻目标 | 核心约束 |
 | :--- | :--- | :--- | :--- | :--- |
 | `WebBrowser` | `ssg` / `ssr` / `spa` | `native` / `js-esm` / `wasm32`（`spa` 仅需静态壳） | 零 JS（纯静态 `ssg`/`ssr`）、`js-esm`、`wasm32`、显式混合 `js-esm + wasm32` | 同源视图在服务端 SSR 与浏览器接管下算术、UTF-8 与状态快照语义必须逐位等价 |
-| `NativeDesktopOrMobile`（macOS / Windows / Linux / TUI） | **仅允许 `spa`**（违规报 `KWEB0008`） | 不适用（服务端 `native` SSR 服务于 `WebBrowser`，不改变非 Web 客户端分类） | `native`（或受控嵌入式 `wasm32` 插件） | 非 Web 客户端统一共享 `x.ui` 常驻 SPA 场景/路由模型，不引入 HTML/History API 依赖 |
 
 ## 3. 有限 TypedHIR 节点与标准库支持/拒绝矩阵（Fail-Closed）
 
@@ -38,7 +37,6 @@
 ### 3.2 标准库导入矩阵
 
 - **`SupportedIdentical`**：`std.collections`、`std.text`、`std.unicode`、`std.url`、`x.validate`、`std.uuid`、`std.hash`
-- **`AdapterRequired`**：`std.time.monotonic`、`std.rand.seeded`、`std.web.host`（SSG 构建期必须注入确定性种子/固定时钟或显式退出 SSG）
 - **`RejectedCompileTime`（`KWEB0004` / `KWEB0007`）**：`std.os`、`std.fs`、`std.process`、`std.net.tcp`、`std.net.udp`、无界同步阻塞 I/O
 
 ## 4. 跨轨道最小公共身份合同（`WebSharedIdentity` v1）

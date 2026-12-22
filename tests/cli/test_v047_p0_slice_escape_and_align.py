@@ -271,13 +271,13 @@ fn main() -> i64 {
     assert_eq(std.meta.align_of[MinAligned](), 1)
     assert_eq(std.meta.align_of[MaxAligned](), 4096)
     assert_eq(std.meta.align_of[FieldAligned](), 64)
-    assert_eq(sizeof[Aligned](), 64)
-    assert_eq(sizeof[CAligned](), 64)
-    assert_eq(sizeof[CAlignedReversed](), 64)
-    assert_eq(sizeof[MinAligned](), 1)
-    assert_eq(sizeof[MaxAligned](), 4096)
-    assert_eq(sizeof[FieldAligned](), 128)
-    assert_eq(sizeof[[2]Aligned](), 128)
+    assert_eq(builtin.size_of[Aligned](), 64)
+    assert_eq(builtin.size_of[CAligned](), 64)
+    assert_eq(builtin.size_of[CAlignedReversed](), 64)
+    assert_eq(builtin.size_of[MinAligned](), 1)
+    assert_eq(builtin.size_of[MaxAligned](), 4096)
+    assert_eq(builtin.size_of[FieldAligned](), 128)
+    assert_eq(builtin.size_of[[2]Aligned](), 128)
     let value = FieldAligned { prefix: 11, value: 31 }
     assert(value.prefix + value.value == 42)
     return 0
@@ -328,9 +328,9 @@ fn main() -> i64 {
     assert_eq(std.meta.align_of[C11Field](), 64)
     assert_eq(std.meta.align_of[GNUField](), 64)
     assert_eq(std.meta.align_of[GNURecord](), 64)
-    assert_eq(sizeof[C11Field](), 128)
-    assert_eq(sizeof[GNUField](), 128)
-    assert_eq(sizeof[GNURecord](), 64)
+    assert_eq(builtin.size_of[C11Field](), 128)
+    assert_eq(builtin.size_of[GNUField](), 128)
+    assert_eq(builtin.size_of[GNURecord](), 64)
     return 0
 }
 """)

@@ -2,7 +2,7 @@
 """Zero-C/C++ Kovar `.kova` Source Function, Line & Decision-Branch Coverage Tool (`KIR 2` + LLVM 23 IR).
 
 How it works:
-1. Lowers `.kova` modules + converted `.kova` test suites via `kova build --release-symbols=line-tables --emit-kir`
+1. Lowers `.kova` modules + converted `.kova` test suites via `kova build --release-symbols=line-tables --emit-cbpir`
    into `KIR 2` with exact `; @file <id> "<module>.kova"` and `; @loc <file_id> <line> <col>` provenance.
 2. Instruments every non-synthetic function (`FN`), every executable source line (`; @loc`), every structured
    `IF` / `ELSE` / `ENDIF` true & false branch (synthesizing implicit `ELSE` probes when absent), and every
@@ -440,7 +440,7 @@ def collect_coverage(verbose: bool = True) -> dict[str, object]:
                     "build",
                     "--opt=2",
                     "--release-symbols=line-tables",
-                    f"--emit-kir={kir_path}",
+                    f"--emit-cbpir={kir_path}",
                     str(runner_path),
                     "-o",
                     str(suite_dir / "uninst_bin"),
