@@ -1,6 +1,7 @@
 package kova_stage1
 
 import build_cas
+import build_dag_json
 import std.collections.{PriorityQueue}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
@@ -87,8 +88,38 @@ fn host_cache_gc_m22_entry(path: String) -> bool {
     return slash > 4 && slash + 1 < str_len(path)
 }
 
+fn host_cache_gc_frontend_path(kind: String, digest: String, ext: String) -> String {
+    return "frontend-v1/" + kind + "/" + str_slice(digest, 0, 2) + "/" + digest + ext
+}
+
+fn host_cache_gc_frontend_shard(path: String, kind: String, ext: String) -> bool {
+    let prefix = "frontend-v1/" + kind + "/"
+    if !starts_with(path, prefix) || !ends_with(path, ext) { return false }
+    let name = host_path_basename(path)
+    let ext_len = str_len(ext)
+    if str_len(name) <= ext_len { return false }
+    let digest = str_slice(name, 0, str_len(name) - ext_len)
+    return build_digest_valid(digest) && path == host_cache_gc_frontend_path(kind, digest, ext)
+}
+
+fn host_cache_gc_frontend_manifest(path: String) -> bool {
+    return host_cache_gc_frontend_shard(path, "entries", ".json")
+}
+
+fn host_cache_gc_frontend_blob(path: String) -> bool {
+    return host_cache_gc_frontend_shard(path, "kir", ".kbir") ||
+        host_cache_gc_frontend_shard(path, "kir", ".kir") ||
+        host_cache_gc_frontend_shard(path, "bmeta", ".bmeta")
+}
+
+fn host_cache_gc_frontend_standalone(path: String) -> bool {
+    return starts_with(path, "frontend-v1/") &&
+        !host_cache_gc_frontend_manifest(path) &&
+        !host_cache_gc_frontend_blob(path)
+}
+
 fn host_cache_gc_blob(path: String) -> bool {
-    return host_cache_shard(path, "cas")
+    return host_cache_shard(path, "cas") || host_cache_gc_frontend_blob(path)
 }
 
 fn host_cache_gc_manifest(path: String) -> bool {
@@ -96,6 +127,7 @@ fn host_cache_gc_manifest(path: String) -> bool {
         if host_cache_shard(path, area) { return true }
     }
     if host_path_dirname(path) == "projection-v1" && build_digest_valid(host_path_basename(path)) { return true }
+    if host_cache_gc_frontend_manifest(path) { return true }
     return false
 }
 
@@ -103,6 +135,57 @@ fn host_cache_gc_reference(path: String, files: DomainMap[String, HostCacheEntry
     if files.get(path).is_none() { return false }
     refs.push(path)
     return true
+}
+
+fn host_cache_gc_frontend_kir_reference(digest: String, files: DomainMap[String, HostCacheEntry],
+    mut refs: DomainVec[String]) -> bool {
+    if !build_digest_valid(digest) { return false }
+    if host_cache_gc_reference(host_cache_gc_frontend_path("kir", digest, ".kbir"), files, refs) { return true }
+    return host_cache_gc_reference(host_cache_gc_frontend_path("kir", digest, ".kir"), files, refs)
+}
+
+fn host_cache_gc_frontend_bmeta_reference(digest: String, files: DomainMap[String, HostCacheEntry],
+    mut refs: DomainVec[String]) -> bool {
+    if !build_digest_valid(digest) { return false }
+    if host_cache_gc_reference(build_cas_path(digest), files, refs) { return true }
+    return host_cache_gc_reference(host_cache_gc_frontend_path("bmeta", digest, ".bmeta"), files, refs)
+}
+
+fn host_cache_gc_frontend_references(record: String, entry_path: String,
+    files: DomainMap[String, HostCacheEntry], mut refs: DomainVec[String]) -> bool {
+    if record == "" { return false }
+    let format = build_json_text(record, "format")
+    if format != "keel.frontend.v1" && format != "keel.frontend.v2" { return false }
+    let name = host_path_basename(entry_path)
+    let expected_key = str_slice(name, 0, str_len(name) - 5)
+    let key = build_json_text(record, "key")
+    if key != "" && key != expected_key { return false }
+    let mut referenced = false
+    let kir = build_json_text(record, "kir")
+    if kir != "" && kir != "-" {
+        if !host_cache_gc_frontend_kir_reference(kir, files, refs) { return false }
+        referenced = true
+    }
+    let bmeta = build_json_text(record, "bmeta")
+    if bmeta != "" && bmeta != "-" {
+        if !host_cache_gc_frontend_bmeta_reference(bmeta, files, refs) { return false }
+        referenced = true
+    }
+    let packages = build_json_raw(record, "packages")
+    if packages != "" && packages != "null" {
+        let cursor = BuildJsonCursor.create(packages)
+        defer cursor.close()
+        cursor.expect_array_start() catch { return false }
+        while cursor.next_array_elem() catch { return false } {
+            let item = cursor.read_raw_value() catch { return false }
+            let pkg_bmeta = build_json_text(item, "bmeta")
+            if pkg_bmeta == "" || pkg_bmeta == "-" { continue }
+            if !host_cache_gc_frontend_bmeta_reference(pkg_bmeta, files, refs) { return false }
+            referenced = true
+        }
+        cursor.expect_eof() catch { return false }
+    }
+    return referenced
 }
 
 fn host_cache_gc_references(fs: BuildCacheFs, root: String, entry: HostCacheEntry,
@@ -114,6 +197,9 @@ fn host_cache_gc_references(fs: BuildCacheFs, root: String, entry: HostCacheEntr
         let early = build_cache_parse_early(record) catch { return false }
         defer build_cache_early_destroy(early)
         return host_cache_gc_reference(build_cache_path("ac", early.key), files, refs)
+    }
+    if host_cache_gc_frontend_manifest(path) {
+        return host_cache_gc_frontend_references(record, path, files, refs)
     }
     let digest = if starts_with(path, "link-actions-v2/") { build_json_text(record, "binary") }
         else if starts_with(path, "macho-hotpatch-v1/") { build_json_text(record, "object") }
@@ -171,7 +257,7 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, mut entries: DomainVec[Ho
         if stage && now - host_cache_gc_seconds(entry.stamp) > options.stale && fs.remove(entry.path).is_ok() { continue }
         if !stage && host_path_dirname(entry.path) != CACHE_GC_GENERATIONS &&
             !host_cache_gc_blob(entry.path) && !host_cache_gc_manifest(entry.path) &&
-            !host_cache_gc_m22_entry(entry.path) { continue }
+            !host_cache_gc_m22_entry(entry.path) && !host_cache_gc_frontend_standalone(entry.path) { continue }
         total += entry.size
         let _ = files.insert(entry.path, entry)
     }
@@ -194,8 +280,9 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, mut entries: DomainVec[Ho
             for path in refs { let _ = counts.insert(path, host_cache_gc_count(counts, path, 0) + 1) }
             actions.push(HostCacheGcAction { file: entry, refs: refs,
                 forced: !valid || expired })
-        } else if host_cache_gc_m22_entry(entry.path) {
-            // Unmanifested m22-* artifacts have no action manifests; reclaim only by age or LRU pressure.
+        } else if host_cache_gc_m22_entry(entry.path) || host_cache_gc_frontend_standalone(entry.path) {
+            // Unmanifested m22-* and standalone frontend-v1 artifacts have no action manifests;
+            // reclaim only by age or LRU pressure.
             let refs = DomainVec[String].new()
             let _ = slots.insert(entry.path, actions.len())
             actions.push(HostCacheGcAction { file: entry, refs: refs,
