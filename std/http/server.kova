@@ -319,7 +319,6 @@ fn http_serve_peer[H: HttpPeerHandler + Send + Sync](move pending: PendingHttpPe
         None => HttpSocket.open_peer(peer, 0),
     } catch { return }
     let mut conn = accepted.with_limits(limits)
-    defer conn.close()
     conn.set_timeouts(timeouts)
     while http_serve_exchange(mut conn, manager, handler) {}
 }
@@ -353,18 +352,22 @@ fn http_admit_peers[H: HttpPeerHandler + Send + Sync](mut server: HttpServer, tl
 
 fn http_serve_listener_fd[H: HttpPeerHandler + Send + Sync](listener_fd: i64, limits: HttpLimits, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
     timeouts: HttpTimeouts, handler: H) -> Result[void, HttpErr] {
-    let result = scope[Result[void, HttpErr]](manager, Deadline.none(), |peers: TaskScope| {
-        let admission = http_admit_peers_fd(listener_fd, limits, tls, shutdown, manager, peers, timeouts, handler)
-        admission catch error {
-            shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
-            shutdown.wait_drained() catch {}
-            return Err(error)
-        }
-        return shutdown.wait_drained()
-    }) catch error {
+    let mut peers = TaskScope.new(manager, Deadline.none())
+    let admission = http_admit_peers_fd(listener_fd, limits, tls, shutdown, manager, peers, timeouts, handler)
+    admission catch error {
+        shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
+        shutdown.wait_drained() catch {}
+        peers.join() catch {}
+        peers.destroy()
+        return Err(error)
+    }
+    let drained = shutdown.wait_drained()
+    peers.join() catch error {
+        peers.destroy()
         return Err(http_spawn_error(error))
     }
-    return result
+    peers.destroy()
+    return drained
 }
 
 fn http_serve_listener[H: HttpPeerHandler + Send + Sync](mut server: HttpServer, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
