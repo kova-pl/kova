@@ -51,14 +51,20 @@ pub struct WatchNextPrecheckReceipt {
 
 pub struct WatchNextRuntimeBundle {
     pub controller: CaptureSessionController,
+    pub retired_sessions: Vec[CaptureSessionController],
     pub kernel: LeaseKernelState,
     pub shard0: WorkerCaptureShard,
     pub predicate: ScalarPredProgram4,
 }
 
 impl WatchNextRuntimeBundle {
-    pub fn destroy(self) -> void {
+    pub fn destroy(mut self) -> void {
         self.controller.destroy()
+        while self.retired_sessions.len() > 0 {
+            let Some(mut retired) = self.retired_sessions.pop() else { break }
+            retired.destroy()
+        }
+        self.retired_sessions.drop()
     }
 }
 
@@ -230,8 +236,10 @@ pub fn open_and_arm_watch_next_bundle(
         max_eval_ns_budget,
     )
     let shard0 = init_worker_capture_shard(builtin.truncate[u32](0), builtin.truncate[u32](16), builtin.lossy_to[u64](ctrl.attempt_budget))
+    let retired_sessions = Vec[CaptureSessionController].new()
     return WatchNextRuntimeBundle {
         controller: ctrl,
+        retired_sessions: retired_sessions,
         kernel: kernel,
         shard0: shard0,
         predicate: pred,
@@ -302,7 +310,11 @@ pub fn poll_watch_next_export(mut rt: WatchNextRuntimeBundle) -> WatchNextExport
         polled.empty_disambiguation
     }
     let env_json = polled.envelope_json
-    polled.session.destroy()
+    if polled.session.in_flight_writers > 0 {
+        rt.retired_sessions.push(move polled.session)
+    } else {
+        polled.session.destroy()
+    }
 
     // Explicit separation between observed sample evidence and non-authoritative hypothesis column.
     return WatchNextExportEnvelope {
@@ -323,7 +335,22 @@ pub fn retire_watch_next_bundle_quiescent(
 ) -> WatchNextRuntimeBundle {
     rt.controller = close_or_cancel_session(rt.controller, false, false)
     if writers_finished {
-        rt.controller = complete_in_flight_writers(rt.controller)
+        while rt.controller.in_flight_writers > 0 {
+            rt.controller = complete_in_flight_writers(rt.controller)
+        }
+        let mut i = 0
+        while i < rt.retired_sessions.len() {
+            let Some(mut retired) = rt.retired_sessions.pop() else { break }
+            while retired.in_flight_writers > 0 {
+                retired = complete_in_flight_writers(move retired)
+            }
+            if retired.in_flight_writers == 0 {
+                retired.destroy()
+            } else {
+                rt.retired_sessions.push(move retired)
+            }
+            i += 1
+        }
     }
     rt.kernel = try_retire_and_reclaim_pages(
         rt.kernel,
