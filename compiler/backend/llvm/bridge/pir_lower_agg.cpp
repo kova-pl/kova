@@ -1,5 +1,4 @@
 #include "pir_lower_internal.h"
-
 #include <llvm/ADT/APInt.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
@@ -14,7 +13,6 @@
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
-
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -26,11 +24,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-
 namespace keel::pir {
-
 using namespace keel::cbpir;
-
 llvm::Value* niche_is_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id, llvm::Value* value, std::string& err) {
     const auto* t = types.raw_type(type_id);
     if (!t) return nullptr;
@@ -58,7 +53,6 @@ llvm::Value* niche_is_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint
     }
     return nullptr;
 }
-
 llvm::Value* niche_payload(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t inner_id,
                            llvm::Value* value, std::string& err) {
     const auto* inner = types.raw_type(inner_id);
@@ -69,9 +63,11 @@ llvm::Value* niche_payload(llvm::IRBuilder<>& builder, PirTypeCache& types, uint
     }
     return value;
 }
-
 namespace {
-
+llvm::Value* fail_null(std::string& err, std::string_view op, uint32_t type_id) {
+    if (err.empty()) err = "cbpir: " + std::string(op) + " failed for type_id=" + std::to_string(type_id);
+    return nullptr;
+}
 bool has_type_niche(PirTypeCache& types, uint32_t type_id, std::string& err, unsigned depth = 0u) {
     if (depth > 64u) return false;
     const auto* t = types.raw_type(type_id);
@@ -92,7 +88,6 @@ bool has_type_niche(PirTypeCache& types, uint32_t type_id, std::string& err, uns
     }
     return false;
 }
-
 llvm::Value* make_niche_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id,
                              std::string& err, unsigned depth = 0u, bool option_storage = true) {
     if (depth > 64u) {
@@ -146,25 +141,17 @@ llvm::Value* make_default_value(llvm::IRBuilder<>& builder, PirTypeCache& types,
         for (const auto& field : fields->fields) {
             if (types.is_void(field.type_id)) continue;
             auto* child = make_default_value(builder, types, field.type_id, err, depth + 1u);
-            if (!child) {
-                if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(field.type_id);
-                return nullptr;
-            }
+            if (!child) return fail_null(err, "make_default_value", field.type_id);
             value = builder.CreateInsertValue(value, child, field.custom_layout ? llvm::ArrayRef<unsigned>{0u, field.phys_index} : llvm::ArrayRef<unsigned>{field.phys_index});
         }
     } else if (t->kind == CBPIR_TY_ARRAY && t->second < types.view().const_count) {
         const uint64_t len = types.view().consts[t->second].bits_or_off;
-        if (!types.is_void(t->first)) {
-            for (uint64_t i = 0; i < len; ++i) {
-                if (auto* child = make_default_value(builder, types, t->first, err, depth + 1u)) {
-                    value = builder.CreateInsertValue(value, child, {static_cast<unsigned>(i)});
-                }
-            }
-        }
+        if (!types.is_void(t->first)) for (uint64_t i = 0; i < len; ++i)
+            if (auto* child = make_default_value(builder, types, t->first, err, depth + 1u))
+                value = builder.CreateInsertValue(value, child, {static_cast<unsigned>(i)});
     }
     return value;
 }
-
 llvm::Align field_access_align(const llvm::DataLayout& dl, llvm::Value* ptr,
                                llvm::Type* field, uint64_t declared) {
     llvm::APInt offset(dl.getIndexTypeSizeInBits(ptr->getType()), 0);
@@ -175,18 +162,15 @@ llvm::Align field_access_align(const llvm::DataLayout& dl, llvm::Value* ptr,
     }
     return llvm::Align(std::max<uint64_t>(1, declared));
 }
-
 struct CheckedIndex {
     llvm::Value* idx_cmp = nullptr;
     llvm::Value* oob = nullptr;
 };
-
 struct CheckedSubslice {
     llvm::Value* start_cmp = nullptr;
     llvm::Value* end_cmp = nullptr;
     llvm::Value* oob = nullptr;
 };
-
 llvm::Value* extend_index_to_width(llvm::IRBuilder<>& builder,
                                    llvm::Value* val,
                                    bool is_unsigned,
@@ -195,7 +179,6 @@ llvm::Value* extend_index_to_width(llvm::IRBuilder<>& builder,
     return is_unsigned ? builder.CreateZExt(val, dst_ty)
                        : builder.CreateSExt(val, dst_ty);
 }
-
 bool prepare_index_bounds(llvm::LLVMContext& ctx,
                           llvm::IRBuilder<>& builder,
                           const PirTypeCache& types,
@@ -216,11 +199,9 @@ bool prepare_index_bounds(llvm::LLVMContext& ctx,
     const unsigned word_bits = types.word_type()->getIntegerBitWidth();
     const unsigned cmp_bits = std::max<unsigned>({64u, len_bits, idx_bits});
     llvm::Type* cmp_ty = llvm::Type::getIntNTy(ctx, cmp_bits);
-
     const bool is_unsigned = types.is_unsigned(idx.type_id);
     llvm::Value* idx_cmp = extend_index_to_width(builder, idx.v, is_unsigned, cmp_ty);
     llvm::Value* len_cmp = (len->getType() == cmp_ty) ? len : builder.CreateZExt(len, cmp_ty);
-
     llvm::Value* oob = builder.CreateICmpUGE(idx_cmp, len_cmp);
     if (!is_unsigned) {
         llvm::Value* is_neg = builder.CreateICmpSLT(idx_cmp, llvm::ConstantInt::get(cmp_ty, 0));
@@ -234,7 +215,6 @@ bool prepare_index_bounds(llvm::LLVMContext& ctx,
     out = {idx_cmp, oob};
     return true;
 }
-
 bool prepare_subslice_bounds(llvm::LLVMContext& ctx,
                              llvm::IRBuilder<>& builder,
                              const PirTypeCache& types,
@@ -258,13 +238,11 @@ bool prepare_subslice_bounds(llvm::LLVMContext& ctx,
     const unsigned word_bits = types.word_type()->getIntegerBitWidth();
     const unsigned cmp_bits = std::max<unsigned>({64u, len_bits, start_bits, end_bits});
     llvm::Type* cmp_ty = llvm::Type::getIntNTy(ctx, cmp_bits);
-
     const bool start_unsigned = types.is_unsigned(start_v.type_id);
     const bool end_unsigned = types.is_unsigned(end_v.type_id);
     llvm::Value* start_cmp = extend_index_to_width(builder, start_v.v, start_unsigned, cmp_ty);
     llvm::Value* end_cmp = extend_index_to_width(builder, end_v.v, end_unsigned, cmp_ty);
     llvm::Value* len_cmp = (total_len->getType() == cmp_ty) ? total_len : builder.CreateZExt(total_len, cmp_ty);
-
     llvm::Value* bad = builder.CreateOr(builder.CreateICmpUGT(end_cmp, len_cmp),
                                         builder.CreateICmpUGT(start_cmp, end_cmp));
     if (!start_unsigned) {
@@ -281,16 +259,13 @@ bool prepare_subslice_bounds(llvm::LLVMContext& ctx,
     out = {start_cmp, end_cmp, bad};
     return true;
 }
-
 llvm::Value* narrow_checked_index_to_word(llvm::IRBuilder<>& builder,
                                           llvm::Value* idx_cmp,
                                           llvm::Type* word_ty) {
     if (idx_cmp->getType() == word_ty) return idx_cmp;
     return builder.CreateIntCast(idx_cmp, word_ty, false);
 }
-
 } // namespace
-
 llvm::Function* PirLowerer::emit_vtable_thunk(std::string_view vtable_name, uint32_t fn_id,
                                               std::string& err) {
     if (fn_id >= view_.func_count || !funcs_[fn_id]) {
@@ -497,8 +472,7 @@ bool PirLowerer::emit_wrap(FnCtx& fctx, uint32_t wrap_kind, uint32_t res_tid,
             const auto* rt = types_.raw_type(res_tid);
             llvm::Value* none = make_niche_none(builder_, types_, rt->first, err);
             if (!none) {
-                if (err.empty()) err = "cbpir: make_niche_none failed for type_id=" + std::to_string(rt->first);
-                return false;
+                return fail_null(err, "make_niche_none", rt->first);
             }
             out = {none, res_tid, 0};
         } else {
@@ -999,15 +973,11 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             if (!ins.op1) {
                 auto* none = niche_is_none(builder_, types_, agg_type->first, agg.v, err);
                 if (!none) {
-                    if (err.empty()) err = "cbpir: niche_is_none failed for type_id=" + std::to_string(agg_type->first);
-                    return false;
+                    return fail_null(err, "niche_is_none", agg_type->first);
                 }
                 extracted = builder_.CreateNot(none);
             }
-            if (!extracted) {
-                if (err.empty()) err = "cbpir: niche_payload failed for type_id=" + std::to_string(agg_type->first);
-                return false;
-            }
+            if (!extracted) return fail_null(err, "niche_payload", agg_type->first);
             PirVal coerced{}; const uint32_t source_type = ins.op1 ? agg_type->first : ins.type_id;
             if (!coerce_val(fctx, {extracted, source_type, 0}, ins.type_id, coerced, err)) return false;
             record_ssa(coerced); return true;

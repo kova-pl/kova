@@ -31,6 +31,11 @@ using namespace keel::cbpir;
 
 namespace {
 
+bool fail_niche(std::string& err, uint32_t type_id) {
+    if (err.empty()) err = "cbpir: niche_is_none failed for type_id=" + std::to_string(type_id);
+    return false;
+}
+
 llvm::Value* extract_nullable_opt_ptr(llvm::IRBuilder<>& builder, const PirTypeCache& types,
                                       uint32_t opt_type_id, llvm::Value* opt_val) {
     if (!opt_val) return nullptr;
@@ -348,10 +353,7 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
         tag_val = builder_.CreateExtractValue(scrutinee.v, {0u});
     } else if (st && st->kind == CBPIR_TY_OPT && types_.is_niche_opt(scrutinee.type_id)) {
         auto* none = niche_is_none(builder_, types_, st->first, scrutinee.v, err);
-        if (!none) {
-            if (err.empty()) err = "cbpir: niche_is_none failed for type_id=" + std::to_string(st->first);
-            return false;
-        }
+        if (!none) return fail_niche(err, st->first);
         tag_val = builder_.CreateNot(none);
     } else if (st && st->kind == CBPIR_TY_OPT && types_.is_nullable_opt(scrutinee.type_id)) {
         llvm::Value* nullable_ptr =
@@ -1041,10 +1043,7 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         llvm::Value* present = nullptr;
         if (is_opt && types_.is_niche_opt(val.type_id)) {
             auto* none = niche_is_none(builder_, types_, vt->first, val.v, err);
-            if (!none) {
-                if (err.empty()) err = "cbpir: niche_is_none failed for type_id=" + std::to_string(vt->first);
-                return false;
-            }
+            if (!none) return fail_niche(err, vt->first);
             present = builder_.CreateNot(none);
         } else if (is_opt && types_.is_nullable_opt(val.type_id)) {
             llvm::Value* nullable_ptr =
