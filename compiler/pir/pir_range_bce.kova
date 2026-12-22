@@ -5,8 +5,15 @@ import stage1.pir.cbpir_format.{
     CbpirBlock, CbpirInst, CbpirInternPool, CbpirPod,
     CBPIR_FLAG_INBOUNDS, CBPIR_FLAG_NO_OVERFLOW, CBPIR_NONE,
     CBPIR_OP_ADD, CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_LET, CBPIR_OP_LT,
-    CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SET, CBPIR_OP_UPDATE,
-    CBPIR_OP_VAR, CBPIR_OP_WHILE,
+    CBPIR_OP_ADDR_LOCAL, CBPIR_OP_ADDRESS_OF, CBPIR_OP_BRANCH, CBPIR_OP_CALL,
+    CBPIR_OP_ARRAY_SET, CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_RMW,
+    CBPIR_OP_ATOMIC_STORE, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CATCH,
+    CBPIR_OP_DYN_CALL, CBPIR_OP_IF_EXPR, CBPIR_OP_INVOKE, CBPIR_OP_MATCH,
+    CBPIR_OP_MATCH_ARM, CBPIR_OP_MEM_OP, CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_ORELSE,
+    CBPIR_OP_FOR, CBPIR_OP_PTR_STORE, CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN,
+    CBPIR_OP_SET, CBPIR_OP_SPAWN_CLOSURE, CBPIR_OP_STORE, CBPIR_OP_TRY,
+    CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_WHILE, CBPIR_OP_WITH_CTX,
+    CBPIR_OP_WITH_EXPR, CBPIR_OP_WITH_MEM,
     CBPIR_TY_I64, CBPIR_TY_ISIZE, CBPIR_TY_U64, CBPIR_TY_USIZE,
     CBPIR_UPD_ADD, CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE,
 }
@@ -118,20 +125,167 @@ fn rb_mark(pool: CbpirInternPool, index: i64, flag: u16) {
     let _ = inst_ref.set(index, ins)
 }
 
-fn rb_body_mutates(pool: CbpirInternPool, body: CbpirBlock, sym: u32) -> bool {
+fn rb_body_mutates_depth(pool: CbpirInternPool, pod: CbpirPod, body: CbpirBlock, sym: u32, depth: i64) -> bool {
     if sym == CBPIR_NONE { return false }
+    if depth > rb_i64(pod.blocks_len) { return true }
     let start = rb_i64(body.insts_start)
     let end = start + rb_i64(body.insts_len)
     let mut i = start
     while i < end {
         let ins = pool.insts.index_get(i)
+        if ins.opcode == CBPIR_OP_CALL || ins.opcode == CBPIR_OP_CALL_RESOLVED ||
+           ins.opcode == CBPIR_OP_MUST_TAIL_CALL || ins.opcode == CBPIR_OP_SPAWN_CLOSURE ||
+           ins.opcode == CBPIR_OP_DYN_CALL || ins.opcode == CBPIR_OP_INVOKE ||
+           ins.opcode == CBPIR_OP_ADDR_LOCAL || ins.opcode == CBPIR_OP_ADDRESS_OF ||
+           ins.opcode == CBPIR_OP_STORE || ins.opcode == CBPIR_OP_PTR_STORE ||
+           ins.opcode == CBPIR_OP_ARRAY_SET || ins.opcode == CBPIR_OP_MEM_OP ||
+           ins.opcode == CBPIR_OP_ATOMIC_STORE || ins.opcode == CBPIR_OP_ATOMIC_RMW ||
+           ins.opcode == CBPIR_OP_ATOMIC_CMPXCHG {
+            return true
+        }
         if ins.opcode == CBPIR_OP_SET || ins.opcode == CBPIR_OP_UPDATE {
             let tag = rb_tag(pool, ins.op0, 0)
-            if tag == CBPIR_XTAG_SYM && rb_tag_value(pool, ins.op0, 0) == sym { return true }
+            if tag != CBPIR_XTAG_SYM || rb_tag_value(pool, ins.op0, 0) == sym { return true }
+        }
+        if ins.opcode == CBPIR_OP_LET && ins.op0 == sym { return true }
+        if ins.opcode == CBPIR_OP_IF_EXPR || ins.opcode == CBPIR_OP_BRANCH {
+            if rb_i64(ins.op1) < 0 || rb_i64(ins.op1) >= rb_i64(pod.blocks_len) ||
+               rb_body_mutates_depth(pool, pod, pool.blocks.index_get(rb_i64(pod.blocks_start) + rb_i64(ins.op1)), sym, depth + 1) { return true }
+            if rb_i64(ins.op2) < 0 || rb_i64(ins.op2) >= rb_i64(pod.blocks_len) ||
+               rb_body_mutates_depth(pool, pod, pool.blocks.index_get(rb_i64(pod.blocks_start) + rb_i64(ins.op2)), sym, depth + 1) { return true }
+        }
+        if ins.opcode == CBPIR_OP_MATCH_ARM {
+            if rb_i64(ins.op0) < 0 || rb_i64(ins.op0) >= rb_i64(pod.blocks_len) ||
+               rb_body_mutates_depth(pool, pod, pool.blocks.index_get(rb_i64(pod.blocks_start) + rb_i64(ins.op0)), sym, depth + 1) { return true }
+        }
+        if ins.opcode == CBPIR_OP_DEFER {
+            if rb_i64(ins.op0) < 0 || rb_i64(ins.op0) >= rb_i64(pod.blocks_len) ||
+               rb_body_mutates_depth(pool, pod, pool.blocks.index_get(rb_i64(pod.blocks_start) + rb_i64(ins.op0)), sym, depth + 1) { return true }
+        }
+        if ins.opcode == CBPIR_OP_WHILE || ins.opcode == CBPIR_OP_FOR ||
+           ins.opcode == CBPIR_OP_WITH_MEM || ins.opcode == CBPIR_OP_WITH_CTX ||
+           ins.opcode == CBPIR_OP_WITH_EXPR || ins.opcode == CBPIR_OP_CATCH {
+            let extra_len = rb_i64(ins.op1)
+            let mut extra_i: i64 = 0
+            while extra_i + 1 < extra_len {
+                if rb_tag(pool, ins.op0, extra_i) == CBPIR_XTAG_BLOCK {
+                    let block_id = rb_tag_value(pool, ins.op0, extra_i)
+                    if rb_i64(block_id) >= rb_i64(pod.blocks_len) ||
+                       rb_body_mutates_depth(pool, pod, pool.blocks.index_get(rb_i64(pod.blocks_start) + rb_i64(block_id)), sym, depth + 1) { return true }
+                }
+                extra_i += 2
+            }
+        }
+        if ins.opcode == CBPIR_OP_MATCH {
+            let mut arm_i: i64 = 0
+            while arm_i < rb_i64(ins.op2) {
+                let arm_id = rb_extra(pool, ins.op1, arm_i)
+                if rb_i64(arm_id) >= rb_i64(pod.insts_len) { return true }
+                let arm = pool.insts.index_get(rb_i64(pod.insts_start) + rb_i64(arm_id))
+                if arm.opcode != CBPIR_OP_MATCH_ARM || rb_i64(arm.op0) >= rb_i64(pod.blocks_len) ||
+                   rb_body_mutates_depth(pool, pod, pool.blocks.index_get(rb_i64(pod.blocks_start) + rb_i64(arm.op0)), sym, depth + 1) { return true }
+                arm_i += 1
+            }
         }
         i += 1
     }
     return false
+}
+
+fn rb_body_mutates(pool: CbpirInternPool, pod: CbpirPod, body: CbpirBlock, sym: u32) -> bool {
+    return rb_body_mutates_depth(pool, pod, body, sym, 0)
+}
+
+fn rb_index_updates_depth(pool: CbpirInternPool, pod: CbpirPod, body: CbpirBlock,
+                          iv_id: u32, iv_sym: u32, limit_id: u32, depth: i64) -> i64 {
+    if depth > rb_i64(pod.blocks_len) { return -1 }
+    let start = rb_i64(body.insts_start)
+    let end = start + rb_i64(body.insts_len)
+    let mut updates: i64 = 0
+    let mut i = start
+    while i < end {
+        let ins = pool.insts.index_get(i)
+        if ins.opcode == CBPIR_OP_CALL || ins.opcode == CBPIR_OP_CALL_RESOLVED ||
+           ins.opcode == CBPIR_OP_MUST_TAIL_CALL || ins.opcode == CBPIR_OP_SPAWN_CLOSURE ||
+           ins.opcode == CBPIR_OP_DYN_CALL || ins.opcode == CBPIR_OP_INVOKE ||
+           ins.opcode == CBPIR_OP_ADDR_LOCAL || ins.opcode == CBPIR_OP_ADDRESS_OF ||
+           ins.opcode == CBPIR_OP_STORE || ins.opcode == CBPIR_OP_PTR_STORE ||
+           ins.opcode == CBPIR_OP_ARRAY_SET || ins.opcode == CBPIR_OP_MEM_OP ||
+           ins.opcode == CBPIR_OP_ATOMIC_STORE || ins.opcode == CBPIR_OP_ATOMIC_RMW ||
+           ins.opcode == CBPIR_OP_ATOMIC_CMPXCHG {
+            return -1
+        }
+        if ins.opcode == CBPIR_OP_LET && ins.op0 == iv_sym { return -1 }
+        if ins.opcode == CBPIR_OP_SET || ins.opcode == CBPIR_OP_UPDATE {
+            let tag = rb_tag(pool, ins.op0, 0)
+            if tag != CBPIR_XTAG_SYM { return -1 }
+            let target_sym = rb_tag_value(pool, ins.op0, 0)
+            if target_sym == iv_sym {
+                if ins.opcode == CBPIR_OP_UPDATE {
+                    if ins.op2 != CBPIR_UPD_ADD { return -1 }
+                    let rhs_id = rb_tag_value(pool, ins.op0, 2)
+                    let (ok, step) = rb_const(pool, pod, rhs_id)
+                    if !ok || step <= 0 || step > 1024 ||
+                       (step != 1 && !rb_limit_bound(pool, pod, limit_id, step)) { return -1 }
+                } else {
+                    let rhs_id = rb_tag_value(pool, ins.op0, 2)
+                    let (ok, step) = rb_add_of(pool, pod, rhs_id, iv_id)
+                    if !ok || step <= 0 || step > 1024 ||
+                       (step != 1 && !rb_limit_bound(pool, pod, limit_id, step)) { return -1 }
+                }
+                updates += 1
+            }
+        }
+        if ins.opcode == CBPIR_OP_IF_EXPR || ins.opcode == CBPIR_OP_BRANCH {
+            if rb_i64(ins.op1) >= rb_i64(pod.blocks_len) || rb_i64(ins.op2) >= rb_i64(pod.blocks_len) { return -1 }
+            let left = rb_index_updates_depth(pool, pod, pool.blocks.index_get(rb_i64(pod.blocks_start) + rb_i64(ins.op1)), iv_id, iv_sym, limit_id, depth + 1)
+            let right = rb_index_updates_depth(pool, pod, pool.blocks.index_get(rb_i64(pod.blocks_start) + rb_i64(ins.op2)), iv_id, iv_sym, limit_id, depth + 1)
+            if left < 0 || right < 0 { return -1 }
+            updates += left + right
+        }
+        if ins.opcode == CBPIR_OP_MATCH_ARM {
+            if rb_i64(ins.op0) >= rb_i64(pod.blocks_len) { return -1 }
+            let nested = rb_index_updates_depth(pool, pod, pool.blocks.index_get(rb_i64(pod.blocks_start) + rb_i64(ins.op0)), iv_id, iv_sym, limit_id, depth + 1)
+            if nested < 0 { return -1 }
+            updates += nested
+        }
+        if ins.opcode == CBPIR_OP_DEFER {
+            if rb_i64(ins.op0) >= rb_i64(pod.blocks_len) { return -1 }
+            let nested = rb_index_updates_depth(pool, pod, pool.blocks.index_get(rb_i64(pod.blocks_start) + rb_i64(ins.op0)), iv_id, iv_sym, limit_id, depth + 1)
+            if nested < 0 { return -1 }
+            updates += nested
+        }
+        if ins.opcode == CBPIR_OP_WHILE || ins.opcode == CBPIR_OP_FOR ||
+           ins.opcode == CBPIR_OP_WITH_MEM || ins.opcode == CBPIR_OP_WITH_CTX ||
+           ins.opcode == CBPIR_OP_WITH_EXPR || ins.opcode == CBPIR_OP_CATCH {
+            let mut extra_i: i64 = 0
+            while extra_i + 1 < rb_i64(ins.op1) {
+                if rb_tag(pool, ins.op0, extra_i) == CBPIR_XTAG_BLOCK {
+                    let block_id = rb_tag_value(pool, ins.op0, extra_i)
+                    if rb_i64(block_id) >= rb_i64(pod.blocks_len) { return -1 }
+                    let nested = rb_index_updates_depth(pool, pod, pool.blocks.index_get(rb_i64(pod.blocks_start) + rb_i64(block_id)), iv_id, iv_sym, limit_id, depth + 1)
+                    if nested < 0 { return -1 }
+                    updates += nested
+                }
+                extra_i += 2
+            }
+        }
+        if ins.opcode == CBPIR_OP_MATCH {
+            let mut arm_i: i64 = 0
+            while arm_i < rb_i64(ins.op2) {
+                let arm_id = rb_extra(pool, ins.op1, arm_i)
+                if rb_i64(arm_id) >= rb_i64(pod.insts_len) { return -1 }
+                let arm = pool.insts.index_get(rb_i64(pod.insts_start) + rb_i64(arm_id))
+                if arm.opcode != CBPIR_OP_MATCH_ARM || rb_i64(arm.op0) >= rb_i64(pod.blocks_len) { return -1 }
+                let nested = rb_index_updates_depth(pool, pod, pool.blocks.index_get(rb_i64(pod.blocks_start) + rb_i64(arm.op0)), iv_id, iv_sym, limit_id, depth + 1)
+                if nested < 0 { return -1 }
+                updates += nested
+                arm_i += 1
+            }
+        }
+        i += 1
+    }
+    return updates
 }
 
 fn rb_analyze_while(mut pool: CbpirInternPool, pod: CbpirPod, while_index: i64, ins: CbpirInst) {
@@ -160,16 +314,19 @@ fn rb_analyze_while(mut pool: CbpirInternPool, pod: CbpirPod, while_index: i64, 
     if iv_sym == CBPIR_NONE || limit_inst.opcode != CBPIR_OP_SLICE_LEN { return }
     let slice_id = rb_tag_value(pool, limit_inst.op0, 0)
     if slice_id == CBPIR_NONE { return }
+    let slice_sym = rb_var_sym(pool, pod, slice_id)
+    if slice_sym == CBPIR_NONE { return }
     if !rb_nonnegative_start(pool, pod, while_index, iv_sym, iv_inst.type_id) { return }
+    if rb_i64(body_id) < 0 || rb_i64(body_id) >= rb_i64(pod.blocks_len) { return }
+    let body = pool.blocks.index_get(rb_i64(pod.blocks_start) + rb_i64(body_id))
+    if rb_body_mutates(pool, pod, body, slice_sym) { return }
+    if rb_index_updates_depth(pool, pod, body, iv_id, iv_sym, limit_id, 0) <= 0 { return }
     if guard_is_add {
         if guard_step < 0 || guard_step > 1024 { return }
         // For a positive offset, i + c is evaluated before the comparison.
         // The loop condition alone cannot prove that this addition is safe.
         if guard_step == 0 { rb_mark(pool, ci, CBPIR_FLAG_NO_OVERFLOW) }
     }
-    if rb_i64(body_id) < 0 || rb_i64(body_id) >= rb_i64(pod.blocks_len) { return }
-    let body = pool.blocks.index_get(rb_i64(pod.blocks_start) + rb_i64(body_id))
-    if rb_body_mutates(pool, body, rb_var_sym(pool, pod, slice_id)) { return }
 
     let start = rb_i64(body.insts_start)
     let end = start + rb_i64(body.insts_len)
