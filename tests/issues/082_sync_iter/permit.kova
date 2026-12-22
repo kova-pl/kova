@@ -205,3 +205,266 @@ fn permit_supports_over_aligned_payloads() -> void {
     let item = channel.recv() catch { assert(false); return }
     assert_eq(item.value, 42)
 }
+
+fn reserve_and_return(channel: Channel[i64]) -> void {
+    let _permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+    return
+}
+
+fn fail_after_reserve() -> Result[i64, SyncErr] {
+    return Err(SyncErr.Other)
+}
+
+fn reserve_and_propagate_err(channel: Channel[i64]) -> Result[i64, SyncErr] {
+    let _permit = channel.reserve()?
+    let value = fail_after_reserve()?
+    return Ok(value)
+}
+
+@test("drop returns send credit on scope exit")
+fn drop_returns_credit_on_scope_exit() -> void {
+    let channel = Channel[i64].create(1)
+    defer channel.destroy()
+    {
+        let _permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+    }
+    assert(match channel.try_recv() { None => true, Some(_) => false })
+    let credit = channel.reserve_deadline(Deadline.at_ns(monotonic_now_ns() + 100000000)) catch {
+        assert_msg(false, "send credit leaked on scope exit")
+        return
+    }
+    credit.send(11)
+    assert_eq(channel.try_recv() ?? -1, 11)
+}
+
+@test("drop returns send credit on early return")
+fn drop_returns_credit_on_early_return() -> void {
+    let channel = Channel[i64].create(1)
+    defer channel.destroy()
+    reserve_and_return(channel)
+    assert(match channel.try_recv() { None => true, Some(_) => false })
+    let credit = channel.reserve_deadline(Deadline.at_ns(monotonic_now_ns() + 100000000)) catch {
+        assert_msg(false, "send credit leaked on early return")
+        return
+    }
+    credit.send(22)
+    assert_eq(channel.try_recv() ?? -1, 22)
+}
+
+@test("drop returns send credit on try error propagation")
+fn drop_returns_credit_on_try_propagation() -> void {
+    let channel = Channel[i64].create(1)
+    defer channel.destroy()
+    let outcome = reserve_and_propagate_err(channel)
+    assert(match outcome { Err(SyncErr.Other) => true, _ => false })
+    assert(match channel.try_recv() { None => true, Some(_) => false })
+    let credit = channel.reserve_deadline(Deadline.at_ns(monotonic_now_ns() + 100000000)) catch {
+        assert_msg(false, "send credit leaked on try propagation")
+        return
+    }
+    credit.send(33)
+    assert_eq(channel.try_recv() ?? -1, 33)
+}
+
+@test("drop returns send credit after cancel_current")
+fn drop_returns_credit_after_cancel_current() -> void {
+    let channel = Channel[i64].create(1)
+    defer channel.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    manager.spawn(move || {
+        let _permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+        cancel_current()
+    }) catch { assert_msg(false, "spawn failed"); return }
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + 1000000000)))
+    assert(match channel.try_recv() { None => true, Some(_) => false })
+    let credit = channel.reserve_deadline(Deadline.at_ns(monotonic_now_ns() + 100000000)) catch {
+        assert_msg(false, "send credit leaked after cancel_current")
+        return
+    }
+    credit.send(44)
+    assert_eq(channel.try_recv() ?? -1, 44)
+}
+
+@test("explicit send delivers once without double abort on scope exit")
+fn explicit_send_delivers_once_without_double_abort() -> void {
+    let channel = Channel[Item].create(1)
+    defer channel.destroy()
+    {
+        let permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+        permit.send(Item { sequence: 7, checksum: 49 })
+    }
+    let Some(value) = channel.try_recv() else { assert_msg(false, "committed item lost"); return }
+    assert_eq(value.sequence, 7)
+    assert_eq(value.checksum, 49)
+    assert(match channel.try_recv() { None => true, Some(_) => false })
+    let credit = channel.reserve_deadline(Deadline.at_ns(monotonic_now_ns() + 100000000)) catch {
+        assert_msg(false, "send credit unavailable after explicit send")
+        return
+    }
+    credit.abort()
+}
+
+@test("explicit abort and close do not double drop on scope exit")
+fn explicit_abort_and_close_do_not_double_drop() -> void {
+    let channel = Channel[i64].create(1)
+    defer channel.destroy()
+    {
+        let permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+        permit.abort()
+    }
+    let first = channel.reserve_deadline(Deadline.at_ns(monotonic_now_ns() + 100000000)) catch {
+        assert_msg(false, "send credit unavailable after explicit abort")
+        return
+    }
+    first.close()
+    assert(match channel.try_recv() { None => true, Some(_) => false })
+    let second = channel.reserve_deadline(Deadline.at_ns(monotonic_now_ns() + 100000000)) catch {
+        assert_msg(false, "send credit unavailable after explicit close")
+        return
+    }
+    second.send(55)
+    assert_eq(channel.try_recv() ?? -1, 55)
+    assert(match channel.try_recv() { None => true, Some(_) => false })
+}
+
+@test("dropping unconsumed permit after channel close lets receiver observe closed")
+fn drop_after_channel_close_lets_receiver_observe_closed() -> void {
+    let channel = Channel[i64].create(1)
+    defer channel.destroy()
+    let closed = Channel[i64].create(1)
+    defer closed.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+
+    manager.spawn(move || {
+        let _ = closed.recv() catch { assert_msg(false, "closed signal failed"); return }
+        assert(match channel.recv() { Err(SyncErr.Closed) => true, _ => false })
+    }) catch { assert_msg(false, "spawn failed"); return }
+
+    {
+        let _permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+        channel.close()
+        closed.send(1) catch { assert_msg(false, "signal send failed"); return }
+    }
+
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + 1000000000)))
+    assert(match channel.recv() { Err(SyncErr.Closed) => true, _ => false })
+}
+
+@test("dropping unconsumed rendezvous permit wakes ordinary sender and receiver")
+fn drop_unconsumed_rendezvous_permit_wakes_waiters() -> void {
+    let channel = Channel[i64].create(0)
+    defer channel.destroy()
+    let admitted = Channel[i64].create(1)
+    defer admitted.destroy()
+    let attempted = Channel[i64].create(1)
+    defer attempted.destroy()
+    let completed = Channel[i64].create(1)
+    defer completed.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+
+    manager.spawn(move || {
+        assert_eq(channel.recv() catch { assert_msg(false, "recv failed"); return }, 7)
+    }) catch { assert_msg(false, "spawn failed"); return }
+    manager.spawn(move || {
+        let _permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+        admitted.send(1) catch { assert_msg(false, "admitted send failed"); return }
+        let _ = attempted.recv() catch { assert_msg(false, "attempted recv failed"); return }
+        assert(match completed.try_recv() { None => true, Some(_) => false })
+    }) catch { assert_msg(false, "spawn failed"); return }
+    manager.spawn(move || {
+        let _ = admitted.recv() catch { assert_msg(false, "admitted recv failed"); return }
+        attempted.send(1) catch { assert_msg(false, "attempted send failed"); return }
+        channel.send(7) catch { assert_msg(false, "ordinary send failed"); return }
+        completed.send(1) catch { assert_msg(false, "completed send failed") }
+    }) catch { assert_msg(false, "spawn failed"); return }
+
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + 1000000000)))
+    assert_eq(completed.try_recv() ?? -1, 1)
+}
+
+struct LargeItem {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+@repr(align: 64)
+struct LargeAlignedItem {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+fn reserve_large_and_propagate_err(channel: Channel[LargeItem]) -> Result[i64, SyncErr] {
+    let _permit = channel.reserve()?
+    let value = fail_after_reserve()?
+    return Ok(value)
+}
+
+@test("dropping unconsumed large and over-aligned permits avoids leaks and double frees")
+fn drop_unconsumed_large_and_over_aligned_permits() -> void {
+    let large = Channel[LargeItem].create(1)
+    defer large.destroy()
+    {
+        let _permit = large.reserve() catch { assert_msg(false, "large reserve failed"); return }
+    }
+    assert(match reserve_large_and_propagate_err(large) { Err(SyncErr.Other) => true, _ => false })
+    {
+        let permit = large.reserve() catch { assert_msg(false, "large reserve failed"); return }
+        permit.abort()
+    }
+    {
+        let permit = large.reserve_deadline(Deadline.at_ns(monotonic_now_ns() + 100000000)) catch {
+            assert_msg(false, "large send credit leaked")
+            return
+        }
+        permit.send(LargeItem { a: 1, b: 2, c: 3, d: 4 })
+    }
+    let got_large = large.recv() catch { assert_msg(false, "large recv failed"); return }
+    assert_eq(got_large.a, 1)
+    assert_eq(got_large.b, 2)
+    assert_eq(got_large.c, 3)
+    assert_eq(got_large.d, 4)
+
+    let aligned = Channel[AlignedItem].create(1)
+    defer aligned.destroy()
+    {
+        let _permit = aligned.reserve() catch { assert_msg(false, "aligned reserve failed"); return }
+    }
+    {
+        let permit = aligned.reserve_deadline(Deadline.at_ns(monotonic_now_ns() + 100000000)) catch {
+            assert_msg(false, "aligned send credit leaked")
+            return
+        }
+        permit.send(AlignedItem { value: 99 })
+    }
+    let got_aligned = aligned.recv() catch { assert_msg(false, "aligned recv failed"); return }
+    assert_eq(got_aligned.value, 99)
+
+    let large_aligned = Channel[LargeAlignedItem].create(1)
+    defer large_aligned.destroy()
+    {
+        let _permit = large_aligned.reserve() catch { assert_msg(false, "large aligned reserve failed"); return }
+    }
+    {
+        let permit = large_aligned.reserve() catch { assert_msg(false, "large aligned reserve failed"); return }
+        permit.close()
+    }
+    {
+        let permit = large_aligned.reserve_deadline(Deadline.at_ns(monotonic_now_ns() + 100000000)) catch {
+            assert_msg(false, "large aligned send credit leaked")
+            return
+        }
+        permit.send(LargeAlignedItem { a: 10, b: 20, c: 30, d: 40 })
+    }
+    let got_la = large_aligned.recv() catch { assert_msg(false, "large aligned recv failed"); return }
+    assert_eq(got_la.a, 10)
+    assert_eq(got_la.b, 20)
+    assert_eq(got_la.c, 30)
+    assert_eq(got_la.d, 40)
+}
