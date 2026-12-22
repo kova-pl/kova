@@ -1427,6 +1427,102 @@ class GhcrCacheTests(unittest.TestCase):
             with self.assertRaises(helper.CacheError):
                 helper.main([*arguments, "--strict"])
 
+    def test_save_pushes_archive_from_its_parent_with_a_relative_name(self):
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / "nested" / "cache.tar.zst"
+            archive.parent.mkdir()
+            archive.write_bytes(b"archive")
+            calls = []
+
+            def run_oras(arguments, *, cwd=None):
+                calls.append((arguments, cwd))
+                return subprocess.CompletedProcess(
+                    ["oras", *arguments], 0, "Digest: sha256:" + "a" * 64, "",
+                )
+
+            with patch.object(helper.shutil, "which", return_value="oras"), \
+                    patch.object(helper, "_run_oras", side_effect=run_oras), \
+                    patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/project"}), \
+                    redirect_stdout(io.StringIO()) as output:
+                code = helper.main([
+                    "ghcr-save", "--tag", "key", "--source-dir", temp,
+                    "--archive", str(archive),
+                ])
+
+            self.assertEqual(code, 0)
+            self.assertEqual(len(calls), 1)
+            arguments, cwd = calls[0]
+            self.assertEqual(cwd, archive.parent)
+            self.assertEqual(arguments[0], "push")
+            self.assertIn(
+                "org.opencontainers.image.source=https://github.com/example/project",
+                arguments,
+            )
+            self.assertIn(
+                "org.opencontainers.image.description=Kova CI build cache", arguments,
+            )
+            self.assertEqual(arguments[-2], "ghcr.io/kova-pl/kova-ci-cache:key")
+            self.assertEqual(arguments[-1], f"cache.tar.zst:{helper.GHCR_MEDIA_TYPE}")
+            self.assertFalse(Path(arguments[-1].split(":", 1)[0]).is_absolute())
+            self.assertIn(
+                "ghcr_push reference=ghcr.io/kova-pl/kova-ci-cache:key "
+                "digest=sha256:" + "a" * 64,
+                output.getvalue(),
+            )
+
+    def test_restore_pulls_archive_into_temporary_directory_before_extracting(self):
+        with tempfile.TemporaryDirectory() as temp:
+            download_dir = Path(temp) / "download"
+            download_dir.mkdir()
+            archive = download_dir / "cache.tar.zst"
+            archive.write_bytes(b"archive")
+            destination = Path(temp) / "dest"
+            pulls = []
+
+            class TemporaryDownload:
+                def __enter__(self):
+                    return str(download_dir)
+
+                def __exit__(self, exc_type, exc_value, traceback):
+                    return False
+
+            def run_oras(arguments, *, cwd=None):
+                pulls.append((arguments, cwd))
+                return subprocess.CompletedProcess(["oras", *arguments], 0, "", "")
+
+            with patch.object(helper.shutil, "which", return_value="oras"), \
+                    patch.object(helper.tempfile, "TemporaryDirectory", return_value=TemporaryDownload()), \
+                    patch.object(helper, "_run_oras", side_effect=run_oras), \
+                    patch.object(helper, "_extract_tar_zst") as extract:
+                code = helper.main([
+                    "ghcr-restore", "--tag", "key", "--target-dir", str(destination),
+                ])
+
+            self.assertEqual(code, 0)
+            self.assertEqual(pulls, [([
+                "pull", "ghcr.io/kova-pl/kova-ci-cache:key", "-o", str(download_dir),
+            ], None)])
+            extract.assert_called_once_with(archive, destination, restore_prefix=None)
+
+    def test_archive_directory_round_trips_with_tar_zstd(self):
+        if shutil.which("tar") is None or shutil.which("zstd") is None:
+            self.skipTest("tar and zstd are required for archive interoperability")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            (source / "nested").mkdir(parents=True)
+            (source / "nested" / "payload.txt").write_text("payload\n", encoding="utf-8")
+            archive = root / "cache.tar.zst"
+            destination = root / "destination"
+
+            helper._archive_directory(source, archive)
+            helper._extract_tar_zst(archive, destination, restore_prefix=None)
+
+            self.assertEqual(
+                (destination / "nested" / "payload.txt").read_text(encoding="utf-8"),
+                "payload\n",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

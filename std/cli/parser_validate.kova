@@ -36,8 +36,10 @@ fn validate_flags(scope: CliScope) -> Result[void, CommandError] {
             while prev < index {
                 let other = scope.field(prev)
                 if other.is_option() {
-                    if other.name == field.name { return Err(duplicate_flag("--" + field.name)) }
-                    if field.short != "" && other.short == field.short {
+                    if other.name == field.name && !(other.global || field.global) {
+                        return Err(duplicate_flag("--" + field.name))
+                    }
+                    if field.short != "" && other.short == field.short && !(other.global || field.global) {
                         return Err(duplicate_flag("-" + field.short))
                     }
                     if other.opt_kind() == OptKind.BoolNegatable && negated_name(field.name, other.name) {
@@ -144,16 +146,16 @@ fn try_option_env(slots: MatchTable, index: i64, field: CliFieldSpec,
 
 fn finalize_option(slots: MatchTable, index: i64, field: CliFieldSpec,
                    env: CliEnvLookup, usage: String) -> Result[void, CommandError] {
-    if slots.data[index].count == 0 {
+    if slots.data[index].source == None {
         try_option_env(slots, index, field, env, usage)?
     }
-    if slots.data[index].count == 0 {
+    if slots.data[index].source == None {
         match field.default {
             Some(raw) => { apply_value(slots, index, field, raw, ValueSource.Default, usage)? },
             None => {},
         }
     }
-    if field.required && slots.data[index].count == 0 {
+    if field.required && slots.data[index].source == None {
         return Err(usage_error(CommandErrKind.MissingRequiredOpt,
             "missing required option '--" + field.name + "'", "--" + field.name, usage))
     }
@@ -162,11 +164,15 @@ fn finalize_option(slots: MatchTable, index: i64, field: CliFieldSpec,
 
 fn finalize_positional(mut slots: MatchTable, index: i64, field: CliFieldSpec,
                        env: CliEnvLookup, usage: String) -> Result[void, CommandError] {
-    if slots.data[index].count > 0 { return Ok(void) }
+    if slots.data[index].source != None { return Ok(void) }
     match field.env {
         Some(key) => {
             match env(key) {
-                Some(raw) => { slots.record(index, Some(raw), 1, ValueSource.Env); return Ok(void) },
+                Some(raw) => {
+                    let value = if raw == "" && field.positional_bool { "true" } else { raw }
+                    slots.record(index, Some(value), 1, ValueSource.Env)
+                    return Ok(void)
+                },
                 None => {},
             }
         },
@@ -196,7 +202,7 @@ fn group_pick(group: CliGroupSpec, slots: MatchTable, usage: String) -> Result[O
     let mut selected: Option[CliGroupMatch] = None
     for variant in group.variants {
         let slot = slots.data[variant.field]
-        if slot.count > 0 {
+        if slot.source != None {
             match selected {
                 Some(previous) => {
                     return Err(usage_error(CommandErrKind.Conflict,

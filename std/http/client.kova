@@ -5,6 +5,7 @@ package std.http
 import std.bytes.{Bytes}
 import std.collections.{Deque}
 import std.net
+import std.net.address.{Ipv6Addr}
 import std.tls
 import std.fmt
 import std.text
@@ -25,6 +26,91 @@ pub struct HttpIncomingResponse {
     pub body: HttpBodyReader,
 }
 
+fn is_unbracketed_ipv6(host: String) -> bool {
+    if host == "" || contains(host, "[") || contains(host, "]") {
+        return false
+    }
+    return match Ipv6Addr.parse(host) {
+        Ok(addr) => !addr.has_zone(),
+        Err(_) => false,
+    }
+}
+
+fn normalize_client_host(host: String) -> Result[String, HttpErr] {
+    if !is_field_value(host) { return Err(HttpErr.Malformed) }
+    let size = byte_len(host)
+    if size == 0 { return Err(HttpErr.Malformed) }
+    let normalized = if starts_with(host, "[") {
+        if size < 3 || http_byte(host, size - 1) != 93 {
+            return Err(HttpErr.Malformed)
+        }
+        let inner = http_slice(host, 1, size - 1)
+        if !is_unbracketed_ipv6(inner) {
+            return Err(HttpErr.Malformed)
+        }
+        inner
+    } else {
+        if contains(host, "[") || contains(host, "]") {
+            return Err(HttpErr.Malformed)
+        }
+        if contains(host, ":") {
+            if !is_unbracketed_ipv6(host) {
+                return Err(HttpErr.Malformed)
+            }
+            host
+        } else {
+            if !valid_host(host) {
+                return Err(HttpErr.Malformed)
+            }
+            host
+        }
+    }
+    if byte_len(normalized) > max_head_bytes() - byte_len("Host: []:") - 1 {
+        return Err(HttpErr.MessageTooLarge)
+    }
+    return Ok(normalized)
+}
+
+// Format the Host field value from a validated host and transport port.
+pub fn format_http_host(host: String, port: u16, is_tls: bool) -> Result[String, HttpErr] {
+    if port == 0 { return Err(HttpErr.InvalidPort) }
+    if host == "" || !http_url_safe(host) { return Err(HttpErr.Malformed) }
+    let size = byte_len(host)
+    let mut name = host
+    let mut bracket = false
+    let mut embedded_port: u16 = port
+    if starts_with(host, "[") {
+        let Some(close) = find_byte_offset(host, "]", 1) else { return Err(HttpErr.Malformed) }
+        if close == 1 { return Err(HttpErr.Malformed) }
+        name = http_slice(host, 1, close)
+        bracket = true
+        if close + 1 < size {
+            if http_byte(host, close + 1) != 58 { return Err(HttpErr.Malformed) }
+            embedded_port = http_url_port(http_slice(host, close + 2, size))?
+        }
+    } else {
+        let first = find_byte_offset(host, ":", 0) ?? size
+        let second = if first < size { find_byte_offset(host, ":", first + 1) ?? size } else { size }
+        if first < size && second == size {
+            name = http_slice(host, 0, first)
+            if name == "" { return Err(HttpErr.Malformed) }
+            embedded_port = http_url_port(http_slice(host, first + 1, size))?
+        } else if first < size {
+            bracket = true
+        }
+    }
+    if embedded_port != port { return Err(HttpErr.InvalidPort) }
+    let default_port: u16 = if is_tls { 443 } else { 80 }
+    let suffix = if port == default_port { "" } else { ":" + fmt_i64(builtin.to[i64](port)) }
+    let brackets = if bracket { 2 } else { 0 }
+    if byte_len(name) > max_head_bytes() - byte_len("Host: ") - brackets - byte_len(suffix) {
+        return Err(HttpErr.MessageTooLarge)
+    }
+    let formatted = if bracket { "[" + name + "]" } else { name }
+    return Ok(formatted + suffix)
+}
+
+@unique
 pub struct HttpClientConn {
     socket: HttpSocket,
     port: u16,
@@ -37,38 +123,60 @@ impl HttpClientConn {
     }
 
     pub fn connect(host: String, port: u16) -> Result[HttpClientConn, HttpErr] {
-        if port == 0 { return Err(HttpErr.InvalidPort) }
-        if !is_field_value(host) { return Err(HttpErr.Malformed) }
-        if byte_len(host) > max_head_bytes() - byte_len("Host: []:") - 1 { return Err(HttpErr.MessageTooLarge) }
-        let mut stream = TcpStream.connect(host, port) catch error { return Err(http_net_error(error)) }
-        return HttpClientConn.open(stream, 0, host, port)
+        return HttpClientConn.connect_addr(host, host, port)
+    }
+
+    // For IP pinning, pass a vetted numeric address from dns_resolve_all as connect_host.
+    // host_header is the original host without a port. Only connect_host is dialed.
+    pub fn connect_addr(connect_host: String, host_header: String, port: u16) -> Result[HttpClientConn, HttpErr] {
+        let normalized = normalize_client_host(host_header)?
+        let authority = format_http_host(normalized, port, false)?
+        let mut stream = TcpStream.connect(connect_host, port) catch error { return Err(http_net_error(error)) }
+        return HttpClientConn.open(stream, 0, authority, port)
     }
 
     pub fn connect_loopback(port: u16) -> Result[HttpClientConn, HttpErr] {
-        return HttpClientConn.open(http_connect_http_stream(port)?, 0, "127.0.0.1", port)
+        let authority = format_http_host("127.0.0.1", port, false)?
+        return HttpClientConn.open(http_connect_http_stream(port)?, 0, authority, port)
     }
 
-    // The config hostname is used for SNI and peer identity verification.
+    // The config hostname is used for SNI and peer identity verification
+    // (defaulting to the normalized host when empty).
     // host is the TCP destination and the HTTP Host header.
     pub fn connect_tls(host: String, port: u16, config: TlsClientConfig) -> Result[HttpClientConn, HttpErr] {
+        return HttpClientConn.connect_tls_addr(host, host, port, config)
+    }
+
+    // For IP pinning, pass a vetted numeric address from dns_resolve_all as connect_host.
+    // host_header is the original host without a port. Only connect_host is dialed.
+    // config.hostname still controls SNI and peer verification.
+    pub fn connect_tls_addr(connect_host: String, host_header: String, port: u16, config: TlsClientConfig) -> Result[HttpClientConn, HttpErr] {
         if port == 0 { return Err(HttpErr.InvalidPort) }
-        if !is_field_value(host) { return Err(HttpErr.Malformed) }
-        if byte_len(host) > max_head_bytes() - byte_len("Host: []:") - 1 { return Err(HttpErr.MessageTooLarge) }
-        let mut stream = TcpStream.connect(host, port) catch error { return Err(http_net_error(error)) }
-        let tls = TlsStream.connect(stream, config) catch error {
+        let normalized = normalize_client_host(host_header)?
+        let tls_host = if config.hostname == "" { normalized } else { normalize_client_host(config.hostname)? }
+        let authority = format_http_host(normalized, port, true)?
+        let tls_config = TlsClientConfig {
+            hostname: tls_host,
+            ca_file: config.ca_file,
+            deadline_ns: config.deadline_ns,
+        }
+        let mut stream = TcpStream.connect(connect_host, port) catch error { return Err(http_net_error(error)) }
+        let tls = TlsStream.connect(stream, tls_config) catch error {
             stream.close()
             return Err(http_tls_error(error))
         }
-        return HttpClientConn.open(stream, tls.runtime_handle(), host, port)
+        return HttpClientConn.open(stream, tls.runtime_handle(), authority, port)
     }
 
     pub fn set_timeouts(self, timeouts: HttpTimeouts) -> void {
         self.socket.set_timeouts(timeouts)
     }
 
-    pub fn with_limits(mut self, limits: HttpLimits) -> HttpClientConn {
-        self.socket.limits = limits
-        return self
+    pub fn with_limits(move self, limits: HttpLimits) -> HttpClientConn {
+        let HttpClientConn { socket: s, port: port } = move self
+        let mut next = s
+        next.limits = limits
+        return HttpClientConn { socket: next, port: port }
     }
 
     fn read_response_head(self, method: HttpMethod) -> Result[HttpIncomingResponse, HttpErr] {
@@ -116,8 +224,7 @@ impl HttpClientConn {
     fn request_head(self, content_type: String) -> Result[String, HttpErr] {
         if !is_field_value(content_type) { return Err(HttpErr.Malformed) }
         let host = unsafe { keel_http_wire_host(self.socket.handle.raw()) }
-        let authority = if contains(host, ":") { "[" + host + "]" } else { host }
-        let headers = "Host: " + authority + ":" + fmt_i64(builtin.to[i64](self.port))
+        let headers = "Host: " + host
         return Ok(if content_type == "" { headers } else { headers + "\r\nContent-Type: " + content_type })
     }
 
@@ -221,6 +328,12 @@ impl HttpClientConn {
     }
 }
 
+impl Drop for HttpClientConn {
+    fn drop(move self) -> void {
+        self.socket.close()
+    }
+}
+
 pub struct HttpClient {}
 
 struct HttpUrl {
@@ -239,9 +352,6 @@ fn http_url_port(text: String) -> Result[u16, HttpErr] {
         return Err(HttpErr.InvalidPort)
     }
     let size = byte_len(text)
-    if size > 5 {
-        return Err(HttpErr.InvalidPort)
-    }
     let mut value = 0
     let mut i = 0
     while i < size {
@@ -250,9 +360,12 @@ fn http_url_port(text: String) -> Result[u16, HttpErr] {
             return Err(HttpErr.InvalidPort)
         }
         value = value * 10 + (ch - 48)
+        if value > 65535 {
+            return Err(HttpErr.InvalidPort)
+        }
         i += 1
     }
-    if value <= 0 || value > 65535 {
+    if value <= 0 {
         return Err(HttpErr.InvalidPort)
     }
     return Ok(builtin.truncate[u16](value))
@@ -286,9 +399,7 @@ fn parse_http_url(url: String) -> Result[HttpUrl, HttpErr] {
     let question = find_byte_offset(url, "?", start) ?? size
     let authority_end = if slash < question { slash } else { question }
     let authority = http_slice(url, start, authority_end)
-    if authority == "" || !valid_host(authority) {
-        return Err(HttpErr.Malformed)
-    }
+    validate_host_authority(authority)?
     let mut host = authority
     let mut port: u16 = if secure { 443 } else { 80 }
     if starts_with(authority, "[") {
@@ -350,14 +461,21 @@ impl HttpClient {
     }
 
     pub fn post_url(url: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
+        return HttpClient.post_url_with_timeout(url, content_type, body, 0)
+    }
+
+    pub fn post_url_with_timeout(url: String, content_type: String, body: String,
+        timeout_ns: u64) -> Result[HttpResponse, HttpErr] {
         let target = HttpClient.open_url(url)?
         if target.secure {
             let conn = HttpClientConn.connect_tls(target.host, target.port, TlsClientConfig.create(target.host))?
             defer conn.close()
+            conn.set_timeouts(HttpTimeouts { idle_ns: timeout_ns, read_header_ns: timeout_ns })
             return conn.request(.Post, target.path, content_type, body)
         }
         let conn = HttpClientConn.connect(target.host, target.port)?
         defer conn.close()
+        conn.set_timeouts(HttpTimeouts { idle_ns: timeout_ns, read_header_ns: timeout_ns })
         return conn.request(.Post, target.path, content_type, body)
     }
 }

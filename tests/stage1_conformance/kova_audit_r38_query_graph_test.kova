@@ -1,0 +1,635 @@
+//! Conformance tests for R38 incremental package graph soundness:
+//! 1. Package file set add/remove/reorder invalidates exports, HIR, and artifact metadata.
+//! 2. Transitive upstream closure in `QueryDb` (`A -> B -> C` and diamond `A -> B,C -> D`):
+//!    modifying `C`'s layout forces `A` to revalidate and record `C` in `QK_PKG_EXPORTS` deps.
+//! 3. Cycle protection in `QueryDb` (no recursion overflow, no half-written `QueryMeta`)
+//!    and deterministic `E0152` cycle diagnostics in `LspQueryEngine` (skipping cyclic HIR).
+//! 4. DAG GREEN bijection check: mismatched `prev_deps` count or members force RED.
+package kova_audit_r38_query_graph_tests
+
+import stage1.kova_query_graph.{
+    QueryDb, QueryDep, DepKey,
+    QK_FILE_TEXT, QK_PKG_EXPORTS,
+    qdb_u32, qdb_i64,
+}
+import stage1.kova_query_dag.{
+    DagExecOptions, execute_dag_incremental,
+}
+import stage1.driver_lsp_query.{
+    LspQueryEngine, LspQueryDiag,
+    lsp_query_diagnostics,
+}
+import stage1.kova_std_sysroot.{
+    sysroot_build_bundle_bytes, sysroot_hydrate_query_db_bytes,
+}
+import stage1.kova_hir_pool.{PkgExports}
+import stage1.kova_hir_model.{TypedHir}
+import stage1.storage.vec.{DomainVec}
+import std.text.{contains}
+
+fn exports_has_fn(exp: PkgExports, name: String) -> bool {
+    let mut i: i64 = 0
+    while i < exp.funcs.len() {
+        if exp.funcs.index_get(i).name == name { return true }
+        i += 1
+    }
+    return false
+}
+
+fn exports_count_fn(exp: PkgExports, name: String) -> i64 {
+    let mut count: i64 = 0
+    let mut i: i64 = 0
+    while i < exp.funcs.len() {
+        if exp.funcs.index_get(i).name == name { count += 1 }
+        i += 1
+    }
+    return count
+}
+
+fn hir_has_fn(hir: TypedHir, name: String) -> bool {
+    let mut i: i64 = 0
+    while i < hir.funcs.len() {
+        let f = hir.funcs.index_get(i)
+        if !f.is_imported && hir.pool.sym_text(f.name_sym) == name {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn deps_count_pkg_export(deps: DomainVec[QueryDep], pkg_id: u32) -> i64 {
+    let mut count: i64 = 0
+    let mut i: i64 = 0
+    while i < deps.len() {
+        let d = deps.index_get(i)
+        if d.key.kind == QK_PKG_EXPORTS && d.key.id == pkg_id {
+            count += 1
+        }
+        i += 1
+    }
+    return count
+}
+
+fn deps_digest_for_pkg_export(deps: DomainVec[QueryDep], pkg_id: u32) -> u64 {
+    let mut i: i64 = 0
+    while i < deps.len() {
+        let d = deps.index_get(i)
+        if d.key.kind == QK_PKG_EXPORTS && d.key.id == pkg_id {
+            return d.digest
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn has_lsp_diag_code(diags: DomainVec[LspQueryDiag], code: String) -> bool {
+    let mut i: i64 = 0
+    while i < diags.len() {
+        if diags.index_get(i).code == code { return true }
+        i += 1
+    }
+    return false
+}
+
+fn has_lsp_syntax_diag(diags: DomainVec[LspQueryDiag]) -> bool {
+    let mut i: i64 = 0
+    while i < diags.len() {
+        if diags.index_get(i).is_syntax { return true }
+        i += 1
+    }
+    return false
+}
+
+fn has_lsp_non_syntax_diag(diags: DomainVec[LspQueryDiag]) -> bool {
+    let mut i: i64 = 0
+    while i < diags.len() {
+        if !diags.index_get(i).is_syntax { return true }
+        i += 1
+    }
+    return false
+}
+
+fn find_lsp_diag_offset(diags: DomainVec[LspQueryDiag], code: String) -> i64 {
+    let mut i: i64 = 0
+    while i < diags.len() {
+        let d = diags.index_get(i)
+        if d.code == code { return d.offset }
+        i += 1
+    }
+    return -1
+}
+
+// ── Test 1: Adding & removing files in a package invalidates HIR and exports ──
+
+@test("1. Adding b.kova to [a.kova] updates HIR/exports; removing b.kova drops old definitions")
+fn test_pkg_file_set_add_remove_invalidation() {
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let fa = db.register_file("pkg/a.kova", "package r38.files\npub fn from_a() -> i64 { return 1 }\n", 0, -1)
+    let fb = db.register_file("pkg/b.kova", "package r38.files\npub fn from_b() -> i64 { return 2 }\n", 0, -1)
+
+    let empty_deps = DomainVec[u32].new()
+    defer empty_deps.destroy()
+
+    let files1 = DomainVec[u32].with_capacity(1)
+    defer files1.destroy()
+    files1.push(fa)
+
+    let pid = db.register_package("r38.files", files1, empty_deps)
+    assert(db.query_pkg_hir(pid))
+    let exp1 = db.pkg_exports.index_get(qdb_i64(pid))
+    assert(exp1.has_exports)
+    assert(exports_has_fn(exp1.exports, "from_a"))
+    assert(!exports_has_fn(exp1.exports, "from_b"))
+
+    // Unchanged re-registration must preserve GREEN fast path
+    db.reset_stats()
+    let _same = db.register_package("r38.files", files1, empty_deps)
+    assert(db.query_pkg_hir(pid))
+    assert_eq(db.stats().hir_recomputes, 0)
+    assert(db.stats().hir_green_hits >= 1)
+
+    // Add b.kova without calling bump_revision manually: HIR & exports must include from_b
+    let files2 = DomainVec[u32].with_capacity(2)
+    defer files2.destroy()
+    files2.push(fa)
+    files2.push(fb)
+
+    db.reset_stats()
+    let _pid2 = db.register_package("r38.files", files2, empty_deps)
+    assert(db.query_pkg_hir(pid))
+    assert_eq(db.stats().hir_recomputes, 1)
+    let he2 = db.pkg_hirs.index_get(qdb_i64(pid))
+    let ee2 = db.pkg_exports.index_get(qdb_i64(pid))
+    assert(he2.has_hir)
+    assert(ee2.has_exports)
+    assert_msg(hir_has_fn(he2.hir, "from_a"), "HIR must still contain from_a")
+    assert_msg(hir_has_fn(he2.hir, "from_b"), "HIR must contain newly added from_b")
+    assert_msg(exports_has_fn(ee2.exports, "from_a"), "exports must still contain from_a")
+    assert_msg(exports_has_fn(ee2.exports, "from_b"), "exports must contain newly added from_b")
+
+    // Reordering files [fa, fb] -> [fb, fa] must also invalidate and recompute
+    let files_reordered = DomainVec[u32].with_capacity(2)
+    defer files_reordered.destroy()
+    files_reordered.push(fb)
+    files_reordered.push(fa)
+
+    db.reset_stats()
+    let _pid_reord = db.register_package("r38.files", files_reordered, empty_deps)
+    assert(db.query_pkg_hir(pid))
+    assert_eq(db.stats().hir_recomputes, 1)
+
+    // Remove b.kova back to [a.kova]: old definition from_b must disappear from exports & HIR
+    db.reset_stats()
+    let _pid3 = db.register_package("r38.files", files1, empty_deps)
+    let _exp_d = db.query_pkg_exports(pid)
+    assert_eq(db.stats().hir_recomputes, 1)
+    let he3 = db.pkg_hirs.index_get(qdb_i64(pid))
+    let ee3 = db.pkg_exports.index_get(qdb_i64(pid))
+    assert_msg(exports_has_fn(ee3.exports, "from_a"), "exports must keep from_a")
+    assert_msg(!exports_has_fn(ee3.exports, "from_b"), "removed file definition from_b must not remain in exports")
+    assert_msg(!hir_has_fn(he3.hir, "from_b"), "removed file definition from_b must not remain in HIR")
+}
+
+// ── Test 2: Transitive A -> B -> C layout change forces A to revalidate & record C ──
+
+@test("2. Transitive chain A -> B -> C revalidates A and records C after C layout change")
+fn test_transitive_chain_c_layout_change_revalidates_a() {
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let fc = db.register_file(
+        "chain/c.kova",
+        "package r38.c\npub struct BoxC { pub a: i64 }\npub fn make_c() -> BoxC { return BoxC { a: 1 } }\n",
+        0,
+        -1,
+    )
+    let fb = db.register_file(
+        "chain/b.kova",
+        "package r38.b\nimport r38.c\npub fn get_c() -> BoxC { return make_c() }\n",
+        0,
+        -1,
+    )
+    let fa = db.register_file(
+        "chain/a.kova",
+        "package r38.a\nimport r38.b\npub fn use_b() -> i64 { let x = get_c(); return x.a }\n",
+        0,
+        -1,
+    )
+
+    let empty_deps = DomainVec[u32].new()
+    defer empty_deps.destroy()
+
+    let f_c = DomainVec[u32].with_capacity(1)
+    defer f_c.destroy()
+    f_c.push(fc)
+    let pc = db.register_package("r38.c", f_c, empty_deps)
+
+    let f_b = DomainVec[u32].with_capacity(1)
+    defer f_b.destroy()
+    f_b.push(fb)
+    let d_b = DomainVec[u32].with_capacity(1)
+    defer d_b.destroy()
+    d_b.push(pc)
+    let pb = db.register_package("r38.b", f_b, d_b)
+
+    let f_a = DomainVec[u32].with_capacity(1)
+    defer f_a.destroy()
+    f_a.push(fa)
+    let d_a = DomainVec[u32].with_capacity(1)
+    defer d_a.destroy()
+    d_a.push(pb)
+    let pa = db.register_package("r38.a", f_a, d_a)
+
+    // Cold query of A must transitively verify and record BOTH B and C
+    assert(db.query_pkg_hir(pa))
+    let a_exp_meta = db.pkg_exports.index_get(qdb_i64(pa)).meta
+    assert_eq(deps_count_pkg_export(a_exp_meta.deps, pb), 1)
+    assert_eq(deps_count_pkg_export(a_exp_meta.deps, pc), 1)
+    let c_digest_before = db.pkg_exports.index_get(qdb_i64(pc)).meta.value_digest
+    assert_eq(deps_digest_for_pkg_export(a_exp_meta.deps, pc), c_digest_before)
+
+    // build_merged_dep_exports(pa) must include both B and transitive C exactly once
+    let merged = db.build_merged_dep_exports(pa)
+    defer merged.destroy()
+    assert_eq(exports_count_fn(merged, "get_c"), 1)
+    assert_eq(exports_count_fn(merged, "make_c"), 1)
+
+    // Modify C's struct layout (add second field) via update_file_text
+    let changed = db.update_file_text(
+        fc,
+        "package r38.c\npub struct BoxC { pub a: i64, pub b: i64 }\npub fn make_c() -> BoxC { return BoxC { a: 1, b: 2 } }\n",
+        0,
+        -1,
+    )
+    assert(changed)
+
+    db.reset_stats()
+    assert(db.query_pkg_hir(pa))
+    let c_digest_after = db.pkg_exports.index_get(qdb_i64(pc)).meta.value_digest
+    assert_msg(c_digest_after != c_digest_before, "C layout change must change C exports digest")
+    assert_msg(db.stats().hir_recomputes >= 2, "A and C must recompute after C layout change")
+
+    let a_exp_after = db.pkg_exports.index_get(qdb_i64(pa)).meta
+    assert_eq(deps_count_pkg_export(a_exp_after.deps, pc), 1)
+    assert_eq(deps_digest_for_pkg_export(a_exp_after.deps, pc), c_digest_after)
+
+    // Unchanged subsequent query of A must hit GREEN fast path
+    db.reset_stats()
+    assert(db.query_pkg_hir(pa))
+    assert_eq(db.stats().hir_recomputes, 0)
+    assert(db.stats().hir_green_hits >= 1)
+}
+
+// ── Test 3: Diamond transitive upstream merges & records D once ───────────────
+
+@test("3. Diamond dependency A -> B,C -> D merges and records D exactly once")
+fn test_diamond_transitive_upstream_once() {
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let fd = db.register_file("dia/d.kova", "package r38.d\npub fn leaf_d() -> i64 { return 7 }\n", 0, -1)
+    let fb = db.register_file("dia/b.kova", "package r38.db\nimport r38.d\npub fn mid_b() -> i64 { return leaf_d() + 1 }\n", 0, -1)
+    let fc = db.register_file("dia/c.kova", "package r38.dc\nimport r38.d\npub fn mid_c() -> i64 { return leaf_d() + 2 }\n", 0, -1)
+    let fa = db.register_file("dia/a.kova", "package r38.da\nimport r38.db\nimport r38.dc\npub fn top_a() -> i64 { return mid_b() + mid_c() }\n", 0, -1)
+
+    let empty_deps = DomainVec[u32].new()
+    defer empty_deps.destroy()
+
+    let v_d = DomainVec[u32].with_capacity(1); defer v_d.destroy(); v_d.push(fd)
+    let pd = db.register_package("r38.d", v_d, empty_deps)
+
+    let dep_d = DomainVec[u32].with_capacity(1); defer dep_d.destroy(); dep_d.push(pd)
+    let v_b = DomainVec[u32].with_capacity(1); defer v_b.destroy(); v_b.push(fb)
+    let pb = db.register_package("r38.db", v_b, dep_d)
+
+    let v_c = DomainVec[u32].with_capacity(1); defer v_c.destroy(); v_c.push(fc)
+    let pc = db.register_package("r38.dc", v_c, dep_d)
+
+    let dep_bc = DomainVec[u32].with_capacity(2); defer dep_bc.destroy(); dep_bc.push(pb); dep_bc.push(pc)
+    let v_a = DomainVec[u32].with_capacity(1); defer v_a.destroy(); v_a.push(fa)
+    let pa = db.register_package("r38.da", v_a, dep_bc)
+
+    assert(db.query_pkg_hir(pa))
+    let a_deps = db.pkg_exports.index_get(qdb_i64(pa)).meta.deps
+    assert_eq(deps_count_pkg_export(a_deps, pb), 1)
+    assert_eq(deps_count_pkg_export(a_deps, pc), 1)
+    assert_eq(deps_count_pkg_export(a_deps, pd), 1)
+
+    let merged = db.build_merged_dep_exports(pa)
+    defer merged.destroy()
+    assert_eq(exports_count_fn(merged, "leaf_d"), 1)
+}
+
+// ── Test 4: QueryDb visiting guard + LSP A <-> B cycle returns E0152 ──────────
+
+@test("4. QueryDb cycle guard and LSP A <-> B cycle return E0152 without stack overflow")
+fn test_cycle_guard_and_lsp_e0152() {
+    // Part A: Direct QueryDb cycle guard (no stack overflow, no half-written QueryMeta)
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let fa = db.register_file("cyc/a.kova", "package cyc.a\nimport cyc.b\npub fn fa() -> i64 { return 1 }\n", 0, -1)
+    let fb = db.register_file("cyc/b.kova", "package cyc.b\nimport cyc.a\npub fn fb() -> i64 { return 2 }\n", 0, -1)
+
+    let empty_deps = DomainVec[u32].new()
+    defer empty_deps.destroy()
+    let vf_a = DomainVec[u32].with_capacity(1); defer vf_a.destroy(); vf_a.push(fa)
+    let vf_b = DomainVec[u32].with_capacity(1); defer vf_b.destroy(); vf_b.push(fb)
+
+    let pa = db.register_package("cyc.a", vf_a, empty_deps)
+    let pb = db.register_package("cyc.b", vf_b, empty_deps)
+
+    let dep_b = DomainVec[u32].with_capacity(1); defer dep_b.destroy(); dep_b.push(pb)
+    let dep_a = DomainVec[u32].with_capacity(1); defer dep_a.destroy(); dep_a.push(pa)
+    db.set_package_deps(pa, dep_b)
+    db.set_package_deps(pb, dep_a)
+
+    assert(!db.query_pkg_hir(pa))
+    assert_eq(db.query_pkg_exports(pa), 0)
+    assert(!db.pkg_hirs.index_get(qdb_i64(pa)).has_hir)
+    assert_eq(db.pkg_hirs.index_get(qdb_i64(pa)).meta.verified_at, 0)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(pa)).meta.verified_at, 0)
+    assert(!db.pkg_hirs.index_get(qdb_i64(pb)).has_hir)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(pb)).meta.verified_at, 0)
+
+    // Breaking the cycle later must recover cleanly
+    db.set_package_deps(pb, empty_deps)
+    assert(db.query_pkg_hir(pa))
+    assert(db.pkg_hirs.index_get(qdb_i64(pa)).has_hir)
+
+    // Part B: LSP A <-> B cycle returns E0152 and skips cyclic HIR query
+    let engine = LspQueryEngine.new()
+    defer engine.destroy()
+
+    let path_a = "/__r38_cyc__/a.kova"
+    let path_b = "/__r38_cyc__/b.kova"
+    engine.did_open(path_a, "file://" + path_a, 1, "package cyc.a\nimport cyc.b\npub fn fa() -> i64 { return 1 }\n")
+    engine.did_open(path_b, "file://" + path_b, 1, "package cyc.b\nimport cyc.a\npub fn fb() -> i64 { return 2 }\n")
+
+    engine.reset_stats()
+    let diags_a = lsp_query_diagnostics(engine, path_a)
+    defer diags_a.destroy()
+    assert_msg(has_lsp_diag_code(diags_a, "E0152"), "LSP must emit E0152 on cyclic package A")
+    assert_eq(engine.stats().hir_recomputes, 0)
+
+    let diags_b = lsp_query_diagnostics(engine, path_b)
+    defer diags_b.destroy()
+    assert_msg(has_lsp_diag_code(diags_b, "E0152"), "LSP must emit E0152 on cyclic package B")
+    assert_msg(contains(diags_a.index_get(0).message, "cyclic package import detected"), "E0152 message should describe cycle")
+
+    // Removing the back-edge in B clears E0152 and restores normal HIR checking
+    let _ch = engine.did_change(path_b, 2, "package cyc.b\npub fn fb() -> i64 { return 2 }\n")
+    let diags_fixed = lsp_query_diagnostics(engine, path_a)
+    defer diags_fixed.destroy()
+    assert_msg(!has_lsp_diag_code(diags_fixed, "E0152"), "breaking cycle must clear E0152")
+}
+
+// ── Test 5: DAG GREEN rejects mismatched prev_deps count and forces RED ───────
+
+@test("5. DAG GREEN check forces RED when old dep count differs from current files + upstream")
+fn test_dag_green_mismatched_dep_count_forces_red() {
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let fc = db.register_file("dag/c.kova", "package dag.c\npub fn val_c() -> i64 { return 10 }\n", 0, -1)
+    let fa = db.register_file("dag/a.kova", "package dag.a\nimport dag.c\npub fn val_a() -> i64 { return val_c() + 1 }\n", 0, -1)
+    let fb = db.register_file("dag/b.kova", "package dag.a\npub fn val_b() -> i64 { return 20 }\n", 0, -1)
+
+    let empty_deps = DomainVec[u32].new()
+    defer empty_deps.destroy()
+
+    let f_c = DomainVec[u32].with_capacity(1); defer f_c.destroy(); f_c.push(fc)
+    let pc = db.register_package("dag.c", f_c, empty_deps)
+
+    let f_a = DomainVec[u32].with_capacity(1); defer f_a.destroy(); f_a.push(fa)
+    let d_a = DomainVec[u32].with_capacity(1); defer d_a.destroy(); d_a.push(pc)
+    let pa = db.register_package("dag.a", f_a, d_a)
+    db.rebuild_reverse_deps()
+
+    let mut opts = DagExecOptions.parallel(1)
+    opts.emit_artifacts = false
+
+    // Cold DAG run: both C and A are computed
+    let rep1 = execute_dag_incremental(db, opts) catch {
+        assert_msg(false, "cold DAG run failed")
+        return
+    }
+    defer rep1.destroy()
+    assert_eq(rep1.total_errors, 0)
+    assert_eq(rep1.recomputed_pkgs, 2)
+
+    // Unchanged DAG run: both C and A must hit GREEN fast path
+    let rep2 = execute_dag_incremental(db, opts) catch {
+        assert_msg(false, "warm DAG run failed")
+        return
+    }
+    defer rep2.destroy()
+    assert_eq(rep2.recomputed_pkgs, 0)
+    assert_eq(rep2.green_skipped_pkgs, 2)
+
+    // Simulate stale prev_deps missing one entry (count mismatch vs current files + upstream):
+    // DAG GREEN bijection check MUST force A to run RED!
+    let ee_a = db.pkg_exports.index_get(qdb_i64(pa))
+    assert_eq(ee_a.meta.deps.len(), 2)
+    let _popped = ee_a.meta.deps.pop()
+    assert_eq(ee_a.meta.deps.len(), 1)
+
+    let rep3 = execute_dag_incremental(db, opts) catch {
+        assert_msg(false, "DAG run after dep count mismatch failed")
+        return
+    }
+    defer rep3.destroy()
+    assert_eq(rep3.total_errors, 0)
+    assert_eq(rep3.recomputed_pkgs, 1)
+    assert_eq(rep3.green_skipped_pkgs, 1)
+    assert(!rep3.pkgs.index_get(qdb_i64(pa)).was_green)
+    assert(rep3.pkgs.index_get(qdb_i64(pc)).was_green)
+
+    // Adding a second file to dag.a must also force A to run RED in DAG
+    let f_ab = DomainVec[u32].with_capacity(2); defer f_ab.destroy(); f_ab.push(fa); f_ab.push(fb)
+    let _pa2 = db.register_package("dag.a", f_ab, d_a)
+
+    let rep4 = execute_dag_incremental(db, opts) catch {
+        assert_msg(false, "DAG run after adding file failed")
+        return
+    }
+    defer rep4.destroy()
+    assert_eq(rep4.total_errors, 0)
+    assert_eq(rep4.recomputed_pkgs, 1)
+    assert(!rep4.pkgs.index_get(qdb_i64(pa)).was_green)
+    assert(exports_has_fn(db.pkg_exports.index_get(qdb_i64(pa)).exports, "val_b"))
+
+    // Equal-length non-bijective prev_deps ([File(fa), File(fa), Pkg(pc)] vs [File(fa), File(fb), Pkg(pc)])
+    // MUST still be rejected and force A to run RED!
+    let ee_a5 = db.pkg_exports.index_get(qdb_i64(pa))
+    assert_eq(ee_a5.meta.deps.len(), 3)
+    let fa_hash = db.files.index_get(qdb_i64(fa)).content_hash
+    let pc_digest = db.pkg_exports.index_get(qdb_i64(pc)).meta.value_digest
+    ee_a5.meta.deps.clear()
+    ee_a5.meta.deps.push(QueryDep { key: DepKey { kind: QK_FILE_TEXT, id: fa }, digest: fa_hash })
+    ee_a5.meta.deps.push(QueryDep { key: DepKey { kind: QK_FILE_TEXT, id: fa }, digest: fa_hash })
+    ee_a5.meta.deps.push(QueryDep { key: DepKey { kind: QK_PKG_EXPORTS, id: pc }, digest: pc_digest })
+
+    let rep5 = execute_dag_incremental(db, opts) catch {
+        assert_msg(false, "DAG run after equal-length duplicate prev_deps failed")
+        return
+    }
+    defer rep5.destroy()
+    assert_eq(rep5.total_errors, 0)
+    assert_eq(rep5.recomputed_pkgs, 1)
+    assert_eq(rep5.green_skipped_pkgs, 1)
+    assert(!rep5.pkgs.index_get(qdb_i64(pa)).was_green)
+    assert(rep5.pkgs.index_get(qdb_i64(pc)).was_green)
+}
+
+// ── Test 6: Depth >= 2 std.sysroot hydration stays GREEN (zero re-parse) ──────
+
+@test("6. Depth >= 2 std.sysroot hydration normalizes transitive deps and stays GREEN")
+fn test_sysroot_depth2_hydration_stays_green() {
+    let srcs = DomainVec[(String, String)].with_capacity(3)
+    defer srcs.destroy()
+    srcs.push(("std/r38_a.kova", "package std.r38_a\npub fn base_a() -> i64 { return 10 }\n"))
+    srcs.push(("std/r38_b.kova", "package std.r38_b\nimport std.r38_a\npub fn mid_b() -> i64 { return base_a() + 5 }\n"))
+    srcs.push(("std/r38_c.kova", "package std.r38_c\nimport std.r38_b\npub fn top_c() -> i64 { return mid_b() + 1 }\n"))
+
+    let (bundle, _bstats) = sysroot_build_bundle_bytes(srcs) catch err {
+        assert_msg(false, "sysroot_build_bundle_bytes failed: " + err)
+        return
+    }
+    defer bundle.drop()
+
+    let db = QueryDb.new()
+    defer db.destroy()
+    let lstats = sysroot_hydrate_query_db_bytes(db, bundle, "r38-depth2") catch err {
+        assert_msg(false, "sysroot_hydrate_query_db_bytes failed: " + err)
+        return
+    }
+    assert_eq(lstats.module_count, 3)
+
+    // DAG incremental run must keep all 3 hydrated std.* modules GREEN with 0 errors and 0 recomputes
+    let mut opts = DagExecOptions.parallel(1)
+    opts.emit_artifacts = true
+    let rep = execute_dag_incremental(db, opts) catch {
+        assert_msg(false, "execute_dag_incremental on hydrated depth-2 sysroot failed")
+        return
+    }
+    defer rep.destroy()
+    assert_eq(rep.total_errors, 0)
+    assert_eq(rep.recomputed_pkgs, 0)
+    assert_eq(rep.green_skipped_pkgs, 3)
+
+    // After bump_revision(), on-demand query_pkg_exports & query_pkg_artifact must stay GREEN (0 parses)
+    let _rev = db.bump_revision()
+    db.reset_stats()
+    let Some(pc) = db.pkg_by_name.get("std.r38_c") else {
+        assert_msg(false, "std.r38_c missing from hydrated QueryDb")
+        return
+    }
+    let exp_d = db.query_pkg_exports(pc)
+    assert_msg(exp_d != 0, "hydrated std.r38_c exports digest must be non-zero")
+    let art_d = db.query_pkg_artifact(pc) catch err {
+        assert_msg(false, "hydrated std.r38_c query_pkg_artifact failed: " + err)
+        return
+    }
+    assert_msg(art_d != 0, "hydrated std.r38_c artifact digest must be non-zero")
+    assert_eq(db.stats().ast_recomputes, 0)
+    assert_eq(db.stats().hir_recomputes, 0)
+}
+
+// ── Test 7: LSP overlapping cycles, downstream fallback, E0152 span & hot-edit ─
+
+@test("7. LSP overlapping cycles, downstream AST fallback, E0152 span, and hot-edit cycle HIR clear")
+fn test_lsp_overlapping_cycles_and_hot_edit_invalidation() {
+    // Part A: Figure-8 overlapping cycles (cyc.a <-> cyc.b and cyc.b <-> cyc.c) + downstream app.d
+    let engine = LspQueryEngine.new()
+    defer engine.destroy()
+
+    let path_a = "/__r38_ovl__/a.kova"
+    let path_b = "/__r38_ovl__/b.kova"
+    let path_c = "/__r38_ovl__/c.kova"
+    let path_d = "/__r38_ovl__/d.kova"
+
+    let src_a = "package cyc.a\nimport std.fmt\nimport cyc.b\npub fn fa() -> i64 { return 1 }\n"
+    let src_b = "package cyc.b\nimport cyc.a\nimport cyc.c\npub fn fb() -> i64 { return 2 }\n"
+    let src_c = "package cyc.c\nimport cyc.b\npub fn fc() -> i64 { return 3 }\n"
+    let src_d = "package app.d\nimport cyc.a\npub fn broken( -> i64 { return 0 }\n"
+
+    engine.did_open(path_a, "file://" + path_a, 1, src_a)
+    engine.did_open(path_b, "file://" + path_b, 1, src_b)
+    engine.did_open(path_c, "file://" + path_c, 1, src_c)
+    engine.did_open(path_d, "file://" + path_d, 1, src_d)
+
+    engine.reset_stats()
+    let diags_a = lsp_query_diagnostics(engine, path_a)
+    defer diags_a.destroy()
+    let diags_b = lsp_query_diagnostics(engine, path_b)
+    defer diags_b.destroy()
+    let diags_c = lsp_query_diagnostics(engine, path_c)
+    defer diags_c.destroy()
+
+    assert_msg(has_lsp_diag_code(diags_a, "E0152"), "cyc.a must receive E0152")
+    assert_msg(has_lsp_diag_code(diags_b, "E0152"), "cyc.b must receive E0152")
+    assert_msg(has_lsp_diag_code(diags_c, "E0152"), "overlapping cycle member cyc.c must also receive E0152")
+    assert_eq(engine.stats().hir_recomputes, 0)
+
+    // E0152 on cyc.a must point to `import cyc.b` (after `import std.fmt`, byte offset >= 29)
+    let e0152_off = find_lsp_diag_offset(diags_a, "E0152")
+    assert_msg(e0152_off >= 29, "E0152 span should target cyclic import `import cyc.b`, not `import std.fmt`")
+
+    // Non-cyclic downstream app.d -> cyc.a must still parse AST and report its syntax error
+    let diags_d = lsp_query_diagnostics(engine, path_d)
+    defer diags_d.destroy()
+    assert_msg(!has_lsp_diag_code(diags_d, "E0152"), "downstream non-cyclic app.d must not receive E0152")
+    assert_msg(has_lsp_syntax_diag(diags_d), "downstream app.d must still report syntax diagnostics")
+
+    // Part B: Valid packages compiled first, then hot-edited into a cycle -> stale HIR must be cleared
+    let engine2 = LspQueryEngine.new()
+    defer engine2.destroy()
+
+    let ha = "/__r38_hot__/a.kova"
+    let hb = "/__r38_hot__/b.kova"
+    let hd = "/__r38_hot__/d.kova"
+    engine2.did_open(ha, "file://" + ha, 1, "package hot.a\nimport hot.b\npub fn fa() -> i64 { return fb() }\n")
+    engine2.did_open(hb, "file://" + hb, 1, "package hot.b\npub fn fb() -> i64 { return 42 }\n")
+    engine2.did_open(hd, "file://" + hd, 1, "package hot.d\nimport hot.a\npub fn fd() -> i64 { let x: i64 = \"bad\"; return fa() }\n")
+
+    let init_a = lsp_query_diagnostics(engine2, ha)
+    defer init_a.destroy()
+    let init_d = lsp_query_diagnostics(engine2, hd)
+    defer init_d.destroy()
+    assert_msg(has_lsp_non_syntax_diag(init_d), "initial hot.d should have semantic HIR error")
+
+    let Some(pa) = engine2.db.pkg_by_name.get("hot.a") else {
+        assert_msg(false, "hot.a missing")
+        return
+    }
+    let Some(pb) = engine2.db.pkg_by_name.get("hot.b") else {
+        assert_msg(false, "hot.b missing")
+        return
+    }
+    let Some(pd) = engine2.db.pkg_by_name.get("hot.d") else {
+        assert_msg(false, "hot.d missing")
+        return
+    }
+    assert(engine2.db.pkg_hirs.index_get(qdb_i64(pa)).has_hir)
+    assert(engine2.db.pkg_hirs.index_get(qdb_i64(pd)).has_hir)
+
+    // Hot-edit hot.b to create cycle hot.a <-> hot.b, and edit hot.d to have only a syntax error
+    let _c1 = engine2.did_change(hb, 2, "package hot.b\nimport hot.a\npub fn fb() -> i64 { return 42 }\n")
+    let _c2 = engine2.did_change(hd, 2, "package hot.d\nimport hot.a\npub fn fd( -> i64 { return 0 }\n")
+
+    let after_a = lsp_query_diagnostics(engine2, ha)
+    defer after_a.destroy()
+    assert_msg(has_lsp_diag_code(after_a, "E0152"), "hot-edited cycle must emit E0152 on hot.a")
+    assert_msg(!engine2.db.pkg_hirs.index_get(qdb_i64(pa)).has_hir, "stale HIR on hot.a must be cleared on cycle")
+    assert_msg(!engine2.db.pkg_hirs.index_get(qdb_i64(pb)).has_hir, "stale HIR on hot.b must be cleared on cycle")
+
+    let after_d = lsp_query_diagnostics(engine2, hd)
+    defer after_d.destroy()
+    assert_msg(has_lsp_syntax_diag(after_d), "hot-edited downstream hot.d must report new syntax error")
+    assert_msg(!has_lsp_non_syntax_diag(after_d), "hot-edited downstream hot.d must not emit stale HIR semantic error")
+    assert_msg(!engine2.db.pkg_hirs.index_get(qdb_i64(pd)).has_hir, "stale HIR on downstream hot.d must be cleared")
+}

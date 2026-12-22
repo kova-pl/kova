@@ -1022,6 +1022,12 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
 endif()
 add_custom_target(keel_rt_wasm DEPENDS ${_keel_wasm_archives})
 
+# Embedded LLD links generated executables directly, without the compiler
+# driver's builtins archive. Generate inline atomics for the Linux arm64
+# runtime archives that those executables consume.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(_keel_rt_atomic_flags -mno-outline-atomics)
+endif()
 if(KEEL_PREBUILT_RUNTIME_DIR)
     set(_keel_runtime_link_scope INTERFACE)
     if(KEEL_NATIVE_SANITIZER_TESTS OR KEEL_RUNTIME_SANITIZER)
@@ -1219,12 +1225,6 @@ endif()
 foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt)
     target_include_directories(${runtime_archive} PUBLIC runtime/abi/include)
 endforeach()
-# Embedded LLD links generated executables directly, without the compiler
-# driver's builtins archive. Generate inline atomics for the Linux arm64
-# runtime archives that those executables consume.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    set(_keel_rt_atomic_flags -mno-outline-atomics)
-endif()
 foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects)
     target_include_directories(${runtime_objects} PRIVATE runtime/abi/include)
     set_target_properties(${runtime_objects} PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -2025,7 +2025,10 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             target_compile_options(keel_bootstrap_wait_core PRIVATE /experimental:c11atomics)
         endif()
     endif()
-    add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
+    add_executable(kova-seed-boot bootstrap/boot_from_kir.c
+        bootstrap/seed_hooks/kova_sl_arm_comutex_uninterruptible.c
+        bootstrap/seed_hooks/kova_sl_arm_semaphore_uninterruptible.c
+        $<TARGET_OBJECTS:keel_seed_wait_stubs>
         ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
         ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs} ${_keel_seed_io_inputs}
         ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs})
@@ -2334,8 +2337,11 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP OR (_keel_compiler_only AND NOT KOVA_BOOTSTRAP
             set(_keel_rt_atomic_flags -mno-outline-atomics)
         endif()
     endif()
-    set(_keel_seed_context_source "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_context_compat.c")
-    add_library(keel_seed_context_compat STATIC "${_keel_seed_context_source}")
+    set(_keel_seed_context_sources
+        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_context_compat.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_hooks/kova_sl_arm_comutex_uninterruptible.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_hooks/kova_sl_arm_semaphore_uninterruptible.c")
+    add_library(keel_seed_context_compat STATIC ${_keel_seed_context_sources})
     set_target_properties(keel_seed_context_compat PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
     target_include_directories(keel_seed_context_compat PRIVATE runtime/abi/include)
     target_compile_options(keel_seed_context_compat PRIVATE ${_keel_rt_atomic_flags})
@@ -4398,6 +4404,37 @@ function(keel_link_test_runtime target)
     endif()
 endfunction()
 
+# Dedicated CSPRNG fault-injection object compiled only for tests that exercise
+# OS RNG failure propagation. Production archives (keel_rt / keel_rt_sys) never
+# include this object or define KEEL_CSPRNG_FAULT_INJECTION.
+add_library(keel_rt_os_crypto_fault_test_objects OBJECT runtime/native/rt_os_crypto.c)
+target_include_directories(keel_rt_os_crypto_fault_test_objects PRIVATE runtime/abi/include)
+target_compile_definitions(keel_rt_os_crypto_fault_test_objects PRIVATE KEEL_CSPRNG_FAULT_INJECTION=1)
+set_target_properties(keel_rt_os_crypto_fault_test_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_options(keel_rt_os_crypto_fault_test_objects PRIVATE ${_keel_rt_atomic_flags})
+if(MSVC)
+    target_compile_options(keel_rt_os_crypto_fault_test_objects PRIVATE /Gy /utf-8 /experimental:c11atomics)
+else()
+    target_compile_options(keel_rt_os_crypto_fault_test_objects PRIVATE
+        -ffunction-sections -fdata-sections -fvisibility=hidden -fexceptions)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_compile_definitions(keel_rt_os_crypto_fault_test_objects PRIVATE _GNU_SOURCE)
+    endif()
+endif()
+if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    target_compile_options(keel_rt_os_crypto_fault_test_objects PRIVATE "-mmacosx-version-min=14.0")
+endif()
+if(WIN32)
+    target_compile_definitions(keel_rt_os_crypto_fault_test_objects PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+else()
+    target_link_libraries(keel_rt_os_crypto_fault_test_objects PRIVATE Threads::Threads)
+endif()
+
+function(keel_enable_csprng_fault_test target)
+    target_sources(${target} PRIVATE $<TARGET_OBJECTS:keel_rt_os_crypto_fault_test_objects>)
+    target_compile_definitions(${target} PRIVATE KEEL_CSPRNG_FAULT_INJECTION=1)
+endfunction()
+
 add_executable(kova_obs_safepoint_tests tests/rt_c99/test_kova_obs_safepoint.c)
 target_compile_features(kova_obs_safepoint_tests PRIVATE c_std_11)
 keel_link_test_runtime(kova_obs_safepoint_tests)
@@ -4608,6 +4645,14 @@ add_custom_command(
     VERBATIM)
 target_sources(kova_rt_http_tls_tests PRIVATE "${_keel_http_frame_object}")
 keel_add_runtime_test(os_crypto)
+keel_enable_csprng_fault_test(kova_rt_os_crypto_tests)
+add_executable(kova_rt_os_crypto_prod_tests tests/rt_c99/test_rt_os_crypto.c)
+set_target_properties(kova_rt_os_crypto_prod_tests PROPERTIES
+    C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
+keel_link_test_runtime(kova_rt_os_crypto_prod_tests)
+keel_enable_warnings(kova_rt_os_crypto_prod_tests)
+add_test(NAME kova_rt_os_crypto_prod_tests COMMAND kova_rt_os_crypto_prod_tests)
+add_dependencies(kova_rt_os_crypto_tests kova_rt_os_crypto_prod_tests)
 keel_add_runtime_test(core_mem)
 keel_add_runtime_test(arena_dma_reclaim)
 add_dependencies(kova_rt_arena_dma_reclaim_tests kova_rt_io_fs_tests)
@@ -4634,6 +4679,7 @@ add_test(NAME kova_pal_windows_env_tests COMMAND kova_pal_windows_env_tests)
 
 keel_add_runtime_test(collections)
 keel_add_runtime_test(obs_stub keel_rt_obs_stub)
+keel_enable_csprng_fault_test(kova_rt_obs_stub_tests)
 add_dependencies(kova_rt_obs_stub_tests kova_rt_mem_arena_obs_tests)
 if(UNIX)
     add_executable(kova_obs_log_export_tests runtime/obs/tests/log_export_test.c)
@@ -4836,6 +4882,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_pal_windows_env_tests
         kova_rt_collections_tests
         kova_obs_log_export_tests
+        kova_rt_os_crypto_tests
+        kova_rt_os_crypto_prod_tests
+        kova_rt_obs_stub_tests
         kova_m23_task_arena_tests
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)

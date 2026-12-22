@@ -21,7 +21,7 @@ class CharterTests(unittest.TestCase):
         manifest = json.loads((ROOT / "contracts/std_core_manifest.json").read_text())
         packages = manifest["packages"]
         self.assertEqual(packages["x.config_core"]["tier"], "MOVE_TO_X")
-        self.assertEqual(manifest["known_scc_cycles"], [["std.sync", "std.task"]])
+        self.assertEqual(manifest["known_scc_cycles"], [])
         internal = {name for name, row in packages.items() if row.get("visibility") == "internal"}
         self.assertEqual(internal, {"std.sys", "std.internal", "std.contracts", "std.recipes"})
         experimental = set()
@@ -35,8 +35,8 @@ class CharterTests(unittest.TestCase):
         self.assertEqual(expected["INTERNAL_ONLY"], internal)
         rows = table("Tier")
         self.assertCountEqual([row[0] for row in rows], expected.keys())
-        counts = {"TIER1_FREEZE": 24, "STD_EXPERIMENTAL": 14,
-                  "MOVE_TO_X": 16, "INTERNAL_ONLY": 4}
+        counts = {"TIER1_FREEZE": 24, "STD_EXPERIMENTAL": 15,
+                  "MOVE_TO_X": 18, "INTERNAL_ONLY": 4}
         for tier, count, names in rows:
             with self.subTest(tier=tier):
                 self.assertEqual(int(count), counts[tier])
@@ -53,8 +53,8 @@ class CharterTests(unittest.TestCase):
             "Deque": ("deque_heap", "push_back_reserved", "CapacityRejected[T]"),
             "SlotMap": ("slotmap", "insert_reserved", "CapacityRejected[T]"),
             "PriorityQueue": ("priority", "push_reserved", "CapacityRejected[PriorityItem[T]]"),
-            "ArrayVec": ("inline_vec/array_vec", "push", "CapacityRejected[T]"),
-            "SmallVec": ("inline_vec/small_vec", "push_reserved", "CapacityRejected[T]"),
+            "ArrayVec": ("array_vec", "push", "CapacityRejected[T]"),
+            "SmallVec": ("small_vec", "push_reserved", "CapacityRejected[T]"),
             "RingBuf": ("ring_buf/ring_buf", "push", "CapacityRejected[T]"),
         }
         rows = table("Container")
@@ -71,7 +71,10 @@ class CharterTests(unittest.TestCase):
                 self.assertIn(method.split("_reserved")[0], ownership)
                 self.assertRegex(source, rf"@unique\s+pub struct {name}\b")
                 self.assertTrue(methods["new"].startswith(")"))
-                self.assertTrue(methods["destroy"].startswith("move self)"))
+                drop = re.search(rf"^impl(?:\[[^\n]*?\])? Drop for {name}\b.*?^}}", source, re.M | re.S)
+                self.assertIsNotNone(drop)
+                self.assertIn("fn drop(move self) -> void", drop.group())
+                self.assertNotIn("destroy", methods)
                 self.assertNotIn("release", methods)
                 self.assertNotIn("dispose", methods)
                 for verb, argument in (("reserve", "additional"), ("reserve_total", "capacity")):

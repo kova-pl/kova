@@ -1,5 +1,8 @@
 import std.bytes.{Bytes}
-import std.io.{BufReader, IoErr, MemoryReader}
+import std.io.{BufReader, IoErr, MemoryReader, Reader}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+extern "C" fn keel_coro_yield()
 
 fn assert_buffer_full_bytes(res: Result[Option[Bytes], IoErr]) -> void {
     match res {
@@ -201,4 +204,484 @@ fn test_read_line_overflow_preserves_next_segment() -> void {
     }
     assert_msg((next ?? "") == "next", "unexpected subsequent line after overflow")
     read_byte_eof(mut reader)
+}
+
+// Stats layout in []mut i64:
+// [0] total calls
+// [1] effective (count > 0) calls
+// [2] eof (count == 0) calls
+// [3] last dst.len()
+// [4] min dst.len() (-1 if none)
+// [5] max dst.len()
+fn record_dst_len(stats: []mut i64, dst_len: i64) -> void {
+    stats[0] += 1
+    stats[3] = dst_len
+    if stats[4] < 0 || dst_len < stats[4] {
+        stats[4] = dst_len
+    }
+    if dst_len > stats[5] {
+        stats[5] = dst_len
+    }
+}
+
+pub struct PatternRecordingReader {
+    remaining: i64,
+    max_chunk: i64, // <= 0 means full dst.len()
+    offset: i64,
+    stats: []mut i64,
+}
+
+impl Reader for PatternRecordingReader {
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        record_dst_len(self.stats, dst.len())
+        if self.remaining <= 0 {
+            self.stats[2] += 1
+            return Ok(0)
+        }
+        let mut count = if dst.len() < self.remaining { dst.len() } else { self.remaining }
+        if self.max_chunk > 0 && count > self.max_chunk {
+            count = self.max_chunk
+        }
+        let mut i = 0
+        while i < count {
+            // Range 65..96 ('A'..'_' + '`'), never contains newline (10).
+            dst[i] = builtin.lossy_to[u8](65 + ((self.offset + i) & 31))
+            i += 1
+        }
+        self.offset += count
+        self.remaining -= count
+        self.stats[1] += 1
+        return Ok(builtin.lossy_to[usize](count))
+    }
+}
+
+pub struct RecordingSliceReader {
+    data: []u8,
+    cursor: i64,
+    stats: []mut i64,
+}
+
+impl Reader for RecordingSliceReader {
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        record_dst_len(self.stats, dst.len())
+        let available = self.data.len() - self.cursor
+        if available <= 0 {
+            self.stats[2] += 1
+            return Ok(0)
+        }
+        let count = if dst.len() < available { dst.len() } else { available }
+        let mut i = 0
+        while i < count {
+            dst[i] = self.data[self.cursor + i]
+            i += 1
+        }
+        self.cursor += count
+        self.stats[1] += 1
+        return Ok(builtin.lossy_to[usize](count))
+    }
+}
+
+pub struct DirtyErrorThenEofReader {
+    failed_once: bool,
+    stats: []mut i64,
+}
+
+impl Reader for DirtyErrorThenEofReader {
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        record_dst_len(self.stats, dst.len())
+        if !self.failed_once {
+            self.failed_once = true
+            if dst.len() >= 3 {
+                dst[0] = 88
+                dst[1] = 89
+                dst[2] = 90
+            }
+            return Err(IoErr.Canceled)
+        }
+        self.stats[2] += 1
+        return Ok(0)
+    }
+}
+
+pub struct OverCountThenOkReader {
+    bad_once: bool,
+    sent_ok: bool,
+    stats: []mut i64,
+}
+
+impl Reader for OverCountThenOkReader {
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        record_dst_len(self.stats, dst.len())
+        if !self.bad_once {
+            self.bad_once = true
+            if dst.len() >= 2 {
+                dst[0] = 88
+                dst[1] = 89
+            }
+            return Ok(builtin.lossy_to[usize](dst.len() + 1))
+        }
+        if !self.sent_ok {
+            self.sent_ok = true
+            if dst.len() >= 2 {
+                dst[0] = 111 // 'o'
+                dst[1] = 107 // 'k'
+                self.stats[1] += 1
+                return Ok(2)
+            }
+        }
+        self.stats[2] += 1
+        return Ok(0)
+    }
+}
+
+pub struct SuspendingRefillReader {
+    done: bool,
+    stats: []mut i64,
+}
+
+impl Reader for SuspendingRefillReader {
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        record_dst_len(self.stats, dst.len())
+        if self.done {
+            self.stats[2] += 1
+            return Ok(0)
+        }
+        self.done = true
+        let addr_before = builtin.addr(dst.as_ptr())
+        assert_msg(dst.len() >= 4, "suspending refill target too small")
+        dst[0] = 104 // 'h'
+        dst[1] = 105 // 'i'
+        unsafe { keel_coro_yield() }
+        assert_msg(builtin.addr(dst.as_ptr()) == addr_before, "BufReader buffer address changed across yield")
+        dst[2] = 33  // '!'
+        dst[3] = 10  // '\n'
+        self.stats[1] += 1
+        return Ok(4)
+    }
+}
+
+fn check_refill_capacity(requested_cap: i64, expected_dst_len: i64) -> void {
+    let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    let inner = PatternRecordingReader {
+        remaining: expected_dst_len + 1,
+        max_chunk: 0,
+        offset: 0,
+        stats: stats,
+    }
+    let mut reader = BufReader[PatternRecordingReader].new(inner, requested_cap)
+    defer reader.drop()
+
+    let alloc_before = unsafe { keel_rt_audit_alloc_total() }
+    let first = reader.read_byte() catch {
+        assert_msg(false, "unexpected IoErr on first refill")
+        return
+    }
+    match first {
+        Some(b) => assert_eq(b, 65),
+        None => assert_msg(false, "expected byte, got EOF"),
+    }
+    assert_eq(stats[0], 1)
+    assert_eq(stats[1], 1)
+    assert_eq(stats[3], expected_dst_len)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, alloc_before)
+}
+
+@test("BufReader refill honors configured capacities 1, 4096, 65536, 1048576 and normalizes non-positive caps")
+fn test_refill_honors_configured_capacities() -> void {
+    check_refill_capacity(0, 1)
+    check_refill_capacity(-16, 1)
+    check_refill_capacity(1, 1)
+    check_refill_capacity(4096, 4096)
+    check_refill_capacity(65536, 65536)
+    check_refill_capacity(1048576, 1048576)
+}
+
+@test("BufReader refill handles short read on large capacity without exposing tail")
+fn test_refill_large_capacity_short_read() -> void {
+    let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    let inner = PatternRecordingReader {
+        remaining: 8000,
+        max_chunk: 5000,
+        offset: 0,
+        stats: stats,
+    }
+    let mut reader = BufReader[PatternRecordingReader].new(inner, 65536)
+    defer reader.drop()
+
+    let opt = reader.read_until(10, 16384) catch {
+        assert_msg(false, "unexpected IoErr during short read")
+        return
+    }
+    let Some(move out) = opt else {
+        assert_msg(false, "expected bytes from short read")
+        return
+    }
+    defer out.drop()
+
+    assert_eq(out.len(), 8000)
+    assert_eq(out.at(0) ?? 0, 65)
+    assert_eq(out.at(4999) ?? 0, builtin.lossy_to[u8](65 + (4999 & 31)))
+    assert_eq(out.at(5000) ?? 0, builtin.lossy_to[u8](65 + (5000 & 31)))
+    assert_eq(out.at(7999) ?? 0, builtin.lossy_to[u8](65 + (7999 & 31)))
+    assert_eq(stats[1], 2)
+    assert_eq(stats[2], 1)
+    assert_eq(stats[4], 65536)
+    assert_eq(stats[5], 65536)
+}
+
+@test("BufReader refill handles immediate EOF cleanly")
+fn test_refill_immediate_eof() -> void {
+    let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    let inner = PatternRecordingReader {
+        remaining: 0,
+        max_chunk: 0,
+        offset: 0,
+        stats: stats,
+    }
+    let mut reader = BufReader[PatternRecordingReader].new(inner, 65536)
+    defer reader.drop()
+
+    let b = reader.read_byte() catch {
+        assert_msg(false, "unexpected IoErr on EOF")
+        return
+    }
+    match b {
+        None => {},
+        Some(_) => assert_msg(false, "expected EOF"),
+    }
+    assert_none_bytes(reader.read_until(10, 65536))
+    assert_eq(stats[0], 2)
+    assert_eq(stats[1], 0)
+    assert_eq(stats[2], 2)
+    assert_eq(stats[3], 65536)
+}
+
+@test("BufReader refill error does not expose uninitialized or dirty buffer tail")
+fn test_refill_error_hides_dirty_tail() -> void {
+    let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    let inner = DirtyErrorThenEofReader {
+        failed_once: false,
+        stats: stats,
+    }
+    let mut reader = BufReader[DirtyErrorThenEofReader].new(inner, 65536)
+    defer reader.drop()
+
+    match reader.read_byte() {
+        Err(IoErr.Canceled) => {},
+        Ok(_) => assert_msg(false, "expected IoErr.Canceled, got Ok"),
+        Err(_) => assert_msg(false, "expected IoErr.Canceled, got different IoErr"),
+    }
+    assert_eq(stats[0], 1)
+    assert_eq(stats[3], 65536)
+
+    // Subsequent read must not see dirty bytes written before error.
+    let next = reader.read_byte() catch {
+        assert_msg(false, "unexpected IoErr on follow-up EOF read")
+        return
+    }
+    match next {
+        None => {},
+        Some(_) => assert_msg(false, "error refill exposed dirty tail bytes"),
+    }
+    assert_eq(stats[0], 2)
+    assert_eq(stats[2], 1)
+}
+
+@test("BufReader refill rejects count exceeding capacity with InvalidInput and preserves state")
+fn test_refill_overcount_invalid_input() -> void {
+    let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    let inner = OverCountThenOkReader {
+        bad_once: false,
+        sent_ok: false,
+        stats: stats,
+    }
+    let mut reader = BufReader[OverCountThenOkReader].new(inner, 65536)
+    defer reader.drop()
+
+    match reader.read_byte() {
+        Err(IoErr.InvalidInput) => {},
+        Ok(_) => assert_msg(false, "expected IoErr.InvalidInput, got Ok"),
+        Err(_) => assert_msg(false, "expected IoErr.InvalidInput, got different IoErr"),
+    }
+    assert_eq(stats[0], 1)
+    assert_eq(stats[3], 65536)
+
+    // Subsequent reads must see only the valid follow-up data, never dirty bytes.
+    let b1 = reader.read_byte() catch { assert_msg(false, "follow-up read 1 failed"); return }
+    let b2 = reader.read_byte() catch { assert_msg(false, "follow-up read 2 failed"); return }
+    let b3 = reader.read_byte() catch { assert_msg(false, "follow-up read 3 failed"); return }
+    assert_eq(b1 ?? 0, 111)
+    assert_eq(b2 ?? 0, 107)
+    match b3 {
+        None => {},
+        Some(_) => assert_msg(false, "expected EOF after valid follow-up data"),
+    }
+    assert_eq(stats[1], 1)
+    assert_eq(stats[2], 1)
+}
+
+@test("BufReader read_until delimiter crossing 4096 boundary keeps content and cursor exact")
+fn test_refill_delimiter_across_4096_boundary() -> void {
+    let mut payload = Bytes.with_capacity(5100)
+    defer payload.drop()
+    let mut i = 0
+    while i < 5000 {
+        payload.push_byte(97) catch { assert_msg(false, "push failed") }
+        i += 1
+    }
+    payload.push_byte(10) catch { assert_msg(false, "push newline failed") }
+    payload.append_str("tail\n") catch { assert_msg(false, "append tail failed") }
+
+    let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    let inner = RecordingSliceReader {
+        data: payload.as_slice(),
+        cursor: 0,
+        stats: stats,
+    }
+    let mut reader = BufReader[RecordingSliceReader].new(inner, 65536)
+    defer reader.drop()
+
+    let first_opt = reader.read_until(10, 6000) catch {
+        assert_msg(false, "read_until across 4096 failed")
+        return
+    }
+    let Some(move first) = first_opt else {
+        assert_msg(false, "expected first line across 4096")
+        return
+    }
+    defer first.drop()
+    assert_eq(first.len(), 5001)
+    assert_eq(first.at(0) ?? 0, 97)
+    assert_eq(first.at(4095) ?? 0, 97)
+    assert_eq(first.at(4096) ?? 0, 97)
+    assert_eq(first.at(4999) ?? 0, 97)
+    assert_eq(first.at(5000) ?? 0, 10)
+    assert_eq(stats[0], 1)
+    assert_eq(stats[3], 65536)
+
+    // Tail is already buffered in the same 65536-byte refill.
+    let second = reader.read_line(64) catch {
+        assert_msg(false, "read_line for tail failed")
+        return
+    }
+    assert_msg((second ?? "") == "tail", "unexpected tail after 4096-crossing delimiter")
+    assert_eq(stats[0], 1)
+
+    let eof = reader.read_byte() catch { assert_msg(false, "eof check failed"); return }
+    match eof {
+        None => {},
+        Some(_) => assert_msg(false, "expected EOF after tail"),
+    }
+    assert_eq(stats[0], 2)
+    assert_eq(stats[2], 1)
+}
+
+@test("BufReader BufferFull with large capacity preserves first uncopied byte beyond 4096")
+fn test_refill_buffer_full_large_capacity() -> void {
+    let mut payload = Bytes.with_capacity(5100)
+    defer payload.drop()
+    let mut i = 0
+    while i < 5000 {
+        payload.push_byte(97) catch { assert_msg(false, "push failed") }
+        i += 1
+    }
+    payload.push_byte(90) catch { assert_msg(false, "push sentinel failed") } // 'Z'
+    payload.append_str("end\n") catch { assert_msg(false, "append end failed") }
+
+    let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    let inner = RecordingSliceReader {
+        data: payload.as_slice(),
+        cursor: 0,
+        stats: stats,
+    }
+    let mut reader = BufReader[RecordingSliceReader].new(inner, 8192)
+    defer reader.drop()
+
+    assert_buffer_full_bytes(reader.read_until(10, 5000))
+    assert_eq(stats[0], 1)
+    assert_eq(stats[3], 8192)
+
+    let next_b = reader.read_byte() catch { assert_msg(false, "read_byte after BufferFull failed"); return }
+    assert_eq(next_b ?? 0, 90)
+    assert_some_str(reader.read_until(10, 16), "end\n")
+    assert_eq(stats[0], 1)
+}
+
+@test("BufReader 10 MiB consumption with 64 KiB buffer uses 160 effective refills plus EOF probe")
+fn test_refill_10mib_64kib_regression() -> void {
+    let total_bytes: i64 = 10485760 // 10 MiB
+    let buf_cap: i64 = 65536        // 64 KiB
+    let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    let inner = PatternRecordingReader {
+        remaining: total_bytes,
+        max_chunk: 0,
+        offset: 0,
+        stats: stats,
+    }
+    let mut reader = BufReader[PatternRecordingReader].new(inner, buf_cap)
+    defer reader.drop()
+
+    let opt = reader.read_until(10, total_bytes) catch {
+        assert_msg(false, "read_until failed on 10 MiB regression")
+        return
+    }
+    let Some(move out) = opt else {
+        assert_msg(false, "expected 10 MiB payload, got None")
+        return
+    }
+    defer out.drop()
+
+    assert_eq(out.len(), total_bytes)
+    assert_eq(out.at(0) ?? 0, 65)
+    assert_eq(out.at(4096) ?? 0, builtin.lossy_to[u8](65 + (4096 & 31)))
+    assert_eq(out.at(65536) ?? 0, builtin.lossy_to[u8](65 + (65536 & 31)))
+    assert_eq(out.at(total_bytes - 1) ?? 0, builtin.lossy_to[u8](65 + ((total_bytes - 1) & 31)))
+
+    // 10 MiB / 64 KiB == 160 effective refills, plus 1 separate EOF probe.
+    assert_eq(stats[1], 160)
+    assert_eq(stats[2], 1)
+    assert_eq(stats[0], 161)
+    assert_eq(stats[4], buf_cap)
+    assert_eq(stats[5], buf_cap)
+}
+
+@test("BufReader keeps buffer live across suspending refill and preserves empty-buffer direct read forwarding")
+fn test_refill_suspending_and_direct_forward() -> void {
+    let stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    let inner = SuspendingRefillReader {
+        done: false,
+        stats: stats,
+    }
+    let mut reader = BufReader[SuspendingRefillReader].new(inner, 8192)
+    defer reader.drop()
+
+    let line = reader.read_line(64) catch {
+        assert_msg(false, "suspending refill read_line failed")
+        return
+    }
+    assert_msg((line ?? "") == "hi!", "unexpected suspending refill line")
+    assert_eq(stats[0], 1)
+    assert_eq(stats[3], 8192)
+
+    // Empty-buffer Reader.read forwards directly with caller dst length (not BufReader capacity).
+    let direct_stats: []mut i64 = [0, 0, 0, 0, -1, 0]
+    let direct_inner = PatternRecordingReader {
+        remaining: 100,
+        max_chunk: 0,
+        offset: 0,
+        stats: direct_stats,
+    }
+    let mut direct_reader = BufReader[PatternRecordingReader].new(direct_inner, 65536)
+    defer direct_reader.drop()
+
+    let mut dst_buf = Bytes.with_capacity(17)
+    defer dst_buf.drop()
+    dst_buf.set_len(17)
+    let n = direct_reader.read(dst_buf.as_mut_slice()) catch {
+        assert_msg(false, "direct forward read failed")
+        return
+    }
+    assert_eq(builtin.lossy_to[i64](n), 17)
+    assert_eq(direct_stats[0], 1)
+    assert_eq(direct_stats[3], 17)
 }

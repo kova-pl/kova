@@ -25,7 +25,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__linux__) || defined(__APPLE__)
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <dirent.h>
 #endif
 
@@ -1565,6 +1568,772 @@ static void test_vscope_record_error_null_and_zero_scope(void) {
     keel_vthread_destroy(mgr);
 }
 
+/* ============================================================
+ * 8. Stackless block_on Trap Guard & Isolation Boundary Preservation
+ * ============================================================ */
+
+typedef struct {
+    int* counter;
+    int* order_slot;
+    int* seq;
+} trap_defer_probe_t;
+
+static void record_trap_defer(void* raw, keel_cleanup_reason_t reason) {
+    trap_defer_probe_t* p = (trap_defer_probe_t*)raw;
+    require(reason == KEEL_CLEANUP_TRAP, "expected KEEL_CLEANUP_TRAP, got %d", (int)reason);
+    (*p->counter)++;
+    if (p->order_slot && p->seq) {
+        *p->order_slot = ++(*p->seq);
+    }
+}
+
+static const char block_on_long_trap_message[] =
+    "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+    "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+    "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+
+static keel_trap_decision_t block_on_test_trap_decide(void* ctx, const keel_trap_info_t* info,
+                                                      bool holding_shared_lock) {
+    (void)info;
+    require(!holding_shared_lock, "test trap must not hold shared write lock");
+    int* hits = (int*)ctx;
+    if (hits) (*hits)++;
+    return KEEL_TRAP_DECISION_ISOLATE_TASK;
+}
+
+static int64_t trap_for_same_context_rethrow(void* arg) {
+    (void)arg;
+    keel_trap("same-context rethrow");
+    return 0;
+}
+
+static int64_t rethrow_saved_trap_in_same_context(void* arg) {
+    int* decide_hits = (int*)arg;
+    keel_trap_info_t trap = {0};
+    bool ok = keel_rt_isolate_call(trap_for_same_context_rethrow, NULL,
+                                   block_on_test_trap_decide, decide_hits, NULL, &trap);
+    require(!ok, "inner trap must be caught before same-context rethrow");
+    require(trap.message == keel_rt_last_trap_message(),
+            "inner trap message must alias the saved trap message");
+    keel_trap_rethrow(&trap);
+    return 0;
+}
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    int* destroy_count;
+    int* destroy_order;
+    int* seq;
+    int* out_value;
+    int target_value;
+    bool trap_after_suspend;
+    bool spawn_child;
+    bool retain_waker_before_trap;
+    keel_carrier_waker_t* retained_waker_out;
+    int step;
+} block_on_trap_frame_t;
+
+static int32_t block_on_trap_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    block_on_trap_frame_t* f = (block_on_trap_frame_t*)h;
+    if (f->destroy_count) (*f->destroy_count)++;
+    if (f->destroy_order && f->seq) *f->destroy_order = ++(*f->seq);
+    keel_task_frame_free(ctx, f, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static int32_t block_on_trap_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    block_on_trap_frame_t* f = (block_on_trap_frame_t*)h;
+    if (f->step == 0) {
+        f->step = 1;
+        if (keel_sl_yield_init(ctx, NULL)) return KEEL_POLL_TAILCALL;
+    }
+    if (f->step == 1 && f->spawn_child) {
+        f->step = 2;
+        uint32_t cflags = 0;
+        block_on_trap_frame_t* child = keel_task_frame_alloc(ctx, sizeof(*child), &cflags);
+        require(child != NULL, "child trap frame alloc failed");
+        memset(child, 0, sizeof(*child));
+        child->destroy_count = f->destroy_count;
+        child->destroy_order = f->destroy_order;
+        child->seq = f->seq;
+        child->trap_after_suspend = f->trap_after_suspend;
+        child->retain_waker_before_trap = f->retain_waker_before_trap;
+        child->retained_waker_out = f->retained_waker_out;
+        keel_coro_frame_link(ctx, &child->hdr, block_on_trap_resume, block_on_trap_destroy,
+                             "block_on_trap_child", sizeof(*child), cflags);
+        return KEEL_POLL_TAILCALL;
+    }
+    if (f->trap_after_suspend) {
+        if (f->retain_waker_before_trap && f->retained_waker_out) {
+            keel_carrier_waker_t w = kova_sl_ctx_waker(ctx);
+            require(w.target != NULL, "expected valid sync block_on waker");
+            keel_waker_retain(w);
+            *f->retained_waker_out = w;
+        }
+        keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, block_on_long_trap_message);
+    }
+    if (f->out_value) *f->out_value = f->target_value;
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+typedef struct {
+    int inner_defer_ran;
+    int outer_defer_ran;
+    int inner_defer_order;
+    int outer_defer_order;
+    int frame_destroyed;
+    int seq;
+    char trap_message[384];
+} block_on_init_trap_state_t;
+
+static void fill_block_on_trap_message(char* message, size_t capacity) {
+    require(capacity > 256, "trap message test buffer too small");
+    for (size_t i = 0; i + 1 < capacity; ++i) message[i] = (char)('a' + (i % 26));
+    message[capacity - 1] = '\0';
+}
+
+static keel_coro_frame_hdr_t* trapping_block_on_init_cb(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    block_on_init_trap_state_t* st = (block_on_init_trap_state_t*)raw_arg;
+
+    uint32_t flags = 0;
+    block_on_trap_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    require(f != NULL, "init trap frame alloc failed");
+    memset(f, 0, sizeof(*f));
+    f->destroy_count = &st->frame_destroyed;
+    keel_coro_frame_link(ctx, &f->hdr, block_on_trap_resume, block_on_trap_destroy,
+                         "init_trap_frame", sizeof(*f), flags);
+
+    keel_cleanup_node_t inner_node;
+    trap_defer_probe_t inner_probe = {&st->inner_defer_ran, &st->inner_defer_order, &st->seq};
+    keel_cleanup_push(&inner_node, KEEL_CLEANUP_KIND_DEFER, record_trap_defer, &inner_probe);
+
+    fill_block_on_trap_message(st->trap_message, sizeof(st->trap_message));
+    keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, st->trap_message);
+    return &f->hdr;
+}
+
+static int64_t isolated_block_on_init_trap(void* raw) {
+    block_on_init_trap_state_t* st = (block_on_init_trap_state_t*)raw;
+    keel_cleanup_node_t outer_node;
+    trap_defer_probe_t outer_probe = {&st->outer_defer_ran, &st->outer_defer_order, &st->seq};
+    keel_cleanup_push(&outer_node, KEEL_CLEANUP_KIND_DEFER, record_trap_defer, &outer_probe);
+    keel_sl_block_on_init(trapping_block_on_init_cb, st, NULL);
+    keel_cleanup_pop(&outer_node);
+    return 1;
+}
+
+static keel_coro_frame_hdr_t* normal_block_on_init_cb(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    uint32_t flags = 0;
+    block_on_trap_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    require(f != NULL, "normal init frame alloc failed");
+    memset(f, 0, sizeof(*f));
+    f->out_value = (int*)out;
+    f->target_value = *(int*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, block_on_trap_resume, block_on_trap_destroy,
+                         "normal_init_frame", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+typedef struct {
+    keel_task_ctx_t* ctx;
+    keel_coro_frame_hdr_t* root;
+    int outer_defer_ran;
+} block_on_frame_trap_call_t;
+
+static int64_t isolated_block_on_frame_trap(void* raw) {
+    block_on_frame_trap_call_t* c = (block_on_frame_trap_call_t*)raw;
+    keel_cleanup_node_t outer_node;
+    trap_defer_probe_t outer_probe = {&c->outer_defer_ran, NULL, NULL};
+    keel_cleanup_push(&outer_node, KEEL_CLEANUP_KIND_DEFER, record_trap_defer, &outer_probe);
+    keel_sl_block_on_frame(c->ctx, c->root);
+    keel_cleanup_pop(&outer_node);
+    return 1;
+}
+
+static void test_block_on_trap_guard_and_recovery(void) {
+    keel_cleanup_node_t* top_before = keel_cleanup_top();
+    keel_task_ctx_t* tls_before = keel_sl_current_ctx();
+    const keel_task_envelope_64b_t* env_before = keel_obs_task_envelope_current();
+    int64_t slab_live_before = keel_sl_global_stats().frame_bytes_live;
+
+    {
+        int decide_hits = 0;
+        keel_trap_info_t trap = {0};
+        bool ok = keel_rt_isolate_call(rethrow_saved_trap_in_same_context, &decide_hits,
+                                       block_on_test_trap_decide, &decide_hits, NULL, &trap);
+        require(!ok, "same-context rethrow must be caught by outer isolate_call");
+        require(decide_hits == 2, "same-context rethrow must consult both trap policies, got %d",
+                decide_hits);
+        require(trap.message && strcmp(trap.message, "same-context rethrow") == 0,
+                "same-context rethrow message was corrupted: '%s'", trap.message ? trap.message : "");
+    }
+
+    /* 1. Explicit trap inside keel_sl_block_on_init callback. */
+    {
+        block_on_init_trap_state_t st = {0};
+        int decide_hits = 0;
+        int64_t res = 99;
+        keel_trap_info_t trap = {0};
+        bool ok = keel_rt_isolate_call(isolated_block_on_init_trap, &st,
+                                       block_on_test_trap_decide, &decide_hits,
+                                       &res, &trap);
+        require(!ok, "block_on_init trap must be caught by outer isolate_call");
+        require(decide_hits == 1, "outer decide handler must run once, got %d", decide_hits);
+        require(trap.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC,
+                "unexpected trap kind: %d", (int)trap.kind);
+        require(trap.message && strlen(trap.message) == sizeof(st.trap_message) - 1,
+                "block_on_init trap message was truncated: length=%zu", trap.message ? strlen(trap.message) : 0);
+        require(trap.pc_count > 0 && trap.pcs[0] != 0,
+                "block_on_init trap PCs were not preserved");
+        require(st.inner_defer_ran == 1 && st.outer_defer_ran == 1,
+                "expected both inner and outer defers to run: inner=%d outer=%d",
+                st.inner_defer_ran, st.outer_defer_ran);
+        require(st.inner_defer_order < st.outer_defer_order,
+                "inner defer must unwind before outer defer: %d vs %d",
+                st.inner_defer_order, st.outer_defer_order);
+        require(st.frame_destroyed == 1,
+                "linked frame in trapping init_fn must be destroyed, got %d", st.frame_destroyed);
+        require(keel_cleanup_top() == top_before, "cleanup top leaked after block_on_init trap");
+        require(keel_sl_current_ctx() == tls_before, "TLS ctx leaked after block_on_init trap");
+        require(keel_obs_task_envelope_current() == env_before,
+                "task envelope leaked after block_on_init trap");
+        require(keel_sl_global_stats().frame_bytes_live == slab_live_before,
+                "slab bytes leaked after block_on_init trap: live=%" PRId64 " expected=%" PRId64,
+                keel_sl_global_stats().frame_bytes_live, slab_live_before);
+
+        /* Re-run block_on_init cleanly after trap. */
+        int expected = 777;
+        int out_val = 0;
+        require(keel_sl_block_on_init(normal_block_on_init_cb, &expected, &out_val) == 0,
+                "follow-up block_on_init failed");
+        require(out_val == 777, "follow-up block_on_init expected 777, got %d", out_val);
+        require(keel_cleanup_top() == top_before, "cleanup top mismatch after follow-up block_on_init");
+        require(keel_sl_current_ctx() == tls_before, "TLS ctx mismatch after follow-up block_on_init");
+        require(keel_obs_task_envelope_current() == env_before,
+                "envelope mismatch after follow-up block_on_init");
+        require(keel_sl_global_stats().frame_bytes_live == slab_live_before,
+                "slab bytes mismatch after follow-up block_on_init");
+    }
+
+    /* 2. Explicit trap inside a suspended child frame under keel_sl_block_on_frame,
+     *    including a retained sync_wait waker released only after trap unwind. */
+    {
+        keel_task_ctx_t* ctx = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
+        require(ctx != NULL, "ctx create failed");
+        keel_sl_sync_wait_t* prev_sw = ctx->sync_wait;
+        uint8_t prev_is_sync = ctx->is_sync_block_on;
+
+        int destroy_count = 0;
+        int destroy_seq = 0;
+        int parent_destroy_order = 0;
+        keel_carrier_waker_t retained_waker = {0};
+
+        uint32_t flags = 0;
+        block_on_trap_frame_t* parent = keel_task_frame_alloc(ctx, sizeof(*parent), &flags);
+        require(parent != NULL, "parent trap frame alloc failed");
+        memset(parent, 0, sizeof(*parent));
+        parent->destroy_count = &destroy_count;
+        parent->destroy_order = &parent_destroy_order;
+        parent->seq = &destroy_seq;
+        parent->spawn_child = true;
+        parent->trap_after_suspend = true;
+        parent->retain_waker_before_trap = true;
+        parent->retained_waker_out = &retained_waker;
+        keel_coro_frame_link(ctx, &parent->hdr, block_on_trap_resume, block_on_trap_destroy,
+                             "block_on_trap_parent", sizeof(*parent), flags);
+
+        block_on_frame_trap_call_t call = {.ctx = ctx, .root = &parent->hdr, .outer_defer_ran = 0};
+        int decide_hits = 0;
+        keel_trap_info_t trap = {0};
+        bool ok = keel_rt_isolate_call(isolated_block_on_frame_trap, &call,
+                                       block_on_test_trap_decide, &decide_hits,
+                                       NULL, &trap);
+        require(!ok, "block_on_frame trap must be caught by outer isolate_call");
+        require(decide_hits == 1, "outer decide handler must run once, got %d", decide_hits);
+        require(call.outer_defer_ran == 1, "outer defer must run on block_on_frame trap");
+        require(trap.kind == KEEL_TRAP_KIND_RUNTIME, "unexpected trap kind: %d", (int)trap.kind);
+        require(trap.message && strlen(trap.message) == strlen(block_on_long_trap_message),
+                "block_on_frame trap message was truncated: length=%zu expected=%zu",
+                trap.message ? strlen(trap.message) : 0, strlen(block_on_long_trap_message));
+        require(trap.pc_count > 0 && trap.pcs[0] != 0,
+                "block_on_frame trap PCs were not preserved");
+        require(destroy_count == 2, "expected both child and parent frames destroyed, got %d",
+                destroy_count);
+        require(parent_destroy_order == 2, "parent must be destroyed after child, got order %d",
+                parent_destroy_order);
+        require(keel_cleanup_top() == top_before, "cleanup top leaked after block_on_frame trap");
+        require(keel_sl_current_ctx() == tls_before, "TLS ctx leaked after block_on_frame trap");
+        require(keel_obs_task_envelope_current() == env_before,
+                "task envelope leaked after block_on_frame trap");
+        require(ctx->sync_wait == prev_sw, "ctx->sync_wait not restored after trap");
+        require(ctx->is_sync_block_on == prev_is_sync, "ctx->is_sync_block_on not restored after trap");
+        require(ctx->active_frame == NULL && ctx->frame_head == NULL,
+                "active_frame/frame_head not cleared after trap");
+        require(ctx->wait_op.waker.target == NULL, "wait_op waker not cleared after trap");
+        require(ctx->arena.current == NULL || ctx->arena.current->used == 0,
+                "slab frame bytes not reclaimed after trap: used=%zu",
+                ctx->arena.current ? ctx->arena.current->used : 0);
+
+        /* sw must stay alive until the last retained waker drops sw->refs to 0. */
+        require(retained_waker.target != NULL, "expected retained sync_wait waker");
+        keel_waker_wake(retained_waker);
+        keel_waker_release(retained_waker);
+
+        /* Re-run block_on_frame cleanly on the same ctx after trap. */
+        int out_val = 0;
+        int next_destroy_count = 0;
+        uint32_t next_flags = 0;
+        block_on_trap_frame_t* next = keel_task_frame_alloc(ctx, sizeof(*next), &next_flags);
+        require(next != NULL, "follow-up frame alloc failed");
+        memset(next, 0, sizeof(*next));
+        next->destroy_count = &next_destroy_count;
+        next->out_value = &out_val;
+        next->target_value = 999;
+        keel_coro_frame_link(ctx, &next->hdr, block_on_trap_resume, block_on_trap_destroy,
+                             "block_on_followup", sizeof(*next), next_flags);
+
+        keel_sl_block_on_frame(ctx, &next->hdr);
+        require(out_val == 999 && next_destroy_count == 1,
+                "follow-up block_on_frame failed: out=%d destroyed=%d", out_val, next_destroy_count);
+        require(ctx->active_frame == NULL && ctx->frame_head == NULL,
+                "follow-up block_on_frame left active frame");
+        require(ctx->sync_wait == prev_sw && ctx->is_sync_block_on == prev_is_sync,
+                "follow-up block_on_frame left sync_wait state");
+        require(keel_cleanup_top() == top_before, "cleanup top mismatch after follow-up block_on_frame");
+        require(keel_sl_current_ctx() == tls_before, "TLS ctx mismatch after follow-up block_on_frame");
+        require(keel_obs_task_envelope_current() == env_before,
+                "envelope mismatch after follow-up block_on_frame");
+
+        /* The oversized message remains owned by ctx until this teardown. */
+        keel_task_ctx_free(ctx);
+        require(keel_sl_global_stats().frame_bytes_live == slab_live_before,
+                "slab bytes leaked after ctx free: live=%" PRId64 " expected=%" PRId64,
+                keel_sl_global_stats().frame_bytes_live, slab_live_before);
+    }
+}
+typedef struct {
+    keel_attenuation_cap_t observed_cap;
+    bool net_egress_allowed;
+} cap_probe_init_arg_t;
+
+static keel_coro_frame_hdr_t* cap_probe_block_on_init_cb(keel_task_ctx_t* ctx, void* raw_arg,
+                                                         void* out) {
+    (void)ctx;
+    (void)out;
+    cap_probe_init_arg_t* p = (cap_probe_init_arg_t*)raw_arg;
+    p->observed_cap = keel_cap_current();
+    p->net_egress_allowed = keel_cap_require(KEEL_CAP_NET_EGRESS);
+    return NULL;
+}
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    int* destroy_calls;
+    int* resume_calls;
+    bool pending_destroy_once;
+    bool spawn_trapping_child;
+    bool trap_immediately;
+    bool push_unpopped_defer;
+    int* unpopped_defer_ran;
+    keel_cleanup_node_t leaked_node;
+    int step;
+} block_on_edge_frame_t;
+
+static void record_any_defer(void* raw, keel_cleanup_reason_t reason) {
+    (void)reason;
+    int* counter = (int*)raw;
+    if (counter) (*counter)++;
+}
+
+static int32_t block_on_edge_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    block_on_edge_frame_t* f = (block_on_edge_frame_t*)h;
+    if (f->destroy_calls) (*f->destroy_calls)++;
+    if (f->pending_destroy_once) {
+        f->pending_destroy_once = false;
+        ctx->park_kind = KEEL_SL_PARK_YIELD;
+        return KEEL_POLL_PENDING;
+    }
+    keel_task_frame_free(ctx, f, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static int32_t block_on_edge_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    block_on_edge_frame_t* f = (block_on_edge_frame_t*)h;
+    if (f->resume_calls) (*f->resume_calls)++;
+    if (f->push_unpopped_defer) {
+        f->push_unpopped_defer = false;
+        keel_cleanup_push(&f->leaked_node, KEEL_CLEANUP_KIND_DEFER, record_any_defer,
+                          f->unpopped_defer_ran);
+        return KEEL_POLL_READY;
+    }
+    if (f->spawn_trapping_child && f->step == 0) {
+        f->step = 1;
+        uint32_t cflags = 0;
+        block_on_edge_frame_t* child = keel_task_frame_alloc(ctx, sizeof(*child), &cflags);
+        require(child != NULL, "async destroy child alloc failed");
+        memset(child, 0, sizeof(*child));
+        child->destroy_calls = f->destroy_calls;
+        child->trap_immediately = true;
+        keel_coro_frame_link(ctx, &child->hdr, block_on_edge_resume, block_on_edge_destroy,
+                             "edge_trapping_child", sizeof(*child), cflags);
+        return KEEL_POLL_TAILCALL;
+    }
+    if (f->trap_immediately) {
+        keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, "edge child trap");
+    }
+    return KEEL_POLL_READY;
+}
+
+#if !defined(_WIN32)
+typedef struct {
+    int inner_defer_ran;
+    int outer_lock_poison_ran;
+    int outer_defer_ran;
+    int inner_order;
+    int lock_poison_order;
+    int outer_defer_order;
+    int seq;
+    int swallowed;
+} shared_trap_probe_t;
+
+static void record_shared_cleanup(void* raw, keel_cleanup_reason_t reason) {
+    trap_defer_probe_t* p = (trap_defer_probe_t*)raw;
+    if (reason != KEEL_CLEANUP_TRAP) return;
+    (*p->counter)++;
+    if (p->order_slot && p->seq) {
+        *p->order_slot = ++(*p->seq);
+    }
+}
+
+static int64_t abort_err_mgr_handler(void* ctx, const char* kind, const char* msg,
+                                     int64_t holding_shared_lock) {
+    (void)ctx;
+    (void)kind;
+    (void)msg;
+    (void)holding_shared_lock;
+    return KEEL_TRAP_POISON_AND_ABORT;
+}
+
+static keel_trap_decision_t always_isolate_decide(void* ctx, const keel_trap_info_t* info,
+                                                  bool holding_shared_lock) {
+    (void)ctx;
+    (void)info;
+    (void)holding_shared_lock;
+    return KEEL_TRAP_DECISION_ISOLATE_TASK;
+}
+
+static int64_t nested_trapping_entry(void* raw) {
+    (void)raw;
+    keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, "nested unrecoverable trap");
+    return 0;
+}
+
+static keel_coro_frame_hdr_t* passthrough_trapping_init_cb(keel_task_ctx_t* ctx, void* raw_arg,
+                                                           void* out) {
+    (void)ctx;
+    (void)out;
+    shared_trap_probe_t* sh = (shared_trap_probe_t*)raw_arg;
+    keel_cleanup_node_t inner_node;
+    trap_defer_probe_t inner_probe = {&sh->inner_defer_ran, &sh->inner_order, &sh->seq};
+    keel_cleanup_push(&inner_node, KEEL_CLEANUP_KIND_DEFER, record_shared_cleanup, &inner_probe);
+    keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, "unrecoverable passthrough trap");
+    return NULL;
+}
+
+static keel_coro_frame_hdr_t* nested_isolate_init_cb(keel_task_ctx_t* ctx, void* raw_arg,
+                                                     void* out) {
+    (void)ctx;
+    (void)out;
+    shared_trap_probe_t* sh = (shared_trap_probe_t*)raw_arg;
+    bool ok = keel_rt_isolate_call(nested_trapping_entry, NULL, always_isolate_decide, NULL, NULL,
+                                   NULL);
+    (void)ok;
+    sh->swallowed = 1;
+    return NULL;
+}
+
+static shared_trap_probe_t* alloc_shared_probe(FILE** out_tmp) {
+    FILE* tmp = tmpfile();
+    require(tmp != NULL, "tmpfile failed");
+    require(ftruncate(fileno(tmp), (off_t)sizeof(shared_trap_probe_t)) == 0, "ftruncate failed");
+    void* mem = mmap(NULL, sizeof(shared_trap_probe_t), PROT_READ | PROT_WRITE, MAP_SHARED,
+                     fileno(tmp), 0);
+    require(mem != MAP_FAILED, "mmap shared probe failed");
+    memset(mem, 0, sizeof(shared_trap_probe_t));
+    *out_tmp = tmp;
+    return (shared_trap_probe_t*)mem;
+}
+
+static void free_shared_probe(shared_trap_probe_t* sh, FILE* tmp) {
+    require(munmap(sh, sizeof(shared_trap_probe_t)) == 0, "munmap shared probe failed");
+    fclose(tmp);
+}
+#endif
+
+static void test_block_on_isolation_and_reentry_contracts(void) {
+    keel_cleanup_node_t* top_before = keel_cleanup_top();
+    keel_task_ctx_t* tls_before = keel_sl_current_ctx();
+    int64_t slab_live_before = keel_sl_global_stats().frame_bytes_live;
+
+    /* 3. P0-1: Outer CapScope attenuation must remain active inside block_on_init. */
+    {
+        keel_cap_scope_t cap_scope;
+        memset(&cap_scope, 0, sizeof(cap_scope));
+        keel_cap_scope_push(&cap_scope, (keel_attenuation_cap_t){KEEL_CAP_FS_READ});
+        cap_probe_init_arg_t probe = {0};
+        require(keel_sl_block_on_init(cap_probe_block_on_init_cb, &probe, NULL) == 0,
+                "cap probe block_on_init failed");
+        require(probe.observed_cap.mask == KEEL_CAP_FS_READ,
+                "block_on_init lost outer CapScope attenuation: got=0x%" PRIx64,
+                probe.observed_cap.mask);
+        require(!probe.net_egress_allowed, "block_on_init bypassed net egress attenuation");
+        keel_cap_scope_pop(&cap_scope);
+        require(keel_cleanup_top() == top_before, "cleanup top leaked after cap probe");
+    }
+
+#if !defined(_WIN32)
+    /* 4. P0-1: Unrecoverable POISON_AND_ABORT trap inside local_ctx must unwind
+     *    through outer KEEL_CLEANUP_KIND_LOCK_POISON and outer defer. */
+    {
+        FILE* tmp = NULL;
+        shared_trap_probe_t* sh = alloc_shared_probe(&tmp);
+        pid_t pid = fork();
+        require(pid >= 0, "fork failed for passthrough trap test");
+        if (pid == 0) {
+            keel_cleanup_node_t outer_defer;
+            trap_defer_probe_t defer_probe = {&sh->outer_defer_ran, &sh->outer_defer_order,
+                                              &sh->seq};
+            keel_cleanup_push(&outer_defer, KEEL_CLEANUP_KIND_DEFER, record_shared_cleanup,
+                              &defer_probe);
+
+            keel_cleanup_node_t lock_poison;
+            trap_defer_probe_t poison_probe = {&sh->outer_lock_poison_ran, &sh->lock_poison_order,
+                                               &sh->seq};
+            keel_cleanup_push(&lock_poison, KEEL_CLEANUP_KIND_LOCK_POISON, record_shared_cleanup,
+                              &poison_probe);
+
+            keel_err_mgr_push(abort_err_mgr_handler, NULL);
+            keel_sl_block_on_init(passthrough_trapping_init_cb, sh, NULL);
+            _Exit(0);
+        }
+        int status = 0;
+        require(waitpid(pid, &status, 0) == pid, "waitpid failed");
+        require(WIFEXITED(status) && WEXITSTATUS(status) == 101,
+                "expected exit 101 on passthrough trap, status=0x%x", status);
+        require(sh->inner_defer_ran == 1, "inner defer must run on unrecoverable trap");
+        require(sh->outer_lock_poison_ran == 1,
+                "outer LOCK_POISON must run when unrecoverable trap unwinds local_ctx");
+        require(sh->outer_defer_ran == 1,
+                "outer defer must run when unrecoverable trap unwinds local_ctx");
+        require(sh->inner_order < sh->lock_poison_order &&
+                    sh->lock_poison_order < sh->outer_defer_order,
+                "expected LIFO unwind order inner(%d) < lock_poison(%d) < outer_defer(%d)",
+                sh->inner_order, sh->lock_poison_order, sh->outer_defer_order);
+        free_shared_probe(sh, tmp);
+    }
+
+    /* 5. P0-2a: Outer shared_write_lock_depth > 0 prevents nested isolate_call
+     *    inside block_on_init from swallowing a trap. */
+    {
+        FILE* tmp = NULL;
+        shared_trap_probe_t* sh = alloc_shared_probe(&tmp);
+        pid_t pid = fork();
+        require(pid >= 0, "fork failed for shared write lock test");
+        if (pid == 0) {
+            keel_cleanup_node_t lock_poison;
+            trap_defer_probe_t poison_probe = {&sh->outer_lock_poison_ran, &sh->lock_poison_order,
+                                               &sh->seq};
+            keel_cleanup_push(&lock_poison, KEEL_CLEANUP_KIND_LOCK_POISON, record_shared_cleanup,
+                              &poison_probe);
+            keel_rt_enter_shared_write_lock();
+            keel_sl_block_on_init(nested_isolate_init_cb, sh, NULL);
+            keel_rt_exit_shared_write_lock();
+            _Exit(0);
+        }
+        int status = 0;
+        require(waitpid(pid, &status, 0) == pid, "waitpid failed");
+        require(WIFEXITED(status) && WEXITSTATUS(status) == 101,
+                "expected exit 101 under shared write lock, status=0x%x", status);
+        require(sh->swallowed == 0, "nested isolate_call must not swallow trap under write lock");
+        require(sh->outer_lock_poison_ran == 1, "outer LOCK_POISON must run under write lock");
+        free_shared_probe(sh, tmp);
+    }
+
+    /* 6. P0-2b: Outer ErrorManager returning POISON_AND_ABORT prevents nested
+     *    isolate_call inside block_on_init from swallowing a trap. */
+    {
+        FILE* tmp = NULL;
+        shared_trap_probe_t* sh = alloc_shared_probe(&tmp);
+        pid_t pid = fork();
+        require(pid >= 0, "fork failed for outer ErrorManager test");
+        if (pid == 0) {
+            keel_cleanup_node_t lock_poison;
+            trap_defer_probe_t poison_probe = {&sh->outer_lock_poison_ran, &sh->lock_poison_order,
+                                               &sh->seq};
+            keel_cleanup_push(&lock_poison, KEEL_CLEANUP_KIND_LOCK_POISON, record_shared_cleanup,
+                              &poison_probe);
+            keel_err_mgr_push(abort_err_mgr_handler, NULL);
+            keel_sl_block_on_init(nested_isolate_init_cb, sh, NULL);
+            _Exit(0);
+        }
+        int status = 0;
+        require(waitpid(pid, &status, 0) == pid, "waitpid failed");
+        require(WIFEXITED(status) && WEXITSTATUS(status) == 101,
+                "expected exit 101 under POISON_AND_ABORT ErrorManager, status=0x%x", status);
+        require(sh->swallowed == 0,
+                "nested isolate_call must not swallow trap under outer POISON_AND_ABORT");
+        require(sh->outer_lock_poison_ran == 1,
+                "outer LOCK_POISON must run under outer POISON_AND_ABORT");
+        free_shared_probe(sh, tmp);
+    }
+#endif
+
+    /* 7. P1-1: Parent destroy_fn returning KEEL_POLL_PENDING once during child trap
+     *    must drain both frames completely with zero slab/heap leak. */
+    for (int use_heap = 0; use_heap < 2; ++use_heap) {
+        keel_task_ctx_t* ctx = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
+        require(ctx != NULL, "ctx create failed");
+
+        int destroy_calls = 0;
+        int parent_resumes = 0;
+        uint32_t pflags = use_heap ? KEEL_CORO_HDR_HEAP_FALLBACK : 0u;
+        block_on_edge_frame_t* parent = keel_task_frame_alloc(ctx, sizeof(*parent), &pflags);
+        require(parent != NULL, "parent alloc failed");
+        memset(parent, 0, sizeof(*parent));
+        parent->destroy_calls = &destroy_calls;
+        parent->resume_calls = &parent_resumes;
+        parent->pending_destroy_once = true;
+        parent->spawn_trapping_child = true;
+        keel_coro_frame_link(ctx, &parent->hdr, block_on_edge_resume, block_on_edge_destroy,
+                             "edge_pending_destroy_parent", sizeof(*parent), pflags);
+
+        block_on_frame_trap_call_t call = {.ctx = ctx, .root = &parent->hdr, .outer_defer_ran = 0};
+        int decide_hits = 0;
+        keel_trap_info_t trap = {0};
+        bool ok = keel_rt_isolate_call(isolated_block_on_frame_trap, &call,
+                                       block_on_test_trap_decide, &decide_hits, NULL, &trap);
+        require(!ok, "async-destroy trap must be caught by outer isolate_call");
+        require(decide_hits == 1, "expected 1 decide hit, got %d", decide_hits);
+        require(parent_resumes == 1, "parent resume_fn must not re-run during cancel drain: %d",
+                parent_resumes);
+        require(destroy_calls == 3,
+                "expected child(1) + parent(2: PENDING then READY) destroy calls, got %d",
+                destroy_calls);
+        require(ctx->active_frame == NULL && ctx->frame_head == NULL,
+                "active_frame/frame_head not cleared after async destroy drain");
+        require(ctx->arena.current == NULL || ctx->arena.current->used == 0,
+                "slab bytes leaked after async destroy drain");
+        keel_task_ctx_free(ctx);
+        require(keel_sl_global_stats().frame_bytes_live == slab_live_before,
+                "global slab bytes leaked after async destroy drain");
+    }
+
+    /* 8. P1-2: Same-ctx re-entry (keel_sl_current_ctx() == ctx) with unpopped inner
+     *    cleanup node and nested keel_sl_block_on_frame preserving outer active_frame. */
+    {
+        keel_task_ctx_t* ctx = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
+        require(ctx != NULL, "ctx create failed");
+        keel_task_ctx_t* saved_tls = keel_sl_swap_ctx(ctx);
+        keel_cleanup_node_t* ctx_top_before = keel_cleanup_top();
+
+        /* 8a: Same-ctx frame leaves an unpopped defer node; must unwind cleanly without
+         *     triggering "cleanup pop out of order". */
+        int leaked_defer_ran = 0;
+        int inner_destroy_calls = 0;
+        uint32_t lflags = 0;
+        block_on_edge_frame_t* leak_f = keel_task_frame_alloc(ctx, sizeof(*leak_f), &lflags);
+        require(leak_f != NULL, "leak frame alloc failed");
+        memset(leak_f, 0, sizeof(*leak_f));
+        leak_f->destroy_calls = &inner_destroy_calls;
+        leak_f->push_unpopped_defer = true;
+        leak_f->unpopped_defer_ran = &leaked_defer_ran;
+        keel_coro_frame_link(ctx, &leak_f->hdr, block_on_edge_resume, block_on_edge_destroy,
+                             "same_ctx_leaked_defer", sizeof(*leak_f), lflags);
+        keel_sl_block_on_frame(ctx, &leak_f->hdr);
+        require(leaked_defer_ran == 1, "unpopped same-ctx defer must unwind on exit, got %d",
+                leaked_defer_ran);
+        require(inner_destroy_calls == 1, "same-ctx frame must destroy once, got %d",
+                inner_destroy_calls);
+        require(keel_cleanup_top() == ctx_top_before, "same-ctx cleanup top mismatch");
+        require(keel_sl_current_ctx() == ctx, "same-ctx TLS mismatch");
+
+        /* 8b: Nested block_on_frame on same ctx with an outer active frame already linked:
+         *     both normal completion and trapping inner frame must preserve outer active_frame. */
+        int outer_resumes = 0;
+        int outer_destroys = 0;
+        uint32_t oflags = 0;
+        block_on_edge_frame_t* outer = keel_task_frame_alloc(ctx, sizeof(*outer), &oflags);
+        require(outer != NULL, "outer frame alloc failed");
+        memset(outer, 0, sizeof(*outer));
+        outer->resume_calls = &outer_resumes;
+        outer->destroy_calls = &outer_destroys;
+        keel_coro_frame_link(ctx, &outer->hdr, block_on_edge_resume, block_on_edge_destroy,
+                             "same_ctx_outer", sizeof(*outer), oflags);
+
+        /* Nested normal inner frame */
+        int nested_ok_destroys = 0;
+        uint32_t n1flags = 0;
+        block_on_edge_frame_t* nested_ok = keel_task_frame_alloc(ctx, sizeof(*nested_ok), &n1flags);
+        require(nested_ok != NULL, "nested ok frame alloc failed");
+        memset(nested_ok, 0, sizeof(*nested_ok));
+        nested_ok->destroy_calls = &nested_ok_destroys;
+        keel_coro_frame_link(ctx, &nested_ok->hdr, block_on_edge_resume, block_on_edge_destroy,
+                             "same_ctx_nested_ok", sizeof(*nested_ok), n1flags);
+        keel_sl_block_on_frame(ctx, &nested_ok->hdr);
+        require(nested_ok_destroys == 1, "nested ok frame must destroy once");
+        require(outer_resumes == 0 && outer_destroys == 0,
+                "nested normal block_on_frame must not touch outer frame");
+        require(ctx->active_frame == &outer->hdr && ctx->frame_head == &outer->hdr.async_hdr,
+                "outer active_frame not restored after nested normal block_on_frame");
+
+        /* Nested trapping inner frame */
+        int nested_trap_destroys = 0;
+        uint32_t n2flags = 0;
+        block_on_edge_frame_t* nested_trap =
+            keel_task_frame_alloc(ctx, sizeof(*nested_trap), &n2flags);
+        require(nested_trap != NULL, "nested trap frame alloc failed");
+        memset(nested_trap, 0, sizeof(*nested_trap));
+        nested_trap->destroy_calls = &nested_trap_destroys;
+        nested_trap->trap_immediately = true;
+        keel_coro_frame_link(ctx, &nested_trap->hdr, block_on_edge_resume, block_on_edge_destroy,
+                             "same_ctx_nested_trap", sizeof(*nested_trap), n2flags);
+        block_on_frame_trap_call_t nested_call = {
+            .ctx = ctx, .root = &nested_trap->hdr, .outer_defer_ran = 0};
+        int decide_hits = 0;
+        keel_trap_info_t trap = {0};
+        bool ok = keel_rt_isolate_call(isolated_block_on_frame_trap, &nested_call,
+                                       block_on_test_trap_decide, &decide_hits, NULL, &trap);
+        require(!ok && decide_hits == 1, "nested same-ctx trap must be caught once");
+        require(nested_call.outer_defer_ran == 1, "nested same-ctx outer defer must run");
+        require(nested_trap_destroys == 1, "nested trapping frame must be destroyed");
+        require(outer_resumes == 0 && outer_destroys == 0,
+                "nested trapping block_on_frame must not touch outer frame");
+        require(ctx->active_frame == &outer->hdr && ctx->frame_head == &outer->hdr.async_hdr,
+                "outer active_frame not restored after nested trapping block_on_frame");
+        require(keel_cleanup_top() == ctx_top_before,
+                "same-ctx cleanup top leaked after nested trap");
+
+        /* Finish outer frame cleanly */
+        keel_sl_block_on_frame(ctx, &outer->hdr);
+        require(outer_resumes == 1 && outer_destroys == 1,
+                "outer frame must run and destroy cleanly: r=%d d=%d", outer_resumes,
+                outer_destroys);
+        require(ctx->active_frame == NULL && ctx->frame_head == NULL,
+                "outer frame left active after completion");
+
+        keel_sl_swap_ctx(saved_tls);
+        keel_task_ctx_free(ctx);
+        require(keel_cleanup_top() == top_before, "cleanup top mismatch after same-ctx tests");
+        require(keel_sl_current_ctx() == tls_before, "TLS ctx mismatch after same-ctx tests");
+        require(keel_sl_global_stats().frame_bytes_live == slab_live_before,
+                "slab bytes leaked after same-ctx tests");
+    }
+}
+
 static int count_open_fds(void) {
 #if defined(__linux__)
     const char* fd_dir = "/proc/self/fd";
@@ -1879,6 +2648,8 @@ int main(void) {
     test_singleflight_promoted_leader_cancel_and_reuse();
     test_trampoline_run_cancelling_destroy_no_uaf();
     test_vscope_record_error_null_and_zero_scope();
+    test_block_on_trap_guard_and_recovery();
+    test_block_on_isolation_and_reentry_contracts();
     puts("m23 task arena & stackless runtime tests passed");
     return 0;
 }

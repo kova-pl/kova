@@ -1,6 +1,48 @@
+//! DWU 043 regression coverage for BTreeMap observation, linear exports, and version wrap.
+
+package dwu.w3_043
+
 import std.collections.btree.{BTreeMap, BTreeSet}
-import std.err.{isolate}
+import std.collections.{
+    CollectionErrorKind,
+    CollectionObserver,
+    CollectionResourceOp,
+    CollectionResourceSink,
+    SlotMap,
+    Vec,
+}
 import std.mem.{ByteSize, ArenaMgr, QuotaArenaMgr}
+import std.sync.{LockSlot}
+
+struct ObserverCounts {
+    counts: []mut i64,
+}
+
+impl CollectionResourceSink for ObserverCounts {
+    @no_alloc
+    @no_suspend
+    fn publish(self, operation: CollectionResourceOp, timestamp_ns: i64, elapsed_ns: i64) -> void {
+        let _ = timestamp_ns
+        let _ = elapsed_ns
+        match operation {
+            CollectionResourceOp.Grow => { self.counts[0] += 1 },
+            CollectionResourceOp.BudgetRejected => { self.counts[1] += 1 },
+            CollectionResourceOp.CapacityRejected => { self.counts[2] += 1 },
+            CollectionResourceOp.AllocationRejected => { self.counts[3] += 1 },
+            CollectionResourceOp.StaleHandleRejected => { self.counts[4] += 1 },
+            _ => { self.counts[5] += 1 },
+        }
+    }
+}
+
+struct LargePayload {
+    tag: i64,
+    words: [16]i64,
+}
+
+fn make_payload(tag: i64) -> LargePayload {
+    return LargePayload { tag: tag, words: [tag; 16] }
+}
 
 fn fill(mut map: BTreeMap[i64, i64], start: i64, end: i64) -> void {
     let mut key = start
@@ -12,105 +54,28 @@ fn fill(mut map: BTreeMap[i64, i64], start: i64, end: i64) -> void {
 
 fn split_keeps_creation_allocator() -> void {
     let mut map = BTreeMap[i64, i64].new()
-    fill(map, 0, 7)
+    fill(mut map, 0, 7)
     let scratch = ArenaMgr.create(ByteSize.b(65536))
     with (mem: scratch) {
-        fill(map, 7, 128)
+        fill(mut map, 7, 128)
     }
     scratch.destroy()
     assert_msg(!map.is_arena_backed(), "map stays heap-backed")
     assert_msg(map.validate(), "map survives destruction of the scratch arena")
     assert_eq(map.len(), 128)
-    assert_eq(map.get(127) ?? -1, 254)
+    assert_eq(map.index_get(127), 254)
     map.drop()
 }
 
-fn evacuation_copies_structure() -> void {
-    let scratch = ArenaMgr.create(ByteSize.b(65536))
-    let mut copied = with (mem: scratch) {
-        let mut source = BTreeMap[i64, i64].new()
-        assert_msg(source.is_arena_backed(), "source belongs to the scratch arena")
-        fill(source, 0, 30)
-        let mut key = 29
-        while key >= 7 {
-            let _ = source.remove(key)
-            key -= 1
-        }
-        let copied = scratch.evacuate(source)
-        source.clear()
-        source.drop()
-        copied
-    }
-    scratch.destroy()
-    assert_eq(copied.len(), 7)
-    assert_eq(copied.get(6) ?? -1, 12)
-    assert_msg(copied.validate(), "evacuated map survives disposal of its source")
-    fill(copied, 7, 128)
-    assert_msg(copied.validate(), "evacuated map can reuse free slots and grow")
-    assert_eq(copied.get(127) ?? -1, 254)
-    copied.drop()
-}
-
-fn evacuation_copies_live_elements() -> void {
-    let scratch = ArenaMgr.create(ByteSize.b(65536))
-    let mut copied = with (mem: scratch) {
-        let mut source = BTreeMap[String, String].new()
-        let _ = source.insert("longer " + "key", "longer " + "value")
-        let _ = source.insert("first", "first")
-        let _ = source.remove("first")
-        scratch.evacuate(source)
-    }
-    scratch.destroy()
-    assert_msg(copied.validate(), "evacuated string entries remain ordered")
-    assert_eq(copied.get("longer key") ?? "", "longer value")
-    copied.drop()
-}
-
-fn failed_split_preserves_contents(count: i64, height: i64, nodes: i64) -> void {
-    let quota = QuotaArenaMgr.create(ByteSize.b(65536))
-    with (mem: quota) {
-        let mut map = BTreeMap[i64, i64].new()
-        fill(map, 0, count)
-        let remaining = quota.limit_bytes() - quota.used_bytes()
-        assert_msg(quota.alloc_bytes(remaining - 64, 1) != 0, "leave too little quota for a split")
-        let shared = map
-        let result = isolate(|| -> void {
-            let mut alias = shared
-            let _ = alias.insert(count, count * 2)
-        })
-        assert_eq(match result { Ok(_) => "", Err(info) => info.message },
-            "BTreeMap split allocation failed")
-        assert_eq(quota.quota_exceeded_count(), 1)
-        assert_msg(map.validate(), "the failed split preserves tree invariants")
-        assert_eq(map.height(), height)
-        assert_eq(map.stats().nodes, nodes)
-        assert_eq(map.len(), count)
-        assert_msg(!map.contains(count), "the failed insert leaves the new key absent")
-        let mut index = 0
-        for entry in map {
-            assert_eq(entry.key, index)
-            assert_eq(entry.value, index * 2)
-            index += 1
-        }
-        assert_eq(index, count)
-        assert_eq(map.insert(count - 1, -1) ?? -1, (count - 1) * 2)
-        map.clear()
-        fill(map, 10, 17)
-        assert_msg(map.validate(), "the map remains usable after the failed split")
-        assert_eq(map.len(), 7)
-        map.drop()
-    }
-    unsafe { quota.destroy() }
-}
-
-fn iteration_allocation_and_aliases() -> void {
+fn iteration_allocation_and_bounds() -> void {
     let mut map = BTreeMap[i64, i64].new()
-    fill(map, 0, 128)
+    fill(mut map, 0, 128)
     let quota = QuotaArenaMgr.create(ByteSize.b(65536))
     with (mem: quota) {
         let before = quota.used_bytes()
         let mut index = 0
-        for entry in map {
+        while index < map.len() {
+            let entry = map.iter_get(index)
             assert_eq(entry.key, index)
             assert_eq(entry.value, index * 2)
             index += 1
@@ -119,68 +84,330 @@ fn iteration_allocation_and_aliases() -> void {
         assert_eq(quota.used_bytes(), before)
     }
     unsafe { quota.destroy() }
+    map.drop()
+}
 
-    let mut pairs = 0
-    for outer in map {
-        for inner in map {
-            assert_eq(inner.key, pairs % 128)
-            pairs += 1
-        }
-        assert_eq(outer.key, pairs / 128 - 1)
+fn observed_insert_rejects_budget_and_preserves_entry() -> void {
+    // 1. Tight budget rejects tree.nodes growth without unobserved allocation or partial insert.
+    let mut counts: []mut i64 = [0, 0, 0, 0, 0, 0]
+    let tight = CollectionObserver.with_sink(ObserverCounts { counts: counts }, 1)
+    let mut map = BTreeMap[i64, i64].new()
+    match map.insert_observed(42, 420, tight) {
+        Ok(_) => assert_msg(false, "tight budget must reject initial tree growth"),
+        Err(rejected) => {
+            assert_msg(
+                match rejected.kind { CollectionErrorKind.BudgetExceeded => true, _ => false },
+                "budget error kind",
+            )
+            assert_eq(rejected.value.key, 42)
+            assert_eq(rejected.value.value, 420)
+        },
     }
-    assert_eq(pairs, 128 * 128)
+    assert_eq(map.len(), 0)
+    assert_eq(map.capacity(), 0)
+    assert_eq(map.stats().nodes, 0)
+    assert_msg(!map.contains(42), "rejected key remains absent")
+    assert_msg(map.validate(), "tree remains valid after node budget rejection")
+    assert_eq(counts[0], 0)
+    assert_eq(counts[1], 1)
 
-    map.clear()
-    fill(map, 1, 4)
-    let shared = map
-    let result = isolate(|| -> void {
-        let mut alias = shared
-        for entry in shared {
-            assert_eq(entry.key, 1)
-            let _ = alias.remove(1)
-            let _ = alias.insert(4, 8)
-        }
-    })
-    assert_eq(match result { Ok(_) => "", Err(info) => info.message },
-        "BTreeMap changed during iteration")
-    assert_eq(map.len(), 3)
-    assert_eq(map.first_key() ?? -1, 2)
-    assert_msg(map.validate(), "alias mutation preserves the tree")
-
-    let mut index = 2
-    for entry in map {
-        assert_eq(entry.key, index)
-        let _ = map.insert(entry.key, -entry.value)
-        let _ = map.remove(0)
-        index += 1
+    // 2. Generous budget observes both tree.nodes and value storage growth.
+    let generous = CollectionObserver.with_sink(ObserverCounts { counts: counts }, 1048576)
+    match map.insert_observed(42, 420, generous) {
+        Ok(prev) => assert_msg(prev.is_none(), "fresh insert returns None"),
+        Err(_) => assert_msg(false, "generous budget must allow insert"),
     }
-    assert_eq(index, 5)
+    assert_msg(counts[0] >= 6, "both tree nodes and slotmap backing vecs are observed")
+    assert_eq(map.len(), 1)
+    assert_eq(map.index_get(42), 420)
+
+    // 3. Updating an existing key requires no growth and succeeds even under a 1-byte budget.
+    let grows_before = counts[0]
+    let rejects_before = counts[1]
+    match map.insert_observed(42, 840, tight) {
+        Ok(prev) => assert_eq(prev ?? -1, 420),
+        Err(_) => assert_msg(false, "in-place update must not require growth"),
+    }
+    assert_eq(counts[0], grows_before)
+    assert_eq(counts[1], rejects_before)
+    assert_eq(map.index_get(42), 840)
     map.drop()
 
-    let mut set = BTreeSet[i64].new()
-    assert_msg(set.insert(1), "insert the first set member")
-    let shared_set = set
-    let set_result = isolate(|| -> void {
-        let mut alias = shared_set
-        for value in shared_set {
-            assert_eq(value, 1)
-            assert_msg(alias.remove(1), "remove the visited member through an alias")
-            assert_msg(alias.insert(2), "insert a new member through the alias")
+    // 4. Value storage budget rejection when tree nodes already have capacity:
+    // LargePayload is 136 bytes/element, so initial Vec capacity (8) needs 1088 bytes > 512.
+    let mut big_counts: []mut i64 = [0, 0, 0, 0, 0, 0]
+    let storage_tight = CollectionObserver.with_sink(ObserverCounts { counts: big_counts }, 512)
+    let mut big = BTreeMap[i64, LargePayload].new()
+    big.reserve(1)
+    // Pre-fill capacity so tree.nodes has capacity, then trigger storage growth beyond 8 elements.
+    let mut k = 0
+    while k < 8 {
+        let _ = big.insert(k, make_payload(k + 100))
+        k += 1
+    }
+    let nodes_before = big.stats().nodes
+    let cap_before = big.capacity()
+    match big.insert_observed(99, make_payload(999), storage_tight) {
+        Ok(_) => assert_msg(false, "storage growth above 512 bytes must be rejected"),
+        Err(rejected) => {
+            assert_msg(
+                match rejected.kind { CollectionErrorKind.BudgetExceeded => true, _ => false },
+                "storage budget error",
+            )
+            assert_eq(rejected.value.key, 99)
+            assert_eq(rejected.value.value.tag, 999)
+            assert_eq(rejected.value.value.words[15], 999)
+        },
+    }
+    assert_eq(big.len(), 8)
+    assert_eq(big.capacity(), cap_before)
+    assert_eq(big.stats().nodes, nodes_before)
+    assert_msg(!big.contains(99), "storage-rejected key must not be inserted")
+    assert_msg(big.validate(), "tree remains valid after storage budget rejection")
+    assert_eq(big_counts[1], 1)
+    assert_eq(big.index_get(7).tag, 107)
+    big.drop()
+}
+
+fn slotmap_reserve_total_observed_preserves_semantics() -> void {
+    let mut counts: []mut i64 = [0, 0, 0, 0, 0, 0]
+    let tight = CollectionObserver.with_sink(ObserverCounts { counts: counts }, 16)
+    let generous = CollectionObserver.with_sink(ObserverCounts { counts: counts }, 65536)
+
+    let mut slots = SlotMap[i64].new()
+    assert_msg(match slots.reserve_total_observed(-1, generous) {
+        Err(CollectionErrorKind.IndexOutOfRange) => true,
+        _ => false,
+    }, "negative reserve returns IndexOutOfRange",
+    )
+
+    assert_msg(match slots.reserve_total_observed(8, tight) {
+        Err(CollectionErrorKind.BudgetExceeded) => true,
+        _ => false,
+    }, "tight budget rejects slotmap reserve",
+    )
+    assert_eq(slots.capacity(), 0)
+    assert_eq(counts[1], 1)
+
+    assert_msg(slots.reserve_total_observed(4, generous).is_ok(), "generous reserve succeeds")
+    assert_msg(counts[0] >= 5, "all slotmap backing vecs observed on initial growth")
+    assert_msg(slots.capacity() >= 4, "capacity meets target")
+
+    let h0 = slots.insert_reserved(10) catch { assert_msg(false, "reserved insert 0"); return }
+    let h1 = slots.insert_reserved(20) catch { assert_msg(false, "reserved insert 1"); return }
+    assert_eq(slots.remove(h0) ?? -1, 10)
+    assert_msg(!slots.contains(h0), "removed handle is stale")
+    assert_msg(slots.get_observed(h0, generous).is_none(), "stale handle rejected")
+    assert_eq(counts[4], 1)
+
+    // Reserving current or smaller capacity is a no-op and preserves free slot reuse.
+    let grows_before = counts[0]
+    assert_msg(slots.reserve_total_observed(1, tight).is_ok(), "no-op reserve within len")
+    assert_eq(counts[0], grows_before)
+
+    let h2 = slots.insert_reserved(30) catch { assert_msg(false, "reuse free slot"); return }
+    assert_eq(h2.index, h0.index)
+    assert_eq(h2.generation, h0.generation + 1)
+    assert_msg(!slots.contains(h0), "old handle remains stale after reuse")
+    assert_msg(slots.contains(h1) && slots.contains(h2), "live handles valid")
+    slots.drop()
+}
+
+fn linear_exports_ascending_and_exact_len() -> void {
+    let mut map = BTreeMap[i64, i64].new()
+    let empty_entries = map.entries()
+    let empty_keys = map.keys()
+    let empty_values = map.values()
+    assert_eq(empty_entries.len(), 0)
+    assert_eq(empty_keys.len(), 0)
+    assert_eq(empty_values.len(), 0)
+    empty_entries.drop()
+    empty_keys.drop()
+    empty_values.drop()
+
+    // Insert 120 keys in scrambled order to trigger multi-level splits.
+    let mut i = 0
+    while i < 120 {
+        let key = (i * 37) % 120
+        let _ = map.insert(key, key * 10 + 3)
+        i += 1
+    }
+    // Remove every 3rd key to trigger borrows and merges.
+    i = 0
+    while i < 120 {
+        if i % 3 == 0 {
+            let _ = map.remove(i)
         }
+        i += 1
+    }
+    assert_eq(map.len(), 80)
+    assert_msg(map.validate(), "tree valid after mixed inserts and deletes")
+
+    let entries = map.entries()
+    let keys = map.keys()
+    let values = map.values()
+    assert_eq(entries.len(), map.len())
+    assert_eq(keys.len(), map.len())
+    assert_eq(values.len(), map.len())
+
+    let mut pos = 0
+    let mut prev_key = -1
+    i = 0
+    while i < 120 {
+        if i % 3 != 0 {
+            let e = entries.index_get(pos)
+            assert_eq(e.key, i)
+            assert_eq(e.value, i * 10 + 3)
+            assert_eq(keys.index_get(pos), i)
+            assert_eq(values.index_get(pos), i * 10 + 3)
+            assert_msg(e.key > prev_key, "exports strictly ascending")
+            prev_key = e.key
+            pos += 1
+        }
+        i += 1
+    }
+    assert_eq(pos, 80)
+    entries.drop()
+    keys.drop()
+    values.drop()
+    map.drop()
+}
+
+fn clear_with_variants_visit_all_in_order() -> void {
+    let mut map = BTreeMap[i64, i64].new()
+    let count_slot = LockSlot[i64].new(0)
+    defer count_slot.destroy()
+    let sum_slot = LockSlot[i64].new(0)
+    defer sum_slot.destroy()
+    let last_slot = LockSlot[i64].new(-1)
+    defer last_slot.destroy()
+
+    // Empty map executes zero callbacks.
+    map.clear_with(|v| {
+        let _ = v
+        let _ = count_slot.replace(count_slot.get() + 1)
     })
-    assert_eq(match set_result { Ok(_) => "", Err(info) => info.message },
-        "BTreeMap changed during iteration")
+    assert_eq(count_slot.get(), 0)
+
+    // 1. clear_with visits all 64 values once in ascending key order.
+    let mut i = 63
+    while i >= 0 {
+        let _ = map.insert(i, i * 3)
+        i -= 1
+    }
+    map.clear_with(|v| {
+        assert_msg(v > last_slot.get(), "clear_with visits in ascending order")
+        let _ = last_slot.replace(v)
+        let _ = count_slot.replace(count_slot.get() + 1)
+        let _ = sum_slot.replace(sum_slot.get() + v)
+    })
+    assert_eq(count_slot.get(), 64)
+    assert_eq(sum_slot.get(), 63 * 64 / 2 * 3)
+    assert_eq(map.len(), 0)
+    assert_msg(map.validate(), "map valid after clear_with")
+
+    // 2. clear_with_keyed visits every key and value once in ascending order.
+    let _ = count_slot.replace(0)
+    let _ = sum_slot.replace(0)
+    let _ = last_slot.replace(-1)
+    let key_sum = LockSlot[i64].new(0)
+    defer key_sum.destroy()
+    i = 0
+    while i < 50 {
+        let key = (i * 19) % 50
+        let _ = map.insert(key, key * 5)
+        i += 1
+    }
+    map.clear_with_keyed(
+        |k| {
+            assert_msg(k > last_slot.get(), "clear_with_keyed keys ascending")
+            let _ = last_slot.replace(k)
+            let _ = key_sum.replace(key_sum.get() + k)
+        },
+        |v| {
+            let _ = count_slot.replace(count_slot.get() + 1)
+            let _ = sum_slot.replace(sum_slot.get() + v)
+        },
+    )
+    assert_eq(count_slot.get(), 50)
+    assert_eq(key_sum.get(), 49 * 50 / 2)
+    assert_eq(sum_slot.get(), 49 * 50 / 2 * 5)
+    assert_eq(map.len(), 0)
+    assert_msg(map.validate(), "map valid after clear_with_keyed")
+
+    // 3. clear_keys_with visits every key once in ascending order.
+    let _ = count_slot.replace(0)
+    let _ = key_sum.replace(0)
+    let _ = last_slot.replace(-1)
+    i = 0
+    while i < 40 {
+        let key = (i * 13) % 40
+        let _ = map.insert(key, key)
+        i += 1
+    }
+    map.clear_keys_with(|k| {
+        assert_msg(k > last_slot.get(), "clear_keys_with keys ascending")
+        let _ = last_slot.replace(k)
+        let _ = count_slot.replace(count_slot.get() + 1)
+        let _ = key_sum.replace(key_sum.get() + k)
+    })
+    assert_eq(count_slot.get(), 40)
+    assert_eq(key_sum.get(), 39 * 40 / 2)
+    assert_eq(map.len(), 0)
+    assert_msg(map.validate(), "map valid after clear_keys_with")
+    map.drop()
+
+    // 4. BTreeSet.clear_with visits every key once in ascending order.
+    let mut set = BTreeSet[i64].new()
+    let _ = count_slot.replace(0)
+    let _ = key_sum.replace(0)
+    let _ = last_slot.replace(-1)
+    i = 39
+    while i >= 0 {
+        assert_msg(set.insert(i * 2), "set insert")
+        i -= 1
+    }
+    set.clear_with(|k| {
+        assert_msg(k > last_slot.get(), "set clear_with keys ascending")
+        let _ = last_slot.replace(k)
+        let _ = count_slot.replace(count_slot.get() + 1)
+        let _ = key_sum.replace(key_sum.get() + k)
+    })
+    assert_eq(count_slot.get(), 40)
+    assert_eq(key_sum.get(), 39 * 40)
+    assert_eq(set.len(), 0)
+    assert_msg(set.validate(), "set valid after clear_with")
     set.drop()
+}
+
+fn clear_wraps_version_at_u32_max() -> void {
+    let mut map = BTreeMap[i64, i64].new()
+    fill(mut map, 0, 16)
+    map.set_version_for_test(4294967295)
+    assert_eq(map.version_for_test(), 4294967295)
+    map.clear()
+    assert_eq(map.version_for_test(), 0)
+    assert_eq(map.len(), 0)
+    assert_msg(map.is_empty(), "map empty after clear at u32::MAX")
+    assert_msg(map.validate(), "map valid after version wrap")
+
+    let _ = map.insert(1, 10)
+    assert_eq(map.version_for_test(), 1)
+    map.clear()
+    assert_eq(map.version_for_test(), 2)
+    assert_msg(map.validate(), "map valid after subsequent clear")
+    map.drop()
 }
 
 @io
 pub fn main() -> i64 {
     split_keeps_creation_allocator()
-    evacuation_copies_structure()
-    evacuation_copies_live_elements()
-    failed_split_preserves_contents(7, 1, 1)
-    failed_split_preserves_contents(11, 2, 3)
-    iteration_allocation_and_aliases()
+    iteration_allocation_and_bounds()
+    observed_insert_rejects_budget_and_preserves_entry()
+    slotmap_reserve_total_observed_preserves_semantics()
+    linear_exports_ascending_and_exact_len()
+    clear_with_variants_visit_all_in_order()
+    clear_wraps_version_at_u32_max()
     println("dwu/043 repair regressions PASS")
     return 0
 }

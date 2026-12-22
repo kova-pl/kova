@@ -204,6 +204,85 @@ def test_sharded_debug(compiler, entry, work, env, cache):
         assert moved_objects == objects, ("relocated debug map objects", moved_objects, objects)
 
 
+
+
+def write_debugloc_restore_fixture(root):
+    lines = []
+
+    def at(line, *statements):
+        lines.extend([""] * (line - 1 - len(lines)))
+        lines.extend(statements)
+
+    at(10, "fn id(v: i64) -> i64 {", "    return v", "}")
+    at(15, "fn combine(a: i64, b: i64) -> i64 {", "    return a + b", "}")
+    at(25, "fn parent_subexpr(x: i64) -> i64 {",
+       "    let res = combine(",
+       "        id(x),",
+       "        2,",
+       "    )",
+       "    return res",
+       "}")
+    at(40, "fn cleanup_return(x: i64) -> i64 {",
+       "    let mut acc: i64 = x",
+       "    defer {",
+       "        acc = id(acc)",
+       "    }",
+       "    return acc + 1",
+       "}")
+    at(55, "fn main() -> i64 {",
+       "    let a = parent_subexpr(20)",
+       "    let b = cleanup_return(a)",
+       "    print_i64(b)",
+       "    return 0",
+       "}")
+    source = root / "src" / "restore.kova"
+    source.parent.mkdir(parents=True)
+    source.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (root / "mod.kova").write_text('Mod { name: "dwarf_restore_fixture", }\n', encoding="utf-8")
+    entry = root / "entry.kova"
+    entry.write_text("import restore\n", encoding="utf-8")
+    return entry
+
+
+def test_dwarf_debugloc_restoration(compiler, work, env, llvm_opt):
+    entry = write_debugloc_restore_fixture(work / "restore-proj")
+    ir, _kir = emit_verified_ir(compiler, entry, work, env, llvm_opt, "restore", 0, "1")
+
+    subprograms = {
+        name: node
+        for node, name in re.findall(
+            r'(?m)^(!\d+) = distinct !DISubprogram\(name: "([^"]+)"', ir,
+        )
+    }
+    bodies = dict(re.findall(r"^define [^\n]* !dbg (!\d+) \{\n(.*?)^\}", ir, re.M | re.S))
+    loc_lines = {
+        node: int(line)
+        for node, line in re.findall(r"(?m)^(!\d+) = !DILocation\(line: (\d+),", ir)
+    }
+
+    assert "parent_subexpr" in subprograms and subprograms["parent_subexpr"] in bodies, (
+        "Debug IR lacks parent_subexpr definition"
+    )
+    parent_body = bodies[subprograms["parent_subexpr"]]
+    combine_calls = re.findall(r"call [^\n]*@[^\n]*combine\([^\n]*!dbg (!\d+)", parent_body)
+    assert combine_calls, f"parent_subexpr IR lacks call to combine with !dbg:\n{parent_body}"
+    combine_lines = [loc_lines[m] for m in combine_calls if m in loc_lines]
+    assert 26 in combine_lines and 27 not in combine_lines, (
+        f"parent call combine() must keep line 26 after sub-expression id(x) on line 27, got {combine_lines}"
+    )
+
+    assert "cleanup_return" in subprograms and subprograms["cleanup_return"] in bodies, (
+        "Debug IR lacks cleanup_return definition"
+    )
+    cleanup_body = bodies[subprograms["cleanup_return"]]
+    ret_dbgs = re.findall(r"^\s*ret [^\n]*!dbg (!\d+)", cleanup_body, re.M)
+    assert ret_dbgs, f"cleanup_return IR lacks ret with !dbg:\n{cleanup_body}"
+    ret_lines = [loc_lines[m] for m in ret_dbgs if m in loc_lines]
+    assert 45 in ret_lines and 43 not in ret_lines, (
+        f"return after defer cleanup block must keep line 45 (not defer line 43), got {ret_lines}"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
@@ -232,6 +311,7 @@ def main():
         test_llvm_metadata(compiler, entry, work, env, llvm_opt)
         test_single_object_debug(compiler, entry, work, env)
         test_sharded_debug(compiler, entry, work, env, cache)
+        test_dwarf_debugloc_restoration(compiler, work, env, llvm_opt)
 
 
 if __name__ == "__main__":

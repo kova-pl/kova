@@ -1056,7 +1056,15 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         }
         let mut stid: TypeId = HIR_TID_ERROR
         let mut def_id: DefId = HIR_NONE
-        if let Some(did) = ctx.type_by_name.get(sname) {
+        let lookup_sname = ctx.resolve_import_alias(arena.file_id, sname)
+        let struct_def = if let Some(did) = ctx.type_by_name.get(lookup_sname) {
+            Some(did)
+        } else if let Some(did2) = ctx.type_by_name.get(sname) {
+            Some(did2)
+        } else {
+            ctx.type_by_name.get(hir_last_dot_segment(lookup_sname))
+        }
+        if let Some(did) = struct_def {
             def_id = did
             stid = hir.types.index_get(hir_i64(did)).type_id
         } else if !str_eq(sname, "") {
@@ -1197,12 +1205,12 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             let cnt_span = if cnt_ast != AST_NONE { arena.node(cnt_ast).span } else { node.span }
             let cnt_res = hir_eval_const_int_checked(arena, ctx, cnt_ast)
             if cnt_res.status == HIR_CONST_EVAL_OK {
-                if cnt_res.value < 0 {
-                    hir.diags.error("E0202", cnt_span, "array repeat count cannot be negative")
+                if cnt_res.is_unsigned_hi || cnt_res.value >= HIR_CONST_ARRAY_LEN_LIMIT {
+                    hir.diags.error("E0202", cnt_span, "array repeat count exceeds maximum supported length (2147483647)")
                     return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
                 }
-                if cnt_res.value >= HIR_CONST_ARRAY_LEN_LIMIT {
-                    hir.diags.error("E0202", cnt_span, "array repeat count exceeds maximum supported length (2147483647)")
+                if cnt_res.value < 0 {
+                    hir.diags.error("E0202", cnt_span, "array repeat count cannot be negative")
                     return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
                 }
                 rep_count = hir_u32(cnt_res.value)
@@ -1221,7 +1229,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                         }
                     }
                 }
-                if !resolved_param && is_exp_arr {
+                if !resolved_param {
                     hir.diags.error("E0202", cnt_span, "array repeat count must be a constant or const parameter")
                     return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
                 }

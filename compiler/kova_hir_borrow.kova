@@ -261,13 +261,26 @@ fn validate_live_loans(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
     // A completed analysis has no conflict. Omitted negative defaults
     // can read as zero across packages, which is the synthetic entry.
     if !lt_res.complete && lt_res.conflict > 0 {
-        let conflict_ev = bs.cfg_events.index_get(lt_res.conflict)
-        let owner_name = if conflict_ev.binding >= 0 && conflict_ev.binding < hir.locals.len() {
-            hir.pool.sym_text(hir.locals.index_get(conflict_ev.binding).name_sym)
-        } else { "value" }
-        hir.diags.error("E0946", span,
-            "cannot mutate or move `" + owner_name + "` while an active borrow loan is still live")
+        hir.diags.error("E0712", span,
+            "cannot move or modify an owner while its slice is borrowed")
     }
+}
+
+fn expr_loan_owner_local(hir: TypedHir, expr_id: ExprId) -> LocalId {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return HIR_NONE }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
+       (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL) && e.data1 != HIR_NONE {
+        let root_id = hir.extra_u32.index_get(hir_i64(e.data1))
+        if root_id != HIR_NONE && hir_i64(root_id) < hir.exprs.len() {
+            let root = hir.exprs.index_get(hir_i64(root_id))
+            if root.kind == HIR_EXPR_LOCAL { return root.data0 }
+        }
+    }
+    if e.kind == HIR_EXPR_LOCAL && hir_i64(e.data0) < hir.locals.len() {
+        return hir.locals.index_get(hir_i64(e.data0)).loan_owner_local
+    }
+    return HIR_NONE
 }
 
 fn bs_record_loop_break(bs: BorrowState) -> void {
@@ -1020,7 +1033,7 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
     }
 
     // Record CFG read/invalidation event for lifetime_flow!
-    if is_mut_invalidation || (is_consuming_use && (loc.is_unique || is_once)) {
+    if is_mut_invalidation || is_consuming_use {
         let _b = bs.emit_cfg_event(HirLifetimeEvent {
             binding: hir_i64(lid),
             defines: false,
@@ -1617,12 +1630,20 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             }
             if lhs.kind == HIR_EXPR_LOCAL {
                 let lid = lhs.data0
-                let _b = bs.emit_cfg_event(HirLifetimeEvent {
+                let def_blk = bs.emit_cfg_event(HirLifetimeEvent {
                     binding: hir_i64(lid),
                     defines: true,
                     reads: false,
                     invalidates: true,
                 })
+                let owner = expr_loan_owner_local(hir, rhs_e)
+                if owner != HIR_NONE && owner != lid {
+                    bs.cfg_loans.push(HirLoan {
+                        owner: hir_i64(owner),
+                        holder: hir_i64(lid),
+                        issued: def_blk,
+                    })
+                }
                 // Plain `=` reinitializes a moved `mut` local!
                 if hir_i64(st.data0) == TOK_EQ {
                     bs.set_own(lid, OWN_ALIVE)
@@ -1651,6 +1672,10 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 let vrow = hir.exprs.index_get(hir_i64(val_e))
                 if (vrow.flags & HIR_EFLAG_TLS_ADDR) != 0 {
                     hir.diags.error("E0981", st.span, "thread-local address cannot be returned from function")
+                }
+                if expr_loan_owner_local(hir, val_e) != HIR_NONE {
+                    hir.diags.error("E0712", st.span,
+                        "cannot move or modify an owner while its slice is borrowed")
                 }
                 bs = borrow_check_expr(hir, bs, val_e, true)
             }

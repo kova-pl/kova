@@ -1,0 +1,479 @@
+package uncancellable_acquire_test
+
+import std.sync.{CoMutex, Semaphore, Completion, WaitGroup, Barrier}
+import std.sync.atomic.{SyncAtomicI64}
+import std.task.{TaskMgr, TaskScope, is_canceled, cancel_current, with_cancel_shield}
+import std.time.{Deadline, Duration}
+
+extern "C" fn keel_coro_yield()
+extern "C" fn keel_sl_stats_spawned() -> i64
+extern "C" fn keel_sl_stats_suspends() -> i64
+extern "C" fn kova_sl_read_stats(sched: usize, out: usize, global: bool)
+
+@repr(.c)
+struct SlStats {
+    spawned: i64,
+    completed: i64,
+    active: i64,
+    suspends: i64,
+    frame_bytes_live: i64,
+    frame_bytes_peak: i64,
+    stackful_fallbacks: i64,
+}
+
+fn read_global_sl_stats() -> SlStats {
+    let mut stats = SlStats {
+        spawned: 0,
+        completed: 0,
+        active: 0,
+        suspends: 0,
+        frame_bytes_live: 0,
+        frame_bytes_peak: 0,
+        stackful_fallbacks: 0,
+    }
+    unsafe { kova_sl_read_stats(0, builtin.addr(builtin.stack_addr(stats)), true) }
+    return stats
+}
+
+fn test_deadline() -> Deadline {
+    return Deadline.after(Duration.from_ms(5000))
+}
+
+fn settle_deadline() -> Deadline {
+    return Deadline.after(Duration.from_ms(30))
+}
+
+@test
+fn canceled_task_acquires_free_comutex() {
+    let mgr = TaskMgr.new(2)
+    defer mgr.destroy()
+    let mu = CoMutex.create()
+    defer mu.destroy()
+    let acquired = SyncAtomicI64.new(0)
+    defer acquired.drop()
+    let stayed_canceled = SyncAtomicI64.new(0)
+    defer stayed_canceled.drop()
+
+    let acquired_child = acquired.retain()
+    let stayed_child = stayed_canceled.retain()
+    assert(mgr.spawn(move || {
+        defer acquired_child.drop()
+        defer stayed_child.drop()
+        cancel_current()
+        assert(is_canceled())
+        mu.lock()
+        let _ = acquired_child.fetch_add(1, .SeqCst)
+        if is_canceled() {
+            let _ = stayed_child.fetch_add(1, .SeqCst)
+        }
+        mu.unlock()
+    }).is_ok())
+
+    assert(mgr.join_until(test_deadline()).is_ok())
+    assert_eq(acquired.load(.SeqCst) catch { -1 }, 1)
+    assert_eq(stayed_canceled.load(.SeqCst) catch { -1 }, 1)
+    assert(mu.try_lock())
+    mu.unlock()
+}
+
+@test
+fn canceled_task_acquires_available_semaphore() {
+    let mgr = TaskMgr.new(2)
+    defer mgr.destroy()
+    let sem = Semaphore.new(1)
+    defer sem.destroy()
+    let acquired = SyncAtomicI64.new(0)
+    defer acquired.drop()
+    let stayed_canceled = SyncAtomicI64.new(0)
+    defer stayed_canceled.drop()
+    let second_acquired = SyncAtomicI64.new(0)
+    defer second_acquired.drop()
+
+    let acquired_child = acquired.retain()
+    let stayed_child = stayed_canceled.retain()
+    assert(mgr.spawn(move || {
+        defer acquired_child.drop()
+        defer stayed_child.drop()
+        cancel_current()
+        assert(is_canceled())
+        sem.acquire()
+        let _ = acquired_child.fetch_add(1, .SeqCst)
+        if is_canceled() {
+            let _ = stayed_child.fetch_add(1, .SeqCst)
+        }
+    }).is_ok())
+
+    assert(mgr.join_until(test_deadline()).is_ok())
+    assert_eq(acquired.load(.SeqCst) catch { -1 }, 1)
+    assert_eq(stayed_canceled.load(.SeqCst) catch { -1 }, 1)
+
+    // Verify the single permit was genuinely consumed before releasing it.
+    let second_child = second_acquired.retain()
+    assert(mgr.spawn(move || {
+        defer second_child.drop()
+        sem.acquire()
+        let _ = second_child.fetch_add(1, .SeqCst)
+    }).is_ok())
+
+    assert(!mgr.join(settle_deadline()))
+    assert_eq(second_acquired.load(.SeqCst) catch { -1 }, 0)
+    sem.release()
+    assert(mgr.join_until(test_deadline()).is_ok())
+    assert_eq(second_acquired.load(.SeqCst) catch { -1 }, 1)
+}
+
+@test
+fn canceled_while_waiting_on_contended_mutex_and_semaphore() {
+    // Phase 1: Task parks on contended CoMutex, then receives cancellation while waiting.
+    let mu_mgr = TaskMgr.new(2)
+    defer mu_mgr.destroy()
+    let mu_scope = TaskScope.new(mu_mgr, Deadline.none())
+    defer mu_scope.destroy()
+    let mu = CoMutex.create()
+    defer mu.destroy()
+    let mu_started = Completion.new()
+    defer mu_started.destroy()
+    let mu_acquired = SyncAtomicI64.new(0)
+    defer mu_acquired.drop()
+    let mu_stayed_canceled = SyncAtomicI64.new(0)
+    defer mu_stayed_canceled.drop()
+
+    mu.lock()
+    let mu_acquired_child = mu_acquired.retain()
+    let mu_stayed_child = mu_stayed_canceled.retain()
+    assert(mu_scope.spawn(move || {
+        defer mu_acquired_child.drop()
+        defer mu_stayed_child.drop()
+        assert(!is_canceled())
+        mu_started.complete()
+        mu.lock()
+        let _ = mu_acquired_child.fetch_add(1, .SeqCst)
+        if is_canceled() {
+            let _ = mu_stayed_child.fetch_add(1, .SeqCst)
+        }
+        mu.unlock()
+    }).is_ok())
+
+    assert(mu_started.wait_deadline(test_deadline()).is_ok())
+    assert(!mu_mgr.join(settle_deadline()))
+    assert_eq(mu_mgr.active(), 1)
+    mu_scope.cancel()
+    assert(!mu_mgr.join(settle_deadline()))
+    assert_eq(mu_acquired.load(.SeqCst) catch { -1 }, 0)
+    mu.unlock()
+
+    assert(mu_mgr.join_until(test_deadline()).is_ok())
+    assert(mu_scope.join().is_err())
+    assert_eq(mu_acquired.load(.SeqCst) catch { -1 }, 1)
+    assert_eq(mu_stayed_canceled.load(.SeqCst) catch { -1 }, 1)
+
+    // Phase 2: Task parks on empty Semaphore(0), then receives cancellation while waiting.
+    let sem_mgr = TaskMgr.new(2)
+    defer sem_mgr.destroy()
+    let sem_scope = TaskScope.new(sem_mgr, Deadline.none())
+    defer sem_scope.destroy()
+    let sem = Semaphore.new(0)
+    defer sem.destroy()
+    let sem_started = Completion.new()
+    defer sem_started.destroy()
+    let sem_acquired = SyncAtomicI64.new(0)
+    defer sem_acquired.drop()
+    let sem_stayed_canceled = SyncAtomicI64.new(0)
+    defer sem_stayed_canceled.drop()
+
+    let sem_acquired_child = sem_acquired.retain()
+    let sem_stayed_child = sem_stayed_canceled.retain()
+    assert(sem_scope.spawn(move || {
+        defer sem_acquired_child.drop()
+        defer sem_stayed_child.drop()
+        assert(!is_canceled())
+        sem_started.complete()
+        sem.acquire()
+        let _ = sem_acquired_child.fetch_add(1, .SeqCst)
+        if is_canceled() {
+            let _ = sem_stayed_child.fetch_add(1, .SeqCst)
+        }
+    }).is_ok())
+
+    assert(sem_started.wait_deadline(test_deadline()).is_ok())
+    assert(!sem_mgr.join(settle_deadline()))
+    assert_eq(sem_mgr.active(), 1)
+    sem_scope.cancel()
+    assert(!sem_mgr.join(settle_deadline()))
+    assert_eq(sem_acquired.load(.SeqCst) catch { -1 }, 0)
+    sem.release()
+
+    assert(sem_mgr.join_until(test_deadline()).is_ok())
+    assert(sem_scope.join().is_err())
+    assert_eq(sem_acquired.load(.SeqCst) catch { -1 }, 1)
+    assert_eq(sem_stayed_canceled.load(.SeqCst) catch { -1 }, 1)
+}
+
+@test
+fn canceled_task_calls_waitgroup_done() {
+    let mgr = TaskMgr.new(2)
+    defer mgr.destroy()
+    let wg = WaitGroup.new()
+    defer wg.destroy()
+    wg.add(2)
+
+    assert(mgr.spawn(move || {
+        cancel_current()
+        assert(is_canceled())
+        wg.done()
+        assert(is_canceled())
+    }).is_ok())
+
+    assert(mgr.spawn(move || {
+        wg.done()
+    }).is_ok())
+
+    assert(mgr.join_until(test_deadline()).is_ok())
+    assert_eq(wg.count(), 0)
+    assert(wg.wait().is_ok())
+}
+
+@test
+fn canceled_task_participates_in_barrier_wait() {
+    let mgr = TaskMgr.new(3)
+    defer mgr.destroy()
+    let barrier = Barrier.new(3)
+    defer barrier.destroy()
+    let completed = SyncAtomicI64.new(0)
+    defer completed.drop()
+    let leaders = SyncAtomicI64.new(0)
+    defer leaders.drop()
+
+    let b1 = barrier.retain()
+    let c1 = completed.retain()
+    let l1 = leaders.retain()
+    assert(mgr.spawn(move || {
+        defer b1.destroy()
+        defer c1.drop()
+        defer l1.drop()
+        cancel_current()
+        assert(is_canceled())
+        if b1.wait() {
+            let _ = l1.fetch_add(1, .SeqCst)
+        }
+        let _ = c1.fetch_add(1, .SeqCst)
+        assert(is_canceled())
+    }).is_ok())
+
+    let b2 = barrier.retain()
+    let c2 = completed.retain()
+    let l2 = leaders.retain()
+    assert(mgr.spawn(move || {
+        defer b2.destroy()
+        defer c2.drop()
+        defer l2.drop()
+        if b2.wait() {
+            let _ = l2.fetch_add(1, .SeqCst)
+        }
+        let _ = c2.fetch_add(1, .SeqCst)
+    }).is_ok())
+
+    let b3 = barrier.retain()
+    let c3 = completed.retain()
+    let l3 = leaders.retain()
+    assert(mgr.spawn(move || {
+        defer b3.destroy()
+        defer c3.drop()
+        defer l3.drop()
+        if b3.wait() {
+            let _ = l3.fetch_add(1, .SeqCst)
+        }
+        let _ = c3.fetch_add(1, .SeqCst)
+    }).is_ok())
+
+    assert(mgr.join_until(test_deadline()).is_ok())
+    assert_eq(completed.load(.SeqCst) catch { -1 }, 3)
+    assert_eq(leaders.load(.SeqCst) catch { -1 }, 1)
+}
+
+@test
+fn expired_outer_cancel_shield_does_not_block_uninterruptible_acquire() {
+    let mgr = TaskMgr.new(2)
+    defer mgr.destroy()
+    let mu = CoMutex.create()
+    defer mu.destroy()
+    let sem = Semaphore.new(1)
+    defer sem.destroy()
+    let contended_sem = Semaphore.new(0)
+    defer contended_sem.destroy()
+    let mu_started = Completion.new()
+    defer mu_started.destroy()
+    let sem_started = Completion.new()
+    defer sem_started.destroy()
+    let done = SyncAtomicI64.new(0)
+    defer done.drop()
+    let stayed_canceled = SyncAtomicI64.new(0)
+    defer stayed_canceled.drop()
+
+    // Fast path: uncontended mutex and semaphore under an already-expired outer shield.
+    let done_fast = done.retain()
+    let stayed_fast = stayed_canceled.retain()
+    assert(mgr.spawn(move || {
+        defer done_fast.drop()
+        defer stayed_fast.drop()
+        cancel_current()
+        let ok = with_cancel_shield[bool](Duration.from_ms(0), || {
+            mu.lock()
+            sem.acquire()
+            sem.release()
+            mu.unlock()
+            return true
+        })
+        if ok {
+            let _ = done_fast.fetch_add(1, .SeqCst)
+        }
+        if is_canceled() {
+            let _ = stayed_fast.fetch_add(1, .SeqCst)
+        }
+    }).is_ok())
+    assert(mgr.join_until(test_deadline()).is_ok())
+
+    // Contended path: blocking mutex and semaphore waits must not inherit expired shield deadline.
+    mu.lock()
+    let done_blocked = done.retain()
+    let stayed_blocked = stayed_canceled.retain()
+    assert(mgr.spawn(move || {
+        defer done_blocked.drop()
+        defer stayed_blocked.drop()
+        cancel_current()
+        let ok = with_cancel_shield[bool](Duration.from_ms(0), || {
+            mu_started.complete()
+            mu.lock()
+            mu.unlock()
+            sem_started.complete()
+            contended_sem.acquire()
+            return true
+        })
+        if ok {
+            let _ = done_blocked.fetch_add(1, .SeqCst)
+        }
+        if is_canceled() {
+            let _ = stayed_blocked.fetch_add(1, .SeqCst)
+        }
+    }).is_ok())
+
+    assert(mu_started.wait_deadline(test_deadline()).is_ok())
+    assert(!mgr.join(settle_deadline()))
+    mu.unlock()
+
+    assert(sem_started.wait_deadline(test_deadline()).is_ok())
+    assert(!mgr.join(settle_deadline()))
+    contended_sem.release()
+
+    assert(mgr.join_until(test_deadline()).is_ok())
+    assert_eq(done.load(.SeqCst) catch { -1 }, 2)
+    assert_eq(stayed_canceled.load(.SeqCst) catch { -1 }, 2)
+}
+
+@test
+fn cancellable_control_group_still_honors_cancellation() {
+    let mgr = TaskMgr.new(2)
+    defer mgr.destroy()
+    let mu = CoMutex.create()
+    defer mu.destroy()
+    let comp = Completion.new()
+    defer comp.destroy()
+    let mu_canceled = SyncAtomicI64.new(0)
+    defer mu_canceled.drop()
+    let comp_canceled = SyncAtomicI64.new(0)
+    defer comp_canceled.drop()
+
+    mu.lock()
+
+    let mu_canceled_child = mu_canceled.retain()
+    let comp_canceled_child = comp_canceled.retain()
+    assert(mgr.spawn(move || {
+        defer mu_canceled_child.drop()
+        defer comp_canceled_child.drop()
+        cancel_current()
+        assert(is_canceled())
+        if !mu.lock_cancellable() {
+            let _ = mu_canceled_child.fetch_add(1, .SeqCst)
+        } else {
+            mu.unlock()
+        }
+        if comp.wait_deadline(test_deadline()).is_err() {
+            let _ = comp_canceled_child.fetch_add(1, .SeqCst)
+        }
+    }).is_ok())
+
+    assert(mgr.join_until(test_deadline()).is_ok())
+    mu.unlock()
+    assert_eq(mu_canceled.load(.SeqCst) catch { -1 }, 1)
+    assert_eq(comp_canceled.load(.SeqCst) catch { -1 }, 1)
+}
+
+@test
+fn stackless_mode_executes_stackless_uninterruptible_wait_path() {
+    let before_stats = read_global_sl_stats()
+
+    // Minimal suspend probe to detect whether this binary runs in stackless mode.
+    let probe_mgr = TaskMgr.new(1)
+    defer probe_mgr.destroy()
+    let probe_before = unsafe { keel_sl_stats_spawned() }
+    assert(probe_mgr.spawn(move || {
+        unsafe { keel_coro_yield() }
+    }).is_ok())
+    assert(probe_mgr.join_until(test_deadline()).is_ok())
+    let is_stackless = unsafe { keel_sl_stats_spawned() } > probe_before
+
+    // Avoid capturing @unique handles in the spawned closure so stackless lowering
+    // cannot silently fall back to the stackful owned-submission path.
+    let mgr = TaskMgr.new(2)
+    defer mgr.destroy()
+    let mu = CoMutex.create()
+    defer mu.destroy()
+    let sem = Semaphore.new(0)
+    defer sem.destroy()
+    let mu_started = Completion.new()
+    defer mu_started.destroy()
+    let mu_done = Completion.new()
+    defer mu_done.destroy()
+    let sem_started = Completion.new()
+    defer sem_started.destroy()
+    let sem_done = Completion.new()
+    defer sem_done.destroy()
+
+    mu.lock()
+    let spawned_before = unsafe { keel_sl_stats_spawned() }
+    let suspends_before = unsafe { keel_sl_stats_suspends() }
+
+    assert(mgr.spawn(move || {
+        cancel_current()
+        assert(is_canceled())
+        mu_started.complete()
+        mu.lock()
+        assert(is_canceled())
+        mu.unlock()
+        mu_done.complete()
+
+        sem_started.complete()
+        sem.acquire()
+        assert(is_canceled())
+        sem_done.complete()
+    }).is_ok())
+
+    assert(mu_started.wait_deadline(test_deadline()).is_ok())
+    assert(!mgr.join(settle_deadline()))
+    mu.unlock()
+    assert(mu_done.wait_deadline(test_deadline()).is_ok())
+
+    assert(sem_started.wait_deadline(test_deadline()).is_ok())
+    assert(!mgr.join(settle_deadline()))
+    sem.release()
+    assert(sem_done.wait_deadline(test_deadline()).is_ok())
+
+    assert(mgr.join_until(test_deadline()).is_ok())
+
+    let after_stats = read_global_sl_stats()
+    assert_eq(after_stats.stackful_fallbacks - before_stats.stackful_fallbacks, 0)
+    if is_stackless {
+        assert(unsafe { keel_sl_stats_spawned() } > spawned_before)
+        assert(unsafe { keel_sl_stats_suspends() } - suspends_before >= 2)
+    }
+}

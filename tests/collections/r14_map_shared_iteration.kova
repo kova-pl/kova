@@ -1,6 +1,6 @@
 package map_shared_iteration
 
-import std.collections.{HashKey, HashMap, HashSet, IndexMap, MapEntryView, Vec}
+import std.collections.{CollectionErrorKind, HashKey, HashMap, HashSet, IndexMap, MapEntryView, Vec}
 import std.err.{isolate}
 
 extern "C" fn keel_rt_audit_live_handles() -> i64
@@ -544,12 +544,313 @@ fn test_hashset_and_indexmap_delegation() -> void {
     assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
 }
 
+fn test_reserve_headroom_with_tombstones() -> void {
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    {
+        // 1. Insert 5 elements, remove 4, then reserve(4): bucket maintenance must
+        // happen during reserve (before the first insert_reserved) without growing
+        // buckets or compacting dense holes.
+        let mut map = HashMap[i64, i64].with_capacity(5)
+        assert_eq(map.bucket_capacity(), 8)
+        assert_eq(map.capacity(), 5)
+        for i in 0..5 {
+            assert(map.insert(i + 0, (i + 1) * 10).is_none())
+        }
+        assert_eq(map.len(), 5)
+        assert_eq(map.bucket_capacity(), 8)
+        assert_eq(map.resource_stats().reclaimable_slots, 0)
+        assert_eq(map.dense_holes_for_test(), 0)
+
+        for i in 0..4 {
+            assert_eq(map.remove(i + 0) ?? { -1 }, (i + 1) * 10)
+        }
+        assert_eq(map.len(), 1)
+        assert_eq(map.bucket_capacity(), 8)
+        assert_eq(map.resource_stats().reclaimable_slots, 4)
+        assert_eq(map.dense_holes_for_test(), 4)
+
+        // Same-capacity tombstone maintenance needs zero allocations.
+        unsafe { keel_rt_audit_oom_arm(0) }
+        let res_maint = map.try_reserve(4)
+        unsafe { keel_rt_audit_oom_disarm() }
+        assert(res_maint.is_ok())
+
+        // Must verify tombstone clearance AFTER reserve returns and BEFORE the
+        // first insert_reserved so in-place rehash on insert_reserved cannot mask it.
+        assert_eq(map.resource_stats().reclaimable_slots, 0)
+        assert_eq(map.bucket_capacity(), 8)
+        assert_eq(map.capacity(), 5)
+        assert_eq(map.dense_holes_for_test(), 4)
+        assert_eq(map.len(), 1)
+        assert_eq((map.get(4) ?? { assert(false); return })[0], 50)
+
+        // 2. Insert 4 distinct new keys via insert_reserved under OOM: all succeed
+        // with zero allocations and keep the original bucket capacity.
+        unsafe { keel_rt_audit_oom_arm(0) }
+        let ins1 = map.insert_reserved(100, 1000)
+        let ins2 = map.insert_reserved(200, 2000)
+        let ins3 = map.insert_reserved(300, 3000)
+        let ins4 = map.insert_reserved(400, 4000)
+        unsafe { keel_rt_audit_oom_disarm() }
+        match ins1 {
+            Ok(None) => {},
+            _ => { assert_msg(false, "insert_reserved 1 failed") },
+        }
+        match ins2 {
+            Ok(None) => {},
+            _ => { assert_msg(false, "insert_reserved 2 failed") },
+        }
+        match ins3 {
+            Ok(None) => {},
+            _ => { assert_msg(false, "insert_reserved 3 failed") },
+        }
+        match ins4 {
+            Ok(None) => {},
+            _ => { assert_msg(false, "insert_reserved 4 failed") },
+        }
+        assert_eq(map.bucket_capacity(), 8)
+        assert_eq(map.capacity(), 5)
+        assert_eq(map.len(), 5)
+        assert_eq(map.resource_stats().reclaimable_slots, 0)
+
+        let mut ek = Vec[i64].new()
+        let mut ev = Vec[i64].new()
+        ek.push(4); ev.push(50)
+        ek.push(100); ev.push(1000)
+        ek.push(200); ev.push(2000)
+        ek.push(300); ev.push(3000)
+        ek.push(400); ev.push(4000)
+        assert_bidirectional_index(map, ek, ev)
+
+        // 3. Updating an existing key preserves replacement result and insertion order.
+        unsafe { keel_rt_audit_oom_arm(0) }
+        let upd = map.insert_reserved(200, 2001)
+        unsafe { keel_rt_audit_oom_disarm() }
+        match upd {
+            Ok(Some(replaced)) => {
+                assert_eq(replaced.unadopted_key, 200)
+                assert_eq(replaced.old_value, 2000)
+            },
+            _ => { assert_msg(false, "expected existing key replacement") },
+        }
+        assert_eq(map.len(), 5)
+        assert_eq(map.bucket_capacity(), 8)
+        let mut ev_upd = Vec[i64].new()
+        ev_upd.push(50)
+        ev_upd.push(1000)
+        ev_upd.push(2001)
+        ev_upd.push(3000)
+        ev_upd.push(4000)
+        assert_bidirectional_index(map, ek, ev_upd)
+
+        // 4. Tombstones present, but worst-case probe headroom is still sufficient:
+        // avoid unnecessary bucket rebuild (both fast-path and entries-growth path).
+        let mut ample = HashMap[i64, i64].with_capacity(11)
+        assert_eq(ample.bucket_capacity(), 16)
+        for i in 0..4 {
+            assert(ample.insert(i + 0, i * 10).is_none())
+        }
+        assert(ample.remove(0).is_some())
+        assert(ample.remove(2).is_some())
+        assert_eq(ample.len(), 2)
+        assert_eq(ample.resource_stats().reclaimable_slots, 2)
+        assert_eq(ample.dense_holes_for_test(), 2)
+        // used=4, additional=5 -> worst-case used=9 < 12 (75% of 16): no rebuild needed.
+        unsafe { keel_rt_audit_oom_arm(0) }
+        assert(ample.try_reserve(5).is_ok())
+        unsafe { keel_rt_audit_oom_disarm() }
+        assert_eq(ample.resource_stats().reclaimable_slots, 2)
+        assert_eq(ample.bucket_capacity(), 16)
+        assert_eq(ample.dense_holes_for_test(), 2)
+
+        // Entries grow while buckets still have sufficient probe headroom with tombstones.
+        let mut grow_entries = HashMap[i64, i64].with_capacity(6)
+        assert_eq(grow_entries.bucket_capacity(), 16)
+        assert(grow_entries.insert(1, 10).is_none())
+        assert(grow_entries.insert(2, 20).is_none())
+        assert(grow_entries.insert(3, 30).is_none())
+        assert(grow_entries.remove(1).is_some())
+        assert_eq(grow_entries.len(), 2)
+        assert_eq(grow_entries.resource_stats().reclaimable_slots, 1)
+        assert_eq(grow_entries.dense_holes_for_test(), 1)
+        // target_items=9 > 6, used=3, additional=7 -> 10 < 12: grow entries only, keep tombstones.
+        assert(grow_entries.try_reserve(7).is_ok())
+        assert_eq(grow_entries.bucket_capacity(), 16)
+        assert_eq(grow_entries.resource_stats().reclaimable_slots, 1)
+        assert_eq(grow_entries.dense_holes_for_test(), 1)
+        unsafe { keel_rt_audit_oom_arm(0) }
+        for k in 10..17 {
+            let r = grow_entries.insert_reserved(k + 0, k * 10)
+            match r {
+                Ok(None) => {},
+                _ => { assert_msg(false, "insert_reserved after entries-only reserve failed") },
+            }
+        }
+        unsafe { keel_rt_audit_oom_disarm() }
+        assert_eq(grow_entries.bucket_capacity(), 16)
+        assert_eq(grow_entries.len(), 9)
+
+        // 5. Dense holes only (no tombstones): reserve must not rehash or compact.
+        let mut holes_only = HashMap[i64, i64].with_capacity(11)
+        assert_eq(holes_only.bucket_capacity(), 16)
+        for i in 0..5 {
+            assert(holes_only.insert(i + 0, i * 10).is_none())
+        }
+        assert(holes_only.remove(1).is_some())
+        assert(holes_only.remove(3).is_some())
+        assert(holes_only.rehash().is_ok())
+        assert_eq(holes_only.resource_stats().reclaimable_slots, 0)
+        assert_eq(holes_only.dense_holes_for_test(), 2)
+        unsafe { keel_rt_audit_oom_arm(0) }
+        assert(holes_only.try_reserve(4).is_ok())
+        unsafe { keel_rt_audit_oom_disarm() }
+        assert_eq(holes_only.dense_holes_for_test(), 2)
+        assert_eq(holes_only.resource_stats().reclaimable_slots, 0)
+        assert_eq(holes_only.bucket_capacity(), 16)
+
+        // 6. reserve(0) and target <= len: zero allocations and no unrelated maintenance.
+        let mut zero_res = HashMap[i64, i64].with_capacity(5)
+        for i in 0..5 {
+            assert(zero_res.insert(i + 0, i + 100).is_none())
+        }
+        for i in 0..4 {
+            assert(zero_res.remove(i + 0).is_some())
+        }
+        assert_eq(zero_res.len(), 1)
+        assert_eq(zero_res.resource_stats().reclaimable_slots, 4)
+        assert_eq(zero_res.dense_holes_for_test(), 4)
+        unsafe { keel_rt_audit_oom_arm(0) }
+        assert(zero_res.try_reserve(0).is_ok())
+        assert(zero_res.try_reserve_total(1).is_ok())
+        assert(zero_res.try_reserve_total(0).is_ok())
+        unsafe { keel_rt_audit_oom_disarm() }
+        assert_eq(zero_res.resource_stats().reclaimable_slots, 4)
+        assert_eq(zero_res.dense_holes_for_test(), 4)
+        assert_eq(zero_res.bucket_capacity(), 8)
+
+        // 7. Existing rank_index stays consistent before and after reserve maintenance.
+        let mut ranked = HashMap[i64, i64].with_capacity(11)
+        assert_eq(ranked.bucket_capacity(), 16)
+        for i in 0..11 {
+            assert(ranked.insert(i + 0, i * 100).is_none())
+        }
+        for i in 0..11 {
+            if i != 1 && i != 5 && i != 9 {
+                assert(ranked.remove(i + 0).is_some())
+            }
+        }
+        assert_eq(ranked.len(), 3)
+        assert_eq(ranked.dense_holes_for_test(), 8)
+        assert_eq(ranked.resource_stats().reclaimable_slots, 8)
+        let mut rk = Vec[i64].new()
+        let mut rv = Vec[i64].new()
+        rk.push(1); rv.push(100)
+        rk.push(5); rv.push(500)
+        rk.push(9); rv.push(900)
+        // Materialize rank_index before reserve.
+        assert_bidirectional_index(ranked, rk, rv)
+
+        unsafe { keel_rt_audit_oom_arm(0) }
+        assert(ranked.try_reserve(8).is_ok())
+        unsafe { keel_rt_audit_oom_disarm() }
+        assert_eq(ranked.resource_stats().reclaimable_slots, 0)
+        assert_eq(ranked.bucket_capacity(), 16)
+        assert_eq(ranked.dense_holes_for_test(), 8)
+        assert_bidirectional_index(ranked, rk, rv)
+
+        unsafe { keel_rt_audit_oom_arm(0) }
+        for i in 0..8 {
+            let k = 100 + i
+            let r = ranked.insert_reserved(k, k * 10)
+            match r {
+                Ok(None) => {},
+                _ => { assert_msg(false, "ranked insert_reserved failed") },
+            }
+        }
+        unsafe { keel_rt_audit_oom_disarm() }
+        for i in 0..8 {
+            let k = 100 + i
+            rk.push(k)
+            rv.push(k * 10)
+        }
+        assert_eq(ranked.bucket_capacity(), 16)
+        assert_bidirectional_index(ranked, rk, rv)
+
+        // 8. Empty map preserves lazy initialization on reserve(0) / try_reserve_total(0).
+        let handles_before_empty = unsafe { keel_rt_audit_live_handles() }
+        let mut empty = HashMap[i64, i64].new()
+        unsafe { keel_rt_audit_oom_arm(0) }
+        assert(empty.try_reserve(0).is_ok())
+        assert(empty.try_reserve_total(0).is_ok())
+        unsafe { keel_rt_audit_oom_disarm() }
+        assert_eq(empty.len(), 0)
+        assert_eq(empty.capacity(), 0)
+        assert_eq(empty.bucket_capacity(), 0)
+        assert_eq(empty.resource_stats().reclaimable_slots, 0)
+        assert_eq(unsafe { keel_rt_audit_live_handles() }, handles_before_empty)
+
+        // 9. Failed reservation leaves existing map entries intact and queryable.
+        let mut oom_map = HashMap[i64, i64].with_capacity(5)
+        assert(oom_map.insert(7, 70).is_none())
+        assert(oom_map.insert(8, 80).is_none())
+        assert_eq(oom_map.bucket_capacity(), 8)
+
+        // Fail entries reservation.
+        unsafe { keel_rt_audit_oom_arm(0) }
+        let fail_entries = oom_map.try_reserve(32)
+        unsafe { keel_rt_audit_oom_disarm() }
+        match fail_entries {
+            Err(kind) => {
+                assert_msg(match kind { CollectionErrorKind.AllocationFailed => true, _ => false }, "expected AllocationFailed on entries OOM")
+            },
+            Ok(_) => { assert_msg(false, "expected entries OOM failure") },
+        }
+        assert_eq(oom_map.bucket_capacity(), 8)
+        assert_eq(oom_map.len(), 2)
+        assert_eq((oom_map.get(7) ?? { assert(false); return })[0], 70)
+        assert_eq((oom_map.get(8) ?? { assert(false); return })[0], 80)
+
+        // Fail slots reservation after entries growth succeeds.
+        unsafe { keel_rt_audit_oom_arm(1) }
+        let fail_slots = oom_map.try_reserve(32)
+        unsafe { keel_rt_audit_oom_disarm() }
+        match fail_slots {
+            Err(kind) => {
+                assert_msg(match kind { CollectionErrorKind.AllocationFailed => true, _ => false }, "expected AllocationFailed on slots OOM")
+            },
+            Ok(_) => { assert_msg(false, "expected slots OOM failure") },
+        }
+        assert_eq(oom_map.bucket_capacity(), 8)
+        assert_eq(oom_map.len(), 2)
+        assert_eq((oom_map.get(7) ?? { assert(false); return })[0], 70)
+        assert_eq((oom_map.get(8) ?? { assert(false); return })[0], 80)
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+}
+
+fn test_reserve_total_rejects_bucket_overflow_before_entries_growth() -> void {
+    let mut map = HashMap[i64, i64].with_capacity(1)
+    let entries_capacity = map.capacity()
+    let buckets_capacity = map.bucket_capacity()
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let result = map.try_reserve_total(9223372036854775807)
+    unsafe { keel_rt_audit_oom_disarm() }
+    match result {
+        Err(kind) => assert_msg(match kind { CollectionErrorKind.CapacityExceeded => true, _ => false }, "expected CapacityExceeded"),
+        Ok(_) => assert_msg(false, "expected oversized reservation to fail"),
+    }
+    assert_eq(map.capacity(), entries_capacity)
+    assert_eq(map.bucket_capacity(), buckets_capacity)
+}
+
 fn main() -> i64 {
     test_borrowed_value_preserved_across_shared_iteration()
     test_hole_patterns_and_mutation_consistency()
     test_large_traversal_non_quadratic()
     test_sort_with_holes_trap_and_oom()
     test_hashset_and_indexmap_delegation()
+    test_reserve_headroom_with_tombstones()
+    test_reserve_total_rejects_bucket_overflow_before_entries_growth()
     println("r14_map_shared_iteration PASS")
     return 0
 }
