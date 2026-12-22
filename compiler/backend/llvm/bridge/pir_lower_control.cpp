@@ -348,7 +348,10 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
         tag_val = builder_.CreateExtractValue(scrutinee.v, {0u});
     } else if (st && st->kind == CBPIR_TY_OPT && types_.is_niche_opt(scrutinee.type_id)) {
         auto* none = niche_is_none(builder_, types_, st->first, scrutinee.v, err);
-        if (!none) return false;
+        if (!none) {
+            if (err.empty()) err = "cbpir: niche_is_none failed for type_id=" + std::to_string(st->first);
+            return false;
+        }
         tag_val = builder_.CreateNot(none);
     } else if (st && st->kind == CBPIR_TY_OPT && types_.is_nullable_opt(scrutinee.type_id)) {
         llvm::Value* nullable_ptr =
@@ -1038,7 +1041,10 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         llvm::Value* present = nullptr;
         if (is_opt && types_.is_niche_opt(val.type_id)) {
             auto* none = niche_is_none(builder_, types_, vt->first, val.v, err);
-            if (!none) return false;
+            if (!none) {
+                if (err.empty()) err = "cbpir: niche_is_none failed for type_id=" + std::to_string(vt->first);
+                return false;
+            }
             present = builder_.CreateNot(none);
         } else if (is_opt && types_.is_nullable_opt(val.type_id)) {
             llvm::Value* nullable_ptr =
