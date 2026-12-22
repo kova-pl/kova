@@ -175,7 +175,13 @@ def _merge_missing(source: Path, destination: Path) -> None:
             target.mkdir(parents=True, exist_ok=True)
         elif not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, target)
+            temporary = target.with_suffix(target.suffix + ".tmp." + str(os.getpid()))
+            try:
+                shutil.copy2(path, temporary)
+                os.replace(temporary, target)
+            except BaseException:
+                temporary.unlink(missing_ok=True)
+                raise
 
 
 def _archive_directory(source: Path, archive: Path) -> None:

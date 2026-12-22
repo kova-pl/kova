@@ -1613,6 +1613,25 @@ class GhcrCacheTests(unittest.TestCase):
             self.assertEqual((destination / "nested" / "existing.txt").read_text(), "newer")
             self.assertEqual((destination / "nested" / "new.txt").read_text(), "seed")
 
+    def test_merge_missing_removes_partial_destination_after_copy_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            destination = root / "destination"
+            source.mkdir()
+            (source / "payload.bin").write_bytes(b"complete")
+
+            def partially_copy(_source, target):
+                target.write_bytes(b"partial")
+                raise OSError("copy failed")
+
+            with patch.object(helper.shutil, "copy2", side_effect=partially_copy):
+                with self.assertRaisesRegex(OSError, "copy failed"):
+                    helper._merge_missing(source, destination)
+
+            self.assertFalse((destination / "payload.bin").exists())
+            self.assertEqual(list(destination.glob("payload.bin.tmp.*")), [])
+
     def test_archive_directory_round_trips_with_tar_zstd(self):
         if shutil.which("tar") is None or shutil.which("zstd") is None:
             self.skipTest("tar and zstd are required for archive interoperability")
