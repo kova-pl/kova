@@ -935,6 +935,7 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
 endif()
 keel_add_runtime_test(mem_arena_obs)
 keel_add_runtime_test(debug)
+add_dependencies(kova kova_rt_debug_tests)
 
 add_executable(kova_pal_windows_env_tests tests/test_pal_windows_env.c)
 set_target_properties(kova_pal_windows_env_tests PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)

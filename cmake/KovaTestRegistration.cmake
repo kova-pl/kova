@@ -25,6 +25,7 @@ if(TARGET keel_llvm_bridge)
     add_test(NAME kova_llvm_bridge_worker_cache
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_bridge_worker_cache.py"
             "$<TARGET_FILE:kova_llvm_bridge_abi_tests>" "${_keel_public_exe}")
+    add_dependencies(kova kova_llvm_bridge_abi_tests)
 endif()
 
 set(_keel_bootstrap_dependency_test
