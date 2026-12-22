@@ -323,6 +323,9 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
 
     let args_out = DomainVec[u32].with_capacity(a_len + 1)
     defer args_out.destroy()
+    let same_type_arith = str_eq(bname, "builtin.checked_add") || str_eq(bname, "builtin.checked_sub") ||
+        str_eq(bname, "builtin.checked_mul") || str_eq(bname, "builtin.saturating_add") ||
+        str_eq(bname, "builtin.saturating_sub") || str_eq(bname, "builtin.saturating_mul")
     let mut cur_st = st
     let mut ai: i64 = 0
     while ai < a_len {
@@ -333,8 +336,18 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
             aexp = HIR_TID_BOOL
         }
         else if str_eq(bname, "ptr_store") && ai == 2 && has_targ { aexp = targ0 }
+        else if same_type_arith && ai == 1 && args_out.len() > 0 {
+            aexp = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
+        }
         let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, aexp)
         cur_st = next_st
+        if same_type_arith && ai == 1 && args_out.len() > 0 {
+            let first_ty = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
+            let second_ty = hir.exprs.index_get(hir_i64(ae)).type_id
+            if !hir.pool.types_compatible(first_ty, second_ty) {
+                hir.diags.error("E0202", arena.node(arg_ast).span, "arithmetic operands must have matching integer types")
+            }
+        }
         args_out.push(ae)
         ai += 1
     }
