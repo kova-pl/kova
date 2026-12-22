@@ -205,6 +205,15 @@ static void sync_wait_drop(keel_sl_sync_wait_t* sw) {
     }
 }
 
+static void copy_trap_message(char* dst, size_t capacity, const char* src) {
+    if (!dst || capacity == 0) return;
+    if (!src) src = "unknown trap";
+    size_t len = 0;
+    while (len + 1 < capacity && src[len] != '\0') ++len;
+    if (len > 0) memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
 typedef struct {
     keel_task_ctx_t* ctx;
     bool use_cancel;
@@ -602,11 +611,12 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         bool ok = keel_rt_isolate_call(entry_fn, &run_arg, block_on_proxy_decide, &decide_ctx,
                                        NULL, &trap_info);
         if (!ok) {
-            char* message = ctx->isolation.last_trap;
-            ctx->isolation.last_trap = NULL;
+            char message[KEEL_TRAP_MESSAGE_CAPACITY];
+            copy_trap_message(message, sizeof(message), trap_info.message);
             block_on_guard_cleanup(&guard, KEEL_CLEANUP_TRAP);
             keel_cleanup_pop(&guard_node);
-            keel_trap_rethrow_owned(&trap_info, message);
+            trap_info.message = message;
+            keel_trap_rethrow(&trap_info);
         }
     } else {
         (void)entry_fn(&run_arg);

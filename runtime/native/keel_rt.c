@@ -269,26 +269,19 @@ void keel_cleanup_pop(keel_cleanup_node_t* node) {
     keel_rt_fatal_trap("cleanup pop out of order");
 }
 
-const char* keel_rt_last_trap_message(void) {
-    const char* message = current_isolation_state()->last_trap;
-    return message ? message : "";
-}
+const char* keel_rt_last_trap_message(void) { return current_isolation_state()->last_trap; }
 
-static char* remember_trap_message(keel_isolation_state_t* state, const char* msg) {
+static void remember_trap_message(keel_isolation_state_t* state, const char* msg) {
     const char* text = msg ? msg : "unknown trap";
-    size_t size = strlen(text);
-    char* copy = (char*)malloc(size + 1);
-    if (!copy) keel_rt_fatal_trap("out of memory saving trap message");
-    memcpy(copy, text, size + 1);
-    char* previous = state->last_trap;
-    state->last_trap = copy;
-    return previous;
+    size_t size = 0;
+    while (size + 1 < sizeof(state->last_trap) && text[size]) ++size;
+    memmove(state->last_trap, text, size);
+    state->last_trap[size] = '\0';
 }
 
 void keel_trap_info_clear(keel_isolation_state_t* state) {
     if (!state) return;
-    free(state->last_trap);
-    state->last_trap = NULL;
+    state->last_trap[0] = '\0';
 }
 
 bool keel_trap_policy_active(void) { return current_isolation_state()->in_trap_handler; }
@@ -466,7 +459,7 @@ static keel_trap_decision_t decide_trap(keel_isolation_state_t* state,
     return info->holding_shared_lock ? KEEL_TRAP_DECISION_POISON_AND_ABORT : decision;
 }
 
-static void raise_trap_info(keel_trap_info_t info, char* owned_message) {
+static _Noreturn void raise_trap_info(keel_trap_info_t info) {
     keel_isolation_state_t* state = current_isolation_state();
     keel_fatal_trap_summary_t summary = {0};
     if (state->in_trap_handler || state->unwinding_trap) {
@@ -482,10 +475,8 @@ static void raise_trap_info(keel_trap_info_t info, char* owned_message) {
     uint64_t task_id = (uintptr_t)keel_carrier_bound();
     /* Policy may replace storage backing text. Save recovery data first,
        while still passing the full, untruncated message to the policy. */
-    char* previous_message = remember_trap_message(state, info.message);
+    remember_trap_message(state, info.message);
     keel_trap_decision_t decision = decide_trap(state, &info);
-    free(previous_message);
-    free(owned_message);
     keel_isolation_frame_t* target = state->isolation_top;
     bool recover = target && decision == KEEL_TRAP_DECISION_ISOLATE_TASK;
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
@@ -537,21 +528,12 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
 #elif defined(_MSC_VER)
     keel_trap_capture_pcs(&info, 0, (uintptr_t)_ReturnAddress());
 #endif
-    raise_trap_info(info, NULL);
+    raise_trap_info(info);
 }
 
 void keel_trap_rethrow(const keel_trap_info_t* info) {
     if (!info) keel_rt_fatal_trap("missing trap info for rethrow");
-    raise_trap_info(*info, NULL);
-}
-
-_Noreturn void keel_trap_rethrow_owned(const keel_trap_info_t* info, char* message) {
-    if (!info) {
-        free(message);
-        keel_rt_fatal_trap("missing trap info for rethrow");
-    }
-    raise_trap_info(*info, message);
-    __builtin_unreachable();
+    raise_trap_info(*info);
 }
 
 void keel_trap(const char* msg) { keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, msg); }
