@@ -1,3 +1,4 @@
+/* verify_cmd: cmake --build /tmp/build-686-macos --target kova && python3 scripts/run_std_units.py /tmp/build-686-macos/kova */
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_debug.h"
 #include "keel/runtime/rt_host_os.h"
