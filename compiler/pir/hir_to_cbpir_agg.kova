@@ -50,7 +50,8 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_FNPTR, CBPIR_TY_I64, CBPIR_TY_PTR,
     CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
     CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U128,
-    CBPIR_TY_UNKNOWN, CBPIR_TY_USIZE, CBPIR_TY_VOID, CBPIR_TYF_THREAD_BOUND,
+    CBPIR_TY_UNKNOWN, CBPIR_TY_USIZE, CBPIR_TY_VOID,
+    CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_EXPLICIT_TAG, CBPIR_TYF_THREAD_BOUND,
     CBPIR_UPD_ADD, CBPIR_UPD_AND, CBPIR_UPD_DIV, CBPIR_UPD_MUL, CBPIR_UPD_OR,
     CBPIR_UPD_REM, CBPIR_UPD_SHL, CBPIR_UPD_SHR, CBPIR_UPD_SUB, CBPIR_UPD_XOR,
     CBPIR_WRAP_SOME,
@@ -59,11 +60,43 @@ import stage1.pir.cbpir_format.{
 }
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
-import stage1.kova_layout.{NicheInfo, niche_none}
+import stage1.kova_layout.{NicheInfo, niche_none, niche_scalar_kind, NICHE_NONE, NICHE_ENUM, NICHE_STRUCT}
 import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, starts_with}
 
 pub fn h2c_option_niche_probe() -> NicheInfo {
     return niche_none()
+}
+
+fn h2c_niche_kind(ctx: H2cCtx, tid: u32, depth: i64) -> u16 {
+    if tid == CBPIR_NONE || depth > 64 || h2c_i64(tid) >= ctx.pool.types.len() { return NICHE_NONE }
+    let row = ctx.pool.types.index_get(h2c_i64(tid))
+    if row.kind == CBPIR_TY_OPT || (row.flags & CBPIR_TYF_EXPLICIT_TAG) != 0 { return NICHE_NONE }
+    let scalar = niche_scalar_kind(row.kind, row.flags)
+    if scalar == NICHE_ENUM {
+        return if row.extra_len > 0 && row.extra_len < 256 { scalar } else { NICHE_NONE }
+    }
+    if scalar != NICHE_NONE { return scalar }
+    if row.kind != CBPIR_TY_STRUCT ||
+       (row.flags & (CBPIR_TYF_PACKED | CBPIR_TYF_STRUCT_C | CBPIR_TYF_TRANSPARENT)) != 0 {
+        return NICHE_NONE
+    }
+    let name = ctx.pool.sym_text(row.name_sym)
+    let named_zero = ends_with(name, "NonZeroU32") || ends_with(name, "NonZeroU64") || ends_with(name, "NonNull")
+    let named_scope = ends_with(name, "ScopeRef")
+    let mut i: i64 = 0
+    while i < h2c_i64(row.extra_len) {
+        let field = ctx.pool.fields.index_get(h2c_i64(row.extra_start) + i)
+        let field_row = ctx.pool.types.index_get(h2c_i64(field.type_id))
+        if (named_scope && i == 1) || (named_zero && i == 0) {
+            if named_scope || field_row.kind == CBPIR_TY_U32 || field_row.kind == CBPIR_TY_U64 ||
+               field_row.kind == CBPIR_TY_PTR || field_row.kind == CBPIR_TY_PTR_MUT { return NICHE_STRUCT }
+        }
+        if !named_zero && !named_scope && h2c_niche_kind(ctx, field.type_id, depth + 1) != NICHE_NONE {
+            return NICHE_STRUCT
+        }
+        i += 1
+    }
+    return NICHE_NONE
 }
 
 // Token operator constants matching `compiler/kinds.kova` (zero dependency on kova_stage1 internals).
@@ -744,6 +777,22 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
             extra_len: extra_len,
         })?
         i += 1
+    }
+
+    // Option tag_bits is otherwise unused. Store the Pure Kova niche kind
+    // there so all backends share the same conservative eligibility decision.
+    let mut oi: i64 = 0
+    while oi < ctx.pool.types.len() {
+        let opt = ctx.pool.types.index_get(oi)
+        if opt.kind == CBPIR_TY_OPT {
+            let kind = h2c_niche_kind(ctx, opt.first, 0)
+            if kind != NICHE_NONE {
+                let mut updated = opt
+                updated.tag_bits = kind
+                ctx.pool.patch_type(h2c_u32(oi), updated)?
+            }
+        }
+        oi += 1
     }
 
     // Pass 3: Transitive affine/pinned propagation across composite types.
