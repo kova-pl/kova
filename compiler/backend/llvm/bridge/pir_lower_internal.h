@@ -113,6 +113,7 @@ public:
     const cbpir::CbpirType* raw_type(uint32_t type_id) const noexcept {
         return type_id < view_.type_count ? &view_.types[type_id] : nullptr;
     }
+    const cbpir::CbpirView& view() const noexcept { return view_; }
     std::string_view type_name(uint32_t type_id) const noexcept { const auto* t = raw_type(type_id); return t ? view_.sym_str(t->name_sym) : std::string_view{}; }
 
 private:

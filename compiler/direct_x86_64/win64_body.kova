@@ -394,6 +394,36 @@ fn wrap(b: Win64Body, dst: Win64Slot, kind: u32, v: Win64Slot) -> Result[void, D
     return Ok(void)
 }
 
+fn initialize_niche_defaults(b: Win64Body, dst: Win64Slot) -> Result[void, DirectError] {
+    let t = b.cur.type_row(dst.tid)?
+    if b.cur.niche_opt(dst.tid) {
+        wrap(b, dst, CBPIR_WRAP_NONE, Win64Slot { off: 0, tid: dst.tid, size: 0, signed: false })?
+        return Ok(void)
+    }
+    if t.kind == CBPIR_TY_ARRAY {
+        let el = b.cur.type_layout(t.first)?
+        let stride = align_up(el.size, el.align)
+        if stride > 0 {
+            for i in 0..(dst.size / stride) {
+                initialize_niche_defaults(b, Win64Slot { off: dst.off + i * stride, tid: t.first,
+                    size: el.size, signed: false })?
+            }
+        }
+        return Ok(void)
+    }
+    if t.kind != CBPIR_TY_STRUCT { return Ok(void) }
+    for i in 0..u32_to_i64(t.extra_len) {
+        let field = b.cur.struct_field_for_abi(dst.tid, i64_to_u32(i), CBPIR_NONE, DirectAbi.Win64)?
+        let child = Win64Slot { off: dst.off + field.offset, tid: field.type_id, size: field.size, signed: false }
+        if b.cur.niche_opt(field.type_id) {
+            wrap(b, child, CBPIR_WRAP_NONE, Win64Slot { off: 0, tid: field.type_id, size: 0, signed: false })?
+        } else if (b.cur.type_row(field.type_id)?).kind == CBPIR_TY_STRUCT || (b.cur.type_row(field.type_id)?).kind == CBPIR_TY_ARRAY {
+            initialize_niche_defaults(b, child)?
+        }
+    }
+    return Ok(void)
+}
+
 fn win64_emit_return(b: Win64Body, v: Win64Slot) -> Result[void, DirectError] {
     let c = b.code
     let sp = reg_rsp()
@@ -581,6 +611,7 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         if tagged { cur.parse_tagged_args(ins.op0, ins.op1, args)? }
         c.mov_ri64(a, 0)
         for i in 0..((dst.size + 7) / 8) { c.store_mem(a, sp, dst.off + i * 8, 8) }
+        initialize_niche_defaults(b, dst)?
         let count = if tagged { (args.len() - 1) / 2 } else { u32_to_i64(ins.op1) }
         for i in 0..count {
             let mut fi = i

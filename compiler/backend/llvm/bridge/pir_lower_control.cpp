@@ -69,7 +69,7 @@ llvm::Value* niche_is_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint
                                          ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT);
         const bool selected = named_field && zero_carrier;
         const bool child = ft && (ft->kind == CBPIR_TY_BOOL || ft->kind == CBPIR_TY_CHAR || ft->kind == CBPIR_TY_ENUM || ft->kind == CBPIR_TY_STRUCT);
-        if (!selected && !child) continue;
+        if (named_field ? !zero_carrier : !child) continue;
         llvm::SmallVector<unsigned, 2> path;
         if (field.custom_layout) path.push_back(0u);
         path.push_back(field.phys_index);

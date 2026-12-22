@@ -529,6 +529,7 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         let al = cur.type_layout(ins.type_id)?
         let slot = fctx.ra.alloc_slot(al.size, al.align)
         fctx.ra.zero_slot(fctx.code, slot, al.size)
+        initialize_niche_defaults(cur, unit, fctx, ins.type_id, slot)?
         let st = cur.type_row(ins.type_id)?
         if st.kind != CBPIR_TY_STRUCT {
             return Err(DirectError.Fallback("non-struct AGGREGATE"))
@@ -1410,6 +1411,43 @@ fn store_value(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, v: EvalVal
     let cv = coerce_val(cur, unit, fctx, v, tid)?
     fctx.ra.store_op_to_slot(fctx.code, cv.op, s, l.size, l.is_float)
     fctx.ra.release_op(cv.op)
+    return Ok(void)
+}
+
+fn initialize_niche_defaults(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
+                             tid: u32, s: i32) -> Result[void, DirectError] {
+    let t = cur.type_row(tid)?
+    if cur.niche_opt(tid) {
+        let none = wrap_value(cur, unit, fctx, tid, CBPIR_WRAP_NONE, empty_val())?
+        store_value(cur, unit, fctx, none, tid, s)?
+        return Ok(void)
+    }
+    if t.kind == CBPIR_TY_ARRAY {
+        let el = cur.type_layout(t.first)?
+        let stride = align_up(el.size, el.align)
+        if stride > 0 {
+            for i in 0..(cur.type_layout(tid)?.size / stride) {
+                initialize_niche_defaults(cur, unit, fctx, t.first,
+                    s + builtin.truncate[i32](i * stride))?
+            }
+        }
+        return Ok(void)
+    }
+    if t.kind != CBPIR_TY_STRUCT { return Ok(void) }
+    for i in 0..a64_u32_i64(t.extra_len) {
+        let field = cur.struct_field_by_index_or_name(tid, a64_i64_u32(i), CBPIR_NONE)?
+        if cur.niche_opt(field.type_id) {
+            let none = wrap_value(cur, unit, fctx, field.type_id, CBPIR_WRAP_NONE, empty_val())?
+            store_value(cur, unit, fctx, none, field.type_id,
+                s + builtin.truncate[i32](field.offset))?
+        } else {
+            let ft = cur.type_row(field.type_id)?
+            if ft.kind == CBPIR_TY_STRUCT || ft.kind == CBPIR_TY_ARRAY {
+                initialize_niche_defaults(cur, unit, fctx, field.type_id,
+                    s + builtin.truncate[i32](field.offset))?
+            }
+        }
+    }
     return Ok(void)
 }
 

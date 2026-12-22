@@ -153,10 +153,7 @@ bool PirTypeCache::is_nullable_opt(uint32_t type_id) const noexcept {
     return inner && (inner->kind == cbpir::CBPIR_TY_REF || inner->kind == cbpir::CBPIR_TY_DYN);
 }
 
-bool PirTypeCache::is_niche_opt(uint32_t type_id) const noexcept {
-    const auto* t = raw_type(type_id);
-    return t && t->kind == cbpir::CBPIR_TY_OPT && t->tag_bits >= 1u && t->tag_bits <= 5u;
-}
+bool PirTypeCache::is_niche_opt(uint32_t type_id) const noexcept { const auto* t = raw_type(type_id); return t && t->kind == cbpir::CBPIR_TY_OPT && t->tag_bits >= 1u && t->tag_bits <= 5u; }
 
 bool PirTypeCache::is_aggregate_for_sret(uint32_t type_id) const noexcept {
     const auto* t = raw_type(type_id);
