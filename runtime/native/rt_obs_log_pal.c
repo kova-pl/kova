@@ -23,12 +23,20 @@ typedef struct {
     uint32_t head, count;
     bool manual, stopping;
     keel_obs_log_record_t queue[KEEL_LOG_EXPORT_CAPACITY];
+    uint8_t *report_payload[KEEL_LOG_EXPORT_CAPACITY];
+    uint64_t report_length[KEEL_LOG_EXPORT_CAPACITY];
+    uint8_t *current_report;
+    uint64_t current_report_length;
 } log_state_t;
 
 _Static_assert(offsetof(log_state_t, sequence) == 8 && offsetof(log_state_t, dropped) == 16 &&
                offsetof(log_state_t, head) == 24 && offsetof(log_state_t, count) == 28 &&
                offsetof(log_state_t, manual) == 32 && offsetof(log_state_t, stopping) == 33 &&
-               offsetof(log_state_t, queue) == 40, "native log state layout");
+               offsetof(log_state_t, queue) == 40 &&
+               offsetof(log_state_t, report_payload) == 321576 &&
+               offsetof(log_state_t, report_length) == 322600 &&
+               offsetof(log_state_t, current_report) == 323624 &&
+               offsetof(log_state_t, current_report_length) == 323632, "native log state layout");
 static log_state_t state;
 static keel_os_thread_t worker;
 static bool worker_started;
@@ -43,16 +51,6 @@ void keel_obs_log_stop(void);
 void keel_obs_log_drain(char *line, keel_obs_log_record_t *scratch);
 
 void *keel_obs_log_pal_state(void) { return &state; }
-
-keel_obs_log_submit_t keel_obs_log_submit_report(keel_obs_log_record_t record, uint32_t limit,
-                                                 const uint8_t *payload, uint64_t payload_len) {
-    (void)payload;
-    (void)payload_len;
-    return keel_obs_log_submit(record, limit);
-}
-
-uint64_t keel_obs_log_report_len(void) { return 0; }
-uint8_t keel_obs_log_report_byte(uint64_t index) { (void)index; return 0; }
 
 uint32_t keel_obs_log_pal_site(void) {
     return atomic_load_explicit(&keel_carrier_hb128_current()->last_site_id, memory_order_relaxed);

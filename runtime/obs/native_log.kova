@@ -15,6 +15,10 @@ const MANUAL: i64 = 32
 const STOPPING: i64 = 33
 const QUEUE: i64 = 40
 const RECORD_BYTES: i64 = 2512
+const REPORT_POINTERS: i64 = 321576
+const REPORT_LENGTHS: i64 = 322600
+const CURRENT_REPORT: i64 = 323624
+const CURRENT_REPORT_LENGTH: i64 = CURRENT_REPORT + 8
 const MESSAGE: i64 = 72
 const FIELDS: i64 = 208
 const FIELD_BYTES: i64 = 288
@@ -88,6 +92,9 @@ extern "C" fn keel_utf8_validate(address: i64, length: usize) -> bool
 extern "C" fn strcpy(address: i64, literal: String) -> i64
 extern "C" fn strlen(address: i64) -> usize
 extern "C" fn strncmp(address: i64, literal: String, length: usize) -> i32
+extern "C" fn malloc(size: usize) -> usize
+extern "C" fn free(address: usize)
+extern "C" fn memcpy(destination: usize, source: usize, size: usize) -> usize
 
 extern "C" fn keel_obs_log_pal_flight(anchor: NativeLogAnchor)
 
@@ -122,7 +129,7 @@ fn pop(state: i64) -> NativeLogRecord {
 }
 
 @io
-pub fn native_log_submit(mut record: NativeLogRecord, limit: u32) -> NativeLogSubmission {
+fn native_log_submit_impl(mut record: NativeLogRecord, limit: u32, payload: i64, payload_len: u64) -> NativeLogSubmission {
     let envelope = unsafe { keel_obs_task_envelope_current() }
     let trace_hi = unsafe { ptr_load[u64](envelope, 2) }
     let trace_lo = unsafe { ptr_load[u64](envelope, 3) }
@@ -148,7 +155,17 @@ pub fn native_log_submit(mut record: NativeLogRecord, limit: u32) -> NativeLogSu
         let head = unsafe { ptr_load[u32](address + HEAD, 0) }
         depth = count + 1
         unsafe {
-            ptr_store[NativeLogRecord](queue_record(address, (head + count) % LOG_EXPORT_CAPACITY), 0, record)
+            let slot = (head + count) % LOG_EXPORT_CAPACITY
+            ptr_store[NativeLogRecord](queue_record(address, slot), 0, record)
+            let report_address = if payload_len > 0 {
+                let copy = unsafe { malloc(builtin.to[usize](payload_len)) }
+                if copy != 0 {
+                    unsafe { memcpy(copy, builtin.lossy_to[usize](payload), builtin.lossy_to[usize](payload_len)) }
+                }
+                copy
+            } else { 0 }
+            ptr_store[usize](address + REPORT_POINTERS + builtin.to[i64](slot) * 8, 0, report_address)
+            ptr_store[u64](address + REPORT_LENGTHS + builtin.to[i64](slot) * 8, 0, if report_address != 0 { payload_len } else { 0 })
             ptr_store[u32](address + COUNT, 0, depth)
             if depth == 1 && !ptr_load[bool](address + MANUAL, 0) { keel_obs_log_pal_notify() }
         }
@@ -160,14 +177,51 @@ pub fn native_log_submit(mut record: NativeLogRecord, limit: u32) -> NativeLogSu
 }
 
 @io
+pub fn native_log_submit(record: NativeLogRecord, limit: u32) -> NativeLogSubmission {
+    return native_log_submit_impl(record, limit, 0, 0)
+}
+
+@io
+pub fn native_log_submit_report(record: NativeLogRecord, limit: u32, payload: i64, payload_len: u64) -> NativeLogSubmission {
+    return native_log_submit_impl(record, limit, payload, payload_len)
+}
+
+@io
 pub fn native_log_poll() -> NativeLogRecord {
     let state = unsafe { keel_obs_log_pal_state() }
     if !try_claim(state) { return empty_record() }
     let address = builtin.lossy_to[i64](state)
     unsafe { ptr_store[bool](address + MANUAL, 0, true) }
+    let head = unsafe { ptr_load[u32](address + HEAD, 0) }
+    let previous = unsafe { ptr_load[usize](address + CURRENT_REPORT, 0) }
+    if previous != 0 { unsafe { free(previous) } }
+    let report = unsafe { ptr_load[usize](address + REPORT_POINTERS + builtin.to[i64](head) * 8, 0) }
+    let report_length = unsafe { ptr_load[u64](address + REPORT_LENGTHS + builtin.to[i64](head) * 8, 0) }
+    unsafe {
+        ptr_store[usize](address + CURRENT_REPORT, 0, report)
+        ptr_store[u64](address + CURRENT_REPORT_LENGTH, 0, report_length)
+        ptr_store[usize](address + REPORT_POINTERS + builtin.to[i64](head) * 8, 0, 0)
+        ptr_store[u64](address + REPORT_LENGTHS + builtin.to[i64](head) * 8, 0, 0)
+    }
     let record = pop(address)
     release(state)
     return record
+}
+
+@io
+pub fn native_log_report_len() -> u64 {
+    let state = unsafe { keel_obs_log_pal_state() }
+    return unsafe { ptr_load[u64](builtin.lossy_to[i64](state) + CURRENT_REPORT_LENGTH, 0) }
+}
+
+@io
+pub fn native_log_report_byte(index: u64) -> u8 {
+    let state = unsafe { keel_obs_log_pal_state() }
+    let address = builtin.lossy_to[i64](state)
+    let length = unsafe { ptr_load[u64](address + CURRENT_REPORT_LENGTH, 0) }
+    if index >= length { return 0 }
+    let report = unsafe { ptr_load[usize](address + CURRENT_REPORT, 0) }
+    return unsafe { ptr_load[u8](builtin.lossy_to[i64](report) + builtin.lossy_to[i64](index), 0) }
 }
 
 @io
