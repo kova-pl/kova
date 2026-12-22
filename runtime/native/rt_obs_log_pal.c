@@ -44,6 +44,16 @@ void keel_obs_log_drain(char *line, keel_obs_log_record_t *scratch);
 
 void *keel_obs_log_pal_state(void) { return &state; }
 
+keel_obs_log_submit_t keel_obs_log_submit_report(keel_obs_log_record_t record, uint32_t limit,
+                                                 const uint8_t *payload, uint64_t payload_len) {
+    (void)payload;
+    (void)payload_len;
+    return keel_obs_log_submit(record, limit);
+}
+
+uint64_t keel_obs_log_report_len(void) { return 0; }
+uint8_t keel_obs_log_report_byte(uint64_t index) { (void)index; return 0; }
+
 uint32_t keel_obs_log_pal_site(void) {
     return atomic_load_explicit(&keel_carrier_hb128_current()->last_site_id, memory_order_relaxed);
 }

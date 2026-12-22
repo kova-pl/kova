@@ -53,7 +53,11 @@ typedef struct {
 _Static_assert(sizeof(keel_obs_log_submit_t) == 72, "log submission ABI");
 
 keel_obs_log_submit_t keel_obs_log_submit(keel_obs_log_record_t record, uint32_t limit);
+keel_obs_log_submit_t keel_obs_log_submit_report(keel_obs_log_record_t record, uint32_t limit,
+                                                 const uint8_t *payload, uint64_t payload_len);
 keel_obs_log_record_t keel_obs_log_poll(void);
+uint64_t keel_obs_log_report_len(void);
+uint8_t keel_obs_log_report_byte(uint64_t index);
 void keel_obs_log_set_manual_polling(bool manual);
 uint64_t keel_obs_log_dropped(void);
 
