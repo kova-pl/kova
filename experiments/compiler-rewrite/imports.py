@@ -37,7 +37,7 @@ for operation in ("package_import_count", "package_import_at", "append_package_i
     program += block("fn " + operation + "(")
 program += """
 fn main() -> i64 {
-    let raw = unsafe { calloc(1, sizeof[ImportSubState]()) }
+    let raw = unsafe { calloc(1, builtin.size_of[ImportSubState]()) }
     let address = unsafe { ptr.from_addr[*mut ImportSubState](builtin.lossy_to[usize](raw)) }
     unsafe { *address = ImportSubState {
         lazy_imports: DomainVec[LazyImport].new(),

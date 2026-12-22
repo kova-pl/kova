@@ -103,7 +103,7 @@ fn inspect(v: []u8) -> i64 {
     unsafe { inspect_bytes(v.as_ptr(), v.len()) }
 }
 fn main() -> i64 {
-    assert_eq(sizeof[Packet](), 12)
+    assert_eq(builtin.size_of[Packet](), 12)
     let p = Packet { tag: 3, n: 30, tail: 9 }
     let q = unsafe { exchange_packet(p) }
     assert(q.tag == 3 && q.n == 42 && q.tail == 9)
