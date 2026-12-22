@@ -423,17 +423,24 @@ pub fn host_prelink_elf(target: String, output: String, args: DomainVec[String])
     return lil_bridge_link(cgu, 1, output, args, storage)
 }
 
-fn lil_append_inputs(args: DomainVec[String], libraries: String, format: String) {
+pub fn lil_append_inputs(args: DomainVec[String], libraries: String, format: String) -> Result[void, String] {
     let lines = domain_split(libraries, "\n")
     defer lines.drop()
     for line in lines {
-        let arg = if str_at(line, str_len(line) - 1) == 13 { lil_slice(line, 0, str_len(line) - 1) } else { line }
+        let arg = if str_len(line) > 0 && str_at(line, str_len(line) - 1) == 13 { lil_slice(line, 0, str_len(line) - 1) } else { line }
         if arg == "" { continue }
         if str_starts_with(arg, "-Wl,-rpath,") {
-            if format == "macos" { args.push("-rpath"); args.push(lil_tail(arg, 11)) }
-            else { args.push("--rpath=" + lil_tail(arg, 11)) }
+            let rpath = lil_tail(arg, 11)
+            if rpath == "" { return Err("empty linker rpath in `-Wl,-rpath,`") }
+            if format == "macos" || format == "darwin" {
+                args.push("-rpath")
+                args.push(rpath)
+            } else {
+                args.push("--rpath=" + rpath)
+            }
         } else { args.push(arg) }
     }
+    return Ok(void)
 }
 
 pub fn lil_linux_arch(target: LilTarget) -> String {
@@ -656,8 +663,11 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
         if options.self_link && !shared { args.push("-stack_size"); args.push("0x2000000") }
         if shared { args.push("-install_name"); args.push("@rpath/" + host_path_basename(output)) }
         if debug_dylib != "" {
-            args.push("-rpath")
-            args.push(host_path_dirname(debug_dylib))
+            let debug_dylib_dir = host_path_dirname(debug_dylib)
+            if debug_dylib_dir != "" {
+                args.push("-rpath")
+                args.push(debug_dylib_dir)
+            }
         }
     } else if format == "windows" {
         if !shared {
@@ -730,7 +740,7 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
         if format == "windows" { args.push("advapi32.lib") }
     }
     if compact { args.push(libs.compact) }
-    lil_append_inputs(args, options.libraries, format)
+    lil_append_inputs(args, options.libraries, format)?
     if options.self_link {
         let rsp = lil_backend_rsp(roots)
         if rsp == "" { return Err("self-link requires keel_backend_libs.rsp") }
@@ -777,7 +787,7 @@ fn lil_wasm_inputs(args: DomainVec[String], objects: DomainVec[String], options:
     if layered { args.push("--allow-undefined") }
     else { args.push("--export-if-defined=keel_fn_main") }
     for object in objects { args.push(object) }
-    lil_append_inputs(args, options.libraries, "wasm")
+    lil_append_inputs(args, options.libraries, "wasm")?
     if layered { return Ok(void) }
     let suffix = if target.kind == 2 { "_wasm32.a" } else { "_wasm64.a" }
     if target.kind == 2 && contains(target.triple, "wasip2") {
@@ -885,7 +895,7 @@ pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: Str
     defer lil_tick(backend, 3, start)
     if kind == 0 {
         for object in objects { args.push(object) }
-        lil_append_inputs(args, options.libraries, "")
+        lil_append_inputs(args, options.libraries, "")?
         return lil_archive(cgu, output, args, storage)
     }
     let retain_archive = kind == 1 && lil_retain_cgu_archive(options)
@@ -1013,30 +1023,69 @@ fn lil_symbol_tool(tool: String, fallback: String) -> String {
     return ""
 }
 
-pub fn lil_write_release_sidecar(executable: String) -> Result[void, String] {
-    let os = unsafe { keel_rt_host_os() }
-    if os == "macos" {
-        let dsymutil = lil_symbol_tool("dsymutil", "")
-        let strip = lil_symbol_tool("llvm-strip", "strip")
-        lil_symbol_command(dsymutil, [executable, "-o", executable + ".dSYM"])?
-        lil_symbol_command(strip, ["-S", executable, ""])?
-        kova_obs_index_header(executable, ".dSYM")
-        return Ok(void)
+pub fn lil_symbol_tool_path(path: String) -> String {
+    if str_starts_with(path, "-") { return "./" + path }
+    return path
+}
+
+pub fn lil_release_sidecar_commands(os: String, executable: String, first_args: DomainVec[String],
+                                    second_args: DomainVec[String]) -> Result[String, String] {
+    if executable == "" { return Err("release symbol sidecar requires a non-empty executable path") }
+    let safe_exec = lil_symbol_tool_path(executable)
+    if os == "macos" || os == "darwin" {
+        let sidecar = safe_exec + ".dSYM"
+        first_args.push("-o")
+        first_args.push(sidecar)
+        first_args.push(safe_exec)
+        second_args.push("-S")
+        second_args.push("--")
+        second_args.push(safe_exec)
+        return Ok(".dSYM")
     }
     if os == "linux" {
-        let objcopy = lil_symbol_tool("llvm-objcopy", "objcopy")
-        let sidecar = executable + ".debug"
-        lil_symbol_command(objcopy, ["--only-keep-debug", executable, sidecar])?
-        lil_symbol_command(objcopy, ["--strip-debug", "--add-gnu-debuglink=" + sidecar, executable])?
-        kova_obs_index_header(executable, ".debug")
-        return Ok(void)
+        let sidecar = safe_exec + ".debug"
+        first_args.push("--only-keep-debug")
+        first_args.push("--")
+        first_args.push(safe_exec)
+        first_args.push(sidecar)
+        second_args.push("--strip-debug")
+        second_args.push("--add-gnu-debuglink=" + sidecar)
+        second_args.push("--")
+        second_args.push(safe_exec)
+        return Ok(".debug")
     }
     return Err("release line-table sidecars require a Mach-O or ELF executable")
 }
 
-fn lil_symbol_command(tool: String, args: [3]String) -> Result[void, String] {
+pub fn lil_write_release_sidecar(executable: String) -> Result[void, String] {
+    let os = unsafe { keel_rt_host_os() }
+    let first_args = DomainVec[String].new()
+    defer first_args.drop()
+    let second_args = DomainVec[String].new()
+    defer second_args.drop()
+    let suffix = lil_release_sidecar_commands(os, executable, first_args, second_args)?
+    if os == "macos" || os == "darwin" {
+        let dsymutil = lil_symbol_tool("dsymutil", "")
+        let strip = lil_symbol_tool("llvm-strip", "strip")
+        lil_symbol_command(dsymutil, first_args)?
+        lil_symbol_command(strip, second_args)?
+        kova_obs_index_header(executable, suffix)
+        return Ok(void)
+    }
+    let objcopy = lil_symbol_tool("llvm-objcopy", "objcopy")
+    lil_symbol_command(objcopy, first_args)?
+    lil_symbol_command(objcopy, second_args)?
+    kova_obs_index_header(executable, suffix)
+    return Ok(void)
+}
+
+fn lil_symbol_command(tool: String, args: DomainVec[String]) -> Result[void, String] {
+    if tool == "" { return Err("required release symbol tool is unavailable") }
     let mut cmd = Cmd.new(tool) catch { return Err("required release symbol tool is unavailable") }
-    for i in 0..args.len() { if args[i] != "" { cmd = cmd.arg(args[i]) } }
+    for arg in args {
+        if arg == "" { return Err("empty release symbol tool argument") }
+        cmd = cmd.arg(arg)
+    }
     let status = cmd.status() catch { return Err("could not run release symbol tool " + tool) }
     if status != 0 { return Err("release symbol tool " + tool + " failed (exit " + i64_text(status) + ")") }
     return Ok(void)
