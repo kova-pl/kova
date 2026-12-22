@@ -258,6 +258,15 @@ static bool decode_hex(const char* text, uint8_t* bytes, size_t size) {
     return true;
 }
 
+static int set_csprng_fail_env(const char* value) {
+#if defined(_WIN32)
+    return _putenv_s("KEEL_CSPRNG_FAIL_TEST", value ? value : "");
+#else
+    return value ? setenv("KEEL_CSPRNG_FAIL_TEST", value, 1)
+                 : unsetenv("KEEL_CSPRNG_FAIL_TEST");
+#endif
+}
+
 static bool test_random(void) {
     uint8_t random1[64] = {0};
     uint8_t random2[64] = {0};
@@ -266,23 +275,36 @@ static bool test_random(void) {
                  memcmp(random1, random2, sizeof(random1)) != 0 && !all_bytes(random1, sizeof(random1), 0),
                  "OS random bytes") ||
         !require(keel_crypto_random_bytes(NULL, 0) == 0 &&
+                 keel_crypto_random_bytes(random1, 0) == 0 &&
                  keel_crypto_random_bytes(NULL, 1) == KEEL_CRYPTO_INVALID,
                  "random argument bounds")) return false;
-#if defined(_WIN32)
-    int enabled = _putenv_s("KEEL_CSPRNG_FAIL_TEST", "1");
-#else
-    int enabled = setenv("KEEL_CSPRNG_FAIL_TEST", "1", 1);
-#endif
-    if (!require(enabled == 0, "enable injected RNG failure")) return false;
+
+    if (!require(set_csprng_fail_env("0") == 0, "disable injected RNG failure")) return false;
+    memset(random1, 0, sizeof(random1));
+    int32_t disabled_status = keel_crypto_random_bytes(random1, sizeof(random1));
+    if (!require(disabled_status == 0 && !all_bytes(random1, sizeof(random1), 0),
+                 "KEEL_CSPRNG_FAIL_TEST=0 does not fail CSPRNG")) {
+        set_csprng_fail_env(NULL);
+        return false;
+    }
+
+    if (!require(set_csprng_fail_env("1") == 0, "enable injected RNG failure")) return false;
+    int32_t invalid_status = keel_crypto_random_bytes(NULL, 1);
     memset(random1, 0xff, sizeof(random1));
     int32_t status = keel_crypto_random_bytes(random1, sizeof(random1));
-#if defined(_WIN32)
-    int reset = _putenv_s("KEEL_CSPRNG_FAIL_TEST", "");
-#else
-    int reset = unsetenv("KEEL_CSPRNG_FAIL_TEST");
-#endif
-    return require(reset == 0 && status == KEEL_CRYPTO_SYSTEM && all_bytes(random1, sizeof(random1), 0),
+    int32_t zero_status = keel_crypto_random_bytes(NULL, 0);
+    int reset = set_csprng_fail_env(NULL);
+    if (!require(reset == 0 && invalid_status == KEEL_CRYPTO_INVALID,
+                 "invalid arguments stay KEEL_CRYPTO_INVALID under env")) return false;
+#if defined(KEEL_CSPRNG_FAULT_INJECTION) && KEEL_CSPRNG_FAULT_INJECTION
+    return require(status == KEEL_CRYPTO_SYSTEM && all_bytes(random1, sizeof(random1), 0) &&
+                   zero_status == KEEL_CRYPTO_SYSTEM,
                    "CSPRNG error propagates and clears output");
+#else
+    return require(status == 0 && !all_bytes(random1, sizeof(random1), 0) &&
+                   !all_bytes(random1, sizeof(random1), 0xff) && zero_status == 0,
+                   "production build ignores KEEL_CSPRNG_FAIL_TEST");
+#endif
 }
 
 static bool check_hkdf(const uint8_t* salt, size_t salt_len, const uint8_t* ikm, size_t ikm_len,

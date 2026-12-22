@@ -910,6 +910,14 @@ add_custom_command(
     VERBATIM)
 target_sources(kova_rt_http_tls_tests PRIVATE "${_keel_http_frame_object}")
 keel_add_runtime_test(os_crypto)
+keel_enable_csprng_fault_test(kova_rt_os_crypto_tests)
+add_executable(kova_rt_os_crypto_prod_tests tests/rt_c99/test_rt_os_crypto.c)
+set_target_properties(kova_rt_os_crypto_prod_tests PROPERTIES
+    C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
+keel_link_test_runtime(kova_rt_os_crypto_prod_tests)
+keel_enable_warnings(kova_rt_os_crypto_prod_tests)
+add_test(NAME kova_rt_os_crypto_prod_tests COMMAND kova_rt_os_crypto_prod_tests)
+add_dependencies(kova_rt_os_crypto_tests kova_rt_os_crypto_prod_tests)
 keel_add_runtime_test(core_mem)
 keel_add_runtime_test(arena_dma_reclaim)
 add_dependencies(kova_rt_arena_dma_reclaim_tests kova_rt_io_fs_tests)
@@ -936,6 +944,7 @@ add_test(NAME kova_pal_windows_env_tests COMMAND kova_pal_windows_env_tests)
 
 keel_add_runtime_test(collections)
 keel_add_runtime_test(obs_stub keel_rt_obs_stub)
+keel_enable_csprng_fault_test(kova_rt_obs_stub_tests)
 add_dependencies(kova_rt_obs_stub_tests kova_rt_mem_arena_obs_tests)
 if(UNIX)
     add_executable(kova_obs_log_export_tests runtime/obs/tests/log_export_test.c)
@@ -1134,6 +1143,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_pal_windows_env_tests
         kova_rt_collections_tests
         kova_obs_log_export_tests
+        kova_rt_os_crypto_tests
+        kova_rt_os_crypto_prod_tests
+        kova_rt_obs_stub_tests
         kova_m23_task_arena_tests
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
