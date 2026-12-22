@@ -852,7 +852,15 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                   (fctx.fn ? fctx.fn->getName().str() : "<unknown>");
             return false;
         }
-        record_ssa({builder_.CreateExtractValue(agg.v, {ins.op1}), ins.type_id, 0});
+        llvm::Value* extracted = builder_.CreateExtractValue(agg.v, {ins.op1});
+        const auto* result_type = types_.raw_type(ins.type_id);
+        if (result_type && result_type->kind == CBPIR_TY_BOOL &&
+            extracted->getType()->isIntegerTy() && !extracted->getType()->isIntegerTy(1)) {
+            PirVal coerced{};
+            if (!coerce_val(fctx, {extracted, ins.type_id, 0}, ins.type_id, coerced, err)) return false;
+            extracted = coerced.v;
+        }
+        record_ssa({extracted, ins.type_id, 0});
         return true;
     }
 
