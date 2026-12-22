@@ -1781,26 +1781,6 @@ static size_t fill_socket_send_buffer(int64_t fd) {
     }
 }
 
-typedef struct {
-    int64_t fd;
-    size_t target;
-    size_t received;
-} raw_drain_t;
-
-static void drain_raw_peer(void* arg) {
-    raw_drain_t* drain = arg;
-    char buf[16384];
-    while (drain->received < drain->target) {
-#ifdef _WIN32
-        const int64_t got = (int64_t)recv((SOCKET)drain->fd, buf, (int)sizeof(buf), 0);
-#else
-        const int64_t got = (int64_t)recv((int)drain->fd, buf, sizeof(buf), 0);
-#endif
-        if (got <= 0) return;
-        drain->received += (size_t)got;
-    }
-}
-
 static void test_plain_step_send_no_progress_deadline(void) {
     const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\n\r\n";
     const size_t head_len = sizeof(head) - 1;
@@ -1900,9 +1880,11 @@ static void test_plain_step_send_no_progress_deadline(void) {
             require(got > 0, "drain plaintext keep-alive socket filler");
             ka_filler_drained += (size_t)got;
         }
-        raw_drain_t drain = {ka_peers.server, (size_t)ka_first_total, ka_drained};
-        drain_raw_peer(&drain);
-        ka_drained = drain.received;
+        while (ka_drained < (size_t)ka_first_total) {
+            const int64_t got = raw_recv(ka_peers.server, drain_buf, sizeof(drain_buf));
+            if (got <= 0) break;
+            ka_drained += (size_t)got;
+        }
         sleep_us(1000);
     }
     require(stale_dl > 0, "plaintext keep-alive first send observed SOCKET_PENDING");
