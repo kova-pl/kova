@@ -1567,6 +1567,52 @@ class GhcrCacheTests(unittest.TestCase):
             ], None)])
             extract.assert_called_once_with(archive, destination, restore_prefix=None)
 
+    def test_restore_preserve_existing_merges_only_missing_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            download_dir = root / "download"
+            download_dir.mkdir()
+            archive = download_dir / "cache.tar.zst"
+            archive.write_bytes(b"archive")
+            destination = root / "dest"
+            (destination / "nested").mkdir(parents=True)
+            (destination / "nested" / "existing.txt").write_text("newer", encoding="utf-8")
+
+            class TemporaryDownload:
+                def __init__(self, path):
+                    self.path = path
+
+                def __enter__(self):
+                    self.path.mkdir(parents=True, exist_ok=True)
+                    return str(self.path)
+
+                def __exit__(self, exc_type, exc_value, traceback):
+                    return False
+
+            def run_oras(arguments, *, cwd=None):
+                return subprocess.CompletedProcess(["oras", *arguments], 0, "", "")
+
+            def extract(_archive, restored, *, restore_prefix):
+                (restored / "nested").mkdir()
+                (restored / "nested" / "existing.txt").write_text("older", encoding="utf-8")
+                (restored / "nested" / "new.txt").write_text("seed", encoding="utf-8")
+
+            with patch.object(helper.shutil, "which", return_value="oras"), \
+                    patch.object(
+                        helper.tempfile, "TemporaryDirectory",
+                        side_effect=[TemporaryDownload(download_dir), TemporaryDownload(root / "merge")],
+                    ), \
+                    patch.object(helper, "_run_oras", side_effect=run_oras), \
+                    patch.object(helper, "_extract_tar_zst", side_effect=extract):
+                code = helper.main([
+                    "ghcr-restore", "--tag", "key", "--target-dir", str(destination),
+                    "--preserve-existing",
+                ])
+
+            self.assertEqual(code, 0)
+            self.assertEqual((destination / "nested" / "existing.txt").read_text(), "newer")
+            self.assertEqual((destination / "nested" / "new.txt").read_text(), "seed")
+
     def test_archive_directory_round_trips_with_tar_zstd(self):
         if shutil.which("tar") is None or shutil.which("zstd") is None:
             self.skipTest("tar and zstd are required for archive interoperability")

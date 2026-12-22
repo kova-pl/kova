@@ -165,6 +165,19 @@ def _extract_tar_zst(archive: Path, destination: Path, *, restore_prefix: str | 
     )
 
 
+def _merge_missing(source: Path, destination: Path) -> None:
+    """Merge a restored tree without replacing entries already on disk."""
+    destination.mkdir(parents=True, exist_ok=True)
+    for path in sorted(source.rglob("*")):
+        relative = path.relative_to(source)
+        target = destination / relative
+        if path.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+
+
 def _archive_directory(source: Path, archive: Path) -> None:
     ensure_dir(source, "GHCR cache source directory")
     archive.parent.mkdir(parents=True, exist_ok=True)
@@ -194,7 +207,13 @@ def command_ghcr_restore(args: argparse.Namespace) -> int:
                 _ghcr_output(args.github_output, False)
                 return _ghcr_warn_or_raise("oras pull produced no .tar.zst archive", strict=args.strict)
             try:
-                _extract_tar_zst(archives[0], args.target_dir, restore_prefix=args.restore_prefix)
+                if args.preserve_existing:
+                    with tempfile.TemporaryDirectory(prefix="kova-ghcr-merge-") as merge_dir:
+                        restored = Path(merge_dir)
+                        _extract_tar_zst(archives[0], restored, restore_prefix=args.restore_prefix)
+                        _merge_missing(restored, args.target_dir)
+                else:
+                    _extract_tar_zst(archives[0], args.target_dir, restore_prefix=args.restore_prefix)
             except (OSError, subprocess.CalledProcessError, CacheError) as error:
                 _ghcr_output(args.github_output, False)
                 return _ghcr_warn_or_raise(str(error), strict=args.strict)
@@ -2014,6 +2033,7 @@ def build_parser() -> argparse.ArgumentParser:
     ghcr_restore.add_argument("--target-dir", type=Path, required=True)
     ghcr_restore.add_argument("--fallback-tag")
     ghcr_restore.add_argument("--restore-prefix")
+    ghcr_restore.add_argument("--preserve-existing", action="store_true")
     ghcr_restore.add_argument("--github-output", type=Path)
     ghcr_restore.add_argument("--strict", action="store_true")
 
