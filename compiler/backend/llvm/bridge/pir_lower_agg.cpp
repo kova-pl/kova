@@ -269,7 +269,12 @@ bool PirLowerer::emit_slice_len(FnCtx& fctx, const PirVal& val, PirVal& out, std
         auto* long_len = builder_.CreateExtractValue(val.v, {len_idx});
         auto* is_inline = builder_.CreateICmpULT(tag, llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 64u));
         auto* sel = builder_.CreateSelect(is_inline, short_len, long_len);
-        out = {builder_.CreateZExt(sel, i64_ty), CBPIR_NONE, 0};
+        auto* len64 = builder_.CreateZExt(sel, i64_ty);
+        if (!llvm::isa<llvm::ConstantInt>(len64)) {
+            auto* nonneg = builder_.CreateICmpSGE(len64, llvm::ConstantInt::get(i64_ty, 0));
+            builder_.CreateAssumption(nonneg);
+        }
+        out = {len64, CBPIR_NONE, 0};
         return true;
     }
     (void)fctx;
@@ -277,6 +282,10 @@ bool PirLowerer::emit_slice_len(FnCtx& fctx, const PirVal& val, PirVal& out, std
     if (val.v->getType()->isStructTy() && val.v->getType()->getStructNumElements() >= 2u) {
         auto* len = builder_.CreateExtractValue(val.v, {1u});
         if (len->getType() != i64_ty) len = builder_.CreateZExt(len, i64_ty);
+        if (!llvm::isa<llvm::ConstantInt>(len)) {
+            auto* nonneg = builder_.CreateICmpSGE(len, llvm::ConstantInt::get(i64_ty, 0));
+            builder_.CreateAssumption(nonneg);
+        }
         out = {len, CBPIR_NONE, 0};
         return true;
     }
@@ -550,7 +559,9 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
         if (!emit_slice_len(fctx, sv, len, err)) return false;
         CheckedIndex checked{};
         if (!prepare_index_bounds(ctx_, builder_, types_, idx, len.v, checked, err)) return false;
-        emit_trap_if(fctx, checked.oob, 2, "slice index out of bounds");
+        if ((ins.flags & CBPIR_FLAG_INBOUNDS) == 0u) {
+            emit_trap_if(fctx, checked.oob, 2, "slice index out of bounds");
+        }
         llvm::Value* widx = narrow_checked_index_to_word(builder_, checked.idx_cmp, types_.word_type());
         llvm::Value* base_ptr = nullptr;
         uint32_t elem_tid = ins.type_id;
@@ -1317,16 +1328,93 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         if (!emit_slice_len(fctx, sv, len, err)) return false;
         CheckedIndex checked{};
         if (!prepare_index_bounds(ctx_, builder_, types_, idx, len.v, checked, err)) return false;
-        emit_trap_if(fctx, checked.oob, 2, "slice index out of bounds");
+        if ((ins.flags & CBPIR_FLAG_INBOUNDS) == 0u) {
+            emit_trap_if(fctx, checked.oob, 2, "slice index out of bounds");
+        }
         llvm::Value* widx = narrow_checked_index_to_word(builder_, checked.idx_cmp, types_.word_type());
         llvm::Value* base_ptr = nullptr;
         llvm::Type* elem_ty = types_.get_type(ins.type_id, err);
         if (types_.is_text(sv.type_id)) {
-            PirPlace tmp = alloc_local(fctx, sv.type_id, err, "str.idx");
-            builder_.CreateAlignedStore(sv.v, tmp.ptr, llvm::Align(tmp.align));
-            auto* fn = get_runtime_fn("keel_str_value_address", types_.ptr_type(), {types_.ptr_type()});
-            base_ptr = builder_.CreateCall(fn, {tmp.ptr});
             elem_ty = llvm::Type::getInt8Ty(ctx_);
+            const unsigned meta_idx = config_.is_wasm32 ? 5u : 3u;
+            auto* tag = builder_.CreateExtractValue(sv.v, {meta_idx, 3u});
+            auto* is_inline = builder_.CreateICmpULT(
+                tag, llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 64u));
+
+            // Read SSO bytes from the already materialized value. The heap
+            // load is kept on a separate path because the overlaid SSO pointer
+            // fields are arbitrary byte data and must never be dereferenced.
+            auto* sso_bb = llvm::BasicBlock::Create(ctx_, "str.idx.sso", fctx.fn);
+            auto* heap_bb = llvm::BasicBlock::Create(ctx_, "str.idx.heap", fctx.fn);
+            auto* join_bb = llvm::BasicBlock::Create(ctx_, "str.idx.join", fctx.fn);
+            builder_.CreateCondBr(is_inline, sso_bb, heap_bb);
+
+            builder_.SetInsertPoint(sso_bb);
+            auto emit_sso_byte = [&](unsigned offset) -> llvm::Value* {
+                llvm::Value* word = nullptr;
+                unsigned shift = 0u;
+                if (config_.is_wasm32) {
+                    if (offset < 4u) {
+                        word = builder_.CreatePtrToInt(builder_.CreateExtractValue(sv.v, {0u}),
+                                                       llvm::Type::getInt32Ty(ctx_));
+                        shift = offset;
+                    } else if (offset < 8u) {
+                        word = builder_.CreateExtractValue(sv.v, {1u});
+                        shift = offset - 4u;
+                    } else if (offset < 12u) {
+                        word = builder_.CreatePtrToInt(builder_.CreateExtractValue(sv.v, {2u}),
+                                                       llvm::Type::getInt32Ty(ctx_));
+                        shift = offset - 8u;
+                    } else if (offset < 16u) {
+                        word = builder_.CreateExtractValue(sv.v, {3u});
+                        shift = offset - 12u;
+                    } else if (offset < 20u) {
+                        word = builder_.CreateExtractValue(sv.v, {4u});
+                        shift = offset - 16u;
+                    } else {
+                        return builder_.CreateExtractValue(sv.v, {5u, offset - 20u});
+                    }
+                } else if (offset < 8u) {
+                    word = builder_.CreatePtrToInt(builder_.CreateExtractValue(sv.v, {0u}),
+                                                   llvm::Type::getInt64Ty(ctx_));
+                    shift = offset;
+                } else if (offset < 16u) {
+                    word = builder_.CreatePtrToInt(builder_.CreateExtractValue(sv.v, {1u}),
+                                                   llvm::Type::getInt64Ty(ctx_));
+                    shift = offset - 8u;
+                } else if (offset < 20u) {
+                    word = builder_.CreateExtractValue(sv.v, {2u});
+                    shift = offset - 16u;
+                } else {
+                    return builder_.CreateExtractValue(sv.v, {3u, offset - 20u});
+                }
+                if (shift != 0u) {
+                    word = builder_.CreateLShr(word, llvm::ConstantInt::get(word->getType(), shift * 8u));
+                }
+                return builder_.CreateTrunc(word, llvm::Type::getInt8Ty(ctx_));
+            };
+            llvm::Value* sso_byte = emit_sso_byte(0u);
+            for (unsigned byte = 1u; byte < 23u; ++byte) {
+                auto* matches = builder_.CreateICmpEQ(
+                    widx, llvm::ConstantInt::get(widx->getType(), byte));
+                sso_byte = builder_.CreateSelect(matches, emit_sso_byte(byte), sso_byte);
+            }
+            auto* sso_done = builder_.GetInsertBlock();
+            builder_.CreateBr(join_bb);
+
+            builder_.SetInsertPoint(heap_bb);
+            auto* heap_ptr = builder_.CreateExtractValue(sv.v, {0u});
+            auto* heap_byte = builder_.CreateAlignedLoad(
+                elem_ty, builder_.CreateInBoundsGEP(elem_ty, heap_ptr, {widx}), llvm::Align(1));
+            auto* heap_done = builder_.GetInsertBlock();
+            builder_.CreateBr(join_bb);
+
+            builder_.SetInsertPoint(join_bb);
+            auto* byte_phi = builder_.CreatePHI(elem_ty, 2u);
+            byte_phi->addIncoming(sso_byte, sso_done);
+            byte_phi->addIncoming(heap_byte, heap_done);
+            record_ssa({byte_phi, ins.type_id, 0});
+            return true;
         } else {
             base_ptr = builder_.CreateExtractValue(sv.v, {0u});
             if (base_ptr->getType()->isIntegerTy()) {
