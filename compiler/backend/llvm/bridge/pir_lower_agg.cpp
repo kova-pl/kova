@@ -748,7 +748,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                     PirVal fv{};
                     if (!eval_val(fctx, view_.extra_u32[ins.op0 + i], fv, err)) return false;
                     if (!fv.v) continue;
-                    if (auto* c = llvm::dyn_cast<llvm::Constant>(fv.v); c && c->isNullValue()) continue;
                     auto* ep = builder_.CreateInBoundsGEP(
                         agg_ty, slot.ptr, {llvm::ConstantInt::get(i32_ty, 0), llvm::ConstantInt::get(i32_ty, i)});
                     const uint64_t falign = std::max<uint64_t>(
@@ -784,7 +783,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
             auto store_field = [&](const PirStructFieldInfo& f, llvm::Value* val) {
                 if (!val) return;
-                if (auto* c = llvm::dyn_cast<llvm::Constant>(val); c && c->isNullValue()) return;
                 llvm::SmallVector<llvm::Value*, 3> idx{llvm::ConstantInt::get(i32_ty, 0)};
                 if (f.custom_layout) idx.push_back(llvm::ConstantInt::get(i32_ty, 0));
                 idx.push_back(llvm::ConstantInt::get(i32_ty, f.phys_index));
