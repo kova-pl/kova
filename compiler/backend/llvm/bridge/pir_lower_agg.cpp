@@ -90,7 +90,6 @@ llvm::Value* make_niche_none(llvm::IRBuilder<>& builder, PirTypeCache& types, ui
     }
     return nullptr;
 }
-
 llvm::Value* make_default_value(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id, std::string& err, unsigned depth = 0u) {
     const auto* t = types.raw_type(type_id);
     if (depth > 64u || !t || types.is_void(type_id)) return nullptr;
@@ -608,11 +607,7 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
             auto* ptr_val = builder_.CreateAlignedLoad(types_.ptr_type(), base.ptr, llvm::Align(base.align));
             base = {ptr_val, bt->first, 1u};
         }
-        const auto* base_type = types_.raw_type(base.type_id);
-        if (!base_type || base_type->kind != CBPIR_TY_STRUCT) {
-            err = "cbpir: FIELD base is not a struct";
-            return false;
-        }
+        if (const auto* base_type = types_.raw_type(base.type_id); !base_type || base_type->kind != CBPIR_TY_STRUCT) { err = "cbpir: FIELD base is not a struct"; return false; }
         const auto* sinfo = types_.get_struct_fields(base.type_id, err);
         if (!sinfo) return false;
         const PirStructFieldInfo* fld = nullptr;
@@ -741,9 +736,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         }
         const bool large_agg = is_large_agg_type(agg_ty);
         const auto* aggregate_type = types_.raw_type(ins.type_id);
-        const auto* sinfo = (aggregate_type && aggregate_type->kind == CBPIR_TY_STRUCT)
-                                ? types_.get_struct_fields(ins.type_id, err)
-                                : nullptr;
+        const auto* sinfo = (aggregate_type && aggregate_type->kind == CBPIR_TY_STRUCT) ? types_.get_struct_fields(ins.type_id, err) : nullptr;
         if (!sinfo) {
             err.clear();
             if (large_agg) {
@@ -872,6 +865,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
     case CBPIR_OP_STRUCT_SPREAD: {
         std::vector<TaggedArg> targs;
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        if (const auto* spread_type = types_.raw_type(ins.type_id); !spread_type || spread_type->kind != CBPIR_TY_STRUCT) { err = "cbpir: STRUCT_SPREAD type is not a struct"; return false; }
         const auto* sinfo = types_.get_struct_fields(ins.type_id, err);
         if (!sinfo) return false;
         llvm::Type* sty = types_.get_type(ins.type_id, err);
@@ -997,11 +991,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 struct_tid = base.type_id;
             }
         }
-        const auto* struct_type = types_.raw_type(struct_tid);
-        if (!struct_type || struct_type->kind != CBPIR_TY_STRUCT) {
-            err = "cbpir: FIELD base is not a struct";
-            return false;
-        }
+        if (const auto* struct_type = types_.raw_type(struct_tid); !struct_type || struct_type->kind != CBPIR_TY_STRUCT) { err = "cbpir: FIELD base is not a struct"; return false; }
         const auto* sinfo = types_.get_struct_fields(struct_tid, err);
         if (!sinfo) return false;
         const PirStructFieldInfo* fld = nullptr;
