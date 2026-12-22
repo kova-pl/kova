@@ -67,7 +67,7 @@ pub fn driver_option_schema() -> DomainVec[DriverOptionSchema] {
         "--compiler", "--base-ref", "--governance-base", "--governance-evidence", "--internal-agent-test-diagnostics",
         "--diagnostic-page", "--explain-trace", "--compiler-dev", "--dev-cache-max-bytes", "--emit-ir-diff", "--libc", "--emit-cbpir",
         "--emit-mgr-graph", "--freestanding-archive", "--opt", "-D"] {
-        schema.push(DriverOptionSchema { name: name, kind: DriverOptionKind.Value, cmd_mask: CMD_ALL })
+        schema.push(DriverOptionSchema { name: name, kind: DriverOptionKind.Value, cmd_mask: driver_option_schema_cmd_mask(name) })
     }
     for name in ["--syntax-only", "--warn-serial-suspend", "--json", "--dump-ast", "--dump-ir", "--emit-llvm", "--emit-bmeta",
         "--emit-sema-json", "--hot-reload", "--release", "--emit-obj", "--export-only", "--wasm-debug", "--wasm-trace",
@@ -75,7 +75,7 @@ pub fn driver_option_schema() -> DomainVec[DriverOptionSchema] {
         "--shrink", "--doc", "--workspace", "--all-targets", "--watch", "--watch-once", "--batch", "--daemon", "--timings",
         "--time-report", "--verify-llvm", "--hotpatch", "--emit-layout-asserts", "--ci-governance", "--ack-all", "--update-wire-ratchet", "--top-unknowns",
         "--help", "-h", "--affected", "--verify-rts"] {
-        schema.push(DriverOptionSchema { name: name, kind: DriverOptionKind.Flag, cmd_mask: CMD_ALL })
+        schema.push(DriverOptionSchema { name: name, kind: DriverOptionKind.Flag, cmd_mask: driver_option_schema_cmd_mask(name) })
     }
     return schema
 }
@@ -136,6 +136,7 @@ pub struct DriverCommandPlan {
     pub json_diagnostics: bool,
     pub syntax_only: bool,
     pub args_start: i64,
+    pub session: CompileSession,
 }
 
 pub fn driver_plan_new(argc: i64) -> DriverCommandPlan {
@@ -143,7 +144,8 @@ pub fn driver_plan_new(argc: i64) -> DriverCommandPlan {
         options: DomainVec[DriverOption].new(), program_args: DomainVec[String].new(),
         test_args: DomainVec[String].new(),
         diagnostics: DomainVec[DriverDiagnostic].new(), output: "a.out", output_specified: false,
-        opt_level: -1, json_diagnostics: false, syntax_only: false, args_start: argc }
+        opt_level: -1, json_diagnostics: false, syntax_only: false, args_start: argc,
+        session: compile_session_new("", "", "") }
 }
 
 pub fn driver_plan_destroy(plan: DriverCommandPlan) {
@@ -202,6 +204,10 @@ pub fn driver_test_program_args(plan: DriverCommandPlan) -> DomainVec[String] {
 
 fn driver_bad(plan: DriverCommandPlan, at: i64, message: String) {
     plan.diagnostics.push(DriverDiagnostic { code: "CLI0001", message: message, argument: at })
+}
+
+fn driver_bad_code(plan: DriverCommandPlan, code: String, at: i64, message: String) {
+    plan.diagnostics.push(DriverDiagnostic { code: code, message: message, argument: at })
 }
 
 pub fn driver_unsigned(value: String) -> Option[u64] {
@@ -289,6 +295,34 @@ fn driver_option_allowed(command: String, name: String) -> bool {
     if name == "--all-targets" || name == "--watch" || name == "--watch-once" || name == "--watch-cycles" ||
         name == "--ci-governance" || name == "--base-ref" || name == "--governance-base" || name == "--governance-evidence" { return command == "check" }
     return driver_option_schema_kind(name).is_some()
+}
+
+fn driver_option_schema_cmd_mask(name: String) -> u64 {
+    if name == "--backend" || name == "--obs" || name == "--sanitize" { return CMD_COMPILE }
+    if name == "--daemon" { return CMD_COMPILE }
+    if name == "--internal-agent-test-diagnostics" || name == "--seed" || name == "--sim" { return CMD_TEST }
+    if name == "--diagnostic-page" || name == "--explain-trace" { return CMD_CHECK }
+    if name == "--emit-obj" || name == "--emit-depfile" || name == "--export-only" { return CMD_BUILD }
+    if name == "--probe" { return CMD_RUN | CMD_TEST }
+    if name == "--shared" { return CMD_BUILD | CMD_CHECK }
+    return CMD_ALL
+}
+
+fn driver_command_cmd_mask(command: String) -> u64 {
+    if command == "check" { return CMD_CHECK }
+    if command == "build" { return CMD_BUILD }
+    if command == "run" { return CMD_RUN }
+    if command == "test" { return CMD_TEST }
+    return CMD_ALL
+}
+
+fn driver_allowed_subcommands(mask: u64) -> String {
+    if mask == CMD_CHECK { return "check" }
+    if mask == CMD_BUILD { return "build" }
+    if mask == (CMD_RUN | CMD_TEST) { return "run, test" }
+    if mask == (CMD_BUILD | CMD_CHECK) { return "check, build" }
+    if mask == CMD_COMPILE { return "check, build, run, test" }
+    return "the active command"
 }
 
 fn driver_valid_value(command: String, name: String, value: String) -> bool {
@@ -568,6 +602,10 @@ pub fn driver_parse_cli(argv: DomainVec[String]) -> DriverCommandPlan {
                     i += 1; value = argv.index_get(i)
                 }
             } else if !driver_flag_option(name) || equal >= 0 { driver_bad(plan, at, "unknown option: " + arg); break }
+            let schema_mask = driver_option_schema_cmd_mask(name)
+            if (schema_mask & driver_command_cmd_mask(plan.command)) == 0 {
+                driver_bad_code(plan, "CLI0002", at, name + " is unavailable for " + plan.command + "; allowed subcommands: " + driver_allowed_subcommands(schema_mask))
+            }
             if !driver_option_allowed(plan.command, name) { driver_bad(plan, at, name + " is invalid for " + plan.command) }
             if !driver_valid_value(plan.command, name, value) {
                 let message = if name == "--seed" { "invalid test argument `" + arg + "`" }
