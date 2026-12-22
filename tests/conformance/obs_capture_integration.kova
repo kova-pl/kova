@@ -87,7 +87,7 @@ fn verify_pred_vm_and_plan_precheck() -> bool {
         }
     }
 
-    let manifest = Vec[ManifestScalarSiteSpec].create()
+    let mut manifest = Vec[ManifestScalarSiteSpec].new()
     manifest.push(ManifestScalarSiteSpec {
         site_id: 1001,
         site_name: "rt.channel.send_wait_ns",
@@ -196,20 +196,30 @@ fn verify_g1_g2_g3_and_breaker_open() -> bool {
     rt = retire_watch_next_bundle_quiescent(rt, false, builtin.lossy_to[u32](1))
     let held_pending = rt.kernel.retirement_pending
     let reclaimed_early = rt.kernel.pages_reclaimed
-    rt = retire_watch_next_bundle_quiescent(rt, true, builtin.lossy_to[u32](0))
-    let cleared_pending = rt.kernel.retirement_pending
-    let reclaimed_quiescent = rt.kernel.pages_reclaimed
-    let rem_units = rt.shard0.remaining_attempt_units
 
-    let export_env = poll_watch_next_export(rt)
-    if held_pending != (builtin.lossy_to[u8](1)) ||
+    // Poll while the writer is still live. The returned runtime must retain the
+    // session so the completion path can finish it and reclaim pages safely.
+    let export_result = poll_watch_next_export(rt)
+    let export_env = export_result.envelope
+    let mut rt_after_export = export_result.runtime
+    let retained_writer = rt_after_export.controller.in_flight_writers
+    rt_after_export = retire_watch_next_bundle_quiescent(
+        rt_after_export, true, builtin.lossy_to[u32](0),
+    )
+    let cleared_pending = rt_after_export.kernel.retirement_pending
+    let reclaimed_quiescent = rt_after_export.kernel.pages_reclaimed
+    let rem_units = rt_after_export.shard0.remaining_attempt_units
+    if retained_writer != 1 ||
+    held_pending != (builtin.lossy_to[u8](1)) ||
     reclaimed_early != (builtin.lossy_to[u8](0)) ||
     cleared_pending != (builtin.lossy_to[u8](0)) ||
     reclaimed_quiescent != (builtin.lossy_to[u8](1)) ||
     rem_units != (builtin.lossy_to[u64](8)) ||
     !contains(export_env.diagnosis_hypothesis_note, "root_cause_not_proven_by_single_hit") {
+        rt_after_export.destroy()
         return false
     }
+    rt_after_export.destroy()
 
     // 5. Breaker-open tripwire when eval_cost_ns exceeds budget (50 ns).
     let mut rt_brk = open_and_arm_watch_next_bundle(
@@ -222,8 +232,12 @@ fn verify_g1_g2_g3_and_breaker_open() -> bool {
     )
     let gen2 = rt_brk.controller.session_generation
     rt_brk = step_watch_next_candidate(rt_brk, 0, gen2, 2100, 900, 1, builtin.lossy_to[u64](120), false)
-    let brk_env = poll_watch_next_export(rt_brk)
-    return brk_env.breaker_degraded && result_status_name(brk_env.status) == "partial"
+    let brk_result = poll_watch_next_export(rt_brk)
+    let brk_env = brk_result.envelope
+    let mut brk_runtime = brk_result.runtime
+    let ok = brk_env.breaker_degraded && result_status_name(brk_env.status) == "partial"
+    brk_runtime.destroy()
+    return ok
 }
 
 @test("kov-397 scalar predicate vm verifier and manifest plan precheck")
