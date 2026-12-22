@@ -198,5 +198,110 @@ class LintTemplateStringsTests(CliTest):
         self.assertEqual(w0102[0]["line"], 8, w0102[0])
 
 
+    def test_in_hole_diagnostics_preserve_finding_id_and_source_lints(self):
+        path = self.source(
+            "template_in_hole.kova",
+            """
+            fn ticket_a() -> i64 { return 1 }
+            fn ticket_b() -> i64 { return 2 }
+
+            fn render(ok: bool, s: String) -> String {
+                let first = f"prefix {s + ""} mid {if ok { let unused_h = 1; ticket_a(); "a" } else { "b" }}"
+                let multi = f"a={ticket_a()} b={ticket_b()}"
+                let empty_if = f"empty={if ok {} else {}}"
+                let tail_before = 1
+                return first + multi + empty_if
+            }
+            """,
+        )
+        initial = self.lint(path, "--no-baseline")
+        self.assertEqual(initial["errors"], [], initial)
+
+        w0102 = [w for w in initial["warnings"] if w["code"] == "W0102" and "unused_h" in w.get("snippet", "")]
+        self.assertEqual(len(w0102), 1, initial)
+        self.assertEqual(w0102[0]["symbol"], "render")
+        self.assertNotIn("tail_before", w0102[0].get("ast_subject_key", ""))
+
+        w1105 = [w for w in initial["warnings"] if w["code"] == "W1105"]
+        self.assertTrue(w1105, initial)
+        self.assertEqual(w1105[0]["symbol"], "render")
+
+        # Edit unrelated template prose and statements after the template.
+        self.source(
+            "template_in_hole.kova",
+            """
+            fn ticket_a() -> i64 { return 1 }
+            fn ticket_b() -> i64 { return 2 }
+
+            fn render(ok: bool, s: String) -> String {
+                let first = f"changed-prose {s + ""} changed-mid {if ok { let unused_h = 1; ticket_a(); "a" } else { "b" }}"
+                let multi = f"alpha={ticket_a()} beta={ticket_b()}"
+                let empty_if = f"changed-empty={if ok {} else {}}"
+                let tail_after_edit = 2
+                return first + multi + empty_if
+            }
+            """,
+        )
+        updated = self.lint(path, "--no-baseline")
+        self.assertEqual(updated["errors"], [], updated)
+        w0102_after = [w for w in updated["warnings"] if w["code"] == "W0102" and "unused_h" in w.get("snippet", "")]
+        self.assertEqual(len(w0102_after), 1, updated)
+        self.assertEqual(w0102_after[0]["finding_id"], w0102[0]["finding_id"])
+
+    def test_template_hole_triple_quoted_strings_preserve_symbol_ranges(self):
+        tq = '"' * 3
+        src = (
+            "fn render() -> String {\n"
+            + f'    let single = f"x={{{tq}a "}}" b{tq}}} end"\n'
+            + f'    let multi = f"x={{{tq}line1\n}}\nline3{tq}}} end"\n'
+            + "    return single + multi\n"
+            + "}\n"
+            + "\n"
+            + "@allow(W0102)\n"
+            + "fn after_triple() -> i64 {\n"
+            + "    let unused_triple = 3\n"
+            + "    return 0\n"
+            + "}\n"
+        )
+        path = self.write("template_triple.kova", src)
+        report = self.lint(path, "--no-baseline")
+        self.assertEqual(report["errors"], [], report)
+        w0102 = [w for w in report["warnings"] if w["code"] == "W0102"]
+        self.assertEqual(len(w0102), 1, report)
+        self.assertEqual(w0102[0]["symbol"], "after_triple")
+        w1205 = [w for w in report["warnings"] if w["code"] == "W1205"]
+        self.assertEqual(len(w1205), 1, report)
+        expected_offset = len(src[:src.index("@allow(W0102)")].encode("utf-8"))
+        self.assertEqual(w1205[0]["offset"], expected_offset)
+
+    def test_lone_backtick_and_unclosed_format_spec_recover(self):
+        cases = (
+            ("lone_backtick", "    let c = `x\n"),
+            ("unclosed_format_spec", '    let s = f"{x:spec"; fn inline_after() -> i64 { return 0 }\n'),
+        )
+        for name, broken_line in cases:
+            with self.subTest(case=name):
+                src = (
+                    "fn broken(x: i64) -> i64 {\n"
+                    + broken_line
+                    + "    return x\n"
+                    + "}\n"
+                    + "\n"
+                    + "@allow(W0102)\n"
+                    + "fn visible_after() -> i64 {\n"
+                    + "    return 0\n"
+                    + "}\n"
+                )
+                path = self.work / f"{name}.kova"
+                path.write_bytes(src.encode("utf-8"))
+                report = self.lint(path, "--no-baseline", status=1)
+                self.assertTrue(report["errors"], report)
+                w1205 = [w for w in report["warnings"] if w["code"] == "W1205"]
+                self.assertEqual(len(w1205), 1, report)
+                expected_offset = len(src[:src.index("@allow(W0102)")].encode("utf-8"))
+                self.assertEqual(w1205[0]["offset"], expected_offset)
+                self.assertEqual(w1205[0]["line"], 6)
+                self.assertEqual(w1205[0]["col"], 1)
+
 if __name__ == "__main__":
     unittest.main()
