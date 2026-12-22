@@ -2337,12 +2337,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP OR (_keel_compiler_only AND NOT KOVA_BOOTSTRAP
     set(_keel_seed_context_sources
         "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_context_compat.c"
         "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_hooks/kova_sl_arm_comutex_uninterruptible.c"
-        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_hooks/kova_sl_arm_semaphore_uninterruptible.c"
-        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_hooks/keel_tcp_close.c"
-        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_hooks/keel_bytes_data.c"
-        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_hooks/keel_bytes_len.c"
-        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_hooks/keel_bytes_capacity.c"
-        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_hooks/keel_bytes_commit.c")
+        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_hooks/kova_sl_arm_semaphore_uninterruptible.c")
     add_library(keel_seed_context_compat STATIC ${_keel_seed_context_sources})
     set_target_properties(keel_seed_context_compat PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
     target_include_directories(keel_seed_context_compat PRIVATE runtime/abi/include)
