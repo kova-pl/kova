@@ -32,7 +32,9 @@ OUTPUT_NAME = "tables.kova"
 # Frozen v1 binary identifier: changing it requires regenerating tables.kova.
 BLOB_MAGIC = b"KOV" + b"ARU16"
 BLOB_FORMAT = 1
-HEX_CHUNK = 4096
+# Keep literals below the parser token limit and use four-way grouping to keep
+# the generated constant below the bootstrap evaluator's depth limit.
+HEX_CHUNK = 2048
 ENUM_PROPERTIES = (
     ("General_Category", 1, "general_categories", "Cn"),
     ("Script", 2, "scripts", "Unknown"),
@@ -184,15 +186,19 @@ def _property_aliases_for(aliases: object, name: str) -> tuple[str, ...]:
 def _hex_const(name: str, payload: bytes) -> list[str]:
     encoded = payload.hex()
     chunks = [encoded[index : index + HEX_CHUNK] for index in range(0, len(encoded), HEX_CHUNK)]
-
-    def concat(parts: list[str]) -> str:
-        # Keep intermediate comptime string allocation bounded as the table grows.
-        if len(parts) <= 4:
-            return " +\n    ".join(f'"{part}"' for part in parts)
-        mid = len(parts) // 2
-        return f"({concat(parts[:mid])}) +\n    ({concat(parts[mid:])})"
-
-    return [f"const {name}: String = (", f"    {concat(chunks or [''])}", ")", ""]
+    lines = [f"const {name}_PARTS: [{len(chunks)}]String = ["]
+    lines.extend(f'    "{part}",' for part in chunks or [""])
+    lines.extend([
+        "]",
+        "",
+        f"fn {name.lower()}() -> String {{",
+        "    let mut output = \"\"",
+        f"    for part in {name}_PARTS {{ output = output + part }}",
+        "    return output",
+        "}",
+        "",
+    ])
+    return lines
 
 
 def _emit_name_table(
@@ -364,8 +370,8 @@ def generate(result: object, digest: str) -> str:
             "",
             "fn data_byte(offset: i64) -> i64 {",
             "    let index = offset * 2",
-            "    if index < 0 || index + 1 >= DATA.len() { return 0 }",
-            "    let base = string_base(DATA)",
+            "    if index < 0 || index + 1 >= data().len() { return 0 }",
+            "    let base = string_base(data())",
             "    let high = builtin.to[i64](unsafe { ptr_load[u8](base, index) })",
             "    let low = builtin.to[i64](unsafe { ptr_load[u8](base, index + 1) })",
             "    return (hex_digit(high) << 4) | hex_digit(low)",
@@ -381,7 +387,7 @@ def generate(result: object, digest: str) -> str:
             "}",
             "",
             "fn data_format_ok() -> bool {",
-            "    if DATA.len() != " + str(len(blob) * 2) + " { return false }",
+            "    if data().len() != " + str(len(blob) * 2) + " { return false }",
             "    return data_byte(0) == 75 && data_byte(1) == 79 && data_byte(2) == 86 &&",
             "    data_byte(3) == 65 && data_byte(4) == 82 && data_byte(5) == 85 &&",
             "    data_byte(6) == 49 && data_byte(7) == 54 &&",
