@@ -9,6 +9,7 @@ import std.task.{TaskMgr, monotonic_now_ns}
 import std.time.{Deadline}
 import std.text.scan.{byte_slice}
 
+
 fn endpoints(host: String) -> Result[void, NetErr] {
     let mut listener = TcpListener.bind(host, 0)?
     defer listener.close()
@@ -26,6 +27,7 @@ fn endpoints(host: String) -> Result[void, NetErr] {
         assert(ipv6.scope_id() == 0)
     }
     let conn = HttpKeepAliveConn.from_stream(accepted)
+    defer conn.close()
     let Some(remote) = conn.peer_addr() else { return Err(NetErr.IoFailed) }
     assert(remote.eq(local))
     return Ok(void)
@@ -66,12 +68,7 @@ fn exchange() -> Result[void, HttpErr] {
         assert(server.serve_with_shutdown(shutdown, workers, limits, PeerHandler {}).is_ok())
     }).is_ok())
     assert(client.send("GET / HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.1\r\nConnection: close\r\n\r\n").is_ok())
-    let mut reply = ""
-    while true {
-        let block = client.recv_bounded(ByteSize.b(4096)) catch error { return Err(HttpErr.Network(error)) }
-        if block == "" { break }
-        reply = reply + block
-    }
+    let reply = client.recv_bounded(ByteSize.b(4096)) catch error { return Err(HttpErr.Network(error)) }
     let end = Deadline.at_ns(monotonic_now_ns() + 4000000000)
     shutdown.signal(end)
     assert(runner.join(end))
@@ -81,5 +78,5 @@ fn exchange() -> Result[void, HttpErr] {
 
 @test("managed HTTP handler sees the socket peer regardless of forwarded headers")
 fn test_handler() {
-    assert(exchange().is_ok())
+    assert_msg(exchange().is_ok(), "managed handler exchange")
 }
