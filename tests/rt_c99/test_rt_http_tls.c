@@ -1869,7 +1869,7 @@ static void test_plain_step_send_no_progress_deadline(void) {
 
     const char ka_first[] = "FIRST-KA:";
     const size_t ka_first_head = sizeof(ka_first) - 1;
-    const size_t ka_first_body = 256 * 1024;
+    const size_t ka_first_body = body_size;
     const int64_t ka_first_total = (int64_t)(ka_first_head + ka_first_body);
     int64_t ka_sent = 0;
     int64_t ka_fd = -1;
