@@ -211,8 +211,8 @@ def command_ghcr_save(args: argparse.Namespace) -> int:
         for tag in tags:
             result = _run_oras([
                 "push", f"{args.repo}:{sanitize_oci_tag(tag)}",
-                f"{archive}:{GHCR_MEDIA_TYPE}",
-            ])
+                f"{archive.name}:{GHCR_MEDIA_TYPE}",
+            ], cwd=archive.parent)
             if result.returncode != 0:
                 return _ghcr_warn_or_raise(_ghcr_failure(result), strict=args.strict)
         return 0
