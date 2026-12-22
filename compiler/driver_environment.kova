@@ -1,0 +1,111 @@
+//! Shared environment reads and test subprocess compatibility helpers.
+package kova_stage1
+
+import runtime_abi
+import daemon_protocol
+import host_platform
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.process.{env_get}
+import std.text.{copy_string, starts_with}
+
+extern "C" fn keel_rt_host_setenv(name: String, value: String) -> i32
+extern "C" fn keel_rt_host_unsetenv(name: String) -> i32
+extern "C" fn keel_rt_host_getenv(name: String, found: *mut i64) -> String
+
+extern "C" fn keel_rt_host_setenv(name: String, value: String) -> i32
+extern "C" fn keel_rt_host_unsetenv(name: String) -> i32
+extern "C" fn keel_rt_host_getenv(name: String, found: *mut i64) -> String
+
+fn driver_env_get(name: String) -> Option[String] {
+    if host_os() != "windows" { return env_get(name) }
+    let mut slot = DomainBytes.try_with_capacity(8) catch { return None }
+    defer slot.drop()
+    let found = unsafe { builtin.ptr_cast[*mut i64](slot.as_mut_ptr()) }
+    let value = unsafe { keel_rt_host_getenv(name, found) }
+    return if unsafe { *found } != 0 { Some(value) } else { None }
+}
+
+fn driver_env_write(name: String, value: Option[String]) -> bool {
+    return match value {
+        Some(text) => unsafe { keel_rt_host_setenv(name, text) } == 0,
+        None => unsafe { keel_rt_host_unsetenv(name) } == 0,
+    }
+}
+
+struct DriverSavedEnv { name: String, value: Option[String], }
+
+fn driver_env_set(saved: DomainVec[DriverSavedEnv], name: String, value: String) -> Result[void, String] {
+    saved.push(DriverSavedEnv { name: name, value: driver_env_get(name) })
+    if !driver_env_write(name, Some(value)) { return Err("cannot set " + name) }
+    return Ok(void)
+}
+
+fn driver_env_set_compat(saved: DomainVec[DriverSavedEnv], suffix: String, value: String) -> Result[void, String] {
+    driver_env_set(saved, "KOVA_" + suffix, value)?
+    return Ok(void)
+}
+
+fn driver_env_restore(saved: DomainVec[DriverSavedEnv]) {
+    let mut i = saved.len()
+    while i > 0 { i -= 1; let entry = saved.index_get(i); let _restored = driver_env_write(entry.name, entry.value) }
+    saved.drop()
+}
+
+fn daemon_env_get(name: String) -> Option[String] {
+    if host_os() != "windows" { return env_get(name) }
+    let mut slot = DomainBytes.try_with_capacity(8) catch { return None }
+    defer slot.drop()
+    let found = unsafe { builtin.ptr_cast[*mut i64](slot.as_mut_ptr()) }
+    let value = unsafe { keel_rt_host_getenv(name, found) }
+    return if unsafe { *found } != 0 { Some(value) } else { None }
+}
+
+fn daemon_env_write(name: String, value: Option[String]) -> bool {
+    return match value {
+        Some(text) => unsafe { keel_rt_host_setenv(name, text) } == 0,
+        None => unsafe { keel_rt_host_unsetenv(name) } == 0,
+    }
+}
+
+fn daemon_env_excluded_for_client(key: String) -> bool {
+    return key == "KOVA_DAEMON" || key == "KOVA_DAEMON_SOCK" ||
+        key == "KOVA_DAEMON_STRICT" || key == "KOVA_DAEMON_IDLE_SECS"
+}
+
+fn daemon_read_c_env_entry(entry: i64) -> Option[DaemonEnvPair] {
+    let mut eq: i64 = -1
+    let mut i: i64 = 0
+    while true {
+        let byte = builtin.to[i64](unsafe { ptr_load[u8](entry, i) })
+        if byte == 0 { break }
+        if byte == 61 && eq < 0 { eq = i }
+        i += 1
+    }
+    if eq <= 0 { return None }
+    let kb = buf_new()
+    let vb = buf_new()
+    defer { unsafe { keel_buf_free(kb); keel_buf_free(vb) } }
+    let mut j: i64 = 0
+    while j < eq { buf_push_byte(kb, builtin.to[i64](unsafe { ptr_load[u8](entry, j) })); j += 1 }
+    j = eq + 1
+    while j < i { buf_push_byte(vb, builtin.to[i64](unsafe { ptr_load[u8](entry, j) })); j += 1 }
+    return Some(DaemonEnvPair { key: copy_string(buf_as_str(kb)), value: copy_string(buf_as_str(vb)) })
+}
+
+fn daemon_snapshot_environ(exclude_daemon_ctrl: bool) -> DomainVec[DaemonEnvPair] {
+    let out = DomainVec[DaemonEnvPair].new()
+    let envp = unsafe { keel_rt_host_environ() }
+    if envp == 0 { return out }
+    let mut idx: i64 = 0
+    while true {
+        let entry = unsafe { ptr_load[i64](envp, idx) }
+        if entry == 0 { break }
+        idx += 1
+        let Some(pair) = daemon_read_c_env_entry(entry) else { continue }
+        if exclude_daemon_ctrl && daemon_env_excluded_for_client(pair.key) { continue }
+        out.push(pair)
+    }
+    return out
+}

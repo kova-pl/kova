@@ -125,6 +125,7 @@ struct QbuildBackendConfig {
     cache_root: String, target_triple: String, opt_level: i64, sanitizer: u32,
     codegen_mode: String, obs_mode: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
+    env: BackendEnvOptions,
 }
 
 struct QbuildDiscoveredPkg { pkg_name: String, file_ids: DomainVec[u32], imports: DomainVec[String], }
@@ -202,7 +203,7 @@ fn qbuild_write_file_bytes(path: String, data: DomainBytes) -> Result[void, Stri
 // ── Per-Package Parallel LLVM Lowering & BuildCas `.o` Cache ──────────────────
 
 fn qbuild_direct_mode(cfg: QbuildBackendConfig) -> DirectMode {
-    return direct_resolve_mode(cfg.direct_backend, unsafe { keel_env_get("KOVA_DEBUG_BACKEND") })
+    return direct_resolve_mode(cfg.direct_backend, cfg.env.debug_backend)
 }
 
 fn qbuild_direct_tag(cfg: QbuildBackendConfig) -> String {
@@ -356,7 +357,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
     let want_split_dwarf = qbuild_want_split_dwarf(cfg)
     let direct_mode = qbuild_direct_mode(cfg)
     let legacy_spawn = str_eq(cfg.coro_mode, "stackless")
-    let direct_trace = unsafe { keel_env_get("KOVA_DIRECT_TRACE") } == "1" || unsafe { keel_env_get("KOVA_CGU_TIMINGS") } == "1"
+    let direct_trace = cfg.env.direct_trace
     if direct_mode != DirectMode.Off && (!want_split_dwarf || direct_mode == DirectMode.DirectStrict) {
         let eff_triple = qbuild_resolve_direct_triple(cfg.target_triple)
         if cfg.opt_level != 0 || cfg.sanitizer != 0 ||
@@ -484,7 +485,7 @@ fn qbuild_resolve_cgu_options(cfg: QbuildBackendConfig, defined_fns: i64) -> (Cb
     cgu_opts.release_nonlto = cfg.opt_level >= 2 && !cfg.self_link && !cfg.release_symbols && !cfg.shared && !cfg.export_only
     cgu_opts.balance_bodies = cgu_opts.optimize && cgu_opts.release_nonlto
     cgu_opts.shared_library = cfg.shared
-    let env_cgus = unsafe { keel_env_get("KOVA_CGU_COUNT") }
+    let env_cgus = if cfg.env.cgu_count > 0 { i64_text(cfg.env.cgu_count) } else { "" }
     let mut eff_max_cgus: i64 = 0
     if str_eq(env_cgus, "1") {
         eff_max_cgus = 1
@@ -717,7 +718,7 @@ fn qbuild_compute_topo_order(db: QueryDb) -> Result[DomainVec[u32], String] {
     return Err(msg)
 }
 
-fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Result[QbuildGraphInfo, String] {
+fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, session: CompileSession) -> Result[QbuildGraphInfo, String] {
     let scan_start = kova_obs_phase_begin(1, 1)
     defer kova_obs_phase_end(1, scan_start)
     let target_input = if str_eq(input, "") { "." } else { input }
@@ -741,7 +742,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
     let scanned_pkg_dirs = DomainMap[String, bool].with_capacity(16); defer scanned_pkg_dirs.destroy()
     let import_file_map = DomainMap[String, String].with_capacity(16); defer import_file_map.destroy()
     let file_pkg_map = DomainMap[String, String].with_capacity(16); defer file_pkg_map.destroy()
-    let std_prune_enabled = !str_eq(roots.std_dir, "") && unsafe { keel_env_get("KOVA_STD_PRUNE") } != "0"
+    let std_prune_enabled = !str_eq(roots.std_dir, "") && session.opts.std_prune
     let std_demand = StdDemandState.new(roots.std_dir, include_tests); defer std_demand.destroy()
     queue.push(entry_abs); let _ = visited.insert(entry_abs, true)
     let discovered = DomainVec[QbuildDiscoveredPkg].with_capacity(8); defer qbuild_destroy_discovered(discovered)
@@ -2133,6 +2134,19 @@ fn qbuild_test_program_args(plan: DriverCommandPlan) -> DomainVec[String] {
     return driver_test_program_args(plan)
 }
 
+fn qbuild_output_path(plan: DriverCommandPlan) -> String {
+    let raw = if plan.output_specified { driver_output_path(plan) } else { "a.out" }
+    if plan.session.cwd != "" && raw != "" && !path_is_abs(raw) {
+        return scan_path_join(plan.session.cwd, raw)
+    }
+    return raw
+}
+
+fn qbuild_resolved_output(plan: DriverCommandPlan, output: String) -> String {
+    if output != "" { return output }
+    return qbuild_output_path(plan)
+}
+
 pub fn kova_query_build_eligible(plan: DriverCommandPlan) -> bool {
     if plan.command != "build" && plan.command != "run" && plan.command != "check" && plan.command != "test" { return false }
     if plan.action == "help" { return false }
@@ -2310,7 +2324,10 @@ fn qbuild_wire_json(hir: TypedHir, pkg: String) -> String {
 }
 
 fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
-    let target = if plan.inputs.len() > 0 { plan.inputs.index_get(0) } else { "." }
+    let target_raw = if plan.inputs.len() > 0 { plan.inputs.index_get(0) } else { "." }
+    let target = if plan.session.cwd != "" && !path_is_abs(target_raw) {
+        scan_path_join(plan.session.cwd, target_raw)
+    } else { target_raw }
     let metadata = driver_has_option(plan, "--emit-bmeta")
     let inspect = plan.action == "wire-shape"
     let input = if inspect { qbuild_wire_input(target) catch err { return qbuild_err(err) } } else { target }
@@ -2318,8 +2335,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let lock_check = qbuild_validate_project_lock(roots.project_root)
     roots.destroy()
     lock_check catch error { return qbuild_err(error) }
-    let emit_cbpir_path = driver_option(plan, "--emit-cbpir") ?? { "" }
-    let target_triple = driver_option(plan, "--target") ?? { "" }
+    let emit_cbpir_raw = driver_option(plan, "--emit-cbpir") ?? { "" }
+    let emit_cbpir_path = if emit_cbpir_raw != "" && plan.session.cwd != "" && !path_is_abs(emit_cbpir_raw) {
+        scan_path_join(plan.session.cwd, emit_cbpir_raw)
+    } else { emit_cbpir_raw }
+    let target_triple = driver_option(plan, "--target") ?? { plan.session.target_triple }
     let global_cache_override = driver_option(plan, "--global-cache-dir") ?? { "" }
     let obs_mode = driver_option(plan, "--obs") ?? { "lite" }
     let sanitizer_str = driver_option(plan, "--sanitize") ?? { "" }
@@ -2352,7 +2372,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let libc_mode = driver_option(plan, "--libc") ?? { "" }
 
     let cas_root = if no_cache { "" } else { build_cas_global_root(global_cache_override, host_os()) }
-    let output_early = if plan.output_specified { plan.output } else { "a.out" }
+    let output_early = qbuild_resolved_output(plan, if plan.output_specified { driver_output_path(plan) } else { "" })
     let is_wasm_target = str_starts_with(target_triple, "wasm")
     let link_kind_early: u32 = if emit_obj { 0 } else if is_wasm_target { if shared { 4 } else { 3 } } else if shared { 2 } else { 1 }
     let codegen_mode = (if driver_has_option(plan, "--release") { "release" } else { "debug" }) +
@@ -2363,6 +2383,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         obs_mode: obs_mode, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
+        env: plan.session.opts,
     }
     // Top-level No-op Fastpath: before graph discovery, `.exports`/`.bpir` hydration, or CBPIR validation,
     // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
@@ -2403,7 +2424,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     }
 
     let db = QueryDb.new(); defer db.destroy()
-    let graph = qbuild_discover_graph(db, input, compiler_exe) catch err_msg { return qbuild_err(err_msg) }
+    let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session) catch err_msg { return qbuild_err(err_msg) }
     defer graph.destroy()
 
     // Semantic JSON needs the typed HIR even when the package cache has a
@@ -2475,6 +2496,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         obs_mode: obs_mode, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: fallback_obj_dir,
+        env: plan.session.opts,
     }
     let mut cfg_alloc = SystemAllocator.create()
     let cfg_lay = Layout { size: builtin.size_of[QbuildBackendConfig](), align: builtin.align_of[QbuildBackendConfig]() }

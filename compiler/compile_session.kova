@@ -1,0 +1,88 @@
+//! Immutable compiler invocation state shared by the driver and backend.
+package kova_stage1
+
+import std.process.{env_get}
+import daemon_protocol
+import stage1.storage.vec.{DomainVec}
+
+extern "C" fn keel_os_cwd() -> String
+
+pub struct BackendEnvOptions {
+    pub debug_backend: String,
+    pub direct_trace: bool,
+    pub cgu_count: i64,
+    pub std_prune: bool,
+}
+
+pub struct CompileSession {
+    pub cwd: String,
+    pub sysroot: String,
+    pub target_triple: String,
+    pub opts: BackendEnvOptions,
+}
+
+pub fn backend_env_options_default() -> BackendEnvOptions {
+    return BackendEnvOptions {
+        debug_backend: "",
+        direct_trace: false,
+        cgu_count: 0,
+        std_prune: true,
+    }
+}
+
+pub fn compile_session_new(cwd: String, sysroot: String, target_triple: String) -> CompileSession {
+    return CompileSession {
+        cwd: cwd,
+        sysroot: sysroot,
+        target_triple: target_triple,
+        opts: backend_env_options_default(),
+    }
+}
+
+fn session_env(name: String) -> String {
+    return env_get(name) ?? { "" }
+}
+
+fn session_cwd() -> String {
+    let cwd = unsafe { keel_os_cwd() }
+    if cwd != "" { return cwd }
+    return session_env("PWD")
+}
+
+fn session_request_env(name: String, request_env: DomainVec[DaemonEnvPair], has_request_env: bool) -> String {
+    let mut i = request_env.len()
+    while i > 0 {
+        i -= 1
+        let pair = request_env.index_get(i)
+        if pair.key == name { return pair.value }
+    }
+    if has_request_env { return "" }
+    return session_env(name)
+}
+
+pub fn compile_session_from_plan_with_env(plan: DriverCommandPlan,
+                                          request_env: DomainVec[DaemonEnvPair],
+                                          has_request_env: bool) -> CompileSession {
+    defer request_env.drop()
+    let target = driver_option(plan, "--target") ?? { session_request_env("KOVA_TARGET", request_env, has_request_env) }
+    let sysroot = session_request_env("KOVA_STD_SYSROOT", request_env, has_request_env)
+    let mut opts = backend_env_options_default()
+    opts.debug_backend = session_request_env("KOVA_DEBUG_BACKEND", request_env, has_request_env)
+    opts.direct_trace = session_request_env("KOVA_DIRECT_TRACE", request_env, has_request_env) == "1" || session_request_env("KOVA_CGU_TIMINGS", request_env, has_request_env) == "1"
+    let cgu_text = session_request_env("KOVA_CGU_COUNT", request_env, has_request_env)
+    if cgu_text != "" && cgu_text != "auto" {
+        opts.cgu_count = builtin.lossy_to[i64](driver_unsigned(cgu_text) ?? 0)
+    }
+    opts.std_prune = session_request_env("KOVA_STD_PRUNE", request_env, has_request_env) != "0"
+    if let Some(value) = driver_option(plan, "--backend") { opts.debug_backend = value }
+    return CompileSession {
+        cwd: session_cwd(),
+        sysroot: sysroot,
+        target_triple: target,
+        opts: opts,
+    }
+}
+
+pub fn compile_session_from_plan(plan: DriverCommandPlan) -> CompileSession {
+    return compile_session_from_plan_with_env(plan, DomainVec[DaemonEnvPair].new(), false)
+}
