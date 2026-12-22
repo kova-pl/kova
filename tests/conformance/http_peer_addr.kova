@@ -48,7 +48,7 @@ struct PeerHandler {}
 impl HttpPeerHandler for PeerHandler {
     fn handle(self, move req: HttpRequest, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
         let Some(remote) = req.peer_addr() else { return Err(HttpErr.Malformed) }
-        assert(remote.port() != 0)
+        if remote.port() == 0 { return Err(HttpErr.InvalidPort) }
         return Ok(HttpResponse.ok("ok"))
     }
 }
@@ -63,20 +63,43 @@ fn exchange() -> Result[void, HttpErr] {
     defer runner.destroy()
     let workers = TaskMgr.isolated(1, 2)
     defer workers.destroy()
-    assert(runner.spawn(move || {
+    runner.spawn(move || {
         let limits = HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
-        assert(server.serve_with_shutdown(shutdown, workers, limits, PeerHandler {}).is_ok())
-    }).is_ok())
-    assert(client.send("GET / HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.1\r\nConnection: close\r\n\r\n").is_ok())
+        let _ = server.serve_with_shutdown(shutdown, workers, limits, PeerHandler {})
+    }) catch { return Err(HttpErr.Canceled) }
+    client.send("GET / HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.1\r\nConnection: close\r\n\r\n") catch error { return Err(HttpErr.Network(error)) }
     let reply = client.recv_bounded(ByteSize.b(4096)) catch error { return Err(HttpErr.Network(error)) }
     let end = Deadline.at_ns(monotonic_now_ns() + 4000000000)
     shutdown.signal(end)
-    assert(runner.join(end))
-    assert(byte_slice(reply, 0, 13) == "HTTP/1.1 200 ")
+    if !runner.join(end) { return Err(HttpErr.Timeout) }
+    if byte_slice(reply, 0, 13) != "HTTP/1.1 200 " { return Err(HttpErr.Malformed) }
     return Ok(void)
+}
+
+fn http_error_text(error: HttpErr) -> String {
+    return match error {
+        HttpErr.Malformed => "HttpErr.Malformed",
+        HttpErr.Incomplete => "HttpErr.Incomplete",
+        HttpErr.TrailingData => "HttpErr.TrailingData",
+        HttpErr.UnsupportedTransferEncoding => "HttpErr.UnsupportedTransferEncoding",
+        HttpErr.MessageTooLarge => "HttpErr.MessageTooLarge",
+        HttpErr.OutOfMemory => "HttpErr.OutOfMemory",
+        HttpErr.InvalidPort => "HttpErr.InvalidPort",
+        HttpErr.Network(_) => "HttpErr.Network",
+        HttpErr.Timeout => "HttpErr.Timeout",
+        HttpErr.Canceled => "HttpErr.Canceled",
+        HttpErr.Tls(_) => "HttpErr.Tls",
+    }
 }
 
 @test("managed HTTP handler sees the socket peer regardless of forwarded headers")
 fn test_handler() {
-    assert_msg(exchange().is_ok(), "managed handler exchange")
+    let result = exchange()
+    match result {
+        Ok(_) => {},
+        Err(error) => {
+            println(http_error_text(error))
+            assert_msg(false, http_error_text(error))
+        },
+    }
 }
