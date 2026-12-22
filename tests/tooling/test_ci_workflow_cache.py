@@ -235,7 +235,7 @@ class WorkflowCacheTests(unittest.TestCase):
         }, set(push["paths"]))
         self.assertEqual(workflow["concurrency"], {
             "group": "ci-cache-warm-${{ github.ref }}",
-            "cancel-in-progress": True,
+            "cancel-in-progress": False,
         })
         permission_rank = {"none": 0, "read": 1, "write": 2}
         for permission, required_level in ci["permissions"].items():
@@ -686,7 +686,8 @@ class WorkflowCacheTests(unittest.TestCase):
                 variable = "$env:STAGE1_COMPILER" if platform == "windows-x64" else "$STAGE1_COMPILER"
                 self.assertIn(f"-DKEEL_PREBUILT_STAGE1_COMPILER={variable}", build["run"])
                 self.assertIn("stage1_exe=$STAGE1_EXE", summary["run"])
-                self.assertIn("'HIT' || 'MISS'", summary["env"]["STAGE1_EXE"])
+                self.assertIn("HIT (exact)", summary["env"]["STAGE1_EXE"])
+                self.assertIn("HIT (fallback)", summary["env"]["STAGE1_EXE"])
                 self.assertIn("ci_cache_helper.py restore --layer stage1-exe", verify["run"])
                 self.assertIn("--github-output", verify["run"])
                 self.assertIn("steps.cache-stage1-seed-exe.outputs.hit == 'true'", verify["env"]["CACHE_KEY"])
