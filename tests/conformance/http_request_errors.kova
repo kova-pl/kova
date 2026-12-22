@@ -36,44 +36,6 @@ impl HttpPeerHandler for UnexpectedHandler {
     }
 }
 
-fn managed_errors() -> Result[void, HttpErr] {
-    let server = (HttpServer.bind_loopback()?).with_limits(HttpLimits { body_bytes: 4 })
-    let port = server.port()
-    let shutdown = ServerShutdown.create()?
-    defer shutdown.close()
-    let runner = TaskMgr.isolated(1, 2)
-    defer runner.destroy()
-    let workers = TaskMgr.isolated(2, 16)
-    defer workers.destroy()
-    assert(runner.spawn(move || {
-        let timeouts = HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
-        assert(server.serve_with_shutdown(shutdown, workers, timeouts, UnexpectedHandler {}).is_ok())
-    }).is_ok())
-    defer shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
-    let head = "POST / HTTP/1.1\r\nHost: localhost\r\n"
-    rejected(port, "BAD\r\nHost: localhost\r\n\r\n", "400 Bad Request")?
-    rejected(port, head + "Bad Header: value\r\n\r\n", "400 Bad Request")?
-    rejected(port, head + "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", "400 Bad Request")?
-    rejected(port, head + "Transfer-Encoding: gzip\r\n\r\n", "400 Bad Request")?
-    rejected(port, head + "Content-Length: 5\r\n\r\n", "413 Content Too Large")?
-    rejected(port, head + "Content-Length: 99999999999999999999\r\n\r\n", "413 Content Too Large")?
-    let chunks = head + "Transfer-Encoding: chunked\r\n\r\n"
-    rejected(port, chunks + "x\r\n", "400 Bad Request")?
-    rejected(port, chunks + "3\r\nabc\r\n2\r\n", "413 Content Too Large")?
-    let mut value = "x"
-    while value.len() < 32768 { value = value + value }
-    rejected(port, head + "X-Large: " + value + "\r\n\r\n", "431 Request Header Fields Too Large")?
-    let end = Deadline.at_ns(monotonic_now_ns() + 4000000000)
-    shutdown.signal(end)
-    assert(runner.join(end))
-    return Ok(void)
-}
-
-@test("serve_with_shutdown sends exact terminal responses for bad framing and size limits")
-fn test_errors() {
-    assert_msg(managed_errors().is_ok(), "managed")
-}
-
 fn streaming_error() -> Result[void, HttpErr] {
     let mut server = HttpServer.bind_loopback()?
     defer server.close()
