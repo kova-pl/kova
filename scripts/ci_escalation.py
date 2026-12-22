@@ -72,7 +72,8 @@ def cold_seed_paths(paths):
 def is_lightweight(path):
     directory, _, name = path.rpartition("/")
     return (
-        path in LIGHTWEIGHT_FILES or path.startswith(("docs/", "contracts/"))
+        path in LIGHTWEIGHT_FILES or path.startswith("docs/")
+        or (path.startswith("contracts/") and path != "contracts/std_core_manifest.json")
         or (path.startswith("LICENSE") and "/" not in path)
         or (directory == "scripts" and name.startswith("audit_") and name.endswith(".py"))
     )
@@ -92,7 +93,7 @@ def platform_paths(paths):
 
 
 def select_lane(event_name, paths, matched, diff_available):
-    if event_name in {"merge_group", "push", "workflow_dispatch"}:
+    if event_name != "pull_request":
         return "full"
     if diff_available and paths and all(is_lightweight(path) for path in paths):
         return "lightweight"
@@ -187,7 +188,7 @@ def main(argv=None):
     if args.event_name is not None:
         lane = select_lane(args.event_name, paths, matched, reason is None)
         macos, windows = platform_paths(paths)
-        if args.event_name in {"merge_group", "push", "workflow_dispatch"}:
+        if args.event_name != "pull_request":
             macos = windows = True
         if lane == "lightweight":
             macos = windows = False
